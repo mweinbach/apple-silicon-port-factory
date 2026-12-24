@@ -1,0 +1,920 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from Wine 11.23 dlls/msvcp140_2/ (LGPL-2.1-or-later).
+// Upstream: crates/win32-rt/src/misc/msvcp140_2.rs (Copyright Wine Project /
+// Port Factory contributors; pure numerical implementations of C++17 <cmath>
+// special functions using Lanczos, Carlson symmetric forms, Borwein eta,
+// Lentz continued fractions, and Steed/Temme Bessel/Neumann methods).
+/// Pure-Blood C++17 `<cmath>` special mathematical functions (`msvcp140_2.dll`).
+/// Covers all 42 missing `__std_smf_*` double and float exports (everything except
+/// `__std_smf_hypot3` and `__std_smf_hypot3f`, already owned by `win32_msvcp`).
+namespace win32_msvcp_legacy
+
+priv const EULER_GAMMA: f64 = 0.577_215_664_901_532_860_6
+priv const SMF_MAX_RECURRENCE_STEPS: i64 = 1_000_000
+priv const TWO_POW_53: f64 = 9_007_199_254_740_992.0
+
+priv const LANCZOS_COEFFS: [f64; 9] = [
+    0.999_999_999_999_809_93
+    676.520_368_121_885_1
+    -1_259.139_216_722_402_8
+    771.323_428_777_653_1
+    -176.615_029_162_140_6
+    12.507_343_278_686_905
+    -0.138_571_095_265_720_12
+    9.984_369_578_019_572e-6
+    1.505_632_735_149_311_6e-7
+]
+
+priv fn f64_max(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+priv fn is_int_odd(x: f64) -> bool {
+    let ax = std.f64.abs(x)
+    if ax >= TWO_POW_53 || !std.f64.is_finite(ax) { return false }
+    (ax.to_u64() & 1u64) != 0u64
+}
+
+/// Lanczos approximation (`g = 7, n = 9`) for `(ln(|Gamma(x)|), sign(Gamma(x)))`.
+pub fn lgamma_sign(x: f64) -> (f64, f64) {
+    if std.f64.is_nan(x) {
+        return (std.f64.NAN, 1.0)
+    }
+    if x <= 0.0 && std.f64.is_finite(x) && x == std.f64.floor(x) {
+        return (std.f64.INFINITY, 1.0)
+    }
+    if x == std.f64.NEG_INFINITY {
+        return (std.f64.INFINITY, 1.0)
+    }
+    if x == std.f64.INFINITY {
+        return (std.f64.INFINITY, 1.0)
+    }
+    if x < 0.5 {
+        let pi = std.f64.PI
+        let s = std.f64.sin(pi * x)
+        let (lg1, _) = lgamma_sign(1.0 - x)
+        let sign: f64 = if s < 0.0 { -1.0 } else { 1.0 }
+        return (std.f64.ln(pi / std.f64.abs(s)) - lg1, sign)
+    }
+    let z = x - 1.0
+    let sum = LANCZOS_COEFFS[0]
+    for i in 1u64..9u64 {
+        sum = sum + LANCZOS_COEFFS[i] / (z + i.to_f64())
+    }
+    let t = z + 7.5
+    let half_ln_2pi = 0.5 * std.f64.ln(2.0 * std.f64.PI)
+    let lg = half_ln_2pi + (z + 0.5) * std.f64.ln(t) - t + std.f64.ln(sum)
+    (lg, 1.0)
+}
+
+/// True gamma function `Gamma(x)`.
+pub fn tgamma_f64(x: f64) -> f64 {
+    if std.f64.is_nan(x) { return std.f64.NAN }
+    if x == 0.0 {
+        return if is_sign_neg_f64(x) { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+    }
+    if x < 0.0 && std.f64.is_finite(x) && x == std.f64.floor(x) {
+        return std.f64.NAN
+    }
+    let (lg, sign) = lgamma_sign(x)
+    sign * std.f64.exp(lg)
+}
+
+// ---------------------------------------------------------------------------
+// Orthogonal polynomials & beta
+// ---------------------------------------------------------------------------
+
+pub fn smf_assoc_laguerre(n: u32, m: u32, x: f64) -> f64 {
+    if std.f64.is_nan(x) { return std.f64.NAN }
+    if n == 0u32 { return 1.0 }
+    let mf = m.to_f64()
+    let l_prev: f64 = 1.0
+    let l_curr: f64 = 1.0 + mf - x
+    if n == 1u32 { return l_curr }
+    for k in 1u32..n {
+        let kf = k.to_f64()
+        let l_next = ((2.0 * kf + 1.0 + mf - x) * l_curr - (kf + mf) * l_prev) / (kf + 1.0)
+        l_prev = l_curr
+        l_curr = l_next
+    }
+    l_curr
+}
+
+pub fn smf_laguerre(n: u32, x: f64) -> f64 {
+    smf_assoc_laguerre(n, 0u32, x)
+}
+
+pub fn smf_legendre(l: u32, x: f64) -> f64 {
+    if std.f64.is_nan(x) { return std.f64.NAN }
+    if l == 0u32 { return 1.0 }
+    if l == 1u32 { return x }
+    let p_prev: f64 = 1.0
+    let p_curr: f64 = x
+    for k in 1u32..l {
+        let kf = k.to_f64()
+        let p_next = ((2.0 * kf + 1.0) * x * p_curr - kf * p_prev) / (kf + 1.0)
+        p_prev = p_curr
+        p_curr = p_next
+    }
+    p_curr
+}
+
+pub fn smf_assoc_legendre(l: u32, m: u32, x: f64) -> f64 {
+    if std.f64.is_nan(x) || std.f64.abs(x) > 1.0 { return std.f64.NAN }
+    if m > l { return 0.0 }
+    if m == 0u32 { return smf_legendre(l, x) }
+    let s = std.f64.sqrt(f64_max(1.0 - x * x, 0.0))
+    let p_mm: f64 = 1.0
+    for k in 1u32..=m {
+        p_mm = p_mm * (2.0 * k.to_f64() - 1.0) * s
+    }
+    if l == m { return p_mm }
+    let p_prev = p_mm
+    let p_curr = x * (2.0 * m.to_f64() + 1.0) * p_mm
+    if l == m + 1u32 { return p_curr }
+    let mf = m.to_f64()
+    for k in (m + 1u32)..l {
+        let kf = k.to_f64()
+        let p_next = ((2.0 * kf + 1.0) * x * p_curr - (kf + mf) * p_prev) / (kf + 1.0 - mf)
+        p_prev = p_curr
+        p_curr = p_next
+    }
+    p_curr
+}
+
+pub fn smf_sph_legendre(l: u32, m: u32, theta: f64) -> f64 {
+    if std.f64.is_nan(theta) { return std.f64.NAN }
+    if m > l { return 0.0 }
+    let pi = std.f64.PI
+    let x = std.f64.cos(theta)
+    let s = std.f64.abs(std.f64.sin(theta))
+    let y_mm = std.f64.sqrt(1.0 / (4.0 * pi))
+    if m > 0u32 {
+        let prod: f64 = 1.0
+        for k in 1u32..=m {
+            let kf = k.to_f64()
+            prod = prod * (2.0 * kf - 1.0) / (2.0 * kf)
+        }
+        y_mm = std.f64.sqrt((2.0 * m.to_f64() + 1.0) * prod / (4.0 * pi)) * f64_powi(s, m)
+        if (m & 1u32) != 0u32 {
+            y_mm = -y_mm
+        }
+    }
+    if l == m { return y_mm }
+    let y_prev = y_mm
+    let y_curr = x * std.f64.sqrt(2.0 * m.to_f64() + 3.0) * y_mm
+    if l == m + 1u32 { return y_curr }
+    let mf = m.to_f64()
+    for k in (m + 1u32)..l {
+        let kf = k.to_f64()
+        let a = std.f64.sqrt((2.0 * kf + 3.0) / ((kf + 1.0) * (kf + 1.0) - mf * mf))
+        let b = std.f64.sqrt(2.0 * kf + 1.0)
+        let c = std.f64.sqrt((kf * kf - mf * mf) / (2.0 * kf - 1.0))
+        let y_next = a * (b * x * y_curr - c * y_prev)
+        y_prev = y_curr
+        y_curr = y_next
+    }
+    y_curr
+}
+
+pub fn smf_hermite(n: u32, x: f64) -> f64 {
+    if std.f64.is_nan(x) { return std.f64.NAN }
+    if n == 0u32 { return 1.0 }
+    let h_prev: f64 = 1.0
+    let h_curr: f64 = 2.0 * x
+    if n == 1u32 { return h_curr }
+    for k in 1u32..n {
+        let h_next = 2.0 * x * h_curr - 2.0 * k.to_f64() * h_prev
+        h_prev = h_curr
+        h_curr = h_next
+    }
+    h_curr
+}
+
+pub fn smf_beta(x: f64, y: f64) -> f64 {
+    if std.f64.is_nan(x) || std.f64.is_nan(y) { return std.f64.NAN }
+    if x > 0.0 && y > 0.0 {
+        let (lx, _) = lgamma_sign(x)
+        let (ly, _) = lgamma_sign(y)
+        let (lxy, _) = lgamma_sign(x + y)
+        return std.f64.exp(lx + ly - lxy)
+    }
+    let x_ni = x <= 0.0 && std.f64.is_finite(x) && x == std.f64.floor(x)
+    let y_ni = y <= 0.0 && std.f64.is_finite(y) && y == std.f64.floor(y)
+    let s = x + y
+    let xy_ni = s <= 0.0 && std.f64.is_finite(s) && s == std.f64.floor(s)
+    if x_ni && y_ni { return std.f64.NAN }
+    if (x_ni || y_ni) && !xy_ni { return std.f64.INFINITY }
+    if !(x_ni || y_ni) && xy_ni { return 0.0 }
+    let (lx, sx) = lgamma_sign(x)
+    let (ly, sy) = lgamma_sign(y)
+    let (lxy, sxy) = lgamma_sign(s)
+    (sx * sy / sxy) * std.f64.exp(lx + ly - lxy)
+}
+
+// ---------------------------------------------------------------------------
+// Carlson symmetric elliptic integrals
+// ---------------------------------------------------------------------------
+
+priv fn carlson_rf(x_in: f64, y_in: f64, z_in: f64) -> f64 {
+    let x = x_in
+    let y = y_in
+    let z = z_in
+    for _ in 0u32..64u32 {
+        let sx = std.f64.sqrt(x)
+        let sy = std.f64.sqrt(y)
+        let sz = std.f64.sqrt(z)
+        let lam = sx * (sy + sz) + sy * sz
+        x = 0.25 * (x + lam)
+        y = 0.25 * (y + lam)
+        z = 0.25 * (z + lam)
+        let avg = (x + y + z) / 3.0
+        let dx = (avg - x) / avg
+        let dy = (avg - y) / avg
+        let dz = (avg - z) / avg
+        if f64_max(f64_max(std.f64.abs(dx), std.f64.abs(dy)), std.f64.abs(dz)) < 1.0e-4 {
+            let e2 = dx * dy - dz * dz
+            let e3 = dx * dy * dz
+            return (1.0 - e2 / 10.0 + e3 / 14.0 + e2 * e2 / 24.0 - 3.0 * e2 * e3 / 44.0) / std.f64.sqrt(avg)
+        }
+    }
+    1.0 / std.f64.sqrt((x + y + z) / 3.0)
+}
+
+priv fn carlson_rc(x_in: f64, y_in: f64) -> f64 {
+    let x = x_in
+    let y_pos = y_in
+    let w: f64 = 1.0
+    if y_in < 0.0 {
+        x = x_in - y_in
+        y_pos = -y_in
+        w = std.f64.sqrt(x_in / x)
+    }
+    for _ in 0u32..64u32 {
+        let lam = 2.0 * std.f64.sqrt(x) * std.f64.sqrt(y_pos) + y_pos
+        x = 0.25 * (x + lam)
+        y_pos = 0.25 * (y_pos + lam)
+        let avg = (x + 2.0 * y_pos) / 3.0
+        let s = (y_pos - avg) / avg
+        if std.f64.abs(s) < 1.0e-4 {
+            let poly = 1.0 + s * s * (0.3 + s * (1.0 / 7.0 + s * (0.375 + s * (9.0 / 22.0))))
+            return w * poly / std.f64.sqrt(avg)
+        }
+    }
+    w / std.f64.sqrt((x + 2.0 * y_pos) / 3.0)
+}
+
+priv fn carlson_rd(x_in: f64, y_in: f64, z_in: f64) -> f64 {
+    let x = x_in
+    let y = y_in
+    let z = z_in
+    let sum: f64 = 0.0
+    let fac: f64 = 1.0
+    for _ in 0u32..64u32 {
+        let sx = std.f64.sqrt(x)
+        let sy = std.f64.sqrt(y)
+        let sz = std.f64.sqrt(z)
+        let lam = sx * (sy + sz) + sy * sz
+        sum = sum + fac / (sz * (z + lam))
+        fac = fac * 0.25
+        x = 0.25 * (x + lam)
+        y = 0.25 * (y + lam)
+        z = 0.25 * (z + lam)
+        let avg = 0.2 * (x + y + 3.0 * z)
+        let dx = (avg - x) / avg
+        let dy = (avg - y) / avg
+        let dz = (avg - z) / avg
+        if f64_max(f64_max(std.f64.abs(dx), std.f64.abs(dy)), std.f64.abs(dz)) < 1.0e-4 {
+            let ea = dx * dy
+            let eb = dz * dz
+            let ec = ea - eb
+            let ed = ea - 6.0 * eb
+            let ee = ed + ec + ec
+            let poly = 1.0
+                + ed * (-3.0 / 14.0 + (9.0 / 88.0) * ed - (4.5 / 26.0) * dz * ee)
+                + dz * (ec / 6.0 + dz * (-(9.0 / 22.0) * ee + (3.0 / 26.0) * dz * ea))
+            return 3.0 * sum + fac * poly / (avg * std.f64.sqrt(avg))
+        }
+    }
+    let avg = 0.2 * (x + y + 3.0 * z)
+    3.0 * sum + fac / (avg * std.f64.sqrt(avg))
+}
+
+priv fn carlson_rj(x: f64, y: f64, z: f64, p: f64) -> f64 {
+    if p == 0.0 { return std.f64.INFINITY }
+    if p < 0.0 {
+        let a0 = x
+        let a1 = y
+        let a2 = z
+        if a0 > a1 {
+            let t = a0
+            a0 = a1
+            a1 = t
+        }
+        if a1 > a2 {
+            let t = a1
+            a1 = a2
+            a2 = t
+        }
+        if a0 > a1 {
+            let t = a0
+            a0 = a1
+            a1 = t
+        }
+        let q = -p
+        let p_pos = ((a2 - a1) * (a1 - a0)) / (a1 + q) + a1
+        let rc_arg = a0 * a2 + p_pos * q
+        let num = (p_pos - a1) * carlson_rj(a0, a1, a2, p_pos)
+            - 3.0 * carlson_rf(a0, a1, a2)
+            + 3.0 * std.f64.sqrt((a0 * a1 * a2) / rc_arg) * carlson_rc(rc_arg, p_pos * q)
+        return num / (a1 + q)
+    }
+    let xt = x
+    let yt = y
+    let zt = z
+    let pt = p
+    let sum: f64 = 0.0
+    let fac: f64 = 1.0
+    for _ in 0u32..64u32 {
+        let sx = std.f64.sqrt(xt)
+        let sy = std.f64.sqrt(yt)
+        let sz = std.f64.sqrt(zt)
+        let lam = sx * (sy + sz) + sy * sz
+        let ar = pt * (sx + sy + sz) + sx * sy * sz
+        let alpha = ar * ar
+        let br = pt + lam
+        let beta = pt * br * br
+        sum = sum + fac * carlson_rc(alpha, beta)
+        fac = fac * 0.25
+        xt = 0.25 * (xt + lam)
+        yt = 0.25 * (yt + lam)
+        zt = 0.25 * (zt + lam)
+        pt = 0.25 * (pt + lam)
+        let avg = 0.2 * (xt + yt + zt + 2.0 * pt)
+        let dx = (avg - xt) / avg
+        let dy = (avg - yt) / avg
+        let dz = (avg - zt) / avg
+        let dp = (avg - pt) / avg
+        let m = f64_max(f64_max(std.f64.abs(dx), std.f64.abs(dy)), f64_max(std.f64.abs(dz), std.f64.abs(dp)))
+        if m < 1.0e-4 {
+            let ea = dx * (dy + dz) + dy * dz
+            let eb = dx * dy * dz
+            let ec = dp * dp
+            let ed = ea - 3.0 * ec
+            let ee = eb + 2.0 * dp * (ea - ec)
+            let poly = 1.0
+                + ed * (-3.0 / 14.0 + (9.0 / 88.0) * ed - (9.0 / 52.0) * ee)
+                + eb * (1.0 / 6.0 + dp * (-(9.0 / 22.0) + (3.0 / 26.0) * dp))
+                - dp * ea * (3.0 / 11.0 - (3.0 / 26.0) * dp)
+                + (3.0 / 22.0) * dp * ec
+            return 3.0 * sum + fac * poly / (avg * std.f64.sqrt(avg))
+        }
+    }
+    let avg = 0.2 * (xt + yt + zt + 2.0 * pt)
+    3.0 * sum + fac / (avg * std.f64.sqrt(avg))
+}
+
+pub fn smf_comp_ellint_1(k: f64) -> f64 {
+    if std.f64.is_nan(k) || std.f64.abs(k) > 1.0 { return std.f64.NAN }
+    if std.f64.abs(k) == 1.0 { return std.f64.INFINITY }
+    carlson_rf(0.0, (1.0 - k) * (1.0 + k), 1.0)
+}
+
+pub fn smf_comp_ellint_2(k: f64) -> f64 {
+    if std.f64.is_nan(k) || std.f64.abs(k) > 1.0 { return std.f64.NAN }
+    if std.f64.abs(k) == 1.0 { return 1.0 }
+    let kp2 = (1.0 - k) * (1.0 + k)
+    carlson_rf(0.0, kp2, 1.0) - (k * k / 3.0) * carlson_rd(0.0, kp2, 1.0)
+}
+
+pub fn smf_comp_ellint_3(k: f64, nu: f64) -> f64 {
+    if std.f64.is_nan(k) || std.f64.is_nan(nu) || std.f64.abs(k) > 1.0 { return std.f64.NAN }
+    if std.f64.abs(k) == 1.0 || nu == 1.0 { return std.f64.INFINITY }
+    let kp2 = (1.0 - k) * (1.0 + k)
+    carlson_rf(0.0, kp2, 1.0) + (nu / 3.0) * carlson_rj(0.0, kp2, 1.0, 1.0 - nu)
+}
+
+priv fn reduce_ellint_phi(phi: f64) -> (f64, f64) {
+    let pi = std.f64.PI
+    let n = std.f64.round(phi / pi)
+    (n, phi - n * pi)
+}
+
+pub fn smf_ellint_1(k: f64, phi: f64) -> f64 {
+    if std.f64.is_nan(k) || std.f64.is_nan(phi) || std.f64.abs(k) > 1.0 { return std.f64.NAN }
+    if phi == 0.0 { return phi }
+    let (n, psi) = reduce_ellint_phi(phi)
+    let s = std.f64.sin(psi)
+    let c = std.f64.cos(psi)
+    let c2 = c * c
+    let d = 1.0 - k * k * s * s
+    let base = if d <= 0.0 {
+        if s >= 0.0 { std.f64.INFINITY } else { std.f64.NEG_INFINITY }
+    } else {
+        s * carlson_rf(c2, d, 1.0)
+    }
+    if n == 0.0 { base } else { 2.0 * n * smf_comp_ellint_1(k) + base }
+}
+
+pub fn smf_ellint_2(k: f64, phi: f64) -> f64 {
+    if std.f64.is_nan(k) || std.f64.is_nan(phi) || std.f64.abs(k) > 1.0 { return std.f64.NAN }
+    if phi == 0.0 { return phi }
+    let (n, psi) = reduce_ellint_phi(phi)
+    let s = std.f64.sin(psi)
+    let c = std.f64.cos(psi)
+    let c2 = c * c
+    let d = f64_max(1.0 - k * k * s * s, 0.0)
+    let base = if std.f64.abs(k) == 1.0 {
+        s
+    } else {
+        s * carlson_rf(c2, d, 1.0) - (k * k * s * s * s / 3.0) * carlson_rd(c2, d, 1.0)
+    }
+    if n == 0.0 { base } else { 2.0 * n * smf_comp_ellint_2(k) + base }
+}
+
+pub fn smf_ellint_3(k: f64, nu: f64, phi: f64) -> f64 {
+    if std.f64.is_nan(k) || std.f64.is_nan(nu) || std.f64.is_nan(phi) || std.f64.abs(k) > 1.0 {
+        return std.f64.NAN
+    }
+    if phi == 0.0 { return phi }
+    let (n, psi) = reduce_ellint_phi(phi)
+    let s = std.f64.sin(psi)
+    let c = std.f64.cos(psi)
+    let c2 = c * c
+    let d = 1.0 - k * k * s * s
+    let p = 1.0 - nu * s * s
+    let base = if d <= 0.0 || p == 0.0 {
+        if s >= 0.0 { std.f64.INFINITY } else { std.f64.NEG_INFINITY }
+    } else {
+        s * carlson_rf(c2, d, 1.0) + (nu * s * s * s / 3.0) * carlson_rj(c2, d, 1.0, p)
+    }
+    if n == 0.0 { base } else { 2.0 * n * smf_comp_ellint_3(k, nu) + base }
+}
+
+// ---------------------------------------------------------------------------
+// Exponential integral & Riemann zeta
+// ---------------------------------------------------------------------------
+
+pub fn smf_expint(x: f64) -> f64 {
+    if std.f64.is_nan(x) { return std.f64.NAN }
+    if x == 0.0 { return std.f64.NEG_INFINITY }
+    if x == std.f64.INFINITY { return std.f64.INFINITY }
+    if x == std.f64.NEG_INFINITY { return 0.0 }
+    if x > 0.0 {
+        if x <= 40.0 {
+            let sum: f64 = 0.0
+            let term: f64 = 1.0
+            for k in 1u32..=200u32 {
+                let kf = k.to_f64()
+                term = term * x / kf
+                let add = term / kf
+                sum = sum + add
+                if std.f64.abs(add) <= std.f64.abs(sum) * 1.0e-16 { break }
+            }
+            return EULER_GAMMA + std.f64.ln(x) + sum
+        }
+        let sum: f64 = 1.0
+        let term: f64 = 1.0
+        for k in 1u32..=100u32 {
+            let next = term * k.to_f64() / x
+            if next > term { break }
+            term = next
+            sum = sum + term
+            if term < 1.0e-16 { break }
+        }
+        return (std.f64.exp(x) / x) * sum
+    }
+    let t = -x
+    if t <= 1.0 {
+        let sum: f64 = 0.0
+        let term: f64 = 1.0
+        for k in 1u32..=100u32 {
+            let kf = k.to_f64()
+            term = term * (-t) / kf
+            let add = term / kf
+            sum = sum + add
+            if std.f64.abs(add) <= 1.0e-16 { break }
+        }
+        return EULER_GAMMA + std.f64.ln(t) + sum
+    }
+    let tiny = 1.0e-300
+    let b = t + 1.0
+    let c = 1.0 / tiny
+    let d = 1.0 / b
+    let h = d
+    for i in 1u32..=200u32 {
+        let fi = i.to_f64()
+        let a = -fi * fi
+        b = b + 2.0
+        d = a * d + b
+        if std.f64.abs(d) < tiny { d = tiny }
+        c = b + a / c
+        if std.f64.abs(c) < tiny { c = tiny }
+        d = 1.0 / d
+        let del = d * c
+        h = h * del
+        if std.f64.abs(del - 1.0) < 1.0e-15 { break }
+    }
+    -std.f64.exp(-t) * h
+}
+
+priv fn dirichlet_eta_borwein(s: f64) -> f64 {
+    let n: u64 = 24u64
+    let nf: f64 = 24.0
+    let d: Vec<f64> = Vec.with_capacity(25u64)
+    let acc: f64 = 0.0
+    let term: f64 = 1.0 / nf
+    for k in 0u64..=n {
+        acc = acc + term
+        d.push(nf * acc)
+        let kf = k.to_f64()
+        term = term * 4.0 * (nf + kf) * (nf - kf) / ((2.0 * kf + 1.0) * (2.0 * kf + 2.0))
+    }
+    let dn = d[n]
+    let sum: f64 = 0.0
+    for k in 0u64..n {
+        let sign = if (k & 1u64) == 0u64 { 1.0 } else { -1.0 }
+        sum = sum + sign * (d[k] - dn) / std.f64.pow((k + 1u64).to_f64(), s)
+    }
+    -sum / dn
+}
+
+pub fn smf_riemann_zeta(x: f64) -> f64 {
+    if std.f64.is_nan(x) { return std.f64.NAN }
+    if x == std.f64.INFINITY { return 1.0 }
+    if x == std.f64.NEG_INFINITY { return std.f64.NAN }
+    if x == 1.0 { return std.f64.INFINITY }
+    if x == 0.0 { return -0.5 }
+    if x > 55.0 {
+        return 1.0 + std.f64.pow(2.0, -x) + std.f64.pow(3.0, -x)
+    }
+    if x >= 0.5 {
+        return dirichlet_eta_borwein(x) / (1.0 - std.f64.pow(2.0, 1.0 - x))
+    }
+    if x < 0.0 && x == std.f64.floor(x) && !is_int_odd(x) {
+        return 0.0
+    }
+    let sin_term = std.f64.sin(std.f64.HALF_PI * x)
+    let z_ref = smf_riemann_zeta(1.0 - x)
+    let (lg, sign) = lgamma_sign(1.0 - x)
+    let log_mag = x * LN_2 + (x - 1.0) * std.f64.ln(std.f64.PI) + lg
+    sign * sin_term * z_ref * std.f64.exp(log_mag)
+}
+
+// ---------------------------------------------------------------------------
+// Cylindrical & spherical Bessel/Neumann functions (Steed / Temme)
+// ---------------------------------------------------------------------------
+
+priv fn beschb(x: f64) -> (f64, f64, f64, f64) {
+    let gampl = 1.0 / tgamma_f64(1.0 + x)
+    let gammi = 1.0 / tgamma_f64(1.0 - x)
+    let gam2 = 0.5 * (gammi + gampl)
+    let gam1 = if std.f64.abs(x) < 1.0e-8 { -EULER_GAMMA } else { 0.5 * (gammi - gampl) / x }
+    (gam1, gam2, gampl, gammi)
+}
+
+priv fn bessjy_pos(nu: f64, x: f64) -> (f64, f64) {
+    let eps = 1.0e-16
+    let fpmin = 1.0e-300
+    let pi = std.f64.PI
+    if !std.f64.is_finite(nu) || !std.f64.is_finite(x) || nu < 0.0 || x <= 0.0 {
+        return (std.f64.NAN, std.f64.NAN)
+    }
+    let nl_f = if x < 2.0 { std.f64.floor(nu + 0.5) } else { f64_max(std.f64.floor(nu - x + 1.5), 0.0) }
+    if nl_f > SMF_MAX_RECURRENCE_STEPS.to_f64() {
+        if x < nu { return (0.0, std.f64.NEG_INFINITY) }
+        return (std.f64.NAN, std.f64.NAN)
+    }
+    let nl = nl_f.to_i64()
+    let xmu = nu - nl.to_f64()
+    let xmu2 = xmu * xmu
+    let xi = 1.0 / x
+    let xi2 = 2.0 * xi
+    let w = xi2 / pi
+    let isign: f64 = 1.0
+    let h = nu * xi
+    if h < fpmin { h = fpmin }
+    let b = xi2 * nu
+    let d: f64 = 0.0
+    let c = h
+    for _ in 1u32..=10_000u32 {
+        b = b + xi2
+        d = b - d
+        if std.f64.abs(d) < fpmin { d = fpmin }
+        c = b - 1.0 / c
+        if std.f64.abs(c) < fpmin { c = fpmin }
+        d = 1.0 / d
+        let del = c * d
+        h = h * del
+        if d < 0.0 { isign = -isign }
+        if std.f64.abs(del - 1.0) < eps { break }
+    }
+    let rjl = isign * fpmin
+    let rjpl = h * rjl
+    let rjl1 = rjl
+    let fact = nu * xi
+    let step = nl
+    while step >= 1i64 {
+        let rjtemp = fact * rjl + rjpl
+        fact = fact - xi
+        rjpl = fact * rjtemp - rjl
+        rjl = rjtemp
+        step -= 1i64
+    }
+    if rjl == 0.0 { rjl = eps }
+    let f = rjpl / rjl
+    let (rjmu, rymu, rymup) = if x < 2.0 {
+        let x2 = 0.5 * x
+        let pimu = pi * xmu
+        let fact_s = if std.f64.abs(pimu) < eps { 1.0 } else { pimu / std.f64.sin(pimu) }
+        let d_ln = -std.f64.ln(x2)
+        let e = xmu * d_ln
+        let fact2 = if std.f64.abs(e) < eps { 1.0 } else { std.f64.sinh(e) / e }
+        let (gam1, gam2, gampl, gammi) = beschb(xmu)
+        let ff_t = (2.0 / pi) * fact_s * (gam1 * std.f64.cosh(e) + gam2 * fact2 * d_ln)
+        let e_exp = std.f64.exp(e)
+        let p = e_exp / (gampl * pi)
+        let q = 1.0 / (e_exp * pi * gammi)
+        let pimu2 = 0.5 * pimu
+        let fact3 = if std.f64.abs(pimu2) < eps { 1.0 } else { std.f64.sin(pimu2) / pimu2 }
+        let r = pi * pimu2 * fact3 * fact3
+        let c_s: f64 = 1.0
+        let d_s = -x2 * x2
+        let sum = ff_t + r * q
+        let sum1 = p
+        for i in 1u32..=10_000u32 {
+            let fi = i.to_f64()
+            ff_t = (fi * ff_t + p + q) / (fi * fi - xmu2)
+            c_s = c_s * d_s / fi
+            p = p / (fi - xmu)
+            q = q / (fi + xmu)
+            let del = c_s * (ff_t + r * q)
+            sum = sum + del
+            sum1 = sum1 + (c_s * p - fi * del)
+            if std.f64.abs(del) < (1.0 + std.f64.abs(sum)) * eps { break }
+        }
+        let ym = -sum
+        let y1 = -sum1 * xi2
+        let ymp = xmu * xi * ym - y1
+        (w / (ymp - f * ym), ym, ymp)
+    } else {
+        let a = 0.25 - xmu2
+        let pq_re = -0.5 * xi
+        let pq_im: f64 = 1.0
+        let br = 2.0 * x
+        let bi: f64 = 2.0
+        let fact_cf = a * xi / (pq_re * pq_re + pq_im * pq_im)
+        let cr = br + pq_im * fact_cf
+        let ci = bi + pq_re * fact_cf
+        let den = br * br + bi * bi
+        let dr = br / den
+        let di = -bi / den
+        let dlr = cr * dr - ci * di
+        let dli = cr * di + ci * dr
+        let t0 = pq_re * dlr - pq_im * dli
+        pq_im = pq_re * dli + pq_im * dlr
+        pq_re = t0
+        for i in 2u32..=10_000u32 {
+            a = a + 2.0 * (i.to_f64() - 1.0)
+            bi = bi + 2.0
+            dr = a * dr + br
+            di = a * di + bi
+            if std.f64.abs(dr) + std.f64.abs(di) < fpmin { dr = fpmin }
+            let cden = cr * cr + ci * ci
+            cr = br + a * cr / cden
+            ci = bi - a * ci / cden
+            if std.f64.abs(cr) + std.f64.abs(ci) < fpmin { cr = fpmin }
+            den = dr * dr + di * di
+            dr = dr / den
+            di = -di / den
+            dlr = cr * dr - ci * di
+            dli = cr * di + ci * dr
+            let tmp = pq_re * dlr - pq_im * dli
+            pq_im = pq_re * dli + pq_im * dlr
+            pq_re = tmp
+            if std.f64.abs(dlr - 1.0) + std.f64.abs(dli) < eps { break }
+        }
+        let gam = (pq_re - f) / pq_im
+        let jm = std.f64.copysign(std.f64.sqrt(w / ((pq_re - f) * gam + pq_im)), rjl)
+        let ym = jm * gam
+        (jm, ym, ym * (pq_re + pq_im / gam))
+    }
+    let rj = rjl1 * (rjmu / rjl)
+    let ry_prev = rymu
+    let ry_curr = xmu * xi * rymu - rymup
+    let idx: i64 = 1i64
+    while idx <= nl {
+        let ry_temp = (xmu + idx.to_f64()) * xi2 * ry_curr - ry_prev
+        ry_prev = ry_curr
+        ry_curr = ry_temp
+        idx += 1i64
+    }
+    (rj, ry_prev)
+}
+
+priv fn bessik_pos(nu: f64, x: f64) -> (f64, f64) {
+    let eps = 1.0e-16
+    let fpmin = 1.0e-300
+    let pi = std.f64.PI
+    if !std.f64.is_finite(nu) || !std.f64.is_finite(x) || nu < 0.0 || x <= 0.0 {
+        return (std.f64.NAN, std.f64.NAN)
+    }
+    let nl_f = std.f64.floor(nu + 0.5)
+    if nl_f > SMF_MAX_RECURRENCE_STEPS.to_f64() {
+        if x < nu { return (0.0, std.f64.INFINITY) }
+        return (std.f64.INFINITY, 0.0)
+    }
+    let nl = nl_f.to_i64()
+    let xmu = nu - nl.to_f64()
+    let xmu2 = xmu * xmu
+    let xi = 1.0 / x
+    let xi2 = 2.0 * xi
+    let h = nu * xi
+    if h < fpmin { h = fpmin }
+    let b = xi2 * nu
+    let d: f64 = 0.0
+    let c = h
+    for _ in 1u32..=10_000u32 {
+        b = b + xi2
+        d = 1.0 / (b + d)
+        c = b + 1.0 / c
+        let del = c * d
+        h = h * del
+        if std.f64.abs(del - 1.0) < eps { break }
+    }
+    let ril = fpmin
+    let ripl = h * ril
+    let ril1 = ril
+    let fact = nu * xi
+    let step = nl
+    while step >= 1i64 {
+        let ritemp = fact * ril + ripl
+        fact = fact - xi
+        ripl = fact * ritemp + ril
+        ril = ritemp
+        step -= 1i64
+    }
+    let f = ripl / ril
+    let (rkmu, rk1) = if x < 2.0 {
+        let x2 = 0.5 * x
+        let pimu = pi * xmu
+        let fact_s = if std.f64.abs(pimu) < eps { 1.0 } else { pimu / std.f64.sin(pimu) }
+        let d_ln = -std.f64.ln(x2)
+        let e = xmu * d_ln
+        let fact2 = if std.f64.abs(e) < eps { 1.0 } else { std.f64.sinh(e) / e }
+        let (gam1, gam2, gampl, gammi) = beschb(xmu)
+        let ff = fact_s * (gam1 * std.f64.cosh(e) + gam2 * fact2 * d_ln)
+        let sum = ff
+        let e_exp = std.f64.exp(e)
+        let p = 0.5 * e_exp / gampl
+        let q = 0.5 / (e_exp * gammi)
+        let c_s: f64 = 1.0
+        let d_s = x2 * x2
+        let sum1 = p
+        for i in 1u32..=10_000u32 {
+            let fi = i.to_f64()
+            ff = (fi * ff + p + q) / (fi * fi - xmu2)
+            c_s = c_s * d_s / fi
+            p = p / (fi - xmu)
+            q = q / (fi + xmu)
+            let del = c_s * ff
+            sum = sum + del
+            sum1 = sum1 + c_s * (p - fi * ff)
+            if std.f64.abs(del) < std.f64.abs(sum) * eps { break }
+        }
+        (sum, sum1 * xi2)
+    } else {
+        let b_cf = 2.0 * (1.0 + x)
+        let d_cf = 1.0 / b_cf
+        let delh = d_cf
+        let h_cf = delh
+        let q1: f64 = 0.0
+        let q2: f64 = 1.0
+        let a1 = 0.25 - xmu2
+        let c_cf = a1
+        let q_cf = c_cf
+        let a_cf = -a1
+        let s = 1.0 + q_cf * delh
+        for i in 2u32..=10_000u32 {
+            let fi = i.to_f64()
+            a_cf = a_cf - 2.0 * (fi - 1.0)
+            c_cf = -a_cf * c_cf / fi
+            let qnew = (q1 - b_cf * q2) / a_cf
+            q1 = q2
+            q2 = qnew
+            q_cf = q_cf + c_cf * qnew
+            b_cf = b_cf + 2.0
+            d_cf = 1.0 / (b_cf + a_cf * d_cf)
+            delh = (b_cf * d_cf - 1.0) * delh
+            h_cf = h_cf + delh
+            let dels = q_cf * delh
+            s = s + dels
+            if std.f64.abs(dels) < std.f64.abs(s) * eps { break }
+        }
+        h_cf = a1 * h_cf
+        let km = std.f64.sqrt(pi / (2.0 * x)) * std.f64.exp(-x) / s
+        (km, km * (xmu + x + 0.5 - h_cf) * xi)
+    }
+    let rkmup = xmu * xi * rkmu - rk1
+    let rimu = xi / (f * rkmu - rkmup)
+    let ri = (rimu * ril1) / ril
+    let rk_prev = rkmu
+    let rk_curr = rk1
+    let idx: i64 = 1i64
+    while idx <= nl {
+        let rk_temp = (xmu + idx.to_f64()) * xi2 * rk_curr + rk_prev
+        rk_prev = rk_curr
+        rk_curr = rk_temp
+        idx += 1i64
+    }
+    (ri, rk_prev)
+}
+
+pub fn smf_cyl_bessel_j(nu: f64, x: f64) -> f64 {
+    if std.f64.is_nan(nu) || std.f64.is_infinite(nu) || std.f64.is_nan(x) || x < 0.0 { return std.f64.NAN }
+    if x == 0.0 {
+        if nu == 0.0 { return 1.0 }
+        if nu > 0.0 || (nu < 0.0 && nu == std.f64.floor(nu)) { return 0.0 }
+        return std.f64.INFINITY
+    }
+    if x == std.f64.INFINITY { return 0.0 }
+    if nu >= 0.0 {
+        let (j, _) = bessjy_pos(nu, x)
+        return j
+    }
+    let n = -nu
+    let (j, y) = bessjy_pos(n, x)
+    if n == std.f64.floor(n) {
+        if is_int_odd(n) { -j } else { j }
+    } else {
+        std.f64.cos(n * std.f64.PI) * j - std.f64.sin(n * std.f64.PI) * y
+    }
+}
+
+pub fn smf_cyl_neumann(nu: f64, x: f64) -> f64 {
+    if std.f64.is_nan(nu) || std.f64.is_infinite(nu) || std.f64.is_nan(x) || x < 0.0 { return std.f64.NAN }
+    if x == 0.0 { return std.f64.NEG_INFINITY }
+    if x == std.f64.INFINITY { return 0.0 }
+    if nu >= 0.0 {
+        let (_, y) = bessjy_pos(nu, x)
+        return y
+    }
+    let n = -nu
+    let (j, y) = bessjy_pos(n, x)
+    if n == std.f64.floor(n) {
+        if is_int_odd(n) { -y } else { y }
+    } else {
+        std.f64.sin(n * std.f64.PI) * j + std.f64.cos(n * std.f64.PI) * y
+    }
+}
+
+pub fn smf_cyl_bessel_i(nu: f64, x: f64) -> f64 {
+    if std.f64.is_nan(nu) || std.f64.is_infinite(nu) || std.f64.is_nan(x) || x < 0.0 { return std.f64.NAN }
+    if x == 0.0 {
+        if nu == 0.0 { return 1.0 }
+        if nu > 0.0 || (nu < 0.0 && nu == std.f64.floor(nu)) { return 0.0 }
+        return std.f64.INFINITY
+    }
+    if x == std.f64.INFINITY { return std.f64.INFINITY }
+    if nu >= 0.0 {
+        let (iv, _) = bessik_pos(nu, x)
+        return iv
+    }
+    let n = -nu
+    let (iv, kv) = bessik_pos(n, x)
+    if n == std.f64.floor(n) { iv } else { iv + (2.0 / std.f64.PI) * std.f64.sin(n * std.f64.PI) * kv }
+}
+
+pub fn smf_cyl_bessel_k(nu: f64, x: f64) -> f64 {
+    if std.f64.is_nan(nu) || std.f64.is_infinite(nu) || std.f64.is_nan(x) || x < 0.0 { return std.f64.NAN }
+    if x == 0.0 { return std.f64.INFINITY }
+    if x == std.f64.INFINITY { return 0.0 }
+    let (_, kv) = bessik_pos(std.f64.abs(nu), x)
+    kv
+}
+
+pub fn smf_sph_bessel(n: u32, x: f64) -> f64 {
+    if std.f64.is_nan(x) || x < 0.0 { return std.f64.NAN }
+    if x == 0.0 { return if n == 0u32 { 1.0 } else { 0.0 } }
+    if n == 0u32 { return std.f64.sin(x) / x }
+    if n == 1u32 && x > 1.0e-3 {
+        return (std.f64.sin(x) / x - std.f64.cos(x)) / x
+    }
+    let (j, _) = bessjy_pos(n.to_f64() + 0.5, x)
+    std.f64.sqrt(std.f64.HALF_PI / x) * j
+}
+
+pub fn smf_sph_neumann(n: u32, x: f64) -> f64 {
+    if std.f64.is_nan(x) || x < 0.0 { return std.f64.NAN }
+    if x == 0.0 { return std.f64.NEG_INFINITY }
+    let y0 = -std.f64.cos(x) / x
+    if n == 0u32 { return y0 }
+    let y1 = -(std.f64.cos(x) / x + std.f64.sin(x)) / x
+    if n == 1u32 { return y1 }
+    let prev = y0
+    let curr = y1
+    for k in 1u32..n {
+        let next = (2.0 * k.to_f64() + 1.0) / x * curr - prev
+        prev = curr
+        curr = next
+    }
+    curr
+}

@@ -1,0 +1,664 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from Wine 12.0-rc2 dlls/msvcp60/string.c,
+// dlls/msvcp90/{string.c,memory.c}, and dlls/msvcp{60,80,90}/*.spec.
+// Copyright 2010, 2012 Piotr Caban for CodeWeavers.
+// Upstream: crates/win32-rt/src/misc/msvcp140/basic_string/{iter,mutate,search,traits}.rs.
+/// `std::basic_string` iterator operations, non-iterator mutators/concat,
+/// comparisons/searches, default `allocator<T>`, and `char_traits<T>` helpers.
+namespace win32_msvcp_legacy
+
+// ---------------------------------------------------------------------------
+// 1. Iterators (`basic_string/iter.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct StrIter {
+    owner: u64
+    data: u64
+}
+
+priv fn decode_iter(a: StringAbi, p: u64) -> StrIter needs { port_guest_mem.GuestMemSys } {
+    if a.cow() || p == 0u64 {
+        StrIter { owner: 0u64, data: p }
+    } else {
+        StrIter { owner: guest_rd_u64(p) ?? 0u64, data: guest_rd_u64(p + 8u64) ?? 0u64 }
+    }
+}
+
+priv fn iter_dist(a: StringAbi, left: StrIter, right: StrIter) -> u64 needs { MsvcpLegacyHost } {
+    if !a.cow() && (left.owner != right.owner || (left.owner == 0u64 && left.data != 0u64)) {
+        MsvcpLegacyHost.invalid_parameter()
+        return 0u64
+    }
+    if left.data == 0u64 { return 0u64 }
+    let diff = wrap_sub64(left.data, right.data).cast_signed()
+    (diff / a.width.cast_signed()).cast_unsigned()
+}
+
+priv fn iter_span(a: StringAbi, first: u64, last: u64) -> StringSpan needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let beg = decode_iter(a, first)
+    let end = decode_iter(a, last)
+    StringSpan { data: beg.data, len: iter_dist(a, end, beg) }
+}
+
+priv fn iter_pos(a: StringAbi, obj: u64, arg: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let start = StrIter { owner: obj, data: bstr_storage(a, obj) }
+    iter_dist(a, decode_iter(a, arg), start)
+}
+
+priv fn write_iter(a: StringAbi, obj: u64, ret: u64, off: u64, reverse: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = bstr_storage(a, obj)
+    let value = if p == 0u64 { 0u64 } else { wrap_add64(p, wrap_mul64(off, a.width)) }
+    if a.cow() && !reverse { return value }
+    if ret == 0u64 { return 0u64 }
+    let offset: u64 = 0u64
+    if reverse && a.ver == 80u32 {
+        let _ = guest_wr_u64(ret, 0u64)
+        offset = 8u64
+    }
+    if !a.cow() {
+        let _ = guest_wr_u64(ret + offset, obj)
+        offset += 8u64
+    }
+    let _ = guest_wr_u64(ret + offset, value)
+    ret
+}
+
+pub fn bstr_iter_ptr_add(width: u64, ptr: u64, n: u64) -> u64 {
+    if ptr == 0u64 { 0u64 } else { wrap_add64(ptr, wrap_mul64(n, width)) }
+}
+
+pub fn bstr_iter_distance(a: StringAbi, left: u64, right: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    iter_dist(a, decode_iter(a, left), decode_iter(a, right))
+}
+
+/// Named mode flags for `bstr_iter_boundary`.
+@derive(Copy, Default, Eq, Show)
+pub struct BstrIterMode {
+    pub end: bool = false
+    pub reverse: bool = false
+}
+
+pub fn bstr_iter_boundary(
+    mut state: MsvcpLegacyState,
+    a: StringAbi,
+    obj: u64,
+    ret: u64,
+    mode: BstrIterMode,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if a.cow() {
+        bstr_freeze(mut state, a.width, obj)
+    }
+    write_iter(a, obj, ret, if mode.end { bstr_len(a, obj) } else { 0u64 }, mode.reverse)
+}
+
+pub fn bstr_iter_append(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, first: u64, last: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let sp = iter_span(a, first, last)
+    bstr_splice(mut state, a, obj, bstr_len(a, obj), 0u64, piece_copy(sp.data, sp.len))
+}
+
+pub fn bstr_iter_erase(
+    mut state: MsvcpLegacyState,
+    a: StringAbi,
+    obj: u64,
+    ret: u64,
+    first: u64,
+    has_last: bool,
+    last: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let pos = iter_pos(a, obj, first)
+    let count = if has_last { iter_span(a, first, last).len } else { 1u64 }
+    let _ = bstr_splice(mut state, a, obj, pos, count, piece_repeat(0u16, 0u64))
+    write_iter(a, obj, ret, pos, false)
+}
+
+pub fn bstr_iter_insert_one(
+    mut state: MsvcpLegacyState,
+    a: StringAbi,
+    obj: u64,
+    ret: u64,
+    at: u64,
+    unit: u16,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let pos = iter_pos(a, obj, at)
+    let _ = bstr_splice(mut state, a, obj, pos, 0u64, piece_repeat(unit, 1u64))
+    write_iter(a, obj, ret, pos, false)
+}
+
+pub fn bstr_iter_insert_fill(
+    mut state: MsvcpLegacyState,
+    a: StringAbi,
+    obj: u64,
+    at: u64,
+    count: u64,
+    unit: u16,
+) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let pos = iter_pos(a, obj, at)
+    let _ = bstr_splice(mut state, a, obj, pos, 0u64, piece_repeat(unit, count))
+}
+
+pub fn bstr_iter_insert_range(
+    mut state: MsvcpLegacyState,
+    a: StringAbi,
+    obj: u64,
+    at: u64,
+    first: u64,
+    last: u64,
+    is_ptrs: bool,
+) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let pos = iter_pos(a, obj, at)
+    let sp = if is_ptrs {
+        let .Some(s) = bstr_range_span(mut state, a, first, last) else { return }
+        s
+    } else {
+        iter_span(a, first, last)
+    }
+    let _ = bstr_splice(mut state, a, obj, pos, 0u64, piece_copy(sp.data, sp.len))
+}
+
+pub fn bstr_iter_replace_piece(
+    mut state: MsvcpLegacyState,
+    a: StringAbi,
+    obj: u64,
+    first: u64,
+    last: u64,
+    piece: StringPiece,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let pos = iter_pos(a, obj, first)
+    let count = iter_span(a, first, last).len
+    bstr_splice(mut state, a, obj, pos, count, piece)
+}
+
+pub fn bstr_iter_replace_str(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, first: u64, last: u64, src: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let v = bstr_view(state, a, src)
+    bstr_iter_replace_piece(mut state, a, obj, first, last, piece_copy(v.data, v.len))
+}
+
+pub fn bstr_iter_replace_cstr(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, first: u64, last: u64, src: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let .Some(v) = bstr_cstr_span(mut state, a, src) else { return 0u64 }
+    bstr_iter_replace_piece(mut state, a, obj, first, last, piece_copy(v.data, v.len))
+}
+
+pub fn bstr_iter_replace_units(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, first: u64, last: u64, data: u64, len: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    bstr_iter_replace_piece(mut state, a, obj, first, last, piece_copy(data, len))
+}
+
+pub fn bstr_iter_replace_fill(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, first: u64, last: u64, count: u64, unit: u16) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    bstr_iter_replace_piece(mut state, a, obj, first, last, piece_repeat(unit, count))
+}
+
+pub fn bstr_iter_replace_range(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, first: u64, last: u64, start: u64, end: u64, is_ptrs: bool) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let sp = if is_ptrs {
+        let .Some(s) = bstr_range_span(mut state, a, start, end) else { return 0u64 }
+        s
+    } else {
+        iter_span(a, start, end)
+    }
+    bstr_iter_replace_piece(mut state, a, obj, first, last, piece_copy(sp.data, sp.len))
+}
+
+// ---------------------------------------------------------------------------
+// 2. Non-iterator mutators & concatenation (`basic_string/mutate.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn bstr_construct_pair(
+    mut state: MsvcpLegacyState,
+    a: StringAbi,
+    dst: u64,
+    left: StringSpan,
+    right: StringSpan,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if dst == 0u64 { return 0u64 }
+    let .Some(n) = abi_total(mut state, a, left.len, right.len) else { return 0u64 }
+    let tmp = local_alloc(mut state, 40u64, true)
+    if tmp == 0u64 {
+        let _ = ex_early_throw_bad_alloc(mut state, a.ver)
+        return 0u64
+    }
+    let _ = bstr_tidy(mut state, a, tmp, false, 0u64)
+    let cur_cap = bstr_cap(a, tmp)
+    if n > cur_cap {
+        let initial = if a.cow() {
+            left.len
+        } else if left.len <= cur_cap {
+            cur_cap
+        } else {
+            a.grown_capacity(cur_cap, left.len)
+        }
+        let cap = if n <= initial {
+            initial
+        } else if a.cow() && initial == 0u64 {
+            n
+        } else {
+            a.grown_capacity(initial, n)
+        }
+        if !bstr_try_realloc_cap(mut state, a, tmp, n, cap) {
+            local_free(mut state, tmp)
+            let _ = ex_early_throw_bad_alloc(mut state, a.ver)
+            return 0u64
+        }
+    }
+    let p = bstr_storage(a, tmp)
+    if left.len != 0u64 {
+        let _ = guest_copy(p, left.data, left.len * a.width)
+    }
+    if right.len != 0u64 {
+        let _ = guest_copy(p + left.len * a.width, right.data, right.len * a.width)
+    }
+    let _ = bstr_eos(mut state, a, tmp, n)
+    let _ = guest_copy(dst, tmp, a.obj_size())
+    local_free(mut state, tmp)
+    dst
+}
+
+pub fn bstr_ctor_substr(mut state: MsvcpLegacyState, a: StringAbi, dst: u64, src: u64, pos: u64, n: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let .Some(s) = bstr_sub(mut state, a, src, pos, n) else { return 0u64 }
+    bstr_construct_pair(mut state, a, dst, s, StringSpan { data: 0u64, len: 0u64 })
+}
+
+pub fn bstr_substr(mut state: MsvcpLegacyState, a: StringAbi, this: u64, dst: u64, pos: u64, n: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    bstr_ctor_substr(mut state, a, dst, this, pos, n)
+}
+
+pub fn bstr_concat(mut state: MsvcpLegacyState, a: StringAbi, dst: u64, left: u64, right: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    bstr_construct_pair(mut state, a, dst, bstr_view(state, a, left), bstr_view(state, a, right))
+}
+
+pub fn bstr_concat_cstr(mut state: MsvcpLegacyState, a: StringAbi, dst: u64, left: u64, right: u64, left_is_cstr: bool) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if left_is_cstr {
+        let .Some(ls) = bstr_cstr_span(mut state, a, left) else { return 0u64 }
+        bstr_construct_pair(mut state, a, dst, ls, bstr_view(state, a, right))
+    } else {
+        let .Some(rs) = bstr_cstr_span(mut state, a, right) else { return 0u64 }
+        bstr_construct_pair(mut state, a, dst, bstr_view(state, a, left), rs)
+    }
+}
+
+pub fn bstr_concat_unit(mut state: MsvcpLegacyState, a: StringAbi, dst: u64, obj: u64, unit: u16, unit_first: bool) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let cell = local_alloc(mut state, 4u64, true)
+    if cell == 0u64 { return 0u64 }
+    abi_store(a, cell, 0u64, unit)
+    let us = StringSpan { data: cell, len: 1u64 }
+    let vs = bstr_view(state, a, obj)
+    let r = if unit_first {
+        bstr_construct_pair(mut state, a, dst, us, vs)
+    } else {
+        bstr_construct_pair(mut state, a, dst, vs, us)
+    }
+    local_free(mut state, cell)
+    r
+}
+
+pub fn bstr_erase(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, off: u64, n: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    bstr_splice(mut state, a, obj, off, n, piece_repeat(0u16, 0u64))
+}
+
+pub fn bstr_resize(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, n: u64, unit: u16) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let cur = bstr_len(a, obj)
+    if cur < n {
+        let _ = bstr_splice(mut state, a, obj, cur, 0u64, piece_repeat(unit, n - cur))
+    } else if cur != n {
+        let _ = bstr_splice(mut state, a, obj, n, std.u64.MAX, piece_repeat(0u16, 0u64))
+    }
+}
+
+pub fn bstr_assign_substr(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, src: u64, off: u64, n: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let .Some(s) = bstr_sub(mut state, a, src, off, n) else { return 0u64 }
+    bstr_splice(mut state, a, obj, 0u64, std.u64.MAX, piece_copy(s.data, s.len))
+}
+
+pub fn bstr_append_substr(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, src: u64, off: u64, n: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let .Some(s) = bstr_sub(mut state, a, src, off, n) else { return 0u64 }
+    bstr_splice(mut state, a, obj, bstr_len(a, obj), 0u64, piece_copy(s.data, s.len))
+}
+
+pub fn bstr_append_range(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, first: u64, last: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let .Some(s) = bstr_range_span(mut state, a, first, last) else { return 0u64 }
+    bstr_splice(mut state, a, obj, bstr_len(a, obj), 0u64, piece_copy(s.data, s.len))
+}
+
+pub fn bstr_append_cstr(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, src: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let .Some(s) = bstr_cstr_span(mut state, a, src) else { return 0u64 }
+    bstr_splice(mut state, a, obj, bstr_len(a, obj), 0u64, piece_copy(s.data, s.len))
+}
+
+pub fn bstr_append_units(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, data: u64, len: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    bstr_splice(mut state, a, obj, bstr_len(a, obj), 0u64, piece_copy(data, len))
+}
+
+pub fn bstr_append_fill(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, n: u64, unit: u16) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    bstr_splice(mut state, a, obj, bstr_len(a, obj), 0u64, piece_repeat(unit, n))
+}
+
+pub fn bstr_insert_substr(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, pos: u64, src: u64, off: u64, n: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let .Some(s) = bstr_sub(mut state, a, src, off, n) else { return 0u64 }
+    bstr_splice(mut state, a, obj, pos, 0u64, piece_copy(s.data, s.len))
+}
+
+pub fn bstr_insert_units(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, pos: u64, data: u64, len: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    bstr_splice(mut state, a, obj, pos, 0u64, piece_copy(data, len))
+}
+
+pub fn bstr_insert_cstr(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, pos: u64, src: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let .Some(s) = bstr_cstr_span(mut state, a, src) else { return 0u64 }
+    bstr_splice(mut state, a, obj, pos, 0u64, piece_copy(s.data, s.len))
+}
+
+pub fn bstr_insert_fill(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, pos: u64, n: u64, unit: u16) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    bstr_splice(mut state, a, obj, pos, 0u64, piece_repeat(unit, n))
+}
+
+pub fn bstr_replace_substr(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, pos: u64, erase: u64, src: u64, off: u64, n: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let .Some(s) = bstr_sub(mut state, a, src, off, n) else { return 0u64 }
+    bstr_splice(mut state, a, obj, pos, erase, piece_copy(s.data, s.len))
+}
+
+pub fn bstr_replace_units(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, pos: u64, erase: u64, data: u64, len: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    bstr_splice(mut state, a, obj, pos, erase, piece_copy(data, len))
+}
+
+pub fn bstr_replace_cstr(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, pos: u64, erase: u64, src: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let .Some(s) = bstr_cstr_span(mut state, a, src) else { return 0u64 }
+    bstr_splice(mut state, a, obj, pos, erase, piece_copy(s.data, s.len))
+}
+
+pub fn bstr_replace_fill(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, pos: u64, erase: u64, n: u64, unit: u16) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    bstr_splice(mut state, a, obj, pos, erase, piece_repeat(unit, n))
+}
+
+// ---------------------------------------------------------------------------
+// 3. Comparisons & searches (`basic_string/search.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn bstr_compare_ordered(a: StringAbi, left: StringSpan, right: StringSpan, by_unit: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let common = if left.len < right.len { left.len } else { right.len }
+    if by_unit {
+        for i in 0u64..common {
+            let x = abi_load(a, left.data, i)
+            let y = abi_load(a, right.data, i)
+            if x != y { return if x < y { -1i32 } else { 1i32 } }
+        }
+    } else {
+        for i in 0u64..(common * a.width) {
+            let x = guest_rd_u8(left.data + i) ?? 0u8
+            let y = guest_rd_u8(right.data + i) ?? 0u8
+            if x != y { return if x < y { -1i32 } else { 1i32 } }
+        }
+    }
+    if left.len < right.len { -1i32 } else if left.len > right.len { 1i32 } else { 0i32 }
+}
+
+pub fn bstr_compare_spans(a: StringAbi, left: StringSpan, right: StringSpan) -> i32 needs { port_guest_mem.GuestMemSys } {
+    bstr_compare_ordered(a, left, right, a.width == 2u64 && a.cow())
+}
+
+pub fn bstr_compare(state: MsvcpLegacyState, a: StringAbi, obj: u64, other: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    bstr_compare_spans(a, bstr_view(state, a, obj), bstr_view(state, a, other))
+}
+
+pub fn bstr_compare_cstr(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, other: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let .Some(rs) = bstr_cstr_span(mut state, a, other) else { return 0i32 }
+    bstr_compare_spans(a, bstr_view(state, a, obj), rs)
+}
+
+pub fn bstr_compare_substr(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, pos: u64, n: u64, other: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let .Some(ls) = bstr_sub(mut state, a, obj, pos, n) else { return 0i32 }
+    bstr_compare_spans(a, ls, bstr_view(state, a, other))
+}
+
+pub fn bstr_compare_parts(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, pos: u64, n: u64, other: u64, off: u64, count: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let .Some(ls) = bstr_sub(mut state, a, obj, pos, n) else { return 0i32 }
+    let .Some(rs) = bstr_sub(mut state, a, other, off, count) else { return 0i32 }
+    bstr_compare_spans(a, ls, rs)
+}
+
+pub fn bstr_compare_substr_cstr(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, pos: u64, n: u64, other: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let .Some(ls) = bstr_sub(mut state, a, obj, pos, n) else { return 0i32 }
+    let .Some(rs) = bstr_cstr_span(mut state, a, other) else { return 0i32 }
+    bstr_compare_spans(a, ls, rs)
+}
+
+pub fn bstr_compare_units(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, pos: u64, n: u64, data: u64, len: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let .Some(ls) = bstr_sub(mut state, a, obj, pos, n) else { return 0i32 }
+    bstr_compare_spans(a, ls, StringSpan { data, len })
+}
+
+/// Named operand-kind and operator descriptor for `bstr_relation`
+/// (`rel`: 0 `==`, 1 `!=`, 2 `<`, 3 `>`, 4 `<=`, 5 `>=`).
+@derive(Copy, Default, Eq, Show)
+pub struct BstrRelSpec {
+    pub left_cstr: bool = false
+    pub right_cstr: bool = false
+    pub rel: u8 = 0
+}
+
+pub fn bstr_relation(
+    mut state: MsvcpLegacyState,
+    a: StringAbi,
+    left: u64,
+    right: u64,
+    spec: BstrRelSpec,
+) -> u8 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let ls = if spec.left_cstr {
+        let .Some(s) = bstr_cstr_span(mut state, a, left) else { return 0u8 }
+        s
+    } else {
+        bstr_view(state, a, left)
+    }
+    let rs = if spec.right_cstr {
+        let .Some(s) = bstr_cstr_span(mut state, a, right) else { return 0u8 }
+        s
+    } else {
+        bstr_view(state, a, right)
+    }
+    let c = bstr_compare_spans(a, ls, rs)
+    let ok = match spec.rel {
+        0u8 => c == 0i32
+        1u8 => c != 0i32
+        2u8 => c < 0i32
+        3u8 => c > 0i32
+        4u8 => c <= 0i32
+        _ => c >= 0i32
+    }
+    if ok { 1u8 } else { 0u8 }
+}
+
+/// Named search direction and predicate flags for `bstr_find_*`.
+@derive(Copy, Default, Eq, Show)
+pub struct BstrFindMode {
+    pub rev: bool = false
+    pub is_set: bool = false
+    pub exclude: bool = false
+}
+
+pub fn bstr_find_span(
+    state: MsvcpLegacyState,
+    a: StringAbi,
+    obj: u64,
+    needle: StringSpan,
+    pos: u64,
+    mode: BstrFindMode,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let hay = bstr_view(state, a, obj)
+    if needle.len > 0u64 && needle.data == 0u64 {
+        MsvcpLegacyHost.invalid_parameter()
+        return STRING_NPOS
+    }
+    let needed = if mode.is_set { 1u64 } else { needle.len }
+    if needed > hay.len || needle.len > a.max_size() {
+        return STRING_NPOS
+    }
+    let last = hay.len - needed
+    let index = if mode.rev { if pos < last { pos } else { last } } else { pos }
+    while index <= last {
+        let found = if mode.is_set {
+            let unit = abi_load(a, hay.data, index)
+            let member = for i in 0u64..needle.len {
+                if abi_load(a, needle.data, i) == unit {
+                    break true
+                }
+            } else {
+                false
+            }
+            member != mode.exclude
+        } else {
+            let cand = StringSpan { data: hay.data + index * a.width, len: needle.len }
+            bstr_compare_spans(a, cand, needle) == 0i32
+        }
+        if found { return index }
+        if mode.rev {
+            if index == 0u64 { break }
+            index -= 1u64
+        } else {
+            index += 1u64
+        }
+    }
+    STRING_NPOS
+}
+
+pub fn bstr_find_str(state: MsvcpLegacyState, a: StringAbi, obj: u64, src: u64, pos: u64, mode: BstrFindMode) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    bstr_find_span(state, a, obj, bstr_view(state, a, src), pos, mode)
+}
+
+pub fn bstr_find_cstr(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, src: u64, pos: u64, mode: BstrFindMode) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let .Some(ns) = bstr_cstr_span(mut state, a, src) else { return STRING_NPOS }
+    bstr_find_span(state, a, obj, ns, pos, mode)
+}
+
+pub fn bstr_find_unit(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, unit: u16, pos: u64, mode: BstrFindMode) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let cell = local_alloc(mut state, 4u64, true)
+    if cell == 0u64 { return STRING_NPOS }
+    abi_store(a, cell, 0u64, unit)
+    let r = bstr_find_span(state, a, obj, StringSpan { data: cell, len: 1u64 }, pos, mode)
+    local_free(mut state, cell)
+    r
+}
+
+// ---------------------------------------------------------------------------
+// 4. `allocator<T>` and `char_traits<T>` (`basic_string/traits.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn traits_alloc_max_size(width: u64) -> u64 {
+    std.u32.MAX.to_u64() / (if width == 2u64 { 2u64 } else { 1u64 })
+}
+
+pub fn traits_allocate(mut state: MsvcpLegacyState, ver: u32, width: u64, count: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if count > traits_alloc_max_size(width) {
+        let _ = ex_early_throw_bad_alloc(mut state, ver)
+        return 0u64
+    }
+    let p = host_alloc(mut state, count * width, false)
+    if p == 0u64 {
+        let _ = ex_early_throw_bad_alloc(mut state, ver)
+    }
+    p
+}
+
+pub fn traits_deallocate(mut state: MsvcpLegacyState, p: u64) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    host_free(mut state, p)
+}
+
+pub fn traits_assign(width: u64, p: u64, val: u64) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if p == 0u64 || val == 0u64 {
+        MsvcpLegacyHost.invalid_parameter()
+        return
+    }
+    let _ = guest_move(p, val, width)
+}
+
+pub fn traits_fill(width: u64, dst: u64, n: u64, unit: u16) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let limit = std.i64.MAX.cast_unsigned() / width
+    if n != 0u64 && (dst == 0u64 || n > limit) {
+        MsvcpLegacyHost.invalid_parameter()
+        return 0u64
+    }
+    bstr_repeat_units(string_abi(90u32, width), dst, n, unit)
+    dst
+}
+
+pub fn traits_fill_ref(width: u64, dst: u64, n: u64, ch_ptr: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if n == 0u64 { return dst }
+    if ch_ptr == 0u64 {
+        MsvcpLegacyHost.invalid_parameter()
+        return 0u64
+    }
+    traits_fill(width, dst, n, abi_load(string_abi(60u32, width), ch_ptr, 0u64))
+}
+
+pub fn traits_eq(width: u64, a_ptr: u64, b_ptr: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    let a = string_abi(90u32, width)
+    if abi_load(a, a_ptr, 0u64) == abi_load(a, b_ptr, 0u64) { 1u8 } else { 0u8 }
+}
+
+pub fn traits_eq_int(a_ptr: u64, b_ptr: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    if (guest_rd_i32(a_ptr) ?? 0i32) == (guest_rd_i32(b_ptr) ?? 0i32) { 1u8 } else { 0u8 }
+}
+
+pub fn traits_lt_char(a_ptr: u64, b_ptr: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    let x = (guest_rd_u8(a_ptr) ?? 0u8) ^ 0x80u8
+    let y = (guest_rd_u8(b_ptr) ?? 0u8) ^ 0x80u8
+    if x < y { 1u8 } else { 0u8 }
+}
+
+pub fn traits_lt_wide(a_ptr: u64, b_ptr: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    if (guest_rd_u16(a_ptr) ?? 0u16) < (guest_rd_u16(b_ptr) ?? 0u16) { 1u8 } else { 0u8 }
+}
+
+pub fn traits_compare(width: u64, by_unit: bool, a_ptr: u64, b_ptr: u64, n: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if n != 0u64 && (a_ptr == 0u64 || b_ptr == 0u64 || n > std.i64.MAX.cast_unsigned() / width) {
+        MsvcpLegacyHost.invalid_parameter()
+        return 0i32
+    }
+    bstr_compare_ordered(string_abi(90u32, width), StringSpan { data: a_ptr, len: n }, StringSpan { data: b_ptr, len: n }, by_unit)
+}
+
+pub fn traits_length(width: u64, s: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if s == 0u64 {
+        MsvcpLegacyHost.invalid_parameter()
+        return 0u64
+    }
+    let a = string_abi(90u32, width)
+    let n: u64 = 0u64
+    while abi_load(a, s, n) != 0u16 {
+        n += 1u64
+    }
+    n
+}
+
+pub fn traits_find(width: u64, p: u64, count: u64, ch_ptr: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if count == 0u64 { return 0u64 }
+    if p == 0u64 || ch_ptr == 0u64 || count > std.i64.MAX.cast_unsigned() / width {
+        MsvcpLegacyHost.invalid_parameter()
+        return 0u64
+    }
+    let a = string_abi(90u32, width)
+    let target = abi_load(a, ch_ptr, 0u64)
+    for i in 0u64..count {
+        if abi_load(a, p, i) == target { return p + i * width }
+    }
+    0u64
+}
+
+pub fn traits_transfer_s(width: u64, allow_overlap: bool, dst: u64, cap: u64, src: u64, n: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if n > std.i64.MAX.cast_unsigned() / width {
+        MsvcpLegacyHost.invalid_parameter()
+        return 0u64
+    }
+    let cap_bytes = checked_mul64(cap, width) ?? std.u64.MAX
+    let _ = secure_mem_copy(dst, cap_bytes, src, n * width, allow_overlap)
+    dst
+}
+
+pub fn traits_to_char(p: u64) -> u8 needs { port_guest_mem.GuestMemSys } { low_u8((guest_rd_u32(p) ?? 0u32).to_u64()) }
+pub fn traits_to_int(p: u64) -> i32 needs { port_guest_mem.GuestMemSys } { (guest_rd_u8(p) ?? 0u8).to_i32() }
+pub fn traits_wide_value(p: u64) -> u16 needs { port_guest_mem.GuestMemSys } { guest_rd_u16(p) ?? 0u16 }
+pub fn traits_eof() -> i32 { -1i32 }
+pub fn traits_wide_eof() -> u16 { std.u16.MAX }
+pub fn traits_not_eof(p: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let v = guest_rd_i32(p) ?? -1i32
+    if v == -1i32 { 0i32 } else { v }
+}
+pub fn traits_wide_not_eof(p: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    let v = guest_rd_u16(p) ?? std.u16.MAX
+    if v == std.u16.MAX { 0u16 } else { v }
+}

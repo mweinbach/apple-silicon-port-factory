@@ -1,0 +1,1321 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from Wine 12.0-rc2 dlls/msvcp90/{exception.c,cxx.h,string.c,misc.c}
+// and dlls/msvcp60/string.c.
+// Copyright 2010-2011 Piotr Caban for CodeWeavers
+// Upstream: crates/win32-rt/src/misc/msvcp140/legacy/exceptions.rs,
+// legacy/exceptions/derived.rs, legacy/exceptions/early.rs, and
+// ios/legacy/failure.rs (base exception/runtime_error header helpers).
+/// Pre-UCRT and VC14 C++ exception object layouts, RTTI vtables, `ThrowInfo`
+/// chains, error categories (`GENERIC100`/`SYSTEM100`/`GENERIC110`/`GENERIC120`),
+/// TR1/stdext derived exceptions, and VC6 `_Doraise` support.
+namespace win32_msvcp_legacy
+
+pub const EX_HEADER_SIZE: u64 = 24u64
+pub const EX_CODE_SIZE: u64 = 40u64
+
+// Early exception kinds (`legacy/exceptions/early.rs`).
+pub const EARLY_LOGIC_ERROR: u8 = 0
+pub const EARLY_LENGTH: u8 = 1
+pub const EARLY_BOUNDS: u8 = 2
+pub const EARLY_INVALID: u8 = 3
+pub const EARLY_RUNTIME: u8 = 4
+pub const EARLY_RANGE: u8 = 5
+pub const EARLY_ALLOC: u8 = 6
+pub const EARLY_CAST: u8 = 7
+pub const EARLY_BAD_EXCEPTION: u8 = 8
+pub const EARLY_BAD_TYPEID: u8 = 9
+pub const EARLY_NON_RTTI: u8 = 10
+pub const EARLY_DOMAIN: u8 = 11
+pub const EARLY_OVERFLOW: u8 = 12
+pub const EARLY_UNDERFLOW: u8 = 13
+
+// Derived runtime exception kinds (`legacy/exceptions/derived.rs`).
+pub const DER_REGEX: u8 = 0
+pub const DER_OVERFLOW: u8 = 1
+pub const DER_LOCK: u8 = 2
+pub const DER_RESOURCE: u8 = 3
+
+// Dense `ex_classes` slots (`0..EX_META_COUNT`).
+// 0..7: std::exception (60,80,90,100,110,120,140)
+priv const EX_BASE_EXC: u32 = 0
+// 7..13: std::runtime_error (60,80,90,100,110,120)
+priv const EX_BASE_RT: u32 = 7
+// 13..16: std::logic_error (110,120,140)
+priv const EX_BASE_LOGIC: u32 = 13
+// 16..19: std::future_error (110,120,140)
+priv const EX_BASE_FUTURE: u32 = 16
+// 19..21: std::system_error (110,120); 21: std::_System_error (120)
+priv const EX_SYS_110: u32 = 19
+priv const EX_SYS_120: u32 = 20
+priv const EX_SYSBASE_120: u32 = 21
+// 22..31: derived runtime classes (9)
+priv const EX_REGEX_90: u32 = 22
+priv const EX_REGEX_100: u32 = 23
+priv const EX_OVERFLOW_100: u32 = 24
+priv const EX_OVERFLOW_110: u32 = 25
+priv const EX_OVERFLOW_120: u32 = 26
+priv const EX_LOCK_110: u32 = 27
+priv const EX_LOCK_120: u32 = 28
+priv const EX_RES_110: u32 = 29
+priv const EX_RES_120: u32 = 30
+// 31..34: TR1 classes (3)
+priv const EX_TR1_WEAK_90: u32 = 31
+priv const EX_TR1_FUNC_90: u32 = 32
+priv const EX_TR1_FUNC_100: u32 = 33
+// 34..48: VC6 early kinds (0..14)
+priv const EX_EARLY60_BASE: u32 = 34
+// 48..52: VC8 early kinds (0..4)
+priv const EX_EARLY80_BASE: u32 = 48
+// 52..56: VC9 early kinds (0..4)
+priv const EX_EARLY90_BASE: u32 = 52
+pub const EX_META_COUNT: u32 = 56
+
+// META_THUNK opcodes (packed as `op | (vidx << 8) | (sub << 16)`).
+priv const MT_EXC_DEL_DTOR: u32 = 1
+priv const MT_EXC_WHAT: u32 = 2
+priv const MT_EXC_COPY: u32 = 3
+priv const MT_EXC_UNWIND: u32 = 4
+priv const MT_RT_DEL_DTOR: u32 = 5
+priv const MT_RT_WHAT: u32 = 6
+priv const MT_RT_COPY: u32 = 7
+priv const MT_RT_UNWIND: u32 = 8
+priv const MT_LOGIC_DEL_DTOR: u32 = 9
+priv const MT_LOGIC_COPY: u32 = 10
+priv const MT_FUT_DEL_DTOR: u32 = 11
+priv const MT_FUT_WHAT: u32 = 12
+priv const MT_FUT_COPY: u32 = 13
+priv const MT_SYS_DEL_DTOR: u32 = 14
+priv const MT_SYS_COPY: u32 = 15
+priv const MT_SYSBASE_COPY: u32 = 16
+priv const MT_DER_DEL_DTOR: u32 = 17
+priv const MT_DER_COPY: u32 = 18
+priv const MT_TR1_WHAT: u32 = 19
+priv const MT_TR1_COPY: u32 = 20
+priv const MT_EARLY_COPY: u32 = 21
+priv const MT_EARLY_DORAISE60: u32 = 22
+priv const MT_RAISE_FALLBACK60: u32 = 23
+priv const MT_UNWIND_ALLOC60: u32 = 24
+
+priv const THREAD_ERRORS: [i32; 7] = [16i32, 22i32, 3i32, 12i32, 1i32, 36i32, 11i32]
+
+priv fn ver_to_idx(ver: u32) -> u32 {
+    match ver {
+        60u32 => 0u32
+        80u32 => 1u32
+        90u32 => 2u32
+        100u32 => 3u32
+        110u32 => 4u32
+        120u32 => 5u32
+        140u32 => 6u32
+        _ => 6u32
+    }
+}
+
+priv fn idx_to_ver(idx: u32) -> u32 {
+    match idx {
+        0u32 => 60u32
+        1u32 => 80u32
+        2u32 => 90u32
+        3u32 => 100u32
+        4u32 => 110u32
+        5u32 => 120u32
+        _ => 140u32
+    }
+}
+
+priv fn logic_vidx(ver: u32) -> u32 {
+    match ver {
+        110u32 => 0u32
+        120u32 => 1u32
+        _ => 2u32
+    }
+}
+
+priv fn short_early(kind: u8) -> bool {
+    kind == EARLY_ALLOC || kind == EARLY_CAST || kind == EARLY_BAD_EXCEPTION
+        || kind == EARLY_BAD_TYPEID || kind == EARLY_NON_RTTI
+}
+
+/// Return byte size of `std::runtime_error` for CRT version `ver`.
+pub fn ex_runtime_error_size(ver: u32) -> u64 {
+    match ver {
+        60u32 => EX_HEADER_SIZE + 32u64
+        80u32 | 90u32 => EX_HEADER_SIZE + 40u64
+        _ => EX_HEADER_SIZE
+    }
+}
+
+/// Return byte size of derived runtime exception class (`regex_error` adds 8 B).
+pub fn ex_derived_size(ver: u32, kind: u8) -> u64 {
+    ex_runtime_error_size(ver) + if kind == DER_REGEX { 8u64 } else { 0u64 }
+}
+
+priv fn early_slot(ver: u32, kind: u8) -> u32 {
+    match ver {
+        60u32 => EX_EARLY60_BASE + (if kind < 14u8 { kind.to_u32() } else { 0u32 })
+        80u32 => EX_EARLY80_BASE + (if kind < 4u8 { kind.to_u32() } else { 0u32 })
+        _ => EX_EARLY90_BASE + (if kind < 4u8 { kind.to_u32() } else { 0u32 })
+    }
+}
+
+priv fn der_slot(ver: u32, kind: u8) -> u32 {
+    match kind {
+        DER_REGEX => if ver == 90u32 { EX_REGEX_90 } else { EX_REGEX_100 }
+        DER_OVERFLOW => if ver == 100u32 { EX_OVERFLOW_100 } else if ver == 110u32 { EX_OVERFLOW_110 } else { EX_OVERFLOW_120 }
+        DER_LOCK => if ver == 110u32 { EX_LOCK_110 } else { EX_LOCK_120 }
+        _ => if ver == 110u32 { EX_RES_110 } else { EX_RES_120 }
+    }
+}
+
+priv fn tr1_slot(ver: u32, weak: bool) -> u32 {
+    if weak { EX_TR1_WEAK_90 } else if ver == 90u32 { EX_TR1_FUNC_90 } else { EX_TR1_FUNC_100 }
+}
+
+priv fn pack_mt(op: u32, vidx: u32, sub: u32) -> u32 {
+    (op & 0xFFu32) | ((vidx & 0xFFu32) << 8u32) | ((sub & 0xFFu32) << 16u32)
+}
+
+priv fn alloc_mt(b: SlabBump, mut specs: Vec<u32>, spec: u32) -> Option<u64> {
+    for i in 0u64..specs.len() {
+        if specs[i] == spec {
+            return .Some(b.base + META_THUNK_OFFSET + i * META_THUNK_STRIDE)
+        }
+    }
+    let idx = specs.len()
+    if idx >= META_THUNK_COUNT { return .None }
+    specs.push(spec)
+    .Some(b.base + META_THUNK_OFFSET + idx * META_THUNK_STRIDE)
+}
+
+priv fn exc_type_name(ver: u32) -> str {
+    if ver == 60u32 { ".?AVexception@@" } else { ".?AVexception@std@@" }
+}
+
+priv fn init_exception_meta(
+    mut b: SlabBump,
+    mut tds: Vec<u64>,
+    ti_vptr: u64,
+    mut classes: Vec<ExClassMeta>,
+    mut specs: Vec<u32>,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(fb60) = alloc_mt(b, mut specs, pack_mt(MT_RAISE_FALLBACK60, 0u32, 0u32)) else { return false }
+    let .Some(unwind_ba60) = alloc_mt(b, mut specs, pack_mt(MT_UNWIND_ALLOC60, 0u32, 0u32)) else { return false }
+
+    // 1. Base std::exception (60..140)
+    for vi in 0u32..7u32 {
+        let ver = idx_to_ver(vi)
+        let .Some(dd) = alloc_mt(b, mut specs, pack_mt(MT_EXC_DEL_DTOR, vi, 0u32)) else { return false }
+        let .Some(wh) = alloc_mt(b, mut specs, pack_mt(MT_EXC_WHAT, vi, 0u32)) else { return false }
+        let .Some(cp) = alloc_mt(b, mut specs, pack_mt(MT_EXC_COPY, vi, 0u32)) else { return false }
+        let .Some(uw) = alloc_mt(b, mut specs, pack_mt(MT_EXC_UNWIND, vi, 0u32)) else { return false }
+        let names: [str; 1] = [exc_type_name(ver)]
+        let info = if ver == 60u32 {
+            let sl: [u64; 3] = [dd, wh, fb60]
+            let .Some((ri, _)) = emit_rtti_table(mut b, mut tds, ti_vptr, names, sl) else { return false }
+            ri
+        } else {
+            let sl: [u64; 2] = [dd, wh]
+            let .Some((ri, _)) = emit_rtti_table(mut b, mut tds, ti_vptr, names, sl) else { return false }
+            ri
+        }
+        let ce: [CatchEntry; 1] = [CatchEntry { td_va: info.first_td_va, size: 24u32, copy_va: cp }]
+        let .Some(ti) = emit_throw_info(mut b, ce, uw) else { return false }
+        classes[(EX_BASE_EXC + vi).to_u64()] = ExClassMeta { size: 24u32, td_va: info.first_td_va, vptr_va: info.vptr_va, throw_info_va: ti }
+    }
+
+    // 2. std::runtime_error (60..120)
+    for vi in 0u32..6u32 {
+        let ver = idx_to_ver(vi)
+        let sz = ex_runtime_error_size(ver).to_u32()
+        let .Some(dd) = alloc_mt(b, mut specs, pack_mt(MT_RT_DEL_DTOR, vi, 0u32)) else { return false }
+        let .Some(wh) = alloc_mt(b, mut specs, pack_mt(MT_RT_WHAT, vi, 0u32)) else { return false }
+        let .Some(cp) = alloc_mt(b, mut specs, pack_mt(MT_RT_COPY, vi, 0u32)) else { return false }
+        let .Some(uw) = alloc_mt(b, mut specs, pack_mt(MT_RT_UNWIND, vi, 0u32)) else { return false }
+        let .Some(ecp) = alloc_mt(b, mut specs, pack_mt(MT_EXC_COPY, vi, 0u32)) else { return false }
+        let names: [str; 2] = [".?AVruntime_error@std@@", exc_type_name(ver)]
+        let info = if ver == 60u32 {
+            let .Some(dr) = alloc_mt(b, mut specs, pack_mt(MT_EARLY_DORAISE60, 0u32, EARLY_RUNTIME.to_u32())) else { return false }
+            let sl: [u64; 3] = [dd, wh, dr]
+            let .Some((ri, _)) = emit_rtti_table(mut b, mut tds, ti_vptr, names, sl) else { return false }
+            ri
+        } else {
+            let sl: [u64; 2] = [dd, wh]
+            let .Some((ri, _)) = emit_rtti_table(mut b, mut tds, ti_vptr, names, sl) else { return false }
+            ri
+        }
+        let exc_td = classes[(EX_BASE_EXC + vi).to_u64()].td_va
+        let ce: [CatchEntry; 2] = [
+            CatchEntry { td_va: info.first_td_va, size: sz, copy_va: cp },
+            CatchEntry { td_va: exc_td, size: 24u32, copy_va: ecp },
+        ]
+        let .Some(ti) = emit_throw_info(mut b, ce, uw) else { return false }
+        classes[(EX_BASE_RT + vi).to_u64()] = ExClassMeta { size: sz, td_va: info.first_td_va, vptr_va: info.vptr_va, throw_info_va: ti }
+    }
+
+    // 3. std::logic_error & std::future_error (110, 120, 140)
+    let lvers: [u32; 3] = [110u32, 120u32, 140u32]
+    for li in 0u32..3u32 {
+        let ver = lvers[li.to_u64()]
+        let vi = ver_to_idx(ver)
+        let .Some(ldd) = alloc_mt(b, mut specs, pack_mt(MT_LOGIC_DEL_DTOR, vi, 0u32)) else { return false }
+        let .Some(ewh) = alloc_mt(b, mut specs, pack_mt(MT_EXC_WHAT, vi, 0u32)) else { return false }
+        let .Some(lcp) = alloc_mt(b, mut specs, pack_mt(MT_LOGIC_COPY, vi, 0u32)) else { return false }
+        let lnames: [str; 2] = [".?AVlogic_error@std@@", ".?AVexception@std@@"]
+        let lsl: [u64; 2] = [ldd, ewh]
+        let .Some((linfo, _)) = emit_rtti_table(mut b, mut tds, ti_vptr, lnames, lsl) else { return false }
+        classes[(EX_BASE_LOGIC + li).to_u64()] = ExClassMeta { size: 24u32, td_va: linfo.first_td_va, vptr_va: linfo.vptr_va, throw_info_va: 0u64 }
+
+        let .Some(fdd) = alloc_mt(b, mut specs, pack_mt(MT_FUT_DEL_DTOR, vi, 0u32)) else { return false }
+        let .Some(fwh) = alloc_mt(b, mut specs, pack_mt(MT_FUT_WHAT, vi, 0u32)) else { return false }
+        let .Some(fcp) = alloc_mt(b, mut specs, pack_mt(MT_FUT_COPY, vi, 0u32)) else { return false }
+        let .Some(ecp) = alloc_mt(b, mut specs, pack_mt(MT_EXC_COPY, vi, 0u32)) else { return false }
+        let uw_op = if ver == 140u32 { MT_EXC_UNWIND } else { MT_RT_UNWIND }
+        let .Some(fuw) = alloc_mt(b, mut specs, pack_mt(uw_op, vi, 0u32)) else { return false }
+        let fnames: [str; 3] = [".?AVfuture_error@std@@", ".?AVlogic_error@std@@", ".?AVexception@std@@"]
+        let fsl: [u64; 2] = [fdd, fwh]
+        let .Some((finfo, _)) = emit_rtti_table(mut b, mut tds, ti_vptr, fnames, fsl) else { return false }
+        let exc_td = classes[(EX_BASE_EXC + vi).to_u64()].td_va
+        let ce: [CatchEntry; 3] = [
+            CatchEntry { td_va: finfo.first_td_va, size: 40u32, copy_va: fcp },
+            CatchEntry { td_va: linfo.first_td_va, size: 24u32, copy_va: lcp },
+            CatchEntry { td_va: exc_td, size: 24u32, copy_va: ecp },
+        ]
+        let .Some(fti) = emit_throw_info(mut b, ce, fuw) else { return false }
+        classes[(EX_BASE_FUTURE + li).to_u64()] = ExClassMeta { size: 40u32, td_va: finfo.first_td_va, vptr_va: finfo.vptr_va, throw_info_va: fti }
+    }
+
+    // 4. std::system_error (110, 120) and std::_System_error (120)
+    if !init_system_error_meta(mut b, mut tds, ti_vptr, mut classes, mut specs) { return false }
+    // 5. Derived runtime classes (9) and TR1 classes (3)
+    if !init_derived_meta(mut b, mut tds, ti_vptr, mut classes, mut specs) { return false }
+    // 6. Early VC6/VC8/VC9 classes
+    if !init_early_meta(mut b, mut tds, ti_vptr, mut classes, mut specs, fb60, unwind_ba60) { return false }
+    true
+}
+
+priv fn init_system_error_meta(
+    mut b: SlabBump,
+    mut tds: Vec<u64>,
+    ti_vptr: u64,
+    mut classes: Vec<ExClassMeta>,
+    mut specs: Vec<u32>,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    // VC12 _System_error
+    let vi12 = ver_to_idx(120u32)
+    let .Some(dd12) = alloc_mt(b, mut specs, pack_mt(MT_SYS_DEL_DTOR, vi12, 0u32)) else { return false }
+    let .Some(wh12) = alloc_mt(b, mut specs, pack_mt(MT_RT_WHAT, vi12, 0u32)) else { return false }
+    let .Some(sbcp) = alloc_mt(b, mut specs, pack_mt(MT_SYSBASE_COPY, vi12, 0u32)) else { return false }
+    let sb_names: [str; 3] = [".?AV_System_error@std@@", ".?AVruntime_error@std@@", ".?AVexception@std@@"]
+    let sl12: [u64; 2] = [dd12, wh12]
+    let .Some((sb_info, _)) = emit_rtti_table(mut b, mut tds, ti_vptr, sb_names, sl12) else { return false }
+    classes[EX_SYSBASE_120.to_u64()] = ExClassMeta { size: 40u32, td_va: sb_info.first_td_va, vptr_va: sb_info.vptr_va, throw_info_va: 0u64 }
+
+    // VC11 system_error
+    let vi11 = ver_to_idx(110u32)
+    let .Some(dd11) = alloc_mt(b, mut specs, pack_mt(MT_SYS_DEL_DTOR, vi11, 0u32)) else { return false }
+    let .Some(wh11) = alloc_mt(b, mut specs, pack_mt(MT_RT_WHAT, vi11, 0u32)) else { return false }
+    let .Some(scp11) = alloc_mt(b, mut specs, pack_mt(MT_SYS_COPY, vi11, 0u32)) else { return false }
+    let .Some(rcp11) = alloc_mt(b, mut specs, pack_mt(MT_RT_COPY, vi11, 0u32)) else { return false }
+    let .Some(ecp11) = alloc_mt(b, mut specs, pack_mt(MT_EXC_COPY, vi11, 0u32)) else { return false }
+    let .Some(uw11) = alloc_mt(b, mut specs, pack_mt(MT_RT_UNWIND, vi11, 0u32)) else { return false }
+    let s11_names: [str; 3] = [".?AVsystem_error@std@@", ".?AVruntime_error@std@@", ".?AVexception@std@@"]
+    let sl11: [u64; 2] = [dd11, wh11]
+    let .Some((s11, _)) = emit_rtti_table(mut b, mut tds, ti_vptr, s11_names, sl11) else { return false }
+    let ce11: [CatchEntry; 3] = [
+        CatchEntry { td_va: s11.first_td_va, size: 40u32, copy_va: scp11 },
+        CatchEntry { td_va: classes[(EX_BASE_RT + vi11).to_u64()].td_va, size: 24u32, copy_va: rcp11 },
+        CatchEntry { td_va: classes[(EX_BASE_EXC + vi11).to_u64()].td_va, size: 24u32, copy_va: ecp11 },
+    ]
+    let .Some(ti11) = emit_throw_info(mut b, ce11, uw11) else { return false }
+    classes[EX_SYS_110.to_u64()] = ExClassMeta { size: 40u32, td_va: s11.first_td_va, vptr_va: s11.vptr_va, throw_info_va: ti11 }
+
+    // VC12 system_error (4-entry catchable chain via _System_error)
+    let .Some(scp12) = alloc_mt(b, mut specs, pack_mt(MT_SYS_COPY, vi12, 0u32)) else { return false }
+    let .Some(rcp12) = alloc_mt(b, mut specs, pack_mt(MT_RT_COPY, vi12, 0u32)) else { return false }
+    let .Some(ecp12) = alloc_mt(b, mut specs, pack_mt(MT_EXC_COPY, vi12, 0u32)) else { return false }
+    let .Some(uw12) = alloc_mt(b, mut specs, pack_mt(MT_RT_UNWIND, vi12, 0u32)) else { return false }
+    let s12_names: [str; 4] = [".?AVsystem_error@std@@", ".?AV_System_error@std@@", ".?AVruntime_error@std@@", ".?AVexception@std@@"]
+    let .Some((s12, _)) = emit_rtti_table(mut b, mut tds, ti_vptr, s12_names, sl12) else { return false }
+    let ce12: [CatchEntry; 4] = [
+        CatchEntry { td_va: s12.first_td_va, size: 40u32, copy_va: scp12 },
+        CatchEntry { td_va: sb_info.first_td_va, size: 40u32, copy_va: sbcp },
+        CatchEntry { td_va: classes[(EX_BASE_RT + vi12).to_u64()].td_va, size: 24u32, copy_va: rcp12 },
+        CatchEntry { td_va: classes[(EX_BASE_EXC + vi12).to_u64()].td_va, size: 24u32, copy_va: ecp12 },
+    ]
+    let .Some(ti12) = emit_throw_info(mut b, ce12, uw12) else { return false }
+    classes[EX_SYS_120.to_u64()] = ExClassMeta { size: 40u32, td_va: s12.first_td_va, vptr_va: s12.vptr_va, throw_info_va: ti12 }
+    true
+}
+
+priv fn init_derived_meta(
+    mut b: SlabBump,
+    mut tds: Vec<u64>,
+    ti_vptr: u64,
+    mut classes: Vec<ExClassMeta>,
+    mut specs: Vec<u32>,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let items: [(u32, u32, u8, str); 9] = [
+        (EX_REGEX_90, 90u32, DER_REGEX, ".?AVregex_error@tr1@std@@"),
+        (EX_REGEX_100, 100u32, DER_REGEX, ".?AVregex_error@tr1@std@@"),
+        (EX_OVERFLOW_100, 100u32, DER_OVERFLOW, ".?AVoverflow_error@std@@"),
+        (EX_OVERFLOW_110, 110u32, DER_OVERFLOW, ".?AVoverflow_error@std@@"),
+        (EX_OVERFLOW_120, 120u32, DER_OVERFLOW, ".?AVoverflow_error@std@@"),
+        (EX_LOCK_110, 110u32, DER_LOCK, ".?AVlock_error@threads@stdext@@"),
+        (EX_LOCK_120, 120u32, DER_LOCK, ".?AVlock_error@threads@stdext@@"),
+        (EX_RES_110, 110u32, DER_RESOURCE, ".?AVthread_resource_error@threads@stdext@@"),
+        (EX_RES_120, 120u32, DER_RESOURCE, ".?AVthread_resource_error@threads@stdext@@"),
+    ]
+    for i in 0u64..9u64 {
+        let (slot, ver, kind, ty) = items[i]
+        let vi = ver_to_idx(ver)
+        let sz = ex_derived_size(ver, kind).to_u32()
+        let rt_sz = ex_runtime_error_size(ver).to_u32()
+        let .Some(dd) = alloc_mt(b, mut specs, pack_mt(MT_DER_DEL_DTOR, vi, kind.to_u32())) else { return false }
+        let .Some(wh) = alloc_mt(b, mut specs, pack_mt(MT_RT_WHAT, vi, 0u32)) else { return false }
+        let .Some(cp) = alloc_mt(b, mut specs, pack_mt(MT_DER_COPY, vi, kind.to_u32())) else { return false }
+        let .Some(rcp) = alloc_mt(b, mut specs, pack_mt(MT_RT_COPY, vi, 0u32)) else { return false }
+        let .Some(ecp) = alloc_mt(b, mut specs, pack_mt(MT_EXC_COPY, vi, 0u32)) else { return false }
+        let .Some(uw) = alloc_mt(b, mut specs, pack_mt(MT_RT_UNWIND, vi, 0u32)) else { return false }
+        let names: [str; 3] = [ty.clone(), ".?AVruntime_error@std@@", ".?AVexception@std@@"]
+        let sl: [u64; 2] = [dd, wh]
+        let .Some((ri, _)) = emit_rtti_table(mut b, mut tds, ti_vptr, names, sl) else { return false }
+        let ce: [CatchEntry; 3] = [
+            CatchEntry { td_va: ri.first_td_va, size: sz, copy_va: cp },
+            CatchEntry { td_va: classes[(EX_BASE_RT + vi).to_u64()].td_va, size: rt_sz, copy_va: rcp },
+            CatchEntry { td_va: classes[(EX_BASE_EXC + vi).to_u64()].td_va, size: 24u32, copy_va: ecp },
+        ]
+        let .Some(ti) = emit_throw_info(mut b, ce, uw) else { return false }
+        classes[slot.to_u64()] = ExClassMeta { size: sz, td_va: ri.first_td_va, vptr_va: ri.vptr_va, throw_info_va: ti }
+    }
+    let tr1_items: [(u32, u32, u32, str); 3] = [
+        (EX_TR1_WEAK_90, 90u32, 1u32, ".?AVbad_weak_ptr@tr1@std@@"),
+        (EX_TR1_FUNC_90, 90u32, 0u32, ".?AVbad_function_call@tr1@std@@"),
+        (EX_TR1_FUNC_100, 100u32, 0u32, ".?AVbad_function_call@tr1@std@@"),
+    ]
+    for i in 0u64..3u64 {
+        let (slot, ver, weak, ty) = tr1_items[i]
+        let vi = ver_to_idx(ver)
+        let .Some(dd) = alloc_mt(b, mut specs, pack_mt(MT_EXC_DEL_DTOR, vi, 0u32)) else { return false }
+        let .Some(wh) = alloc_mt(b, mut specs, pack_mt(MT_TR1_WHAT, 0u32, weak)) else { return false }
+        let .Some(cp) = alloc_mt(b, mut specs, pack_mt(MT_TR1_COPY, vi, weak)) else { return false }
+        let .Some(ecp) = alloc_mt(b, mut specs, pack_mt(MT_EXC_COPY, vi, 0u32)) else { return false }
+        let .Some(uw) = alloc_mt(b, mut specs, pack_mt(MT_EXC_UNWIND, vi, 0u32)) else { return false }
+        let names: [str; 2] = [ty.clone(), ".?AVexception@std@@"]
+        let sl: [u64; 2] = [dd, wh]
+        let .Some((ri, _)) = emit_rtti_table(mut b, mut tds, ti_vptr, names, sl) else { return false }
+        let ce: [CatchEntry; 2] = [
+            CatchEntry { td_va: ri.first_td_va, size: 24u32, copy_va: cp },
+            CatchEntry { td_va: classes[(EX_BASE_EXC + vi).to_u64()].td_va, size: 24u32, copy_va: ecp },
+        ]
+        let .Some(ti) = emit_throw_info(mut b, ce, uw) else { return false }
+        classes[slot.to_u64()] = ExClassMeta { size: 24u32, td_va: ri.first_td_va, vptr_va: ri.vptr_va, throw_info_va: ti }
+    }
+    true
+}
+
+priv fn early_type_name(kind: u8) -> str {
+    match kind {
+        EARLY_LOGIC_ERROR => ".?AVlogic_error@std@@"
+        EARLY_LENGTH => ".?AVlength_error@std@@"
+        EARLY_BOUNDS => ".?AVout_of_range@std@@"
+        EARLY_INVALID => ".?AVinvalid_argument@std@@"
+        EARLY_RUNTIME => ".?AVruntime_error@std@@"
+        EARLY_RANGE => ".?AVrange_error@std@@"
+        EARLY_ALLOC => ".?AVbad_alloc@std@@"
+        EARLY_CAST => ".?AVbad_cast@std@@"
+        EARLY_BAD_EXCEPTION => ".?AVbad_exception@std@@"
+        EARLY_BAD_TYPEID => ".?AVbad_typeid@std@@"
+        EARLY_NON_RTTI => ".?AV__non_rtti_object@std@@"
+        EARLY_DOMAIN => ".?AVdomain_error@std@@"
+        EARLY_OVERFLOW => ".?AVoverflow_error@std@@"
+        _ => ".?AVunderflow_error@std@@"
+    }
+}
+
+priv fn init_early_meta(
+    mut b: SlabBump,
+    mut tds: Vec<u64>,
+    ti_vptr: u64,
+    mut classes: Vec<ExClassMeta>,
+    mut specs: Vec<u32>,
+    fb60: u64,
+    unwind_ba60: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    // Pass A: emit RTTI tables for VC6 (14), VC8 (4), VC9 (4)
+    let evers: [u32; 3] = [60u32, 80u32, 90u32]
+    for ei in 0u64..3u64 {
+        let ver = evers[ei]
+        let vi = ver_to_idx(ver)
+        let count: u8 = if ver == 60u32 { 14u8 } else { 4u8 }
+        let k: u8 = 0u8
+        while k < count {
+            if ver == 60u32 && k == EARLY_RUNTIME {
+                classes[early_slot(60u32, EARLY_RUNTIME).to_u64()] = classes[EX_BASE_RT.to_u64()]
+                k += 1u8
+                continue
+            }
+            let is_short = short_early(k)
+            let sz = if is_short { 24u32 } else { ex_runtime_error_size(ver).to_u32() }
+            let .Some(dd) = alloc_mt(b, mut specs, pack_mt(if is_short { MT_EXC_DEL_DTOR } else { MT_RT_DEL_DTOR }, vi, 0u32)) else { return false }
+            let .Some(wh) = alloc_mt(b, mut specs, pack_mt(if is_short { MT_EXC_WHAT } else { MT_RT_WHAT }, vi, 0u32)) else { return false }
+            let exc_n = exc_type_name(ver)
+            let ty = early_type_name(k)
+            let names: Vec<str> = Vec.with_capacity(3u64)
+            names.push(ty)
+            if k == EARLY_LENGTH || k == EARLY_BOUNDS || k == EARLY_INVALID || k == EARLY_DOMAIN {
+                names.push(".?AVlogic_error@std@@")
+            } else if k == EARLY_RANGE || k == EARLY_OVERFLOW || k == EARLY_UNDERFLOW {
+                names.push(".?AVruntime_error@std@@")
+            } else if k == EARLY_NON_RTTI {
+                names.push(".?AVbad_typeid@std@@")
+            }
+            names.push(exc_n)
+            let sl: Vec<u64> = Vec.with_capacity(3u64)
+            sl.push(dd)
+            sl.push(wh)
+            if ver == 60u32 {
+                if k == EARLY_INVALID {
+                    sl.push(fb60)
+                } else {
+                    let dr_k = if k == EARLY_NON_RTTI { EARLY_BAD_TYPEID } else { k }
+                    let .Some(dr) = alloc_mt(b, mut specs, pack_mt(MT_EARLY_DORAISE60, 0u32, dr_k.to_u32())) else { return false }
+                    sl.push(dr)
+                }
+            }
+            let .Some((ri, _)) = emit_rtti_table(mut b, mut tds, ti_vptr, names.view_of(), sl.view_of()) else { return false }
+            classes[early_slot(ver, k).to_u64()] = ExClassMeta { size: sz, td_va: ri.first_td_va, vptr_va: ri.vptr_va, throw_info_va: 0u64 }
+            k += 1u8
+        }
+    }
+    // Pass B: emit ThrowInfo chains
+    for ei in 0u64..3u64 {
+        let ver = evers[ei]
+        let vi = ver_to_idx(ver)
+        let exc_td = classes[(EX_BASE_EXC + vi).to_u64()].td_va
+        let rt_td = classes[(EX_BASE_RT + vi).to_u64()].td_va
+        let logic_td = classes[early_slot(ver, EARLY_LOGIC_ERROR).to_u64()].td_va
+        let rt_sz = ex_runtime_error_size(ver).to_u32()
+        let .Some(ecp) = alloc_mt(b, mut specs, pack_mt(MT_EXC_COPY, vi, 0u32)) else { return false }
+        let .Some(rcp) = alloc_mt(b, mut specs, pack_mt(MT_RT_COPY, vi, 0u32)) else { return false }
+        let .Some(lcp) = alloc_mt(b, mut specs, pack_mt(MT_EARLY_COPY, vi, EARLY_LOGIC_ERROR.to_u32())) else { return false }
+        let .Some(uw_rt) = alloc_mt(b, mut specs, pack_mt(MT_RT_UNWIND, vi, 0u32)) else { return false }
+        let .Some(uw_ex) = alloc_mt(b, mut specs, pack_mt(MT_EXC_UNWIND, vi, 0u32)) else { return false }
+        let count: u8 = if ver == 60u32 { 14u8 } else { 4u8 }
+        let k: u8 = 0u8
+        while k < count {
+            if ver == 60u32 && (k == EARLY_RUNTIME || k == EARLY_NON_RTTI) {
+                k += 1u8
+                continue
+            }
+            if ver != 60u32 && k == EARLY_LOGIC_ERROR {
+                k += 1u8
+                continue
+            }
+            let slot = early_slot(ver, k).to_u64()
+            let cur = classes[slot]
+            let .Some(cp) = alloc_mt(b, mut specs, pack_mt(MT_EARLY_COPY, vi, k.to_u32())) else { return false }
+            let ce: Vec<CatchEntry> = Vec.with_capacity(3u64)
+            ce.push(CatchEntry { td_va: cur.td_va, size: cur.size, copy_va: cp })
+            if k == EARLY_LENGTH || k == EARLY_BOUNDS || k == EARLY_INVALID || k == EARLY_DOMAIN {
+                ce.push(CatchEntry { td_va: logic_td, size: rt_sz, copy_va: lcp })
+            } else if k == EARLY_RANGE || k == EARLY_OVERFLOW || k == EARLY_UNDERFLOW {
+                ce.push(CatchEntry { td_va: rt_td, size: rt_sz, copy_va: rcp })
+            }
+            ce.push(CatchEntry { td_va: exc_td, size: 24u32, copy_va: ecp })
+            let uw = if ver == 60u32 && k == EARLY_ALLOC {
+                unwind_ba60
+            } else if short_early(k) {
+                uw_ex
+            } else {
+                uw_rt
+            }
+            let .Some(ti) = emit_throw_info(mut b, ce.view_of(), uw) else { return false }
+            classes[slot] = ExClassMeta { size: cur.size, td_va: cur.td_va, vptr_va: cur.vptr_va, throw_info_va: ti }
+            k += 1u8
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Public vtable / ThrowInfo lookup helpers
+// ---------------------------------------------------------------------------
+
+pub fn ex_vtable(state: MsvcpLegacyState, ver: u32, runtime_err: bool) -> u64 {
+    if !state.meta.ready { return 0u64 }
+    let vi = ver_to_idx(ver)
+    if runtime_err { state.meta.ex_classes[(EX_BASE_RT + vi).to_u64()].vptr_va } else { state.meta.ex_classes[(EX_BASE_EXC + vi).to_u64()].vptr_va }
+}
+
+pub fn ex_early_vtable(state: MsvcpLegacyState, ver: u32, kind: u8) -> u64 {
+    if !state.meta.ready { return 0u64 }
+    state.meta.ex_classes[early_slot(ver, kind).to_u64()].vptr_va
+}
+
+pub fn ex_derived_vtable(state: MsvcpLegacyState, ver: u32, kind: u8) -> u64 {
+    if !state.meta.ready { return 0u64 }
+    state.meta.ex_classes[der_slot(ver, kind).to_u64()].vptr_va
+}
+
+pub fn ex_future_vtable(state: MsvcpLegacyState, ver: u32) -> u64 {
+    if !state.meta.ready { return 0u64 }
+    state.meta.ex_classes[(EX_BASE_FUTURE + logic_vidx(ver)).to_u64()].vptr_va
+}
+
+pub fn ex_early_throw_info(state: MsvcpLegacyState, ver: u32, kind: u8) -> (u64, u64) {
+    if !state.meta.ready { return (0u64, 0u64) }
+    (state.meta.ex_classes[early_slot(ver, kind).to_u64()].throw_info_va, state.meta.base)
+}
+
+// ---------------------------------------------------------------------------
+// Base `std::exception` & `std::runtime_error` operations
+// ---------------------------------------------------------------------------
+
+pub fn ex_exception_init(
+    mut state: MsvcpLegacyState,
+    ver: u32,
+    dst: u64,
+    msg_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if dst == 0u64 || !state.meta.ready { return 0u64 }
+    let stored_msg: u64 = 0u64
+    let owned: i32 = 0i32
+    if msg_va != 0u64 {
+        let bytes = guest_read_cstr_bytes(msg_va, MAX_CSTR_SCAN)
+        let buf = host_alloc(mut state, bytes.len() + 1u64, false)
+        if buf == 0u64 {
+            let _ = ex_early_throw_bad_alloc(mut state, ver)
+            return 0u64
+        }
+        let _ = guest_write_bytes_z(buf, bytes.view_of())
+        stored_msg = buf
+        owned = 1i32
+    }
+    let _ = guest_wr_u64(dst + 0u64, ex_vtable(state, ver, false))
+    let _ = guest_wr_u64(dst + 8u64, stored_msg)
+    let _ = guest_wr_i32(dst + 16u64, owned)
+    dst
+}
+
+pub fn ex_exception_copy(
+    mut state: MsvcpLegacyState,
+    ver: u32,
+    dst: u64,
+    src: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if dst == 0u64 || src == 0u64 || dst == src { return dst }
+    let msg = guest_rd_u64(src + 8u64) ?? 0u64
+    let owned = if ver == 140u32 {
+        (guest_rd_u8(src + 16u64) ?? 0u8).to_i32()
+    } else {
+        guest_rd_i32(src + 16u64) ?? 0i32
+    }
+    if owned != 0i32 {
+        return ex_exception_init(mut state, ver, dst, msg)
+    }
+    let _ = guest_wr_u64(dst + 0u64, ex_vtable(state, ver, false))
+    let _ = guest_wr_u64(dst + 8u64, msg)
+    let _ = guest_wr_i32(dst + 16u64, 0i32)
+    dst
+}
+
+pub fn ex_exception_what(state: MsvcpLegacyState, this: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this != 0u64 {
+        let p = guest_rd_u64(this + 8u64) ?? 0u64
+        if p != 0u64 { return p }
+    }
+    if state.meta.ready { state.meta.str_unknown_exception } else { 0u64 }
+}
+
+pub fn ex_exception_dtor(
+    mut state: MsvcpLegacyState,
+    ver: u32,
+    this: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if this == 0u64 { return }
+    let msg = guest_rd_u64(this + 8u64) ?? 0u64
+    let owned = guest_rd_i32(this + 16u64) ?? 0i32
+    let _ = guest_wr_u64(this + 0u64, ex_vtable(state, ver, false))
+    let _ = guest_wr_u64(this + 8u64, 0u64)
+    let _ = guest_wr_i32(this + 16u64, 0i32)
+    if owned != 0i32 && msg != 0u64 {
+        host_free(mut state, msg)
+    }
+}
+
+pub fn ex_runtime_error_init(
+    mut state: MsvcpLegacyState,
+    ver: u32,
+    dst: u64,
+    msg_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if dst == 0u64 || !state.meta.ready { return 0u64 }
+    let base_msg = if ver == 60u32 { state.meta.str_empty } else if ver <= 90u32 { 0u64 } else { msg_va }
+    if ex_exception_init(mut state, ver, dst, base_msg) == 0u64 { return 0u64 }
+    if ver <= 90u32 {
+        let src = if msg_va == 0u64 { state.meta.str_empty } else { msg_va }
+        let bytes = guest_read_cstr_bytes(src, MAX_CSTR_SCAN)
+        let abi = string_abi(ver, 1u64)
+        if bstr_write_raw(mut state, abi, dst + EX_HEADER_SIZE, src, bytes.len()) == 0u64 {
+            ex_exception_dtor(mut state, ver, dst)
+            let _ = ex_early_throw_bad_alloc(mut state, ver)
+            return 0u64
+        }
+    }
+    let _ = guest_wr_u64(dst, ex_vtable(state, ver, true))
+    dst
+}
+
+pub fn ex_runtime_error_copy(
+    mut state: MsvcpLegacyState,
+    ver: u32,
+    dst: u64,
+    src: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if dst == 0u64 || src == 0u64 || dst == src { return dst }
+    if ex_exception_copy(mut state, ver, dst, src) == 0u64 { return 0u64 }
+    if ver <= 90u32 {
+        let abi = string_abi(ver, 1u64)
+        if bstr_copy_construct(mut state, abi, dst + EX_HEADER_SIZE, src + EX_HEADER_SIZE) == 0u64 {
+            ex_exception_dtor(mut state, ver, dst)
+            let _ = ex_early_throw_bad_alloc(mut state, ver)
+            return 0u64
+        }
+    }
+    let _ = guest_wr_u64(dst, ex_vtable(state, ver, true))
+    dst
+}
+
+pub fn ex_runtime_error_what(state: MsvcpLegacyState, ver: u32, this: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if ver <= 90u32 && this != 0u64 {
+        return bstr_unit_ptr(state, string_abi(ver, 1u64), this + EX_HEADER_SIZE)
+    }
+    ex_exception_what(state, this)
+}
+
+pub fn ex_runtime_error_dtor(
+    mut state: MsvcpLegacyState,
+    ver: u32,
+    this: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if this == 0u64 { return }
+    if ver <= 90u32 {
+        bstr_destroy_units(mut state, string_abi(ver, 1u64), this + EX_HEADER_SIZE)
+    }
+    ex_exception_dtor(mut state, ver, this)
+}
+
+priv fn ex_deleting_dtor_helper(
+    mut state: MsvcpLegacyState,
+    ver: u32,
+    this: u64,
+    flags: u32,
+    elem_size: u64,
+    is_rt: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if this == 0u64 { return 0u64 }
+    if (flags & 2u32) != 0u32 {
+        let .Some((cookie, count)) = rtti_deleting_dtor_array_bounds(state, this, elem_size) else { return 0u64 }
+        let i = count
+        while i > 0u64 {
+            i -= 1u64
+            let p = this + i * elem_size
+            if is_rt { ex_runtime_error_dtor(mut state, ver, p) } else { ex_exception_dtor(mut state, ver, p) }
+        }
+        host_free(mut state, cookie)
+    } else {
+        if is_rt { ex_runtime_error_dtor(mut state, ver, this) } else { ex_exception_dtor(mut state, ver, this) }
+        if (flags & 1u32) != 0u32 {
+            host_free(mut state, this)
+        }
+    }
+    this
+}
+
+// ---------------------------------------------------------------------------
+// `future_error`, `system_error`, categories (`legacy/exceptions.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn ex_future_map(state: MsvcpLegacyState, ver: u32, code: i32) -> u64 {
+    if !state.meta.ready { return 0u64 }
+    let shift: i32 = if ver != 110u32 { 1i32 } else { 0i32 }
+    if code < shift { return 0u64 }
+    match code - shift {
+        0i32 => state.meta.str_broken_promise
+        1i32 => state.meta.str_future_retrieved
+        2i32 => state.meta.str_promise_satisfied
+        3i32 => state.meta.str_no_state
+        _ => 0u64
+    }
+}
+
+pub fn ex_future_what(state: MsvcpLegacyState, ver: u32, this: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this == 0u64 { return 0u64 }
+    let code = guest_rd_i32(this + EX_HEADER_SIZE) ?? 0i32
+    ex_future_map(state, ver, code)
+}
+
+pub fn ex_make_future(
+    mut state: MsvcpLegacyState,
+    ver: u32,
+    dst: u64,
+    val: i32,
+    cat_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if dst == 0u64 || !state.meta.ready { return }
+    let vt = ex_future_vtable(state, ver)
+    if ver == 140u32 {
+        let _ = guest_wr_u64(dst + 0u64, vt)
+        let _ = guest_wr_u64(dst + 8u64, state.meta.str_empty)
+        let _ = guest_wr_u64(dst + 16u64, 0u64)
+    } else {
+        let _ = ex_exception_init(mut state, ver, dst, state.meta.str_empty)
+        let _ = guest_wr_u64(dst + 0u64, vt)
+    }
+    let _ = guest_wr_i32(dst + EX_HEADER_SIZE, val)
+    let _ = guest_wr_u32(dst + EX_HEADER_SIZE + 4u64, 0u32)
+    let _ = guest_wr_u64(dst + EX_HEADER_SIZE + 8u64, cat_va)
+}
+
+pub fn ex_future_copy(
+    mut state: MsvcpLegacyState,
+    ver: u32,
+    dst: u64,
+    src: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if dst == 0u64 || src == 0u64 || dst == src { return dst }
+    if ex_exception_copy(mut state, ver, dst, src) == 0u64 { return 0u64 }
+    let val = guest_rd_i32(src + EX_HEADER_SIZE) ?? 0i32
+    let cat = guest_rd_u64(src + EX_HEADER_SIZE + 8u64) ?? 0u64
+    let _ = guest_wr_i32(dst + EX_HEADER_SIZE, val)
+    let _ = guest_wr_u32(dst + EX_HEADER_SIZE + 4u64, 0u32)
+    let _ = guest_wr_u64(dst + EX_HEADER_SIZE + 8u64, cat)
+    let _ = guest_wr_u64(dst + 0u64, ex_future_vtable(state, ver))
+    dst
+}
+
+pub fn ex_throw_future_error(
+    mut state: MsvcpLegacyState,
+    ver: u32,
+    ec_va: u64,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if ec_va == 0u64 || !state.meta.ready {
+        stage_exception(mut state, 0xC000_0409u32, 1u32, 0u32, 0u64, 0u64, 0u64, 0u64, false, "terminate", "null error_code")
+        return DispatchResult.from_throw()
+    }
+    let val = guest_rd_i32(ec_va) ?? 0i32
+    let cat = guest_rd_u64(ec_va + 8u64) ?? 0u64
+    let obj = host_alloc(mut state, EX_CODE_SIZE, true)
+    if obj == 0u64 { return ex_early_throw_bad_alloc(mut state, ver) }
+    ex_make_future(mut state, ver, obj, val, cat)
+    let ti = state.meta.ex_classes[(EX_BASE_FUTURE + logic_vidx(ver)).to_u64()].throw_info_va
+    stage_cxx_exception(mut state, obj, ti, state.meta.base, "future_error", "future_error")
+    DispatchResult.from_throw()
+}
+
+pub fn ex_xruntime_error(
+    mut state: MsvcpLegacyState,
+    ver: u32,
+    msg_va: u64,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let sz = ex_runtime_error_size(ver)
+    let obj = host_alloc(mut state, sz, true)
+    if obj == 0u64 { return ex_early_throw_bad_alloc(mut state, ver) }
+    if ex_runtime_error_init(mut state, ver, obj, msg_va) == 0u64 {
+        host_free(mut state, obj)
+        return ex_early_throw_bad_alloc(mut state, ver)
+    }
+    let vi = ver_to_idx(ver)
+    let ti = state.meta.ex_classes[(EX_BASE_RT + vi).to_u64()].throw_info_va
+    stage_cxx_exception(mut state, obj, ti, state.meta.base, "runtime_error", guest_read_cstr_lossy(msg_va))
+    DispatchResult.from_throw()
+}
+
+pub fn ex_generic_category100(state: MsvcpLegacyState) -> u64 {
+    if state.meta.ready { state.meta.va_cat_generic100 } else { 0u64 }
+}
+
+pub fn ex_system_category100(state: MsvcpLegacyState) -> u64 {
+    if state.meta.ready { state.meta.va_cat_system100 } else { 0u64 }
+}
+
+pub fn ex_category_name100(this: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this == 0u64 { return 0u64 }
+    guest_rd_u64(this + 8u64) ?? 0u64
+}
+
+pub fn ex_category_message(
+    mut state: MsvcpLegacyState,
+    ver: u32,
+    dst: u64,
+    code: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if dst == 0u64 { return 0u64 }
+    let text = syserror_str(code)
+    let raw = std.bytes.of_str(text)
+    let abi = if ver == 100u32 { string_abi(100u32, 1u64) } else { string_abi(140u32, 1u64) }
+    bstr_write_bytes(mut state, abi, dst, raw.view_of())
+}
+
+pub fn ex_equivalent_code(this: u64, code_va: u64, condition: i32) -> u8 needs { port_guest_mem.GuestMemSys } {
+    if this == 0u64 || code_va == 0u64 { return 0u8 }
+    let val = guest_rd_i32(code_va) ?? 0i32
+    let cat = guest_rd_u64(code_va + 8u64) ?? 0u64
+    if val == condition && cat == this { 1u8 } else { 0u8 }
+}
+
+pub fn ex_equivalent_condition(
+    mut state: MsvcpLegacyState,
+    this: u64,
+    value: i32,
+    cond_va: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if this == 0u64 || cond_va == 0u64 { return 0u8 }
+    let vt = guest_rd_u64(this) ?? 0u64
+    if vt == 0u64 { return 0u8 }
+    let method = guest_rd_u64(vt + 24u64) ?? 0u64
+    if method == 0u64 { return 0u8 }
+    let tmp = local_alloc(mut state, 16u64, true)
+    if tmp == 0u64 { return 0u8 }
+    let _ = (try MsvcpLegacyHost.call_guest(method, this, tmp, value.cast_unsigned().to_u64(), 0u64)).is_ok()
+    let aval = guest_rd_i32(tmp) ?? 0i32
+    let acat = guest_rd_u64(tmp + 8u64) ?? 0u64
+    local_free(mut state, tmp)
+    ex_equivalent_code(acat, cond_va, aval)
+}
+
+pub fn ex_system_condition100(state: MsvcpLegacyState, this: u64, dst: u64, value: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dst != 0u64 {
+        let mapped = win32_msvcp.winerror_map(value)
+        let (val, cat) = if mapped == 0i32 { (value, this) } else { (mapped, ex_generic_category100(state)) }
+        let _ = guest_wr_i32(dst, val)
+        let _ = guest_wr_u32(dst + 4u64, 0u32)
+        let _ = guest_wr_u64(dst + 8u64, cat)
+    }
+    dst
+}
+
+pub fn ex_make_system_error(
+    mut state: MsvcpLegacyState,
+    ver: u32,
+    obj: u64,
+    value: i32,
+) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if obj == 0u64 || !state.meta.ready { return }
+    let text = syserror_str(value)
+    let combined = if ver == 110u32 { text.clone() } else { "${text}: ${text}" }
+    let tmp = alloc_cstr(mut state, combined)
+    let _ = ex_runtime_error_init(mut state, ver, obj, tmp)
+    host_free(mut state, tmp)
+    let slot = if ver == 110u32 { EX_SYS_110 } else { EX_SYS_120 }
+    let cat = if ver == 110u32 { state.meta.va_cat_generic110 } else { state.meta.va_cat_generic120 }
+    let _ = guest_wr_u64(obj + 0u64, state.meta.ex_classes[slot.to_u64()].vptr_va)
+    let _ = guest_wr_i32(obj + EX_HEADER_SIZE, value)
+    let _ = guest_wr_u32(obj + EX_HEADER_SIZE + 4u64, 0u32)
+    let _ = guest_wr_u64(obj + EX_HEADER_SIZE + 8u64, cat)
+}
+
+pub fn ex_throw_c_error(
+    mut state: MsvcpLegacyState,
+    ver: u32,
+    code: i32,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    match code {
+        1i32 | 2i32 => ex_throw_cpp_error(mut state, ver, 6i32)
+        3i32 => ex_throw_cpp_error(mut state, ver, 0i32)
+        4i32 => ex_throw_cpp_error(mut state, ver, 1i32)
+        _ => DispatchResult.from_u64(0u64)
+    }
+}
+
+pub fn ex_throw_cpp_error(
+    mut state: MsvcpLegacyState,
+    ver: u32,
+    code: i32,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if code < 0i32 || code >= 7i32 || !state.meta.ready {
+        stage_exception(mut state, 0xC000_0409u32, 1u32, 0u32, 0u64, 0u64, 0u64, 0u64, false, "abort", "invalid thread error")
+        return DispatchResult.from_throw()
+    }
+    let val = THREAD_ERRORS[code.cast_unsigned().to_u64()]
+    let obj = host_alloc(mut state, EX_CODE_SIZE, true)
+    if obj == 0u64 { return ex_early_throw_bad_alloc(mut state, ver) }
+    ex_make_system_error(mut state, ver, obj, val)
+    let slot = if ver == 110u32 { EX_SYS_110 } else { EX_SYS_120 }
+    let ti = state.meta.ex_classes[slot.to_u64()].throw_info_va
+    stage_cxx_exception(mut state, obj, ti, state.meta.base, "system_error", syserror_str(val))
+    DispatchResult.from_throw()
+}
+
+pub fn ex_throw_empty(
+    mut state: MsvcpLegacyState,
+    ver: u32,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if !state.meta.ready { return DispatchResult.from_throw() }
+    let obj = host_alloc(mut state, EX_HEADER_SIZE, true)
+    if obj == 0u64 { return ex_early_throw_bad_alloc(mut state, ver) }
+    if ver == 140u32 {
+        let _ = guest_wr_u64(obj + 0u64, ex_vtable(state, 140u32, false))
+        let _ = guest_wr_u64(obj + 8u64, state.meta.str_bad_exception)
+        let _ = guest_wr_u64(obj + 16u64, 0u64)
+    } else {
+        let _ = ex_exception_init(mut state, ver, obj, state.meta.str_bad_exception)
+    }
+    let vi = ver_to_idx(ver)
+    let ti = state.meta.ex_classes[(EX_BASE_EXC + vi).to_u64()].throw_info_va
+    stage_cxx_exception(mut state, obj, ti, state.meta.base, "exception", "bad exception")
+    DispatchResult.from_throw()
+}
+
+// ---------------------------------------------------------------------------
+// Derived & TR1 exceptions (`legacy/exceptions/derived.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn ex_derived_set(state: MsvcpLegacyState, ver: u32, kind: u8, obj: u64, code: i32) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u64(obj, ex_derived_vtable(state, ver, kind))
+    if kind == DER_REGEX {
+        let _ = guest_wr_i32(obj + ex_runtime_error_size(ver), code)
+    }
+}
+
+pub fn ex_derived_copy(
+    mut state: MsvcpLegacyState,
+    ver: u32,
+    kind: u8,
+    dst: u64,
+    src: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if dst == 0u64 || src == 0u64 || dst == src { return dst }
+    let obj = ex_runtime_error_copy(mut state, ver, dst, src)
+    if obj != 0u64 {
+        let code = if kind == DER_REGEX { guest_rd_i32(src + ex_runtime_error_size(ver)) ?? 0i32 } else { 0i32 }
+        ex_derived_set(state, ver, kind, obj, code)
+    }
+    obj
+}
+
+priv fn raise_derived(
+    mut state: MsvcpLegacyState,
+    ver: u32,
+    kind: u8,
+    msg_va: u64,
+    code: i32,
+    tag: str,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if !state.meta.ready { return DispatchResult.from_throw() }
+    let sz = ex_derived_size(ver, kind)
+    let obj = host_alloc(mut state, sz, true)
+    if obj == 0u64 { return ex_early_throw_bad_alloc(mut state, ver) }
+    let _ = ex_runtime_error_init(mut state, ver, obj, msg_va)
+    ex_derived_set(state, ver, kind, obj, code)
+    let ti = state.meta.ex_classes[der_slot(ver, kind).to_u64()].throw_info_va
+    stage_cxx_exception(mut state, obj, ti, state.meta.base, tag, guest_read_cstr_lossy(msg_va))
+    DispatchResult.from_throw()
+}
+
+pub fn ex_derived_regex(mut state: MsvcpLegacyState, ver: u32, code: i32) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    raise_derived(mut state, ver, DER_REGEX, state.meta.str_regex_error, code, "regex_error")
+}
+
+pub fn ex_derived_overflow(mut state: MsvcpLegacyState, ver: u32, msg_va: u64) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    raise_derived(mut state, ver, DER_OVERFLOW, msg_va, 0i32, "overflow_error")
+}
+
+pub fn ex_derived_lock(mut state: MsvcpLegacyState, ver: u32) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    raise_derived(mut state, ver, DER_LOCK, state.meta.str_lock_error, 0i32, "lock_error")
+}
+
+pub fn ex_derived_resource(mut state: MsvcpLegacyState, ver: u32) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    raise_derived(mut state, ver, DER_RESOURCE, state.meta.str_thread_resource_error, 0i32, "thread_resource_error")
+}
+
+pub fn ex_derived_throw_tr1(mut state: MsvcpLegacyState, ver: u32, weak: bool) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if !state.meta.ready { return DispatchResult.from_throw() }
+    let obj = host_alloc(mut state, EX_HEADER_SIZE, true)
+    if obj == 0u64 { return ex_early_throw_bad_alloc(mut state, ver) }
+    let _ = ex_exception_init(mut state, ver, obj, 0u64)
+    let cm = state.meta.ex_classes[tr1_slot(ver, weak).to_u64()]
+    let _ = guest_wr_u64(obj, cm.vptr_va)
+    let name = if weak { "bad_weak_ptr" } else { "bad_function_call" }
+    stage_cxx_exception(mut state, obj, cm.throw_info_va, state.meta.base, name, name)
+    DispatchResult.from_throw()
+}
+
+// ---------------------------------------------------------------------------
+// Early VC6-VC9 exceptions (`legacy/exceptions/early.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn ex_early_init(
+    mut state: MsvcpLegacyState,
+    ver: u32,
+    kind: u8,
+    dst: u64,
+    msg_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let res = if short_early(kind) {
+        ex_exception_init(mut state, ver, dst, msg_va)
+    } else {
+        ex_runtime_error_init(mut state, ver, dst, msg_va)
+    }
+    if res != 0u64 {
+        let _ = guest_wr_u64(dst, ex_early_vtable(state, ver, kind))
+    }
+    res
+}
+
+pub fn ex_early_copy(
+    mut state: MsvcpLegacyState,
+    ver: u32,
+    kind: u8,
+    dst: u64,
+    src: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if dst == 0u64 || src == 0u64 || dst == src { return dst }
+    let res = if short_early(kind) {
+        ex_exception_copy(mut state, ver, dst, src)
+    } else {
+        ex_runtime_error_copy(mut state, ver, dst, src)
+    }
+    if res != 0u64 {
+        let _ = guest_wr_u64(dst, ex_early_vtable(state, ver, kind))
+    }
+    res
+}
+
+pub fn ex_early_assign60(
+    mut state: MsvcpLegacyState,
+    kind: u8,
+    dst: u64,
+    src: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if dst == 0u64 || src == 0u64 || dst == src { return dst }
+    if short_early(kind) {
+        ex_exception_dtor(mut state, 60u32, dst)
+    } else {
+        ex_runtime_error_dtor(mut state, 60u32, dst)
+    }
+    ex_early_copy(mut state, 60u32, kind, dst, src)
+}
+
+pub fn ex_early_string_ctor60(
+    mut state: MsvcpLegacyState,
+    kind: u8,
+    dst: u64,
+    text_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if dst == 0u64 || text_va == 0u64 || !state.meta.ready { return 0u64 }
+    let _ = ex_exception_init(mut state, 60u32, dst, state.meta.str_empty)
+    if bstr_copy_construct(mut state, string_abi(60u32, 1u64), dst + EX_HEADER_SIZE, text_va) == 0u64 {
+        ex_exception_dtor(mut state, 60u32, dst)
+        let _ = ex_early_throw_bad_alloc(mut state, 60u32)
+        return 0u64
+    }
+    let _ = guest_wr_u64(dst, ex_early_vtable(state, 60u32, kind))
+    dst
+}
+
+pub fn ex_early_default_ctor60(
+    mut state: MsvcpLegacyState,
+    kind: u8,
+    dst: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let msg = if kind == EARLY_ALLOC { state.meta.str_bad_alloc } else { state.meta.str_bad_cast }
+    ex_early_init(mut state, 60u32, kind, dst, msg)
+}
+
+pub fn ex_early_init_default60(
+    mut state: MsvcpLegacyState,
+    kind: u8,
+    dst: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let msg = if kind == EARLY_BAD_EXCEPTION { state.meta.str_bad_exception } else { state.meta.str_bad_typeid }
+    let _ = ex_early_init(mut state, 60u32, kind, dst, msg)
+}
+
+priv fn raise_early_string(
+    mut state: MsvcpLegacyState,
+    ver: u32,
+    kind: u8,
+    msg_va: u64,
+    tag: str,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if !state.meta.ready { return DispatchResult.from_throw() }
+    let eff_ver = if ver == 60u32 || ver == 80u32 || ver == 90u32 { ver } else { 90u32 }
+    let sz = ex_runtime_error_size(eff_ver)
+    let obj = host_alloc(mut state, sz, true)
+    if obj == 0u64 { return ex_early_throw_bad_alloc(mut state, eff_ver) }
+    if ex_early_init(mut state, eff_ver, kind, obj, msg_va) == 0u64 {
+        host_free(mut state, obj)
+        return ex_early_throw_bad_alloc(mut state, eff_ver)
+    }
+    let ti = state.meta.ex_classes[early_slot(eff_ver, kind).to_u64()].throw_info_va
+    stage_cxx_exception(mut state, obj, ti, state.meta.base, tag, guest_read_cstr_lossy(msg_va))
+    DispatchResult.from_throw()
+}
+
+pub fn ex_early_throw_length_error(mut state: MsvcpLegacyState, ver: u32, msg_va: u64) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    raise_early_string(mut state, ver, EARLY_LENGTH, msg_va, "length_error")
+}
+
+pub fn ex_early_throw_out_of_range(mut state: MsvcpLegacyState, ver: u32, msg_va: u64) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    raise_early_string(mut state, ver, EARLY_BOUNDS, msg_va, "out_of_range")
+}
+
+pub fn ex_early_tr1_invalid(mut state: MsvcpLegacyState, msg_va: u64) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    raise_early_string(mut state, 90u32, EARLY_INVALID, msg_va, "invalid_argument")
+}
+
+pub fn ex_early_tr1_out_of_range(mut state: MsvcpLegacyState) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    raise_early_string(mut state, 90u32, EARLY_BOUNDS, state.meta.str_invalid_array_sub, "out_of_range")
+}
+
+pub fn ex_early_xlen(mut state: MsvcpLegacyState, ver: u32) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    raise_early_string(mut state, ver, EARLY_LENGTH, state.meta.str_string_too_long, "length_error")
+}
+
+pub fn ex_early_xran(mut state: MsvcpLegacyState, ver: u32) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    raise_early_string(mut state, ver, EARLY_BOUNDS, state.meta.str_invalid_string_pos, "out_of_range")
+}
+
+pub fn ex_early_xinvarg(mut state: MsvcpLegacyState, ver: u32) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    raise_early_string(mut state, ver, EARLY_INVALID, state.meta.str_invalid_string_arg, "invalid_argument")
+}
+
+pub fn ex_early_throw_bad_alloc(
+    mut state: MsvcpLegacyState,
+    ver: u32,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if !state.meta.ready { return DispatchResult.from_throw() }
+    let obj = local_alloc(mut state, EX_HEADER_SIZE, true)
+    let target = if obj != 0u64 {
+        obj
+    } else if !state.emergency_bad_alloc_busy {
+        state.emergency_bad_alloc_busy = true
+        state.meta.va_emergency_ba60
+    } else {
+        stage_exception(mut state, 0xC000_0409u32, 1u32, 0u32, 0u64, 0u64, 0u64, 0u64, false, "terminate", "bad_alloc")
+        return DispatchResult.from_throw()
+    }
+    let cm = if ver == 60u32 {
+        state.meta.ex_classes[early_slot(60u32, EARLY_ALLOC).to_u64()]
+    } else {
+        state.meta.ex_classes[(EX_BASE_EXC + ver_to_idx(ver)).to_u64()]
+    }
+    let owned_msg = alloc_cstr(mut state, "bad allocation")
+    let msg_va = if owned_msg != 0u64 { owned_msg } else { state.meta.str_bad_alloc }
+    let owned: i32 = if owned_msg != 0u64 { 1i32 } else { 0i32 }
+    let _ = guest_wr_u64(target + 0u64, cm.vptr_va)
+    let _ = guest_wr_u64(target + 8u64, msg_va)
+    let _ = guest_wr_i32(target + 16u64, owned)
+    stage_cxx_exception(mut state, target, cm.throw_info_va, state.meta.base, "bad_alloc", "bad allocation")
+    DispatchResult.from_throw()
+}
+
+pub fn ex_early_doraise60(
+    mut state: MsvcpLegacyState,
+    kind: u8,
+    this: u64,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if this == 0u64 || !state.meta.ready { return DispatchResult.from_u64(0u64) }
+    let sz = if short_early(kind) { EX_HEADER_SIZE } else { ex_runtime_error_size(60u32) }
+    let obj = host_alloc(mut state, sz, true)
+    if obj == 0u64 { return ex_early_throw_bad_alloc(mut state, 60u32) }
+    if ex_early_copy(mut state, 60u32, kind, obj, this) == 0u64 {
+        host_free(mut state, obj)
+        return ex_early_throw_bad_alloc(mut state, 60u32)
+    }
+    let ti = state.meta.ex_classes[early_slot(60u32, kind).to_u64()].throw_info_va
+    stage_cxx_exception(mut state, obj, ti, state.meta.base, "doraise60", "doraise60")
+    DispatchResult.from_throw()
+}
+
+/// Dispatch an exception `META_THUNK` index (for `ThrowInfo` and exception vtables).
+pub fn dispatch_exception_meta_thunk(
+    mut state: MsvcpLegacyState,
+    idx: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if !state.meta.ready || idx.to_u64() >= state.meta.meta_thunk_specs.len() { return .None }
+    let spec = state.meta.meta_thunk_specs[idx.to_u64()]
+    let op = spec & 0xFFu32
+    let vi = (spec >> 8u32) & 0xFFu32
+    let sub = (spec >> 16u32) & 0xFFu32
+    let ver = idx_to_ver(vi)
+    let flags = low_u32(a.rdx)
+    match op {
+        MT_EXC_DEL_DTOR => .Some(DispatchResult.from_u64(ex_deleting_dtor_helper(mut state, ver, a.rcx, flags, EX_HEADER_SIZE, false)))
+        MT_EXC_WHAT => .Some(DispatchResult.from_u64(ex_exception_what(state, a.rcx)))
+        MT_EXC_COPY => .Some(DispatchResult.from_u64(ex_exception_copy(mut state, ver, a.rcx, a.rdx)))
+        MT_EXC_UNWIND => {
+            if a.rcx != 0u64 {
+                ex_exception_dtor(mut state, ver, a.rcx)
+                host_free(mut state, a.rcx)
+            }
+            .Some(DispatchResult.from_u64(0u64))
+        }
+        MT_RT_DEL_DTOR => .Some(DispatchResult.from_u64(ex_deleting_dtor_helper(mut state, ver, a.rcx, flags, ex_runtime_error_size(ver), true)))
+        MT_RT_WHAT => .Some(DispatchResult.from_u64(ex_runtime_error_what(state, ver, a.rcx)))
+        MT_RT_COPY => .Some(DispatchResult.from_u64(ex_runtime_error_copy(mut state, ver, a.rcx, a.rdx)))
+        MT_RT_UNWIND => {
+            if a.rcx != 0u64 {
+                ex_runtime_error_dtor(mut state, ver, a.rcx)
+                host_free(mut state, a.rcx)
+            }
+            .Some(DispatchResult.from_u64(0u64))
+        }
+        MT_LOGIC_DEL_DTOR => .Some(DispatchResult.from_u64(ex_deleting_dtor_helper(mut state, ver, a.rcx, flags, EX_HEADER_SIZE, false)))
+        MT_LOGIC_COPY => {
+            let r = ex_exception_copy(mut state, ver, a.rcx, a.rdx)
+            if r != 0u64 && a.rcx != a.rdx {
+                let _ = guest_wr_u64(a.rcx, state.meta.ex_classes[(EX_BASE_LOGIC + logic_vidx(ver)).to_u64()].vptr_va)
+            }
+            .Some(DispatchResult.from_u64(r))
+        }
+        MT_FUT_DEL_DTOR => .Some(DispatchResult.from_u64(ex_deleting_dtor_helper(mut state, ver, a.rcx, flags, EX_CODE_SIZE, false)))
+        MT_FUT_WHAT => .Some(DispatchResult.from_u64(ex_future_what(state, ver, a.rcx)))
+        MT_FUT_COPY => .Some(DispatchResult.from_u64(ex_future_copy(mut state, ver, a.rcx, a.rdx)))
+        MT_SYS_DEL_DTOR => .Some(DispatchResult.from_u64(ex_deleting_dtor_helper(mut state, ver, a.rcx, flags, EX_CODE_SIZE, true)))
+        MT_SYS_COPY => {
+            let r = ex_runtime_error_copy(mut state, ver, a.rcx, a.rdx)
+            if r != 0u64 && a.rcx != a.rdx {
+                let _ = guest_copy(a.rcx + EX_HEADER_SIZE, a.rdx + EX_HEADER_SIZE, 16u64)
+                let slot = if ver == 110u32 { EX_SYS_110 } else { EX_SYS_120 }
+                let _ = guest_wr_u64(a.rcx, state.meta.ex_classes[slot.to_u64()].vptr_va)
+            }
+            .Some(DispatchResult.from_u64(r))
+        }
+        MT_SYSBASE_COPY => {
+            let r = ex_runtime_error_copy(mut state, 120u32, a.rcx, a.rdx)
+            if r != 0u64 && a.rcx != a.rdx {
+                let _ = guest_copy(a.rcx + EX_HEADER_SIZE, a.rdx + EX_HEADER_SIZE, 16u64)
+                let _ = guest_wr_u64(a.rcx, state.meta.ex_classes[EX_SYSBASE_120.to_u64()].vptr_va)
+            }
+            .Some(DispatchResult.from_u64(r))
+        }
+        MT_DER_DEL_DTOR => .Some(DispatchResult.from_u64(ex_deleting_dtor_helper(mut state, ver, a.rcx, flags, ex_derived_size(ver, low_u8(sub.to_u64())), true)))
+        MT_DER_COPY => .Some(DispatchResult.from_u64(ex_derived_copy(mut state, ver, low_u8(sub.to_u64()), a.rcx, a.rdx)))
+        MT_TR1_WHAT => .Some(DispatchResult.from_u64(if sub != 0u32 { state.meta.str_tr1_bad_weak_ptr } else { state.meta.str_bad_function_call }))
+        MT_TR1_COPY => {
+            let r = ex_exception_copy(mut state, ver, a.rcx, a.rdx)
+            if r != 0u64 && a.rcx != a.rdx {
+                let _ = guest_wr_u64(a.rcx, state.meta.ex_classes[tr1_slot(ver, sub != 0u32).to_u64()].vptr_va)
+            }
+            .Some(DispatchResult.from_u64(r))
+        }
+        MT_EARLY_COPY => .Some(DispatchResult.from_u64(ex_early_copy(mut state, ver, low_u8(sub.to_u64()), a.rcx, a.rdx)))
+        MT_EARLY_DORAISE60 => .Some(ex_early_doraise60(mut state, low_u8(sub.to_u64()), a.rcx))
+        MT_RAISE_FALLBACK60 => .Some(DispatchResult.from_u64(0u64))
+        MT_UNWIND_ALLOC60 => {
+            if a.rcx != 0u64 {
+                ex_exception_dtor(mut state, 60u32, a.rcx)
+                if a.rcx == state.meta.va_emergency_ba60 {
+                    state.emergency_bad_alloc_busy = false
+                } else {
+                    host_free(mut state, a.rcx)
+                }
+            }
+            .Some(DispatchResult.from_u64(0u64))
+        }
+        _ => .None
+    }
+}

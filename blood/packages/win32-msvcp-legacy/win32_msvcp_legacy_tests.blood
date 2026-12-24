@@ -1,0 +1,585 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported test assertions derived from crates/win32-rt/src/misc/msvcp140/
+// and Wine 12.0-rc2 dlls/msvcp{90,110,120,140}/tests/ (Copyright 2010-2016
+// Piotr Caban, Daniel Lehman, YongHao Hu, Yifu Wang; LGPL-2.1-or-later).
+/// Focused unit tests for `win32_msvcp_legacy`.
+namespace win32_msvcp_legacy
+
+priv fn approx(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn make_cstr(mut st: MsvcpLegacyState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(s)
+    let p = st.alloc_local(raw.len() + 1u64, false)
+    assert p != 0u64
+    assert guest_write_bytes_z(p, raw.view_of())
+    p
+}
+
+priv fn make_wstr(mut st: MsvcpLegacyState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(s)
+    let p = st.alloc_local((raw.len() + 1u64) * 2u64, false)
+    assert p != 0u64
+    for i in 0u64..raw.len() {
+        assert guest_wr_u16(p + i * 2u64, raw[i].to_u16())
+    }
+    assert guest_wr_u16(p + raw.len() * 2u64, 0u16)
+    p
+}
+
+priv fn str_to_u16(s: str) -> Vec<u16> {
+    let raw = std.bytes.of_str(s)
+    let out: Vec<u16> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        out.push(raw[i].to_u16())
+    }
+    move out
+}
+
+priv fn u16_eq_str(units: [u16], s: str) -> bool {
+    let raw = std.bytes.of_str(s)
+    if units.len() != raw.len() { return false }
+    for i in 0u64..raw.len() {
+        if units[i] != raw[i].to_u16() { return false }
+    }
+    true
+}
+
+priv fn read_wstr_ascii(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let units = guest_read_wstr_units(va, 512u64)
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..units.len() {
+        b.push_byte(low_u8(units[i].to_u64()))
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+test "registration counts, validation, DataPtrs, and zero overlap with win32_msvcp" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = try MsvcpLegacyState.new() else {
+            assert false
+            return
+        }
+    assert !st.is_destroyed()
+    assert EXPORT_COUNT == 157u64
+    assert export_name_by_id(0u32) == .Some("__std_smf_assoc_laguerre")
+    assert export_name_by_id(156u32) == .Some("?_Atexit@@YAXP6AXXZ@Z")
+    assert export_name_by_id(157u32).is_none()
+    assert export_id_by_dll_and_name(MSVCP140_DLL, "?_Atexit@@YAXP6AXXZ@Z") == .Some(152u32)
+    assert export_id_by_dll_and_name(MSVCP_WIN_DLL, "?_Atexit@@YAXP6AXXZ@Z") == .Some(156u32)
+    assert export_returns_xmm0(34u32)
+    assert !export_returns_xmm0(79u32)
+    assert export_uses_xmm(79u32)
+    assert export_returns_xmm0(88u32)
+    assert !export_uses_xmm(88u32)
+
+    let bad_reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut bad_reg, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_exports_at(mut bad_reg, 0x1000u64, 0u64)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut bad_reg, std.u64.MAX - 8u64, 16u64)) is .Err(.AddressOverflow)
+    assert bad_reg.builtin_count() == 0u64
+
+    // Populate win32_msvcp first and verify zero direct overlap on every export we register.
+    let reg = win32_abi_core.DllRegistry.new()
+    let .Ok(base_st) = try win32_msvcp.MsvcpState.default_new() else {
+        assert false
+        return
+    }
+    let _ = win32_msvcp.register_msvcp_all_exports(mut reg, mut base_st)
+
+    for i in 0u64..EXPORT_COUNT {
+        let s = EXPORT_SPECS[i]
+        if (s.target_mask & 4u8) != 0u8 { assert !reg.contains_direct(MSVCP140_2_DLL, .Name(s.name.clone())) }
+        if (s.target_mask & 8u8) != 0u8 { assert !reg.contains_direct(MSVCP140_ATOMIC_WAIT_DLL, .Name(s.name.clone())) }
+        if (s.target_mask & 1u8) != 0u8 { assert !reg.contains_direct(MSVCP140_DLL, .Name(s.name.clone())) }
+        if (s.target_mask & 2u8) != 0u8 { assert !reg.contains_direct(MSVCP_WIN_DLL, .Name(s.name.clone())) }
+    }
+    for i in 0u64..20u64 {
+        let (src, _) = KERNEL32_FORWARDS_140[i]
+        assert !reg.contains_direct(MSVCP140_DLL, .Name(src.clone()))
+    }
+    for i in 0u64..3u64 {
+        let (src, _) = KERNEL32_FORWARDS_SHARED[i]
+        assert !reg.contains_direct(MSVCP140_DLL, .Name(src.clone()))
+        assert !reg.contains_direct(MSVCP_WIN_DLL, .Name(src.clone()))
+    }
+    for i in 0u64..12u64 {
+        assert !reg.contains_direct(MSVCP_WIN_DLL, .Name(MSVCP140_FORWARDS_WIN[i].clone()))
+    }
+    let data = msvcp_legacy_data_exports(st)
+    assert data.len() == 30u64
+    for i in 0u64..data.len() {
+        assert !reg.contains_direct(data[i].dll, .Name(data[i].name.clone()))
+    }
+
+    let before = reg.builtin_count()
+    let added = register_exports(mut reg, st)
+    // 259 FnPtr + 38 Forward + 30 DataPtr = 327
+    assert added == 327u64
+    assert reg.builtin_count() - before == 327u64
+
+    // Check IEEE-754 DataPtr payloads.
+    let va_den = data_export_va(st, "_Denorm") ?? 0u64
+    let va_inf = data_export_va(st, "_Inf") ?? 0u64
+    let va_nan = data_export_va(st, "_Nan") ?? 0u64
+    let va_finf = data_export_va(st, "_FInf") ?? 0u64
+    let va_badoff = data_export_va(st, "?_BADOFF@std@@3_JB") ?? 0u64
+    assert guest_rd_u64(va_den) == .Some(1u64)
+    assert guest_rd_u64(va_inf) == .Some(0x7FF0_0000_0000_0000u64)
+    assert guest_rd_u64(va_nan) == .Some(0x7FF8_0000_0000_0000u64)
+    assert guest_rd_u32(va_finf) == .Some(0x7F80_0000u32)
+    assert guest_rd_i64(va_badoff) == .Some(-1i64)
+    assert legacy_placeholder_va(st, 0u64, 0u64) != legacy_placeholder_va(st, 0u64, 1u64)
+
+    // Idempotent destroy.
+    base_st.destroy()
+    st.destroy()
+    st.destroy()
+    assert st.is_destroyed()
+    assert msvcp_legacy_data_exports(st).is_empty()
+    }
+}
+
+test "basic_string layouts VC6 COW, VC8 SSO, VC14 SSO, mutate, search, traits" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = try MsvcpLegacyState.new() else {
+            assert false
+            return
+        }
+    provide { MsvcpLegacyHost.Unavailable } {
+        // VC6 COW: copy_construct deep-copies (matching Rust/Wine msvcp60), and
+        // externally-shared refcount buffers split on mutation + freeze to 0xFF.
+        let a60 = string_abi(60u32, 1u64)
+        assert a60.cow() && a60.obj_size() == 32u64 && a60.data_offset() == 8u64 && a60.size_offset() == 16u64
+        let s1 = st.alloc_local(48u64, true)
+        let s2 = st.alloc_local(48u64, true)
+        let s3 = st.alloc_local(48u64, true)
+        let hello = make_cstr(mut st, "hello")
+        let _ = bstr_tidy(mut st, a60, s1, false, 0u64)
+        let _ = bstr_overwrite(mut st, a60, s1, hello, 5u64)
+        let _ = bstr_copy_construct(mut st, a60, s3, s1)
+        assert guest_read_cstr_lossy(bstr_unit_ptr(st, a60, s3)) == "hello"
+        // Simulate an externally-shared VC6 COW buffer (refcount 0 -> 1).
+        let p1 = bstr_unit_ptr(st, a60, s1)
+        assert guest_rd_u8(bstr_refcount(1u64, p1)) == .Some(0u8)
+        assert guest_copy(s2, s1, 32u64)
+        assert guest_wr_u8(bstr_refcount(1u64, p1), 1u8)
+        let world = make_cstr(mut st, " world")
+        let _ = bstr_append_cstr(mut st, a60, s2, world)
+        assert bstr_unit_ptr(st, a60, s2) != p1
+        assert guest_rd_u8(bstr_refcount(1u64, p1)) == .Some(0u8)
+        assert guest_read_cstr_lossy(bstr_unit_ptr(st, a60, s1)) == "hello"
+        assert guest_read_cstr_lossy(bstr_unit_ptr(st, a60, s2)) == "hello world"
+        bstr_freeze(mut st, 1u64, s1)
+        assert guest_rd_u8(bstr_refcount(1u64, p1)) == .Some(0xFFu8)
+        bstr_destroy_units(mut st, a60, s1)
+        bstr_destroy_units(mut st, a60, s2)
+        bstr_destroy_units(mut st, a60, s3)
+
+        // VC8 SSO (40 B, union@+8, len@+24, cap@+32) and VC14 wide SSO (32 B, union@+0).
+        let a80 = string_abi(80u32, 1u64)
+        assert a80.obj_size() == 40u64 && a80.data_offset() == 8u64 && a80.size_offset() == 24u64
+        let s8 = st.alloc_local(48u64, true)
+        let _ = bstr_tidy(mut st, a80, s8, false, 0u64)
+        let _ = bstr_overwrite(mut st, a80, s8, hello, 5u64)
+        assert bstr_unit_ptr(st, a80, s8) == s8 + 8u64
+        let _ = bstr_insert_cstr(mut st, a80, s8, 5u64, make_cstr(mut st, "_0123456789_long"))
+        assert bstr_unit_ptr(st, a80, s8) != s8 + 8u64
+        assert bstr_len(a80, s8) == 21u64
+        let sub = make_cstr(mut st, "0123")
+        assert bstr_find_cstr(mut st, a80, s8, sub, 0u64, BstrFindMode.default()) == 6u64
+        let _ = bstr_replace_cstr(mut st, a80, s8, 0u64, 5u64, make_cstr(mut st, "HI"))
+        assert guest_read_cstr_lossy(bstr_unit_ptr(st, a80, s8)) == "HI_0123456789_long"
+        bstr_destroy_units(mut st, a80, s8)
+
+        let a14w = string_abi(140u32, 2u64)
+        let sw = st.alloc_local(32u64, true)
+        let _ = bstr_tidy(mut st, a14w, sw, false, 0u64)
+        let _ = bstr_overwrite(mut st, a14w, sw, make_wstr(mut st, "abc"), 3u64)
+        assert read_wstr_ascii(bstr_unit_ptr(st, a14w, sw)) == "abc"
+        assert traits_length(2u64, bstr_unit_ptr(st, a14w, sw)) == 3u64
+        bstr_destroy_units(mut st, a14w, sw)
+    }
+    st.destroy()
+    }
+}
+
+test "legacy floating, tentox, precision, and mpw_* math/parse" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = try MsvcpLegacyState.new() else {
+            assert false
+            return
+        }
+    provide { MsvcpLegacyHost.Unavailable } {
+        // Odd-addressed floating helpers.
+        let raw = st.alloc_local(40u64, true)
+        let slot = raw + 1u64
+        let _ = guest_wr_f64(slot, 0.75)
+        assert dscale(slot, 2i32) == -1i16
+        assert guest_rd_f64(slot) == .Some(3.0)
+        assert dscale(slot, std.i32.MAX) == 1i16
+        assert std.f64.is_infinite(guest_rd_f64(slot) ?? 0.0)
+        let _ = guest_wr_f32(slot, 1.0f32)
+        assert fdscale(slot, -149i32) == -2i16
+        assert guest_rd_u32(slot) == .Some(1u32)
+
+        let coeffs = st.alloc_local(32u64, true)
+        let _ = guest_wr_f64(coeffs, 2.0)
+        let _ = guest_wr_f64(coeffs + 8u64, -3.0)
+        let _ = guest_wr_f64(coeffs + 16u64, 4.0)
+        assert fp_poly(3.5, coeffs, 2i32) == 18.0
+        assert fp_poly(std.f64.NAN, coeffs, 0i32) == 2.0
+
+        // _Exp, _FExp, _Cosh, _Sinh, _XLgamma via dispatch_va_xmm.
+        let px = st.alloc_local(16u64, true)
+        let _ = guest_wr_f64(px, 0.0)
+        let exp_va = export_token(export_id_by_name("_Exp") ?? 0u32)
+        let y_bits = std.f64.to_bits(2.5)
+        let r_exp = dispatch_va_xmm(mut st, exp_va, Win64Args.from_regs(px, 0u64, 3u64, 0u64, 0u64), Win64XmmArgs.new(0u64, y_bits, 0u64, 0u64))
+        assert r_exp is .Some(dr) && !dr.returns_xmm0 && low_i16(dr.rax) == -1i16
+        assert guest_rd_f64(px) == .Some(20.0)
+        assert approx(xlgamma(4.0), std.f64.ln(6.0), 1.0e-13)
+        assert std.f64.is_nan(xlgamma(-0.5))
+
+        // tentox & stod80.
+        let end_slot = st.alloc_local(8u64, true)
+        let err_slot = st.alloc_local(8u64, true)
+        let s_dec = make_cstr(mut st, " -123456789.875e+2x")
+        assert fp_stod80(s_dec, end_slot, -2i32, err_slot) == -123456789.875
+        assert guest_rd_u64(end_slot) == .Some(s_dec + 18u64)
+        assert guest_rd_i32(err_slot) == .Some(0i32)
+        let _ = guest_wr_i32(err_slot, 4i32)
+        assert leg_dtentox(1.25, 2i32, err_slot) == 125.0
+        assert guest_rd_i32(err_slot) == .Some(4i32)
+        assert leg_dtentox(-1.0, std.i32.MAX, err_slot) == std.f64.NEG_INFINITY
+        assert guest_rd_i32(err_slot) == .Some(5i32)
+
+        // _Stollx / _Stoulx / _Stodx.
+        let s_hex = make_cstr(mut st, "0x100000001?")
+        let _ = guest_wr_i32(err_slot, -1i32)
+        assert mpw_stollx(s_hex, end_slot, 0i32, err_slot) == 0x1_0000_0001i64
+        assert guest_rd_i32(err_slot) == .Some(0i32)
+        assert mpw_stoulx(make_cstr(mut st, "0x1_0000_0000"), end_slot, 16i32, err_slot) == 1u32
+        assert mpw_stoulx(make_cstr(mut st, "4294967296"), end_slot, 10i32, err_slot) == 0u32
+        assert guest_rd_i32(err_slot) == .Some(ERANGE)
+
+        // Variable-precision _Xp_* (VC11 vs VC12 sticky bit, cancellation, invx/sqrtx, dtento).
+        let xp = st.alloc_local(48u64, true)
+        let one = st.alloc_local(8u64, true)
+        let _ = guest_wr_f64(one, 1.0)
+        let tiny = ldexp_f64(1.0, -75i32)
+        assert xp_setw_f64(xp, 4i32, 1.0) == xp
+        assert xp_addh_f64(xp, 4i32, tiny) == xp
+        assert xp_getw120_f64(xp, 4i32) == 1.0
+        assert xp_subx_f64(xp, 4i32, one, 1i32) == xp
+        assert xp_getw110_f64(xp, 4i32) == tiny
+        let _ = guest_wr_f64(xp, 1.0)
+        let _ = guest_wr_f64(xp + 8u64, ldexp_f64(1.0, -27i32))
+        let _ = guest_wr_f64(xp + 16u64, ldexp_f64(1.0, -55i32))
+        let _ = guest_wr_f64(xp + 24u64, ldexp_f64(1.0, -82i32))
+        let before = guest_rd_u64(xp + 16u64) ?? 0u64
+        let _ = xp_getw120_f64(xp, 4i32)
+        assert guest_rd_u64(xp + 16u64) == .Some(before)
+        let _ = xp_getw110_f64(xp, 4i32)
+        assert guest_rd_u64(xp + 16u64) == .Some(before | 1u64)
+        let _ = xp_setn_f64(xp, 3i32, 125i32)
+        let _ = guest_wr_i32(err_slot, 0x20i32)
+        assert xp_dtento_f64(mut st, xp, -2i32, err_slot) == 1.25
+        assert guest_rd_i32(err_slot) == .Some(0x20i32)
+    }
+    st.destroy()
+    }
+}
+
+test "msvcp140_2 special math and Win64 positional XMM dispatch" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = try MsvcpLegacyState.new() else {
+            assert false
+            return
+        }
+    // hermite(3, 2.0) -> 40.0 (rcx=3, xmm1=2.0)
+    let h_va = export_token(export_id_by_name("__std_smf_hermite") ?? 0u32)
+    let two_bits = std.f64.to_bits(2.0)
+    let h_res = dispatch_va_xmm(mut st, h_va, Win64Args.from_regs(3u64, 0u64, 0u64, 0u64, 0u64), Win64XmmArgs.new(0u64, two_bits, 0u64, 0u64))
+    assert h_res is .Some(dr) && dr.returns_xmm0 && approx(std.f64.from_bits(dr.xmm0), 40.0, 1.0e-12)
+
+    // assoc_laguerre(2, 3, 2.0) -> 2.0 (rcx=2, rdx=3, xmm2=2.0)
+    let al_va = export_token(export_id_by_name("__std_smf_assoc_laguerre") ?? 0u32)
+    let al_res = dispatch_va_xmm(mut st, al_va, Win64Args.from_regs(2u64, 3u64, 0u64, 0u64, 0u64), Win64XmmArgs.new(0u64, 0u64, two_bits, 0u64))
+    assert al_res is .Some(dr) && approx(std.f64.from_bits(dr.xmm0), 2.0, 1.0e-12)
+
+    assert approx(smf_beta(2.0, 3.0), 1.0 / 12.0, 1.0e-14)
+    assert approx(smf_comp_ellint_1(0.5), 1.685_750_354_812_596, 1.0e-12)
+    assert approx(smf_comp_ellint_2(0.5), 1.467_462_209_339_427_2, 1.0e-12)
+    assert approx(smf_comp_ellint_3(0.5, 0.5), 2.413_671_504_201_194_5, 1.0e-12)
+    assert approx(smf_ellint_1(0.5, std.f64.HALF_PI), smf_comp_ellint_1(0.5), 1.0e-12)
+    assert approx(smf_expint(1.0), 1.895_117_816_355_936_8, 1.0e-13)
+    assert approx(smf_expint(-5.0), -0.001_148_295_591_275_325_7, 1.0e-13)
+    assert approx(smf_riemann_zeta(2.0), std.f64.PI * std.f64.PI / 6.0, 1.0e-13)
+    assert approx(smf_riemann_zeta(-1.0), -1.0 / 12.0, 1.0e-13)
+    assert smf_riemann_zeta(-2.0) == 0.0
+    assert smf_riemann_zeta(-1.0e30) == 0.0
+    assert smf_riemann_zeta(1.0) == std.f64.INFINITY
+    assert approx(smf_cyl_bessel_j(0.0, 1.0), 0.765_197_686_557_966_6, 1.0e-12)
+    assert approx(smf_cyl_neumann(0.0, 1.0), 0.088_256_964_215_676_96, 1.0e-12)
+    assert approx(smf_cyl_bessel_i(0.0, 1.0), 1.266_065_877_752_008_4, 1.0e-12)
+    assert approx(smf_cyl_bessel_k(1.0, 3.0), 0.040_156_431_128_194_19, 1.0e-12)
+    assert approx(smf_sph_bessel(0u32, 1.5), std.f64.sin(1.5) / 1.5, 1.0e-14)
+    assert approx(smf_sph_legendre(1u32, 1u32, 1.0), -std.f64.sqrt(3.0 / (8.0 * std.f64.PI)) * std.f64.sin(1.0), 1.0e-14)
+    assert approx(smf_sph_neumann(0u32, 1.5), -std.f64.cos(1.5) / 1.5, 1.0e-14)
+    assert smf_cyl_bessel_j(1.0e12, 1.0) == 0.0
+    assert smf_cyl_bessel_k(1.0e12, 1.0) == std.f64.INFINITY
+    st.destroy()
+    }
+}
+
+priv layer MockFsHost: MsvcpFsHost {
+    fn get_file_attributes_ex(path: [u16]) -> FsResult<FsAttrData> {
+        if u16_eq_str(path, "C:\\dir") {
+            return .Ok(FsAttrData { attributes: 0x10u32, size: 0u64 })
+        }
+        if u16_eq_str(path, "C:\\dir\\a.txt") {
+            return .Ok(FsAttrData { attributes: 0x20u32, size: 42u64 })
+        }
+        .Err(ERROR_FILE_NOT_FOUND)
+    }
+    fn set_file_attributes(_path: [u16], _attributes: u32) -> FsResult<()> { .Ok(()) }
+    fn probe_local_pipe(path: [u16]) -> FsResult<()> {
+        if u16_eq_str(path, "\\\\.\\pipe\\ok") { .Ok(()) } else { .Err(ERROR_PIPE_BUSY) }
+    }
+    fn get_disk_free_space(_path: [u16]) -> FsResult<FsSpaceInfo> {
+        .Ok(FsSpaceInfo { total: 1000u64, free: 400u64, available: 300u64 })
+    }
+    fn get_hard_link_count(_path: [u16]) -> FsResult<u64> { .Ok(2u64) }
+    fn get_file_identity(path: [u16], _backup: bool) -> FsResult<FsFileId> {
+        if u16_eq_str(path, "C:\\dir\\a.txt") || u16_eq_str(path, "C:\\dir\\a_link.txt") {
+            return .Ok(FsFileId { volume_serial: 7u32, index_high: 0u32, index_low: 99u32 })
+        }
+        .Err(ERROR_FILE_NOT_FOUND)
+    }
+    fn get_last_write_time_ft(_path: [u16]) -> FsResult<u64> {
+        .Ok((EPOCH_DIFF_100NS + 123i64 * TICKS_PER_SEC).cast_unsigned())
+    }
+    fn set_last_write_time_ft(_path: [u16], ft: u64) -> FsResult<u64> { .Ok(ft) }
+    fn get_current_directory() -> FsResult<Vec<u16>> { .Ok(str_to_u16("C:\\dir")) }
+    fn set_current_directory(_path: [u16]) -> FsResult<()> { .Ok(()) }
+    fn get_temp_path() -> FsResult<Vec<u16>> { .Ok(str_to_u16("C:\\tmp\\")) }
+    fn create_directory(path: [u16]) -> FsResult<()> {
+        if u16_eq_str(path, "C:\\dir") { .Err(ERROR_ALREADY_EXISTS) } else { .Ok(()) }
+    }
+    fn remove_directory(_path: [u16]) -> FsResult<()> { .Ok(()) }
+    fn delete_file(_path: [u16]) -> FsResult<()> { .Ok(()) }
+    fn move_file_copy_allowed(_src: [u16], _dst: [u16]) -> FsResult<()> { .Ok(()) }
+    fn copy_file(_src: [u16], _dst: [u16], _fail: bool) -> FsResult<()> { .Ok(()) }
+    fn create_hard_link(_new_name: [u16], _existing: [u16]) -> FsResult<()> { .Ok(()) }
+    fn create_symbolic_link(_new_name: [u16], _target: [u16]) -> FsResult<()> { .Ok(()) }
+    fn resize_file(_path: [u16], _size: u64) -> FsResult<()> { .Ok(()) }
+    fn find_first_file(_directory: [u16]) -> FsResult<FsFindOpen> {
+        .Ok(FsFindOpen {
+            handle: 0x55u64
+            first: FsDirEntry { attributes: 0x10u32, name_utf16: str_to_u16(".") }
+        })
+    }
+    fn find_next_file(handle: u64) -> FsResult<FsDirEntry> {
+        if handle == 0x55u64 {
+            return .Ok(FsDirEntry { attributes: 0x20u32, name_utf16: str_to_u16("a.txt") })
+        }
+        .Err(ERROR_NO_MORE_FILES)
+    }
+    fn find_close(_handle: u64) {}
+}
+
+test "filesystem fails closed by default and respects MsvcpFsHost contract" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = try MsvcpLegacyState.new() else {
+            assert false
+            return
+        }
+    let p_file = make_wstr(mut st, "C:\\dir\\a.txt")
+    let out = st.alloc_local(32u64, true)
+    // Default .Unavailable fails closed (unknown = 8 for modern, 0 for legacy).
+    provide { MsvcpFsHost.Unavailable } {
+        assert fs_stat(p_file, out, FS_MODERN) == 8i32
+        assert fs_stat(p_file, out, FS_LEGACY_W) == 0i32
+        assert guest_rd_i32(out) == .Some(ERROR_CALL_NOT_IMPLEMENTED.cast_signed())
+    }
+
+    provide { MockFsHost } {
+        assert fs_stat(p_file, out, FS_MODERN) == 1i32
+        assert guest_rd_i32(out) == .Some(0o777i32)
+        assert fs_stat(make_wstr(mut st, "C:\\dir"), out, FS_LEGACY_W) == 3i32
+        assert fs_stat(make_wstr(mut st, "C:\\missing"), out, FS_MODERN) == -1i32
+        assert fs_stat(make_wstr(mut st, "\\\\.\\pipe\\ok"), out, FS_MODERN) == 1i32
+        assert fs_stat(make_wstr(mut st, "\\\\.\\pipe\\busy"), out, FS_MODERN) == 8i32
+        assert fs_file_size(p_file, FS_MODERN) == 42u64
+        assert fs_file_size(make_wstr(mut st, "C:\\missing"), FS_LEGACY_W) == 0u64
+        assert fs_hard_links(p_file) == 2u64
+        assert fs_chmod(p_file, 0o444u32) == 0i32
+        assert fs_equivalent(p_file, make_wstr(mut st, "C:\\dir\\a_link.txt"), FS_MODERN) == 1i32
+        assert fs_make_dir(make_wstr(mut st, "C:\\dir"), true) == 0i32
+        assert fs_make_dir(make_wstr(mut st, "C:\\new"), true) == 1i32
+        assert fs_last_write_time(p_file, FS_LEGACY_W) == 123i64
+        assert fs_set_last_write_time(p_file, 500i64 * TICKS_PER_SEC) == 1i32
+        assert fs_set_last_write_time(p_file, -EPOCH_DIFF_100NS) == 0i32
+        let cwd = st.alloc_local(520u64, true)
+        assert fs_current_get(cwd) == 1i32
+        assert read_wstr_ascii(cwd) == "C:\\dir"
+        let sp = st.alloc_local(24u64, true)
+        assert fs_space(sp, make_wstr(mut st, "C:\\")) == sp
+        assert guest_rd_u64(sp) == .Some(1000u64)
+        // open_dir skips "." and delivers "a.txt"
+        let name_buf = st.alloc_local(520u64, true)
+        let err_p = st.alloc_local(4u64, true)
+        let kind_p = st.alloc_local(4u64, true)
+        let h = fs_open_dir(name_buf, make_wstr(mut st, "C:\\dir"), err_p, kind_p, FS_MODERN)
+        assert h == 0x55u64
+        assert read_wstr_ascii(name_buf) == "a.txt"
+        assert guest_rd_i32(kind_p) == .Some(1i32)
+        fs_close_dir(h)
+        // _Symlink_get always writes empty NUL terminator.
+        let _ = guest_wr_u16(name_buf, 65u16)
+        assert fs_symlink_get(name_buf, p_file) == name_buf
+        assert guest_rd_u16(name_buf) == .Some(0u16)
+    }
+    st.destroy()
+    }
+}
+
+test "exceptions, exception_storage, rtti, threading, tss, startup, desktop, tzdb, versioned_dispatch" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = try MsvcpLegacyState.new() else {
+            assert false
+            return
+        }
+    provide { MsvcpLegacyHost.Unavailable } {
+        // Legacy exceptions & VC6 doraise60 & categories.
+        assert ex_generic_category100(st) != 0u64
+        assert ex_system_category100(st) != 0u64
+        assert guest_read_cstr_lossy(ex_future_map(st, 110u32, 0i32)) == "broken promise"
+        assert guest_read_cstr_lossy(ex_future_map(st, 110u32, 1i32)) == "future already retrieved"
+        assert guest_read_cstr_lossy(ex_future_map(st, 120u32, 1i32)) == "broken promise"
+        let e60 = st.alloc_local(64u64, true)
+        let _ = ex_early_init(mut st, 60u32, EARLY_LENGTH, e60, make_cstr(mut st, "too long"))
+        ex_early_doraise60(mut st, EARLY_LENGTH, e60)
+        assert st.has_pending_exception()
+        let _ = st.take_pending_exception()
+        ex_derived_regex(mut st, 100u32, 3i32)
+        assert st.has_pending_exception()
+        let _ = st.take_pending_exception()
+
+        // exception_ptr create/copy/compare/swap/destroy.
+        let ep1 = st.alloc_local(16u64, true)
+        let ep2 = st.alloc_local(16u64, true)
+        exc_ptr_create(ep1)
+        assert !exc_ptr_to_bool(ep1)
+        let rec = CapturedExceptionRecord.default()
+        exc_ptr_publish(mut st, ep1, rec)
+        assert exc_ptr_to_bool(ep1)
+        exc_ptr_copy(ep2, ep1)
+        assert exc_ptr_compare(ep1, ep2)
+        exc_ptr_destroy(mut st, ep1)
+        assert !exc_ptr_to_bool(ep1)
+        exc_ptr_destroy(mut st, ep2)
+
+        // RTTI deleting destructor vector bounds check.
+        let blk = st.alloc_local(32u64, true)
+        let _ = guest_wr_u64(blk, std.u64.MAX)
+        assert rtti_deleting_dtor_array_bounds(st, blk + 8u64, 16u64).is_none()
+        let _ = guest_wr_u64(blk, 1u64)
+        assert rtti_deleting_dtor_array_bounds(st, blk + 8u64, 16u64) == .Some((blk, 1u64))
+
+        // VC11/12 mutex (Mtx**), condvar, Pad, TSS (110 vs 120), atexit (10-slot LIFO).
+        let mtx_slot = st.alloc_local(16u64, true)
+        let mtx_arg = mtx_slot + 1u64
+        assert leg_mtx_init(mut st, mtx_arg, 0x104i32) == 0i32
+        assert leg_mtx_lock(mtx_arg) == 0i32
+        assert leg_mtx_lock(mtx_arg) == 0i32
+        assert leg_mtx_current_owns(mtx_arg) == 1i32
+        assert leg_mtx_unlock(mtx_arg) == 0i32
+        assert leg_mtx_unlock(mtx_arg) == 0i32
+        assert leg_mtx_current_owns(mtx_arg) == 0i32
+        let cnd_arg = st.alloc_local(8u64, true)
+        assert leg_cnd_init(mut st, cnd_arg) == 0i32
+        let past = st.alloc_local(16u64, true)
+        assert leg_mtx_lock(mtx_arg) == 0i32
+        assert leg_cnd_timedwait(mut st, cnd_arg, mtx_arg, past) == THRD_TIMEDOUT
+        let ready = st.alloc_local(4u64, true)
+        leg_cnd_register(mut st, 110u16, cnd_arg, mtx_arg, ready)
+        leg_cnd_do_broadcast(mut st, 120u16)
+        assert guest_rd_i32(ready) == .Some(0i32)
+        leg_cnd_do_broadcast(mut st, 110u16)
+        assert guest_rd_i32(ready) == .Some(1i32)
+        assert leg_mtx_current_owns(mtx_arg) == 0i32
+        leg_cnd_destroy(mut st, cnd_arg)
+        leg_mtx_destroy(mut st, mtx_arg)
+
+        let kout = st.alloc_local(4u64, true)
+        assert tss_create(mut st, 110u16, kout, 0u64) == 0i32
+        assert guest_rd_i32(kout) == .Some(0i32)
+        assert tss_set(mut st, 110u16, 0i32, 42u64) == 0i32
+        assert tss_get(st, 110u16, 0i32) == 42u64
+        assert tss_delete(mut st, 110u16, 0i32) == 0i32
+        assert tss_create(mut st, 110u16, kout, 0u64) == 0i32
+        assert tss_get(st, 110u16, 0i32) == 0u64
+
+        for i in 0u64..10u64 {
+            assert leg_atexit_register(mut st, 140u32, i)
+        }
+        assert !leg_atexit_register(mut st, 140u32, 99u64)
+        assert leg_atexit_register(mut st, 0u32, 1u64)
+        leg_atexit_drain(mut st, 140u32)
+        assert leg_atexit_register(mut st, 140u32, 7u64)
+
+        // Legacy syserror / winerror (omits code 0).
+        assert leg_syserror(mut st, 0i32) == 0u64
+        assert guest_read_cstr_lossy(leg_syserror(mut st, 22i32)) == "invalid argument"
+        assert guest_read_cstr_lossy(leg_winerror(mut st, 2i32)) == "no such file or directory"
+
+        // Desktop & standalone msvcp140.
+        let cs = st.alloc_local(40u64, true)
+        dt_init_recursive(cs)
+        assert guest_rd_u64(cs + win32_rt_base.CRITSEC_OFF_SPIN_COUNT) == .Some(4000u64)
+        assert dt_is_packaged_app() == 0i32
+        assert next_async_id(mut st) == 1u32
+        assert next_async_id(mut st) == 2u32
+        let sm = st.alloc_local(16u64, true)
+        let ios = st.alloc_local(96u64, true)
+        let _ = smanip_setw(sm, 12i64)
+        let fn_va = guest_rd_u64(sm) ?? 0u64
+        let arg_v = guest_rd_u64(sm + 8u64) ?? 0u64
+        let _ = dispatch_va(mut st, fn_va, Win64Args.from_regs(ios, arg_v, 0u64, 0u64, 0u64))
+        assert guest_rd_i64(ios + 0x28u64) == .Some(12i64)
+        let r_unobs = dispatch_va(mut st, export_token(141u32), Win64Args.default())
+        assert r_unobs is .Some(dr) && dr.thrown && st.has_pending_exception()
+        let _ = st.take_pending_exception()
+
+        // TZDB: UTC works natively, non-UTC fails closed without host provider.
+        let tz = tzdb_get_time_zones(mut st)
+        assert guest_rd_u32(tz) == .Some(0u32) && guest_rd_u32(tz + 16u64) == .Some(33u32)
+        tzdb_delete_time_zones(mut st, tz)
+        let ls_cnt = st.alloc_local(8u64, true)
+        let ls = tzdb_get_leap_seconds(mut st, 0u64, ls_cnt)
+        assert ls != 0u64 && guest_rd_u64(ls_cnt) == .Some(27u64)
+        tzdb_delete_leap_seconds(mut st, ls)
+        let utc_info = tzdb_get_sys_info(mut st, make_cstr(mut st, "UTC"), 3u64, 0i64)
+        assert guest_rd_u32(utc_info) == .Some(0u32)
+        tzdb_delete_sys_info(mut st, utc_info)
+        let ny_info = tzdb_get_sys_info(mut st, make_cstr(mut st, "America/New_York"), 16u64, 0i64)
+        assert guest_rd_u32(ny_info) == .Some(1u32)
+        tzdb_delete_sys_info(mut st, ny_info)
+
+        // versioned_dispatch deduplication & dispatch.
+        let spec = LegacyOpSpec.new(OP_FP_DSCALE, 120u16, 8u8, 0u8)
+        let v1 = bind_legacy_op(mut st, spec) ?? 0u64
+        let v2 = bind_legacy_op(mut st, spec) ?? 0u64
+        assert v1 != 0u64 && v1 == v2
+        let dv = st.alloc_local(8u64, true)
+        let _ = guest_wr_f64(dv, 1.5)
+        let dr = dispatch_va(mut st, v1, Win64Args.from_regs(dv, 3u64, 0u64, 0u64, 0u64))
+        assert dr is .Some(res) && low_i16(res.rax) == -1i16
+        assert guest_rd_f64(dv) == .Some(12.0)
+    }
+    st.destroy()
+    }
+}

@@ -1,0 +1,776 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from Wine 12.0-rc2 dlls/msvcp90/cxx.h (DEFINE_RTTI_DATA2,
+// __ASM_VTABLE, CREATE_TYPE_INFO_VTABLE) and dlls/msvcp90/ios.c.
+// Copyright 2012 Piotr Caban for CodeWeavers (cxx.h)
+// Copyright 2011 Piotr Caban for CodeWeavers (ios.c)
+// Upstream: crates/win32-rt/src/misc/msvcp140/rtti.rs, msvcp_win.rs, legacy.rs.
+/// Contiguous writable Win64 MSVC x64 RTTI, `ThrowInfo`, IEEE-754 constant
+/// data exports, legacy globals, and synthetic vtable slab owned by
+/// `MsvcpLegacyState` (strict W^X: always RW data, never executable).
+namespace win32_msvcp_legacy
+
+/// Reserved 32-bit-RVA `META_THUNK` slots for `ThrowInfo.pfnUnwind` and
+/// `CatchableType.copyFunction` (and virtual exception/category slots).
+pub const META_THUNK_OFFSET: u64 = 0x0200
+pub const META_THUNK_STRIDE: u64 = 16
+pub const META_THUNK_COUNT: u64 = 256
+priv const META_BUMP_START: u64 = META_THUNK_OFFSET + META_THUNK_COUNT * META_THUNK_STRIDE
+
+/// Number of `DataPtr` exports registered per DLL (`msvcp140.dll` and `msvcp_win.dll`).
+pub const DATA_EXPORT_PER_DLL: u64 = 15
+
+/// Exact `DataPtr` export names emitted on both `msvcp140.dll` and `msvcp_win.dll`.
+pub const DATA_EXPORT_NAMES: [str; 15] = [
+    "_Denorm"
+    "_Hugeval"
+    "_Inf"
+    "_Nan"
+    "_Snan"
+    "_FDenorm"
+    "_FInf"
+    "_FNan"
+    "_FSnan"
+    "_LDenorm"
+    "_LInf"
+    "_LNan"
+    "_LSnan"
+    "?_BADOFF@std@@3_JB"
+    "?_Raise_handler@std@@3P6AXAEBVexception@stdext@@@ZEA"
+]
+
+/// Fixed-base bump allocator for a contiguous guest metadata slab.
+@derive(Copy, Eq, Show)
+pub struct SlabBump {
+    pub base: u64
+    pub cursor: u64
+    pub cap: u64
+}
+
+pub fn SlabBump.alloc(mut b: SlabBump, size: u64, align: u64) -> Option<u64> {
+    let eff = if align == 0u64 { 1u64 } else { align }
+    let mask = eff - 1u64
+    let .Some(plus) = checked_add64(b.cursor, mask) else { return .None }
+    let aligned = plus & (std.u64.MAX ^ mask)
+    let .Some(end) = checked_add64(aligned, size) else { return .None }
+    if end > b.cap { return .None }
+    b.cursor = end
+    checked_add64(b.base, aligned)
+}
+
+pub fn SlabBump.rva(b: SlabBump, va: u64) -> u32 {
+    if va <= b.base { return 0u32 }
+    low_u32(va - b.base)
+}
+
+/// Emitted Win64 MSVC RTTI table layout addresses inside a `SlabBump`.
+@derive(Copy, Default, Eq, Show)
+pub struct RttiTableInfo {
+    pub vptr_va: u64 = 0
+    pub locator_va: u64 = 0
+    pub first_td_va: u64 = 0
+}
+
+priv fn slab_write_cstr(mut b: SlabBump, text: str) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(text)
+    let va = b.alloc(raw.len() + 1u64, 1u64)?
+    if !guest_write_bytes_z(va, raw.view_of()) { return .None }
+    .Some(va)
+}
+
+priv fn slab_write_type_desc(
+    mut b: SlabBump,
+    mut tds: Vec<u64>,
+    type_info_vptr: u64,
+    decorated: str,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(decorated)
+    if raw.len() == 0u64 || raw.len() >= 128u64 { return .None }
+    let va = b.alloc(16u64 + raw.len() + 1u64, 8u64)?
+    if !guest_wr_u64(va, type_info_vptr) { return .None }
+    if !guest_wr_u64(va + 8u64, 0u64) { return .None }
+    if !guest_write_bytes_z(va + 16u64, raw.view_of()) { return .None }
+    tds.push(va)
+    .Some(va)
+}
+
+/// Build an MSVC x64 signature-1 RTTI table for a public nonvirtual inheritance
+/// chain (`names` ordered most-derived first, leading `.`, no NUL).
+/// Returns `(RttiTableInfo, type_desc_vas_for_chain)`.
+pub fn emit_rtti_table(
+    mut b: SlabBump,
+    mut all_tds: Vec<u64>,
+    type_info_vptr: u64,
+    names: [str],
+    slots: [u64],
+) -> Option<(RttiTableInfo, Vec<u64>)> needs { port_guest_mem.GuestMemSys } {
+    let n_types = names.len()
+    let n_slots = slots.len()
+    if n_types == 0u64 || n_slots == 0u64 { return .None }
+    let bases_va = b.alloc(n_types * 4u64, 4u64)?
+    let descs_va = b.alloc(n_types * 28u64, 4u64)?
+    let hiers_va = b.alloc(n_types * 16u64, 4u64)?
+    let locator_va = b.alloc(24u64, 4u64)?
+    let chain_tds: Vec<u64> = Vec.with_capacity(n_types)
+    for i in 0u64..n_types {
+        let td = slab_write_type_desc(mut b, mut all_tds, type_info_vptr, names[i])?
+        chain_tds.push(td)
+    }
+    let locator_ptr_va = b.alloc(8u64 + n_slots * 8u64, 8u64)?
+    let vptr_va = locator_ptr_va + 8u64
+
+    for i in 0u64..n_types {
+        let count = (n_types - i).to_u32()
+        let desc_va = descs_va + i * 28u64
+        let hier_va = hiers_va + i * 16u64
+        let arr_va = bases_va + i * 4u64
+        if !guest_wr_u32(arr_va, b.rva(desc_va)) { return .None }
+        // RTTIBaseClassDescriptor: pTypeDescriptor, numContainedBases, PMD {0, -1, 0}, attributes (BCD_HASPCHD = 0x40), pClassDescriptor
+        if !guest_wr_u32(desc_va + 0u64, b.rva(chain_tds[i])) { return .None }
+        if !guest_wr_u32(desc_va + 4u64, count - 1u32) { return .None }
+        if !guest_wr_u32(desc_va + 8u64, 0u32) { return .None }
+        if !guest_wr_u32(desc_va + 12u64, std.u32.MAX) { return .None }
+        if !guest_wr_u32(desc_va + 16u64, 0u32) { return .None }
+        if !guest_wr_u32(desc_va + 20u64, 0x40u32) { return .None }
+        if !guest_wr_u32(desc_va + 24u64, b.rva(hier_va)) { return .None }
+        // RTTIClassHierarchyDescriptor: signature, attributes, numBaseClasses, pBaseClassArray
+        if !guest_wr_u32(hier_va + 0u64, 0u32) { return .None }
+        if !guest_wr_u32(hier_va + 4u64, 0u32) { return .None }
+        if !guest_wr_u32(hier_va + 8u64, count) { return .None }
+        if !guest_wr_u32(hier_va + 12u64, b.rva(arr_va)) { return .None }
+    }
+    // RTTICompleteObjectLocator (signature = 1, x64 self-relative)
+    if !guest_wr_u32(locator_va + 0u64, 1u32) { return .None }
+    if !guest_wr_u32(locator_va + 4u64, 0u32) { return .None }
+    if !guest_wr_u32(locator_va + 8u64, 0u32) { return .None }
+    if !guest_wr_u32(locator_va + 12u64, b.rva(chain_tds[0])) { return .None }
+    if !guest_wr_u32(locator_va + 16u64, b.rva(hiers_va)) { return .None }
+    if !guest_wr_u32(locator_va + 20u64, b.rva(locator_va)) { return .None }
+
+    if !guest_wr_u64(locator_ptr_va, locator_va) { return .None }
+    for i in 0u64..n_slots {
+        if !guest_wr_u64(vptr_va + i * 8u64, slots[i]) { return .None }
+    }
+    let info = RttiTableInfo { vptr_va, locator_va, first_td_va: chain_tds[0] }
+    .Some((info, move chain_tds))
+}
+
+priv const IOS_BASE_NAME: str = ".?AVios_base@std@@"
+priv const IOSB_NAME: str = r#".?AV?$_Iosb@H@std@@"#
+
+/// Emit a virtual-`basic_ios` stream RTTI table (`basic_istream` / `basic_ostream`).
+/// Set `cd_offset = 4` for VC11+ (`vtordisp`), `0` for VC6-VC10.
+pub fn emit_stream_rtti_table(
+    mut b: SlabBump,
+    mut all_tds: Vec<u64>,
+    type_info_vptr: u64,
+    offset: u32,
+    cd_offset: u32,
+    stream_name: str,
+    ios_name: str,
+    slots: [u64],
+) -> Option<RttiTableInfo> needs { port_guest_mem.GuestMemSys } {
+    let names: [str; 4] = [stream_name.clone(), ios_name.clone(), IOS_BASE_NAME, IOSB_NAME]
+    let (info, tds) = emit_rtti_table(mut b, mut all_tds, type_info_vptr, names, slots)?
+    // Adjust locator offset / cdOffset and build virtual-base adjusted descriptors.
+    let adj_va = b.alloc(3u64 * 28u64, 4u64)?
+    let arr_va = b.alloc(5u64 * 4u64, 4u64)?
+    let root_hier_rva = guest_rd_u32(info.locator_va + 16u64)?
+    let root_hier_va = b.base + root_hier_rva.to_u64()
+    let orig_arr_rva = guest_rd_u32(root_hier_va + 12u64)?
+    let orig_arr_va = b.base + orig_arr_rva.to_u64()
+    let root_desc_rva = guest_rd_u32(orig_arr_va)?
+    let _ = guest_wr_u32(arr_va, root_desc_rva)
+    for i in 0u64..3u64 {
+        let src_desc_rva = guest_rd_u32(orig_arr_va + (i + 1u64) * 4u64)?
+        let src_va = b.base + src_desc_rva.to_u64()
+        let dst_va = adj_va + i * 28u64
+        let _ = guest_copy(dst_va, src_va, 28u64)
+        let _ = guest_wr_u32(dst_va + 12u64, 0u32) // pdisp = 0 (vbptr at 0)
+        let _ = guest_wr_u32(dst_va + 16u64, 4u32) // vdisp = 4 (vbtable[1])
+        if i == 0u64 {
+            let attr = guest_rd_u32(dst_va + 20u64)?
+            let _ = guest_wr_u32(dst_va + 20u64, attr | 0x10u32) // BCD_VBOFCONTOBJ
+        }
+        let _ = guest_wr_u32(arr_va + (i + 1u64) * 4u64, b.rva(dst_va))
+    }
+    let _ = guest_wr_u32(arr_va + 16u64, 0u32)
+    let _ = guest_wr_u32(info.locator_va + 4u64, offset)
+    let _ = guest_wr_u32(info.locator_va + 8u64, cd_offset)
+    let _ = guest_wr_u32(root_hier_va + 12u64, b.rva(arr_va))
+    let _ = tds.len()
+    .Some(info)
+}
+
+/// Decorated RTTI names for `emit_iostream_rtti_table`.
+@derive(Eq, Show)
+pub struct IostreamRttiNames {
+    pub both_name: str
+    pub in_name: str
+    pub out_name: str
+    pub ios_name: str
+}
+
+/// Emit a diamond `basic_iostream` RTTI table (`cd_offset = 4` for VC11+, `0` legacy).
+pub fn emit_iostream_rtti_table(
+    mut b: SlabBump,
+    mut all_tds: Vec<u64>,
+    type_info_vptr: u64,
+    offset: u32,
+    cd_offset: u32,
+    rtti_names: IostreamRttiNames,
+    slots: [u64],
+) -> Option<RttiTableInfo> needs { port_guest_mem.GuestMemSys } {
+    let names: [str; 6] = [rtti_names.both_name.clone(), rtti_names.in_name.clone(), rtti_names.out_name.clone(), rtti_names.ios_name.clone(), IOS_BASE_NAME, IOSB_NAME]
+    let (info, tds) = emit_rtti_table(mut b, mut all_tds, type_info_vptr, names, slots)?
+    let adj_va = b.alloc(4u64 * 28u64, 4u64)?
+    let in_arr = b.alloc(5u64 * 4u64, 4u64)?
+    let out_arr = b.alloc(5u64 * 4u64, 4u64)?
+    let both_arr = b.alloc(10u64 * 4u64, 4u64)?
+    let root_hier_va = b.base + guest_rd_u32(info.locator_va + 16u64)?.to_u64()
+    let orig_arr_va = b.base + guest_rd_u32(root_hier_va + 12u64)?.to_u64()
+    let both_d = guest_rd_u32(orig_arr_va + 0u64)?
+    let in_d = guest_rd_u32(orig_arr_va + 4u64)?
+    let out_d = guest_rd_u32(orig_arr_va + 8u64)?
+    for i in 0u64..3u64 {
+        let src_va = b.base + guest_rd_u32(orig_arr_va + (3u64 + i) * 4u64)?.to_u64()
+        let dst_va = adj_va + i * 28u64
+        let _ = guest_copy(dst_va, src_va, 28u64)
+        let _ = guest_wr_u32(dst_va + 12u64, 0u32)
+        let _ = guest_wr_u32(dst_va + 16u64, 4u32)
+        if i == 0u64 {
+            let attr = guest_rd_u32(dst_va + 20u64)?
+            let _ = guest_wr_u32(dst_va + 20u64, attr | 0x10u32)
+        }
+    }
+    let shifted_out_va = adj_va + 3u64 * 28u64
+    let _ = guest_copy(shifted_out_va, b.base + out_d.to_u64(), 28u64)
+    let _ = guest_wr_u32(shifted_out_va + 8u64, 0x10u32)
+    let v0 = b.rva(adj_va)
+    let v1 = b.rva(adj_va + 28u64)
+    let v2 = b.rva(adj_va + 56u64)
+    let so = b.rva(shifted_out_va)
+    let _ = guest_wr_u32(b.base + both_d.to_u64() + 4u64, 8u32)
+    let _ = guest_wr_u32(b.base + in_d.to_u64() + 4u64, 3u32)
+    let in_list: [u32; 5] = [in_d, v0, v1, v2, 0u32]
+    let out_list: [u32; 5] = [out_d, v0, v1, v2, 0u32]
+    let both_list: [u32; 10] = [both_d, in_d, v0, v1, v2, so, v0, v1, v2, 0u32]
+    for i in 0u64..5u64 {
+        let _ = guest_wr_u32(in_arr + i * 4u64, in_list[i])
+        let _ = guest_wr_u32(out_arr + i * 4u64, out_list[i])
+    }
+    for i in 0u64..10u64 {
+        let _ = guest_wr_u32(both_arr + i * 4u64, both_list[i])
+    }
+    let _ = guest_wr_u32(info.locator_va + 4u64, offset)
+    let _ = guest_wr_u32(info.locator_va + 8u64, cd_offset)
+    // CHD_MULTINH | CHD_VIRTINH = 3
+    let _ = guest_wr_u32(root_hier_va + 4u64, 3u32)
+    let _ = guest_wr_u32(root_hier_va + 8u64, 9u32)
+    let _ = guest_wr_u32(root_hier_va + 12u64, b.rva(both_arr))
+    let in_hier_va = root_hier_va + 16u64
+    let _ = guest_wr_u32(in_hier_va + 8u64, 4u32)
+    let _ = guest_wr_u32(in_hier_va + 12u64, b.rva(in_arr))
+    let out_hier_va = root_hier_va + 32u64
+    let _ = guest_wr_u32(out_hier_va + 8u64, 4u32)
+    let _ = guest_wr_u32(out_hier_va + 12u64, b.rva(out_arr))
+    let _ = tds.len()
+    .Some(info)
+}
+
+/// One catchable-type entry `(type_desc_va, size_or_offset, copy_ctor_va)`.
+@derive(Copy, Eq, Show)
+pub struct CatchEntry {
+    pub td_va: u64
+    pub size: u32
+    pub copy_va: u64
+}
+
+/// Emit an MSVC x64 `ThrowInfo` + `CatchableTypeArray` + `CatchableType` list
+/// using RVAs relative to `b.base`.
+pub fn emit_throw_info(
+    mut b: SlabBump,
+    entries: [CatchEntry],
+    dtor_va: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let n = entries.len()
+    if n == 0u64 { return .None }
+    let cta_va = b.alloc(4u64 + n * 4u64, 4u64)?
+    if !guest_wr_u32(cta_va, n.to_u32()) { return .None }
+    for i in 0u64..n {
+        let e = entries[i]
+        // CatchableType (36 bytes): props, pType, thisDisplacement {0,-1,0}, sizeOrOffset, copyFunction
+        let ct_va = b.alloc(36u64, 4u64)?
+        let _ = guest_wr_u32(ct_va + 0u64, 0u32)
+        let _ = guest_wr_u32(ct_va + 4u64, b.rva(e.td_va))
+        let _ = guest_wr_u32(ct_va + 8u64, 0u32)
+        let _ = guest_wr_u32(ct_va + 12u64, std.u32.MAX)
+        let _ = guest_wr_u32(ct_va + 16u64, 0u32)
+        let _ = guest_wr_u32(ct_va + 20u64, e.size)
+        let _ = guest_wr_u32(ct_va + 24u64, b.rva(e.copy_va))
+        let _ = guest_wr_u32(cta_va + 4u64 + i * 4u64, b.rva(ct_va))
+    }
+    // ThrowInfo (28 bytes): attributes, pmfnUnwind, pForwardCompat, pCatchableTypeArray
+    let ti_va = b.alloc(28u64, 4u64)?
+    let _ = guest_wr_u32(ti_va + 0u64, 0u32)
+    let _ = guest_wr_u32(ti_va + 4u64, b.rva(dtor_va))
+    let _ = guest_wr_u32(ti_va + 8u64, 0u32)
+    let _ = guest_wr_u32(ti_va + 12u64, b.rva(cta_va))
+    .Some(ti_va)
+}
+
+/// Recorded metadata for one emitted exception class (`ex_classes` entry).
+@derive(Copy, Default, Eq, Show)
+pub struct ExClassMeta {
+    pub size: u32 = 0
+    pub td_va: u64 = 0
+    pub vptr_va: u64 = 0
+    pub throw_info_va: u64 = 0
+}
+
+priv struct LegacyMeta {
+    base: u64
+    len: u64
+    ready: bool
+    type_info_vftable: u64
+    type_info_td: u64
+    type_desc_vas: Vec<u64>
+    data_exports: Vec<MsvcpLegacyDataExport>
+    // IEEE-754 & legacy scalar data globals
+    va_denorm: u64
+    va_hugeval: u64
+    va_inf: u64
+    va_nan: u64
+    va_snan: u64
+    va_fdenorm: u64
+    va_finf: u64
+    va_fnan: u64
+    va_fsnan: u64
+    va_eps: u64
+    va_feps: u64
+    va_lzero: u64
+    va_badoff: u64
+    va_raise_handler: u64
+    va_raise_handlers: u64 // [u64; 5]
+    va_placeholders: u64   // [u8; 40] (2 * 20)
+    va_null_char: u64      // u8 = 0
+    va_null_wide: u64      // u16 = 0
+    va_npos: u64           // u64 = MAX
+    va_pad_vtable: u64     // ??_7_Pad@std@@6B@
+    va_spin_locks: u64     // [u32; 2]
+    va_emergency_ba60: u64 // BadAlloc60 (24 B)
+    // Error category singletons (2 qwords each)
+    va_cat_generic100: u64
+    va_cat_system100: u64
+    va_cat_generic110: u64
+    va_cat_generic120: u64
+    // Static C strings inside slab
+    str_empty: u64
+    str_unknown_exception: u64
+    str_bad_exception: u64
+    str_bad_alloc: u64
+    str_bad_cast: u64
+    str_bad_typeid: u64
+    str_generic: u64
+    str_system: u64
+    str_regex_error: u64
+    str_lock_error: u64
+    str_thread_resource_error: u64
+    str_tr1_bad_weak_ptr: u64
+    str_bad_function_call: u64
+    str_string_too_long: u64
+    str_invalid_string_pos: u64
+    str_invalid_string_arg: u64
+    str_invalid_array_sub: u64
+    str_yes: u64
+    str_no: u64
+    str_broken_promise: u64
+    str_future_retrieved: u64
+    str_promise_satisfied: u64
+    str_no_state: u64
+    // C-locale 256-entry `_pctype` table (512 B)
+    va_pctype_c: u64
+    // Exception classes (`0..EX_META_COUNT`)
+    ex_classes: Vec<ExClassMeta>
+    // `META_THUNK` cursor (`0..META_THUNK_COUNT`)
+    meta_thunk_specs: Vec<u32>
+}
+
+priv fn LegacyMeta.meta_thunk_va(m: LegacyMeta, idx: u32) -> u64 {
+    m.base + META_THUNK_OFFSET + idx.to_u64() * META_THUNK_STRIDE
+}
+
+/// Decode a `META_THUNK` VA inside `state`'s metadata slab into its dense index.
+pub fn meta_thunk_index_from_va(state: MsvcpLegacyState, va: u64) -> Option<u32> {
+    if state.destroyed || !state.meta.ready { return .None }
+    let lo = state.meta.base + META_THUNK_OFFSET
+    let hi = lo + META_THUNK_COUNT * META_THUNK_STRIDE
+    if va < lo || va >= hi { return .None }
+    let delta = va - lo
+    if (delta % META_THUNK_STRIDE) != 0u64 { return .None }
+    .Some((delta / META_THUNK_STRIDE).to_u32())
+}
+
+/// Return the standard Windows C-locale `C1_*` `_pctype` bitmask for ASCII byte `ch`.
+pub fn c_locale_ctype1(ch: u16) -> u16 {
+    if ch >= 128u16 { return 0u16 }
+    let b = low_u8(ch.to_u64())
+    let mask: u16 = 0u16
+    if b < 0x20u8 || b == 0x7Fu8 { mask = mask | 0x20u16 } // _CONTROL
+    if b == ' ' || (b >= 0x09u8 && b <= 0x0Du8) { mask = mask | 0x08u16 } // _SPACE
+    if b == ' ' || b == 0x09u8 { mask = mask | 0x40u16 } // _BLANK
+    if b >= '0' && b <= '9' { mask = mask | 0x04u16 | 0x80u16 } // _DIGIT | _HEX
+    if b >= 'A' && b <= 'Z' { mask = mask | 0x01u16 | 0x0100u16 } // _UPPER | _ALPHA_BIT
+    if b >= 'a' && b <= 'z' { mask = mask | 0x02u16 | 0x0100u16 } // _LOWER | _ALPHA_BIT
+    if (b >= 'A' && b <= 'F') || (b >= 'a' && b <= 'f') { mask = mask | 0x80u16 } // _HEX
+    if (b >= 0x21u8 && b <= 0x2Fu8)
+        || (b >= 0x3Au8 && b <= 0x40u8)
+        || (b >= 0x5Bu8 && b <= 0x60u8)
+        || (b >= 0x7Bu8 && b <= 0x7Eu8)
+    {
+        mask = mask | 0x10u16 // _PUNCT
+    }
+    mask
+}
+
+/// MSVC deleting destructor (`rtti::deleting_dtor`): handles scalar (`flags & 1`)
+/// and vector (`flags & 2`, cookie at `this - 8` validated against allocation
+/// size before destroying elements in reverse).
+pub fn rtti_deleting_dtor_array_bounds(
+    state: MsvcpLegacyState,
+    this_va: u64,
+    elem_size: u64,
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if this_va < 8u64 || elem_size == 0u64 { return .None }
+    let cookie_va = this_va - 8u64
+    let alloc_bytes = host_size(state, cookie_va)?
+    if alloc_bytes < 8u64 { return .None }
+    let payload = alloc_bytes - 8u64
+    let count = guest_rd_u64(cookie_va)?
+    if count > payload / elem_size { return .None }
+    .Some((cookie_va, count))
+}
+
+priv fn destroy_type_info_single(
+    mut state: MsvcpLegacyState,
+    td_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if td_va == 0u64 { return }
+    let cache_va = td_va + 8u64
+    if guest_rd_u64(cache_va) is .Some(name_va) {
+        if name_va != 0u64 && (state.local_allocs.contains(name_va) || state.host_allocs.contains(name_va)) {
+            host_free(mut state, name_va)
+        }
+        let _ = guest_wr_u64(cache_va, 0u64)
+    }
+}
+
+/// Deleting destructor for synthetic `TypeDescriptor` (`??_7type_info@@6B@` slot 0).
+pub fn type_info_deleting_dtor(
+    mut state: MsvcpLegacyState,
+    this_va: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if this_va == 0u64 { return 0u64 }
+    let elem_size: u64 = 144u64 // 16 + 128
+    if (flags & 2u32) != 0u32 {
+        let .Some((cookie_va, count)) = rtti_deleting_dtor_array_bounds(state, this_va, elem_size) else {
+            return 0u64
+        }
+        let i = count
+        while i > 0u64 {
+            i -= 1u64
+            destroy_type_info_single(mut state, this_va + i * elem_size)
+        }
+        host_free(mut state, cookie_va)
+    } else {
+        destroy_type_info_single(mut state, this_va)
+        if (flags & 1u32) != 0u32 {
+            host_free(mut state, this_va)
+        }
+    }
+    this_va
+}
+
+priv fn legacy_meta_init(slab_base: u64, slab_cap: u64) -> Option<LegacyMeta> needs { port_guest_mem.GuestMemSys } {
+    let b = SlabBump { base: slab_base, cursor: META_BUMP_START, cap: slab_cap }
+    let tds: Vec<u64> = Vec.with_capacity(64u64)
+
+    // 1. IEEE-754 floating-point constants (`msvcp_win.rs` & `legacy.rs`)
+    let va_denorm = b.alloc(8u64, 8u64)?
+    let va_hugeval = b.alloc(8u64, 8u64)?
+    let va_inf = b.alloc(8u64, 8u64)?
+    let va_nan = b.alloc(8u64, 8u64)?
+    let va_snan = b.alloc(8u64, 8u64)?
+    let va_fdenorm = b.alloc(4u64, 4u64)?
+    let va_finf = b.alloc(4u64, 4u64)?
+    let va_fnan = b.alloc(4u64, 4u64)?
+    let va_fsnan = b.alloc(4u64, 4u64)?
+    let va_eps = b.alloc(8u64, 8u64)?
+    let va_feps = b.alloc(4u64, 4u64)?
+    let va_lzero = b.alloc(8u64, 8u64)?
+    let _ = guest_wr_u64(va_denorm, 0x0000_0000_0000_0001u64)
+    let _ = guest_wr_u64(va_hugeval, 0x7FF0_0000_0000_0000u64)
+    let _ = guest_wr_u64(va_inf, 0x7FF0_0000_0000_0000u64)
+    let _ = guest_wr_u64(va_nan, 0x7FF8_0000_0000_0000u64)
+    let _ = guest_wr_u64(va_snan, 0x7FF0_0000_0000_0001u64)
+    let _ = guest_wr_u32(va_fdenorm, 0x0000_0001u32)
+    let _ = guest_wr_u32(va_finf, 0x7F80_0000u32)
+    let _ = guest_wr_u32(va_fnan, 0x7FC0_0000u32)
+    let _ = guest_wr_u32(va_fsnan, 0x7F80_0001u32)
+    let _ = guest_wr_u64(va_eps, std.f64.EPSILON.to_bits())
+    let _ = guest_wr_u32(va_feps, 0x3400_0000u32) // f32::EPSILON (2^-23)
+    let _ = guest_wr_u64(va_lzero, 0u64)
+
+    // 2. Legacy scalars & sentinels
+    let va_badoff = b.alloc(8u64, 8u64)?
+    let va_raise_handler = b.alloc(8u64, 8u64)?
+    let va_raise_handlers = b.alloc(40u64, 8u64)?
+    let va_placeholders = b.alloc(40u64, 8u64)?
+    let va_null_char = b.alloc(1u64, 1u64)?
+    let va_null_wide = b.alloc(2u64, 2u64)?
+    let va_npos = b.alloc(8u64, 8u64)?
+    let va_spin_locks = b.alloc(16u64, 8u64)?
+    let va_emergency_ba60 = b.alloc(24u64, 8u64)?
+    let _ = guest_wr_i64(va_badoff, -1i64)
+    let _ = guest_wr_u64(va_raise_handler, 0u64)
+    let _ = guest_zero(va_raise_handlers, 40u64)
+    let _ = guest_zero(va_placeholders, 40u64)
+    let _ = guest_wr_u8(va_null_char, 0u8)
+    let _ = guest_wr_u16(va_null_wide, 0u16)
+    let _ = guest_wr_u64(va_npos, STRING_NPOS)
+    let _ = guest_zero(va_spin_locks, 16u64)
+    let _ = guest_zero(va_emergency_ba60, 24u64)
+
+    // 3. Static C-locale `_pctype` table (256 * u16 = 512 bytes)
+    let va_pctype_c = b.alloc(512u64, 2u64)?
+    for i in 0u64..256u64 {
+        let _ = guest_wr_u16(va_pctype_c + i * 2u64, c_locale_ctype1(i.to_u16()))
+    }
+
+    // 4. Static C strings
+    let str_empty = slab_write_cstr(mut b, "")?
+    let str_unknown_exception = slab_write_cstr(mut b, "Unknown exception")?
+    let str_bad_exception = slab_write_cstr(mut b, "bad exception")?
+    let str_bad_alloc = slab_write_cstr(mut b, "bad allocation")?
+    let str_bad_cast = slab_write_cstr(mut b, "bad cast")?
+    let str_bad_typeid = slab_write_cstr(mut b, "bad typeid")?
+    let str_generic = slab_write_cstr(mut b, "generic")?
+    let str_system = slab_write_cstr(mut b, "system")?
+    let str_regex_error = slab_write_cstr(mut b, "regular expression error")?
+    let str_lock_error = slab_write_cstr(mut b, "lock error")?
+    let str_thread_resource_error = slab_write_cstr(mut b, "thread resource error")?
+    let str_tr1_bad_weak_ptr = slab_write_cstr(mut b, "tr1::bad_weak_ptr")?
+    let str_bad_function_call = slab_write_cstr(mut b, "bad function call")?
+    let str_string_too_long = slab_write_cstr(mut b, "string too long")?
+    let str_invalid_string_pos = slab_write_cstr(mut b, "invalid string position")?
+    let str_invalid_string_arg = slab_write_cstr(mut b, "invalid string argument")?
+    let str_invalid_array_sub = slab_write_cstr(mut b, "invalid array<T> subscript")?
+    let str_yes = slab_write_cstr(mut b, "yes")?
+    let str_no = slab_write_cstr(mut b, "no")?
+    let str_broken_promise = slab_write_cstr(mut b, "broken promise")?
+    let str_future_retrieved = slab_write_cstr(mut b, "future already retrieved")?
+    let str_promise_satisfied = slab_write_cstr(mut b, "promise already satisfied")?
+    let str_no_state = slab_write_cstr(mut b, "no state")?
+
+    // 5. `TYPE_INFO` RTTI table (self-referencing pVFTable)
+    let ti_names: [str; 1] = [".?AVtype_info@@"]
+    let ti_slots: [u64; 1] = [thunk_va(THUNK_TYPE_INFO_DTOR)]
+    let (ti_info, _) = emit_rtti_table(mut b, mut tds, 0u64, ti_names, ti_slots)?
+    let ti_vptr = ti_info.vptr_va
+    let _ = guest_wr_u64(ti_info.first_td_va, ti_vptr)
+
+    // 6. `PAD_TABLE` (`??_7_Pad@std@@6B@`)
+    let pad_names: [str; 1] = [".?AV_Pad@std@@"]
+    let pad_slots: [u64; 1] = [thunk_va(THUNK_PURECALL)]
+    let (pad_info, _) = emit_rtti_table(mut b, mut tds, ti_vptr, pad_names, pad_slots)?
+
+    // 7. Error category singletons (`GENERIC100`, `SYSTEM100`, `GENERIC110`, `GENERIC120`)
+    let gen_chain: [str; 2] = [".?AV_Generic_error_category@std@@", ".?AVerror_category@std@@"]
+    let sys_chain: [str; 2] = [".?AV_System_error_category@std@@", ".?AVerror_category@std@@"]
+    let gen100_slots: [u64; 6] = [
+        thunk_va(THUNK_CAT_DELETE),
+        thunk_va(THUNK_CAT_NAME100),
+        thunk_va(THUNK_CAT_MSG_100),
+        thunk_va(THUNK_CAT_COND_GENERIC),
+        thunk_va(THUNK_CAT_EQUIV_CODE),
+        thunk_va(THUNK_CAT_EQUIV_COND),
+    ]
+    let sys100_slots: [u64; 6] = [
+        thunk_va(THUNK_CAT_DELETE),
+        thunk_va(THUNK_CAT_NAME100),
+        thunk_va(THUNK_CAT_MSG_100),
+        thunk_va(THUNK_CAT_COND_SYS100),
+        thunk_va(THUNK_CAT_EQUIV_CODE),
+        thunk_va(THUNK_CAT_EQUIV_COND),
+    ]
+    let gen110_slots: [u64; 6] = [
+        thunk_va(THUNK_CAT_DELETE),
+        thunk_va(THUNK_CAT_NAME_GENERIC),
+        thunk_va(THUNK_CAT_MSG_110),
+        thunk_va(THUNK_CAT_COND_GENERIC),
+        thunk_va(THUNK_CAT_EQUIV_CODE),
+        thunk_va(THUNK_CAT_EQUIV_COND),
+    ]
+    let gen120_slots: [u64; 6] = [
+        thunk_va(THUNK_CAT_DELETE),
+        thunk_va(THUNK_CAT_NAME_GENERIC),
+        thunk_va(THUNK_CAT_MSG_120),
+        thunk_va(THUNK_CAT_COND_GENERIC),
+        thunk_va(THUNK_CAT_EQUIV_CODE),
+        thunk_va(THUNK_CAT_EQUIV_COND),
+    ]
+    let (vt_gen100, _) = emit_rtti_table(mut b, mut tds, ti_vptr, gen_chain, gen100_slots)?
+    let (vt_sys100, _) = emit_rtti_table(mut b, mut tds, ti_vptr, sys_chain, sys100_slots)?
+    let (vt_gen110, _) = emit_rtti_table(mut b, mut tds, ti_vptr, gen_chain, gen110_slots)?
+    let (vt_gen120, _) = emit_rtti_table(mut b, mut tds, ti_vptr, gen_chain, gen120_slots)?
+    let va_cat_generic100 = b.alloc(16u64, 8u64)?
+    let va_cat_system100 = b.alloc(16u64, 8u64)?
+    let va_cat_generic110 = b.alloc(16u64, 8u64)?
+    let va_cat_generic120 = b.alloc(16u64, 8u64)?
+    let _ = guest_wr_u64(va_cat_generic100, vt_gen100.vptr_va)
+    let _ = guest_wr_u64(va_cat_generic100 + 8u64, str_generic)
+    let _ = guest_wr_u64(va_cat_system100, vt_sys100.vptr_va)
+    let _ = guest_wr_u64(va_cat_system100 + 8u64, str_system)
+    let _ = guest_wr_u64(va_cat_generic110, vt_gen110.vptr_va)
+    let _ = guest_wr_u64(va_cat_generic110 + 8u64, 0u64)
+    let _ = guest_wr_u64(va_cat_generic120, vt_gen120.vptr_va)
+    let _ = guest_wr_u64(va_cat_generic120 + 8u64, 0u64)
+
+    // 8. Build exception RTTI & ThrowInfo tables
+    let ex_classes: Vec<ExClassMeta> = Vec.with_capacity(EX_META_COUNT.to_u64())
+    for _ in 0u64..EX_META_COUNT.to_u64() {
+        ex_classes.push(ExClassMeta.default())
+    }
+    let meta_thunk_specs: Vec<u32> = Vec.with_capacity(128u64)
+    if !init_exception_meta(mut b, mut tds, ti_vptr, mut ex_classes, mut meta_thunk_specs) {
+        return .None
+    }
+
+    // 9. Build `data_exports` catalog (15 on msvcp140.dll + 15 on msvcp_win.dll = 30)
+    let de: Vec<MsvcpLegacyDataExport> = Vec.with_capacity(DATA_EXPORT_PER_DLL * 2u64)
+    let entries: [(u64, u64); 15] = [
+        (va_denorm, 8u64),
+        (va_hugeval, 8u64),
+        (va_inf, 8u64),
+        (va_nan, 8u64),
+        (va_snan, 8u64),
+        (va_fdenorm, 4u64),
+        (va_finf, 4u64),
+        (va_fnan, 4u64),
+        (va_fsnan, 4u64),
+        (va_denorm, 8u64),
+        (va_inf, 8u64),
+        (va_nan, 8u64),
+        (va_snan, 8u64),
+        (va_badoff, 8u64),
+        (va_raise_handler, 8u64),
+    ]
+    for i in 0u64..DATA_EXPORT_PER_DLL {
+        let name = DATA_EXPORT_NAMES[i]
+        let (va, sz) = entries[i]
+        de.push(MsvcpLegacyDataExport { dll: MSVCP140_DLL, name: name.clone(), va, size: sz })
+        de.push(MsvcpLegacyDataExport { dll: MSVCP_WIN_DLL, name: name.clone(), va, size: sz })
+    }
+
+    .Some(LegacyMeta {
+        base: slab_base
+        len: slab_cap
+        ready: true
+        type_info_vftable: ti_vptr
+        type_info_td: ti_info.first_td_va
+        type_desc_vas: move tds
+        data_exports: move de
+        va_denorm
+        va_hugeval
+        va_inf
+        va_nan
+        va_snan
+        va_fdenorm
+        va_finf
+        va_fnan
+        va_fsnan
+        va_eps
+        va_feps
+        va_lzero
+        va_badoff
+        va_raise_handler
+        va_raise_handlers
+        va_placeholders
+        va_null_char
+        va_null_wide
+        va_npos
+        va_pad_vtable: pad_info.vptr_va
+        va_spin_locks
+        va_emergency_ba60
+        va_cat_generic100
+        va_cat_system100
+        va_cat_generic110
+        va_cat_generic120
+        str_empty
+        str_unknown_exception
+        str_bad_exception
+        str_bad_alloc
+        str_bad_cast
+        str_bad_typeid
+        str_generic
+        str_system
+        str_regex_error
+        str_lock_error
+        str_thread_resource_error
+        str_tr1_bad_weak_ptr
+        str_bad_function_call
+        str_string_too_long
+        str_invalid_string_pos
+        str_invalid_string_arg
+        str_invalid_array_sub
+        str_yes
+        str_no
+        str_broken_promise
+        str_future_retrieved
+        str_promise_satisfied
+        str_no_state
+        va_pctype_c
+        ex_classes: move ex_classes
+        meta_thunk_specs: move meta_thunk_specs
+    })
+}
+
+/// Look up a `DataPtr` address by symbol name (for `msvcp140`/`msvcp_win` and
+/// `win32-msvcp-tables` bindings such as `_Eps`, `_FEps`, `_LZero`, `??_7_Pad@std@@6B@`).
+pub fn data_export_va(state: MsvcpLegacyState, name: str) -> Option<u64> {
+    if state.destroyed || !state.meta.ready { return .None }
+    match name {
+        "_Denorm" | "_LDenorm" => .Some(state.meta.va_denorm)
+        "_Hugeval" => .Some(state.meta.va_hugeval)
+        "_Inf" | "_LInf" => .Some(state.meta.va_inf)
+        "_Nan" | "_LNan" => .Some(state.meta.va_nan)
+        "_Snan" | "_LSnan" => .Some(state.meta.va_snan)
+        "_FDenorm" => .Some(state.meta.va_fdenorm)
+        "_FInf" => .Some(state.meta.va_finf)
+        "_FNan" => .Some(state.meta.va_fnan)
+        "_FSnan" => .Some(state.meta.va_fsnan)
+        "_Eps" | "_LEps" => .Some(state.meta.va_eps)
+        "_FEps" => .Some(state.meta.va_feps)
+        "_LZero" => .Some(state.meta.va_lzero)
+        "?_BADOFF@std@@3_JB" => .Some(state.meta.va_badoff)
+        "?_Raise_handler@std@@3P6AXAEBVexception@stdext@@@ZEA" => .Some(state.meta.va_raise_handler)
+        "??_7_Pad@std@@6B@" => .Some(state.meta.va_pad_vtable)
+        "??_7type_info@@6B@" => .Some(state.meta.type_info_vftable)
+        "null_char" => .Some(state.meta.va_null_char)
+        "null_wide" => .Some(state.meta.va_null_wide)
+        "npos" => .Some(state.meta.va_npos)
+        _ => .None
+    }
+}
+
+/// Return the guest VA of `RAISE_HANDLERS[index]` (`0..5`, one per legacy DLL).
+pub fn legacy_raise_handler_va(state: MsvcpLegacyState, index: u64) -> Option<u64> {
+    if state.destroyed || !state.meta.ready || index >= 5u64 { return .None }
+    .Some(state.meta.va_raise_handlers + index * 8u64)
+}
+
+/// Return the guest VA of `PLACEHOLDERS[dll_index][slot]` (`dll_index < 2`, `slot < 20`).
+pub fn legacy_placeholder_va(state: MsvcpLegacyState, dll_index: u64, slot: u64) -> Option<u64> {
+    if state.destroyed || !state.meta.ready || dll_index >= 2u64 || slot >= 20u64 { return .None }
+    .Some(state.meta.va_placeholders + dll_index * 20u64 + slot)
+}

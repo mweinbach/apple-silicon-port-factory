@@ -1,0 +1,801 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from Wine 12.0-rc2 dlls/msvcp90/ios.c and the msvcp110,
+// msvcp120, msvcp140 and msvcp_win export specifications.
+// Copyright 2011 Piotr Caban for CodeWeavers.
+// Checked against dlls/msvcp{110,120,140}/tests/msvcp*.c, copyright
+// 2015 YongHao Hu, 2014 Yifu Wang for ESRI, 2016 Daniel Lehman.
+// Upstream: crates/win32-rt/src/misc/msvcp140/filesystem.rs.
+/// Filesystem entry points for `std::tr2::sys` (`legacy = true`, `wide = false/true`)
+/// and MSVC 14.x (`legacy = false`, `wide = true`), decoupled from host OS I/O via
+/// the `MsvcpFsHost` service hook (default `.Unavailable`, fail-closed).
+namespace win32_msvcp_legacy
+
+priv const FS_MAX_PATH: u64 = 260u64
+priv const FS_MAX_WIDE_SCAN: u64 = 32767u64
+priv const FILE_ATTRIBUTE_READONLY: u32 = 1u32
+priv const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10u32
+priv const FILE_ATTRIBUTE_NORMAL: u32 = 0x80u32
+
+// CP1252 mapping for bytes `0x80..=0x9F`.
+priv const CP1252_HIGH: [u16; 32] = [
+    0x20ACu16, 0x0081u16, 0x201Au16, 0x0192u16, 0x201Eu16, 0x2026u16, 0x2020u16, 0x2021u16,
+    0x02C6u16, 0x2030u16, 0x0160u16, 0x2039u16, 0x0152u16, 0x008Du16, 0x017Du16, 0x008Fu16,
+    0x0090u16, 0x2018u16, 0x2019u16, 0x201Cu16, 0x201Du16, 0x2022u16, 0x2013u16, 0x2014u16,
+    0x02DCu16, 0x2122u16, 0x0161u16, 0x203Au16, 0x0153u16, 0x009Du16, 0x017Eu16, 0x0178u16,
+]
+
+/// Decode a single Windows-1252 byte into its BMP UTF-16 code unit.
+pub fn cp1252_to_u16(b: u8) -> u16 {
+    if b >= 0x80u8 && b <= 0x9Fu8 {
+        CP1252_HIGH[(b - 0x80u8).to_u64()]
+    } else {
+        b.to_u16()
+    }
+}
+
+/// Encode a BMP UTF-16 code unit into Windows-1252 (`.None` if unmappable).
+pub fn u16_to_cp1252(wc: u16) -> Option<u8> {
+    if wc <= 0x7Fu16 || (wc >= 0xA0u16 && wc <= 0xFFu16) {
+        return .Some(low_u8(wc.to_u64()))
+    }
+    for i in 0u64..32u64 {
+        if CP1252_HIGH[i] == wc {
+            return .Some((0x80u64 + i).to_u8())
+        }
+    }
+    .None
+}
+
+priv fn fs_set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+priv fn fs_failure(code: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    fs_set_last_error(code)
+    code.cast_signed()
+}
+
+priv fn fs_put_i32(dst_va: u64, val: i32) needs { port_guest_mem.GuestMemSys } {
+    if dst_va != 0u64 {
+        let _ = guest_wr_i32(dst_va, val)
+    }
+}
+
+priv fn fs_read_path(src_va: u64, wide: bool) -> Option<(Vec<u16>, bool)> needs { port_guest_mem.GuestMemSys } {
+    if src_va == 0u64 { return .None }
+    let out: Vec<u16> = Vec.new()
+    if wide {
+        let i: u64 = 0u64
+        while i < FS_MAX_WIDE_SCAN {
+            let .Some(u) = guest_rd_u16(wrap_add_u64(src_va, i * 2u64)) else { return .Some((move out, true)) }
+            if u == 0u16 { return .Some((move out, false)) }
+            out.push(u)
+            i += 1u64
+        }
+        return .Some((move out, true))
+    }
+    let i: u64 = 0u64
+    while i < FS_MAX_WIDE_SCAN {
+        let .Some(b) = guest_rd_u8(wrap_add_u64(src_va, i)) else { return .Some((move out, true)) }
+        if b == 0u8 { return .Some((move out, false)) }
+        out.push(cp1252_to_u16(b))
+        i += 1u64
+    }
+    .Some((move out, true))
+}
+
+priv fn fs_check_units(units: [u16], truncated: bool) -> u32 {
+    if units.is_empty() { return ERROR_PATH_NOT_FOUND }
+    if truncated { return ERROR_INVALID_NAME }
+    let n = units.len()
+    for i in 0u64..n {
+        let ch = units[i]
+        if ch == 0x3Fu16
+            && i == 2u64
+            && n >= 4u64
+            && units[0] == 0x5Cu16
+            && units[1] == 0x5Cu16
+            && units[3] == 0x5Cu16
+        {
+            continue
+        }
+        if (ch >= 1u16 && ch <= 31u16)
+            || ch == 0x22u16
+            || ch == 0x2Au16
+            || ch == 0x3Cu16
+            || ch == 0x3Eu16
+            || ch == 0x3Fu16
+            || ch == 0x7Cu16
+        {
+            return ERROR_INVALID_NAME
+        }
+    }
+    ERROR_SUCCESS
+}
+
+priv fn fs_unknown(legacy: bool) -> i32 {
+    if legacy { 0i32 } else { 8i32 }
+}
+
+priv fn fs_file_type(legacy: bool, attrs: u32) -> i32 {
+    let base = 1i32 + (if legacy { 1i32 } else { 0i32 })
+    base + (if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u32 { 1i32 } else { 0i32 })
+}
+
+priv fn fs_is_local_pipe(units: [u16]) -> bool {
+    if units.len() <= 9u64 { return false }
+    if units[0] != 0x5Cu16 || units[1] != 0x5Cu16 { return false }
+    if units[2] != 0x2Eu16 && units[2] != 0x3Fu16 { return false }
+    if units[3] != 0x5Cu16 || units[8] != 0x5Cu16 { return false }
+    let p4 = to_ascii_lower(low_u8(units[4].to_u64()))
+    let p5 = to_ascii_lower(low_u8(units[5].to_u64()))
+    let p6 = to_ascii_lower(low_u8(units[6].to_u64()))
+    let p7 = to_ascii_lower(low_u8(units[7].to_u64()))
+    units[4] < 128u16 && units[5] < 128u16 && units[6] < 128u16 && units[7] < 128u16
+        && p4 == 'p' && p5 == 'i' && p6 == 'p' && p7 == 'e'
+}
+
+priv fn fs_status_attrs(units: [u16], truncated: bool) -> FsResult<u32> needs { MsvcpFsHost } {
+    if fs_is_local_pipe(units) {
+        return match MsvcpFsHost.probe_local_pipe(units) {
+            .Ok(_) => .Ok(FILE_ATTRIBUTE_NORMAL)
+            .Err(code) => .Err(code)
+        }
+    }
+    let chk = fs_check_units(units, truncated)
+    if chk != ERROR_SUCCESS { return .Err(chk) }
+    match MsvcpFsHost.get_file_attributes_ex(units) {
+        .Ok(data) => .Ok(data.attributes)
+        .Err(code) => .Err(code)
+    }
+}
+
+priv fn fs_write_empty(dst_va: u64, wide: bool) needs { port_guest_mem.GuestMemSys } {
+    if wide {
+        let _ = guest_wr_u16(dst_va, 0u16)
+    } else {
+        let _ = guest_wr_u8(dst_va, 0u8)
+    }
+}
+
+priv fn fs_write_name(dst_va: u64, units: [u16], wide: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = units.len()
+    if n >= FS_MAX_PATH {
+        fs_set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return false
+    }
+    if wide {
+        return guest_write_wstr_z(dst_va, units)
+    }
+    for i in 0u64..n {
+        let b = u16_to_cp1252(units[i]) ?? '?'
+        if !guest_wr_u8(wrap_add_u64(dst_va, i), b) { return false }
+    }
+    guest_wr_u8(wrap_add_u64(dst_va, n), 0u8)
+}
+
+priv fn fs_is_dots(units: [u16]) -> bool {
+    let n = units.len()
+    (n == 1u64 && units[0] == 46u16) || (n == 2u64 && units[0] == 46u16 && units[1] == 46u16)
+}
+
+/// ABI selector for filesystem calls (`wide`: UTF-16 vs ACP, `legacy`: `tr2::sys` vs VC14).
+@derive(Copy, Default, Eq, Show)
+pub struct FsAbi {
+    pub wide: bool = true
+    pub legacy: bool = false
+}
+
+pub const FS_MODERN: FsAbi = FsAbi { wide: true, legacy: false }
+pub const FS_LEGACY_W: FsAbi = FsAbi { wide: true, legacy: true }
+pub const FS_LEGACY_A: FsAbi = FsAbi { wide: false, legacy: true }
+
+/// `_Stat` / `_Lstat`.
+pub fn fs_stat(path_va: u64, out_va: u64, abi: FsAbi) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpFsHost } {
+    let wide = abi.wide
+    let legacy = abi.legacy
+    if path_va == 0u64 {
+        if legacy {
+            fs_put_i32(out_va, ERROR_INVALID_PARAMETER.cast_signed())
+            return fs_unknown(legacy)
+        }
+        return -1i32
+    }
+    let .Some((units, trunc)) = fs_read_path(path_va, wide) else {
+        return if legacy { fs_unknown(legacy) } else { -1i32 }
+    }
+    match fs_status_attrs(units.view_of(), trunc) {
+        .Ok(attrs) => {
+            let perms: i32 = if (attrs & FILE_ATTRIBUTE_READONLY) != 0u32 { 0o555i32 } else { 0o777i32 }
+            fs_put_i32(out_va, if legacy { 0i32 } else { perms })
+            fs_file_type(legacy, attrs)
+        }
+        .Err(code) => {
+            fs_set_last_error(code)
+            let missing = code == ERROR_FILE_NOT_FOUND
+                || code == ERROR_PATH_NOT_FOUND
+                || code == ERROR_BAD_NETPATH
+                || code == ERROR_INVALID_NAME
+                || code == ERROR_BAD_PATHNAME
+            if legacy {
+                fs_put_i32(out_va, if missing { 0i32 } else { code.cast_signed() })
+            }
+            if !missing {
+                fs_unknown(legacy)
+            } else if legacy {
+                1i32
+            } else {
+                -1i32
+            }
+        }
+    }
+}
+
+/// `_File_size`.
+pub fn fs_file_size(path_va: u64, abi: FsAbi) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFsHost } {
+    let wide = abi.wide
+    let legacy = abi.legacy
+    let missing: u64 = if legacy { 0u64 } else { std.u64.MAX }
+    let .Some((units, trunc)) = fs_read_path(path_va, wide) else {
+        fs_set_last_error(ERROR_PATH_NOT_FOUND)
+        return missing
+    }
+    let chk = fs_check_units(units.view_of(), trunc)
+    if chk != ERROR_SUCCESS {
+        fs_set_last_error(chk)
+        return missing
+    }
+    match MsvcpFsHost.get_file_attributes_ex(units.view_of()) {
+        .Ok(data) => data.size
+        .Err(code) => {
+            fs_set_last_error(code)
+            missing
+        }
+    }
+}
+
+priv fn fs_write_space(out_va: u64, total: u64, free: u64, avail: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u64(out_va, total)
+    let _ = guest_wr_u64(wrap_add_u64(out_va, 8u64), free)
+    let _ = guest_wr_u64(wrap_add_u64(out_va, 16u64), avail)
+}
+
+/// Legacy `tr2::sys::_Statvfs` (returns `[0, 0, 0]` on failure).
+pub fn fs_statvfs(out_va: u64, path_va: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFsHost } {
+    if out_va == 0u64 { return 0u64 }
+    let ok = false
+    let total: u64 = 0u64
+    let free: u64 = 0u64
+    let avail: u64 = 0u64
+    if fs_read_path(path_va, wide) is .Some((units, trunc)) {
+        if fs_check_units(units.view_of(), trunc) == ERROR_SUCCESS {
+            if MsvcpFsHost.get_disk_free_space(units.view_of()) is .Ok(info) {
+                total = info.total
+                free = info.free
+                avail = info.available
+                ok = true
+            }
+        }
+    }
+    if ok { fs_write_space(out_va, total, free, avail) } else { fs_write_space(out_va, 0u64, 0u64, 0u64) }
+    out_va
+}
+
+/// MSVC 14.x `_Statvfs` (`filesystem::space`, returns `[u64.MAX; 3]` on failure).
+pub fn fs_space(out_va: u64, path_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFsHost } {
+    if out_va == 0u64 { return 0u64 }
+    let total = std.u64.MAX
+    let free = std.u64.MAX
+    let avail = std.u64.MAX
+    if path_va == 0u64 {
+        fs_set_last_error(ERROR_INVALID_PARAMETER)
+    } else if fs_read_path(path_va, true) is .Some((units, trunc)) {
+        if trunc {
+            fs_set_last_error(ERROR_INVALID_NAME)
+        } else {
+            let n = units.len()
+            let need_slash = n == 0u64 || (units[n - 1u64] != 47u16 && units[n - 1u64] != 92u16)
+            if need_slash { units.push(47u16) }
+            match MsvcpFsHost.get_disk_free_space(units.view_of()) {
+                .Ok(info) => {
+                    total = info.total
+                    free = info.free
+                    avail = info.available
+                }
+                .Err(code) => fs_set_last_error(code)
+            }
+        }
+    }
+    fs_write_space(out_va, total, free, avail)
+    out_va
+}
+
+/// `_Hard_links`.
+pub fn fs_hard_links(path_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFsHost } {
+    let .Some((units, trunc)) = fs_read_path(path_va, true) else {
+        fs_set_last_error(ERROR_PATH_NOT_FOUND)
+        return std.u64.MAX
+    }
+    let chk = fs_check_units(units.view_of(), trunc)
+    if chk != ERROR_SUCCESS {
+        fs_set_last_error(chk)
+        return std.u64.MAX
+    }
+    match MsvcpFsHost.get_hard_link_count(units.view_of()) {
+        .Ok(cnt) => cnt
+        .Err(code) => {
+            fs_set_last_error(code)
+            std.u64.MAX
+        }
+    }
+}
+
+/// `_Chmod`.
+pub fn fs_chmod(path_va: u64, mode: u32) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpFsHost } {
+    let .Some((units, trunc)) = fs_read_path(path_va, true) else {
+        fs_set_last_error(ERROR_PATH_NOT_FOUND)
+        return -1i32
+    }
+    let chk = fs_check_units(units.view_of(), trunc)
+    if chk != ERROR_SUCCESS {
+        fs_set_last_error(chk)
+        return -1i32
+    }
+    let old = match MsvcpFsHost.get_file_attributes_ex(units.view_of()) {
+        .Ok(data) => data.attributes
+        .Err(code) => {
+            fs_set_last_error(code)
+            return -1i32
+        }
+    }
+    let next = if (mode & 0o222u32) == 0u32 {
+        old | FILE_ATTRIBUTE_READONLY
+    } else {
+        old & (std.u32.MAX ^ FILE_ATTRIBUTE_READONLY)
+    }
+    if next == old { return 0i32 }
+    match MsvcpFsHost.set_file_attributes(units.view_of(), next) {
+        .Ok(_) => 0i32
+        .Err(code) => {
+            fs_set_last_error(code)
+            -1i32
+        }
+    }
+}
+
+/// `_Symlink_get` (always writes an empty UTF-16 string and returns `out`, matching MSVC STL).
+pub fn fs_symlink_get(out_va: u64, _path_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_va != 0u64 {
+        let _ = guest_wr_u16(out_va, 0u16)
+    }
+    out_va
+}
+
+/// Legacy `tr2::sys::_Current_get`.
+pub fn fs_legacy_current_get(dst_va: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFsHost } {
+    if dst_va == 0u64 { return 0u64 }
+    let cwd = match MsvcpFsHost.get_current_directory() {
+        .Ok(v) => move v
+        .Err(code) => {
+            fs_set_last_error(code)
+            return 0u64
+        }
+    }
+    let n = cwd.len()
+    if n == 0u64 || n >= FS_MAX_PATH { return 0u64 }
+    if fs_write_name(dst_va, cwd.view_of(), wide) { dst_va } else { 0u64 }
+}
+
+/// MSVC 14.x `_Current_get`.
+pub fn fs_current_get(dst_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpFsHost } {
+    if fs_legacy_current_get(dst_va, true) != 0u64 { 1i32 } else { 0i32 }
+}
+
+/// `_Current_set`.
+pub fn fs_current_set(path_va: u64, wide: bool) -> u8 needs { port_guest_mem.GuestMemSys, MsvcpFsHost } {
+    let .Some((units, trunc)) = fs_read_path(path_va, wide) else {
+        fs_set_last_error(ERROR_PATH_NOT_FOUND)
+        return 0u8
+    }
+    let chk = fs_check_units(units.view_of(), trunc)
+    if chk != ERROR_SUCCESS {
+        fs_set_last_error(chk)
+        return 0u8
+    }
+    match MsvcpFsHost.set_current_directory(units.view_of()) {
+        .Ok(_) => 1u8
+        .Err(code) => {
+            fs_set_last_error(code)
+            0u8
+        }
+    }
+}
+
+/// `_Temp_get`.
+pub fn fs_temp_get(dst_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFsHost } {
+    if dst_va != 0u64 {
+        match MsvcpFsHost.get_temp_path() {
+            .Ok(tmp) => {
+                if tmp.len() < FS_MAX_PATH {
+                    let _ = guest_write_wstr_z(dst_va, tmp.view_of())
+                }
+            }
+            .Err(code) => fs_set_last_error(code)
+        }
+    }
+    dst_va
+}
+
+/// `_Make_dir` (`1` created, `0` already exists, `-1` error).
+pub fn fs_make_dir(path_va: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpFsHost } {
+    let .Some((units, trunc)) = fs_read_path(path_va, wide) else {
+        fs_set_last_error(ERROR_PATH_NOT_FOUND)
+        return -1i32
+    }
+    let chk = fs_check_units(units.view_of(), trunc)
+    if chk != ERROR_SUCCESS {
+        fs_set_last_error(chk)
+        return -1i32
+    }
+    match MsvcpFsHost.create_directory(units.view_of()) {
+        .Ok(_) => 1i32
+        .Err(code) => {
+            fs_set_last_error(code)
+            if code == ERROR_ALREADY_EXISTS { 0i32 } else { -1i32 }
+        }
+    }
+}
+
+/// `_Remove_dir`.
+pub fn fs_remove_dir(path_va: u64, wide: bool) -> u8 needs { port_guest_mem.GuestMemSys, MsvcpFsHost } {
+    let .Some((units, trunc)) = fs_read_path(path_va, wide) else {
+        fs_set_last_error(ERROR_PATH_NOT_FOUND)
+        return 0u8
+    }
+    let chk = fs_check_units(units.view_of(), trunc)
+    if chk != ERROR_SUCCESS {
+        fs_set_last_error(chk)
+        return 0u8
+    }
+    match MsvcpFsHost.remove_directory(units.view_of()) {
+        .Ok(_) => 1u8
+        .Err(code) => {
+            fs_set_last_error(code)
+            0u8
+        }
+    }
+}
+
+/// `_Unlink`.
+pub fn fs_unlink(path_va: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpFsHost } {
+    let .Some((units, trunc)) = fs_read_path(path_va, wide) else {
+        return fs_failure(ERROR_PATH_NOT_FOUND)
+    }
+    let chk = fs_check_units(units.view_of(), trunc)
+    if chk != ERROR_SUCCESS { return fs_failure(chk) }
+    match MsvcpFsHost.delete_file(units.view_of()) {
+        .Ok(_) => 0i32
+        .Err(code) => fs_failure(code)
+    }
+}
+
+/// `_Rename`.
+pub fn fs_rename(src_va: u64, dst_va: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpFsHost } {
+    if !wide && (src_va == 0u64 || dst_va == 0u64) {
+        return ERROR_INVALID_PARAMETER.cast_signed()
+    }
+    let .Some((from, f_trunc)) = fs_read_path(src_va, wide) else {
+        return fs_failure(ERROR_PATH_NOT_FOUND)
+    }
+    let f_chk = fs_check_units(from.view_of(), f_trunc)
+    if f_chk != ERROR_SUCCESS { return fs_failure(f_chk) }
+    let dst_opt = fs_read_path(dst_va, wide)
+    let (to, t_trunc) = match move dst_opt {
+        .Some(pair) => move pair
+        .None => {
+            let src_err = match MsvcpFsHost.get_file_attributes_ex(from.view_of()) {
+                .Ok(_) => ERROR_PATH_NOT_FOUND
+                .Err(code) => code
+            }
+            return fs_failure(src_err)
+        }
+    }
+    let t_chk = fs_check_units(to.view_of(), t_trunc)
+    if t_chk != ERROR_SUCCESS {
+        let src_err = match MsvcpFsHost.get_file_attributes_ex(from.view_of()) {
+            .Ok(_) => t_chk
+            .Err(code) => code
+        }
+        return fs_failure(src_err)
+    }
+    match MsvcpFsHost.move_file_copy_allowed(from.view_of(), to.view_of()) {
+        .Ok(_) => 0i32
+        .Err(code) => fs_failure(code)
+    }
+}
+
+priv fn fs_read_pair(src_va: u64, dst_va: u64, wide: bool) -> FsResult<(Vec<u16>, Vec<u16>)> needs { port_guest_mem.GuestMemSys } {
+    let .Some((from, ft)) = fs_read_path(src_va, wide) else { return .Err(ERROR_PATH_NOT_FOUND) }
+    let .Some((to, tt)) = fs_read_path(dst_va, wide) else { return .Err(ERROR_PATH_NOT_FOUND) }
+    let fc = fs_check_units(from.view_of(), ft)
+    if fc != ERROR_SUCCESS { return .Err(fc) }
+    let tc = fs_check_units(to.view_of(), tt)
+    if tc != ERROR_SUCCESS { return .Err(tc) }
+    .Ok((move from, move to))
+}
+
+/// `_Link`.
+pub fn fs_link(existing_va: u64, new_name_va: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpFsHost } {
+    if existing_va == 0u64 || new_name_va == 0u64 { return ERROR_INVALID_PARAMETER.cast_signed() }
+    let (from, to) = match fs_read_pair(existing_va, new_name_va, wide) {
+        .Ok(p) => move p
+        .Err(code) => return fs_failure(code)
+    }
+    match MsvcpFsHost.create_hard_link(to.view_of(), from.view_of()) {
+        .Ok(_) => 0i32
+        .Err(code) => fs_failure(code)
+    }
+}
+
+/// `_Symlink`.
+pub fn fs_symlink(target_va: u64, new_name_va: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpFsHost } {
+    if target_va == 0u64 || new_name_va == 0u64 { return ERROR_INVALID_PARAMETER.cast_signed() }
+    let (from, to) = match fs_read_pair(target_va, new_name_va, wide) {
+        .Ok(p) => move p
+        .Err(code) => return fs_failure(code)
+    }
+    match MsvcpFsHost.create_symbolic_link(to.view_of(), from.view_of()) {
+        .Ok(_) => 0i32
+        .Err(code) => fs_failure(code)
+    }
+}
+
+/// Legacy `tr2::sys::_Copy_file`.
+pub fn fs_legacy_copy_file(src_va: u64, dst_va: u64, fail_if_exists: u8, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpFsHost } {
+    if src_va == 0u64 || dst_va == 0u64 {
+        if wide { return fs_failure(ERROR_INVALID_PARAMETER) }
+        return ERROR_INVALID_PARAMETER.cast_signed()
+    }
+    let (from, to) = match fs_read_pair(src_va, dst_va, wide) {
+        .Ok(p) => move p
+        .Err(code) => return fs_failure(code)
+    }
+    match MsvcpFsHost.copy_file(from.view_of(), to.view_of(), fail_if_exists != 0u8) {
+        .Ok(_) => 0i32
+        .Err(code) => fs_failure(code)
+    }
+}
+
+/// MSVC 14.x `_Copy_file`.
+pub fn fs_copy_file(src_va: u64, dst_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsvcpFsHost } {
+    fs_legacy_copy_file(src_va, dst_va, 0u8, true).cast_unsigned()
+}
+
+priv fn fs_open_id(path_va: u64, wide: bool, backup: bool) -> Option<FsFileId> needs { port_guest_mem.GuestMemSys, MsvcpFsHost } {
+    let .Some((units, trunc)) = fs_read_path(path_va, wide) else {
+        fs_set_last_error(ERROR_PATH_NOT_FOUND)
+        return .None
+    }
+    let chk = fs_check_units(units.view_of(), trunc)
+    if chk != ERROR_SUCCESS {
+        fs_set_last_error(chk)
+        return .None
+    }
+    match MsvcpFsHost.get_file_identity(units.view_of(), backup) {
+        .Ok(id) => .Some(id)
+        .Err(code) => {
+            fs_set_last_error(code)
+            .None
+        }
+    }
+}
+
+/// `_Equivalent` (`1` same, `0` distinct or one missing, `-1` both missing or error).
+pub fn fs_equivalent(first_va: u64, second_va: u64, abi: FsAbi) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpFsHost } {
+    let wide = abi.wide
+    let legacy = abi.legacy
+    let backup = !legacy
+    let a = fs_open_id(first_va, wide, backup)
+    let b = fs_open_id(second_va, wide, backup)
+    match (a, b) {
+        (.None, .None) => -1i32
+        (.Some(x), .Some(y)) => {
+            if x.volume_serial == y.volume_serial
+                && x.index_high == y.index_high
+                && x.index_low == y.index_low
+            {
+                1i32
+            } else {
+                0i32
+            }
+        }
+        _ => 0i32
+    }
+}
+
+/// `_Resize`.
+pub fn fs_resize(path_va: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpFsHost } {
+    let .Some((units, trunc)) = fs_read_path(path_va, true) else {
+        return fs_failure(ERROR_PATH_NOT_FOUND)
+    }
+    let chk = fs_check_units(units.view_of(), trunc)
+    if chk != ERROR_SUCCESS { return fs_failure(chk) }
+    match MsvcpFsHost.resize_file(units.view_of(), size) {
+        .Ok(_) => 0i32
+        .Err(code) => fs_failure(code)
+    }
+}
+
+@overflow(wrap)
+priv fn wrap_sub_i64(a: i64, b: i64) -> i64 { a - b }
+
+/// `_Last_write_time` (whole seconds for `legacy = true`, 100-ns Unix ticks for `false`).
+pub fn fs_last_write_time(path_va: u64, abi: FsAbi) -> i64 needs { port_guest_mem.GuestMemSys, MsvcpFsHost } {
+    let wide = abi.wide
+    let legacy = abi.legacy
+    let ticks: i64 = -1i64
+    if fs_read_path(path_va, wide) is .Some((units, trunc)) {
+        let chk = fs_check_units(units.view_of(), trunc)
+        if chk != ERROR_SUCCESS {
+            fs_set_last_error(chk)
+        } else {
+            match MsvcpFsHost.get_last_write_time_ft(units.view_of()) {
+                .Ok(ft) => ticks = wrap_sub_i64(ft.cast_signed(), EPOCH_DIFF_100NS)
+                .Err(code) => fs_set_last_error(code)
+            }
+        }
+    } else {
+        fs_set_last_error(ERROR_PATH_NOT_FOUND)
+    }
+    if legacy { ticks / TICKS_PER_SEC } else { ticks }
+}
+
+priv fn fs_set_lwt_units(units: [u16], trunc: bool, ticks: i64) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpFsHost } {
+    let chk = fs_check_units(units, trunc)
+    if chk != ERROR_SUCCESS {
+        fs_set_last_error(chk)
+        return 0i32
+    }
+    let val = std.i64.checked_add(ticks, EPOCH_DIFF_100NS) catch {
+        std.Overflow { .. } => {
+            fs_set_last_error(ERROR_INVALID_PARAMETER)
+            return 0i32
+        }
+    }
+    if val <= 0i64 {
+        fs_set_last_error(ERROR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let ft = val.cast_unsigned()
+    match MsvcpFsHost.set_last_write_time_ft(units, ft) {
+        .Ok(stored) => {
+            if stored != ft {
+                fs_set_last_error(ERROR_WRITE_PROTECT)
+                return 0i32
+            }
+            1i32
+        }
+        .Err(code) => {
+            fs_set_last_error(code)
+            0i32
+        }
+    }
+}
+
+/// MSVC 14.x `_Set_last_write_time`.
+pub fn fs_set_last_write_time(path_va: u64, ticks: i64) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpFsHost } {
+    let .Some((units, trunc)) = fs_read_path(path_va, true) else {
+        fs_set_last_error(ERROR_PATH_NOT_FOUND)
+        return 0i32
+    }
+    fs_set_lwt_units(units.view_of(), trunc, ticks)
+}
+
+/// Legacy `tr2::sys::_Last_write_time` setter (whole seconds).
+pub fn fs_legacy_set_last_write_time(path_va: u64, seconds: i64, wide: bool) needs { port_guest_mem.GuestMemSys, MsvcpFsHost } {
+    let ticks = std.i64.checked_mul(seconds, TICKS_PER_SEC) catch {
+        std.Overflow { .. } => {
+            fs_set_last_error(ERROR_INVALID_PARAMETER)
+            return
+        }
+    }
+    let .Some((units, trunc)) = fs_read_path(path_va, wide) else {
+        fs_set_last_error(ERROR_PATH_NOT_FOUND)
+        return
+    }
+    let _ = fs_set_lwt_units(units.view_of(), trunc, ticks)
+}
+
+priv fn fs_publish_entry(target_va: u64, kind_va: u64, entry: FsDirEntry, wide: bool, legacy: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !fs_write_name(target_va, entry.name_utf16.view_of(), wide) {
+        fs_write_empty(target_va, wide)
+        fs_put_i32(kind_va, fs_unknown(legacy))
+        return false
+    }
+    fs_put_i32(kind_va, fs_file_type(legacy, entry.attributes))
+    true
+}
+
+priv fn fs_next_non_dot(handle: u64) -> Option<FsDirEntry> needs { MsvcpFsHost } {
+    while true {
+        match MsvcpFsHost.find_next_file(handle) {
+            .Ok(entry) => {
+                if !fs_is_dots(entry.name_utf16.view_of()) {
+                    return .Some(move entry)
+                }
+            }
+            .Err(_) => return .None
+        }
+    }
+    .None
+}
+
+/// `_Open_dir`. Passes the validated UTF-16 directory path (without trailing `\*`)
+/// to `MsvcpFsHost.find_first_file`, skipping `.` and `..`.
+pub fn fs_open_dir(target_va: u64, dir_va: u64, error_va: u64, kind_va: u64, abi: FsAbi) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFsHost } {
+    let wide = abi.wide
+    let legacy = abi.legacy
+    if target_va == 0u64 || dir_va == 0u64 {
+        fs_put_i32(error_va, ERROR_INVALID_PARAMETER.cast_signed())
+        if target_va != 0u64 { fs_write_empty(target_va, wide) }
+        return 0u64
+    }
+    fs_write_empty(target_va, wide)
+    let .Some((units, trunc)) = fs_read_path(dir_va, wide) else {
+        fs_put_i32(error_va, ERROR_BAD_PATHNAME.cast_signed())
+        return 0u64
+    }
+    if trunc || units.len() > FS_MAX_PATH - 3u64 {
+        fs_put_i32(error_va, ERROR_BAD_PATHNAME.cast_signed())
+        return 0u64
+    }
+    let opened = match MsvcpFsHost.find_first_file(units.view_of()) {
+        .Ok(o) => move o
+        .Err(_) => {
+            fs_put_i32(error_va, ERROR_BAD_PATHNAME.cast_signed())
+            return 0u64
+        }
+    }
+    fs_put_i32(error_va, 0i32)
+    let handle = opened.handle
+    let entry = if fs_is_dots(opened.first.name_utf16.view_of()) {
+        match fs_next_non_dot(handle) {
+            .Some(e) => move e
+            .None => {
+                fs_put_i32(kind_va, fs_unknown(legacy))
+                MsvcpFsHost.find_close(handle)
+                return 0u64
+            }
+        }
+    } else {
+        move opened.first
+    }
+    if !fs_publish_entry(target_va, kind_va, entry, wide, legacy) {
+        fs_put_i32(error_va, win32_rt_base.tls_get_last_error().cast_signed())
+        MsvcpFsHost.find_close(handle)
+        return 0u64
+    }
+    handle
+}
+
+/// `_Read_dir`.
+pub fn fs_read_dir(target_va: u64, handle: u64, kind_va: u64, abi: FsAbi) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpFsHost } {
+    let wide = abi.wide
+    let legacy = abi.legacy
+    if target_va == 0u64 { return 0u64 }
+    match fs_next_non_dot(handle) {
+        .Some(entry) => {
+            let _ = fs_publish_entry(target_va, kind_va, entry, wide, legacy)
+        }
+        .None => {
+            fs_write_empty(target_va, wide)
+            fs_put_i32(kind_va, fs_unknown(legacy))
+        }
+    }
+    target_va
+}
+
+/// `_Close_dir`.
+pub fn fs_close_dir(handle: u64) needs { MsvcpFsHost } {
+    MsvcpFsHost.find_close(handle)
+}

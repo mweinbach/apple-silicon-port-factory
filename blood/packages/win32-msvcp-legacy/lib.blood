@@ -1,0 +1,1362 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/msvcp140.rs, msvcp_win.rs, and
+// msvcp140/{basic_string,legacy,filesystem,desktop,rtti,exception_storage}.rs.
+// Based on Wine 11.23 and 12.0-rc2 dlls/msvcp90, dlls/msvcp60, and dlls/msvcp_win,
+// Copyright 2000 Jon Griffiths, Copyright 2010-2012 Piotr Caban for CodeWeavers,
+// Copyright 2011 Alexandre Julliard (LGPL-2.1-or-later).
+/// Core state, `MsvcpFsHost` and `MsvcpLegacyHost` service hooks, Win64 GPR/XMM
+/// ABI helpers, dispatch-band constants, owned heap/slab lifetime, unaligned-safe
+/// guest-memory helpers, and pure-Blood IEEE-754/numeric utilities for
+/// `win32_msvcp_legacy`.
+namespace win32_msvcp_legacy
+
+/// Package ABI contract version for `win32_msvcp_legacy`.
+pub const ABI_VERSION: u32 = 1
+
+/// Canonical lowercase DLL names in scope for `win32_msvcp_legacy`.
+pub const MSVCP140_DLL: str = "msvcp140.dll"
+pub const MSVCP140_1_DLL: str = "msvcp140_1.dll"
+pub const MSVCP140_2_DLL: str = "msvcp140_2.dll"
+pub const MSVCP140_ATOMIC_WAIT_DLL: str = "msvcp140_atomic_wait.dll"
+pub const MSVCP140_CODECVT_IDS_DLL: str = "msvcp140_codecvt_ids.dll"
+pub const MSVCP_WIN_DLL: str = "msvcp_win.dll"
+pub const KERNEL32_DLL: str = "kernel32.dll"
+
+/// Default synthetic `FnPtr` dispatch base (ASCII `"MSG"` in bits `47..24`,
+/// unique top 40 bits inside `[0xFFFF_4000_0000_0000, 0xFFFF_5900_0000_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4D53_4700_0000
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16
+/// Synthetic internal thunk band (smanip helpers, purecall, drain, chore callback).
+pub const THUNK_BASE: u64 = 0xFFFF_4D53_4701_0000
+/// Dynamic versioned-op binding band for `win32-msvcp-tables` (`msvcp{60..120}`).
+pub const VERSIONED_BASE: u64 = 0xFFFF_4D53_4702_0000
+/// Exclusive upper bound of the dynamic versioned-op binding band (57,344 slots).
+pub const VERSIONED_LIMIT: u64 = 0xFFFF_4D53_470F_0000
+/// Exclusive upper bound of the default synthetic dispatch band (1 MiB inside `"MSG"`).
+pub const DISPATCH_END: u64 = 0xFFFF_4D53_4710_0000
+
+/// Offset from `rsp` to the 5th Win64 argument (`k = 0`) at `HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20
+
+/// MSVC C++ EH magic parameter (`0x1993_0520`).
+pub const CXX_EH_MAGIC: u64 = win32_msvcp.CXX_EH_MAGIC_NUMBER1
+/// MSVC C++ EH exception code (`0xE06D_7363`).
+pub const CXX_EXCEPTION: u32 = win32_abi_core.CXX_EXCEPTION
+/// `EXCEPTION_NONCONTINUABLE` flag.
+pub const EXCEPTION_NONCONTINUABLE: u32 = 0x01
+/// `EXCEPTION_UNWINDING` flag.
+pub const EXCEPTION_UNWINDING: u32 = 0x02
+
+/// 100-ns ticks between 1601-01-01 and 1970-01-01.
+pub const EPOCH_DIFF_100NS: i64 = 116_444_736_000_000_000
+/// 100-ns ticks per second.
+pub const TICKS_PER_SEC: i64 = 10_000_000
+/// `std::basic_string::npos` on Win64.
+pub const STRING_NPOS: u64 = std.u64.MAX
+
+/// Common Win32 error codes used by `filesystem` and `desktop`.
+pub const ERROR_SUCCESS: u32 = 0
+pub const ERROR_FILE_NOT_FOUND: u32 = 2
+pub const ERROR_PATH_NOT_FOUND: u32 = 3
+pub const ERROR_ACCESS_DENIED: u32 = 5
+pub const ERROR_INVALID_HANDLE: u32 = 6
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8
+pub const ERROR_WRITE_PROTECT: u32 = 19
+pub const ERROR_NOT_SUPPORTED: u32 = 50
+pub const ERROR_BAD_NETPATH: u32 = 53
+pub const ERROR_FILE_EXISTS: u32 = 80
+pub const ERROR_INVALID_PARAMETER: u32 = 87
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122
+pub const ERROR_INVALID_NAME: u32 = 123
+pub const ERROR_NEGATIVE_SEEK: u32 = 131
+pub const ERROR_BAD_PATHNAME: u32 = 161
+pub const ERROR_ALREADY_EXISTS: u32 = 183
+pub const ERROR_NO_MORE_FILES: u32 = 18
+pub const ERROR_PIPE_BUSY: u32 = 231
+
+/// CRT `errno` constants.
+pub const EINVAL: i32 = win32_crt.EINVAL
+pub const ERANGE: i32 = win32_crt.ERANGE
+pub const EILSEQ: i32 = win32_crt.EILSEQ
+pub const ENOMEM: i32 = win32_crt.ENOMEM
+pub const STRUNCATE: i32 = win32_crt.STRUNCATE
+pub const FE_INVALID: u32 = 0x10
+
+/// `ln(2)` in binary64.
+pub const LN_2: f64 = 0.693_147_180_559_945_309_417_232_121_458_176_568
+
+priv const INITIAL_HEAP_BYTES: u64 = 512 * 1024
+priv const META_SLAB_BYTES: u64 = 128 * 1024
+priv const MAX_GUEST_ALLOC: u64 = 0x7FFF_FFFF
+priv const MAX_CSTR_SCAN: u64 = 256 * 1024
+
+// Internal synthetic thunk IDs (`0..THUNK_COUNT`, placed at `THUNK_BASE + id * 16`).
+pub const THUNK_SMANIP_SETW: u32 = 0
+pub const THUNK_SMANIP_SETPRECISION: u32 = 1
+pub const THUNK_PURECALL: u32 = 2
+pub const THUNK_TYPE_INFO_DTOR: u32 = 3
+pub const THUNK_ATEXIT_DRAIN_80: u32 = 4
+pub const THUNK_ATEXIT_DRAIN_90: u32 = 5
+pub const THUNK_ATEXIT_DRAIN_100: u32 = 6
+pub const THUNK_ATEXIT_DRAIN_110: u32 = 7
+pub const THUNK_ATEXIT_DRAIN_120: u32 = 8
+pub const THUNK_ATEXIT_DRAIN_140: u32 = 9
+pub const THUNK_ATEXIT_DRAIN_WIN: u32 = 10
+pub const THUNK_TSS_CLEANUP_110: u32 = 11
+pub const THUNK_TSS_CLEANUP_120: u32 = 12
+pub const THUNK_TSS_RUN_110: u32 = 13
+pub const THUNK_TSS_RUN_120: u32 = 14
+pub const THUNK_RELEASE_CODE_PAGES: u32 = 15
+pub const THUNK_CHORE_WORK_CB: u32 = 16
+pub const THUNK_CAT_DELETE: u32 = 17
+pub const THUNK_CAT_NAME100: u32 = 18
+pub const THUNK_CAT_NAME_GENERIC: u32 = 19
+pub const THUNK_CAT_MSG_100: u32 = 20
+pub const THUNK_CAT_MSG_110: u32 = 21
+pub const THUNK_CAT_MSG_120: u32 = 22
+pub const THUNK_CAT_COND_GENERIC: u32 = 23
+pub const THUNK_CAT_COND_SYS100: u32 = 24
+pub const THUNK_CAT_EQUIV_CODE: u32 = 25
+pub const THUNK_CAT_EQUIV_COND: u32 = 26
+pub const THUNK_COUNT: u64 = 27
+pub const THUNK_END: u64 = THUNK_BASE + THUNK_COUNT * DISPATCH_STRIDE
+
+/// Return the synthetic VA for internal thunk `id` (`0..THUNK_COUNT`).
+pub fn thunk_va(id: u32) -> u64 {
+    THUNK_BASE + id.to_u64() * DISPATCH_STRIDE
+}
+
+/// Decode an internal thunk VA in `[THUNK_BASE, THUNK_END)`.
+pub fn thunk_id_from_va(va: u64) -> Option<u32> {
+    if va < THUNK_BASE || va >= THUNK_END { return .None }
+    let delta = va - THUNK_BASE
+    if (delta % DISPATCH_STRIDE) != 0u64 { return .None }
+    .Some((delta / DISPATCH_STRIDE).to_u32())
+}
+
+// ---------------------------------------------------------------------------
+// Configuration, errors, Win64 ABI argument & result types
+// ---------------------------------------------------------------------------
+
+/// Configuration for `MsvcpLegacyState.with_config`.
+@derive(Copy, Eq, Show)
+pub struct MsvcpLegacyConfig {
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    pub num_cpus: u32
+}
+
+impl std.Default for MsvcpLegacyConfig {
+    fn default() -> MsvcpLegacyConfig {
+        MsvcpLegacyConfig {
+            dispatch_base: DISPATCH_BASE
+            dispatch_stride: DISPATCH_STRIDE
+            num_cpus: 8u32
+        }
+    }
+}
+
+/// Errors returned when constructing `MsvcpLegacyState`.
+@derive(Copy, Eq, Show)
+pub enum StateError {
+    NullDispatchBase
+    ZeroDispatchStride
+    DispatchOverflow
+    Heap(win32_rt_base.HeapError)
+    MetaInitFailed
+}
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Exported `DataPtr` descriptor matching `win32_msvcp.MsvcpDataExport`.
+@derive(Eq, Show)
+pub struct MsvcpLegacyDataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Version-parameterized legacy helper binding for `win32-msvcp-tables`.
+@derive(Copy, Default, Eq, Show)
+pub struct LegacyOpSpec {
+    pub kind: u16 = 0
+    pub ver: u16 = 0
+    pub width: u8 = 0
+    pub flags: u8 = 0
+}
+
+/// Construct a `LegacyOpSpec`.
+pub fn LegacyOpSpec.new(kind: u16, ver: u16, width: u8, flags: u8) -> LegacyOpSpec {
+    LegacyOpSpec { kind, ver, width, flags }
+}
+
+/// Win64 integer/pointer arguments for an inbound `HostCall`.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    /// Guest VA of 5th Win64 argument (`[rsp + 0x20]`).
+    pub stack_args_va: u64 = 0
+}
+
+/// Construct `Win64Args` from `HostCall` state (`5th arg = [rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_args_va = if rsp == 0u64 {
+        0u64
+    } else {
+        checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0u64
+    }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+/// Construct `Win64Args` from explicit register values and stack-arg pointer.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+/// Read the 64-bit Win64 argument at 0-based `index`.
+pub fn Win64Args.try_arg(a: Win64Args, index: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => .Some(a.rcx)
+        1u64 => .Some(a.rdx)
+        2u64 => .Some(a.r8)
+        3u64 => .Some(a.r9)
+        _ => {
+            if a.stack_args_va == 0u64 { return .None }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return .None }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return .None }
+            guest_rd_u64(va)
+        }
+    }
+}
+
+/// Read the 64-bit Win64 argument at 0-based `index`, defaulting to `0`.
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    a.try_arg(index) ?? 0u64
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_i32(a.arg(index))
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    low_u16(a.arg(index))
+}
+
+pub fn Win64Args.i16(a: Win64Args, index: u64) -> i16 needs { port_guest_mem.GuestMemSys } {
+    low_i16(a.arg(index))
+}
+
+pub fn Win64Args.u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    low_u8(a.arg(index))
+}
+
+/// Low 64 bits of Win64 volatile floating-point argument registers `XMM0..XMM3`.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64XmmArgs {
+    pub xmm0: u64 = 0
+    pub xmm1: u64 = 0
+    pub xmm2: u64 = 0
+    pub xmm3: u64 = 0
+}
+
+/// Construct `Win64XmmArgs` from the low 64 bits of `XMM0..XMM3`.
+pub fn Win64XmmArgs.new(xmm0: u64, xmm1: u64, xmm2: u64, xmm3: u64) -> Win64XmmArgs {
+    Win64XmmArgs { xmm0, xmm1, xmm2, xmm3 }
+}
+
+/// Read raw low 64 bits of `XMM[index]` (`0..4`).
+pub fn Win64XmmArgs.bits(x: Win64XmmArgs, index: u64) -> u64 {
+    match index {
+        0u64 => x.xmm0
+        1u64 => x.xmm1
+        2u64 => x.xmm2
+        3u64 => x.xmm3
+        _ => 0u64
+    }
+}
+
+/// Read a Win64 `double` argument from `XMM[index]`.
+pub fn Win64XmmArgs.f64(x: Win64XmmArgs, index: u64) -> f64 {
+    std.f64.from_bits(x.bits(index))
+}
+
+/// Read a Win64 `float` argument from the low 32 bits of `XMM[index]`.
+pub fn Win64XmmArgs.f32(x: Win64XmmArgs, index: u64) -> f32 {
+    std.f32.from_bits(low_u32(x.bits(index)))
+}
+
+/// Dispatch result carrying either `RAX` or `XMM0` return bits (plus `thrown`
+/// when a C++ exception or fast-fail was staged in `state.pending_exception`).
+@derive(Copy, Default, Eq, Show)
+pub struct DispatchResult {
+    pub rax: u64 = 0
+    pub xmm0: u64 = 0
+    pub returns_xmm0: bool = false
+    pub thrown: bool = false
+}
+
+pub fn DispatchResult.from_u64(rax: u64) -> DispatchResult {
+    DispatchResult { rax, xmm0: 0u64, returns_xmm0: false, thrown: false }
+}
+
+pub fn DispatchResult.from_i64(val: i64) -> DispatchResult {
+    DispatchResult { rax: val.cast_unsigned(), xmm0: 0u64, returns_xmm0: false, thrown: false }
+}
+
+pub fn DispatchResult.from_i32(val: i32) -> DispatchResult {
+    DispatchResult { rax: val.cast_unsigned().to_u64(), xmm0: 0u64, returns_xmm0: false, thrown: false }
+}
+
+pub fn u16_as_i16(v: u16) -> i16 {
+    if v >= 0x8000u16 { (v.to_i32() - 65536i32).to_i16() } else { v.to_i16() }
+}
+pub fn i16_as_u16(v: i16) -> u16 {
+    (v.to_i32().cast_unsigned() & 0xFFFFu32).to_u16()
+}
+
+pub fn DispatchResult.from_i16(val: i16) -> DispatchResult {
+    DispatchResult { rax: i16_as_u16(val).to_u64(), xmm0: 0u64, returns_xmm0: false, thrown: false }
+}
+
+pub fn DispatchResult.from_f64(val: f64) -> DispatchResult {
+    DispatchResult { rax: 0u64, xmm0: val.to_bits(), returns_xmm0: true, thrown: false }
+}
+
+pub fn DispatchResult.from_f32(val: f32) -> DispatchResult {
+    DispatchResult { rax: 0u64, xmm0: val.to_bits().to_u64(), returns_xmm0: true, thrown: false }
+}
+
+pub fn DispatchResult.from_throw() -> DispatchResult {
+    DispatchResult { rax: 0u64, xmm0: 0u64, returns_xmm0: false, thrown: true }
+}
+
+// ---------------------------------------------------------------------------
+// `MsvcpFsHost`: decoupled host OS filesystem hook (default fail-closed)
+// ---------------------------------------------------------------------------
+
+/// Result of a host filesystem operation carrying either a value or Win32 error code.
+@derive(Copy, Eq, Show)
+pub enum FsResult<T> {
+    Ok(T)
+    Err(u32)
+}
+
+/// File attribute + size metadata (`WIN32_FILE_ATTRIBUTE_DATA` subset).
+@derive(Copy, Default, Eq, Show)
+pub struct FsAttrData {
+    pub attributes: u32 = 0
+    pub size: u64 = 0
+}
+
+/// Disk space triple returned by `_Statvfs` (`[total, free, available]`).
+@derive(Copy, Default, Eq, Show)
+pub struct FsSpaceInfo {
+    pub total: u64 = 0
+    pub free: u64 = 0
+    pub available: u64 = 0
+}
+
+/// Unique file identity `(volume_serial, index_high, index_low)`.
+@derive(Copy, Default, Eq, Show)
+pub struct FsFileId {
+    pub volume_serial: u32 = 0
+    pub index_high: u32 = 0
+    pub index_low: u32 = 0
+}
+
+/// One directory enumeration entry (UTF-16 filename, no NUL terminator).
+@derive(Eq, Show)
+pub struct FsDirEntry {
+    pub attributes: u32
+    pub name_utf16: Vec<u16>
+}
+
+/// Result of opening a directory enumeration stream.
+@derive(Eq, Show)
+pub struct FsFindOpen {
+    pub handle: u64
+    pub first: FsDirEntry
+}
+
+/// Host filesystem service for `msvcp140` / `std::tr2::sys` filesystem APIs.
+/// Keeps `win32_msvcp_legacy` strictly `caps: []` and `ffi: Ffi { symbols: [] }`.
+/// The default `.Unavailable` layer fails closed with `ERROR_CALL_NOT_IMPLEMENTED`.
+pub service MsvcpFsHost default MsvcpFsHost.Unavailable {
+    fn get_file_attributes_ex(path: [u16]) -> FsResult<FsAttrData>
+    fn set_file_attributes(path: [u16], attributes: u32) -> FsResult<()>
+    fn probe_local_pipe(path: [u16]) -> FsResult<()>
+    fn get_disk_free_space(path: [u16]) -> FsResult<FsSpaceInfo>
+    fn get_hard_link_count(path: [u16]) -> FsResult<u64>
+    fn get_file_identity(path: [u16], backup_semantics: bool) -> FsResult<FsFileId>
+    fn get_last_write_time_ft(path: [u16]) -> FsResult<u64>
+    fn set_last_write_time_ft(path: [u16], filetime: u64) -> FsResult<u64>
+    fn get_current_directory() -> FsResult<Vec<u16>>
+    fn set_current_directory(path: [u16]) -> FsResult<()>
+    fn get_temp_path() -> FsResult<Vec<u16>>
+    fn create_directory(path: [u16]) -> FsResult<()>
+    fn remove_directory(path: [u16]) -> FsResult<()>
+    fn delete_file(path: [u16]) -> FsResult<()>
+    fn move_file_copy_allowed(src: [u16], dst: [u16]) -> FsResult<()>
+    fn copy_file(src: [u16], dst: [u16], fail_if_exists: bool) -> FsResult<()>
+    fn create_hard_link(new_name: [u16], existing: [u16]) -> FsResult<()>
+    fn create_symbolic_link(new_name: [u16], target: [u16]) -> FsResult<()>
+    fn resize_file(path: [u16], size: u64) -> FsResult<()>
+    fn find_first_file(directory: [u16]) -> FsResult<FsFindOpen>
+    fn find_next_file(handle: u64) -> FsResult<FsDirEntry>
+    fn find_close(handle: u64)
+}
+
+/// Fail-closed default `MsvcpFsHost` when no host VFS is wired.
+pub layer MsvcpFsHost.Unavailable: MsvcpFsHost {
+    fn get_file_attributes_ex(_path: [u16]) -> FsResult<FsAttrData> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn set_file_attributes(_path: [u16], _attributes: u32) -> FsResult<()> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn probe_local_pipe(_path: [u16]) -> FsResult<()> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn get_disk_free_space(_path: [u16]) -> FsResult<FsSpaceInfo> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn get_hard_link_count(_path: [u16]) -> FsResult<u64> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn get_file_identity(_path: [u16], _backup_semantics: bool) -> FsResult<FsFileId> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn get_last_write_time_ft(_path: [u16]) -> FsResult<u64> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn set_last_write_time_ft(_path: [u16], _filetime: u64) -> FsResult<u64> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn get_current_directory() -> FsResult<Vec<u16>> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn set_current_directory(_path: [u16]) -> FsResult<()> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn get_temp_path() -> FsResult<Vec<u16>> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn create_directory(_path: [u16]) -> FsResult<()> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn remove_directory(_path: [u16]) -> FsResult<()> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn delete_file(_path: [u16]) -> FsResult<()> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn move_file_copy_allowed(_src: [u16], _dst: [u16]) -> FsResult<()> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn copy_file(_src: [u16], _dst: [u16], _fail_if_exists: bool) -> FsResult<()> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn create_hard_link(_new_name: [u16], _existing: [u16]) -> FsResult<()> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn create_symbolic_link(_new_name: [u16], _target: [u16]) -> FsResult<()> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn resize_file(_path: [u16], _size: u64) -> FsResult<()> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn find_first_file(_directory: [u16]) -> FsResult<FsFindOpen> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn find_next_file(_handle: u64) -> FsResult<FsDirEntry> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn find_close(_handle: u64) {}
+}
+
+// ---------------------------------------------------------------------------
+// `MsvcpLegacyHost`: optional runtime hooks (default fail-closed)
+// ---------------------------------------------------------------------------
+
+/// Optional host hooks connecting `win32_msvcp_legacy` to the runner's CRT,
+/// guest callback invoker, allocator, thread spawner, threadpool, and NLS.
+pub service MsvcpLegacyHost default MsvcpLegacyHost.Unavailable {
+    fn heap_alloc(bytes: u64, zero: bool) -> u64
+    fn heap_free(ptr: u64) -> bool
+    fn heap_size(ptr: u64) -> Option<u64>
+    fn call_guest(fn_va: u64, rcx: u64, rdx: u64, r8: u64, r9: u64) -> u64 fails { win32_msvcp.CallbackError }
+    fn register_atexit(callback_va: u64) -> bool
+    fn get_errno() -> i32
+    fn set_errno(err: i32)
+    fn raise_fp_except(flags: u32)
+    fn invalid_parameter()
+    fn decimal_point() -> u8
+    fn spawn_thread(entry_va: u64, arg: u64) -> Option<(u64, u32)>
+    fn current_exception_record() -> u64
+    fn uncaught_exceptions() -> u32
+    fn resolve_image_base(va: u64) -> u64
+    fn copy_cxx_object(record_va: u64) -> Option<u64>
+    fn destruct_cxx_object(record_va: u64)
+    fn capture_callstack(out_va: u64, skip: u32, count: u32) -> u64
+    fn init_critical_section_ex(cs_va: u64, spin_count: u32, flags: u32) -> bool
+    fn create_tp_work(cb_va: u64, ctx_va: u64) -> u64
+    fn submit_tp_work(work: u64) -> bool
+    fn close_tp_work(work: u64)
+    fn lockit_lock(kind: i32)
+    fn lockit_unlock(kind: i32)
+    fn local_iana_zone() -> Option<str>
+    fn local_tz_info(sys_ms: i64) -> Option<(i32, i32, str)>
+    fn current_codepage() -> u32
+    fn current_collate_cp() -> u32
+    fn current_locale_name(category: u32) -> u64
+    fn get_locale_info_ex(locale_va: u64, lctype: u32, out_va: u64, cap: i32) -> i32
+    fn compare_string_ex(locale_va: u64, flags: u32, s1: u64, n1: i32, s2: u64, n2: i32) -> i32
+    fn lcmap_string_ex(locale_va: u64, flags: u32, src: u64, src_len: i32, dst: u64, dst_len: i32) -> i32
+    fn compare_string_a(lcid: u32, flags: u32, s1: u64, n1: i32, s2: u64, n2: i32) -> i32
+    fn compare_string_w(lcid: u32, flags: u32, s1: u64, n1: i32, s2: u64, n2: i32) -> i32
+    fn lcmap_string_w(lcid: u32, flags: u32, src: u64, src_len: i32, dst: u64, dst_len: i32) -> i32
+    fn lcid_to_locale_name(lcid: u32) -> Option<Vec<u16>>
+    fn create_locale_vc10(page: u32) -> u64
+    fn free_locale_vc10(locale_va: u64)
+    fn xtime_get_ticks() -> i64
+    fn flush_standard(version: u32, wide: bool)
+    fn yield_thread()
+}
+
+/// Fail-closed default `MsvcpLegacyHost` when no host runner is wired.
+pub layer MsvcpLegacyHost.Unavailable: MsvcpLegacyHost {
+    fn heap_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn call_guest(_fn_va: u64, _rcx: u64, _rdx: u64, _r8: u64, _r9: u64) -> u64 fails { win32_msvcp.CallbackError } {
+        fail .Unavailable
+    }
+    fn register_atexit(_callback_va: u64) -> bool { true }
+    fn get_errno() -> i32 { 0i32 }
+    fn set_errno(_err: i32) {}
+    fn raise_fp_except(_flags: u32) {}
+    fn invalid_parameter() {}
+    fn decimal_point() -> u8 { '.' }
+    fn spawn_thread(_entry_va: u64, _arg: u64) -> Option<(u64, u32)> { .None }
+    fn current_exception_record() -> u64 { 0u64 }
+    fn uncaught_exceptions() -> u32 { 0u32 }
+    fn resolve_image_base(_va: u64) -> u64 { 0u64 }
+    fn copy_cxx_object(_record_va: u64) -> Option<u64> { .None }
+    fn destruct_cxx_object(_record_va: u64) {}
+    fn capture_callstack(_out_va: u64, _skip: u32, _count: u32) -> u64 { 0u64 }
+    fn init_critical_section_ex(_cs_va: u64, _spin_count: u32, _flags: u32) -> bool { false }
+    fn create_tp_work(_cb_va: u64, _ctx_va: u64) -> u64 { 0u64 }
+    fn submit_tp_work(_work: u64) -> bool { false }
+    fn close_tp_work(_work: u64) {}
+    fn lockit_lock(_kind: i32) {}
+    fn lockit_unlock(_kind: i32) {}
+    fn local_iana_zone() -> Option<str> { .None }
+    fn local_tz_info(_sys_ms: i64) -> Option<(i32, i32, str)> { .None }
+    fn current_codepage() -> u32 { 0u32 }
+    fn current_collate_cp() -> u32 { 0u32 }
+    fn current_locale_name(_category: u32) -> u64 { 0u64 }
+    fn get_locale_info_ex(_locale_va: u64, _lctype: u32, _out_va: u64, _cap: i32) -> i32 { 0i32 }
+    fn compare_string_ex(_locale_va: u64, _flags: u32, _s1: u64, _n1: i32, _s2: u64, _n2: i32) -> i32 { 0i32 }
+    fn lcmap_string_ex(_locale_va: u64, _flags: u32, _src: u64, _src_len: i32, _dst: u64, _dst_len: i32) -> i32 { 0i32 }
+    fn compare_string_a(_lcid: u32, _flags: u32, _s1: u64, _n1: i32, _s2: u64, _n2: i32) -> i32 { 0i32 }
+    fn compare_string_w(_lcid: u32, _flags: u32, _s1: u64, _n1: i32, _s2: u64, _n2: i32) -> i32 { 0i32 }
+    fn lcmap_string_w(_lcid: u32, _flags: u32, _src: u64, _src_len: i32, _dst: u64, _dst_len: i32) -> i32 { 0i32 }
+    fn lcid_to_locale_name(_lcid: u32) -> Option<Vec<u16>> { .None }
+    fn create_locale_vc10(_page: u32) -> u64 { 0u64 }
+    fn free_locale_vc10(_locale_va: u64) {}
+    fn xtime_get_ticks() -> i64 { 0i64 }
+    fn flush_standard(_version: u32, _wide: bool) {}
+    fn yield_thread() {
+        let flag = std.sync.WaitFlag.new()
+        let _ = flag.wait_timeout(1u64)
+        flag.close()
+    }
+}
+
+/// Adapter layer reusing `win32_msvcp.MsvcpHostHooks`, `win32_msvcp.ThreadSpawnHook`,
+/// and `win32_crt.CrtAllocator` where available, failing closed on everything else.
+pub layer MsvcpLegacyHost.FromMsvcpAndCrt: MsvcpLegacyHost needs {
+    win32_msvcp.MsvcpHostHooks,
+    win32_msvcp.ThreadSpawnHook,
+    win32_crt.CrtAllocator,
+} {
+    fn heap_alloc(bytes: u64, zero: bool) -> u64 {
+        let p = win32_crt.CrtAllocator.alloc(bytes, zero)
+        if p != 0u64 { return p }
+        win32_msvcp.MsvcpHostHooks.heap_alloc(bytes, zero)
+    }
+    fn heap_free(ptr: u64) -> bool {
+        if win32_crt.CrtAllocator.free(ptr) { return true }
+        win32_msvcp.MsvcpHostHooks.heap_free(ptr)
+    }
+    fn heap_size(ptr: u64) -> Option<u64> { win32_crt.CrtAllocator.size(ptr) }
+    fn call_guest(fn_va: u64, rcx: u64, rdx: u64, r8: u64, r9: u64) -> u64 fails { win32_msvcp.CallbackError } {
+        win32_msvcp.MsvcpHostHooks.call_guest(fn_va, rcx, rdx, r8, r9)?
+    }
+    fn register_atexit(_callback_va: u64) -> bool { true }
+    fn get_errno() -> i32 { 0i32 }
+    fn set_errno(_err: i32) {}
+    fn raise_fp_except(_flags: u32) {}
+    fn invalid_parameter() {}
+    fn decimal_point() -> u8 { '.' }
+    fn spawn_thread(entry_va: u64, arg: u64) -> Option<(u64, u32)> {
+        (try win32_msvcp.ThreadSpawnHook.spawn(entry_va, arg)).ok()
+    }
+    fn current_exception_record() -> u64 { win32_msvcp.MsvcpHostHooks.current_exception_record() }
+    fn uncaught_exceptions() -> u32 { win32_msvcp.MsvcpHostHooks.uncaught_exceptions() }
+    fn resolve_image_base(va: u64) -> u64 { win32_msvcp.MsvcpHostHooks.resolve_image_base(va) }
+    fn copy_cxx_object(_record_va: u64) -> Option<u64> { .None }
+    fn destruct_cxx_object(_record_va: u64) {}
+    fn capture_callstack(_out_va: u64, _skip: u32, _count: u32) -> u64 { 0u64 }
+    fn init_critical_section_ex(_cs_va: u64, _spin_count: u32, _flags: u32) -> bool { false }
+    fn create_tp_work(_cb_va: u64, _ctx_va: u64) -> u64 { 0u64 }
+    fn submit_tp_work(_work: u64) -> bool { false }
+    fn close_tp_work(_work: u64) {}
+    fn lockit_lock(_kind: i32) {}
+    fn lockit_unlock(_kind: i32) {}
+    fn local_iana_zone() -> Option<str> { .None }
+    fn local_tz_info(_sys_ms: i64) -> Option<(i32, i32, str)> { .None }
+    fn current_codepage() -> u32 { 0u32 }
+    fn current_collate_cp() -> u32 { 0u32 }
+    fn current_locale_name(_category: u32) -> u64 { 0u64 }
+    fn get_locale_info_ex(_locale_va: u64, _lctype: u32, _out_va: u64, _cap: i32) -> i32 { 0i32 }
+    fn compare_string_ex(_locale_va: u64, _flags: u32, _s1: u64, _n1: i32, _s2: u64, _n2: i32) -> i32 { 0i32 }
+    fn lcmap_string_ex(_locale_va: u64, _flags: u32, _src: u64, _src_len: i32, _dst: u64, _dst_len: i32) -> i32 { 0i32 }
+    fn compare_string_a(_lcid: u32, _flags: u32, _s1: u64, _n1: i32, _s2: u64, _n2: i32) -> i32 { 0i32 }
+    fn compare_string_w(_lcid: u32, _flags: u32, _s1: u64, _n1: i32, _s2: u64, _n2: i32) -> i32 { 0i32 }
+    fn lcmap_string_w(_lcid: u32, _flags: u32, _src: u64, _src_len: i32, _dst: u64, _dst_len: i32) -> i32 { 0i32 }
+    fn lcid_to_locale_name(_lcid: u32) -> Option<Vec<u16>> { .None }
+    fn create_locale_vc10(_page: u32) -> u64 { 0u64 }
+    fn free_locale_vc10(_locale_va: u64) {}
+    fn xtime_get_ticks() -> i64 { 0i64 }
+    fn flush_standard(_version: u32, _wide: bool) {}
+    fn yield_thread() {
+        let flag = std.sync.WaitFlag.new()
+        let _ = flag.wait_timeout(1u64)
+        flag.close()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal state records (all owned by `MsvcpLegacyState`)
+// ---------------------------------------------------------------------------
+
+priv struct ExitStack {
+    callbacks: Vec<u64>
+    scheduled: bool
+}
+
+priv fn exit_stack_new() -> ExitStack {
+    ExitStack { callbacks: Vec.with_capacity(10u64), scheduled: false }
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct TssKey {
+    active: bool = false
+    generation: u64 = 0
+    destructor: u64 = 0
+}
+
+priv struct TssRegistry {
+    scheduled: bool
+    keys: Vec<TssKey>
+}
+
+priv fn tss_registry_new() -> TssRegistry {
+    let keys: Vec<TssKey> = Vec.with_capacity(1000u64)
+    for _ in 0u64..1000u64 {
+        keys.push(TssKey.default())
+    }
+    TssRegistry { scheduled: false, keys: move keys }
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct TssValue {
+    generation: u64 = 0
+    address: u64 = 0
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct TssJob {
+    entry: u64 = 0
+    arg: u64 = 0
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct LegacyCndRecord {
+    slot_va: u64 = 0
+    refs: u32 = 0
+    removed: bool = false
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct AtExitBroadcast {
+    version: u16 = 0
+    tid: u32 = 0
+    cnd_arg_va: u64 = 0
+    mtx_arg_va: u64 = 0
+    ready_va: u64 = 0
+}
+
+/// Owned, global-free runtime state for `win32_msvcp_legacy`.
+/// Dispose idempotently with `MsvcpLegacyState.destroy()`.
+pub struct MsvcpLegacyState {
+    pub config: MsvcpLegacyConfig
+    priv dispatch_base: u64
+    priv dispatch_stride: u64
+    priv heap: win32_rt_base.GuestHeap
+    priv local_allocs: Map<u64, u64>
+    priv host_allocs: Set<u64>
+    priv meta: LegacyMeta
+    priv pending_exception: Option<win32_msvcp.MsvcpPendingException>
+    priv atexit_stacks: Vec<ExitStack>
+    priv tss_regs: Vec<TssRegistry>
+    priv tss_values: Map<u64, Vec<TssValue>>
+    priv tss_jobs: Map<u64, TssJob>
+    priv next_tss_job: u64
+    priv legacy_cnds: Map<u64, LegacyCndRecord>
+    priv cnd_at_exit: Vec<AtExitBroadcast>
+    priv call_once_active: Set<u64>
+    priv once_active: Set<u64>
+    priv next_async_id: u32
+    priv code_page_locales: Map<u32, u64>
+    priv syserror_vas: Map<i32, u64>
+    priv exc_owners: Set<u64>
+    priv emergency_bad_alloc_busy: bool
+    priv versioned_specs: Vec<LegacyOpSpec>
+    priv versioned_index: Map<u64, u64>
+    priv destroyed: bool
+}
+
+/// Create `MsvcpLegacyState` with default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn MsvcpLegacyState.new() -> MsvcpLegacyState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    MsvcpLegacyState.with_config(MsvcpLegacyConfig.default())?
+}
+
+/// Create `MsvcpLegacyState` with explicit `(dispatch_base, dispatch_stride)`.
+pub fn MsvcpLegacyState.with_dispatch_base(
+    dispatch_base: u64,
+    dispatch_stride: u64,
+) -> MsvcpLegacyState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    let cfg = MsvcpLegacyConfig.default()
+    MsvcpLegacyState.with_config(MsvcpLegacyConfig {
+        dispatch_base
+        dispatch_stride
+        num_cpus: cfg.num_cpus
+    })?
+}
+
+/// Create `MsvcpLegacyState` with explicit configuration.
+pub fn MsvcpLegacyState.with_config(
+    cfg: MsvcpLegacyConfig,
+) -> MsvcpLegacyState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    if cfg.dispatch_base == 0u64 { fail .NullDispatchBase }
+    if cfg.dispatch_stride == 0u64 { fail .ZeroDispatchStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, cfg.dispatch_stride) else {
+        fail .DispatchOverflow
+    }
+    if checked_add64(cfg.dispatch_base, span).is_none() { fail .DispatchOverflow }
+    let cpus = if cfg.num_cpus == 0u32 { 1u32 } else if cfg.num_cpus > 64u32 { 64u32 } else { cfg.num_cpus }
+    let eff_cfg = MsvcpLegacyConfig {
+        dispatch_base: cfg.dispatch_base
+        dispatch_stride: cfg.dispatch_stride
+        num_cpus: cpus
+    }
+    let heap = try {
+        win32_rt_base.GuestHeap.create(0u32, INITIAL_HEAP_BYTES, 0u64)?
+    } catch {
+        e => fail .Heap(e)
+    }
+    let slab_va = match (try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, META_SLAB_BYTES)) {
+        .Ok(va) => va
+        .Err(e) => {
+            let _ = (try heap.destroy()).is_ok()
+            fail .Heap(e)
+        }
+    }
+    let .Some(meta) = legacy_meta_init(slab_va, META_SLAB_BYTES) else {
+        let _ = (try heap.destroy()).is_ok()
+        fail .MetaInitFailed
+    }
+    let atexit_stacks: Vec<ExitStack> = Vec.with_capacity(7u64)
+    for _ in 0u64..7u64 {
+        atexit_stacks.push(exit_stack_new())
+    }
+    let tss_regs: Vec<TssRegistry> = Vec.with_capacity(2u64)
+    tss_regs.push(tss_registry_new())
+    tss_regs.push(tss_registry_new())
+    MsvcpLegacyState {
+        config: eff_cfg
+        dispatch_base: eff_cfg.dispatch_base
+        dispatch_stride: eff_cfg.dispatch_stride
+        heap: move heap
+        local_allocs: Map.new()
+        host_allocs: Set.new()
+        meta: move meta
+        pending_exception: .None
+        atexit_stacks: move atexit_stacks
+        tss_regs: move tss_regs
+        tss_values: Map.new()
+        tss_jobs: Map.new()
+        next_tss_job: 1u64
+        legacy_cnds: Map.new()
+        cnd_at_exit: Vec.new()
+        call_once_active: Set.new()
+        once_active: Set.new()
+        next_async_id: 1u32
+        code_page_locales: Map.new()
+        syserror_vas: Map.new()
+        exc_owners: Set.new()
+        emergency_bad_alloc_busy: false
+        versioned_specs: Vec.new()
+        versioned_index: Map.new()
+        destroyed: false
+    }
+}
+
+/// Idempotently release all heap allocations and runtime tables owned by `state`.
+pub fn MsvcpLegacyState.destroy(
+    mut state: MsvcpLegacyState,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return }
+    state.destroyed = true
+    state.pending_exception = .None
+    state.local_allocs.clear()
+    state.host_allocs.clear()
+    state.atexit_stacks.clear()
+    state.tss_regs.clear()
+    state.tss_values.clear()
+    state.tss_jobs.clear()
+    state.legacy_cnds.clear()
+    state.cnd_at_exit.clear()
+    state.call_once_active.clear()
+    state.once_active.clear()
+    state.code_page_locales.clear()
+    state.syserror_vas.clear()
+    state.exc_owners.clear()
+    state.emergency_bad_alloc_busy = false
+    state.versioned_specs.clear()
+    state.versioned_index.clear()
+    state.meta.ready = false
+    state.meta.base = 0u64
+    state.meta.len = 0u64
+    state.meta.data_exports.clear()
+    state.meta.type_desc_vas.clear()
+    state.meta.ex_classes.clear()
+    let _ = (try state.heap.destroy()).is_ok()
+}
+
+pub fn MsvcpLegacyState.is_destroyed(state: MsvcpLegacyState) -> bool {
+    state.destroyed
+}
+
+pub fn MsvcpLegacyState.meta_slab_span(state: MsvcpLegacyState) -> (u64, u64) {
+    if state.destroyed || !state.meta.ready { return (0u64, 0u64) }
+    (state.meta.base, state.meta.len)
+}
+
+pub fn MsvcpLegacyState.meta_thunk_range(state: MsvcpLegacyState) -> (u64, u64) {
+    if state.destroyed || !state.meta.ready { return (0u64, 0u64) }
+    let lo = state.meta.base + META_THUNK_OFFSET
+    (lo, lo + META_THUNK_COUNT * META_THUNK_STRIDE)
+}
+
+pub fn MsvcpLegacyState.has_pending_exception(state: MsvcpLegacyState) -> bool {
+    state.pending_exception.is_some()
+}
+
+pub fn MsvcpLegacyState.take_pending_exception(
+    mut state: MsvcpLegacyState,
+) -> Option<win32_msvcp.MsvcpPendingException> {
+    std.mem.take(mut state.pending_exception)
+}
+
+/// Patch every `TypeDescriptor::pVFTable` in the slab (e.g. to `??_7type_info@@6B@`).
+pub fn MsvcpLegacyState.set_type_info_vftable(
+    mut state: MsvcpLegacyState,
+    vftable_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || !state.meta.ready { return }
+    state.meta.type_info_vftable = vftable_va
+    for i in 0u64..state.meta.type_desc_vas.len() {
+        let _ = guest_wr_u64(state.meta.type_desc_vas[i], vftable_va)
+    }
+}
+
+/// Return the synthetic `DataPtr` export catalog (empty after `.destroy()`).
+pub fn msvcp_legacy_data_exports(state: MsvcpLegacyState) -> Vec<MsvcpLegacyDataExport> {
+    if state.destroyed || !state.meta.ready { return Vec.new() }
+    state.meta.data_exports.clone()
+}
+
+/// Allocate from the internal `GuestHeap` (test/caller convenience; freed by `.destroy()`).
+pub fn MsvcpLegacyState.alloc_local(
+    mut state: MsvcpLegacyState,
+    bytes: u64,
+    zero: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    local_alloc(mut state, bytes, zero)
+}
+
+/// Free a pointer returned by `alloc_local`.
+pub fn MsvcpLegacyState.free_local(
+    mut state: MsvcpLegacyState,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    local_free(mut state, ptr)
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe guest memory, allocation, and checked arithmetic helpers
+// ---------------------------------------------------------------------------
+
+pub fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+pub fn low_i32(v: u64) -> i32 { low_u32(v).cast_signed() }
+pub fn low_u16(v: u64) -> u16 { (v & 0xFFFFu64).to_u16() }
+pub fn low_i16(v: u64) -> i16 { u16_as_i16(low_u16(v)) }
+pub fn low_u8(v: u64) -> u8 { (v & 0xFFu64).to_u8() }
+
+pub fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_add(a, b)).ok()
+}
+
+pub fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_mul(a, b)).ok()
+}
+
+pub fn is_valid_guest_span(addr: u64, len: u64) -> bool {
+    if addr == 0u64 { return false }
+    if len == 0u64 { return true }
+    checked_add64(addr, len).is_some()
+}
+
+pub fn guest_rd_u8(va: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return .None }
+    (try port_guest_mem.rd_u8(va)).ok()
+}
+
+pub fn guest_rd_u16(va: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(va, 2u64) { return .None }
+    (try port_guest_mem.rd_u16(va)).ok()
+}
+
+pub fn guest_rd_u32(va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(va, 4u64) { return .None }
+    (try port_guest_mem.rd_u32(va)).ok()
+}
+
+pub fn guest_rd_u64(va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(va, 8u64) { return .None }
+    (try port_guest_mem.rd_u64(va)).ok()
+}
+
+pub fn guest_rd_i16(va: u64) -> Option<i16> needs { port_guest_mem.GuestMemSys } {
+    let .Some(v) = guest_rd_u16(va) else { return .None }
+    .Some(u16_as_i16(v))
+}
+
+pub fn guest_rd_i32(va: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(v) = guest_rd_u32(va) else { return .None }
+    .Some(v.cast_signed())
+}
+
+pub fn guest_rd_i64(va: u64) -> Option<i64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(v) = guest_rd_u64(va) else { return .None }
+    .Some(v.cast_signed())
+}
+
+pub fn guest_rd_f32(va: u64) -> Option<f32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(v) = guest_rd_u32(va) else { return .None }
+    .Some(std.f32.from_bits(v))
+}
+
+pub fn guest_rd_f64(va: u64) -> Option<f64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(v) = guest_rd_u64(va) else { return .None }
+    .Some(std.f64.from_bits(v))
+}
+
+pub fn guest_wr_u8(va: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return false }
+    (try port_guest_mem.wr_u8(va, v)).is_ok()
+}
+
+pub fn guest_wr_u16(va: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(va, 2u64) { return false }
+    (try port_guest_mem.wr_u16(va, v)).is_ok()
+}
+
+pub fn guest_wr_u32(va: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(va, 4u64) { return false }
+    (try port_guest_mem.wr_u32(va, v)).is_ok()
+}
+
+pub fn guest_wr_u64(va: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(va, 8u64) { return false }
+    (try port_guest_mem.wr_u64(va, v)).is_ok()
+}
+
+pub fn guest_wr_i16(va: u64, v: i16) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u16(va, i16_as_u16(v))
+}
+
+pub fn guest_wr_i32(va: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(va, v.cast_unsigned())
+}
+
+pub fn guest_wr_i64(va: u64, v: i64) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u64(va, v.cast_unsigned())
+}
+
+pub fn guest_wr_f32(va: u64, v: f32) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(va, v.to_bits())
+}
+
+pub fn guest_wr_f64(va: u64, v: f64) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u64(va, v.to_bits())
+}
+
+pub fn guest_copy(dst: u64, src: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if !is_valid_guest_span(dst, len) || !is_valid_guest_span(src, len) { return false }
+    (try port_guest_mem.copy(dst, src, len)).is_ok()
+}
+
+pub fn guest_move(dst: u64, src: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if !is_valid_guest_span(dst, len) || !is_valid_guest_span(src, len) { return false }
+    (try port_guest_mem.move_bytes(dst, src, len)).is_ok()
+}
+
+pub fn guest_zero(dst: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if !is_valid_guest_span(dst, len) { return false }
+    (try port_guest_mem.zero(dst, len)).is_ok()
+}
+
+pub fn guest_fill(dst: u64, byte: u8, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if !is_valid_guest_span(dst, len) { return false }
+    (try port_guest_mem.fill(dst, byte, len)).is_ok()
+}
+
+pub fn guest_read_cstr_bytes(va: u64, max_len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u8> = Vec.new()
+    if va == 0u64 { return move out }
+    let i: u64 = 0u64
+    while i < max_len {
+        let .Some(addr) = checked_add64(va, i) else { break }
+        let .Some(b) = guest_rd_u8(addr) else { break }
+        if b == 0u8 { break }
+        out.push(b)
+        i += 1u64
+    }
+    move out
+}
+
+pub fn guest_read_wstr_units(va: u64, max_units: u64) -> Vec<u16> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u16> = Vec.new()
+    if va == 0u64 { return move out }
+    let i: u64 = 0u64
+    while i < max_units {
+        let .Some(off) = checked_mul64(i, 2u64) else { break }
+        let .Some(addr) = checked_add64(va, off) else { break }
+        let .Some(u) = guest_rd_u16(addr) else { break }
+        if u == 0u16 { break }
+        out.push(u)
+        i += 1u64
+    }
+    move out
+}
+
+pub fn guest_read_cstr_lossy(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let bytes = guest_read_cstr_bytes(va, 4096u64)
+    (try std.text.from_utf8(bytes)).ok() ?? ""
+}
+
+pub fn guest_write_bytes_z(dst: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = src.len()
+    if !is_valid_guest_span(dst, n + 1u64) { return false }
+    if n > 0u64 && (try port_guest_mem.write_from(dst, src)).is_err() { return false }
+    guest_wr_u8(dst + n, 0u8)
+}
+
+pub fn guest_write_cstr(dst: u64, text: str) -> bool needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(text)
+    guest_write_bytes_z(dst, raw.view_of())
+}
+
+pub fn guest_write_wstr_z(dst: u64, units: [u16]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = units.len()
+    let .Some(bytes) = checked_mul64(n + 1u64, 2u64) else { return false }
+    if !is_valid_guest_span(dst, bytes) { return false }
+    for i in 0u64..n {
+        if !guest_wr_u16(dst + i * 2u64, units[i]) { return false }
+    }
+    guest_wr_u16(dst + n * 2u64, 0u16)
+}
+
+priv fn local_alloc(mut state: MsvcpLegacyState, bytes: u64, zero: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || bytes > MAX_GUEST_ALLOC { return 0u64 }
+    let req = if bytes == 0u64 { 1u64 } else { bytes }
+    let flags = if zero { win32_rt_base.HEAP_ZERO_MEMORY } else { 0u32 }
+    match (try state.heap.alloc(flags, req)) {
+        .Ok(va) => {
+            state.local_allocs.insert(va, req)
+            va
+        }
+        .Err(_) => 0u64
+    }
+}
+
+priv fn local_free(mut state: MsvcpLegacyState, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || ptr == 0u64 { return }
+    if state.local_allocs.remove(ptr).is_some() {
+        let _ = (try state.heap.free(ptr)).is_ok()
+    }
+}
+
+priv fn host_alloc(mut state: MsvcpLegacyState, bytes: u64, zero: bool) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if state.destroyed || bytes > MAX_GUEST_ALLOC { return 0u64 }
+    let req = if bytes == 0u64 { 1u64 } else { bytes }
+    let hp = MsvcpLegacyHost.heap_alloc(req, zero)
+    if hp != 0u64 {
+        state.host_allocs.insert(hp)
+        return hp
+    }
+    local_alloc(mut state, req, zero)
+}
+
+priv fn host_free(mut state: MsvcpLegacyState, ptr: u64) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if state.destroyed || ptr == 0u64 { return }
+    if state.host_allocs.remove(ptr) {
+        let _ = MsvcpLegacyHost.heap_free(ptr)
+        return
+    }
+    if state.local_allocs.remove(ptr).is_some() {
+        let _ = (try state.heap.free(ptr)).is_ok()
+        return
+    }
+    let _ = MsvcpLegacyHost.heap_free(ptr)
+}
+
+priv fn host_size(state: MsvcpLegacyState, ptr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if state.destroyed || ptr == 0u64 { return .None }
+    if state.local_allocs.lookup(ptr) is .Some(sz) { return .Some(sz) }
+    MsvcpLegacyHost.heap_size(ptr)
+}
+
+priv fn alloc_cstr(mut state: MsvcpLegacyState, text: str) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let raw = std.bytes.of_str(text)
+    let p = host_alloc(mut state, raw.len() + 1u64, false)
+    if p == 0u64 { return 0u64 }
+    if !guest_write_bytes_z(p, raw.view_of()) {
+        host_free(mut state, p)
+        return 0u64
+    }
+    p
+}
+
+priv fn current_tid() -> u32 needs { port_guest_mem.GuestMemSys } {
+    let teb = win32_rt_base.tls_get_teb()
+    if teb != 0u64 {
+        if guest_rd_u32(teb + 0x48u64) is .Some(tid) {
+            if tid != 0u32 { return tid }
+        }
+    }
+    let raw = low_u32(port_guest_mem.thr_self_id())
+    if raw == 0u32 || raw == std.u32.MAX { 1u32 } else { raw }
+}
+
+priv fn stage_exception(
+    mut state: MsvcpLegacyState,
+    code: u32,
+    flags: u32,
+    num_params: u32,
+    param0: u64,
+    object_va: u64,
+    throw_info_va: u64,
+    image_base: u64,
+    owns_object: bool,
+    kind: str,
+    msg: str,
+) {
+    state.pending_exception = .Some(win32_msvcp.MsvcpPendingException {
+        code
+        flags
+        address: 0u64
+        num_params
+        param0
+        object_va
+        throw_info_va
+        image_base
+        owns_object
+        kind: kind.clone()
+        msg: msg.clone()
+    })
+}
+
+priv fn stage_cxx_exception(
+    mut state: MsvcpLegacyState,
+    object_va: u64,
+    throw_info_va: u64,
+    image_base: u64,
+    kind: str,
+    msg: str,
+) {
+    stage_exception(
+        mut state,
+        CXX_EXCEPTION,
+        EXCEPTION_NONCONTINUABLE,
+        4u32,
+        CXX_EH_MAGIC,
+        object_va,
+        throw_info_va,
+        image_base,
+        true,
+        kind,
+        msg,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood bit / IEEE-754 helpers (`ldexp`, `frexp`, `subnormal`, `ilog2`)
+// ---------------------------------------------------------------------------
+
+pub fn leading_zeros_u64(x: u64) -> u32 {
+    if x == 0u64 { return 64u32 }
+    let v = x
+    let n: u32 = 0u32
+    if (v >> 32u64) == 0u64 {
+        n += 32u32
+        v = v << 32u64
+    }
+    if (v >> 48u64) == 0u64 {
+        n += 16u32
+        v = v << 16u64
+    }
+    if (v >> 56u64) == 0u64 {
+        n += 8u32
+        v = v << 8u64
+    }
+    if (v >> 60u64) == 0u64 {
+        n += 4u32
+        v = v << 4u64
+    }
+    if (v >> 62u64) == 0u64 {
+        n += 2u32
+        v = v << 2u64
+    }
+    if (v >> 63u64) == 0u64 { n += 1u32 }
+    n
+}
+
+pub fn ilog2_u64(x: u64) -> u32 {
+    63u32 - leading_zeros_u64(x)
+}
+
+pub fn is_sign_neg_f64(x: f64) -> bool {
+    (x.to_bits() & 0x8000_0000_0000_0000u64) != 0u64
+}
+
+pub fn is_sign_neg_f32(x: f32) -> bool {
+    (x.to_bits() & 0x8000_0000u32) != 0u32
+}
+
+pub fn is_subnormal_f64(x: f64) -> bool {
+    let mag = x.to_bits() & 0x7FFF_FFFF_FFFF_FFFFu64
+    mag != 0u64 && (mag >> 52u64) == 0u64
+}
+
+pub fn is_subnormal_f32(x: f32) -> bool {
+    let mag = x.to_bits() & 0x7FFF_FFFFu32
+    mag != 0u32 && (mag >> 23u32) == 0u32
+}
+
+/// Pure-Blood IEEE-754 `ldexp(x, exp)` (matches C11 round-to-nearest-even).
+pub fn ldexp_f64(x: f64, exp: i32) -> f64 {
+    if !std.f64.is_finite(x) || x == 0.0 || exp == 0i32 {
+        return x
+    }
+    let val = x
+    let rem = exp
+    while rem > 1023i32 {
+        val = val * std.f64.from_bits(0x7FE0_0000_0000_0000u64)
+        rem -= 1023i32
+        if !std.f64.is_finite(val) { return val }
+    }
+    while rem < -1022i32 {
+        val = val * std.f64.from_bits(0x0010_0000_0000_0000u64)
+        rem += 1022i32
+        if val == 0.0 { return val }
+    }
+    let biased = (rem + 1023i32).cast_unsigned().to_u64()
+    val * std.f64.from_bits(biased << 52u64)
+}
+
+/// Pure-Blood IEEE-754 `ldexpf(x, exp)` (exact binary32 scaling).
+pub fn ldexp_f32(x: f32, exp: i32) -> f32 {
+    if !std.f32.is_finite(x) || x == 0.0f32 || exp == 0i32 {
+        return x
+    }
+    let val = x
+    let rem = exp
+    while rem > 127i32 {
+        val = val * std.f32.from_bits(0x7F00_0000u32)
+        rem -= 127i32
+        if !std.f32.is_finite(val) { return val }
+    }
+    while rem < -126i32 {
+        val = val * std.f32.from_bits(0x0080_0000u32)
+        rem += 126i32
+        if val == 0.0f32 { return val }
+    }
+    let biased = (rem + 127i32).cast_unsigned()
+    val * std.f32.from_bits(biased << 23u32)
+}
+
+/// Pure-Blood IEEE-754 `frexp(x)` returning `(mantissa_in_[0.5,1), exp)`.
+pub fn frexp_f64(x: f64) -> (f64, i32) {
+    if !std.f64.is_finite(x) || x == 0.0 {
+        return (x, 0i32)
+    }
+    let bits = x.to_bits()
+    let sign = bits & 0x8000_0000_0000_0000u64
+    let raw_exp = ((bits >> 52u64) & 0x7FFu64).to_i32()
+    if raw_exp == 0i32 {
+        // Subnormal: scale up by 2^54 first.
+        let scaled = x * std.f64.from_bits(0x4350_0000_0000_0000u64)
+        let sbits = scaled.to_bits()
+        let sexp = ((sbits >> 52u64) & 0x7FFu64).to_i32()
+        let mant = std.f64.from_bits(sign | (sbits & 0x000F_FFFF_FFFF_FFFFu64) | 0x3FE0_0000_0000_0000u64)
+        return (mant, sexp - 1022i32 - 54i32)
+    }
+    let mant = std.f64.from_bits(sign | (bits & 0x000F_FFFF_FFFF_FFFFu64) | 0x3FE0_0000_0000_0000u64)
+    (mant, raw_exp - 1022i32)
+}
+
+pub fn f64_powi(base: f64, exp: u32) -> f64 {
+    let acc: f64 = 1.0
+    let b = base
+    let e = exp
+    while e > 0u32 {
+        if (e & 1u32) != 0u32 {
+            acc = acc * b
+        }
+        e = e >> 1u32
+        if e > 0u32 {
+            b = b * b
+        }
+    }
+    acc
+}
+
+pub fn is_ascii_space(b: u8) -> bool {
+    b == ' ' || (b >= 0x09u8 && b <= 0x0Du8)
+}
+
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+pub fn is_ascii_hexdigit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+pub fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+pub fn to_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+pub fn to_ascii_upper(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+pub fn ascii_digit_val(b: u8, radix: u32) -> Option<u32> {
+    let d: u32 = if b >= '0' && b <= '9' {
+        (b - '0').to_u32()
+    } else if b >= 'a' && b <= 'z' {
+        (b - 'a').to_u32() + 10u32
+    } else if b >= 'A' && b <= 'Z' {
+        (b - 'A').to_u32() + 10u32
+    } else {
+        return .None
+    }
+    if d < radix { .Some(d) } else { .None }
+}

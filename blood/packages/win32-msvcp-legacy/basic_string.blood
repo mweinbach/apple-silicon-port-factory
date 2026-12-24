@@ -1,0 +1,699 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from Wine 12.0-rc2 dlls/msvcp60/string.c and
+// dlls/msvcp90/{string.c,memory.c}, copyright 2010, 2012 Piotr Caban
+// for CodeWeavers.
+// Upstream: crates/win32-rt/src/misc/msvcp140/basic_string.rs and
+// crates/win32-rt/src/misc/msvcp140/locale/legacy/old.rs (string layout).
+/// `std::basic_string` ABI layouts and core storage operations across VC6 COW
+/// (32 B, refcount unit at `data - width`), VC8/9 SSO (40 B, union at `+8`),
+/// VC10 SSO (40 B, union at `+0`), and VC11/12/14 SSO (32 B, union at `+0`),
+/// for `char` (`width = 1`), `wchar_t`, and `unsigned short` (`width = 2`).
+namespace win32_msvcp_legacy
+
+/// String ABI descriptor (`ver` in `{60, 80, 90, 100, 110, 120, 140}`, `width` in `{1, 2}`).
+@derive(Copy, Eq, Show)
+pub struct StringAbi {
+    pub ver: u32
+    pub width: u64
+}
+
+pub fn string_abi(ver: u32, width: u64) -> StringAbi {
+    StringAbi { ver, width: if width == 2u64 { 2u64 } else { 1u64 } }
+}
+
+pub fn StringAbi.cow(a: StringAbi) -> bool { a.ver == 60u32 }
+
+pub fn StringAbi.obj_size(a: StringAbi) -> u64 {
+    if a.ver == 80u32 || a.ver == 90u32 || a.ver == 100u32 { 40u64 } else { 32u64 }
+}
+
+pub fn StringAbi.data_offset(a: StringAbi) -> u64 {
+    if a.ver >= 100u32 { 0u64 } else { 8u64 }
+}
+
+pub fn StringAbi.size_offset(a: StringAbi) -> u64 {
+    if a.ver == 80u32 || a.ver == 90u32 { 24u64 } else { 16u64 }
+}
+
+pub fn StringAbi.cap_offset(a: StringAbi) -> u64 {
+    a.size_offset() + 8u64
+}
+
+pub fn StringAbi.inline_cap(a: StringAbi) -> u64 {
+    16u64 / a.width
+}
+
+pub fn StringAbi.max_size(a: StringAbi) -> u64 {
+    std.u32.MAX.to_u64() / a.width - 1u64
+}
+
+pub fn StringAbi.grown_capacity(a: StringAbi, current: u64, requested: u64) -> u64 {
+    let rounded = requested | 15u64
+    let cap = if (rounded / 3u64) < (current / 2u64) {
+        checked_add64(current, current / 2u64) ?? std.u64.MAX
+    } else {
+        rounded
+    }
+    if cap > a.max_size() { requested } else { cap }
+}
+
+@derive(Copy, Eq, Show)
+pub struct StringSpan {
+    pub data: u64
+    pub len: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct StringPiece {
+    pub is_repeat: bool
+    pub data: u64
+    pub unit: u16
+    pub len: u64
+}
+
+priv fn piece_copy(data: u64, len: u64) -> StringPiece {
+    StringPiece { is_repeat: false, data, unit: 0u16, len }
+}
+
+priv fn piece_repeat(unit: u16, len: u64) -> StringPiece {
+    StringPiece { is_repeat: true, data: 0u64, unit, len }
+}
+
+priv fn abi_load(a: StringAbi, p: u64, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    if a.width == 1u64 {
+        (guest_rd_u8(p + index) ?? 0u8).to_u16()
+    } else {
+        guest_rd_u16(p + index * 2u64) ?? 0u16
+    }
+}
+
+priv fn abi_store(a: StringAbi, p: u64, index: u64, unit: u16) needs { port_guest_mem.GuestMemSys } {
+    if a.width == 1u64 {
+        let _ = guest_wr_u8(p + index, low_u8(unit.to_u64()))
+    } else {
+        let _ = guest_wr_u16(p + index * 2u64, unit)
+    }
+}
+
+pub fn bstr_repeat_units(a: StringAbi, p: u64, n: u64, unit: u16) needs { port_guest_mem.GuestMemSys } {
+    if n == 0u64 || p == 0u64 { return }
+    if a.width == 1u64 || unit == 0u16 {
+        let _ = guest_fill(p, low_u8(unit.to_u64()), n * a.width)
+        return
+    }
+    for i in 0u64..n {
+        let _ = guest_wr_u16(p + i * 2u64, unit)
+    }
+}
+
+priv fn abi_too_long(mut state: MsvcpLegacyState, a: StringAbi) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let _ = ex_early_xlen(mut state, a.ver)
+}
+
+priv fn abi_bad_pos(mut state: MsvcpLegacyState, a: StringAbi) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let _ = ex_early_xran(mut state, a.ver)
+}
+
+priv fn abi_total(mut state: MsvcpLegacyState, a: StringAbi, retained: u64, count: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if retained > a.max_size() || count > a.max_size() - retained {
+        abi_too_long(mut state, a)
+        return .None
+    }
+    .Some(retained + count)
+}
+
+pub fn bstr_cstr_span(mut state: MsvcpLegacyState, a: StringAbi, p: u64) -> Option<StringSpan> needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if p == 0u64 {
+        MsvcpLegacyHost.invalid_parameter()
+        return .Some(StringSpan { data: 0u64, len: 0u64 })
+    }
+    let len: u64 = 0u64
+    let limit = a.max_size()
+    while abi_load(a, p, len) != 0u16 {
+        if len >= limit {
+            abi_too_long(mut state, a)
+            return .None
+        }
+        len += 1u64
+    }
+    .Some(StringSpan { data: p, len })
+}
+
+@overflow(wrap)
+priv fn wrap_sub64(x: u64, y: u64) -> u64 { x - y }
+
+@overflow(wrap)
+priv fn wrap_add64(x: u64, y: u64) -> u64 { x + y }
+
+@overflow(wrap)
+priv fn wrap_mul64(x: u64, y: u64) -> u64 { x * y }
+
+pub fn bstr_range_span(mut state: MsvcpLegacyState, a: StringAbi, first: u64, last: u64) -> Option<StringSpan> needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if first == last {
+        return .Some(StringSpan { data: first, len: 0u64 })
+    }
+    let bytes = wrap_sub64(last, first)
+    if first == 0u64 || (bytes % a.width) != 0u64 || (bytes / a.width) > a.max_size() {
+        abi_too_long(mut state, a)
+        return .None
+    }
+    .Some(StringSpan { data: first, len: bytes / a.width })
+}
+
+pub fn bstr_len(a: StringAbi, obj: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if obj == 0u64 { return 0u64 }
+    guest_rd_u64(obj + a.size_offset()) ?? 0u64
+}
+
+pub fn bstr_cap(a: StringAbi, obj: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if obj == 0u64 { return 0u64 }
+    guest_rd_u64(obj + a.cap_offset()) ?? 0u64
+}
+
+pub fn bstr_storage(a: StringAbi, obj: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if obj == 0u64 { return 0u64 }
+    let d_off = a.data_offset()
+    if a.cow() || bstr_cap(a, obj) >= a.inline_cap() {
+        guest_rd_u64(obj + d_off) ?? 0u64
+    } else {
+        obj + d_off
+    }
+}
+
+pub fn bstr_nullstr(state: MsvcpLegacyState, width: u64) -> u64 {
+    if !state.meta.ready { return 0u64 }
+    if width == 1u64 { state.meta.va_null_char } else { state.meta.va_null_wide }
+}
+
+pub fn bstr_unit_ptr(state: MsvcpLegacyState, a: StringAbi, obj: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if obj == 0u64 { return 0u64 }
+    if a.cow() {
+        let p = guest_rd_u64(obj + 8u64) ?? 0u64
+        return if p != 0u64 { p } else { bstr_nullstr(state, a.width) }
+    }
+    bstr_storage(a, obj)
+}
+
+pub fn bstr_view(state: MsvcpLegacyState, a: StringAbi, obj: u64) -> StringSpan needs { port_guest_mem.GuestMemSys } {
+    StringSpan { data: bstr_unit_ptr(state, a, obj), len: bstr_len(a, obj) }
+}
+
+pub fn bstr_sub(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, off: u64, count: u64) -> Option<StringSpan> needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let s = bstr_view(state, a, obj)
+    if off > s.len {
+        abi_bad_pos(mut state, a)
+        return .None
+    }
+    let avail = s.len - off
+    let take = if count < avail { count } else { avail }
+    .Some(StringSpan { data: wrap_add64(s.data, wrap_mul64(off, a.width)), len: take })
+}
+
+priv fn bstr_refs(a: StringAbi, obj: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    if a.cow() {
+        let p = bstr_storage(a, obj)
+        if p > a.width {
+            return abi_load(a, p - a.width, 0u64)
+        }
+    }
+    0u16
+}
+
+priv fn bstr_shared(a: StringAbi, obj: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let r = bstr_refs(a, obj)
+    r != 0u16 && r != 0xFFu16
+}
+
+pub fn bstr_destroy_units(
+    mut state: MsvcpLegacyState,
+    a: StringAbi,
+    obj: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if obj == 0u64 { return }
+    if a.cow() {
+        let data = guest_rd_u64(obj + 8u64) ?? 0u64
+        let _ = guest_zero(obj, 32u64)
+        if data > a.width {
+            let owner = data - a.width
+            let refs = abi_load(a, owner, 0u64)
+            if refs == 0u16 || refs == 0xFFu16 {
+                host_free(mut state, owner)
+            } else {
+                abi_store(a, owner, 0u64, refs - 1u16)
+            }
+        }
+    } else {
+        let d_off = a.data_offset()
+        let cap = bstr_cap(a, obj)
+        if cap >= a.inline_cap() {
+            let p = guest_rd_u64(obj + d_off) ?? 0u64
+            host_free(mut state, p)
+        }
+        let _ = guest_zero(obj + d_off, 16u64)
+        let _ = guest_wr_u64(obj + a.size_offset(), 0u64)
+        let _ = guest_wr_u64(obj + a.cap_offset(), a.inline_cap() - 1u64)
+    }
+}
+
+pub fn bstr_eos(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, n: u64) -> bool needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if n > bstr_cap(a, obj) || n > a.max_size() {
+        abi_too_long(mut state, a)
+        return false
+    }
+    let p = bstr_storage(a, obj)
+    if p != 0u64 {
+        abi_store(a, p, n, 0u16)
+    }
+    let _ = guest_wr_u64(obj + a.size_offset(), n)
+    true
+}
+
+pub fn bstr_tidy(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, built: bool, n: u64) -> bool needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if obj == 0u64 { return true }
+    if a.cow() {
+        if built {
+            bstr_destroy_units(mut state, a, obj)
+        } else {
+            let _ = guest_zero(obj, 32u64)
+        }
+        return true
+    }
+    if n >= a.inline_cap() {
+        abi_too_long(mut state, a)
+        return false
+    }
+    let d_off = a.data_offset()
+    if built && bstr_cap(a, obj) >= a.inline_cap() {
+        let p = bstr_storage(a, obj)
+        if n > 0u64 && p != 0u64 {
+            let _ = guest_copy(obj + d_off, p, n * a.width)
+        }
+        host_free(mut state, p)
+    }
+    let _ = guest_wr_u64(obj + a.cap_offset(), a.inline_cap() - 1u64)
+    bstr_eos(mut state, a, obj, n)
+}
+
+pub fn bstr_try_realloc_cap(
+    mut state: MsvcpLegacyState,
+    a: StringAbi,
+    obj: u64,
+    requested: u64,
+    cap_in: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let old = bstr_storage(a, obj)
+    let old_len = bstr_len(a, obj)
+    let overhead: u64 = if a.cow() { 2u64 } else { 1u64 }
+    let cap = cap_in
+    let raw = host_alloc(mut state, (cap + overhead) * a.width, false)
+    if raw == 0u64 && cap != requested {
+        cap = requested
+        raw = host_alloc(mut state, (cap + overhead) * a.width, false)
+    }
+    if raw == 0u64 { return false }
+    let p = if a.cow() {
+        abi_store(a, raw, 0u64, 0u16)
+        raw + a.width
+    } else {
+        raw
+    }
+    let retained = if old_len < cap { old_len } else { cap }
+    if retained != 0u64 && old != 0u64 {
+        let _ = guest_copy(p, old, retained * a.width)
+    }
+    bstr_destroy_units(mut state, a, obj)
+    let _ = guest_wr_u64(obj + a.data_offset(), p)
+    let _ = guest_wr_u64(obj + a.cap_offset(), cap)
+    bstr_eos(mut state, a, obj, retained)
+}
+
+pub fn bstr_try_realloc(
+    mut state: MsvcpLegacyState,
+    a: StringAbi,
+    obj: u64,
+    requested: u64,
+    exact: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let cap = if !exact && (!a.cow() || (bstr_storage(a, obj) != 0u64 && bstr_refs(a, obj) == 0u16)) {
+        a.grown_capacity(bstr_cap(a, obj), requested)
+    } else {
+        requested
+    }
+    bstr_try_realloc_cap(mut state, a, obj, requested, cap)
+}
+
+pub fn bstr_grow(
+    mut state: MsvcpLegacyState,
+    a: StringAbi,
+    obj: u64,
+    n: u64,
+    trim: bool,
+) -> u8 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if n > a.max_size() {
+        abi_too_long(mut state, a)
+        return 0u8
+    }
+    if n == 0u64 {
+        if trim || bstr_shared(a, obj) {
+            let _ = bstr_tidy(mut state, a, obj, true, 0u64)
+        } else {
+            let _ = bstr_eos(mut state, a, obj, 0u64)
+        }
+        return 0u8
+    }
+    if n > bstr_cap(a, obj) || (a.cow() && (trim || bstr_shared(a, obj))) {
+        if !bstr_try_realloc(mut state, a, obj, n, a.cow() && trim) {
+            let _ = ex_early_throw_bad_alloc(mut state, a.ver)
+            return 0u8
+        }
+    } else if trim && !a.cow() && n < a.inline_cap() {
+        let cur = bstr_len(a, obj)
+        let keep = if n < cur { n } else { cur }
+        let _ = bstr_tidy(mut state, a, obj, true, keep)
+    }
+    1u8
+}
+
+pub fn bstr_split(mut state: MsvcpLegacyState, width: u64, obj: u64) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let a = string_abi(60u32, width)
+    if bstr_shared(a, obj) {
+        let _ = bstr_grow(mut state, a, obj, bstr_len(a, obj), true)
+    }
+}
+
+pub fn bstr_freeze(mut state: MsvcpLegacyState, width: u64, obj: u64) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let a = string_abi(60u32, width)
+    bstr_split(mut state, width, obj)
+    let p = bstr_storage(a, obj)
+    if p > width {
+        abi_store(a, p - width, 0u64, 0xFFu16)
+    }
+}
+
+/// Core overlap-safe `splice`: replace `[pos, pos + erase)` with `piece`.
+pub fn bstr_splice(
+    mut state: MsvcpLegacyState,
+    a: StringAbi,
+    obj: u64,
+    pos: u64,
+    erase_in: u64,
+    piece: StringPiece,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if obj == 0u64 { return 0u64 }
+    let w = a.width
+    let len = bstr_len(a, obj)
+    if pos > len {
+        abi_bad_pos(mut state, a)
+        return 0u64
+    }
+    let avail = len - pos
+    let erase = if erase_in < avail { erase_in } else { avail }
+    let n = piece.len
+    let .Some(total) = abi_total(mut state, a, len - erase, n) else { return 0u64 }
+    if total == 0u64 {
+        let _ = bstr_grow(mut state, a, obj, 0u64, false)
+        return obj
+    }
+    let has_alias = false
+    let alias_start: u64 = 0u64
+    if !piece.is_repeat && n != 0u64 {
+        if piece.data == 0u64 {
+            MsvcpLegacyHost.invalid_parameter()
+            return 0u64
+        }
+        let begin = bstr_storage(a, obj)
+        let delta = wrap_sub64(piece.data, begin)
+        if begin != 0u64 && delta <= len * w {
+            if (delta % w) != 0u64 || n > len + 1u64 - (delta / w) {
+                abi_bad_pos(mut state, a)
+                return 0u64
+            }
+            has_alias = true
+            alias_start = delta / w
+        }
+    }
+    let target_len = if total > len { total } else { len }
+    let _ = bstr_grow(mut state, a, obj, target_len, false)
+    if state.has_pending_exception() { return 0u64 }
+    let p = bstr_storage(a, obj)
+    let dst = p + pos * w
+    let suffix = pos + erase
+    let tail_bytes = (len - suffix + 1u64) * w
+    if n > erase {
+        let _ = guest_move(dst + n * w, p + suffix * w, tail_bytes)
+    }
+    if piece.is_repeat {
+        bstr_repeat_units(a, dst, n, piece.unit)
+    } else if n > 0u64 {
+        if has_alias {
+            let head = if n > erase {
+                let before = if suffix > alias_start { suffix - alias_start } else { 0u64 }
+                if before < n { before } else { n }
+            } else {
+                n
+            }
+            let _ = guest_move(dst, p + alias_start * w, head * w)
+            if head < n {
+                let tail = alias_start + head + n - erase
+                let _ = guest_move(dst + head * w, p + tail * w, (n - head) * w)
+            }
+        } else {
+            let _ = guest_move(dst, piece.data, n * w)
+        }
+    }
+    if n < erase {
+        let _ = guest_move(dst + n * w, p + suffix * w, tail_bytes)
+    }
+    let _ = bstr_eos(mut state, a, obj, total)
+    obj
+}
+
+/// Construct a fresh string at `dst` from guest units `[src, src + len * width)`.
+pub fn bstr_write_raw(
+    mut state: MsvcpLegacyState,
+    a: StringAbi,
+    dst: u64,
+    src: u64,
+    len: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if dst == 0u64 || (src == 0u64 && len != 0u64) { return 0u64 }
+    if len > a.max_size() { return 0u64 }
+    let tmp = local_alloc(mut state, 40u64, true)
+    if tmp == 0u64 { return 0u64 }
+    let ok = true
+    if a.cow() {
+        if len != 0u64 {
+            let raw = host_alloc(mut state, (len + 2u64) * a.width, false)
+            if raw == 0u64 {
+                ok = false
+            } else {
+                abi_store(a, raw, 0u64, 0u16)
+                let _ = guest_copy(raw + a.width, src, len * a.width)
+                abi_store(a, raw + a.width, len, 0u16)
+                let _ = guest_wr_u64(tmp + 8u64, raw + a.width)
+                let _ = guest_wr_u64(tmp + 16u64, len)
+                let _ = guest_wr_u64(tmp + 24u64, len)
+            }
+        }
+    } else {
+        let d_off = a.data_offset()
+        let cap = a.inline_cap() - 1u64
+        let buf = tmp + d_off
+        if len > cap {
+            cap = len | 15u64
+            if cap > a.max_size() { cap = len }
+            let p = host_alloc(mut state, (cap + 1u64) * a.width, false)
+            if p == 0u64 && cap != len {
+                cap = len
+                p = host_alloc(mut state, (cap + 1u64) * a.width, false)
+            }
+            if p == 0u64 {
+                ok = false
+            } else {
+                let _ = guest_wr_u64(tmp + d_off, p)
+                buf = p
+            }
+        }
+        if ok {
+            if len != 0u64 {
+                let _ = guest_copy(buf, src, len * a.width)
+            }
+            abi_store(a, buf, len, 0u16)
+            let _ = guest_wr_u64(tmp + a.size_offset(), len)
+            let _ = guest_wr_u64(tmp + a.cap_offset(), cap)
+        }
+    }
+    if ok {
+        let _ = guest_copy(dst, tmp, a.obj_size())
+    }
+    local_free(mut state, tmp)
+    if ok { dst } else { 0u64 }
+}
+
+/// Construct a fresh `char` string at `dst` from a host byte slice.
+pub fn bstr_write_bytes(
+    mut state: MsvcpLegacyState,
+    a: StringAbi,
+    dst: u64,
+    bytes: [u8],
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if bytes.len() == 0u64 {
+        return bstr_write_raw(mut state, a, dst, 0u64, 0u64)
+    }
+    let tmp = local_alloc(mut state, bytes.len(), false)
+    if tmp == 0u64 { return 0u64 }
+    let _ = (try port_guest_mem.write_from(tmp, bytes)).is_ok()
+    let r = bstr_write_raw(mut state, a, dst, tmp, bytes.len())
+    local_free(mut state, tmp)
+    r
+}
+
+pub fn bstr_copy_construct(
+    mut state: MsvcpLegacyState,
+    a: StringAbi,
+    dst: u64,
+    src: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if dst == 0u64 || src == 0u64 { return 0u64 }
+    if dst == src { return dst }
+    bstr_write_raw(mut state, a, dst, bstr_unit_ptr(state, a, src), bstr_len(a, src))
+}
+
+pub fn bstr_push_input(mut state: MsvcpLegacyState, a: StringAbi, dst: u64, unit: u16) -> bool needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let n = bstr_len(a, dst)
+    if n >= a.max_size() { return false }
+    if (n >= bstr_cap(a, dst) || bstr_shared(a, dst)) && !bstr_try_realloc(mut state, a, dst, n + 1u64, false) {
+        return false
+    }
+    abi_store(a, bstr_storage(a, dst), n, unit)
+    bstr_eos(mut state, a, dst, n + 1u64)
+}
+
+pub fn bstr_overwrite(mut state: MsvcpLegacyState, a: StringAbi, dst: u64, p: u64, n: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    bstr_splice(mut state, a, dst, 0u64, std.u64.MAX, piece_copy(p, n))
+}
+
+pub fn bstr_overwrite_fill(mut state: MsvcpLegacyState, a: StringAbi, dst: u64, unit: u16, n: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    bstr_splice(mut state, a, dst, 0u64, std.u64.MAX, piece_repeat(unit, n))
+}
+
+// ---------------------------------------------------------------------------
+// Direct `basic_string.rs` export helpers
+// ---------------------------------------------------------------------------
+
+pub fn bstr_refcount(width: u64, data: u64) -> u64 { wrap_sub64(data, width) }
+
+pub fn bstr_inside(state: MsvcpLegacyState, a: StringAbi, obj: u64, p: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    let s = bstr_view(state, a, obj)
+    let limit = checked_mul64(s.len, a.width) ?? std.u64.MAX
+    if wrap_sub64(p, s.data) < limit { 1u8 } else { 0u8 }
+}
+
+pub fn bstr_copy_s(
+    mut state: MsvcpLegacyState,
+    a: StringAbi,
+    obj: u64,
+    dst: u64,
+    capacity: u64,
+    n: u64,
+    off: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let .Some(s) = bstr_sub(mut state, a, obj, off, n) else { return 0u64 }
+    let bytes = s.len * a.width
+    let cap_bytes = checked_mul64(capacity, a.width) ?? std.u64.MAX
+    let _ = secure_mem_copy(dst, cap_bytes, s.data, bytes, false)
+    s.len
+}
+
+pub fn bstr_copy(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, dst: u64, n: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    bstr_copy_s(mut state, a, obj, dst, n, n, off)
+}
+
+pub fn bstr_at(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, pos: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if pos >= bstr_len(a, obj) {
+        abi_bad_pos(mut state, a)
+        return 0u64
+    }
+    wrap_add64(bstr_storage(a, obj), wrap_mul64(pos, a.width))
+}
+
+pub fn bstr_unchecked(a: StringAbi, obj: u64, pos: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    wrap_add64(bstr_storage(a, obj), wrap_mul64(pos, a.width))
+}
+
+pub fn bstr_index(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, pos: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if a.cow() {
+        if bstr_storage(a, obj) == 0u64 || pos > bstr_len(a, obj) {
+            return bstr_nullstr(state, a.width)
+        }
+        bstr_freeze(mut state, a.width, obj)
+    } else if pos > bstr_len(a, obj) {
+        MsvcpLegacyHost.invalid_parameter()
+    }
+    bstr_unchecked(a, obj, pos)
+}
+
+pub fn bstr_const_index60(state: MsvcpLegacyState, width: u64, obj: u64, pos: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = bstr_storage(string_abi(60u32, width), obj)
+    if p == 0u64 { bstr_nullstr(state, width) } else { wrap_add64(p, wrap_mul64(pos, width)) }
+}
+
+pub fn bstr_clear(mut state: MsvcpLegacyState, a: StringAbi, obj: u64) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let _ = bstr_grow(mut state, a, obj, 0u64, false)
+}
+
+pub fn bstr_reserve(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, size: u64) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let n = bstr_len(a, obj)
+    if n <= size && bstr_grow(mut state, a, obj, size, !a.cow()) != 0u8 {
+        let _ = bstr_eos(mut state, a, obj, n)
+    }
+}
+
+pub fn bstr_swap(mut state: MsvcpLegacyState, ver: u32, this: u64, other: u64) needs { port_guest_mem.GuestMemSys } {
+    if this == other || this == 0u64 || other == 0u64 { return }
+    let off: u64 = if ver == 80u32 || ver == 90u32 { 8u64 } else { 0u64 }
+    let tmp = local_alloc(mut state, 32u64, false)
+    if tmp == 0u64 { return }
+    let _ = guest_copy(tmp, this + off, 32u64)
+    let _ = guest_move(this + off, other + off, 32u64)
+    let _ = guest_copy(other + off, tmp, 32u64)
+    local_free(mut state, tmp)
+}
+
+pub fn bstr_chassign(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, off: u64, n: u64, unit: u16) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let cap = bstr_cap(a, obj)
+    if off > cap || n > cap - off {
+        abi_bad_pos(mut state, a)
+        return
+    }
+    bstr_repeat_units(a, bstr_storage(a, obj) + off * a.width, n, unit)
+}
+
+pub fn bstr_copy60(mut state: MsvcpLegacyState, width: u64, obj: u64, count: u64) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let _ = bstr_grow(mut state, string_abi(60u32, width), obj, count, true)
+}
+
+pub fn bstr_copy_storage(mut state: MsvcpLegacyState, a: StringAbi, obj: u64, capacity: u64, count: u64) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if bstr_grow(mut state, a, obj, capacity, false) != 0u8 {
+        let _ = bstr_eos(mut state, a, obj, count)
+    }
+}
+
+pub fn secure_mem_copy(dst: u64, cap: u64, src: u64, count: u64, allow_overlap: bool) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if count == 0u64 { return 0i32 }
+    if dst == 0u64 {
+        MsvcpLegacyHost.invalid_parameter()
+        return EINVAL
+    }
+    if src == 0u64 || count > cap {
+        let _ = guest_zero(dst, cap)
+        MsvcpLegacyHost.invalid_parameter()
+        return if src == 0u64 { EINVAL } else { ERANGE }
+    }
+    if allow_overlap {
+        let _ = guest_move(dst, src, count)
+    } else {
+        let _ = guest_copy(dst, src, count)
+    }
+    0i32
+}

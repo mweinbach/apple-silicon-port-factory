@@ -1,0 +1,1107 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Based on Wine 11.23 and 12.0-rc2 dlls/msvcp90/{math.c,locale.c} and
+// dlls/msvcp_win/msvcp_win.spec, Copyright 2010 Piotr Caban for CodeWeavers,
+// Copyright 2011 Alexandre Julliard (LGPL-2.1-or-later).
+// Also references Microsoft STL stl/src/{xmath.h,xdint,xfdint,xdnorm,xfdnorm,
+// xfdunsca,xpoly.cpp,xlpoly.cpp,xstopfx.cpp,xstoflt.cpp,xstoxflt.cpp}
+// (Copyright Microsoft Corporation, Apache-2.0 WITH LLVM-exception).
+// Upstream: crates/win32-rt/src/misc/{msvcp_win.rs,msvcp140.rs,msvcp140/legacy.rs,
+// msvcp140/legacy/floating.rs,msvcp140/legacy/tentox.rs}.
+/// Scalar binary32/binary64 helpers (`_Dtest`, `_Dscale`, `_Dnorm`, `_Dunscale`,
+/// `_Dint`, `_Dplsw`/`_Dpmsw`, `_Poly`), exponential/hyperbolic helpers (`_Exp`,
+/// `_FExp`, `_Cosh`, `_Sinh`, `_FCosh`, `_FSinh`, `_XLgamma`), prefix/mantissa/
+/// ten-to-the-x conversions (`_Stopfx`, `_Stoflt`, `_Stoxflt`, `_Dtento`/`dtentox`,
+/// `stod80`/`stof80`), and `_Sto*` string-to-number helpers preserving `errno`.
+namespace win32_msvcp_legacy
+
+priv const FP_CLASS_SUBNORMAL: i16 = -2i16
+priv const FP_CLASS_FINITE: i16 = -1i16
+priv const FP_CLASS_ZERO: i16 = 0i16
+priv const FP_CLASS_INF: i16 = 1i16
+priv const FP_CLASS_NAN: i16 = 2i16
+
+// ---------------------------------------------------------------------------
+// Bit-level binary32/binary64 classification, normalization, unscale, drop
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct BinaryFmt {
+    fraction: u32
+    bias: i16
+    sign: u64
+}
+
+priv const FMT_SINGLE: BinaryFmt = BinaryFmt {
+    fraction: 23u32
+    bias: 127i16
+    sign: 1u64 << 31u64
+}
+
+priv const FMT_DOUBLE: BinaryFmt = BinaryFmt {
+    fraction: 52u32
+    bias: 1023i16
+    sign: 1u64 << 63u64
+}
+
+priv fn fmt_mask(f: BinaryFmt) -> u64 {
+    (1u64 << f.fraction.to_u64()) - 1u64
+}
+
+priv fn fmt_exponent(f: BinaryFmt, bits: u64) -> i16 {
+    low_i16((bits & (f.sign - 1u64)) >> f.fraction.to_u64())
+}
+
+priv fn fmt_special(f: BinaryFmt, bits: u64) -> Option<i16> {
+    if (bits & (f.sign - 1u64)) == 0u64 {
+        return .Some(FP_CLASS_ZERO)
+    }
+    if fmt_exponent(f, bits) == 2i16 * f.bias + 1i16 {
+        if (bits & fmt_mask(f)) == 0u64 {
+            return .Some(FP_CLASS_INF)
+        }
+        return .Some(FP_CLASS_NAN)
+    }
+    .None
+}
+
+priv fn fmt_normalize(f: BinaryFmt, bits: u64) -> (u64, i16) {
+    let sign = bits & f.sign
+    let mask = fmt_mask(f)
+    let mantissa = bits & mask
+    if mantissa == 0u64 {
+        return (sign, 1i16)
+    }
+    let shift = f.fraction - ilog2_u64(mantissa)
+    (sign | ((mantissa << shift.to_u64()) & mask), 1i16 - low_i16(shift.to_u64()))
+}
+
+priv fn fmt_unscale(f: BinaryFmt, bits: u64) -> (u64, i16, i16) {
+    if fmt_special(f, bits) is .Some(cls) {
+        return (bits, 0i16, cls)
+    }
+    let field = fmt_exponent(f, bits)
+    let (frac, exp) = if field == 0i16 {
+        fmt_normalize(f, bits)
+    } else {
+        (bits & (f.sign | fmt_mask(f)), field)
+    }
+    let half = f.bias - 1i16
+    let half_u = i16_as_u16(half).to_u64()
+    (frac | (half_u << f.fraction.to_u64()), exp - half, FP_CLASS_FINITE)
+}
+
+@overflow(wrap)
+priv fn wrap_sub_i16(a: i16, b: i16) -> i16 {
+    a - b
+}
+
+@overflow(wrap)
+priv fn wrap_add_i32(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn wrap_sub_i32(a: i32, b: i32) -> i32 {
+    a - b
+}
+
+@overflow(wrap)
+priv fn wrap_mul_i32(a: i32, b: i32) -> i32 {
+    a * b
+}
+
+@overflow(wrap)
+priv fn wrap_neg_u32(a: u32) -> u32 {
+    0u32 - a
+}
+
+@overflow(wrap)
+priv fn wrap_neg_u64(a: u64) -> u64 {
+    0u64 - a
+}
+
+@overflow(wrap)
+priv fn wrap_add_u64(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn wrap_mul_u64(a: u64, b: u64) -> u64 {
+    a * b
+}
+
+priv fn fmt_drop_fraction(f: BinaryFmt, bits: u64, scale: i16) -> (u64, i16) {
+    if fmt_special(f, bits) is .Some(cls) {
+        return (bits, cls)
+    }
+    let frac_i16 = low_i16(f.fraction.to_u64())
+    let count = wrap_sub_i16(f.bias + frac_i16 - fmt_exponent(f, bits), scale)
+    if count <= 0i16 {
+        return (bits, FP_CLASS_ZERO)
+    }
+    let kept = if count > frac_i16 {
+        bits & f.sign
+    } else {
+        bits & (std.u64.MAX << i16_as_u16(count).to_u64())
+    }
+    if kept == bits {
+        (kept, FP_CLASS_ZERO)
+    } else {
+        (kept, FP_CLASS_FINITE)
+    }
+}
+
+priv fn classify_f64(x: f64) -> i16 {
+    if std.f64.is_nan(x) {
+        FP_CLASS_NAN
+    } else if std.f64.is_infinite(x) {
+        FP_CLASS_INF
+    } else if x == 0.0 {
+        FP_CLASS_ZERO
+    } else if is_subnormal_f64(x) {
+        FP_CLASS_SUBNORMAL
+    } else {
+        FP_CLASS_FINITE
+    }
+}
+
+priv fn classify_f32(x: f32) -> i16 {
+    if std.f32.is_nan(x) {
+        FP_CLASS_NAN
+    } else if std.f32.is_infinite(x) {
+        FP_CLASS_INF
+    } else if x == 0.0f32 {
+        FP_CLASS_ZERO
+    } else if is_subnormal_f32(x) {
+        FP_CLASS_SUBNORMAL
+    } else {
+        FP_CLASS_FINITE
+    }
+}
+
+/// `_Dnorm(unsigned short* words) -> short`.
+pub fn fp_dnorm(words_va: u64) -> i16 needs { port_guest_mem.GuestMemSys } {
+    let .Some(bits) = guest_rd_u64(words_va) else { return 0i16 }
+    let (res, exp) = fmt_normalize(FMT_DOUBLE, bits)
+    let _ = guest_wr_u64(words_va, res)
+    exp
+}
+
+/// `_FDnorm(unsigned short* words) -> short`.
+pub fn fp_fdnorm(words_va: u64) -> i16 needs { port_guest_mem.GuestMemSys } {
+    let .Some(bits) = guest_rd_u32(words_va) else { return 0i16 }
+    let (res, exp) = fmt_normalize(FMT_SINGLE, bits.to_u64())
+    let _ = guest_wr_u32(words_va, low_u32(res))
+    exp
+}
+
+/// `_Dunscale(short* power, double* value) -> short`.
+pub fn fp_dunscale(power_va: u64, value_va: u64) -> i16 needs { port_guest_mem.GuestMemSys } {
+    let .Some(bits) = guest_rd_u64(value_va) else { return 0i16 }
+    let (res, exp, cls) = fmt_unscale(FMT_DOUBLE, bits)
+    if cls == FP_CLASS_FINITE {
+        let _ = guest_wr_u64(value_va, res)
+    }
+    let _ = guest_wr_i16(power_va, exp)
+    cls
+}
+
+/// `_FDunscale(short* power, float* value) -> short`.
+pub fn fp_fdunscale(power_va: u64, value_va: u64) -> i16 needs { port_guest_mem.GuestMemSys } {
+    let .Some(bits) = guest_rd_u32(value_va) else { return 0i16 }
+    let (res, exp, cls) = fmt_unscale(FMT_SINGLE, bits.to_u64())
+    if cls == FP_CLASS_FINITE {
+        let _ = guest_wr_u32(value_va, low_u32(res))
+    }
+    let _ = guest_wr_i16(power_va, exp)
+    cls
+}
+
+/// `_Dint(double* value, short scale) -> short`.
+pub fn fp_dint(value_va: u64, scale: i16) -> i16 needs { port_guest_mem.GuestMemSys } {
+    let .Some(bits) = guest_rd_u64(value_va) else { return 0i16 }
+    let (res, cls) = fmt_drop_fraction(FMT_DOUBLE, bits, scale)
+    if cls == FP_CLASS_FINITE {
+        let _ = guest_wr_u64(value_va, res)
+    }
+    cls
+}
+
+/// `_FDint(float* value, short scale) -> short`.
+pub fn fp_fdint(value_va: u64, scale: i16) -> i16 needs { port_guest_mem.GuestMemSys } {
+    let .Some(bits) = guest_rd_u32(value_va) else { return 0i16 }
+    let (res, cls) = fmt_drop_fraction(FMT_SINGLE, bits.to_u64(), scale)
+    if cls == FP_CLASS_FINITE {
+        let _ = guest_wr_u32(value_va, low_u32(res))
+    }
+    cls
+}
+
+pub fn fp_plsw(value_va: u64) -> u64 { value_va }
+pub fn fp_pmsw(value_va: u64) -> u64 { wrap_add_u64(value_va, 6u64) }
+pub fn fp_fplsw(value_va: u64) -> u64 { value_va }
+pub fn fp_fpmsw(value_va: u64) -> u64 { wrap_add_u64(value_va, 2u64) }
+
+/// `_Poly(double x, const double* coeffs, int degree) -> double` (Horner's rule).
+pub fn fp_poly(x: f64, coeffs_va: u64, degree: i32) -> f64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(first) = guest_rd_f64(coeffs_va) else { return 0.0 }
+    let acc = first
+    if degree >= 1i32 {
+        let n = degree.to_u64()
+        let i: u64 = 1u64
+        while i <= n {
+            let .Some(c) = guest_rd_f64(wrap_add_u64(coeffs_va, i * 8u64)) else { break }
+            acc = acc * x + c
+            i += 1u64
+        }
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// `_Dtest`, `_FDtest`, `_Dscale`, `_FDscale`, `_Exp`, `_FExp`, `_Cosh`, `_Sinh`, `_XLgamma`
+// ---------------------------------------------------------------------------
+
+/// `_Dtest` / `_LDtest`.
+pub fn mpw_dtest(px_va: u64) -> i16 needs { port_guest_mem.GuestMemSys } {
+    if px_va == 0u64 { return 0i16 }
+    let .Some(x) = guest_rd_f64(px_va) else { return 0i16 }
+    classify_f64(x)
+}
+
+/// `_FDtest`.
+pub fn mpw_fdtest(px_va: u64) -> i16 needs { port_guest_mem.GuestMemSys } {
+    if px_va == 0u64 { return 0i16 }
+    let .Some(x) = guest_rd_f32(px_va) else { return 0i16 }
+    classify_f32(x)
+}
+
+priv fn dscale_val(x: f64, power: i32) -> (f64, i16) {
+    let v = ldexp_f64(x, power)
+    (v, classify_f64(v))
+}
+
+priv fn fdscale_val(x: f32, power: i32) -> (f32, i16) {
+    let v = ldexp_f32(x, power)
+    (v, classify_f32(v))
+}
+
+/// `_Dscale` / `_LDscale`.
+pub fn dscale(px_va: u64, power: i32) -> i16 needs { port_guest_mem.GuestMemSys } {
+    if px_va == 0u64 { return 0i16 }
+    let .Some(x) = guest_rd_f64(px_va) else { return 0i16 }
+    let (v, cls) = dscale_val(x, power)
+    let _ = guest_wr_f64(px_va, v)
+    cls
+}
+
+/// `_FDscale`.
+pub fn fdscale(px_va: u64, power: i32) -> i16 needs { port_guest_mem.GuestMemSys } {
+    if px_va == 0u64 { return 0i16 }
+    let .Some(x) = guest_rd_f32(px_va) else { return 0i16 }
+    let (v, cls) = fdscale_val(x, power)
+    let _ = guest_wr_f32(px_va, v)
+    cls
+}
+
+/// `_Exp` / `_LExp`: `*px = y * exp(*px) * 2^eoff`, returns MSVC FP class code.
+pub fn mpw_exp(px_va: u64, y: f64, eoff: i16) -> i16 needs { port_guest_mem.GuestMemSys } {
+    if px_va == 0u64 { return 0i16 }
+    let .Some(x) = guest_rd_f64(px_va) else { return 0i16 }
+    if std.f64.is_nan(x) || std.f64.is_nan(y) {
+        let _ = guest_wr_f64(px_va, std.f64.NAN)
+        return FP_CLASS_NAN
+    }
+    if y == 0.0 {
+        let _ = guest_wr_f64(px_va, std.f64.copysign(0.0, y))
+        return FP_CLASS_ZERO
+    }
+    if std.f64.is_infinite(x) {
+        let v = if is_sign_neg_f64(x) {
+            std.f64.copysign(0.0, y)
+        } else {
+            std.f64.copysign(std.f64.INFINITY, y)
+        }
+        let _ = guest_wr_f64(px_va, v)
+        if v == 0.0 { return FP_CLASS_ZERO }
+        return FP_CLASS_INF
+    }
+    let scaled_log2 = x / LN_2
+    let v = if scaled_log2 > 1.0e6 {
+        std.f64.copysign(std.f64.INFINITY, y)
+    } else if scaled_log2 < -1.0e6 {
+        std.f64.copysign(0.0, y)
+    } else {
+        let k = std.f64.floor(scaled_log2)
+        let frac = x - k * LN_2
+        let (mant, extra) = frexp_f64(y)
+        ldexp_f64(mant * std.f64.exp(frac), k.to_i32() + eoff.to_i32() + extra)
+    }
+    let _ = guest_wr_f64(px_va, v)
+    classify_f64(v)
+}
+
+/// `_FExp`: `*px = exp(*px) * y * 2^eoff`, returns MSVC FP class code.
+pub fn fexp_impl(px_va: u64, y: f32, eoff: i16) -> i16 needs { port_guest_mem.GuestMemSys } {
+    if px_va == 0u64 { return 0i16 }
+    let .Some(x) = guest_rd_f32(px_va) else { return 0i16 }
+    if std.f32.is_nan(x) || std.f32.is_nan(y) {
+        let _ = guest_wr_f32(px_va, std.f32.NAN)
+        return FP_CLASS_NAN
+    }
+    if y == 0.0f32 {
+        let _ = guest_wr_f32(px_va, std.f32.copysign(0.0f32, y))
+        return FP_CLASS_ZERO
+    }
+    let scaled_x = x.to_f64() + eoff.to_f64() * LN_2
+    let r = (std.f64.exp(scaled_x) * y.to_f64()).to_f32()
+    let _ = guest_wr_f32(px_va, r)
+    classify_f32(r)
+}
+
+pub fn mpw_cosh(x: f64, y: f64) -> f64 { y * std.f64.cosh(x) }
+pub fn mpw_sinh(x: f64, y: f64) -> f64 { y * std.f64.sinh(x) }
+pub fn mpw_fcosh(x: f32, y: f32) -> f32 { y * std.f32.cosh(x) }
+pub fn mpw_fsinh(x: f32, y: f32) -> f32 { y * std.f32.sinh(x) }
+
+/// `std::_XLgamma(double)` using Wine's signed reflection formula (so negative
+/// `sin(pi * z)` yields `NaN`, matching `msvcp140.rs`).
+pub fn xlgamma(z: f64) -> f64 {
+    if z < 0.5 {
+        let pi = std.f64.PI
+        let (lg1, _) = lgamma_sign(1.0 - z)
+        std.f64.ln(pi / std.f64.sin(pi * z)) - lg1
+    } else {
+        let (lg, _) = lgamma_sign(z)
+        lg
+    }
+}
+
+pub fn xlgamma_f(z: f32) -> f32 {
+    xlgamma(z.to_f64()).to_f32()
+}
+
+// ---------------------------------------------------------------------------
+// Legacy `tentox`: `_Stopfx`, `_Stoflt`, `_Stoxflt`, `_Dtento`/`dtentox`, `stod80`/`stof80`
+// ---------------------------------------------------------------------------
+
+priv fn guest_starts_with_ci(s_va: u64, token: str) -> bool needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(token)
+    for i in 0u64..raw.len() {
+        let .Some(b) = guest_rd_u8(wrap_add_u64(s_va, i)) else { return false }
+        if to_ascii_lower(b) != to_ascii_lower(raw[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn write_end_ptr(end_va: u64, ptr_val: u64) needs { port_guest_mem.GuestMemSys } {
+    if end_va != 0u64 {
+        let _ = guest_wr_u64(end_va, ptr_val)
+    }
+}
+
+priv fn stopfx_at(start_va: u64, end_va: u64, hex: bool) -> (u64, i32) needs { port_guest_mem.GuestMemSys } {
+    if start_va == 0u64 {
+        write_end_ptr(end_va, 0u64)
+        return (0u64, 0i32)
+    }
+    let s = start_va
+    while guest_rd_u8(s) is .Some(b) && is_ascii_space(b) {
+        s = wrap_add_u64(s, 1u64)
+    }
+    let cur = guest_rd_u8(s) ?? 0u8
+    let sign: i32 = if cur == '-' { 8i32 } else { 0i32 }
+    if cur == '+' || cur == '-' {
+        s = wrap_add_u64(s, 1u64)
+    }
+    let lo = to_ascii_lower(guest_rd_u8(s) ?? 0u8)
+    let kind: i32 = if lo == 'i' || lo == 'n' {
+        let code = if guest_starts_with_ci(s, "inf") {
+            let adv: u64 = if guest_starts_with_ci(wrap_add_u64(s, 3u64), "inity") { 8u64 } else { 3u64 }
+            s = wrap_add_u64(s, adv)
+            sign | 3i32
+        } else if guest_starts_with_ci(s, "nan") {
+            s = wrap_add_u64(s, 3u64)
+            if (guest_rd_u8(s) ?? 0u8) == '(' {
+                let p = wrap_add_u64(s, 1u64)
+                while guest_rd_u8(p) is .Some(c) && (is_ascii_alnum(c) || c == '_') {
+                    p = wrap_add_u64(p, 1u64)
+                }
+                if (guest_rd_u8(p) ?? 0u8) == ')' {
+                    s = wrap_add_u64(p, 1u64)
+                }
+            }
+            4i32
+        } else {
+            s = start_va
+            0i32
+        }
+        write_end_ptr(end_va, s)
+        code
+    } else if lo == '0' && hex && guest_starts_with_ci(s, "0x") {
+        let digits = wrap_add_u64(s, 2u64)
+        let d0 = guest_rd_u8(digits) ?? 0u8
+        let probe = if d0 == '.' { guest_rd_u8(wrap_add_u64(digits, 1u64)) ?? 0u8 } else { d0 }
+        if is_ascii_hexdigit(probe) {
+            s = digits
+            sign | 2i32
+        } else {
+            sign | 1i32
+        }
+    } else {
+        sign | 1i32
+    }
+    (s, kind)
+}
+
+/// `_Stopfx(const char** cursor, char** end) -> int` (`hex = true` for VC12+).
+pub fn leg_stopfx(cursor_va: u64, end_va: u64, hex: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if cursor_va == 0u64 { return 0i32 }
+    let start = guest_rd_u64(cursor_va) ?? 0u64
+    let (next, kind) = stopfx_at(start, end_va, hex)
+    let _ = guest_wr_u64(cursor_va, next)
+    kind
+}
+
+priv fn parse_flt_digits(
+    start_va: u64,
+    s_in: u64,
+    end_va: u64,
+    max_words: i32,
+    hex: bool,
+    decimal: u8,
+) -> (i32, i32, Vec<i32>) needs { port_guest_mem.GuestMemSys } {
+    let words: Vec<i32> = Vec.with_capacity(6u64)
+    if s_in == 0u64 {
+        write_end_ptr(end_va, start_va)
+        return (0i32, 0i32, move words)
+    }
+    let radix: u32 = if hex { 16u32 } else { 10u32 }
+    let group: u64 = if hex { 7u64 } else { 9u64 }
+    let clamped: i32 = if max_words < 0i32 { 0i32 } else if max_words > 5i32 { 5i32 } else { max_words }
+    let raw_limit = clamped.to_u64() * group
+    let limit: u64 = if raw_limit == 0u64 { 1u64 } else { raw_limit }
+    let sig: Vec<u8> = Vec.with_capacity(45u64)
+    for _ in 0u64..45u64 {
+        sig.push(0u8)
+    }
+    let s = s_in
+    let count: u64 = 0u64
+    let seen = false
+    let point = false
+    let round: Option<u32> = .None
+    let power: i32 = 0i32
+    while true {
+        let c = guest_rd_u8(s) ?? 0u8
+        if !point && c == decimal {
+            point = true
+        } else if ascii_digit_val(c, radix) is .Some(d) {
+            seen = true
+            if count == limit {
+                if round.is_none() {
+                    round = .Some(d)
+                }
+                if !point {
+                    power = wrap_add_i32(power, 1i32)
+                }
+            } else {
+                if point {
+                    power = wrap_sub_i32(power, 1i32)
+                }
+                if count != 0u64 || d != 0u32 {
+                    sig[count] = low_u8(d.to_u64())
+                    count += 1u64
+                }
+            }
+        } else {
+            break
+        }
+        s = wrap_add_u64(s, 1u64)
+    }
+    if !seen {
+        write_end_ptr(end_va, start_va)
+        words.push(0i32)
+        return (0i32, 0i32, move words)
+    }
+    if round is .Some(rd) && rd >= radix / 2u32 && count > 0u64 {
+        sig[count - 1u64] = sig[count - 1u64] + 1u8
+    }
+    while count > 0u64 && sig[count - 1u64] == 0u8 {
+        count -= 1u64
+        power = wrap_add_i32(power, 1i32)
+    }
+    if hex {
+        power = wrap_mul_i32(power, 4i32)
+    }
+    let marker: u8 = if hex { 'p' } else { 'e' }
+    if to_ascii_lower(guest_rd_u8(s) ?? 0u8) == marker {
+        let p = wrap_add_u64(s, 1u64)
+        let pc = guest_rd_u8(p) ?? 0u8
+        let neg = pc == '-'
+        if pc == '+' || pc == '-' {
+            p = wrap_add_u64(p, 1u64)
+        }
+        if is_ascii_digit(guest_rd_u8(p) ?? 0u8) {
+            let val: i32 = 0i32
+            while guest_rd_u8(p) is .Some(dc) && is_ascii_digit(dc) {
+                if val < 100_000_000i32 {
+                    val = val * 10i32 + (dc - '0').to_i32()
+                }
+                p = wrap_add_u64(p, 1u64)
+            }
+            power = wrap_add_i32(power, if neg { -val } else { val })
+            s = p
+        }
+    }
+    let n_digits: u64 = if count == 0u64 { 1u64 } else { count }
+    let first_len = n_digits % group
+    let first_chunk = if first_len == 0u64 { group } else { first_len }
+    let pos: u64 = 0u64
+    let first_run = true
+    while pos < n_digits {
+        let take = if first_run { first_chunk } else { group }
+        first_run = false
+        let num: i32 = 0i32
+        for j in 0u64..take {
+            num = num * radix.cast_signed() + sig[pos + j].to_i32()
+        }
+        words.push(num)
+        pos += take
+    }
+    write_end_ptr(end_va, s)
+    let wcount = words.len().to_i32()
+    (wcount, power, move words)
+}
+
+priv fn leg_stoflt_impl(
+    start_va: u64,
+    s_va: u64,
+    end_va: u64,
+    out_va: u64,
+    max_words: i32,
+    hex: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if s_va == 0u64 || out_va == 0u64 {
+        write_end_ptr(end_va, start_va)
+        return 0i32
+    }
+    let dec = MsvcpLegacyHost.decimal_point()
+    let (count, power, words) = parse_flt_digits(start_va, s_va, end_va, max_words, hex, dec)
+    let _ = guest_wr_i32(out_va, power)
+    if count == 0i32 {
+        let _ = guest_wr_i32(wrap_add_u64(out_va, 4u64), 0i32)
+        return 0i32
+    }
+    for i in 0u64..words.len() {
+        let _ = guest_wr_i32(wrap_add_u64(out_va, (i + 1u64) * 4u64), words[i])
+    }
+    count
+}
+
+pub fn leg_stoflt(start_va: u64, s_va: u64, end_va: u64, out_va: u64, max_words: i32) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    leg_stoflt_impl(start_va, s_va, end_va, out_va, max_words, false)
+}
+
+pub fn leg_stoxflt(start_va: u64, s_va: u64, end_va: u64, out_va: u64, max_words: i32) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    leg_stoflt_impl(start_va, s_va, end_va, out_va, max_words, true)
+}
+
+priv fn uabs_i32(x: i32) -> u32 {
+    if x < 0i32 { wrap_neg_u32(x.cast_unsigned()) } else { x.cast_unsigned() }
+}
+
+priv fn set_range_err(error_va: u64) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    MsvcpLegacyHost.set_errno(ERANGE)
+    if error_va != 0u64 {
+        let prev = guest_rd_i32(error_va) ?? 0i32
+        let _ = guest_wr_i32(error_va, prev | 1i32)
+    }
+}
+
+/// VC8 `_Dtento(double value, long exponent, int* error) -> double`.
+pub fn leg_dtentox(value_in: f64, exponent: i32, error_va: u64) -> f64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if value_in == 0.0 || exponent == 0i32 {
+        return value_in
+    }
+    let powers: [f64; 8] = [1.0e1, 1.0e2, 1.0e4, 1.0e8, 1.0e16, 1.0e32, 1.0e64, 1.0e128]
+    let rem = uabs_i32(exponent)
+    let factor: f64 = 1.0
+    for i in 0u64..8u64 {
+        if (rem & 1u32) != 0u32 {
+            factor = factor * powers[i]
+        }
+        rem = rem >> 1u32
+    }
+    if exponent < 0i32 {
+        factor = 1.0 / factor
+    }
+    let val = value_in
+    while true {
+        let (unscaled, bin_exp, cls) = fmt_unscale(FMT_DOUBLE, val.to_bits())
+        if cls == FP_CLASS_FINITE {
+            val = std.f64.from_bits(unscaled)
+        }
+        val = val * factor
+        let (scaled, status) = dscale_val(val, bin_exp.to_i32())
+        val = scaled
+        if status >= 0i16 {
+            if status == 0i16 || status == 1i16 {
+                set_range_err(error_va)
+            }
+            break
+        }
+        if rem == 0u32 {
+            break
+        }
+        rem -= 1u32
+        factor = if exponent < 0i32 { 1.0e-256 } else { 1.0e256 }
+    }
+    val
+}
+
+/// VC8 `_FDtento(float value, long exponent, int* error) -> float`.
+pub fn leg_fdtentox(value_in: f32, exponent: i32, error_va: u64) -> f32 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if value_in == 0.0f32 || exponent == 0i32 {
+        return value_in
+    }
+    let powers: [f32; 5] = [1.0e1f32, 1.0e2f32, 1.0e4f32, 1.0e8f32, 1.0e16f32]
+    let rem = uabs_i32(exponent)
+    let factor: f32 = 1.0f32
+    for i in 0u64..5u64 {
+        if (rem & 1u32) != 0u32 {
+            factor = factor * powers[i]
+        }
+        rem = rem >> 1u32
+    }
+    if exponent < 0i32 {
+        factor = 1.0f32 / factor
+    }
+    let val = value_in
+    while true {
+        let (unscaled, bin_exp, cls) = fmt_unscale(FMT_SINGLE, val.to_bits().to_u64())
+        if cls == FP_CLASS_FINITE {
+            val = std.f32.from_bits(low_u32(unscaled))
+        }
+        val = val * factor
+        let (scaled, status) = fdscale_val(val, bin_exp.to_i32())
+        val = scaled
+        if status >= 0i16 {
+            if status == 0i16 || status == 1i16 {
+                set_range_err(error_va)
+            }
+            break
+        }
+        if rem == 0u32 {
+            break
+        }
+        rem -= 1u32
+        factor = if exponent < 0i32 { 1.0e-32f32 } else { 1.0e32f32 }
+    }
+    val
+}
+
+/// VC8 internal `__Stodx` (`stod80`).
+pub fn fp_stod80(source_va: u64, end_va: u64, power: i32, error_va: u64) -> f64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let (cursor, kind) = stopfx_at(source_va, end_va, false)
+    if error_va != 0u64 {
+        let _ = guest_wr_i32(error_va, 0i32)
+    }
+    write_end_ptr(end_va, 0u64)
+    let base_kind = kind & (std.i32.MAX ^ 8i32)
+    let res = match base_kind {
+        1i32 => {
+            let dec = MsvcpLegacyHost.decimal_point()
+            let (count, exp, words) = parse_flt_digits(source_va, cursor, end_va, 2i32, false, dec)
+            let acc: f64 = 0.0
+            for i in 0u64..count.to_u64() {
+                acc = acc * 1.0e9 + words[i].to_f64()
+            }
+            leg_dtentox(acc, wrap_add_i32(exp, power), error_va)
+        }
+        3i32 => std.f64.INFINITY
+        4i32 => std.f64.NAN
+        _ => 0.0
+    }
+    if (kind & 8i32) != 0i32 { -res } else { res }
+}
+
+/// VC8 internal `__Stofx` (`stof80`).
+pub fn fp_stof80(source_va: u64, end_va: u64, power: i32, error_va: u64) -> f32 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let (cursor, kind) = stopfx_at(source_va, end_va, false)
+    if error_va != 0u64 {
+        let _ = guest_wr_i32(error_va, 0i32)
+    }
+    write_end_ptr(end_va, 0u64)
+    let base_kind = kind & (std.i32.MAX ^ 8i32)
+    let res = match base_kind {
+        1i32 => {
+            let dec = MsvcpLegacyHost.decimal_point()
+            let (count, exp, words) = parse_flt_digits(source_va, cursor, end_va, 1i32, false, dec)
+            let acc: f32 = 0.0f32
+            for i in 0u64..count.to_u64() {
+                acc = acc * 1.0e9f32 + words[i].to_f32()
+            }
+            leg_fdtentox(acc, wrap_add_i32(exp, power), error_va)
+        }
+        3i32 => std.f32.INFINITY
+        4i32 => std.f32.NAN
+        _ => 0.0f32
+    }
+    if (kind & 8i32) != 0i32 { -res } else { res }
+}
+
+// ---------------------------------------------------------------------------
+// `_Sto*` string-to-number helpers (`msvcp_win.rs`, preserving `errno`)
+// ---------------------------------------------------------------------------
+
+priv fn pure_strtod(s_va: u64, end_va: u64) -> (f64, i32) needs { port_guest_mem.GuestMemSys } {
+    if s_va == 0u64 {
+        write_end_ptr(end_va, 0u64)
+        return (0.0, 0i32)
+    }
+    let s = s_va
+    while guest_rd_u8(s) is .Some(b) && is_ascii_space(b) {
+        s = wrap_add_u64(s, 1u64)
+    }
+    let c0 = guest_rd_u8(s) ?? 0u8
+    let neg = c0 == '-'
+    if c0 == '+' || c0 == '-' {
+        s = wrap_add_u64(s, 1u64)
+    }
+    let lo = to_ascii_lower(guest_rd_u8(s) ?? 0u8)
+    if lo == 'i' && guest_starts_with_ci(s, "inf") {
+        let adv: u64 = if guest_starts_with_ci(wrap_add_u64(s, 3u64), "inity") { 8u64 } else { 3u64 }
+        write_end_ptr(end_va, wrap_add_u64(s, adv))
+        return (if neg { std.f64.NEG_INFINITY } else { std.f64.INFINITY }, 0i32)
+    }
+    if lo == 'n' && guest_starts_with_ci(s, "nan") {
+        s = wrap_add_u64(s, 3u64)
+        if (guest_rd_u8(s) ?? 0u8) == '(' {
+            let p = wrap_add_u64(s, 1u64)
+            while guest_rd_u8(p) is .Some(ch) && (is_ascii_alnum(ch) || ch == '_') {
+                p = wrap_add_u64(p, 1u64)
+            }
+            if (guest_rd_u8(p) ?? 0u8) == ')' {
+                s = wrap_add_u64(p, 1u64)
+            }
+        }
+        write_end_ptr(end_va, s)
+        return (if neg { -std.f64.NAN } else { std.f64.NAN }, 0i32)
+    }
+    // Hexadecimal floating literal: 0x[hex][.hex][p[+-]dec]
+    if lo == '0' && guest_starts_with_ci(s, "0x") {
+        let p = wrap_add_u64(s, 2u64)
+        let d0 = guest_rd_u8(p) ?? 0u8
+        let probe = if d0 == '.' { guest_rd_u8(wrap_add_u64(p, 1u64)) ?? 0u8 } else { d0 }
+        if is_ascii_hexdigit(probe) {
+            let acc: f64 = 0.0
+            let seen_dot = false
+            let bin_exp: i32 = 0i32
+            let sig_digits: u32 = 0u32
+            while true {
+                let ch = guest_rd_u8(p) ?? 0u8
+                if !seen_dot && ch == '.' {
+                    seen_dot = true
+                } else if ascii_digit_val(ch, 16u32) is .Some(d) {
+                    if sig_digits == 0u32 && d == 0u32 {
+                        // leading zero
+                    } else if sig_digits < 16u32 {
+                        acc = acc * 16.0 + d.to_f64()
+                        sig_digits += 1u32
+                        if seen_dot {
+                            bin_exp = wrap_sub_i32(bin_exp, 4i32)
+                        }
+                    } else if !seen_dot {
+                        bin_exp = wrap_add_i32(bin_exp, 4i32)
+                    }
+                } else {
+                    break
+                }
+                p = wrap_add_u64(p, 1u64)
+            }
+            if to_ascii_lower(guest_rd_u8(p) ?? 0u8) == 'p' {
+                let ep = wrap_add_u64(p, 1u64)
+                let ec = guest_rd_u8(ep) ?? 0u8
+                let eneg = ec == '-'
+                if ec == '+' || ec == '-' { ep = wrap_add_u64(ep, 1u64) }
+                if is_ascii_digit(guest_rd_u8(ep) ?? 0u8) {
+                    let ev: i32 = 0i32
+                    while guest_rd_u8(ep) is .Some(dc) && is_ascii_digit(dc) {
+                        if ev < 10_000_000i32 { ev = ev * 10i32 + (dc - '0').to_i32() }
+                        ep = wrap_add_u64(ep, 1u64)
+                    }
+                    bin_exp = wrap_add_i32(bin_exp, if eneg { -ev } else { ev })
+                    p = ep
+                }
+            }
+            write_end_ptr(end_va, p)
+            if acc == 0.0 {
+                return (if neg { -0.0 } else { 0.0 }, 0i32)
+            }
+            let scaled = ldexp_f64(acc, bin_exp)
+            let err: i32 = if std.f64.is_infinite(scaled) || scaled == 0.0 { ERANGE } else { 0i32 }
+            return (if neg { -scaled } else { scaled }, err)
+        }
+    }
+    // Decimal float: collect exact token for `std.num.parse_f64`, then check range.
+    let buf = std.bytes.Bytes.new()
+    if neg { buf.push_byte('-') }
+    let p = s
+    let seen_digit = false
+    let seen_dot = false
+    let nonzero = false
+    while true {
+        let ch = guest_rd_u8(p) ?? 0u8
+        if is_ascii_digit(ch) {
+            seen_digit = true
+            if ch != '0' { nonzero = true }
+            if buf.len() < 1024u64 { buf.push_byte(ch) }
+        } else if !seen_dot && ch == '.' {
+            seen_dot = true
+            if buf.len() < 1024u64 { buf.push_byte('.') }
+        } else {
+            break
+        }
+        p = wrap_add_u64(p, 1u64)
+    }
+    if !seen_digit {
+        write_end_ptr(end_va, s_va)
+        return (0.0, 0i32)
+    }
+    if to_ascii_lower(guest_rd_u8(p) ?? 0u8) == 'e' {
+        let ep = wrap_add_u64(p, 1u64)
+        let ec = guest_rd_u8(ep) ?? 0u8
+        let has_sign = ec == '+' || ec == '-'
+        if has_sign { ep = wrap_add_u64(ep, 1u64) }
+        if is_ascii_digit(guest_rd_u8(ep) ?? 0u8) {
+            if buf.len() < 1024u64 { buf.push_byte('e') }
+            if has_sign && buf.len() < 1024u64 { buf.push_byte(ec) }
+            while guest_rd_u8(ep) is .Some(dc) && is_ascii_digit(dc) {
+                if buf.len() < 1024u64 { buf.push_byte(dc) }
+                ep = wrap_add_u64(ep, 1u64)
+            }
+            p = ep
+        }
+    }
+    write_end_ptr(end_va, p)
+    let text = (try buf.to_str()).ok() ?? ""
+    if (try std.num.parse_f64(text)) is .Ok(val) {
+        let err: i32 = if std.f64.is_infinite(val) || (nonzero && val == 0.0) { ERANGE } else { 0i32 }
+        return (val, err)
+    }
+    (if neg { -0.0 } else { 0.0 }, ERANGE)
+}
+
+priv fn pure_strtoui64(s_va: u64, end_va: u64, base_in: i32) -> (u64, i32) needs { port_guest_mem.GuestMemSys } {
+    if s_va == 0u64 || (base_in != 0i32 && (base_in < 2i32 || base_in > 36i32)) {
+        write_end_ptr(end_va, s_va)
+        return (0u64, EINVAL)
+    }
+    let s = s_va
+    while guest_rd_u8(s) is .Some(b) && is_ascii_space(b) {
+        s = wrap_add_u64(s, 1u64)
+    }
+    let c0 = guest_rd_u8(s) ?? 0u8
+    let neg = c0 == '-'
+    if c0 == '+' || c0 == '-' {
+        s = wrap_add_u64(s, 1u64)
+    }
+    let base: u32 = if base_in == 0i32 {
+        let b0 = guest_rd_u8(s) ?? 0u8
+        if b0 == '0' {
+            let b1 = to_ascii_lower(guest_rd_u8(wrap_add_u64(s, 1u64)) ?? 0u8)
+            if b1 == 'x' {
+                if is_ascii_hexdigit(guest_rd_u8(wrap_add_u64(s, 2u64)) ?? 0u8) {
+                    s = wrap_add_u64(s, 2u64)
+                    16u32
+                } else {
+                    8u32
+                }
+            } else {
+                8u32
+            }
+        } else {
+            10u32
+        }
+    } else {
+        if base_in == 16i32 && guest_starts_with_ci(s, "0x") && is_ascii_hexdigit(guest_rd_u8(wrap_add_u64(s, 2u64)) ?? 0u8) {
+            s = wrap_add_u64(s, 2u64)
+        }
+        base_in.cast_unsigned()
+    }
+    let bu = base.to_u64()
+    let cutoff = std.u64.MAX / bu
+    let cutlim = std.u64.MAX % bu
+    let acc: u64 = 0u64
+    let any = false
+    let overflow = false
+    while guest_rd_u8(s) is .Some(ch) {
+        let .Some(d) = ascii_digit_val(ch, base) else { break }
+        any = true
+        let du = d.to_u64()
+        if overflow || acc > cutoff || (acc == cutoff && du > cutlim) {
+            overflow = true
+        } else {
+            acc = acc * bu + du
+        }
+        s = wrap_add_u64(s, 1u64)
+    }
+    if !any {
+        write_end_ptr(end_va, s_va)
+        return (0u64, 0i32)
+    }
+    write_end_ptr(end_va, s)
+    if overflow {
+        return (std.u64.MAX, ERANGE)
+    }
+    (if neg { wrap_neg_u64(acc) } else { acc }, 0i32)
+}
+
+priv fn pure_strtoi64(s_va: u64, end_va: u64, base_in: i32) -> (i64, i32) needs { port_guest_mem.GuestMemSys } {
+    if s_va == 0u64 || (base_in != 0i32 && (base_in < 2i32 || base_in > 36i32)) {
+        write_end_ptr(end_va, s_va)
+        return (0i64, EINVAL)
+    }
+    let s = s_va
+    while guest_rd_u8(s) is .Some(b) && is_ascii_space(b) {
+        s = wrap_add_u64(s, 1u64)
+    }
+    let neg = (guest_rd_u8(s) ?? 0u8) == '-'
+    let (raw, err) = pure_strtoui64(s_va, end_va, base_in)
+    if err != 0i32 {
+        return (if neg { std.i64.MIN } else { std.i64.MAX }, err)
+    }
+    let limit: u64 = if neg { 0x8000_0000_0000_0000u64 } else { 0x7FFF_FFFF_FFFF_FFFFu64 }
+    let mag = if neg { wrap_neg_u64(raw) } else { raw }
+    if mag > limit {
+        return (if neg { std.i64.MIN } else { std.i64.MAX }, ERANGE)
+    }
+    (raw.cast_signed(), 0i32)
+}
+
+priv fn finish_stox(perr_va: u64, old_errno: i32) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let status = MsvcpLegacyHost.get_errno()
+    if status == 0i32 {
+        MsvcpLegacyHost.set_errno(old_errno)
+    }
+    if perr_va != 0u64 {
+        let _ = guest_wr_i32(perr_va, status)
+    }
+}
+
+pub fn mpw_stod(s_va: u64, end_va: u64, pten: i32) -> f64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let (val, err) = pure_strtod(s_va, end_va)
+    if err != 0i32 {
+        MsvcpLegacyHost.set_errno(err)
+    }
+    if pten == 0i32 {
+        return val
+    }
+    let scale = std.f64.pow(10.0, pten.to_f64())
+    if std.f64.is_infinite(scale) || scale == 0.0 {
+        MsvcpLegacyHost.set_errno(ERANGE)
+    }
+    val * scale
+}
+
+pub fn mpw_stodx(s_va: u64, end_va: u64, pten: i32, perr_va: u64) -> f64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let old = MsvcpLegacyHost.get_errno()
+    MsvcpLegacyHost.set_errno(0i32)
+    let val = mpw_stod(s_va, end_va, pten)
+    finish_stox(perr_va, old)
+    val
+}
+
+pub fn mpw_stof(s_va: u64, end_va: u64, pten: i32) -> f32 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    mpw_stod(s_va, end_va, pten).to_f32()
+}
+
+pub fn mpw_stofx(s_va: u64, end_va: u64, pten: i32, perr_va: u64) -> f32 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    mpw_stodx(s_va, end_va, pten, perr_va).to_f32()
+}
+
+pub fn mpw_stoll(s_va: u64, end_va: u64, base: i32) -> i64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let (val, err) = pure_strtoi64(s_va, end_va, base)
+    if err != 0i32 { MsvcpLegacyHost.set_errno(err) }
+    val
+}
+
+pub fn mpw_stollx(s_va: u64, end_va: u64, base: i32, perr_va: u64) -> i64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let old = MsvcpLegacyHost.get_errno()
+    MsvcpLegacyHost.set_errno(0i32)
+    let val = mpw_stoll(s_va, end_va, base)
+    finish_stox(perr_va, old)
+    val
+}
+
+pub fn mpw_stoull(s_va: u64, end_va: u64, base: i32) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let (val, err) = pure_strtoui64(s_va, end_va, base)
+    if err != 0i32 { MsvcpLegacyHost.set_errno(err) }
+    val
+}
+
+pub fn mpw_stoullx(s_va: u64, end_va: u64, base: i32, perr_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let old = MsvcpLegacyHost.get_errno()
+    MsvcpLegacyHost.set_errno(0i32)
+    let val = mpw_stoull(s_va, end_va, base)
+    finish_stox(perr_va, old)
+    val
+}
+
+pub fn mpw_stolx(s_va: u64, end_va: u64, base: i32, perr_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let old = MsvcpLegacyHost.get_errno()
+    MsvcpLegacyHost.set_errno(0i32)
+    let (val, mut_err) = pure_strtoi64(s_va, end_va, base)
+    let err = mut_err
+    if err == 0i32 {
+        MsvcpLegacyHost.set_errno(old)
+        if val < std.i32.MIN.to_i64() || val > std.i32.MAX.to_i64() {
+            err = ERANGE
+        }
+    } else {
+        MsvcpLegacyHost.set_errno(err)
+    }
+    if perr_va != 0u64 {
+        let _ = guest_wr_i32(perr_va, err)
+    }
+    low_i32(val.cast_unsigned())
+}
+
+pub fn mpw_stoulx(s_va: u64, end_va: u64, base: i32, perr_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let neg = s_va != 0u64 && (guest_rd_u8(s_va) ?? 0u8) == '-'
+    let target = if neg { wrap_add_u64(s_va, 1u64) } else { s_va }
+    let old = MsvcpLegacyHost.get_errno()
+    MsvcpLegacyHost.set_errno(0i32)
+    let (val, mut_err) = pure_strtoui64(target, end_va, base)
+    let err = mut_err
+    if err == 0i32 {
+        MsvcpLegacyHost.set_errno(old)
+        if val > std.u32.MAX.to_u64() {
+            err = ERANGE
+        }
+    } else {
+        MsvcpLegacyHost.set_errno(err)
+    }
+    if perr_va != 0u64 {
+        let _ = guest_wr_i32(perr_va, err)
+    }
+    let lo = low_u32(val)
+    if neg { wrap_neg_u32(lo) } else { lo }
+}
+
+pub fn mpw_stoul(s_va: u64, end_va: u64, base: i32) -> u32 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let neg = s_va != 0u64 && (guest_rd_u8(s_va) ?? 0u8) == '-'
+    let target = if neg { wrap_add_u64(s_va, 1u64) } else { s_va }
+    let (val, mut_err) = pure_strtoui64(target, end_va, base)
+    let err = mut_err
+    if err == 0i32 && val > std.u32.MAX.to_u64() {
+        err = ERANGE
+    }
+    if err != 0i32 {
+        MsvcpLegacyHost.set_errno(err)
+    }
+    let lo = low_u32(val)
+    if neg { wrap_neg_u32(lo) } else { lo }
+}

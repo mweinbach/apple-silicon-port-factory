@@ -1,0 +1,749 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Based on Wine 11.23 and 12.0-rc2 dlls/msvcp{140,140_2,140_atomic_wait,_win},
+// Copyright 2000 Jon Griffiths, Copyright 2010-2012 Piotr Caban for CodeWeavers,
+// Copyright 2011 Alexandre Julliard (LGPL-2.1-or-later).
+// Upstream: crates/win32-rt/src/misc/{msvcp140,msvcp140_1,msvcp140_2,
+// msvcp140_atomic_wait,msvcp140_codecvt_ids,msvcp_win}.rs.
+/// `DllRegistry` registration and Win64 GPR/XMM dispatch for `win32_msvcp_legacy`.
+/// Registers 157 unique `FnPtr` slots across `msvcp140_2.dll` (42),
+/// `msvcp140_atomic_wait.dll` (8), `msvcp140.dll` (106 = 102 shared + 4 unique),
+/// and `msvcp_win.dll` (103 = 102 shared + 1 unique), plus 35 `Forward` entries
+/// (20 `msvcp140 -> kernel32`, 3 shared `-> kernel32`, 12 `msvcp_win -> msvcp140`)
+/// and 30 `DataPtr` entries (15 `msvcp140` + 15 `msvcp_win`), with zero overlap
+/// against `win32_msvcp.register_msvcp_all_exports`.
+/// (`msvcp140_1.dll` 7/7 and `msvcp140_codecvt_ids.dll` 4/4 are already complete
+/// in `win32_msvcp`, contributing 0 new entries here.)
+namespace win32_msvcp_legacy
+
+/// Total unique `FnPtr` dispatch slots (`0..EXPORT_COUNT`).
+pub const EXPORT_COUNT: u64 = 157
+/// Exclusive upper bound of the default direct `FnPtr` slot band.
+pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + EXPORT_COUNT * DISPATCH_STRIDE
+
+priv const TGT_140: u8 = 1u8
+priv const TGT_WIN: u8 = 2u8
+priv const TGT_BOTH: u8 = 3u8
+priv const TGT_140_2: u8 = 4u8
+priv const TGT_AW: u8 = 8u8
+
+@derive(Eq, Show)
+pub struct ExportSpec {
+    pub name: str
+    pub target_mask: u8
+    pub uses_xmm: bool
+    pub returns_xmm0: bool
+}
+
+/// Ordered table of all 157 unique `FnPtr` exports (`0..EXPORT_COUNT`).
+pub const EXPORT_SPECS: [ExportSpec; 157] = [
+    // 0..42: msvcp140_2.dll C++17 special math (42; hypot3/hypot3f live in win32_msvcp)
+    ExportSpec { name: "__std_smf_assoc_laguerre", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_assoc_laguerref", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_assoc_legendre", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_assoc_legendref", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_beta", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_betaf", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_comp_ellint_1", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_comp_ellint_1f", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_comp_ellint_2", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_comp_ellint_2f", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_comp_ellint_3", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_comp_ellint_3f", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_cyl_bessel_i", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_cyl_bessel_if", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_cyl_bessel_j", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_cyl_bessel_jf", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_cyl_bessel_k", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_cyl_bessel_kf", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_cyl_neumann", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_cyl_neumannf", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_ellint_1", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_ellint_1f", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_ellint_2", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_ellint_2f", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_ellint_3", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_ellint_3f", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_expint", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_expintf", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_hermite", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_hermitef", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_laguerre", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_laguerref", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_legendre", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_legendref", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_riemann_zeta", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_riemann_zetaf", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_sph_bessel", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_sph_besself", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_sph_legendre", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_sph_legendref", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_sph_neumann", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "__std_smf_sph_neumannf", target_mask: TGT_140_2, uses_xmm: true, returns_xmm0: true }
+    // 42..50: msvcp140_atomic_wait.dll TZDB (8)
+    ExportSpec { name: "__std_tzdb_get_time_zones", target_mask: TGT_AW, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "__std_tzdb_delete_time_zones", target_mask: TGT_AW, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "__std_tzdb_get_current_zone", target_mask: TGT_AW, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "__std_tzdb_delete_current_zone", target_mask: TGT_AW, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "__std_tzdb_get_leap_seconds", target_mask: TGT_AW, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "__std_tzdb_delete_leap_seconds", target_mask: TGT_AW, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "__std_tzdb_get_sys_info", target_mask: TGT_AW, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "__std_tzdb_delete_sys_info", target_mask: TGT_AW, uses_xmm: false, returns_xmm0: false }
+    // 50..74: shared filesystem (24)
+    ExportSpec { name: "_Stat", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Lstat", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Current_get", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Current_set", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Temp_get", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_File_size", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Make_dir", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Remove_dir", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Unlink", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Rename", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Copy_file", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Resize", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Last_write_time", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Set_last_write_time", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Equivalent", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Link", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Symlink", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Open_dir", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Read_dir", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Close_dir", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Chmod", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Hard_links", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Statvfs", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Symlink_get", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    // 74..76: shared desktop (2)
+    ExportSpec { name: "_Mtxinit", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "__set_stl_sync_api_mode", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    // 76..101: shared msvcp_win math/test/parse (25)
+    ExportSpec { name: "_Dtest", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_FDtest", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_LDtest", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Exp", target_mask: TGT_BOTH, uses_xmm: true, returns_xmm0: false }
+    ExportSpec { name: "_FExp", target_mask: TGT_BOTH, uses_xmm: true, returns_xmm0: false }
+    ExportSpec { name: "_LExp", target_mask: TGT_BOTH, uses_xmm: true, returns_xmm0: false }
+    ExportSpec { name: "_Cosh", target_mask: TGT_BOTH, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "_FCosh", target_mask: TGT_BOTH, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "_LCosh", target_mask: TGT_BOTH, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "_Sinh", target_mask: TGT_BOTH, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "_FSinh", target_mask: TGT_BOTH, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "_LSinh", target_mask: TGT_BOTH, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "_Stod", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: true }
+    ExportSpec { name: "_Stodx", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: true }
+    ExportSpec { name: "_Stof", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: true }
+    ExportSpec { name: "_Stofx", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: true }
+    ExportSpec { name: "_Stold", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: true }
+    ExportSpec { name: "_Stoldx", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: true }
+    ExportSpec { name: "_Stolx", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Stoul", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Stoulx", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Stoll", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Stollx", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Stoull", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Stoullx", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    // 101..104: shared _XLgamma (3)
+    ExportSpec { name: "?_XLgamma@std@@YAMM@Z", target_mask: TGT_BOTH, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "?_XLgamma@std@@YANN@Z", target_mask: TGT_BOTH, uses_xmm: true, returns_xmm0: true }
+    ExportSpec { name: "?_XLgamma@std@@YAOO@Z", target_mask: TGT_BOTH, uses_xmm: true, returns_xmm0: true }
+    // 104..123: shared msvcp_win locale/char/NLS (19)
+    ExportSpec { name: "_Getctype", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Getcvt", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Getcoll", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Getdateorder", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Getwctype", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Getwctypes", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Tolower", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Toupper", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Towlower", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Towupper", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Wcrtomb", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Wcscoll", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Wcsxfrm", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_To_byte", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_To_wide", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "__crtCompareStringA", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "__crtCompareStringW", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "__crtLCMapStringA", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "__crtLCMapStringW", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    // 123..126: shared standalone msvcp140 C helpers (3)
+    ExportSpec { name: "_Mbrtowc", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Strcoll", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "_Strxfrm", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    // 126..152: shared standalone msvcp140 concurrency/runtime/manip (26)
+    ExportSpec { name: "??0task_continuation_context@Concurrency@@AEAA@XZ", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "?GetCurrentThreadId@platform@details@Concurrency@@YAJXZ", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "?GetNextAsyncId@platform@details@Concurrency@@YAIXZ", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "?ReportUnhandledError@_ExceptionHolder@details@Concurrency@@AEAAXXZ", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "?_Assign@_ContextCallback@details@Concurrency@@AEAAXPEAX@Z", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "?_Capture@_ContextCallback@details@Concurrency@@AEAAXXZ", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "?_Reset@_ContextCallback@details@Concurrency@@AEAAXXZ", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "?_IsCurrentOriginSTA@_ContextCallback@details@Concurrency@@CA_NXZ", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "?_IsNonBlockingThread@_Task_impl_base@details@Concurrency@@SA_NXZ", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "?_LogCancelTask@_TaskEventLogger@details@Concurrency@@QEAAXXZ", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "?_LogScheduleTask@_TaskEventLogger@details@Concurrency@@QEAAX_N@Z", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "?_LogTaskCompleted@_TaskEventLogger@details@Concurrency@@QEAAXXZ", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "?_LogTaskExecutionCompleted@_TaskEventLogger@details@Concurrency@@QEAAXXZ", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "?_LogWorkItemCompleted@_TaskEventLogger@details@Concurrency@@QEAAXXZ", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "?_LogWorkItemStarted@_TaskEventLogger@details@Concurrency@@QEAAXXZ", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "?_ReportUnobservedException@details@Concurrency@@YAXXZ", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "?_Execute_once@std@@YAHAEAUonce_flag@1@P6AHPEAX1PEAPEAX@Z1@Z", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "?_Random_device@std@@YAIXZ", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "?_Schedule_chore@details@Concurrency@@YAHPEAU_Threadpool_chore@12@@Z", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "?_Reschedule_chore@details@Concurrency@@YAHPEBU_Threadpool_chore@12@@Z", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "?_Release_chore@details@Concurrency@@YAXPEAU_Threadpool_chore@12@@Z", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "?uncaught_exception@std@@YA_NXZ", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "?uncaught_exceptions@std@@YAHXZ", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: r#"?setprecision@std@@YA?AU?$_Smanip@_J@1@_J@Z"#, target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: r#"?setw@std@@YA?AU?$_Smanip@_J@1@_J@Z"#, target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "?CaptureCallstack@platform@details@Concurrency@@YA_KPEAPEAX_K1@Z", target_mask: TGT_BOTH, uses_xmm: false, returns_xmm0: false }
+    // 152..156: msvcp140.dll-only (4)
+    ExportSpec { name: "?_Atexit@@YAXP6AXXZ@Z", target_mask: TGT_140, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "__crtIsPackagedApp", target_mask: TGT_140, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "__crtCompareStringEx", target_mask: TGT_140, uses_xmm: false, returns_xmm0: false }
+    ExportSpec { name: "__crtLCMapStringEx", target_mask: TGT_140, uses_xmm: false, returns_xmm0: false }
+    // 156: msvcp_win.dll-only (1, inbox _Atexit stack 0)
+    ExportSpec { name: "?_Atexit@@YAXP6AXXZ@Z", target_mask: TGT_WIN, uses_xmm: false, returns_xmm0: false }
+]
+
+/// 20 `msvcp140.dll` desktop CRT shims forwarded directly to `kernel32.dll`.
+pub const KERNEL32_FORWARDS_140: [(str, str); 20] = [
+    ("__crtCreateSymbolicLinkW", "CreateSymbolicLinkW")
+    ("__crtGetFileInformationByHandleEx", "GetFileInformationByHandleEx")
+    ("__crtSetFileInformationByHandle", "SetFileInformationByHandle")
+    ("__crtFlushProcessWriteBuffers", "FlushProcessWriteBuffers")
+    ("__crtFreeLibraryWhenCallbackReturns", "FreeLibraryWhenCallbackReturns")
+    ("__crtGetLocaleInfoEx", "GetLocaleInfoEx")
+    ("__crtCreateThreadpoolTimer", "CreateThreadpoolTimer")
+    ("__crtCloseThreadpoolTimer", "CloseThreadpoolTimer")
+    ("__crtSetThreadpoolTimer", "SetThreadpoolTimer")
+    ("__crtWaitForThreadpoolTimerCallbacks", "WaitForThreadpoolTimerCallbacks")
+    ("__crtCreateThreadpoolWait", "CreateThreadpoolWait")
+    ("__crtCloseThreadpoolWait", "CloseThreadpoolWait")
+    ("__crtSetThreadpoolWait", "SetThreadpoolWait")
+    ("__crtCreateEventExW", "CreateEventExW")
+    ("__crtCreateSemaphoreExW", "CreateSemaphoreExW")
+    ("__crtGetCurrentProcessorNumber", "GetCurrentProcessorNumber")
+    ("__crtGetTickCount64", "GetTickCount64")
+    ("__crtGetSystemTimePreciseAsFileTime", "GetSystemTimePreciseAsFileTime")
+    ("__crtInitOnceExecuteOnce", "InitOnceExecuteOnce")
+    ("__crtInitializeCriticalSectionEx", "InitializeCriticalSectionEx")
+]
+
+/// 3 shared legacy recursive-mutex exports forwarded to `kernel32.dll` (`msvcp140` & `msvcp_win`).
+pub const KERNEL32_FORWARDS_SHARED: [(str, str); 3] = [
+    ("_Mtxdst", "DeleteCriticalSection")
+    ("_Mtxlock", "EnterCriticalSection")
+    ("_Mtxunlock", "LeaveCriticalSection")
+]
+
+/// 12 `msvcp_win.dll` threading/time exports forwarded to `msvcp140.dll` (already in `win32_msvcp`).
+pub const MSVCP140_FORWARDS_WIN: [str; 12] = [
+    "_Cnd_destroy"
+    "_Cnd_init"
+    "_Mtx_destroy"
+    "_Mtx_getconcrtcs"
+    "_Mtx_init"
+    "_Thrd_create"
+    "_Thrd_current"
+    "_Thrd_equal"
+    "_Thrd_start"
+    "_Xtime_diff_to_millis"
+    "_Xtime_diff_to_millis2"
+    "xtime_get"
+]
+
+// ---------------------------------------------------------------------------
+// Lookup & token decoding
+// ---------------------------------------------------------------------------
+
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    if id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_SPECS[id.to_u64()].name.clone())
+}
+
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..EXPORT_COUNT {
+        if EXPORT_SPECS[i].name == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+pub fn export_id_by_dll_and_name(dll: str, name: str) -> Option<u32> {
+    let want: u8 = if dll == MSVCP140_DLL {
+        TGT_140
+    } else if dll == MSVCP_WIN_DLL {
+        TGT_WIN
+    } else if dll == MSVCP140_2_DLL {
+        TGT_140_2
+    } else if dll == MSVCP140_ATOMIC_WAIT_DLL {
+        TGT_AW
+    } else {
+        return .None
+    }
+    for i in 0u64..EXPORT_COUNT {
+        let s = EXPORT_SPECS[i]
+        if (s.target_mask & want) != 0u8 && s.name == name {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+pub fn export_token(id: u32) -> u64 {
+    DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE
+}
+
+pub fn export_id_from_va(va: u64) -> Option<u32> {
+    export_id_from_va_at(va, DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+pub fn export_id_from_va_at(va: u64, base: u64, stride: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let id = delta / stride
+    if id >= EXPORT_COUNT { return .None }
+    .Some(id.to_u32())
+}
+
+pub fn export_returns_xmm0(id: u32) -> bool {
+    id.to_u64() < EXPORT_COUNT && EXPORT_SPECS[id.to_u64()].returns_xmm0
+}
+
+pub fn export_uses_xmm(id: u32) -> bool {
+    id.to_u64() < EXPORT_COUNT && EXPORT_SPECS[id.to_u64()].uses_xmm
+}
+
+pub fn is_dispatch_va(va: u64) -> bool {
+    (va >= DISPATCH_BASE && va < EXPORT_DISPATCH_END && ((va - DISPATCH_BASE) % DISPATCH_STRIDE) == 0u64)
+        || thunk_id_from_va(va).is_some()
+        || (va >= VERSIONED_BASE && va < VERSIONED_LIMIT && ((va - VERSIONED_BASE) % DISPATCH_STRIDE) == 0u64)
+}
+
+pub fn is_state_dispatch_va(state: MsvcpLegacyState, va: u64) -> bool {
+    if state.destroyed { return false }
+    if export_id_from_va_at(va, state.dispatch_base, state.dispatch_stride).is_some() { return true }
+    if thunk_id_from_va(va).is_some() { return true }
+    if versioned_spec_from_va(state, va).is_some() { return true }
+    if meta_thunk_index_from_va(state, va) is .Some(idx) {
+        return idx.to_u64() < state.meta.meta_thunk_specs.len()
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Registration
+// ---------------------------------------------------------------------------
+
+/// Register all `FnPtr` exports at `(base, stride)` plus all 38 `Forward` entries
+/// (20 `msvcp140 -> kernel32`, 3×2 shared `-> kernel32`, 12 `msvcp_win -> msvcp140`).
+/// Returns total `DllRegistry` registrations written (`259` `FnPtr` + `38` `Forward` = `297`).
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> u64 fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+    let count: u64 = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let s = EXPORT_SPECS[i]
+        let va = base + i * stride
+        if (s.target_mask & TGT_140_2) != 0u8 {
+            reg.register_export(MSVCP140_2_DLL, .Name(s.name.clone()), .FnPtr(va))
+            count += 1u64
+        }
+        if (s.target_mask & TGT_AW) != 0u8 {
+            reg.register_export(MSVCP140_ATOMIC_WAIT_DLL, .Name(s.name.clone()), .FnPtr(va))
+            count += 1u64
+        }
+        if (s.target_mask & TGT_140) != 0u8 {
+            reg.register_export(MSVCP140_DLL, .Name(s.name.clone()), .FnPtr(va))
+            count += 1u64
+        }
+        if (s.target_mask & TGT_WIN) != 0u8 {
+            reg.register_export(MSVCP_WIN_DLL, .Name(s.name.clone()), .FnPtr(va))
+            count += 1u64
+        }
+    }
+    for i in 0u64..20u64 {
+        let (src, dst) = KERNEL32_FORWARDS_140[i]
+        reg.register_forward(MSVCP140_DLL, .Name(src.clone()), KERNEL32_DLL, .Name(dst.clone()))
+        count += 1u64
+    }
+    for i in 0u64..3u64 {
+        let (src, dst) = KERNEL32_FORWARDS_SHARED[i]
+        reg.register_forward(MSVCP140_DLL, .Name(src.clone()), KERNEL32_DLL, .Name(dst.clone()))
+        reg.register_forward(MSVCP_WIN_DLL, .Name(src.clone()), KERNEL32_DLL, .Name(dst.clone()))
+        count += 2u64
+    }
+    for i in 0u64..12u64 {
+        let nm = MSVCP140_FORWARDS_WIN[i]
+        reg.register_forward(MSVCP_WIN_DLL, .Name(nm.clone()), MSVCP140_DLL, .Name(nm.clone()))
+        count += 1u64
+    }
+    count
+}
+
+/// Register all 30 `DataPtr` exports (`15` on `msvcp140.dll`, `15` on `msvcp_win.dll`).
+pub fn register_data_exports(
+    mut reg: win32_abi_core.DllRegistry,
+    state: MsvcpLegacyState,
+) -> u64 {
+    if state.destroyed || !state.meta.ready { return 0u64 }
+    let n = state.meta.data_exports.len()
+    for i in 0u64..n {
+        let d = state.meta.data_exports[i]
+        reg.register_export(d.dll, .Name(d.name.clone()), .DataPtr(d.va))
+    }
+    n
+}
+
+/// Register all `FnPtr`, `Forward`, and `DataPtr` exports using `state`'s dispatch band.
+pub fn register_exports(
+    mut reg: win32_abi_core.DllRegistry,
+    state: MsvcpLegacyState,
+) -> u64 {
+    let n_fn = (try register_exports_at(mut reg, state.dispatch_base, state.dispatch_stride)).ok() ?? 0u64
+    let n_data = register_data_exports(mut reg, state)
+    n_fn + n_data
+}
+
+/// Alias for `register_exports` (matches `win32_msvcp` naming).
+pub fn register_all(
+    mut reg: win32_abi_core.DllRegistry,
+    state: MsvcpLegacyState,
+) -> u64 {
+    register_exports(mut reg, state)
+}
+
+// ---------------------------------------------------------------------------
+// Sub-dispatchers (`<= 128` arms each)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_slot_0_75(
+    mut state: MsvcpLegacyState,
+    id: u32,
+    a: Win64Args,
+    x: Win64XmmArgs,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost, MsvcpFsHost } {
+    match id {
+        0u32 => DispatchResult.from_f64(smf_assoc_laguerre(a.u32(0u64), a.u32(1u64), x.f64(2u64)))
+        1u32 => DispatchResult.from_f32(smf_assoc_laguerre(a.u32(0u64), a.u32(1u64), x.f32(2u64).to_f64()).to_f32())
+        2u32 => DispatchResult.from_f64(smf_assoc_legendre(a.u32(0u64), a.u32(1u64), x.f64(2u64)))
+        3u32 => DispatchResult.from_f32(smf_assoc_legendre(a.u32(0u64), a.u32(1u64), x.f32(2u64).to_f64()).to_f32())
+        4u32 => DispatchResult.from_f64(smf_beta(x.f64(0u64), x.f64(1u64)))
+        5u32 => DispatchResult.from_f32(smf_beta(x.f32(0u64).to_f64(), x.f32(1u64).to_f64()).to_f32())
+        6u32 => DispatchResult.from_f64(smf_comp_ellint_1(x.f64(0u64)))
+        7u32 => DispatchResult.from_f32(smf_comp_ellint_1(x.f32(0u64).to_f64()).to_f32())
+        8u32 => DispatchResult.from_f64(smf_comp_ellint_2(x.f64(0u64)))
+        9u32 => DispatchResult.from_f32(smf_comp_ellint_2(x.f32(0u64).to_f64()).to_f32())
+        10u32 => DispatchResult.from_f64(smf_comp_ellint_3(x.f64(0u64), x.f64(1u64)))
+        11u32 => DispatchResult.from_f32(smf_comp_ellint_3(x.f32(0u64).to_f64(), x.f32(1u64).to_f64()).to_f32())
+        12u32 => DispatchResult.from_f64(smf_cyl_bessel_i(x.f64(0u64), x.f64(1u64)))
+        13u32 => DispatchResult.from_f32(smf_cyl_bessel_i(x.f32(0u64).to_f64(), x.f32(1u64).to_f64()).to_f32())
+        14u32 => DispatchResult.from_f64(smf_cyl_bessel_j(x.f64(0u64), x.f64(1u64)))
+        15u32 => DispatchResult.from_f32(smf_cyl_bessel_j(x.f32(0u64).to_f64(), x.f32(1u64).to_f64()).to_f32())
+        16u32 => DispatchResult.from_f64(smf_cyl_bessel_k(x.f64(0u64), x.f64(1u64)))
+        17u32 => DispatchResult.from_f32(smf_cyl_bessel_k(x.f32(0u64).to_f64(), x.f32(1u64).to_f64()).to_f32())
+        18u32 => DispatchResult.from_f64(smf_cyl_neumann(x.f64(0u64), x.f64(1u64)))
+        19u32 => DispatchResult.from_f32(smf_cyl_neumann(x.f32(0u64).to_f64(), x.f32(1u64).to_f64()).to_f32())
+        20u32 => DispatchResult.from_f64(smf_ellint_1(x.f64(0u64), x.f64(1u64)))
+        21u32 => DispatchResult.from_f32(smf_ellint_1(x.f32(0u64).to_f64(), x.f32(1u64).to_f64()).to_f32())
+        22u32 => DispatchResult.from_f64(smf_ellint_2(x.f64(0u64), x.f64(1u64)))
+        23u32 => DispatchResult.from_f32(smf_ellint_2(x.f32(0u64).to_f64(), x.f32(1u64).to_f64()).to_f32())
+        24u32 => DispatchResult.from_f64(smf_ellint_3(x.f64(0u64), x.f64(1u64), x.f64(2u64)))
+        25u32 => DispatchResult.from_f32(smf_ellint_3(x.f32(0u64).to_f64(), x.f32(1u64).to_f64(), x.f32(2u64).to_f64()).to_f32())
+        26u32 => DispatchResult.from_f64(smf_expint(x.f64(0u64)))
+        27u32 => DispatchResult.from_f32(smf_expint(x.f32(0u64).to_f64()).to_f32())
+        28u32 => DispatchResult.from_f64(smf_hermite(a.u32(0u64), x.f64(1u64)))
+        29u32 => DispatchResult.from_f32(smf_hermite(a.u32(0u64), x.f32(1u64).to_f64()).to_f32())
+        30u32 => DispatchResult.from_f64(smf_laguerre(a.u32(0u64), x.f64(1u64)))
+        31u32 => DispatchResult.from_f32(smf_laguerre(a.u32(0u64), x.f32(1u64).to_f64()).to_f32())
+        32u32 => DispatchResult.from_f64(smf_legendre(a.u32(0u64), x.f64(1u64)))
+        33u32 => DispatchResult.from_f32(smf_legendre(a.u32(0u64), x.f32(1u64).to_f64()).to_f32())
+        34u32 => DispatchResult.from_f64(smf_riemann_zeta(x.f64(0u64)))
+        35u32 => DispatchResult.from_f32(smf_riemann_zeta(x.f32(0u64).to_f64()).to_f32())
+        36u32 => DispatchResult.from_f64(smf_sph_bessel(a.u32(0u64), x.f64(1u64)))
+        37u32 => DispatchResult.from_f32(smf_sph_bessel(a.u32(0u64), x.f32(1u64).to_f64()).to_f32())
+        38u32 => DispatchResult.from_f64(smf_sph_legendre(a.u32(0u64), a.u32(1u64), x.f64(2u64)))
+        39u32 => DispatchResult.from_f32(smf_sph_legendre(a.u32(0u64), a.u32(1u64), x.f32(2u64).to_f64()).to_f32())
+        40u32 => DispatchResult.from_f64(smf_sph_neumann(a.u32(0u64), x.f64(1u64)))
+        41u32 => DispatchResult.from_f32(smf_sph_neumann(a.u32(0u64), x.f32(1u64).to_f64()).to_f32())
+        42u32 => DispatchResult.from_u64(tzdb_get_time_zones(mut state))
+        43u32 => { tzdb_delete_time_zones(mut state, a.rcx); DispatchResult.from_u64(0u64) }
+        44u32 => DispatchResult.from_u64(tzdb_get_current_zone(mut state))
+        45u32 => { tzdb_delete_current_zone(mut state, a.rcx); DispatchResult.from_u64(0u64) }
+        46u32 => DispatchResult.from_u64(tzdb_get_leap_seconds(mut state, a.rcx, a.rdx))
+        47u32 => { tzdb_delete_leap_seconds(mut state, a.rcx); DispatchResult.from_u64(0u64) }
+        48u32 => DispatchResult.from_u64(tzdb_get_sys_info(mut state, a.rcx, a.rdx, a.r8.cast_signed()))
+        49u32 => { tzdb_delete_sys_info(mut state, a.rcx); DispatchResult.from_u64(0u64) }
+        50u32 | 51u32 => DispatchResult.from_i32(fs_stat(a.rcx, a.rdx, FS_MODERN))
+        52u32 => DispatchResult.from_i32(fs_current_get(a.rcx))
+        53u32 => DispatchResult.from_u64(fs_current_set(a.rcx, true).to_u64())
+        54u32 => DispatchResult.from_u64(fs_temp_get(a.rcx))
+        55u32 => DispatchResult.from_u64(fs_file_size(a.rcx, FS_MODERN))
+        56u32 => DispatchResult.from_i32(fs_make_dir(a.rcx, true))
+        57u32 => DispatchResult.from_u64(fs_remove_dir(a.rcx, true).to_u64())
+        58u32 => DispatchResult.from_i32(fs_unlink(a.rcx, true))
+        59u32 => DispatchResult.from_i32(fs_rename(a.rcx, a.rdx, true))
+        60u32 => DispatchResult.from_u64(fs_copy_file(a.rcx, a.rdx).to_u64())
+        61u32 => DispatchResult.from_i32(fs_resize(a.rcx, a.rdx))
+        62u32 => DispatchResult.from_i64(fs_last_write_time(a.rcx, FS_MODERN))
+        63u32 => DispatchResult.from_i32(fs_set_last_write_time(a.rcx, a.rdx.cast_signed()))
+        64u32 => DispatchResult.from_i32(fs_equivalent(a.rcx, a.rdx, FS_MODERN))
+        65u32 => DispatchResult.from_i32(fs_link(a.rcx, a.rdx, true))
+        66u32 => DispatchResult.from_i32(fs_symlink(a.rcx, a.rdx, true))
+        67u32 => DispatchResult.from_u64(fs_open_dir(a.rcx, a.rdx, a.r8, a.r9, FS_MODERN))
+        68u32 => DispatchResult.from_u64(fs_read_dir(a.rcx, a.rdx, a.r8, FS_MODERN))
+        69u32 => { fs_close_dir(a.rcx); DispatchResult.from_u64(0u64) }
+        70u32 => DispatchResult.from_i32(fs_chmod(a.rcx, a.u32(1u64)))
+        71u32 => DispatchResult.from_u64(fs_hard_links(a.rcx))
+        72u32 => DispatchResult.from_u64(fs_space(a.rcx, a.rdx))
+        73u32 => DispatchResult.from_u64(fs_symlink_get(a.rcx, a.rdx))
+        74u32 => { dt_init_recursive(a.rcx); DispatchResult.from_u64(0u64) }
+        75u32 => { dt_set_sync_api_mode(a.i32(0u64)); DispatchResult.from_u64(0u64) }
+        _ => DispatchResult.from_u64(0u64)
+    }
+}
+
+priv fn dispatch_slot_76_156(
+    mut state: MsvcpLegacyState,
+    id: u32,
+    a: Win64Args,
+    x: Win64XmmArgs,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    match id {
+        76u32 | 78u32 => DispatchResult.from_i16(mpw_dtest(a.rcx))
+        77u32 => DispatchResult.from_i16(mpw_fdtest(a.rcx))
+        79u32 | 81u32 => DispatchResult.from_i16(mpw_exp(a.rcx, x.f64(1u64), a.i16(2u64)))
+        80u32 => DispatchResult.from_i16(fexp_impl(a.rcx, x.f32(1u64), a.i16(2u64)))
+        82u32 | 84u32 => DispatchResult.from_f64(mpw_cosh(x.f64(0u64), x.f64(1u64)))
+        83u32 => DispatchResult.from_f32(mpw_fcosh(x.f32(0u64), x.f32(1u64)))
+        85u32 | 87u32 => DispatchResult.from_f64(mpw_sinh(x.f64(0u64), x.f64(1u64)))
+        86u32 => DispatchResult.from_f32(mpw_fsinh(x.f32(0u64), x.f32(1u64)))
+        88u32 | 92u32 => DispatchResult.from_f64(mpw_stod(a.rcx, a.rdx, a.i32(2u64)))
+        89u32 | 93u32 => DispatchResult.from_f64(mpw_stodx(a.rcx, a.rdx, a.i32(2u64), a.r9))
+        90u32 => DispatchResult.from_f32(mpw_stof(a.rcx, a.rdx, a.i32(2u64)))
+        91u32 => DispatchResult.from_f32(mpw_stofx(a.rcx, a.rdx, a.i32(2u64), a.r9))
+        94u32 => DispatchResult.from_i32(mpw_stolx(a.rcx, a.rdx, a.i32(2u64), a.r9))
+        95u32 => DispatchResult.from_u64(mpw_stoul(a.rcx, a.rdx, a.i32(2u64)).to_u64())
+        96u32 => DispatchResult.from_u64(mpw_stoulx(a.rcx, a.rdx, a.i32(2u64), a.r9).to_u64())
+        97u32 => DispatchResult.from_i64(mpw_stoll(a.rcx, a.rdx, a.i32(2u64)))
+        98u32 => DispatchResult.from_i64(mpw_stollx(a.rcx, a.rdx, a.i32(2u64), a.r9))
+        99u32 => DispatchResult.from_u64(mpw_stoull(a.rcx, a.rdx, a.i32(2u64)))
+        100u32 => DispatchResult.from_u64(mpw_stoullx(a.rcx, a.rdx, a.i32(2u64), a.r9))
+        101u32 => DispatchResult.from_f32(xlgamma_f(x.f32(0u64)))
+        102u32 | 103u32 => DispatchResult.from_f64(xlgamma(x.f64(0u64)))
+        104u32 => DispatchResult.from_u64(mpw_getctype(mut state, a.rcx))
+        105u32 => DispatchResult.from_u64(mpw_getcvt(a.rcx))
+        106u32 => DispatchResult.from_u64(mpw_getcoll(a.rcx))
+        107u32 => DispatchResult.from_i32(mpw_getdateorder(mut state))
+        108u32 => DispatchResult.from_i16(mpw_getwctype(a.u16(0u64), a.rdx))
+        109u32 => DispatchResult.from_u64(mpw_getwctypes(a.rcx, a.rdx, a.r8, a.r9))
+        110u32 => DispatchResult.from_i32(mpw_tolower(a.i32(0u64), a.rdx))
+        111u32 => DispatchResult.from_i32(mpw_toupper(a.i32(0u64), a.rdx))
+        112u32 => DispatchResult.from_u64(mpw_towlower(a.u16(0u64), a.rdx).to_u64())
+        113u32 => DispatchResult.from_u64(mpw_towupper(a.u16(0u64), a.rdx).to_u64())
+        114u32 => DispatchResult.from_i32(mpw_wcrtomb(a.rcx, a.u16(1u64), a.r8, a.r9))
+        115u32 => DispatchResult.from_i32(mpw_wcscoll(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)))
+        116u32 => DispatchResult.from_u64(mpw_wcsxfrm(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)))
+        117u32 => DispatchResult.from_i32(mpw_to_byte(a.rcx, a.rdx))
+        118u32 => DispatchResult.from_i32(mpw_to_wide(a.rcx, a.rdx))
+        119u32 => DispatchResult.from_i32(mpw_crt_compare_string_a(a.u32(0u64), a.u32(1u64), a.r8, a.i32(3u64), a.arg(4u64), a.i32(5u64)))
+        120u32 => DispatchResult.from_i32(mpw_crt_compare_string_w(a.u32(0u64), a.u32(1u64), a.r8, a.i32(3u64), a.arg(4u64), a.i32(5u64)))
+        121u32 => DispatchResult.from_i32(mpw_crt_lcmap_string_a(mut state, a.u32(0u64), a.u32(1u64), a.r8, a.i32(3u64), a.arg(4u64), a.i32(5u64), a.u32(6u64), a.i32(7u64)))
+        122u32 => DispatchResult.from_i32(mpw_crt_lcmap_string_w(a.u32(0u64), a.u32(1u64), a.r8, a.i32(3u64), a.arg(4u64), a.i32(5u64), a.u32(6u64), a.i32(7u64)))
+        123u32 => DispatchResult.from_i32(mpw_mbrtowc(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)))
+        124u32 => DispatchResult.from_i32(mpw_strcoll(mut state, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)))
+        125u32 => DispatchResult.from_u64(mpw_strxfrm(mut state, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)))
+        126u32 => DispatchResult.from_u64(task_continuation_context_ctor(a.rcx))
+        127u32 => DispatchResult.from_u64(concurrency_get_current_thread_id().to_u64())
+        128u32 => DispatchResult.from_u64(next_async_id(mut state).to_u64())
+        129u32 => { report_unhandled_error(a.rcx); DispatchResult.from_u64(0u64) }
+        130u32 => { desktop_assign_context(a.rcx, a.rdx); DispatchResult.from_u64(0u64) }
+        131u32 | 132u32 => { desktop_context(a.rcx); DispatchResult.from_u64(0u64) }
+        133u32 | 134u32 => DispatchResult.from_u64(is_current_origin_sta().to_u64())
+        135u32 | 137u32 | 138u32 | 139u32 | 140u32 => { desktop_task_event(a.rcx); DispatchResult.from_u64(0u64) }
+        136u32 => { desktop_task_schedule(a.rcx, a.u8(1u64)); DispatchResult.from_u64(0u64) }
+        141u32 => { report_unobserved_exception(mut state); DispatchResult.from_throw() }
+        142u32 => DispatchResult.from_i32(execute_once(mut state, a.rcx, a.rdx, a.r8))
+        143u32 => DispatchResult.from_u64(std_random_device().to_u64())
+        144u32 => DispatchResult.from_i32(schedule_chore(a.rcx))
+        145u32 => DispatchResult.from_i32(reschedule_chore(a.rcx))
+        146u32 => { release_chore(a.rcx); DispatchResult.from_u64(0u64) }
+        147u32 => DispatchResult.from_u64(std_uncaught_exception().to_u64())
+        148u32 => DispatchResult.from_i32(std_uncaught_exceptions())
+        149u32 => DispatchResult.from_u64(smanip_setprecision(a.rcx, a.rdx.cast_signed()))
+        150u32 => DispatchResult.from_u64(smanip_setw(a.rcx, a.rdx.cast_signed()))
+        151u32 => DispatchResult.from_u64(capture_callstack(a.rcx, a.rdx, a.r8))
+        152u32 => if leg_atexit(mut state, 140u32, a.rcx) { DispatchResult.from_u64(0u64) } else { DispatchResult.from_throw() }
+        153u32 => DispatchResult.from_i32(dt_is_packaged_app())
+        154u32 => DispatchResult.from_i32(mpw_crt_compare_string_ex(a.rcx, a.u32(1u64), a.r8, a.i32(3u64), a.arg(4u64), a.i32(5u64)))
+        155u32 => DispatchResult.from_i32(mpw_crt_lcmap_string_ex(a.rcx, a.u32(1u64), a.r8, a.i32(3u64), a.arg(4u64), a.i32(5u64)))
+        156u32 => if leg_atexit(mut state, 0u32, a.rcx) { DispatchResult.from_u64(0u64) } else { DispatchResult.from_throw() }
+        _ => DispatchResult.from_u64(0u64)
+    }
+}
+
+/// Dispatch an internal thunk VA (`THUNK_BASE + id * 16`, `0..THUNK_COUNT`).
+pub fn dispatch_thunk(
+    mut state: MsvcpLegacyState,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if state.destroyed || id.to_u64() >= THUNK_COUNT { return .None }
+    let res = match id {
+        THUNK_SMANIP_SETW => {
+            smanip_setw_fn(a.rcx, a.rdx.cast_signed())
+            DispatchResult.from_u64(0u64)
+        }
+        THUNK_SMANIP_SETPRECISION => {
+            smanip_setprecision_fn(a.rcx, a.rdx.cast_signed())
+            DispatchResult.from_u64(0u64)
+        }
+        THUNK_PURECALL => {
+            stage_exception(
+                mut state,
+                0xC000_0025u32,
+                EXCEPTION_NONCONTINUABLE,
+                0u32,
+                0u64,
+                0u64,
+                0u64,
+                0u64,
+                false,
+                "purecall",
+                "pure virtual function call",
+            )
+            DispatchResult.from_throw()
+        }
+        THUNK_TYPE_INFO_DTOR => DispatchResult.from_u64(type_info_deleting_dtor(mut state, a.rcx, a.u32(1u64)))
+        THUNK_ATEXIT_DRAIN_80 => { leg_atexit_drain(mut state, 80u32); DispatchResult.from_u64(0u64) }
+        THUNK_ATEXIT_DRAIN_90 => { leg_atexit_drain(mut state, 90u32); DispatchResult.from_u64(0u64) }
+        THUNK_ATEXIT_DRAIN_100 => { leg_atexit_drain(mut state, 100u32); DispatchResult.from_u64(0u64) }
+        THUNK_ATEXIT_DRAIN_110 => { leg_atexit_drain(mut state, 110u32); DispatchResult.from_u64(0u64) }
+        THUNK_ATEXIT_DRAIN_120 => { leg_atexit_drain(mut state, 120u32); DispatchResult.from_u64(0u64) }
+        THUNK_ATEXIT_DRAIN_140 => { leg_atexit_drain(mut state, 140u32); DispatchResult.from_u64(0u64) }
+        THUNK_ATEXIT_DRAIN_WIN => { leg_atexit_drain(mut state, 0u32); DispatchResult.from_u64(0u64) }
+        THUNK_TSS_CLEANUP_110 => { tss_cleanup(mut state, 110u16); DispatchResult.from_u64(0u64) }
+        THUNK_TSS_CLEANUP_120 => { tss_cleanup(mut state, 120u16); DispatchResult.from_u64(0u64) }
+        THUNK_TSS_RUN_110 => DispatchResult.from_u64(tss_run(mut state, 110u16, a.rcx).to_u64())
+        THUNK_TSS_RUN_120 => DispatchResult.from_u64(tss_run(mut state, 120u16, a.rcx).to_u64())
+        THUNK_RELEASE_CODE_PAGES => { leg_release_code_pages(mut state); DispatchResult.from_u64(0u64) }
+        THUNK_CHORE_WORK_CB => { chore_work_callback(a.rcx, a.rdx, a.r8); DispatchResult.from_u64(0u64) }
+        THUNK_CAT_DELETE => DispatchResult.from_u64(a.rcx)
+        THUNK_CAT_NAME100 => DispatchResult.from_u64(ex_category_name100(a.rcx))
+        THUNK_CAT_NAME_GENERIC => DispatchResult.from_u64(state.meta.str_generic)
+        THUNK_CAT_MSG_100 => DispatchResult.from_u64(ex_category_message(mut state, 100u32, a.rdx, a.i32(2u64)))
+        THUNK_CAT_MSG_110 => DispatchResult.from_u64(ex_category_message(mut state, 110u32, a.rdx, a.i32(2u64)))
+        THUNK_CAT_MSG_120 => DispatchResult.from_u64(ex_category_message(mut state, 120u32, a.rdx, a.i32(2u64)))
+        THUNK_CAT_COND_GENERIC => {
+            if a.rdx != 0u64 {
+                let _ = guest_wr_i32(a.rdx, a.i32(2u64))
+                let _ = guest_wr_u32(wrap_add_u64(a.rdx, 4u64), 0u32)
+                let _ = guest_wr_u64(wrap_add_u64(a.rdx, 8u64), a.rcx)
+            }
+            DispatchResult.from_u64(a.rdx)
+        }
+        THUNK_CAT_COND_SYS100 => DispatchResult.from_u64(ex_system_condition100(state, a.rcx, a.rdx, a.i32(2u64)))
+        THUNK_CAT_EQUIV_CODE => DispatchResult.from_u64(ex_equivalent_code(a.rcx, a.rdx, a.i32(2u64)).to_u64())
+        THUNK_CAT_EQUIV_COND => DispatchResult.from_u64(ex_equivalent_condition(mut state, a.rcx, a.i32(1u64), a.r8).to_u64())
+        _ => return .None
+    }
+    .Some(res)
+}
+
+pub fn dispatch_by_id_xmm_with_hooks(
+    mut state: MsvcpLegacyState,
+    id: u32,
+    a: Win64Args,
+    x: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost, MsvcpFsHost } {
+    if state.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
+    if id < 76u32 {
+        .Some(dispatch_slot_0_75(mut state, id, a, x))
+    } else {
+        .Some(dispatch_slot_76_156(mut state, id, a, x))
+    }
+}
+
+/// Dispatch any synthetic VA belonging to `state` (direct slot, internal thunk,
+/// versioned op slot, or metadata-slab exception RTTI/ThrowInfo thunk) with
+/// caller-supplied `MsvcpLegacyHost` and `MsvcpFsHost` layers.
+pub fn dispatch_va_xmm_with_hooks(
+    mut state: MsvcpLegacyState,
+    va: u64,
+    a: Win64Args,
+    x: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost, MsvcpFsHost } {
+    if state.destroyed { return .None }
+    if export_id_from_va_at(va, state.dispatch_base, state.dispatch_stride) is .Some(id) {
+        return dispatch_by_id_xmm_with_hooks(mut state, id, a, x)
+    }
+    if thunk_id_from_va(va) is .Some(tid) {
+        return dispatch_thunk(mut state, tid, a)
+    }
+    if versioned_spec_from_va(state, va) is .Some(spec) {
+        return .Some(dispatch_legacy_op_with_hooks(mut state, spec, a, x))
+    }
+    if meta_thunk_index_from_va(state, va) is .Some(idx) {
+        return dispatch_exception_meta_thunk(mut state, idx, a)
+    }
+    .None
+}
+
+pub fn dispatch_va_xmm(
+    mut state: MsvcpLegacyState,
+    va: u64,
+    a: Win64Args,
+    x: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { MsvcpLegacyHost.Unavailable, MsvcpFsHost.Unavailable } {
+        dispatch_va_xmm_with_hooks(mut state, va, a, x)
+    }
+}
+
+pub fn dispatch_token_xmm(
+    mut state: MsvcpLegacyState,
+    token: u64,
+    a: Win64Args,
+    x: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va_xmm(mut state, token, a, x)
+}
+
+pub fn dispatch_va(
+    mut state: MsvcpLegacyState,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va_xmm(mut state, va, a, Win64XmmArgs.default())
+}
+
+pub fn dispatch_token(
+    mut state: MsvcpLegacyState,
+    token: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, token, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}
+
+pub fn dispatch_by_name(
+    mut state: MsvcpLegacyState,
+    name: str,
+    a: Win64Args,
+    x: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    provide { MsvcpLegacyHost.Unavailable, MsvcpFsHost.Unavailable } {
+        dispatch_by_id_xmm_with_hooks(mut state, id, a, x)
+    }
+}

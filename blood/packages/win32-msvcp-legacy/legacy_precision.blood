@@ -1,0 +1,561 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Interfaces: Wine 12.0-rc2 dlls/msvcp{110,120}/*.spec, Microsoft STL
+// stl/src/xmath.hpp. Arithmetic reference: stl/src/xxxprec.hpp and
+// xxxdtent.hpp, Copyright Microsoft Corporation, Apache-2.0 WITH LLVM-exception.
+// Upstream: crates/win32-rt/src/misc/msvcp140/legacy/precision.rs.
+/// Variable-precision floating point (`_Xp_*` and VC11/12 `_Dtento` / `_FDtento`)
+/// in a descending zero-terminated series of half-mantissa binary words (`BITS = 26`
+/// for binary64, `BITS = 12` for binary32). All guest reads/writes are unaligned-safe.
+namespace win32_msvcp_legacy
+
+priv fn xp_exponent(x: f64) -> i32 {
+    let bits = std.f64.abs(x).to_bits()
+    let biased = ((bits >> 52u64) & 0x7FFu64).to_i32()
+    if biased != 0i32 {
+        biased - 1022i32
+    } else {
+        64i32 - leading_zeros_u64(bits).cast_signed() - 1074i32
+    }
+}
+
+priv fn xp_leading(x: f64, bits: i32) -> f64 {
+    let width = if is_subnormal_f64(x) {
+        xp_exponent(x) + 1074i32
+    } else {
+        53i32
+    }
+    let diff = width - bits
+    let clear: u64 = if diff <= 0i32 { 0u64 } else if diff >= 64i32 { 63u64 } else { diff.to_u64() }
+    std.f64.from_bits(x.to_bits() & (std.u64.MAX << clear))
+}
+
+priv fn xp_bits(is_f32: bool) -> i32 {
+    if is_f32 { 12i32 } else { 26i32 }
+}
+
+priv fn xp_elem_size(is_f32: bool) -> u64 {
+    if is_f32 { 4u64 } else { 8u64 }
+}
+
+priv fn xp_round(is_f32: bool, n: f64) -> f64 {
+    if is_f32 { n.to_f32().to_f64() } else { n }
+}
+
+priv fn xp_round_sticky_f64(v: f64) -> f64 {
+    std.f64.from_bits(v.to_bits() | 1u64)
+}
+
+priv fn xp_round_sticky_f32(v: f32) -> f32 {
+    std.f32.from_bits(v.to_bits() | 1u32)
+}
+
+priv fn xp_scale_word(is_f32: bool, v: f64, power: i32) -> f64 {
+    if is_f32 {
+        ldexp_f32(v.to_f32(), power).to_f64()
+    } else {
+        ldexp_f64(v, power)
+    }
+}
+
+priv fn xp_invalid() needs { MsvcpLegacyHost } {
+    MsvcpLegacyHost.raise_fp_except(FE_INVALID)
+}
+
+@derive(Copy, Eq, Show)
+priv struct XpSeries {
+    data: u64
+    n: u64
+    is_f32: bool
+}
+
+priv fn xp_new(data: u64, n: i32, is_f32: bool) -> XpSeries {
+    let count: u64 = if data == 0u64 || n <= 0i32 { 0u64 } else { n.to_u64() }
+    XpSeries { data, n: count, is_f32 }
+}
+
+priv fn xp_at(s: XpSeries, i: u64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    let va = wrap_add_u64(s.data, i * xp_elem_size(s.is_f32))
+    if s.is_f32 {
+        (guest_rd_f32(va) ?? 0.0f32).to_f64()
+    } else {
+        guest_rd_f64(va) ?? 0.0
+    }
+}
+
+priv fn xp_store(s: XpSeries, i: u64, x: f64) needs { port_guest_mem.GuestMemSys } {
+    let va = wrap_add_u64(s.data, i * xp_elem_size(s.is_f32))
+    if s.is_f32 {
+        let _ = guest_wr_f32(va, x.to_f32())
+    } else {
+        let _ = guest_wr_f64(va, x)
+    }
+}
+
+priv fn xp_terminate(s: XpSeries, i: u64) needs { port_guest_mem.GuestMemSys } {
+    if i < s.n {
+        xp_store(s, i, 0.0)
+    }
+}
+
+priv fn xp_set(s: XpSeries, x: f64) needs { port_guest_mem.GuestMemSys } {
+    if s.n == 0u64 { return }
+    if s.n == 1u64 || x == 0.0 || !std.f64.is_finite(x) {
+        xp_store(s, 0u64, x)
+        if !std.f64.is_finite(x) {
+            xp_terminate(s, 1u64)
+        }
+        return
+    }
+    let bits = xp_bits(s.is_f32)
+    let first = xp_leading(x, bits)
+    let tail = x - first
+    xp_store(s, 0u64, first)
+    if s.n > 2u64 && !s.is_f32 && tail != 0.0 {
+        let second = xp_leading(tail, bits)
+        xp_store(s, 1u64, second)
+        xp_store(s, 2u64, tail - second)
+        if tail != second {
+            xp_terminate(s, 3u64)
+        }
+    } else {
+        xp_store(s, 1u64, tail)
+        xp_terminate(s, 2u64)
+    }
+}
+
+priv fn xp_total_f64(s: XpSeries, legacy: bool) -> f64 needs { port_guest_mem.GuestMemSys } {
+    if s.n == 0u64 { return 0.0 }
+    let a = guest_rd_f64(s.data) ?? 0.0
+    if s.n == 1u64 || a == 0.0 { return a }
+    let b = xp_at(s, 1u64)
+    if b == 0.0 { return a }
+    let top = a + b
+    if s.n == 2u64 || xp_at(s, 2u64) == 0.0 { return top }
+    let low = guest_rd_f64(wrap_add_u64(s.data, 16u64)) ?? 0.0
+    if s.n >= 4u64 && xp_at(s, 3u64) != 0.0 {
+        low = xp_round_sticky_f64(low)
+        if legacy {
+            let _ = guest_wr_f64(wrap_add_u64(s.data, 16u64), low)
+        }
+    }
+    if (top - a) == b { top + low } else { a + (b + low) }
+}
+
+priv fn xp_total_f32(s: XpSeries, legacy: bool) -> f32 needs { port_guest_mem.GuestMemSys } {
+    if s.n == 0u64 { return 0.0f32 }
+    let first = guest_rd_f32(s.data) ?? 0.0f32
+    let a = first.to_f64()
+    if s.n == 1u64 || a == 0.0 { return first }
+    let b = xp_at(s, 1u64)
+    if b == 0.0 { return first }
+    let top = (a + b).to_f32()
+    if s.n == 2u64 || xp_at(s, 2u64) == 0.0 { return top }
+    let low = guest_rd_f32(wrap_add_u64(s.data, 8u64)) ?? 0.0f32
+    if s.n >= 4u64 && xp_at(s, 3u64) != 0.0 {
+        low = xp_round_sticky_f32(low)
+        if legacy {
+            let _ = guest_wr_f32(wrap_add_u64(s.data, 8u64), low)
+        }
+    }
+    if (top.to_f64() - a).to_f32().to_f64() == b {
+        (top.to_f64() + low.to_f64()).to_f32()
+    } else {
+        (a + (b + low.to_f64()).to_f32().to_f64()).to_f32()
+    }
+}
+
+priv fn xp_erase(s: XpSeries, index: u64) needs { port_guest_mem.GuestMemSys } {
+    let dst = index
+    while dst + 1u64 < s.n {
+        let next = xp_at(s, dst + 1u64)
+        xp_store(s, dst, next)
+        if next == 0.0 { return }
+        dst += 1u64
+    }
+    xp_store(s, dst, 0.0)
+}
+
+priv fn xp_insert(s: XpSeries, index: u64, x: f64) needs { port_guest_mem.GuestMemSys } {
+    let displaced = x
+    for i in index..s.n {
+        let prev = xp_at(s, i)
+        xp_store(s, i, displaced)
+        if prev == 0.0 {
+            xp_terminate(s, i + 1u64)
+            break
+        }
+        displaced = prev
+    }
+}
+
+priv fn xp_add(s: XpSeries, x_in: f64) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let x = x_in
+    if s.n == 0u64 || x == 0.0 { return }
+    let head = xp_at(s, 0u64)
+    if !std.f64.is_finite(x) {
+        if std.f64.is_nan(x) || std.f64.is_finite(head) {
+            xp_store(s, 0u64, x)
+            xp_terminate(s, 1u64)
+        } else if head == -x {
+            xp_invalid()
+            xp_store(s, 0u64, std.f64.NAN)
+            xp_terminate(s, 1u64)
+        }
+        return
+    }
+    let bits = xp_bits(s.is_f32)
+    let i: u64 = 0u64
+    while i < s.n {
+        let v = xp_at(s, i)
+        if !std.f64.is_finite(v) { break }
+        if v == 0.0 {
+            if x != 0.0 {
+                xp_store(s, i, x)
+                xp_terminate(s, i + 1u64)
+            }
+            break
+        }
+        let sum: f64 = if x == 0.0 {
+            v
+        } else {
+            let dist = xp_exponent(v) - xp_exponent(x)
+            if dist >= bits {
+                i += 1u64
+                continue
+            }
+            if dist <= -bits {
+                xp_insert(s, i, x)
+                x
+            } else {
+                xp_round(s.is_f32, v + x)
+            }
+        }
+        if sum == 0.0 {
+            xp_erase(s, i)
+            x = 0.0
+            continue
+        }
+        if !std.f64.is_finite(sum) {
+            xp_store(s, i, sum)
+            xp_terminate(s, i + 1u64)
+            break
+        }
+        if i > 0u64 {
+            let carry_bits = xp_exponent(sum) - xp_exponent(xp_at(s, i - 1u64)) + bits
+            if carry_bits > 0i32 {
+                x = xp_leading(sum, carry_bits)
+                if x == sum {
+                    xp_erase(s, i)
+                } else {
+                    xp_store(s, i, sum - x)
+                }
+                i -= 1u64
+                continue
+            }
+        }
+        if i + 1u64 == s.n {
+            xp_store(s, i, sum)
+            break
+        }
+        let part = xp_leading(sum, bits)
+        xp_store(s, i, part)
+        x = sum - part
+        i += 1u64
+    }
+}
+
+priv fn xp_add_series(s: XpSeries, other_va: u64, count: i32, subtract: bool) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if other_va == 0u64 || s.n == 0u64 || count <= 0i32 { return }
+    let src = xp_new(other_va, count, s.is_f32)
+    for i in 0u64..src.n {
+        let v = xp_at(src, i)
+        if v == 0.0 { break }
+        xp_add(s, if subtract { -v } else { v })
+    }
+}
+
+priv fn xp_scale(s: XpSeries, power: i32) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..s.n {
+        let v = xp_scale_word(s.is_f32, xp_at(s, i), power)
+        xp_store(s, i, v)
+        if v == 0.0 { break }
+    }
+}
+
+priv fn xp_multiply(s: XpSeries, factor: f64) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if s.n == 0u64 { return }
+    let first = xp_round(s.is_f32, xp_at(s, 0u64) * factor)
+    if !std.f64.is_finite(first) || first == 0.0 {
+        if std.f64.is_nan(first) {
+            xp_invalid()
+        }
+        xp_set(s, first)
+        return
+    }
+    let terms: Vec<f64> = Vec.new()
+    for i in 0u64..s.n {
+        let v = xp_at(s, i)
+        if v == 0.0 { break }
+        let term = xp_round(s.is_f32, v * factor)
+        if term == 0.0 { break }
+        terms.push(term)
+    }
+    let bits = xp_bits(s.is_f32)
+    xp_store(s, 0u64, 0.0)
+    for i in 0u64..terms.len() {
+        let prod = terms[i]
+        let part = xp_leading(prod, bits)
+        xp_add(s, part)
+        xp_add(s, prod - part)
+    }
+}
+
+priv fn xp_copy_from(s: XpSeries, other_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if s.n > 0u64 && other_va != 0u64 {
+        let _ = guest_move(s.data, other_va, s.n * xp_elem_size(s.is_f32))
+    }
+}
+
+priv fn xp_product(s: XpSeries, other_va: u64, count: i32, scratch_va: u64) -> bool needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if s.n == 0u64 || count <= 0i32 { return true }
+    if other_va == 0u64 { return false }
+    let es = xp_elem_size(s.is_f32)
+    let other = xp_new(other_va, count, s.is_f32)
+    let first = xp_at(other, 0u64)
+    if first == 0.0 || count == 1i32 || xp_at(other, 1u64) == 0.0 {
+        xp_multiply(s, first)
+        return true
+    }
+    if scratch_va == 0u64 { return false }
+    let orig = XpSeries { data: scratch_va, n: s.n, is_f32: s.is_f32 }
+    let tmp = XpSeries { data: wrap_add_u64(scratch_va, s.n * es), n: s.n, is_f32: s.is_f32 }
+    xp_copy_from(orig, s.data)
+    let q_va = if other_va == s.data && count.to_u64() <= s.n { orig.data } else { other_va }
+    let q = xp_new(q_va, count, s.is_f32)
+    xp_multiply(s, first)
+    let ni = s.n.to_i32()
+    for i in 1u64..q.n {
+        let term = xp_at(q, i)
+        if term == 0.0 { break }
+        xp_copy_from(tmp, orig.data)
+        xp_multiply(tmp, term)
+        xp_add_series(s, tmp.data, ni, false)
+    }
+    true
+}
+
+priv fn xp_refine(s: XpSeries, scratch_va: u64, root: bool) -> bool needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if s.n == 0u64 { return true }
+    let x = xp_at(s, 0u64)
+    if std.f64.is_nan(x) { return true }
+    if root && x < 0.0 {
+        xp_invalid()
+        xp_set(s, std.f64.NAN)
+        return true
+    }
+    if x == 0.0 || std.f64.is_infinite(x) {
+        if !root {
+            xp_set(s, if x == 0.0 { std.f64.INFINITY } else { 0.0 })
+        }
+        return true
+    }
+    if scratch_va == 0u64 { return false }
+    let es = xp_elem_size(s.is_f32)
+    let ni = s.n.to_i32()
+    let a = XpSeries { data: scratch_va, n: s.n, is_f32: s.is_f32 }
+    let b = XpSeries { data: wrap_add_u64(scratch_va, s.n * es), n: s.n, is_f32: s.is_f32 }
+    let work = wrap_add_u64(scratch_va, 2u64 * s.n * es)
+    let base = if s.n > 1u64 { xp_round(s.is_f32, x + xp_at(s, 1u64)) } else { x }
+    if root {
+        let guess = xp_round(s.is_f32, 1.0 / xp_round(s.is_f32, std.f64.sqrt(base)))
+        xp_set(b, guess)
+        let done: u64 = 2u64
+        while done < s.n {
+            xp_copy_from(a, b.data)
+            xp_multiply(a, -0.5)
+            let _ = xp_product(a, s.data, ni, work)
+            let _ = xp_product(a, b.data, ni, work)
+            xp_add(a, 1.5)
+            let _ = xp_product(b, a.data, ni, work)
+            done = done * 2u64
+        }
+        let _ = xp_product(s, b.data, ni, work)
+    } else {
+        xp_copy_from(b, s.data)
+        xp_multiply(b, -1.0)
+        xp_set(s, xp_round(s.is_f32, 1.0 / base))
+        let done: u64 = 1u64
+        while done < s.n {
+            xp_copy_from(a, s.data)
+            let _ = xp_product(a, b.data, ni, work)
+            xp_add(a, 1.0)
+            let _ = xp_product(a, s.data, ni, work)
+            xp_add_series(s, a.data, ni, false)
+            done = done * 2u64
+        }
+    }
+    true
+}
+
+priv fn xp_decimal(
+    mut state: MsvcpLegacyState,
+    p_va: u64,
+    power: i32,
+    error_va: u64,
+    is_f32: bool,
+) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let acc = xp_new(p_va, 3i32, is_f32)
+    if acc.n == 0u64 || power == 0i32 || xp_at(acc, 0u64) == 0.0 {
+        return
+    }
+    // 3 words for factor + 6 words for scratch = 9 words (<= 72 bytes).
+    let buf = local_alloc(mut state, 72u64, true)
+    if buf == 0u64 { return }
+    let es = xp_elem_size(is_f32)
+    let factor = XpSeries { data: buf, n: 3u64, is_f32 }
+    let scratch = wrap_add_u64(buf, 3u64 * es)
+    let bits = xp_bits(is_f32)
+    if power > 0i32 {
+        xp_set(factor, 10.0)
+    } else {
+        let rem: u64 = 1u64
+        for i in 0u64..3u64 {
+            rem = rem << bits.cast_unsigned().to_u64()
+            let comp = (rem / 10u64).to_f64()
+            xp_store(factor, i, ldexp_f64(comp, -((i + 1u64).to_i32()) * bits))
+            rem = rem % 10u64
+        }
+    }
+    let n = uabs_i32(power)
+    while n != 0u32 {
+        if (n & 1u32) != 0u32 {
+            let _ = xp_product(acc, factor.data, 3i32, scratch)
+        }
+        n = n >> 1u32
+        if n != 0u32 {
+            let _ = xp_product(factor, factor.data, 3i32, scratch)
+        }
+    }
+    local_free(mut state, buf)
+    let res = if is_f32 { xp_total_f32(acc, false).to_f64() } else { xp_total_f64(acc, false) }
+    if res == 0.0 || std.f64.is_infinite(res) {
+        set_range_err(error_va)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 28 public VC11/12 `_Xp_*` & `_Dtento` entry points (`f64` and `f32`)
+// ---------------------------------------------------------------------------
+
+pub fn xp_setw_f64(p: u64, n: i32, x: f64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    xp_set(xp_new(p, n, false), x)
+    p
+}
+pub fn xp_setn_f64(p: u64, n: i32, x: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    xp_set(xp_new(p, n, false), x.to_f64())
+    p
+}
+pub fn xp_addh_f64(p: u64, n: i32, x: f64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    xp_add(xp_new(p, n, false), x)
+    p
+}
+pub fn xp_mulh_f64(p: u64, n: i32, x: f64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    xp_multiply(xp_new(p, n, false), x)
+    p
+}
+pub fn xp_movx_f64(p: u64, n: i32, q: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if n > 0i32 && q == 0u64 { return 0u64 }
+    xp_copy_from(xp_new(p, n, false), q)
+    p
+}
+pub fn xp_addx_f64(p: u64, n: i32, q: u64, m: i32) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if m > 0i32 && n > 0i32 && q == 0u64 { return 0u64 }
+    xp_add_series(xp_new(p, n, false), q, m, false)
+    p
+}
+pub fn xp_subx_f64(p: u64, n: i32, q: u64, m: i32) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if m > 0i32 && n > 0i32 && q == 0u64 { return 0u64 }
+    xp_add_series(xp_new(p, n, false), q, m, true)
+    p
+}
+pub fn xp_ldexpx_f64(p: u64, n: i32, power: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    xp_scale(xp_new(p, n, false), power)
+    p
+}
+pub fn xp_mulx_f64(p: u64, n: i32, q: u64, m: i32, tmp: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if xp_product(xp_new(p, n, false), q, m, tmp) { p } else { 0u64 }
+}
+pub fn xp_invx_f64(p: u64, n: i32, tmp: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if xp_refine(xp_new(p, n, false), tmp, false) { p } else { 0u64 }
+}
+pub fn xp_sqrtx_f64(p: u64, n: i32, tmp: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if xp_refine(xp_new(p, n, false), tmp, true) { p } else { 0u64 }
+}
+pub fn xp_getw110_f64(p: u64, n: i32) -> f64 needs { port_guest_mem.GuestMemSys } {
+    xp_total_f64(xp_new(p, n, false), true)
+}
+pub fn xp_getw120_f64(p: u64, n: i32) -> f64 needs { port_guest_mem.GuestMemSys } {
+    xp_total_f64(xp_new(p, n, false), false)
+}
+pub fn xp_dtento_f64(mut state: MsvcpLegacyState, p: u64, power: i32, error_va: u64) -> f64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    xp_decimal(mut state, p, power, error_va, false)
+    xp_total_f64(xp_new(p, 3i32, false), false)
+}
+
+pub fn xp_setw_f32(p: u64, n: i32, x: f32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    xp_set(xp_new(p, n, true), x.to_f64())
+    p
+}
+pub fn xp_setn_f32(p: u64, n: i32, x: i32) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let dst = xp_new(p, n, true)
+    xp_set(dst, (x / 10000i32).to_f64())
+    xp_multiply(dst, 10000.0)
+    xp_add(dst, (x % 10000i32).to_f64())
+    p
+}
+pub fn xp_addh_f32(p: u64, n: i32, x: f32) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    xp_add(xp_new(p, n, true), x.to_f64())
+    p
+}
+pub fn xp_mulh_f32(p: u64, n: i32, x: f32) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    xp_multiply(xp_new(p, n, true), x.to_f64())
+    p
+}
+pub fn xp_movx_f32(p: u64, n: i32, q: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if n > 0i32 && q == 0u64 { return 0u64 }
+    xp_copy_from(xp_new(p, n, true), q)
+    p
+}
+pub fn xp_addx_f32(p: u64, n: i32, q: u64, m: i32) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if m > 0i32 && n > 0i32 && q == 0u64 { return 0u64 }
+    xp_add_series(xp_new(p, n, true), q, m, false)
+    p
+}
+pub fn xp_subx_f32(p: u64, n: i32, q: u64, m: i32) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if m > 0i32 && n > 0i32 && q == 0u64 { return 0u64 }
+    xp_add_series(xp_new(p, n, true), q, m, true)
+    p
+}
+pub fn xp_ldexpx_f32(p: u64, n: i32, power: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    xp_scale(xp_new(p, n, true), power)
+    p
+}
+pub fn xp_mulx_f32(p: u64, n: i32, q: u64, m: i32, tmp: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if xp_product(xp_new(p, n, true), q, m, tmp) { p } else { 0u64 }
+}
+pub fn xp_invx_f32(p: u64, n: i32, tmp: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if xp_refine(xp_new(p, n, true), tmp, false) { p } else { 0u64 }
+}
+pub fn xp_sqrtx_f32(p: u64, n: i32, tmp: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if xp_refine(xp_new(p, n, true), tmp, true) { p } else { 0u64 }
+}
+pub fn xp_getw110_f32(p: u64, n: i32) -> f32 needs { port_guest_mem.GuestMemSys } {
+    xp_total_f32(xp_new(p, n, true), true)
+}
+pub fn xp_getw120_f32(p: u64, n: i32) -> f32 needs { port_guest_mem.GuestMemSys } {
+    xp_total_f32(xp_new(p, n, true), false)
+}
+pub fn xp_dtento_f32(mut state: MsvcpLegacyState, p: u64, power: i32, error_va: u64) -> f32 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    xp_decimal(mut state, p, power, error_va, true)
+    xp_total_f32(xp_new(p, 3i32, true), false)
+}

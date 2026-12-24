@@ -1,0 +1,1015 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Based on Wine 11.23 and 12.0-rc2 dlls/msvcp_win/msvcp_win.spec,
+// dlls/msvcp140_atomic_wait/, dlls/msvcp90/{locale.c,details.c,msvcp_main.c},
+// dlls/msvcrt/{locale.c,except_x86_64.c}, Copyright 2000 Jon Griffiths,
+// Copyright 2010 Piotr Caban for CodeWeavers, Copyright 2011 Alexandre Julliard,
+// Copyright 2016 Daniel Lehman (LGPL-2.1-or-later).
+// Upstream: crates/win32-rt/src/misc/{msvcp140/desktop.rs,msvcp140.rs,
+// msvcp_win.rs,msvcp140_atomic_wait.rs,msvcp140/codecvt/wide.rs,
+// msvcp140/locale/collate.rs}, msvcrt/{systime.rs,capture.rs}.
+/// Desktop VC14 SRW/mutex/CRT shims, standalone `msvcp140.dll` concurrency and
+/// stream-manipulator exports, `msvcp_win.dll` locale/character/NLS helpers,
+/// and `msvcp140_atomic_wait.dll` C++20 `<chrono>` TZDB exports.
+namespace win32_msvcp_legacy
+
+priv const STATUS_STACK_BUFFER_OVERRUN: u32 = 0xC000_0409u32
+priv const FAST_FAIL_INVALID_ARG: u64 = 5u64
+priv const TZDB_ERROR_SUCCESS: u32 = 0u32
+priv const TZDB_ERROR_WIN: u32 = 1u32
+priv const LCMAP_SORTKEY: u32 = 0x400u32
+priv const CSTR_EQUAL: i32 = 2i32
+priv const MB_LEN_MAX: u64 = 5u64
+
+// ---------------------------------------------------------------------------
+// 1. Desktop VC14 shims (`desktop.rs`)
+// ---------------------------------------------------------------------------
+
+/// `_Mtxinit(CRITICAL_SECTION* mtx)` — initializes an in-place 40-byte
+/// `RTL_CRITICAL_SECTION` with `SpinCount = 4000`.
+pub fn dt_init_recursive(mtx_va: u64) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if mtx_va == 0u64 { return }
+    if MsvcpLegacyHost.init_critical_section_ex(mtx_va, 4000u32, 0u32) {
+        return
+    }
+    let _ = guest_wr_u64(wrap_add_u64(mtx_va, win32_rt_base.CRITSEC_OFF_DEBUG_INFO), 0u64)
+    let _ = guest_wr_i32(wrap_add_u64(mtx_va, win32_rt_base.CRITSEC_OFF_LOCK_COUNT), -1i32)
+    let _ = guest_wr_i32(wrap_add_u64(mtx_va, win32_rt_base.CRITSEC_OFF_RECURSION_COUNT), 0i32)
+    let _ = guest_wr_u64(wrap_add_u64(mtx_va, win32_rt_base.CRITSEC_OFF_OWNING_THREAD), 0u64)
+    let _ = guest_wr_u64(wrap_add_u64(mtx_va, win32_rt_base.CRITSEC_OFF_LOCK_SEMAPHORE), 0u64)
+    let _ = guest_wr_u64(wrap_add_u64(mtx_va, win32_rt_base.CRITSEC_OFF_SPIN_COUNT), 4000u64)
+}
+
+/// `__set_stl_sync_api_mode(int)` — documented desktop no-op in SRW-only STL.
+pub fn dt_set_sync_api_mode(_mode: i32) {}
+
+/// `__crtIsPackagedApp() -> int` — desktop build always returns `0`.
+pub fn dt_is_packaged_app() -> i32 { 0i32 }
+
+/// `_Thrd_exit(int code)` (desktop).
+pub fn dt_thread_exit(mut state: MsvcpLegacyState, code: i32) {
+    stage_exception(
+        mut state,
+        0xE000_0001u32,
+        EXCEPTION_NONCONTINUABLE,
+        1u32,
+        code.cast_unsigned().to_u64(),
+        0u64,
+        0u64,
+        0u64,
+        false,
+        "thread_exit",
+        "_Thrd_exit",
+    )
+}
+
+/// `_Thrd_abort(const char*)` (desktop).
+pub fn dt_thread_abort(mut state: MsvcpLegacyState, _msg_va: u64) {
+    stage_exception(
+        mut state,
+        0x4000_0015u32,
+        EXCEPTION_NONCONTINUABLE,
+        0u32,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        false,
+        "abort",
+        "_Thrd_abort",
+    )
+}
+
+priv fn dt_mtx_try_srw(mtx_va: u64, tid: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let tid_va = wrap_add_u64(mtx_va, 72u64)
+    let cnt_va = wrap_add_u64(mtx_va, 76u64)
+    let owner = guest_rd_u32(tid_va) ?? std.u32.MAX
+    if owner == tid {
+        let ty = guest_rd_u32(mtx_va) ?? 0u32
+        if ty != 1u32 && (ty & 0x100u32) == 0u32 {
+            return THRD_BUSY
+        }
+        let c = guest_rd_i32(cnt_va) ?? 0i32
+        let _ = guest_wr_i32(cnt_va, wrap_add_i32(c, 1i32))
+        return THRD_SUCCESS
+    }
+    let srw_va = wrap_add_u64(mtx_va, 16u64)
+    match (try port_guest_mem.atomic_cas_u64(srw_va, 0u64, 1u64, .Acquire, .Relaxed)) {
+        .Ok(res) => {
+            if !res.exchanged { return THRD_BUSY }
+        }
+        .Err(_) => return THRD_ERROR
+    }
+    let _ = guest_wr_u32(tid_va, tid)
+    let c = guest_rd_i32(cnt_va) ?? 0i32
+    let _ = guest_wr_i32(cnt_va, wrap_add_i32(c, 1i32))
+    THRD_SUCCESS
+}
+
+/// Desktop VC14 `_Mtx_timedlock(_Mtx_t mtx, const xtime* target) -> int`.
+pub fn dt_timed_lock(mtx_va: u64, target_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if mtx_va == 0u64 { return THRD_ERROR }
+    let tid = current_tid()
+    let ty = guest_rd_u32(mtx_va) ?? 0u32
+    let res: i32 = if target_va == 0u64 || (ty & (std.u32.MAX ^ 0x100u32)) == 1u32 {
+        let r = dt_mtx_try_srw(mtx_va, tid)
+        while r == THRD_BUSY && (guest_rd_u32(wrap_add_u64(mtx_va, 72u64)) ?? std.u32.MAX) != tid {
+            MsvcpLegacyHost.yield_thread()
+            r = dt_mtx_try_srw(mtx_va, tid)
+        }
+        r
+    } else {
+        let t_sec = guest_rd_i64(target_va) ?? 0i64
+        let t_nsec = guest_rd_i32(wrap_add_u64(target_va, 8u64)) ?? 0i32
+        if t_sec < 0i64 || (t_sec == 0i64 && t_nsec <= 0i32) {
+            dt_mtx_try_srw(mtx_va, tid)
+        } else {
+            let out = THRD_TIMEDOUT
+            while true {
+                let ticks = MsvcpLegacyHost.xtime_get_ticks()
+                let now_s = std.i64.div_floor(ticks, TICKS_PER_SEC)
+                let now_n = (std.i64.rem_floor(ticks, TICKS_PER_SEC) * 100i64).to_i32()
+                if now_s > t_sec || (now_s == t_sec && now_n >= t_nsec) {
+                    out = THRD_TIMEDOUT
+                    break
+                }
+                let r = dt_mtx_try_srw(mtx_va, tid)
+                if r != THRD_BUSY || (guest_rd_u32(wrap_add_u64(mtx_va, 72u64)) ?? std.u32.MAX) == tid {
+                    out = r
+                    break
+                }
+                MsvcpLegacyHost.yield_thread()
+            }
+            out
+        }
+    }
+    if res == THRD_BUSY { THRD_TIMEDOUT } else { res }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Standalone `msvcp140.dll` concurrency, runtime & manipulator exports
+// ---------------------------------------------------------------------------
+
+pub fn std_random_device() -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(port_guest_mem.random_u64())
+}
+
+/// `std::_Execute_once(once_flag&, P6AHPEAX1PEAPEAX@Z, void*) -> int`.
+/// Uses `INIT_ONCE` bit 1 (`0x2`) for completion and bit 0 (`0x1`) for pending.
+pub fn execute_once(mut state: MsvcpLegacyState, flag_va: u64, cb_va: u64, pv: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if flag_va == 0u64 || cb_va == 0u64 || state.destroyed {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_PARAMETER)
+        return 0i32
+    }
+    while true {
+        let cur = guest_rd_u64(flag_va) ?? 0u64
+        if (cur & 2u64) != 0u64 { return 1i32 }
+        if (cur & 1u64) != 0u64 || state.once_active.contains(flag_va) {
+            MsvcpLegacyHost.yield_thread()
+            continue
+        }
+        let _ = guest_wr_u64(flag_va, 1u64)
+        let _ = state.once_active.insert(flag_va)
+        let ctx_slot = local_alloc(mut state, 8u64, true)
+        let call_res = try MsvcpLegacyHost.call_guest(cb_va, flag_va, pv, ctx_slot, 0u64)
+        local_free(mut state, ctx_slot)
+        let _ = state.once_active.remove(flag_va)
+        match call_res {
+            .Ok(ret) => {
+                if low_u32(ret) != 0u32 {
+                    let _ = guest_wr_u64(flag_va, 2u64)
+                    return 1i32
+                }
+                let _ = guest_wr_u64(flag_va, 0u64)
+                return 0i32
+            }
+            .Err(_) => {
+                let _ = guest_wr_u64(flag_va, 0u64)
+                win32_rt_base.tls_set_last_error(ERROR_CALL_NOT_IMPLEMENTED)
+                return 0i32
+            }
+        }
+    }
+    0i32
+}
+
+pub fn task_continuation_context_ctor(this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va != 0u64 {
+        let _ = guest_wr_u64(this_va, 0u64)
+        let _ = guest_wr_u8(wrap_add_u64(this_va, 8u64), 0u8)
+    }
+    this_va
+}
+
+pub fn concurrency_get_current_thread_id() -> u32 needs { port_guest_mem.GuestMemSys } {
+    current_tid()
+}
+
+pub fn next_async_id(mut state: MsvcpLegacyState) -> u32 {
+    if state.destroyed { return 0u32 }
+    let cur = state.next_async_id
+    state.next_async_id = wrap_add_u32(cur, 1u32)
+    cur
+}
+
+pub fn report_unhandled_error(_this_va: u64) {}
+
+pub fn report_unobserved_exception(mut state: MsvcpLegacyState) {
+    stage_exception(
+        mut state,
+        STATUS_STACK_BUFFER_OVERRUN,
+        EXCEPTION_NONCONTINUABLE,
+        1u32,
+        FAST_FAIL_INVALID_ARG,
+        0u64,
+        0u64,
+        0u64,
+        false,
+        "STATUS_STACK_BUFFER_OVERRUN",
+        "unobserved exception (FAST_FAIL_INVALID_ARG)",
+    )
+}
+
+pub fn desktop_context(_this_va: u64) {}
+pub fn desktop_assign_context(_this_va: u64, _ctx_va: u64) {}
+pub fn desktop_task_event(_this_va: u64) {}
+pub fn desktop_task_schedule(_this_va: u64, _cont: u8) {}
+pub fn is_current_origin_sta() -> u8 { 0u8 }
+
+pub fn chore_work_callback(_instance: u64, chore_va: u64, _work: u64) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if chore_va == 0u64 { return }
+    let cb = guest_rd_u64(wrap_add_u64(chore_va, 8u64)) ?? 0u64
+    if cb != 0u64 {
+        let arg = guest_rd_u64(wrap_add_u64(chore_va, 16u64)) ?? 0u64
+        let _ = (try MsvcpLegacyHost.call_guest(cb, arg, 0u64, 0u64, 0u64)).is_ok()
+    }
+}
+
+pub fn reschedule_chore(chore_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if chore_va == 0u64 { return -1i32 }
+    let work = guest_rd_u64(chore_va) ?? 0u64
+    if work == 0u64 { return -1i32 }
+    if MsvcpLegacyHost.submit_tp_work(work) { 0i32 } else { -1i32 }
+}
+
+pub fn schedule_chore(chore_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if chore_va == 0u64 { return -1i32 }
+    let work = MsvcpLegacyHost.create_tp_work(thunk_va(THUNK_CHORE_WORK_CB), chore_va)
+    let _ = guest_wr_u64(chore_va, work)
+    reschedule_chore(chore_va)
+}
+
+pub fn release_chore(chore_va: u64) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if chore_va == 0u64 { return }
+    let work = guest_rd_u64(chore_va) ?? 0u64
+    if work != 0u64 {
+        let _ = guest_wr_u64(chore_va, 0u64)
+        MsvcpLegacyHost.close_tp_work(work)
+    }
+}
+
+pub fn std_uncaught_exception() -> u8 needs { MsvcpLegacyHost } {
+    if MsvcpLegacyHost.uncaught_exceptions() != 0u32 { 1u8 } else { 0u8 }
+}
+
+pub fn std_uncaught_exceptions() -> i32 needs { MsvcpLegacyHost } {
+    MsvcpLegacyHost.uncaught_exceptions().cast_signed()
+}
+
+pub fn smanip_setw_fn(ios_va: u64, width: i64) needs { port_guest_mem.GuestMemSys } {
+    if ios_va != 0u64 {
+        let _ = guest_wr_i64(wrap_add_u64(ios_va, 0x28u64), width)
+    }
+}
+
+pub fn smanip_setw(out_va: u64, val: i64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_va != 0u64 {
+        let _ = guest_wr_u64(out_va, thunk_va(THUNK_SMANIP_SETW))
+        let _ = guest_wr_i64(wrap_add_u64(out_va, 8u64), val)
+    }
+    out_va
+}
+
+pub fn smanip_setprecision_fn(ios_va: u64, prec: i64) needs { port_guest_mem.GuestMemSys } {
+    if ios_va != 0u64 {
+        let _ = guest_wr_i64(wrap_add_u64(ios_va, 0x20u64), prec)
+    }
+}
+
+pub fn smanip_setprecision(out_va: u64, val: i64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_va != 0u64 {
+        let _ = guest_wr_u64(out_va, thunk_va(THUNK_SMANIP_SETPRECISION))
+        let _ = guest_wr_i64(wrap_add_u64(out_va, 8u64), val)
+    }
+    out_va
+}
+
+pub fn capture_callstack(out_va: u64, capture_count: u64, skip_count: u64) -> u64 needs { MsvcpLegacyHost } {
+    if out_va == 0u64 || capture_count == 0u64 { return 0u64 }
+    let cnt = if capture_count > std.u32.MAX.to_u64() { std.u32.MAX } else { capture_count.to_u32() }
+    let skip = if skip_count > std.u32.MAX.to_u64() { std.u32.MAX } else { skip_count.to_u32() }
+    MsvcpLegacyHost.capture_callstack(out_va, skip, cnt)
+}
+
+// ---------------------------------------------------------------------------
+// 3. `msvcp_win.dll` locale, character, codecvt & NLS helpers
+// ---------------------------------------------------------------------------
+
+priv fn dup_wstr(mut state: MsvcpLegacyState, src_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if src_va == 0u64 { return 0u64 }
+    let units = guest_read_wstr_units(src_va, 4096u64)
+    let buf = host_alloc(mut state, (units.len() + 1u64) * 2u64, false)
+    if buf == 0u64 { return 0u64 }
+    if !guest_write_wstr_z(buf, units.view_of()) {
+        host_free(mut state, buf)
+        return 0u64
+    }
+    buf
+}
+
+pub fn mpw_getctype(mut state: MsvcpLegacyState, out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if out_va == 0u64 || state.destroyed { return out_va }
+    let table = host_alloc(mut state, 512u64, false)
+    if table == 0u64 { return 0u64 }
+    let name = MsvcpLegacyHost.current_locale_name(1u32)
+    let locale_name = dup_wstr(mut state, name)
+    if name != 0u64 && locale_name == 0u64 {
+        host_free(mut state, table)
+        return 0u64
+    }
+    let _ = guest_copy(table, state.meta.va_pctype_c, 512u64)
+    let _ = guest_wr_u32(out_va, MsvcpLegacyHost.current_codepage())
+    let _ = guest_wr_u32(wrap_add_u64(out_va, 4u64), 0u32)
+    let _ = guest_wr_u64(wrap_add_u64(out_va, 8u64), table)
+    let _ = guest_wr_i32(wrap_add_u64(out_va, 16u64), 1i32)
+    let _ = guest_wr_u32(wrap_add_u64(out_va, 20u64), 0u32)
+    let _ = guest_wr_u64(wrap_add_u64(out_va, 24u64), locale_name)
+    out_va
+}
+
+pub fn mpw_getcvt(out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if out_va == 0u64 { return 0u64 }
+    let page = MsvcpLegacyHost.current_codepage()
+    let is_c: i32 = if page == 0u32 { 1i32 } else { 0i32 }
+    let mb_max: u32 = if page == 65001u32 { 4u32 } else { 1u32 }
+    let _ = guest_zero(out_va, 44u64)
+    let _ = guest_wr_u32(out_va, page)
+    let _ = guest_wr_u32(wrap_add_u64(out_va, 4u64), mb_max)
+    let _ = guest_wr_i32(wrap_add_u64(out_va, 8u64), is_c)
+    out_va
+}
+
+pub fn mpw_getcoll(out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if out_va == 0u64 { return 0u64 }
+    let _ = guest_wr_u32(out_va, MsvcpLegacyHost.current_collate_cp())
+    let _ = guest_wr_u32(wrap_add_u64(out_va, 4u64), 0u32)
+    let _ = guest_wr_u64(wrap_add_u64(out_va, 8u64), MsvcpLegacyHost.current_locale_name(1u32))
+    out_va
+}
+
+pub fn mpw_getdateorder(mut state: MsvcpLegacyState) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let buf = local_alloc(mut state, 4u64, true)
+    if buf == 0u64 { return 0i32 }
+    let cnt = MsvcpLegacyHost.get_locale_info_ex(MsvcpLegacyHost.current_locale_name(5u32), 0x22u32, buf, 2i32)
+    let ch = guest_rd_u16(buf) ?? 0u16
+    local_free(mut state, buf)
+    if cnt == 2i32 {
+        match ch {
+            0x30u16 => 2i32
+            0x31u16 => 1i32
+            0x32u16 => 3i32
+            _ => 0i32
+        }
+    } else {
+        0i32
+    }
+}
+
+pub fn mpw_getwctype(ch: u16, _cvt_va: u64) -> i16 {
+    u16_as_i16(c_locale_ctype1(ch))
+}
+
+pub fn mpw_getwctypes(first_va: u64, last_va: u64, dest_va: u64, _cvt_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if first_va == 0u64 || last_va == 0u64 || dest_va == 0u64 || ((last_va ^ first_va) & 1u64) != 0u64 {
+        return last_va
+    }
+    let cur = first_va
+    let out = dest_va
+    while cur < last_va {
+        let ch = guest_rd_u16(cur) ?? 0u16
+        let _ = guest_wr_i16(out, u16_as_i16(c_locale_ctype1(ch)))
+        cur = wrap_add_u64(cur, 2u64)
+        out = wrap_add_u64(out, 2u64)
+    }
+    last_va
+}
+
+priv fn narrow_case(ch: i32, cvt_va: u64, upper: bool) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let page = if cvt_va == 0u64 {
+        MsvcpLegacyHost.current_codepage()
+    } else {
+        guest_rd_u32(cvt_va) ?? 0u32
+    }
+    if page == 0u32 {
+        if ch < 0i32 || ch > 127i32 { return ch }
+        let b = low_u8(ch.cast_unsigned().to_u64())
+        let m = if upper { to_ascii_upper(b) } else { to_ascii_lower(b) }
+        return m.to_i32()
+    }
+    if page == 1252u32 && ch >= 0i32 && ch <= 255i32 {
+        let wc = cp1252_to_u16(low_u8(ch.cast_unsigned().to_u64()))
+        let mapped = if upper { win32_crt.crt_towupper(wc) } else { win32_crt.crt_towlower(wc) }
+        if mapped == wc { return ch }
+        if u16_to_cp1252(mapped) is .Some(b) { return b.to_i32() }
+        return ch
+    }
+    if page == 65001u32 && ch >= 0i32 && ch <= 127i32 {
+        let b = low_u8(ch.cast_unsigned().to_u64())
+        let m = if upper { to_ascii_upper(b) } else { to_ascii_lower(b) }
+        return m.to_i32()
+    }
+    ch
+}
+
+pub fn mpw_tolower(ch: i32, cvt_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    narrow_case(ch, cvt_va, false)
+}
+
+pub fn mpw_toupper(ch: i32, cvt_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    narrow_case(ch, cvt_va, true)
+}
+
+pub fn mpw_towlower(ch: u16, _cvt_va: u64) -> u16 { win32_crt.crt_towlower(ch) }
+pub fn mpw_towupper(ch: u16, _cvt_va: u64) -> u16 { win32_crt.crt_towupper(ch) }
+
+priv fn invalid_seq() -> i32 needs { MsvcpLegacyHost } {
+    MsvcpLegacyHost.set_errno(EILSEQ)
+    -1i32
+}
+
+priv fn read_cvt_header(cvt_va: u64) -> (u32, u32, i32) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if cvt_va == 0u64 {
+        let page = MsvcpLegacyHost.current_codepage()
+        return (page, if page == 65001u32 { 4u32 } else { 1u32 }, if page == 0u32 { 1i32 } else { 0i32 })
+    }
+    let page = guest_rd_u32(cvt_va) ?? 0u32
+    let mb_max = guest_rd_u32(wrap_add_u64(cvt_va, 4u64)) ?? 1u32
+    let is_c = guest_rd_i32(wrap_add_u64(cvt_va, 8u64)) ?? 1i32
+    (page, mb_max, is_c)
+}
+
+pub fn mpw_wcrtomb(dst_va: u64, wc: u16, _ps_va: u64, cvt_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if dst_va == 0u64 {
+        MsvcpLegacyHost.set_errno(EINVAL)
+        return -1i32
+    }
+    let (page, mb_max, is_c) = read_cvt_header(cvt_va)
+    if is_c != 0i32 {
+        if wc > 255u16 { return invalid_seq() }
+        let _ = guest_wr_u8(dst_va, low_u8(wc.to_u64()))
+        return 1i32
+    }
+    let room = if mb_max.to_u64() > MB_LEN_MAX { MB_LEN_MAX } else { mb_max.to_u64() }
+    if room == 0u64 { return invalid_seq() }
+    if page == 65001u32 {
+        if wc >= 0xD800u16 && wc <= 0xDFFFu16 { return invalid_seq() }
+        if wc <= 0x7Fu16 {
+            let _ = guest_wr_u8(dst_va, low_u8(wc.to_u64()))
+            return 1i32
+        }
+        if wc <= 0x7FFu16 {
+            if room < 2u64 { return invalid_seq() }
+            let _ = guest_wr_u8(dst_va, 0xC0u8 | low_u8((wc >> 6u16).to_u64()))
+            let _ = guest_wr_u8(wrap_add_u64(dst_va, 1u64), 0x80u8 | low_u8((wc & 0x3Fu16).to_u64()))
+            return 2i32
+        }
+        if room < 3u64 { return invalid_seq() }
+        let _ = guest_wr_u8(dst_va, 0xE0u8 | low_u8((wc >> 12u16).to_u64()))
+        let _ = guest_wr_u8(wrap_add_u64(dst_va, 1u64), 0x80u8 | low_u8(((wc >> 6u16) & 0x3Fu16).to_u64()))
+        let _ = guest_wr_u8(wrap_add_u64(dst_va, 2u64), 0x80u8 | low_u8((wc & 0x3Fu16).to_u64()))
+        return 3i32
+    }
+    if page == 1252u32 || page == 0u32 {
+        let .Some(b) = u16_to_cp1252(wc) else { return invalid_seq() }
+        let _ = guest_wr_u8(dst_va, b)
+        return 1i32
+    }
+    if wc <= 0x7Fu16 {
+        let _ = guest_wr_u8(dst_va, low_u8(wc.to_u64()))
+        return 1i32
+    }
+    invalid_seq()
+}
+
+pub fn mpw_mbrtowc(pwc_va: u64, s_va: u64, n: u64, _ps_va: u64, cvt_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if n == 0u64 || s_va == 0u64 { return 0i32 }
+    let (page, mb_max, is_c) = read_cvt_header(cvt_va)
+    let lead = guest_rd_u8(s_va) ?? 0u8
+    let wc: u16 = 0u16
+    let width: i32 = 0i32
+    if lead == 0u8 || is_c != 0i32 {
+        wc = lead.to_u16()
+        width = if lead != 0u8 { 1i32 } else { 0i32 }
+    } else if mb_max == 4u32 && page == 65001u32 {
+        if lead <= 0x7Fu8 {
+            wc = lead.to_u16()
+            width = 1i32
+        } else if lead >= 0xC2u8 && lead <= 0xDFu8 {
+            if n < 2u64 { return -2i32 }
+            let b1 = guest_rd_u8(wrap_add_u64(s_va, 1u64)) ?? 0u8
+            if (b1 & 0xC0u8) != 0x80u8 { return invalid_seq() }
+            wc = (((lead & 0x1Fu8).to_u16()) << 6u16) | (b1 & 0x3Fu8).to_u16()
+            width = 2i32
+        } else if lead >= 0xE0u8 && lead <= 0xEFu8 {
+            if n >= 2u64 {
+                let b1 = guest_rd_u8(wrap_add_u64(s_va, 1u64)) ?? 0u8
+                if (b1 & 0xC0u8) != 0x80u8 { return invalid_seq() }
+            }
+            if n < 3u64 { return -2i32 }
+            let b1 = guest_rd_u8(wrap_add_u64(s_va, 1u64)) ?? 0u8
+            let b2 = guest_rd_u8(wrap_add_u64(s_va, 2u64)) ?? 0u8
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 { return invalid_seq() }
+            let cp = (((lead & 0x0Fu8).to_u16()) << 12u16)
+                | (((b1 & 0x3Fu8).to_u16()) << 6u16)
+                | (b2 & 0x3Fu8).to_u16()
+            if cp < 0x800u16 || (cp >= 0xD800u16 && cp <= 0xDFFFu16) { return invalid_seq() }
+            wc = cp
+            width = 3i32
+        } else {
+            return invalid_seq()
+        }
+    } else if page == 1252u32 || page == 0u32 {
+        wc = cp1252_to_u16(lead)
+        width = 1i32
+    } else if lead <= 0x7Fu8 {
+        wc = lead.to_u16()
+        width = 1i32
+    } else {
+        return invalid_seq()
+    }
+    if pwc_va != 0u64 {
+        let _ = guest_wr_u16(pwc_va, wc)
+    }
+    width
+}
+
+priv fn range_units(beg: u64, end: u64, es: u64) -> Option<u64> {
+    if beg == end { return .Some(0u64) }
+    if beg == 0u64 || end < beg { return .None }
+    let bytes = end - beg
+    if bytes > std.i64.MAX.cast_unsigned() || (bytes % es) != 0u64 { return .None }
+    .Some(bytes / es)
+}
+
+priv fn read_coll_info(coll_va: u64) -> (u32, u64) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if coll_va == 0u64 {
+        return (MsvcpLegacyHost.current_collate_cp(), MsvcpLegacyHost.current_locale_name(1u32))
+    }
+    let page = guest_rd_u32(coll_va) ?? 0u32
+    let name = guest_rd_u64(wrap_add_u64(coll_va, 8u64)) ?? 0u64
+    (page, name)
+}
+
+pub fn mpw_wcscoll(a_beg: u64, a_end: u64, b_beg: u64, b_end: u64, coll_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let (_, name) = read_coll_info(coll_va)
+    if name != 0u64 {
+        let la = if a_end >= a_beg { (a_end - a_beg) / 2u64 } else { 0u64 }
+        let lb = if b_end >= b_beg { (b_end - b_beg) / 2u64 } else { 0u64 }
+        if la > std.i32.MAX.to_u64() || lb > std.i32.MAX.to_u64() { return -2i32 }
+        return MsvcpLegacyHost.compare_string_ex(name, 0u32, a_beg, la.to_i32(), b_beg, lb.to_i32()) - CSTR_EQUAL
+    }
+    if a_beg == 0u64 || b_beg == 0u64 { return -2i32 }
+    let pa = a_beg
+    let pb = b_beg
+    while pa < a_end && pb < b_end {
+        let ca = guest_rd_u16(pa) ?? 0u16
+        let cb = guest_rd_u16(pb) ?? 0u16
+        if ca != cb { return if ca < cb { -1i32 } else { 1i32 } }
+        pa = wrap_add_u64(pa, 2u64)
+        pb = wrap_add_u64(pb, 2u64)
+    }
+    if pa < a_end { 1i32 } else if pb < b_end { -1i32 } else { 0i32 }
+}
+
+pub fn mpw_wcsxfrm(dst_beg: u64, dst_end: u64, src_beg: u64, src_end: u64, coll_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let src_len = if src_beg == 0u64 || src_end == 0u64 || src_end < src_beg { 0u64 } else { (src_end - src_beg) / 2u64 }
+    let dst_len = if dst_beg == 0u64 || dst_end == 0u64 || dst_end < dst_beg { 0u64 } else { (dst_end - dst_beg) / 2u64 }
+    let (_, name) = read_coll_info(coll_va)
+    if name == 0u64 {
+        if src_len != 0u64 && src_len <= dst_len {
+            let _ = guest_move(dst_beg, src_beg, src_len * 2u64)
+        }
+        return src_len
+    }
+    if src_len > std.i32.MAX.to_u64() { return std.i32.MAX.to_u64() }
+    let n = src_len.to_i32()
+    let size = MsvcpLegacyHost.lcmap_string_ex(name, LCMAP_SORTKEY, src_beg, n, 0u64, 0i32)
+    if size <= 0i32 { return std.i32.MAX.to_u64() }
+    let sz_u = size.to_u64()
+    if sz_u <= dst_len {
+        if MsvcpLegacyHost.lcmap_string_ex(name, LCMAP_SORTKEY, src_beg, n, dst_beg, size) != size {
+            return std.i32.MAX.to_u64()
+        }
+        let i = sz_u
+        while i > 0u64 {
+            i -= 1u64
+            let b = guest_rd_u8(wrap_add_u64(dst_beg, i)) ?? 0u8
+            let _ = guest_wr_u16(wrap_add_u64(dst_beg, i * 2u64), b.to_u16())
+        }
+    }
+    sz_u
+}
+
+priv fn decode_bytes_to_wbuf(mut state: MsvcpLegacyState, src_va: u64, len: u64, page: u32) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let units: Vec<u16> = Vec.with_capacity(len)
+    if page == 65001u32 {
+        let raw: Vec<u8> = Vec.with_capacity(len)
+        for i in 0u64..len {
+            raw.push(guest_rd_u8(wrap_add_u64(src_va, i)) ?? 0u8)
+        }
+        if (try std.text.from_utf8(raw)) is .Ok(s) {
+            for cp in s.chars() {
+                if cp <= 0xFFFFu32 {
+                    units.push(low_u16(cp.to_u64()))
+                } else {
+                    let v = cp - 0x10000u32
+                    units.push((0xD800u32 | (v >> 10u32)).to_u16())
+                    units.push((0xDC00u32 | (v & 0x3FFu32)).to_u16())
+                }
+            }
+        } else {
+            return (0u64, 0u64)
+        }
+    } else {
+        for i in 0u64..len {
+            let b = guest_rd_u8(wrap_add_u64(src_va, i)) ?? 0u8
+            units.push(cp1252_to_u16(b))
+        }
+    }
+    let cnt = units.len()
+    let buf = local_alloc(mut state, (cnt + 1u64) * 2u64, false)
+    if buf == 0u64 { return (0u64, 0u64) }
+    let _ = guest_write_wstr_z(buf, units.view_of())
+    (buf, cnt)
+}
+
+pub fn mpw_strcoll(mut state: MsvcpLegacyState, s1: u64, e1: u64, s2: u64, e2: u64, coll_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let .Some(n1) = range_units(s1, e1, 1u64) else { return -2i32 }
+    let .Some(n2) = range_units(s2, e2, 1u64) else { return -2i32 }
+    if n1 > std.i32.MAX.to_u64() || n2 > std.i32.MAX.to_u64() { return -2i32 }
+    let (page, name) = read_coll_info(coll_va)
+    if name == 0u64 && page == 0u32 {
+        let common = if n1 < n2 { n1 } else { n2 }
+        for i in 0u64..common {
+            let a = guest_rd_u8(wrap_add_u64(s1, i)) ?? 0u8
+            let b = guest_rd_u8(wrap_add_u64(s2, i)) ?? 0u8
+            if a != b { return if a < b { -1i32 } else { 1i32 } }
+        }
+        return if n1 < n2 { -1i32 } else if n1 > n2 { 1i32 } else { 0i32 }
+    }
+    let (wa, na) = decode_bytes_to_wbuf(mut state, s1, n1, page)
+    let (wb, nb) = decode_bytes_to_wbuf(mut state, s2, n2, page)
+    let res = if (n1 > 0u64 && wa == 0u64) || (n2 > 0u64 && wb == 0u64) {
+        -2i32
+    } else {
+        MsvcpLegacyHost.compare_string_ex(name, 0u32, wa, na.to_i32(), wb, nb.to_i32()) - CSTR_EQUAL
+    }
+    local_free(mut state, wa)
+    local_free(mut state, wb)
+    res
+}
+
+pub fn mpw_strxfrm(mut state: MsvcpLegacyState, dst: u64, dst_end: u64, src: u64, src_end: u64, coll_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let err = std.i32.MAX.to_u64()
+    let .Some(cap) = range_units(dst, dst_end, 1u64) else { return err }
+    let .Some(n) = range_units(src, src_end, 1u64) else { return err }
+    if n > std.i32.MAX.to_u64() { return err }
+    let (page, name) = read_coll_info(coll_va)
+    if name == 0u64 && page == 0u32 {
+        if n != 0u64 && n <= cap {
+            let _ = guest_move(dst, src, n)
+        }
+        return n
+    }
+    if n == 0u64 { return err }
+    let (wbuf, wn) = decode_bytes_to_wbuf(mut state, src, n, page)
+    if wbuf == 0u64 { return err }
+    let needed = MsvcpLegacyHost.lcmap_string_ex(name, LCMAP_SORTKEY, wbuf, wn.to_i32(), 0u64, 0i32)
+    let out: u64 = if needed <= 0i32 {
+        err
+    } else if needed.to_u64() <= cap {
+        if MsvcpLegacyHost.lcmap_string_ex(name, LCMAP_SORTKEY, wbuf, wn.to_i32(), dst, needed) != needed {
+            err
+        } else {
+            needed.to_u64()
+        }
+    } else {
+        needed.to_u64()
+    }
+    local_free(mut state, wbuf)
+    out
+}
+
+pub fn mpw_to_byte(src_va: u64, dst_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if src_va == 0u64 || dst_va == 0u64 { return 0i32 }
+    let units = guest_read_wstr_units(src_va, 260u64)
+    let n = units.len()
+    if n >= 260u64 { return 0i32 }
+    for i in 0u64..n {
+        let b = u16_to_cp1252(units[i]) ?? '?'
+        if !guest_wr_u8(wrap_add_u64(dst_va, i), b) { return 0i32 }
+    }
+    if !guest_wr_u8(wrap_add_u64(dst_va, n), 0u8) { return 0i32 }
+    (n + 1u64).to_i32()
+}
+
+pub fn mpw_to_wide(src_va: u64, dst_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if src_va == 0u64 || dst_va == 0u64 { return 0i32 }
+    let bytes = guest_read_cstr_bytes(src_va, 260u64)
+    let n = bytes.len()
+    if n >= 260u64 { return 0i32 }
+    for i in 0u64..n {
+        if !guest_wr_u16(wrap_add_u64(dst_va, i * 2u64), cp1252_to_u16(bytes[i])) { return 0i32 }
+    }
+    if !guest_wr_u16(wrap_add_u64(dst_va, n * 2u64), 0u16) { return 0i32 }
+    (n + 1u64).to_i32()
+}
+
+pub fn mpw_crt_compare_string_a(lcid: u32, flags: u32, s1: u64, n1: i32, s2: u64, n2: i32) -> i32 needs { MsvcpLegacyHost } {
+    MsvcpLegacyHost.compare_string_a(lcid, flags, s1, n1, s2, n2)
+}
+
+pub fn mpw_crt_compare_string_w(lcid: u32, flags: u32, s1: u64, n1: i32, s2: u64, n2: i32) -> i32 needs { MsvcpLegacyHost } {
+    MsvcpLegacyHost.compare_string_w(lcid, flags, s1, n1, s2, n2)
+}
+
+pub fn mpw_crt_lcmap_string_a(
+    mut state: MsvcpLegacyState,
+    lcid: u32,
+    flags: u32,
+    src_va: u64,
+    src_len: i32,
+    dst_va: u64,
+    dst_len: i32,
+    cp: u32,
+    _b_err: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if src_va == 0u64 { return 0i32 }
+    let slen: u64 = if src_len < 0i32 {
+        guest_read_cstr_bytes(src_va, 65536u64).len() + 1u64
+    } else {
+        src_len.to_u64()
+    }
+    if slen == 0u64 { return 0i32 }
+    let (in_w, in_n) = decode_bytes_to_wbuf(mut state, src_va, slen, cp)
+    if in_w == 0u64 { return 0i32 }
+    if (flags & LCMAP_SORTKEY) != 0u32 {
+        let r = MsvcpLegacyHost.lcmap_string_w(lcid, flags, in_w, in_n.to_i32(), dst_va, dst_len)
+        local_free(mut state, in_w)
+        return r
+    }
+    let needed = MsvcpLegacyHost.lcmap_string_w(lcid, flags, in_w, in_n.to_i32(), 0u64, 0i32)
+    if needed <= 0i32 {
+        local_free(mut state, in_w)
+        return 0i32
+    }
+    let out_w = local_alloc(mut state, needed.to_u64() * 2u64, true)
+    if out_w == 0u64 {
+        local_free(mut state, in_w)
+        return 0i32
+    }
+    let written = MsvcpLegacyHost.lcmap_string_w(lcid, flags, in_w, in_n.to_i32(), out_w, needed)
+    local_free(mut state, in_w)
+    if written != needed {
+        local_free(mut state, out_w)
+        return 0i32
+    }
+    if dst_len == 0i32 {
+        local_free(mut state, out_w)
+        return needed
+    }
+    if dst_va == 0u64 || dst_len < needed {
+        local_free(mut state, out_w)
+        return 0i32
+    }
+    for i in 0u64..needed.to_u64() {
+        let wc = guest_rd_u16(wrap_add_u64(out_w, i * 2u64)) ?? 0u16
+        let b = u16_to_cp1252(wc) ?? '?'
+        let _ = guest_wr_u8(wrap_add_u64(dst_va, i), b)
+    }
+    local_free(mut state, out_w)
+    needed
+}
+
+pub fn mpw_crt_lcmap_string_w(lcid: u32, flags: u32, src: u64, src_len: i32, dst: u64, dst_len: i32, _cp: u32, _b_err: i32) -> i32 needs { MsvcpLegacyHost } {
+    MsvcpLegacyHost.lcmap_string_w(lcid, flags, src, src_len, dst, dst_len)
+}
+
+pub fn mpw_crt_compare_string_ex(loc: u64, flags: u32, s1: u64, n1: i32, s2: u64, n2: i32) -> i32 needs { MsvcpLegacyHost } {
+    MsvcpLegacyHost.compare_string_ex(loc, flags, s1, n1, s2, n2)
+}
+
+pub fn mpw_crt_lcmap_string_ex(loc: u64, flags: u32, src: u64, len: i32, dst: u64, cap: i32) -> i32 needs { MsvcpLegacyHost } {
+    MsvcpLegacyHost.lcmap_string_ex(loc, flags, src, len, dst, cap)
+}
+
+// ---------------------------------------------------------------------------
+// 4. `msvcp140_atomic_wait.dll` C++20 `<chrono>` TZDB helpers (8 exports)
+// ---------------------------------------------------------------------------
+
+priv const BASE_IANA_ZONES: [str; 33] = [
+    "Africa/Cairo"
+    "Africa/Johannesburg"
+    "America/Anchorage"
+    "America/Chicago"
+    "America/Denver"
+    "America/Los_Angeles"
+    "America/New_York"
+    "America/Phoenix"
+    "America/Sao_Paulo"
+    "America/Toronto"
+    "Asia/Dubai"
+    "Asia/Hong_Kong"
+    "Asia/Kolkata"
+    "Asia/Seoul"
+    "Asia/Shanghai"
+    "Asia/Singapore"
+    "Asia/Tokyo"
+    "Australia/Sydney"
+    "Etc/GMT"
+    "Etc/UTC"
+    "Europe/Amsterdam"
+    "Europe/Berlin"
+    "Europe/Helsinki"
+    "Europe/London"
+    "Europe/Madrid"
+    "Europe/Moscow"
+    "Europe/Paris"
+    "Europe/Stockholm"
+    "Europe/Warsaw"
+    "Europe/Zurich"
+    "Pacific/Auckland"
+    "Pacific/Honolulu"
+    "UTC"
+]
+
+priv const IANA_LEAP_SECONDS: [(u16, u16, u16); 27] = [
+    (1972u16, 7u16, 1u16), (1973u16, 1u16, 1u16), (1974u16, 1u16, 1u16),
+    (1975u16, 1u16, 1u16), (1976u16, 1u16, 1u16), (1977u16, 1u16, 1u16),
+    (1978u16, 1u16, 1u16), (1979u16, 1u16, 1u16), (1980u16, 1u16, 1u16),
+    (1981u16, 7u16, 1u16), (1982u16, 7u16, 1u16), (1983u16, 7u16, 1u16),
+    (1985u16, 7u16, 1u16), (1988u16, 1u16, 1u16), (1990u16, 1u16, 1u16),
+    (1991u16, 1u16, 1u16), (1992u16, 7u16, 1u16), (1993u16, 7u16, 1u16),
+    (1994u16, 7u16, 1u16), (1996u16, 1u16, 1u16), (1997u16, 7u16, 1u16),
+    (1999u16, 1u16, 1u16), (2006u16, 1u16, 1u16), (2009u16, 1u16, 1u16),
+    (2012u16, 7u16, 1u16), (2015u16, 7u16, 1u16), (2017u16, 1u16, 1u16),
+]
+
+pub fn tzdb_get_time_zones(mut state: MsvcpLegacyState) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let z = host_alloc(mut state, 40u64, true)
+    if z == 0u64 { return 0u64 }
+    let local = MsvcpLegacyHost.local_iana_zone() ?? "Etc/UTC"
+    let zones: Vec<str> = Vec.with_capacity(34u64)
+    let has_local = false
+    for i in 0u64..33u64 {
+        let name = BASE_IANA_ZONES[i]
+        if name == local { has_local = true }
+        zones.push(name)
+    }
+    if !has_local {
+        zones.push(move local)
+        zones.sort()
+    }
+    let count = zones.len()
+    let names = host_alloc(mut state, count * 8u64, true)
+    let links = host_alloc(mut state, count * 8u64, true)
+    let ver = alloc_cstr(mut state, "2024a")
+    if names == 0u64 || links == 0u64 || ver == 0u64 {
+        host_free(mut state, names)
+        host_free(mut state, links)
+        host_free(mut state, ver)
+        let _ = guest_wr_u32(z, TZDB_ERROR_WIN)
+        return z
+    }
+    for i in 0u64..count {
+        let s_va = alloc_cstr(mut state, zones[i])
+        let _ = guest_wr_u64(wrap_add_u64(names, i * 8u64), s_va)
+        let _ = guest_wr_u64(wrap_add_u64(links, i * 8u64), 0u64)
+    }
+    let _ = guest_wr_u32(z, TZDB_ERROR_SUCCESS)
+    let _ = guest_wr_u64(wrap_add_u64(z, 8u64), ver)
+    let _ = guest_wr_u32(wrap_add_u64(z, 16u64), count.to_u32())
+    let _ = guest_wr_u64(wrap_add_u64(z, 24u64), names)
+    let _ = guest_wr_u64(wrap_add_u64(z, 32u64), links)
+    z
+}
+
+pub fn tzdb_delete_time_zones(mut state: MsvcpLegacyState, z_va: u64) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if z_va == 0u64 { return }
+    let count = (guest_rd_u32(wrap_add_u64(z_va, 16u64)) ?? 0u32).to_u64()
+    let names = guest_rd_u64(wrap_add_u64(z_va, 24u64)) ?? 0u64
+    let links = guest_rd_u64(wrap_add_u64(z_va, 32u64)) ?? 0u64
+    let ver = guest_rd_u64(wrap_add_u64(z_va, 8u64)) ?? 0u64
+    if names != 0u64 {
+        for i in 0u64..count {
+            host_free(mut state, guest_rd_u64(wrap_add_u64(names, i * 8u64)) ?? 0u64)
+        }
+        host_free(mut state, names)
+    }
+    if links != 0u64 {
+        for i in 0u64..count {
+            host_free(mut state, guest_rd_u64(wrap_add_u64(links, i * 8u64)) ?? 0u64)
+        }
+        host_free(mut state, links)
+    }
+    host_free(mut state, ver)
+    host_free(mut state, z_va)
+}
+
+pub fn tzdb_get_current_zone(mut state: MsvcpLegacyState) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let c = host_alloc(mut state, 16u64, true)
+    if c == 0u64 { return 0u64 }
+    let local = MsvcpLegacyHost.local_iana_zone() ?? "Etc/UTC"
+    let s_va = alloc_cstr(mut state, local)
+    let _ = guest_wr_u32(c, if s_va != 0u64 { TZDB_ERROR_SUCCESS } else { TZDB_ERROR_WIN })
+    let _ = guest_wr_u64(wrap_add_u64(c, 8u64), s_va)
+    c
+}
+
+pub fn tzdb_delete_current_zone(mut state: MsvcpLegacyState, c_va: u64) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if c_va == 0u64 { return }
+    host_free(mut state, guest_rd_u64(wrap_add_u64(c_va, 8u64)) ?? 0u64)
+    host_free(mut state, c_va)
+}
+
+pub fn tzdb_get_leap_seconds(mut state: MsvcpLegacyState, prev_size: u64, new_size_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let total: u64 = 27u64
+    if prev_size >= total {
+        if new_size_va != 0u64 { let _ = guest_wr_u64(new_size_va, 0u64) }
+        return 0u64
+    }
+    let buf = host_alloc(mut state, total * 12u64, true)
+    if buf == 0u64 {
+        if new_size_va != 0u64 { let _ = guest_wr_u64(new_size_va, 0u64) }
+        return 0u64
+    }
+    for i in 0u64..total {
+        let (y, m, d) = IANA_LEAP_SECONDS[i]
+        let base = wrap_add_u64(buf, i * 12u64)
+        let _ = guest_wr_u16(base, y)
+        let _ = guest_wr_u16(wrap_add_u64(base, 2u64), m)
+        let _ = guest_wr_u16(wrap_add_u64(base, 4u64), d)
+    }
+    if new_size_va != 0u64 { let _ = guest_wr_u64(new_size_va, total) }
+    buf
+}
+
+pub fn tzdb_delete_leap_seconds(mut state: MsvcpLegacyState, l_va: u64) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    host_free(mut state, l_va)
+}
+
+pub fn tzdb_get_sys_info(mut state: MsvcpLegacyState, tz_va: u64, tz_len: u64, sys_ms: i64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    let info = host_alloc(mut state, 40u64, true)
+    if info == 0u64 { return 0u64 }
+    let name = if tz_va != 0u64 && tz_len > 0u64 {
+        let raw: Vec<u8> = Vec.with_capacity(tz_len)
+        for i in 0u64..tz_len {
+            raw.push(guest_rd_u8(wrap_add_u64(tz_va, i)) ?? 0u8)
+        }
+        (try std.text.from_utf8(raw)).ok() ?? ""
+    } else {
+        "UTC"
+    }
+    if name == "UTC" || name == "Etc/UTC" || name == "Etc/GMT" {
+        let abbr = alloc_cstr(mut state, "UTC")
+        let _ = guest_wr_u32(info, if abbr != 0u64 { TZDB_ERROR_SUCCESS } else { TZDB_ERROR_WIN })
+        let _ = guest_wr_i64(wrap_add_u64(info, 8u64), std.i64.MIN / 2i64)
+        let _ = guest_wr_i64(wrap_add_u64(info, 16u64), std.i64.MAX / 2i64)
+        let _ = guest_wr_i32(wrap_add_u64(info, 24u64), 0i32)
+        let _ = guest_wr_i32(wrap_add_u64(info, 28u64), 0i32)
+        let _ = guest_wr_u64(wrap_add_u64(info, 32u64), abbr)
+        return info
+    }
+    match MsvcpLegacyHost.local_tz_info(sys_ms) {
+        .Some((off, save, abbrev)) => {
+            let abbr = alloc_cstr(mut state, abbrev)
+            let _ = guest_wr_u32(info, if abbr != 0u64 { TZDB_ERROR_SUCCESS } else { TZDB_ERROR_WIN })
+            let _ = guest_wr_i64(wrap_add_u64(info, 8u64), std.i64.MIN / 2i64)
+            let _ = guest_wr_i64(wrap_add_u64(info, 16u64), std.i64.MAX / 2i64)
+            let _ = guest_wr_i32(wrap_add_u64(info, 24u64), off)
+            let _ = guest_wr_i32(wrap_add_u64(info, 28u64), save)
+            let _ = guest_wr_u64(wrap_add_u64(info, 32u64), abbr)
+            info
+        }
+        .None => {
+            // Fail closed rather than fabricating UTC for a non-UTC zone without a host TZ provider.
+            let _ = guest_wr_u32(info, TZDB_ERROR_WIN)
+            info
+        }
+    }
+}
+
+pub fn tzdb_delete_sys_info(mut state: MsvcpLegacyState, info_va: u64) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if info_va == 0u64 { return }
+    host_free(mut state, guest_rd_u64(wrap_add_u64(info_va, 32u64)) ?? 0u64)
+    host_free(mut state, info_va)
+}

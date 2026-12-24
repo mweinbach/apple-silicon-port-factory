@@ -1,0 +1,358 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from Wine 12.0-rc2 dlls/msvcp90/exception.c.
+// Copyright 2010 Piotr Caban for CodeWeavers
+// Upstream: crates/win32-rt/src/misc/msvcp140/exception_storage.rs.
+/// Owning `std::exception_ptr` records. Each owner is a single contiguous guest
+/// allocation holding `{ references: u32, _pad: u32, record: EXCEPTION_RECORD }`
+/// (`8 + 152 = 160` bytes). Public `exception_ptr` is `{ ptr, ctrl }` (16 bytes).
+namespace win32_msvcp_legacy
+
+priv const EXCEPTION_RECORD_SIZE: u64 = 152u64
+priv const EXC_OWNER_SIZE: u64 = 160u64
+priv const EXC_OWNER_OFF_RECORD: u64 = 8u64
+
+priv const EXCREC_OFF_CODE: u64 = 0u64
+priv const EXCREC_OFF_FLAGS: u64 = 4u64
+priv const EXCREC_OFF_NEXT: u64 = 8u64
+priv const EXCREC_OFF_ADDR: u64 = 16u64
+priv const EXCREC_OFF_NPARAMS: u64 = 24u64
+priv const EXCREC_OFF_INFO: u64 = 32u64
+
+/// Detached copy of a Win64 `EXCEPTION_RECORD`.
+@derive(Default, Eq, Show)
+pub struct CapturedExceptionRecord {
+    pub code: u32 = 0
+    pub flags: u32 = 0
+    pub address: u64 = 0
+    pub num_params: u32 = 0
+    pub info0: u64 = 0
+    pub info1: u64 = 0
+    pub info2: u64 = 0
+    pub info3: u64 = 0
+    pub info4: u64 = 0
+    pub info5: u64 = 0
+    pub info6: u64 = 0
+    pub info7: u64 = 0
+    pub info8: u64 = 0
+    pub info9: u64 = 0
+    pub info10: u64 = 0
+    pub info11: u64 = 0
+    pub info12: u64 = 0
+    pub info13: u64 = 0
+    pub info14: u64 = 0
+}
+
+priv fn rec_get_info(r: CapturedExceptionRecord, i: u32) -> u64 {
+    match i {
+        0u32 => r.info0
+        1u32 => r.info1
+        2u32 => r.info2
+        3u32 => r.info3
+        4u32 => r.info4
+        5u32 => r.info5
+        6u32 => r.info6
+        7u32 => r.info7
+        8u32 => r.info8
+        9u32 => r.info9
+        10u32 => r.info10
+        11u32 => r.info11
+        12u32 => r.info12
+        13u32 => r.info13
+        14u32 => r.info14
+        _ => 0u64
+    }
+}
+
+priv fn rec_set_info(mut r: CapturedExceptionRecord, i: u32, v: u64) {
+    match i {
+        0u32 => { r.info0 = v }
+        1u32 => { r.info1 = v }
+        2u32 => { r.info2 = v }
+        3u32 => { r.info3 = v }
+        4u32 => { r.info4 = v }
+        5u32 => { r.info5 = v }
+        6u32 => { r.info6 = v }
+        7u32 => { r.info7 = v }
+        8u32 => { r.info8 = v }
+        9u32 => { r.info9 = v }
+        10u32 => { r.info10 = v }
+        11u32 => { r.info11 = v }
+        12u32 => { r.info12 = v }
+        13u32 => { r.info13 = v }
+        14u32 => { r.info14 = v }
+        _ => {}
+    }
+}
+
+priv fn write_captured_record(va: u64, r: CapturedExceptionRecord) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_zero(va, EXCEPTION_RECORD_SIZE) { return false }
+    if !guest_wr_u32(va + EXCREC_OFF_CODE, r.code) { return false }
+    if !guest_wr_u32(va + EXCREC_OFF_FLAGS, r.flags) { return false }
+    if !guest_wr_u64(va + EXCREC_OFF_NEXT, 0u64) { return false }
+    if !guest_wr_u64(va + EXCREC_OFF_ADDR, r.address) { return false }
+    if !guest_wr_u32(va + EXCREC_OFF_NPARAMS, r.num_params) { return false }
+    for i in 0u32..r.num_params {
+        if !guest_wr_u64(va + EXCREC_OFF_INFO + i.to_u64() * 8u64, rec_get_info(r, i)) { return false }
+    }
+    true
+}
+
+/// Zero-initialize a 16-byte `std::exception_ptr` (`__ExceptionPtrCreate`).
+pub fn exc_ptr_create(dst_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if dst_va == 0u64 { return }
+    let _ = guest_wr_u64(dst_va, 0u64)
+    let _ = guest_wr_u64(dst_va + 8u64, 0u64)
+}
+
+/// Release one reference on an `Owner` control block.
+pub fn exc_ptr_release(
+    mut state: MsvcpLegacyState,
+    ctrl_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if ctrl_va == 0u64 { return }
+    let .Some(prev) = guest_rd_u32(ctrl_va) else { return }
+    if prev > 1u32 {
+        let _ = guest_wr_u32(ctrl_va, prev - 1u32)
+        return
+    }
+    if prev == 0u32 { return }
+    let _ = guest_wr_u32(ctrl_va, 0u32)
+    let rec_va = ctrl_va + EXC_OWNER_OFF_RECORD
+    if guest_rd_u32(rec_va + EXCREC_OFF_CODE) is .Some(code) {
+        if code == CXX_EXCEPTION {
+            MsvcpLegacyHost.destruct_cxx_object(rec_va)
+        }
+    }
+    if state.exc_owners.remove(ctrl_va) {
+        local_free(mut state, ctrl_va)
+    }
+}
+
+/// Destroy an `exception_ptr` (`__ExceptionPtrDestroy`).
+pub fn exc_ptr_destroy(
+    mut state: MsvcpLegacyState,
+    dst_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if dst_va == 0u64 { return }
+    let ctrl_va = guest_rd_u64(dst_va + 8u64) ?? 0u64
+    exc_ptr_create(dst_va)
+    exc_ptr_release(mut state, ctrl_va)
+}
+
+/// Copy-construct `dst` from `src` (`__ExceptionPtrCopy`).
+pub fn exc_ptr_copy(dst_va: u64, src_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if dst_va == 0u64 { return }
+    if src_va == 0u64 {
+        exc_ptr_create(dst_va)
+        return
+    }
+    let ptr_va = guest_rd_u64(src_va) ?? 0u64
+    let ctrl_va = guest_rd_u64(src_va + 8u64) ?? 0u64
+    if ctrl_va != 0u64 {
+        if guest_rd_u32(ctrl_va) is .Some(c) {
+            let _ = guest_wr_u32(ctrl_va, c + 1u32)
+        }
+    }
+    let _ = guest_wr_u64(dst_va, ptr_va)
+    let _ = guest_wr_u64(dst_va + 8u64, ctrl_va)
+}
+
+/// Copy-assign `dst` from `src` (`__ExceptionPtrAssign`), self-assignment safe.
+pub fn exc_ptr_assign(
+    mut state: MsvcpLegacyState,
+    dst_va: u64,
+    src_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if dst_va == 0u64 || dst_va == src_va { return }
+    let old_ctrl = guest_rd_u64(dst_va + 8u64) ?? 0u64
+    exc_ptr_copy(dst_va, src_va)
+    exc_ptr_release(mut state, old_ctrl)
+}
+
+/// Swap two `exception_ptr` pairs without adjusting reference counts.
+pub fn exc_ptr_swap(a_va: u64, b_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if a_va == 0u64 || b_va == 0u64 || a_va == b_va { return }
+    let ap = guest_rd_u64(a_va) ?? 0u64
+    let ac = guest_rd_u64(a_va + 8u64) ?? 0u64
+    let bp = guest_rd_u64(b_va) ?? 0u64
+    let bc = guest_rd_u64(b_va + 8u64) ?? 0u64
+    let _ = guest_wr_u64(a_va, bp)
+    let _ = guest_wr_u64(a_va + 8u64, bc)
+    let _ = guest_wr_u64(b_va, ap)
+    let _ = guest_wr_u64(b_va + 8u64, ac)
+}
+
+/// True iff `ep` refers to a live exception record (`__ExceptionPtrToBool`).
+pub fn exc_ptr_to_bool(ep_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if ep_va == 0u64 { return false }
+    (guest_rd_u64(ep_va) ?? 0u64) != 0u64
+}
+
+/// True iff `a` and `b` point to the same record (`__ExceptionPtrCompare`).
+pub fn exc_ptr_compare(a_va: u64, b_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let ap = if a_va == 0u64 { 0u64 } else { guest_rd_u64(a_va) ?? 0u64 }
+    let bp = if b_va == 0u64 { 0u64 } else { guest_rd_u64(b_va) ?? 0u64 }
+    ap == bp
+}
+
+priv fn duplicate_cxx_record(
+    mut state: MsvcpLegacyState,
+    mut rec: CapturedExceptionRecord,
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if rec.code != CXX_EXCEPTION { return true }
+    if rec.num_params < 3u32 { return false }
+    let scratch = local_alloc(mut state, EXCEPTION_RECORD_SIZE, true)
+    if scratch == 0u64 { return false }
+    let ok_wr = write_captured_record(scratch, rec)
+    let copied: Option<u64> = if ok_wr { MsvcpLegacyHost.copy_cxx_object(scratch) } else { .None }
+    local_free(mut state, scratch)
+    match copied {
+        .Some(obj_va) => {
+            rec.info1 = obj_va
+            true
+        }
+        .None => false
+    }
+}
+
+/// Allocate an owning control block and write `{ ptr, ctrl }` into `dst_va`.
+pub fn exc_ptr_publish(
+    mut state: MsvcpLegacyState,
+    dst_va: u64,
+    rec: CapturedExceptionRecord,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if dst_va == 0u64 { return false }
+    let owner_va = local_alloc(mut state, EXC_OWNER_SIZE, true)
+    if owner_va == 0u64 { return false }
+    if !guest_wr_u32(owner_va, 1u32) {
+        local_free(mut state, owner_va)
+        return false
+    }
+    let rec_va = owner_va + EXC_OWNER_OFF_RECORD
+    if !write_captured_record(rec_va, rec) {
+        local_free(mut state, owner_va)
+        return false
+    }
+    state.exc_owners.insert(owner_va)
+    let _ = guest_wr_u64(dst_va, rec_va)
+    let _ = guest_wr_u64(dst_va + 8u64, owner_va)
+    true
+}
+
+/// Validate and copy only the active prefix of a guest `EXCEPTION_RECORD`.
+pub fn exc_ptr_capture(
+    mut state: MsvcpLegacyState,
+    record_va: u64,
+) -> Option<CapturedExceptionRecord> needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if record_va == 0u64 { return .None }
+    if checked_add64(record_va, EXCEPTION_RECORD_SIZE - 1u64).is_none() { return .None }
+    let code = guest_rd_u32(record_va + EXCREC_OFF_CODE)?
+    let flags = guest_rd_u32(record_va + EXCREC_OFF_FLAGS)?
+    let address = guest_rd_u64(record_va + EXCREC_OFF_ADDR)?
+    let n = guest_rd_u32(record_va + EXCREC_OFF_NPARAMS)?
+    if n > 15u32 { return .None }
+    let rec = CapturedExceptionRecord {
+        code
+        flags
+        address
+        num_params: n
+        info0: 0u64, info1: 0u64, info2: 0u64, info3: 0u64, info4: 0u64
+        info5: 0u64, info6: 0u64, info7: 0u64, info8: 0u64, info9: 0u64
+        info10: 0u64, info11: 0u64, info12: 0u64, info13: 0u64, info14: 0u64
+    }
+    for i in 0u32..n {
+        let v = guest_rd_u64(record_va + EXCREC_OFF_INFO + i.to_u64() * 8u64)?
+        rec_set_info(mut rec, i, v)
+    }
+    if !duplicate_cxx_record(mut state, mut rec) { return .None }
+    .Some(rec)
+}
+
+/// Capture the calling thread's active exception (`__ExceptionPtrCurrentException`).
+pub fn exc_ptr_current(
+    mut state: MsvcpLegacyState,
+    dst_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if dst_va == 0u64 { return }
+    let src = MsvcpLegacyHost.current_exception_record()
+    if src != 0u64 {
+        if exc_ptr_capture(mut state, src) is .Some(rec) {
+            if exc_ptr_publish(mut state, dst_va, rec) {
+                return
+            }
+        }
+    }
+    exc_ptr_create(dst_va)
+}
+
+/// Copy a C++ object + `ThrowInfo` into `dst_va` (`__ExceptionPtrCopyException`).
+pub fn exc_ptr_copy_exception(
+    mut state: MsvcpLegacyState,
+    dst_va: u64,
+    object_va: u64,
+    info_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if dst_va == 0u64 { return }
+    if object_va == 0u64 || info_va == 0u64 {
+        exc_ptr_destroy(mut state, dst_va)
+        return
+    }
+    let slab_lo = state.meta.base
+    let slab_hi = slab_lo + state.meta.len
+    let base = if state.meta.ready && info_va >= slab_lo && info_va < slab_hi {
+        slab_lo
+    } else {
+        MsvcpLegacyHost.resolve_image_base(info_va)
+    }
+    let rec = CapturedExceptionRecord {
+        code: CXX_EXCEPTION
+        flags: EXCEPTION_NONCONTINUABLE
+        address: 0u64
+        num_params: 4u32
+        info0: CXX_EH_MAGIC, info1: object_va, info2: info_va, info3: base, info4: 0u64
+        info5: 0u64, info6: 0u64, info7: 0u64, info8: 0u64, info9: 0u64
+        info10: 0u64, info11: 0u64, info12: 0u64, info13: 0u64, info14: 0u64
+    }
+    let copied = base != 0u64 && duplicate_cxx_record(mut state, mut rec)
+    exc_ptr_destroy(mut state, dst_va)
+    if copied {
+        let _ = exc_ptr_publish(mut state, dst_va, rec)
+    }
+}
+
+/// Rethrow the captured exception for CRT version `ver` (`110`, `120`, `140`).
+/// Empty or malformed pointers stage `bad exception` via `ex_throw_empty`.
+pub fn exc_ptr_rethrow(
+    mut state: MsvcpLegacyState,
+    ver: u32,
+    ep_va: u64,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsvcpLegacyHost } {
+    if ep_va == 0u64 {
+        return ex_throw_empty(mut state, ver)
+    }
+    let source = guest_rd_u64(ep_va) ?? 0u64
+    if source == 0u64 {
+        return ex_throw_empty(mut state, ver)
+    }
+    let .Some(rec) = exc_ptr_capture(mut state, source) else {
+        return ex_throw_empty(mut state, ver)
+    }
+    if rec.code == CXX_EXCEPTION {
+        stage_cxx_exception(mut state, rec.info1, rec.info2, rec.info3, "exception_ptr", "rethrow")
+    } else {
+        stage_exception(
+            mut state,
+            rec.code,
+            rec.flags & (std.u32.MAX ^ EXCEPTION_UNWINDING),
+            rec.num_params,
+            rec.info0,
+            rec.info1,
+            rec.info2,
+            rec.info3,
+            false,
+            "seh",
+            "rethrow",
+        )
+    }
+    DispatchResult.from_throw()
+}
