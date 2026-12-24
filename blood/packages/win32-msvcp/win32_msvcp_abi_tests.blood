@@ -472,7 +472,10 @@ test "ios_base streambuf ostream istream strstreambuf and unsigned short extract
         let cta14 = ex14.image_base + port_guest_mem.GuestMemSys.rd_u32(ex14.throw_info_va + 12).to_u64()
         assert port_guest_mem.GuestMemSys.rd_u32(cta14) == 5u32
 
-        // VC60 sliced copy to ::exception yields ""
+        // VC60 sliced copy to ::exception yields "" (re-init `ios` with VC60 layout: except at +0x0C)
+        let _ = call_reg_fn(mut st, reg, "msvcp60.dll", "??0ios_base@std@@IEAA@XZ", ios, 0, 0, 0, 0, 0)
+        let _ = call_reg_fn(mut st, reg, "msvcp60.dll", "?_Init@ios_base@std@@IEAAXXZ", ios, 0, 0, 0, 0, 0)
+        let _ = call_reg_fn(mut st, reg, "msvcp60.dll", "?exceptions@ios_base@std@@QEAAXH@Z", ios, 2, 0, 0, 0, 0)
         let (o6, _) = call_reg_fn(mut st, reg, "msvcp60.dll", "?clear@ios_base@std@@QEAAXH_N@Z", ios, 2, 0, 0, 0, 0)
         assert o6.is_throw()
         let .Some(ex6) = take_pending_exception(mut st) else {
@@ -1415,5 +1418,70 @@ test "unaligned strstreambuf re-entrant str during allocate and release (msvcp80
                 }
             }
         }
+    }
+}
+
+test "vc60 ios_base layout matches msvcp60 and Win64 _Iosarray offsets" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+        MsvcpCallbackRunner.Unavailable,
+        MsvcpHostHooks.Unavailable,
+        ThreadSpawnHook.Unsupported,
+        TaskSpawnHook.Inline,
+    } {
+        let .Ok(page) = try port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_READ | port_guest_mem.PROT_WRITE, false) else {
+            assert false
+            return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(page, 4096u64)).is_ok() }
+        let .Ok(st) = try MsvcpState.default_new() else {
+            assert false
+            return
+        }
+        defer st.destroy()
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = register_msvcp_all_exports(mut reg, mut st)
+
+        // VC60 (msvcp60.dll): width at +0x20, arr at +0x28 (must stay 0 after width/prec/fill).
+        let ios60 = page + 1u64
+        let _ = call_reg_fn(mut st, reg, "msvcp60.dll", "??0ios_base@std@@IEAA@XZ", ios60, 0, 0, 0, 0, 0)
+        let _ = call_reg_fn(mut st, reg, "msvcp60.dll", "?_Init@ios_base@std@@IEAAXXZ", ios60, 0, 0, 0, 0, 0)
+        let _ = call_reg_fn(mut st, reg, "msvcp60.dll", "?width@ios_base@std@@QEAA_J_J@Z", ios60, 0x13u64, 0, 0, 0, 0)
+        let _ = call_reg_fn(mut st, reg, "msvcp60.dll", "?clear@ios_base@std@@QEAAXH@Z", ios60, 2u64, 0, 0, 0, 0)
+        let _ = call_reg_fn(mut st, reg, "msvcp60.dll", "?_Addstd@ios_base@std@@IEAAXXZ", ios60, 0, 0, 0, 0, 0)
+        assert (guest_read_i32(ios60 + 0x08u64) ?? -1) == 2
+        assert (guest_read_i64(ios60 + 0x20u64) ?? -1) == 0x13
+        assert (guest_read_u64(ios60 + 0x28u64) ?? 1u64) == 0u64
+        assert (guest_read_u64(ios60 + 0x40u64) ?? 0u64) != 0u64
+        let _ = call_reg_fn(mut st, reg, "msvcp60.dll", "??1ios_base@std@@UEAA@XZ", ios60, 0, 0, 0, 0, 0)
+
+        // VC140 (msvcp140.dll): state at +0x10, wide at +0x28, arr at +0x30.
+        let ios140 = page + 129u64
+        let _ = call_reg_fn(mut st, reg, "msvcp140.dll", "??0ios_base@std@@IEAA@XZ", ios140, 0, 0, 0, 0, 0)
+        let _ = call_reg_fn(mut st, reg, "msvcp140.dll", "?_Init@ios_base@std@@IEAAXXZ", ios140, 0, 0, 0, 0, 0)
+        let _ = call_reg_fn(mut st, reg, "msvcp140.dll", "?width@ios_base@std@@QEAA_J_J@Z", ios140, 0x27u64, 0, 0, 0, 0)
+        let _ = call_reg_fn(mut st, reg, "msvcp140.dll", "?clear@ios_base@std@@QEAAXH@Z", ios140, 4u64, 0, 0, 0, 0)
+        assert (guest_read_i32(ios140 + 0x10u64) ?? -1) == 4
+        assert (guest_read_i64(ios140 + 0x28u64) ?? -1) == 0x27
+        assert (guest_read_u64(ios140 + 0x30u64) ?? 1u64) == 0u64
+
+        // `_Iosarray` slot offsets: _Index=+8, _Lo=+12, _Vp=+16.
+        let n = ios_findarr(mut st, ios140, 7, 140u8)
+        assert n != 0u64 && (guest_read_i32(n + 8u64) ?? -1) == 7
+        assert (guest_read_u64(ios140 + 0x30u64) ?? 0u64) == n
+        let _ = call_reg_fn(mut st, reg, "msvcp140.dll", "??1ios_base@std@@UEAA@XZ", ios140, 0, 0, 0, 0, 0)
+
+        // External `basic_streambuf` vtable slot mapping across VC60 / VC80-90 / VC100+.
+        assert sb_vslot_for_ver(60u8, SB_SLOT_LOCK) is .None
+        assert sb_vslot_for_ver(60u8, SB_SLOT_UNLOCK) is .None
+        assert sb_vslot_for_ver(60u8, SB_SLOT_XSGETN) == .Some(6u64)
+        assert sb_vslot_for_ver(60u8, SB_SLOT_XSPUTN) == .Some(7u64)
+        assert sb_vslot_for_ver(80u8, SB_SLOT_LOCK) is .None
+        assert sb_vslot_for_ver(90u8, SB_SLOT_XSGETN) == .Some(6u64)
+        assert sb_vslot_for_ver(90u8, SB_SLOT_XSPUTN) == .Some(8u64)
+        assert sb_vslot_for_ver(100u8, SB_SLOT_LOCK) == .Some(1u64)
+        assert sb_vslot_for_ver(140u8, SB_SLOT_XSPUTN) == .Some(9u64)
     }
 }

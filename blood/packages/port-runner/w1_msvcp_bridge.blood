@@ -131,6 +131,97 @@ priv fn dispatch_w1_concrt(
     }
 }
 
+priv fn w1_streams_invoke_cbs(
+    h: RunnerHandle,
+    cbs: Vec<(u64, i32)>,
+    ev: u64,
+    this_va: u64,
+) -> Option<DispatchAction> needs { RunnerHostServices, RunnerBaseLayers } {
+    for cb in cbs {
+        if invoke_guest_callback(h, cb.0, ev, this_va, cb.1.to_i64().cast_unsigned(), 0u64).is_err() {
+            let ps = meta_get_pending(h)
+            if !(ps is .None) {
+                meta_clear_pending(h)
+                return .Some(.Stop(move ps))
+            }
+        }
+    }
+    .None
+}
+
+priv fn dispatch_w1_streams_copyfmt_unlocked(
+    h: RunnerHandle,
+    target: DispatchTarget,
+    raw_target_va: u64,
+    ver: u8,
+    copy_state: bool,
+    this_va: u64,
+    rhs_va: u64,
+    mut cpu: x86_cpu.Cpu,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let erase_cbs = win32_msvcp_streams.ios_collect_callbacks(ver, this_va)
+    if w1_streams_invoke_cbs(h, erase_cbs, 0u64, this_va) is .Some(act) {
+        return act
+    }
+    let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.w1.streams) }) {
+        .Ready(s) => move s
+        .Init => {
+            std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.w1.streams) }
+            return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcp-streams uninit in copyfmt" })
+        }
+        .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-msvcp-streams" })
+    }
+    let ok = provide { RunnerMsvcpStreamHost(share_runner_handle(h)) } {
+        win32_msvcp_streams.ios_copyfmt_body(mut st, ver, this_va, rhs_va, copy_state)
+    }
+    let oom_exc: Option<win32_msvcp_streams.StreamsPendingException> = if !ok { st.take_pending_exception() } else { .None }
+    put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.streams, sg_h) }
+    if !ok {
+        match move oom_exc {
+            .Some(pe) => return raise_pending_cxx_or_seh(
+                h, mut cpu,
+                pe.code, pe.flags, pe.num_params, pe.param0,
+                pe.object_va, pe.throw_info_va, pe.image_base, pe.owns_object,
+                raw_target_va,
+            )
+            .None => {}
+        }
+        let lbl = dispatch_target_label(target)
+        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcp-streams copyfmt oom $lbl" })
+    }
+    let copy_cbs = win32_msvcp_streams.ios_collect_callbacks(ver, this_va)
+    if w1_streams_invoke_cbs(h, copy_cbs, 2u64, this_va) is .Some(act) {
+        return act
+    }
+    let st2 = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.w1.streams) }) {
+        .Ready(s) => move s
+        .Init => {
+            std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.w1.streams) }
+            return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcp-streams uninit in copyfmt" })
+        }
+        .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-msvcp-streams" })
+    }
+    let threw = provide { RunnerMsvcpStreamHost(share_runner_handle(h)) } {
+        win32_msvcp_streams.ios_copyfmt_finish(mut st2, ver, this_va, rhs_va)
+    }
+    let fin_exc: Option<win32_msvcp_streams.StreamsPendingException> = if threw { st2.take_pending_exception() } else { .None }
+    put_lazy_with(h, move st2) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.streams, sg_h) }
+    if threw {
+        match move fin_exc {
+            .Some(pe) => return raise_pending_cxx_or_seh(
+                h, mut cpu,
+                pe.code, pe.flags, pe.num_params, pe.param0,
+                pe.object_va, pe.throw_info_va, pe.image_base, pe.owns_object,
+                raw_target_va,
+            )
+            .None => {}
+        }
+        let lbl = dispatch_target_label(target)
+        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcp-streams copyfmt throw $lbl" })
+    }
+    .Continue { rax: this_va }
+}
+
 priv fn dispatch_w1_msvcp_streams(
     h: RunnerHandle,
     target: DispatchTarget,
@@ -153,6 +244,12 @@ priv fn dispatch_w1_msvcp_streams(
                 return .Continue { rax: v }
             }
             return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-msvcp-streams" })
+        }
+    }
+    if rcx != 0u64 && rdx != 0u64 && rcx != rdx {
+        if win32_msvcp_streams.copyfmt_info_from_va(mut st, va) is .Some((ver, copy_state)) {
+            put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.streams, sg_h) }
+            return dispatch_w1_streams_copyfmt_unlocked(h, target, raw_target_va, ver, copy_state, rcx, rdx, mut cpu)
         }
     }
     let frame = port_guest_mem.CallFrame.zero()
@@ -205,6 +302,33 @@ priv fn dispatch_w1_msvcp_streams(
     }
 }
 
+priv fn dispatch_w1_locale_retry_newh(
+    h: RunnerHandle,
+    slot_idx: u64,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let cb = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.w1.locale) }) {
+        .Ready(s) => {
+            let fn_va = win32_msvcp_locale.new_handler_slot(s, slot_idx)
+            put_lazy_with(h, move s) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.locale, sg_h) }
+            fn_va
+        }
+        .Init => {
+            std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.w1.locale) }
+            0u64
+        }
+        .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-msvcp-locale new_handler" })
+    }
+    if cb == 0u64 { return .Continue { rax: 0u64 } }
+    if invoke_guest_callback(h, cb, 0u64, 0u64, 0u64, 0u64).is_err() {
+        let ps = meta_get_pending(h)
+        if !(ps is .None) {
+            meta_clear_pending(h)
+            return .Stop(move ps)
+        }
+    }
+    .Continue { rax: 1u64 }
+}
+
 priv fn dispatch_w1_msvcp_locale(
     h: RunnerHandle,
     target: DispatchTarget,
@@ -214,6 +338,9 @@ priv fn dispatch_w1_msvcp_locale(
     x0: u64,
     mut cpu: x86_cpu.Cpu,
 ) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    if win32_msvcp_locale.retry_new_handler_slot_from_va(va) is .Some(slot_idx) {
+        return dispatch_w1_locale_retry_newh(h, slot_idx)
+    }
     let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.w1.locale) }) {
         .Ready(s) => move s
         .Init => {
@@ -323,6 +450,234 @@ priv fn dispatch_w1_msvcp_facets(
     }
 }
 
+priv fn take_w1_legacy_state(
+    h: RunnerHandle,
+) -> Result<win32_msvcp_legacy.MsvcpLegacyState, DispatchAction> needs { RunnerHostServices, RunnerBaseLayers } {
+    match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.w1.legacy) }) {
+        .Ready(s) => .Ok(move s)
+        .Init => {
+            let .Ok(s) = try win32_msvcp_legacy.MsvcpLegacyState.new() else {
+                std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.w1.legacy) }
+                return .Err(.Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcp-legacy init failed" }))
+            }
+            .Ok(move s)
+        }
+        .Busy => .Err(.Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-msvcp-legacy" }))
+    }
+}
+
+priv fn put_w1_legacy_state(h: RunnerHandle, move st: win32_msvcp_legacy.MsvcpLegacyState) {
+    put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.legacy, sg_h) }
+}
+
+priv fn w1_legacy_call_cb(
+    h: RunnerHandle,
+    fn_va: u64,
+    a0: u64,
+) -> Result<u64, DispatchAction> needs { RunnerHostServices, RunnerBaseLayers } {
+    match invoke_guest_callback(h, fn_va, a0, 0u64, 0u64, 0u64) {
+        .Ok(r) => .Ok(r)
+        .Err(_) => {
+            let ps = meta_get_pending(h)
+            if !(ps is .None) {
+                meta_clear_pending(h)
+                return .Err(.Stop(move ps))
+            }
+            .Ok(0u64)
+        }
+    }
+}
+
+priv fn w1_legacy_drain_tss_dtors(
+    h: RunnerHandle,
+    ver: u16,
+) -> Option<DispatchAction> needs { RunnerHostServices, RunnerBaseLayers } {
+    for _ in 0u32..4u32 {
+        let called = false
+        let start_id = 0u64
+        while true {
+            let st = match take_w1_legacy_state(h) {
+                .Ok(s) => move s
+                .Err(act) => return .Some(act)
+            }
+            let next_opt = win32_msvcp_legacy.tss_take_next_dtor(mut st, ver, start_id)
+            put_w1_legacy_state(h, move st)
+            let .Some((dtor, addr, next_id)) = next_opt else { break }
+            start_id = next_id
+            called = true
+            if w1_legacy_call_cb(h, dtor, addr) is .Err(act) { return .Some(act) }
+        }
+        if !called { break }
+    }
+    .None
+}
+
+priv fn w1_legacy_cnd_wait(
+    h: RunnerHandle,
+    cnd_arg: u64,
+    mtx_arg: u64,
+    has_deadline: bool,
+    deadline_va: u64,
+) -> Result<i32, DispatchAction> needs { RunnerHostServices, RunnerBaseLayers } {
+    let st = match take_w1_legacy_state(h) {
+        .Ok(s) => move s
+        .Err(act) => return .Err(act)
+    }
+    let began = provide { RunnerMsvcpLegacyHost(share_runner_handle(h)) } {
+        win32_msvcp_legacy.leg_cnd_wait_begin(mut st, cnd_arg, mtx_arg)
+    }
+    put_w1_legacy_state(h, move st)
+    let .Some((slot, bgen, key)) = began else { return .Ok(4i32) }
+    let res = provide { RunnerMsvcpLegacyHost(share_runner_handle(h)) } {
+        win32_msvcp_legacy.leg_cnd_wait_spin(slot, bgen, mtx_arg, has_deadline, deadline_va)
+    }
+    let st2 = match take_w1_legacy_state(h) {
+        .Ok(s) => move s
+        .Err(act) => return .Err(act)
+    }
+    provide { RunnerMsvcpLegacyHost(share_runner_handle(h)) } {
+        win32_msvcp_legacy.leg_cnd_wait_end(mut st2, key)
+    }
+    put_w1_legacy_state(h, move st2)
+    .Ok(res)
+}
+
+priv fn w1_legacy_thunk_atexit_ver(tid: u32) -> Option<u32> {
+    if tid == win32_msvcp_legacy.THUNK_ATEXIT_DRAIN_80 { return .Some(80u32) }
+    if tid == win32_msvcp_legacy.THUNK_ATEXIT_DRAIN_90 { return .Some(90u32) }
+    if tid == win32_msvcp_legacy.THUNK_ATEXIT_DRAIN_100 { return .Some(100u32) }
+    if tid == win32_msvcp_legacy.THUNK_ATEXIT_DRAIN_110 { return .Some(110u32) }
+    if tid == win32_msvcp_legacy.THUNK_ATEXIT_DRAIN_120 { return .Some(120u32) }
+    if tid == win32_msvcp_legacy.THUNK_ATEXIT_DRAIN_140 { return .Some(140u32) }
+    if tid == win32_msvcp_legacy.THUNK_ATEXIT_DRAIN_WIN { return .Some(0u32) }
+    .None
+}
+
+priv fn try_dispatch_w1_legacy_thunk_unlocked(
+    h: RunnerHandle,
+    va: u64,
+    rcx: u64,
+) -> Option<DispatchAction> needs { RunnerHostServices, RunnerBaseLayers } {
+    let base = win32_msvcp_legacy.THUNK_BASE
+    if va < base || va >= win32_msvcp_legacy.THUNK_END || ((va - base) % BAND_STRIDE) != 0u64 {
+        return .None
+    }
+    let tid = ((va - base) / BAND_STRIDE).to_u32()
+    if w1_legacy_thunk_atexit_ver(tid) is .Some(ver) {
+        while true {
+            let st = match take_w1_legacy_state(h) {
+                .Ok(s) => move s
+                .Err(act) => return .Some(act)
+            }
+            let cb = win32_msvcp_legacy.leg_atexit_pop(mut st, ver)
+            put_w1_legacy_state(h, move st)
+            if cb == 0u64 { break }
+            if w1_legacy_call_cb(h, cb, 0u64) is .Err(act) { return .Some(act) }
+        }
+        return .Some(.Continue { rax: 0u64 })
+    }
+    if tid == win32_msvcp_legacy.THUNK_TSS_RUN_110 || tid == win32_msvcp_legacy.THUNK_TSS_RUN_120 {
+        let ver: u16 = if tid == win32_msvcp_legacy.THUNK_TSS_RUN_120 { 120u16 } else { 110u16 }
+        let st = match take_w1_legacy_state(h) {
+            .Ok(s) => move s
+            .Err(act) => return .Some(act)
+        }
+        let job_opt = win32_msvcp_legacy.tss_take_job(mut st, rcx)
+        put_w1_legacy_state(h, move st)
+        let .Some((entry, arg)) = job_opt else { return .Some(.Continue { rax: 0u64 }) }
+        let ret = match w1_legacy_call_cb(h, entry, arg) {
+            .Ok(r) => r & 0xFFFF_FFFFu64
+            .Err(act) => return .Some(act)
+        }
+        if w1_legacy_drain_tss_dtors(h, ver) is .Some(act) { return .Some(act) }
+        let st2 = match take_w1_legacy_state(h) {
+            .Ok(s) => move s
+            .Err(act) => return .Some(act)
+        }
+        provide { RunnerMsvcpLegacyHost(share_runner_handle(h)) } {
+            win32_msvcp_legacy.tss_finish_thread(mut st2, ver)
+        }
+        put_w1_legacy_state(h, move st2)
+        return .Some(.Continue { rax: ret })
+    }
+    if tid == win32_msvcp_legacy.THUNK_TSS_CLEANUP_110 || tid == win32_msvcp_legacy.THUNK_TSS_CLEANUP_120 {
+        let ver: u16 = if tid == win32_msvcp_legacy.THUNK_TSS_CLEANUP_120 { 120u16 } else { 110u16 }
+        if w1_legacy_drain_tss_dtors(h, ver) is .Some(act) { return .Some(act) }
+        let st = match take_w1_legacy_state(h) {
+            .Ok(s) => move s
+            .Err(act) => return .Some(act)
+        }
+        win32_msvcp_legacy.tss_finish_cleanup(mut st, ver)
+        put_w1_legacy_state(h, move st)
+        return .Some(.Continue { rax: 0u64 })
+    }
+    .None
+}
+
+priv fn dispatch_w1_msvcp_legacy_blocking(
+    h: RunnerHandle,
+    kind: u16,
+    rcx: u64, rdx: u64, r8: u64,
+) -> Option<DispatchAction> needs { RunnerHostServices, RunnerBaseLayers } {
+    if kind == win32_msvcp_legacy.OP_LEG_MTX_LOCK {
+        let r = provide { RunnerMsvcpLegacyHost(share_runner_handle(h)) } {
+            win32_msvcp_legacy.leg_mtx_lock(rcx)
+        }
+        return .Some(.Continue { rax: r.cast_unsigned().to_u64() })
+    }
+    if kind == win32_msvcp_legacy.OP_LEG_MTX_TIMEDLOCK {
+        let r = provide { RunnerMsvcpLegacyHost(share_runner_handle(h)) } {
+            win32_msvcp_legacy.leg_mtx_timedlock(rcx, rdx)
+        }
+        return .Some(.Continue { rax: r.cast_unsigned().to_u64() })
+    }
+    if kind == win32_msvcp_legacy.OP_LEG_DO_CALL {
+        provide { RunnerMsvcpLegacyHost(share_runner_handle(h)) } {
+            win32_msvcp_legacy.leg_do_call(rcx)
+        }
+        let ps = meta_get_pending(h)
+        if !(ps is .None) {
+            meta_clear_pending(h)
+            return .Some(.Stop(move ps))
+        }
+        return .Some(.Continue { rax: 0u64 })
+    }
+    if kind == win32_msvcp_legacy.OP_LEG_CND_WAIT {
+        return .Some(match w1_legacy_cnd_wait(h, rcx, rdx, false, 0u64) {
+            .Ok(r) => .Continue { rax: r.cast_unsigned().to_u64() }
+            .Err(act) => act
+        })
+    }
+    if kind == win32_msvcp_legacy.OP_LEG_CND_TIMEDWAIT {
+        if r8 == 0u64 { return .Some(.Continue { rax: 4u64 }) }
+        return .Some(match w1_legacy_cnd_wait(h, rcx, rdx, true, r8) {
+            .Ok(r) => .Continue { rax: r.cast_unsigned().to_u64() }
+            .Err(act) => act
+        })
+    }
+    if kind == win32_msvcp_legacy.OP_LEG_PAD_LAUNCH {
+        let started = provide { RunnerMsvcpLegacyHost(share_runner_handle(h)) } {
+            win32_msvcp_legacy.leg_pad_start(rcx, rdx)
+        }
+        if started {
+            let cnd = std.u64.wrapping_add(rcx, 8u64)
+            let mtx = std.u64.wrapping_add(rcx, 16u64)
+            while (try port_guest_mem.rd_u8(std.u64.wrapping_add(rcx, 24u64))).ok() == .Some(0u8) {
+                let wr = w1_legacy_cnd_wait(h, cnd, mtx, false, 0u64)
+                if wr is .Ok(0i32) {
+                    continue
+                }
+                if wr is .Ok(_) {
+                    break
+                }
+                return wr.err()
+            }
+        }
+        return .Some(.Continue { rax: 0u64 })
+    }
+    .None
+}
+
 priv fn dispatch_w1_msvcp_legacy(
     h: RunnerHandle,
     target: DispatchTarget,
@@ -332,16 +687,43 @@ priv fn dispatch_w1_msvcp_legacy(
     x0: u64, x1: u64, x2: u64, x3: u64,
     mut cpu: x86_cpu.Cpu,
 ) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
-    let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.w1.legacy) }) {
-        .Ready(s) => move s
-        .Init => {
-            let .Ok(s) = try win32_msvcp_legacy.MsvcpLegacyState.new() else {
-                std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.w1.legacy) }
-                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcp-legacy init failed" })
+    if try_dispatch_w1_legacy_thunk_unlocked(h, va, rcx) is .Some(act) {
+        return act
+    }
+    let st = match take_w1_legacy_state(h) {
+        .Ok(s) => move s
+        .Err(act) => return act
+    }
+    if win32_msvcp_legacy.versioned_spec_from_va(st, va) is .Some(spec) {
+        let k = spec.kind
+        if k == win32_msvcp_legacy.OP_TSS_THREAD_EXIT {
+            let ver16 = spec.ver
+            put_w1_legacy_state(h, move st)
+            if w1_legacy_drain_tss_dtors(h, ver16) is .Some(act) {
+                return act
             }
-            move s
+            match take_w1_legacy_state(h) {
+                .Ok(st2) => {
+                    win32_msvcp_legacy.tss_clear_thread(mut st2, ver16)
+                    put_w1_legacy_state(h, move st2)
+                }
+                .Err(_) => {}
+            }
+            return .Stop(.ThreadExit { code: (rcx & 0xFFFF_FFFFu64).to_u32() })
         }
-        .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-msvcp-legacy" })
+        if k == win32_msvcp_legacy.OP_LEG_MTX_LOCK
+            || k == win32_msvcp_legacy.OP_LEG_MTX_TIMEDLOCK
+            || k == win32_msvcp_legacy.OP_LEG_DO_CALL
+            || k == win32_msvcp_legacy.OP_LEG_CND_WAIT
+            || k == win32_msvcp_legacy.OP_LEG_CND_TIMEDWAIT
+            || k == win32_msvcp_legacy.OP_LEG_PAD_LAUNCH
+        {
+            put_w1_legacy_state(h, move st)
+            if dispatch_w1_msvcp_legacy_blocking(h, k, rcx, rdx, r8) is .Some(act) {
+                return act
+            }
+            return finish_opt_u64(h, target, .None)
+        }
     }
     let args = win32_msvcp_legacy.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
     let xmm = win32_msvcp_legacy.Win64XmmArgs.new(x0, x1, x2, x3)

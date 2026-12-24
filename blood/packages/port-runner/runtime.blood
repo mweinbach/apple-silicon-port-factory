@@ -5529,6 +5529,30 @@ priv fn dispatch_crt_call_body(
     }
 
     let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
+        if id == win32_crt.EXP_SETUSERMATHERR {
+            std.sync.Shared.with(h.inner) { ri_h =>
+                ri_h.atomics.crt_user_matherr.store(args.rcx, .Release)
+                ri_h.atomics.crt_user_matherr_dirty.store(1u32, .Release)
+            }
+            return .Continue { rax: 0u64 }
+        }
+        if id == win32_crt.EXP_CONFIGTHREADLOCALE {
+            let flag = args.i32(0u64)
+            let prev = std.sync.Shared.with(h.inner) { ri_h =>
+                ri_h.atomics.crt_thread_locale_mode.load(.Acquire).cast_signed()
+            }
+            if flag == 0i32 {
+                return .Continue { rax: prev.cast_unsigned().to_u64() }
+            }
+            if flag == win32_crt.CRT_ENABLE_PER_THREAD_LOCALE || flag == win32_crt.CRT_DISABLE_PER_THREAD_LOCALE {
+                std.sync.Shared.with(h.inner) { ri_h =>
+                    ri_h.atomics.crt_thread_locale_mode.store(flag.cast_unsigned(), .Release)
+                    ri_h.atomics.crt_thread_locale_dirty.store(1u32, .Release)
+                }
+                return .Continue { rax: prev.cast_unsigned().to_u64() }
+            }
+            return .Continue { rax: (-1i32).cast_unsigned().to_u64() }
+        }
         let name = win32_crt.export_name_by_id(id) ?? "#$id"
         emit_stderr_line("error: re-entrant ucrtbase.dll!$name while CrtState unavailable")
         return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant crt!$name" })
@@ -5540,6 +5564,7 @@ priv fn dispatch_crt_call_body(
         cpu.xmm_get(3u8).0,
     )
     let res = win32_crt.dispatch_crt_by_id_xmm(mut crt, id, args, xmm)
+    crt_reent_sync_after_dispatch(h, mut crt, id == win32_crt.EXP_SETUSERMATHERR || id == win32_crt.EXP_CONFIGTHREADLOCALE)
     put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
     if res.returns_xmm0 {
         cpu.xmm_set(0u8, res.xmm0, 0u64)

@@ -735,6 +735,17 @@ pub fn dispatch_by_id(
 
 /// Stateless re-entrant fast path for pure guest-memory queries/mutators when
 /// `port-runner`'s `MsvcpStreamsState` `LazyCell` is `.Busy` during a guest callback.
+pub fn copyfmt_info_from_va(mut state: MsvcpStreamsState, va: u64) -> Option<(u8, bool)> {
+    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else { return .None }
+    ensure_specs(mut state)
+    let idx = id.to_u64()
+    if idx >= state.specs_cache.len() { return .None }
+    let s = state.specs_cache[idx]
+    if s.op == OP_IOS_COPYFMT { return .Some((s.ver, false)) }
+    if s.op == OP_IOS_ASSIGN { return .Some((s.ver, true)) }
+    .None
+}
+
 pub fn try_dispatch_stateless(
     va: u64,
     rcx: u64,

@@ -30,7 +30,8 @@ priv const IOS_EV_ERASE: u64 = 0
 priv const IOS_EV_IMBUE: u64 = 1
 priv const IOS_EV_COPYFMT: u64 = 2
 
-// `ios_base` field offsets (72 bytes) + `basic_ios` extension (96 bytes)
+// `ios_base` field offsets (72 bytes) + `basic_ios` extension (96 bytes).
+// MSVC 6.0 places `_Stdstr` at `+0x40` and shifts the preceding fields down 8 B.
 priv const IOS_OFF_STDSTR: u64 = 0x08
 priv const IOS_OFF_STATE: u64 = 0x10
 priv const IOS_OFF_EXCEPT: u64 = 0x14
@@ -45,6 +46,16 @@ priv const IOS_OFF_TIE: u64 = 0x50
 priv const IOS_OFF_FILL: u64 = 0x58
 priv const IOS_BASE_SIZE: u64 = 72
 priv const BASIC_IOS_SIZE: u64 = 96
+
+priv fn ios_off_stdstr(ver: u8) -> u64 { if ver == 60u8 { 0x40u64 } else { IOS_OFF_STDSTR } }
+priv fn ios_off_state(ver: u8) -> u64 { if ver == 60u8 { 0x08u64 } else { IOS_OFF_STATE } }
+priv fn ios_off_except(ver: u8) -> u64 { if ver == 60u8 { 0x0Cu64 } else { IOS_OFF_EXCEPT } }
+priv fn ios_off_fmtfl(ver: u8) -> u64 { if ver == 60u8 { 0x10u64 } else { IOS_OFF_FMTFL } }
+priv fn ios_off_prec(ver: u8) -> u64 { if ver == 60u8 { 0x18u64 } else { IOS_OFF_PREC } }
+priv fn ios_off_wide(ver: u8) -> u64 { if ver == 60u8 { 0x20u64 } else { IOS_OFF_WIDE } }
+priv fn ios_off_arr(ver: u8) -> u64 { if ver == 60u8 { 0x28u64 } else { IOS_OFF_ARR } }
+priv fn ios_off_calls(ver: u8) -> u64 { if ver == 60u8 { 0x30u64 } else { IOS_OFF_CALLS } }
+priv fn ios_off_ploc(ver: u8) -> u64 { if ver == 60u8 { 0x38u64 } else { IOS_OFF_PLOC } }
 
 // `basic_streambuf` field offsets (104 B VC60/110+, 112 B VC80/90/100)
 priv const SB_OFF_GFIRST: u64 = 0x08
@@ -147,26 +158,27 @@ priv fn ios_base_ctor(state: MsvcpState, ios: u64) -> u64 needs { port_guest_mem
     ios
 }
 
-priv fn ios_base_init(state: MsvcpState, ios: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn ios_base_init(state: MsvcpState, ios: u64, ver: u8) needs { port_guest_mem.GuestMemSys } {
     if ios == 0 { return }
-    let _ = guest_write_u64(ios + IOS_OFF_STDSTR, 0)
-    let _ = guest_write_i32(ios + IOS_OFF_STATE, 0)
-    let _ = guest_write_i32(ios + IOS_OFF_EXCEPT, 0)
-    let _ = guest_write_i32(ios + IOS_OFF_FMTFL, FMT_DEFAULT)
-    let _ = guest_write_i64(ios + IOS_OFF_PREC, 6)
-    let _ = guest_write_i64(ios + IOS_OFF_WIDE, 0)
-    let _ = guest_write_u64(ios + IOS_OFF_ARR, 0)
-    let _ = guest_write_u64(ios + IOS_OFF_CALLS, 0)
-    let _ = guest_write_u64(ios + IOS_OFF_PLOC, state.meta.classic_locale)
+    let _ = guest_write_u64(ios + ios_off_stdstr(ver), 0)
+    let _ = guest_write_i32(ios + ios_off_state(ver), 0)
+    let _ = guest_write_i32(ios + ios_off_except(ver), 0)
+    let _ = guest_write_i32(ios + ios_off_fmtfl(ver), FMT_DEFAULT)
+    let _ = guest_write_i64(ios + ios_off_prec(ver), 6)
+    let _ = guest_write_i64(ios + ios_off_wide(ver), 0)
+    let _ = guest_write_u64(ios + ios_off_arr(ver), 0)
+    let _ = guest_write_u64(ios + ios_off_calls(ver), 0)
+    let _ = guest_write_u64(ios + ios_off_ploc(ver), state.meta.classic_locale)
 }
 
 priv fn ios_callfns(
     mut state: MsvcpState,
     ios: u64,
     ev: u64,
+    ver: u8,
 ) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
     if ios == 0 { return }
-    let node = guest_read_u64(ios + IOS_OFF_CALLS) ?? 0
+    let node = guest_read_u64(ios + ios_off_calls(ver)) ?? 0
     while node != 0 {
         let next = guest_read_u64(node + 0) ?? 0
         let idx = (guest_read_i32(node + 8) ?? 0).to_i64().cast_unsigned()
@@ -181,36 +193,38 @@ priv fn ios_callfns(
 priv fn ios_base_tidy(
     mut state: MsvcpState,
     ios: u64,
+    ver: u8,
 ) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
     if ios == 0 { return }
-    ios_callfns(mut state, ios, IOS_EV_ERASE)
-    let arr = guest_read_u64(ios + IOS_OFF_ARR) ?? 0
+    ios_callfns(mut state, ios, IOS_EV_ERASE, ver)
+    let arr = guest_read_u64(ios + ios_off_arr(ver)) ?? 0
     while arr != 0 {
         let next = guest_read_u64(arr) ?? 0
         host_free(mut state, arr)
         arr = next
     }
-    let _ = guest_write_u64(ios + IOS_OFF_ARR, 0)
-    let node = guest_read_u64(ios + IOS_OFF_CALLS) ?? 0
+    let _ = guest_write_u64(ios + ios_off_arr(ver), 0)
+    let node = guest_read_u64(ios + ios_off_calls(ver)) ?? 0
     while node != 0 {
         let next = guest_read_u64(node) ?? 0
         host_free(mut state, node)
         node = next
     }
-    let _ = guest_write_u64(ios + IOS_OFF_CALLS, 0)
-    let ploc = guest_read_u64(ios + IOS_OFF_PLOC) ?? 0
+    let _ = guest_write_u64(ios + ios_off_calls(ver), 0)
+    let ploc = guest_read_u64(ios + ios_off_ploc(ver)) ?? 0
     if ploc != 0 && ploc != state.meta.classic_locale {
         host_free(mut state, ploc)
     }
-    let _ = guest_write_u64(ios + IOS_OFF_PLOC, 0)
+    let _ = guest_write_u64(ios + ios_off_ploc(ver), 0)
 }
 
 priv fn ios_base_dtor(
     mut state: MsvcpState,
     ios: u64,
+    ver: u8,
 ) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
     if ios == 0 { return }
-    let sid = guest_read_u64(ios + IOS_OFF_STDSTR) ?? 0
+    let sid = guest_read_u64(ios + ios_off_stdstr(ver)) ?? 0
     if sid != 0 {
         let cur = state.std_stream_refs.get_cloned(sid) ?? 0
         if cur > 1 {
@@ -218,14 +232,14 @@ priv fn ios_base_dtor(
             return
         }
         let _ = state.std_stream_refs.remove(sid)
-        let _ = guest_write_u64(ios + IOS_OFF_STDSTR, 0)
+        let _ = guest_write_u64(ios + ios_off_stdstr(ver), 0)
     }
-    ios_base_tidy(mut state, ios)
+    ios_base_tidy(mut state, ios, ver)
 }
 
-priv fn ios_base_addstd(mut state: MsvcpState, ios: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn ios_base_addstd(mut state: MsvcpState, ios: u64, ver: u8) needs { port_guest_mem.GuestMemSys } {
     if ios == 0 { return }
-    let sid = guest_read_u64(ios + IOS_OFF_STDSTR) ?? 0
+    let sid = guest_read_u64(ios + ios_off_stdstr(ver)) ?? 0
     if sid != 0 {
         let cur = state.std_stream_refs.get_cloned(sid) ?? 1
         state.std_stream_refs.insert(sid, cur + 1)
@@ -233,18 +247,18 @@ priv fn ios_base_addstd(mut state: MsvcpState, ios: u64) needs { port_guest_mem.
     }
     let new_id = state.next_std_stream_id
     state.next_std_stream_id += 1
-    let _ = guest_write_u64(ios + IOS_OFF_STDSTR, new_id)
+    let _ = guest_write_u64(ios + ios_off_stdstr(ver), new_id)
     state.std_stream_refs.insert(new_id, 1)
 }
 
-priv fn ios_rdstate(ios: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn ios_rdstate(ios: u64, ver: u8) -> i32 needs { port_guest_mem.GuestMemSys } {
     if ios == 0 { return 0 }
-    guest_read_i32(ios + IOS_OFF_STATE) ?? 0
+    guest_read_i32(ios + ios_off_state(ver)) ?? 0
 }
 
-priv fn ios_except(ios: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn ios_except(ios: u64, ver: u8) -> i32 needs { port_guest_mem.GuestMemSys } {
     if ios == 0 { return 0 }
-    guest_read_i32(ios + IOS_OFF_EXCEPT) ?? 0
+    guest_read_i32(ios + ios_off_except(ver)) ?? 0
 }
 
 priv fn ios_failure_message(hit: i32) -> str {
@@ -262,7 +276,7 @@ priv fn ios_check_throw(
     ios: u64,
     ver: u8,
 ) -> Option<MsvcpOutcome> needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
-    let hit = ios_rdstate(ios) & ios_except(ios)
+    let hit = ios_rdstate(ios, ver) & ios_except(ios, ver)
     if hit == 0 { return .None }
     let msg = ios_failure_message(hit)
     let cat = state.meta.cat_iostream
@@ -276,7 +290,7 @@ priv fn ios_clear(
     ver: u8,
 ) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
     if ios == 0 { return .Return(0) }
-    let _ = guest_write_i32(ios + IOS_OFF_STATE, new_state & 0x17)
+    let _ = guest_write_i32(ios + ios_off_state(ver), new_state & 0x17)
     if ios_check_throw(mut state, ios, ver) is .Some(err) {
         return move err
     }
@@ -289,7 +303,7 @@ priv fn ios_setstate(
     add_bits: i32,
     ver: u8,
 ) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
-    let cur = ios_rdstate(ios)
+    let cur = ios_rdstate(ios, ver)
     ios_clear(mut state, ios, cur | add_bits, ver)
 }
 
@@ -300,37 +314,37 @@ priv fn ios_set_exceptions(
     ver: u8,
 ) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
     if ios == 0 { return .Return(0) }
-    let _ = guest_write_i32(ios + IOS_OFF_EXCEPT, mask & 0x17)
-    ios_clear(mut state, ios, ios_rdstate(ios), ver)
+    let _ = guest_write_i32(ios + ios_off_except(ver), mask & 0x17)
+    ios_clear(mut state, ios, ios_rdstate(ios, ver), ver)
 }
 
-priv fn ios_flags_get(ios: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
-    guest_read_i32(ios + IOS_OFF_FMTFL) ?? FMT_DEFAULT
+priv fn ios_flags_get(ios: u64, ver: u8) -> i32 needs { port_guest_mem.GuestMemSys } {
+    guest_read_i32(ios + ios_off_fmtfl(ver)) ?? FMT_DEFAULT
 }
 
-priv fn ios_flags_set(ios: u64, nf: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
-    let old = ios_flags_get(ios)
-    let _ = guest_write_i32(ios + IOS_OFF_FMTFL, nf)
+priv fn ios_flags_set(ios: u64, nf: i32, ver: u8) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let old = ios_flags_get(ios, ver)
+    let _ = guest_write_i32(ios + ios_off_fmtfl(ver), nf)
     old
 }
 
-priv fn ios_width_get(ios: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
-    guest_read_i64(ios + IOS_OFF_WIDE) ?? 0
+priv fn ios_width_get(ios: u64, ver: u8) -> i64 needs { port_guest_mem.GuestMemSys } {
+    guest_read_i64(ios + ios_off_wide(ver)) ?? 0
 }
 
-priv fn ios_width_set(ios: u64, nw: i64) -> i64 needs { port_guest_mem.GuestMemSys } {
-    let old = ios_width_get(ios)
-    let _ = guest_write_i64(ios + IOS_OFF_WIDE, nw)
+priv fn ios_width_set(ios: u64, nw: i64, ver: u8) -> i64 needs { port_guest_mem.GuestMemSys } {
+    let old = ios_width_get(ios, ver)
+    let _ = guest_write_i64(ios + ios_off_wide(ver), nw)
     old
 }
 
-priv fn ios_prec_get(ios: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
-    guest_read_i64(ios + IOS_OFF_PREC) ?? 6
+priv fn ios_prec_get(ios: u64, ver: u8) -> i64 needs { port_guest_mem.GuestMemSys } {
+    guest_read_i64(ios + ios_off_prec(ver)) ?? 6
 }
 
-priv fn ios_prec_set(ios: u64, np: i64) -> i64 needs { port_guest_mem.GuestMemSys } {
-    let old = ios_prec_get(ios)
-    let _ = guest_write_i64(ios + IOS_OFF_PREC, np)
+priv fn ios_prec_set(ios: u64, np: i64, ver: u8) -> i64 needs { port_guest_mem.GuestMemSys } {
+    let old = ios_prec_get(ios, ver)
+    let _ = guest_write_i64(ios + ios_off_prec(ver), np)
     old
 }
 
@@ -339,39 +353,41 @@ priv fn ios_register_callback(
     ios: u64,
     pfn: u64,
     idx: i32,
+    ver: u8,
 ) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
     if ios == 0 { return }
     let .Some(node) = host_alloc(mut state, 24, true) else { return }
-    let head = guest_read_u64(ios + IOS_OFF_CALLS) ?? 0
+    let head = guest_read_u64(ios + ios_off_calls(ver)) ?? 0
     let _ = guest_write_u64(node + 0, head)
     let _ = guest_write_i32(node + 8, idx)
     let _ = guest_write_u64(node + 16, pfn)
-    let _ = guest_write_u64(ios + IOS_OFF_CALLS, node)
+    let _ = guest_write_u64(ios + ios_off_calls(ver), node)
 }
 
 priv fn ios_findarr(
     mut state: MsvcpState,
     ios: u64,
     idx: i32,
+    ver: u8,
 ) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
     if ios == 0 { return 0 }
-    let cur = guest_read_u64(ios + IOS_OFF_ARR) ?? 0
+    let cur = guest_read_u64(ios + ios_off_arr(ver)) ?? 0
     while cur != 0 {
         if (guest_read_i32(cur + 8) ?? -1) == idx {
             return cur
         }
         cur = guest_read_u64(cur) ?? 0
     }
-    let .Some(node) = host_alloc(mut state, 32, true) else { return 0 }
-    let head = guest_read_u64(ios + IOS_OFF_ARR) ?? 0
+    let .Some(node) = host_alloc(mut state, 24, true) else { return 0 }
+    let head = guest_read_u64(ios + ios_off_arr(ver)) ?? 0
     let _ = guest_write_u64(node + 0, head)
     let _ = guest_write_i32(node + 8, idx)
-    let _ = guest_write_u64(ios + IOS_OFF_ARR, node)
+    let _ = guest_write_u64(ios + ios_off_arr(ver), node)
     node
 }
 
-priv fn ios_getloc(state: MsvcpState, ios: u64, out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
-    let ploc = if ios != 0 { guest_read_u64(ios + IOS_OFF_PLOC) ?? 0 } else { 0 }
+priv fn ios_getloc(state: MsvcpState, ios: u64, out_va: u64, ver: u8) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let ploc = if ios != 0 { guest_read_u64(ios + ios_off_ploc(ver)) ?? 0 } else { 0 }
     locale_ctor_copy(state, out_va, if ploc != 0 { ploc } else { state.meta.classic_locale })
 }
 
@@ -380,19 +396,20 @@ priv fn ios_imbue(
     ios: u64,
     out_va: u64,
     new_loc: u64,
+    ver: u8,
 ) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
-    let _ = ios_getloc(state, ios, out_va)
+    let _ = ios_getloc(state, ios, out_va, ver)
     if ios != 0 && new_loc != 0 {
         let imp = guest_read_u64(new_loc) ?? state.meta.classic_locimp
         if host_alloc(mut state, 8, false) is .Some(slot) {
             let _ = guest_write_u64(slot, imp)
-            let old = guest_read_u64(ios + IOS_OFF_PLOC) ?? 0
+            let old = guest_read_u64(ios + ios_off_ploc(ver)) ?? 0
             if old != 0 && old != state.meta.classic_locale {
                 host_free(mut state, old)
             }
-            let _ = guest_write_u64(ios + IOS_OFF_PLOC, slot)
+            let _ = guest_write_u64(ios + ios_off_ploc(ver), slot)
         }
-        ios_callfns(mut state, ios, IOS_EV_IMBUE)
+        ios_callfns(mut state, ios, IOS_EV_IMBUE, ver)
     }
     out_va
 }
@@ -402,16 +419,17 @@ priv fn basic_ios_init(
     ios: u64,
     sb: u64,
     isstd: bool,
+    ver: u8,
 ) needs { port_guest_mem.GuestMemSys } {
     if ios == 0 { return }
     let _ = guest_zero(ios, BASIC_IOS_SIZE)
     let _ = guest_write_u64(ios, state.meta.vt_ios_base)
-    ios_base_init(state, ios)
+    ios_base_init(state, ios, ver)
     let _ = guest_write_u64(ios + IOS_OFF_STRBUF, sb)
     let _ = guest_write_u64(ios + IOS_OFF_TIE, 0)
     let _ = guest_write_u16(ios + IOS_OFF_FILL, 0x20u16)
     if sb == 0 {
-        let _ = guest_write_i32(ios + IOS_OFF_STATE, IOS_BADBIT)
+        let _ = guest_write_i32(ios + ios_off_state(ver), IOS_BADBIT)
     }
     let _ = isstd
 }
@@ -568,6 +586,24 @@ priv fn sb_pbump(sb: u64, off: i32, elem_size: u64) needs { port_guest_mem.Guest
     let _ = guest_write_i32(s_cnt, c - off)
 }
 
+// Map canonical VC100+ `basic_streambuf` vtable slot (`0..=14`) to the physical
+// slot of an external (non-`win32_msvcp`) vtable for `ver`:
+// - VC60: omits `_Lock`/`_Unlock` (slots 3..=14 shift down by 2).
+// - VC80/90: omits `_Lock`/`_Unlock` and inserts `_Xsgetn_s` at slot 7 (3..=8 -> -2, 9..=14 -> -1).
+// - VC100+: identity.
+priv fn sb_vslot_for_ver(ver: u8, slot: u64) -> Option<u64> {
+    if ver >= 100u8 || slot == 0u64 { return .Some(slot) }
+    if slot == SB_SLOT_LOCK || slot == SB_SLOT_UNLOCK { return .None }
+    if ver == 60u8 {
+        return .Some(if slot >= 3u64 { slot - 2u64 } else { slot })
+    }
+    if ver == 80u8 || ver == 90u8 {
+        if slot >= SB_SLOT_XSPUTN { return .Some(slot - 1u64) }
+        return .Some(if slot >= 3u64 { slot - 2u64 } else { slot })
+    }
+    .Some(slot)
+}
+
 priv fn sb_dispatch_vslot(
     mut state: MsvcpState,
     sb: u64,
@@ -580,7 +616,14 @@ priv fn sb_dispatch_vslot(
     if sb == 0 { return .None }
     let vt = guest_read_u64(sb) ?? 0
     if vt == 0 { return .None }
-    let fn_va = guest_read_u64(vt + slot * 8) ?? 0
+    let fn0 = guest_read_u64(vt) ?? 0
+    let phys_slot = if thunk_vtable_id_from_token(fn0).is_some() {
+        slot
+    } else {
+        let .Some(s) = sb_vslot_for_ver(state.active_ver, slot) else { return .Some(0) }
+        s
+    }
+    let fn_va = guest_read_u64(vt + phys_slot * 8) ?? 0
     if fn_va == 0 { return .None }
     if thunk_vtable_id_from_token(fn_va) is .Some(tid) {
         return dispatch_fixed_vthunk(mut state, tid, sb, a1, a2, a3, a4).to_rax()
@@ -1509,8 +1552,8 @@ priv fn ostream_ctor(
         let off = ostream_default_ios_off(ver)
         let _ = guest_zero(this_va, off + BASIC_IOS_SIZE)
         let _ = guest_write_u64(this_va, if off == 8 { state.meta.vb_off_8 } else { state.meta.vb_off_16 })
-        basic_ios_init(state, this_va + off, sb, isstd)
-        if isstd { ios_base_addstd(mut state, this_va + off) }
+        basic_ios_init(state, this_va + off, sb, isstd, ver)
+        if isstd { ios_base_addstd(mut state, this_va + off, ver) }
     }
     this_va
 }
@@ -1521,7 +1564,7 @@ priv fn ostream_vbase_dtor(
     ver: u8,
 ) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
     let ios = stream_ios_base(this_va, ostream_default_ios_off(ver))
-    ios_base_dtor(mut state, ios)
+    ios_base_dtor(mut state, ios, ver)
 }
 
 priv fn ostream_write_ascii_padded(
@@ -1535,11 +1578,11 @@ priv fn ostream_write_ascii_padded(
     let sb = basic_ios_rdbuf(ios)
     if sb != 0 { let _ = sb_dispatch_vslot(mut state, sb, SB_SLOT_LOCK, 0, 0, 0, 0) }
     let err: i32 = 0
-    if ios_rdstate(ios) == 0 && sb != 0 {
+    if ios_rdstate(ios, ver) == 0 && sb != 0 {
         let raw = std.bytes.of_str(text)
-        let w = ios_width_get(ios)
+        let w = ios_width_get(ios, ver)
         let pad: u64 = if w > 0 && w.cast_unsigned() > raw.len() { w.cast_unsigned() - raw.len() } else { 0 }
-        let left = (ios_flags_get(ios) & FMT_ADJUSTFIELD) == FMT_LEFT
+        let left = (ios_flags_get(ios, ver) & FMT_ADJUSTFIELD) == FMT_LEFT
         let fill = basic_ios_fill_get(ios, elem_size)
         if !left {
             for _ in 0u64..pad {
@@ -1565,10 +1608,10 @@ priv fn ostream_write_ascii_padded(
                 }
             }
         }
-        let _ = ios_width_set(ios, 0)
+        let _ = ios_width_set(ios, 0, ver)
     }
-    let ns = ios_rdstate(ios) | err
-    let _ = guest_write_i32(ios + IOS_OFF_STATE, ns)
+    let ns = ios_rdstate(ios, ver) | err
+    let _ = guest_write_i32(ios + ios_off_state(ver), ns)
     if sb != 0 { let _ = sb_dispatch_vslot(mut state, sb, SB_SLOT_UNLOCK, 0, 0, 0, 0) }
     if ios_check_throw(mut state, ios, ver) is .Some(t) { return move t }
     .Return(stream)
@@ -1587,7 +1630,7 @@ priv fn ostream_insert_sb(
     let err: i32 = 0
     if src_sb == 0 {
         err = IOS_BADBIT
-    } else if ios_rdstate(ios) == 0 && sb != 0 {
+    } else if ios_rdstate(ios, ver) == 0 && sb != 0 {
         let copied = false
         loop {
             let c = sb_sgetc(mut state, src_sb, elem_size)
@@ -1604,9 +1647,9 @@ priv fn ostream_insert_sb(
             err = IOS_FAILBIT
         }
     }
-    let _ = ios_width_set(ios, 0)
-    let ns = ios_rdstate(ios) | err
-    let _ = guest_write_i32(ios + IOS_OFF_STATE, ns)
+    let _ = ios_width_set(ios, 0, ver)
+    let ns = ios_rdstate(ios, ver) | err
+    let _ = guest_write_i32(ios + ios_off_state(ver), ns)
     if sb != 0 { let _ = sb_dispatch_vslot(mut state, sb, SB_SLOT_UNLOCK, 0, 0, 0, 0) }
     if ios_check_throw(mut state, ios, ver) is .Some(t) { return move t }
     .Return(stream)
@@ -1623,7 +1666,7 @@ priv fn ostream_flush(
         let _ = sb_dispatch_vslot(mut state, sb, SB_SLOT_LOCK, 0, 0, 0, 0)
         let rc = (sb_dispatch_vslot(mut state, sb, SB_SLOT_SYNC, 0, 0, 0, 0) ?? 0).to_u32().cast_signed()
         if rc == -1 {
-            let _ = guest_write_i32(ios + IOS_OFF_STATE, ios_rdstate(ios) | IOS_BADBIT)
+            let _ = guest_write_i32(ios + ios_off_state(ver), ios_rdstate(ios, ver) | IOS_BADBIT)
         }
         let _ = sb_dispatch_vslot(mut state, sb, SB_SLOT_UNLOCK, 0, 0, 0, 0)
         if ios_check_throw(mut state, ios, ver) is .Some(t) { return move t }
@@ -1637,12 +1680,12 @@ priv fn ostream_osfx(
     ver: u8,
 ) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
     let ios = stream_ios_base(stream, ostream_default_ios_off(ver))
-    if ios_rdstate(ios) == 0 && (ios_flags_get(ios) & FMT_UNITBUF) != 0 {
+    if ios_rdstate(ios, ver) == 0 && (ios_flags_get(ios, ver) & FMT_UNITBUF) != 0 {
         let sb = basic_ios_rdbuf(ios)
         if sb != 0 {
             let rc = (sb_dispatch_vslot(mut state, sb, SB_SLOT_SYNC, 0, 0, 0, 0) ?? 0).to_u32().cast_signed()
             if rc == -1 {
-                let _ = guest_write_i32(ios + IOS_OFF_STATE, ios_rdstate(ios) | IOS_BADBIT)
+                let _ = guest_write_i32(ios + ios_off_state(ver), ios_rdstate(ios, ver) | IOS_BADBIT)
             }
         }
     }
@@ -1659,10 +1702,10 @@ priv fn ostream_write(
     let ios = stream_ios_base(stream, ostream_default_ios_off(ver))
     let sb = basic_ios_rdbuf(ios)
     if sb != 0 { let _ = sb_dispatch_vslot(mut state, sb, SB_SLOT_LOCK, 0, 0, 0, 0) }
-    if ios_rdstate(ios) == 0 && sb != 0 && count > 0 {
+    if ios_rdstate(ios, ver) == 0 && sb != 0 && count > 0 {
         let put = (sb_dispatch_vslot(mut state, sb, SB_SLOT_XSPUTN, src, count.cast_unsigned(), 0, 0) ?? 0).cast_signed()
         if put < count {
-            let _ = guest_write_i32(ios + IOS_OFF_STATE, ios_rdstate(ios) | IOS_BADBIT)
+            let _ = guest_write_i32(ios + ios_off_state(ver), ios_rdstate(ios, ver) | IOS_BADBIT)
         }
     }
     if sb != 0 { let _ = sb_dispatch_vslot(mut state, sb, SB_SLOT_UNLOCK, 0, 0, 0, 0) }
@@ -1680,9 +1723,9 @@ priv fn ostream_put(
     let ios = stream_ios_base(stream, ostream_default_ios_off(ver))
     let sb = basic_ios_rdbuf(ios)
     if sb != 0 { let _ = sb_dispatch_vslot(mut state, sb, SB_SLOT_LOCK, 0, 0, 0, 0) }
-    if ios_rdstate(ios) == 0 && sb != 0 {
+    if ios_rdstate(ios, ver) == 0 && sb != 0 {
         if sb_is_eof(sb_sputc(mut state, sb, ch, elem_size), elem_size) {
-            let _ = guest_write_i32(ios + IOS_OFF_STATE, ios_rdstate(ios) | IOS_BADBIT)
+            let _ = guest_write_i32(ios + ios_off_state(ver), ios_rdstate(ios, ver) | IOS_BADBIT)
         }
     }
     if sb != 0 { let _ = sb_dispatch_vslot(mut state, sb, SB_SLOT_UNLOCK, 0, 0, 0, 0) }
@@ -1699,7 +1742,7 @@ priv fn ostream_insert_complex(
     ver: u8,
 ) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
     let ios = stream_ios_base(stream, ostream_default_ios_off(ver))
-    let prec = ios_prec_get(ios)
+    let prec = ios_prec_get(ios, ver)
     let (re, im) = cpx_read(cpx_va, is_f32)
     let s: str = "("
     s.push(format_f64_general(re, prec))
@@ -1731,8 +1774,8 @@ priv fn istream_ctor(
         let _ = guest_zero(this_va, off + BASIC_IOS_SIZE)
         let _ = guest_write_u64(this_va, if off == 16 { state.meta.vb_off_16 } else { state.meta.vb_off_24 })
         let _ = guest_write_i64(this_va + 8, 0)
-        basic_ios_init(state, this_va + off, sb, isstd)
-        if isstd { ios_base_addstd(mut state, this_va + off) }
+        basic_ios_init(state, this_va + off, sb, isstd, ver)
+        if isstd { ios_base_addstd(mut state, this_va + off, ver) }
     }
     this_va
 }
@@ -1743,7 +1786,7 @@ priv fn istream_vbase_dtor(
     ver: u8,
 ) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
     let ios = stream_ios_base(this_va, istream_default_ios_off(ver))
-    ios_base_dtor(mut state, ios)
+    ios_base_dtor(mut state, ios, ver)
 }
 
 priv fn istream_read_impl(
@@ -1758,12 +1801,12 @@ priv fn istream_read_impl(
     let _ = guest_write_i64(stream + 8, 0)
     if sb != 0 { let _ = sb_dispatch_vslot(mut state, sb, SB_SLOT_LOCK, 0, 0, 0, 0) }
     if sb == 0 {
-        let _ = guest_write_i32(ios + IOS_OFF_STATE, ios_rdstate(ios) | IOS_FAILBIT)
-    } else if ios_rdstate(ios) == 0 && count > 0 {
+        let _ = guest_write_i32(ios + ios_off_state(ver), ios_rdstate(ios, ver) | IOS_FAILBIT)
+    } else if ios_rdstate(ios, ver) == 0 && count > 0 {
         let got = (sb_dispatch_vslot(mut state, sb, SB_SLOT_XSGETN, dst, count.cast_unsigned(), 0, 0) ?? 0).cast_signed()
         let _ = guest_write_i64(stream + 8, got)
         if got < count {
-            let _ = guest_write_i32(ios + IOS_OFF_STATE, ios_rdstate(ios) | IOS_EOFBIT | IOS_FAILBIT)
+            let _ = guest_write_i32(ios + ios_off_state(ver), ios_rdstate(ios, ver) | IOS_EOFBIT | IOS_FAILBIT)
         }
     }
     if sb != 0 { let _ = sb_dispatch_vslot(mut state, sb, SB_SLOT_UNLOCK, 0, 0, 0, 0) }
@@ -1783,11 +1826,11 @@ priv fn istream_readsome(
     if sb != 0 { let _ = sb_dispatch_vslot(mut state, sb, SB_SLOT_LOCK, 0, 0, 0, 0) }
     let deferred_err: Option<MsvcpOutcome> = .None
     if sb == 0 {
-        let _ = guest_write_i32(ios + IOS_OFF_STATE, ios_rdstate(ios) | IOS_FAILBIT)
-    } else if ios_rdstate(ios) == 0 {
+        let _ = guest_write_i32(ios + ios_off_state(ver), ios_rdstate(ios, ver) | IOS_FAILBIT)
+    } else if ios_rdstate(ios, ver) == 0 {
         let avail = sb_in_avail(mut state, sb)
         if avail < 0 {
-            let _ = guest_write_i32(ios + IOS_OFF_STATE, ios_rdstate(ios) | IOS_EOFBIT)
+            let _ = guest_write_i32(ios + ios_off_state(ver), ios_rdstate(ios, ver) | IOS_EOFBIT)
         } else if avail > 0 && count > 0 {
             let want = if avail < count { avail } else { count }
             deferred_err = istream_read_impl(mut state, stream, dst, want, ver)
@@ -1826,8 +1869,8 @@ priv fn istream_extract_char(
     let ios = stream_ios_base(stream, istream_default_ios_off(ver))
     let sb = basic_ios_rdbuf(ios)
     let err: i32 = 0
-    if ios_rdstate(ios) == 0 && sb != 0 {
-        if (ios_flags_get(ios) & FMT_SKIPWS) != 0 {
+    if ios_rdstate(ios, ver) == 0 && sb != 0 {
+        if (ios_flags_get(ios, ver) & FMT_SKIPWS) != 0 {
             let _ = istream_skip_ws(mut state, sb, elem_size)
         }
         let c = sb_sbumpc(mut state, sb, elem_size)
@@ -1883,13 +1926,13 @@ priv fn istream_extract_uint(
     let ios = stream_ios_base(stream, istream_default_ios_off(ver))
     let sb = basic_ios_rdbuf(ios)
     let err: i32 = 0
-    if ios_rdstate(ios) == 0 && sb != 0 {
-        if (ios_flags_get(ios) & FMT_SKIPWS) != 0 {
+    if ios_rdstate(ios, ver) == 0 && sb != 0 {
+        if (ios_flags_get(ios, ver) & FMT_SKIPWS) != 0 {
             if istream_skip_ws(mut state, sb, elem_size) {
                 err = err | IOS_EOFBIT
             }
         }
-        let bf = ios_flags_get(ios) & FMT_BASEFIELD
+        let bf = ios_flags_get(ios, ver) & FMT_BASEFIELD
         let base: u64 = if bf == FMT_HEX { 16 } else if bf == FMT_OCT { 8 } else { 10 }
         let neg = false
         let first = sb_sgetc(mut state, sb, elem_size)
@@ -1945,8 +1988,8 @@ priv fn istream_extract_float(
     let ios = stream_ios_base(stream, istream_default_ios_off(ver))
     let sb = basic_ios_rdbuf(ios)
     let err: i32 = 0
-    if ios_rdstate(ios) == 0 && sb != 0 {
-        if (ios_flags_get(ios) & FMT_SKIPWS) != 0 {
+    if ios_rdstate(ios, ver) == 0 && sb != 0 {
+        if (ios_flags_get(ios, ver) & FMT_SKIPWS) != 0 {
             if istream_skip_ws(mut state, sb, elem_size) { err = err | IOS_EOFBIT }
         }
         let buf = std.bytes.Bytes.new()
@@ -2016,7 +2059,7 @@ priv fn strstream_ctor(
             buf
         }
         let _ = strsb_ctor_buf(state, sb_va, buf, count, pstart, false, 60u8)
-        basic_ios_init(state, ios_va, sb_va, false)
+        basic_ios_init(state, ios_va, sb_va, false, 60u8)
     }
     stream
 }

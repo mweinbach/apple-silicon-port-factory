@@ -667,6 +667,20 @@ test "env splitpath cp932 locale mbcs heap aligned and process" {
                 assert arg_i32(dispatch_by_name(mut sys, mut crt, "system", args4(buf + 1312u64, 0u64, 0u64, 0u64), xmm0_none()).rax) == -1i32
                 assert get_errno(mut crt) == ENOSYS
                 assert dispatch_by_name(mut sys, mut crt, "system", args0(), xmm0_none()).rax == 0u64
+
+                // Safe probe helpers reject null, overflow, and unterminated spans.
+                assert probe_rd_u64(0u64).is_none()
+                assert probe_read_cstr_bytes(0u64, 16u64).is_none()
+                assert !probe_span_writable(0u64, 8u64)
+                assert !probe_span_writable(std.u64.MAX - 2u64, 8u64)
+                assert probe_span_writable(buf, 0u64)
+                assert probe_span_writable(buf, 32u64)
+                t_put_cstr(buf + 1600u64, ".H")
+                assert probe_read_cstr_bytes(buf + 1600u64, 2u64).is_none()
+                assert probe_read_cstr_bytes(buf + 1600u64, 3u64) is .Some(bv) && bv.len() == 2u64
+                assert ucrt_undname_ex(buf + 1616u64, buf + 1600u64, 8i32, 0u64, 0u32) == buf + 1616u64
+                assert t_get_cstr(buf + 1616u64) == "int"
+                assert ucrt_undname_ex(buf + 1616u64, 0u64, 8i32, 0u64, 0u32) == 0u64
             }
         }
     }

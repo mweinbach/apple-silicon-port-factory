@@ -920,6 +920,48 @@ pub fn read_cstr_bytes_bounded(addr: u64, max_bytes: u64) -> Option<Vec<u8>> nee
     (try win32_rt_base.read_cstr_bytes(addr, max_bytes)).ok()
 }
 
+pub fn probe_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 8u64) { return .None }
+    let out = 0u64
+    for i in 0u64..8u64 {
+        let .Ok(b) = try port_guest_mem.probe_ld8(addr + i) else { return .None }
+        out = out | (b.to_u64() << (i * 8u64))
+    }
+    .Some(out)
+}
+
+pub fn probe_read_cstr_bytes(addr: u64, max_bytes: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    let out: Vec<u8> = Vec.new()
+    for i in 0u64..max_bytes {
+        let .Some(cur) = checked_add64(addr, i) else { return .None }
+        let .Ok(b) = try port_guest_mem.probe_ld8(cur) else { return .None }
+        if b == 0u8 { return .Some(move out) }
+        out.push(b)
+    }
+    .None
+}
+
+pub fn probe_span_writable(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if !span_ok(addr, len) { return false }
+    let end = addr + len - 1u64
+    let cur = addr
+    while true {
+        let .Ok(orig) = try port_guest_mem.probe_ld8(cur) else { return false }
+        if port_guest_mem.GuestMemSys.probe_st8(cur, orig) != 0i32 { return false }
+        if cur >= end { return true }
+        let .Some(adv) = checked_add64(cur - (cur & 4095u64), 4096u64) else { return false }
+        cur = if adv > end { end } else { adv }
+    }
+    true
+}
+
+pub fn probe_wr_bytes(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !probe_span_writable(addr, src.len()) { return false }
+    wr_bytes(addr, src)
+}
+
 pub fn read_cstr_lossy(addr: u64, max_bytes: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
     (try win32_rt_base.read_cstr_u8_lossy(addr, max_bytes)).ok()
 }

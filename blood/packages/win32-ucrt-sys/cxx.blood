@@ -692,11 +692,12 @@ pub fn ucrt_std_type_info_name(
     root_va: u64,
 ) -> u64 needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
     if !span_ok(data_va, 8u64) { return 0u64 }
-    let cached = rd_u64(data_va) ?? 0u64
+    let .Some(cached) = probe_rd_u64(data_va) else { return 0u64 }
     if cached != 0u64 { return cached }
     if root_va == 0u64 || !span_ok(root_va, 16u64) { return 0u64 }
     let .Some(raw_va) = checked_add64(data_va, TYPE_NAME_OFFSET) else { return 0u64 }
-    let .Some(raw) = read_cstr_bytes_bounded(raw_va, MAX_STR_SCAN) else { return 0u64 }
+    let .Some(raw) = probe_read_cstr_bytes(raw_va, MAX_STR_SCAN) else { return 0u64 }
+    if !probe_span_writable(data_va, 8u64) || !probe_span_writable(root_va, 16u64) { return 0u64 }
     let demangled = match try std.text.from_utf8_slice(raw.view_of()) {
         .Ok(text) => std.bytes.of_str(demangle_msvc(text, UNDNAME_TYPE_ONLY | UNDNAME_32_BIT_DECODE))
         .Err(_) => move raw

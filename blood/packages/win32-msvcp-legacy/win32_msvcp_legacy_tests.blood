@@ -579,6 +579,29 @@ test "exceptions, exception_storage, rtti, threading, tss, startup, desktop, tzd
         let dr = dispatch_va(mut st, v1, Win64Args.from_regs(dv, 3u64, 0u64, 0u64, 0u64))
         assert dr is .Some(res) && low_i16(res.rax) == -1i16
         assert guest_rd_f64(dv) == .Some(12.0)
+
+        // Split re-entrancy / blocking helpers (`leg_atexit_pop`, `leg_cnd_wait_{begin,spin,end}`).
+        let _ = leg_atexit_register(mut st, 120u32, 0x1001u64)
+        let _ = leg_atexit_register(mut st, 120u32, 0x1002u64)
+        assert leg_atexit_pop(mut st, 120u32) == 0x1002u64
+        assert leg_atexit_pop(mut st, 120u32) == 0x1001u64
+        assert leg_atexit_pop(mut st, 120u32) == 0u64
+        assert tss_take_job(mut st, 999999u64).is_none()
+        let mtx_a = st.alloc_local(8u64, true)
+        let cnd_a = st.alloc_local(8u64, true)
+        let past_dl = st.alloc_local(16u64, true)
+        assert leg_mtx_init(mut st, mtx_a, 0i32) == 0i32
+        assert leg_cnd_init(mut st, cnd_a) == 0i32
+        assert leg_mtx_lock(mtx_a) == 0i32
+        let .Some((slot, bgen, key)) = leg_cnd_wait_begin(mut st, cnd_a, mtx_a) else {
+            assert false
+            return
+        }
+        assert leg_cnd_wait_spin(slot, bgen, mtx_a, true, past_dl) == THRD_TIMEDOUT
+        leg_cnd_wait_end(mut st, key)
+        assert leg_mtx_unlock(mtx_a) == 0i32
+        leg_cnd_destroy(mut st, cnd_a)
+        leg_mtx_destroy(mut st, mtx_a)
     }
     st.destroy()
     }

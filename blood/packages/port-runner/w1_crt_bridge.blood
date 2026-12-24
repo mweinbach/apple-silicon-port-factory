@@ -4,6 +4,64 @@
 /// and `_tzset` delegation helpers invoked before acquiring `SLOT_CRT`.
 namespace port_runner
 
+/// Synchronize lock-free per-runner mirrors of `user_matherr` and
+/// `thread_locale_mode` before releasing `SLOT_CRT` so re-entrant guest
+/// callbacks (e.g. `_matherr` or invalid-parameter handlers) observe and
+/// propagate updates without deadlocking on `SLOT_CRT`.
+priv fn crt_reent_sync_before_w1(
+    h: RunnerHandle,
+    mut crt: win32_crt.CrtState,
+) needs { port_guest_mem.GuestMemSys } {
+    let mode = win32_crt.crt_configthreadlocale(mut crt, 0i32).cast_unsigned()
+    let mh = crt.user_matherr
+    std.sync.Shared.with(h.inner) { ri_h =>
+        if ri_h.atomics.crt_thread_locale_dirty.load(.Acquire) == 0u32 {
+            ri_h.atomics.crt_thread_locale_mode.store(mode, .Release)
+        }
+        if ri_h.atomics.crt_user_matherr_dirty.load(.Acquire) == 0u32 {
+            ri_h.atomics.crt_user_matherr.store(mh, .Release)
+        }
+    }
+}
+
+priv fn crt_reent_sync_after_dispatch(
+    h: RunnerHandle,
+    mut crt: win32_crt.CrtState,
+    publish_clean: bool,
+) needs { port_guest_mem.GuestMemSys } {
+    let (m_dirty, m_val, l_dirty, l_val) = std.sync.Shared.with(h.inner) { ri_h =>
+        let md = ri_h.atomics.crt_user_matherr_dirty.load(.Acquire)
+        let ld = ri_h.atomics.crt_thread_locale_dirty.load(.Acquire)
+        let mv = if md != 0u32 {
+            let v = ri_h.atomics.crt_user_matherr.load(.Acquire)
+            ri_h.atomics.crt_user_matherr_dirty.store(0u32, .Release)
+            v
+        } else { 0u64 }
+        let lv = if ld != 0u32 {
+            let v = ri_h.atomics.crt_thread_locale_mode.load(.Acquire)
+            ri_h.atomics.crt_thread_locale_dirty.store(0u32, .Release)
+            v
+        } else { 0u32 }
+        (md, mv, ld, lv)
+    }
+    if m_dirty != 0u32 {
+        crt.user_matherr = m_val
+    }
+    if l_dirty != 0u32 {
+        let _ = win32_crt.crt_configthreadlocale(mut crt, l_val.cast_signed())
+    }
+    if publish_clean {
+        if m_dirty == 0u32 {
+            let mh = crt.user_matherr
+            std.sync.Shared.with(h.inner) { ri_h => ri_h.atomics.crt_user_matherr.store(mh, .Release) }
+        }
+        if l_dirty == 0u32 {
+            let mode = win32_crt.crt_configthreadlocale(mut crt, 0i32).cast_unsigned()
+            std.sync.Shared.with(h.inner) { ri_h => ri_h.atomics.crt_thread_locale_mode.store(mode, .Release) }
+        }
+    }
+}
+
 priv fn apply_w1_crt_outcome(
     h: RunnerHandle,
     mut cpu: x86_cpu.Cpu,
@@ -93,6 +151,7 @@ priv fn dispatch_w1_ucrt_io(
         put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.ucrt_io, sg_h) }
         return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant ucrt-io while CrtState busy" })
     }
+    crt_reent_sync_before_w1(h, mut crt)
     let args = win32_crt.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
     let xmm = win32_crt.Win64XmmArgs.new(x0, x1, x2, x3)
     let res = provide {
@@ -102,6 +161,7 @@ priv fn dispatch_w1_ucrt_io(
     } {
         win32_ucrt_io.dispatch_va_xmm(mut st, mut crt, win32_ucrt_io.DISPATCH_BASE, win32_ucrt_io.DISPATCH_STRIDE, va, args, xmm)
     }
+    crt_reent_sync_after_dispatch(h, mut crt, true)
     put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
     put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.ucrt_io, sg_h) }
     match res {
@@ -139,6 +199,7 @@ priv fn dispatch_w1_ucrt_sys(
         put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.ucrt_sys, sg_h) }
         return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant ucrt-sys while CrtState busy" })
     }
+    crt_reent_sync_before_w1(h, mut crt)
     let mx = std.sync.Shared.new_mutex((cpu.mxcsr(), false))
     let args = win32_crt.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
     let xmm = win32_crt.Win64XmmArgs.new(x0, x1, x2, x3)
@@ -151,6 +212,7 @@ priv fn dispatch_w1_ucrt_sys(
     let (new_mx, mx_dirty) = std.sync.Shared.with_mutex(mx) { s => (s.0, s.1) }
     std.sync.Shared.release_mutex(move mx)
     if mx_dirty { cpu.set_mxcsr(new_mx) }
+    crt_reent_sync_after_dispatch(h, mut crt, true)
     put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
     put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.ucrt_sys, sg_h) }
     if res.preserve_rax {
@@ -189,6 +251,7 @@ priv fn dispatch_w1_msvcrt_ext(
         put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.msvcrt_ext, sg_h) }
         return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant msvcrt-ext while CrtState busy" })
     }
+    crt_reent_sync_before_w1(h, mut crt)
     let mx = std.sync.Shared.new_mutex((cpu.mxcsr(), false))
     let args = win32_crt.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
     let xmm = win32_crt.Win64XmmArgs.new(x0, x1, x2, x3)
@@ -206,6 +269,7 @@ priv fn dispatch_w1_msvcrt_ext(
     let (new_mx, mx_dirty) = std.sync.Shared.with_mutex(mx) { s => (s.0, s.1) }
     std.sync.Shared.release_mutex(move mx)
     if mx_dirty { cpu.set_mxcsr(new_mx) }
+    crt_reent_sync_after_dispatch(h, mut crt, true)
     put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
     put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.msvcrt_ext, sg_h) }
     match res {

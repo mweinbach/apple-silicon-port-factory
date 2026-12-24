@@ -234,6 +234,22 @@ priv fn free_node_list(mut state: MsvcpStreamsState, head: u64) needs { port_gue
     }
 }
 
+pub fn ios_collect_callbacks(ver: u8, this: u64) -> Vec<(u64, i32)> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<(u64, i32)> = Vec.new()
+    if this == 0 { return out }
+    let cur = rd_u64(this + ios_off_calls(ver)) ?? 0
+    let guard: u32 = 0
+    while cur != 0 && guard < 4096 {
+        let next = rd_u64(cur) ?? 0
+        let idx = rd_i32(cur + 8) ?? 0
+        let handler = rd_u64(cur + 16) ?? 0
+        if handler != 0 { out.push((handler, idx)) }
+        cur = next
+        guard += 1
+    }
+    out
+}
+
 priv fn ios_callfns(
     mut state: MsvcpStreamsState,
     ver: u8,
@@ -572,6 +588,66 @@ priv fn copy_node_list(
         guard += 1
     }
     (true, head)
+}
+
+pub fn ios_copyfmt_body(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    this: u64,
+    rhs: u64,
+    copy_state: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if copy_state && this != 0 && rhs != 0 && this != rhs {
+        let _ = wr_i32(this + ios_off_state(ver), ios_rdstate(ver, rhs))
+    }
+    let woff = ios_off_words(ver)
+    let coff = ios_off_calls(ver)
+    let wh = rd_u64(this + woff) ?? 0
+    let ch = rd_u64(this + coff) ?? 0
+    let _ = wr_u64(this + woff, 0)
+    let _ = wr_u64(this + coff, 0)
+    free_node_list(mut state, wh)
+    free_node_list(mut state, ch)
+    let (ok_w, new_w) = copy_node_list(mut state, rd_u64(rhs + woff) ?? 0)
+    if !ok_w {
+        record_bad_alloc(mut state, ver)
+        return false
+    }
+    let _ = wr_u64(this + woff, new_w)
+    let _ = wr_i32(this + ios_off_flags(ver), ios_flags_get(ver, rhs))
+    let _ = wr_i64(this + ios_off_prec(ver), ios_prec_get(ver, rhs))
+    let _ = wr_i64(this + ios_off_width(ver), ios_width_get(ver, rhs))
+    let (la, lb) = loc_read_raw(ver, rhs + ios_off_loc(ver))
+    let loff = ios_off_loc(ver)
+    if ver == 60 {
+        let _ = wr_u64(this + loff, la)
+    } else {
+        let lp = rd_u64(this + loff) ?? 0
+        if lp == 0 {
+            lp = loc_alloc_cell(mut state, ver)
+            if lp == 0 {
+                record_bad_alloc(mut state, ver)
+                return false
+            }
+            let _ = wr_u64(this + loff, lp)
+        }
+        let _ = wr_u64(lp, la)
+        if ver >= 140 { let _ = wr_u64(lp + 8, lb) }
+    }
+    let (_, new_c) = copy_node_list(mut state, rd_u64(rhs + coff) ?? 0)
+    let _ = wr_u64(this + coff, new_c)
+    true
+}
+
+pub fn ios_copyfmt_finish(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    this: u64,
+    rhs: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    state.pending_exception = .None
+    let _ = ios_except_set(mut state, ver, this, rd_i32(rhs + ios_off_except(ver)) ?? 0)
+    state.pending_exception.is_some()
 }
 
 priv fn ios_base_copyfmt(

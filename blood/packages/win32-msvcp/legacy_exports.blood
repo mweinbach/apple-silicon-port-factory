@@ -438,7 +438,7 @@ priv fn dispatch_istream_buf_op(
     let sb = basic_ios_rdbuf(ios)
     let got: i64 = 0
     let err: i32 = 0
-    if ios_rdstate(ios) == 0 && sb != 0 && dst != 0 && count > 0 {
+    if ios_rdstate(ios, ver) == 0 && sb != 0 && dst != 0 && count > 0 {
         while got + 1 < count {
             let c = sb_sgetc(mut state, sb, elem_size)
             if sb_is_eof(c, elem_size) {
@@ -559,59 +559,59 @@ priv fn dispatch_msvcp_op(
         // ios_base
         OP_IOS_CTOR => .Return(ios_base_ctor(state, args.rcx))
         OP_IOS_INIT => {
-            ios_base_init(state, args.rcx)
+            ios_base_init(state, args.rcx, ver)
             .Return(0)
         }
         OP_IOS_DTOR => {
-            ios_base_dtor(mut state, args.rcx)
+            ios_base_dtor(mut state, args.rcx, ver)
             .Return(0)
         }
         OP_IOS_CLEAR => ios_clear(mut state, args.rcx, args.i32(1), ver)
         OP_IOS_SETSTATE => ios_setstate(mut state, args.rcx, args.i32(1), ver)
-        OP_IOS_RDSTATE => ret_i32(ios_rdstate(args.rcx))
-        OP_IOS_EXCEPT_GET => ret_i32(ios_except(args.rcx))
+        OP_IOS_RDSTATE => ret_i32(ios_rdstate(args.rcx, ver))
+        OP_IOS_EXCEPT_GET => ret_i32(ios_except(args.rcx, ver))
         OP_IOS_EXCEPT_SET => ios_set_exceptions(mut state, args.rcx, args.i32(1), ver)
-        OP_IOS_FLAGS_GET => ret_i32(ios_flags_get(args.rcx))
-        OP_IOS_FLAGS_SET => ret_i32(ios_flags_set(args.rcx, args.i32(1)))
-        OP_IOS_SETF1 => ret_i32(ios_flags_set(args.rcx, ios_flags_get(args.rcx) | args.i32(1)))
+        OP_IOS_FLAGS_GET => ret_i32(ios_flags_get(args.rcx, ver))
+        OP_IOS_FLAGS_SET => ret_i32(ios_flags_set(args.rcx, args.i32(1), ver))
+        OP_IOS_SETF1 => ret_i32(ios_flags_set(args.rcx, ios_flags_get(args.rcx, ver) | args.i32(1), ver))
         OP_IOS_SETF2 => {
             let mask = args.i32(2)
-            let old = ios_flags_get(args.rcx)
+            let old = ios_flags_get(args.rcx, ver)
             let nf = (old & (-1 ^ mask)) | (args.i32(1) & mask)
-            ret_i32(ios_flags_set(args.rcx, nf))
+            ret_i32(ios_flags_set(args.rcx, nf, ver))
         }
         OP_IOS_UNSETF => {
             let mask = args.i32(1)
-            let _ = ios_flags_set(args.rcx, ios_flags_get(args.rcx) & (-1 ^ mask))
+            let _ = ios_flags_set(args.rcx, ios_flags_get(args.rcx, ver) & (-1 ^ mask), ver)
             .Return(0)
         }
-        OP_IOS_WIDTH_GET => .Return(ios_width_get(args.rcx).cast_unsigned())
-        OP_IOS_WIDTH_SET => .Return(ios_width_set(args.rcx, args.rdx.cast_signed()).cast_unsigned())
-        OP_IOS_PREC_GET => .Return(ios_prec_get(args.rcx).cast_unsigned())
-        OP_IOS_PREC_SET => .Return(ios_prec_set(args.rcx, args.rdx.cast_signed()).cast_unsigned())
+        OP_IOS_WIDTH_GET => .Return(ios_width_get(args.rcx, ver).cast_unsigned())
+        OP_IOS_WIDTH_SET => .Return(ios_width_set(args.rcx, args.rdx.cast_signed(), ver).cast_unsigned())
+        OP_IOS_PREC_GET => .Return(ios_prec_get(args.rcx, ver).cast_unsigned())
+        OP_IOS_PREC_SET => .Return(ios_prec_set(args.rcx, args.rdx.cast_signed(), ver).cast_unsigned())
         OP_IOS_REG_CB => {
-            ios_register_callback(mut state, args.rcx, args.rdx, args.i32(2))
+            ios_register_callback(mut state, args.rcx, args.rdx, args.i32(2), ver)
             .Return(0)
         }
-        OP_IOS_IMBUE => .Return(ios_imbue(mut state, args.rcx, args.rdx, args.r8))
-        OP_IOS_GETLOC => .Return(ios_getloc(state, args.rcx, args.rdx))
+        OP_IOS_IMBUE => .Return(ios_imbue(mut state, args.rcx, args.rdx, args.r8, ver))
+        OP_IOS_GETLOC => .Return(ios_getloc(state, args.rcx, args.rdx, ver))
         OP_IOS_ADDSTD => {
-            ios_base_addstd(mut state, args.rcx)
+            ios_base_addstd(mut state, args.rcx, ver)
             .Return(0)
         }
-        OP_IOS_GOOD => ret_bool(ios_rdstate(args.rcx) == 0)
-        OP_IOS_EOF => ret_bool((ios_rdstate(args.rcx) & IOS_EOFBIT) != 0)
-        OP_IOS_FAIL => ret_bool((ios_rdstate(args.rcx) & (IOS_FAILBIT | IOS_BADBIT)) != 0)
-        OP_IOS_BAD => ret_bool((ios_rdstate(args.rcx) & IOS_BADBIT) != 0)
-        OP_IOS_NOT => ret_bool((ios_rdstate(args.rcx) & (IOS_FAILBIT | IOS_BADBIT)) != 0)
-        OP_IOS_BOOL => ret_bool((ios_rdstate(args.rcx) & (IOS_FAILBIT | IOS_BADBIT)) == 0)
+        OP_IOS_GOOD => ret_bool(ios_rdstate(args.rcx, ver) == 0)
+        OP_IOS_EOF => ret_bool((ios_rdstate(args.rcx, ver) & IOS_EOFBIT) != 0)
+        OP_IOS_FAIL => ret_bool((ios_rdstate(args.rcx, ver) & (IOS_FAILBIT | IOS_BADBIT)) != 0)
+        OP_IOS_BAD => ret_bool((ios_rdstate(args.rcx, ver) & IOS_BADBIT) != 0)
+        OP_IOS_NOT => ret_bool((ios_rdstate(args.rcx, ver) & (IOS_FAILBIT | IOS_BADBIT)) != 0)
+        OP_IOS_BOOL => ret_bool((ios_rdstate(args.rcx, ver) & (IOS_FAILBIT | IOS_BADBIT)) == 0)
         OP_IOS_IWORD => {
-            let n = ios_findarr(mut state, args.rcx, args.i32(1))
-            .Return(if n != 0 { n + 16 } else { 0 })
+            let n = ios_findarr(mut state, args.rcx, args.i32(1), ver)
+            .Return(if n != 0 { n + 12 } else { 0 })
         }
         OP_IOS_PWORD => {
-            let n = ios_findarr(mut state, args.rcx, args.i32(1))
-            .Return(if n != 0 { n + 24 } else { 0 })
+            let n = ios_findarr(mut state, args.rcx, args.i32(1), ver)
+            .Return(if n != 0 { n + 16 } else { 0 })
         }
         OP_IOS_XALLOC => {
             let id = state.next_ios_xalloc
@@ -624,30 +624,30 @@ priv fn dispatch_msvcp_op(
             ret_bool(prev)
         }
         OP_IOS_CALLFNS => {
-            ios_callfns(mut state, args.rcx, args.u32(1).to_u64())
+            ios_callfns(mut state, args.rcx, args.u32(1).to_u64(), ver)
             .Return(0)
         }
         OP_IOS_TIDY => {
-            ios_base_tidy(mut state, args.rcx)
+            ios_base_tidy(mut state, args.rcx, ver)
             .Return(0)
         }
         OP_IOS_INIT_CTOR => .Return(args.rcx)
         OP_IOS_INIT_DTOR => .Return(0)
         // basic_ios
         OP_BIOS_CTOR0 => {
-            basic_ios_init(state, args.rcx, 0, false)
+            basic_ios_init(state, args.rcx, 0, false, ver)
             .Return(args.rcx)
         }
         OP_BIOS_CTOR_SB => {
-            basic_ios_init(state, args.rcx, args.rdx, false)
+            basic_ios_init(state, args.rcx, args.rdx, false, ver)
             .Return(args.rcx)
         }
         OP_BIOS_DTOR => {
-            ios_base_dtor(mut state, args.rcx)
+            ios_base_dtor(mut state, args.rcx, ver)
             .Return(0)
         }
         OP_BIOS_INIT => {
-            basic_ios_init(state, args.rcx, args.rdx, args.u8(2) != 0u8)
+            basic_ios_init(state, args.rcx, args.rdx, args.u8(2) != 0u8, ver)
             .Return(0)
         }
         OP_BIOS_RDBUF_GET => .Return(basic_ios_rdbuf(args.rcx))
@@ -805,7 +805,7 @@ priv fn dispatch_msvcp_op(
         OP_OS_WRITE => ostream_write(mut state, args.rcx, args.rdx, args.r8.cast_signed(), es, ver)
         OP_OS_OPFX => {
             let ios = stream_ios_base(args.rcx, ostream_default_ios_off(ver))
-            ret_bool(ios_rdstate(ios) == 0 && basic_ios_rdbuf(ios) != 0)
+            ret_bool(ios_rdstate(ios, ver) == 0 && basic_ios_rdbuf(ios) != 0)
         }
         OP_OS_INS_BOOL => {
             let s = if args.u8(1) != 0u8 { "1" } else { "0" }
@@ -815,47 +815,47 @@ priv fn dispatch_msvcp_op(
             let raw = args.rdx & 0xFFFFu64
             let v = if raw >= 0x8000u64 { (raw | 0xFFFF_FFFF_FFFF_0000u64).cast_signed() } else { raw.cast_signed() }
             let ios = stream_ios_base(args.rcx, ostream_default_ios_off(ver))
-            ostream_write_ascii_padded(mut state, args.rcx, format_i64_flags(v, ios_flags_get(ios)), es, ver)
+            ostream_write_ascii_padded(mut state, args.rcx, format_i64_flags(v, ios_flags_get(ios, ver)), es, ver)
         }
         OP_OS_INS_U16 => {
             let v = args.rdx & 0xFFFFu64
             let ios = stream_ios_base(args.rcx, ostream_default_ios_off(ver))
-            let bf = ios_flags_get(ios) & FMT_BASEFIELD
+            let bf = ios_flags_get(ios, ver) & FMT_BASEFIELD
             let base: u64 = if bf == FMT_HEX { 16 } else if bf == FMT_OCT { 8 } else { 10 }
             ostream_write_ascii_padded(mut state, args.rcx, format_u64_base(v, base), es, ver)
         }
         OP_OS_INS_I32 => {
             let v = args.i32(1).to_i64()
             let ios = stream_ios_base(args.rcx, ostream_default_ios_off(ver))
-            ostream_write_ascii_padded(mut state, args.rcx, format_i64_flags(v, ios_flags_get(ios)), es, ver)
+            ostream_write_ascii_padded(mut state, args.rcx, format_i64_flags(v, ios_flags_get(ios, ver)), es, ver)
         }
         OP_OS_INS_U32 => {
             let v = args.u32(1).to_u64()
             let ios = stream_ios_base(args.rcx, ostream_default_ios_off(ver))
-            let bf = ios_flags_get(ios) & FMT_BASEFIELD
+            let bf = ios_flags_get(ios, ver) & FMT_BASEFIELD
             let base: u64 = if bf == FMT_HEX { 16 } else if bf == FMT_OCT { 8 } else { 10 }
             ostream_write_ascii_padded(mut state, args.rcx, format_u64_base(v, base), es, ver)
         }
         OP_OS_INS_I64 => {
             let v = args.rdx.cast_signed()
             let ios = stream_ios_base(args.rcx, ostream_default_ios_off(ver))
-            ostream_write_ascii_padded(mut state, args.rcx, format_i64_flags(v, ios_flags_get(ios)), es, ver)
+            ostream_write_ascii_padded(mut state, args.rcx, format_i64_flags(v, ios_flags_get(ios, ver)), es, ver)
         }
         OP_OS_INS_U64 => {
             let ios = stream_ios_base(args.rcx, ostream_default_ios_off(ver))
-            let bf = ios_flags_get(ios) & FMT_BASEFIELD
+            let bf = ios_flags_get(ios, ver) & FMT_BASEFIELD
             let base: u64 = if bf == FMT_HEX { 16 } else if bf == FMT_OCT { 8 } else { 10 }
             ostream_write_ascii_padded(mut state, args.rcx, format_u64_base(args.rdx, base), es, ver)
         }
         OP_OS_INS_F32 => {
             let v = std.f32.from_bits((frame.xmm[2] & LOW_U32_MASK).to_u32()).to_f64()
             let ios = stream_ios_base(args.rcx, ostream_default_ios_off(ver))
-            ostream_write_ascii_padded(mut state, args.rcx, format_f64_general(v, ios_prec_get(ios)), es, ver)
+            ostream_write_ascii_padded(mut state, args.rcx, format_f64_general(v, ios_prec_get(ios, ver)), es, ver)
         }
         OP_OS_INS_F64 => {
             let v = std.f64.from_bits(frame.xmm[2])
             let ios = stream_ios_base(args.rcx, ostream_default_ios_off(ver))
-            ostream_write_ascii_padded(mut state, args.rcx, format_f64_general(v, ios_prec_get(ios)), es, ver)
+            ostream_write_ascii_padded(mut state, args.rcx, format_f64_general(v, ios_prec_get(ios, ver)), es, ver)
         }
         OP_OS_INS_PTR => {
             let s: str = "0x"
@@ -894,7 +894,7 @@ priv fn dispatch_msvcp_op(
         OP_IS_GET0 => {
             let ios = stream_ios_base(args.rcx, istream_default_ios_off(ver))
             let sb = basic_ios_rdbuf(ios)
-            let c = if ios_rdstate(ios) == 0 && sb != 0 { sb_sbumpc(mut state, sb, es) } else { sb_eof(es) }
+            let c = if ios_rdstate(ios, ver) == 0 && sb != 0 { sb_sbumpc(mut state, sb, es) } else { sb_eof(es) }
             if sb_is_eof(c, es) {
                 let _ = guest_write_i64(args.rcx + 8, 0)
                 if ios_setstate(mut state, ios, IOS_EOFBIT | IOS_FAILBIT, ver) is .Throw { kind, msg } {
@@ -909,7 +909,7 @@ priv fn dispatch_msvcp_op(
         OP_IS_GET_CH => {
             let ios = stream_ios_base(args.rcx, istream_default_ios_off(ver))
             let sb = basic_ios_rdbuf(ios)
-            let c = if ios_rdstate(ios) == 0 && sb != 0 { sb_sbumpc(mut state, sb, es) } else { sb_eof(es) }
+            let c = if ios_rdstate(ios, ver) == 0 && sb != 0 { sb_sbumpc(mut state, sb, es) } else { sb_eof(es) }
             if sb_is_eof(c, es) {
                 let _ = guest_write_i64(args.rcx + 8, 0)
                 if ios_setstate(mut state, ios, IOS_EOFBIT | IOS_FAILBIT, ver) is .Throw { kind, msg } {
@@ -934,7 +934,7 @@ priv fn dispatch_msvcp_op(
             let count = args.rdx.cast_signed()
             let delim = args.r8
             let got: i64 = 0
-            if ios_rdstate(ios) == 0 && sb != 0 {
+            if ios_rdstate(ios, ver) == 0 && sb != 0 {
                 while got < count {
                     let c = sb_sbumpc(mut state, sb, es)
                     if sb_is_eof(c, es) {
@@ -952,7 +952,7 @@ priv fn dispatch_msvcp_op(
             let ios = stream_ios_base(args.rcx, istream_default_ios_off(ver))
             let sb = basic_ios_rdbuf(ios)
             let _ = guest_write_i64(args.rcx + 8, 0)
-            if ios_rdstate(ios) != 0 || sb == 0 { return .Return(sb_eof(es)) }
+            if ios_rdstate(ios, ver) != 0 || sb == 0 { return .Return(sb_eof(es)) }
             let c = sb_sgetc(mut state, sb, es)
             if sb_is_eof(c, es) {
                 let _ = ios_setstate(mut state, ios, IOS_EOFBIT, ver)
@@ -986,12 +986,12 @@ priv fn dispatch_msvcp_op(
         OP_IS_IPFX => {
             let ios = stream_ios_base(args.rcx, istream_default_ios_off(ver))
             let sb = basic_ios_rdbuf(ios)
-            if ios_rdstate(ios) == 0 && sb != 0 && args.u8(1) == 0u8 && (ios_flags_get(ios) & FMT_SKIPWS) != 0 {
+            if ios_rdstate(ios, ver) == 0 && sb != 0 && args.u8(1) == 0u8 && (ios_flags_get(ios, ver) & FMT_SKIPWS) != 0 {
                 if istream_skip_ws(mut state, sb, es) {
                     let _ = ios_setstate(mut state, ios, IOS_EOFBIT, ver)
                 }
             }
-            ret_bool(ios_rdstate(ios) == 0)
+            ret_bool(ios_rdstate(ios, ver) == 0)
         }
         OP_IS_ISFX => .Return(0)
         OP_IS_EXT_BOOL => istream_extract_uint(mut state, args.rcx, args.rdx, 1, false, es, ver)
@@ -1818,7 +1818,10 @@ pub fn dispatch_msvcp_any_frame(
         ensure_legacy_specs(mut state)
         if idx >= state.legacy_specs.len() { return .None }
         let spec = state.legacy_specs[idx]
+        let prev_ver = state.active_ver
+        state.active_ver = spec.ver
         let out = dispatch_msvcp_op(mut state, spec.op, spec.aux, spec.ver, token, args, mut frame)
+        state.active_ver = prev_ver
         if out is .Return(v) { frame.gpr[0] = v }
         return .Some(move out)
     }
@@ -1864,30 +1867,30 @@ priv fn try_dispatch_stateless_op(
     let a1_i32 = (rdx & 0xFFFF_FFFFu64).to_u32().cast_signed()
     let a2_i32 = (r8 & 0xFFFF_FFFFu64).to_u32().cast_signed()
     match op {
-        OP_IOS_RDSTATE => ret_i32(ios_rdstate(rcx)).to_rax()
-        OP_IOS_EXCEPT_GET => ret_i32(ios_except(rcx)).to_rax()
-        OP_IOS_FLAGS_GET => ret_i32(ios_flags_get(rcx)).to_rax()
-        OP_IOS_FLAGS_SET => ret_i32(ios_flags_set(rcx, a1_i32)).to_rax()
-        OP_IOS_SETF1 => ret_i32(ios_flags_set(rcx, ios_flags_get(rcx) | a1_i32)).to_rax()
+        OP_IOS_RDSTATE => ret_i32(ios_rdstate(rcx, ver)).to_rax()
+        OP_IOS_EXCEPT_GET => ret_i32(ios_except(rcx, ver)).to_rax()
+        OP_IOS_FLAGS_GET => ret_i32(ios_flags_get(rcx, ver)).to_rax()
+        OP_IOS_FLAGS_SET => ret_i32(ios_flags_set(rcx, a1_i32, ver)).to_rax()
+        OP_IOS_SETF1 => ret_i32(ios_flags_set(rcx, ios_flags_get(rcx, ver) | a1_i32, ver)).to_rax()
         OP_IOS_SETF2 => {
-            let old = ios_flags_get(rcx)
+            let old = ios_flags_get(rcx, ver)
             let nf = (old & (-1 ^ a2_i32)) | (a1_i32 & a2_i32)
-            ret_i32(ios_flags_set(rcx, nf)).to_rax()
+            ret_i32(ios_flags_set(rcx, nf, ver)).to_rax()
         }
         OP_IOS_UNSETF => {
-            let _ = ios_flags_set(rcx, ios_flags_get(rcx) & (-1 ^ a1_i32))
+            let _ = ios_flags_set(rcx, ios_flags_get(rcx, ver) & (-1 ^ a1_i32), ver)
             .Some(0u64)
         }
-        OP_IOS_WIDTH_GET => .Some(ios_width_get(rcx).cast_unsigned())
-        OP_IOS_WIDTH_SET => .Some(ios_width_set(rcx, rdx.cast_signed()).cast_unsigned())
-        OP_IOS_PREC_GET => .Some(ios_prec_get(rcx).cast_unsigned())
-        OP_IOS_PREC_SET => .Some(ios_prec_set(rcx, rdx.cast_signed()).cast_unsigned())
-        OP_IOS_GOOD => ret_bool(ios_rdstate(rcx) == 0).to_rax()
-        OP_IOS_EOF => ret_bool((ios_rdstate(rcx) & IOS_EOFBIT) != 0).to_rax()
-        OP_IOS_FAIL => ret_bool((ios_rdstate(rcx) & (IOS_FAILBIT | IOS_BADBIT)) != 0).to_rax()
-        OP_IOS_BAD => ret_bool((ios_rdstate(rcx) & IOS_BADBIT) != 0).to_rax()
-        OP_IOS_NOT => ret_bool((ios_rdstate(rcx) & (IOS_FAILBIT | IOS_BADBIT)) != 0).to_rax()
-        OP_IOS_BOOL => ret_bool((ios_rdstate(rcx) & (IOS_FAILBIT | IOS_BADBIT)) == 0).to_rax()
+        OP_IOS_WIDTH_GET => .Some(ios_width_get(rcx, ver).cast_unsigned())
+        OP_IOS_WIDTH_SET => .Some(ios_width_set(rcx, rdx.cast_signed(), ver).cast_unsigned())
+        OP_IOS_PREC_GET => .Some(ios_prec_get(rcx, ver).cast_unsigned())
+        OP_IOS_PREC_SET => .Some(ios_prec_set(rcx, rdx.cast_signed(), ver).cast_unsigned())
+        OP_IOS_GOOD => ret_bool(ios_rdstate(rcx, ver) == 0).to_rax()
+        OP_IOS_EOF => ret_bool((ios_rdstate(rcx, ver) & IOS_EOFBIT) != 0).to_rax()
+        OP_IOS_FAIL => ret_bool((ios_rdstate(rcx, ver) & (IOS_FAILBIT | IOS_BADBIT)) != 0).to_rax()
+        OP_IOS_BAD => ret_bool((ios_rdstate(rcx, ver) & IOS_BADBIT) != 0).to_rax()
+        OP_IOS_NOT => ret_bool((ios_rdstate(rcx, ver) & (IOS_FAILBIT | IOS_BADBIT)) != 0).to_rax()
+        OP_IOS_BOOL => ret_bool((ios_rdstate(rcx, ver) & (IOS_FAILBIT | IOS_BADBIT)) == 0).to_rax()
         OP_BIOS_RDBUF_GET => .Some(basic_ios_rdbuf(rcx))
         OP_BIOS_SET_RDBUF => {
             if rcx != 0u64 { let _ = guest_write_u64(rcx + IOS_OFF_STRBUF, rdx) }
