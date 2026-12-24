@@ -1,0 +1,1231 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mf/cache440.rs and cache_async.rs
+// (retail AMD64 mf.dll / mfnetcore.dll 10.0.14393.0).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `mf.dll!MFCreateByteCacheFile`, `CByteCacheFile` (10 slots),
+/// `CacheWorkJob` (`IMFAsyncCallback`, 5 slots), `ReadView` (`IMFMediaBuffer`,
+/// 8 slots), segment node helpers, pending-read queueing, and async worker
+/// execution (`Open`, `Write`, `Read`, `Flush`, `Trim`).
+namespace win32_mf_c
+
+priv const CACHE_ACCESS_WRITE_BIT: u32 = 0x0000_0002u32
+priv const CACHE_OPEN_FAIL_IF_EXIST_BIT: u32 = 0x0000_0010u32
+priv const CACHE_OPEN_REPLACE_IF_EXIST_MASK: u32 = 0x0000_0120u32
+priv const CACHE_OPEN_FAIL_IF_NOT_EXIST_BIT: u32 = 0x0000_0040u32
+priv const CACHE_FILE_OPEN_PERSISTENT_BIT: u32 = 0x0000_0001u32
+
+priv const CACHE_SEEK_ORIGIN_BEGIN: u32 = 0u32
+priv const CACHE_SEEK_ORIGIN_CURRENT: u32 = 1u32
+priv const CACHE_TRIM_ORIGIN_BEGIN: u32 = 0u32
+priv const CACHE_TRIM_ORIGIN_END: u32 = 1u32
+
+priv const CACHE_MIN_BLOCK_SIZE: u32 = 0x248u32
+priv const CACHE_MAX_BLOCK_SIZE: u32 = 16u32 * 1024u32 * 1024u32
+priv const CACHE_MAX_SEGMENTS: u64 = 1024u64
+priv const CACHE_MAX_PAGES_PER_SEGMENT: u64 = 65_536u64
+priv const CACHE_MAX_FREE_BLOCKS: u64 = 65_536u64
+priv const CACHE_MAX_TABLE_CHAIN_BLOCKS: u64 = 1024u64
+
+priv const CACHE_MAX_LIVE_FILES: u64 = 256u64
+priv const CACHE_MAX_LIVE_SEGMENTS: u64 = 1024u64
+priv const CACHE_MAX_LIVE_READ_BUFFERS: u64 = 4096u64
+priv const CACHE_MAX_LIVE_JOBS: u64 = 512u64
+priv const CACHE_MAX_PENDING_ASYNC_OPS: u64 = 256u64
+priv const CACHE_MAX_BUFFERS_PER_WRITE: u32 = 1024u32
+priv const CACHE_MAX_IO_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const CACHE_MAX_PENDING_READS_PER_SEGMENT: u64 = 64u64
+
+priv const CACHE_LIFE_UNOPENED: u8 = 0u8
+priv const CACHE_LIFE_OPENING: u8 = 1u8
+priv const CACHE_LIFE_OPEN: u8 = 2u8
+priv const CACHE_LIFE_CLOSED: u8 = 3u8
+
+@derive(Copy, Eq, Show)
+priv enum CacheTrimRange {
+    Begin(u64)
+    End(u64)
+}
+
+@derive(Copy, Eq, Show)
+priv struct CacheReadChunk {
+    data_va: u64
+    len: u32
+}
+
+priv struct CachePendingRead {
+    start: u64
+    req_end: u64
+    revision: u64
+    seg_va: u64
+    seg_id: u64
+    cb_watch: MethodWatch
+    st_watch: Option<MethodWatch>
+}
+
+priv struct CacheFileEntry {
+    owner_id: u64
+    com_refs: u32
+    extra_refs: u32
+    reserved_watch: Option<MethodWatch>
+    lifecycle: u8
+    block_map_id: u64
+    block_size: u32
+    persistent: bool
+    clean_header: bool
+    free_blocks: Vec<u32>
+    free_cont_blocks: Vec<u32>
+    seg_cont_blocks: Vec<u32>
+    segment_ids: Vec<u64>
+}
+
+priv struct CacheSegmentNode {
+    refs: u32
+    owner_id: u64
+    id: Guid
+    block_size: u32
+    removed: bool
+    first_page_index: u32
+    first_page_offset: u32
+    last_page_valid_bytes: u32
+    pages: Vec<u32>
+    page_present: Vec<u8>
+    page_cont_blocks: Vec<u32>
+    active_writers: u64
+    pending_reads: Vec<CachePendingRead>
+}
+
+@derive(Copy, Eq, Show)
+priv struct CacheSegmentEntry {
+    seg_id: u64
+    refs: u32
+    file_va: u64
+    node_id: u64
+    writable: bool
+    position: u64
+    revision: u64
+    open: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct CacheReadBufEntry {
+    refs: u32
+    data_va: u64
+    len: u32
+}
+
+priv enum CacheJobKind {
+    Flush { file_va: u64 }
+    Open { file_va: u64, file_owner_id: u64, map_id: u64, block_size: u32, has_comp: bool }
+    Write { file_va: u64, node_id: u64, start: u64, payload: Vec<u8> }
+    Read { file_va: u64, node_id: u64, start: u64, end: u64 }
+    Trim { node_owner_id: u64, range: CacheTrimRange }
+}
+
+priv struct CacheWorkJobEntry {
+    refs: u32
+    kind: CacheJobKind
+    cb_watch: MethodWatch
+    st_watch: Option<MethodWatch>
+}
+
+priv enum CacheCompletionEntry {
+    Open { file_va: u64, file_owner_id: u64, map_id: u64, status: Option<i32> }
+    Flush { file_owner_id: u64, status: Option<i32> }
+    Write { node_owner_id: u64, status: Option<i32> }
+    Read { node_owner_id: u64, status: Option<Result<Vec<CacheReadChunk>, i32>> }
+    Trim { node_owner_id: u64, range: Option<CacheTrimRange> }
+}
+
+priv struct CacheMaterializedRead {
+    desc_va: u64
+    buf_vas: Vec<u64>
+}
+
+// ---------------------------------------------------------------------------
+// Permit, validation & completion delivery helpers
+// ---------------------------------------------------------------------------
+
+priv fn cache_permit_acquire(mut state: MfCState) -> bool {
+    if state.cache_pending_ops >= CACHE_MAX_PENDING_ASYNC_OPS { return false }
+    state.cache_pending_ops += 1u64
+    true
+}
+
+priv fn cache_permit_release(mut state: MfCState) {
+    state.cache_pending_ops = sat_sub64(state.cache_pending_ops, 1u64)
+}
+
+priv fn cache_validate_cb(state: MfCState, cb_va: u64, null_hr: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    if cb_va == 0u64 { return null_hr }
+    if com_method_hr(cb_va, 1u64) is .Err(hr) { return hr }
+    for s in [2u64, 3u64, 4u64] {
+        if com_method_hr(cb_va, s) is .Err(hr) { return hr }
+    }
+    if is_own_cache_object(state, cb_va) { return E_INVALIDARG }
+    S_OK
+}
+
+priv fn cache_validate_opt_unk(obj_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    if obj_va == 0u64 { return S_OK }
+    if com_method_hr(obj_va, 1u64) is .Err(hr) { return hr }
+    if com_method_hr(obj_va, 2u64) is .Err(hr) { return hr }
+    S_OK
+}
+
+priv fn cache_retain_unk(mut state: MfCState, ptr: u64) -> Result<MethodWatch, i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    if ptr == 0u64 { return .Err(E_POINTER) }
+    if is_own_cache_object(state, ptr) { return .Err(E_INVALIDARG) }
+    let w = match capture_watch(ptr, [1u64, 2u64]) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let ar = match watch_target(w, 1u64) { .Ok(f) => f, .Err(hr) => return .Err(hr) }
+    let r = invoke_target(mut state, ar, [ptr]) ?? 0u64
+    if (r & 0xFFFF_FFFFu64) == 0u64 { return .Err(E_POINTER) }
+    if watch_validate_all(w) is .Err(hr) {
+        watch_release(mut state, w)
+        return .Err(hr)
+    }
+    .Ok(move w)
+}
+
+priv fn cache_retain_targets(
+    mut state: MfCState,
+    cb_va: u64,
+    st_va: u64,
+) -> Result<(MethodWatch, Option<MethodWatch>), i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    let st_pre: Option<MethodWatch> = if st_va == 0u64 {
+        .None
+    } else {
+        match capture_watch(st_va, [1u64, 2u64]) {
+            .Ok(w) => .Some(move w)
+            .Err(hr) => return .Err(hr)
+        }
+    }
+    let vhr = cache_validate_cb(state, cb_va, E_INVALIDARG)
+    if vhr < 0i32 { return .Err(vhr) }
+    if MfCHost.is_external_mf_own_object(cb_va) { return .Err(E_INVALIDARG) }
+    let cb_w = match capture_watch(cb_va, [1u64, 2u64, 3u64, 4u64]) {
+        .Ok(w) => w
+        .Err(hr) => return .Err(hr)
+    }
+    let ar = match watch_target(cb_w, 1u64) { .Ok(f) => f, .Err(hr) => return .Err(hr) }
+    let r = invoke_target(mut state, ar, [cb_va]) ?? 0u64
+    if (r & 0xFFFF_FFFFu64) == 0u64 { return .Err(E_POINTER) }
+    if watch_validate_all(cb_w) is .Err(hr) {
+        watch_release(mut state, cb_w)
+        return .Err(hr)
+    }
+    let st_ret: Option<MethodWatch> = match st_pre {
+        .None => .None
+        .Some(pre) => {
+            if watch_validate_all(pre) is .Err(hr) {
+                watch_release(mut state, cb_w)
+                return .Err(hr)
+            }
+            let sw = match cache_retain_unk(mut state, st_va) {
+                .Ok(v) => v
+                .Err(hr) => {
+                    watch_release(mut state, cb_w)
+                    return .Err(hr)
+                }
+            }
+            if watch_validate_all(pre) is .Err(hr1) {
+                watch_release(mut state, sw)
+                watch_release(mut state, cb_w)
+                return .Err(hr1)
+            }
+            if watch_validate_all(cb_w) is .Err(hr2) {
+                watch_release(mut state, sw)
+                watch_release(mut state, cb_w)
+                return .Err(hr2)
+            }
+            .Some(move sw)
+        }
+    }
+    .Ok((move cb_w, move st_ret))
+}
+
+priv fn cache_dispatch_completion(
+    mut state: MfCState,
+    cb_w: MethodWatch,
+    st_w: Option<MethodWatch>,
+    status: i32,
+    move comp: CacheCompletionEntry,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+    if watch_validate_all(cb_w).is_err() { return E_POINTER }
+    let st_ptr: u64 = if st_w is .Some(sw) {
+        if watch_validate_all(sw).is_err() { return E_POINTER }
+        sw.ptr
+    } else {
+        0u64
+    }
+    let (ahr, res_va) = MfCHost.mf_create_async_result(0u64, cb_w.ptr, st_ptr)
+    if ahr < 0i32 || res_va == 0u64 {
+        return if ahr < 0i32 { ahr } else { E_UNEXPECTED }
+    }
+    if watch_validate_all(cb_w).is_err() {
+        com_call_release(mut state, res_va)
+        return E_POINTER
+    }
+    if st_w is .Some(sw2) {
+        if watch_validate_all(sw2).is_err() {
+            com_call_release(mut state, res_va)
+            return E_POINTER
+        }
+    }
+    let shr = com_call_hr(mut state, res_va, 5u64, [status.cast_unsigned().to_u64()])
+    if shr < 0i32 {
+        com_call_release(mut state, res_va)
+        return shr
+    }
+    if state.cache_completions.contains(res_va) {
+        com_call_release(mut state, res_va)
+        return E_UNEXPECTED
+    }
+    state.cache_completions.insert(res_va, move comp)
+    let ihr = MfCHost.mf_invoke_callback(res_va)
+    com_call_release(mut state, res_va)
+    ihr
+}
+
+priv fn cache_free_chunks(mut state: MfCState, chunks: [CacheReadChunk]) needs {
+    port_guest_mem.GuestMemSys
+} {
+    for c in chunks { priv_free(mut state, c.data_va) }
+}
+
+priv fn cache_free_materialized(mut state: MfCState, move mat: CacheMaterializedRead) needs {
+    port_guest_mem.GuestMemSys
+} {
+    for bva in mat.buf_vas {
+        let _ = cache_read_buf_release_va(mut state, bva)
+    }
+    priv_free(mut state, mat.desc_va)
+}
+
+priv fn cache_forget_completion(mut state: MfCState, result_va: u64) needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    if state.cache_materialized.remove(result_va) is .Some(mat) {
+        cache_free_materialized(mut state, move mat)
+    }
+    if state.cache_completions.remove(result_va) is .Some(comp) {
+        match comp {
+            .Open { file_va, file_owner_id, map_id, .. } => {
+                cache_cancel_open(mut state, file_va, file_owner_id, map_id)
+            }
+            .Read { status, .. } => {
+                if status is .Some(.Ok(chunks)) {
+                    cache_free_chunks(mut state, chunks.view_of())
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn clone_u32_vec(src: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(src.len())
+    for v in src { out.push(v) }
+    out
+}
+
+priv fn clone_u8_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for v in src { out.push(v) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// File & SegmentNode lifecycle helpers
+// ---------------------------------------------------------------------------
+
+priv fn cache_file_is_com_live(state: MfCState, file_va: u64) -> bool {
+    if state.cache_files.get_view(file_va) is .Some(f) { f.com_refs > 0u32 } else { false }
+}
+
+priv fn cache_file_owner_id(state: MfCState, file_va: u64) -> Option<u64> {
+    if state.cache_files.get_view(file_va) is .Some(f) && f.com_refs > 0u32 {
+        .Some(f.owner_id)
+    } else {
+        .None
+    }
+}
+
+priv fn cache_file_add_extra(mut state: MfCState, file_va: u64) {
+    if state.cache_files.remove(file_va) is .Some(f) {
+        f.extra_refs = add_ref_u32(f.extra_refs)
+        state.cache_files.insert(file_va, move f)
+    }
+}
+
+priv fn cache_file_drop_if_dead(mut state: MfCState, file_va: u64) needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    let dead = if state.cache_files.get_view(file_va) is .Some(f) {
+        f.com_refs == 0u32 && f.extra_refs == 0u32
+    } else {
+        false
+    }
+    if !dead { return }
+    cache_close_file_state(mut state, file_va)
+    if state.cache_files.remove(file_va) is .Some(f) {
+        priv_free(mut state, file_va)
+        if f.reserved_watch is .Some(rw) { watch_release(mut state, rw) }
+    }
+}
+
+priv fn cache_file_release_extra(mut state: MfCState, file_va: u64) needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    if state.cache_files.remove(file_va) is .Some(f) {
+        f.extra_refs = sat_sub32(f.extra_refs, 1u32)
+        state.cache_files.insert(file_va, move f)
+    }
+    cache_file_drop_if_dead(mut state, file_va)
+}
+
+priv fn cache_node_add_ref(mut state: MfCState, node_id: u64) {
+    if state.cache_nodes.remove(node_id) is .Some(n) {
+        n.refs = add_ref_u32(n.refs)
+        state.cache_nodes.insert(node_id, move n)
+    }
+}
+
+priv fn cache_node_release(mut state: MfCState, node_id: u64) needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    let .Some(n) = state.cache_nodes.remove(node_id) else { return }
+    if release_u32(n.refs) is .Some(next) {
+        n.refs = next
+        state.cache_nodes.insert(node_id, move n)
+        return
+    }
+    if !n.pending_reads.is_empty() {
+        cache_abort_pending_reads(mut state, n.owner_id, move n.pending_reads)
+    }
+}
+
+priv fn node_begin_pos(n: CacheSegmentNode) -> u64 {
+    sat_add64(sat_mul64(n.first_page_index.to_u64(), n.block_size.to_u64()), n.first_page_offset.to_u64())
+}
+
+priv fn sat_mul64(a: u64, b: u64) -> u64 {
+    checked_mul64(a, b) ?? std.u64.MAX
+}
+
+priv fn node_end_pos(n: CacheSegmentNode) -> u64 {
+    let bs = n.block_size.to_u64()
+    let pc = n.pages.len()
+    if pc == 0u64 {
+        node_begin_pos(n)
+    } else if n.last_page_valid_bytes == 0u32 {
+        sat_mul64(sat_add64(n.first_page_index.to_u64(), pc), bs)
+    } else {
+        sat_add64(sat_mul64(sat_add64(n.first_page_index.to_u64(), pc - 1u64), bs), n.last_page_valid_bytes.to_u64())
+    }
+}
+
+priv fn node_length(n: CacheSegmentNode) -> u64 {
+    sat_sub64(node_end_pos(n), node_begin_pos(n))
+}
+
+priv fn node_set_end_pos(mut n: CacheSegmentNode, new_end: u64) -> i32 {
+    let bs = n.block_size.to_u64()
+    let begin = node_begin_pos(n)
+    if new_end <= begin {
+        n.last_page_valid_bytes = 0u32
+        return S_OK
+    }
+    let last_page = (new_end - 1u64) / bs
+    let first_page = n.first_page_index.to_u64()
+    if last_page < first_page { return MF_E_INVALIDINDEX }
+    let needed = last_page - first_page + 1u64
+    if needed > CACHE_MAX_PAGES_PER_SEGMENT { return E_OUTOFMEMORY }
+    while n.pages.len() < needed {
+        n.pages.push(0u32)
+        n.page_present.push(0u8)
+    }
+    n.last_page_valid_bytes = (((new_end - 1u64) % bs) + 1u64).to_u32()
+    S_OK
+}
+
+priv fn node_apply_limits(
+    mut n: CacheSegmentNode,
+    new_begin: u64,
+    raw_end: u64,
+) -> Result<Vec<u32>, i32> {
+    let bs = n.block_size.to_u64()
+    let new_end = max_u64(raw_end, new_begin)
+    let nfp_u64 = new_begin / bs
+    if nfp_u64 > std.u32.MAX.to_u64() { return .Err(HRESULT_ERROR_ARITHMETIC_OVERFLOW) }
+    let nfp = nfp_u64.to_u32()
+    let nfo = (new_begin % bs).to_u32()
+    let freed: Vec<u32> = []
+    if new_end == new_begin {
+        for i in 0u64..n.pages.len() {
+            if n.page_present[i] != 0u8 { freed.push(n.pages[i]) }
+        }
+        n.pages.clear()
+        n.page_present.clear()
+        n.first_page_index = nfp
+        n.first_page_offset = nfo
+        n.last_page_valid_bytes = 0u32
+        return .Ok(move freed)
+    }
+    let nlp_u64 = (new_end - 1u64) / bs
+    let npc = nlp_u64 - nfp_u64 + 1u64
+    if npc > CACHE_MAX_PAGES_PER_SEGMENT { return .Err(E_OUTOFMEMORY) }
+    let old_first = n.first_page_index.to_u64()
+    let next_pages: Vec<u32> = Vec.with_capacity(npc)
+    let next_pres: Vec<u8> = Vec.with_capacity(npc)
+    for _ in 0u64..npc {
+        next_pages.push(0u32)
+        next_pres.push(0u8)
+    }
+    for i in 0u64..n.pages.len() {
+        if n.page_present[i] == 0u8 { continue }
+        let abs_p = old_first + i
+        if abs_p >= nfp_u64 && abs_p <= nlp_u64 {
+            let rel = abs_p - nfp_u64
+            next_pages[rel] = n.pages[i]
+            next_pres[rel] = 1u8
+        } else {
+            freed.push(n.pages[i])
+        }
+    }
+    n.first_page_index = nfp
+    n.first_page_offset = nfo
+    n.last_page_valid_bytes = (((new_end - 1u64) % bs) + 1u64).to_u32()
+    n.pages = move next_pages
+    n.page_present = move next_pres
+    .Ok(move freed)
+}
+
+priv fn recycle_block(mut f: CacheFileEntry, blk: u32) {
+    if (!f.persistent || blk != 0u32) && f.free_blocks.len() < CACHE_MAX_FREE_BLOCKS {
+        f.free_blocks.push(blk)
+    }
+}
+
+priv fn cache_find_seg_index(state: MfCState, seg_ids: [u64], id: Guid) -> Option<u64> {
+    for i in 0u64..seg_ids.len() {
+        if state.cache_nodes.get_view(seg_ids[i]) is .Some(n) && n.id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Pending read wakeup / rollback / abort
+// ---------------------------------------------------------------------------
+
+priv fn cache_seg_set_pos(mut s: CacheSegmentEntry, pos: u64) -> u64 {
+    s.position = pos
+    s.revision = wrap_add64(s.revision, 1u64)
+    s.revision
+}
+
+priv fn cache_rollback_pending_cursor(mut state: MfCState, seg_va: u64, seg_id: u64, rev: u64, start: u64) {
+    if state.cache_segs.remove(seg_va) is .Some(s0) {
+        let s = s0
+        if s.seg_id == seg_id && s.revision == rev {
+            let _ = cache_seg_set_pos(mut s, start)
+        }
+        state.cache_segs.insert(seg_va, s)
+    }
+}
+
+priv fn cache_fail_pending_reads(
+    mut state: MfCState,
+    node_owner_id: u64,
+    move pending: Vec<CachePendingRead>,
+    hr: i32,
+) needs { port_guest_mem.GuestMemSys, MfCHost } {
+    for i in 0u64..pending.len() {
+        cache_rollback_pending_cursor(
+            mut state, pending[i].seg_va, pending[i].seg_id, pending[i].revision, pending[i].start,
+        )
+    }
+    let rev_list: Vec<CachePendingRead> = []
+    while pending.len() > 0u64 {
+        if (try pending.pop()) is .Ok(pr) { rev_list.push(move pr) } else { break }
+    }
+    while rev_list.len() > 0u64 {
+        let .Ok(pr) = (try rev_list.pop()) else { break }
+        let comp = CacheCompletionEntry.Read { node_owner_id, status: .Some(.Err(hr)) }
+        let _ = cache_dispatch_completion(mut state, pr.cb_watch, pr.st_watch, hr, move comp)
+        watch_release(mut state, pr.cb_watch)
+        if pr.st_watch is .Some(sw) { watch_release(mut state, sw) }
+        cache_permit_release(mut state)
+    }
+}
+
+priv fn cache_abort_pending_reads(
+    mut state: MfCState,
+    node_owner_id: u64,
+    move pending: Vec<CachePendingRead>,
+) needs { port_guest_mem.GuestMemSys, MfCHost } {
+    cache_fail_pending_reads(mut state, node_owner_id, move pending, E_ABORT)
+}
+
+priv fn cache_dispatch_clamped_pending(
+    mut state: MfCState,
+    file_va: u64,
+    node_id: u64,
+    move pending: Vec<CachePendingRead>,
+    end: u64,
+    removed: bool,
+) needs { port_guest_mem.GuestMemSys, MfCHost } {
+    let rev_list: Vec<CachePendingRead> = []
+    while pending.len() > 0u64 {
+        if (try pending.pop()) is .Ok(pr) { rev_list.push(move pr) } else { break }
+    }
+    while rev_list.len() > 0u64 {
+        let .Ok(pr) = (try rev_list.pop()) else { break }
+        let clamped_end = min_u64(pr.req_end, end)
+        let seg_live = if state.cache_segs.get_view(pr.seg_va) is .Some(sv) {
+            sv.seg_id == pr.seg_id
+        } else {
+            false
+        }
+        let err: Option<i32> = if removed || !seg_live {
+            .Some(E_ABORT)
+        } else if pr.start > end {
+            .Some(MF_E_INVALIDINDEX)
+        } else {
+            .None
+        }
+        let rev = pr.revision
+        if seg_live {
+            if state.cache_segs.remove(pr.seg_va) is .Some(s0) {
+                let s = s0
+                if !s.open { err = .Some(E_ABORT) }
+                if s.revision == rev {
+                    if err.is_some() {
+                        let _ = cache_seg_set_pos(mut s, pr.start)
+                    } else if clamped_end != pr.req_end {
+                        rev = cache_seg_set_pos(mut s, clamped_end)
+                    }
+                }
+                state.cache_segs.insert(pr.seg_va, s)
+            }
+        }
+        if err is .Some(ehr) {
+            let comp = CacheCompletionEntry.Read { node_owner_id: node_id, status: .Some(.Err(ehr)) }
+            let _ = cache_dispatch_completion(mut state, pr.cb_watch, pr.st_watch, ehr, move comp)
+            watch_release(mut state, pr.cb_watch)
+            if pr.st_watch is .Some(sw) { watch_release(mut state, sw) }
+            cache_permit_release(mut state)
+            continue
+        }
+        let cb_w = pr.cb_watch
+        let st_w = pr.st_watch
+        if state.cache_jobs.len() >= CACHE_MAX_LIVE_JOBS || !ensure_vtables(mut state) {
+            cache_rollback_pending_cursor(mut state, pr.seg_va, pr.seg_id, rev, pr.start)
+            let comp = CacheCompletionEntry.Read { node_owner_id: node_id, status: .Some(.Err(E_OUTOFMEMORY)) }
+            let _ = cache_dispatch_completion(mut state, cb_w, st_w, E_OUTOFMEMORY, move comp)
+            watch_release(mut state, cb_w)
+            if st_w is .Some(sw) { watch_release(mut state, sw) }
+            cache_permit_release(mut state)
+            continue
+        }
+        let jhdr = alloc_com_header(mut state, [state.vtables.cache_work])
+        if jhdr == 0u64 {
+            cache_rollback_pending_cursor(mut state, pr.seg_va, pr.seg_id, rev, pr.start)
+            let comp = CacheCompletionEntry.Read { node_owner_id: node_id, status: .Some(.Err(E_OUTOFMEMORY)) }
+            let _ = cache_dispatch_completion(mut state, cb_w, st_w, E_OUTOFMEMORY, move comp)
+            watch_release(mut state, cb_w)
+            if st_w is .Some(sw) { watch_release(mut state, sw) }
+            cache_permit_release(mut state)
+            continue
+        }
+        cache_file_add_extra(mut state, file_va)
+        cache_node_add_ref(mut state, node_id)
+        state.cache_jobs.insert(jhdr, CacheWorkJobEntry {
+            refs: 2u32
+            kind: .Read { file_va, node_id, start: pr.start, end: clamped_end }
+            cb_watch: move cb_w
+            st_watch: move st_w
+        })
+        let phr = MfCHost.mf_put_work_item(MFASYNC_CALLBACK_QUEUE_MULTITHREADED, jhdr, 0u64)
+        let _ = cache_work_release_va(mut state, jhdr)
+        if phr < 0i32 {
+            cache_rollback_pending_cursor(mut state, pr.seg_va, pr.seg_id, rev, pr.start)
+            let snap: Option<(MethodWatch, Option<MethodWatch>)> = if state.cache_jobs.get_view(jhdr) is .Some(jv) {
+                let sw_c: Option<MethodWatch> = if jv.st_watch is .Some(sw) { .Some(clone_watch(sw)) } else { .None }
+                .Some((clone_watch(jv.cb_watch), move sw_c))
+            } else {
+                .None
+            }
+            if snap is .Some((cb_c, st_c)) {
+                let comp = CacheCompletionEntry.Read { node_owner_id: node_id, status: .Some(.Err(phr)) }
+                let _ = cache_dispatch_completion(mut state, cb_c, st_c, phr, move comp)
+            }
+        }
+        let _ = cache_work_release_va(mut state, jhdr)
+    }
+}
+
+priv fn cache_enqueue_job(
+    mut state: MfCState,
+    move kind: CacheJobKind,
+    move cb_watch: MethodWatch,
+    move st_watch: Option<MethodWatch>,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+    if state.cache_jobs.len() >= CACHE_MAX_LIVE_JOBS || !ensure_vtables(mut state) {
+        cache_release_job_kind(mut state, move kind)
+        watch_release(mut state, cb_watch)
+        if st_watch is .Some(sw) { watch_release(mut state, sw) }
+        cache_permit_release(mut state)
+        return E_OUTOFMEMORY
+    }
+    let jhdr = alloc_com_header(mut state, [state.vtables.cache_work])
+    if jhdr == 0u64 {
+        cache_release_job_kind(mut state, move kind)
+        watch_release(mut state, cb_watch)
+        if st_watch is .Some(sw) { watch_release(mut state, sw) }
+        cache_permit_release(mut state)
+        return E_OUTOFMEMORY
+    }
+    state.cache_jobs.insert(jhdr, CacheWorkJobEntry {
+        refs: 1u32
+        kind: move kind
+        cb_watch: move cb_watch
+        st_watch: move st_watch
+    })
+    let hr = MfCHost.mf_put_work_item(MFASYNC_CALLBACK_QUEUE_MULTITHREADED, jhdr, 0u64)
+    let _ = cache_work_release_va(mut state, jhdr)
+    hr
+}
+
+priv fn cache_release_job_kind(mut state: MfCState, move kind: CacheJobKind) needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    match kind {
+        .Flush { file_va } => cache_file_release_extra(mut state, file_va)
+        .Open { file_va, file_owner_id, map_id, has_comp, .. } => {
+            if has_comp { cache_cancel_open(mut state, file_va, file_owner_id, map_id) }
+            cache_file_release_extra(mut state, file_va)
+        }
+        .Write { file_va, node_id, .. } => {
+            cache_node_release(mut state, node_id)
+            cache_file_release_extra(mut state, file_va)
+        }
+        .Read { file_va, node_id, .. } => {
+            cache_node_release(mut state, node_id)
+            cache_file_release_extra(mut state, file_va)
+        }
+        .Trim { .. } => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CByteCacheFile (IMFByteCacheFile, 10 slots) & MFCreateByteCacheFile
+// ---------------------------------------------------------------------------
+
+priv fn cache_file_create_segment(mut state: MfCState, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    if !cache_file_is_com_live(state, a.rcx) { return E_INVALIDARG }
+    let .Some(out) = capture_out(state, a.arg(4u64), 8u64) else { return E_POINTER }
+    let seg_id = match read_guest_guid(a.rdx) {
+        .Ok(g) => g
+        .Err(hr) => {
+            let _ = publish_u64(state, out, 0u64)
+            return hr
+        }
+    }
+    if !publish_u64(state, out, 0u64) { return E_POINTER }
+    let writable = (a.u32(2u64) & CACHE_ACCESS_WRITE_BIT) != 0u32
+    let open_mode = a.u32(3u64)
+    let .Some(fv) = state.cache_files.get_view(a.rcx) else { return MF_E_INVALIDREQUEST }
+    if fv.lifecycle != CACHE_LIFE_OPEN || fv.block_map_id == 0u64 { return MF_E_INVALIDREQUEST }
+    let mid = fv.block_map_id
+    let bs = fv.block_size
+    let seg_count = fv.segment_ids.len()
+    let existing = cache_find_seg_index(state, fv.segment_ids.view_of(), seg_id)
+    if !bm_is_open(state, mid) { return MF_E_INVALIDREQUEST }
+    if existing.is_some() && (open_mode & CACHE_OPEN_FAIL_IF_EXIST_BIT) != 0u32 {
+        return HRESULT_ERROR_ALREADY_EXISTS
+    }
+    if existing.is_none() && (open_mode & CACHE_OPEN_FAIL_IF_NOT_EXIST_BIT) != 0u32 {
+        return HRESULT_ERROR_FILE_NOT_FOUND
+    }
+    if existing.is_none() && seg_count >= CACHE_MAX_SEGMENTS { return E_OUTOFMEMORY }
+    if state.cache_segs.len() >= CACHE_MAX_LIVE_SEGMENTS || !ensure_vtables(mut state) {
+        return E_OUTOFMEMORY
+    }
+    let fresh = existing.is_none() || (open_mode & CACHE_OPEN_REPLACE_IF_EXIST_MASK) != 0u32
+    if fresh {
+        let phr = cache_prepare_mutation(mut state, a.rcx)
+        if phr < 0i32 { return phr }
+    }
+    let raw = alloc_com_header(mut state, [state.vtables.cache_seg])
+    if raw == 0u64 { return E_OUTOFMEMORY }
+    let node_id: u64 = if !fresh {
+        let .Some(fv2) = state.cache_files.get_view(a.rcx) else {
+            priv_free(mut state, raw)
+            return MF_E_INVALIDREQUEST
+        }
+        let .Some(idx) = cache_find_seg_index(state, fv2.segment_ids.view_of(), seg_id) else {
+            priv_free(mut state, raw)
+            return MF_E_INVALIDREQUEST
+        }
+        let nid = fv2.segment_ids[idx]
+        cache_node_add_ref(mut state, nid)
+        nid
+    } else {
+        let nid = next_seq_id(mut state)
+        state.cache_nodes.insert(nid, CacheSegmentNode {
+            refs: 1u32
+            owner_id: nid
+            id: seg_id
+            block_size: bs
+            removed: false
+            first_page_index: 0u32
+            first_page_offset: 0u32
+            last_page_valid_bytes: 0u32
+            pages: []
+            page_present: []
+            page_cont_blocks: []
+            active_writers: 0u64
+            pending_reads: []
+        })
+        nid
+    }
+    if !publish_u64(state, out, raw) {
+        priv_free(mut state, raw)
+        cache_node_release(mut state, node_id)
+        return E_POINTER
+    }
+    let begin_pos: u64 = if state.cache_nodes.remove(node_id) is .Some(n) {
+        let bp = node_begin_pos(n)
+        if writable { n.active_writers += 1u64 }
+        state.cache_nodes.insert(node_id, move n)
+        bp
+    } else {
+        0u64
+    }
+    cache_file_add_extra(mut state, a.rcx)
+    let sid = next_seq_id(mut state)
+    state.cache_segs.insert(raw, CacheSegmentEntry {
+        seg_id: sid
+        refs: 1u32
+        file_va: a.rcx
+        node_id
+        writable
+        position: begin_pos
+        revision: 0u64
+        open: true
+    })
+    if fresh {
+        let old_nid: u64 = 0u64
+        if state.cache_files.remove(a.rcx) is .Some(fm) {
+            if cache_find_seg_index(state, fm.segment_ids.view_of(), seg_id) is .Some(idx) {
+                old_nid = fm.segment_ids[idx]
+                let next_ids: Vec<u64> = []
+                for i in 0u64..fm.segment_ids.len() {
+                    if i != idx { next_ids.push(fm.segment_ids[i]) }
+                }
+                fm.segment_ids = move next_ids
+            }
+            cache_node_add_ref(mut state, node_id)
+            fm.segment_ids.push(node_id)
+            if old_nid != 0u64 {
+                if state.cache_nodes.remove(old_nid) is .Some(on) {
+                    on.removed = true
+                    for i in 0u64..on.pages.len() {
+                        if on.page_present[i] != 0u8 { recycle_block(mut fm, on.pages[i]) }
+                    }
+                    on.pages.clear()
+                    on.page_present.clear()
+                    for blk in on.page_cont_blocks { recycle_block(mut fm, blk) }
+                    on.page_cont_blocks.clear()
+                    state.cache_nodes.insert(old_nid, move on)
+                }
+            }
+            state.cache_files.insert(a.rcx, move fm)
+        }
+        if old_nid != 0u64 {
+            let drained: Vec<CachePendingRead> = []
+            if state.cache_nodes.remove(old_nid) is .Some(on) {
+                drained = on.pending_reads
+                on.pending_reads = []
+                state.cache_nodes.insert(old_nid, move on)
+            }
+            if !drained.is_empty() { cache_abort_pending_reads(mut state, old_nid, move drained) }
+            cache_node_release(mut state, old_nid)
+        }
+    }
+    S_OK
+}
+
+priv fn cache_file_remove_segment(mut state: MfCState, this_va: u64, guid_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    if !cache_file_is_com_live(state, this_va) { return E_INVALIDARG }
+    let seg_id = match read_guest_guid(guid_va) { .Ok(g) => g, .Err(hr) => return hr }
+    let .Some(fv) = state.cache_files.get_view(this_va) else { return MF_E_INVALIDREQUEST }
+    if fv.lifecycle != CACHE_LIFE_OPEN { return MF_E_INVALIDREQUEST }
+    if cache_find_seg_index(state, fv.segment_ids.view_of(), seg_id).is_none() { return S_FALSE }
+    let phr = cache_prepare_mutation(mut state, this_va)
+    if phr < 0i32 { return phr }
+    let .Some(fm) = state.cache_files.remove(this_va) else { return MF_E_INVALIDREQUEST }
+    let .Some(idx) = cache_find_seg_index(state, fm.segment_ids.view_of(), seg_id) else {
+        state.cache_files.insert(this_va, move fm)
+        return S_FALSE
+    }
+    let nid = fm.segment_ids[idx]
+    let next_ids: Vec<u64> = []
+    for i in 0u64..fm.segment_ids.len() {
+        if i != idx { next_ids.push(fm.segment_ids[i]) }
+    }
+    fm.segment_ids = move next_ids
+    let drained: Vec<CachePendingRead> = []
+    if state.cache_nodes.remove(nid) is .Some(n) {
+        n.removed = true
+        for i in 0u64..n.pages.len() {
+            if n.page_present[i] != 0u8 { recycle_block(mut fm, n.pages[i]) }
+        }
+        n.pages.clear()
+        n.page_present.clear()
+        for blk in n.page_cont_blocks { recycle_block(mut fm, blk) }
+        n.page_cont_blocks.clear()
+        drained = n.pending_reads
+        n.pending_reads = []
+        state.cache_nodes.insert(nid, move n)
+    }
+    state.cache_files.insert(this_va, move fm)
+    if !drained.is_empty() { cache_abort_pending_reads(mut state, nid, move drained) }
+    cache_node_release(mut state, nid)
+    S_OK
+}
+
+priv fn cache_file_begin_open(mut state: MfCState, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    let this_va = a.rcx
+    let bm_va = a.rdx
+    let flags = a.u32(2u64)
+    let cb_va = a.r9
+    let st_va = a.arg(4u64)
+    let .Some(file_oid) = cache_file_owner_id(state, this_va) else { return E_INVALIDARG }
+    if bm_va == 0u64 { return E_INVALIDARG }
+    let .Some(local_id) = MfCHost.local_block_map_id(bm_va) else { return E_INVALIDARG }
+    let vcb = cache_validate_cb(state, cb_va, E_INVALIDARG)
+    if vcb < 0i32 { return vcb }
+    let vst = cache_validate_opt_unk(st_va)
+    if vst < 0i32 { return vst }
+    if state.cache_files.get_view(this_va) is .Some(fv) {
+        if fv.lifecycle != CACHE_LIFE_UNOPENED { return MF_E_INVALIDREQUEST }
+    } else {
+        return E_INVALIDARG
+    }
+    if !cache_permit_acquire(mut state) { return E_OUTOFMEMORY }
+    let mid = match bm_retain(mut state, bm_va) {
+        .Ok(m) => m
+        .Err(hr) => {
+            cache_permit_release(mut state)
+            return hr
+        }
+    }
+    let (cb_w, st_w) = match cache_retain_targets(mut state, cb_va, st_va) {
+        .Ok(pair) => pair
+        .Err(hr) => {
+            bm_release(mut state, mid)
+            cache_permit_release(mut state)
+            return hr
+        }
+    }
+    if MfCHost.local_block_map_id(bm_va) != .Some(local_id)
+        || watch_validate_all(cb_w).is_err()
+        || cache_file_owner_id(state, this_va) != .Some(file_oid)
+    {
+        watch_release(mut state, cb_w)
+        if st_w is .Some(sw) { watch_release(mut state, sw) }
+        bm_release(mut state, mid)
+        cache_permit_release(mut state)
+        return E_POINTER
+    }
+    let block_size = match bm_get_block_size(mut state, mid) {
+        .Ok(sz) => sz
+        .Err(hr) => {
+            watch_release(mut state, cb_w)
+            if st_w is .Some(sw) { watch_release(mut state, sw) }
+            bm_release(mut state, mid)
+            cache_permit_release(mut state)
+            return hr
+        }
+    }
+    if !bm_is_open(state, mid) {
+        watch_release(mut state, cb_w)
+        if st_w is .Some(sw) { watch_release(mut state, sw) }
+        bm_release(mut state, mid)
+        cache_permit_release(mut state)
+        return MF_E_INVALIDREQUEST
+    }
+    let persistent = (flags & CACHE_FILE_OPEN_PERSISTENT_BIT) != 0u32
+    let .Some(fm) = state.cache_files.remove(this_va) else {
+        watch_release(mut state, cb_w)
+        if st_w is .Some(sw) { watch_release(mut state, sw) }
+        bm_release(mut state, mid)
+        cache_permit_release(mut state)
+        return E_INVALIDARG
+    }
+    if fm.lifecycle != CACHE_LIFE_UNOPENED {
+        state.cache_files.insert(this_va, move fm)
+        watch_release(mut state, cb_w)
+        if st_w is .Some(sw) { watch_release(mut state, sw) }
+        bm_release(mut state, mid)
+        cache_permit_release(mut state)
+        return MF_E_INVALIDREQUEST
+    }
+    fm.lifecycle = CACHE_LIFE_OPENING
+    fm.block_map_id = mid
+    fm.block_size = block_size
+    fm.persistent = persistent
+    fm.extra_refs = add_ref_u32(fm.extra_refs)
+    state.cache_files.insert(this_va, move fm)
+    cache_enqueue_job(
+        mut state,
+        .Open { file_va: this_va, file_owner_id: file_oid, map_id: mid, block_size, has_comp: true },
+        move cb_w,
+        move st_w,
+    )
+}
+
+priv fn cache_file_end_open(mut state: MfCState, this_va: u64, res_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    let .Some(file_oid) = cache_file_owner_id(state, this_va) else { return E_INVALIDARG }
+    if res_va == 0u64 || !MfCHost.mf_is_live_native_result(res_va) { return E_INVALIDARG }
+    let .Some(comp) = state.cache_completions.remove(res_va) else { return E_INVALIDARG }
+    let (c_fva, c_oid, c_mid, c_status) = match comp {
+        .Open { file_va, file_owner_id, map_id, status } => (file_va, file_owner_id, map_id, status)
+        other => {
+            state.cache_completions.insert(res_va, move other)
+            return E_INVALIDARG
+        }
+    }
+    if c_fva != this_va || c_oid != file_oid {
+        state.cache_completions.insert(res_va, .Open { file_va: c_fva, file_owner_id: c_oid, map_id: c_mid, status: c_status })
+        return E_INVALIDARG
+    }
+    let .Some(hr) = c_status else {
+        state.cache_completions.insert(res_va, .Open { file_va: c_fva, file_owner_id: c_oid, map_id: c_mid, status: .None })
+        return E_INVALIDARG
+    }
+    state.cache_completions.insert(res_va, .Open { file_va: c_fva, file_owner_id: c_oid, map_id: c_mid, status: .None })
+    if !state.cache_maps.contains(c_mid) { return E_ABORT }
+    if hr < 0i32 || !bm_is_open(state, c_mid) {
+        cache_cancel_open(mut state, this_va, file_oid, c_mid)
+        return if hr < 0i32 { hr } else { E_ABORT }
+    }
+    let .Some(fv) = state.cache_files.get_view(this_va) else { return E_ABORT }
+    if fv.lifecycle != CACHE_LIFE_OPENING || fv.block_map_id != c_mid { return E_ABORT }
+    let persistent = fv.persistent
+    let existing = fv.clean_header
+    let bs = fv.block_size.to_u64()
+    if persistent {
+        let dhr = if existing {
+            storage_mark_dirty(mut state, c_mid, bs)
+        } else {
+            storage_init_new_header(mut state, c_mid, bs)
+        }
+        let fhr = if dhr < 0i32 { dhr } else { bm_flush(state, c_mid) }
+        if fhr < 0i32 {
+            cache_cancel_open(mut state, this_va, file_oid, c_mid)
+            return fhr
+        }
+    }
+    if state.cache_files.remove(this_va) is .Some(fm) {
+        fm.clean_header = false
+        fm.lifecycle = CACHE_LIFE_OPEN
+        state.cache_files.insert(this_va, move fm)
+    }
+    hr
+}
+
+priv fn cache_file_begin_flush(mut state: MfCState, this_va: u64, cb_va: u64, st_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    let .Some(file_oid) = cache_file_owner_id(state, this_va) else { return E_INVALIDARG }
+    let vcb = cache_validate_cb(state, cb_va, E_INVALIDARG)
+    if vcb < 0i32 { return vcb }
+    let vst = cache_validate_opt_unk(st_va)
+    if vst < 0i32 { return vst }
+    let (cb_w, st_w) = match cache_retain_targets(mut state, cb_va, st_va) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if watch_validate_all(cb_w).is_err() || cache_file_owner_id(state, this_va) != .Some(file_oid) {
+        watch_release(mut state, cb_w)
+        if st_w is .Some(sw) { watch_release(mut state, sw) }
+        return E_POINTER
+    }
+    let is_open = if state.cache_files.get_view(this_va) is .Some(fv) {
+        fv.lifecycle == CACHE_LIFE_OPEN
+    } else {
+        false
+    }
+    if !is_open {
+        watch_release(mut state, cb_w)
+        if st_w is .Some(sw) { watch_release(mut state, sw) }
+        return MF_E_INVALIDREQUEST
+    }
+    if !cache_permit_acquire(mut state) {
+        watch_release(mut state, cb_w)
+        if st_w is .Some(sw) { watch_release(mut state, sw) }
+        return E_OUTOFMEMORY
+    }
+    cache_file_add_extra(mut state, this_va)
+    cache_enqueue_job(mut state, .Flush { file_va: this_va }, move cb_w, move st_w)
+}
+
+priv fn cache_file_end_flush(mut state: MfCState, this_va: u64, res_va: u64) -> i32 needs { MfCHost } {
+    let .Some(file_oid) = cache_file_owner_id(state, this_va) else { return E_INVALIDARG }
+    if res_va == 0u64 || !MfCHost.mf_is_live_native_result(res_va) { return E_INVALIDARG }
+    let .Some(comp) = state.cache_completions.remove(res_va) else { return E_INVALIDARG }
+    match comp {
+        .Flush { file_owner_id, status } => {
+            if file_owner_id != file_oid {
+                state.cache_completions.insert(res_va, .Flush { file_owner_id, status })
+                return E_INVALIDARG
+            }
+            let out = status ?? E_INVALIDARG
+            state.cache_completions.insert(res_va, .Flush { file_owner_id, status: .None })
+            out
+        }
+        other => {
+            state.cache_completions.insert(res_va, move other)
+            E_INVALIDARG
+        }
+    }
+}
+
+priv fn dispatch_cache_file(mut state: MfCState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    match slot {
+        0u64 => {
+            let .Some(out) = capture_out(state, a.r8, 8u64) else { return hresult_to_rax(E_POINTER) }
+            let iid = match read_guest_guid(a.rdx) {
+                .Ok(g) => g
+                .Err(hr) => {
+                    let _ = publish_u64(state, out, 0u64)
+                    return hresult_to_rax(hr)
+                }
+            }
+            let _ = publish_u64(state, out, 0u64)
+            let .Some(f) = state.cache_files.remove(a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if f.com_refs == 0u32 {
+                state.cache_files.insert(a.rcx, move f)
+                return hresult_to_rax(E_INVALIDARG)
+            }
+            if iid == IID_IUNKNOWN || iid == IID_IMF_BYTE_CACHE_FILE {
+                f.com_refs = add_ref_u32(f.com_refs)
+                state.cache_files.insert(a.rcx, move f)
+                let _ = publish_u64(state, out, a.rcx)
+                hresult_to_rax(S_OK)
+            } else {
+                state.cache_files.insert(a.rcx, move f)
+                hresult_to_rax(E_NOINTERFACE)
+            }
+        }
+        1u64 => {
+            let .Some(f) = state.cache_files.remove(a.rcx) else { return 0u64 }
+            if f.com_refs == 0u32 {
+                state.cache_files.insert(a.rcx, move f)
+                return 0u64
+            }
+            f.com_refs = add_ref_u32(f.com_refs)
+            let r = f.com_refs
+            state.cache_files.insert(a.rcx, move f)
+            r.to_u64()
+        }
+        2u64 => {
+            let .Some(f) = state.cache_files.remove(a.rcx) else { return 0u64 }
+            if f.com_refs == 0u32 {
+                state.cache_files.insert(a.rcx, move f)
+                return 0u64
+            }
+            let next = if release_u32(f.com_refs) is .Some(n) { n } else { 0u32 }
+            f.com_refs = next
+            state.cache_files.insert(a.rcx, move f)
+            if next == 0u32 { cache_file_drop_if_dead(mut state, a.rcx) }
+            next.to_u64()
+        }
+        3u64 => hresult_to_rax(cache_file_create_segment(mut state, a))
+        4u64 => hresult_to_rax(cache_file_remove_segment(mut state, a.rcx, a.rdx))
+        5u64 => hresult_to_rax(cache_file_begin_open(mut state, a))
+        6u64 => hresult_to_rax(cache_file_end_open(mut state, a.rcx, a.rdx))
+        7u64 => hresult_to_rax(cache_file_begin_flush(mut state, a.rcx, a.rdx, a.r8))
+        8u64 => hresult_to_rax(cache_file_end_flush(mut state, a.rcx, a.rdx))
+        9u64 => {
+            if !cache_file_is_com_live(state, a.rcx) { return hresult_to_rax(E_INVALIDARG) }
+            cache_close_file_state(mut state, a.rcx)
+            hresult_to_rax(S_OK)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+/// `mf.dll!MFCreateByteCacheFile(pReserved, ppCacheFile)`.
+pub fn mf_create_byte_cache_file(
+    mut state: MfCState,
+    p_reserved: u64,
+    pp_cache_file: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+    let .Some(out) = capture_out(state, pp_cache_file, 8u64) else { return E_POINTER }
+    if !publish_u64(state, out, 0u64) { return E_POINTER }
+    let res_watch: Option<MethodWatch> = if p_reserved == 0u64 {
+        .None
+    } else {
+        match cache_retain_unk(mut state, p_reserved) {
+            .Ok(w) => .Some(move w)
+            .Err(hr) => return hr
+        }
+    }
+    if state.cache_files.len() >= CACHE_MAX_LIVE_FILES || !ensure_vtables(mut state) {
+        if res_watch is .Some(rw) { watch_release(mut state, rw) }
+        return E_OUTOFMEMORY
+    }
+    let raw = alloc_com_header(mut state, [state.vtables.cache_file])
+    if raw == 0u64 {
+        if res_watch is .Some(rw) { watch_release(mut state, rw) }
+        return E_OUTOFMEMORY
+    }
+    let oid = next_seq_id(mut state)
+    state.cache_files.insert(raw, CacheFileEntry {
+        owner_id: oid
+        com_refs: 1u32
+        extra_refs: 0u32
+        reserved_watch: move res_watch
+        lifecycle: CACHE_LIFE_UNOPENED
+        block_map_id: 0u64
+        block_size: 0u32
+        persistent: false
+        clean_header: false
+        free_blocks: []
+        free_cont_blocks: []
+        seg_cont_blocks: []
+        segment_ids: []
+    })
+    if !publish_u64(state, out, raw) {
+        if state.cache_files.remove(raw) is .Some(f) {
+            priv_free(mut state, raw)
+            if f.reserved_watch is .Some(rw) { watch_release(mut state, rw) }
+        }
+        return E_POINTER
+    }
+    S_OK
+}

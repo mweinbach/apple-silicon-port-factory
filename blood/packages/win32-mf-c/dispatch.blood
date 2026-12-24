@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv, crates/win32-rt/src/misc/mf.rs, and
+// Wine 12.0-rc2 dlls/mf/mf.spec.
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// Win64 GPR/`xmm2`/stack ABI dispatcher for all 11 `mf.dll` exports owned by
+/// `win32_mf_c` (slot `0x35`) plus all 310 internal COM vtable tokens
+/// (`COM_VTABLE_BASE..COM_VTABLE_END`).
+namespace win32_mf_c
+
+priv fn dispatch_primary(
+    mut state: MfCState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCHost } {
+    match id {
+        0u32 => .Some(hresult_to_rax(mf_create_asf_media_sink_activate(mut state, a.rcx, a.rdx, a.r8)))
+        1u32 => .Some(hresult_to_rax(mf_create_asf_streaming_media_sink_activate(mut state, a.rcx, a.rdx, a.r8)))
+        2u32 => .Some(hresult_to_rax(mf_create_byte_cache_file(mut state, a.rcx, a.rdx)))
+        3u32 => .Some(hresult_to_rax(mf_create_lpcm_byte_stream_plugin(mut state, a.rcx, a.rdx)))
+        4u32 => .Some(hresult_to_rax(mf_create_nsc_byte_stream_plugin(mut state, a.rcx, a.rdx)))
+        5u32 => .Some(hresult_to_rax(mf_create_net_scheme_plugin(mut state, a.rcx, a.rdx)))
+        6u32 => .Some(hresult_to_rax(mf_create_sequencer_source_remote_stream(mut state, a.rcx, a.rdx, a.r8)))
+        7u32 => .Some(hresult_to_rax(mf_create_transcode_sink_activate(mut state, a.rcx)))
+        8u32 => .Some(hresult_to_rax(mf_create_video_renderer(mut state, a.rcx, a.rdx)))
+        9u32 => .Some(hresult_to_rax(mf_create_video_renderer_activate(mut state, a.rcx, a.rdx)))
+        10u32 => .Some(hresult_to_rax(mf_get_multiple_service_providers(mut state, a.rcx, a.rdx, a.r8, a.r9)))
+        _ => .None
+    }
+}
+
+priv fn dispatch_com_vtable(
+    mut state: MfCState,
+    slot: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCHost } {
+    if state.destroyed { return .None }
+    if slot < VT_TRANSCODE_ACT_BASE {
+        return .Some(dispatch_asf_activate(mut state, slot - VT_ASF_ACTIVATE_BASE, a))
+    }
+    if slot < VT_TRANSCODE_PROV_BASE {
+        return .Some(dispatch_transcode_act(mut state, slot - VT_TRANSCODE_ACT_BASE, a))
+    }
+    if slot < VT_NET_SCHEME_BASE {
+        return .Some(dispatch_transcode_prov(mut state, slot - VT_TRANSCODE_PROV_BASE, a))
+    }
+    if slot < VT_NET_CONFIG_BASE {
+        return .Some(dispatch_net_scheme(mut state, slot - VT_NET_SCHEME_BASE, a))
+    }
+    if slot < VT_NET_COOKIE_BASE {
+        return .Some(dispatch_net_config(mut state, slot - VT_NET_CONFIG_BASE, a))
+    }
+    if slot < VT_NET_WORK_BASE {
+        return .Some(dispatch_net_cookie(mut state, slot - VT_NET_COOKIE_BASE, a))
+    }
+    if slot < VT_COLL_BASE {
+        return .Some(dispatch_net_work(mut state, slot - VT_NET_WORK_BASE, a))
+    }
+    if slot < VT_EVR_SINK_BASE {
+        return .Some(dispatch_collection(mut state, slot - VT_COLL_BASE, a))
+    }
+    if slot < VT_EVR_VR_BASE {
+        return .Some(dispatch_evr_sink(mut state, slot - VT_EVR_SINK_BASE, a))
+    }
+    if slot < VT_EVR_CLOCK_BASE {
+        return .Some(dispatch_evr_vr(mut state, slot - VT_EVR_VR_BASE, a))
+    }
+    if slot < VT_EVR_GET_SVC_BASE {
+        return .Some(dispatch_evr_clock(mut state, slot - VT_EVR_CLOCK_BASE, a))
+    }
+    if slot < VT_EVR_LOOKUP_BASE {
+        return .Some(dispatch_evr_get_svc(mut state, slot - VT_EVR_GET_SVC_BASE, a))
+    }
+    if slot < VT_EVR_SHUTDOWN_BASE {
+        return .Some(dispatch_evr_lookup(mut state, slot - VT_EVR_LOOKUP_BASE, a))
+    }
+    if slot < VT_EVR_STREAM_BASE {
+        return .Some(dispatch_evr_shutdown(mut state, slot - VT_EVR_SHUTDOWN_BASE, a))
+    }
+    if slot < VT_EVR_MTH_BASE {
+        return .Some(dispatch_evr_stream(mut state, slot - VT_EVR_STREAM_BASE, a))
+    }
+    if slot < VT_EVR_SS_SVC_BASE {
+        return .Some(dispatch_evr_mth(mut state, slot - VT_EVR_MTH_BASE, a))
+    }
+    if slot < VT_EVR_ACTIVATE_BASE {
+        return .Some(dispatch_evr_ss_svc(mut state, slot - VT_EVR_SS_SVC_BASE, a))
+    }
+    if slot < VT_CACHE_FILE_BASE {
+        return .Some(dispatch_evr_activate(mut state, slot - VT_EVR_ACTIVATE_BASE, a))
+    }
+    if slot < VT_CACHE_SEG_BASE {
+        return .Some(dispatch_cache_file(mut state, slot - VT_CACHE_FILE_BASE, a))
+    }
+    if slot < VT_CACHE_READ_BUF_BASE {
+        return .Some(dispatch_cache_seg(mut state, slot - VT_CACHE_SEG_BASE, a))
+    }
+    if slot < VT_CACHE_WORK_BASE {
+        return .Some(dispatch_cache_read_buf(mut state, slot - VT_CACHE_READ_BUF_BASE, a))
+    }
+    if slot < VT_LPCM_PLUGIN_BASE {
+        return .Some(dispatch_cache_work(mut state, slot - VT_CACHE_WORK_BASE, a))
+    }
+    if slot < VT_LPCM_SOURCE_BASE {
+        return .Some(dispatch_lpcm_plugin(mut state, slot - VT_LPCM_PLUGIN_BASE, a))
+    }
+    if slot < VT_LPCM_SVC_BASE {
+        return .Some(dispatch_lpcm_source(mut state, slot - VT_LPCM_SOURCE_BASE, a))
+    }
+    if slot < VT_LPCM_RATE_SUP_BASE {
+        return .Some(dispatch_lpcm_svc(mut state, slot - VT_LPCM_SVC_BASE, a))
+    }
+    if slot < VT_LPCM_RATE_CTL_BASE {
+        return .Some(dispatch_lpcm_rate_sup(mut state, slot - VT_LPCM_RATE_SUP_BASE, a))
+    }
+    if slot < VT_LPCM_STREAM_BASE {
+        return .Some(dispatch_lpcm_rate_ctl(mut state, slot - VT_LPCM_RATE_CTL_BASE, a))
+    }
+    if slot < VT_SEQ_REMOTE_BASE {
+        return .Some(dispatch_lpcm_stream(mut state, slot - VT_LPCM_STREAM_BASE, a))
+    }
+    if slot < VT_SEQ_SHUTDOWN_BASE {
+        return .Some(dispatch_seq_remote(mut state, slot - VT_SEQ_REMOTE_BASE, a))
+    }
+    if slot < VT_SEQ_PUMP_CB_BASE {
+        return .Some(dispatch_seq_shutdown(mut state, slot - VT_SEQ_SHUTDOWN_BASE, a))
+    }
+    if slot < COM_VTABLE_COUNT {
+        return .Some(dispatch_seq_pump_cb(mut state, slot - VT_SEQ_PUMP_CB_BASE, a))
+    }
+    .None
+}
+
+/// Dispatch a primary export by dense ID (`0..11`) with active `MfCHost`.
+pub fn dispatch_by_id_with_host(
+    mut state: MfCState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCHost } {
+    if state.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
+    dispatch_primary(mut state, id, a)
+}
+
+/// Dispatch a primary export by dense ID (`0..11`) with `MfCHost.Unavailable`.
+pub fn dispatch_by_id(
+    mut state: MfCState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { MfCHost.Unavailable } {
+        dispatch_by_id_with_host(mut state, id, a)
+    }
+}
+
+/// Dispatch a primary export VA relative to `(base, stride)` or an internal COM
+/// vtable token with active `MfCHost`.
+pub fn dispatch_va_at_with_host(
+    mut state: MfCState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCHost } {
+    if state.destroyed { return .None }
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_primary(mut state, id, a)
+    }
+    if is_com_vtable_va(va) {
+        let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+        return dispatch_com_vtable(mut state, slot, a)
+    }
+    .None
+}
+
+/// Dispatch a primary export VA relative to `(base, stride)` or an internal COM
+/// vtable token with `MfCHost.Unavailable`.
+pub fn dispatch_va_at(
+    mut state: MfCState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { MfCHost.Unavailable } {
+        dispatch_va_at_with_host(mut state, base, stride, va, a)
+    }
+}
+
+/// Dispatch a default-band export VA or internal COM vtable token with active `MfCHost`.
+pub fn dispatch_va_with_host(
+    mut state: MfCState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCHost } {
+    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a default-band export VA or internal COM vtable token with `MfCHost.Unavailable`.
+pub fn dispatch_va(
+    mut state: MfCState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va_at(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Alias for `dispatch_va_with_host` using default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn dispatch_token_with_host(
+    mut state: MfCState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCHost } {
+    dispatch_va_with_host(mut state, token, a)
+}
+
+/// Alias for `dispatch_va` using default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn dispatch_token(
+    mut state: MfCState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, token, a)
+}
+
+/// Dispatch an export by exact case-sensitive name with active `MfCHost`.
+pub fn dispatch_by_name_with_host(
+    mut state: MfCState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCHost } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id_with_host(mut state, id, a)
+}
+
+/// Dispatch an export by exact case-sensitive name with `MfCHost.Unavailable`.
+pub fn dispatch_by_name(
+    mut state: MfCState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id(mut state, id, a)
+}
+
+/// Dispatch a VA directly from a `win32_abi_core.Context` (including `xmm2`).
+pub fn dispatch_context_with_host(
+    mut state: MfCState,
+    va: u64,
+    ctx: win32_abi_core.Context,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCHost } {
+    dispatch_va_with_host(mut state, va, Win64Args.from_context(ctx))
+}
+
+/// Dispatch a VA directly from a `win32_abi_core.Context` with `MfCHost.Unavailable`.
+pub fn dispatch_context(
+    mut state: MfCState,
+    va: u64,
+    ctx: win32_abi_core.Context,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, va, Win64Args.from_context(ctx))
+}

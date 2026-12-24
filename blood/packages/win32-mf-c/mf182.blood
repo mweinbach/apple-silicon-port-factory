@@ -1,0 +1,613 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mf/mf182.rs, adapted from Wine
+// 12.0-rc2 dlls/mfplat/main.c (`IMFCollection` sparse semantics).
+// Copyright 2014 Austin English.
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `MFGetMultipleServiceProviders`, private pinned `IMFCollection` (9 slots),
+/// and sibling-slice multi-provider aggregation helpers
+/// (`collect_service_providers`, `collect_session_service_providers`).
+namespace win32_mf_c
+
+priv const MF182_MAX_PROVIDERS: u64 = 256u64
+priv const MF182_MAX_COLLECTION_ELEMENTS: u64 = 4096u64
+priv const MF182_MAX_LIVE_COLLECTIONS: u64 = 4096u64
+priv const MF182_MAX_DEPTH: u32 = 32u32
+
+@derive(Copy, Eq, Show)
+priv struct CollSlot {
+    index: u32
+    ptr: u64
+}
+
+priv struct CollectionEntry {
+    refs: u32
+    expected_vtbl: u64
+    count: u32
+    entries: Vec<CollSlot>
+}
+
+priv fn svc_enter_depth(mut state: MfCState) -> Option<u32> needs { MfCHost } {
+    let tid = MfCHost.current_thread_id()
+    let cur = state.svc_depth.get_cloned(tid) ?? 0u32
+    if cur >= MF182_MAX_DEPTH { return .None }
+    state.svc_depth.insert(tid, cur + 1u32)
+    .Some(tid)
+}
+
+priv fn svc_leave_depth(mut state: MfCState, tid: u32) {
+    let cur = state.svc_depth.remove(tid) ?? 0u32
+    if cur > 1u32 { state.svc_depth.insert(tid, cur - 1u32) }
+}
+
+priv fn validate_service_args(
+    state: MfCState,
+    guid_svc_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> Result<(Guid, Guid), i32> needs { port_guest_mem.GuestMemSys, MfCHost } {
+    if !writable_guest_span(state, ppv_va, 8u64) { return .Err(E_POINTER) }
+    let svc = match read_guest_guid(guid_svc_va) {
+        .Ok(g) => g
+        .Err(hr) => return .Err(hr)
+    }
+    let iid = match read_guest_guid(riid_va) {
+        .Ok(g) => g
+        .Err(hr) => return .Err(hr)
+    }
+    .Ok((svc, iid))
+}
+
+priv fn coll_partition_point(entries: [CollSlot], index: u32) -> u64 {
+    let i: u64 = 0u64
+    while i < entries.len() && entries[i].index < index {
+        i += 1u64
+    }
+    i
+}
+
+priv fn coll_insert_slot(mut entry: CollectionEntry, index: u32, ptr: u64) -> i32 {
+    if index.to_u64() >= MF182_MAX_COLLECTION_ELEMENTS { return E_OUTOFMEMORY }
+    let base_max = if entry.count > index { entry.count } else { index }
+    let .Some(next_count) = checked_add32(base_max, 1u32) else { return E_OUTOFMEMORY }
+    if next_count.to_u64() > MF182_MAX_COLLECTION_ELEMENTS { return E_OUTOFMEMORY }
+    if ptr != 0u64 && entry.entries.len() >= MF182_MAX_COLLECTION_ELEMENTS { return E_OUTOFMEMORY }
+    let at = coll_partition_point(entry.entries.view_of(), index)
+    let j = at
+    while j < entry.entries.len() {
+        let cur = entry.entries[j]
+        entry.entries[j] = CollSlot { index: cur.index + 1u32, ptr: cur.ptr }
+        j += 1u64
+    }
+    if ptr != 0u64 {
+        let n = entry.entries.len()
+        entry.entries.push(CollSlot { index, ptr })
+        let k = n
+        while k > at {
+            entry.entries.swap(k - 1u64, k)
+            k -= 1u64
+        }
+    }
+    entry.count = next_count
+    S_OK
+}
+
+priv fn coll_alloc(mut state: MfCState, items: [u64]) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    if items.len() > MF182_MAX_COLLECTION_ELEMENTS
+        || state.collections.len() >= MF182_MAX_LIVE_COLLECTIONS
+    {
+        for p in items { com_call_release(mut state, p) }
+        return .Err(E_OUTOFMEMORY)
+    }
+    if !ensure_vtables(mut state) {
+        for p in items { com_call_release(mut state, p) }
+        return .Err(E_OUTOFMEMORY)
+    }
+    let vtbl = state.vtables.coll
+    let hdr = alloc_com_header(mut state, [vtbl])
+    if hdr == 0u64 {
+        for p in items { com_call_release(mut state, p) }
+        return .Err(E_OUTOFMEMORY)
+    }
+    let entries: Vec<CollSlot> = Vec.with_capacity(items.len())
+    for i in 0u64..items.len() {
+        entries.push(CollSlot { index: i.to_u32(), ptr: items[i] })
+    }
+    state.collections.insert(hdr, CollectionEntry {
+        refs: 1u32
+        expected_vtbl: vtbl
+        count: items.len().to_u32()
+        entries: move entries
+    })
+    .Ok(hdr)
+}
+
+priv fn coll_release(mut state: MfCState, this_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    if this_va == 0u64 { return 0u32 }
+    let .Some(entry) = state.collections.remove(this_va) else { return 0u32 }
+    if entry.refs == 0u32 || !header_intact(this_va, [entry.expected_vtbl]) {
+        state.collections.insert(this_va, move entry)
+        return 0u32
+    }
+    if entry.refs > 1u32 {
+        entry.refs -= 1u32
+        let r = entry.refs
+        state.collections.insert(this_va, move entry)
+        return r
+    }
+    let to_rel: Vec<u64> = []
+    for s in entry.entries { to_rel.push(s.ptr) }
+    priv_free(mut state, this_va)
+    for p in to_rel { com_call_release(mut state, p) }
+    0u32
+}
+
+priv fn dispatch_collection(mut state: MfCState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    match slot {
+        0u64 => {
+            if !writable_guest_span(state, a.r8, 8u64) { return hresult_to_rax(E_POINTER) }
+            let iid = match read_guest_guid(a.rdx) {
+                .Ok(g) => g
+                .Err(hr) => {
+                    port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+                    return hresult_to_rax(hr)
+                }
+            }
+            port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+            let .Some(entry) = state.collections.remove(a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if entry.refs == 0u32 || !header_intact(a.rcx, [entry.expected_vtbl]) {
+                state.collections.insert(a.rcx, move entry)
+                return hresult_to_rax(E_INVALIDARG)
+            }
+            if iid == IID_IUNKNOWN || iid == IID_IMF_COLLECTION {
+                let .Some(next) = checked_add32(entry.refs, 1u32) else {
+                    state.collections.insert(a.rcx, move entry)
+                    return hresult_to_rax(E_OUTOFMEMORY)
+                }
+                entry.refs = next
+                state.collections.insert(a.rcx, move entry)
+                port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx)
+                hresult_to_rax(S_OK)
+            } else {
+                state.collections.insert(a.rcx, move entry)
+                hresult_to_rax(E_NOINTERFACE)
+            }
+        }
+        1u64 => {
+            let .Some(entry) = state.collections.remove(a.rcx) else { return 0u64 }
+            if entry.refs == 0u32 || !header_intact(a.rcx, [entry.expected_vtbl]) {
+                state.collections.insert(a.rcx, move entry)
+                return 0u64
+            }
+            entry.refs = sat_add32(entry.refs, 1u32)
+            let r = entry.refs
+            state.collections.insert(a.rcx, move entry)
+            r.to_u64()
+        }
+        2u64 => coll_release(mut state, a.rcx).to_u64()
+        3u64 => {
+            if !writable_guest_span(state, a.rdx, 4u64) { return hresult_to_rax(E_POINTER) }
+            let .Some(entry) = state.collections.get_view(a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if entry.refs == 0u32 || !header_intact(a.rcx, [entry.expected_vtbl]) {
+                return hresult_to_rax(E_INVALIDARG)
+            }
+            port_guest_mem.GuestMemSys.wr_u32(a.rdx, entry.count)
+            hresult_to_rax(S_OK)
+        }
+        4u64 => {
+            if !writable_guest_span(state, a.r8, 8u64) { return hresult_to_rax(E_POINTER) }
+            port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+            let idx = a.u32(1u64)
+            let .Some(entry) = state.collections.get_view(a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if entry.refs == 0u32 || !header_intact(a.rcx, [entry.expected_vtbl]) {
+                return hresult_to_rax(E_INVALIDARG)
+            }
+            if idx >= entry.count { return hresult_to_rax(E_INVALIDARG) }
+            let at = coll_partition_point(entry.entries.view_of(), idx)
+            if at >= entry.entries.len() || entry.entries[at].index != idx {
+                return hresult_to_rax(E_UNEXPECTED)
+            }
+            let ptr = entry.entries[at].ptr
+            let .Ok(add_ref) = com_method_hr(ptr, 1u64) else { return hresult_to_rax(E_POINTER) }
+            if com_method_hr(ptr, 2u64) is .Err(hr) { return hresult_to_rax(hr) }
+            let .Some(rc) = invoke_target(mut state, add_ref, [ptr]) else { return hresult_to_rax(E_POINTER) }
+            if (rc & 0xFFFF_FFFFu64) == 0u64 { return hresult_to_rax(E_INVALIDARG) }
+            if com_method_hr(ptr, 2u64) is .Err(hr) { return hresult_to_rax(hr) }
+            if write_checked_u64(state, a.r8, ptr) is .Err(_) {
+                com_call_release(mut state, ptr)
+                return hresult_to_rax(E_POINTER)
+            }
+            hresult_to_rax(S_OK)
+        }
+        5u64 => {
+            if !state.collections.contains(a.rcx) { return hresult_to_rax(E_INVALIDARG) }
+            let elem = a.rdx
+            if elem != 0u64 {
+                if com_method_hr(elem, 1u64) is .Err(hr) { return hresult_to_rax(hr) }
+                if com_method_hr(elem, 2u64) is .Err(hr) { return hresult_to_rax(hr) }
+                let .Some(rc) = com_call_add_ref(mut state, elem) else { return hresult_to_rax(E_POINTER) }
+                if rc == 0u32 { return hresult_to_rax(E_INVALIDARG) }
+            }
+            let .Some(entry) = state.collections.remove(a.rcx) else {
+                com_call_release(mut state, elem)
+                return hresult_to_rax(E_INVALIDARG)
+            }
+            let idx = entry.count
+            let hr = coll_insert_slot(mut entry, idx, elem)
+            state.collections.insert(a.rcx, move entry)
+            if hr < 0i32 { com_call_release(mut state, elem) }
+            hresult_to_rax(hr)
+        }
+        6u64 => {
+            if !writable_guest_span(state, a.r8, 8u64) { return hresult_to_rax(E_POINTER) }
+            port_guest_mem.GuestMemSys.wr_u64(a.r8, 0u64)
+            let idx = a.u32(1u64)
+            let .Some(entry) = state.collections.remove(a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if entry.refs == 0u32 || !header_intact(a.rcx, [entry.expected_vtbl]) || idx >= entry.count {
+                state.collections.insert(a.rcx, move entry)
+                return hresult_to_rax(E_INVALIDARG)
+            }
+            let at = coll_partition_point(entry.entries.view_of(), idx)
+            let removed_ptr: u64 = 0u64
+            if at < entry.entries.len() && entry.entries[at].index == idx {
+                if (try entry.entries.remove(at)) is .Ok(s) { removed_ptr = s.ptr }
+            }
+            let j = at
+            while j < entry.entries.len() {
+                let cur = entry.entries[j]
+                entry.entries[j] = CollSlot { index: cur.index - 1u32, ptr: cur.ptr }
+                j += 1u64
+            }
+            entry.count -= 1u32
+            state.collections.insert(a.rcx, move entry)
+            if removed_ptr != 0u64 {
+                if write_checked_u64(state, a.r8, removed_ptr) is .Err(_) {
+                    com_call_release(mut state, removed_ptr)
+                    return hresult_to_rax(E_POINTER)
+                }
+            }
+            hresult_to_rax(S_OK)
+        }
+        7u64 => {
+            let idx = a.u32(1u64)
+            if idx.to_u64() >= MF182_MAX_COLLECTION_ELEMENTS { return hresult_to_rax(E_OUTOFMEMORY) }
+            if !state.collections.contains(a.rcx) { return hresult_to_rax(E_INVALIDARG) }
+            let elem = a.r8
+            if elem != 0u64 {
+                if com_method_hr(elem, 1u64) is .Err(hr) { return hresult_to_rax(hr) }
+                if com_method_hr(elem, 2u64) is .Err(hr) { return hresult_to_rax(hr) }
+                let .Some(rc) = com_call_add_ref(mut state, elem) else { return hresult_to_rax(E_POINTER) }
+                if rc == 0u32 { return hresult_to_rax(E_INVALIDARG) }
+            }
+            let .Some(entry) = state.collections.remove(a.rcx) else {
+                com_call_release(mut state, elem)
+                return hresult_to_rax(E_INVALIDARG)
+            }
+            let hr = coll_insert_slot(mut entry, idx, elem)
+            state.collections.insert(a.rcx, move entry)
+            if hr < 0i32 { com_call_release(mut state, elem) }
+            hresult_to_rax(hr)
+        }
+        8u64 => {
+            let .Some(entry) = state.collections.remove(a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let to_rel: Vec<u64> = []
+            for s in entry.entries { to_rel.push(s.ptr) }
+            entry.entries.clear()
+            entry.count = 0u32
+            state.collections.insert(a.rcx, move entry)
+            for p in to_rel { com_call_release(mut state, p) }
+            hresult_to_rax(S_OK)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+/// `mf.dll!MFGetMultipleServiceProviders(punkObject, guidService, riid, ppvObjects)`.
+pub fn mf_get_multiple_service_providers(
+    mut state: MfCState,
+    punk_va: u64,
+    guid_svc_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+    if punk_va == 0u64 { return E_POINTER }
+    let .Some(tid) = svc_enter_depth(mut state) else { return E_UNEXPECTED }
+    let (svc, iid) = match validate_service_args(state, guid_svc_va, riid_va, ppv_va) {
+        .Ok(pair) => pair
+        .Err(hr) => {
+            svc_leave_depth(mut state, tid)
+            return hr
+        }
+    }
+    if com_method_hr(punk_va, 0u64) is .Err(hr) {
+        svc_leave_depth(mut state, tid)
+        return hr
+    }
+    let (qi_hr, p_multi) = com_call_qi(mut state, punk_va, IID_IMF_GET_MULTIPLE_SERVICE_PROVIDERS)
+    if qi_hr < 0i32 {
+        com_call_release(mut state, p_multi)
+        svc_leave_depth(mut state, tid)
+        return qi_hr
+    }
+    if p_multi == 0u64 {
+        svc_leave_depth(mut state, tid)
+        return E_POINTER
+    }
+    let slot4 = match com_method_hr(p_multi, 4u64) {
+        .Ok(f) => f
+        .Err(hr) => {
+            com_call_release(mut state, p_multi)
+            svc_leave_depth(mut state, tid)
+            return hr
+        }
+    }
+    if !writable_guest_span(state, ppv_va, 8u64) {
+        com_call_release(mut state, p_multi)
+        svc_leave_depth(mut state, tid)
+        return E_POINTER
+    }
+    let scratch = priv_alloc_zero(mut state, 40u64)
+    if scratch == 0u64 {
+        com_call_release(mut state, p_multi)
+        svc_leave_depth(mut state, tid)
+        return E_OUTOFMEMORY
+    }
+    guest_write_guid_raw(scratch, svc)
+    guest_write_guid_raw(scratch + 16u64, iid)
+    let raw = invoke_target(mut state, slot4, [p_multi, scratch, scratch + 16u64, scratch + 32u64]) ?? hresult_to_rax(E_FAIL)
+    let hr = (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let result = port_guest_mem.GuestMemSys.rd_u64(scratch + 32u64)
+    priv_free(mut state, scratch)
+    com_call_release(mut state, p_multi)
+    if hr < 0i32 && result != 0u64 {
+        com_call_release(mut state, result)
+        result = 0u64
+    }
+    if write_checked_u64(state, ppv_va, result) is .Err(_) {
+        com_call_release(mut state, result)
+        svc_leave_depth(mut state, tid)
+        return E_POINTER
+    }
+    svc_leave_depth(mut state, tid)
+    hr
+}
+
+priv fn append_collection_elements(
+    mut state: MfCState,
+    sub_coll: u64,
+    mut dest: Vec<u64>,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+    if com_method_hr(sub_coll, 2u64) is .Err(hr) { return hr }
+    let get_count = match com_method_hr(sub_coll, 3u64) {
+        .Ok(f) => f
+        .Err(hr) => {
+            com_call_release(mut state, sub_coll)
+            return hr
+        }
+    }
+    let scratch = priv_alloc_zero(mut state, 16u64)
+    if scratch == 0u64 {
+        com_call_release(mut state, sub_coll)
+        return E_OUTOFMEMORY
+    }
+    let raw = invoke_target(mut state, get_count, [sub_coll, scratch]) ?? hresult_to_rax(E_FAIL)
+    let hr = (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let count = port_guest_mem.GuestMemSys.rd_u32(scratch).to_u64()
+    if hr < 0i32 {
+        priv_free(mut state, scratch)
+        com_call_release(mut state, sub_coll)
+        return hr
+    }
+    if count > MF182_MAX_COLLECTION_ELEMENTS
+        || sat_add64(dest.len(), count) > MF182_MAX_COLLECTION_ELEMENTS
+    {
+        priv_free(mut state, scratch)
+        com_call_release(mut state, sub_coll)
+        return E_OUTOFMEMORY
+    }
+    let batch: Vec<u64> = Vec.with_capacity(count)
+    for idx in 0u64..count {
+        let get_elem = match com_method_hr(sub_coll, 4u64) {
+            .Ok(f) => f
+            .Err(ehr) => {
+                for p in batch { com_call_release(mut state, p) }
+                priv_free(mut state, scratch)
+                com_call_release(mut state, sub_coll)
+                return ehr
+            }
+        }
+        port_guest_mem.GuestMemSys.wr_u64(scratch + 8u64, 0u64)
+        let eraw = invoke_target(mut state, get_elem, [sub_coll, idx, scratch + 8u64]) ?? hresult_to_rax(E_FAIL)
+        let ehr = (eraw & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        let elem = port_guest_mem.GuestMemSys.rd_u64(scratch + 8u64)
+        if ehr < 0i32 {
+            com_call_release(mut state, elem)
+            for p in batch { com_call_release(mut state, p) }
+            priv_free(mut state, scratch)
+            com_call_release(mut state, sub_coll)
+            return ehr
+        }
+        if elem != 0u64 {
+            if com_method_hr(elem, 2u64) is .Err(vhr) {
+                for p in batch { com_call_release(mut state, p) }
+                priv_free(mut state, scratch)
+                com_call_release(mut state, sub_coll)
+                return vhr
+            }
+            batch.push(elem)
+        }
+    }
+    priv_free(mut state, scratch)
+    com_call_release(mut state, sub_coll)
+    for p in batch { dest.push(p) }
+    S_OK
+}
+
+/// Non-exported bridge helper for `CSeqSource` (`0x33`) and `CMediaSession` (`0x34`).
+pub fn collect_service_providers(
+    mut state: MfCState,
+    providers: [u64],
+    svc: Guid,
+    iid: Guid,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+    if !writable_guest_span(state, ppv_va, 8u64) { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+    let .Some(tid) = svc_enter_depth(mut state) else { return E_UNEXPECTED }
+    let unique: Vec<u64> = []
+    for p in providers {
+        if p == 0u64 { continue }
+        if !unique.contains(p) {
+            if unique.len() >= MF182_MAX_PROVIDERS {
+                svc_leave_depth(mut state, tid)
+                return E_OUTOFMEMORY
+            }
+            unique.push(p)
+        }
+    }
+    let collected: Vec<u64> = []
+    let has_err = false
+    let first_err: i32 = MF_E_UNSUPPORTED_SERVICE
+    let scratch = priv_alloc_zero(mut state, 40u64)
+    if scratch == 0u64 {
+        svc_leave_depth(mut state, tid)
+        return E_OUTOFMEMORY
+    }
+    guest_write_guid_raw(scratch, svc)
+    guest_write_guid_raw(scratch + 16u64, iid)
+
+    for provider in unique {
+        if com_method_hr(provider, 0u64).is_err() { continue }
+        let (mq_hr, p_multi) = com_call_qi(mut state, provider, IID_IMF_GET_MULTIPLE_SERVICE_PROVIDERS)
+        if mq_hr >= 0i32 && p_multi != 0u64 {
+            port_guest_mem.GuestMemSys.wr_u64(scratch + 32u64, 0u64)
+            let ghr = match com_method_hr(p_multi, 4u64) {
+                .Ok(f) => ((invoke_target(mut state, f, [p_multi, scratch, scratch + 16u64, scratch + 32u64]) ?? hresult_to_rax(E_FAIL)) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+                .Err(e) => e
+            }
+            let sub = port_guest_mem.GuestMemSys.rd_u64(scratch + 32u64)
+            com_call_release(mut state, p_multi)
+            if ghr >= 0i32 && sub != 0u64 {
+                let ahr = append_collection_elements(mut state, sub, mut collected)
+                if ahr == E_OUTOFMEMORY {
+                    for p in collected { com_call_release(mut state, p) }
+                    priv_free(mut state, scratch)
+                    svc_leave_depth(mut state, tid)
+                    return E_OUTOFMEMORY
+                }
+                if ahr < 0i32 && ahr != MF_E_UNSUPPORTED_SERVICE && !has_err {
+                    has_err = true
+                    first_err = ahr
+                }
+            } else {
+                com_call_release(mut state, sub)
+                if ghr < 0i32 && ghr != MF_E_UNSUPPORTED_SERVICE && !has_err {
+                    has_err = true
+                    first_err = ghr
+                }
+            }
+            continue
+        }
+        com_call_release(mut state, p_multi)
+        if com_method_hr(provider, 0u64).is_err() { continue }
+        let (sq_hr, p_single) = com_call_qi(mut state, provider, IID_IMF_GET_SERVICE)
+        if sq_hr >= 0i32 && p_single != 0u64 {
+            port_guest_mem.GuestMemSys.wr_u64(scratch + 32u64, 0u64)
+            let ghr = match com_method_hr(p_single, 3u64) {
+                .Ok(f) => ((invoke_target(mut state, f, [p_single, scratch, scratch + 16u64, scratch + 32u64]) ?? hresult_to_rax(E_FAIL)) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+                .Err(e) => e
+            }
+            let svc_obj = port_guest_mem.GuestMemSys.rd_u64(scratch + 32u64)
+            com_call_release(mut state, p_single)
+            if ghr >= 0i32 && svc_obj != 0u64 {
+                if collected.len() >= MF182_MAX_COLLECTION_ELEMENTS {
+                    com_call_release(mut state, svc_obj)
+                    for p in collected { com_call_release(mut state, p) }
+                    priv_free(mut state, scratch)
+                    svc_leave_depth(mut state, tid)
+                    return E_OUTOFMEMORY
+                }
+                if com_method_hr(svc_obj, 2u64) is .Err(ahr) {
+                    if !has_err {
+                        has_err = true
+                        first_err = ahr
+                    }
+                } else {
+                    collected.push(svc_obj)
+                }
+            } else {
+                com_call_release(mut state, svc_obj)
+                if ghr < 0i32 && ghr != MF_E_UNSUPPORTED_SERVICE && !has_err {
+                    has_err = true
+                    first_err = ghr
+                }
+            }
+        } else {
+            com_call_release(mut state, p_single)
+        }
+    }
+    priv_free(mut state, scratch)
+    if collected.is_empty() {
+        svc_leave_depth(mut state, tid)
+        return first_err
+    }
+    if !writable_guest_span(state, ppv_va, 8u64) {
+        for p in collected { com_call_release(mut state, p) }
+        svc_leave_depth(mut state, tid)
+        return E_POINTER
+    }
+    let coll_va = match coll_alloc(mut state, collected.view_of()) {
+        .Ok(p) => p
+        .Err(hr) => {
+            svc_leave_depth(mut state, tid)
+            return hr
+        }
+    }
+    if write_checked_u64(state, ppv_va, coll_va) is .Err(_) {
+        let _ = coll_release(mut state, coll_va)
+        svc_leave_depth(mut state, tid)
+        return E_POINTER
+    }
+    svc_leave_depth(mut state, tid)
+    S_OK
+}
+
+/// Non-exported bridge helper for `CMediaSession::GetMultipleServiceProviders` (`0x34`).
+pub fn collect_session_service_providers(
+    mut state: MfCState,
+    pmp_server_va: u64,
+    providers: [u64],
+    svc: Guid,
+    iid: Guid,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+    if !writable_guest_span(state, ppv_va, 8u64) { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
+    if svc == MF_PMP_SERVER_CONTEXT {
+        if pmp_server_va == 0u64 { return MF_E_UNSUPPORTED_SERVICE }
+        if com_method_hr(pmp_server_va, 0u64) is .Err(hr) { return hr }
+        let (hr, obj) = com_call_qi(mut state, pmp_server_va, iid)
+        if hr < 0i32 {
+            com_call_release(mut state, obj)
+            return hr
+        }
+        if obj == 0u64 { return E_POINTER }
+        if com_method_hr(obj, 2u64) is .Err(ehr) { return ehr }
+        let coll_va = match coll_alloc(mut state, [obj]) {
+            .Ok(p) => p
+            .Err(ehr) => return ehr
+        }
+        if write_checked_u64(state, ppv_va, coll_va) is .Err(_) {
+            let _ = coll_release(mut state, coll_va)
+            return E_POINTER
+        }
+        return S_OK
+    }
+    collect_service_providers(mut state, providers, svc, iid, ppv_va)
+}

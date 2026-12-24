@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mf/nsc440.rs (retail AMD64 mf.dll
+// 10.0.14393 ord #46, RVA 0x3cfb0 -> CoCreateInstance(CLSID_NSCByteStreamPlugin)).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `MFCreateNSCByteStreamPlugin`: strictly guest-only in-process COM activation
+/// via `CoCreateInstance(&CLSID_NSCByteStreamPlugin, NULL, CLSCTX_INPROC_SERVER,
+/// riid, ppvHandler)` with `OutputSpan`, bounded per-thread reentrancy (`<= 8`),
+/// and post-activation vtable revalidation.
+namespace win32_mf_c
+
+priv const NSC_MAX_REENTRANCY_DEPTH: u8 = 8u8
+
+priv fn nsc_enter_depth(mut state: MfCState) -> Option<u32> needs { MfCHost } {
+    let tid = MfCHost.current_thread_id()
+    let cur = state.nsc_depth.get_cloned(tid) ?? 0u8
+    if cur >= NSC_MAX_REENTRANCY_DEPTH { return .None }
+    state.nsc_depth.insert(tid, cur + 1u8)
+    .Some(tid)
+}
+
+priv fn nsc_leave_depth(mut state: MfCState, tid: u32) {
+    let cur = state.nsc_depth.remove(tid) ?? 0u8
+    if cur > 1u8 { state.nsc_depth.insert(tid, cur - 1u8) }
+}
+
+/// `mf.dll!MFCreateNSCByteStreamPlugin(riid, ppvHandler)`.
+pub fn mf_create_nsc_byte_stream_plugin(
+    mut state: MfCState,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+    if ppv_va == 0u64 { return E_INVALIDARG }
+    let .Some(out_span) = capture_out(state, ppv_va, 8u64) else { return E_POINTER }
+
+    // Snapshot `riid` before zeroing `*ppv_va` in case caller buffers alias.
+    let iid = match read_guest_guid_checked(state, riid_va) {
+        .Ok(g) => g
+        .Err(hr) => {
+            let _ = publish_u64(state, out_span, 0u64)
+            return hr
+        }
+    }
+    if !publish_u64(state, out_span, 0u64) { return E_POINTER }
+
+    let .Some(tid) = nsc_enter_depth(mut state) else { return E_UNEXPECTED }
+    let (hr, created) = MfCHost.co_create_instance(
+        CLSID_NSC_BYTE_STREAM_PLUGIN,
+        0u64,
+        CLSCTX_INPROC_SERVER,
+        iid,
+    )
+    if hr < 0i32 {
+        let _ = publish_u64(state, out_span, 0u64)
+        nsc_leave_depth(mut state, tid)
+        return hr
+    }
+    if created == 0u64 {
+        let _ = publish_u64(state, out_span, 0u64)
+        nsc_leave_depth(mut state, tid)
+        return E_NOINTERFACE
+    }
+    if validate_com_slots(created, 3u64) is .Err(err_hr) {
+        let _ = publish_u64(state, out_span, 0u64)
+        nsc_leave_depth(mut state, tid)
+        return err_hr
+    }
+    if iid == IID_IMF_BYTE_STREAM_HANDLER {
+        if validate_com_slots(created, 7u64) is .Err(err_hr) {
+            com_call_release(mut state, created)
+            let _ = publish_u64(state, out_span, 0u64)
+            nsc_leave_depth(mut state, tid)
+            return err_hr
+        }
+    }
+    if !publish_u64(state, out_span, created) {
+        com_call_release(mut state, created)
+        nsc_leave_depth(mut state, tid)
+        return E_POINTER
+    }
+    nsc_leave_depth(mut state, tid)
+    hr
+}

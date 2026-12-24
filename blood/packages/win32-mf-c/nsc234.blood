@@ -1,0 +1,986 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mf/nsc234.rs (retail mf.dll /
+// mfnetcore.dll 10.0.22621.x & 26100.1).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `mf.dll!MFCreateLPCMByteStreamPlugin` (`CLPCMByteStreamPlugin`, 7 slots),
+/// strict `audio/L16` MIME parser, BE16->LE16 + reverse-frame PCM transformer,
+/// local URL hint boundary, and `CLPCMBytewiseMediaSource` opening.
+namespace win32_mf_c
+
+priv const LPCM_RES_MEDIASOURCE: u32 = 0x0000_0001u32
+priv const LPCM_RES_BYTESTREAM: u32 = 0x0000_0002u32
+priv const LPCM_RES_IGNORE_EXT: u32 = 0x0000_0010u32
+priv const LPCM_RES_KEEP_ALIVE: u32 = 0x0000_0020u32
+priv const LPCM_OBJ_MEDIASOURCE: u32 = 0u32
+priv const LPCM_OBJ_INVALID: u32 = 2u32
+priv const LPCM_BS_READABLE: u32 = 0x0000_0001u32
+priv const LPCM_BS_SEEKABLE: u32 = 0x0000_0004u32
+priv const LPCM_CAN_SEEK: u32 = 0x0000_0002u32
+priv const LPCM_CAN_PAUSE: u32 = 0x0000_0008u32
+priv const LPCM_RATE_FORWARD: u32 = 0u32
+priv const LPCM_RATE_REVERSE: u32 = 1u32
+priv const LPCM_MAX_ABS_RATE: f32 = 1_000_000.0f32
+
+priv const LPCM_DEFAULT_RATE: u32 = 44_100u32
+priv const LPCM_MIN_RATE: u32 = 8_000u32
+priv const LPCM_MAX_RATE: u32 = 48_000u32
+priv const LPCM_DEFAULT_CHANNELS: u16 = 2u16
+priv const LPCM_MIN_CHANNELS: u32 = 1u32
+priv const LPCM_MAX_CHANNELS: u32 = 10u32
+priv const LPCM_BITS_PER_SAMPLE: u16 = 16u16
+priv const LPCM_HNS_PER_SEC: u64 = 10_000_000u64
+
+priv const LPCM_MAX_URL_CHARS: u64 = 32_768u64
+priv const LPCM_MAX_MIME_CHARS: u64 = 4_096u64
+priv const LPCM_MAX_CHUNK_BYTES: u64 = 1_048_576u64
+priv const LPCM_MAX_LIVE_PLUGINS: u64 = 1_024u64
+priv const LPCM_MAX_LIVE_SOURCES: u64 = 1_024u64
+priv const LPCM_MAX_LIVE_STREAMS: u64 = 1_024u64
+priv const LPCM_MAX_PENDING_OPS: u64 = 256u64
+
+priv const LPCM_PHASE_STOPPED: u8 = 0u8
+priv const LPCM_PHASE_STARTED: u8 = 1u8
+priv const LPCM_PHASE_PAUSED: u8 = 2u8
+priv const LPCM_PHASE_SHUTDOWN: u8 = 3u8
+
+priv const LPCM_IFACE_SOURCE: u64 = 0u64
+priv const LPCM_IFACE_SERVICE: u64 = 1u64
+priv const LPCM_IFACE_RATE_SUP: u64 = 2u64
+priv const LPCM_IFACE_RATE_CTL: u64 = 3u64
+
+@derive(Eq, Show)
+priv struct LpcmFormat {
+    mime_raw: str
+    sample_rate: u32
+    channels: u16
+    bits_per_sample: u16
+    block_align: u16
+    avg_bytes_per_sec: u32
+    chunk_bytes: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct LpcmPluginEntry {
+    refs: u32
+    owner_id: u64
+}
+
+priv struct LpcmSourceEntry {
+    refs: u32
+    cursor_busy: bool
+    format: LpcmFormat
+    is_seekable: bool
+    data_start: u64
+    data_end: Option<u64>
+    duration_hns: Option<i64>
+    descriptor_va: u64
+    stream_descriptor_va: u64
+    events_va: u64
+    stream_events_va: u64
+    phase: u8
+    stream_va: u64
+    stream_created: bool
+    stream_selected: bool
+    cursor_byte: u64
+    discontinuity: bool
+    eos_sent: bool
+    rate: f32
+    thinned: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct LpcmStreamEntry {
+    refs: u32
+    source_base: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct LpcmCompletionEntry {
+    owner_id: u64
+    source_va: u64
+}
+
+// ---------------------------------------------------------------------------
+// MIME parsing, PCM transform, URL boundary & time math
+// ---------------------------------------------------------------------------
+
+priv fn lpcm_wfx_bytes(fmt: LpcmFormat) -> [u8; 18] {
+    [
+        1u8, 0u8,
+        (fmt.channels & 0xFFu16).to_u8(), (fmt.channels >> 8u16).to_u8(),
+        (fmt.sample_rate & 0xFFu32).to_u8(), ((fmt.sample_rate >> 8u32) & 0xFFu32).to_u8(),
+        ((fmt.sample_rate >> 16u32) & 0xFFu32).to_u8(), ((fmt.sample_rate >> 24u32) & 0xFFu32).to_u8(),
+        (fmt.avg_bytes_per_sec & 0xFFu32).to_u8(), ((fmt.avg_bytes_per_sec >> 8u32) & 0xFFu32).to_u8(),
+        ((fmt.avg_bytes_per_sec >> 16u32) & 0xFFu32).to_u8(), ((fmt.avg_bytes_per_sec >> 24u32) & 0xFFu32).to_u8(),
+        (fmt.block_align & 0xFFu16).to_u8(), (fmt.block_align >> 8u16).to_u8(),
+        (fmt.bits_per_sample & 0xFFu16).to_u8(), (fmt.bits_per_sample >> 8u16).to_u8(),
+        0u8, 0u8,
+    ]
+}
+
+priv fn trim_quotes(s: str) -> str {
+    let a: u64 = 0u64
+    let b = s.len()
+    while a < b && s.byte(a) == 34u8 { a += 1u64 }
+    while b > a && s.byte(b - 1u64) == 34u8 { b -= 1u64 }
+    s[a..b].clone()
+}
+
+priv fn parse_ascii_u32(s: str) -> Option<u32> {
+    if s.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        if acc > std.u32.MAX.to_u64() { return .None }
+    }
+    .Some(acc.to_u32())
+}
+
+priv fn parse_lpcm_mime(raw: str) -> Result<LpcmFormat, i32> {
+    let parts = raw.split(";")
+    if parts.is_empty() { return .Err(MF_E_ASF_INVALIDDATA) }
+    let primary = parts[0u64].trim()
+    if primary.contains("=") || !ascii_eq_ci(primary, "audio/L16") {
+        return .Err(MF_E_ASF_INVALIDDATA)
+    }
+    let sample_rate = LPCM_DEFAULT_RATE
+    let channels = LPCM_DEFAULT_CHANNELS
+    for i in 1u64..parts.len() {
+        let seg = parts[i].trim()
+        if seg.is_empty() { continue }
+        let .Ok(eq) = (try seg.find("=")) else { continue }
+        let key = seg[0u64..eq].trim()
+        let val_raw = seg[(eq + 1u64)..seg.len()]
+        if val_raw.contains("=") { return .Err(E_INVALIDARG) }
+        let val = trim_quotes(val_raw.trim())
+        if ascii_eq_ci(key, "rate") {
+            let .Some(parsed) = parse_ascii_u32(val) else { return .Err(MF_E_ASF_INVALIDDATA) }
+            if parsed < LPCM_MIN_RATE || parsed > LPCM_MAX_RATE { return .Err(MF_E_ASF_INVALIDDATA) }
+            sample_rate = parsed
+        } else if ascii_eq_ci(key, "channels") {
+            let .Some(parsed) = parse_ascii_u32(val) else { return .Err(MF_E_ASF_INVALIDDATA) }
+            if parsed < LPCM_MIN_CHANNELS || parsed > LPCM_MAX_CHANNELS { return .Err(MF_E_ASF_INVALIDDATA) }
+            channels = parsed.to_u16()
+        }
+    }
+    let block_align = channels * (LPCM_BITS_PER_SAMPLE / 8u16)
+    let avg_bytes_per_sec = sample_rate * block_align.to_u32()
+    let ba_u64 = block_align.to_u64()
+    let raw_chunk = avg_bytes_per_sec.to_u64() / 10u64
+    let clamped = if raw_chunk < ba_u64 {
+        ba_u64
+    } else if raw_chunk > LPCM_MAX_CHUNK_BYTES {
+        LPCM_MAX_CHUNK_BYTES
+    } else {
+        raw_chunk
+    }
+    let chunk_bytes = max_u64((clamped / ba_u64) * ba_u64, ba_u64)
+    .Ok(LpcmFormat {
+        mime_raw: raw.clone()
+        sample_rate
+        channels
+        bits_per_sample: LPCM_BITS_PER_SAMPLE
+        block_align
+        avg_bytes_per_sec
+        chunk_bytes
+    })
+}
+
+priv fn transform_l16_pcm_block(mut buf: Vec<u8>, block_align: u64, reverse: bool) {
+    let pairs = buf.len() / 2u64
+    for i in 0u64..pairs {
+        let a = buf[i * 2u64]
+        buf[i * 2u64] = buf[i * 2u64 + 1u64]
+        buf[i * 2u64 + 1u64] = a
+    }
+    if reverse && block_align > 0u64 {
+        let frames = buf.len() / block_align
+        for f in 0u64..(frames / 2u64) {
+            let left = f * block_align
+            let right = (frames - 1u64 - f) * block_align
+            for b in 0u64..block_align {
+                let tmp = buf[left + b]
+                buf[left + b] = buf[right + b]
+                buf[right + b] = tmp
+            }
+        }
+    }
+}
+
+priv fn reject_network_url_hint(url: str) -> i32 {
+    let trimmed = url.trim()
+    if trimmed.is_empty() { return S_OK }
+    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") { return MF_E_UNSUPPORTED_SCHEME }
+    if trimmed.len() >= 2u64 && is_ascii_alpha(trimmed.byte(0u64)) && trimmed.byte(1u64) == 58u8 {
+        return S_OK
+    }
+    let .Ok(colon) = (try trimmed.find(":")) else { return S_OK }
+    let prefix = trimmed[0u64..colon]
+    if prefix.is_empty() || prefix.contains("/") || prefix.contains("\\") { return S_OK }
+    for i in 0u64..prefix.len() {
+        let b = prefix.byte(i)
+        if !is_ascii_alnum(b) && b != 43u8 && b != 45u8 && b != 46u8 { return S_OK }
+    }
+    if !ascii_eq_ci(prefix, "file") { return MF_E_UNSUPPORTED_SCHEME }
+    let after = trimmed[(colon + 1u64)..trimmed.len()]
+    let has_auth = after.starts_with("//") || after.starts_with("\\\\")
+    if !has_auth { return S_OK }
+    let rest = after[2u64..after.len()]
+    let starts_triple = rest.len() >= 2u64
+        && (rest.byte(0u64) == 47u8 || rest.byte(0u64) == 92u8)
+        && rest.byte(1u64) != 47u8 && rest.byte(1u64) != 92u8
+    let starts_localhost = rest.len() >= 11u64
+        && ascii_eq_ci(rest[0u64..9u64], "localhost")
+        && (rest.byte(9u64) == 47u8 || rest.byte(9u64) == 92u8)
+        && rest.byte(10u64) != 47u8 && rest.byte(10u64) != 92u8
+    let starts_drive = rest.len() >= 2u64 && is_ascii_alpha(rest.byte(0u64)) && rest.byte(1u64) == 58u8
+    if !starts_triple && !starts_localhost && !starts_drive {
+        return MF_E_UNSUPPORTED_SCHEME
+    }
+    S_OK
+}
+
+priv fn lpcm_bytes_to_hns(byte_delta: u64, avg_bps: u32) -> i64 {
+    let ticks = mul_div_u64(byte_delta, LPCM_HNS_PER_SEC, avg_bps.to_u64())
+    let cap = std.i64.MAX.cast_unsigned()
+    min_u64(ticks, cap).cast_signed()
+}
+
+priv fn lpcm_hns_to_aligned_byte(
+    hns: i64,
+    data_start: u64,
+    data_end: Option<u64>,
+    avg_bps: u32,
+    block_align: u16,
+) -> u64 {
+    let clamped_hns = if hns < 0i64 { 0u64 } else { hns.cast_unsigned() }
+    let raw_delta = mul_div_u64(clamped_hns, avg_bps.to_u64(), LPCM_HNS_PER_SEC)
+    let align = block_align.to_u64()
+    let pos = sat_add64(data_start, (raw_delta / align) * align)
+    match data_end {
+        .Some(end) => {
+            let max_aligned = data_start + (sat_sub64(end, data_start) / align) * align
+            min_u64(pos, max_aligned)
+        }
+        .None => pos
+    }
+}
+
+priv fn lpcm_write_time_pv_i8(addr: u64, pos_hns: i64) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_zero(addr, PROPVARIANT_SIZE)
+    let _ = guest_wr_u16(addr, VT_I8)
+    let _ = guest_wr_u64(addr + 8u64, pos_hns.cast_unsigned())
+}
+
+// ---------------------------------------------------------------------------
+// Byte-stream validation & source opening
+// ---------------------------------------------------------------------------
+
+priv fn lpcm_validate_cb(state: MfCState, cb_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    if cb_va == 0u64 || is_own_lpcm_or_ext_object(state, cb_va) { return E_INVALIDARG }
+    match validate_com_slots(cb_va, 5u64) { .Ok(()) => S_OK, .Err(hr) => hr }
+}
+
+priv fn lpcm_validate_opt_unk(unk_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    if unk_va == 0u64 { return S_OK }
+    match validate_com_slots(unk_va, 3u64) { .Ok(()) => S_OK, .Err(hr) => hr }
+}
+
+priv fn lpcm_query_byte_stream(mut state: MfCState, ptr: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    if ptr == 0u64 || is_own_lpcm_or_ext_object(state, ptr) { return .Err(E_INVALIDARG) }
+    let (hr, bs_out) = com_call_qi(mut state, ptr, IID_IMF_BYTE_STREAM)
+    if hr < 0i32 { return .Err(hr) }
+    if bs_out == 0u64 { return .Err(E_NOINTERFACE) }
+    if is_own_lpcm_or_ext_object(state, bs_out) { return .Err(E_INVALIDARG) }
+    if validate_com_slots(bs_out, 15u64) is .Err(vhr) {
+        com_call_release(mut state, bs_out)
+        return .Err(vhr)
+    }
+    .Ok(bs_out)
+}
+
+priv fn lpcm_bs_read_u32(mut state: MfCState, bs: u64, slot: u64) -> Result<u32, i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    let f = match com_method_hr(bs, slot) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let sc = priv_alloc_zero(mut state, 4u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let r = invoke_target(mut state, f, [bs, sc]) ?? hresult_to_rax(E_FAIL)
+    let hr = (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let val = port_guest_mem.GuestMemSys.rd_u32(sc)
+    priv_free(mut state, sc)
+    if hr < 0i32 { .Err(hr) } else { .Ok(val) }
+}
+
+priv fn lpcm_bs_read_u64(mut state: MfCState, bs: u64, slot: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    let f = match com_method_hr(bs, slot) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let sc = priv_alloc_zero(mut state, 8u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let r = invoke_target(mut state, f, [bs, sc]) ?? hresult_to_rax(E_FAIL)
+    let hr = (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let val = port_guest_mem.GuestMemSys.rd_u64(sc)
+    priv_free(mut state, sc)
+    if hr < 0i32 { .Err(hr) } else { .Ok(val) }
+}
+
+priv fn lpcm_bs_set_position(mut state: MfCState, bs: u64, pos: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    let f = match com_method_hr(bs, 7u64) { .Ok(v) => v, .Err(hr) => return hr }
+    let r = invoke_target(mut state, f, [bs, pos]) ?? hresult_to_rax(E_FAIL)
+    (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+priv fn lpcm_bs_read_content_type(mut state: MfCState, bs: u64) -> Result<str, i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    let (qhr, attr_va) = com_call_qi(mut state, bs, IID_IMF_ATTRIBUTES)
+    if qhr < 0i32 { return .Err(qhr) }
+    if attr_va == 0u64 { return .Err(E_NOINTERFACE) }
+    let len_fn = match com_method_hr(attr_va, 11u64) {
+        .Ok(f) => f
+        .Err(hr) => {
+            com_call_release(mut state, attr_va)
+            return .Err(hr)
+        }
+    }
+    let sc = priv_alloc_zero(mut state, 24u64)
+    if sc == 0u64 {
+        com_call_release(mut state, attr_va)
+        return .Err(E_OUTOFMEMORY)
+    }
+    guest_write_guid_raw(sc, MF_BYTESTREAM_CONTENT_TYPE)
+    let r1 = invoke_target(mut state, len_fn, [attr_va, sc, sc + 16u64]) ?? hresult_to_rax(E_FAIL)
+    let hr1 = (r1 & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let cch = port_guest_mem.GuestMemSys.rd_u32(sc + 16u64).to_u64()
+    if hr1 < 0i32 {
+        priv_free(mut state, sc)
+        com_call_release(mut state, attr_va)
+        return .Err(hr1)
+    }
+    if cch == 0u64 {
+        priv_free(mut state, sc)
+        com_call_release(mut state, attr_va)
+        return .Err(MF_E_ASF_INVALIDDATA)
+    }
+    if cch > LPCM_MAX_MIME_CHARS {
+        priv_free(mut state, sc)
+        com_call_release(mut state, attr_va)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let get_fn = match com_method_hr(attr_va, 12u64) {
+        .Ok(f) => f
+        .Err(hr) => {
+            priv_free(mut state, sc)
+            com_call_release(mut state, attr_va)
+            return .Err(hr)
+        }
+    }
+    let buf = priv_alloc_zero(mut state, (cch + 1u64) * 2u64)
+    if buf == 0u64 {
+        priv_free(mut state, sc)
+        com_call_release(mut state, attr_va)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let r2 = invoke_target(mut state, get_fn, [attr_va, sc, buf, cch + 1u64, sc + 20u64]) ?? hresult_to_rax(E_FAIL)
+    let hr2 = (r2 & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let written = port_guest_mem.GuestMemSys.rd_u32(sc + 20u64).to_u64()
+    priv_free(mut state, sc)
+    com_call_release(mut state, attr_va)
+    if hr2 < 0i32 {
+        priv_free(mut state, buf)
+        return .Err(hr2)
+    }
+    let actual = min_u64(written, cch)
+    let raw_bytes: Vec<u8> = Vec.with_capacity(actual * 2u64)
+    for i in 0u64..actual {
+        let u = port_guest_mem.GuestMemSys.rd_u16(buf + i * 2u64)
+        if u == 0u16 { break }
+        raw_bytes.push((u & 0xFFu16).to_u8())
+        raw_bytes.push((u >> 8u16).to_u8())
+    }
+    priv_free(mut state, buf)
+    match (try win32_rt_base.utf16le_to_utf8_lossy(raw_bytes.view_of())) {
+        .Ok(s) => .Ok(move s)
+        .Err(_) => .Err(MF_E_ASF_INVALIDDATA)
+    }
+}
+
+priv fn lpcm_set_attr_u32(mut state: MfCState, obj: u64, key: Guid, val: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    let sc = priv_alloc_zero(mut state, 16u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    guest_write_guid_raw(sc, key)
+    let hr = com_call_hr(mut state, obj, 21u64, [sc, val.to_u64()])
+    priv_free(mut state, sc)
+    hr
+}
+
+priv fn lpcm_set_attr_u64(mut state: MfCState, obj: u64, key: Guid, val: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    let sc = priv_alloc_zero(mut state, 16u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    guest_write_guid_raw(sc, key)
+    let hr = com_call_hr(mut state, obj, 22u64, [sc, val])
+    priv_free(mut state, sc)
+    hr
+}
+
+priv fn lpcm_set_attr_str(mut state: MfCState, obj: u64, key: Guid, val: str) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    let sc = priv_alloc_zero(mut state, 16u64)
+    let w = alloc_wide_z_str(mut state, val)
+    if sc == 0u64 || w == 0u64 {
+        priv_free(mut state, sc)
+        priv_free(mut state, w)
+        return E_OUTOFMEMORY
+    }
+    guest_write_guid_raw(sc, key)
+    let hr = com_call_hr(mut state, obj, 25u64, [sc, w])
+    priv_free(mut state, sc)
+    priv_free(mut state, w)
+    hr
+}
+
+priv fn lpcm_cleanup_open(
+    mut state: MfCState,
+    bs: u64, mt: u64, sd: u64, h: u64, pd: u64, ev: u64, sev: u64,
+) needs { port_guest_mem.GuestMemSys, MfCHost } {
+    com_call_release(mut state, sev)
+    com_call_release(mut state, ev)
+    com_call_release(mut state, pd)
+    com_call_release(mut state, h)
+    com_call_release(mut state, sd)
+    com_call_release(mut state, mt)
+    com_call_release(mut state, bs)
+}
+
+priv fn lpcm_open_source(mut state: MfCState, bs_va: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    let caps = match lpcm_bs_read_u32(mut state, bs_va, 3u64) {
+        .Ok(c) => c
+        .Err(hr) => { com_call_release(mut state, bs_va); return .Err(hr) }
+    }
+    if (caps & LPCM_BS_READABLE) == 0u32 {
+        com_call_release(mut state, bs_va)
+        return .Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)
+    }
+    let is_seekable = (caps & LPCM_BS_SEEKABLE) != 0u32
+    let mime_raw = match lpcm_bs_read_content_type(mut state, bs_va) {
+        .Ok(s) => s
+        .Err(hr) => { com_call_release(mut state, bs_va); return .Err(hr) }
+    }
+    let fmt = match parse_lpcm_mime(mime_raw) {
+        .Ok(f) => f
+        .Err(hr) => { com_call_release(mut state, bs_va); return .Err(hr) }
+    }
+    let data_start: u64 = if is_seekable {
+        0u64
+    } else {
+        match lpcm_bs_read_u64(mut state, bs_va, 6u64) {
+            .Ok(p) => p
+            .Err(hr) => { com_call_release(mut state, bs_va); return .Err(hr) }
+        }
+    }
+    let data_end: Option<u64> = match lpcm_bs_read_u64(mut state, bs_va, 4u64) {
+        .Ok(l) => .Some(l)
+        .Err(hr) if hr == MF_E_BYTESTREAM_UNKNOWN_LENGTH => .None
+        .Err(hr) => { com_call_release(mut state, bs_va); return .Err(hr) }
+    }
+    let duration_hns: Option<i64> = match data_end {
+        .Some(end) => .Some(lpcm_bytes_to_hns(sat_sub64(end, data_start), fmt.avg_bytes_per_sec))
+        .None => .None
+    }
+    let (mthr, mt_va) = MfCHost.mf_create_media_type()
+    if mthr < 0i32 || mt_va == 0u64 {
+        com_call_release(mut state, bs_va)
+        return .Err(if mthr < 0i32 { mthr } else { E_UNEXPECTED })
+    }
+    let wfx = lpcm_wfx_bytes(fmt)
+    let wfx_va = priv_alloc(mut state, 18u64)
+    if wfx_va == 0u64 {
+        lpcm_cleanup_open(mut state, bs_va, mt_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+        return .Err(E_OUTOFMEMORY)
+    }
+    guest_write_bytes(wfx_va, wfx)
+    let ihr = MfCHost.mf_init_media_type_from_wfx(mt_va, wfx_va, 18u32)
+    priv_free(mut state, wfx_va)
+    if ihr < 0i32 {
+        lpcm_cleanup_open(mut state, bs_va, mt_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+        return .Err(ihr)
+    }
+    let (sdhr, sd_va) = MfCHost.mf_create_stream_descriptor(0u32, mt_va)
+    if sdhr < 0i32 || sd_va == 0u64 {
+        lpcm_cleanup_open(mut state, bs_va, mt_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+        return .Err(if sdhr < 0i32 { sdhr } else { E_UNEXPECTED })
+    }
+    let sc = priv_alloc_zero(mut state, 8u64)
+    if sc == 0u64 {
+        lpcm_cleanup_open(mut state, bs_va, mt_va, sd_va, 0u64, 0u64, 0u64, 0u64)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let hhr = com_call_hr(mut state, sd_va, 34u64, [sc])
+    let h_va = port_guest_mem.GuestMemSys.rd_u64(sc)
+    priv_free(mut state, sc)
+    if hhr < 0i32 || h_va == 0u64 {
+        lpcm_cleanup_open(mut state, bs_va, mt_va, sd_va, h_va, 0u64, 0u64, 0u64)
+        return .Err(if hhr < 0i32 { hhr } else { E_UNEXPECTED })
+    }
+    let sthr = com_call_hr(mut state, h_va, 6u64, [mt_va])
+    com_call_release(mut state, h_va)
+    com_call_release(mut state, mt_va)
+    if sthr < 0i32 {
+        lpcm_cleanup_open(mut state, bs_va, 0u64, sd_va, 0u64, 0u64, 0u64, 0u64)
+        return .Err(sthr)
+    }
+    let (pdhr, pd_va) = MfCHost.mf_create_presentation_descriptor(sd_va)
+    if pdhr < 0i32 || pd_va == 0u64 {
+        lpcm_cleanup_open(mut state, bs_va, 0u64, sd_va, 0u64, 0u64, 0u64, 0u64)
+        return .Err(if pdhr < 0i32 { pdhr } else { E_UNEXPECTED })
+    }
+    let mut_hr = com_call_hr(mut state, pd_va, 35u64, [0u64])
+    if mut_hr >= 0i32 { mut_hr = lpcm_set_attr_str(mut state, pd_va, MF_PD_MIME_TYPE, fmt.mime_raw) }
+    if mut_hr >= 0i32 {
+        if data_end is .Some(end) {
+            mut_hr = lpcm_set_attr_u64(mut state, pd_va, MF_PD_TOTAL_FILE_SIZE, end)
+        }
+    }
+    if mut_hr >= 0i32 {
+        let br = min_u64(sat_mul64(fmt.avg_bytes_per_sec.to_u64(), 8u64), std.u32.MAX.to_u64()).to_u32()
+        mut_hr = lpcm_set_attr_u32(mut state, pd_va, MF_PD_AUDIO_ENCODING_BITRATE, br)
+    }
+    if mut_hr >= 0i32 {
+        if duration_hns is .Some(dur) {
+            mut_hr = lpcm_set_attr_u64(mut state, pd_va, MF_PD_DURATION, dur.cast_unsigned())
+        }
+    }
+    if mut_hr < 0i32 {
+        lpcm_cleanup_open(mut state, bs_va, 0u64, sd_va, 0u64, pd_va, 0u64, 0u64)
+        return .Err(mut_hr)
+    }
+    let (evhr, ev_va) = MfCHost.mf_create_event_queue()
+    if evhr < 0i32 || ev_va == 0u64 {
+        lpcm_cleanup_open(mut state, bs_va, 0u64, sd_va, 0u64, pd_va, 0u64, 0u64)
+        return .Err(if evhr < 0i32 { evhr } else { E_UNEXPECTED })
+    }
+    let (sevhr, sev_va) = MfCHost.mf_create_event_queue()
+    if sevhr < 0i32 || sev_va == 0u64 {
+        lpcm_cleanup_open(mut state, bs_va, 0u64, sd_va, 0u64, pd_va, ev_va, 0u64)
+        return .Err(if sevhr < 0i32 { sevhr } else { E_UNEXPECTED })
+    }
+    if state.lpcm_sources.len() >= LPCM_MAX_LIVE_SOURCES || !ensure_vtables(mut state) {
+        lpcm_cleanup_open(mut state, bs_va, 0u64, sd_va, 0u64, pd_va, ev_va, sev_va)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let hdr = alloc_com_header(mut state, [
+        state.vtables.lpcm_source,
+        state.vtables.lpcm_svc,
+        state.vtables.lpcm_rate_sup,
+        state.vtables.lpcm_rate_ctl,
+    ])
+    if hdr == 0u64 {
+        lpcm_cleanup_open(mut state, bs_va, 0u64, sd_va, 0u64, pd_va, ev_va, sev_va)
+        return .Err(E_OUTOFMEMORY)
+    }
+    state.lpcm_sources.insert(hdr, LpcmSourceEntry {
+        refs: 1u32
+        cursor_busy: false
+        format: move fmt
+        is_seekable
+        data_start
+        data_end
+        duration_hns
+        descriptor_va: pd_va
+        stream_descriptor_va: sd_va
+        events_va: ev_va
+        stream_events_va: sev_va
+        phase: LPCM_PHASE_STOPPED
+        stream_va: bs_va
+        stream_created: false
+        stream_selected: true
+        cursor_byte: data_start
+        discontinuity: true
+        eos_sent: false
+        rate: 1.0f32
+        thinned: false
+    })
+    .Ok(hdr)
+}
+
+// ---------------------------------------------------------------------------
+// 4-interface source header & completion teardown
+// ---------------------------------------------------------------------------
+
+priv fn lpcm_source_intact(state: MfCState, base: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    header_intact(base, [
+        state.vtables.lpcm_source,
+        state.vtables.lpcm_svc,
+        state.vtables.lpcm_rate_sup,
+        state.vtables.lpcm_rate_ctl,
+    ])
+}
+
+priv fn lpcm_source_pin_base(state: MfCState, this_va: u64, slot: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    let .Some(base) = base_from_iface(this_va, slot * 8u64) else { return .None }
+    let .Some(s) = state.lpcm_sources.get_view(base) else { return .None }
+    if s.refs == 0u32 || !lpcm_source_intact(state, base) { return .None }
+    .Some(base)
+}
+
+priv fn lpcm_source_add_ref_base(mut state: MfCState, base: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    if base == 0u64 || !lpcm_source_intact(state, base) { return 0u32 }
+    let .Some(s) = state.lpcm_sources.remove(base) else { return 0u32 }
+    if s.refs == 0u32 {
+        state.lpcm_sources.insert(base, move s)
+        return 0u32
+    }
+    let .Some(next) = checked_add32(s.refs, 1u32) else {
+        state.lpcm_sources.insert(base, move s)
+        return 0u32
+    }
+    s.refs = next
+    state.lpcm_sources.insert(base, move s)
+    next
+}
+
+priv fn lpcm_source_release_base(mut state: MfCState, base: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    if base == 0u64 || !lpcm_source_intact(state, base) { return 0u32 }
+    let .Some(s) = state.lpcm_sources.remove(base) else { return 0u32 }
+    if s.refs == 0u32 {
+        state.lpcm_sources.insert(base, move s)
+        return 0u32
+    }
+    if s.refs > 1u32 {
+        s.refs -= 1u32
+        let r = s.refs
+        state.lpcm_sources.insert(base, move s)
+        return r
+    }
+    priv_free(mut state, base)
+    com_call_release(mut state, s.stream_va)
+    com_call_release(mut state, s.stream_events_va)
+    com_call_release(mut state, s.events_va)
+    com_call_release(mut state, s.stream_descriptor_va)
+    com_call_release(mut state, s.descriptor_va)
+    0u32
+}
+
+priv fn lpcm_source_qi(mut state: MfCState, this_va: u64, slot: u64, riid_va: u64, ppv_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    if ppv_va == 0u64 || !writable_guest_span(state, ppv_va, 8u64) { return E_POINTER }
+    let iid = match read_guest_guid(riid_va) {
+        .Ok(g) => g
+        .Err(hr) => {
+            let _ = guest_wr_u64(ppv_va, 0u64)
+            return hr
+        }
+    }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    let .Some(base) = lpcm_source_pin_base(state, this_va, slot) else { return E_INVALIDARG }
+    let target: u64 = if iid == IID_IUNKNOWN || iid == IID_IMF_MEDIA_EVENT_GENERATOR || iid == IID_IMF_MEDIA_SOURCE {
+        LPCM_IFACE_SOURCE
+    } else if iid == IID_IMF_GET_SERVICE {
+        LPCM_IFACE_SERVICE
+    } else if iid == IID_IMF_RATE_SUPPORT {
+        LPCM_IFACE_RATE_SUP
+    } else if iid == IID_IMF_RATE_CONTROL {
+        LPCM_IFACE_RATE_CTL
+    } else {
+        return E_NOINTERFACE
+    }
+    if lpcm_source_add_ref_base(mut state, base) == 0u32 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(ppv_va, base + target * 8u64)
+    S_OK
+}
+
+priv fn lpcm_forget_completion(mut state: MfCState, result_va: u64) needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    if state.lpcm_completions.remove(result_va) is .Some(c) {
+        if c.source_va != 0u64 {
+            let _ = com_call_hr(mut state, c.source_va, 12u64, [])
+            com_call_release(mut state, c.source_va)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CLPCMByteStreamPlugin (7 slots) & MFCreateLPCMByteStreamPlugin
+// ---------------------------------------------------------------------------
+
+priv fn lpcm_plugin_begin_create_object(mut state: MfCState, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    let this_va = a.rcx
+    let bs_va = a.rdx
+    let url_va = a.r8
+    let flags = a.u32(3u64)
+    let props_va = a.arg(4u64)
+    let cancel_va = a.arg(5u64)
+    let cb_va = a.arg(6u64)
+    let st_va = a.arg(7u64)
+    if cancel_va != 0u64 && write_checked_u64(state, cancel_va, 0u64).is_err() { return E_POINTER }
+    let .Some(plugin) = state.lpcm_plugins.lookup(this_va) else { return E_INVALIDARG }
+    if bs_va == 0u64 || cb_va == 0u64 { return E_INVALIDARG }
+    if (flags & (LPCM_RES_MEDIASOURCE | LPCM_RES_BYTESTREAM)) == (LPCM_RES_MEDIASOURCE | LPCM_RES_BYTESTREAM)
+        || (flags & (LPCM_RES_IGNORE_EXT | LPCM_RES_KEEP_ALIVE)) == (LPCM_RES_IGNORE_EXT | LPCM_RES_KEEP_ALIVE)
+    {
+        return MF_E_SOURCERESOLVER_MUTUALLY_EXCLUSIVE_FLAGS
+    }
+    if (flags & LPCM_RES_BYTESTREAM) != 0u32 { return E_INVALIDARG }
+    if url_va != 0u64 {
+        let (_, url_str) = match read_guest_wide_lossy(url_va, LPCM_MAX_URL_CHARS) {
+            .Ok(p) => p
+            .Err(hr) => return hr
+        }
+        let uhr = reject_network_url_hint(url_str)
+        if uhr < 0i32 { return uhr }
+    }
+    let vcb = lpcm_validate_cb(state, cb_va)
+    if vcb < 0i32 { return vcb }
+    let vst = lpcm_validate_opt_unk(st_va)
+    if vst < 0i32 { return vst }
+    let vpr = lpcm_validate_opt_unk(props_va)
+    if vpr < 0i32 { return vpr }
+    if state.lpcm_pending_ops >= LPCM_MAX_PENDING_OPS { return E_OUTOFMEMORY }
+    state.lpcm_pending_ops += 1u64
+    let bs_owned = match lpcm_query_byte_stream(mut state, bs_va) {
+        .Ok(b) => b
+        .Err(hr) => {
+            state.lpcm_pending_ops = sat_sub64(state.lpcm_pending_ops, 1u64)
+            return hr
+        }
+    }
+    let src_va = match lpcm_open_source(mut state, bs_owned) {
+        .Ok(s) => s
+        .Err(hr) => {
+            state.lpcm_pending_ops = sat_sub64(state.lpcm_pending_ops, 1u64)
+            return hr
+        }
+    }
+    let vcb2 = lpcm_validate_cb(state, cb_va)
+    if vcb2 < 0i32 {
+        let _ = com_call_hr(mut state, src_va, 12u64, [])
+        let _ = lpcm_source_release_base(mut state, src_va)
+        state.lpcm_pending_ops = sat_sub64(state.lpcm_pending_ops, 1u64)
+        return vcb2
+    }
+    let cb_w = match capture_watch(cb_va, [1u64, 2u64, 3u64, 4u64]) {
+        .Ok(w) => w
+        .Err(hr) => {
+            let _ = com_call_hr(mut state, src_va, 12u64, [])
+            let _ = lpcm_source_release_base(mut state, src_va)
+            state.lpcm_pending_ops = sat_sub64(state.lpcm_pending_ops, 1u64)
+            return hr
+        }
+    }
+    let st_w: Option<MethodWatch> = if st_va == 0u64 {
+        .None
+    } else {
+        match capture_watch(st_va, [1u64, 2u64]) {
+            .Ok(w) => .Some(move w)
+            .Err(hr) => {
+                let _ = com_call_hr(mut state, src_va, 12u64, [])
+                let _ = lpcm_source_release_base(mut state, src_va)
+                state.lpcm_pending_ops = sat_sub64(state.lpcm_pending_ops, 1u64)
+                return hr
+            }
+        }
+    }
+    if com_call_add_ref(mut state, cb_va).is_none() || watch_validate_all(cb_w).is_err() {
+        watch_release(mut state, cb_w)
+        let _ = com_call_hr(mut state, src_va, 12u64, [])
+        let _ = lpcm_source_release_base(mut state, src_va)
+        state.lpcm_pending_ops = sat_sub64(state.lpcm_pending_ops, 1u64)
+        return E_POINTER
+    }
+    if st_w is .Some(sw) {
+        if com_call_add_ref(mut state, st_va).is_none() || watch_validate_all(sw).is_err() {
+            watch_release(mut state, sw)
+            watch_release(mut state, cb_w)
+            let _ = com_call_hr(mut state, src_va, 12u64, [])
+            let _ = lpcm_source_release_base(mut state, src_va)
+            state.lpcm_pending_ops = sat_sub64(state.lpcm_pending_ops, 1u64)
+            return E_POINTER
+        }
+    }
+    if cancel_va != 0u64 && write_checked_u64(state, cancel_va, 0u64).is_err() {
+        if st_w is .Some(sw) { watch_release(mut state, sw) }
+        watch_release(mut state, cb_w)
+        let _ = com_call_hr(mut state, src_va, 12u64, [])
+        let _ = lpcm_source_release_base(mut state, src_va)
+        state.lpcm_pending_ops = sat_sub64(state.lpcm_pending_ops, 1u64)
+        return E_POINTER
+    }
+    let (ahr, res_va) = MfCHost.mf_create_async_result(0u64, cb_va, st_va)
+    if ahr < 0i32 || res_va == 0u64 || state.lpcm_completions.contains(res_va) {
+        if res_va != 0u64 { com_call_release(mut state, res_va) }
+        if st_w is .Some(sw) { watch_release(mut state, sw) }
+        watch_release(mut state, cb_w)
+        let _ = com_call_hr(mut state, src_va, 12u64, [])
+        let _ = lpcm_source_release_base(mut state, src_va)
+        state.lpcm_pending_ops = sat_sub64(state.lpcm_pending_ops, 1u64)
+        return if ahr < 0i32 { ahr } else { E_UNEXPECTED }
+    }
+    state.lpcm_completions.insert(res_va, LpcmCompletionEntry { owner_id: plugin.owner_id, source_va: src_va })
+    let ihr = MfCHost.mf_invoke_callback(res_va)
+    if ihr < 0i32 { lpcm_forget_completion(mut state, res_va) }
+    com_call_release(mut state, res_va)
+    if st_w is .Some(sw) { watch_release(mut state, sw) }
+    watch_release(mut state, cb_w)
+    state.lpcm_pending_ops = sat_sub64(state.lpcm_pending_ops, 1u64)
+    ihr
+}
+
+priv fn lpcm_plugin_end_create_object(mut state: MfCState, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    let this_va = a.rcx
+    let res_va = a.rdx
+    let p_type = a.r8
+    let pp_obj = a.r9
+    let .Some(plugin) = state.lpcm_plugins.lookup(this_va) else { return E_INVALIDARG }
+    if p_type == 0u64 || pp_obj == 0u64 { return E_INVALIDARG }
+    if !writable_guest_span(state, p_type, 4u64) || !writable_guest_span(state, pp_obj, 8u64) {
+        return E_POINTER
+    }
+    if ranges_overlap(p_type, 4u64, pp_obj, 8u64)
+        || (res_va != 0u64 && ranges_overlap(res_va, 64u64, p_type, 4u64))
+        || (res_va != 0u64 && ranges_overlap(res_va, 64u64, pp_obj, 8u64))
+    {
+        return E_INVALIDARG
+    }
+    let _ = guest_wr_u32(p_type, LPCM_OBJ_INVALID)
+    let _ = guest_wr_u64(pp_obj, 0u64)
+    if res_va == 0u64 { return E_INVALIDARG }
+    if !MfCHost.mf_is_live_native_result(res_va) { return E_UNEXPECTED }
+    let status = com_call_hr(mut state, res_va, 4u64, [])
+    if status < 0i32 { return status }
+    let .Some(done) = state.lpcm_completions.remove(res_va) else { return E_UNEXPECTED }
+    if done.owner_id != plugin.owner_id || done.source_va == 0u64 {
+        state.lpcm_completions.insert(res_va, done)
+        return E_UNEXPECTED
+    }
+    let src_va = done.source_va
+    done.source_va = 0u64
+    state.lpcm_completions.insert(res_va, done)
+    if !writable_guest_span(state, p_type, 4u64) || !writable_guest_span(state, pp_obj, 8u64) {
+        let _ = com_call_hr(mut state, src_va, 12u64, [])
+        let _ = lpcm_source_release_base(mut state, src_va)
+        return E_POINTER
+    }
+    let _ = guest_wr_u32(p_type, LPCM_OBJ_MEDIASOURCE)
+    let _ = guest_wr_u64(pp_obj, src_va)
+    S_OK
+}
+
+priv fn dispatch_lpcm_plugin(mut state: MfCState, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 || !writable_guest_span(state, a.r8, 8u64) { return hresult_to_rax(E_POINTER) }
+            let iid = match read_guest_guid(a.rdx) {
+                .Ok(g) => g
+                .Err(hr) => {
+                    let _ = guest_wr_u64(a.r8, 0u64)
+                    return hresult_to_rax(hr)
+                }
+            }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let .Some(p) = state.lpcm_plugins.remove(a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if iid == IID_IUNKNOWN || iid == IID_IMF_BYTE_STREAM_HANDLER {
+                p.refs = add_ref_u32(p.refs)
+                state.lpcm_plugins.insert(a.rcx, p)
+                let _ = guest_wr_u64(a.r8, a.rcx)
+                hresult_to_rax(S_OK)
+            } else {
+                state.lpcm_plugins.insert(a.rcx, p)
+                hresult_to_rax(E_NOINTERFACE)
+            }
+        }
+        1u64 => {
+            let .Some(p) = state.lpcm_plugins.remove(a.rcx) else { return 0u64 }
+            p.refs = add_ref_u32(p.refs)
+            let r = p.refs
+            state.lpcm_plugins.insert(a.rcx, p)
+            r.to_u64()
+        }
+        2u64 => {
+            let .Some(p) = state.lpcm_plugins.remove(a.rcx) else { return 0u64 }
+            if release_u32(p.refs) is .Some(next) {
+                p.refs = next
+                state.lpcm_plugins.insert(a.rcx, p)
+                return next.to_u64()
+            }
+            priv_free(mut state, a.rcx)
+            0u64
+        }
+        3u64 => hresult_to_rax(lpcm_plugin_begin_create_object(mut state, a))
+        4u64 => hresult_to_rax(lpcm_plugin_end_create_object(mut state, a))
+        5u64 => hresult_to_rax(if state.lpcm_plugins.contains(a.rcx) { E_NOTIMPL } else { E_INVALIDARG })
+        6u64 => {
+            if !state.lpcm_plugins.contains(a.rcx) { return hresult_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 || !writable_guest_span(state, a.rdx, 8u64) { return hresult_to_rax(E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, 0u64)
+            hresult_to_rax(S_OK)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+/// `mf.dll!MFCreateLPCMByteStreamPlugin(riid, ppvHandler)`.
+pub fn mf_create_lpcm_byte_stream_plugin(
+    mut state: MfCState,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+    if ppv_va == 0u64 { return E_INVALIDARG }
+    if !writable_guest_span(state, ppv_va, 8u64) { return E_POINTER }
+    let iid = match read_guest_guid(riid_va) {
+        .Ok(g) => g
+        .Err(hr) => {
+            let _ = guest_wr_u64(ppv_va, 0u64)
+            return hr
+        }
+    }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    if iid != IID_IUNKNOWN && iid != IID_IMF_BYTE_STREAM_HANDLER { return E_NOINTERFACE }
+    if state.lpcm_plugins.len() >= LPCM_MAX_LIVE_PLUGINS || !ensure_vtables(mut state) {
+        return E_OUTOFMEMORY
+    }
+    let raw = alloc_com_header(mut state, [state.vtables.lpcm_plugin])
+    if raw == 0u64 { return E_OUTOFMEMORY }
+    let oid = next_seq_id(mut state)
+    state.lpcm_plugins.insert(raw, LpcmPluginEntry { refs: 1u32, owner_id: oid })
+    if write_checked_u64(state, ppv_va, raw).is_err() {
+        let _ = state.lpcm_plugins.remove(raw)
+        priv_free(mut state, raw)
+        return E_POINTER
+    }
+    S_OK
+}

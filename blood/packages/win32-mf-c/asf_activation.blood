@@ -1,0 +1,383 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mf/asf_activation.rs (Windows SDK
+// wmcontainer.h; Wine 12.0-rc2 dlls/mf/mf.spec).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// Lazy ASF file and streaming sink activation (`MFCreateASFMediaSinkActivate`,
+/// `MFCreateASFStreamingMediaSinkActivate`, and `IMFActivate` 36-slot vtable).
+namespace win32_mf_c
+
+priv enum AsfDest {
+    File(str)
+    Stream(u64)
+}
+
+@derive(Copy, Eq, Show)
+priv enum AsfPhase {
+    Idle
+    Busy
+    Active
+}
+
+priv struct AsfActivationEntry {
+    refs: u32
+    attrs: AttrStore
+    phase: AsfPhase
+    sink_va: u64
+    info_va: u64
+    dest: AsfDest
+}
+
+priv fn asf_is_local_path(s: str) -> bool {
+    let n = s.len()
+    let start: u64 = if n >= 2u64 && is_ascii_alpha(s.byte(0u64)) && s.byte(1u64) == 58u8 {
+        2u64
+    } else {
+        0u64
+    }
+    if start >= n { return false }
+    let tail = s[start..n]
+    if tail.starts_with("\\\\") || tail.starts_with("\\??\\") { return false }
+    for i in start..n {
+        let b = s.byte(i)
+        if b <= 31u8 || b == 34u8 || b == 42u8 || b == 58u8 || b == 60u8
+            || b == 62u8 || b == 63u8 || b == 124u8
+        {
+            return false
+        }
+    }
+    let last = s.byte(n - 1u64)
+    if last == 46u8 || last == 32u8 || last == 92u8 { return false }
+    true
+}
+
+priv fn asf_capture_name(ptr: u64) -> Result<str, i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    let raw = match read_guest_wide_strict(ptr, 32_768u64, HRESULT_ERROR_INVALID_NAME) {
+        .Ok(s) => s
+        .Err(hr) => return .Err(hr)
+    }
+    let name = raw.replace("/", "\\")
+    if name.is_empty() || name.ends_with("\\") { return .Err(E_INVALIDARG) }
+    if !asf_is_local_path(name) { return .Err(HRESULT_ERROR_INVALID_NAME) }
+    let .Some(absolute) = MfCHost.path_absolute(name) else {
+        return .Err(HRESULT_ERROR_INVALID_NAME)
+    }
+    if !asf_is_local_path(absolute) || MfCHost.path_is_unc(absolute) {
+        return .Err(HRESULT_ERROR_INVALID_NAME)
+    }
+    let is_dos = match MfCHost.is_dos_device_name(absolute) {
+        .Handled(v) => v
+        .Unavailable => is_dos_device_name_local(absolute)
+    }
+    if is_dos { return .Err(HRESULT_ERROR_INVALID_NAME) }
+    .Ok(move absolute)
+}
+
+priv fn asf_dest_release_stream(mut state: MfCState, factory_va: u64, shutdown: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    if factory_va == 0u64 { return S_OK }
+    let slot: u64 = if shutdown { 34u64 } else { 35u64 }
+    let empty: [u64; 0] = []
+    com_call_hr(mut state, factory_va, slot, empty)
+}
+
+priv fn asf_dest_open(
+    mut state: MfCState,
+    is_streaming: bool,
+    file_path: str,
+    factory_va: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCHost } {
+    if !is_streaming {
+        let w = alloc_wide_z_str(mut state, file_path)
+        if w == 0u64 { return .Err(E_OUTOFMEMORY) }
+        // MF_ACCESSMODE_WRITE (2), MF_OPENMODE_FAIL_IF_EXIST (1), flags = 0
+        let (hr, stream_va) = MfCHost.mf_create_file(2u32, 1u32, 0u32, w)
+        priv_free(mut state, w)
+        if hr < 0i32 { return .Err(hr) }
+        if stream_va == 0u64 { return .Err(E_UNEXPECTED) }
+        return .Ok(stream_va)
+    }
+    let scratch = priv_alloc_zero(mut state, 24u64)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    guest_write_guid_raw(scratch, IID_IMF_BYTE_STREAM)
+    let args: [u64; 2] = [scratch, scratch + 16u64]
+    let hr = com_call_hr(mut state, factory_va, 33u64, args)
+    let created = port_guest_mem.GuestMemSys.rd_u64(scratch + 16u64)
+    priv_free(mut state, scratch)
+    if hr < 0i32 { return .Err(hr) }
+    if created == 0u64 { return .Err(E_UNEXPECTED) }
+    let (qhr, stream_va) = com_call_qi(mut state, created, IID_IMF_BYTE_STREAM)
+    com_call_release(mut state, created)
+    if qhr < 0i32 || stream_va == 0u64 {
+        let _ = asf_dest_release_stream(mut state, factory_va, true)
+        return .Err(if qhr < 0i32 { qhr } else { E_NOINTERFACE })
+    }
+    .Ok(stream_va)
+}
+
+priv fn asf_qi(mut state: MfCState, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    let iid = match read_guest_guid(riid_va) {
+        .Ok(g) => g
+        .Err(hr) => return hr
+    }
+    let .Some(entry) = state.asf_activations.remove(this_va) else { return E_INVALIDARG }
+    if iid == IID_IUNKNOWN || iid == IID_IMF_ATTRIBUTES || iid == IID_IMF_ACTIVATE {
+        entry.refs = add_ref_u32(entry.refs)
+        state.asf_activations.insert(this_va, move entry)
+        let _ = write_checked_u64(state, ppv_va, this_va)
+        return S_OK
+    }
+    state.asf_activations.insert(this_va, move entry)
+    E_NOINTERFACE
+}
+
+priv fn asf_add_ref(mut state: MfCState, this_va: u64) -> u32 {
+    let .Some(entry) = state.asf_activations.remove(this_va) else { return 0u32 }
+    entry.refs = add_ref_u32(entry.refs)
+    let r = entry.refs
+    state.asf_activations.insert(this_va, move entry)
+    r
+}
+
+priv fn asf_release(mut state: MfCState, this_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    let .Some(entry) = state.asf_activations.remove(this_va) else { return 0u32 }
+    if release_u32(entry.refs) is .Some(next) {
+        entry.refs = next
+        state.asf_activations.insert(this_va, move entry)
+        return next
+    }
+    let unks = attr_store_collect_unknowns(entry.attrs)
+    let sink_va = entry.sink_va
+    let info_va = entry.info_va
+    let factory_va: u64 = if entry.dest is .Stream(p) { p } else { 0u64 }
+    priv_free(mut state, this_va)
+    for u in unks { com_call_release(mut state, u) }
+    com_call_release(mut state, sink_va)
+    com_call_release(mut state, info_va)
+    com_call_release(mut state, factory_va)
+    0u32
+}
+
+priv fn asf_activate_object(
+    mut state: MfCState,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    if !state.asf_activations.contains(this_va) { return E_INVALIDARG }
+    let iid = match read_guest_guid(riid_va) {
+        .Ok(g) => g
+        .Err(hr) => return hr
+    }
+    if iid != IID_IUNKNOWN && iid != IID_IMF_MEDIA_SINK && iid != IID_IMF_FINALIZABLE_MEDIA_SINK
+        && iid != IID_IMF_CLOCK_STATE_SINK && iid != IID_IMF_MEDIA_EVENT_GENERATOR
+        && iid != IID_IMF_ASF_CONTENT_INFO
+    {
+        return E_NOINTERFACE
+    }
+    let .Some(entry) = state.asf_activations.remove(this_va) else { return E_INVALIDARG }
+    if entry.phase == .Active {
+        let sink_va = entry.sink_va
+        state.asf_activations.insert(this_va, move entry)
+        let (qhr, out) = com_call_qi(mut state, sink_va, iid)
+        if qhr >= 0i32 { let _ = write_checked_u64(state, ppv_va, out) }
+        return qhr
+    }
+    if entry.phase == .Busy {
+        state.asf_activations.insert(this_va, move entry)
+        return MF_E_INVALIDREQUEST
+    }
+    entry.phase = .Busy
+    let info_va = entry.info_va
+    let is_streaming = entry.dest is .Stream(_)
+    let file_path = if entry.dest is .File(s) { s.clone() } else { "" }
+    let factory_va = if entry.dest is .Stream(p) { p } else { 0u64 }
+    state.asf_activations.insert(this_va, move entry)
+
+    let vhr = MfCHost.asf_validate_sink_profile(info_va)
+    let created_res: Result<u64, i32> = if vhr < 0i32 {
+        .Err(vhr)
+    } else {
+        match asf_dest_open(mut state, is_streaming, file_path, factory_va) {
+            .Err(hr) => .Err(hr)
+            .Ok(stream_va) => {
+                let (chr, sink_va) = MfCHost.asf_create_configured_sink(stream_va, info_va, is_streaming)
+                com_call_release(mut state, stream_va)
+                if chr < 0i32 || sink_va == 0u64 {
+                    if is_streaming {
+                        let _ = asf_dest_release_stream(mut state, factory_va, true)
+                    }
+                    .Err(if chr < 0i32 { chr } else { E_UNEXPECTED })
+                } else {
+                    .Ok(sink_va)
+                }
+            }
+        }
+    }
+
+    match created_res {
+        .Ok(sink_va) => {
+            if state.asf_activations.remove(this_va) is .Some(e2) {
+                e2.phase = .Active
+                e2.sink_va = sink_va
+                state.asf_activations.insert(this_va, move e2)
+                let (qhr, out) = com_call_qi(mut state, sink_va, iid)
+                if qhr >= 0i32 { let _ = write_checked_u64(state, ppv_va, out) }
+                qhr
+            } else {
+                com_call_release(mut state, sink_va)
+                E_INVALIDARG
+            }
+        }
+        .Err(hr) => {
+            if state.asf_activations.remove(this_va) is .Some(e2) {
+                e2.phase = .Idle
+                state.asf_activations.insert(this_va, move e2)
+            }
+            hr
+        }
+    }
+}
+
+priv fn asf_release_instance(mut state: MfCState, this_va: u64, shutdown: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    let .Some(entry) = state.asf_activations.remove(this_va) else { return E_INVALIDARG }
+    if entry.phase == .Idle {
+        state.asf_activations.insert(this_va, move entry)
+        return S_OK
+    }
+    if entry.phase == .Busy {
+        state.asf_activations.insert(this_va, move entry)
+        return MF_E_INVALIDREQUEST
+    }
+    let sink_va = entry.sink_va
+    let factory_va = if entry.dest is .Stream(p) { p } else { 0u64 }
+    entry.phase = .Busy
+    entry.sink_va = 0u64
+    state.asf_activations.insert(this_va, move entry)
+
+    let hr = if shutdown {
+        let empty: [u64; 0] = []
+        com_call_hr(mut state, sink_va, 11u64, empty)
+    } else {
+        S_OK
+    }
+    let child = asf_dest_release_stream(mut state, factory_va, shutdown)
+    let keep = !shutdown && child < 0i32
+    if state.asf_activations.remove(this_va) is .Some(e2) {
+        if keep {
+            e2.phase = .Active
+            e2.sink_va = sink_va
+        } else {
+            e2.phase = .Idle
+            e2.sink_va = 0u64
+        }
+        state.asf_activations.insert(this_va, move e2)
+    }
+    if !keep {
+        com_call_release(mut state, sink_va)
+    }
+    if hr < 0i32 && hr != MF_E_SHUTDOWN { hr } else { child }
+}
+
+priv fn dispatch_asf_activate(
+    mut state: MfCState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCHost } {
+    if slot == 0u64 { return hresult_to_rax(asf_qi(mut state, a.rcx, a.rdx, a.r8)) }
+    if slot == 1u64 { return asf_add_ref(mut state, a.rcx).to_u64() }
+    if slot == 2u64 { return asf_release(mut state, a.rcx).to_u64() }
+    if slot < 33u64 {
+        let .Some(entry) = state.asf_activations.remove(a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+        let res = attr_dispatch_slot(mut state, mut entry.attrs, slot, a)
+        state.asf_activations.insert(a.rcx, move entry)
+        return hresult_to_rax(attr_finish(mut state, res))
+    }
+    match slot {
+        33u64 => hresult_to_rax(asf_activate_object(mut state, a.rcx, a.rdx, a.r8))
+        34u64 => hresult_to_rax(asf_release_instance(mut state, a.rcx, true))
+        35u64 => hresult_to_rax(asf_release_instance(mut state, a.rcx, false))
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn asf_create_common(
+    mut state: MfCState,
+    move dest: AsfDest,
+    info_raw: u64,
+    pp_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+    let (qhr, info_va) = com_call_qi(mut state, info_raw, IID_IMF_ASF_CONTENT_INFO)
+    if qhr < 0i32 || info_va == 0u64 {
+        if dest is .Stream(f) { com_call_release(mut state, f) }
+        return if qhr < 0i32 { qhr } else { E_UNEXPECTED }
+    }
+    if !ensure_vtables(mut state) {
+        com_call_release(mut state, info_va)
+        if dest is .Stream(f) { com_call_release(mut state, f) }
+        return E_OUTOFMEMORY
+    }
+    let hdr = alloc_com_header(mut state, [state.vtables.asf_activate])
+    if hdr == 0u64 {
+        com_call_release(mut state, info_va)
+        if dest is .Stream(f) { com_call_release(mut state, f) }
+        return E_OUTOFMEMORY
+    }
+    state.asf_activations.insert(hdr, AsfActivationEntry {
+        refs: 1u32
+        attrs: attr_store_new()
+        phase: .Idle
+        sink_va: 0u64
+        info_va: info_va
+        dest: move dest
+    })
+    let _ = write_checked_u64(state, pp_out, hdr)
+    S_OK
+}
+
+/// `mf.dll!MFCreateASFMediaSinkActivate(pwszFileName, pContentInfo, ppIActivate)`.
+pub fn mf_create_asf_media_sink_activate(
+    mut state: MfCState,
+    name_va: u64,
+    info_va: u64,
+    pp_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+    if pp_out == 0u64 { return E_POINTER }
+    write_null_out(pp_out)
+    if name_va == 0u64 || info_va == 0u64 { return E_POINTER }
+    let path = match asf_capture_name(name_va) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    asf_create_common(mut state, .File(move path), info_va, pp_out)
+}
+
+/// `mf.dll!MFCreateASFStreamingMediaSinkActivate(pByteStreamActivate, pContentInfo, ppIActivate)`.
+pub fn mf_create_asf_streaming_media_sink_activate(
+    mut state: MfCState,
+    stream_act_va: u64,
+    info_va: u64,
+    pp_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+    if pp_out == 0u64 { return E_POINTER }
+    write_null_out(pp_out)
+    if stream_act_va == 0u64 || info_va == 0u64 { return E_POINTER }
+    let (qhr, act_va) = com_call_qi(mut state, stream_act_va, IID_IMF_ACTIVATE)
+    if qhr < 0i32 || act_va == 0u64 {
+        return if qhr < 0i32 { qhr } else { E_UNEXPECTED }
+    }
+    asf_create_common(mut state, .Stream(act_va), info_va, pp_out)
+}

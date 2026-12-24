@@ -1,0 +1,986 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mf/cache440/storage.rs (retail AMD64
+// mfnetcore.dll 10.0.14393.0 on-disk block serialization).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `IMFBlockMap` COM client and retail-verified on-disk block serialization
+/// for `mf.dll!MFCreateByteCacheFile`.
+namespace win32_mf_c
+
+/// Retail Block 0 magic GUID `{aa7a284b-421e-42a2-9f9b-16fb1621f1bb}`.
+priv const BYTE_CACHE_MAGIC: [u8; 16] = [
+    0x4Bu8, 0x28u8, 0x7Au8, 0xAAu8, 0x1Eu8, 0x42u8, 0xA2u8, 0x42u8,
+    0x9Fu8, 0x9Bu8, 0x16u8, 0xFBu8, 0x16u8, 0x21u8, 0xF1u8, 0xBBu8,
+]
+
+priv const CACHE_HDR_FLAGS_OFF: u64 = 0x10u64
+priv const CACHE_HDR_DIRTY_FLAG: u32 = 1u32
+priv const CACHE_FREE_TABLE_OFF: u64 = 0x14u64
+priv const CACHE_SEG_TABLE_COUNT_OFF: u64 = 0x11Cu64
+priv const CACHE_SEG_TABLE_NEXT_OFF: u64 = 0x120u64
+priv const CACHE_SEG_TABLE_ENTRIES_OFF: u64 = 0x124u64
+priv const CACHE_SEGMENT_ENTRY_SIZE: u64 = 0x124u64
+priv const CACHE_U32_INLINE_CAP: u64 = 0x40u64
+
+priv struct CacheBlockMapEntry {
+    raw_va: u64
+    host_handle: u64
+    watch: MethodWatch
+    closed: bool
+}
+
+priv struct LoadedCacheSegment {
+    id: Guid
+    first_page_index: u32
+    first_page_offset: u32
+    last_page_valid_bytes: u32
+    pages: Vec<u32>
+    page_cont_blocks: Vec<u32>
+}
+
+priv struct LoadedCacheFile {
+    free_blocks: Vec<u32>
+    free_cont_blocks: Vec<u32>
+    seg_cont_blocks: Vec<u32>
+    segments: Vec<LoadedCacheSegment>
+}
+
+priv struct FlushSegmentSnapshot {
+    owner_id: u64
+    id: Guid
+    first_page_index: u32
+    first_page_offset: u32
+    last_page_valid_bytes: u32
+    pages: Vec<u32>
+    page_cont_blocks: Vec<u32>
+}
+
+priv fn buf_rd_u32(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn buf_wr_u32(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn buf_rd_guid(buf: [u8], off: u64) -> Guid {
+    let d1 = buf_rd_u32(buf, off)
+    let d2 = buf[off + 4u64].to_u16() | (buf[off + 5u64].to_u16() << 8u16)
+    let d3 = buf[off + 6u64].to_u16() | (buf[off + 7u64].to_u16() << 8u16)
+    Guid {
+        d1, d2, d3,
+        d4: [
+            buf[off + 8u64], buf[off + 9u64], buf[off + 10u64], buf[off + 11u64],
+            buf[off + 12u64], buf[off + 13u64], buf[off + 14u64], buf[off + 15u64],
+        ]
+    }
+}
+
+priv fn buf_wr_guid(mut buf: Vec<u8>, off: u64, g: Guid) {
+    buf_wr_u32(mut buf, off, g.d1)
+    buf[off + 4u64] = (g.d2 & 0xFFu16).to_u8()
+    buf[off + 5u64] = ((g.d2 >> 8u16) & 0xFFu16).to_u8()
+    buf[off + 6u64] = (g.d3 & 0xFFu16).to_u8()
+    buf[off + 7u64] = ((g.d3 >> 8u16) & 0xFFu16).to_u8()
+    for i in 0u64..8u64 {
+        buf[off + 8u64 + i] = g.d4[i]
+    }
+}
+
+priv fn zero_vec(len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0u64..len { out.push(0u8) }
+    out
+}
+
+priv fn magic_matches(buf: [u8]) -> bool {
+    if buf.len() < 16u64 { return false }
+    for i in 0u64..16u64 {
+        if buf[i] != BYTE_CACHE_MAGIC[i] { return false }
+    }
+    true
+}
+
+priv fn write_magic(mut buf: Vec<u8>) {
+    for i in 0u64..16u64 { buf[i] = BYTE_CACHE_MAGIC[i] }
+}
+
+priv fn u32_cont_cap(block_size: u64) -> u64 { sat_sub64(block_size, 4u64) / 4u64 }
+
+priv fn u32_table_capacity(cont_blocks: u64, per_cont: u64) -> u64 {
+    sat_add64(CACHE_U32_INLINE_CAP, checked_mul64(cont_blocks, per_cont) ?? std.u64.MAX)
+}
+
+priv fn seg_inline_cap(block_size: u64) -> u64 {
+    sat_sub64(block_size, CACHE_SEG_TABLE_ENTRIES_OFF) / CACHE_SEGMENT_ENTRY_SIZE
+}
+
+priv fn seg_cont_cap(block_size: u64) -> u64 {
+    sat_sub64(block_size, 4u64) / CACHE_SEGMENT_ENTRY_SIZE
+}
+
+priv fn seg_table_capacity(cont_blocks: u64, inline_segs: u64, cont_segs: u64) -> u64 {
+    sat_add64(inline_segs, checked_mul64(cont_blocks, cont_segs) ?? std.u64.MAX)
+}
+
+priv fn segment_bounds_valid(
+    block_size: u64,
+    first_page_offset: u32,
+    last_page_valid_bytes: u32,
+    page_count: u64,
+) -> bool {
+    if first_page_offset.to_u64() >= block_size || last_page_valid_bytes.to_u64() > block_size {
+        return false
+    }
+    if page_count == 0u64 { return last_page_valid_bytes == 0u32 }
+    if page_count == 1u64 && last_page_valid_bytes != 0u32
+        && last_page_valid_bytes <= first_page_offset
+    {
+        return false
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Validated IMFMediaBuffer (BlockBuffer) helpers (stored in state.cache_buf_watches)
+// ---------------------------------------------------------------------------
+
+priv fn block_buf_adopt(mut state: MfCState, raw_ptr: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    if raw_ptr == 0u64 { return .Err(E_UNEXPECTED) }
+    if is_own_cache_object(state, raw_ptr) { return .Err(E_INVALIDARG) }
+    let w = match capture_watch(raw_ptr, [1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64]) {
+        .Ok(v) => v
+        .Err(hr) => {
+            com_call_release(mut state, raw_ptr)
+            return .Err(hr)
+        }
+    }
+    let bid = next_seq_id(mut state)
+    state.cache_buf_watches.insert(bid, move w)
+    .Ok(bid)
+}
+
+priv fn block_buf_ptr(state: MfCState, bid: u64) -> u64 {
+    if state.cache_buf_watches.get_view(bid) is .Some(w) { w.ptr } else { 0u64 }
+}
+
+priv fn block_buf_release(mut state: MfCState, bid: u64) needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    if state.cache_buf_watches.remove(bid) is .Some(w) {
+        watch_release(mut state, w)
+    }
+}
+
+priv fn block_buf_read_all(
+    mut state: MfCState,
+    bid: u64,
+    block_size: u64,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MfCHost } {
+    if block_size == 0u64 { return .Err(E_INVALIDARG) }
+    let .Some(w) = state.cache_buf_watches.remove(bid) else { return .Err(E_POINTER) }
+    let ptr = w.ptr
+    let lock_res = watch_target(w, 3u64)
+    let has_unlock = watch_target(w, 4u64).is_ok()
+    state.cache_buf_watches.insert(bid, move w)
+    let lock_fn = match lock_res { .Ok(f) => f, .Err(hr) => return .Err(hr) }
+    if !has_unlock { return .Err(E_POINTER) }
+    let scratch = priv_alloc_zero(mut state, 16u64)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let raw = invoke_target(mut state, lock_fn, [ptr, scratch, scratch + 8u64, scratch + 12u64]) ?? hresult_to_rax(E_FAIL)
+    let hr = (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let pb = port_guest_mem.GuestMemSys.rd_u64(scratch)
+    let max_u = port_guest_mem.GuestMemSys.rd_u32(scratch + 8u64).to_u64()
+    let cur_u = port_guest_mem.GuestMemSys.rd_u32(scratch + 12u64).to_u64()
+    priv_free(mut state, scratch)
+    if hr < 0i32 { return .Err(hr) }
+    let copy_res: Result<Vec<u8>, i32> = if pb == 0u64 || max_u < block_size || cur_u > max_u
+        || !readable_range(pb, block_size)
+    {
+        .Err(E_UNEXPECTED)
+    } else {
+        let gen = MfCHost.span_generation(pb, block_size)
+        let bytes = guest_read_bytes(pb, block_size)
+        if readable_range(pb, block_size) && MfCHost.span_generation(pb, block_size) == gen {
+            .Ok(move bytes)
+        } else {
+            .Err(E_UNEXPECTED)
+        }
+    }
+    let unlock_hr: i32 = if state.cache_buf_watches.get_view(bid) is .Some(w2) {
+        match watch_target(w2, 4u64) {
+            .Ok(ufn) => ((invoke_target(mut state, ufn, [ptr]) ?? hresult_to_rax(E_FAIL)) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            .Err(e) => e
+        }
+    } else {
+        E_POINTER
+    }
+    match copy_res {
+        .Err(e) => .Err(e)
+        .Ok(b) => if unlock_hr < 0i32 { .Err(unlock_hr) } else { .Ok(move b) }
+    }
+}
+
+priv fn block_buf_write_slice(
+    mut state: MfCState,
+    bid: u64,
+    block_size: u64,
+    offset: u64,
+    src: [u8],
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+    if block_size == 0u64 { return E_INVALIDARG }
+    let .Some(end) = checked_add64(offset, src.len()) else { return E_INVALIDARG }
+    if end > block_size { return E_INVALIDARG }
+    let .Some(w) = state.cache_buf_watches.remove(bid) else { return E_POINTER }
+    let ptr = w.ptr
+    let vtbl = w.vtbl
+    let lock_res = watch_target(w, 3u64)
+    let has_unlock = watch_target(w, 4u64).is_ok()
+    state.cache_buf_watches.insert(bid, move w)
+    let lock_fn = match lock_res { .Ok(f) => f, .Err(hr) => return hr }
+    if !has_unlock { return E_POINTER }
+    let scratch = priv_alloc_zero(mut state, 16u64)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    let raw = invoke_target(mut state, lock_fn, [ptr, scratch, scratch + 8u64, scratch + 12u64]) ?? hresult_to_rax(E_FAIL)
+    let hr = (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let pb = port_guest_mem.GuestMemSys.rd_u64(scratch)
+    let max_u = port_guest_mem.GuestMemSys.rd_u32(scratch + 8u64).to_u64()
+    let cur_u = port_guest_mem.GuestMemSys.rd_u32(scratch + 12u64).to_u64()
+    priv_free(mut state, scratch)
+    if hr < 0i32 { return hr }
+    let write_hr: i32 = if pb == 0u64 || max_u < block_size || cur_u > max_u
+        || ranges_overlap(pb, block_size, vtbl, 64u64)
+        || ranges_overlap(pb, block_size, ptr, 8u64)
+        || !writable_guest_span(state, pb, block_size)
+    {
+        E_UNEXPECTED
+    } else {
+        match capture_out(state, pb, block_size) {
+            .Some(span) => {
+                if out_span_live(state, span) {
+                    if !src.is_empty() { guest_write_bytes(pb + offset, src) }
+                    S_OK
+                } else {
+                    E_UNEXPECTED
+                }
+            }
+            .None => E_UNEXPECTED
+        }
+    }
+    let unlock_hr: i32 = if state.cache_buf_watches.get_view(bid) is .Some(w2) {
+        match watch_target(w2, 4u64) {
+            .Ok(ufn) => ((invoke_target(mut state, ufn, [ptr]) ?? hresult_to_rax(E_FAIL)) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            .Err(e) => e
+        }
+    } else {
+        E_POINTER
+    }
+    if write_hr < 0i32 { write_hr } else { unlock_hr }
+}
+
+// ---------------------------------------------------------------------------
+// BlockMapClient helpers (stored in state.cache_maps)
+// ---------------------------------------------------------------------------
+
+priv fn bm_retain(mut state: MfCState, ptr_va: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    if ptr_va == 0u64 || is_own_cache_object(state, ptr_va) { return .Err(E_INVALIDARG) }
+    let w = match capture_watch(ptr_va, [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64, 11u64, 12u64, 13u64]) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let host_handle = match MfCHost.local_block_map_claim(ptr_va) {
+        .Ok(h) => h
+        .Err(hr) => return .Err(hr)
+    }
+    if watch_validate_all(w) is .Err(hr) {
+        MfCHost.local_block_map_release(host_handle, ptr_va)
+        return .Err(hr)
+    }
+    let mid = next_seq_id(mut state)
+    state.cache_maps.insert(mid, CacheBlockMapEntry { raw_va: ptr_va, host_handle, watch: move w, closed: false })
+    .Ok(mid)
+}
+
+priv fn bm_release(mut state: MfCState, mid: u64) needs { MfCHost } {
+    if mid == 0u64 { return }
+    if state.cache_maps.remove(mid) is .Some(m) {
+        MfCHost.local_block_map_release(m.host_handle, m.raw_va)
+    }
+}
+
+priv fn bm_close(mut state: MfCState, mid: u64) needs { MfCHost } {
+    if state.cache_maps.remove(mid) is .Some(m) {
+        if !m.closed {
+            m.closed = true
+            MfCHost.local_block_map_close(m.host_handle)
+        }
+        state.cache_maps.insert(mid, move m)
+    }
+}
+
+priv fn bm_is_open(state: MfCState, mid: u64) -> bool needs { MfCHost } {
+    let .Some(m) = state.cache_maps.get_view(mid) else { return false }
+    !m.closed && MfCHost.local_block_map_is_open(m.host_handle)
+}
+
+priv fn bm_can_write(state: MfCState, mid: u64) -> bool needs { MfCHost } {
+    let .Some(m) = state.cache_maps.get_view(mid) else { return false }
+    !m.closed && MfCHost.local_block_map_can_write(m.host_handle)
+}
+
+priv fn bm_target(state: MfCState, mid: u64, slot: u64) -> Result<(u64, u64), i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    let .Some(m) = state.cache_maps.get_view(mid) else { return .Err(E_INVALIDARG) }
+    if !MfCHost.local_block_map_live(m.host_handle, m.raw_va) { return .Err(E_INVALIDARG) }
+    match watch_target(m.watch, slot) {
+        .Ok(f) => .Ok((m.raw_va, f))
+        .Err(hr) => .Err(hr)
+    }
+}
+
+priv fn bm_get_block_count(mut state: MfCState, mid: u64) -> Result<u32, i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    let (raw_va, f) = match bm_target(state, mid, 3u64) { .Ok(p) => p, .Err(hr) => return .Err(hr) }
+    let scratch = priv_alloc_zero(mut state, 4u64)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let r = invoke_target(mut state, f, [raw_va, scratch]) ?? hresult_to_rax(E_FAIL)
+    let hr = (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let cnt = port_guest_mem.GuestMemSys.rd_u32(scratch)
+    priv_free(mut state, scratch)
+    if hr < 0i32 { .Err(hr) } else { .Ok(cnt) }
+}
+
+priv fn bm_get_block_size(mut state: MfCState, mid: u64) -> Result<u32, i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    let (raw_va, f) = match bm_target(state, mid, 4u64) { .Ok(p) => p, .Err(hr) => return .Err(hr) }
+    let scratch = priv_alloc_zero(mut state, 4u64)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let r = invoke_target(mut state, f, [raw_va, scratch]) ?? hresult_to_rax(E_FAIL)
+    let hr = (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let sz = port_guest_mem.GuestMemSys.rd_u32(scratch)
+    priv_free(mut state, scratch)
+    if hr < 0i32 { return .Err(hr) }
+    if sz < CACHE_MIN_BLOCK_SIZE || sz > CACHE_MAX_BLOCK_SIZE { return .Err(E_INVALIDARG) }
+    .Ok(sz)
+}
+
+priv fn bm_create_block(mut state: MfCState, mid: u64) -> Result<(u32, u64), i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    let (raw_va, f) = match bm_target(state, mid, 5u64) { .Ok(p) => p, .Err(hr) => return .Err(hr) }
+    let scratch = priv_alloc_zero(mut state, 16u64)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let r = invoke_target(mut state, f, [raw_va, scratch, scratch + 8u64]) ?? hresult_to_rax(E_FAIL)
+    let hr = (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let idx = port_guest_mem.GuestMemSys.rd_u32(scratch)
+    let raw_buf = port_guest_mem.GuestMemSys.rd_u64(scratch + 8u64)
+    priv_free(mut state, scratch)
+    if hr < 0i32 {
+        if raw_buf != 0u64 && !is_own_cache_object(state, raw_buf) {
+            com_call_release(mut state, raw_buf)
+        }
+        return .Err(hr)
+    }
+    let bid = match block_buf_adopt(mut state, raw_buf) { .Ok(b) => b, .Err(e) => return .Err(e) }
+    .Ok((idx, bid))
+}
+
+priv fn bm_commit_block(mut state: MfCState, mid: u64, bid: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    let (raw_va, f) = match bm_target(state, mid, 7u64) { .Ok(p) => p, .Err(hr) => return hr }
+    let bptr = block_buf_ptr(state, bid)
+    if bptr == 0u64 { return E_POINTER }
+    let r = invoke_target(mut state, f, [raw_va, bptr]) ?? hresult_to_rax(E_FAIL)
+    (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+priv fn bm_get_block_unloaded(mut state: MfCState, mid: u64, idx: u32) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    let (raw_va, f) = match bm_target(state, mid, 8u64) { .Ok(p) => p, .Err(hr) => return .Err(hr) }
+    let scratch = priv_alloc_zero(mut state, 8u64)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let r = invoke_target(mut state, f, [raw_va, idx.to_u64(), 0u64, scratch]) ?? hresult_to_rax(E_FAIL)
+    let hr = (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let raw_buf = port_guest_mem.GuestMemSys.rd_u64(scratch)
+    priv_free(mut state, scratch)
+    if hr < 0i32 {
+        if raw_buf != 0u64 && !is_own_cache_object(state, raw_buf) {
+            com_call_release(mut state, raw_buf)
+        }
+        return .Err(hr)
+    }
+    block_buf_adopt(mut state, raw_buf)
+}
+
+priv fn bm_load_block(mut state: MfCState, mid: u64, idx: u32) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    if bm_target(state, mid, 9u64) is .Err(hr) { return .Err(hr) }
+    let .Some(m) = state.cache_maps.get_view(mid) else { return .Err(E_INVALIDARG) }
+    let h = m.host_handle
+    let (hr, raw_buf) = MfCHost.local_block_map_load(h, idx)
+    if hr < 0i32 { return .Err(hr) }
+    block_buf_adopt(mut state, raw_buf)
+}
+
+priv fn bm_flush(state: MfCState, mid: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    if bm_target(state, mid, 11u64) is .Err(hr) { return hr }
+    let .Some(m) = state.cache_maps.get_view(mid) else { return E_INVALIDARG }
+    MfCHost.local_block_map_flush(m.host_handle)
+}
+
+// ---------------------------------------------------------------------------
+// On-disk persistent serialization / deserialization
+// ---------------------------------------------------------------------------
+
+priv fn storage_load_u32_table(
+    mut state: MfCState,
+    mid: u64,
+    block_size: u64,
+    total_blocks: u32,
+    header_buf: [u8],
+    header_off: u64,
+    max_entries: u64,
+    mut seen_blocks: Set<u32>,
+) -> Result<(Vec<u32>, Vec<u32>), i32> needs { port_guest_mem.GuestMemSys, MfCHost } {
+    let count = buf_rd_u32(header_buf, header_off).to_u64()
+    if count > max_entries { return .Err(MF_E_INVALID_FILE_FORMAT) }
+    let next_block = buf_rd_u32(header_buf, header_off + 4u64)
+    let entries: Vec<u32> = Vec.with_capacity(count)
+    let inline_n = min_u64(count, CACHE_U32_INLINE_CAP)
+    for i in 0u64..inline_n {
+        let v = buf_rd_u32(header_buf, header_off + 8u64 + i * 4u64)
+        if v >= total_blocks { return .Err(MF_E_INVALID_FILE_FORMAT) }
+        if v != 0u32 && !seen_blocks.insert(v) { return .Err(MF_E_INVALID_FILE_FORMAT) }
+        entries.push(v)
+    }
+    let cont_blocks: Vec<u32> = []
+    let per_cont = u32_cont_cap(block_size)
+    while entries.len() < count || next_block != 0u32 {
+        if per_cont == 0u64 || next_block == 0u32 || next_block >= total_blocks
+            || cont_blocks.len() >= CACHE_MAX_TABLE_CHAIN_BLOCKS
+        {
+            return .Err(MF_E_INVALID_FILE_FORMAT)
+        }
+        if !seen_blocks.insert(next_block) { return .Err(MF_E_INVALID_FILE_FORMAT) }
+        let bid = match bm_load_block(mut state, mid, next_block) {
+            .Ok(b) => b
+            .Err(hr) => return .Err(hr)
+        }
+        let bytes = match block_buf_read_all(mut state, bid, block_size) {
+            .Ok(v) => v
+            .Err(hr) => {
+                block_buf_release(mut state, bid)
+                return .Err(hr)
+            }
+        }
+        block_buf_release(mut state, bid)
+        cont_blocks.push(next_block)
+        next_block = buf_rd_u32(bytes.view_of(), 0u64)
+        let take = min_u64(count - entries.len(), per_cont)
+        for i in 0u64..take {
+            let v = buf_rd_u32(bytes.view_of(), 4u64 + i * 4u64)
+            if v >= total_blocks { return .Err(MF_E_INVALID_FILE_FORMAT) }
+            if v != 0u32 && !seen_blocks.insert(v) { return .Err(MF_E_INVALID_FILE_FORMAT) }
+            entries.push(v)
+        }
+    }
+    .Ok((move entries, move cont_blocks))
+}
+
+priv fn storage_init_new_header(mut state: MfCState, mid: u64, block_size: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    if block_size < CACHE_MIN_BLOCK_SIZE.to_u64() || block_size > CACHE_MAX_BLOCK_SIZE.to_u64() {
+        return E_INVALIDARG
+    }
+    let (idx, bid0) = match bm_create_block(mut state, mid) { .Ok(p) => p, .Err(hr) => return hr }
+    if idx != 0u32 {
+        block_buf_release(mut state, bid0)
+        return MF_E_UNEXPECTED
+    }
+    let raw = zero_vec(block_size)
+    write_magic(mut raw)
+    buf_wr_u32(mut raw, CACHE_HDR_FLAGS_OFF, CACHE_HDR_DIRTY_FLAG)
+    let whr = block_buf_write_slice(mut state, bid0, block_size, 0u64, raw.view_of())
+    let chr = if whr < 0i32 { whr } else { bm_commit_block(mut state, mid, bid0) }
+    block_buf_release(mut state, bid0)
+    chr
+}
+
+priv fn storage_write_dirty_flag(
+    mut state: MfCState,
+    mid: u64,
+    bid0: u64,
+    block_size: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+    if bm_target(state, mid, 7u64) is .Err(hr) { return hr }
+    if !bm_is_open(state, mid) { return MF_E_INVALIDREQUEST }
+    if !bm_can_write(state, mid) { return HRESULT_ERROR_ACCESS_DENIED }
+    let dirty = flags | CACHE_HDR_DIRTY_FLAG
+    let dbytes: [u8; 4] = [
+        (dirty & 0xFFu32).to_u8(), ((dirty >> 8u32) & 0xFFu32).to_u8(),
+        ((dirty >> 16u32) & 0xFFu32).to_u8(), ((dirty >> 24u32) & 0xFFu32).to_u8(),
+    ]
+    let whr = block_buf_write_slice(mut state, bid0, block_size, CACHE_HDR_FLAGS_OFF, dbytes)
+    if whr < 0i32 { return whr }
+    let chr = bm_commit_block(mut state, mid, bid0)
+    if chr < 0i32 {
+        let fbytes: [u8; 4] = [
+            (flags & 0xFFu32).to_u8(), ((flags >> 8u32) & 0xFFu32).to_u8(),
+            ((flags >> 16u32) & 0xFFu32).to_u8(), ((flags >> 24u32) & 0xFFu32).to_u8(),
+        ]
+        let _ = block_buf_write_slice(mut state, bid0, block_size, CACHE_HDR_FLAGS_OFF, fbytes)
+    }
+    chr
+}
+
+priv fn storage_mark_dirty(mut state: MfCState, mid: u64, block_size: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    if block_size < CACHE_MIN_BLOCK_SIZE.to_u64() || block_size > CACHE_MAX_BLOCK_SIZE.to_u64() {
+        return E_INVALIDARG
+    }
+    let cnt = match bm_get_block_count(mut state, mid) { .Ok(c) => c, .Err(hr) => return hr }
+    if cnt == 0u32 { return MF_E_INVALID_FILE_FORMAT }
+    let bid0 = match bm_load_block(mut state, mid, 0u32) { .Ok(b) => b, .Err(hr) => return hr }
+    let hdr = match block_buf_read_all(mut state, bid0, block_size) {
+        .Ok(v) => v
+        .Err(hr) => {
+            block_buf_release(mut state, bid0)
+            return hr
+        }
+    }
+    if hdr.len() < CACHE_MIN_BLOCK_SIZE.to_u64() || !magic_matches(hdr.view_of()) {
+        block_buf_release(mut state, bid0)
+        return MF_E_INVALID_FILE_FORMAT
+    }
+    let flags = buf_rd_u32(hdr.view_of(), CACHE_HDR_FLAGS_OFF)
+    let r = storage_write_dirty_flag(mut state, mid, bid0, block_size, flags)
+    block_buf_release(mut state, bid0)
+    r
+}
+
+priv fn storage_load_existing(
+    mut state: MfCState,
+    mid: u64,
+    block_size: u64,
+) -> Result<LoadedCacheFile, i32> needs { port_guest_mem.GuestMemSys, MfCHost } {
+    if block_size < CACHE_MIN_BLOCK_SIZE.to_u64() || block_size > CACHE_MAX_BLOCK_SIZE.to_u64() {
+        return .Err(E_INVALIDARG)
+    }
+    let total_blocks = match bm_get_block_count(mut state, mid) {
+        .Ok(c) => c
+        .Err(hr) => return .Err(hr)
+    }
+    if total_blocks == 0u32 { return .Err(MF_E_INVALID_FILE_FORMAT) }
+    let bid0 = match bm_load_block(mut state, mid, 0u32) { .Ok(b) => b, .Err(hr) => return .Err(hr) }
+    let hdr = match block_buf_read_all(mut state, bid0, block_size) {
+        .Ok(v) => v
+        .Err(hr) => {
+            block_buf_release(mut state, bid0)
+            return .Err(hr)
+        }
+    }
+    block_buf_release(mut state, bid0)
+    if hdr.len() < CACHE_MIN_BLOCK_SIZE.to_u64() || !magic_matches(hdr.view_of()) {
+        return .Err(MF_E_INVALID_FILE_FORMAT)
+    }
+    let flags = buf_rd_u32(hdr.view_of(), CACHE_HDR_FLAGS_OFF)
+    if (flags & CACHE_HDR_DIRTY_FLAG) != 0u32 { return .Err(MF_E_INVALID_FILE_FORMAT) }
+
+    let seen_blocks: Set<u32> = Set.new()
+    let _ = seen_blocks.insert(0u32)
+    let (raw_free, free_cont_blocks) = match storage_load_u32_table(
+        mut state, mid, block_size, total_blocks, hdr.view_of(),
+        CACHE_FREE_TABLE_OFF, CACHE_MAX_FREE_BLOCKS, mut seen_blocks,
+    ) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let free_blocks: Vec<u32> = []
+    for b in raw_free { if b != 0u32 { free_blocks.push(b) } }
+
+    let seg_count = buf_rd_u32(hdr.view_of(), CACHE_SEG_TABLE_COUNT_OFF).to_u64()
+    if seg_count > CACHE_MAX_SEGMENTS { return .Err(MF_E_INVALID_FILE_FORMAT) }
+    let seg_next = buf_rd_u32(hdr.view_of(), CACHE_SEG_TABLE_NEXT_OFF)
+    let inline_segs = seg_inline_cap(block_size)
+    let cont_segs = seg_cont_cap(block_size)
+    let raw_entries: Vec<Vec<u8>> = Vec.with_capacity(seg_count)
+    let take_inline = min_u64(seg_count, inline_segs)
+    for i in 0u64..take_inline {
+        let off = CACHE_SEG_TABLE_ENTRIES_OFF + i * CACHE_SEGMENT_ENTRY_SIZE
+        raw_entries.push(hdr.slice(off, off + CACHE_SEGMENT_ENTRY_SIZE))
+    }
+    let seg_cont_blocks: Vec<u32> = []
+    while raw_entries.len() < seg_count || seg_next != 0u32 {
+        if cont_segs == 0u64 || seg_next == 0u32 || seg_next >= total_blocks
+            || seg_cont_blocks.len() >= CACHE_MAX_TABLE_CHAIN_BLOCKS
+        {
+            return .Err(MF_E_INVALID_FILE_FORMAT)
+        }
+        if !seen_blocks.insert(seg_next) { return .Err(MF_E_INVALID_FILE_FORMAT) }
+        let cbid = match bm_load_block(mut state, mid, seg_next) {
+            .Ok(b) => b
+            .Err(hr) => return .Err(hr)
+        }
+        let cbytes = match block_buf_read_all(mut state, cbid, block_size) {
+            .Ok(v) => v
+            .Err(hr) => {
+                block_buf_release(mut state, cbid)
+                return .Err(hr)
+            }
+        }
+        block_buf_release(mut state, cbid)
+        seg_cont_blocks.push(seg_next)
+        seg_next = buf_rd_u32(cbytes.view_of(), 0u64)
+        let take = min_u64(seg_count - raw_entries.len(), cont_segs)
+        for i in 0u64..take {
+            let off = 4u64 + i * CACHE_SEGMENT_ENTRY_SIZE
+            raw_entries.push(cbytes.slice(off, off + CACHE_SEGMENT_ENTRY_SIZE))
+        }
+    }
+
+    let segments: Vec<LoadedCacheSegment> = Vec.with_capacity(raw_entries.len())
+    let seen_ids: Set<Guid> = Set.new()
+    for rec in raw_entries {
+        let rv = rec.view_of()
+        let id = buf_rd_guid(rv, 0u64)
+        if !seen_ids.insert(id) { return .Err(MF_E_INVALID_FILE_FORMAT) }
+        let fpi = buf_rd_u32(rv, 0x10u64)
+        let fpo = buf_rd_u32(rv, 0x14u64)
+        let lpvb = buf_rd_u32(rv, 0x18u64)
+        let page_count = buf_rd_u32(rv, 0x1Cu64).to_u64()
+        if page_count > CACHE_MAX_PAGES_PER_SEGMENT
+            || !segment_bounds_valid(block_size, fpo, lpvb, page_count)
+        {
+            return .Err(MF_E_INVALID_FILE_FORMAT)
+        }
+        let (pages, page_cont) = match storage_load_u32_table(
+            mut state, mid, block_size, total_blocks, rv,
+            0x1Cu64, CACHE_MAX_PAGES_PER_SEGMENT, mut seen_blocks,
+        ) {
+            .Ok(p) => p
+            .Err(hr) => return .Err(hr)
+        }
+        let nz: u64 = 0u64
+        for b in pages { if b != 0u32 { nz += 1u64 } }
+        if nz >= total_blocks.to_u64() { return .Err(MF_E_INVALID_FILE_FORMAT) }
+        segments.push(LoadedCacheSegment {
+            id, first_page_index: fpi, first_page_offset: fpo,
+            last_page_valid_bytes: lpvb, pages: move pages, page_cont_blocks: move page_cont,
+        })
+    }
+    .Ok(LoadedCacheFile {
+        free_blocks: move free_blocks
+        free_cont_blocks: move free_cont_blocks
+        seg_cont_blocks: move seg_cont_blocks
+        segments: move segments
+    })
+}
+
+priv fn storage_alloc_zeroed_block(
+    mut state: MfCState,
+    mid: u64,
+    block_size: u64,
+    mut free_blocks: Vec<u32>,
+) -> Result<(u32, u64), i32> needs { port_guest_mem.GuestMemSys, MfCHost } {
+    if !free_blocks.is_empty() {
+        let .Ok(reused) = (try free_blocks.pop()) else { return bm_create_block(mut state, mid) }
+        let zeros = zero_vec(block_size)
+        let bid = match bm_get_block_unloaded(mut state, mid, reused) {
+            .Ok(b) => b
+            .Err(hr) => {
+                free_blocks.push(reused)
+                return .Err(hr)
+            }
+        }
+        let whr = block_buf_write_slice(mut state, bid, block_size, 0u64, zeros.view_of())
+        if whr < 0i32 {
+            block_buf_release(mut state, bid)
+            free_blocks.push(reused)
+            return .Err(whr)
+        }
+        return .Ok((reused, bid))
+    }
+    bm_create_block(mut state, mid)
+}
+
+priv fn storage_alloc_cont_block(
+    mut state: MfCState,
+    mid: u64,
+    block_size: u64,
+    mut free_blocks: Vec<u32>,
+    mut fresh: Vec<u32>,
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, MfCHost } {
+    if !free_blocks.is_empty() {
+        let (idx, bid) = match storage_alloc_zeroed_block(mut state, mid, block_size, mut free_blocks) {
+            .Ok(p) => p
+            .Err(hr) => return .Err(hr)
+        }
+        block_buf_release(mut state, bid)
+        return .Ok(idx)
+    }
+    let (idx, bid) = match bm_create_block(mut state, mid) { .Ok(p) => p, .Err(hr) => return .Err(hr) }
+    block_buf_release(mut state, bid)
+    if idx == 0u32 { return .Err(MF_E_UNEXPECTED) }
+    fresh.push(idx)
+    .Ok(idx)
+}
+
+priv fn storage_ensure_cont(
+    mut state: MfCState,
+    mid: u64,
+    block_size: u64,
+    mut free_blocks: Vec<u32>,
+    mut cont: Vec<u32>,
+    needed: u64,
+    mut fresh: Vec<u32>,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+    if needed > CACHE_MAX_TABLE_CHAIN_BLOCKS { return E_OUTOFMEMORY }
+    while cont.len() > needed {
+        if (try cont.pop()) is .Ok(old) {
+            if old != 0u32 && free_blocks.len() < CACHE_MAX_FREE_BLOCKS {
+                free_blocks.push(old)
+            }
+        }
+    }
+    while cont.len() < needed {
+        let idx = match storage_alloc_cont_block(mut state, mid, block_size, mut free_blocks, mut fresh) {
+            .Ok(i) => i
+            .Err(hr) => return hr
+        }
+        if idx == 0u32 { return MF_E_UNEXPECTED }
+        cont.push(idx)
+    }
+    S_OK
+}
+
+priv fn check_unique_blk(mut seen: Set<u32>, has_total: bool, total: u32, blk: u32) -> bool {
+    if blk == 0u32 || (has_total && blk >= total) { return false }
+    seen.insert(blk)
+}
+
+priv fn validate_layout(
+    has_total: bool,
+    total: u32,
+    free_blocks: [u32],
+    free_cont: [u32],
+    seg_cont: [u32],
+    segments: [FlushSegmentSnapshot],
+) -> bool {
+    let seen: Set<u32> = Set.new()
+    let _ = seen.insert(0u32)
+    for b in free_blocks { if !check_unique_blk(mut seen, has_total, total, b) { return false } }
+    for b in free_cont { if !check_unique_blk(mut seen, has_total, total, b) { return false } }
+    for b in seg_cont { if !check_unique_blk(mut seen, has_total, total, b) { return false } }
+    for seg in segments {
+        for b in seg.page_cont_blocks { if !check_unique_blk(mut seen, has_total, total, b) { return false } }
+        for b in seg.pages { if b != 0u32 && !check_unique_blk(mut seen, has_total, total, b) { return false } }
+    }
+    true
+}
+
+priv fn storage_write_u32_table(
+    mut state: MfCState,
+    mid: u64,
+    block_size: u64,
+    entries: [u32],
+    cont_blocks: [u32],
+    mut inline_buf: Vec<u8>,
+    inline_off: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+    let per_cont = u32_cont_cap(block_size)
+    if per_cont == 0u64 { return E_INVALIDARG }
+    if cont_blocks.len() > CACHE_MAX_TABLE_CHAIN_BLOCKS { return E_OUTOFMEMORY }
+    if entries.len() > u32_table_capacity(cont_blocks.len(), per_cont) { return MF_E_UNEXPECTED }
+    for i in 0u64..(8u64 + CACHE_U32_INLINE_CAP * 4u64) { inline_buf[inline_off + i] = 0u8 }
+    buf_wr_u32(mut inline_buf, inline_off, entries.len().to_u32())
+    buf_wr_u32(mut inline_buf, inline_off + 4u64, if cont_blocks.is_empty() { 0u32 } else { cont_blocks[0u64] })
+    let inline_n = min_u64(entries.len(), CACHE_U32_INLINE_CAP)
+    for i in 0u64..inline_n {
+        buf_wr_u32(mut inline_buf, inline_off + 8u64 + i * 4u64, entries[i])
+    }
+    let pos = inline_n
+    for ci in 0u64..cont_blocks.len() {
+        let blk_idx = cont_blocks[ci]
+        if blk_idx == 0u32 { return MF_E_UNEXPECTED }
+        let raw = zero_vec(block_size)
+        let next = if ci + 1u64 < cont_blocks.len() { cont_blocks[ci + 1u64] } else { 0u32 }
+        buf_wr_u32(mut raw, 0u64, next)
+        let take = min_u64(sat_sub64(entries.len(), pos), per_cont)
+        for i in 0u64..take { buf_wr_u32(mut raw, 4u64 + i * 4u64, entries[pos + i]) }
+        pos += take
+        let bid = match bm_get_block_unloaded(mut state, mid, blk_idx) { .Ok(b) => b, .Err(hr) => return hr }
+        let whr = block_buf_write_slice(mut state, bid, block_size, 0u64, raw.view_of())
+        let chr = if whr < 0i32 { whr } else { bm_commit_block(mut state, mid, bid) }
+        block_buf_release(mut state, bid)
+        if chr < 0i32 { return chr }
+    }
+    if pos != entries.len() { MF_E_UNEXPECTED } else { S_OK }
+}
+
+priv fn storage_commit_tracked(
+    mut state: MfCState,
+    mid: u64,
+    block_size: u64,
+    mut free_blocks: Vec<u32>,
+    mut free_cont: Vec<u32>,
+    mut seg_cont: Vec<u32>,
+    mut segments: Vec<FlushSegmentSnapshot>,
+    mut fresh: Vec<u32>,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCHost } {
+    if block_size < CACHE_MIN_BLOCK_SIZE.to_u64() || block_size > CACHE_MAX_BLOCK_SIZE.to_u64() {
+        return E_INVALIDARG
+    }
+    let per_u32_cont = u32_cont_cap(block_size)
+    let inline_segs = seg_inline_cap(block_size)
+    let cont_segs = seg_cont_cap(block_size)
+    if per_u32_cont == 0u64 || inline_segs == 0u64 || cont_segs == 0u64 { return E_INVALIDARG }
+    if segments.len() > CACHE_MAX_SEGMENTS { return E_OUTOFMEMORY }
+    let seen_ids: Set<Guid> = Set.new()
+    for seg in segments {
+        if !seen_ids.insert(seg.id) { return MF_E_INVALID_FILE_FORMAT }
+        if !segment_bounds_valid(block_size, seg.first_page_offset, seg.last_page_valid_bytes, seg.pages.len()) {
+            return E_INVALIDARG
+        }
+        if seg.pages.len() > CACHE_MAX_PAGES_PER_SEGMENT { return E_OUTOFMEMORY }
+    }
+    if !validate_layout(false, 0u32, free_blocks.view_of(), free_cont.view_of(), seg_cont.view_of(), segments.view_of()) {
+        return MF_E_INVALID_FILE_FORMAT
+    }
+    for i in 0u64..segments.len() {
+        let overflow = sat_sub64(segments[i].pages.len(), CACHE_U32_INLINE_CAP)
+        let needed = div_ceil64(overflow, per_u32_cont)
+        let ehr = storage_ensure_cont(
+            mut state, mid, block_size, mut free_blocks,
+            mut segments[i].page_cont_blocks, needed, mut fresh,
+        )
+        if ehr < 0i32 { return ehr }
+    }
+    let seg_needed = div_ceil64(sat_sub64(segments.len(), inline_segs), cont_segs)
+    let sehr = storage_ensure_cont(mut state, mid, block_size, mut free_blocks, mut seg_cont, seg_needed, mut fresh)
+    if sehr < 0i32 { return sehr }
+
+    while free_blocks.len() > u32_table_capacity(free_cont.len(), per_u32_cont) {
+        if free_cont.len() >= CACHE_MAX_TABLE_CHAIN_BLOCKS { return E_OUTOFMEMORY }
+        let idx = match storage_alloc_cont_block(mut state, mid, block_size, mut free_blocks, mut fresh) {
+            .Ok(i) => i
+            .Err(hr) => return hr
+        }
+        if idx == 0u32 { return MF_E_UNEXPECTED }
+        free_cont.push(idx)
+    }
+    while !free_cont.is_empty()
+        && free_blocks.len() < CACHE_MAX_FREE_BLOCKS
+        && free_blocks.len() + 1u64 <= u32_table_capacity(free_cont.len() - 1u64, per_u32_cont)
+    {
+        if (try free_cont.pop()) is .Ok(old) {
+            if old != 0u32 { free_blocks.push(old) }
+        }
+    }
+    let total_blocks = match bm_get_block_count(mut state, mid) { .Ok(c) => c, .Err(hr) => return hr }
+    if total_blocks == 0u32 { return MF_E_INVALID_FILE_FORMAT }
+    if free_cont.len() > CACHE_MAX_TABLE_CHAIN_BLOCKS || free_blocks.len() > CACHE_MAX_FREE_BLOCKS
+        || seg_cont.len() > CACHE_MAX_TABLE_CHAIN_BLOCKS
+    {
+        return E_OUTOFMEMORY
+    }
+    if free_blocks.len() > u32_table_capacity(free_cont.len(), per_u32_cont)
+        || segments.len() > seg_table_capacity(seg_cont.len(), inline_segs, cont_segs)
+    {
+        return MF_E_UNEXPECTED
+    }
+    for seg in segments {
+        let nz: u64 = 0u64
+        for b in seg.pages { if b != 0u32 { nz += 1u64 } }
+        if seg.pages.len() > u32_table_capacity(seg.page_cont_blocks.len(), per_u32_cont)
+            || nz >= total_blocks.to_u64()
+        {
+            return MF_E_INVALID_FILE_FORMAT
+        }
+    }
+    if !validate_layout(true, total_blocks, free_blocks.view_of(), free_cont.view_of(), seg_cont.view_of(), segments.view_of()) {
+        return MF_E_INVALID_FILE_FORMAT
+    }
+
+    let encoded_segs: Vec<Vec<u8>> = Vec.with_capacity(segments.len())
+    for i in 0u64..segments.len() {
+        let rec = zero_vec(CACHE_SEGMENT_ENTRY_SIZE)
+        buf_wr_guid(mut rec, 0u64, segments[i].id)
+        buf_wr_u32(mut rec, 0x10u64, segments[i].first_page_index)
+        buf_wr_u32(mut rec, 0x14u64, segments[i].first_page_offset)
+        buf_wr_u32(mut rec, 0x18u64, segments[i].last_page_valid_bytes)
+        let whr = storage_write_u32_table(
+            mut state, mid, block_size, segments[i].pages.view_of(),
+            segments[i].page_cont_blocks.view_of(), mut rec, 0x1Cu64,
+        )
+        if whr < 0i32 { return whr }
+        encoded_segs.push(move rec)
+    }
+
+    let seg_pos = min_u64(encoded_segs.len(), inline_segs)
+    for ci in 0u64..seg_cont.len() {
+        let blk_idx = seg_cont[ci]
+        let seg_raw = zero_vec(block_size)
+        let next = if ci + 1u64 < seg_cont.len() { seg_cont[ci + 1u64] } else { 0u32 }
+        buf_wr_u32(mut seg_raw, 0u64, next)
+        let take = min_u64(sat_sub64(encoded_segs.len(), seg_pos), cont_segs)
+        for i in 0u64..take {
+            let off = 4u64 + i * CACHE_SEGMENT_ENTRY_SIZE
+            for b in 0u64..CACHE_SEGMENT_ENTRY_SIZE {
+                seg_raw[off + b] = encoded_segs[seg_pos + i][b]
+            }
+        }
+        seg_pos += take
+        let bid = match bm_get_block_unloaded(mut state, mid, blk_idx) { .Ok(b) => b, .Err(hr) => return hr }
+        let whr = block_buf_write_slice(mut state, bid, block_size, 0u64, seg_raw.view_of())
+        let chr = if whr < 0i32 { whr } else { bm_commit_block(mut state, mid, bid) }
+        block_buf_release(mut state, bid)
+        if chr < 0i32 { return chr }
+    }
+    if seg_pos != encoded_segs.len() { return MF_E_UNEXPECTED }
+
+    let hdr = zero_vec(block_size)
+    write_magic(mut hdr)
+    buf_wr_u32(mut hdr, CACHE_HDR_FLAGS_OFF, 0u32)
+    let fhr = storage_write_u32_table(
+        mut state, mid, block_size, free_blocks.view_of(),
+        free_cont.view_of(), mut hdr, CACHE_FREE_TABLE_OFF,
+    )
+    if fhr < 0i32 { return fhr }
+    buf_wr_u32(mut hdr, CACHE_SEG_TABLE_COUNT_OFF, encoded_segs.len().to_u32())
+    buf_wr_u32(mut hdr, CACHE_SEG_TABLE_NEXT_OFF, if seg_cont.is_empty() { 0u32 } else { seg_cont[0u64] })
+    let take_inline = min_u64(encoded_segs.len(), inline_segs)
+    for i in 0u64..take_inline {
+        let off = CACHE_SEG_TABLE_ENTRIES_OFF + i * CACHE_SEGMENT_ENTRY_SIZE
+        for b in 0u64..CACHE_SEGMENT_ENTRY_SIZE {
+            hdr[off + b] = encoded_segs[i][b]
+        }
+    }
+    let flhr = bm_flush(state, mid)
+    if flhr < 0i32 { return flhr }
+    let bid0 = match bm_get_block_unloaded(mut state, mid, 0u32) { .Ok(b) => b, .Err(hr) => return hr }
+    let whr = block_buf_write_slice(mut state, bid0, block_size, 0u64, hdr.view_of())
+    let chr = if whr < 0i32 { whr } else { bm_commit_block(mut state, mid, bid0) }
+    block_buf_release(mut state, bid0)
+    chr
+}

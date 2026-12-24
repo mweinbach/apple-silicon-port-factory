@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv, crates/win32-rt/src/misc/mf.rs, and
+// Wine 12.0-rc2 dlls/mf/mf.spec.
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// Exact 11 ASCII-sorted `mf.dll` export names (5 `real`, 6 `partial`,
+/// 0 ordinals, 0 `DataPtr`, 0 forwards) and `win32_abi_core.DllRegistry`
+/// registration helpers (preserving existing concrete entries and upgrading
+/// `.WineStub` entries).
+namespace win32_mf_c
+
+/// ASCII-sorted export names aligned with dense IDs `0..11`.
+pub const EXPORT_NAMES: [str; 11] = [
+    "MFCreateASFMediaSinkActivate" // 0: real (asf_activation.rs)
+    "MFCreateASFStreamingMediaSinkActivate" // 1: real (asf_activation.rs)
+    "MFCreateByteCacheFile" // 2: partial (cache440.rs)
+    "MFCreateLPCMByteStreamPlugin" // 3: partial (nsc234.rs)
+    "MFCreateNSCByteStreamPlugin" // 4: partial (nsc440.rs)
+    "MFCreateNetSchemePlugin" // 5: partial (net_scheme_plugin.rs)
+    "MFCreateSequencerSourceRemoteStream" // 6: partial (seq523.rs)
+    "MFCreateTranscodeSinkActivate" // 7: real (transcode_sink.rs)
+    "MFCreateVideoRenderer" // 8: real (video_renderer.rs)
+    "MFCreateVideoRendererActivate" // 9: real (video_renderer.rs)
+    "MFGetMultipleServiceProviders" // 10: partial (mf182.rs)
+]
+
+/// Return the exact symbol name for dense slot `id` (`0..11`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_NAMES[idx])
+}
+
+/// Look up the dense slot `id` (`0..11`) for an exact case-sensitive symbol name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..EXPORT_COUNT {
+        if EXPORT_NAMES[i] == name {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Return the fixed ordinal for dense slot `id` (`mf.spec` has none -> `.None`).
+pub fn ordinal_for_id(_id: u32) -> Option<u16> {
+    .None
+}
+
+/// Return the default synthetic dispatch VA for dense slot `id` (`0..11`).
+pub fn export_token(id: u32) -> Option<u64> {
+    if id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Decode a primary export VA relative to `(base, stride)` into dense ID `0..11`.
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// Return `true` iff `va` lies on a primary default-band export token.
+pub fn is_primary_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+/// Return `true` iff `va` lies on a primary export token or an internal COM vtable token.
+pub fn is_dispatch_va(va: u64) -> bool {
+    is_primary_va(va) || is_com_vtable_va(va)
+}
+
+priv fn has_concrete_direct(reg: win32_abi_core.DllRegistry, name: str) -> (bool, bool) {
+    if !reg.contains_direct(MF_DLL, .Name(name.clone())) {
+        return (false, false)
+    }
+    let .Ok(res) = try reg.resolve_detailed(MF_DLL, .Name(name.clone())) else {
+        return (true, false)
+    }
+    if res.hops != 0u64 {
+        return (true, false)
+    }
+    if res.target is .WineStub { .. } {
+        (false, true)
+    } else {
+        (true, false)
+    }
+}
+
+/// Validate `(base, stride)` atomically and register all 11 `mf.dll` exports,
+/// preserving any existing concrete direct registration and upgrading `.WineStub`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> RegisterStats fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else {
+        fail .AddressOverflow
+    }
+    if checked_add64(base, span).is_none() {
+        fail .AddressOverflow
+    }
+    let stats = RegisterStats {}
+    for i in 0u64..EXPORT_COUNT {
+        let va = base + i * stride
+        let name = EXPORT_NAMES[i]
+        let (is_concrete, is_stub) = has_concrete_direct(reg, name)
+        if is_concrete {
+            stats.fn_skipped += 1u64
+        } else {
+            reg.register_export(MF_DLL, .Name(name.clone()), .FnPtr(va))
+            stats.fn_added += 1u64
+            if is_stub { stats.stubs_upgraded += 1u64 }
+        }
+    }
+    stats
+}
+
+/// Register all 11 `mf.dll` exports at default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats {}
+}

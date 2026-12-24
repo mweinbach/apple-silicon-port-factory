@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mf/{asf_activation,cache440,
+// compressed_audio,mf182,net_scheme_plugin,nsc234,nsc440,seq523,
+// transcode_sink,video_renderer}.rs.
+// Copyright (C) 1993-2026 the Wine project authors; Austin English and
+// Nikolay Sivov for CodeWeavers.
+
+/// Decoupled fail-closed host service contract (`MfCHost`, default
+/// `MfCHost.Unavailable`) bridging `win32_mf_c` to `port-runner`, `win32_mf`,
+/// sibling `mf` slices (`0x33`/`0x34`/`0x36`), `ole32`/`combase`, `evr`,
+/// `mfasfsrcsnk`, `mfmp4srcsnk`, VFS path helpers, and guest Win64 callbacks.
+namespace win32_mf_c
+
+/// Distinguishes a host-handled `CoTaskMemAlloc` (`0` = OOM) from unwired host.
+@derive(Copy, Eq, Show)
+pub enum HostPtrResult {
+    Handled(u64)
+    Unavailable
+}
+
+/// Distinguishes a host-handled boolean query from unwired host.
+@derive(Copy, Eq, Show)
+pub enum HostBoolResult {
+    Handled(bool)
+    Unavailable
+}
+
+/// COM apartment kind for the calling thread (used by `seq523` affinity checks).
+@derive(Copy, Eq, Hash, Show)
+pub enum ApartmentKind {
+    None
+    Sta
+    Mta
+}
+
+/// Snapshot of the calling thread's COM apartment.
+@derive(Copy, Default, Eq, Show)
+pub struct ApartmentInfo {
+    pub kind: ApartmentKind = .None
+    pub id: u64 = 0u64
+    pub closing: bool = false
+}
+
+/// Host hook service for `win32_mf_c`. Defaults to `MfCHost.Unavailable`.
+pub service MfCHost default MfCHost.Unavailable {
+    // Memory, span/callback watches, allocator & guest callbacks
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn is_callable(fn_va: u64) -> bool
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+    fn call_guest_xmm2(fn_va: u64, args: [u64], xmm2: u64) -> Option<u64>
+    fn co_task_mem_alloc(bytes: u64) -> HostPtrResult
+    fn co_task_mem_free(ptr: u64) -> bool
+    fn co_task_mem_extent(ptr: u64) -> Option<u64>
+    fn span_generation(addr: u64, len: u64) -> u64
+    fn callback_generation(fn_va: u64) -> u64
+
+    // Thread & COM apartment
+    fn current_thread_id() -> u32
+    fn current_apartment() -> ApartmentInfo
+
+    // Path & DOS device name queries (used by `asf_activation`)
+    fn path_absolute(raw: str) -> Option<str>
+    fn path_is_unc(raw: str) -> bool
+    fn is_dos_device_name(raw: str) -> HostBoolResult
+
+    // COM activation, builtin GIT & PROPVARIANT helpers (`ole32` / `combase`)
+    fn co_create_instance(clsid: Guid, outer_va: u64, clsctx: u32, riid: Guid) -> (i32, u64)
+    fn git_register(cb_va: u64, iid: Guid) -> (i32, u32)
+    fn git_revoke(cookie: u32) -> i32
+    fn git_get(cookie: u32, iid: Guid) -> (i32, u64)
+    fn prop_variant_copy(dst_va: u64, src_va: u64) -> i32
+    fn prop_variant_clear(va: u64) -> i32
+
+    // `mfplat.dll` / `win32_mf` factories & work queues
+    fn mf_create_file(access: u32, open_mode: u32, flags: u32, url_va: u64) -> (i32, u64)
+    fn mf_create_path_from_url(url_va: u64) -> (i32, u64)
+    fn mf_create_media_type() -> (i32, u64)
+    fn mf_init_media_type_from_wfx(mt_va: u64, wfx_va: u64, size: u32) -> i32
+    fn mf_create_memory_buffer(max_len: u32) -> (i32, u64)
+    fn mf_create_sample() -> (i32, u64)
+    fn mf_create_stream_descriptor(stream_id: u32, mt_va: u64) -> (i32, u64)
+    fn mf_create_presentation_descriptor(sd_va: u64) -> (i32, u64)
+    fn mf_create_event_queue() -> (i32, u64)
+    fn mf_create_media_event(met: u32, ext: Guid, status: i32, pv_va: u64) -> (i32, u64)
+    fn mf_create_async_result(obj_va: u64, cb_va: u64, state_va: u64) -> (i32, u64)
+    fn mf_is_live_native_result(result_va: u64) -> bool
+    fn mf_invoke_callback(result_va: u64) -> i32
+    fn mf_put_work_item(queue_id: u32, cb_va: u64, state_va: u64) -> i32
+
+    // Sibling `mf.dll` & split sink/source DLL bridges
+    fn mf_create_source_resolver() -> (i32, u64)
+    fn asf_validate_sink_profile(info_va: u64) -> i32
+    fn asf_create_configured_sink(stream_va: u64, info_va: u64, streaming: bool) -> (i32, u64)
+    fn mp4_create_mpeg4_sink(stream_va: u64, video_va: u64, audio_va: u64) -> (i32, u64)
+    fn mp4_create_3gp_sink(stream_va: u64, video_va: u64, audio_va: u64) -> (i32, u64)
+    fn mp4_create_mp3_sink(stream_va: u64) -> (i32, u64)
+
+    // `evr.dll` mixer/presenter bridge
+    fn evr_create_mixer_and_presenter(riid_mixer: Guid, riid_presenter: Guid) -> (i32, u64, u64)
+    fn evr_presenter_record_sample(presenter_va: u64, sample_va: u64, mt_va: u64)
+
+    // `plugin124` (`0x34`) `LocalBlockMap` bridge (for `cache440`)
+    fn local_block_map_id(ptr_va: u64) -> Option<u64>
+    fn local_block_map_claim(ptr_va: u64) -> Result<u64, i32>
+    fn local_block_map_release(handle: u64, ptr_va: u64)
+    fn local_block_map_live(handle: u64, ptr_va: u64) -> bool
+    fn local_block_map_is_open(handle: u64) -> bool
+    fn local_block_map_can_write(handle: u64) -> bool
+    fn local_block_map_load(handle: u64, idx: u32) -> (i32, u64)
+    fn local_block_map_flush(handle: u64) -> i32
+    fn local_block_map_close(handle: u64)
+
+    // Cross-slice own-object probe (`asf207` etc.) & `seq523` event-wait hook
+    fn is_external_mf_own_object(ptr_va: u64) -> bool
+    fn notify_stream_event(stream_id: u64)
+    fn wait_for_stream_event(stream_id: u64) -> bool
+}
+
+/// Fail-closed default `MfCHost` layer when no external host is wired.
+pub layer MfCHost.Unavailable: MfCHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        is_valid_guest_span(addr, len)
+    }
+    fn is_callable(_fn_va: u64) -> bool { false }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+    fn call_guest_xmm2(_fn_va: u64, _args: [u64], _xmm2: u64) -> Option<u64> { .None }
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn co_task_mem_extent(_ptr: u64) -> Option<u64> { .None }
+    fn span_generation(_addr: u64, _len: u64) -> u64 { 0u64 }
+    fn callback_generation(_fn_va: u64) -> u64 { 0u64 }
+
+    fn current_thread_id() -> u32 { 1u32 }
+    fn current_apartment() -> ApartmentInfo { ApartmentInfo {} }
+
+    fn path_absolute(raw: str) -> Option<str> { .Some(raw.clone()) }
+    fn path_is_unc(raw: str) -> bool { raw.starts_with("\\\\") || raw.starts_with("//") }
+    fn is_dos_device_name(_raw: str) -> HostBoolResult { .Unavailable }
+
+    fn co_create_instance(_clsid: Guid, _outer_va: u64, _clsctx: u32, _riid: Guid) -> (i32, u64) {
+        (REGDB_E_CLASSNOTREG, 0u64)
+    }
+    fn git_register(_cb_va: u64, _iid: Guid) -> (i32, u32) { (E_NOTIMPL, 0u32) }
+    fn git_revoke(_cookie: u32) -> i32 { E_NOTIMPL }
+    fn git_get(_cookie: u32, _iid: Guid) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn prop_variant_copy(_dst_va: u64, _src_va: u64) -> i32 { E_NOTIMPL }
+    fn prop_variant_clear(_va: u64) -> i32 { E_NOTIMPL }
+
+    fn mf_create_file(_access: u32, _open_mode: u32, _flags: u32, _url_va: u64) -> (i32, u64) {
+        (E_NOTIMPL, 0u64)
+    }
+    fn mf_create_path_from_url(_url_va: u64) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn mf_create_media_type() -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn mf_init_media_type_from_wfx(_mt_va: u64, _wfx_va: u64, _size: u32) -> i32 { E_NOTIMPL }
+    fn mf_create_memory_buffer(_max_len: u32) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn mf_create_sample() -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn mf_create_stream_descriptor(_stream_id: u32, _mt_va: u64) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn mf_create_presentation_descriptor(_sd_va: u64) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn mf_create_event_queue() -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn mf_create_media_event(_met: u32, _ext: Guid, _status: i32, _pv_va: u64) -> (i32, u64) {
+        (E_NOTIMPL, 0u64)
+    }
+    fn mf_create_async_result(_obj_va: u64, _cb_va: u64, _state_va: u64) -> (i32, u64) {
+        (E_NOTIMPL, 0u64)
+    }
+    fn mf_is_live_native_result(_result_va: u64) -> bool { false }
+    fn mf_invoke_callback(_result_va: u64) -> i32 { E_NOTIMPL }
+    fn mf_put_work_item(_queue_id: u32, _cb_va: u64, _state_va: u64) -> i32 { E_NOTIMPL }
+
+    fn mf_create_source_resolver() -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn asf_validate_sink_profile(_info_va: u64) -> i32 { E_NOTIMPL }
+    fn asf_create_configured_sink(_stream_va: u64, _info_va: u64, _streaming: bool) -> (i32, u64) {
+        (E_NOTIMPL, 0u64)
+    }
+    fn mp4_create_mpeg4_sink(_stream_va: u64, _video_va: u64, _audio_va: u64) -> (i32, u64) {
+        (E_NOTIMPL, 0u64)
+    }
+    fn mp4_create_3gp_sink(_stream_va: u64, _video_va: u64, _audio_va: u64) -> (i32, u64) {
+        (E_NOTIMPL, 0u64)
+    }
+    fn mp4_create_mp3_sink(_stream_va: u64) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+
+    fn evr_create_mixer_and_presenter(_riid_mixer: Guid, _riid_presenter: Guid) -> (i32, u64, u64) {
+        (E_NOTIMPL, 0u64, 0u64)
+    }
+    fn evr_presenter_record_sample(_presenter_va: u64, _sample_va: u64, _mt_va: u64) {}
+
+    fn local_block_map_id(_ptr_va: u64) -> Option<u64> { .None }
+    fn local_block_map_claim(_ptr_va: u64) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn local_block_map_release(_handle: u64, _ptr_va: u64) {}
+    fn local_block_map_live(_handle: u64, _ptr_va: u64) -> bool { false }
+    fn local_block_map_is_open(_handle: u64) -> bool { false }
+    fn local_block_map_can_write(_handle: u64) -> bool { false }
+    fn local_block_map_load(_handle: u64, _idx: u32) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn local_block_map_flush(_handle: u64) -> i32 { E_NOTIMPL }
+    fn local_block_map_close(_handle: u64) {}
+
+    fn is_external_mf_own_object(_ptr_va: u64) -> bool { false }
+    fn notify_stream_event(_stream_id: u64) {}
+    fn wait_for_stream_event(_stream_id: u64) -> bool { false }
+}

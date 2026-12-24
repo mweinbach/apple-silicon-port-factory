@@ -1,0 +1,459 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mf/*.rs unit tests, db/win32_apis.tsv,
+// and Wine 12.0-rc2 dlls/mf/tests/.
+// Copyright (C) 1993-2026 the Wine project authors; Austin English and
+// Nikolay Sivov for CodeWeavers.
+
+/// Core unit tests and shared helpers for `win32_mf_c` (slot `0x35`).
+namespace win32_mf_c
+
+priv const TEST_IID_UNKNOWN: Guid = Guid {
+    d1: 0xDEAD_BEEFu32, d2: 0x1111u16, d3: 0x2222u16,
+    d4: [0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8, 0x99u8, 0xAAu8]
+}
+priv const TEST_GUID_A: Guid = Guid {
+    d1: 0x1020_3040u32, d2: 0x5060u16, d3: 0x7080u16,
+    d4: [0x90u8, 0xA0u8, 0xB0u8, 0xC0u8, 0xD0u8, 0xE0u8, 0xF0u8, 0x01u8]
+}
+priv const TEST_GUID_B: Guid = Guid {
+    d1: 0x2233_4455u32, d2: 0x6677u16, d3: 0x8899u16,
+    d4: [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8, 0x00u8, 0x12u8]
+}
+priv const TEST_GUID_C: Guid = Guid {
+    d1: 0xAABB_CCDDu32, d2: 0x1234u16, d3: 0x5678u16,
+    d4: [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8]
+}
+
+priv fn t_alloc(mut st: MfCState, n: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = priv_alloc_zero(mut st, n)
+    assert(p != 0u64)
+    p
+}
+
+priv fn t_wide(mut st: MfCState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = alloc_wide_z_str(mut st, s)
+    assert(p != 0u64)
+    p
+}
+
+priv fn t_guid(mut st: MfCState, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = t_alloc(mut st, 16u64)
+    guest_write_guid_raw(p, g)
+    p
+}
+
+priv fn t_guid_unaligned(mut st: MfCState, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = t_alloc(mut st, 24u64) + 3u64
+    guest_write_guid_raw(p, g)
+    p
+}
+
+priv fn t_make_obj(mut st: MfCState, slots: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vt = t_alloc(mut st, slots.len() * 8u64)
+    for i in 0u64..slots.len() {
+        port_guest_mem.GuestMemSys.wr_u64(vt + i * 8u64, slots[i])
+    }
+    let obj = t_alloc(mut st, 8u64)
+    port_guest_mem.GuestMemSys.wr_u64(obj, vt)
+    obj
+}
+
+priv fn t_call_i32(mut st: MfCState, name: str, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(v) = dispatch_by_name(mut st, name, a) else {
+        assert(false)
+        return E_FAIL
+    }
+    (v & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+priv fn t_call_host_i32(mut st: MfCState, name: str, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    let .Some(v) = dispatch_by_name_with_host(mut st, name, a) else {
+        assert(false)
+        return E_FAIL
+    }
+    (v & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+priv fn t_com_call(mut st: MfCState, obj: u64, slot: u64, extra: [u64]) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    let .Some(v) = com_call_raw(mut st, obj, slot, extra) else {
+        assert(false)
+        return 0u64
+    }
+    v
+}
+
+priv fn t_com_hr(mut st: MfCState, obj: u64, slot: u64, extra: [u64]) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    (t_com_call(mut st, obj, slot, extra) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+priv fn t_com_u32(mut st: MfCState, obj: u64, slot: u64, extra: [u64]) -> u32 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    (t_com_call(mut st, obj, slot, extra) & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn t_com_hr_xmm2(mut st: MfCState, obj: u64, slot: u64, extra: [u64], xmm2: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCHost
+} {
+    let .Ok(fn_va) = com_method_hr(obj, slot) else {
+        assert(false)
+        return E_FAIL
+    }
+    let all: Vec<u64> = Vec.with_capacity(1u64 + extra.len())
+    all.push(obj)
+    for v in extra { all.push(v) }
+    let .Some(raw) = invoke_target_xmm2(mut st, fn_va, all.view_of(), xmm2) else {
+        assert(false)
+        return E_FAIL
+    }
+    (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+priv fn cfg_rd(cfg: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u64(cfg + off)
+}
+
+priv fn cfg_wr(cfg: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(cfg + off, v)
+}
+
+test "exports table sorting band registration and disjointness" {
+    assert(ABI_VERSION == 1u32)
+    assert(MF_DLL == "mf.dll")
+    assert(DISPATCH_BASE == 0xFFFF_4000_3500_0000u64)
+    assert(DISPATCH_STRIDE == 16u64)
+    assert(DISPATCH_BAND_END == 0xFFFF_4000_3600_0000u64)
+    assert(EXPORT_COUNT == 11u64)
+    assert(DISPATCH_END == DISPATCH_BASE + 176u64)
+    assert(DATA_EXPORT_COUNT == 0u64)
+    assert(FORWARD_COUNT == 0u64)
+    assert(FIXED_ORDINAL_COUNT == 0u64)
+    assert(COM_VTABLE_BASE == DISPATCH_BASE + 0x0001_0000u64)
+    assert(COM_VTABLE_COUNT == 310u64)
+    assert(DISPATCH_END <= COM_VTABLE_BASE)
+    assert(COM_VTABLE_END <= DISPATCH_BAND_END)
+
+    let prev = ""
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        let .Some(name) = export_name_by_id(id) else { assert(false); break }
+        if i > 0u64 { assert(prev < name) }
+        assert(export_id_by_name(name) == .Some(id))
+        assert(ordinal_for_id(id).is_none())
+        let .Some(tok) = export_token(id) else { assert(false); break }
+        assert(tok == DISPATCH_BASE + i * 16u64)
+        assert(export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, tok) == .Some(id))
+        assert(export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, tok + 1u64).is_none())
+        assert(is_primary_va(tok))
+        assert(is_dispatch_va(tok))
+        assert(!is_com_vtable_va(tok))
+        prev = name
+    }
+    assert(export_name_by_id(11u32).is_none())
+    assert(export_token(11u32).is_none())
+    assert(ordinal_for_id(11u32).is_none())
+    assert(is_com_vtable_va(COM_VTABLE_BASE))
+    assert(is_com_vtable_va(com_vtable_token(309u64)))
+    assert(!is_com_vtable_va(COM_VTABLE_END))
+    assert(!is_com_vtable_va(COM_VTABLE_BASE + 8u64))
+
+    // Disjoint from win32-mf's 5 concrete names, 3 excluded stubs, and sibling slices.
+    for excluded in [
+        "MFCreateAudioRendererActivate"
+        "MFCreateMediaSession"
+        "MFCreateSourceResolver"
+        "MFCreateTopology"
+        "MFCreateTopologyNode"
+        "MFCreateAppSourceProxy"
+        "MFCreateDrmNetNDSchemePlugin"
+        "MergePropertyStore"
+        "MFCreateAC3MediaSink"
+        "MFCreateADTSMediaSink"
+    ] {
+        assert(export_id_by_name(excluded).is_none())
+    }
+
+    // Atomic error validation in register_exports_at.
+    let bad_reg = win32_abi_core.DllRegistry.new()
+    assert((try register_exports_at(mut bad_reg, 0u64, 16u64)) == .Err(.NullBase))
+    assert((try register_exports_at(mut bad_reg, 0x1000u64, 0u64)) == .Err(.ZeroStride))
+    assert((try register_exports_at(mut bad_reg, std.u64.MAX - 16u64, 16u64)) == .Err(.AddressOverflow))
+    assert(!bad_reg.contains_direct(MF_DLL, .Name("MFCreateByteCacheFile")))
+
+    // Concrete preservation + .WineStub upgrade.
+    let reg = win32_abi_core.DllRegistry.new()
+    reg.register_export(MF_DLL, .Name("MFCreateByteCacheFile"), .FnPtr(0x1234_5678u64))
+    reg.register_export(MF_DLL, .Name("MFCreateVideoRenderer"), .WineStub { module: "mf.dll", key: .Name("MFCreateVideoRenderer"), syscall: false })
+    let s1 = register_exports(mut reg)
+    assert(s1.fn_added == 10u64)
+    assert(s1.fn_skipped == 1u64)
+    assert(s1.stubs_upgraded == 1u64)
+    let .Ok(kept) = (try reg.resolve_detailed(MF_DLL, .Name("MFCreateByteCacheFile"))) else {
+        assert(false)
+        return
+    }
+    assert(kept.target == .FnPtr(0x1234_5678u64))
+    let .Ok(upgraded) = (try reg.resolve_detailed(MF_DLL, .Name("MFCreateVideoRenderer"))) else {
+        assert(false)
+        return
+    }
+    assert(upgraded.target == .FnPtr(DISPATCH_BASE + 8u64 * 16u64))
+    let s2 = register_exports(mut reg)
+    assert(s2.fn_added == 0u64)
+    assert(s2.fn_skipped == 11u64)
+    assert(s2.stubs_upgraded == 0u64)
+}
+
+test "state lifecycle data exports and idempotent destroy" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        assert(!st.is_destroyed())
+        assert(data_exports(st).is_empty())
+        assert(dispatch_va(mut st, DISPATCH_BASE - 16u64, Win64Args {}).is_none())
+        assert(dispatch_va(mut st, DISPATCH_END, Win64Args {}).is_none())
+        assert(dispatch_va(mut st, DISPATCH_BASE + 4u64, Win64Args {}).is_none())
+        assert(dispatch_by_id(mut st, 11u32, Win64Args {}).is_none())
+        assert(dispatch_va(mut st, DISPATCH_BASE + 2u64 * 16u64, Win64Args {}).is_some())
+        assert(dispatch_token(mut st, DISPATCH_BASE + 7u64 * 16u64, Win64Args {}).is_some())
+
+        st.destroy()
+        assert(st.is_destroyed())
+        assert(dispatch_va(mut st, DISPATCH_BASE, Win64Args {}).is_none())
+        assert(dispatch_by_id(mut st, 0u32, Win64Args {}).is_none())
+        assert(dispatch_by_name(mut st, "MFCreateByteCacheFile", Win64Args {}).is_none())
+        assert(dispatch_va(mut st, COM_VTABLE_BASE, Win64Args {}).is_none())
+        st.destroy()
+        provide { MfCHost.Unavailable } { st.destroy_with_host() }
+        forget_async_result(mut st, 0x1000u64)
+        assert(st.is_destroyed())
+    }
+}
+
+test "fail closed under unavailable host for all 11 exports" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = MfCState.new()
+        let out = t_alloc(mut st, 8u64)
+        let bad_iid = t_guid_unaligned(mut st, TEST_IID_UNKNOWN)
+        let h_iid = t_guid_unaligned(mut st, IID_IMF_BYTE_STREAM_HANDLER)
+        let s_iid = t_guid_unaligned(mut st, IID_IMF_SCHEME_HANDLER)
+        let ms_iid = t_guid_unaligned(mut st, IID_IMF_MEDIA_SINK)
+        let good_path = t_wide(mut st, "C:\\tmp\\out.asf")
+        let unc_path = t_wide(mut st, "\\\\server\\share\\out.asf")
+        let http_url = t_wide(mut st, "http://example.com/a.mp4")
+
+        // 0: MFCreateASFMediaSinkActivate
+        assert(t_call_i32(mut st, "MFCreateASFMediaSinkActivate", Win64Args {}) == E_POINTER)
+        assert(t_call_i32(mut st, "MFCreateASFMediaSinkActivate", Win64Args { rcx: unc_path, rdx: out, r8: out }) == HRESULT_ERROR_INVALID_NAME)
+        assert(t_call_i32(mut st, "MFCreateASFMediaSinkActivate", Win64Args { rcx: good_path, rdx: out, r8: out }) == E_POINTER)
+
+        // 1: MFCreateASFStreamingMediaSinkActivate
+        assert(t_call_i32(mut st, "MFCreateASFStreamingMediaSinkActivate", Win64Args {}) == E_POINTER)
+        assert(t_call_i32(mut st, "MFCreateASFStreamingMediaSinkActivate", Win64Args { r8: out }) == E_POINTER)
+
+        // 2: MFCreateByteCacheFile
+        assert(t_call_i32(mut st, "MFCreateByteCacheFile", Win64Args {}) == E_POINTER)
+        assert(t_call_i32(mut st, "MFCreateByteCacheFile", Win64Args { rdx: out }) == S_OK)
+        let cf = port_guest_mem.GuestMemSys.rd_u64(out)
+        assert(cf != 0u64)
+        provide { MfCHost.Unavailable } { assert(t_com_u32(mut st, cf, 2u64, []) == 0u32) }
+
+        // 3: MFCreateLPCMByteStreamPlugin
+        assert(t_call_i32(mut st, "MFCreateLPCMByteStreamPlugin", Win64Args {}) == E_INVALIDARG)
+        assert(t_call_i32(mut st, "MFCreateLPCMByteStreamPlugin", Win64Args { rcx: bad_iid, rdx: out }) == E_NOINTERFACE)
+        assert(t_call_i32(mut st, "MFCreateLPCMByteStreamPlugin", Win64Args { rcx: h_iid, rdx: out }) == S_OK)
+        let lp = port_guest_mem.GuestMemSys.rd_u64(out)
+        provide { MfCHost.Unavailable } {
+            let max_b = t_alloc(mut st, 8u64)
+            port_guest_mem.GuestMemSys.wr_u64(max_b, 99u64)
+            assert(t_com_hr(mut st, lp, 6u64, [max_b]) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u64(max_b) == 0u64)
+            assert(t_com_hr(mut st, lp, 5u64, [0u64]) == E_NOTIMPL)
+            assert(t_com_u32(mut st, lp, 2u64, []) == 0u32)
+        }
+
+        // 4: MFCreateNSCByteStreamPlugin
+        assert(t_call_i32(mut st, "MFCreateNSCByteStreamPlugin", Win64Args {}) == E_INVALIDARG)
+        assert(t_call_i32(mut st, "MFCreateNSCByteStreamPlugin", Win64Args { rcx: h_iid, rdx: out }) == REGDB_E_CLASSNOTREG)
+
+        // 5: MFCreateNetSchemePlugin (rejects remote http:// URL)
+        assert(t_call_i32(mut st, "MFCreateNetSchemePlugin", Win64Args {}) == E_POINTER)
+        assert(t_call_i32(mut st, "MFCreateNetSchemePlugin", Win64Args { rcx: s_iid, rdx: out }) == S_OK)
+        let np = port_guest_mem.GuestMemSys.rd_u64(out)
+        provide { MfCHost.Unavailable } {
+            assert(t_com_hr(mut st, np, 3u64, [http_url, 2u64, 0u64, 0u64, out, 0u64]) == MF_E_UNSUPPORTED_SCHEME)
+            assert(t_com_u32(mut st, np, 2u64, []) == 0u32)
+        }
+
+        // 6: MFCreateSequencerSourceRemoteStream
+        assert(t_call_i32(mut st, "MFCreateSequencerSourceRemoteStream", Win64Args {}) == E_INVALIDARG)
+        assert(t_call_i32(mut st, "MFCreateSequencerSourceRemoteStream", Win64Args { r8: out }) == E_INVALIDARG)
+
+        // 7: MFCreateTranscodeSinkActivate
+        assert(t_call_i32(mut st, "MFCreateTranscodeSinkActivate", Win64Args {}) == E_POINTER)
+        assert(t_call_i32(mut st, "MFCreateTranscodeSinkActivate", Win64Args { rcx: out }) == S_OK)
+        let tc = port_guest_mem.GuestMemSys.rd_u64(out)
+        provide { MfCHost.Unavailable } { assert(t_com_u32(mut st, tc, 2u64, []) == 0u32) }
+
+        // 8: MFCreateVideoRenderer (fail-closed without event queue host)
+        assert(t_call_i32(mut st, "MFCreateVideoRenderer", Win64Args {}) == E_POINTER)
+        assert(t_call_i32(mut st, "MFCreateVideoRenderer", Win64Args { rcx: ms_iid, rdx: out }) == E_NOTIMPL)
+
+        // 9: MFCreateVideoRendererActivate
+        assert(t_call_i32(mut st, "MFCreateVideoRendererActivate", Win64Args {}) == E_POINTER)
+        assert(t_call_i32(mut st, "MFCreateVideoRendererActivate", Win64Args { rcx: 0x100u64, rdx: out }) == S_OK)
+        let va = port_guest_mem.GuestMemSys.rd_u64(out)
+        provide { MfCHost.Unavailable } {
+            assert(t_com_hr(mut st, va, 33u64, [ms_iid, out]) == E_NOTIMPL)
+            assert(t_com_u32(mut st, va, 2u64, []) == 0u32)
+        }
+
+        // 10: MFGetMultipleServiceProviders
+        assert(t_call_i32(mut st, "MFGetMultipleServiceProviders", Win64Args {}) == E_POINTER)
+        assert(t_call_i32(mut st, "MFGetMultipleServiceProviders", Win64Args { rcx: out, rdx: bad_iid, r8: ms_iid, r9: out }) == E_POINTER)
+
+        st.destroy()
+    }
+}
+
+test "imfattributes standalone store and xmm2 double on activate" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        provide { MfCHost.Unavailable } {
+            let out = t_alloc(mut st, 8u64)
+            assert(mf_create_transcode_sink_activate(mut st, out) == S_OK)
+            let act = port_guest_mem.GuestMemSys.rd_u64(out)
+            let k1 = t_guid_unaligned(mut st, TEST_GUID_A)
+            let k2 = t_guid(mut st, TEST_GUID_B)
+            let k3 = t_guid(mut st, TEST_GUID_C)
+            let buf = t_alloc(mut st, 64u64)
+
+            // UINT32 / UINT64
+            assert(t_com_hr(mut st, act, 21u64, [k1, 42u64]) == S_OK)
+            assert(t_com_hr(mut st, act, 7u64, [k1, buf]) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(buf) == 42u32)
+            assert(t_com_hr(mut st, act, 22u64, [k2, 0x0123_4567_89AB_CDEFu64]) == S_OK)
+            assert(t_com_hr(mut st, act, 8u64, [k2, buf]) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u64(buf) == 0x0123_4567_89AB_CDEFu64)
+
+            // Double via Win64 xmm2 (3.5f64 = 0x400C_0000_0000_0000)
+            let d_bits: u64 = 0x400C_0000_0000_0000u64
+            assert(t_com_hr_xmm2(mut st, act, 23u64, [k3], d_bits) == S_OK)
+            assert(t_com_hr(mut st, act, 9u64, [k3, buf]) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u64(buf) == d_bits)
+
+            // GUID / String / Blob / Count / Delete / Lock
+            let g_in = t_guid_unaligned(mut st, IID_IMF_ACTIVATE)
+            assert(t_com_hr(mut st, act, 24u64, [k1, g_in]) == S_OK)
+            assert(t_com_hr(mut st, act, 10u64, [k1, buf]) == S_OK)
+            assert(guest_read_guid_raw(buf) == IID_IMF_ACTIVATE)
+
+            let ws = t_wide(mut st, "hello")
+            assert(t_com_hr(mut st, act, 25u64, [k2, ws]) == S_OK)
+            assert(t_com_hr(mut st, act, 11u64, [k2, buf]) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(buf) == 5u32)
+
+            guest_write_bytes(buf, [9u8, 8u8, 7u8])
+            assert(t_com_hr(mut st, act, 26u64, [k3, buf, 3u64]) == S_OK)
+            assert(t_com_hr(mut st, act, 14u64, [k3, buf + 16u64]) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(buf + 16u64) == 3u32)
+
+            assert(t_com_hr(mut st, act, 30u64, [buf]) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(buf) == 3u32)
+            assert(t_com_hr(mut st, act, 28u64, []) == S_OK)
+            assert(t_com_hr(mut st, act, 29u64, []) == S_OK)
+            assert(t_com_hr(mut st, act, 19u64, [k1]) == S_OK)
+            assert(t_com_hr(mut st, act, 10u64, [k1, buf]) == MF_E_ATTRIBUTENOTFOUND)
+
+            // CopyAllItems into a second activate
+            assert(mf_create_transcode_sink_activate(mut st, out) == S_OK)
+            let act2 = port_guest_mem.GuestMemSys.rd_u64(out)
+            assert(t_com_hr(mut st, act, 32u64, [act2]) == S_OK)
+            assert(t_com_hr(mut st, act2, 30u64, [buf]) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(buf) == 2u32)
+
+            assert(t_com_hr(mut st, act, 20u64, []) == S_OK)
+            assert(t_com_hr(mut st, act, 30u64, [buf]) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(buf) == 0u32)
+            assert(t_com_u32(mut st, act2, 2u64, []) == 0u32)
+            assert(t_com_u32(mut st, act, 2u64, []) == 0u32)
+        }
+        st.destroy()
+    }
+}
+
+test "compressed audio framing mul div u64 asf paths and lpcm helpers" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        // ADTS framing
+        let .Ok(pt) = frame_audio_packet(.PassThrough, [1u8, 2u8, 3u8]) else { assert(false); return }
+        assert(pt.len() == 3u64 && pt[0u64] == 1u8 && pt[2u64] == 3u8)
+        let .Ok(adts) = frame_audio_packet(.RawAac { profile: 1u8, frequency: 4u8, channels: 2u8 }, [0xAAu8, 0xBBu8]) else {
+            assert(false)
+            return
+        }
+        assert(adts.len() == 9u64 && adts[0u64] == 0xFFu8 && adts[1u64] == 0xF1u8 && adts[2u64] == 0x50u8)
+        assert(adts[5u64] == 0x3Fu8 && adts[6u64] == 0xFCu8 && adts[7u64] == 0xAAu8 && adts[8u64] == 0xBBu8)
+        let empty: [u8; 0] = []
+        assert(frame_audio_packet(.RawAac { profile: 1u8, frequency: 4u8, channels: 2u8 }, empty) == .Err(MF_E_INVALIDMEDIATYPE))
+
+        // mul_div_u64 exactness and carry == 1 wrap path
+        assert(mul_div_u64(0u64, 10u64, 3u64) == 0u64)
+        assert(mul_div_u64(176_400u64, 10_000_000u64, 176_400u64) == 10_000_000u64)
+        assert(mul_div_u64(std.u64.MAX, std.u64.MAX, std.u64.MAX) == std.u64.MAX)
+        assert(mul_div_u64(0x8000_0000_0000_0000u64, 2u64, 3u64) == 0x5555_5555_5555_5555u64)
+        assert(mul_div_u64(std.u64.MAX, 2u64, 3u64) == 0xAAAA_AAAA_AAAA_AAAAu64)
+        assert(mul_div_u64(std.u64.MAX, 2u64, 1u64) == std.u64.MAX)
+
+        // asf_capture_name
+        provide { MfCHost.Unavailable } {
+            let p_ok = t_wide(mut st, "C:/tmp/clip.asf")
+            assert(asf_capture_name(p_ok) == .Ok("C:\\tmp\\clip.asf"))
+            assert(asf_capture_name(t_wide(mut st, "")) == .Err(E_INVALIDARG))
+            assert(asf_capture_name(t_wide(mut st, "C:\\dir\\")) == .Err(E_INVALIDARG))
+            assert(asf_capture_name(t_wide(mut st, "\\\\srv\\share\\a.asf")) == .Err(HRESULT_ERROR_INVALID_NAME))
+            assert(asf_capture_name(t_wide(mut st, "C:\\tmp\\bad*.asf")) == .Err(HRESULT_ERROR_INVALID_NAME))
+            assert(asf_capture_name(t_wide(mut st, "C:\\tmp\\CON")) == .Err(HRESULT_ERROR_INVALID_NAME))
+            assert(asf_capture_name(t_wide(mut st, "C:\\tmp\\nul.txt")) == .Err(HRESULT_ERROR_INVALID_NAME))
+            assert(asf_capture_name(t_wide(mut st, "COM1")) == .Err(HRESULT_ERROR_INVALID_NAME))
+        }
+
+        // LPCM MIME parser
+        let .Ok(f0) = parse_lpcm_mime("audio/L16") else { assert(false); return }
+        assert(f0.sample_rate == 44_100u32 && f0.channels == 2u16 && f0.block_align == 4u16)
+        let .Ok(f1) = parse_lpcm_mime("AUDIO/l16; rate=\"48000\"; channels=6") else { assert(false); return }
+        assert(f1.sample_rate == 48_000u32 && f1.channels == 6u16 && f1.block_align == 12u16)
+        assert(parse_lpcm_mime("audio/mpeg").is_err())
+        assert(parse_lpcm_mime("audio/L16; rate=4000").is_err())
+        assert(parse_lpcm_mime("audio/L16; rate=96000").is_err())
+        assert(parse_lpcm_mime("audio/L16; channels=0").is_err())
+        assert(parse_lpcm_mime("audio/L16; channels=11").is_err())
+        assert(parse_lpcm_mime("audio/L16; rate=16000=1") == .Err(E_INVALIDARG))
+
+        // LPCM transform
+        let fwd: Vec<u8> = [0x12u8, 0x34u8, 0x56u8, 0x78u8]
+        transform_l16_pcm_block(mut fwd, 4u64, false)
+        assert(fwd[0u64] == 0x34u8 && fwd[1u64] == 0x12u8 && fwd[2u64] == 0x78u8 && fwd[3u64] == 0x56u8)
+        let rev: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+        transform_l16_pcm_block(mut rev, 4u64, true)
+        assert(rev[0u64] == 6u8 && rev[1u64] == 5u8 && rev[4u64] == 2u8 && rev[5u64] == 1u8)
+
+        // URL hint boundary
+        assert(reject_network_url_hint("") == S_OK)
+        assert(reject_network_url_hint("C:\\a.pcm") == S_OK)
+        assert(reject_network_url_hint("file:///C:/a.pcm") == S_OK)
+        assert(reject_network_url_hint("file://localhost/a.pcm") == S_OK)
+        assert(reject_network_url_hint("http://x/a") == MF_E_UNSUPPORTED_SCHEME)
+        assert(reject_network_url_hint("rtsp://x/a") == MF_E_UNSUPPORTED_SCHEME)
+        assert(reject_network_url_hint("//host/share/a") == MF_E_UNSUPPORTED_SCHEME)
+        assert(reject_network_url_hint("file://host/share/a") == MF_E_UNSUPPORTED_SCHEME)
+        st.destroy()
+    }
+}
