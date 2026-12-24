@@ -1,0 +1,1440 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/apphelp.rs and submodules
+// (ported from Wine 11.23 dlls/apphelp/, cross-checked against Wine 12.0-rc2
+// dlls/apphelp/{apphelp.spec,apphelp.c} and ReactOS dll/appcompat/apphelp/).
+// Copyright 2011 André Hentschel
+// Copyright 2012 Detlef Riekenberg
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unit tests for `win32_apphelp_ext` (slot `0x84`, 160 `apphelp.dll` exports).
+namespace win32_apphelp_ext
+
+// ---------------------------------------------------------------------------
+// Deterministic mock `ApphelpExtHost` & guest-memory scratch helpers
+// ---------------------------------------------------------------------------
+
+priv struct MockState {
+    files: Map<str, Vec<u8>>
+    dirs: Set<str>
+    staged: Map<u64, str>
+    next_stage: u64
+    discarded_stages: Vec<u64>
+    env: Map<str, str>
+    win_dir: Option<str>
+    sys_dir: str
+    temp_dir: Option<str>
+    cwd: str
+    ui_lang: u16
+    pid: u32
+    peb: u64
+    session_id: Option<u32>
+    filetime: u64
+    dbg_logs: Vec<str>
+    dump_ok: bool
+    dump_count: u32
+    flush_count: u32
+    removed_cache: Vec<str>
+    closed_handles: Vec<u64>
+    verified_handles: Map<str, HostVerifiedHandle>
+    handle_files: Map<u64, Vec<u8>>
+    version_blobs: Map<str, Vec<u8>>
+    lib_handles: Map<str, u64>
+    freed_libs: Vec<u64>
+    rt_strings: Map<u64, HostResourceSpan>
+    pcaui_launches: Vec<str>
+    pcaui_ok: bool
+    valid_cbs: Set<u64>
+    cb_calls: u32
+    cb_last_ctx: u64
+    cb_return: u64
+    reg_keys: Set<str>
+    reg_vals: Map<str, HostRegValue>
+    reg_names: Map<str, Vec<str>>
+    protected_prefix: str
+}
+
+priv fn mock_state_new() -> MockState {
+    let dirs: Set<str> = Set.new()
+    let _ = dirs.insert(ascii_lower(r"C:"))
+    let _ = dirs.insert(ascii_lower(r"C:\Windows"))
+    let _ = dirs.insert(ascii_lower(r"C:\Windows\System32"))
+    let _ = dirs.insert(ascii_lower(r"C:\Windows\AppPatch"))
+    let _ = dirs.insert(ascii_lower(r"C:\Windows\AppPatch\AppPatch64"))
+    let _ = dirs.insert(ascii_lower(r"C:\Windows\AppPatch\Custom"))
+    let _ = dirs.insert(ascii_lower(r"C:\Windows\Temp"))
+    let _ = dirs.insert(ascii_lower(r"C:\App"))
+    let env: Map<str, str> = Map.new()
+    let _ = env.insert("systemroot", r"C:\Windows")
+    let _ = env.insert("windir", r"C:\Windows")
+    let _ = env.insert("temp", r"C:\Windows\Temp")
+    MockState {
+        files: Map.new()
+        dirs: move dirs
+        staged: Map.new()
+        next_stage: 1u64
+        discarded_stages: []
+        env: move env
+        win_dir: .Some(r"C:\Windows")
+        sys_dir: r"C:\Windows\System32"
+        temp_dir: .Some(r"C:\Windows\Temp")
+        cwd: r"C:\App"
+        ui_lang: 0x0409u16
+        pid: 4242u32
+        peb: 0u64
+        session_id: .Some(1u32)
+        filetime: 0x01DA_0000_0000_0001u64
+        dbg_logs: []
+        dump_ok: true
+        dump_count: 0u32
+        flush_count: 0u32
+        removed_cache: []
+        closed_handles: []
+        verified_handles: Map.new()
+        handle_files: Map.new()
+        version_blobs: Map.new()
+        lib_handles: Map.new()
+        freed_libs: []
+        rt_strings: Map.new()
+        pcaui_launches: []
+        pcaui_ok: true
+        valid_cbs: Set.new()
+        cb_calls: 0u32
+        cb_last_ctx: 0u64
+        cb_return: 1u64
+        reg_keys: Set.new()
+        reg_vals: Map.new()
+        reg_names: Map.new()
+        protected_prefix: ascii_lower(r"C:\Windows\System32")
+    }
+}
+
+priv fn mock_norm_path(cwd: str, raw: str) -> str {
+    let s = trim_end_slashes(strip_nt_dos_prefix(raw.replace("/", "\\")))
+    if s.len() >= 2u64 && s.byte(1u64) == ':' {
+        s
+    } else if s.is_empty() {
+        cwd.clone()
+    } else {
+        "$cwd\\$s"
+    }
+}
+
+priv fn mock_reg_key_id(root: u64, subkey: str) -> str {
+    let h = if root == HKEY_LOCAL_MACHINE { "lm" } else { "cu" }
+    let sk = ascii_lower(trim_end_backslashes(subkey))
+    "$h|$sk"
+}
+
+priv fn mock_reg_val_id(root: u64, subkey: str, name: str) -> str {
+    let rk = mock_reg_key_id(root, subkey)
+    let vn = ascii_lower(name)
+    "$rk\t$vn"
+}
+
+priv fn clone_u8_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn mock_set_reg(mut s: MockState, root: u64, subkey: str, name: str, ty: u32, data: [u8]) {
+    let rk = mock_reg_key_id(root, subkey)
+    let _ = s.reg_keys.insert(rk.clone())
+    let vk = mock_reg_val_id(root, subkey, name)
+    let _ = s.reg_vals.insert(move vk, HostRegValue { reg_type: ty, data: clone_u8_vec(data) })
+    let list = s.reg_names.remove(rk) ?? []
+    let exists = for i in 0u64..list.len() {
+        if eq_ascii_ci(list[i], name) { break true }
+    } else {
+        false
+    }
+    if !exists { list.push(name.clone()) }
+    let _ = s.reg_names.insert(move rk, move list)
+}
+
+priv fn mock_set_file(mut s: MockState, abs_win: str, data: [u8]) {
+    let k = ascii_lower(trim_end_slashes(abs_win))
+    let _ = s.files.insert(move k, clone_u8_vec(data))
+}
+
+priv fn mock_rt_key(hmod: u64, block_id: u16) -> u64 {
+    (hmod << 16u64) | block_id.to_u64()
+}
+
+priv fn release_mock(move m: std.sync.Shared<std.sync.Mutex<MockState>>) {
+    std.sync.Shared.release_mutex(move m)
+}
+
+priv layer MockApphelpHost(move shared: std.sync.Shared<std.sync.Mutex<MockState>>): ApphelpExtHost {
+    defer release_mock(move shared)
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        guest_span_ok(addr, len)
+    }
+    fn proc_heap_alloc(_size: u64, _zero: bool) -> Option<u64> { .None }
+    fn proc_heap_free(_va: u64) -> Option<bool> { .None }
+    fn valid_callback(fn_va: u64) -> bool {
+        std.sync.Shared.with_mutex(shared) { mut s => s.valid_cbs.contains(fn_va) }
+    }
+    fn call_guest8(
+        fn_va: u64, a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            if !s.valid_cbs.contains(fn_va) { return .None }
+            s.cb_calls += 1u32
+            s.cb_last_ctx = a0
+            .Some(s.cb_return)
+        }
+    }
+    fn get_env(name: str) -> Option<str> {
+        std.sync.Shared.with_mutex(shared) { mut s => s.env.lookup(ascii_lower(name)) }
+    }
+    fn expand_env_strings(input: str) -> Option<str> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            let out = input.clone()
+            let ks = s.env.keys_view()
+            for i in 0u64..ks.len() {
+                let k = ks[i]
+                if s.env.get_view(k) is .Some(v) {
+                    let pat_lo = "%$k%"
+                    let ku = ascii_upper(k)
+                    let pat_hi = "%$ku%"
+                    out = out.replace(pat_lo, v.clone()).replace(pat_hi, v.clone())
+                }
+            }
+            .Some(move out)
+        }
+    }
+    fn system_windows_dir() -> Option<str> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            match s.win_dir { .Some(v) => .Some(v.clone()), .None => .None }
+        }
+    }
+    fn system_dir() -> str {
+        std.sync.Shared.with_mutex(shared) { mut s => s.sys_dir.clone() }
+    }
+    fn temp_dir() -> Option<str> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            match s.temp_dir { .Some(v) => .Some(v.clone()), .None => .None }
+        }
+    }
+    fn cwd() -> str {
+        std.sync.Shared.with_mutex(shared) { mut s => s.cwd.clone() }
+    }
+    fn user_default_ui_lang() -> u16 {
+        std.sync.Shared.with_mutex(shared) { mut s => s.ui_lang }
+    }
+    fn current_pid() -> u32 {
+        std.sync.Shared.with_mutex(shared) { mut s => s.pid }
+    }
+    fn peb_va() -> u64 {
+        std.sync.Shared.with_mutex(shared) { mut s => s.peb }
+    }
+    fn get_session_id() -> Option<u32> {
+        std.sync.Shared.with_mutex(shared) { mut s => s.session_id }
+    }
+    fn system_time_filetime() -> u64 {
+        std.sync.Shared.with_mutex(shared) { mut s => s.filetime }
+    }
+    fn debug_print(_component_id: u32, _level: u32, text: str) -> bool {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            s.dbg_logs.push(text.clone())
+            true
+        }
+    }
+    fn base_dump_appcompat_cache() -> bool {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            s.dump_count += 1u32
+            s.dump_ok
+        }
+    }
+    fn base_flush_appcompat_cache() -> bool {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            s.flush_count += 1u32
+            true
+        }
+    }
+    fn appcompat_cache_remove(canonical_win: str, _file_handle: u64) -> bool {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            s.removed_cache.push(canonical_win.clone())
+            true
+        }
+    }
+    fn resolve_guest_path(raw: str, must_exist: bool) -> Result<HostResolvedPath, u32> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            let abs = mock_norm_path(s.cwd, raw)
+            let k = ascii_lower(abs)
+            let is_file = s.files.contains(k)
+            let is_dir = s.dirs.contains(k)
+            let exists = is_file || is_dir
+            if must_exist && !exists { return .Err(ERR_FILE_NOT_FOUND) }
+            let pdir = path_dirname_trimmed(abs)
+            let parent_is_dir = !pdir.is_empty() && s.dirs.contains(ascii_lower(pdir))
+            .Ok(HostResolvedPath { abs_win: move abs, exists, is_file, is_dir, parent_is_dir })
+        }
+    }
+    fn normalize_guest_path(raw: str) -> str {
+        std.sync.Shared.with_mutex(shared) { mut s => mock_norm_path(s.cwd, raw) }
+    }
+    fn is_protected_write_path(abs_win: str) -> bool {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            !s.protected_prefix.is_empty() && starts_with_ascii_ci(abs_win, s.protected_prefix)
+        }
+    }
+    fn is_under_temp_dir(abs_win: str) -> Result<bool, u32> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            let .Some(td) = s.temp_dir else { return .Err(ERR_ACCESS_DENIED) }
+            let pref = "$td\\"
+            .Ok(starts_with_ascii_ci(abs_win, pref))
+        }
+    }
+    fn read_guest_file_prefix(abs_win: str, limit: u64, complete: bool) -> Result<HostFileData, u32> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            let .Some(data) = s.files.get_view(ascii_lower(abs_win)) else { return .Err(ERR_FILE_NOT_FOUND) }
+            let total = data.len()
+            if complete && total > limit { return .Err(ERR_NOT_ENOUGH_MEMORY) }
+            let take = min_u64(total, limit)
+            let out: Vec<u8> = Vec.with_capacity(take)
+            for i in 0u64..take { out.push(data[i]) }
+            .Ok(HostFileData { total_size: total, bytes: move out })
+        }
+    }
+    fn read_guest_file_at(abs_win: str, offset: u64, len: u64) -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            let .Some(data) = s.files.get_view(ascii_lower(abs_win)) else { return .None }
+            if offset > data.len() || data.len() - offset < len { return .None }
+            let out: Vec<u8> = Vec.with_capacity(len)
+            for i in 0u64..len { out.push(data[offset + i]) }
+            .Some(move out)
+        }
+    }
+    fn read_file_handle_prefix(file_handle: u64, limit: u64) -> Option<HostFileData> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            let .Some(data) = s.handle_files.get_view(file_handle) else { return .None }
+            let take = min_u64(data.len(), limit)
+            let out: Vec<u8> = Vec.with_capacity(take)
+            for i in 0u64..take { out.push(data[i]) }
+            .Some(HostFileData { total_size: data.len(), bytes: move out })
+        }
+    }
+    fn write_guest_file(abs_win: str, data: [u8], mode: u32) -> Result<bool, u32> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            let k = ascii_lower(trim_end_slashes(abs_win))
+            if mode == WRITE_MODE_CREATE_NEW && s.files.contains(k) { return .Err(ERR_FILE_EXISTS) }
+            if mode == WRITE_MODE_APPEND {
+                let cur = s.files.remove(k) ?? []
+                for i in 0u64..data.len() { cur.push(data[i]) }
+                let _ = s.files.insert(move k, move cur)
+            } else {
+                let _ = s.files.insert(move k, clone_u8_vec(data))
+            }
+            .Ok(true)
+        }
+    }
+    fn list_guest_dir(abs_win: str) -> Result<Vec<HostDirEntry>, u32> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            let dk = ascii_lower(trim_end_slashes(abs_win))
+            if !s.dirs.contains(dk) { return .Err(ERR_PATH_NOT_FOUND) }
+            let pref = "$dk\\"
+            let out: Vec<HostDirEntry> = []
+            let fks = s.files.keys_view()
+            for i in 0u64..fks.len() {
+                let fk = fks[i]
+                if fk.starts_with(pref) {
+                    let rest = fk[pref.len()..fk.len()].clone()
+                    if !rest.contains("\\") {
+                        out.push(HostDirEntry { name: move rest, is_file: true, is_dir: false })
+                    }
+                }
+            }
+            let dks = s.dirs.items_view()
+            for i in 0u64..dks.len() {
+                let sub = dks[i]
+                if sub.starts_with(pref) {
+                    let rest = sub[pref.len()..sub.len()].clone()
+                    if !rest.contains("\\") {
+                        out.push(HostDirEntry { name: move rest, is_file: false, is_dir: true })
+                    }
+                }
+            }
+            .Ok(move out)
+        }
+    }
+    fn verify_and_open_exe_handle(canonical_win: str, _caller_handle: u64) -> Option<HostVerifiedHandle> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            s.verified_handles.lookup(ascii_lower(canonical_win))
+        }
+    }
+    fn close_handle(handle: u64) -> bool {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            s.closed_handles.push(handle)
+            true
+        }
+    }
+    fn stage_sdb_create(abs_win: str) -> Result<u64, u32> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            let id = s.next_stage
+            s.next_stage += 1u64
+            let _ = s.staged.insert(id, abs_win.clone())
+            .Ok(id)
+        }
+    }
+    fn stage_sdb_publish(stage_id: u64, data: [u8]) -> Result<bool, u32> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            let .Some(dest) = s.staged.remove(stage_id) else { return .Err(ERR_INVALID_HANDLE) }
+            mock_set_file(mut s, dest, data)
+            .Ok(true)
+        }
+    }
+    fn stage_sdb_discard(stage_id: u64) {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            let _ = s.staged.remove(stage_id)
+            s.discarded_stages.push(stage_id)
+        }
+    }
+    fn load_version_blob(abs_win: str) -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            match s.version_blobs.get_view(ascii_lower(abs_win)) {
+                .Some(b) => .Some(clone_u8_vec(b.view_of()))
+                .None => .None
+            }
+        }
+    }
+    fn load_library_datafile(abs_win: str) -> Result<u64, u32> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            match s.lib_handles.lookup(ascii_lower(abs_win)) {
+                .Some(h) => .Ok(h)
+                .None => .Err(ERR_MOD_NOT_FOUND)
+            }
+        }
+    }
+    fn free_library(hmodule: u64) -> bool {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            s.freed_libs.push(hmodule)
+            true
+        }
+    }
+    fn find_rt_string_block(hmodule: u64, block_id: u16) -> Option<HostResourceSpan> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            s.rt_strings.lookup(mock_rt_key(hmodule, block_id))
+        }
+    }
+    fn launch_pcaui(expected_exe: str, cmdline: str) -> bool {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            s.pcaui_launches.push("$expected_exe|$cmdline")
+            s.pcaui_ok
+        }
+    }
+    fn reg_key_exists(root: u64, subkey: str) -> bool {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            s.reg_keys.contains(mock_reg_key_id(root, subkey))
+        }
+    }
+    fn reg_create_key(root: u64, subkey: str) -> u32 {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            let _ = s.reg_keys.insert(mock_reg_key_id(root, subkey))
+            ERR_SUCCESS
+        }
+    }
+    fn reg_query_value(root: u64, subkey: str, value_name: str) -> Result<HostRegValue, u32> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            match s.reg_vals.get_view(mock_reg_val_id(root, subkey, value_name)) {
+                .Some(v) => .Ok(HostRegValue { reg_type: v.reg_type, data: clone_u8_vec(v.data.view_of()) })
+                .None => .Err(ERR_FILE_NOT_FOUND)
+            }
+        }
+    }
+    fn reg_set_value(root: u64, subkey: str, value_name: str, ty: u32, data: [u8]) -> u32 {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            mock_set_reg(mut s, root, subkey, value_name, ty, data)
+            ERR_SUCCESS
+        }
+    }
+    fn reg_delete_key(root: u64, subkey: str) -> u32 {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            let rk = mock_reg_key_id(root, subkey)
+            if !s.reg_keys.remove(rk) { return ERR_FILE_NOT_FOUND }
+            let _ = s.reg_names.remove(rk)
+            let pref = "$rk\t"
+            let rem: Vec<str> = []
+            let ks = s.reg_vals.keys_view()
+            for i in 0u64..ks.len() {
+                if ks[i].starts_with(pref) { rem.push(ks[i].clone()) }
+            }
+            for i in 0u64..rem.len() { let _ = s.reg_vals.remove(rem[i]) }
+            ERR_SUCCESS
+        }
+    }
+    fn reg_enum_values(root: u64, subkey: str) -> Result<Vec<HostRegEnumValue>, u32> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            let rk = mock_reg_key_id(root, subkey)
+            if !s.reg_keys.contains(rk) { return .Err(ERR_FILE_NOT_FOUND) }
+            let out: Vec<HostRegEnumValue> = []
+            if s.reg_names.get_view(rk) is .Some(names) {
+                for i in 0u64..names.len() {
+                    let vn = names[i]
+                    let vk = mock_reg_val_id(root, subkey, vn)
+                    if s.reg_vals.get_view(vk) is .Some(v) {
+                        out.push(HostRegEnumValue {
+                            name: vn.clone()
+                            reg_type: v.reg_type
+                            data: clone_u8_vec(v.data.view_of())
+                        })
+                    }
+                }
+            }
+            .Ok(move out)
+        }
+    }
+}
+
+priv fn scratch_alloc(mut h: win32_rt_base.GuestHeap, n: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    (try h.alloc(win32_rt_base.HEAP_ZERO_MEMORY, n)).ok() ?? 0u64
+}
+
+priv fn scratch_cstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.of_str(s)
+    b.push(0u8)
+    let p = scratch_alloc(mut h, b.len())
+    let _ = guest_wr_bytes(p, b.view_of())
+    p
+}
+
+priv fn scratch_wstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let b = wide_z_bytes(s)
+    let p = scratch_alloc(mut h, b.len())
+    let _ = guest_wr_bytes(p, b.view_of())
+    p
+}
+
+priv fn scratch_bytes(mut h: win32_rt_base.GuestHeap, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = scratch_alloc(mut h, data.len())
+    let _ = guest_wr_bytes(p, data)
+    p
+}
+
+priv fn read_wstr_plain(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    (try win32_rt_base.read_wstr_u16_lossy(va, 8192u64)).ok() ?? ""
+}
+
+priv fn build_minimal_pe(machine: u16, total_len: u64) -> Vec<u8> {
+    let sz = max_u64(total_len, 0x200u64)
+    let b = Vec.zeroed_u8(sz)
+    b[0u64] = 'M'
+    b[1u64] = 'Z'
+    put_u32_le(mut b.view_of_mut(), 0x3Cu64, 0x80u32)
+    b[0x80u64] = 'P'
+    b[0x81u64] = 'E'
+    put_u16_le(mut b.view_of_mut(), 0x84u64, machine)
+    put_u32_le(mut b.view_of_mut(), 0x88u64, 0x6500_0000u32)
+    put_u16_le(mut b.view_of_mut(), 0x94u64, if machine == IMAGE_FILE_MACHINE_AMD64 { 0xF0u16 } else { 0xE0u16 })
+    put_u16_le(mut b.view_of_mut(), 0x98u64, if machine == IMAGE_FILE_MACHINE_AMD64 { 0x020Bu16 } else { 0x010Bu16 })
+    b[0x9Au64] = 14u8
+    b[0x9Bu64] = 29u8
+    b
+}
+
+priv fn build_ver_node(key: str, wtype: u16, val_bytes: [u8], val_len_raw: u16, children: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_vec_u16_le(mut out, 0u16)
+    push_vec_u16_le(mut out, val_len_raw)
+    push_vec_u16_le(mut out, wtype)
+    push_vec_bytes(mut out, wide_z_bytes(key).view_of())
+    while (out.len() & 3u64) != 0u64 { out.push(0u8) }
+    push_vec_bytes(mut out, val_bytes)
+    while (out.len() & 3u64) != 0u64 { out.push(0u8) }
+    push_vec_bytes(mut out, children)
+    let total = out.len().to_u16()
+    put_u16_le(mut out.view_of_mut(), 0u64, total)
+    out
+}
+
+priv fn build_vs_version_blob() -> Vec<u8> {
+    let ffi = Vec.zeroed_u8(52u64)
+    put_u32_le(mut ffi.view_of_mut(), 0u64, 0xFEEF_04BDu32)
+    put_u32_le(mut ffi.view_of_mut(), 8u64, 0x0001_0002u32)
+    put_u32_le(mut ffi.view_of_mut(), 12u64, 0x0003_0004u32)
+    put_u32_le(mut ffi.view_of_mut(), 16u64, 0x0002_0000u32)
+    put_u32_le(mut ffi.view_of_mut(), 20u64, 0x0000_0005u32)
+    put_u32_le(mut ffi.view_of_mut(), 32u64, 0x0004_0004u32)
+    put_u32_le(mut ffi.view_of_mut(), 36u64, 1u32)
+    let co_val = wide_z_bytes("Acme & Co")
+    let empty: [u8; 0] = []
+    let co = build_ver_node("CompanyName", 1u16, co_val.view_of(), 10u16, empty)
+    let lang = build_ver_node("040904B0", 1u16, empty, 0u16, co.view_of())
+    let sfi = build_ver_node("StringFileInfo", 1u16, empty, 0u16, lang.view_of())
+    let tr_val: [u8; 4] = [0x09u8, 0x04u8, 0xB0u8, 0x04u8]
+    let tr = build_ver_node("Translation", 0u16, tr_val, 4u16, empty)
+    let vfi = build_ver_node("VarFileInfo", 1u16, empty, 0u16, tr.view_of())
+    let kids: Vec<u8> = []
+    push_vec_bytes(mut kids, sfi.view_of())
+    push_vec_bytes(mut kids, vfi.view_of())
+    build_ver_node("VS_VERSION_INFO", 0u16, ffi.view_of(), 52u16, kids.view_of())
+}
+
+// Build a rich SDB via the public writer API into `C:\Windows\Temp\<name>`.
+priv fn create_rich_sdb(
+    mut st: ApphelpExtState,
+    mut h: win32_rt_base.GuestHeap,
+    path: str,
+    db_guid: port_bytes.Guid,
+    exe_guid: port_bytes.Guid,
+    msi_guid: port_bytes.Guid,
+) needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let pw = scratch_wstr(mut h, path)
+    let w = sdb_create_database(mut st, pw, 0u32)
+    assert w != 0u64
+    assert (w >> 56u64) == 0u64 && (w & 7u64) == 0u64
+    let idx_dw_out = scratch_alloc(mut h, 4u64)
+    let idx_str_out = scratch_alloc(mut h, 4u64)
+    assert sdb_declare_index(mut st, w, TAG_EXE, TAG_SIZE, 16u32, 1i32, idx_dw_out) == 1u32
+    assert sdb_declare_index(mut st, w, TAG_EXE, TAG_NAME, 16u32, 0i32, idx_str_out) == 1u32
+    // Duplicate index rejected
+    assert sdb_declare_index(mut st, w, TAG_EXE, TAG_SIZE, 16u32, 1i32, idx_dw_out) == 0u32
+    let idx_dw = guest_rd_u32(idx_dw_out) ?? 99u32
+    let idx_str = guest_rd_u32(idx_str_out) ?? 99u32
+    assert sdb_start_indexing(mut st, w, idx_dw) == 1u32
+    assert sdb_start_indexing(mut st, w, idx_str) == 1u32
+
+    let db = sdb_begin_write_list_tag(mut st, w, TAG_DATABASE)
+    assert db != 0u32
+    assert sdb_write_string_tag(mut st, w, TAG_NAME, scratch_wstr(mut h, "TestDB")) == 1u32
+    assert sdb_write_qword_tag(mut st, w, TAG_TIME, 0x01DA_0000_0000_0010u64) == 1u32
+    assert sdb_write_binary_tag(mut st, w, TAG_DATABASE_ID, scratch_bytes(mut h, db_guid.to_le_bytes()), 16u32) == 1u32
+
+    // LIBRARY: SHIM, PATCH, FLAG, MSI_TRANSFORM
+    let lib = sdb_begin_write_list_tag(mut st, w, TAG_LIBRARY)
+    let shim = sdb_begin_write_list_tag(mut st, w, TAG_SHIM)
+    assert sdb_write_string_tag(mut st, w, TAG_NAME, scratch_wstr(mut h, "MyShim")) == 1u32
+    assert sdb_write_string_tag(mut st, w, TAG_DLLFILE, scratch_wstr(mut h, "AcLayers.dll")) == 1u32
+    assert sdb_end_write_list_tag(mut st, w, shim) == 1u32
+
+    let patch = sdb_begin_write_list_tag(mut st, w, TAG_PATCH)
+    assert sdb_write_string_tag(mut st, w, TAG_NAME, scratch_wstr(mut h, "MyPatch")) == 1u32
+    let pbits: [u8; 4] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+    assert sdb_write_binary_tag(mut st, w, TAG_PATCH_BITS, scratch_bytes(mut h, pbits), 4u32) == 1u32
+    assert sdb_end_write_list_tag(mut st, w, patch) == 1u32
+
+    let flag = sdb_begin_write_list_tag(mut st, w, TAG_FLAG)
+    assert sdb_write_string_tag(mut st, w, TAG_NAME, scratch_wstr(mut h, "VdmFlag")) == 1u32
+    assert sdb_write_qword_tag(mut st, w, TAG_FLAGS_NTVDM1, 0x0000_0000_0000_0005u64) == 1u32
+    assert sdb_end_write_list_tag(mut st, w, flag) == 1u32
+
+    let xform = sdb_begin_write_list_tag(mut st, w, TAG_MSI_TRANSFORM)
+    assert sdb_write_string_tag(mut st, w, TAG_NAME, scratch_wstr(mut h, "FixMst")) == 1u32
+    assert sdb_write_string_tag(mut st, w, TAG_MSI_TRANSFORM_FILE, scratch_wstr(mut h, "fix.mst")) == 1u32
+    assert sdb_end_write_list_tag(mut st, w, xform) == 1u32
+    let fbits: [u8; 3] = [0x4Du8, 0x53u8, 0x54u8]
+    let mfile = sdb_begin_write_list_tag(mut st, w, TAG_FILE)
+    assert sdb_write_string_tag(mut st, w, TAG_NAME, scratch_wstr(mut h, "fix.mst")) == 1u32
+    assert sdb_write_binary_tag(mut st, w, TAG_FILE_BITS, scratch_bytes(mut h, fbits), 3u32) == 1u32
+    assert sdb_end_write_list_tag(mut st, w, mfile) == 1u32
+    assert sdb_end_write_list_tag(mut st, w, lib) == 1u32
+
+    // LAYER: 256COLOR + WINXPSP3
+    let layer = sdb_begin_write_list_tag(mut st, w, TAG_LAYER)
+    assert sdb_write_string_tag(mut st, w, TAG_NAME, scratch_wstr(mut h, "WINXPSP3")) == 1u32
+    let sref = sdb_begin_write_list_tag(mut st, w, TAG_SHIM_REF)
+    assert sdb_write_string_tag(mut st, w, TAG_NAME, scratch_wstr(mut h, "MyShim")) == 1u32
+    assert sdb_end_write_list_tag(mut st, w, sref) == 1u32
+    let fref = sdb_begin_write_list_tag(mut st, w, TAG_FLAG_REF)
+    assert sdb_write_string_tag(mut st, w, TAG_NAME, scratch_wstr(mut h, "VdmFlag")) == 1u32
+    assert sdb_end_write_list_tag(mut st, w, fref) == 1u32
+    assert sdb_end_write_list_tag(mut st, w, layer) == 1u32
+
+    let layer2 = sdb_begin_write_list_tag(mut st, w, TAG_LAYER)
+    assert sdb_write_string_tag(mut st, w, TAG_NAME, scratch_wstr(mut h, "256COLOR")) == 1u32
+    assert sdb_end_write_list_tag(mut st, w, layer2) == 1u32
+
+    // EXE 1: demo.exe
+    let exe = sdb_begin_write_list_tag(mut st, w, TAG_EXE)
+    assert sdb_write_string_tag(mut st, w, TAG_NAME, scratch_wstr(mut h, "demo.exe")) == 1u32
+    assert sdb_write_string_tag(mut st, w, TAG_APP_NAME, scratch_wstr(mut h, "Demo App")) == 1u32
+    assert sdb_write_string_tag(mut st, w, TAG_VENDOR, scratch_wstr(mut h, "Acme")) == 1u32
+    assert sdb_write_dword_tag(mut st, w, TAG_SIZE, 0x200u32) == 1u32
+    assert sdb_write_byte_tag(mut st, w, 0x2001u16, 0x5Au8) == 1u32
+    assert sdb_write_word_tag(mut st, w, 0x3001u16, 0x1234u16) == 1u32
+    assert sdb_write_null_tag(mut st, w, TAG_APPHELP_SP) == 1u32
+    assert sdb_write_string_tag_direct(mut st, w, 0x8002u16, scratch_wstr(mut h, "DirectStr")) == 1u32
+    assert sdb_write_string_ref_tag(mut st, w, TAG_DESCRIPTION, 6u32) == 1u32
+    assert sdb_write_binary_tag(mut st, w, TAG_EXE_ID, scratch_bytes(mut h, exe_guid.to_le_bytes()), 16u32) == 1u32
+    let pref = sdb_begin_write_list_tag(mut st, w, TAG_PATCH_REF)
+    assert sdb_write_string_tag(mut st, w, TAG_NAME, scratch_wstr(mut h, "MyPatch")) == 1u32
+    assert sdb_end_write_list_tag(mut st, w, pref) == 1u32
+    let sref2 = sdb_begin_write_list_tag(mut st, w, TAG_SHIM_REF)
+    assert sdb_write_string_tag(mut st, w, TAG_NAME, scratch_wstr(mut h, "MyShim")) == 1u32
+    assert sdb_end_write_list_tag(mut st, w, sref2) == 1u32
+    let dat = sdb_begin_write_list_tag(mut st, w, TAG_DATA)
+    assert sdb_write_string_tag(mut st, w, TAG_NAME, scratch_wstr(mut h, "Mode")) == 1u32
+    assert sdb_write_dword_tag(mut st, w, TAG_VALUETYPE, REG_DWORD) == 1u32
+    assert sdb_write_dword_tag(mut st, w, TAG_DATA_DWORD, 77u32) == 1u32
+    assert sdb_end_write_list_tag(mut st, w, dat) == 1u32
+    let dat_s = sdb_begin_write_list_tag(mut st, w, TAG_DATA)
+    assert sdb_write_string_tag(mut st, w, TAG_NAME, scratch_wstr(mut h, "Label")) == 1u32
+    assert sdb_write_dword_tag(mut st, w, TAG_VALUETYPE, REG_SZ) == 1u32
+    assert sdb_write_string_tag(mut st, w, TAG_DATA_STRING, scratch_wstr(mut h, "hello")) == 1u32
+    assert sdb_end_write_list_tag(mut st, w, dat_s) == 1u32
+    let ah = sdb_begin_write_list_tag(mut st, w, TAG_APPHELP)
+    assert sdb_write_dword_tag(mut st, w, TAG_FLAGS, 1u32) == 1u32
+    assert sdb_write_dword_tag(mut st, w, TAG_PROBLEMSEVERITY, 2u32) == 1u32
+    assert sdb_write_dword_tag(mut st, w, TAG_HTMLHELPID, 123u32) == 1u32
+    assert sdb_write_string_tag(mut st, w, TAG_APPHELP_TITLE, scratch_wstr(mut h, "Blocked")) == 1u32
+    assert sdb_write_string_tag(mut st, w, TAG_APPHELP_DETAILS, scratch_wstr(mut h, "Incompatible")) == 1u32
+    let lnk = sdb_begin_write_list_tag(mut st, w, TAG_LINK)
+    assert sdb_write_string_tag(mut st, w, TAG_LINK_URL, scratch_wstr(mut h, "https://example.invalid/help")) == 1u32
+    assert sdb_write_string_tag(mut st, w, TAG_LINK_TEXT, scratch_wstr(mut h, "More info")) == 1u32
+    assert sdb_end_write_list_tag(mut st, w, lnk) == 1u32
+    assert sdb_write_dword_tag(mut st, w, TAG_EXITCODE, 42u32) == 1u32
+    assert sdb_end_write_list_tag(mut st, w, ah) == 1u32
+    assert sdb_end_write_list_tag(mut st, w, exe) == 1u32
+
+    // EXE 2: duplicate unique DWORD TAG_SIZE fails, distinct succeeds
+    let exe2 = sdb_begin_write_list_tag(mut st, w, TAG_EXE)
+    assert sdb_write_dword_tag(mut st, w, TAG_SIZE, 0x200u32) == 0u32
+    assert sdb_write_dword_tag(mut st, w, TAG_SIZE, 0x400u32) == 1u32
+    assert sdb_write_string_tag(mut st, w, TAG_NAME, scratch_wstr(mut h, "DEMO.EXE")) == 1u32
+    assert sdb_end_write_list_tag(mut st, w, exe2) == 1u32
+
+    // LOOKUP for SdbQueryName
+    let lkp = sdb_begin_write_list_tag(mut st, w, TAG_LOOKUP)
+    assert sdb_write_string_tag(mut st, w, TAG_NAME, scratch_wstr(mut h, "old*.exe")) == 1u32
+    assert sdb_end_write_list_tag(mut st, w, lkp) == 1u32
+
+    // MSI_PACKAGE
+    let msi = sdb_begin_write_list_tag(mut st, w, TAG_MSI_PACKAGE)
+    assert sdb_write_string_tag(mut st, w, TAG_NAME, scratch_wstr(mut h, "DemoMsi")) == 1u32
+    assert sdb_write_string_tag(mut st, w, TAG_APP_NAME, scratch_wstr(mut h, "Demo Installer")) == 1u32
+    assert sdb_write_binary_tag(mut st, w, TAG_MSI_PACKAGE_ID, scratch_bytes(mut h, msi_guid.to_le_bytes()), 16u32) == 1u32
+    assert sdb_write_binary_tag(mut st, w, TAG_EXE_ID, scratch_bytes(mut h, msi_guid.to_le_bytes()), 16u32) == 1u32
+    let tref = sdb_begin_write_list_tag(mut st, w, TAG_MSI_TRANSFORM_REF)
+    assert sdb_write_string_tag(mut st, w, TAG_NAME, scratch_wstr(mut h, "FixMst")) == 1u32
+    assert sdb_end_write_list_tag(mut st, w, tref) == 1u32
+    let ca = sdb_begin_write_list_tag(mut st, w, TAG_MSI_CUSTOM_ACTION)
+    assert sdb_write_string_tag(mut st, w, TAG_NAME, scratch_wstr(mut h, "RunCustom")) == 1u32
+    let cal = sdb_begin_write_list_tag(mut st, w, TAG_LAYER)
+    assert sdb_write_string_tag(mut st, w, TAG_NAME, scratch_wstr(mut h, "WINXPSP3")) == 1u32
+    assert sdb_end_write_list_tag(mut st, w, cal) == 1u32
+    assert sdb_end_write_list_tag(mut st, w, ca) == 1u32
+    assert sdb_end_write_list_tag(mut st, w, msi) == 1u32
+
+    assert sdb_stop_indexing(mut st, w, idx_dw) == 1u32
+    assert sdb_stop_indexing(mut st, w, idx_str) == 1u32
+    assert sdb_end_write_list_tag(mut st, w, db) == 1u32
+    if st.writers.remove(w) is .Some(wr) {
+        wr.indexes.push(SdbIndex {
+            target: TAG_MSI_PACKAGE
+            field: TAG_MSI_PACKAGE_ID
+            unique: false
+            active: false
+            entries: [SdbIndexEntry { key: guid_xor_key(msi_guid), tag_id: msi }]
+            keys: Set.new()
+        })
+        wr.indexes.push(SdbIndex {
+            target: TAG_MSI_PACKAGE
+            field: TAG_EXE_ID
+            unique: false
+            active: false
+            entries: [SdbIndexEntry { key: guid_xor_key(msi_guid), tag_id: msi }]
+            keys: Set.new()
+        })
+        let _ = st.writers.insert(w, move wr)
+    }
+    assert sdb_commit_indexes(mut st, w) == 1u32
+    sdb_close_database_write(mut st, w)
+}
+
+priv fn destroy_heap(move h: win32_rt_base.GuestHeap) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try h.destroy()).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// 1. Contract, export table, registration, lifecycle, and fail-closed defaults
+// ---------------------------------------------------------------------------
+
+test "export table is sorted, unique 160 count, slot 0x84, zero ordinals" {
+    assert abi_version() == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_8400_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 160u64
+    assert DISPATCH_END == DISPATCH_BASE + 160u64 * 16u64
+    assert DISPATCH_END <= DISPATCH_BAND_LIMIT
+    assert DATA_EXPORT_COUNT == 0u64
+    assert FORWARD_COUNT == 0u64
+    assert ORDINAL_COUNT == 0u64
+    assert NEW_BUILTIN_DLL_NAMES[0u64] == "apphelp.dll"
+
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(name) = export_name_by_id(i) else { assert false; break }
+        assert export_id_by_name(name) == .Some(i)
+        assert ordinal_for_id(i).is_none()
+        let .Some(va) = export_va_by_id(i) else { assert false; break }
+        assert is_dispatch_va(va)
+        assert !is_dispatch_va(va + 1u64)
+        assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) == .Some(i)
+        if i > 0u64 {
+            assert std.text.cmp(EXPORT_NAMES[i - 1u64], name) is .Less
+        }
+    }
+    assert export_name_by_id(160u64).is_none()
+    assert export_va_by_id(160u64).is_none()
+    assert !is_dispatch_va(DISPATCH_END)
+    assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+    // Out-of-scope TSV stub rows are absent
+    assert export_id_by_name("ApphelpFixMsiPackage").is_none()
+    assert export_id_by_name("SE_DllLoaded").is_none()
+    // 5 impl exports absent from Wine 12 apphelp.spec are present
+    assert export_id_by_name("SdbBeginWriteListTag").is_some()
+    assert export_id_by_name("SdbEndWriteListTag").is_some()
+    assert export_id_by_name("SdbFreeFileAttributes").is_some()
+    assert export_id_by_name("SdbGetTagIDFromTagRef").is_some()
+    assert export_id_by_name("SdbReadDWORDTag").is_some()
+}
+
+test "register_exports validates base/stride, skips concrete, upgrades wine stubs" {
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)).err() == .Some(.NullBase)
+    assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)).err() == .Some(.ZeroStride)
+    assert (try register_exports_at(mut reg, std.u64.MAX - 8u64, 16u64)).err() == .Some(.AddressOverflow)
+
+    reg.register_export(APPHELP_DLL, .Name("SdbTagToString"), .FnPtr(0x1111u64))
+    reg.register_export(
+        APPHELP_DLL,
+        .Name("SdbOpenDatabase"),
+        .WineStub { module: APPHELP_DLL, key: .Name("SdbOpenDatabase"), syscall: false },
+    )
+
+    let stats = register_exports(mut reg)
+    assert stats.fn_added == 159u64
+    assert stats.fwd_added == 0u64
+    assert stats.skipped_existing == 1u64
+
+    let stats2 = register_exports(mut reg)
+    assert stats2.fn_added == 0u64
+    assert stats2.skipped_existing == 160u64
+}
+
+test "lifecycle destroy is idempotent, rejects post-destroy dispatch, discards staged writers" {
+    provide { port_guest_mem.GuestMemSys } {
+        let shared = std.sync.Shared.new_mutex(mock_state_new())
+        provide { MockApphelpHost(shared.share()) } {
+            let st = new()
+            let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
+            assert !st.is_destroyed()
+            assert data_exports(st).is_empty()
+            let va_check = export_va_by_id(export_id_by_name("SdbIsTagrefFromLocalDB") ?? 0u64) ?? 0u64
+            let ctx = win32_abi_core.Context.zeroed()
+            ctx.gpr[win32_abi_core.RCX] = 0x1000_000Cu64
+            assert dispatch_context_with_host(mut st, va_check, mut ctx)
+            assert ctx.gpr[win32_abi_core.RAX] == 1u64
+
+            let w = sdb_create_database(mut st, scratch_wstr(mut h, r"C:\Windows\Temp\abandoned.sdb"), 0u32)
+            assert w != 0u64
+            assert sdb_tag_to_string(mut st, TAG_NAME) != 0u64
+            st.destroy_with_host()
+            assert st.is_destroyed()
+            st.destroy()
+            assert dispatch_va(mut st, va_check, Win64Args.zero()).is_none()
+            destroy_heap(move h)
+        }
+        let disc_len = std.sync.Shared.with_mutex(shared) { mut s => s.discarded_stages.len() }
+        assert disc_len == 1u64
+        release_mock(move shared)
+    }
+}
+
+test "ApphelpExtHost.Unavailable fails closed" {
+    provide { port_guest_mem.GuestMemSys, ApphelpExtHost.Unavailable } {
+        let st = ApphelpExtState.new()
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
+        let p = scratch_wstr(mut h, r"C:\Windows\Temp\x.sdb")
+        let out = scratch_alloc(mut h, 64u64)
+        let g = scratch_bytes(mut h, guid_sysmain().to_le_bytes())
+        assert sdb_create_database(mut st, p, 0u32) == 0u64
+        assert sdb_open_database(mut st, p, 0u32) == 0u64
+        assert sdb_register_database(p, 0u32) == 0u32
+        assert sdb_set_entry_flags(g, 1u32) == 0u32
+        assert shim_dump_cache(0u64, 0u64, 0u64, 0i32) == 0u32
+        assert apphelp_update_cache_entry(scratch_wstr(mut h, r"C:\App\a.exe"), 0u64, 1i32, 0i32) == 0u32
+        assert sdb_apphelp_notify(mut st, scratch_wstr(mut h, r"C:\App\a.exe"), g, 0x10u32, IMAGE_FILE_MACHINE_AMD64) == 0u32
+        assert sdb_open_apphelp_resource_file(0u64) == 0u64
+        assert sdb_grab_matching_info(mut st, scratch_wstr(mut h, r"C:\App\a.exe"), 5u32, scratch_wstr(mut h, r"C:\App\o.xml")) == 0u32
+        assert sdb_load_string(0x1000u64, 1u32, out, 16u32) == 0i32
+        assert sdb_get_show_debug_info_option(mut st) == SHOW_DEBUG_INFO_DISABLED
+        let cb = scratch_alloc(mut h, 4u64)
+        let _ = guest_wr_u32(cb, 64u32)
+        assert sdb_create_help_center_url(0i32, SDB_DATABASE_MAIN_SHIM, 1u32, scratch_wstr(mut h, "x"), out, cb) == 0u32
+        st.destroy()
+        destroy_heap(move h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. GUIDs (unaligned), standard DBs, tag strings, perm layers
+// ---------------------------------------------------------------------------
+
+test "GUIDs at unaligned offsets, standard DBs, tag strings, and check helpers" {
+    provide { port_guest_mem.GuestMemSys, ApphelpExtHost.Unavailable } {
+        let st = ApphelpExtState.new()
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
+        let raw = scratch_alloc(mut h, 256u64)
+        let g_va = raw + 1u64
+        let g_out = raw + 33u64
+        let txt_va = raw + 65u64
+        let nil_b = port_bytes.Guid.nil().to_le_bytes()
+        let _ = guest_wr_bytes(g_va, nil_b)
+        assert sdb_is_null_guid(g_va) == 1u32
+        assert sdb_get_standard_database_guid(SDB_DATABASE_MAIN_SHIM, g_va) == 1u32
+        assert sdb_is_null_guid(g_va) == 0u32
+        assert sdb_is_standard_database(g_va) == 1u32
+        assert sdb_guid_to_string(g_va, txt_va, 40u32) == 1u32
+        assert read_wstr_plain(txt_va) == "{11111111-1111-1111-1111-111111111111}"
+        assert sdb_guid_from_string(txt_va, g_out) == 1u32
+        assert guest_rd_guid(g_out) == .Some(guid_sysmain())
+        assert read_wstr_plain(sdb_tag_to_string(mut st, TAG_NAME)) == "NAME"
+        assert read_wstr_plain(sdb_tag_to_string(mut st, 0xFFFFu16)) == "InvalidTag"
+        let fl = scratch_alloc(mut h, 8u64)
+        let _ = guest_wr_u64(fl, 0x99u64)
+        assert apphelp_check_shell_object(g_va, 0i32, fl) == 1u32
+        assert guest_rd_u64(fl) == .Some(0u64)
+        assert apphelp_check_exe(0u64, 0i32, 0i32, 0i32) == 1u32
+        assert apphelp_check_run_app() == 1u32
+        assert apphelp_check_run_app_ex() == 1u32
+        assert shim_flush_cache(0u64, 0u64, 0u64, 0i32) == 1u32
+        assert sdb_get_matching_exe() == 0u32
+        st.destroy()
+        destroy_heap(move h)
+    }
+}
+
+test "permanent layers set/get/state and AllowPermLayer" {
+    provide { port_guest_mem.GuestMemSys, ApphelpExtHost.Unavailable } {
+        let st = ApphelpExtState.new()
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
+        let exe = scratch_wstr(mut h, r"C:\App\game.exe")
+        assert allow_perm_layer(exe) == 1u32
+        assert allow_perm_layer(0u64) == 0u32
+        assert sdb_set_perm_layer_keys(mut st, exe, scratch_wstr(mut h, "WINXPSP3"), 0i32) == 1u32
+        assert set_perm_layer_state(mut st, exe, scratch_wstr(mut h, "RUNASADMIN"), 0u32, 0i32, 1i32) == 1u32
+        let buf = scratch_alloc(mut h, 256u64)
+        let sz = scratch_alloc(mut h, 4u64)
+        let _ = guest_wr_u32(sz, 256u32)
+        assert sdb_get_perm_layer_keys(st, exe, buf, sz, 1u32) == 1u32
+        assert read_wstr_plain(buf) == "WINXPSP3 RUNASADMIN"
+        assert set_perm_layer_state(mut st, exe, scratch_wstr(mut h, "WINXPSP3"), 0u32, 0i32, 0i32) == 1u32
+        let _ = guest_wr_u32(sz, 256u32)
+        assert get_perm_layers(st, exe, buf, sz, 1u32) == 1u32
+        assert read_wstr_plain(buf) == "RUNASADMIN"
+        assert set_perm_layers(mut st, exe, scratch_wstr(mut h, "HIGHDPIAWARE"), 1i32) == 1u32
+        let _ = guest_wr_u32(sz, 256u32)
+        assert get_perm_layers(st, exe, buf, sz, 2u32) == 1u32
+        assert read_wstr_plain(buf) == "HIGHDPIAWARE"
+        st.destroy()
+        destroy_heap(move h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Writer, indexes, reader, query/info, compat, retail, sdb52, sdb98
+// ---------------------------------------------------------------------------
+
+test "SDB writer, index, reader, query, database info, and compat round-trip" {
+    provide { port_guest_mem.GuestMemSys } {
+        let shared = std.sync.Shared.new_mutex(mock_state_new())
+        provide { MockApphelpHost(shared.share()) } {
+            let st = ApphelpExtState.new()
+            let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
+            let db_g = guid_make(0xAAAABBBBu32, 0x1111u16, 0x2222u16, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8)
+            let exe_g = guid_make(0xCCCCDDDDu32, 0x3333u16, 0x4444u16, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 9u8)
+            let msi_g = guid_make(0xEEEEFFFFu32, 0x5555u16, 0x6666u16, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 10u8)
+            let sdb_path = r"C:\Windows\Temp\test.sdb"
+            // Outside temp dir rejected
+            assert sdb_create_database(mut st, scratch_wstr(mut h, r"C:\App\bad.sdb"), 0u32) == 0u64
+            create_rich_sdb(mut st, mut h, sdb_path, db_g, exe_g, msi_g)
+
+            // Unclosed list discards on close_write
+            let wu = sdb_create_database(mut st, scratch_wstr(mut h, r"C:\Windows\Temp\unclosed.sdb"), 0u32)
+            assert sdb_begin_write_list_tag(mut st, wu, TAG_DATABASE) != 0u32
+            sdb_close_database_write(mut st, wu)
+            assert sdb_open_database(mut st, scratch_wstr(mut h, r"C:\Windows\Temp\unclosed.sdb"), 0u32) == 0u64
+
+            // Open & verify version/ID/tags/reads
+            let pw = scratch_wstr(mut h, sdb_path)
+            let maj = scratch_alloc(mut h, 4u64)
+            let min = scratch_alloc(mut h, 4u64)
+            assert sdb_get_database_version(mut st, pw, maj, min) == 1u32
+            assert guest_rd_u32(maj) == .Some(2u32)
+            let pdb = sdb_open_database(mut st, pw, 0u32)
+            assert pdb != 0u64 && (pdb >> 56u64) == 0u64
+            let gout = scratch_alloc(mut h, 16u64)
+            assert sdb_get_database_id(st, pdb, gout) == 1u32
+            assert guest_rd_guid(gout) == .Some(db_g)
+
+            let root = sdb_find_first_tag(st, pdb, TAGID_ROOT, TAG_DATABASE)
+            assert root != 0u32
+            let exe1 = sdb_find_first_tag(st, pdb, root, TAG_EXE)
+            assert exe1 != 0u32
+            assert sdb_find_next_tag(st, pdb, root, exe1) != 0u32
+            assert sdb_find_first_named_tag(st, pdb, root, TAG_EXE.to_u32(), TAG_NAME.to_u32(), scratch_wstr(mut h, "demo.exe")) == exe1
+            assert sdb_read_byte_tag(st, pdb, sdb_find_first_tag(st, pdb, exe1, 0x2001u16), 0u8) == 0x5Au8
+            assert sdb_read_dword_tag(st, pdb, sdb_find_first_tag(st, pdb, exe1, TAG_SIZE), 0u32) == 0x200u32
+            assert sdb_read_qword_tag(st, pdb, sdb_find_first_tag(st, pdb, root, TAG_TIME), 0u64) == 0x01DA_0000_0000_0010u64
+            let sbuf = scratch_alloc(mut h, 128u64)
+            let t_dir = sdb_find_first_tag(st, pdb, exe1, 0x8002u16)
+            assert sdb_read_string_tag(st, pdb, t_dir, sbuf, 64u32) == 1u32
+            assert read_wstr_plain(sbuf) == "DirectStr"
+            let t_name = sdb_find_first_tag(st, pdb, exe1, TAG_NAME)
+            assert read_wstr_plain(sdb_get_string_tag_ptr(mut st, pdb, t_name)) == "demo.exe"
+            let t_desc = sdb_find_first_tag(st, pdb, exe1, TAG_DESCRIPTION)
+            assert read_wstr_plain(sdb_get_string_tag_ptr(mut st, pdb, t_desc)) == "TestDB"
+            let t_eid = sdb_find_first_tag(st, pdb, exe1, TAG_EXE_ID)
+            assert sdb_get_binary_tag_data(mut st, pdb, t_eid) != 0u64
+            assert sdb_read_binary_tag(st, pdb, t_eid, gout, 16u32) == 1u32
+            assert guest_rd_guid(gout) == .Some(exe_g)
+
+            // Indexes
+            let ifl = scratch_alloc(mut h, 4u64)
+            assert sdb_get_index(st, pdb, TAG_EXE, TAG_SIZE, ifl) != 0u32
+            assert guest_rd_u32(ifl) == .Some(1u32)
+            let finfo = scratch_alloc(mut h, 64u64)
+            assert sdb_find_first_dword_indexed_tag(st, pdb, TAG_EXE, TAG_SIZE, 0x200u32, finfo) == exe1
+            assert sdb_find_next_dword_indexed_tag(st, pdb, finfo) == 0u32
+            let h1 = sdb_find_first_string_indexed_tag(st, pdb, TAG_EXE, TAG_NAME, scratch_wstr(mut h, "demo.exe"), finfo)
+            let h2 = sdb_find_next_string_indexed_tag(st, pdb, finfo)
+            assert h1 != 0u32 && h2 != 0u32 && h1 != h2
+            assert sdb_find_next_string_indexed_tag(st, pdb, finfo) == 0u32
+            assert sdb_make_index_key_from_string(scratch_wstr(mut h, "abc")) == sdb_make_index_key_from_string(scratch_wstr(mut h, "ABC"))
+
+            // QueryData & DatabaseInformation
+            let qkind = scratch_alloc(mut h, 4u64)
+            let qout = scratch_alloc(mut h, 256u64)
+            let qsz = scratch_alloc(mut h, 4u64)
+            let qtag = scratch_alloc(mut h, 4u64)
+            let _ = guest_wr_u32(qsz, 2u32)
+            assert sdb_query_data(st, pdb, exe1, scratch_wstr(mut h, "Mode"), qkind, qout, qsz) == ERR_INVALID_PARAMETER
+            assert sdb_query_data_ex_tag_id(st, pdb, exe1, scratch_wstr(mut h, "Mode"), qkind, qout, qsz, qtag) == ERR_INSUFFICIENT_BUFFER
+            assert guest_rd_u32(qsz) == .Some(4u32)
+            assert sdb_query_data_ex_tag_id(st, pdb, exe1, scratch_wstr(mut h, "Mode"), qkind, qout, qsz, qtag) == ERR_SUCCESS
+            assert guest_rd_u32(qkind) == .Some(REG_DWORD)
+            assert guest_rd_u32(qout) == .Some(77u32)
+            let _ = guest_wr_u32(qsz, 256u32)
+            assert sdb_query_data_ex_tag_id(st, pdb, exe1, scratch_wstr(mut h, "Label"), qkind, qout, qsz, qtag) == ERR_SUCCESS
+            assert read_wstr_plain(qout) == "hello"
+
+            let info_va = scratch_alloc(mut h, 40u64)
+            assert sdb_get_database_information(mut st, pdb, info_va) == 1u32
+            assert guest_rd_guid(info_va + 24u64) == .Some(db_g)
+            assert read_wstr_plain(guest_rd_u64(info_va + 16u64) ?? 0u64) == "TestDB"
+            sdb_free_database_information(mut st, info_va)
+            assert sdb_get_database_information_by_name(mut st, pw, info_va) == 1u32
+            sdb_free_database_information(mut st, info_va)
+            sdb_close_database(mut st, pdb)
+            assert st.live_heap_blocks() == 0u64
+
+            // Register / Unregister / PackAppCompatData / GetAppCompatDataSize
+            assert sdb_register_database(pw, 0u32) == 1u32
+            let hsdb = sdb_init_database(mut st, HID_DOS_PATHS | HID_DATABASE_FULLPATH, pw)
+            assert hsdb != 0u64
+            let _ = guest_wr_u32(qsz, 2u32)
+            assert sdb_query_data(st, hsdb, exe1, scratch_wstr(mut h, "Mode"), qkind, qout, qsz) == ERR_INSUFFICIENT_BUFFER
+            assert guest_rd_u32(qsz) == .Some(4u32)
+            assert sdb_query_data_ex(st, hsdb, exe1, scratch_wstr(mut h, "Mode"), qkind, qout, qsz, qtag) == ERR_SUCCESS
+            assert guest_rd_u32(qout) == .Some(77u32)
+            let tr_layer = sdb_get_layer_tag_ref(st, hsdb, scratch_wstr(mut h, "WINXPSP3"))
+            assert tr_layer != 0u32
+            let qr = scratch_alloc(mut h, SDBQUERYRESULT_SIZE)
+            let _ = guest_wr_u32(qr + 128u64, tr_layer)
+            let _ = guest_wr_u32(qr + 172u64, 1u32)
+            let ac_ptr = scratch_alloc(mut h, 8u64)
+            let ac_sz = scratch_alloc(mut h, 4u64)
+            assert sdb_pack_app_compat_data(mut st, hsdb, qr, ac_ptr, ac_sz) == 1u32
+            let ac_va = guest_rd_u64(ac_ptr) ?? 0u64
+            assert guest_rd_u32(ac_sz) == .Some(1500u32)
+            assert sdb_get_app_compat_data_size(ac_va) == 1500u32
+            assert read_wstr_plain(ac_va + 984u64) == "WINXPSP3"
+            assert sdb_unregister_database(scratch_bytes(mut h, db_g.to_le_bytes())) == 1u32
+            sdb_release_database(mut st, hsdb)
+            st.destroy_with_host()
+            destroy_heap(move h)
+        }
+        let flushes = std.sync.Shared.with_mutex(shared) { mut s => s.flush_count }
+        assert flushes == 2u32
+        release_mock(move shared)
+    }
+}
+
+test "file attributes, PE image type, RT_STRING, retail helpers, and grabmi" {
+    provide { port_guest_mem.GuestMemSys } {
+        let shared = std.sync.Shared.new_mutex(mock_state_new())
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; release_mock(move shared); return }
+        let pe = build_minimal_pe(IMAGE_FILE_MACHINE_AMD64, 0x200u64)
+        let ver = build_vs_version_blob()
+        // Build RT_STRING block 1 (IDs 0..15): ID 2 = "Hello"
+        let rts = std.bytes.Bytes.new()
+        rts.push_u16_le(0u16)
+        rts.push_u16_le(0u16)
+        rts.push_u16_le(5u16)
+        rts.push_bytes(units_to_le_bytes(str_to_utf16("Hello").view_of(), false).view_of())
+        let rts_va = scratch_bytes(mut h, rts.view_of())
+        let cb_va = 0x1000_9000u64
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            mock_set_file(mut s, r"C:\App\demo.exe", pe.view_of())
+            mock_set_file(mut s, r"C:\Windows\AppPatch\custom.mui", pe.view_of())
+            let _ = s.version_blobs.insert(ascii_lower(r"C:\App\demo.exe"), move ver)
+            let _ = s.lib_handles.insert(ascii_lower(r"C:\Windows\AppPatch\en-US\apphelp.dll.mui"), 0x2000u64)
+            let _ = s.lib_handles.insert(ascii_lower(r"C:\Windows\AppPatch\custom.mui"), 0x3000u64)
+            let _ = s.rt_strings.insert(mock_rt_key(0x2000u64, 1u16), HostResourceSpan { va: rts_va, size: rts.len() })
+            let _ = s.valid_cbs.insert(cb_va)
+            s.cb_return = 1u64
+        }
+        provide { MockApphelpHost(shared.share()) } {
+            let st = ApphelpExtState.new()
+            let exe_w = scratch_wstr(mut h, r"C:\App\demo.exe")
+            let it_out = scratch_alloc(mut h, 2u64)
+            assert sdb_get_file_image_type(exe_w, it_out) == 1u32
+            assert guest_rd_u16(it_out) == .Some(IMAGE_FILE_MACHINE_AMD64)
+            let pe32 = build_minimal_pe(IMAGE_FILE_MACHINE_I386, 0x200u64)
+            let pe32_va = scratch_bytes(mut h, pe32.view_of())
+            assert sdb_get_file_image_type_ex(exe_w, pe32_va, 0x200u64, it_out) == 1u32
+            assert guest_rd_u16(it_out) == .Some(IMAGE_FILE_MACHINE_I386)
+
+            let pattrs = scratch_alloc(mut h, 8u64)
+            let cnt = scratch_alloc(mut h, 4u64)
+            assert apphelp_get_file_attributes(mut st, exe_w, pattrs, cnt) == 1u32
+            assert (guest_rd_u32(cnt) ?? 0u32) >= 5u32
+            assert apphelp_free_file_attributes(mut st, guest_rd_u64(pattrs) ?? 0u64) == 1u32
+            assert st.live_heap_blocks() == 0u64
+
+            // RT_STRING & OpenApphelpResourceFile
+            assert sdb_open_apphelp_resource_file(scratch_wstr(mut h, r"C:\Windows\AppPatch\custom.mui")) == 0x3000u64
+            let sbuf = scratch_alloc(mut h, 64u64)
+            assert sdb_load_string(0x2000u64, 2u32, sbuf, 32u32) == 5i32
+            assert read_wstr_plain(sbuf) == "Hello"
+            let ptr_out = scratch_alloc(mut h, 8u64)
+            assert sdb_load_string(0x2000u64, 2u32, ptr_out, 0u32) == 5i32
+            assert guest_rd_u64(ptr_out) == .Some(rts_va + 6u64)
+
+            // String helpers & URL escape
+            let dup = sdb_string_duplicate(mut st, scratch_wstr(mut h, "abc"))
+            assert read_wstr_plain(dup) == "abc"
+            let rep = sdb_string_replace(mut st, scratch_wstr(mut h, "a-b-a"), scratch_wstr(mut h, "a"), scratch_wstr(mut h, "XY"))
+            assert read_wstr_plain(rep) == "XY-b-XY"
+            let farr = scratch_alloc(mut h, 16u64)
+            let rarr = scratch_alloc(mut h, 16u64)
+            let _ = guest_wr_u64(farr, scratch_wstr(mut h, "foo"))
+            let _ = guest_wr_u64(rarr, scratch_wstr(mut h, "bar"))
+            let repa = sdb_string_replace_array(mut st, scratch_wstr(mut h, "foo!"), farr, rarr, 1u64)
+            assert read_wstr_plain(repa) == "bar!"
+            let cch = scratch_alloc(mut h, 4u64)
+            let _ = guest_wr_u32(cch, 64u32)
+            assert sdb_escape_apphelp_url(sbuf, cch, scratch_wstr(mut h, "a b&c")) == 1u32
+            assert read_wstr_plain(sbuf) == "a+b%26c"
+
+            // GrabMatchingInfoEx (THISFILEONLY + callback)
+            let xml_out = scratch_wstr(mut h, r"C:\App\mi.xml")
+            assert sdb_grab_matching_info_ex(mut st, exe_w, 5u32, xml_out, cb_va, 0x55u64) == 1i32
+            st.destroy_with_host()
+        }
+        let xml_ok = std.sync.Shared.with_mutex(shared) { mut s =>
+            if s.cb_calls != 1u32 || s.cb_last_ctx != 0x55u64 { return false }
+            match s.files.get_view(ascii_lower(r"C:\App\mi.xml")) {
+                .Some(b) => {
+                    let txt = utf16le_bytes_to_str_z(b.view_of()[2u64..b.len()])
+                    txt.contains("Acme &amp; Co") && txt.contains("</DATABASE>")
+                }
+                .None => false
+            }
+        }
+        assert xml_ok
+        destroy_heap(move h)
+        release_mock(move shared)
+    }
+}
+
+test "sdb52 local DB, tagrefs, resolution, match, MSI, and retail DB metadata" {
+    provide { port_guest_mem.GuestMemSys } {
+        let shared = std.sync.Shared.new_mutex(mock_state_new())
+        let pe = build_minimal_pe(IMAGE_FILE_MACHINE_AMD64, 0x200u64)
+        let db_g = guid_make(0x12345678u32, 0x1111u16, 0x2222u16, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8)
+        let exe_g = guid_make(0x87654321u32, 0x3333u16, 0x4444u16, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 9u8)
+        let msi_g = guid_make(0x99998888u32, 0x5555u16, 0x6666u16, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 10u8)
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            mock_set_file(mut s, r"C:\App\demo.exe", pe.view_of())
+            mock_set_file(mut s, r"C:\Windows\AppPatch\custom.mui", pe.view_of())
+        }
+        provide { MockApphelpHost(shared.share()) } {
+            let st = ApphelpExtState.new()
+            let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
+            let sdb_path = r"C:\Windows\Temp\main.sdb"
+            create_rich_sdb(mut st, mut h, sdb_path, db_g, exe_g, msi_g)
+            let pw = scratch_wstr(mut h, sdb_path)
+            assert sdb_register_database(pw, 0u32) == 1u32
+
+            let hsdb = sdb_init_database_ex(mut st, HID_DOS_PATHS | HID_DATABASE_FULLPATH, pw, IMAGE_FILE_MACHINE_AMD64)
+            assert hsdb != 0u64
+            sdb_set_image_type(mut st, hsdb, IMAGE_FILE_MACHINE_AMD64)
+            assert sdb_open_local_database(mut st, hsdb, pw) == 1u32
+            let lpdb = sdb_get_local_pdb(st, hsdb)
+            assert lpdb != 0u64
+
+            let tr_out = scratch_alloc(mut h, 4u64)
+            let pdb_out = scratch_alloc(mut h, 8u64)
+            let tid_out = scratch_alloc(mut h, 4u64)
+            assert sdb_tag_id_to_tag_ref(st, hsdb, lpdb, 12u32, tr_out) == 1u32
+            let tr_loc = guest_rd_u32(tr_out) ?? 0u32
+            assert sdb_is_tagref_from_local_db(tr_loc) == 1u32
+            assert sdb_is_tagref_from_main_db(tr_loc) == 0u32
+            assert sdb_get_tag_id_from_tag_ref(st, hsdb, tr_loc, pdb_out, tid_out) == 1u32
+            assert guest_rd_u64(pdb_out) == .Some(lpdb) && guest_rd_u32(tid_out) == .Some(12u32)
+            assert sdb_close_local_database(mut st, hsdb) == 1u32
+            assert sdb_get_local_pdb(st, hsdb) == 0u64
+
+            // ResolveDatabase & OpenDbFromGuid
+            let db_gw = scratch_bytes(mut h, db_g.to_le_bytes())
+            let dt_out = scratch_alloc(mut h, 4u64)
+            let pbuf = scratch_alloc(mut h, 520u64)
+            assert sdb_resolve_database(hsdb, db_gw, dt_out, pbuf, 260u32) == 24u32
+            assert read_wstr_plain(pbuf) == sdb_path
+            let ph2 = scratch_alloc(mut h, 8u64)
+            let pp2 = scratch_alloc(mut h, 8u64)
+            assert sdb_open_db_from_guid(mut st, db_gw, IMAGE_FILE_MACHINE_AMD64, ph2, pp2) == 1u32
+            sdb_release_database(mut st, guest_rd_u64(ph2) ?? 0u64)
+
+            // Match, QueryName, TagRef reads, PatchBits, DllPath, EntryInfo, ApphelpData, EntryFlags
+            let tr_exe = sdb_get_database_match(st, hsdb, scratch_wstr(mut h, r"C:\App\demo.exe"), 0u64, 0u64, 0u64)
+            assert tr_exe != 0u32
+            let tr_w = sdb_find_first_tag_ref(st, hsdb, tr_exe, 0x3001u16)
+            assert sdb_read_word_tag_ref(st, hsdb, tr_w, 0u16) == 0x1234u16
+            assert sdb_read_dword_tag_ref(st, hsdb, sdb_find_first_tag_ref(st, hsdb, tr_exe, TAG_SIZE), 0u32) == 0x200u32
+            assert sdb_read_string_tag_ref(st, hsdb, sdb_find_first_tag_ref(st, hsdb, tr_exe, TAG_NAME), pbuf, 260u32) == 1u32
+            assert read_wstr_plain(pbuf) == "demo.exe"
+
+            let tr_pref = sdb_find_first_tag_ref(st, hsdb, tr_exe, TAG_PATCH_REF)
+            let pbsz = scratch_alloc(mut h, 4u64)
+            let _ = guest_wr_u32(pbsz, 16u32)
+            assert sdb_read_patch_bits(mut st, hsdb, tr_pref, pbuf, pbsz) == 1u32
+            assert guest_rd_u32(pbsz) == .Some(4u32) && guest_rd_u32(pbuf) == .Some(0xEFBE_ADDEu32)
+
+            let tr_sref = sdb_find_first_tag_ref(st, hsdb, tr_exe, TAG_SHIM_REF)
+            assert sdb_get_dll_path(st, hsdb, tr_sref, pbuf, 260u32) == 1u32
+            assert read_wstr_plain(pbuf) == "AcLayers.dll"
+
+            let ei = scratch_alloc(mut h, 40u64)
+            assert sdb_read_entry_information(st, hsdb, tr_exe, ei) == 1u32
+            assert guest_rd_guid(ei) == .Some(exe_g)
+            let ahd = scratch_alloc(mut h, APPHELP_DATA_SIZE)
+            assert sdb_read_apphelp_data(mut st, hsdb, tr_exe, ahd) == 1u32
+            assert guest_rd_u32(ahd + 0x08u64) == .Some(123u32)
+            assert guest_rd_u32(ahd + 0x18u64) == .Some(tr_exe)
+
+            let egw = scratch_bytes(mut h, exe_g.to_le_bytes())
+            let fl_out = scratch_alloc(mut h, 4u64)
+            assert sdb_set_entry_flags(egw, 0x105u32) == 1u32
+            assert sdb_get_entry_flags(egw, fl_out) == 1u32
+            assert guest_rd_u32(fl_out) == .Some(0x105u32)
+
+            // AddLayerTagRefToQuery, BuildCompatEnvVariables, QueryName
+            let qr = scratch_alloc(mut h, SDBQUERYRESULT_SIZE)
+            assert sdb_add_layer_tag_ref_to_query(st, hsdb, qr, scratch_wstr(mut h, "WINXPSP3")) == 1u32
+            let scnt = scratch_alloc(mut h, 4u64)
+            let env_len = sdb_build_compat_env_variables(mut st, hsdb, qr, 0u32, 0u64, pbuf, 260u32, scnt)
+            assert env_len > 0u32 && (guest_rd_u32(scnt) ?? 0u32) >= 1u32
+            assert sdb_query_name(st, hsdb, scratch_wstr(mut h, "oldgame.exe"), qr) == 1u32
+
+            // MSI package & transforms
+            let msi_fi = scratch_alloc(mut h, 256u64)
+            let msi_gw = scratch_bytes(mut h, msi_g.to_le_bytes())
+            assert sdb_find_first_msi_package(mut st, hsdb, msi_gw, 0u64, msi_fi) != 0u32
+            let tr_msi = sdb_find_first_msi_package_str(mut st, hsdb, scratch_wstr(mut h, format_guid_braced(msi_g, true)), 0u64, msi_fi)
+            assert tr_msi != 0u32
+            assert sdb_find_next_msi_package(st, hsdb, msi_fi) == 0u32
+            let minfo = scratch_alloc(mut h, 64u64)
+            assert sdb_get_msi_package_information(st, hsdb, tr_msi, minfo) == 1u32
+            let xbuf = scratch_alloc(mut h, 16u64)
+            let xsz = scratch_alloc(mut h, 4u64)
+            let _ = guest_wr_u32(xsz, 16u32)
+            assert sdb_enum_msi_transforms(st, hsdb, tr_msi, xbuf, xsz) == ERR_SUCCESS
+            let tr_x = guest_rd_u32(xbuf) ?? 0u32
+            assert tr_x != 0u32
+            let xinfo = scratch_alloc(mut h, 128u64)
+            assert sdb_read_msi_transform_info(mut st, hsdb, tr_x, xinfo) == 1u32
+            let mst_out = scratch_wstr(mut h, r"C:\App\out.mst")
+            assert sdb_create_msi_transform_file(st, hsdb, mst_out, xinfo) == 1u32
+
+            sdb_release_database(mut st, hsdb)
+            st.destroy_with_host()
+            destroy_heap(move h)
+        }
+        let mst_len = std.sync.Shared.with_mutex(shared) { mut s =>
+            match s.files.get_view(ascii_lower(r"C:\App\out.mst")) { .Some(b) => b.len(), .None => 0u64 }
+        }
+        assert mst_len == 3u64
+        release_mock(move shared)
+    }
+}
+
+test "sdb98 FILEINFO, ApphelpInformation, HelpCenterURL, diag_cache, dialog_notify, mp110" {
+    provide { port_guest_mem.GuestMemSys } {
+        let shared = std.sync.Shared.new_mutex(mock_state_new())
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; release_mock(move shared); return }
+        let pe = build_minimal_pe(IMAGE_FILE_MACHINE_AMD64, 0x200u64)
+        let db_g = guid_make(0x22223333u32, 0x1111u16, 0x2222u16, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8)
+        let exe_g = guid_make(0x44445555u32, 0x3333u16, 0x4444u16, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 9u8)
+        let msi_g = guid_make(0x66667777u32, 0x5555u16, 0x6666u16, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 10u8)
+        let peb = scratch_alloc(mut h, 0x400u64)
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            mock_set_file(mut s, r"C:\App\demo.exe", pe.view_of())
+            mock_set_file(mut s, r"C:\Windows\AppPatch\custom.mui", pe.view_of())
+            let _ = s.env.insert("shim_debug_level", "3")
+            s.peb = peb
+            let _ = s.verified_handles.insert(ascii_lower(r"C:\App\demo.exe"), HostVerifiedHandle { handle: 0x70u64, owned: true })
+            let one: [u8; 4] = [1u8, 0u8, 0u8, 0u8]
+            mock_set_reg(mut s, HKEY_CURRENT_USER, APPCOMPAT_FLAGS_KEY, "ShowDebugInfo", REG_DWORD, one)
+        }
+        provide { MockApphelpHost(shared.share()) } {
+            let st = ApphelpExtState.new()
+            let sdb_path = r"C:\Windows\Temp\sys.sdb"
+            create_rich_sdb(mut st, mut h, sdb_path, db_g, exe_g, msi_g)
+            let pw = scratch_wstr(mut h, sdb_path)
+            assert sdb_register_database(pw, 0u32) == 1u32
+            // Also seed AppPatch\sysmain.sdb & msimain.sdb so open_main_hsdb finds our DB
+            let sdb_bytes = std.sync.Shared.with_mutex(shared) { mut s =>
+                match s.files.get_view(ascii_lower(sdb_path)) { .Some(b) => clone_u8_vec(b.view_of()), .None => [] }
+            }
+            std.sync.Shared.with_mutex(shared) { mut s =>
+                mock_set_file(mut s, r"C:\Windows\AppPatch\sysmain.sdb", sdb_bytes.view_of())
+                mock_set_file(mut s, r"C:\Windows\AppPatch\AppPatch64\sysmain.sdb", sdb_bytes.view_of())
+                mock_set_file(mut s, r"C:\Windows\AppPatch\msimain.sdb", sdb_bytes.view_of())
+            }
+
+            let hsdb = sdb_init_database_ex(mut st, HID_DOS_PATHS | HID_DATABASE_FULLPATH, pw, IMAGE_FILE_MACHINE_AMD64)
+            let exe_w = scratch_wstr(mut h, r"C:\App\demo.exe")
+            // FILEINFO caching & cleanup
+            let fi1 = sdb_get_file_info(mut st, hsdb, exe_w, 0u64, 0u64, 0u32, 0i32)
+            let fi2 = sdb_get_file_info(mut st, hsdb, exe_w, 0u64, 0u64, 0u32, 0i32)
+            assert fi1 != 0u64 && fi1 == fi2
+            let fi_nc = sdb_get_file_info(mut st, hsdb, exe_w, 0u64, 0u64, 0u32, 1i32)
+            assert fi_nc != 0u64 && fi_nc != fi1
+            sdb_free_file_info(mut st, fi_nc)
+            sdb_free_file_info(mut st, fi1)
+
+            // OpenApphelpInformation & QueryApphelpInformation & DebugParameters
+            let tr_exe = sdb_get_database_match(st, hsdb, exe_w, 0u64, 0u64, 0u64)
+            let ctx = sdb_open_apphelp_information_by_id(mut st, hsdb, tr_exe, 0u32)
+            assert ctx != 0u64
+            let qbuf = scratch_alloc(mut h, 256u64)
+            assert sdb_query_apphelp_information(mut st, ctx, 4i32, qbuf, 4u32) == 4u32
+            assert guest_rd_u32(qbuf) == .Some(123u32)
+            assert sdb_query_apphelp_information(mut st, ctx, 5i32, qbuf, 4u32) == 4u32
+            assert guest_rd_u32(qbuf) == .Some(2u32)
+            assert sdb_set_apphelp_debug_parameters(mut st, ctx, 0u64, 1i32, 1i32, scratch_wstr(mut h, "help.chm")) == 1u32
+            assert sdb_close_apphelp_information(mut st, ctx) == 1u32
+
+            // CreateHelpCenterURL
+            let cb = scratch_alloc(mut h, 4u64)
+            let _ = guest_wr_u32(cb, 256u32)
+            assert sdb_create_help_center_url(0i32, SDB_DATABASE_MAIN_SHIM, 123u32, scratch_wstr(mut h, "https://example.invalid/a"), qbuf, cb) == 1u32
+
+            // diag_cache: ShimDbgPrint (r9 + stack arg, LastError preserved), ShimDumpCache, ApphelpUpdateCacheEntry, ShowDebugInfo, DumpSearchPathPartCaches
+            set_last_err(0x1337u32)
+            let rsp = scratch_alloc(mut h, 64u64)
+            let _ = guest_wr_u64(rsp + WIN64_STACK_ARG_OFFSET, scratch_cstr(mut h, "ok"))
+            let a = Win64Args.from_host_call(
+                SHIM_INFO.to_u64(),
+                scratch_cstr(mut h, "TestFn"),
+                scratch_cstr(mut h, "n=%u s=%s"),
+                99u64,
+                rsp,
+            )
+            assert shim_dbg_print(a) == 1u32
+            assert get_last_err() == 0x1337u32
+            assert shim_dump_cache(0u64, 0u64, 0u64, 0i32) == 1u32
+            assert apphelp_update_cache_entry(exe_w, 0u64, 1i32, 1i32) == 0u32
+            assert apphelp_update_cache_entry(exe_w, 0u64, 1i32, 0i32) == 1u32
+            assert sdb_get_show_debug_info_option(mut st) == 2u32
+            assert sdb_get_show_debug_info_option_value(st) == 2u32
+            // Cycle-safe DumpSearchPathPartCaches
+            let part = scratch_alloc(mut h, 0x30u64)
+            let ht = scratch_alloc(mut h, 0x10u64)
+            let bkt = scratch_alloc(mut h, 8u64)
+            let ent = scratch_alloc(mut h, 0x18u64)
+            let _ = guest_wr_u64(ent, ent)
+            let _ = guest_wr_u64(ent + 8u64, scratch_wstr(mut h, "k"))
+            let _ = guest_wr_u64(bkt, ent)
+            let _ = guest_wr_u64(ht, bkt)
+            let _ = guest_wr_u32(ht + 8u64, 1u32)
+            let _ = guest_wr_u64(part + 0x10u64, ht)
+            sdb_dump_search_path_part_caches(part)
+
+            // dialog_notify: SdbShowApphelpDialog, SdbShowApphelpFromQuery, SdbApphelpNotify
+            let ahi = scratch_alloc(mut h, APPHELP_INFO_SIZE)
+            let _ = guest_wr_u64(ahi + 0x08u64, exe_w)
+            let _ = guest_wr_u32(ahi + 0x20u64, tr_exe)
+            let _ = guest_wr_guid(ahi + 0x24u64, db_g)
+            let pb = scratch_alloc(mut h, 4u64)
+            assert sdb_show_apphelp_dialog(mut st, ahi, IMAGE_FILE_MACHINE_AMD64, 0u64, pb) == 1u32
+            assert guest_rd_u32(pb) == .Some(1u32)
+            assert st.last_apphelp_exit_code == 42u32
+            assert sdb_apphelp_notify(mut st, exe_w, scratch_bytes(mut h, db_g.to_le_bytes()), tr_exe, IMAGE_FILE_MACHINE_AMD64) == 1u32
+            // AppContainer suppresses dialog/notify UI
+            let _ = guest_wr_u8(peb + 3u64, 0x10u8)
+            assert sdb_apphelp_notify(mut st, exe_w, scratch_bytes(mut h, db_g.to_le_bytes()), tr_exe, IMAGE_FILE_MACHINE_AMD64) == 1u32
+
+            // mp110: ApphelpFixMsiPackageExe, GetMsiProperties, GetNTVDMInfo, CreateAppcompatData, QueryModuleData
+            let env_cch = scratch_alloc(mut h, 4u64)
+            let _ = guest_wr_u32(env_cch, 128u32)
+            assert apphelp_fix_msi_package_exe(
+                mut st,
+                scratch_bytes(mut h, db_g.to_le_bytes()),
+                scratch_bytes(mut h, msi_g.to_le_bytes()),
+                scratch_wstr(mut h, "RunCustom"),
+                qbuf,
+                env_cch,
+            ) == 1u32
+            let props = scratch_alloc(mut h, 0x38u64)
+            let _ = guest_wr_u32(props, 1u32)
+            let _ = guest_wr_u32(props + 4u64, 0x38u32)
+            let _ = guest_wr_u64(props + 8u64, 1u64)
+            let _ = guest_wr_u64(props + 16u64, 1u64)
+            assert apphelp_get_msi_properties(mut st, props) == 1u32
+            let qr_slot = scratch_alloc(mut h, 8u64)
+            let qr_sz = scratch_alloc(mut h, 4u64)
+            let ac_slot = scratch_alloc(mut h, 8u64)
+            let ac_sz = scratch_alloc(mut h, 4u64)
+            assert apphelp_create_appcompat_data(mut st, IMAGE_FILE_MACHINE_AMD64, 0u32, qr_slot, qr_sz, ac_slot, ac_sz) == 1u32
+            let alloc_qr = guest_rd_u64(qr_slot) ?? 0u64
+            assert alloc_qr != 0u64 && guest_rd_u32(qr_sz) == .Some(SDBQUERYRESULT_SIZE.to_u32())
+            assert guest_rd_u32(ac_sz) == .Some(0u32)
+            let _ = guest_wr_u32(alloc_qr, tr_exe)
+            assert apphelp_create_appcompat_data(mut st, IMAGE_FILE_MACHINE_AMD64, 0u32, qr_slot, qr_sz, ac_slot, ac_sz) == 1u32
+            assert guest_rd_u32(ac_sz) == .Some(SHIMDATA_WIN7_SIZE.to_u32())
+            let qr_out = scratch_alloc(mut h, SDBQUERYRESULT_SIZE)
+            let ntvdm = scratch_alloc(mut h, 32u64)
+            let _ = apphelp_get_ntvdm_info(mut st, exe_w, 0u64, 0u64, qbuf, ntvdm, 0u64, 0u64, qr_out)
+            let dt = scratch_alloc(mut h, 4u64)
+            let bsz = scratch_alloc(mut h, 4u64)
+            let _ = guest_wr_u32(bsz, 64u32)
+            let _ = apphelp_query_module_data(mut st, exe_w, scratch_wstr(mut h, "Mode"), dt, qbuf, bsz)
+            let _ = apphelp_query_module_data_ex(mut st, exe_w, 0u64, 0u64, scratch_wstr(mut h, "Mode"), dt, qbuf, bsz)
+            let _ = apphelp_parse_module_data(mut st, exe_w, 0u64, 0u64, scratch_wstr(mut h, "Mode"), dt, qbuf, bsz, qr_out)
+
+            sdb_release_database(mut st, hsdb)
+            st.destroy_with_host()
+        }
+        let ok = std.sync.Shared.with_mutex(shared) { mut s =>
+            let has_dbg = for i in 0u64..s.dbg_logs.len() {
+                if s.dbg_logs[i].contains("n=99 s=ok") { break true }
+            } else {
+                false
+            }
+            has_dbg
+                && s.dump_count == 1u32
+                && s.removed_cache.len() == 1u64
+                && s.closed_handles.len() == 1u64
+                && s.pcaui_launches.len() >= 1u64
+        }
+        assert ok
+        destroy_heap(move h)
+        release_mock(move shared)
+    }
+}

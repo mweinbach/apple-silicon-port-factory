@@ -1,0 +1,673 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/apphelp.rs and submodules
+// (ported from Wine 11.23 dlls/apphelp/, cross-checked against Wine 12.0-rc2
+// dlls/apphelp/{apphelp.spec,apphelp.c} and ReactOS dll/appcompat/apphelp/).
+// Copyright 2011 André Hentschel
+// Copyright 2012 Detlef Riekenberg
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Diagnostic logging (`ShimDbgPrint` with bounded Win64 variadic printf),
+/// cache wrappers (`ShimDumpCache`, `ApphelpUpdateCacheEntry`), and debug/hash
+/// exports (`SdbGetShowDebugInfoOption`, `SdbGetShowDebugInfoOptionValue`,
+/// `SdbSetApphelpDebugParameters`, `SdbDumpSearchPathPartCaches`) — 7 exports
+/// ported from `apphelp_attrs.rs`, `cache.rs`, `cache383.rs`, and `shim182.rs`.
+namespace win32_apphelp_ext
+
+priv const MAX_FUNC_NAME_BYTES: u64 = 256u64
+priv const MAX_FUNC_PREFIX_CHARS: u64 = 64u64
+priv const MAX_FMT_BYTES: u64 = 4096u64
+priv const MAX_DBG_OUTPUT_BYTES: u64 = 511u64
+priv const MAX_VA_ARGS: u64 = 64u64
+
+priv const MAX_APPCOMPAT_PATH_UNITS: u64 = 32_767u64
+
+priv const SHOW_DEBUG_INFO_DISABLED: u32 = 1u32
+priv const SHOW_DEBUG_INFO_ENABLED: u32 = 2u32
+
+priv const SEARCHPATHPART_SIZE: u64 = 0x30u64
+priv const SEARCHPATHPART_OFF_HASH_FILES: u64 = 0x10u64
+priv const SEARCHPATHPART_OFF_HASH_DIRS: u64 = 0x18u64
+priv const HASH_TABLE_SIZE: u64 = 0x10u64
+priv const HASH_ENTRY_SIZE: u64 = 0x18u64
+priv const MAX_HASH_BUCKETS: u64 = 16_384u64
+priv const MAX_HASH_ENTRIES_PER_TABLE: u64 = 4_096u64
+priv const MAX_HASH_KEY_WCHARS: u64 = 512u64
+
+priv struct HashDumpEntry {
+    bucket: u64
+    chain: u64
+    key: str
+}
+
+// ---------------------------------------------------------------------------
+// `SHIM_DEBUG_LEVEL` & `ShimDbgPrint` helpers
+// ---------------------------------------------------------------------------
+
+priv fn parse_debug_level(raw: Option<str>) -> u32 {
+    let .Some(text) = raw else { return SHIM_ERR }
+    let trimmed = text.trim()
+    let digits = if trimmed.starts_with("+") { trimmed[1u64..trimmed.len()].clone() } else { trimmed.clone() }
+    match (try std.num.parse_u64(digits)).ok() {
+        .Some(v) => if v <= std.u32.MAX.to_u64() { v.to_u32() } else { SHIM_ERR }
+        .None => SHIM_ERR
+    }
+}
+
+priv fn current_shim_debug_level() -> u32 needs { ApphelpExtHost } {
+    parse_debug_level(ApphelpExtHost.get_env("SHIM_DEBUG_LEVEL"))
+}
+
+priv fn level_label(level: u32) -> str {
+    match level {
+        0u32 => "Err "
+        1u32 => "Warn"
+        2u32 => "Info"
+        _ => "User"
+    }
+}
+
+priv fn sanitize_func_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let count = 0u64
+    let i = 0u64
+    while i < name.len() && count < MAX_FUNC_PREFIX_CHARS {
+        let dec = std.text.decode_char(name, i)
+        if dec.c < 0x20u32 || (dec.c >= 0x7Fu32 && dec.c <= 0x9Fu32) {
+            out.push_byte(' ')
+        } else {
+            push_utf8_scalar(mut out, dec.c)
+        }
+        count += 1u64
+        i += dec.len
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn build_shim_prefix(level: u32, func_name: str, sanitize: bool) -> str {
+    let lbl = level_label(level)
+    let clean = if sanitize { sanitize_func_name(func_name) } else { func_name.clone() }
+    let chars = 0u64
+    for _ in clean.chars() { chars += 1u64 }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    out.push_str(lbl)
+    out.push_str("][")
+    out.push_str(clean)
+    while chars < 20u64 {
+        out.push_byte(' ')
+        chars += 1u64
+    }
+    out.push_str("] ")
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn push_capped(mut out: std.bytes.Bytes, s: str) {
+    for i in 0u64..s.len() {
+        if out.len() >= MAX_DBG_OUTPUT_BYTES { return }
+        let b = s.byte(i)
+        out.push_byte(if b == 0u8 { ' ' } else { b })
+    }
+}
+
+priv fn push_capped_byte(mut out: std.bytes.Bytes, b: u8) {
+    if out.len() < MAX_DBG_OUTPUT_BYTES {
+        out.push_byte(if b == 0u8 { ' ' } else { b })
+    }
+}
+
+priv fn format_octal_u64(v: u64) -> str {
+    if v == 0u64 { return "0" }
+    let rev: Vec<u8> = []
+    let cur = v
+    while cur > 0u64 {
+        rev.push('0' + (cur & 7u64).to_u8())
+        cur >>= 3u64
+    }
+    let out = std.bytes.Bytes.with_capacity(rev.len())
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(rev[i])
+    }
+    (try out.to_str()).ok() ?? "0"
+}
+
+priv fn push_padded_field(mut out: std.bytes.Bytes, sign: str, body: str, width: u64, left: bool, zero: bool) {
+    let total = sign.len() + body.len()
+    let pad = sat_sub_u64(width, total)
+    if !left && !zero {
+        for _ in 0u64..pad { push_capped_byte(mut out, ' ') }
+    }
+    push_capped(mut out, sign)
+    if !left && zero {
+        for _ in 0u64..pad { push_capped_byte(mut out, '0') }
+    }
+    push_capped(mut out, body)
+    if left {
+        for _ in 0u64..pad { push_capped_byte(mut out, ' ') }
+    }
+}
+
+priv fn read_va_slot(a: Win64Args, mut va_idx: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if va_idx >= MAX_VA_ARGS { return 0u64 }
+    let v = a.arg(3u64 + va_idx)
+    va_idx += 1u64
+    v
+}
+
+priv fn format_counted_unicode_or_ansi(va: u64, wide: bool) -> str needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if va == 0u64 || !guest_ok(va, 16u64, false) { return "(null)" }
+    let byte_len = (guest_rd_u16(va) ?? 0u16).to_u64()
+    let buf = guest_rd_u64(va + 8u64) ?? 0u64
+    if buf == 0u64 || byte_len == 0u64 { return if buf == 0u64 { "(null)" } else { "" } }
+    let capped = min_u64(byte_len, 1024u64)
+    if !guest_ok(buf, capped, false) { return "<unreadable>" }
+    let .Some(raw) = guest_rd_bytes(buf, capped) else { return "<unreadable>" }
+    if wide { utf16le_bytes_to_str_z(raw.view_of()) } else { std.text.from_utf8_lossy(raw.view_of()) }
+}
+
+priv fn format_shim_printf(
+    prefix: str,
+    fmt: str,
+    a: Win64Args,
+) -> str needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let out = std.bytes.Bytes.new()
+    push_capped(mut out, prefix)
+    let i = 0u64
+    let n = fmt.len()
+    let va_idx = 0u64
+    while i < n && out.len() < MAX_DBG_OUTPUT_BYTES {
+        let ch = fmt.byte(i)
+        if ch != '%' {
+            push_capped_byte(mut out, ch)
+            i += 1u64
+            continue
+        }
+        i += 1u64
+        if i >= n { push_capped_byte(mut out, '%'); break }
+        if fmt.byte(i) == '%' { push_capped_byte(mut out, '%'); i += 1u64; continue }
+        let left = false
+        let plus = false
+        let space = false
+        let alt = false
+        let zero = false
+        while i < n {
+            match fmt.byte(i) {
+                0x2Du8 => { left = true; i += 1u64 }
+                0x2Bu8 => { plus = true; i += 1u64 }
+                0x20u8 => { space = true; i += 1u64 }
+                0x23u8 => { alt = true; i += 1u64 }
+                0x30u8 => { zero = true; i += 1u64 }
+                _ => break
+            }
+        }
+        let width = 0u64
+        if i < n && fmt.byte(i) == '*' {
+            let wv = low_i32(read_va_slot(a, mut va_idx))
+            if wv < 0i32 { left = true; width = (0i64 - wv.to_i64()).cast_unsigned() }
+            else { width = wv.cast_unsigned().to_u64() }
+            i += 1u64
+        } else {
+            while i < n && fmt.byte(i) >= '0' && fmt.byte(i) <= '9' {
+                width = min_u64(sat_add_u64(sat_mul_u64(width, 10u64), (fmt.byte(i) - '0').to_u64()), 512u64)
+                i += 1u64
+            }
+        }
+        let has_prec = false
+        let prec = 0u64
+        if i < n && fmt.byte(i) == '.' {
+            has_prec = true
+            i += 1u64
+            if i < n && fmt.byte(i) == '*' {
+                let pv = low_i32(read_va_slot(a, mut va_idx))
+                if pv < 0i32 { has_prec = false } else { prec = pv.cast_unsigned().to_u64() }
+                i += 1u64
+            } else {
+                while i < n && fmt.byte(i) >= '0' && fmt.byte(i) <= '9' {
+                    prec = min_u64(sat_add_u64(sat_mul_u64(prec, 10u64), (fmt.byte(i) - '0').to_u64()), 512u64)
+                    i += 1u64
+                }
+            }
+        }
+        let is_64 = false
+        let is_long = false
+        let is_short = false
+        let is_wide_mod = false
+        if i < n {
+            let m = fmt.byte(i)
+            if m == 'l' {
+                i += 1u64
+                if i < n && fmt.byte(i) == 'l' { is_64 = true; i += 1u64 } else { is_long = true }
+            } else if m == 'h' {
+                is_short = true
+                i += 1u64
+                if i < n && fmt.byte(i) == 'h' { i += 1u64 }
+            } else if m == 'z' || m == 't' || m == 'j' {
+                is_64 = true
+                i += 1u64
+            } else if m == 'w' {
+                is_wide_mod = true
+                i += 1u64
+            } else if m == 'I' && i + 2u64 < n && fmt.byte(i + 1u64) == '6' && fmt.byte(i + 2u64) == '4' {
+                is_64 = true
+                i += 3u64
+            }
+        }
+        if i >= n { break }
+        let spec = fmt.byte(i)
+        i += 1u64
+        let raw = read_va_slot(a, mut va_idx)
+        match spec {
+            0x64u8 | 0x69u8 => {
+                let sv = if is_64 { raw.cast_signed() } else { low_i32(raw).to_i64() }
+                let neg = sv < 0i64
+                let mag = if neg { wrap_sub_u64(0u64, sv.cast_unsigned()) } else { sv.cast_unsigned() }
+                let sign = if neg { "-" } else if plus { "+" } else if space { " " } else { "" }
+                push_padded_field(mut out, sign, std.text.show(mag), width, left, zero && !has_prec)
+            }
+            0x75u8 => {
+                let uv = if is_64 { raw } else { low_u32(raw).to_u64() }
+                push_padded_field(mut out, "", std.text.show(uv), width, left, zero && !has_prec)
+            }
+            0x78u8 | 0x58u8 => {
+                let uv = if is_64 { raw } else { low_u32(raw).to_u64() }
+                let upper = spec == 0x58u8
+                let sign = if alt && uv != 0u64 { if upper { "0X" } else { "0x" } } else { "" }
+                push_padded_field(mut out, sign, format_hex_u64_min(uv, upper), width, left, zero && !has_prec)
+            }
+            0x6Fu8 => {
+                let uv = if is_64 { raw } else { low_u32(raw).to_u64() }
+                let sign = if alt && uv != 0u64 { "0" } else { "" }
+                push_padded_field(mut out, sign, format_octal_u64(uv), width, left, zero && !has_prec)
+            }
+            0x70u8 => {
+                let body = format_hex_u64_min(raw, true)
+                let padded = std.bytes.Bytes.with_capacity(16u64)
+                for _ in body.len()..16u64 { padded.push_byte('0') }
+                padded.push_str(body)
+                push_padded_field(mut out, "", (try padded.to_str()).ok() ?? body, width, left, false)
+            }
+            0x63u8 | 0x43u8 => {
+                let cb = std.bytes.Bytes.new()
+                if spec == 0x43u8 || is_long || is_wide_mod {
+                    let u: [u16; 1] = [low_u16(raw)]
+                    cb.push_str(utf16_to_str_lossy(u))
+                } else {
+                    cb.push_byte(low_u8(raw))
+                }
+                push_padded_field(mut out, "", (try cb.to_str()).ok() ?? "", width, left, false)
+            }
+            0x73u8 | 0x53u8 => {
+                let wide = (spec == 0x53u8 || is_long || is_wide_mod) && !is_short
+                let text = if raw == 0u64 {
+                    "(null)"
+                } else {
+                    match guest_rd_terminated_text(raw, wide, 512u64) {
+                        .Ok(t) => move t
+                        .Err(_) => "<unreadable>"
+                    }
+                }
+                if has_prec && text.len() > prec {
+                    let cut = text.floor_char_boundary(prec)
+                    text = text[0u64..cut].clone()
+                }
+                push_padded_field(mut out, "", text, width, left, false)
+            }
+            0x5Au8 => {
+                let text = format_counted_unicode_or_ansi(raw, is_wide_mod || is_long)
+                push_padded_field(mut out, "", text, width, left, false)
+            }
+            _ => {
+                push_capped_byte(mut out, '%')
+                push_capped_byte(mut out, spec)
+            }
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn emit_shim_log(level: u32, func: str, message: str) needs { ApphelpExtHost } {
+    if level > current_shim_debug_level() { return }
+    let prefix = build_shim_prefix(level, func, false)
+    let out = std.bytes.Bytes.new()
+    push_capped(mut out, prefix)
+    push_capped(mut out, message)
+    let text = (try out.to_str()).ok() ?? ""
+    let _ = ApphelpExtHost.debug_print(0u32, 0u32, text)
+}
+
+// ---------------------------------------------------------------------------
+// `ShimDbgPrint`, `ShimDumpCache`, `ApphelpUpdateCacheEntry` (3 exports)
+// ---------------------------------------------------------------------------
+
+pub fn shim_dbg_print(a: Win64Args) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let saved = get_last_err()
+    let level = low_u32(a.rcx)
+    let func_ptr = a.rdx
+    let fmt_ptr = a.r8
+    let threshold = current_shim_debug_level()
+    if level > threshold {
+        set_last_err(saved)
+        return 0u32
+    }
+    let func_name = if func_ptr == 0u64 {
+        "(null)"
+    } else if !guest_ok(func_ptr, 1u64, false) {
+        set_last_err(saved)
+        return 0u32
+    } else {
+        match guest_rd_terminated_text(func_ptr, false, MAX_FUNC_NAME_BYTES) {
+            .Ok(t) => move t
+            .Err(_) => { set_last_err(saved); return 0u32 }
+        }
+    }
+    if fmt_ptr == 0u64 || !guest_ok(fmt_ptr, 1u64, false) {
+        set_last_err(saved)
+        return 0u32
+    }
+    let .Ok(fmt) = guest_rd_terminated_text(fmt_ptr, false, MAX_FMT_BYTES) else {
+        set_last_err(saved)
+        return 0u32
+    }
+    let prefix = build_shim_prefix(level, func_name, true)
+    let line = format_shim_printf(prefix, fmt, a)
+    let ok = ApphelpExtHost.debug_print(0u32, 0u32, line)
+    set_last_err(saved)
+    bool_to_u32(ok)
+}
+
+pub fn shim_dump_cache(_hwnd: u64, _inst: u64, _cmdline: u64, _cmd_show: i32) -> u32 needs { ApphelpExtHost } {
+    bool_to_u32(ApphelpExtHost.base_dump_appcompat_cache())
+}
+
+priv fn is_volume_guid_path(s: str) -> bool {
+    let lo = ascii_lower(s)
+    lo.starts_with(r"\\?\volume{") || lo.starts_with(r"\??\volume{")
+}
+
+priv fn canonicalize_guest_file_path(raw: str) -> Option<str> needs { ApphelpExtHost } {
+    if raw.is_empty() || raw.trim().is_empty() { return .None }
+    let slash = raw.replace("/", "\\")
+    if slash.ends_with("\\")
+        || slash.starts_with(r"\\.\")
+        || is_volume_guid_path(slash)
+        || is_reserved_device_path(slash)
+    {
+        return .None
+    }
+    let is_unc = slash.starts_with(r"\\")
+        && !slash.starts_with(r"\\?\")
+        && !slash.starts_with(r"\\.\")
+    let full = if is_unc {
+        ApphelpExtHost.normalize_guest_path(slash)
+    } else {
+        let norm = ApphelpExtHost.normalize_guest_path(slash)
+        if norm.len() >= 3u64 && is_ascii_alpha(norm.byte(0u64)) && norm.byte(1u64) == ':' && norm.byte(2u64) == '\\' {
+            move norm
+        } else if norm.len() >= 2u64 && is_ascii_alpha(norm.byte(0u64)) && norm.byte(1u64) == ':' {
+            let c = ApphelpExtHost.cwd()
+            let drv = norm[0u64..2u64]
+            let rest = norm[2u64..norm.len()]
+            if c.len() >= 2u64 && eq_ascii_ci(c[0u64..2u64], drv) {
+                ApphelpExtHost.normalize_guest_path("$c\\$rest")
+            } else {
+                ApphelpExtHost.normalize_guest_path("$drv\\$rest")
+            }
+        } else if norm.starts_with("\\") {
+            let c = ApphelpExtHost.cwd()
+            if c.len() >= 2u64 && c.byte(1u64) == ':' {
+                let drv = c[0u64..2u64]
+                ApphelpExtHost.normalize_guest_path("$drv$norm")
+            } else {
+                return .None
+            }
+        } else {
+            let c = ApphelpExtHost.cwd()
+            if c.is_empty() { return .None }
+            ApphelpExtHost.normalize_guest_path("$c\\$norm")
+        }
+    }
+    if full.is_empty()
+        || full.ends_with("\\")
+        || is_volume_guid_path(full)
+        || is_reserved_device_path(full)
+    {
+        return .None
+    }
+    if full.contains("%") {
+        let .Ok(res) = ApphelpExtHost.resolve_guest_path(full, false) else { return .None }
+        if res.abs_win != full { return .None }
+    }
+    .Some(move full)
+}
+
+pub fn apphelp_update_cache_entry(
+    path_name_va: u64,
+    file_handle: u64,
+    _remove: i32,
+    nt_path: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if nt_path != 0i32 { return 0u32 }
+    let saved = get_last_err()
+    let .Ok(units) = guest_rd_wstr_units(path_name_va, MAX_APPCOMPAT_PATH_UNITS) else {
+        set_last_err(saved)
+        return 0u32
+    }
+    if units.is_empty() {
+        set_last_err(saved)
+        return 0u32
+    }
+    let .Some(raw) = utf16_to_str_strict(units.view_of()) else {
+        set_last_err(saved)
+        return 0u32
+    }
+    let .Some(canonical_win) = canonicalize_guest_file_path(raw) else {
+        set_last_err(saved)
+        return 0u32
+    }
+    let .Some(verified) = ApphelpExtHost.verify_and_open_exe_handle(canonical_win, file_handle) else {
+        set_last_err(saved)
+        return 0u32
+    }
+    let cu_len = utf16_len(canonical_win)
+    let ok = if cu_len > 0u64 && cu_len <= MAX_APPCOMPAT_PATH_UNITS {
+        ApphelpExtHost.appcompat_cache_remove(canonical_win, verified.handle)
+    } else {
+        false
+    }
+    if verified.owned && verified.handle != 0u64 && verified.handle != INVALID_HANDLE_VAL {
+        let _ = ApphelpExtHost.close_handle(verified.handle)
+    }
+    set_last_err(saved)
+    bool_to_u32(ok)
+}
+
+// ---------------------------------------------------------------------------
+// `shim182` debug-option, debug-params & hash-cache dump (4 exports)
+// ---------------------------------------------------------------------------
+
+pub fn sdb_get_show_debug_info_option(
+    mut st: ApphelpExtState,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let saved = get_last_err()
+    if !ApphelpExtHost.reg_key_exists(HKEY_CURRENT_USER, APPCOMPAT_FLAGS_KEY) {
+        st.show_debug_info_option = SHOW_DEBUG_INFO_DISABLED
+        emit_shim_log(
+            SHIM_INFO,
+            "GetShowDebugInfoOption",
+            "Failed to open Key HKCU\\$APPCOMPAT_FLAGS_KEY Status 0x2\n",
+        )
+        set_last_err(saved)
+        return SHOW_DEBUG_INFO_DISABLED
+    }
+    let next = SHOW_DEBUG_INFO_DISABLED
+    match ApphelpExtHost.reg_query_value(HKEY_CURRENT_USER, APPCOMPAT_FLAGS_KEY, "ShowDebugInfo") {
+        .Ok(v) => {
+            if v.reg_type != REG_DWORD {
+                let hx = format_hex_u64_min(v.reg_type.to_u64(), false)
+                emit_shim_log(
+                    SHIM_INFO,
+                    "GetShowDebugInfoOption",
+                    "Unexpected value type 0x$hx for value ShowDebugInfo under key HKCU\\$APPCOMPAT_FLAGS_KEY\n",
+                )
+            } else if v.data.len() >= 4u64 && (le_u32(v.data.view_of(), 0u64) ?? 0u32) != 0u32 {
+                next = SHOW_DEBUG_INFO_ENABLED
+            }
+        }
+        .Err(qerr) => {
+            let hx = format_hex_u64_min(qerr.to_u64(), false)
+            emit_shim_log(
+                SHIM_INFO,
+                "GetShowDebugInfoOption",
+                "Failed to read value info for value ShowDebugInfo for key HKCU\\$APPCOMPAT_FLAGS_KEY Status 0x$hx\n",
+            )
+        }
+    }
+    st.show_debug_info_option = next
+    set_last_err(saved)
+    next
+}
+
+pub fn sdb_get_show_debug_info_option_value(st: ApphelpExtState) -> u32 {
+    st.show_debug_info_option
+}
+
+pub fn sdb_set_apphelp_debug_parameters(
+    mut st: ApphelpExtState,
+    ctx_va: u64,
+    psz_details_database: u64,
+    b_offline_content: i32,
+    b_use_html_help: i32,
+    psz_chm_file: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let saved = get_last_err()
+    if ctx_va == 0u64 || !st.apphelp_ctxs.contains(ctx_va) || !guest_ok(ctx_va, APPHELP_CTX_SIZE, true) {
+        set_last_err(saved)
+        return 0u32
+    }
+    let details_units: Option<Vec<u16>> = if psz_details_database == 0u64 {
+        .None
+    } else {
+        match guest_rd_wstr_units(psz_details_database, MAX_UNICODE_STRING_WCHARS + 1u64) {
+            .Ok(u) => .Some(move u)
+            .Err(_) => {
+                emit_shim_log(SHIM_WARN, "SdbSetApphelpDebugParameters", "Failed to create unicode string for details database\n")
+                set_last_err(saved)
+                return 0u32
+            }
+        }
+    }
+    let chm_units: Option<Vec<u16>> = if psz_chm_file == 0u64 {
+        .None
+    } else {
+        match guest_rd_wstr_units(psz_chm_file, MAX_UNICODE_STRING_WCHARS + 1u64) {
+            .Ok(u) => .Some(move u)
+            .Err(_) => {
+                emit_shim_log(SHIM_WARN, "SdbSetApphelpDebugParameters", "Failed to create unicode string for CHM file\n")
+                set_last_err(saved)
+                return 0u32
+            }
+        }
+    }
+    let offline = b_offline_content
+    if b_use_html_help != 0i32 && offline == 0i32 {
+        emit_shim_log(
+            SHIM_WARN,
+            "SdbSetApphelpDebugParameters",
+            "Inconsistent parameters: when using html help -- offline content flag should also be set\n",
+        )
+        offline = 1i32
+    }
+    let new_details: Option<OwnedWideHeapBuf> = if details_units is .Some(u) {
+        match alloc_owned_wide_buf(mut st, move u) {
+            .Some(b) => .Some(move b)
+            .None => {
+                emit_shim_log(SHIM_WARN, "SdbSetApphelpDebugParameters", "Failed to create unicode string for details database\n")
+                set_last_err(saved)
+                return 0u32
+            }
+        }
+    } else {
+        .None
+    }
+    let new_chm: Option<OwnedWideHeapBuf> = if chm_units is .Some(u) {
+        match alloc_owned_wide_buf(mut st, move u) {
+            .Some(b) => .Some(move b)
+            .None => {
+                free_owned_wide_buf(mut st, move new_details)
+                emit_shim_log(SHIM_WARN, "SdbSetApphelpDebugParameters", "Failed to create unicode string for CHM file\n")
+                set_last_err(saved)
+                return 0u32
+            }
+        }
+    } else {
+        .None
+    }
+    let ok = ctx_apply_debug_parameters(mut st, ctx_va, offline, b_use_html_help, move new_chm, move new_details)
+    set_last_err(saved)
+    bool_to_u32(ok)
+}
+
+priv fn collect_hash_table(
+    table_addr: u64,
+    mut out: Vec<HashDumpEntry>,
+) needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if table_addr == 0u64 || !guest_ok(table_addr, HASH_TABLE_SIZE, false) { return }
+    let c_buckets = (guest_rd_u32(table_addr) ?? 0u32).cast_signed()
+    let rg_buckets = guest_rd_u64(table_addr + 8u64) ?? 0u64
+    if c_buckets <= 0i32 || rg_buckets == 0u64 { return }
+    let bucket_count = c_buckets.cast_unsigned().to_u64()
+    if bucket_count > MAX_HASH_BUCKETS { return }
+    let .Some(table_bytes) = checked_mul_u64(bucket_count, 8u64) else { return }
+    if !guest_ok(rg_buckets, table_bytes, false) { return }
+    let visited: Set<u64> = Set.new()
+    let emitted = 0u64
+    for bucket in 0u64..bucket_count {
+        if emitted >= MAX_HASH_ENTRIES_PER_TABLE { break }
+        let .Some(slot) = checked_add_u64(rg_buckets, bucket * 8u64) else { break }
+        let entry = guest_rd_u64(slot) ?? 0u64
+        let chain = 0u64
+        while entry != 0u64 && emitted < MAX_HASH_ENTRIES_PER_TABLE {
+            if !visited.insert(entry) { break }
+            if !guest_ok(entry, HASH_ENTRY_SIZE, false) { break }
+            let key_ptr = guest_rd_u64(entry) ?? 0u64
+            let next_ptr = guest_rd_u64(entry + 0x10u64) ?? 0u64
+            let key = if key_ptr == 0u64 {
+                "(null)"
+            } else {
+                match guest_rd_terminated_text(key_ptr, true, MAX_HASH_KEY_WCHARS) {
+                    .Ok(t) => move t
+                    .Err(_) => "<unreadable>"
+                }
+            }
+            out.push(HashDumpEntry { bucket, chain, key: move key })
+            emitted += 1u64
+            chain += 1u64
+            entry = next_ptr
+        }
+    }
+}
+
+pub fn sdb_dump_search_path_part_caches(
+    p_part: u64,
+) needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let saved = get_last_err()
+    if SHIM_USER > current_shim_debug_level() {
+        set_last_err(saved)
+        return
+    }
+    if p_part != 0u64 && guest_ok(p_part, SEARCHPATHPART_SIZE, false) {
+        let hash_files = guest_rd_u64(p_part + SEARCHPATHPART_OFF_HASH_FILES) ?? 0u64
+        let hash_dirs = guest_rd_u64(p_part + SEARCHPATHPART_OFF_HASH_DIRS) ?? 0u64
+        let entries: Vec<HashDumpEntry> = []
+        collect_hash_table(hash_files, mut entries)
+        collect_hash_table(hash_dirs, mut entries)
+        for i in 0u64..entries.len() {
+            let bs = format_dec_u64_pad(entries[i].bucket, 4u64, ' ')
+            let cs = format_dec_u64_pad(entries[i].chain, 4u64, ' ')
+            let ks = entries[i].key
+            emit_shim_log(SHIM_USER, "HashDump", "[$bs, $cs] $ks.\n")
+        }
+    }
+    set_last_err(saved)
+}

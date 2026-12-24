@@ -1,0 +1,1114 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/apphelp.rs and submodules
+// (ported from Wine 11.23 dlls/apphelp/, cross-checked against Wine 12.0-rc2
+// dlls/apphelp/{apphelp.spec,apphelp.c} and ReactOS dll/appcompat/apphelp/).
+// Copyright 2011 André Hentschel
+// Copyright 2012 Detlef Riekenberg
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Owned `ApphelpExtState` (with idempotent `.destroy()`), fail-closed
+/// `ApphelpExtHost` service (default `ApphelpExtHost.Unavailable`), unaligned-safe
+/// `port_guest_mem` helpers, owned lazy `GuestHeap` + optional process-heap
+/// delegation, lazy `PROT_READ` static UTF-16LE tag-name table, UTF-16/UTF-8
+/// and Unicode case-folding helpers, DOS wildcard matching, and path/registry
+/// helpers for `win32_apphelp_ext`.
+namespace win32_apphelp_ext
+
+// ---------------------------------------------------------------------------
+// Public ABI helpers
+// ---------------------------------------------------------------------------
+
+/// Return `ABI_VERSION`.
+pub fn abi_version() -> u32 {
+    ABI_VERSION
+}
+
+/// Return exported `.DataPtr` descriptors (empty for `win32_apphelp_ext`).
+pub fn data_exports(_st: ApphelpExtState) -> Vec<DataExport> {
+    []
+}
+
+// ---------------------------------------------------------------------------
+// Fail-closed host service hook (`ApphelpExtHost`)
+// ---------------------------------------------------------------------------
+
+/// Optional host hooks connecting `win32_apphelp_ext` to `port-runner` (guest
+/// memory accessibility probes, optional process-heap delegation, guest callback
+/// dispatch, guest environment/system info, debug log sink, kernel32 AppCompat
+/// cache bridge, mounted guest VFS + staged SDB files, PE version/resource/
+/// datafile-loader bridge, `pcaui.exe` launch, and guest HKLM/HKCU registry).
+///
+/// The default `ApphelpExtHost.Unavailable` layer fails closed without faking
+/// success or leaking host OS state.
+pub service ApphelpExtHost default ApphelpExtHost.Unavailable {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn proc_heap_alloc(size: u64, zero: bool) -> Option<u64>
+    fn proc_heap_free(va: u64) -> Option<bool>
+    fn valid_callback(fn_va: u64) -> bool
+    fn call_guest8(
+        fn_va: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+    ) -> Option<u64>
+    fn get_env(name: str) -> Option<str>
+    fn expand_env_strings(input: str) -> Option<str>
+    fn system_windows_dir() -> Option<str>
+    fn system_dir() -> str
+    fn temp_dir() -> Option<str>
+    fn cwd() -> str
+    fn user_default_ui_lang() -> u16
+    fn current_pid() -> u32
+    fn peb_va() -> u64
+    fn get_session_id() -> Option<u32>
+    fn system_time_filetime() -> u64
+    fn debug_print(component_id: u32, level: u32, text: str) -> bool
+    fn base_dump_appcompat_cache() -> bool
+    fn base_flush_appcompat_cache() -> bool
+    fn appcompat_cache_remove(canonical_win: str, file_handle: u64) -> bool
+    fn resolve_guest_path(raw: str, must_exist: bool) -> Result<HostResolvedPath, u32>
+    fn normalize_guest_path(raw: str) -> str
+    fn is_protected_write_path(abs_win: str) -> bool
+    fn is_under_temp_dir(abs_win: str) -> Result<bool, u32>
+    fn read_guest_file_prefix(abs_win: str, limit: u64, complete: bool) -> Result<HostFileData, u32>
+    fn read_guest_file_at(abs_win: str, offset: u64, len: u64) -> Option<Vec<u8>>
+    fn read_file_handle_prefix(file_handle: u64, limit: u64) -> Option<HostFileData>
+    fn write_guest_file(abs_win: str, data: [u8], mode: u32) -> Result<bool, u32>
+    fn list_guest_dir(abs_win: str) -> Result<Vec<HostDirEntry>, u32>
+    fn verify_and_open_exe_handle(canonical_win: str, caller_handle: u64) -> Option<HostVerifiedHandle>
+    fn close_handle(handle: u64) -> bool
+    fn stage_sdb_create(abs_win: str) -> Result<u64, u32>
+    fn stage_sdb_publish(stage_id: u64, data: [u8]) -> Result<bool, u32>
+    fn stage_sdb_discard(stage_id: u64)
+    fn load_version_blob(abs_win: str) -> Option<Vec<u8>>
+    fn load_library_datafile(abs_win: str) -> Result<u64, u32>
+    fn free_library(hmodule: u64) -> bool
+    fn find_rt_string_block(hmodule: u64, block_id: u16) -> Option<HostResourceSpan>
+    fn launch_pcaui(expected_exe: str, cmdline: str) -> bool
+    fn reg_key_exists(root: u64, subkey: str) -> bool
+    fn reg_create_key(root: u64, subkey: str) -> u32
+    fn reg_query_value(root: u64, subkey: str, value_name: str) -> Result<HostRegValue, u32>
+    fn reg_set_value(root: u64, subkey: str, value_name: str, ty: u32, data: [u8]) -> u32
+    fn reg_delete_key(root: u64, subkey: str) -> u32
+    fn reg_enum_values(root: u64, subkey: str) -> Result<Vec<HostRegEnumValue>, u32>
+}
+
+/// Default fail-closed `ApphelpExtHost` layer.
+pub layer ApphelpExtHost.Unavailable: ApphelpExtHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        guest_span_ok(addr, len)
+    }
+    fn proc_heap_alloc(_size: u64, _zero: bool) -> Option<u64> { .None }
+    fn proc_heap_free(_va: u64) -> Option<bool> { .None }
+    fn valid_callback(_fn_va: u64) -> bool { false }
+    fn call_guest8(
+        _fn_va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> { .None }
+    fn get_env(_name: str) -> Option<str> { .None }
+    fn expand_env_strings(_input: str) -> Option<str> { .None }
+    fn system_windows_dir() -> Option<str> { .None }
+    fn system_dir() -> str { r"C:\Windows\System32" }
+    fn temp_dir() -> Option<str> { .None }
+    fn cwd() -> str { "" }
+    fn user_default_ui_lang() -> u16 { 0x0409u16 }
+    fn current_pid() -> u32 { 0u32 }
+    fn peb_va() -> u64 { 0u64 }
+    fn get_session_id() -> Option<u32> { .None }
+    fn system_time_filetime() -> u64 { 0u64 }
+    fn debug_print(_component_id: u32, _level: u32, _text: str) -> bool { false }
+    fn base_dump_appcompat_cache() -> bool { false }
+    fn base_flush_appcompat_cache() -> bool { false }
+    fn appcompat_cache_remove(_canonical_win: str, _file_handle: u64) -> bool { false }
+    fn resolve_guest_path(_raw: str, _must_exist: bool) -> Result<HostResolvedPath, u32> {
+        .Err(ERR_FILE_NOT_FOUND)
+    }
+    fn normalize_guest_path(raw: str) -> str { raw.replace("/", "\\") }
+    fn is_protected_write_path(_abs_win: str) -> bool { true }
+    fn is_under_temp_dir(_abs_win: str) -> Result<bool, u32> { .Err(ERR_ACCESS_DENIED) }
+    fn read_guest_file_prefix(_abs_win: str, _limit: u64, _complete: bool) -> Result<HostFileData, u32> {
+        .Err(ERR_FILE_NOT_FOUND)
+    }
+    fn read_guest_file_at(_abs_win: str, _offset: u64, _len: u64) -> Option<Vec<u8>> { .None }
+    fn read_file_handle_prefix(_file_handle: u64, _limit: u64) -> Option<HostFileData> { .None }
+    fn write_guest_file(_abs_win: str, _data: [u8], _mode: u32) -> Result<bool, u32> {
+        .Err(ERR_ACCESS_DENIED)
+    }
+    fn list_guest_dir(_abs_win: str) -> Result<Vec<HostDirEntry>, u32> {
+        .Err(ERR_PATH_NOT_FOUND)
+    }
+    fn verify_and_open_exe_handle(_canonical_win: str, _caller_handle: u64) -> Option<HostVerifiedHandle> {
+        .None
+    }
+    fn close_handle(_handle: u64) -> bool { false }
+    fn stage_sdb_create(_abs_win: str) -> Result<u64, u32> { .Err(ERR_ACCESS_DENIED) }
+    fn stage_sdb_publish(_stage_id: u64, _data: [u8]) -> Result<bool, u32> { .Err(ERR_INVALID_HANDLE) }
+    fn stage_sdb_discard(_stage_id: u64) {}
+    fn load_version_blob(_abs_win: str) -> Option<Vec<u8>> { .None }
+    fn load_library_datafile(_abs_win: str) -> Result<u64, u32> { .Err(ERR_MOD_NOT_FOUND) }
+    fn free_library(_hmodule: u64) -> bool { false }
+    fn find_rt_string_block(_hmodule: u64, _block_id: u16) -> Option<HostResourceSpan> { .None }
+    fn launch_pcaui(_expected_exe: str, _cmdline: str) -> bool { false }
+    fn reg_key_exists(_root: u64, _subkey: str) -> bool { false }
+    fn reg_create_key(_root: u64, _subkey: str) -> u32 { ERR_ACCESS_DENIED }
+    fn reg_query_value(_root: u64, _subkey: str, _value_name: str) -> Result<HostRegValue, u32> {
+        .Err(ERR_FILE_NOT_FOUND)
+    }
+    fn reg_set_value(_root: u64, _subkey: str, _value_name: str, _ty: u32, _data: [u8]) -> u32 {
+        ERR_ACCESS_DENIED
+    }
+    fn reg_delete_key(_root: u64, _subkey: str) -> u32 { ERR_ACCESS_DENIED }
+    fn reg_enum_values(_root: u64, _subkey: str) -> Result<Vec<HostRegEnumValue>, u32> {
+        .Err(ERR_FILE_NOT_FOUND)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal state records & `ApphelpExtState`
+// ---------------------------------------------------------------------------
+
+pub struct PdbData {
+    pub major_version: u32
+    pub minor_version: u32
+    pub bytes: Vec<u8>
+    pub stringtable_id: u32
+    pub guest_bytes_va: u64
+    pub wide_cache_va: Map<u32, u64>
+    pub wide_cache_units: Map<u32, Vec<u16>>
+}
+
+pub struct HsdbContext {
+    pub main_pdb: u64
+    pub local_pdb: u64
+    pub image_type: u16
+    pub user_sdbs: Map<str, Vec<port_bytes.Guid>>
+}
+
+@derive(Copy, Eq, Show)
+pub struct SdbIndexEntry {
+    pub key: u64
+    pub tag_id: u32
+}
+
+pub struct SdbIndex {
+    pub target: u16
+    pub field: u16
+    pub unique: bool
+    pub active: bool
+    pub entries: Vec<SdbIndexEntry>
+    pub keys: Set<u64>
+}
+
+@derive(Copy, Eq, Show)
+pub struct SdbListFrame {
+    pub tag: u16
+    pub id: u32
+}
+
+pub struct SdbWriter {
+    pub destination: str
+    pub stage_id: u64
+    pub body: Vec<u8>
+    pub lists: Vec<SdbListFrame>
+    pub strings: Vec<u8>
+    pub refs_by_key: Map<str, u32>
+    pub refs_by_id: Map<u32, Vec<u8>>
+    pub indexes: Vec<SdbIndex>
+    pub committed: bool
+}
+
+pub struct OwnedFileAttrRecord {
+    pub array_va: u64
+    pub string_vas: Vec<u64>
+}
+
+pub struct FileInfoRecord {
+    pub hsdb: Option<u64>
+    pub path_lower: str
+}
+
+pub struct OwnedWideHeapBuf {
+    pub va: u64
+    pub byte_len: u16
+    pub max_len: u16
+    pub units: Vec<u16>
+}
+
+pub struct ApphelpInfoContext {
+    pub ctx_va: u64
+    pub hsdb: u64
+    pub pdb: u64
+    pub pdb_details: u64
+    pub db_type: u32
+    pub flags: u32
+    pub guid_db: port_bytes.Guid
+    pub guid_id: port_bytes.Guid
+    pub ti_exe: u32
+    pub ti_apphelp: u32
+    pub dw_html_help_id: u32
+    pub dw_problem_severity: u32
+    pub dw_apphelp_flags: u32
+    pub ti_apphelp_details: u32
+    pub ti_link: u32
+    pub link_loaded: bool
+    pub exe_name: Option<Vec<u16>>
+    pub app_name: Option<Vec<u16>>
+    pub vendor: Option<Vec<u16>>
+    pub link_url: Option<Vec<u16>>
+    pub link_text: Option<Vec<u16>>
+    pub app_title: Option<Vec<u16>>
+    pub app_details: Option<Vec<u16>>
+    pub app_contact: Option<Vec<u16>>
+    pub created_url_va: u64
+    pub created_url_len: u64
+    pub debug_offline_content: i32
+    pub debug_use_html_help: i32
+    pub debug_chm_file: Option<OwnedWideHeapBuf>
+    pub debug_details_db: Option<OwnedWideHeapBuf>
+}
+
+/// Caller-owned runtime state for `win32_apphelp_ext`. Zero global or TLS slots
+/// are claimed; release all guest-visible allocations via `.destroy()`.
+pub struct ApphelpExtState {
+    pub destroyed: bool
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv local_heap_ptrs: Set<u64>
+    priv static_page_va: u64
+    priv static_page_len: u64
+    priv static_tag_vas: Map<u16, u64>
+    priv static_invalid_tag_va: u64
+    pub next_handle_id: u32
+    pub pdbs: Map<u64, PdbData>
+    pub hsdbs: Map<u64, HsdbContext>
+    pub writers: Map<u64, SdbWriter>
+    pub perm_layers: Map<str, str>
+    pub file_attrs: Map<u64, OwnedFileAttrRecord>
+    pub db_info_descs: Set<u64>
+    pub file_infos: Map<u64, FileInfoRecord>
+    pub file_info_lists: Map<u64, Vec<u64>>
+    pub apphelp_ctxs: Map<u64, ApphelpInfoContext>
+    pub show_debug_info_option: u32
+    pub last_apphelp_exit_code: u32
+}
+
+/// Construct a fresh `ApphelpExtState` (lazy guest-memory allocation on first use).
+pub fn ApphelpExtState.new() -> ApphelpExtState {
+    ApphelpExtState {
+        destroyed: false
+        heap: .None
+        local_heap_ptrs: Set.new()
+        static_page_va: 0u64
+        static_page_len: 0u64
+        static_tag_vas: Map.new()
+        static_invalid_tag_va: 0u64
+        next_handle_id: 1u32
+        pdbs: Map.new()
+        hsdbs: Map.new()
+        writers: Map.new()
+        perm_layers: Map.new()
+        file_attrs: Map.new()
+        db_info_descs: Set.new()
+        file_infos: Map.new()
+        file_info_lists: Map.new()
+        apphelp_ctxs: Map.new()
+        show_debug_info_option: 0u32
+        last_apphelp_exit_code: 0u32
+    }
+}
+
+/// Top-level convenience constructor forwarding to `ApphelpExtState.new()`.
+pub fn new() -> ApphelpExtState {
+    ApphelpExtState.new()
+}
+
+/// Return `true` iff `destroy()` has already been called on `st`.
+pub fn ApphelpExtState.is_destroyed(st: ApphelpExtState) -> bool {
+    st.destroyed
+}
+
+/// Idempotently release all guest heap mappings, host-delegated internal
+/// allocations, open staged SDB writers, static read-only tag-name pages, and
+/// tracking tables using the active `ApphelpExtHost`.
+pub fn ApphelpExtState.destroy_with_host(
+    mut st: ApphelpExtState,
+) needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if st.destroyed { return }
+    st.destroyed = true
+    let wkeys: Vec<u64> = []
+    let wv = st.writers.keys_view()
+    for i in 0u64..wv.len() { wkeys.push(wv[i]) }
+    for i in 0u64..wkeys.len() {
+        if st.writers.remove(wkeys[i]) is .Some(w) {
+            ApphelpExtHost.stage_sdb_discard(w.stage_id)
+        }
+    }
+    let ckeys: Vec<u64> = []
+    let cv = st.apphelp_ctxs.keys_view()
+    for i in 0u64..cv.len() { ckeys.push(cv[i]) }
+    for i in 0u64..ckeys.len() {
+        if st.apphelp_ctxs.remove(ckeys[i]) is .Some(c) {
+            if c.created_url_va != 0u64 && !st.local_heap_ptrs.contains(c.created_url_va) {
+                let _ = ApphelpExtHost.proc_heap_free(c.created_url_va)
+            }
+            if c.debug_chm_file is .Some(b) {
+                if b.va != 0u64 && !st.local_heap_ptrs.contains(b.va) {
+                    let _ = ApphelpExtHost.proc_heap_free(b.va)
+                }
+            }
+            if c.debug_details_db is .Some(b) {
+                if b.va != 0u64 && !st.local_heap_ptrs.contains(b.va) {
+                    let _ = ApphelpExtHost.proc_heap_free(b.va)
+                }
+            }
+            if !st.local_heap_ptrs.contains(c.ctx_va) {
+                let _ = ApphelpExtHost.proc_heap_free(c.ctx_va)
+            }
+        }
+    }
+    let fkeys: Vec<u64> = []
+    let fv = st.file_infos.keys_view()
+    for i in 0u64..fv.len() { fkeys.push(fv[i]) }
+    for i in 0u64..fkeys.len() {
+        let va = fkeys[i]
+        if !st.local_heap_ptrs.contains(va) {
+            let _ = ApphelpExtHost.proc_heap_free(va)
+        }
+    }
+    st.pdbs = Map.new()
+    st.hsdbs = Map.new()
+    st.writers = Map.new()
+    st.perm_layers = Map.new()
+    st.file_attrs = Map.new()
+    st.db_info_descs = Set.new()
+    st.file_infos = Map.new()
+    st.file_info_lists = Map.new()
+    st.apphelp_ctxs = Map.new()
+    st.local_heap_ptrs = Set.new()
+    st.static_tag_vas = Map.new()
+    st.static_invalid_tag_va = 0u64
+    st.show_debug_info_option = 0u32
+    st.last_apphelp_exit_code = 0u32
+    if st.static_page_va != 0u64 && st.static_page_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(st.static_page_va, st.static_page_len)).is_ok()
+    }
+    st.static_page_va = 0u64
+    st.static_page_len = 0u64
+    if std.mem.replace(mut st.heap, .None) is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+}
+
+/// Idempotently release all guest-visible allocations using `ApphelpExtHost.Unavailable`.
+pub fn ApphelpExtState.destroy(mut st: ApphelpExtState) needs { port_guest_mem.GuestMemSys } {
+    provide { ApphelpExtHost.Unavailable } {
+        st.destroy_with_host()
+    }
+}
+
+/// Allocate a fresh dense 8-byte-aligned handle with top byte `0x00`.
+pub fn alloc_handle(mut st: ApphelpExtState) -> u64 {
+    if st.destroyed { return 0u64 }
+    let attempts = 0u32
+    while attempts < 1024u32 {
+        let id = st.next_handle_id
+        if id == 0u32 || id > MAX_HANDLE_ID {
+            st.next_handle_id = 1u32
+        } else {
+            st.next_handle_id = id + 1u32
+            let h = id.to_u64() * 8u64
+            if !st.pdbs.contains(h) && !st.hsdbs.contains(h) && !st.writers.contains(h) {
+                return h
+            }
+        }
+        attempts += 1u32
+    }
+    0u64
+}
+
+/// Return current live local `GuestHeap` block count (`0` if uncreated or destroyed).
+pub fn ApphelpExtState.live_heap_blocks(mut st: ApphelpExtState) -> u64 {
+    let .Some(h) = std.mem.replace(mut st.heap, .None) else { return 0u64 }
+    let n = h.stats().live_blocks
+    st.heap = .Some(move h)
+    n
+}
+
+// ---------------------------------------------------------------------------
+// LastError & TEB/PEB helpers (shared `win32_rt_base` TLS slots; zero new slots)
+// ---------------------------------------------------------------------------
+
+pub fn get_last_err() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+pub fn set_last_err(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+pub fn current_peb_va() -> u64 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let host_peb = ApphelpExtHost.peb_va()
+    if host_peb != 0u64 { return host_peb }
+    let teb = win32_rt_base.tls_get_teb()
+    if teb == 0u64 { return 0u64 }
+    let .Some(slot) = checked_add_u64(teb, win32_abi_core.TEB_PEB) else { return 0u64 }
+    if !guest_ok(slot, 8u64, false) { return 0u64 }
+    guest_rd_u64(slot) ?? 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned guest-memory helpers (`port_guest_mem`, align 1)
+// ---------------------------------------------------------------------------
+
+pub fn guest_span_ok(addr: u64, len: u64) -> bool {
+    if addr == 0u64 { return false }
+    checked_add_u64(addr, len).is_some()
+}
+
+pub fn guest_ok(addr: u64, len: u64, write: bool) -> bool needs { ApphelpExtHost } {
+    if len == 0u64 { return true }
+    if !guest_span_ok(addr, len) { return false }
+    ApphelpExtHost.is_accessible(addr, len, write)
+}
+
+pub fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 1u64) { return .None }
+    (try port_guest_mem.rd_u8(addr)).ok()
+}
+
+pub fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 2u64) { return .None }
+    (try port_guest_mem.rd_u16(addr)).ok()
+}
+
+pub fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return .None }
+    (try port_guest_mem.rd_u32(addr)).ok()
+}
+
+pub fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return .None }
+    (try port_guest_mem.rd_u64(addr)).ok()
+}
+
+pub fn guest_wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 1u64) { return false }
+    (try port_guest_mem.wr_u8(addr, v)).is_ok()
+}
+
+pub fn guest_wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 2u64) { return false }
+    (try port_guest_mem.wr_u16(addr, v)).is_ok()
+}
+
+pub fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return false }
+    (try port_guest_mem.wr_u32(addr, v)).is_ok()
+}
+
+pub fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return false }
+    (try port_guest_mem.wr_u64(addr, v)).is_ok()
+}
+
+pub fn guest_rd_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return .Some([]) }
+    if !guest_span_ok(addr, len) { return .None }
+    let buf = Vec.zeroed_u8(len)
+    if (try port_guest_mem.read_into(addr, mut buf.view_of_mut())).is_err() { return .None }
+    .Some(move buf)
+}
+
+pub fn guest_wr_bytes(addr: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let len = data.len()
+    if len == 0u64 { return true }
+    if !guest_span_ok(addr, len) { return false }
+    (try port_guest_mem.write_from(addr, data)).is_ok()
+}
+
+pub fn guest_zero_bytes(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if !guest_span_ok(addr, len) { return false }
+    (try port_guest_mem.zero(addr, len)).is_ok()
+}
+
+pub fn guest_rd_guid(addr: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if addr == 0u64 || !guest_ok(addr, 16u64, false) { return .None }
+    let .Some(b) = guest_rd_bytes(addr, 16u64) else { return .None }
+    guid_from_slice_at(b.view_of(), 0u64)
+}
+
+pub fn guest_wr_guid(addr: u64, g: port_bytes.Guid) -> bool needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if addr == 0u64 || !guest_ok(addr, 16u64, true) { return false }
+    let b = g.to_le_bytes()
+    guest_wr_bytes(addr, b)
+}
+
+/// Read up to `max_bytes` NUL-terminated bytes (excluding NUL).
+pub fn guest_rd_cstr_bytes(
+    addr: u64,
+    max_bytes: u64,
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if addr == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
+    let out: Vec<u8> = []
+    for i in 0u64..max_bytes {
+        let .Some(p) = checked_add_u64(addr, i) else { return .Err(ERR_INVALID_PARAMETER) }
+        if !guest_ok(p, 1u64, false) { return .Err(ERR_INVALID_PARAMETER) }
+        let .Some(b) = guest_rd_u8(p) else { return .Err(ERR_INVALID_PARAMETER) }
+        if b == 0u8 { return .Ok(move out) }
+        out.push(b)
+    }
+    .Err(ERR_INSUFFICIENT_BUFFER)
+}
+
+/// Read up to `max_units` NUL-terminated UTF-16LE code units (excluding NUL).
+pub fn guest_rd_wstr_units(
+    addr: u64,
+    max_units: u64,
+) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if addr == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
+    let out: Vec<u16> = []
+    for i in 0u64..max_units {
+        let .Some(off) = checked_mul_u64(i, 2u64) else { return .Err(ERR_INVALID_PARAMETER) }
+        let .Some(p) = checked_add_u64(addr, off) else { return .Err(ERR_INVALID_PARAMETER) }
+        if !guest_ok(p, 2u64, false) { return .Err(ERR_INVALID_PARAMETER) }
+        let .Some(u) = guest_rd_u16(p) else { return .Err(ERR_INVALID_PARAMETER) }
+        if u == 0u16 { return .Ok(move out) }
+        out.push(u)
+    }
+    .Err(ERR_INSUFFICIENT_BUFFER)
+}
+
+/// Read up to `max_units` NUL-terminated UTF-16LE raw bytes (excluding NUL).
+pub fn guest_rd_wstr_bytes(
+    addr: u64,
+    max_units: u64,
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let units = guest_rd_wstr_units(addr, max_units)?
+    .Ok(units_to_le_bytes(units.view_of(), false))
+}
+
+pub fn guest_rd_terminated_text(
+    addr: u64,
+    wide: bool,
+    max_units: u64,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if wide {
+        let units = guest_rd_wstr_units(addr, max_units)?
+        .Ok(utf16_to_str_lossy(units.view_of()))
+    } else {
+        let bytes = guest_rd_cstr_bytes(addr, max_units)?
+        .Ok(std.text.from_utf8_lossy(bytes.view_of()))
+    }
+}
+
+pub fn guest_rd_wide_opt(addr: u64, max_units: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if addr == 0u64 { return .None }
+    let .Ok(s) = guest_rd_terminated_text(addr, true, max_units) else { return .None }
+    .Some(move s)
+}
+
+/// Write a NUL-terminated UTF-16LE string into `buf` (capacity `cap_chars` WCHARs),
+/// truncating cleanly if `text` is longer than `cap_chars - 1`.
+pub fn guest_wr_wide_z(
+    buf: u64,
+    cap_chars: u64,
+    text: str,
+) -> bool needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if buf == 0u64 || cap_chars == 0u64 { return false }
+    let units = str_to_utf16(text)
+    let copy_n = min_u64(units.len(), cap_chars - 1u64)
+    let .Some(bytes_n) = checked_mul_u64(copy_n + 1u64, 2u64) else { return false }
+    if !guest_ok(buf, bytes_n, true) { return false }
+    let raw = std.bytes.Bytes.with_capacity(bytes_n)
+    for i in 0u64..copy_n {
+        raw.push_u16_le(units[i])
+    }
+    raw.push_u16_le(0u16)
+    guest_wr_bytes(buf, raw.view_of())
+}
+
+pub fn guest_wr_units_z(
+    buf: u64,
+    units: [u16],
+) -> bool needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let .Some(bytes_n) = checked_mul_u64(units.len() + 1u64, 2u64) else { return false }
+    if !guest_ok(buf, bytes_n, true) { return false }
+    guest_wr_bytes(buf, units_to_le_bytes(units, true).view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Owned lazy `GuestHeap` & process-heap delegation
+// ---------------------------------------------------------------------------
+
+priv fn ensure_heap(mut st: ApphelpExtState) -> Option<win32_rt_base.GuestHeap> needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return .None }
+    if std.mem.replace(mut st.heap, .None) is .Some(h) {
+        return .Some(move h)
+    }
+    (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)).ok()
+}
+
+pub fn local_heap_alloc(mut st: ApphelpExtState, size: u64, zero: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = ensure_heap(mut st) else { return 0u64 }
+    let flags = if zero { win32_rt_base.HEAP_ZERO_MEMORY } else { 0u32 }
+    let req = if size == 0u64 { 1u64 } else { size }
+    let ptr = (try h.alloc(flags, req)).ok() ?? 0u64
+    st.heap = .Some(move h)
+    if ptr != 0u64 {
+        let _ = st.local_heap_ptrs.insert(ptr)
+    }
+    ptr
+}
+
+pub fn local_heap_free(mut st: ApphelpExtState, ptr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0u64 || !st.local_heap_ptrs.contains(ptr) { return false }
+    let .Some(h) = std.mem.replace(mut st.heap, .None) else { return false }
+    let ok = (try h.free(ptr)).is_ok()
+    st.heap = .Some(move h)
+    if ok {
+        let _ = st.local_heap_ptrs.remove(ptr)
+    }
+    ok
+}
+
+/// Allocate from host `GetProcessHeap()` when wired, else owned `GuestHeap`.
+pub fn proc_heap_alloc(
+    mut st: ApphelpExtState,
+    size: u64,
+    zero: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if st.destroyed { return 0u64 }
+    if ApphelpExtHost.proc_heap_alloc(size, zero) is .Some(va) {
+        return va
+    }
+    local_heap_alloc(mut st, size, zero)
+}
+
+/// Free a block allocated via `proc_heap_alloc` (or guest process heap).
+pub fn proc_heap_free(
+    mut st: ApphelpExtState,
+    ptr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if ptr == 0u64 { return true }
+    if st.local_heap_ptrs.contains(ptr) {
+        return local_heap_free(mut st, ptr)
+    }
+    if ApphelpExtHost.proc_heap_free(ptr) is .Some(ok) {
+        return ok
+    }
+    false
+}
+
+pub fn alloc_local_wide_units_z(
+    mut st: ApphelpExtState,
+    units: [u16],
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(n) = checked_mul_u64(units.len() + 1u64, 2u64) else { return 0u64 }
+    let va = local_heap_alloc(mut st, n, true)
+    if va == 0u64 { return 0u64 }
+    let raw = units_to_le_bytes(units, true)
+    if !guest_wr_bytes(va, raw.view_of()) {
+        let _ = local_heap_free(mut st, va)
+        return 0u64
+    }
+    va
+}
+
+pub fn alloc_local_wide_str_z(
+    mut st: ApphelpExtState,
+    text: str,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let units = str_to_utf16(text)
+    alloc_local_wide_units_z(mut st, units.view_of())
+}
+
+pub fn alloc_proc_wide_units_z(
+    mut st: ApphelpExtState,
+    units: [u16],
+) -> u64 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let .Some(n) = checked_mul_u64(units.len() + 1u64, 2u64) else { return 0u64 }
+    let va = proc_heap_alloc(mut st, n, true)
+    if va == 0u64 { return 0u64 }
+    let raw = units_to_le_bytes(units, true)
+    if !guest_wr_bytes(va, raw.view_of()) {
+        let _ = proc_heap_free(mut st, va)
+        return 0u64
+    }
+    va
+}
+
+// ---------------------------------------------------------------------------
+// Lazy `PROT_READ` static UTF-16LE tag-name table (`SdbTagToString`)
+// ---------------------------------------------------------------------------
+
+priv fn push_static_wide(mut blob: std.bytes.Bytes, text: str) -> u64 {
+    let off = blob.len()
+    let units = str_to_utf16(text)
+    for i in 0u64..units.len() {
+        blob.push_u16_le(units[i])
+    }
+    blob.push_u16_le(0u16)
+    off
+}
+
+priv fn ensure_static_tag_names(mut st: ApphelpExtState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.static_page_va != 0u64 { return true }
+    if st.destroyed { return false }
+    let blob = std.bytes.Bytes.new()
+    let invalid_off = push_static_wide(mut blob, "InvalidTag")
+    let offs: Map<u16, u64> = Map.new()
+    let tags = known_tag_ids()
+    for i in 0u64..tags.len() {
+        let t = tags[i]
+        let off = push_static_wide(mut blob, tag_name_str(t))
+        let _ = offs.insert(t, off)
+    }
+    let page_len = (try port_bytes.align_up_u64(blob.len(), GUEST_PAGE_SIZE)).ok() ?? GUEST_PAGE_SIZE
+    let .Ok(base) = (try port_guest_mem.vm_alloc(0u64, page_len, port_guest_mem.PROT_RW, false)) else {
+        return false
+    }
+    if !guest_wr_bytes(base, blob.view_of()) {
+        let _ = (try port_guest_mem.vm_free(base, page_len)).is_ok()
+        return false
+    }
+    let _ = (try port_guest_mem.vm_protect(base, page_len, port_guest_mem.PROT_READ)).is_ok()
+    for i in 0u64..tags.len() {
+        let t = tags[i]
+        if offs.lookup(t) is .Some(off) {
+            let _ = st.static_tag_vas.insert(t, base + off)
+        }
+    }
+    st.static_invalid_tag_va = base + invalid_off
+    st.static_page_va = base
+    st.static_page_len = page_len
+    true
+}
+
+pub fn tag_wide_va(mut st: ApphelpExtState, tag: u16) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_static_tag_names(mut st) { return 0u64 }
+    st.static_tag_vas.lookup(tag) ?? st.static_invalid_tag_va
+}
+
+// ---------------------------------------------------------------------------
+// Text, UTF-16, case folding, path, wildcard, and registry helpers
+// ---------------------------------------------------------------------------
+
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+pub fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+pub fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(ascii_upper_byte(s.byte(i)))
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+pub fn unicode_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i = 0u64
+    while i < s.len() {
+        let dec = std.text.decode_char(s, i)
+        let cp = dec.c
+        let lo: u32 = if cp < 0x80u32 {
+            ascii_lower_byte(cp.to_u8()).to_u32()
+        } else {
+            match std.text.Char.check(cp) {
+                .Some(ch) => std.text.lower_char(ch)
+                .None => cp
+            }
+        }
+        push_utf8_scalar(mut out, lo)
+        i += dec.len
+    }
+    (try out.to_str()).ok() ?? ascii_lower(s)
+}
+
+pub fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x1_0000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+pub fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn starts_with_ascii_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0u64..prefix.len() {
+        if ascii_lower_byte(s.byte(i)) != ascii_lower_byte(prefix.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn str_to_utf16(s: str) -> Vec<u16> {
+    win32_rt_base.utf8_to_utf16_units(s)
+}
+
+pub fn utf16_len(s: str) -> u64 {
+    str_to_utf16(s).len()
+}
+
+pub fn units_to_le_bytes(units: [u16], with_nul: bool) -> Vec<u8> {
+    let extra = if with_nul { 2u64 } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(units.len() * 2u64 + extra)
+    for i in 0u64..units.len() {
+        out.push_u16_le(units[i])
+    }
+    if with_nul { out.push_u16_le(0u16) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn wide_z_bytes(text: str) -> Vec<u8> {
+    let units = str_to_utf16(text)
+    units_to_le_bytes(units.view_of(), true)
+}
+
+pub fn utf16_to_str_lossy(units: [u16]) -> str {
+    let raw = units_to_le_bytes(units, false)
+    (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok() ?? ""
+}
+
+pub fn utf16_to_str_strict(units: [u16]) -> Option<str> {
+    let raw = units_to_le_bytes(units, false)
+    (try win32_rt_base.utf16le_to_utf8(raw.view_of())).ok()
+}
+
+pub fn utf16le_bytes_to_str_z(bytes: [u8]) -> str {
+    let units: Vec<u16> = []
+    let i = 0u64
+    while i + 1u64 < bytes.len() {
+        let u = bytes[i].to_u16() | (bytes[i + 1u64].to_u16() << 8u16)
+        if u == 0u16 { break }
+        units.push(u)
+        i += 2u64
+    }
+    utf16_to_str_lossy(units.view_of())
+}
+
+pub fn split_ascii_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        while i < n && is_ascii_ws(s.byte(i)) { i += 1u64 }
+        let start = i
+        while i < n && !is_ascii_ws(s.byte(i)) { i += 1u64 }
+        if i > start { out.push(s[start..i].clone()) }
+    }
+    out
+}
+
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+pub fn trim_end_slashes(s: str) -> str {
+    let e = s.len()
+    while e > 0u64 && (s.byte(e - 1u64) == '\\' || s.byte(e - 1u64) == '/') {
+        e -= 1u64
+    }
+    if e == s.len() { s.clone() } else { s[0u64..e].clone() }
+}
+
+pub fn trim_end_backslashes(s: str) -> str {
+    let e = s.len()
+    while e > 0u64 && s.byte(e - 1u64) == '\\' {
+        e -= 1u64
+    }
+    if e == s.len() { s.clone() } else { s[0u64..e].clone() }
+}
+
+pub fn strip_nt_prefix_any(s: str) -> str {
+    if s.len() >= 4u64 && s[0u64..4u64] == r"\??\" {
+        s[4u64..s.len()].clone()
+    } else {
+        s.clone()
+    }
+}
+
+pub fn strip_nt_dos_prefix(s: str) -> str {
+    if s.len() >= 6u64
+        && s.byte(0u64) == '\\'
+        && s.byte(1u64) == '?'
+        && s.byte(2u64) == '?'
+        && s.byte(3u64) == '\\'
+        && is_ascii_alpha(s.byte(4u64))
+        && s.byte(5u64) == ':'
+    {
+        s[4u64..s.len()].clone()
+    } else {
+        s.clone()
+    }
+}
+
+pub fn last_sep_index(s: str) -> Option<u64> {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == '\\' || s.byte(i) == '/' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn path_basename_raw(path: str) -> str {
+    match last_sep_index(path) {
+        .Some(idx) => path[(idx + 1u64)..path.len()].clone()
+        .None => path.clone()
+    }
+}
+
+pub fn path_dirname_opt(path: str) -> Option<str> {
+    match last_sep_index(path) {
+        .Some(idx) => .Some(path[0u64..idx].clone())
+        .None => .None
+    }
+}
+
+pub fn path_basename_trimmed(path: str) -> str {
+    let t = trim_end_slashes(path)
+    path_basename_raw(t)
+}
+
+pub fn path_dirname_trimmed(path: str) -> str {
+    let t = trim_end_slashes(path)
+    path_dirname_opt(t) ?? ""
+}
+
+pub fn split_once_byte(s: str, sep: u8) -> Option<str> {
+    for i in 0u64..s.len() {
+        if s.byte(i) == sep { return .Some(s[0u64..i].clone()) }
+    }
+    .None
+}
+
+pub fn split_once_byte_rest(s: str, sep: u8) -> Option<str> {
+    for i in 0u64..s.len() {
+        if s.byte(i) == sep { return .Some(s[(i + 1u64)..s.len()].clone()) }
+    }
+    .None
+}
+
+/// Case-insensitive DOS wildcard matching (`*` and `?`).
+pub fn wildcard_match(pattern: str, text: str) -> bool {
+    let pl = unicode_lower(pattern)
+    let tl = unicode_lower(text)
+    let p: Vec<u32> = []
+    for c in pl.chars() {
+        let v: u32 = c
+        p.push(v)
+    }
+    let t: Vec<u32> = []
+    for c in tl.chars() {
+        let v: u32 = c
+        t.push(v)
+    }
+    let pi = 0u64
+    let ti = 0u64
+    let has_star = false
+    let star_p = 0u64
+    let star_t = 0u64
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == 63u32 || p[pi] == t[ti]) {
+            pi += 1u64
+            ti += 1u64
+        } else if pi < p.len() && p[pi] == 42u32 {
+            has_star = true
+            star_p = pi
+            pi += 1u64
+            star_t = ti
+        } else if has_star {
+            pi = star_p + 1u64
+            star_t += 1u64
+            ti = star_t
+        } else {
+            return false
+        }
+    }
+    while pi < p.len() && p[pi] == 42u32 {
+        pi += 1u64
+    }
+    pi == p.len()
+}
+
+/// Check if a guest path targets a reserved DOS device name (CON, PRN, AUX, NUL,
+/// COM1..9, LPT1..9) on any component.
+pub fn is_reserved_device_path(path: str) -> bool {
+    let parts = path.replace("/", "\\").split("\\")
+    for i in 0u64..parts.len() {
+        let seg = parts[i]
+        let base = split_once_byte(seg, '.') ?? seg
+        let up = ascii_upper(base)
+        if up == "CON" || up == "PRN" || up == "AUX" || up == "NUL" {
+            return true
+        }
+        if up.len() == 4u64 && (up[0u64..3u64] == "COM" || up[0u64..3u64] == "LPT") {
+            let d = up.byte(3u64)
+            if d >= '1' && d <= '9' { return true }
+        }
+    }
+    false
+}
+
+pub fn reg_query_dword(root: u64, subkey: str, value_name: str) -> Option<u32> needs { ApphelpExtHost } {
+    let .Ok(v) = ApphelpExtHost.reg_query_value(root, subkey, value_name) else { return .None }
+    if v.reg_type == REG_DWORD && v.data.len() == 4u64 {
+        le_u32(v.data.view_of(), 0u64)
+    } else {
+        .None
+    }
+}
+
+pub fn reg_query_sz(
+    root: u64,
+    subkey: str,
+    value_name: str,
+    allow_expand: bool,
+) -> Option<str> needs { ApphelpExtHost } {
+    let .Ok(v) = ApphelpExtHost.reg_query_value(root, subkey, value_name) else { return .None }
+    let ok_ty = v.reg_type == REG_SZ || (allow_expand && v.reg_type == REG_EXPAND_SZ)
+    if !ok_ty || v.data.len() < 2u64 || v.data.len() > 65536u64 { return .None }
+    .Some(utf16le_bytes_to_str_z(v.data.view_of()))
+}

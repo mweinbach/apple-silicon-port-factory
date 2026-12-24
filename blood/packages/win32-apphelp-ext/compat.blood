@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/apphelp.rs and submodules
+// (ported from Wine 11.23 dlls/apphelp/, cross-checked against Wine 12.0-rc2
+// dlls/apphelp/{apphelp.spec,apphelp.c} and ReactOS dll/appcompat/apphelp/).
+// Copyright 2011 André Hentschel
+// Copyright 2012 Detlef Riekenberg
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Shim database registration, layer lookup, and `ShimData` packing (5 exports)
+/// ported from `crates/win32-rt/src/misc/apphelp/compat.rs`.
+namespace win32_apphelp_ext
+
+priv const COMPAT_MAX_LAYER_LEN: u64 = 256u64
+
+priv struct DbGuidAndName {
+    guid: port_bytes.Guid
+    name: Option<str>
+}
+
+priv fn read_db_guid_and_name(bytes: [u8], stringtable_id: u32) -> Option<DbGuidAndName> {
+    let root = pdb_find_child(bytes, TAGID_ROOT, TAG_DATABASE)?
+    let id_tag = pdb_find_child(bytes, root, TAG_DATABASE_ID)?
+    let g = pdb_read_guid_tag(bytes, id_tag)?
+    if guid_is_zero(g) { return .None }
+    let name: Option<str> = match pdb_find_child(bytes, root, TAG_NAME) {
+        .Some(t) => pdb_read_string(bytes, stringtable_id, t)
+        .None => .None
+    }
+    .Some(DbGuidAndName { guid: g, name: move name })
+}
+
+/// `SdbGetLayerTagRef`: resolves a named `TAG_LAYER` in `hsdb`'s main DB.
+pub fn sdb_get_layer_tag_ref(
+    st: ApphelpExtState,
+    hsdb: u64,
+    layer_name_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if hsdb == 0u64 { return TAGID_NULL }
+    let .Ok(name) = guest_rd_terminated_text(layer_name_va, true, MAX_PATH_WCHARS) else { return TAGID_NULL }
+    if name.is_empty() { return TAGID_NULL }
+    let .Some(ctx) = st.hsdbs.get_view(hsdb) else { return TAGID_NULL }
+    let .Some(db) = st.pdbs.get_view(ctx.main_pdb) else { return TAGID_NULL }
+    let bytes = db.bytes.view_of()
+    let .Some(database) = pdb_find_child(bytes, TAGID_ROOT, TAG_DATABASE) else { return TAGID_NULL }
+    let layer = pdb_named_tag(bytes, db.stringtable_id, database, TAG_LAYER, TAG_NAME, name)
+    if layer == TAGID_NULL || (layer & TAGREF_INDEX_MASK) != 0u32 || !pdb_contains_record(bytes, layer) {
+        return TAGID_NULL
+    }
+    layer
+}
+
+/// `SdbRegisterDatabase`: registers an `.sdb` in guest-local `HKLM\...\InstalledSDB`.
+pub fn sdb_register_database(
+    path_va: u64,
+    db_type: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let .Ok(win_path) = guest_rd_terminated_text(path_va, true, MAX_PATH_WCHARS) else {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    if win_path.is_empty() {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let pdb = match read_sdb(win_path, 0u32) {
+        .Ok(d) => move d
+        .Err(code) => { set_last_err(code); return 0u32 }
+    }
+    let .Some(info) = read_db_guid_and_name(pdb.bytes.view_of(), pdb.stringtable_id) else {
+        set_last_err(ERR_INVALID_DATA)
+        return 0u32
+    }
+    let guid_str = format_guid_braced(info.guid, false)
+    let subkey = "$INSTALLED_SDB_KEY\\$guid_str"
+    let rc = ApphelpExtHost.reg_create_key(HKEY_LOCAL_MACHINE, subkey)
+    if rc != ERR_SUCCESS {
+        set_last_err(rc)
+        return 0u32
+    }
+    let path_bytes = wide_z_bytes(win_path)
+    let r1 = ApphelpExtHost.reg_set_value(HKEY_LOCAL_MACHINE, subkey, "DatabasePath", REG_SZ, path_bytes.view_of())
+    if r1 != ERR_SUCCESS { set_last_err(r1); return 0u32 }
+    let ft = ApphelpExtHost.system_time_filetime()
+    let ts: [u8; 8] = [
+        (ft & 0xFFu64).to_u8(),
+        ((ft >> 8u64) & 0xFFu64).to_u8(),
+        ((ft >> 16u64) & 0xFFu64).to_u8(),
+        ((ft >> 24u64) & 0xFFu64).to_u8(),
+        ((ft >> 32u64) & 0xFFu64).to_u8(),
+        ((ft >> 40u64) & 0xFFu64).to_u8(),
+        ((ft >> 48u64) & 0xFFu64).to_u8(),
+        ((ft >> 56u64) & 0xFFu64).to_u8(),
+    ]
+    let r2 = ApphelpExtHost.reg_set_value(HKEY_LOCAL_MACHINE, subkey, "DatabaseInstallTimeStamp", REG_QWORD, ts)
+    if r2 != ERR_SUCCESS { set_last_err(r2); return 0u32 }
+    let dt: [u8; 4] = [
+        (db_type & 0xFFu32).to_u8(),
+        ((db_type >> 8u32) & 0xFFu32).to_u8(),
+        ((db_type >> 16u32) & 0xFFu32).to_u8(),
+        ((db_type >> 24u32) & 0xFFu32).to_u8(),
+    ]
+    let r3 = ApphelpExtHost.reg_set_value(HKEY_LOCAL_MACHINE, subkey, "DatabaseType", REG_DWORD, dt)
+    if r3 != ERR_SUCCESS { set_last_err(r3); return 0u32 }
+    if info.name is .Some(desc) {
+        let db = wide_z_bytes(desc)
+        let r4 = ApphelpExtHost.reg_set_value(HKEY_LOCAL_MACHINE, subkey, "DatabaseDescription", REG_SZ, db.view_of())
+        if r4 != ERR_SUCCESS { set_last_err(r4); return 0u32 }
+    }
+    let _ = ApphelpExtHost.base_flush_appcompat_cache()
+    1u32
+}
+
+/// `SdbUnregisterDatabase`: removes a registered `.sdb` GUID subkey.
+pub fn sdb_unregister_database(guid_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let .Some(g) = guest_rd_guid(guid_va) else {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let guid_str = format_guid_braced(g, false)
+    let subkey = "$INSTALLED_SDB_KEY\\$guid_str"
+    let rc = ApphelpExtHost.reg_delete_key(HKEY_LOCAL_MACHINE, subkey)
+    if rc != ERR_SUCCESS {
+        set_last_err(rc)
+        return 0u32
+    }
+    let _ = ApphelpExtHost.base_flush_appcompat_cache()
+    1u32
+}
+
+/// Internal helper building a 1500-byte `ShimData` (`Win7` layout) from `query_bytes`.
+pub fn pack_appcompat_data_bytes(st: ApphelpExtState, hsdb: u64, query_bytes: [u8]) -> Vec<u8> {
+    let layer_count = min_u64((le_u32(query_bytes, 172u64) ?? 0u32).to_u64(), SDB_MAX_LAYERS)
+    let layer_names: Vec<str> = []
+    if hsdb != 0u64 && layer_count > 0u64 {
+        for i in 0u64..layer_count {
+            let tr = le_u32(query_bytes, 128u64 + i * 4u64) ?? TAGID_NULL
+            if tr == TAGID_NULL { continue }
+            let .Some(res) = resolve_tagref_any(st, hsdb, tr) else { continue }
+            let .Some(db) = st.pdbs.get_view(res.pdb_key) else { continue }
+            if pdb_find_child(db.bytes.view_of(), res.tagid, TAG_NAME) is .Some(t) {
+                if pdb_read_string(db.bytes.view_of(), db.stringtable_id, t) is .Some(name) {
+                    if !name.is_empty() { layer_names.push(move name) }
+                }
+            }
+        }
+    }
+    let blob = Vec.zeroed_u8(SHIMDATA_WIN7_SIZE)
+    let mod_bytes = wide_z_bytes(r"C:\Windows\system32\apphelp.dll")
+    let mod_copy = min_u64(mod_bytes.len(), 520u64)
+    copy_into_slice(mut blob.view_of_mut(), 0u64, mod_bytes.view_of(), 0u64, mod_copy)
+    put_u32_le(mut blob.view_of_mut(), 520u64, SHIMDATA_WIN7_SIZE.to_u32())
+    put_u32_le(mut blob.view_of_mut(), 524u64, SHIMDATA_MAGIC)
+    copy_into_slice(mut blob.view_of_mut(), 528u64, query_bytes, 0u64, SDBQUERYRESULT_SIZE)
+    if !layer_names.is_empty() {
+        let joined = std.text.join(layer_names, " ")
+        let units = str_to_utf16(joined)
+        let n = min_u64(units.len(), COMPAT_MAX_LAYER_LEN - 1u64)
+        for i in 0u64..n {
+            put_u16_le(mut blob.view_of_mut(), 984u64 + i * 2u64, units[i])
+        }
+        put_u16_le(mut blob.view_of_mut(), 984u64 + n * 2u64, 0u16)
+    }
+    blob
+}
+
+/// `SdbPackAppCompatData`: allocates and writes a 1500-byte `ShimData` block.
+pub fn sdb_pack_app_compat_data(
+    mut st: ApphelpExtState,
+    hsdb: u64,
+    query_result_va: u64,
+    out_data_va: u64,
+    out_size_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if query_result_va == 0u64
+        || out_data_va == 0u64
+        || out_size_va == 0u64
+        || !guest_ok(query_result_va, SDBQUERYRESULT_SIZE, false)
+        || !guest_ok(out_data_va, 8u64, true)
+        || !guest_ok(out_size_va, 4u64, true)
+    {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let .Some(qb) = guest_rd_bytes(query_result_va, SDBQUERYRESULT_SIZE) else {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let blob = pack_appcompat_data_bytes(st, hsdb, qb.view_of())
+    let raw_va = proc_heap_alloc(mut st, SHIMDATA_WIN7_SIZE, true)
+    if raw_va == 0u64 {
+        set_last_err(ERR_NOT_ENOUGH_MEMORY)
+        return 0u32
+    }
+    if !guest_wr_bytes(raw_va, blob.view_of()) {
+        let _ = proc_heap_free(mut st, raw_va)
+        set_last_err(ERR_NOT_ENOUGH_MEMORY)
+        return 0u32
+    }
+    let _ = guest_wr_u64(out_data_va, raw_va)
+    let _ = guest_wr_u32(out_size_va, SHIMDATA_WIN7_SIZE.to_u32())
+    1u32
+}
+
+/// `SdbGetAppCompatDataSize`: inspects Vista/7/8/10v1 (520), Win2k3 (68), and Win10v2 (0) headers.
+pub fn sdb_get_app_compat_data_size(
+    data_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if data_va == 0u64 { return 0u32 }
+    let offs: [u64; 3] = [520u64, 68u64, 0u64]
+    for i in 0u64..3u64 {
+        let .Some(addr) = checked_add_u64(data_va, offs[i]) else { continue }
+        if !guest_ok(addr, 8u64, false) { continue }
+        let .Some(hdr) = guest_rd_bytes(addr, 8u64) else { continue }
+        let dw_size = le_u32(hdr.view_of(), 0u64) ?? 0u32
+        let dw_magic = le_u32(hdr.view_of(), 4u64) ?? 0u32
+        if dw_magic == SHIMDATA_MAGIC { return dw_size }
+    }
+    0u32
+}

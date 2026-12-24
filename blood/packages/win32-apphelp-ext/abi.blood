@@ -1,0 +1,801 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/apphelp.rs and submodules
+// (ported from Wine 11.23 dlls/apphelp/, cross-checked against Wine 12.0-rc2
+// dlls/apphelp/{apphelp.spec,apphelp.c} and ReactOS dll/appcompat/apphelp/).
+// Copyright 2011 André Hentschel
+// Copyright 2012 Detlef Riekenberg
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// ABI constants, Win32 error codes, SDB `u16` tag constants, standard database
+/// GUIDs, Win64 struct sizes/offsets, uniform dispatch-band layout (slot `0x84`),
+/// host-hook data types, `Win64Args` / `RegisterStats` / `RegisterError` /
+/// `DataExport`, and arithmetic/GUID/endian helpers for `win32_apphelp_ext`.
+namespace win32_apphelp_ext
+
+// ---------------------------------------------------------------------------
+// Package contract and synthetic dispatch band (slot 0x84, 16 MiB)
+// ---------------------------------------------------------------------------
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const APPHELP_DLL: str = "apphelp.dll"
+
+/// Built-in DLL name not yet listed in `port-runner`'s `BUILTIN_DLL_NAMES`.
+pub const NEW_BUILTIN_DLL_NAMES: [str; 1] = ["apphelp.dll"]
+
+/// Default synthetic dispatch base (Wave W5 slot `0x84`, 16 MiB band).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_8400_0000u64
+
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+
+/// Number of concrete `.FnPtr` exports registered on `apphelp.dll` (`0..160`).
+pub const EXPORT_COUNT: u64 = 160u64
+
+/// Exclusive upper bound of the exported-function dispatch tokens.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Exclusive upper limit of the 16 MiB slot `0x84` reservation.
+pub const DISPATCH_BAND_LIMIT: u64 = 0xFFFF_4000_8500_0000u64
+
+/// Number of `.DataPtr` exports (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+
+/// Number of `.Forward` exports (`0`).
+pub const FORWARD_COUNT: u64 = 0u64
+
+/// Number of fixed-ordinal exports (`0`; all 168 rows in `apphelp.spec` use `@`).
+pub const ORDINAL_COUNT: u64 = 0u64
+
+/// Byte offset from Win64 `HostCall` `rsp` to the 5th argument (past shadow space).
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+
+pub const GUEST_PAGE_SIZE: u64 = 0x1000u64
+pub const INVALID_HANDLE_VAL: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+/// Maximum dense handle ID (shifted left by 3 so handles are 8-byte aligned
+/// and strictly keep top byte `0x00`, well clear of `INVALID_HANDLE_VAL`).
+pub const MAX_HANDLE_ID: u32 = 0x1FFF_FFFFu32
+
+// ---------------------------------------------------------------------------
+// Win32 error codes, registry hives/types, and write modes
+// ---------------------------------------------------------------------------
+
+pub const ERR_SUCCESS: u32 = 0u32
+pub const ERR_FILE_NOT_FOUND: u32 = 2u32
+pub const ERR_PATH_NOT_FOUND: u32 = 3u32
+pub const ERR_ACCESS_DENIED: u32 = 5u32
+pub const ERR_INVALID_HANDLE: u32 = 6u32
+pub const ERR_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const ERR_INVALID_DATA: u32 = 13u32
+pub const ERR_WRITE_FAULT: u32 = 29u32
+pub const ERR_READ_FAULT: u32 = 30u32
+pub const ERR_SHARING_VIOLATION: u32 = 32u32
+pub const ERR_NOT_SUPPORTED: u32 = 50u32
+pub const ERR_FILE_EXISTS: u32 = 80u32
+pub const ERR_INVALID_PARAMETER: u32 = 87u32
+pub const ERR_INSUFFICIENT_BUFFER: u32 = 122u32
+pub const ERR_MOD_NOT_FOUND: u32 = 126u32
+pub const ERR_ALREADY_EXISTS: u32 = 183u32
+pub const ERR_BAD_EXE_FORMAT: u32 = 193u32
+pub const ERR_NO_MORE_ITEMS: u32 = 259u32
+pub const ERR_NOT_FOUND: u32 = 1168u32
+pub const ERR_INTERNAL_DB_CORRUPTION: u32 = 1358u32
+
+pub const HKEY_CURRENT_USER: u64 = 0x8000_0001u64
+pub const HKEY_LOCAL_MACHINE: u64 = 0x8000_0002u64
+
+pub const REG_NONE: u32 = 0u32
+pub const REG_SZ: u32 = 1u32
+pub const REG_EXPAND_SZ: u32 = 2u32
+pub const REG_BINARY: u32 = 3u32
+pub const REG_DWORD: u32 = 4u32
+pub const REG_MULTI_SZ: u32 = 7u32
+pub const REG_QWORD: u32 = 11u32
+
+pub const WRITE_MODE_CREATE_NEW: u32 = 1u32
+pub const WRITE_MODE_CREATE_ALWAYS: u32 = 2u32
+pub const WRITE_MODE_APPEND: u32 = 3u32
+
+pub const APPCOMPAT_FLAGS_KEY: str = r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags"
+pub const INSTALLED_SDB_KEY: str = r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\InstalledSDB"
+pub const CUSTOM_SDB_KEY: str = r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Custom"
+pub const LAYERS_REG_KEY: str = r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers"
+
+// ---------------------------------------------------------------------------
+// SDB Constants & Tag Types (`u16` — zero 64-bit tag constants)
+// ---------------------------------------------------------------------------
+
+pub const TAGID_NULL: u32 = 0u32
+pub const TAGID_ROOT: u32 = 0u32
+
+pub const TAG_TYPE_MASK: u16 = 0xF000u16
+pub const TAG_TYPE_NULL: u16 = 0x1000u16
+pub const TAG_TYPE_BYTE: u16 = 0x2000u16
+pub const TAG_TYPE_WORD: u16 = 0x3000u16
+pub const TAG_TYPE_DWORD: u16 = 0x4000u16
+pub const TAG_TYPE_QWORD: u16 = 0x5000u16
+pub const TAG_TYPE_STRINGREF: u16 = 0x6000u16
+pub const TAG_TYPE_LIST: u16 = 0x7000u16
+pub const TAG_TYPE_STRING: u16 = 0x8000u16
+pub const TAG_TYPE_BINARY: u16 = 0x9000u16
+
+pub const TAG_NULL: u16 = 0x0000u16
+pub const TAG_APPHELP_SP: u16 = 0x1005u16
+pub const TAG_MERGE_REMOVE: u16 = 0x1018u16
+
+pub const TAG_INDEX_TAG: u16 = 0x3802u16
+pub const TAG_INDEX_KEY: u16 = 0x3803u16
+
+pub const TAG_SIZE: u16 = 0x4001u16
+pub const TAG_OFFSET: u16 = 0x4002u16
+pub const TAG_CHECKSUM: u16 = 0x4003u16
+pub const TAG_SHIM_TAGID: u16 = 0x4004u16
+pub const TAG_PATCH_TAGID: u16 = 0x4005u16
+pub const TAG_MODULE_TYPE: u16 = 0x4006u16
+pub const TAG_VERDATEHI: u16 = 0x4007u16
+pub const TAG_VERDATELO: u16 = 0x4008u16
+pub const TAG_VERFILEOS: u16 = 0x4009u16
+pub const TAG_VERFILETYPE: u16 = 0x400Au16
+pub const TAG_PE_CHECKSUM: u16 = 0x400Bu16
+pub const TAG_PREVOSMAJORVER: u16 = 0x400Cu16
+pub const TAG_PREVOSMINORVER: u16 = 0x400Du16
+pub const TAG_PREVOSPLATFORMID: u16 = 0x400Eu16
+pub const TAG_PREVOSBUILDNO: u16 = 0x400Fu16
+pub const TAG_PROBLEMSEVERITY: u16 = 0x4010u16
+pub const TAG_LANGID: u16 = 0x4011u16
+pub const TAG_VER_LANGUAGE: u16 = 0x4012u16
+pub const TAG_HTMLHELPID: u16 = 0x4015u16
+pub const TAG_INDEX_FLAGS: u16 = 0x4016u16
+pub const TAG_FLAGS: u16 = 0x4017u16
+pub const TAG_VALUETYPE: u16 = 0x4018u16
+pub const TAG_DATA_DWORD: u16 = 0x4019u16
+pub const TAG_LAYER_TAGID: u16 = 0x401Au16
+pub const TAG_MSI_TRANSFORM_TAGID: u16 = 0x401Bu16
+pub const TAG_LINKER_VERSION: u16 = 0x401Cu16
+pub const TAG_LINK_DATE: u16 = 0x401Du16
+pub const TAG_UPTO_LINK_DATE: u16 = 0x401Eu16
+pub const TAG_FLAG_TAGID: u16 = 0x4020u16
+pub const TAG_OS_PLATFORM: u16 = 0x4023u16
+pub const TAG_APP_NAME_RC_ID: u16 = 0x4024u16
+pub const TAG_VENDOR_NAME_RC_ID: u16 = 0x4025u16
+pub const TAG_SUMMARY_MSG_RC_ID: u16 = 0x4026u16
+pub const TAG_PARAMETER1_RC_ID: u16 = 0x4029u16
+pub const TAG_CONTEXT_TAGID: u16 = 0x4030u16
+pub const TAG_EXE_WRAPPER: u16 = 0x4031u16
+pub const TAG_FW_LINK_ID: u16 = 0x4056u16
+pub const TAG_KB_ARTICLE_ID: u16 = 0x4057u16
+pub const TAG_EXITCODE: u16 = 0x405Cu16
+
+pub const TAG_TIME: u16 = 0x5001u16
+pub const TAG_BIN_FILE_VERSION: u16 = 0x5002u16
+pub const TAG_BIN_PRODUCT_VERSION: u16 = 0x5003u16
+pub const TAG_MODTIME: u16 = 0x5004u16
+pub const TAG_FLAG_MASK_KERNEL: u16 = 0x5005u16
+pub const TAG_UPTO_BIN_PRODUCT_VERSION: u16 = 0x5006u16
+pub const TAG_DATA_QWORD: u16 = 0x5007u16
+pub const TAG_FLAG_MASK_USER: u16 = 0x5008u16
+pub const TAG_FLAGS_NTVDM1: u16 = 0x5009u16
+pub const TAG_FLAGS_NTVDM2: u16 = 0x500Au16
+pub const TAG_FLAGS_NTVDM3: u16 = 0x500Bu16
+pub const TAG_FLAG_MASK_SHELL: u16 = 0x500Cu16
+pub const TAG_UPTO_BIN_FILE_VERSION: u16 = 0x500Du16
+
+pub const TAG_NAME: u16 = 0x6001u16
+pub const TAG_DESCRIPTION: u16 = 0x6002u16
+pub const TAG_MODULE: u16 = 0x6003u16
+pub const TAG_API: u16 = 0x6004u16
+pub const TAG_VENDOR: u16 = 0x6005u16
+pub const TAG_APP_NAME: u16 = 0x6006u16
+pub const TAG_COMMAND_LINE: u16 = 0x6008u16
+pub const TAG_COMPANY_NAME: u16 = 0x6009u16
+pub const TAG_DLLFILE: u16 = 0x600Au16
+pub const TAG_WILDCARD_NAME: u16 = 0x600Bu16
+pub const TAG_PRODUCT_NAME: u16 = 0x6010u16
+pub const TAG_PRODUCT_VERSION: u16 = 0x6011u16
+pub const TAG_FILE_DESCRIPTION: u16 = 0x6012u16
+pub const TAG_FILE_VERSION: u16 = 0x6013u16
+pub const TAG_ORIGINAL_FILENAME: u16 = 0x6014u16
+pub const TAG_INTERNAL_NAME: u16 = 0x6015u16
+pub const TAG_LEGAL_COPYRIGHT: u16 = 0x6016u16
+pub const TAG_16BIT_DESCRIPTION: u16 = 0x6017u16
+pub const TAG_APPHELP_DETAILS: u16 = 0x6018u16
+pub const TAG_LINK_URL: u16 = 0x6019u16
+pub const TAG_LINK_TEXT: u16 = 0x601Au16
+pub const TAG_APPHELP_TITLE: u16 = 0x601Bu16
+pub const TAG_APPHELP_CONTACT: u16 = 0x601Cu16
+pub const TAG_SXS_MANIFEST: u16 = 0x601Du16
+pub const TAG_DATA_STRING: u16 = 0x601Eu16
+pub const TAG_MSI_TRANSFORM_FILE: u16 = 0x601Fu16
+pub const TAG_16BIT_MODULE_NAME: u16 = 0x6020u16
+pub const TAG_EXPORT_NAME: u16 = 0x6024u16
+pub const TAG_APPHELP_PACKAGE: u16 = 0x6033u16
+
+pub const TAG_DATABASE: u16 = 0x7001u16
+pub const TAG_LIBRARY: u16 = 0x7002u16
+pub const TAG_INEXCLUDE: u16 = 0x7003u16
+pub const TAG_SHIM: u16 = 0x7004u16
+pub const TAG_PATCH: u16 = 0x7005u16
+pub const TAG_APP: u16 = 0x7006u16
+pub const TAG_EXE: u16 = 0x7007u16
+pub const TAG_MATCHING_FILE: u16 = 0x7008u16
+pub const TAG_SHIM_REF: u16 = 0x7009u16
+pub const TAG_PATCH_REF: u16 = 0x700Au16
+pub const TAG_LAYER: u16 = 0x700Bu16
+pub const TAG_FILE: u16 = 0x700Cu16
+pub const TAG_APPHELP: u16 = 0x700Du16
+pub const TAG_LINK: u16 = 0x700Eu16
+pub const TAG_DATA: u16 = 0x700Fu16
+pub const TAG_MSI_TRANSFORM: u16 = 0x7010u16
+pub const TAG_MSI_TRANSFORM_REF: u16 = 0x7011u16
+pub const TAG_MSI_PACKAGE: u16 = 0x7012u16
+pub const TAG_FLAG: u16 = 0x7013u16
+pub const TAG_MSI_CUSTOM_ACTION: u16 = 0x7014u16
+pub const TAG_FLAG_REF: u16 = 0x7015u16
+pub const TAG_LOOKUP: u16 = 0x7017u16
+pub const TAG_CONTEXT: u16 = 0x7018u16
+pub const TAG_CONTEXT_REF: u16 = 0x7019u16
+pub const TAG_REINSTALL_UPGRADE: u16 = 0x7027u16
+pub const TAG_BLOCK_UPGRADE: u16 = 0x7029u16
+pub const TAG_QUIRK_REF: u16 = 0x702Cu16
+pub const TAG_EXE_ALT: u16 = 0x7036u16
+pub const TAG_MSI_WILDCARD_PACKAGE: u16 = 0x7061u16
+pub const TAG_STRINGTABLE: u16 = 0x7801u16
+pub const TAG_INDEXES: u16 = 0x7802u16
+pub const TAG_INDEX: u16 = 0x7803u16
+
+pub const TAG_STRINGTABLE_ITEM: u16 = 0x8801u16
+
+pub const TAG_PATCH_BITS: u16 = 0x9002u16
+pub const TAG_FILE_BITS: u16 = 0x9003u16
+pub const TAG_EXE_ID: u16 = 0x9004u16
+pub const TAG_DATA_BITS: u16 = 0x9005u16
+pub const TAG_MSI_PACKAGE_ID: u16 = 0x9006u16
+pub const TAG_DATABASE_ID: u16 = 0x9007u16
+pub const TAG_APP_ID: u16 = 0x9011u16
+pub const TAG_INDEX_BITS: u16 = 0x9801u16
+
+// ---------------------------------------------------------------------------
+// SDB database flags, masks, and structure sizes
+// ---------------------------------------------------------------------------
+
+pub const SDB_DATABASE_MAIN_MSI: u32 = 0x8002_0000u32
+pub const SDB_DATABASE_MAIN_SHIM: u32 = 0x8003_0000u32
+pub const SDB_DATABASE_MAIN_DRIVERS: u32 = 0x8004_0000u32
+pub const SDB_DATABASE_MAIN_MASK: u32 = 0x8000_0000u32
+
+pub const HID_DOS_PATHS: u32 = 0x0000_0001u32
+pub const HID_DATABASE_FULLPATH: u32 = 0x0000_0002u32
+pub const HID_NO_DATABASE: u32 = 0x0000_0004u32
+
+pub const LOCAL_TAGREF_MASK: u32 = 0x1000_0000u32
+pub const TAGREF_INDEX_MASK: u32 = 0xF000_0000u32
+pub const TAGREF_OFFSET_MASK: u32 = 0x0FFF_FFFFu32
+
+pub const SDB_HEADER_SIZE: u64 = 12u64
+pub const SDB_MAX_FILE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+pub const SDB_MAX_EXES: u64 = 16u64
+pub const SDB_MAX_LAYERS: u64 = 8u64
+pub const SDBQUERYRESULT_SIZE: u64 = 456u64
+pub const SHIMDATA_MAGIC: u32 = 0xAC0D_EDABu32
+pub const SHIMDATA_WIN7_SIZE: u64 = 1500u64
+pub const APPHELP_DATA_SIZE: u64 = 80u64
+pub const APPHELP_INFO_SIZE: u64 = 0x58u64
+pub const APPHELP_CTX_SIZE: u64 = 0xD8u64
+pub const MAX_PATH_WCHARS: u64 = 32768u64
+pub const MAX_UNICODE_STRING_WCHARS: u64 = 0x7FFEu64
+
+pub const IMAGE_FILE_MACHINE_I386: u16 = 0x014Cu16
+pub const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664u16
+pub const IMAGE_TYPE_ANY: u16 = 0x7FFFu16
+
+pub const SHIM_ERR: u32 = 0u32
+pub const SHIM_WARN: u32 = 1u32
+pub const SHIM_INFO: u32 = 2u32
+pub const SHIM_USER: u32 = 3u32
+
+// ---------------------------------------------------------------------------
+// Standard database & sentinel GUID constructors
+// ---------------------------------------------------------------------------
+
+pub fn guid_make(
+    d1: u32,
+    d2: u16,
+    d3: u16,
+    b0: u8,
+    b1: u8,
+    b2: u8,
+    b3: u8,
+    b4: u8,
+    b5: u8,
+    b6: u8,
+    b7: u8,
+) -> port_bytes.Guid {
+    port_bytes.Guid { data1: d1, data2: d2, data3: d3, data4: [b0, b1, b2, b3, b4, b5, b6, b7] }
+}
+
+pub fn guid_sysmain() -> port_bytes.Guid {
+    guid_make(0x11111111u32, 0x1111u16, 0x1111u16, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8)
+}
+
+pub fn guid_messages() -> port_bytes.Guid {
+    guid_make(0x22222222u32, 0x2222u16, 0x2222u16, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8)
+}
+
+pub fn guid_msimain() -> port_bytes.Guid {
+    guid_make(0xd8ff6d16u32, 0x6a3au16, 0x468au16, 0x8bu8, 0x44u8, 0x01u8, 0x71u8, 0x4du8, 0xdcu8, 0x49u8, 0xeau8)
+}
+
+pub fn guid_drvmain() -> port_bytes.Guid {
+    guid_make(0xf9ab2228u32, 0x3312u16, 0x4a73u16, 0xb6u8, 0xf9u8, 0x93u8, 0x6du8, 0x70u8, 0xe1u8, 0x12u8, 0xefu8)
+}
+
+pub fn guid_sysmerge() -> port_bytes.Guid {
+    guid_make(0xdfc40035u32, 0x55cfu16, 0x45cfu16, 0xa1u8, 0x41u8, 0xdeu8, 0x12u8, 0x12u8, 0x77u8, 0x55u8, 0x8fu8)
+}
+
+pub fn guid_msimerge() -> port_bytes.Guid {
+    guid_make(0xf66fc057u32, 0x75ecu16, 0x4557u16, 0xb8u8, 0x0cu8, 0xceu8, 0x8bu8, 0xd6u8, 0xa5u8, 0x72u8, 0x36u8)
+}
+
+pub fn guid_drvmerge() -> port_bytes.Guid {
+    guid_make(0xeddcd396u32, 0x6c20u16, 0x4aaeu16, 0xa5u8, 0xafu8, 0xa7u8, 0x42u8, 0xa7u8, 0xcbu8, 0x24u8, 0x10u8)
+}
+
+pub fn guid_patch_sdb() -> port_bytes.Guid {
+    guid_make(0x22221111u32, 0x1111u16, 0x1111u16, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8)
+}
+
+pub fn guid_msi_wildcard() -> port_bytes.Guid {
+    guid_make(0xffffffffu32, 0xffffu16, 0xffffu16, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0x70u8, 0x61u8)
+}
+
+pub fn guid_is_zero(g: port_bytes.Guid) -> bool {
+    g == port_bytes.Guid.nil()
+}
+
+pub fn guid_xor_key(g: port_bytes.Guid) -> u64 {
+    let raw = g.to_le_bytes()
+    let lo = std.bytes.load_u64_le(raw, 0u64)
+    let hi = std.bytes.load_u64_le(raw, 8u64)
+    lo ^ hi
+}
+
+pub fn guid_from_slice_at(data: [u8], off: u64) -> Option<port_bytes.Guid> {
+    if off > data.len() || data.len() - off < 16u64 { return .None }
+    (try port_bytes.read_guid_le(data, off)).ok()
+}
+
+pub fn write_guid_into(mut dst: [u8], off: u64, g: port_bytes.Guid) {
+    let b = g.to_le_bytes()
+    for i in 0u64..16u64 {
+        dst[off + i] = b[i]
+    }
+}
+
+priv fn hex_digit_byte(n: u8, upper: bool) -> u8 {
+    let v = n & 0xFu8
+    if v < 10u8 { '0' + v } else if upper { 'A' + (v - 10u8) } else { 'a' + (v - 10u8) }
+}
+
+pub fn push_hex_u8(mut out: std.bytes.Bytes, v: u8, upper: bool) {
+    out.push_byte(hex_digit_byte(v >> 4u8, upper))
+    out.push_byte(hex_digit_byte(v, upper))
+}
+
+pub fn push_hex_u16(mut out: std.bytes.Bytes, v: u16, upper: bool) {
+    push_hex_u8(mut out, ((v >> 8u16) & 0xFFu16).to_u8(), upper)
+    push_hex_u8(mut out, (v & 0xFFu16).to_u8(), upper)
+}
+
+pub fn push_hex_u32(mut out: std.bytes.Bytes, v: u32, upper: bool) {
+    push_hex_u16(mut out, ((v >> 16u32) & 0xFFFFu32).to_u16(), upper)
+    push_hex_u16(mut out, (v & 0xFFFFu32).to_u16(), upper)
+}
+
+pub fn format_guid_braced(g: port_bytes.Guid, upper: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(38u64)
+    out.push_byte('{')
+    push_hex_u32(mut out, g.data1, upper)
+    out.push_byte('-')
+    push_hex_u16(mut out, g.data2, upper)
+    out.push_byte('-')
+    push_hex_u16(mut out, g.data3, upper)
+    out.push_byte('-')
+    push_hex_u8(mut out, g.data4[0], upper)
+    push_hex_u8(mut out, g.data4[1], upper)
+    out.push_byte('-')
+    for i in 2u64..8u64 {
+        push_hex_u8(mut out, g.data4[i], upper)
+    }
+    out.push_byte('}')
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn parse_hex_u64_exact(s: str, max_digits: u64, require_exact: bool) -> Option<u64> {
+    if s.is_empty() || s.len() > max_digits { return .None }
+    if require_exact && s.len() != max_digits { return .None }
+    let acc = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let d = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10u8).to_u64()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10u8).to_u64()
+        } else {
+            return .None
+        }
+        acc = (acc << 4u64) | d
+    }
+    .Some(acc)
+}
+
+pub fn parse_guid_text(text: str, strict_first3: bool) -> Option<port_bytes.Guid> {
+    let trimmed = text.trim()
+    let s = 0u64
+    let e = trimmed.len()
+    while s < e && trimmed.byte(s) == '{' { s += 1u64 }
+    while e > s && trimmed.byte(e - 1u64) == '}' { e -= 1u64 }
+    let body = trimmed[s..e].clone()
+    let parts = body.split("-")
+    if parts.len() != 5u64 || parts[3].len() != 4u64 || parts[4].len() != 12u64 {
+        return .None
+    }
+    let .Some(d1) = parse_hex_u64_exact(parts[0], 8u64, strict_first3) else { return .None }
+    let .Some(d2) = parse_hex_u64_exact(parts[1], 4u64, strict_first3) else { return .None }
+    let .Some(d3) = parse_hex_u64_exact(parts[2], 4u64, strict_first3) else { return .None }
+    let .Some(p3) = parse_hex_u64_exact(parts[3], 4u64, true) else { return .None }
+    let .Some(p4) = parse_hex_u64_exact(parts[4], 12u64, true) else { return .None }
+    .Some(guid_make(
+        d1.to_u32(),
+        d2.to_u16(),
+        d3.to_u16(),
+        ((p3 >> 8u64) & 0xFFu64).to_u8(),
+        (p3 & 0xFFu64).to_u8(),
+        ((p4 >> 40u64) & 0xFFu64).to_u8(),
+        ((p4 >> 32u64) & 0xFFu64).to_u8(),
+        ((p4 >> 24u64) & 0xFFu64).to_u8(),
+        ((p4 >> 16u64) & 0xFFu64).to_u8(),
+        ((p4 >> 8u64) & 0xFFu64).to_u8(),
+        (p4 & 0xFFu64).to_u8(),
+    ))
+}
+
+pub fn format_hex_u64_min(v: u64, upper: bool) -> str {
+    if v == 0u64 { return "0" }
+    let rev: Vec<u8> = []
+    let cur = v
+    while cur > 0u64 {
+        rev.push(hex_digit_byte((cur & 0xFu64).to_u8(), upper))
+        cur >>= 4u64
+    }
+    let out = std.bytes.Bytes.with_capacity(rev.len())
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(rev[i])
+    }
+    (try out.to_str()).ok() ?? "0"
+}
+
+pub fn format_dec_u64_pad(v: u64, width: u64, pad: u8) -> str {
+    let raw = std.text.show(v)
+    if raw.len() >= width { return move raw }
+    let out = std.bytes.Bytes.with_capacity(width)
+    for _ in 0u64..(width - raw.len()) {
+        out.push_byte(pad)
+    }
+    out.push_str(raw)
+    (try out.to_str()).ok() ?? raw
+}
+
+// ---------------------------------------------------------------------------
+// Uniform registration & Win64 dispatch structs
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `register_exports_at` on invalid dispatch-range parameters.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Summary counts returned by `register_exports` / `register_exports_at`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// Exported `.DataPtr` descriptor (empty for `win32_apphelp_ext`).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 integer call registers (`rcx`, `rdx`, `r8`, `r9`, `rsp`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+}
+
+/// Construct zeroed `Win64Args`.
+pub fn Win64Args.zero() -> Win64Args {
+    Win64Args.default()
+}
+
+/// Construct `Win64Args` from `HostCall` register values.
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Construct `Win64Args` from a `win32_abi_core.Context`.
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+    }
+}
+
+/// Read Win64 stack argument `4 + k` from `[rsp + 0x20 + k * 8]`.
+pub fn Win64Args.stack_arg(a: Win64Args, k: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if a.rsp == 0u64 { return 0u64 }
+    let .Some(off) = checked_mul_u64(k, 8u64) else { return 0u64 }
+    let .Some(disp) = checked_add_u64(WIN64_STACK_ARG_OFFSET, off) else { return 0u64 }
+    let .Some(addr) = checked_add_u64(a.rsp, disp) else { return 0u64 }
+    guest_rd_u64(addr) ?? 0u64
+}
+
+/// Read Win64 argument `index` (`0..=3` from registers, `>= 4` from stack).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => a.stack_arg(index - 4u64)
+    }
+}
+
+pub fn Win64Args.u32_arg(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32_arg(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+pub fn Win64Args.u16_arg(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    low_u16(a.arg(index))
+}
+
+// ---------------------------------------------------------------------------
+// Host-service data types
+// ---------------------------------------------------------------------------
+
+/// Result of resolving a guest Windows path inside the mounted guest VFS
+/// (symlinks, reserved device names, and private keystore paths already denied).
+@derive(Default, Eq, Show)
+pub struct HostResolvedPath {
+    pub abs_win: str = ""
+    pub exists: bool = false
+    pub is_file: bool = false
+    pub is_dir: bool = false
+    pub parent_is_dir: bool = false
+}
+
+/// File contents (or bounded prefix) plus true total byte length on disk.
+@derive(Default, Eq)
+pub struct HostFileData {
+    pub total_size: u64 = 0u64
+    pub bytes: Vec<u8> = []
+}
+
+/// Single non-symlink child entry returned by `ApphelpExtHost.list_guest_dir`.
+@derive(Default, Eq, Show)
+pub struct HostDirEntry {
+    pub name: str = ""
+    pub is_file: bool = false
+    pub is_dir: bool = false
+}
+
+/// Verified regular-file handle for `ApphelpUpdateCacheEntry`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostVerifiedHandle {
+    pub handle: u64 = 0u64
+    pub owned: bool = false
+}
+
+/// Guest-memory span of a locked `RT_STRING` PE resource block.
+@derive(Copy, Default, Eq, Show)
+pub struct HostResourceSpan {
+    pub va: u64 = 0u64
+    pub size: u64 = 0u64
+}
+
+/// Registry value returned by `ApphelpExtHost.reg_query_value`.
+@derive(Default, Eq, Show)
+pub struct HostRegValue {
+    pub reg_type: u32 = 0u32
+    pub data: Vec<u8> = []
+}
+
+/// Single enumerated registry value returned by `ApphelpExtHost.reg_enum_values`.
+@derive(Default, Eq, Show)
+pub struct HostRegEnumValue {
+    pub name: str = ""
+    pub reg_type: u32 = 0u32
+    pub data: Vec<u8> = []
+}
+
+// ---------------------------------------------------------------------------
+// Scalar, checked-arithmetic, bitwise, and byte-slice helpers
+// ---------------------------------------------------------------------------
+
+pub fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+pub fn low_u16(v: u64) -> u16 { (v & 0xFFFFu64).to_u16() }
+pub fn low_u8(v: u64) -> u8 { (v & 0xFFu64).to_u8() }
+pub fn low_i32(v: u64) -> i32 { low_u32(v).cast_signed() }
+
+pub fn bool_to_u32(b: bool) -> u32 { if b { 1u32 } else { 0u32 } }
+pub fn bool_to_u64(b: bool) -> u64 { if b { 1u64 } else { 0u64 } }
+
+@overflow(wrap)
+pub fn wrap_add_u32(a: u32, b: u32) -> u32 { a + b }
+
+@overflow(wrap)
+pub fn wrap_add_u64(a: u64, b: u64) -> u64 { a + b }
+
+@overflow(wrap)
+pub fn wrap_sub_u64(a: u64, b: u64) -> u64 { a - b }
+
+pub fn rotr1_u32(v: u32) -> u32 {
+    (v >> 1u32) | ((v & 1u32) << 31u32)
+}
+
+pub fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+pub fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { 0u64 }
+}
+
+pub fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 { return 0u64 }
+    if a > std.u64.MAX / b { std.u64.MAX } else { a * b }
+}
+
+pub fn sat_add_u32(a: u32, b: u32) -> u32 {
+    if a > std.u32.MAX - b { std.u32.MAX } else { a + b }
+}
+
+pub fn sat_sub_u32(a: u32, b: u32) -> u32 {
+    if a >= b { a - b } else { 0u32 }
+}
+
+pub fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+pub fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+pub fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+pub fn checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+pub fn checked_add_u32(a: u32, b: u32) -> Option<u32> {
+    if a > std.u32.MAX - b { .None } else { .Some(a + b) }
+}
+
+pub fn ranges_overlap(a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
+    if a_len == 0u64 || b_len == 0u64 { return false }
+    let .Some(a_end) = checked_add_u64(a, a_len) else { return true }
+    let .Some(b_end) = checked_add_u64(b, b_len) else { return true }
+    a < b_end && b < a_end
+}
+
+pub fn le_u16(data: [u8], off: u64) -> Option<u16> {
+    (try port_bytes.read_u16_le(data, off)).ok()
+}
+
+pub fn le_u32(data: [u8], off: u64) -> Option<u32> {
+    (try port_bytes.read_u32_le(data, off)).ok()
+}
+
+pub fn le_i32(data: [u8], off: u64) -> Option<i32> {
+    (try port_bytes.read_i32_le(data, off)).ok()
+}
+
+pub fn le_u64(data: [u8], off: u64) -> Option<u64> {
+    (try port_bytes.read_u64_le(data, off)).ok()
+}
+
+pub fn put_u16_le(mut dst: [u8], off: u64, v: u16) {
+    dst[off] = (v & 0xFFu16).to_u8()
+    dst[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+pub fn put_u32_le(mut dst: [u8], off: u64, v: u32) {
+    dst[off] = (v & 0xFFu32).to_u8()
+    dst[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    dst[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    dst[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+pub fn put_u64_le(mut dst: [u8], off: u64, v: u64) {
+    for i in 0u64..8u64 {
+        dst[off + i] = ((v >> (i * 8u64)) & 0xFFu64).to_u8()
+    }
+}
+
+pub fn push_vec_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+pub fn push_vec_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+pub fn push_vec_u64_le(mut out: Vec<u8>, v: u64) {
+    for i in 0u64..8u64 {
+        out.push(((v >> (i * 8u64)) & 0xFFu64).to_u8())
+    }
+}
+
+pub fn push_vec_bytes(mut out: Vec<u8>, src: [u8]) {
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+}
+
+pub fn copy_into_slice(mut dst: [u8], dst_off: u64, src: [u8], src_off: u64, len: u64) {
+    for i in 0u64..len {
+        dst[dst_off + i] = src[src_off + i]
+    }
+}
+
+pub fn bytes_to_hex_key(data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    for i in 0u64..data.len() {
+        push_hex_u8(mut out, data[i], false)
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+pub fn bytes_starts_with(data: [u8], prefix: str) -> bool {
+    if data.len() < prefix.len() { return false }
+    for i in 0u64..prefix.len() {
+        if data[i] != prefix.byte(i) { return false }
+    }
+    true
+}
+
+pub fn bytes_eq_at(data: [u8], off: u64, lit: str) -> bool {
+    if off > data.len() || data.len() - off < lit.len() { return false }
+    for i in 0u64..lit.len() {
+        if data[off + i] != lit.byte(i) { return false }
+    }
+    true
+}

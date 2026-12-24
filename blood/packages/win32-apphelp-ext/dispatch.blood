@@ -1,0 +1,601 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/apphelp.rs and submodules
+// (ported from Wine 11.23 dlls/apphelp/, cross-checked against Wine 12.0-rc2
+// dlls/apphelp/{apphelp.spec,apphelp.c} and ReactOS dll/appcompat/apphelp/).
+// Copyright 2011 André Hentschel
+// Copyright 2012 Detlef Riekenberg
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Synthetic export registry (`160` `apphelp.dll` `impl` exports, `0` overlap
+/// with existing Blood packages, `0` fixed ordinals, `0` `.DataPtr`, `0`
+/// `.Forward`) and uniform Win64 `HostCall` dispatcher for `win32_apphelp_ext`
+/// (Wave W5 slot `0x84`).
+namespace win32_apphelp_ext
+
+/// ASCII-sorted concrete `.FnPtr` export names (`0..EXPORT_COUNT`).
+pub const EXPORT_NAMES: [str; 160] = [
+    "AllowPermLayer",
+    "ApphelpCheckExe",
+    "ApphelpCheckInstallShieldPackage",
+    "ApphelpCheckMsiPackage",
+    "ApphelpCheckRunApp",
+    "ApphelpCheckRunAppEx",
+    "ApphelpCheckShellObject",
+    "ApphelpCreateAppcompatData",
+    "ApphelpFixMsiPackageExe",
+    "ApphelpFreeFileAttributes",
+    "ApphelpGetFileAttributes",
+    "ApphelpGetMsiProperties",
+    "ApphelpGetNTVDMInfo",
+    "ApphelpParseModuleData",
+    "ApphelpQueryModuleData",
+    "ApphelpQueryModuleDataEx",
+    "ApphelpUpdateCacheEntry",
+    "GetPermLayers",
+    "SdbAddLayerTagRefToQuery",
+    "SdbApphelpNotify",
+    "SdbBeginWriteListTag",
+    "SdbBuildCompatEnvVariables",
+    "SdbCloseApphelpInformation",
+    "SdbCloseDatabase",
+    "SdbCloseDatabaseWrite",
+    "SdbCloseLocalDatabase",
+    "SdbCommitIndexes",
+    "SdbCreateDatabase",
+    "SdbCreateHelpCenterURL",
+    "SdbCreateMsiTransformFile",
+    "SdbDeclareIndex",
+    "SdbDumpSearchPathPartCaches",
+    "SdbEndWriteListTag",
+    "SdbEnumMsiTransforms",
+    "SdbEscapeApphelpURL",
+    "SdbFindFirstDWORDIndexedTag",
+    "SdbFindFirstMsiPackage",
+    "SdbFindFirstMsiPackage_Str",
+    "SdbFindFirstNamedTag",
+    "SdbFindFirstStringIndexedTag",
+    "SdbFindFirstTag",
+    "SdbFindFirstTagRef",
+    "SdbFindNextDWORDIndexedTag",
+    "SdbFindNextMsiPackage",
+    "SdbFindNextStringIndexedTag",
+    "SdbFindNextTag",
+    "SdbFindNextTagRef",
+    "SdbFreeDatabaseInformation",
+    "SdbFreeFileAttributes",
+    "SdbFreeFileInfo",
+    "SdbFreeFlagInfo",
+    "SdbGUIDFromString",
+    "SdbGUIDToString",
+    "SdbGetAppCompatDataSize",
+    "SdbGetAppPatchDir",
+    "SdbGetBinaryTagData",
+    "SdbGetDatabaseID",
+    "SdbGetDatabaseInformation",
+    "SdbGetDatabaseInformationByName",
+    "SdbGetDatabaseMatch",
+    "SdbGetDatabaseVersion",
+    "SdbGetDllPath",
+    "SdbGetEntryFlags",
+    "SdbGetFileAttributes",
+    "SdbGetFileImageType",
+    "SdbGetFileImageTypeEx",
+    "SdbGetFileInfo",
+    "SdbGetFirstChild",
+    "SdbGetIndex",
+    "SdbGetItemFromItemRef",
+    "SdbGetLayerName",
+    "SdbGetLayerTagRef",
+    "SdbGetLocalPDB",
+    "SdbGetMatchingExe",
+    "SdbGetMsiPackageInformation",
+    "SdbGetNamedLayer",
+    "SdbGetNextChild",
+    "SdbGetNthUserSdb",
+    "SdbGetPermLayerKeys",
+    "SdbGetShowDebugInfoOption",
+    "SdbGetShowDebugInfoOptionValue",
+    "SdbGetStandardDatabaseGUID",
+    "SdbGetStringTagPtr",
+    "SdbGetTagFromTagID",
+    "SdbGetTagIDFromTagRef",
+    "SdbGrabMatchingInfo",
+    "SdbGrabMatchingInfoEx",
+    "SdbInitDatabase",
+    "SdbInitDatabaseEx",
+    "SdbIsNullGUID",
+    "SdbIsStandardDatabase",
+    "SdbIsTagrefFromLocalDB",
+    "SdbIsTagrefFromMainDB",
+    "SdbLoadString",
+    "SdbMakeIndexKeyFromString",
+    "SdbOpenApphelpDetailsDatabase",
+    "SdbOpenApphelpDetailsDatabaseSP",
+    "SdbOpenApphelpInformation",
+    "SdbOpenApphelpInformationByID",
+    "SdbOpenApphelpResourceFile",
+    "SdbOpenDatabase",
+    "SdbOpenDbFromGuid",
+    "SdbOpenLocalDatabase",
+    "SdbPackAppCompatData",
+    "SdbQueryApphelpInformation",
+    "SdbQueryBlockUpgrade",
+    "SdbQueryContext",
+    "SdbQueryData",
+    "SdbQueryDataEx",
+    "SdbQueryDataExTagID",
+    "SdbQueryFlagInfo",
+    "SdbQueryName",
+    "SdbQueryReinstallUpgrade",
+    "SdbReadApphelpData",
+    "SdbReadApphelpDetailsData",
+    "SdbReadBYTETag",
+    "SdbReadBinaryTag",
+    "SdbReadDWORDTag",
+    "SdbReadDWORDTagRef",
+    "SdbReadEntryInformation",
+    "SdbReadMsiTransformInfo",
+    "SdbReadPatchBits",
+    "SdbReadQWORDTag",
+    "SdbReadQWORDTagRef",
+    "SdbReadStringTag",
+    "SdbReadStringTagRef",
+    "SdbReadWORDTagRef",
+    "SdbRegisterDatabase",
+    "SdbReleaseDatabase",
+    "SdbReleaseMatchingExe",
+    "SdbResolveDatabase",
+    "SdbSetApphelpDebugParameters",
+    "SdbSetEntryFlags",
+    "SdbSetImageType",
+    "SdbSetPermLayerKeys",
+    "SdbShowApphelpDialog",
+    "SdbShowApphelpFromQuery",
+    "SdbStartIndexing",
+    "SdbStopIndexing",
+    "SdbStringDuplicate",
+    "SdbStringReplace",
+    "SdbStringReplaceArray",
+    "SdbTagIDToTagRef",
+    "SdbTagToString",
+    "SdbUnregisterDatabase",
+    "SdbWriteBYTETag",
+    "SdbWriteBinaryTag",
+    "SdbWriteBinaryTagFromFile",
+    "SdbWriteDWORDTag",
+    "SdbWriteNULLTag",
+    "SdbWriteQWORDTag",
+    "SdbWriteStringRefTag",
+    "SdbWriteStringTag",
+    "SdbWriteStringTagDirect",
+    "SdbWriteWORDTag",
+    "SetPermLayerState",
+    "SetPermLayers",
+    "ShimDbgPrint",
+    "ShimDumpCache",
+    "ShimFlushCache",
+]
+
+// ---------------------------------------------------------------------------
+// Export lookup helpers
+// ---------------------------------------------------------------------------
+
+/// Return the exact case-sensitive `apphelp.dll` export name for dense ID `0..160`.
+pub fn export_name_by_id(id: u64) -> Option<str> {
+    if id >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_NAMES[id].clone())
+}
+
+/// Look up the dense concrete export ID (`0..160`) for an exact symbol name.
+pub fn export_id_by_name(name: str) -> Option<u64> {
+    let lo = 0u64
+    let hi = EXPORT_COUNT
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match std.text.cmp(EXPORT_NAMES[mid], name) {
+            .Equal => return .Some(mid)
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+        }
+    }
+    .None
+}
+
+/// Return the fixed ordinal for dense ID `id` (always `.None` — all 168 rows in
+/// Wine 12 `dlls/apphelp/apphelp.spec` use `@`).
+pub fn ordinal_for_id(_id: u64) -> Option<u16> {
+    .None
+}
+
+/// Return the default synthetic dispatch VA for dense ID `0..160`.
+pub fn export_va_by_id(id: u64) -> Option<u64> {
+    if id >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + (id * DISPATCH_STRIDE))
+}
+
+/// Decode a synthetic export VA relative to `(base_va, stride)` into `0..160`.
+pub fn export_id_from_va(base_va: u64, stride: u64, va: u64) -> Option<u64> {
+    if base_va == 0u64 || stride == 0u64 || va < base_va { return .None }
+    let delta = va - base_va
+    if (delta % stride) != 0u64 { return .None }
+    let id = delta / stride
+    if id >= EXPORT_COUNT { return .None }
+    .Some(id)
+}
+
+/// Return `true` iff `va` maps to one of the 160 default export tokens.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+// ---------------------------------------------------------------------------
+// `DllRegistry` registration
+// ---------------------------------------------------------------------------
+
+priv fn has_direct_concrete(reg: win32_abi_core.DllRegistry, name: str) -> bool {
+    let key = win32_abi_core.ExportKey.Name(name.clone())
+    if !reg.contains_direct(APPHELP_DLL, key) { return false }
+    let .Ok(res) = (try reg.resolve_detailed(APPHELP_DLL, key)) else { return false }
+    res.hops == 0u64 && (res.target is .FnPtr(_) || res.target is .DataPtr(_))
+}
+
+/// Atomically validate `(base_va, stride)` and register all 160 concrete
+/// `.FnPtr` exports on `apphelp.dll`, skipping any existing direct concrete
+/// entry while upgrading `.WineStub` rows.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base_va: u64,
+    stride: u64,
+) -> RegisterStats fails { RegisterError } {
+    if base_va == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul_u64(EXPORT_COUNT, stride) else { fail .AddressOverflow }
+    if checked_add_u64(base_va, span).is_none() { fail .AddressOverflow }
+    let stats = RegisterStats.default()
+    for i in 0u64..EXPORT_COUNT {
+        let name = EXPORT_NAMES[i]
+        if has_direct_concrete(reg, name) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_export(APPHELP_DLL, .Name(name.clone()), .FnPtr(base_va + i * stride))
+            stats.fn_added += 1u64
+        }
+    }
+    stats
+}
+
+/// Register all 160 concrete `.FnPtr` exports on `apphelp.dll` at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats.default()
+}
+
+// ---------------------------------------------------------------------------
+// Split Win64 dispatch tables (80 numbered arms each; strictly <= 128 arms)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_lo(
+    mut st: ApphelpExtState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    match id {
+        0u64 => .Some(allow_perm_layer(a.rcx).to_u64())
+        1u64 => .Some(apphelp_check_exe(a.rcx, low_i32(a.rdx), low_i32(a.r8), low_i32(a.r9)).to_u64())
+        2u64 => .Some(apphelp_check_install_shield_package(a.rcx, a.rdx).to_u64())
+        3u64 => .Some(apphelp_check_msi_package(a.rcx, a.rdx).to_u64())
+        4u64 => .Some(apphelp_check_run_app().to_u64())
+        5u64 => .Some(apphelp_check_run_app_ex().to_u64())
+        6u64 => .Some(apphelp_check_shell_object(a.rcx, low_i32(a.rdx), a.r8).to_u64())
+        7u64 => .Some(apphelp_create_appcompat_data(
+            mut st, low_u16(a.rcx), low_u32(a.rdx), a.r8, a.r9, a.arg(4u64), a.arg(5u64),
+        ).to_u64())
+        8u64 => .Some(apphelp_fix_msi_package_exe(
+            mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64),
+        ).to_u64())
+        9u64 => .Some(apphelp_free_file_attributes(mut st, a.rcx).to_u64())
+        10u64 => .Some(apphelp_get_file_attributes(mut st, a.rcx, a.rdx, a.r8).to_u64())
+        11u64 => .Some(apphelp_get_msi_properties(mut st, a.rcx).to_u64())
+        12u64 => .Some(apphelp_get_ntvdm_info(
+            mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64),
+        ).to_u64())
+        13u64 => .Some(apphelp_parse_module_data(
+            mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64),
+        ).to_u64())
+        14u64 => .Some(apphelp_query_module_data(
+            mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64),
+        ).to_u64())
+        15u64 => .Some(apphelp_query_module_data_ex(
+            mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64),
+        ).to_u64())
+        16u64 => .Some(apphelp_update_cache_entry(a.rcx, a.rdx, low_i32(a.r8), low_i32(a.r9)).to_u64())
+        17u64 => .Some(get_perm_layers(st, a.rcx, a.rdx, a.r8, low_u32(a.r9)).to_u64())
+        18u64 => .Some(sdb_add_layer_tag_ref_to_query(st, a.rcx, a.rdx, a.r8).to_u64())
+        19u64 => .Some(sdb_apphelp_notify(mut st, a.rcx, a.rdx, low_u32(a.r8), low_u16(a.r9)).to_u64())
+        20u64 => .Some(sdb_begin_write_list_tag(mut st, a.rcx, low_u16(a.rdx)).to_u64())
+        21u64 => .Some(sdb_build_compat_env_variables(
+            mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), a.u32_arg(5u64), a.arg(6u64),
+        ).to_u64())
+        22u64 => .Some(sdb_close_apphelp_information(mut st, a.rcx).to_u64())
+        23u64 => { sdb_close_database(mut st, a.rcx); .Some(0u64) }
+        24u64 => { sdb_close_database_write(mut st, a.rcx); .Some(0u64) }
+        25u64 => .Some(sdb_close_local_database(mut st, a.rcx).to_u64())
+        26u64 => .Some(sdb_commit_indexes(mut st, a.rcx).to_u64())
+        27u64 => .Some(sdb_create_database(mut st, a.rcx, low_u32(a.rdx)))
+        28u64 => .Some(sdb_create_help_center_url(
+            low_i32(a.rcx), low_u32(a.rdx), low_u32(a.r8), a.r9, a.arg(4u64), a.arg(5u64),
+        ).to_u64())
+        29u64 => .Some(sdb_create_msi_transform_file(st, a.rcx, a.rdx, a.r8).to_u64())
+        30u64 => .Some(sdb_declare_index(
+            mut st, a.rcx, low_u16(a.rdx), low_u16(a.r8), low_u32(a.r9), a.i32_arg(4u64), a.arg(5u64),
+        ).to_u64())
+        31u64 => { sdb_dump_search_path_part_caches(a.rcx); .Some(0u64) }
+        32u64 => .Some(sdb_end_write_list_tag(mut st, a.rcx, low_u32(a.rdx)).to_u64())
+        33u64 => .Some(sdb_enum_msi_transforms(st, a.rcx, low_u32(a.rdx), a.r8, a.r9).to_u64())
+        34u64 => .Some(sdb_escape_apphelp_url(a.rcx, a.rdx, a.r8).to_u64())
+        35u64 => .Some(sdb_find_first_dword_indexed_tag(
+            st, a.rcx, low_u16(a.rdx), low_u16(a.r8), low_u32(a.r9), a.arg(4u64),
+        ).to_u64())
+        36u64 => .Some(sdb_find_first_msi_package(mut st, a.rcx, a.rdx, a.r8, a.r9).to_u64())
+        37u64 => .Some(sdb_find_first_msi_package_str(mut st, a.rcx, a.rdx, a.r8, a.r9).to_u64())
+        38u64 => .Some(sdb_find_first_named_tag(
+            st, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9), a.arg(4u64),
+        ).to_u64())
+        39u64 => .Some(sdb_find_first_string_indexed_tag(
+            st, a.rcx, low_u16(a.rdx), low_u16(a.r8), a.r9, a.arg(4u64),
+        ).to_u64())
+        40u64 => .Some(sdb_find_first_tag(st, a.rcx, low_u32(a.rdx), low_u16(a.r8)).to_u64())
+        41u64 => .Some(sdb_find_first_tag_ref(st, a.rcx, low_u32(a.rdx), low_u16(a.r8)).to_u64())
+        42u64 => .Some(sdb_find_next_dword_indexed_tag(st, a.rcx, a.rdx).to_u64())
+        43u64 => .Some(sdb_find_next_msi_package(st, a.rcx, a.rdx).to_u64())
+        44u64 => .Some(sdb_find_next_string_indexed_tag(st, a.rcx, a.rdx).to_u64())
+        45u64 => .Some(sdb_find_next_tag(st, a.rcx, low_u32(a.rdx), low_u32(a.r8)).to_u64())
+        46u64 => .Some(sdb_find_next_tag_ref(st, a.rcx, low_u32(a.rdx), low_u32(a.r8)).to_u64())
+        47u64 => { sdb_free_database_information(mut st, a.rcx); .Some(0u64) }
+        48u64 => .Some(sdb_free_file_attributes(mut st, a.rcx).to_u64())
+        49u64 => { sdb_free_file_info(mut st, a.rcx); .Some(0u64) }
+        50u64 => .Some(sdb_free_flag_info(mut st, a.rcx).to_u64())
+        51u64 => .Some(sdb_guid_from_string(a.rcx, a.rdx).to_u64())
+        52u64 => .Some(sdb_guid_to_string(a.rcx, a.rdx, low_u32(a.r8)).to_u64())
+        53u64 => .Some(sdb_get_app_compat_data_size(a.rcx).to_u64())
+        54u64 => .Some(sdb_get_app_patch_dir(a.rcx, a.rdx, low_u32(a.r8)).to_u64())
+        55u64 => .Some(sdb_get_binary_tag_data(mut st, a.rcx, low_u32(a.rdx)))
+        56u64 => .Some(sdb_get_database_id(st, a.rcx, a.rdx).to_u64())
+        57u64 => .Some(sdb_get_database_information(mut st, a.rcx, a.rdx).to_u64())
+        58u64 => .Some(sdb_get_database_information_by_name(mut st, a.rcx, a.rdx).to_u64())
+        59u64 => .Some(sdb_get_database_match(st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)).to_u64())
+        60u64 => .Some(sdb_get_database_version(mut st, a.rcx, a.rdx, a.r8).to_u64())
+        61u64 => .Some(sdb_get_dll_path(st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9)).to_u64())
+        62u64 => .Some(sdb_get_entry_flags(a.rcx, a.rdx).to_u64())
+        63u64 => .Some(sdb_get_file_attributes(mut st, a.rcx, a.rdx, a.r8).to_u64())
+        64u64 => .Some(sdb_get_file_image_type(a.rcx, a.rdx).to_u64())
+        65u64 => .Some(sdb_get_file_image_type_ex(a.rcx, a.rdx, a.r8, a.r9).to_u64())
+        66u64 => .Some(sdb_get_file_info(
+            mut st, a.rcx, a.rdx, a.r8, a.r9, a.u32_arg(4u64), a.i32_arg(5u64),
+        ))
+        67u64 => .Some(sdb_get_first_child(st, a.rcx, low_u32(a.rdx)).to_u64())
+        68u64 => .Some(sdb_get_index(st, a.rcx, low_u16(a.rdx), low_u16(a.r8), a.r9).to_u64())
+        69u64 => .Some(sdb_get_item_from_item_ref(
+            st, a.rcx, low_u32(a.rdx), low_u16(a.r8), low_u16(a.r9), a.u16_arg(4u64),
+        ).to_u64())
+        70u64 => .Some(sdb_get_layer_name(mut st, a.rcx, low_u32(a.rdx)))
+        71u64 => .Some(sdb_get_layer_tag_ref(st, a.rcx, a.rdx).to_u64())
+        72u64 => .Some(sdb_get_local_pdb(st, a.rcx))
+        73u64 => .Some(sdb_get_matching_exe().to_u64())
+        74u64 => .Some(sdb_get_msi_package_information(st, a.rcx, low_u32(a.rdx), a.r8).to_u64())
+        75u64 => .Some(sdb_get_named_layer(st, a.rcx, low_u32(a.rdx)).to_u64())
+        76u64 => .Some(sdb_get_next_child(st, a.rcx, low_u32(a.rdx), low_u32(a.r8)).to_u64())
+        77u64 => .Some(sdb_get_nth_user_sdb(
+            mut st, a.rcx, a.rdx, low_i32(a.r8), a.r9, a.arg(4u64),
+        ).to_u64())
+        78u64 => .Some(sdb_get_perm_layer_keys(st, a.rcx, a.rdx, a.r8, low_u32(a.r9)).to_u64())
+        79u64 => .Some(sdb_get_show_debug_info_option(mut st).to_u64())
+        _ => .None
+    }
+}
+
+priv fn dispatch_hi(
+    mut st: ApphelpExtState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    match id {
+        80u64 => .Some(sdb_get_show_debug_info_option_value(st).to_u64())
+        81u64 => .Some(sdb_get_standard_database_guid(low_u32(a.rcx), a.rdx).to_u64())
+        82u64 => .Some(sdb_get_string_tag_ptr(mut st, a.rcx, low_u32(a.rdx)))
+        83u64 => .Some(sdb_get_tag_from_tag_id(st, a.rcx, low_u32(a.rdx)).to_u64())
+        84u64 => .Some(sdb_get_tag_id_from_tag_ref(st, a.rcx, low_u32(a.rdx), a.r8, a.r9).to_u64())
+        85u64 => .Some(sdb_grab_matching_info(mut st, a.rcx, low_u32(a.rdx), a.r8).to_u64())
+        86u64 => .Some(sdb_grab_matching_info_ex(
+            mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64),
+        ).cast_unsigned().to_u64())
+        87u64 => .Some(sdb_init_database(mut st, low_u32(a.rcx), a.rdx))
+        88u64 => .Some(sdb_init_database_ex(mut st, low_u32(a.rcx), a.rdx, low_u16(a.r8)))
+        89u64 => .Some(sdb_is_null_guid(a.rcx).to_u64())
+        90u64 => .Some(sdb_is_standard_database(a.rcx).to_u64())
+        91u64 => .Some(sdb_is_tagref_from_local_db(low_u32(a.rcx)).to_u64())
+        92u64 => .Some(sdb_is_tagref_from_main_db(low_u32(a.rcx)).to_u64())
+        93u64 => .Some(sdb_load_string(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9)).cast_unsigned().to_u64())
+        94u64 => .Some(sdb_make_index_key_from_string(a.rcx))
+        95u64 => .Some(sdb_open_apphelp_details_database(mut st, a.rcx))
+        96u64 => .Some(sdb_open_apphelp_details_database_sp(mut st))
+        97u64 => .Some(sdb_open_apphelp_information(mut st, a.rcx, a.rdx))
+        98u64 => .Some(sdb_open_apphelp_information_by_id(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8)))
+        99u64 => .Some(sdb_open_apphelp_resource_file(a.rcx))
+        100u64 => .Some(sdb_open_database(mut st, a.rcx, low_u32(a.rdx)))
+        101u64 => .Some(sdb_open_db_from_guid(mut st, a.rcx, low_u16(a.rdx), a.r8, a.r9).to_u64())
+        102u64 => .Some(sdb_open_local_database(mut st, a.rcx, a.rdx).to_u64())
+        103u64 => .Some(sdb_pack_app_compat_data(mut st, a.rcx, a.rdx, a.r8, a.r9).to_u64())
+        104u64 => .Some(sdb_query_apphelp_information(mut st, a.rcx, low_i32(a.rdx), a.r8, low_u32(a.r9)).to_u64())
+        105u64 => .Some(sdb_query_block_upgrade(st, a.rcx, a.rdx, a.r8).to_u64())
+        106u64 => .Some(sdb_query_context(st, a.rcx, a.rdx, low_u16(a.r8), a.r9, a.arg(4u64)).to_u64())
+        107u64 => .Some(sdb_query_data(
+            st, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64), a.arg(5u64),
+        ).to_u64())
+        108u64 => .Some(sdb_query_data_ex(
+            st, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64),
+        ).to_u64())
+        109u64 => .Some(sdb_query_data_ex_tag_id(
+            st, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64),
+        ).to_u64())
+        110u64 => .Some(sdb_query_flag_info(a.rcx, low_u16(a.rdx), a.r8, a.r9).to_u64())
+        111u64 => .Some(sdb_query_name(st, a.rcx, a.rdx, a.r8).to_u64())
+        112u64 => .Some(sdb_query_reinstall_upgrade(st, a.rcx, a.rdx, a.r8).to_u64())
+        113u64 => .Some(sdb_read_apphelp_data(mut st, a.rcx, low_u32(a.rdx), a.r8).to_u64())
+        114u64 => .Some(sdb_read_apphelp_details_data(mut st, a.rcx, a.rdx).to_u64())
+        115u64 => .Some(sdb_read_byte_tag(st, a.rcx, low_u32(a.rdx), low_u8(a.r8)).to_u64())
+        116u64 => .Some(sdb_read_binary_tag(st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9)).to_u64())
+        117u64 => .Some(sdb_read_dword_tag(st, a.rcx, low_u32(a.rdx), low_u32(a.r8)).to_u64())
+        118u64 => .Some(sdb_read_dword_tag_ref(st, a.rcx, low_u32(a.rdx), low_u32(a.r8)).to_u64())
+        119u64 => .Some(sdb_read_entry_information(st, a.rcx, low_u32(a.rdx), a.r8).to_u64())
+        120u64 => .Some(sdb_read_msi_transform_info(mut st, a.rcx, low_u32(a.rdx), a.r8).to_u64())
+        121u64 => .Some(sdb_read_patch_bits(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9).to_u64())
+        122u64 => .Some(sdb_read_qword_tag(st, a.rcx, low_u32(a.rdx), a.r8))
+        123u64 => .Some(sdb_read_qword_tag_ref(st, a.rcx, low_u32(a.rdx), a.r8))
+        124u64 => .Some(sdb_read_string_tag(st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9)).to_u64())
+        125u64 => .Some(sdb_read_string_tag_ref(st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9)).to_u64())
+        126u64 => .Some(sdb_read_word_tag_ref(st, a.rcx, low_u32(a.rdx), low_u16(a.r8)).to_u64())
+        127u64 => .Some(sdb_register_database(a.rcx, low_u32(a.rdx)).to_u64())
+        128u64 => { sdb_release_database(mut st, a.rcx); .Some(0u64) }
+        129u64 => { sdb_release_matching_exe(a.rcx, low_u32(a.rdx)); .Some(0u64) }
+        130u64 => .Some(sdb_resolve_database(a.rcx, a.rdx, a.r8, a.r9, a.u32_arg(4u64)).to_u64())
+        131u64 => .Some(sdb_set_apphelp_debug_parameters(
+            mut st, a.rcx, a.rdx, low_i32(a.r8), low_i32(a.r9), a.arg(4u64),
+        ).to_u64())
+        132u64 => .Some(sdb_set_entry_flags(a.rcx, low_u32(a.rdx)).to_u64())
+        133u64 => { sdb_set_image_type(mut st, a.rcx, low_u16(a.rdx)); .Some(0u64) }
+        134u64 => .Some(sdb_set_perm_layer_keys(mut st, a.rcx, a.rdx, low_i32(a.r8)).to_u64())
+        135u64 => .Some(sdb_show_apphelp_dialog(mut st, a.rcx, low_u16(a.rdx), a.r8, a.r9).to_u64())
+        136u64 => .Some(sdb_show_apphelp_from_query(
+            mut st, a.rcx, a.rdx, a.r8, low_i32(a.r9), a.arg(4u64),
+        ).to_u64())
+        137u64 => .Some(sdb_start_indexing(mut st, a.rcx, low_u32(a.rdx)).to_u64())
+        138u64 => .Some(sdb_stop_indexing(mut st, a.rcx, low_u32(a.rdx)).to_u64())
+        139u64 => .Some(sdb_string_duplicate(mut st, a.rcx))
+        140u64 => .Some(sdb_string_replace(mut st, a.rcx, a.rdx, a.r8))
+        141u64 => .Some(sdb_string_replace_array(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        142u64 => .Some(sdb_tag_id_to_tag_ref(st, a.rcx, a.rdx, low_u32(a.r8), a.r9).to_u64())
+        143u64 => .Some(sdb_tag_to_string(mut st, low_u16(a.rcx)))
+        144u64 => .Some(sdb_unregister_database(a.rcx).to_u64())
+        145u64 => .Some(sdb_write_byte_tag(mut st, a.rcx, low_u16(a.rdx), low_u8(a.r8)).to_u64())
+        146u64 => .Some(sdb_write_binary_tag(mut st, a.rcx, low_u16(a.rdx), a.r8, low_u32(a.r9)).to_u64())
+        147u64 => .Some(sdb_write_binary_tag_from_file(mut st, a.rcx, low_u16(a.rdx), a.r8).to_u64())
+        148u64 => .Some(sdb_write_dword_tag(mut st, a.rcx, low_u16(a.rdx), low_u32(a.r8)).to_u64())
+        149u64 => .Some(sdb_write_null_tag(mut st, a.rcx, low_u16(a.rdx)).to_u64())
+        150u64 => .Some(sdb_write_qword_tag(mut st, a.rcx, low_u16(a.rdx), a.r8).to_u64())
+        151u64 => .Some(sdb_write_string_ref_tag(mut st, a.rcx, low_u16(a.rdx), low_u32(a.r8)).to_u64())
+        152u64 => .Some(sdb_write_string_tag(mut st, a.rcx, low_u16(a.rdx), a.r8).to_u64())
+        153u64 => .Some(sdb_write_string_tag_direct(mut st, a.rcx, low_u16(a.rdx), a.r8).to_u64())
+        154u64 => .Some(sdb_write_word_tag(mut st, a.rcx, low_u16(a.rdx), low_u16(a.r8)).to_u64())
+        155u64 => .Some(set_perm_layer_state(
+            mut st, a.rcx, a.rdx, low_u32(a.r8), low_i32(a.r9), a.i32_arg(4u64),
+        ).to_u64())
+        156u64 => .Some(set_perm_layers(mut st, a.rcx, a.rdx, low_i32(a.r8)).to_u64())
+        157u64 => .Some(shim_dbg_print(a).to_u64())
+        158u64 => .Some(shim_dump_cache(a.rcx, a.rdx, a.r8, low_i32(a.r9)).to_u64())
+        159u64 => .Some(shim_flush_cache(a.rcx, a.rdx, a.r8, low_i32(a.r9)).to_u64())
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top-level uniform dispatch entry points
+// ---------------------------------------------------------------------------
+
+/// Dispatch dense export ID `0..160` using the active `ApphelpExtHost`.
+pub fn dispatch_by_id_with_host(
+    mut st: ApphelpExtState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if st.destroyed { return .None }
+    if id < 80u64 { dispatch_lo(mut st, id, a) } else { dispatch_hi(mut st, id, a) }
+}
+
+/// Dispatch an export VA relative to `(base_va, stride)` with active `ApphelpExtHost`.
+pub fn dispatch_va_at_with_host(
+    mut st: ApphelpExtState,
+    base_va: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if st.destroyed { return .None }
+    let .Some(id) = export_id_from_va(base_va, stride, va) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+/// Dispatch an export VA at `(base_va, stride)` using `ApphelpExtHost.Unavailable`.
+pub fn dispatch_va_at(
+    mut st: ApphelpExtState,
+    base_va: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { ApphelpExtHost.Unavailable } {
+        dispatch_va_at_with_host(mut st, base_va, stride, va, a)
+    }
+}
+
+/// Dispatch an export VA in `[DISPATCH_BASE, DISPATCH_END)` with active `ApphelpExtHost`.
+pub fn dispatch_va_with_host(
+    mut st: ApphelpExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch an export VA in `[DISPATCH_BASE, DISPATCH_END)` using `ApphelpExtHost.Unavailable`.
+pub fn dispatch_va(
+    mut st: ApphelpExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { ApphelpExtHost.Unavailable } {
+        dispatch_va_with_host(mut st, va, a)
+    }
+}
+
+/// Alias for `dispatch_va_with_host`.
+pub fn dispatch_token_with_host(
+    mut st: ApphelpExtState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    dispatch_va_with_host(mut st, token, a)
+}
+
+/// Alias for `dispatch_va`.
+pub fn dispatch_token(
+    mut st: ApphelpExtState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, token, a)
+}
+
+/// Dispatch `va` against a `win32_abi_core.Context` with active `ApphelpExtHost`,
+/// writing `RAX` on hit.
+pub fn dispatch_context_with_host(
+    mut st: ApphelpExtState,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let .Some(rax) = dispatch_va_with_host(mut st, va, Win64Args.from_context(ctx)) else {
+        return false
+    }
+    ctx.gpr[win32_abi_core.RAX] = rax
+    true
+}
+
+/// Dispatch `va` against a `win32_abi_core.Context` using `ApphelpExtHost.Unavailable`.
+pub fn dispatch_context(
+    mut st: ApphelpExtState,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    provide { ApphelpExtHost.Unavailable } {
+        dispatch_context_with_host(mut st, va, mut ctx)
+    }
+}

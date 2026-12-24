@@ -1,0 +1,415 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/apphelp.rs and submodules
+// (ported from Wine 11.23 dlls/apphelp/, cross-checked against Wine 12.0-rc2
+// dlls/apphelp/{apphelp.spec,apphelp.c} and ReactOS dll/appcompat/apphelp/).
+// Copyright 2011 André Hentschel
+// Copyright 2012 Detlef Riekenberg
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// AppHelp dialog launch (`SdbShowApphelpDialog`, `SdbShowApphelpFromQuery`)
+/// and notification (`SdbApphelpNotify`) — 3 exports ported from `app196.rs`
+/// and `notify383.rs`.
+namespace win32_apphelp_ext
+
+priv const APPHELP_INFO_OFF_EXE_NAME: u64 = 0x08u64
+priv const APPHELP_INFO_OFF_TI_EXE: u64 = 0x20u64
+priv const APPHELP_INFO_OFF_GUID_DB: u64 = 0x24u64
+priv const SDBQUERYRESULT_OFF_TR_APPHELP: u64 = 0xA4u64
+
+priv const SDB_APPHELP_SEVERITY_HARDBLOCK: u32 = 2u32
+priv const SDB_APPHELP_SEVERITY_NOBLOCK_NOUI: u32 = 7u32
+priv const PCAUI_NOTIFY_CUSTOM: u32 = 0x03ECu32
+
+priv const PEB_BITFIELD_OFFSET: u64 = 0x03u64
+priv const PEB_BITFIELD_IS_APP_CONTAINER: u8 = 0x10u8
+
+priv const MAX_DISPLAY_WCHARS: u64 = 16384u64
+priv const MAX_PCAUI_PATH_WCHARS: u64 = 260u64
+priv const MAX_CMDLINE_WCHARS: u64 = 32767u64
+priv const PCAUI_TEMPLATE: str = r"%systemroot%\system32\pcaui.exe"
+
+pub struct ApphelpExeDetails {
+    pub guid_db: port_bytes.Guid
+    pub guid_exe_id: port_bytes.Guid
+    pub severity: u32
+    pub html_help_id: u32
+    pub app_name: Option<str>
+    pub vendor: Option<str>
+    pub summary: Option<str>
+    pub exe_path: Option<str>
+    pub link_url: Option<str>
+    pub fw_link_id: u32
+    pub kb_article_id: u32
+    pub package_name: Option<str>
+    pub db_type: u32
+}
+
+priv fn escape_quotes(input: str) -> str {
+    if !input.contains("\"") { return input.clone() }
+    let out = std.bytes.Bytes.with_capacity(input.len() + 8u64)
+    for i in 0u64..input.len() {
+        let b = input.byte(i)
+        if b == '"' { out.push_byte('\\') }
+        out.push_byte(b)
+    }
+    (try out.to_str()).ok() ?? input.clone()
+}
+
+priv fn replace_token(src: str, token: str, replacement: Option<str>) -> Option<str> {
+    let .Some(rep) = replacement else { return .Some(src.clone()) }
+    if rep.is_empty() || token.is_empty() || !src.contains(token) { return .Some(src.clone()) }
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let pos = 0u64
+    while pos < src.len() {
+        match (try src.find_from(token, pos)).ok() {
+            .Some(idx) => {
+                out.push_str(src[pos..idx])
+                out.push_str(rep)
+                if out.len() > 3u64 * MAX_DISPLAY_WCHARS { return .None }
+                pos = idx + token.len()
+            }
+            .None => {
+                out.push_str(src[pos..src.len()])
+                break
+            }
+        }
+    }
+    let s = (try out.to_str()).ok()?
+    if utf16_len(s) > MAX_DISPLAY_WCHARS { return .None }
+    .Some(move s)
+}
+
+priv fn classify_db_type(g: port_bytes.Guid) -> u32 {
+    if g == guid_sysmain() || g == guid_sysmerge() {
+        SDB_DATABASE_MAIN_SHIM
+    } else if g == guid_drvmain() {
+        SDB_DATABASE_MAIN_DRIVERS
+    } else if g == guid_msimain() || g == guid_msimerge() {
+        SDB_DATABASE_MAIN_MSI
+    } else {
+        0u32
+    }
+}
+
+priv fn is_app_container() -> bool needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let peb = current_peb_va()
+    if peb == 0u64 { return false }
+    let .Some(addr) = checked_add_u64(peb, PEB_BITFIELD_OFFSET) else { return false }
+    if !guest_ok(addr, 1u64, false) { return false }
+    ((guest_rd_u8(addr) ?? 0u8) & PEB_BITFIELD_IS_APP_CONTAINER) != 0u8
+}
+
+priv fn read_pdb_string_bounded(st: ApphelpExtState, pdb: u64, tag_id: u32) -> Option<str> {
+    if pdb == 0u64 || tag_id == TAGID_NULL { return .None }
+    let db = st.pdbs.get_view(pdb)?
+    let text = pdb_read_string(db.bytes.view_of(), db.stringtable_id, tag_id)?
+    if utf16_len(text) <= MAX_DISPLAY_WCHARS { .Some(move text) } else { .None }
+}
+
+priv fn read_pdb_guid_by_handle(st: ApphelpExtState, pdb: u64, tag_id: u32) -> Option<port_bytes.Guid> {
+    if pdb == 0u64 || tag_id == TAGID_NULL { return .None }
+    let db = st.pdbs.get_view(pdb)?
+    pdb_read_guid_tag(db.bytes.view_of(), tag_id)
+}
+
+priv fn read_opt_dword(st: ApphelpExtState, pdb: u64, parent: u32, tag: u16) -> u32 {
+    let ti = sdb_find_first_tag(st, pdb, parent, tag)
+    if ti != TAGID_NULL { sdb_read_dword_tag(st, pdb, ti, 0u32) } else { 0u32 }
+}
+
+priv fn find_indexed_apphelp_details_tag(st: ApphelpExtState, pdb: u64, html_help_id: u32) -> u32 {
+    let .Some(db) = st.pdbs.get_view(pdb) else { return TAGID_NULL }
+    let bytes = db.bytes.view_of()
+    let .Some(span) = pdb_find_index(bytes, TAG_APPHELP, TAG_HTMLHELPID, true) else { return TAGID_NULL }
+    let total = span.data_len / 12u64
+    let want = html_help_id.to_u64()
+    for i in 0u64..total {
+        let off = span.data_off + i * 12u64
+        if (le_u64(bytes, off) ?? 0u64) != want { continue }
+        let id = le_u32(bytes, off + 8u64) ?? TAGID_NULL
+        if pdb_tag_at(bytes, id) != TAG_APPHELP || !pdb_contains_record(bytes, id) { continue }
+        if pdb_find_child(bytes, id, TAG_HTMLHELPID) is .Some(f) {
+            if pdb_read_dword(bytes, f, html_help_id ^ std.u32.MAX) == html_help_id { return id }
+        }
+    }
+    TAGID_NULL
+}
+
+priv fn read_apphelp_display_custom(
+    st: ApphelpExtState,
+    pdb: u64,
+    ti_exe: u32,
+    html_help_id: u32,
+    mut details: ApphelpExeDetails,
+) {
+    let ti_details = find_indexed_apphelp_details_tag(st, pdb, html_help_id)
+    if ti_details == TAGID_NULL { return }
+    let ti_link = sdb_find_first_tag(st, pdb, ti_details, TAG_LINK)
+    if ti_link != TAGID_NULL {
+        let ti_url = sdb_find_first_tag(st, pdb, ti_link, TAG_LINK_URL)
+        if ti_url != TAGID_NULL { details.link_url = read_pdb_string_bounded(st, pdb, ti_url) }
+    }
+    let ti_title = sdb_find_first_tag(st, pdb, ti_details, TAG_APPHELP_TITLE)
+    if ti_title != TAGID_NULL { details.app_name = read_pdb_string_bounded(st, pdb, ti_title) }
+    if details.app_name.is_none() {
+        let ti_an = sdb_find_first_tag(st, pdb, ti_exe, TAG_APP_NAME)
+        if ti_an != TAGID_NULL { details.app_name = read_pdb_string_bounded(st, pdb, ti_an) }
+    }
+    let ti_vendor = sdb_find_first_tag(st, pdb, ti_exe, TAG_VENDOR)
+    if ti_vendor != TAGID_NULL { details.vendor = read_pdb_string_bounded(st, pdb, ti_vendor) }
+    if details.vendor.is_none() {
+        let ti_contact = sdb_find_first_tag(st, pdb, ti_details, TAG_APPHELP_CONTACT)
+        if ti_contact != TAGID_NULL { details.vendor = read_pdb_string_bounded(st, pdb, ti_contact) }
+    }
+    let ti_sum = sdb_find_first_tag(st, pdb, ti_details, TAG_APPHELP_DETAILS)
+    if ti_sum != TAGID_NULL { details.summary = read_pdb_string_bounded(st, pdb, ti_sum) }
+}
+
+priv fn read_apphelp_display_resources(
+    st: ApphelpExtState,
+    pdb: u64,
+    ti_exe: u32,
+    ti_apphelp: u32,
+    mut details: ApphelpExeDetails,
+) needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let h_res = sdb_open_apphelp_resource_file(0u64)
+    if h_res == 0u64 { return }
+    let rc_app = read_opt_dword(st, pdb, ti_apphelp, TAG_APP_NAME_RC_ID)
+    let rc_vendor = read_opt_dword(st, pdb, ti_apphelp, TAG_VENDOR_NAME_RC_ID)
+    let rc_summary = read_opt_dword(st, pdb, ti_apphelp, TAG_SUMMARY_MSG_RC_ID)
+    let rc_param1 = read_opt_dword(st, pdb, ti_apphelp, TAG_PARAMETER1_RC_ID)
+    details.app_name = load_rt_string_text(h_res, rc_app, MAX_DISPLAY_WCHARS)
+    details.vendor = load_rt_string_text(h_res, rc_vendor, MAX_DISPLAY_WCHARS)
+    let summary_tpl = load_rt_string_text(h_res, rc_summary, MAX_DISPLAY_WCHARS)
+    let param1 = load_rt_string_text(h_res, rc_param1, MAX_DISPLAY_WCHARS)
+    if details.app_name.is_none() {
+        let ti_app = sdb_find_first_tag(st, pdb, ti_exe, TAG_APP_NAME)
+        if ti_app != TAGID_NULL { details.app_name = read_pdb_string_bounded(st, pdb, ti_app) }
+    }
+    if details.vendor.is_none() {
+        let ti_v = sdb_find_first_tag(st, pdb, ti_exe, TAG_VENDOR)
+        if ti_v != TAGID_NULL { details.vendor = read_pdb_string_bounded(st, pdb, ti_v) }
+    }
+    if summary_tpl is .Some(tpl) {
+        let s1 = replace_token(tpl, "<APP>", details.app_name) ?? tpl.clone()
+        let s2 = replace_token(s1, "<VENDOR>", details.vendor) ?? s1
+        let s3 = replace_token(s2, "<PARAMETER1>", param1) ?? s2
+        details.summary = .Some(move s3)
+    }
+    let _ = ApphelpExtHost.free_library(h_res)
+}
+
+pub fn read_apphelp_exe_info(
+    mut st: ApphelpExtState,
+    move exe_name: Option<str>,
+    pdb: u64,
+    ti_exe: u32,
+) -> Option<ApphelpExeDetails> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if pdb == 0u64 || !st.pdbs.contains(pdb) { return .None }
+    let guid_db = sdb_get_database_id_inner(st, pdb) ?? port_bytes.Guid.nil()
+    let db_type = classify_db_type(guid_db)
+    let ti_apphelp = sdb_find_first_tag(st, pdb, ti_exe, TAG_APPHELP)
+    if ti_apphelp == TAGID_NULL { return .None }
+    let severity = if (db_type & 0x0004_0000u32) != 0u32 {
+        1u32
+    } else {
+        read_opt_dword(st, pdb, ti_apphelp, TAG_PROBLEMSEVERITY)
+    }
+    let ti_exe_id = sdb_find_first_tag(st, pdb, ti_exe, TAG_EXE_ID)
+    if ti_exe_id == TAGID_NULL { return .None }
+    let guid_exe_id = read_pdb_guid_by_handle(st, pdb, ti_exe_id)?
+    let ti_app_id = sdb_find_first_tag(st, pdb, ti_exe, TAG_APP_ID)
+    if ti_app_id != TAGID_NULL {
+        let _ = read_pdb_guid_by_handle(st, pdb, ti_app_id)?
+    }
+    let ti_pkg = sdb_find_first_tag(st, pdb, ti_apphelp, TAG_APPHELP_PACKAGE)
+    let details = ApphelpExeDetails {
+        guid_db
+        guid_exe_id
+        severity
+        html_help_id: read_opt_dword(st, pdb, ti_apphelp, TAG_HTMLHELPID)
+        app_name: .None
+        vendor: .None
+        summary: .None
+        exe_path: move exe_name
+        link_url: .None
+        fw_link_id: read_opt_dword(st, pdb, ti_apphelp, TAG_FW_LINK_ID)
+        kb_article_id: read_opt_dword(st, pdb, ti_apphelp, TAG_KB_ARTICLE_ID)
+        package_name: if ti_pkg != TAGID_NULL { read_pdb_string_bounded(st, pdb, ti_pkg) } else { .None }
+        db_type
+    }
+    if db_type.cast_signed() >= 0i32 {
+        read_apphelp_display_custom(st, pdb, ti_exe, details.html_help_id, mut details)
+    } else {
+        read_apphelp_display_resources(st, pdb, ti_exe, ti_apphelp, mut details)
+    }
+    st.last_apphelp_exit_code = read_opt_dword(st, pdb, ti_apphelp, TAG_EXITCODE)
+    .Some(move details)
+}
+
+priv fn format_pcaui_cmdline(pcaui_path: str, d: ApphelpExeDetails) -> Option<str> {
+    let notify_type = match d.severity {
+        1u32 => 1u32
+        2u32 => 2u32
+        4u32 => 4u32
+        _ => 1u32
+    }
+    if (d.db_type & SDB_DATABASE_MAIN_MASK) == 0u32 && d.guid_db != guid_patch_sdb() {
+        notify_type = PCAUI_NOTIFY_CUSTOM
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    out.push_str(escape_quotes(pcaui_path))
+    out.push_str("\" -g ")
+    out.push_str(format_guid_braced(d.guid_db, true))
+    out.push_str(" -x ")
+    out.push_str(format_guid_braced(d.guid_exe_id, true))
+    out.push_str(" -a \"")
+    if d.app_name is .Some(s) { out.push_str(escape_quotes(s)) }
+    out.push_str("\" -v \"")
+    if d.vendor is .Some(s) { out.push_str(escape_quotes(s)) }
+    out.push_str("\" -s \"")
+    if d.summary is .Some(s) { out.push_str(escape_quotes(s)) }
+    out.push_str("\" -n ")
+    out.push_i64(notify_type.cast_signed().to_i64())
+    out.push_str(" -f ")
+    out.push_i64(d.fw_link_id.cast_signed().to_i64())
+    out.push_str(" -k ")
+    out.push_i64(d.kb_article_id.cast_signed().to_i64())
+    if d.package_name is .Some(pkg) {
+        out.push_str(" -p \"")
+        out.push_str(escape_quotes(pkg))
+        out.push_byte('"')
+    }
+    if d.exe_path is .Some(exe) {
+        out.push_str(" -e \"")
+        out.push_str(escape_quotes(exe))
+        out.push_byte('"')
+    }
+    if d.link_url is .Some(url) {
+        out.push_str(" -u \"")
+        out.push_str(escape_quotes(url))
+        out.push_byte('"')
+    }
+    let cmd = (try out.to_str()).ok()?
+    if utf16_len(cmd) < MAX_CMDLINE_WCHARS { .Some(move cmd) } else { .None }
+}
+
+priv fn show_apphelp_dialog_inner(
+    mut st: ApphelpExtState,
+    move exe_name: Option<str>,
+    pdb: u64,
+    ti_exe: u32,
+    show_ui: i32,
+    pb_block: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let _ = guest_wr_u32(pb_block, 0u32)
+    let .Some(details) = read_apphelp_exe_info(mut st, move exe_name, pdb, ti_exe) else {
+        return 1u32
+    }
+    let app_container = is_app_container()
+    if !app_container {
+        let _ = guest_wr_u32(pb_block, bool_to_u32(details.severity == SDB_APPHELP_SEVERITY_HARDBLOCK))
+    }
+    if app_container || details.severity == SDB_APPHELP_SEVERITY_NOBLOCK_NOUI || show_ui == 0i32 {
+        return 1u32
+    }
+    let .Some(pcaui_path) = ApphelpExtHost.expand_env_strings(PCAUI_TEMPLATE) else { return 1u32 }
+    if pcaui_path.is_empty() || utf16_len(pcaui_path) >= MAX_PCAUI_PATH_WCHARS { return 1u32 }
+    let sys_dir = ApphelpExtHost.system_dir()
+    let expected = "$sys_dir\\pcaui.exe"
+    if !eq_ascii_ci(pcaui_path, expected) { return 1u32 }
+    let .Some(cmdline) = format_pcaui_cmdline(pcaui_path, details) else { return 1u32 }
+    let _ = ApphelpExtHost.launch_pcaui(expected, cmdline)
+    1u32
+}
+
+// ---------------------------------------------------------------------------
+// 3 exported entry points
+// ---------------------------------------------------------------------------
+
+pub fn sdb_show_apphelp_dialog(
+    mut st: ApphelpExtState,
+    apphelp_info_va: u64,
+    image_type: u16,
+    ph_process: u64,
+    pb_block: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if apphelp_info_va == 0u64
+        || pb_block == 0u64
+        || !guest_ok(apphelp_info_va, APPHELP_INFO_SIZE, false)
+        || !guest_ok(pb_block, 4u64, true)
+        || (ph_process != 0u64 && !guest_ok(ph_process, 8u64, true))
+    {
+        return 0u32
+    }
+    let exe_ptr = guest_rd_u64(apphelp_info_va + APPHELP_INFO_OFF_EXE_NAME) ?? 0u64
+    let ti_exe = guest_rd_u32(apphelp_info_va + APPHELP_INFO_OFF_TI_EXE) ?? TAGID_NULL
+    let .Some(guid_db) = guest_rd_guid(apphelp_info_va + APPHELP_INFO_OFF_GUID_DB) else { return 0u32 }
+    let exe_name: Option<str> = if exe_ptr == 0u64 {
+        .None
+    } else {
+        match guest_rd_terminated_text(exe_ptr, true, MAX_PATH_WCHARS) {
+            .Ok(s) => .Some(move s)
+            .Err(_) => return 0u32
+        }
+    }
+    let .Some(pair) = sdb_open_db_from_guid_inner(mut st, guid_db, image_type) else { return 0u32 }
+    if ph_process != 0u64 { let _ = guest_wr_u64(ph_process, 0u64) }
+    let result = show_apphelp_dialog_inner(mut st, move exe_name, pair.pdb, ti_exe, 1i32, pb_block)
+    sdb_release_database(mut st, pair.hsdb)
+    result
+}
+
+pub fn sdb_show_apphelp_from_query(
+    mut st: ApphelpExtState,
+    exe_name_ptr: u64,
+    hsdb: u64,
+    query_result_va: u64,
+    show_ui: i32,
+    pb_block: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if query_result_va == 0u64
+        || pb_block == 0u64
+        || !guest_ok(query_result_va, SDBQUERYRESULT_SIZE, false)
+        || !guest_ok(pb_block, 4u64, true)
+    {
+        return 0u32
+    }
+    let _ = guest_wr_u32(pb_block, 0u32)
+    let tr_apphelp = guest_rd_u32(query_result_va + SDBQUERYRESULT_OFF_TR_APPHELP) ?? TAGID_NULL
+    if tr_apphelp == TAGID_NULL { return 1u32 }
+    let exe_name: Option<str> = if exe_name_ptr == 0u64 {
+        .None
+    } else {
+        match guest_rd_terminated_text(exe_name_ptr, true, MAX_PATH_WCHARS) {
+            .Ok(s) => .Some(move s)
+            .Err(_) => return 0u32
+        }
+    }
+    let .Some(res) = resolve_tagref_any(st, hsdb, tr_apphelp) else { return 0u32 }
+    show_apphelp_dialog_inner(mut st, move exe_name, res.pdb_key, res.tagid, show_ui, pb_block)
+}
+
+pub fn sdb_apphelp_notify(
+    mut st: ApphelpExtState,
+    exe_name_ptr: u64,
+    guid_db_va: u64,
+    ti_exe: u32,
+    image_type: u16,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let .Some(guid_val) = guest_rd_guid(guid_db_va) else { return 0u32 }
+    let exe_name: Option<str> = if exe_name_ptr == 0u64 {
+        .None
+    } else {
+        match guest_rd_terminated_text(exe_name_ptr, true, MAX_PATH_WCHARS) {
+            .Ok(s) => .Some(move s)
+            .Err(_) => return 0u32
+        }
+    }
+    let .Some(_session_id) = ApphelpExtHost.get_session_id() else { return 0u32 }
+    let .Some(pair) = sdb_open_db_from_guid_inner(mut st, guid_val, image_type) else { return 0u32 }
+    let ok = read_apphelp_exe_info(mut st, move exe_name, pair.pdb, ti_exe).is_some()
+    sdb_release_database(mut st, pair.hsdb)
+    bool_to_u32(ok)
+}

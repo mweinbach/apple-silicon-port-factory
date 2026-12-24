@@ -1,0 +1,931 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/apphelp.rs and submodules
+// (ported from Wine 11.23 dlls/apphelp/, cross-checked against Wine 12.0-rc2
+// dlls/apphelp/{apphelp.spec,apphelp.c} and ReactOS dll/appcompat/apphelp/).
+// Copyright 2011 André Hentschel
+// Copyright 2012 Detlef Riekenberg
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest VFS file reads, `VS_VERSIONINFO` parsing, `SdbGetFileAttributes` /
+/// `SdbFreeFileAttributes`, `SdbOpenApphelpDetailsDatabase`,
+/// `SdbOpenApphelpResourceFile`, and `SdbGrabMatchingInfo` /
+/// `SdbGrabMatchingInfoEx` (6 exports), ported from `file.rs` and `grabmi.rs`.
+namespace win32_apphelp_ext
+
+priv const GRABMI_FILTER_NORMAL: u32 = 0u32
+priv const GRABMI_FILTER_PRIVACY: u32 = 1u32
+priv const GRABMI_FILTER_DRIVERS: u32 = 2u32
+priv const GRABMI_FILTER_VERBOSE: u32 = 3u32
+priv const GRABMI_FILTER_SYSTEM: u32 = 4u32
+priv const GRABMI_FILTER_THISFILEONLY: u32 = 5u32
+
+priv const GRABMI_FLAG_NO_CLOSE_DATABASE: u32 = 0x1000_0000u32
+priv const GRABMI_FLAG_APPEND: u32 = 0x2000_0000u32
+priv const GRABMI_FLAG_LIMIT_25: u32 = 0x4000_0000u32
+priv const GRABMI_FLAG_NO_SUBDIRS: u32 = 0x8000_0000u32
+
+priv const GRABMI_MAX_RECURSION_DEPTH: u64 = 3u64
+priv const GRABMI_MAX_OTHER_FILES_PER_DIR: u64 = 10u64
+priv const GRABMI_XML_CALLBACK_BUF_CHARS: u64 = 0x1000u64
+priv const GRABMI_MAX_OUTPUT_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+@derive(Eq, Show)
+pub struct FileAttrItem {
+    pub id: u16
+    pub flags: u32
+    pub value: u64
+    pub str_val: Option<str>
+}
+
+pub struct CollectedFileAttrs {
+    pub items: Vec<FileAttrItem>
+}
+
+priv struct VerNode {
+    key: str
+    value_off: u64
+    value_len_raw: u64
+    is_string: bool
+    children_off: u64
+    end_off: u64
+}
+
+@derive(Copy)
+priv struct VerQueryHit {
+    offset: u64
+    len_raw: u64
+    is_string: bool
+}
+
+@derive(Copy)
+priv struct CivilDate {
+    year: i64
+    month: u32
+    day: u32
+}
+
+priv struct GrabTarget {
+    search_win_dir: str
+    exe_name: str
+    single_full: Option<str>
+    single_rel: Option<str>
+}
+
+priv struct GrabScanState {
+    filter_type: u32
+    limit_25: bool
+    no_subdirs: bool
+    out_win_path: str
+    callback: u64
+    context: u64
+    matched_count: u64
+    aborted: bool
+    xml_bytes: Vec<u8>
+}
+
+// ---------------------------------------------------------------------------
+// Guest VFS resolution & bounded file reads
+// ---------------------------------------------------------------------------
+
+pub fn resolve_guest_file_path(
+    name: str,
+    must_exist: bool,
+) -> Result<HostResolvedPath, u32> needs { ApphelpExtHost } {
+    if name.is_empty()
+        || name.byte(0u64) == '\\'
+        || name.byte(0u64) == '/'
+        || name.contains("%")
+    {
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    ApphelpExtHost.resolve_guest_path(name, must_exist)
+}
+
+pub fn guest_file_read(
+    name: str,
+    limit: u64,
+    complete: bool,
+) -> Result<HostFileData, u32> needs { ApphelpExtHost } {
+    let resolved = resolve_guest_file_path(name, true)?
+    if !resolved.is_file { return .Err(ERR_ACCESS_DENIED) }
+    if limit > std.u32.MAX.to_u64() { return .Err(ERR_NOT_ENOUGH_MEMORY) }
+    let data = ApphelpExtHost.read_guest_file_prefix(resolved.abs_win, limit, complete)?
+    if complete && data.total_size > limit { return .Err(ERR_NOT_ENOUGH_MEMORY) }
+    .Ok(move data)
+}
+
+pub fn guest_bytes(name: str, limit: u64) -> Result<Vec<u8>, u32> needs { ApphelpExtHost } {
+    let data = guest_file_read(name, limit, true)?
+    .Ok(move data.bytes)
+}
+
+// ---------------------------------------------------------------------------
+// `SdbpCalculateFileChecksum` & `VS_VERSIONINFO` parser
+// ---------------------------------------------------------------------------
+
+pub fn calculate_file_checksum(bytes: [u8], total_size: u64) -> u32 {
+    if bytes.len() < 4u64 { return 0u32 }
+    let start = 0u64
+    let end = bytes.len()
+    if total_size >= 0x1000u64 {
+        start = if total_size < 0x1200u64 {
+            sat_sub_u64(total_size, 0x1000u64)
+        } else {
+            0x200u64
+        }
+        end = min_u64(sat_add_u64(start, 0x1000u64), bytes.len())
+        if start > bytes.len() { return 0u32 }
+    }
+    let checks = 0u32
+    let i = start
+    while i + 4u64 <= end {
+        let word = le_u32(bytes, i) ?? 0u32
+        checks = rotr1_u32(wrap_add_u32(checks, word))
+        i += 4u64
+    }
+    checks
+}
+
+priv fn align4_u64(v: u64) -> u64 {
+    (sat_add_u64(v, 3u64)) & (3u64 ^ std.u64.MAX)
+}
+
+priv fn parse_ver_node(block: [u8], off: u64, limit: u64) -> Option<VerNode> {
+    if off + 6u64 > limit || off + 6u64 > block.len() { return .None }
+    let w_length = (le_u16(block, off)?).to_u64()
+    if w_length < 6u64 { return .None }
+    let w_value_len = (le_u16(block, off + 2u64)?).to_u64()
+    let w_type = le_u16(block, off + 4u64)?
+    let end_off = checked_add_u64(off, w_length)?
+    if end_off > limit || end_off > block.len() || w_type > 1u16 { return .None }
+    let pos = off + 6u64
+    let key_u16: Vec<u16> = []
+    loop {
+        if pos + 2u64 > end_off { return .None }
+        let ch = le_u16(block, pos)?
+        pos += 2u64
+        if ch == 0u16 { break }
+        key_u16.push(ch)
+    }
+    let key = utf16_to_str_lossy(key_u16.view_of())
+    let value_off = align4_u64(pos)
+    let is_string = w_type == 1u16
+    let value_bytes = if is_string { w_value_len * 2u64 } else { w_value_len }
+    if value_bytes != 0u64 {
+        let val_end = checked_add_u64(value_off, value_bytes)?
+        if val_end > end_off { return .None }
+    }
+    let children_off = min_u64(align4_u64(sat_add_u64(value_off, value_bytes)), end_off)
+    if value_off >= end_off {
+        value_off = pos - 2u64
+    }
+    .Some(VerNode {
+        key: move key
+        value_off
+        value_len_raw: w_value_len
+        is_string
+        children_off
+        end_off
+    })
+}
+
+priv fn query_ver_node(block: [u8], sub: str) -> Option<VerQueryHit> {
+    let root = parse_ver_node(block, 0u64, block.len())?
+    let s = 0u64
+    while s < sub.len() && sub.byte(s) == '\\' { s += 1u64 }
+    let trimmed = sub[s..sub.len()].clone()
+    if trimmed.is_empty() {
+        if root.value_len_raw == 0u64 || root.value_off + root.value_len_raw > root.end_off {
+            return .None
+        }
+        return .Some(VerQueryHit { offset: root.value_off, len_raw: root.value_len_raw, is_string: false })
+    }
+    let raw_parts = trimmed.split("\\")
+    let parts: Vec<str> = []
+    for i in 0u64..raw_parts.len() {
+        if !raw_parts[i].is_empty() { parts.push(raw_parts[i].clone()) }
+    }
+    let cur_start = root.children_off
+    let cur_end = root.end_off
+    for depth in 0u64..parts.len() {
+        let want = parts[depth]
+        let p = align4_u64(cur_start)
+        let found: Option<VerNode> = .None
+        while p + 6u64 <= cur_end {
+            let .Some(node) = parse_ver_node(block, p, cur_end) else { break }
+            let next_p = align4_u64(node.end_off)
+            if eq_ascii_ci(node.key, want) {
+                found = .Some(move node)
+                break
+            }
+            if next_p <= p { break }
+            p = next_p
+        }
+        let .Some(node) = found else { return .None }
+        if depth + 1u64 == parts.len() {
+            return .Some(VerQueryHit {
+                offset: node.value_off
+                len_raw: node.value_len_raw
+                is_string: node.is_string
+            })
+        }
+        cur_start = node.children_off
+        cur_end = node.end_off
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// File attribute collection
+// ---------------------------------------------------------------------------
+
+priv fn push_attr_num(mut attrs: CollectedFileAttrs, id: u16, value: u64) {
+    attrs.items.push(FileAttrItem { id, flags: 1u32, value, str_val: .None })
+}
+
+pub fn parse_pe_header_attrs(mut attrs: CollectedFileAttrs, bytes: [u8]) -> bool {
+    if !bytes_starts_with(bytes, "MZ") { return false }
+    let .Some(pe_u32) = le_u32(bytes, 0x3Cu64) else { return false }
+    let pe = pe_u32.to_u64()
+    if pe < 64u64 || !bytes_eq_at(bytes, pe, "PE\0\0") { return false }
+    let .Some(opt_sz_u16) = le_u16(bytes, pe + 20u64) else { return false }
+    let opt_sz = opt_sz_u16.to_u64()
+    let .Some(hdr_start) = checked_add_u64(pe, 24u64) else { return false }
+    let .Some(hdr_end) = checked_add_u64(hdr_start, opt_sz) else { return false }
+    if hdr_end > bytes.len() { return false }
+    let hdr = bytes[hdr_start..hdr_end]
+    let .Some(magic) = le_u16(hdr, 0u64) else { return false }
+    if magic != 0x10Bu16 && magic != 0x20Bu16 { return false }
+    let .Some(checksum) = le_u32(hdr, 64u64) else { return false }
+    let .Some(timestamp) = le_u32(bytes, pe + 8u64) else { return false }
+    push_attr_num(mut attrs, TAG_MODULE_TYPE, 3u64)
+    push_attr_num(mut attrs, TAG_PE_CHECKSUM, checksum.to_u64())
+    if le_u16(hdr, 44u64) is .Some(maj) {
+        if le_u16(hdr, 46u64) is .Some(min) {
+            push_attr_num(mut attrs, TAG_LINKER_VERSION, ((maj.to_u64() << 16u64) | min.to_u64()))
+        }
+    }
+    push_attr_num(mut attrs, TAG_LINK_DATE, timestamp.to_u64())
+    push_attr_num(mut attrs, TAG_UPTO_LINK_DATE, timestamp.to_u64())
+    true
+}
+
+priv fn push_non_pe_module_type(mut attrs: CollectedFileAttrs, bytes: [u8]) {
+    if !bytes_starts_with(bytes, "MZ") { return }
+    if bytes.len() >= 64u64 {
+        if le_u32(bytes, 0x3Cu64) is .Some(off_u32) {
+            let off = off_u32.to_u64()
+            if bytes_eq_at(bytes, off, "NE") || bytes_eq_at(bytes, off, "LE") {
+                push_attr_num(mut attrs, TAG_MODULE_TYPE, 2u64)
+                return
+            }
+        }
+    }
+    push_attr_num(mut attrs, TAG_MODULE_TYPE, 1u64)
+}
+
+priv fn push_version_attrs(mut attrs: CollectedFileAttrs, block: [u8]) {
+    let .Some(root) = query_ver_node(block, "\\") else { return }
+    if root.len_raw < 52u64 || root.offset + root.len_raw > block.len() { return }
+    let fixed = block[root.offset..(root.offset + root.len_raw)]
+    if (le_u32(fixed, 0u64) ?? 0u32) != 0xFEEF04BDu32 { return }
+    let fv_hi = (le_u32(fixed, 8u64) ?? 0u32).to_u64()
+    let fv_lo = (le_u32(fixed, 12u64) ?? 0u32).to_u64()
+    let fv = (fv_hi << 32u64) | fv_lo
+    push_attr_num(mut attrs, TAG_BIN_FILE_VERSION, fv)
+    push_attr_num(mut attrs, TAG_UPTO_BIN_FILE_VERSION, fv)
+    let pv_hi = (le_u32(fixed, 16u64) ?? 0u32).to_u64()
+    let pv_lo = (le_u32(fixed, 20u64) ?? 0u32).to_u64()
+    let pv = (pv_hi << 32u64) | pv_lo
+    push_attr_num(mut attrs, TAG_BIN_PRODUCT_VERSION, pv)
+    push_attr_num(mut attrs, TAG_UPTO_BIN_PRODUCT_VERSION, pv)
+    push_attr_num(mut attrs, TAG_VERFILEOS, (le_u32(fixed, 32u64) ?? 0u32).to_u64())
+    push_attr_num(mut attrs, TAG_VERFILETYPE, (le_u32(fixed, 36u64) ?? 0u32).to_u64())
+    push_attr_num(mut attrs, TAG_VERDATEHI, (le_u32(fixed, 44u64) ?? 0u32).to_u64())
+    push_attr_num(mut attrs, TAG_VERDATELO, (le_u32(fixed, 48u64) ?? 0u32).to_u64())
+    let .Some(tr) = query_ver_node(block, r"\VarFileInfo\Translation") else { return }
+    if tr.is_string || tr.len_raw < 4u64 { return }
+    let .Some(lang) = le_u16(block, tr.offset) else { return }
+    let .Some(cp) = le_u16(block, tr.offset + 2u64) else { return }
+    push_attr_num(mut attrs, TAG_VER_LANGUAGE, lang.to_u64())
+    let lhex = std.bytes.Bytes.with_capacity(8u64)
+    push_hex_u16(mut lhex, lang, false)
+    push_hex_u16(mut lhex, cp, false)
+    let lc = (try lhex.to_str()).ok() ?? ""
+    let tags: [u16; 8] = [
+        TAG_COMPANY_NAME, TAG_PRODUCT_NAME, TAG_PRODUCT_VERSION, TAG_FILE_VERSION,
+        TAG_FILE_DESCRIPTION, TAG_ORIGINAL_FILENAME, TAG_INTERNAL_NAME, TAG_LEGAL_COPYRIGHT,
+    ]
+    let fields: [str; 8] = [
+        "CompanyName", "ProductName", "ProductVersion", "FileVersion",
+        "FileDescription", "OriginalFilename", "InternalName", "LegalCopyright",
+    ]
+    for i in 0u64..8u64 {
+        let fld = fields[i]
+        let key = "\\StringFileInfo\\$lc\\$fld"
+        let .Some(hit) = query_ver_node(block, key) else { continue }
+        if !hit.is_string { continue }
+        let .Some(byte_len) = checked_mul_u64(hit.len_raw, 2u64) else { return }
+        let .Some(end) = checked_add_u64(hit.offset, byte_len) else { return }
+        if end > block.len() { return }
+        let text = utf16le_bytes_to_str_z(block[hit.offset..end])
+        attrs.items.push(FileAttrItem { id: tags[i], flags: 1u32, value: 0u64, str_val: .Some(move text) })
+    }
+}
+
+pub fn collect_file_attributes(name: str) -> Result<CollectedFileAttrs, u32> needs { ApphelpExtHost } {
+    let resolved = resolve_guest_file_path(name, true)?
+    if !resolved.is_file { return .Err(ERR_ACCESS_DENIED) }
+    let data = ApphelpExtHost.read_guest_file_prefix(resolved.abs_win, 65536u64, false)?
+    let attrs = CollectedFileAttrs { items: [] }
+    if data.total_size <= std.u32.MAX.to_u64() {
+        push_attr_num(mut attrs, TAG_SIZE, data.total_size)
+    } else {
+        attrs.items.push(FileAttrItem { id: TAG_SIZE, flags: 2u32, value: 0u64, str_val: .None })
+    }
+    if data.total_size > 0u64 {
+        let cs = calculate_file_checksum(data.bytes.view_of(), data.total_size)
+        push_attr_num(mut attrs, TAG_CHECKSUM, cs.to_u64())
+    }
+    if parse_pe_header_attrs(mut attrs, data.bytes.view_of()) {
+        if ApphelpExtHost.load_version_blob(resolved.abs_win) is .Some(block) {
+            push_version_attrs(mut attrs, block.view_of())
+        }
+    } else {
+        push_non_pe_module_type(mut attrs, data.bytes.view_of())
+    }
+    .Ok(move attrs)
+}
+
+priv fn materialize_file_attrs(
+    mut st: ApphelpExtState,
+    attrs: CollectedFileAttrs,
+) -> Option<OwnedFileAttrRecord> needs { port_guest_mem.GuestMemSys } {
+    let n = attrs.items.len()
+    let byte_len = max_u64(n * 16u64, 16u64)
+    let arr_va = local_heap_alloc(mut st, byte_len, true)
+    if arr_va == 0u64 { return .None }
+    let str_vas: Vec<u64> = []
+    for i in 0u64..n {
+        let val = attrs.items[i].value
+        if attrs.items[i].str_val is .Some(text) {
+            let sva = alloc_local_wide_str_z(mut st, text)
+            if sva == 0u64 {
+                for j in 0u64..str_vas.len() { let _ = local_heap_free(mut st, str_vas[j]) }
+                let _ = local_heap_free(mut st, arr_va)
+                return .None
+            }
+            str_vas.push(sva)
+            val = sva
+        }
+        let off = arr_va + i * 16u64
+        let _ = guest_wr_u16(off, attrs.items[i].id)
+        let _ = guest_wr_u16(off + 2u64, 0u16)
+        let _ = guest_wr_u32(off + 4u64, attrs.items[i].flags)
+        let _ = guest_wr_u64(off + 8u64, val)
+    }
+    .Some(OwnedFileAttrRecord { array_va: arr_va, string_vas: move str_vas })
+}
+
+priv fn free_attr_record(
+    mut st: ApphelpExtState,
+    move rec: OwnedFileAttrRecord,
+) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..rec.string_vas.len() {
+        let _ = local_heap_free(mut st, rec.string_vas[i])
+    }
+    let _ = local_heap_free(mut st, rec.array_va)
+}
+
+// ---------------------------------------------------------------------------
+// 4 `file.rs` exports
+// ---------------------------------------------------------------------------
+
+pub fn sdb_get_file_attributes(
+    mut st: ApphelpExtState,
+    path_va: u64,
+    out_va: u64,
+    count_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if !guest_ok(out_va, 8u64, true) || !guest_ok(count_va, 4u64, true) {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let .Ok(path) = guest_rd_terminated_text(path_va, true, MAX_PATH_WCHARS) else {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let attrs = match collect_file_attributes(path) {
+        .Ok(a) => move a
+        .Err(e) => { set_last_err(e); return 0u32 }
+    }
+    let n = attrs.items.len().to_u32()
+    let .Some(rec) = materialize_file_attrs(mut st, attrs) else {
+        set_last_err(ERR_NOT_ENOUGH_MEMORY)
+        return 0u32
+    }
+    let base = rec.array_va
+    let _ = st.file_attrs.insert(base, move rec)
+    let _ = guest_wr_u64(out_va, base)
+    let _ = guest_wr_u32(count_va, n)
+    1u32
+}
+
+pub fn sdb_free_file_attributes(
+    mut st: ApphelpExtState,
+    data_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if st.file_attrs.remove(data_va) is .Some(rec) {
+        free_attr_record(mut st, move rec)
+        1u32
+    } else {
+        set_last_err(ERR_INVALID_PARAMETER)
+        0u32
+    }
+}
+
+pub fn sdb_open_apphelp_details_database(
+    mut st: ApphelpExtState,
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if name_va == 0u64 {
+        sdb_open_database_str(mut st, r"C:\Windows\AppPatch\Apphelp.sdb", 0u32)
+    } else {
+        sdb_open_database(mut st, name_va, 0u32)
+    }
+}
+
+pub fn sdb_open_apphelp_resource_file(
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let name = if name_va == 0u64 {
+        r"C:\Windows\AppPatch\AcRes.dll"
+    } else {
+        let .Ok(s) = guest_rd_terminated_text(name_va, true, MAX_PATH_WCHARS) else {
+            set_last_err(ERR_INVALID_PARAMETER)
+            return 0u64
+        }
+        move s
+    }
+    let resolved = match resolve_guest_file_path(name, true) {
+        .Ok(r) => move r
+        .Err(e) => { set_last_err(e); return 0u64 }
+    }
+    if !resolved.is_file {
+        set_last_err(ERR_ACCESS_DENIED)
+        return 0u64
+    }
+    let data = match ApphelpExtHost.read_guest_file_prefix(resolved.abs_win, 65536u64, false) {
+        .Ok(d) => move d
+        .Err(e) => { set_last_err(e); return 0u64 }
+    }
+    let tmp = CollectedFileAttrs { items: [] }
+    if !parse_pe_header_attrs(mut tmp, data.bytes.view_of()) {
+        set_last_err(ERR_BAD_EXE_FORMAT)
+        return 0u64
+    }
+    match ApphelpExtHost.load_library_datafile(resolved.abs_win) {
+        .Ok(h) => h
+        .Err(e) => { set_last_err(e); 0u64 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `SdbGrabMatchingInfo` / `SdbGrabMatchingInfoEx` (2 exports)
+// ---------------------------------------------------------------------------
+
+priv fn grabmi_filter_name(kind: u32) -> Option<str> {
+    match kind {
+        0u32 => .Some("GRABMI_FILTER_NORMAL")
+        1u32 => .Some("GRABMI_FILTER_PRIVACY")
+        2u32 => .Some("GRABMI_FILTER_DRIVERS")
+        3u32 => .Some("GRABMI_FILTER_VERBOSE")
+        4u32 => .Some("GRABMI_FILTER_SYSTEM")
+        5u32 => .Some("GRABMI_FILTER_THISFILEONLY")
+        _ => .None
+    }
+}
+
+priv fn escape_xml(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i = 0u64
+    while i < input.len() {
+        let dec = std.text.decode_char(input, i)
+        match dec.c {
+            38u32 => out.push_str("&amp;")
+            60u32 => out.push_str("&lt;")
+            62u32 => out.push_str("&gt;")
+            34u32 => out.push_str("&quot;")
+            39u32 => out.push_str("&apos;")
+            _ => push_utf8_scalar(mut out, dec.c)
+        }
+        i += dec.len
+    }
+    (try out.to_str()).ok() ?? input.clone()
+}
+
+priv fn format_version_qword(v: u64) -> str {
+    let a = (v >> 48u64) & 0xFFFFu64
+    let b = (v >> 32u64) & 0xFFFFu64
+    let c = (v >> 16u64) & 0xFFFFu64
+    let d = v & 0xFFFFu64
+    "$a.$b.$c.$d"
+}
+
+priv fn civil_from_days(z_in: i64) -> CivilDate {
+    let z = z_in + 719468i64
+    let era = (if z >= 0i64 { z } else { z - 146096i64 }) / 146097i64
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = (doy - (153i64 * mp + 2i64) / 5i64 + 1i64).to_u32()
+    let m = (if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }).to_u32()
+    CivilDate { year: if m <= 2u32 { y + 1i64 } else { y }, month: m, day: d }
+}
+
+priv fn format_unix_timestamp_utc(ts: u32) -> str {
+    let days = (ts / 86400u32).to_u64().cast_signed()
+    let rem = ts % 86400u32
+    let hour = (rem / 3600u32).to_u64()
+    let min = ((rem % 3600u32) / 60u32).to_u64()
+    let sec = (rem % 60u32).to_u64()
+    let dt = civil_from_days(days)
+    let mo = format_dec_u64_pad(dt.month.to_u64(), 2u64, '0')
+    let dy = format_dec_u64_pad(dt.day.to_u64(), 2u64, '0')
+    let yr = format_dec_u64_pad(if dt.year >= 0i64 { dt.year.cast_unsigned() } else { 0u64 }, 4u64, '0')
+    let hh = format_dec_u64_pad(hour, 2u64, '0')
+    let mm = format_dec_u64_pad(min, 2u64, '0')
+    let ss = format_dec_u64_pad(sec, 2u64, '0')
+    "$mo/$dy/$yr $hh:$mm:$ss"
+}
+
+priv fn format_attribute_xml(attr: FileAttrItem) -> Option<str> {
+    if attr.flags != 1u32 { return .None }
+    let name = tag_name_str(attr.id)
+    if name == "InvalidTag" { return .None }
+    let val = if attr.id == TAG_BIN_FILE_VERSION
+        || attr.id == TAG_BIN_PRODUCT_VERSION
+        || attr.id == TAG_UPTO_BIN_FILE_VERSION
+        || attr.id == TAG_UPTO_BIN_PRODUCT_VERSION
+    {
+        format_version_qword(attr.value)
+    } else if attr.id == TAG_LINK_DATE || attr.id == TAG_UPTO_LINK_DATE {
+        format_unix_timestamp_utc(low_u32(attr.value))
+    } else if (attr.id & TAG_TYPE_MASK) == TAG_TYPE_DWORD {
+        let hx = format_hex_u64_min(low_u32(attr.value).to_u64(), true)
+        "0x$hx"
+    } else if (attr.id & TAG_TYPE_MASK) == TAG_TYPE_QWORD {
+        let hx = format_hex_u64_min(attr.value, true)
+        "0x$hx"
+    } else if (attr.id & TAG_TYPE_MASK) == TAG_TYPE_STRINGREF
+        || (attr.id & TAG_TYPE_MASK) == TAG_TYPE_STRING
+    {
+        let .Some(s) = attr.str_val else { return .None }
+        escape_xml(s)
+    } else {
+        return .None
+    }
+    .Some("$name=\"$val\"")
+}
+
+priv fn format_file_element(filter_type: u32, rel_name: str, attrs: CollectedFileAttrs) -> str {
+    let elem = if filter_type == GRABMI_FILTER_DRIVERS { "SYS" } else { "MATCHING_FILE" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("<")
+    out.push_str(elem)
+    out.push_str(" NAME=\"")
+    out.push_str(escape_xml(rel_name))
+    out.push_str("\"")
+    for i in 0u64..attrs.items.len() {
+        let id = attrs.items[i].id
+        if filter_type == GRABMI_FILTER_DRIVERS
+            && id != TAG_BIN_PRODUCT_VERSION
+            && id != TAG_UPTO_BIN_PRODUCT_VERSION
+            && id != TAG_LINK_DATE
+            && id != TAG_UPTO_LINK_DATE
+        {
+            continue
+        }
+        if format_attribute_xml(attrs.items[i]) is .Some(piece) {
+            out.push_byte(' ')
+            out.push_str(piece)
+        }
+    }
+    out.push_str(" />")
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn append_utf16le_bounded(mut out: Vec<u8>, text: str) -> Result<bool, u32> {
+    let units = str_to_utf16(text)
+    let needed = units.len() * 2u64
+    if needed > sat_sub_u64(GRABMI_MAX_OUTPUT_BYTES, out.len()) {
+        return .Err(ERR_NOT_ENOUGH_MEMORY)
+    }
+    for i in 0u64..units.len() {
+        push_vec_u16_le(mut out, units[i])
+    }
+    .Ok(true)
+}
+
+priv fn has_primary_normal_ext(name: str) -> bool {
+    let lo = ascii_lower(name)
+    lo.ends_with(".exe")
+        || lo.ends_with(".icd")
+        || lo.ends_with("._mp")
+        || lo.ends_with(".msi")
+        || lo.ends_with(".dll")
+}
+
+priv fn is_grabmi_system_dll(name: str) -> bool {
+    let dlls: [str; 11] = [
+        "ntdll.dll", "user32.dll", "kernel32.dll", "gdi32.dll",
+        "wininet.dll", "winsock.dll", "advapi32.dll", "shell32.dll",
+        "ole32.dll", "oleaut32.dll", "repcrt32.dll",
+    ]
+    for i in 0u64..11u64 {
+        if eq_ascii_ci(name, dlls[i]) { return true }
+    }
+    false
+}
+
+priv fn grabmi_emit_file(
+    mut st: ApphelpExtState,
+    mut scan: GrabScanState,
+    full_win_path: str,
+    rel_win_path: str,
+) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let attrs = match collect_file_attributes(full_win_path) {
+        .Ok(a) => move a
+        .Err(_) => CollectedFileAttrs { items: [] }
+    }
+    let tag_str = format_file_element(scan.filter_type, rel_win_path, attrs)
+    let final_tag = if scan.callback != 0u64 {
+        let full_units = str_to_utf16(full_win_path)
+        let rel_prefix_len = if full_win_path.ends_with(rel_win_path) {
+            let byte_off = full_win_path.len() - rel_win_path.len()
+            utf16_len(full_win_path[0u64..byte_off].clone())
+        } else {
+            0u64
+        }
+        let full_va = alloc_local_wide_units_z(mut st, full_units.view_of())
+        let xml_va = local_heap_alloc(mut st, GRABMI_XML_CALLBACK_BUF_CHARS * 2u64, true)
+        let mat: Option<OwnedFileAttrRecord> = if attrs.items.is_empty() {
+            .None
+        } else {
+            materialize_file_attrs(mut st, attrs)
+        }
+        let attrs_va = match mat {
+            .Some(r) => r.array_va
+            .None => 0u64
+        }
+        if full_va != 0u64 && xml_va != 0u64 {
+            let _ = guest_wr_wide_z(xml_va, GRABMI_XML_CALLBACK_BUF_CHARS, tag_str)
+            let rel_va = full_va + rel_prefix_len * 2u64
+            let keep = if ApphelpExtHost.valid_callback(scan.callback) {
+                let raw = ApphelpExtHost.call_guest8(
+                    scan.callback, scan.context, full_va, rel_va, attrs_va, xml_va, 0u64, 0u64, 0u64,
+                ) ?? 0u64
+                low_i32(raw)
+            } else {
+                0i32
+            }
+            if keep == 0i32 { scan.aborted = true }
+            let edited = guest_rd_wide_opt(xml_va, GRABMI_XML_CALLBACK_BUF_CHARS) ?? ""
+            if mat is .Some(r) { free_attr_record(mut st, move r) }
+            let _ = local_heap_free(mut st, xml_va)
+            let _ = local_heap_free(mut st, full_va)
+            move edited
+        } else {
+            if mat is .Some(r) { free_attr_record(mut st, move r) }
+            if xml_va != 0u64 { let _ = local_heap_free(mut st, xml_va) }
+            if full_va != 0u64 { let _ = local_heap_free(mut st, full_va) }
+            move tag_str
+        }
+    } else {
+        move tag_str
+    }
+    let _ = append_utf16le_bounded(mut scan.xml_bytes, "    ")?
+    let _ = append_utf16le_bounded(mut scan.xml_bytes, final_tag)?
+    let _ = append_utf16le_bounded(mut scan.xml_bytes, "\r\n")?
+    scan.matched_count += 1u64
+    .Ok(true)
+}
+
+priv fn cmp_str_ascii_ci(a: str, b: str) -> Ordering {
+    std.text.cmp(ascii_lower(a), ascii_lower(b))
+}
+
+priv fn grabmi_scan_dir(
+    mut st: ApphelpExtState,
+    mut scan: GrabScanState,
+    dir_win: str,
+    rel_prefix: str,
+    depth: u64,
+) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let .Ok(entries) = ApphelpExtHost.list_guest_dir(dir_win) else {
+        if depth == 0u64 { return .Err(ERR_PATH_NOT_FOUND) }
+        return .Ok(true)
+    }
+    let files: Vec<str> = []
+    let subdirs: Vec<str> = []
+    for i in 0u64..entries.len() {
+        if entries[i].is_file {
+            files.push(entries[i].name.clone())
+        } else if entries[i].is_dir {
+            subdirs.push(entries[i].name.clone())
+        }
+    }
+    files.sort_by(cmp_str_ascii_ci)
+    subdirs.sort_by(cmp_str_ascii_ci)
+    let other_count = 0u64
+    for i in 0u64..files.len() {
+        if scan.aborted || (scan.limit_25 && scan.matched_count >= 25u64) { return .Ok(true) }
+        let name = files[i]
+        let full_win = "$dir_win\\$name"
+        if eq_ascii_ci(full_win, scan.out_win_path) { continue }
+        let include = match scan.filter_type {
+            0u32 => {
+                if has_primary_normal_ext(name) {
+                    true
+                } else if other_count < GRABMI_MAX_OTHER_FILES_PER_DIR {
+                    other_count += 1u64
+                    true
+                } else { false }
+            }
+            1u32 => has_primary_normal_ext(name)
+            2u32 => {
+                if ascii_lower(name).ends_with(".sys") {
+                    true
+                } else if other_count < GRABMI_MAX_OTHER_FILES_PER_DIR {
+                    other_count += 1u64
+                    true
+                } else { false }
+            }
+            3u32 => true
+            4u32 => is_grabmi_system_dll(name)
+            _ => false
+        }
+        if !include { continue }
+        let rel = if rel_prefix.is_empty() { name.clone() } else { "$rel_prefix\\$name" }
+        let _ = grabmi_emit_file(mut st, mut scan, full_win, rel)?
+    }
+    if scan.aborted
+        || scan.no_subdirs
+        || depth >= GRABMI_MAX_RECURSION_DEPTH
+        || scan.filter_type == GRABMI_FILTER_SYSTEM
+        || scan.filter_type == GRABMI_FILTER_THISFILEONLY
+        || (scan.limit_25 && scan.matched_count >= 25u64)
+    {
+        return .Ok(true)
+    }
+    for i in 0u64..subdirs.len() {
+        if scan.aborted || (scan.limit_25 && scan.matched_count >= 25u64) { break }
+        let name = subdirs[i]
+        let child_win = "$dir_win\\$name"
+        let child_rel = if rel_prefix.is_empty() { name.clone() } else { "$rel_prefix\\$name" }
+        let _ = grabmi_scan_dir(mut st, mut scan, child_win, child_rel, depth + 1u64)?
+    }
+    .Ok(true)
+}
+
+pub fn sdb_grab_matching_info_ex(
+    mut st: ApphelpExtState,
+    exe_path_va: u64,
+    filter: u32,
+    out_file_va: u64,
+    callback: u64,
+    context: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let filter_type = filter & 0xFFFFu32
+    let .Some(filter_label) = grabmi_filter_name(filter_type) else {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let .Ok(raw_out) = guest_rd_terminated_text(out_file_va, true, MAX_PATH_WCHARS) else {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let out_res = match resolve_guest_file_path(raw_out, false) {
+        .Ok(r) => move r
+        .Err(e) => { set_last_err(e); return 0i32 }
+    }
+    if out_res.is_dir || !out_res.parent_is_dir || ApphelpExtHost.is_protected_write_path(out_res.abs_win) {
+        set_last_err(ERR_ACCESS_DENIED)
+        return 0i32
+    }
+    let target = if filter_type == GRABMI_FILTER_SYSTEM {
+        let .Ok(sys) = resolve_guest_file_path(r"C:\Windows\System32", true) else {
+            set_last_err(ERR_PATH_NOT_FOUND)
+            return 0i32
+        }
+        if !sys.is_dir { set_last_err(ERR_PATH_NOT_FOUND); return 0i32 }
+        GrabTarget {
+            search_win_dir: trim_end_backslashes(sys.abs_win)
+            exe_name: "SYSTEM INFO"
+            single_full: .None
+            single_rel: .None
+        }
+    } else {
+        let .Ok(raw_exe) = guest_rd_terminated_text(exe_path_va, true, MAX_PATH_WCHARS) else {
+            set_last_err(ERR_INVALID_PARAMETER)
+            return 0i32
+        }
+        let exe_res = match resolve_guest_file_path(raw_exe, true) {
+            .Ok(r) => move r
+            .Err(e) => { set_last_err(e); return 0i32 }
+        }
+        if exe_res.is_dir {
+            if filter_type == GRABMI_FILTER_THISFILEONLY {
+                set_last_err(ERR_INVALID_PARAMETER)
+                return 0i32
+            }
+            GrabTarget {
+                search_win_dir: trim_end_backslashes(exe_res.abs_win)
+                exe_name: "Exe Not Specified"
+                single_full: .None
+                single_rel: .None
+            }
+        } else if exe_res.is_file {
+            let .Some(pdir) = path_dirname_opt(exe_res.abs_win) else {
+                set_last_err(ERR_INVALID_PARAMETER)
+                return 0i32
+            }
+            let leaf = path_basename_raw(exe_res.abs_win)
+            let sf: Option<str> = if filter_type == GRABMI_FILTER_THISFILEONLY { .Some(exe_res.abs_win.clone()) } else { .None }
+            let sr: Option<str> = if filter_type == GRABMI_FILTER_THISFILEONLY { .Some(leaf.clone()) } else { .None }
+            GrabTarget { search_win_dir: move pdir, exe_name: move leaf, single_full: move sf, single_rel: move sr }
+        } else {
+            set_last_err(ERR_FILE_NOT_FOUND)
+            return 0i32
+        }
+    }
+    let append_mode = (filter & GRABMI_FLAG_APPEND) != 0u32
+    let no_close_db = (filter & GRABMI_FLAG_NO_CLOSE_DATABASE) != 0u32
+    let scan = GrabScanState {
+        filter_type
+        limit_25: (filter & GRABMI_FLAG_LIMIT_25) != 0u32
+        no_subdirs: (filter & GRABMI_FLAG_NO_SUBDIRS) != 0u32
+        out_win_path: out_res.abs_win.clone()
+        callback
+        context
+        matched_count: 0u64
+        aborted: false
+        xml_bytes: Vec.with_capacity(4096u64)
+    }
+    let run_res = grabmi_build_xml(mut st, mut scan, target, filter_label, append_mode, no_close_db)
+    if run_res is .Err(code) {
+        set_last_err(code)
+        return 0i32
+    }
+    let mode = if append_mode { WRITE_MODE_APPEND } else { WRITE_MODE_CREATE_ALWAYS }
+    if ApphelpExtHost.write_guest_file(out_res.abs_win, scan.xml_bytes.view_of(), mode) is .Err(code) {
+        set_last_err(code)
+        return 0i32
+    }
+    if scan.aborted { -1i32 } else { 1i32 }
+}
+
+priv fn grabmi_build_xml(
+    mut st: ApphelpExtState,
+    mut scan: GrabScanState,
+    target: GrabTarget,
+    filter_label: str,
+    append_mode: bool,
+    no_close_db: bool,
+) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if !append_mode {
+        scan.xml_bytes.push(0xFFu8)
+        scan.xml_bytes.push(0xFEu8)
+        let _ = append_utf16le_bounded(
+            mut scan.xml_bytes,
+            "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n<DATABASE>\r\n",
+        )?
+    }
+    let esc_exe = escape_xml(target.exe_name)
+    let _ = append_utf16le_bounded(
+        mut scan.xml_bytes,
+        "<EXE NAME=\"$esc_exe\" FILTER=\"$filter_label\">\r\n",
+    )?
+    if target.single_full is .Some(full) {
+        let rel = target.single_rel ?? ""
+        let _ = grabmi_emit_file(mut st, mut scan, full, rel)?
+    } else {
+        let _ = grabmi_scan_dir(mut st, mut scan, target.search_win_dir, "", 0u64)?
+    }
+    let _ = append_utf16le_bounded(mut scan.xml_bytes, "</EXE>\r\n")?
+    if !no_close_db {
+        let _ = append_utf16le_bounded(mut scan.xml_bytes, "</DATABASE>\r\n")?
+    }
+    .Ok(true)
+}
+
+pub fn sdb_grab_matching_info(
+    mut st: ApphelpExtState,
+    exe_path_va: u64,
+    filter: u32,
+    out_file_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    bool_to_u32(sdb_grab_matching_info_ex(mut st, exe_path_va, filter, out_file_va, 0u64, 0u64) == 1i32)
+}

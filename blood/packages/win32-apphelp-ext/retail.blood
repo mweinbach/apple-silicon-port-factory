@@ -1,0 +1,613 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/apphelp.rs and submodules
+// (ported from Wine 11.23 dlls/apphelp/, cross-checked against Wine 12.0-rc2
+// dlls/apphelp/{apphelp.spec,apphelp.c} and ReactOS dll/appcompat/apphelp/).
+// Copyright 2011 André Hentschel
+// Copyright 2012 Detlef Riekenberg
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Retail-verified `apphelp.dll` file-attribute aliases, PE image-type probe,
+/// string helpers, URL escaping, `RT_STRING` loader, SDB metadata, patch bits,
+/// entry flags, `APPHELP_DATA`, and `FLAGINFO` exports (19 exports) ported from
+/// `crates/win32-rt/src/misc/apphelp/retail.rs`.
+namespace win32_apphelp_ext
+
+priv const ENTRY_FLAGS_MASK: u32 = 0x0FFFu32
+priv const MAX_DUP_WCHARS: u64 = 0x0010_0000u64
+priv const MAX_REPLACE_WCHARS: u64 = 0x7FFFu64
+priv const MAX_REPLACE_OUTPUT_WCHARS: u64 = 0x0080_0000u64
+priv const MAX_REPLACE_ITEMS: u64 = 0x0001_0000u64
+priv const PE_NT_HEADERS_MIN_EXTENT: u64 = 0x108u64
+priv const DBENTRYINFO_SIZE: u64 = 40u64
+priv const FLAGINFO_HEADER_SIZE: u64 = 8u64
+priv const FLAGINFO_ENTRY_HEADER_SIZE: u64 = 14u64
+
+priv const URL_ESCAPE_BITS: [u8; 32] = [
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x13u8, 0x00u8, 0xFCu8,
+    0x00u8, 0x00u8, 0x00u8, 0x78u8, 0x01u8, 0x00u8, 0x00u8, 0xF8u8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+]
+
+priv const UPPER_HEX_U16: [u16; 16] = [
+    0x30u16, 0x31u16, 0x32u16, 0x33u16, 0x34u16, 0x35u16, 0x36u16, 0x37u16,
+    0x38u16, 0x39u16, 0x41u16, 0x42u16, 0x43u16, 0x44u16, 0x45u16, 0x46u16,
+]
+
+@derive(Copy)
+priv struct ResStringHit {
+    text_va: u64
+    len: u64
+}
+
+pub struct EscapedUrlResult {
+    pub reported_len: u32
+    pub units: Vec<u16>
+}
+
+// ---------------------------------------------------------------------------
+// File Attributes & PE Image Type (4 exports)
+// ---------------------------------------------------------------------------
+
+pub fn apphelp_get_file_attributes(
+    mut st: ApphelpExtState,
+    path_va: u64,
+    out_va: u64,
+    count_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    sdb_get_file_attributes(mut st, path_va, out_va, count_va)
+}
+
+pub fn apphelp_free_file_attributes(
+    mut st: ApphelpExtState,
+    data_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    sdb_free_file_attributes(mut st, data_va)
+}
+
+priv fn pe_lfanew(dos: [u8], limit: u64) -> Option<u64> {
+    if dos.len() < 64u64 || dos[0u64] != 'M' || dos[1u64] != 'Z' { return .None }
+    let off = (le_u32(dos, 0x3Cu64)?).to_u64()
+    let end = checked_add_u64(off, PE_NT_HEADERS_MIN_EXTENT)?
+    if end <= limit { .Some(off) } else { .None }
+}
+
+priv fn read_pe_machine_from_file(abs_win: str, file_size: u64) -> Option<u16> needs { ApphelpExtHost } {
+    if file_size < 0x40u64 { return .None }
+    let .Ok(head) = ApphelpExtHost.read_guest_file_prefix(abs_win, 4096u64, false) else { return .None }
+    if head.bytes.len() < 64u64 { return .None }
+    let lfanew = pe_lfanew(head.bytes.view_of(), file_size)?
+    if lfanew + 6u64 <= head.bytes.len() {
+        if !bytes_eq_at(head.bytes.view_of(), lfanew, "PE\0\0") { return .None }
+        return le_u16(head.bytes.view_of(), lfanew + 4u64)
+    }
+    let nt = ApphelpExtHost.read_guest_file_at(abs_win, lfanew, 6u64)?
+    if nt.len() != 6u64 || !bytes_eq_at(nt.view_of(), 0u64, "PE\0\0") { return .None }
+    le_u16(nt.view_of(), 4u64)
+}
+
+priv fn read_pe_machine_from_view(
+    image_base: u64,
+    image_size: u64,
+    file_size: u64,
+) -> Option<u16> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let limit = min_u64(file_size, image_size)
+    if limit < 0x40u64 || !guest_ok(image_base, 64u64, false) { return .None }
+    let dos = guest_rd_bytes(image_base, 64u64)?
+    let lfanew = pe_lfanew(dos.view_of(), limit)?
+    let nt_addr = checked_add_u64(image_base, lfanew)?
+    if !guest_ok(nt_addr, PE_NT_HEADERS_MIN_EXTENT, false) { return .None }
+    let nt = guest_rd_bytes(nt_addr, 6u64)?
+    if !bytes_eq_at(nt.view_of(), 0u64, "PE\0\0") { return .None }
+    le_u16(nt.view_of(), 4u64)
+}
+
+pub fn sdb_get_file_image_type(
+    path_va: u64,
+    image_type_out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    sdb_get_file_image_type_ex(path_va, 0u64, 0u64, image_type_out)
+}
+
+pub fn sdb_get_file_image_type_ex_inner(
+    win_path: str,
+    image_base: u64,
+    image_size: u64,
+) -> Option<u16> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if win_path.is_empty() { return .None }
+    let clean = strip_nt_prefix_any(win_path)
+    let .Ok(resolved) = resolve_guest_file_path(clean, true) else { return .None }
+    if !resolved.is_file { return .None }
+    let .Ok(probe) = ApphelpExtHost.read_guest_file_prefix(resolved.abs_win, 0u64, false) else { return .None }
+    if probe.total_size == 0u64 { return .None }
+    if image_base == 0u64 {
+        read_pe_machine_from_file(resolved.abs_win, probe.total_size)
+    } else {
+        read_pe_machine_from_view(image_base, image_size, probe.total_size)
+    }
+}
+
+pub fn sdb_get_file_image_type_ex(
+    path_va: u64,
+    image_base: u64,
+    image_size: u64,
+    image_type_out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if !guest_ok(image_type_out, 2u64, true) {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let _ = guest_wr_u16(image_type_out, 0u16)
+    let .Ok(win_path) = guest_rd_terminated_text(path_va, true, MAX_PATH_WCHARS) else { return 0u32 }
+    let .Some(machine) = sdb_get_file_image_type_ex_inner(win_path, image_base, image_size) else {
+        return 0u32
+    }
+    let _ = guest_wr_u16(image_type_out, machine)
+    1u32
+}
+
+// ---------------------------------------------------------------------------
+// String Helpers (5 exports)
+// ---------------------------------------------------------------------------
+
+pub fn sdb_string_duplicate(
+    mut st: ApphelpExtState,
+    src_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let .Ok(units) = guest_rd_wstr_units(src_va, MAX_DUP_WCHARS) else { return 0u64 }
+    alloc_proc_wide_units_z(mut st, units.view_of())
+}
+
+priv fn units_slice_eq(a: [u16], off: u64, b: [u16]) -> bool {
+    for i in 0u64..b.len() {
+        if a[off + i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn sdb_string_replace(
+    mut st: ApphelpExtState,
+    src_va: u64,
+    find_va: u64,
+    replace_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let .Ok(src_units) = guest_rd_wstr_units(src_va, MAX_REPLACE_WCHARS) else { return 0u64 }
+    let .Ok(find_units) = guest_rd_wstr_units(find_va, MAX_REPLACE_WCHARS) else {
+        return alloc_proc_wide_units_z(mut st, src_units.view_of())
+    }
+    let .Ok(rep_units) = guest_rd_wstr_units(replace_va, MAX_REPLACE_WCHARS) else {
+        return alloc_proc_wide_units_z(mut st, src_units.view_of())
+    }
+    if find_units.is_empty() || rep_units.is_empty() || find_units.len() > src_units.len() {
+        return alloc_proc_wide_units_z(mut st, src_units.view_of())
+    }
+    let out: Vec<u16> = []
+    let i = 0u64
+    let flen = find_units.len()
+    while i < src_units.len() {
+        if i + flen <= src_units.len() && units_slice_eq(src_units.view_of(), i, find_units.view_of()) {
+            if sat_add_u64(out.len(), rep_units.len()) > MAX_REPLACE_OUTPUT_WCHARS { return 0u64 }
+            for j in 0u64..rep_units.len() { out.push(rep_units[j]) }
+            i += flen
+        } else {
+            if out.len() >= MAX_REPLACE_OUTPUT_WCHARS { return 0u64 }
+            out.push(src_units[i])
+            i += 1u64
+        }
+    }
+    alloc_proc_wide_units_z(mut st, out.view_of())
+}
+
+pub fn sdb_string_replace_array(
+    mut st: ApphelpExtState,
+    src_va: u64,
+    find_arr: u64,
+    replace_arr: u64,
+    count: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if src_va == 0u64 { return 0u64 }
+    if find_arr == 0u64 || replace_arr == 0u64 || count == 0u64 {
+        return sdb_string_duplicate(mut st, src_va)
+    }
+    if count > MAX_REPLACE_ITEMS { return 0u64 }
+    let .Some(arr_bytes) = checked_mul_u64(count, 8u64) else { return 0u64 }
+    if !guest_ok(find_arr, arr_bytes, false) || !guest_ok(replace_arr, arr_bytes, false) {
+        return 0u64
+    }
+    let cur = src_va
+    let owned = 0u64
+    for i in 0u64..count {
+        let f = guest_rd_u64(find_arr + i * 8u64) ?? 0u64
+        let r = guest_rd_u64(replace_arr + i * 8u64) ?? 0u64
+        let next = sdb_string_replace(mut st, cur, f, r)
+        if owned != 0u64 { let _ = proc_heap_free(mut st, owned) }
+        if next == 0u64 { return 0u64 }
+        owned = next
+        cur = next
+    }
+    owned
+}
+
+priv fn url_unit_is_escaped(ch: u16) -> bool {
+    let idx = (ch >> 3u16).to_u64()
+    let bit = 1u8 << (ch & 7u16).to_u8()
+    (URL_ESCAPE_BITS[idx] & bit) != 0u8
+}
+
+pub fn escape_apphelp_url_units(units: [u16]) -> Option<EscapedUrlResult> {
+    let reported_len = 0u32
+    for i in 0u64..units.len() {
+        let ch = units[i]
+        let add = if (ch & 0xFF00u16) != 0u16 {
+            6u32
+        } else if url_unit_is_escaped(ch) {
+            3u32
+        } else {
+            1u32
+        }
+        reported_len = checked_add_u32(reported_len, add)?
+    }
+    let _ = checked_add_u32(reported_len, 1u32)?
+    let escaped: Vec<u16> = Vec.with_capacity(reported_len.to_u64() + 1u64)
+    for i in 0u64..units.len() {
+        let ch = units[i]
+        if ch == 0x0020u16 {
+            escaped.push(0x002Bu16)
+        } else if (ch & 0xFF00u16) != 0u16 {
+            escaped.push(0x0025u16)
+            escaped.push(0x0075u16)
+            escaped.push(UPPER_HEX_U16[((ch >> 12u16) & 0xFu16).to_u64()])
+            escaped.push(UPPER_HEX_U16[((ch >> 8u16) & 0xFu16).to_u64()])
+            escaped.push(UPPER_HEX_U16[((ch >> 4u16) & 0xFu16).to_u64()])
+            escaped.push(UPPER_HEX_U16[(ch & 0xFu16).to_u64()])
+        } else if url_unit_is_escaped(ch) {
+            escaped.push(0x0025u16)
+            escaped.push(UPPER_HEX_U16[((ch >> 4u16) & 0xFu16).to_u64()])
+            escaped.push(UPPER_HEX_U16[(ch & 0xFu16).to_u64()])
+        } else {
+            escaped.push(ch)
+        }
+    }
+    .Some(EscapedUrlResult { reported_len, units: move escaped })
+}
+
+pub fn sdb_escape_apphelp_url(
+    out_va: u64,
+    cch_out_va: u64,
+    input_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if !guest_ok(cch_out_va, 4u64, true) { return 0u32 }
+    let .Ok(units) = guest_rd_wstr_units(input_va, MAX_DUP_WCHARS) else { return 0u32 }
+    let .Some(res) = escape_apphelp_url_units(units.view_of()) else { return 0u32 }
+    let needed_with_nul = res.reported_len + 1u32
+    let cap = guest_rd_u32(cch_out_va) ?? 0u32
+    if cap < needed_with_nul {
+        let _ = guest_wr_u32(cch_out_va, needed_with_nul)
+        return 0u32
+    }
+    if out_va == 0u64 {
+        if !units.is_empty() { return 0u32 }
+    } else if !guest_wr_units_z(out_va, res.units.view_of()) {
+        return 0u32
+    }
+    let _ = guest_wr_u32(cch_out_va, res.reported_len)
+    1u32
+}
+
+priv fn find_rt_string_entry(
+    hmodule: u64,
+    id: u32,
+) -> Option<ResStringHit> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let block_id = (((id & 0xFFFFu32).to_u16()) >> 4u16) + 1u16
+    let span = ApphelpExtHost.find_rt_string_block(hmodule, block_id)?
+    if span.va == 0u64 || span.size < 2u64 || !guest_ok(span.va, span.size, false) { return .None }
+    let data = guest_rd_bytes(span.va, span.size)?
+    let slot = (id & 0xFu32).to_u64()
+    let off = 0u64
+    for step in 0u64..(slot + 1u64) {
+        if off + 2u64 > span.size { return .None }
+        let count = (le_u16(data.view_of(), off)?).to_u64()
+        let text_off = off + 2u64
+        let byte_len = checked_mul_u64(count, 2u64)?
+        let next_off = checked_add_u64(text_off, byte_len)?
+        if next_off > span.size { return .None }
+        if step == slot {
+            return .Some(ResStringHit { text_va: span.va + text_off, len: count })
+        }
+        off = next_off
+    }
+    .None
+}
+
+pub fn load_rt_string_text(
+    hmodule: u64,
+    rc_id: u32,
+    max_chars: u64,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if hmodule == 0u64 || rc_id == 0u32 { return .None }
+    let hit = find_rt_string_entry(hmodule, rc_id)?
+    if hit.len == 0u64 { return .None }
+    let count = min_u64(hit.len, max_chars)
+    let byte_len = checked_mul_u64(count, 2u64)?
+    if !guest_ok(hit.text_va, byte_len, false) { return .None }
+    let raw = guest_rd_bytes(hit.text_va, byte_len)?
+    let units: Vec<u16> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        units.push(le_u16(raw.view_of(), i * 2u64) ?? 0u16)
+    }
+    .Some(utf16_to_str_lossy(units.view_of()))
+}
+
+pub fn sdb_load_string(
+    hmodule: u64,
+    id: u32,
+    buf_va: u64,
+    cch_max: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if buf_va == 0u64 { return 0i32 }
+    let .Some(hit) = find_rt_string_entry(hmodule, id) else {
+        if cch_max != 0u32 && guest_ok(buf_va, 2u64, true) {
+            let _ = guest_wr_u16(buf_va, 0u16)
+        }
+        return 0i32
+    }
+    if cch_max == 0u32 {
+        if !guest_ok(buf_va, 8u64, true) { return 0i32 }
+        let _ = guest_wr_u64(buf_va, hit.text_va)
+        return hit.len.to_i32()
+    }
+    let copy_chars = min_u64(hit.len, (cch_max - 1u32).to_u64())
+    let .Some(write_bytes) = checked_mul_u64(copy_chars + 1u64, 2u64) else { return 0i32 }
+    if !guest_ok(buf_va, write_bytes, true) { return 0i32 }
+    if copy_chars > 0u64 {
+        let .Some(raw) = guest_rd_bytes(hit.text_va, copy_chars * 2u64) else { return 0i32 }
+        if !guest_wr_bytes(buf_va, raw.view_of()) { return 0i32 }
+    }
+    let _ = guest_wr_u16(buf_va + copy_chars * 2u64, 0u16)
+    copy_chars.to_i32()
+}
+
+// ---------------------------------------------------------------------------
+// SDB Metadata, Patch Bits, Entry Flags, AppHelp Data, Flag Info (10 exports)
+// ---------------------------------------------------------------------------
+
+pub fn sdb_open_apphelp_details_database_sp(
+    mut st: ApphelpExtState,
+) -> u64 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    sdb_open_apphelp_details_database(mut st, 0u64)
+}
+
+pub fn sdb_get_layer_name(
+    mut st: ApphelpExtState,
+    hsdb: u64,
+    tr_layer: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(res) = resolve_tagref_any(st, hsdb, tr_layer) else { return 0u64 }
+    let ti_name = sdb_find_first_tag(st, res.pdb_key, res.tagid, TAG_NAME)
+    if ti_name == TAGID_NULL { return 0u64 }
+    pdb_get_string_ptr(mut st, res.pdb_key, ti_name)
+}
+
+pub fn sdb_get_item_from_item_ref(
+    st: ApphelpExtState,
+    hsdb: u64,
+    tr_item_ref: u32,
+    t_name: u16,
+    t_tagid: u16,
+    t_item: u16,
+) -> u32 {
+    let .Some(res) = resolve_tagref_any(st, hsdb, tr_item_ref) else { return TAGID_NULL }
+    let .Some(db) = st.pdbs.get_view(res.pdb_key) else { return TAGID_NULL }
+    let bytes = db.bytes.view_of()
+    let ti_item = TAGID_NULL
+    if pdb_find_child(bytes, res.tagid, t_tagid) is .Some(t) {
+        let id = pdb_read_dword(bytes, t, TAGID_NULL)
+        if id != TAGID_NULL && pdb_contains_record(bytes, id) {
+            ti_item = id
+        }
+    }
+    if ti_item == TAGID_NULL {
+        let .Some(tn) = pdb_find_child(bytes, res.tagid, t_name) else { return TAGID_NULL }
+        let .Some(name) = pdb_read_string(bytes, db.stringtable_id, tn) else { return TAGID_NULL }
+        let .Some(root) = pdb_find_child(bytes, TAGID_ROOT, TAG_DATABASE) else { return TAGID_NULL }
+        let .Some(lib) = pdb_find_child(bytes, root, TAG_LIBRARY) else { return TAGID_NULL }
+        ti_item = pdb_named_tag(bytes, db.stringtable_id, lib, t_item, t_name, name)
+    }
+    if ti_item == TAGID_NULL { return TAGID_NULL }
+    sdb_tag_id_to_tag_ref_inner(st, hsdb, res.pdb_key, ti_item) ?? TAGID_NULL
+}
+
+pub fn sdb_read_patch_bits(
+    mut st: ApphelpExtState,
+    hsdb: u64,
+    tr_patch_ref: u32,
+    buf_va: u64,
+    buf_size_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if !guest_ok(buf_size_va, 4u64, true) { return 0u32 }
+    let .Some(res) = resolve_tagref_any(st, hsdb, tr_patch_ref) else { return 0u32 }
+    let ti_name = sdb_find_first_tag(st, res.pdb_key, res.tagid, TAG_NAME)
+    if ti_name == TAGID_NULL || pdb_get_string_ptr(mut st, res.pdb_key, ti_name) == 0u64 {
+        return 0u32
+    }
+    let tr_patch = sdb_get_item_from_item_ref(st, hsdb, tr_patch_ref, TAG_NAME, TAG_PATCH_TAGID, TAG_PATCH)
+    if tr_patch == TAGID_NULL { return 0u32 }
+    let tr_bits = sdb_find_first_tag_ref(st, hsdb, tr_patch, TAG_PATCH_BITS)
+    if tr_bits == TAGID_NULL { return 0u32 }
+    let .Some(bres) = resolve_tagref_any(st, hsdb, tr_bits) else { return 0u32 }
+    let .Some(db) = st.pdbs.get_view(bres.pdb_key) else { return 0u32 }
+    let bytes = db.bytes.view_of()
+    if (pdb_tag_at(bytes, bres.tagid) & TAG_TYPE_MASK) != TAG_TYPE_BINARY { return 0u32 }
+    let .Some(b) = pdb_record_bounds(bytes, bres.tagid) else { return 0u32 }
+    if b.payload_size == 0u64 || b.payload_size > std.u32.MAX.to_u64() { return 0u32 }
+    let needed = b.payload_size.to_u32()
+    let cap = guest_rd_u32(buf_size_va) ?? 0u32
+    let _ = guest_wr_u32(buf_size_va, needed)
+    if needed > cap || buf_va == 0u64 || !guest_ok(buf_va, b.payload_size, true) { return 0u32 }
+    let end = b.payload_off + b.payload_size
+    bool_to_u32(guest_wr_bytes(buf_va, bytes[b.payload_off..end]))
+}
+
+pub fn get_entry_flags_guid(g: port_bytes.Guid) -> u32 needs { ApphelpExtHost } {
+    let val_name = format_guid_braced(g, false)
+    let flags = reg_query_dword(HKEY_LOCAL_MACHINE, APPCOMPAT_FLAGS_KEY, val_name) ?? 0u32
+    if reg_query_dword(HKEY_CURRENT_USER, APPCOMPAT_FLAGS_KEY, val_name) is .Some(uf) {
+        flags |= uf
+    }
+    flags & ENTRY_FLAGS_MASK
+}
+
+pub fn sdb_get_entry_flags(
+    guid_va: u64,
+    flags_out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let .Some(g) = guest_rd_guid(guid_va) else { return 0u32 }
+    if !guest_ok(flags_out, 4u64, true) { return 0u32 }
+    let _ = guest_wr_u32(flags_out, get_entry_flags_guid(g))
+    1u32
+}
+
+pub fn sdb_set_entry_flags(
+    guid_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let .Some(g) = guest_rd_guid(guid_va) else { return 0u32 }
+    let val_name = format_guid_braced(g, false)
+    if ApphelpExtHost.reg_create_key(HKEY_CURRENT_USER, APPCOMPAT_FLAGS_KEY) != ERR_SUCCESS {
+        return 0u32
+    }
+    let data: [u8; 4] = [
+        (flags & 0xFFu32).to_u8(),
+        ((flags >> 8u32) & 0xFFu32).to_u8(),
+        ((flags >> 16u32) & 0xFFu32).to_u8(),
+        ((flags >> 24u32) & 0xFFu32).to_u8(),
+    ]
+    bool_to_u32(ApphelpExtHost.reg_set_value(HKEY_CURRENT_USER, APPCOMPAT_FLAGS_KEY, val_name, REG_DWORD, data) == ERR_SUCCESS)
+}
+
+pub fn sdb_read_entry_information(
+    st: ApphelpExtState,
+    hsdb: u64,
+    tr_exe: u32,
+    entry_info_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let .Some(res) = resolve_tagref_any(st, hsdb, tr_exe) else { return 0u32 }
+    let .Some(db) = st.pdbs.get_view(res.pdb_key) else { return 0u32 }
+    let bytes = db.bytes.view_of()
+    let .Some(ti_id) = pdb_find_child(bytes, res.tagid, TAG_EXE_ID) else { return 0u32 }
+    let .Some(guid_id) = pdb_read_guid_tag(bytes, ti_id) else { return 0u32 }
+    let .Some(guid_db) = pdb_db_guid(bytes) else { return 0u32 }
+    let dw_flags = get_entry_flags_guid(guid_id)
+    let ti_data = pdb_find_child(bytes, res.tagid, TAG_DATA) ?? TAGID_NULL
+    let raw: [u8; 40] = [0u8; 40]
+    write_guid_into(mut raw, 0u64, guid_id)
+    put_u32_le(mut raw, 16u64, dw_flags)
+    put_u32_le(mut raw, 20u64, ti_data)
+    write_guid_into(mut raw, 24u64, guid_db)
+    if entry_info_va != 0u64 {
+        if !guest_ok(entry_info_va, DBENTRYINFO_SIZE, true) { return 0u32 }
+        let _ = guest_wr_bytes(entry_info_va, raw)
+    }
+    1u32
+}
+
+pub fn read_apphelp_data_bytes(
+    mut st: ApphelpExtState,
+    hsdb: u64,
+    tr_exe: u32,
+) -> Option<[u8; 80]> needs { port_guest_mem.GuestMemSys } {
+    let .Some(res) = resolve_tagref_any(st, hsdb, tr_exe) else { return .None }
+    let ti_apphelp = sdb_find_first_tag(st, res.pdb_key, res.tagid, TAG_APPHELP)
+    if ti_apphelp == TAGID_NULL { return .None }
+    let raw: [u8; 80] = [0u8; 80]
+    put_u32_le(mut raw, 0x18u64, tr_exe)
+    let ti_flags = sdb_find_first_tag(st, res.pdb_key, ti_apphelp, TAG_FLAGS)
+    if ti_flags != TAGID_NULL {
+        put_u32_le(mut raw, 0x00u64, sdb_read_dword_tag(st, res.pdb_key, ti_flags, 0u32))
+    }
+    let ti_sev = sdb_find_first_tag(st, res.pdb_key, ti_apphelp, TAG_PROBLEMSEVERITY)
+    let severity = if ti_sev != TAGID_NULL { sdb_read_dword_tag(st, res.pdb_key, ti_sev, 0u32) } else { 0u32 }
+    if severity == 0u32 { return .None }
+    put_u32_le(mut raw, 0x04u64, severity)
+    let ti_help = sdb_find_first_tag(st, res.pdb_key, ti_apphelp, TAG_HTMLHELPID)
+    if ti_help != TAGID_NULL {
+        put_u32_le(mut raw, 0x08u64, sdb_read_dword_tag(st, res.pdb_key, ti_help, 0u32))
+    }
+    let ti_app = sdb_find_first_tag(st, res.pdb_key, res.tagid, TAG_APP_NAME)
+    if ti_app != TAGID_NULL {
+        let ptr = pdb_get_string_ptr(mut st, res.pdb_key, ti_app)
+        put_u64_le(mut raw, 0x10u64, ptr)
+    }
+    .Some(raw)
+}
+
+pub fn sdb_read_apphelp_data(
+    mut st: ApphelpExtState,
+    hsdb: u64,
+    tr_exe: u32,
+    data_out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if data_out != 0u64 {
+        if !guest_ok(data_out, APPHELP_DATA_SIZE, true) { return 0u32 }
+        let _ = guest_zero_bytes(data_out, APPHELP_DATA_SIZE)
+    }
+    let .Some(res) = resolve_tagref_any(st, hsdb, tr_exe) else { return 0u32 }
+    let ti_apphelp = sdb_find_first_tag(st, res.pdb_key, res.tagid, TAG_APPHELP)
+    if ti_apphelp == TAGID_NULL { return 0u32 }
+    if data_out == 0u64 { return 1u32 }
+    let .Some(raw) = read_apphelp_data_bytes(mut st, hsdb, tr_exe) else { return 0u32 }
+    let _ = guest_wr_bytes(data_out, raw)
+    1u32
+}
+
+pub fn sdb_query_flag_info(
+    flag_info_va: u64,
+    tag: u16,
+    flag_mask: u64,
+    cmd_line_out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if !guest_ok(flag_info_va, FLAGINFO_HEADER_SIZE, false) { return 0u32 }
+    if cmd_line_out != 0u64 && !guest_ok(cmd_line_out, 8u64, true) { return 0u32 }
+    let .Some(hdr) = guest_rd_bytes(flag_info_va, FLAGINFO_HEADER_SIZE) else { return 0u32 }
+    let size = (le_u32(hdr.view_of(), 0u64) ?? 0u32).to_u64()
+    let count = le_i32(hdr.view_of(), 4u64) ?? 0i32
+    if count < 1i32 || count > 65536i32 { return 0u32 }
+    let count_u = count.cast_unsigned().to_u64()
+    if size < FLAGINFO_HEADER_SIZE + count_u * FLAGINFO_ENTRY_HEADER_SIZE || size > 16u64 * 1024u64 * 1024u64 {
+        return 0u32
+    }
+    let remaining = size - FLAGINFO_HEADER_SIZE
+    let .Some(cur) = checked_add_u64(flag_info_va, FLAGINFO_HEADER_SIZE) else { return 0u32 }
+    for _ in 0u64..count_u {
+        if remaining < FLAGINFO_ENTRY_HEADER_SIZE || !guest_ok(cur, FLAGINFO_ENTRY_HEADER_SIZE, false) {
+            return 0u32
+        }
+        let .Some(eh) = guest_rd_bytes(cur, FLAGINFO_ENTRY_HEADER_SIZE) else { return 0u32 }
+        let entry_mask = le_u64(eh.view_of(), 0u64) ?? 0u64
+        let entry_size = (le_u32(eh.view_of(), 8u64) ?? 0u32).to_u64()
+        let entry_tag = le_u16(eh.view_of(), 12u64) ?? 0u16
+        if entry_size < FLAGINFO_ENTRY_HEADER_SIZE || entry_size > remaining { return 0u32 }
+        remaining -= entry_size
+        if entry_tag == tag && entry_mask == flag_mask {
+            if cmd_line_out != 0u64 {
+                let cap = (entry_size - FLAGINFO_ENTRY_HEADER_SIZE) / 2u64
+                if guest_rd_wstr_units(cur + FLAGINFO_ENTRY_HEADER_SIZE, cap) is .Err(_) {
+                    return 0u32
+                }
+                let _ = guest_wr_u64(cmd_line_out, cur + FLAGINFO_ENTRY_HEADER_SIZE)
+            }
+            return 1u32
+        }
+        let .Some(next) = checked_add_u64(cur, entry_size) else { return 0u32 }
+        cur = next
+    }
+    0u32
+}
+
+pub fn sdb_free_flag_info(
+    mut st: ApphelpExtState,
+    flag_info_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if flag_info_va == 0u64 { return 1u32 }
+    bool_to_u32(proc_heap_free(mut st, flag_info_va))
+}

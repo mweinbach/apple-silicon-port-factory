@@ -1,0 +1,572 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/apphelp.rs and submodules
+// (ported from Wine 11.23 dlls/apphelp/, cross-checked against Wine 12.0-rc2
+// dlls/apphelp/{apphelp.spec,apphelp.c} and ReactOS dll/appcompat/apphelp/).
+// Copyright 2011 André Hentschel
+// Copyright 2012 Detlef Riekenberg
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// MSI package execution, MSI properties, NTVDM compatibility info, AppCompat
+/// data creation, and module data query exports (7 exports) ported from
+/// `crates/win32-rt/src/misc/apphelp/mp110.rs`.
+namespace win32_apphelp_ext
+
+priv const MSI_PROPS_SIZE: u64 = 0x38u64
+priv const NTVDM_FLAGS_SIZE: u64 = 0x20u64
+priv const MAX_COMPAT_LAYER_WCHARS: u64 = 0x100u64
+priv const PEB_SHIMDATA_OFFSET: u64 = 0x2D8u64
+
+pub fn apphelp_fix_msi_package_exe(
+    mut st: ApphelpExtState,
+    guid_db_va: u64,
+    guid_id_va: u64,
+    custom_action_va: u64,
+    env_out: u64,
+    cch_env_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if env_out != 0u64 {
+        if !guest_ok(env_out, 2u64, true) { return 0u32 }
+        let _ = guest_wr_u16(env_out, 0u16)
+    }
+    if cch_env_va != 0u64 && !guest_ok(cch_env_va, 4u64, true) { return 0u32 }
+    let .Some(g_db) = guest_rd_guid(guid_db_va) else { return 0u32 }
+    let .Some(g_id) = guest_rd_guid(guid_id_va) else { return 0u32 }
+    let .Ok(ca_name) = guest_rd_terminated_text(custom_action_va, true, MAX_PATH_WCHARS) else { return 0u32 }
+    if ca_name.is_empty() { return 0u32 }
+    let hsdb = open_main_hsdb(mut st, SDB_DATABASE_MAIN_MSI, IMAGE_TYPE_ANY)
+    if hsdb == 0u64 { return 0u32 }
+    let .Some(res) = sdb_resolve_database_inner(g_db, true) else {
+        sdb_release_database(mut st, hsdb)
+        return 0u32
+    }
+    let rlen = utf16_len(res.path)
+    if rlen == 0u64 || rlen >= 260u64 || sdb_open_local_database_str(mut st, hsdb, res.path) == 0u32 {
+        sdb_release_database(mut st, hsdb)
+        return 0u32
+    }
+    let tr_pkg = find_msi_package_by_id(st, hsdb, g_id)
+    if tr_pkg == TAGID_NULL || (get_entry_flags_guid(g_id) & 1u32) != 0u32 {
+        sdb_release_database(mut st, hsdb)
+        return 0u32
+    }
+    let tr_ca = find_custom_action_for_package(st, hsdb, tr_pkg, ca_name)
+    if tr_ca == TAGID_NULL {
+        sdb_release_database(mut st, hsdb)
+        return 0u32
+    }
+    let qr = Vec.zeroed_u8(SDBQUERYRESULT_SIZE)
+    write_guid_into(mut qr.view_of_mut(), 0xB0u64, g_id)
+    let tr_layer = sdb_find_first_tag_ref(st, hsdb, tr_ca, TAG_LAYER)
+    let count = 0u64
+    while tr_layer != TAGID_NULL && count < SDB_MAX_LAYERS {
+        put_u32_le(mut qr.view_of_mut(), 0x80u64 + count * 4u64, tr_layer)
+        count += 1u64
+        put_u32_le(mut qr.view_of_mut(), 0xACu64, count.to_u32())
+        tr_layer = sdb_find_next_tag_ref(st, hsdb, tr_ca, tr_layer)
+    }
+    let in_cch = if cch_env_va != 0u64 { guest_rd_u32(cch_env_va) ?? 0u32 } else { 0u32 }
+    if env_out != 0u64 && in_cch > 0u32 {
+        let req = build_compat_env_from_qr(mut st, hsdb, qr.view_of(), 0u32, 0u64, 0u32, 0u64)
+        if req > 0u32 && in_cch >= req {
+            if !guest_ok(env_out, sat_mul_u64(req.to_u64(), 2u64), true) {
+                sdb_release_database(mut st, hsdb)
+                return 0u32
+            }
+        }
+    }
+    let out_cch = build_compat_env_from_qr(mut st, hsdb, qr.view_of(), 0u32, env_out, in_cch, 0u64)
+    if cch_env_va != 0u64 { let _ = guest_wr_u32(cch_env_va, out_cch) }
+    sdb_release_database(mut st, hsdb)
+    1u32
+}
+
+pub fn apphelp_get_msi_properties(
+    mut st: ApphelpExtState,
+    props_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if props_va == 0u64 || !guest_ok(props_va, MSI_PROPS_SIZE, true) { return 0u32 }
+    let .Some(props) = guest_rd_bytes(props_va, MSI_PROPS_SIZE) else { return 0u32 }
+    let dw_version = le_u32(props.view_of(), 0x00u64) ?? 0u32
+    let dw_size = le_u32(props.view_of(), 0x04u64) ?? 0u32
+    let field_08 = le_u64(props.view_of(), 0x08u64) ?? 0u64
+    let field_10 = le_u64(props.view_of(), 0x10u64) ?? 0u64
+    if dw_version != 1u32 || dw_size != MSI_PROPS_SIZE.to_u32() || field_08 == 0u64 || field_10 == 0u64 {
+        return 0u32
+    }
+    let psz_msi_file = le_u64(props.view_of(), 0x18u64) ?? 0u64
+    let dw_pid = le_u32(props.view_of(), 0x20u64) ?? 0u32
+    if psz_msi_file != 0u64 {
+        let .Ok(msi_path) = guest_rd_terminated_text(psz_msi_file, true, MAX_PATH_WCHARS) else { return 0u32 }
+        if !msi_path.is_empty() {
+            if lookup_perm_layers_mp110(st, msi_path) is .Some(layers_str) {
+                let hsdb = open_main_hsdb(mut st, HID_DOS_PATHS, IMAGE_FILE_MACHINE_I386)
+                if hsdb != 0u64 {
+                    let qr = Vec.zeroed_u8(SDBQUERYRESULT_SIZE)
+                    if parse_layer_string_into_qr(st, hsdb, layers_str, mut qr.view_of_mut()) > 0u32 {
+                        apply_msi_properties_from_qr(st, hsdb, qr.view_of(), mut props.view_of_mut())
+                    }
+                    sdb_release_database(mut st, hsdb)
+                }
+            }
+        }
+    }
+    let cur_pid = ApphelpExtHost.current_pid()
+    if dw_pid != 0u32 && dw_pid == cur_pid {
+        let peb = current_peb_va()
+        if peb != 0u64 {
+            if checked_add_u64(peb, PEB_SHIMDATA_OFFSET) is .Some(slot) {
+                if guest_ok(slot, 8u64, false) {
+                    let shim_ptr = guest_rd_u64(slot) ?? 0u64
+                    if shim_ptr != 0u64 && guest_ok(shim_ptr, SHIMDATA_WIN7_SIZE, false) {
+                        if guest_rd_bytes(shim_ptr + 520u64, 8u64) is .Some(hdr) {
+                            let sd_size = (le_u32(hdr.view_of(), 0u64) ?? 0u32).to_u64()
+                            let sd_magic = le_u32(hdr.view_of(), 4u64) ?? 0u32
+                            if sd_magic == SHIMDATA_MAGIC && sd_size >= SHIMDATA_WIN7_SIZE {
+                                let is_w10 = sd_size >= 0xF44u64 && guest_ok(shim_ptr, 0xF44u64, false)
+                                let qr_off = if is_w10 { 0x218u64 } else { 528u64 }
+                                let layer_off = if is_w10 { 0xD44u64 } else { 984u64 }
+                                let img_type = if is_w10 {
+                                    let wt = guest_rd_u16(shim_ptr + 0x214u64) ?? 0u16
+                                    if wt != 0u16 { wt } else { IMAGE_FILE_MACHINE_I386 }
+                                } else {
+                                    IMAGE_FILE_MACHINE_I386
+                                }
+                                if guest_rd_bytes(shim_ptr + qr_off, SDBQUERYRESULT_SIZE) is .Some(qr) {
+                                    let hsdb = open_main_hsdb(mut st, HID_DOS_PATHS, img_type)
+                                    if hsdb != 0u64 {
+                                        apply_msi_properties_from_qr(st, hsdb, qr.view_of(), mut props.view_of_mut())
+                                        if guest_rd_terminated_text(shim_ptr + layer_off, true, 256u64) is .Ok(ls) {
+                                            if !ls.is_empty() {
+                                                let _ = parse_layer_string_into_qr(st, hsdb, ls, mut qr.view_of_mut())
+                                                apply_msi_properties_from_qr(st, hsdb, qr.view_of(), mut props.view_of_mut())
+                                            }
+                                        }
+                                        sdb_release_database(mut st, hsdb)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _ = guest_wr_bytes(props_va + 0x24u64, props.view_of()[0x24u64..0x34u64])
+    1u32
+}
+
+pub fn apphelp_get_ntvdm_info(
+    mut st: ApphelpExtState,
+    path_va: u64,
+    module_name_va: u64,
+    environment_va: u64,
+    compat_layer_out: u64,
+    ntvdm_flags_out: u64,
+    apphelp_data_out: u64,
+    hsdb_out: u64,
+    query_result_out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if compat_layer_out != 0u64 {
+        if !guest_ok(compat_layer_out, 2u64, true) { return 0u32 }
+        let _ = guest_wr_u16(compat_layer_out, 0u16)
+    }
+    if ntvdm_flags_out != 0u64 {
+        if !guest_ok(ntvdm_flags_out, NTVDM_FLAGS_SIZE, true) { return 0u32 }
+        let _ = guest_zero_bytes(ntvdm_flags_out, NTVDM_FLAGS_SIZE)
+    }
+    if apphelp_data_out != 0u64 {
+        if !guest_ok(apphelp_data_out, APPHELP_INFO_SIZE, true) { return 0u32 }
+        let _ = guest_zero_bytes(apphelp_data_out, APPHELP_INFO_SIZE)
+    }
+    if hsdb_out != 0u64 {
+        if !guest_ok(hsdb_out, 8u64, true) { return 0u32 }
+        let _ = guest_wr_u64(hsdb_out, 0u64)
+    }
+    if query_result_out != 0u64 {
+        if !guest_ok(query_result_out, SDBQUERYRESULT_SIZE, true) { return 0u32 }
+        let _ = guest_zero_bytes(query_result_out, SDBQUERYRESULT_SIZE)
+    }
+    if path_va == 0u64 { return 1u32 }
+    let .Ok(raw_path) = guest_rd_terminated_text(path_va, true, MAX_PATH_WCHARS) else { return 0u32 }
+    let mod16: Option<str> = if module_name_va == 0u64 {
+        .None
+    } else {
+        match guest_rd_terminated_text(module_name_va, true, MAX_PATH_WCHARS) {
+            .Ok(s) => .Some(move s)
+            .Err(_) => return 0u32
+        }
+    }
+    let .Ok(env_layers) = extract_compat_layer_from_env(environment_va) else { return 0u32 }
+    if raw_path.is_empty() { return 1u32 }
+    let dos_path = strip_nt_dos_prefix(raw_path)
+    let hsdb = open_main_hsdb(mut st, 0u32, IMAGE_FILE_MACHINE_I386)
+    if hsdb == 0u64 { return 1u32 }
+    if hsdb_out != 0u64 { let _ = guest_wr_u64(hsdb_out, hsdb) }
+    let file_exists = match resolve_guest_file_path(dos_path, true) {
+        .Ok(r) => r.is_file
+        .Err(_) => false
+    }
+    if !file_exists {
+        if hsdb_out == 0u64 { sdb_release_database(mut st, hsdb) }
+        return 1u32
+    }
+    let qr = Vec.zeroed_u8(SDBQUERYRESULT_SIZE)
+    match_exe_to_query(mut st, hsdb, dos_path, mod16, env_layers, 0u64, 0u64, mut qr.view_of_mut())
+    let tr_apphelp = TAGID_NULL
+    let ah_exe_flags = 0u32
+    let ah_severity = 0u32
+    let has_high_prio = false
+    let exe_count = min_u64((le_u32(qr.view_of(), 0xA8u64) ?? 0u32).to_u64(), SDB_MAX_EXES)
+    for i in 0u64..exe_count {
+        let tr_exe = le_u32(qr.view_of(), i * 4u64) ?? 0u32
+        if tr_exe == 0u32 { continue }
+        if resolve_tagref_any(st, hsdb, tr_exe) is .Some(rtr) {
+            if st.pdbs.get_view(rtr.pdb_key) is .Some(db) {
+                if pdb_find_child(db.bytes.view_of(), rtr.tagid, TAG_EXE_ID) is .Some(gt) {
+                    if pdb_read_guid_tag(db.bytes.view_of(), gt) is .Some(g) {
+                        write_guid_into(mut qr.view_of_mut(), 0xB0u64, g)
+                    }
+                }
+            }
+        }
+        let eflags = le_u32(qr.view_of(), 0x40u64 + i * 4u64) ?? 0u32
+        if !has_high_prio && (eflags & 0x2u32) == 0u32 && (tr_apphelp == TAGID_NULL || (eflags & 0x2000u32) != 0u32) {
+            if read_apphelp_data_bytes(mut st, hsdb, tr_exe) is .Some(ah) {
+                tr_apphelp = tr_exe
+                ah_exe_flags = eflags
+                ah_severity = le_u32(ah, 0x04u64) ?? 0u32
+                if (eflags & 0x2000u32) != 0u32 { has_high_prio = true }
+            }
+        }
+    }
+    let allow_run = 1u32
+    if tr_apphelp != TAGID_NULL {
+        put_u32_le(mut qr.view_of_mut(), 0xA4u64, tr_apphelp)
+        if ah_severity == 1u32 || ah_severity == 2u32 || ah_severity == 3u32 || ah_severity == 4u32 || ah_severity == 7u32 {
+            if apphelp_data_out != 0u64 {
+                let _ = guest_wr_u32(apphelp_data_out + 0x04u64, ah_severity)
+            }
+            if (ah_exe_flags & 0x4u32) != 0u32 {
+                if ah_severity == 2u32 { allow_run = 0u32 }
+            } else if apphelp_data_out != 0u64 {
+                if resolve_tagref_any(st, hsdb, tr_apphelp) is .Some(rtr) {
+                    if sdb_get_database_id_inner(st, rtr.pdb_key) is .Some(dg) {
+                        let _ = guest_wr_u32(apphelp_data_out + 0x20u64, rtr.tagid)
+                        let _ = guest_wr_guid(apphelp_data_out + 0x24u64, dg)
+                    }
+                }
+            }
+        }
+    }
+    if allow_run != 0u32 {
+        let flags_buf: [u8; 32] = [0u8; 32]
+        let layer_accum = std.bytes.Bytes.new()
+        let layer_overflow = false
+        for i in 0u64..SDB_MAX_LAYERS {
+            let tr_layer = le_u32(qr.view_of(), 0x80u64 + i * 4u64) ?? 0u32
+            if tr_layer == 0u32 { break }
+            let name_ptr = sdb_get_layer_name(mut st, hsdb, tr_layer)
+            if name_ptr == 0u64 { continue }
+            let .Ok(layer_name) = guest_rd_terminated_text(name_ptr, true, 260u64) else { continue }
+            if eq_ascii_ci(layer_name, "256COLOR") {
+                let prev4 = (le_u32(flags_buf, 0x04u64) ?? 0u32) | 0x2u32
+                put_u32_le(mut flags_buf, 0x04u64, prev4)
+            }
+            if compat_layer_out != 0u64 && !layer_overflow {
+                let cur_s = (try layer_accum.to_str()).ok() ?? ""
+                let next_len = utf16_len(cur_s) + utf16_len(layer_name) + 1u64
+                if next_len >= MAX_COMPAT_LAYER_WCHARS {
+                    layer_overflow = true
+                    layer_accum.clear()
+                } else {
+                    layer_accum.push_str(layer_name)
+                    layer_accum.push_byte(' ')
+                }
+            }
+        }
+        if compat_layer_out != 0u64 && !layer_accum.is_empty() {
+            let acc_s = (try layer_accum.to_str()).ok() ?? ""
+            let byte_len = (utf16_len(acc_s) + 1u64) * 2u64
+            if guest_ok(compat_layer_out, byte_len, true) {
+                let _ = guest_wr_wide_z(compat_layer_out, MAX_COMPAT_LAYER_WCHARS, acc_s)
+            }
+        }
+        if ntvdm_flags_out != 0u64 {
+            let cmdlines: Vec<FlagCmdEntry> = []
+            let m1 = query_flag_mask_with_cmdlines(st, hsdb, qr.view_of(), TAG_FLAGS_NTVDM1, mut cmdlines)
+            let m2 = query_flag_mask_with_cmdlines(st, hsdb, qr.view_of(), TAG_FLAGS_NTVDM2, mut cmdlines)
+            let m3 = query_flag_mask_with_cmdlines(st, hsdb, qr.view_of(), TAG_FLAGS_NTVDM3, mut cmdlines)
+            let f0 = (le_u32(flags_buf, 0x00u64) ?? 0u32) | low_u32(m1)
+            let f1 = (le_u32(flags_buf, 0x04u64) ?? 0u32) | low_u32(m1 >> 32u64)
+            let f2 = (le_u32(flags_buf, 0x08u64) ?? 0u32) | low_u32(m2)
+            let f3 = (le_u32(flags_buf, 0x0Cu64) ?? 0u32) | low_u32(m2 >> 32u64)
+            let f4 = (le_u32(flags_buf, 0x10u64) ?? 0u32) | low_u32(m3)
+            put_u32_le(mut flags_buf, 0x00u64, f0)
+            put_u32_le(mut flags_buf, 0x04u64, f1)
+            put_u32_le(mut flags_buf, 0x08u64, f2)
+            put_u32_le(mut flags_buf, 0x0Cu64, f3)
+            put_u32_le(mut flags_buf, 0x10u64, f4)
+            let packed_va = pack_cmd_line_info(mut st, cmdlines.view_of())
+            put_u64_le(mut flags_buf, 0x18u64, packed_va)
+            let _ = guest_wr_bytes(ntvdm_flags_out, flags_buf)
+        }
+    }
+    if query_result_out != 0u64 { let _ = guest_wr_bytes(query_result_out, qr.view_of()) }
+    if hsdb_out == 0u64 { sdb_release_database(mut st, hsdb) }
+    allow_run
+}
+
+pub fn apphelp_create_appcompat_data(
+    mut st: ApphelpExtState,
+    image_type: u16,
+    flags: u32,
+    qr_ptr_slot: u64,
+    qr_sz_slot: u64,
+    ac_ptr_slot: u64,
+    ac_sz_slot: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if qr_ptr_slot == 0u64
+        || qr_sz_slot == 0u64
+        || !guest_ok(qr_ptr_slot, 8u64, false)
+        || !guest_ok(qr_sz_slot, 4u64, false)
+        || ranges_overlap(qr_ptr_slot, 8u64, qr_sz_slot, 4u64)
+    {
+        return 1u32
+    }
+    let qr_sz = guest_rd_u32(qr_sz_slot) ?? 0u32
+    let qr_ptr = guest_rd_u64(qr_ptr_slot) ?? 0u64
+    if (qr_sz != 0u32 && qr_ptr == 0u64) || (flags != 0u32 && (flags & 0x0Fu32) == 0u32) {
+        return 1u32
+    }
+    let allocated_qr = false
+    if qr_ptr == 0u64 && qr_sz == 0u32 {
+        if !guest_ok(qr_ptr_slot, 8u64, true) || !guest_ok(qr_sz_slot, 4u64, true) { return 1u32 }
+        let alloc = proc_heap_alloc(mut st, SDBQUERYRESULT_SIZE, true)
+        if alloc == 0u64 { return 1u32 }
+        qr_sz = SDBQUERYRESULT_SIZE.to_u32()
+        qr_ptr = alloc
+        allocated_qr = true
+        let _ = guest_wr_u32(qr_sz_slot, qr_sz)
+        let _ = guest_wr_u64(qr_ptr_slot, qr_ptr)
+    }
+    if qr_sz.to_u64() != SDBQUERYRESULT_SIZE { return 1u32 }
+    let needs_qr_write = (flags & 0x0Fu32) != 0u32
+    if !guest_ok(qr_ptr, SDBQUERYRESULT_SIZE, needs_qr_write) { return 1u32 }
+    if !allocated_qr
+        && (ranges_overlap(qr_ptr, SDBQUERYRESULT_SIZE, qr_ptr_slot, 8u64)
+            || ranges_overlap(qr_ptr, SDBQUERYRESULT_SIZE, qr_sz_slot, 4u64))
+    {
+        return 1u32
+    }
+    let .Some(qr) = guest_rd_bytes(qr_ptr, SDBQUERYRESULT_SIZE) else { return 1u32 }
+    let dw_flags = le_u32(qr.view_of(), 0xC0u64) ?? 0u32
+    let init_flags = (dw_flags >> 10u32) & 0x8u32
+    if (dw_flags & 0x4000u32) != 0u32 { init_flags |= 0x10u32 }
+    let hsdb = 0u64
+    if needs_qr_write {
+        let bits: [u32; 4] = [0x1u32, 0x2u32, 0x4u32, 0x8u32]
+        let names: [str; 4] = [
+            "InstallerDetectionSetupLayer.exe",
+            "DXGUseWarpRenderingEntry.exe",
+            "Container32bitCompatModeEntry.exe",
+            "msedgewebview2.exe",
+        ]
+        for i in 0u64..4u64 {
+            if (flags & bits[i]) == 0u32 { continue }
+            if hsdb == 0u64 {
+                hsdb = open_main_hsdb(mut st, init_flags, image_type)
+                if hsdb == 0u64 { return 1u32 }
+            }
+            let _ = add_exe_tagref_to_query(st, hsdb, mut qr.view_of_mut(), names[i])
+        }
+        let _ = guest_wr_bytes(qr_ptr, qr.view_of())
+    }
+    let final_dw_flags = le_u32(qr.view_of(), 0xC0u64) ?? 0u32
+    let has_data = (le_u32(qr.view_of(), 0x00u64) ?? 0u32) != 0u32
+        || (le_u32(qr.view_of(), 0x80u64) ?? 0u32) != 0u32
+        || (le_u32(qr.view_of(), 0xA4u64) ?? 0u32) != 0u32
+        || (final_dw_flags & 0x40u32) != 0u32
+    if has_data {
+        if hsdb == 0u64 { hsdb = open_main_hsdb(mut st, init_flags, image_type) }
+        if hsdb != 0u64 && ac_ptr_slot != 0u64 && ac_sz_slot != 0u64 {
+            let slots_valid = guest_ok(ac_ptr_slot, 8u64, true)
+                && guest_ok(ac_sz_slot, 4u64, true)
+                && !ranges_overlap(ac_ptr_slot, 8u64, ac_sz_slot, 4u64)
+                && !ranges_overlap(ac_ptr_slot, 8u64, qr_ptr_slot, 8u64)
+                && !ranges_overlap(ac_ptr_slot, 8u64, qr_sz_slot, 4u64)
+                && !ranges_overlap(ac_ptr_slot, 8u64, qr_ptr, SDBQUERYRESULT_SIZE)
+                && !ranges_overlap(ac_sz_slot, 4u64, qr_ptr_slot, 8u64)
+                && !ranges_overlap(ac_sz_slot, 4u64, qr_sz_slot, 4u64)
+                && !ranges_overlap(ac_sz_slot, 4u64, qr_ptr, SDBQUERYRESULT_SIZE)
+            if slots_valid {
+                let existing_ac = guest_rd_u64(ac_ptr_slot) ?? 0u64
+                if existing_ac != 0u64 {
+                    let existing_sz = (guest_rd_u32(ac_sz_slot) ?? 0u32).to_u64()
+                    let existing_valid = existing_sz == SHIMDATA_WIN7_SIZE
+                        && guest_ok(existing_ac, SHIMDATA_WIN7_SIZE, true)
+                        && !ranges_overlap(existing_ac, SHIMDATA_WIN7_SIZE, qr_ptr_slot, 8u64)
+                        && !ranges_overlap(existing_ac, SHIMDATA_WIN7_SIZE, qr_sz_slot, 4u64)
+                        && !ranges_overlap(existing_ac, SHIMDATA_WIN7_SIZE, qr_ptr, SDBQUERYRESULT_SIZE)
+                        && !ranges_overlap(existing_ac, SHIMDATA_WIN7_SIZE, ac_ptr_slot, 8u64)
+                        && !ranges_overlap(existing_ac, SHIMDATA_WIN7_SIZE, ac_sz_slot, 4u64)
+                    if existing_valid {
+                        if guest_rd_bytes(existing_ac + 520u64, 8u64) is .Some(hdr) {
+                            let sd_size = (le_u32(hdr.view_of(), 0u64) ?? 0u32).to_u64()
+                            let sd_magic = le_u32(hdr.view_of(), 4u64) ?? 0u32
+                            if sd_size == SHIMDATA_WIN7_SIZE && sd_magic == SHIMDATA_MAGIC {
+                                let blob = pack_appcompat_data_bytes(st, hsdb, qr.view_of())
+                                let _ = guest_wr_bytes(existing_ac + 520u64, blob.view_of()[520u64..SHIMDATA_WIN7_SIZE])
+                                if (final_dw_flags & 0x2u32) != 0u32 {
+                                    let _ = guest_zero_bytes(existing_ac, 520u64)
+                                }
+                                let _ = guest_wr_u64(ac_ptr_slot, existing_ac)
+                                let _ = guest_wr_u32(ac_sz_slot, SHIMDATA_WIN7_SIZE.to_u32())
+                            }
+                        }
+                    }
+                } else {
+                    let blob = pack_appcompat_data_bytes(st, hsdb, qr.view_of())
+                    let new_va = proc_heap_alloc(mut st, SHIMDATA_WIN7_SIZE, true)
+                    if new_va != 0u64 {
+                        if guest_wr_bytes(new_va, blob.view_of()) {
+                            if (final_dw_flags & 0x2u32) != 0u32 {
+                                let _ = guest_zero_bytes(new_va, 520u64)
+                            }
+                            let _ = guest_wr_u64(ac_ptr_slot, new_va)
+                            let _ = guest_wr_u32(ac_sz_slot, SHIMDATA_WIN7_SIZE.to_u32())
+                        } else {
+                            let _ = proc_heap_free(mut st, new_va)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if hsdb != 0u64 { sdb_release_database(mut st, hsdb) }
+    1u32
+}
+
+pub fn apphelp_parse_module_data(
+    mut st: ApphelpExtState,
+    module_name_va: u64,
+    image_base: u64,
+    image_size: u64,
+    data_name_va: u64,
+    data_type_out: u64,
+    buffer_out: u64,
+    buffer_size_inout: u64,
+    query_result_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if query_result_va == 0u64 || !guest_ok(query_result_va, SDBQUERYRESULT_SIZE, false) {
+        return 0u32
+    }
+    let .Some(qr) = guest_rd_bytes(query_result_va, SDBQUERYRESULT_SIZE) else { return 0u32 }
+    let exe_count = (le_u32(qr.view_of(), 0xA8u64) ?? 0u32).to_u64()
+    if exe_count == 0u64 || exe_count > SDB_MAX_EXES { return 0u32 }
+    let tr_exe = le_u32(qr.view_of(), (exe_count - 1u64) * 4u64) ?? TAGID_NULL
+    if tr_exe == TAGID_NULL { return 0u32 }
+    let image_type = IMAGE_FILE_MACHINE_AMD64
+    if module_name_va != 0u64 {
+        let .Ok(mname) = guest_rd_terminated_text(module_name_va, true, MAX_PATH_WCHARS) else { return 0u32 }
+        if image_base != 0u64 && image_size > 0u64 {
+            if image_size > SDB_MAX_FILE_BYTES || !guest_ok(image_base, min_u64(image_size, 65536u64), false) {
+                return 0u32
+            }
+        }
+        if sdb_get_file_image_type_ex_inner(mname, image_base, image_size) is .Some(probed) {
+            if probed != 0u16 { image_type = probed }
+        }
+    }
+    let dw_flags = le_u32(qr.view_of(), 0xC0u64) ?? 0u32
+    let init_flags = (dw_flags >> 10u32) & 0x8u32
+    if (dw_flags & 0x4000u32) != 0u32 { init_flags |= 0x10u32 }
+    let hsdb = open_main_hsdb(mut st, init_flags, image_type)
+    if hsdb == 0u64 { return 0u32 }
+    let db_slot = ((tr_exe & TAGREF_INDEX_MASK) >> 28u32).to_u64()
+    if db_slot != 0u64 {
+        let slot_off = 0xC8u64 + db_slot * 16u64
+        let g_opt: Option<port_bytes.Guid> = match guid_from_slice_at(qr.view_of(), slot_off) {
+            .Some(g) => if !guid_is_zero(g) { .Some(g) } else { .None }
+            .None => .None
+        }
+        let custom_guid: Option<port_bytes.Guid> = match g_opt {
+            .Some(g) => .Some(g)
+            .None => match guid_from_slice_at(qr.view_of(), 0xC8u64) {
+                .Some(g) => if !guid_is_zero(g) { .Some(g) } else { .None }
+                .None => .None
+            }
+        }
+        if custom_guid is .Some(cg) {
+            if sdb_resolve_database_inner(cg, true) is .Some(res) {
+                let n = utf16_len(res.path)
+                if n > 0u64 && n < 260u64 {
+                    let _ = sdb_open_local_database_str(mut st, hsdb, res.path)
+                }
+            }
+        }
+    }
+    let eff_tr = if db_slot != 0u64 { LOCAL_TAGREF_MASK | (tr_exe & TAGREF_OFFSET_MASK) } else { tr_exe }
+    let rc = query_tagref_data_mp110(st, hsdb, eff_tr, data_name_va, data_type_out, buffer_out, buffer_size_inout)
+    sdb_release_database(mut st, hsdb)
+    bool_to_u32(rc == ERR_SUCCESS)
+}
+
+pub fn apphelp_query_module_data(
+    mut st: ApphelpExtState,
+    module_name_va: u64,
+    data_name_va: u64,
+    data_type_out: u64,
+    buffer_out: u64,
+    buffer_size_inout: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    apphelp_query_module_data_ex(
+        mut st, module_name_va, 0u64, 0u64, data_name_va, data_type_out, buffer_out, buffer_size_inout,
+    )
+}
+
+pub fn apphelp_query_module_data_ex(
+    mut st: ApphelpExtState,
+    module_name_va: u64,
+    image_base: u64,
+    image_size: u64,
+    data_name_va: u64,
+    data_type_out: u64,
+    buffer_out: u64,
+    buffer_size_inout: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let .Ok(raw_path) = guest_rd_terminated_text(module_name_va, true, MAX_PATH_WCHARS) else { return 0u32 }
+    if raw_path.is_empty() { return 0u32 }
+    if image_base != 0u64 && image_size > 0u64 {
+        if image_size > SDB_MAX_FILE_BYTES || !guest_ok(image_base, min_u64(image_size, 65536u64), false) {
+            return 0u32
+        }
+    }
+    if data_name_va != 0u64 {
+        if guest_rd_terminated_text(data_name_va, true, MAX_PATH_WCHARS) is .Err(_) { return 0u32 }
+    }
+    let dos_path = strip_nt_dos_prefix(raw_path)
+    let file_exists = match resolve_guest_file_path(dos_path, true) {
+        .Ok(r) => r.is_file
+        .Err(_) => false
+    }
+    if !file_exists { return 0u32 }
+    let image_type = IMAGE_FILE_MACHINE_AMD64
+    if sdb_get_file_image_type_ex_inner(raw_path, image_base, image_size) is .Some(probed) {
+        if probed != 0u16 { image_type = probed }
+    }
+    let hsdb = open_main_hsdb(mut st, 0u32, image_type)
+    if hsdb == 0u64 { return 0u32 }
+    let qr = Vec.zeroed_u8(SDBQUERYRESULT_SIZE)
+    match_exe_to_query(mut st, hsdb, dos_path, .None, .None, image_base, image_size, mut qr.view_of_mut())
+    let ok = 0u32
+    let exe_count = (le_u32(qr.view_of(), 0xA8u64) ?? 0u32).to_u64()
+    if exe_count > 0u64 && exe_count <= SDB_MAX_EXES {
+        let tr_exe = le_u32(qr.view_of(), (exe_count - 1u64) * 4u64) ?? TAGID_NULL
+        if tr_exe != TAGID_NULL {
+            let rc = query_tagref_data_mp110(st, hsdb, tr_exe, data_name_va, data_type_out, buffer_out, buffer_size_inout)
+            if rc == ERR_SUCCESS { ok = 1u32 }
+        }
+    }
+    sdb_release_database(mut st, hsdb)
+    ok
+}

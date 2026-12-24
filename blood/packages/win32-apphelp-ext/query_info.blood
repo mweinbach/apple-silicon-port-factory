@@ -1,0 +1,473 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/apphelp.rs and submodules
+// (ported from Wine 11.23 dlls/apphelp/, cross-checked against Wine 12.0-rc2
+// dlls/apphelp/{apphelp.spec,apphelp.c} and ReactOS dll/appcompat/apphelp/).
+// Copyright 2011 André Hentschel
+// Copyright 2012 Detlef Riekenberg
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Data-tag queries (`query.rs`, 4 exports) and database/AppHelp metadata
+/// (`information.rs`, 6 exports) for `win32_apphelp_ext`.
+namespace win32_apphelp_ext
+
+@derive(Copy)
+pub struct QueryDataEntry {
+    pub tag: u32
+    pub kind: u32
+    pub range: ByteRange
+}
+
+pub struct QueryDataResult {
+    pub tag: u32
+    pub kind: u32
+    pub bytes: Vec<u8>
+}
+
+pub struct DbMetadata {
+    pub prefix: [u8; 40]
+    pub desc_text: Option<str>
+}
+
+// ---------------------------------------------------------------------------
+// `TAG_DATA` reader (shared between `query.rs` and `mp110.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn pdb_read_data_entry(bytes: [u8], stringtable_id: u32, tag: u32) -> Result<QueryDataEntry, u32> {
+    let .Some(ty) = pdb_find_child(bytes, tag, TAG_VALUETYPE) else {
+        return .Err(ERR_INTERNAL_DB_CORRUPTION)
+    }
+    let kind = pdb_read_dword(bytes, ty, std.u32.MAX)
+    match kind {
+        0u32 | 3u32 | 4u32 | 7u32 | 11u32 => {
+            let key = if kind == 4u32 {
+                TAG_DATA_DWORD
+            } else if kind == 11u32 {
+                TAG_DATA_QWORD
+            } else {
+                TAG_DATA_BITS
+            }
+            let .Some(field) = pdb_find_child(bytes, tag, key) else {
+                return .Err(ERR_INTERNAL_DB_CORRUPTION)
+            }
+            let .Some(b) = pdb_record_bounds(bytes, field) else {
+                return .Err(ERR_INTERNAL_DB_CORRUPTION)
+            }
+            let end = b.payload_off + b.payload_size
+            if end > bytes.len() { return .Err(ERR_INTERNAL_DB_CORRUPTION) }
+            if kind == 7u32 {
+                if (b.payload_size % 2u64) != 0u64
+                    || b.payload_size < 4u64
+                    || bytes[end - 4u64] != 0u8
+                    || bytes[end - 3u64] != 0u8
+                    || bytes[end - 2u64] != 0u8
+                    || bytes[end - 1u64] != 0u8
+                {
+                    return .Err(ERR_INTERNAL_DB_CORRUPTION)
+                }
+            }
+            .Ok(QueryDataEntry { tag, kind, range: ByteRange { start: b.payload_off, end } })
+        }
+        1u32 => {
+            let .Some(field) = pdb_find_child(bytes, tag, TAG_DATA_STRING) else {
+                return .Err(ERR_INTERNAL_DB_CORRUPTION)
+            }
+            let .Some(r) = pdb_string_range(bytes, stringtable_id, field) else {
+                return .Err(ERR_INTERNAL_DB_CORRUPTION)
+            }
+            .Ok(QueryDataEntry { tag, kind, range: r })
+        }
+        _ => .Err(ERR_INTERNAL_DB_CORRUPTION)
+    }
+}
+
+pub fn pdb_read_node_data(
+    bytes: [u8],
+    stringtable_id: u32,
+    node: u32,
+    names: Option<str>,
+    allow_layer_and_ca: bool,
+    empty_err: u32,
+) -> Result<QueryDataResult, u32> {
+    let t = pdb_tag_at(bytes, node)
+    let ok_tag = t == TAG_EXE || (allow_layer_and_ca && (t == TAG_LAYER || t == TAG_MSI_CUSTOM_ACTION))
+    if !ok_tag || !pdb_contains_record(bytes, node) {
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    let tags: Vec<u32> = []
+    let lookup: Map<str, u32> = Map.new()
+    let total = 0u64
+    let item = pdb_first_child(bytes, node)
+    while item != TAGID_NULL {
+        if pdb_tag_at(bytes, item) == TAG_DATA {
+            let .Some(nid) = pdb_find_child(bytes, item, TAG_NAME) else {
+                return .Err(ERR_INTERNAL_DB_CORRUPTION)
+            }
+            let .Some(nstr) = pdb_read_string(bytes, stringtable_id, nid) else {
+                return .Err(ERR_INTERNAL_DB_CORRUPTION)
+            }
+            total = sat_add_u64(total, nstr.len() + 32u64)
+            if !allow_layer_and_ca && total > SDB_MAX_FILE_BYTES {
+                return .Err(ERR_NOT_ENOUGH_MEMORY)
+            }
+            tags.push(item)
+            let lo = unicode_lower(nstr)
+            if !lookup.contains(lo) {
+                let _ = lookup.insert(move lo, item)
+            }
+        }
+        item = pdb_next_child(bytes, node, item)
+    }
+    if tags.is_empty() { return .Err(empty_err) }
+    if names is .Some(spec) {
+        let sel: Vec<u32> = []
+        let parts = spec.split("\\")
+        for i in 0u64..parts.len() {
+            if parts[i].is_empty() { return .Err(ERR_INVALID_PARAMETER) }
+            let .Some(tid) = lookup.lookup(unicode_lower(parts[i])) else {
+                return .Err(ERR_NOT_FOUND)
+            }
+            sel.push(tid)
+        }
+        tags = move sel
+    }
+    let first = pdb_read_data_entry(bytes, stringtable_id, tags[0u64])?
+    let first_len = first.range.end - first.range.start
+    if tags.len() == 1u64 {
+        if first_len > SDB_MAX_FILE_BYTES { return .Err(ERR_NOT_ENOUGH_MEMORY) }
+        let out: Vec<u8> = []
+        push_vec_bytes(mut out, bytes[first.range.start..first.range.end])
+        return .Ok(QueryDataResult { tag: first.tag, kind: first.kind, bytes: move out })
+    }
+    let out: Vec<u8> = []
+    for i in 0u64..tags.len() {
+        let d = pdb_read_data_entry(bytes, stringtable_id, tags[i])?
+        let src_end = match d.kind {
+            1u32 => d.range.end
+            7u32 => d.range.end - 2u64
+            _ => return .Err(ERR_INVALID_PARAMETER)
+        }
+        let src_len = src_end - d.range.start
+        if src_len + out.len() + 2u64 > SDB_MAX_FILE_BYTES {
+            return .Err(ERR_NOT_ENOUGH_MEMORY)
+        }
+        push_vec_bytes(mut out, bytes[d.range.start..src_end])
+    }
+    out.push(0u8)
+    out.push(0u8)
+    .Ok(QueryDataResult { tag: first.tag, kind: 7u32, bytes: move out })
+}
+
+// ---------------------------------------------------------------------------
+// 4 `query.rs` exports
+// ---------------------------------------------------------------------------
+
+pub fn sdb_find_first_named_tag(
+    st: ApphelpExtState,
+    handle: u64,
+    parent: u32,
+    wanted: u32,
+    key: u32,
+    name_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if wanted > 0xFFFFu32 || key > 0xFFFFu32 { return TAGID_NULL }
+    let .Ok(name) = guest_rd_terminated_text(name_va, true, MAX_PATH_WCHARS) else { return TAGID_NULL }
+    let .Some(db) = st.pdbs.get_view(handle) else { return TAGID_NULL }
+    pdb_named_tag(db.bytes.view_of(), db.stringtable_id, parent, wanted.to_u16(), key.to_u16(), name)
+}
+
+priv fn query_data_inner(
+    st: ApphelpExtState,
+    handle: u64,
+    reference: bool,
+    exe: u32,
+    name_va: u64,
+    kind_va: u64,
+    out_va: u64,
+    size_va: u64,
+    tag_va: u64,
+) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if (kind_va != 0u64 && !guest_ok(kind_va, 4u64, true))
+        || (size_va != 0u64 && !guest_ok(size_va, 4u64, true))
+        || (tag_va != 0u64 && !guest_ok(tag_va, 4u64, true))
+        || (out_va == 0u64 && size_va == 0u64)
+    {
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    let name: Option<str> = if name_va == 0u64 {
+        .None
+    } else {
+        let .Ok(s) = guest_rd_terminated_text(name_va, true, MAX_PATH_WCHARS) else {
+            return .Err(ERR_INVALID_PARAMETER)
+        }
+        .Some(move s)
+    }
+    let key = if reference {
+        if (exe & TAGREF_INDEX_MASK) != 0u32 { return .Err(ERR_NOT_FOUND) }
+        let .Some(ctx) = st.hsdbs.get_view(handle) else { return .Err(ERR_INVALID_PARAMETER) }
+        ctx.main_pdb
+    } else {
+        handle
+    }
+    let .Some(db) = st.pdbs.get_view(key) else { return .Err(ERR_INVALID_PARAMETER) }
+    let res = pdb_read_node_data(
+        db.bytes.view_of(),
+        db.stringtable_id,
+        exe,
+        name,
+        false,
+        ERR_INTERNAL_DB_CORRUPTION,
+    )?
+    let n = res.bytes.len()
+    if size_va == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
+    let available = (guest_rd_u32(size_va) ?? 0u32).to_u64()
+    if out_va == 0u64 || available < n {
+        let _ = guest_wr_u32(size_va, n.to_u32())
+        return .Err(ERR_INSUFFICIENT_BUFFER)
+    }
+    if !guest_ok(out_va, n, true) { return .Err(ERR_INVALID_PARAMETER) }
+    let _ = guest_wr_bytes(out_va, res.bytes.view_of())
+    let _ = guest_wr_u32(size_va, n.to_u32())
+    if kind_va != 0u64 { let _ = guest_wr_u32(kind_va, res.kind) }
+    if tag_va != 0u64 { let _ = guest_wr_u32(tag_va, res.tag) }
+    .Ok(true)
+}
+
+pub fn sdb_query_data_ex_tag_id(
+    st: ApphelpExtState,
+    handle: u64,
+    exe: u32,
+    name_va: u64,
+    kind_va: u64,
+    out_va: u64,
+    size_va: u64,
+    tag_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if tag_va == 0u64 { return ERR_INVALID_PARAMETER }
+    match query_data_inner(st, handle, false, exe, name_va, kind_va, out_va, size_va, tag_va) {
+        .Ok(_) => 0u32
+        .Err(e) => e
+    }
+}
+
+pub fn sdb_query_data_ex(
+    st: ApphelpExtState,
+    handle: u64,
+    exe: u32,
+    name_va: u64,
+    kind_va: u64,
+    out_va: u64,
+    size_va: u64,
+    tag_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    match query_data_inner(st, handle, true, exe, name_va, kind_va, out_va, size_va, tag_va) {
+        .Ok(_) => 0u32
+        .Err(e) => e
+    }
+}
+
+pub fn sdb_query_data(
+    st: ApphelpExtState,
+    handle: u64,
+    exe: u32,
+    name_va: u64,
+    kind_va: u64,
+    out_va: u64,
+    size_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    match query_data_inner(st, handle, true, exe, name_va, kind_va, out_va, size_va, 0u64) {
+        .Ok(_) => 0u32
+        .Err(e) => e
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6 `information.rs` exports
+// ---------------------------------------------------------------------------
+
+pub fn sdb_is_standard_database(id_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let .Some(g) = guest_rd_guid(id_va) else { return 0u32 }
+    bool_to_u32(g == guid_sysmain() || g == guid_messages() || g == guid_msimain() || g == guid_drvmain())
+}
+
+pub fn sdb_get_standard_database_guid(
+    flags: u32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let id = match flags {
+        0x8003_0000u32 => guid_sysmain()
+        0x8002_0000u32 => guid_msimain()
+        0x8004_0000u32 => guid_drvmain()
+        _ => return 0u32
+    }
+    if out_va != 0u64 {
+        if !guest_wr_guid(out_va, id) { return 0u32 }
+    }
+    1u32
+}
+
+priv fn pdb_metadata(major: u32, minor: u32, bytes: [u8], stringtable_id: u32) -> Option<DbMetadata> {
+    let prefix: [u8; 40] = [0u8; 40]
+    put_u32_le(mut prefix, 4u64, major)
+    put_u32_le(mut prefix, 8u64, minor)
+    let .Some(root) = pdb_find_child(bytes, TAGID_ROOT, TAG_DATABASE) else {
+        return .Some(DbMetadata { prefix, desc_text: .None })
+    }
+    if pdb_find_child(bytes, root, TAG_DATABASE_ID) is .Some(id) {
+        let b = pdb_record_bounds(bytes, id)?
+        if b.payload_size != 16u64 { return .None }
+        copy_into_slice(mut prefix, 24u64, bytes, b.payload_off, 16u64)
+        prefix[0u64] = 1u8
+    }
+    let desc: Option<str> = if pdb_find_child(bytes, root, TAG_NAME) is .Some(name) {
+        let s = pdb_read_string(bytes, stringtable_id, name)?
+        .Some(move s)
+    } else {
+        .None
+    }
+    .Some(DbMetadata { prefix, desc_text: move desc })
+}
+
+priv fn write_db_metadata(
+    mut st: ApphelpExtState,
+    move meta: DbMetadata,
+    info_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if meta.desc_text is .Some(text) {
+        let va = alloc_local_wide_str_z(mut st, text)
+        if va == 0u64 { return 0u32 }
+        let _ = st.db_info_descs.insert(va)
+        put_u64_le(mut meta.prefix, 16u64, va)
+    }
+    let _ = guest_wr_bytes(info_va, meta.prefix)
+    1u32
+}
+
+pub fn sdb_get_database_information(
+    mut st: ApphelpExtState,
+    pdb: u64,
+    info_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if !guest_ok(info_va, 40u64, true) { return 0u32 }
+    let meta_opt: Option<DbMetadata> = match st.pdbs.get_view(pdb) {
+        .Some(db) => pdb_metadata(db.major_version, db.minor_version, db.bytes.view_of(), db.stringtable_id)
+        .None => .None
+    }
+    let .Some(meta) = meta_opt else { return 0u32 }
+    write_db_metadata(mut st, move meta, info_va)
+}
+
+pub fn sdb_get_database_information_by_name(
+    mut st: ApphelpExtState,
+    path_va: u64,
+    info_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if !guest_ok(info_va, 40u64, true) {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let .Ok(win_path) = guest_rd_terminated_text(path_va, true, MAX_PATH_WCHARS) else {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let pdb = match read_sdb(win_path, 0u32) {
+        .Ok(d) => move d
+        .Err(code) => { set_last_err(code); return 0u32 }
+    }
+    let .Some(meta) = pdb_metadata(pdb.major_version, pdb.minor_version, pdb.bytes.view_of(), pdb.stringtable_id) else {
+        set_last_err(ERR_INVALID_DATA)
+        return 0u32
+    }
+    write_db_metadata(mut st, move meta, info_va)
+}
+
+pub fn sdb_free_database_information(
+    mut st: ApphelpExtState,
+    info_va: u64,
+) needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if !guest_ok(info_va, 40u64, true) { return }
+    let slot = info_va + 16u64
+    let ptr = guest_rd_u64(slot) ?? 0u64
+    if ptr != 0u64 && st.db_info_descs.remove(ptr) {
+        let _ = local_heap_free(mut st, ptr)
+        let _ = guest_wr_u64(slot, 0u64)
+    }
+}
+
+priv fn scan_apphelp_entry_in(bytes: [u8], parent: u32, html_help_id: u32) -> Option<u32> {
+    let cur = pdb_first_child(bytes, parent)
+    while cur != TAGID_NULL {
+        if pdb_tag_at(bytes, cur) == TAG_APPHELP {
+            if pdb_find_child(bytes, cur, TAG_HTMLHELPID) is .Some(id) {
+                if pdb_read_dword(bytes, id, html_help_id ^ std.u32.MAX) == html_help_id {
+                    return .Some(cur)
+                }
+            }
+        }
+        cur = pdb_next_child(bytes, parent, cur)
+    }
+    .None
+}
+
+pub fn pdb_find_apphelp_entry(bytes: [u8], html_help_id: u32) -> Option<u32> {
+    let root = pdb_find_child(bytes, TAGID_ROOT, TAG_DATABASE)?
+    if scan_apphelp_entry_in(bytes, root, html_help_id) is .Some(found) {
+        return .Some(found)
+    }
+    let lib = pdb_find_child(bytes, root, TAG_LIBRARY)?
+    scan_apphelp_entry_in(bytes, lib, html_help_id)
+}
+
+pub fn sdb_read_apphelp_details_data(
+    mut st: ApphelpExtState,
+    pdb: u64,
+    data_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if pdb == 0u64 || !guest_ok(data_va, 80u64, false) || !guest_ok(data_va, 80u64, true) {
+        return 0u32
+    }
+    let .Some(raw) = guest_rd_bytes(data_va, 80u64) else { return 0u32 }
+    let html_help_id = le_u32(raw.view_of(), 8u64) ?? 0u32
+    if html_help_id == 0u32 { return 0u32 }
+    let entry_opt: Option<u32> = match st.pdbs.get_view(pdb) {
+        .Some(db) => pdb_find_apphelp_entry(db.bytes.view_of(), html_help_id)
+        .None => .None
+    }
+    let .Some(entry) = entry_opt else { return 0u32 }
+    let ti_flags = sdb_find_first_tag(st, pdb, entry, TAG_FLAGS)
+    if ti_flags != TAGID_NULL {
+        put_u32_le(mut raw.view_of_mut(), 0u64, sdb_read_dword_tag(st, pdb, ti_flags, 0u32))
+    }
+    let ti_sev = sdb_find_first_tag(st, pdb, entry, TAG_PROBLEMSEVERITY)
+    if ti_sev != TAGID_NULL {
+        put_u32_le(mut raw.view_of_mut(), 4u64, sdb_read_dword_tag(st, pdb, ti_sev, 0u32))
+    }
+    let ti_app = sdb_find_first_tag(st, pdb, entry, TAG_APP_NAME)
+    if ti_app != TAGID_NULL {
+        let p = pdb_get_string_ptr(mut st, pdb, ti_app)
+        put_u64_le(mut raw.view_of_mut(), 16u64, p)
+    }
+    let link_node = sdb_find_first_tag(st, pdb, entry, TAG_LINK)
+    let url_tag = if link_node != TAGID_NULL {
+        let u = sdb_find_first_tag(st, pdb, link_node, TAG_LINK_URL)
+        if u != TAGID_NULL { u } else { sdb_find_first_tag(st, pdb, entry, TAG_LINK_URL) }
+    } else {
+        sdb_find_first_tag(st, pdb, entry, TAG_LINK_URL)
+    }
+    let link_tag = if link_node != TAGID_NULL {
+        let l = sdb_find_first_tag(st, pdb, link_node, TAG_LINK_TEXT)
+        if l != TAGID_NULL { l } else { sdb_find_first_tag(st, pdb, entry, TAG_LINK_TEXT) }
+    } else {
+        sdb_find_first_tag(st, pdb, entry, TAG_LINK_TEXT)
+    }
+    let title_tag = sdb_find_first_tag(st, pdb, entry, TAG_APPHELP_TITLE)
+    let contact_tag = sdb_find_first_tag(st, pdb, entry, TAG_APPHELP_CONTACT)
+    let details_tag = sdb_find_first_tag(st, pdb, entry, TAG_APPHELP_DETAILS)
+    let slots: [u64; 5] = [32u64, 40u64, 48u64, 56u64, 64u64]
+    let tags: [u32; 5] = [url_tag, link_tag, title_tag, contact_tag, details_tag]
+    for i in 0u64..5u64 {
+        let p = if tags[i] != TAGID_NULL { pdb_get_string_ptr(mut st, pdb, tags[i]) } else { 0u64 }
+        put_u64_le(mut raw.view_of_mut(), slots[i], p)
+    }
+    let _ = guest_wr_bytes(data_va, raw.view_of())
+    1u32
+}

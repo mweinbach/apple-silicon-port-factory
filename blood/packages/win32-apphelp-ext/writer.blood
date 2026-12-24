@@ -1,0 +1,926 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/apphelp.rs and submodules
+// (ported from Wine 11.23 dlls/apphelp/, cross-checked against Wine 12.0-rc2
+// dlls/apphelp/{apphelp.spec,apphelp.c} and ReactOS dll/appcompat/apphelp/).
+// Copyright 2011 André Hentschel
+// Copyright 2012 Detlef Riekenberg
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Data-only SDB writer and index builder/lookup (22 exports) ported from
+/// `crates/win32-rt/src/misc/apphelp/writer.rs` and `writer/index.rs`.
+namespace win32_apphelp_ext
+
+priv const WRITER_LIMIT: u64 = 64u64 * 1024u64 * 1024u64
+priv const WRITER_MAX_LIST_DEPTH: u64 = 64u64
+priv const WRITER_MAX_STRING_UNITS: u64 = 1u64 << 20u64
+
+@derive(Copy, Eq, Show)
+pub struct PdbIndexSpan {
+    pub target: u16
+    pub key: u16
+    pub index_id: u32
+    pub flags: u32
+    pub data_off: u64
+    pub data_len: u64
+}
+
+priv fn checked_writer_size(current: u64, additional: u64) -> Result<bool, u32> {
+    if additional > sat_sub_u64(WRITER_LIMIT, current) {
+        .Err(ERR_NOT_ENOUGH_MEMORY)
+    } else {
+        .Ok(true)
+    }
+}
+
+priv fn append_sdb_record(mut bytes: Vec<u8>, tag: u16, data: [u8]) -> Result<u32, u32> {
+    let ty = tag & TAG_TYPE_MASK
+    let size = match ty {
+        0x1000u16 => 0u64
+        0x2000u16 => 1u64
+        0x3000u16 => 2u64
+        0x4000u16 | 0x6000u16 => 4u64
+        0x5000u16 => 8u64
+        0x7000u16 | 0x8000u16 | 0x9000u16 => data.len()
+        _ => return .Err(ERR_INVALID_DATA)
+    }
+    if size != data.len() { return .Err(ERR_INVALID_DATA) }
+    let hdr = if ty >= TAG_TYPE_LIST { 6u64 } else { 2u64 }
+    let _ = checked_writer_size(bytes.len(), size + hdr)?
+    let id = bytes.len().to_u32()
+    push_vec_u16_le(mut bytes, tag)
+    if ty >= TAG_TYPE_LIST {
+        push_vec_u32_le(mut bytes, size.to_u32())
+    }
+    push_vec_bytes(mut bytes, data)
+    .Ok(id)
+}
+
+/// 8-byte ASCII-uppercase packed string index key (rejects non-ASCII UTF-16).
+pub fn sdb_string_key_from_le_bytes(bytes: [u8]) -> Result<u64, u32> {
+    let key: [u8; 8] = [0u8; 8]
+    let slot = 0u64
+    let i = 0u64
+    while slot < 8u64 && i + 1u64 < bytes.len() {
+        let unit = bytes[i].to_u16() | (bytes[i + 1u64].to_u16() << 8u16)
+        if unit == 0u16 { break }
+        if unit > 0x7Fu16 { return .Err(ERR_NOT_SUPPORTED) }
+        key[slot] = ascii_upper_byte(unit.to_u8())
+        slot += 1u64
+        i += 2u64
+    }
+    .Ok(std.bytes.load_u64_le(key, 0u64))
+}
+
+pub fn sdb_string_index_key(text: str) -> Option<u64> {
+    let units = str_to_utf16(text)
+    let raw = units_to_le_bytes(units.view_of(), false)
+    match sdb_string_key_from_le_bytes(raw.view_of()) {
+        .Ok(k) => .Some(k)
+        .Err(_) => .None
+    }
+}
+
+priv fn writer_scratch_path(
+    name: u64,
+    path_type: u32,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if path_type > 1u32 { return .Err(ERR_INVALID_PARAMETER) }
+    let .Ok(raw) = guest_rd_terminated_text(name, true, MAX_PATH_WCHARS) else {
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    let path = if path_type == 1u32 { strip_nt_prefix_any(raw) } else { move raw }
+    if path.is_empty()
+        || path.byte(0u64) == '\\'
+        || path.byte(0u64) == '/'
+        || path.contains("%")
+    {
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    let resolved = ApphelpExtHost.resolve_guest_path(path, false)?
+    let full = resolved.abs_win
+    let .Some(base) = ApphelpExtHost.temp_dir() else { return .Err(ERR_ACCESS_DENIED) }
+    if !starts_with_ascii_ci(full, base) { return .Err(ERR_ACCESS_DENIED) }
+    let under = ApphelpExtHost.is_under_temp_dir(full)?
+    if !under { return .Err(ERR_ACCESS_DENIED) }
+    .Ok(move full)
+}
+
+pub fn writer_create(
+    mut st: ApphelpExtState,
+    name: u64,
+    path_type: u32,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let path = writer_scratch_path(name, path_type)?
+    let check = ApphelpExtHost.resolve_guest_path(path, false)?
+    if check.exists { return .Err(ERR_FILE_EXISTS) }
+    let wkeys = st.writers.keys_view()
+    for i in 0u64..wkeys.len() {
+        if st.writers.get_view(wkeys[i]) is .Some(w) {
+            if eq_ascii_ci(w.destination, path) { return .Err(ERR_SHARING_VIOLATION) }
+        }
+    }
+    let stage_id = ApphelpExtHost.stage_sdb_create(path)?
+    let h = alloc_handle(mut st)
+    if h == 0u64 {
+        ApphelpExtHost.stage_sdb_discard(stage_id)
+        return .Err(ERR_NOT_ENOUGH_MEMORY)
+    }
+    let _ = st.writers.insert(h, SdbWriter {
+        destination: move path
+        stage_id
+        body: pdb_empty_bytes()
+        lists: []
+        strings: []
+        refs_by_key: Map.new()
+        refs_by_id: Map.new()
+        indexes: []
+        committed: false
+    })
+    .Ok(h)
+}
+
+pub fn writer_discard(mut st: ApphelpExtState, handle: u64) needs { ApphelpExtHost } {
+    if st.writers.remove(handle) is .Some(w) {
+        ApphelpExtHost.stage_sdb_discard(w.stage_id)
+    }
+}
+
+priv fn writer_record_key(mut w: SdbWriter, field: u16, key_opt: Option<u64>) -> Result<bool, u32> {
+    if w.lists.is_empty() { return .Ok(true) }
+    let frame = w.lists[w.lists.len() - 1u64]
+    let found_idx: Option<u64> = .None
+    for i in 0u64..w.indexes.len() {
+        if w.indexes[i].active && w.indexes[i].target == frame.tag && w.indexes[i].field == field {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else { return .Ok(true) }
+    let .Some(key) = key_opt else { return .Err(ERR_NOT_SUPPORTED) }
+    let _ = checked_writer_size(w.indexes[idx].entries.len() * 12u64, 12u64)?
+    if w.indexes[idx].unique && !w.indexes[idx].keys.insert(key) {
+        return .Err(ERR_ALREADY_EXISTS)
+    }
+    w.indexes[idx].entries.push(SdbIndexEntry { key, tag_id: frame.id })
+    .Ok(true)
+}
+
+priv fn writer_scalar(mut w: SdbWriter, tag: u16, value: [u8], key: Option<u64>) -> Result<bool, u32> {
+    let _ = checked_writer_size(w.body.len() + w.strings.len(), value.len() + 6u64)?
+    let saved = w.body.len()
+    let _ = append_sdb_record(mut w.body, tag, value)?
+    if writer_record_key(mut w, tag, key) is .Err(code) {
+        while w.body.len() > saved { let _ = (try w.body.pop()).is_ok() }
+        return .Err(code)
+    }
+    .Ok(true)
+}
+
+priv fn writer_string(mut w: SdbWriter, tag: u16, move value: Vec<u8>) -> Result<bool, u32> {
+    let key: Option<u64> = match sdb_string_key_from_le_bytes(value.view_of()) {
+        .Ok(k) => .Some(k)
+        .Err(_) => .None
+    }
+    let hkey = bytes_to_hex_key(value.view_of())
+    if w.refs_by_key.lookup(hkey) is .Some(reference) {
+        let rb: [u8; 4] = [
+            (reference & 0xFFu32).to_u8(),
+            ((reference >> 8u32) & 0xFFu32).to_u8(),
+            ((reference >> 16u32) & 0xFFu32).to_u8(),
+            ((reference >> 24u32) & 0xFFu32).to_u8(),
+        ]
+        return writer_scalar(mut w, tag, rb, key)
+    }
+    let _ = checked_writer_size(w.body.len() + w.strings.len(), value.len() + 18u64)?
+    let saved = w.strings.len()
+    let off = append_sdb_record(mut w.strings, TAG_STRINGTABLE_ITEM, value.view_of())?
+    let reference = off + 6u32
+    let rb: [u8; 4] = [
+        (reference & 0xFFu32).to_u8(),
+        ((reference >> 8u32) & 0xFFu32).to_u8(),
+        ((reference >> 16u32) & 0xFFu32).to_u8(),
+        ((reference >> 24u32) & 0xFFu32).to_u8(),
+    ]
+    if writer_scalar(mut w, tag, rb, key) is .Err(code) {
+        while w.strings.len() > saved { let _ = (try w.strings.pop()).is_ok() }
+        return .Err(code)
+    }
+    let _ = w.refs_by_key.insert(move hkey, reference)
+    let _ = w.refs_by_id.insert(reference, move value)
+    .Ok(true)
+}
+
+priv fn cmp_index_entry(a: SdbIndexEntry, b: SdbIndexEntry) -> Ordering {
+    if a.key < b.key { return .Less }
+    if a.key > b.key { return .Greater }
+    if a.tag_id < b.tag_id { return .Less }
+    if a.tag_id > b.tag_id { return .Greater }
+    .Equal
+}
+
+priv fn writer_commit_inner(mut w: SdbWriter) -> Result<bool, u32> {
+    if !w.lists.is_empty() { return .Err(ERR_INVALID_DATA) }
+    for i in 0u64..w.indexes.len() {
+        if w.indexes[i].active { return .Err(ERR_INVALID_DATA) }
+    }
+    let indexes: Vec<u8> = []
+    for i in 0u64..w.indexes.len() {
+        w.indexes[i].entries.sort_by(cmp_index_entry)
+        let content: Vec<u8> = []
+        let t = w.indexes[i].target
+        let f = w.indexes[i].field
+        let u = if w.indexes[i].unique { 1u32 } else { 0u32 }
+        let tb: [u8; 2] = [(t & 0xFFu16).to_u8(), ((t >> 8u16) & 0xFFu16).to_u8()]
+        let fb: [u8; 2] = [(f & 0xFFu16).to_u8(), ((f >> 8u16) & 0xFFu16).to_u8()]
+        let ub: [u8; 4] = [
+            (u & 0xFFu32).to_u8(),
+            ((u >> 8u32) & 0xFFu32).to_u8(),
+            ((u >> 16u32) & 0xFFu32).to_u8(),
+            ((u >> 24u32) & 0xFFu32).to_u8(),
+        ]
+        let _ = append_sdb_record(mut content, TAG_INDEX_TAG, tb)?
+        let _ = append_sdb_record(mut content, TAG_INDEX_KEY, fb)?
+        let _ = append_sdb_record(mut content, TAG_INDEX_FLAGS, ub)?
+        let data = std.bytes.Bytes.with_capacity(w.indexes[i].entries.len() * 12u64)
+        for j in 0u64..w.indexes[i].entries.len() {
+            let e = w.indexes[i].entries[j]
+            data.push_u64_le(e.key)
+            data.push_u32_le(e.tag_id)
+        }
+        let _ = append_sdb_record(mut content, TAG_INDEX_BITS, data.view_of())?
+        let _ = append_sdb_record(mut indexes, TAG_INDEX, content.view_of())?
+    }
+    if !indexes.is_empty() {
+        let _ = checked_writer_size(w.body.len() + w.strings.len(), indexes.len() + 12u64)?
+        let _ = append_sdb_record(mut w.body, TAG_INDEXES, indexes.view_of())?
+    }
+    w.committed = true
+    .Ok(true)
+}
+
+pub fn writer_finish(mut st: ApphelpExtState, handle: u64) -> Result<bool, u32> needs { ApphelpExtHost } {
+    let .Some(w) = st.writers.remove(handle) else { return .Err(ERR_INVALID_HANDLE) }
+    if !w.lists.is_empty() {
+        ApphelpExtHost.stage_sdb_discard(w.stage_id)
+        return .Err(ERR_INVALID_DATA)
+    }
+    if !w.indexes.is_empty() && !w.committed {
+        if writer_commit_inner(mut w) is .Err(code) {
+            ApphelpExtHost.stage_sdb_discard(w.stage_id)
+            return .Err(code)
+        }
+    }
+    if !w.strings.is_empty() {
+        if append_sdb_record(mut w.body, TAG_STRINGTABLE, w.strings.view_of()) is .Err(code) {
+            ApphelpExtHost.stage_sdb_discard(w.stage_id)
+            return .Err(code)
+        }
+    }
+    let res = ApphelpExtHost.stage_sdb_publish(w.stage_id, w.body.view_of())
+    if res is .Err(code) {
+        ApphelpExtHost.stage_sdb_discard(w.stage_id)
+        return .Err(code)
+    }
+    .Ok(true)
+}
+
+priv fn take_editable_writer(mut st: ApphelpExtState, handle: u64) -> Result<SdbWriter, u32> {
+    let .Some(w) = st.writers.remove(handle) else { return .Err(ERR_INVALID_HANDLE) }
+    if w.committed {
+        let _ = st.writers.insert(handle, move w)
+        return .Err(ERR_ACCESS_DENIED)
+    }
+    .Ok(move w)
+}
+
+priv fn finish_bool_api(res: Result<bool, u32>) -> u32 needs { port_guest_mem.GuestMemSys } {
+    match res {
+        .Ok(_) => 1u32
+        .Err(code) => {
+            set_last_err(code)
+            0u32
+        }
+    }
+}
+
+priv fn write_fixed_tag(
+    mut st: ApphelpExtState,
+    handle: u64,
+    tag: u16,
+    kind: u16,
+    data: [u8],
+    key: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let w = match take_editable_writer(mut st, handle) {
+        .Ok(x) => move x
+        .Err(e) => { set_last_err(e); return 0u32 }
+    }
+    let res: Result<bool, u32> = if (tag & TAG_TYPE_MASK) != kind {
+        .Err(ERR_INVALID_PARAMETER)
+    } else {
+        writer_scalar(mut w, tag, data, .Some(key))
+    }
+    let _ = st.writers.insert(handle, move w)
+    finish_bool_api(res)
+}
+
+// ---------------------------------------------------------------------------
+// 12 writer tag exports
+// ---------------------------------------------------------------------------
+
+pub fn sdb_write_null_tag(mut st: ApphelpExtState, handle: u64, tag: u16) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let empty: [u8; 0] = []
+    write_fixed_tag(mut st, handle, tag, TAG_TYPE_NULL, empty, 0u64)
+}
+
+pub fn sdb_write_byte_tag(mut st: ApphelpExtState, handle: u64, tag: u16, value: u8) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 1] = [value]
+    write_fixed_tag(mut st, handle, tag, TAG_TYPE_BYTE, buf, value.to_u64())
+}
+
+pub fn sdb_write_word_tag(mut st: ApphelpExtState, handle: u64, tag: u16, value: u16) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 2] = [(value & 0xFFu16).to_u8(), ((value >> 8u16) & 0xFFu16).to_u8()]
+    write_fixed_tag(mut st, handle, tag, TAG_TYPE_WORD, buf, value.to_u64())
+}
+
+pub fn sdb_write_dword_tag(mut st: ApphelpExtState, handle: u64, tag: u16, value: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 4] = [
+        (value & 0xFFu32).to_u8(),
+        ((value >> 8u32) & 0xFFu32).to_u8(),
+        ((value >> 16u32) & 0xFFu32).to_u8(),
+        ((value >> 24u32) & 0xFFu32).to_u8(),
+    ]
+    write_fixed_tag(mut st, handle, tag, TAG_TYPE_DWORD, buf, value.to_u64())
+}
+
+pub fn sdb_write_qword_tag(mut st: ApphelpExtState, handle: u64, tag: u16, value: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 8] = [
+        (value & 0xFFu64).to_u8(),
+        ((value >> 8u64) & 0xFFu64).to_u8(),
+        ((value >> 16u64) & 0xFFu64).to_u8(),
+        ((value >> 24u64) & 0xFFu64).to_u8(),
+        ((value >> 32u64) & 0xFFu64).to_u8(),
+        ((value >> 40u64) & 0xFFu64).to_u8(),
+        ((value >> 48u64) & 0xFFu64).to_u8(),
+        ((value >> 56u64) & 0xFFu64).to_u8(),
+    ]
+    write_fixed_tag(mut st, handle, tag, TAG_TYPE_QWORD, buf, value)
+}
+
+pub fn sdb_write_binary_tag(
+    mut st: ApphelpExtState,
+    handle: u64,
+    tag: u16,
+    data_va: u64,
+    length: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let w = match take_editable_writer(mut st, handle) {
+        .Ok(x) => move x
+        .Err(e) => { set_last_err(e); return 0u32 }
+    }
+    let res: Result<bool, u32> = if (tag & TAG_TYPE_MASK) != TAG_TYPE_BINARY {
+        .Err(ERR_INVALID_PARAMETER)
+    } else {
+        let n = length.to_u64()
+        match checked_writer_size(w.body.len(), n) {
+            .Err(e) => .Err(e)
+            .Ok(_) => {
+                if data_va == 0u64 || !guest_ok(data_va, n, false) {
+                    .Err(ERR_INVALID_PARAMETER)
+                } else {
+                    match guest_rd_bytes(data_va, n) {
+                        .Some(buf) => writer_scalar(mut w, tag, buf.view_of(), .None)
+                        .None => .Err(ERR_INVALID_PARAMETER)
+                    }
+                }
+            }
+        }
+    }
+    let _ = st.writers.insert(handle, move w)
+    finish_bool_api(res)
+}
+
+pub fn sdb_write_binary_tag_from_file(
+    mut st: ApphelpExtState,
+    handle: u64,
+    tag: u16,
+    name: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if (tag & TAG_TYPE_MASK) != TAG_TYPE_BINARY {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let check_w = match take_editable_writer(mut st, handle) {
+        .Ok(x) => move x
+        .Err(e) => { set_last_err(e); return 0u32 }
+    }
+    let _ = st.writers.insert(handle, move check_w)
+    let path = match writer_scratch_path(name, 0u32) {
+        .Ok(p) => move p
+        .Err(e) => { set_last_err(e); return 0u32 }
+    }
+    let bytes = match guest_bytes(path, WRITER_LIMIT) {
+        .Ok(b) => move b
+        .Err(e) => { set_last_err(e); return 0u32 }
+    }
+    let w = match take_editable_writer(mut st, handle) {
+        .Ok(x) => move x
+        .Err(e) => { set_last_err(e); return 0u32 }
+    }
+    let res = writer_scalar(mut w, tag, bytes.view_of(), .None)
+    let _ = st.writers.insert(handle, move w)
+    finish_bool_api(res)
+}
+
+pub fn sdb_write_string_tag(
+    mut st: ApphelpExtState,
+    handle: u64,
+    tag: u16,
+    name: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let w = match take_editable_writer(mut st, handle) {
+        .Ok(x) => move x
+        .Err(e) => { set_last_err(e); return 0u32 }
+    }
+    let res: Result<bool, u32> = if (tag & TAG_TYPE_MASK) != TAG_TYPE_STRINGREF {
+        .Err(ERR_INVALID_PARAMETER)
+    } else {
+        match guest_rd_wstr_bytes(name, WRITER_MAX_STRING_UNITS) {
+            .Ok(bytes) => {
+                bytes.push(0u8)
+                bytes.push(0u8)
+                writer_string(mut w, tag, move bytes)
+            }
+            .Err(e) => .Err(e)
+        }
+    }
+    let _ = st.writers.insert(handle, move w)
+    finish_bool_api(res)
+}
+
+pub fn sdb_write_string_tag_direct(
+    mut st: ApphelpExtState,
+    handle: u64,
+    tag: u16,
+    data_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let w = match take_editable_writer(mut st, handle) {
+        .Ok(x) => move x
+        .Err(e) => { set_last_err(e); return 0u32 }
+    }
+    let res: Result<bool, u32> = if (tag & TAG_TYPE_MASK) != TAG_TYPE_STRING || tag == TAG_STRINGTABLE_ITEM {
+        .Err(ERR_INVALID_PARAMETER)
+    } else {
+        match guest_rd_wstr_bytes(data_va, WRITER_MAX_STRING_UNITS) {
+            .Ok(bytes) => {
+                bytes.push(0u8)
+                bytes.push(0u8)
+                let key: Option<u64> = match sdb_string_key_from_le_bytes(bytes.view_of()) {
+                    .Ok(k) => .Some(k)
+                    .Err(_) => .None
+                }
+                writer_scalar(mut w, tag, bytes.view_of(), key)
+            }
+            .Err(e) => .Err(e)
+        }
+    }
+    let _ = st.writers.insert(handle, move w)
+    finish_bool_api(res)
+}
+
+pub fn sdb_write_string_ref_tag(
+    mut st: ApphelpExtState,
+    handle: u64,
+    tag: u16,
+    reference: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let w = match take_editable_writer(mut st, handle) {
+        .Ok(x) => move x
+        .Err(e) => { set_last_err(e); return 0u32 }
+    }
+    let res: Result<bool, u32> = if (tag & TAG_TYPE_MASK) != TAG_TYPE_STRINGREF {
+        .Err(ERR_INVALID_PARAMETER)
+    } else {
+        match w.refs_by_id.lookup(reference) {
+            .Some(data) => {
+                let key: Option<u64> = match sdb_string_key_from_le_bytes(data.view_of()) {
+                    .Ok(k) => .Some(k)
+                    .Err(_) => .None
+                }
+                let rb: [u8; 4] = [
+                    (reference & 0xFFu32).to_u8(),
+                    ((reference >> 8u32) & 0xFFu32).to_u8(),
+                    ((reference >> 16u32) & 0xFFu32).to_u8(),
+                    ((reference >> 24u32) & 0xFFu32).to_u8(),
+                ]
+                writer_scalar(mut w, tag, rb, key)
+            }
+            .None => .Err(ERR_INVALID_DATA)
+        }
+    }
+    let _ = st.writers.insert(handle, move w)
+    finish_bool_api(res)
+}
+
+pub fn sdb_begin_write_list_tag(
+    mut st: ApphelpExtState,
+    handle: u64,
+    tag: u16,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let w = match take_editable_writer(mut st, handle) {
+        .Ok(x) => move x
+        .Err(e) => { set_last_err(e); return 0u32 }
+    }
+    let empty: [u8; 0] = []
+    let out = if (tag & TAG_TYPE_MASK) != TAG_TYPE_LIST
+        || tag == TAG_STRINGTABLE
+        || tag == TAG_INDEXES
+        || tag == TAG_INDEX
+    {
+        set_last_err(ERR_INVALID_PARAMETER)
+        0u32
+    } else if w.lists.len() >= WRITER_MAX_LIST_DEPTH {
+        set_last_err(ERR_NOT_ENOUGH_MEMORY)
+        0u32
+    } else {
+        match append_sdb_record(mut w.body, tag, empty) {
+            .Ok(id) => {
+                w.lists.push(SdbListFrame { tag, id })
+                id
+            }
+            .Err(e) => {
+                set_last_err(e)
+                0u32
+            }
+        }
+    }
+    let _ = st.writers.insert(handle, move w)
+    out
+}
+
+pub fn sdb_end_write_list_tag(
+    mut st: ApphelpExtState,
+    handle: u64,
+    id: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let w = match take_editable_writer(mut st, handle) {
+        .Ok(x) => move x
+        .Err(e) => { set_last_err(e); return 0u32 }
+    }
+    let res: Result<bool, u32> = if w.lists.is_empty() || w.lists[w.lists.len() - 1u64].id != id {
+        .Err(ERR_INVALID_PARAMETER)
+    } else {
+        let at = id.to_u64() + 2u64
+        let size = (w.body.len() - (at + 4u64)).to_u32()
+        put_u32_le(mut w.body.view_of_mut(), at, size)
+        let _ = (try w.lists.pop()).is_ok()
+        .Ok(true)
+    }
+    let _ = st.writers.insert(handle, move w)
+    finish_bool_api(res)
+}
+
+// ---------------------------------------------------------------------------
+// 10 index declaration & lookup exports
+// ---------------------------------------------------------------------------
+
+pub fn sdb_make_index_key_from_string(
+    name: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let raw = match guest_rd_wstr_bytes(name, WRITER_MAX_STRING_UNITS) {
+        .Ok(b) => move b
+        .Err(e) => { set_last_err(e); return 0u64 }
+    }
+    match sdb_string_key_from_le_bytes(raw.view_of()) {
+        .Ok(k) => k
+        .Err(e) => { set_last_err(e); 0u64 }
+    }
+}
+
+pub fn sdb_declare_index(
+    mut st: ApphelpExtState,
+    handle: u64,
+    target: u16,
+    field: u16,
+    count: u32,
+    unique: i32,
+    id_out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let w = match take_editable_writer(mut st, handle) {
+        .Ok(x) => move x
+        .Err(e) => { set_last_err(e); return 0u32 }
+    }
+    let fty = field & TAG_TYPE_MASK
+    let ok_field = fty == TAG_TYPE_DWORD
+        || fty == TAG_TYPE_WORD
+        || fty == TAG_TYPE_QWORD
+        || fty == TAG_TYPE_STRINGREF
+        || fty == TAG_TYPE_NULL
+    let res: Result<bool, u32> = if !guest_ok(id_out, 4u64, true) || (target & TAG_TYPE_MASK) != TAG_TYPE_LIST || !ok_field {
+        .Err(ERR_INVALID_PARAMETER)
+    } else if w.body.len() != SDB_HEADER_SIZE {
+        .Err(ERR_ALREADY_EXISTS)
+    } else {
+        let dup = false
+        let prior = 0u64
+        for i in 0u64..w.indexes.len() {
+            if w.indexes[i].target == target && w.indexes[i].field == field { dup = true }
+            prior = sat_add_u64(prior, w.indexes[i].entries.len())
+        }
+        if dup {
+            .Err(ERR_ALREADY_EXISTS)
+        } else if w.indexes.len() >= 4096u64 {
+            .Err(ERR_NOT_ENOUGH_MEMORY)
+        } else {
+            let n = count.to_u64()
+            match checked_writer_size(sat_mul_u64(prior, 16u64), sat_mul_u64(n, 16u64)) {
+                .Err(e) => .Err(e)
+                .Ok(_) => {
+                    let index = w.indexes.len().to_u32()
+                    let cap = min_u64(n, 65536u64)
+                    w.indexes.push(SdbIndex {
+                        target
+                        field
+                        unique: unique != 0
+                        active: false
+                        entries: Vec.with_capacity(cap)
+                        keys: Set.new()
+                    })
+                    let _ = guest_wr_u32(id_out, index)
+                    .Ok(true)
+                }
+            }
+        }
+    }
+    let _ = st.writers.insert(handle, move w)
+    finish_bool_api(res)
+}
+
+priv fn switch_index(
+    mut st: ApphelpExtState,
+    handle: u64,
+    id: u32,
+    active: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let w = match take_editable_writer(mut st, handle) {
+        .Ok(x) => move x
+        .Err(e) => { set_last_err(e); return 0u32 }
+    }
+    let idx = id.to_u64()
+    let res: Result<bool, u32> = if idx >= w.indexes.len() || w.indexes[idx].active == active {
+        .Err(ERR_INVALID_PARAMETER)
+    } else {
+        w.indexes[idx].active = active
+        .Ok(true)
+    }
+    let _ = st.writers.insert(handle, move w)
+    finish_bool_api(res)
+}
+
+pub fn sdb_start_indexing(mut st: ApphelpExtState, handle: u64, id: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    switch_index(mut st, handle, id, true)
+}
+
+pub fn sdb_stop_indexing(mut st: ApphelpExtState, handle: u64, id: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    switch_index(mut st, handle, id, false)
+}
+
+pub fn sdb_commit_indexes(mut st: ApphelpExtState, handle: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let w = match take_editable_writer(mut st, handle) {
+        .Ok(x) => move x
+        .Err(e) => { set_last_err(e); return 0u32 }
+    }
+    let res = writer_commit_inner(mut w)
+    let _ = st.writers.insert(handle, move w)
+    finish_bool_api(res)
+}
+
+pub fn pdb_index_at(bytes: [u8], index_id: u32, strict_flags: bool) -> Option<PdbIndexSpan> {
+    if !pdb_contains_record(bytes, index_id) || pdb_tag_at(bytes, index_id) != TAG_INDEX {
+        return .None
+    }
+    let t_id = pdb_find_child(bytes, index_id, TAG_INDEX_TAG)?
+    let k_id = pdb_find_child(bytes, index_id, TAG_INDEX_KEY)?
+    let tb = pdb_record_bounds(bytes, t_id)?
+    let kb = pdb_record_bounds(bytes, k_id)?
+    let target = le_u16(bytes, tb.payload_off)?
+    let key = le_u16(bytes, kb.payload_off)?
+    let bits = pdb_find_child(bytes, index_id, TAG_INDEX_BITS)?
+    let flags = match pdb_find_child(bytes, index_id, TAG_INDEX_FLAGS) {
+        .Some(f) => pdb_read_dword(bytes, f, 0u32)
+        .None => 0u32
+    }
+    let bb = pdb_record_bounds(bytes, bits)?
+    if (bb.payload_size % 12u64) != 0u64 { return .None }
+    if strict_flags && (flags & (1u32 ^ std.u32.MAX)) != 0u32 { return .None }
+    .Some(PdbIndexSpan {
+        target
+        key
+        index_id
+        flags
+        data_off: bb.payload_off
+        data_len: bb.payload_size
+    })
+}
+
+pub fn pdb_find_index(bytes: [u8], target: u16, key: u16, strict_flags: bool) -> Option<PdbIndexSpan> {
+    let group = pdb_find_child(bytes, TAGID_ROOT, TAG_INDEXES)?
+    let cur = pdb_first_child(bytes, group)
+    while cur != TAGID_NULL {
+        if pdb_index_at(bytes, cur, strict_flags) is .Some(span) {
+            if span.target == target && span.key == key { return .Some(span) }
+        }
+        cur = pdb_next_child(bytes, group, cur)
+    }
+    .None
+}
+
+pub fn sdb_get_index(
+    st: ApphelpExtState,
+    handle: u64,
+    target: u16,
+    key: u16,
+    flags_out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let .Some(db) = st.pdbs.get_view(handle) else { return TAGID_NULL }
+    let .Some(span) = pdb_find_index(db.bytes.view_of(), target, key, true) else { return TAGID_NULL }
+    if flags_out != 0u64 {
+        if !guest_ok(flags_out, 4u64, true) { return TAGID_NULL }
+        let _ = guest_wr_u32(flags_out, span.flags)
+    }
+    span.index_id
+}
+
+pub fn sdb_find_first_dword_indexed_tag(
+    st: ApphelpExtState,
+    handle: u64,
+    target: u16,
+    key: u16,
+    value: u32,
+    info_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if (key & TAG_TYPE_MASK) != TAG_TYPE_DWORD || !guest_ok(info_va, 40u64, true) {
+        return TAGID_NULL
+    }
+    let .Some(db) = st.pdbs.get_view(handle) else { return TAGID_NULL }
+    let bytes = db.bytes.view_of()
+    let .Some(span) = pdb_find_index(bytes, target, key, true) else { return TAGID_NULL }
+    let total = span.data_len / 12u64
+    let want_hash = value.to_u64()
+    for number in 0u64..total {
+        let off = span.data_off + number * 12u64
+        if (le_u64(bytes, off) ?? 0u64) != want_hash { continue }
+        let id = le_u32(bytes, off + 8u64) ?? TAGID_NULL
+        if pdb_tag_at(bytes, id) != target || !pdb_contains_record(bytes, id) { continue }
+        let .Some(field) = pdb_find_child(bytes, id, key) else { continue }
+        if pdb_read_dword(bytes, field, value ^ std.u32.MAX) != value { continue }
+        let output: [u8; 40] = [0u8; 40]
+        put_u32_le(mut output, 0u64, span.index_id)
+        put_u32_le(mut output, 4u64, id)
+        if (span.flags & 1u32) != 0u32 { put_u32_le(mut output, 8u64, id) }
+        put_u16_le(mut output, 12u64, key)
+        put_u32_le(mut output, 16u64, number.to_u32() + 1u32)
+        put_u32_le(mut output, 20u64, span.flags)
+        put_u64_le(mut output, 24u64, want_hash)
+        put_u32_le(mut output, 32u64, value)
+        let _ = guest_wr_bytes(info_va, output)
+        return id
+    }
+    TAGID_NULL
+}
+
+pub fn sdb_find_next_dword_indexed_tag(
+    st: ApphelpExtState,
+    handle: u64,
+    info_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if !guest_ok(info_va, 40u64, false) || !guest_ok(info_va, 40u64, true) {
+        return TAGID_NULL
+    }
+    let .Some(buf) = guest_rd_bytes(info_va, 40u64) else { return TAGID_NULL }
+    let ti_index = le_u32(buf.view_of(), 0u64) ?? 0u32
+    let t_name = le_u16(buf.view_of(), 12u64) ?? 0u16
+    let start_rec = (le_u32(buf.view_of(), 16u64) ?? 0u32).to_u64()
+    let dw_flags = le_u32(buf.view_of(), 20u64) ?? 0u32
+    let ull_key = le_u64(buf.view_of(), 24u64) ?? 0u64
+    let dw_name = le_u32(buf.view_of(), 32u64) ?? 0u32
+    if (t_name & TAG_TYPE_MASK) != TAG_TYPE_DWORD
+        || (dw_flags & 1u32) != 0u32
+        || ull_key != dw_name.to_u64()
+    {
+        return TAGID_NULL
+    }
+    let .Some(db) = st.pdbs.get_view(handle) else { return TAGID_NULL }
+    let bytes = db.bytes.view_of()
+    let .Some(span) = pdb_index_at(bytes, ti_index, true) else { return TAGID_NULL }
+    if span.key != t_name || (span.flags & 1u32) != 0u32 { return TAGID_NULL }
+    let total = span.data_len / 12u64
+    for number in start_rec..total {
+        let off = span.data_off + number * 12u64
+        if (le_u64(bytes, off) ?? 0u64) != ull_key { continue }
+        let id = le_u32(bytes, off + 8u64) ?? TAGID_NULL
+        if pdb_tag_at(bytes, id) != span.target || !pdb_contains_record(bytes, id) { continue }
+        let .Some(field) = pdb_find_child(bytes, id, span.key) else { continue }
+        if pdb_read_dword(bytes, field, dw_name ^ std.u32.MAX) != dw_name { continue }
+        put_u32_le(mut buf.view_of_mut(), 4u64, id)
+        put_u32_le(mut buf.view_of_mut(), 16u64, number.to_u32() + 1u32)
+        let _ = guest_wr_bytes(info_va, buf.view_of())
+        return id
+    }
+    put_u32_le(mut buf.view_of_mut(), 4u64, TAGID_NULL)
+    put_u32_le(mut buf.view_of_mut(), 16u64, total.to_u32())
+    let _ = guest_wr_bytes(info_va, buf.view_of())
+    TAGID_NULL
+}
+
+pub fn sdb_find_first_string_indexed_tag(
+    st: ApphelpExtState,
+    handle: u64,
+    target: u16,
+    key: u16,
+    name_va: u64,
+    info_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    let kty = key & TAG_TYPE_MASK
+    if (kty != TAG_TYPE_STRINGREF && kty != TAG_TYPE_STRING) || !guest_ok(info_va, 40u64, true) {
+        return TAGID_NULL
+    }
+    let .Ok(raw) = guest_rd_wstr_bytes(name_va, WRITER_MAX_STRING_UNITS) else { return TAGID_NULL }
+    let .Ok(hash) = sdb_string_key_from_le_bytes(raw.view_of()) else { return TAGID_NULL }
+    let wanted = unicode_lower(utf16le_bytes_to_str_z(raw.view_of()))
+    let .Some(db) = st.pdbs.get_view(handle) else { return TAGID_NULL }
+    let bytes = db.bytes.view_of()
+    let .Some(span) = pdb_find_index(bytes, target, key, true) else { return TAGID_NULL }
+    let total = span.data_len / 12u64
+    for number in 0u64..total {
+        let off = span.data_off + number * 12u64
+        if (le_u64(bytes, off) ?? 0u64) != hash { continue }
+        let id = le_u32(bytes, off + 8u64) ?? TAGID_NULL
+        if pdb_tag_at(bytes, id) != target || !pdb_contains_record(bytes, id) { continue }
+        let .Some(field) = pdb_find_child(bytes, id, key) else { continue }
+        let .Some(s) = pdb_read_string(bytes, db.stringtable_id, field) else { continue }
+        if unicode_lower(s) != wanted { continue }
+        let output: [u8; 40] = [0u8; 40]
+        put_u32_le(mut output, 0u64, span.index_id)
+        put_u32_le(mut output, 4u64, id)
+        if (span.flags & 1u32) != 0u32 { put_u32_le(mut output, 8u64, id) }
+        put_u16_le(mut output, 12u64, key)
+        put_u32_le(mut output, 16u64, number.to_u32() + 1u32)
+        put_u32_le(mut output, 20u64, span.flags)
+        put_u64_le(mut output, 24u64, hash)
+        put_u64_le(mut output, 32u64, name_va)
+        let _ = guest_wr_bytes(info_va, output)
+        return id
+    }
+    TAGID_NULL
+}
+
+pub fn sdb_find_next_string_indexed_tag(
+    st: ApphelpExtState,
+    handle: u64,
+    info_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ApphelpExtHost } {
+    if !guest_ok(info_va, 40u64, false) || !guest_ok(info_va, 40u64, true) {
+        return TAGID_NULL
+    }
+    let .Some(buf) = guest_rd_bytes(info_va, 40u64) else { return TAGID_NULL }
+    let ti_index = le_u32(buf.view_of(), 0u64) ?? 0u32
+    let t_name = le_u16(buf.view_of(), 12u64) ?? 0u16
+    let start_rec = (le_u32(buf.view_of(), 16u64) ?? 0u32).to_u64()
+    let dw_flags = le_u32(buf.view_of(), 20u64) ?? 0u32
+    let ull_key = le_u64(buf.view_of(), 24u64) ?? 0u64
+    let name_va = le_u64(buf.view_of(), 32u64) ?? 0u64
+    let kty = t_name & TAG_TYPE_MASK
+    if (kty != TAG_TYPE_STRINGREF && kty != TAG_TYPE_STRING)
+        || (dw_flags & 1u32) != 0u32
+        || name_va == 0u64
+    {
+        return TAGID_NULL
+    }
+    let .Ok(raw) = guest_rd_wstr_bytes(name_va, WRITER_MAX_STRING_UNITS) else { return TAGID_NULL }
+    let .Ok(hash) = sdb_string_key_from_le_bytes(raw.view_of()) else { return TAGID_NULL }
+    if hash != ull_key { return TAGID_NULL }
+    let wanted = unicode_lower(utf16le_bytes_to_str_z(raw.view_of()))
+    let .Some(db) = st.pdbs.get_view(handle) else { return TAGID_NULL }
+    let bytes = db.bytes.view_of()
+    let .Some(span) = pdb_index_at(bytes, ti_index, true) else { return TAGID_NULL }
+    if span.key != t_name || (span.flags & 1u32) != 0u32 { return TAGID_NULL }
+    let total = span.data_len / 12u64
+    for number in start_rec..total {
+        let off = span.data_off + number * 12u64
+        if (le_u64(bytes, off) ?? 0u64) != ull_key { continue }
+        let id = le_u32(bytes, off + 8u64) ?? TAGID_NULL
+        if pdb_tag_at(bytes, id) != span.target || !pdb_contains_record(bytes, id) { continue }
+        let .Some(field) = pdb_find_child(bytes, id, span.key) else { continue }
+        let .Some(s) = pdb_read_string(bytes, db.stringtable_id, field) else { continue }
+        if unicode_lower(s) != wanted { continue }
+        put_u32_le(mut buf.view_of_mut(), 4u64, id)
+        put_u32_le(mut buf.view_of_mut(), 16u64, number.to_u32() + 1u32)
+        let _ = guest_wr_bytes(info_va, buf.view_of())
+        return id
+    }
+    put_u32_le(mut buf.view_of_mut(), 4u64, TAGID_NULL)
+    put_u32_le(mut buf.view_of_mut(), 16u64, total.to_u32())
+    let _ = guest_wr_bytes(info_va, buf.view_of())
+    TAGID_NULL
+}
