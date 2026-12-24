@@ -1,0 +1,529 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/setupapi/drivers/{apply,state}.rs.
+// Adapted from Wine 12.0-rc2 dlls/setupapi/devinst.c and include/setupapi.h.
+// Copyright (C) 2000 Andreas Mohr for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Setup class installation, selected-driver installation (`DI_NOVCP` file
+/// queueing and guest-device `.HW` parameters + `RunOnce` staging), and
+/// guest-devnode state transitions (10 exports): `SetupDiInstallClassA/W`,
+/// `SetupDiInstallClassExA/W`, `SetupDiInstallDevice`,
+/// `SetupDiInstallDeviceInterfaces`, `SetupDiInstallDriverFiles`,
+/// `SetupDiRegisterCoDeviceInstallers`, `SetupDiChangeState`, and
+/// `SetupDiUnremoveDevice`.
+namespace win32_setupapi_core
+
+priv const ERROR_NO_CLASSINSTALL_PARAMS: u32 = 0xE000_0215u32
+priv const RUNONCE_SUBKEY_PATH: str = "Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce"
+
+priv const DICS_ENABLE: u32 = 1u32
+priv const DICS_DISABLE: u32 = 2u32
+priv const DICS_PROPCHANGE: u32 = 3u32
+priv const DICS_START: u32 = 4u32
+priv const DICS_STOP: u32 = 5u32
+
+priv const DICS_FLAG_GLOBAL: u32 = 1u32
+priv const DICS_FLAG_CONFIGSPECIFIC: u32 = 2u32
+priv const DI_UNREMOVEDEVICE_CONFIGSPECIFIC: u32 = 2u32
+
+priv const CSCONFIGFLAG_DISABLED: u32 = 1u32
+priv const CSCONFIGFLAG_DO_NOT_CREATE: u32 = 2u32
+
+priv fn check_novcp_queue(state: SetupApiCoreState, flags: u32, queue: u64) -> u32 {
+    if (flags & DI_NOVCP) == 0u32 { return ERROR_SUCCESS }
+    if queue == 0u64 || queue == INVALID_HANDLE_VALUE { return ERROR_INVALID_PARAMETER }
+    match queue_check_building(state, queue) {
+        .Ok(_) => ERROR_SUCCESS
+        .Err(e) => e
+    }
+}
+
+priv fn open_temp_inf(mut state: SetupApiCoreState, name: str) -> Result<u64, u32> needs { SetupApiCoreHost } {
+    match read_inf_from_host(mut state, name, .None, 2u32, false) {
+        .Ok(doc) => .Ok(insert_inf_doc(mut state, move doc))
+        .Err(pair) => .Err(pair.0)
+    }
+}
+
+/// `SetupDiInstallClassA/W` and `SetupDiInstallClassExA/W`.
+pub fn api_setup_di_install_class_ex(
+    mut state: SetupApiCoreState,
+    name_va: u64,
+    flags: u32,
+    queue: u64,
+    iface_va: u64,
+    first: u64,
+    second: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if first != 0u64 || second != 0u64 { return drv_finish(ERROR_INVALID_PARAMETER) }
+    if (flags & ~(DI_NOVCP | DI_FORCECOPY | DI_QUIETINSTALL | DI_NOBROWSE)) != 0u32 {
+        return drv_finish(ERROR_INVALID_FLAGS)
+    }
+    let qc = check_novcp_queue(state, flags, queue)
+    if qc != 0u32 { return drv_finish(qc) }
+    let has_iface = iface_va != 0u64
+    let iface_guid: [u8; 16] = [0u8; 16]
+    if has_iface {
+        if !mem_accessible(iface_va, 16u64, false) || !guest_read_exact(iface_va, mut iface_guid) {
+            return drv_finish(ERROR_INVALID_PARAMETER)
+        }
+        if guid_eq(iface_guid, GUID_ZERO) { return drv_finish(ERROR_INVALID_CLASS) }
+    }
+    if name_va != 0u64 {
+        let .Some(name) = guest_read_str_nonempty(name_va, wide) else {
+            return drv_finish(ERROR_INVALID_PARAMETER)
+        }
+        let hinf = match open_temp_inf(mut state, name) {
+            .Ok(h) => h
+            .Err(e) => return drv_finish(e)
+        }
+        let vrc = validate_class_inf(mut state, hinf, has_iface, iface_guid)
+        state.close_inf_handle(hinf)
+        if vrc != 0u32 { return drv_finish(vrc) }
+    } else if !has_iface {
+        return drv_finish(ERROR_INVALID_PARAMETER)
+    }
+    // Class setup always writes class registry state, even with DI_NOVCP.
+    drv_finish(store_change_denied())
+}
+
+priv fn validate_class_inf(
+    mut state: SetupApiCoreState,
+    hinf: u64,
+    has_iface: bool,
+    iface_guid: [u8; 16],
+) -> u32 needs { SetupApiCoreHost } {
+    if has_iface {
+        let sec = match inf_actual_section_str(mut state, hinf, "InterfaceInstall32", ".NTamd64") {
+            .Ok(s) => s
+            .Err(e) => return e
+        }
+        let rows = match inf_collect_rows(mut state, hinf, sec) {
+            .Ok(rs) => rs
+            .Err(e) => return e
+        }
+        for i in 0u64..rows.len() {
+            if parse_guid_bytes(rows[i].key) is .Some(g) && guid_eq(g, iface_guid) {
+                let target = rows[i].get_field(0u64)
+                return match inf_collect_rows(mut state, hinf, target) {
+                    .Ok(_) => ERROR_SUCCESS
+                    .Err(e) => e
+                }
+            }
+        }
+        return ERROR_SECTION_NOT_FOUND
+    }
+    let version = match inf_collect_rows(mut state, hinf, "Version") {
+        .Ok(rs) => rs
+        .Err(e) => return e
+    }
+    let has_guid = false
+    let has_class = false
+    for i in 0u64..version.len() {
+        let k = version[i].key
+        let v = version[i].get_field(0u64)
+        if eq_ci(k, "ClassGuid") && !has_guid {
+            if parse_guid_bytes(v) is .Some(g) && !guid_eq(g, GUID_ZERO) {
+                has_guid = true
+            }
+        } else if eq_ci(k, "Class") && !v.is_empty() {
+            has_class = true
+        }
+    }
+    if !has_guid || !has_class { return ERROR_INVALID_CLASS }
+    let sec = match inf_actual_section_str(mut state, hinf, "ClassInstall32", ".NTamd64") {
+        .Ok(s) => s
+        .Err(e) => return e
+    }
+    match inf_collect_rows(mut state, hinf, sec) {
+        .Ok(_) => ERROR_SUCCESS
+        .Err(e) => e
+    }
+}
+
+priv fn collect_interface_sections(
+    mut state: SetupApiCoreState,
+    hinf: u64,
+    section: str,
+) -> Result<Vec<str>, u32> needs { SetupApiCoreHost } {
+    let rows = match inf_collect_rows(mut state, hinf, "${section}.Interfaces") {
+        .Ok(rs) => rs
+        .Err(ERROR_SECTION_NOT_FOUND) => return .Ok(Vec.new())
+        .Err(e) => return .Err(e)
+    }
+    let out: Vec<str> = Vec.new()
+    for i in 0u64..rows.len() {
+        let k = rows[i].key
+        if eq_ci(k, "AddInterface") {
+            let f0 = rows[i].get_field(0u64)
+            let f1 = rows[i].get_field(1u64)
+            let f2 = rows[i].get_field(2u64)
+            if parse_guid_bytes(f0).is_none() || str_contains_byte(f1, '\\') || str_contains_byte(f1, '/') || f2.is_empty() {
+                return .Err(ERROR_INVALID_DATA)
+            }
+            out.push(f2)
+        } else if eq_ci(k, "Include") || eq_ci(k, "Needs") {
+            return .Err(ERROR_NOT_SUPPORTED)
+        }
+    }
+    .Ok(out)
+}
+
+priv fn collect_driver_file_sections(
+    mut state: SetupApiCoreState,
+    hinf: u64,
+    section: str,
+) -> Result<Vec<str>, u32> needs { SetupApiCoreHost } {
+    let pending: Vec<str> = Vec.new()
+    pending.push(section.clone())
+    let ifaces = match collect_interface_sections(mut state, hinf, section) {
+        .Ok(xs) => xs
+        .Err(e) => return .Err(e)
+    }
+    for i in 0u64..ifaces.len() { pending.push(ifaces[i].clone()) }
+    let seen: Set<str> = Set.new()
+    let sections: Vec<str> = Vec.new()
+    let bytes: u64 = 0u64
+    let cursor: u64 = 0u64
+    while cursor < pending.len() {
+        let name = pending[cursor].clone()
+        cursor += 1u64
+        if !seen.insert(ascii_lower(name)) { continue }
+        if seen.len() > 256u64 { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+        let rows = match inf_collect_rows(mut state, hinf, name) {
+            .Ok(rs) => rs
+            .Err(e) => return .Err(e)
+        }
+        for i in 0u64..rows.len() {
+            let k = rows[i].key
+            if eq_ci(k, "Include") { return .Err(ERROR_NOT_SUPPORTED) }
+            if eq_ci(k, "Needs") {
+                for fi in 0u64..rows[i].fields.len() {
+                    let f = rows[i].fields[fi].clone()
+                    let rc = account_plan_bytes(mut bytes, f.len() + 32u64)
+                    if rc != 0u32 { return .Err(rc) }
+                    pending.push(f)
+                }
+            }
+        }
+        sections.push(name)
+    }
+    .Ok(sections)
+}
+
+priv struct GuestDevPlan {
+    params: Vec<HostDeviceParam>
+    run_once: Vec<(str, str)>
+    bytes: u64
+}
+
+priv fn plan_add_reg_row(mut plan: GuestDevPlan, row: InfRow, hardware: bool) -> u32 {
+    if !row.key.is_empty() || row.fields.len() < 3u64 { return ERROR_INVALID_DATA }
+    let flags = match row.get_number(3u64) {
+        .Ok(f) => f
+        .Err(e) => return e
+    }
+    if (flags & 0x8000u32) != 0u32 { return ERROR_SUCCESS }
+    if (flags & 0xFFFEu32) != 0u32 { return ERROR_NOT_SUPPORTED }
+    let name = row.get_field(2u64)
+    if str_contains_byte(name, 0u8) || name.len() > 16_383u64 { return ERROR_INVALID_DATA }
+    let root = row.get_field(0u64)
+    let subkey = row.get_field(1u64)
+    let values: Vec<str> = Vec.new()
+    for i in 4u64..row.fields.len() { values.push(row.fields[i].clone()) }
+    if eq_ci(root, "HKLM") && eq_ci(subkey, RUNONCE_SUBKEY_PATH) {
+        if (flags != 0u32 && flags != 0x20000u32) || values.len() > 1u64 {
+            return ERROR_NOT_SUPPORTED
+        }
+        let val = if values.len() > 0u64 { values[0u64].clone() } else { "" }
+        if val.len() > 65_536u64 || str_contains_byte(val, 0u8) { return ERROR_INVALID_DATA }
+        plan.run_once.push((name, val))
+        return ERROR_SUCCESS
+    }
+    if hardware && eq_ci(root, "HKR") && subkey.is_empty() {
+        let encoded = match encode_inf_reg_data(flags, values.view_of()) {
+            .Ok(p) => p
+            .Err(e) => return e
+        }
+        plan.params.push(HostDeviceParam { name, reg_type: encoded.0, data: move encoded.1 })
+        return ERROR_SUCCESS
+    }
+    ERROR_ACCESS_DENIED
+}
+
+priv fn plan_collect_section(
+    mut state: SetupApiCoreState,
+    hinf: u64,
+    section: str,
+    hardware: bool,
+    mut plan: GuestDevPlan,
+) -> u32 needs { SetupApiCoreHost } {
+    let dirs = match inf_collect_rows(mut state, hinf, section) {
+        .Ok(rs) => rs
+        .Err(e) => return e
+    }
+    for i in 0u64..dirs.len() {
+        if !eq_ci(dirs[i].key, "AddReg") { return ERROR_NOT_SUPPORTED }
+        for fi in 0u64..dirs[i].fields.len() {
+            let target = dirs[i].fields[fi].clone()
+            let rct = account_plan_bytes(mut plan.bytes, target.len() + 32u64)
+            if rct != 0u32 { return rct }
+            let rows = match inf_collect_rows(mut state, hinf, target) {
+                .Ok(rs) => rs
+                .Err(e) => return e
+            }
+            for ri in 0u64..rows.len() {
+                let cost: u64 = 96u64
+                for ci in 0u64..rows[ri].fields.len() {
+                    cost += rows[ri].fields[ci].len() * 2u64 + 32u64
+                }
+                let rcr = account_plan_bytes(mut plan.bytes, cost)
+                if rcr != 0u32 { return rcr }
+                if plan.params.len() + plan.run_once.len() >= 4096u64 {
+                    return ERROR_NOT_ENOUGH_MEMORY
+                }
+                let rca = plan_add_reg_row(mut plan, rows[ri].clone(), hardware)
+                if rca != 0u32 { return rca }
+            }
+        }
+    }
+    ERROR_SUCCESS
+}
+
+priv fn install_guest_device(
+    mut state: SetupApiCoreState,
+    set: u64,
+    data_va: u64,
+    dev_key: u64,
+    devinst: u32,
+    hinf: u64,
+    section: str,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let plan = GuestDevPlan { params: Vec.new(), run_once: Vec.new(), bytes: 0u64 }
+    let rc1 = plan_collect_section(mut state, hinf, section, false, mut plan)
+    if rc1 != 0u32 { return rc1 }
+    let hw = "${section}.HW"
+    match inf_collect_rows(mut state, hinf, hw) {
+        .Ok(_) => {
+            let rc2 = plan_collect_section(mut state, hinf, hw, true, mut plan)
+            if rc2 != 0u32 { return rc2 }
+        }
+        .Err(ERROR_SECTION_NOT_FOUND) => {}
+        .Err(e) => return e
+    }
+    if plan.params.len() == 0u64 && plan.run_once.len() == 0u64 {
+        return ERROR_NOT_SUPPORTED
+    }
+    let pair = match read_devinfo_bytes(data_va) {
+        .Ok(p) => p
+        .Err(_) => return ERROR_INVALID_PARAMETER
+    }
+    let cur = match (try SetupApiCoreHost.query_driver_scope(set, pair.0, pair.1)) {
+        .Ok(s) => s
+        .Err(_) => return ERROR_NO_SUCH_DEVINST
+    }
+    if !cur.has_device || !cur.is_guest_device || cur.device_key != dev_key || !cur.present {
+        return ERROR_NO_SUCH_DEVINST
+    }
+    let batch = match runonce_stage(state, plan.run_once.view_of()) {
+        .Ok(b) => b
+        .Err(e) => return e
+    }
+    if plan.params.len() > 0u64 {
+        if (try SetupApiCoreHost.install_guest_device_params(set, devinst, plan.params)) is .Err(e) {
+            runonce_discard(batch.0)
+            return e.code
+        }
+    }
+    runonce_publish(mut state, batch.0, batch.1)
+}
+
+/// Shared body for `SetupDiInstallDevice` (`op = 0`),
+/// `SetupDiInstallDriverFiles` (`op = 1`), `SetupDiInstallDeviceInterfaces` (`op = 2`),
+/// and `SetupDiRegisterCoDeviceInstallers` (`op = 3`).
+pub fn api_setup_di_install_driver_op(
+    mut state: SetupApiCoreState,
+    set: u64,
+    data_va: u64,
+    op: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let q = match query_scope_va(set, data_va) {
+        .Ok(r) => r
+        .Err(e) => return drv_finish(e)
+    }
+    let scope = q.0
+    if !scope.has_device && op != 1u32 { return drv_finish(ERROR_INVALID_PARAMETER) }
+    let .Some(slot) = state.driver_scope_index.lookup((set, scope.device_key)) else {
+        return drv_finish(ERROR_NO_DRIVER_SELECTED)
+    }
+    let .Some(sel) = state.driver_lists[slot].selected else {
+        return drv_finish(ERROR_NO_DRIVER_SELECTED)
+    }
+    let .Some(ridx) = find_driver_record_idx(state, slot, sel.0, sel.1) else {
+        return drv_finish(ERROR_INVALID_PARAMETER)
+    }
+    let rec = if sel.0 == SPDIT_CLASSDRIVER {
+        state.driver_lists[slot].class_list[ridx].clone()
+    } else {
+        state.driver_lists[slot].compat_list[ridx].clone()
+    }
+    if (rec.flags & DNF_BAD_DRIVER) != 0u32 { return drv_finish(ERROR_INVALID_DATA) }
+    if op == 0u32 || op == 1u32 {
+        let qc = check_novcp_queue(state, scope.flags, scope.file_queue)
+        if qc != 0u32 { return drv_finish(qc) }
+    }
+    if op == 0u32 && scope.has_device && scope.is_guest_device {
+        if scope.removed { return drv_finish(ERROR_NO_SUCH_DEVINST) }
+        if !scope.present { return drv_finish(ERROR_DEVINFO_NOT_REGISTERED) }
+    }
+    let hinf = match driver_scan_open_selected(mut state, rec.model) {
+        .Ok(h) => h
+        .Err(e) => return drv_finish(e)
+    }
+    let sec_res = inf_actual_section_str(mut state, hinf, rec.model.section, ".NTamd64")
+    let section = match sec_res {
+        .Ok(s) => s
+        .Err(e) => {
+            state.close_inf_handle(hinf)
+            return drv_finish(e)
+        }
+    }
+    let rc: u32 = match op {
+        1u32 => {
+            if (scope.flags & DI_NOFILECOPY) != 0u32 {
+                ERROR_DI_NOFILECOPY
+            } else {
+                match collect_driver_file_sections(mut state, hinf, section) {
+                    .Err(e) => e
+                    .Ok(names) => {
+                        if (scope.flags & DI_NOVCP) != 0u32 {
+                            let style = if (scope.flags & DI_FORCECOPY) == 0u32 { SP_COPY_NEWER_ONLY } else { 0u32 }
+                            queue_append_driver_files(mut state, scope.file_queue, hinf, names.view_of(), style)
+                        } else {
+                            store_change_denied()
+                        }
+                    }
+                }
+            }
+        }
+        2u32 => match collect_interface_sections(mut state, hinf, section) {
+            .Err(e) => e
+            .Ok(names) => {
+                let err = store_change_denied()
+                for i in 0u64..names.len() {
+                    if inf_collect_rows(mut state, hinf, names[i]) is .Err(e) {
+                        err = e
+                        break
+                    }
+                }
+                err
+            }
+        }
+        3u32 => match inf_collect_rows(mut state, hinf, "${section}.CoInstallers") {
+            .Ok(_) | .Err(ERROR_SECTION_NOT_FOUND) => store_change_denied()
+            .Err(e) => e
+        }
+        _ => {
+            if scope.has_device && scope.is_guest_device {
+                install_guest_device(mut state, set, data_va, scope.device_key, scope.devinst, hinf, section)
+            } else {
+                match inf_collect_rows(mut state, hinf, section) {
+                    .Ok(_) => store_change_denied()
+                    .Err(e) => e
+                }
+            }
+        }
+    }
+    state.close_inf_handle(hinf)
+    drv_finish(rc)
+}
+
+/// `SetupDiChangeState` (`DIF_PROPERTYCHANGE`).
+pub fn api_setup_di_change_state(
+    set: u64,
+    data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if data_va == 0u64 { return drv_finish(ERROR_INVALID_PARAMETER) }
+    let q = match query_scope_va(set, data_va) {
+        .Ok(r) => r
+        .Err(e) => return drv_finish(e)
+    }
+    let scope = q.0
+    if !scope.has_device { return drv_finish(ERROR_INVALID_PARAMETER) }
+    if !scope.has_class_params { return drv_finish(ERROR_NO_CLASSINSTALL_PARAMS) }
+    if scope.class_params_function != 0x12u32 || scope.class_params_raw.len() != 20u64 {
+        return drv_finish(ERROR_INVALID_PARAMETER)
+    }
+    let raw = scope.class_params_raw.view_of()
+    let sc = std.bytes.load_u32_le(raw, 8u64)
+    let sc_scope = std.bytes.load_u32_le(raw, 12u64)
+    let hw_prof = std.bytes.load_u32_le(raw, 16u64)
+    if sc == DICS_START || sc == DICS_STOP {
+        if sc_scope != DICS_FLAG_CONFIGSPECIFIC { return drv_finish(ERROR_INVALID_PARAMETER) }
+    } else if sc == DICS_ENABLE || sc == DICS_DISABLE || sc == DICS_PROPCHANGE {
+        if sc_scope == 0u32 || (sc_scope & ~(DICS_FLAG_GLOBAL | DICS_FLAG_CONFIGSPECIFIC)) != 0u32 {
+            return drv_finish(ERROR_INVALID_PARAMETER)
+        }
+    } else {
+        return drv_finish(ERROR_INVALID_PARAMETER)
+    }
+    if !scope.is_guest_device { return drv_finish(ERROR_ACCESS_DENIED) }
+    if !scope.present { return drv_finish(ERROR_NO_SUCH_DEVINST) }
+    let cfg_spec = (sc_scope & DICS_FLAG_CONFIGSPECIFIC) != 0u32
+    if sc == DICS_DISABLE || sc == DICS_STOP {
+        if cfg_spec {
+            if (try SetupApiCoreHost.cm_update_hw_prof_flags(set, scope.devinst, hw_prof, CSCONFIGFLAG_DISABLED, 0u32)) is .Err(e) {
+                return drv_finish(e.code)
+            }
+        }
+        if (try SetupApiCoreHost.cm_disable_devnode(scope.devinst)) is .Err(e) {
+            return drv_finish(e.code)
+        }
+    } else if sc == DICS_ENABLE || sc == DICS_START {
+        if cfg_spec {
+            if (try SetupApiCoreHost.cm_update_hw_prof_flags(set, scope.devinst, hw_prof, 0u32, CSCONFIGFLAG_DISABLED)) is .Err(e) {
+                return drv_finish(e.code)
+            }
+        }
+        if (try SetupApiCoreHost.cm_enable_devnode(scope.devinst)) is .Err(e) {
+            return drv_finish(e.code)
+        }
+    } else if cfg_spec {
+        if (try SetupApiCoreHost.cm_update_hw_prof_flags(set, scope.devinst, hw_prof, 0u32, 0u32)) is .Err(e) {
+            return drv_finish(e.code)
+        }
+    }
+    drv_finish(ERROR_SUCCESS)
+}
+
+/// `SetupDiUnremoveDevice` (`DIF_UNREMOVE`).
+pub fn api_setup_di_unremove_device(
+    set: u64,
+    data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if data_va == 0u64 { return drv_finish(ERROR_INVALID_PARAMETER) }
+    let q = match query_scope_va(set, data_va) {
+        .Ok(r) => r
+        .Err(e) => return drv_finish(e)
+    }
+    let scope = q.0
+    if !scope.has_device { return drv_finish(ERROR_INVALID_PARAMETER) }
+    if !scope.has_class_params { return drv_finish(ERROR_NO_CLASSINSTALL_PARAMS) }
+    if scope.class_params_function != 0x16u32 || scope.class_params_raw.len() != 16u64 {
+        return drv_finish(ERROR_INVALID_PARAMETER)
+    }
+    let raw = scope.class_params_raw.view_of()
+    let sc_scope = std.bytes.load_u32_le(raw, 8u64)
+    let hw_prof = std.bytes.load_u32_le(raw, 12u64)
+    if sc_scope != DI_UNREMOVEDEVICE_CONFIGSPECIFIC { return drv_finish(ERROR_INVALID_PARAMETER) }
+    if !scope.is_guest_device { return drv_finish(ERROR_ACCESS_DENIED) }
+    if !scope.present { return drv_finish(ERROR_NO_SUCH_DEVINST) }
+    if (try SetupApiCoreHost.cm_update_hw_prof_flags(set, scope.devinst, hw_prof, 0u32, CSCONFIGFLAG_DISABLED | CSCONFIGFLAG_DO_NOT_CREATE)) is .Err(e) {
+        return drv_finish(e.code)
+    }
+    match (try SetupApiCoreHost.cm_enable_devnode(scope.devinst)) {
+        .Ok(()) => drv_finish(ERROR_SUCCESS)
+        .Err(e) => drv_finish(e.code)
+    }
+}

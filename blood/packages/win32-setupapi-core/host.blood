@@ -1,0 +1,430 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/setupapi.rs and submodules (diskspace,
+// drivers, inf, queue, source_list, read_only, security, mini153, runonce153,
+// oemdisk269, paths75, text71, txt98).
+// Upstream Wine 12.0-rc2 dlls/setupapi/ and include/setupapi.h:
+// Copyright (C) 2000 Andreas Mohr for CodeWeavers, 2000 James Hatheway,
+// 2002, 2005 Alexandre Julliard for CodeWeavers, 2004 Aric Stewart for
+// CodeWeavers, 2005 Eric Kohl, 2006 Christian Gmeiner, 2006 James Hawkins,
+// 2007 Hans Leidekker, 2007 Juan Lang, 2007 Misha Koshelev,
+// 2009 Ricardo Filipe, 2010 Andrew Nguyen, 2014 Michael Müller.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Decoupled host hook service (`SetupApiCoreHost`) and fail-closed default
+/// layer (`SetupApiCoreHost.Unavailable`) bridging `win32_setupapi_core` to
+/// guest VFS, registry, SCM, wintrust, GDI/user32, `HDEVINFO`/`HINF`, process
+/// heap, compression/staging, and guest callback execution.
+namespace win32_setupapi_core
+
+/// Win32 error code returned by `SetupApiCoreHost` operations.
+@derive(Copy, Eq, Show)
+pub struct HostErr {
+    pub code: u32
+}
+
+/// Construct a `HostErr` from a Win32 error code.
+pub fn HostErr.of(code: u32) -> HostErr {
+    HostErr { code }
+}
+
+/// File metadata snapshot returned by `SetupApiCoreHost.stat_mapped`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostFileStat {
+    pub is_file: bool = false
+    pub is_dir: bool = false
+    pub is_symlink: bool = false
+    pub attrs: u32 = 0u32
+    pub size: u64 = 0u64
+    /// Windows FILETIME (100-ns ticks since 1601-01-01 UTC).
+    pub modified_ft: u64 = 0u64
+    /// Opaque identity fingerprint (dev/ino/mtime/size) for TOCTOU checks.
+    pub dev: u64 = 0u64
+    pub ino: u64 = 0u64
+    pub mtime_sec: i64 = 0i64
+    pub mtime_nsec: i64 = 0i64
+}
+
+/// One directory entry returned by `SetupApiCoreHost.read_dir`.
+@derive(Eq, Show)
+pub struct HostDirEntry {
+    pub name: str
+    pub is_file: bool
+    pub is_dir: bool
+    pub size: u64
+    /// Canonical guest path if round-tripping through the mount table preserves
+    /// the entry without crossing a nested mount or symlink; `""` otherwise.
+    pub matches_mount: bool
+}
+
+/// Registry value returned by `SetupApiCoreHost.reg_query_value`.
+@derive(Eq, Show)
+pub struct HostRegValue {
+    pub reg_type: u32
+    pub data: Vec<u8>
+}
+
+/// Raw INF document passed across `SetupApiCoreHost.get_inf_sources` (for
+/// `HINF` handles opened via `win32_setupapi` or mirrored by `port_runner`).
+pub struct HostInfSource {
+    pub id: u64
+    pub filename: str
+    pub style: u32
+    pub bytes: Vec<u8>
+}
+
+/// Result of `SetupApiCoreHost.open_and_map_file` / `map_existing_file`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostMappedFile {
+    pub size: u32 = 0u32
+    pub file_handle: u64 = 0u64
+    pub section_handle: u64 = 0u64
+    pub base_va: u64 = 0u64
+}
+
+/// Extracted PE `VS_FIXEDFILEINFO` version and optional primary language ID.
+@derive(Copy, Default, Eq, Show)
+pub struct HostFileVersion {
+    pub version: u64 = 0u64
+    pub has_lang: bool = false
+    pub lang: u16 = 0u16
+}
+
+/// Result of staging a file copy/decompression via `SetupApiCoreHost.stage_copy`.
+@derive(Eq, Show)
+pub struct HostStagedCopy {
+    pub token: u64
+    pub staged_guest_path: str
+}
+
+/// Snapshot of an `HDEVINFO` (+ optional `SP_DEVINFO_DATA`) driver scope.
+@derive(Eq, Show)
+pub struct DriverScopeInfo {
+    /// Unique opaque key for this scope within `set` (`0` = global set scope).
+    pub device_key: u64
+    pub has_class: bool
+    pub class_guid: [u8; 16]
+    pub has_device: bool
+    pub is_guest_device: bool
+    pub present: bool
+    pub removed: bool
+    pub devinst: u32
+    pub flags: u32
+    pub flags_ex: u32
+    pub parent: u64
+    pub file_queue: u64
+    pub driver_path: str
+    pub has_class_params: bool
+    pub class_params_function: u32
+    pub class_params_raw: Vec<u8>
+}
+
+/// Result of prompting the user for an OEM disk path (`SetupDiAskForOEMDisk` /
+/// `SetupDiSelectOEMDrv`).
+@derive(Eq, Show)
+pub struct OemDiskChoice {
+    pub path: str
+    pub single_inf: bool
+}
+
+/// One typed registry parameter queued for a registered guest device's `.HW` key.
+@derive(Eq, Show)
+pub struct HostDeviceParam {
+    pub name: str
+    pub reg_type: u32
+    pub data: Vec<u8>
+}
+
+/// Service definition parsed from an INF `AddService` directive.
+@derive(Eq, Show)
+pub struct HostServiceSpec {
+    pub name: str
+    pub display: Option<str>
+    pub description: Option<str>
+    pub group: Option<str>
+    pub binary: str
+    pub service_type: u32
+    pub start_type: u32
+    pub error_control: u32
+    pub dependencies: Vec<str>
+}
+
+/// Decoupled host service supplying external OS, VFS, registry, SCM, wintrust,
+/// heap, device-set, INF-handle, GDI/user32, and guest-callback primitives.
+///
+/// The default `.Unavailable` layer returns honest fail-closed errors
+/// (`ERROR_NOT_SUPPORTED` / `0` / `false` / `.None`) and never fakes success.
+pub service SetupApiCoreHost default SetupApiCoreHost.Unavailable {
+    // 1. Memory accessibility & guest environment
+    fn check_memory(addr: u64, len: u64, write: bool) -> bool
+    fn is_user_admin() -> bool
+    fn non_interactive_mode() -> bool
+    fn get_env(name: str) -> Option<str>
+    fn expand_env(text: str) -> Option<str>
+    fn windows_dir() -> str
+    fn system_dir() -> str
+    fn os_version() -> (u32, u32, u32)
+    fn current_thread_id() -> u64
+
+    // 2. Guest process heap (`MyMalloc` / `MyRealloc` / `MyFree` / `HeapSize`)
+    fn heap_alloc(bytes: u32) -> u64
+    fn heap_realloc(ptr: u64, bytes: u32) -> u64
+    fn heap_free(ptr: u64)
+    fn heap_size(ptr: u64) -> Option<u64>
+    fn heap_is_ours(ptr: u64) -> bool
+
+    // 3. Guest callback & UI hooks
+    fn is_valid_callback(addr: u64) -> bool
+    fn call_guest_callback(addr: u64, context: u64, msg: u32, p1: u64, p2: u64) -> Option<u32>
+    fn send_message_w(hwnd: u64, msg: u32, wparam: u64, lparam: i64)
+    fn validate_owner_window(hwnd: u64) -> u32
+    fn prompt_oem_disk(flags: u32, parent: u64, initial_path: str) -> OemDiskChoice fails { HostErr }
+    fn present_driver_prompt(parent: u64, body: str) -> bool fails { HostErr }
+    fn add_mini_icon(hbm_image: u64, hbm_mask: u64) -> i32
+
+    // 4. Guest VFS, path, file, directory, mapping, and staging
+    fn path_absolute(guest: str) -> str
+    fn is_mounted(guest: str) -> bool
+    fn drive_type(root: str) -> u32
+    fn stat_mapped(guest: str, check_no_symlink: bool) -> HostFileStat fails { HostErr }
+    fn read_file_mapped(guest: str, max_bytes: u64, no_symlink: bool) -> Vec<u8> fails { HostErr }
+    fn read_dir_mapped(guest: str, check_mount: bool) -> Vec<HostDirEntry> fails { HostErr }
+    fn write_file_atomic(guest: str, leaf: str, expected_old: Option<Vec<u8>>, data: Vec<u8>) fails { HostErr }
+    fn check_writable_target(guest: str) fails { HostErr }
+    fn create_dir(guest: str) fails { HostErr }
+    fn remove_dir(guest: str) fails { HostErr }
+    fn delete_file(guest: str) fails { HostErr }
+    fn move_file(src: str, dst: str) fails { HostErr }
+    fn find_first_file_w(pattern: str) -> Vec<u8> fails { HostErr }
+    fn open_file_read(guest: str) -> u64 fails { HostErr }
+    fn map_file_handle(file_handle: u64, max_bytes: u32) -> HostMappedFile fails { HostErr }
+    fn unmap_view(base_va: u64) -> bool
+    fn close_handle(handle: u64) -> bool
+    fn stage_copy(src: str, dst: str, raw: bool, overwrite: bool) -> HostStagedCopy fails { HostErr }
+    fn publish_staged_copy(token: u64, overwrite: bool) fails { HostErr }
+    fn discard_staged_copy(token: u64)
+    fn file_version(guest: str) -> Option<HostFileVersion>
+    fn is_catalog_file(guest: str) -> bool
+
+    // 5. Guest registry, spooler, security, wintrust, and SCM
+    fn reg_open_key(root: u64, subkey: str, access: u32) -> u64 fails { HostErr }
+    fn reg_create_key(root: u64, subkey: str, access: u32) -> u64 fails { HostErr }
+    fn reg_close_key(hkey: u64) -> u32
+    fn reg_query_value(hkey: u64, name: Option<str>) -> HostRegValue fails { HostErr }
+    fn reg_set_value(hkey: u64, name: Option<str>, reg_type: u32, data: Vec<u8>) -> u32
+    fn reg_delete_value(hkey: u64, name: Option<str>) -> u32
+    fn reg_delete_tree(root: u64, subkey: str) -> u32
+    fn spool_driver_dir() -> Option<str>
+    fn spool_print_proc_dir() -> Option<str>
+    fn get_file_security(path: str, parts: u32) -> Vec<u8> fails { HostErr }
+    fn set_file_security(path: str, parts: u32, sd_va: u64) fails { HostErr }
+    fn take_ownership_file(path: str) fails { HostErr }
+    fn install_catalog(source: str, selected: Option<str>) -> str fails { HostErr }
+    fn scm_apply_services(adds: Vec<HostServiceSpec>, deletes: Vec<str>) fails { HostErr }
+
+    // 6. Foreign `HINF` / `HDEVINFO` / `cfgmgr` bridges
+    fn get_inf_sources(hinf: u64) -> Option<Vec<HostInfSource>>
+    fn set_inf_user_dir(hinf: u64, id: u32, dir: Option<str>)
+    fn class_guids_from_name(name: str) -> Vec<[u8; 16]> fails { HostErr }
+    fn get_device_interface_property(
+        set: u64,
+        iface_va: u64,
+        prop_key_va: u64,
+        prop_type_va: u64,
+        buf_va: u64,
+        size: u32,
+        required_va: u64,
+        flags: u32,
+    ) fails { HostErr }
+    fn query_driver_scope(set: u64, has_data: bool, data_bytes: [u8; 32]) -> DriverScopeInfo fails { HostErr }
+    fn update_driver_scope_params(
+        set: u64,
+        has_data: bool,
+        data_bytes: [u8; 32],
+        flags: u32,
+        flags_ex: u32,
+        driver_path: str,
+    ) fails { HostErr }
+    fn device_ids(set: u64, device_key: u64, compatible: bool) -> Vec<str>
+    fn device_driver_text(set: u64, device_key: u64, pid: u32) -> Option<str>
+    fn is_excluded_class(class_guid: [u8; 16]) -> bool fails { HostErr }
+    fn has_device_installer(set: u64, device_key: u64) -> bool fails { HostErr }
+    fn has_class_installer(class_guid: [u8; 16]) -> bool fails { HostErr }
+    fn open_dev_reg_key(set: u64, data_bytes: [u8; 32], scope: u32, hw_prof: u32, key_type: u32, sam: u32) -> u64 fails { HostErr }
+    fn install_guest_device_params(set: u64, devinst: u32, params: Vec<HostDeviceParam>) fails { HostErr }
+    fn remove_device(set: u64, data_va: u64) fails { HostErr }
+    fn register_device_info(set: u64, data_va: u64) fails { HostErr }
+    fn cm_update_hw_prof_flags(set: u64, devinst: u32, hw_profile: u32, set_mask: u32, clear_mask: u32) fails { HostErr }
+    fn cm_disable_devnode(devinst: u32) fails { HostErr }
+    fn cm_enable_devnode(devinst: u32) fails { HostErr }
+    fn cm_get_devnode_reg_prop(devinst: u32, prop_id: u32) -> HostRegValue fails { HostErr }
+    fn cm_set_devnode_reg_prop(devinst: u32, prop_id: u32, data: Vec<u8>) fails { HostErr }
+}
+
+/// Honest fail-closed default `SetupApiCoreHost` when no host layer is wired.
+pub layer SetupApiCoreHost.Unavailable: SetupApiCoreHost {
+    fn check_memory(addr: u64, len: u64, _write: bool) -> bool {
+        checked_va_span(addr, len)
+    }
+    fn is_user_admin() -> bool { false }
+    fn non_interactive_mode() -> bool { false }
+    fn get_env(_name: str) -> Option<str> { .None }
+    fn expand_env(_text: str) -> Option<str> { .None }
+    fn windows_dir() -> str { DEFAULT_WINDOWS_DIR }
+    fn system_dir() -> str { DEFAULT_SYSTEM_DIR }
+    fn os_version() -> (u32, u32, u32) { (DEFAULT_OS_MAJOR, DEFAULT_OS_MINOR, DEFAULT_OS_BUILD) }
+    fn current_thread_id() -> u64 { 1u64 }
+
+    fn heap_alloc(_bytes: u32) -> u64 { 0u64 }
+    fn heap_realloc(_ptr: u64, _bytes: u32) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) {}
+    fn heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn heap_is_ours(_ptr: u64) -> bool { false }
+
+    fn is_valid_callback(_addr: u64) -> bool { false }
+    fn call_guest_callback(_addr: u64, _context: u64, _msg: u32, _p1: u64, _p2: u64) -> Option<u32> { .None }
+    fn send_message_w(_hwnd: u64, _msg: u32, _wparam: u64, _lparam: i64) {}
+    fn validate_owner_window(hwnd: u64) -> u32 {
+        if hwnd == 0u64 { 0u32 } else { ERROR_INVALID_WINDOW_HANDLE }
+    }
+    fn prompt_oem_disk(_flags: u32, _parent: u64, _initial_path: str) -> OemDiskChoice fails { HostErr } {
+        fail HostErr.of(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+    }
+    fn present_driver_prompt(_parent: u64, _body: str) -> bool fails { HostErr } {
+        fail HostErr.of(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+    }
+    fn add_mini_icon(_hbm_image: u64, _hbm_mask: u64) -> i32 { -1i32 }
+
+    fn path_absolute(guest: str) -> str { fallback_abs_win_path(guest) }
+    fn is_mounted(_guest: str) -> bool { false }
+    fn drive_type(_root: str) -> u32 { 0u32 }
+    fn stat_mapped(_guest: str, _check_no_symlink: bool) -> HostFileStat fails { HostErr } {
+        fail HostErr.of(ERROR_FILE_NOT_FOUND)
+    }
+    fn read_file_mapped(_guest: str, _max_bytes: u64, _no_symlink: bool) -> Vec<u8> fails { HostErr } {
+        fail HostErr.of(ERROR_FILE_NOT_FOUND)
+    }
+    fn read_dir_mapped(_guest: str, _check_mount: bool) -> Vec<HostDirEntry> fails { HostErr } {
+        fail HostErr.of(ERROR_PATH_NOT_FOUND)
+    }
+    fn write_file_atomic(_guest: str, _leaf: str, _expected_old: Option<Vec<u8>>, _data: Vec<u8>) fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn check_writable_target(_guest: str) fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn create_dir(_guest: str) fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn remove_dir(_guest: str) fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn delete_file(_guest: str) fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn move_file(_src: str, _dst: str) fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn find_first_file_w(_pattern: str) -> Vec<u8> fails { HostErr } { fail HostErr.of(ERROR_FILE_NOT_FOUND) }
+    fn open_file_read(_guest: str) -> u64 fails { HostErr } { fail HostErr.of(ERROR_FILE_NOT_FOUND) }
+    fn map_file_handle(_file_handle: u64, _max_bytes: u32) -> HostMappedFile fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn unmap_view(_base_va: u64) -> bool { false }
+    fn close_handle(_handle: u64) -> bool { false }
+    fn stage_copy(_src: str, _dst: str, _raw: bool, _overwrite: bool) -> HostStagedCopy fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn publish_staged_copy(_token: u64, _overwrite: bool) fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn discard_staged_copy(_token: u64) {}
+    fn file_version(_guest: str) -> Option<HostFileVersion> { .None }
+    fn is_catalog_file(_guest: str) -> bool { false }
+
+    fn reg_open_key(_root: u64, _subkey: str, _access: u32) -> u64 fails { HostErr } {
+        fail HostErr.of(ERROR_FILE_NOT_FOUND)
+    }
+    fn reg_create_key(_root: u64, _subkey: str, _access: u32) -> u64 fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn reg_close_key(_hkey: u64) -> u32 { ERROR_INVALID_HANDLE }
+    fn reg_query_value(_hkey: u64, _name: Option<str>) -> HostRegValue fails { HostErr } {
+        fail HostErr.of(ERROR_FILE_NOT_FOUND)
+    }
+    fn reg_set_value(_hkey: u64, _name: Option<str>, _reg_type: u32, _data: Vec<u8>) -> u32 {
+        ERROR_NOT_SUPPORTED
+    }
+    fn reg_delete_value(_hkey: u64, _name: Option<str>) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_delete_tree(_root: u64, _subkey: str) -> u32 { ERROR_NOT_SUPPORTED }
+    fn spool_driver_dir() -> Option<str> { .None }
+    fn spool_print_proc_dir() -> Option<str> { .None }
+    fn get_file_security(_path: str, _parts: u32) -> Vec<u8> fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn set_file_security(_path: str, _parts: u32, _sd_va: u64) fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn take_ownership_file(_path: str) fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn install_catalog(_source: str, _selected: Option<str>) -> str fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn scm_apply_services(_adds: Vec<HostServiceSpec>, _deletes: Vec<str>) fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+
+    fn get_inf_sources(_hinf: u64) -> Option<Vec<HostInfSource>> { .None }
+    fn set_inf_user_dir(_hinf: u64, _id: u32, _dir: Option<str>) {}
+    fn class_guids_from_name(_name: str) -> Vec<[u8; 16]> fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn get_device_interface_property(
+        _set: u64,
+        _iface_va: u64,
+        _prop_key_va: u64,
+        _prop_type_va: u64,
+        _buf_va: u64,
+        _size: u32,
+        _required_va: u64,
+        _flags: u32,
+    ) fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn query_driver_scope(set: u64, _has_data: bool, _data_bytes: [u8; 32]) -> DriverScopeInfo fails { HostErr } {
+        if set == 0u64 || set == INVALID_HANDLE_VALUE {
+            fail HostErr.of(ERROR_INVALID_HANDLE)
+        }
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn update_driver_scope_params(
+        _set: u64,
+        _has_data: bool,
+        _data_bytes: [u8; 32],
+        _flags: u32,
+        _flags_ex: u32,
+        _driver_path: str,
+    ) fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn device_ids(_set: u64, _device_key: u64, _compatible: bool) -> Vec<str> { Vec.new() }
+    fn device_driver_text(_set: u64, _device_key: u64, _pid: u32) -> Option<str> { .None }
+    fn is_excluded_class(_class_guid: [u8; 16]) -> bool fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn has_device_installer(_set: u64, _device_key: u64) -> bool fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn has_class_installer(_class_guid: [u8; 16]) -> bool fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn open_dev_reg_key(_set: u64, _data_bytes: [u8; 32], _scope: u32, _hw_prof: u32, _key_type: u32, _sam: u32) -> u64 fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn install_guest_device_params(_set: u64, _devinst: u32, _params: Vec<HostDeviceParam>) fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn remove_device(_set: u64, _data_va: u64) fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn register_device_info(_set: u64, _data_va: u64) fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn cm_update_hw_prof_flags(_set: u64, _devinst: u32, _hw_profile: u32, _set_mask: u32, _clear_mask: u32) fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn cm_disable_devnode(_devinst: u32) fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn cm_enable_devnode(_devinst: u32) fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn cm_get_devnode_reg_prop(_devinst: u32, _prop_id: u32) -> HostRegValue fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn cm_set_devnode_reg_prop(_devinst: u32, _prop_id: u32, _data: Vec<u8>) fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+}

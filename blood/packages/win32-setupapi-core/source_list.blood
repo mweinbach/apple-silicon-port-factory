@@ -1,0 +1,463 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/setupapi/source_list.rs and
+// crates/win32-rt/src/misc/setupapi/source_list/prompt.rs.
+// Signatures from Wine 12.0-rc2 include/setupapi.h:
+// Copyright (C) 2000 James Hatheway and 2007 Juan Lang.
+// Read-only IDF_CHECKFIRST path adapted from Wine 12.0-rc2
+// dlls/setupapi/dialog.c and tests/dialog.c:
+// Copyright (C) 2009 Ricardo Filipe and 2014 Michael Müller.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Process-local installation source lists and read-only `IDF_CHECKFIRST`
+/// `SetupPromptForDiskA/W` (13 exports): `SetupSetSourceListA/W`,
+/// `SetupCancelTemporarySourceList`, `SetupAddToSourceListA/W`,
+/// `SetupRemoveFromSourceListA/W`, `SetupQuerySourceListA/W`,
+/// `SetupFreeSourceListA/W`, and `SetupPromptForDiskA/W`.
+namespace win32_setupapi_core
+
+priv const SRCLIST_TEMPORARY: u32 = 0x01u32
+priv const SRCLIST_NOBROWSE: u32 = 0x02u32
+priv const SRCLIST_SYSTEM: u32 = 0x10u32
+priv const SRCLIST_USER: u32 = 0x20u32
+priv const SRCLIST_SYSIFADMIN: u32 = 0x40u32
+priv const SRCLIST_SUBDIRS: u32 = 0x100u32
+priv const SRCLIST_APPEND: u32 = 0x200u32
+priv const SRCLIST_NOSTRIPPLATFORM: u32 = 0x400u32
+
+priv const IDF_NOBROWSE: u32 = 0x01u32
+priv const IDF_NOCOMPRESSED: u32 = 0x08u32
+priv const IDF_CHECKFIRST: u32 = 0x100u32
+
+pub const DPROMPT_SUCCESS: u32 = 0u32
+pub const DPROMPT_CANCEL: u32 = 1u32
+pub const DPROMPT_SKIPFILE: u32 = 2u32
+pub const DPROMPT_BUFFERTOOSMALL: u32 = 3u32
+pub const DPROMPT_OUTOFMEMORY: u32 = 4u32
+
+/// Single normalized entry in the active process-local temporary source list.
+@derive(Eq, Show)
+pub struct SourceEntry {
+    pub display: str
+    pub key: str
+}
+
+/// Active process-local temporary source list.
+pub struct SourceListState {
+    pub entries: Vec<SourceEntry>
+    pub no_browse: bool
+}
+
+/// Tracked snapshot returned by `SetupQuerySourceListA/W` (single `vm_alloc`
+/// holding the NUL-terminated pointer table followed by encoded strings).
+@derive(Copy, Eq, Show)
+pub struct SourceSnapshot {
+    pub base_va: u64
+    pub count: u32
+}
+
+priv fn is_platform_dir_suffix(suffix: str) -> bool {
+    eq_ci(suffix, "i386")
+        || eq_ci(suffix, "x86")
+        || eq_ci(suffix, "amd64")
+        || eq_ci(suffix, "ia64")
+        || eq_ci(suffix, "arm")
+        || eq_ci(suffix, "arm64")
+        || eq_ci(suffix, "alpha")
+        || eq_ci(suffix, "mips")
+        || eq_ci(suffix, "ppc")
+}
+
+priv fn source_read(va: u64, wide: bool) -> Result<SourceEntry, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let .Some(display) = guest_read_str_nonempty(va, wide) else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let key = ascii_lower(trim_end_seps(display).replace("/", "\\"))
+    .Ok(SourceEntry { display, key })
+}
+
+priv fn source_effective_path(entry: SourceEntry, flags: u32) -> str {
+    if (flags & SRCLIST_NOSTRIPPLATFORM) == 0u32 {
+        let trimmed = trim_end_seps(entry.display)
+        if path_rsplit_once(trimmed) is .Some(pair) && is_platform_dir_suffix(pair.1) {
+            return pair.0
+        }
+    }
+    entry.display.clone()
+}
+
+priv fn src_finish(code: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if code == ERROR_SUCCESS {
+        WIN32_TRUE
+    } else {
+        set_err(code)
+        WIN32_FALSE
+    }
+}
+
+/// `SetupSetSourceListA` / `SetupSetSourceListW`.
+pub fn api_setup_set_source_list(
+    mut state: SetupApiCoreState,
+    flags: u32,
+    list_va: u64,
+    count: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let allowed = SRCLIST_TEMPORARY | SRCLIST_NOBROWSE | SRCLIST_SYSTEM | SRCLIST_USER
+    if (flags & ~allowed) != 0u32
+        || (flags & (SRCLIST_SYSTEM | SRCLIST_USER | SRCLIST_TEMPORARY)) == 0u32
+        || ((flags & SRCLIST_TEMPORARY) != 0u32 && (flags & (SRCLIST_SYSTEM | SRCLIST_USER)) != 0u32)
+    {
+        return src_finish(ERROR_INVALID_FLAGS)
+    }
+    if count != 0u32 && list_va == 0u64 {
+        return src_finish(ERROR_INVALID_PARAMETER)
+    }
+    if (flags & SRCLIST_TEMPORARY) == 0u32 {
+        return src_finish(ERROR_NOT_SUPPORTED)
+    }
+    if count >= (std.u32.MAX / 8u32) {
+        return src_finish(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let cnt = count.to_u64()
+    if cnt > 0u64 && !mem_accessible(list_va, cnt * 8u64, false) {
+        return src_finish(ERROR_INVALID_PARAMETER)
+    }
+    let entries: Vec<SourceEntry> = Vec.with_capacity(cnt)
+    for i in 0u64..cnt {
+        let .Some(ptr) = guest_read_u64(list_va + i * 8u64) else {
+            return src_finish(ERROR_INVALID_PARAMETER)
+        }
+        match source_read(ptr, wide) {
+            .Ok(entry) => entries.push(move entry)
+            .Err(code) => return src_finish(code)
+        }
+    }
+    state.source_list = .Some(SourceListState {
+        entries: move entries
+        no_browse: (flags & SRCLIST_NOBROWSE) != 0u32
+    })
+    WIN32_TRUE
+}
+
+/// `SetupCancelTemporarySourceList`.
+pub fn api_setup_cancel_temporary_source_list(
+    mut state: SetupApiCoreState,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.source_list.is_none() {
+        return src_finish(ERROR_NOT_FOUND)
+    }
+    state.source_list = .None
+    WIN32_TRUE
+}
+
+/// Mutation operation for `api_setup_change_source_list`.
+@derive(Copy, Eq, Show)
+pub enum SourceListOp {
+    Add
+    Remove
+}
+
+/// `SetupAddToSourceListA/W` and `SetupRemoveFromSourceListA/W`.
+pub fn api_setup_change_source_list(
+    mut state: SetupApiCoreState,
+    flags: u32,
+    source_va: u64,
+    op: SourceListOp,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let add = op == .Add
+    let extra = if add { SRCLIST_APPEND } else { SRCLIST_SUBDIRS }
+    let allowed = SRCLIST_SYSTEM | SRCLIST_USER | SRCLIST_SYSIFADMIN | extra
+    if (flags & ~allowed) != 0u32 {
+        return src_finish(ERROR_INVALID_FLAGS)
+    }
+    let source = match source_read(source_va, wide) {
+        .Ok(s) => s
+        .Err(code) => return src_finish(code)
+    }
+    let .Some(cur) = std.mem.replace(mut state.source_list, .None) else {
+        return src_finish(ERROR_NOT_SUPPORTED)
+    }
+    let kept: Vec<SourceEntry> = Vec.with_capacity(cur.entries.len() + 1u64)
+    let subdirs = (flags & SRCLIST_SUBDIRS) != 0u32
+    let prefix = "${source.key}\\"
+    for i in 0u64..cur.entries.len() {
+        let entry = cur.entries[i].clone()
+        if entry.key == source.key { continue }
+        if subdirs && entry.key.starts_with(prefix) { continue }
+        kept.push(move entry)
+    }
+    let updated: Vec<SourceEntry> = if add {
+        if (flags & SRCLIST_APPEND) != 0u32 {
+            kept.push(move source)
+            kept
+        } else {
+            let front: Vec<SourceEntry> = Vec.with_capacity(kept.len() + 1u64)
+            front.push(move source)
+            for i in 0u64..kept.len() {
+                front.push(kept[i].clone())
+            }
+            front
+        }
+    } else {
+        kept
+    }
+    state.source_list = .Some(SourceListState {
+        entries: move updated
+        no_browse: cur.no_browse
+    })
+    WIN32_TRUE
+}
+
+/// `SetupQuerySourceListA` / `SetupQuerySourceListW`.
+pub fn api_setup_query_source_list(
+    mut state: SetupApiCoreState,
+    flags: u32,
+    out_va: u64,
+    count_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let allowed = SRCLIST_SYSTEM | SRCLIST_USER | SRCLIST_NOSTRIPPLATFORM
+    if (flags & ~allowed) != 0u32 {
+        return src_finish(ERROR_INVALID_FLAGS)
+    }
+    if out_va == 0u64 || count_va == 0u64
+        || !mem_accessible(out_va, 8u64, true)
+        || !mem_accessible(count_va, 4u64, true)
+    {
+        return src_finish(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(cur) = state.source_list.clone() else {
+        return src_finish(ERROR_NOT_SUPPORTED)
+    }
+    let n = cur.entries.len()
+    let .Some(count32) = u64_to_u32(n) else {
+        return src_finish(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let .Ok(table_bytes) = (try port_bytes.checked_mul_u64(n + 1u64, 8u64)) else {
+        return src_finish(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let encoded: Vec<Vec<u8>> = Vec.with_capacity(n)
+    let total = table_bytes
+    for i in 0u64..n {
+        let p = source_effective_path(cur.entries[i].clone(), flags)
+        let raw = encode_text_units_bytes(p, wide)
+        raw.push(0u8)
+        if wide { raw.push(0u8) }
+        let .Ok(next) = (try port_bytes.checked_add_u64(total, raw.len())) else {
+            return src_finish(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        // Align each string to 2 bytes for tidy UTF-16LE addressing.
+        let pad = if wide && (next & 1u64) != 0u64 { 1u64 } else { 0u64 }
+        let .Ok(aligned) = (try port_bytes.checked_add_u64(next, pad)) else {
+            return src_finish(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        total = aligned
+        encoded.push(move raw)
+    }
+    let .Some(base) = guest_vm_alloc(mut state, total) else {
+        return src_finish(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let cursor = base + table_bytes
+    for i in 0u64..n {
+        let raw = encoded[i].view_of()
+        let _ = guest_write_u64(base + i * 8u64, cursor)
+        let _ = guest_write_exact(cursor, raw)
+        cursor += raw.len()
+        if wide && (cursor & 1u64) != 0u64 { cursor += 1u64 }
+    }
+    let _ = guest_write_u64(base + n * 8u64, 0u64)
+    let snap = SourceSnapshot { base_va: base, count: count32 }
+    if wide {
+        state.source_snap_wide.insert(base, snap)
+    } else {
+        state.source_snap_ansi.insert(base, snap)
+    }
+    let _ = guest_write_u32(count_va, count32)
+    let _ = guest_write_u64(out_va, base)
+    WIN32_TRUE
+}
+
+/// `SetupFreeSourceListA` / `SetupFreeSourceListW`.
+pub fn api_setup_free_source_list(
+    mut state: SetupApiCoreState,
+    out_va: u64,
+    count: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if out_va == 0u64 || !mem_accessible(out_va, 8u64, true) {
+        return src_finish(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(addr) = guest_read_u64(out_va) else {
+        return src_finish(ERROR_INVALID_PARAMETER)
+    }
+    let matched = if wide {
+        match state.source_snap_wide.lookup(addr) {
+            .Some(s) => s.count == count
+            .None => false
+        }
+    } else {
+        match state.source_snap_ansi.lookup(addr) {
+            .Some(s) => s.count == count
+            .None => false
+        }
+    }
+    if !matched {
+        return src_finish(ERROR_INVALID_PARAMETER)
+    }
+    let _ = guest_write_u64(out_va, 0u64)
+    if wide {
+        let _ = state.source_snap_wide.remove(addr)
+    } else {
+        let _ = state.source_snap_ansi.remove(addr)
+    }
+    guest_vm_free(mut state, addr)
+    WIN32_TRUE
+}
+
+priv fn valid_prompt_filename(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return false }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b == '\\' || b == '/' || b == ':' || b == '*' || b == '?'
+            || b == '"' || b == '|' || b == '<' || b == '>'
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn prompt_check_candidate(
+    dir: str,
+    file: str,
+    tag_opt: Option<str>,
+    style: u32,
+) -> Result<(), u32> needs { SetupApiCoreHost } {
+    if tag_opt is .Some(tag) {
+        let abs = SetupApiCoreHost.path_absolute(dir)
+        if abs.len() >= 3u64 && abs.byte(1u64) == ':' && abs.byte(2u64) == '\\' {
+            let root = str_slice_bytes(abs, 0u64, 3u64)
+            if SetupApiCoreHost.drive_type(root) == 2u32 {
+                if host_file_exists_exact(path_join(root, tag)).is_ok() {
+                    return .Ok(())
+                }
+                return host_file_exists_exact(path_join(dir, tag))
+            }
+        }
+    }
+    let compressed = (style & IDF_NOCOMPRESSED) == 0u32
+    let cands = locate_compressed_candidates(path_join(dir, file), compressed)
+    if cands.len() == 0u64 { return .Err(ERROR_FILE_NOT_FOUND) }
+    for i in 0u64..cands.len() {
+        match host_file_exists_exact(cands[i]) {
+            .Ok(()) => return .Ok(())
+            .Err(code) => {
+                if code != ERROR_FILE_NOT_FOUND || !compressed { return .Err(code) }
+            }
+        }
+    }
+    .Err(ERROR_FILE_NOT_FOUND)
+}
+
+/// `SetupPromptForDiskA` / `SetupPromptForDiskW`.
+pub fn api_setup_prompt_for_disk(
+    mut state: SetupApiCoreState,
+    dir_va: u64,
+    file_va: u64,
+    tag_va: u64,
+    style: u32,
+    out_va: u64,
+    capacity: u32,
+    required_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let .Some(file) = guest_read_str(file_va, wide) else {
+        set_err(ERROR_INVALID_PARAMETER)
+        return DPROMPT_CANCEL
+    }
+    if !valid_prompt_filename(file) {
+        set_err(ERROR_INVALID_PARAMETER)
+        return DPROMPT_CANCEL
+    }
+    let tag_opt = guest_read_str_nonempty(tag_va, wide)
+    if tag_opt is .Some(tag) && !valid_prompt_filename(tag) {
+        set_err(ERROR_INVALID_PARAMETER)
+        return DPROMPT_CANCEL
+    }
+    if (style & IDF_CHECKFIRST) == 0u32 {
+        set_err(ERROR_NOT_SUPPORTED)
+        return DPROMPT_CANCEL
+    }
+    let explicit = guest_read_str_nonempty(dir_va, wide)
+    let temporary = state.source_list.is_some()
+    let no_browse = match state.source_list.clone() {
+        .Some(l) => l.no_browse
+        .None => false
+    }
+    let candidates: Vec<str> = Vec.new()
+    if explicit is .Some(p) {
+        candidates.push(p)
+    } else if state.source_list.clone() is .Some(l) {
+        for i in 0u64..l.entries.len() {
+            candidates.push(l.entries[i].display.clone())
+        }
+    } else if state.source_last.clone() is .Some(last) {
+        candidates.push(last)
+    }
+    let found: Option<str> = .None
+    for i in 0u64..candidates.len() {
+        let cand = candidates[i].clone()
+        match prompt_check_candidate(cand, file, tag_opt, style) {
+            .Ok(()) => {
+                if !temporary {
+                    state.source_last = .Some(cand.clone())
+                }
+                found = .Some(cand)
+                break
+            }
+            .Err(code) => {
+                if code != ERROR_FILE_NOT_FOUND && code != ERROR_PATH_NOT_FOUND {
+                    set_err(code)
+                    return if code == ERROR_NOT_ENOUGH_MEMORY {
+                        DPROMPT_OUTOFMEMORY
+                    } else {
+                        DPROMPT_CANCEL
+                    }
+                }
+            }
+        }
+    }
+    let .Some(hit) = found else {
+        let err_code = if no_browse || (style & IDF_NOBROWSE) != 0u32 || SetupApiCoreHost.non_interactive_mode() {
+            ERROR_FILE_NOT_FOUND
+        } else {
+            ERROR_NOT_SUPPORTED
+        }
+        set_err(err_code)
+        return DPROMPT_CANCEL
+    }
+    let ulen = text_unit_len(hit, wide)
+    let .Ok(req64) = (try port_bytes.checked_add_u64(ulen, 1u64)) else {
+        set_err(ERROR_NOT_ENOUGH_MEMORY)
+        return DPROMPT_OUTOFMEMORY
+    }
+    let .Some(needed) = u64_to_u32(req64) else {
+        set_err(ERROR_NOT_ENOUGH_MEMORY)
+        return DPROMPT_OUTOFMEMORY
+    }
+    if required_va != 0u64 {
+        let _ = guest_write_u32(required_va, needed)
+    }
+    if out_va != 0u64 {
+        if capacity < needed {
+            set_err(ERROR_INSUFFICIENT_BUFFER)
+            return DPROMPT_BUFFERTOOSMALL
+        }
+        let raw = encode_text_units_bytes(hit, wide)
+        raw.push(0u8)
+        if wide { raw.push(0u8) }
+        let _ = guest_write_exact(out_va, raw.view_of())
+    }
+    DPROMPT_SUCCESS
+}

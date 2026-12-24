@@ -1,0 +1,1384 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/setupapi.rs and submodules.
+// Upstream Wine 12.0-rc2 dlls/setupapi/ and include/setupapi.h:
+// Copyright (C) 2000 Andreas Mohr for CodeWeavers, 2000 James Hatheway,
+// 2002, 2005 Alexandre Julliard for CodeWeavers, 2007 Juan Lang.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core state (`SetupApiCoreState`), synthetic dispatch band constants (Wave W2
+/// slot `0x0F`), Win32/SetupAPI status codes, owned guest-memory arena helpers,
+/// Win64 argument reader, and unaligned-safe (`align 1`) guest-memory, string,
+/// path, and GUID utilities for `win32_setupapi_core`.
+///
+/// All mutable state lives inside caller-owned `SetupApiCoreState` with an
+/// idempotent `.destroy()`. Zero new TLS or process-global slots are used
+/// (`LastError` reuses `win32_rt_base.tls_set_last_error`, fast TLS slot `3`),
+/// and zero top-byte `*_TAG: u64` constants are defined (all local handles stay
+/// in `0x00` top-byte space via dense monotonic `u32` counters).
+namespace win32_setupapi_core
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const SETUPAPI_DLL: str = "setupapi.dll"
+
+/// Default synthetic `FnPtr` dispatch base (Wave W2 slot `0x0F`, 16 MiB band
+/// `[0xFFFF_4000_0F00_0000, 0xFFFF_4000_1000_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_0F00_0000u64
+/// Byte stride between adjacent default dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Number of `setupapi.dll` exports registered by this package (`213`).
+pub const EXPORT_COUNT: u64 = 213u64
+/// Exclusive upper bound of the default synthetic dispatch range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+/// Number of `DataPtr` exports (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+
+/// Default Win32 guest directories and OS version (matching `crates/win32-rt`).
+pub const DEFAULT_WINDOWS_DIR: str = "C:\\Windows"
+pub const DEFAULT_SYSTEM_DIR: str = "C:\\Windows\\system32"
+pub const DEFAULT_OS_MAJOR: u32 = 10u32
+pub const DEFAULT_OS_MINOR: u32 = 0u32
+pub const DEFAULT_OS_BUILD: u32 = 19045u32
+
+/// Win64 constants and error codes (`winerror.h` / `setupapi.h`).
+pub const WIN32_FALSE: i32 = 0i32
+pub const WIN32_TRUE: i32 = 1i32
+pub const INVALID_HANDLE_VALUE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const MAX_PATH_CHARS: u64 = 260u64
+pub const MAX_GUEST_STR_LEN: u64 = 32_768u64
+pub const WIN64_STACK_ARG_BASE: u64 = 0x20u64
+
+pub const ERROR_SUCCESS: u32 = 0u32
+pub const ERROR_FILE_NOT_FOUND: u32 = 2u32
+pub const ERROR_PATH_NOT_FOUND: u32 = 3u32
+pub const ERROR_ACCESS_DENIED: u32 = 5u32
+pub const ERROR_INVALID_HANDLE: u32 = 6u32
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const ERROR_INVALID_DATA: u32 = 13u32
+pub const ERROR_OUTOFMEMORY: u32 = 14u32
+pub const ERROR_INVALID_DRIVE: u32 = 15u32
+pub const ERROR_READ_FAULT: u32 = 30u32
+pub const ERROR_SHARING_VIOLATION: u32 = 32u32
+pub const ERROR_NOT_SUPPORTED: u32 = 50u32
+pub const ERROR_FILE_EXISTS: u32 = 80u32
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const ERROR_BUFFER_OVERFLOW: u32 = 111u32
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120u32
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122u32
+pub const ERROR_INVALID_NAME: u32 = 123u32
+pub const ERROR_BUSY: u32 = 170u32
+pub const ERROR_ALREADY_EXISTS: u32 = 183u32
+pub const ERROR_FILENAME_EXCED_RANGE: u32 = 206u32
+pub const ERROR_FILE_TOO_LARGE: u32 = 223u32
+pub const ERROR_NO_MORE_ITEMS: u32 = 259u32
+pub const ERROR_DIRECTORY: u32 = 267u32
+pub const ERROR_ARITHMETIC_OVERFLOW: u32 = 534u32
+pub const ERROR_INVALID_FLAGS: u32 = 1004u32
+pub const ERROR_FILE_INVALID: u32 = 1006u32
+pub const ERROR_SERVICE_DOES_NOT_EXIST: u32 = 1060u32
+pub const ERROR_NOT_FOUND: u32 = 1168u32
+pub const ERROR_CANCELLED: u32 = 1223u32
+pub const ERROR_RETRY: u32 = 1237u32
+pub const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400u32
+pub const ERROR_WINDOW_OF_OTHER_THREAD: u32 = 1408u32
+pub const ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION: u32 = 1459u32
+pub const ERROR_INVALID_USER_BUFFER: u32 = 1784u32
+
+pub const ERROR_EXPECTED_SECTION_NAME: u32 = 0xE000_0000u32
+pub const ERROR_BAD_SECTION_NAME_LINE: u32 = 0xE000_0001u32
+pub const ERROR_SECTION_NAME_TOO_LONG: u32 = 0xE000_0002u32
+pub const ERROR_WRONG_INF_STYLE: u32 = 0xE000_0100u32
+pub const ERROR_SECTION_NOT_FOUND: u32 = 0xE000_0101u32
+pub const ERROR_LINE_NOT_FOUND: u32 = 0xE000_0102u32
+pub const ERROR_NO_BACKUP: u32 = 0xE000_0103u32
+pub const ERROR_NO_ASSOCIATED_CLASS: u32 = 0xE000_0200u32
+pub const ERROR_CLASS_MISMATCH: u32 = 0xE000_0201u32
+pub const ERROR_NO_DRIVER_SELECTED: u32 = 0xE000_0203u32
+pub const ERROR_INVALID_CLASS: u32 = 0xE000_0206u32
+pub const ERROR_DEVINFO_NOT_REGISTERED: u32 = 0xE000_0208u32
+pub const ERROR_NO_SUCH_DEVINST: u32 = 0xE000_020Bu32
+pub const ERROR_DI_DO_DEFAULT: u32 = 0xE000_020Eu32
+pub const ERROR_DI_NOFILECOPY: u32 = 0xE000_020Fu32
+pub const ERROR_DI_BAD_PATH: u32 = 0xE000_0214u32
+pub const ERROR_FILEQUEUE_LOCKED: u32 = 0xE000_0216u32
+pub const ERROR_BAD_SERVICE_INSTALLSECT: u32 = 0xE000_0217u32
+pub const ERROR_NO_CLASS_DRIVER_LIST: u32 = 0xE000_0218u32
+pub const ERROR_NO_COMPAT_DRIVERS: u32 = 0xE000_0228u32
+pub const ERROR_NO_CATALOG_FOR_OEM_INF: u32 = 0xE000_022Fu32
+pub const ERROR_NOT_AN_OEM_INF: u32 = 0xE000_023Cu32
+
+pub const S_OK_U32: u32 = 0u32
+pub const E_INVALIDARG_U32: u32 = 0x8007_0057u32
+
+pub const HKEY_CLASSES_ROOT: u64 = 0x8000_0000u64
+pub const HKEY_CURRENT_USER: u64 = 0x8000_0001u64
+pub const HKEY_LOCAL_MACHINE: u64 = 0x8000_0002u64
+pub const HKEY_USERS: u64 = 0x8000_0003u64
+pub const KEY_READ: u32 = 0x0002_0019u32
+pub const KEY_SET_VALUE: u32 = 0x0002u32
+pub const REG_NONE: u32 = 0u32
+pub const REG_SZ: u32 = 1u32
+pub const REG_EXPAND_SZ: u32 = 2u32
+pub const REG_BINARY: u32 = 3u32
+pub const REG_DWORD: u32 = 4u32
+pub const REG_MULTI_SZ: u32 = 7u32
+pub const REG_QWORD: u32 = 11u32
+
+pub const GUID_HIDCLASS: [u8; 16] = [
+    0xA0u8, 0x17u8, 0x5Au8, 0x74u8, 0xD3u8, 0x74u8, 0xD0u8, 0x11u8,
+    0xB6u8, 0xFEu8, 0x00u8, 0xA0u8, 0xC9u8, 0x0Fu8, 0x57u8, 0xDAu8,
+]
+pub const GUID_DEVCLASS_DISPLAY: [u8; 16] = [
+    0x68u8, 0xE9u8, 0x36u8, 0x4Du8, 0x25u8, 0xE3u8, 0xCEu8, 0x11u8,
+    0xBFu8, 0xC1u8, 0x08u8, 0x00u8, 0x2Bu8, 0xE1u8, 0x03u8, 0x18u8,
+]
+pub const GUID_ZERO: [u8; 16] = [0u8; 16]
+
+// Monotonic `0x00` top-byte local handle bases (zero `*_TAG` constants).
+priv const HANDLE_BASE_DISKSPACE: u64 = 0x0000_4453_0000_0000u64
+priv const HANDLE_BASE_QUEUE: u64 = 0x0000_4651_0000_0000u64
+priv const HANDLE_BASE_FILELOG: u64 = 0x0000_464C_0000_0000u64
+priv const HANDLE_BASE_INF: u64 = 0x0000_494E_0000_0000u64
+priv const MAX_LOCAL_HANDLE_ID: u32 = 0x7FFF_FFFFu32
+priv const GUEST_PAGE_FALLBACK: u64 = 0x1000u64
+priv const ARENA_SLAB_BYTES: u64 = 16_384u64
+
+/// Data export descriptor (this package currently exposes zero `DataPtr`s).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Win64 integer entry registers (`rcx`, `rdx`, `r8`, `r9`) and `rsp`.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+}
+
+/// Construct `Win64Args` from the Win64 `HostCall` integer registers and `rsp`.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Read the `k`-th Win64 stack argument (`[rsp + 0x20 + k * 8]`) unaligned-safely.
+pub fn Win64Args.stack_arg(a: Win64Args, k: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if a.rsp == 0u64 { return 0u64 }
+    let .Ok(slot_off) = (try port_bytes.checked_mul_u64(k, 8u64)) else { return 0u64 }
+    let .Ok(off) = (try port_bytes.checked_add_u64(WIN64_STACK_ARG_BASE, slot_off)) else { return 0u64 }
+    let .Ok(addr) = (try port_bytes.checked_add_u64(a.rsp, off)) else { return 0u64 }
+    guest_read_u64(addr) ?? 0u64
+}
+
+/// Read zero-based Win64 argument `index` (`0..=3` registers, `4+` stack).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => a.stack_arg(index - 4u64)
+    }
+}
+
+/// Read zero-based Win64 argument `index` masked to `u32`.
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+/// Owned bump arena of `PROT_RW` `vm_alloc` slabs for long-lived guest pointers
+/// (e.g. `pSetupGetField` cached UTF-16LE strings).
+pub struct GuestArena {
+    pub slabs: Vec<(u64, u64)>
+    pub cursor: u64
+    pub mapped_bytes: u64
+}
+
+priv fn GuestArena.new() -> GuestArena {
+    GuestArena { slabs: Vec.new(), cursor: 0u64, mapped_bytes: 0u64 }
+}
+
+/// Allocate `bytes` aligned to `align` (at least 8) from the owned arena.
+pub fn GuestArena.alloc(
+    mut arena: GuestArena,
+    bytes: u64,
+    align: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let eff_align = if align < 8u64 { 8u64 } else { align }
+    let need = if bytes == 0u64 { 2u64 } else { bytes }
+    let n = arena.slabs.len()
+    if n > 0u64 {
+        let slab = arena.slabs[n - 1u64]
+        if (try port_bytes.align_up_u64(arena.cursor, eff_align)) is .Ok(off) {
+            if (try port_bytes.checked_add_u64(off, need)) is .Ok(end) && end <= slab.1 {
+                arena.cursor = end
+                return .Some(slab.0 + off)
+            }
+        }
+    }
+    let ps = port_guest_mem.page_size()
+    let eff_ps = if ps == 0u64 { GUEST_PAGE_FALLBACK } else { ps }
+    let .Ok(padded) = (try port_bytes.checked_add_u64(need, eff_align)) else { return .None }
+    let want = if padded > ARENA_SLAB_BYTES { padded } else { ARENA_SLAB_BYTES }
+    let .Ok(len) = (try port_bytes.align_up_u64(want, eff_ps)) else { return .None }
+    let base = port_guest_mem.GuestMemSys.vm_alloc(0u64, len, port_guest_mem.PROT_RW, 0i32)
+    if base == 0u64 { return .None }
+    port_guest_mem.GuestMemSys.zero(base, len)
+    arena.slabs.push((base, len))
+    arena.cursor = need
+    arena.mapped_bytes += len
+    .Some(base)
+}
+
+/// Release every `vm_alloc` slab owned by `arena` (idempotent).
+pub fn GuestArena.destroy(mut arena: GuestArena) needs { port_guest_mem.GuestMemSys } {
+    for slab in arena.slabs {
+        if slab.0 != 0u64 && slab.1 != 0u64 {
+            let _ = port_guest_mem.GuestMemSys.vm_free(slab.0, slab.1)
+        }
+    }
+    arena.slabs.clear()
+    arena.cursor = 0u64
+    arena.mapped_bytes = 0u64
+}
+
+/// Allocate an individually-freeable guest mapping tracked in `state.allocs`.
+pub fn guest_vm_alloc(
+    mut state: SetupApiCoreState,
+    bytes: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let want = if bytes == 0u64 { 16u64 } else { bytes }
+    let ps = port_guest_mem.page_size()
+    let eff_ps = if ps == 0u64 { GUEST_PAGE_FALLBACK } else { ps }
+    let .Ok(len) = (try port_bytes.align_up_u64(want, eff_ps)) else { return .None }
+    let base = port_guest_mem.GuestMemSys.vm_alloc(0u64, len, port_guest_mem.PROT_RW, 0i32)
+    if base == 0u64 { return .None }
+    port_guest_mem.GuestMemSys.zero(base, len)
+    state.vm_allocs.insert(base, len)
+    .Some(base)
+}
+
+/// Free a single guest mapping created via `guest_vm_alloc`.
+pub fn guest_vm_free(
+    mut state: SetupApiCoreState,
+    base: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if base == 0u64 { return }
+    if state.vm_allocs.remove(base) is .Some(len) {
+        if len != 0u64 {
+            let _ = port_guest_mem.GuestMemSys.vm_free(base, len)
+        }
+    }
+}
+
+/// Allocate an unmanaged temporary scratch page pair (caller must pair with
+/// `scratch_vm_free` before returning).
+pub fn scratch_vm_alloc(bytes: u64) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    let want = if bytes == 0u64 { 16u64 } else { bytes }
+    let ps = port_guest_mem.page_size()
+    let eff_ps = if ps == 0u64 { GUEST_PAGE_FALLBACK } else { ps }
+    let .Ok(len) = (try port_bytes.align_up_u64(want, eff_ps)) else { return .None }
+    let base = port_guest_mem.GuestMemSys.vm_alloc(0u64, len, port_guest_mem.PROT_RW, 0i32)
+    if base == 0u64 { return .None }
+    port_guest_mem.GuestMemSys.zero(base, len)
+    .Some((base, len))
+}
+
+/// Free a temporary scratch mapping returned by `scratch_vm_alloc`.
+pub fn scratch_vm_free(base: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if base != 0u64 && len != 0u64 {
+        let _ = port_guest_mem.GuestMemSys.vm_free(base, len)
+    }
+}
+
+/// Owned, global-free subsystem state for `win32_setupapi_core`.
+pub struct SetupApiCoreState {
+    pub destroyed: bool
+    pub arena: GuestArena
+    pub vm_allocs: Map<u64, u64>
+    // Monotonic local IDs (`1..=MAX_LOCAL_HANDLE_ID`, top byte `0x00`).
+    pub next_disk_id: u32
+    pub next_queue_id: u32
+    pub next_log_id: u32
+    pub next_inf_id: u32
+    pub next_cookie: u64
+    // Subsystems (stored in dense vectors + handle-to-slot maps for in-place mutation).
+    pub disk_lists: Vec<DiskSpaceList>
+    pub disk_index: Map<u64, u64>
+    pub queues: Vec<FileQueue>
+    pub queue_index: Map<u64, u64>
+    pub default_cb_contexts: Map<u64, DefaultQueueCtx>
+    pub platform_override: Option<str>
+    pub source_list: Option<SourceListState>
+    pub source_last: Option<str>
+    pub source_snap_ansi: Map<u64, SourceSnapshot>
+    pub source_snap_wide: Map<u64, SourceSnapshot>
+    pub inf_handles: Vec<InfHandleEntry>
+    pub inf_index: Map<u64, u64>
+    pub inf_user_dirs: Map<u64, Map<u32, str>>
+    pub file_logs: Vec<FileLogEntry>
+    pub file_log_index: Map<u64, u64>
+    pub driver_lists: Vec<DriverScopeEntry>
+    pub driver_scope_index: Map<(u64, u64), u64>
+    pub active_searches: Map<u64, ActiveSearch>
+    pub selecting_threads: Set<u64>
+    pub oem_prompt_active: bool
+    pub runonce_nodes: Vec<RunOnceOwned>
+    pub runonce_bytes: u64
+    pub text_owners: Map<u64, TextBufOwner>
+}
+
+/// Construct a fresh, empty `SetupApiCoreState`.
+pub fn SetupApiCoreState.new() -> SetupApiCoreState {
+    SetupApiCoreState {
+        destroyed: false
+        arena: GuestArena.new()
+        vm_allocs: Map.new()
+        next_disk_id: 1u32
+        next_queue_id: 1u32
+        next_log_id: 1u32
+        next_inf_id: 1u32
+        next_cookie: 1u64
+        disk_lists: Vec.new()
+        disk_index: Map.new()
+        queues: Vec.new()
+        queue_index: Map.new()
+        default_cb_contexts: Map.new()
+        platform_override: .None
+        source_list: .None
+        source_last: .None
+        source_snap_ansi: Map.new()
+        source_snap_wide: Map.new()
+        inf_handles: Vec.new()
+        inf_index: Map.new()
+        inf_user_dirs: Map.new()
+        file_logs: Vec.new()
+        file_log_index: Map.new()
+        driver_lists: Vec.new()
+        driver_scope_index: Map.new()
+        active_searches: Map.new()
+        selecting_threads: Set.new()
+        oem_prompt_active: false
+        runonce_nodes: Vec.new()
+        runonce_bytes: 0u64
+        text_owners: Map.new()
+    }
+}
+
+/// Release all owned tables and `vm_alloc` guest mappings. Idempotent.
+pub fn SetupApiCoreState.destroy(
+    mut state: SetupApiCoreState,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return }
+    state.destroyed = true
+    state.arena.destroy()
+    let bases: Vec<u64> = Vec.new()
+    let keys = state.vm_allocs.keys_view()
+    for i in 0u64..keys.len() {
+        bases.push(keys[i])
+    }
+    for base in bases {
+        if state.vm_allocs.remove(base) is .Some(len) && base != 0u64 && len != 0u64 {
+            let _ = port_guest_mem.GuestMemSys.vm_free(base, len)
+        }
+    }
+    state.disk_lists.clear()
+    state.disk_index = Map.new()
+    state.queues.clear()
+    state.queue_index = Map.new()
+    state.default_cb_contexts = Map.new()
+    state.platform_override = .None
+    state.source_list = .None
+    state.source_last = .None
+    state.source_snap_ansi = Map.new()
+    state.source_snap_wide = Map.new()
+    state.inf_handles.clear()
+    state.inf_index = Map.new()
+    state.inf_user_dirs = Map.new()
+    state.file_logs.clear()
+    state.file_log_index = Map.new()
+    state.driver_lists.clear()
+    state.driver_scope_index = Map.new()
+    state.active_searches = Map.new()
+    state.selecting_threads = Set.new()
+    state.oem_prompt_active = false
+    state.runonce_nodes.clear()
+    state.runonce_bytes = 0u64
+    state.text_owners = Map.new()
+}
+
+/// Return `true` iff `.destroy()` has already been called on `state`.
+pub fn SetupApiCoreState.is_destroyed(state: SetupApiCoreState) -> bool {
+    state.destroyed
+}
+
+/// Return the next monotonic non-zero cookie (`>= 1`).
+pub fn alloc_cookie(mut state: SetupApiCoreState) -> u64 {
+    let c = state.next_cookie
+    state.next_cookie += 1u64
+    c
+}
+
+/// Allocate a local `HDSKSPC` handle (`0x00` top byte).
+pub fn alloc_disk_handle(mut state: SetupApiCoreState) -> Option<u64> {
+    if state.next_disk_id >= MAX_LOCAL_HANDLE_ID { return .None }
+    let id = state.next_disk_id
+    state.next_disk_id += 1u32
+    .Some(HANDLE_BASE_DISKSPACE + id.to_u64())
+}
+
+/// Allocate a local `HSPFILEQ` handle (`0x00` top byte).
+pub fn alloc_queue_handle(mut state: SetupApiCoreState) -> Option<u64> {
+    if state.next_queue_id >= MAX_LOCAL_HANDLE_ID { return .None }
+    let id = state.next_queue_id
+    state.next_queue_id += 1u32
+    .Some(HANDLE_BASE_QUEUE + id.to_u64())
+}
+
+/// Allocate a local `HSPFILELOG` handle (`0x00` top byte).
+pub fn alloc_log_handle(mut state: SetupApiCoreState) -> Option<u64> {
+    if state.next_log_id >= MAX_LOCAL_HANDLE_ID { return .None }
+    let id = state.next_log_id
+    state.next_log_id += 1u32
+    .Some(HANDLE_BASE_FILELOG + id.to_u64())
+}
+
+/// Allocate a local `HINF` handle/file ID (`0x00` top byte).
+pub fn alloc_inf_id(mut state: SetupApiCoreState) -> Option<u64> {
+    if state.next_inf_id >= MAX_LOCAL_HANDLE_ID { return .None }
+    let id = state.next_inf_id
+    state.next_inf_id += 1u32
+    .Some(HANDLE_BASE_INF + id.to_u64())
+}
+
+// ---------------------------------------------------------------------------
+// Scalar, error, and unaligned-safe guest-memory helpers
+// ---------------------------------------------------------------------------
+
+pub fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+pub fn low_u16(v: u64) -> u16 { (v & 0xFFFFu64).to_u16() }
+pub fn low_u8(v: u64) -> u8 { (v & 0xFFu64).to_u8() }
+pub fn low_i32(v: u64) -> i32 { low_u32(v).cast_signed() }
+
+pub fn set_err(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+pub fn get_err() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+pub fn finish_bool(err_code: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    set_err(err_code)
+    if err_code == 0u32 { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+pub fn finish_err_only(err_code: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if err_code == 0u32 {
+        WIN32_TRUE
+    } else {
+        set_err(err_code)
+        WIN32_FALSE
+    }
+}
+
+pub fn win32_to_hresult(error: u32) -> u32 {
+    if error.cast_signed() <= 0i32 {
+        error
+    } else {
+        0x8007_0000u32 | (error & 0xFFFFu32)
+    }
+}
+
+pub fn u64_to_u32(v: u64) -> Option<u32> {
+    if v > std.u32.MAX.to_u64() { .None } else { .Some(low_u32(v)) }
+}
+
+/// Return `true` iff `[base, base + len)` is non-null (for `len > 0`) and does not wrap `u64`.
+pub fn checked_va_span(base: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if base == 0u64 { return false }
+    (try port_bytes.checked_add_u64(base, len)).is_ok()
+}
+
+pub fn mem_accessible(addr: u64, len: u64, write: bool) -> bool needs { SetupApiCoreHost } {
+    if len == 0u64 { return true }
+    if !checked_va_span(addr, len) { return false }
+    SetupApiCoreHost.check_memory(addr, len, write)
+}
+
+pub fn guest_read_exact(va: u64, mut dst: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if dst.len() == 0u64 { return true }
+    if !checked_va_span(va, dst.len()) { return false }
+    (try port_guest_mem.read_into(va, mut dst)).is_ok()
+}
+
+pub fn guest_write_exact(va: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if src.len() == 0u64 { return true }
+    if !checked_va_span(va, src.len()) { return false }
+    (try port_guest_mem.write_from(va, src)).is_ok()
+}
+
+pub fn guest_read_u16(va: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 2] = [0u8; 2]
+    if !guest_read_exact(va, mut buf) { return .None }
+    .Some(std.bytes.load_u16_le(buf, 0u64))
+}
+
+pub fn guest_write_u16(va: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 2] = [0u8; 2]
+    std.bytes.store_u16_le_slice(mut buf, 0u64, v)
+    guest_write_exact(va, buf)
+}
+
+pub fn guest_read_u32(va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 4] = [0u8; 4]
+    if !guest_read_exact(va, mut buf) { return .None }
+    .Some(std.bytes.load_u32_le(buf, 0u64))
+}
+
+pub fn guest_write_u32(va: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut buf, 0u64, v)
+    guest_write_exact(va, buf)
+}
+
+pub fn guest_read_u64(va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 8] = [0u8; 8]
+    if !guest_read_exact(va, mut buf) { return .None }
+    .Some(std.bytes.load_u64_le(buf, 0u64))
+}
+
+pub fn guest_write_u64(va: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut buf, 0u64, v)
+    guest_write_exact(va, buf)
+}
+
+pub fn guest_read_bytes_vec(va: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return .Some(Vec.new()) }
+    if !checked_va_span(va, len) { return .None }
+    let out = Vec.with_capacity(len)
+    for _ in 0u64..len { out.push(0u8) }
+    if (try port_guest_mem.read_into(va, mut out.view_of_mut())).is_err() {
+        return .None
+    }
+    .Some(out)
+}
+
+pub fn guest_read_str(va: u64, wide: bool) -> Option<str> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if va == 0u64 { return .None }
+    if !mem_accessible(va, if wide { 2u64 } else { 1u64 }, false) { return .None }
+    if wide {
+        match (try win32_rt_base.read_wstr_u16_lossy(va, MAX_GUEST_STR_LEN)) {
+            .Ok(s) => .Some(s)
+            .Err(_) => .None
+        }
+    } else {
+        match (try win32_rt_base.read_cstr_u8_lossy(va, MAX_GUEST_STR_LEN)) {
+            .Ok(s) => .Some(s)
+            .Err(_) => .None
+        }
+    }
+}
+
+pub fn guest_read_str_nonempty(va: u64, wide: bool) -> Option<str> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let .Some(s) = guest_read_str(va, wide) else { return .None }
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+/// Read raw NUL-terminated UTF-16LE code units (without trailing NUL), bounded by `max_units`.
+pub fn guest_read_wide_units(va: u64, max_units: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if va == 0u64 { return .None }
+    let out: Vec<u16> = Vec.new()
+    let last_page = std.u64.MAX
+    for i in 0u64..max_units {
+        let .Ok(off) = (try port_bytes.checked_mul_u64(i, 2u64)) else { return .None }
+        let .Ok(addr) = (try port_bytes.checked_add_u64(va, off)) else { return .None }
+        let page = addr >> 12u64
+        if page != last_page || ((addr + 1u64) >> 12u64) != page {
+            if !mem_accessible(addr, 2u64, false) { return .None }
+            last_page = page
+        }
+        let .Some(u) = guest_read_u16(addr) else { return .None }
+        if u == 0u16 { return .Some(out) }
+        out.push(u)
+    }
+    .None
+}
+
+/// Write raw UTF-16LE code units to `va` (no implicit NUL added).
+pub fn guest_write_wide_units(va: u64, units: [u16]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = units.len()
+    if n == 0u64 { return true }
+    let buf = std.bytes.Bytes.with_capacity(n * 2u64)
+    for i in 0u64..n { buf.push_u16_le(units[i]) }
+    guest_write_exact(va, buf.view_of())
+}
+
+/// Encode `text` into UTF-16LE code units (without NUL).
+pub fn str_to_wide_units(text: str) -> Vec<u16> {
+    let b = std.bytes.Bytes.with_capacity(text.len() * 2u64)
+    port_bytes.encode_utf16_le_into(text, mut b)
+    let raw = b.view_of()
+    let count = raw.len() / 2u64
+    let out = Vec.with_capacity(count)
+    for i in 0u64..count {
+        out.push(std.bytes.load_u16_le(raw, i * 2u64))
+    }
+    out
+}
+
+/// Decode UTF-16LE code units (lossy) to UTF-8 `str`.
+pub fn wide_units_to_str(units: [u16]) -> str {
+    let n = units.len()
+    let b = std.bytes.Bytes.with_capacity(n * 2u64)
+    for i in 0u64..n { b.push_u16_le(units[i]) }
+    (try port_bytes.decode_utf16_le_lossy(b.view_of())).ok() ?? ""
+}
+
+/// Encode `text` as UTF-16LE bytes (when `wide`) or UTF-8 bytes (when `!wide`),
+/// without a trailing NUL.
+pub fn encode_text_units_bytes(text: str, wide: bool) -> Vec<u8> {
+    if wide {
+        let b = std.bytes.Bytes.with_capacity(text.len() * 2u64)
+        port_bytes.encode_utf16_le_into(text, mut b)
+        std.bytes.Bytes.into_vec(move b)
+    } else {
+        std.bytes.of_str(text)
+    }
+}
+
+pub fn text_unit_len(text: str, wide: bool) -> u64 {
+    if wide { win32_rt_base.utf16_code_unit_len(text) } else { text.len() }
+}
+
+/// Write a NUL-terminated ANSI/UTF-16 string following SetupAPI's `emit_string`
+/// contract: always reports `*needed = len + 1` (in code units); returns `0`
+/// (success) when `dst == 0` (size probe); returns `ERROR_INSUFFICIENT_BUFFER`
+/// when `dst != 0 && cap < len + 1`.
+pub fn emit_string_out(
+    text: str,
+    dst: u64,
+    cap: u32,
+    needed: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let unit_len = text_unit_len(text, wide)
+    let .Ok(req64) = (try port_bytes.checked_add_u64(unit_len, 1u64)) else { return ERROR_NOT_ENOUGH_MEMORY }
+    let .Some(req) = u64_to_u32(req64) else { return ERROR_NOT_ENOUGH_MEMORY }
+    if needed != 0u64 {
+        if !mem_accessible(needed, 4u64, true) || !guest_write_u32(needed, req) {
+            return ERROR_INVALID_PARAMETER
+        }
+    }
+    if dst == 0u64 { return ERROR_SUCCESS }
+    if cap < req { return ERROR_INSUFFICIENT_BUFFER }
+    let stride = if wide { 2u64 } else { 1u64 }
+    let .Ok(nbytes) = (try port_bytes.checked_mul_u64(req64, stride)) else { return ERROR_NOT_ENOUGH_MEMORY }
+    if !mem_accessible(dst, nbytes, true) { return ERROR_INVALID_USER_BUFFER }
+    let ok = if wide {
+        (try win32_rt_base.write_wstr_u16(dst, cap.to_u64(), text)).is_ok()
+    } else {
+        (try win32_rt_base.write_cstr_u8(dst, cap.to_u64(), text)).is_ok()
+    }
+    if ok { ERROR_SUCCESS } else { ERROR_INVALID_USER_BUFFER }
+}
+
+/// Write a NUL-terminated string following `devices::write_text` contract:
+/// returns `ERROR_INSUFFICIENT_BUFFER` when `dst == 0 || cap < len + 1`.
+pub fn emit_string_require_buf(
+    text: str,
+    dst: u64,
+    cap: u32,
+    needed: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let unit_len = text_unit_len(text, wide)
+    let .Ok(req64) = (try port_bytes.checked_add_u64(unit_len, 1u64)) else { return ERROR_INVALID_DATA }
+    let .Some(req) = u64_to_u32(req64) else { return ERROR_INVALID_DATA }
+    if needed != 0u64 && !mem_accessible(needed, 4u64, true) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let stride = if wide { 2u64 } else { 1u64 }
+    if dst != 0u64 && cap >= req {
+        let .Ok(nbytes) = (try port_bytes.checked_mul_u64(req64, stride)) else { return ERROR_INVALID_DATA }
+        if !mem_accessible(dst, nbytes, true) { return ERROR_INVALID_USER_BUFFER }
+    }
+    if needed != 0u64 {
+        let _ = guest_write_u32(needed, req)
+    }
+    if dst == 0u64 || cap < req { return ERROR_INSUFFICIENT_BUFFER }
+    let ok = if wide {
+        (try win32_rt_base.write_wstr_u16(dst, cap.to_u64(), text)).is_ok()
+    } else {
+        (try win32_rt_base.write_cstr_u8(dst, cap.to_u64(), text)).is_ok()
+    }
+    if ok { ERROR_SUCCESS } else { ERROR_INVALID_USER_BUFFER }
+}
+
+/// Empty-sequence terminator policy for `emit_multisz_out`.
+@derive(Copy, Eq, Show)
+pub enum MultiSzEmpty {
+    SingleNul
+    DoubleNul
+}
+
+/// Write a `MULTI_SZ` sequence (each element terminated by NUL, plus trailing NUL;
+/// empty slice encodes as a single NUL unit unless `empty_mode` is `.DoubleNul`).
+pub fn emit_multisz_out(
+    items: [str],
+    empty_mode: MultiSzEmpty,
+    dst: u64,
+    cap: u32,
+    needed: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let double_empty = empty_mode == .DoubleNul
+    let out = std.bytes.Bytes.new()
+    let units: u64 = 0u64
+    for i in 0u64..items.len() {
+        let item = items[i]
+        let ulen = text_unit_len(item, wide)
+        let .Ok(next) = (try port_bytes.checked_add_u64(units, ulen + 1u64)) else { return ERROR_NOT_ENOUGH_MEMORY }
+        units = next
+        if wide {
+            port_bytes.encode_utf16_le_into(item, mut out)
+            out.push_u16_le(0u16)
+        } else {
+            out.push_str(item)
+            out.push_byte(0u8)
+        }
+    }
+    if items.len() == 0u64 && double_empty {
+        units += 1u64
+        if wide { out.push_u16_le(0u16) } else { out.push_byte(0u8) }
+    }
+    let .Ok(req64) = (try port_bytes.checked_add_u64(units, 1u64)) else { return ERROR_NOT_ENOUGH_MEMORY }
+    let .Some(req) = u64_to_u32(req64) else { return ERROR_NOT_ENOUGH_MEMORY }
+    if wide { out.push_u16_le(0u16) } else { out.push_byte(0u8) }
+    if needed != 0u64 {
+        if !mem_accessible(needed, 4u64, true) || !guest_write_u32(needed, req) {
+            return ERROR_INVALID_PARAMETER
+        }
+    }
+    if dst == 0u64 { return ERROR_SUCCESS }
+    if cap < req { return ERROR_INSUFFICIENT_BUFFER }
+    let raw = out.view_of()
+    if !mem_accessible(dst, raw.len(), true) { return ERROR_INVALID_USER_BUFFER }
+    if guest_write_exact(dst, raw) { ERROR_SUCCESS } else { ERROR_INVALID_USER_BUFFER }
+}
+
+/// Write a raw byte slice `data` following `emit` semantics (`dst == 0` probes size).
+pub fn emit_bytes_out(
+    data: [u8],
+    dst: u64,
+    cap: u32,
+    needed: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let .Some(req) = u64_to_u32(data.len()) else { return ERROR_NOT_ENOUGH_MEMORY }
+    if needed != 0u64 {
+        if !mem_accessible(needed, 4u64, true) || !guest_write_u32(needed, req) {
+            return ERROR_INVALID_PARAMETER
+        }
+    }
+    if dst == 0u64 { return ERROR_SUCCESS }
+    if cap < req { return ERROR_INSUFFICIENT_BUFFER }
+    if !mem_accessible(dst, data.len(), true) { return ERROR_INVALID_USER_BUFFER }
+    if guest_write_exact(dst, data) { ERROR_SUCCESS } else { ERROR_INVALID_USER_BUFFER }
+}
+
+// ---------------------------------------------------------------------------
+// ASCII, UTF-16, string, path, GUID, and wide-integer helpers
+// ---------------------------------------------------------------------------
+
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+pub fn is_ascii_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+pub fn is_ascii_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+pub fn is_ascii_hex(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+pub fn hex_digit_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(10u8 + (b - 'a')) }
+    if b >= 'A' && b <= 'F' { return .Some(10u8 + (b - 'A')) }
+    .None
+}
+
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+pub fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n { out.push_byte(ascii_lower_byte(s.byte(i))) }
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? s.clone()
+}
+
+pub fn ascii_upper(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n { out.push_byte(ascii_upper_byte(s.byte(i))) }
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? s.clone()
+}
+
+pub fn eq_ci(a: str, b: str) -> bool {
+    win32_rt_base.ascii_eq_ignore_case(a, b)
+}
+
+pub fn ends_with_ci(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    let off = s.len() - suffix.len()
+    for i in 0u64..suffix.len() {
+        if ascii_lower_byte(s.byte(off + i)) != ascii_lower_byte(suffix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn starts_with_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0u64..prefix.len() {
+        if ascii_lower_byte(s.byte(i)) != ascii_lower_byte(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn u16_lower_ascii(u: u16) -> u16 {
+    if u >= 0x41u16 && u <= 0x5Au16 { u + 32u16 } else { u }
+}
+
+pub fn wide_eq_ci(a: [u16], b: [u16]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if u16_lower_ascii(a[i]) != u16_lower_ascii(b[i]) { return false }
+    }
+    true
+}
+
+pub fn wide_eq_str_ci(a: [u16], b: str) -> bool {
+    let bu = str_to_wide_units(b)
+    wide_eq_ci(a, bu.view_of())
+}
+
+pub fn bytes_to_str_lossy_or_clone(raw: [u8]) -> str {
+    match (try std.text.from_utf8_slice(raw)) {
+        .Ok(s) => s
+        .Err(_) => {
+            let out = std.bytes.Bytes.with_capacity(raw.len())
+            for i in 0u64..raw.len() {
+                let b = raw[i]
+                if b < 0x80u8 { out.push_byte(b) } else { out.push_str("\u{FFFD}") }
+            }
+            (try std.bytes.Bytes.into_str(move out)).ok() ?? ""
+        }
+    }
+}
+
+pub fn str_slice_bytes(s: str, start: u64, end: u64) -> str {
+    if start >= end || start >= s.len() { return "" }
+    let hi = if end > s.len() { s.len() } else { end }
+    s[start..hi].clone()
+}
+
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0x0Bu8 || b == 0x0Cu8
+}
+
+pub fn trim_ascii_start(s: str) -> str {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n && is_ascii_ws(s.byte(i)) { i += 1u64 }
+    str_slice_bytes(s, i, n)
+}
+
+pub fn trim_ascii_end(s: str) -> str {
+    let n = s.len()
+    while n > 0u64 && is_ascii_ws(s.byte(n - 1u64)) { n -= 1u64 }
+    str_slice_bytes(s, 0u64, n)
+}
+
+pub fn trim_ascii(s: str) -> str {
+    trim_ascii_end(trim_ascii_start(s))
+}
+
+pub fn trim_end_seps(s: str) -> str {
+    let n = s.len()
+    while n > 0u64 && (s.byte(n - 1u64) == '\\' || s.byte(n - 1u64) == '/') { n -= 1u64 }
+    str_slice_bytes(s, 0u64, n)
+}
+
+pub fn trim_start_seps(s: str) -> str {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n && (s.byte(i) == '\\' || s.byte(i) == '/') { i += 1u64 }
+    str_slice_bytes(s, i, n)
+}
+
+pub fn trim_end_backslashes(s: str) -> str {
+    let n = s.len()
+    while n > 0u64 && s.byte(n - 1u64) == '\\' { n -= 1u64 }
+    str_slice_bytes(s, 0u64, n)
+}
+
+pub fn trim_start_backslashes(s: str) -> str {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n && s.byte(i) == '\\' { i += 1u64 }
+    str_slice_bytes(s, i, n)
+}
+
+pub fn rfind_sep(s: str) -> Option<u64> {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        let b = s.byte(i)
+        if b == '\\' || b == '/' { return .Some(i) }
+    }
+    .None
+}
+
+pub fn rfind_byte(s: str, ch: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == ch { return .Some(i) }
+    }
+    .None
+}
+
+pub fn find_byte(s: str, ch: u8) -> Option<u64> {
+    for i in 0u64..s.len() {
+        if s.byte(i) == ch { return .Some(i) }
+    }
+    .None
+}
+
+pub fn str_contains_byte(s: str, ch: u8) -> bool { find_byte(s, ch).is_some() }
+
+pub fn str_has_control(s: str) -> bool {
+    for c in s.chars() {
+        if c < 0x20u32 || (c >= 0x7Fu32 && c <= 0x9Fu32) { return true }
+    }
+    false
+}
+
+pub fn path_join(dir: str, file: str) -> str {
+    if dir.is_empty() { return file.clone() }
+    if file.is_empty() { return dir.clone() }
+    let lhs = trim_end_seps(dir)
+    let rhs = trim_start_seps(file)
+    "${lhs}\\${rhs}"
+}
+
+pub fn path_basename(s: str) -> str {
+    match rfind_sep(s) {
+        .Some(idx) => str_slice_bytes(s, idx + 1u64, s.len())
+        .None => s.clone()
+    }
+}
+
+pub fn path_rsplit_once(s: str) -> Option<(str, str)> {
+    let .Some(idx) = rfind_sep(s) else { return .None }
+    .Some((str_slice_bytes(s, 0u64, idx), str_slice_bytes(s, idx + 1u64, s.len())))
+}
+
+pub fn path_rsplit_once_bs(s: str) -> Option<(str, str)> {
+    let .Some(idx) = rfind_byte(s, '\\') else { return .None }
+    .Some((str_slice_bytes(s, 0u64, idx), str_slice_bytes(s, idx + 1u64, s.len())))
+}
+
+/// Validate a single Windows path component (rejects separators, wildcards, `%`,
+/// control chars, and trailing `.` or `' '`).
+pub fn valid_component(name: str) -> bool {
+    if name.is_empty() { return false }
+    let last = name.byte(name.len() - 1u64)
+    if last == '.' || last == ' ' { return false }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b == '/' || b == '\\' || b == ':' || b == '*' || b == '?'
+            || b == '"' || b == '<' || b == '>' || b == '|' || b == '%'
+        {
+            return false
+        }
+    }
+    !str_has_control(name)
+}
+
+/// Validate that `guest` is an absolute drive-letter path (`X:\...`) whose
+/// components all satisfy `valid_component`.
+pub fn is_valid_mapped_guest_path(guest: str) -> bool {
+    let n = guest.len()
+    if n < 3u64 || !is_ascii_alpha(guest.byte(0u64)) || guest.byte(1u64) != ':' || guest.byte(2u64) != '\\' {
+        return false
+    }
+    if n == 3u64 { return true }
+    let parts = str_slice_bytes(guest, 3u64, n).split("\\")
+    for i in 0u64..parts.len() {
+        if !valid_component(parts[i]) { return false }
+    }
+    true
+}
+
+/// Fallback absolute Windows path normalizer used only by `Unavailable`.
+pub fn fallback_abs_win_path(raw: str) -> str {
+    match (try win32_rt_base.normalize_win_path(raw, "C:\\")) {
+        .Ok(p) => p
+        .Err(_) => raw.replace("/", "\\")
+    }
+}
+
+/// Parse a braced or unbraced Windows GUID string into 16 mixed-endian bytes.
+pub fn parse_guid_bytes(text: str) -> Option<[u8; 16]> {
+    let t = trim_ascii(text)
+    if t.len() == 38u64 && t.byte(0u64) == '{' && t.byte(37u64) == '}' {
+        t = str_slice_bytes(t, 1u64, 37u64)
+    }
+    if t.len() != 36u64 { return .None }
+    match (try port_bytes.Guid.parse(t)) {
+        .Ok(g) => .Some(g.to_le_bytes())
+        .Err(_) => .None
+    }
+}
+
+pub fn guid_eq(a: [u8; 16], b: [u8; 16]) -> bool {
+    for i in 0u64..16u64 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Parse unsigned integer in base 10 or 16 (`0x` prefix).
+pub fn parse_u32_radix(raw: str, radix: u32) -> Option<u32> {
+    if raw.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..raw.len() {
+        let .Some(d) = hex_digit_val(raw.byte(i)) else { return .None }
+        if d.to_u32() >= radix { return .None }
+        acc = acc * radix.to_u64() + d.to_u64()
+        if acc > std.u32.MAX.to_u64() { return .None }
+    }
+    .Some(low_u32(acc))
+}
+
+/// Parse an INF integer (base 10, `0x` hex, or leading-`-` signed `i32`).
+pub fn parse_inf_u32(value: str) -> Option<u32> {
+    let raw = trim_ascii(value)
+    if raw.len() >= 2u64 && raw.byte(0u64) == '0' && (raw.byte(1u64) == 'x' || raw.byte(1u64) == 'X') {
+        return parse_u32_radix(str_slice_bytes(raw, 2u64, raw.len()), 16u32)
+    }
+    if !raw.is_empty() && raw.byte(0u64) == '-' {
+        let parsed_i: Option<i64> = try std.num.parse_i64(raw)
+        let .Some(n) = parsed_i else { return .None }
+        if n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64() { return .None }
+        return .Some((n.cast_unsigned() & 0xFFFF_FFFFu64).to_u32())
+    }
+    parse_u32_radix(raw, 10u32)
+}
+
+/// Parse an INF `SetupGetIntField`-style saturating integer (hex/octal/decimal).
+pub fn parse_setup_int(value: str) -> Option<i32> {
+    if value.is_empty() { return .Some(0i32) }
+    let v = trim_ascii_start(value)
+    if v.is_empty() { return .None }
+    let neg = v.byte(0u64) == '-'
+    let digits = if v.byte(0u64) == '+' || v.byte(0u64) == '-' {
+        str_slice_bytes(v, 1u64, v.len())
+    } else {
+        v
+    }
+    let radix: i64 = 10i64
+    let body = digits.clone()
+    if digits.len() >= 2u64 && digits.byte(0u64) == '0' && (digits.byte(1u64) == 'x' || digits.byte(1u64) == 'X') {
+        radix = 16i64
+        body = str_slice_bytes(digits, 2u64, digits.len())
+    } else if !digits.is_empty() && digits.byte(0u64) == '0' {
+        radix = 8i64
+    }
+    if body.is_empty() { return .None }
+    let n: i64 = 0i64
+    for i in 0u64..body.len() {
+        let .Some(d) = hex_digit_val(body.byte(i)) else { return .None }
+        if d.to_i64() >= radix { return .None }
+        let delta = if neg { -d.to_i64() } else { d.to_i64() }
+        n = n * radix + delta
+        if n > std.i32.MAX.to_i64() { n = std.i32.MAX.to_i64() }
+        if n < std.i32.MIN.to_i64() { n = std.i32.MIN.to_i64() }
+    }
+    .Some((n.cast_unsigned() & 0xFFFF_FFFFu64).to_u32().cast_signed())
+}
+
+/// Format `v` as lowercase hexadecimal without `0x` prefix.
+pub fn format_hex_u32(v: u32) -> str {
+    if v == 0u32 { return "0" }
+    let digits: Vec<u8> = Vec.with_capacity(8u64)
+    let x = v
+    while x > 0u32 {
+        let nib = (x & 0xFu32).to_u8()
+        digits.push(if nib < 10u8 { '0' + nib } else { 'a' + (nib - 10u8) })
+        x = x >> 4u32
+    }
+    let out = std.bytes.Bytes.with_capacity(digits.len())
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? "0"
+}
+
+/// Minimal exact signed 128-bit accumulator (Blood `0.0.21` has no `i128` primitive)
+/// for order-independent disk-space summation.
+@derive(Copy, Default, Eq, Show)
+pub struct I128Acc {
+    pub lo: u64 = 0u64
+    pub hi: i64 = 0i64
+}
+
+/// Add a signed 64-bit integer to `acc` (two's-complement 128-bit).
+@overflow(wrap)
+pub fn I128Acc.add_i64(acc: I128Acc, delta: i64) -> I128Acc {
+    let du = delta.cast_unsigned()
+    let new_lo = acc.lo + du
+    let carry: i64 = if new_lo < acc.lo { 1i64 } else { 0i64 }
+    let ext: i64 = if delta < 0i64 { -1i64 } else { 0i64 }
+    I128Acc { lo: new_lo, hi: acc.hi + ext + carry }
+}
+
+/// Narrow `acc` to `i64` if representable without overflow.
+pub fn I128Acc.to_i64(acc: I128Acc) -> Option<i64> {
+    let v = acc.lo.cast_signed()
+    let expected_hi: i64 = if v < 0i64 { -1i64 } else { 0i64 }
+    if acc.hi == expected_hi { .Some(v) } else { .None }
+}
+
+/// Shared `MAX_PLAN_BYTES` budget (`64 MiB`) matching `file_sections.rs`.
+pub const MAX_PLAN_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+pub fn account_plan_bytes(mut total: u64, add: u64) -> u32 {
+    let .Ok(next) = (try port_bytes.checked_add_u64(total, add)) else { return ERROR_NOT_ENOUGH_MEMORY }
+    if next > MAX_PLAN_BYTES { return ERROR_NOT_ENOUGH_MEMORY }
+    total = next
+    ERROR_SUCCESS
+}
+
+/// Compute `file_name` compressed fallback candidates (`foo.dl_`, `foo.dl$`)
+/// matching `compression::locate`.
+pub fn locate_compressed_candidates(source: str, compressed: bool) -> Vec<str> needs { SetupApiCoreHost } {
+    let out: Vec<str> = Vec.new()
+    if source.is_empty() { return out }
+    let abs = SetupApiCoreHost.path_absolute(source)
+    out.push(abs.clone())
+    if !compressed { return out }
+    let last_sep = abs.len()
+    let start: u64 = 0u64
+    let i = abs.len()
+    while i > 0u64 {
+        i -= 1u64
+        let b = abs.byte(i)
+        if b == '\\' || b == ':' {
+            start = i + 1u64
+            break
+        }
+    }
+    if start >= last_sep { return out }
+    let fname = str_slice_bytes(abs, start, last_sep)
+    let stem = abs.clone()
+    match rfind_byte(fname, '.') {
+        .None => stem.push(".")
+        .Some(dot) => {
+            let ext = str_slice_bytes(fname, dot + 1u64, fname.len())
+            let char_cnt: u64 = 0u64
+            for _ in ext.chars() { char_cnt += 1u64 }
+            if char_cnt >= 3u64 {
+                // Drop last Unicode scalar from `stem`.
+                let keep = stem.len() - 1u64
+                while keep > 0u64 && !stem.is_char_boundary(keep) { keep -= 1u64 }
+                stem = str_slice_bytes(stem, 0u64, keep)
+            }
+        }
+    }
+    let c1 = stem.clone()
+    c1.push("_")
+    let c2 = stem.clone()
+    c2.push("$$")
+    out.push(c1)
+    out.push(c2)
+    out
+}
+
+/// Check if `SetupApiCoreHost.reg_query_value` returns a string value at `HKLM\subkey\name`.
+pub fn query_hklm_wide_units(subkey: str, value_name: str, max_bytes: u32) -> Result<Option<(u32, Vec<u16>)>, u32> needs { SetupApiCoreHost } {
+    let .Ok(hkey) = (try SetupApiCoreHost.reg_open_key(HKEY_LOCAL_MACHINE, subkey, KEY_READ)) else {
+        return .Ok(.None)
+    }
+    let qres = try SetupApiCoreHost.reg_query_value(hkey, .Some(value_name.clone()))
+    let _ = SetupApiCoreHost.reg_close_key(hkey)
+    let .Ok(val) = qres else { return .Ok(.None) }
+    if val.reg_type != REG_SZ && val.reg_type != REG_EXPAND_SZ {
+        return .Ok(.None)
+    }
+    if val.data.len() > max_bytes.to_u64() {
+        return .Err(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let count = val.data.len() / 2u64
+    let units = Vec.with_capacity(count)
+    for i in 0u64..count {
+        units.push(std.bytes.load_u16_le(val.data.view_of(), i * 2u64))
+    }
+    .Ok(.Some((val.reg_type, units)))
+}
+
+/// Return `true` iff `s` is a valid non-empty `.inf` filename component (`len > 4`).
+pub fn is_inf_leaf(leaf: str) -> bool {
+    leaf.len() > 4u64 && ends_with_ci(leaf, ".inf") && valid_component(leaf)
+}
+
+/// Write a `Vec<u16>` as NUL-terminated UTF-16LE into `va`.
+pub fn write_wide_z_at(va: u64, units: [u16]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf = std.bytes.Bytes.with_capacity((units.len() + 1u64) * 2u64)
+    for i in 0u64..units.len() { buf.push_u16_le(units[i]) }
+    buf.push_u16_le(0u16)
+    guest_write_exact(va, buf.view_of())
+}
+
+/// Convert a Gregorian UTC date `(year, month, day)` to Windows `FILETIME`
+/// (100-ns ticks since 1601-01-01 UTC), returning `.None` if out of range.
+pub fn ymd_to_filetime(year: u32, month: u32, day: u32) -> Option<u64> {
+    if year < 1601u32 || year > 30827u32 || month < 1u32 || month > 12u32 || day < 1u32 {
+        return .None
+    }
+    let leap = (year % 4u32 == 0u32 && year % 100u32 != 0u32) || (year % 400u32 == 0u32)
+    let mdays: u32 = match month {
+        1u32 | 3u32 | 5u32 | 7u32 | 8u32 | 10u32 | 12u32 => 31u32
+        4u32 | 6u32 | 9u32 | 11u32 => 30u32
+        2u32 => if leap { 29u32 } else { 28u32 }
+        _ => return .None
+    }
+    if day > mdays { return .None }
+    // Howard Hinnant's civil-from-days formula relative to 0000-03-01, shifted to 1601-01-01.
+    let y: i64 = year.to_i64() - (if month <= 2u32 { 1i64 } else { 0i64 })
+    let era: i64 = (if y >= 0i64 { y } else { y - 399i64 }) / 400i64
+    let yoe: u64 = (y - era * 400i64).cast_unsigned()
+    let mp: u64 = (if month > 2u32 { month - 3u32 } else { month + 9u32 }).to_u64()
+    let doy: u64 = (153u64 * mp + 2u64) / 5u64 + day.to_u64() - 1u64
+    let doe: u64 = yoe * 365u64 + yoe / 4u64 - yoe / 100u64 + doy
+    let days_since_0: i64 = era * 146097i64 + doe.cast_signed()
+    // 1601-01-01 is 584694 days after 0000-03-01 (1600*365 + 400 - 16 + 4 + 306 = 584694).
+    let days: i64 = days_since_0 - 584694i64
+    if days < 0i64 { return .None }
+    let ticks_per_day: u64 = 86_400u64 * 10_000_000u64
+    let .Ok(ft) = (try port_bytes.checked_mul_u64(days.cast_unsigned(), ticks_per_day)) else { return .None }
+    .Some(ft)
+}
+
+/// Convert `SP_ALTPLATFORM_INFO` (20 or 28 bytes) to its INF section suffix.
+pub fn alt_platform_suffix(platform_va: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if platform_va == 0u64 { return .Ok(".NTamd64") }
+    if !mem_accessible(platform_va, 20u64, false) { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(cb) = guest_read_u32(platform_va) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if cb != 20u32 && cb != 28u32 { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(plat) = guest_read_u32(platform_va + 4u64) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if plat == 1u32 { return .Ok(".Win") }
+    if plat == 2u32 {
+        let .Some(arch) = guest_read_u16(platform_va + 16u64) else { return .Err(ERROR_INVALID_PARAMETER) }
+        return match arch {
+            0u16 => .Ok(".NTx86")
+            5u16 => .Ok(".NTarm")
+            6u16 => .Ok(".NTia64")
+            9u16 => .Ok(".NTamd64")
+            12u16 => .Ok(".NTarm64")
+            _ => .Err(ERROR_INVALID_PARAMETER)
+        }
+    }
+    .Err(ERROR_INVALID_PARAMETER)
+}
+
+/// Convert `SP_ALTPLATFORM_INFO` into the optional architecture token (`"amd64"`, etc.).
+pub fn alt_platform_arch(platform_va: u64) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if platform_va == 0u64 { return .Ok(.None) }
+    if !mem_accessible(platform_va, 4u64, false) { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(cb) = guest_read_u32(platform_va) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if (cb != 20u32 && cb != 28u32) || !mem_accessible(platform_va, cb.to_u64(), false) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let suffix = match alt_platform_suffix(platform_va) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let .Some(flags) = guest_read_u16(platform_va + 18u64) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if flags != 0u16 {
+        if cb == 28u32 && flags == 1u16 { return .Err(ERROR_NOT_SUPPORTED) }
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if suffix.starts_with(".NT") {
+        .Ok(.Some(str_slice_bytes(suffix, 3u64, suffix.len())))
+    } else {
+        .Err(ERROR_NOT_SUPPORTED)
+    }
+}
+
+/// Check if an entry exists as a regular file at `guest` (ignoring directories).
+pub fn host_file_exists_exact(guest: str) -> Result<(), u32> needs { SetupApiCoreHost } {
+    match (try SetupApiCoreHost.stat_mapped(guest, false)) {
+        .Ok(st) => {
+            if st.is_file && !st.is_dir { .Ok(()) } else { .Err(ERROR_FILE_NOT_FOUND) }
+        }
+        .Err(e) => .Err(e.code)
+    }
+}
+
+/// Check if an entry exists as a regular non-symlink mapped file, returning its stat.
+pub fn host_stat_regular_mapped(guest: str) -> Result<HostFileStat, u32> needs { SetupApiCoreHost } {
+    if !is_valid_mapped_guest_path(guest) { return .Err(ERROR_INVALID_PARAMETER) }
+    match (try SetupApiCoreHost.stat_mapped(guest, true)) {
+        .Ok(st) => {
+            if st.is_symlink || !st.is_file { .Err(ERROR_ACCESS_DENIED) } else { .Ok(st) }
+        }
+        .Err(e) => .Err(e.code)
+    }
+}
+
+/// Check if a file (or its `_` / `$` compressed variant when `compressed`) exists.
+pub fn locate_file_stat(source: str, compressed: bool) -> Result<(str, HostFileStat), u32> needs { SetupApiCoreHost } {
+    let cands = locate_compressed_candidates(source, compressed)
+    if cands.len() == 0u64 { return .Err(ERROR_FILE_NOT_FOUND) }
+    for i in 0u64..cands.len() {
+        let p = cands[i]
+        match host_stat_regular_mapped(p) {
+            .Ok(st) => return .Ok((p.clone(), st))
+            .Err(code) => {
+                if code != ERROR_FILE_NOT_FOUND || !compressed { return .Err(code) }
+            }
+        }
+    }
+    .Err(ERROR_FILE_NOT_FOUND)
+}

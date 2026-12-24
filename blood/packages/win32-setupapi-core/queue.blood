@@ -1,0 +1,1082 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/setupapi/queue.rs and
+// crates/win32-rt/src/misc/setupapi/queue/{backup,default,paths,prompts,sections}.rs.
+// Adapted from Wine 12.0-rc2 dlls/setupapi/{queue,install}.c, tests/misc.c,
+// and include/setupapi.h.
+// Copyright (C) 2002 Alexandre Julliard for CodeWeavers, 2000 James Hatheway,
+// 2007 Juan Lang, 2007 James Hawkins, and 2007 Hans Leidekker.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// SetupAPI file queue construction, inspection, backup metadata, default queue
+/// callback, platform path override, extended directory IDs, noninteractive
+/// error dialogs, alternate platform, reboot prompt, and INF section queueing
+/// (46 exports).
+namespace win32_setupapi_core
+
+pub const FILEOP_COPY: u32 = 0u32
+pub const FILEOP_RENAME: u32 = 1u32
+pub const FILEOP_DELETE: u32 = 2u32
+
+pub const SP_COPY_DELETESOURCE: u32 = 0x0001u32
+pub const SP_COPY_REPLACEONLY: u32 = 0x0002u32
+pub const SP_COPY_NEWER: u32 = 0x0004u32
+pub const SP_COPY_NOOVERWRITE: u32 = 0x0008u32
+pub const SP_COPY_NODECOMP: u32 = 0x0010u32
+pub const SP_COPY_LANGUAGEAWARE: u32 = 0x0020u32
+pub const SP_COPY_SOURCE_ABSOLUTE: u32 = 0x0040u32
+pub const SP_COPY_SOURCEPATH_ABSOLUTE: u32 = 0x0080u32
+pub const SP_COPY_FORCE_IN_USE: u32 = 0x0200u32
+pub const SP_COPY_NOSKIP: u32 = 0x0400u32
+pub const SP_COPY_FORCE_NOOVERWRITE: u32 = 0x1000u32
+pub const SP_COPY_FORCE_NEWER: u32 = 0x2000u32
+pub const SP_COPY_WARNIFSKIP: u32 = 0x4000u32
+pub const SP_COPY_NEWER_ONLY: u32 = 0x1_0000u32
+pub const SP_COPY_NOPRUNE: u32 = 0x10_0000u32
+
+pub const FILEOP_ABORT: u32 = 0u32
+pub const FILEOP_DOIT: u32 = 1u32
+pub const FILEOP_SKIP: u32 = 2u32
+pub const FILEOP_NEWPATH: u32 = 4u32
+
+pub const SPFILENOTIFY_STARTQUEUE: u32 = 1u32
+pub const SPFILENOTIFY_ENDQUEUE: u32 = 2u32
+pub const SPFILENOTIFY_STARTSUBQUEUE: u32 = 3u32
+pub const SPFILENOTIFY_ENDSUBQUEUE: u32 = 4u32
+pub const SPFILENOTIFY_STARTDELETE: u32 = 5u32
+pub const SPFILENOTIFY_ENDDELETE: u32 = 6u32
+pub const SPFILENOTIFY_DELETEERROR: u32 = 7u32
+pub const SPFILENOTIFY_STARTRENAME: u32 = 8u32
+pub const SPFILENOTIFY_ENDRENAME: u32 = 9u32
+pub const SPFILENOTIFY_RENAMEERROR: u32 = 10u32
+pub const SPFILENOTIFY_STARTCOPY: u32 = 11u32
+pub const SPFILENOTIFY_ENDCOPY: u32 = 12u32
+pub const SPFILENOTIFY_COPYERROR: u32 = 13u32
+pub const SPFILENOTIFY_NEEDMEDIA: u32 = 14u32
+pub const SPFILENOTIFY_QUEUESCAN: u32 = 15u32
+pub const SPFILENOTIFY_QUEUESCAN_EX: u32 = 24u32
+
+priv const SPQ_FLAG_BACKUP_AWARE: u32 = 1u32
+priv const SPQC_MAGIC: u32 = 0x4351_5053u32
+priv const SETDIRID_NOT_FULL_PATH: u32 = 1u32
+priv const DIRID_USER: u32 = 0x8000u32
+priv const DIRID_ABSOLUTE_16BIT: u32 = 0xFFFFu32
+priv const IDF_NOSKIP: u32 = 0x0002u32
+priv const IDF_WARNIFSKIP: u32 = 0x0800u32
+
+/// Lifecycle state of an `HSPFILEQ`.
+@derive(Copy, Eq, Show)
+pub enum QueueLifecycle {
+    Building
+    Processing
+    Finished
+}
+
+/// Owned queued copy entry (monotonic `id` supports identity-based pruning).
+pub struct CopyOp {
+    pub id: u64
+    pub source: str
+    pub target: str
+    pub style: u32
+    pub description: Option<str>
+    pub tagfile: Option<str>
+    pub has_security: bool
+}
+
+/// Owned queued rename entry.
+pub struct RenameOp {
+    pub id: u64
+    pub source: str
+    pub dest: str
+}
+
+/// Owned queued delete entry.
+pub struct DeleteOp {
+    pub id: u64
+    pub target: str
+}
+
+/// One `HSPFILEQ` slot stored in `SetupApiCoreState.queues`.
+pub struct FileQueue {
+    pub alive: bool
+    pub lifecycle: QueueLifecycle
+    pub architecture: Option<str>
+    pub copies: Vec<CopyOp>
+    pub renames: Vec<RenameOp>
+    pub deletes: Vec<DeleteOp>
+    pub flags: u32
+    pub backup_inf: Option<str>
+}
+
+/// Tracked 144-byte `SetupInitDefaultQueueCallbackEx` context.
+@derive(Copy, Eq, Show)
+pub struct DefaultQueueCtx {
+    pub magic: u32
+    pub owner: u64
+    pub progress: u64
+    pub message: u32
+}
+
+priv fn new_empty_queue() -> FileQueue {
+    FileQueue {
+        alive: true
+        lifecycle: QueueLifecycle.Building
+        architecture: .None
+        copies: Vec.new()
+        renames: Vec.new()
+        deletes: Vec.new()
+        flags: 0u32
+        backup_inf: .None
+    }
+}
+
+priv fn q_finish(code: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    set_err(code)
+    if code == ERROR_SUCCESS { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+pub fn queue_lookup_slot(state: SetupApiCoreState, handle: u64) -> Result<u64, u32> {
+    let .Some(slot) = state.queue_index.lookup(handle) else { return .Err(ERROR_INVALID_HANDLE) }
+    if slot >= state.queues.len() || !state.queues[slot].alive { return .Err(ERROR_INVALID_HANDLE) }
+    .Ok(slot)
+}
+
+pub fn queue_check_building(state: SetupApiCoreState, handle: u64) -> Result<u64, u32> {
+    let slot = match queue_lookup_slot(state, handle) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    match state.queues[slot].lifecycle {
+        .Building => .Ok(slot)
+        .Processing => .Err(ERROR_FILEQUEUE_LOCKED)
+        .Finished => .Err(ERROR_INVALID_HANDLE)
+    }
+}
+
+/// Open a new file queue (returns `INVALID_HANDLE_VALUE` on handle exhaustion).
+pub fn queue_open_internal(mut state: SetupApiCoreState) -> u64 {
+    let .Some(handle) = alloc_queue_handle(mut state) else { return INVALID_HANDLE_VALUE }
+    let slot = state.queues.len()
+    state.queues.push(new_empty_queue())
+    state.queue_index.insert(handle, slot)
+    handle
+}
+
+/// Close a file queue (`SetupCloseFileQueue`; does not clear `LastError` on success).
+pub fn queue_close_internal(
+    mut state: SetupApiCoreState,
+    handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(slot) = state.queue_index.lookup(handle) else {
+        return q_finish(ERROR_INVALID_HANDLE)
+    }
+    if slot >= state.queues.len() || !state.queues[slot].alive {
+        return q_finish(ERROR_INVALID_HANDLE)
+    }
+    if state.queues[slot].lifecycle == QueueLifecycle.Processing {
+        return q_finish(ERROR_FILEQUEUE_LOCKED)
+    }
+    state.queues[slot].alive = false
+    state.queues[slot].copies.clear()
+    state.queues[slot].renames.clear()
+    state.queues[slot].deletes.clear()
+    let _ = state.queue_index.remove(handle)
+    WIN32_TRUE
+}
+
+pub fn api_setup_open_file_queue(mut state: SetupApiCoreState) -> u64 {
+    queue_open_internal(mut state)
+}
+
+pub fn api_setup_close_file_queue(
+    mut state: SetupApiCoreState,
+    handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    queue_close_internal(mut state, handle)
+}
+
+pub fn api_setup_get_file_queue_count(
+    state: SetupApiCoreState,
+    handle: u64,
+    op: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return q_finish(ERROR_INVALID_PARAMETER) }
+    let slot = match queue_lookup_slot(state, handle) {
+        .Ok(s) => s
+        .Err(e) => return q_finish(e)
+    }
+    let n: u64 = match op {
+        FILEOP_COPY => state.queues[slot].copies.len()
+        FILEOP_RENAME => state.queues[slot].renames.len()
+        FILEOP_DELETE => state.queues[slot].deletes.len()
+        _ => return q_finish(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(cnt) = u64_to_u32(n) else { return q_finish(ERROR_ARITHMETIC_OVERFLOW) }
+    let _ = guest_write_u32(out_va, cnt)
+    q_finish(ERROR_SUCCESS)
+}
+
+pub fn api_setup_get_file_queue_flags(
+    state: SetupApiCoreState,
+    handle: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return q_finish(ERROR_INVALID_PARAMETER) }
+    let slot = match queue_lookup_slot(state, handle) {
+        .Ok(s) => s
+        .Err(e) => return q_finish(e)
+    }
+    let _ = guest_write_u32(out_va, state.queues[slot].flags)
+    q_finish(ERROR_SUCCESS)
+}
+
+pub fn api_setup_set_file_queue_flags(
+    mut state: SetupApiCoreState,
+    handle: u64,
+    mask: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let slot = match queue_check_building(state, handle) {
+        .Ok(s) => s
+        .Err(e) => return q_finish(e)
+    }
+    state.queues[slot].flags = (state.queues[slot].flags & ~mask) | flags
+    q_finish(ERROR_SUCCESS)
+}
+
+pub fn api_p_setup_get_queue_flags(
+    state: SetupApiCoreState,
+    handle: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    match queue_lookup_slot(state, handle) {
+        .Ok(slot) => {
+            set_err(ERROR_SUCCESS)
+            state.queues[slot].flags
+        }
+        .Err(e) => {
+            set_err(e)
+            0u32
+        }
+    }
+}
+
+pub fn api_p_setup_set_queue_flags(
+    mut state: SetupApiCoreState,
+    handle: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    api_setup_set_file_queue_flags(mut state, handle, std.u32.MAX, flags)
+}
+
+priv fn queue_apply_platform_override(state: SetupApiCoreState, source: str) -> str {
+    let .Some(repl) = state.platform_override.clone() else { return source.clone() }
+    let .Some(end) = rfind_sep(source) else { return source.clone() }
+    let prefix = str_slice_bytes(source, 0u64, end)
+    let start: u64 = match rfind_sep(prefix) {
+        .Some(idx) => idx + 1u64
+        .None => 0u64
+    }
+    let seg = str_slice_bytes(source, start, end)
+    if !eq_ci(seg, "amd64") { return source.clone() }
+    let head = str_slice_bytes(source, 0u64, start)
+    let tail = str_slice_bytes(source, end, source.len())
+    "${head}${repl}${tail}"
+}
+
+pub fn queue_source_path(
+    state: SetupApiCoreState,
+    root: str,
+    path: str,
+    source: str,
+    style: u32,
+) -> str {
+    let is_abs_src = source.starts_with("@")
+        || ((style & SP_COPY_SOURCE_ABSOLUTE) != 0u32
+            && ((source.len() >= 2u64 && source.byte(1u64) == ':') || source.starts_with("\\\\")))
+    let full = if is_abs_src {
+        source.clone()
+    } else {
+        path_join(path_join(root, path), source)
+    }
+    queue_apply_platform_override(state, full)
+}
+
+pub fn queue_copy_target(
+    directory: str,
+    source: str,
+    target_opt: Option<str>,
+    style: u32,
+) -> Result<str, u32> {
+    let leaf = path_basename(source)
+    let target = match target_opt {
+        .Some(t) => t
+        .None => leaf.clone()
+    }
+    if target.is_empty() || leaf.is_empty() { return .Err(ERROR_INVALID_PARAMETER) }
+    if (style & SP_COPY_NODECOMP) != 0u32 {
+        let parent = match path_rsplit_once(target) {
+            .Some(pair) => pair.0
+            .None => ""
+        }
+        return .Ok(path_join(path_join(directory, parent), leaf))
+    }
+    .Ok(path_join(directory, target))
+}
+
+priv fn enqueue_copy_fields(
+    mut state: SetupApiCoreState,
+    queue: u64,
+    root_va: u64,
+    path_va: u64,
+    source_va: u64,
+    desc_va: u64,
+    tag_va: u64,
+    dir_va: u64,
+    target_va: u64,
+    style: u32,
+    layout: u64,
+    sec_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if queue_check_building(state, queue) is .Err(e) { return e }
+    if layout != 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(file) = guest_read_str_nonempty(source_va, wide) else { return ERROR_INVALID_PARAMETER }
+    let .Some(dir) = guest_read_str(dir_va, wide) else { return ERROR_INVALID_PARAMETER }
+    let target_opt = guest_read_str(target_va, wide)
+    let target = match queue_copy_target(dir, file, target_opt, style) {
+        .Ok(t) => t
+        .Err(e) => return e
+    }
+    let root = guest_read_str(root_va, wide) ?? ""
+    let sub = guest_read_str(path_va, wide) ?? ""
+    let full_src = queue_source_path(state, root, sub, file, style)
+    let desc = guest_read_str(desc_va, wide)
+    let tag = guest_read_str(tag_va, wide)
+    let has_sec = guest_read_str(sec_va, wide).is_some()
+    let id = alloc_cookie(mut state)
+    let slot = match queue_check_building(state, queue) {
+        .Ok(s) => s
+        .Err(e) => return e
+    }
+    state.queues[slot].copies.push(CopyOp {
+        id
+        source: full_src
+        target
+        style
+        description: desc
+        tagfile: tag
+        has_security: has_sec
+    })
+    ERROR_SUCCESS
+}
+
+/// `SetupQueueCopyIndirectA` / `SetupQueueCopyIndirectW`.
+pub fn api_setup_queue_copy_indirect(
+    mut state: SetupApiCoreState,
+    params_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if params_va == 0u64 { return q_finish(ERROR_INVALID_PARAMETER) }
+    let .Some(cb) = guest_read_u32(params_va) else { return q_finish(ERROR_INVALID_PARAMETER) }
+    if cb != 96u32 || !mem_accessible(params_va, 96u64, false) {
+        return q_finish(ERROR_INVALID_PARAMETER)
+    }
+    let queue = guest_read_u64(params_va + 8u64) ?? 0u64
+    let root = guest_read_u64(params_va + 16u64) ?? 0u64
+    let path = guest_read_u64(params_va + 24u64) ?? 0u64
+    let source = guest_read_u64(params_va + 32u64) ?? 0u64
+    let desc = guest_read_u64(params_va + 40u64) ?? 0u64
+    let tag = guest_read_u64(params_va + 48u64) ?? 0u64
+    let dir = guest_read_u64(params_va + 56u64) ?? 0u64
+    let target = guest_read_u64(params_va + 64u64) ?? 0u64
+    let style = guest_read_u32(params_va + 72u64) ?? 0u32
+    let layout = guest_read_u64(params_va + 80u64) ?? 0u64
+    let sec = guest_read_u64(params_va + 88u64) ?? 0u64
+    q_finish(enqueue_copy_fields(mut state, queue, root, path, source, desc, tag, dir, target, style, layout, sec, wide))
+}
+
+/// `SetupQueueCopyA` / `SetupQueueCopyW`.
+pub fn api_setup_queue_copy(
+    mut state: SetupApiCoreState,
+    queue: u64,
+    root_va: u64,
+    path_va: u64,
+    source_va: u64,
+    desc_va: u64,
+    tag_va: u64,
+    dir_va: u64,
+    target_va: u64,
+    style: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    q_finish(enqueue_copy_fields(mut state, queue, root_va, path_va, source_va, desc_va, tag_va, dir_va, target_va, style, 0u64, 0u64, wide))
+}
+
+/// `SetupQueueDeleteA` / `SetupQueueDeleteW`.
+pub fn api_setup_queue_delete(
+    mut state: SetupApiCoreState,
+    handle: u64,
+    first_va: u64,
+    second_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if queue_check_building(state, handle) is .Err(e) { return q_finish(e) }
+    let .Some(first) = guest_read_str_nonempty(first_va, wide) else {
+        return q_finish(ERROR_INVALID_PARAMETER)
+    }
+    let second = guest_read_str(second_va, wide) ?? ""
+    let target = path_join(first, second)
+    let id = alloc_cookie(mut state)
+    let slot = match queue_check_building(state, handle) {
+        .Ok(s) => s
+        .Err(e) => return q_finish(e)
+    }
+    state.queues[slot].deletes.push(DeleteOp { id, target })
+    q_finish(ERROR_SUCCESS)
+}
+
+/// `SetupQueueRenameA` / `SetupQueueRenameW`.
+pub fn api_setup_queue_rename(
+    mut state: SetupApiCoreState,
+    handle: u64,
+    dir_va: u64,
+    old_va: u64,
+    target_va: u64,
+    new_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if queue_check_building(state, handle) is .Err(e) { return q_finish(e) }
+    let .Some(dir) = guest_read_str(dir_va, wide) else { return q_finish(ERROR_INVALID_PARAMETER) }
+    let .Some(old) = guest_read_str_nonempty(old_va, wide) else { return q_finish(ERROR_INVALID_PARAMETER) }
+    let .Some(new_name) = guest_read_str_nonempty(new_va, wide) else { return q_finish(ERROR_INVALID_PARAMETER) }
+    let target_dir = guest_read_str(target_va, wide) ?? dir.clone()
+    let source = path_join(dir, old)
+    let dest = path_join(target_dir, new_name)
+    let id = alloc_cookie(mut state)
+    let slot = match queue_check_building(state, handle) {
+        .Ok(s) => s
+        .Err(e) => return q_finish(e)
+    }
+    state.queues[slot].renames.push(RenameOp { id, source, dest })
+    q_finish(ERROR_SUCCESS)
+}
+
+/// `SetupGetBackupInformationA` / `SetupGetBackupInformationW`.
+pub fn api_setup_get_backup_information(
+    state: SetupApiCoreState,
+    handle: u64,
+    out_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let v1: u64 = if wide { 528u64 } else { 268u64 }
+    let v2: u64 = if wide { 1048u64 } else { 528u64 }
+    if out_va == 0u64 || !mem_accessible(out_va, 4u64, false) {
+        return q_finish(ERROR_INVALID_USER_BUFFER)
+    }
+    let .Some(cb32) = guest_read_u32(out_va) else { return q_finish(ERROR_INVALID_USER_BUFFER) }
+    let cb = cb32.to_u64()
+    if (cb != v1 && cb != v2) || !mem_accessible(out_va, cb, true) {
+        return q_finish(ERROR_INVALID_USER_BUFFER)
+    }
+    let slot = match queue_lookup_slot(state, handle) {
+        .Ok(s) => s
+        .Err(e) => return q_finish(e)
+    }
+    if (state.queues[slot].flags & SPQ_FLAG_BACKUP_AWARE) == 0u32 {
+        return q_finish(ERROR_NO_BACKUP)
+    }
+    let .Some(inf_path) = state.queues[slot].backup_inf.clone() else {
+        return q_finish(ERROR_NO_BACKUP)
+    }
+    let ulen = text_unit_len(inf_path, wide)
+    if ulen >= MAX_PATH_CHARS { return q_finish(ERROR_BUFFER_OVERFLOW) }
+    let fname_off: i32 = match rfind_sep(inf_path) {
+        .Some(idx) => low_u32(text_unit_len(str_slice_bytes(inf_path, 0u64, idx + 1u64), wide)).cast_signed()
+        .None => 0i32
+    }
+    let zero_buf = Vec.with_capacity(cb)
+    for _ in 0u64..cb { zero_buf.push(0u8) }
+    let _ = guest_write_exact(out_va, zero_buf.view_of())
+    let _ = guest_write_u32(out_va, cb32)
+    let enc = encode_text_units_bytes(inf_path, wide)
+    let _ = guest_write_exact(out_va + 4u64, enc.view_of())
+    let off_pos: u64 = if wide { 524u64 } else { 264u64 }
+    let _ = guest_write_u32(out_va + off_pos, fname_off.cast_unsigned())
+    q_finish(ERROR_SUCCESS)
+}
+
+/// `SetupInitDefaultQueueCallbackEx` (and `SetupInitDefaultQueueCallback` with zeros).
+pub fn api_setup_init_default_queue_callback_ex(
+    mut state: SetupApiCoreState,
+    owner: u64,
+    progress: u64,
+    message: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(va) = guest_vm_alloc(mut state, 144u64) else { return 0u64 }
+    let _ = guest_write_u32(va, SPQC_MAGIC)
+    let _ = guest_write_u64(va + 8u64, owner)
+    let _ = guest_write_u64(va + 88u64, progress)
+    let _ = guest_write_u32(va + 96u64, message)
+    state.default_cb_contexts.insert(va, DefaultQueueCtx { magic: SPQC_MAGIC, owner, progress, message })
+    va
+}
+
+/// `SetupTermDefaultQueueCallback`.
+pub fn api_setup_term_default_queue_callback(
+    mut state: SetupApiCoreState,
+    ctx_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if ctx_va == 0u64 { return }
+    if state.default_cb_contexts.remove(ctx_va).is_none() {
+        set_err(ERROR_INVALID_HANDLE)
+        return
+    }
+    guest_vm_free(mut state, ctx_va)
+}
+
+/// `SetupDefaultQueueCallback` / `A` / `W`.
+pub fn api_setup_default_queue_callback(
+    state: SetupApiCoreState,
+    ctx_va: u64,
+    notification: u32,
+    first: u64,
+    second: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let .Some(ctx) = state.default_cb_contexts.lookup(ctx_va) else {
+        set_err(ERROR_INVALID_HANDLE)
+        return FILEOP_ABORT
+    }
+    if ctx.magic != SPQC_MAGIC {
+        set_err(ERROR_INVALID_HANDLE)
+        return FILEOP_ABORT
+    }
+    if ctx.progress != 0u64 && ctx.progress != INVALID_HANDLE_VALUE {
+        if notification == SPFILENOTIFY_STARTSUBQUEUE && first == FILEOP_COPY.to_u64() {
+            if scratch_vm_alloc(16u64) is .Some(sc) {
+                let _ = guest_write_u32(sc.0, low_u32(second))
+                SetupApiCoreHost.send_message_w(ctx.progress, ctx.message, 0u64, sc.0.cast_signed())
+                scratch_vm_free(sc.0, sc.1)
+            }
+        } else if notification == SPFILENOTIFY_ENDCOPY {
+            SetupApiCoreHost.send_message_w(ctx.progress, ctx.message, 1u64, 0i64)
+        }
+    }
+    match notification {
+        SPFILENOTIFY_STARTQUEUE | SPFILENOTIFY_STARTSUBQUEUE | SPFILENOTIFY_STARTDELETE
+            | SPFILENOTIFY_STARTRENAME | SPFILENOTIFY_STARTCOPY => FILEOP_DOIT
+        SPFILENOTIFY_ENDQUEUE | SPFILENOTIFY_ENDSUBQUEUE | SPFILENOTIFY_ENDDELETE
+            | SPFILENOTIFY_ENDRENAME | SPFILENOTIFY_ENDCOPY => 0u32
+        SPFILENOTIFY_DELETEERROR | SPFILENOTIFY_RENAMEERROR | SPFILENOTIFY_COPYERROR => FILEOP_SKIP
+        SPFILENOTIFY_NEEDMEDIA => {
+            if first == 0u64 || second == 0u64 {
+                set_err(ERROR_INVALID_PARAMETER)
+                return FILEOP_ABORT
+            }
+            let .Some(src_path) = guest_read_u64(first + 24u64) else {
+                set_err(ERROR_INVALID_PARAMETER)
+                return FILEOP_ABORT
+            }
+            if src_path == 0u64 {
+                set_err(ERROR_INVALID_PARAMETER)
+                return FILEOP_ABORT
+            }
+            if wide {
+                let buf = std.bytes.Bytes.with_capacity(520u64)
+                for i in 0u64..MAX_PATH_CHARS {
+                    let .Some(u) = guest_read_u16(src_path + i * 2u64) else {
+                        set_err(ERROR_INVALID_PARAMETER)
+                        return FILEOP_ABORT
+                    }
+                    buf.push_u16_le(u)
+                    if u == 0u16 {
+                        let _ = guest_write_exact(second, buf.view_of())
+                        return FILEOP_DOIT
+                    }
+                }
+            } else {
+                let buf = std.bytes.Bytes.with_capacity(260u64)
+                let b: [u8; 1] = [0u8; 1]
+                for i in 0u64..MAX_PATH_CHARS {
+                    if !guest_read_exact(src_path + i, mut b) {
+                        set_err(ERROR_INVALID_PARAMETER)
+                        return FILEOP_ABORT
+                    }
+                    buf.push_byte(b[0u64])
+                    if b[0u64] == 0u8 {
+                        let _ = guest_write_exact(second, buf.view_of())
+                        return FILEOP_DOIT
+                    }
+                }
+            }
+            set_err(ERROR_INSUFFICIENT_BUFFER)
+            FILEOP_ABORT
+        }
+        _ => 0u32
+    }
+}
+
+/// `SetupSetPlatformPathOverrideA` / `SetupSetPlatformPathOverrideW`.
+pub fn api_setup_set_platform_path_override(
+    mut state: SetupApiCoreState,
+    val_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if val_va == 0u64 {
+        state.platform_override = .None
+        return WIN32_TRUE
+    }
+    let .Some(name) = guest_read_str(val_va, wide) else {
+        return q_finish(ERROR_INVALID_PARAMETER)
+    }
+    if name.is_empty() || name == "." || name == ".."
+        || str_contains_byte(name, '/') || str_contains_byte(name, '\\') || str_contains_byte(name, ':')
+    {
+        return q_finish(ERROR_INVALID_PARAMETER)
+    }
+    state.platform_override = .Some(name)
+    WIN32_TRUE
+}
+
+/// `SetupSetDirectoryIdExA` / `SetupSetDirectoryIdExW`.
+pub fn api_setup_set_directory_id_ex(
+    mut state: SetupApiCoreState,
+    hinf: u64,
+    id: u32,
+    dir_va: u64,
+    flags: u32,
+    reserved1: u32,
+    reserved2: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if reserved1 != 0u32
+        || reserved2 != 0u64
+        || (flags & ~SETDIRID_NOT_FULL_PATH) != 0u32
+        || (id != 0u32 && id < DIRID_USER)
+        || id == DIRID_ABSOLUTE_16BIT
+        || id == std.u32.MAX
+    {
+        return q_finish(ERROR_INVALID_PARAMETER)
+    }
+    if id == 0u32 || dir_va == 0u64 {
+        return q_finish(set_inf_directory_id_str(mut state, hinf, id, .None))
+    }
+    let .Some(dir_raw) = guest_read_str(dir_va, wide) else {
+        return q_finish(ERROR_INVALID_PARAMETER)
+    }
+    let dir = if (flags & SETDIRID_NOT_FULL_PATH) == 0u32 {
+        SetupApiCoreHost.path_absolute(dir_raw)
+    } else {
+        dir_raw
+    }
+    q_finish(set_inf_directory_id_str(mut state, hinf, id, .Some(dir)))
+}
+
+priv fn report_queue_error(
+    va1: u64,
+    va2: u64,
+    check_second: bool,
+    error: u32,
+    style: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if guest_read_str_nonempty(va1, wide).is_none()
+        || (check_second && guest_read_str_nonempty(va2, wide).is_none())
+    {
+        set_err(ERROR_INVALID_PARAMETER)
+        return DPROMPT_CANCEL
+    }
+    if (style & ~0x8000_3F0Fu32) != 0u32 {
+        set_err(ERROR_INVALID_FLAGS)
+        return DPROMPT_CANCEL
+    }
+    set_err(error)
+    if (style & (IDF_NOSKIP | IDF_WARNIFSKIP)) != 0u32 {
+        DPROMPT_CANCEL
+    } else {
+        DPROMPT_SKIPFILE
+    }
+}
+
+pub fn api_setup_copy_error(
+    dir_va: u64,
+    src_va: u64,
+    error: u32,
+    style: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    report_queue_error(dir_va, src_va, true, error, style, wide)
+}
+
+pub fn api_setup_delete_error(
+    target_va: u64,
+    error: u32,
+    style: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    report_queue_error(target_va, 0u64, false, error, style, wide)
+}
+
+pub fn api_setup_rename_error(
+    src_va: u64,
+    target_va: u64,
+    error: u32,
+    style: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    report_queue_error(src_va, target_va, true, error, style, wide)
+}
+
+/// `SetupSetFileQueueAlternatePlatformA` / `SetupSetFileQueueAlternatePlatformW`.
+pub fn api_setup_set_file_queue_alternate_platform(
+    mut state: SetupApiCoreState,
+    queue: u64,
+    platform_va: u64,
+    catalog_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if queue_check_building(state, queue) is .Err(e) { return q_finish(e) }
+    let arch = match alt_platform_arch(platform_va) {
+        .Ok(a) => a
+        .Err(e) => return q_finish(e)
+    }
+    if catalog_va != 0u64 {
+        if guest_read_str_nonempty(catalog_va, wide).is_none() {
+            return q_finish(ERROR_INVALID_PARAMETER)
+        }
+        return q_finish(ERROR_NOT_SUPPORTED)
+    }
+    let slot = match queue_check_building(state, queue) {
+        .Ok(s) => s
+        .Err(e) => return q_finish(e)
+    }
+    state.queues[slot].architecture = arch
+    q_finish(ERROR_SUCCESS)
+}
+
+/// `SetupPromptReboot`.
+pub fn api_setup_prompt_reboot(
+    state: SetupApiCoreState,
+    queue: u64,
+    scan: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if queue == 0u64 {
+        set_err(if scan != 0i32 { ERROR_INVALID_PARAMETER } else { ERROR_NOT_SUPPORTED })
+        return -1i32
+    }
+    let slot = match queue_lookup_slot(state, queue) {
+        .Ok(s) => s
+        .Err(e) => {
+            set_err(e)
+            return -1i32
+        }
+    }
+    match state.queues[slot].lifecycle {
+        .Processing => {
+            set_err(ERROR_FILEQUEUE_LOCKED)
+            -1i32
+        }
+        .Building => {
+            set_err(ERROR_INVALID_PARAMETER)
+            -1i32
+        }
+        .Finished => 0i32
+    }
+}
+
+/// Named path parameters for `queue_copy_from_layout`.
+pub struct LayoutCopySpec {
+    pub root: str
+    pub file: str
+    pub directory: str
+    pub target: str
+}
+
+/// Build a `CopyOp` resolved against `inf`'s `SourceDisksFiles`/`SourceDisksNames`.
+pub fn queue_copy_from_layout(
+    mut state: SetupApiCoreState,
+    inf: u64,
+    arch_opt: Option<str>,
+    spec: LayoutCopySpec,
+    style: u32,
+) -> Result<CopyOp, u32> needs { SetupApiCoreHost } {
+    let root = spec.root
+    let file = spec.file
+    let directory = spec.directory
+    let target = spec.target
+    let media = if (style & SP_COPY_SOURCE_ABSOLUTE) == 0u32 {
+        match inf_lookup_media(mut state, inf, file, arch_opt) {
+            .Ok(m) => m
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        InfMedia.default()
+    }
+    let src_dir = root.clone()
+    if (style & SP_COPY_SOURCEPATH_ABSOLUTE) == 0u32 {
+        if media.path.clone() is .Some(mp) {
+            src_dir = path_join(root, mp)
+        }
+    }
+    let full_src = queue_source_path(state, src_dir, media.directory, file, style)
+    let full_dst = match queue_copy_target(directory, file, .Some(target.clone()), style) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let id = alloc_cookie(mut state)
+    .Ok(CopyOp {
+        id
+        source: full_src
+        target: full_dst
+        style
+        description: media.description
+        tagfile: media.tag
+        has_security: false
+    })
+}
+
+priv fn translate_copy_style(base_style: u32, flags: u32) -> u32 {
+    let s = base_style
+    if (flags & 0x0004u32) != 0u32 {
+        s = s & ~(0x0004u32 | 0x2000u32 | 0x1_0000u32)
+    }
+    if (flags & 0x0001u32) != 0u32 { s = s | 0x4000u32 }
+    if (flags & 0x0002u32) != 0u32 { s = s | 0x0400u32 }
+    if (flags & 0x0008u32) != 0u32 { s = s | 0x0200u32 }
+    if (flags & 0x0010u32) != 0u32 { s = s | 0x0008u32 }
+    if (flags & 0x0040u32) != 0u32 { s = s | 0x1_0000u32 }
+    if (flags & 0x0400u32) != 0u32 { s = s | 0x0002u32 }
+    if (flags & 0x0800u32) != 0u32 { s = s | 0x0010u32 }
+    if (flags & 0x1000u32) != 0u32 { s = s | 0x8_0000u32 }
+    if (flags & 0x2000u32) != 0u32 { s = s | 0x10_0000u32 }
+    s
+}
+
+priv fn enqueue_section_entries(
+    mut state: SetupApiCoreState,
+    queue: u64,
+    layout: u64,
+    root: str,
+    files: Vec<FileSecEntry>,
+    style: u32,
+) -> u32 needs { SetupApiCoreHost } {
+    let arch_opt = match queue_lookup_slot(state, queue) {
+        .Ok(slot) => state.queues[slot].architecture.clone()
+        .Err(e) => return e
+    }
+    let pending_copies: Vec<CopyOp> = Vec.new()
+    let pending_renames: Vec<RenameOp> = Vec.new()
+    let pending_deletes: Vec<DeleteOp> = Vec.new()
+    let bytes: u64 = 0u64
+    for i in 0u64..files.len() {
+        let dir = files[i].directory.clone()
+        let tgt = files[i].target.clone()
+        match files[i].action {
+            .Copy { source, flags } => {
+                let eff = translate_copy_style(style, flags)
+                let op = match queue_copy_from_layout(mut state, layout, arch_opt, LayoutCopySpec { root: root.clone(), file: source.clone(), directory: dir.clone(), target: tgt.clone() }, eff) {
+                    .Ok(c) => c
+                    .Err(e) => return e
+                }
+                let dlen = match op.description.clone() { .Some(s) => s.len(), .None => 0u64 }
+                let tlen = match op.tagfile.clone() { .Some(s) => s.len(), .None => 0u64 }
+                let rc = account_plan_bytes(mut bytes, op.source.len() + op.target.len() + dlen + tlen)
+                if rc != 0u32 { return rc }
+                pending_copies.push(move op)
+            }
+            .Delete => {
+                let full = path_join(dir, tgt)
+                let rc = account_plan_bytes(mut bytes, full.len())
+                if rc != 0u32 { return rc }
+                let id = alloc_cookie(mut state)
+                pending_deletes.push(DeleteOp { id, target: full })
+            }
+            .Rename { source } => {
+                let src = path_join(dir, source)
+                let dst = path_join(dir, tgt)
+                let rc = account_plan_bytes(mut bytes, src.len() + dst.len())
+                if rc != 0u32 { return rc }
+                let id = alloc_cookie(mut state)
+                pending_renames.push(RenameOp { id, source: src, dest: dst })
+            }
+        }
+    }
+    let backup_inf: Option<str> = match inf_root_filename(mut state, layout) {
+        .Ok(p) => .Some(p)
+        .Err(_) => .None
+    }
+    let slot = match queue_check_building(state, queue) {
+        .Ok(s) => s
+        .Err(e) => return e
+    }
+    for i in 0u64..pending_copies.len() {
+        state.queues[slot].copies.push(pending_copies[i].clone())
+    }
+    for i in 0u64..pending_renames.len() {
+        state.queues[slot].renames.push(pending_renames[i].clone())
+    }
+    for i in 0u64..pending_deletes.len() {
+        state.queues[slot].deletes.push(pending_deletes[i].clone())
+    }
+    if state.queues[slot].backup_inf.is_none() {
+        state.queues[slot].backup_inf = backup_inf
+    }
+    ERROR_SUCCESS
+}
+
+/// `SetupQueueDefaultCopyA` / `SetupQueueDefaultCopyW`.
+pub fn api_setup_queue_default_copy(
+    mut state: SetupApiCoreState,
+    queue: u64,
+    inf: u64,
+    root_va: u64,
+    source_va: u64,
+    target_va: u64,
+    style: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let arch_opt = match queue_check_building(state, queue) {
+        .Ok(slot) => state.queues[slot].architecture.clone()
+        .Err(e) => return q_finish(e)
+    }
+    let .Some(root) = guest_read_str(root_va, wide) else { return q_finish(ERROR_INVALID_PARAMETER) }
+    let .Some(file) = guest_read_str_nonempty(source_va, wide) else { return q_finish(ERROR_INVALID_PARAMETER) }
+    let .Some(target) = guest_read_str_nonempty(target_va, wide) else { return q_finish(ERROR_INVALID_PARAMETER) }
+    let dir = match inf_target_path_str(mut state, inf, .None) {
+        .Ok(d) => d
+        .Err(e) => return q_finish(e)
+    }
+    let op = match queue_copy_from_layout(mut state, inf, arch_opt, LayoutCopySpec { root, file, directory: dir, target }, style) {
+        .Ok(c) => c
+        .Err(e) => return q_finish(e)
+    }
+    let backup_inf: Option<str> = match inf_root_filename(mut state, inf) {
+        .Ok(p) => .Some(p)
+        .Err(_) => .None
+    }
+    let slot = match queue_check_building(state, queue) {
+        .Ok(s) => s
+        .Err(e) => return q_finish(e)
+    }
+    state.queues[slot].copies.push(move op)
+    if state.queues[slot].backup_inf.is_none() {
+        state.queues[slot].backup_inf = backup_inf
+    }
+    q_finish(ERROR_SUCCESS)
+}
+
+/// `SetupQueueCopySectionA/W`, `SetupQueueDeleteSectionA/W`, `SetupQueueRenameSectionA/W`.
+pub fn api_setup_queue_section(
+    mut state: SetupApiCoreState,
+    queue: u64,
+    root_va: u64,
+    inf: u64,
+    list: u64,
+    name_va: u64,
+    style: u32,
+    kind: FileSecKind,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if queue_check_building(state, queue) is .Err(e) { return q_finish(e) }
+    let root = if kind == FileSecKind.Copy {
+        let .Some(r) = guest_read_str(root_va, wide) else { return q_finish(ERROR_INVALID_PARAMETER) }
+        r
+    } else {
+        ""
+    }
+    let .Some(name) = guest_read_str_nonempty(name_va, wide) else {
+        return q_finish(ERROR_INVALID_PARAMETER)
+    }
+    let files = match expand_file_section(mut state, inf, list, name, kind) {
+        .Ok(fs) => fs
+        .Err(e) => return q_finish(e)
+    }
+    let layout = if inf == 0u64 { list } else { inf }
+    q_finish(enqueue_section_entries(mut state, queue, layout, root, files, style))
+}
+
+/// Internal helper called by `inf_actions` (`SetupInstallFromInfSection`).
+pub fn queue_install_files_from_section_str(
+    mut state: SetupApiCoreState,
+    inf: u64,
+    layout: u64,
+    queue: u64,
+    section: str,
+    root_opt: Option<str>,
+    flags: u32,
+) -> u32 needs { SetupApiCoreHost } {
+    if queue_check_building(state, queue) is .Err(e) { return e }
+    let files = match expand_install_section_files(mut state, inf, section, true) {
+        .Ok(fs) => fs
+        .Err(e) => return e
+    }
+    let root = match root_opt {
+        .Some(r) => r
+        .None => match inf_root_directory(mut state, inf) {
+            .Ok(d) => d
+            .Err(e) => return e
+        }
+    }
+    let eff_layout = if layout == 0u64 { inf } else { layout }
+    enqueue_section_entries(mut state, queue, eff_layout, root, files, flags)
+}
+
+/// `SetupInstallFilesFromInfSectionA` / `SetupInstallFilesFromInfSectionW`.
+pub fn api_setup_install_files_from_inf_section(
+    mut state: SetupApiCoreState,
+    inf: u64,
+    layout: u64,
+    queue: u64,
+    section_va: u64,
+    root_va: u64,
+    flags: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if queue_check_building(state, queue) is .Err(e) { return q_finish(e) }
+    let .Some(sec) = guest_read_str_nonempty(section_va, wide) else {
+        return q_finish(ERROR_INVALID_PARAMETER)
+    }
+    let root_opt = guest_read_str(root_va, wide)
+    q_finish(queue_install_files_from_section_str(mut state, inf, layout, queue, sec, root_opt, flags))
+}
+
+/// Atomically append files from multiple DDInstall/interface sections (used by `drivers_apply`).
+pub fn queue_append_driver_files(
+    mut state: SetupApiCoreState,
+    queue: u64,
+    inf: u64,
+    sections: [str],
+    style: u32,
+) -> u32 needs { SetupApiCoreHost } {
+    if queue_check_building(state, queue) is .Err(e) { return e }
+    let root = match inf_root_directory(mut state, inf) {
+        .Ok(d) => d
+        .Err(e) => return e
+    }
+    let files: Vec<FileSecEntry> = Vec.new()
+    let total: u64 = 0u64
+    for i in 0u64..sections.len() {
+        let adds = match expand_install_section_files(mut state, inf, sections[i], true) {
+            .Ok(a) => a
+            .Err(e) => return e
+        }
+        for j in 0u64..adds.len() {
+            let dir = adds[j].directory.clone()
+            let tgt = adds[j].target.clone()
+            let extra: u64 = match adds[j].action {
+                .Copy { source, .. } => source.len()
+                .Rename { source } => source.len()
+                .Delete => 0u64
+            }
+            let rc = account_plan_bytes(mut total, 64u64 + dir.len() + tgt.len() + extra)
+            if rc != 0u32 { return rc }
+            let act: FileSecAction = match adds[j].action {
+                .Copy { source, flags } => FileSecAction.Copy { source: source.clone(), flags }
+                .Rename { source } => FileSecAction.Rename { source: source.clone() }
+                .Delete => FileSecAction.Delete
+            }
+            files.push(FileSecEntry { directory: dir, target: tgt, action: act })
+        }
+    }
+    enqueue_section_entries(mut state, queue, inf, root, files, style)
+}

@@ -1,0 +1,551 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/setupapi/inf/driver_scan.rs.
+// Adapted from Wine 12.0-rc2 dlls/setupapi/devinst.c and include/setupapi.h.
+// Copyright (C) 2000 Andreas Mohr for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Read-only driver candidate scanner over guest INF files and directories
+/// (shared INF parsing with `inf_parse.blood`; zero install directives run).
+namespace win32_setupapi_core
+
+/// Parsed INF package metadata shared across all models emitted from one INF.
+@derive(Eq, Show)
+pub struct DriverSource {
+    pub path: str
+    pub modified: u64
+    pub provider: str
+}
+
+/// One candidate `[Models]` entry discovered by `driver_scan_search`.
+@derive(Eq, Show)
+pub struct DriverModel {
+    pub source: DriverSource
+    pub manufacturer: str
+    pub description: str
+    pub section: str
+    pub date: u64
+    pub version: u64
+    pub feature: u8
+    pub ids: Vec<str>
+    pub excluded: bool
+}
+
+priv struct ScanBudget {
+    models: Vec<DriverModel>
+    entries: u64
+    bytes: u64
+    input_left: u64
+    published: Option<StoreCatalog>
+}
+
+priv fn scan_reserve(mut scan: ScanBudget, entries: u64, bytes: u64) -> u32 {
+    if entries > scan.entries || bytes > scan.bytes {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    scan.entries -= entries
+    scan.bytes -= bytes
+    ERROR_SUCCESS
+}
+
+priv fn doc_section_idx(doc: InfDoc, name: str) -> Option<u64> {
+    doc.section_map.get_cloned_str(ascii_lower(name))
+}
+
+priv fn doc_line_field(doc: InfDoc, line: InfLine, n: u32) -> Option<str> needs { SetupApiCoreHost } {
+    let .Some(raw) = inf_line_field_text(line, n) else { return .None }
+    .Some(inf_doc_expand(doc, Map.new(), raw))
+}
+
+priv fn parse_u16_digits(s: str) -> Option<u16> {
+    if s.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !is_ascii_digit(b) { return .None }
+        acc = acc * 10u64 + (b - '0').to_u64()
+        if acc > 0xFFFFu64 { return .None }
+    }
+    .Some(low_u16(acc))
+}
+
+priv fn parse_driver_ver(doc: InfDoc, sec_idx: u64) -> Option<(u64, u64)> needs { SetupApiCoreHost } {
+    let empty: Map<u32, str> = Map.new()
+    let found_idx: Option<u64> = .None
+    let lines = doc.sections[sec_idx].lines.view_of()
+    for i in 0u64..lines.len() {
+        if inf_doc_line_matches(doc, empty, lines[i], "DriverVer") {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(li) = found_idx else { return .None }
+    let line = doc.sections[sec_idx].lines[li].clone()
+    let date: u64 = match doc_line_field(doc, line, 1u32) {
+        .Some(text) if text.len() == 10u64 => {
+            let sep = text.byte(2u64)
+            let ok = (sep == '/' || sep == '-') && text.byte(5u64) == sep
+            for i in 0u64..10u64 {
+                if i != 2u64 && i != 5u64 && !is_ascii_digit(text.byte(i)) { ok = false }
+            }
+            if ok {
+                let mo = parse_u32_radix(str_slice_bytes(text, 0u64, 2u64), 10u32) ?? 0u32
+                let da = parse_u32_radix(str_slice_bytes(text, 3u64, 5u64), 10u32) ?? 0u32
+                let yr = parse_u32_radix(str_slice_bytes(text, 6u64, 10u64), 10u32) ?? 0u32
+                ymd_to_filetime(yr, mo, da) ?? 0u64
+            } else {
+                0u64
+            }
+        }
+        _ => 0u64
+    }
+    let version: u64 = match doc_line_field(doc, line, 2u32) {
+        .Some(text) => {
+            let parts = text.split(".")
+            if parts.len() == 4u64 {
+                let v: u64 = 0u64
+                let ok = true
+                for i in 0u64..4u64 {
+                    match parse_u16_digits(parts[i]) {
+                        .Some(c) if c != 0xFFFFu16 => v = (v << 16u64) | c.to_u64()
+                        _ => ok = false
+                    }
+                }
+                if ok { v } else { 0u64 }
+            } else {
+                0u64
+            }
+        }
+        .None => 0u64
+    }
+    .Some((date, version))
+}
+
+priv fn parse_feature_score(doc: InfDoc, sec_idx: u64) -> Option<u8> needs { SetupApiCoreHost } {
+    let empty: Map<u32, str> = Map.new()
+    let lines = doc.sections[sec_idx].lines.view_of()
+    let found_idx: Option<u64> = .None
+    for i in 0u64..lines.len() {
+        if inf_doc_line_matches(doc, empty, lines[i], "FeatureScore") {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(li) = found_idx else { return .None }
+    let line = doc.sections[sec_idx].lines[li].clone()
+    if line.values.len() != 1u64 { return .None }
+    let .Some(text) = doc_line_field(doc, line, 1u32) else { return .None }
+    let digits = if text.len() >= 2u64 && text.byte(0u64) == '0' && (text.byte(1u64) == 'x' || text.byte(1u64) == 'X') {
+        str_slice_bytes(text, 2u64, text.len())
+    } else {
+        text
+    }
+    if digits.len() < 1u64 || digits.len() > 2u64 { return .None }
+    match parse_u32_radix(digits, 16u32) {
+        .Some(v) => .Some(low_u8(v.to_u64()))
+        .None => .None
+    }
+}
+
+priv fn is_ascii_str(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) >= 0x80u8 { return false }
+    }
+    true
+}
+
+priv fn doc_matches_class(doc: InfDoc, class_guid: [u8; 16]) -> bool needs { SetupApiCoreHost } {
+    let empty: Map<u32, str> = Map.new()
+    if inf_doc_value(doc, empty, "Version", "ClassGUID") is .Some(g) {
+        if !is_ascii_str(g) { return false }
+        return match parse_guid_bytes(g) {
+            .Some(parsed) => guid_eq(parsed, class_guid)
+            .None => false
+        }
+    }
+    if inf_doc_value(doc, empty, "Version", "Class") is .Some(name) {
+        if guid_eq(class_guid, GUID_DEVCLASS_DISPLAY) { return eq_ci(name, "Display") }
+        if guid_eq(class_guid, GUID_HIDCLASS) { return eq_ci(name, "HIDClass") }
+    }
+    false
+}
+
+priv fn parse_dec_opt(parts: [str], idx: u64) -> Option<u32> {
+    if idx >= parts.len() || parts[idx].is_empty() { return .Some(0u32) }
+    parse_u32_radix(parts[idx], 10u32)
+}
+
+priv fn os_ver_gt(a: (u32, u32, u32), b: (u32, u32, u32)) -> bool {
+    if a.0 != b.0 { return a.0 > b.0 }
+    if a.1 != b.1 { return a.1 > b.1 }
+    a.2 > b.2
+}
+
+priv fn dec_rank_gt(a: (bool, u32, u32, u32), b: (bool, u32, u32, u32)) -> bool {
+    if a.0 != b.0 { return a.0 }
+    if a.1 != b.1 { return a.1 > b.1 }
+    if a.2 != b.2 { return a.2 > b.2 }
+    a.3 > b.3
+}
+
+priv fn parse_decoration(text: str) -> Option<(bool, u32, u32, u32)> needs { SetupApiCoreHost } {
+    let parts = text.split(".")
+    if parts.len() == 0u64 || parts.len() > 6u64 { return .None }
+    let arch = parts[0u64]
+    let x64 = eq_ci(arch, "NTamd64")
+    if !x64 && !eq_ci(arch, "NT") { return .None }
+    let pv = parts.view_of()
+    let .Some(major) = parse_dec_opt(pv, 1u64) else { return .None }
+    let .Some(minor) = parse_dec_opt(pv, 2u64) else { return .None }
+    let .Some(product) = parse_dec_opt(pv, 3u64) else { return .None }
+    let .Some(suite) = parse_dec_opt(pv, 4u64) else { return .None }
+    let .Some(build) = parse_dec_opt(pv, 5u64) else { return .None }
+    let os = SetupApiCoreHost.os_version()
+    if product > 1u32 || suite != 0u32 || os_ver_gt((major, minor, build), os) {
+        return .None
+    }
+    .Some((x64, major, minor, build))
+}
+
+priv fn pick_models_section(doc: InfDoc, line: InfLine, name: str) -> Option<u64> needs { SetupApiCoreHost } {
+    let empty: Map<u32, str> = Map.new()
+    let compatible = line.values.len() < 2u64
+    let has_best = false
+    let best_rank = (false, 0u32, 0u32, 0u32)
+    let best_idx: u64 = 0u64
+    for i in 1u64..line.values.len() {
+        let suffix = inf_doc_expand(doc, empty, line.values[i].text)
+        let .Some(rank) = parse_decoration(suffix) else { continue }
+        compatible = true
+        if doc_section_idx(doc, "${name}.${suffix}") is .Some(idx) {
+            if !has_best || dec_rank_gt(rank, best_rank) {
+                has_best = true
+                best_rank = rank
+                best_idx = idx
+            }
+        }
+    }
+    if !compatible { return .None }
+    if has_best { return .Some(best_idx) }
+    if doc_section_idx(doc, "${name}.NTamd64") is .Some(idx) { return .Some(idx) }
+    if doc_section_idx(doc, "${name}.NT") is .Some(idx) { return .Some(idx) }
+    doc_section_idx(doc, name)
+}
+
+priv fn collect_doc_models(
+    doc: InfDoc,
+    modified: u64,
+    class_guid: [u8; 16],
+    mut scan: ScanBudget,
+) -> u32 needs { SetupApiCoreHost } {
+    if !doc_matches_class(doc, class_guid) { return ERROR_SUCCESS }
+    let empty: Map<u32, str> = Map.new()
+    let def_ver = match doc_section_idx(doc, "Version") {
+        .Some(si) => parse_driver_ver(doc, si) ?? (0u64, 0u64)
+        .None => (0u64, 0u64)
+    }
+    let provider = inf_doc_value(doc, empty, "Version", "Provider") ?? ""
+    let rc0 = scan_reserve(mut scan, 1u64, doc.filename.len() + provider.len())
+    if rc0 != 0u32 { return rc0 }
+    let source = DriverSource { path: doc.filename.clone(), modified, provider }
+
+    let excluded: Set<str> = Set.new()
+    if doc_section_idx(doc, "ControlFlags") is .Some(cf_idx) {
+        let cf_len = doc.sections[cf_idx].lines.len()
+        for i in 0u64..cf_len {
+            let line = doc.sections[cf_idx].lines[i].clone()
+            let is_excl = inf_doc_line_matches(doc, empty, line, "ExcludeFromSelect")
+                || inf_doc_line_matches(doc, empty, line, "ExcludeFromSelect.NT")
+                || inf_doc_line_matches(doc, empty, line, "ExcludeFromSelect.NTamd64")
+            if !is_excl { continue }
+            for vi in 0u64..line.values.len() {
+                let id = inf_doc_expand(doc, empty, line.values[vi].text)
+                if win32_rt_base.utf16_code_unit_len(id) < 200u64 {
+                    let rc = scan_reserve(mut scan, 1u64, id.len())
+                    if rc != 0u32 { return rc }
+                    let _ = excluded.insert(ascii_lower(id))
+                }
+            }
+        }
+    }
+
+    let .Some(mfg_idx) = doc_section_idx(doc, "Manufacturer") else { return ERROR_SUCCESS }
+    let sec_cache: Map<u64, (u64, u64, u8)> = Map.new()
+    let seen_mfg: Set<(u64, str)> = Set.new()
+    let mfg_len = doc.sections[mfg_idx].lines.len()
+    for mi in 0u64..mfg_len {
+        let line = doc.sections[mfg_idx].lines[mi].clone()
+        let .Some(manufacturer) = doc_line_field(doc, line, 0u32) else { continue }
+        let key_opt = doc_line_field(doc, line, 1u32)
+        let key = match key_opt {
+            .Some(k) if !k.is_empty() => k
+            _ => manufacturer.clone()
+        }
+        let .Some(sec_idx) = pick_models_section(doc, line, key) else { continue }
+        let rcm = scan_reserve(mut scan, 1u64, manufacturer.len())
+        if rcm != 0u32 { return rcm }
+        if !seen_mfg.insert((sec_idx, ascii_lower(manufacturer))) { continue }
+
+        let mod_len = doc.sections[sec_idx].lines.len()
+        for li in 0u64..mod_len {
+            let mline = doc.sections[sec_idx].lines[li].clone()
+            let rcr = scan_reserve(mut scan, mline.values.len() + 1u64, manufacturer.len())
+            if rcr != 0u32 { return rcr }
+            let .Some(desc) = doc_line_field(doc, mline, 0u32) else { continue }
+            let .Some(sec_name) = doc_line_field(doc, mline, 1u32) else { continue }
+            if desc.is_empty() || sec_name.is_empty() { continue }
+            let rcd = scan_reserve(mut scan, 0u64, desc.len() + sec_name.len())
+            if rcd != 0u32 { return rcd }
+            let ids: Vec<str> = Vec.new()
+            let bad_id = for vi in 1u64..mline.values.len() {
+                let id = inf_doc_expand(doc, empty, mline.values[vi].text)
+                if id.is_empty() || win32_rt_base.utf16_code_unit_len(id) >= 200u64 {
+                    break true
+                }
+                let rci = scan_reserve(mut scan, 0u64, id.len())
+                if rci != 0u32 { return rci }
+                ids.push(id)
+            } else { false }
+            if bad_id { continue }
+            let hidden = excluded.contains("*")
+            if !hidden {
+                for ii in 0u64..ids.len() {
+                    if excluded.contains(ascii_lower(ids[ii])) {
+                        hidden = true
+                        break
+                    }
+                }
+            }
+            let target_sec: Option<u64> = match doc_section_idx(doc, "${sec_name}.NTamd64") {
+                .Some(i) => .Some(i)
+                .None => match doc_section_idx(doc, "${sec_name}.NT") {
+                    .Some(i) => .Some(i)
+                    .None => doc_section_idx(doc, sec_name)
+                }
+            }
+            let meta = match target_sec {
+                .Some(ti) => match sec_cache.lookup(ti) {
+                    .Some(cached) => cached
+                    .None => {
+                        let dv = parse_driver_ver(doc, ti) ?? def_ver
+                        let fs = parse_feature_score(doc, ti) ?? 0xFFu8
+                        let entry = (dv.0, dv.1, fs)
+                        sec_cache.insert(ti, entry)
+                        entry
+                    }
+                }
+                .None => (def_ver.0, def_ver.1, 0xFFu8)
+            }
+            scan.models.push(DriverModel {
+                source: source.clone()
+                manufacturer: manufacturer.clone()
+                description: desc
+                section: sec_name
+                date: meta.0
+                version: meta.1
+                feature: meta.2
+                ids: move ids
+                excluded: hidden
+            })
+        }
+    }
+    ERROR_SUCCESS
+}
+
+priv fn load_local_scan_inf(name: str, mut scan: ScanBudget) -> Result<InfDoc, u32> needs { SetupApiCoreHost } {
+    let cands: Vec<str> = Vec.new()
+    let has_sep = str_contains_byte(name, '\\') || str_contains_byte(name, '/')
+        || (name.len() >= 2u64 && name.byte(1u64) == ':')
+    if has_sep {
+        cands.push(SetupApiCoreHost.path_absolute(name))
+    } else {
+        cands.push("${SetupApiCoreHost.windows_dir()}\\inf\\${name}")
+        cands.push("${SetupApiCoreHost.system_dir()}\\${name}")
+    }
+    for i in 0u64..cands.len() {
+        let fname = cands[i].clone()
+        let limit = if scan.input_left < MAX_INF_BYTES { scan.input_left } else { MAX_INF_BYTES }
+        match store_read_mapped(fname, limit) {
+            .Ok(data) => {
+                if data.len() > scan.input_left { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+                scan.input_left -= data.len()
+                return match parse_inf_doc(0u64, fname, data.view_of(), .None, 2u32) {
+                    .Ok(doc) => .Ok(doc)
+                    .Err(pair) => .Err(pair.0)
+                }
+            }
+            .Err(ERROR_FILE_NOT_FOUND) => continue
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Err(ERROR_FILE_NOT_FOUND)
+}
+
+priv fn scan_single_file(name: str, class_guid: [u8; 16], mut scan: ScanBudget) -> u32 needs { SetupApiCoreHost } {
+    let doc: InfDoc = match std.mem.replace(mut scan.published, .None) {
+        .Some(cat) => {
+            let res = cat.published_inf(name)
+            scan.published = .Some(move cat)
+            match res {
+                .Ok(.Some(d)) => d
+                .Ok(.None) => return ERROR_SUCCESS
+                .Err(e) => return e
+            }
+        }
+        .None => match load_local_scan_inf(name, mut scan) {
+            .Ok(d) => d
+            .Err(e) => return e
+        }
+    }
+    let st = match host_stat_regular_mapped(doc.filename) {
+        .Ok(s) => s
+        .Err(_) => return ERROR_DI_BAD_PATH
+    }
+    if !st.is_file { return ERROR_DI_BAD_PATH }
+    collect_doc_models(doc, st.modified_ft, class_guid, mut scan)
+}
+
+priv fn search_inf_directory(
+    initial: str,
+    recursive: bool,
+    class_guid: [u8; 16],
+    mut scan: ScanBudget,
+) -> u32 needs { SetupApiCoreHost } {
+    let start = if initial.is_empty() {
+        "${SetupApiCoreHost.windows_dir()}\\inf"
+    } else {
+        SetupApiCoreHost.path_absolute(initial)
+    }
+    let pending: Vec<str> = Vec.new()
+    pending.push(start)
+    let names: Vec<str> = Vec.new()
+    while pending.len() > 0u64 {
+        let .Ok(dir) = (try pending.pop()) else { break }
+        if !is_valid_mapped_guest_path(dir) {
+            if initial.is_empty() { continue }
+            return ERROR_DI_BAD_PATH
+        }
+        let entries = match (try SetupApiCoreHost.read_dir_mapped(dir, true)) {
+            .Ok(es) => es
+            .Err(e) => {
+                if initial.is_empty() && (e.code == ERROR_FILE_NOT_FOUND || e.code == ERROR_PATH_NOT_FOUND) {
+                    continue
+                }
+                return ERROR_DI_BAD_PATH
+            }
+        }
+        let base_dir = trim_end_seps(dir)
+        for i in 0u64..entries.len() {
+            let rc = scan_reserve(mut scan, 1u64, 0u64)
+            if rc != 0u32 { return rc }
+            let item = entries[i]
+            if !item.matches_mount { continue }
+            let nm = item.name
+            if str_contains_byte(nm, '\\') || str_contains_byte(nm, '/')
+                || str_contains_byte(nm, ':') || str_contains_byte(nm, '%')
+            {
+                continue
+            }
+            let is_inf = item.is_file && ends_with_ci(nm, ".inf")
+            if !(is_inf || (recursive && item.is_dir)) { continue }
+            let child = "${base_dir}\\${nm}"
+            let rc2 = scan_reserve(mut scan, 0u64, child.len())
+            if rc2 != 0u32 { return rc2 }
+            if is_inf {
+                names.push(child)
+            } else {
+                pending.push(child)
+            }
+        }
+    }
+    names.sort_by { a, b => compare_str_lex(ascii_lower(a), ascii_lower(b)) }
+    for i in 0u64..names.len() {
+        let rc = scan_single_file(names[i], class_guid, mut scan)
+        if rc == ERROR_CANCELLED || rc == ERROR_NOT_ENOUGH_MEMORY {
+            return rc
+        }
+    }
+    ERROR_SUCCESS
+}
+
+/// Lexicographic ASCII/byte comparison returning `Ordering`.
+pub fn compare_str_lex(a: str, b: str) -> Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+    }
+    if a.len() < b.len() {
+        .Less
+    } else if a.len() > b.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Search options for `driver_scan_search`.
+@derive(Copy, Eq, Show)
+pub struct DriverScanOpts {
+    pub single: bool
+    pub recursive: bool
+    pub published: bool
+}
+
+/// Scan guest INF files matching `class_guid`.
+pub fn driver_scan_search(
+    path: str,
+    opts: DriverScanOpts,
+    class_guid: [u8; 16],
+) -> Result<Vec<DriverModel>, u32> needs { SetupApiCoreHost } {
+    let single = opts.single
+    let recursive = opts.recursive
+    let published = opts.published
+    let scan = ScanBudget {
+        models: Vec.new()
+        entries: MAX_INF_ENTRIES
+        bytes: MAX_INF_BYTES * 4u64
+        input_left: MAX_INF_BYTES * 8u64
+        published: .None
+    }
+    if published {
+        match StoreCatalog.open(.None) {
+            .Ok(cat) => scan.published = .Some(move cat)
+            .Err(e) => return .Err(e)
+        }
+    }
+    let rc = if single {
+        if path.is_empty() { return .Err(ERROR_DI_BAD_PATH) }
+        scan_single_file(path, class_guid, mut scan)
+    } else {
+        search_inf_directory(path, recursive, class_guid, mut scan)
+    }
+    if rc != ERROR_SUCCESS { return .Err(rc) }
+    .Ok(scan.models)
+}
+
+/// Re-open the exact source INF snapshot for a selected `DriverModel`.
+pub fn driver_scan_open_selected(
+    mut state: SetupApiCoreState,
+    model: DriverModel,
+) -> Result<u64, u32> needs { SetupApiCoreHost } {
+    let src = model.source
+    let st = match host_stat_regular_mapped(src.path) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    if !st.is_file || st.modified_ft != src.modified {
+        return .Err(ERROR_DI_BAD_PATH)
+    }
+    let bytes = match store_read_mapped(src.path, MAX_INF_BYTES) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e)
+    }
+    let .Some(id) = alloc_inf_id(mut state) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    let doc = match parse_inf_doc(id, src.path, bytes.view_of(), .None, 2u32) {
+        .Ok(d) => d
+        .Err(pair) => return .Err(pair.0)
+    }
+    .Ok(insert_inf_doc(mut state, move doc))
+}

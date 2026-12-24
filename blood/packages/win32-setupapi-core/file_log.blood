@@ -1,0 +1,570 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/setupapi/inf/{file_log,file_log/write}.rs.
+// ABI and flags from Wine 12.0-rc2 include/setupapi.h.
+// Copyright 2000 James Hatheway, 2007 Juan Lang.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Private SetupAPI file logs (`HSPFILELOG`, 9 exports):
+/// `SetupInitializeFileLogA/W`, `SetupTerminateFileLog`, `SetupQueryFileLogA/W`,
+/// `SetupLogFileA/W`, and `SetupRemoveFileLogEntryA/W`.
+namespace win32_setupapi_core
+
+priv const SPFILELOG_SYSTEMLOG: u32 = 1u32
+priv const SPFILELOG_FORCENEW: u32 = 2u32
+priv const SPFILELOG_QUERYONLY: u32 = 4u32
+
+priv const SETUPFLOG_SOURCE_FILENAME: u32 = 0u32
+priv const SETUPFLOG_CHECKSUM: u32 = 1u32
+priv const SETUPFLOG_DISK_TAGFILE: u32 = 2u32
+priv const SETUPFLOG_DISK_DESCRIPTION: u32 = 3u32
+priv const SETUPFLOG_OTHER_INFO: u32 = 4u32
+
+/// One open `HSPFILELOG` entry stored inside `SetupApiCoreState`.
+pub struct FileLogEntry {
+    pub alive: bool
+    pub handle: u64
+    pub doc: InfDoc
+    /// `.None` for immutable `SPFILELOG_QUERYONLY` snapshots.
+    pub original: Option<Vec<u8>>
+}
+
+priv fn is_media_section(section: str) -> bool {
+    eq_ci(section, "Files.WinNt") || eq_ci(section, "Files.SystemPartition")
+}
+
+priv fn strict_decode_log(bytes: [u8]) -> Result<str, u32> {
+    let n = bytes.len()
+    if n >= 2u64 && bytes[0u64] == 0xFFu8 && bytes[1u64] == 0xFEu8 && (n % 2u64) == 0u64 {
+        return match (try port_bytes.decode_utf16_le(bytes[2u64..n])) {
+            .Ok(s) => .Ok(s)
+            .Err(_) => .Err(ERROR_NOT_SUPPORTED)
+        }
+    }
+    let start = if n >= 3u64 && bytes[0u64] == 0xEFu8 && bytes[1u64] == 0xBBu8 && bytes[2u64] == 0xBFu8 { 3u64 } else { 0u64 }
+    match (try std.text.from_utf8_slice(bytes[start..n])) {
+        .Ok(s) => .Ok(s)
+        .Err(_) => .Err(ERROR_NOT_SUPPORTED)
+    }
+}
+
+priv fn encode_log_like(text: str, prior: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    if prior.len() >= 2u64 && prior[0u64] == 0xFFu8 && prior[1u64] == 0xFEu8 {
+        out.push_byte(0xFFu8)
+        out.push_byte(0xFEu8)
+        port_bytes.encode_utf16_le_into(text, mut out)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    if prior.len() >= 3u64 && prior[0u64] == 0xEFu8 && prior[1u64] == 0xBBu8 && prior[2u64] == 0xBFu8 {
+        out.push_byte(0xEFu8)
+        out.push_byte(0xBBu8)
+        out.push_byte(0xBFu8)
+    }
+    out.push_str(text)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn quote_log_val(value: str) -> str {
+    let esc = value.replace("\"", "\"\"")
+    "\"${esc}\""
+}
+
+priv fn consume_log_token(raw: str, text: str) -> Result<str, u32> {
+    let start = trim_ascii_start(raw)
+    if !start.is_empty() && start.byte(0u64) == '"' {
+        let q = quote_log_val(text)
+        if !start.starts_with(q) { return .Err(ERROR_NOT_SUPPORTED) }
+        return .Ok(trim_ascii_start(str_slice_bytes(start, q.len(), start.len())))
+    }
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b == '\r' || b == '\n' || b == '"' || b == ',' || b == ';' || b == '=' {
+            return .Err(ERROR_NOT_SUPPORTED)
+        }
+    }
+    if !start.starts_with(text) { return .Err(ERROR_NOT_SUPPORTED) }
+    .Ok(trim_ascii_start(str_slice_bytes(start, text.len(), start.len())))
+}
+
+priv fn validate_log_entry(raw: str, line: InfLine, media: bool) -> Result<str, u32> {
+    let .Some(key) = inf_line_field_text(line, 0u32) else { return .Err(ERROR_NOT_SUPPORTED) }
+    let vlen = line.values.len()
+    if key.is_empty() || (vlen != 2u64 && vlen != 5u64) || line.values[0u64].text.is_empty() {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    if parse_u32_radix(trim_ascii(line.values[1u64].text), 16u32).is_none() {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    if media && vlen == 5u64 {
+        let f2 = line.values[2u64].text
+        if f2.is_empty() || f2.byte(0u64) != '\\' { return .Err(ERROR_NOT_SUPPORTED) }
+    }
+    let rest = match consume_log_token(raw, key) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    for idx in 0u64..vlen {
+        let sep: u8 = if idx == 0u64 { '=' } else { ',' }
+        if rest.is_empty() || rest.byte(0u64) != sep { return .Err(ERROR_NOT_SUPPORTED) }
+        let after = str_slice_bytes(rest, 1u64, rest.len())
+        rest = match consume_log_token(after, line.values[idx].text) {
+            .Ok(r) => r
+            .Err(e) => return .Err(e)
+        }
+    }
+    if !rest.is_empty() && rest.byte(0u64) != ';' { return .Err(ERROR_NOT_SUPPORTED) }
+    .Ok(ascii_lower(key))
+}
+
+@derive(Copy, Default)
+priv struct LogLocation {
+    has_section: bool = false
+    sec_start: u64 = 0u64
+    sec_end: u64 = 0u64
+    has_entry: bool = false
+    ent_start: u64 = 0u64
+    ent_end: u64 = 0u64
+}
+
+priv fn locate_log_spans(
+    doc: InfDoc,
+    text: str,
+    section: str,
+    target_opt: Option<str>,
+) -> Result<LogLocation, u32> {
+    if str_contains_byte(text, 0u8) || str_contains_byte(text, 0x1Au8) {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    let seen: Set<str> = Set.new()
+    let keys: Set<str> = Set.new()
+    let loc = LogLocation {}
+    let has_cur = false
+    let cur_sec_idx: u64 = 0u64
+    let cur_line_num: u64 = 0u64
+    let active = false
+    let sought: Option<str> = match target_opt {
+        .Some(t) => .Some(ascii_lower(t))
+        .None => .None
+    }
+    let pos: u64 = 0u64
+    let n = text.len()
+    while pos < n {
+        let start = pos
+        let end = n
+        for i in pos..n {
+            if text.byte(i) == '\n' {
+                end = i + 1u64
+                break
+            }
+        }
+        pos = end
+        let raw = str_slice_bytes(text, start, end)
+        let item = trim_ascii(raw)
+        if item.is_empty() || item.byte(0u64) == ';' { continue }
+        if item.byte(0u64) == '[' {
+            let rest = str_slice_bytes(item, 1u64, item.len())
+            let .Some(close) = find_byte(rest, ']') else { return .Err(ERROR_NOT_SUPPORTED) }
+            let name = str_slice_bytes(rest, 0u64, close)
+            let trailing = trim_ascii_start(str_slice_bytes(rest, close + 1u64, rest.len()))
+            let lname = ascii_lower(name)
+            if name.is_empty() || !seen.insert(lname.clone())
+                || (!trailing.is_empty() && trailing.byte(0u64) != ';')
+            {
+                return .Err(ERROR_NOT_SUPPORTED)
+            }
+            let .Some(sidx) = doc.section_map.lookup(lname) else { return .Err(ERROR_NOT_SUPPORTED) }
+            has_cur = true
+            cur_sec_idx = sidx
+            cur_line_num = 0u64
+            keys = Set.new()
+            if active { loc.sec_end = start }
+            active = eq_ci(name, section)
+            if active {
+                loc.has_section = true
+                loc.sec_start = start
+                loc.sec_end = n
+            }
+            continue
+        }
+        if !has_cur { return .Err(ERROR_NOT_SUPPORTED) }
+        let group = doc.sections[cur_sec_idx]
+        if cur_line_num >= group.lines.len() { return .Err(ERROR_NOT_SUPPORTED) }
+        let kname = match validate_log_entry(item, group.lines[cur_line_num], is_media_section(group.name)) {
+            .Ok(k) => k
+            .Err(e) => return .Err(e)
+        }
+        cur_line_num += 1u64
+        if active && sought is .Some(sk) && sk == kname {
+            loc.has_entry = true
+            loc.ent_start = start
+            loc.ent_end = end
+        }
+        if !keys.insert(kname) { return .Err(ERROR_NOT_SUPPORTED) }
+    }
+    .Ok(loc)
+}
+
+priv fn parse_log_doc(path: str, bytes: [u8]) -> Result<InfDoc, u32> {
+    if bytes.len() > MAX_INF_BYTES { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    match parse_inf_doc(0u64, path, bytes, .None, 1u32) {
+        .Ok(d) => .Ok(d)
+        .Err(pair) => .Err(pair.0)
+    }
+}
+
+priv fn open_writable_log(name: str, force: bool) -> Result<(InfDoc, Vec<u8>), u32> needs { SetupApiCoreHost } {
+    if (try SetupApiCoreHost.check_writable_target(name)) is .Err(e) { return .Err(e.code) }
+    let existing_opt: Option<Vec<u8>> = match (try SetupApiCoreHost.read_file_mapped(name, MAX_INF_BYTES, true)) {
+        .Ok(b) => .Some(b)
+        .Err(e) => {
+            if e.code == ERROR_FILE_NOT_FOUND { .None } else { return .Err(e.code) }
+        }
+    }
+    let empty: Vec<u8> = Vec.new()
+    let existing_slice = match existing_opt {
+        .Some(b) => b.view_of()
+        .None => empty.view_of()
+    }
+    let doc = match parse_log_doc(name, existing_slice) {
+        .Ok(d) => d
+        .Err(e) => return .Err(e)
+    }
+    let decoded = match strict_decode_log(existing_slice) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    if locate_log_spans(doc, decoded, "", .None) is .Err(e) { return .Err(e) }
+    if force || existing_opt.is_none() {
+        let bom: Vec<u8> = [0xFFu8, 0xFEu8]
+        let fresh = match parse_log_doc(name, bom.view_of()) {
+            .Ok(d) => d
+            .Err(e) => return .Err(e)
+        }
+        if (try SetupApiCoreHost.write_file_atomic(name, "log", existing_opt, bom)) is .Err(e) {
+            return .Err(e.code)
+        }
+        return .Ok((fresh, bom))
+    }
+    match existing_opt {
+        .Some(b) => .Ok((doc, b))
+        .None => .Err(ERROR_INVALID_DATA)
+    }
+}
+
+/// `SetupInitializeFileLogA/W`.
+pub fn api_setup_initialize_file_log(
+    mut state: SetupApiCoreState,
+    name_va: u64,
+    flags: u32,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if (flags & ~(SPFILELOG_SYSTEMLOG | SPFILELOG_FORCENEW | SPFILELOG_QUERYONLY)) != 0u32 {
+        set_err(ERROR_INVALID_FLAGS)
+        return INVALID_HANDLE_VALUE
+    }
+    let system = (flags & SPFILELOG_SYSTEMLOG) != 0u32
+    if system != (name_va == 0u64) || (system && (flags & SPFILELOG_FORCENEW) != 0u32) {
+        set_err(ERROR_INVALID_PARAMETER)
+        return INVALID_HANDLE_VALUE
+    }
+    if system {
+        set_err(if (flags & SPFILELOG_QUERYONLY) == 0u32 { ERROR_ACCESS_DENIED } else { ERROR_NOT_SUPPORTED })
+        return INVALID_HANDLE_VALUE
+    }
+    if (flags & (SPFILELOG_QUERYONLY | SPFILELOG_FORCENEW)) == (SPFILELOG_QUERYONLY | SPFILELOG_FORCENEW) {
+        set_err(ERROR_INVALID_PARAMETER)
+        return INVALID_HANDLE_VALUE
+    }
+    let .Some(raw_name) = guest_read_str_nonempty(name_va, wide) else {
+        set_err(ERROR_INVALID_PARAMETER)
+        return INVALID_HANDLE_VALUE
+    }
+    let name = SetupApiCoreHost.path_absolute(raw_name)
+    let .Some(handle) = alloc_log_handle(mut state) else {
+        set_err(ERROR_NOT_ENOUGH_MEMORY)
+        return INVALID_HANDLE_VALUE
+    }
+    if (flags & SPFILELOG_QUERYONLY) != 0u32 {
+        let doc = match read_inf_from_host(mut state, name, .None, 1u32, false) {
+            .Ok(d) => d
+            .Err(pair) => {
+                set_err(pair.0)
+                return INVALID_HANDLE_VALUE
+            }
+        }
+        let slot = state.file_logs.len()
+        state.file_logs.push(FileLogEntry { alive: true, handle, doc, original: .None })
+        state.file_log_index.insert(handle, slot)
+        set_err(ERROR_SUCCESS)
+        return handle
+    }
+    for i in 0u64..state.file_logs.len() {
+        let item = state.file_logs[i]
+        if item.alive && item.original.is_some() && eq_ci(item.doc.filename, name) {
+            set_err(ERROR_SHARING_VIOLATION)
+            return INVALID_HANDLE_VALUE
+        }
+    }
+    let opened = match open_writable_log(name, (flags & SPFILELOG_FORCENEW) != 0u32) {
+        .Ok(p) => p
+        .Err(e) => {
+            set_err(e)
+            return INVALID_HANDLE_VALUE
+        }
+    }
+    let slot = state.file_logs.len()
+    state.file_logs.push(FileLogEntry { alive: true, handle, doc: opened.0, original: .Some(opened.1) })
+    state.file_log_index.insert(handle, slot)
+    set_err(ERROR_SUCCESS)
+    handle
+}
+
+/// `SetupTerminateFileLog`.
+pub fn api_setup_terminate_file_log(
+    mut state: SetupApiCoreState,
+    handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.file_log_index.remove(handle) is .Some(slot) && state.file_logs[slot].alive {
+        state.file_logs[slot].alive = false
+        state.file_logs[slot].original = .None
+        return finish_bool(ERROR_SUCCESS)
+    }
+    finish_bool(ERROR_INVALID_HANDLE)
+}
+
+/// `SetupQueryFileLogA/W`.
+pub fn api_setup_query_file_log(
+    state: SetupApiCoreState,
+    handle: u64,
+    section_va: u64,
+    target_va: u64,
+    info: u32,
+    data_va: u64,
+    capacity: u32,
+    required_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let .Some(slot) = state.file_log_index.lookup(handle) else { return finish_bool(ERROR_INVALID_HANDLE) }
+    if !state.file_logs[slot].alive { return finish_bool(ERROR_INVALID_HANDLE) }
+    if info > SETUPFLOG_OTHER_INFO { return finish_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(section) = guest_read_str_nonempty(section_va, wide) else {
+        return finish_bool(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(target) = guest_read_str_nonempty(target_va, wide) else {
+        return finish_bool(ERROR_INVALID_PARAMETER)
+    }
+    let doc = state.file_logs[slot].doc
+    let .Some(sidx) = doc.section_map.lookup(ascii_lower(section)) else {
+        return finish_bool(ERROR_SECTION_NOT_FOUND)
+    }
+    let lines = doc.sections[sidx].lines
+    let found_idx: Option<u64> = .None
+    for i in 0u64..lines.len() {
+        if inf_line_explicit_key(lines[i]) is .Some(k) && eq_ci(k, target) {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(li) = found_idx else { return finish_bool(ERROR_LINE_NOT_FOUND) }
+    let fields = lines[li].values
+    let is_media = fields.len() == 5u64
+        && !fields[2u64].text.is_empty()
+        && fields[2u64].text.byte(0u64) == '\\'
+        && is_media_section(section)
+    let all_tail_empty = true
+    if fields.len() > 2u64 {
+        for i in 2u64..fields.len() {
+            if !fields[i].text.is_empty() { all_tail_empty = false
+                break }
+        }
+    }
+    let col: Option<u64> = if info == SETUPFLOG_SOURCE_FILENAME || info == SETUPFLOG_CHECKSUM {
+        .Some(info.to_u64())
+    } else if info == SETUPFLOG_DISK_TAGFILE && is_media {
+        .Some(4u64)
+    } else if info == SETUPFLOG_DISK_DESCRIPTION && is_media {
+        .Some(3u64)
+    } else if (info == SETUPFLOG_DISK_TAGFILE || info == SETUPFLOG_DISK_DESCRIPTION || info == SETUPFLOG_OTHER_INFO)
+        && !is_media_section(section) && fields.len() == 5u64
+    {
+        if info == SETUPFLOG_DISK_TAGFILE { .Some(4u64) }
+        else if info == SETUPFLOG_DISK_DESCRIPTION { .Some(3u64) }
+        else { .Some(2u64) }
+    } else if all_tail_empty {
+        return finish_bool(emit_string_out("", data_va, capacity, required_va, wide))
+    } else {
+        return finish_bool(ERROR_NOT_SUPPORTED)
+    }
+    let val = match col {
+        .Some(idx) => if idx < fields.len() { fields[idx].text.clone() } else { "" }
+        .None => ""
+    }
+    finish_bool(emit_string_out(val, data_va, capacity, required_va, wide))
+}
+
+priv fn valid_log_field(s: str) -> bool {
+    win32_rt_base.utf16_code_unit_len(s) <= 511u64
+        && !str_contains_byte(s, '\r')
+        && !str_contains_byte(s, '\n')
+        && !str_contains_byte(s, 0x1Au8)
+}
+
+priv fn read_log_section_name(va: u64, wide: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let .Some(s) = guest_read_str_nonempty(va, wide) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if !valid_log_field(s) || str_contains_byte(s, '[') || str_contains_byte(s, ']')
+        || win32_rt_base.utf16_code_unit_len(s) > 255u64
+    {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    .Ok(s)
+}
+
+priv fn update_log(
+    mut state: SetupApiCoreState,
+    handle: u64,
+    section: str,
+    target_opt: Option<str>,
+    entry_opt: Option<str>,
+) -> u32 needs { SetupApiCoreHost } {
+    let .Some(slot) = state.file_log_index.lookup(handle) else { return ERROR_INVALID_HANDLE }
+    if !state.file_logs[slot].alive { return ERROR_INVALID_HANDLE }
+    let .Some(prior) = state.file_logs[slot].original else { return ERROR_ACCESS_DENIED }
+    let prior_copy = prior.clone()
+    let text = match strict_decode_log(prior_copy.view_of()) {
+        .Ok(s) => s
+        .Err(e) => return e
+    }
+    let loc = match locate_log_spans(state.file_logs[slot].doc, text, section, target_opt) {
+        .Ok(l) => l
+        .Err(e) => return e
+    }
+    let out = std.bytes.Bytes.new()
+    if entry_opt is .Some(entry) {
+        if loc.has_entry {
+            out.push_str(str_slice_bytes(text, 0u64, loc.ent_start))
+            out.push_str(entry)
+            out.push_str(str_slice_bytes(text, loc.ent_end, text.len()))
+        } else {
+            let at = if loc.has_section { loc.sec_end } else { text.len() }
+            out.push_str(str_slice_bytes(text, 0u64, at))
+            if at > 0u64 && text.byte(at - 1u64) != '\n' { out.push_str("\r\n") }
+            if !loc.has_section { out.push_str("[${section}]\r\n") }
+            out.push_str(entry)
+            out.push_str(str_slice_bytes(text, at, text.len()))
+        }
+    } else {
+        if !loc.has_section { return ERROR_SECTION_NOT_FOUND }
+        let rstart: u64 = 0u64
+        let rend: u64 = 0u64
+        if target_opt.is_some() {
+            if !loc.has_entry { return ERROR_LINE_NOT_FOUND }
+            rstart = loc.ent_start
+            rend = loc.ent_end
+        } else {
+            if eq_ci(section, "Main") { return ERROR_ACCESS_DENIED }
+            rstart = loc.sec_start
+            rend = loc.sec_end
+        }
+        out.push_str(str_slice_bytes(text, 0u64, rstart))
+        out.push_str(str_slice_bytes(text, rend, text.len()))
+    }
+    let updated_text = (try std.bytes.Bytes.into_str(move out)).ok() ?? ""
+    let new_bytes = encode_log_like(updated_text, prior_copy.view_of())
+    let fname = state.file_logs[slot].doc.filename.clone()
+    let new_doc = match parse_log_doc(fname, new_bytes.view_of()) {
+        .Ok(d) => d
+        .Err(e) => return e
+    }
+    if locate_log_spans(new_doc, updated_text, section, target_opt) is .Err(e) { return e }
+    if (try SetupApiCoreHost.write_file_atomic(fname, "log", .Some(prior_copy), new_bytes)) is .Err(e) {
+        return e.code
+    }
+    state.file_logs[slot].doc = new_doc
+    state.file_logs[slot].original = .Some(new_bytes)
+    ERROR_SUCCESS
+}
+
+/// `SetupLogFileA/W`.
+pub fn api_setup_log_file(
+    mut state: SetupApiCoreState,
+    handle: u64,
+    section_va: u64,
+    source_va: u64,
+    target_va: u64,
+    checksum: u32,
+    tag_va: u64,
+    desc_va: u64,
+    extra_va: u64,
+    flags: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if (flags & ~1u32) != 0u32 { return finish_bool(ERROR_INVALID_FLAGS) }
+    let section = match read_log_section_name(section_va, wide) {
+        .Ok(s) => s
+        .Err(e) => return finish_bool(e)
+    }
+    let .Some(source) = guest_read_str_nonempty(source_va, wide) else {
+        return finish_bool(ERROR_INVALID_PARAMETER)
+    }
+    if !valid_log_field(source) { return finish_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(target) = guest_read_str_nonempty(target_va, wide) else {
+        return finish_bool(ERROR_INVALID_PARAMETER)
+    }
+    if !valid_log_field(target) { return finish_bool(ERROR_INVALID_PARAMETER) }
+    let extra = if extra_va == 0u64 { "" } else {
+        let .Some(s) = guest_read_str(extra_va, wide) else { return finish_bool(ERROR_INVALID_PARAMETER) }
+        if !valid_log_field(s) { return finish_bool(ERROR_INVALID_PARAMETER) }
+        s
+    }
+    let desc = if desc_va == 0u64 { "" } else {
+        let .Some(s) = guest_read_str(desc_va, wide) else { return finish_bool(ERROR_INVALID_PARAMETER) }
+        if !valid_log_field(s) { return finish_bool(ERROR_INVALID_PARAMETER) }
+        s
+    }
+    let tag = if tag_va == 0u64 { "" } else {
+        let .Some(s) = guest_read_str(tag_va, wide) else { return finish_bool(ERROR_INVALID_PARAMETER) }
+        if !valid_log_field(s) { return finish_bool(ERROR_INVALID_PARAMETER) }
+        s
+    }
+    let qt = quote_log_val(target)
+    let qs = quote_log_val(source)
+    let qh = format_hex_u32(checksum)
+    let line = std.bytes.Bytes.new()
+    line.push_str("${qt} = ${qs},\"${qh}\"")
+    if !extra.is_empty() || !desc.is_empty() || !tag.is_empty() {
+        if is_media_section(section) { return finish_bool(ERROR_NOT_SUPPORTED) }
+        line.push_byte(',')
+        line.push_str(quote_log_val(extra))
+        line.push_byte(',')
+        line.push_str(quote_log_val(desc))
+        line.push_byte(',')
+        line.push_str(quote_log_val(tag))
+    }
+    line.push_str("\r\n")
+    let entry = (try std.bytes.Bytes.into_str(move line)).ok() ?? ""
+    finish_bool(update_log(mut state, handle, section, .Some(target), .Some(entry)))
+}
+
+/// `SetupRemoveFileLogEntryA/W`.
+pub fn api_setup_remove_file_log_entry(
+    mut state: SetupApiCoreState,
+    handle: u64,
+    section_va: u64,
+    target_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let section = match read_log_section_name(section_va, wide) {
+        .Ok(s) => s
+        .Err(e) => return finish_bool(e)
+    }
+    let target_opt: Option<str> = if target_va == 0u64 {
+        .None
+    } else {
+        let .Some(t) = guest_read_str_nonempty(target_va, wide) else {
+            return finish_bool(ERROR_INVALID_PARAMETER)
+        }
+        if !valid_log_field(t) { return finish_bool(ERROR_INVALID_PARAMETER) }
+        .Some(t)
+    }
+    finish_bool(update_log(mut state, handle, section, target_opt, .None))
+}

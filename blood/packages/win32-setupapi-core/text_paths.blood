@@ -1,0 +1,1169 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/setupapi/{text71,paths75,txt98}.rs.
+// Retail-verified guest-local setupapi.dll MultiSz, path, version-datum,
+// text-file reader, and driver-signing policy helpers.
+// Upstream Wine 12.0-rc2 dlls/setupapi/setupapi.spec (stub entries replaced).
+// Copyright (C) 2000-2014 Wine Project contributors and Port Factory authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Legacy MultiSz, string-table, directory-ID path, version-datum, text-file
+/// reader, and driver-signing policy exports (13 exports):
+/// `FreeStringArray`, `LookUpStringInTable`, `DelimStringToMultiSz`,
+/// `MultiSzFromSearchControl`, `InfIsFromOemLocation`,
+/// `pSetupGetOsLoaderDriveAndPath`, `pSetupDirectoryIdToPath`,
+/// `pSetupGetVersionDatum`, `pSetupAppendStringToMultiSz`,
+/// `AppendStringToMultiSz`, `ReadAsciiOrUnicodeTextFile`,
+/// `DestroyTextFileReadBuffer`, and `GetCurrentDriverSigningPolicy`.
+namespace win32_setupapi_core
+
+priv const MAX_TABLE_ENTRIES: u64 = 65_536u64
+priv const MAX_DELIM_UNITS: u64 = 1_048_576u64
+priv const MAX_DEVICE_PATH_BYTES: u32 = 1_048_576u32
+priv const MAX_REG_STRING_BYTES: u32 = 65_536u32
+priv const MAX_TEXT_FILE_BYTES: u32 = 128u32 * 1024u32 * 1024u32
+
+priv const SEARCH_CONTROL_DEVICE_PATH: u32 = 0xFFFF_FFFFu32
+priv const SEARCH_CONTROL_INF_DIR_ONLY: u32 = 0xFFFF_FFFEu32
+priv const INFINFO_DEFAULT_SEARCH: u32 = 3u32
+priv const INFINFO_REVERSE_DEFAULT_SEARCH: u32 = 4u32
+
+priv const VERSION_NODE_DATA_BLOCK_OFF: u64 = 0x10u64
+priv const VERSION_NODE_DATA_SIZE_OFF: u64 = 0x18u64
+priv const VERSION_NODE_DATUM_COUNT_OFF: u64 = 0x1Cu64
+priv const VERSION_NODE_HEADER_MIN: u64 = 0x1Eu64
+
+priv const TEXTFILE_BUF_SIZE: u64 = 0x28u64
+priv const TEXTFILE_OFF_TEXT_BUFFER: u64 = 0x00u64
+priv const TEXTFILE_OFF_TEXT_BUFFER_SIZE: u64 = 0x08u64
+priv const TEXTFILE_OFF_FILE_HANDLE: u64 = 0x10u64
+priv const TEXTFILE_OFF_MAPPING_HANDLE: u64 = 0x18u64
+priv const TEXTFILE_OFF_BASE_ADDRESS: u64 = 0x20u64
+
+priv const DRIVERSIGN_NONE: u32 = 0u32
+priv const DRIVERSIGN_WARNING: u32 = 1u32
+priv const DRIVERSIGN_BLOCKING: u32 = 2u32
+
+/// Tracked allocation/view ownership for `ReadAsciiOrUnicodeTextFile`.
+@derive(Copy, Eq, Show)
+pub enum TextBufOwner {
+    Heap
+    View { pub file: u64, pub mapping: u64, pub base: u64 }
+}
+
+priv fn is_setup_whitespace(u: u16) -> bool {
+    u == 0x0020u16
+        || (u >= 0x0009u16 && u <= 0x000Du16)
+        || u == 0x00A0u16
+        || u == 0x1680u16
+        || (u >= 0x2000u16 && u <= 0x200Au16)
+        || u == 0x2028u16
+        || u == 0x2029u16
+        || u == 0x202Fu16
+        || u == 0x205Fu16
+        || u == 0x3000u16
+}
+
+priv fn truncate_u16_vec(mut v: Vec<u16>, new_len: u64) {
+    while v.len() > new_len {
+        if (try v.pop()).is_err() { break }
+    }
+}
+
+priv fn delim_units_to_multisz(src: [u16], delim: u16) -> (Vec<u16>, u32) {
+    let out: Vec<u16> = Vec.with_capacity(src.len() + 2u64)
+    let len = src.len()
+    let r: u64 = 0u64
+    while r < len {
+        let c = src[r]
+        if c == 0u16 {
+            out.push(0u16)
+            out.push(0u16)
+            return (out, 1u32)
+        }
+        if !is_setup_whitespace(c) { break }
+        r += 1u64
+    }
+    if r >= len {
+        out.push(0u16)
+        out.push(0u16)
+        return (out, 1u32)
+    }
+    let count: u32 = 0u32
+    let in_quotes = false
+    let cur_start: u64 = 0u64
+    let has_non_space = false
+    let last_non_space: u64 = 0u64
+    while r < len {
+        let c = src[r]
+        if c == 0x0022u16 {
+            in_quotes = !in_quotes
+            r += 1u64
+            continue
+        }
+        if c == 0u16 || (!in_quotes && c == delim) {
+            if has_non_space {
+                truncate_u16_vec(mut out, last_non_space + 1u64)
+                out.push(0u16)
+                cur_start = out.len()
+                count += 1u32
+                has_non_space = false
+            } else {
+                truncate_u16_vec(mut out, cur_start)
+            }
+            if c == 0u16 { break }
+            r += 1u64
+            while r < len {
+                let next = src[r]
+                if next == 0u16 {
+                    r = len
+                    break
+                }
+                if !is_setup_whitespace(next) { break }
+                r += 1u64
+            }
+            continue
+        }
+        let ws = is_setup_whitespace(c)
+        let pos = out.len()
+        out.push(c)
+        if !ws {
+            has_non_space = true
+            last_non_space = pos
+        }
+        r += 1u64
+    }
+    if has_non_space {
+        truncate_u16_vec(mut out, last_non_space + 1u64)
+        out.push(0u16)
+        count += 1u32
+    } else if out.len() == 0u64 {
+        out.push(0u16)
+        count += 1u32
+    }
+    out.push(0u16)
+    (out, count)
+}
+
+/// `FreeStringArray`.
+pub fn api_free_string_array(
+    arr_va: u64,
+    count: u32,
+) needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if arr_va == 0u64 || count > 1_048_576u32 { return }
+    let .Some(capacity) = SetupApiCoreHost.heap_size(arr_va) else { return }
+    if count > 0u32 {
+        let .Ok(ptr_bytes) = (try port_bytes.checked_mul_u64(count.to_u64(), 8u64)) else { return }
+        if capacity < ptr_bytes || !mem_accessible(arr_va, ptr_bytes, false) { return }
+        let seen: Set<u64> = Set.new()
+        let to_free: Vec<u64> = Vec.with_capacity(count.to_u64())
+        for i in 0u64..count.to_u64() {
+            let .Some(elem) = guest_read_u64(arr_va + i * 8u64) else { return }
+            if elem != 0u64 {
+                if elem == arr_va || !seen.insert(elem) || !SetupApiCoreHost.heap_is_ours(elem) {
+                    return
+                }
+                to_free.push(elem)
+            }
+        }
+        for i in 0u64..to_free.len() {
+            SetupApiCoreHost.heap_free(to_free[i])
+        }
+    } else if !mem_accessible(arr_va, 1u64, false) {
+        return
+    }
+    SetupApiCoreHost.heap_free(arr_va)
+}
+
+/// `LookUpStringInTable`.
+pub fn api_lookup_string_in_table(
+    table_va: u64,
+    str_va: u64,
+    data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if table_va == 0u64 || str_va == 0u64 || !mem_accessible(data_va, 8u64, true) {
+        return WIN32_FALSE
+    }
+    let .Some(needle) = guest_read_wide_units(str_va, MAX_GUEST_STR_LEN) else {
+        return WIN32_FALSE
+    }
+    for idx in 0u64..MAX_TABLE_ENTRIES {
+        let .Ok(entry_addr) = (try port_bytes.checked_add_u64(table_va, idx * 16u64)) else {
+            return WIN32_FALSE
+        }
+        if !mem_accessible(entry_addr, 16u64, false) { return WIN32_FALSE }
+        let .Some(entry_str) = guest_read_u64(entry_addr) else { return WIN32_FALSE }
+        if entry_str == 0u64 { return WIN32_FALSE }
+        let .Some(entry_w) = guest_read_wide_units(entry_str, MAX_GUEST_STR_LEN) else {
+            return WIN32_FALSE
+        }
+        if wide_eq_ci(entry_w.view_of(), needle.view_of()) {
+            let .Some(payload) = guest_read_u64(entry_addr + 8u64) else { return WIN32_FALSE }
+            let _ = guest_write_u64(data_va, payload)
+            return WIN32_TRUE
+        }
+    }
+    WIN32_FALSE
+}
+
+/// `DelimStringToMultiSz`.
+pub fn api_delim_string_to_multisz(
+    str_va: u64,
+    string_size: u32,
+    delim: u16,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if str_va == 0u64 {
+        set_err(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let raw_limit = string_size.to_u64()
+    let limit = if raw_limit < MAX_DELIM_UNITS { raw_limit } else { MAX_DELIM_UNITS }
+    let src: Vec<u16> = Vec.with_capacity(if limit < 1024u64 { limit } else { 1024u64 })
+    let last_page = std.u64.MAX
+    for i in 0u64..limit {
+        let .Ok(addr) = (try port_bytes.checked_add_u64(str_va, i * 2u64)) else {
+            set_err(ERROR_INVALID_PARAMETER)
+            return 0u32
+        }
+        let page = addr >> 12u64
+        if page != last_page || ((addr + 1u64) >> 12u64) != page {
+            if !mem_accessible(addr, 2u64, false) {
+                set_err(ERROR_INVALID_PARAMETER)
+                return 0u32
+            }
+            last_page = page
+        }
+        let .Some(u) = guest_read_u16(addr) else {
+            set_err(ERROR_INVALID_PARAMETER)
+            return 0u32
+        }
+        src.push(u)
+        if u == 0u16 { break }
+    }
+    let res = delim_units_to_multisz(src.view_of(), delim)
+    let .Ok(out_bytes) = (try port_bytes.checked_mul_u64(res.0.len(), 2u64)) else {
+        set_err(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    if !mem_accessible(str_va, out_bytes, true) {
+        set_err(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let _ = guest_write_wide_units(str_va, res.0.view_of())
+    res.1
+}
+
+priv fn inf_dir_str() -> str needs { SetupApiCoreHost } {
+    "${SetupApiCoreHost.windows_dir()}\\inf"
+}
+
+priv fn build_multisz_units(items: [Vec<u16>]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.new()
+    for i in 0u64..items.len() {
+        let item = items[i].view_of()
+        for j in 0u64..item.len() { out.push(item[j]) }
+        out.push(0u16)
+    }
+    out.push(0u16)
+    out
+}
+
+priv fn query_device_path_items() -> Result<Option<Vec<Vec<u16>>>, u32> needs { SetupApiCoreHost } {
+    let res = match query_hklm_wide_units("Software\\Microsoft\\Windows\\CurrentVersion", "DevicePath", MAX_DEVICE_PATH_BYTES) {
+        .Ok(r) => r
+        .Err(code) => return .Err(code)
+    }
+    let .Some(pair) = res else { return .Ok(.None) }
+    let ty = pair.0
+    let split = delim_units_to_multisz(pair.1.view_of(), 0x003Bu16).0
+    let expanded: Vec<Vec<u16>> = Vec.new()
+    let pos: u64 = 0u64
+    while pos < split.len() && split[pos] != 0u16 {
+        let end = pos
+        while end < split.len() && split[end] != 0u16 { end += 1u64 }
+        let entry: Vec<u16> = Vec.with_capacity(end - pos)
+        for k in pos..end { entry.push(split[k]) }
+        pos = end + 1u64
+        let units: Vec<u16> = if ty == REG_EXPAND_SZ {
+            let text = wide_units_to_str(entry.view_of())
+            let .Some(exp) = SetupApiCoreHost.expand_env(text) else { continue }
+            let eu = str_to_wide_units(exp)
+            if eu.len() + 1u64 > MAX_PATH_CHARS { continue }
+            eu
+        } else {
+            if entry.len() >= MAX_PATH_CHARS { continue }
+            entry
+        }
+        if units.len() > 1u64 && units[units.len() - 1u64] == 0x005Cu16 {
+            truncate_u16_vec(mut units, units.len() - 1u64)
+        }
+        if units.len() > 0u64 {
+            expanded.push(move units)
+        }
+    }
+    .Ok(.Some(expanded))
+}
+
+/// `MultiSzFromSearchControl`.
+pub fn api_multisz_from_search_control(
+    control: u32,
+    buf_va: u64,
+    buf_size: u32,
+    req_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if req_va != 0u64 && !mem_accessible(req_va, 4u64, true) { return ERROR_INVALID_PARAMETER }
+    if buf_size > 0u32 {
+        let .Ok(bytes) = (try port_bytes.checked_mul_u64(buf_size.to_u64(), 2u64)) else {
+            return ERROR_INVALID_PARAMETER
+        }
+        if !mem_accessible(buf_va, bytes, true) { return ERROR_INVALID_PARAMETER }
+    }
+    let items: Vec<Vec<u16>> = Vec.new()
+    if control == SEARCH_CONTROL_DEVICE_PATH {
+        match query_device_path_items() {
+            .Ok(.Some(xs)) => {
+                for i in 0u64..xs.len() { items.push(xs[i].clone()) }
+            }
+            .Ok(.None) => items.push(str_to_wide_units(inf_dir_str()))
+            .Err(code) => return code
+        }
+    } else if control == SEARCH_CONTROL_INF_DIR_ONLY {
+        items.push(str_to_wide_units(inf_dir_str()))
+    } else if control == INFINFO_DEFAULT_SEARCH {
+        items.push(str_to_wide_units(inf_dir_str()))
+        items.push(str_to_wide_units(SetupApiCoreHost.system_dir()))
+    } else if control == INFINFO_REVERSE_DEFAULT_SEARCH {
+        items.push(str_to_wide_units(SetupApiCoreHost.system_dir()))
+        items.push(str_to_wide_units(inf_dir_str()))
+    } else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let out = build_multisz_units(items.view_of())
+    let .Some(req) = u64_to_u32(out.len()) else { return ERROR_NOT_ENOUGH_MEMORY }
+    if req_va != 0u64 {
+        let _ = guest_write_u32(req_va, req)
+    }
+    if req > buf_size { return ERROR_INSUFFICIENT_BUFFER }
+    let _ = guest_write_wide_units(buf_va, out.view_of())
+    ERROR_SUCCESS
+}
+
+/// `InfIsFromOemLocation`.
+pub fn api_inf_is_from_oem_location(
+    full_name_va: u64,
+    inf_dir_only: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let .Some(units) = guest_read_wide_units(full_name_va, MAX_GUEST_STR_LEN) else {
+        set_err(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let title_idx: u64 = 0u64
+    for i in 0u64..units.len() {
+        let u = units[i]
+        if u == 0x005Cu16 || u == 0x002Fu16 || u == 0x003Au16 {
+            title_idx = i + 1u64
+        }
+    }
+    let dir_end = title_idx
+    if dir_end > 0u64 && units[dir_end - 1u64] == 0x005Cu16 {
+        let is_root = dir_end == 3u64 && units[1u64] == 0x003Au16
+        if !is_root { dir_end -= 1u64 }
+    }
+    let dir_slice: Vec<u16> = Vec.with_capacity(dir_end)
+    for i in 0u64..dir_end { dir_slice.push(units[i]) }
+    let inf_u = str_to_wide_units(inf_dir_str())
+    if inf_dir_only != 0i32 {
+        return if wide_eq_ci(dir_slice.view_of(), inf_u.view_of()) { WIN32_FALSE } else { WIN32_TRUE }
+    }
+    let dirs: Vec<Vec<u16>> = match query_device_path_items() {
+        .Ok(.Some(xs)) => {
+            if xs.len() == 0u64 {
+                let fb: Vec<Vec<u16>> = Vec.new()
+                fb.push(inf_u)
+                fb
+            } else {
+                xs
+            }
+        }
+        _ => {
+            let fb: Vec<Vec<u16>> = Vec.new()
+            fb.push(inf_u)
+            fb
+        }
+    }
+    for i in 0u64..dirs.len() {
+        if wide_eq_ci(dir_slice.view_of(), dirs[i].view_of()) { return WIN32_FALSE }
+    }
+    WIN32_TRUE
+}
+
+priv fn query_hklm_z_units(subkey: str, value: str) -> Result<Option<Vec<u16>>, u32> needs { SetupApiCoreHost } {
+    let res = match query_hklm_wide_units(subkey, value, MAX_REG_STRING_BYTES) {
+        .Ok(r) => r
+        .Err(code) => return .Err(code)
+    }
+    let .Some(pair) = res else { return .Ok(.None) }
+    let out: Vec<u16> = Vec.with_capacity(pair.1.len())
+    for i in 0u64..pair.1.len() {
+        let u = pair.1[i]
+        if u == 0u16 { break }
+        out.push(u)
+    }
+    .Ok(.Some(out))
+}
+
+priv fn join_paths_units(lhs: [u16], rhs: [u16]) -> Vec<u16> {
+    if lhs.len() == 0u64 {
+        let r: Vec<u16> = Vec.with_capacity(rhs.len())
+        for i in 0u64..rhs.len() { r.push(rhs[i]) }
+        return r
+    }
+    if rhs.len() == 0u64 {
+        let l: Vec<u16> = Vec.with_capacity(lhs.len())
+        for i in 0u64..lhs.len() { l.push(lhs[i]) }
+        return l
+    }
+    let lhs_end = lhs.len()
+    while lhs_end > 0u64 && lhs[lhs_end - 1u64] == 0x005Cu16 { lhs_end -= 1u64 }
+    let rhs_start: u64 = 0u64
+    while rhs_start < rhs.len() && rhs[rhs_start] == 0x005Cu16 { rhs_start += 1u64 }
+    let out: Vec<u16> = Vec.with_capacity(lhs_end + 1u64 + (rhs.len() - rhs_start))
+    for i in 0u64..lhs_end { out.push(lhs[i]) }
+    out.push(0x005Cu16)
+    for i in rhs_start..rhs.len() { out.push(rhs[i]) }
+    out
+}
+
+priv fn query_system_partition_root() -> Result<Option<Vec<u16>>, u32> needs { SetupApiCoreHost } {
+    let .Some(part) = (match query_hklm_z_units("SYSTEM\\Setup", "SystemPartition") {
+        .Ok(v) => v
+        .Err(code) => return .Err(code)
+    }) else { return .Ok(.None) }
+    let prefix = str_to_wide_units("\\\\?\\GLOBALROOT\\")
+    let full = join_paths_units(prefix.view_of(), part.view_of())
+    if full.len() >= MAX_PATH_CHARS { return .Ok(.None) }
+    .Ok(.Some(full))
+}
+
+priv fn query_os_loader_units(drive_only: bool) -> Result<Vec<u16>, u32> needs { SetupApiCoreHost } {
+    let path_units = match query_hklm_z_units("Software\\Microsoft\\Windows\\CurrentVersion\\Setup", "BootDir") {
+        .Ok(.Some(bd)) => {
+            truncate_u16_vec(mut bd, MAX_PATH_CHARS - 1u64)
+            bd
+        }
+        .Ok(.None) => match query_system_partition_root() {
+            .Ok(.Some(root)) => root
+            .Ok(.None) => return .Err(ERROR_OUTOFMEMORY)
+            .Err(code) => return .Err(code)
+        }
+        .Err(code) => return .Err(code)
+    }
+    if !drive_only {
+        match query_hklm_z_units("SYSTEM\\Setup", "OsLoaderPath") {
+            .Ok(.Some(rel)) => {
+                if rel.len() > 0u64 {
+                    path_units = join_paths_units(path_units.view_of(), rel.view_of())
+                }
+            }
+            .Ok(.None) => {}
+            .Err(code) => return .Err(code)
+        }
+    }
+    .Ok(path_units)
+}
+
+/// `pSetupGetOsLoaderDriveAndPath`.
+pub fn api_p_setup_get_os_loader_drive_and_path(
+    drive_only: i32,
+    buf_va: u64,
+    buf_size: u32,
+    req_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if req_va != 0u64 && !mem_accessible(req_va, 4u64, true) { return ERROR_INVALID_PARAMETER }
+    if buf_size > 0u32 {
+        if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
+        let .Ok(bytes) = (try port_bytes.checked_mul_u64(buf_size.to_u64(), 2u64)) else {
+            return ERROR_INVALID_PARAMETER
+        }
+        if !mem_accessible(buf_va, bytes, true) { return ERROR_INVALID_PARAMETER }
+    }
+    let path_units = match query_os_loader_units(drive_only != 0i32) {
+        .Ok(u) => u
+        .Err(code) => return code
+    }
+    let .Ok(req64) = (try port_bytes.checked_add_u64(path_units.len(), 1u64)) else {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let .Some(req) = u64_to_u32(req64) else { return ERROR_NOT_ENOUGH_MEMORY }
+    if req_va != 0u64 {
+        let _ = guest_write_u32(req_va, req)
+    }
+    if buf_size < req { return ERROR_INSUFFICIENT_BUFFER }
+    if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let _ = write_wide_z_at(buf_va, path_units.view_of())
+    ERROR_SUCCESS
+}
+
+priv fn alloc_heap_wide(units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let .Ok(cnt) = (try port_bytes.checked_add_u64(units.len(), 1u64)) else {
+        set_err(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    let .Ok(bytes64) = (try port_bytes.checked_mul_u64(cnt, 2u64)) else {
+        set_err(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    let .Some(bytes) = u64_to_u32(bytes64) else {
+        set_err(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    let out = SetupApiCoreHost.heap_alloc(bytes)
+    if out == 0u64 {
+        set_err(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    let _ = write_wide_z_at(out, units)
+    out
+}
+
+@overflow(wrap)
+priv fn neg_u32(v: u32) -> u32 { 0u32 - v }
+
+priv fn parse_wcstoul_base10(units: [u16]) -> Option<u32> {
+    let i: u64 = 0u64
+    while i < units.len() && (units[i] == 0x20u16 || (units[i] >= 0x09u16 && units[i] <= 0x0Du16)) {
+        i += 1u64
+    }
+    if i >= units.len() { return .None }
+    let neg = false
+    if units[i] == 0x002Bu16 {
+        i += 1u64
+    } else if units[i] == 0x002Du16 {
+        neg = true
+        i += 1u64
+    }
+    if i >= units.len() || units[i] < 0x30u16 || units[i] > 0x39u16 { return .None }
+    let acc: u64 = 0u64
+    let overflow = false
+    while i < units.len() {
+        let u = units[i]
+        if u < 0x30u16 || u > 0x39u16 { return .None }
+        if !overflow {
+            acc = acc * 10u64 + (u - 0x30u16).to_u64()
+            if acc > std.u32.MAX.to_u64() { overflow = true }
+        }
+        i += 1u64
+    }
+    if overflow {
+        .Some(std.u32.MAX)
+    } else if neg {
+        .Some(neg_u32(low_u32(acc)))
+    } else {
+        .Some(low_u32(acc))
+    }
+}
+
+priv fn resolve_os_loader_dirid(
+    dirid: u32,
+    os_loader_va: u64,
+) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let loader: Vec<u16> = if os_loader_va != 0u64 {
+        if !mem_accessible(os_loader_va, 8u64, true) { return .Err(ERROR_INVALID_PARAMETER) }
+        let .Some(cached) = guest_read_u64(os_loader_va) else { return .Err(ERROR_INVALID_PARAMETER) }
+        if cached != 0u64 {
+            let .Some(u) = guest_read_wide_units(cached, MAX_GUEST_STR_LEN) else {
+                return .Err(ERROR_INVALID_PARAMETER)
+            }
+            truncate_u16_vec(mut u, MAX_PATH_CHARS - 1u64)
+            u
+        } else {
+            let u = match query_os_loader_units(false) {
+                .Ok(v) => v
+                .Err(code) => return .Err(code)
+            }
+            if u.len() + 1u64 > MAX_PATH_CHARS { return .Err(ERROR_INSUFFICIENT_BUFFER) }
+            let copy_va = alloc_heap_wide(u.view_of())
+            if copy_va == 0u64 { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+            let _ = guest_write_u64(os_loader_va, copy_va)
+            u
+        }
+    } else {
+        let u = match query_os_loader_units(false) {
+            .Ok(v) => v
+            .Err(code) => return .Err(code)
+        }
+        if u.len() + 1u64 > MAX_PATH_CHARS { return .Err(ERROR_INSUFFICIENT_BUFFER) }
+        u
+    }
+    if dirid == 30u32 {
+        if loader.len() >= 3u64 && loader[0u64] != 0u16 && loader[1u64] == 0x003Au16 && loader[2u64] == 0x005Cu16 {
+            truncate_u16_vec(mut loader, 3u64)
+        } else if query_system_partition_root() is .Ok(.Some(root)) {
+            loader = root
+        }
+    }
+    .Ok(loader)
+}
+
+/// `pSetupDirectoryIdToPath`.
+pub fn api_p_setup_directory_id_to_path(
+    dir_id_va: u64,
+    dir_id_int_va: u64,
+    sub_dir_va: u64,
+    inf_src_va: u64,
+    os_loader_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let dirid: u32 = if dir_id_va != 0u64 {
+        let .Some(id_u) = guest_read_wide_units(dir_id_va, MAX_GUEST_STR_LEN) else {
+            set_err(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+        let .Some(parsed) = parse_wcstoul_base10(id_u.view_of()) else {
+            set_err(ERROR_INVALID_DATA)
+            return 0u64
+        }
+        if dir_id_int_va != 0u64 {
+            if !mem_accessible(dir_id_int_va, 4u64, true) {
+                set_err(ERROR_INVALID_PARAMETER)
+                return 0u64
+            }
+            let _ = guest_write_u32(dir_id_int_va, parsed)
+        }
+        parsed
+    } else {
+        if dir_id_int_va == 0u64 || !mem_accessible(dir_id_int_va, 4u64, false) {
+            set_err(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+        let .Some(v) = guest_read_u32(dir_id_int_va) else {
+            set_err(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+        v
+    }
+    let sub_units: Vec<u16> = if sub_dir_va == 0u64 {
+        Vec.new()
+    } else {
+        let .Some(u) = guest_read_wide_units(sub_dir_va, MAX_GUEST_STR_LEN) else {
+            set_err(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+        u
+    }
+    let inf_src_opt: Option<Vec<u16>> = if inf_src_va == 0u64 {
+        .None
+    } else {
+        let .Some(u) = guest_read_wide_units(inf_src_va, MAX_GUEST_STR_LEN) else {
+            set_err(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+        .Some(u)
+    }
+    let win = SetupApiCoreHost.windows_dir()
+    let sys = SetupApiCoreHost.system_dir()
+    let base_opt: Option<Vec<u16>> = match dirid {
+        0u32 | 0xFFFFu32 | 0xFFFF_FFFFu32 => .None
+        1u32 => match inf_src_opt {
+            .Some(u) => .Some(u)
+            .None => match query_hklm_z_units("Software\\Microsoft\\Windows\\CurrentVersion\\Setup", "SourcePath") {
+                .Ok(.Some(s)) if s.len() > 0u64 => .Some(s)
+                _ => .Some(str_to_wide_units("A:\\"))
+            }
+        }
+        10u32 | 25u32 => .Some(str_to_wide_units(win))
+        11u32 => .Some(str_to_wide_units(sys))
+        12u32 => .Some(str_to_wide_units("${sys}\\drivers"))
+        17u32 => .Some(str_to_wide_units("${win}\\inf"))
+        18u32 => .Some(str_to_wide_units("${win}\\help"))
+        20u32 => .Some(str_to_wide_units("${win}\\fonts"))
+        21u32 => .Some(str_to_wide_units("${sys}\\viewers"))
+        23u32 => .Some(str_to_wide_units("${sys}\\spool\\drivers\\color"))
+        24u32 => {
+            let r = str_to_wide_units(win)
+            truncate_u16_vec(mut r, 2u64)
+            .Some(r)
+        }
+        30u32 | 54u32 => match resolve_os_loader_dirid(dirid, os_loader_va) {
+            .Ok(p) => .Some(p)
+            .Err(code) => {
+                set_err(code)
+                return 0u64
+            }
+        }
+        50u32 => .Some(str_to_wide_units("${win}\\system"))
+        51u32 => .Some(str_to_wide_units("${sys}\\spool"))
+        52u32 => match SetupApiCoreHost.spool_driver_dir() {
+            .Some(p) => .Some(str_to_wide_units(p))
+            .None => return 0u64
+        }
+        53u32 => match SetupApiCoreHost.get_env("USERPROFILE") {
+            .Some(p) if !p.is_empty() && win32_rt_base.utf16_code_unit_len(p) < MAX_PATH_CHARS => .Some(str_to_wide_units(p))
+            _ => return 0u64
+        }
+        55u32 => match SetupApiCoreHost.spool_print_proc_dir() {
+            .Some(p) => .Some(str_to_wide_units(p))
+            .None => return 0u64
+        }
+        d if d >= 0x8000u32 || (d & 0x4000u32) != 0u32 => {
+            set_err(ERROR_SUCCESS)
+            return 0u64
+        }
+        _ => .Some(str_to_wide_units("${sys}\\unknown"))
+    }
+    let result = match base_opt {
+        .Some(b) => join_paths_units(b.view_of(), sub_units.view_of())
+        .None => sub_units
+    }
+    if result.len() > 0u64 && result[result.len() - 1u64] == 0x005Cu16 {
+        let is_root = result.len() == 3u64 && result[1u64] == 0x003Au16
+        if !is_root { truncate_u16_vec(mut result, result.len() - 1u64) }
+    }
+    alloc_heap_wide(result.view_of())
+}
+
+/// `pSetupGetVersionDatum`.
+pub fn api_p_setup_get_version_datum(
+    node_va: u64,
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if node_va == 0u64 || name_va == 0u64 || !mem_accessible(node_va, VERSION_NODE_HEADER_MIN, false) {
+        return 0u64
+    }
+    let .Some(needle) = guest_read_wide_units(name_va, MAX_GUEST_STR_LEN) else { return 0u64 }
+    let .Some(data_block) = guest_read_u64(node_va + VERSION_NODE_DATA_BLOCK_OFF) else { return 0u64 }
+    let .Some(data_size32) = guest_read_u32(node_va + VERSION_NODE_DATA_SIZE_OFF) else { return 0u64 }
+    let .Some(count16) = guest_read_u16(node_va + VERSION_NODE_DATUM_COUNT_OFF) else { return 0u64 }
+    let size = data_size32.to_u64()
+    let count = count16.to_u64()
+    if count == 0u64 || data_block == 0u64 || (size & 1u64) != 0u64
+        || size < count * 4u64 || size > 16u64 * 1024u64 * 1024u64
+    {
+        return 0u64
+    }
+    let .Ok(end) = (try port_bytes.checked_add_u64(data_block, size)) else { return 0u64 }
+    let cur = data_block
+    for _ in 0u64..count {
+        let rem_k = (end - cur) / 2u64
+        let lim_k = if rem_k < MAX_GUEST_STR_LEN { rem_k } else { MAX_GUEST_STR_LEN }
+        let .Some(key_u) = guest_read_wide_units(cur, lim_k) else { return 0u64 }
+        let .Ok(val_addr) = (try port_bytes.checked_add_u64(cur, (key_u.len() + 1u64) * 2u64)) else {
+            return 0u64
+        }
+        if val_addr > end { return 0u64 }
+        let rem_v = (end - val_addr) / 2u64
+        let lim_v = if rem_v < MAX_GUEST_STR_LEN { rem_v } else { MAX_GUEST_STR_LEN }
+        let .Some(val_u) = guest_read_wide_units(val_addr, lim_v) else { return 0u64 }
+        if wide_eq_ci(key_u.view_of(), needle.view_of()) {
+            return val_addr
+        }
+        let .Ok(next) = (try port_bytes.checked_add_u64(val_addr, (val_u.len() + 1u64) * 2u64)) else {
+            return 0u64
+        }
+        cur = next
+    }
+    0u64
+}
+
+priv fn lookup_dev_reg_prop(name: [u16]) -> Option<u32> {
+    if wide_eq_str_ci(name, "DeviceDesc") { return .Some(0x01u32) }
+    if wide_eq_str_ci(name, "HardwareID") { return .Some(0x02u32) }
+    if wide_eq_str_ci(name, "CompatibleIDs") { return .Some(0x03u32) }
+    if wide_eq_str_ci(name, "Service") { return .Some(0x05u32) }
+    if wide_eq_str_ci(name, "Class") { return .Some(0x08u32) }
+    if wide_eq_str_ci(name, "ClassGUID") { return .Some(0x09u32) }
+    if wide_eq_str_ci(name, "Driver") { return .Some(0x0Au32) }
+    if wide_eq_str_ci(name, "ConfigFlags") { return .Some(0x0Bu32) }
+    if wide_eq_str_ci(name, "Mfg") { return .Some(0x0Cu32) }
+    if wide_eq_str_ci(name, "FriendlyName") { return .Some(0x0Du32) }
+    if wide_eq_str_ci(name, "LocationInformation") { return .Some(0x0Eu32) }
+    if wide_eq_str_ci(name, "Capabilities") { return .Some(0x10u32) }
+    if wide_eq_str_ci(name, "UINumber") { return .Some(0x11u32) }
+    if wide_eq_str_ci(name, "UpperFilters") { return .Some(0x12u32) }
+    if wide_eq_str_ci(name, "LowerFilters") { return .Some(0x13u32) }
+    if wide_eq_str_ci(name, "Security") { return .Some(0x19u32) }
+    if wide_eq_str_ci(name, "DeviceType") { return .Some(0x1Au32) }
+    if wide_eq_str_ci(name, "Exclusive") { return .Some(0x1Bu32) }
+    if wide_eq_str_ci(name, "DeviceCharacteristics") { return .Some(0x1Cu32) }
+    if wide_eq_str_ci(name, "UINumberDescFormat") { return .Some(0x1Eu32) }
+    if wide_eq_str_ci(name, "RemovalPolicy") { return .Some(0x22u32) }
+    .None
+}
+
+priv fn split_multisz_u16_bytes(raw: [u8]) -> Result<Vec<Vec<u16>>, u32> {
+    let wcnt = raw.len() / 2u64
+    let words: Vec<u16> = Vec.with_capacity(wcnt)
+    for i in 0u64..wcnt { words.push(std.bytes.load_u16_le(raw, i * 2u64)) }
+    let items: Vec<Vec<u16>> = Vec.new()
+    let pos: u64 = 0u64
+    while pos < wcnt {
+        if words[pos] == 0u16 { return .Ok(items) }
+        let end = pos
+        while end < wcnt && words[end] != 0u16 { end += 1u64 }
+        if end >= wcnt { return .Err(ERROR_INVALID_DATA) }
+        let s: Vec<u16> = Vec.with_capacity(end - pos)
+        for k in pos..end { s.push(words[k]) }
+        items.push(move s)
+        pos = end + 1u64
+    }
+    .Ok(items)
+}
+
+priv fn encode_multisz_u16_items(items: [Vec<u16>]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    if items.len() == 0u64 {
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    for i in 0u64..items.len() {
+        let item = items[i].view_of()
+        for j in 0u64..item.len() { out.push_u16_le(item[j]) }
+        out.push_u16_le(0u16)
+    }
+    out.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn append_if_needed(
+    mut items: Vec<Vec<u16>>,
+    needle: [u16],
+    allow_dups: bool,
+) -> bool {
+    if !allow_dups {
+        for i in 0u64..items.len() {
+            if wide_eq_ci(items[i].view_of(), needle) { return false }
+        }
+    }
+    let copy: Vec<u16> = Vec.with_capacity(needle.len())
+    for i in 0u64..needle.len() { copy.push(needle[i]) }
+    items.push(move copy)
+    true
+}
+
+/// `pSetupAppendStringToMultiSz` / `AppendStringToMultiSz`.
+pub fn api_p_setup_append_string_to_multisz(
+    key: u64,
+    subkey_va: u64,
+    dev_inst: u32,
+    val_name_va: u64,
+    string_va: u64,
+    allow_duplicates: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let .Some(str_u) = guest_read_wide_units(string_va, MAX_GUEST_STR_LEN) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    if str_u.len() == 0u64 { return ERROR_INVALID_PARAMETER }
+    let sub_opt: Option<Vec<u16>> = if subkey_va == 0u64 {
+        .None
+    } else {
+        let .Some(u) = guest_read_wide_units(subkey_va, MAX_GUEST_STR_LEN) else {
+            return ERROR_INVALID_PARAMETER
+        }
+        .Some(u)
+    }
+    let val_opt: Option<Vec<u16>> = if val_name_va == 0u64 {
+        .None
+    } else {
+        let .Some(u) = guest_read_wide_units(val_name_va, MAX_GUEST_STR_LEN) else {
+            return ERROR_INVALID_PARAMETER
+        }
+        .Some(u)
+    }
+    let has_sub = match sub_opt.clone() {
+        .Some(u) => u.len() > 0u64
+        .None => false
+    }
+    let has_val = match val_opt.clone() {
+        .Some(u) => u.len() > 0u64
+        .None => false
+    }
+    let allow = allow_duplicates != 0i32
+    if !has_sub && dev_inst != 0u32 && has_val {
+        let vu = val_opt.clone().unwrap_or(Vec.new())
+        if lookup_dev_reg_prop(vu.view_of()) is .Some(prop_id) {
+            let items: Vec<Vec<u16>> = match (try SetupApiCoreHost.cm_get_devnode_reg_prop(dev_inst, prop_id)) {
+                .Ok(rv) => {
+                    if rv.reg_type != REG_MULTI_SZ { return ERROR_INVALID_DATA }
+                    if rv.data.len() == 0u64 {
+                        Vec.new()
+                    } else {
+                        match split_multisz_u16_bytes(rv.data.view_of()) {
+                            .Ok(v) => v
+                            .Err(code) => return code
+                        }
+                    }
+                }
+                .Err(e) => {
+                    if e.code == ERROR_FILE_NOT_FOUND || e.code == ERROR_NOT_FOUND {
+                        Vec.new()
+                    } else {
+                        return e.code
+                    }
+                }
+            }
+            if !append_if_needed(mut items, str_u.view_of(), allow) { return ERROR_SUCCESS }
+            let encoded = encode_multisz_u16_items(items.view_of())
+            return match (try SetupApiCoreHost.cm_set_devnode_reg_prop(dev_inst, prop_id, encoded)) {
+                .Ok(()) => ERROR_SUCCESS
+                .Err(e) => e.code
+            }
+        }
+    }
+    let target_key = key
+    let close_target = false
+    if has_sub {
+        let sub_s = wide_units_to_str(sub_opt.clone().unwrap_or(Vec.new()).view_of())
+        match (try SetupApiCoreHost.reg_create_key(key, sub_s, KEY_READ | KEY_SET_VALUE)) {
+            .Ok(k) => {
+                target_key = k
+                close_target = true
+            }
+            .Err(e) => return e.code
+        }
+    }
+    let vname_opt: Option<str> = match val_opt {
+        .Some(u) if u.len() > 0u64 => .Some(wide_units_to_str(u.view_of()))
+        _ => .None
+    }
+    let items: Vec<Vec<u16>> = match (try SetupApiCoreHost.reg_query_value(target_key, vname_opt)) {
+        .Ok(rv) => {
+            if rv.reg_type != REG_MULTI_SZ {
+                if close_target { let _ = SetupApiCoreHost.reg_close_key(target_key) }
+                return ERROR_INVALID_DATA
+            }
+            match split_multisz_u16_bytes(rv.data.view_of()) {
+                .Ok(v) => v
+                .Err(code) => {
+                    if close_target { let _ = SetupApiCoreHost.reg_close_key(target_key) }
+                    return code
+                }
+            }
+        }
+        .Err(e) => {
+            if e.code == ERROR_FILE_NOT_FOUND {
+                Vec.new()
+            } else {
+                if close_target { let _ = SetupApiCoreHost.reg_close_key(target_key) }
+                return e.code
+            }
+        }
+    }
+    let status = if !append_if_needed(mut items, str_u.view_of(), allow) {
+        ERROR_SUCCESS
+    } else {
+        let encoded = encode_multisz_u16_items(items.view_of())
+        SetupApiCoreHost.reg_set_value(target_key, vname_opt, REG_MULTI_SZ, encoded)
+    }
+    if close_target { let _ = SetupApiCoreHost.reg_close_key(target_key) }
+    status
+}
+
+priv fn heuristic_is_utf16le(data: [u8]) -> bool {
+    let n = data.len()
+    if n < 2u64 || (n & 1u64) != 0u64 { return false }
+    let check = if n > 512u64 { 512u64 } else { n }
+    let pairs = check / 2u64
+    let high_zero: u64 = 0u64
+    let low_zero: u64 = 0u64
+    for i in 0u64..pairs {
+        let lo = data[i * 2u64]
+        let hi = data[i * 2u64 + 1u64]
+        if lo == 0u8 { low_zero += 1u64 }
+        if hi == 0u8 { high_zero += 1u64 }
+    }
+    high_zero > 0u64 && high_zero > low_zero * 3u64
+}
+
+/// `ReadAsciiOrUnicodeTextFile`.
+pub fn api_read_ascii_or_unicode_text_file(
+    mut state: SetupApiCoreState,
+    file_handle: u64,
+    result_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if result_va == 0u64 || !mem_accessible(result_va, TEXTFILE_BUF_SIZE, true) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if file_handle == 0u64 || file_handle == INVALID_HANDLE_VALUE {
+        return ERROR_INVALID_HANDLE
+    }
+    let mapped = match (try SetupApiCoreHost.map_file_handle(file_handle, MAX_TEXT_FILE_BYTES)) {
+        .Ok(m) => m
+        .Err(e) => {
+            let _ = SetupApiCoreHost.close_handle(file_handle)
+            return if e.code != 0u32 { e.code } else { ERROR_FILE_INVALID }
+        }
+    }
+    let data_va = mapped.base_va
+    let byte_count = mapped.size
+    let has_bom = false
+    if byte_count >= 2u32 {
+        if guest_read_u16(data_va) is .Some(bom) && bom == 0xFEFFu16 {
+            has_bom = true
+            data_va += 2u64
+            byte_count -= 2u32
+        }
+    }
+    let is_unicode = if has_bom {
+        true
+    } else if byte_count >= 2u32 {
+        let probe_len = if byte_count > 512u32 { 512u64 } else { byte_count.to_u64() }
+        match guest_read_bytes_vec(data_va, probe_len) {
+            .Some(sample) => heuristic_is_utf16le(sample.view_of())
+            .None => false
+        }
+    } else {
+        false
+    }
+    if is_unicode {
+        state.text_owners.insert(data_va, TextBufOwner.View {
+            file: file_handle
+            mapping: mapped.section_handle
+            base: mapped.base_va
+        })
+        let _ = guest_write_u64(result_va + TEXTFILE_OFF_TEXT_BUFFER, data_va)
+        let _ = guest_write_u32(result_va + TEXTFILE_OFF_TEXT_BUFFER_SIZE, byte_count >> 1u32)
+        let _ = guest_write_u64(result_va + TEXTFILE_OFF_FILE_HANDLE, file_handle)
+        let _ = guest_write_u64(result_va + TEXTFILE_OFF_MAPPING_HANDLE, mapped.section_handle)
+        let _ = guest_write_u64(result_va + TEXTFILE_OFF_BASE_ADDRESS, mapped.base_va)
+        return ERROR_SUCCESS
+    }
+    let .Ok(alloc_bytes64) = (try port_bytes.checked_mul_u64(byte_count.to_u64(), 2u64)) else {
+        let _ = SetupApiCoreHost.unmap_view(mapped.base_va)
+        let _ = SetupApiCoreHost.close_handle(mapped.section_handle)
+        let _ = SetupApiCoreHost.close_handle(file_handle)
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let .Some(alloc_bytes) = u64_to_u32(alloc_bytes64) else {
+        let _ = SetupApiCoreHost.unmap_view(mapped.base_va)
+        let _ = SetupApiCoreHost.close_handle(mapped.section_handle)
+        let _ = SetupApiCoreHost.close_handle(file_handle)
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let .Some(raw_bytes) = guest_read_bytes_vec(data_va, byte_count.to_u64()) else {
+        let _ = SetupApiCoreHost.unmap_view(mapped.base_va)
+        let _ = SetupApiCoreHost.close_handle(mapped.section_handle)
+        let _ = SetupApiCoreHost.close_handle(file_handle)
+        return ERROR_READ_FAULT
+    }
+    let text = bytes_to_str_lossy_or_clone(raw_bytes.view_of())
+    let units = str_to_wide_units(text)
+    let .Some(converted) = u64_to_u32(units.len()) else {
+        let _ = SetupApiCoreHost.unmap_view(mapped.base_va)
+        let _ = SetupApiCoreHost.close_handle(mapped.section_handle)
+        let _ = SetupApiCoreHost.close_handle(file_handle)
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let final_bytes = converted * 2u32
+    let wide_va = SetupApiCoreHost.heap_alloc(if final_bytes > 0u32 { final_bytes } else { alloc_bytes })
+    if wide_va == 0u64 {
+        let _ = SetupApiCoreHost.unmap_view(mapped.base_va)
+        let _ = SetupApiCoreHost.close_handle(mapped.section_handle)
+        let _ = SetupApiCoreHost.close_handle(file_handle)
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let _ = guest_write_wide_units(wide_va, units.view_of())
+    state.text_owners.insert(wide_va, TextBufOwner.Heap)
+    let _ = guest_write_u64(result_va + TEXTFILE_OFF_TEXT_BUFFER, wide_va)
+    let _ = guest_write_u32(result_va + TEXTFILE_OFF_TEXT_BUFFER_SIZE, converted)
+    let _ = guest_write_u64(result_va + TEXTFILE_OFF_FILE_HANDLE, INVALID_HANDLE_VALUE)
+    let _ = SetupApiCoreHost.unmap_view(mapped.base_va)
+    let _ = SetupApiCoreHost.close_handle(mapped.section_handle)
+    let _ = SetupApiCoreHost.close_handle(file_handle)
+    ERROR_SUCCESS
+}
+
+/// `DestroyTextFileReadBuffer`.
+pub fn api_destroy_text_file_read_buffer(
+    mut state: SetupApiCoreState,
+    buf_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if buf_va == 0u64 || !mem_accessible(buf_va, TEXTFILE_BUF_SIZE, false) {
+        set_err(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(ptr) = guest_read_u64(buf_va + TEXTFILE_OFF_TEXT_BUFFER) else {
+        set_err(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(file_h) = guest_read_u64(buf_va + TEXTFILE_OFF_FILE_HANDLE) else {
+        set_err(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(map_h) = guest_read_u64(buf_va + TEXTFILE_OFF_MAPPING_HANDLE) else {
+        set_err(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(base_va) = guest_read_u64(buf_va + TEXTFILE_OFF_BASE_ADDRESS) else {
+        set_err(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let expected = if file_h == INVALID_HANDLE_VALUE {
+        TextBufOwner.Heap
+    } else {
+        TextBufOwner.View { file: file_h, mapping: map_h, base: base_va }
+    }
+    let .Some(stored) = state.text_owners.lookup(ptr) else {
+        set_err(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if stored != expected {
+        set_err(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let _ = state.text_owners.remove(ptr)
+    match stored {
+        .Heap => {
+            SetupApiCoreHost.heap_free(ptr)
+            WIN32_TRUE
+        }
+        .View { file, mapping, base } => {
+            let ok = SetupApiCoreHost.unmap_view(base)
+                && SetupApiCoreHost.close_handle(mapping)
+                && SetupApiCoreHost.close_handle(file)
+            if ok { WIN32_TRUE } else { WIN32_FALSE }
+        }
+    }
+}
+
+priv fn query_hkcu_policy_dword(subkey: str, value: str) -> Option<u32> needs { SetupApiCoreHost } {
+    let .Ok(hkey) = (try SetupApiCoreHost.reg_open_key(HKEY_CURRENT_USER, subkey, KEY_READ)) else {
+        return .None
+    }
+    let qres = try SetupApiCoreHost.reg_query_value(hkey, .Some(value.clone()))
+    let _ = SetupApiCoreHost.reg_close_key(hkey)
+    let .Ok(rv) = qres else { return .None }
+    if rv.reg_type == REG_DWORD && rv.data.len() == 4u64 {
+        let v = std.bytes.load_u32_le(rv.data.view_of(), 0u64)
+        if v <= DRIVERSIGN_BLOCKING { return .Some(v) }
+    }
+    .None
+}
+
+priv fn query_hklm_policy_binary(subkey: str, default_val: u32) -> u32 needs { SetupApiCoreHost } {
+    let .Ok(hkey) = (try SetupApiCoreHost.reg_open_key(HKEY_LOCAL_MACHINE, subkey, KEY_READ)) else {
+        return default_val
+    }
+    let qres = try SetupApiCoreHost.reg_query_value(hkey, .Some("Policy"))
+    let _ = SetupApiCoreHost.reg_close_key(hkey)
+    let .Ok(rv) = qres else { return default_val }
+    if rv.reg_type == REG_BINARY && rv.data.len() >= 1u64 {
+        let v = rv.data[0u64].to_u32()
+        if v <= DRIVERSIGN_BLOCKING { return v }
+    }
+    default_val
+}
+
+/// `GetCurrentDriverSigningPolicy`.
+pub fn api_get_current_driver_signing_policy(is_driver: i32) -> u32 needs { SetupApiCoreHost } {
+    if SetupApiCoreHost.non_interactive_mode() { return DRIVERSIGN_BLOCKING }
+    let drv = is_driver != 0i32
+    let sys_path = if drv { "Software\\Microsoft\\Driver Signing" } else { "Software\\Microsoft\\Non-Driver Signing" }
+    let gpo_path = if drv { "Software\\Policies\\Microsoft\\Windows NT\\Driver Signing" } else { "Software\\Policies\\Microsoft\\Windows NT\\Non-Driver Signing" }
+    let def_sys = if drv { DRIVERSIGN_WARNING } else { DRIVERSIGN_NONE }
+    let sys_pol = query_hklm_policy_binary(sys_path, def_sys)
+    let user_pol = match query_hkcu_policy_dword(gpo_path, "BehaviorOnFailedVerify") {
+        .Some(v) => v
+        .None => query_hkcu_policy_dword(sys_path, "Policy") ?? DRIVERSIGN_NONE
+    }
+    if sys_pol >= user_pol { sys_pol } else { user_pol }
+}

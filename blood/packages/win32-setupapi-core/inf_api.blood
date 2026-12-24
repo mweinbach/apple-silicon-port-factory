@@ -1,0 +1,1024 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/setupapi/inf/{mod,info,query}.rs.
+// Adapted from Wine 12.0-rc2 dlls/setupapi/{parser,query,dirid,install,devinst}.c
+// and include/setupapi.h.
+// Copyright (C) 2000 Andreas Mohr for CodeWeavers, 2002, 2005 Alexandre Julliard
+// for CodeWeavers, 2006 James Hawkins.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// The 33 `setupapi.dll` INF query, enumeration, line-text, directory-ID,
+/// source-location/size/info, and `SP_INF_INFORMATION` exports not already
+/// provided by `win32_setupapi`.
+namespace win32_setupapi_core
+
+priv const MAX_INF_INFO_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const MAX_INF_INFO_ENTRIES: u64 = 1u64 << 19u64
+
+// ---------------------------------------------------------------------------
+// Core INF open / enum / field / line-text exports (7)
+// ---------------------------------------------------------------------------
+
+/// `SetupOpenMasterInf()` -> `HINF` (`INVALID_HANDLE_VALUE` on failure).
+pub fn api_setup_open_master_inf(
+    mut state: SetupApiCoreState,
+) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let name = "${SetupApiCoreHost.windows_dir()}\\inf\\layout.inf"
+    match read_inf_from_host(mut state, name, .None, 2u32, false) {
+        .Ok(doc) => {
+            let h = insert_inf_doc(mut state, move doc)
+            set_err(ERROR_SUCCESS)
+            h
+        }
+        .Err(pair) => {
+            set_err(pair.0)
+            INVALID_HANDLE_VALUE
+        }
+    }
+}
+
+/// `SetupEnumInfSectionsA/W`.
+pub fn api_setup_enum_inf_sections(
+    mut state: SetupApiCoreState,
+    hinf: u64,
+    index: u32,
+    out: u64,
+    capacity: u32,
+    needed: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let slot = match ensure_inf_slot(mut state, hinf) {
+        .Ok(s) => s
+        .Err(e) => return finish_bool(e)
+    }
+    let files = state.inf_handles[slot].files
+    let rem = index.to_u64()
+    let found: Option<str> = .None
+    for fi in 0u64..files.len() {
+        let secs = files[fi].sections
+        if rem < secs.len() {
+            found = .Some(secs[rem].name.clone())
+            break
+        }
+        rem -= secs.len()
+    }
+    let .Some(name) = found else { return finish_bool(ERROR_NO_MORE_ITEMS) }
+    let rc = emit_string_out(name, out, capacity, needed, wide)
+    if rc != 0u32 { return finish_bool(rc) }
+    if out == 0u64 && capacity != 0u32 { return finish_bool(ERROR_INVALID_USER_BUFFER) }
+    finish_bool(ERROR_SUCCESS)
+}
+
+/// `SetupGetInfSections(h, out, capacity, needed)` (UTF-16 unique section MULTI_SZ).
+pub fn api_setup_get_inf_sections(
+    mut state: SetupApiCoreState,
+    hinf: u64,
+    out: u64,
+    capacity: u32,
+    needed: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let slot = match ensure_inf_slot(mut state, hinf) {
+        .Ok(s) => s
+        .Err(e) => return finish_bool(e)
+    }
+    if out == 0u64 && capacity != 0u32 { return finish_bool(ERROR_INVALID_USER_BUFFER) }
+    let files = state.inf_handles[slot].files
+    let names: Vec<str> = Vec.new()
+    let seen: Set<str> = Set.new()
+    for fi in 0u64..files.len() {
+        let secs = files[fi].sections
+        for si in 0u64..secs.len() {
+            let sname = secs[si].name
+            let lower = ascii_lower(sname)
+            if seen.insert(lower) { names.push(sname.clone()) }
+        }
+    }
+    finish_bool(emit_multisz_out(names.view_of(), .DoubleNul, out, capacity, needed, true))
+}
+
+/// `pSetupGetField(ctx, index)` -> `LPCWSTR` (raw unexpanded field cached in arena).
+pub fn api_p_setup_get_field(
+    mut state: SetupApiCoreState,
+    ctx_va: u64,
+    index: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let parsed = match guest_read_inf_ctx(mut state, ctx_va) {
+        .Ok(p) => p
+        .Err(e) => {
+            set_err(e)
+            return 0u64
+        }
+    }
+    let slot = parsed.1
+    let fi = parsed.2
+    let si = parsed.3
+    let li = parsed.4
+    let is_key = false
+    let vidx: u64 = 0u64
+    let cached: u64 = 0u64
+    let text = ""
+    let has_key = state.inf_handles[slot].files[fi].sections[si].lines[li].key.is_some()
+    let vlen = state.inf_handles[slot].files[fi].sections[si].lines[li].values.len()
+    if index == 0u32 {
+        if has_key {
+            is_key = true
+            if state.inf_handles[slot].files[fi].sections[si].lines[li].key is .Some(kf) {
+                cached = kf.wide_va
+                text = kf.text.clone()
+            }
+        } else if vlen == 1u64 {
+            vidx = 0u64
+            let vf = state.inf_handles[slot].files[fi].sections[si].lines[li].values[0u64]
+            cached = vf.wide_va
+            text = vf.text.clone()
+        } else {
+            set_err(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+    } else {
+        let vi = (index - 1u32).to_u64()
+        if vi >= vlen {
+            set_err(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+        vidx = vi
+        let vf = state.inf_handles[slot].files[fi].sections[si].lines[li].values[vi]
+        cached = vf.wide_va
+        text = vf.text.clone()
+    }
+    if cached != 0u64 { return cached }
+    let units = str_to_wide_units(text)
+    let .Some(va) = state.arena.alloc((units.len() + 1u64) * 2u64, 2u64) else {
+        set_err(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    if !write_wide_z_at(va, units.view_of()) {
+        set_err(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    if is_key {
+        state.inf_handles[slot].files[fi].sections[si].lines[li].key = .Some(InfField { text, wide_va: va })
+    } else {
+        state.inf_handles[slot].files[fi].sections[si].lines[li].values[vidx].wide_va = va
+    }
+    va
+}
+
+/// `SetupGetLineTextA/W`.
+pub fn api_setup_get_line_text(
+    mut state: SetupApiCoreState,
+    ctx_va: u64,
+    hinf: u64,
+    section_va: u64,
+    key_va: u64,
+    out: u64,
+    capacity: u32,
+    needed: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let slot: u64 = 0u64
+    let fi: u64 = 0u64
+    let si: u64 = 0u64
+    let li: u64 = 0u64
+    let root_h: u64 = hinf
+    if ctx_va == 0u64 {
+        let s = match ensure_inf_slot(mut state, hinf) {
+            .Ok(v) => v
+            .Err(e) => return finish_bool(e)
+        }
+        let .Some(sec) = guest_read_str(section_va, wide) else {
+            return finish_bool(ERROR_INVALID_PARAMETER)
+        }
+        let key_opt = guest_read_str(key_va, wide)
+        let ctx = match inf_select_line(state, s, sec, key_opt, 0u64, .None) {
+            .Ok(c) => c
+            .Err(e) => return finish_bool(e)
+        }
+        let loc = match inf_resolve_ctx(mut state, ctx) {
+            .Ok(l) => l
+            .Err(e) => return finish_bool(e)
+        }
+        slot = loc.0
+        fi = loc.1
+        si = loc.2
+        li = loc.3
+        root_h = ctx.root
+    } else {
+        let parsed = match guest_read_inf_ctx(mut state, ctx_va) {
+            .Ok(p) => p
+            .Err(e) => return finish_bool(e)
+        }
+        slot = parsed.1
+        fi = parsed.2
+        si = parsed.3
+        li = parsed.4
+        root_h = parsed.0.root
+    }
+    let f = state.inf_handles[slot].files[fi]
+    let line = f.sections[si].lines[li]
+    let udirs = get_inf_user_dirs(state, root_h)
+    let buf = std.bytes.Bytes.new()
+    for i in 0u64..line.values.len() {
+        if i != 0u64 { buf.push_byte(',') }
+        buf.push_str(inf_doc_expand(f, udirs, line.values[i].text))
+    }
+    let joined = (try std.bytes.Bytes.into_str(move buf)).ok() ?? ""
+    finish_bool(emit_string_out(joined, out, capacity, needed, wide))
+}
+
+// ---------------------------------------------------------------------------
+// Directory ID, target path, source file/info/size, actual section, class, list (18)
+// ---------------------------------------------------------------------------
+
+/// `SetupSetDirectoryIdA/W`.
+pub fn api_setup_set_directory_id(
+    mut state: SetupApiCoreState,
+    hinf: u64,
+    id: u32,
+    dir_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if ensure_inf_slot(mut state, hinf) is .Err(e) { return finish_bool(e) }
+    if id != 0u32 && id < 0x8000u32 { return finish_bool(ERROR_INVALID_PARAMETER) }
+    let val_opt: Option<str> = if id == 0u32 { .None } else { guest_read_str(dir_va, wide) }
+    finish_bool(set_inf_directory_id_str(mut state, hinf, id, val_opt))
+}
+
+/// Internal helper shared by `SetupSetDirectoryId` and `SetupSetDirectoryIdEx`.
+pub fn set_inf_directory_id_str(
+    mut state: SetupApiCoreState,
+    hinf: u64,
+    id: u32,
+    dir_opt: Option<str>,
+) -> u32 needs { SetupApiCoreHost } {
+    if ensure_inf_slot(mut state, hinf) is .Err(e) { return e }
+    if id != 0u32 && id < 0x8000u32 { return ERROR_INVALID_PARAMETER }
+    let cur = state.inf_user_dirs.remove(hinf) ?? Map.new()
+    if id == 0u32 {
+        cur = Map.new()
+    } else if dir_opt is .Some(d) {
+        cur.insert(id, d.clone())
+    } else {
+        let _ = cur.remove(id)
+    }
+    state.inf_user_dirs.insert(hinf, move cur)
+    SetupApiCoreHost.set_inf_user_dir(hinf, id, dir_opt)
+    ERROR_SUCCESS
+}
+
+/// `SetupGetTargetPathA/W`.
+pub fn api_setup_get_target_path(
+    mut state: SetupApiCoreState,
+    hinf: u64,
+    ctx_va: u64,
+    section_va: u64,
+    out: u64,
+    cap: u32,
+    needed: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if ensure_inf_slot(mut state, hinf) is .Err(e) { return finish_bool(e) }
+    let sec_opt: Option<str> = if ctx_va == 0u64 {
+        guest_read_str(section_va, wide)
+    } else {
+        match guest_read_inf_ctx(mut state, ctx_va) {
+            .Ok(p) => .Some(state.inf_handles[p.1].files[p.2].sections[p.3].name.clone())
+            .Err(e) => return finish_bool(e)
+        }
+    }
+    match inf_target_path_str(mut state, hinf, sec_opt) {
+        .Ok(path) => finish_bool(emit_string_out(path, out, cap, needed, wide))
+        .Err(e) => finish_bool(e)
+    }
+}
+
+priv fn select_disk_entry(
+    state: SetupApiCoreState,
+    slot: u64,
+    section: str,
+    key: str,
+) -> Result<InfCtx, u32> needs { SetupApiCoreHost } {
+    let qual = "${section}.amd64"
+    match inf_select_line(state, slot, qual, .Some(key.clone()), 0u64, .None) {
+        .Ok(c) => .Ok(c)
+        .Err(_) => inf_select_line(state, slot, section, .Some(key.clone()), 0u64, .None)
+    }
+}
+
+/// `SetupGetSourceFileLocationA/W`.
+pub fn api_setup_get_source_file_location(
+    mut state: SetupApiCoreState,
+    hinf: u64,
+    ctx_va: u64,
+    name_va: u64,
+    id_out_va: u64,
+    out: u64,
+    cap: u32,
+    needed: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if id_out_va == 0u64 || !mem_accessible(id_out_va, 4u64, true) {
+        return finish_bool(ERROR_INVALID_PARAMETER)
+    }
+    let key = if ctx_va == 0u64 {
+        let .Some(n) = guest_read_str(name_va, wide) else {
+            return finish_bool(ERROR_INVALID_PARAMETER)
+        }
+        n
+    } else {
+        let p = match guest_read_inf_ctx(mut state, ctx_va) {
+            .Ok(v) => v
+            .Err(e) => return finish_bool(e)
+        }
+        let f = state.inf_handles[p.1].files[p.2]
+        let line = f.sections[p.3].lines[p.4]
+        let .Some(raw) = inf_line_field_text(line, 1u32) else { return finish_bool(0u32) }
+        inf_doc_expand(f, get_inf_user_dirs(state, p.0.root), raw)
+    }
+    let slot = match ensure_inf_slot(mut state, hinf) {
+        .Ok(s) => s
+        .Err(e) => return finish_bool(e)
+    }
+    let ctx = match select_disk_entry(state, slot, "SourceDisksFiles", key) {
+        .Ok(c) => c
+        .Err(e) => return finish_bool(e)
+    }
+    let loc = match inf_resolve_ctx(mut state, ctx) {
+        .Ok(l) => l
+        .Err(e) => return finish_bool(e)
+    }
+    let f = state.inf_handles[loc.0].files[loc.1]
+    let line = f.sections[loc.2].lines[loc.3]
+    let udirs = get_inf_user_dirs(state, hinf)
+    let .Some(d1_raw) = inf_line_field_text(line, 1u32) else { return finish_bool(ERROR_INVALID_DATA) }
+    let .Some(disk) = parse_setup_int(inf_doc_expand(f, udirs, d1_raw)) else { return finish_bool(ERROR_INVALID_DATA) }
+    let _ = guest_write_u32(id_out_va, disk.cast_unsigned())
+    let rel = if inf_line_field_text(line, 2u32) is .Some(d2_raw) { inf_doc_expand(f, udirs, d2_raw) } else { "" }
+    finish_bool(emit_string_out(rel, out, cap, needed, wide))
+}
+
+/// `SetupGetSourceInfoA/W`.
+pub fn api_setup_get_source_info(
+    mut state: SetupApiCoreState,
+    hinf: u64,
+    disk_id: u32,
+    info_kind: u32,
+    out: u64,
+    cap: u32,
+    needed: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let slot = match ensure_inf_slot(mut state, hinf) {
+        .Ok(s) => s
+        .Err(e) => return finish_bool(e)
+    }
+    let ctx = match select_disk_entry(state, slot, "SourceDisksNames", "${disk_id}") {
+        .Ok(c) => c
+        .Err(e) => return finish_bool(e)
+    }
+    let fidx: u32 = match info_kind {
+        1u32 => 4u32 // SRCINFO_PATH
+        2u32 => 2u32 // SRCINFO_TAGFILE
+        3u32 => 1u32 // SRCINFO_DESCRIPTION
+        4u32 => 5u32 // SRCINFO_FLAGS
+        5u32 => 6u32 // SRCINFO_TAGFILE2
+        _ => return finish_bool(ERROR_INVALID_PARAMETER)
+    }
+    let loc = match inf_resolve_ctx(mut state, ctx) {
+        .Ok(l) => l
+        .Err(e) => return finish_bool(e)
+    }
+    let f = state.inf_handles[loc.0].files[loc.1]
+    let line = f.sections[loc.2].lines[loc.3]
+    let udirs = get_inf_user_dirs(state, hinf)
+    let val = if inf_line_field_text(line, fidx) is .Some(raw) { inf_doc_expand(f, udirs, raw) } else { "" }
+    finish_bool(emit_string_out(val, out, cap, needed, wide))
+}
+
+/// Compute uncompressed source file size in bytes (rounded up to `round`).
+pub fn inf_source_file_bytes(
+    mut state: SetupApiCoreState,
+    hinf: u64,
+    name: str,
+    round: u32,
+) -> Result<u32, u32> needs { SetupApiCoreHost } {
+    let slot = match ensure_inf_slot(mut state, hinf) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let ctx = match select_disk_entry(state, slot, "SourceDisksFiles", name) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    let loc = match inf_resolve_ctx(mut state, ctx) {
+        .Ok(l) => l
+        .Err(e) => return .Err(e)
+    }
+    let f = state.inf_handles[loc.0].files[loc.1]
+    let line = f.sections[loc.2].lines[loc.3]
+    let udirs = get_inf_user_dirs(state, hinf)
+    let .Some(f3_raw) = inf_line_field_text(line, 3u32) else { return .Err(ERROR_INVALID_DATA) }
+    let val = inf_doc_expand(f, udirs, f3_raw)
+    let bytes_opt = if val.len() >= 2u64 && val.byte(0u64) == '0' && (val.byte(1u64) == 'x' || val.byte(1u64) == 'X') {
+        parse_u32_radix(str_slice_bytes(val, 2u64, val.len()), 16u32)
+    } else {
+        parse_u32_radix(val, 10u32)
+    }
+    let .Some(bytes) = bytes_opt else { return .Err(ERROR_INVALID_DATA) }
+    let q: u64 = if round == 0u32 { 1u64 } else { round.to_u64() }
+    let units = (bytes.to_u64() + q - 1u64) / q
+    let rounded = units * q
+    match u64_to_u32(rounded) {
+        .Some(v) => .Ok(v)
+        .None => .Err(ERROR_ARITHMETIC_OVERFLOW)
+    }
+}
+
+priv fn line_copy_source(doc: InfDoc, udirs: Map<u32, str>, line: InfLine) -> Result<str, u32> needs { SetupApiCoreHost } {
+    if inf_line_field_text(line, 2u32) is .Some(r2) {
+        let s2 = inf_doc_expand(doc, udirs, r2)
+        if !s2.is_empty() { return .Ok(s2) }
+    }
+    let .Some(r1) = inf_line_field_text(line, 1u32) else { return .Err(ERROR_INVALID_DATA) }
+    .Ok(inf_doc_expand(doc, udirs, r1))
+}
+
+/// `SetupGetSourceFileSizeA/W`.
+pub fn api_setup_get_source_file_size(
+    mut state: SetupApiCoreState,
+    hinf: u64,
+    ctx_va: u64,
+    name_va: u64,
+    section_va: u64,
+    out_va: u64,
+    round: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let specified: u32 = (if ctx_va != 0u64 { 1u32 } else { 0u32 })
+        + (if name_va != 0u64 { 1u32 } else { 0u32 })
+        + (if section_va != 0u64 { 1u32 } else { 0u32 })
+    if out_va == 0u64 || specified != 1u32 || !mem_accessible(out_va, 4u64, true) {
+        return finish_bool(ERROR_INVALID_PARAMETER)
+    }
+    let slot = match ensure_inf_slot(mut state, hinf) {
+        .Ok(s) => s
+        .Err(e) => return finish_bool(e)
+    }
+    let total: u32 = 0u32
+    if name_va != 0u64 {
+        let .Some(name) = guest_read_str(name_va, wide) else {
+            return finish_bool(ERROR_INVALID_PARAMETER)
+        }
+        match inf_source_file_bytes(mut state, hinf, name, round) {
+            .Ok(sz) => total = sz
+            .Err(e) => return finish_bool(e)
+        }
+    } else if section_va != 0u64 {
+        let .Some(sec) = guest_read_str(section_va, wide) else {
+            return finish_bool(ERROR_INVALID_PARAMETER)
+        }
+        let udirs = get_inf_user_dirs(state, hinf)
+        let files = state.inf_handles[slot].files.clone()
+        let lsec = ascii_lower(sec)
+        let found = false
+        let sum: u64 = 0u64
+        for fi in 0u64..files.len() {
+            let f = files[fi]
+            let .Some(sidx) = f.section_map.lookup(lsec) else { continue }
+            found = true
+            let lines = f.sections[sidx].lines
+            for li in 0u64..lines.len() {
+                let sname = match line_copy_source(f, udirs, lines[li]) {
+                    .Ok(s) => s
+                    .Err(e) => return finish_bool(e)
+                }
+                let sz = match inf_source_file_bytes(mut state, hinf, sname, round) {
+                    .Ok(v) => v
+                    .Err(e) => return finish_bool(e)
+                }
+                sum += sz.to_u64()
+                if sum > std.u32.MAX.to_u64() { return finish_bool(ERROR_ARITHMETIC_OVERFLOW) }
+            }
+        }
+        if !found { return finish_bool(ERROR_SECTION_NOT_FOUND) }
+        total = low_u32(sum)
+    } else {
+        let p = match guest_read_inf_ctx(mut state, ctx_va) {
+            .Ok(v) => v
+            .Err(e) => return finish_bool(e)
+        }
+        let f = state.inf_handles[p.1].files[p.2]
+        let line = f.sections[p.3].lines[p.4]
+        let sname = match line_copy_source(f, get_inf_user_dirs(state, p.0.root), line) {
+            .Ok(s) => s
+            .Err(e) => return finish_bool(e)
+        }
+        match inf_source_file_bytes(mut state, hinf, sname, round) {
+            .Ok(sz) => total = sz
+            .Err(e) => return finish_bool(e)
+        }
+    }
+    let _ = guest_write_u32(out_va, total)
+    finish_bool(ERROR_SUCCESS)
+}
+
+/// `SetupDiGetActualSectionToInstall{A,W,ExA,ExW}`.
+pub fn api_setup_di_get_actual_section_to_install(
+    mut state: SetupApiCoreState,
+    hinf: u64,
+    section_va: u64,
+    platform_va: u64,
+    out: u64,
+    cap: u32,
+    needed: u64,
+    ext_ptr_va: u64,
+    reserved: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if reserved != 0u64 { return finish_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(base) = guest_read_str(section_va, wide) else {
+        return finish_bool(ERROR_INVALID_PARAMETER)
+    }
+    if ensure_inf_slot(mut state, hinf) is .Err(e) { return finish_bool(e) }
+    let suffix = match alt_platform_suffix(platform_va) {
+        .Ok(s) => s
+        .Err(e) => return finish_bool(e)
+    }
+    let full = match inf_actual_section_str(mut state, hinf, base, suffix) {
+        .Ok(s) => s
+        .Err(e) => return finish_bool(e)
+    }
+    let rc = emit_string_out(full, out, cap, needed, wide)
+    if rc != 0u32 { return finish_bool(rc) }
+    if ext_ptr_va != 0u64 && out != 0u64 {
+        let ext_va = if full == base {
+            0u64
+        } else {
+            let stride = if wide { 2u64 } else { 1u64 }
+            out + text_unit_len(base, wide) * stride
+        }
+        let _ = guest_write_u64(ext_ptr_va, ext_va)
+    }
+    finish_bool(ERROR_SUCCESS)
+}
+
+/// `SetupDiGetINFClassA/W`.
+pub fn api_setup_di_get_inf_class(
+    mut state: SetupApiCoreState,
+    name_va: u64,
+    guid_out: u64,
+    out: u64,
+    cap: u32,
+    needed: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let .Some(name) = guest_read_str(name_va, wide) else {
+        return finish_bool(ERROR_INVALID_PARAMETER)
+    }
+    let doc = match read_inf_from_host(mut state, name, .None, 2u32, false) {
+        .Ok(d) => d
+        .Err(pair) => return finish_bool(pair.0)
+    }
+    if guid_out == 0u64 || out == 0u64 || cap == 0u32 {
+        return finish_bool(ERROR_INVALID_PARAMETER)
+    }
+    let empty_dirs: Map<u32, str> = Map.new()
+    let cls_opt = inf_doc_value(doc, empty_dirs, "version", "Class")
+    let id_opt = inf_doc_value(doc, empty_dirs, "version", "ClassGUID")
+    let gbytes_opt: Option<[u8; 16]> = .None
+    if id_opt is .Some(gstr) {
+        let .Some(gb) = parse_guid_bytes(gstr) else { return finish_bool(ERROR_INVALID_PARAMETER) }
+        gbytes_opt = .Some(gb)
+    } else if cls_opt is .Some(cname) {
+        if eq_ci(cname, "Display") {
+            gbytes_opt = .Some(GUID_DEVCLASS_DISPLAY)
+        } else if eq_ci(cname, "HIDClass") {
+            gbytes_opt = .Some(GUID_HIDCLASS)
+        }
+    } else {
+        return finish_bool(ERROR_NO_ASSOCIATED_CLASS)
+    }
+    let out_name = match cls_opt {
+        .Some(c) => c
+        .None => match gbytes_opt {
+            .Some(gb) => {
+                if guid_eq(gb, GUID_DEVCLASS_DISPLAY) { "Display" }
+                else if guid_eq(gb, GUID_HIDCLASS) { "HIDClass" }
+                else { "" }
+            }
+            .None => ""
+        }
+    }
+    let rc = emit_string_out(out_name, out, cap, needed, wide)
+    if rc != 0u32 { return finish_bool(rc) }
+    if gbytes_opt is .Some(gb) {
+        if !mem_accessible(guid_out, 16u64, true) || !guest_write_exact(guid_out, gb) {
+            return finish_bool(ERROR_INVALID_USER_BUFFER)
+        }
+    }
+    finish_bool(ERROR_SUCCESS)
+}
+
+/// `SetupGetInfFileListA/W`.
+pub fn api_setup_get_inf_file_list(
+    mut state: SetupApiCoreState,
+    dir_va: u64,
+    style: u32,
+    out: u64,
+    cap: u32,
+    needed: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if (style & ~0x33u32) != 0u32 || (style & 3u32) == 0u32 {
+        return finish_bool(ERROR_INVALID_PARAMETER)
+    }
+    let dir = match guest_read_str(dir_va, wide) {
+        .Some(d) => d
+        .None => "${SetupApiCoreHost.windows_dir()}\\inf"
+    }
+    if dir.is_empty() { return finish_bool(ERROR_INVALID_PARAMETER) }
+    if !SetupApiCoreHost.is_mounted(dir) { return finish_bool(ERROR_PATH_NOT_FOUND) }
+    let st = match (try SetupApiCoreHost.stat_mapped(dir, false)) {
+        .Ok(s) => s
+        .Err(e) => {
+            if e.code == ERROR_FILE_NOT_FOUND || e.code == ERROR_PATH_NOT_FOUND {
+                return finish_bool(ERROR_PATH_NOT_FOUND)
+            }
+            return finish_bool(ERROR_ACCESS_DENIED)
+        }
+    }
+    if st.is_file { return finish_bool(ERROR_DIRECTORY) }
+    let entries = match (try SetupApiCoreHost.read_dir_mapped(dir, false)) {
+        .Ok(es) => es
+        .Err(e) => return finish_bool(if e.code == ERROR_FILE_NOT_FOUND { ERROR_PATH_NOT_FOUND } else { e.code })
+    }
+    let names: Vec<str> = Vec.new()
+    let base = trim_end_seps(dir)
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if !e.is_file || !ends_with_ci(e.name, ".inf") { continue }
+        let full = "${base}\\${e.name}"
+        if read_inf_from_host(mut state, full, .None, 1u32, false) is .Ok(doc) {
+            if (style & doc.style) != 0u32 { names.push(e.name.clone()) }
+        }
+    }
+    names.sort_by { a, b =>
+        let la = ascii_lower(a)
+        let lb = ascii_lower(b)
+        if la < lb { .Less } else if la > lb { .Greater } else { .Equal }
+    }
+    finish_bool(emit_multisz_out(names.view_of(), .SingleNul, out, cap, needed, wide))
+}
+
+// ---------------------------------------------------------------------------
+// `SP_INF_INFORMATION` exports (8)
+// ---------------------------------------------------------------------------
+
+priv fn push_utf16_bounded(mut out: std.bytes.Bytes, text: str) -> u32 {
+    let tmp = std.bytes.Bytes.new()
+    port_bytes.encode_utf16_le_into(text, mut tmp)
+    let raw = tmp.view_of()
+    if out.len() + raw.len() > MAX_INF_INFO_BYTES { return ERROR_NOT_ENOUGH_MEMORY }
+    out.push_bytes(raw)
+    ERROR_SUCCESS
+}
+
+priv fn push_utf16_nul_bounded(mut out: std.bytes.Bytes) -> u32 {
+    if out.len() + 2u64 > MAX_INF_INFO_BYTES { return ERROR_NOT_ENOUGH_MEMORY }
+    out.push_u16_le(0u16)
+    ERROR_SUCCESS
+}
+
+priv fn encode_version_record(
+    mut out: std.bytes.Bytes,
+    doc: InfDoc,
+    udirs: Map<u32, str>,
+) -> u32 needs { SetupApiCoreHost } {
+    if push_utf16_bounded(mut out, doc.filename) != 0u32 { return ERROR_NOT_ENOUGH_MEMORY }
+    if push_utf16_nul_bounded(mut out) != 0u32 { return ERROR_NOT_ENOUGH_MEMORY }
+    if doc.style == 1u32 {
+        if inf_doc_value(doc, udirs, "Identification", "OptionType") is .Some(cls) {
+            if push_utf16_bounded(mut out, "Class") != 0u32
+                || push_utf16_nul_bounded(mut out) != 0u32
+                || push_utf16_bounded(mut out, cls) != 0u32
+                || push_utf16_nul_bounded(mut out) != 0u32
+            {
+                return ERROR_NOT_ENOUGH_MEMORY
+            }
+        }
+        if inf_doc_value(doc, udirs, "Signature", "FileType") is .Some(sig) {
+            if push_utf16_bounded(mut out, "Signature") != 0u32
+                || push_utf16_nul_bounded(mut out) != 0u32
+                || push_utf16_bounded(mut out, sig) != 0u32
+                || push_utf16_nul_bounded(mut out) != 0u32
+            {
+                return ERROR_NOT_ENOUGH_MEMORY
+            }
+            if eq_ci(sig, "MICROSOFT_FILE") {
+                if push_utf16_bounded(mut out, "Provider") != 0u32
+                    || push_utf16_nul_bounded(mut out) != 0u32
+                    || push_utf16_bounded(mut out, "Microsoft") != 0u32
+                    || push_utf16_nul_bounded(mut out) != 0u32
+                {
+                    return ERROR_NOT_ENOUGH_MEMORY
+                }
+            }
+        }
+    } else if doc.section_map.lookup("version") is .Some(sidx) {
+        let lines = doc.sections[sidx].lines
+        for i in 0u64..lines.len() {
+            let line = lines[i]
+            let .Some(kraw) = inf_line_field_text(line, 0u32) else { continue }
+            let key = inf_doc_expand(doc, udirs, kraw)
+            if key.is_empty() { continue }
+            if push_utf16_bounded(mut out, key) != 0u32 || push_utf16_nul_bounded(mut out) != 0u32 {
+                return ERROR_NOT_ENOUGH_MEMORY
+            }
+            for vi in 0u64..line.values.len() {
+                if vi != 0u64 && push_utf16_bounded(mut out, ",") != 0u32 {
+                    return ERROR_NOT_ENOUGH_MEMORY
+                }
+                if push_utf16_bounded(mut out, inf_doc_expand(doc, udirs, line.values[vi].text)) != 0u32 {
+                    return ERROR_NOT_ENOUGH_MEMORY
+                }
+            }
+            if push_utf16_nul_bounded(mut out) != 0u32 { return ERROR_NOT_ENOUGH_MEMORY }
+        }
+    }
+    push_utf16_nul_bounded(mut out)
+}
+
+priv fn query_device_path_str() -> Result<str, u32> needs { SetupApiCoreHost } {
+    let hkey = match (try SetupApiCoreHost.reg_open_key(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion", KEY_READ)) {
+        .Ok(k) => k
+        .Err(e) => return .Err(e.code)
+    }
+    let q = try SetupApiCoreHost.reg_query_value(hkey, .Some("DevicePath"))
+    let _ = SetupApiCoreHost.reg_close_key(hkey)
+    let val = match q {
+        .Ok(v) => v
+        .Err(e) => return .Err(e.code)
+    }
+    if val.reg_type != REG_SZ && val.reg_type != REG_EXPAND_SZ {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let count = val.data.len() / 2u64
+    let end = count
+    for i in 0u64..count {
+        if std.bytes.load_u16_le(val.data.view_of(), i * 2u64) == 0u16 {
+            end = i
+            break
+        }
+    }
+    .Ok((try port_bytes.decode_utf16_le_lossy(val.data.view_of()[0u64..(end * 2u64)])).ok() ?? "")
+}
+
+/// `SetupGetInfInformationA/W`.
+pub fn api_setup_get_inf_information(
+    mut state: SetupApiCoreState,
+    spec: u64,
+    control: u32,
+    out: u64,
+    cap: u32,
+    needed: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let docs: Vec<InfDoc> = Vec.new()
+    let udirs: Map<u32, str> = Map.new()
+    if control == 1u32 {
+        let slot = match ensure_inf_slot(mut state, spec) {
+            .Ok(s) => s
+            .Err(e) => return finish_bool(e)
+        }
+        let files = state.inf_handles[slot].files.clone()
+        for i in 0u64..files.len() { docs.push(files[i].clone()) }
+        udirs = get_inf_user_dirs(state, spec)
+    } else if control >= 2u32 && control <= 5u32 {
+        let .Some(name) = guest_read_str(spec, wide) else {
+            return finish_bool(ERROR_INVALID_PARAMETER)
+        }
+        if control == 5u32 {
+            let dp = match query_device_path_str() {
+                .Ok(s) => s
+                .Err(e) => return finish_bool(e)
+            }
+            let parts = dp.split(";")
+            let found = for i in 0u64..parts.len() {
+                let p = trim_ascii(parts[i])
+                if p.is_empty() { continue }
+                let full = "${trim_end_seps(p)}\\${name}"
+                match read_inf_from_host(mut state, full, .None, 2u32, false) {
+                    .Ok(d) => {
+                        docs.push(d)
+                        break true
+                    }
+                    .Err(pair) => {
+                        if pair.0 != ERROR_FILE_NOT_FOUND { return finish_bool(pair.0) }
+                    }
+                }
+            } else { false }
+            if !found { return finish_bool(ERROR_FILE_NOT_FOUND) }
+        } else {
+            let target = if control == 2u32 { SetupApiCoreHost.path_absolute(name) } else { name }
+            match read_inf_from_host(mut state, target, .None, 2u32, control == 4u32) {
+                .Ok(d) => docs.push(d)
+                .Err(pair) => return finish_bool(pair.0)
+            }
+        }
+    } else {
+        return finish_bool(ERROR_INVALID_PARAMETER)
+    }
+    if docs.len() == 0u64 { return finish_bool(ERROR_INVALID_HANDLE) }
+    let buf = std.bytes.Bytes.new()
+    buf.push_u32_le(docs[0u64].style)
+    buf.push_u32_le(low_u32(docs.len()))
+    buf.push_u32_le(0u32)
+    for i in 0u64..docs.len() {
+        let rc = encode_version_record(mut buf, docs[i], udirs)
+        if rc != 0u32 { return finish_bool(rc) }
+    }
+    let raw = std.bytes.Bytes.into_vec(move buf)
+    let .Some(total) = u64_to_u32(raw.len()) else { return finish_bool(ERROR_NOT_ENOUGH_MEMORY) }
+    let body_len = total - 12u32
+    raw[8u64] = (body_len & 0xFFu32).to_u8()
+    raw[9u64] = ((body_len >> 8u32) & 0xFFu32).to_u8()
+    raw[10u64] = ((body_len >> 16u32) & 0xFFu32).to_u8()
+    raw[11u64] = ((body_len >> 24u32) & 0xFFu32).to_u8()
+    let rc = emit_bytes_out(raw.view_of(), out, cap, needed)
+    if rc != 0u32 { return finish_bool(rc) }
+    if out == 0u64 && cap >= total { return finish_bool(ERROR_INVALID_PARAMETER) }
+    finish_bool(ERROR_SUCCESS)
+}
+
+priv struct DecodedInfInfo {
+    filename: str
+    entries: Vec<(str, str)>
+}
+
+priv fn take_utf16_str(words: [u16], mut pos: u64) -> Result<(str, u64), u32> {
+    let n = words.len()
+    let end: Option<u64> = .None
+    for i in pos..n {
+        if words[i] == 0u16 {
+            end = .Some(i)
+            break
+        }
+    }
+    let .Some(e) = end else { return .Err(ERROR_INVALID_DATA) }
+    let s = wide_units_to_str(words[pos..e])
+    .Ok((s, e + 1u64))
+}
+
+priv fn decode_inf_info(
+    info_va: u64,
+    index: u32,
+) -> Result<DecodedInfInfo, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if info_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    if !mem_accessible(info_va, 12u64, false) { return .Err(ERROR_INVALID_DATA) }
+    let hdr: [u8; 12] = [0u8; 12]
+    if !guest_read_exact(info_va, mut hdr) { return .Err(ERROR_INVALID_DATA) }
+    let count = std.bytes.load_u32_le(hdr, 4u64)
+    if index >= count { return .Err(ERROR_INVALID_PARAMETER) }
+    let nbytes = std.bytes.load_u32_le(hdr, 8u64).to_u64()
+    if nbytes > MAX_INF_INFO_BYTES || (nbytes % 2u64) != 0u64 || count.to_u64() > nbytes / 4u64 {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let .Ok(body_va) = (try port_bytes.checked_add_u64(info_va, 12u64)) else { return .Err(ERROR_INVALID_DATA) }
+    if !mem_accessible(body_va, nbytes, false) { return .Err(ERROR_INVALID_DATA) }
+    let .Some(raw) = guest_read_bytes_vec(body_va, nbytes) else { return .Err(ERROR_INVALID_DATA) }
+    let wcount = nbytes / 2u64
+    let words = Vec.with_capacity(wcount)
+    for i in 0u64..wcount {
+        words.push(std.bytes.load_u16_le(raw.view_of(), i * 2u64))
+    }
+    let pos: u64 = 0u64
+    for cur in 0u64..(index.to_u64() + 1u64) {
+        let fn_pair = match take_utf16_str(words.view_of(), mut pos) {
+            .Ok(p) => p
+            .Err(e) => return .Err(e)
+        }
+        let fname = fn_pair.0
+        pos = fn_pair.1
+        let entries: Vec<(str, str)> = Vec.new()
+        loop {
+            let k_pair = match take_utf16_str(words.view_of(), mut pos) {
+                .Ok(p) => p
+                .Err(e) => return .Err(e)
+            }
+            let key = k_pair.0
+            pos = k_pair.1
+            if key.is_empty() { break }
+            let v_pair = match take_utf16_str(words.view_of(), mut pos) {
+                .Ok(p) => p
+                .Err(e) => return .Err(e)
+            }
+            let val = v_pair.0
+            pos = v_pair.1
+            if cur == index.to_u64() {
+                if entries.len() >= MAX_INF_INFO_ENTRIES { return .Err(ERROR_INVALID_DATA) }
+                entries.push((key, val))
+            }
+        }
+        if cur == index.to_u64() {
+            return .Ok(DecodedInfInfo { filename: fname, entries })
+        }
+    }
+    .Err(ERROR_INVALID_DATA)
+}
+
+priv fn decoded_info_value(info: DecodedInfInfo, key: str) -> Option<str> {
+    for i in 0u64..info.entries.len() {
+        if eq_ci(info.entries[i].0, key) { return .Some(info.entries[i].1.clone()) }
+    }
+    .None
+}
+
+/// `SetupQueryInfFileInformationA/W`.
+pub fn api_setup_query_inf_file_info(
+    info_va: u64,
+    index: u32,
+    out: u64,
+    cap: u32,
+    needed: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let rec = match decode_inf_info(info_va, index) {
+        .Ok(r) => r
+        .Err(e) => return finish_bool(e)
+    }
+    finish_bool(emit_string_out(rec.filename, out, cap, needed, wide))
+}
+
+/// `SetupQueryInfVersionInformationA/W`.
+pub fn api_setup_query_inf_version_info(
+    info_va: u64,
+    index: u32,
+    key_va: u64,
+    out: u64,
+    cap: u32,
+    needed: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let rec = match decode_inf_info(info_va, index) {
+        .Ok(r) => r
+        .Err(e) => return finish_bool(e)
+    }
+    if key_va != 0u64 {
+        let .Some(key) = guest_read_str(key_va, wide) else {
+            return finish_bool(ERROR_INVALID_PARAMETER)
+        }
+        let .Some(val) = decoded_info_value(rec, key) else {
+            return finish_bool(ERROR_LINE_NOT_FOUND)
+        }
+        return finish_bool(emit_string_out(val, out, cap, needed, wide))
+    }
+    let keys: Vec<str> = Vec.with_capacity(rec.entries.len())
+    for i in 0u64..rec.entries.len() { keys.push(rec.entries[i].0.clone()) }
+    finish_bool(emit_multisz_out(keys.view_of(), .SingleNul, out, cap, needed, wide))
+}
+
+/// `SetupQueryInfOriginalFileInformationA/W`.
+pub fn api_setup_query_inf_original_file_info(
+    info_va: u64,
+    index: u32,
+    platform_va: u64,
+    out: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let unit: u64 = if wide { 2u64 } else { 1u64 }
+    let stride = unit * MAX_PATH_CHARS
+    let total = 4u64 + 2u64 * stride
+    if out == 0u64 || !mem_accessible(out, 4u64, false) {
+        return finish_bool(ERROR_INVALID_USER_BUFFER)
+    }
+    let .Some(cb) = guest_read_u32(out) else { return finish_bool(ERROR_INVALID_USER_BUFFER) }
+    if cb.to_u64() != total || !mem_accessible(out, total, true) {
+        return finish_bool(ERROR_INVALID_USER_BUFFER)
+    }
+    let rec = match decode_inf_info(info_va, index) {
+        .Ok(r) => r
+        .Err(e) => return finish_bool(e)
+    }
+    let suffix = match alt_platform_suffix(platform_va) {
+        .Ok(s) => s
+        .Err(e) => return finish_bool(e)
+    }
+    let catalog = decoded_info_value(rec, "CatalogFile${suffix}")
+        ?? decoded_info_value(rec, "CatalogFile.NT")
+        ?? decoded_info_value(rec, "CatalogFile")
+        ?? ""
+    let fname = path_basename(rec.filename)
+    if text_unit_len(fname, wide) >= MAX_PATH_CHARS || text_unit_len(catalog, wide) >= MAX_PATH_CHARS {
+        return finish_bool(ERROR_INSUFFICIENT_BUFFER)
+    }
+    let ok1 = if wide {
+        (try win32_rt_base.write_wstr_u16(out + 4u64, MAX_PATH_CHARS, fname)).is_ok()
+    } else {
+        (try win32_rt_base.write_cstr_u8(out + 4u64, MAX_PATH_CHARS, fname)).is_ok()
+    }
+    let ok2 = if wide {
+        (try win32_rt_base.write_wstr_u16(out + 4u64 + stride, MAX_PATH_CHARS, catalog)).is_ok()
+    } else {
+        (try win32_rt_base.write_cstr_u8(out + 4u64 + stride, MAX_PATH_CHARS, catalog)).is_ok()
+    }
+    finish_bool(if ok1 && ok2 { ERROR_SUCCESS } else { ERROR_INVALID_USER_BUFFER })
+}

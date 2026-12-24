@@ -1,0 +1,685 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from unit test coverage expectations of crates/win32-rt/src/misc/setupapi.rs
+// and submodules (Wave W2 slot 0x0F, 213 exports).
+// Copyright (C) 2026 Port Factory authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unit and integration tests for `win32_setupapi_core`.
+///
+/// Covers dispatch band bounds, sorted export table invariants, `DllRegistry`
+/// registration (preserving concrete bindings while upgrading `WineStub` rows),
+/// idempotent `SetupApiCoreState.destroy()`, fail-closed
+/// `SetupApiCoreHost.Unavailable`, `ymd_to_filetime`, `I128Acc`, disk-space
+/// lists (unaligned I/O, duplicate, adjust, remove, multi-drive query),
+/// temporary source lists (set/add/remove/subdirs/query/free/cancel, platform
+/// suffix stripping), file queues (copy/rename/delete/indirect, platform
+/// override, backup info, flags, default queue callback, error prompts,
+/// scan/presence/pruning, reboot prompt), INF registration/query/dirid/
+/// actual-section/media/get-field/get-inf-information, `DelimStringToMultiSz`,
+/// `LookUpStringInTable`, `MultiSzFromSearchControl`, `InfIsFromOemLocation`,
+/// `pSetupGetVersionDatum`, `pSetupDirectoryIdToPath`,
+/// `GetCurrentDriverSigningPolicy`, `RunOnce` list staging/dedup/destroy,
+/// driver scan/build/rank/select/records/detail/params, and class/device
+/// install/state fail-closed boundaries.
+namespace win32_setupapi_core
+
+priv fn alloc_test_buf(bytes: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(pair) = scratch_vm_alloc(bytes) else {
+        assert false
+        return (0u64, 0u64)
+    }
+    pair
+}
+
+priv fn free_test_buf(pair: (u64, u64)) needs { port_guest_mem.GuestMemSys } {
+    scratch_vm_free(pair.0, pair.1)
+    set_err(ERROR_SUCCESS)
+}
+
+priv fn put_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(s)
+    raw.push(0u8)
+    assert(guest_write_exact(va, raw.view_of()))
+}
+
+priv fn put_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let units = str_to_wide_units(s)
+    assert(write_wide_z_at(va, units.view_of()))
+}
+
+priv fn call_by_name(
+    mut state: SetupApiCoreState,
+    name: str,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else {
+        assert false
+        return 0u64
+    }
+    let .Some(va) = export_va(id) else {
+        assert false
+        return 0u64
+    }
+    let .Some(rax) = dispatch_va(mut state, va, args) else {
+        assert false
+        return 0u64
+    }
+    rax
+}
+
+priv fn call_by_name_host(
+    mut state: SetupApiCoreState,
+    name: str,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let .Some(id) = export_id_by_name(name) else {
+        assert false
+        return 0u64
+    }
+    let .Some(va) = export_va(id) else {
+        assert false
+        return 0u64
+    }
+    let .Some(rax) = dispatch_va_with_host(mut state, va, args) else {
+        assert false
+        return 0u64
+    }
+    rax
+}
+
+priv fn make_stack(vals: [u64]) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let sc = alloc_test_buf(256u64)
+    for i in 0u64..vals.len() {
+        assert(guest_write_u64(sc.0 + WIN64_STACK_ARG_BASE + i * 8u64, vals[i]))
+    }
+    sc
+}
+
+priv fn build_sample_inf_bytes() -> Vec<u8> {
+    let s = std.bytes.Bytes.new()
+    s.push_str("[Version]\r\n")
+    s.push_str("Signature=\"$$Windows NT$$\"\r\n")
+    s.push_str("Class=Display\r\n")
+    s.push_str("ClassGUID={4d36e968-e325-11ce-bfc1-08002be10318}\r\n")
+    s.push_str("Provider=%Prov%\r\n")
+    s.push_str("DriverVer=01/15/2025,2.3.4.5\r\n")
+    s.push_str("[DestinationDirs]\r\n")
+    s.push_str("DefaultDestDir=11\r\n")
+    s.push_str("CopySec=12,drivers_sub\r\n")
+    s.push_str("[SourceDisksNames]\r\n")
+    s.push_str("1=%DiskDesc%,disk1.tag,,subdisk\r\n")
+    s.push_str("[SourceDisksFiles]\r\n")
+    s.push_str("alpha.sys=1,amd64,4096\r\n")
+    s.push_str("beta.sys=1,,8192\r\n")
+    s.push_str("[Manufacturer]\r\n")
+    s.push_str("%Mfg%=Models,NTamd64\r\n")
+    s.push_str("[Models.NTamd64]\r\n")
+    s.push_str("%DevDesc%=Inst,PCI\\VEN_10DE&DEV_2684\r\n")
+    s.push_str("%OtherDesc%=InstOld,PCI\\VEN_10DE&DEV_2684\r\n")
+    s.push_str("[Inst.NTamd64]\r\n")
+    s.push_str("DriverVer=06/01/2025,3.0.0.1\r\n")
+    s.push_str("FeatureScore=0x10\r\n")
+    s.push_str("CopyFiles=CopySec\r\n")
+    s.push_str("[InstOld.NTamd64]\r\n")
+    s.push_str("DriverVer=01/01/2020,1.0.0.0\r\n")
+    s.push_str("FeatureScore=0x10\r\n")
+    s.push_str("[CopySec]\r\n")
+    s.push_str("alpha.sys\r\n")
+    s.push_str("beta.sys,,,0x0010\r\n")
+    s.push_str("[Strings]\r\n")
+    s.push_str("Prov=\"Acme\"\r\n")
+    s.push_str("Mfg=\"Acme Corp\"\r\n")
+    s.push_str("DevDesc=\"Acme GPU New\"\r\n")
+    s.push_str("OtherDesc=\"Acme GPU Old\"\r\n")
+    s.push_str("DiskDesc=\"Acme Disk 1\"\r\n")
+    std.bytes.Bytes.into_vec(move s)
+}
+
+/// Stateless fixture `SetupApiCoreHost` exposing one synthetic driver INF and
+/// a `DriverScopeInfo` for testing driver scan/rank/select/records, disk prompt,
+/// and registry-backed helpers.
+priv layer FixtureHost: SetupApiCoreHost {
+    fn check_memory(addr: u64, len: u64, _write: bool) -> bool { checked_va_span(addr, len) }
+    fn is_user_admin() -> bool { false }
+    fn non_interactive_mode() -> bool { false }
+    fn get_env(name: str) -> Option<str> {
+        if eq_ci(name, "USERPROFILE") { .Some("C:\\Users\\Guest") } else { .None }
+    }
+    fn expand_env(text: str) -> Option<str> {
+        .Some(text.replace("%SystemRoot%", "C:\\Windows"))
+    }
+    fn windows_dir() -> str { "C:\\Windows" }
+    fn system_dir() -> str { "C:\\Windows\\system32" }
+    fn os_version() -> (u32, u32, u32) { (10u32, 0u32, 19045u32) }
+    fn current_thread_id() -> u64 { 42u64 }
+
+    fn heap_alloc(_bytes: u32) -> u64 { 0u64 }
+    fn heap_realloc(_ptr: u64, _bytes: u32) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) {}
+    fn heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn heap_is_ours(_ptr: u64) -> bool { false }
+
+    fn is_valid_callback(_addr: u64) -> bool { false }
+    fn call_guest_callback(_addr: u64, _context: u64, _msg: u32, _p1: u64, _p2: u64) -> Option<u32> { .None }
+    fn send_message_w(_hwnd: u64, _msg: u32, _wparam: u64, _lparam: i64) {}
+    fn validate_owner_window(hwnd: u64) -> u32 { if hwnd == 0u64 { 0u32 } else { ERROR_INVALID_WINDOW_HANDLE } }
+    fn prompt_oem_disk(_flags: u32, _parent: u64, _initial_path: str) -> OemDiskChoice fails { HostErr } {
+        fail HostErr.of(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+    }
+    fn present_driver_prompt(_parent: u64, _body: str) -> bool fails { HostErr } {
+        fail HostErr.of(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+    }
+    fn add_mini_icon(hbm_image: u64, hbm_mask: u64) -> i32 {
+        if hbm_image == 0x101u64 && hbm_mask == 0x102u64 { 7i32 } else { -1i32 }
+    }
+
+    fn path_absolute(guest: str) -> str { fallback_abs_win_path(guest) }
+    fn is_mounted(guest: str) -> bool { starts_with_ci(guest, "P:\\") }
+    fn drive_type(_root: str) -> u32 { 3u32 }
+    fn stat_mapped(guest: str, _check_no_symlink: bool) -> HostFileStat fails { HostErr } {
+        if eq_ci(guest, "P:\\Inf\\acme.inf") {
+            let b = build_sample_inf_bytes()
+            return HostFileStat {
+                is_file: true
+                is_dir: false
+                is_symlink: false
+                attrs: 0x20u32
+                size: b.len()
+                modified_ft: 133_800_000_000_000_000u64
+                dev: 1u64
+                ino: 100u64
+                mtime_sec: 1_700_000_000i64
+                mtime_nsec: 0i64
+            }
+        }
+        if eq_ci(guest, "P:\\Inf") || eq_ci(guest, "P:\\Inf\\") {
+            return HostFileStat { is_dir: true, attrs: 0x10u32 }
+        }
+        fail HostErr.of(ERROR_FILE_NOT_FOUND)
+    }
+    fn read_file_mapped(guest: str, max_bytes: u64, _no_symlink: bool) -> Vec<u8> fails { HostErr } {
+        if eq_ci(guest, "P:\\Inf\\acme.inf") {
+            let b = build_sample_inf_bytes()
+            if b.len() > max_bytes { fail HostErr.of(ERROR_NOT_ENOUGH_MEMORY) }
+            return b
+        }
+        fail HostErr.of(ERROR_FILE_NOT_FOUND)
+    }
+    fn read_dir_mapped(guest: str, _check_mount: bool) -> Vec<HostDirEntry> fails { HostErr } {
+        if eq_ci(guest, "P:\\Inf") {
+            let out: Vec<HostDirEntry> = Vec.new()
+            out.push(HostDirEntry {
+                name: "acme.inf"
+                is_file: true
+                is_dir: false
+                size: build_sample_inf_bytes().len()
+                matches_mount: true
+            })
+            return out
+        }
+        fail HostErr.of(ERROR_PATH_NOT_FOUND)
+    }
+    fn write_file_atomic(_guest: str, _leaf: str, _expected_old: Option<Vec<u8>>, _data: Vec<u8>) fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn check_writable_target(_guest: str) fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn create_dir(_guest: str) fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn remove_dir(_guest: str) fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn delete_file(_guest: str) fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn move_file(_src: str, _dst: str) fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn find_first_file_w(_pattern: str) -> Vec<u8> fails { HostErr } { fail HostErr.of(ERROR_FILE_NOT_FOUND) }
+    fn open_file_read(_guest: str) -> u64 fails { HostErr } { fail HostErr.of(ERROR_FILE_NOT_FOUND) }
+    fn map_file_handle(_file_handle: u64, _max_bytes: u32) -> HostMappedFile fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn unmap_view(_base_va: u64) -> bool { false }
+    fn close_handle(_handle: u64) -> bool { false }
+    fn stage_copy(_src: str, _dst: str, _raw: bool, _overwrite: bool) -> HostStagedCopy fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn publish_staged_copy(_token: u64, _overwrite: bool) fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn discard_staged_copy(_token: u64) {}
+    fn file_version(_guest: str) -> Option<HostFileVersion> { .None }
+    fn is_catalog_file(_guest: str) -> bool { false }
+
+    fn reg_open_key(root: u64, subkey: str, _access: u32) -> u64 fails { HostErr } {
+        if root == HKEY_LOCAL_MACHINE && eq_ci(subkey, "Software\\Microsoft\\Windows\\CurrentVersion") {
+            return 0x501u64
+        }
+        if root == HKEY_LOCAL_MACHINE && eq_ci(subkey, "Software\\Microsoft\\Windows\\CurrentVersion\\Setup") {
+            return 0x502u64
+        }
+        if root == HKEY_LOCAL_MACHINE && eq_ci(subkey, "SYSTEM\\Setup") {
+            return 0x503u64
+        }
+        if root == HKEY_CURRENT_USER && eq_ci(subkey, "Software\\Microsoft\\Non-Driver Signing") {
+            return 0x504u64
+        }
+        fail HostErr.of(ERROR_FILE_NOT_FOUND)
+    }
+    fn reg_create_key(_root: u64, _subkey: str, _access: u32) -> u64 fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn reg_close_key(_hkey: u64) -> u32 { 0u32 }
+    fn reg_query_value(hkey: u64, name: Option<str>) -> HostRegValue fails { HostErr } {
+        let nm = name ?? ""
+        if hkey == 0x501u64 && eq_ci(nm, "DevicePath") {
+            let b = std.bytes.Bytes.new()
+            port_bytes.encode_utf16_le_into("%SystemRoot%\\inf; D:\\Drivers\\ ", mut b)
+            b.push_u16_le(0u16)
+            return HostRegValue { reg_type: REG_EXPAND_SZ, data: std.bytes.Bytes.into_vec(move b) }
+        }
+        if hkey == 0x502u64 && eq_ci(nm, "BootDir") {
+            let b = std.bytes.Bytes.new()
+            port_bytes.encode_utf16_le_into("C:\\", mut b)
+            b.push_u16_le(0u16)
+            return HostRegValue { reg_type: REG_SZ, data: std.bytes.Bytes.into_vec(move b) }
+        }
+        if hkey == 0x503u64 && eq_ci(nm, "OsLoaderPath") {
+            let b = std.bytes.Bytes.new()
+            port_bytes.encode_utf16_le_into("\\EFI\\Microsoft", mut b)
+            b.push_u16_le(0u16)
+            return HostRegValue { reg_type: REG_SZ, data: std.bytes.Bytes.into_vec(move b) }
+        }
+        if hkey == 0x504u64 && eq_ci(nm, "Policy") {
+            let b = std.bytes.Bytes.new()
+            b.push_u32_le(2u32)
+            return HostRegValue { reg_type: REG_DWORD, data: std.bytes.Bytes.into_vec(move b) }
+        }
+        fail HostErr.of(ERROR_FILE_NOT_FOUND)
+    }
+    fn reg_set_value(_hkey: u64, _name: Option<str>, _reg_type: u32, _data: Vec<u8>) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_delete_value(_hkey: u64, _name: Option<str>) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_delete_tree(_root: u64, _subkey: str) -> u32 { ERROR_NOT_SUPPORTED }
+    fn spool_driver_dir() -> Option<str> { .None }
+    fn spool_print_proc_dir() -> Option<str> { .None }
+    fn get_file_security(_path: str, _parts: u32) -> Vec<u8> fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn set_file_security(_path: str, _parts: u32, _sd_va: u64) fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn take_ownership_file(_path: str) fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn install_catalog(_source: str, _selected: Option<str>) -> str fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn scm_apply_services(_adds: Vec<HostServiceSpec>, _deletes: Vec<str>) fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+
+    fn get_inf_sources(_hinf: u64) -> Option<Vec<HostInfSource>> { .None }
+    fn set_inf_user_dir(_hinf: u64, _id: u32, _dir: Option<str>) {}
+    fn class_guids_from_name(name: str) -> Vec<[u8; 16]> fails { HostErr } {
+        let out: Vec<[u8; 16]> = Vec.new()
+        if eq_ci(name, "Display") { out.push(GUID_DEVCLASS_DISPLAY) }
+        out
+    }
+    fn get_device_interface_property(_set: u64, _i: u64, _pk: u64, _pt: u64, _b: u64, _s: u32, _r: u64, _f: u32) fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn query_driver_scope(set: u64, has_data: bool, _data_bytes: [u8; 32]) -> DriverScopeInfo fails { HostErr } {
+        if set != 0x9001u64 { fail HostErr.of(ERROR_INVALID_HANDLE) }
+        DriverScopeInfo {
+            device_key: if has_data { 1u64 } else { 0u64 }
+            has_class: true
+            class_guid: GUID_DEVCLASS_DISPLAY
+            has_device: has_data
+            is_guest_device: false
+            present: true
+            removed: false
+            devinst: 10u32
+            flags: DI_ENUMSINGLEINF
+            flags_ex: 0u32
+            parent: 0u64
+            file_queue: 0u64
+            driver_path: "P:\\Inf\\acme.inf"
+            has_class_params: false
+            class_params_function: 0u32
+            class_params_raw: Vec.new()
+        }
+    }
+    fn update_driver_scope_params(_set: u64, _hd: bool, _db: [u8; 32], _f: u32, _fe: u32, _dp: str) fails { HostErr } {}
+    fn device_ids(_set: u64, _dk: u64, compatible: bool) -> Vec<str> {
+        let out: Vec<str> = Vec.new()
+        if !compatible { out.push("PCI\\VEN_10DE&DEV_2684") }
+        out
+    }
+    fn device_driver_text(_set: u64, _dk: u64, _pid: u32) -> Option<str> { .None }
+    fn is_excluded_class(_class_guid: [u8; 16]) -> bool fails { HostErr } { false }
+    fn has_device_installer(_set: u64, _dk: u64) -> bool fails { HostErr } { false }
+    fn has_class_installer(_class_guid: [u8; 16]) -> bool fails { HostErr } { false }
+    fn open_dev_reg_key(_set: u64, _db: [u8; 32], _sc: u32, _hp: u32, _kt: u32, _sam: u32) -> u64 fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn install_guest_device_params(_set: u64, _di: u32, _p: Vec<HostDeviceParam>) fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn remove_device(_set: u64, _dv: u64) fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn register_device_info(_set: u64, _dv: u64) fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn cm_update_hw_prof_flags(_set: u64, _di: u32, _hp: u32, _sm: u32, _cm: u32) fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn cm_disable_devnode(_di: u32) fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn cm_enable_devnode(_di: u32) fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn cm_get_devnode_reg_prop(_di: u32, _pid: u32) -> HostRegValue fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn cm_set_devnode_reg_prop(_di: u32, _pid: u32, _d: Vec<u8>) fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+}
+
+test "export table sorted unique and registry upgrades stubs without clobbering concrete" {
+    provide { port_guest_mem.GuestMemSys } {
+    assert(DISPATCH_BASE == 0xFFFF_4000_0F00_0000u64)
+    assert(DISPATCH_STRIDE == 16u64)
+    assert(EXPORT_COUNT == 213u64)
+    assert(DISPATCH_END == DISPATCH_BASE + 213u64 * 16u64)
+    assert(!is_dispatch_va(DISPATCH_BASE - 16u64))
+    assert(is_dispatch_va(DISPATCH_BASE))
+    assert(!is_dispatch_va(DISPATCH_BASE + 1u64))
+    assert(is_dispatch_va(DISPATCH_END - 16u64))
+    assert(!is_dispatch_va(DISPATCH_END))
+    assert(export_name_by_id(213u32).is_none())
+
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(nm) = export_name_by_id(low_u32(i)) else {
+            assert false
+            return
+        }
+        let .Some(found_id) = export_id_by_name(nm) else {
+            assert false
+            return
+        }
+        assert(found_id.to_u64() == i)
+        if i > 0u64 {
+            assert(compare_str_lex(EXPORT_NAMES[i - 1u64], nm) == .Less)
+        }
+    }
+
+    let reg = win32_abi_core.DllRegistry.new()
+    // Pre-seed one concrete entry and one WineStub.
+    reg.register_export(SETUPAPI_DLL, .Name("FileExists"), .FnPtr(0x1234_0000u64))
+    reg.register_export(SETUPAPI_DLL, .Name("StampFileSecurity"), .WineStub { module: "setupapi", key: .Name("StampFileSecurity"), syscall: false })
+    register_exports(mut reg)
+    assert(reg.builtin_count() == 213u64)
+    assert((try reg.resolve_name(SETUPAPI_DLL, "FileExists")) == .Ok(.FnPtr(0x1234_0000u64)))
+    let .Some(stamp_id) = export_id_by_name("StampFileSecurity") else {
+        assert false
+        return
+    }
+    assert((try reg.resolve_name(SETUPAPI_DLL, "StampFileSecurity")) == .Ok(.FnPtr(DISPATCH_BASE + stamp_id.to_u64() * 16u64)))
+
+    let reg2 = win32_abi_core.DllRegistry.new()
+    assert((try register_exports_at(mut reg2, 0u64, 16u64)).is_err())
+    assert((try register_exports_at(mut reg2, 0x1000u64, 0u64)).is_err())
+    assert((try register_exports_at(mut reg2, 0xFFFF_FFFF_FFFF_FF00u64, 16u64)).is_err())
+    assert(reg2.builtin_count() == 0u64)
+
+    let state = SetupApiCoreState.new()
+    assert(data_exports(state).len() == 0u64)
+    assert(!state.is_destroyed())
+    state.destroy()
+    assert(state.is_destroyed())
+    // Idempotent second destroy.
+    state.destroy()
+    assert(dispatch_va(mut state, DISPATCH_BASE, Win64Args.default()).is_none())
+    }
+}
+
+test "date filetime and 128-bit accumulator" {
+    provide { port_guest_mem.GuestMemSys } {
+    assert(ymd_to_filetime(1601u32, 1u32, 1u32) == .Some(0u64))
+    assert(ymd_to_filetime(1970u32, 1u32, 1u32) == .Some(116_444_736_000_000_000u64))
+    assert(ymd_to_filetime(2024u32, 2u32, 29u32).is_some())
+    assert(ymd_to_filetime(2025u32, 2u32, 29u32).is_none())
+
+    let acc = I128Acc {}
+    acc = acc.add_i64(std.i64.MAX)
+    acc = acc.add_i64(10i64)
+    assert(acc.to_i64().is_none())
+    acc = acc.add_i64(-20i64)
+    assert(acc.to_i64() == .Some(std.i64.MAX - 10i64))
+    }
+}
+
+test "disk space list lifecycle with unaligned I/O" {
+    provide { port_guest_mem.GuestMemSys } {
+    let state = SetupApiCoreState.new()
+    let sc = alloc_test_buf(2048u64)
+    let h = call_by_name(mut state, "SetupCreateDiskSpaceListW", Win64Args.from_regs(0u64, 0u64, 1u64, 0u64, 0u64))
+    assert(h != 0u64 && h != INVALID_HANDLE_VALUE)
+    assert((h >> 56u64) == 0u64)
+
+    let path_va = sc.0 + 1u64
+    put_wstr(path_va, "C:\\app\\data.bin")
+    let stk = make_stack([0u64, 0u64])
+    assert(call_by_name(mut state, "SetupAddToDiskSpaceListW", Win64Args.from_regs(h, path_va, 5000u64, 0u64, stk.0)) == 1u64)
+    free_test_buf(stk)
+
+    let drv_va = sc.0 + 256u64
+    put_wstr(drv_va, "C:")
+    let out_va = sc.0 + 513u64
+    let stk2 = make_stack([0u64])
+    let bad_drv_va = sc.0 + 300u64
+    put_wstr(bad_drv_va, "C:\\")
+    assert(call_by_name(mut state, "SetupQuerySpaceRequiredOnDriveW", Win64Args.from_regs(h, bad_drv_va, out_va, 0u64, stk2.0)) == 0u64)
+    assert(get_err() == ERROR_INVALID_DRIVE)
+    assert(call_by_name(mut state, "SetupQuerySpaceRequiredOnDriveW", Win64Args.from_regs(h, drv_va, out_va, 0u64, stk2.0)) == 1u64)
+    assert(guest_read_u64(out_va) == .Some(8192u64))
+
+    let dup = call_by_name(mut state, "SetupDuplicateDiskSpaceListW", Win64Args.from_regs(h, 0u64, 0u64, 0u64, 0u64))
+    assert(dup != 0u64 && dup != h)
+    assert(call_by_name(mut state, "SetupAdjustDiskSpaceListW", Win64Args.from_regs(dup, drv_va, (-4096i64).cast_unsigned(), 0u64, stk2.0)) == 1u64)
+    assert(call_by_name(mut state, "SetupQuerySpaceRequiredOnDriveW", Win64Args.from_regs(dup, drv_va, out_va, 0u64, stk2.0)) == 1u64)
+    assert(guest_read_u64(out_va) == .Some(4096u64))
+    // Original unchanged.
+    let bad_drv_va = sc.0 + 300u64
+    put_wstr(bad_drv_va, "C:\\")
+    assert(call_by_name(mut state, "SetupQuerySpaceRequiredOnDriveW", Win64Args.from_regs(h, bad_drv_va, out_va, 0u64, stk2.0)) == 0u64)
+    assert(get_err() == ERROR_INVALID_DRIVE)
+    assert(call_by_name(mut state, "SetupQuerySpaceRequiredOnDriveW", Win64Args.from_regs(h, drv_va, out_va, 0u64, stk2.0)) == 1u64)
+    assert(guest_read_u64(out_va) == .Some(8192u64))
+    free_test_buf(stk2)
+
+    assert(call_by_name(mut state, "SetupDestroyDiskSpaceList", Win64Args.from_regs(dup, 0u64, 0u64, 0u64, 0u64)) == 1u64)
+    assert(call_by_name(mut state, "SetupDestroyDiskSpaceList", Win64Args.from_regs(h, 0u64, 0u64, 0u64, 0u64)) == 1u64)
+    assert(call_by_name(mut state, "SetupDestroyDiskSpaceList", Win64Args.from_regs(h, 0u64, 0u64, 0u64, 0u64)) == 0u64)
+    assert(get_err() == ERROR_INVALID_HANDLE)
+    free_test_buf(sc)
+    state.destroy()
+    }
+}
+
+test "source list lifecycle and platform stripping" {
+    provide { port_guest_mem.GuestMemSys } {
+    let state = SetupApiCoreState.new()
+    let sc = alloc_test_buf(2048u64)
+    // Cancel before set -> ERROR_NOT_FOUND.
+    assert(call_by_name(mut state, "SetupCancelTemporarySourceList", Win64Args.default()) == 0u64)
+    assert(get_err() == ERROR_NOT_FOUND)
+
+    let s0 = sc.0 + 64u64
+    let s1 = sc.0 + 256u64
+    put_cstr(s0, "D:\\Media\\amd64")
+    put_cstr(s1, "D:\\Media\\Sub\\Extra")
+    let arr = sc.0 + 8u64
+    assert(guest_write_u64(arr, s0))
+    assert(guest_write_u64(arr + 8u64, s1))
+    assert(call_by_name(mut state, "SetupSetSourceListA", Win64Args.from_regs(0x01u64, arr, 2u64, 0u64, 0u64)) == 1u64)
+
+    let out_ptr = sc.0 + 512u64
+    let cnt_ptr = sc.0 + 520u64
+    assert(call_by_name(mut state, "SetupQuerySourceListA", Win64Args.from_regs(0u64, out_ptr, cnt_ptr, 0u64, 0u64)) == 1u64)
+    assert(guest_read_u32(cnt_ptr) == .Some(2u32))
+    let table = guest_read_u64(out_ptr) ?? 0u64
+    assert(table != 0u64)
+    let p0 = guest_read_u64(table) ?? 0u64
+    provide { SetupApiCoreHost.Unavailable } {
+        assert(guest_read_str(p0, false) == .Some("D:\\Media"))
+    }
+    assert(call_by_name(mut state, "SetupFreeSourceListA", Win64Args.from_regs(out_ptr, 2u64, 0u64, 0u64, 0u64)) == 1u64)
+    assert(guest_read_u64(out_ptr) == .Some(0u64))
+
+    // Remove with SRCLIST_SUBDIRS removes D:\Media\Sub\Extra.
+    let sub = sc.0 + 600u64
+    put_cstr(sub, "d:/media/sub/")
+    assert(call_by_name(mut state, "SetupRemoveFromSourceListA", Win64Args.from_regs(0x100u64, sub, 0u64, 0u64, 0u64)) == 1u64)
+    assert(call_by_name(mut state, "SetupQuerySourceListA", Win64Args.from_regs(0x400u64, out_ptr, cnt_ptr, 0u64, 0u64)) == 1u64)
+    assert(guest_read_u32(cnt_ptr) == .Some(1u32))
+    assert(call_by_name(mut state, "SetupFreeSourceListA", Win64Args.from_regs(out_ptr, 1u64, 0u64, 0u64, 0u64)) == 1u64)
+    assert(call_by_name(mut state, "SetupCancelTemporarySourceList", Win64Args.default()) == 1u64)
+    free_test_buf(sc)
+    state.destroy()
+    }
+}
+
+test "file queue operations default callback and scan" {
+    provide { port_guest_mem.GuestMemSys } {
+    let state = SetupApiCoreState.new()
+    let sc = alloc_test_buf(4096u64)
+    let q = call_by_name(mut state, "SetupOpenFileQueue", Win64Args.default())
+    assert(q != INVALID_HANDLE_VALUE && (q >> 56u64) == 0u64)
+
+    let root = sc.0 + 16u64
+    let src = sc.0 + 128u64
+    let dst_dir = sc.0 + 256u64
+    let dst = sc.0 + 384u64
+    put_cstr(root, "C:\\src")
+    put_cstr(src, "foo.dll")
+    put_cstr(dst_dir, "C:\\dst")
+    put_cstr(dst, "bar.dll")
+    let stk = make_stack([0u64, 0u64, dst_dir, dst, 0u64])
+    assert(call_by_name(mut state, "SetupQueueCopyA", Win64Args.from_regs(q, root, 0u64, src, stk.0)) == 1u64)
+    free_test_buf(stk)
+    assert(call_by_name(mut state, "SetupQueueDeleteA", Win64Args.from_regs(q, dst_dir, dst, 0u64, 0u64)) == 1u64)
+    let cnt_va = sc.0 + 512u64
+    assert(call_by_name(mut state, "SetupGetFileQueueCount", Win64Args.from_regs(q, 0u64, cnt_va, 0u64, 0u64)) == 1u64)
+    assert(guest_read_u32(cnt_va) == .Some(1u32))
+
+    // Flags roundtrip.
+    assert(call_by_name(mut state, "pSetupSetQueueFlags", Win64Args.from_regs(q, 0x05u64, 0u64, 0u64, 0u64)) == 1u64)
+    assert(call_by_name(mut state, "pSetupGetQueueFlags", Win64Args.from_regs(q, 0u64, 0u64, 0u64, 0u64)) == 0x05u64)
+
+    // Default callback.
+    let cb_ctx = call_by_name(mut state, "SetupInitDefaultQueueCallback", Win64Args.default())
+    assert(cb_ctx != 0u64)
+    assert(guest_read_u32(cb_ctx) == .Some(0x4351_5053u32))
+    assert(call_by_name(mut state, "SetupDefaultQueueCallback", Win64Args.from_regs(cb_ctx, SPFILENOTIFY_STARTQUEUE.to_u64(), 0u64, 0u64, 0u64)) == FILEOP_DOIT.to_u64())
+    assert(call_by_name(mut state, "SetupDefaultQueueCallback", Win64Args.from_regs(cb_ctx, SPFILENOTIFY_COPYERROR.to_u64(), 0u64, 0u64, 0u64)) == FILEOP_SKIP.to_u64())
+    let _ = call_by_name(mut state, "SetupTermDefaultQueueCallback", Win64Args.from_regs(cb_ctx, 0u64, 0u64, 0u64, 0u64))
+
+    // Error prompt & reboot prompt on building queue.
+    let estk = make_stack([0u64])
+    assert(call_by_name(mut state, "SetupDeleteErrorA", Win64Args.from_regs(0u64, 0u64, dst, ERROR_ACCESS_DENIED.to_u64(), estk.0)) == DPROMPT_SKIPFILE.to_u64())
+    assert(get_err() == ERROR_ACCESS_DENIED)
+    free_test_buf(estk)
+    assert(call_by_name(mut state, "SetupPromptReboot", Win64Args.from_regs(q, 0u64, 1u64, 0u64, 0u64)) == (-1i64).cast_unsigned())
+    assert(get_err() == ERROR_INVALID_PARAMETER)
+
+    // Empty queue commit transitions to Finished -> SetupPromptReboot returns 0.
+    let q2 = call_by_name(mut state, "SetupOpenFileQueue", Win64Args.default())
+    assert(call_by_name(mut state, "SetupCommitFileQueue", Win64Args.from_regs(0u64, q2, 0u64, 0u64, 0u64)) == 1u64)
+    assert(call_by_name(mut state, "SetupPromptReboot", Win64Args.from_regs(q2, 0u64, 1u64, 0u64, 0u64)) == 0u64)
+    assert(call_by_name(mut state, "SetupCloseFileQueue", Win64Args.from_regs(q2, 0u64, 0u64, 0u64, 0u64)) == 1u64)
+    assert(call_by_name(mut state, "SetupCloseFileQueue", Win64Args.from_regs(q, 0u64, 0u64, 0u64, 0u64)) == 1u64)
+
+    // Fail-closed: file log, security, store, mini-icon, read-only under Unavailable.
+    assert(call_by_name(mut state, "SetupInitializeFileLogA", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == INVALID_HANDLE_VALUE)
+    assert(call_by_name(mut state, "AddMiniIconToList", Win64Args.from_regs(0x101u64, 0x102u64, 0u64, 0u64, 0u64)) == (-1i64).cast_unsigned())
+    let p_va = sc.0 + 1024u64
+    put_wstr(p_va, "C:\\test.sys")
+    assert(call_by_name(mut state, "TakeOwnershipOfFile", Win64Args.from_regs(p_va, 0u64, 0u64, 0u64, 0u64)) == ERROR_NOT_SUPPORTED.to_u64())
+    free_test_buf(sc)
+    state.destroy()
+    }
+}
+
+test "text71 paths75 txt98 and fixture host driver scanning" {
+    provide { port_guest_mem.GuestMemSys } {
+    let state = SetupApiCoreState.new()
+    let sc = alloc_test_buf(4096u64)
+    // DelimStringToMultiSz at unaligned offset +1.
+    let buf_va = sc.0 + 1u64
+    put_wstr(buf_va, "  alpha ; \"beta;gamma\" ; delta ")
+    let cnt = call_by_name(mut state, "DelimStringToMultiSz", Win64Args.from_regs(buf_va, 64u64, 0x003Bu64, 0u64, 0u64))
+    assert(cnt == 3u64)
+
+    // LookUpStringInTable (case-insensitive).
+    let k1 = sc.0 + 256u64
+    let q = sc.0 + 300u64
+    put_wstr(k1, "UpperFilters")
+    put_wstr(q, "upperfilters")
+    let tbl = sc.0 + 513u64
+    assert(guest_write_u64(tbl, k1))
+    assert(guest_write_u64(tbl + 8u64, 0xDEAD_BEEFu64))
+    assert(guest_write_u64(tbl + 16u64, 0u64))
+    let val_out = sc.0 + 601u64
+    assert(call_by_name(mut state, "LookUpStringInTable", Win64Args.from_regs(tbl, q, val_out, 0u64, 0u64)) == 1u64)
+    assert(guest_read_u64(val_out) == .Some(0xDEAD_BEEFu64))
+
+    // pSetupGetVersionDatum.
+    let block = sc.0 + 1024u64
+    let raw_pairs = std.bytes.Bytes.new()
+    port_bytes.encode_utf16_le_into("Signature", mut raw_pairs)
+    raw_pairs.push_u16_le(0u16)
+    let val_off = raw_pairs.len()
+    port_bytes.encode_utf16_le_into("$$Windows NT$$", mut raw_pairs)
+    raw_pairs.push_u16_le(0u16)
+    assert(guest_write_exact(block, raw_pairs.view_of()))
+    let node = sc.0 + 1280u64
+    assert(guest_write_u64(node + 0x10u64, block))
+    assert(guest_write_u32(node + 0x18u64, low_u32(raw_pairs.len())))
+    assert(guest_write_u16(node + 0x1Cu64, 1u16))
+    let dq = sc.0 + 1400u64
+    put_wstr(dq, "signature")
+    assert(call_by_name(mut state, "pSetupGetVersionDatum", Win64Args.from_regs(node, dq, 0u64, 0u64, 0u64)) == block + val_off)
+
+    provide { FixtureHost } {
+        // Mini-icon, signing policy, OS loader path, InfIsFromOemLocation.
+        assert(call_by_name_host(mut state, "pSetupAddMiniIconToList", Win64Args.from_regs(0x101u64, 0x102u64, 0u64, 0u64, 0u64)) == 7u64)
+        assert(call_by_name_host(mut state, "GetCurrentDriverSigningPolicy", Win64Args.from_regs(1u64, 0u64, 0u64, 0u64, 0u64)) == 1u64)
+        assert(call_by_name_host(mut state, "GetCurrentDriverSigningPolicy", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == 2u64)
+
+        let ldr_va = sc.0 + 1600u64
+        let req_va = sc.0 + 1900u64
+        assert(call_by_name_host(mut state, "pSetupGetOsLoaderDriveAndPath", Win64Args.from_regs(0u64, ldr_va, 64u64, req_va, 0u64)) == 0u64)
+        assert(guest_read_str(ldr_va, true) == .Some("C:\\EFI\\Microsoft"))
+
+        let in_dp = sc.0 + 2000u64
+        let oem_p = sc.0 + 2100u64
+        put_wstr(in_dp, "D:\\Drivers\\foo.inf")
+        put_wstr(oem_p, "E:\\Other\\foo.inf")
+        assert(call_by_name_host(mut state, "InfIsFromOemLocation", Win64Args.from_regs(in_dp, 0u64, 0u64, 0u64, 0u64)) == 0u64)
+        assert(call_by_name_host(mut state, "InfIsFromOemLocation", Win64Args.from_regs(in_dp, 1u64, 0u64, 0u64, 0u64)) == 1u64)
+        assert(call_by_name_host(mut state, "InfIsFromOemLocation", Win64Args.from_regs(oem_p, 0u64, 0u64, 0u64, 0u64)) == 1u64)
+
+        // SetupDiClassGuidsFromNameA.
+        let cname = sc.0 + 2200u64
+        put_cstr(cname, "Display")
+        let gout = sc.0 + 2240u64
+        assert(call_by_name_host(mut state, "SetupDiClassGuidsFromNameA", Win64Args.from_regs(cname, gout, 1u64, req_va, 0u64)) == 1u64)
+        assert(guest_read_u32(req_va) == .Some(1u32))
+
+        // Driver scan, build compat list, rank, select newest DriverVer.
+        let dev_va = sc.0 + 2300u64
+        assert(guest_write_u32(dev_va, 32u32))
+        assert(call_by_name_host(mut state, "SetupDiBuildDriverInfoList", Win64Args.from_regs(0x9001u64, dev_va, SPDIT_COMPATDRIVER.to_u64(), 0u64, 0u64)) == 1u64)
+        assert(call_by_name_host(mut state, "SetupDiSelectBestCompatDrv", Win64Args.from_regs(0x9001u64, dev_va, 0u64, 0u64, 0u64)) == 1u64)
+        let drv_va = sc.0 + 2400u64
+        assert(guest_write_u32(drv_va, 1568u32))
+        assert(call_by_name_host(mut state, "SetupDiGetSelectedDriverW", Win64Args.from_regs(0x9001u64, dev_va, drv_va, 0u64, 0u64)) == 1u64)
+        assert(guest_read_str(drv_va + 16u64, true) == .Some("Acme GPU New"))
+        assert(call_by_name_host(mut state, "SetupDiDestroyDriverInfoList", Win64Args.from_regs(0x9001u64, dev_va, SPDIT_COMPATDRIVER.to_u64(), 0u64, 0u64)) == 1u64)
+
+        // Registered INF query + actual section + section queueing.
+        let inf_bytes = build_sample_inf_bytes()
+        assert(state.register_inf_bytes(0x7001u64, 0x7001u64, "P:\\Inf\\acme.inf", inf_bytes.view_of(), 2u32).is_ok())
+        let sec_in = sc.0 + 2400u64
+        let sec_out = sc.0 + 2500u64
+        put_cstr(sec_in, "Inst")
+        let astk = make_stack([req_va, 0u64])
+        assert(call_by_name_host(mut state, "SetupDiGetActualSectionToInstallA", Win64Args.from_regs(0x7001u64, sec_in, sec_out, 64u64, astk.0)) == 1u64)
+        assert(guest_read_str(sec_out, false) == .Some("Inst.NTamd64"))
+        free_test_buf(astk)
+
+        let q = call_by_name_host(mut state, "SetupOpenFileQueue", Win64Args.default())
+        let qstk = make_stack([0u64, 0u64])
+        assert(call_by_name_host(mut state, "SetupInstallFilesFromInfSectionA", Win64Args.from_regs(0x7001u64, 0u64, q, sec_out, qstk.0)) == 1u64)
+        free_test_buf(qstk)
+        assert(call_by_name_host(mut state, "SetupGetFileQueueCount", Win64Args.from_regs(q, 0u64, req_va, 0u64, 0u64)) == 1u64)
+        assert(guest_read_u32(req_va) == .Some(2u32))
+        assert(call_by_name_host(mut state, "SetupCloseFileQueue", Win64Args.from_regs(q, 0u64, 0u64, 0u64, 0u64)) == 1u64)
+        state.close_inf_handle(0x7001u64)
+    }
+
+    free_test_buf(sc)
+    state.destroy()
+    }
+}

@@ -1,0 +1,577 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/setupapi/inf/{store,store/oem}.rs and
+// crates/win32-rt/src/misc/setupapi.rs (`SetupGetInfDriverStoreLocationW`).
+// Adapted from Wine 12.0-rc2 dlls/setupapi/{devinst.c,tests/devinst.c}.
+// Copyright (C) 2000 Andreas Mohr for CodeWeavers and 2006 Christian Gmeiner.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Read-only driver-store lookup and idempotent OEM INF helpers (11 exports):
+/// `SetupGetInfDriverStoreLocationW`, `DriverStoreFindDriverPackageA/W`,
+/// `DriverStoreAddDriverPackageA/W`, `DriverStoreDeleteDriverPackageA/W`,
+/// `SetupCopyOEMInfA/W`, and `SetupUninstallOEMInfA/W`.
+namespace win32_setupapi_core
+
+priv const ARCH_AMD64: u16 = 9u16
+priv const SP_COPY_DELETESOURCE_OEM: u32 = 0x01u32
+priv const SP_COPY_REPLACEONLY_OEM: u32 = 0x02u32
+priv const SP_COPY_NOOVERWRITE_OEM: u32 = 0x08u32
+priv const SP_COPY_OEMINF_CATALOG_ONLY: u32 = 0x40000u32
+priv const CATALOG_ROOT: str = "catroot\\{127d0a1d-4ef2-11d1-8608-00c04fc295ee}"
+
+/// Return the honest denial error when a driver-store mutation is required.
+pub fn store_change_denied() -> u32 needs { SetupApiCoreHost } {
+    if !SetupApiCoreHost.is_user_admin() { ERROR_ACCESS_DENIED } else { ERROR_NOT_SUPPORTED }
+}
+
+priv fn store_repository() -> str needs { SetupApiCoreHost } {
+    "${SetupApiCoreHost.system_dir()}\\DriverStore\\FileRepository"
+}
+
+pub fn is_published_oem_inf(leaf: str) -> bool {
+    if !starts_with_ci(leaf, "oem") || !ends_with_ci(leaf, ".inf") || leaf.len() <= 7u64 {
+        return false
+    }
+    for i in 3u64..(leaf.len() - 4u64) {
+        if !is_ascii_digit(leaf.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_package_dir(dir: str, leaf: str) -> bool {
+    if !is_inf_leaf(leaf) || !valid_component(dir) { return false }
+    let lower = ascii_lower(dir)
+    let name = ascii_lower(leaf)
+    let stem = str_slice_bytes(name, 0u64, name.len() - 4u64)
+    let suffix_opt: Option<str> = if lower.starts_with(name) {
+        .Some(str_slice_bytes(lower, name.len(), lower.len()))
+    } else if lower.starts_with(stem) {
+        .Some(str_slice_bytes(lower, stem.len(), lower.len()))
+    } else {
+        .None
+    }
+    let .Some(s1) = suffix_opt else { return false }
+    if s1.is_empty() || s1.byte(0u64) != '_' { return false }
+    let s2 = str_slice_bytes(s1, 1u64, s1.len())
+    let s3 = if s2.starts_with("amd64_") { str_slice_bytes(s2, 6u64, s2.len()) } else { s2 }
+    let hash = if s3.starts_with("neutral_") { str_slice_bytes(s3, 8u64, s3.len()) } else { s3 }
+    if hash.is_empty() { return false }
+    for i in 0u64..hash.len() {
+        if !is_ascii_hex(hash.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_store_path(path: str) -> bool needs { SetupApiCoreHost } {
+    let .Some(p1) = path_rsplit_once_bs(path) else { return false }
+    let .Some(p2) = path_rsplit_once_bs(p1.0) else { return false }
+    eq_ci(p2.0, store_repository()) && is_package_dir(p2.1, p1.1)
+}
+
+priv fn resolve_store_source(name: str, installed: bool) -> Result<str, u32> needs { SetupApiCoreHost } {
+    if name.is_empty() { return .Err(ERROR_FILE_NOT_FOUND) }
+    if str_contains_byte(name, '%') { return .Err(ERROR_INVALID_PARAMETER) }
+    if (name.byte(0u64) == '\\' || name.byte(0u64) == '/') && !name.starts_with("\\\\?\\") {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let sys_inf = "${SetupApiCoreHost.windows_dir()}\\inf"
+    let has_sep = str_contains_byte(name, '\\') || str_contains_byte(name, '/') || str_contains_byte(name, ':')
+    let full = if installed && !has_sep {
+        "${sys_inf}\\${name}"
+    } else {
+        SetupApiCoreHost.path_absolute(name)
+    }
+    let .Some(pair) = path_rsplit_once_bs(full) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if !is_inf_leaf(pair.1) { return .Err(ERROR_INVALID_PARAMETER) }
+    if installed && !eq_ci(pair.0, sys_inf) && !is_store_path(full) {
+        return .Err(ERROR_FILE_NOT_FOUND)
+    }
+    .Ok(full)
+}
+
+/// Read a non-symlink mapped regular file bounded by `max_bytes`.
+pub fn store_read_mapped(guest: str, max_bytes: u64) -> Result<Vec<u8>, u32> needs { SetupApiCoreHost } {
+    if !is_valid_mapped_guest_path(guest) { return .Err(ERROR_INVALID_PARAMETER) }
+    match (try SetupApiCoreHost.read_file_mapped(guest, max_bytes, true)) {
+        .Ok(b) => {
+            if b.len() > max_bytes { .Err(ERROR_NOT_ENOUGH_MEMORY) } else { .Ok(b) }
+        }
+        .Err(e) => .Err(e.code)
+    }
+}
+
+priv fn installed_catalog_path(leaf: str) -> str needs { SetupApiCoreHost } {
+    let base = str_slice_bytes(leaf, 0u64, leaf.len() - 4u64)
+    "${SetupApiCoreHost.system_dir()}\\${CATALOG_ROOT}\\${base}.cat"
+}
+
+priv fn read_catalog_bytes(path: str) -> Result<Vec<u8>, u32> needs { SetupApiCoreHost } {
+    let bytes = match store_read_mapped(path, MAX_INF_BYTES) {
+        .Ok(b) => b
+        .Err(ERROR_FILE_NOT_FOUND) => return .Err(ERROR_NO_CATALOG_FOR_OEM_INF)
+        .Err(e) => return .Err(e)
+    }
+    if !SetupApiCoreHost.is_catalog_file(path) { return .Err(ERROR_INVALID_DATA) }
+    .Ok(bytes.clone())
+}
+
+/// Size-indexed per-request index of staged `DriverStore\FileRepository` INFs.
+pub struct StoreCatalog {
+    pub by_size: Map<u64, Vec<str>>
+    pub entries: u64
+    pub storage: u64
+    pub bytes_left: u64
+}
+
+pub fn StoreCatalog.open(name_opt: Option<str>) -> Result<StoreCatalog, u32> needs { SetupApiCoreHost } {
+    let cat = StoreCatalog {
+        by_size: Map.new()
+        entries: MAX_INF_ENTRIES
+        storage: MAX_INF_BYTES * 4u64
+        bytes_left: MAX_INF_BYTES * 8u64
+    }
+    let root = store_repository()
+    if !SetupApiCoreHost.is_mounted(root) { return .Ok(cat) }
+    let dirs = match (try SetupApiCoreHost.read_dir_mapped(root, true)) {
+        .Ok(ds) => ds
+        .Err(e) => {
+            if e.code == ERROR_FILE_NOT_FOUND || e.code == ERROR_PATH_NOT_FOUND {
+                return .Ok(cat)
+            }
+            return .Err(e.code)
+        }
+    }
+    for i in 0u64..dirs.len() {
+        if cat.entries == 0u64 { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+        cat.entries -= 1u64
+        let item = dirs[i]
+        if !item.is_dir || !item.matches_mount || !valid_component(item.name) { continue }
+        if name_opt is .Some(leaf) && !is_package_dir(item.name, leaf) { continue }
+        let guest_dir = "${root}\\${item.name}"
+        let files = match (try SetupApiCoreHost.read_dir_mapped(guest_dir, true)) {
+            .Ok(fs) => fs
+            .Err(e) => return .Err(e.code)
+        }
+        for fi in 0u64..files.len() {
+            if cat.entries == 0u64 { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+            cat.entries -= 1u64
+            let f = files[fi]
+            if !f.is_file || !f.matches_mount || f.size > MAX_INF_BYTES { continue }
+            if name_opt is .Some(leaf) && !eq_ci(f.name, leaf) { continue }
+            if !is_package_dir(item.name, f.name) { continue }
+            let path = "${guest_dir}\\${f.name}"
+            let cost = path.len() + 64u64
+            if cost > cat.storage { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+            cat.storage -= cost
+            let bucket = cat.by_size.remove(f.size) ?? Vec.new()
+            bucket.push(path)
+            cat.by_size.insert(f.size, move bucket)
+        }
+    }
+    .Ok(cat)
+}
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn StoreCatalog.matching_path(
+    mut cat: StoreCatalog,
+    data: [u8],
+    leaf_opt: Option<str>,
+    unique: bool,
+) -> Result<Option<str>, u32> needs { SetupApiCoreHost } {
+    let .Some(bucket) = cat.by_size.lookup(data.len()) else { return .Ok(.None) }
+    let found: Option<str> = .None
+    for i in 0u64..bucket.len() {
+        if cat.entries == 0u64 { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+        cat.entries -= 1u64
+        let gpath = bucket[i]
+        if leaf_opt is .Some(leaf) && !eq_ci(leaf, path_basename(gpath)) { continue }
+        let cap = if cat.bytes_left < MAX_INF_BYTES { cat.bytes_left } else { MAX_INF_BYTES }
+        let cand = match store_read_mapped(gpath, cap) {
+            .Ok(b) => b
+            .Err(e) => return .Err(e)
+        }
+        cat.bytes_left -= cand.len()
+        if !bytes_equal(data, cand.view_of()) { continue }
+        if !unique { return .Ok(.Some(gpath.clone())) }
+        if found.is_some() { return .Err(ERROR_INVALID_DATA) }
+        found = .Some(gpath.clone())
+    }
+    .Ok(found)
+}
+
+/// Validate and parse a published INF if an identical staged copy exists in `cat`.
+pub fn StoreCatalog.published_inf(
+    mut cat: StoreCatalog,
+    name: str,
+) -> Result<Option<InfDoc>, u32> needs { SetupApiCoreHost } {
+    let full = match resolve_store_source(name, true) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let cap = if cat.bytes_left < MAX_INF_BYTES { cat.bytes_left } else { MAX_INF_BYTES }
+    let data = match store_read_mapped(full, cap) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e)
+    }
+    cat.bytes_left -= data.len()
+    let leaf = path_basename(full)
+    let filter_opt: Option<str> = if is_published_oem_inf(leaf) { .None } else { .Some(leaf) }
+    match cat.matching_path(data.view_of(), filter_opt, false) {
+        .Ok(.Some(_)) => {}
+        .Ok(.None) => return .Ok(.None)
+        .Err(e) => return .Err(e)
+    }
+    match parse_inf_doc(0u64, full, data.view_of(), .None, 2u32) {
+        .Ok(d) => .Ok(.Some(d))
+        .Err(pair) => .Err(pair.0)
+    }
+}
+
+priv fn find_staged_package(name: str, installed: bool) -> Result<str, u32> needs { SetupApiCoreHost } {
+    let full = match resolve_store_source(name, installed) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let data = match store_read_mapped(full, MAX_INF_BYTES) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e)
+    }
+    if parse_inf_doc(0u64, full, data.view_of(), .None, 2u32) is .Err(pair) {
+        return .Err(pair.0)
+    }
+    if is_store_path(full) { return .Ok(full) }
+    let leaf = path_basename(full)
+    let filter: Option<str> = if installed && is_published_oem_inf(leaf) { .None } else { .Some(leaf) }
+    let cat = match StoreCatalog.open(filter) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    match cat.matching_path(data.view_of(), filter, true) {
+        .Ok(.Some(p)) => .Ok(p)
+        .Ok(.None) => .Err(ERROR_NOT_FOUND)
+        .Err(e) => .Err(e)
+    }
+}
+
+priv struct ResolvedPackage {
+    data: Vec<u8>
+    staged: Option<str>
+    catalog: Option<Vec<u8>>
+}
+
+priv fn resolve_package(name: str, installed: bool) -> Result<ResolvedPackage, u32> needs { SetupApiCoreHost } {
+    if name.is_empty() { return .Err(ERROR_FILE_NOT_FOUND) }
+    if !installed && !ends_with_ci(name, ".inf") {
+        let abs = SetupApiCoreHost.path_absolute(name)
+        if !is_valid_mapped_guest_path(abs) { return .Err(ERROR_INVALID_PARAMETER) }
+        if (try SetupApiCoreHost.stat_mapped(abs, true)) is .Err(e) { return .Err(e.code) }
+    }
+    let full = match resolve_store_source(name, installed) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let data = match store_read_mapped(full, MAX_INF_BYTES) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e)
+    }
+    let doc = match parse_inf_doc(0u64, full, data.view_of(), .None, 2u32) {
+        .Ok(d) => d
+        .Err(pair) => return .Err(pair.0)
+    }
+    let .Some(pair) = path_rsplit_once_bs(full) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let parent = pair.0
+    let leaf = pair.1
+    let published = installed && is_published_oem_inf(leaf)
+    let staged: Option<str> = if is_store_path(full) {
+        .Some(full.clone())
+    } else {
+        let filter: Option<str> = if published { .None } else { .Some(leaf.clone()) }
+        let cat = match StoreCatalog.open(filter) {
+            .Ok(c) => c
+            .Err(e) => return .Err(e)
+        }
+        match cat.matching_path(data.view_of(), filter, true) {
+            .Ok(p) => p
+            .Err(e) => return .Err(e)
+        }
+    }
+    let empty_dirs: Map<u32, str> = Map.new()
+    let cat_name_opt: Option<str> = match inf_doc_value(doc, empty_dirs, "Version", "CatalogFile.NTamd64") {
+        .Some(v) => .Some(v)
+        .None => match inf_doc_value(doc, empty_dirs, "Version", "CatalogFile.NT") {
+            .Some(v) => .Some(v)
+            .None => inf_doc_value(doc, empty_dirs, "Version", "CatalogFile")
+        }
+    }
+    let catalog: Option<Vec<u8>> = if cat_name_opt is .Some(cname) {
+        if !valid_component(cname) || !ends_with_ci(cname, ".cat") {
+            return .Err(ERROR_INVALID_DATA)
+        }
+        let cpath = if published { installed_catalog_path(leaf) } else { "${parent}\\${cname}" }
+        let cbytes = match read_catalog_bytes(cpath) {
+            .Ok(b) => b
+            .Err(e) => return .Err(e)
+        }
+        if staged is .Some(sp) {
+            let .Some(sp_pair) = path_rsplit_once_bs(sp) else { return .Err(ERROR_INVALID_DATA) }
+            let target = "${sp_pair.0}\\${cname}"
+            if !eq_ci(target, cpath) {
+                let tbytes = match read_catalog_bytes(target) {
+                    .Ok(b) => b
+                    .Err(e) => return .Err(e)
+                }
+                if !bytes_equal(tbytes.view_of(), cbytes.view_of()) {
+                    return .Err(ERROR_INVALID_DATA)
+                }
+            }
+        }
+        .Some(cbytes)
+    } else {
+        .None
+    }
+    .Ok(ResolvedPackage { data, staged, catalog })
+}
+
+priv fn find_published_path(pkg: ResolvedPackage) -> Result<str, u32> needs { SetupApiCoreHost } {
+    let .Some(staged) = pkg.staged else { return .Err(ERROR_FILE_NOT_FOUND) }
+    let original = path_basename(staged)
+    let root = "${SetupApiCoreHost.windows_dir()}\\inf"
+    let items = match (try SetupApiCoreHost.read_dir_mapped(root, true)) {
+        .Ok(ds) => ds
+        .Err(e) => return .Err(e.code)
+    }
+    let budget = MAX_INF_BYTES * 8u64
+    let found: Option<str> = .None
+    for i in 0u64..items.len() {
+        if i >= MAX_INF_ENTRIES { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+        let item = items[i]
+        if !item.is_file || !item.matches_mount || item.size != pkg.data.len() { continue }
+        if !is_published_oem_inf(item.name) && !eq_ci(original, item.name) { continue }
+        let path = "${root}\\${item.name}"
+        let cap = if budget < MAX_INF_BYTES { budget } else { MAX_INF_BYTES }
+        let bytes = match store_read_mapped(path, cap) {
+            .Ok(b) => b
+            .Err(e) => return .Err(e)
+        }
+        budget -= bytes.len()
+        if !bytes_equal(bytes.view_of(), pkg.data.view_of()) { continue }
+        if pkg.catalog is .Some(expected) {
+            let ic = match read_catalog_bytes(installed_catalog_path(item.name)) {
+                .Ok(b) => b
+                .Err(e) => return .Err(e)
+            }
+            if !bytes_equal(ic.view_of(), expected.view_of()) { continue }
+        }
+        if found.is_some() { return .Err(ERROR_INVALID_DATA) }
+        found = .Some(path)
+    }
+    match found {
+        .Some(p) => .Ok(p)
+        .None => .Err(ERROR_FILE_NOT_FOUND)
+    }
+}
+
+/// `SetupGetInfDriverStoreLocationW`.
+pub fn api_setup_get_inf_driver_store_location_w(
+    name_va: u64,
+    platform_va: u64,
+    locale_va: u64,
+    out_va: u64,
+    capacity: u32,
+    required_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if required_va != 0u64 {
+        if !mem_accessible(required_va, 4u64, true) { return finish_err_only(ERROR_INVALID_USER_BUFFER) }
+        let _ = guest_write_u32(required_va, 0u32)
+    }
+    if name_va == 0u64 || platform_va != 0u64 || locale_va != 0u64 || (out_va == 0u64 && capacity != 0u32) {
+        return finish_err_only(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(name) = guest_read_str(name_va, true) else {
+        return finish_err_only(ERROR_INVALID_PARAMETER)
+    }
+    let path = match find_staged_package(name, true) {
+        .Ok(p) => p
+        .Err(ERROR_NOT_FOUND) => return finish_err_only(ERROR_FILE_NOT_FOUND)
+        .Err(e) => return finish_err_only(e)
+    }
+    if win32_rt_base.utf16_code_unit_len(path) >= MAX_PATH_CHARS {
+        return finish_err_only(ERROR_FILENAME_EXCED_RANGE)
+    }
+    finish_err_only(emit_string_require_buf(path, out_va, capacity, required_va, true))
+}
+
+/// `DriverStoreFindDriverPackageA/W` -> `HRESULT` (`u32`).
+pub fn api_driver_store_find(
+    name_va: u64,
+    r1: u64,
+    r2: u64,
+    arch: u16,
+    r4: u64,
+    out_va: u64,
+    length_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let unit: u64 = if wide { 2u64 } else { 1u64 }
+    if name_va == 0u64 || !mem_accessible(out_va, unit, true) || !mem_accessible(length_va, 4u64, true)
+        || r1 != 0u64 || r2 != 0u64 || r4 != 0u64 || arch != ARCH_AMD64
+    {
+        return E_INVALIDARG_U32
+    }
+    let .Some(cap) = guest_read_u32(length_va) else { return E_INVALIDARG_U32 }
+    if cap.to_u64() < MAX_PATH_CHARS { return E_INVALIDARG_U32 }
+    let .Some(file) = guest_read_str(name_va, wide) else { return E_INVALIDARG_U32 }
+    match find_staged_package(file, false) {
+        .Ok(path) => {
+            let needed = text_unit_len(path, wide) + 1u64
+            if cap.to_u64() >= needed && !mem_accessible(out_va, needed * unit, true) {
+                return E_INVALIDARG_U32
+            }
+            let rc = emit_string_require_buf(path, out_va, cap, length_va, wide)
+            if rc == 0u32 { S_OK_U32 } else { win32_to_hresult(rc) }
+        }
+        .Err(err) => {
+            if wide { let _ = guest_write_u16(out_va, 0u16) } else { let _ = guest_write_exact(out_va, [0u8; 1]) }
+            let _ = guest_write_u32(length_va, 0u32)
+            win32_to_hresult(err)
+        }
+    }
+}
+
+/// `DriverStoreAddDriverPackageA/W` -> `HRESULT` (`u32`).
+pub fn api_driver_store_add(
+    name_va: u64,
+    r1: u64,
+    r2: u64,
+    arch: u16,
+    out_va: u64,
+    length_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let unit: u64 = if wide { 2u64 } else { 1u64 }
+    if r1 != 0u64 || r2 != 0u64 || arch != ARCH_AMD64
+        || !mem_accessible(length_va, 4u64, true) || !mem_accessible(out_va, unit, true)
+    {
+        return E_INVALIDARG_U32
+    }
+    let .Some(cap) = guest_read_u32(length_va) else { return E_INVALIDARG_U32 }
+    if cap.to_u64() < MAX_PATH_CHARS { return E_INVALIDARG_U32 }
+    let .Some(name) = guest_read_str(name_va, wide) else { return E_INVALIDARG_U32 }
+    let pkg = match resolve_package(name, false) {
+        .Ok(p) => p
+        .Err(e) => return win32_to_hresult(e)
+    }
+    let .Some(staged) = pkg.staged else { return win32_to_hresult(store_change_denied()) }
+    let rc = emit_string_require_buf(staged, out_va, cap, length_va, wide)
+    if rc == ERROR_INVALID_USER_BUFFER { return E_INVALIDARG_U32 }
+    if rc == 0u32 { S_OK_U32 } else { win32_to_hresult(rc) }
+}
+
+/// `DriverStoreDeleteDriverPackageA/W` -> `HRESULT` (`u32`).
+pub fn api_driver_store_delete(
+    name_va: u64,
+    r1: u64,
+    r2: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if r1 != 0u64 || r2 != 0u64 { return E_INVALIDARG_U32 }
+    let .Some(name) = guest_read_str(name_va, wide) else { return E_INVALIDARG_U32 }
+    match resolve_package(name, false) {
+        .Err(e) => win32_to_hresult(e)
+        .Ok(pkg) => {
+            if pkg.staged.is_none() { win32_to_hresult(ERROR_FILE_NOT_FOUND) }
+            else { win32_to_hresult(store_change_denied()) }
+        }
+    }
+}
+
+/// `SetupCopyOEMInfA/W`.
+pub fn api_setup_copy_oem_inf(
+    name_va: u64,
+    loc_va: u64,
+    media: u32,
+    style: u32,
+    out_va: u64,
+    cap: u32,
+    required_va: u64,
+    part_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if media > 2u32 || (media != 0u32 && guest_read_str_nonempty(loc_va, wide).is_none())
+        || (out_va == 0u64 && cap != 0u32)
+    {
+        return finish_bool(ERROR_INVALID_PARAMETER)
+    }
+    if (style & ~(SP_COPY_NOOVERWRITE_OEM | SP_COPY_REPLACEONLY_OEM | SP_COPY_OEMINF_CATALOG_ONLY | SP_COPY_DELETESOURCE_OEM)) != 0u32 {
+        return finish_bool(ERROR_INVALID_FLAGS)
+    }
+    if (required_va != 0u64 && !mem_accessible(required_va, 4u64, true))
+        || (out_va != 0u64 && part_va != 0u64 && !mem_accessible(part_va, 8u64, true))
+    {
+        return finish_bool(ERROR_INVALID_USER_BUFFER)
+    }
+    let .Some(src) = guest_read_str(name_va, wide) else {
+        return finish_bool(ERROR_INVALID_PARAMETER)
+    }
+    let pkg = match resolve_package(src, false) {
+        .Ok(p) => p
+        .Err(e) => return finish_bool(e)
+    }
+    if (style & SP_COPY_OEMINF_CATALOG_ONLY) != 0u32 && pkg.catalog.is_none() {
+        return finish_bool(ERROR_NO_CATALOG_FOR_OEM_INF)
+    }
+    if pkg.staged.is_none() && (style & SP_COPY_REPLACEONLY_OEM) == 0u32 {
+        return finish_bool(store_change_denied())
+    }
+    let target = match find_published_path(pkg) {
+        .Ok(t) => t
+        .Err(e) => return finish_bool(e)
+    }
+    if (style & SP_COPY_DELETESOURCE_OEM) != 0u32 {
+        return finish_bool(store_change_denied())
+    }
+    let rc = emit_string_out(target, out_va, cap, required_va, wide)
+    if rc != 0u32 { return finish_bool(rc) }
+    if out_va != 0u64 && part_va != 0u64 {
+        let unit: u64 = if wide { 2u64 } else { 1u64 }
+        let base = match path_rsplit_once_bs(target) {
+            .Some(pair) => pair.0
+            .None => ""
+        }
+        let _ = guest_write_u64(part_va, out_va + (text_unit_len(base, wide) + 1u64) * unit)
+    }
+    finish_bool(if (style & SP_COPY_NOOVERWRITE_OEM) != 0u32 { ERROR_FILE_EXISTS } else { ERROR_SUCCESS })
+}
+
+/// `SetupUninstallOEMInfA/W`.
+pub fn api_setup_uninstall_oem_inf(
+    name_va: u64,
+    flags: u32,
+    reserved: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if reserved != 0u64 { return finish_bool(ERROR_INVALID_PARAMETER) }
+    if (flags & ~1u32) != 0u32 { return finish_bool(ERROR_INVALID_FLAGS) }
+    let .Some(name) = guest_read_str(name_va, wide) else {
+        return finish_bool(ERROR_INVALID_PARAMETER)
+    }
+    if name.is_empty() { return finish_bool(ERROR_FILE_NOT_FOUND) }
+    if !valid_component(name) { return finish_bool(ERROR_INVALID_PARAMETER) }
+    if !is_published_oem_inf(name) {
+        let p = "${SetupApiCoreHost.windows_dir()}\\inf\\${name}"
+        if (try SetupApiCoreHost.stat_mapped(p, true)) is .Err(e) { return finish_bool(e.code) }
+        return finish_bool(ERROR_NOT_AN_OEM_INF)
+    }
+    let pkg = match resolve_package(name, true) {
+        .Ok(p) => p
+        .Err(e) => return finish_bool(e)
+    }
+    if pkg.staged.is_none() { return finish_bool(ERROR_FILE_NOT_FOUND) }
+    finish_bool(store_change_denied())
+}

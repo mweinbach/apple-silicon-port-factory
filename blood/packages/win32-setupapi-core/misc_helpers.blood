@@ -1,0 +1,454 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/setupapi/{mini153,runonce153,read_only,security}.rs
+// and crates/win32-rt/src/misc/setupapi.rs (`SetupDiClassGuidsFromNameA/W`,
+// `SetupDiGetDeviceInterfacePropertyW`).
+// Adapted from Wine 12.0-rc2 dlls/setupapi/misc.c, devinst.c, and setupapi.spec.
+// Copyright (C) 2000 Andreas Mohr for CodeWeavers, 2005 Eric Kohl,
+// and 2007 Hans Leidekker.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Miscellaneous SetupAPI helpers (16 exports): `pSetupAddMiniIconToList`,
+/// `AddMiniIconToList`, `pSetupAccessRunOnceNodeList`,
+/// `pSetupDestroyRunOnceNodeList`, `QueryRegistryValue`, `FileExists`,
+/// `OpenAndMapFileForRead`, `UnmapAndCloseFile`, `RetreiveFileSecurity`,
+/// `StampFileSecurity`, `TakeOwnershipOfFile`, `pSetupInstallCatalog`,
+/// `InstallCatalog`, `SetupDiClassGuidsFromNameA/W`, and
+/// `SetupDiGetDeviceInterfacePropertyW`.
+namespace win32_setupapi_core
+
+priv const DESCRIPTOR_PARTS: u32 = 7u32
+priv const RUNONCE_NODE_BYTES: u32 = 0x20u32
+priv const MAX_RUNONCE_NODES: u64 = 4096u64
+priv const MAX_RUNONCE_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+priv const WIN32_FIND_DATAW_BYTES: u64 = 592u64
+
+/// Owned process-heap `RUNONCE_NODE` entry (`0x20` bytes + name/value UTF-16LE buffers).
+pub struct RunOnceOwned {
+    pub node_va: u64
+    pub name_va: u64
+    pub value_va: u64
+    pub key: Vec<u16>
+}
+
+/// `pSetupAddMiniIconToList` / `AddMiniIconToList`.
+pub fn api_p_setup_add_mini_icon_to_list(
+    hbm_image: u64,
+    hbm_mask: u64,
+) -> i32 needs { SetupApiCoreHost } {
+    if hbm_image == 0u64 || hbm_mask == 0u64 { return -1i32 }
+    SetupApiCoreHost.add_mini_icon(hbm_image, hbm_mask)
+}
+
+/// `pSetupAccessRunOnceNodeList` (does not touch `LastError`).
+pub fn api_p_setup_access_runonce_node_list(state: SetupApiCoreState) -> u64 {
+    if state.runonce_nodes.len() == 0u64 { 0u64 } else { state.runonce_nodes[0u64].node_va }
+}
+
+/// `pSetupDestroyRunOnceNodeList` (frees only tracked allocations, preserving `LastError`).
+pub fn api_p_setup_destroy_runonce_node_list(
+    mut state: SetupApiCoreState,
+) needs { SetupApiCoreHost } {
+    for i in 0u64..state.runonce_nodes.len() {
+        let entry = state.runonce_nodes[i].clone()
+        SetupApiCoreHost.heap_free(entry.name_va)
+        SetupApiCoreHost.heap_free(entry.value_va)
+        SetupApiCoreHost.heap_free(entry.node_va)
+    }
+    state.runonce_nodes.clear()
+    state.runonce_bytes = 0u64
+}
+
+priv fn free_staged_runonce(staged: [RunOnceOwned]) needs { SetupApiCoreHost } {
+    for i in 0u64..staged.len() {
+        let entry = staged[i].clone()
+        SetupApiCoreHost.heap_free(entry.name_va)
+        SetupApiCoreHost.heap_free(entry.value_va)
+        SetupApiCoreHost.heap_free(entry.node_va)
+    }
+}
+
+priv fn has_nul_byte(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+/// Atomically prepare and stage `RUNONCE_NODE` entries (caller commits or discards).
+pub fn runonce_stage(
+    state: SetupApiCoreState,
+    entries: [(str, str)],
+) -> Result<(Vec<RunOnceOwned>, u64), u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let staged: Vec<RunOnceOwned> = Vec.new()
+    let staged_bytes: u64 = 0u64
+    for i in 0u64..entries.len() {
+        let name = entries[i].0
+        let value = entries[i].1
+        if has_nul_byte(name) || has_nul_byte(value) || name.len() > 65_536u64 || value.len() > 65_536u64 {
+            free_staged_runonce(staged.view_of())
+            return .Err(ERROR_INVALID_DATA)
+        }
+        let key = str_to_wide_units(name)
+        let dup_existing = for j in 0u64..state.runonce_nodes.len() {
+            if wide_eq_ci(key.view_of(), state.runonce_nodes[j].key.view_of()) { break true }
+        } else { false }
+        let dup = dup_existing || (for j in 0u64..staged.len() {
+            if wide_eq_ci(key.view_of(), staged[j].key.view_of()) { break true }
+        } else { false })
+        if dup { continue }
+        let val_u = str_to_wide_units(value)
+        let bytes = RUNONCE_NODE_BYTES.to_u64() + 2u64 * (2u64 * (key.len() + 1u64) + val_u.len() + 1u64)
+        if state.runonce_nodes.len() + staged.len() >= MAX_RUNONCE_NODES
+            || state.runonce_bytes + staged_bytes + bytes > MAX_RUNONCE_BYTES
+        {
+            free_staged_runonce(staged.view_of())
+            return .Err(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        let node_va = SetupApiCoreHost.heap_alloc(RUNONCE_NODE_BYTES)
+        if node_va == 0u64 {
+            free_staged_runonce(staged.view_of())
+            return .Err(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        let name_va = SetupApiCoreHost.heap_alloc(low_u32((key.len() + 1u64) * 2u64))
+        if name_va == 0u64 {
+            SetupApiCoreHost.heap_free(node_va)
+            free_staged_runonce(staged.view_of())
+            return .Err(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        let value_va = SetupApiCoreHost.heap_alloc(low_u32((val_u.len() + 1u64) * 2u64))
+        if value_va == 0u64 {
+            SetupApiCoreHost.heap_free(name_va)
+            SetupApiCoreHost.heap_free(node_va)
+            free_staged_runonce(staged.view_of())
+            return .Err(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        let _ = write_wide_z_at(name_va, key.view_of())
+        let _ = write_wide_z_at(value_va, val_u.view_of())
+        let _ = guest_write_u64(node_va + 0x00u64, 0u64)
+        let _ = guest_write_u64(node_va + 0x08u64, name_va)
+        let _ = guest_write_u64(node_va + 0x10u64, value_va)
+        let _ = guest_write_u32(node_va + 0x18u64, 0u32)
+        let _ = guest_write_u32(node_va + 0x1Cu64, 0u32)
+        if staged.len() > 0u64 {
+            let tail_va = staged[staged.len() - 1u64].node_va
+            let _ = guest_write_u64(tail_va, node_va)
+        }
+        staged.push(RunOnceOwned { node_va, name_va, value_va, key })
+        staged_bytes += bytes
+    }
+    .Ok((staged, staged_bytes))
+}
+
+/// Discard a staged RunOnce batch without publishing it.
+pub fn runonce_discard(staged: Vec<RunOnceOwned>) needs { SetupApiCoreHost } {
+    free_staged_runonce(staged.view_of())
+}
+
+/// Publish a previously staged RunOnce batch with a single tail-link write.
+pub fn runonce_publish(
+    mut state: SetupApiCoreState,
+    staged: Vec<RunOnceOwned>,
+    staged_bytes: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if staged.len() == 0u64 { return ERROR_SUCCESS }
+    if state.runonce_nodes.len() > 0u64 {
+        let tail_va = state.runonce_nodes[state.runonce_nodes.len() - 1u64].node_va
+        let head_va = staged[0u64].node_va
+        if !guest_write_u64(tail_va, head_va) {
+            free_staged_runonce(staged.view_of())
+            return ERROR_INVALID_DATA
+        }
+    }
+    for i in 0u64..staged.len() {
+        state.runonce_nodes.push(staged[i].clone())
+    }
+    state.runonce_bytes += staged_bytes
+    ERROR_SUCCESS
+}
+
+/// `QueryRegistryValue`.
+pub fn api_query_registry_value(
+    key: u64,
+    name_va: u64,
+    out_va: u64,
+    kind_va: u64,
+    bytes_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if out_va == 0u64 || bytes_va == 0u64 {
+        return ERROR_INVALID_PARAMETER.cast_signed()
+    }
+    let name_opt: Option<str> = if name_va == 0u64 {
+        .None
+    } else {
+        let .Some(s) = guest_read_str(name_va, true) else {
+            return ERROR_INVALID_PARAMETER.cast_signed()
+        }
+        .Some(s)
+    }
+    let rv = match (try SetupApiCoreHost.reg_query_value(key, name_opt)) {
+        .Ok(v) => v
+        .Err(e) => {
+            let _ = guest_write_u32(bytes_va, 0u32)
+            return e.code.cast_signed()
+        }
+    }
+    let .Some(size32) = u64_to_u32(rv.data.len()) else {
+        return ERROR_NOT_ENOUGH_MEMORY.cast_signed()
+    }
+    let _ = guest_write_u32(bytes_va, size32)
+    let buf_va = SetupApiCoreHost.heap_alloc(size32)
+    if buf_va == 0u64 {
+        return ERROR_NOT_ENOUGH_MEMORY.cast_signed()
+    }
+    if rv.data.len() > 0u64 && !guest_write_exact(buf_va, rv.data.view_of()) {
+        SetupApiCoreHost.heap_free(buf_va)
+        return ERROR_INVALID_USER_BUFFER.cast_signed()
+    }
+    if kind_va != 0u64 {
+        let _ = guest_write_u32(kind_va, rv.reg_type)
+    }
+    let _ = guest_write_u64(out_va, buf_va)
+    ERROR_SUCCESS.cast_signed()
+}
+
+/// `FileExists`.
+pub fn api_file_exists(
+    name_va: u64,
+    find_data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let .Some(name) = guest_read_str(name_va, true) else {
+        set_err(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let data = match (try SetupApiCoreHost.find_first_file_w(name)) {
+        .Ok(d) => d
+        .Err(e) => {
+            set_err(e.code)
+            return WIN32_FALSE
+        }
+    }
+    if data.len() < WIN32_FIND_DATAW_BYTES {
+        set_err(ERROR_FILE_NOT_FOUND)
+        return WIN32_FALSE
+    }
+    if find_data_va != 0u64 {
+        let _ = guest_write_exact(find_data_va, data.slice(0u64, WIN32_FIND_DATAW_BYTES).view_of())
+    }
+    WIN32_TRUE
+}
+
+/// `OpenAndMapFileForRead`.
+pub fn api_open_and_map_file_for_read(
+    name_va: u64,
+    size_va: u64,
+    file_va: u64,
+    section_va: u64,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if name_va == 0u64 || size_va == 0u64 || file_va == 0u64 || section_va == 0u64 || buf_va == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(name) = guest_read_str(name_va, true) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let handle = match (try SetupApiCoreHost.open_file_read(name)) {
+        .Ok(h) => h
+        .Err(e) => {
+            let _ = guest_write_u64(file_va, INVALID_HANDLE_VALUE)
+            return e.code
+        }
+    }
+    match (try SetupApiCoreHost.map_file_handle(handle, std.u32.MAX)) {
+        .Ok(m) => {
+            let _ = guest_write_u32(size_va, m.size)
+            let _ = guest_write_u64(file_va, handle)
+            let _ = guest_write_u64(section_va, m.section_handle)
+            let _ = guest_write_u64(buf_va, m.base_va)
+            ERROR_SUCCESS
+        }
+        .Err(e) => {
+            let _ = SetupApiCoreHost.close_handle(handle)
+            let _ = guest_write_u64(file_va, INVALID_HANDLE_VALUE)
+            set_err(e.code)
+            e.code
+        }
+    }
+}
+
+/// `UnmapAndCloseFile`.
+pub fn api_unmap_and_close_file(
+    file: u64,
+    section: u64,
+    buf: u64,
+) -> i32 needs { SetupApiCoreHost } {
+    let ok = SetupApiCoreHost.unmap_view(buf)
+        && SetupApiCoreHost.close_handle(section)
+        && SetupApiCoreHost.close_handle(file)
+    if ok { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+/// `RetreiveFileSecurity` (exact Windows export spelling).
+pub fn api_retreive_file_security(
+    name_va: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if name_va == 0u64 || !mem_accessible(out_va, 8u64, true) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(name) = guest_read_str(name_va, true) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let sd = match (try SetupApiCoreHost.get_file_security(name, DESCRIPTOR_PARTS)) {
+        .Ok(b) => b
+        .Err(e) => return e.code
+    }
+    if sd.len() == 0u64 { return ERROR_INVALID_DATA }
+    let .Some(sz) = u64_to_u32(sd.len()) else { return ERROR_NOT_ENOUGH_MEMORY }
+    let ptr = SetupApiCoreHost.heap_alloc(sz)
+    if ptr == 0u64 { return ERROR_NOT_ENOUGH_MEMORY }
+    if !guest_write_exact(ptr, sd.view_of()) {
+        SetupApiCoreHost.heap_free(ptr)
+        return ERROR_INVALID_USER_BUFFER
+    }
+    let _ = guest_write_u64(out_va, ptr)
+    ERROR_SUCCESS
+}
+
+/// `StampFileSecurity`.
+pub fn api_stamp_file_security(
+    name_va: u64,
+    sd_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if name_va == 0u64 || sd_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(name) = guest_read_str(name_va, true) else { return ERROR_INVALID_PARAMETER }
+    match (try SetupApiCoreHost.set_file_security(name, DESCRIPTOR_PARTS, sd_va)) {
+        .Ok(()) => ERROR_SUCCESS
+        .Err(e) => e.code
+    }
+}
+
+/// `TakeOwnershipOfFile`.
+pub fn api_take_ownership_of_file(
+    name_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if name_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(name) = guest_read_str(name_va, true) else { return ERROR_INVALID_PARAMETER }
+    match (try SetupApiCoreHost.take_ownership_file(name)) {
+        .Ok(()) => ERROR_SUCCESS
+        .Err(e) => e.code
+    }
+}
+
+/// `pSetupInstallCatalog` (`wide = true`) / `InstallCatalog` (`wide = false`).
+pub fn api_setup_install_catalog(
+    source_va: u64,
+    selected_va: u64,
+    output_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let unit: u64 = if wide { 2u64 } else { 1u64 }
+    if output_va != 0u64 && !mem_accessible(output_va, MAX_PATH_CHARS * unit, true) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(source) = guest_read_str_nonempty(source_va, wide) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let sel_opt: Option<str> = if selected_va == 0u64 {
+        .None
+    } else {
+        let .Some(s) = guest_read_str(selected_va, wide) else {
+            return ERROR_INVALID_PARAMETER
+        }
+        .Some(s)
+    }
+    let installed = match (try SetupApiCoreHost.install_catalog(source, sel_opt)) {
+        .Ok(p) => p
+        .Err(e) => return e.code
+    }
+    if output_va != 0u64 {
+        let raw = encode_text_units_bytes(installed, wide)
+        raw.push(0u8)
+        if wide { raw.push(0u8) }
+        if raw.len() > MAX_PATH_CHARS * unit {
+            return ERROR_INSUFFICIENT_BUFFER
+        }
+        let _ = guest_write_exact(output_va, raw.view_of())
+    }
+    ERROR_SUCCESS
+}
+
+/// `SetupDiClassGuidsFromNameA` / `SetupDiClassGuidsFromNameW`.
+pub fn api_setup_di_class_guids_from_name(
+    name_va: u64,
+    out_va: u64,
+    capacity: u32,
+    required_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let .Some(name) = guest_read_str(name_va, wide) else {
+        set_err(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if required_va == 0u64 || (capacity != 0u32 && out_va == 0u64) {
+        set_err(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let guids = match (try SetupApiCoreHost.class_guids_from_name(name)) {
+        .Ok(gs) => gs
+        .Err(e) => {
+            set_err(e.code)
+            return WIN32_FALSE
+        }
+    }
+    let .Some(cnt) = u64_to_u32(guids.len()) else {
+        set_err(ERROR_NOT_ENOUGH_MEMORY)
+        return WIN32_FALSE
+    }
+    if !mem_accessible(required_va, 4u64, true) || !guest_write_u32(required_va, cnt) {
+        set_err(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if capacity < cnt {
+        set_err(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    for i in 0u64..guids.len() {
+        let g = guids[i]
+        let _ = guest_write_exact(out_va + i * 16u64, g)
+    }
+    set_err(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+/// `SetupDiGetDeviceInterfacePropertyW`.
+pub fn api_setup_di_get_device_interface_property_w(
+    set: u64,
+    iface_va: u64,
+    prop_key_va: u64,
+    prop_type_va: u64,
+    buf_va: u64,
+    size: u32,
+    required_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if set == 0u64 || set == INVALID_HANDLE_VALUE {
+        set_err(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if iface_va == 0u64 || prop_key_va == 0u64 || prop_type_va == 0u64 || flags != 0u32
+        || (size != 0u32 && buf_va == 0u64)
+    {
+        set_err(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    match (try SetupApiCoreHost.get_device_interface_property(set, iface_va, prop_key_va, prop_type_va, buf_va, size, required_va, flags)) {
+        .Ok(()) => {
+            set_err(ERROR_SUCCESS)
+            WIN32_TRUE
+        }
+        .Err(e) => {
+            set_err(e.code)
+            WIN32_FALSE
+        }
+    }
+}

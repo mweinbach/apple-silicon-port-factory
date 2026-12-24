@@ -1,0 +1,859 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/setupapi/inf/{actions,actions/registry,actions/section,actions/services}.rs.
+// Adapted from Wine 12.0-rc2 dlls/setupapi/install.c and tests/install.c.
+// Copyright 2002 Alexandre Julliard for CodeWeavers, 2007 Misha Koshelev.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// INF installation directives (`AddReg`/`DelReg`, file queues, `AddService`/
+/// `DelService`): `SetupInstallFromInfSectionA/W`, `InstallHinfSection`,
+/// `InstallHinfSectionA/W`, and `SetupInstallServicesFromInfSection{A,W,ExA,ExW}`
+/// (9 exports). All directives are preflight-parsed before applying any mutation.
+namespace win32_setupapi_core
+
+priv const FLG_ADDREG_NOCLOBBER: u32 = 2u32
+priv const FLG_ADDREG_DELVAL: u32 = 4u32
+priv const FLG_ADDREG_APPEND: u32 = 8u32
+priv const FLG_ADDREG_KEYONLY: u32 = 0x10u32
+priv const FLG_ADDREG_OVERWRITEONLY: u32 = 0x20u32
+priv const FLG_DELREG_MULTI_SZ_DELSTRING: u32 = 0x18002u32
+priv const FLG_ADDREG_DELREG_BIT: u32 = 0x8000u32
+priv const FLG_ADDREG_TYPE_MASK: u32 = 0xFFFF_0001u32
+
+priv const SPINST_REGISTRY: u32 = 0x0004u32
+priv const SPINST_FILES: u32 = 0x0010u32
+priv const SPINST_ALL: u32 = 0x03FFu32
+priv const SPINST_SINGLESECTION: u32 = 0x10000u32
+priv const SPINST_REGISTERCALLBACKAWARE: u32 = 0x80000u32
+
+priv const SPSVCINST_ASSOCSERVICE: u32 = 2u32
+priv const SPSVCINST_SUPPORTED: u32 = SPSVCINST_ASSOCSERVICE | 0x1F8u32
+
+// ---------------------------------------------------------------------------
+// AddReg / DelReg encoding & planning
+// ---------------------------------------------------------------------------
+
+pub fn encode_multisz_wide_bytes(fields: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..fields.len() {
+        let s = fields[i]
+        if s.is_empty() { continue }
+        port_bytes.encode_utf16_le_into(s, mut out)
+        out.push_u16_le(0u16)
+    }
+    if out.is_empty() { out.push_u16_le(0u16) }
+    out.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_multisz_wide_bytes(data: [u8]) -> Result<Vec<str>, u32> {
+    let n = data.len()
+    if (n % 2u64) != 0u64 || n < 4u64 { return .Err(ERROR_INVALID_DATA) }
+    if data[n - 4u64] != 0u8 || data[n - 3u64] != 0u8 || data[n - 2u64] != 0u8 || data[n - 1u64] != 0u8 {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let wcount = n / 2u64
+    let words = Vec.with_capacity(wcount)
+    for i in 0u64..wcount { words.push(std.bytes.load_u16_le(data, i * 2u64)) }
+    let out: Vec<str> = Vec.new()
+    if wcount == 2u64 { return .Ok(out) }
+    let body_end = wcount - 2u64
+    let start: u64 = 0u64
+    for i in 0u64..=body_end {
+        if i == body_end || words[i] == 0u16 {
+            if i == start { return .Err(ERROR_INVALID_DATA) }
+            let raw = std.bytes.Bytes.with_capacity((i - start) * 2u64)
+            for k in start..i { raw.push_u16_le(words[k]) }
+            match (try port_bytes.decode_utf16_le(raw.view_of())) {
+                .Ok(s) => out.push(s)
+                .Err(_) => return .Err(ERROR_INVALID_DATA)
+            }
+            start = i + 1u64
+        }
+    }
+    .Ok(out)
+}
+
+/// Encode INF `AddReg` `(flags, values)` into `(reg_type, bytes)`. Shared with `drivers_apply`.
+pub fn encode_inf_reg_data(flags: u32, values: [str]) -> Result<(u32, Vec<u8>), u32> {
+    let masked = flags & FLG_ADDREG_TYPE_MASK
+    let kind: u32 = match masked {
+        0u32 => REG_SZ
+        0x10000u32 => REG_MULTI_SZ
+        0x20000u32 => REG_EXPAND_SZ
+        1u32 => REG_BINARY
+        0x10001u32 => REG_DWORD
+        0x20001u32 => REG_NONE
+        _ => {
+            if (masked & 1u32) != 0u32 { masked >> 16u32 } else { return .Err(ERROR_NOT_SUPPORTED) }
+        }
+    }
+    if kind == REG_SZ || kind == REG_EXPAND_SZ {
+        if values.len() > 1u64 { return .Err(ERROR_INVALID_DATA) }
+        let s = if values.len() == 1u64 { values[0u64] } else { "" }
+        let out = std.bytes.Bytes.with_capacity((s.len() + 1u64) * 2u64)
+        port_bytes.encode_utf16_le_into(s, mut out)
+        out.push_u16_le(0u16)
+        return .Ok((kind, std.bytes.Bytes.into_vec(move out)))
+    }
+    if kind == REG_MULTI_SZ {
+        return .Ok((kind, encode_multisz_wide_bytes(values)))
+    }
+    if kind == REG_DWORD && values.len() == 1u64 {
+        let .Some(dw) = parse_inf_u32(values[0u64]) else { return .Err(ERROR_INVALID_DATA) }
+        let out = std.bytes.Bytes.with_capacity(4u64)
+        out.push_u32_le(dw)
+        return .Ok((kind, std.bytes.Bytes.into_vec(move out)))
+    }
+    let bin = Vec.with_capacity(values.len())
+    for i in 0u64..values.len() {
+        let fld = values[i]
+        let hex = if fld.len() >= 2u64 && fld.byte(0u64) == '0' && (fld.byte(1u64) == 'x' || fld.byte(1u64) == 'X') {
+            str_slice_bytes(fld, 2u64, fld.len())
+        } else {
+            fld
+        }
+        let .Some(v) = parse_u32_radix(hex, 16u32) else { return .Err(ERROR_INVALID_DATA) }
+        if v > 255u32 { return .Err(ERROR_INVALID_DATA) }
+        bin.push(low_u8(v.to_u64()))
+    }
+    if (kind == REG_DWORD && bin.len() != 4u64) || (kind == REG_QWORD && bin.len() != 8u64) {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    .Ok((kind, bin))
+}
+
+priv enum RegAction {
+    DeleteTree
+    DeleteValue
+    ModifyMulti { delete: bool, strings: Vec<str> }
+    Create
+    Write { reg_type: u32, data: Vec<u8> }
+}
+
+priv struct RegChange {
+    root: u64
+    path: str
+    value: str
+    flags: u32
+    action: RegAction
+}
+
+priv fn parse_reg_change(row: InfRow, delete: bool, relative: u64) -> Result<RegChange, u32> {
+    if !row.key.is_empty() { return .Err(ERROR_INVALID_DATA) }
+    let rstr = ascii_upper(row.get_field(0u64))
+    let root: u64 = if rstr == "HKCR" { HKEY_CLASSES_ROOT }
+        else if rstr == "HKCU" { HKEY_CURRENT_USER }
+        else if rstr == "HKLM" { HKEY_LOCAL_MACHINE }
+        else if rstr == "HKU" { HKEY_USERS }
+        else if rstr == "HKR" && relative != 0u64 { relative }
+        else { return .Err(ERROR_INVALID_PARAMETER) }
+    let path = row.get_field(1u64)
+    if !path.is_empty() {
+        let parts = path.split("\\")
+        for i in 0u64..parts.len() {
+            let p = parts[i]
+            if p.is_empty() || p == "." || p == ".." { return .Err(ERROR_INVALID_DATA) }
+        }
+    }
+    let value = row.get_field(2u64)
+    let flags = match row.get_number(3u64) {
+        .Ok(f) => f
+        .Err(e) => return .Err(e)
+    }
+    if (flags & ~(FLG_ADDREG_TYPE_MASK | FLG_ADDREG_DELREG_BIT | 0x3Eu32 | 0x1000u32 | 0x2000u32)) != 0u32 {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    let vals: Vec<str> = Vec.new()
+    if row.fields.len() > 4u64 {
+        for i in 4u64..row.fields.len() { vals.push(row.fields[i].clone()) }
+    }
+    let action: RegAction = if delete && flags == FLG_DELREG_MULTI_SZ_DELSTRING {
+        if vals.len() != 1u64 || vals[0u64].is_empty() { return .Err(ERROR_INVALID_DATA) }
+        RegAction.ModifyMulti { delete: true, strings: vals }
+    } else if delete || (flags & (FLG_ADDREG_DELVAL | FLG_ADDREG_DELREG_BIT)) != 0u32 {
+        if delete && (flags & 0xFEu32) != 0u32 { return .Err(ERROR_NOT_SUPPORTED) }
+        if row.fields.len() < 3u64 || (flags & FLG_ADDREG_KEYONLY) != 0u32 {
+            if path.is_empty() { return .Err(ERROR_ACCESS_DENIED) }
+            RegAction.DeleteTree
+        } else {
+            RegAction.DeleteValue
+        }
+    } else if (flags & (FLG_ADDREG_KEYONLY | 0x2000u32)) != 0u32 {
+        RegAction.Create
+    } else if (flags & FLG_ADDREG_APPEND) != 0u32 {
+        if (flags & FLG_ADDREG_TYPE_MASK) != 0x10000u32 { return .Err(ERROR_INVALID_DATA) }
+        RegAction.ModifyMulti { delete: false, strings: vals }
+    } else {
+        match encode_inf_reg_data(flags, vals.view_of()) {
+            .Ok(pair) => RegAction.Write { reg_type: pair.0, data: pair.1 }
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Ok(RegChange { root, path, value, flags, action })
+}
+
+priv fn collect_reg_changes(
+    mut state: SetupApiCoreState,
+    hinf: u64,
+    section_rows: [InfRow],
+    relative: u64,
+) -> Result<Vec<RegChange>, u32> needs { SetupApiCoreHost } {
+    let list: Vec<RegChange> = Vec.new()
+    let bytes: u64 = 0u64
+    let keys: [str; 2] = ["DelReg", "AddReg"]
+    let dels: [bool; 2] = [true, false]
+    for ki in 0u64..2u64 {
+        for ri in 0u64..section_rows.len() {
+            let rec = section_rows[ri]
+            if !eq_ci(rec.key, keys[ki]) { continue }
+            for ti in 0u64..rec.fields.len() {
+                let target = rec.fields[ti]
+                let trows = match inf_collect_rows(mut state, hinf, target) {
+                    .Ok(r) => r
+                    .Err(e) => return .Err(e)
+                }
+                for i in 0u64..trows.len() {
+                    let r = trows[i]
+                    let sz: u64 = 0u64
+                    for fi in 0u64..r.fields.len() { sz += r.fields[fi].len() + 24u64 }
+                    let rc = account_plan_bytes(mut bytes, sz * 2u64 + 96u64)
+                    if rc != 0u32 { return .Err(rc) }
+                    match parse_reg_change(r, dels[ki], relative) {
+                        .Ok(ch) => list.push(ch)
+                        .Err(e) => return .Err(e)
+                    }
+                }
+            }
+        }
+    }
+    .Ok(list)
+}
+
+priv fn apply_reg_change(change: RegChange) -> u32 needs { SetupApiCoreHost } {
+    if change.action is .DeleteTree {
+        let rc = SetupApiCoreHost.reg_delete_tree(change.root, change.path)
+        return if rc == ERROR_FILE_NOT_FOUND { ERROR_SUCCESS } else { rc }
+    }
+    let is_del_val = change.action is .DeleteValue
+    let is_del_multi = match change.action {
+        .ModifyMulti { delete, .. } => delete
+        _ => false
+    }
+    let create = (change.flags & FLG_ADDREG_OVERWRITEONLY) == 0u32 && !is_del_val && !is_del_multi
+    let hkey = if create {
+        match (try SetupApiCoreHost.reg_create_key(change.root, change.path, 3u32)) {
+            .Ok(k) => k
+            .Err(e) => return e.code
+        }
+    } else {
+        match (try SetupApiCoreHost.reg_open_key(change.root, change.path, 3u32)) {
+            .Ok(k) => k
+            .Err(e) => return if e.code == ERROR_FILE_NOT_FOUND { ERROR_SUCCESS } else { e.code }
+        }
+    }
+    let vname: Option<str> = .Some(change.value.clone())
+    if change.action is .Create {
+        let _ = SetupApiCoreHost.reg_close_key(hkey)
+        return ERROR_SUCCESS
+    }
+    if is_del_val {
+        let rc = SetupApiCoreHost.reg_delete_value(hkey, vname)
+        let _ = SetupApiCoreHost.reg_close_key(hkey)
+        return if rc == ERROR_FILE_NOT_FOUND { ERROR_SUCCESS } else { rc }
+    }
+    let prev: Option<HostRegValue> = match (try SetupApiCoreHost.reg_query_value(hkey, vname)) {
+        .Ok(v) => .Some(v)
+        .Err(e) => {
+            if e.code == ERROR_FILE_NOT_FOUND {
+                .None
+            } else {
+                let _ = SetupApiCoreHost.reg_close_key(hkey)
+                return e.code
+            }
+        }
+    }
+    if prev is .Some(pv) && pv.data.len() > MAX_INF_BYTES {
+        let _ = SetupApiCoreHost.reg_close_key(hkey)
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    if ((change.flags & FLG_ADDREG_NOCLOBBER) != 0u32 && prev.is_some() && change.flags != FLG_DELREG_MULTI_SZ_DELSTRING)
+        || ((change.flags & FLG_ADDREG_OVERWRITEONLY) != 0u32 && prev.is_none())
+    {
+        let _ = SetupApiCoreHost.reg_close_key(hkey)
+        return ERROR_SUCCESS
+    }
+    let status: u32 = match change.action {
+        .Write { reg_type, data } => SetupApiCoreHost.reg_set_value(hkey, vname, reg_type, data)
+        .ModifyMulti { delete, strings } => {
+            let items: Vec<str> = match prev {
+                .Some(pv) => {
+                    if pv.reg_type != REG_MULTI_SZ {
+                        let _ = SetupApiCoreHost.reg_close_key(hkey)
+                        return ERROR_INVALID_DATA
+                    }
+                    match decode_multisz_wide_bytes(pv.data.view_of()) {
+                        .Ok(it) => it
+                        .Err(e) => {
+                            let _ = SetupApiCoreHost.reg_close_key(hkey)
+                            return e
+                        }
+                    }
+                }
+                .None => {
+                    if delete {
+                        let _ = SetupApiCoreHost.reg_close_key(hkey)
+                        return ERROR_SUCCESS
+                    }
+                    Vec.new()
+                }
+            }
+            for ci in 0u64..strings.len() {
+                let entry = strings[ci]
+                if delete {
+                    let kept: Vec<str> = Vec.new()
+                    for ii in 0u64..items.len() {
+                        if !eq_ci(items[ii], entry) { kept.push(items[ii].clone()) }
+                    }
+                    items = kept
+                } else {
+                    let exists = for ii in 0u64..items.len() {
+                        if eq_ci(items[ii], entry) { break true }
+                    } else { false }
+                    if !exists { items.push(entry.clone()) }
+                }
+            }
+            SetupApiCoreHost.reg_set_value(hkey, vname, REG_MULTI_SZ, encode_multisz_wide_bytes(items.view_of()))
+        }
+        _ => ERROR_INVALID_DATA
+    }
+    let _ = SetupApiCoreHost.reg_close_key(hkey)
+    status
+}
+
+// ---------------------------------------------------------------------------
+// Section install planning (`SetupInstallFromInfSection` / `InstallHinfSection`)
+// ---------------------------------------------------------------------------
+
+priv struct SectionPlan {
+    queue: u64
+    registry: Vec<RegChange>
+}
+
+priv fn unsupported_directive_bit(key_lower: str) -> u32 {
+    if key_lower == "logconf" { return 1u32 }
+    if key_lower == "updateinis" || key_lower == "updateinifields" { return 2u32 }
+    if key_lower == "ini2reg" { return 8u32 }
+    if key_lower == "bitreg" { return 0x20u32 }
+    if key_lower == "registerdlls" || key_lower == "winefakedlls" { return 0x40u32 }
+    if key_lower == "unregisterdlls" { return 0x80u32 }
+    if key_lower == "profileitems" { return 0x100u32 }
+    if key_lower == "copyinf" { return 0x200u32 }
+    0u32
+}
+
+priv fn parse_section_plan(
+    mut state: SetupApiCoreState,
+    hinf: u64,
+    start_section: str,
+    flags: u32,
+    relative: u64,
+    source_opt: Option<str>,
+    style: u32,
+) -> Result<SectionPlan, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if (flags & ~(SPINST_ALL | 0xF0000u32)) != 0u32 { return .Err(ERROR_INVALID_FLAGS) }
+    let plan = SectionPlan { queue: 0u64, registry: Vec.new() }
+    let pending: Vec<str> = Vec.new()
+    pending.push(start_section.clone())
+    let seen: Set<str> = Set.new()
+    let bytes: u64 = 0u64
+    while pending.len() > 0u64 {
+        let .Ok(sec) = (try pending.pop()) else { break }
+        let lsec = ascii_lower(sec)
+        if !seen.insert(lsec) { continue }
+        if seen.len() > 256u64 {
+            if plan.queue != 0u64 { let _ = queue_close_internal(mut state, plan.queue) }
+            return .Err(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        let srows = match inf_collect_rows(mut state, hinf, sec) {
+            .Ok(r) => r
+            .Err(e) => {
+                if plan.queue != 0u64 { let _ = queue_close_internal(mut state, plan.queue) }
+                return .Err(e)
+            }
+        }
+        for ri in 0u64..srows.len() {
+            let row = srows[ri]
+            let lk = ascii_lower(row.key)
+            if lk == "needs" && (flags & SPINST_SINGLESECTION) == 0u32 {
+                let fi = row.fields.len()
+                while fi > 0u64 {
+                    fi -= 1u64
+                    let nm = row.fields[fi]
+                    let rc = account_plan_bytes(mut bytes, nm.len() + 32u64)
+                    if rc != 0u32 {
+                        if plan.queue != 0u64 { let _ = queue_close_internal(mut state, plan.queue) }
+                        return .Err(rc)
+                    }
+                    pending.push(nm.clone())
+                }
+            } else if lk == "include" && (flags & SPINST_SINGLESECTION) == 0u32 {
+                let slot = match ensure_inf_slot(mut state, hinf) {
+                    .Ok(s) => s
+                    .Err(e) => {
+                        if plan.queue != 0u64 { let _ = queue_close_internal(mut state, plan.queue) }
+                        return .Err(e)
+                    }
+                }
+                let files = state.inf_handles[slot].files
+                for fi in 0u64..row.fields.len() {
+                    let inc = row.fields[fi]
+                    let present = for k in 0u64..files.len() {
+                        if eq_ci(path_basename(files[k].filename), inc) { break true }
+                    } else { false }
+                    if !present {
+                        if plan.queue != 0u64 { let _ = queue_close_internal(mut state, plan.queue) }
+                        return .Err(ERROR_NOT_SUPPORTED)
+                    }
+                }
+            } else {
+                let bit = unsupported_directive_bit(lk)
+                if (flags & bit) != 0u32 {
+                    if plan.queue != 0u64 { let _ = queue_close_internal(mut state, plan.queue) }
+                    return .Err(ERROR_NOT_SUPPORTED)
+                }
+            }
+        }
+        if (flags & SPINST_REGISTRY) != 0u32 {
+            match collect_reg_changes(mut state, hinf, srows.view_of(), relative) {
+                .Ok(changes) => {
+                    for ci in 0u64..changes.len() { plan.registry.push(changes[ci].clone()) }
+                }
+                .Err(e) => {
+                    if plan.queue != 0u64 { let _ = queue_close_internal(mut state, plan.queue) }
+                    return .Err(e)
+                }
+            }
+        }
+        if (flags & SPINST_FILES) != 0u32 {
+            if plan.queue == 0u64 {
+                plan.queue = queue_open_internal(mut state)
+                if plan.queue == INVALID_HANDLE_VALUE {
+                    return .Err(ERROR_NOT_ENOUGH_MEMORY)
+                }
+            }
+            let rc = queue_install_files_from_section_str(mut state, hinf, 0u64, plan.queue, sec, source_opt, style)
+            if rc != 0u32 {
+                let _ = queue_close_internal(mut state, plan.queue)
+                plan.queue = 0u64
+                return .Err(rc)
+            }
+        }
+    }
+    .Ok(plan)
+}
+
+priv fn apply_section_plan(
+    mut state: SetupApiCoreState,
+    move plan: SectionPlan,
+    owner: u64,
+    wide: bool,
+    callback: u64,
+    context: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if plan.queue != 0u64 {
+        let rc = queue_commit_internal(mut state, owner, plan.queue, callback, context, wide)
+        let _ = queue_close_internal(mut state, plan.queue)
+        if rc != 0u32 { return rc }
+    }
+    for i in 0u64..plan.registry.len() {
+        let rc = apply_reg_change(plan.registry[i])
+        if rc != 0u32 { return rc }
+    }
+    ERROR_SUCCESS
+}
+
+/// `SetupInstallFromInfSectionA/W`.
+pub fn api_setup_install_from_inf_section(
+    mut state: SetupApiCoreState,
+    owner: u64,
+    hinf: u64,
+    section_va: u64,
+    flags: u32,
+    root: u64,
+    source_va: u64,
+    style: u32,
+    callback: u64,
+    context: u64,
+    dev_set: u64,
+    dev_data: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let .Some(section) = guest_read_str_nonempty(section_va, wide) else {
+        return finish_bool(ERROR_INVALID_PARAMETER)
+    }
+    if ((flags & SPINST_REGISTERCALLBACKAWARE) != 0u32 && callback == 0u64)
+        || ((dev_set == 0u64) != (dev_data == 0u64))
+    {
+        return finish_bool(ERROR_INVALID_PARAMETER)
+    }
+    if callback != 0u64 && !SetupApiCoreHost.is_valid_callback(callback) {
+        return finish_bool(ERROR_INVALID_PARAMETER)
+    }
+    let source_opt: Option<str> = if source_va == 0u64 || (flags & SPINST_FILES) == 0u32 {
+        .None
+    } else {
+        let .Some(s) = guest_read_str(source_va, wide) else {
+            return finish_bool(ERROR_INVALID_PARAMETER)
+        }
+        .Some(s)
+    }
+    let opened_key: u64 = 0u64
+    let relative = root
+    if dev_set != 0u64 {
+        let dbytes: [u8; 32] = [0u8; 32]
+        if !mem_accessible(dev_data, 32u64, false) || !guest_read_exact(dev_data, mut dbytes) {
+            return finish_bool(ERROR_INVALID_PARAMETER)
+        }
+        let scope = match (try SetupApiCoreHost.query_driver_scope(dev_set, true, dbytes)) {
+            .Ok(sc) => sc
+            .Err(e) => return finish_bool(e.code)
+        }
+        if !scope.is_guest_device || !scope.present {
+            return finish_bool(ERROR_ACCESS_DENIED)
+        }
+        if (flags & SPINST_REGISTRY) != 0u32 {
+            match (try SetupApiCoreHost.open_dev_reg_key(dev_set, dbytes, 1u32, 0u32, 1u32, 0x2001Fu32)) {
+                .Ok(k) => {
+                    opened_key = k
+                    relative = k
+                }
+                .Err(e) => return finish_bool(e.code)
+            }
+        }
+    }
+    let plan = match parse_section_plan(mut state, hinf, section, flags, relative, source_opt, style) {
+        .Ok(p) => p
+        .Err(e) => {
+            if opened_key != 0u64 { let _ = SetupApiCoreHost.reg_close_key(opened_key) }
+            return finish_bool(e)
+        }
+    }
+    let rc = apply_section_plan(mut state, move plan, owner, wide, callback, context)
+    if opened_key != 0u64 { let _ = SetupApiCoreHost.reg_close_key(opened_key) }
+    finish_bool(rc)
+}
+
+/// `InstallHinfSection` / `InstallHinfSectionA` / `InstallHinfSectionW`.
+pub fn api_install_hinf_section(
+    mut state: SetupApiCoreState,
+    owner: u64,
+    line_va: u64,
+    wide: bool,
+) needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let .Some(cmd) = guest_read_str_nonempty(line_va, wide) else {
+        set_err(ERROR_INVALID_PARAMETER)
+        return
+    }
+    let .Some(sp1) = find_byte(cmd, ' ') else {
+        set_err(ERROR_INVALID_PARAMETER)
+        return
+    }
+    let base = str_slice_bytes(cmd, 0u64, sp1)
+    let rest = trim_ascii_start(str_slice_bytes(cmd, sp1 + 1u64, cmd.len()))
+    let .Some(sp2) = find_byte(rest, ' ') else {
+        set_err(ERROR_INVALID_PARAMETER)
+        return
+    }
+    let mode_str = str_slice_bytes(rest, 0u64, sp2)
+    let path = trim_ascii_start(str_slice_bytes(rest, sp2 + 1u64, rest.len()))
+    if base.is_empty() || path.is_empty() || str_contains_byte(path, '"') {
+        set_err(ERROR_INVALID_PARAMETER)
+        return
+    }
+    let .Some(mode) = parse_u32_radix(mode_str, 10u32) else {
+        set_err(ERROR_INVALID_PARAMETER)
+        return
+    }
+    if (mode >= 1u32 && mode <= 4u32) || (mode >= 129u32 && mode <= 132u32) {
+        set_err(ERROR_NOT_SUPPORTED)
+        return
+    }
+    if mode != 0u32 && mode != 128u32 {
+        set_err(ERROR_INVALID_PARAMETER)
+        return
+    }
+    let doc = match read_inf_from_host(mut state, path, .None, 2u32, false) {
+        .Ok(d) => d
+        .Err(pair) => {
+            set_err(pair.0)
+            return
+        }
+    }
+    let hinf = insert_inf_doc(mut state, move doc)
+    let sec = match inf_actual_section_str(mut state, hinf, base, ".NTamd64") {
+        .Ok(s) => s
+        .Err(e) => {
+            state.close_inf_handle(hinf)
+            set_err(e)
+            return
+        }
+    }
+    let srows = match inf_collect_rows(mut state, hinf, sec) {
+        .Ok(r) => r
+        .Err(e) => {
+            state.close_inf_handle(hinf)
+            set_err(e)
+            return
+        }
+    }
+    for ri in 0u64..srows.len() {
+        let row = srows[ri]
+        if !eq_ci(row.key, "Include") { continue }
+        for fi in 0u64..row.fields.len() {
+            let inc = row.fields[fi]
+            if !valid_component(inc) || !ends_with_ci(inc, ".inf") {
+                state.close_inf_handle(hinf)
+                set_err(ERROR_INVALID_DATA)
+                return
+            }
+            if append_inf_file(mut state, hinf, inc) is .Err(e) {
+                state.close_inf_handle(hinf)
+                set_err(e)
+                return
+            }
+        }
+    }
+    let actions = match parse_section_plan(mut state, hinf, sec, SPINST_ALL, 0u64, .None, 4u32) {
+        .Ok(p) => p
+        .Err(e) => {
+            state.close_inf_handle(hinf)
+            set_err(e)
+            return
+        }
+    }
+    let svc_sec = "${sec}.Services"
+    let svc_plan: Option<ServicePlan> = match parse_service_plan(mut state, hinf, svc_sec, 0u32, false) {
+        .Ok(sp) => .Some(sp.clone())
+        .Err(ERROR_SECTION_NOT_FOUND) => .None
+        .Err(e) => {
+            if actions.queue != 0u64 { let _ = queue_close_internal(mut state, actions.queue) }
+            state.close_inf_handle(hinf)
+            set_err(e)
+            return
+        }
+    }
+    let rc = apply_section_plan(mut state, move actions, owner, true, 0u64, 0u64)
+    if rc == 0u32 && svc_plan is .Some(sp) {
+        rc = apply_service_plan(sp)
+    }
+    state.close_inf_handle(hinf)
+    set_err(rc)
+}
+
+// ---------------------------------------------------------------------------
+// Services section install (`SetupInstallServicesFromInfSection{A,W,ExA,ExW}`)
+// ---------------------------------------------------------------------------
+
+priv struct ServicePlan {
+    adds: Vec<HostServiceSpec>
+    deletes: Vec<str>
+}
+
+priv fn is_valid_service_type(kind: u32) -> bool {
+    kind == 1u32 || kind == 2u32 || kind == 8u32 || kind == 16u32
+        || kind == 32u32 || kind == 0x110u32 || kind == 0x120u32
+}
+
+priv fn is_known_service_key(lk: str) -> bool {
+    lk == "servicebinary" || lk == "servicetype" || lk == "starttype"
+        || lk == "errorcontrol" || lk == "dependencies" || lk == "displayname"
+        || lk == "description" || lk == "loadordergroup"
+}
+
+priv fn parse_service_spec(
+    mut state: SetupApiCoreState,
+    hinf: u64,
+    name: str,
+    section: str,
+) -> Result<HostServiceSpec, u32> needs { SetupApiCoreHost } {
+    let config = match inf_collect_rows(mut state, hinf, section) {
+        .Ok(r) => r
+        .Err(_) => return .Err(ERROR_BAD_SERVICE_INSTALLSECT)
+    }
+    let binary = ""
+    let has_bin = false
+    let kind_str = ""
+    let has_kind = false
+    let start_str = ""
+    let has_start = false
+    let err_str = ""
+    let has_err = false
+    let display: Option<str> = .None
+    let description: Option<str> = .None
+    let group: Option<str> = .None
+    let deps: Vec<str> = Vec.new()
+    for i in 0u64..config.len() {
+        let r = config[i]
+        let lk = ascii_lower(r.key)
+        if lk == "servicebinary" && !has_bin {
+            let v = r.get_field(0u64)
+            if !v.is_empty() { binary = v
+                has_bin = true }
+        } else if lk == "servicetype" && !has_kind {
+            let v = r.get_field(0u64)
+            if !v.is_empty() { kind_str = v
+                has_kind = true }
+        } else if lk == "starttype" && !has_start {
+            let v = r.get_field(0u64)
+            if !v.is_empty() { start_str = v
+                has_start = true }
+        } else if lk == "errorcontrol" && !has_err {
+            let v = r.get_field(0u64)
+            if !v.is_empty() { err_str = v
+                has_err = true }
+        } else if lk == "displayname" && display.is_none() {
+            let v = r.get_field(0u64)
+            if !v.is_empty() { display = .Some(v) }
+        } else if lk == "description" && description.is_none() {
+            let v = r.get_field(0u64)
+            if !v.is_empty() { description = .Some(v) }
+        } else if lk == "loadordergroup" && group.is_none() {
+            let v = r.get_field(0u64)
+            if !v.is_empty() { group = .Some(v) }
+        } else if lk == "dependencies" && deps.len() == 0u64 {
+            for fi in 0u64..r.fields.len() {
+                if !r.fields[fi].is_empty() { deps.push(r.fields[fi].clone()) }
+            }
+        }
+    }
+    if !has_bin || !has_kind || !has_start || !has_err {
+        return .Err(ERROR_BAD_SERVICE_INSTALLSECT)
+    }
+    let .Some(kind) = parse_inf_u32(kind_str) else { return .Err(ERROR_BAD_SERVICE_INSTALLSECT) }
+    let .Some(start) = parse_inf_u32(start_str) else { return .Err(ERROR_BAD_SERVICE_INSTALLSECT) }
+    let .Some(error_ctrl) = parse_inf_u32(err_str) else { return .Err(ERROR_BAD_SERVICE_INSTALLSECT) }
+    if !is_valid_service_type(kind) || start > 4u32 || error_ctrl > 3u32
+        || (start < 2u32 && kind > 2u32)
+        || str_contains_byte(binary, '\n') || str_contains_byte(binary, '\r')
+    {
+        return .Err(ERROR_BAD_SERVICE_INSTALLSECT)
+    }
+    for i in 0u64..config.len() {
+        if !is_known_service_key(ascii_lower(config[i].key)) {
+            return .Err(ERROR_NOT_SUPPORTED)
+        }
+    }
+    .Ok(HostServiceSpec {
+        name: name.clone()
+        display
+        description
+        group
+        binary
+        service_type: kind
+        start_type: start
+        error_control: error_ctrl
+        dependencies: deps
+    })
+}
+
+priv fn parse_service_plan(
+    mut state: SetupApiCoreState,
+    hinf: u64,
+    section: str,
+    flags: u32,
+    device: bool,
+) -> Result<ServicePlan, u32> needs { SetupApiCoreHost } {
+    if (flags & ~0x7FFFu32) != 0u32 { return .Err(ERROR_INVALID_FLAGS) }
+    if (flags & ~SPSVCINST_SUPPORTED) != 0u32 { return .Err(ERROR_NOT_SUPPORTED) }
+    let records = match inf_collect_rows(mut state, hinf, section) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    if records.len() == 0u64 { return .Err(ERROR_SECTION_NOT_FOUND) }
+    let plan = ServicePlan { adds: Vec.new(), deletes: Vec.new() }
+    let seen: Set<str> = Set.new()
+    for i in 0u64..records.len() {
+        let line = records[i]
+        let is_add = eq_ci(line.key, "AddService")
+        if !is_add && !eq_ci(line.key, "DelService") {
+            let lk = ascii_lower(line.key)
+            if lk == "include" || lk == "needs" { return .Err(ERROR_NOT_SUPPORTED) }
+            continue
+        }
+        let line_opts = match line.get_number(1u64) {
+            .Ok(v) => v
+            .Err(_) => return .Err(ERROR_BAD_SERVICE_INSTALLSECT)
+        }
+        let options = flags | line_opts
+        let max_fields: u64 = if is_add { 3u64 } else { 2u64 }
+        if (options & ~SPSVCINST_SUPPORTED) != 0u32 || line.fields.len() > max_fields {
+            return .Err(ERROR_NOT_SUPPORTED)
+        }
+        let name = line.get_field(0u64)
+        if (options & SPSVCINST_ASSOCSERVICE) != 0u32 {
+            if device { return .Err(ERROR_NOT_SUPPORTED) }
+            if is_add && name.is_empty() && line.get_field(2u64).is_empty() { continue }
+        }
+        if name.is_empty() || str_contains_byte(name, '\\') || str_contains_byte(name, '/')
+            || win32_rt_base.utf16_code_unit_len(name) > 256u64
+            || !seen.insert(ascii_lower(name))
+        {
+            return .Err(ERROR_BAD_SERVICE_INSTALLSECT)
+        }
+        if is_add {
+            match parse_service_spec(mut state, hinf, name, line.get_field(2u64)) {
+                .Ok(spec) => plan.adds.push(spec)
+                .Err(e) => return .Err(e)
+            }
+        } else {
+            plan.deletes.push(name)
+        }
+    }
+    .Ok(plan)
+}
+
+priv fn apply_service_plan(plan: ServicePlan) -> u32 needs { SetupApiCoreHost } {
+    if plan.adds.len() == 0u64 && plan.deletes.len() == 0u64 { return ERROR_SUCCESS }
+    match (try SetupApiCoreHost.scm_apply_services(plan.adds, plan.deletes)) {
+        .Ok(()) => ERROR_SUCCESS
+        .Err(e) => e.code
+    }
+}
+
+/// `SetupInstallServicesFromInfSection{A,W,ExA,ExW}`.
+pub fn api_setup_install_services_from_inf_section(
+    mut state: SetupApiCoreState,
+    hinf: u64,
+    section_va: u64,
+    flags: u32,
+    dev_set: u64,
+    dev_data: u64,
+    reserved1: u64,
+    reserved2: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if reserved1 != 0u64 || reserved2 != 0u64 || ((dev_set == 0u64) != (dev_data == 0u64)) {
+        return finish_bool(ERROR_INVALID_PARAMETER)
+    }
+    if dev_data != 0u64 {
+        let dbytes: [u8; 32] = [0u8; 32]
+        if !mem_accessible(dev_data, 32u64, false) || !guest_read_exact(dev_data, mut dbytes) {
+            return finish_bool(ERROR_INVALID_PARAMETER)
+        }
+        let scope = match (try SetupApiCoreHost.query_driver_scope(dev_set, true, dbytes)) {
+            .Ok(sc) => sc
+            .Err(e) => return finish_bool(e.code)
+        }
+        if !scope.is_guest_device || !scope.present {
+            return finish_bool(ERROR_ACCESS_DENIED)
+        }
+    }
+    let .Some(sec) = guest_read_str_nonempty(section_va, wide) else {
+        return finish_bool(ERROR_INVALID_PARAMETER)
+    }
+    let plan = match parse_service_plan(mut state, hinf, sec, flags, dev_data != 0u64) {
+        .Ok(p) => p
+        .Err(e) => return finish_bool(e)
+    }
+    finish_bool(apply_service_plan(plan))
+}

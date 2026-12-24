@@ -1,0 +1,1223 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/setupapi/inf/{mod,parse,media}.rs and
+// crates/win32-rt/src/misc/setupapi/file_sections.rs.
+// Adapted from Wine 12.0-rc2 dlls/setupapi/{parser,install,queue}.c,
+// tests/parser.c, and include/setupapi.h.
+// Copyright (C) 2002, 2005 Alexandre Julliard for CodeWeavers.
+// Header copyright 2000 James Hatheway and 2007 Juan Lang.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Read-only INF parser, `%String%` / `%DIRID%` expansion, `HINF` graph cache,
+/// `INFCONTEXT` resolution, `SourceDisksFiles`/`SourceDisksNames` media lookup,
+/// and `CopyFiles`/`DelFiles`/`RenFiles` section expansion.
+namespace win32_setupapi_core
+
+pub const MAX_INF_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+pub const MAX_INF_ENTRIES: u64 = 1u64 << 19u64
+pub const INFCONTEXT_BYTES: u64 = 24u64
+
+/// Single parsed INF field (raw unexpanded text truncated to 511 UTF-16 units).
+pub struct InfField {
+    pub text: str
+    /// Cached NUL-terminated UTF-16LE guest pointer (in `state.arena`), or `0`.
+    pub wide_va: u64
+}
+
+/// One parsed INF logical line (`key = v1, v2, ...` or keyless `v1, v2, ...`).
+pub struct InfLine {
+    pub key: Option<InfField>
+    pub values: Vec<InfField>
+}
+
+/// One merged INF section preserving original casing and line order.
+pub struct InfSection {
+    pub name: str
+    pub lines: Vec<InfLine>
+}
+
+/// One parsed INF file participating in an open `HINF` graph.
+pub struct InfDoc {
+    pub id: u64
+    pub input_bytes: u64
+    pub entry_count: u64
+    pub filename: str
+    pub style: u32
+    pub sections: Vec<InfSection>
+    pub section_map: Map<str, u64>
+    pub strings: Map<str, str>
+}
+
+/// One open `HINF` handle stored inside `SetupApiCoreState`.
+pub struct InfHandleEntry {
+    pub alive: bool
+    pub handle: u64
+    pub files: Vec<InfDoc>
+}
+
+/// Decoded 24-byte Win64 `INFCONTEXT`.
+@derive(Copy, Default, Eq, Show)
+pub struct InfCtx {
+    pub root: u64 = 0u64
+    pub current: u64 = 0u64
+    pub section: u32 = 0u32
+    pub line: u32 = 0u32
+}
+
+/// Resolved media descriptor for one `SourceDisksFiles` entry.
+@derive(Default, Eq, Show)
+pub struct InfMedia {
+    pub description: Option<str> = .None
+    pub tag: Option<str> = .None
+    pub path: Option<str> = .None
+    pub directory: str = ""
+}
+
+/// One expanded row for `inf_actions` / `drivers_apply`.
+@derive(Default)
+pub struct InfRow {
+    pub key: str = ""
+    pub fields: Vec<str> = Vec.new()
+}
+
+pub fn InfRow.get_field(row: InfRow, index: u64) -> str {
+    if index < row.fields.len() { row.fields[index].clone() } else { "" }
+}
+
+pub fn InfRow.get_number(row: InfRow, index: u64) -> Result<u32, u32> {
+    let s = row.get_field(index)
+    if s.is_empty() { return .Ok(0u32) }
+    match parse_inf_u32(s) {
+        .Some(v) => .Ok(v)
+        .None => .Err(ERROR_INVALID_DATA)
+    }
+}
+
+/// Kind of INF file-list section (`CopyFiles`, `DelFiles`, `RenFiles`).
+@derive(Copy, Eq, Show)
+pub enum FileSecKind {
+    Copy
+    Delete
+    Rename
+}
+
+/// One expanded file operation from an INF file-list or install section.
+pub enum FileSecAction {
+    Copy { pub source: str, pub flags: u32 }
+    Delete
+    Rename { pub source: str }
+}
+
+pub struct FileSecEntry {
+    pub directory: str
+    pub target: str
+    pub action: FileSecAction
+}
+
+/// Truncate `text` to at most `max_units` UTF-16 code units on a scalar boundary.
+pub fn truncate_utf16_units(text: str, max_units: u64) -> str {
+    if text.len() <= max_units { return text.clone() }
+    let left = max_units
+    let pos: u64 = 0u64
+    let n = text.len()
+    while pos < n {
+        let dec = std.text.decode_char(text, pos)
+        let ulen: u64 = if dec.c > 0xFFFFu32 { 2u64 } else { 1u64 }
+        if ulen > left {
+            return str_slice_bytes(text, 0u64, pos)
+        }
+        left -= ulen
+        pos += dec.len
+    }
+    text.clone()
+}
+
+/// Return field `index` (`0` = key, or sole keyless value; `1+` = `values[index - 1]`).
+pub fn inf_line_field_text(line: InfLine, index: u32) -> Option<str> {
+    if index == 0u32 {
+        if line.key is .Some(k) { return .Some(k.text.clone()) }
+        if line.values.len() == 1u64 { return .Some(line.values[0u64].text.clone()) }
+        return .None
+    }
+    let idx = (index - 1u32).to_u64()
+    if idx < line.values.len() { .Some(line.values[idx].text.clone()) } else { .None }
+}
+
+/// Return `true` iff `line` has an explicit `key = ...` left-hand side.
+pub fn inf_line_explicit_key(line: InfLine) -> Option<str> {
+    if line.key is .Some(k) { .Some(k.text.clone()) } else { .None }
+}
+
+priv fn decode_inf_raw(bytes: [u8]) -> str {
+    let n = bytes.len()
+    let wide = n >= 2u64 && bytes[0u64] == 0xFFu8 && bytes[1u64] == 0xFEu8
+    if !wide && n >= 4u64 && (n % 2u64) == 0u64 {
+        let sample = if n < 128u64 { n } else { 128u64 }
+        let nulls: u64 = 0u64
+        let i: u64 = 1u64
+        while i < sample {
+            if bytes[i] == 0u8 { nulls += 1u64 }
+            i += 2u64
+        }
+        if nulls > sample / 4u64 { wide = true }
+    }
+    let decoded = if wide {
+        let start = if n >= 2u64 && bytes[0u64] == 0xFFu8 && bytes[1u64] == 0xFEu8 { 2u64 } else { 0u64 }
+        let wlen = (n - start) & ~1u64
+        (try port_bytes.decode_utf16_le_lossy(bytes[start..(start + wlen)])).ok() ?? ""
+    } else {
+        let start = if n >= 3u64 && bytes[0u64] == 0xEFu8 && bytes[1u64] == 0xBBu8 && bytes[2u64] == 0xBFu8 { 3u64 } else { 0u64 }
+        bytes_to_str_lossy_or_clone(bytes[start..n])
+    }
+    // Truncate at ASCII SUB (0x1A) and replace NUL with space.
+    let out = std.bytes.Bytes.with_capacity(decoded.len())
+    for i in 0u64..decoded.len() {
+        let b = decoded.byte(i)
+        if b == 0x1Au8 { break }
+        out.push_byte(if b == 0u8 { ' ' } else { b })
+    }
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? ""
+}
+
+priv fn physical_inf_line(raw: str) -> (str, bool) {
+    let part = trim_ascii_start(raw)
+    let quoted = false
+    let cut = part.len()
+    for i in 0u64..part.len() {
+        let b = part.byte(i)
+        if b == '"' {
+            quoted = !quoted
+        } else if b == ';' && !quoted {
+            cut = i
+            break
+        }
+    }
+    part = str_slice_bytes(part, 0u64, cut)
+    if quoted {
+        let end = part.len()
+        while end > 0u64 && part.byte(end - 1u64) == '\r' { end -= 1u64 }
+        return (str_slice_bytes(part, 0u64, end), false)
+    }
+    part = trim_ascii_end(part)
+    if !part.is_empty() && part.byte(part.len() - 1u64) == '\\' {
+        let end = part.len()
+        while end > 0u64 && (is_ascii_ws(part.byte(end - 1u64)) || part.byte(end - 1u64) == '\\') {
+            end -= 1u64
+        }
+        (str_slice_bytes(part, 0u64, end), true)
+    } else {
+        (part, false)
+    }
+}
+
+priv fn parse_inf_line(text: str, mut budget: u64) -> Result<(InfLine, u64), u32> {
+    let key: Option<InfField> = .None
+    let values: Vec<InfField> = Vec.new()
+    let field = std.bytes.Bytes.new()
+    let end: u64 = 0u64
+    let quoted = false
+    let pos: u64 = 0u64
+    let n = text.len()
+    while pos < n {
+        let b = text.byte(pos)
+        if b == '"' && quoted && pos + 1u64 < n && text.byte(pos + 1u64) == '"' {
+            pos += 2u64
+            field.push_byte('"')
+            end = field.len()
+            continue
+        }
+        if b == '"' {
+            quoted = !quoted
+            end = field.len()
+            pos += 1u64
+            continue
+        }
+        if !quoted && (b == ',' || (b == '=' && key.is_none() && values.len() == 0u64)) {
+            if budget == 0u64 { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+            budget -= 1u64
+            let fstr = bytes_to_str_lossy_or_clone(field.view_of()[0u64..end])
+            let f = InfField { text: truncate_utf16_units(fstr, 511u64), wide_va: 0u64 }
+            if b == '=' { key = .Some(f) } else { values.push(f) }
+            field.clear()
+            end = 0u64
+            pos += 1u64
+            continue
+        }
+        if !quoted && is_ascii_ws(b) {
+            if !field.is_empty() { field.push_byte(b) }
+            pos += 1u64
+            continue
+        }
+        let dec = std.text.decode_char(text, pos)
+        for k in 0u64..dec.len { field.push_byte(text.byte(pos + k)) }
+        end = field.len()
+        pos += dec.len
+    }
+    if budget == 0u64 { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    budget -= 1u64
+    let fstr = bytes_to_str_lossy_or_clone(field.view_of()[0u64..end])
+    values.push(InfField { text: truncate_utf16_units(fstr, 511u64), wide_va: 0u64 })
+    .Ok((InfLine { key, values }, budget))
+}
+
+/// Parse an INF file buffer into an `InfDoc`. Returns `.Err((win32_err, line_no))`.
+pub fn parse_inf_doc(
+    id: u64,
+    filename: str,
+    data: [u8],
+    class_opt: Option<str>,
+    style: u32,
+) -> Result<InfDoc, (u32, u32)> {
+    let sections: Vec<InfSection> = Vec.new()
+    let section_map: Map<str, u64> = Map.new()
+    let strings: Map<str, str> = Map.new()
+    let text = decode_inf_raw(data)
+    let raw_lines = text.split("\n")
+    let cur_section: Option<u64> = .None
+    let first_stray: Option<u32> = .None
+    let budget = MAX_INF_ENTRIES
+    let i: u64 = 0u64
+    let total_lines = raw_lines.len()
+    while i < total_lines {
+        let line_no = low_u32(i + 1u64)
+        let raw = raw_lines[i]
+        i += 1u64
+        let trimmed = trim_ascii_start(raw)
+        if !trimmed.is_empty() && trimmed.byte(0u64) == '[' {
+            let rest = str_slice_bytes(trimmed, 1u64, trimmed.len())
+            let .Some(close) = find_byte(rest, ']') else {
+                return .Err((ERROR_BAD_SECTION_NAME_LINE, line_no))
+            }
+            let name = str_slice_bytes(rest, 0u64, close)
+            if win32_rt_base.utf16_code_unit_len(name) > 255u64 {
+                return .Err((ERROR_SECTION_NAME_TOO_LONG, line_no))
+            }
+            let lname = ascii_lower(name)
+            let sidx = match section_map.lookup(lname) {
+                .Some(existing) => existing
+                .None => {
+                    let ni = sections.len()
+                    sections.push(InfSection { name: name.clone(), lines: Vec.new() })
+                    section_map.insert(lname, ni)
+                    ni
+                }
+            }
+            if budget == 0u64 { return .Err((ERROR_NOT_ENOUGH_MEMORY, line_no)) }
+            budget -= 1u64
+            cur_section = .Some(sidx)
+            continue
+        }
+        let phys = physical_inf_line(raw)
+        let first = phys.0
+        let more = phys.1
+        if first.is_empty() && !more { continue }
+        let acc = std.bytes.Bytes.new()
+        acc.push_str(first)
+        while more && i < total_lines {
+            let nxt = physical_inf_line(raw_lines[i])
+            i += 1u64
+            acc.push_str(nxt.0)
+            more = nxt.1
+        }
+        let joined = (try std.bytes.Bytes.into_str(move acc)).ok() ?? ""
+        if joined.is_empty() { continue }
+        let .Some(sidx) = cur_section else {
+            if first_stray.is_none() { first_stray = .Some(line_no) }
+            continue
+        }
+        match parse_inf_line(joined, mut budget) {
+            .Ok(pair) => {
+                budget = pair.1
+                sections[sidx].lines.push(pair.0)
+            }
+            .Err(e) => return .Err((e, line_no))
+        }
+    }
+    if section_map.lookup("strings") is .Some(sidx) {
+        let slines = sections[sidx].lines
+        for k in 0u64..slines.len() {
+            if inf_line_field_text(slines[k], 0u32) is .Some(kf) {
+                if inf_line_field_text(slines[k], 1u32) is .Some(vf) {
+                    let lk = ascii_lower(kf)
+                    if !strings.contains(lk) { strings.insert(lk, vf) }
+                }
+            }
+        }
+    } else if first_stray is .Some(line_no) {
+        return .Err((ERROR_EXPECTED_SECTION_NAME, line_no))
+    }
+    let doc = InfDoc {
+        id
+        input_bytes: data.len()
+        entry_count: MAX_INF_ENTRIES - budget
+        filename: filename.clone()
+        style: 1u32
+        sections
+        section_map
+        strings
+    }
+    let sig = inf_doc_value_raw(doc, "version", "signature") ?? ""
+    if eq_ci(sig, "$$Chicago$$") || eq_ci(sig, "$$Windows NT$$") || eq_ci(sig, "$$Windows 95$$") {
+        doc.style = 2u32
+    } else if (style & 2u32) != 0u32 {
+        return .Err((ERROR_WRONG_INF_STYLE, 0u32))
+    }
+    if class_opt is .Some(expected) {
+        let got = inf_doc_value_raw(doc, "version", "class")
+        if got is .Some(gn) {
+            if !eq_ci(gn, expected) { return .Err((ERROR_CLASS_MISMATCH, 0u32)) }
+        } else {
+            return .Err((ERROR_CLASS_MISMATCH, 0u32))
+        }
+    }
+    .Ok(doc)
+}
+
+/// Resolve an INF `%DIRID%` token to its directory string.
+pub fn inf_doc_directory(
+    doc: InfDoc,
+    user_dirs: Map<u32, str>,
+    id: u32,
+) -> Option<str> needs { SetupApiCoreHost } {
+    let win = SetupApiCoreHost.windows_dir()
+    let sys = SetupApiCoreHost.system_dir()
+    match id {
+        0u32 | 0xFFFFu32 | 0xFFFF_FFFFu32 => .Some("")
+        1u32 => match path_rsplit_once(doc.filename) {
+            .Some(pair) => .Some(pair.0)
+            .None => .None
+        }
+        10u32 | 25u32 => .Some(win)
+        11u32 => .Some(sys)
+        12u32 => .Some("${sys}\\drivers")
+        17u32 => .Some("${win}\\inf")
+        18u32 => .Some("${win}\\Help")
+        20u32 => .Some("${win}\\Fonts")
+        21u32 => .Some("${sys}\\viewers")
+        23u32 => .Some("${sys}\\spool\\drivers\\color")
+        24u32 | 30u32 | 54u32 => {
+            if win.len() >= 3u64 { .Some(str_slice_bytes(win, 0u64, 3u64)) } else { .Some(win) }
+        }
+        50u32 => .Some("${win}\\system")
+        51u32 => .Some("${sys}\\spool")
+        52u32 => .Some("${sys}\\spool\\drivers")
+        53u32 => SetupApiCoreHost.get_env("USERPROFILE")
+        55u32 => .Some("${sys}\\spool\\prtprocs\\x64")
+        16419u32 => SetupApiCoreHost.get_env("ProgramData")
+        16422u32 => SetupApiCoreHost.get_env("ProgramFiles")
+        16425u32 => .Some("${win}\\SysWOW64")
+        16426u32 => SetupApiCoreHost.get_env("ProgramFiles(x86)")
+        16427u32 => SetupApiCoreHost.get_env("CommonProgramFiles")
+        16428u32 => SetupApiCoreHost.get_env("CommonProgramFiles(x86)")
+        _ => {
+            if id >= 0x8000u32 { user_dirs.lookup(id) } else { .None }
+        }
+    }
+}
+
+/// Expand `%StringKey%`, `%%`, and `%DIRID%` once (non-recursive), truncated to
+/// 4097 UTF-16 code units.
+pub fn inf_doc_expand(
+    doc: InfDoc,
+    user_dirs: Map<u32, str>,
+    text: str,
+) -> str needs { SetupApiCoreHost } {
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    let n = text.len()
+    while pos < n {
+        let first_pct: Option<u64> = .None
+        for i in pos..n {
+            if text.byte(i) == '%' {
+                first_pct = .Some(i)
+                break
+            }
+        }
+        let .Some(p1) = first_pct else { break }
+        let second_pct: Option<u64> = .None
+        for i in (p1 + 1u64)..n {
+            if text.byte(i) == '%' {
+                second_pct = .Some(i)
+                break
+            }
+        }
+        let .Some(p2) = second_pct else { break }
+        out.push_str(str_slice_bytes(text, pos, p1))
+        let key = str_slice_bytes(text, p1 + 1u64, p2)
+        let after_idx = p2 + 1u64
+        if key.is_empty() {
+            out.push_byte('%')
+        } else if doc.strings.lookup(ascii_lower(key)) is .Some(val) {
+            out.push_str(val)
+        } else if parse_u32_radix(key, 10u32) is .Some(did) {
+            if inf_doc_directory(doc, user_dirs, did) is .Some(dir) {
+                if after_idx < n && text.byte(after_idx) == '\\' {
+                    out.push_str(trim_end_backslashes(dir))
+                } else {
+                    out.push_str(dir)
+                }
+            } else {
+                out.push_byte('%')
+                out.push_str(key)
+                out.push_byte('%')
+            }
+        } else {
+            out.push_byte('%')
+            out.push_str(key)
+            out.push_byte('%')
+        }
+        pos = after_idx
+        if out.len() > 4u64 * 4097u64 { break }
+    }
+    if pos < n { out.push_str(str_slice_bytes(text, pos, n)) }
+    let joined = (try std.bytes.Bytes.into_str(move out)).ok() ?? ""
+    truncate_utf16_units(joined, 4097u64)
+}
+
+priv fn inf_doc_expand_strings_only(doc: InfDoc, text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    let n = text.len()
+    while pos < n {
+        let p1: Option<u64> = .None
+        for i in pos..n { if text.byte(i) == '%' { p1 = .Some(i)
+            break } }
+        let .Some(a) = p1 else { break }
+        let p2: Option<u64> = .None
+        for i in (a + 1u64)..n { if text.byte(i) == '%' { p2 = .Some(i)
+            break } }
+        let .Some(b) = p2 else { break }
+        out.push_str(str_slice_bytes(text, pos, a))
+        let key = str_slice_bytes(text, a + 1u64, b)
+        if key.is_empty() {
+            out.push_byte('%')
+        } else if doc.strings.lookup(ascii_lower(key)) is .Some(val) {
+            out.push_str(val)
+        } else {
+            out.push_byte('%')
+            out.push_str(key)
+            out.push_byte('%')
+        }
+        pos = b + 1u64
+    }
+    if pos < n { out.push_str(str_slice_bytes(text, pos, n)) }
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? ""
+}
+
+priv fn inf_doc_value_raw(doc: InfDoc, section: str, key: str) -> Option<str> {
+    let .Some(sidx) = doc.section_map.lookup(ascii_lower(section)) else { return .None }
+    let lines = doc.sections[sidx].lines
+    for i in 0u64..lines.len() {
+        if inf_line_field_text(lines[i], 0u32) is .Some(kf) {
+            if eq_ci(inf_doc_expand_strings_only(doc, kf), key) {
+                if inf_line_field_text(lines[i], 1u32) is .Some(vf) {
+                    return .Some(inf_doc_expand_strings_only(doc, vf))
+                }
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+pub fn inf_doc_value(
+    doc: InfDoc,
+    user_dirs: Map<u32, str>,
+    section: str,
+    key: str,
+) -> Option<str> needs { SetupApiCoreHost } {
+    let .Some(sidx) = doc.section_map.lookup(ascii_lower(section)) else { return .None }
+    let lines = doc.sections[sidx].lines
+    for i in 0u64..lines.len() {
+        if inf_line_field_text(lines[i], 0u32) is .Some(kf) {
+            if eq_ci(inf_doc_expand(doc, user_dirs, kf), key) {
+                if inf_line_field_text(lines[i], 1u32) is .Some(vf) {
+                    return .Some(inf_doc_expand(doc, user_dirs, vf))
+                }
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+pub fn inf_doc_line_matches(
+    doc: InfDoc,
+    user_dirs: Map<u32, str>,
+    line: InfLine,
+    key: str,
+) -> bool needs { SetupApiCoreHost } {
+    let .Some(kf) = inf_line_field_text(line, 0u32) else { return false }
+    eq_ci(inf_doc_expand(doc, user_dirs, kf), key)
+}
+
+/// Read an INF file from the guest VFS, searching `Windows\inf` then `system32`
+/// for bare names (reversed when `reverse` is `true`).
+pub fn read_inf_from_host(
+    mut state: SetupApiCoreState,
+    name: str,
+    class_opt: Option<str>,
+    style: u32,
+    reverse: bool,
+) -> Result<InfDoc, (u32, u32)> needs { SetupApiCoreHost } {
+    let candidates: Vec<str> = Vec.new()
+    let has_path = str_contains_byte(name, '\\') || str_contains_byte(name, '/')
+        || (name.len() >= 2u64 && name.byte(1u64) == ':')
+    if has_path {
+        candidates.push(SetupApiCoreHost.path_absolute(name))
+    } else {
+        let a = "${SetupApiCoreHost.windows_dir()}\\inf\\${name}"
+        let b = "${SetupApiCoreHost.system_dir()}\\${name}"
+        if reverse {
+            candidates.push(b)
+            candidates.push(a)
+        } else {
+            candidates.push(a)
+            candidates.push(b)
+        }
+    }
+    for i in 0u64..candidates.len() {
+        let fname = candidates[i]
+        if !SetupApiCoreHost.is_mounted(fname) { continue }
+        let st = match (try SetupApiCoreHost.stat_mapped(fname, false)) {
+            .Ok(s) => s
+            .Err(e) => {
+                if e.code == ERROR_FILE_NOT_FOUND || e.code == ERROR_PATH_NOT_FOUND { continue }
+                return .Err((ERROR_ACCESS_DENIED, 0u32))
+            }
+        }
+        if !st.is_file { return .Err((ERROR_ACCESS_DENIED, 0u32)) }
+        if st.size > MAX_INF_BYTES { return .Err((ERROR_NOT_ENOUGH_MEMORY, 0u32)) }
+        let raw = match (try SetupApiCoreHost.read_file_mapped(fname, MAX_INF_BYTES, false)) {
+            .Ok(b) => b
+            .Err(e) => {
+                if e.code == ERROR_NOT_ENOUGH_MEMORY { return .Err((ERROR_NOT_ENOUGH_MEMORY, 0u32)) }
+                return .Err((ERROR_READ_FAULT, 0u32))
+            }
+        }
+        if raw.len() > MAX_INF_BYTES { return .Err((ERROR_NOT_ENOUGH_MEMORY, 0u32)) }
+        let .Some(id) = alloc_inf_id(mut state) else { return .Err((ERROR_NOT_ENOUGH_MEMORY, 0u32)) }
+        return parse_inf_doc(id, fname, raw.view_of(), class_opt, style)
+    }
+    .Err((ERROR_FILE_NOT_FOUND, 0u32))
+}
+
+/// Insert a parsed single-file `InfDoc` into `state.inf_handles` and return its handle.
+pub fn insert_inf_doc(mut state: SetupApiCoreState, move doc: InfDoc) -> u64 {
+    let h = doc.id
+    let files: Vec<InfDoc> = Vec.with_capacity(1u64)
+    files.push(move doc)
+    let slot = state.inf_handles.len()
+    state.inf_handles.push(InfHandleEntry { alive: true, handle: h, files })
+    state.inf_index.insert(h, slot)
+    h
+}
+
+/// Mirror a foreign `HINF` (e.g. opened by `win32_setupapi`) into `state`.
+pub fn SetupApiCoreState.register_inf_bytes(
+    mut state: SetupApiCoreState,
+    hinf: u64,
+    file_id: u64,
+    filename: str,
+    bytes: [u8],
+    style: u32,
+) -> Result<(), (u32, u32)> {
+    let doc = match parse_inf_doc(file_id, filename, bytes, .None, style) {
+        .Ok(d) => d
+        .Err(e) => return .Err(e)
+    }
+    if state.inf_index.lookup(hinf) is .Some(slot) && state.inf_handles[slot].alive {
+        state.inf_handles[slot].files.push(move doc)
+    } else {
+        let files: Vec<InfDoc> = Vec.with_capacity(1u64)
+        files.push(move doc)
+        let slot = state.inf_handles.len()
+        state.inf_handles.push(InfHandleEntry { alive: true, handle: hinf, files })
+        state.inf_index.insert(hinf, slot)
+    }
+    .Ok(())
+}
+
+/// Remove a mirrored or locally opened `HINF` handle from `state`.
+pub fn SetupApiCoreState.close_inf_handle(mut state: SetupApiCoreState, hinf: u64) {
+    if state.inf_index.remove(hinf) is .Some(slot) {
+        state.inf_handles[slot].alive = false
+        state.inf_handles[slot].files.clear()
+    }
+    let _ = state.inf_user_dirs.remove(hinf)
+}
+
+/// Ensure `hinf` is present in `state.inf_handles` (fetching via
+/// `SetupApiCoreHost.get_inf_sources` if not locally cached) and return its slot.
+pub fn ensure_inf_slot(
+    mut state: SetupApiCoreState,
+    hinf: u64,
+) -> Result<u64, u32> needs { SetupApiCoreHost } {
+    if hinf == 0u64 || hinf == INVALID_HANDLE_VALUE { return .Err(ERROR_INVALID_HANDLE) }
+    if state.inf_index.lookup(hinf) is .Some(slot) && state.inf_handles[slot].alive {
+        return .Ok(slot)
+    }
+    let .Some(sources) = SetupApiCoreHost.get_inf_sources(hinf) else {
+        return .Err(ERROR_INVALID_HANDLE)
+    }
+    if sources.len() == 0u64 { return .Err(ERROR_INVALID_HANDLE) }
+    let docs: Vec<InfDoc> = Vec.with_capacity(sources.len())
+    for i in 0u64..sources.len() {
+        let src = sources[i]
+        match parse_inf_doc(src.id, src.filename, src.bytes.view_of(), .None, src.style) {
+            .Ok(d) => docs.push(d)
+            .Err(e) => return .Err(e.0)
+        }
+    }
+    let slot = state.inf_handles.len()
+    state.inf_handles.push(InfHandleEntry { alive: true, handle: hinf, files: docs })
+    state.inf_index.insert(hinf, slot)
+    .Ok(slot)
+}
+
+/// Append a parsed INF file to an existing local `HINF` slot.
+pub fn append_inf_file(
+    mut state: SetupApiCoreState,
+    hinf: u64,
+    name: str,
+) -> Result<(), u32> needs { SetupApiCoreHost } {
+    let slot = match ensure_inf_slot(mut state, hinf) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let child = match read_inf_from_host(mut state, name, .None, 2u32, false) {
+        .Ok(d) => d
+        .Err(e) => return .Err(e.0)
+    }
+    let cur = state.inf_handles[slot].files
+    let total_bytes: u64 = child.input_bytes
+    let total_entries: u64 = child.entry_count
+    for i in 0u64..cur.len() {
+        total_bytes += cur[i].input_bytes
+        total_entries += cur[i].entry_count
+    }
+    if cur.len() >= 256u64 || total_bytes > 4u64 * MAX_INF_BYTES || total_entries > 2u64 * MAX_INF_ENTRIES {
+        return .Err(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    state.inf_handles[slot].files.push(child)
+    .Ok(())
+}
+
+pub fn get_inf_user_dirs(state: SetupApiCoreState, hinf: u64) -> Map<u32, str> {
+    match state.inf_user_dirs.lookup(hinf) {
+        .Some(m) => m
+        .None => Map.new()
+    }
+}
+
+/// Select the `nth` matching line in `section` (optionally after `after`) across
+/// all files in `state.inf_handles[slot]`.
+pub fn inf_select_line(
+    state: SetupApiCoreState,
+    slot: u64,
+    section: str,
+    key_opt: Option<str>,
+    nth: u64,
+    after: Option<InfCtx>,
+) -> Result<InfCtx, u32> needs { SetupApiCoreHost } {
+    let hinf = state.inf_handles[slot].handle
+    let files = state.inf_handles[slot].files
+    if files.len() == 0u64 { return .Err(ERROR_INVALID_HANDLE) }
+    let root = hinf
+    let udirs = get_inf_user_dirs(state, hinf)
+    let start: u64 = 0u64
+    if after is .Some(ac) {
+        let found: Option<u64> = .None
+        for i in 0u64..files.len() {
+            if files[i].id == ac.current || (i == 0u64 && hinf == ac.current) {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(si) = found else { return .Err(ERROR_INVALID_HANDLE) }
+        start = si
+    }
+    let rem = nth
+    let lsec = ascii_lower(section)
+    for fi in start..files.len() {
+        let f = files[fi]
+        let .Some(sidx) = f.section_map.lookup(lsec) else { continue }
+        let skip: u64 = if after is .Some(ac) && (ac.current == f.id || (fi == 0u64 && ac.current == hinf)) {
+            ac.line.to_u64() + 1u64
+        } else {
+            0u64
+        }
+        let lines = f.sections[sidx].lines
+        for li in skip..lines.len() {
+            if key_opt is .Some(k) {
+                if !inf_doc_line_matches(f, udirs, lines[li], k) { continue }
+            }
+            if rem == 0u64 {
+                return .Ok(InfCtx {
+                    root
+                    current: f.id
+                    section: low_u32(sidx)
+                    line: low_u32(li)
+                })
+            }
+            rem -= 1u64
+        }
+    }
+    .Err(ERROR_LINE_NOT_FOUND)
+}
+
+/// Resolve an `InfCtx` to `(slot, file_idx, section_idx, line_idx)`.
+pub fn inf_resolve_ctx(
+    mut state: SetupApiCoreState,
+    ctx: InfCtx,
+) -> Result<(u64, u64, u64, u64), u32> needs { SetupApiCoreHost } {
+    let slot = match ensure_inf_slot(mut state, ctx.root) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let files = state.inf_handles[slot].files
+    let fidx: Option<u64> = .None
+    for i in 0u64..files.len() {
+        if files[i].id == ctx.current || (i == 0u64 && ctx.root == ctx.current) {
+            fidx = .Some(i)
+            break
+        }
+    }
+    let .Some(fi) = fidx else { return .Err(ERROR_INVALID_HANDLE) }
+    let si = ctx.section.to_u64()
+    let li = ctx.line.to_u64()
+    if si >= files[fi].sections.len() || li >= files[fi].sections[si].lines.len() {
+        return .Err(ERROR_LINE_NOT_FOUND)
+    }
+    .Ok((slot, fi, si, li))
+}
+
+/// Read a 24-byte `INFCONTEXT` from guest VA `va` and resolve it.
+pub fn guest_read_inf_ctx(
+    mut state: SetupApiCoreState,
+    va: u64,
+) -> Result<(InfCtx, u64, u64, u64, u64), u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if va == 0u64 || !mem_accessible(va, INFCONTEXT_BYTES, false) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let raw: [u8; 24] = [0u8; 24]
+    if !guest_read_exact(va, mut raw) { return .Err(ERROR_INVALID_PARAMETER) }
+    let ctx = InfCtx {
+        root: std.bytes.load_u64_le(raw, 0u64)
+        current: std.bytes.load_u64_le(raw, 8u64)
+        section: std.bytes.load_u32_le(raw, 16u64)
+        line: std.bytes.load_u32_le(raw, 20u64)
+    }
+    match inf_resolve_ctx(mut state, ctx) {
+        .Ok(loc) => .Ok((ctx, loc.0, loc.1, loc.2, loc.3))
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Expand all lines of `section` across `hinf` into `Vec<InfRow>`.
+pub fn inf_collect_rows(
+    mut state: SetupApiCoreState,
+    hinf: u64,
+    section: str,
+) -> Result<Vec<InfRow>, u32> needs { SetupApiCoreHost } {
+    if section.is_empty() { return .Err(ERROR_INVALID_PARAMETER) }
+    let slot = match ensure_inf_slot(mut state, hinf) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let udirs = get_inf_user_dirs(state, hinf)
+    let files = state.inf_handles[slot].files
+    let lsec = ascii_lower(section)
+    let out: Vec<InfRow> = Vec.new()
+    let found = false
+    let bytes: u64 = 0u64
+    for fi in 0u64..files.len() {
+        let f = files[fi]
+        let .Some(sidx) = f.section_map.lookup(lsec) else { continue }
+        found = true
+        let lines = f.sections[sidx].lines
+        for li in 0u64..lines.len() {
+            let line = lines[li]
+            let rkey = if line.key is .Some(k) { inf_doc_expand(f, udirs, k.text) } else { "" }
+            let rc = account_plan_bytes(mut bytes, rkey.len() + 48u64)
+            if rc != 0u32 { return .Err(rc) }
+            let rfields: Vec<str> = Vec.with_capacity(line.values.len())
+            for vi in 0u64..line.values.len() {
+                let val = inf_doc_expand(f, udirs, line.values[vi].text)
+                let rc2 = account_plan_bytes(mut bytes, val.len() + 24u64)
+                if rc2 != 0u32 { return .Err(rc2) }
+                rfields.push(val)
+            }
+            out.push(InfRow { key: rkey, fields: rfields })
+        }
+    }
+    if !found { return .Err(ERROR_SECTION_NOT_FOUND) }
+    .Ok(out)
+}
+
+/// Resolve `DestinationDirs` for `section_opt` (falling back to `DefaultDestDir`,
+/// then `SYSTEM_DIR`).
+pub fn inf_target_path_str(
+    mut state: SetupApiCoreState,
+    hinf: u64,
+    section_opt: Option<str>,
+) -> Result<str, u32> needs { SetupApiCoreHost } {
+    let slot = match ensure_inf_slot(mut state, hinf) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let found_ctx: Option<InfCtx> = .None
+    if section_opt is .Some(sec) {
+        if inf_select_line(state, slot, "DestinationDirs", .Some(sec.clone()), 0u64, .None) is .Ok(c) {
+            found_ctx = .Some(c)
+        }
+    }
+    if found_ctx.is_none() {
+        if inf_select_line(state, slot, "DestinationDirs", .Some("DefaultDestDir"), 0u64, .None) is .Ok(c) {
+            found_ctx = .Some(c)
+        }
+    }
+    let .Some(ctx) = found_ctx else { return .Ok(SetupApiCoreHost.system_dir()) }
+    let loc = match inf_resolve_ctx(mut state, ctx) {
+        .Ok(l) => l
+        .Err(e) => return .Err(e)
+    }
+    let f = state.inf_handles[loc.0].files[loc.1]
+    let line = f.sections[loc.2].lines[loc.3]
+    let udirs = get_inf_user_dirs(state, hinf)
+    let .Some(f1_raw) = inf_line_field_text(line, 1u32) else { return .Err(ERROR_INVALID_DATA) }
+    let .Some(id_i32) = parse_setup_int(inf_doc_expand(f, udirs, f1_raw)) else { return .Err(ERROR_INVALID_DATA) }
+    let .Some(dir) = inf_doc_directory(f, udirs, id_i32.cast_unsigned()) else { return .Err(ERROR_INVALID_DATA) }
+    let path = dir
+    if inf_line_field_text(line, 2u32) is .Some(f2_raw) {
+        let rel = inf_doc_expand(f, udirs, f2_raw)
+        if !rel.is_empty() {
+            if !path.is_empty() && path.byte(path.len() - 1u64) != '\\' {
+                path.push("\\")
+            }
+            if path.is_empty() { path.push(rel) } else { path.push(trim_start_backslashes(rel)) }
+        }
+    }
+    if path.len() > 3u64 {
+        let trimmed = trim_end_backslashes(path)
+        if trimmed.len() >= 3u64 { path = trimmed } else { path = str_slice_bytes(path, 0u64, 3u64) }
+    }
+    .Ok(path)
+}
+
+/// Resolve the actual platform-decorated section name (`.NTamd64` -> `.NT` -> base).
+pub fn inf_actual_section_str(
+    mut state: SetupApiCoreState,
+    hinf: u64,
+    base: str,
+    suffix: str,
+) -> Result<str, u32> needs { SetupApiCoreHost } {
+    let slot = match ensure_inf_slot(mut state, hinf) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let files = state.inf_handles[slot].files
+    let cand1 = "${base}${suffix}"
+    if inf_files_has_section(files.view_of(), cand1) { return .Ok(cand1) }
+    if suffix != ".Win" {
+        let cand2 = "${base}.NT"
+        if inf_files_has_section(files.view_of(), cand2) { return .Ok(cand2) }
+    }
+    .Ok(base.clone())
+}
+
+pub fn inf_files_has_section(files: [InfDoc], name: str) -> bool {
+    let lname = ascii_lower(name)
+    for i in 0u64..files.len() {
+        if files[i].section_map.contains(lname) { return true }
+    }
+    false
+}
+
+/// Return the full filename of the root INF in `hinf`.
+pub fn inf_root_filename(
+    mut state: SetupApiCoreState,
+    hinf: u64,
+) -> Result<str, u32> needs { SetupApiCoreHost } {
+    let slot = match ensure_inf_slot(mut state, hinf) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    if state.inf_handles[slot].files.len() == 0u64 { return .Err(ERROR_INVALID_HANDLE) }
+    .Ok(state.inf_handles[slot].files[0u64].filename.clone())
+}
+
+/// Return the directory containing the root INF in `hinf`.
+pub fn inf_root_directory(
+    mut state: SetupApiCoreState,
+    hinf: u64,
+) -> Result<str, u32> needs { SetupApiCoreHost } {
+    let fname = match inf_root_filename(mut state, hinf) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    match path_rsplit_once(fname) {
+        .Some(pair) => .Ok(pair.0)
+        .None => .Err(ERROR_INVALID_DATA)
+    }
+}
+
+/// Look up `SourceDisksFiles` / `SourceDisksNames` media for `source` and `arch`.
+pub fn inf_lookup_media(
+    mut state: SetupApiCoreState,
+    hinf: u64,
+    source: str,
+    arch_opt: Option<str>,
+) -> Result<InfMedia, u32> needs { SetupApiCoreHost } {
+    let slot = match ensure_inf_slot(mut state, hinf) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let arch = arch_opt ?? "amd64"
+    let udirs = get_inf_user_dirs(state, hinf)
+    let qual_files = "SourceDisksFiles.${arch}"
+    let fctx: Option<InfCtx> = match inf_select_line(state, slot, qual_files, .Some(source.clone()), 0u64, .None) {
+        .Ok(c) => .Some(c)
+        .Err(_) => match inf_select_line(state, slot, "SourceDisksFiles", .Some(source.clone()), 0u64, .None) {
+            .Ok(c) => .Some(c)
+            .Err(ERROR_SECTION_NOT_FOUND) | .Err(ERROR_LINE_NOT_FOUND) => .None
+            .Err(e) => return .Err(e)
+        }
+    }
+    let .Some(ctx) = fctx else { return .Ok(InfMedia {}) }
+    let loc = match inf_resolve_ctx(mut state, ctx) {
+        .Ok(l) => l
+        .Err(e) => return .Err(e)
+    }
+    let f = state.inf_handles[loc.0].files[loc.1]
+    let line = f.sections[loc.2].lines[loc.3]
+    let .Some(f1) = inf_line_field_text(line, 1u32) else { return .Err(ERROR_INVALID_DATA) }
+    let .Some(disk_i32) = parse_setup_int(inf_doc_expand(f, udirs, f1)) else { return .Err(ERROR_INVALID_DATA) }
+    let disk_id = disk_i32.cast_unsigned()
+    let dir = if inf_line_field_text(line, 2u32) is .Some(f2) { inf_doc_expand(f, udirs, f2) } else { "" }
+    let res = InfMedia { description: .None, tag: .None, path: .None, directory: dir }
+    let disk_key = "${disk_id}"
+    let qual_names = "SourceDisksNames.${arch}"
+    let nctx: Option<InfCtx> = match inf_select_line(state, slot, qual_names, .Some(disk_key.clone()), 0u64, .None) {
+        .Ok(c) => .Some(c)
+        .Err(_) => match inf_select_line(state, slot, "SourceDisksNames", .Some(disk_key.clone()), 0u64, .None) {
+            .Ok(c) => .Some(c)
+            .Err(_) => .None
+        }
+    }
+    if nctx is .Some(nc) {
+        if inf_resolve_ctx(mut state, nc) is .Ok(nloc) {
+            let nf = state.inf_handles[nloc.0].files[nloc.1]
+            let nline = nf.sections[nloc.2].lines[nloc.3]
+            if inf_line_field_text(nline, 1u32) is .Some(d1) {
+                let s = inf_doc_expand(nf, udirs, d1)
+                if !s.is_empty() { res.description = .Some(s) }
+            }
+            if inf_line_field_text(nline, 2u32) is .Some(d2) {
+                let s = inf_doc_expand(nf, udirs, d2)
+                if !s.is_empty() { res.tag = .Some(s) }
+            }
+            if inf_line_field_text(nline, 4u32) is .Some(d4) {
+                let s = inf_doc_expand(nf, udirs, d4)
+                if !s.is_empty() { res.path = .Some(s) }
+            }
+        }
+    }
+    .Ok(res)
+}
+
+/// Extract `(root_hinf, section_name, source_name, target_name)` from a guest `INFCONTEXT`.
+pub fn inf_copy_context(
+    mut state: SetupApiCoreState,
+    ctx_va: u64,
+) -> Result<(u64, str, str, str), u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let parsed = match guest_read_inf_ctx(mut state, ctx_va) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let ctx = parsed.0
+    let f = state.inf_handles[parsed.1].files[parsed.2]
+    let sec = f.sections[parsed.3]
+    let line = sec.lines[parsed.4]
+    let udirs = get_inf_user_dirs(state, ctx.root)
+    let .Some(t_raw) = inf_line_field_text(line, 1u32) else { return .Err(ERROR_INVALID_DATA) }
+    let target = inf_doc_expand(f, udirs, t_raw)
+    if target.is_empty() { return .Err(ERROR_INVALID_DATA) }
+    let source = target.clone()
+    if inf_line_field_text(line, 2u32) is .Some(s_raw) {
+        let s = inf_doc_expand(f, udirs, s_raw)
+        if !s.is_empty() { source = s }
+    }
+    .Ok((ctx.root, sec.name.clone(), source, target))
+}
+
+priv struct FileSecPlan {
+    entries: Vec<FileSecEntry>
+    bytes: u64
+}
+
+priv fn FileSecPlan.push_entry(mut plan: FileSecPlan, move entry: FileSecEntry) -> u32 {
+    if plan.entries.len() >= (1u64 << 20u64) { return ERROR_NOT_ENOUGH_MEMORY }
+    let extra = match entry.action {
+        .Copy { source, .. } => source.len()
+        .Rename { source } => source.len()
+        .Delete => 0u64
+    }
+    let rc = account_plan_bytes(mut plan.bytes, entry.directory.len() + entry.target.len() + extra)
+    if rc != 0u32 { return rc }
+    plan.entries.push(move entry)
+    ERROR_SUCCESS
+}
+
+priv fn expand_file_section_into(
+    mut state: SetupApiCoreState,
+    mut plan: FileSecPlan,
+    inf: u64,
+    list_inf: u64,
+    name: str,
+    kind: FileSecKind,
+) -> Result<(), u32> needs { SetupApiCoreHost } {
+    if name.is_empty() { return .Err(ERROR_INVALID_PARAMETER) }
+    let list = if list_inf == 0u64 { inf } else { list_inf }
+    let dirs = if inf == 0u64 { list } else { inf }
+    let lslot = match ensure_inf_slot(mut state, list) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    if dirs != list {
+        let dslot = match ensure_inf_slot(mut state, dirs) {
+            .Ok(s) => s
+            .Err(e) => return .Err(e)
+        }
+        if !inf_files_has_section(state.inf_handles[dslot].files.view_of(), "DestinationDirs") {
+            dirs = list
+        }
+    }
+    let directory = match inf_target_path_str(mut state, dirs, .Some(name.clone())) {
+        .Ok(d) => d
+        .Err(e) => return .Err(e)
+    }
+    if !inf_files_has_section(state.inf_handles[lslot].files.view_of(), name) {
+        return .Err(ERROR_SECTION_NOT_FOUND)
+    }
+    let udirs = get_inf_user_dirs(state, list)
+    let files = state.inf_handles[lslot].files
+    let lsec = ascii_lower(name)
+    for fi in 0u64..files.len() {
+        let f = files[fi]
+        let .Some(sidx) = f.section_map.lookup(lsec) else { continue }
+        let lines = f.sections[sidx].lines
+        for li in 0u64..lines.len() {
+            let line = lines[li]
+            let .Some(t_raw) = inf_line_field_text(line, 1u32) else { return .Err(ERROR_INVALID_DATA) }
+            let target = inf_doc_expand(f, udirs, t_raw)
+            if target.is_empty() { return .Err(ERROR_INVALID_DATA) }
+            let action = match kind {
+                .Delete => FileSecAction.Delete
+                .Rename => {
+                    let .Some(s_raw) = inf_line_field_text(line, 2u32) else { return .Err(ERROR_INVALID_DATA) }
+                    let src = inf_doc_expand(f, udirs, s_raw)
+                    if src.is_empty() { return .Err(ERROR_INVALID_DATA) }
+                    FileSecAction.Rename { source: src }
+                }
+                .Copy => {
+                    let src = target.clone()
+                    if line.values.len() >= 2u64 {
+                        if inf_line_field_text(line, 2u32) is .Some(s_raw) {
+                            let s = inf_doc_expand(f, udirs, s_raw)
+                            if !s.is_empty() { src = s }
+                        }
+                    }
+                    let flags: u32 = 0u32
+                    if line.values.len() >= 4u64 {
+                        let .Some(fl_raw) = inf_line_field_text(line, 4u32) else { return .Err(ERROR_INVALID_DATA) }
+                        let .Some(fl_i) = parse_setup_int(inf_doc_expand(f, udirs, fl_raw)) else { return .Err(ERROR_INVALID_DATA) }
+                        flags = fl_i.cast_unsigned()
+                    }
+                    FileSecAction.Copy { source: src, flags }
+                }
+            }
+            let rc = plan.push_entry(FileSecEntry { directory: directory.clone(), target, action })
+            if rc != 0u32 { return .Err(rc) }
+        }
+    }
+    .Ok(())
+}
+
+/// Expand a single `CopyFiles`/`DelFiles`/`RenFiles` section into entries.
+pub fn expand_file_section(
+    mut state: SetupApiCoreState,
+    inf: u64,
+    list_inf: u64,
+    name: str,
+    kind: FileSecKind,
+) -> Result<Vec<FileSecEntry>, u32> needs { SetupApiCoreHost } {
+    let plan = FileSecPlan { entries: Vec.new(), bytes: 0u64 }
+    match expand_file_section_into(mut state, mut plan, inf, list_inf, name, kind) {
+        .Ok(()) => .Ok(plan.entries)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Expand `CopyFiles`, `DelFiles`, and optionally `RenFiles` from an install section.
+pub fn expand_install_section_files(
+    mut state: SetupApiCoreState,
+    inf: u64,
+    name: str,
+    include_renames: bool,
+) -> Result<Vec<FileSecEntry>, u32> needs { SetupApiCoreHost } {
+    if name.is_empty() { return .Err(ERROR_INVALID_PARAMETER) }
+    let slot = match ensure_inf_slot(mut state, inf) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    if !inf_files_has_section(state.inf_handles[slot].files.view_of(), name) {
+        return .Err(ERROR_SECTION_NOT_FOUND)
+    }
+    let rows = match inf_collect_rows(mut state, inf, name) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let plan = FileSecPlan { entries: Vec.new(), bytes: 0u64 }
+    let directives: [str; 3] = ["CopyFiles", "DelFiles", "RenFiles"]
+    let kinds: [FileSecKind; 3] = [.Copy, .Delete, .Rename]
+    for di in 0u64..3u64 {
+        if !include_renames && di == 2u64 { continue }
+        let dkey = directives[di]
+        let kind = kinds[di]
+        for ri in 0u64..rows.len() {
+            let row = rows[ri]
+            let row_key = if !row.key.is_empty() {
+                row.key.clone()
+            } else if row.fields.len() == 1u64 {
+                row.fields[0u64].clone()
+            } else {
+                ""
+            }
+            if !eq_ci(row_key, dkey) { continue }
+            for fi in 0u64..row.fields.len() {
+                let fld = row.fields[fi]
+                if fld.is_empty() { return .Err(ERROR_INVALID_DATA) }
+                if kind == .Copy && fld.byte(0u64) == '@' {
+                    let single = str_slice_bytes(fld, 1u64, fld.len())
+                    if single.is_empty() { return .Err(ERROR_INVALID_DATA) }
+                    let dir = match inf_target_path_str(mut state, inf, .None) {
+                        .Ok(d) => d
+                        .Err(e) => return .Err(e)
+                    }
+                    let rc = plan.push_entry(FileSecEntry {
+                        directory: dir
+                        target: single.clone()
+                        action: .Copy { source: single, flags: 0u32 }
+                    })
+                    if rc != 0u32 { return .Err(rc) }
+                } else {
+                    match expand_file_section_into(mut state, mut plan, inf, 0u64, fld, kind) {
+                        .Ok(()) => {}
+                        .Err(e) => return .Err(e)
+                    }
+                }
+            }
+        }
+    }
+    .Ok(plan.entries)
+}

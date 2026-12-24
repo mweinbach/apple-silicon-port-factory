@@ -1,0 +1,1463 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/setupapi/drivers.rs,
+// crates/win32-rt/src/misc/setupapi/drivers/{records,selection,oem275}.rs, and
+// crates/win32-rt/src/misc/setupapi/oemdisk269.rs.
+// Adapted from Wine 12.0-rc2 dlls/setupapi/devinst.c, tests/devinst.c, and
+// include/setupapi.h.
+// Copyright (C) 2000 Andreas Mohr for CodeWeavers and 2006 Christian Gmeiner.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// In-memory class and compatible driver lists, Win64 `SP_DRVINFO_DATA` /
+/// `SP_DRVINFO_DETAIL_DATA` / `SP_DRVINSTALL_PARAMS` marshaling, and OEM /
+/// device driver selection flows (20 exports): `SetupDiBuildDriverInfoList`,
+/// `SetupDiDestroyDriverInfoList`, `SetupDiCancelDriverInfoSearch`,
+/// `SetupDiSelectBestCompatDrv`, `SetupDiCallClassInstaller`,
+/// `SetupDiEnumDriverInfoA/W`, `SetupDiGetDriverInfoDetailA/W`,
+/// `SetupDiGetSelectedDriverA/W`, `SetupDiSetSelectedDriverA/W`,
+/// `SetupDiGetDriverInstallParamsA/W`, `SetupDiSetDriverInstallParamsA/W`,
+/// `SetupDiAskForOEMDisk`, `SetupDiSelectDevice`, and `SetupDiSelectOEMDrv`.
+namespace win32_setupapi_core
+
+pub const SPDIT_CLASSDRIVER: u32 = 1u32
+pub const SPDIT_COMPATDRIVER: u32 = 2u32
+
+pub const DI_SHOWOEM: u32 = 0x0001u32
+pub const DI_SHOWCOMPAT: u32 = 0x0002u32
+pub const DI_SHOWCLASS: u32 = 0x0004u32
+pub const DI_NOVCP: u32 = 0x0008u32
+pub const DI_DIDCOMPAT: u32 = 0x0010u32
+pub const DI_DIDCLASS: u32 = 0x0020u32
+pub const DI_NOBROWSE: u32 = 0x0200u32
+pub const DI_MULTMFGS: u32 = 0x0400u32
+pub const DI_ENUMSINGLEINF: u32 = 0x0001_0000u32
+pub const DI_COMPAT_FROM_CLASS: u32 = 0x0008_0000u32
+pub const DI_CLASSINSTALLPARAMS: u32 = 0x0010_0000u32
+pub const DI_NODI_DEFAULTACTION: u32 = 0x0020_0000u32
+pub const DI_QUIETINSTALL: u32 = 0x0080_0000u32
+pub const DI_NOFILECOPY: u32 = 0x0100_0000u32
+pub const DI_FORCECOPY: u32 = 0x0200_0000u32
+pub const DI_USECI_SELECTSTRINGS: u32 = 0x0800_0000u32
+
+pub const DI_FLAGSEX_DIDINFOLIST: u32 = 0x0000_0010u32
+pub const DI_FLAGSEX_DIDCOMPATINFO: u32 = 0x0000_0020u32
+pub const DI_FLAGSEX_ALLOWEXCLUDEDDRVS: u32 = 0x0000_0800u32
+pub const DI_FLAGSEX_APPENDDRIVERLIST: u32 = 0x0004_0000u32
+pub const DI_FLAGSEX_DRIVERLIST_FROM_URL: u32 = 0x0020_0000u32
+pub const DI_FLAGSEX_INSTALLEDDRIVER: u32 = 0x0400_0000u32
+pub const DI_FLAGSEX_NO_CLASSLIST_NODE_MERGE: u32 = 0x0800_0000u32
+pub const DI_FLAGSEX_ALTPLATFORM_DRVSEARCH: u32 = 0x1000_0000u32
+pub const DI_FLAGSEX_RECURSIVESEARCH: u32 = 0x4000_0000u32
+pub const DI_FLAGSEX_SEARCH_PUBLISHED_INFS: u32 = 0x8000_0000u32
+
+pub const DNF_EXCLUDEFROMLIST: u32 = 0x0000_0004u32
+pub const DNF_CLASS_DRIVER: u32 = 0x0000_0020u32
+pub const DNF_COMPATIBLE_DRIVER: u32 = 0x0000_0040u32
+pub const DNF_BAD_DRIVER: u32 = 0x0000_0800u32
+pub const DNF_INSTALLEDDRIVER: u32 = 0x0004_0000u32
+
+priv const DIF_SELECTDEVICE: u32 = 1u32
+priv const DIF_INSTALLDEVICE: u32 = 2u32
+priv const DIF_REMOVE: u32 = 5u32
+priv const DIF_PROPERTYCHANGE: u32 = 0x12u32
+priv const DIF_INSTALLDEVICEFILES: u32 = 0x15u32
+priv const DIF_UNREMOVE: u32 = 0x16u32
+priv const DIF_SELECTBESTCOMPATDRV: u32 = 0x17u32
+priv const DIF_REGISTERDEVICE: u32 = 0x19u32
+priv const DIF_INSTALLINTERFACES: u32 = 0x20u32
+priv const DIF_REGISTER_COINSTALLERS: u32 = 0x22u32
+
+priv const DRV_LINE_LEN: u64 = 256u64
+priv const DRV_PARAMS_SIZE: u32 = 32u32
+priv const MAX_SELECT_CHOICES: u64 = 128u64
+
+/// Single enumerated driver record in a scope's class or compatible list.
+pub struct DriverRecord {
+    pub model: DriverModel
+    pub cookie: u64
+    pub kind: u32
+    pub rank: u32
+    pub flags: u32
+    pub private_data: u64
+}
+
+/// Per-`(HDEVINFO, device_key)` driver lists and current selection.
+pub struct DriverScopeEntry {
+    pub alive: bool
+    pub set_handle: u64
+    pub device_key: u64
+    pub class_list: Vec<DriverRecord>
+    pub compat_list: Vec<DriverRecord>
+    pub selected: Option<(u32, u64)>
+}
+
+/// In-flight driver search record for `SetupDiCancelDriverInfoSearch`.
+@derive(Copy, Eq, Show)
+pub struct ActiveSearch {
+    pub cookie: u64
+    pub cancelled: bool
+    pub owner_tid: u64
+}
+
+pub fn drv_finish(code: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    set_err(code)
+    if code == ERROR_SUCCESS { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+pub fn read_devinfo_bytes(
+    data_va: u64,
+) -> Result<(bool, [u8; 32]), u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if data_va == 0u64 { return .Ok((false, [0u8; 32])) }
+    if !mem_accessible(data_va, 32u64, false) { return .Err(ERROR_INVALID_USER_BUFFER) }
+    let buf: [u8; 32] = [0u8; 32]
+    if !guest_read_exact(data_va, mut buf) { return .Err(ERROR_INVALID_USER_BUFFER) }
+    .Ok((true, buf))
+}
+
+pub fn query_scope_va(
+    set: u64,
+    data_va: u64,
+) -> Result<(DriverScopeInfo, bool, [u8; 32]), u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let pair = match read_devinfo_bytes(data_va) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    match (try SetupApiCoreHost.query_driver_scope(set, pair.0, pair.1)) {
+        .Ok(info) => .Ok((info, pair.0, pair.1))
+        .Err(e) => .Err(e.code)
+    }
+}
+
+pub fn ensure_driver_scope_slot(mut state: SetupApiCoreState, set: u64, device_key: u64) -> u64 {
+    let k = (set, device_key)
+    if state.driver_scope_index.lookup(k) is .Some(slot) {
+        if slot < state.driver_lists.len() && state.driver_lists[slot].alive {
+            return slot
+        }
+    }
+    let slot = state.driver_lists.len()
+    state.driver_lists.push(DriverScopeEntry {
+        alive: true
+        set_handle: set
+        device_key
+        class_list: Vec.new()
+        compat_list: Vec.new()
+        selected: .None
+    })
+    state.driver_scope_index.insert(k, slot)
+    slot
+}
+
+pub fn find_driver_record_idx(
+    state: SetupApiCoreState,
+    slot: u64,
+    kind: u32,
+    cookie: u64,
+) -> Option<u64> {
+    if kind == SPDIT_CLASSDRIVER {
+        for i in 0u64..state.driver_lists[slot].class_list.len() {
+            if state.driver_lists[slot].class_list[i].cookie == cookie { return .Some(i) }
+        }
+    } else if kind == SPDIT_COMPATDRIVER {
+        for i in 0u64..state.driver_lists[slot].compat_list.len() {
+            if state.driver_lists[slot].compat_list[i].cookie == cookie { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn validate_driver_kind(kind: u32, has_data: bool) -> u32 {
+    if kind == SPDIT_CLASSDRIVER || (kind == SPDIT_COMPATDRIVER && has_data) {
+        ERROR_SUCCESS
+    } else {
+        ERROR_INVALID_PARAMETER
+    }
+}
+
+/// Mirror `DIOD_INHERIT_CLASSDRVS`: copy a scope's class driver list onto `dst_key`
+/// with fresh per-record cookies (called by host `HDEVINFO` bridge).
+pub fn SetupApiCoreState.inherit_class_drivers(
+    mut state: SetupApiCoreState,
+    set: u64,
+    src_key: u64,
+    dst_key: u64,
+) {
+    let .Some(src_slot) = state.driver_scope_index.lookup((set, src_key)) else { return }
+    if src_slot >= state.driver_lists.len() || !state.driver_lists[src_slot].alive { return }
+    let src_sel = state.driver_lists[src_slot].selected
+    let src_count = state.driver_lists[src_slot].class_list.len()
+    let copied: Vec<DriverRecord> = Vec.with_capacity(src_count)
+    let inherited: Option<(u32, u64)> = .None
+    for i in 0u64..src_count {
+        let rec = state.driver_lists[src_slot].class_list[i].clone()
+        let cookie = alloc_cookie(mut state)
+        if src_sel is .Some(pair) && pair.0 == SPDIT_CLASSDRIVER && pair.1 == rec.cookie {
+            inherited = .Some((SPDIT_CLASSDRIVER, cookie))
+        }
+        copied.push(DriverRecord {
+            model: rec.model
+            cookie
+            kind: SPDIT_CLASSDRIVER
+            rank: rec.rank
+            flags: rec.flags
+            private_data: rec.private_data
+        })
+    }
+    let dst_slot = ensure_driver_scope_slot(mut state, set, dst_key)
+    state.driver_lists[dst_slot].class_list = copied
+    let dst_was_class = match state.driver_lists[dst_slot].selected {
+        .Some(pair) => pair.0 == SPDIT_CLASSDRIVER
+        .None => false
+    }
+    if inherited.is_some() || dst_was_class {
+        state.driver_lists[dst_slot].selected = inherited
+    }
+}
+
+/// Remove all driver lists attached to `set` when an `HDEVINFO` is destroyed.
+pub fn SetupApiCoreState.remove_devinfo_drivers(mut state: SetupApiCoreState, set: u64) {
+    for i in 0u64..state.driver_lists.len() {
+        if state.driver_lists[i].alive && state.driver_lists[i].set_handle == set {
+            let dk = state.driver_lists[i].device_key
+            state.driver_lists[i].alive = false
+            state.driver_lists[i].class_list.clear()
+            state.driver_lists[i].compat_list.clear()
+            state.driver_lists[i].selected = .None
+            let _ = state.driver_scope_index.remove((set, dk))
+        }
+    }
+}
+
+priv fn clear_driver_list(
+    mut state: SetupApiCoreState,
+    slot: u64,
+    kind: u32,
+    flags: u32,
+    flags_ex: u32,
+) -> (u32, u32) {
+    if kind == SPDIT_CLASSDRIVER {
+        state.driver_lists[slot].class_list.clear()
+    } else {
+        state.driver_lists[slot].compat_list.clear()
+    }
+    if state.driver_lists[slot].selected is .Some(pair) && pair.0 == kind {
+        state.driver_lists[slot].selected = .None
+    }
+    if kind == SPDIT_CLASSDRIVER {
+        (flags & ~(DI_DIDCLASS | DI_MULTMFGS), flags_ex & ~DI_FLAGSEX_DIDINFOLIST)
+    } else {
+        (flags & ~DI_DIDCOMPAT, flags_ex & ~DI_FLAGSEX_DIDCOMPATINFO)
+    }
+}
+
+/// `SetupDiDestroyDriverInfoList`.
+pub fn api_setup_di_destroy_driver_info_list(
+    mut state: SetupApiCoreState,
+    set: u64,
+    data_va: u64,
+    kind: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let q = match query_scope_va(set, data_va) {
+        .Ok(r) => r
+        .Err(e) => return drv_finish(e)
+    }
+    let scope = q.0
+    let vc = validate_driver_kind(kind, q.1)
+    if vc != 0u32 { return drv_finish(vc) }
+    let slot = ensure_driver_scope_slot(mut state, set, scope.device_key)
+    let nf = clear_driver_list(mut state, slot, kind, scope.flags, scope.flags_ex)
+    match (try SetupApiCoreHost.update_driver_scope_params(set, q.1, q.2, nf.0, nf.1, scope.driver_path)) {
+        .Ok(()) => drv_finish(ERROR_SUCCESS)
+        .Err(e) => drv_finish(e.code)
+    }
+}
+
+/// `SetupDiCancelDriverInfoSearch`.
+pub fn api_setup_di_cancel_driver_info_search(
+    mut state: SetupApiCoreState,
+    set: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let .Some(scan) = state.active_searches.lookup(set) else {
+        return drv_finish(ERROR_INVALID_HANDLE)
+    }
+    if scan.owner_tid == SetupApiCoreHost.current_thread_id() {
+        return drv_finish(ERROR_INVALID_HANDLE)
+    }
+    state.active_searches.insert(set, ActiveSearch {
+        cookie: scan.cookie
+        cancelled: true
+        owner_tid: scan.owner_tid
+    })
+    drv_finish(ERROR_SUCCESS)
+}
+
+priv fn index_id_positions(ids: [str]) -> Map<str, u32> {
+    let out: Map<str, u32> = Map.new()
+    for i in 0u64..ids.len() {
+        let k = ascii_lower(ids[i])
+        if !out.contains_str(k) {
+            let pos = if i > 0xFFFu64 { 0xFFFu32 } else { low_u32(i) }
+            out.insert(move k, pos)
+        }
+    }
+    out
+}
+
+priv fn rank_model(
+    model: DriverModel,
+    hardware: Map<str, u32>,
+    compatible: Map<str, u32>,
+) -> Option<u32> {
+    let has_best = false
+    let best: u32 = 0u32
+    for idx in 0u64..model.ids.len() {
+        let k = ascii_lower(model.ids[idx])
+        let score: u32 = if hardware.get_cloned_str(k) is .Some(dev) {
+            if idx == 0u64 { dev } else { 0x1000u32 + dev }
+        } else if compatible.get_cloned_str(k) is .Some(dev) {
+            if idx == 0u64 {
+                0x2000u32 + dev
+            } else {
+                let inf = if idx - 1u64 > 16u64 { 16u32 } else { low_u32(idx - 1u64) }
+                let sum = dev + inf * 0x100u32
+                0x3000u32 + (if sum > 0xFFFu32 { 0xFFFu32 } else { sum })
+            }
+        } else {
+            continue
+        }
+        if !has_best || score < best {
+            has_best = true
+            best = score
+        }
+        if score == 0u32 { break }
+    }
+    if has_best {
+        .Some(0xFF00_0000u32 | (model.feature.to_u32() << 16u32) | best)
+    } else {
+        .None
+    }
+}
+
+priv fn build_candidates(
+    mut state: SetupApiCoreState,
+    kind: u32,
+    flags_ex: u32,
+    excluded_class: bool,
+    hardware: Map<str, u32>,
+    compatible: Map<str, u32>,
+    has_installed: bool,
+    inst_path: str,
+    inst_sec: str,
+    inst_id: str,
+    models: [DriverModel],
+) -> Vec<DriverRecord> {
+    let seen: Set<(str, str, u32)> = Set.new()
+    let out: Vec<DriverRecord> = Vec.new()
+    let allow_excl = (flags_ex & DI_FLAGSEX_ALLOWEXCLUDEDDRVS) != 0u32
+    let no_merge = (flags_ex & DI_FLAGSEX_NO_CLASSLIST_NODE_MERGE) != 0u32
+    for i in 0u64..models.len() {
+        let model = models[i].clone()
+        if has_installed {
+            let id_ok = for j in 0u64..model.ids.len() {
+                if eq_ci(inst_id, model.ids[j]) { break true }
+            } else { false }
+            if !eq_ci(inst_path, model.source.path) || !eq_ci(inst_sec, model.section) || !id_ok {
+                continue
+            }
+        }
+        let excluded = excluded_class || model.excluded
+        if excluded && !allow_excl { continue }
+        let rank_opt = rank_model(model, hardware, compatible)
+        if kind == SPDIT_COMPATDRIVER && rank_opt.is_none() { continue }
+        let rank = rank_opt ?? std.u32.MAX
+        if kind == SPDIT_CLASSDRIVER && !no_merge {
+            if !seen.insert((ascii_lower(model.source.path), ascii_lower(model.description), rank)) {
+                continue
+            }
+        }
+        let dflags = if kind == SPDIT_CLASSDRIVER { DNF_CLASS_DRIVER } else { DNF_COMPATIBLE_DRIVER }
+        if excluded { dflags = dflags | DNF_EXCLUDEFROMLIST }
+        if has_installed { dflags = dflags | DNF_INSTALLEDDRIVER }
+        let cookie = alloc_cookie(mut state)
+        out.push(DriverRecord {
+            model
+            cookie
+            kind
+            rank
+            flags: dflags
+            private_data: 0u64
+        })
+    }
+    out
+}
+
+priv fn has_multiple_mfgs(list: [DriverRecord]) -> bool {
+    if list.len() < 2u64 { return false }
+    let first = list[0u64].model.manufacturer
+    for i in 1u64..list.len() {
+        if !eq_ci(first, list[i].model.manufacturer) { return true }
+    }
+    false
+}
+
+/// `SetupDiBuildDriverInfoList`.
+pub fn api_setup_di_build_driver_info_list(
+    mut state: SetupApiCoreState,
+    set: u64,
+    data_va: u64,
+    kind: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let q = match query_scope_va(set, data_va) {
+        .Ok(r) => r
+        .Err(e) => return drv_finish(e)
+    }
+    let scope = q.0
+    let has_data = q.1
+    let dbytes = q.2
+    let vc = validate_driver_kind(kind, has_data)
+    if vc != 0u32 { return drv_finish(vc) }
+    if !scope.has_class || guid_eq(scope.class_guid, GUID_ZERO) {
+        return drv_finish(ERROR_NO_ASSOCIATED_CLASS)
+    }
+    let flags = scope.flags
+    let flags_ex = scope.flags_ex
+    let use_from_class = kind == SPDIT_COMPATDRIVER && (flags & DI_COMPAT_FROM_CLASS) != 0u32
+    let from_class_models: Vec<DriverModel> = Vec.new()
+    if use_from_class {
+        if (flags & DI_DIDCLASS) == 0u32 { return drv_finish(ERROR_NO_CLASS_DRIVER_LIST) }
+        if state.driver_scope_index.lookup((set, scope.device_key)) is .Some(slot) {
+            for i in 0u64..state.driver_lists[slot].class_list.len() {
+                from_class_models.push(state.driver_lists[slot].class_list[i].model.clone())
+            }
+        }
+    } else if (flags_ex & (DI_FLAGSEX_DRIVERLIST_FROM_URL | DI_FLAGSEX_ALTPLATFORM_DRVSEARCH)) != 0u32 {
+        return drv_finish(ERROR_NOT_SUPPORTED)
+    }
+
+    let hardware: Map<str, u32> = if scope.has_device {
+        index_id_positions(SetupApiCoreHost.device_ids(set, scope.device_key, false).view_of())
+    } else {
+        Map.new()
+    }
+    let compatible: Map<str, u32> = if scope.has_device {
+        index_id_positions(SetupApiCoreHost.device_ids(set, scope.device_key, true).view_of())
+    } else {
+        Map.new()
+    }
+    let excluded_class = match (try SetupApiCoreHost.is_excluded_class(scope.class_guid)) {
+        .Ok(b) => b
+        .Err(e) => return drv_finish(e.code)
+    }
+    let scan_path = scope.driver_path.clone()
+    let eff_flags = flags
+    let has_installed = (flags_ex & DI_FLAGSEX_INSTALLEDDRIVER) != 0u32
+    let inst_path: str = ""
+    let inst_sec: str = ""
+    let inst_id: str = ""
+    if has_installed {
+        if !scope.has_device { return drv_finish(ERROR_INVALID_PARAMETER) }
+        let .Some(inf_name) = SetupApiCoreHost.device_driver_text(set, scope.device_key, 5u32) else {
+            return drv_finish(ERROR_NOT_SUPPORTED)
+        }
+        if str_contains_byte(inf_name, '/') || str_contains_byte(inf_name, '\\')
+            || str_contains_byte(inf_name, ':') || str_contains_byte(inf_name, '%')
+            || !ends_with_ci(inf_name, ".inf")
+        {
+            return drv_finish(ERROR_INVALID_DATA)
+        }
+        let .Some(sec) = SetupApiCoreHost.device_driver_text(set, scope.device_key, 6u32) else {
+            return drv_finish(ERROR_NOT_SUPPORTED)
+        }
+        let .Some(mid) = SetupApiCoreHost.device_driver_text(set, scope.device_key, 8u32) else {
+            return drv_finish(ERROR_NOT_SUPPORTED)
+        }
+        inst_path = "${SetupApiCoreHost.windows_dir()}\\inf\\${inf_name}"
+        inst_sec = sec
+        inst_id = mid
+        if scan_path.is_empty() {
+            scan_path = inst_path.clone()
+            eff_flags = eff_flags | DI_ENUMSINGLEINF
+        }
+    }
+    if state.active_searches.contains(set) { return drv_finish(ERROR_BUSY) }
+    let scookie = alloc_cookie(mut state)
+    state.active_searches.insert(set, ActiveSearch {
+        cookie: scookie
+        cancelled: false
+        owner_tid: SetupApiCoreHost.current_thread_id()
+    })
+    let models_res: Result<Vec<DriverModel>, u32> = if use_from_class {
+        .Ok(from_class_models)
+    } else {
+        let single = (eff_flags & DI_ENUMSINGLEINF) != 0u32
+        let recursive = (flags_ex & DI_FLAGSEX_RECURSIVESEARCH) != 0u32
+        let published = (flags_ex & DI_FLAGSEX_SEARCH_PUBLISHED_INFS) != 0u32 && scope.driver_path.is_empty()
+        driver_scan_search(scan_path, DriverScanOpts { single, recursive, published }, scope.class_guid)
+    }
+    let was_cancelled = match state.active_searches.lookup(set) {
+        .Some(s) => s.cancelled
+        .None => true
+    }
+    let _ = state.active_searches.remove(set)
+    if was_cancelled { return drv_finish(ERROR_CANCELLED) }
+    let models = match models_res {
+        .Ok(ms) => ms
+        .Err(e) => return drv_finish(e)
+    }
+    let found = build_candidates(mut state, kind, flags_ex, excluded_class, hardware, compatible, has_installed, inst_path, inst_sec, inst_id, models.view_of())
+    let cur_scope = match (try SetupApiCoreHost.query_driver_scope(set, has_data, dbytes)) {
+        .Ok(s) => s
+        .Err(e) => return drv_finish(e.code)
+    }
+    let slot = ensure_driver_scope_slot(mut state, set, cur_scope.device_key)
+    let cur_flags = cur_scope.flags
+    let cur_flags_ex = cur_scope.flags_ex
+    if (flags_ex & DI_FLAGSEX_APPENDDRIVERLIST) == 0u32 {
+        let nf = clear_driver_list(mut state, slot, kind, cur_flags, cur_flags_ex)
+        cur_flags = nf.0
+        cur_flags_ex = nf.1
+    }
+    if kind == SPDIT_CLASSDRIVER {
+        for i in 0u64..found.len() {
+            state.driver_lists[slot].class_list.push(found[i].clone())
+        }
+        cur_flags = cur_flags | DI_DIDCLASS
+        cur_flags_ex = cur_flags_ex | DI_FLAGSEX_DIDINFOLIST
+        if has_multiple_mfgs(state.driver_lists[slot].class_list.view_of()) {
+            cur_flags = cur_flags | DI_MULTMFGS
+        }
+    } else {
+        for i in 0u64..found.len() {
+            state.driver_lists[slot].compat_list.push(found[i].clone())
+        }
+        cur_flags = cur_flags | DI_DIDCOMPAT
+        cur_flags_ex = cur_flags_ex | DI_FLAGSEX_DIDCOMPATINFO
+    }
+    match (try SetupApiCoreHost.update_driver_scope_params(set, has_data, dbytes, cur_flags, cur_flags_ex, cur_scope.driver_path)) {
+        .Ok(()) => drv_finish(ERROR_SUCCESS)
+        .Err(e) => drv_finish(e.code)
+    }
+}
+
+priv fn select_best_in_scope(
+    mut state: SetupApiCoreState,
+    set: u64,
+    has_data: bool,
+    dbytes: [u8; 32],
+) -> u32 needs { SetupApiCoreHost } {
+    if !has_data { return ERROR_INVALID_PARAMETER }
+    let scope = match (try SetupApiCoreHost.query_driver_scope(set, has_data, dbytes)) {
+        .Ok(s) => s
+        .Err(e) => return e.code
+    }
+    let slot = ensure_driver_scope_slot(mut state, set, scope.device_key)
+    let has_best = false
+    let best_cookie: u64 = 0u64
+    let best_rank: u32 = 0u32
+    let best_date: u64 = 0u64
+    let best_ver: u64 = 0u64
+    for i in 0u64..state.driver_lists[slot].compat_list.len() {
+        let d = state.driver_lists[slot].compat_list[i].clone()
+        if (d.flags & DNF_BAD_DRIVER) != 0u32 { continue }
+        let better = if !has_best {
+            true
+        } else if d.rank != best_rank {
+            d.rank < best_rank
+        } else if d.model.date != best_date {
+            d.model.date > best_date
+        } else {
+            d.model.version > best_ver
+        }
+        if better {
+            has_best = true
+            best_cookie = d.cookie
+            best_rank = d.rank
+            best_date = d.model.date
+            best_ver = d.model.version
+        }
+    }
+    if !has_best { return ERROR_NO_COMPAT_DRIVERS }
+    state.driver_lists[slot].selected = .Some((SPDIT_COMPATDRIVER, best_cookie))
+    ERROR_SUCCESS
+}
+
+/// `SetupDiSelectBestCompatDrv`.
+pub fn api_setup_di_select_best_compat_drv(
+    mut state: SetupApiCoreState,
+    set: u64,
+    data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let pair = match read_devinfo_bytes(data_va) {
+        .Ok(p) => p
+        .Err(e) => return drv_finish(e)
+    }
+    drv_finish(select_best_in_scope(mut state, set, pair.0, pair.1))
+}
+
+priv fn check_drvinfo_buf(
+    info_va: u64,
+    wide: bool,
+    write: bool,
+) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if info_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    if !mem_accessible(info_va, 4u64, false) { return .Err(ERROR_INVALID_USER_BUFFER) }
+    let unit: u64 = if wide { 2u64 } else { 1u64 }
+    let v1 = 16u64 + 3u64 * DRV_LINE_LEN * unit
+    let .Some(sz32) = guest_read_u32(info_va) else { return .Err(ERROR_INVALID_USER_BUFFER) }
+    let sz = sz32.to_u64()
+    if (sz == v1 || sz == v1 + 16u64) && mem_accessible(info_va, sz, write) {
+        .Ok(sz > v1)
+    } else {
+        .Err(ERROR_INVALID_USER_BUFFER)
+    }
+}
+
+priv fn encode_fixed_field(text: str, units: u64, wide: bool) -> Result<Vec<u8>, u32> {
+    let bytes = encode_text_units_bytes(text, wide)
+    let cap = units * (if wide { 2u64 } else { 1u64 })
+    if bytes.len() >= cap { return .Err(ERROR_INSUFFICIENT_BUFFER) }
+    if cap > bytes.len() { bytes.resize_u8(cap, 0u8) }
+    .Ok(bytes)
+}
+
+priv fn read_fixed_field(
+    va: u64,
+    units: u64,
+    wide: bool,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys } {
+    if wide {
+        let out: Vec<u16> = Vec.new()
+        for i in 0u64..units {
+            let .Some(u) = guest_read_u16(va + i * 2u64) else { return .Err(ERROR_INVALID_PARAMETER) }
+            if u == 0u16 { return .Ok(wide_units_to_str(out.view_of())) }
+            out.push(u)
+        }
+    } else {
+        let out: Vec<u8> = Vec.new()
+        let b: [u8; 1] = [0u8; 1]
+        for i in 0u64..units {
+            if !guest_read_exact(va + i, mut b) { return .Err(ERROR_INVALID_PARAMETER) }
+            if b[0u64] == 0u8 { return .Ok(bytes_to_str_lossy_or_clone(out.view_of())) }
+            out.push(b[0u64])
+        }
+    }
+    .Err(ERROR_INVALID_PARAMETER)
+}
+
+priv fn write_drvinfo_record(
+    out_va: u64,
+    wide: bool,
+    rec: DriverRecord,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let v2 = match check_drvinfo_buf(out_va, wide, true) {
+        .Ok(b) => b
+        .Err(e) => return e
+    }
+    let f0 = match encode_fixed_field(rec.model.description, DRV_LINE_LEN, wide) {
+        .Ok(b) => b
+        .Err(e) => return e
+    }
+    let f1 = match encode_fixed_field(rec.model.manufacturer, DRV_LINE_LEN, wide) {
+        .Ok(b) => b
+        .Err(e) => return e
+    }
+    let f2 = match encode_fixed_field(rec.model.source.provider, DRV_LINE_LEN, wide) {
+        .Ok(b) => b
+        .Err(e) => return e
+    }
+    let _ = guest_write_u32(out_va + 4u64, rec.kind)
+    let _ = guest_write_u64(out_va + 8u64, rec.cookie)
+    let pos = out_va + 16u64
+    let _ = guest_write_exact(pos, f0.view_of())
+    pos += f0.len()
+    let _ = guest_write_exact(pos, f1.view_of())
+    pos += f1.len()
+    let _ = guest_write_exact(pos, f2.view_of())
+    pos += f2.len()
+    if v2 {
+        let _ = guest_write_u64(pos, rec.model.date)
+        let _ = guest_write_u64(pos + 8u64, rec.model.version)
+    }
+    ERROR_SUCCESS
+}
+
+priv fn lookup_drvinfo_rec(
+    state: SetupApiCoreState,
+    slot: u64,
+    has_data: bool,
+    info_va: u64,
+    wide: bool,
+) -> Result<(u32, u64), u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if check_drvinfo_buf(info_va, wide, false) is .Err(e) { return .Err(e) }
+    let kind = guest_read_u32(info_va + 4u64) ?? 0u32
+    let vc = validate_driver_kind(kind, has_data)
+    if vc != 0u32 { return .Err(vc) }
+    let cookie = guest_read_u64(info_va + 8u64) ?? 0u64
+    match find_driver_record_idx(state, slot, kind, cookie) {
+        .Some(idx) => .Ok((kind, idx))
+        .None => .Err(ERROR_INVALID_PARAMETER)
+    }
+}
+
+priv fn get_record_clone(state: SetupApiCoreState, slot: u64, kind: u32, idx: u64) -> DriverRecord {
+    if kind == SPDIT_CLASSDRIVER {
+        state.driver_lists[slot].class_list[idx].clone()
+    } else {
+        state.driver_lists[slot].compat_list[idx].clone()
+    }
+}
+
+/// `SetupDiEnumDriverInfoA` / `W`.
+pub fn api_setup_di_enum_driver_info(
+    state: SetupApiCoreState,
+    set: u64,
+    data_va: u64,
+    kind: u32,
+    index: u32,
+    info_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let q = match query_scope_va(set, data_va) {
+        .Ok(r) => r
+        .Err(e) => return drv_finish(e)
+    }
+    let vc = validate_driver_kind(kind, q.1)
+    if vc != 0u32 { return drv_finish(vc) }
+    let .Some(slot) = state.driver_scope_index.lookup((set, q.0.device_key)) else {
+        return drv_finish(ERROR_NO_MORE_ITEMS)
+    }
+    let len = if kind == SPDIT_CLASSDRIVER {
+        state.driver_lists[slot].class_list.len()
+    } else {
+        state.driver_lists[slot].compat_list.len()
+    }
+    if index.to_u64() >= len { return drv_finish(ERROR_NO_MORE_ITEMS) }
+    let rec = get_record_clone(state, slot, kind, index.to_u64())
+    drv_finish(write_drvinfo_record(info_va, wide, rec))
+}
+
+/// `SetupDiGetSelectedDriverA` / `W`.
+pub fn api_setup_di_get_selected_driver(
+    state: SetupApiCoreState,
+    set: u64,
+    data_va: u64,
+    info_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let q = match query_scope_va(set, data_va) {
+        .Ok(r) => r
+        .Err(e) => return drv_finish(e)
+    }
+    let .Some(slot) = state.driver_scope_index.lookup((set, q.0.device_key)) else {
+        return drv_finish(ERROR_NO_DRIVER_SELECTED)
+    }
+    let .Some(sel) = state.driver_lists[slot].selected else {
+        return drv_finish(ERROR_NO_DRIVER_SELECTED)
+    }
+    let .Some(idx) = find_driver_record_idx(state, slot, sel.0, sel.1) else {
+        return drv_finish(ERROR_NO_DRIVER_SELECTED)
+    }
+    drv_finish(write_drvinfo_record(info_va, wide, get_record_clone(state, slot, sel.0, idx)))
+}
+
+/// `SetupDiSetSelectedDriverA` / `W`.
+pub fn api_setup_di_set_selected_driver(
+    mut state: SetupApiCoreState,
+    set: u64,
+    data_va: u64,
+    info_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let q = match query_scope_va(set, data_va) {
+        .Ok(r) => r
+        .Err(e) => return drv_finish(e)
+    }
+    let slot = ensure_driver_scope_slot(mut state, set, q.0.device_key)
+    if info_va == 0u64 {
+        state.driver_lists[slot].selected = .None
+        return drv_finish(ERROR_SUCCESS)
+    }
+    if check_drvinfo_buf(info_va, wide, false) is .Err(e) { return drv_finish(e) }
+    let kind = guest_read_u32(info_va + 4u64) ?? 0u32
+    let vc = validate_driver_kind(kind, q.1)
+    if vc != 0u32 { return drv_finish(vc) }
+    let cookie = guest_read_u64(info_va + 8u64) ?? 0u64
+    if cookie == 0u64 {
+        let unit: u64 = if wide { 2u64 } else { 1u64 }
+        let desc = match read_fixed_field(info_va + 16u64, DRV_LINE_LEN, wide) {
+            .Ok(s) => ascii_lower(s)
+            .Err(e) => return drv_finish(e)
+        }
+        let prov = match read_fixed_field(info_va + 16u64 + 2u64 * DRV_LINE_LEN * unit, DRV_LINE_LEN, wide) {
+            .Ok(s) => ascii_lower(s)
+            .Err(e) => return drv_finish(e)
+        }
+        let found: Option<u64> = .None
+        let len = if kind == SPDIT_CLASSDRIVER {
+            state.driver_lists[slot].class_list.len()
+        } else {
+            state.driver_lists[slot].compat_list.len()
+        }
+        for i in 0u64..len {
+            let rec = get_record_clone(state, slot, kind, i)
+            if ascii_lower(rec.model.description) == desc && ascii_lower(rec.model.source.provider) == prov {
+                found = .Some(rec.cookie)
+                break
+            }
+        }
+        let .Some(matched) = found else { return drv_finish(ERROR_INVALID_PARAMETER) }
+        if !mem_accessible(info_va + 8u64, 8u64, true) { return drv_finish(ERROR_INVALID_USER_BUFFER) }
+        let _ = guest_write_u64(info_va + 8u64, matched)
+        cookie = matched
+    } else if find_driver_record_idx(state, slot, kind, cookie).is_none() {
+        return drv_finish(ERROR_INVALID_PARAMETER)
+    }
+    state.driver_lists[slot].selected = .Some((kind, cookie))
+    drv_finish(ERROR_SUCCESS)
+}
+
+/// `SetupDiGetDriverInfoDetailA` / `W`.
+pub fn api_setup_di_get_driver_info_detail(
+    state: SetupApiCoreState,
+    set: u64,
+    data_va: u64,
+    info_va: u64,
+    out_va: u64,
+    cap: u32,
+    required_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let q = match query_scope_va(set, data_va) {
+        .Ok(r) => r
+        .Err(e) => return drv_finish(e)
+    }
+    let .Some(slot) = state.driver_scope_index.lookup((set, q.0.device_key)) else {
+        return drv_finish(ERROR_INVALID_PARAMETER)
+    }
+    let loc = match lookup_drvinfo_rec(state, slot, q.1, info_va, wide) {
+        .Ok(p) => p
+        .Err(e) => return drv_finish(e)
+    }
+    let rec = get_record_clone(state, slot, loc.0, loc.1)
+    let unit: u64 = if wide { 2u64 } else { 1u64 }
+    let header = 32u64 + unit * (2u64 * DRV_LINE_LEN + MAX_PATH_CHARS)
+    let cb_size = (header + unit + 7u64) & ~7u64
+    if out_va == 0u64 {
+        if cap != 0u32 { return drv_finish(ERROR_INVALID_USER_BUFFER) }
+    } else {
+        if cap.to_u64() < cb_size || !mem_accessible(out_va, cb_size, true) {
+            return drv_finish(ERROR_INVALID_USER_BUFFER)
+        }
+        let .Some(cb_got) = guest_read_u32(out_va) else { return drv_finish(ERROR_INVALID_USER_BUFFER) }
+        if cb_got.to_u64() != cb_size { return drv_finish(ERROR_INVALID_USER_BUFFER) }
+    }
+    let f0 = match encode_fixed_field(rec.model.section, DRV_LINE_LEN, wide) {
+        .Ok(b) => b
+        .Err(e) => return drv_finish(e)
+    }
+    let f1 = match encode_fixed_field(rec.model.source.path, MAX_PATH_CHARS, wide) {
+        .Ok(b) => b
+        .Err(e) => return drv_finish(e)
+    }
+    let f2 = match encode_fixed_field(rec.model.description, DRV_LINE_LEN, wide) {
+        .Ok(b) => b
+        .Err(e) => return drv_finish(e)
+    }
+    let ids = std.bytes.Bytes.new()
+    let needed = header + unit
+    let offset: u64 = 0u64
+    for i in 0u64..rec.model.ids.len() {
+        let id = rec.model.ids[i]
+        let ulen = text_unit_len(id, wide)
+        let .Ok(next) = (try port_bytes.checked_add_u64(needed, (ulen + 1u64) * unit)) else {
+            return drv_finish(ERROR_INSUFFICIENT_BUFFER)
+        }
+        needed = next
+        if needed <= cap.to_u64() {
+            if i == 1u64 { offset = ids.len() / unit }
+            if wide {
+                port_bytes.encode_utf16_le_into(id, mut ids)
+                ids.push_u16_le(0u16)
+            } else {
+                ids.push_str(id)
+                ids.push_byte(0u8)
+            }
+        }
+    }
+    if wide { ids.push_u16_le(0u16) } else { ids.push_byte(0u8) }
+    let compat_len: u64 = if offset > 0u64 { ids.len() / unit - offset } else { 0u64 }
+    let min_need = if needed > cb_size { needed } else { cb_size }
+    let .Some(need32) = u64_to_u32(min_need) else { return drv_finish(ERROR_INSUFFICIENT_BUFFER) }
+    if out_va != 0u64 && !mem_accessible(out_va, header + ids.len(), true) {
+        return drv_finish(ERROR_INVALID_USER_BUFFER)
+    }
+    if required_va != 0u64 {
+        if !mem_accessible(required_va, 4u64, true) || !guest_write_u32(required_va, need32) {
+            return drv_finish(ERROR_INVALID_PARAMETER)
+        }
+    }
+    if out_va == 0u64 { return drv_finish(ERROR_SUCCESS) }
+    let _ = guest_write_u64(out_va + 4u64, rec.model.source.modified)
+    let _ = guest_write_u32(out_va + 12u64, low_u32(offset))
+    let _ = guest_write_u32(out_va + 16u64, low_u32(compat_len))
+    let _ = guest_write_u64(out_va + 24u64, 0u64)
+    let pos = out_va + 32u64
+    let _ = guest_write_exact(pos, f0.view_of())
+    pos += f0.len()
+    let _ = guest_write_exact(pos, f1.view_of())
+    pos += f1.len()
+    let _ = guest_write_exact(pos, f2.view_of())
+    pos += f2.len()
+    let _ = guest_write_exact(pos, ids.view_of())
+    if cap < need32 { return drv_finish(ERROR_INSUFFICIENT_BUFFER) }
+    drv_finish(ERROR_SUCCESS)
+}
+
+/// `SetupDiGetDriverInstallParamsA` / `W`.
+pub fn api_setup_di_get_driver_install_params(
+    state: SetupApiCoreState,
+    set: u64,
+    data_va: u64,
+    info_va: u64,
+    out_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let q = match query_scope_va(set, data_va) {
+        .Ok(r) => r
+        .Err(e) => return drv_finish(e)
+    }
+    let .Some(slot) = state.driver_scope_index.lookup((set, q.0.device_key)) else {
+        return drv_finish(ERROR_INVALID_PARAMETER)
+    }
+    let loc = match lookup_drvinfo_rec(state, slot, q.1, info_va, wide) {
+        .Ok(p) => p
+        .Err(e) => return drv_finish(e)
+    }
+    if !mem_accessible(out_va, DRV_PARAMS_SIZE.to_u64(), true) {
+        return drv_finish(ERROR_INVALID_USER_BUFFER)
+    }
+    let .Some(cb) = guest_read_u32(out_va) else { return drv_finish(ERROR_INVALID_USER_BUFFER) }
+    if cb != DRV_PARAMS_SIZE { return drv_finish(ERROR_INVALID_USER_BUFFER) }
+    let rec = get_record_clone(state, slot, loc.0, loc.1)
+    let _ = guest_write_u32(out_va + 4u64, rec.rank)
+    let _ = guest_write_u32(out_va + 8u64, rec.flags)
+    let _ = guest_write_u64(out_va + 16u64, rec.private_data)
+    let _ = guest_write_u32(out_va + 24u64, 0u32)
+    drv_finish(ERROR_SUCCESS)
+}
+
+/// `SetupDiSetDriverInstallParamsA` / `W`.
+pub fn api_setup_di_set_driver_install_params(
+    mut state: SetupApiCoreState,
+    set: u64,
+    data_va: u64,
+    info_va: u64,
+    input_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let q = match query_scope_va(set, data_va) {
+        .Ok(r) => r
+        .Err(e) => return drv_finish(e)
+    }
+    let .Some(slot) = state.driver_scope_index.lookup((set, q.0.device_key)) else {
+        return drv_finish(ERROR_INVALID_PARAMETER)
+    }
+    let loc = match lookup_drvinfo_rec(state, slot, q.1, info_va, wide) {
+        .Ok(p) => p
+        .Err(e) => return drv_finish(e)
+    }
+    if !mem_accessible(input_va, DRV_PARAMS_SIZE.to_u64(), false) {
+        return drv_finish(ERROR_INVALID_USER_BUFFER)
+    }
+    let .Some(cb) = guest_read_u32(input_va) else { return drv_finish(ERROR_INVALID_USER_BUFFER) }
+    if cb != DRV_PARAMS_SIZE { return drv_finish(ERROR_INVALID_USER_BUFFER) }
+    let flags = guest_read_u32(input_va + 8u64) ?? 0u32
+    let rank = guest_read_u32(input_va + 4u64) ?? 0u32
+    let priv_data = guest_read_u64(input_va + 16u64) ?? 0u64
+    let rsv = guest_read_u32(input_va + 24u64) ?? 0u32
+    let rec = get_record_clone(state, slot, loc.0, loc.1)
+    let writable = DNF_BAD_DRIVER | DNF_EXCLUDEFROMLIST
+    if (flags & ~writable) != (rec.flags & ~writable) || rank != rec.rank || rsv != 0u32 {
+        return drv_finish(ERROR_INVALID_PARAMETER)
+    }
+    if loc.0 == SPDIT_CLASSDRIVER {
+        state.driver_lists[slot].class_list[loc.1].flags = flags
+        state.driver_lists[slot].class_list[loc.1].private_data = priv_data
+    } else {
+        state.driver_lists[slot].compat_list[loc.1].flags = flags
+        state.driver_lists[slot].compat_list[loc.1].private_data = priv_data
+    }
+    drv_finish(ERROR_SUCCESS)
+}
+
+priv fn format_choice_text(model: DriverModel, index: u64, total: u64) -> Result<str, u32> {
+    let fields: [str; 4] = [model.description.clone(), model.manufacturer.clone(), model.source.provider.clone(), model.source.path.clone()]
+    for i in 0u64..4u64 {
+        if win32_rt_base.utf16_code_unit_len(fields[i]) > MAX_PATH_CHARS || str_has_control(fields[i]) {
+            return .Err(ERROR_INVALID_DATA)
+        }
+    }
+    .Ok("Select this driver? (${index + 1u64} of ${total})\n${model.description}\nManufacturer: ${model.manufacturer}\nProvider: ${model.source.provider}\nINF: ${model.source.path}")
+}
+
+priv fn validate_oem_choice(choice: OemDiskChoice) -> u32 needs { SetupApiCoreHost } {
+    if choice.path.is_empty() || str_contains_byte(choice.path, '%') {
+        return ERROR_INVALID_PARAMETER
+    }
+    let abs = SetupApiCoreHost.path_absolute(choice.path)
+    if win32_rt_base.utf16_code_unit_len(abs) >= MAX_PATH_CHARS { return ERROR_INVALID_PARAMETER }
+    if choice.single_inf {
+        if !ends_with_ci(abs, ".inf") { return ERROR_INVALID_PARAMETER }
+        if host_stat_regular_mapped(abs).is_err() { return ERROR_INVALID_PARAMETER }
+    } else {
+        if !is_valid_mapped_guest_path(abs) { return ERROR_INVALID_PARAMETER }
+        match (try SetupApiCoreHost.stat_mapped(abs, true)) {
+            .Ok(st) if st.is_dir => {}
+            _ => return ERROR_INVALID_PARAMETER
+        }
+    }
+    ERROR_SUCCESS
+}
+
+/// `SetupDiAskForOEMDisk`.
+pub fn api_setup_di_ask_for_oem_disk(
+    mut state: SetupApiCoreState,
+    set: u64,
+    data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let q = match query_scope_va(set, data_va) {
+        .Ok(r) => r
+        .Err(e) => return drv_finish(e)
+    }
+    let before = q.0
+    if state.oem_prompt_active { return drv_finish(ERROR_BUSY) }
+    let werr = SetupApiCoreHost.validate_owner_window(before.parent)
+    if werr != 0u32 { return drv_finish(werr) }
+    if SetupApiCoreHost.non_interactive_mode() || (before.flags & DI_QUIETINSTALL) != 0u32 {
+        return drv_finish(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+    }
+    state.oem_prompt_active = true
+    let pres = try SetupApiCoreHost.prompt_oem_disk(before.flags, before.parent, before.driver_path)
+    state.oem_prompt_active = false
+    let choice = match pres {
+        .Ok(c) => c
+        .Err(e) => return drv_finish(e.code)
+    }
+    let vc = validate_oem_choice(choice.clone())
+    if vc != 0u32 { return drv_finish(vc) }
+    let werr2 = SetupApiCoreHost.validate_owner_window(before.parent)
+    if werr2 != 0u32 { return drv_finish(werr2) }
+    if SetupApiCoreHost.non_interactive_mode() {
+        return drv_finish(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+    }
+    let q2 = match query_scope_va(set, data_va) {
+        .Ok(r) => r
+        .Err(e) => return drv_finish(e)
+    }
+    if q2.1 != q.1 || !bytes32_eq(q2.2, q.2)
+        || q2.0.flags != before.flags || q2.0.parent != before.parent || q2.0.driver_path != before.driver_path
+    {
+        return drv_finish(ERROR_INVALID_PARAMETER)
+    }
+    let nf = if choice.single_inf { before.flags | DI_ENUMSINGLEINF } else { before.flags & ~DI_ENUMSINGLEINF }
+    match (try SetupApiCoreHost.update_driver_scope_params(set, q.1, q.2, nf, before.flags_ex, choice.path)) {
+        .Ok(()) => drv_finish(ERROR_SUCCESS)
+        .Err(e) => drv_finish(e.code)
+    }
+}
+
+priv fn bytes32_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    for i in 0u64..32u64 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn collect_select_choices(
+    flags: u32,
+    has_data: bool,
+    class_list: [DriverRecord],
+    compat_list: [DriverRecord],
+) -> Result<Vec<(u32, u64, DriverModel)>, u32> {
+    let show = flags & (DI_SHOWCOMPAT | DI_SHOWCLASS)
+    let out: Vec<(u32, u64, DriverModel)> = Vec.new()
+    if has_data && (show == 0u32 || (show & DI_SHOWCOMPAT) != 0u32) {
+        for i in 0u64..compat_list.len() {
+            let d = compat_list[i].clone()
+            if (d.flags & (DNF_BAD_DRIVER | DNF_EXCLUDEFROMLIST)) == 0u32 {
+                if out.len() >= MAX_SELECT_CHOICES { return .Err(ERROR_NOT_SUPPORTED) }
+                out.push((SPDIT_COMPATDRIVER, d.cookie, d.model))
+            }
+        }
+    }
+    if !(show == 0u32 && out.len() > 0u64) && (show == 0u32 || (show & DI_SHOWCLASS) != 0u32) {
+        for i in 0u64..class_list.len() {
+            let d = class_list[i].clone()
+            if (d.flags & (DNF_BAD_DRIVER | DNF_EXCLUDEFROMLIST)) == 0u32 {
+                if out.len() >= MAX_SELECT_CHOICES { return .Err(ERROR_NOT_SUPPORTED) }
+                out.push((SPDIT_CLASSDRIVER, d.cookie, d.model))
+            }
+        }
+    }
+    .Ok(out)
+}
+
+priv fn snapshot_cookies(list: [DriverRecord]) -> Vec<(u64, u32, u32, u64)> {
+    let out: Vec<(u64, u32, u32, u64)> = Vec.with_capacity(list.len())
+    for i in 0u64..list.len() {
+        let d = list[i].clone()
+        out.push((d.cookie, d.rank, d.flags, d.private_data))
+    }
+    out
+}
+
+priv fn cookies_eq(a: [(u64, u32, u32, u64)], b: [(u64, u32, u32, u64)]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i].0 != b[i].0 || a[i].1 != b[i].1 || a[i].2 != b[i].2 || a[i].3 != b[i].3 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn opt_sel_eq(a: Option<(u32, u64)>, b: Option<(u32, u64)>) -> bool {
+    match a {
+        .None => b.is_none()
+        .Some(pa) => match b {
+            .None => false
+            .Some(pb) => pa.0 == pb.0 && pa.1 == pb.1
+        }
+    }
+}
+
+/// `SetupDiSelectDevice`.
+pub fn api_setup_di_select_device(
+    mut state: SetupApiCoreState,
+    set: u64,
+    data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let tid = SetupApiCoreHost.current_thread_id()
+    if !state.selecting_threads.insert(tid) { return drv_finish(ERROR_BUSY) }
+    let rc = select_device_inner(mut state, set, data_va)
+    let _ = state.selecting_threads.remove(tid)
+    drv_finish(rc)
+}
+
+priv fn select_device_inner(
+    mut state: SetupApiCoreState,
+    set: u64,
+    data_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if data_va != 0u64 && !mem_accessible(data_va, 32u64, true) { return ERROR_INVALID_USER_BUFFER }
+    let q = match query_scope_va(set, data_va) {
+        .Ok(r) => r
+        .Err(e) => return e
+    }
+    let before = q.0
+    if !before.has_class || guid_eq(before.class_guid, GUID_ZERO) { return ERROR_NO_ASSOCIATED_CLASS }
+    if (before.flags & DI_QUIETINSTALL) != 0u32 || SetupApiCoreHost.non_interactive_mode() {
+        return ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION
+    }
+    if (before.flags & (DI_SHOWOEM | DI_USECI_SELECTSTRINGS)) != 0u32 { return ERROR_NOT_SUPPORTED }
+    let slot = ensure_driver_scope_slot(mut state, set, before.device_key)
+    let choices = match collect_select_choices(before.flags, q.1, state.driver_lists[slot].class_list.view_of(), state.driver_lists[slot].compat_list.view_of()) {
+        .Ok(c) => c
+        .Err(e) => return e
+    }
+    if choices.len() == 0u64 {
+        if !before.driver_path.is_empty() { return ERROR_DI_BAD_PATH }
+        if (before.flags & (DI_SHOWCOMPAT | DI_SHOWCLASS)) == DI_SHOWCOMPAT {
+            return ERROR_NO_COMPAT_DRIVERS
+        }
+        return ERROR_NO_CLASS_DRIVER_LIST
+    }
+    let prev_sel = state.driver_lists[slot].selected
+    let cc0 = snapshot_cookies(state.driver_lists[slot].class_list.view_of())
+    let mc0 = snapshot_cookies(state.driver_lists[slot].compat_list.view_of())
+    for i in 0u64..choices.len() {
+        let body = match format_choice_text(choices[i].2.clone(), i, choices.len()) {
+            .Ok(b) => b
+            .Err(e) => return e
+        }
+        let accepted = match (try SetupApiCoreHost.present_driver_prompt(before.parent, body)) {
+            .Ok(b) => b
+            .Err(e) => return e.code
+        }
+        if data_va != 0u64 && !mem_accessible(data_va, 32u64, true) { return ERROR_INVALID_USER_BUFFER }
+        let q2 = match query_scope_va(set, data_va) {
+            .Ok(r) => r
+            .Err(e) => return e
+        }
+        let slot2 = ensure_driver_scope_slot(mut state, set, q2.0.device_key)
+        let same = q2.0.device_key == before.device_key
+            && q2.1 == q.1 && bytes32_eq(q2.2, q.2)
+            && guid_eq(q2.0.class_guid, before.class_guid)
+            && q2.0.flags == before.flags && q2.0.parent == before.parent
+            && opt_sel_eq(state.driver_lists[slot2].selected, prev_sel)
+            && cookies_eq(cc0.view_of(), snapshot_cookies(state.driver_lists[slot2].class_list.view_of()).view_of())
+            && cookies_eq(mc0.view_of(), snapshot_cookies(state.driver_lists[slot2].compat_list.view_of()).view_of())
+        if !same { return ERROR_INVALID_PARAMETER }
+        if accepted {
+            if q.1 && !guest_write_exact(data_va + 4u64, before.class_guid) {
+                return ERROR_INVALID_USER_BUFFER
+            }
+            state.driver_lists[slot2].selected = .Some((choices[i].0, choices[i].1))
+            return ERROR_SUCCESS
+        }
+    }
+    ERROR_CANCELLED
+}
+
+priv fn check_no_registered_installer(set: u64, scope: DriverScopeInfo) -> u32 needs { SetupApiCoreHost } {
+    let has_inst = if scope.has_device {
+        match (try SetupApiCoreHost.has_device_installer(set, scope.device_key)) {
+            .Ok(b) => b
+            .Err(e) => return e.code
+        }
+    } else {
+        match (try SetupApiCoreHost.has_class_installer(scope.class_guid)) {
+            .Ok(b) => b
+            .Err(e) => return e.code
+        }
+    }
+    if has_inst { ERROR_CALL_NOT_IMPLEMENTED } else { ERROR_SUCCESS }
+}
+
+/// `SetupDiSelectOEMDrv`.
+pub fn api_setup_di_select_oem_drv(
+    mut state: SetupApiCoreState,
+    parent: u64,
+    set: u64,
+    data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let tid = SetupApiCoreHost.current_thread_id()
+    if !state.selecting_threads.insert(tid) { return drv_finish(ERROR_BUSY) }
+    let rc = select_oem_drv_inner(mut state, parent, set, data_va)
+    let _ = state.selecting_threads.remove(tid)
+    drv_finish(rc)
+}
+
+priv fn select_oem_drv_inner(
+    mut state: SetupApiCoreState,
+    parent: u64,
+    set: u64,
+    data_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if data_va != 0u64 && !mem_accessible(data_va, 32u64, true) { return ERROR_INVALID_USER_BUFFER }
+    let q = match query_scope_va(set, data_va) {
+        .Ok(r) => r
+        .Err(e) => return e
+    }
+    let before = q.0
+    if !before.has_class || guid_eq(before.class_guid, GUID_ZERO) { return ERROR_NO_ASSOCIATED_CLASS }
+    let eff_parent = if parent != 0u64 { parent } else { before.parent }
+    let werr = SetupApiCoreHost.validate_owner_window(eff_parent)
+    if werr != 0u32 { return werr }
+    if SetupApiCoreHost.non_interactive_mode() || (before.flags & DI_QUIETINSTALL) != 0u32 {
+        return ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION
+    }
+    if (before.flags & DI_NODI_DEFAULTACTION) != 0u32 { return ERROR_DI_DO_DEFAULT }
+    if (before.flags & DI_USECI_SELECTSTRINGS) != 0u32
+        || (before.flags_ex & (DI_FLAGSEX_DRIVERLIST_FROM_URL | DI_FLAGSEX_ALTPLATFORM_DRVSEARCH)) != 0u32
+    {
+        return ERROR_NOT_SUPPORTED
+    }
+    let ic = check_no_registered_installer(set, before)
+    if ic != 0u32 { return ic }
+    if state.oem_prompt_active { return ERROR_BUSY }
+    let slot0 = ensure_driver_scope_slot(mut state, set, before.device_key)
+    let prev_sel = state.driver_lists[slot0].selected
+    let cc0 = snapshot_cookies(state.driver_lists[slot0].class_list.view_of())
+    let mc0 = snapshot_cookies(state.driver_lists[slot0].compat_list.view_of())
+
+    state.oem_prompt_active = true
+    let pres = try SetupApiCoreHost.prompt_oem_disk(before.flags, eff_parent, before.driver_path)
+    state.oem_prompt_active = false
+    let choice = match pres {
+        .Ok(c) => c
+        .Err(e) => return e.code
+    }
+    let vc = validate_oem_choice(choice.clone())
+    if vc != 0u32 { return vc }
+    let re1 = revalidate_oem_snapshot(state, set, data_va, eff_parent, before, q.1, q.2, prev_sel, cc0.view_of(), mc0.view_of())
+    if re1 != 0u32 { return re1 }
+
+    if state.active_searches.contains(set) { return ERROR_BUSY }
+    let scookie = alloc_cookie(mut state)
+    state.active_searches.insert(set, ActiveSearch { cookie: scookie, cancelled: false, owner_tid: SetupApiCoreHost.current_thread_id() })
+    let models_res = driver_scan_search(choice.path, DriverScanOpts { single: choice.single_inf, recursive: (before.flags_ex & DI_FLAGSEX_RECURSIVESEARCH) != 0u32, published: false }, before.class_guid)
+    let cancelled = match state.active_searches.lookup(set) { .Some(s) => s.cancelled, .None => true }
+    let _ = state.active_searches.remove(set)
+    if cancelled { return ERROR_CANCELLED }
+    let models = match models_res {
+        .Ok(ms) => ms
+        .Err(e) => return e
+    }
+    let hardware: Map<str, u32> = if before.has_device {
+        index_id_positions(SetupApiCoreHost.device_ids(set, before.device_key, false).view_of())
+    } else {
+        Map.new()
+    }
+    let compatible: Map<str, u32> = if before.has_device {
+        index_id_positions(SetupApiCoreHost.device_ids(set, before.device_key, true).view_of())
+    } else {
+        Map.new()
+    }
+    let excl_cls = match (try SetupApiCoreHost.is_excluded_class(before.class_guid)) {
+        .Ok(b) => b
+        .Err(e) => return e.code
+    }
+    let scan_fex = before.flags_ex & ~DI_FLAGSEX_INSTALLEDDRIVER
+    let staged_class = build_candidates(mut state, SPDIT_CLASSDRIVER, scan_fex, excl_cls, hardware, compatible, false, "", "", "", models.view_of())
+    let staged_compat: Vec<DriverRecord> = if before.has_device {
+        build_candidates(mut state, SPDIT_COMPATDRIVER, scan_fex, excl_cls, hardware, compatible, false, "", "", "", models.view_of())
+    } else {
+        Vec.new()
+    }
+    let choices = match collect_select_choices(before.flags, q.1, staged_class.view_of(), staged_compat.view_of()) {
+        .Ok(c) => c
+        .Err(e) => return e
+    }
+    if choices.len() == 0u64 { return ERROR_DI_BAD_PATH }
+
+    for i in 0u64..choices.len() {
+        let body = match format_choice_text(choices[i].2.clone(), i, choices.len()) {
+            .Ok(b) => b
+            .Err(e) => return e
+        }
+        let accepted = match (try SetupApiCoreHost.present_driver_prompt(eff_parent, body)) {
+            .Ok(b) => b
+            .Err(e) => return e.code
+        }
+        let re2 = revalidate_oem_snapshot(state, set, data_va, eff_parent, before, q.1, q.2, prev_sel, cc0.view_of(), mc0.view_of())
+        if re2 != 0u32 { return re2 }
+        if accepted {
+            if q.1 && !guest_write_exact(data_va + 4u64, before.class_guid) {
+                return ERROR_INVALID_USER_BUFFER
+            }
+            let nf = before.flags & ~(DI_COMPAT_FROM_CLASS | DI_MULTMFGS | DI_DIDCOMPAT)
+            nf = if choice.single_inf { nf | DI_ENUMSINGLEINF } else { nf & ~DI_ENUMSINGLEINF }
+            nf = nf | DI_DIDCLASS
+            if has_multiple_mfgs(staged_class.view_of()) { nf = nf | DI_MULTMFGS }
+            let nfex = (before.flags_ex & ~(DI_FLAGSEX_INSTALLEDDRIVER | DI_FLAGSEX_DIDCOMPATINFO)) | DI_FLAGSEX_DIDINFOLIST
+            if q.1 {
+                nf = nf | DI_DIDCOMPAT
+                nfex = nfex | DI_FLAGSEX_DIDCOMPATINFO
+            }
+            match (try SetupApiCoreHost.update_driver_scope_params(set, q.1, q.2, nf, nfex, choice.path)) {
+                .Ok(()) => {}
+                .Err(e) => return e.code
+            }
+            let slot = ensure_driver_scope_slot(mut state, set, before.device_key)
+            state.driver_lists[slot].class_list = staged_class
+            state.driver_lists[slot].compat_list = staged_compat
+            state.driver_lists[slot].selected = .Some((choices[i].0, choices[i].1))
+            return ERROR_SUCCESS
+        }
+    }
+    ERROR_CANCELLED
+}
+
+priv fn revalidate_oem_snapshot(
+    state: SetupApiCoreState,
+    set: u64,
+    data_va: u64,
+    eff_parent: u64,
+    before: DriverScopeInfo,
+    has_data: bool,
+    dbytes: [u8; 32],
+    prev_sel: Option<(u32, u64)>,
+    cc0: [(u64, u32, u32, u64)],
+    mc0: [(u64, u32, u32, u64)],
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let werr = SetupApiCoreHost.validate_owner_window(eff_parent)
+    if werr != 0u32 { return werr }
+    if SetupApiCoreHost.non_interactive_mode() { return ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION }
+    if data_va != 0u64 && !mem_accessible(data_va, 32u64, true) { return ERROR_INVALID_USER_BUFFER }
+    let q = match query_scope_va(set, data_va) {
+        .Ok(r) => r
+        .Err(e) => return e
+    }
+    let cur_sel: Option<(u32, u64)> = .None
+    let cur_cc: Vec<(u64, u32, u32, u64)> = Vec.new()
+    let cur_mc: Vec<(u64, u32, u32, u64)> = Vec.new()
+    if state.driver_scope_index.lookup((set, q.0.device_key)) is .Some(slot) {
+        cur_sel = state.driver_lists[slot].selected
+        cur_cc = snapshot_cookies(state.driver_lists[slot].class_list.view_of())
+        cur_mc = snapshot_cookies(state.driver_lists[slot].compat_list.view_of())
+    }
+    let same = q.0.device_key == before.device_key
+        && q.1 == has_data && bytes32_eq(q.2, dbytes)
+        && guid_eq(q.0.class_guid, before.class_guid)
+        && q.0.flags == before.flags && q.0.flags_ex == before.flags_ex
+        && q.0.parent == before.parent && q.0.driver_path == before.driver_path
+        && opt_sel_eq(cur_sel, prev_sel)
+        && cookies_eq(cc0, cur_cc.view_of())
+        && cookies_eq(mc0, cur_mc.view_of())
+    if !same { return ERROR_INVALID_PARAMETER }
+    check_no_registered_installer(set, q.0)
+}
+
+/// `SetupDiCallClassInstaller`.
+pub fn api_setup_di_call_class_installer(
+    mut state: SetupApiCoreState,
+    function: u32,
+    set: u64,
+    data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let q = match query_scope_va(set, data_va) {
+        .Ok(r) => r
+        .Err(e) => return drv_finish(e)
+    }
+    let scope = q.0
+    let local = scope.has_device && scope.is_guest_device
+    let always_ok = function == DIF_SELECTDEVICE || function == DIF_SELECTBESTCOMPATDRV || function == DIF_INSTALLDEVICEFILES
+    let local_ok = function == DIF_INSTALLDEVICE || function == DIF_REMOVE
+        || function == DIF_PROPERTYCHANGE || function == DIF_UNREMOVE
+        || function == DIF_REGISTERDEVICE || function == DIF_INSTALLINTERFACES
+        || function == DIF_REGISTER_COINSTALLERS
+    if !always_ok && !(local && local_ok) {
+        return drv_finish(ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    let has_inst: bool = if scope.has_device {
+        match (try SetupApiCoreHost.has_device_installer(set, scope.device_key)) {
+            .Ok(b) => b
+            .Err(e) => return drv_finish(e.code)
+        }
+    } else if function == DIF_SELECTDEVICE {
+        if !scope.has_class { return drv_finish(ERROR_NO_ASSOCIATED_CLASS) }
+        match (try SetupApiCoreHost.has_class_installer(scope.class_guid)) {
+            .Ok(b) => b
+            .Err(e) => return drv_finish(e.code)
+        }
+    } else {
+        return drv_finish(ERROR_INVALID_PARAMETER)
+    }
+    if has_inst { return drv_finish(ERROR_CALL_NOT_IMPLEMENTED) }
+    if (scope.flags & DI_NODI_DEFAULTACTION) != 0u32 { return drv_finish(ERROR_DI_DO_DEFAULT) }
+    if function == DIF_SELECTBESTCOMPATDRV {
+        return drv_finish(select_best_in_scope(mut state, set, q.1, q.2))
+    }
+    match function {
+        DIF_SELECTDEVICE => api_setup_di_select_device(mut state, set, data_va)
+        DIF_INSTALLDEVICE => api_setup_di_install_driver_op(mut state, set, data_va, 0u32)
+        DIF_REMOVE if (scope.flags & DI_CLASSINSTALLPARAMS) == 0u32 => {
+            match (try SetupApiCoreHost.remove_device(set, data_va)) {
+                .Ok(()) => drv_finish(ERROR_SUCCESS)
+                .Err(e) => drv_finish(e.code)
+            }
+        }
+        DIF_PROPERTYCHANGE => api_setup_di_change_state(set, data_va)
+        DIF_INSTALLDEVICEFILES => api_setup_di_install_driver_op(mut state, set, data_va, 1u32)
+        DIF_UNREMOVE => api_setup_di_unremove_device(set, data_va)
+        DIF_REGISTERDEVICE => {
+            match (try SetupApiCoreHost.register_device_info(set, data_va)) {
+                .Ok(()) => drv_finish(ERROR_SUCCESS)
+                .Err(e) => drv_finish(e.code)
+            }
+        }
+        DIF_INSTALLINTERFACES => api_setup_di_install_driver_op(mut state, set, data_va, 2u32)
+        DIF_REGISTER_COINSTALLERS => api_setup_di_install_driver_op(mut state, set, data_va, 3u32)
+        _ => drv_finish(ERROR_NOT_SUPPORTED)
+    }
+}

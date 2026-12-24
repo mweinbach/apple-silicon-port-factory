@@ -1,0 +1,1064 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/setupapi/queue/{commit,install,scan}.rs.
+// Adapted from Wine 12.0-rc2 dlls/setupapi/queue.c.
+// Copyright (C) 2002 Alexandre Julliard for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// File queue commit, direct single-file staged installation, and presence-based
+/// scanning/pruning (10 exports): `SetupCommitFileQueue`,
+/// `SetupCommitFileQueueA/W`, `SetupInstallFileA/W`, `SetupInstallFileExA/W`,
+/// `SetupScanFileQueue`, and `SetupScanFileQueueA/W`.
+namespace win32_setupapi_core
+
+priv const MEDIA_FLAGS: u32 = 0x0400u32 | 0x0800u32 | 0x4000u32 | 0x8000u32
+priv const COMPARE_FLAGS: u32 = SP_COPY_NEWER | SP_COPY_NEWER_ONLY | SP_COPY_FORCE_NEWER | SP_COPY_LANGUAGEAWARE
+priv const SPFILENOTIFY_LANGMISMATCH: u32 = 0x1_0000u32
+priv const SPFILENOTIFY_TARGETEXISTS: u32 = 0x2_0000u32
+priv const SPFILENOTIFY_TARGETNEWER: u32 = 0x4_0000u32
+
+priv const SPQ_SCAN_PRESENCE: u32 = 0x01u32
+priv const SPQ_SCAN_VALIDITY: u32 = 0x02u32
+priv const SPQ_SCAN_CALLBACK: u32 = 0x04u32
+priv const SPQ_SCAN_CALLBACK_EX: u32 = 0x08u32
+priv const SPQ_SCAN_INFORM_USER: u32 = 0x10u32
+priv const SPQ_SCAN_PRUNE_COPY: u32 = 0x20u32
+priv const SPQ_SCAN_SIGNER_INFO: u32 = 0x40u32
+priv const SPQ_SCAN_PRUNE_DELREN: u32 = 0x80u32
+priv const MAX_CALLBACK_RETRIES: u64 = 32u64
+
+priv fn encode_cb_str(text: str, wide: bool) -> Vec<u8> {
+    let raw = encode_text_units_bytes(text, wide)
+    let unit: u64 = if wide { 2u64 } else { 1u64 }
+    let min_units = text_unit_len(text, wide) + 1u64
+    let pad_units = if min_units > MAX_PATH_CHARS { min_units } else { MAX_PATH_CHARS }
+    let want = pad_units * unit
+    if want > raw.len() { raw.resize_u8(want, 0u8) }
+    raw
+}
+
+priv fn media_split_parts(source: str) -> (str, str) {
+    let .Some(sep) = rfind_sep(source) else { return ("", source.clone()) }
+    let drive_root = sep == 2u64 && source.len() >= 3u64 && source.byte(1u64) == ':'
+    let end = if sep == 0u64 || drive_root { sep + 1u64 } else { sep }
+    (str_slice_bytes(source, 0u64, end), str_slice_bytes(source, sep + 1u64, source.len()))
+}
+
+priv fn read_replacement_path(va: u64, wide: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let found_nul = false
+    if wide {
+        for i in 0u64..MAX_PATH_CHARS {
+            if guest_read_u16(va + i * 2u64) is .Some(0u16) {
+                found_nul = true
+                break
+            }
+        }
+    } else {
+        let b: [u8; 1] = [0u8; 1]
+        for i in 0u64..MAX_PATH_CHARS {
+            if guest_read_exact(va + i, mut b) && b[0u64] == 0u8 {
+                found_nul = true
+                break
+            }
+        }
+    }
+    if !found_nul { return .Err(ERROR_INSUFFICIENT_BUFFER) }
+    match guest_read_str_nonempty(va, wide) {
+        .Some(s) => .Ok(s)
+        .None => .Err(ERROR_INVALID_PARAMETER)
+    }
+}
+
+priv fn stat_identity_eq(a: HostFileStat, b: HostFileStat) -> bool {
+    a.dev == b.dev && a.ino == b.ino && a.mtime_sec == b.mtime_sec && a.mtime_nsec == b.mtime_nsec && a.size == b.size
+}
+
+priv fn opt_stat_identity_eq(a: Option<HostFileStat>, b: Option<HostFileStat>) -> bool {
+    match a {
+        .None => b.is_none()
+        .Some(sa) => match b {
+            .None => false
+            .Some(sb) => stat_identity_eq(sa, sb)
+        }
+    }
+}
+
+priv fn destination_stat(guest: str) -> Result<Option<HostFileStat>, u32> needs { SetupApiCoreHost } {
+    match host_stat_regular_mapped(guest) {
+        .Ok(st) => .Ok(.Some(st))
+        .Err(code) => {
+            if code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND {
+                .Ok(.None)
+            } else {
+                .Err(code)
+            }
+        }
+    }
+}
+
+priv fn create_missing_parents(dest: str) -> Result<Vec<str>, u32> needs { SetupApiCoreHost } {
+    let .Some(pair) = path_rsplit_once_bs(dest) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let dir = pair.0
+    let missing: Vec<str> = Vec.new()
+    while dir.len() > 2u64 {
+        if !is_valid_mapped_guest_path(dir) { return .Err(ERROR_PATH_NOT_FOUND) }
+        match (try SetupApiCoreHost.stat_mapped(dir, true)) {
+            .Ok(st) if st.is_dir => break
+            .Err(e) if e.code == ERROR_FILE_NOT_FOUND => missing.push(dir.clone())
+            _ => return .Err(ERROR_PATH_NOT_FOUND)
+        }
+        let .Some(p) = path_rsplit_once_bs(dir) else { return .Err(ERROR_PATH_NOT_FOUND) }
+        dir = p.0
+    }
+    let created: Vec<str> = Vec.new()
+    let i = missing.len()
+    while i > 0u64 {
+        i -= 1u64
+        let d = missing[i].clone()
+        match (try SetupApiCoreHost.create_dir(d)) {
+            .Ok(()) => created.push(d)
+            .Err(e) => {
+                rollback_dirs(created.view_of())
+                return .Err(e.code)
+            }
+        }
+    }
+    .Ok(created)
+}
+
+priv fn rollback_dirs(dirs: [str]) needs { SetupApiCoreHost } {
+    let i = dirs.len()
+    while i > 0u64 {
+        i -= 1u64
+        if (try SetupApiCoreHost.stat_mapped(dirs[i], true)).is_ok() {
+            match (try SetupApiCoreHost.remove_dir(dirs[i])) {
+                .Ok(()) => {}
+                .Err(_) => {}
+            }
+        }
+    }
+}
+
+priv fn invoke_permit_callback(
+    addr: u64,
+    context: u64,
+    message: u32,
+    source: str,
+    target: str,
+    languages: u32,
+    wide: bool,
+) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if addr == 0u64 { return .Ok(false) }
+    if !SetupApiCoreHost.is_valid_callback(addr) { return .Err(ERROR_INVALID_PARAMETER) }
+    let src_b = encode_cb_str(source, wide)
+    let tgt_b = encode_cb_str(target, wide)
+    let total = 32u64 + src_b.len() + 8u64 + tgt_b.len() + 8u64
+    let .Some(sc) = scratch_vm_alloc(total) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    let src_va = sc.0 + 32u64
+    let tgt_va = src_va + src_b.len() + 8u64
+    let _ = guest_write_exact(src_va, src_b.view_of())
+    let _ = guest_write_exact(tgt_va, tgt_b.view_of())
+    let _ = guest_write_u64(sc.0, tgt_va)
+    let _ = guest_write_u64(sc.0 + 8u64, src_va)
+    let _ = guest_write_u32(sc.0 + 16u64, 0u32)
+    let _ = guest_write_u32(sc.0 + 20u64, 0u32)
+    let res = SetupApiCoreHost.call_guest_callback(addr, context, message, sc.0, languages.to_u64())
+    scratch_vm_free(sc.0, sc.1)
+    match res {
+        .Some(v) => .Ok(v != 0u32)
+        .None => .Err(ERROR_NOT_SUPPORTED)
+    }
+}
+
+priv fn compare_staged_target(
+    addr: u64,
+    context: u64,
+    source: str,
+    expanded: str,
+    target: str,
+    style: u32,
+    src_st: HostFileStat,
+    dst_st: HostFileStat,
+    wide: bool,
+) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let notify: u32 = 0u32
+    let languages: u32 = 0u32
+    let newer = (style & (SP_COPY_NEWER | SP_COPY_NEWER_ONLY | SP_COPY_FORCE_NEWER)) != 0u32
+    let strict = (style & (SP_COPY_NEWER_ONLY | SP_COPY_FORCE_NEWER)) != 0u32
+    match SetupApiCoreHost.file_version(expanded) {
+        .Some(va) => match SetupApiCoreHost.file_version(target) {
+            .Some(vb) => {
+                if newer && (va.version < vb.version || (strict && va.version == vb.version)) {
+                    notify = notify | SPFILENOTIFY_TARGETNEWER
+                }
+                if (style & SP_COPY_LANGUAGEAWARE) != 0u32 && va.has_lang && vb.has_lang && va.lang != vb.lang {
+                    notify = notify | SPFILENOTIFY_LANGMISMATCH
+                    languages = va.lang.to_u32() | (vb.lang.to_u32() << 16u32)
+                }
+            }
+            .None => {
+                if (style & SP_COPY_FORCE_NEWER) != 0u32 && src_st.modified_ft <= dst_st.modified_ft {
+                    return .Ok(false)
+                }
+            }
+        }
+        .None => {
+            if (style & SP_COPY_FORCE_NEWER) != 0u32 && src_st.modified_ft <= dst_st.modified_ft {
+                return .Ok(false)
+            }
+        }
+    }
+    if notify == 0u32 { return .Ok(true) }
+    if (style & SP_COPY_FORCE_NEWER) != 0u32 && (notify & SPFILENOTIFY_TARGETNEWER) != 0u32 {
+        return .Ok(false)
+    }
+    invoke_permit_callback(addr, context, notify, source, target, languages, wide)
+}
+
+/// Perform one staged copy operation. Returns `.Ok((copied, in_use))`.
+priv fn perform_copy(
+    entry: CopyOp,
+    callback: u64,
+    context: u64,
+    wide: bool,
+) -> Result<(bool, bool), (u32, bool)> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let style = entry.style
+    if (style & ~0x11_F7FFu32) != 0u32 || entry.has_security {
+        return .Err((ERROR_NOT_SUPPORTED, false))
+    }
+    let located = match locate_file_stat(entry.source, true) {
+        .Ok(p) => p
+        .Err(e) => return .Err((e, false))
+    }
+    let source = located.0
+    let src_st = located.1
+    let raw = (style & SP_COPY_NODECOMP) != 0u32
+    let target = SetupApiCoreHost.path_absolute(entry.target)
+    if raw {
+        target = match queue_copy_target("", source, .Some(target), style) {
+            .Ok(t) => t
+            .Err(e) => return .Err((e, false))
+        }
+    }
+    let prior = match destination_stat(target) {
+        .Ok(p) => p
+        .Err(e) => return .Err((e, false))
+    }
+    if prior is .Some(dst) {
+        if src_st.dev == dst.dev && src_st.ino == dst.ino {
+            return .Err((ERROR_SHARING_VIOLATION, false))
+        }
+        if (style & SP_COPY_FORCE_NOOVERWRITE) != 0u32 {
+            return .Ok((false, false))
+        }
+        if (style & SP_COPY_NOOVERWRITE) != 0u32 {
+            match invoke_permit_callback(callback, context, SPFILENOTIFY_TARGETEXISTS, source, target, 0u32, wide) {
+                .Ok(true) => {}
+                .Ok(false) => return .Ok((false, false))
+                .Err(e) => return .Err((e, false))
+            }
+        }
+        if (style & SP_COPY_FORCE_IN_USE) != 0u32 {
+            return .Err((ERROR_ACCESS_DENIED, true))
+        }
+    } else if (style & SP_COPY_REPLACEONLY) != 0u32 {
+        return .Ok((false, false))
+    }
+    let created = match create_missing_parents(target) {
+        .Ok(ds) => ds
+        .Err(e) => return .Err((e, false))
+    }
+    let pending = match (try SetupApiCoreHost.stage_copy(source, target, raw, prior.is_some())) {
+        .Ok(st) => st
+        .Err(e) => {
+            rollback_dirs(created.view_of())
+            return .Err((e.code, false))
+        }
+    }
+    if !raw && (style & COMPARE_FLAGS) != 0u32 {
+        if prior is .Some(dst) {
+            match compare_staged_target(callback, context, source, pending.staged_guest_path, target, style, src_st, dst, wide) {
+                .Ok(true) => {}
+                .Ok(false) => {
+                    SetupApiCoreHost.discard_staged_copy(pending.token)
+                    rollback_dirs(created.view_of())
+                    return .Ok((false, false))
+                }
+                .Err(e) => {
+                    SetupApiCoreHost.discard_staged_copy(pending.token)
+                    rollback_dirs(created.view_of())
+                    return .Err((e, false))
+                }
+            }
+        }
+    }
+    let cur_dst = match destination_stat(target) {
+        .Ok(p) => p
+        .Err(e) => {
+            SetupApiCoreHost.discard_staged_copy(pending.token)
+            rollback_dirs(created.view_of())
+            return .Err((e, false))
+        }
+    }
+    let cur_src = match host_stat_regular_mapped(source) {
+        .Ok(s) => s
+        .Err(e) => {
+            SetupApiCoreHost.discard_staged_copy(pending.token)
+            rollback_dirs(created.view_of())
+            return .Err((e, false))
+        }
+    }
+    if !opt_stat_identity_eq(prior, cur_dst) || !stat_identity_eq(src_st, cur_src) {
+        SetupApiCoreHost.discard_staged_copy(pending.token)
+        rollback_dirs(created.view_of())
+        return .Err((ERROR_SHARING_VIOLATION, false))
+    }
+    match (try SetupApiCoreHost.publish_staged_copy(pending.token, prior.is_some())) {
+        .Ok(()) => {}
+        .Err(e) => {
+            SetupApiCoreHost.discard_staged_copy(pending.token)
+            rollback_dirs(created.view_of())
+            return .Err((e.code, e.code == ERROR_SHARING_VIOLATION))
+        }
+    }
+    if (style & SP_COPY_DELETESOURCE) != 0u32 {
+        if host_stat_regular_mapped(source) is .Ok(now) && stat_identity_eq(now, src_st) {
+            match (try SetupApiCoreHost.delete_file(source)) {
+                .Ok(()) => {}
+                .Err(_) => {}
+            }
+        }
+    }
+    .Ok((true, false))
+}
+
+priv fn cb_send(addr: u64, context: u64, msg: u32, p1: u64, p2: u64) -> Result<u32, u32> needs { SetupApiCoreHost } {
+    if addr == 0u64 { return .Ok(FILEOP_DOIT) }
+    match SetupApiCoreHost.call_guest_callback(addr, context, msg, p1, p2) {
+        .Some(v) => .Ok(v)
+        .None => .Err(ERROR_NOT_SUPPORTED)
+    }
+}
+
+priv fn cb_action(addr: u64, context: u64, msg: u32, p1: u64, p2: u64) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    set_err(0u32)
+    let v = match cb_send(addr, context, msg, p1, p2) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    if v == FILEOP_ABORT {
+        let code = get_err()
+        return .Err(if code == 0u32 { ERROR_CANCELLED } else { code })
+    }
+    .Ok(v)
+}
+
+priv fn commit_need_media(
+    addr: u64,
+    context: u64,
+    entry: CopyOp,
+    wide: bool,
+) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let parts = media_split_parts(entry.source)
+    let dir_b = encode_cb_str(parts.0, wide)
+    let file_b = encode_cb_str(parts.1, wide)
+    let desc_b: Vec<u8> = match entry.description.clone() {
+        .Some(d) => encode_cb_str(d, wide)
+        .None => Vec.new()
+    }
+    let tag_b: Vec<u8> = match entry.tagfile.clone() {
+        .Some(t) => encode_cb_str(t, wide)
+        .None => Vec.new()
+    }
+    let repl_bytes: u64 = if wide { 520u64 } else { 260u64 }
+    let total = 64u64 + repl_bytes + 8u64 + dir_b.len() + 8u64 + file_b.len() + 8u64 + desc_b.len() + 8u64 + tag_b.len() + 8u64
+    let .Some(sc) = scratch_vm_alloc(total) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    let repl_va = sc.0 + 64u64
+    let cur = repl_va + repl_bytes + 8u64
+    let dir_va = cur
+    let _ = guest_write_exact(dir_va, dir_b.view_of())
+    cur += dir_b.len() + 8u64
+    let file_va = cur
+    let _ = guest_write_exact(file_va, file_b.view_of())
+    cur += file_b.len() + 8u64
+    let desc_va: u64 = if desc_b.len() > 0u64 {
+        let _ = guest_write_exact(cur, desc_b.view_of())
+        let v = cur
+        cur += desc_b.len() + 8u64
+        v
+    } else {
+        0u64
+    }
+    let tag_va: u64 = if tag_b.len() > 0u64 {
+        let _ = guest_write_exact(cur, tag_b.view_of())
+        cur
+    } else {
+        0u64
+    }
+    // SOURCE_MEDIA (48B): reserved, tag, description, path, file, flags.
+    let _ = guest_write_u64(sc.0, 0u64)
+    let _ = guest_write_u64(sc.0 + 8u64, tag_va)
+    let _ = guest_write_u64(sc.0 + 16u64, desc_va)
+    let _ = guest_write_u64(sc.0 + 24u64, dir_va)
+    let _ = guest_write_u64(sc.0 + 32u64, file_va)
+    let _ = guest_write_u32(sc.0 + 40u64, entry.style & MEDIA_FLAGS)
+    let act = cb_action(addr, context, SPFILENOTIFY_NEEDMEDIA, sc.0, repl_va)
+    let res: Result<Option<str>, u32> = match act {
+        .Err(e) => .Err(e)
+        .Ok(FILEOP_SKIP) => .Ok(.None)
+        .Ok(FILEOP_DOIT) => .Ok(.Some(entry.source.clone()))
+        .Ok(FILEOP_NEWPATH) => match read_replacement_path(repl_va, wide) {
+            .Ok(root) => .Ok(.Some(path_join(root, parts.1)))
+            .Err(e) => .Err(e)
+        }
+        .Ok(_) => .Err(ERROR_INVALID_PARAMETER)
+    }
+    scratch_vm_free(sc.0, sc.1)
+    res
+}
+
+priv fn commit_apply_one(
+    op: u32,
+    qflags: u32,
+    addr: u64,
+    context: u64,
+    source: str,
+    target_raw: str,
+    copy_opt: Option<CopyOp>,
+    wide: bool,
+) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let target = SetupApiCoreHost.path_absolute(target_raw)
+    if op == FILEOP_DELETE {
+        let st = match host_stat_regular_mapped(target) {
+            .Ok(s) => s
+            .Err(e) => return .Err(e)
+        }
+        if !st.is_file { return .Err(ERROR_ACCESS_DENIED) }
+        return match (try SetupApiCoreHost.delete_file(target)) {
+            .Ok(()) => .Ok(true)
+            .Err(e) => .Err(e.code)
+        }
+    }
+    if op == FILEOP_RENAME {
+        let src = SetupApiCoreHost.path_absolute(source)
+        if host_stat_regular_mapped(src) is .Err(e) { return .Err(e) }
+        if !is_valid_mapped_guest_path(target) { return .Err(ERROR_INVALID_PARAMETER) }
+        if (try SetupApiCoreHost.check_writable_target(target)) is .Err(e) { return .Err(e.code) }
+        return match (try SetupApiCoreHost.move_file(src, target)) {
+            .Ok(()) => .Ok(true)
+            .Err(e) => .Err(e.code)
+        }
+    }
+    let .Some(base) = copy_opt else { return .Err(ERROR_INVALID_PARAMETER) }
+    if (qflags & 2u32) != 0u32 { return .Err(ERROR_NOT_SUPPORTED) }
+    let redirected = CopyOp {
+        id: base.id
+        source: source.clone()
+        target: base.target.clone()
+        style: base.style
+        description: base.description.clone()
+        tagfile: base.tagfile.clone()
+        has_security: base.has_security
+    }
+    match perform_copy(redirected, addr, context, wide) {
+        .Ok(pair) => .Ok(pair.0)
+        .Err(pair) => .Err(pair.0)
+    }
+}
+
+priv fn commit_one_file(
+    op: u32,
+    qflags: u32,
+    addr: u64,
+    context: u64,
+    original: str,
+    dest: str,
+    copy_opt: Option<CopyOp>,
+    wide: bool,
+) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let start_msg: u32 = match op {
+        FILEOP_DELETE => SPFILENOTIFY_STARTDELETE
+        FILEOP_RENAME => SPFILENOTIFY_STARTRENAME
+        _ => SPFILENOTIFY_STARTCOPY
+    }
+    let end_msg: u32 = match op {
+        FILEOP_DELETE => SPFILENOTIFY_ENDDELETE
+        FILEOP_RENAME => SPFILENOTIFY_ENDRENAME
+        _ => SPFILENOTIFY_ENDCOPY
+    }
+    let err_msg: u32 = match op {
+        FILEOP_DELETE => SPFILENOTIFY_DELETEERROR
+        FILEOP_RENAME => SPFILENOTIFY_RENAMEERROR
+        _ => SPFILENOTIFY_COPYERROR
+    }
+    let input = original.clone()
+    let tgt_b = encode_cb_str(dest, wide)
+    let repl_bytes: u64 = if wide { 520u64 } else { 260u64 }
+    let first = true
+    for _ in 0u64..MAX_CALLBACK_RETRIES {
+        let src_b = encode_cb_str(input, wide)
+        let total = 32u64 + repl_bytes + 8u64 + src_b.len() + 8u64 + tgt_b.len() + 8u64
+        let .Some(sc) = scratch_vm_alloc(total) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+        let repl_va = sc.0 + 32u64
+        let src_va = repl_va + repl_bytes + 8u64
+        let tgt_va = src_va + src_b.len() + 8u64
+        let _ = guest_write_exact(src_va, src_b.view_of())
+        let _ = guest_write_exact(tgt_va, tgt_b.view_of())
+        let _ = guest_write_u64(sc.0, tgt_va)
+        let _ = guest_write_u64(sc.0 + 8u64, src_va)
+        let _ = guest_write_u32(sc.0 + 16u64, 0u32)
+        let _ = guest_write_u32(sc.0 + 20u64, 0u32)
+        if first {
+            first = false
+            match cb_action(addr, context, start_msg, sc.0, op.to_u64()) {
+                .Err(e) => {
+                    scratch_vm_free(sc.0, sc.1)
+                    return .Err(e)
+                }
+                .Ok(FILEOP_SKIP) => {
+                    if op != FILEOP_COPY {
+                        let _ = cb_send(addr, context, end_msg, sc.0, 0u64)
+                    }
+                    scratch_vm_free(sc.0, sc.1)
+                    return .Ok(false)
+                }
+                .Ok(FILEOP_DOIT) => {}
+                .Ok(_) => {
+                    scratch_vm_free(sc.0, sc.1)
+                    return .Err(ERROR_INVALID_PARAMETER)
+                }
+            }
+        }
+        if !SetupApiCoreHost.is_mounted(SetupApiCoreHost.path_absolute(dest)) {
+            scratch_vm_free(sc.0, sc.1)
+            return .Err(ERROR_NOT_SUPPORTED)
+        }
+        let apply_err: u32 = match commit_apply_one(op, qflags, addr, context, input, dest, copy_opt, wide) {
+            .Ok(changed) => {
+                let _ = cb_send(addr, context, end_msg, sc.0, 0u64)
+                scratch_vm_free(sc.0, sc.1)
+                return .Ok(changed)
+            }
+            .Err(e) => e
+        }
+        if addr == 0u64 {
+            scratch_vm_free(sc.0, sc.1)
+            return .Err(apply_err)
+        }
+        let _ = guest_write_u32(sc.0 + 16u64, apply_err)
+        let p2 = if op == FILEOP_COPY { repl_va } else { 0u64 }
+        let resp = cb_action(addr, context, err_msg, sc.0, p2)
+        match resp {
+            .Err(e) => {
+                scratch_vm_free(sc.0, sc.1)
+                return .Err(e)
+            }
+            .Ok(FILEOP_SKIP) => {
+                let noskip = match copy_opt.clone() {
+                    .Some(c) => (c.style & SP_COPY_NOSKIP) != 0u32
+                    .None => false
+                }
+                if noskip {
+                    scratch_vm_free(sc.0, sc.1)
+                    return .Err(apply_err)
+                }
+                let _ = cb_send(addr, context, end_msg, sc.0, 0u64)
+                scratch_vm_free(sc.0, sc.1)
+                return .Ok(false)
+            }
+            .Ok(FILEOP_DOIT) => {
+                scratch_vm_free(sc.0, sc.1)
+                continue
+            }
+            .Ok(FILEOP_NEWPATH) if op == FILEOP_COPY => {
+                let r = read_replacement_path(repl_va, wide)
+                scratch_vm_free(sc.0, sc.1)
+                match r {
+                    .Ok(dir) => input = path_join(dir, media_split_parts(original).1)
+                    .Err(e) => return .Err(e)
+                }
+            }
+            .Ok(_) => {
+                scratch_vm_free(sc.0, sc.1)
+                return .Err(ERROR_INVALID_PARAMETER)
+            }
+        }
+    }
+    .Err(ERROR_RETRY)
+}
+
+priv fn commit_run_subqueues(
+    owner: u64,
+    snap: FileQueue,
+    addr: u64,
+    context: u64,
+    wide: bool,
+) -> (u32, bool) needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    if snap.deletes.len() == 0u64 && snap.renames.len() == 0u64 && snap.copies.len() == 0u64 {
+        return (ERROR_SUCCESS, false)
+    }
+    if cb_action(addr, context, SPFILENOTIFY_STARTQUEUE, owner, 0u64) is .Err(e) {
+        return (e, false)
+    }
+    let modified = false
+    let status = ERROR_SUCCESS
+    if snap.deletes.len() > 0u64 {
+        match cb_action(addr, context, SPFILENOTIFY_STARTSUBQUEUE, FILEOP_DELETE.to_u64(), snap.deletes.len()) {
+            .Err(e) => status = e
+            .Ok(_) => {
+                for i in 0u64..snap.deletes.len() {
+                    match commit_one_file(FILEOP_DELETE, snap.flags, addr, context, "", snap.deletes[i].target, .None, wide) {
+                        .Ok(ch) => if ch { modified = true }
+                        .Err(e) => {
+                            status = e
+                            break
+                        }
+                    }
+                }
+                if status == ERROR_SUCCESS {
+                    let _ = cb_send(addr, context, SPFILENOTIFY_ENDSUBQUEUE, FILEOP_DELETE.to_u64(), 0u64)
+                }
+            }
+        }
+    }
+    if status == ERROR_SUCCESS && snap.renames.len() > 0u64 {
+        match cb_action(addr, context, SPFILENOTIFY_STARTSUBQUEUE, FILEOP_RENAME.to_u64(), snap.renames.len()) {
+            .Err(e) => status = e
+            .Ok(_) => {
+                for i in 0u64..snap.renames.len() {
+                    match commit_one_file(FILEOP_RENAME, snap.flags, addr, context, snap.renames[i].source, snap.renames[i].dest, .None, wide) {
+                        .Ok(ch) => if ch { modified = true }
+                        .Err(e) => {
+                            status = e
+                            break
+                        }
+                    }
+                }
+                if status == ERROR_SUCCESS {
+                    let _ = cb_send(addr, context, SPFILENOTIFY_ENDSUBQUEUE, FILEOP_RENAME.to_u64(), 0u64)
+                }
+            }
+        }
+    }
+    if status == ERROR_SUCCESS && snap.copies.len() > 0u64 {
+        match cb_action(addr, context, SPFILENOTIFY_STARTSUBQUEUE, FILEOP_COPY.to_u64(), snap.copies.len()) {
+            .Err(e) => status = e
+            .Ok(_) => {
+                for i in 0u64..snap.copies.len() {
+                    let cp = snap.copies[i].clone()
+                    match commit_need_media(addr, context, cp, wide) {
+                        .Err(e) => {
+                            status = e
+                            break
+                        }
+                        .Ok(.None) => continue
+                        .Ok(.Some(src)) => {
+                            match commit_one_file(FILEOP_COPY, snap.flags, addr, context, src, cp.target.clone(), .Some(cp), wide) {
+                                .Ok(ch) => if ch { modified = true }
+                                .Err(e) => {
+                            status = e
+                            break
+                        }
+                            }
+                        }
+                    }
+                }
+                if status == ERROR_SUCCESS {
+                    let _ = cb_send(addr, context, SPFILENOTIFY_ENDSUBQUEUE, FILEOP_COPY.to_u64(), 0u64)
+                }
+            }
+        }
+    }
+    let _ = cb_send(addr, context, SPFILENOTIFY_ENDQUEUE, if status == ERROR_SUCCESS { 1u64 } else { 0u64 }, 0u64)
+    (status, modified)
+}
+
+/// Internal commit helper returning Win32 error code (`0` = success).
+pub fn queue_commit_internal(
+    mut state: SetupApiCoreState,
+    owner: u64,
+    handle: u64,
+    callback: u64,
+    context: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let slot = match queue_check_building(state, handle) {
+        .Ok(s) => s
+        .Err(e) => return e
+    }
+    state.queues[slot].lifecycle = QueueLifecycle.Processing
+    let snap = state.queues[slot].clone()
+    let res = commit_run_subqueues(owner, snap, callback, context, wide)
+    let end_slot = match queue_lookup_slot(state, handle) {
+        .Ok(s) => s
+        .Err(e) => return e
+    }
+    if res.1 {
+        state.queues[end_slot].flags = state.queues[end_slot].flags | 4u32
+    }
+    state.queues[end_slot].lifecycle = if res.0 == ERROR_SUCCESS {
+        QueueLifecycle.Finished
+    } else {
+        QueueLifecycle.Building
+    }
+    res.0
+}
+
+/// `SetupCommitFileQueue` (W alias) / `SetupCommitFileQueueA` / `SetupCommitFileQueueW`.
+pub fn api_setup_commit_file_queue(
+    mut state: SetupApiCoreState,
+    owner: u64,
+    queue: u64,
+    callback: u64,
+    context: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let code = queue_commit_internal(mut state, owner, queue, callback, context, wide)
+    set_err(code)
+    if code == ERROR_SUCCESS { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+priv fn define_install_copy(
+    mut state: SetupApiCoreState,
+    inf: u64,
+    line_va: u64,
+    source_va: u64,
+    root_va: u64,
+    dest_va: u64,
+    style: u32,
+    wide: bool,
+) -> Result<CopyOp, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let root: str = if (style & SP_COPY_SOURCE_ABSOLUTE) != 0u32 || root_va == 0u64 {
+        ""
+    } else {
+        let .Some(r) = guest_read_str(root_va, wide) else { return .Err(ERROR_INVALID_PARAMETER) }
+        r
+    }
+    let ignored = (style & (SP_COPY_SOURCE_ABSOLUTE | SP_COPY_SOURCEPATH_ABSOLUTE)) != 0u32
+    let src_name: str = ""
+    let dir_name: str = ""
+    let tgt_name: str = ""
+    let layout: u64 = 0u64
+    if line_va != 0u64 {
+        let ctx = match inf_copy_context(mut state, line_va) {
+            .Ok(c) => c
+            .Err(e) => return .Err(e)
+        }
+        src_name = ctx.2
+        tgt_name = if dest_va != 0u64 {
+            let .Some(d) = guest_read_str_nonempty(dest_va, wide) else { return .Err(ERROR_INVALID_PARAMETER) }
+            d
+        } else {
+            ctx.3
+        }
+        if !valid_component(tgt_name) { return .Err(ERROR_INVALID_PARAMETER) }
+        dir_name = match inf_target_path_str(mut state, ctx.0, .Some(ctx.1)) {
+            .Ok(d) => d
+            .Err(e) => return .Err(e)
+        }
+        layout = if inf == 0u64 { ctx.0 } else { inf }
+    } else {
+        let .Some(f) = guest_read_str_nonempty(source_va, wide) else { return .Err(ERROR_INVALID_PARAMETER) }
+        let .Some(d) = guest_read_str_nonempty(dest_va, wide) else { return .Err(ERROR_INVALID_PARAMETER) }
+        let full = SetupApiCoreHost.path_absolute(d)
+        let .Some(pair) = path_rsplit_once_bs(full) else { return .Err(ERROR_INVALID_PARAMETER) }
+        if !valid_component(pair.1) { return .Err(ERROR_INVALID_PARAMETER) }
+        src_name = f
+        dir_name = pair.0
+        tgt_name = pair.1
+        layout = if ignored { 0u64 } else { inf }
+    }
+    if layout != 0u64 {
+        let eff_root = if root.is_empty() && (style & SP_COPY_SOURCE_ABSOLUTE) == 0u32 {
+            match inf_root_directory(mut state, layout) {
+                .Ok(d) => d
+                .Err(e) => return .Err(e)
+            }
+        } else {
+            root
+        }
+        let op = match queue_copy_from_layout(mut state, layout, .None, LayoutCopySpec { root: eff_root.clone(), file: src_name.clone(), directory: dir_name, target: tgt_name }, style) {
+            .Ok(c) => c
+            .Err(e) => return .Err(e)
+        }
+        if line_va != 0u64 && (style & SP_COPY_SOURCE_ABSOLUTE) == 0u32 {
+            let media = match inf_lookup_media(mut state, layout, src_name, .None) {
+                .Ok(m) => m
+                .Err(e) => return .Err(e)
+            }
+            op.source = queue_source_path(state, eff_root, media.directory, src_name, style)
+        }
+        .Ok(op)
+    } else {
+        let target = match queue_copy_target(dir_name, src_name, .Some(tgt_name), style) {
+            .Ok(t) => t
+            .Err(e) => return .Err(e)
+        }
+        .Ok(CopyOp {
+            id: 0u64
+            source: queue_source_path(state, root, "", src_name, style)
+            target
+            style
+            description: .None
+            tagfile: .None
+            has_security: false
+        })
+    }
+}
+
+/// Entry variant for `api_setup_install_file`.
+@derive(Copy, Eq, Show)
+pub enum InstallFileVariant {
+    Standard
+    Extended
+}
+
+/// `SetupInstallFileA/W` and `SetupInstallFileExA/W`.
+pub fn api_setup_install_file(
+    mut state: SetupApiCoreState,
+    inf: u64,
+    line_va: u64,
+    source_va: u64,
+    root_va: u64,
+    dest_va: u64,
+    style: u32,
+    handler: u64,
+    context: u64,
+    variant: InstallFileVariant,
+    in_use_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let has_in_use = variant == .Extended
+    if has_in_use && !mem_accessible(in_use_va, 4u64, true) {
+        set_err(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let op = match define_install_copy(mut state, inf, line_va, source_va, root_va, dest_va, style, wide) {
+        .Ok(c) => c
+        .Err(e) => {
+            set_err(e)
+            return WIN32_FALSE
+        }
+    }
+    match perform_copy(op, handler, context, wide) {
+        .Ok(pair) => {
+            if has_in_use {
+                let _ = guest_write_u32(in_use_va, if pair.1 { 1u32 } else { 0u32 })
+            }
+            set_err(ERROR_SUCCESS)
+            if pair.0 { WIN32_TRUE } else { WIN32_FALSE }
+        }
+        .Err(pair) => {
+            if has_in_use && pair.1 {
+                let _ = guest_write_u32(in_use_va, 1u32)
+            }
+            set_err(pair.0)
+            WIN32_FALSE
+        }
+    }
+}
+
+priv fn scan_key(path: str) -> str needs { SetupApiCoreHost } {
+    ascii_upper(SetupApiCoreHost.path_absolute(path))
+}
+
+priv fn scan_notify(
+    callback: u64,
+    context: u64,
+    flags: u32,
+    copy: CopyOp,
+    present: bool,
+    wide: bool,
+) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let tgt_b = encode_cb_str(copy.target, wide)
+    let src_b = encode_cb_str(copy.source, wide)
+    let total = 32u64 + tgt_b.len() + 8u64 + src_b.len() + 8u64
+    let .Some(sc) = scratch_vm_alloc(total) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    let tgt_va = sc.0 + 32u64
+    let src_va = tgt_va + tgt_b.len() + 8u64
+    let _ = guest_write_exact(tgt_va, tgt_b.view_of())
+    let _ = guest_write_exact(src_va, src_b.view_of())
+    let err_code: u32 = if (flags & SPQ_SCAN_PRESENCE) != 0u32 {
+        0u32
+    } else if !present {
+        ERROR_FILE_NOT_FOUND
+    } else {
+        ERROR_NOT_SUPPORTED
+    }
+    let _ = guest_write_u64(sc.0, tgt_va)
+    let _ = guest_write_u64(sc.0 + 8u64, src_va)
+    let _ = guest_write_u32(sc.0 + 16u64, err_code)
+    let _ = guest_write_u32(sc.0 + 20u64, 0u32)
+    let delayed = present && (copy.style & SP_COPY_FORCE_IN_USE) != 0u32
+    let ev = if (flags & SPQ_SCAN_CALLBACK) != 0u32 { SPFILENOTIFY_QUEUESCAN } else { SPFILENOTIFY_QUEUESCAN_EX }
+    let p1 = if (flags & SPQ_SCAN_CALLBACK) != 0u32 { tgt_va } else { sc.0 }
+    let p2: u64 = if (flags & SPQ_SCAN_CALLBACK) != 0u32 && delayed { 1u64 } else { 0u64 }
+    let res = SetupApiCoreHost.call_guest_callback(callback, context, ev, p1, p2)
+    scratch_vm_free(sc.0, sc.1)
+    match res {
+        .Some(v) => .Ok(v)
+        .None => .Err(ERROR_NOT_SUPPORTED)
+    }
+}
+
+priv fn scan_prune_identity(
+    mut state: SetupApiCoreState,
+    handle: u64,
+    flags: u32,
+    snap: FileQueue,
+    present: [bool],
+) -> Result<bool, u32> needs { SetupApiCoreHost } {
+    let targets: Set<str> = Set.new()
+    for i in 0u64..snap.copies.len() {
+        if present[i] { let _ = targets.insert(scan_key(snap.copies[i].target)) }
+    }
+    let conflicts: Set<str> = Set.new()
+    let drop_dels: Set<u64> = Set.new()
+    let drop_rens: Set<u64> = Set.new()
+    for i in 0u64..snap.deletes.len() {
+        let k = scan_key(snap.deletes[i].target)
+        if targets.contains(k) {
+            let _ = drop_dels.insert(snap.deletes[i].id)
+            let _ = conflicts.insert(k)
+        }
+    }
+    for i in 0u64..snap.renames.len() {
+        let k0 = scan_key(snap.renames[i].source)
+        let k1 = scan_key(snap.renames[i].dest)
+        if targets.contains(k0) {
+            let _ = drop_rens.insert(snap.renames[i].id)
+            let _ = conflicts.insert(k0)
+        }
+        if targets.contains(k1) {
+            let _ = drop_rens.insert(snap.renames[i].id)
+            let _ = conflicts.insert(k1)
+        }
+    }
+    let drop_copies: Set<u64> = Set.new()
+    if (flags & SPQ_SCAN_PRUNE_COPY) != 0u32 {
+        for i in 0u64..snap.copies.len() {
+            let cp = snap.copies[i].clone()
+            if present[i]
+                && (cp.style & SP_COPY_NOPRUNE) == 0u32
+                && ((flags & SPQ_SCAN_PRUNE_DELREN) != 0u32 || !conflicts.contains(scan_key(cp.target)))
+            {
+                let _ = drop_copies.insert(cp.id)
+            }
+        }
+    }
+    let slot = match queue_lookup_slot(state, handle) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    if state.queues[slot].lifecycle == QueueLifecycle.Processing {
+        return .Err(ERROR_FILEQUEUE_LOCKED)
+    }
+    if (flags & SPQ_SCAN_PRUNE_DELREN) != 0u32 {
+        let nd: Vec<DeleteOp> = Vec.new()
+        for i in 0u64..state.queues[slot].deletes.len() {
+            if !drop_dels.contains(state.queues[slot].deletes[i].id) {
+                nd.push(state.queues[slot].deletes[i].clone())
+            }
+        }
+        state.queues[slot].deletes = nd
+        let nr: Vec<RenameOp> = Vec.new()
+        for i in 0u64..state.queues[slot].renames.len() {
+            if !drop_rens.contains(state.queues[slot].renames[i].id) {
+                nr.push(state.queues[slot].renames[i].clone())
+            }
+        }
+        state.queues[slot].renames = nr
+    }
+    let nc: Vec<CopyOp> = Vec.new()
+    for i in 0u64..state.queues[slot].copies.len() {
+        if !drop_copies.contains(state.queues[slot].copies[i].id) {
+            nc.push(state.queues[slot].copies[i].clone())
+        }
+    }
+    state.queues[slot].copies = nc
+    .Ok(state.queues[slot].renames.len() > 0u64 || state.queues[slot].deletes.len() > 0u64)
+}
+
+/// `SetupScanFileQueue` (A alias) / `SetupScanFileQueueA` / `SetupScanFileQueueW`.
+pub fn api_setup_scan_file_queue(
+    mut state: SetupApiCoreState,
+    handle: u64,
+    flags: u32,
+    callback: u64,
+    context: u64,
+    out_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+    let slot = match queue_lookup_slot(state, handle) {
+        .Ok(s) => s
+        .Err(e) => {
+            set_err(e)
+            return WIN32_FALSE
+        }
+    }
+    let snap = state.queues[slot].clone()
+    let callbacks = (flags & (SPQ_SCAN_CALLBACK | SPQ_SCAN_CALLBACK_EX | SPQ_SCAN_SIGNER_INFO)) != 0u32
+    let pruning = (flags & (SPQ_SCAN_PRUNE_COPY | SPQ_SCAN_PRUNE_DELREN)) != 0u32
+    if out_va != 0u64 { let _ = guest_write_u32(out_va, 0u32) }
+    if (flags & ~0xFFu32) != 0u32
+        || (flags & (SPQ_SCAN_PRESENCE | SPQ_SCAN_VALIDITY | SPQ_SCAN_CALLBACK | SPQ_SCAN_CALLBACK_EX | SPQ_SCAN_SIGNER_INFO)) == 0u32
+        || (pruning && ((flags & SPQ_SCAN_INFORM_USER) != 0u32 || (flags & (SPQ_SCAN_PRESENCE | SPQ_SCAN_VALIDITY)) == 0u32))
+        || (callbacks && callback == 0u64)
+    {
+        set_err(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if pruning && snap.lifecycle == QueueLifecycle.Processing {
+        set_err(ERROR_FILEQUEUE_LOCKED)
+        return WIN32_FALSE
+    }
+    if (flags & (SPQ_SCAN_VALIDITY | SPQ_SCAN_SIGNER_INFO)) != 0u32 {
+        set_err(ERROR_NOT_SUPPORTED)
+        return WIN32_FALSE
+    }
+    let present: Vec<bool> = Vec.with_capacity(snap.copies.len())
+    let passed = true
+    for i in 0u64..snap.copies.len() {
+        let cp = snap.copies[i].clone()
+        let inspect = (flags & (SPQ_SCAN_PRESENCE | SPQ_SCAN_CALLBACK_EX)) != 0u32
+            || (cp.style & SP_COPY_FORCE_IN_USE) != 0u32
+        let exists = inspect && host_file_exists_exact(SetupApiCoreHost.path_absolute(cp.target)).is_ok()
+        if !exists { passed = false }
+        present.push(exists)
+        if callbacks {
+            match scan_notify(callback, context, flags, cp, exists, wide) {
+                .Ok(0u32) => {}
+                .Ok(code) => {
+                    if out_va != 0u64 { let _ = guest_write_u32(out_va, code) }
+                    return WIN32_FALSE
+                }
+                .Err(e) => {
+                    set_err(e)
+                    return WIN32_FALSE
+                }
+            }
+        }
+    }
+    if (flags & (SPQ_SCAN_PRESENCE | SPQ_SCAN_INFORM_USER)) == (SPQ_SCAN_PRESENCE | SPQ_SCAN_INFORM_USER)
+        && passed
+        && present.len() > 0u64
+    {
+        set_err(ERROR_NOT_SUPPORTED)
+        return WIN32_FALSE
+    }
+    let has_other: bool = if pruning {
+        match scan_prune_identity(mut state, handle, flags, snap, present.view_of()) {
+            .Ok(r) => r
+            .Err(e) => {
+                set_err(e)
+                return WIN32_FALSE
+            }
+        }
+    } else {
+        snap.deletes.len() > 0u64 || snap.renames.len() > 0u64
+    }
+    if out_va != 0u64 && !callbacks && passed {
+        let _ = guest_write_u32(out_va, if has_other { 2u32 } else { 1u32 })
+    }
+    set_err(ERROR_SUCCESS)
+    WIN32_TRUE
+}
