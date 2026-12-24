@@ -1,0 +1,904 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/msxml3/{handles661,rowset662}.rs and
+// msxml3.rs (`set_document_rowset`, excluding test modules).
+// Derived from Wine 11.23 / 12.0-rc2 dlls/msxml3/ and OLE DB IDL headers
+// (`oledb.idl`, `dbs.idl`, `access.idl`, `rstchg.idl`, `rstind.idl`, `oledberr.h`).
+// Copyright the Wine project authors.
+
+/// `msxml3.dll` ordinal-only DOM handle table (`#6`, `#7`, `#9`), document
+/// flags (`#10`), and generation-pinned OLE DB `ExternalRowset` acquisition and
+/// teardown (`#11`). Handles encode `(generation << 16) | slot_idx` with a
+/// strictly `0x00` top byte (bits 48..63 are zero; zero `*_TAG: u64` constants).
+namespace win32_t3_web_xml_1
+
+pub const MAX_HANDLES_PER_DOC: u64 = 4096u64
+pub const MAX_ROWSET_ATTACHMENTS: u32 = 64u32
+
+priv const HANDLE_GEN_SHIFT: u64 = 16u64
+priv const HANDLE_GEN_MASK: u64 = 0xFFFF_FFFFu64
+priv const HANDLE_SLOT_MASK: u64 = 0xFFFFu64
+
+// COM vtable slots (IUnknown + IAccessor)
+priv const RS_SLOT_QI: u64 = 0u64
+priv const RS_SLOT_ADD_REF: u64 = 1u64
+priv const RS_SLOT_RELEASE: u64 = 2u64
+priv const RS_SLOT_CREATE_ACCESSOR: u64 = 4u64
+priv const RS_SLOT_RELEASE_ACCESSOR: u64 = 6u64
+
+// OLE DB constants (Wine 12 access.idl / dbs.idl)
+priv const DBACCESSOR_ROWDATA: u64 = 0x02u64
+priv const DB_INVALID_HACCESSOR: u64 = 0u64
+priv const DBPART_VALUE: u32 = 1u32
+priv const DBPART_STATUS: u32 = 4u32
+priv const DBMEMOWNER_CLIENTOWNED: u32 = 0u32
+priv const DBPARAMIO_NOTPARAM: u32 = 0u32
+priv const DBTYPE_I4: u16 = 3u16
+priv const DBTYPE_UI4: u16 = 19u16
+priv const DBTYPE_BYTES: u16 = 128u16
+priv const DBTYPE_MODIFIER_MASK: u16 = 0xF000u16
+
+// x64 tagDBBINDING layout (`sizeof == 0x58`) and RowBuffer offsets
+priv const DBBINDING_SIZE: u64 = 0x58u64
+priv const BINDING_ARRAY_BYTES: u64 = 0xB0u64
+priv const OFFSET_OB_VALUE: u64 = 0x08u64
+priv const OFFSET_OB_STATUS: u64 = 0x18u64
+priv const KEY_STATUS_OFFSET: u64 = 0u64
+priv const KEY_VALUE_OFFSET: u64 = 4u64
+priv const KEY_MAX_BYTES: u64 = 4u64
+priv const PAGE_STATUS_OFFSET: u64 = 8u64
+priv const PAGE_VALUE_OFFSET: u64 = 16u64
+priv const PAGE_MAX_BYTES: u64 = 0x1F60u64 - 16u64
+
+// ---------------------------------------------------------------------------
+// Bounded per-document opaque DOM node handle table (`0x00` top byte)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct HandleSlot {
+    pub occupied: bool = false
+    pub generation: u64 = 0u64
+    pub doc_epoch: u64 = 0u64
+    pub node_id: u64 = 0u64
+    pub pin_count: u32 = 0u32
+}
+
+pub struct DocHandleTable {
+    pub slots: Vec<HandleSlot>
+    pub node_to_slot: Map<u64, u64>
+    pub active_count: u64
+}
+
+pub fn doc_handle_table_new() -> DocHandleTable {
+    DocHandleTable { slots: [], node_to_slot: Map.new(), active_count: 0u64 }
+}
+
+pub fn doc_handle_table_invalidate(mut tbl: DocHandleTable) {
+    tbl.slots.clear()
+    tbl.node_to_slot.clear()
+    tbl.active_count = 0u64
+}
+
+/// Encode `(slot_idx, generation)` as a positive `i64` with bits 48..63 == 0.
+priv fn encode_handle(slot_idx: u64, generation: u64) -> i64 {
+    let raw = ((generation & HANDLE_GEN_MASK) << HANDLE_GEN_SHIFT) | (slot_idx & HANDLE_SLOT_MASK)
+    raw.cast_signed()
+}
+
+priv fn decode_handle(handle: i64) -> Option<(u64, u64)> {
+    if handle <= 0i64 { return .None }
+    let raw = handle.cast_unsigned()
+    if (raw >> 48u64) != 0u64 { return .None }
+    let slot_idx = raw & HANDLE_SLOT_MASK
+    let gen = (raw >> HANDLE_GEN_SHIFT) & HANDLE_GEN_MASK
+    if gen == 0u64 || slot_idx >= MAX_HANDLES_PER_DOC { return .None }
+    .Some((slot_idx, gen))
+}
+
+priv fn handle_table_pin(
+    mut st: WebXml1State,
+    mut tbl: DocHandleTable,
+    doc_epoch: u64,
+    node_id: u64,
+) -> Result<i64, i32> {
+    if tbl.node_to_slot.lookup(node_id) is .Some(slot_idx) {
+        if slot_idx < tbl.slots.len() {
+            let s = tbl.slots[slot_idx]
+            if s.occupied && s.doc_epoch == doc_epoch && s.node_id == node_id && s.pin_count > 0u32 {
+                let .Some(next_pin) = checked_add_u32(s.pin_count, 1u32) else {
+                    return .Err(E_OUTOFMEMORY)
+                }
+                s.pin_count = next_pin
+                tbl.slots[slot_idx] = s
+                return .Ok(encode_handle(slot_idx, s.generation))
+            }
+        }
+        let _ = tbl.node_to_slot.remove(node_id)
+    }
+
+    if tbl.active_count >= MAX_HANDLES_PER_DOC { return .Err(E_OUTOFMEMORY) }
+
+    let free_idx: Option<u64> = .None
+    for i in 0u64..tbl.slots.len() {
+        if !tbl.slots[i].occupied {
+            free_idx = .Some(i)
+            break
+        }
+    }
+    let slot_idx: u64 = match free_idx {
+        .Some(idx) => idx
+        .None => {
+            if tbl.slots.len() >= MAX_HANDLES_PER_DOC { return .Err(E_OUTOFMEMORY) }
+            let idx = tbl.slots.len()
+            tbl.slots.push(HandleSlot {})
+            idx
+        }
+    }
+
+    if st.next_handle_gen == 0u64 || st.next_handle_gen > HANDLE_GEN_MASK {
+        return .Err(E_OUTOFMEMORY)
+    }
+    let gen = st.next_handle_gen
+    st.next_handle_gen += 1u64
+    tbl.slots[slot_idx] = HandleSlot {
+        occupied: true
+        generation: gen
+        doc_epoch
+        node_id
+        pin_count: 1u32
+    }
+    tbl.node_to_slot.insert(node_id, slot_idx)
+    tbl.active_count += 1u64
+    .Ok(encode_handle(slot_idx, gen))
+}
+
+priv fn handle_table_resolve(tbl: DocHandleTable, handle: i64, current_epoch: u64) -> Option<u64> {
+    let .Some((slot_idx, gen)) = decode_handle(handle) else { return .None }
+    if slot_idx >= tbl.slots.len() { return .None }
+    let s = tbl.slots[slot_idx]
+    if s.occupied && s.generation == gen && s.pin_count > 0u32 && s.doc_epoch == current_epoch {
+        .Some(s.node_id)
+    } else {
+        .None
+    }
+}
+
+priv fn handle_table_release(mut tbl: DocHandleTable, handle: i64) {
+    let .Some((slot_idx, gen)) = decode_handle(handle) else { return }
+    if slot_idx >= tbl.slots.len() { return }
+    let s = tbl.slots[slot_idx]
+    if !s.occupied || s.generation != gen { return }
+    if s.pin_count > 1u32 {
+        s.pin_count -= 1u32
+        tbl.slots[slot_idx] = s
+    } else {
+        let nid = s.node_id
+        tbl.slots[slot_idx] = HandleSlot {}
+        let _ = tbl.node_to_slot.remove(nid)
+        if tbl.active_count > 0u64 { tbl.active_count -= 1u64 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ordinal `#6`, `#7`, `#9`, `#10` entrypoints
+// ---------------------------------------------------------------------------
+
+/// Ordinal `#6`: `HRESULT GetDOMNodeFromHandle(IUnknown *pDoc, INT_PTR handle, IXMLDOMNode **ppNode)`
+pub fn msxml3_ord6_get_node_from_handle(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let p_doc = a.rcx
+    let handle = a.rdx.cast_signed()
+    let pp_node = a.r8
+    if pp_node == 0u64 || !accessible_bytes(pp_node, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(pp_node, 0u64)
+
+    let .Some(cap) = xml_extract_live_node(st, p_doc) else { return ret_i32(E_INVALIDARG) }
+    if cap.kind != NODE_DOCUMENT || cap.node_id != 0u64 { return ret_i32(E_INVALIDARG) }
+    let doc_id = cap.doc_id
+
+    let resolved: Option<(u64, i32, u64)> = match st.xml_docs.get_view(doc_id) {
+        .Some(d) => {
+            let nid_opt: Option<u64> = if handle == -1i64 {
+                .Some(d.root_id)
+            } else if handle == 0i64 {
+                doc_document_element(d)
+            } else {
+                handle_table_resolve(d.handles, handle, d.doc_epoch)
+            }
+            match nid_opt {
+                .Some(nid) if nid < d.nodes.len() => .Some((nid, d.nodes[nid].kind, d.doc_epoch))
+                _ => .None
+            }
+        }
+        .None => .None
+    }
+
+    if resolved is .Some((nid, kind, epoch)) {
+        let w = create_node_wrapper_for_snapshot(mut st, doc_id, epoch, nid, kind)
+        if w == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+        if !accessible_bytes(pp_node, 8u64, true) {
+            let _ = com_release(mut st, w)
+            return ret_i32(E_POINTER)
+        }
+        wr_u64(pp_node, w)
+    }
+    ret_i32(S_OK)
+}
+
+/// Ordinal `#7`: `HRESULT GetDOMNodeHandle(IXMLDOMNode *pNode, IXMLDOMNode *pRootElem, INT_PTR *pHandle)`
+pub fn msxml3_ord7_get_node_handle(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let p_node = a.rcx
+    let p_root = a.rdx
+    let p_handle = a.r8
+    if p_handle == 0u64 || !accessible_bytes(p_handle, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_i64(p_handle, 0i64)
+
+    let .Some(node) = xml_extract_live_node(st, p_node) else { return ret_i32(E_INVALIDARG) }
+    let has_root = p_root != 0u64
+    let root_doc_id: u32 = 0u32
+    let root_epoch: u64 = 0u64
+    let root_node_id: u64 = 0u64
+    if has_root {
+        let .Some(r) = xml_extract_live_node(st, p_root) else { return ret_i32(E_INVALIDARG) }
+        root_doc_id = r.doc_id
+        root_epoch = r.doc_epoch
+        root_node_id = r.node_id
+    }
+
+    if node.kind == NODE_DOCUMENT && node.node_id == 0u64 {
+        wr_i64(p_handle, -1i64)
+        return ret_i32(S_OK)
+    }
+
+    let .Some(doc) = st.xml_docs.remove(node.doc_id) else { return ret_i32(E_INVALIDARG) }
+    if !doc_is_live_node(doc, node.doc_epoch, node.node_id) {
+        st.xml_docs.insert(node.doc_id, move doc)
+        return ret_i32(E_FAIL)
+    }
+    let res: Result<i64, i32> = if has_root
+        && root_doc_id == node.doc_id
+        && root_node_id == node.node_id
+        && doc_is_live_node(doc, root_epoch, root_node_id)
+    {
+        .Ok(0i64)
+    } else {
+        handle_table_pin(mut st, mut doc.handles, node.doc_epoch, node.node_id)
+    }
+    st.xml_docs.insert(node.doc_id, move doc)
+
+    match res {
+        .Ok(h) => {
+            if !accessible_bytes(p_handle, 8u64, true) {
+                if h > 0i64 {
+                    if st.xml_docs.remove(node.doc_id) is .Some(d2) {
+                        handle_table_release(mut d2.handles, h)
+                        st.xml_docs.insert(node.doc_id, move d2)
+                    }
+                }
+                return ret_i32(E_POINTER)
+            }
+            wr_i64(p_handle, h)
+            ret_i32(S_OK)
+        }
+        .Err(hr) => ret_i32(hr)
+    }
+}
+
+/// Ordinal `#9`: `HRESULT ReleaseDOMNodeHandle(IUnknown *pDoc, INT_PTR handle)`
+pub fn msxml3_ord9_release_node_handle(mut st: WebXml1State, a: Win64Args) -> u64 {
+    let p_doc = a.rcx
+    let handle = a.rdx.cast_signed()
+    let .Some(cap) = xml_extract_live_node(st, p_doc) else { return ret_i32(E_INVALIDARG) }
+    if cap.kind != NODE_DOCUMENT || cap.node_id != 0u64 { return ret_i32(E_INVALIDARG) }
+    if handle != -1i64 && handle != 0i64 {
+        if st.xml_docs.remove(cap.doc_id) is .Some(doc) {
+            handle_table_release(mut doc.handles, handle)
+            st.xml_docs.insert(cap.doc_id, move doc)
+        }
+    }
+    ret_i32(S_OK)
+}
+
+/// Ordinal `#10`: `HRESULT SetDOMFlags(IUnknown *pDoc, DWORD dwFlags)`
+pub fn msxml3_ord10_set_dom_flags(mut st: WebXml1State, a: Win64Args) -> u64 {
+    let p_doc = a.rcx
+    let flags = low_u32(a.rdx)
+    let .Some(cap) = xml_extract_live_node(st, p_doc) else { return ret_i32(E_INVALIDARG) }
+    if cap.kind != NODE_DOCUMENT || cap.node_id != 0u64 { return ret_i32(E_INVALIDARG) }
+    if st.xml_docs.remove(cap.doc_id) is .Some(doc) {
+        doc.dom_flags = flags
+        st.xml_docs.insert(cap.doc_id, move doc)
+    }
+    ret_i32(S_OK)
+}
+
+// ---------------------------------------------------------------------------
+// Ordinal `#11`: Generation-pinned OLE DB `ExternalRowset`
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct ValidatedCallback {
+    pub slot: u64 = 0u64
+    pub addr: u64 = 0u64
+    pub generation: u64 = 0u64
+    pub has_generation: bool = false
+    pub is_self: bool = false
+}
+
+pub struct WatchedCom {
+    pub raw: u64
+    pub vtbl: u64
+    pub cbs: Vec<ValidatedCallback>
+}
+
+pub struct ExternalRowset {
+    pub rowset: WatchedCom
+    pub rowset_change: Option<WatchedCom>
+    pub rowset_index: Option<WatchedCom>
+    pub accessor: Option<WatchedCom>
+    pub h_accessor_row: u64
+    pub h_accessor_key: u64
+}
+
+priv fn ranges_overlap(a0: u64, a1: u64, b0: u64, b1: u64) -> bool {
+    a0 < b1 && b0 < a1
+}
+
+priv fn capture_callback(st: WebXml1State, slot: u64, addr: u64) -> Result<ValidatedCallback, i32> needs {
+    WebXml1Host
+} {
+    if addr == 0u64 { return .Err(E_POINTER) }
+    if is_self_com_method(st, addr) {
+        return .Ok(ValidatedCallback {
+            slot, addr, generation: 0u64, has_generation: false, is_self: true
+        })
+    }
+    if !WebXml1Host.is_valid_com_method(addr) { return .Err(E_POINTER) }
+    let .Some(gen) = WebXml1Host.callback_generation(addr) else { return .Err(E_POINTER) }
+    .Ok(ValidatedCallback { slot, addr, generation: gen, has_generation: true, is_self: false })
+}
+
+priv fn verify_callback_live(st: WebXml1State, cb: ValidatedCallback) -> bool needs { WebXml1Host } {
+    if cb.addr == 0u64 { return false }
+    if cb.is_self { return is_self_com_method(st, cb.addr) }
+    if is_self_com_method(st, cb.addr) { return false }
+    if !WebXml1Host.is_valid_com_method(cb.addr) { return false }
+    match WebXml1Host.callback_generation(cb.addr) {
+        .Some(gen) => cb.has_generation && gen == cb.generation
+        .None => false
+    }
+}
+
+priv fn watch_com_capture(
+    st: WebXml1State,
+    obj: u64,
+    slots: [u64],
+) -> Result<WatchedCom, i32> needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    if obj == 0u64 || !accessible_bytes(obj, 8u64, false) { return .Err(E_POINTER) }
+    let vtbl = rd_u64(obj)
+    if vtbl == 0u64 { return .Err(E_POINTER) }
+    let cbs: Vec<ValidatedCallback> = Vec.with_capacity(slots.len())
+    for i in 0u64..slots.len() {
+        let sl = slots[i]
+        let .Some(off) = checked_mul64(sl, 8u64) else { return .Err(E_POINTER) }
+        let .Some(entry_va) = checked_add64(vtbl, off) else { return .Err(E_POINTER) }
+        if !accessible_bytes(entry_va, 8u64, false) { return .Err(E_POINTER) }
+        let target = rd_u64(entry_va)
+        let cb = match capture_callback(st, sl, target) {
+            .Ok(c) => c
+            .Err(hr) => return .Err(hr)
+        }
+        cbs.push(cb)
+    }
+    .Ok(WatchedCom { raw: obj, vtbl, cbs: move cbs })
+}
+
+priv fn watch_com_target(
+    st: WebXml1State,
+    wc: WatchedCom,
+    slot: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    if wc.raw == 0u64 || !accessible_bytes(wc.raw, 8u64, false) { return .Err(E_POINTER) }
+    if rd_u64(wc.raw) != wc.vtbl { return .Err(E_POINTER) }
+    let .Some(off) = checked_mul64(slot, 8u64) else { return .Err(E_POINTER) }
+    let .Some(entry_va) = checked_add64(wc.vtbl, off) else { return .Err(E_POINTER) }
+    if !accessible_bytes(entry_va, 8u64, false) { return .Err(E_POINTER) }
+    let target = rd_u64(entry_va)
+    for i in 0u64..wc.cbs.len() {
+        let cb = wc.cbs[i]
+        if cb.slot == slot {
+            if cb.addr == target && verify_callback_live(st, cb) {
+                return .Ok(target)
+            }
+            return .Err(E_POINTER)
+        }
+    }
+    .Err(E_POINTER)
+}
+
+priv fn watch_com_overlaps(wc: WatchedCom, b0: u64, b1: u64) -> bool {
+    if checked_add64(wc.raw, 8u64) is .Some(re) {
+        if ranges_overlap(wc.raw, re, b0, b1) { return true }
+    } else {
+        return true
+    }
+    for i in 0u64..wc.cbs.len() {
+        let sl = wc.cbs[i].slot
+        if checked_mul64(sl, 8u64) is .Some(off) {
+            if checked_add64(wc.vtbl, off) is .Some(s0) {
+                if checked_add64(s0, 8u64) is .Some(s1) {
+                    if ranges_overlap(s0, s1, b0, b1) { return true }
+                } else {
+                    return true
+                }
+            } else {
+                return true
+            }
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+priv fn watch_com_release(mut st: WebXml1State, wc: WatchedCom) needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    if watch_com_target(st, wc, RS_SLOT_RELEASE) is .Ok(fn_va) {
+        let _ = invoke_fn(mut st, fn_va, [wc.raw])
+    }
+}
+
+priv fn safe_release_fresh_com(mut st: WebXml1State, ptr: u64) needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    if ptr == 0u64 { return }
+    if watch_com_capture(st, ptr, [RS_SLOT_RELEASE]) is .Ok(wc) {
+        watch_com_release(mut st, wc)
+    }
+}
+
+priv fn rs_alloc_scratch(mut st: WebXml1State, bytes: u64) -> (u64, bool) needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    match WebXml1Host.alloc_scratch(bytes) {
+        .Handled(p) => (p, true)
+        .Unavailable => (state_heap_alloc(mut st, bytes, true), false)
+    }
+}
+
+priv fn rs_free_scratch(mut st: WebXml1State, ptr: u64, from_host: bool) needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    if ptr == 0u64 { return }
+    if from_host { WebXml1Host.free_scratch(ptr) } else { state_heap_free(mut st, ptr) }
+}
+
+priv fn validate_db_binding(snap: [u8], base: u64, is_page: bool) -> i32 {
+    let p_type_info = le_u64(snap, base + 0x20u64)
+    let p_object = le_u64(snap, base + 0x28u64)
+    let p_bind_ext = le_u64(snap, base + 0x30u64)
+    let dw_part = le_u32(snap, base + 0x38u64)
+    let dw_mem_owner = le_u32(snap, base + 0x3Cu64)
+    let e_param_io = le_u32(snap, base + 0x40u64)
+    let cb_max_len = le_u64(snap, base + 0x48u64)
+    let dw_flags = le_u32(snap, base + 0x50u64)
+    let w_type = le_u16(snap, base + 0x54u64)
+
+    if p_type_info != 0u64
+        || p_object != 0u64
+        || p_bind_ext != 0u64
+        || dw_mem_owner != DBMEMOWNER_CLIENTOWNED
+        || e_param_io != DBPARAMIO_NOTPARAM
+        || dw_flags != 0u32
+    {
+        return DB_E_BADBINDINFO
+    }
+    if (dw_part & (0xFFFF_FFFFu32 ^ (DBPART_VALUE | DBPART_STATUS))) != 0u32 || (dw_part & DBPART_VALUE) == 0u32 {
+        return DB_E_BADBINDINFO
+    }
+    if (w_type & DBTYPE_MODIFIER_MASK) != 0u16 {
+        return DB_E_BADBINDINFO
+    }
+    if !is_page {
+        if w_type == DBTYPE_I4 || w_type == DBTYPE_UI4 {
+            return S_OK
+        }
+        if w_type == DBTYPE_BYTES {
+            if cb_max_len == 0u64 || cb_max_len > KEY_MAX_BYTES { return DB_E_BADBINDINFO }
+            return S_OK
+        }
+        return DB_E_BADBINDINFO
+    }
+    if w_type != DBTYPE_BYTES || cb_max_len == 0u64 || cb_max_len > PAGE_MAX_BYTES {
+        return DB_E_BADBINDINFO
+    }
+    S_OK
+}
+
+priv fn snapshot_unchanged(binding: u64, expected: [u8]) -> bool needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    if !accessible_bytes(binding, BINDING_ARRAY_BYTES, false) { return false }
+    let cur = rd_bytes(binding, BINDING_ARRAY_BYTES)
+    if cur.len() != expected.len() { return false }
+    for i in 0u64..cur.len() {
+        if cur[i] != expected[i] { return false }
+    }
+    true
+}
+
+priv fn put_le_u64_vec(mut buf: Vec<u8>, off: u64, val: u64) {
+    for i in 0u64..8u64 {
+        buf[off + i] = low_u8(val >> (i * 8u64))
+    }
+}
+
+priv fn rs_query_watched(
+    mut st: WebXml1State,
+    rowset: WatchedCom,
+    iid: Guid,
+    slots: [u64],
+    b0: u64,
+    b1: u64,
+) -> Result<WatchedCom, i32> needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let (scratch, from_host) = rs_alloc_scratch(mut st, 24u64)
+    if scratch == 0u64 || !accessible_bytes(scratch, 24u64, true) {
+        rs_free_scratch(mut st, scratch, from_host)
+        return .Err(E_OUTOFMEMORY)
+    }
+    wr_guid(scratch, iid)
+    let out_va = scratch + 16u64
+    wr_u64(out_va, 0u64)
+
+    let qi_fn = match watch_com_target(st, rowset, RS_SLOT_QI) {
+        .Ok(f) => f
+        .Err(hr) => {
+            rs_free_scratch(mut st, scratch, from_host)
+            return .Err(hr)
+        }
+    }
+    let hr = match invoke_fn(mut st, qi_fn, [rowset.raw, scratch, out_va]) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_POINTER
+    }
+    if !accessible_bytes(scratch, 24u64, false) {
+        rs_free_scratch(mut st, scratch, from_host)
+        return .Err(E_POINTER)
+    }
+    let out = rd_u64(out_va)
+    rs_free_scratch(mut st, scratch, from_host)
+
+    if hr != S_OK {
+        if hr >= 0i32 && out != 0u64 { safe_release_fresh_com(mut st, out) }
+        return .Err(if hr < 0i32 { hr } else { E_NOINTERFACE })
+    }
+    if out == 0u64 { return .Err(E_NOINTERFACE) }
+    let iface = match watch_com_capture(st, out, slots) {
+        .Ok(w) => move w
+        .Err(e) => {
+            safe_release_fresh_com(mut st, out)
+            return .Err(e)
+        }
+    }
+    if watch_com_overlaps(iface, b0, b1) {
+        watch_com_release(mut st, iface)
+        return .Err(E_INVALIDARG)
+    }
+    .Ok(move iface)
+}
+
+priv fn rs_release_accessor(mut st: WebXml1State, accessor: WatchedCom, handle: u64) needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    if handle == DB_INVALID_HACCESSOR { return }
+    if watch_com_target(st, accessor, RS_SLOT_RELEASE_ACCESSOR) is .Ok(fn_va) {
+        let _ = invoke_fn(mut st, fn_va, [accessor.raw, handle, 0u64])
+    }
+}
+
+priv fn rs_create_accessor(
+    mut st: WebXml1State,
+    accessor: WatchedCom,
+    bindings: u64,
+    count: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let (scratch, from_host) = rs_alloc_scratch(mut st, 8u64)
+    if scratch == 0u64 || !accessible_bytes(scratch, 8u64, true) {
+        rs_free_scratch(mut st, scratch, from_host)
+        return .Err(E_OUTOFMEMORY)
+    }
+    wr_u64(scratch, 0u64)
+    let create_fn = match watch_com_target(st, accessor, RS_SLOT_CREATE_ACCESSOR) {
+        .Ok(f) => f
+        .Err(hr) => {
+            rs_free_scratch(mut st, scratch, from_host)
+            return .Err(hr)
+        }
+    }
+    let hr = match invoke_fn(
+        mut st,
+        create_fn,
+        [accessor.raw, DBACCESSOR_ROWDATA, count, bindings, 0u64, scratch, 0u64],
+    ) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_POINTER
+    }
+    if !accessible_bytes(scratch, 8u64, false) {
+        rs_free_scratch(mut st, scratch, from_host)
+        return .Err(E_POINTER)
+    }
+    let handle = rd_u64(scratch)
+    rs_free_scratch(mut st, scratch, from_host)
+    if hr != S_OK {
+        if hr >= 0i32 && handle != DB_INVALID_HACCESSOR {
+            rs_release_accessor(mut st, accessor, handle)
+        }
+        return .Err(if hr < 0i32 { hr } else { DB_E_ERRORSOCCURRED })
+    }
+    if handle == DB_INVALID_HACCESSOR { return .Err(E_FAIL) }
+    .Ok(handle)
+}
+
+priv fn rowset_dispose_val(mut st: WebXml1State, rs: ExternalRowset) needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    if rs.accessor is .Some(acc) {
+        if rs.h_accessor_row != DB_INVALID_HACCESSOR {
+            rs_release_accessor(mut st, acc, rs.h_accessor_row)
+        }
+        if rs.h_accessor_key != DB_INVALID_HACCESSOR {
+            rs_release_accessor(mut st, acc, rs.h_accessor_key)
+        }
+        watch_com_release(mut st, acc)
+    }
+    if rs.rowset_index is .Some(ri) { watch_com_release(mut st, ri) }
+    if rs.rowset_change is .Some(rc) { watch_com_release(mut st, rc) }
+    watch_com_release(mut st, rs.rowset)
+    if st.rowset_attachments > 0u32 { st.rowset_attachments -= 1u32 }
+}
+
+pub fn rowset_dispose(mut st: WebXml1State, rid: u32) needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    if st.xml_rowsets.remove(rid) is .Some(rs) {
+        rowset_dispose_val(mut st, rs)
+    }
+}
+
+priv fn rowset_release_slot(mut st: WebXml1State) {
+    if st.rowset_attachments > 0u32 { st.rowset_attachments -= 1u32 }
+}
+
+priv fn rowset_acquire(
+    mut st: WebXml1State,
+    rowset_ptr: u64,
+    binding: u64,
+) -> Result<ExternalRowset, i32> needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    if rowset_ptr == 0u64 || binding == 0u64 { return .Err(E_POINTER) }
+    let .Some(b_end) = checked_add64(binding, BINDING_ARRAY_BYTES) else { return .Err(E_POINTER) }
+    if st.rowset_attachments >= MAX_ROWSET_ATTACHMENTS { return .Err(E_OUTOFMEMORY) }
+    st.rowset_attachments += 1u32
+
+    if !accessible_bytes(binding, BINDING_ARRAY_BYTES, true) {
+        rowset_release_slot(mut st)
+        return .Err(E_POINTER)
+    }
+    let rs_watch = match watch_com_capture(st, rowset_ptr, [RS_SLOT_QI, RS_SLOT_ADD_REF, RS_SLOT_RELEASE]) {
+        .Ok(w) => move w
+        .Err(hr) => { rowset_release_slot(mut st); return .Err(hr) }
+    }
+    if watch_com_overlaps(rs_watch, binding, b_end) {
+        rowset_release_slot(mut st)
+        return .Err(E_INVALIDARG)
+    }
+
+    let snap = rd_bytes(binding, BINDING_ARRAY_BYTES)
+    if snap.len() != BINDING_ARRAY_BYTES {
+        rowset_release_slot(mut st)
+        return .Err(E_POINTER)
+    }
+    let v0 = validate_db_binding(snap.view_of(), 0u64, false)
+    if v0 < 0i32 { rowset_release_slot(mut st); return .Err(v0) }
+    let v1 = validate_db_binding(snap.view_of(), DBBINDING_SIZE, true)
+    if v1 < 0i32 { rowset_release_slot(mut st); return .Err(v1) }
+
+    // 1. AddRef pRowset
+    let add_fn = match watch_com_target(st, rs_watch, RS_SLOT_ADD_REF) {
+        .Ok(f) => f
+        .Err(hr) => { rowset_release_slot(mut st); return .Err(hr) }
+    }
+    let _ = invoke_fn(mut st, add_fn, [rowset_ptr])
+
+    // 2. Query mandatory OLE DB interfaces in retail order
+    let r_chg = match rs_query_watched(mut st, rs_watch, IID_IROWSET_CHANGE, [RS_SLOT_RELEASE], binding, b_end) {
+        .Ok(w) => move w
+        .Err(hr) => {
+            watch_com_release(mut st, rs_watch)
+            rowset_release_slot(mut st)
+            return .Err(hr)
+        }
+    }
+    let r_idx = match rs_query_watched(mut st, rs_watch, IID_IROWSET_INDEX, [RS_SLOT_RELEASE], binding, b_end) {
+        .Ok(w) => move w
+        .Err(hr) => {
+            watch_com_release(mut st, r_chg)
+            watch_com_release(mut st, rs_watch)
+            rowset_release_slot(mut st)
+            return .Err(hr)
+        }
+    }
+    let r_acc = match rs_query_watched(
+        mut st,
+        rs_watch,
+        IID_IACCESSOR,
+        [RS_SLOT_RELEASE, RS_SLOT_CREATE_ACCESSOR, RS_SLOT_RELEASE_ACCESSOR],
+        binding,
+        b_end,
+    ) {
+        .Ok(w) => move w
+        .Err(hr) => {
+            watch_com_release(mut st, r_idx)
+            watch_com_release(mut st, r_chg)
+            watch_com_release(mut st, rs_watch)
+            rowset_release_slot(mut st)
+            return .Err(hr)
+        }
+    }
+
+    // 3. Publish RowBuffer offsets before calling CreateAccessor
+    let o0 = OFFSET_OB_STATUS
+    let o1 = OFFSET_OB_VALUE
+    let o2 = DBBINDING_SIZE + OFFSET_OB_STATUS
+    let o3 = DBBINDING_SIZE + OFFSET_OB_VALUE
+    if !snapshot_unchanged(binding, snap.view_of())
+        || !accessible_bytes(binding + o0, 8u64, true)
+        || !accessible_bytes(binding + o1, 8u64, true)
+        || !accessible_bytes(binding + o2, 8u64, true)
+        || !accessible_bytes(binding + o3, 8u64, true)
+    {
+        watch_com_release(mut st, r_acc)
+        watch_com_release(mut st, r_idx)
+        watch_com_release(mut st, r_chg)
+        watch_com_release(mut st, rs_watch)
+        rowset_release_slot(mut st)
+        return .Err(E_POINTER)
+    }
+    wr_u64(binding + o0, KEY_STATUS_OFFSET)
+    wr_u64(binding + o1, KEY_VALUE_OFFSET)
+    wr_u64(binding + o2, PAGE_STATUS_OFFSET)
+    wr_u64(binding + o3, PAGE_VALUE_OFFSET)
+    put_le_u64_vec(mut snap, o0, KEY_STATUS_OFFSET)
+    put_le_u64_vec(mut snap, o1, KEY_VALUE_OFFSET)
+    put_le_u64_vec(mut snap, o2, PAGE_STATUS_OFFSET)
+    put_le_u64_vec(mut snap, o3, PAGE_VALUE_OFFSET)
+
+    // 4. Create 2-column row accessor, then 1-column key accessor
+    let h_row: u64 = 0u64
+    let h_key: u64 = 0u64
+    let err_hr: i32 = S_OK
+    if !snapshot_unchanged(binding, snap.view_of()) {
+        err_hr = E_POINTER
+    } else {
+        match rs_create_accessor(mut st, r_acc, binding, 2u64) {
+            .Ok(h) => h_row = h
+            .Err(hr) => err_hr = hr
+        }
+    }
+    if err_hr == S_OK {
+        if !snapshot_unchanged(binding, snap.view_of()) {
+            err_hr = E_POINTER
+        } else {
+            match rs_create_accessor(mut st, r_acc, binding, 1u64) {
+                .Ok(h) => h_key = h
+                .Err(hr) => err_hr = hr
+            }
+        }
+    }
+    if err_hr == S_OK && !snapshot_unchanged(binding, snap.view_of()) {
+        err_hr = E_POINTER
+    }
+    if err_hr != S_OK {
+        if h_row != 0u64 { rs_release_accessor(mut st, r_acc, h_row) }
+        if h_key != 0u64 { rs_release_accessor(mut st, r_acc, h_key) }
+        watch_com_release(mut st, r_acc)
+        watch_com_release(mut st, r_idx)
+        watch_com_release(mut st, r_chg)
+        watch_com_release(mut st, rs_watch)
+        rowset_release_slot(mut st)
+        return .Err(err_hr)
+    }
+    .Ok(ExternalRowset {
+        rowset: move rs_watch
+        rowset_change: .Some(move r_chg)
+        rowset_index: .Some(move r_idx)
+        accessor: .Some(move r_acc)
+        h_accessor_row: h_row
+        h_accessor_key: h_key
+    })
+}
+
+/// Ordinal `#11`: `HRESULT SetDocumentRowset(IUnknown *pDoc, IUnknown *pRowset, DBBINDING *pBindings)`
+pub fn msxml3_ord11_set_document_rowset(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let doc_ptr = a.rcx
+    let rowset_ptr = a.rdx
+    let bindings = a.r8
+
+    let .Some(owner) = xml_extract_live_node(st, doc_ptr) else { return ret_i32(E_INVALIDARG) }
+    if owner.kind != NODE_DOCUMENT || owner.node_id != 0u64 { return ret_i32(E_INVALIDARG) }
+    let doc_id = owner.doc_id
+    let owner_gen = owner.wrapper_gen
+    let epoch: u64 = match st.xml_docs.get_view(doc_id) {
+        .Some(d) => d.doc_epoch
+        .None => return ret_i32(E_INVALIDARG)
+    }
+    let .Some(next_epoch) = checked_add64(epoch, 1u64) else { return ret_i32(E_FAIL) }
+
+    // Pin document across external OLE DB callbacks so teardown cannot drop it.
+    xml_doc_add_ref(mut st, doc_id)
+    let rs = match rowset_acquire(mut st, rowset_ptr, bindings) {
+        .Ok(r) => move r
+        .Err(hr) => {
+            xml_doc_release(mut st, doc_id)
+            return ret_i32(hr)
+        }
+    }
+
+    let cur_epoch: u64 = match st.xml_docs.get_view(doc_id) {
+        .Some(d) => d.doc_epoch
+        .None => 0u64
+    }
+    if cur_epoch != epoch || !xml_wrapper_still_registered(st, doc_ptr, owner_gen) {
+        rowset_dispose_val(mut st, rs)
+        xml_doc_release(mut st, doc_id)
+        return ret_i32(E_FAIL)
+    }
+
+    let fresh = match xml_doc_new(mut st) {
+        .Ok(d) => move d
+        .Err(hr) => {
+            rowset_dispose_val(mut st, rs)
+            xml_doc_release(mut st, doc_id)
+            return ret_i32(hr)
+        }
+    }
+
+    let rid = st.next_rowset_id
+    st.next_rowset_id += 1u32
+    let .Some(prior) = st.xml_docs.remove(doc_id) else {
+        budget_free_all(mut st, mut fresh.budget)
+        rowset_dispose_val(mut st, rs)
+        xml_doc_release(mut st, doc_id)
+        return ret_i32(E_FAIL)
+    }
+    if prior.doc_epoch != epoch || !xml_wrapper_still_registered(st, doc_ptr, owner_gen) {
+        st.xml_docs.insert(doc_id, move prior)
+        budget_free_all(mut st, mut fresh.budget)
+        rowset_dispose_val(mut st, rs)
+        xml_doc_release(mut st, doc_id)
+        return ret_i32(E_FAIL)
+    }
+    fresh.ref_count = prior.ref_count
+    fresh.doc_epoch = next_epoch
+    fresh.dom_flags = prior.dom_flags
+    fresh.async_mode = prior.async_mode
+    fresh.validate_on_parse = prior.validate_on_parse
+    fresh.resolve_externals = prior.resolve_externals
+    fresh.preserve_whitespace = prior.preserve_whitespace
+    fresh.properties = prior.properties
+    fresh.selection_namespaces = prior.selection_namespaces
+    fresh.rowset_id = .Some(rid)
+    st.xml_rowsets.insert(rid, move rs)
+    st.xml_docs.insert(doc_id, move fresh)
+
+    budget_free_all(mut st, mut prior.budget)
+    if prior.rowset_id is .Some(old_rid) {
+        rowset_dispose(mut st, old_rid)
+    }
+    xml_doc_release(mut st, doc_id)
+    ret_i32(S_OK)
+}

@@ -1,0 +1,876 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/vbscript.rs.
+// Derived from Wine 11.23 dlls/vbscript/ (LGPL-2.1-or-later).
+// Copyright 2008, 2011 Jacek Caban for CodeWeavers
+// Copyright 2013, 2017 Piotr Caban for CodeWeavers
+// Copyright the Wine project authors.
+
+/// `vbscript.dll`: VBScript lexer/evaluator (case-insensitive), `VBScript.RegExp`
+/// matcher & COM objects (`IRegExp2`, `IRegExp`, `IMatchCollection2`, `IMatch2`,
+/// `ISubMatches`), and DLL exports.
+namespace win32_t3_web_xml_1
+
+// ---------------------------------------------------------------------------
+// Lightweight VBScript lexer & recursive-descent evaluator
+// ---------------------------------------------------------------------------
+
+priv const TK_IDENT: u8 = 0u8
+priv const TK_NUM: u8 = 1u8
+priv const TK_STR: u8 = 2u8
+priv const TK_PLUS: u8 = 3u8
+priv const TK_MINUS: u8 = 4u8
+priv const TK_STAR: u8 = 5u8
+priv const TK_SLASH: u8 = 6u8
+priv const TK_BSLASH: u8 = 7u8
+priv const TK_AMP: u8 = 8u8
+priv const TK_LPAREN: u8 = 9u8
+priv const TK_RPAREN: u8 = 10u8
+priv const TK_COMMA: u8 = 11u8
+priv const TK_COLON: u8 = 12u8
+priv const TK_NL: u8 = 13u8
+priv const TK_EQ: u8 = 14u8
+priv const TK_NE: u8 = 15u8
+priv const TK_LT: u8 = 16u8
+priv const TK_LE: u8 = 17u8
+priv const TK_GT: u8 = 18u8
+priv const TK_GE: u8 = 19u8
+priv const TK_EOF: u8 = 255u8
+
+priv struct VbsTok {
+    kind: u8
+    text: str
+    num: f64
+}
+
+priv fn mk_tok(kind: u8) -> VbsTok { VbsTok { kind, text: "", num: 0.0f64 } }
+
+priv fn lex_vbs(src: str) -> Result<Vec<VbsTok>, str> {
+    let cs = str_to_chars(src)
+    let out: Vec<VbsTok> = []
+    let i: u64 = 0u64
+    while i < cs.len() {
+        let c = cs[i]
+        if c == 13u32 || c == 10u32 { out.push(mk_tok(TK_NL)); i += 1u64; continue }
+        if is_unicode_ws(c) { i += 1u64; continue }
+        if c == 39u32 { // '\''
+            while i < cs.len() && cs[i] != 10u32 { i += 1u64 }
+            continue
+        }
+        if c == 34u32 { // '"'
+            i += 1u64
+            let b = std.bytes.Bytes.new()
+            while i < cs.len() {
+                if cs[i] == 34u32 {
+                    if i + 1u64 < cs.len() && cs[i + 1u64] == 34u32 {
+                        b.push_byte(34u8); i += 2u64
+                    } else {
+                        i += 1u64; break
+                    }
+                } else {
+                    push_utf8_cp(mut b, cs[i]); i += 1u64
+                }
+            }
+            let s = (try b.to_str()).ok() ?? ""
+            out.push(VbsTok { kind: TK_STR, text: move s, num: 0.0f64 })
+            continue
+        }
+        if c == 38u32 && i + 1u64 < cs.len() && (cs[i + 1u64] == 104u32 || cs[i + 1u64] == 72u32) {
+            i += 2u64
+            let start = i
+            while i < cs.len() && is_ascii_hexdigit(cs[i]) { i += 1u64 }
+            let hs = chars_slice_to_str(cs.view_of(), start, i)
+            let .Some(v) = parse_hex_u64(hs) else { return .Err("bad hex literal") }
+            out.push(VbsTok { kind: TK_NUM, text: "", num: v.to_f64() })
+            continue
+        }
+        if is_ascii_digit(c) {
+            let start = i
+            while i < cs.len() && (is_ascii_digit(cs[i]) || cs[i] == 46u32) { i += 1u64 }
+            let ns = chars_slice_to_str(cs.view_of(), start, i)
+            let .Ok(v) = try std.num.parse_f64(ns) else { return .Err("bad number") }
+            out.push(VbsTok { kind: TK_NUM, text: "", num: v })
+            continue
+        }
+        if is_ascii_alpha(c) || c == 95u32 {
+            let start = i
+            while i < cs.len() && (is_ascii_alnum(cs[i]) || cs[i] == 95u32) { i += 1u64 }
+            let id = chars_slice_to_str(cs.view_of(), start, i)
+            if eq_ascii_ci(id, "rem") {
+                while i < cs.len() && cs[i] != 10u32 { i += 1u64 }
+                continue
+            }
+            out.push(VbsTok { kind: TK_IDENT, text: move id, num: 0.0f64 })
+            continue
+        }
+        let nxt = if i + 1u64 < cs.len() { cs[i + 1u64] } else { 0u32 }
+        if c == 60u32 && nxt == 62u32 { out.push(mk_tok(TK_NE)); i += 2u64 }
+        else if c == 60u32 && nxt == 61u32 { out.push(mk_tok(TK_LE)); i += 2u64 }
+        else if c == 62u32 && nxt == 61u32 { out.push(mk_tok(TK_GE)); i += 2u64 }
+        else if c == 43u32 { out.push(mk_tok(TK_PLUS)); i += 1u64 }
+        else if c == 45u32 { out.push(mk_tok(TK_MINUS)); i += 1u64 }
+        else if c == 42u32 { out.push(mk_tok(TK_STAR)); i += 1u64 }
+        else if c == 47u32 { out.push(mk_tok(TK_SLASH)); i += 1u64 }
+        else if c == 92u32 { out.push(mk_tok(TK_BSLASH)); i += 1u64 }
+        else if c == 38u32 { out.push(mk_tok(TK_AMP)); i += 1u64 }
+        else if c == 40u32 { out.push(mk_tok(TK_LPAREN)); i += 1u64 }
+        else if c == 41u32 { out.push(mk_tok(TK_RPAREN)); i += 1u64 }
+        else if c == 44u32 { out.push(mk_tok(TK_COMMA)); i += 1u64 }
+        else if c == 58u32 { out.push(mk_tok(TK_COLON)); i += 1u64 }
+        else if c == 61u32 { out.push(mk_tok(TK_EQ)); i += 1u64 }
+        else if c == 60u32 { out.push(mk_tok(TK_LT)); i += 1u64 }
+        else if c == 62u32 { out.push(mk_tok(TK_GT)); i += 1u64 }
+        else { return .Err("unexpected character") }
+    }
+    .Ok(move out)
+}
+
+priv fn vbs_num(v: f64) -> ScriptVal {
+    if std.f64.is_finite(v) && std.f64.trunc(v) == v && v >= -2147483648.0f64 && v <= 2147483647.0f64 {
+        .Int(std.f64.to_i64(v).to_i32())
+    } else {
+        .Float(v)
+    }
+}
+
+pub fn vbs_str(v: ScriptVal) -> str {
+    match v {
+        .Empty | .Null => ""
+        .Bool(b) => if b { "True" } else { "False" }
+        .Int(n) => i64_to_str(n.to_i64())
+        .Float(f) => format_f64_str(f)
+        .Str(s) => s.clone()
+        .Dispatch(_) | .Unknown(_) => ""
+    }
+}
+
+priv fn tok_kind(toks: [VbsTok], pos: u64) -> u8 {
+    if pos < toks.len() { toks[pos].kind } else { TK_EOF }
+}
+
+priv fn tok_is_kw(toks: [VbsTok], pos: u64, kw: str) -> bool {
+    pos < toks.len() && toks[pos].kind == TK_IDENT && eq_ascii_ci(toks[pos].text, kw)
+}
+
+priv fn vbs_eval_program(mut st: WebXml1State, sid: u32, toks: [VbsTok]) -> Result<ScriptVal, str> needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let pos: u64 = 0u64
+    let last: ScriptVal = .Empty
+    while pos < toks.len() {
+        while tok_kind(toks, pos) == TK_NL || tok_kind(toks, pos) == TK_COLON { pos += 1u64 }
+        if pos >= toks.len() { break }
+        let .Ok(v) = vbs_eval_stmt(mut st, sid, toks, mut pos) else {
+            script_val_release(mut st, last)
+            return .Err("stmt error")
+        }
+        script_val_release(mut st, last)
+        last = move v
+        while tok_kind(toks, pos) == TK_NL || tok_kind(toks, pos) == TK_COLON { pos += 1u64 }
+    }
+    .Ok(move last)
+}
+
+priv fn vbs_eval_stmt(mut st: WebXml1State, sid: u32, toks: [VbsTok], mut pos: u64) -> Result<ScriptVal, str> needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    if tok_is_kw(toks, pos, "option") {
+        pos += 1u64
+        while pos < toks.len() && tok_kind(toks, pos) != TK_NL && tok_kind(toks, pos) != TK_COLON {
+            pos += 1u64
+        }
+        return .Ok(.Empty)
+    }
+    if tok_is_kw(toks, pos, "dim") {
+        pos += 1u64
+        while true {
+            if tok_kind(toks, pos) == TK_IDENT {
+                let nm = toks[pos].text.clone()
+                pos += 1u64
+                vbs_store_set_by_name(mut st, sid, nm, .Empty)
+            }
+            if tok_kind(toks, pos) == TK_COMMA { pos += 1u64 } else { break }
+        }
+        return .Ok(.Empty)
+    }
+    if tok_is_kw(toks, pos, "set") || tok_is_kw(toks, pos, "let") { pos += 1u64 }
+    if tok_kind(toks, pos) == TK_IDENT && tok_kind(toks, pos + 1u64) == TK_EQ {
+        let nm = toks[pos].text.clone()
+        pos += 2u64
+        let val = match vbs_eval_or(mut st, sid, toks, mut pos) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(move e)
+        }
+        let ret_copy = script_val_clone_addref(mut st, val)
+        vbs_store_set_by_name(mut st, sid, nm, move val)
+        return .Ok(move ret_copy)
+    }
+    vbs_eval_or(mut st, sid, toks, mut pos)
+}
+
+priv fn vbs_eval_or(mut st: WebXml1State, sid: u32, toks: [VbsTok], mut pos: u64) -> Result<ScriptVal, str> needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let lhs = match vbs_eval_and(mut st, sid, toks, mut pos) { .Ok(v) => move v, .Err(e) => return .Err(move e) }
+    while tok_is_kw(toks, pos, "or") {
+        pos += 1u64
+        let rhs = match vbs_eval_and(mut st, sid, toks, mut pos) {
+            .Ok(v) => move v
+            .Err(e) => { script_val_release(mut st, lhs); return .Err(move e) }
+        }
+        let b = script_val_as_bool(lhs) || script_val_as_bool(rhs)
+        script_val_release(mut st, lhs)
+        script_val_release(mut st, rhs)
+        lhs = .Bool(b)
+    }
+    .Ok(move lhs)
+}
+
+priv fn vbs_eval_and(mut st: WebXml1State, sid: u32, toks: [VbsTok], mut pos: u64) -> Result<ScriptVal, str> needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let lhs = match vbs_eval_not(mut st, sid, toks, mut pos) { .Ok(v) => move v, .Err(e) => return .Err(move e) }
+    while tok_is_kw(toks, pos, "and") {
+        pos += 1u64
+        let rhs = match vbs_eval_not(mut st, sid, toks, mut pos) {
+            .Ok(v) => move v
+            .Err(e) => { script_val_release(mut st, lhs); return .Err(move e) }
+        }
+        let b = script_val_as_bool(lhs) && script_val_as_bool(rhs)
+        script_val_release(mut st, lhs)
+        script_val_release(mut st, rhs)
+        lhs = .Bool(b)
+    }
+    .Ok(move lhs)
+}
+
+priv fn vbs_eval_not(mut st: WebXml1State, sid: u32, toks: [VbsTok], mut pos: u64) -> Result<ScriptVal, str> needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    if tok_is_kw(toks, pos, "not") {
+        pos += 1u64
+        let v = match vbs_eval_not(mut st, sid, toks, mut pos) { .Ok(x) => move x, .Err(e) => return .Err(move e) }
+        let b = !script_val_as_bool(v)
+        script_val_release(mut st, v)
+        return .Ok(.Bool(b))
+    }
+    vbs_eval_cmp(mut st, sid, toks, mut pos)
+}
+
+priv fn vbs_eval_cmp(mut st: WebXml1State, sid: u32, toks: [VbsTok], mut pos: u64) -> Result<ScriptVal, str> needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let lhs = match vbs_eval_concat(mut st, sid, toks, mut pos) { .Ok(v) => move v, .Err(e) => return .Err(move e) }
+    while true {
+        let op = tok_kind(toks, pos)
+        if op < TK_EQ || op > TK_GE { break }
+        pos += 1u64
+        let rhs = match vbs_eval_concat(mut st, sid, toks, mut pos) {
+            .Ok(v) => move v
+            .Err(e) => { script_val_release(mut st, lhs); return .Err(move e) }
+        }
+        let b = match (lhs, rhs) {
+            (.Str(a), .Str(c)) => {
+                let ord = cmp_str_bytes(a, c)
+                match op {
+                    14u8 => ord == .Equal
+                    15u8 => ord != .Equal
+                    16u8 => ord == .Less
+                    17u8 => ord == .Less || ord == .Equal
+                    18u8 => ord == .Greater
+                    _ => ord == .Greater || ord == .Equal
+                }
+            }
+            _ => {
+                let a = script_val_as_f64(lhs)
+                let c = script_val_as_f64(rhs)
+                match op {
+                    14u8 => a == c, 15u8 => a != c, 16u8 => a < c,
+                    17u8 => a <= c, 18u8 => a > c, _ => a >= c,
+                }
+            }
+        }
+        script_val_release(mut st, lhs)
+        script_val_release(mut st, rhs)
+        lhs = .Bool(b)
+    }
+    .Ok(move lhs)
+}
+
+priv fn vbs_eval_concat(mut st: WebXml1State, sid: u32, toks: [VbsTok], mut pos: u64) -> Result<ScriptVal, str> needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let lhs = match vbs_eval_add(mut st, sid, toks, mut pos) { .Ok(v) => move v, .Err(e) => return .Err(move e) }
+    while tok_kind(toks, pos) == TK_AMP {
+        pos += 1u64
+        let rhs = match vbs_eval_add(mut st, sid, toks, mut pos) {
+            .Ok(v) => move v
+            .Err(e) => { script_val_release(mut st, lhs); return .Err(move e) }
+        }
+        let s = vbs_str(lhs)
+        s.push(vbs_str(rhs))
+        script_val_release(mut st, lhs)
+        script_val_release(mut st, rhs)
+        lhs = .Str(move s)
+    }
+    .Ok(move lhs)
+}
+
+priv fn vbs_eval_add(mut st: WebXml1State, sid: u32, toks: [VbsTok], mut pos: u64) -> Result<ScriptVal, str> needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let lhs = match vbs_eval_mul(mut st, sid, toks, mut pos) { .Ok(v) => move v, .Err(e) => return .Err(move e) }
+    while tok_kind(toks, pos) == TK_PLUS || tok_kind(toks, pos) == TK_MINUS {
+        let op = tok_kind(toks, pos)
+        pos += 1u64
+        let rhs = match vbs_eval_mul(mut st, sid, toks, mut pos) {
+            .Ok(v) => move v
+            .Err(e) => { script_val_release(mut st, lhs); return .Err(move e) }
+        }
+        let next: ScriptVal = if op == TK_PLUS {
+            if lhs is .Str(_) && rhs is .Str(_) {
+                let s = vbs_str(lhs)
+                s.push(vbs_str(rhs))
+                .Str(move s)
+            } else {
+                vbs_num(script_val_as_f64(lhs) + script_val_as_f64(rhs))
+            }
+        } else {
+            vbs_num(script_val_as_f64(lhs) - script_val_as_f64(rhs))
+        }
+        script_val_release(mut st, lhs)
+        script_val_release(mut st, rhs)
+        lhs = move next
+    }
+    .Ok(move lhs)
+}
+
+priv fn f64_to_i64_checked(v: f64) -> i64 {
+    if !std.f64.is_finite(v) { return 0i64 }
+    if v >= 9223372036854774784.0f64 { return std.i64.MAX }
+    if v <= -9223372036854775808.0f64 { return std.i64.MIN }
+    std.f64.to_i64(std.f64.trunc(v))
+}
+
+priv fn vbs_eval_mul(mut st: WebXml1State, sid: u32, toks: [VbsTok], mut pos: u64) -> Result<ScriptVal, str> needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let lhs = match vbs_eval_unary(mut st, sid, toks, mut pos) { .Ok(v) => move v, .Err(e) => return .Err(move e) }
+    while true {
+        let k = tok_kind(toks, pos)
+        if k == TK_STAR || k == TK_SLASH {
+            pos += 1u64
+            let rhs = match vbs_eval_unary(mut st, sid, toks, mut pos) {
+                .Ok(v) => move v
+                .Err(e) => { script_val_release(mut st, lhs); return .Err(move e) }
+            }
+            let r = if k == TK_STAR {
+                vbs_num(script_val_as_f64(lhs) * script_val_as_f64(rhs))
+            } else {
+                vbs_num(script_val_as_f64(lhs) / script_val_as_f64(rhs))
+            }
+            script_val_release(mut st, lhs); script_val_release(mut st, rhs)
+            lhs = move r
+        } else if k == TK_BSLASH || tok_is_kw(toks, pos, "mod") {
+            let is_div = k == TK_BSLASH
+            pos += 1u64
+            let rhs = match vbs_eval_unary(mut st, sid, toks, mut pos) {
+                .Ok(v) => move v
+                .Err(e) => { script_val_release(mut st, lhs); return .Err(move e) }
+            }
+            let a = f64_to_i64_checked(script_val_as_f64(lhs))
+            let b = f64_to_i64_checked(script_val_as_f64(rhs))
+            script_val_release(mut st, lhs); script_val_release(mut st, rhs)
+            if b == 0i64 || (a == std.i64.MIN && b == -1i64) { return .Err("div overflow or zero") }
+            lhs = vbs_num((if is_div { a / b } else { a % b }).to_f64())
+        } else {
+            break
+        }
+    }
+    .Ok(move lhs)
+}
+
+priv fn vbs_eval_unary(mut st: WebXml1State, sid: u32, toks: [VbsTok], mut pos: u64) -> Result<ScriptVal, str> needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let k = tok_kind(toks, pos)
+    if k == TK_MINUS || k == TK_PLUS {
+        pos += 1u64
+        let v = match vbs_eval_unary(mut st, sid, toks, mut pos) { .Ok(x) => move x, .Err(e) => return .Err(move e) }
+        let f = script_val_as_f64(v)
+        script_val_release(mut st, v)
+        return .Ok(vbs_num(if k == TK_MINUS { -f } else { f }))
+    }
+    vbs_eval_primary(mut st, sid, toks, mut pos)
+}
+
+priv fn vbs_eval_primary(mut st: WebXml1State, sid: u32, toks: [VbsTok], mut pos: u64) -> Result<ScriptVal, str> needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let k = tok_kind(toks, pos)
+    if k == TK_NUM { let n = toks[pos].num; pos += 1u64; return .Ok(vbs_num(n)) }
+    if k == TK_STR { let s = toks[pos].text.clone(); pos += 1u64; return .Ok(.Str(move s)) }
+    if k == TK_LPAREN {
+        pos += 1u64
+        let v = match vbs_eval_or(mut st, sid, toks, mut pos) { .Ok(x) => move x, .Err(e) => return .Err(move e) }
+        if tok_kind(toks, pos) != TK_RPAREN {
+            script_val_release(mut st, v)
+            return .Err("expected ')'")
+        }
+        pos += 1u64
+        return .Ok(move v)
+    }
+    if k == TK_IDENT {
+        let id = toks[pos].text.clone()
+        pos += 1u64
+        if tok_kind(toks, pos) == TK_LPAREN {
+            pos += 1u64
+            let args: Vec<ScriptVal> = []
+            if tok_kind(toks, pos) != TK_RPAREN {
+                while true {
+                    let av = match vbs_eval_or(mut st, sid, toks, mut pos) {
+                        .Ok(x) => move x
+                        .Err(e) => {
+                            for j in 0u64..args.len() { script_val_release(mut st, args[j]) }
+                            return .Err(move e)
+                        }
+                    }
+                    args.push(move av)
+                    if tok_kind(toks, pos) == TK_COMMA { pos += 1u64 } else { break }
+                }
+            }
+            if tok_kind(toks, pos) != TK_RPAREN {
+                for j in 0u64..args.len() { script_val_release(mut st, args[j]) }
+                return .Err("expected ')'")
+            }
+            pos += 1u64
+            let res = vbs_call_builtin(ascii_lower(id), args.view_of())
+            for j in 0u64..args.len() { script_val_release(mut st, args[j]) }
+            return .Ok(move res)
+        }
+        let lo = ascii_lower(id)
+        if lo == "true" { return .Ok(.Bool(true)) }
+        if lo == "false" { return .Ok(.Bool(false)) }
+        if lo == "empty" { return .Ok(.Empty) }
+        if lo == "null" { return .Ok(.Null) }
+        if lo == "vbcrlf" { return .Ok(.Str("\r\n")) }
+        if lo == "vblf" { return .Ok(.Str("\n")) }
+        if lo == "vbcr" { return .Ok(.Str("\r")) }
+        if lo == "vbtab" { return .Ok(.Str("\t")) }
+        return .Ok(vbs_store_get_by_name(mut st, sid, id))
+    }
+    .Err("unexpected token")
+}
+
+priv fn arg_u64_nonneg(args: [ScriptVal], idx: u64, def: u64) -> u64 {
+    if idx >= args.len() { return def }
+    let f = script_val_as_f64(args[idx])
+    if !std.f64.is_finite(f) || f <= 0.0f64 { return 0u64 }
+    let n = f64_to_i64_checked(f)
+    if n < 0i64 { 0u64 } else { n.cast_unsigned() }
+}
+
+priv fn vbs_call_builtin(lower: str, args: [ScriptVal]) -> ScriptVal {
+    let s0 = if args.len() > 0u64 { vbs_str(args[0]) } else { "" }
+    match lower {
+        "len" => .Int(low_u32(str_to_chars(s0).len()).cast_signed())
+        "ucase" => .Str(ascii_upper(s0))
+        "lcase" => .Str(ascii_lower(s0))
+        "trim" => .Str(s0.trim())
+        "left" => {
+            let cs = str_to_chars(s0)
+            let n = min_u64(arg_u64_nonneg(args, 1u64, 0u64), cs.len())
+            .Str(chars_slice_to_str(cs.view_of(), 0u64, n))
+        }
+        "right" => {
+            let cs = str_to_chars(s0)
+            let n = arg_u64_nonneg(args, 1u64, 0u64)
+            let start = std.u64.saturating_sub(cs.len(), n)
+            .Str(chars_slice_to_str(cs.view_of(), start, cs.len()))
+        }
+        "mid" => {
+            let cs = str_to_chars(s0)
+            let s1 = max_u64(arg_u64_nonneg(args, 1u64, 1u64), 1u64)
+            let start = min_u64(s1 - 1u64, cs.len())
+            let len = arg_u64_nonneg(args, 2u64, cs.len() - start)
+            let end = min_u64(std.u64.saturating_add(start, len), cs.len())
+            .Str(chars_slice_to_str(cs.view_of(), start, end))
+        }
+        "cstr" => .Str(move s0)
+        "cint" | "clng" => {
+            let f = if args.len() > 0u64 { script_val_as_f64(args[0]) } else { 0.0f64 }
+            let n = f64_to_i64_checked(std.f64.round(f))
+            let cl = if n > 2147483647i64 { 2147483647i64 } else if n < -2147483648i64 { -2147483648i64 } else { n }
+            .Int(cl.to_i32())
+        }
+        "cdbl" => .Float(if args.len() > 0u64 { script_val_as_f64(args[0]) } else { 0.0f64 })
+        "abs" => vbs_num(std.f64.abs(if args.len() > 0u64 { script_val_as_f64(args[0]) } else { 0.0f64 }))
+        _ => .Empty
+    }
+}
+
+pub fn eval_vbs_source(mut st: WebXml1State, sid: u32, src: str) -> Result<ScriptVal, str> needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let toks = match lex_vbs(src) { .Ok(t) => move t, .Err(e) => return .Err(move e) }
+    vbs_eval_program(mut st, sid, toks.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// VBScript.RegExp matcher & COM objects
+// ---------------------------------------------------------------------------
+
+priv enum RxAtom {
+    Any
+    Lit(u32)
+    Digit
+    Word
+    Space
+    Class { chars: Vec<u32>, ranges: Vec<(u32, u32)>, negated: bool }
+}
+
+priv struct RxTok {
+    atom: RxAtom
+    min: u64
+    max: Option<u64>
+}
+
+pub struct VbsMatchRec {
+    pub value: str
+    pub first_index: i32
+    pub length: i32
+}
+
+pub struct VbsRegExpRecord {
+    pub pattern: str
+    pub ignore_case: bool
+    pub global: bool
+    pub multiline: bool
+}
+
+priv fn parse_simple_regex(pat: str) -> (bool, bool, Vec<RxTok>) {
+    let cs = str_to_chars(pat)
+    let lo: u64 = 0u64
+    let hi = cs.len()
+    let anc_s = lo < hi && cs[lo] == 94u32 // '^'
+    if anc_s { lo += 1u64 }
+    let anc_e = lo < hi && cs[hi - 1u64] == 36u32 && !(hi - lo >= 2u64 && cs[hi - 2u64] == 92u32)
+    if anc_e { hi -= 1u64 }
+    let toks: Vec<RxTok> = []
+    let i = lo
+    while i < hi {
+        let c = cs[i]
+        if c == 40u32 || c == 41u32 { i += 1u64; continue }
+        let atom: RxAtom = if c == 46u32 {
+            i += 1u64; .Any
+        } else if c == 92u32 && i + 1u64 < hi {
+            let nc = cs[i + 1u64]; i += 2u64
+            if nc == 100u32 { .Digit } else if nc == 119u32 { .Word }
+            else if nc == 115u32 { .Space } else { .Lit(nc) }
+        } else if c == 91u32 {
+            i += 1u64
+            let neg = i < hi && cs[i] == 94u32
+            if neg { i += 1u64 }
+            let sc: Vec<u32> = []
+            let rg: Vec<(u32, u32)> = []
+            while i < hi && cs[i] != 93u32 {
+                let c0 = cs[i]
+                if i + 2u64 < hi && cs[i + 1u64] == 45u32 && cs[i + 2u64] != 93u32 {
+                    rg.push((c0, cs[i + 2u64])); i += 3u64
+                } else {
+                    sc.push(c0); i += 1u64
+                }
+            }
+            if i < hi && cs[i] == 93u32 { i += 1u64 }
+            .Class { chars: move sc, ranges: move rg, negated: neg }
+        } else {
+            i += 1u64; .Lit(c)
+        }
+        let mn: u64 = 1u64
+        let mx: Option<u64> = .Some(1u64)
+        if i < hi {
+            let q = cs[i]
+            if q == 42u32 { i += 1u64; mn = 0u64; mx = .None }
+            else if q == 43u32 { i += 1u64; mn = 1u64; mx = .None }
+            else if q == 63u32 { i += 1u64; mn = 0u64; mx = .Some(1u64) }
+        }
+        toks.push(RxTok { atom: move atom, min: mn, max: mx })
+    }
+    (anc_s, anc_e, move toks)
+}
+
+priv fn cp_lower_ascii(c: u32) -> u32 {
+    if c >= 65u32 && c <= 90u32 { c + 32u32 } else { c }
+}
+
+priv fn atom_matches(atom: RxAtom, c: u32, icase: bool) -> bool {
+    match atom {
+        .Any => c != 10u32 && c != 13u32
+        .Lit(l) => if icase { cp_lower_ascii(l) == cp_lower_ascii(c) } else { l == c }
+        .Digit => is_ascii_digit(c)
+        .Word => is_ascii_alnum(c) || c == 95u32
+        .Space => is_unicode_ws(c)
+        .Class { chars, ranges, negated } => {
+            let hit = false
+            let lc = if icase { cp_lower_ascii(c) } else { c }
+            for i in 0u64..chars.len() {
+                let x = if icase { cp_lower_ascii(chars[i]) } else { chars[i] }
+                if x == lc { hit = true; break }
+            }
+            if !hit {
+                for i in 0u64..ranges.len() {
+                    let r = ranges[i]
+                    let r0 = if icase { cp_lower_ascii(r.0) } else { r.0 }
+                    let r1 = if icase { cp_lower_ascii(r.1) } else { r.1 }
+                    if lc >= r0 && lc <= r1 { hit = true; break }
+                }
+            }
+            if negated { !hit } else { hit }
+        }
+    }
+}
+
+priv fn match_from(toks: [RxTok], ti: u64, text: [u32], pos: u64, anc_e: bool, icase: bool, depth: u32) -> Option<u64> {
+    if depth > 512u32 { return .None }
+    if ti == toks.len() {
+        return if !anc_e || pos == text.len() { .Some(pos) } else { .None }
+    }
+    let tok = toks[ti]
+    let cap = tok.max ?? std.u64.saturating_sub(text.len(), pos)
+    let max_cnt: u64 = 0u64
+    while max_cnt < cap && pos + max_cnt < text.len() && atom_matches(tok.atom, text[pos + max_cnt], icase) {
+        max_cnt += 1u64
+    }
+    if max_cnt < tok.min { return .None }
+    let cnt = max_cnt
+    while true {
+        if match_from(toks, ti + 1u64, text, pos + cnt, anc_e, icase, depth + 1u32) is .Some(end) {
+            return .Some(end)
+        }
+        if cnt == tok.min { break }
+        cnt -= 1u64
+    }
+    .None
+}
+
+priv fn run_regex_find(pat: str, src: str, icase: bool, global: bool) -> Vec<VbsMatchRec> {
+    let parsed = parse_simple_regex(pat)
+    let anc_s = parsed.0
+    let anc_e = parsed.1
+    let toks = move parsed.2
+    let cs = str_to_chars(src)
+    let out: Vec<VbsMatchRec> = []
+    let pos: u64 = 0u64
+    while pos <= cs.len() {
+        if anc_s && pos > 0u64 { break }
+        if match_from(toks.view_of(), 0u64, cs.view_of(), pos, anc_e, icase, 0u32) is .Some(end) {
+            out.push(VbsMatchRec {
+                value: chars_slice_to_str(cs.view_of(), pos, end)
+                first_index: low_u32(pos).cast_signed()
+                length: low_u32(end - pos).cast_signed()
+            })
+            if !global { break }
+            pos = if end > pos { end } else { pos + 1u64 }
+        } else {
+            pos += 1u64
+        }
+    }
+    move out
+}
+
+pub fn vbs_create_regexp(mut st: WebXml1State, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = alloc_obj(mut st, OKIND_VBS_REGEXP, [VT_VBS_REGEXP2, VT_VBS_REGEXP1])
+    if base == 0u64 { return E_OUTOFMEMORY }
+    st.vbs_regexps.insert(base, VbsRegExpRecord { pattern: "", ignore_case: false, global: false, multiline: false })
+    qi_and_release_new(mut st, base, riid, ppv)
+}
+
+pub fn vbs_re_get_pat(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_VBS_REGEXP)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    if a.rdx == 0u64 { return ret_i32(E_POINTER) }
+    let .Some(r) = st.vbs_regexps.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    ret_i32(write_bstr_out(mut st, a.rdx, r.pattern.clone()))
+}
+
+pub fn vbs_re_put_pat(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_VBS_REGEXP)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let pat = if a.rdx == 0u64 { "" } else { read_wide_z(a.rdx, DEFAULT_MAX_STR_LEN) }
+    let .Some(r) = st.vbs_regexps.remove(base) else { return ret_i32(E_INVALIDARG) }
+    r.pattern = move pat
+    st.vbs_regexps.insert(base, move r)
+    ret_i32(S_OK)
+}
+
+pub fn vbs_re_get_flag(st: WebXml1State, a: Win64Args, which: u8) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_VBS_REGEXP)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    if a.rdx == 0u64 || !accessible_bytes(a.rdx, 2u64, true) { return ret_i32(E_POINTER) }
+    let .Some(r) = st.vbs_regexps.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let v = if which == 0u8 { r.ignore_case } else if which == 1u8 { r.global } else { r.multiline }
+    wr_i16(a.rdx, if v { VARIANT_TRUE } else { VARIANT_FALSE })
+    ret_i32(S_OK)
+}
+
+pub fn vbs_re_put_flag(mut st: WebXml1State, a: Win64Args, which: u8) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_VBS_REGEXP)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let v = low_u16(a.rdx) != 0u16
+    let .Some(r) = st.vbs_regexps.remove(base) else { return ret_i32(E_INVALIDARG) }
+    if which == 0u8 { r.ignore_case = v } else if which == 1u8 { r.global = v } else { r.multiline = v }
+    st.vbs_regexps.insert(base, move r)
+    ret_i32(S_OK)
+}
+
+pub fn vbs_re_exec(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_VBS_REGEXP)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    if a.r8 == 0u64 || !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
+    let .Some(r) = st.vbs_regexps.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let pat = r.pattern.clone()
+    let ic = r.ignore_case
+    let gl = r.global
+    let s = if a.rdx == 0u64 { "" } else { read_wide_z(a.rdx, DEFAULT_MAX_STR_LEN) }
+    let items = run_regex_find(pat, s, ic, gl)
+    let col = alloc_obj(mut st, OKIND_VBS_MCOL, [VT_VBS_MCOL])
+    if col == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    st.vbs_mcols.insert(col, move items)
+    wr_u64(a.r8, col)
+    ret_i32(S_OK)
+}
+
+pub fn vbs_re_test(st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_VBS_REGEXP)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    if a.r8 == 0u64 || !accessible_bytes(a.r8, 2u64, true) { return ret_i32(E_POINTER) }
+    let .Some(r) = st.vbs_regexps.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let s = if a.rdx == 0u64 { "" } else { read_wide_z(a.rdx, DEFAULT_MAX_STR_LEN) }
+    let matched = !run_regex_find(r.pattern.clone(), s, r.ignore_case, false).is_empty()
+    wr_i16(a.r8, if matched { VARIANT_TRUE } else { VARIANT_FALSE })
+    ret_i32(S_OK)
+}
+
+pub fn vbs_re_replace(mut st: WebXml1State, a: Win64Args, var_arg: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_VBS_REGEXP)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    if a.r9 == 0u64 { return ret_i32(E_POINTER) }
+    let rep: str = if var_arg {
+        let sv = script_val_from_variant(mut st, a.r8)
+        let s = vbs_str(sv)
+        script_val_release(mut st, sv)
+        move s
+    } else if a.r8 == 0u64 {
+        ""
+    } else {
+        read_wide_z(a.r8, DEFAULT_MAX_STR_LEN)
+    }
+    let .Some(r) = st.vbs_regexps.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let pat = r.pattern.clone()
+    let ic = r.ignore_case
+    let gl = r.global
+    let s = if a.rdx == 0u64 { "" } else { read_wide_z(a.rdx, DEFAULT_MAX_STR_LEN) }
+    let matches = run_regex_find(pat, s, ic, gl)
+    let cs = str_to_chars(s)
+    let out: str = ""
+    let cursor: u64 = 0u64
+    for i in 0u64..matches.len() {
+        let m = matches[i]
+        let start = m.first_index.cast_unsigned().to_u64()
+        let end = start + m.length.cast_unsigned().to_u64()
+        if start >= cursor && end <= cs.len() {
+            out.push(chars_slice_to_str(cs.view_of(), cursor, start))
+            out.push(rep)
+            cursor = end
+        }
+    }
+    out.push(chars_slice_to_str(cs.view_of(), cursor, cs.len()))
+    ret_i32(write_bstr_out(mut st, a.r9, out))
+}
+
+pub fn vbs_mcol_item(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_VBS_MCOL)
+    let out = a.r8
+    if base == 0u64 || out == 0u64 || !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    let idx = low_u32(a.rdx).cast_signed()
+    if idx < 0i32 { return ret_i32(CTL_E_INVALIDPROCEDURECALL) }
+    let .Some(items) = st.vbs_mcols.get_view(base) else { return ret_i32(CTL_E_INVALIDPROCEDURECALL) }
+    let ui = idx.cast_unsigned().to_u64()
+    if ui >= items.len() { return ret_i32(CTL_E_INVALIDPROCEDURECALL) }
+    let m = items[ui]
+    let rec = VbsMatchRec { value: m.value.clone(), first_index: m.first_index, length: m.length }
+    let obj = alloc_obj(mut st, OKIND_VBS_MATCH, [VT_VBS_MATCH])
+    if obj == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    st.vbs_matches.insert(obj, move rec)
+    wr_u64(out, obj)
+    ret_i32(S_OK)
+}
+
+pub fn vbs_mcol_count(st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_VBS_MCOL)
+    if base == 0u64 || a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+    let len = match st.vbs_mcols.get_view(base) { .Some(v) => v.len(), .None => 0u64 }
+    wr_i32(a.rdx, low_u32(len).cast_signed())
+    ret_i32(S_OK)
+}
+
+pub fn vbs_match_val(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_VBS_MATCH)
+    if base == 0u64 || a.rdx == 0u64 { return ret_i32(E_POINTER) }
+    let .Some(m) = st.vbs_matches.get_view(base) else { return ret_i32(E_POINTER) }
+    ret_i32(write_bstr_out(mut st, a.rdx, m.value.clone()))
+}
+
+pub fn vbs_match_i32(st: WebXml1State, a: Win64Args, is_len: bool) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_VBS_MATCH)
+    if base == 0u64 || a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+    let .Some(m) = st.vbs_matches.get_view(base) else { return ret_i32(E_POINTER) }
+    wr_i32(a.rdx, if is_len { m.length } else { m.first_index })
+    ret_i32(S_OK)
+}
+
+pub fn vbs_match_subm(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    if a.rdx == 0u64 || !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+    let sm = alloc_obj(mut st, OKIND_VBS_SUBM, [VT_VBS_SUBM])
+    if sm == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    wr_u64(a.rdx, sm)
+    ret_i32(S_OK)
+}
+
+pub fn vbs_subm_item(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    variant_init(a.r8)
+    ret_i32(CTL_E_INVALIDPROCEDURECALL)
+}
+
+pub fn vbs_subm_count(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    if a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+    wr_i32(a.rdx, 0i32)
+    ret_i32(S_OK)
+}
+
+// --- DLL Exports ---
+
+pub fn vbs_dll_can_unload_now(st: WebXml1State) -> u64 {
+    if st.live_vbscript == 0u32 && st.locks_vbscript == 0u32 { ret_i32(S_OK) } else { ret_i32(S_FALSE) }
+}
+
+pub fn vbs_dll_get_class_object(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let ppv = a.r8
+    if ppv == 0u64 || !accessible_bytes(ppv, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(ppv, 0u64)
+    let .Some(clsid) = read_guid_opt(a.rcx) else { return ret_i32(E_INVALIDARG) }
+    let cf: u8 = if clsid == CLSID_VBSCRIPT || clsid == CLSID_VBSCRIPT_AUTHOR || clsid == CLSID_VBSCRIPT_ENCODE {
+        CF_VBS_ENGINE
+    } else if clsid == CLSID_VBSCRIPT_REGEXP {
+        CF_VBS_REGEXP
+    } else {
+        return ret_i32(CLASS_E_CLASSNOTAVAILABLE)
+    }
+    ret_i32(spawn_class_factory(mut st, cf, a.rdx, ppv))
+}

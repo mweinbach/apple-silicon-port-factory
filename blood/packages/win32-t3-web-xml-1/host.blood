@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/ web/XML domain modules (11 DLLs).
+// Derived from Wine 11.23 / 12.0-rc2 DLLs (LGPL-2.1-or-later).
+// Copyright the Wine project authors.
+
+/// Fail-closed host bridge service `WebXml1Host` (default
+/// `WebXml1Host.Unavailable`) decoupling `win32_t3_web_xml_1` from guest memory
+/// probing, guest COM callback invocation, callback generation pinning,
+/// `CoTaskMemAlloc`/`CoTaskMemFree`, `oleaut32` `BSTR`/`SAFEARRAY` allocation,
+/// `GetTickCount64`, `GetCurrentThreadId`, and VFS filesystem access.
+namespace win32_t3_web_xml_1
+
+/// Optional host-handled result distinguishing handled vs `.Unavailable`.
+@derive(Eq, Show)
+pub enum HostResult<T> {
+    Handled(T)
+    Unavailable
+}
+
+/// Host hook service for `win32_t3_web_xml_1`.
+pub service WebXml1Host default WebXml1Host.Unavailable {
+    // -----------------------------------------------------------------------
+    // Guest memory probing and callback dispatch
+    // -----------------------------------------------------------------------
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    /// True iff `addr` is a validated executable guest code address (not host text).
+    fn is_valid_com_method(addr: u64) -> bool
+    /// Monotonic generation tag for an executable guest callback target (for `#11`).
+    fn callback_generation(addr: u64) -> Option<u64>
+    /// Invoke an external guest function VA under Win64 ABI (up to 8 GPR/stack args).
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+    /// Optional watched guest scratch buffer (`ProcessView`) for OLE DB `#11`.
+    fn alloc_scratch(bytes: u64) -> HostResult<u64>
+    fn free_scratch(ptr: u64)
+
+    // -----------------------------------------------------------------------
+    // OLE / COM allocators
+    // -----------------------------------------------------------------------
+    fn co_task_mem_alloc(bytes: u64) -> HostResult<u64>
+    fn co_task_mem_free(ptr: u64) -> bool
+    fn sys_alloc_string_len(units: [u16]) -> HostResult<u64>
+    fn sys_free_string(bstr: u64) -> bool
+    fn safe_array_create_vector_u8(data: [u8]) -> HostResult<Result<u64, i32>>
+
+    // -----------------------------------------------------------------------
+    // Kernel32 clock / thread identity
+    // -----------------------------------------------------------------------
+    fn get_tick_count64() -> u64
+    fn get_current_thread_id() -> u32
+
+    // -----------------------------------------------------------------------
+    // Virtual Windows filesystem (fail-closed when `.Unavailable`)
+    // -----------------------------------------------------------------------
+    fn read_file(win_path: str) -> HostResult<Result<Vec<u8>, i32>>
+    fn write_file(win_path: str, data: [u8]) -> HostResult<Result<(), i32>>
+    /// Return sorted leaf entry names inside directory `win_path`.
+    fn read_dir_names(win_path: str) -> HostResult<Result<Vec<str>, i32>>
+    /// Delete regular files directly inside `win_path` (rejecting protected paths).
+    fn purge_dir_files(win_path: str) -> HostResult<Result<(), i32>>
+}
+
+/// Fail-closed default `WebXml1Host` layer when no host is wired.
+pub layer WebXml1Host.Unavailable: WebXml1Host {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        is_valid_guest_span(addr, len)
+    }
+    fn is_valid_com_method(_addr: u64) -> bool { false }
+    fn callback_generation(_addr: u64) -> Option<u64> { .None }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+    fn alloc_scratch(_bytes: u64) -> HostResult<u64> { .Unavailable }
+    fn free_scratch(_ptr: u64) {}
+
+    fn co_task_mem_alloc(_bytes: u64) -> HostResult<u64> { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn sys_alloc_string_len(_units: [u16]) -> HostResult<u64> { .Unavailable }
+    fn sys_free_string(_bstr: u64) -> bool { false }
+    fn safe_array_create_vector_u8(_data: [u8]) -> HostResult<Result<u64, i32>> { .Unavailable }
+
+    fn get_tick_count64() -> u64 { 0u64 }
+    fn get_current_thread_id() -> u32 { 0u32 }
+
+    fn read_file(_win_path: str) -> HostResult<Result<Vec<u8>, i32>> { .Unavailable }
+    fn write_file(_win_path: str, _data: [u8]) -> HostResult<Result<(), i32>> { .Unavailable }
+    fn read_dir_names(_win_path: str) -> HostResult<Result<Vec<str>, i32>> { .Unavailable }
+    fn purge_dir_files(_win_path: str) -> HostResult<Result<(), i32>> { .Unavailable }
+}

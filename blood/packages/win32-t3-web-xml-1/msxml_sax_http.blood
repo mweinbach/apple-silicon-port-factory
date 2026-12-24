@@ -1,0 +1,841 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/msxml3/sax_http.rs (excluding test modules).
+// Derived from Wine 11.23 / 12.0-rc2 dlls/msxml3/ (LGPL-2.1-or-later).
+// Copyright the Wine project authors.
+
+/// `msxml3.dll` SAX2 reader (`ISAXXMLReader`, `ISAXAttributes`) and
+/// `IXMLHTTPRequest` / `IServerXMLHTTPRequest` / `IServerXMLHTTPRequest2`.
+namespace win32_t3_web_xml_1
+
+pub struct SaxAttrEntry {
+    pub uri_va: u64
+    pub uri_len: u32
+    pub uri: str
+    pub local_va: u64
+    pub local_len: u32
+    pub local: str
+    pub qname_va: u64
+    pub qname_len: u32
+    pub qname: str
+    pub val_va: u64
+    pub val_len: u32
+    pub val: str
+    pub kind_va: u64
+    pub kind_len: u32
+    pub kind: str
+}
+
+pub struct SaxReaderRecord {
+    pub features: Map<str, bool>
+    pub content_handler: u64
+    pub dtd_handler: u64
+    pub error_handler: u64
+    pub entity_resolver: u64
+    pub base_url_va: u64
+    pub secure_base_url_va: u64
+}
+
+pub struct HttpReqRecord {
+    pub method: str
+    pub url: str
+    pub req_headers: Vec<(str, str)>
+    pub resp_headers: Vec<(str, str)>
+    pub status: i32
+    pub status_text: str
+    pub response_bytes: Vec<u8>
+    pub ready_state: i32
+    pub sink: u64
+    pub options: Map<i32, i32>
+}
+
+// ---------------------------------------------------------------------------
+// ISAXAttributes
+// ---------------------------------------------------------------------------
+
+priv fn free_sax_attr_entry(mut st: WebXml1State, e: SaxAttrEntry) needs {
+    port_guest_mem.GuestMemSys
+} {
+    state_heap_free(mut st, e.uri_va)
+    state_heap_free(mut st, e.local_va)
+    state_heap_free(mut st, e.qname_va)
+    state_heap_free(mut st, e.val_va)
+    state_heap_free(mut st, e.kind_va)
+}
+
+pub fn create_sax_attrs_obj(mut st: WebXml1State, move entries: Vec<SaxAttrEntry>) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let base = alloc_obj(mut st, OKIND_XML_SAX_ATTRS, [VT_XML_SAX_ATTRS])
+    if base == 0u64 {
+        for i in 0u64..entries.len() { free_sax_attr_entry(mut st, entries[i]) }
+        return 0u64
+    }
+    st.xml_sax_attrs.insert(base, move entries)
+    base
+}
+
+pub fn xml_create_sax_attrs(mut st: WebXml1State, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let obj = create_sax_attrs_obj(mut st, [])
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    qi_and_release_new(mut st, obj, riid, ppv)
+}
+
+pub fn xml_dispose_sax_attrs(mut st: WebXml1State, base: u64) needs { port_guest_mem.GuestMemSys } {
+    if st.xml_sax_attrs.remove(base) is .Some(entries) {
+        for i in 0u64..entries.len() { free_sax_attr_entry(mut st, entries[i]) }
+    }
+}
+
+priv fn write_sax_str_out(va: u64, len: u32, pp: u64, plen: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    if pp == 0u64 || plen == 0u64 || !accessible_bytes(pp, 8u64, true) || !accessible_bytes(plen, 4u64, true) {
+        return E_POINTER
+    }
+    wr_u64(pp, va)
+    wr_i32(plen, len.cast_signed())
+    S_OK
+}
+
+priv fn sa_find_by_name(entries: [SaxAttrEntry], u: str, l: str) -> Option<u64> {
+    for i in 0u64..entries.len() {
+        if entries[i].uri == u && entries[i].local == l { return .Some(i) }
+    }
+    .None
+}
+
+priv fn sa_find_by_qname(entries: [SaxAttrEntry], q: str) -> Option<u64> {
+    for i in 0u64..entries.len() {
+        if entries[i].qname == q { return .Some(i) }
+    }
+    .None
+}
+
+pub fn xml_sa_len(st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_SAX_ATTRS)
+    if base == 0u64 || a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) {
+        return ret_i32(E_POINTER)
+    }
+    let .Some(entries) = st.xml_sax_attrs.get_view(base) else { return ret_i32(E_POINTER) }
+    wr_i32(a.rdx, low_u32(entries.len()).cast_signed())
+    ret_i32(S_OK)
+}
+
+pub fn xml_sa_field(st: WebXml1State, a: Win64Args, field: u8) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_SAX_ATTRS)
+    let idx = low_u32(a.rdx).cast_signed()
+    if base == 0u64 || idx < 0i32 { return ret_i32(E_INVALIDARG) }
+    let .Some(entries) = st.xml_sax_attrs.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    if idx.to_u64() >= entries.len() { return ret_i32(E_INVALIDARG) }
+    let e = entries[idx.to_u64()]
+    match field {
+        0u8 => ret_i32(write_sax_str_out(e.uri_va, e.uri_len, a.r8, a.r9))
+        1u8 => ret_i32(write_sax_str_out(e.local_va, e.local_len, a.r8, a.r9))
+        2u8 => ret_i32(write_sax_str_out(e.qname_va, e.qname_len, a.r8, a.r9))
+        3u8 => ret_i32(write_sax_str_out(e.kind_va, e.kind_len, a.r8, a.r9))
+        _ => ret_i32(write_sax_str_out(e.val_va, e.val_len, a.r8, a.r9))
+    }
+}
+
+pub fn xml_sa_name(st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_SAX_ATTRS)
+    let idx = low_u32(a.rdx).cast_signed()
+    if base == 0u64 || idx < 0i32 { return ret_i32(E_INVALIDARG) }
+    let .Some(entries) = st.xml_sax_attrs.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    if idx.to_u64() >= entries.len() { return ret_i32(E_INVALIDARG) }
+    let e = entries[idx.to_u64()]
+    let puri = a.r8
+    let puri_len = a.r9
+    let plocal = a.arg(4u64)
+    let plocal_len = a.arg(5u64)
+    let pqname = a.arg(6u64)
+    let pqname_len = a.arg(7u64)
+    if puri != 0u64 && puri_len != 0u64 { let _ = write_sax_str_out(e.uri_va, e.uri_len, puri, puri_len) }
+    if plocal != 0u64 && plocal_len != 0u64 { let _ = write_sax_str_out(e.local_va, e.local_len, plocal, plocal_len) }
+    if pqname != 0u64 && pqname_len != 0u64 { let _ = write_sax_str_out(e.qname_va, e.qname_len, pqname, pqname_len) }
+    ret_i32(S_OK)
+}
+
+pub fn xml_sa_idx_name(st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_SAX_ATTRS)
+    let pidx = a.arg(5u64)
+    if base == 0u64 || pidx == 0u64 || !accessible_bytes(pidx, 4u64, true) { return ret_i32(E_POINTER) }
+    let u = read_wide_counted(a.rdx, low_u32(a.r8).cast_signed())
+    let l = read_wide_counted(a.r9, a.i32(4u64))
+    let .Some(entries) = st.xml_sax_attrs.get_view(base) else { return ret_i32(E_POINTER) }
+    let .Some(i) = sa_find_by_name(entries.view_of(), u, l) else { return ret_i32(E_INVALIDARG) }
+    wr_i32(pidx, low_u32(i).cast_signed())
+    ret_i32(S_OK)
+}
+
+pub fn xml_sa_idx_qname(st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_SAX_ATTRS)
+    let pidx = a.r9
+    if base == 0u64 || pidx == 0u64 || !accessible_bytes(pidx, 4u64, true) { return ret_i32(E_POINTER) }
+    let q = read_wide_counted(a.rdx, low_u32(a.r8).cast_signed())
+    let .Some(entries) = st.xml_sax_attrs.get_view(base) else { return ret_i32(E_POINTER) }
+    let .Some(i) = sa_find_by_qname(entries.view_of(), q) else { return ret_i32(E_INVALIDARG) }
+    wr_i32(pidx, low_u32(i).cast_signed())
+    ret_i32(S_OK)
+}
+
+pub fn xml_sa_lookup_name(st: WebXml1State, a: Win64Args, is_val: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_SAX_ATTRS)
+    if base == 0u64 { return ret_i32(E_POINTER) }
+    let u = read_wide_counted(a.rdx, low_u32(a.r8).cast_signed())
+    let l = read_wide_counted(a.r9, a.i32(4u64))
+    let pp = a.arg(5u64)
+    let plen = a.arg(6u64)
+    let .Some(entries) = st.xml_sax_attrs.get_view(base) else { return ret_i32(E_POINTER) }
+    let .Some(i) = sa_find_by_name(entries.view_of(), u, l) else { return ret_i32(E_INVALIDARG) }
+    let e = entries[i]
+    if is_val {
+        ret_i32(write_sax_str_out(e.val_va, e.val_len, pp, plen))
+    } else {
+        ret_i32(write_sax_str_out(e.kind_va, e.kind_len, pp, plen))
+    }
+}
+
+pub fn xml_sa_lookup_qname(st: WebXml1State, a: Win64Args, is_val: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_SAX_ATTRS)
+    if base == 0u64 { return ret_i32(E_POINTER) }
+    let q = read_wide_counted(a.rdx, low_u32(a.r8).cast_signed())
+    let pp = a.r9
+    let plen = a.arg(4u64)
+    let .Some(entries) = st.xml_sax_attrs.get_view(base) else { return ret_i32(E_POINTER) }
+    let .Some(i) = sa_find_by_qname(entries.view_of(), q) else { return ret_i32(E_INVALIDARG) }
+    let e = entries[i]
+    if is_val {
+        ret_i32(write_sax_str_out(e.val_va, e.val_len, pp, plen))
+    } else {
+        ret_i32(write_sax_str_out(e.kind_va, e.kind_len, pp, plen))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ISAXXMLReader
+// ---------------------------------------------------------------------------
+
+pub fn xml_create_sax_reader(mut st: WebXml1State, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = alloc_obj(mut st, OKIND_XML_SAX_READER, [VT_XML_SAX_READER])
+    if base == 0u64 { return E_OUTOFMEMORY }
+    let feats: Map<str, bool> = Map.new()
+    feats.insert("http://xml.org/sax/features/namespaces", true)
+    let (bu, _) = alloc_heap_wstr(mut st, "")
+    let (sbu, _) = alloc_heap_wstr(mut st, "")
+    st.xml_sax_readers.insert(base, SaxReaderRecord {
+        features: move feats
+        content_handler: 0u64
+        dtd_handler: 0u64
+        error_handler: 0u64
+        entity_resolver: 0u64
+        base_url_va: bu
+        secure_base_url_va: sbu
+    })
+    qi_and_release_new(mut st, base, riid, ppv)
+}
+
+pub fn xml_dispose_sax_reader(mut st: WebXml1State, base: u64) needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let .Some(r) = st.xml_sax_readers.remove(base) else { return }
+    state_heap_free(mut st, r.base_url_va)
+    state_heap_free(mut st, r.secure_base_url_va)
+    if r.content_handler != 0u64 { let _ = com_release(mut st, r.content_handler) }
+    if r.dtd_handler != 0u64 { let _ = com_release(mut st, r.dtd_handler) }
+    if r.error_handler != 0u64 { let _ = com_release(mut st, r.error_handler) }
+    if r.entity_resolver != 0u64 { let _ = com_release(mut st, r.entity_resolver) }
+}
+
+priv fn sax_emit_node(mut st: WebXml1State, doc: XmlDocument, node_id: u64, ch: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    if node_id >= doc.nodes.len() { return S_OK }
+    let node = doc.nodes[node_id]
+    if node.kind == NODE_ELEMENT {
+        let (uri_va, uri_len) = alloc_heap_wstr(mut st, node.namespace_uri)
+        let (loc_va, loc_len) = alloc_heap_wstr(mut st, node_base_name(node))
+        let (qn_va, qn_len) = alloc_heap_wstr(mut st, node.name)
+        let entries: Vec<SaxAttrEntry> = []
+        for i in 0u64..node.attrs.len() {
+            let a = doc.nodes[node.attrs[i]]
+            if a.name == "xmlns" || a.name.starts_with("xmlns:") { continue }
+            let (au, aul) = alloc_heap_wstr(mut st, a.namespace_uri)
+            let loc_s = node_base_name(a)
+            let (al, all) = alloc_heap_wstr(mut st, loc_s)
+            let (aq, aql) = alloc_heap_wstr(mut st, a.name)
+            let (av, avl) = alloc_heap_wstr(mut st, a.value)
+            let (ak, akl) = alloc_heap_wstr(mut st, "CDATA")
+            entries.push(SaxAttrEntry {
+                uri_va: au, uri_len: aul, uri: a.namespace_uri.clone()
+                local_va: al, local_len: all, local: move loc_s
+                qname_va: aq, qname_len: aql, qname: a.name.clone()
+                val_va: av, val_len: avl, val: a.value.clone()
+                kind_va: ak, kind_len: akl, kind: "CDATA"
+            })
+        }
+        let attrs_obj = create_sax_attrs_obj(mut st, move entries)
+        let hr = match com_call_raw(
+            mut st,
+            ch,
+            8u64,
+            [uri_va, uri_len.to_u64(), loc_va, loc_len.to_u64(), qn_va, qn_len.to_u64(), attrs_obj],
+        ) {
+            .Some(v) => low_u32(v).cast_signed()
+            .None => S_OK
+        }
+        if attrs_obj != 0u64 { let _ = com_release(mut st, attrs_obj) }
+        if hr < 0i32 {
+            state_heap_free(mut st, uri_va)
+            state_heap_free(mut st, loc_va)
+            state_heap_free(mut st, qn_va)
+            return hr
+        }
+        for i in 0u64..node.children.len() {
+            let hr2 = sax_emit_node(mut st, doc, node.children[i], ch)
+            if hr2 < 0i32 {
+                state_heap_free(mut st, uri_va)
+                state_heap_free(mut st, loc_va)
+                state_heap_free(mut st, qn_va)
+                return hr2
+            }
+        }
+        let hr3 = match com_call_raw(
+            mut st,
+            ch,
+            9u64,
+            [uri_va, uri_len.to_u64(), loc_va, loc_len.to_u64(), qn_va, qn_len.to_u64()],
+        ) {
+            .Some(v) => low_u32(v).cast_signed()
+            .None => S_OK
+        }
+        state_heap_free(mut st, uri_va)
+        state_heap_free(mut st, loc_va)
+        state_heap_free(mut st, qn_va)
+        return hr3
+    }
+    if node.kind == NODE_TEXT || node.kind == NODE_CDATA_SECTION {
+        let (tv, tl) = alloc_heap_wstr(mut st, node.value)
+        let hr = match com_call_raw(mut st, ch, 10u64, [tv, tl.to_u64()]) {
+            .Some(v) => low_u32(v).cast_signed()
+            .None => S_OK
+        }
+        state_heap_free(mut st, tv)
+        return hr
+    }
+    if node.kind == NODE_PROCESSING_INSTRUCTION {
+        let (tv, tl) = alloc_heap_wstr(mut st, node.name)
+        let (dv, dl) = alloc_heap_wstr(mut st, node.value)
+        let hr = match com_call_raw(mut st, ch, 12u64, [tv, tl.to_u64(), dv, dl.to_u64()]) {
+            .Some(v) => low_u32(v).cast_signed()
+            .None => S_OK
+        }
+        state_heap_free(mut st, tv)
+        state_heap_free(mut st, dv)
+        return hr
+    }
+    if node.kind == NODE_COMMENT { return S_OK }
+    for i in 0u64..node.children.len() {
+        let hr = sax_emit_node(mut st, doc, node.children[i], ch)
+        if hr < 0i32 { return hr }
+    }
+    S_OK
+}
+
+priv fn sax_parse_string(mut st: WebXml1State, base: u64, xml_str: str) -> i32 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let doc = match xml_doc_new(mut st) { .Ok(d) => move d, .Err(_) => return E_OUTOFMEMORY }
+    let ok = match doc_load_xml_into(mut st, mut doc, xml_str) {
+        .Ok(v) => v
+        .Err(hr) => {
+            budget_free_all(mut st, mut doc.budget)
+            return hr
+        }
+    }
+    let ch: u64 = 0u64
+    let eh: u64 = 0u64
+    if st.xml_sax_readers.get_view(base) is .Some(r) {
+        ch = r.content_handler
+        eh = r.error_handler
+    }
+    if ch != 0u64 { let _ = com_add_ref(mut st, ch) }
+    if eh != 0u64 { let _ = com_add_ref(mut st, eh) }
+
+    let out_hr = S_OK
+    if !ok {
+        out_hr = doc.parse_error.error_code
+        if eh != 0u64 {
+            let (mv, _) = alloc_heap_wstr(mut st, doc.parse_error.reason)
+            let _ = com_call_raw(mut st, eh, 4u64, [0u64, mv, ret_i32(out_hr)])
+            state_heap_free(mut st, mv)
+        }
+    } else if ch != 0u64 {
+        let hr1 = match com_call_raw(mut st, ch, 4u64, []) {
+            .Some(v) => low_u32(v).cast_signed()
+            .None => S_OK
+        }
+        if hr1 < 0i32 {
+            out_hr = hr1
+        } else {
+            let hr2 = sax_emit_node(mut st, doc, doc.root_id, ch)
+            if hr2 < 0i32 {
+                out_hr = hr2
+            } else {
+                let hr3 = match com_call_raw(mut st, ch, 5u64, []) {
+                    .Some(v) => low_u32(v).cast_signed()
+                    .None => S_OK
+                }
+                if hr3 < 0i32 { out_hr = hr3 }
+            }
+        }
+    }
+    if ch != 0u64 { let _ = com_release(mut st, ch) }
+    if eh != 0u64 { let _ = com_release(mut st, eh) }
+    budget_free_all(mut st, mut doc.budget)
+    out_hr
+}
+
+pub fn xml_sr_get_feat(st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_SAX_READER)
+    if base == 0u64 || a.rdx == 0u64 || a.r8 == 0u64 || !accessible_bytes(a.r8, 2u64, true) {
+        return ret_i32(E_POINTER)
+    }
+    let name = read_wide_z(a.rdx, DEFAULT_MAX_STR_LEN)
+    let val = match st.xml_sax_readers.get_view(base) {
+        .Some(r) => r.features.lookup(name) ?? false
+        .None => false
+    }
+    wr_i16(a.r8, if val { VARIANT_TRUE } else { VARIANT_FALSE })
+    ret_i32(S_OK)
+}
+
+pub fn xml_sr_put_feat(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_SAX_READER)
+    if base == 0u64 || a.rdx == 0u64 { return ret_i32(E_POINTER) }
+    let name = read_wide_z(a.rdx, DEFAULT_MAX_STR_LEN)
+    let val = low_u16(a.r8) != 0u16
+    let .Some(r) = st.xml_sax_readers.remove(base) else { return ret_i32(E_POINTER) }
+    r.features.insert(move name, val)
+    st.xml_sax_readers.insert(base, move r)
+    ret_i32(S_OK)
+}
+
+pub fn xml_sr_get_prop(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    variant_init(a.r8)
+    ret_i32(E_INVALIDARG)
+}
+
+pub fn xml_sr_get_handler(mut st: WebXml1State, a: Win64Args, which: u8) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    wr_null_out(a.rdx)
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_SAX_READER)
+    if base == 0u64 || a.rdx == 0u64 || !accessible_bytes(a.rdx, 8u64, true) {
+        return ret_i32(E_POINTER)
+    }
+    let ptr: u64 = match st.xml_sax_readers.get_view(base) {
+        .Some(r) => match which {
+            0u8 => r.entity_resolver
+            1u8 => r.content_handler
+            2u8 => r.dtd_handler
+            _ => r.error_handler
+        }
+        .None => 0u64
+    }
+    if ptr != 0u64 {
+        let _ = com_add_ref(mut st, ptr)
+        if accessible_bytes(a.rdx, 8u64, true) { wr_u64(a.rdx, ptr) }
+    }
+    ret_i32(S_OK)
+}
+
+pub fn xml_sr_put_handler(mut st: WebXml1State, a: Win64Args, which: u8) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_SAX_READER)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let np = a.rdx
+    if np != 0u64 { let _ = com_add_ref(mut st, np) }
+    let .Some(r) = st.xml_sax_readers.remove(base) else {
+        if np != 0u64 { let _ = com_release(mut st, np) }
+        return ret_i32(E_INVALIDARG)
+    }
+    let old: u64 = match which {
+        0u8 => { let o = r.entity_resolver; r.entity_resolver = np; o }
+        1u8 => { let o = r.content_handler; r.content_handler = np; o }
+        2u8 => { let o = r.dtd_handler; r.dtd_handler = np; o }
+        _ => { let o = r.error_handler; r.error_handler = np; o }
+    }
+    st.xml_sax_readers.insert(base, move r)
+    if old != 0u64 { let _ = com_release(mut st, old) }
+    ret_i32(S_OK)
+}
+
+pub fn xml_sr_get_base(st: WebXml1State, a: Win64Args, secure: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_SAX_READER)
+    if base == 0u64 || a.rdx == 0u64 || !accessible_bytes(a.rdx, 8u64, true) {
+        return ret_i32(E_POINTER)
+    }
+    let .Some(r) = st.xml_sax_readers.get_view(base) else { return ret_i32(E_POINTER) }
+    wr_u64(a.rdx, if secure { r.secure_base_url_va } else { r.base_url_va })
+    ret_i32(S_OK)
+}
+
+pub fn xml_sr_put_base(mut st: WebXml1State, a: Win64Args, secure: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_SAX_READER)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let s = if a.rdx == 0u64 { "" } else { read_wide_z(a.rdx, DEFAULT_MAX_STR_LEN) }
+    let (nv, _) = alloc_heap_wstr(mut st, s)
+    let .Some(r) = st.xml_sax_readers.remove(base) else {
+        state_heap_free(mut st, nv)
+        return ret_i32(E_INVALIDARG)
+    }
+    let old = if secure {
+        let o = r.secure_base_url_va
+        r.secure_base_url_va = nv
+        o
+    } else {
+        let o = r.base_url_va
+        r.base_url_va = nv
+        o
+    }
+    st.xml_sax_readers.insert(base, move r)
+    state_heap_free(mut st, old)
+    ret_i32(S_OK)
+}
+
+pub fn xml_sr_parse(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_SAX_READER)
+    if base == 0u64 || a.rdx == 0u64 || !accessible_bytes(a.rdx, 16u64, false) {
+        return ret_i32(E_INVALIDARG)
+    }
+    if rd_u16(a.rdx) != VT_BSTR { return ret_i32(E_INVALIDARG) }
+    let b = rd_u64(a.rdx + 8u64)
+    let xml = if b == 0u64 { "" } else { read_wide_z(b, DEFAULT_MAX_STR_LEN) }
+    ret_i32(sax_parse_string(mut st, base, xml))
+}
+
+pub fn xml_sr_parse_url(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_SAX_READER)
+    if base == 0u64 || a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
+    let u = read_wide_z(a.rdx, DEFAULT_MAX_STR_LEN)
+    let .Ok(raw) = read_file_host(u) else { return ret_i32(INET_E_RESOURCE_NOT_FOUND) }
+    let xml = decode_xml_bytes(raw.view_of())
+    ret_i32(sax_parse_string(mut st, base, xml))
+}
+
+// ---------------------------------------------------------------------------
+// IXMLHTTPRequest / IServerXMLHTTPRequest / IServerXMLHTTPRequest2
+// ---------------------------------------------------------------------------
+
+pub fn xml_create_http_req(mut st: WebXml1State, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = alloc_obj(mut st, OKIND_XML_HTTP, [VT_XML_HTTP])
+    if base == 0u64 { return E_OUTOFMEMORY }
+    st.xml_https.insert(base, HttpReqRecord {
+        method: ""
+        url: ""
+        req_headers: []
+        resp_headers: []
+        status: 0i32
+        status_text: ""
+        response_bytes: []
+        ready_state: 0i32
+        sink: 0u64
+        options: Map.new()
+    })
+    qi_and_release_new(mut st, base, riid, ppv)
+}
+
+pub fn xml_dispose_http_req(mut st: WebXml1State, base: u64) needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    if st.xml_https.remove(base) is .Some(r) && r.sink != 0u64 {
+        let _ = com_release(mut st, r.sink)
+    }
+}
+
+pub fn xml_ht_open(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_HTTP)
+    if base == 0u64 || a.rdx == 0u64 || a.r8 == 0u64 { return ret_i32(E_INVALIDARG) }
+    let m = read_wide_z(a.rdx, DEFAULT_MAX_STR_LEN)
+    let u = read_wide_z(a.r8, DEFAULT_MAX_STR_LEN)
+    if m.trim().is_empty() || u.trim().is_empty() { return ret_i32(E_INVALIDARG) }
+    let .Some(r) = st.xml_https.remove(base) else { return ret_i32(E_INVALIDARG) }
+    r.method = ascii_upper(m)
+    r.url = move u
+    r.req_headers.clear()
+    r.resp_headers.clear()
+    r.response_bytes.clear()
+    r.status = 0i32
+    r.status_text = ""
+    r.ready_state = 1i32
+    st.xml_https.insert(base, move r)
+    ret_i32(S_OK)
+}
+
+pub fn xml_ht_set_hdr(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_HTTP)
+    if base == 0u64 || a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
+    let k = read_wide_z(a.rdx, DEFAULT_MAX_STR_LEN)
+    let v = if a.r8 == 0u64 { "" } else { read_wide_z(a.r8, DEFAULT_MAX_STR_LEN) }
+    let .Some(r) = st.xml_https.remove(base) else { return ret_i32(E_INVALIDARG) }
+    if r.ready_state < 1i32 {
+        st.xml_https.insert(base, move r)
+        return ret_i32(E_FAIL)
+    }
+    let updated = for i in 0u64..r.req_headers.len() {
+        if eq_ascii_ci(r.req_headers[i].0, k) {
+            r.req_headers[i] = (r.req_headers[i].0.clone(), v.clone())
+            break true
+        }
+    } else { false }
+    if !updated { r.req_headers.push((move k, move v)) }
+    st.xml_https.insert(base, move r)
+    ret_i32(S_OK)
+}
+
+pub fn xml_ht_get_hdr(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_HTTP)
+    if base == 0u64 || a.rdx == 0u64 || a.r8 == 0u64 || !accessible_bytes(a.r8, 8u64, true) {
+        return ret_i32(E_INVALIDARG)
+    }
+    let k = read_wide_z(a.rdx, DEFAULT_MAX_STR_LEN)
+    let found: str = ""
+    if st.xml_https.get_view(base) is .Some(r) {
+        for i in 0u64..r.resp_headers.len() {
+            if eq_ascii_ci(r.resp_headers[i].0, k) {
+                found = r.resp_headers[i].1.clone()
+                break
+            }
+        }
+    }
+    let b = alloc_bstr(mut st, found)
+    wr_u64(a.r8, b)
+    ret_i32(S_OK)
+}
+
+pub fn xml_ht_get_all_hdr(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_HTTP)
+    if base == 0u64 || a.rdx == 0u64 || !accessible_bytes(a.rdx, 8u64, true) {
+        return ret_i32(E_POINTER)
+    }
+    let joined: str = ""
+    if st.xml_https.get_view(base) is .Some(r) {
+        for i in 0u64..r.resp_headers.len() {
+            joined.push(r.resp_headers[i].0)
+            joined.push(": ")
+            joined.push(r.resp_headers[i].1)
+            joined.push("\r\n")
+        }
+    }
+    let b = alloc_bstr(mut st, joined)
+    wr_u64(a.rdx, b)
+    ret_i32(S_OK)
+}
+
+pub fn xml_ht_send(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_HTTP)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(r) = st.xml_https.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    if r.ready_state < 1i32 { return ret_i32(E_FAIL) }
+    let url = r.url.clone()
+    let lower = ascii_lower(url)
+    if lower.starts_with("file://") {
+        let rest = url[7u64..url.len()].clone()
+        let trimmed = str_trim_start_slashes(rest)
+        match read_file_host(trimmed) {
+            .Ok(bytes) => {
+                if st.xml_https.remove(base) is .Some(rec) {
+                    let hdrs: Vec<(str, str)> = []
+                    hdrs.push(("Content-Length", u64_to_str(bytes.len())))
+                    hdrs.push(("Content-Type", "application/xml"))
+                    rec.resp_headers = move hdrs
+                    rec.response_bytes = move bytes
+                    rec.status = 200i32
+                    rec.status_text = "OK"
+                    rec.ready_state = 4i32
+                    st.xml_https.insert(base, move rec)
+                }
+                return ret_i32(S_OK)
+            }
+            .Err(_) => {
+                if st.xml_https.remove(base) is .Some(rec) {
+                    rec.status = 404i32
+                    rec.status_text = "Not Found"
+                    rec.ready_state = 4i32
+                    st.xml_https.insert(base, move rec)
+                }
+                return ret_i32(INET_E_RESOURCE_NOT_FOUND)
+            }
+        }
+    }
+    ret_i32(INET_E_RESOURCE_NOT_FOUND)
+}
+
+pub fn xml_ht_abort(mut st: WebXml1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_HTTP)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    if st.xml_https.remove(base) is .Some(r) {
+        r.ready_state = 0i32
+        r.response_bytes.clear()
+        st.xml_https.insert(base, move r)
+    }
+    ret_i32(S_OK)
+}
+
+pub fn xml_ht_i32(st: WebXml1State, a: Win64Args, is_ready: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_HTTP)
+    if base == 0u64 || a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) {
+        return ret_i32(E_POINTER)
+    }
+    let .Some(r) = st.xml_https.get_view(base) else { return ret_i32(E_POINTER) }
+    wr_i32(a.rdx, if is_ready { r.ready_state } else { r.status })
+    ret_i32(S_OK)
+}
+
+pub fn xml_ht_status_txt(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_HTTP)
+    if base == 0u64 || a.rdx == 0u64 || !accessible_bytes(a.rdx, 8u64, true) {
+        return ret_i32(E_POINTER)
+    }
+    let .Some(r) = st.xml_https.get_view(base) else { return ret_i32(E_POINTER) }
+    let s = r.status_text.clone()
+    let b = alloc_bstr(mut st, s)
+    wr_u64(a.rdx, b)
+    ret_i32(S_OK)
+}
+
+pub fn xml_ht_resp_xml(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    wr_null_out(a.rdx)
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_HTTP)
+    if base == 0u64 || a.rdx == 0u64 || !accessible_bytes(a.rdx, 8u64, true) {
+        return ret_i32(E_POINTER)
+    }
+    let .Some(r) = st.xml_https.get_view(base) else { return ret_i32(E_POINTER) }
+    let xml = decode_xml_bytes(r.response_bytes.view_of())
+    let doc = create_dom_document_from_xml(mut st, xml)
+    wr_u64(a.rdx, doc)
+    ret_i32(if doc == 0u64 { E_OUTOFMEMORY } else { S_OK })
+}
+
+pub fn xml_ht_resp_txt(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_HTTP)
+    if base == 0u64 || a.rdx == 0u64 || !accessible_bytes(a.rdx, 8u64, true) {
+        return ret_i32(E_POINTER)
+    }
+    let .Some(r) = st.xml_https.get_view(base) else { return ret_i32(E_POINTER) }
+    let s = decode_xml_bytes(r.response_bytes.view_of())
+    let b = alloc_bstr(mut st, s)
+    wr_u64(a.rdx, b)
+    ret_i32(S_OK)
+}
+
+pub fn xml_ht_resp_body(st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_HTTP)
+    if base == 0u64 || a.rdx == 0u64 || !accessible_bytes(a.rdx, 24u64, true) {
+        return ret_i32(E_POINTER)
+    }
+    variant_init(a.rdx)
+    let .Some(r) = st.xml_https.get_view(base) else { return ret_i32(E_POINTER) }
+    match WebXml1Host.safe_array_create_vector_u8(r.response_bytes.view_of()) {
+        .Handled(.Ok(sa)) => {
+            if sa == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+            wr_u16(a.rdx, VT_UI1 | VT_ARRAY)
+            wr_u64(a.rdx + 8u64, sa)
+            ret_i32(S_OK)
+        }
+        .Handled(.Err(hr)) => ret_i32(hr)
+        .Unavailable => ret_i32(E_NOTIMPL)
+    }
+}
+
+pub fn xml_ht_resp_stm(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    variant_init(a.rdx)
+    ret_i32(E_NOTIMPL)
+}
+
+pub fn xml_ht_put_rs(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_HTTP)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let ns = a.rdx
+    if ns != 0u64 { let _ = com_add_ref(mut st, ns) }
+    let .Some(r) = st.xml_https.remove(base) else {
+        if ns != 0u64 { let _ = com_release(mut st, ns) }
+        return ret_i32(E_INVALIDARG)
+    }
+    let old = r.sink
+    r.sink = ns
+    st.xml_https.insert(base, move r)
+    if old != 0u64 { let _ = com_release(mut st, old) }
+    ret_i32(S_OK)
+}
+
+pub fn xml_ht_wait(st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_HTTP)
+    if base == 0u64 || a.r8 == 0u64 || !accessible_bytes(a.r8, 2u64, true) {
+        return ret_i32(E_POINTER)
+    }
+    let .Some(r) = st.xml_https.get_view(base) else { return ret_i32(E_POINTER) }
+    wr_i16(a.r8, if r.ready_state == 4i32 { VARIANT_TRUE } else { VARIANT_FALSE })
+    ret_i32(S_OK)
+}
+
+pub fn xml_ht_get_opt(st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_HTTP)
+    if base == 0u64 || a.r8 == 0u64 || !accessible_bytes(a.r8, 24u64, true) {
+        return ret_i32(E_POINTER)
+    }
+    variant_init(a.r8)
+    let opt = low_u32(a.rdx).cast_signed()
+    let v = match st.xml_https.get_view(base) {
+        .Some(r) => r.options.lookup(opt) ?? 0i32
+        .None => 0i32
+    }
+    wr_u16(a.r8, VT_I4)
+    wr_i32(a.r8 + 8u64, v)
+    ret_i32(S_OK)
+}
+
+pub fn xml_ht_set_opt(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_HTTP)
+    if base == 0u64 || a.r8 == 0u64 || !accessible_bytes(a.r8, 12u64, false) {
+        return ret_i32(E_INVALIDARG)
+    }
+    let opt = low_u32(a.rdx).cast_signed()
+    let v = rd_i32(a.r8 + 8u64)
+    let .Some(r) = st.xml_https.remove(base) else { return ret_i32(E_INVALIDARG) }
+    r.options.insert(opt, v)
+    st.xml_https.insert(base, move r)
+    ret_i32(S_OK)
+}

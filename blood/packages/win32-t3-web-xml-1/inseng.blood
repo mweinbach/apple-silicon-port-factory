@@ -1,0 +1,450 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/inseng.rs.
+// Derived from Wine 11.23 dlls/inseng/ and include/inseng.idl (LGPL-2.1-or-later).
+// Copyright 2006 Mike McCormack
+// Copyright the Wine project authors.
+
+/// `inseng.dll`: Microsoft Active Setup Install Engine (`CLSID_InstallEngine`,
+/// `IInstallEngine`, `IInstallEngine2`, `ICifFile`) and exported helper APIs.
+namespace win32_t3_web_xml_1
+
+priv const ENGINESTATUS_NOTREADY: u32 = 0u32
+priv const ENGINESTATUS_READY: u32 = 1u32
+priv const INSTALLSTATUS_NOTINSTALLED: u32 = 0u32
+
+pub struct CifFileRecord {
+    pub description: str
+    pub sections: Vec<str>
+}
+
+pub struct IeAction {
+    pub id: str
+    pub action: u32
+    pub priority: u32
+}
+
+pub struct InstallEngineRecord {
+    pub status: u32
+    pub base_url: str
+    pub download_dir: str
+    pub install_drive: u8
+    pub install_options: u32
+    pub hwnd: u64
+    pub cif_path: str
+    pub cif_file: u64
+    pub callback: u64
+    pub stream: u64
+    pub actions: Vec<IeAction>
+    pub suspended: bool
+}
+
+priv fn trim_quotes(s: str) -> str {
+    let start: u64 = 0u64
+    let end = s.len()
+    while start < end && s.byte(start) == 0x22u8 { start += 1u64 }
+    while end > start && s.byte(end - 1u64) == 0x22u8 { end -= 1u64 }
+    s[start..end].clone()
+}
+
+priv fn parse_cif_text(text: str) -> CifFileRecord {
+    let sections: Vec<str> = []
+    let current: str = ""
+    let has_display = false
+    let display: str = ""
+    let has_desc = false
+    let desc: str = ""
+    let lines = text.lines()
+    for i in 0u64..lines.len() {
+        let t = lines[i].trim()
+        if t.is_empty() || t.starts_with(";") { continue }
+        if t.starts_with("[") && t.ends_with("]") && t.len() >= 2u64 {
+            current = ascii_lower(t[1u64..(t.len() - 1u64)].trim())
+            if !sections.contains(current) { sections.push(current.clone()) }
+        } else if !current.is_empty() {
+            if str_split_once(t, "=") is .Some((k, v)) {
+                let kl = ascii_lower(k.trim())
+                let val = trim_quotes(v.trim())
+                if current == "version" {
+                    if kl == "displayname" { display = move val; has_display = true }
+                    else if kl == "description" { desc = move val; has_desc = true }
+                }
+            }
+        }
+    }
+    let final_desc = if has_display { move display } else if has_desc { move desc } else { "" }
+    CifFileRecord { description: move final_desc, sections: move sections }
+}
+
+priv fn create_cif_from_path(mut st: WebXml1State, win_path: str) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let .Ok(bytes) = read_file_host(win_path) else { return .Err(E_FAIL) }
+    let .Ok(text) = try std.text.from_utf8_slice(bytes.view_of()) else { return .Err(E_FAIL) }
+    let rec = parse_cif_text(text)
+    let base = alloc_obj(mut st, OKIND_CIF, [VT_CIF_FILE])
+    if base == 0u64 { return .Err(E_OUTOFMEMORY) }
+    st.cif_files.insert(base, move rec)
+    .Ok(base)
+}
+
+pub fn inseng_create_engine(mut st: WebXml1State, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = alloc_obj(mut st, OKIND_IE, [VT_INSTALL_ENGINE])
+    if base == 0u64 { return E_OUTOFMEMORY }
+    st.install_engines.insert(base, InstallEngineRecord {
+        status: ENGINESTATUS_NOTREADY
+        base_url: ""
+        download_dir: ""
+        install_drive: 0x43u8 // 'C'
+        install_options: 0u32
+        hwnd: 0u64
+        cif_path: ""
+        cif_file: 0u64
+        callback: 0u64
+        stream: 0u64
+        actions: []
+        suspended: false
+    })
+    qi_and_release_new(mut st, base, riid, ppv)
+}
+
+pub fn inseng_dispose_engine(mut st: WebXml1State, base: u64) needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    if st.install_engines.remove(base) is .Some(rec) {
+        if rec.callback != 0u64 { let _ = com_release(mut st, rec.callback) }
+        if rec.stream != 0u64 { let _ = com_release(mut st, rec.stream) }
+        if rec.cif_file != 0u64 { let _ = com_release(mut st, rec.cif_file) }
+    }
+}
+
+// --- ICifFile methods ---
+
+pub fn cif_find_component(st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    wr_null_out(a.r8)
+    let base = resolve_obj_base(st, a.rcx, OKIND_CIF)
+    if base == 0u64 || a.rdx == 0u64 || a.r8 == 0u64 { return ret_i32(E_INVALIDARG) }
+    let key = ascii_lower(read_ansi_z(a.rdx, DEFAULT_MAX_STR_LEN))
+    let .Some(rec) = st.cif_files.get_view(base) else { return ret_i32(E_FAIL) }
+    if rec.sections.contains(key) { ret_i32(E_NOTIMPL) } else { ret_i32(E_FAIL) }
+}
+
+pub fn cif_find_fail_out2(a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    wr_null_out(a.r8)
+    ret_i32(E_FAIL)
+}
+
+pub fn cif_get_desc(st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_CIF)
+    let desc_va = a.rdx
+    let size = low_u32(a.r8).to_u64()
+    if base == 0u64 || desc_va == 0u64 || size == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.cif_files.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let n = min_u64(rec.description.len(), size - 1u64)
+    if !accessible_bytes(desc_va, n + 1u64, true) { return ret_i32(E_INVALIDARG) }
+    for i in 0u64..n { wr_u8(desc_va + i, rec.description.byte(i)) }
+    wr_u8(desc_va + n, 0u8)
+    ret_i32(S_OK)
+}
+
+// --- IInstallEngine / IInstallEngine2 methods ---
+
+pub fn ie_get_status(st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_IE)
+    if base == 0u64 || a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) {
+        return ret_i32(E_INVALIDARG)
+    }
+    let .Some(rec) = st.install_engines.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    wr_u32(a.rdx, rec.status)
+    ret_i32(S_OK)
+}
+
+pub fn ie_set_cif_file(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_IE)
+    if base == 0u64 || a.r8 == 0u64 { return ret_i32(E_INVALIDARG) }
+    let name = read_ansi_z(a.r8, DEFAULT_MAX_STR_LEN)
+    let .Some(rec) = st.install_engines.remove(base) else { return ret_i32(E_INVALIDARG) }
+    rec.cif_path = move name
+    rec.status = ENGINESTATUS_READY
+    st.install_engines.insert(base, move rec)
+    ret_i32(S_OK)
+}
+
+pub fn ie_enum_ids(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_IE)
+    let idx = low_u32(a.rdx).to_u64()
+    let id_out = a.r8
+    if base == 0u64 || id_out == 0u64 || !accessible_bytes(id_out, 8u64, true) {
+        return ret_i32(E_INVALIDARG)
+    }
+    wr_u64(id_out, 0u64)
+    let keys: Vec<str> = []
+    if st.install_engines.get_view(base) is .Some(rec) {
+        for i in 0u64..rec.actions.len() { keys.push(rec.actions[i].id.clone()) }
+    }
+    keys.sort_by { x, y => cmp_str_bytes(x, y) }
+    if idx >= keys.len() { return ret_i32(E_FAIL) }
+    let k = keys[idx].clone()
+    let p = alloc_cotask(mut st, k.len() + 1u64)
+    if p == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    for i in 0u64..k.len() { wr_u8(p + i, k.byte(i)) }
+    wr_u8(p + k.len(), 0u8)
+    wr_u64(id_out, p)
+    ret_i32(S_OK)
+}
+
+pub fn ie_is_installed(st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_IE)
+    if base == 0u64 || a.rdx == 0u64 || a.r8 == 0u64 || !accessible_bytes(a.r8, 4u64, true) {
+        return ret_i32(E_INVALIDARG)
+    }
+    wr_u32(a.r8, INSTALLSTATUS_NOTINSTALLED)
+    ret_i32(S_OK)
+}
+
+pub fn ie_reg_callback(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_IE)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let cb = a.rdx
+    if cb != 0u64 { let _ = com_add_ref(mut st, cb) }
+    let .Some(rec) = st.install_engines.remove(base) else {
+        if cb != 0u64 { let _ = com_release(mut st, cb) }
+        return ret_i32(E_INVALIDARG)
+    }
+    let prev = rec.callback
+    rec.callback = cb
+    st.install_engines.insert(base, move rec)
+    if prev != 0u64 { let _ = com_release(mut st, prev) }
+    ret_i32(S_OK)
+}
+
+pub fn ie_unreg_callback(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_IE)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.install_engines.remove(base) else { return ret_i32(E_INVALIDARG) }
+    let prev = rec.callback
+    rec.callback = 0u64
+    st.install_engines.insert(base, move rec)
+    if prev != 0u64 { let _ = com_release(mut st, prev) }
+    ret_i32(S_OK)
+}
+
+pub fn ie_set_action(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_IE)
+    if base == 0u64 || a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
+    let id_s = read_ansi_z(a.rdx, DEFAULT_MAX_STR_LEN)
+    let act = low_u32(a.r8)
+    let prio = low_u32(a.r9)
+    let .Some(rec) = st.install_engines.remove(base) else { return ret_i32(E_INVALIDARG) }
+    let found = for i in 0u64..rec.actions.len() {
+        if rec.actions[i].id == id_s {
+            rec.actions[i] = IeAction { id: id_s.clone(), action: act, priority: prio }
+            break true
+        }
+    } else { false }
+    if !found { rec.actions.push(IeAction { id: move id_s, action: act, priority: prio }) }
+    st.install_engines.insert(base, move rec)
+    ret_i32(S_OK)
+}
+
+pub fn ie_get_sizes(st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_IE)
+    let sz_va = a.r8
+    if base == 0u64 || sz_va == 0u64 || !accessible_bytes(sz_va, 40u64, true) {
+        return ret_i32(E_INVALIDARG)
+    }
+    let .Some(rec) = st.install_engines.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    wr_zero(sz_va, 40u64)
+    wr_u32(sz_va + 0u64, 40u32)
+    wr_u8(sz_va + 32u64, 0x43u8) // 'C'
+    wr_u8(sz_va + 33u64, rec.install_drive)
+    wr_u8(sz_va + 34u64, rec.install_drive)
+    ret_i32(S_OK)
+}
+
+pub fn ie_set_str(mut st: WebXml1State, a: Win64Args, is_url: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_IE)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let s = if a.rdx == 0u64 { "" } else { read_ansi_z(a.rdx, DEFAULT_MAX_STR_LEN) }
+    let .Some(rec) = st.install_engines.remove(base) else { return ret_i32(E_INVALIDARG) }
+    if is_url { rec.base_url = move s } else { rec.download_dir = move s }
+    st.install_engines.insert(base, move rec)
+    ret_i32(S_OK)
+}
+
+pub fn ie_set_drive(mut st: WebXml1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_IE)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.install_engines.remove(base) else { return ret_i32(E_INVALIDARG) }
+    rec.install_drive = ascii_upper_byte(low_u8(a.rdx))
+    st.install_engines.insert(base, move rec)
+    ret_i32(S_OK)
+}
+
+pub fn ie_set_opts(mut st: WebXml1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_IE)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.install_engines.remove(base) else { return ret_i32(E_INVALIDARG) }
+    rec.install_options = low_u32(a.rdx)
+    st.install_engines.insert(base, move rec)
+    ret_i32(S_OK)
+}
+
+pub fn ie_set_hwnd(mut st: WebXml1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_IE)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.install_engines.remove(base) else { return ret_i32(E_INVALIDARG) }
+    rec.hwnd = a.rdx
+    st.install_engines.insert(base, move rec)
+    ret_i32(S_OK)
+}
+
+pub fn ie_set_istream(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_IE)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let stm = a.rdx
+    if stm != 0u64 { let _ = com_add_ref(mut st, stm) }
+    let .Some(rec) = st.install_engines.remove(base) else {
+        if stm != 0u64 { let _ = com_release(mut st, stm) }
+        return ret_i32(E_INVALIDARG)
+    }
+    let prev = rec.stream
+    rec.stream = stm
+    st.install_engines.insert(base, move rec)
+    if prev != 0u64 { let _ = com_release(mut st, prev) }
+    ret_i32(S_OK)
+}
+
+pub fn ie_abort(mut st: WebXml1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_IE)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.install_engines.remove(base) else { return ret_i32(E_INVALIDARG) }
+    rec.status = ENGINESTATUS_READY
+    st.install_engines.insert(base, move rec)
+    ret_i32(S_OK)
+}
+
+pub fn ie_set_suspended(mut st: WebXml1State, a: Win64Args, susp: bool) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_IE)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.install_engines.remove(base) else { return ret_i32(E_INVALIDARG) }
+    rec.suspended = susp
+    st.install_engines.insert(base, move rec)
+    ret_i32(S_OK)
+}
+
+pub fn ie2_set_local_cif(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_IE)
+    if base == 0u64 || a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
+    let p = read_ansi_z(a.rdx, DEFAULT_MAX_STR_LEN)
+    match create_cif_from_path(mut st, p) {
+        .Ok(cif_va) => {
+            let .Some(rec) = st.install_engines.remove(base) else {
+                let _ = com_release(mut st, cif_va)
+                return ret_i32(E_INVALIDARG)
+            }
+            let prev = rec.cif_file
+            rec.cif_path = move p
+            rec.status = ENGINESTATUS_READY
+            rec.cif_file = cif_va
+            st.install_engines.insert(base, move rec)
+            if prev != 0u64 { let _ = com_release(mut st, prev) }
+            ret_i32(S_OK)
+        }
+        .Err(hr) => ret_i32(hr)
+    }
+}
+
+pub fn ie2_get_icif_file(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let out = a.rdx
+    if out == 0u64 || !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    let base = resolve_obj_base(st, a.rcx, OKIND_IE)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.install_engines.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let cif_va = rec.cif_file
+    if cif_va == 0u64 { return ret_i32(E_FAIL) }
+    let _ = com_add_ref(mut st, cif_va)
+    wr_u64(out, cif_va)
+    ret_i32(S_OK)
+}
+
+// --- DLL Exports ---
+
+pub fn inseng_dll_get_class_object(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let ppv = a.r8
+    if ppv == 0u64 || !accessible_bytes(ppv, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(ppv, 0u64)
+    let .Some(clsid) = read_guid_opt(a.rcx) else { return ret_i32(E_INVALIDARG) }
+    if clsid == CLSID_INSTALL_ENGINE {
+        return ret_i32(spawn_class_factory(mut st, CF_IE, a.rdx, ppv))
+    }
+    ret_i32(CLASS_E_CLASSNOTAVAILABLE)
+}
+
+pub fn inseng_dll_can_unload_now(st: WebXml1State) -> u64 {
+    if st.live_inseng == 0u32 && st.locks_inseng == 0u32 { ret_i32(S_OK) } else { ret_i32(S_FALSE) }
+}
+
+pub fn inseng_check_trust_ex() -> u64 { ret_i32(WIN32_TRUE) }
+
+pub fn inseng_get_cif_from_file(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let pp = a.rcx
+    let psz = a.rdx
+    if pp == 0u64 || !accessible_bytes(pp, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(pp, 0u64)
+    if psz == 0u64 { return ret_i32(E_INVALIDARG) }
+    let p = read_ansi_z(psz, DEFAULT_MAX_STR_LEN)
+    match create_cif_from_path(mut st, p) {
+        .Ok(va) => { wr_u64(pp, va); ret_i32(S_OK) }
+        .Err(hr) => ret_i32(hr)
+    }
+}
+
+pub fn inseng_purge_download_dir(a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    if a.rcx == 0u64 { return ret_i32(E_INVALIDARG) }
+    let dir = read_ansi_z(a.rcx, DEFAULT_MAX_STR_LEN)
+    if dir.is_empty() { return ret_i32(E_INVALIDARG) }
+    match WebXml1Host.purge_dir_files(dir) {
+        .Handled(.Ok(_)) => ret_i32(S_OK)
+        .Handled(.Err(hr)) => ret_i32(hr)
+        .Unavailable => ret_i32(E_FAIL)
+    }
+}

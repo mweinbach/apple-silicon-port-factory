@@ -1,0 +1,679 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/itss.rs.
+// Derived from Wine 11.23 / 12.0-rc2 dlls/itss/ (LGPL-2.1-or-later).
+// Copyright 2002 Lionel Ulmer
+// Copyright 2004 Mike McCormack
+// Copyright 2006-2007 Jacek Caban for CodeWeavers
+// Copyright(C) Stuart Caie
+// Copyright the Wine project authors.
+
+/// `itss.dll`: Microsoft InfoTech Storage System (CHM / ITSF v2/v3 archive
+/// reader, `IITStorage`, `IStorage` / `IStream` / `IEnumSTATSTG`,
+/// `IParseDisplayName` for `CLSID_MSITStore`, `IInternetProtocol` /
+/// `IInternetProtocolInfo` for `CLSID_ITSProtocol`, and COM DLL entry points).
+namespace win32_t3_web_xml_1
+
+priv const STGTY_STORAGE: u32 = 1u32
+priv const STGTY_STREAM: u32 = 2u32
+priv const STATFLAG_NONAME: u32 = 1u32
+priv const STREAM_SEEK_SET: u32 = 0u32
+priv const STREAM_SEEK_CUR: u32 = 1u32
+priv const STREAM_SEEK_END: u32 = 2u32
+priv const PARSE_CANONICALIZE: u32 = 1u32
+priv const PARSE_SECURITY_URL: u32 = 17u32
+
+pub struct ChmEntry {
+    pub path: str
+    pub space: u64
+    pub offset: u64
+    pub length: u64
+}
+
+pub struct ChmArchive {
+    pub ref_count: u32
+    pub raw: Vec<u8>
+    pub data_offset: u64
+    pub entries: Vec<(str, ChmEntry)>
+}
+
+pub struct ItsStreamRecord {
+    pub name: str
+    pub data: Vec<u8>
+    pub pos: u64
+}
+
+pub struct ItsEnumItem {
+    pub name: str
+    pub ty: u32
+    pub size: u64
+}
+
+pub struct ItsEnumRecord {
+    pub items: Vec<ItsEnumItem>
+    pub index: u64
+}
+
+pub struct ItsStorageRecord {
+    pub archive_id: u32
+    pub prefix: str
+}
+
+priv fn read_encint(data: [u8], mut pos: u64) -> Option<u64> {
+    let val: u64 = 0u64
+    for _ in 0u64..10u64 {
+        if pos >= data.len() { return .None }
+        let b = data[pos]
+        pos += 1u64
+        val = (val << 7u64) | (b & 0x7Fu8).to_u64()
+        if (b & 0x80u8) == 0u8 { return .Some(val) }
+    }
+    .None
+}
+
+priv fn is_magic4(raw: [u8], off: u64, b0: u8, b1: u8, b2: u8, b3: u8) -> bool {
+    off + 4u64 <= raw.len()
+        && raw[off] == b0 && raw[off + 1u64] == b1
+        && raw[off + 2u64] == b2 && raw[off + 3u64] == b3
+}
+
+priv fn chm_parse(move raw: Vec<u8>) -> Result<ChmArchive, i32> {
+    let rv = raw.view_of()
+    if rv.len() < 88u64 || !is_magic4(rv, 0u64, 0x49u8, 0x54u8, 0x53u8, 0x46u8) {
+        return .Err(STG_E_INVALIDHEADER)
+    }
+    let version = le_u32(rv, 4u64)
+    if version < 2u32 || version > 3u32 { return .Err(STG_E_INVALIDHEADER) }
+    let dir_offset = le_u64(rv, 72u64)
+    let dir_len = le_u64(rv, 80u64)
+    let data_offset: u64 = if version >= 3u32 && rv.len() >= 96u64 {
+        le_u64(rv, 88u64)
+    } else {
+        let .Some(s) = checked_add64(dir_offset, dir_len) else { return .Err(STG_E_INVALIDHEADER) }
+        s
+    }
+    let .Some(dir_end) = checked_add64(dir_offset, 84u64) else { return .Err(STG_E_INVALIDHEADER) }
+    if dir_end > rv.len() || !is_magic4(rv, dir_offset, 0x49u8, 0x54u8, 0x53u8, 0x50u8) {
+        return .Err(STG_E_INVALIDHEADER)
+    }
+    let dir_hdr_len = le_u32(rv, dir_offset + 8u64).to_u64()
+    let chunk_size = le_u32(rv, dir_offset + 16u64).to_u64()
+    let num_chunks = le_u32(rv, dir_offset + 44u64).to_u64()
+    if chunk_size < 64u64 { return .Err(STG_E_INVALIDHEADER) }
+    let .Some(chunks_base) = checked_add64(dir_offset, dir_hdr_len) else {
+        return .Err(STG_E_INVALIDHEADER)
+    }
+    let map: Map<str, ChmEntry> = Map.new()
+    for c in 0u64..num_chunks {
+        let .Some(cm) = checked_mul64(c, chunk_size) else { break }
+        let .Some(off) = checked_add64(chunks_base, cm) else { break }
+        let .Some(cend) = checked_add64(off, chunk_size) else { break }
+        if cend > rv.len() { break }
+        if !is_magic4(rv, off, 0x50u8, 0x4Du8, 0x47u8, 0x4Cu8) { continue }
+        let free_space = le_u32(rv, off + 4u64).to_u64()
+        let end = off + std.u64.saturating_sub(chunk_size, free_space)
+        let pos = off + 20u64
+        while pos < end {
+            let .Some(nlen) = read_encint(rv, mut pos) else { break }
+            let .Some(nend) = checked_add64(pos, nlen) else { break }
+            if nend > end { break }
+            let p_str = utf8_lossy(rv[pos..nend])
+            pos = nend
+            let .Some(space) = read_encint(rv, mut pos) else { break }
+            let .Some(eoff) = read_encint(rv, mut pos) else { break }
+            let .Some(elen) = read_encint(rv, mut pos) else { break }
+            let key = ascii_lower(p_str)
+            map.insert(move key, ChmEntry { path: move p_str, space, offset: eoff, length: elen })
+        }
+    }
+    let keys: Vec<str> = []
+    for k in map.keys_view() { keys.push(k.clone()) }
+    keys.sort_by { a, b => cmp_str_bytes(a, b) }
+    let entries: Vec<(str, ChmEntry)> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() {
+        let k = keys[i].clone()
+        if map.remove(k) is .Some(ent) {
+            entries.push((move k, move ent))
+        }
+    }
+    .Ok(ChmArchive { ref_count: 1u32, raw: move raw, data_offset, entries: move entries })
+}
+
+priv fn chm_find(arch: ChmArchive, full_path: str) -> Option<ChmEntry> {
+    let norm = full_path.replace("\\", "/")
+    let prefixed = if norm.starts_with("/") { move norm } else { "/${norm}" }
+    let key = ascii_lower(prefixed)
+    for i in 0u64..arch.entries.len() {
+        if arch.entries[i].0 == key {
+            let e = arch.entries[i].1
+            return .Some(ChmEntry { path: e.path.clone(), space: e.space, offset: e.offset, length: e.length })
+        }
+    }
+    .None
+}
+
+priv fn chm_archive_add_ref(mut st: WebXml1State, arch_id: u32) {
+    if st.chm_archives.remove(arch_id) is .Some(a) {
+        a.ref_count = std.u32.saturating_add(a.ref_count, 1u32)
+        st.chm_archives.insert(arch_id, move a)
+    }
+}
+
+pub fn itss_dispose_storage(mut st: WebXml1State, base: u64) {
+    if st.its_storages.remove(base) is .Some(rec) {
+        if st.chm_archives.remove(rec.archive_id) is .Some(a) {
+            if a.ref_count > 1u32 {
+                a.ref_count -= 1u32
+                st.chm_archives.insert(rec.archive_id, move a)
+            }
+        }
+    }
+}
+
+// --- Constructors ---
+
+pub fn itss_create_it_storage(mut st: WebXml1State, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = alloc_obj(mut st, OKIND_IT_STORAGE, [VT_IT_STORAGE])
+    if base == 0u64 { return E_OUTOFMEMORY }
+    qi_and_release_new(mut st, base, riid, ppv)
+}
+
+pub fn itss_create_proto(mut st: WebXml1State, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = alloc_obj(mut st, OKIND_ITS_PROTO, [VT_ITS_PROTO, VT_ITS_PROTO_INFO])
+    if base == 0u64 { return E_OUTOFMEMORY }
+    qi_and_release_new(mut st, base, riid, ppv)
+}
+
+pub fn itss_create_msit_parse(mut st: WebXml1State, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = alloc_obj(mut st, OKIND_MSIT_PARSE, [VT_MSIT_PARSE])
+    if base == 0u64 { return E_OUTOFMEMORY }
+    qi_and_release_new(mut st, base, riid, ppv)
+}
+
+// --- CHM IStream ---
+
+pub fn its_stm_read(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let pv = a.rdx
+    let cb = low_u32(a.r8).to_u64()
+    let pcb = a.r9
+    if pcb != 0u64 && accessible_bytes(pcb, 4u64, true) { wr_u32(pcb, 0u32) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_ITS_STM)
+    if base == 0u64 || (cb > 0u64 && (pv == 0u64 || !accessible_bytes(pv, cb, true))) {
+        return ret_i32(STG_E_INVALIDPOINTER)
+    }
+    let .Some(rec) = st.its_streams.remove(base) else { return ret_i32(STG_E_INVALIDPOINTER) }
+    let off = min_u64(rec.pos, rec.data.len())
+    let n = min_u64(rec.data.len() - off, cb)
+    if n > 0u64 {
+        wr_bytes(pv, rec.data.view_of()[off..(off + n)])
+        rec.pos += n
+    }
+    st.its_streams.insert(base, move rec)
+    if pcb != 0u64 && accessible_bytes(pcb, 4u64, true) { wr_u32(pcb, low_u32(n)) }
+    if n < cb { ret_i32(S_FALSE) } else { ret_i32(S_OK) }
+}
+
+pub fn its_stm_write(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    if a.r9 != 0u64 && accessible_bytes(a.r9, 4u64, true) { wr_u32(a.r9, 0u32) }
+    ret_i32(STG_E_ACCESSDENIED)
+}
+
+pub fn its_stm_seek(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_ITS_STM)
+    if base == 0u64 { return ret_i32(STG_E_INVALIDPOINTER) }
+    let dmove = a.rdx.cast_signed()
+    let origin = low_u32(a.r8)
+    let pnew = a.r9
+    let .Some(rec) = st.its_streams.remove(base) else { return ret_i32(STG_E_INVALIDPOINTER) }
+    let anchor: u64 = if origin == STREAM_SEEK_SET {
+        0u64
+    } else if origin == STREAM_SEEK_CUR {
+        rec.pos
+    } else if origin == STREAM_SEEK_END {
+        rec.data.len()
+    } else {
+        st.its_streams.insert(base, move rec)
+        return ret_i32(STG_E_INVALIDFUNCTION)
+    }
+    let target: Option<u64> = if dmove >= 0i64 {
+        checked_add64(anchor, dmove.cast_unsigned())
+    } else {
+        let mag = wrapping_neg_i64_u64(dmove)
+        if mag > anchor { .None } else { .Some(anchor - mag) }
+    }
+    let .Some(t) = target else {
+        st.its_streams.insert(base, move rec)
+        return ret_i32(STG_E_SEEKERROR)
+    }
+    rec.pos = t
+    st.its_streams.insert(base, move rec)
+    if pnew != 0u64 && accessible_bytes(pnew, 8u64, true) { wr_u64(pnew, t) }
+    ret_i32(S_OK)
+}
+
+pub fn its_stm_copy_to(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let pstm = a.rdx
+    let cb = a.r8
+    let pcb_r = a.r9
+    let pcb_w = a.arg(4u64)
+    if pcb_r != 0u64 && accessible_bytes(pcb_r, 8u64, true) { wr_u64(pcb_r, 0u64) }
+    if pcb_w != 0u64 && accessible_bytes(pcb_w, 8u64, true) { wr_u64(pcb_w, 0u64) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_ITS_STM)
+    if base == 0u64 || pstm == 0u64 { return ret_i32(STG_E_INVALIDPOINTER) }
+    let .Some(rec) = st.its_streams.remove(base) else { return ret_i32(STG_E_INVALIDPOINTER) }
+    let off = min_u64(rec.pos, rec.data.len())
+    let n = min_u64(rec.data.len() - off, cb)
+    let chunk = rec.data.slice(off, off + n)
+    rec.pos += n
+    st.its_streams.insert(base, move rec)
+    let written: u32 = 0u32
+    let hr = S_OK
+    if n > 0u64 {
+        let buf = state_heap_alloc(mut st, n + 4u64, true)
+        if buf == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+        wr_bytes(buf, chunk.view_of())
+        let w_va = buf + n
+        hr = com_call_hr(mut st, pstm, 4u64, [buf, n, w_va])
+        written = rd_u32(w_va)
+        state_heap_free(mut st, buf)
+    }
+    if pcb_r != 0u64 && accessible_bytes(pcb_r, 8u64, true) { wr_u64(pcb_r, n) }
+    if pcb_w != 0u64 && accessible_bytes(pcb_w, 8u64, true) { wr_u64(pcb_w, written.to_u64()) }
+    ret_i32(hr)
+}
+
+pub fn its_stm_stat(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_ITS_STM)
+    let dst = a.rdx
+    let flag = low_u32(a.r8)
+    if base == 0u64 || dst == 0u64 || !accessible_bytes(dst, 80u64, true) {
+        return ret_i32(STG_E_INVALIDPOINTER)
+    }
+    let .Some(rec) = st.its_streams.get_view(base) else { return ret_i32(STG_E_INVALIDPOINTER) }
+    let nm = rec.name.clone()
+    let sz = rec.data.len()
+    let pwcs = if flag == STATFLAG_NONAME { 0u64 } else { alloc_cotask_wstr(mut st, nm) }
+    write_statstg(dst, pwcs, STGTY_STREAM, sz, Guid {})
+    ret_i32(S_OK)
+}
+
+pub fn its_stm_clone(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let pp = a.rdx
+    if pp == 0u64 || !accessible_bytes(pp, 8u64, true) { return ret_i32(STG_E_INVALIDPOINTER) }
+    wr_u64(pp, 0u64)
+    let base = resolve_obj_base(st, a.rcx, OKIND_ITS_STM)
+    if base == 0u64 { return ret_i32(STG_E_INVALIDPOINTER) }
+    let .Some(rec) = st.its_streams.get_view(base) else { return ret_i32(STG_E_INVALIDPOINTER) }
+    let nm = rec.name.clone()
+    let data = rec.data.slice(0u64, rec.data.len())
+    let pos = rec.pos
+    let nb = alloc_obj(mut st, OKIND_ITS_STM, [VT_ITS_STREAM])
+    if nb == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    st.its_streams.insert(nb, ItsStreamRecord { name: move nm, data: move data, pos })
+    wr_u64(pp, nb)
+    ret_i32(S_OK)
+}
+
+// --- CHM IEnumSTATSTG ---
+
+pub fn its_enum_next(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let celt = low_u32(a.rdx).to_u64()
+    let rgelt = a.r8
+    let pfetched = a.r9
+    if pfetched != 0u64 && accessible_bytes(pfetched, 4u64, true) { wr_u32(pfetched, 0u32) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_ITS_ENUM)
+    if base == 0u64 || (celt > 0u64 && (rgelt == 0u64 || !accessible_bytes(rgelt, celt * 80u64, true))) {
+        return ret_i32(STG_E_INVALIDPOINTER)
+    }
+    let .Some(rec) = st.its_enums.remove(base) else { return ret_i32(STG_E_INVALIDPOINTER) }
+    let batch: Vec<ItsEnumItem> = []
+    let fetched: u64 = 0u64
+    while fetched < celt && rec.index < rec.items.len() {
+        let it = rec.items[rec.index]
+        batch.push(ItsEnumItem { name: it.name.clone(), ty: it.ty, size: it.size })
+        rec.index += 1u64
+        fetched += 1u64
+    }
+    st.its_enums.insert(base, move rec)
+    for i in 0u64..batch.len() {
+        let pwcs = alloc_cotask_wstr(mut st, batch[i].name)
+        write_statstg(rgelt + i * 80u64, pwcs, batch[i].ty, batch[i].size, Guid {})
+    }
+    if pfetched != 0u64 && accessible_bytes(pfetched, 4u64, true) { wr_u32(pfetched, low_u32(fetched)) }
+    if fetched == celt { ret_i32(S_OK) } else { ret_i32(S_FALSE) }
+}
+
+pub fn its_enum_skip(mut st: WebXml1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_ITS_ENUM)
+    if base == 0u64 { return ret_i32(STG_E_INVALIDPOINTER) }
+    let celt = low_u32(a.rdx).to_u64()
+    let .Some(rec) = st.its_enums.remove(base) else { return ret_i32(STG_E_INVALIDPOINTER) }
+    let next = std.u64.saturating_add(rec.index, celt)
+    let hr = if next <= rec.items.len() { rec.index = next; S_OK } else { rec.index = rec.items.len(); S_FALSE }
+    st.its_enums.insert(base, move rec)
+    ret_i32(hr)
+}
+
+pub fn its_enum_reset(mut st: WebXml1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_ITS_ENUM)
+    if base == 0u64 { return ret_i32(STG_E_INVALIDPOINTER) }
+    let .Some(rec) = st.its_enums.remove(base) else { return ret_i32(STG_E_INVALIDPOINTER) }
+    rec.index = 0u64
+    st.its_enums.insert(base, move rec)
+    ret_i32(S_OK)
+}
+
+pub fn its_enum_clone(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let pp = a.rdx
+    if pp == 0u64 || !accessible_bytes(pp, 8u64, true) { return ret_i32(STG_E_INVALIDPOINTER) }
+    wr_u64(pp, 0u64)
+    let base = resolve_obj_base(st, a.rcx, OKIND_ITS_ENUM)
+    if base == 0u64 { return ret_i32(STG_E_INVALIDPOINTER) }
+    let .Some(rec) = st.its_enums.get_view(base) else { return ret_i32(STG_E_INVALIDPOINTER) }
+    let copied: Vec<ItsEnumItem> = Vec.with_capacity(rec.items.len())
+    for i in 0u64..rec.items.len() {
+        let it = rec.items[i]
+        copied.push(ItsEnumItem { name: it.name.clone(), ty: it.ty, size: it.size })
+    }
+    let idx = rec.index
+    let nb = alloc_obj(mut st, OKIND_ITS_ENUM, [VT_ITS_ENUM])
+    if nb == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    st.its_enums.insert(nb, ItsEnumRecord { items: move copied, index: idx })
+    wr_u64(pp, nb)
+    ret_i32(S_OK)
+}
+
+// --- CHM IStorage ---
+
+pub fn its_stg_open_stm(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let ppstm = a.arg(5u64)
+    if ppstm == 0u64 || !accessible_bytes(ppstm, 8u64, true) { return ret_i32(STG_E_INVALIDPOINTER) }
+    wr_u64(ppstm, 0u64)
+    let base = resolve_obj_base(st, a.rcx, OKIND_ITS_STG)
+    if base == 0u64 || a.rdx == 0u64 { return ret_i32(STG_E_INVALIDPOINTER) }
+    let name = read_wide_z(a.rdx, DEFAULT_MAX_STR_LEN)
+    let .Some(srec) = st.its_storages.get_view(base) else { return ret_i32(STG_E_INVALIDPOINTER) }
+    let arch_id = srec.archive_id
+    let full = "${srec.prefix}${str_trim_start_slashes(name)}"
+    let .Some(arch) = st.chm_archives.get_view(arch_id) else { return ret_i32(STG_E_FILENOTFOUND) }
+    let .Some(ent) = chm_find(arch, full) else { return ret_i32(STG_E_FILENOTFOUND) }
+    if ent.space != 0u64 { return ret_i32(E_NOTIMPL) }
+    let .Some(start) = checked_add64(arch.data_offset, ent.offset) else { return ret_i32(E_NOTIMPL) }
+    let .Some(end) = checked_add64(start, ent.length) else { return ret_i32(E_NOTIMPL) }
+    if end > arch.raw.len() { return ret_i32(E_NOTIMPL) }
+    let data = arch.raw.slice(start, end)
+    let nb = alloc_obj(mut st, OKIND_ITS_STM, [VT_ITS_STREAM])
+    if nb == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    st.its_streams.insert(nb, ItsStreamRecord { name: move name, data: move data, pos: 0u64 })
+    wr_u64(ppstm, nb)
+    ret_i32(S_OK)
+}
+
+pub fn its_stg_open_stg(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let ppstg = a.arg(6u64)
+    if ppstg == 0u64 || !accessible_bytes(ppstg, 8u64, true) { return ret_i32(STG_E_INVALIDPOINTER) }
+    wr_u64(ppstg, 0u64)
+    let base = resolve_obj_base(st, a.rcx, OKIND_ITS_STG)
+    if base == 0u64 || a.rdx == 0u64 { return ret_i32(STG_E_INVALIDPOINTER) }
+    let name = str_trim_end_slashes(str_trim_start_slashes(read_wide_z(a.rdx, DEFAULT_MAX_STR_LEN)))
+    let .Some(srec) = st.its_storages.get_view(base) else { return ret_i32(STG_E_INVALIDPOINTER) }
+    let arch_id = srec.archive_id
+    let sub_pfx = "${srec.prefix}${name}/"
+    let lower = ascii_lower(sub_pfx)
+    let exists = false
+    if st.chm_archives.get_view(arch_id) is .Some(arch) {
+        for i in 0u64..arch.entries.len() {
+            if arch.entries[i].0.starts_with(lower) { exists = true; break }
+        }
+    }
+    if !exists { return ret_i32(STG_E_FILENOTFOUND) }
+    let nb = alloc_obj(mut st, OKIND_ITS_STG, [VT_ITS_STORAGE])
+    if nb == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    chm_archive_add_ref(mut st, arch_id)
+    st.its_storages.insert(nb, ItsStorageRecord { archive_id: arch_id, prefix: move sub_pfx })
+    wr_u64(ppstg, nb)
+    ret_i32(S_OK)
+}
+
+pub fn its_stg_enum(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let pp = a.arg(4u64)
+    if pp == 0u64 || !accessible_bytes(pp, 8u64, true) { return ret_i32(STG_E_INVALIDPOINTER) }
+    wr_u64(pp, 0u64)
+    let base = resolve_obj_base(st, a.rcx, OKIND_ITS_STG)
+    if base == 0u64 { return ret_i32(STG_E_INVALIDPOINTER) }
+    let .Some(srec) = st.its_storages.get_view(base) else { return ret_i32(STG_E_INVALIDPOINTER) }
+    let arch_id = srec.archive_id
+    let pfx = srec.prefix.clone()
+    let lower_pfx = ascii_lower(pfx)
+    let dirs: Set<str> = Set.new()
+    let items: Vec<ItsEnumItem> = []
+    if st.chm_archives.get_view(arch_id) is .Some(arch) {
+        for i in 0u64..arch.entries.len() {
+            let k = arch.entries[i].0
+            let ent = arch.entries[i].1
+            if str_strip_prefix(k, lower_pfx) is .Some(rest) {
+                if rest.is_empty() { continue }
+                let orig_rest = if pfx.len() <= ent.path.len() && ent.path.is_char_boundary(pfx.len()) {
+                    ent.path[pfx.len()..ent.path.len()].clone()
+                } else {
+                    rest.clone()
+                }
+                if str_split_once(orig_rest, "/") is .Some((dir, _)) {
+                    if !dir.is_empty() && dirs.insert(ascii_lower(dir)) {
+                        items.push(ItsEnumItem { name: move dir, ty: STGTY_STORAGE, size: 0u64 })
+                    }
+                } else {
+                    items.push(ItsEnumItem { name: move orig_rest, ty: STGTY_STREAM, size: ent.length })
+                }
+            }
+        }
+    }
+    let nb = alloc_obj(mut st, OKIND_ITS_ENUM, [VT_ITS_ENUM])
+    if nb == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    st.its_enums.insert(nb, ItsEnumRecord { items: move items, index: 0u64 })
+    wr_u64(pp, nb)
+    ret_i32(S_OK)
+}
+
+pub fn its_stg_stat(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_ITS_STG)
+    let dst = a.rdx
+    let flag = low_u32(a.r8)
+    if base == 0u64 || dst == 0u64 || !accessible_bytes(dst, 80u64, true) {
+        return ret_i32(STG_E_INVALIDPOINTER)
+    }
+    if flag != 0u32 && flag != STATFLAG_NONAME { return ret_i32(STG_E_INVALIDFLAG) }
+    let .Some(srec) = st.its_storages.get_view(base) else { return ret_i32(STG_E_INVALIDPOINTER) }
+    let pfx = srec.prefix.clone()
+    let pwcs = if flag == STATFLAG_NONAME { 0u64 } else { alloc_cotask_wstr(mut st, pfx) }
+    write_statstg(dst, pwcs, STGTY_STORAGE, 0u64, CLSID_IT_STORAGE)
+    ret_i32(S_OK)
+}
+
+// --- IITStorage ---
+
+pub fn its_is_stg_file(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let .Some(wp) = read_wide_z_opt(a.rdx, DEFAULT_MAX_STR_LEN) else {
+        return ret_i32(STG_E_INVALIDNAME)
+    }
+    let .Ok(bytes) = read_file_host(wp) else { return ret_i32(STG_E_FILENOTFOUND) }
+    if is_magic4(bytes.view_of(), 0u64, 0x49u8, 0x54u8, 0x53u8, 0x46u8) {
+        ret_i32(S_OK)
+    } else {
+        ret_i32(S_FALSE)
+    }
+}
+
+pub fn its_is_stg_lb(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let lb = a.rdx
+    if lb == 0u64 { return ret_i32(STG_E_INVALIDPOINTER) }
+    let buf = state_heap_alloc(mut st, 8u64, true)
+    if buf == 0u64 { return ret_i32(S_FALSE) }
+    let nread_va = buf + 4u64
+    let _ = com_call_raw(mut st, lb, 3u64, [0u64, buf, 4u64, nread_va])
+    let nread = rd_u32(nread_va)
+    let magic = rd_u32(buf)
+    state_heap_free(mut st, buf)
+    if nread == 4u32 && magic == 0x46535449u32 { ret_i32(S_OK) } else { ret_i32(S_FALSE) }
+}
+
+pub fn its_open_stg(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let ppstg = a.arg(6u64)
+    if ppstg == 0u64 || !accessible_bytes(ppstg, 8u64, true) { return ret_i32(STG_E_INVALIDPOINTER) }
+    wr_u64(ppstg, 0u64)
+    let .Some(wp) = read_wide_z_opt(a.rdx, DEFAULT_MAX_STR_LEN) else {
+        return ret_i32(STG_E_INVALIDNAME)
+    }
+    let .Ok(bytes) = read_file_host(wp) else { return ret_i32(STG_E_FILENOTFOUND) }
+    let arch = match chm_parse(move bytes) {
+        .Ok(ar) => move ar
+        .Err(hr) => return ret_i32(hr)
+    }
+    let nb = alloc_obj(mut st, OKIND_ITS_STG, [VT_ITS_STORAGE])
+    if nb == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    let aid = st.next_archive_id
+    st.next_archive_id = std.u32.saturating_add(aid, 1u32)
+    st.chm_archives.insert(aid, move arch)
+    st.its_storages.insert(nb, ItsStorageRecord { archive_id: aid, prefix: "/" })
+    wr_u64(ppstg, nb)
+    ret_i32(S_OK)
+}
+
+// --- IInternetProtocolInfo & IParseDisplayName ---
+
+priv fn strip_its_scheme(url: str) -> Option<str> {
+    let lower = ascii_lower(url)
+    if lower.starts_with("its:") { return .Some(url[4u64..url.len()].clone()) }
+    if lower.starts_with("ms-its:") { return .Some(url[7u64..url.len()].clone()) }
+    if lower.starts_with("mk:@msitstore:") { return .Some(url[14u64..url.len()].clone()) }
+    .None
+}
+
+pub fn its_proto_parse(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let pwz_url = a.rdx
+    let action = low_u32(a.r8)
+    let pwz_res = a.arg(4u64)
+    let cch_res = a.u32(5u64)
+    let pcch_res = a.arg(6u64)
+    if pwz_url == 0u64 || pcch_res == 0u64 || !accessible_bytes(pcch_res, 4u64, true) {
+        return ret_i32(E_INVALIDARG)
+    }
+    if action != PARSE_CANONICALIZE && action != PARSE_SECURITY_URL {
+        return ret_i32(INET_E_DEFAULT_ACTION)
+    }
+    let url = read_wide_z(pwz_url, DEFAULT_MAX_STR_LEN)
+    let .Some(rest) = strip_its_scheme(url) else { return ret_i32(INET_E_DEFAULT_ACTION) }
+    let out = if action == PARSE_SECURITY_URL {
+        let chm_part = match str_split_once(rest, "::") {
+            .Some((head, _)) => move head
+            .None => rest.clone()
+        }
+        "file://${chm_part.replace("\\", "/")}"
+    } else {
+        move url
+    }
+    let needed = low_u32(str_to_wunits(out).len() + 1u64)
+    wr_u32(pcch_res, needed)
+    if pwz_res == 0u64 || cch_res < needed { return ret_i32(E_OUTOFMEMORY) }
+    write_wide_z(pwz_res, cch_res.to_u64(), out)
+    ret_i32(S_OK)
+}
+
+pub fn its_proto_combine(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let pwz_base = a.rdx
+    let pwz_rel = a.r8
+    let pwz_res = a.arg(4u64)
+    let cch_res = a.u32(5u64)
+    let pcch_res = a.arg(6u64)
+    if pwz_base == 0u64 || pwz_rel == 0u64 || pcch_res == 0u64 || !accessible_bytes(pcch_res, 4u64, true) {
+        return ret_i32(E_INVALIDARG)
+    }
+    let base_s = read_wide_z(pwz_base, DEFAULT_MAX_STR_LEN)
+    let rel = read_wide_z(pwz_rel, DEFAULT_MAX_STR_LEN)
+    let combined = if rel.starts_with("/") {
+        match str_split_once(base_s, "::") {
+            .Some((pfx, _)) => "${pfx}::${rel}"
+            .None => "${base_s}${rel}"
+        }
+    } else if str_rfind_byte(base_s, 0x2Fu8) is .Some(idx) {
+        "${base_s[0u64..(idx + 1u64)]}${rel}"
+    } else {
+        "${base_s}/${rel}"
+    }
+    let needed = low_u32(str_to_wunits(combined).len() + 1u64)
+    wr_u32(pcch_res, needed)
+    if pwz_res == 0u64 || cch_res < needed { return ret_i32(E_OUTOFMEMORY) }
+    write_wide_z(pwz_res, cch_res.to_u64(), combined)
+    ret_i32(S_OK)
+}
+
+pub fn its_proto_compare(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let u1 = read_wide_z_opt(a.rdx, DEFAULT_MAX_STR_LEN) ?? ""
+    let u2 = read_wide_z_opt(a.r8, DEFAULT_MAX_STR_LEN) ?? ""
+    if eq_ascii_ci(u1, u2) { ret_i32(S_OK) } else { ret_i32(S_FALSE) }
+}
+
+pub fn its_msit_parse(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let pch_eaten = a.r9
+    wr_null_out(a.arg(4u64))
+    if pch_eaten != 0u64 && accessible_bytes(pch_eaten, 4u64, true) { wr_u32(pch_eaten, 0u32) }
+    let .Some(name) = read_wide_z_opt(a.r8, DEFAULT_MAX_STR_LEN) else { return ret_i32(MK_E_SYNTAX) }
+    if strip_its_scheme(name).is_none() && !name.contains("::") { return ret_i32(MK_E_SYNTAX) }
+    ret_i32(E_NOTIMPL)
+}
+
+// --- DLL Exports ---
+
+pub fn itss_dll_get_class_object(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let ppv = a.r8
+    if ppv == 0u64 || !accessible_bytes(ppv, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(ppv, 0u64)
+    let .Some(clsid) = read_guid_opt(a.rcx) else { return ret_i32(E_INVALIDARG) }
+    let cf: u8 = if clsid == CLSID_IT_STORAGE || clsid == CLSID_MSFS_STORE {
+        CF_ITS_STG
+    } else if clsid == CLSID_ITS_PROTOCOL {
+        CF_ITS_PROTO
+    } else if clsid == CLSID_MSIT_STORE {
+        CF_ITS_MSIT
+    } else {
+        return ret_i32(CLASS_E_CLASSNOTAVAILABLE)
+    }
+    ret_i32(spawn_class_factory(mut st, cf, a.rdx, ppv))
+}
+
+pub fn itss_dll_can_unload_now(st: WebXml1State) -> u64 {
+    if st.live_itss == 0u32 && st.locks_itss == 0u32 { ret_i32(S_OK) } else { ret_i32(S_FALSE) }
+}

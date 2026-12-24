@@ -1,0 +1,888 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/msxml3.rs (excluding test modules).
+// Derived from Wine 11.23 / 12.0-rc2 dlls/msxml3/ (LGPL-2.1-or-later).
+// Copyright the Wine project authors.
+
+/// `msxml3.dll` `IXMLDOMNode`, `IXMLDOMElement`, `IXMLDOMDocumentType`, and
+/// `IXMLDOMCharacterData`/`Text` COM methods.
+namespace win32_t3_web_xml_1
+
+pub fn mutate_hr(code: u8, invalid_hr: i32) -> i32 {
+    if code == 0u8 { S_OK }
+    else if code == 2u8 { XML_E_INVALIDATROOTLEVEL }
+    else { invalid_hr }
+}
+
+priv fn node_str_bstr(mut st: WebXml1State, iface: u64, pout: u64, mode: u8) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, iface, OKIND_XML_NODE)
+    if base == 0u64 || pout == 0u64 || !accessible_bytes(pout, 8u64, true) {
+        return ret_i32(E_INVALIDARG)
+    }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let s_opt: Option<str> = match st.xml_docs.get_view(rec.doc_id) {
+        .Some(d) => {
+            if !doc_is_live_node(d, rec.doc_epoch, rec.node_id) { .None }
+            else {
+                let n = d.nodes[rec.node_id]
+                let v: str = match mode {
+                    0u8 => n.name.clone()
+                    1u8 => node_type_string(n.kind)
+                    2u8 => doc_text_content(d, rec.node_id)
+                    3u8 => doc_serialize_node(d, rec.node_id)
+                    4u8 => n.namespace_uri.clone()
+                    5u8 => node_prefix(n)
+                    _ => node_base_name(n)
+                }
+                .Some(move v)
+            }
+        }
+        .None => .None
+    }
+    let .Some(s) = s_opt else {
+        wr_u64(pout, 0u64)
+        return ret_i32(E_FAIL)
+    }
+    let empty = s.is_empty()
+    let b = alloc_bstr(mut st, s)
+    wr_u64(pout, b)
+    if mode >= 4u8 && empty { ret_i32(S_FALSE) } else { ret_i32(S_OK) }
+}
+
+// ---------------------------------------------------------------------------
+// IXMLDOMNode
+// ---------------------------------------------------------------------------
+
+pub fn xml_nd_name(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    node_str_bstr(mut st, a.rcx, a.rdx, 0u8)
+}
+
+pub fn xml_nd_get_val(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_NODE)
+    if base == 0u64 || a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let live_val: Option<Option<str>> = match st.xml_docs.get_view(rec.doc_id) {
+        .Some(d) => {
+            if !doc_is_live_node(d, rec.doc_epoch, rec.node_id) { .None }
+            else {
+                let n = d.nodes[rec.node_id]
+                let has = n.kind == NODE_TEXT || n.kind == NODE_CDATA_SECTION
+                    || n.kind == NODE_ATTRIBUTE || n.kind == NODE_COMMENT
+                    || n.kind == NODE_PROCESSING_INSTRUCTION
+                if has { .Some(.Some(n.value.clone())) } else { .Some(.None) }
+            }
+        }
+        .None => .None
+    }
+    match live_val {
+        .None => { write_variant_null(a.rdx); ret_i32(E_FAIL) }
+        .Some(.None) => { write_variant_null(a.rdx); ret_i32(S_FALSE) }
+        .Some(.Some(s)) => ret_i32(write_variant_bstr(mut st, a.rdx, s))
+    }
+}
+
+pub fn xml_nd_put_val(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_NODE)
+    if base == 0u64 || a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let s = variant_to_string_opt(a.rdx) ?? ""
+    let .Some(d) = st.xml_docs.remove(rec.doc_id) else { return ret_i32(E_FAIL) }
+    let hr = if !doc_is_live_node(d, rec.doc_epoch, rec.node_id) {
+        E_FAIL
+    } else {
+        let k = d.nodes[rec.node_id].kind
+        if k == NODE_TEXT || k == NODE_CDATA_SECTION || k == NODE_ATTRIBUTE
+            || k == NODE_COMMENT || k == NODE_PROCESSING_INSTRUCTION
+        {
+            let n = node_clone(d.nodes[rec.node_id])
+            n.value = move s
+            d.nodes[rec.node_id] = move n
+            S_OK
+        } else { E_FAIL }
+    }
+    st.xml_docs.insert(rec.doc_id, move d)
+    ret_i32(hr)
+}
+
+pub fn xml_nd_type(st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_NODE)
+    if base == 0u64 || a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) {
+        return ret_i32(E_INVALIDARG)
+    }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    wr_i32(a.rdx, rec.kind)
+    ret_i32(S_OK)
+}
+
+priv fn xml_nd_nav(mut st: WebXml1State, iface: u64, pp: u64, which: u8) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    wr_null_out(pp)
+    let base = resolve_obj_base(st, iface, OKIND_XML_NODE)
+    if base == 0u64 || pp == 0u64 || !accessible_bytes(pp, 8u64, true) {
+        return ret_i32(E_INVALIDARG)
+    }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let target: Option<(u64, u64)> = match st.xml_docs.get_view(rec.doc_id) {
+        .Some(d) => {
+            if !doc_is_live_node(d, rec.doc_epoch, rec.node_id) { .None }
+            else {
+                let n = d.nodes[rec.node_id]
+                let id_opt: Option<u64> = match which {
+                    0u8 => if n.kind == NODE_ATTRIBUTE { .None } else { n.parent }
+                    1u8 => if n.children.is_empty() { .None } else { .Some(n.children[0]) }
+                    2u8 => if n.children.is_empty() { .None } else { .Some(n.children[n.children.len() - 1u64]) }
+                    3u8 => doc_sibling_prev(d, rec.node_id)
+                    _ => doc_sibling_next(d, rec.node_id)
+                }
+                match id_opt {
+                    .Some(id) => .Some((id, d.doc_epoch))
+                    .None => .None
+                }
+            }
+        }
+        .None => .None
+    }
+    let .Some((id, epoch)) = target else { return ret_i32(S_FALSE) }
+    let w = create_live_node_wrapper(mut st, rec.doc_id, epoch, id)
+    if w == 0u64 { return ret_i32(S_FALSE) }
+    wr_u64(pp, w)
+    ret_i32(S_OK)
+}
+
+pub fn xml_nd_parent(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    xml_nd_nav(mut st, a.rcx, a.rdx, 0u8)
+}
+pub fn xml_nd_first(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    xml_nd_nav(mut st, a.rcx, a.rdx, 1u8)
+}
+pub fn xml_nd_last(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    xml_nd_nav(mut st, a.rcx, a.rdx, 2u8)
+}
+pub fn xml_nd_prev(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    xml_nd_nav(mut st, a.rcx, a.rdx, 3u8)
+}
+pub fn xml_nd_next(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    xml_nd_nav(mut st, a.rcx, a.rdx, 4u8)
+}
+
+pub fn xml_nd_children(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    wr_null_out(a.rdx)
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_NODE)
+    if base == 0u64 || a.rdx == 0u64 || !accessible_bytes(a.rdx, 8u64, true) {
+        return ret_i32(E_INVALIDARG)
+    }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let pair: Option<(u64, Vec<u64>)> = match st.xml_docs.get_view(rec.doc_id) {
+        .Some(d) => if doc_is_live_node(d, rec.doc_epoch, rec.node_id) {
+            let ch = d.nodes[rec.node_id].children
+            .Some((d.doc_epoch, ch.slice(0u64, ch.len())))
+        } else { .None }
+        .None => .None
+    }
+    let .Some((epoch, kids)) = pair else { return ret_i32(E_FAIL) }
+    let obj = create_node_list(mut st, rec.doc_id, epoch, move kids)
+    if obj == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    wr_u64(a.rdx, obj)
+    ret_i32(S_OK)
+}
+
+pub fn xml_nd_attrs(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    wr_null_out(a.rdx)
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_NODE)
+    if base == 0u64 || a.rdx == 0u64 || !accessible_bytes(a.rdx, 8u64, true) {
+        return ret_i32(E_INVALIDARG)
+    }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    if rec.kind != NODE_ELEMENT { return ret_i32(S_FALSE) }
+    let epoch_opt: Option<u64> = match st.xml_docs.get_view(rec.doc_id) {
+        .Some(d) => if doc_is_live_node(d, rec.doc_epoch, rec.node_id) { .Some(d.doc_epoch) } else { .None }
+        .None => .None
+    }
+    let .Some(epoch) = epoch_opt else { return ret_i32(S_FALSE) }
+    let obj = create_named_map(mut st, rec.doc_id, epoch, rec.node_id)
+    if obj == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    wr_u64(a.rdx, obj)
+    ret_i32(S_OK)
+}
+
+pub fn xml_nd_insert(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let pp = a.r9
+    wr_null_out(pp)
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_NODE)
+    if base == 0u64 || a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let .Some(src) = xml_extract_live_node(st, a.rdx) else { return ret_i32(E_INVALIDARG) }
+    if src.doc_id != rec.doc_id { return ret_i32(E_INVALIDARG) }
+
+    let has_ref = false
+    let ref_epoch: u64 = 0u64
+    let ref_id: u64 = 0u64
+    if a.r8 != 0u64 && accessible_bytes(a.r8, 16u64, false) {
+        let vt = rd_u16(a.r8)
+        if vt == VT_DISPATCH || vt == VT_UNKNOWN {
+            let rp = rd_u64(a.r8 + 8u64)
+            if rp != 0u64 {
+                let .Some(rr) = xml_extract_live_node(st, rp) else { return ret_i32(E_INVALIDARG) }
+                if rr.doc_id != rec.doc_id { return ret_i32(E_INVALIDARG) }
+                has_ref = true
+                ref_epoch = rr.doc_epoch
+                ref_id = rr.node_id
+            }
+        }
+    }
+
+    let .Some(d) = st.xml_docs.remove(rec.doc_id) else { return ret_i32(E_INVALIDARG) }
+    if !doc_is_live_node(d, rec.doc_epoch, rec.node_id) || !doc_is_live_node(d, src.doc_epoch, src.node_id) {
+        st.xml_docs.insert(rec.doc_id, move d)
+        return ret_i32(E_INVALIDARG)
+    }
+    let ref_opt: Option<u64> = if has_ref {
+        if !doc_is_live_node(d, ref_epoch, ref_id) {
+            st.xml_docs.insert(rec.doc_id, move d)
+            return ret_i32(E_INVALIDARG)
+        }
+        .Some(ref_id)
+    } else { .None }
+    let code = doc_try_insert_before(mut d, rec.node_id, src.node_id, ref_opt)
+    let epoch = d.doc_epoch
+    st.xml_docs.insert(rec.doc_id, move d)
+    if code != 0u8 { return ret_i32(mutate_hr(code, E_FAIL)) }
+    if pp != 0u64 && accessible_bytes(pp, 8u64, true) {
+        let w = create_live_node_wrapper(mut st, rec.doc_id, epoch, src.node_id)
+        if w != 0u64 { wr_u64(pp, w) }
+    }
+    ret_i32(S_OK)
+}
+
+pub fn xml_nd_replace(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let pp = a.r9
+    wr_null_out(pp)
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_NODE)
+    if base == 0u64 || a.rdx == 0u64 || a.r8 == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let .Some(n1) = xml_extract_live_node(st, a.rdx) else { return ret_i32(E_INVALIDARG) }
+    let .Some(n2) = xml_extract_live_node(st, a.r8) else { return ret_i32(E_INVALIDARG) }
+    if n1.doc_id != rec.doc_id || n2.doc_id != rec.doc_id { return ret_i32(E_INVALIDARG) }
+    let .Some(d) = st.xml_docs.remove(rec.doc_id) else { return ret_i32(E_INVALIDARG) }
+    if !doc_is_live_node(d, rec.doc_epoch, rec.node_id)
+        || !doc_is_live_node(d, n1.doc_epoch, n1.node_id)
+        || !doc_is_live_node(d, n2.doc_epoch, n2.node_id)
+    {
+        st.xml_docs.insert(rec.doc_id, move d)
+        return ret_i32(E_INVALIDARG)
+    }
+    let code = doc_try_replace_child(mut d, rec.node_id, n1.node_id, n2.node_id)
+    let epoch = d.doc_epoch
+    st.xml_docs.insert(rec.doc_id, move d)
+    if code != 0u8 { return ret_i32(mutate_hr(code, E_INVALIDARG)) }
+    if pp != 0u64 && accessible_bytes(pp, 8u64, true) {
+        let w = create_live_node_wrapper(mut st, rec.doc_id, epoch, n2.node_id)
+        if w != 0u64 { wr_u64(pp, w) }
+    }
+    ret_i32(S_OK)
+}
+
+pub fn xml_nd_remove(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    wr_null_out(a.r8)
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_NODE)
+    if base == 0u64 || a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let .Some(src) = xml_extract_live_node(st, a.rdx) else { return ret_i32(E_INVALIDARG) }
+    if src.doc_id != rec.doc_id { return ret_i32(E_INVALIDARG) }
+    let .Some(d) = st.xml_docs.remove(rec.doc_id) else { return ret_i32(E_INVALIDARG) }
+    if !doc_is_live_node(d, rec.doc_epoch, rec.node_id) || !doc_is_live_node(d, src.doc_epoch, src.node_id) {
+        st.xml_docs.insert(rec.doc_id, move d)
+        return ret_i32(E_INVALIDARG)
+    }
+    let ok = doc_remove_child(mut d, rec.node_id, src.node_id)
+    let epoch = d.doc_epoch
+    st.xml_docs.insert(rec.doc_id, move d)
+    if !ok { return ret_i32(E_INVALIDARG) }
+    if a.r8 != 0u64 && accessible_bytes(a.r8, 8u64, true) {
+        let w = create_live_node_wrapper(mut st, rec.doc_id, epoch, src.node_id)
+        if w != 0u64 { wr_u64(a.r8, w) }
+    }
+    ret_i32(S_OK)
+}
+
+pub fn xml_nd_append(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    wr_null_out(a.r8)
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_NODE)
+    if base == 0u64 || a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let .Some(src) = xml_extract_live_node(st, a.rdx) else { return ret_i32(E_INVALIDARG) }
+    if src.doc_id != rec.doc_id { return ret_i32(E_INVALIDARG) }
+    let .Some(d) = st.xml_docs.remove(rec.doc_id) else { return ret_i32(E_INVALIDARG) }
+    if !doc_is_live_node(d, rec.doc_epoch, rec.node_id) || !doc_is_live_node(d, src.doc_epoch, src.node_id) {
+        st.xml_docs.insert(rec.doc_id, move d)
+        return ret_i32(E_INVALIDARG)
+    }
+    let code = doc_try_append_child(mut d, rec.node_id, src.node_id)
+    let epoch = d.doc_epoch
+    st.xml_docs.insert(rec.doc_id, move d)
+    if code != 0u8 { return ret_i32(mutate_hr(code, E_FAIL)) }
+    if a.r8 != 0u64 && accessible_bytes(a.r8, 8u64, true) {
+        let w = create_live_node_wrapper(mut st, rec.doc_id, epoch, src.node_id)
+        if w != 0u64 { wr_u64(a.r8, w) }
+    }
+    ret_i32(S_OK)
+}
+
+pub fn xml_nd_has_children(st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_NODE)
+    if base == 0u64 || a.rdx == 0u64 || !accessible_bytes(a.rdx, 2u64, true) {
+        return ret_i32(E_INVALIDARG)
+    }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let has = match st.xml_docs.get_view(rec.doc_id) {
+        .Some(d) => doc_is_live_node(d, rec.doc_epoch, rec.node_id) && !d.nodes[rec.node_id].children.is_empty()
+        .None => false
+    }
+    wr_i16(a.rdx, if has { VARIANT_TRUE } else { VARIANT_FALSE })
+    ret_i32(if has { S_OK } else { S_FALSE })
+}
+
+pub fn xml_nd_owner_doc(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    wr_null_out(a.rdx)
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_NODE)
+    if base == 0u64 || a.rdx == 0u64 || !accessible_bytes(a.rdx, 8u64, true) {
+        return ret_i32(E_INVALIDARG)
+    }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    if rec.kind == NODE_DOCUMENT { return ret_i32(S_FALSE) }
+    let w = create_node_wrapper(mut st, rec.doc_id, 0u64)
+    if w == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    wr_u64(a.rdx, w)
+    ret_i32(S_OK)
+}
+
+pub fn xml_nd_clone(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    wr_null_out(a.r8)
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_NODE)
+    if base == 0u64 || a.r8 == 0u64 || !accessible_bytes(a.r8, 8u64, true) {
+        return ret_i32(E_INVALIDARG)
+    }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let deep = low_u16(a.rdx) != 0u16
+    let .Some(d) = st.xml_docs.remove(rec.doc_id) else { return ret_i32(E_FAIL) }
+    if !doc_is_live_node(d, rec.doc_epoch, rec.node_id) {
+        st.xml_docs.insert(rec.doc_id, move d)
+        return ret_i32(E_FAIL)
+    }
+    let res = doc_clone_node(mut st, mut d, rec.node_id, deep)
+    let epoch = d.doc_epoch
+    st.xml_docs.insert(rec.doc_id, move d)
+    let nid = match res { .Ok(id) => id, .Err(hr) => return ret_i32(hr) }
+    let w = create_live_node_wrapper(mut st, rec.doc_id, epoch, nid)
+    if w == 0u64 { return ret_i32(E_FAIL) }
+    wr_u64(a.r8, w)
+    ret_i32(S_OK)
+}
+
+pub fn xml_nd_type_str(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    node_str_bstr(mut st, a.rcx, a.rdx, 1u8)
+}
+pub fn xml_nd_get_text(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    node_str_bstr(mut st, a.rcx, a.rdx, 2u8)
+}
+pub fn xml_nd_put_text(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_NODE)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let s = if a.rdx == 0u64 { "" } else { read_wide_z(a.rdx, DEFAULT_MAX_STR_LEN) }
+    let .Some(d) = st.xml_docs.remove(rec.doc_id) else { return ret_i32(E_FAIL) }
+    let hr = if doc_is_live_node(d, rec.doc_epoch, rec.node_id) {
+        doc_set_text_content(mut st, mut d, rec.node_id, s)
+    } else { E_FAIL }
+    st.xml_docs.insert(rec.doc_id, move d)
+    ret_i32(hr)
+}
+
+pub fn xml_nd_bool_true(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    if a.rdx == 0u64 || !accessible_bytes(a.rdx, 2u64, true) { return ret_i32(E_INVALIDARG) }
+    wr_i16(a.rdx, VARIANT_TRUE)
+    ret_i32(S_OK)
+}
+
+pub fn xml_nd_def(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    wr_null_out(a.rdx)
+    ret_i32(S_FALSE)
+}
+
+pub fn xml_nd_get_tval(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_NODE)
+    if base == 0u64 || a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let txt_opt: Option<str> = match st.xml_docs.get_view(rec.doc_id) {
+        .Some(d) => if doc_is_live_node(d, rec.doc_epoch, rec.node_id) {
+            .Some(doc_text_content(d, rec.node_id))
+        } else { .None }
+        .None => .None
+    }
+    let .Some(txt) = txt_opt else {
+        write_variant_null(a.rdx)
+        return ret_i32(E_FAIL)
+    }
+    ret_i32(write_variant_bstr(mut st, a.rdx, txt))
+}
+
+pub fn xml_nd_put_tval(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_NODE)
+    if base == 0u64 || a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let s = variant_to_string_opt(a.rdx) ?? ""
+    let .Some(d) = st.xml_docs.remove(rec.doc_id) else { return ret_i32(E_FAIL) }
+    let hr = if doc_is_live_node(d, rec.doc_epoch, rec.node_id) {
+        doc_set_text_content(mut st, mut d, rec.node_id, s)
+    } else { E_FAIL }
+    st.xml_docs.insert(rec.doc_id, move d)
+    ret_i32(hr)
+}
+
+pub fn xml_nd_get_dtype(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    write_variant_null(a.rdx)
+    ret_i32(S_FALSE)
+}
+
+pub fn xml_nd_xml(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    node_str_bstr(mut st, a.rcx, a.rdx, 3u8)
+}
+
+pub fn xml_nd_sel_nodes(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    wr_null_out(a.r8)
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_NODE)
+    if base == 0u64 || a.rdx == 0u64 || a.r8 == 0u64 || !accessible_bytes(a.r8, 8u64, true) {
+        return ret_i32(E_INVALIDARG)
+    }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let query = read_wide_z(a.rdx, DEFAULT_MAX_STR_LEN)
+    let res: Option<(u64, Vec<u64>)> = match st.xml_docs.get_view(rec.doc_id) {
+        .Some(d) => {
+            if !doc_is_live_node(d, rec.doc_epoch, rec.node_id) { .None }
+            else {
+                match eval_xpath(d, rec.node_id, query) {
+                    .Ok(ids) => .Some((d.doc_epoch, move ids))
+                    .Err(_) => .None
+                }
+            }
+        }
+        .None => .None
+    }
+    let .Some((epoch, ids)) = res else { return ret_i32(E_FAIL) }
+    let obj = create_node_list(mut st, rec.doc_id, epoch, move ids)
+    if obj == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    wr_u64(a.r8, obj)
+    ret_i32(S_OK)
+}
+
+pub fn xml_nd_sel_single(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    wr_null_out(a.r8)
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_NODE)
+    if base == 0u64 || a.rdx == 0u64 || a.r8 == 0u64 || !accessible_bytes(a.r8, 8u64, true) {
+        return ret_i32(E_INVALIDARG)
+    }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let query = read_wide_z(a.rdx, DEFAULT_MAX_STR_LEN)
+    let res: Option<Option<(u64, u64)>> = match st.xml_docs.get_view(rec.doc_id) {
+        .Some(d) => {
+            if !doc_is_live_node(d, rec.doc_epoch, rec.node_id) { .None }
+            else {
+                match eval_xpath(d, rec.node_id, query) {
+                    .Ok(ids) => if ids.is_empty() { .Some(.None) } else { .Some(.Some((d.doc_epoch, ids[0]))) }
+                    .Err(_) => .None
+                }
+            }
+        }
+        .None => .None
+    }
+    match res {
+        .None => ret_i32(E_FAIL)
+        .Some(.None) => ret_i32(S_FALSE)
+        .Some(.Some((epoch, id))) => {
+            let w = create_live_node_wrapper(mut st, rec.doc_id, epoch, id)
+            if w == 0u64 { return ret_i32(S_FALSE) }
+            wr_u64(a.r8, w)
+            ret_i32(S_OK)
+        }
+    }
+}
+
+pub fn xml_nd_ns_uri(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    node_str_bstr(mut st, a.rcx, a.rdx, 4u8)
+}
+pub fn xml_nd_prefix(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    node_str_bstr(mut st, a.rcx, a.rdx, 5u8)
+}
+pub fn xml_nd_base_name(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    node_str_bstr(mut st, a.rcx, a.rdx, 6u8)
+}
+
+// ---------------------------------------------------------------------------
+// IXMLDOMElement & IXMLDOMDocumentType
+// ---------------------------------------------------------------------------
+
+pub fn xml_el_get_attr(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_NODE)
+    if base == 0u64 || a.rdx == 0u64 || a.r8 == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let key = read_wide_z(a.rdx, DEFAULT_MAX_STR_LEN)
+    let res: Option<Option<str>> = match st.xml_docs.get_view(rec.doc_id) {
+        .Some(d) => if doc_is_live_node(d, rec.doc_epoch, rec.node_id) {
+            .Some(doc_get_attr(d, rec.node_id, key))
+        } else { .None }
+        .None => .None
+    }
+    match res {
+        .None => { write_variant_null(a.r8); ret_i32(E_FAIL) }
+        .Some(.None) => { write_variant_null(a.r8); ret_i32(S_FALSE) }
+        .Some(.Some(s)) => ret_i32(write_variant_bstr(mut st, a.r8, s))
+    }
+}
+
+pub fn xml_el_set_attr(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_NODE)
+    if base == 0u64 || a.rdx == 0u64 || a.r8 == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let key = read_wide_z(a.rdx, DEFAULT_MAX_STR_LEN)
+    let val = variant_to_string_opt(a.r8) ?? ""
+    let .Some(d) = st.xml_docs.remove(rec.doc_id) else { return ret_i32(E_FAIL) }
+    let hr = if doc_is_live_node(d, rec.doc_epoch, rec.node_id) {
+        match doc_set_attr(mut st, mut d, rec.node_id, key, val) { .Ok(_) => S_OK, .Err(e) => e }
+    } else { E_FAIL }
+    st.xml_docs.insert(rec.doc_id, move d)
+    ret_i32(hr)
+}
+
+pub fn xml_el_rem_attr(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_NODE)
+    if base == 0u64 || a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let key = read_wide_z(a.rdx, DEFAULT_MAX_STR_LEN)
+    let .Some(d) = st.xml_docs.remove(rec.doc_id) else { return ret_i32(E_FAIL) }
+    let hr = if doc_is_live_node(d, rec.doc_epoch, rec.node_id) {
+        let _ = doc_remove_attr(mut d, rec.node_id, key)
+        S_OK
+    } else { E_FAIL }
+    st.xml_docs.insert(rec.doc_id, move d)
+    ret_i32(hr)
+}
+
+pub fn xml_el_get_anode(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    wr_null_out(a.r8)
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_NODE)
+    if base == 0u64 || a.rdx == 0u64 || a.r8 == 0u64 || !accessible_bytes(a.r8, 8u64, true) {
+        return ret_i32(E_INVALIDARG)
+    }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let key = read_wide_z(a.rdx, DEFAULT_MAX_STR_LEN)
+    let res: Option<Option<(u64, u64)>> = match st.xml_docs.get_view(rec.doc_id) {
+        .Some(d) => if doc_is_live_node(d, rec.doc_epoch, rec.node_id) {
+            match doc_get_attr_node(d, rec.node_id, key) {
+                .Some(id) => .Some(.Some((id, d.doc_epoch)))
+                .None => .Some(.None)
+            }
+        } else { .None }
+        .None => .None
+    }
+    match res {
+        .None => ret_i32(E_FAIL)
+        .Some(.None) => ret_i32(S_FALSE)
+        .Some(.Some((id, epoch))) => {
+            let w = create_live_node_wrapper(mut st, rec.doc_id, epoch, id)
+            if w == 0u64 { return ret_i32(S_FALSE) }
+            wr_u64(a.r8, w)
+            ret_i32(S_OK)
+        }
+    }
+}
+
+pub fn xml_el_set_anode(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    wr_null_out(a.r8)
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_NODE)
+    if base == 0u64 || a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let .Some(src) = xml_extract_live_node(st, a.rdx) else { return ret_i32(E_INVALIDARG) }
+    if src.kind != NODE_ATTRIBUTE || src.doc_id != rec.doc_id { return ret_i32(E_INVALIDARG) }
+    let .Some(d) = st.xml_docs.remove(rec.doc_id) else { return ret_i32(E_INVALIDARG) }
+    if !doc_is_live_node(d, rec.doc_epoch, rec.node_id) || !doc_is_live_node(d, src.doc_epoch, src.node_id) {
+        st.xml_docs.insert(rec.doc_id, move d)
+        return ret_i32(E_INVALIDARG)
+    }
+    let prev = doc_set_attr_node(mut d, rec.node_id, src.node_id)
+    let epoch = d.doc_epoch
+    st.xml_docs.insert(rec.doc_id, move d)
+    let .Some(old_opt) = prev else { return ret_i32(E_FAIL) }
+    if old_opt is .Some(old_id) && a.r8 != 0u64 && accessible_bytes(a.r8, 8u64, true) {
+        let w = create_live_node_wrapper(mut st, rec.doc_id, epoch, old_id)
+        if w != 0u64 { wr_u64(a.r8, w) }
+    }
+    ret_i32(S_OK)
+}
+
+pub fn xml_el_rem_anode(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    wr_null_out(a.r8)
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_NODE)
+    if base == 0u64 || a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let .Some(src) = xml_extract_live_node(st, a.rdx) else { return ret_i32(E_INVALIDARG) }
+    if src.doc_id != rec.doc_id { return ret_i32(E_INVALIDARG) }
+    let .Some(d) = st.xml_docs.remove(rec.doc_id) else { return ret_i32(E_INVALIDARG) }
+    if !doc_is_live_node(d, rec.doc_epoch, rec.node_id) || !doc_is_live_node(d, src.doc_epoch, src.node_id) {
+        st.xml_docs.insert(rec.doc_id, move d)
+        return ret_i32(E_INVALIDARG)
+    }
+    let before = d.nodes[rec.node_id].attrs.len()
+    let kept: Vec<u64> = []
+    for i in 0u64..before {
+        let x = d.nodes[rec.node_id].attrs[i]
+        if x != src.node_id { kept.push(x) }
+    }
+    let removed = kept.len() < before
+    if removed {
+        let en = node_clone(d.nodes[rec.node_id])
+        en.attrs = move kept
+        d.nodes[rec.node_id] = move en
+        let an = node_clone(d.nodes[src.node_id])
+        an.parent = .None
+        d.nodes[src.node_id] = move an
+    }
+    let epoch = d.doc_epoch
+    st.xml_docs.insert(rec.doc_id, move d)
+    if !removed { return ret_i32(E_INVALIDARG) }
+    if a.r8 != 0u64 && accessible_bytes(a.r8, 8u64, true) {
+        let w = create_live_node_wrapper(mut st, rec.doc_id, epoch, src.node_id)
+        if w != 0u64 { wr_u64(a.r8, w) }
+    }
+    ret_i32(S_OK)
+}
+
+pub fn xml_el_by_tag(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    wr_null_out(a.r8)
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_NODE)
+    if base == 0u64 || a.rdx == 0u64 || a.r8 == 0u64 || !accessible_bytes(a.r8, 8u64, true) {
+        return ret_i32(E_INVALIDARG)
+    }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let tag = read_wide_z(a.rdx, DEFAULT_MAX_STR_LEN)
+    let res: Option<(u64, Vec<u64>)> = match st.xml_docs.get_view(rec.doc_id) {
+        .Some(d) => if doc_is_live_node(d, rec.doc_epoch, rec.node_id) {
+            .Some((d.doc_epoch, doc_get_elements_by_tag(d, rec.node_id, tag)))
+        } else { .None }
+        .None => .None
+    }
+    let .Some((epoch, ids)) = res else { return ret_i32(E_FAIL) }
+    let obj = create_node_list(mut st, rec.doc_id, epoch, move ids)
+    if obj == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    wr_u64(a.r8, obj)
+    ret_i32(S_OK)
+}
+
+pub fn xml_el_normalize(mut st: WebXml1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_NODE)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let .Some(d) = st.xml_docs.remove(rec.doc_id) else { return ret_i32(E_FAIL) }
+    let hr = if doc_is_live_node(d, rec.doc_epoch, rec.node_id) {
+        doc_normalize_element(mut d, rec.node_id)
+        S_OK
+    } else { E_FAIL }
+    st.xml_docs.insert(rec.doc_id, move d)
+    ret_i32(hr)
+}
+
+pub fn xml_dt_empty_map(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    wr_null_out(a.rdx)
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_NODE)
+    if base == 0u64 || a.rdx == 0u64 || !accessible_bytes(a.rdx, 8u64, true) {
+        return ret_i32(E_INVALIDARG)
+    }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let epoch_opt: Option<u64> = match st.xml_docs.get_view(rec.doc_id) {
+        .Some(d) => if doc_is_live_node(d, rec.doc_epoch, rec.node_id) { .Some(d.doc_epoch) } else { .None }
+        .None => .None
+    }
+    let .Some(epoch) = epoch_opt else { return ret_i32(E_FAIL) }
+    let obj = create_named_map(mut st, rec.doc_id, epoch, rec.node_id)
+    if obj == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    wr_u64(a.rdx, obj)
+    ret_i32(S_OK)
+}
+
+// ---------------------------------------------------------------------------
+// IXMLDOMCharacterData / IXMLDOMText
+// ---------------------------------------------------------------------------
+
+pub fn xml_ch_len(st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_NODE)
+    if base == 0u64 || a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) {
+        return ret_i32(E_INVALIDARG)
+    }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let n_opt: Option<u64> = match st.xml_docs.get_view(rec.doc_id) {
+        .Some(d) => if doc_is_live_node(d, rec.doc_epoch, rec.node_id) {
+            .Some(str_to_wunits(d.nodes[rec.node_id].value).len())
+        } else { .None }
+        .None => .None
+    }
+    let .Some(n) = n_opt else { return ret_i32(E_FAIL) }
+    wr_i32(a.rdx, low_u32(n).cast_signed())
+    ret_i32(S_OK)
+}
+
+pub fn xml_ch_sub(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_NODE)
+    let off = low_u32(a.rdx).cast_signed()
+    let cnt = low_u32(a.r8).cast_signed()
+    let pout = a.r9
+    if base == 0u64 || pout == 0u64 || off < 0i32 || cnt < 0i32 || !accessible_bytes(pout, 8u64, true) {
+        return ret_i32(E_INVALIDARG)
+    }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let sub_opt: Option<str> = match st.xml_docs.get_view(rec.doc_id) {
+        .Some(d) => if doc_is_live_node(d, rec.doc_epoch, rec.node_id) {
+            let units = str_to_wunits(d.nodes[rec.node_id].value)
+            let s = min_u64(off.to_u64(), units.len())
+            let e = min_u64(s + min_u64(cnt.to_u64(), units.len() - s), units.len())
+            .Some(wunits_to_str_lossy(units.slice(s, e).view_of()))
+        } else { .None }
+        .None => .None
+    }
+    let .Some(sub) = sub_opt else {
+        wr_u64(pout, 0u64)
+        return ret_i32(E_FAIL)
+    }
+    let b = alloc_bstr(mut st, sub)
+    wr_u64(pout, b)
+    ret_i32(S_OK)
+}
+
+priv fn splice_utf16(orig: str, start: u64, end: u64, ins: str) -> str {
+    let u = str_to_wunits(orig)
+    let s = min_u64(start, u.len())
+    let e = min_u64(max_u64(end, s), u.len())
+    let rep = str_to_wunits(ins)
+    let out: Vec<u16> = Vec.with_capacity(s + rep.len() + (u.len() - e))
+    for i in 0u64..s { out.push(u[i]) }
+    for i in 0u64..rep.len() { out.push(rep[i]) }
+    for i in e..u.len() { out.push(u[i]) }
+    wunits_to_str_lossy(out.view_of())
+}
+
+pub fn xml_ch_app(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_NODE)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    if a.rdx == 0u64 { return ret_i32(S_OK) }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let extra = read_wide_z(a.rdx, DEFAULT_MAX_STR_LEN)
+    let .Some(d) = st.xml_docs.remove(rec.doc_id) else { return ret_i32(E_FAIL) }
+    let hr = if doc_is_live_node(d, rec.doc_epoch, rec.node_id) {
+        let n = node_clone(d.nodes[rec.node_id])
+        n.value.push(extra)
+        d.nodes[rec.node_id] = move n
+        S_OK
+    } else { E_FAIL }
+    st.xml_docs.insert(rec.doc_id, move d)
+    ret_i32(hr)
+}
+
+pub fn xml_ch_ins(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_NODE)
+    let off = low_u32(a.rdx).cast_signed()
+    if base == 0u64 || off < 0i32 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let ins = if a.r8 == 0u64 { "" } else { read_wide_z(a.r8, DEFAULT_MAX_STR_LEN) }
+    let .Some(d) = st.xml_docs.remove(rec.doc_id) else { return ret_i32(E_FAIL) }
+    let hr = if doc_is_live_node(d, rec.doc_epoch, rec.node_id) {
+        let n = node_clone(d.nodes[rec.node_id])
+        let o = off.to_u64()
+        n.value = splice_utf16(n.value, o, o, ins)
+        d.nodes[rec.node_id] = move n
+        S_OK
+    } else { E_FAIL }
+    st.xml_docs.insert(rec.doc_id, move d)
+    ret_i32(hr)
+}
+
+pub fn xml_ch_del(mut st: WebXml1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_NODE)
+    let off = low_u32(a.rdx).cast_signed()
+    let cnt = low_u32(a.r8).cast_signed()
+    if base == 0u64 || off < 0i32 || cnt < 0i32 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let .Some(d) = st.xml_docs.remove(rec.doc_id) else { return ret_i32(E_FAIL) }
+    let hr = if doc_is_live_node(d, rec.doc_epoch, rec.node_id) {
+        let n = node_clone(d.nodes[rec.node_id])
+        let o = off.to_u64()
+        let e = checked_add64(o, cnt.to_u64()) ?? std.u64.MAX
+        n.value = splice_utf16(n.value, o, e, "")
+        d.nodes[rec.node_id] = move n
+        S_OK
+    } else { E_FAIL }
+    st.xml_docs.insert(rec.doc_id, move d)
+    ret_i32(hr)
+}
+
+pub fn xml_ch_rep(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_NODE)
+    let off = low_u32(a.rdx).cast_signed()
+    let cnt = low_u32(a.r8).cast_signed()
+    if base == 0u64 || off < 0i32 || cnt < 0i32 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let rep = if a.r9 == 0u64 { "" } else { read_wide_z(a.r9, DEFAULT_MAX_STR_LEN) }
+    let .Some(d) = st.xml_docs.remove(rec.doc_id) else { return ret_i32(E_FAIL) }
+    let hr = if doc_is_live_node(d, rec.doc_epoch, rec.node_id) {
+        let n = node_clone(d.nodes[rec.node_id])
+        let o = off.to_u64()
+        let e = checked_add64(o, cnt.to_u64()) ?? std.u64.MAX
+        n.value = splice_utf16(n.value, o, e, rep)
+        d.nodes[rec.node_id] = move n
+        S_OK
+    } else { E_FAIL }
+    st.xml_docs.insert(rec.doc_id, move d)
+    ret_i32(hr)
+}
+
+pub fn xml_ch_split(mut st: WebXml1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    wr_null_out(a.r8)
+    let base = resolve_obj_base(st, a.rcx, OKIND_XML_NODE)
+    let off = low_u32(a.rdx).cast_signed()
+    if base == 0u64 || a.r8 == 0u64 || off < 0i32 || !accessible_bytes(a.r8, 8u64, true) {
+        return ret_i32(E_INVALIDARG)
+    }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let .Some(d) = st.xml_docs.remove(rec.doc_id) else { return ret_i32(E_FAIL) }
+    if !doc_is_live_node(d, rec.doc_epoch, rec.node_id) {
+        st.xml_docs.insert(rec.doc_id, move d)
+        return ret_i32(E_FAIL)
+    }
+    let orig = node_clone(d.nodes[rec.node_id])
+    let units = str_to_wunits(orig.value)
+    if off.to_u64() > units.len() {
+        st.xml_docs.insert(rec.doc_id, move d)
+        return ret_i32(E_INVALIDARG)
+    }
+    let left = wunits_to_str_lossy(units.slice(0u64, off.to_u64()).view_of())
+    let right = wunits_to_str_lossy(units.slice(off.to_u64(), units.len()).view_of())
+    let nid = match doc_alloc_node(mut st, mut d, orig.kind, orig.name.clone(), move right, "") {
+        .Ok(id) => id
+        .Err(hr) => {
+            st.xml_docs.insert(rec.doc_id, move d)
+            return ret_i32(hr)
+        }
+    }
+    orig.value = move left
+    let par = orig.parent
+    d.nodes[rec.node_id] = move orig
+    if par is .Some(pid) {
+        let next_sib = doc_sibling_next(d, rec.node_id)
+        let _ = doc_try_insert_before(mut d, pid, nid, next_sib)
+    }
+    let epoch = d.doc_epoch
+    st.xml_docs.insert(rec.doc_id, move d)
+    let w = create_live_node_wrapper(mut st, rec.doc_id, epoch, nid)
+    if w == 0u64 { return ret_i32(E_FAIL) }
+    wr_u64(a.r8, w)
+    ret_i32(S_OK)
+}

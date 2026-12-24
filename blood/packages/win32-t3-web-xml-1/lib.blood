@@ -1,0 +1,1029 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/com.rs and crates/win32-rt/src/misc/{browseui,
+// cdosys,dispex,infosoft,inseng,itss,jscript,msxml,msxml3,msxml4,scrobj,
+// shdoclc,vbscript}.rs (excluding test modules).
+// Derived from Wine 11.23 / 12.0-rc2 (LGPL-2.1-or-later).
+// Copyright the Wine project authors.
+
+/// Uniform public error/descriptor types, caller-owned `WebXml1State` (zero
+/// globals, zero new TLS slots, idempotent `.destroy()` / `.destroy_with_host()`),
+/// internal `GuestHeap` allocation, read-only-sealed synthetic COM vtable page
+/// construction (`47` vtables), multi-interface `IUnknown` identity/QI/AddRef/
+/// Release, `IClassFactory`, and shared `IDispatch` helpers for
+/// `win32_t3_web_xml_1` (slot `0xAA`).
+namespace win32_t3_web_xml_1
+
+priv const INITIAL_HEAP_BYTES: u64 = 128u64 * 1024u64
+
+// ---------------------------------------------------------------------------
+// Public errors and descriptor structs
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum StateError {
+    Heap(win32_rt_base.HeapError)
+}
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub named_added: u64 = 0u64
+    pub ord_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+@derive(Eq, Show)
+pub struct OrdinalExport {
+    pub dll: str
+    pub ordinal: u16
+    pub name: Option<str>
+    pub ordinal_only: bool
+    pub id: u32
+}
+
+// ---------------------------------------------------------------------------
+// Dense `IClassFactory` kinds (`1..=17`)
+// ---------------------------------------------------------------------------
+
+pub const CF_BUI_AC: u8 = 1u8
+pub const CF_BUI_PD: u8 = 2u8
+pub const CF_BUI_ACLM: u8 = 3u8
+pub const CF_BUI_ISF: u8 = 4u8
+pub const CF_BUI_CC: u8 = 5u8
+pub const CF_WB: u8 = 6u8
+pub const CF_IE: u8 = 7u8
+pub const CF_ITS_STG: u8 = 8u8
+pub const CF_ITS_PROTO: u8 = 9u8
+pub const CF_ITS_MSIT: u8 = 10u8
+pub const CF_SCR_TLIB: u8 = 11u8
+pub const CF_VBS_ENGINE: u8 = 12u8
+pub const CF_VBS_REGEXP: u8 = 13u8
+pub const CF_XML_DOM: u8 = 14u8
+pub const CF_XML_SAX_READER: u8 = 15u8
+pub const CF_XML_SAX_ATTRS: u8 = 16u8
+pub const CF_XML_HTTP: u8 = 17u8
+
+// ---------------------------------------------------------------------------
+// COM object identity records
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct ObjHeader {
+    pub kind: u8
+    pub iface_count: u8
+    pub refs: u32
+    pub cf_kind: u8
+}
+
+@derive(Copy, Eq, Show)
+pub struct IfaceEntry {
+    pub base: u64
+    pub kind: u8
+}
+
+// ---------------------------------------------------------------------------
+// Caller-owned `WebXml1State` (zero globals, zero new TLS slots)
+// ---------------------------------------------------------------------------
+
+pub struct WebXml1State {
+    pub destroyed: bool
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    pub heap: win32_rt_base.GuestHeap
+    pub vtables_init: bool
+    pub vtables: Vec<u64>
+    pub vtbl_va: u64
+    pub vtbl_len: u64
+    pub com_depth: u32
+
+    pub local_bstrs: Map<u64, u64>
+    pub local_cotask: Map<u64, bool>
+
+    // Monotonic dense IDs (all zero-top-byte `u32` or positive `u64`)
+    pub next_archive_id: u32
+    pub next_vbs_store_id: u32
+    pub next_xml_doc_id: u32
+    pub next_rowset_id: u32
+    pub next_wrapper_gen: u64
+    pub next_handle_gen: u64
+
+    // Per-DLL live object counters & class-factory server locks
+    pub live_browseui: u32
+    pub locks_browseui: u32
+    pub live_infosoft: u32
+    pub locks_infosoft: u32
+    pub live_inseng: u32
+    pub locks_inseng: u32
+    pub live_itss: u32
+    pub locks_itss: u32
+    pub live_scrobj: u32
+    pub locks_scrobj: u32
+    pub live_vbscript: u32
+    pub locks_vbscript: u32
+    pub live_msxml3: u32
+
+    // MSXML3 budget (`#8` / `#12`) & active rowset attachment cap (`#11`)
+    pub msxml_budget_used: i32
+    pub msxml_budget_limit: i32
+    pub rowset_attachments: u32
+
+    // Unified COM identity tables
+    pub objs: Map<u64, ObjHeader>
+    pub iface_to_obj: Map<u64, IfaceEntry>
+
+    // Per-DLL owned COM records (keyed by object `base` VA or dense `u32` ID)
+    pub bui_acs: Map<u64, BuiAcRecord>
+    pub bui_pds: Map<u64, BuiPdRecord>
+    pub bui_aclms: Map<u64, BuiAclMultiRecord>
+    pub bui_isfs: Map<u64, BuiAclIsfRecord>
+    pub bui_ccs: Map<u64, u32>
+    pub word_breakers: Map<u64, WordBreakerRecord>
+    pub cif_files: Map<u64, CifFileRecord>
+    pub install_engines: Map<u64, InstallEngineRecord>
+    pub chm_archives: Map<u32, ChmArchive>
+    pub its_streams: Map<u64, ItsStreamRecord>
+    pub its_enums: Map<u64, ItsEnumRecord>
+    pub its_storages: Map<u64, ItsStorageRecord>
+    pub scr_tlibs: Map<u64, ScrTlibRecord>
+    pub vbs_stores: Map<u32, DispatchExStore>
+    pub vbs_dispex: Map<u64, u32>
+    pub vbs_scripts: Map<u64, ActiveScriptRecord>
+    pub vbs_regexps: Map<u64, VbsRegExpRecord>
+    pub vbs_mcols: Map<u64, Vec<VbsMatchRec>>
+    pub vbs_matches: Map<u64, VbsMatchRec>
+    pub xml_docs: Map<u32, XmlDocument>
+    pub xml_rowsets: Map<u32, ExternalRowset>
+    pub xml_perrs: Map<u64, ParseErrorInfo>
+    pub xml_nevs: Map<u64, XmlNodeListRecord>
+    pub xml_nlists: Map<u64, XmlNodeListRecord>
+    pub xml_nmaps: Map<u64, XmlNamedMapRecord>
+    pub xml_nodes: Map<u64, XmlNodeRecord>
+    pub xml_sax_attrs: Map<u64, Vec<SaxAttrEntry>>
+    pub xml_sax_readers: Map<u64, SaxReaderRecord>
+    pub xml_https: Map<u64, HttpReqRecord>
+}
+
+pub fn WebXml1State.new() -> WebXml1State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    WebXml1State.with_band(DISPATCH_BASE, DISPATCH_STRIDE)?
+}
+
+pub fn new() -> WebXml1State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    WebXml1State.new()?
+}
+
+pub fn WebXml1State.with_band(
+    base: u64,
+    stride: u64,
+) -> WebXml1State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    let heap = try {
+        win32_rt_base.GuestHeap.create(0u32, INITIAL_HEAP_BYTES, 0u64)?
+    } catch {
+        e => fail .Heap(e)
+    }
+    WebXml1State {
+        destroyed: false
+        dispatch_base: base
+        dispatch_stride: stride
+        heap: move heap
+        vtables_init: false
+        vtables: []
+        vtbl_va: 0u64
+        vtbl_len: 0u64
+        com_depth: 0u32
+        local_bstrs: Map.new()
+        local_cotask: Map.new()
+        next_archive_id: 1u32
+        next_vbs_store_id: 1u32
+        next_xml_doc_id: 1u32
+        next_rowset_id: 1u32
+        next_wrapper_gen: 1u64
+        next_handle_gen: 1u64
+        live_browseui: 0u32
+        locks_browseui: 0u32
+        live_infosoft: 0u32
+        locks_infosoft: 0u32
+        live_inseng: 0u32
+        locks_inseng: 0u32
+        live_itss: 0u32
+        locks_itss: 0u32
+        live_scrobj: 0u32
+        locks_scrobj: 0u32
+        live_vbscript: 0u32
+        locks_vbscript: 0u32
+        live_msxml3: 0u32
+        msxml_budget_used: 0i32
+        msxml_budget_limit: 0i32
+        rowset_attachments: 0u32
+        objs: Map.new()
+        iface_to_obj: Map.new()
+        bui_acs: Map.new()
+        bui_pds: Map.new()
+        bui_aclms: Map.new()
+        bui_isfs: Map.new()
+        bui_ccs: Map.new()
+        word_breakers: Map.new()
+        cif_files: Map.new()
+        install_engines: Map.new()
+        chm_archives: Map.new()
+        its_streams: Map.new()
+        its_enums: Map.new()
+        its_storages: Map.new()
+        scr_tlibs: Map.new()
+        vbs_stores: Map.new()
+        vbs_dispex: Map.new()
+        vbs_scripts: Map.new()
+        vbs_regexps: Map.new()
+        vbs_mcols: Map.new()
+        vbs_matches: Map.new()
+        xml_docs: Map.new()
+        xml_rowsets: Map.new()
+        xml_perrs: Map.new()
+        xml_nevs: Map.new()
+        xml_nlists: Map.new()
+        xml_nmaps: Map.new()
+        xml_nodes: Map.new()
+        xml_sax_attrs: Map.new()
+        xml_sax_readers: Map.new()
+        xml_https: Map.new()
+    }
+}
+
+pub fn WebXml1State.is_destroyed(st: WebXml1State) -> bool {
+    st.destroyed
+}
+
+/// Idempotently destroy `st`, freeing all owned vtable pages, guest heap
+/// allocations, and internal object maps.
+pub fn WebXml1State.destroy_with_host(mut st: WebXml1State) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return }
+    st.destroyed = true
+    st.vtables_init = false
+    st.vtables.clear()
+    if st.vtbl_va != 0u64 && st.vtbl_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(st.vtbl_va, st.vtbl_len)).is_ok()
+        st.vtbl_va = 0u64
+        st.vtbl_len = 0u64
+    }
+    st.local_bstrs.clear()
+    st.local_cotask.clear()
+    st.objs.clear()
+    st.iface_to_obj.clear()
+    st.bui_acs.clear()
+    st.bui_pds.clear()
+    st.bui_aclms.clear()
+    st.bui_isfs.clear()
+    st.bui_ccs.clear()
+    st.word_breakers.clear()
+    st.cif_files.clear()
+    st.install_engines.clear()
+    st.chm_archives.clear()
+    st.its_streams.clear()
+    st.its_enums.clear()
+    st.its_storages.clear()
+    st.scr_tlibs.clear()
+    st.vbs_stores.clear()
+    st.vbs_dispex.clear()
+    st.vbs_scripts.clear()
+    st.vbs_regexps.clear()
+    st.vbs_mcols.clear()
+    st.vbs_matches.clear()
+    st.xml_docs.clear()
+    st.xml_rowsets.clear()
+    st.xml_perrs.clear()
+    st.xml_nevs.clear()
+    st.xml_nlists.clear()
+    st.xml_nmaps.clear()
+    st.xml_nodes.clear()
+    st.xml_sax_attrs.clear()
+    st.xml_sax_readers.clear()
+    st.xml_https.clear()
+    st.live_browseui = 0u32
+    st.locks_browseui = 0u32
+    st.live_infosoft = 0u32
+    st.locks_infosoft = 0u32
+    st.live_inseng = 0u32
+    st.locks_inseng = 0u32
+    st.live_itss = 0u32
+    st.locks_itss = 0u32
+    st.live_scrobj = 0u32
+    st.locks_scrobj = 0u32
+    st.live_vbscript = 0u32
+    st.locks_vbscript = 0u32
+    st.live_msxml3 = 0u32
+    st.msxml_budget_used = 0i32
+    st.msxml_budget_limit = 0i32
+    st.rowset_attachments = 0u32
+    let _ = (try st.heap.destroy()).is_ok()
+}
+
+pub fn WebXml1State.destroy(mut st: WebXml1State) needs { port_guest_mem.GuestMemSys } {
+    st.destroy_with_host()
+}
+
+// ---------------------------------------------------------------------------
+// Owned GuestHeap allocation
+// ---------------------------------------------------------------------------
+
+pub fn state_heap_alloc(mut st: WebXml1State, bytes: u64, zero: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if st.destroyed { return 0u64 }
+    let sz = if bytes == 0u64 { 1u64 } else { bytes }
+    let flags = if zero { 0x8u32 } else { 0u32 }
+    let .Ok(va) = (try st.heap.alloc(flags, sz)) else { return 0u64 }
+    va
+}
+
+pub fn state_heap_free(mut st: WebXml1State, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || ptr == 0u64 { return }
+    let _ = (try st.heap.free(ptr)).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Sealed read-only synthetic COM vtable page builder (`47` vtables)
+// ---------------------------------------------------------------------------
+
+pub fn internal_com_token(st: WebXml1State, slot: u32) -> u64 {
+    st.dispatch_base + (COM_VTABLE_BASE_INDEX + slot.to_u64()) * st.dispatch_stride
+}
+
+priv fn push_iunk_slots(mut buf: Vec<u32>, mut offs: Vec<u64>, vt_id: u64, extra: [u32]) {
+    offs[vt_id] = buf.len()
+    buf.push(COM_QI)
+    buf.push(COM_ADD_REF)
+    buf.push(COM_RELEASE)
+    for i in 0u64..extra.len() { buf.push(extra[i]) }
+}
+
+priv fn push_idisp_slots(mut buf: Vec<u32>, mut offs: Vec<u64>, vt_id: u64, extra: [u32]) {
+    offs[vt_id] = buf.len()
+    buf.push(COM_QI)
+    buf.push(COM_ADD_REF)
+    buf.push(COM_RELEASE)
+    buf.push(COM_DISP_GET_TINFO_COUNT)
+    buf.push(COM_DISP_GET_TINFO)
+    buf.push(COM_DISP_GET_IDS_NONE)
+    buf.push(COM_DISP_INVOKE_NONE)
+    for i in 0u64..extra.len() { buf.push(extra[i]) }
+}
+
+priv fn push_xml_node_prefix(mut buf: Vec<u32>) {
+    buf.push(COM_QI)
+    buf.push(COM_ADD_REF)
+    buf.push(COM_RELEASE)
+    buf.push(COM_DISP_GET_TINFO_COUNT)
+    buf.push(COM_DISP_GET_TINFO)
+    buf.push(COM_DISP_GET_IDS_NONE)
+    buf.push(COM_DISP_INVOKE_NONE)
+    buf.push(COM_XML_ND_NAME)         // 7
+    buf.push(COM_XML_ND_GET_VAL)      // 8
+    buf.push(COM_XML_ND_PUT_VAL)      // 9
+    buf.push(COM_XML_ND_TYPE)         // 10
+    buf.push(COM_XML_ND_PARENT)       // 11
+    buf.push(COM_XML_ND_CHILDREN)     // 12
+    buf.push(COM_XML_ND_FIRST)        // 13
+    buf.push(COM_XML_ND_LAST)         // 14
+    buf.push(COM_XML_ND_PREV)         // 15
+    buf.push(COM_XML_ND_NEXT)         // 16
+    buf.push(COM_XML_ND_ATTRS)        // 17
+    buf.push(COM_XML_ND_INSERT)       // 18
+    buf.push(COM_XML_ND_REPLACE)      // 19
+    buf.push(COM_XML_ND_REMOVE)       // 20
+    buf.push(COM_XML_ND_APPEND)       // 21
+    buf.push(COM_XML_ND_HAS_CHILDREN) // 22
+    buf.push(COM_XML_ND_OWNER_DOC)    // 23
+    buf.push(COM_XML_ND_CLONE)        // 24
+    buf.push(COM_XML_ND_TYPE_STR)     // 25
+    buf.push(COM_XML_ND_GET_TEXT)     // 26
+    buf.push(COM_XML_ND_PUT_TEXT)     // 27
+    buf.push(COM_XML_ND_SPECIFIED)    // 28
+    buf.push(COM_XML_ND_DEF)          // 29
+    buf.push(COM_XML_ND_GET_TVAL)     // 30
+    buf.push(COM_XML_ND_PUT_TVAL)     // 31
+    buf.push(COM_XML_ND_GET_DTYPE)    // 32
+    buf.push(COM_RET_OK)              // 33: put_dataType
+    buf.push(COM_XML_ND_XML)          // 34
+    buf.push(COM_XML_ND_TRANSFORM)    // 35
+    buf.push(COM_XML_ND_SEL_NODES)    // 36
+    buf.push(COM_XML_ND_SEL_SINGLE)   // 37
+    buf.push(COM_XML_ND_PARSED)       // 38
+    buf.push(COM_XML_ND_NS_URI)       // 39
+    buf.push(COM_XML_ND_PREFIX)       // 40
+    buf.push(COM_XML_ND_BASE_NAME)    // 41
+    buf.push(COM_RET_NOTIMPL)         // 42: transformNodeToObject
+}
+
+priv fn push_xml_node_vtbl(mut buf: Vec<u32>, mut offs: Vec<u64>, vt_id: u64, extra: [u32]) {
+    offs[vt_id] = buf.len()
+    push_xml_node_prefix(mut buf)
+    for i in 0u64..extra.len() { buf.push(extra[i]) }
+}
+
+priv fn build_all_vtable_slots() -> (Vec<u32>, Vec<u64>) {
+    let b: Vec<u32> = Vec.with_capacity(900u64)
+    let o: Vec<u64> = Vec.with_capacity(VT_COUNT)
+    for _ in 0u64..VT_COUNT { o.push(0u64) }
+
+    push_iunk_slots(mut b, mut o, VT_CF, [COM_CF_CREATE_INSTANCE, COM_CF_LOCK_SERVER])
+    push_iunk_slots(mut b, mut o, VT_BUI_AC2, [
+        COM_BUI_AC_INIT, COM_BUI_AC_ENABLE, COM_BUI_AC_SET_OPTS, COM_BUI_AC_GET_OPTS,
+    ])
+    push_iunk_slots(mut b, mut o, VT_BUI_ACDD, [COM_BUI_ACDD_GET_STATUS, COM_BUI_ACDD_RESET])
+    push_iunk_slots(mut b, mut o, VT_BUI_PD, [
+        COM_BUI_PD_START, COM_BUI_PD_STOP, COM_BUI_PD_SET_TITLE, COM_RET_OK,
+        COM_BUI_PD_HAS_CANCELLED, COM_BUI_PD_SET_PROG, COM_BUI_PD_SET_PROG64,
+        COM_BUI_PD_SET_LINE, COM_BUI_PD_SET_CANCEL_MSG, COM_BUI_PD_TIMER,
+    ])
+    push_iunk_slots(mut b, mut o, VT_BUI_PD_OW, [COM_BUI_PD_GET_WINDOW, COM_RET_NOTIMPL])
+    push_iunk_slots(mut b, mut o, VT_BUI_ACLM_ENUM, [
+        COM_BUI_ACLM_NEXT, COM_RET_NOTIMPL, COM_BUI_ACLM_RESET, COM_BUI_ACLM_CLONE,
+    ])
+    push_iunk_slots(mut b, mut o, VT_BUI_ACLM_ACL, [COM_BUI_ACLM_EXPAND])
+    push_iunk_slots(mut b, mut o, VT_BUI_ACLM_MGR, [COM_BUI_ACLM_APPEND, COM_BUI_ACLM_REMOVE])
+    push_iunk_slots(mut b, mut o, VT_BUI_ISF_ENUM, [
+        COM_BUI_ISF_NEXT, COM_BUI_ISF_SKIP, COM_BUI_ISF_RESET, COM_BUI_ISF_CLONE,
+    ])
+    push_iunk_slots(mut b, mut o, VT_BUI_ISF_ACL2, [
+        COM_BUI_ISF_EXPAND, COM_BUI_ISF_SET_OPTS, COM_BUI_ISF_GET_OPTS,
+    ])
+    push_iunk_slots(mut b, mut o, VT_BUI_COMPCAT, [
+        COM_BUI_CC_RUN, COM_BUI_CC_KILL, COM_BUI_CC_SUSPEND, COM_BUI_CC_RESUME, COM_BUI_CC_IS_RUNNING,
+    ])
+    push_iunk_slots(mut b, mut o, VT_WB, [
+        COM_WB_INIT, COM_WB_BREAK_TEXT, COM_WB_COMPOSE_PHRASE, COM_WB_GET_LICENSE,
+    ])
+    push_iunk_slots(mut b, mut o, VT_CIF_FILE, [
+        COM_RET_NOTIMPL_OUT1, COM_CIF_FIND_COMPONENT, COM_RET_NOTIMPL_OUT1, COM_CIF_FIND_FAIL_OUT2,
+        COM_RET_NOTIMPL_OUT1, COM_CIF_FIND_FAIL_OUT2, COM_CIF_GET_DESC, COM_RET_NOTIMPL,
+    ])
+    push_iunk_slots(mut b, mut o, VT_INSTALL_ENGINE, [
+        COM_IE_GET_STATUS, COM_IE_SET_CIF_FILE, COM_RET_NOTIMPL, COM_RET_NOTIMPL,
+        COM_IE_ENUM_IDS, COM_IE_ENUM_IDS, COM_IE_IS_INSTALLED, COM_IE_REG_CALLBACK,
+        COM_IE_UNREG_CALLBACK, COM_IE_SET_ACTION, COM_IE_GET_SIZES, COM_RET_NOTIMPL,
+        COM_RET_NOTIMPL, COM_IE_SET_BASE_URL, COM_IE_SET_DL_DIR, COM_IE_SET_DRIVE,
+        COM_IE_SET_OPTS, COM_IE_SET_HWND, COM_IE_SET_ISTREAM, COM_IE_ABORT,
+        COM_IE_SUSPEND, COM_IE_RESUME, COM_IE2_SET_LOCAL_CIF, COM_IE2_GET_ICIF_FILE,
+    ])
+    push_iunk_slots(mut b, mut o, VT_ITS_STREAM, [
+        COM_ITS_STM_READ, COM_ITS_STM_WRITE, COM_ITS_STM_SEEK, COM_RET_STG_ACCESSDENIED,
+        COM_ITS_STM_COPY_TO, COM_RET_OK, COM_RET_OK, COM_RET_STG_INVALIDFN,
+        COM_RET_STG_INVALIDFN, COM_ITS_STM_STAT, COM_ITS_STM_CLONE,
+    ])
+    push_iunk_slots(mut b, mut o, VT_ITS_ENUM, [
+        COM_ITS_ENUM_NEXT, COM_ITS_ENUM_SKIP, COM_ITS_ENUM_RESET, COM_ITS_ENUM_CLONE,
+    ])
+    push_iunk_slots(mut b, mut o, VT_ITS_STORAGE, [
+        COM_RET_STG_ACCESSDENIED, COM_ITS_STG_OPEN_STM, COM_RET_STG_ACCESSDENIED,
+        COM_ITS_STG_OPEN_STG, COM_RET_STG_ACCESSDENIED, COM_RET_STG_ACCESSDENIED,
+        COM_RET_OK, COM_RET_OK, COM_ITS_STG_ENUM,
+        COM_RET_STG_ACCESSDENIED, COM_RET_STG_ACCESSDENIED, COM_RET_STG_ACCESSDENIED,
+        COM_RET_STG_ACCESSDENIED, COM_RET_STG_ACCESSDENIED, COM_ITS_STG_STAT,
+    ])
+    push_iunk_slots(mut b, mut o, VT_IT_STORAGE, [
+        COM_RET_NOTIMPL_OUT4, COM_RET_NOTIMPL_OUT4, COM_ITS_IS_STG_FILE, COM_ITS_IS_STG_LB,
+        COM_ITS_OPEN_STG, COM_RET_NOTIMPL_OUT6, COM_RET_NOTIMPL, COM_RET_NOTIMPL,
+        COM_RET_NOTIMPL_OUT1, COM_RET_NOTIMPL,
+    ])
+    push_iunk_slots(mut b, mut o, VT_ITS_PROTO, [
+        COM_RET_NOTIMPL, COM_RET_NOTIMPL, COM_RET_NOTIMPL, COM_RET_NOTIMPL, COM_RET_NOTIMPL,
+        COM_RET_NOTIMPL, COM_RET_NOTIMPL, COM_RET_NOTIMPL, COM_RET_NOTIMPL, COM_RET_NOTIMPL,
+    ])
+    push_iunk_slots(mut b, mut o, VT_ITS_PROTO_INFO, [
+        COM_ITS_PROTO_PARSE, COM_ITS_PROTO_COMBINE, COM_ITS_PROTO_COMPARE, COM_RET_NOTIMPL,
+    ])
+    push_iunk_slots(mut b, mut o, VT_MSIT_PARSE, [COM_ITS_MSIT_PARSE])
+    push_idisp_slots(mut b, mut o, VT_SCR_TLIB, [
+        COM_SCR_ADD_URL, COM_SCR_PUT_PATH, COM_SCR_GET_PATH, COM_SCR_PUT_DOC, COM_SCR_GET_DOC,
+        COM_SCR_PUT_NAME, COM_SCR_GET_NAME, COM_SCR_PUT_MAJOR, COM_SCR_GET_MAJOR,
+        COM_SCR_PUT_MINOR, COM_SCR_GET_MINOR, COM_RET_NOTIMPL, COM_SCR_RESET,
+        COM_SCR_PUT_GUID, COM_SCR_GET_GUID,
+    ])
+    push_iunk_slots(mut b, mut o, VT_VBS_SCRIPT, [
+        COM_VBS_AS_SET_SITE, COM_VBS_AS_GET_SITE, COM_VBS_AS_SET_STATE, COM_VBS_AS_GET_STATE,
+        COM_VBS_AS_CLOSE, COM_VBS_AS_ADD_NAMED, COM_RET_OK, COM_VBS_AS_GET_DISP,
+        COM_VBS_AS_GET_CUR_TID, COM_VBS_AS_GET_SCR_TID, COM_VBS_AS_GET_TID_STATE,
+        COM_RET_OK, COM_RET_NOTIMPL_OUT1,
+    ])
+    push_iunk_slots(mut b, mut o, VT_VBS_PARSE, [
+        COM_VBS_ASP_INIT_NEW, COM_VBS_ASP_ADD_SCRIPTLET, COM_VBS_ASP_PARSE_TEXT,
+    ])
+    push_iunk_slots(mut b, mut o, VT_VBS_PROP, [COM_VBS_PROP_GET, COM_VBS_PROP_SET])
+    push_iunk_slots(mut b, mut o, VT_VBS_SAFETY, [COM_VBS_SAFE_GET, COM_VBS_SAFE_SET])
+    push_iunk_slots(mut b, mut o, VT_VBS_DISPEX, [
+        COM_DISP_GET_TINFO_COUNT, COM_DISP_GET_TINFO, COM_VBS_DEX_GET_IDS, COM_VBS_DEX_INVOKE,
+        COM_VBS_DEX_GET_DISPID, COM_VBS_DEX_INVOKE_EX, COM_VBS_DEX_DEL_NAME, COM_VBS_DEX_DEL_ID,
+        COM_VBS_DEX_GET_PROPS, COM_VBS_DEX_GET_NAME, COM_VBS_DEX_NEXT_ID, COM_VBS_DEX_NS_PARENT,
+    ])
+    push_idisp_slots(mut b, mut o, VT_VBS_REGEXP2, [
+        COM_VBS_RE_GET_PAT, COM_VBS_RE_PUT_PAT, COM_VBS_RE_GET_ICASE, COM_VBS_RE_PUT_ICASE,
+        COM_VBS_RE_GET_GLOBAL, COM_VBS_RE_PUT_GLOBAL, COM_VBS_RE_GET_MULTI, COM_VBS_RE_PUT_MULTI,
+        COM_VBS_RE_EXEC, COM_VBS_RE_TEST, COM_VBS_RE_REPLACE_VAR,
+    ])
+    push_idisp_slots(mut b, mut o, VT_VBS_REGEXP1, [
+        COM_VBS_RE_GET_PAT, COM_VBS_RE_PUT_PAT, COM_VBS_RE_GET_ICASE, COM_VBS_RE_PUT_ICASE,
+        COM_VBS_RE_GET_GLOBAL, COM_VBS_RE_PUT_GLOBAL,
+        COM_VBS_RE_EXEC, COM_VBS_RE_TEST, COM_VBS_RE_REPLACE_BSTR,
+    ])
+    push_idisp_slots(mut b, mut o, VT_VBS_MCOL, [
+        COM_VBS_MCOL_ITEM, COM_VBS_MCOL_COUNT, COM_RET_NOTIMPL_OUT1,
+    ])
+    push_idisp_slots(mut b, mut o, VT_VBS_MATCH, [
+        COM_VBS_MATCH_VAL, COM_VBS_MATCH_IDX, COM_VBS_MATCH_LEN, COM_VBS_MATCH_SUBM,
+    ])
+    push_idisp_slots(mut b, mut o, VT_VBS_SUBM, [
+        COM_VBS_SUBM_ITEM, COM_VBS_SUBM_COUNT, COM_RET_NOTIMPL_OUT1,
+    ])
+    push_idisp_slots(mut b, mut o, VT_XML_PERR, [
+        COM_XML_PE_CODE, COM_XML_PE_URL, COM_XML_PE_REASON, COM_XML_PE_SRC,
+        COM_XML_PE_LINE, COM_XML_PE_LINEPOS, COM_XML_PE_FILEPOS, COM_XML_PE_XPATH,
+        COM_RET_NOTIMPL_OUT1, COM_XML_PE_PARAM, COM_XML_PE_PARAM_CNT,
+    ])
+    push_idisp_slots(mut b, mut o, VT_XML_IMPL, [COM_XML_IMPL_HAS_FEATURE])
+    push_iunk_slots(mut b, mut o, VT_XML_NEV, [
+        COM_XML_NEV_NEXT, COM_XML_NEV_SKIP, COM_XML_NEV_RESET, COM_XML_NEV_CLONE,
+    ])
+    push_idisp_slots(mut b, mut o, VT_XML_NLIST, [
+        COM_XML_NL_ITEM, COM_XML_NL_LEN, COM_XML_NL_NEXT, COM_XML_NL_RESET, COM_XML_NL_NEW_ENUM,
+        COM_RET_NOTIMPL, COM_RET_NOTIMPL, COM_RET_NOTIMPL, COM_RET_NOTIMPL, COM_XML_NL_PEEK,
+        COM_RET_NOTIMPL, COM_RET_NOTIMPL, COM_RET_NOTIMPL, COM_RET_NOTIMPL, COM_RET_NOTIMPL,
+        COM_RET_NOTIMPL,
+    ])
+    push_idisp_slots(mut b, mut o, VT_XML_NMAP, [
+        COM_XML_NM_GET, COM_XML_NM_SET, COM_XML_NM_REM, COM_XML_NM_ITEM, COM_XML_NM_LEN,
+        COM_XML_NM_GET_Q, COM_XML_NM_REM_Q, COM_XML_NM_NEXT, COM_XML_NM_RESET, COM_XML_NM_NEW_ENUM,
+    ])
+    push_xml_node_vtbl(mut b, mut o, VT_XML_NODE, [])
+    push_xml_node_vtbl(mut b, mut o, VT_XML_ELEM, [
+        COM_XML_ND_NAME, COM_XML_EL_GET_ATTR, COM_XML_EL_SET_ATTR, COM_XML_EL_REM_ATTR,
+        COM_XML_EL_GET_ANODE, COM_XML_EL_SET_ANODE, COM_XML_EL_REM_ANODE,
+        COM_XML_EL_BY_TAG, COM_XML_EL_NORMALIZE,
+    ])
+    push_xml_node_vtbl(mut b, mut o, VT_XML_ATTR, [
+        COM_XML_ND_NAME, COM_XML_ND_GET_VAL, COM_XML_ND_PUT_VAL,
+    ])
+    push_xml_node_vtbl(mut b, mut o, VT_XML_PI, [
+        COM_XML_ND_NAME, COM_XML_ND_GET_TEXT, COM_XML_ND_PUT_TEXT,
+    ])
+    push_xml_node_vtbl(mut b, mut o, VT_XML_DOCTYPE, [
+        COM_XML_ND_NAME, COM_XML_DT_EMPTY_MAP, COM_XML_DT_EMPTY_MAP,
+    ])
+    push_xml_node_vtbl(mut b, mut o, VT_XML_TEXT, [
+        COM_XML_ND_GET_TEXT, COM_XML_ND_PUT_TEXT, COM_XML_CH_LEN, COM_XML_CH_SUB,
+        COM_XML_CH_APP, COM_XML_CH_INS, COM_XML_CH_DEL, COM_XML_CH_REP, COM_XML_CH_SPLIT,
+    ])
+    push_xml_node_vtbl(mut b, mut o, VT_XML_DOC, [
+        COM_XML_DOC_DOCTYPE, COM_XML_DOC_IMPL, COM_XML_DOC_ELEM, COM_XML_DOC_PUT_ELEM,
+        COM_XML_DOC_MK_ELEM, COM_XML_DOC_MK_FRAG, COM_XML_DOC_MK_TEXT, COM_XML_DOC_MK_CMT,
+        COM_XML_DOC_MK_CDATA, COM_XML_DOC_MK_PI, COM_XML_DOC_MK_ATTR, COM_XML_DOC_MK_EREF,
+        COM_XML_EL_BY_TAG, COM_XML_DOC_MK_NODE, COM_XML_DOC_FROM_ID, COM_XML_DOC_LOAD,
+        COM_XML_DOC_READY, COM_XML_DOC_PERR, COM_XML_DOC_URL, COM_XML_DOC_GET_ASYNC,
+        COM_XML_DOC_PUT_ASYNC, COM_RET_OK, COM_XML_DOC_LOAD_XML, COM_XML_DOC_SAVE,
+        COM_XML_DOC_GET_VAL, COM_XML_DOC_PUT_VAL, COM_XML_DOC_GET_RES, COM_XML_DOC_PUT_RES,
+        COM_XML_DOC_GET_WS, COM_XML_DOC_PUT_WS, COM_RET_OK, COM_RET_OK, COM_RET_OK,
+        COM_RET_NOTIMPL_OUT1, COM_XML_DOC_GET_SCHEMAS, COM_RET_OK, COM_XML_DOC_VALIDATE,
+        COM_XML_DOC_SET_PROP, COM_XML_DOC_GET_PROP, COM_XML_DOC_VAL_NODE, COM_XML_DOC_IMPORT,
+    ])
+    push_iunk_slots(mut b, mut o, VT_XML_SAX_ATTRS, [
+        COM_XML_SA_LEN, COM_XML_SA_URI, COM_XML_SA_LOCAL, COM_XML_SA_QNAME, COM_XML_SA_NAME,
+        COM_XML_SA_IDX_NAME, COM_XML_SA_IDX_QNAME, COM_XML_SA_TYPE, COM_XML_SA_TYPE_NAME,
+        COM_XML_SA_TYPE_QNAME, COM_XML_SA_VAL, COM_XML_SA_VAL_NAME, COM_XML_SA_VAL_QNAME,
+    ])
+    push_iunk_slots(mut b, mut o, VT_XML_SAX_READER, [
+        COM_XML_SR_GET_FEAT, COM_XML_SR_PUT_FEAT, COM_XML_SR_GET_PROP, COM_RET_OK,
+        COM_XML_SR_GET_ER, COM_XML_SR_PUT_ER, COM_XML_SR_GET_CH, COM_XML_SR_PUT_CH,
+        COM_XML_SR_GET_DTD, COM_XML_SR_PUT_DTD, COM_XML_SR_GET_EH, COM_XML_SR_PUT_EH,
+        COM_XML_SR_GET_BASE, COM_XML_SR_PUT_BASE, COM_XML_SR_GET_SBASE, COM_XML_SR_PUT_SBASE,
+        COM_XML_SR_PARSE, COM_XML_SR_PARSE_URL,
+    ])
+    push_idisp_slots(mut b, mut o, VT_XML_HTTP, [
+        COM_XML_HT_OPEN, COM_XML_HT_SET_HDR, COM_XML_HT_GET_HDR, COM_XML_HT_GET_ALL_HDR,
+        COM_XML_HT_SEND, COM_XML_HT_ABORT, COM_XML_HT_STATUS, COM_XML_HT_STATUS_TXT,
+        COM_XML_HT_RESP_XML, COM_XML_HT_RESP_TXT, COM_XML_HT_RESP_BODY, COM_XML_HT_RESP_STM,
+        COM_XML_HT_READY, COM_XML_HT_PUT_RS, COM_RET_OK, COM_XML_HT_WAIT,
+        COM_XML_HT_GET_OPT, COM_XML_HT_SET_OPT, COM_RET_OK, COM_RET_OK,
+    ])
+    (move b, move o)
+}
+
+pub fn ensure_vtables(mut st: WebXml1State) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.vtables_init { return true }
+    if st.destroyed { return false }
+    let (slots, offs) = build_all_vtable_slots()
+    let raw_bytes = slots.len() * 8u64
+    let pg = port_guest_mem.page_size()
+    let align = if pg == 0u64 { 4096u64 } else { pg }
+    let len = ((raw_bytes + align - 1u64) / align) * align
+    let page_va: u64 = 0u64
+    let sealed = false
+    if (try port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false)) is .Ok(va) {
+        if va != 0u64 {
+            page_va = va
+            sealed = true
+        }
+    }
+    let base_va = if sealed { page_va } else { state_heap_alloc(mut st, raw_bytes, false) }
+    if base_va == 0u64 { return false }
+    for i in 0u64..slots.len() {
+        wr_u64(base_va + i * 8u64, internal_com_token(st, slots[i]))
+    }
+    if sealed {
+        let _ = (try port_guest_mem.vm_protect(page_va, len, port_guest_mem.PROT_READ)).is_ok()
+        st.vtbl_va = page_va
+        st.vtbl_len = len
+    }
+    let v: Vec<u64> = Vec.with_capacity(VT_COUNT)
+    for i in 0u64..VT_COUNT {
+        v.push(base_va + offs[i] * 8u64)
+    }
+    st.vtables = move v
+    st.vtables_init = true
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Per-DLL live object counters & COM allocation / identity
+// ---------------------------------------------------------------------------
+
+priv fn bump_counter(cur: u32, inc: bool) -> u32 {
+    if inc {
+        if cur < std.u32.MAX { cur + 1u32 } else { cur }
+    } else {
+        if cur > 0u32 { cur - 1u32 } else { 0u32 }
+    }
+}
+
+priv fn bump_live(mut st: WebXml1State, kind: u8, cf_kind: u8, inc: bool) {
+    if kind == OKIND_CF {
+        // browseui & msxml3 do not count class factories in `DllCanUnloadNow`.
+        match cf_kind {
+            6u8 => st.live_infosoft = bump_counter(st.live_infosoft, inc)
+            7u8 => st.live_inseng = bump_counter(st.live_inseng, inc)
+            8u8 | 9u8 | 10u8 => st.live_itss = bump_counter(st.live_itss, inc)
+            11u8 => st.live_scrobj = bump_counter(st.live_scrobj, inc)
+            12u8 | 13u8 => st.live_vbscript = bump_counter(st.live_vbscript, inc)
+            _ => {}
+        }
+        return
+    }
+    match kind {
+        1u8 | 2u8 | 3u8 | 4u8 | 5u8 => st.live_browseui = bump_counter(st.live_browseui, inc)
+        6u8 => st.live_infosoft = bump_counter(st.live_infosoft, inc)
+        7u8 | 8u8 => st.live_inseng = bump_counter(st.live_inseng, inc)
+        9u8 | 10u8 | 11u8 | 12u8 | 13u8 | 14u8 => st.live_itss = bump_counter(st.live_itss, inc)
+        15u8 => st.live_scrobj = bump_counter(st.live_scrobj, inc)
+        16u8 | 17u8 | 18u8 | 19u8 | 20u8 | 21u8 => st.live_vbscript = bump_counter(st.live_vbscript, inc)
+        22u8 | 23u8 | 24u8 | 25u8 | 26u8 | 27u8 | 28u8 | 29u8 | 30u8 => {
+            st.live_msxml3 = bump_counter(st.live_msxml3, inc)
+        }
+        _ => {}
+    }
+}
+
+priv fn alloc_obj_full(
+    mut st: WebXml1State,
+    kind: u8,
+    cf_kind: u8,
+    vt_ids: [u64],
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_vtables(mut st) { return 0u64 }
+    let n = vt_ids.len()
+    let base = state_heap_alloc(mut st, n * 8u64, true)
+    if base == 0u64 { return 0u64 }
+    for i in 0u64..n {
+        wr_u64(base + i * 8u64, st.vtables[vt_ids[i]])
+        st.iface_to_obj.insert(base + i * 8u64, IfaceEntry { base, kind })
+    }
+    st.objs.insert(base, ObjHeader { kind, iface_count: low_u8(n), refs: 1u32, cf_kind })
+    bump_live(mut st, kind, cf_kind, true)
+    base
+}
+
+pub fn alloc_obj(mut st: WebXml1State, kind: u8, vt_ids: [u64]) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    alloc_obj_full(mut st, kind, 0u8, vt_ids)
+}
+
+pub fn resolve_obj_base(st: WebXml1State, iface: u64, expected_kind: u8) -> u64 {
+    if iface == 0u64 { return 0u64 }
+    let .Some(e) = st.iface_to_obj.lookup(iface) else { return 0u64 }
+    if e.kind == expected_kind { e.base } else { 0u64 }
+}
+
+priv fn resolve_xml_node_iface(st: WebXml1State, base: u64, iid: Guid) -> Option<u64> {
+    if iid == IID_IDISPATCH || iid == IID_IXMLDOM_NODE { return .Some(0u64) }
+    let .Some(rec) = st.xml_nodes.lookup(base) else { return .None }
+    match rec.kind {
+        9i32 => if iid == IID_IXMLDOM_DOCUMENT || iid == IID_IXMLDOM_DOCUMENT2 || iid == IID_IXMLDOM_DOCUMENT3 {
+            .Some(0u64)
+        } else { .None }
+        1i32 => if iid == IID_IXMLDOM_ELEMENT { .Some(0u64) } else { .None }
+        2i32 => if iid == IID_IXMLDOM_ATTRIBUTE { .Some(0u64) } else { .None }
+        3i32 => if iid == IID_IXMLDOM_CHARACTER_DATA || iid == IID_IXMLDOM_TEXT { .Some(0u64) } else { .None }
+        4i32 => if iid == IID_IXMLDOM_CHARACTER_DATA || iid == IID_IXMLDOM_TEXT || iid == IID_IXMLDOM_CDATA_SECTION {
+            .Some(0u64)
+        } else { .None }
+        8i32 => if iid == IID_IXMLDOM_CHARACTER_DATA || iid == IID_IXMLDOM_COMMENT { .Some(0u64) } else { .None }
+        7i32 => if iid == IID_IXMLDOM_PROCESSING_INSTRUCTION { .Some(0u64) } else { .None }
+        11i32 => if iid == IID_IXMLDOM_DOCUMENT_FRAGMENT { .Some(0u64) } else { .None }
+        10i32 => if iid == IID_IXMLDOM_DOCUMENT_TYPE { .Some(0u64) } else { .None }
+        5i32 => if iid == IID_IXMLDOM_ENTITY_REFERENCE { .Some(0u64) } else { .None }
+        _ => .None
+    }
+}
+
+/// Return the interface vtable-slot offset (`0`, `1`, `2`, `3`) on `base` matching `iid`.
+priv fn resolve_iface_offset(st: WebXml1State, base: u64, kind: u8, iid: Guid) -> Option<u64> {
+    if iid == IID_IUNKNOWN { return .Some(0u64) }
+    match kind {
+        0u8 => if iid == IID_ICLASS_FACTORY { .Some(0u64) } else { .None }
+        1u8 => {
+            if iid == IID_IAUTO_COMPLETE || iid == IID_IAUTO_COMPLETE2 { .Some(0u64) }
+            else if iid == IID_IAUTO_COMPLETE_DROP_DOWN { .Some(1u64) }
+            else { .None }
+        }
+        2u8 => {
+            if iid == IID_IPROGRESS_DIALOG { .Some(0u64) }
+            else if iid == IID_IOLE_WINDOW { .Some(1u64) }
+            else { .None }
+        }
+        3u8 => {
+            if iid == IID_IENUM_STRING { .Some(0u64) }
+            else if iid == IID_IAC_LIST { .Some(1u64) }
+            else if iid == IID_IOBJ_MGR { .Some(2u64) }
+            else { .None }
+        }
+        4u8 => {
+            if iid == IID_IENUM_STRING { .Some(0u64) }
+            else if iid == IID_IAC_LIST || iid == IID_IAC_LIST2 { .Some(1u64) }
+            else { .None }
+        }
+        5u8 => if iid == IID_IRUNNABLE_TASK { .Some(0u64) } else { .None }
+        6u8 => if iid == IID_IWORD_BREAKER { .Some(0u64) } else { .None }
+        7u8 => if iid == IID_ICIF_FILE { .Some(0u64) } else { .None }
+        8u8 => if iid == IID_IINSTALL_ENGINE || iid == IID_IINSTALL_ENGINE2 { .Some(0u64) } else { .None }
+        9u8 => if iid == IID_ISEQUENTIAL_STREAM || iid == IID_ISTREAM { .Some(0u64) } else { .None }
+        10u8 => if iid == IID_IENUM_STATSTG { .Some(0u64) } else { .None }
+        11u8 => if iid == IID_ISTORAGE { .Some(0u64) } else { .None }
+        12u8 => if iid == IID_IIT_STORAGE { .Some(0u64) } else { .None }
+        13u8 => {
+            if iid == IID_IINTERNET_PROTOCOL_ROOT || iid == IID_IINTERNET_PROTOCOL { .Some(0u64) }
+            else if iid == IID_IINTERNET_PROTOCOL_INFO { .Some(1u64) }
+            else { .None }
+        }
+        14u8 => if iid == IID_IPARSE_DISPLAY_NAME { .Some(0u64) } else { .None }
+        15u8 => if iid == IID_IDISPATCH || iid == IID_IGEN_SCRIPTLET_TLIB { .Some(0u64) } else { .None }
+        16u8 => {
+            if iid == IID_IACTIVE_SCRIPT { .Some(0u64) }
+            else if iid == IID_IACTIVE_SCRIPT_PARSE64 { .Some(1u64) }
+            else if iid == IID_IACTIVE_SCRIPT_PROPERTY { .Some(2u64) }
+            else if iid == IID_IOBJECT_SAFETY { .Some(3u64) }
+            else { .None }
+        }
+        17u8 => if iid == IID_IDISPATCH || iid == IID_IDISPATCH_EX { .Some(0u64) } else { .None }
+        18u8 => {
+            if iid == IID_IDISPATCH || iid == IID_IREGEXP2 { .Some(0u64) }
+            else if iid == IID_IREGEXP { .Some(1u64) }
+            else { .None }
+        }
+        19u8 => if iid == IID_IDISPATCH || iid == IID_IMATCH_COLLECTION || iid == IID_IMATCH_COLLECTION2 {
+            .Some(0u64)
+        } else { .None }
+        20u8 => if iid == IID_IDISPATCH || iid == IID_IMATCH || iid == IID_IMATCH2 { .Some(0u64) } else { .None }
+        21u8 => if iid == IID_IDISPATCH || iid == IID_ISUB_MATCHES { .Some(0u64) } else { .None }
+        22u8 => if iid == IID_IDISPATCH || iid == IID_IXMLDOM_PARSE_ERROR || iid == IID_IXMLDOM_PARSE_ERROR2 {
+            .Some(0u64)
+        } else { .None }
+        23u8 => if iid == IID_IDISPATCH || iid == IID_IXMLDOM_IMPLEMENTATION { .Some(0u64) } else { .None }
+        24u8 => if iid == IID_IENUM_VARIANT { .Some(0u64) } else { .None }
+        25u8 => if iid == IID_IDISPATCH || iid == IID_IXMLDOM_NODE_LIST || iid == IID_IXMLDOM_SELECTION {
+            .Some(0u64)
+        } else { .None }
+        26u8 => if iid == IID_IDISPATCH || iid == IID_IXMLDOM_NAMED_NODE_MAP { .Some(0u64) } else { .None }
+        27u8 => resolve_xml_node_iface(st, base, iid)
+        28u8 => if iid == IID_ISAX_ATTRIBUTES { .Some(0u64) } else { .None }
+        29u8 => if iid == IID_ISAX_XML_READER { .Some(0u64) } else { .None }
+        30u8 => if iid == IID_IDISPATCH
+            || iid == IID_IXML_HTTP_REQUEST
+            || iid == IID_ISERVER_XML_HTTP_REQUEST
+            || iid == IID_ISERVER_XML_HTTP_REQUEST2
+        {
+            .Some(0u64)
+        } else { .None }
+        _ => .None
+    }
+}
+
+pub fn shared_qi(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let iface = a.rcx
+    let riid = a.rdx
+    let ppv = a.r8
+    if ppv == 0u64 || !accessible_bytes(ppv, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(ppv, 0u64)
+    let .Some(ie) = st.iface_to_obj.lookup(iface) else { return ret_i32(E_INVALIDARG) }
+    let .Some(iid) = read_guid_opt(riid) else {
+        return ret_i32(if ie.kind == OKIND_ITS_PROTO { E_INVALIDARG } else { E_POINTER })
+    }
+    let .Some(off) = resolve_iface_offset(st, ie.base, ie.kind, iid) else {
+        return ret_i32(E_NOINTERFACE)
+    }
+    let .Some(hdr) = st.objs.lookup(ie.base) else { return ret_i32(E_INVALIDARG) }
+    if off >= hdr.iface_count.to_u64() { return ret_i32(E_NOINTERFACE) }
+    if hdr.refs < std.u32.MAX { hdr.refs += 1u32 }
+    st.objs.insert(ie.base, hdr)
+    wr_u64(ppv, ie.base + off * 8u64)
+    ret_i32(S_OK)
+}
+
+pub fn shared_add_ref(mut st: WebXml1State, a: Win64Args) -> u64 {
+    let .Some(ie) = st.iface_to_obj.lookup(a.rcx) else { return 0u64 }
+    let .Some(hdr) = st.objs.lookup(ie.base) else { return 0u64 }
+    if hdr.refs < std.u32.MAX { hdr.refs += 1u32 }
+    st.objs.insert(ie.base, hdr)
+    hdr.refs.to_u64()
+}
+
+priv fn dispose_obj(mut st: WebXml1State, base: u64, kind: u8) needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    match kind {
+        1u8 => bui_dispose_ac(mut st, base)
+        2u8 => { let _ = st.bui_pds.remove(base) }
+        3u8 => bui_dispose_aclm(mut st, base)
+        4u8 => { let _ = st.bui_isfs.remove(base) }
+        5u8 => { let _ = st.bui_ccs.remove(base) }
+        6u8 => { let _ = st.word_breakers.remove(base) }
+        7u8 => { let _ = st.cif_files.remove(base) }
+        8u8 => inseng_dispose_engine(mut st, base)
+        9u8 => { let _ = st.its_streams.remove(base) }
+        10u8 => { let _ = st.its_enums.remove(base) }
+        11u8 => itss_dispose_storage(mut st, base)
+        15u8 => { let _ = st.scr_tlibs.remove(base) }
+        16u8 => vbs_dispose_script(mut st, base)
+        17u8 => vbs_dispose_dispex(mut st, base)
+        18u8 => { let _ = st.vbs_regexps.remove(base) }
+        19u8 => { let _ = st.vbs_mcols.remove(base) }
+        20u8 => { let _ = st.vbs_matches.remove(base) }
+        22u8 => { let _ = st.xml_perrs.remove(base) }
+        24u8 => xml_dispose_nev(mut st, base)
+        25u8 => xml_dispose_nlist(mut st, base)
+        26u8 => xml_dispose_nmap(mut st, base)
+        27u8 => xml_dispose_node(mut st, base)
+        28u8 => xml_dispose_sax_attrs(mut st, base)
+        29u8 => xml_dispose_sax_reader(mut st, base)
+        30u8 => xml_dispose_http_req(mut st, base)
+        _ => {}
+    }
+}
+
+pub fn shared_release(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let .Some(ie) = st.iface_to_obj.lookup(a.rcx) else { return 0u64 }
+    let .Some(hdr) = st.objs.remove(ie.base) else { return 0u64 }
+    if hdr.refs > 1u32 {
+        hdr.refs -= 1u32
+        st.objs.insert(ie.base, hdr)
+        return hdr.refs.to_u64()
+    }
+    let n = hdr.iface_count.to_u64()
+    for i in 0u64..n {
+        let _ = st.iface_to_obj.remove(ie.base + i * 8u64)
+    }
+    bump_live(mut st, hdr.kind, hdr.cf_kind, false)
+    dispose_obj(mut st, ie.base, hdr.kind)
+    state_heap_free(mut st, ie.base)
+    0u64
+}
+
+pub fn qi_and_release_new(mut st: WebXml1State, base: u64, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let hr = low_u32(shared_qi(mut st, Win64Args.from_host_call(base, riid, ppv, 0u64, 0u64))).cast_signed()
+    let _ = shared_release(mut st, Win64Args.from_host_call(base, 0u64, 0u64, 0u64, 0u64))
+    hr
+}
+
+pub fn spawn_class_factory(mut st: WebXml1State, cf_kind: u8, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let cf = alloc_obj_full(mut st, OKIND_CF, cf_kind, [VT_CF])
+    if cf == 0u64 { return E_OUTOFMEMORY }
+    qi_and_release_new(mut st, cf, riid, ppv)
+}
+
+// ---------------------------------------------------------------------------
+// `IClassFactory` & shared `IDispatch` / fallback helpers
+// ---------------------------------------------------------------------------
+
+pub fn shared_cf_create(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let outer = a.rdx
+    let riid = a.r8
+    let ppv = a.r9
+    if ppv == 0u64 || !accessible_bytes(ppv, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(ppv, 0u64)
+    if outer != 0u64 { return ret_i32(CLASS_E_NOAGGREGATION) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_CF)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(hdr) = st.objs.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let hr: i32 = match hdr.cf_kind {
+        1u8 => bui_create_ac(mut st, riid, ppv)
+        2u8 => bui_create_pd(mut st, riid, ppv)
+        3u8 => bui_create_aclm(mut st, riid, ppv)
+        4u8 => bui_create_isf(mut st, riid, ppv)
+        5u8 => bui_create_cc(mut st, riid, ppv)
+        6u8 => infosoft_create_wb(mut st, riid, ppv)
+        7u8 => inseng_create_engine(mut st, riid, ppv)
+        8u8 => itss_create_it_storage(mut st, riid, ppv)
+        9u8 => itss_create_proto(mut st, riid, ppv)
+        10u8 => itss_create_msit_parse(mut st, riid, ppv)
+        11u8 => scrobj_create_tlib(mut st, riid, ppv)
+        12u8 => vbs_create_engine(mut st, riid, ppv)
+        13u8 => vbs_create_regexp(mut st, riid, ppv)
+        14u8 => xml_create_dom(mut st, riid, ppv)
+        15u8 => xml_create_sax_reader(mut st, riid, ppv)
+        16u8 => xml_create_sax_attrs(mut st, riid, ppv)
+        17u8 => xml_create_http_req(mut st, riid, ppv)
+        _ => CLASS_E_CLASSNOTAVAILABLE
+    }
+    ret_i32(hr)
+}
+
+pub fn shared_cf_lock(mut st: WebXml1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_CF)
+    if base == 0u64 { return ret_i32(S_OK) }
+    let .Some(hdr) = st.objs.lookup(base) else { return ret_i32(S_OK) }
+    let inc = low_u32(a.rdx) != 0u32
+    match hdr.cf_kind {
+        1u8 | 2u8 | 3u8 | 4u8 | 5u8 => st.locks_browseui = bump_counter(st.locks_browseui, inc)
+        6u8 => st.locks_infosoft = bump_counter(st.locks_infosoft, inc)
+        7u8 => st.locks_inseng = bump_counter(st.locks_inseng, inc)
+        8u8 | 9u8 | 10u8 => st.locks_itss = bump_counter(st.locks_itss, inc)
+        11u8 => st.locks_scrobj = bump_counter(st.locks_scrobj, inc)
+        12u8 | 13u8 => st.locks_vbscript = bump_counter(st.locks_vbscript, inc)
+        // msxml3 LockServer is a no-op returning S_OK.
+        _ => {}
+    }
+    ret_i32(S_OK)
+}
+
+pub fn shared_disp_get_tinfo_count(a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    if a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+    wr_u32(a.rdx, 0u32)
+    ret_i32(S_OK)
+}
+
+pub fn shared_disp_get_tinfo(a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    wr_null_out(a.r9)
+    ret_i32(E_NOTIMPL)
+}
+
+pub fn shared_disp_get_ids_none(a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let cnames = low_u32(a.r9).to_u64()
+    let rgdispid = a.arg(5u64)
+    if rgdispid != 0u64 {
+        let cap = min_u64(cnames, 65536u64)
+        for i in 0u64..cap {
+            if accessible_bytes(rgdispid + i * 4u64, 4u64, true) {
+                wr_i32(rgdispid + i * 4u64, DISPID_UNKNOWN)
+            }
+        }
+    }
+    ret_i32(DISP_E_UNKNOWNNAME)
+}
+
+pub fn shared_disp_invoke_none() -> u64 {
+    ret_i32(DISP_E_MEMBERNOTFOUND)
+}
+
+pub fn shared_ret_notimpl_out(a: Win64Args, out_idx: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    wr_null_out(a.arg(out_idx))
+    ret_i32(E_NOTIMPL)
+}

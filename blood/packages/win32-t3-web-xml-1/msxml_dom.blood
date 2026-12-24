@@ -1,0 +1,1225 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/msxml3/{dom,budget}.rs.
+// Derived from Wine 11.23 dlls/msxml3/ (LGPL-2.1-or-later).
+// Copyright 2002 Lionel Ulmer
+// Copyright 2005 Mike McCormack
+// Copyright 2006 Huw Davies
+// Copyright 2007-2008 Alistair Leslie-Hughes
+// Copyright 2008 Jacek Caban for CodeWeavers
+// Copyright the Wine project authors.
+
+/// Pure-Blood XML 1.0 DOM tree, parser, serializer, tree mutation (including
+/// `DOM_FLAG_ALLOW_MULTI_ROOT`), and arena memory budget accounting for
+/// `msxml3.dll` ordinals `#8` and `#12`.
+namespace win32_t3_web_xml_1
+
+pub const XML_NODE_SLOT_BYTES: u64 = 128u64
+pub const XML_CHAR_SLOT_BYTES: u64 = 16u64
+
+// ---------------------------------------------------------------------------
+// Budget accounting (`msxml3.dll` ordinals `#8` and `#12`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct CapSpan {
+    pub slots: u64
+    pub charged: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct ArenaCheckpoint {
+    pub len: u64
+    pub cap: u64
+}
+
+pub struct ArenaBudget {
+    pub cap: u64
+    pub spans: Vec<CapSpan>
+    pub charged: i32
+    pub slot_bytes: u64
+}
+
+pub fn arena_budget_new(slot_bytes: u64) -> ArenaBudget {
+    ArenaBudget { cap: 0u64, spans: [], charged: 0i32, slot_bytes }
+}
+
+priv fn budget_push_span(mut b: ArenaBudget, slots: u64, charged: bool) {
+    if slots == 0u64 { return }
+    if !b.spans.is_empty() {
+        let last_i = b.spans.len() - 1u64
+        let last = b.spans[last_i]
+        if last.charged == charged {
+            b.spans[last_i] = CapSpan { slots: last.slots + slots, charged }
+            return
+        }
+    }
+    b.spans.push(CapSpan { slots, charged })
+}
+
+pub fn budget_grow(mut st: WebXml1State, mut b: ArenaBudget, new_cap: u64) -> i32 {
+    if new_cap <= b.cap { return S_OK }
+    let added = new_cap - b.cap
+    let .Some(bytes) = checked_mul64(added, b.slot_bytes) else { return E_OUTOFMEMORY }
+    if bytes > 0x7FFF_FFFFu64 { return E_OUTOFMEMORY }
+    let bytes_i = low_u32(bytes).cast_signed()
+    let charge = if st.msxml_budget_limit == 0i32 { 0i32 } else { bytes_i }
+    if charge != 0i32 && charge > (st.msxml_budget_limit - st.msxml_budget_used) {
+        return E_OUTOFMEMORY
+    }
+    if charge != 0i32 {
+        budget_push_span(mut b, added, true)
+        st.msxml_budget_used += charge
+        b.charged += charge
+    } else {
+        budget_push_span(mut b, added, false)
+    }
+    b.cap = new_cap
+    S_OK
+}
+
+pub fn budget_shrink(mut st: WebXml1State, mut b: ArenaBudget, min_cap: u64) {
+    if min_cap >= b.cap { return }
+    let released = b.cap - min_cap
+    b.cap = min_cap
+    let refunded_slots: u64 = 0u64
+    while released > 0u64 && !b.spans.is_empty() {
+        let li = b.spans.len() - 1u64
+        let last = b.spans[li]
+        let take = min_u64(released, last.slots)
+        if last.charged { refunded_slots += take }
+        let rem = last.slots - take
+        released -= take
+        if rem == 0u64 {
+            let _ = (try b.spans.pop()).is_ok()
+        } else {
+            b.spans[li] = CapSpan { slots: rem, charged: last.charged }
+        }
+    }
+    if refunded_slots != 0u64 {
+        let refund: i32 = match checked_mul64(refunded_slots, b.slot_bytes) {
+            .Some(n) => if n <= 0x7FFF_FFFFu64 { min_i32(low_u32(n).cast_signed(), b.charged) } else { b.charged }
+            .None => b.charged
+        }
+        b.charged -= refund
+        st.msxml_budget_used -= refund
+    }
+}
+
+pub fn budget_free_all(mut st: WebXml1State, mut b: ArenaBudget) {
+    if b.charged != 0i32 {
+        st.msxml_budget_used -= b.charged
+        b.charged = 0i32
+    }
+    b.cap = 0u64
+    b.spans.clear()
+}
+
+/// `msxml3.dll` ordinal `#8` (`used`).
+pub fn msxml3_ord8_budget_used(st: WebXml1State) -> u64 {
+    ret_i32(st.msxml_budget_used)
+}
+
+/// `msxml3.dll` ordinal `#12` (`set_limit`).
+pub fn msxml3_ord12_budget_set_limit(mut st: WebXml1State, a: Win64Args) -> u64 {
+    let limit = low_u32(a.rcx).cast_signed()
+    if limit > 0i32 && st.msxml_budget_used > limit { return ret_i32(E_FAIL) }
+    st.msxml_budget_limit = if limit > 0i32 { limit } else { 0i32 }
+    ret_i32(S_OK)
+}
+
+// ---------------------------------------------------------------------------
+// DOM types
+// ---------------------------------------------------------------------------
+
+pub struct ParseErrorInfo {
+    pub error_code: i32
+    pub url: str
+    pub reason: str
+    pub src_text: str
+    pub line: i32
+    pub linepos: i32
+    pub filepos: i32
+}
+
+pub fn parse_error_default() -> ParseErrorInfo {
+    ParseErrorInfo { error_code: 0i32, url: "", reason: "", src_text: "", line: 0i32, linepos: 0i32, filepos: 0i32 }
+}
+
+pub fn parse_error_clone(p: ParseErrorInfo) -> ParseErrorInfo {
+    ParseErrorInfo {
+        error_code: p.error_code, url: p.url.clone(), reason: p.reason.clone(),
+        src_text: p.src_text.clone(), line: p.line, linepos: p.linepos, filepos: p.filepos,
+    }
+}
+
+pub struct XmlNode {
+    pub id: u64
+    pub kind: i32
+    pub name: str
+    pub value: str
+    pub namespace_uri: str
+    pub parent: Option<u64>
+    pub children: Vec<u64>
+    pub attrs: Vec<u64>
+}
+
+pub fn node_clone(n: XmlNode) -> XmlNode {
+    XmlNode {
+        id: n.id, kind: n.kind, name: n.name.clone(), value: n.value.clone(),
+        namespace_uri: n.namespace_uri.clone(), parent: n.parent,
+        children: n.children.slice(0u64, n.children.len()),
+        attrs: n.attrs.slice(0u64, n.attrs.len()),
+    }
+}
+
+pub fn node_prefix(n: XmlNode) -> str {
+    if n.kind == NODE_ELEMENT || n.kind == NODE_ATTRIBUTE {
+        if str_split_once(n.name, ":") is .Some((p, _)) { return move p }
+    }
+    ""
+}
+
+pub fn node_base_name(n: XmlNode) -> str {
+    if n.kind == NODE_ELEMENT || n.kind == NODE_ATTRIBUTE {
+        if str_split_once(n.name, ":") is .Some((_, loc)) { return move loc }
+        return n.name.clone()
+    }
+    if n.kind == NODE_PROCESSING_INSTRUCTION { return n.name.clone() }
+    ""
+}
+
+pub fn node_type_string(kind: i32) -> str {
+    match kind {
+        1i32 => "element", 2i32 => "attribute", 3i32 => "text",
+        4i32 => "cdatasection", 5i32 => "entityreference", 6i32 => "entity",
+        7i32 => "processinginstruction", 8i32 => "comment", 9i32 => "document",
+        10i32 => "documenttype", 11i32 => "documentfragment", 12i32 => "notation",
+        _ => "invalid",
+    }
+}
+
+pub struct XmlDocument {
+    pub ref_count: u32
+    pub nodes: Vec<XmlNode>
+    pub budget: ArenaBudget
+    pub rowset_id: Option<u32>
+    pub root_id: u64
+    pub doc_epoch: u64
+    pub dom_flags: u32
+    pub handles: DocHandleTable
+    pub parse_error: ParseErrorInfo
+    pub url: str
+    pub async_mode: bool
+    pub validate_on_parse: bool
+    pub resolve_externals: bool
+    pub preserve_whitespace: bool
+    pub properties: Vec<(str, str)>
+    pub selection_namespaces: Map<str, str>
+}
+
+pub fn xml_doc_new(mut st: WebXml1State) -> Result<XmlDocument, i32> {
+    let b = arena_budget_new(XML_NODE_SLOT_BYTES)
+    let hr = budget_grow(mut st, mut b, 1u64)
+    if hr < 0i32 { return .Err(hr) }
+    let nodes: Vec<XmlNode> = []
+    nodes.push(XmlNode {
+        id: 0u64, kind: NODE_DOCUMENT, name: "#document", value: "",
+        namespace_uri: "", parent: .None, children: [], attrs: [],
+    })
+    let props: Vec<(str, str)> = []
+    props.push(("SelectionLanguage", "XPath"))
+    .Ok(XmlDocument {
+        ref_count: 1u32
+        nodes: move nodes
+        budget: move b
+        rowset_id: .None
+        root_id: 0u64
+        doc_epoch: 1u64
+        dom_flags: 0u32
+        handles: doc_handle_table_new()
+        parse_error: parse_error_default()
+        url: ""
+        async_mode: true
+        validate_on_parse: true
+        resolve_externals: true
+        preserve_whitespace: false
+        properties: move props
+        selection_namespaces: Map.new()
+    })
+}
+
+pub fn doc_alloc_node(
+    mut st: WebXml1State,
+    mut doc: XmlDocument,
+    kind: i32,
+    move name: str,
+    move value: str,
+    move ns_uri: str,
+) -> Result<u64, i32> {
+    let id = doc.nodes.len()
+    if doc.rowset_id.is_some() && id >= 250u64 { return .Err(E_NOTIMPL) }
+    if id == doc.budget.cap {
+        let base_cap = if id == 0u64 { 1u64 } else { id }
+        let .Some(next) = checked_mul64(base_cap, 2u64) else { return .Err(E_OUTOFMEMORY) }
+        let hr = budget_grow(mut st, mut doc.budget, next)
+        if hr < 0i32 { return .Err(hr) }
+    }
+    doc.nodes.push(XmlNode {
+        id, kind, name: move name, value: move value, namespace_uri: move ns_uri,
+        parent: .None, children: [], attrs: [],
+    })
+    .Ok(id)
+}
+
+pub fn doc_truncate_nodes(mut st: WebXml1State, mut doc: XmlDocument, new_len: u64, min_cap: u64) {
+    while doc.nodes.len() > new_len { let _ = (try doc.nodes.pop()).is_ok() }
+    budget_shrink(mut st, mut doc.budget, min_cap)
+}
+
+pub fn doc_is_live_node(doc: XmlDocument, epoch: u64, id: u64) -> bool {
+    if id == doc.root_id { id < doc.nodes.len() } else { doc.doc_epoch == epoch && id < doc.nodes.len() }
+}
+
+pub fn doc_document_element(doc: XmlDocument) -> Option<u64> {
+    let ch = doc.nodes[doc.root_id].children
+    for i in 0u64..ch.len() {
+        let cid = ch[i]
+        if doc.nodes[cid].kind == NODE_ELEMENT { return .Some(cid) }
+    }
+    .None
+}
+
+priv fn vec_retain_ne(xs: Vec<u64>, drop_val: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() { if xs[i] != drop_val { out.push(xs[i]) } }
+    move out
+}
+
+priv fn vec_pos_u64(xs: [u64], target: u64) -> Option<u64> {
+    for i in 0u64..xs.len() { if xs[i] == target { return .Some(i) } }
+    .None
+}
+
+priv fn vec_insert_u64(xs: [u64], at: u64, val: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(xs.len() + 1u64)
+    let pos = min_u64(at, xs.len())
+    for i in 0u64..pos { out.push(xs[i]) }
+    out.push(val)
+    for i in pos..xs.len() { out.push(xs[i]) }
+    move out
+}
+
+priv fn vec_remove_at_u64(xs: [u64], at: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() { if i != at { out.push(xs[i]) } }
+    move out
+}
+
+pub fn doc_detach(mut doc: XmlDocument, child: u64) {
+    if child >= doc.nodes.len() { return }
+    let .Some(pid) = doc.nodes[child].parent else { return }
+    if pid < doc.nodes.len() {
+        let pn = node_clone(doc.nodes[pid])
+        pn.children = vec_retain_ne(pn.children, child)
+        pn.attrs = vec_retain_ne(pn.attrs, child)
+        doc.nodes[pid] = move pn
+    }
+    let cn = node_clone(doc.nodes[child])
+    cn.parent = .None
+    doc.nodes[child] = move cn
+}
+
+priv fn doc_set_parent(mut doc: XmlDocument, id: u64, p: Option<u64>) {
+    let n = node_clone(doc.nodes[id])
+    n.parent = p
+    doc.nodes[id] = move n
+}
+
+priv fn doc_push_child(mut doc: XmlDocument, pid: u64, cid: u64) {
+    let n = node_clone(doc.nodes[pid])
+    n.children.push(cid)
+    doc.nodes[pid] = move n
+}
+
+// Returns 0 = Ok, 1 = Invalid, 2 = InvalidAtRootLevel
+priv fn doc_check_insertion(doc: XmlDocument, parent: u64, incoming: u64, replacing: Option<u64>) -> u8 {
+    let ik = doc.nodes[incoming].kind
+    if ik == NODE_DOCUMENT || ik == NODE_ATTRIBUTE { return 1u8 }
+    let pk = doc.nodes[parent].kind
+    if pk == NODE_ATTRIBUTE && ik != NODE_TEXT && ik != NODE_ENTITY_REFERENCE { return 1u8 }
+    let anc: Option<u64> = .Some(parent)
+    while anc is .Some(id) {
+        if id == incoming { return 1u8 }
+        anc = doc.nodes[id].parent
+    }
+    if pk != NODE_DOCUMENT || (doc.dom_flags & DOM_FLAG_ALLOW_MULTI_ROOT) != 0u32 { return 0u8 }
+    let inc_elems: u64 = if ik == NODE_ELEMENT {
+        1u64
+    } else if ik == NODE_DOCUMENT_FRAGMENT {
+        let c: u64 = 0u64
+        let fch = doc.nodes[incoming].children
+        for i in 0u64..fch.len() { if doc.nodes[fch[i]].kind == NODE_ELEMENT { c += 1u64 } }
+        c
+    } else { 0u64 }
+    if inc_elems == 0u64 { return 0u8 }
+    let ex_elems: u64 = 0u64
+    let pch = doc.nodes[parent].children
+    for i in 0u64..pch.len() {
+        let cid = pch[i]
+        if doc.nodes[cid].kind == NODE_ELEMENT && replacing != .Some(cid) && cid != incoming {
+            ex_elems += 1u64
+        }
+    }
+    if ex_elems + inc_elems > 1u64 { 2u8 } else { 0u8 }
+}
+
+pub fn doc_try_append_child(mut doc: XmlDocument, parent: u64, child: u64) -> u8 {
+    if parent >= doc.nodes.len() || child >= doc.nodes.len() || parent == child { return 1u8 }
+    let chk = doc_check_insertion(doc, parent, child, .None)
+    if chk != 0u8 { return chk }
+    if doc.nodes[child].kind == NODE_DOCUMENT_FRAGMENT {
+        let fch = doc.nodes[child].children.slice(0u64, doc.nodes[child].children.len())
+        for i in 0u64..fch.len() {
+            let fc = fch[i]
+            doc_detach(mut doc, fc)
+            doc_set_parent(mut doc, fc, .Some(parent))
+            doc_push_child(mut doc, parent, fc)
+        }
+        return 0u8
+    }
+    doc_detach(mut doc, child)
+    doc_set_parent(mut doc, child, .Some(parent))
+    doc_push_child(mut doc, parent, child)
+    0u8
+}
+
+pub fn doc_try_insert_before(mut doc: XmlDocument, parent: u64, new_child: u64, ref_child: Option<u64>) -> u8 {
+    let .Some(ref_id) = ref_child else { return doc_try_append_child(mut doc, parent, new_child) }
+    if parent >= doc.nodes.len() || new_child >= doc.nodes.len() || parent == new_child { return 1u8 }
+    let .Some(pos) = vec_pos_u64(doc.nodes[parent].children.view_of(), ref_id) else { return 1u8 }
+    if new_child == ref_id { return 0u8 }
+    let chk = doc_check_insertion(doc, parent, new_child, .None)
+    if chk != 0u8 { return chk }
+    if doc.nodes[new_child].kind == NODE_DOCUMENT_FRAGMENT {
+        let fch = doc.nodes[new_child].children.slice(0u64, doc.nodes[new_child].children.len())
+        let at = pos
+        for i in 0u64..fch.len() {
+            let fc = fch[i]
+            doc_detach(mut doc, fc)
+            doc_set_parent(mut doc, fc, .Some(parent))
+            let pn = node_clone(doc.nodes[parent])
+            pn.children = vec_insert_u64(pn.children.view_of(), at, fc)
+            doc.nodes[parent] = move pn
+            at += 1u64
+        }
+        return 0u8
+    }
+    doc_detach(mut doc, new_child)
+    let p2 = vec_pos_u64(doc.nodes[parent].children.view_of(), ref_id) ?? doc.nodes[parent].children.len()
+    doc_set_parent(mut doc, new_child, .Some(parent))
+    let pn = node_clone(doc.nodes[parent])
+    pn.children = vec_insert_u64(pn.children.view_of(), p2, new_child)
+    doc.nodes[parent] = move pn
+    0u8
+}
+
+pub fn doc_remove_child(mut doc: XmlDocument, parent: u64, child: u64) -> bool {
+    if parent >= doc.nodes.len() || child >= doc.nodes.len() { return false }
+    let before = doc.nodes[parent].children.len()
+    let pn = node_clone(doc.nodes[parent])
+    pn.children = vec_retain_ne(pn.children, child)
+    let after = pn.children.len()
+    doc.nodes[parent] = move pn
+    if after < before { doc_set_parent(mut doc, child, .None); true } else { false }
+}
+
+pub fn doc_try_replace_child(mut doc: XmlDocument, parent: u64, new_child: u64, old_child: u64) -> u8 {
+    if parent >= doc.nodes.len() || new_child >= doc.nodes.len() || old_child >= doc.nodes.len() || parent == new_child {
+        return 1u8
+    }
+    let .Some(pos) = vec_pos_u64(doc.nodes[parent].children.view_of(), old_child) else { return 1u8 }
+    if new_child == old_child { return 0u8 }
+    let chk = doc_check_insertion(doc, parent, new_child, .Some(old_child))
+    if chk != 0u8 { return chk }
+    if doc.nodes[new_child].kind == NODE_DOCUMENT_FRAGMENT {
+        let fch = doc.nodes[new_child].children.slice(0u64, doc.nodes[new_child].children.len())
+        doc_set_parent(mut doc, old_child, .None)
+        let pn = node_clone(doc.nodes[parent])
+        pn.children = vec_remove_at_u64(pn.children.view_of(), pos)
+        doc.nodes[parent] = move pn
+        let at = pos
+        for i in 0u64..fch.len() {
+            let fc = fch[i]
+            doc_detach(mut doc, fc)
+            doc_set_parent(mut doc, fc, .Some(parent))
+            let pn2 = node_clone(doc.nodes[parent])
+            pn2.children = vec_insert_u64(pn2.children.view_of(), at, fc)
+            doc.nodes[parent] = move pn2
+            at += 1u64
+        }
+        return 0u8
+    }
+    doc_detach(mut doc, new_child)
+    let p2 = vec_pos_u64(doc.nodes[parent].children.view_of(), old_child) ?? pos
+    doc_set_parent(mut doc, old_child, .None)
+    doc_set_parent(mut doc, new_child, .Some(parent))
+    let pn = node_clone(doc.nodes[parent])
+    pn.children[p2] = new_child
+    doc.nodes[parent] = move pn
+    0u8
+}
+
+pub fn doc_set_document_element(mut doc: XmlDocument, elem: Option<u64>) -> u8 {
+    match (doc_document_element(doc), elem) {
+        (.Some(old), .Some(nw)) => doc_try_replace_child(mut doc, doc.root_id, nw, old)
+        (.None, .Some(nw)) => doc_try_append_child(mut doc, doc.root_id, nw)
+        (.Some(old), .None) => { let _ = doc_remove_child(mut doc, doc.root_id, old); 0u8 }
+        (.None, .None) => 0u8
+    }
+}
+
+priv fn doc_copy_subtree(mut st: WebXml1State, mut doc: XmlDocument, id: u64, deep: bool) -> Result<u64, i32> {
+    if id >= doc.nodes.len() { return .Err(E_FAIL) }
+    let src = node_clone(doc.nodes[id])
+    let copy = match doc_alloc_node(mut st, mut doc, src.kind, src.name.clone(), src.value.clone(), src.namespace_uri.clone()) {
+        .Ok(c) => c, .Err(hr) => return .Err(hr)
+    }
+    for i in 0u64..src.attrs.len() {
+        let ac = match doc_copy_subtree(mut st, mut doc, src.attrs[i], true) {
+            .Ok(c) => c, .Err(hr) => return .Err(hr)
+        }
+        doc_set_parent(mut doc, ac, .Some(copy))
+        let cn = node_clone(doc.nodes[copy])
+        cn.attrs.push(ac)
+        doc.nodes[copy] = move cn
+    }
+    if deep {
+        for i in 0u64..src.children.len() {
+            let cc = match doc_copy_subtree(mut st, mut doc, src.children[i], true) {
+                .Ok(c) => c, .Err(hr) => return .Err(hr)
+            }
+            doc_set_parent(mut doc, cc, .Some(copy))
+            doc_push_child(mut doc, copy, cc)
+        }
+    }
+    .Ok(copy)
+}
+
+pub fn doc_clone_node(mut st: WebXml1State, mut doc: XmlDocument, id: u64, deep: bool) -> Result<u64, i32> {
+    let cp_len = doc.nodes.len()
+    let cp_cap = doc.budget.cap
+    let res = doc_copy_subtree(mut st, mut doc, id, deep)
+    if res.is_err() { doc_truncate_nodes(mut st, mut doc, cp_len, cp_cap) }
+    res
+}
+
+pub fn doc_copy_across(mut st: WebXml1State, src: XmlDocument, sid: u64, mut dst: XmlDocument, deep: bool) -> Result<u64, i32> {
+    let n = src.nodes[sid]
+    let did = match doc_alloc_node(mut st, mut dst, n.kind, n.name.clone(), n.value.clone(), n.namespace_uri.clone()) {
+        .Ok(c) => c, .Err(hr) => return .Err(hr)
+    }
+    for i in 0u64..n.attrs.len() {
+        let a = src.nodes[n.attrs[i]]
+        let da = match doc_alloc_node(mut st, mut dst, a.kind, a.name.clone(), a.value.clone(), a.namespace_uri.clone()) {
+            .Ok(c) => c, .Err(hr) => return .Err(hr)
+        }
+        doc_set_parent(mut dst, da, .Some(did))
+        let dn = node_clone(dst.nodes[did])
+        dn.attrs.push(da)
+        dst.nodes[did] = move dn
+    }
+    if deep {
+        for i in 0u64..n.children.len() {
+            let dc = match doc_copy_across(mut st, src, n.children[i], mut dst, true) {
+                .Ok(c) => c, .Err(hr) => return .Err(hr)
+            }
+            let _ = doc_try_append_child(mut dst, did, dc)
+        }
+    }
+    .Ok(did)
+}
+
+pub fn doc_get_attr_node(doc: XmlDocument, elem_id: u64, name: str) -> Option<u64> {
+    if elem_id >= doc.nodes.len() { return .None }
+    let attrs = doc.nodes[elem_id].attrs
+    for i in 0u64..attrs.len() {
+        if doc.nodes[attrs[i]].name == name { return .Some(attrs[i]) }
+    }
+    .None
+}
+
+pub fn doc_get_attr(doc: XmlDocument, elem_id: u64, name: str) -> Option<str> {
+    let aid = doc_get_attr_node(doc, elem_id, name)?
+    .Some(doc.nodes[aid].value.clone())
+}
+
+pub fn doc_set_attr(mut st: WebXml1State, mut doc: XmlDocument, elem_id: u64, name: str, val: str) -> Result<u64, i32> {
+    if elem_id >= doc.nodes.len() || doc.nodes[elem_id].kind != NODE_ELEMENT { return .Err(E_FAIL) }
+    if doc_get_attr_node(doc, elem_id, name) is .Some(aid) {
+        let an = node_clone(doc.nodes[aid])
+        an.value = val.clone()
+        doc.nodes[aid] = move an
+        return .Ok(aid)
+    }
+    let aid = match doc_alloc_node(mut st, mut doc, NODE_ATTRIBUTE, name.clone(), val.clone(), "") {
+        .Ok(c) => c, .Err(hr) => return .Err(hr)
+    }
+    doc_set_parent(mut doc, aid, .Some(elem_id))
+    let en = node_clone(doc.nodes[elem_id])
+    en.attrs.push(aid)
+    doc.nodes[elem_id] = move en
+    .Ok(aid)
+}
+
+pub fn doc_set_attr_node(mut doc: XmlDocument, elem_id: u64, attr_id: u64) -> Option<Option<u64>> {
+    if elem_id >= doc.nodes.len() || attr_id >= doc.nodes.len() { return .None }
+    if doc.nodes[elem_id].kind != NODE_ELEMENT || doc.nodes[attr_id].kind != NODE_ATTRIBUTE { return .None }
+    let anc: Option<u64> = .Some(elem_id)
+    while anc is .Some(id) {
+        if id == attr_id { return .None }
+        anc = doc.nodes[id].parent
+    }
+    let name = doc.nodes[attr_id].name.clone()
+    doc_detach(mut doc, attr_id)
+    let prev = doc_get_attr_node(doc, elem_id, name)
+    if prev is .Some(old) {
+        let en = node_clone(doc.nodes[elem_id])
+        en.attrs = vec_retain_ne(en.attrs, old)
+        doc.nodes[elem_id] = move en
+        doc_set_parent(mut doc, old, .None)
+    }
+    doc_set_parent(mut doc, attr_id, .Some(elem_id))
+    let en2 = node_clone(doc.nodes[elem_id])
+    en2.attrs.push(attr_id)
+    doc.nodes[elem_id] = move en2
+    .Some(prev)
+}
+
+pub fn doc_remove_attr(mut doc: XmlDocument, elem_id: u64, name: str) -> Option<u64> {
+    let aid = doc_get_attr_node(doc, elem_id, name)?
+    let en = node_clone(doc.nodes[elem_id])
+    en.attrs = vec_retain_ne(en.attrs, aid)
+    doc.nodes[elem_id] = move en
+    doc_set_parent(mut doc, aid, .None)
+    .Some(aid)
+}
+
+pub fn doc_sibling_prev(doc: XmlDocument, id: u64) -> Option<u64> {
+    if id >= doc.nodes.len() { return .None }
+    let pid = doc.nodes[id].parent?
+    let ch = doc.nodes[pid].children.view_of()
+    let idx = vec_pos_u64(ch, id)?
+    if idx > 0u64 { .Some(ch[idx - 1u64]) } else { .None }
+}
+
+pub fn doc_sibling_next(doc: XmlDocument, id: u64) -> Option<u64> {
+    if id >= doc.nodes.len() { return .None }
+    let pid = doc.nodes[id].parent?
+    let ch = doc.nodes[pid].children.view_of()
+    let idx = vec_pos_u64(ch, id)?
+    if idx + 1u64 < ch.len() { .Some(ch[idx + 1u64]) } else { .None }
+}
+
+priv fn collect_text_rec(doc: XmlDocument, id: u64, mut out: str) {
+    let ch = doc.nodes[id].children
+    for i in 0u64..ch.len() {
+        let c = doc.nodes[ch[i]]
+        if c.kind == NODE_TEXT || c.kind == NODE_CDATA_SECTION { out.push(c.value) }
+        else if c.kind == NODE_ELEMENT || c.kind == NODE_DOCUMENT_FRAGMENT { collect_text_rec(doc, ch[i], mut out) }
+    }
+}
+
+pub fn doc_text_content(doc: XmlDocument, id: u64) -> str {
+    if id >= doc.nodes.len() { return "" }
+    let n = doc.nodes[id]
+    if n.kind == NODE_TEXT || n.kind == NODE_CDATA_SECTION || n.kind == NODE_ATTRIBUTE
+        || n.kind == NODE_COMMENT || n.kind == NODE_PROCESSING_INSTRUCTION
+    {
+        return n.value.clone()
+    }
+    if n.kind == NODE_ELEMENT || n.kind == NODE_DOCUMENT || n.kind == NODE_DOCUMENT_FRAGMENT {
+        let out: str = ""
+        collect_text_rec(doc, id, mut out)
+        return move out
+    }
+    ""
+}
+
+pub fn doc_set_text_content(mut st: WebXml1State, mut doc: XmlDocument, id: u64, text: str) -> i32 {
+    if id >= doc.nodes.len() { return E_FAIL }
+    let k = doc.nodes[id].kind
+    if k == NODE_TEXT || k == NODE_CDATA_SECTION || k == NODE_ATTRIBUTE
+        || k == NODE_COMMENT || k == NODE_PROCESSING_INSTRUCTION
+    {
+        let n = node_clone(doc.nodes[id])
+        n.value = text.clone()
+        doc.nodes[id] = move n
+        return S_OK
+    }
+    if k == NODE_ELEMENT || k == NODE_DOCUMENT_FRAGMENT {
+        let rep: Option<u64> = if text.is_empty() {
+            .None
+        } else {
+            match doc_alloc_node(mut st, mut doc, NODE_TEXT, "#text", text.clone(), "") {
+                .Ok(tid) => .Some(tid), .Err(hr) => return hr
+            }
+        }
+        let old = doc.nodes[id].children.slice(0u64, doc.nodes[id].children.len())
+        let n = node_clone(doc.nodes[id])
+        n.children = []
+        doc.nodes[id] = move n
+        for i in 0u64..old.len() { doc_set_parent(mut doc, old[i], .None) }
+        if rep is .Some(tid) { let _ = doc_try_append_child(mut doc, id, tid) }
+        return S_OK
+    }
+    E_FAIL
+}
+
+priv fn collect_by_tag_rec(doc: XmlDocument, cur: u64, tag: str, mut out: Vec<u64>) {
+    let ch = doc.nodes[cur].children
+    for i in 0u64..ch.len() {
+        let cid = ch[i]
+        let n = doc.nodes[cid]
+        if n.kind == NODE_ELEMENT && (tag == "*" || n.name == tag) { out.push(cid) }
+        collect_by_tag_rec(doc, cid, tag, mut out)
+    }
+}
+
+pub fn doc_get_elements_by_tag(doc: XmlDocument, root: u64, tag: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if root < doc.nodes.len() { collect_by_tag_rec(doc, root, tag, mut out) }
+    move out
+}
+
+pub fn doc_normalize_element(mut doc: XmlDocument, elem_id: u64) {
+    let ch = doc.nodes[elem_id].children.slice(0u64, doc.nodes[elem_id].children.len())
+    let merged: Vec<u64> = []
+    for i in 0u64..ch.len() {
+        let cid = ch[i]
+        let k = doc.nodes[cid].kind
+        if k == NODE_TEXT {
+            if doc.nodes[cid].value.is_empty() {
+                doc_set_parent(mut doc, cid, .None)
+                continue
+            }
+            if !merged.is_empty() {
+                let lid = merged[merged.len() - 1u64]
+                if doc.nodes[lid].kind == NODE_TEXT {
+                    let extra = doc.nodes[cid].value.clone()
+                    let ln = node_clone(doc.nodes[lid])
+                    ln.value.push(extra)
+                    doc.nodes[lid] = move ln
+                    doc_set_parent(mut doc, cid, .None)
+                    continue
+                }
+            }
+        } else if k == NODE_ELEMENT {
+            doc_normalize_element(mut doc, cid)
+        }
+        merged.push(cid)
+    }
+    let en = node_clone(doc.nodes[elem_id])
+    en.children = move merged
+    doc.nodes[elem_id] = move en
+}
+
+pub fn doc_set_selection_namespaces(mut doc: XmlDocument, spec: str) {
+    doc.selection_namespaces.clear()
+    let rest = spec.trim()
+    while !rest.is_empty() {
+        if str_strip_prefix(rest, "xmlns:") is .Some(after) {
+            if str_split_once(after, "=") is .Some((pfx_raw, vp_raw)) {
+                let pfx = pfx_raw.trim()
+                let vp = vp_raw.trim()
+                if vp.len() >= 2u64 && (vp.byte(0u64) == 0x22u8 || vp.byte(0u64) == 0x27u8) {
+                    let q = if vp.byte(0u64) == 0x22u8 { "\"" } else { "'" }
+                    let inner = vp[1u64..vp.len()].clone()
+                    if (try inner.find(q)) is .Ok(end) {
+                        doc.selection_namespaces.insert(move pfx, inner[0u64..end].clone())
+                        rest = inner[(end + 1u64)..inner.len()].trim()
+                        continue
+                    }
+                }
+            }
+        }
+        let i: u64 = 0u64
+        while i < rest.len() && rest.byte(i) > 0x20u8 { i += 1u64 }
+        if i < rest.len() { rest = rest[i..rest.len()].trim() } else { break }
+    }
+}
+
+priv fn push_escaped(s: str, attr: bool, mut out: str) {
+    let i: u64 = 0u64
+    let seg_start: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 0x26u8 || b == 0x3Cu8 || b == 0x3Eu8 || (attr && b == 0x22u8) {
+            if i > seg_start { out.push(s[seg_start..i]) }
+            if b == 0x26u8 { out.push("&amp;") }
+            else if b == 0x3Cu8 { out.push("&lt;") }
+            else if b == 0x3Eu8 { out.push("&gt;") }
+            else { out.push("&quot;") }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if seg_start < s.len() { out.push(s[seg_start..s.len()]) }
+}
+
+priv fn write_xml_rec(doc: XmlDocument, id: u64, mut out: str) {
+    if id >= doc.nodes.len() { return }
+    let n = doc.nodes[id]
+    match n.kind {
+        9i32 | 11i32 => {
+            for i in 0u64..n.children.len() { write_xml_rec(doc, n.children[i], mut out) }
+        }
+        1i32 => {
+            out.push("<"); out.push(n.name)
+            for i in 0u64..n.attrs.len() {
+                let a = doc.nodes[n.attrs[i]]
+                out.push(" "); out.push(a.name); out.push("=\"")
+                push_escaped(a.value, true, mut out); out.push("\"")
+            }
+            if n.children.is_empty() {
+                out.push("/>")
+            } else {
+                out.push(">")
+                for i in 0u64..n.children.len() { write_xml_rec(doc, n.children[i], mut out) }
+                out.push("</"); out.push(n.name); out.push(">")
+            }
+        }
+        2i32 => {
+            out.push(n.name); out.push("=\""); push_escaped(n.value, true, mut out); out.push("\"")
+        }
+        3i32 => push_escaped(n.value, false, mut out)
+        4i32 => { out.push("<![CDATA["); out.push(n.value); out.push("]]>") }
+        8i32 => { out.push("<!--"); out.push(n.value); out.push("-->") }
+        7i32 => {
+            out.push("<?"); out.push(n.name)
+            if !n.value.is_empty() { out.push(" "); out.push(n.value) }
+            out.push("?>")
+        }
+        10i32 => { out.push("<!DOCTYPE "); out.push(n.name); out.push(">") }
+        _ => {}
+    }
+}
+
+pub fn doc_serialize_node(doc: XmlDocument, id: u64) -> str {
+    let out: str = ""
+    write_xml_rec(doc, id, mut out)
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// XML 1.0 byte decoder & parser
+// ---------------------------------------------------------------------------
+
+pub fn decode_xml_bytes(raw: [u8]) -> str {
+    if raw.len() >= 3u64 && raw[0] == 0xEFu8 && raw[1] == 0xBBu8 && raw[2] == 0xBFu8 {
+        return utf8_lossy(raw[3u64..raw.len()])
+    }
+    if raw.len() >= 2u64 && ((raw[0] == 0xFFu8 && raw[1] == 0xFEu8) || (raw[0] == 0xFEu8 && raw[1] == 0xFFu8)) {
+        let be = raw[0] == 0xFEu8
+        let pairs = (raw.len() - 2u64) / 2u64
+        let units: Vec<u16> = Vec.with_capacity(pairs)
+        for i in 0u64..pairs {
+            let off = 2u64 + i * 2u64
+            units.push(if be { be_u16(raw, off) } else { le_u16(raw, off) })
+        }
+        return wunits_to_str_lossy(units.view_of())
+    }
+    if (try std.text.from_utf8_slice(raw)) is .Ok(s) { return s }
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() { push_utf8_cp(mut b, raw[i].to_u32()) }
+    (try b.to_str()).ok() ?? ""
+}
+
+priv struct XmlParser {
+    src: str
+    bidx: Vec<u64>
+    cps: Vec<u32>
+    pos: u64
+    ns_stack: Vec<Map<str, str>>
+    url: str
+}
+
+priv fn xp_peek(p: XmlParser) -> u32 { if p.pos < p.cps.len() { p.cps[p.pos] } else { 0xFFFF_FFFFu32 } }
+priv fn xp_eof(p: XmlParser) -> bool { p.pos >= p.cps.len() }
+
+priv fn xp_starts_with(p: XmlParser, pat: str) -> bool {
+    let idx = p.pos
+    for i in 0u64..pat.len() {
+        if idx >= p.cps.len() || p.cps[idx] != pat.byte(i).to_u32() { return false }
+        idx += 1u64
+    }
+    true
+}
+
+priv fn xp_skip_ws(mut p: XmlParser) {
+    while p.pos < p.cps.len() && is_unicode_ws(p.cps[p.pos]) { p.pos += 1u64 }
+}
+
+priv fn xp_err(p: XmlParser, code: i32, reason: str) -> ParseErrorInfo {
+    let line: i32 = 1i32
+    let linepos: i32 = 1i32
+    let line_start: u64 = 0u64
+    let cur = min_u64(p.pos, p.cps.len())
+    for i in 0u64..cur {
+        if p.cps[i] == 10u32 {
+            line += 1i32; linepos = 1i32; line_start = p.bidx[i] + 1u64
+        } else {
+            linepos += 1i32
+        }
+    }
+    let tail = if line_start <= p.src.len() { p.src[line_start..p.src.len()].clone() } else { "" }
+    let line_end = match try tail.find("\n") { .Ok(o) => o, .Err(_) => tail.len() }
+    let stxt = str_strip_suffix(tail[0u64..line_end].clone(), "\r") ?? tail[0u64..line_end].clone()
+    ParseErrorInfo {
+        error_code: code, url: p.url.clone(), reason: reason.clone(), src_text: move stxt,
+        line, linepos, filepos: low_u32(cur).cast_signed(),
+    }
+}
+
+priv fn xp_hr_err(code: i32) -> ParseErrorInfo {
+    let e = parse_error_default()
+    e.error_code = code
+    move e
+}
+
+priv fn xp_resolve_ns(p: XmlParser, prefix: str) -> str {
+    let i = p.ns_stack.len()
+    while i > 0u64 {
+        i -= 1u64
+        if p.ns_stack[i].get_view(prefix) is .Some(u) { return u.to_owned() }
+    }
+    ""
+}
+
+priv fn is_xml_name_start(c: u32) -> bool {
+    is_ascii_alpha(c) || c == 95u32 || c == 58u32 || c >= 0xC0u32
+}
+
+priv fn is_xml_name_char(c: u32) -> bool {
+    is_xml_name_start(c) || is_ascii_digit(c) || c == 45u32 || c == 46u32
+}
+
+priv fn xp_parse_name(mut p: XmlParser) -> Result<str, ParseErrorInfo> {
+    let start = p.pos
+    if xp_eof(p) || !is_xml_name_start(xp_peek(p)) { return .Err(xp_err(p, XML_E_SYNTAX, "Expected XML name")) }
+    p.pos += 1u64
+    while !xp_eof(p) && is_xml_name_char(xp_peek(p)) { p.pos += 1u64 }
+    .Ok(chars_slice_to_str(p.cps.view_of(), start, p.pos))
+}
+
+priv fn xp_decode_entities(p: XmlParser, raw: str) -> Result<str, ParseErrorInfo> {
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw.byte(i) == 0x26u8 {
+            let .Ok(semi) = try raw.find_from(";", i + 1u64) else {
+                return .Err(xp_err(p, XML_E_SYNTAX, "Unterminated entity reference"))
+            }
+            let ent = raw[(i + 1u64)..semi].clone()
+            if ent.starts_with("#x") || ent.starts_with("#X") {
+                let .Some(cp) = parse_hex_u64(ent[2u64..ent.len()].clone()) else {
+                    return .Err(xp_err(p, XML_E_SYNTAX, "Invalid hex character reference"))
+                }
+                if cp > 0x10FFFFu64 || (cp >= 0xD800u64 && cp <= 0xDFFFu64) {
+                    return .Err(xp_err(p, XML_E_SYNTAX, "Invalid hex character reference"))
+                }
+                push_utf8_cp(mut b, low_u32(cp))
+            } else if ent.starts_with("#") {
+                let cp_opt: Option<u64> = try std.num.parse_u64(ent[1u64..ent.len()].clone())
+                let .Some(cp) = cp_opt else {
+                    return .Err(xp_err(p, XML_E_SYNTAX, "Invalid decimal character reference"))
+                }
+                if cp > 0x10FFFFu64 || (cp >= 0xD800u64 && cp <= 0xDFFFu64) {
+                    return .Err(xp_err(p, XML_E_SYNTAX, "Invalid decimal character reference"))
+                }
+                push_utf8_cp(mut b, low_u32(cp))
+            } else if ent == "amp" { b.push_byte(0x26u8) }
+            else if ent == "lt" { b.push_byte(0x3Cu8) }
+            else if ent == "gt" { b.push_byte(0x3Eu8) }
+            else if ent == "quot" { b.push_byte(0x22u8) }
+            else if ent == "apos" { b.push_byte(0x27u8) }
+            else { b.push_byte(0x26u8); b.push_str(ent); b.push_byte(0x3Bu8) }
+            i = semi + 1u64
+        } else {
+            let dec = std.text.decode_char(raw, i)
+            let step = if dec.len == 0u64 { 1u64 } else { dec.len }
+            for k in 0u64..step { b.push_byte(raw.byte(i + k)) }
+            i += step
+        }
+    }
+    .Ok((try b.to_str()).ok() ?? "")
+}
+
+priv fn xp_parse_pi(mut st: WebXml1State, mut doc: XmlDocument, mut p: XmlParser) -> Result<u64, ParseErrorInfo> {
+    p.pos += 2u64
+    let target = match xp_parse_name(mut p) { .Ok(t) => move t, .Err(e) => return .Err(move e) }
+    xp_skip_ws(mut p)
+    let start = p.pos
+    while !xp_eof(p) && !xp_starts_with(p, "?>") { p.pos += 1u64 }
+    if !xp_starts_with(p, "?>") { return .Err(xp_err(p, XML_E_SYNTAX, "Unterminated processing instruction")) }
+    let data = chars_slice_to_str(p.cps.view_of(), start, p.pos).trim()
+    p.pos += 2u64
+    match doc_alloc_node(mut st, mut doc, NODE_PROCESSING_INSTRUCTION, move target, move data, "") {
+        .Ok(id) => .Ok(id), .Err(hr) => .Err(xp_hr_err(hr))
+    }
+}
+
+priv fn xp_parse_comment(mut st: WebXml1State, mut doc: XmlDocument, mut p: XmlParser) -> Result<u64, ParseErrorInfo> {
+    p.pos += 4u64
+    let start = p.pos
+    while !xp_eof(p) && !xp_starts_with(p, "-->") { p.pos += 1u64 }
+    if !xp_starts_with(p, "-->") { return .Err(xp_err(p, XML_E_SYNTAX, "Unterminated XML comment")) }
+    let txt = chars_slice_to_str(p.cps.view_of(), start, p.pos)
+    p.pos += 3u64
+    match doc_alloc_node(mut st, mut doc, NODE_COMMENT, "#comment", move txt, "") {
+        .Ok(id) => .Ok(id), .Err(hr) => .Err(xp_hr_err(hr))
+    }
+}
+
+priv fn xp_parse_cdata(mut st: WebXml1State, mut doc: XmlDocument, mut p: XmlParser) -> Result<u64, ParseErrorInfo> {
+    p.pos += 9u64
+    let start = p.pos
+    while !xp_eof(p) && !xp_starts_with(p, "]]>") { p.pos += 1u64 }
+    if !xp_starts_with(p, "]]>") { return .Err(xp_err(p, XML_E_SYNTAX, "Unterminated CDATA section")) }
+    let txt = chars_slice_to_str(p.cps.view_of(), start, p.pos)
+    p.pos += 3u64
+    match doc_alloc_node(mut st, mut doc, NODE_CDATA_SECTION, "#cdata-section", move txt, "") {
+        .Ok(id) => .Ok(id), .Err(hr) => .Err(xp_hr_err(hr))
+    }
+}
+
+priv fn xp_parse_doctype(mut st: WebXml1State, mut doc: XmlDocument, mut p: XmlParser) -> Result<u64, ParseErrorInfo> {
+    p.pos += 9u64
+    xp_skip_ws(mut p)
+    let name = match xp_parse_name(mut p) { .Ok(t) => move t, .Err(e) => return .Err(move e) }
+    let depth: i32 = 0i32
+    let quote: u32 = 0u32
+    while !xp_eof(p) {
+        let c = xp_peek(p); p.pos += 1u64
+        if quote != 0u32 {
+            if c == quote { quote = 0u32 }
+        } else if c == 34u32 || c == 39u32 { quote = c }
+        else if c == 91u32 { depth += 1i32 }
+        else if c == 93u32 { depth -= 1i32 }
+        else if c == 62u32 && depth <= 0i32 { break }
+    }
+    match doc_alloc_node(mut st, mut doc, NODE_DOCUMENT_TYPE, move name, "", "") {
+        .Ok(id) => .Ok(id), .Err(hr) => .Err(xp_hr_err(hr))
+    }
+}
+
+priv fn xp_parse_element(mut st: WebXml1State, mut doc: XmlDocument, mut p: XmlParser) -> Result<u64, ParseErrorInfo> {
+    p.pos += 1u64 // '<'
+    let tag_name = match xp_parse_name(mut p) { .Ok(t) => move t, .Err(e) => return .Err(move e) }
+    let raw_attrs: Vec<(str, str)> = []
+    let ns_frame: Map<str, str> = Map.new()
+    while true {
+        xp_skip_ws(mut p)
+        if xp_starts_with(p, "/>") || xp_peek(p) == 62u32 { break }
+        if xp_eof(p) { return .Err(xp_err(p, XML_E_UNCLOSEDTAG, "Unexpected EOF in start tag")) }
+        let aname = match xp_parse_name(mut p) { .Ok(t) => move t, .Err(e) => return .Err(move e) }
+        for i in 0u64..raw_attrs.len() {
+            if raw_attrs[i].0 == aname { return .Err(xp_err(p, XML_E_DUPLICATEATTR, "Duplicate attribute name")) }
+        }
+        xp_skip_ws(mut p)
+        if xp_peek(p) != 61u32 { return .Err(xp_err(p, XML_E_SYNTAX, "Expected '=' after attribute name")) }
+        p.pos += 1u64
+        xp_skip_ws(mut p)
+        let q = xp_peek(p)
+        if q != 34u32 && q != 39u32 { return .Err(xp_err(p, XML_E_SYNTAX, "Expected quoted attribute value")) }
+        p.pos += 1u64
+        let vs = p.pos
+        while !xp_eof(p) {
+            let c = xp_peek(p)
+            if c == q { break }
+            if c == 60u32 { return .Err(xp_err(p, XML_E_SYNTAX, "'<' not allowed in attribute value")) }
+            p.pos += 1u64
+        }
+        if xp_peek(p) != q { return .Err(xp_err(p, XML_E_SYNTAX, "Unterminated attribute value")) }
+        let rval = chars_slice_to_str(p.cps.view_of(), vs, p.pos)
+        p.pos += 1u64
+        let dec = match xp_decode_entities(p, rval) { .Ok(d) => move d, .Err(e) => return .Err(move e) }
+        if aname == "xmlns" { ns_frame.insert("", dec.clone()) }
+        else if str_strip_prefix(aname, "xmlns:") is .Some(pfx) { ns_frame.insert(move pfx, dec.clone()) }
+        raw_attrs.push((move aname, move dec))
+    }
+    let self_close = false
+    if xp_starts_with(p, "/>") { p.pos += 2u64; self_close = true }
+    else if xp_peek(p) == 62u32 { p.pos += 1u64 }
+    else { return .Err(xp_err(p, XML_E_UNCLOSEDTAG, "Expected '>' or '/>'")) }
+
+    p.ns_stack.push(move ns_frame)
+    let elem_ns = match str_split_once(tag_name, ":") {
+        .Some((pfx, _)) => xp_resolve_ns(p, pfx)
+        .None => xp_resolve_ns(p, "")
+    }
+    let elem_id = match doc_alloc_node(mut st, mut doc, NODE_ELEMENT, tag_name.clone(), "", move elem_ns) {
+        .Ok(id) => id, .Err(hr) => { let _ = (try p.ns_stack.pop()).is_ok(); return .Err(xp_hr_err(hr)) }
+    }
+    for i in 0u64..raw_attrs.len() {
+        let an = raw_attrs[i].0.clone()
+        let av = raw_attrs[i].1.clone()
+        let ans: str = if an == "xmlns" || an.starts_with("xmlns:") {
+            "http://www.w3.org/2000/xmlns/"
+        } else if str_split_once(an, ":") is .Some((pfx, _)) {
+            xp_resolve_ns(p, pfx)
+        } else { "" }
+        let aid = match doc_alloc_node(mut st, mut doc, NODE_ATTRIBUTE, move an, move av, move ans) {
+            .Ok(id) => id, .Err(hr) => { let _ = (try p.ns_stack.pop()).is_ok(); return .Err(xp_hr_err(hr)) }
+        }
+        doc_set_parent(mut doc, aid, .Some(elem_id))
+        let en = node_clone(doc.nodes[elem_id])
+        en.attrs.push(aid)
+        doc.nodes[elem_id] = move en
+    }
+    if !self_close {
+        while true {
+            if xp_eof(p) { let _ = (try p.ns_stack.pop()).is_ok(); return .Err(xp_err(p, XML_E_UNCLOSEDTAG, "Unclosed XML element")) }
+            if xp_starts_with(p, "</") {
+                p.pos += 2u64
+                let cn = match xp_parse_name(mut p) { .Ok(t) => move t, .Err(e) => { let _ = (try p.ns_stack.pop()).is_ok(); return .Err(move e) } }
+                xp_skip_ws(mut p)
+                if xp_peek(p) != 62u32 { let _ = (try p.ns_stack.pop()).is_ok(); return .Err(xp_err(p, XML_E_SYNTAX, "Expected '>' in end tag")) }
+                p.pos += 1u64
+                if cn != tag_name { let _ = (try p.ns_stack.pop()).is_ok(); return .Err(xp_err(p, XML_E_MISMATCHEDTAG, "Mismatched closing tag")) }
+                break
+            } else if xp_starts_with(p, "<![CDATA[") {
+                let cd = match xp_parse_cdata(mut st, mut doc, mut p) { .Ok(id) => id, .Err(e) => { let _ = (try p.ns_stack.pop()).is_ok(); return .Err(move e) } }
+                let _ = doc_try_append_child(mut doc, elem_id, cd)
+            } else if xp_starts_with(p, "<!--") {
+                let cm = match xp_parse_comment(mut st, mut doc, mut p) { .Ok(id) => id, .Err(e) => { let _ = (try p.ns_stack.pop()).is_ok(); return .Err(move e) } }
+                let _ = doc_try_append_child(mut doc, elem_id, cm)
+            } else if xp_starts_with(p, "<?") {
+                let pi = match xp_parse_pi(mut st, mut doc, mut p) { .Ok(id) => id, .Err(e) => { let _ = (try p.ns_stack.pop()).is_ok(); return .Err(move e) } }
+                let _ = doc_try_append_child(mut doc, elem_id, pi)
+            } else if xp_peek(p) == 60u32 {
+                let ch = match xp_parse_element(mut st, mut doc, mut p) { .Ok(id) => id, .Err(e) => { let _ = (try p.ns_stack.pop()).is_ok(); return .Err(move e) } }
+                let _ = doc_try_append_child(mut doc, elem_id, ch)
+            } else {
+                let ts = p.pos
+                while !xp_eof(p) && xp_peek(p) != 60u32 { p.pos += 1u64 }
+                let rt = chars_slice_to_str(p.cps.view_of(), ts, p.pos)
+                let dec = match xp_decode_entities(p, rt) { .Ok(d) => move d, .Err(e) => { let _ = (try p.ns_stack.pop()).is_ok(); return .Err(move e) } }
+                let all_ws = true
+                if !doc.preserve_whitespace {
+                    let dcs = str_to_chars(dec)
+                    for k in 0u64..dcs.len() { if !is_unicode_ws(dcs[k]) { all_ws = false; break } }
+                } else { all_ws = false }
+                if !all_ws {
+                    let tid = match doc_alloc_node(mut st, mut doc, NODE_TEXT, "#text", move dec, "") {
+                        .Ok(id) => id, .Err(hr) => { let _ = (try p.ns_stack.pop()).is_ok(); return .Err(xp_hr_err(hr)) }
+                    }
+                    let _ = doc_try_append_child(mut doc, elem_id, tid)
+                }
+            }
+        }
+    }
+    let _ = (try p.ns_stack.pop()).is_ok()
+    .Ok(elem_id)
+}
+
+pub fn doc_load_xml_into(mut st: WebXml1State, mut doc: XmlDocument, xml_str: str) -> Result<bool, i32> {
+    let .Some(next_epoch) = checked_add64(doc.doc_epoch, 1u64) else { return .Err(E_FAIL) }
+    let fresh = match xml_doc_new(mut st) { .Ok(d) => move d, .Err(hr) => return .Err(hr) }
+    fresh.doc_epoch = next_epoch
+    fresh.dom_flags = doc.dom_flags
+    fresh.async_mode = doc.async_mode
+    fresh.validate_on_parse = doc.validate_on_parse
+    fresh.resolve_externals = doc.resolve_externals
+    fresh.preserve_whitespace = doc.preserve_whitespace
+
+    // Decode characters and charge temporary parser char-index budget.
+    let bidx: Vec<u64> = []
+    let cps: Vec<u32> = []
+    let bi: u64 = 0u64
+    while bi < xml_str.len() {
+        let dec = std.text.decode_char(xml_str, bi)
+        bidx.push(bi)
+        let cp: u32 = dec.c
+        cps.push(cp)
+        bi += if dec.len == 0u64 { 1u64 } else { dec.len }
+    }
+    let cbudget = arena_budget_new(XML_CHAR_SLOT_BYTES)
+    let chr = budget_grow(mut st, mut cbudget, cps.len())
+    if chr < 0i32 {
+        budget_free_all(mut st, mut fresh.budget)
+        return .Err(chr)
+    }
+    let base_ns: Map<str, str> = Map.new()
+    base_ns.insert("xml", "http://www.w3.org/XML/1998/namespace")
+    let ns_stack: Vec<Map<str, str>> = []
+    ns_stack.push(move base_ns)
+    let p = XmlParser { src: xml_str.clone(), bidx: move bidx, cps: move cps, pos: 0u64, ns_stack: move ns_stack, url: "" }
+    let parse_err: Option<ParseErrorInfo> = .None
+    if xp_peek(p) == 0xFEFFu32 { p.pos += 1u64 }
+    let root_count: u64 = 0u64
+    while !xp_eof(p) {
+        xp_skip_ws(mut p)
+        if xp_eof(p) { break }
+        if xp_starts_with(p, "<?") {
+            match xp_parse_pi(mut st, mut fresh, mut p) {
+                .Ok(id) => { let _ = doc_try_append_child(mut fresh, 0u64, id) }
+                .Err(e) => { parse_err = .Some(move e); break }
+            }
+        } else if xp_starts_with(p, "<!--") {
+            match xp_parse_comment(mut st, mut fresh, mut p) {
+                .Ok(id) => { let _ = doc_try_append_child(mut fresh, 0u64, id) }
+                .Err(e) => { parse_err = .Some(move e); break }
+            }
+        } else if xp_starts_with(p, "<!DOCTYPE") {
+            match xp_parse_doctype(mut st, mut fresh, mut p) {
+                .Ok(id) => { let _ = doc_try_append_child(mut fresh, 0u64, id) }
+                .Err(e) => { parse_err = .Some(move e); break }
+            }
+        } else if xp_peek(p) == 60u32 {
+            root_count += 1u64
+            if root_count > 1u64 {
+                parse_err = .Some(xp_err(p, XML_E_SYNTAX, "Only one top-level element is allowed"))
+                break
+            }
+            match xp_parse_element(mut st, mut fresh, mut p) {
+                .Ok(id) => { let _ = doc_try_append_child(mut fresh, 0u64, id) }
+                .Err(e) => { parse_err = .Some(move e); break }
+            }
+        } else {
+            parse_err = .Some(xp_err(p, XML_E_SYNTAX, "Invalid content at top level of document"))
+            break
+        }
+    }
+    if parse_err.is_none() && root_count == 0u64 {
+        parse_err = .Some(xp_err(p, XML_E_MISSINGROOT, "XML document must have a top-level element"))
+    }
+    budget_free_all(mut st, mut cbudget)
+
+    match parse_err {
+        .None => {
+            if doc.rowset_id.is_some() && fresh.nodes.len() > 250u64 {
+                budget_free_all(mut st, mut fresh.budget)
+                return .Err(E_NOTIMPL)
+            }
+            fresh.ref_count = doc.ref_count
+            fresh.rowset_id = doc.rowset_id
+            fresh.properties = move doc.properties
+            fresh.selection_namespaces = move doc.selection_namespaces
+            budget_free_all(mut st, mut doc.budget)
+            doc = move fresh
+            .Ok(true)
+        }
+        .Some(err) => {
+            budget_free_all(mut st, mut fresh.budget)
+            if err.error_code == E_OUTOFMEMORY { return .Err(E_OUTOFMEMORY) }
+            doc.doc_epoch = next_epoch
+            doc_handle_table_invalidate(mut doc.handles)
+            doc_truncate_nodes(mut st, mut doc, 1u64, 1u64)
+            let rn = node_clone(doc.nodes[0])
+            rn.children = []
+            doc.nodes[0] = move rn
+            doc.parse_error = move err
+            .Ok(false)
+        }
+    }
+}

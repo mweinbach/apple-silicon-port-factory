@@ -1,0 +1,397 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/msxml3/dom.rs (XPath 1.0 evaluator).
+// Derived from Wine 11.23 dlls/msxml3/ (LGPL-2.1-or-later).
+// Copyright 2005 Mike McCormack
+// Copyright 2007-2008 Alistair Leslie-Hughes
+// Copyright the Wine project authors.
+
+/// Pure-Blood XPath 1.0 evaluator for `msxml3` (`selectNodes` /
+/// `selectSingleNode`), supporting unions, all 9 standard axes, node tests,
+/// `SelectionNamespaces`, positional predicates, `and`/`or`/`not`/`contains`/
+/// `starts-with`, and string/numeric comparisons.
+namespace win32_t3_web_xml_1
+
+priv const AX_CHILD: u8 = 0u8
+priv const AX_DESC_OR_SELF: u8 = 1u8
+priv const AX_DESC: u8 = 2u8
+priv const AX_ATTR: u8 = 3u8
+priv const AX_SELF: u8 = 4u8
+priv const AX_PARENT: u8 = 5u8
+priv const AX_FOLLOW_SIB: u8 = 6u8
+priv const AX_PREC_SIB: u8 = 7u8
+priv const AX_ANCESTOR: u8 = 8u8
+
+priv struct XpStep {
+    axis: u8
+    node_test: str
+    predicates: Vec<str>
+}
+
+priv fn split_top_level(s: str, sep: u8) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start: u64 = 0u64
+    let brk: i32 = 0i32
+    let par: i32 = 0i32
+    let quote: u8 = 0u8
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if quote != 0u8 {
+            if b == quote { quote = 0u8 }
+        } else if b == 0x22u8 || b == 0x27u8 { quote = b }
+        else if b == 0x5Bu8 { brk += 1i32 }
+        else if b == 0x5Du8 { brk -= 1i32 }
+        else if b == 0x28u8 { par += 1i32 }
+        else if b == 0x29u8 { par -= 1i32 }
+        else if b == sep && brk == 0i32 && par == 0i32 {
+            parts.push(s[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    parts.push(s[start..s.len()].clone())
+    move parts
+}
+
+pub fn eval_xpath(doc: XmlDocument, context_id: u64, expr: str) -> Result<Vec<u64>, str> {
+    let trimmed = expr.trim()
+    if trimmed.is_empty() { return .Err("empty XPath expression") }
+    let unions = split_top_level(trimmed, 0x7Cu8) // '|'
+    let combined: Vec<u64> = []
+    for i in 0u64..unions.len() {
+        let part = unions[i].trim()
+        if part.is_empty() { continue }
+        let nodes = match eval_xpath_path(doc, context_id, part) {
+            .Ok(v) => move v, .Err(e) => return .Err(move e)
+        }
+        for j in 0u64..nodes.len() {
+            let nid = nodes[j]
+            if !combined.contains(nid) { combined.push(nid) }
+        }
+    }
+    .Ok(move combined)
+}
+
+priv fn parse_step(raw: str, default_axis: u8) -> Result<XpStep, str> {
+    let s = raw.trim()
+    if s == "." { return .Ok(XpStep { axis: AX_SELF, node_test: "*", predicates: [] }) }
+    if s == ".." { return .Ok(XpStep { axis: AX_PARENT, node_test: "*", predicates: [] }) }
+    let head_end = s.len()
+    let preds: Vec<str> = []
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 0x5Bu8 {
+            if head_end == s.len() { head_end = i }
+            let start = i + 1u64
+            let depth: i32 = 1i32
+            let quote: u8 = 0u8
+            i += 1u64
+            while i < s.len() && depth > 0i32 {
+                let b = s.byte(i)
+                if quote != 0u8 { if b == quote { quote = 0u8 } }
+                else if b == 0x22u8 || b == 0x27u8 { quote = b }
+                else if b == 0x5Bu8 { depth += 1i32 }
+                else if b == 0x5Du8 { depth -= 1i32 }
+                i += 1u64
+            }
+            if depth != 0i32 { return .Err("unclosed '['") }
+            preds.push(s[start..(i - 1u64)].trim())
+        } else {
+            i += 1u64
+        }
+    }
+    let head = s[0u64..head_end].trim()
+    if str_strip_prefix(head, "@") is .Some(after) {
+        return .Ok(XpStep { axis: AX_ATTR, node_test: after.trim(), predicates: move preds })
+    }
+    if str_split_once(head, "::") is .Some((ax_raw, test_raw)) {
+        let ax = match ax_raw.trim() {
+            "child" => AX_CHILD
+            "descendant" => AX_DESC
+            "descendant-or-self" => AX_DESC_OR_SELF
+            "attribute" => AX_ATTR
+            "self" => AX_SELF
+            "parent" => AX_PARENT
+            "following-sibling" => AX_FOLLOW_SIB
+            "preceding-sibling" => AX_PREC_SIB
+            "ancestor" => AX_ANCESTOR
+            _ => return .Err("unsupported XPath axis")
+        }
+        return .Ok(XpStep { axis: ax, node_test: test_raw.trim(), predicates: move preds })
+    }
+    .Ok(XpStep { axis: default_axis, node_test: move head, predicates: move preds })
+}
+
+priv fn split_path_steps(s: str) -> Vec<(bool, str)> {
+    let out: Vec<(bool, str)> = []
+    let start: u64 = 0u64
+    let is_desc = false
+    let brk: i32 = 0i32
+    let par: i32 = 0i32
+    let quote: u8 = 0u8
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if quote != 0u8 {
+            if b == quote { quote = 0u8 }
+            i += 1u64
+            continue
+        }
+        if b == 0x22u8 || b == 0x27u8 { quote = b; i += 1u64 }
+        else if b == 0x5Bu8 { brk += 1i32; i += 1u64 }
+        else if b == 0x5Du8 { brk -= 1i32; i += 1u64 }
+        else if b == 0x28u8 { par += 1i32; i += 1u64 }
+        else if b == 0x29u8 { par -= 1i32; i += 1u64 }
+        else if b == 0x2Fu8 && brk == 0i32 && par == 0i32 {
+            let seg = s[start..i].trim()
+            if !seg.is_empty() { out.push((is_desc, move seg)) }
+            if i + 1u64 < s.len() && s.byte(i + 1u64) == 0x2Fu8 {
+                is_desc = true; i += 2u64
+            } else {
+                is_desc = false; i += 1u64
+            }
+            start = i
+        } else {
+            i += 1u64
+        }
+    }
+    let tail = s[start..s.len()].trim()
+    if !tail.is_empty() { out.push((is_desc, move tail)) }
+    move out
+}
+
+priv fn eval_xpath_path(doc: XmlDocument, context_id: u64, path: str) -> Result<Vec<u64>, str> {
+    let cur: Vec<u64> = []
+    let steps: Vec<XpStep> = []
+    if str_strip_prefix(path, "//") is .Some(after) {
+        cur.push(doc.root_id)
+        let parts = split_path_steps(after)
+        for i in 0u64..parts.len() {
+            let ax = if i == 0u64 || parts[i].0 { AX_DESC_OR_SELF } else { AX_CHILD }
+            let stp = match parse_step(parts[i].1, ax) { .Ok(v) => move v, .Err(e) => return .Err(move e) }
+            steps.push(move stp)
+        }
+    } else if str_strip_prefix(path, "/") is .Some(after) {
+        cur.push(doc.root_id)
+        if after.is_empty() { return .Ok(move cur) }
+        let parts = split_path_steps(after)
+        for i in 0u64..parts.len() {
+            let ax = if parts[i].0 { AX_DESC_OR_SELF } else { AX_CHILD }
+            let stp = match parse_step(parts[i].1, ax) { .Ok(v) => move v, .Err(e) => return .Err(move e) }
+            steps.push(move stp)
+        }
+    } else {
+        cur.push(context_id)
+        let parts = split_path_steps(path)
+        for i in 0u64..parts.len() {
+            let ax = if parts[i].0 { AX_DESC_OR_SELF } else { AX_CHILD }
+            let stp = match parse_step(parts[i].1, ax) { .Ok(v) => move v, .Err(e) => return .Err(move e) }
+            steps.push(move stp)
+        }
+    }
+    for si in 0u64..steps.len() {
+        let step = steps[si]
+        let next_nodes: Vec<u64> = []
+        for ci in 0u64..cur.len() {
+            let cands: Vec<u64> = []
+            collect_axis(doc, cur[ci], step.axis, mut cands)
+            let matched: Vec<u64> = []
+            for k in 0u64..cands.len() {
+                if matches_node_test(doc, cands[k], step.axis, step.node_test) { matched.push(cands[k]) }
+            }
+            for pi in 0u64..step.predicates.len() {
+                let total = matched.len()
+                let filt: Vec<u64> = []
+                for mi in 0u64..total {
+                    if eval_predicate(doc, matched[mi], mi + 1u64, total, step.predicates[pi]) {
+                        filt.push(matched[mi])
+                    }
+                }
+                matched = move filt
+            }
+            for mi in 0u64..matched.len() {
+                if !next_nodes.contains(matched[mi]) { next_nodes.push(matched[mi]) }
+            }
+        }
+        cur = move next_nodes
+        if cur.is_empty() { break }
+    }
+    .Ok(move cur)
+}
+
+priv fn collect_desc(doc: XmlDocument, id: u64, mut out: Vec<u64>) {
+    let ch = doc.nodes[id].children
+    for i in 0u64..ch.len() {
+        out.push(ch[i])
+        collect_desc(doc, ch[i], mut out)
+    }
+}
+
+priv fn collect_axis(doc: XmlDocument, id: u64, axis: u8, mut out: Vec<u64>) {
+    if id >= doc.nodes.len() { return }
+    let n = doc.nodes[id]
+    match axis {
+        0u8 => for i in 0u64..n.children.len() { out.push(n.children[i]) }
+        3u8 => for i in 0u64..n.attrs.len() { out.push(n.attrs[i]) }
+        4u8 => out.push(id)
+        5u8 => if n.parent is .Some(p) { out.push(p) }
+        2u8 => collect_desc(doc, id, mut out)
+        1u8 => { out.push(id); collect_desc(doc, id, mut out) }
+        6u8 => {
+            if n.parent is .Some(p) {
+                let ch = doc.nodes[p].children.view_of()
+                if vec_pos_u64(ch, id) is .Some(pos) {
+                    for i in (pos + 1u64)..ch.len() { out.push(ch[i]) }
+                }
+            }
+        }
+        7u8 => {
+            if n.parent is .Some(p) {
+                let ch = doc.nodes[p].children.view_of()
+                if vec_pos_u64(ch, id) is .Some(pos) {
+                    let i = pos
+                    while i > 0u64 { i -= 1u64; out.push(ch[i]) }
+                }
+            }
+        }
+        _ => {
+            let cur = n.parent
+            while cur is .Some(p) { out.push(p); cur = doc.nodes[p].parent }
+        }
+    }
+}
+
+priv fn matches_node_test(doc: XmlDocument, id: u64, axis: u8, ntest: str) -> bool {
+    let n = doc.nodes[id]
+    if ntest == "node()" { return true }
+    if ntest == "text()" { return n.kind == NODE_TEXT || n.kind == NODE_CDATA_SECTION }
+    if ntest == "comment()" { return n.kind == NODE_COMMENT }
+    if ntest == "processing-instruction()" { return n.kind == NODE_PROCESSING_INSTRUCTION }
+    if ntest == "*" {
+        return if axis == AX_ATTR { n.kind == NODE_ATTRIBUTE }
+            else if axis == AX_SELF || axis == AX_PARENT { true }
+            else { n.kind == NODE_ELEMENT }
+    }
+    let want = if axis == AX_ATTR { NODE_ATTRIBUTE } else { NODE_ELEMENT }
+    if n.kind != want { return false }
+    if n.name == ntest { return true }
+    if str_split_once(ntest, ":") is .Some((pfx, loc)) {
+        if doc.selection_namespaces.get_view(pfx) is .Some(uri) {
+            return n.namespace_uri == uri && (loc == "*" || node_base_name(n) == loc)
+        }
+    }
+    false
+}
+
+priv fn split_outside_quotes(s: str, pat: str, avoid_eq_cmp: bool) -> Option<(str, str)> {
+    let quote: u8 = 0u8
+    let par: i32 = 0i32
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if quote != 0u8 {
+            if b == quote { quote = 0u8 }
+        } else if b == 0x22u8 || b == 0x27u8 { quote = b }
+        else if b == 0x28u8 { par += 1i32 }
+        else if b == 0x29u8 { par -= 1i32 }
+        else if par == 0i32 && i + pat.len() <= s.len() && s[i..s.len()].starts_with(pat) {
+            let skip = false
+            if avoid_eq_cmp && i > 0u64 {
+                let prev = s.byte(i - 1u64)
+                if prev == 0x21u8 || prev == 0x3Cu8 || prev == 0x3Eu8 { skip = true }
+            }
+            if !skip {
+                return .Some((s[0u64..i].clone(), s[(i + pat.len())..s.len()].clone()))
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn eval_pred_cmp(doc: XmlDocument, id: u64, pos: u64, total: u64, l: str, r: str, op_id: u8) -> bool {
+    let lv = eval_pred_str(doc, id, pos, total, l)
+    let rv = eval_pred_str(doc, id, pos, total, r)
+    if op_id >= 2u8 {
+        if (try std.num.parse_f64(lv.trim())) is .Ok(ln) {
+            if (try std.num.parse_f64(rv.trim())) is .Ok(rn) {
+                return match op_id {
+                    2u8 => ln <= rn, 3u8 => ln >= rn, 4u8 => ln < rn, _ => ln > rn,
+                }
+            }
+        }
+    }
+    let ord = cmp_str_bytes(lv, rv)
+    match op_id {
+        0u8 => ord == .Equal
+        1u8 => ord != .Equal
+        2u8 => ord == .Less || ord == .Equal
+        3u8 => ord == .Greater || ord == .Equal
+        4u8 => ord == .Less
+        _ => ord == .Greater
+    }
+}
+
+priv fn eval_predicate(doc: XmlDocument, id: u64, pos: u64, total: u64, pred: str) -> bool {
+    let p = pred.trim()
+    if p.is_empty() { return true }
+    let idx_opt: Option<u64> = try std.num.parse_u64(p)
+    if idx_opt is .Some(idx) { return pos == idx }
+    if p == "last()" { return pos == total }
+    if split_outside_quotes(p, " or ", false) is .Some((l, r)) {
+        return eval_predicate(doc, id, pos, total, l) || eval_predicate(doc, id, pos, total, r)
+    }
+    if split_outside_quotes(p, " and ", false) is .Some((l, r)) {
+        return eval_predicate(doc, id, pos, total, l) && eval_predicate(doc, id, pos, total, r)
+    }
+    if str_strip_prefix(p, "not(") is .Some(a) {
+        if str_strip_suffix(a, ")") is .Some(inner) {
+            return !eval_predicate(doc, id, pos, total, inner)
+        }
+    }
+    if str_strip_prefix(p, "contains(") is .Some(a) {
+        if str_strip_suffix(a, ")") is .Some(inner) {
+            let args = split_top_level(inner, 0x2Cu8)
+            if args.len() == 2u64 {
+                return eval_pred_str(doc, id, pos, total, args[0]).contains(eval_pred_str(doc, id, pos, total, args[1]))
+            }
+        }
+    }
+    if str_strip_prefix(p, "starts-with(") is .Some(a) {
+        if str_strip_suffix(a, ")") is .Some(inner) {
+            let args = split_top_level(inner, 0x2Cu8)
+            if args.len() == 2u64 {
+                return eval_pred_str(doc, id, pos, total, args[0]).starts_with(eval_pred_str(doc, id, pos, total, args[1]))
+            }
+        }
+    }
+    if split_outside_quotes(p, "!=", false) is .Some((l, r)) { return eval_pred_cmp(doc, id, pos, total, l, r, 1u8) }
+    if split_outside_quotes(p, "<=", false) is .Some((l, r)) { return eval_pred_cmp(doc, id, pos, total, l, r, 2u8) }
+    if split_outside_quotes(p, ">=", false) is .Some((l, r)) { return eval_pred_cmp(doc, id, pos, total, l, r, 3u8) }
+    if split_outside_quotes(p, "=", true) is .Some((l, r)) { return eval_pred_cmp(doc, id, pos, total, l, r, 0u8) }
+    if split_outside_quotes(p, "<", false) is .Some((l, r)) { return eval_pred_cmp(doc, id, pos, total, l, r, 4u8) }
+    if split_outside_quotes(p, ">", false) is .Some((l, r)) { return eval_pred_cmp(doc, id, pos, total, l, r, 5u8) }
+    if str_strip_prefix(p, "@") is .Some(aname) { return doc_get_attr(doc, id, aname.trim()).is_some() }
+    match eval_xpath(doc, id, p) {
+        .Ok(v) => !v.is_empty()
+        .Err(_) => false
+    }
+}
+
+priv fn eval_pred_str(doc: XmlDocument, id: u64, pos: u64, total: u64, expr: str) -> str {
+    let e = expr.trim()
+    if e.len() >= 2u64 && ((e.byte(0u64) == 0x27u8 && e.byte(e.len() - 1u64) == 0x27u8)
+        || (e.byte(0u64) == 0x22u8 && e.byte(e.len() - 1u64) == 0x22u8))
+    {
+        return e[1u64..(e.len() - 1u64)].clone()
+    }
+    if e == "position()" { return u64_to_str(pos) }
+    if e == "last()" { return u64_to_str(total) }
+    if e == "." || e == "text()" { return doc_text_content(doc, id) }
+    if str_strip_prefix(e, "@") is .Some(aname) { return doc_get_attr(doc, id, aname.trim()) ?? "" }
+    if (try std.num.parse_f64(e)).is_ok() { return move e }
+    if eval_xpath(doc, id, e) is .Ok(nodes) {
+        if !nodes.is_empty() { return doc_text_content(doc, nodes[0]) }
+    }
+    ""
+}

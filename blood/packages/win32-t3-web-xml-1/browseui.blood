@@ -1,0 +1,709 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/browseui.rs.
+// Derived from Wine 11.23 / 12.0-rc2 dlls/browseui/ (LGPL-2.1-or-later).
+// Copyright 2001 John R. Sheets (for CodeWeavers)
+// Copyright 2004 Mike McCormack (for CodeWeavers)
+// Copyright 2007 Mikolaj Zalewski
+// Copyright 2008 CodeWeavers, Aric Stewart
+// Copyright (C) 2008 Maarten Lankhorst
+// Copyright the Wine project authors.
+
+/// `browseui.dll`: Shell Browser UI COM components (`CLSID_AutoComplete`,
+/// `CLSID_ProgressDialog`, `CLSID_ACLMulti`, `CLSID_ACListISF`,
+/// `CLSID_CompCatCacheDaemon`) and DLL exports.
+namespace win32_t3_web_xml_1
+
+priv const ACO_AUTOSUGGEST: u32 = 0x01u32
+priv const PROGDLG_AUTOTIME: u32 = 0x0000_0002u32
+priv const PDTIMER_RESET: u32 = 1u32
+priv const PDTIMER_PAUSE: u32 = 2u32
+priv const PDTIMER_RESUME: u32 = 3u32
+pub const IRTIR_TASK_NOT_RUNNING: u32 = 0u32
+pub const IRTIR_TASK_RUNNING: u32 = 1u32
+pub const IRTIR_TASK_SUSPENDED: u32 = 2u32
+pub const IRTIR_TASK_FINISHED: u32 = 4u32
+
+pub struct BuiAcRecord {
+    pub hwnd_edit: u64
+    pub enum_string: u64
+    pub ac_list: u64
+    pub reg_key_path: Option<str>
+    pub quick_complete: Option<str>
+    pub enabled: bool
+    pub options: u32
+    pub dropdown_visible: bool
+    pub selected_text: Option<str>
+}
+
+pub struct BuiPdRecord {
+    pub running: bool
+    pub hwnd: u64
+    pub hwnd_parent: u64
+    pub flags: u32
+    pub title: str
+    pub line0: str
+    pub line1: str
+    pub line2: str
+    pub cancel_msg: str
+    pub cancelled: bool
+    pub completed: u64
+    pub total: u64
+    pub start_time_ms: u64
+    pub paused_at_ms: Option<u64>
+    pub paused_accum_ms: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct BuiAclSublist {
+    pub punk: u64
+    pub p_enum: u64
+    pub p_acl: u64
+}
+
+pub struct BuiAclMultiRecord {
+    pub objs: Vec<BuiAclSublist>
+    pub curr: u64
+}
+
+pub struct BuiAclIsfRecord {
+    pub options: u32
+    pub entries: Vec<str>
+    pub pos: u64
+}
+
+// --- Constructors & destructors ---
+
+pub fn bui_create_ac(mut st: WebXml1State, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = alloc_obj(mut st, OKIND_BUI_AC, [VT_BUI_AC2, VT_BUI_ACDD])
+    if base == 0u64 { return E_OUTOFMEMORY }
+    st.bui_acs.insert(base, BuiAcRecord {
+        hwnd_edit: 0u64
+        enum_string: 0u64
+        ac_list: 0u64
+        reg_key_path: .None
+        quick_complete: .None
+        enabled: true
+        options: ACO_AUTOSUGGEST
+        dropdown_visible: false
+        selected_text: .None
+    })
+    qi_and_release_new(mut st, base, riid, ppv)
+}
+
+pub fn bui_dispose_ac(mut st: WebXml1State, base: u64) needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    if st.bui_acs.remove(base) is .Some(rec) {
+        if rec.enum_string != 0u64 { let _ = com_release(mut st, rec.enum_string) }
+        if rec.ac_list != 0u64 { let _ = com_release(mut st, rec.ac_list) }
+    }
+}
+
+pub fn bui_create_pd(mut st: WebXml1State, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = alloc_obj(mut st, OKIND_BUI_PD, [VT_BUI_PD, VT_BUI_PD_OW])
+    if base == 0u64 { return E_OUTOFMEMORY }
+    st.bui_pds.insert(base, BuiPdRecord {
+        running: false
+        hwnd: 0u64
+        hwnd_parent: 0u64
+        flags: 0u32
+        title: ""
+        line0: ""
+        line1: ""
+        line2: ""
+        cancel_msg: ""
+        cancelled: false
+        completed: 0u64
+        total: 0u64
+        start_time_ms: 0u64
+        paused_at_ms: .None
+        paused_accum_ms: 0u64
+    })
+    qi_and_release_new(mut st, base, riid, ppv)
+}
+
+pub fn bui_create_aclm(mut st: WebXml1State, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = alloc_obj(mut st, OKIND_BUI_ACLM, [VT_BUI_ACLM_ENUM, VT_BUI_ACLM_ACL, VT_BUI_ACLM_MGR])
+    if base == 0u64 { return E_OUTOFMEMORY }
+    st.bui_aclms.insert(base, BuiAclMultiRecord { objs: [], curr: 0u64 })
+    qi_and_release_new(mut st, base, riid, ppv)
+}
+
+priv fn release_acl_sublist(mut st: WebXml1State, sub: BuiAclSublist) needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    if sub.p_acl != 0u64 { let _ = com_release(mut st, sub.p_acl) }
+    if sub.p_enum != 0u64 { let _ = com_release(mut st, sub.p_enum) }
+    if sub.punk != 0u64 { let _ = com_release(mut st, sub.punk) }
+}
+
+pub fn bui_dispose_aclm(mut st: WebXml1State, base: u64) needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    if st.bui_aclms.remove(base) is .Some(rec) {
+        for i in 0u64..rec.objs.len() { release_acl_sublist(mut st, rec.objs[i]) }
+    }
+}
+
+pub fn bui_create_isf(mut st: WebXml1State, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = alloc_obj(mut st, OKIND_BUI_ISF, [VT_BUI_ISF_ENUM, VT_BUI_ISF_ACL2])
+    if base == 0u64 { return E_OUTOFMEMORY }
+    st.bui_isfs.insert(base, BuiAclIsfRecord { options: 0u32, entries: [], pos: 0u64 })
+    qi_and_release_new(mut st, base, riid, ppv)
+}
+
+pub fn bui_create_cc(mut st: WebXml1State, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = alloc_obj(mut st, OKIND_BUI_CC, [VT_BUI_COMPCAT])
+    if base == 0u64 { return E_OUTOFMEMORY }
+    st.bui_ccs.insert(base, IRTIR_TASK_NOT_RUNNING)
+    qi_and_release_new(mut st, base, riid, ppv)
+}
+
+// --- AutoComplete / IAutoComplete2 / IAutoCompleteDropDown ---
+
+pub fn bui_ac_init(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_BUI_AC)
+    if base == 0u64 || a.rdx == 0u64 || a.r8 == 0u64 { return ret_i32(E_INVALIDARG) }
+    let punk_acl = a.r8
+    let new_enum = com_qi_guid(mut st, punk_acl, IID_IENUM_STRING)
+    if new_enum == 0u64 { return ret_i32(E_NOINTERFACE) }
+    let new_acl = com_qi_guid(mut st, punk_acl, IID_IAC_LIST)
+    let reg_key = read_wide_z_opt(a.r9, DEFAULT_MAX_STR_LEN)
+    let qc = read_wide_z_opt(a.arg(4u64), DEFAULT_MAX_STR_LEN)
+    let .Some(rec) = st.bui_acs.remove(base) else {
+        let _ = com_release(mut st, new_enum)
+        if new_acl != 0u64 { let _ = com_release(mut st, new_acl) }
+        return ret_i32(E_INVALIDARG)
+    }
+    let old_e = rec.enum_string
+    let old_a = rec.ac_list
+    rec.hwnd_edit = a.rdx
+    rec.reg_key_path = move reg_key
+    rec.quick_complete = move qc
+    rec.enum_string = new_enum
+    rec.ac_list = new_acl
+    st.bui_acs.insert(base, move rec)
+    if old_e != 0u64 { let _ = com_release(mut st, old_e) }
+    if old_a != 0u64 { let _ = com_release(mut st, old_a) }
+    ret_i32(S_OK)
+}
+
+pub fn bui_ac_enable(mut st: WebXml1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_BUI_AC)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.bui_acs.remove(base) else { return ret_i32(E_INVALIDARG) }
+    rec.enabled = low_u32(a.rdx) != 0u32
+    st.bui_acs.insert(base, move rec)
+    ret_i32(S_OK)
+}
+
+pub fn bui_ac_set_opts(mut st: WebXml1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_BUI_AC)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.bui_acs.remove(base) else { return ret_i32(E_INVALIDARG) }
+    rec.options = low_u32(a.rdx)
+    st.bui_acs.insert(base, move rec)
+    ret_i32(S_OK)
+}
+
+pub fn bui_ac_get_opts(st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    if a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_BUI_AC)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.bui_acs.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    wr_u32(a.rdx, rec.options)
+    ret_i32(S_OK)
+}
+
+pub fn bui_acdd_get_status(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_BUI_AC)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.bui_acs.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let vis = rec.dropdown_visible
+    let sel = rec.selected_text.clone()
+    if a.rdx != 0u64 && accessible_bytes(a.rdx, 4u64, true) {
+        wr_u32(a.rdx, if vis { 1u32 } else { 0u32 })
+    }
+    if a.r8 != 0u64 && accessible_bytes(a.r8, 8u64, true) {
+        let ptr = match sel {
+            .Some(s) => alloc_cotask_wstr(mut st, s)
+            .None => 0u64
+        }
+        wr_u64(a.r8, ptr)
+    }
+    ret_i32(S_OK)
+}
+
+pub fn bui_acdd_reset(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_BUI_AC)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let en = match st.bui_acs.get_view(base) {
+        .Some(rec) => rec.enum_string
+        .None => 0u64
+    }
+    if en != 0u64 {
+        let hr = match com_call_raw(mut st, en, 5u64, []) {
+            .Some(v) => low_u32(v).cast_signed()
+            .None => S_OK
+        }
+        return ret_i32(hr)
+    }
+    ret_i32(S_OK)
+}
+
+// --- IProgressDialog / IOleWindow ---
+
+pub fn bui_pd_start(mut st: WebXml1State, a: Win64Args) -> u64 needs { WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_BUI_PD)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let now = WebXml1Host.get_tick_count64()
+    let .Some(rec) = st.bui_pds.remove(base) else { return ret_i32(E_INVALIDARG) }
+    if !rec.running {
+        rec.running = true
+        rec.hwnd_parent = a.rdx
+        rec.hwnd = base
+        rec.flags = low_u32(a.r9)
+        rec.cancelled = false
+        rec.start_time_ms = now
+        rec.paused_at_ms = .None
+        rec.paused_accum_ms = 0u64
+    }
+    st.bui_pds.insert(base, move rec)
+    ret_i32(S_OK)
+}
+
+pub fn bui_pd_stop(mut st: WebXml1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_BUI_PD)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.bui_pds.remove(base) else { return ret_i32(E_INVALIDARG) }
+    rec.running = false
+    rec.hwnd = 0u64
+    st.bui_pds.insert(base, move rec)
+    ret_i32(S_OK)
+}
+
+pub fn bui_pd_set_title(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_BUI_PD)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let s = read_wide_z_opt(a.rdx, DEFAULT_MAX_STR_LEN) ?? ""
+    let .Some(rec) = st.bui_pds.remove(base) else { return ret_i32(E_INVALIDARG) }
+    rec.title = move s
+    st.bui_pds.insert(base, move rec)
+    ret_i32(S_OK)
+}
+
+pub fn bui_pd_has_cancelled(st: WebXml1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_BUI_PD)
+    if base == 0u64 { return ret_i32(WIN32_FALSE) }
+    match st.bui_pds.get_view(base) {
+        .Some(rec) => ret_bool(rec.cancelled)
+        .None => ret_i32(WIN32_FALSE)
+    }
+}
+
+pub fn bui_pd_set_prog64_vals(mut st: WebXml1State, iface: u64, completed: u64, total: u64) -> u64 needs {
+    WebXml1Host
+} {
+    let base = resolve_obj_base(st, iface, OKIND_BUI_PD)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let now = WebXml1Host.get_tick_count64()
+    let .Some(rec) = st.bui_pds.remove(base) else { return ret_i32(E_INVALIDARG) }
+    rec.completed = completed
+    rec.total = total
+    if (rec.flags & PROGDLG_AUTOTIME) != 0u32 && rec.start_time_ms != 0u64 && completed > 0u64 && total >= completed {
+        let elapsed = std.u64.saturating_sub(std.u64.saturating_sub(now, rec.start_time_ms), rec.paused_accum_ms)
+        let rem_ms = mul_div_u64(elapsed, total - completed, completed)
+        let rem_secs = rem_ms / 1000u64
+        if rem_secs >= 60u64 {
+            rec.line2 = "About ${u64_to_str(rem_secs / 60u64)} minutes remaining"
+        } else {
+            rec.line2 = "About ${u64_to_str(rem_secs)} seconds remaining"
+        }
+    }
+    st.bui_pds.insert(base, move rec)
+    ret_i32(S_OK)
+}
+
+pub fn bui_pd_set_line(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_BUI_PD)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let idx = wrapping_sub_u32(low_u32(a.rdx), 1u32)
+    let slot = if idx < 3u32 { idx } else { 0u32 }
+    let s = read_wide_z_opt(a.r8, DEFAULT_MAX_STR_LEN) ?? ""
+    let .Some(rec) = st.bui_pds.remove(base) else { return ret_i32(E_INVALIDARG) }
+    if slot == 0u32 { rec.line0 = move s } else if slot == 1u32 { rec.line1 = move s } else { rec.line2 = move s }
+    st.bui_pds.insert(base, move rec)
+    ret_i32(S_OK)
+}
+
+pub fn bui_pd_set_cancel_msg(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_BUI_PD)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let s = read_wide_z_opt(a.rdx, DEFAULT_MAX_STR_LEN) ?? ""
+    let .Some(rec) = st.bui_pds.remove(base) else { return ret_i32(E_INVALIDARG) }
+    rec.cancel_msg = move s
+    st.bui_pds.insert(base, move rec)
+    ret_i32(S_OK)
+}
+
+pub fn bui_pd_timer(mut st: WebXml1State, a: Win64Args) -> u64 needs { WebXml1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_BUI_PD)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let now = WebXml1Host.get_tick_count64()
+    let act = low_u32(a.rdx)
+    let .Some(rec) = st.bui_pds.remove(base) else { return ret_i32(E_INVALIDARG) }
+    if act == PDTIMER_RESET {
+        rec.start_time_ms = now
+        rec.paused_at_ms = .None
+        rec.paused_accum_ms = 0u64
+    } else if act == PDTIMER_PAUSE {
+        if rec.paused_at_ms.is_none() { rec.paused_at_ms = .Some(now) }
+    } else if act == PDTIMER_RESUME {
+        if rec.paused_at_ms is .Some(p) {
+            rec.paused_accum_ms = std.u64.saturating_add(rec.paused_accum_ms, std.u64.saturating_sub(now, p))
+            rec.paused_at_ms = .None
+        }
+    }
+    st.bui_pds.insert(base, move rec)
+    ret_i32(S_OK)
+}
+
+pub fn bui_pd_get_window(st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    if a.rdx == 0u64 || !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_BUI_PD)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let hwnd = match st.bui_pds.get_view(base) {
+        .Some(rec) => rec.hwnd
+        .None => 0u64
+    }
+    wr_u64(a.rdx, hwnd)
+    ret_i32(S_OK)
+}
+
+// --- ACLMulti (IEnumString + IACList + IObjMgr) ---
+
+pub fn bui_aclm_next(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_BUI_ACLM)
+    let rgelt = a.r8
+    let fetched = a.r9
+    if base == 0u64 || rgelt == 0u64 || !accessible_bytes(rgelt, 8u64, true) {
+        return ret_i32(E_INVALIDARG)
+    }
+    while true {
+        let .Some(rec) = st.bui_aclms.remove(base) else { return ret_i32(E_INVALIDARG) }
+        while rec.curr < rec.objs.len() && rec.objs[rec.curr].p_enum == 0u64 {
+            rec.curr += 1u64
+        }
+        let p_enum = if rec.curr < rec.objs.len() { rec.objs[rec.curr].p_enum } else { 0u64 }
+        st.bui_aclms.insert(base, move rec)
+        if p_enum == 0u64 {
+            if fetched != 0u64 && accessible_bytes(fetched, 4u64, true) { wr_u32(fetched, 0u32) }
+            wr_u64(rgelt, 0u64)
+            return ret_i32(S_FALSE)
+        }
+        let _ = com_add_ref(mut st, p_enum)
+        let hr = match com_call_raw(mut st, p_enum, 3u64, [1u64, rgelt, fetched]) {
+            .Some(v) => low_u32(v).cast_signed()
+            .None => S_FALSE
+        }
+        let _ = com_release(mut st, p_enum)
+        if hr != S_FALSE { return ret_i32(hr) }
+        if st.bui_aclms.remove(base) is .Some(rec2) {
+            if rec2.curr < rec2.objs.len() { rec2.curr += 1u64 }
+            st.bui_aclms.insert(base, move rec2)
+        } else {
+            return ret_i32(S_FALSE)
+        }
+    }
+    ret_i32(S_FALSE)
+}
+
+pub fn bui_aclm_reset(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_BUI_ACLM)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.bui_aclms.remove(base) else { return ret_i32(E_INVALIDARG) }
+    rec.curr = 0u64
+    let enums: Vec<u64> = []
+    for i in 0u64..rec.objs.len() {
+        let pe = rec.objs[i].p_enum
+        if pe != 0u64 { enums.push(pe) }
+    }
+    st.bui_aclms.insert(base, move rec)
+    for i in 0u64..enums.len() { let _ = com_call_raw(mut st, enums[i], 5u64, []) }
+    ret_i32(S_OK)
+}
+
+pub fn bui_aclm_clone(a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    wr_null_out(a.rdx)
+    ret_i32(E_OUTOFMEMORY)
+}
+
+pub fn bui_aclm_expand(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_BUI_ACLM)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let acls: Vec<u64> = []
+    if st.bui_aclms.get_view(base) is .Some(rec) {
+        for i in 0u64..rec.objs.len() {
+            let pa = rec.objs[i].p_acl
+            if pa != 0u64 { acls.push(pa) }
+        }
+    }
+    let res = S_OK
+    for i in 0u64..acls.len() {
+        res = match com_call_raw(mut st, acls[i], 3u64, [a.rdx]) {
+            .Some(v) => low_u32(v).cast_signed()
+            .None => S_OK
+        }
+    }
+    ret_i32(res)
+}
+
+pub fn bui_aclm_append(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_BUI_ACLM)
+    let obj = a.rdx
+    if base == 0u64 || obj == 0u64 { return ret_i32(E_FAIL) }
+    let _ = com_add_ref(mut st, obj)
+    let p_enum = com_qi_guid(mut st, obj, IID_IENUM_STRING)
+    let p_acl = com_qi_guid(mut st, obj, IID_IAC_LIST)
+    let sub = BuiAclSublist { punk: obj, p_enum, p_acl }
+    let .Some(rec) = st.bui_aclms.remove(base) else {
+        release_acl_sublist(mut st, sub)
+        return ret_i32(E_FAIL)
+    }
+    rec.objs.push(sub)
+    st.bui_aclms.insert(base, move rec)
+    ret_i32(S_OK)
+}
+
+pub fn bui_aclm_remove(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_BUI_ACLM)
+    let obj = a.rdx
+    if base == 0u64 { return ret_i32(E_FAIL) }
+    let .Some(rec) = st.bui_aclms.remove(base) else { return ret_i32(E_FAIL) }
+    let next_objs: Vec<BuiAclSublist> = []
+    let removed: Option<BuiAclSublist> = .None
+    let rem_idx: u64 = 0u64
+    for i in 0u64..rec.objs.len() {
+        let s = rec.objs[i]
+        if removed.is_none() && s.punk == obj {
+            removed = .Some(s)
+            rem_idx = i
+        } else {
+            next_objs.push(s)
+        }
+    }
+    if removed.is_some() && rec.curr > rem_idx { rec.curr -= 1u64 }
+    rec.objs = move next_objs
+    st.bui_aclms.insert(base, move rec)
+    match removed {
+        .Some(sub) => { release_acl_sublist(mut st, sub); ret_i32(S_OK) }
+        .None => ret_i32(E_FAIL)
+    }
+}
+
+// --- ACListISF (IEnumString + IACList + IACList2) ---
+
+pub fn bui_isf_next(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let celt = low_u32(a.rdx).to_u64()
+    let rgelt = a.r8
+    let fetched = a.r9
+    if fetched != 0u64 && accessible_bytes(fetched, 4u64, true) { wr_u32(fetched, 0u32) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_BUI_ISF)
+    if base == 0u64 || rgelt == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.bui_isfs.remove(base) else { return ret_i32(E_INVALIDARG) }
+    let avail = std.u64.saturating_sub(rec.entries.len(), rec.pos)
+    let take = min_u64(celt, avail)
+    let batch: Vec<str> = Vec.with_capacity(take)
+    for i in 0u64..take { batch.push(rec.entries[rec.pos + i].clone()) }
+    rec.pos += take
+    st.bui_isfs.insert(base, move rec)
+    if take > 0u64 && accessible_bytes(rgelt, take * 8u64, true) {
+        for i in 0u64..take {
+            let p = alloc_cotask_wstr(mut st, batch[i])
+            wr_u64(rgelt + i * 8u64, p)
+        }
+    }
+    if fetched != 0u64 && accessible_bytes(fetched, 4u64, true) { wr_u32(fetched, low_u32(take)) }
+    if take == celt { ret_i32(S_OK) } else { ret_i32(S_FALSE) }
+}
+
+pub fn bui_isf_skip(mut st: WebXml1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_BUI_ISF)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let celt = low_u32(a.rdx).to_u64()
+    let .Some(rec) = st.bui_isfs.remove(base) else { return ret_i32(E_INVALIDARG) }
+    let next = std.u64.saturating_add(rec.pos, celt)
+    let hr = if next > rec.entries.len() {
+        rec.pos = rec.entries.len()
+        S_FALSE
+    } else {
+        rec.pos = next
+        S_OK
+    }
+    st.bui_isfs.insert(base, move rec)
+    ret_i32(hr)
+}
+
+pub fn bui_isf_reset(mut st: WebXml1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_BUI_ISF)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.bui_isfs.remove(base) else { return ret_i32(E_INVALIDARG) }
+    rec.pos = 0u64
+    st.bui_isfs.insert(base, move rec)
+    ret_i32(S_OK)
+}
+
+pub fn bui_isf_clone(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let pp = a.rdx
+    if pp == 0u64 || !accessible_bytes(pp, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(pp, 0u64)
+    let base = resolve_obj_base(st, a.rcx, OKIND_BUI_ISF)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.bui_isfs.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let opts = rec.options
+    let pos = rec.pos
+    let copied: Vec<str> = Vec.with_capacity(rec.entries.len())
+    for i in 0u64..rec.entries.len() { copied.push(rec.entries[i].clone()) }
+    let nb = alloc_obj(mut st, OKIND_BUI_ISF, [VT_BUI_ISF_ENUM, VT_BUI_ISF_ACL2])
+    if nb == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    st.bui_isfs.insert(nb, BuiAclIsfRecord { options: opts, entries: move copied, pos })
+    wr_u64(pp, nb)
+    ret_i32(S_OK)
+}
+
+pub fn bui_isf_expand(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_BUI_ISF)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(win_dir) = read_wide_z_opt(a.rdx, DEFAULT_MAX_STR_LEN) else {
+        return ret_i32(E_INVALIDARG)
+    }
+    let entries: Vec<str> = []
+    if WebXml1Host.read_dir_names(win_dir) is .Handled(.Ok(names)) {
+        let pfx = str_trim_end_slashes(win_dir)
+        for i in 0u64..names.len() {
+            let full = "${pfx}\\${names[i]}"
+            entries.push(move full)
+        }
+        entries.sort_by { x, y => cmp_str_bytes(x, y) }
+    }
+    let .Some(rec) = st.bui_isfs.remove(base) else { return ret_i32(E_INVALIDARG) }
+    rec.entries = move entries
+    rec.pos = 0u64
+    st.bui_isfs.insert(base, move rec)
+    ret_i32(S_OK)
+}
+
+pub fn bui_isf_set_opts(mut st: WebXml1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_BUI_ISF)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.bui_isfs.remove(base) else { return ret_i32(E_INVALIDARG) }
+    rec.options = low_u32(a.rdx)
+    st.bui_isfs.insert(base, move rec)
+    ret_i32(S_OK)
+}
+
+pub fn bui_isf_get_opts(st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    if a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_BUI_ISF)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.bui_isfs.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    wr_u32(a.rdx, rec.options)
+    ret_i32(S_OK)
+}
+
+// --- CompCatCacheDaemon (IRunnableTask) ---
+
+pub fn bui_cc_set_state(mut st: WebXml1State, a: Win64Args, next: u32) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_BUI_CC)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    st.bui_ccs.insert(base, next)
+    ret_i32(S_OK)
+}
+
+pub fn bui_cc_is_running(st: WebXml1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_BUI_CC)
+    if base == 0u64 { return ret_u32(IRTIR_TASK_NOT_RUNNING) }
+    ret_u32(st.bui_ccs.lookup(base) ?? IRTIR_TASK_NOT_RUNNING)
+}
+
+// --- DLL Exports ---
+
+pub fn bui_dll_can_unload_now(st: WebXml1State) -> u64 {
+    if st.live_browseui == 0u32 && st.locks_browseui == 0u32 { ret_i32(S_OK) } else { ret_i32(S_FALSE) }
+}
+
+pub fn bui_dll_get_class_object(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let ppv = a.r8
+    if ppv == 0u64 || !accessible_bytes(ppv, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(ppv, 0u64)
+    let .Some(clsid) = read_guid_opt(a.rcx) else { return ret_i32(E_INVALIDARG) }
+    if a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
+    let cf: u8 = if clsid == CLSID_AUTO_COMPLETE {
+        CF_BUI_AC
+    } else if clsid == CLSID_ACL_MULTI {
+        CF_BUI_ACLM
+    } else if clsid == CLSID_AC_LIST_ISF {
+        CF_BUI_ISF
+    } else if clsid == CLSID_PROGRESS_DIALOG {
+        CF_BUI_PD
+    } else if clsid == CLSID_COMP_CAT_CACHE_DAEMON {
+        CF_BUI_CC
+    } else {
+        return ret_i32(CLASS_E_CLASSNOTAVAILABLE)
+    }
+    ret_i32(spawn_class_factory(mut st, cf, a.rdx, ppv))
+}
+
+pub fn bui_dll_get_version(a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    ret_i32(write_dll_version_info(a.rcx, 6u32, 0u32, 2900u32, 2u32))
+}

@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{cdosys,shdoclc,scrobj,msxml,msxml4}.rs.
+// Derived from Wine 11.23 / 12.0-rc2 dlls/{cdosys,shdoclc,scrobj,msxml,msxml4}/
+// (LGPL-2.1-or-later).
+// Copyright 2005 Jacek Caban
+// Copyright 2017 Nikolay Sivov
+// Copyright 2018 Andrey Gusev
+// Copyright 2019 Jacek Caban for CodeWeavers
+// Copyright the Wine project authors.
+
+/// `cdosys.dll`, `shdoclc.dll` (including canonical `ERROR.HTM` and resource
+/// string lookup), `scrobj.dll` (`Scriptlet.TypeLib` / `IGenScriptletTLib`),
+/// and `msxml.dll` / `msxml4.dll` forwarding entrypoints to the shared `msxml3`
+/// engine.
+namespace win32_t3_web_xml_1
+
+// ---------------------------------------------------------------------------
+// Shared DLLVERSIONINFO helper (`browseui.dll` and `shdoclc.dll`)
+// ---------------------------------------------------------------------------
+
+pub fn write_dll_version_info(
+    pdvi: u64,
+    major: u32,
+    minor: u32,
+    build: u32,
+    platform_id: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    if pdvi == 0u64 || !accessible_bytes(pdvi, 20u64, true) { return E_INVALIDARG }
+    let cb = rd_u32(pdvi)
+    if cb < 20u32 { return E_INVALIDARG }
+    wr_u32(pdvi + 0u64, cb)
+    wr_u32(pdvi + 4u64, major)
+    wr_u32(pdvi + 8u64, minor)
+    wr_u32(pdvi + 12u64, build)
+    wr_u32(pdvi + 16u64, platform_id)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// cdosys.dll
+// ---------------------------------------------------------------------------
+
+pub fn cdosys_dll_can_unload_now() -> u64 { ret_i32(S_OK) }
+
+pub fn cdosys_dll_get_class_object(a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let rclsid = a.rcx
+    let riid = a.rdx
+    let ppv = a.r8
+    if ppv == 0u64 || !accessible_bytes(ppv, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(ppv, 0u64)
+    if read_guid_opt(rclsid).is_none() { return ret_i32(E_INVALIDARG) }
+    let .Some(iid) = read_guid_opt(riid) else { return ret_i32(E_INVALIDARG) }
+    if iid != IID_IUNKNOWN && iid != IID_ICLASS_FACTORY && iid != IID_IDISPATCH {
+        return ret_i32(E_NOINTERFACE)
+    }
+    ret_i32(CLASS_E_CLASSNOTAVAILABLE)
+}
+
+// ---------------------------------------------------------------------------
+// shdoclc.dll (resource constants matching Wine 11.23 dlls/shdoclc/shdoclc.h)
+// ---------------------------------------------------------------------------
+
+pub const IDS_MESSAGE_BOX_TITLE: u32 = 2213u32
+pub const IDS_PRINT_HEADER_TEMPLATE: u32 = 8403u32
+pub const IDS_PRINT_FOOTER_TEMPLATE: u32 = 8404u32
+pub const IDR_BROWSE_CONTEXT_MENU: u32 = 24641u32
+
+pub const IDM_TRACETAGS: u32 = 6004u32
+pub const IDM_RESOURCEFAILURES: u32 = 6005u32
+pub const IDM_DUMPTRACKINGINFO: u32 = 6006u32
+pub const IDM_DEBUGBREAK: u32 = 6007u32
+pub const IDM_DEBUGVIEW: u32 = 6008u32
+pub const IDM_DUMPTREE: u32 = 6009u32
+pub const IDM_DUMPLINES: u32 = 6010u32
+pub const IDM_SAVEHTML: u32 = 6012u32
+pub const IDM_MEMORYMONITOR: u32 = 6013u32
+pub const IDM_PERFORMANCEMETERS: u32 = 6014u32
+pub const IDM_DUMPDISPLAYTREE: u32 = 6015u32
+pub const IDM_DUMPFORMATCACHES: u32 = 6016u32
+pub const IDM_DUMPLAYOUTRECTS: u32 = 6017u32
+pub const IDM_REFRESH: u32 = 6042u32
+
+/// Canonical `ERROR.HTM` resource payload.
+pub const SHDOCLC_ERROR_HTM: str = "<html><head><title>Navigation Canceled</title></head><body><h1>The page cannot be displayed</h1></body></html>"
+
+/// Look up a localized string resource ID in `shdoclc.dll`.
+pub fn load_shdoclc_resource_string(id: u32) -> Option<str> {
+    match id {
+        2213u32 => .Some("Internet Explorer")
+        8403u32 => .Some("&w&bPage &p of &P")
+        8404u32 => .Some("&u&b&d")
+        _ => .None
+    }
+}
+
+pub fn shdoclc_dll_can_unload_now() -> u64 { ret_i32(S_OK) }
+
+pub fn shdoclc_dll_get_class_object(a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let ppv = a.r8
+    if ppv == 0u64 || !accessible_bytes(ppv, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(ppv, 0u64)
+    if a.rcx == 0u64 || a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
+    ret_i32(CLASS_E_CLASSNOTAVAILABLE)
+}
+
+pub fn shdoclc_dll_get_version(a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    ret_i32(write_dll_version_info(a.rcx, 6u32, 0u32, 2900u32, 2u32))
+}
+
+// ---------------------------------------------------------------------------
+// scrobj.dll (`Scriptlet.TypeLib` / `IGenScriptletTLib`, 22 slots)
+// ---------------------------------------------------------------------------
+
+pub struct ScrTlibRecord {
+    pub urls: Vec<str>
+    pub path: str
+    pub doc: str
+    pub name: str
+    pub guid_str: str
+    pub major_version: u16
+    pub minor_version: u16
+}
+
+priv fn new_scr_tlib_record() -> ScrTlibRecord {
+    ScrTlibRecord {
+        urls: []
+        path: ""
+        doc: ""
+        name: ""
+        guid_str: ""
+        major_version: 0u16
+        minor_version: 0u16
+    }
+}
+
+pub fn scrobj_create_tlib(mut st: WebXml1State, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = alloc_obj(mut st, OKIND_SCR_TLIB, [VT_SCR_TLIB])
+    if base == 0u64 { return E_OUTOFMEMORY }
+    st.scr_tlibs.insert(base, new_scr_tlib_record())
+    let hr = qi_and_release_new(mut st, base, riid, ppv)
+    hr
+}
+
+pub fn scrobj_dll_can_unload_now(st: WebXml1State) -> u64 {
+    if st.live_scrobj == 0u32 && st.locks_scrobj == 0u32 { ret_i32(S_OK) } else { ret_i32(S_FALSE) }
+}
+
+pub fn scrobj_dll_get_class_object(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let ppv = a.r8
+    if ppv == 0u64 || !accessible_bytes(ppv, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(ppv, 0u64)
+    let .Some(clsid) = read_guid_opt(a.rcx) else { return ret_i32(E_INVALIDARG) }
+    if clsid != CLSID_SCRIPTLET_TYPELIB { return ret_i32(CLASS_E_CLASSNOTAVAILABLE) }
+    ret_i32(spawn_class_factory(mut st, CF_SCR_TLIB, a.rdx, ppv))
+}
+
+priv fn read_bstr_opt_str(va: u64) -> str needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    if va == 0u64 { "" } else { read_wide_z(va, DEFAULT_MAX_STR_LEN) }
+}
+
+pub fn scr_add_url(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_SCR_TLIB)
+    if base == 0u64 || a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
+    let url = read_wide_z(a.rdx, DEFAULT_MAX_STR_LEN)
+    let .Some(rec) = st.scr_tlibs.remove(base) else { return ret_i32(E_INVALIDARG) }
+    rec.urls.push(move url)
+    st.scr_tlibs.insert(base, move rec)
+    ret_i32(S_OK)
+}
+
+pub fn scr_put_str(mut st: WebXml1State, a: Win64Args, field: u8) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_SCR_TLIB)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let val = read_bstr_opt_str(a.rdx)
+    let .Some(rec) = st.scr_tlibs.remove(base) else { return ret_i32(E_INVALIDARG) }
+    match field {
+        0u8 => rec.path = move val
+        1u8 => rec.doc = move val
+        2u8 => rec.name = move val
+        _ => rec.guid_str = move val
+    }
+    st.scr_tlibs.insert(base, move rec)
+    ret_i32(S_OK)
+}
+
+pub fn scr_get_str(mut st: WebXml1State, a: Win64Args, field: u8) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_SCR_TLIB)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.scr_tlibs.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let val: str = match field {
+        0u8 => rec.path.clone()
+        1u8 => rec.doc.clone()
+        2u8 => rec.name.clone()
+        _ => rec.guid_str.clone()
+    }
+    ret_i32(write_bstr_out(mut st, a.rdx, val))
+}
+
+pub fn scr_put_u16(mut st: WebXml1State, a: Win64Args, is_major: bool) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_SCR_TLIB)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.scr_tlibs.remove(base) else { return ret_i32(E_INVALIDARG) }
+    if is_major { rec.major_version = low_u16(a.rdx) } else { rec.minor_version = low_u16(a.rdx) }
+    st.scr_tlibs.insert(base, move rec)
+    ret_i32(S_OK)
+}
+
+pub fn scr_get_u16(st: WebXml1State, a: Win64Args, is_major: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_SCR_TLIB)
+    if base == 0u64 || a.rdx == 0u64 || !accessible_bytes(a.rdx, 2u64, true) {
+        return ret_i32(E_POINTER)
+    }
+    let .Some(rec) = st.scr_tlibs.get_view(base) else { return ret_i32(E_POINTER) }
+    let v = if is_major { rec.major_version } else { rec.minor_version }
+    wr_u16(a.rdx, v)
+    ret_i32(S_OK)
+}
+
+pub fn scr_reset(mut st: WebXml1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_SCR_TLIB)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    st.scr_tlibs.insert(base, new_scr_tlib_record())
+    ret_i32(S_OK)
+}
+
+// ---------------------------------------------------------------------------
+// msxml.dll & msxml4.dll (direct delegation to shared msxml3 engine)
+// ---------------------------------------------------------------------------
+
+pub fn msxml_v1_v4_dll_can_unload_now(st: WebXml1State) -> u64 {
+    msxml3_dll_can_unload_now(st)
+}
+
+pub fn msxml_v1_v4_dll_get_class_object(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    msxml3_dll_get_class_object(mut st, a)
+}

@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/infosoft.rs.
+// Derived from Wine 11.23 dlls/infosoft/, include/indexsrv.idl, and
+// include/cierror.h (LGPL-2.1-or-later).
+// Copyright 2006 Mike McCormack
+// Copyright the Wine project authors.
+
+/// `infosoft.dll`: Language-Neutral Word Breaker COM server (`CLSID_wb_Neutral`
+/// exposing `IWordBreaker`, 7 vtable slots) with streaming `TEXT_SOURCE` buffer
+/// refill and `IWordSink::PutWord` tokenization.
+namespace win32_t3_web_xml_1
+
+@derive(Copy, Default, Eq, Show)
+pub struct WordBreakerRecord {
+    pub query_mode: bool = false
+    pub max_token_size: u32 = 0u32
+}
+
+priv fn is_unicode_punct(cp: u32) -> bool {
+    (cp >= 0x21u32 && cp <= 0x2Fu32)
+        || (cp >= 0x3Au32 && cp <= 0x40u32)
+        || (cp >= 0x5Bu32 && cp <= 0x60u32)
+        || (cp >= 0x7Bu32 && cp <= 0x7Eu32)
+        || (cp >= 0x00A1u32 && cp <= 0x00BFu32)
+        || (cp >= 0x2010u32 && cp <= 0x2027u32)
+        || (cp >= 0x2030u32 && cp <= 0x205Eu32)
+        || (cp >= 0x3001u32 && cp <= 0x3003u32)
+        || (cp >= 0x3008u32 && cp <= 0x301Fu32)
+        || (cp >= 0xFF01u32 && cp <= 0xFF0Fu32)
+        || (cp >= 0xFF1Au32 && cp <= 0xFF20u32)
+        || (cp >= 0xFF3Bu32 && cp <= 0xFF40u32)
+        || (cp >= 0xFF5Bu32 && cp <= 0xFF65u32)
+}
+
+priv fn is_word_delimiter(ch: u16) -> bool {
+    if ch == 0u16 { return true }
+    let cp = ch.to_u32()
+    if cp >= 0xD800u32 && cp <= 0xDFFFu32 { return false }
+    is_unicode_ws(cp) || is_unicode_punct(cp)
+}
+
+pub fn infosoft_create_wb(mut st: WebXml1State, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    if riid == 0u64 { return E_INVALIDARG }
+    let base = alloc_obj(mut st, OKIND_WB, [VT_WB])
+    if base == 0u64 { return E_OUTOFMEMORY }
+    st.word_breakers.insert(base, WordBreakerRecord {})
+    qi_and_release_new(mut st, base, riid, ppv)
+}
+
+pub fn infosoft_dll_can_unload_now(st: WebXml1State) -> u64 {
+    if st.live_infosoft == 0u32 && st.locks_infosoft == 0u32 { ret_i32(S_OK) } else { ret_i32(S_FALSE) }
+}
+
+pub fn infosoft_dll_get_class_object(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let ppv = a.r8
+    if ppv == 0u64 || !accessible_bytes(ppv, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(ppv, 0u64)
+    let .Some(clsid) = read_guid_opt(a.rcx) else { return ret_i32(E_INVALIDARG) }
+    if clsid != CLSID_WB_NEUTRAL { return ret_i32(CLASS_E_CLASSNOTAVAILABLE) }
+    if a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
+    ret_i32(spawn_class_factory(mut st, CF_WB, a.rdx, ppv))
+}
+
+pub fn wb_init(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_WB)
+    let pf_lic = a.r9
+    if base == 0u64 || pf_lic == 0u64 || !accessible_bytes(pf_lic, 4u64, true) {
+        return ret_i32(E_INVALIDARG)
+    }
+    st.word_breakers.insert(base, WordBreakerRecord {
+        query_mode: low_u32(a.rdx) != 0u32
+        max_token_size: low_u32(a.r8)
+    })
+    wr_i32(pf_lic, WIN32_FALSE)
+    ret_i32(S_OK)
+}
+
+priv fn wb_emit_word(
+    mut st: WebXml1State,
+    p_word_sink: u64,
+    p_ts: u64,
+    awc_buf: u64,
+    mut i_cur: u32,
+    len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    if len == 0u32 { return S_OK }
+    let start = i_cur
+    wr_u32(p_ts + 20u64, start)
+    let hr: i32 = if p_word_sink == 0u64 {
+        S_OK
+    } else {
+        let word_ptr = awc_buf + start.to_u64() * 2u64
+        match com_call_raw(mut st, p_word_sink, 3u64, [
+            len.to_u64(), word_ptr, len.to_u64(), start.to_u64(),
+        ]) {
+            .Some(v) => low_u32(v).cast_signed()
+            .None => E_POINTER
+        }
+    }
+    i_cur = std.u32.saturating_add(start, len)
+    wr_u32(p_ts + 20u64, i_cur)
+    hr
+}
+
+pub fn wb_break_text(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_WB)
+    let p_ts = a.rdx
+    let p_word_sink = a.r8
+    if base == 0u64 || p_ts == 0u64 || !accessible_bytes(p_ts, 24u64, true) {
+        return ret_i32(E_INVALIDARG)
+    }
+    let .Some(rec) = st.word_breakers.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let max_tok = rec.max_token_size
+    let mode: u8 = 0u8
+    let empty_refills: u32 = 0u32
+
+    while true {
+        if !accessible_bytes(p_ts, 24u64, true) { return ret_i32(E_INVALIDARG) }
+        let fill_fn = rd_u64(p_ts + 0u64)
+        let awc_buf = rd_u64(p_ts + 8u64)
+        let i_end = rd_u32(p_ts + 16u64)
+        let i_cur = rd_u32(p_ts + 20u64)
+        if i_cur > i_end { return ret_i32(E_INVALIDARG) }
+        if i_cur < i_end && awc_buf == 0u64 { return ret_i32(E_INVALIDARG) }
+
+        let len: u32 = 0u32
+        while std.u32.saturating_add(i_cur, len) < i_end {
+            let idx = (i_cur + len).to_u64()
+            let ch_va = awc_buf + idx * 2u64
+            if !accessible_bytes(ch_va, 2u64, false) { return ret_i32(E_INVALIDARG) }
+            let ch = rd_u16(ch_va)
+            if mode == 0u8 {
+                if is_word_delimiter(ch) {
+                    i_cur += 1u32
+                } else {
+                    mode = 1u8
+                }
+            } else if !is_word_delimiter(ch) {
+                len += 1u32
+                if max_tok > 0u32 && len >= max_tok {
+                    let hr = wb_emit_word(mut st, p_word_sink, p_ts, awc_buf, mut i_cur, len)
+                    if hr < 0i32 { return ret_i32(hr) }
+                    len = 0u32
+                }
+            } else {
+                let hr = wb_emit_word(mut st, p_word_sink, p_ts, awc_buf, mut i_cur, len)
+                if hr < 0i32 { return ret_i32(hr) }
+                len = 0u32
+                mode = 0u8
+            }
+        }
+        if len > 0u32 {
+            let hr = wb_emit_word(mut st, p_word_sink, p_ts, awc_buf, mut i_cur, len)
+            if hr < 0i32 { return ret_i32(hr) }
+            mode = 0u8
+        } else {
+            wr_u32(p_ts + 20u64, i_cur)
+        }
+        if fill_fn == 0u64 { break }
+        let fill_hr: i32 = match invoke_fn(mut st, fill_fn, [p_ts]) {
+            .Some(v) => low_u32(v).cast_signed()
+            .None => E_NOTIMPL
+        }
+        if fill_hr != S_OK { break }
+        if !accessible_bytes(p_ts, 24u64, false) { break }
+        let n_end = rd_u32(p_ts + 16u64)
+        let n_cur = rd_u32(p_ts + 20u64)
+        if n_cur >= n_end {
+            empty_refills += 1u32
+            if empty_refills > 16u32 { break }
+        } else {
+            empty_refills = 0u32
+        }
+    }
+    ret_i32(S_OK)
+}
+
+pub fn wb_compose_phrase(a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let pwc_noun = a.rdx
+    let cwc_noun = low_u32(a.r8)
+    let pwc_mod = a.r9
+    let cwc_mod = a.u32(4u64)
+    let pwc_phrase = a.arg(6u64)
+    let pcwc_phrase = a.arg(7u64)
+    if pcwc_phrase == 0u64 || !accessible_bytes(pcwc_phrase, 4u64, true) {
+        return ret_i32(E_INVALIDARG)
+    }
+    if (cwc_noun > 0u32 && pwc_noun == 0u64) || (cwc_mod > 0u32 && pwc_mod == 0u64) {
+        return ret_i32(E_INVALIDARG)
+    }
+    let sep: u32 = if cwc_noun > 0u32 && cwc_mod > 0u32 { 1u32 } else { 0u32 }
+    let .Some(t0) = checked_add_u32(cwc_mod, sep) else { return ret_i32(E_INVALIDARG) }
+    let .Some(needed) = checked_add_u32(t0, cwc_noun) else { return ret_i32(E_INVALIDARG) }
+    let cap = rd_u32(pcwc_phrase)
+    if pwc_phrase == 0u64 || cap < needed {
+        wr_u32(pcwc_phrase, needed)
+        return ret_i32(WBREAK_E_BUFFER_TOO_SMALL)
+    }
+    let .Some(need_bytes) = checked_mul64(needed.to_u64(), 2u64) else {
+        return ret_i32(E_INVALIDARG)
+    }
+    if !accessible_bytes(pwc_phrase, need_bytes, true) { return ret_i32(E_INVALIDARG) }
+    let pos: u64 = 0u64
+    for i in 0u64..cwc_mod.to_u64() {
+        wr_u16(pwc_phrase + pos * 2u64, rd_u16(pwc_mod + i * 2u64))
+        pos += 1u64
+    }
+    if sep != 0u32 {
+        wr_u16(pwc_phrase + pos * 2u64, 0x20u16)
+        pos += 1u64
+    }
+    for i in 0u64..cwc_noun.to_u64() {
+        wr_u16(pwc_phrase + pos * 2u64, rd_u16(pwc_noun + i * 2u64))
+        pos += 1u64
+    }
+    wr_u32(pcwc_phrase, needed)
+    ret_i32(S_OK)
+}
+
+pub fn wb_get_license(a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let pp = a.rdx
+    if pp == 0u64 || !accessible_bytes(pp, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(pp, 0u64)
+    ret_i32(S_OK)
+}

@@ -1,0 +1,929 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{dispex,jscript}.rs (shared ActiveScript
+// and IDispatchEx backing used by vbscript.rs).
+// Derived from Wine 11.23 dlls/{dispex,jscript}/, include/dispex.idl, and
+// include/activscp.idl (LGPL-2.1-or-later).
+// Copyright 2008 Jacek Caban for CodeWeavers
+// Copyright the Wine project authors.
+
+/// `ScriptVal`, `DispatchExStore`, `IDispatchEx` (15-slot), and multi-interface
+/// `ActiveScript` (`IActiveScript`, `IActiveScriptParse64`,
+/// `IActiveScriptProperty`, `IObjectSafety`) runtime supporting `vbscript.dll`.
+namespace win32_t3_web_xml_1
+
+pub const SCRIPTSTATE_UNINITIALIZED: i32 = 0i32
+pub const SCRIPTSTATE_STARTED: i32 = 1i32
+pub const SCRIPTSTATE_CONNECTED: i32 = 2i32
+pub const SCRIPTSTATE_DISCONNECTED: i32 = 3i32
+pub const SCRIPTSTATE_CLOSED: i32 = 4i32
+pub const SCRIPTSTATE_INITIALIZED: i32 = 5i32
+pub const SCRIPTTHREADSTATE_NOTINSCRIPT: i32 = 0i32
+pub const SCRIPTPROP_NAME: u32 = 0u32
+pub const SCRIPTPROP_MAJORVERSION: u32 = 1u32
+pub const SCRIPTPROP_MINORVERSION: u32 = 2u32
+pub const SCRIPTPROP_BUILDNUMBER: u32 = 3u32
+pub const SCRIPTPROP_INVOKEVERSIONING: u32 = 0x4000u32
+pub const SCRIPTTEXT_ISEXPRESSION: u32 = 0x20u32
+priv const SITE_GET_ITEM_INFO: u64 = 4u64
+priv const SITE_ON_STATE_CHANGE: u64 = 7u64
+priv const SITE_ON_ENTER_SCRIPT: u64 = 9u64
+priv const SITE_ON_LEAVE_SCRIPT: u64 = 10u64
+
+pub enum ScriptVal {
+    Empty
+    Null
+    Bool(bool)
+    Int(i32)
+    Float(f64)
+    Str(str)
+    Dispatch(u64)
+    Unknown(u64)
+}
+
+pub fn script_val_release(mut st: WebXml1State, v: ScriptVal) needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    match v {
+        .Dispatch(p) => if p != 0u64 { let _ = com_release(mut st, p) }
+        .Unknown(p) => if p != 0u64 { let _ = com_release(mut st, p) }
+        _ => {}
+    }
+}
+
+pub fn script_val_clone_addref(mut st: WebXml1State, v: ScriptVal) -> ScriptVal needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    match v {
+        .Empty => .Empty
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Int(n) => .Int(n)
+        .Float(f) => .Float(f)
+        .Str(s) => .Str(s.clone())
+        .Dispatch(p) => { if p != 0u64 { let _ = com_add_ref(mut st, p) }; .Dispatch(p) }
+        .Unknown(p) => { if p != 0u64 { let _ = com_add_ref(mut st, p) }; .Unknown(p) }
+    }
+}
+
+pub fn script_val_from_variant(mut st: WebXml1State, va: u64) -> ScriptVal needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    if va == 0u64 || !accessible_bytes(va, 16u64, false) { return .Empty }
+    let vt = rd_u16(va)
+    match vt {
+        0u16 => .Empty
+        1u16 => .Null
+        11u16 => .Bool(rd_u16(va + 8u64) != 0u16)
+        2u16 => .Int(u16_to_i16(rd_u16(va + 8u64)).to_i32())
+        3u16 => .Int(rd_i32(va + 8u64))
+        19u16 => {
+            let u = rd_u32(va + 8u64)
+            if u <= 0x7FFF_FFFFu32 { .Int(u.cast_signed()) } else { .Float(u.to_f64()) }
+        }
+        20u16 => {
+            let n = rd_u64(va + 8u64).cast_signed()
+            if n >= -2147483648i64 && n <= 2147483647i64 { .Int(n.to_i32()) } else { .Float(n.to_f64()) }
+        }
+        4u16 => .Float(std.f32.from_bits(rd_u32(va + 8u64)).to_f64())
+        5u16 => .Float(std.f64.from_bits(rd_u64(va + 8u64)))
+        8u16 => {
+            let b = rd_u64(va + 8u64)
+            .Str(if b == 0u64 { "" } else { read_wide_z(b, DEFAULT_MAX_STR_LEN) })
+        }
+        9u16 => {
+            let p = rd_u64(va + 8u64)
+            if p == 0u64 { .Null } else { let _ = com_add_ref(mut st, p); .Dispatch(p) }
+        }
+        13u16 => {
+            let p = rd_u64(va + 8u64)
+            if p == 0u64 { .Null } else { let _ = com_add_ref(mut st, p); .Unknown(p) }
+        }
+        _ => .Empty
+    }
+}
+
+pub fn script_val_write_variant(mut st: WebXml1State, v: ScriptVal, dst: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    if dst == 0u64 || !accessible_bytes(dst, 24u64, true) { return E_POINTER }
+    wr_zero(dst, 24u64)
+    match v {
+        .Empty => S_OK
+        .Null => { wr_u16(dst, VT_NULL); S_OK }
+        .Bool(b) => { wr_u16(dst, VT_BOOL); wr_i16(dst + 8u64, if b { VARIANT_TRUE } else { VARIANT_FALSE }); S_OK }
+        .Int(n) => { wr_u16(dst, VT_I4); wr_i32(dst + 8u64, n); S_OK }
+        .Float(f) => { wr_u16(dst, VT_R8); wr_u64(dst + 8u64, std.f64.to_bits(f)); S_OK }
+        .Str(s) => {
+            let b = alloc_bstr(mut st, s)
+            if b == 0u64 { return E_OUTOFMEMORY }
+            wr_u16(dst, VT_BSTR)
+            wr_u64(dst + 8u64, b)
+            S_OK
+        }
+        .Dispatch(p) => {
+            let _ = com_add_ref(mut st, p)
+            wr_u16(dst, VT_DISPATCH)
+            wr_u64(dst + 8u64, p)
+            S_OK
+        }
+        .Unknown(p) => {
+            let _ = com_add_ref(mut st, p)
+            wr_u16(dst, VT_UNKNOWN)
+            wr_u64(dst + 8u64, p)
+            S_OK
+        }
+    }
+}
+
+pub fn script_val_as_f64(v: ScriptVal) -> f64 {
+    match v {
+        .Empty | .Null => 0.0f64
+        .Bool(b) => if b { 1.0f64 } else { 0.0f64 }
+        .Int(n) => n.to_f64()
+        .Float(f) => f
+        .Str(s) => (try std.num.parse_f64(s.trim())).ok() ?? f64_nan()
+        .Dispatch(_) | .Unknown(_) => f64_nan()
+    }
+}
+
+pub fn script_val_as_bool(v: ScriptVal) -> bool {
+    match v {
+        .Empty | .Null => false
+        .Bool(b) => b
+        .Int(n) => n != 0i32
+        .Float(f) => f != 0.0f64 && !std.f64.is_nan(f)
+        .Str(s) => !s.is_empty()
+        .Dispatch(_) | .Unknown(_) => true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DispatchExStore (ref-counted by ActiveScript + IDispatchEx wrappers)
+// ---------------------------------------------------------------------------
+
+pub struct DispMember {
+    pub dispid: i32
+    pub name: str
+    pub value: ScriptVal
+    pub deleted: bool
+}
+
+pub struct DispatchExStore {
+    pub ref_count: u32
+    pub members: Vec<DispMember>
+    pub next_dispid: i32
+    pub case_insensitive_default: bool
+}
+
+pub struct ActiveScriptProp {
+    pub id: u32
+    pub val: ScriptVal
+}
+
+pub struct ActiveScriptRecord {
+    pub script_state: i32
+    pub site: u64
+    pub props: Vec<ActiveScriptProp>
+    pub owner_tid: u32
+    pub pending_code: Vec<str>
+    pub store_id: u32
+}
+
+priv fn store_find_idx(store: DispatchExStore, name: str, ci: bool) -> Option<u64> {
+    for i in 0u64..store.members.len() {
+        let m = store.members[i]
+        if !m.deleted {
+            if ci {
+                if eq_ascii_ci(m.name, name) { return .Some(i) }
+            } else if m.name == name {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+pub fn vbs_store_add_ref(mut st: WebXml1State, store_id: u32) {
+    if st.vbs_stores.remove(store_id) is .Some(s) {
+        s.ref_count = std.u32.saturating_add(s.ref_count, 1u32)
+        st.vbs_stores.insert(store_id, move s)
+    }
+}
+
+pub fn vbs_store_release(mut st: WebXml1State, store_id: u32) needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    if st.vbs_stores.remove(store_id) is .Some(s) {
+        if s.ref_count > 1u32 {
+            s.ref_count -= 1u32
+            st.vbs_stores.insert(store_id, move s)
+        } else {
+            let coms: Vec<u64> = []
+            for i in 0u64..s.members.len() {
+                match s.members[i].value {
+                    .Dispatch(p) => if p != 0u64 { coms.push(p) }
+                    .Unknown(p) => if p != 0u64 { coms.push(p) }
+                    _ => {}
+                }
+            }
+            for i in 0u64..coms.len() { let _ = com_release(mut st, coms[i]) }
+        }
+    }
+}
+
+pub fn vbs_store_set_by_name(mut st: WebXml1State, store_id: u32, name: str, move val: ScriptVal) needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let .Some(s) = st.vbs_stores.remove(store_id) else {
+        script_val_release(mut st, val)
+        return
+    }
+    let ci = s.case_insensitive_default
+    let old_com: u64 = 0u64
+    if store_find_idx(s, name, ci) is .Some(idx) {
+        let prev = s.members[idx]
+        match prev.value {
+            .Dispatch(p) => old_com = p
+            .Unknown(p) => old_com = p
+            _ => {}
+        }
+        s.members[idx] = DispMember { dispid: prev.dispid, name: prev.name.clone(), value: move val, deleted: false }
+    } else {
+        let id = s.next_dispid
+        s.next_dispid = std.i32.saturating_add(id, 1i32)
+        s.members.push(DispMember { dispid: id, name: name.clone(), value: move val, deleted: false })
+    }
+    st.vbs_stores.insert(store_id, move s)
+    if old_com != 0u64 { let _ = com_release(mut st, old_com) }
+}
+
+pub fn vbs_store_get_by_name(mut st: WebXml1State, store_id: u32, name: str) -> ScriptVal needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let .Some(s) = st.vbs_stores.get_view(store_id) else { return .Empty }
+    let ci = s.case_insensitive_default
+    let .Some(idx) = store_find_idx(s, name, ci) else { return .Empty }
+    let m = s.members[idx]
+    let com_ptr: u64 = 0u64
+    let is_disp = false
+    let res: ScriptVal = match m.value {
+        .Empty => .Empty
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Int(n) => .Int(n)
+        .Float(f) => .Float(f)
+        .Str(x) => .Str(x.clone())
+        .Dispatch(p) => { com_ptr = p; is_disp = true; .Dispatch(p) }
+        .Unknown(p) => { com_ptr = p; .Unknown(p) }
+    }
+    if com_ptr != 0u64 {
+        let _ = com_add_ref(mut st, com_ptr)
+        return if is_disp { .Dispatch(com_ptr) } else { .Unknown(com_ptr) }
+    }
+    move res
+}
+
+priv fn store_get_or_ensure(mut st: WebXml1State, store_id: u32, name: str, ensure: bool, ci: bool) -> Option<i32> {
+    let .Some(s) = st.vbs_stores.remove(store_id) else { return .None }
+    let out: Option<i32> = if store_find_idx(s, name, ci) is .Some(idx) {
+        .Some(s.members[idx].dispid)
+    } else if ensure {
+        let id = s.next_dispid
+        s.next_dispid = std.i32.saturating_add(id, 1i32)
+        s.members.push(DispMember { dispid: id, name: name.clone(), value: .Empty, deleted: false })
+        .Some(id)
+    } else {
+        .None
+    }
+    st.vbs_stores.insert(store_id, move s)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// IDispatchEx methods
+// ---------------------------------------------------------------------------
+
+priv fn create_dispex_for_store(mut st: WebXml1State, store_id: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let base = alloc_obj(mut st, OKIND_VBS_DISPEX, [VT_VBS_DISPEX])
+    if base == 0u64 { return 0u64 }
+    vbs_store_add_ref(mut st, store_id)
+    st.vbs_dispex.insert(base, store_id)
+    base
+}
+
+pub fn vbs_dispose_dispex(mut st: WebXml1State, base: u64) needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    if st.vbs_dispex.remove(base) is .Some(sid) { vbs_store_release(mut st, sid) }
+}
+
+pub fn vbs_dex_get_ids(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_VBS_DISPEX)
+    let names = a.r8
+    let cnames = low_u32(a.r9).to_u64()
+    let rgdispid = a.arg(5u64)
+    if base == 0u64 || rgdispid == 0u64 || (cnames > 0u64 && names == 0u64) {
+        return ret_i32(E_POINTER)
+    }
+    if cnames == 0u64 { return ret_i32(S_OK) }
+    let .Some(sid) = st.vbs_dispex.lookup(base) else { return ret_i32(E_POINTER) }
+    let ci = match st.vbs_stores.get_view(sid) {
+        .Some(s) => s.case_insensitive_default
+        .None => true
+    }
+    let hr = S_OK
+    for i in 0u64..cnames {
+        let np = if accessible_bytes(names + i * 8u64, 8u64, false) { rd_u64(names + i * 8u64) } else { 0u64 }
+        let nm = if np == 0u64 { "" } else { read_wide_z(np, DEFAULT_MAX_STR_LEN) }
+        if store_get_or_ensure(mut st, sid, nm, false, ci) is .Some(id) {
+            if accessible_bytes(rgdispid + i * 4u64, 4u64, true) { wr_i32(rgdispid + i * 4u64, id) }
+        } else {
+            if accessible_bytes(rgdispid + i * 4u64, 4u64, true) { wr_i32(rgdispid + i * 4u64, DISPID_UNKNOWN) }
+            hr = DISP_E_UNKNOWNNAME
+        }
+    }
+    ret_i32(hr)
+}
+
+pub fn vbs_dex_get_dispid(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_VBS_DISPEX)
+    let pid = a.r9
+    if base == 0u64 || pid == 0u64 || !accessible_bytes(pid, 4u64, true) { return ret_i32(E_POINTER) }
+    wr_i32(pid, DISPID_UNKNOWN)
+    if a.rdx == 0u64 { return ret_i32(DISP_E_UNKNOWNNAME) }
+    let .Some(sid) = st.vbs_dispex.lookup(base) else { return ret_i32(E_POINTER) }
+    let name = read_wide_z(a.rdx, DEFAULT_MAX_STR_LEN)
+    let grfdex = low_u32(a.r8)
+    let ensure = (grfdex & FDEX_NAME_ENSURE) != 0u32
+    let def_ci = match st.vbs_stores.get_view(sid) {
+        .Some(s) => s.case_insensitive_default
+        .None => true
+    }
+    let ci = if (grfdex & FDEX_NAME_CASE_SENSITIVE) != 0u32 { false }
+        else if (grfdex & FDEX_NAME_CASE_INSENSITIVE) != 0u32 { true }
+        else { def_ci }
+    match store_get_or_ensure(mut st, sid, name, ensure, ci) {
+        .Some(id) => { wr_i32(pid, id); ret_i32(S_OK) }
+        .None => ret_i32(DISP_E_UNKNOWNNAME)
+    }
+}
+
+pub fn vbs_dex_invoke_core(
+    mut st: WebXml1State,
+    iface: u64,
+    dispid: i32,
+    flags: u16,
+    params: u64,
+    result: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let base = resolve_obj_base(st, iface, OKIND_VBS_DISPEX)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(sid) = st.vbs_dispex.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    if (flags & (DISPATCH_PROPERTYPUT | DISPATCH_PROPERTYPUTREF)) != 0u16 {
+        if params == 0u64 || !accessible_bytes(params, 24u64, false) { return ret_i32(DISP_E_BADPARAMCOUNT) }
+        let rgvarg = rd_u64(params + 0u64)
+        let c_args = rd_u32(params + 16u64)
+        if c_args < 1u32 || rgvarg == 0u64 { return ret_i32(DISP_E_BADPARAMCOUNT) }
+        let nv = script_val_from_variant(mut st, rgvarg)
+        let .Some(s) = st.vbs_stores.remove(sid) else {
+            script_val_release(mut st, nv)
+            return ret_i32(DISP_E_MEMBERNOTFOUND)
+        }
+        let found = false
+        let old_com: u64 = 0u64
+        for i in 0u64..s.members.len() {
+            if !s.members[i].deleted && s.members[i].dispid == dispid {
+                let prev = s.members[i]
+                match prev.value {
+                    .Dispatch(p) => old_com = p
+                    .Unknown(p) => old_com = p
+                    _ => {}
+                }
+                s.members[i] = DispMember { dispid: prev.dispid, name: prev.name.clone(), value: move nv, deleted: false }
+                found = true
+                break
+            }
+        }
+        st.vbs_stores.insert(sid, move s)
+        if found {
+            if old_com != 0u64 { let _ = com_release(mut st, old_com) }
+            return ret_i32(S_OK)
+        }
+        return ret_i32(DISP_E_MEMBERNOTFOUND)
+    }
+    if (flags & (DISPATCH_PROPERTYGET | DISPATCH_METHOD)) != 0u16 {
+        let .Some(s) = st.vbs_stores.get_view(sid) else { return ret_i32(DISP_E_MEMBERNOTFOUND) }
+        let found = false
+        let snap: ScriptVal = .Empty
+        let com_ptr: u64 = 0u64
+        for i in 0u64..s.members.len() {
+            let m = s.members[i]
+            if !m.deleted && m.dispid == dispid {
+                found = true
+                snap = match m.value {
+                    .Empty => .Empty
+                    .Null => .Null
+                    .Bool(b) => .Bool(b)
+                    .Int(n) => .Int(n)
+                    .Float(f) => .Float(f)
+                    .Str(x) => .Str(x.clone())
+                    .Dispatch(p) => { com_ptr = p; .Dispatch(p) }
+                    .Unknown(p) => { com_ptr = p; .Unknown(p) }
+                }
+                break
+            }
+        }
+        if !found { return ret_i32(DISP_E_MEMBERNOTFOUND) }
+        if result != 0u64 {
+            let _ = com_ptr
+            return ret_i32(script_val_write_variant(mut st, snap, result))
+        }
+        return ret_i32(S_OK)
+    }
+    ret_i32(DISP_E_MEMBERNOTFOUND)
+}
+
+pub fn vbs_dex_del_name(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_VBS_DISPEX)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    if a.rdx == 0u64 { return ret_i32(S_OK) }
+    let .Some(sid) = st.vbs_dispex.lookup(base) else { return ret_i32(S_OK) }
+    let name = read_wide_z(a.rdx, DEFAULT_MAX_STR_LEN)
+    let grfdex = low_u32(a.r8)
+    let .Some(s) = st.vbs_stores.remove(sid) else { return ret_i32(S_OK) }
+    let ci = if (grfdex & FDEX_NAME_CASE_SENSITIVE) != 0u32 { false }
+        else if (grfdex & FDEX_NAME_CASE_INSENSITIVE) != 0u32 { true }
+        else { s.case_insensitive_default }
+    let old_com: u64 = 0u64
+    if store_find_idx(s, name, ci) is .Some(idx) {
+        let prev = s.members[idx]
+        match prev.value { .Dispatch(p) => old_com = p, .Unknown(p) => old_com = p, _ => {} }
+        s.members[idx] = DispMember { dispid: prev.dispid, name: prev.name.clone(), value: .Empty, deleted: true }
+    }
+    st.vbs_stores.insert(sid, move s)
+    if old_com != 0u64 { let _ = com_release(mut st, old_com) }
+    ret_i32(S_OK)
+}
+
+pub fn vbs_dex_del_id(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_VBS_DISPEX)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let dispid = low_u32(a.rdx).cast_signed()
+    let .Some(sid) = st.vbs_dispex.lookup(base) else { return ret_i32(S_OK) }
+    let .Some(s) = st.vbs_stores.remove(sid) else { return ret_i32(S_OK) }
+    let old_com: u64 = 0u64
+    for i in 0u64..s.members.len() {
+        if !s.members[i].deleted && s.members[i].dispid == dispid {
+            let prev = s.members[i]
+            match prev.value { .Dispatch(p) => old_com = p, .Unknown(p) => old_com = p, _ => {} }
+            s.members[i] = DispMember { dispid: prev.dispid, name: prev.name.clone(), value: .Empty, deleted: true }
+            break
+        }
+    }
+    st.vbs_stores.insert(sid, move s)
+    if old_com != 0u64 { let _ = com_release(mut st, old_com) }
+    ret_i32(S_OK)
+}
+
+pub fn vbs_dex_get_props(st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_VBS_DISPEX)
+    let pgrf = a.r9
+    if base == 0u64 || pgrf == 0u64 || !accessible_bytes(pgrf, 4u64, true) { return ret_i32(E_POINTER) }
+    let dispid = low_u32(a.rdx).cast_signed()
+    let fetch = low_u32(a.r8)
+    let exists = false
+    if st.vbs_dispex.lookup(base) is .Some(sid) {
+        if st.vbs_stores.get_view(sid) is .Some(s) {
+            for i in 0u64..s.members.len() {
+                if !s.members[i].deleted && s.members[i].dispid == dispid { exists = true; break }
+            }
+        }
+    }
+    if !exists { wr_u32(pgrf, 0u32); return ret_i32(DISP_E_MEMBERNOTFOUND) }
+    wr_u32(pgrf, (FDEX_PROP_CAN_GET | FDEX_PROP_CAN_PUT | FDEX_PROP_CAN_PUTREF | FDEX_PROP_DYNAMIC_TYPE) & fetch)
+    ret_i32(S_OK)
+}
+
+pub fn vbs_dex_get_name(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_VBS_DISPEX)
+    let pbstr = a.r8
+    if base == 0u64 || pbstr == 0u64 || !accessible_bytes(pbstr, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(pbstr, 0u64)
+    let dispid = low_u32(a.rdx).cast_signed()
+    let nm: Option<str> = .None
+    if st.vbs_dispex.lookup(base) is .Some(sid) {
+        if st.vbs_stores.get_view(sid) is .Some(s) {
+            for i in 0u64..s.members.len() {
+                if !s.members[i].deleted && s.members[i].dispid == dispid {
+                    nm = .Some(s.members[i].name.clone())
+                    break
+                }
+            }
+        }
+    }
+    let .Some(found) = nm else { return ret_i32(DISP_E_MEMBERNOTFOUND) }
+    ret_i32(write_bstr_out(mut st, pbstr, found))
+}
+
+pub fn vbs_dex_next_id(st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_VBS_DISPEX)
+    let pid = a.r9
+    if base == 0u64 || pid == 0u64 || !accessible_bytes(pid, 4u64, true) { return ret_i32(E_POINTER) }
+    let cur = low_u32(a.r8).cast_signed()
+    let next: Option<i32> = .None
+    if st.vbs_dispex.lookup(base) is .Some(sid) {
+        if st.vbs_stores.get_view(sid) is .Some(s) {
+            let saw = cur == DISPID_STARTENUM
+            for i in 0u64..s.members.len() {
+                let m = s.members[i]
+                if saw {
+                    if !m.deleted { next = .Some(m.dispid); break }
+                } else if m.dispid == cur {
+                    saw = true
+                }
+            }
+        }
+    }
+    match next {
+        .Some(n) => { wr_i32(pid, n); ret_i32(S_OK) }
+        .None => { wr_i32(pid, DISPID_UNKNOWN); ret_i32(S_FALSE) }
+    }
+}
+
+pub fn vbs_dex_ns_parent(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    if a.rdx == 0u64 || !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(a.rdx, 0u64)
+    ret_i32(S_OK)
+}
+
+// ---------------------------------------------------------------------------
+// ActiveScript (IActiveScript + Parse64 + Property + ObjectSafety)
+// ---------------------------------------------------------------------------
+
+pub fn vbs_create_engine(mut st: WebXml1State, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = alloc_obj(mut st, OKIND_VBS_SCRIPT, [VT_VBS_SCRIPT, VT_VBS_PARSE, VT_VBS_PROP, VT_VBS_SAFETY])
+    if base == 0u64 { return E_OUTOFMEMORY }
+    let sid = st.next_vbs_store_id
+    st.next_vbs_store_id = std.u32.saturating_add(sid, 1u32)
+    st.vbs_stores.insert(sid, DispatchExStore {
+        ref_count: 1u32
+        members: []
+        next_dispid: 1i32
+        case_insensitive_default: true
+    })
+    let tid = WebXml1Host.get_current_thread_id()
+    st.vbs_scripts.insert(base, ActiveScriptRecord {
+        script_state: SCRIPTSTATE_UNINITIALIZED
+        site: 0u64
+        props: []
+        owner_tid: tid
+        pending_code: []
+        store_id: sid
+    })
+    qi_and_release_new(mut st, base, riid, ppv)
+}
+
+pub fn vbs_dispose_script(mut st: WebXml1State, base: u64) needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    if st.vbs_scripts.remove(base) is .Some(rec) {
+        let coms: Vec<u64> = []
+        if rec.site != 0u64 { coms.push(rec.site) }
+        for i in 0u64..rec.props.len() {
+            match rec.props[i].val {
+                .Dispatch(p) => if p != 0u64 { coms.push(p) }
+                .Unknown(p) => if p != 0u64 { coms.push(p) }
+                _ => {}
+            }
+        }
+        let sid = rec.store_id
+        for i in 0u64..coms.len() { let _ = com_release(mut st, coms[i]) }
+        vbs_store_release(mut st, sid)
+    }
+}
+
+priv fn notify_site_state(mut st: WebXml1State, site: u64, ss: i32) needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    if site != 0u64 {
+        let _ = com_call_raw(mut st, site, SITE_ON_STATE_CHANGE, [ss.cast_unsigned().to_u64()])
+    }
+}
+
+pub fn vbs_as_set_site(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_VBS_SCRIPT)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let pass = a.rdx
+    if pass == 0u64 { return ret_i32(E_POINTER) }
+    let _ = com_add_ref(mut st, pass)
+    let .Some(rec) = st.vbs_scripts.remove(base) else {
+        let _ = com_release(mut st, pass)
+        return ret_i32(E_INVALIDARG)
+    }
+    if rec.script_state == SCRIPTSTATE_CLOSED {
+        st.vbs_scripts.insert(base, move rec)
+        let _ = com_release(mut st, pass)
+        return ret_i32(E_UNEXPECTED)
+    }
+    let old = rec.site
+    rec.site = pass
+    let changed = rec.script_state == SCRIPTSTATE_UNINITIALIZED
+    if changed { rec.script_state = SCRIPTSTATE_INITIALIZED }
+    st.vbs_scripts.insert(base, move rec)
+    if old != 0u64 { let _ = com_release(mut st, old) }
+    if changed { notify_site_state(mut st, pass, SCRIPTSTATE_INITIALIZED) }
+    ret_i32(S_OK)
+}
+
+pub fn vbs_as_get_site(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let ppv = a.r8
+    if ppv == 0u64 || !accessible_bytes(ppv, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(ppv, 0u64)
+    let base = resolve_obj_base(st, a.rcx, OKIND_VBS_SCRIPT)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let site = match st.vbs_scripts.get_view(base) { .Some(r) => r.site, .None => 0u64 }
+    if site == 0u64 { return ret_i32(S_FALSE) }
+    ret_i32(com_qi_raw_guid(mut st, site, a.rdx, ppv))
+}
+
+pub fn vbs_as_set_state(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_VBS_SCRIPT)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let ss = low_u32(a.rdx).cast_signed()
+    let .Some(rec) = st.vbs_scripts.remove(base) else { return ret_i32(E_INVALIDARG) }
+    if rec.script_state == SCRIPTSTATE_CLOSED {
+        st.vbs_scripts.insert(base, move rec)
+        return ret_i32(E_UNEXPECTED)
+    }
+    rec.script_state = ss
+    let site = rec.site
+    let sid = rec.store_id
+    let pending: Vec<str> = if ss == SCRIPTSTATE_STARTED || ss == SCRIPTSTATE_CONNECTED {
+        let p = move rec.pending_code
+        rec.pending_code = []
+        move p
+    } else {
+        []
+    }
+    st.vbs_scripts.insert(base, move rec)
+    notify_site_state(mut st, site, ss)
+    for i in 0u64..pending.len() {
+        if site != 0u64 { let _ = com_call_raw(mut st, site, SITE_ON_ENTER_SCRIPT, []) }
+        if eval_vbs_source(mut st, sid, pending[i]) is .Ok(v) { script_val_release(mut st, v) }
+        if site != 0u64 { let _ = com_call_raw(mut st, site, SITE_ON_LEAVE_SCRIPT, []) }
+    }
+    ret_i32(S_OK)
+}
+
+pub fn vbs_as_get_state(st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_VBS_SCRIPT)
+    if base == 0u64 || a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+    let ss = match st.vbs_scripts.get_view(base) { .Some(r) => r.script_state, .None => 0i32 }
+    wr_i32(a.rdx, ss)
+    ret_i32(S_OK)
+}
+
+pub fn vbs_as_close(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_VBS_SCRIPT)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.vbs_scripts.remove(base) else { return ret_i32(E_INVALIDARG) }
+    rec.script_state = SCRIPTSTATE_CLOSED
+    rec.pending_code = []
+    let old = rec.site
+    rec.site = 0u64
+    st.vbs_scripts.insert(base, move rec)
+    notify_site_state(mut st, old, SCRIPTSTATE_CLOSED)
+    if old != 0u64 { let _ = com_release(mut st, old) }
+    ret_i32(S_OK)
+}
+
+pub fn vbs_as_add_named(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_VBS_SCRIPT)
+    if base == 0u64 || a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
+    let name = read_wide_z(a.rdx, DEFAULT_MAX_STR_LEN)
+    let .Some(rec) = st.vbs_scripts.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let site = rec.site
+    let sid = rec.store_id
+    if site != 0u64 {
+        let (w_va, _) = alloc_heap_wstr(mut st, name)
+        let out_va = state_heap_alloc(mut st, 8u64, true)
+        if w_va != 0u64 && out_va != 0u64 {
+            let hr = com_call_hr(mut st, site, SITE_GET_ITEM_INFO, [w_va, 1u64, out_va, 0u64])
+            let unk = rd_u64(out_va)
+            if hr == S_OK && unk != 0u64 {
+                vbs_store_set_by_name(mut st, sid, name, .Unknown(unk))
+            }
+        }
+        if w_va != 0u64 { state_heap_free(mut st, w_va) }
+        if out_va != 0u64 { state_heap_free(mut st, out_va) }
+    }
+    ret_i32(S_OK)
+}
+
+pub fn vbs_as_get_disp(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_VBS_SCRIPT)
+    let pp = a.r8
+    if base == 0u64 || pp == 0u64 || !accessible_bytes(pp, 8u64, true) { return ret_i32(E_POINTER) }
+    let .Some(rec) = st.vbs_scripts.get_view(base) else { return ret_i32(E_POINTER) }
+    let sid = rec.store_id
+    let disp = create_dispex_for_store(mut st, sid)
+    wr_u64(pp, disp)
+    if disp == 0u64 { ret_i32(E_OUTOFMEMORY) } else { ret_i32(S_OK) }
+}
+
+pub fn vbs_as_get_cur_tid(st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_VBS_SCRIPT)
+    if base == 0u64 || a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+    let tid = match st.vbs_scripts.get_view(base) { .Some(r) => r.owner_tid, .None => 0u32 }
+    wr_u32(a.rdx, tid)
+    ret_i32(S_OK)
+}
+
+pub fn vbs_as_get_scr_tid(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    if a.r8 == 0u64 || !accessible_bytes(a.r8, 4u64, true) { return ret_i32(E_POINTER) }
+    wr_u32(a.r8, low_u32(a.rdx))
+    ret_i32(S_OK)
+}
+
+pub fn vbs_as_get_tid_state(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    if a.r8 == 0u64 || !accessible_bytes(a.r8, 4u64, true) { return ret_i32(E_POINTER) }
+    wr_i32(a.r8, SCRIPTTHREADSTATE_NOTINSCRIPT)
+    ret_i32(S_OK)
+}
+
+pub fn vbs_asp_init_new(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_VBS_SCRIPT)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(rec) = st.vbs_scripts.remove(base) else { return ret_i32(E_INVALIDARG) }
+    if rec.script_state == SCRIPTSTATE_CLOSED {
+        st.vbs_scripts.insert(base, move rec)
+        return ret_i32(E_UNEXPECTED)
+    }
+    let changed = rec.script_state == SCRIPTSTATE_UNINITIALIZED && rec.site != 0u64
+    if changed { rec.script_state = SCRIPTSTATE_INITIALIZED }
+    let site = rec.site
+    st.vbs_scripts.insert(base, move rec)
+    if changed { notify_site_state(mut st, site, SCRIPTSTATE_INITIALIZED) }
+    ret_i32(S_OK)
+}
+
+pub fn vbs_asp_add_scriptlet(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    if resolve_obj_base(st, a.rcx, OKIND_VBS_SCRIPT) == 0u64 { return ret_i32(E_INVALIDARG) }
+    let pbstr = a.arg(10u64)
+    if pbstr != 0u64 && accessible_bytes(pbstr, 8u64, true) {
+        let nm = if a.rdx == 0u64 { "scriptlet" } else { read_wide_z(a.rdx, DEFAULT_MAX_STR_LEN) }
+        wr_u64(pbstr, alloc_bstr(mut st, nm))
+    }
+    ret_i32(S_OK)
+}
+
+pub fn vbs_asp_parse_text(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let pvar_res = a.arg(8u64)
+    variant_init(pvar_res)
+    let base = resolve_obj_base(st, a.rcx, OKIND_VBS_SCRIPT)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    if a.rdx == 0u64 { return ret_i32(E_POINTER) }
+    let src = read_wide_z(a.rdx, DEFAULT_MAX_STR_LEN)
+    let flags = a.u32(7u64)
+    let .Some(rec) = st.vbs_scripts.remove(base) else { return ret_i32(E_INVALIDARG) }
+    if rec.script_state == SCRIPTSTATE_CLOSED {
+        st.vbs_scripts.insert(base, move rec)
+        return ret_i32(E_UNEXPECTED)
+    }
+    let run_now = (flags & SCRIPTTEXT_ISEXPRESSION) != 0u32
+        || rec.script_state == SCRIPTSTATE_STARTED
+        || rec.script_state == SCRIPTSTATE_CONNECTED
+        || pvar_res != 0u64
+    if !run_now { rec.pending_code.push(src.clone()) }
+    let site = rec.site
+    let sid = rec.store_id
+    st.vbs_scripts.insert(base, move rec)
+    if !run_now { return ret_i32(S_OK) }
+    if site != 0u64 { let _ = com_call_raw(mut st, site, SITE_ON_ENTER_SCRIPT, []) }
+    let eval_res = eval_vbs_source(mut st, sid, src)
+    if site != 0u64 { let _ = com_call_raw(mut st, site, SITE_ON_LEAVE_SCRIPT, []) }
+    match eval_res {
+        .Ok(val) => {
+            let hr = if pvar_res != 0u64 { script_val_write_variant(mut st, val, pvar_res) } else { S_OK }
+            script_val_release(mut st, val)
+            ret_i32(hr)
+        }
+        .Err(_) => ret_i32(SCRIPT_E_REPORTED)
+    }
+}
+
+pub fn vbs_prop_get(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_VBS_SCRIPT)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let var_val = a.r9
+    if var_val == 0u64 { return ret_i32(E_POINTER) }
+    let dw = low_u32(a.rdx)
+    let custom: Option<ScriptVal> = .None
+    if st.vbs_scripts.get_view(base) is .Some(rec) {
+        for i in 0u64..rec.props.len() {
+            if rec.props[i].id == dw {
+                custom = .Some(match rec.props[i].val {
+                    .Empty => .Empty, .Null => .Null, .Bool(b) => .Bool(b),
+                    .Int(n) => .Int(n), .Float(f) => .Float(f), .Str(s) => .Str(s.clone()),
+                    .Dispatch(p) => .Dispatch(p), .Unknown(p) => .Unknown(p),
+                })
+                break
+            }
+        }
+    }
+    if custom is .Some(cv) {
+        return ret_i32(script_val_write_variant(mut st, cv, var_val))
+    }
+    match dw {
+        0u32 => ret_i32(script_val_write_variant(mut st, .Str("VBScript"), var_val))
+        1u32 => ret_i32(script_val_write_variant(mut st, .Int(5i32), var_val))
+        2u32 => ret_i32(script_val_write_variant(mut st, .Int(8i32), var_val))
+        3u32 => ret_i32(script_val_write_variant(mut st, .Int(16384i32), var_val))
+        0x4000u32 => ret_i32(script_val_write_variant(mut st, .Int(2i32), var_val))
+        _ => { variant_init(var_val); ret_i32(E_NOTIMPL) }
+    }
+}
+
+pub fn vbs_prop_set(mut st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_VBS_SCRIPT)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let dw = low_u32(a.rdx)
+    let nv = script_val_from_variant(mut st, a.r9)
+    let .Some(rec) = st.vbs_scripts.remove(base) else {
+        script_val_release(mut st, nv)
+        return ret_i32(E_INVALIDARG)
+    }
+    let old_com: u64 = 0u64
+    let found_idx: Option<u64> = .None
+    for i in 0u64..rec.props.len() {
+        if rec.props[i].id == dw {
+            match rec.props[i].val { .Dispatch(p) => old_com = p, .Unknown(p) => old_com = p, _ => {} }
+            found_idx = .Some(i)
+            break
+        }
+    }
+    match found_idx {
+        .Some(idx) => rec.props[idx] = ActiveScriptProp { id: dw, val: move nv }
+        .None => rec.props.push(ActiveScriptProp { id: dw, val: move nv })
+    }
+    st.vbs_scripts.insert(base, move rec)
+    if old_com != 0u64 { let _ = com_release(mut st, old_com) }
+    ret_i32(S_OK)
+}
+
+pub fn vbs_safe_get(st: WebXml1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, WebXml1Host
+} {
+    if resolve_obj_base(st, a.rcx, OKIND_VBS_SCRIPT) == 0u64 { return ret_i32(E_INVALIDARG) }
+    if a.r8 != 0u64 && accessible_bytes(a.r8, 4u64, true) { wr_u32(a.r8, 3u32) }
+    if a.r9 != 0u64 && accessible_bytes(a.r9, 4u64, true) { wr_u32(a.r9, 3u32) }
+    ret_i32(S_OK)
+}
+
+pub fn vbs_safe_set(st: WebXml1State, a: Win64Args) -> u64 {
+    if resolve_obj_base(st, a.rcx, OKIND_VBS_SCRIPT) == 0u64 { ret_i32(E_INVALIDARG) } else { ret_i32(S_OK) }
+}
