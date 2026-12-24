@@ -1,0 +1,912 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/profile.rs and
+// crates/win32-rt/src/advapi32/registry_info.rs (`win31_ini_mappings`).
+// Adapted from Wine 12.0-rc2 dlls/kernel32/profile.c and tests/profile.c
+// (Copyright 1993 Miguel de Icaza, 1996 Alexandre Julliard, 2003 Stefan Leichter).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// File-backed INI profile APIs and `QueryWin31IniFilesMappedToRegistry`
+/// (27 `kernel32.dll` exports: 26 real + 1 partial).
+namespace win32_kernel32_f
+
+priv const PROFILE_MAX_BYTES: u64 = 0x7FFF_FFFFu64
+priv const REG_SZ: u32 = 1u32
+
+@derive(Copy, Eq, Show)
+priv enum ProfileEncoding {
+    Ansi
+    Utf8
+    Utf16Le
+    Utf16Be
+}
+
+priv struct ProfileEntry {
+    pub key: str
+    pub value: Option<str>
+}
+
+priv struct ProfileSection {
+    pub name: str
+    pub entries: Vec<ProfileEntry>
+}
+
+priv struct IniProfile {
+    pub encoding: ProfileEncoding
+    pub sections: Vec<ProfileSection>
+}
+
+priv fn ini_default() -> IniProfile {
+    IniProfile { encoding: .Ansi, sections: Vec.new() }
+}
+
+priv fn is_ini_space(b: u8) -> bool {
+    (b >= 9u8 && b <= 13u8) || b == 0x1Au8 || b == 32u8
+}
+
+priv fn trim_ini_both(s: str) -> str {
+    let a: u64 = 0u64
+    let b: u64 = s.len()
+    while a < b && is_ini_space(s.byte(a)) { a += 1u64 }
+    while b > a && is_ini_space(s.byte(b - 1u64)) { b -= 1u64 }
+    str_slice(s, a, b)
+}
+
+priv fn trim_ini_start(s: str) -> str {
+    let a: u64 = 0u64
+    while a < s.len() && is_ini_space(s.byte(a)) { a += 1u64 }
+    str_slice(s, a, s.len())
+}
+
+priv fn trim_ini_end(s: str) -> str {
+    let b: u64 = s.len()
+    while b > 0u64 && is_ini_space(s.byte(b - 1u64)) { b -= 1u64 }
+    str_slice(s, 0u64, b)
+}
+
+priv fn ini_same(a: str, b: str) -> bool {
+    if ascii_eq_ci(a, b) { return true }
+    let ua = win32_rt_base.utf8_to_utf16_units(a)
+    let ub = win32_rt_base.utf8_to_utf16_units(b)
+    if ua.len() != ub.len() { return false }
+    for i in 0u64..ua.len() {
+        if upcase_unit(ua[i]) != upcase_unit(ub[i]) { return false }
+    }
+    true
+}
+
+priv fn ini_unquote(value: str) -> str {
+    if value.len() >= 2u64 {
+        let first = value.byte(0u64)
+        let last = value.byte(value.len() - 1u64)
+        if (first == 39u8 || first == 34u8) && first == last {
+            return str_slice(value, 1u64, value.len() - 1u64)
+        }
+    }
+    value.clone()
+}
+
+priv fn decode_profile(bytes: [u8]) -> Result<IniProfile, u32> {
+    let encoding: ProfileEncoding = .Ansi
+    let text: str = ""
+    if bytes.len() >= 2u64
+        && ((bytes[0u64] == 0xFFu8 && bytes[1u64] == 0xFEu8)
+            || (bytes[0u64] == 0xFEu8 && bytes[1u64] == 0xFFu8))
+    {
+        let le = bytes[0u64] == 0xFFu8
+        if (bytes.len() % 2u64) != 0u64 { return .Err(ERROR_INVALID_DATA) }
+        let payload_len = bytes.len() - 2u64
+        let le_buf: Vec<u8> = Vec.with_capacity(payload_len)
+        let i: u64 = 2u64
+        while i < bytes.len() {
+            if le {
+                le_buf.push(bytes[i])
+                le_buf.push(bytes[i + 1u64])
+            } else {
+                le_buf.push(bytes[i + 1u64])
+                le_buf.push(bytes[i])
+            }
+            i += 2u64
+        }
+        encoding = if le { .Utf16Le } else { .Utf16Be }
+        match (try win32_rt_base.utf16le_to_utf8(le_buf.view_of())) {
+            .Ok(s) => { text = s }
+            .Err(_) => { return .Err(ERROR_INVALID_DATA) }
+        }
+    } else if bytes.len() >= 3u64 && bytes[0u64] == 0xEFu8 && bytes[1u64] == 0xBBu8 && bytes[2u64] == 0xBFu8 {
+        encoding = .Utf8
+        let tail = clone_bytes(bytes[3u64..bytes.len()])
+        match (try std.text.from_utf8(tail)) {
+            .Ok(s) => { text = s }
+            .Err(_) => { return .Err(ERROR_INVALID_DATA) }
+        }
+    } else {
+        encoding = .Ansi
+        let raw = clone_bytes(bytes)
+        match (try std.text.from_utf8(raw)) {
+            .Ok(s) => { text = s }
+            .Err(_) => { return .Err(ERROR_INVALID_DATA) }
+        }
+    }
+
+    // Trim trailing NULs; reject interior NULs.
+    let end = text.len()
+    while end > 0u64 && text.byte(end - 1u64) == 0u8 { end -= 1u64 }
+    let trimmed = str_slice(text, 0u64, end)
+    if str_contains_byte(trimmed, 0u8) {
+        return .Err(ERROR_INVALID_DATA)
+    }
+
+    let sections: Vec<ProfileSection> = Vec.new()
+    sections.push(ProfileSection { name: "", entries: Vec.new() })
+    let line_start: u64 = 0u64
+    let n = trimmed.len()
+    let pos: u64 = 0u64
+    while pos <= n {
+        let is_sep = pos == n || trimmed.byte(pos) == 13u8 || trimmed.byte(pos) == 10u8
+        if is_sep {
+            let line = trim_ini_both(str_slice(trimmed, line_start, pos))
+            line_start = pos + 1u64
+            if !line.is_empty() {
+                if line.byte(0u64) == 91u8 {
+                    if rfind_byte(line, 93u8) is .Some(rb) {
+                        if rb > 0u64 {
+                            let sname = trim_ini_both(str_slice(line, 1u64, rb))
+                            sections.push(ProfileSection { name: sname, entries: Vec.new() })
+                            pos += 1u64
+                            continue
+                        }
+                    }
+                }
+                let last_idx = sections.len() - 1u64
+                match split_once_byte(line, 61u8) {
+                    .Some((k, v)) => {
+                        sections[last_idx].entries.push(ProfileEntry {
+                            key: trim_ini_end(k)
+                            value: .Some(trim_ini_start(v))
+                        })
+                    }
+                    .None => {
+                        sections[last_idx].entries.push(ProfileEntry {
+                            key: line
+                            value: .None
+                        })
+                    }
+                }
+            }
+        }
+        pos += 1u64
+    }
+    .Ok(IniProfile { encoding, sections })
+}
+
+priv fn encode_profile(p: IniProfile) -> Vec<u8> {
+    let text = std.bytes.Bytes.new()
+    for si in 0u64..p.sections.len() {
+        let s = p.sections.get_view(si)
+        if s is .Some(sec) {
+            if !sec.name.is_empty() {
+                text.push_byte(91u8)
+                text.push_str(sec.name)
+                text.push_str("]\r\n")
+            }
+            for ei in 0u64..sec.entries.len() {
+                if sec.entries.get_view(ei) is .Some(ent) {
+                    text.push_str(ent.key)
+                    if ent.value is .Some(v) {
+                        text.push_byte(61u8)
+                        text.push_str(v)
+                    }
+                    text.push_str("\r\n")
+                }
+            }
+        }
+    }
+    let body = (try text.to_str()).ok() ?? ""
+    match p.encoding {
+        .Ansi => std.bytes.of_str(body)
+        .Utf8 => {
+            let out: Vec<u8> = Vec.with_capacity(body.len() + 3u64)
+            out.push(0xEFu8)
+            out.push(0xBBu8)
+            out.push(0xBFu8)
+            extend_bytes(mut out, std.bytes.of_str(body).view_of())
+            out
+        }
+        .Utf16Le => {
+            let units = win32_rt_base.utf8_to_utf16le(body)
+            let out: Vec<u8> = Vec.with_capacity(units.len() + 2u64)
+            out.push(0xFFu8)
+            out.push(0xFEu8)
+            extend_bytes(mut out, units.view_of())
+            out
+        }
+        .Utf16Be => {
+            let units = win32_rt_base.utf8_to_utf16le(body)
+            let out: Vec<u8> = Vec.with_capacity(units.len() + 2u64)
+            out.push(0xFEu8)
+            out.push(0xFFu8)
+            let i: u64 = 0u64
+            while i < units.len() {
+                out.push(units[i + 1u64])
+                out.push(units[i])
+                i += 2u64
+            }
+            out
+        }
+    }
+}
+
+priv fn profile_find_section(p: IniProfile, name: str) -> Option<u64> {
+    let target = trim_ini_both(name)
+    for i in 0u64..p.sections.len() {
+        if p.sections.get_view(i) is .Some(sec) {
+            if ini_same(sec.name, target) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn profile_ensure_section(mut p: IniProfile, name: str) -> u64 {
+    if profile_find_section(p, name) is .Some(i) { return i }
+    let idx = p.sections.len()
+    p.sections.push(ProfileSection { name: trim_ini_both(name), entries: Vec.new() })
+    idx
+}
+
+priv fn profile_get_value(p: IniProfile, name: str, key: str) -> Option<str> {
+    let .Some(si) = profile_find_section(p, name) else { return .None }
+    let target = trim_ini_both(key)
+    let .Some(sec) = p.sections.get_view(si) else { return .None }
+    for ei in 0u64..sec.entries.len() {
+        if sec.entries.get_view(ei) is .Some(ent) {
+            if ini_same(ent.key, target) {
+                if ent.value is .Some(v) { return .Some(v.clone()) }
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+priv fn profile_list(p: IniProfile, name: Option<str>, values: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    if name is .Some(sn) {
+        if profile_find_section(p, sn) is .Some(si) {
+            if p.sections.get_view(si) is .Some(sec) {
+                for ei in 0u64..sec.entries.len() {
+                    if sec.entries.get_view(ei) is .Some(ent) {
+                        let is_comment = !ent.key.is_empty() && ent.key.byte(0u64) == 59u8
+                        if is_comment || (!values && ent.value.is_none()) { continue }
+                        out.push_str(ent.key)
+                        if values {
+                            if ent.value is .Some(v) {
+                                out.push_byte(61u8)
+                                out.push_str(v)
+                            }
+                        }
+                        out.push_byte(0u8)
+                    }
+                }
+            }
+        }
+    } else {
+        for si in 0u64..p.sections.len() {
+            if p.sections.get_view(si) is .Some(sec) {
+                if !sec.name.is_empty() {
+                    out.push_str(sec.name)
+                    out.push_byte(0u8)
+                }
+            }
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn profile_remove_section(mut p: IniProfile, section: str) -> bool {
+    let .Some(idx) = profile_find_section(p, section) else { return false }
+    vec_remove_at(mut p.sections, idx)
+    true
+}
+
+priv fn profile_remove_entry(mut sec: ProfileSection, idx: u64) {
+    vec_remove_at(mut sec.entries, idx)
+}
+
+priv fn profile_set(mut p: IniProfile, section: str, key_opt: Option<str>, val_opt: Option<str>) -> bool {
+    let .Some(raw_key) = key_opt else {
+        return profile_remove_section(mut p, section)
+    }
+    let key = trim_ini_both(raw_key)
+    let found_sec: Option<u64> = profile_find_section(p, section)
+    let found_ent: Option<u64> = .None
+    if found_sec is .Some(si) {
+        if p.sections.get_view(si) is .Some(sec) {
+            for ei in 0u64..sec.entries.len() {
+                if sec.entries.get_view(ei) is .Some(ent) {
+                    if ini_same(ent.key, key) {
+                        found_ent = .Some(ei)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if val_opt is .Some(raw_v) {
+        let v = trim_ini_start(raw_v)
+        if found_sec is .Some(si) {
+            if found_ent is .Some(ei) {
+                if p.sections[si].entries[ei].value is .Some(cur) {
+                    if cur == v { return false }
+                }
+                p.sections[si].entries[ei].value = .Some(v)
+                return true
+            }
+        }
+        let si = profile_ensure_section(mut p, section)
+        p.sections[si].entries.push(ProfileEntry { key, value: .Some(v) })
+        true
+    } else {
+        if found_sec is .Some(si) {
+            if found_ent is .Some(ei) {
+                profile_remove_entry(mut p.sections[si], ei)
+                return true
+            }
+        }
+        false
+    }
+}
+
+/// Parse an in-memory INI snapshot using profile section rules (for sibling callers).
+pub fn section_from_bytes(bytes: [u8], section: str) -> Result<str, u32> {
+    let p = match decode_profile(bytes) {
+        .Ok(v) => move v
+        .Err(e) => { return .Err(e) }
+    }
+    .Ok(profile_list(p, .Some(section.clone()), true))
+}
+
+priv fn resolve_ini_path(filename: Option<str>) -> Result<str, u32> needs { Kernel32FHost } {
+    let name: str = match filename {
+        .Some(s) => s.clone()
+        .None => "win.ini"
+    }
+    if name.is_empty() || is_dos_device_name(name) || is_pipe_name(name) {
+        return .Err(ERROR_ACCESS_DENIED)
+    }
+    if str_contains_byte(name, 92u8) || str_contains_byte(name, 47u8) || str_contains_byte(name, 58u8) {
+        .Ok(name)
+    } else {
+        let wdir = Kernel32FHost.windows_dir()
+        .Ok("$wdir\\$name")
+    }
+}
+
+priv fn read_profile(filename: Option<str>) -> IniProfile needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let path = match resolve_ini_path(filename) {
+        .Ok(p) => p
+        .Err(e) => {
+            set_last_error(e)
+            return ini_default()
+        }
+    }
+    let file = match (try Kernel32FHost.vfs_read_file(path, PROFILE_MAX_BYTES)) {
+        .Ok(f) => move f
+        .Err(e) => {
+            set_last_error(e.code)
+            return ini_default()
+        }
+    }
+    match decode_profile(file.bytes.view_of()) {
+        .Ok(p) => move p
+        .Err(e) => {
+            set_last_error(e)
+            ini_default()
+        }
+    }
+}
+
+priv fn load_profile_for_edit(path: str) -> Result<(bool, IniProfile), u32> needs { Kernel32FHost } {
+    match (try Kernel32FHost.vfs_read_file(path, PROFILE_MAX_BYTES)) {
+        .Ok(f) => {
+            match decode_profile(f.bytes.view_of()) {
+                .Ok(p) => .Ok((true, move p))
+                .Err(e) => .Err(e)
+            }
+        }
+        .Err(e) => {
+            if e.code == ERROR_FILE_NOT_FOUND {
+                .Ok((false, ini_default()))
+            } else {
+                .Err(e.code)
+            }
+        }
+    }
+}
+
+priv fn commit_profile(path: str, existed: bool, p: IniProfile) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let bytes = encode_profile(p)
+    match (try Kernel32FHost.vfs_write_file(path, bytes.view_of(), !existed)) {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+priv fn profile_output(
+    out_va: u64,
+    cap: u32,
+    text: str,
+    wide: bool,
+    multi: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if out_va == 0u64 || cap == 0u32 { return 0u32 }
+    let cap_u64 = cap.to_u64()
+    let raw = encode_text_units_le(text, wide)
+    let width: u64 = if wide { 2u64 } else { 1u64 }
+    let unit_len = raw.len() / width
+    let cap_m1 = if cap_u64 > 0u64 { cap_u64 - 1u64 } else { 0u64 }
+    let clipped = multi && unit_len >= cap_m1
+    let n: u64 = if clipped {
+        if cap_u64 >= 2u64 { cap_u64 - 2u64 } else { 0u64 }
+    } else if unit_len < cap_m1 {
+        unit_len
+    } else {
+        cap_m1
+    }
+    let extra_nul: u64 = if clipped && n + 1u64 < cap_u64 { 2u64 } else { 1u64 }
+    let total_units = n + extra_nul
+    let staged: Vec<u8> = Vec.with_capacity(total_units * width)
+    for i in 0u64..(n * width) {
+        staged.push(raw[i])
+    }
+    push_zeros(mut staged, extra_nul * width)
+    if !buf_write(out_va, staged.view_of()) { return 0u32 }
+    n.to_u32()
+}
+
+priv fn profile_get_string(
+    section_va: u64,
+    entry_va: u64,
+    default_va: u64,
+    out_va: u64,
+    cap: u32,
+    filename_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if out_va == 0u64 || cap == 0u32 { return 0u32 }
+    let p = read_profile(guest_read_opt_text(filename_va, wide))
+    let .Some(section) = guest_read_opt_text(section_va, wide) else {
+        return profile_output(out_va, cap, profile_list(p, .None, false), wide, true)
+    }
+    let .Some(key) = guest_read_opt_text(entry_va, wide) else {
+        let names = profile_list(p, .Some(section), false)
+        if names.is_empty() {
+            let def = guest_read_opt_text(default_va, wide) ?? ""
+            return profile_output(out_va, cap, ini_unquote(def), wide, false)
+        }
+        return profile_output(out_va, cap, names, wide, true)
+    }
+    if profile_get_value(p, section, key) is .Some(val) {
+        return profile_output(out_va, cap, ini_unquote(val), wide, false)
+    }
+    let fallback = guest_read_opt_text(default_va, wide) ?? ""
+    let b = fallback.len()
+    while b > 0u64 && fallback.byte(b - 1u64) == 32u8 { b -= 1u64 }
+    let trimmed_def = str_slice(fallback, 0u64, b)
+    let def_str: str = if trimmed_def.is_empty() && !fallback.is_empty() { " " } else { trimmed_def }
+    profile_output(out_va, cap, ini_unquote(def_str), wide, false)
+}
+
+priv fn profile_get_section(
+    section_va: u64,
+    out_va: u64,
+    cap: u32,
+    filename_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if section_va == 0u64 || out_va == 0u64 {
+        return fail_u32(ERROR_INVALID_PARAMETER)
+    }
+    if cap == 0u32 { return 0u32 }
+    let p = read_profile(guest_read_opt_text(filename_va, wide))
+    let entries = profile_list(p, guest_read_opt_text(section_va, wide), true)
+    let width: u64 = if wide { 2u64 } else { 1u64 }
+    if entries.is_empty() && cap > 1u32 {
+        let nul = zero_vec(width)
+        let _ = buf_write(out_va + width, nul.view_of())
+    }
+    profile_output(out_va, cap, entries, wide, true)
+}
+
+priv fn profile_get_int(
+    section_va: u64,
+    entry_va: u64,
+    default_val: i32,
+    filename_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let p = read_profile(guest_read_opt_text(filename_va, wide))
+    let text: str = match guest_read_opt_text(section_va, wide) {
+        .None => profile_list(p, .None, false)
+        .Some(sec) => {
+            match guest_read_opt_text(entry_va, wide) {
+                .None => profile_list(p, .Some(sec), false)
+                .Some(key) => {
+                    match profile_get_value(p, sec, key) {
+                        .Some(v) => ini_unquote(v)
+                        .None => ""
+                    }
+                }
+            }
+        }
+    }
+    // Truncate to first NUL and at most 29 code units, matching Rust's 30-unit stack buffer.
+    let nul_pos: u64 = text.len()
+    for i in 0u64..text.len() {
+        if text.byte(i) == 0u8 {
+            nul_pos = i
+            break
+        }
+    }
+    let slice = str_slice(text, 0u64, nul_pos)
+    if slice.is_empty() { return default_val.cast_unsigned() }
+    let capped: str = if !wide && slice.len() > 29u64 {
+        str_slice(slice, 0u64, slice.floor_char_boundary(29u64))
+    } else if wide {
+        let u = win32_rt_base.utf8_to_utf16_units(slice)
+        if u.len() > 29u64 {
+            decode_utf16_units_lossy(u[0u64..29u64])
+        } else {
+            slice
+        }
+    } else {
+        slice
+    }
+    if capped.is_empty() { return default_val.cast_unsigned() }
+    rtl_str_to_u32(capped)
+}
+
+priv fn profile_write_string(
+    section_va: u64,
+    entry_va: u64,
+    value_opt: Option<str>,
+    filename_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let .Some(section) = guest_read_opt_text(section_va, wide) else {
+        if entry_va != 0u64 || value_opt.is_some() {
+            set_last_error(ERROR_FILE_NOT_FOUND)
+        }
+        return WIN32_FALSE
+    }
+    let path = match resolve_ini_path(guest_read_opt_text(filename_va, wide)) {
+        .Ok(p) => p
+        .Err(e) => { return fail_bool(e) }
+    }
+    let (existed, p) = match load_profile_for_edit(path) {
+        .Ok(pair) => move pair
+        .Err(e) => { return fail_bool(e) }
+    }
+    let entry_opt = guest_read_opt_text(entry_va, wide)
+    if !profile_set(mut p, section, entry_opt, value_opt) {
+        return WIN32_TRUE
+    }
+    commit_profile(path, existed, p)
+}
+
+priv fn profile_write_section(
+    section_va: u64,
+    lines_va: u64,
+    filename_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let .Some(section) = guest_read_opt_text(section_va, wide) else {
+        if lines_va != 0u64 { set_last_error(ERROR_INVALID_PARAMETER) }
+        return WIN32_FALSE
+    }
+    let path = match resolve_ini_path(guest_read_opt_text(filename_va, wide)) {
+        .Ok(p) => p
+        .Err(e) => { return fail_bool(e) }
+    }
+    if lines_va == 0u64 {
+        let (existed, p) = match load_profile_for_edit(path) {
+            .Ok(pair) => move pair
+            .Err(e) => { return fail_bool(e) }
+        }
+        if !profile_remove_section(mut p, section) { return WIN32_TRUE }
+        return commit_profile(path, existed, p)
+    }
+    let entries: Vec<ProfileEntry> = Vec.new()
+    let stride: u64 = if wide { 2u64 } else { 1u64 }
+    let cur = lines_va
+    while guest_accessible(cur, stride, false) {
+        let first_zero = if wide {
+            port_guest_mem.GuestMemSys.rd_u16(cur) == 0u16
+        } else {
+            port_guest_mem.GuestMemSys.rd_u8(cur) == 0u8
+        }
+        if first_zero { break }
+        let raw = match (try guest_read_terminated_bytes(cur, wide, DEFAULT_MAX_STR_LEN)) {
+            .Ok(b) => move b
+            .Err(e) => { return fail_bool(e.code) }
+        }
+        let units_len = raw.len() / stride
+        let line: str = if wide {
+            (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok() ?? ""
+        } else {
+            decode_utf8_lossy(raw.view_of())
+        }
+        if split_once_byte(line, 61u8) is .Some((k, v)) {
+            entries.push(ProfileEntry { key: trim_ini_both(k), value: .Some(trim_ini_start(v)) })
+        }
+        let .Ok(next) = (try port_bytes.checked_add_u64(cur, (units_len + 1u64) * stride)) else {
+            return fail_bool(ERROR_NOACCESS)
+        }
+        cur = next
+    }
+    let (existed, p) = match load_profile_for_edit(path) {
+        .Ok(pair) => move pair
+        .Err(e) => { return fail_bool(e) }
+    }
+    if entries.is_empty() && profile_find_section(p, section).is_none() {
+        return WIN32_TRUE
+    }
+    let si = profile_ensure_section(mut p, section)
+    p.sections[si].entries = move entries
+    commit_profile(path, existed, p)
+}
+
+@overflow(wrap)
+priv fn profile_write_struct(
+    section_va: u64,
+    entry_va: u64,
+    data_va: u64,
+    len: u32,
+    filename_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if data_va == 0u64 {
+        return profile_write_string(section_va, entry_va, .None, filename_va, wide)
+    }
+    if len > 0x7FFF_FFFDu32 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let bytes = match (try guest_read_checked(data_va, len.to_u64())) {
+        .Ok(b) => move b
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    let hex: str = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity((len.to_u64() + 1u64) * 2u64)
+    let sum: u8 = 0u8
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        sum = sum + b
+        out.push_byte(hex.byte(((b >> 4) & 0xFu8).to_u64()))
+        out.push_byte(hex.byte((b & 0xFu8).to_u64()))
+    }
+    out.push_byte(hex.byte(((sum >> 4) & 0xFu8).to_u64()))
+    out.push_byte(hex.byte((sum & 0xFu8).to_u64()))
+    let encoded = (try out.to_str()).ok() ?? ""
+    profile_write_string(section_va, entry_va, .Some(encoded), filename_va, wide)
+}
+
+@overflow(wrap)
+priv fn profile_get_struct(
+    section_va: u64,
+    entry_va: u64,
+    data_va: u64,
+    len: u32,
+    filename_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let .Some(section) = guest_read_opt_text(section_va, wide) else { return WIN32_FALSE }
+    let .Some(entry) = guest_read_opt_text(entry_va, wide) else { return WIN32_FALSE }
+    if data_va == 0u64 && len != 0u32 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let p = read_profile(guest_read_opt_text(filename_va, wide))
+    let .Some(raw_val) = profile_get_value(p, section, entry) else { return WIN32_FALSE }
+    let encoded = ini_unquote(raw_val)
+    let expected_len = 2u64 * (len.to_u64() + 1u64)
+    if encoded.len() != expected_len { return WIN32_FALSE }
+    let decoded: Vec<u8> = Vec.with_capacity(len.to_u64())
+    let sum: u8 = 0u8
+    for i in 0u64..(len.to_u64() + 1u64) {
+        let .Some(hi) = hex_nibble(encoded.byte(i * 2u64)) else { return WIN32_FALSE }
+        let .Some(lo) = hex_nibble(encoded.byte(i * 2u64 + 1u64)) else { return WIN32_FALSE }
+        let b = ((hi << 4) | lo).to_u8()
+        if i == len.to_u64() {
+            if b != sum { return WIN32_FALSE }
+        } else {
+            decoded.push(b)
+            sum = sum + b
+        }
+    }
+    if len > 0u32 && !buf_write(data_va, decoded.view_of()) {
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+pub fn get_private_profile_string_a(s: u64, e: u64, d: u64, o: u64, c: u32, f: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    profile_get_string(s, e, d, o, c, f, false)
+}
+pub fn get_profile_string_a(s: u64, e: u64, d: u64, o: u64, c: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    profile_get_string(s, e, d, o, c, 0u64, false)
+}
+pub fn get_private_profile_section_a(s: u64, o: u64, c: u32, f: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    profile_get_section(s, o, c, f, false)
+}
+pub fn get_profile_section_a(s: u64, o: u64, c: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    profile_get_section(s, o, c, 0u64, false)
+}
+pub fn get_private_profile_section_names_a(o: u64, c: u32, f: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    profile_get_string(0u64, 0u64, 0u64, o, c, f, false)
+}
+pub fn get_private_profile_int_a(s: u64, e: u64, d: i32, f: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    profile_get_int(s, e, d, f, false)
+}
+pub fn get_profile_int_a(s: u64, e: u64, d: i32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    profile_get_int(s, e, d, 0u64, false)
+}
+pub fn write_private_profile_string_a(s: u64, e: u64, v: u64, f: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    profile_write_string(s, e, guest_read_opt_text(v, false), f, false)
+}
+pub fn write_profile_string_a(s: u64, e: u64, v: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    profile_write_string(s, e, guest_read_opt_text(v, false), 0u64, false)
+}
+pub fn write_private_profile_section_a(s: u64, l: u64, f: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    profile_write_section(s, l, f, false)
+}
+pub fn write_profile_section_a(s: u64, l: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    profile_write_section(s, l, 0u64, false)
+}
+pub fn write_private_profile_struct_a(s: u64, e: u64, d: u64, l: u32, f: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    profile_write_struct(s, e, d, l, f, false)
+}
+pub fn get_private_profile_struct_a(s: u64, e: u64, d: u64, l: u32, f: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    profile_get_struct(s, e, d, l, f, false)
+}
+
+pub fn get_private_profile_string_w(s: u64, e: u64, d: u64, o: u64, c: u32, f: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    profile_get_string(s, e, d, o, c, f, true)
+}
+pub fn get_profile_string_w(s: u64, e: u64, d: u64, o: u64, c: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    profile_get_string(s, e, d, o, c, 0u64, true)
+}
+pub fn get_private_profile_section_w(s: u64, o: u64, c: u32, f: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    profile_get_section(s, o, c, f, true)
+}
+pub fn get_profile_section_w(s: u64, o: u64, c: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    profile_get_section(s, o, c, 0u64, true)
+}
+pub fn get_private_profile_section_names_w(o: u64, c: u32, f: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    profile_get_string(0u64, 0u64, 0u64, o, c, f, true)
+}
+pub fn get_private_profile_int_w(s: u64, e: u64, d: i32, f: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    profile_get_int(s, e, d, f, true)
+}
+pub fn get_profile_int_w(s: u64, e: u64, d: i32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    profile_get_int(s, e, d, 0u64, true)
+}
+pub fn write_private_profile_string_w(s: u64, e: u64, v: u64, f: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    profile_write_string(s, e, guest_read_opt_text(v, true), f, true)
+}
+pub fn write_profile_string_w(s: u64, e: u64, v: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    profile_write_string(s, e, guest_read_opt_text(v, true), 0u64, true)
+}
+pub fn write_private_profile_section_w(s: u64, l: u64, f: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    profile_write_section(s, l, f, true)
+}
+pub fn write_profile_section_w(s: u64, l: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    profile_write_section(s, l, 0u64, true)
+}
+pub fn write_private_profile_struct_w(s: u64, e: u64, d: u64, l: u32, f: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    profile_write_struct(s, e, d, l, f, true)
+}
+pub fn get_private_profile_struct_w(s: u64, e: u64, d: u64, l: u32, f: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    profile_get_struct(s, e, d, l, f, true)
+}
+
+priv fn ini_import_scope(ty: u32, data: [u8]) -> u32 {
+    if ty != REG_SZ || (data.len() % 2u64) != 0u64 || data.len() > 65536u64 {
+        return 0u32
+    }
+    let units: Vec<u16> = Vec.new()
+    let i: u64 = 0u64
+    while i < data.len() {
+        let u = rd16(data, i)
+        if u == 0u16 { break }
+        units.push(u)
+        i += 2u64
+    }
+    let .Some(target) = decode_utf16_units_strict(units.view_of()) else { return 0u32 }
+    let idx: u64 = 0u64
+    let saw_hash = false
+    while idx < target.len() {
+        let b = target.byte(idx)
+        if b == 33u8 || b == 64u8 || b == 35u8 {
+            if b == 35u8 { saw_hash = true }
+            idx += 1u64
+        } else {
+            break
+        }
+    }
+    if !saw_hash { return 0u32 }
+    let path = str_slice(target, idx, target.len())
+    if path.is_empty() || path.byte(0u64) == 92u8 { return 1u32 }
+    if path.len() >= 4u64 {
+        let pfx = str_slice(path, 0u64, 4u64)
+        let after_slash = path.len() > 4u64 && path.byte(4u64) == 92u8
+        if !after_slash {
+            if ascii_eq_ci(pfx, "USR:") { return 2u32 }
+            if ascii_eq_ci(pfx, "SYS:") { return 1u32 }
+        }
+    }
+    0u32
+}
+
+pub fn query_win31_ini_files_mapped_to_registry(
+    flags: u32,
+    buffer_va: u64,
+    capacity: u32,
+    used_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if used_va == 0u64 || !guest_accessible(used_va, 4u64, true) {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    let rows = match (try Kernel32FHost.reg_list_ini_mappings()) {
+        .Ok(r) => move r
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    let cap = capacity.to_u64()
+    let out: Vec<u16> = Vec.new()
+    for ri in 0u64..rows.len() {
+        let .Some(row) = rows.get_view(ri) else { continue }
+        let file: str = ""
+        let has_sec = false
+        let section: str = ""
+        if !row.rel_subkey.is_empty() {
+            match split_once_byte(row.rel_subkey, 92u8) {
+                .Some((f, s)) => {
+                    if str_contains_byte(s, 92u8) { continue }
+                    file = f
+                    has_sec = true
+                    section = s
+                }
+                .None => {
+                    file = row.rel_subkey.clone()
+                }
+            }
+        }
+        if row.rel_subkey.is_empty() && !row.value_name.is_empty() { continue }
+        if (flags & ini_import_scope(row.ty, row.data.view_of())) == 0u32 { continue }
+        let f0 = file
+        let f1: str = if has_sec { section } else { row.value_name.clone() }
+        let f2: str = if has_sec { row.value_name.clone() } else { "" }
+        let u0 = win32_rt_base.utf8_to_utf16_units(f0)
+        let u1 = win32_rt_base.utf8_to_utf16_units(f1)
+        let u2 = win32_rt_base.utf8_to_utf16_units(f2)
+        let need = u0.len() + 1u64 + u1.len() + 1u64 + u2.len() + 1u64
+        // Strict inequality matches BaseDllCheckInitFromIniFile.
+        if out.len() + need + 1u64 < cap {
+            for k in 0u64..u0.len() { out.push(u0[k]) }
+            out.push(0u16)
+            for k in 0u64..u1.len() { out.push(u1[k]) }
+            out.push(0u16)
+            for k in 0u64..u2.len() { out.push(u2[k]) }
+            out.push(0u16)
+        }
+    }
+    let count = (out.len() + 1u64).to_u32()
+    if !out.is_empty() {
+        out.push(0u16)
+        let raw = encode_u16_units_le(out.view_of())
+        if (try guest_write_checked(buffer_va, raw.view_of())).is_err() {
+            return fail_bool(ERROR_NOACCESS)
+        }
+    }
+    if (try guest_write_u32_checked(used_va, count)).is_err() {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    WIN32_TRUE
+}

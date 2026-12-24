@@ -1,0 +1,558 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/{module.rs,module/activation.rs,module/buffers.rs}.
+// Adapted from Wine 12.0-rc2 dlls/kernelbase/{loader.c,debug.c},
+// dlls/kernel32/{module.c,process.c}, and dlls/ntdll/loader.c
+// (Copyright 1993 Robert J. Amstadt, 1995, 1999, 2003, 2019 Alexandre Julliard,
+// 2002 Dmitry Timoshkov for CodeWeavers, 2004 Eric Pouech, 2006 Mike McCormack).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Module DLL search directories, `LoadPackagedLibrary`, PSAPI module helpers,
+/// resource enumeration wrappers, `FreeResource`, and activation context APIs
+/// (51 `kernel32.dll` exports; `GetFileMUIInfo`/`GetFileMUIPath` are in
+/// `mui.blood` and `*UpdateResource*` are in `res_update.blood`).
+namespace win32_kernel32_f
+
+pub const LOAD_LIBRARY_SEARCH_APPLICATION_DIR: u32 = 0x0000_0200u32
+pub const LOAD_LIBRARY_SEARCH_USER_DIRS: u32 = 0x0000_0400u32
+pub const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800u32
+pub const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000u32
+pub const VALID_DEFAULT_DLL_DIRECTORIES_MASK: u32 =
+    LOAD_LIBRARY_SEARCH_APPLICATION_DIR
+    | LOAD_LIBRARY_SEARCH_USER_DIRS
+    | LOAD_LIBRARY_SEARCH_SYSTEM32
+    | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+
+priv const DLL_DIRECTORY_MAX_UNITS: u64 = 32766u64
+
+// ---------------------------------------------------------------------------
+// DLL search-path state (`Set/GetDllDirectory`, `SetDefaultDllDirectories`,
+// `Add/RemoveDllDirectory` — 7 exports)
+// ---------------------------------------------------------------------------
+
+/// Snapshot current process-wide DLL search configuration for `port-runner`.
+pub fn dll_search_config(state: Kernel32FState) -> DllSearchConfig {
+    let added: Vec<str> = Vec.with_capacity(state.added_dll_dirs.len())
+    for i in 0u64..state.added_dll_dirs.len() {
+        if state.added_dll_dirs.get_view(i) is .Some(d) {
+            added.push(d.path.clone())
+        }
+    }
+    let legacy: Option<Option<str>> = match state.legacy_dll_dir {
+        .None => .None
+        .Some(.None) => .Some(.None)
+        .Some(.Some(s)) => .Some(.Some(s.clone()))
+    }
+    DllSearchConfig {
+        default_dirs_mask: state.default_dll_dirs_mask
+        legacy_dll_dir: move legacy
+        added_dirs: move added
+    }
+}
+
+priv fn read_dll_directory_arg(
+    addr: u64,
+    wide: bool,
+) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let limit = if wide { DLL_DIRECTORY_MAX_UNITS + 1u64 } else { 3u64 * DLL_DIRECTORY_MAX_UNITS + 1u64 }
+    let units = match (try guest_read_terminated_units(addr, wide, limit)) {
+        .Ok(u) => move u
+        .Err(e) => {
+            if e.code == ERROR_INSUFFICIENT_BUFFER {
+                return .Err(ERROR_FILENAME_EXCED_RANGE)
+            }
+            return .Err(e.code)
+        }
+    }
+    if units.len() > DLL_DIRECTORY_MAX_UNITS {
+        return .Err(ERROR_FILENAME_EXCED_RANGE)
+    }
+    .Ok(move units)
+}
+
+pub fn set_dll_directory_units(
+    mut state: Kernel32FState,
+    move dir: Option<Vec<u16>>,
+) -> i32 needs { Kernel32FHost } {
+    match dir {
+        .None => {
+            state.legacy_dll_dir = .None
+            state.legacy_dll_text = Vec.new()
+            WIN32_TRUE
+        }
+        .Some(units) => {
+            if units.len() > DLL_DIRECTORY_MAX_UNITS { return WIN32_FALSE }
+            if units.is_empty() {
+                state.legacy_dll_dir = .Some(.None)
+            } else {
+                let s = decode_utf16_units_lossy(units.view_of())
+                state.legacy_dll_dir = .Some(.Some(absolute_win_path(s)))
+            }
+            state.legacy_dll_text = move units
+            WIN32_TRUE
+        }
+    }
+}
+
+priv fn set_dll_directory_inner(
+    mut state: Kernel32FState,
+    addr: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let dir: Option<Vec<u16>> = if addr == 0u64 {
+        .None
+    } else {
+        match read_dll_directory_arg(addr, wide) {
+            .Ok(u) => .Some(move u)
+            .Err(e) => { return fail_bool(e) }
+        }
+    }
+    if set_dll_directory_units(mut state, move dir) == WIN32_FALSE {
+        return fail_bool(ERROR_FILENAME_EXCED_RANGE)
+    }
+    WIN32_TRUE
+}
+
+pub fn set_dll_directory_w(mut state: Kernel32FState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    set_dll_directory_inner(mut state, p, true)
+}
+
+pub fn set_dll_directory_a(mut state: Kernel32FState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    set_dll_directory_inner(mut state, p, false)
+}
+
+pub fn get_dll_directory_w(state: Kernel32FState, cap: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    buf_write_directory(state.legacy_dll_text.view_of(), out_va, true, cap)
+}
+
+pub fn get_dll_directory_a(state: Kernel32FState, cap: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    buf_write_directory(state.legacy_dll_text.view_of(), out_va, false, cap)
+}
+
+pub fn set_default_dll_directories(
+    mut state: Kernel32FState,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if flags == 0u32 || (flags & bnot32(VALID_DEFAULT_DLL_DIRECTORIES_MASK)) != 0u32 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    state.default_dll_dirs_mask = .Some(flags)
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+pub fn add_dll_directory(
+    mut state: Kernel32FState,
+    new_dir_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if new_dir_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let units = match read_dll_directory_arg(new_dir_va, true) {
+        .Ok(u) => move u
+        .Err(e) => {
+            set_last_error(e)
+            return 0u64
+        }
+    }
+    let raw = decode_utf16_units_lossy(units.view_of())
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || !is_absolute_win_path(trimmed) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let norm = normalize_win_path_str(trimmed)
+    let cookie = alloc_dll_dir_cookie(mut state)
+    state.added_dll_dirs.push(AddedDllDir { cookie, path: norm })
+    set_last_error(ERROR_SUCCESS)
+    cookie.to_u64()
+}
+
+pub fn remove_dll_directory(
+    mut state: Kernel32FState,
+    cookie_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if cookie_va == 0u64 || cookie_va > U32_MAX_U64 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let id = cookie_va.to_u32()
+    let found_idx: Option<u64> = .None
+    for i in 0u64..state.added_dll_dirs.len() {
+        if state.added_dll_dirs.get_view(i) is .Some(item) {
+            if item.cookie == id {
+                found_idx = .Some(i)
+                break
+            }
+        }
+    }
+    if found_idx is .Some(idx) {
+        vec_remove_at(mut state.added_dll_dirs, idx)
+        set_last_error(ERROR_SUCCESS)
+        WIN32_TRUE
+    } else {
+        fail_bool(ERROR_INVALID_PARAMETER)
+    }
+}
+
+pub fn load_packaged_library(
+    name_va: u64,
+    reserved: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0u64 || reserved != 0u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+    } else {
+        set_last_error(APPMODEL_ERROR_NO_PACKAGE)
+    }
+    0u64
+}
+
+pub fn free_resource(_h: u64) -> i32 {
+    WIN32_FALSE
+}
+
+// ---------------------------------------------------------------------------
+// PSAPI module queries & `K32*` aliases (17 exports)
+// ---------------------------------------------------------------------------
+
+priv fn process_module_path(
+    proc_h: u64,
+    hmod: u64,
+    basename: bool,
+) -> Result<str, u32> needs { Kernel32FHost } {
+    if hmod == 0u64 && !basename {
+        return match (try Kernel32FHost.loader_process_image(proc_h)) {
+            .Ok(s) => .Ok(s)
+            .Err(e) => .Err(e.code)
+        }
+    }
+    let pc = Kernel32FHost.check_process_handle(proc_h)
+    if pc != ERROR_SUCCESS { return .Err(pc) }
+    if !Kernel32FHost.loader_is_present() { return .Err(ERROR_INVALID_HANDLE) }
+    let base: u64 = if hmod == 0u64 {
+        let .Some(m) = Kernel32FHost.loader_main_module() else { return .Err(ERROR_INVALID_HANDLE) }
+        m
+    } else {
+        hmod
+    }
+    if !Kernel32FHost.loader_is_module_live(base) { return .Err(ERROR_INVALID_HANDLE) }
+    let .Some(path) = Kernel32FHost.loader_module_path(base) else { return .Err(ERROR_INVALID_HANDLE) }
+    if basename { .Ok(path_basename(path)) } else { .Ok(path) }
+}
+
+priv fn psapi_name_w(
+    proc_h: u64,
+    hmod: u64,
+    buf_va: u64,
+    size: u32,
+    basename: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if size == 0u32 { return 0u32 }
+    if buf_va == 0u64 { return fail_u32(ERROR_INVALID_PARAMETER) }
+    let path = match process_module_path(proc_h, hmod, basename) {
+        .Ok(p) => p
+        .Err(e) => { return fail_u32(e) }
+    }
+    let .Some((truncated, written)) = buf_write_path(path, buf_va, true, size) else { return 0u32 }
+    if truncated { size } else { written }
+}
+
+priv fn psapi_name_a(
+    proc_h: u64,
+    hmod: u64,
+    buf_va: u64,
+    size: u32,
+    basename: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if buf_va == 0u64 || size == 0u32 { return fail_u32(ERROR_INVALID_PARAMETER) }
+    let direct = !basename && proc_h == CURRENT_PROCESS_HANDLE
+    let path = match process_module_path(proc_h, hmod, basename) {
+        .Ok(p) => p
+        .Err(e) => { return fail_u32(if direct { ERROR_MOD_NOT_FOUND } else { e }) }
+    }
+    let .Some((truncated, written)) = buf_write_path(path, buf_va, false, size) else { return 0u32 }
+    if direct && truncated { set_last_error(ERROR_INSUFFICIENT_BUFFER) }
+    if truncated { size } else { written }
+}
+
+pub fn k32_get_module_file_name_ex_w(p: u64, h: u64, buf: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    psapi_name_w(p, h, buf, sz, false)
+}
+pub fn k32_get_module_file_name_ex_a(p: u64, h: u64, buf: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    psapi_name_a(p, h, buf, sz, false)
+}
+pub fn k32_get_module_base_name_w(p: u64, h: u64, buf: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    psapi_name_w(p, h, buf, sz, true)
+}
+pub fn k32_get_module_base_name_a(p: u64, h: u64, buf: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    psapi_name_a(p, h, buf, sz, true)
+}
+
+pub fn get_module_information(
+    proc_h: u64,
+    hmod: u64,
+    info_va: u64,
+    cb: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if cb < 24u32 { return fail_bool(ERROR_INSUFFICIENT_BUFFER) }
+    let pc = Kernel32FHost.check_process_handle(proc_h)
+    if pc != ERROR_SUCCESS { return fail_bool(pc) }
+    if !Kernel32FHost.loader_is_present() { return fail_bool(ERROR_INVALID_HANDLE) }
+    let base: u64 = if hmod == 0u64 {
+        let .Some(m) = Kernel32FHost.loader_main_module() else { return fail_bool(ERROR_INVALID_HANDLE) }
+        m
+    } else {
+        hmod
+    }
+    let .Some(info) = Kernel32FHost.loader_module_image_info(base) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    if info_va == 0u64 || !guest_accessible(info_va, 24u64, true) {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    // Preserve the 4 padding bytes at offset 12..16 of Win64 MODULEINFO.
+    let prefix = zero_vec(12u64)
+    for i in 0u64..8u64 { prefix[i] = ((base >> (i * 8u64)) & 0xFFu64).to_u8() }
+    set_u32_le(mut prefix, 8u64, info.size)
+    let entry = u64_le_bytes(info.entry)
+    if buf_write(info_va, prefix.view_of()) && buf_write(info_va + 16u64, entry.view_of()) {
+        WIN32_TRUE
+    } else {
+        WIN32_FALSE
+    }
+}
+
+priv fn write_module_list(
+    bases: [u64],
+    out_va: u64,
+    cb: u32,
+    needed_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let bytes: u32 = 0u32
+    for i in 0u64..bases.len() {
+        if bytes > 0xFFFF_FFF7u32 { return fail_bool(ERROR_BAD_LENGTH) }
+        let next = bytes + 8u32
+        if next <= cb {
+            let b = u64_le_bytes(bases[i])
+            let .Ok(dst) = (try port_bytes.checked_add_u64(out_va, bytes.to_u64())) else {
+                return fail_bool(ERROR_NOACCESS)
+            }
+            if !buf_write(dst, b.view_of()) { return WIN32_FALSE }
+        }
+        bytes = next
+    }
+    let nb = u32_le_bytes(bytes)
+    if buf_write(needed_va, nb.view_of()) { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+pub fn k32_enum_process_modules_ex(
+    proc_h: u64,
+    out_va: u64,
+    cb: u32,
+    needed_va: u64,
+    filter: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let pc = Kernel32FHost.check_process_handle(proc_h)
+    if pc != ERROR_SUCCESS { return fail_bool(pc) }
+    if (filter & bnot32(3u32)) != 0u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if cb != 0u32 && out_va == 0u64 { return fail_bool(ERROR_NOACCESS) }
+    if filter == 1u32 {
+        let empty: Vec<u64> = Vec.new()
+        return write_module_list(empty.view_of(), out_va, cb, needed_va)
+    }
+    if !Kernel32FHost.loader_is_present() { return fail_bool(ERROR_MOD_NOT_FOUND) }
+    let bases: Vec<u64> = Vec.new()
+    let main_mod = Kernel32FHost.loader_main_module()
+    if main_mod is .Some(m) {
+        if Kernel32FHost.loader_is_module_live(m) { bases.push(m) }
+    }
+    let loaded = Kernel32FHost.loader_loaded_modules()
+    for i in 0u64..loaded.len() {
+        let b = loaded[i]
+        let is_main = if main_mod is .Some(m) { b == m } else { false }
+        if !is_main && Kernel32FHost.loader_is_module_live(b) {
+            bases.push(b)
+        }
+    }
+    write_module_list(bases.view_of(), out_va, cb, needed_va)
+}
+
+pub fn k32_enum_process_modules(p: u64, out: u64, cb: u32, needed: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    k32_enum_process_modules_ex(p, out, cb, needed, 0u32)
+}
+
+pub fn k32_get_mapped_file_name_w(
+    proc_h: u64,
+    addr: u64,
+    buf_va: u64,
+    size: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if buf_va == 0u64 || size == 0u32 { return fail_u32(ERROR_INVALID_PARAMETER) }
+    let path = match (try Kernel32FHost.loader_mapped_file_name(proc_h, addr)) {
+        .Ok(p) => p
+        .Err(e) => { return fail_u32(e.code) }
+    }
+    let .Some((truncated, written)) = buf_write_path(path, buf_va, true, size) else { return 0u32 }
+    if truncated {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return win32_rt_base.utf16_code_unit_len(path).to_u32()
+    }
+    written
+}
+
+pub fn k32_get_mapped_file_name_a(
+    proc_h: u64,
+    addr: u64,
+    buf_va: u64,
+    size: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if buf_va == 0u64 || size == 0u32 { return fail_u32(ERROR_INVALID_PARAMETER) }
+    let path = match (try Kernel32FHost.loader_mapped_file_name(proc_h, addr)) {
+        .Ok(p) => p
+        .Err(e) => { return fail_u32(e.code) }
+    }
+    let .Some((truncated, written)) = buf_write_path(path, buf_va, false, size) else { return 0u32 }
+    if truncated { size } else { written }
+}
+
+// ---------------------------------------------------------------------------
+// Activation contexts (`module.rs` + `module/activation.rs` — 13 exports)
+// ---------------------------------------------------------------------------
+
+pub fn create_actctx_w(desc_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    match (try Kernel32FHost.actctx_create(desc_va, true)) {
+        .Ok(h) => h
+        .Err(e) => {
+            set_last_error(ntstatus_to_win32_no_teb(e.status))
+            INVALID_HANDLE_VALUE
+        }
+    }
+}
+
+pub fn create_actctx_a(desc_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    match (try Kernel32FHost.actctx_create(desc_va, false)) {
+        .Ok(h) => h
+        .Err(e) => {
+            set_last_error(ntstatus_to_win32_no_teb(e.status))
+            INVALID_HANDLE_VALUE
+        }
+    }
+}
+
+pub fn add_ref_actctx(h: u64) needs { Kernel32FHost } {
+    Kernel32FHost.actctx_add_ref(h)
+}
+
+pub fn release_actctx(h: u64) needs { Kernel32FHost } {
+    Kernel32FHost.actctx_release(h)
+}
+
+pub fn activate_actctx(h: u64, cookie_out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if cookie_out_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    nt_success_bool(Kernel32FHost.actctx_activate(0u32, h, cookie_out_va))
+}
+
+pub fn deactivate_actctx(flags: u32, cookie: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if Kernel32FHost.actctx_deactivate(flags, cookie) != STATUS_SUCCESS {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    WIN32_TRUE
+}
+
+pub fn get_current_actctx(out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if out_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    nt_success_bool(Kernel32FHost.actctx_get_current(out_va))
+}
+
+pub fn find_actctx_section_guid(
+    flags: u32,
+    ext_va: u64,
+    section: u32,
+    key_va: u64,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    nt_success_bool(Kernel32FHost.actctx_find_section_guid(flags, ext_va, section, key_va, info_va))
+}
+
+priv fn find_actctx_section_string_inner(
+    mut state: Kernel32FState,
+    flags: u32,
+    ext_va: u64,
+    section: u32,
+    key_va: u64,
+    wide: bool,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if info_va == 0u64 || key_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let units = match (try guest_read_terminated_units(key_va, wide, 32767u64)) {
+        .Ok(u) => move u
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    let byte_len = (units.len() * 2u64).to_u16()
+    let raw = encode_u16_units_le(units.view_of())
+    push_u16_le(mut raw, 0u16)
+    let buf_va = alloc_scratch_bytes(mut state, raw.view_of())
+    if buf_va == 0u64 { return fail_bool(ERROR_NOT_ENOUGH_MEMORY) }
+    let us = zero_vec(16u64)
+    set_u16_le(mut us, 0u64, byte_len)
+    set_u16_le(mut us, 2u64, byte_len + 2u16)
+    for i in 0u64..8u64 { us[8u64 + i] = ((buf_va >> (i * 8u64)) & 0xFFu64).to_u8() }
+    let us_va = alloc_scratch_bytes(mut state, us.view_of())
+    if us_va == 0u64 {
+        free_scratch(mut state, buf_va)
+        return fail_bool(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let st = Kernel32FHost.actctx_find_section_string(flags, ext_va, section, us_va, info_va)
+    free_scratch(mut state, us_va)
+    free_scratch(mut state, buf_va)
+    nt_success_bool(st)
+}
+
+pub fn find_actctx_section_string_w(
+    mut state: Kernel32FState,
+    flags: u32,
+    ext_va: u64,
+    section: u32,
+    key_va: u64,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    find_actctx_section_string_inner(mut state, flags, ext_va, section, key_va, true, info_va)
+}
+
+pub fn find_actctx_section_string_a(
+    mut state: Kernel32FState,
+    flags: u32,
+    ext_va: u64,
+    section: u32,
+    key_va: u64,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    find_actctx_section_string_inner(mut state, flags, ext_va, section, key_va, false, info_va)
+}
+
+pub fn query_actctx_w(
+    flags: u32,
+    ctx: u64,
+    index_va: u64,
+    class: u32,
+    buf_va: u64,
+    cap: u64,
+    req_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    nt_success_bool(Kernel32FHost.actctx_query(flags, ctx, index_va, class, buf_va, cap, req_va))
+}
+
+pub fn query_actctx_settings_w(
+    flags: u32,
+    ctx: u64,
+    ns_va: u64,
+    name_va: u64,
+    buf_va: u64,
+    cap: u64,
+    req_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    nt_success_bool(Kernel32FHost.actctx_query_settings(flags, ctx, ns_va, name_va, buf_va, cap, req_va))
+}
+
+pub fn zombify_actctx(ctx: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    nt_success_bool(Kernel32FHost.actctx_zombify(ctx))
+}

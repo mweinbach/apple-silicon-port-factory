@@ -1,0 +1,585 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/kernel32/module/update/tree.rs (Port Factory contributors).
+
+/// `IMAGE_RESOURCE_DIRECTORY` native file representation. Named children precede
+/// integer IDs at each level (sorted by UTF-16 code units, then ascending ID).
+namespace win32_kernel32_f
+
+pub const RSRC_DIR_BIT: u32 = 0x8000_0000u32
+pub const RSRC_TREE_LIMIT: u64 = 64u64 * 1024u64 * 1024u64
+pub const RSRC_MAX_ROWS: u64 = 65535u64
+pub const RSRC_ERR_BAD: u32 = 193u32
+pub const RSRC_ERR_LARGE: u32 = 8u32
+pub const RSRC_ERR_UNSUPPORTED: u32 = 50u32
+
+pub struct ResTreeKey {
+    pub is_text: bool
+    pub text: Vec<u16>
+    pub id: u16
+}
+
+pub fn res_key_id(id: u16) -> ResTreeKey {
+    ResTreeKey { is_text: false, text: Vec.new(), id }
+}
+
+pub fn res_key_text(move units: Vec<u16>) -> ResTreeKey {
+    ResTreeKey { is_text: true, text: move units, id: 0u16 }
+}
+
+pub fn res_key_clone(k: ResTreeKey) -> ResTreeKey {
+    ResTreeKey { is_text: k.is_text, text: clone_u16s(k.text.view_of()), id: k.id }
+}
+
+priv fn res_key_is_mui(k: ResTreeKey) -> bool {
+    k.is_text && k.text.len() == 3u64 && k.text[0u64] == 77u16 && k.text[1u64] == 85u16 && k.text[2u64] == 73u16
+}
+
+priv fn res_key_weight(k: ResTreeKey) -> u64 {
+    if k.is_text { k.text.len() * 2u64 } else { 0u64 }
+}
+
+/// Compare two keys: `Text` precedes `Id`; `Text` lexicographically by `u16`; `Id` ascending.
+/// Returns `-1`, `0`, or `1`.
+priv fn res_key_cmp(a: ResTreeKey, b: ResTreeKey) -> i32 {
+    if a.is_text && !b.is_text { return -1i32 }
+    if !a.is_text && b.is_text { return 1i32 }
+    if !a.is_text {
+        if a.id < b.id { return -1i32 }
+        if a.id > b.id { return 1i32 }
+        return 0i32
+    }
+    let n = if a.text.len() < b.text.len() { a.text.len() } else { b.text.len() }
+    for i in 0u64..n {
+        if a.text[i] < b.text[i] { return -1i32 }
+        if a.text[i] > b.text[i] { return 1i32 }
+    }
+    if a.text.len() < b.text.len() { return -1i32 }
+    if a.text.len() > b.text.len() { return 1i32 }
+    0i32
+}
+
+priv fn res_key_eq_folded(stored: ResTreeKey, upper_units: [u16]) -> bool {
+    if !stored.is_text || stored.text.len() != upper_units.len() { return false }
+    for i in 0u64..stored.text.len() {
+        if upcase_unit(stored.text[i]) != upper_units[i] { return false }
+    }
+    true
+}
+
+pub struct ResLangLeaf {
+    pub lang: u16
+    pub codepage: u32
+    pub reserved: u32
+    pub bytes: Vec<u8>
+}
+
+pub struct ResNameNode {
+    pub key: ResTreeKey
+    pub langs: Vec<ResLangLeaf>
+}
+
+pub struct ResTypeNode {
+    pub key: ResTreeKey
+    pub names: Vec<ResNameNode>
+}
+
+pub struct ResTree {
+    pub kinds: Vec<ResTypeNode>
+    pub bytes: u64
+    pub rows: u64
+}
+
+pub fn res_tree_new() -> ResTree {
+    ResTree { kinds: Vec.new(), bytes: 0u64, rows: 0u64 }
+}
+
+pub fn res_tree_is_empty(t: ResTree) -> bool {
+    t.kinds.is_empty()
+}
+
+pub fn res_tree_same_entries(a: ResTree, b: ResTree) -> bool {
+    if a.kinds.len() != b.kinds.len() { return false }
+    for i in 0u64..a.kinds.len() {
+        let .Some(ak) = a.kinds.get_view(i) else { return false }
+        let .Some(bk) = b.kinds.get_view(i) else { return false }
+        if res_key_cmp(ak.key, bk.key) != 0i32 || ak.names.len() != bk.names.len() { return false }
+        for j in 0u64..ak.names.len() {
+            let .Some(an) = ak.names.get_view(j) else { return false }
+            let .Some(bn) = bk.names.get_view(j) else { return false }
+            if res_key_cmp(an.key, bn.key) != 0i32 || an.langs.len() != bn.langs.len() { return false }
+            for k in 0u64..an.langs.len() {
+                let .Some(al) = an.langs.get_view(k) else { return false }
+                let .Some(bl) = bn.langs.get_view(k) else { return false }
+                if al.lang != bl.lang || al.codepage != bl.codepage || al.reserved != bl.reserved
+                    || !bytes_eq(al.bytes.view_of(), bl.bytes.view_of())
+                {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn pe_word(raw: [u8], off: u64) -> Result<u16, u32> {
+    if off + 2u64 > raw.len() { return .Err(RSRC_ERR_BAD) }
+    .Ok(rd16(raw, off))
+}
+
+priv fn pe_dword(raw: [u8], off: u64) -> Result<u32, u32> {
+    if off + 4u64 > raw.len() { return .Err(RSRC_ERR_BAD) }
+    .Ok(rd32(raw, off))
+}
+
+priv struct DirEntryRaw {
+    pub key: ResTreeKey
+    pub target: u32
+}
+
+priv struct TreeReaderState {
+    pub seen: Set<u64>
+    pub remaining: u64
+    pub names_budget: u64
+}
+
+priv fn read_dir(
+    raw: [u8],
+    mut st: TreeReaderState,
+    at: u64,
+) -> Result<Vec<DirEntryRaw>, u32> {
+    if !st.seen.insert(at) { return .Err(RSRC_ERR_BAD) }
+    let named = match pe_word(raw, at + 12u64) {
+        .Ok(v) => v.to_u64()
+        .Err(e) => { return .Err(e) }
+    }
+    let ids = match pe_word(raw, at + 14u64) {
+        .Ok(v) => v.to_u64()
+        .Err(e) => { return .Err(e) }
+    }
+    let n = named + ids
+    if st.remaining < n { return .Err(RSRC_ERR_LARGE) }
+    st.remaining -= n
+    if at + 16u64 + n * 8u64 > raw.len() { return .Err(RSRC_ERR_BAD) }
+    let out: Vec<DirEntryRaw> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let entry = at + 16u64 + i * 8u64
+        let id = match pe_dword(raw, entry) {
+            .Ok(v) => v
+            .Err(e) => { return .Err(e) }
+        }
+        let target = match pe_dword(raw, entry + 4u64) {
+            .Ok(v) => v
+            .Err(e) => { return .Err(e) }
+        }
+        if ((id & RSRC_DIR_BIT) != 0u32) != (i < named) {
+            return .Err(RSRC_ERR_BAD)
+        }
+        let key = if (id & RSRC_DIR_BIT) != 0u32 {
+            let pos = (id & bnot32(RSRC_DIR_BIT)).to_u64()
+            let len = match pe_word(raw, pos) {
+                .Ok(v) => v.to_u64()
+                .Err(e) => { return .Err(e) }
+            }
+            if st.names_budget < 2u64 * len { return .Err(RSRC_ERR_LARGE) }
+            st.names_budget -= 2u64 * len
+            if pos + 2u64 + 2u64 * len > raw.len() { return .Err(RSRC_ERR_BAD) }
+            let units: Vec<u16> = Vec.with_capacity(len)
+            for j in 0u64..len {
+                units.push(rd16(raw, pos + 2u64 + j * 2u64))
+            }
+            res_key_text(move units)
+        } else {
+            if id > 0xFFFFu32 { return .Err(RSRC_ERR_BAD) }
+            res_key_id(id.to_u16())
+        }
+        out.push(DirEntryRaw { key: move key, target })
+    }
+    .Ok(move out)
+}
+
+priv fn check_subdir(value: u32) -> Result<u64, u32> {
+    if (value & RSRC_DIR_BIT) == 0u32 { return .Err(RSRC_ERR_BAD) }
+    .Ok((value & bnot32(RSRC_DIR_BIT)).to_u64())
+}
+
+priv fn find_type_pos(kinds: [ResTypeNode], key: ResTreeKey) -> (bool, u64) {
+    for i in 0u64..kinds.len() {
+        let c = res_key_cmp(kinds[i].key, key)
+        if c == 0i32 { return (true, i) }
+        if c > 0i32 { return (false, i) }
+    }
+    (false, kinds.len())
+}
+
+priv fn find_name_pos(names: [ResNameNode], key: ResTreeKey) -> (bool, u64) {
+    for i in 0u64..names.len() {
+        let c = res_key_cmp(names[i].key, key)
+        if c == 0i32 { return (true, i) }
+        if c > 0i32 { return (false, i) }
+    }
+    (false, names.len())
+}
+
+priv fn find_lang_pos(langs: [ResLangLeaf], lang: u16) -> (bool, u64) {
+    for i in 0u64..langs.len() {
+        if langs[i].lang == lang { return (true, i) }
+        if langs[i].lang > lang { return (false, i) }
+    }
+    (false, langs.len())
+}
+
+priv fn insert_type_at(mut kinds: Vec<ResTypeNode>, pos: u64, move item: ResTypeNode) {
+    vec_insert_at(mut kinds, pos, move item)
+}
+
+priv fn remove_type_at(mut kinds: Vec<ResTypeNode>, pos: u64) {
+    vec_remove_at(mut kinds, pos)
+}
+
+priv fn insert_name_at(mut names: Vec<ResNameNode>, pos: u64, move item: ResNameNode) {
+    vec_insert_at(mut names, pos, move item)
+}
+
+priv fn remove_name_at(mut names: Vec<ResNameNode>, pos: u64) {
+    vec_remove_at(mut names, pos)
+}
+
+priv fn insert_lang_at(mut langs: Vec<ResLangLeaf>, pos: u64, move item: ResLangLeaf) {
+    vec_insert_at(mut langs, pos, move item)
+}
+
+priv fn remove_lang_at(mut langs: Vec<ResLangLeaf>, pos: u64) {
+    vec_remove_at(mut langs, pos)
+}
+
+pub fn res_tree_parse(raw: [u8], rva: u32) -> Result<ResTree, u32> {
+    if raw.len() > RSRC_TREE_LIMIT { return .Err(RSRC_ERR_LARGE) }
+    let st = TreeReaderState {
+        seen: Set.new()
+        remaining: RSRC_MAX_ROWS * 3u64
+        names_budget: RSRC_TREE_LIMIT
+    }
+    let tree = res_tree_new()
+    let root_entries = match read_dir(raw, mut st, 0u64) {
+        .Ok(e) => move e
+        .Err(err) => { return .Err(err) }
+    }
+    for ke in root_entries {
+        if res_key_is_mui(ke.key) { return .Err(RSRC_ERR_UNSUPPORTED) }
+        let sub_k = match check_subdir(ke.target) {
+            .Ok(v) => v
+            .Err(err) => { return .Err(err) }
+        }
+        let name_entries = match read_dir(raw, mut st, sub_k) {
+            .Ok(e) => move e
+            .Err(err) => { return .Err(err) }
+        }
+        let names: Vec<ResNameNode> = Vec.new()
+        for ne in name_entries {
+            let sub_n = match check_subdir(ne.target) {
+                .Ok(v) => v
+                .Err(err) => { return .Err(err) }
+            }
+            let lang_entries = match read_dir(raw, mut st, sub_n) {
+                .Ok(e) => move e
+                .Err(err) => { return .Err(err) }
+            }
+            let langs: Vec<ResLangLeaf> = Vec.new()
+            for le in lang_entries {
+                if le.key.is_text { return .Err(RSRC_ERR_BAD) }
+                if (le.target & RSRC_DIR_BIT) != 0u32 { return .Err(RSRC_ERR_BAD) }
+                let pos = le.target.to_u64()
+                let data_rva = match pe_dword(raw, pos) {
+                    .Ok(v) => v
+                    .Err(err) => { return .Err(err) }
+                }
+                let len = match pe_dword(raw, pos + 4u64) {
+                    .Ok(v) => v.to_u64()
+                    .Err(err) => { return .Err(err) }
+                }
+                let cp = match pe_dword(raw, pos + 8u64) {
+                    .Ok(v) => v
+                    .Err(err) => { return .Err(err) }
+                }
+                let resv = match pe_dword(raw, pos + 12u64) {
+                    .Ok(v) => v
+                    .Err(err) => { return .Err(err) }
+                }
+                let start: u64 = if len == 0u64 {
+                    0u64
+                } else {
+                    if data_rva < rva { return .Err(RSRC_ERR_BAD) }
+                    (data_rva - rva).to_u64()
+                }
+                if start + len > raw.len() { return .Err(RSRC_ERR_BAD) }
+                tree.rows += 1u64
+                tree.bytes += len
+                if tree.bytes > RSRC_TREE_LIMIT || tree.rows > RSRC_MAX_ROWS {
+                    return .Err(RSRC_ERR_LARGE)
+                }
+                let (exists_l, pos_l) = find_lang_pos(langs.view_of(), le.key.id)
+                if exists_l { return .Err(RSRC_ERR_BAD) }
+                let payload = clone_bytes(raw[start..(start + len)])
+                insert_lang_at(mut langs, pos_l, ResLangLeaf {
+                    lang: le.key.id
+                    codepage: cp
+                    reserved: resv
+                    bytes: move payload
+                })
+            }
+            let (exists_n, pos_n) = find_name_pos(names.view_of(), ne.key)
+            if exists_n { return .Err(RSRC_ERR_BAD) }
+            insert_name_at(mut names, pos_n, ResNameNode { key: move ne.key, langs: move langs })
+        }
+        let (exists_k, pos_k) = find_type_pos(tree.kinds.view_of(), ke.key)
+        if exists_k { return .Err(RSRC_ERR_BAD) }
+        insert_type_at(mut tree.kinds, pos_k, ResTypeNode { key: move ke.key, names: move names })
+    }
+    tree.bytes += RSRC_TREE_LIMIT - st.names_budget
+    if tree.bytes > RSRC_TREE_LIMIT { return .Err(RSRC_ERR_LARGE) }
+    .Ok(move tree)
+}
+
+pub fn res_tree_matching_keys(t: ResTree, move kind: ResTreeKey, move name: ResTreeKey) -> (ResTreeKey, ResTreeKey) {
+    let matched_kind = move kind
+    let found_kind_idx: Option<u64> = .None
+    if matched_kind.is_text {
+        for i in 0u64..t.kinds.len() {
+            if t.kinds.get_view(i) is .Some(tk) {
+                if res_key_eq_folded(tk.key, matched_kind.text.view_of()) {
+                    matched_kind = res_key_clone(tk.key)
+                    found_kind_idx = .Some(i)
+                    break
+                }
+            }
+        }
+    } else {
+        let (ex, idx) = find_type_pos(t.kinds.view_of(), matched_kind)
+        if ex { found_kind_idx = .Some(idx) }
+    }
+    let matched_name = move name
+    if matched_name.is_text {
+        if found_kind_idx is .Some(ki) {
+            if t.kinds.get_view(ki) is .Some(tk) {
+                for j in 0u64..tk.names.len() {
+                    if tk.names.get_view(j) is .Some(tn) {
+                        if res_key_eq_folded(tn.key, matched_name.text.view_of()) {
+                            matched_name = res_key_clone(tn.key)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (move matched_kind, move matched_name)
+}
+
+pub fn res_tree_edit(
+    mut t: ResTree,
+    move kind: ResTreeKey,
+    move name: ResTreeKey,
+    lang: u16,
+    move payload: Option<Vec<u8>>,
+) -> Result<(), u32> {
+    if res_key_is_mui(kind) { return .Err(RSRC_ERR_UNSUPPORTED) }
+    let (has_k, ki) = find_type_pos(t.kinds.view_of(), kind)
+    if payload is .Some(data) {
+        let has_n = false
+        let ni: u64 = 0u64
+        let has_l = false
+        let li: u64 = 0u64
+        let prev_len: u64 = 0u64
+        let prev_cp: u32 = 0u32
+        if has_k {
+            let (fn_ok, fn_idx) = find_name_pos(t.kinds[ki].names.view_of(), name)
+            has_n = fn_ok
+            ni = fn_idx
+            if has_n {
+                let (fl_ok, fl_idx) = find_lang_pos(t.kinds[ki].names[ni].langs.view_of(), lang)
+                has_l = fl_ok
+                li = fl_idx
+                if has_l {
+                    prev_len = t.kinds[ki].names[ni].langs[li].bytes.len()
+                    prev_cp = t.kinds[ki].names[ni].langs[li].codepage
+                }
+            }
+        }
+        let new_rows = t.rows + if has_l { 0u64 } else { 1u64 }
+        let total = t.bytes - prev_len + data.len()
+        if !has_k { total += res_key_weight(kind) }
+        if !has_n { total += res_key_weight(name) }
+        if total > RSRC_TREE_LIMIT || new_rows > RSRC_MAX_ROWS {
+            return .Err(RSRC_ERR_LARGE)
+        }
+        let leaf = ResLangLeaf { lang, codepage: prev_cp, reserved: 0u32, bytes: move data }
+        if !has_k {
+            let langs: Vec<ResLangLeaf> = Vec.new()
+            langs.push(move leaf)
+            let names: Vec<ResNameNode> = Vec.new()
+            names.push(ResNameNode { key: move name, langs: move langs })
+            insert_type_at(mut t.kinds, ki, ResTypeNode { key: move kind, names: move names })
+        } else if !has_n {
+            let langs: Vec<ResLangLeaf> = Vec.new()
+            langs.push(move leaf)
+            insert_name_at(mut t.kinds[ki].names, ni, ResNameNode { key: move name, langs: move langs })
+        } else if !has_l {
+            insert_lang_at(mut t.kinds[ki].names[ni].langs, li, move leaf)
+        } else {
+            t.kinds[ki].names[ni].langs[li] = move leaf
+        }
+        t.rows = new_rows
+        t.bytes = total
+        .Ok(())
+    } else {
+        if !has_k { return .Err(ERROR_RESOURCE_TYPE_NOT_FOUND) }
+        let (has_n, ni) = find_name_pos(t.kinds[ki].names.view_of(), name)
+        if !has_n { return .Err(ERROR_RESOURCE_NAME_NOT_FOUND) }
+        let (has_l, li) = find_lang_pos(t.kinds[ki].names[ni].langs.view_of(), lang)
+        if !has_l { return .Err(ERROR_RESOURCE_LANG_NOT_FOUND) }
+        let old_len = t.kinds[ki].names[ni].langs[li].bytes.len()
+        remove_lang_at(mut t.kinds[ki].names[ni].langs, li)
+        t.bytes -= old_len
+        t.rows -= 1u64
+        if t.kinds[ki].names[ni].langs.is_empty() {
+            let nw = res_key_weight(t.kinds[ki].names[ni].key)
+            remove_name_at(mut t.kinds[ki].names, ni)
+            t.bytes -= nw
+        }
+        if t.kinds[ki].names.is_empty() {
+            let kw = res_key_weight(t.kinds[ki].key)
+            remove_type_at(mut t.kinds, ki)
+            t.bytes -= kw
+        }
+        .Ok(())
+    }
+}
+
+priv struct PendingString {
+    pub entry_off: u64
+    pub units: Vec<u16>
+}
+
+@derive(Copy)
+priv struct PendingLeaf {
+    pub entry_off: u64
+    pub ki: u64
+    pub ni: u64
+    pub li: u64
+}
+
+priv fn writer_reserve(mut data: Vec<u8>, len: u64) -> Result<u64, u32> {
+    let pos = data.len()
+    if pos + len > RSRC_TREE_LIMIT { return .Err(RSRC_ERR_LARGE) }
+    push_zeros(mut data, len)
+    .Ok(pos)
+}
+
+priv fn writer_dir(mut data: Vec<u8>, total: u64, named: u64) -> Result<u64, u32> {
+    if named > RSRC_MAX_ROWS || total - named > RSRC_MAX_ROWS { return .Err(RSRC_ERR_LARGE) }
+    let off = match writer_reserve(mut data, 16u64 + 8u64 * total) {
+        .Ok(v) => v
+        .Err(e) => { return .Err(e) }
+    }
+    set_u16_le(mut data, off + 12u64, named.to_u16())
+    set_u16_le(mut data, off + 14u64, (total - named).to_u16())
+    .Ok(off + 16u64)
+}
+
+pub fn res_tree_encode(t: ResTree, rva: u32) -> Result<Vec<u8>, u32> {
+    let data: Vec<u8> = Vec.new()
+    let strings: Vec<PendingString> = Vec.new()
+    let leaves: Vec<PendingLeaf> = Vec.new()
+
+    let root_named: u64 = 0u64
+    for i in 0u64..t.kinds.len() {
+        if t.kinds.get_view(i) is .Some(tk) {
+            if tk.key.is_text { root_named += 1u64 }
+        }
+    }
+    let root = match writer_dir(mut data, t.kinds.len(), root_named) {
+        .Ok(v) => v
+        .Err(e) => { return .Err(e) }
+    }
+    for ki in 0u64..t.kinds.len() {
+        let .Some(tk) = t.kinds.get_view(ki) else { continue }
+        let entry = root + ki * 8u64
+        if tk.key.is_text {
+            strings.push(PendingString { entry_off: entry, units: clone_u16s(tk.key.text.view_of()) })
+        } else {
+            set_u32_le(mut data, entry, tk.key.id.to_u32())
+        }
+        let n_named: u64 = 0u64
+        for j in 0u64..tk.names.len() {
+            if tk.names.get_view(j) is .Some(tn) {
+                if tn.key.is_text { n_named += 1u64 }
+            }
+        }
+        let nested = match writer_dir(mut data, tk.names.len(), n_named) {
+            .Ok(v) => v
+            .Err(e) => { return .Err(e) }
+        }
+        set_u32_le(mut data, entry + 4u64, RSRC_DIR_BIT | (nested - 16u64).to_u32())
+        for ni in 0u64..tk.names.len() {
+            let .Some(tn) = tk.names.get_view(ni) else { continue }
+            let k_off = nested + ni * 8u64
+            if tn.key.is_text {
+                strings.push(PendingString { entry_off: k_off, units: clone_u16s(tn.key.text.view_of()) })
+            } else {
+                set_u32_le(mut data, k_off, tn.key.id.to_u32())
+            }
+            let level = match writer_dir(mut data, tn.langs.len(), 0u64) {
+                .Ok(v) => v
+                .Err(e) => { return .Err(e) }
+            }
+            set_u32_le(mut data, k_off + 4u64, RSRC_DIR_BIT | (level - 16u64).to_u32())
+            for li in 0u64..tn.langs.len() {
+                let .Some(tl) = tn.langs.get_view(li) else { continue }
+                let leaf_off = level + li * 8u64
+                set_u32_le(mut data, leaf_off, tl.lang.to_u32())
+                leaves.push(PendingLeaf { entry_off: leaf_off + 4u64, ki, ni, li })
+            }
+        }
+    }
+    for s in strings {
+        if s.units.len() > 0xFFFFu64 { return .Err(RSRC_ERR_LARGE) }
+        let pos = match writer_reserve(mut data, 2u64 + 2u64 * s.units.len()) {
+            .Ok(v) => v
+            .Err(e) => { return .Err(e) }
+        }
+        set_u32_le(mut data, s.entry_off, RSRC_DIR_BIT | pos.to_u32())
+        set_u16_le(mut data, pos, s.units.len().to_u16())
+        for i in 0u64..s.units.len() {
+            set_u16_le(mut data, pos + 2u64 + i * 2u64, s.units[i])
+        }
+    }
+    let pad = (4u64 - (data.len() % 4u64)) % 4u64
+    if writer_reserve(mut data, pad) is .Err(e) { return .Err(e) }
+    let headers = match writer_reserve(mut data, 16u64 * leaves.len()) {
+        .Ok(v) => v
+        .Err(e) => { return .Err(e) }
+    }
+    for i in 0u64..leaves.len() {
+        let pl = leaves[i]
+        let leaf = headers + 16u64 * i
+        let .Some(tk) = t.kinds.get_view(pl.ki) else { return .Err(RSRC_ERR_BAD) }
+        let .Some(tn) = tk.names.get_view(pl.ni) else { return .Err(RSRC_ERR_BAD) }
+        let .Some(tl) = tn.langs.get_view(pl.li) else { return .Err(RSRC_ERR_BAD) }
+        let blen = tl.bytes.len()
+        let padded = (blen + 3u64) & bnot64(3u64)
+        let payload_off = match writer_reserve(mut data, padded) {
+            .Ok(v) => v
+            .Err(e) => { return .Err(e) }
+        }
+        if rva.to_u64() + payload_off > U32_MAX_U64 { return .Err(RSRC_ERR_BAD) }
+        set_u32_le(mut data, pl.entry_off, leaf.to_u32())
+        set_u32_le(mut data, leaf, rva + payload_off.to_u32())
+        set_u32_le(mut data, leaf + 4u64, blen.to_u32())
+        set_u32_le(mut data, leaf + 8u64, tl.codepage)
+        set_u32_le(mut data, leaf + 12u64, tl.reserved)
+        for bi in 0u64..blen {
+            data[payload_off + bi] = tl.bytes[bi]
+        }
+    }
+    .Ok(move data)
+}

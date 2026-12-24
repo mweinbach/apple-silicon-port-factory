@@ -1,0 +1,834 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from unit test suites in crates/win32-rt/src/kernel32/{comm,ioring,
+// memory,module,profile,tape,file/volume}.rs.
+// Copyright the Wine project authors and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unit tests for `win32_kernel32_f` (`kernel32.dll` Wave W2 slot `0x25`).
+namespace win32_kernel32_f
+
+priv const T_FILE_HANDLE: u64 = 0x2000_0004u64
+priv const T_EVENT_HANDLE: u64 = 0x2000_0008u64
+priv const T_TAPE_HANDLE: u64 = 0x2000_0010u64
+priv const T_COMM_HANDLE: u64 = 0x2000_0014u64
+priv const T_CHILD_PROC: u64 = 0x2000_0020u64
+priv const T_MOD_BASE: u64 = 0x1000_0000u64
+priv const T_MOD_ENTRY: u64 = 0x1000_1111u64
+priv const T_CB_VA: u64 = 0x1000_2222u64
+priv const T_GLOBAL_H: u64 = 0x3000_0004u64
+priv const T_HEAP_H: u64 = 0x3000_0008u64
+priv const T_ACTCTX_H: u64 = 0x3000_0010u64
+priv const T_STAMP_LO: u64 = 0x1122_3344u64
+priv const T_STAMP_HI: u64 = 0x5566_7788u64
+
+priv fn t_write_bytes(va: u64, data: [u8]) needs { port_guest_mem.GuestMemSys } {
+    if data.len() > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(va, data, data.len())
+    }
+}
+
+priv fn t_write_ansi(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let b = encode_text_z_le(s, false)
+    t_write_bytes(va, b.view_of())
+}
+
+priv fn t_write_wide(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let b = win32_rt_base.utf8_to_utf16le_z(s)
+    t_write_bytes(va, b.view_of())
+}
+
+priv fn t_make_sample_pe(pe64: bool) -> Vec<u8> {
+    let b = zero_vec(1024u64)
+    b[0u64] = 77u8
+    b[1u64] = 90u8
+    set_u32_le(mut b, 60u64, 64u32)
+    b[64u64] = 80u8
+    b[65u64] = 69u8
+    set_u16_le(mut b, 68u64, if pe64 { 0x8664u16 } else { 0x014Cu16 })
+    set_u16_le(mut b, 70u64, 1u16)
+    let opt: u64 = 88u64
+    let olen: u64 = if pe64 { 240u64 } else { 224u64 }
+    set_u16_le(mut b, 84u64, olen.to_u16())
+    set_u16_le(mut b, 86u64, 0x2002u16)
+    set_u16_le(mut b, opt, if pe64 { 0x020Bu16 } else { 0x010Bu16 })
+    set_u32_le(mut b, opt + 8u64, 512u32)
+    set_u32_le(mut b, opt + 32u64, 4096u32)
+    set_u32_le(mut b, opt + 36u64, 512u32)
+    set_u32_le(mut b, opt + 56u64, 8192u32)
+    set_u32_le(mut b, opt + 60u64, 512u32)
+    set_u32_le(mut b, opt + 64u64, 1u32)
+    set_u32_le(mut b, opt + olen - 132u64, 16u32)
+    let h = opt + olen
+    b[h] = 46u8
+    b[h + 1u64] = 100u8
+    b[h + 2u64] = 97u8
+    b[h + 3u64] = 116u8
+    b[h + 4u64] = 97u8
+    set_u32_le(mut b, h + 8u64, 512u32)
+    set_u32_le(mut b, h + 12u64, 4096u32)
+    set_u32_le(mut b, h + 16u64, 512u32)
+    set_u32_le(mut b, h + 20u64, 512u32)
+    set_u32_le(mut b, h + 36u64, 0x4000_0040u32)
+    for i in 512u64..1024u64 { b[i] = 0x5Au8 }
+    b
+}
+
+priv layer MockK32FHost: Kernel32FHost needs { port_guest_mem.GuestMemSys } {
+    fn heap_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { checked_va_span(addr, len) }
+    fn vm_first_inaccessible(addr: u64, len: u64, _write: bool) -> Option<u64> {
+        if len == 0u64 { return .None }
+        if addr == 0u64 || addr == 0xDEAD_BEEFu64 { return .Some(addr) }
+        .None
+    }
+    fn safe_read(addr: u64, len: u64) -> Option<Vec<u8>> {
+        if addr == 0u64 || addr == 0xDEAD_BEEFu64 { return .None }
+        let out = zero_vec(len)
+        if len > 0u64 {
+            port_guest_mem.GuestMemSys.read_into(addr, mut out.items.slice_mut(0u64, len), len)
+        }
+        .Some(move out)
+    }
+    fn string_page_prefix(addr: u64, max_len: u64) -> Vec<u8> {
+        if addr == 0u64 || addr == 0xDEAD_BEEFu64 || max_len == 0u64 { return Vec.new() }
+        let out = zero_vec(max_len)
+        port_guest_mem.GuestMemSys.read_into(addr, mut out.items.slice_mut(0u64, max_len), max_len)
+        out
+    }
+    fn check_process_handle(handle: u64) -> u32 {
+        if handle == CURRENT_PROCESS_HANDLE { return ERROR_SUCCESS }
+        if handle == T_CHILD_PROC { return ERROR_ACCESS_DENIED }
+        ERROR_INVALID_HANDLE
+    }
+    fn has_privilege(_luid_low: u32) -> bool { false }
+    fn reported_physical_memory() -> Option<u64> { .Some(16u64 * 1024u64 * 1024u64 * 1024u64) }
+    fn windows_dir() -> str { "C:\\Windows" }
+    fn current_dir() -> str { "C:\\" }
+    fn device_io_control(handle: u64, ioctl: u32, _input: [u8], out_len: u32) -> Vec<u8> fails { HostWin32Error } {
+        if handle == T_TAPE_HANDLE && ioctl == tape_ioctl(3u32) {
+            let b = zero_vec(16u64)
+            set_u32_le(mut b, 4u64, 1u32)
+            set_u32_le(mut b, 8u64, 0x20u32)
+            set_u32_le(mut b, 12u64, 0u32)
+            return b
+        }
+        if handle == T_COMM_HANDLE && ioctl == serial_ioctl(16u32) {
+            return u32_le_bytes(0x15u32)
+        }
+        if handle == 0u64 || handle == INVALID_HANDLE_VALUE {
+            fail HostWin32Error { code: ERROR_INVALID_HANDLE }
+        }
+        if out_len == 0u32 && (handle == T_TAPE_HANDLE || handle == T_COMM_HANDLE) {
+            return Vec.new()
+        }
+        fail HostWin32Error { code: ERROR_INVALID_FUNCTION }
+    }
+    fn device_io_control_overlapped(handle: u64, _ioctl: u32, _out_va: u64, _out_len: u32, _ov_va: u64) -> u32 {
+        if handle == T_COMM_HANDLE { ERROR_IO_PENDING } else { ERROR_INVALID_HANDLE }
+    }
+    fn reg_read_hklm_binary(_subkey: str, _value_name: str) -> Vec<u8> fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_FILE_NOT_FOUND }
+    }
+    fn reg_write_hklm_binary(_subkey: str, _value_name: str, _data: [u8]) fails { HostWin32Error } {}
+    fn reg_list_ini_mappings() -> Vec<IniRegEntry> fails { HostWin32Error } {
+        let out: Vec<IniRegEntry> = Vec.new()
+        out.push(IniRegEntry { rel_subkey: "Odd.ini", value_name: "Map", ty: 1u32, data: win32_rt_base.utf8_to_utf16le_z("!#usr:Data") })
+        out.push(IniRegEntry { rel_subkey: "Odd.ini", value_name: "Skip", ty: 1u32, data: win32_rt_base.utf8_to_utf16le_z("USR:Other") })
+        out.push(IniRegEntry { rel_subkey: "Odd.ini", value_name: "Bad", ty: 1u32, data: win32_rt_base.utf8_to_utf16le_z("#SYS:\\Bad") })
+        out
+    }
+    fn is_window(_hwnd: u64) -> bool { false }
+    fn is_valid_callback(va: u64) -> bool { va == T_CB_VA }
+    fn call_guest5(fn_va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, a4: u64) -> u64 fails { HostWin32Error } {
+        if fn_va == T_CB_VA { return if a4 == 99u64 { 0u64 } else { 1u64 } }
+        fail HostWin32Error { code: ERROR_INVALID_PARAMETER }
+    }
+    fn file_pread_handle(handle: u64, offset: u64, len: u32) -> IoRingReadResult {
+        if handle != T_FILE_HANDLE { return .Err { hr: E_HANDLE } }
+        let payload = std.bytes.of_str("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        if len == 0u32 { return .Data { bytes: Vec.new() } }
+        if offset >= payload.len() { return .Eof }
+        let avail = payload.len() - offset
+        let take = if len.to_u64() < avail { len.to_u64() } else { avail }
+        let out: Vec<u8> = Vec.with_capacity(take)
+        for i in 0u64..take { out.push(payload[offset + i]) }
+        .Data { bytes: move out }
+    }
+    fn event_is_valid(handle: u64) -> bool { handle == T_EVENT_HANDLE }
+    fn event_signal(handle: u64) -> bool { handle == T_EVENT_HANDLE }
+    fn wait_single_zero(handle: u64) -> u32 {
+        if handle == T_EVENT_HANDLE { WAIT_OBJECT_0 } else { WAIT_FAILED }
+    }
+    fn vfs_read_file(win_path: str, _max_bytes: u64) -> StampedFile fails { HostWin32Error } {
+        if ascii_eq_ci(win_path, "C:\\sample.ini") {
+            let txt = "[Sec]\r\nKey=\"Hello\"\r\nNum=0x2A\r\nBin=010203\r\n"
+            return StampedFile { stamp_lo: 1u64, stamp_hi: 0u64, bytes: std.bytes.of_str(txt) }
+        }
+        if ascii_eq_ci(win_path, "C:\\sample64.exe") {
+            return StampedFile { stamp_lo: T_STAMP_LO, stamp_hi: T_STAMP_HI, bytes: t_make_sample_pe(true) }
+        }
+        if ascii_eq_ci(win_path, "C:\\stale.exe") {
+            return StampedFile { stamp_lo: 999u64, stamp_hi: 0u64, bytes: t_make_sample_pe(false) }
+        }
+        fail HostWin32Error { code: ERROR_FILE_NOT_FOUND }
+    }
+    fn vfs_write_file(_win_path: str, _data: [u8], _create_new: bool) fails { HostWin32Error } {}
+    fn vfs_replace_file_if_stamp(win_path: str, expected_lo: u64, expected_hi: u64, _data: [u8]) fails { HostWin32Error } {
+        if ascii_eq_ci(win_path, "C:\\stale.exe") {
+            fail HostWin32Error { code: ERROR_SHARING_VIOLATION }
+        }
+        if expected_lo != T_STAMP_LO || expected_hi != T_STAMP_HI {
+            fail HostWin32Error { code: ERROR_SHARING_VIOLATION }
+        }
+    }
+    fn vfs_is_file(win_path: str) -> bool {
+        ascii_eq_ci(win_path, "C:\\mui\\en-US\\app.dll.mui") || ascii_eq_ci(win_path, "C:\\mui\\ja-JP\\app.dll.mui")
+    }
+    fn vfs_list_subdirs(win_path: str) -> Vec<str> fails { HostWin32Error } {
+        if ascii_eq_ci(win_path, "C:\\mui\\") {
+            let out: Vec<str> = Vec.new()
+            out.push("ja-JP")
+            out.push("en-US")
+            return out
+        }
+        Vec.new()
+    }
+    fn vfs_mounted_drives() -> Vec<u8> {
+        let d: Vec<u8> = Vec.new()
+        d.push(67u8)
+        d.push(81u8)
+        d
+    }
+    fn vfs_dos_mount_status(_root: str) -> Option<bool> { .None }
+    fn vfs_dos_mount_folders() -> Vec<str> { Vec.new() }
+    fn vfs_volume_space(win_path: str) -> VolumeSpace fails { HostWin32Error } {
+        if win_path.is_empty() { fail HostWin32Error { code: ERROR_PATH_NOT_FOUND } }
+        VolumeSpace { available: 12288u64, total: 40960u64, free: 16384u64, sector_size: 512u32, sectors_per_unit: 8u32 }
+    }
+    fn kuser_shared_data_base() -> u64 { 0x7FFE_0000u64 }
+    fn read_kuser_shadow(offset: u64, len: u64) -> Option<Vec<u8>> {
+        if offset + len > 0x1000u64 { return .None }
+        let out = zero_vec(len)
+        for i in 0u64..len { out[i] = 0x55u8 }
+        .Some(move out)
+    }
+    fn read_passive_snapshot(_proc_h: u64, _addr: u64, _buf: u64, _size: u64, _out_read: u64) -> Option<i32> { .None }
+    fn read_process_memory(addr: u64, buf: u64, size: u64) -> u64 fails { HostWin32Error } {
+        if addr == 0xDEAD_BEEFu64 { fail HostWin32Error { code: ERROR_PARTIAL_COPY } }
+        port_guest_mem.GuestMemSys.copy(buf, addr, size)
+        size
+    }
+    fn write_process_memory(addr: u64, buf: u64, size: u64) -> u64 fails { HostWin32Error } {
+        port_guest_mem.GuestMemSys.copy(addr, buf, size)
+        size
+    }
+    fn vm_alloc(_addr: u64, _size: u64, _ty: u32, _prot: u32) -> u64 fails { HostWin32Error } { 0x4000_0000u64 }
+    fn vm_alloc_extended(_addr: u64, _size: u64, _ty: u32, _prot: u32, _low: u64, _high: u64, _align: u64) -> u64 fails { HostWin32Error } { 0x4100_0000u64 }
+    fn vm_free(_addr: u64, _size: u64, _ty: u32) fails { HostWin32Error } {}
+    fn vm_protect(_addr: u64, _size: u64, _prot: u32, _old_out: u64) fails { HostWin32Error } {}
+    fn vm_query(_addr: u64, _out_va: u64, _len: u64) -> u64 fails { HostWin32Error } { 48u64 }
+    fn vm_query_region_info(addr: u64) -> Option<VmRegionInfo> {
+        if addr == 0x4000_0000u64 {
+            .Some(VmRegionInfo { base: 0x4000_0000u64, protection: 4u32, flags: 0u32, size: 65536u64, commit: 4096u64 })
+        } else {
+            .None
+        }
+    }
+    fn vm_lock(_addr: u64, _size: u64) -> i32 { STATUS_SUCCESS }
+    fn vm_prefetch_range(_start: u64, _end: u64) -> bool { true }
+    fn vm_discard(_addr: u64, _size: u64) -> u32 { ERROR_SUCCESS }
+    fn heap_all_handles() -> Vec<u64> fails { HostWin32Error } {
+        let out: Vec<u64> = Vec.new()
+        out.push(T_HEAP_H)
+        out
+    }
+    fn heap_lock(h: u64) -> bool { h == T_HEAP_H }
+    fn heap_unlock(h: u64) -> bool { h == T_HEAP_H }
+    fn heap_summary(h: u64) -> HeapSummaryInfo fails { HostNtError } {
+        if h == T_HEAP_H { return HeapSummaryInfo { allocated: 128u64, committed: 4096u64 } }
+        fail HostNtError { status: STATUS_INVALID_HANDLE }
+    }
+    fn global_lock(h: u64) -> u64 fails { HostWin32Error } {
+        if h == T_GLOBAL_H { 0x5000_0000u64 } else { fail HostWin32Error { code: ERROR_INVALID_HANDLE } }
+    }
+    fn global_unlock(h: u64) -> bool fails { HostWin32Error } {
+        if h == T_GLOBAL_H { false } else { fail HostWin32Error { code: ERROR_INVALID_HANDLE } }
+    }
+    fn register_secure_mem_callback(_cb: u64) -> i32 { STATUS_SUCCESS }
+    fn deregister_secure_mem_callback(cb: u64) -> bool { cb == T_CB_VA }
+    fn loader_is_present() -> bool { true }
+    fn loader_main_module() -> Option<u64> { .Some(T_MOD_BASE) }
+    fn loader_get_module_handle(name: str) -> Option<u64> {
+        if ascii_eq_ci(name, "mock_plugin.dll") { .Some(T_MOD_BASE) } else { .None }
+    }
+    fn loader_get_proc_address(_hmod: u64, _name: str) -> Option<u64> { .None }
+    fn loader_is_module_live(base: u64) -> bool { base == T_MOD_BASE }
+    fn loader_module_path(base: u64) -> Option<str> {
+        if base == T_MOD_BASE { .Some("C:\\Game\\mock_plugin.dll") } else { .None }
+    }
+    fn loader_module_image_info(base: u64) -> Option<ModuleImageInfo> {
+        if base == T_MOD_BASE { .Some(ModuleImageInfo { size: 0x10000u32, entry: T_MOD_ENTRY }) } else { .None }
+    }
+    fn loader_module_from_address(addr: u64) -> Option<u64> {
+        if addr == T_MOD_ENTRY { .Some(T_MOD_BASE) } else { .None }
+    }
+    fn loader_loaded_modules() -> Vec<u64> {
+        let out: Vec<u64> = Vec.new()
+        out.push(T_MOD_BASE)
+        out
+    }
+    fn loader_process_image(_proc_h: u64) -> str fails { HostWin32Error } { "C:\\Game\\app.exe" }
+    fn loader_mapped_file_name(_proc_h: u64, addr: u64) -> str fails { HostWin32Error } {
+        if addr == T_MOD_ENTRY { "\\Device\\HarddiskVolume1\\Game\\mock_plugin.dll" } else { fail HostWin32Error { code: ERROR_FILE_NOT_FOUND } }
+    }
+    fn loader_load_library(path: str, _flags: u32) -> u64 fails { HostWin32Error } {
+        if ascii_eq_ci(path, "C:\\ordinary.dll") { return T_MOD_BASE }
+        fail HostWin32Error { code: ERROR_MOD_NOT_FOUND }
+    }
+    fn loader_free_library(base: u64) -> bool { base == T_MOD_BASE }
+    fn loader_resource_bounds(hmod: u64) -> Option<ResourceBounds> {
+        if hmod == T_MOD_BASE {
+            return .Some(ResourceBounds { base: T_MOD_BASE, image_size: 0x10000u64, root: 0u64, size: 0u64, has_resources: false })
+        }
+        .None
+    }
+    fn loader_has_datafile_tag(_base: u64) -> bool { false }
+    fn nls_resolve_lcid(lcid: u32) -> Option<ResolvedLocale> {
+        if lcid == 0x0409u32 { return .Some(ResolvedLocale { lcid: 0x0409u32, bcp47: "en-US", invariant: false }) }
+        .None
+    }
+    fn nls_resolve_tag(tag: str) -> Option<ResolvedLocale> {
+        if ascii_eq_ci(tag, "en-US") { return .Some(ResolvedLocale { lcid: 0x0409u32, bcp47: "en-US", invariant: false }) }
+        if ascii_eq_ci(tag, "ja-JP") { return .Some(ResolvedLocale { lcid: 0x0411u32, bcp47: "ja-JP", invariant: false }) }
+        .None
+    }
+    fn nls_resource_language_order() -> Vec<u16> {
+        let out: Vec<u16> = Vec.new()
+        out.push(0x0409u16)
+        out
+    }
+    fn nls_installed_ui_languages() -> Vec<str> {
+        let out: Vec<str> = Vec.new()
+        out.push("en-US")
+        out
+    }
+    fn actctx_create(_desc_va: u64, _wide: bool) -> u64 fails { HostNtError } { T_ACTCTX_H }
+    fn actctx_add_ref(_h: u64) {}
+    fn actctx_release(_h: u64) {}
+    fn actctx_activate(_flags: u32, h: u64, cookie_out_va: u64) -> i32 {
+        if h != T_ACTCTX_H { return STATUS_INVALID_HANDLE }
+        port_guest_mem.GuestMemSys.wr_u64(cookie_out_va, 0xCAFEu64)
+        STATUS_SUCCESS
+    }
+    fn actctx_deactivate(_flags: u32, cookie: u64) -> i32 {
+        if cookie == 0xCAFEu64 { STATUS_SUCCESS } else { STATUS_INVALID_PARAMETER }
+    }
+    fn actctx_get_current(out_va: u64) -> i32 {
+        port_guest_mem.GuestMemSys.wr_u64(out_va, T_ACTCTX_H)
+        STATUS_SUCCESS
+    }
+    fn actctx_find_section_guid(_flags: u32, _ext_va: u64, _section: u32, _key_va: u64, _info_va: u64) -> i32 { STATUS_SXS_KEY_NOT_FOUND }
+    fn actctx_find_section_string(_flags: u32, _ext_va: u64, _section: u32, key_us_va: u64, _info_va: u64) -> i32 {
+        let blen = port_guest_mem.GuestMemSys.rd_u16(key_us_va)
+        if blen == 8u16 { STATUS_SUCCESS } else { STATUS_SXS_KEY_NOT_FOUND }
+    }
+    fn actctx_query(_flags: u32, h: u64, _index_va: u64, _class: u32, _buf_va: u64, _cap: u64, _req_va: u64) -> i32 {
+        if h == T_ACTCTX_H { STATUS_SUCCESS } else { STATUS_INVALID_HANDLE }
+    }
+    fn actctx_query_settings(_flags: u32, _h: u64, _ns_va: u64, _name_va: u64, _buf_va: u64, _cap: u64, _req_va: u64) -> i32 { STATUS_SXS_KEY_NOT_FOUND }
+    fn actctx_zombify(h: u64) -> i32 {
+        if h == T_ACTCTX_H { STATUS_SUCCESS } else { STATUS_INVALID_HANDLE }
+    }
+}
+
+test "registry count uniqueness bounds and exclusions" {
+    assert ABI_VERSION == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_2500_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 188u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert DISPATCH_END == DISPATCH_BASE + (188u64 * 16u64)
+
+    let reg = win32_abi_core.DllRegistry.new()
+    assert register_exports(mut reg) == 188u64
+    assert reg.builtin_count() == 188u64
+
+    let seen: Set<str> = Set.new()
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(name) = export_name_by_id(i) else {
+            assert false
+            break
+        }
+        assert seen.insert(name.clone())
+        assert export_id_by_name(name) == .Some(i)
+        let .Some(va) = export_va_by_id(i) else {
+            assert false
+            break
+        }
+        assert is_dispatch_va(va)
+        assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) == .Some(i)
+        assert (try reg.resolve_name(KERNEL32_DLL, name)).is_ok()
+        assert (try reg.resolve_name("kernelbase.dll", name)).is_err()
+    }
+    assert export_name_by_id(188u64).is_none()
+    assert !is_dispatch_va(DISPATCH_END)
+    assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+    assert !reg.contains_direct(KERNEL32_DLL, .Name("VirtualAlloc"))
+    assert !reg.contains_direct(KERNEL32_DLL, .Name("LZInit"))
+    assert !reg.contains_direct(KERNEL32_DLL, .Name("CopyFileA"))
+    assert !reg.contains_direct(KERNEL32_DLL, .Name("ReplaceFileW"))
+    assert !reg.contains_direct(KERNEL32_DLL, .Name("K32GetModuleInformation"))
+
+    let reg2 = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg2, 0u64, 16u64)).is_err()
+    assert (try register_exports_at(mut reg2, 0x1000u64, 0u64)).is_err()
+    assert (try register_exports_at(mut reg2, 0xFFFF_FFFF_FFFF_FFF0u64, 16u64)).is_err()
+}
+
+test "destroy is idempotent and unavailable fails closed" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        assert !st.is_destroyed()
+        let .Some(va_bad) = export_id_by_name("IsBadReadPtr") else {
+            assert false
+            return
+        }
+        let tok = DISPATCH_BASE + va_bad * DISPATCH_STRIDE
+        assert dispatch_va(mut st, tok, Win64Args.from_regs(0x1234u64, 4u64, 0u64, 0u64, 0u64)) == .Some(1u64)
+        let .Some(va_free) = export_id_by_name("FreeResource") else {
+            assert false
+            return
+        }
+        assert dispatch_va(mut st, DISPATCH_BASE + va_free * DISPATCH_STRIDE, Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+        let .Some(va_pkg) = export_id_by_name("LoadPackagedLibrary") else {
+            assert false
+            return
+        }
+        assert dispatch_va(mut st, DISPATCH_BASE + va_pkg * DISPATCH_STRIDE, Win64Args.from_regs(0x1000u64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+        assert get_last_error() == APPMODEL_ERROR_NO_PACKAGE
+        let .Some(va_tape) = export_id_by_name("GetTapeStatus") else {
+            assert false
+            return
+        }
+        assert dispatch_va(mut st, DISPATCH_BASE + va_tape * DISPATCH_STRIDE, Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == .Some(ERROR_INVALID_HANDLE.to_u64())
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        assert dispatch_va(mut st, tok, Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)).is_none()
+    }
+}
+
+test "tape ioctls and unaligned parameters" {
+    assert tape_ioctl(0u32) == 0x001F_C000u32
+    assert tape_ioctl(9u32) == 0x001F_4024u32
+    provide { port_guest_mem.GuestMemSys } {
+        provide { MockK32FHost } {
+            let buf = port_guest_mem.GuestMemSys.vm_alloc(0u64, 4096u64, 3u32, 0i32)
+            assert buf != 0u64
+            port_guest_mem.GuestMemSys.fill(buf, 0xCCu8, 64u64)
+            let sz_va = buf + 1u64
+            let data_va = buf + 9u64
+            port_guest_mem.GuestMemSys.wr_u32(sz_va, 31u32)
+            assert get_tape_parameters(0u64, 1u32, sz_va, data_va) == ERROR_MORE_DATA
+            assert port_guest_mem.GuestMemSys.rd_u32(sz_va) == 32u32
+            assert get_tape_parameters(0u64, 0u32, sz_va, data_va) == ERROR_INVALID_HANDLE
+            assert port_guest_mem.GuestMemSys.rd_u8(data_va) == 0xCCu8
+            assert set_tape_parameters(0u64, 2u32, 0u64) == ERROR_INVALID_PARAMETER
+            assert get_tape_position(T_TAPE_HANDLE, 0u32, buf + 1u64, buf + 5u64, buf + 9u64) == ERROR_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u32(buf + 1u64) == 1u32
+            assert port_guest_mem.GuestMemSys.rd_u32(buf + 5u64) == 0x20u32
+            let _ = port_guest_mem.GuestMemSys.vm_free(buf, 4096u64)
+        }
+    }
+}
+
+test "comm dcb parsing serial bits and defaults" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { MockK32FHost } {
+            let buf = port_guest_mem.GuestMemSys.vm_alloc(0u64, 4096u64, 3u32, 0i32)
+            assert buf != 0u64
+            let def_va = buf + 1u64
+            let dcb_va = buf + 201u64
+            let to_va = buf + 301u64
+            port_guest_mem.GuestMemSys.fill(dcb_va - 1u64, 0xFFu8, 30u64)
+            port_guest_mem.GuestMemSys.fill(to_va - 1u64, 0xA5u8, 22u64)
+            t_write_wide(def_va, "Com17 : baud=110 parity=E data=7 xon=off octs=on dtr=on rts=off to=on")
+            assert build_comm_dcb_and_timeouts_w(def_va, dcb_va, to_va) == WIN32_TRUE
+            assert port_guest_mem.GuestMemSys.rd_u32(dcb_va) == 28u32
+            assert port_guest_mem.GuestMemSys.rd_u32(dcb_va + 4u64) == 110u32
+            assert port_guest_mem.GuestMemSys.rd_u32(dcb_va + 8u64) == bnot32(0x3320u32)
+            assert port_guest_mem.GuestMemSys.rd_u8(dcb_va + 18u64) == 7u8
+            assert port_guest_mem.GuestMemSys.rd_u8(dcb_va + 19u64) == 2u8
+            assert port_guest_mem.GuestMemSys.rd_u8(dcb_va + 20u64) == 2u8
+            assert port_guest_mem.GuestMemSys.rd_u32(to_va + 16u64) == 60_000u32
+
+            t_write_ansi(def_va, "19, m, 5, 1.5, P")
+            assert build_comm_dcb_a(def_va, dcb_va) == WIN32_TRUE
+            assert port_guest_mem.GuestMemSys.rd_u32(dcb_va + 4u64) == 19200u32
+            assert (port_guest_mem.GuestMemSys.rd_u32(dcb_va + 8u64) & 0x333Cu32) == 0x202Cu32
+
+            // Invalid definition still sets DCBlength=28 and leaves rest untouched.
+            port_guest_mem.GuestMemSys.fill(dcb_va, 0x5Au8, 28u64)
+            t_write_wide(def_va, "to=off mystery=on")
+            assert build_comm_dcb_w(def_va, dcb_va) == WIN32_FALSE
+            assert port_guest_mem.GuestMemSys.rd_u32(dcb_va) == 28u32
+            assert port_guest_mem.GuestMemSys.rd_u8(dcb_va + 4u64) == 0x5Au8
+
+            // Unconfigured default COM9 returns 9600 8N1.
+            t_write_ansi(def_va, "com9")
+            let cfg_va = buf + 401u64
+            let sz_va = buf + 501u64
+            port_guest_mem.GuestMemSys.wr_u32(sz_va, 51u32)
+            assert get_default_comm_config_a(def_va, cfg_va, sz_va) == WIN32_FALSE
+            assert port_guest_mem.GuestMemSys.rd_u32(sz_va) == 52u32
+            assert get_default_comm_config_a(def_va, cfg_va, sz_va) == WIN32_TRUE
+            assert port_guest_mem.GuestMemSys.rd_u32(cfg_va + 12u64) == 9600u32
+            assert port_guest_mem.GuestMemSys.rd_u8(cfg_va + 36u64) == 1u8
+
+            // DCB bit roundtrip.
+            let d = zero_vec(28u64)
+            d[0u64] = 28u8
+            set_u32_le(mut d, 4u64, 115200u32)
+            set_u32_le(mut d, 8u64, 1u32 | (1u32 << 12) | (1u32 << 6))
+            d[18u64] = 8u8
+            d[20u64] = 1u8
+            let .Ok(dec) = serial_decode_dcb(d.view_of()) else {
+                assert false
+                return
+            }
+            let enc = serial_encode_dcb(dec)
+            assert bytes_eq(enc.view_of(), d.view_of())
+
+            assert escape_comm_function(T_COMM_HANDLE, 10u32) == WIN32_FALSE
+            assert escape_comm_function(T_COMM_HANDLE, 8u32) == WIN32_TRUE
+            assert get_comm_mask(T_COMM_HANDLE, sz_va) == WIN32_TRUE
+            assert port_guest_mem.GuestMemSys.rd_u32(sz_va) == 0x15u32
+            let _ = port_guest_mem.GuestMemSys.vm_free(buf, 4096u64)
+        }
+    }
+}
+
+test "ioring lifecycle reads registered buffers and overflow" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { MockK32FHost } {
+            let st = Kernel32FState.new()
+            let buf = port_guest_mem.GuestMemSys.vm_alloc(0u64, 4096u64, 3u32, 0i32)
+            assert buf != 0u64
+            let caps_va = buf + 1u64
+            assert query_ioring_capabilities(0u64) == E_POINTER
+            assert query_ioring_capabilities(caps_va) == S_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(caps_va) == IORING_VERSION_3
+
+            let h_va = buf + 32u64
+            assert create_ioring(mut st, 0u32, 0u64, 4u32, 8u32, h_va) == IORING_E_VERSION_NOT_SUPPORTED
+            assert create_ioring(mut st, IORING_VERSION_3, 1u64, 4u32, 8u32, h_va) == IORING_E_REQUIRED_FLAG_NOT_SUPPORTED
+            assert create_ioring(mut st, IORING_VERSION_3, 1u64 << 32, 4u32, 8u32, h_va) == S_OK
+            let ring = port_guest_mem.GuestMemSys.rd_u64(h_va)
+            assert ring != 0u64 && (ring >> 56) == 0u64
+
+            assert set_ioring_completion_event(mut st, ring, T_EVENT_HANDLE) == S_OK
+            let reg_dst = buf + 256u64
+            let raw_dst = buf + 320u64
+            port_guest_mem.GuestMemSys.zero(reg_dst, 32u64)
+            let binfo = buf + 64u64
+            port_guest_mem.GuestMemSys.wr_u64(binfo, reg_dst)
+            port_guest_mem.GuestMemSys.wr_u32(binfo + 8u64, 32u32)
+            assert build_ioring_register_buffers(mut st, ring, 1u32, binfo, 0x1001u64) == S_OK
+
+            let fref = buf + 96u64
+            port_guest_mem.GuestMemSys.wr_u32(fref, IORING_REF_RAW)
+            port_guest_mem.GuestMemSys.wr_u64(fref + 8u64, T_FILE_HANDLE)
+            let dref = buf + 112u64
+            port_guest_mem.GuestMemSys.wr_u32(dref, IORING_REF_REGISTERED)
+            port_guest_mem.GuestMemSys.wr_u64(dref + 8u64, 4u64 << 32)
+            assert build_ioring_read_file(mut st, ring, fref, dref, 10u32, 10u64, 0x1002u64, IOSQE_FLAGS_DRAIN_PRECEDING_OPS) == S_OK
+
+            port_guest_mem.GuestMemSys.wr_u32(dref, IORING_REF_RAW)
+            port_guest_mem.GuestMemSys.wr_u64(dref + 8u64, raw_dst)
+            assert build_ioring_read_file(mut st, ring, fref, dref, 10u32, 0u64, 0x1003u64, 0u32) == S_OK
+            assert build_ioring_read_file(mut st, ring, fref, dref, 4u32, 999u64, 0x1004u64, 0u32) == S_OK
+            assert build_ioring_read_file(mut st, ring, fref, dref, 4u32, 0u64, 0x1005u64, 0u32) == IORING_E_SUBMISSION_QUEUE_FULL
+
+            let sub_va = buf + 144u64
+            assert submit_ioring(mut st, ring, 4u32, 0xFFFF_FFFFu32, sub_va) == S_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(sub_va) == 4u32
+
+            let cqe_va = buf + 160u64
+            assert pop_ioring_completion(mut st, ring, cqe_va) == S_OK
+            assert port_guest_mem.GuestMemSys.rd_u64(cqe_va) == 0x1001u64
+            assert pop_ioring_completion(mut st, ring, cqe_va) == S_OK
+            assert port_guest_mem.GuestMemSys.rd_u64(cqe_va + 16u64) == 10u64
+            assert port_guest_mem.GuestMemSys.rd_u8(reg_dst + 4u64) == 65u8
+            assert pop_ioring_completion(mut st, ring, cqe_va) == S_OK
+            assert port_guest_mem.GuestMemSys.rd_u8(raw_dst) == 48u8
+            assert pop_ioring_completion(mut st, ring, cqe_va) == S_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(cqe_va + 8u64).cast_signed() == HRESULT_ERROR_HANDLE_EOF
+            assert pop_ioring_completion(mut st, ring, cqe_va) == S_FALSE
+            assert close_ioring(mut st, ring) == S_OK
+            assert close_ioring(mut st, ring) == E_HANDLE
+            st.destroy()
+            let _ = port_guest_mem.GuestMemSys.vm_free(buf, 4096u64)
+        }
+    }
+}
+
+test "profile ini parsing struct and win31 registry mappings" {
+    let bom_utf8 = std.bytes.Bytes.new()
+    bom_utf8.push_byte(0xEFu8)
+    bom_utf8.push_byte(0xBBu8)
+    bom_utf8.push_byte(0xBFu8)
+    bom_utf8.push_str("[App]\r\nk=v\r\n")
+    assert section_from_bytes(bom_utf8.view_of(), "app") == .Ok("k=v\0")
+    provide { port_guest_mem.GuestMemSys } {
+        provide { MockK32FHost } {
+            let buf = port_guest_mem.GuestMemSys.vm_alloc(0u64, 4096u64, 3u32, 0i32)
+            assert buf != 0u64
+            t_write_ansi(buf + 0u64, "sec")
+            t_write_ansi(buf + 32u64, "key")
+            t_write_ansi(buf + 64u64, "C:\\sample.ini")
+            t_write_ansi(buf + 128u64, "num")
+            t_write_ansi(buf + 160u64, "bin")
+            let n = get_private_profile_string_a(buf, buf + 32u64, 0u64, buf + 200u64, 64u32, buf + 64u64)
+            assert n == 5u32
+            assert port_guest_mem.GuestMemSys.rd_u8(buf + 200u64) == 72u8
+            assert get_private_profile_int_a(buf, buf + 128u64, 0i32, buf + 64u64) == 42u32
+            assert get_private_profile_struct_a(buf, buf + 160u64, buf + 300u64, 2u32, buf + 64u64) == WIN32_TRUE
+            assert port_guest_mem.GuestMemSys.rd_u8(buf + 300u64) == 1u8
+            assert port_guest_mem.GuestMemSys.rd_u8(buf + 301u64) == 2u8
+
+            // QueryWin31IniFilesMappedToRegistry: "Odd.ini\0Map\0\0\0" -> 14 UTF-16 units.
+            let used_va = buf + 400u64
+            let out_va = buf + 409u64
+            port_guest_mem.GuestMemSys.fill(out_va - 1u64, 0xABu8, 64u64)
+            assert query_win31_ini_files_mapped_to_registry(1u32, out_va, 30u32, used_va) == WIN32_TRUE
+            assert port_guest_mem.GuestMemSys.rd_u32(used_va) == 1u32
+            assert query_win31_ini_files_mapped_to_registry(2u32, out_va, 14u32, used_va) == WIN32_TRUE
+            assert port_guest_mem.GuestMemSys.rd_u32(used_va) == 1u32
+            assert query_win31_ini_files_mapped_to_registry(2u32, out_va, 15u32, used_va) == WIN32_TRUE
+            assert port_guest_mem.GuestMemSys.rd_u32(used_va) == 14u32
+            assert port_guest_mem.GuestMemSys.rd_u16(out_va) == 79u16
+            let _ = port_guest_mem.GuestMemSys.vm_free(buf, 4096u64)
+        }
+    }
+}
+
+test "context xstate alignment compaction locate and copy" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { MockK32FHost } {
+            let buf = port_guest_mem.GuestMemSys.vm_alloc(0u64, 8192u64, 3u32, 0i32)
+            assert buf != 0u64
+            let len_va = buf + 1u64
+            let ctx_out = buf + 9u64
+            let dst_out = buf + 17u64
+            let mask_va = buf + 25u64
+            let rec_src = buf + 67u64
+            let rec_dst = buf + 4100u64
+            let flags: u32 = 0x0010_0040u32
+            port_guest_mem.GuestMemSys.wr_u32(len_va, 0u32)
+            assert initialize_context_2(0u64, flags, ctx_out, len_va, 7u64) == WIN32_FALSE
+            assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+            let req = port_guest_mem.GuestMemSys.rd_u32(len_va)
+            assert req == 0x66Fu32
+            assert initialize_context_2(rec_src, flags, ctx_out, len_va, 7u64) == WIN32_TRUE
+            let ctx = port_guest_mem.GuestMemSys.rd_u64(ctx_out)
+            assert (ctx & 15u64) == 0u64
+            let ymm = locate_xstate_feature(ctx, 2u32, len_va)
+            assert ymm != 0u64 && port_guest_mem.GuestMemSys.rd_u32(len_va) == 256u32
+            assert set_xstate_features_mask(ctx, 0xFFFF_FFFF_FFFF_FFFFu64) == WIN32_TRUE
+            assert context_get_features(ctx, mask_va) == WIN32_TRUE
+            assert port_guest_mem.GuestMemSys.rd_u64(mask_va) == 7u64
+            port_guest_mem.GuestMemSys.wr_u64(ymm, 0x1234_5678_9ABC_DEF0u64)
+
+            port_guest_mem.GuestMemSys.wr_u32(len_va, req)
+            assert initialize_context_2(rec_dst, flags, dst_out, len_va, 7u64) == WIN32_TRUE
+            let dst = port_guest_mem.GuestMemSys.rd_u64(dst_out)
+            assert copy_context(dst, flags, ctx) == WIN32_TRUE
+            let dst_ymm = locate_xstate_feature(dst, 2u32, 0u64)
+            assert port_guest_mem.GuestMemSys.rd_u64(dst_ymm) == 0x1234_5678_9ABC_DEF0u64
+            let _ = port_guest_mem.GuestMemSys.vm_free(buf, 8192u64)
+        }
+    }
+}
+
+test "memory controls awe extended alloc heap summary and probes" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { MockK32FHost } {
+            let buf = port_guest_mem.GuestMemSys.vm_alloc(0u64, 4096u64, 3u32, 0i32)
+            assert buf != 0u64
+            assert get_system_file_cache_size(buf + 1u64, buf + 9u64, buf + 17u64) == WIN32_TRUE
+            assert port_guest_mem.GuestMemSys.rd_u64(buf + 9u64) > 0u64
+            assert set_system_file_cache_size(4096u64, 8192u64, 3u32) == WIN32_FALSE
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            assert set_system_file_cache_size(4096u64, 8192u64, 0u32) == WIN32_FALSE
+            assert get_last_error() == ERROR_PRIVILEGE_NOT_HELD
+
+            port_guest_mem.GuestMemSys.wr_u64(buf + 32u64, 1u64)
+            assert allocate_user_physical_pages(CURRENT_PROCESS_HANDLE, buf + 32u64, buf + 40u64) == WIN32_FALSE
+            assert get_last_error() == ERROR_PRIVILEGE_NOT_HELD
+            assert map_user_physical_pages(65536u64, 1u64, 0u64) == WIN32_FALSE
+            assert get_last_error() == ERROR_INVALID_ADDRESS
+
+            assert virtual_alloc_from_app(0u64, 4096u64, MEM_COMMIT, 0x40u32) == 0u64
+            assert virtual_alloc_from_app(0u64, 4096u64, MEM_COMMIT, 0x04u32) == 0x4000_0000u64
+            assert virtual_alloc_2(0u64, 0u64, 4096u64, MEM_RESERVE, 4u32, 0u64, 0u32) == 0x4100_0000u64
+            assert virtual_alloc_ex(T_CHILD_PROC, 0u64, 4096u64, MEM_COMMIT, 4u32) == 0u64
+            assert get_last_error() == ERROR_ACCESS_DENIED
+            assert offer_virtual_memory(0u64, 0u64, 1u32) == 0u32
+            assert reclaim_virtual_memory(0u64, 0u64) == 0u32
+            assert discard_virtual_memory(1u64, 4096u64) == ERROR_INVALID_PARAMETER
+
+            // KUSER_SHARED_DATA shadow read via ReadProcessMemory.
+            assert read_process_memory(CURRENT_PROCESS_HANDLE, 0x7FFE_0000u64, buf + 64u64, 8u64, buf + 80u64) == WIN32_TRUE
+            assert port_guest_mem.GuestMemSys.rd_u8(buf + 64u64) == 0x55u8
+            assert port_guest_mem.GuestMemSys.rd_u64(buf + 80u64) == 8u64
+
+            port_guest_mem.GuestMemSys.wr_u32(buf + 100u64, 40u32)
+            assert heap_summary(T_HEAP_H, 0u32, buf + 100u64) == WIN32_TRUE
+            assert port_guest_mem.GuestMemSys.rd_u64(buf + 108u64) == 128u64
+            assert get_process_heaps(1u32, buf + 160u64) == 1u32
+            assert port_guest_mem.GuestMemSys.rd_u64(buf + 160u64) == T_HEAP_H
+            assert is_bad_read_ptr(0xDEAD_BEEFu64, 4u64) == WIN32_TRUE
+            assert is_bad_read_ptr(buf, 4u64) == WIN32_FALSE
+            t_write_ansi(buf + 200u64, "ok")
+            assert is_bad_string_ptr_a(buf + 200u64, 16u64) == WIN32_FALSE
+            let _ = port_guest_mem.GuestMemSys.vm_free(buf, 4096u64)
+        }
+    }
+}
+
+test "module dirs psapi actctx mui and resource update" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { MockK32FHost } {
+            let st = Kernel32FState.new()
+            let buf = port_guest_mem.GuestMemSys.vm_alloc(0u64, 4096u64, 3u32, 0i32)
+            assert buf != 0u64
+            // DLL search directories (incl. unpaired surrogate preservation).
+            assert set_default_dll_directories(mut st, 0u32) == WIN32_FALSE
+            assert set_default_dll_directories(mut st, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) == WIN32_TRUE
+            t_write_wide(buf + 1u64, "C:/Game/plugins")
+            let cookie = add_dll_directory(mut st, buf + 1u64)
+            assert cookie != 0u64 && (cookie >> 56) == 0u64
+            assert remove_dll_directory(mut st, cookie) == WIN32_TRUE
+            assert remove_dll_directory(mut st, cookie) == WIN32_FALSE
+
+            t_write_ansi(buf + 100u64, "Q:\\Custom\\")
+            assert set_dll_directory_a(mut st, buf + 100u64) == WIN32_TRUE
+            assert get_dll_directory_a(st, 0u32, 0u64) == 11u32
+            assert get_dll_directory_a(st, 11u32, buf + 140u64) == 10u32
+            assert set_dll_directory_w(mut st, 0u64) == WIN32_TRUE
+            assert get_dll_directory_a(st, 0u32, 0u64) == 1u32
+
+            // PSAPI GetModuleInformation preserves padding bytes 12..16.
+            let info_va = buf + 201u64
+            port_guest_mem.GuestMemSys.fill(info_va - 1u64, 0xABu8, 26u64)
+            assert get_module_information(CURRENT_PROCESS_HANDLE, T_MOD_BASE, info_va, 24u32) == WIN32_TRUE
+            assert port_guest_mem.GuestMemSys.rd_u64(info_va) == T_MOD_BASE
+            assert port_guest_mem.GuestMemSys.rd_u32(info_va + 8u64) == 0x10000u32
+            assert port_guest_mem.GuestMemSys.rd_u8(info_va + 12u64) == 0xABu8
+            assert port_guest_mem.GuestMemSys.rd_u64(info_va + 16u64) == T_MOD_ENTRY
+            assert k32_get_module_base_name_a(CURRENT_PROCESS_HANDLE, T_MOD_BASE, buf + 250u64, 64u32) == 15u32
+
+            // Activation context lifecycle.
+            let ac = create_actctx_w(buf)
+            assert ac == T_ACTCTX_H
+            assert activate_actctx(ac, buf + 320u64) == WIN32_TRUE
+            assert port_guest_mem.GuestMemSys.rd_u64(buf + 320u64) == 0xCAFEu64
+            t_write_ansi(buf + 340u64, "test")
+            assert find_actctx_section_string_a(mut st, 0u32, 0u64, 2u32, buf + 340u64, buf + 360u64) == WIN32_TRUE
+            assert deactivate_actctx(0u32, 0xCAFEu64) == WIN32_TRUE
+            assert zombify_actctx(ac) == WIN32_TRUE
+
+            // MUI path sizing & enumeration.
+            t_write_wide(buf + 400u64, "C:\\mui\\app.dll")
+            port_guest_mem.GuestMemSys.wr_u32(buf + 500u64, 0u32)
+            port_guest_mem.GuestMemSys.wr_u32(buf + 504u64, 0u32)
+            port_guest_mem.GuestMemSys.wr_u64(buf + 508u64, 0u64)
+            assert get_file_mui_path(0u32, buf + 400u64, 0u64, buf + 500u64, 0u64, buf + 504u64, buf + 508u64) == WIN32_TRUE
+            assert port_guest_mem.GuestMemSys.rd_u32(buf + 500u64) == 85u32
+            assert port_guest_mem.GuestMemSys.rd_u32(buf + 504u64) == 260u32
+
+            // Resource update roundtrip + stale stamp rejection + signed rejection.
+            t_write_wide(buf + 600u64, "C:\\sample64.exe")
+            let uh = begin_update_resource_w(mut st, buf + 600u64, WIN32_FALSE)
+            assert uh != 0u64 && (uh >> 56) == 0u64
+            t_write_ansi(buf + 660u64, "hello")
+            assert update_resource_a(mut st, uh, 10u64, 1u64, 0x0409u16, buf + 660u64, 5u32) == WIN32_TRUE
+            assert end_update_resource_w(mut st, uh, WIN32_FALSE) == WIN32_TRUE
+            t_write_wide(buf + 600u64, "C:\\stale.exe")
+            let uh2 = begin_update_resource_w(mut st, buf + 600u64, WIN32_TRUE)
+            assert uh2 != 0u64
+            assert update_resource_a(mut st, uh2, 10u64, 1u64, 0u16, buf + 660u64, 2u32) == WIN32_TRUE
+            assert end_update_resource_a(mut st, uh2, WIN32_FALSE) == WIN32_FALSE
+            assert get_last_error() == ERROR_SHARING_VIOLATION
+
+            // Signed PE fails closed.
+            let signed = t_make_sample_pe(true)
+            set_u32_le(mut signed, 88u64 + 112u64 + 32u64, 1024u32)
+            assert pe_image_parse(move signed, false).is_err()
+
+            // In-memory PE resource tree roundtrip (names before IDs).
+            let tree = res_tree_new()
+            assert res_tree_edit(mut tree, res_key_id(10u16), res_key_id(1u16), 0x0409u16, .Some(std.bytes.of_str("abc"))).is_ok()
+            let .Ok(enc_rsrc) = res_tree_encode(tree, 0x2000u32) else {
+                assert false
+                return
+            }
+            let .Ok(rt) = res_tree_parse(enc_rsrc.view_of(), 0x2000u32) else {
+                assert false
+                return
+            }
+            assert res_tree_same_entries(tree, rt)
+
+            st.destroy()
+            let _ = port_guest_mem.GuestMemSys.vm_free(buf, 4096u64)
+        }
+    }
+}
+
+test "volume enumeration labels and disk space info" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { MockK32FHost } {
+            let st = Kernel32FState.new()
+            let buf = port_guest_mem.GuestMemSys.vm_alloc(0u64, 4096u64, 3u32, 0i32)
+            assert buf != 0u64
+            let out_w = buf + 1u64
+            assert find_first_volume_w(mut st, out_w, 49u32) == INVALID_HANDLE_VALUE
+            assert get_last_error() == ERROR_FILENAME_EXCED_RANGE
+            let vh = find_first_volume_w(mut st, out_w, 50u32)
+            assert vh != INVALID_HANDLE_VALUE && (vh >> 56) == 0u64
+            assert find_next_volume_a(st, vh, out_w, 50u32) == WIN32_FALSE
+            assert get_last_error() == ERROR_NO_MORE_FILES
+            assert find_volume_close(mut st, vh) == WIN32_TRUE
+            assert find_volume_close(mut st, vh) == WIN32_FALSE
+
+            t_write_ansi(buf + 200u64, "q:\\")
+            assert get_volume_name_for_volume_mount_point_a(buf + 200u64, buf + 220u64, 50u32) == WIN32_TRUE
+            let cnt_va = buf + 301u64
+            assert get_volume_path_names_for_volume_name_w(out_w, 0u64, 0u32, cnt_va) == WIN32_FALSE
+            assert get_last_error() == ERROR_MORE_DATA
+            let need = port_guest_mem.GuestMemSys.rd_u32(cnt_va)
+            assert need == 9u32
+            assert get_volume_path_names_for_volume_name_w(out_w, buf + 321u64, need, cnt_va) == WIN32_TRUE
+
+            t_write_ansi(buf + 400u64, "C:\\")
+            t_write_ansi(buf + 420u64, "Guest Label")
+            assert set_volume_label_a(mut st, buf + 400u64, buf + 420u64) == WIN32_TRUE
+            assert volume_label(st) == "Guest Label"
+
+            let dsi_va = buf + 501u64
+            assert get_disk_space_information_a(0u64, 0u64) == HRESULT_NT_INVALID_PARAMETER
+            assert get_disk_space_information_a(buf + 400u64, dsi_va) == S_OK
+            assert port_guest_mem.GuestMemSys.rd_u64(dsi_va) == 10u64
+            assert port_guest_mem.GuestMemSys.rd_u64(dsi_va + 8u64) == 4u64
+            assert port_guest_mem.GuestMemSys.rd_u64(dsi_va + 24u64) == 9u64
+            assert port_guest_mem.GuestMemSys.rd_u64(dsi_va + 32u64) == 3u64
+            assert port_guest_mem.GuestMemSys.rd_u64(dsi_va + 48u64) == 6u64
+            assert port_guest_mem.GuestMemSys.rd_u32(dsi_va + 88u64) == 8u32
+            assert port_guest_mem.GuestMemSys.rd_u32(dsi_va + 92u64) == 512u32
+
+            st.destroy()
+            let _ = port_guest_mem.GuestMemSys.vm_free(buf, 4096u64)
+        }
+    }
+}

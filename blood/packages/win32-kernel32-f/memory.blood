@@ -1,0 +1,790 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/{memory.rs,memory/controls.rs}.
+// Adapted from Wine 12.0-rc2 dlls/kernelbase/memory.c (Copyright 1997 Alexandre
+// Julliard), dlls/kernel32/virtual.c (Copyright 1997 Alexandre Julliard),
+// dlls/kernel32/heap.c (Copyright 1995-1997 Alexandre Julliard, 1996 Huw Davies,
+// 1998 Ulrich Weigand), and dlls/ntdll/unix/virtual.c (Copyright 1997, 2002,
+// 2020 Alexandre Julliard).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Extended virtual memory, AWE/file-cache controls, process memory, heap
+/// locking/summary/enumeration, legacy `Global*`, memory resource notification,
+/// secure memory cache callbacks, and `IsBad*Ptr` probes (40 `kernel32.dll`
+/// exports; the 5 `CONTEXT`/`XSTATE` exports live in `context.blood`).
+namespace win32_kernel32_f
+
+pub const MEM_COMMIT: u32 = 0x1000u32
+pub const MEM_RESERVE: u32 = 0x2000u32
+pub const MEM_REPLACE_PLACEHOLDER: u32 = 0x4000u32
+pub const MEM_RESERVE_PLACEHOLDER: u32 = 0x0004_0000u32
+pub const GUEST_PAGE_SIZE: u64 = 0x1000u64
+pub const GUEST_ALLOC_GRANULARITY: u64 = 0x10000u64
+pub const MAX_USER_ADDR: u64 = 0x7FFF_FFFE_FFFFu64
+priv const KUSER_LEN: u64 = 0x1000u64
+
+priv fn is_exec_prot(prot: u32) -> bool {
+    let base = prot & 0xFFu32
+    base == 0x10u32 || base == 0x20u32 || base == 0x40u32 || base == 0x80u32
+}
+
+priv fn is_pow2_u64(v: u64) -> bool {
+    v != 0u64 && (v & (v - 1u64)) == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// File-cache limits & AWE controls (`memory/controls.rs`, 6 exports)
+// ---------------------------------------------------------------------------
+
+pub fn get_system_file_cache_size(
+    min_va: u64,
+    max_va: u64,
+    flags_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if min_va == 0u64 || max_va == 0u64 || flags_va == 0u64 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if !guest_accessible(min_va, 8u64, true)
+        || !guest_accessible(max_va, 8u64, true)
+        || !guest_accessible(flags_va, 4u64, true)
+    {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    let .Some(high) = Kernel32FHost.reported_physical_memory() else {
+        return fail_bool(ERROR_NOT_SUPPORTED)
+    }
+    let _ = guest_write_u64(min_va, 0u64)
+    let _ = guest_write_u64(max_va, high)
+    let _ = guest_write_u32(flags_va, 0u32)
+    WIN32_TRUE
+}
+
+pub fn set_system_file_cache_size(
+    min: u64,
+    max: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let umax: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    if (flags & bnot32(15u32)) != 0u32
+        || (flags & 3u32) == 3u32
+        || (flags & 12u32) == 12u32
+        || min > max
+        || (min == umax) != (max == umax)
+    {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if !Kernel32FHost.has_privilege(5u32) {
+        return fail_bool(ERROR_PRIVILEGE_NOT_HELD)
+    }
+    fail_bool(ERROR_NOT_SUPPORTED)
+}
+
+priv fn awe_page_count(
+    process: u64,
+    count_va: u64,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let pc = Kernel32FHost.check_process_handle(process)
+    if pc != ERROR_SUCCESS { return .Err(pc) }
+    if count_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let n = match (try guest_read_u64_checked(count_va)) {
+        .Ok(v) => v
+        .Err(e) => { return .Err(e.code) }
+    }
+    if n == 0u64 || n > I64_MAX_U64 / GUEST_PAGE_SIZE {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if !guest_accessible(count_va, 8u64, true) { return .Err(ERROR_NOACCESS) }
+    .Ok(n)
+}
+
+pub fn allocate_user_physical_pages_numa(
+    process: u64,
+    count_va: u64,
+    pages_va: u64,
+    node: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let n = match awe_page_count(process, count_va) {
+        .Ok(v) => v
+        .Err(e) => { return fail_bool(e) }
+    }
+    if pages_va == 0u64 || (node != 0u32 && node != 0xFFFF_FFFFu32) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if !Kernel32FHost.has_privilege(4u32) {
+        return fail_bool(ERROR_PRIVILEGE_NOT_HELD)
+    }
+    if !guest_accessible(pages_va, n * 8u64, true) {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    fail_bool(ERROR_NOT_SUPPORTED)
+}
+
+pub fn allocate_user_physical_pages(
+    process: u64,
+    count_va: u64,
+    pages_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    allocate_user_physical_pages_numa(process, count_va, pages_va, 0xFFFF_FFFFu32)
+}
+
+pub fn free_user_physical_pages(
+    process: u64,
+    count_va: u64,
+    pages_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let n = match awe_page_count(process, count_va) {
+        .Ok(v) => v
+        .Err(e) => { return fail_bool(e) }
+    }
+    if pages_va == 0u64 || !guest_accessible(pages_va, n * 8u64, false) {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    fail_bool(ERROR_INVALID_PARAMETER)
+}
+
+pub fn map_user_physical_pages(
+    address: u64,
+    count: u64,
+    pages_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if address == 0u64
+        || (address % GUEST_PAGE_SIZE) != 0u64
+        || count == 0u64
+        || count > I64_MAX_U64 / GUEST_PAGE_SIZE
+        || (try port_bytes.checked_add_u64(address, count * GUEST_PAGE_SIZE)).is_err()
+    {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if pages_va != 0u64 && !guest_accessible(pages_va, count * 8u64, false) {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    fail_bool(ERROR_INVALID_ADDRESS)
+}
+
+// ---------------------------------------------------------------------------
+// Secure memory cache callbacks (2 partial exports)
+// ---------------------------------------------------------------------------
+
+pub fn add_secure_memory_cache_callback(
+    callback: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let st = Kernel32FHost.register_secure_mem_callback(callback)
+    if st != STATUS_SUCCESS {
+        return fail_bool(ntstatus_to_win32(st))
+    }
+    WIN32_TRUE
+}
+
+pub fn remove_secure_memory_cache_callback(
+    callback: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if !Kernel32FHost.deregister_secure_mem_callback(callback) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Extended `Virtual*` wrappers (13 exports)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct MemAddressRequirements {
+    pub lowest: u64 = 0u64
+    pub highest: u64 = 0u64
+    pub alignment: u64 = 0u64
+}
+
+pub fn parse_extended_requirements(
+    ext_va: u64,
+    count: u32,
+) -> Result<MemAddressRequirements, u32> needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let req = MemAddressRequirements {}
+    if count == 0u32 { return .Ok(req) }
+    if ext_va == 0u64 || count > 6u32 { return .Err(ERROR_INVALID_PARAMETER) }
+    let total_bytes = count.to_u64() * 16u64
+    let raw = match (try guest_read_checked(ext_va, total_bytes)) {
+        .Ok(b) => move b
+        .Err(_) => { return .Err(ERROR_NOACCESS) }
+    }
+    let seen: u32 = 0u32
+    for i in 0u64..count.to_u64() {
+        let ty_flags = rd64(raw.view_of(), i * 16u64)
+        let value = rd64(raw.view_of(), i * 16u64 + 8u64)
+        let ty = low_u32(ty_flags) & 0xFFu32
+        if ty < 1u32 || ty > 6u32 || (seen & (1u32 << ty)) != 0u32 {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+        seen = seen | (1u32 << ty)
+        if ty == 1u32 {
+            if value == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+            let rb = match (try guest_read_checked(value, 24u64)) {
+                .Ok(b) => move b
+                .Err(_) => { return .Err(ERROR_NOACCESS) }
+            }
+            let low = rd64(rb.view_of(), 0u64)
+            let high = rd64(rb.view_of(), 8u64)
+            let align = rd64(rb.view_of(), 16u64)
+            if (align != 0u64 && (!is_pow2_u64(align) || align < GUEST_ALLOC_GRANULARITY))
+                || low > MAX_USER_ADDR
+                || (low % GUEST_ALLOC_GRANULARITY) != 0u64
+                || high > MAX_USER_ADDR
+                || (high != 0u64 && (high <= low || ((high + 1u64) % GUEST_PAGE_SIZE) != 0u64))
+            {
+                return .Err(ERROR_INVALID_PARAMETER)
+            }
+            req = MemAddressRequirements { lowest: low, highest: high, alignment: align }
+        } else if ty == 2u32 {
+            // Preferred NUMA node: fallback permitted on single unified node.
+        } else if ty == 5u32 && low_u32(value) == 0u32 {
+            // Zero MemExtendedParameterAttributeFlags.
+        } else {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+    }
+    .Ok(req)
+}
+
+priv fn virtual_alloc_local(
+    addr: u64,
+    size: u64,
+    ty: u32,
+    prot: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if (ty & (MEM_RESERVE_PLACEHOLDER | MEM_REPLACE_PLACEHOLDER)) != 0u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    match (try Kernel32FHost.vm_alloc(addr, size, ty, prot)) {
+        .Ok(p) => p
+        .Err(e) => {
+            set_last_error(e.code)
+            0u64
+        }
+    }
+}
+
+pub fn virtual_alloc_ex(
+    proc_h: u64,
+    addr: u64,
+    size: u64,
+    ty: u32,
+    prot: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let pc = Kernel32FHost.check_process_handle(proc_h)
+    if pc != ERROR_SUCCESS {
+        set_last_error(pc)
+        return 0u64
+    }
+    virtual_alloc_local(addr, size, ty, prot)
+}
+
+pub fn virtual_alloc_ex_numa(
+    proc_h: u64,
+    addr: u64,
+    size: u64,
+    ty: u32,
+    prot: u32,
+    _preferred_node: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    virtual_alloc_ex(proc_h, addr, size, ty, prot)
+}
+
+pub fn virtual_alloc_2(
+    proc_h: u64,
+    addr: u64,
+    size: u64,
+    ty: u32,
+    prot: u32,
+    ext_va: u64,
+    count: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    // NULL process handle targets the current process per Microsoft Learn.
+    if proc_h != 0u64 {
+        let pc = Kernel32FHost.check_process_handle(proc_h)
+        if pc != ERROR_SUCCESS {
+            set_last_error(pc)
+            return 0u64
+        }
+    }
+    let req = match parse_extended_requirements(ext_va, count) {
+        .Ok(r) => r
+        .Err(e) => {
+            set_last_error(e)
+            return 0u64
+        }
+    }
+    if addr != 0u64 && (req.lowest != 0u64 || req.highest != 0u64 || req.alignment != 0u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    match (try Kernel32FHost.vm_alloc_extended(addr, size, ty, prot, req.lowest, req.highest, req.alignment)) {
+        .Ok(p) => p
+        .Err(e) => {
+            set_last_error(e.code)
+            0u64
+        }
+    }
+}
+
+pub fn virtual_alloc_from_app(
+    addr: u64,
+    size: u64,
+    ty: u32,
+    prot: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if is_exec_prot(prot) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    virtual_alloc_local(addr, size, ty, prot)
+}
+
+pub fn virtual_alloc_2_from_app(
+    proc_h: u64,
+    addr: u64,
+    size: u64,
+    ty: u32,
+    prot: u32,
+    ext_va: u64,
+    count: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if is_exec_prot(prot) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    virtual_alloc_2(proc_h, addr, size, ty, prot, ext_va, count)
+}
+
+pub fn virtual_protect_from_app(
+    addr: u64,
+    size: u64,
+    prot: u32,
+    old_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    match (try Kernel32FHost.vm_protect(addr, size, prot, old_va)) {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+pub fn virtual_free_ex(
+    proc_h: u64,
+    addr: u64,
+    size: u64,
+    ty: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let pc = Kernel32FHost.check_process_handle(proc_h)
+    if pc != ERROR_SUCCESS { return fail_bool(pc) }
+    match (try Kernel32FHost.vm_free(addr, size, ty)) {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+pub fn virtual_query_ex(
+    proc_h: u64,
+    addr: u64,
+    out_va: u64,
+    len: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let pc = Kernel32FHost.check_process_handle(proc_h)
+    if pc != ERROR_SUCCESS {
+        set_last_error(pc)
+        return 0u64
+    }
+    match (try Kernel32FHost.vm_query(addr, out_va, len)) {
+        .Ok(n) => n
+        .Err(e) => {
+            set_last_error(e.code)
+            0u64
+        }
+    }
+}
+
+pub fn query_virtual_memory_information(
+    proc_h: u64,
+    addr: u64,
+    class: u32,
+    out_va: u64,
+    len: u64,
+    returned_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if class != 0u32 { return WIN32_FALSE }
+    if len < 24u64 { return fail_bool(ERROR_BAD_LENGTH) }
+    let pc = Kernel32FHost.check_process_handle(proc_h)
+    if pc != ERROR_SUCCESS { return fail_bool(pc) }
+    let count: u64 = if len >= 32u64 { 32u64 } else { 24u64 }
+    if !guest_accessible(out_va, count, true)
+        || (returned_va != 0u64 && !guest_accessible(returned_va, 8u64, true))
+    {
+        return memory_status(STATUS_ACCESS_VIOLATION)
+    }
+    if addr > MAX_USER_ADDR { return memory_status(STATUS_INVALID_PARAMETER) }
+    let .Some(info) = Kernel32FHost.vm_query_region_info(addr) else {
+        return memory_status(STATUS_INVALID_ADDRESS)
+    }
+    let staged = zero_vec(count)
+    for i in 0u64..8u64 { staged[i] = ((info.base >> (i * 8u64)) & 0xFFu64).to_u8() }
+    set_u32_le(mut staged, 8u64, info.protection)
+    set_u32_le(mut staged, 12u64, info.flags)
+    for i in 0u64..8u64 { staged[16u64 + i] = ((info.size >> (i * 8u64)) & 0xFFu64).to_u8() }
+    if count >= 32u64 {
+        for i in 0u64..8u64 { staged[24u64 + i] = ((info.commit >> (i * 8u64)) & 0xFFu64).to_u8() }
+    }
+    port_guest_mem.GuestMemSys.write_from(out_va, staged.view_of(), count)
+    if returned_va != 0u64 {
+        port_guest_mem.GuestMemSys.wr_u64(returned_va, 48u64)
+    }
+    WIN32_TRUE
+}
+
+pub fn virtual_lock(
+    addr: u64,
+    size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if size == 0u64 || addr == 0u64 {
+        return memory_status(STATUS_INVALID_PARAMETER)
+    }
+    let .Ok(raw_end) = (try port_bytes.checked_add_u64(addr, size)) else {
+        return memory_status(STATUS_INVALID_PARAMETER)
+    }
+    let rem = raw_end % GUEST_PAGE_SIZE
+    let end: u64 = if rem == 0u64 {
+        raw_end
+    } else {
+        let .Ok(aligned) = (try port_bytes.checked_add_u64(raw_end, GUEST_PAGE_SIZE - rem)) else {
+            return memory_status(STATUS_INVALID_PARAMETER)
+        }
+        aligned
+    }
+    if end > I64_MAX_U64 { return memory_status(STATUS_INVALID_PARAMETER) }
+    memory_status(Kernel32FHost.vm_lock(addr, size))
+}
+
+pub fn prefetch_virtual_memory(
+    proc_h: u64,
+    count: u64,
+    entries_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if count == 0u64 { return memory_status(STATUS_INVALID_PARAMETER_3) }
+    let .Ok(bytes) = (try port_bytes.checked_mul_u64(count, 16u64)) else {
+        return memory_status(STATUS_INVALID_PARAMETER_3)
+    }
+    if bytes > I64_MAX_U64 { return memory_status(STATUS_INVALID_PARAMETER_3) }
+    if flags != 0u32 { return memory_status(STATUS_INVALID_PARAMETER_5) }
+    let pc = Kernel32FHost.check_process_handle(proc_h)
+    if pc != ERROR_SUCCESS {
+        return memory_status(if pc == ERROR_ACCESS_DENIED { STATUS_ACCESS_DENIED } else { STATUS_INVALID_HANDLE })
+    }
+    if entries_va == 0u64 || Kernel32FHost.vm_first_inaccessible(entries_va, bytes, false).is_some() {
+        return memory_status(STATUS_ACCESS_VIOLATION)
+    }
+    for i in 0u64..count {
+        let a = port_guest_mem.GuestMemSys.rd_u64(entries_va + i * 16u64)
+        let s = port_guest_mem.GuestMemSys.rd_u64(entries_va + i * 16u64 + 8u64)
+        let .Ok(end) = (try port_bytes.checked_add_u64(a, s)) else {
+            return memory_status(STATUS_INVALID_PARAMETER_4)
+        }
+        if s == 0u64 || end > I64_MAX_U64 {
+            return memory_status(STATUS_INVALID_PARAMETER_4)
+        }
+    }
+    for i in 0u64..count {
+        let a = port_guest_mem.GuestMemSys.rd_u64(entries_va + i * 16u64)
+        let s = port_guest_mem.GuestMemSys.rd_u64(entries_va + i * 16u64 + 8u64)
+        let .Ok(end) = (try port_bytes.checked_add_u64(a, s)) else {
+            return memory_status(STATUS_INVALID_PARAMETER_4)
+        }
+        if s == 0u64 || end > I64_MAX_U64 {
+            return memory_status(STATUS_INVALID_PARAMETER_4)
+        }
+        if !Kernel32FHost.vm_prefetch_range(a, end) {
+            return memory_status(STATUS_UNSUCCESSFUL)
+        }
+    }
+    WIN32_TRUE
+}
+
+pub fn discard_virtual_memory(
+    addr: u64,
+    size: u64,
+) -> u32 needs { Kernel32FHost } {
+    if size == 0u64 || ((addr | size) & (GUEST_PAGE_SIZE - 1u64)) != 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if (try port_bytes.checked_add_u64(addr, size)).is_err() {
+        return ERROR_INVALID_PARAMETER
+    }
+    Kernel32FHost.vm_discard(addr, size)
+}
+
+pub fn offer_virtual_memory(_addr: u64, _size: u64, _priority: u32) -> u32 {
+    ERROR_SUCCESS
+}
+
+pub fn reclaim_virtual_memory(_addr: u64, _size: u64) -> u32 {
+    ERROR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Process memory read/write (2 exports)
+// ---------------------------------------------------------------------------
+
+pub fn read_process_memory(
+    proc_h: u64,
+    base_addr: u64,
+    buf_va: u64,
+    size: u64,
+    bytes_read_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if Kernel32FHost.read_passive_snapshot(proc_h, base_addr, buf_va, size, bytes_read_va) is .Some(st) {
+        if st == STATUS_SUCCESS { return WIN32_TRUE }
+        return fail_bool(ntstatus_to_win32(st))
+    }
+    if bytes_read_va != 0u64 && guest_accessible(bytes_read_va, 8u64, true) {
+        port_guest_mem.GuestMemSys.wr_u64(bytes_read_va, 0u64)
+    }
+    let pc = Kernel32FHost.check_process_handle(proc_h)
+    if pc != ERROR_SUCCESS {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    if buf_va == 0u64 && size > 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if size == 0u64 { return WIN32_TRUE }
+    let kbase = Kernel32FHost.kuser_shared_data_base()
+    let end_addr = (try port_bytes.checked_add_u64(base_addr, size)).ok() ?? 0xFFFF_FFFF_FFFF_FFFFu64
+    if base_addr >= kbase && end_addr <= kbase + KUSER_LEN {
+        if Kernel32FHost.read_kuser_shadow(base_addr - kbase, size) is .Some(shadow) {
+            if shadow.len() == size && guest_accessible(buf_va, size, true) {
+                port_guest_mem.GuestMemSys.write_from(buf_va, shadow.view_of(), size)
+                if bytes_read_va != 0u64 && guest_accessible(bytes_read_va, 8u64, true) {
+                    port_guest_mem.GuestMemSys.wr_u64(bytes_read_va, size)
+                }
+                return WIN32_TRUE
+            }
+        }
+    }
+    match (try Kernel32FHost.read_process_memory(base_addr, buf_va, size)) {
+        .Ok(got) => {
+            if bytes_read_va != 0u64 && guest_accessible(bytes_read_va, 8u64, true) {
+                port_guest_mem.GuestMemSys.wr_u64(bytes_read_va, got)
+            }
+            WIN32_TRUE
+        }
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+pub fn write_process_memory(
+    proc_h: u64,
+    base_addr: u64,
+    buf_va: u64,
+    size: u64,
+    bytes_written_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if bytes_written_va != 0u64 && guest_accessible(bytes_written_va, 8u64, true) {
+        port_guest_mem.GuestMemSys.wr_u64(bytes_written_va, 0u64)
+    }
+    let pc = Kernel32FHost.check_process_handle(proc_h)
+    if pc != ERROR_SUCCESS { return fail_bool(ERROR_INVALID_HANDLE) }
+    if (base_addr == 0u64 || buf_va == 0u64) && size > 0u64 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if size == 0u64 { return WIN32_TRUE }
+    match (try Kernel32FHost.write_process_memory(base_addr, buf_va, size)) {
+        .Ok(wrote) => {
+            if bytes_written_va != 0u64 && guest_accessible(bytes_written_va, 8u64, true) {
+                port_guest_mem.GuestMemSys.wr_u64(bytes_written_va, wrote)
+            }
+            WIN32_TRUE
+        }
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Heaps & legacy `Global*` & memory resource notification (9 exports)
+// ---------------------------------------------------------------------------
+
+pub fn get_process_heaps(
+    n: u32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let all = match (try Kernel32FHost.heap_all_handles()) {
+        .Ok(v) => move v
+        .Err(e) => { return fail_u32(e.code) }
+    }
+    if n.to_u64() >= all.len() {
+        let byte_len = all.len() * 8u64
+        if byte_len > 0u64 {
+            if !guest_accessible(out_va, byte_len, true) {
+                return fail_u32(ERROR_NOACCESS)
+            }
+            for i in 0u64..all.len() {
+                port_guest_mem.GuestMemSys.wr_u64(out_va + i * 8u64, all[i])
+            }
+        }
+    }
+    all.len().to_u32()
+}
+
+pub fn heap_lock(h: u64) -> i32 needs { Kernel32FHost } {
+    if Kernel32FHost.heap_lock(h) { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+pub fn heap_unlock(h: u64) -> i32 needs { Kernel32FHost } {
+    if Kernel32FHost.heap_unlock(h) { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+pub fn heap_summary(
+    h: u64,
+    flags: u32,
+    summary_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if summary_va == 0u64 || flags != 0u32 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let cb = match (try guest_read_u32_checked(summary_va)) {
+        .Ok(v) => v
+        .Err(_) => { return fail_bool(ERROR_NOACCESS) }
+    }
+    if cb != 40u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if !guest_accessible(summary_va, 40u64, true) {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    let info = match (try Kernel32FHost.heap_summary(h)) {
+        .Ok(v) => v
+        .Err(e) => { return memory_status(e.status) }
+    }
+    port_guest_mem.GuestMemSys.wr_u64(summary_va + 8u64, info.allocated)
+    port_guest_mem.GuestMemSys.wr_u64(summary_va + 16u64, info.committed)
+    port_guest_mem.GuestMemSys.wr_u64(summary_va + 24u64, info.committed)
+    port_guest_mem.GuestMemSys.wr_u64(summary_va + 32u64, info.committed)
+    WIN32_TRUE
+}
+
+pub fn global_wire(handle: u64) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    match (try Kernel32FHost.global_lock(handle)) {
+        .Ok(p) => p
+        .Err(e) => {
+            set_last_error(e.code)
+            0u64
+        }
+    }
+}
+
+pub fn global_unwire(handle: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    match (try Kernel32FHost.global_unlock(handle)) {
+        .Ok(still_locked) => if still_locked { WIN32_TRUE } else { WIN32_FALSE }
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+pub fn global_fix(handle: u64) needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let _ = global_wire(handle)
+}
+
+pub fn global_unfix(handle: u64) needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let _ = global_unwire(handle)
+}
+
+pub fn query_memory_resource_notification(
+    handle: u64,
+    state_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if state_va == 0u64 || !guest_accessible(state_va, 4u64, true) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let w = Kernel32FHost.wait_single_zero(handle)
+    let signaled: u32 = if w == WAIT_OBJECT_0 {
+        1u32
+    } else if w == WAIT_TIMEOUT {
+        0u32
+    } else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    port_guest_mem.GuestMemSys.wr_u32(state_va, signaled)
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// `IsBad*Ptr` probes (7 exports, strictly fail-closed under `.Unavailable`)
+// ---------------------------------------------------------------------------
+
+pub fn is_bad_write_ptr(lp: u64, ucb: u64) -> i32 needs { Kernel32FHost } {
+    if ucb == 0u64 { return WIN32_FALSE }
+    if lp == 0u64 || Kernel32FHost.vm_first_inaccessible(lp, ucb, true).is_some() {
+        WIN32_TRUE
+    } else {
+        WIN32_FALSE
+    }
+}
+
+pub fn is_bad_read_ptr(lp: u64, ucb: u64) -> i32 needs { Kernel32FHost } {
+    if ucb == 0u64 { return WIN32_FALSE }
+    if lp == 0u64 || Kernel32FHost.vm_first_inaccessible(lp, ucb, false).is_some() {
+        WIN32_TRUE
+    } else {
+        WIN32_FALSE
+    }
+}
+
+pub fn is_bad_code_ptr(code: u64) -> i32 needs { Kernel32FHost } {
+    is_bad_read_ptr(code, 1u64)
+}
+
+pub fn is_bad_huge_read_ptr(ptr: u64, size: u64) -> i32 needs { Kernel32FHost } {
+    is_bad_read_ptr(ptr, size)
+}
+
+pub fn is_bad_huge_write_ptr(ptr: u64, size: u64) -> i32 needs { Kernel32FHost } {
+    is_bad_write_ptr(ptr, size)
+}
+
+priv fn scan_string_probe(addr_in: u64, max_units: u64, width: u64) -> i32 needs { Kernel32FHost } {
+    if max_units == 0u64 { return WIN32_FALSE }
+    if addr_in == 0u64 { return WIN32_TRUE }
+    let addr = addr_in
+    let remaining = max_units
+    while remaining > 0u64 {
+        let room = GUEST_PAGE_SIZE - (addr & (GUEST_PAGE_SIZE - 1u64))
+        let page_units = if room / width == 0u64 { 1u64 } else { room / width }
+        let units = if remaining < page_units { remaining } else { page_units }
+        let bytes = units * width
+        let buf = Kernel32FHost.string_page_prefix(addr, bytes)
+        let prefix = buf.len()
+        if prefix > 0u64 && prefix < width {
+            let .Ok(next_addr) = (try port_bytes.checked_add_u64(addr, prefix)) else {
+                return WIN32_TRUE
+            }
+            let tail = Kernel32FHost.string_page_prefix(next_addr, width - prefix)
+            extend_bytes(mut buf, tail.view_of())
+            prefix = buf.len()
+        }
+        let readable = prefix - (prefix % width)
+        if readable == 0u64 { return WIN32_TRUE }
+        let count = readable / width
+        for i in 0u64..count {
+            let all_zero = if width == 1u64 {
+                buf[i] == 0u8
+            } else {
+                buf[i * 2u64] == 0u8 && buf[i * 2u64 + 1u64] == 0u8
+            }
+            if all_zero { return WIN32_FALSE }
+        }
+        let .Ok(next) = (try port_bytes.checked_add_u64(addr, readable)) else {
+            return WIN32_TRUE
+        }
+        addr = next
+        remaining -= count
+    }
+    WIN32_FALSE
+}
+
+pub fn is_bad_string_ptr_a(ptr: u64, max_chars: u64) -> i32 needs { Kernel32FHost } {
+    scan_string_probe(ptr, max_chars, 1u64)
+}
+
+pub fn is_bad_string_ptr_w(ptr: u64, max_chars: u64) -> i32 needs { Kernel32FHost } {
+    scan_string_probe(ptr, max_chars, 2u64)
+}

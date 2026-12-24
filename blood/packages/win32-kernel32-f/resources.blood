@@ -1,0 +1,469 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/module/resources.rs.
+// Adapted from Wine 12.0-rc2 dlls/kernelbase/loader.c and
+// dlls/kernel32/resource.c (Copyright 1993 Robert J. Amstadt, 1995, 2003,
+// 2019 Alexandre Julliard, 2006 Mike McCormack).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Resource directory parsing, lookup, and snapshot-based enumeration for
+/// mapped PE images (backing `EnumResource{Types,Names,Languages}{,Ex}{A,W}`
+/// and `GetFileMUIInfo` / `UpdateResource`).
+namespace win32_kernel32_f
+
+priv const RES_MISSING: u32 = ERROR_RESOURCE_DATA_NOT_FOUND
+priv const RESOURCE_ENUM_LN: u32 = 1u32
+
+/// Parse a Win32 resource identifier (`MAKEINTRESOURCE`, `"#123"`, or string).
+/// Uppercases string keys with `upcase_unit` for NT-style lookup.
+pub fn parse_resource_key(
+    value: u64,
+    wide: bool,
+) -> Result<ResTreeKey, u32> needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if value <= 0xFFFFu64 {
+        return .Ok(res_key_id(value.to_u16()))
+    }
+    let units: Vec<u16> = if wide {
+        let raw = match (try guest_read_terminated_bytes(value, true, 0x10000u64)) {
+            .Ok(b) => move b
+            .Err(_) => { return .Err(ERROR_INVALID_PARAMETER) }
+        }
+        let n = raw.len() >> 1
+        let out: Vec<u16> = Vec.with_capacity(n)
+        for i in 0u64..n { out.push(rd16(raw.view_of(), i * 2u64)) }
+        out
+    } else {
+        let raw = match (try guest_read_terminated_bytes(value, false, 4u64 * 0x10000u64)) {
+            .Ok(b) => move b
+            .Err(_) => { return .Err(ERROR_INVALID_PARAMETER) }
+        }
+        win32_rt_base.utf8_to_utf16_units(decode_utf8_lossy(raw.view_of()))
+    }
+    if units.len() > 0xFFFFu64 { return .Err(ERROR_INVALID_PARAMETER) }
+    if units.len() >= 1u64 && units[0u64] == 0x23u16 {
+        if units.len() == 1u64 { return .Err(ERROR_INVALID_PARAMETER) }
+        let acc: u32 = 0u32
+        for i in 1u64..units.len() {
+            let u = units[i]
+            if u < 0x30u16 || u > 0x39u16 { return .Err(ERROR_INVALID_PARAMETER) }
+            acc = acc * 10u32 + (u - 0x30u16).to_u32()
+            if acc > 0xFFFFu32 { return .Err(ERROR_INVALID_PARAMETER) }
+        }
+        return .Ok(res_key_id(acc.to_u16()))
+    }
+    for elem in mut units {
+        elem = upcase_unit(elem)
+    }
+    .Ok(res_key_text(move units))
+}
+
+@derive(Copy, Eq, Show)
+pub struct ResDirView {
+    pub base: u64
+    pub root: u64
+    pub size: u64
+    pub image_size: u64
+}
+
+pub struct ResDirItem {
+    pub is_text: bool
+    pub id: u16
+    pub text: Vec<u16>
+    pub child: u64
+}
+
+priv fn res_read_u16(addr: u64) -> Result<u16, u32> needs { Kernel32FHost } {
+    let .Some(b) = Kernel32FHost.safe_read(addr, 2u64) else { return .Err(RES_MISSING) }
+    if b.len() < 2u64 { return .Err(RES_MISSING) }
+    .Ok(rd16(b.view_of(), 0u64))
+}
+
+priv fn res_read_u32(addr: u64) -> Result<u32, u32> needs { Kernel32FHost } {
+    let .Some(b) = Kernel32FHost.safe_read(addr, 4u64) else { return .Err(RES_MISSING) }
+    if b.len() < 4u64 { return .Err(RES_MISSING) }
+    .Ok(rd32(b.view_of(), 0u64))
+}
+
+pub fn res_dir_open(module: u64) -> Result<ResDirView, u32> needs { Kernel32FHost } {
+    if Kernel32FHost.loader_resource_bounds(module) is .Some(b) {
+        if !b.has_resources || b.root == 0u64 || b.size < 16u64 {
+            return .Err(RES_MISSING)
+        }
+        return .Ok(ResDirView { base: b.base, root: b.root, size: b.size, image_size: b.image_size })
+    }
+    let base = module & bnot64(3u64)
+    if Kernel32FHost.loader_is_present() {
+        if Kernel32FHost.loader_main_module().is_some()
+            || Kernel32FHost.loader_module_from_address(base).is_some()
+            || Kernel32FHost.loader_module_image_info(base).is_some()
+            || Kernel32FHost.loader_has_datafile_tag(base)
+        {
+            return .Err(RES_MISSING)
+        }
+    }
+    if base < 0x10000u64 { return .Err(RES_MISSING) }
+    if Kernel32FHost.vm_first_inaccessible(base, 64u64, false).is_some() {
+        return .Err(RES_MISSING)
+    }
+    let mz = match res_read_u16(base) {
+        .Ok(v) => v
+        .Err(e) => { return .Err(e) }
+    }
+    if mz != 0x5A4Du16 { return .Err(RES_MISSING) }
+    let offset = match res_read_u32(base + 0x3Cu64) {
+        .Ok(v) => v.to_u64()
+        .Err(e) => { return .Err(e) }
+    }
+    let end = offset + 24u64 + 136u64
+    if offset < 64u64 || Kernel32FHost.vm_first_inaccessible(base, end, false).is_some() {
+        return .Err(RES_MISSING)
+    }
+    let nt = base + offset
+    let opt = nt + 24u64
+    let sig = match res_read_u32(nt) {
+        .Ok(v) => v
+        .Err(e) => { return .Err(e) }
+    }
+    let opt_len = match res_read_u16(nt + 20u64) {
+        .Ok(v) => v
+        .Err(e) => { return .Err(e) }
+    }
+    let magic = match res_read_u16(opt) {
+        .Ok(v) => v
+        .Err(e) => { return .Err(e) }
+    }
+    let rva_cnt = match res_read_u32(opt + 108u64) {
+        .Ok(v) => v
+        .Err(e) => { return .Err(e) }
+    }
+    if sig != 0x4550u32 || (opt_len != 0u16 && opt_len < 136u16) || magic != 0x20Bu16 || rva_cnt < 3u32 {
+        return .Err(RES_MISSING)
+    }
+    let raw_img_sz = match res_read_u32(opt + 56u64) {
+        .Ok(v) => v.to_u64()
+        .Err(e) => { return .Err(e) }
+    }
+    let rva = match res_read_u32(opt + 128u64) {
+        .Ok(v) => v.to_u64()
+        .Err(e) => { return .Err(e) }
+    }
+    let size = match res_read_u32(opt + 132u64) {
+        .Ok(v) => v.to_u64()
+        .Err(e) => { return .Err(e) }
+    }
+    let .Ok(root) = (try port_bytes.checked_add_u64(base, rva)) else { return .Err(RES_MISSING) }
+    let image_size = if raw_img_sz == 0u64 { rva + size } else { raw_img_sz }
+    if image_size < end || rva == 0u64 || size < 16u64 || rva + size > image_size
+        || Kernel32FHost.vm_first_inaccessible(base, image_size, false).is_some()
+        || Kernel32FHost.vm_first_inaccessible(root, size, false).is_some()
+    {
+        return .Err(RES_MISSING)
+    }
+    .Ok(ResDirView { base, root, size, image_size })
+}
+
+pub fn res_dir_open_optional(module: u64) -> Result<Option<ResDirView>, u32> needs { Kernel32FHost } {
+    if Kernel32FHost.loader_resource_bounds(module) is .Some(b) {
+        if !b.has_resources { return .Ok(.None) }
+    }
+    match res_dir_open(module) {
+        .Ok(v) => .Ok(.Some(v))
+        .Err(_) => .Ok(.None)
+    }
+}
+
+priv fn res_dir_addr(d: ResDirView, offset: u64, bytes: u64) -> Result<u64, u32> {
+    let .Ok(end) = (try port_bytes.checked_add_u64(offset, bytes)) else { return .Err(RES_MISSING) }
+    if end > d.size { return .Err(RES_MISSING) }
+    .Ok(d.root + offset)
+}
+
+pub fn res_dir_entries(
+    d: ResDirView,
+    offset: u64,
+    languages: bool,
+) -> Result<Vec<ResDirItem>, u32> needs { Kernel32FHost } {
+    let header = match res_dir_addr(d, offset, 16u64) {
+        .Ok(v) => v
+        .Err(e) => { return .Err(e) }
+    }
+    let named = match res_read_u16(header + 12u64) {
+        .Ok(v) => v.to_u64()
+        .Err(e) => { return .Err(e) }
+    }
+    let ids = match res_read_u16(header + 14u64) {
+        .Ok(v) => v.to_u64()
+        .Err(e) => { return .Err(e) }
+    }
+    let count = named + ids
+    let start = match res_dir_addr(d, offset + 16u64, count * 8u64) {
+        .Ok(v) => v
+        .Err(e) => { return .Err(e) }
+    }
+    let out: Vec<ResDirItem> = Vec.with_capacity(count)
+    let seen_str: Map<u64, Vec<u16>> = Map.new()
+    let budget = d.size
+    for i in 0u64..count {
+        let key_raw = match res_read_u32(start + i * 8u64) {
+            .Ok(v) => v
+            .Err(e) => { return .Err(e) }
+        }
+        let target = match res_read_u32(start + i * 8u64 + 4u64) {
+            .Ok(v) => v
+            .Err(e) => { return .Err(e) }
+        }
+        let child = (target & bnot32(RSRC_DIR_BIT)).to_u64()
+        let entry = match res_dir_addr(d, child, 16u64) {
+            .Ok(v) => v
+            .Err(e) => { return .Err(e) }
+        }
+        if ((target & RSRC_DIR_BIT) != 0u32) == languages
+            || ((key_raw & RSRC_DIR_BIT) != 0u32) != (i < named)
+        {
+            return .Err(RES_MISSING)
+        }
+        if languages {
+            let rva = match res_read_u32(entry) {
+                .Ok(v) => v.to_u64()
+                .Err(e) => { return .Err(e) }
+            }
+            let len = match res_read_u32(entry + 4u64) {
+                .Ok(v) => v.to_u64()
+                .Err(e) => { return .Err(e) }
+            }
+            if (key_raw & RSRC_DIR_BIT) != 0u32 || rva + len > d.image_size {
+                return .Err(RES_MISSING)
+            }
+        }
+        if (key_raw & RSRC_DIR_BIT) == 0u32 {
+            if key_raw > 0xFFFFu32 { return .Err(RES_MISSING) }
+            out.push(ResDirItem { is_text: false, id: key_raw.to_u16(), text: Vec.new(), child })
+        } else {
+            let pos = (key_raw & bnot32(RSRC_DIR_BIT)).to_u64()
+            let text_units: Vec<u16> = if seen_str.get_view(pos) is .Some(cached) {
+                clone_u16s(cached.view_of())
+            } else {
+                let len_addr = match res_dir_addr(d, pos, 2u64) {
+                    .Ok(v) => v
+                    .Err(e) => { return .Err(e) }
+                }
+                let slen = match res_read_u16(len_addr) {
+                    .Ok(v) => v.to_u64()
+                    .Err(e) => { return .Err(e) }
+                }
+                if budget < slen * 2u64 { return .Err(RES_MISSING) }
+                budget -= slen * 2u64
+                let data_addr = match res_dir_addr(d, pos + 2u64, slen * 2u64) {
+                    .Ok(v) => v
+                    .Err(e) => { return .Err(e) }
+                }
+                let raw_bytes = if slen == 0u64 {
+                    Vec.new()
+                } else {
+                    let .Some(b) = Kernel32FHost.safe_read(data_addr, slen * 2u64) else {
+                        return .Err(RES_MISSING)
+                    }
+                    if b.len() < slen * 2u64 { return .Err(RES_MISSING) }
+                    move b
+                }
+                let units: Vec<u16> = Vec.with_capacity(slen)
+                for j in 0u64..slen { units.push(rd16(raw_bytes.view_of(), j * 2u64)) }
+                seen_str.insert(pos, clone_u16s(units.view_of()))
+                move units
+            }
+            out.push(ResDirItem { is_text: true, id: 0u16, text: move text_units, child })
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn res_item_matches(item: ResDirItem, key: ResTreeKey) -> bool {
+    if !item.is_text && !key.is_text { return item.id == key.id }
+    if !item.is_text || !key.is_text { return false }
+    if item.text.len() != key.text.len() { return false }
+    for i in 0u64..item.text.len() {
+        if upcase_unit(item.text[i]) != key.text[i] { return false }
+    }
+    true
+}
+
+pub fn res_dir_descend(
+    d: ResDirView,
+    dir: u64,
+    key: ResTreeKey,
+    err_code: u32,
+) -> Result<u64, u32> needs { Kernel32FHost } {
+    let entries = match res_dir_entries(d, dir, false) {
+        .Ok(e) => move e
+        .Err(e) => { return .Err(e) }
+    }
+    for i in 0u64..entries.len() {
+        if entries.get_view(i) is .Some(it) {
+            if res_item_matches(it, key) { return .Ok(it.child) }
+        }
+    }
+    .Err(err_code)
+}
+
+pub fn res_dir_find_first(
+    d: ResDirView,
+    ty: ResTreeKey,
+    name: ResTreeKey,
+) -> Result<(u64, u64), u32> needs { Kernel32FHost } {
+    let types = match res_dir_descend(d, 0u64, ty, ERROR_RESOURCE_TYPE_NOT_FOUND) {
+        .Ok(v) => v
+        .Err(e) => { return .Err(e) }
+    }
+    let names = match res_dir_descend(d, types, name, ERROR_RESOURCE_NAME_NOT_FOUND) {
+        .Ok(v) => v
+        .Err(e) => { return .Err(e) }
+    }
+    let langs = match res_dir_entries(d, names, true) {
+        .Ok(e) => move e
+        .Err(e) => { return .Err(e) }
+    }
+    let order = Kernel32FHost.nls_resource_language_order()
+    let chosen: Option<u64> = .None
+    for oi in 0u64..order.len() {
+        let wanted = order[oi]
+        for li in 0u64..langs.len() {
+            if langs.get_view(li) is .Some(it) {
+                if !it.is_text && it.id == wanted {
+                    chosen = .Some(it.child)
+                    break
+                }
+            }
+        }
+        if chosen.is_some() { break }
+    }
+    if chosen.is_none() && !langs.is_empty() {
+        if langs.get_view(0u64) is .Some(first) {
+            chosen = .Some(first.child)
+        }
+    }
+    let .Some(child) = chosen else { return .Err(ERROR_RESOURCE_LANG_NOT_FOUND) }
+    let entry = match res_dir_addr(d, child, 16u64) {
+        .Ok(v) => v
+        .Err(e) => { return .Err(e) }
+    }
+    let rva = match res_read_u32(entry) {
+        .Ok(v) => v.to_u64()
+        .Err(e) => { return .Err(e) }
+    }
+    let len = match res_read_u32(entry + 4u64) {
+        .Ok(v) => v.to_u64()
+        .Err(e) => { return .Err(e) }
+    }
+    let len1 = if len > 1u64 { len } else { 1u64 }
+    if rva == 0u64 || rva + len1 > d.image_size { return .Err(RES_MISSING) }
+    let .Ok(start) = (try port_bytes.checked_add_u64(d.base, rva)) else { return .Err(RES_MISSING) }
+    .Ok((start, len))
+}
+
+/// Resource enumeration level: `0` = Types, `1` = Names(`ty`), `2` = Languages(`ty`, `name`).
+pub fn enum_resources(
+    mut state: Kernel32FState,
+    module_in: u64,
+    level: u32,
+    ty_va: u64,
+    name_va: u64,
+    wide: bool,
+    callback: u64,
+    param: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if flags != 0u32 && (flags & RESOURCE_ENUM_LN) == 0u32 {
+        return WIN32_FALSE
+    }
+    if callback == 0u64 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let module: u64 = if module_in == 0u64 {
+        Kernel32FHost.loader_main_module() ?? 0u64
+    } else {
+        module_in
+    }
+    let tree = match res_dir_open(module) {
+        .Ok(t) => t
+        .Err(e) => { return fail_bool(e) }
+    }
+    let entries = if level == 0u32 {
+        match res_dir_entries(tree, 0u64, false) {
+            .Ok(e) => move e
+            .Err(e) => { return fail_bool(e) }
+        }
+    } else if level == 1u32 {
+        let tk = match parse_resource_key(ty_va, wide) {
+            .Ok(k) => move k
+            .Err(e) => { return fail_bool(e) }
+        }
+        let sub = match res_dir_descend(tree, 0u64, tk, ERROR_RESOURCE_TYPE_NOT_FOUND) {
+            .Ok(v) => v
+            .Err(e) => { return fail_bool(e) }
+        }
+        match res_dir_entries(tree, sub, false) {
+            .Ok(e) => move e
+            .Err(e) => { return fail_bool(e) }
+        }
+    } else {
+        let tk = match parse_resource_key(ty_va, wide) {
+            .Ok(k) => move k
+            .Err(e) => { return fail_bool(e) }
+        }
+        let nk = match parse_resource_key(name_va, wide) {
+            .Ok(k) => move k
+            .Err(e) => { return fail_bool(e) }
+        }
+        let sub_t = match res_dir_descend(tree, 0u64, tk, ERROR_RESOURCE_TYPE_NOT_FOUND) {
+            .Ok(v) => v
+            .Err(e) => { return fail_bool(e) }
+        }
+        let sub_n = match res_dir_descend(tree, sub_t, nk, ERROR_RESOURCE_NAME_NOT_FOUND) {
+            .Ok(v) => v
+            .Err(e) => { return fail_bool(e) }
+        }
+        match res_dir_entries(tree, sub_n, true) {
+            .Ok(e) => move e
+            .Err(e) => { return fail_bool(e) }
+        }
+    }
+
+    let result = WIN32_FALSE
+    for it in entries {
+        if !Kernel32FHost.is_valid_callback(callback) {
+            return fail_bool(ERROR_INVALID_PARAMETER)
+        }
+        let scratch: u64 = 0u64
+        let item_arg: u64 = if !it.is_text {
+            it.id.to_u64()
+        } else if wide {
+            let raw = encode_u16_units_le(it.text.view_of())
+            push_u16_le(mut raw, 0u16)
+            scratch = alloc_scratch_bytes(mut state, raw.view_of())
+            if scratch == 0u64 { return fail_bool(ERROR_NOT_ENOUGH_MEMORY) }
+            scratch
+        } else {
+            let s = decode_utf16_units_lossy(it.text.view_of())
+            let raw = clone_bytes(std.bytes.of_str(s).view_of())
+            raw.push(0u8)
+            scratch = alloc_scratch_bytes(mut state, raw.view_of())
+            if scratch == 0u64 { return fail_bool(ERROR_NOT_ENOUGH_MEMORY) }
+            scratch
+        }
+        let call_res = if level == 0u32 {
+            try Kernel32FHost.call_guest5(callback, module, item_arg, param, 0u64, 0u64)
+        } else if level == 1u32 {
+            try Kernel32FHost.call_guest5(callback, module, ty_va, item_arg, param, 0u64)
+        } else {
+            try Kernel32FHost.call_guest5(callback, module, ty_va, name_va, item_arg, param)
+        }
+        if scratch != 0u64 { free_scratch(mut state, scratch) }
+        match call_res {
+            .Err(e) => { return fail_bool(e.code) }
+            .Ok(rc) => {
+                result = low_i32(rc)
+                if result == WIN32_FALSE { break }
+            }
+        }
+    }
+    result
+}

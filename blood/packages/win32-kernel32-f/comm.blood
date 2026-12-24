@@ -1,0 +1,832 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/{comm.rs,comm/defaults.rs,comm/serial.rs}.
+// Adapted from Wine 12.0-rc2 dlls/kernel32/comm.c (Copyright 1996 Erik Bos,
+// Marcus Meissner), dlls/serialui/confdlg.c (Copyright 2000, 2004 Mike McCormack),
+// and dlls/kernelbase/file.c (Copyright 1993 John Burton, 1996, 2004 Alexandre
+// Julliard, 2008 Jeff Zaroyko). IOCTLs follow include/ddk/ntddser.h.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Serial configuration parsing, `COMMCONFIG` registry defaults, and serial
+/// device IOCTL APIs (28 `kernel32.dll` exports).
+namespace win32_kernel32_f
+
+priv const DCB_FLAG_CTS: u32 = 1u32 << 2
+priv const DCB_FLAG_DSR: u32 = 1u32 << 3
+priv const DCB_FLAG_DTR: u32 = 3u32 << 4
+priv const DCB_FLAG_DSR_SENSITIVITY: u32 = 1u32 << 6
+priv const DCB_FLAG_XON: u32 = (1u32 << 8) | (1u32 << 9)
+priv const DCB_FLAG_RTS: u32 = 3u32 << 12
+priv const WIN64_OVERLAPPED_SIZE: u64 = 32u64
+
+@derive(Copy, Default)
+priv struct CommSettings {
+    pub has_baud: bool = false
+    pub baud: u32 = 0u32
+    pub has_data: bool = false
+    pub data: u8 = 0u8
+    pub has_parity: bool = false
+    pub parity: u8 = 0u8
+    pub stop: u8 = 0u8
+    pub flags_mask: u32 = 0u32
+    pub flags_value: u32 = 0u32
+    pub has_timeout: bool = false
+    pub timeout: bool = false
+}
+
+priv fn comm_set_flags(mut s: CommSettings, mask: u32, value: u32) {
+    s.flags_mask = s.flags_mask | mask
+    s.flags_value = (s.flags_value & bnot32(mask)) | value
+}
+
+priv fn comm_parse_u32(s: str) -> Option<u32> {
+    if s.is_empty() { return .None }
+    let acc: u64 = 0u64
+    let overflowed = false
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !is_ascii_digit(b) { return .None }
+        if !overflowed {
+            acc = acc * 10u64 + (b - 48u8).to_u64()
+            if acc > U32_MAX_U64 {
+                overflowed = true
+            }
+        }
+    }
+    if overflowed { .Some(0xFFFF_FFFFu32) } else { .Some(acc.to_u32()) }
+}
+
+priv fn comm_parse_data_bits(s: str) -> Option<u8> {
+    let .Some(bits) = comm_parse_u32(s) else { return .None }
+    if bits >= 5u32 && bits <= 8u32 { .Some(bits.to_u8()) } else { .None }
+}
+
+priv fn comm_parse_parity(s: str) -> Option<u8> {
+    if s == "n" { return .Some(0u8) }
+    if s == "o" { return .Some(1u8) }
+    if s == "e" { return .Some(2u8) }
+    if s == "m" { return .Some(3u8) }
+    if s == "s" { return .Some(4u8) }
+    .None
+}
+
+priv fn comm_parse_stop_bits(s: str) -> Option<u8> {
+    if s == "1.5" { return .Some(1u8) }
+    let .Some(v) = comm_parse_u32(s) else { return .None }
+    if v == 1u32 { return .Some(0u8) }
+    if v == 2u32 { return .Some(2u8) }
+    .None
+}
+
+priv fn trim_ascii_space(s: str) -> str {
+    let a: u64 = 0u64
+    while a < s.len() && s.byte(a) == 32u8 { a += 1u64 }
+    let b: u64 = s.len()
+    while b > a && s.byte(b - 1u64) == 32u8 { b -= 1u64 }
+    str_slice(s, a, b)
+}
+
+priv fn parse_comm_settings(definition: str) -> Option<CommSettings> {
+    let lower = ascii_to_lower(definition)
+    let body = lower
+    if body.starts_with("com") {
+        let port = str_slice(body, 3u64, body.len())
+        if port.is_empty() || port.byte(0u64) < 49u8 || port.byte(0u64) > 57u8 {
+            return .None
+        }
+        let i: u64 = 0u64
+        while i < port.len() && is_ascii_digit(port.byte(i)) { i += 1u64 }
+        body = str_slice(port, i, port.len())
+        if body.is_empty() || (body.byte(0u64) != 32u8 && body.byte(0u64) != 58u8) {
+            return .None
+        }
+        let j: u64 = 0u64
+        while j < body.len() && body.byte(j) == 32u8 { j += 1u64 }
+        body = str_slice(body, j, body.len())
+        if !body.is_empty() && body.byte(0u64) == 58u8 {
+            let k: u64 = 1u64
+            while k < body.len() && body.byte(k) == 32u8 { k += 1u64 }
+            body = str_slice(body, k, body.len())
+        }
+    } else if !body.is_empty() && body.byte(0u64) == 32u8 {
+        return .None
+    }
+
+    let out = CommSettings {}
+    if str_contains_byte(body, 44u8) {
+        let parts = body.split(",")
+        if parts.len() < 4u64 || parts.len() > 5u64 { return .None }
+        let .Some(rate) = comm_parse_u32(trim_ascii_space(parts[0u64])) else { return .None }
+        out.has_baud = true
+        out.baud = if rate == 11u32 || rate == 30u32 || rate == 60u32 {
+            rate * 10u32
+        } else if rate == 12u32 || rate == 24u32 || rate == 48u32 || rate == 96u32 {
+            rate * 100u32
+        } else if rate == 19u32 {
+            19200u32
+        } else {
+            rate
+        }
+        let .Some(par) = comm_parse_parity(trim_ascii_space(parts[1u64])) else { return .None }
+        out.has_parity = true
+        out.parity = par
+        let .Some(bits) = comm_parse_data_bits(trim_ascii_space(parts[2u64])) else { return .None }
+        out.has_data = true
+        out.data = bits
+        let .Some(stp) = comm_parse_stop_bits(trim_ascii_space(parts[3u64])) else { return .None }
+        out.stop = stp
+        let enabled: u32 = (1u32 << 4) | (1u32 << 12)
+        let flow_tok: str = if parts.len() == 5u64 { trim_ascii_space(parts[4u64]) } else { "" }
+        let flow: u32 = if flow_tok == "" {
+            enabled
+        } else if flow_tok == "x" {
+            enabled | DCB_FLAG_XON
+        } else if flow_tok == "p" {
+            (2u32 << 4) | (2u32 << 12) | DCB_FLAG_CTS | DCB_FLAG_DSR
+        } else {
+            return .None
+        }
+        comm_set_flags(mut out, DCB_FLAG_XON | DCB_FLAG_CTS | DCB_FLAG_DSR | DCB_FLAG_DTR | DCB_FLAG_RTS, flow)
+    } else {
+        if !body.is_empty() && body.byte(body.len() - 1u64) == 32u8 {
+            return .None
+        }
+        let has_stop = false
+        let stop_val: u8 = 0u8
+        let tokens = body.split(" ")
+        for ti in 0u64..tokens.len() {
+            let tok = tokens[ti]
+            if tok.is_empty() { continue }
+            let .Some((name, value)) = split_once_byte(tok, 61u8) else { return .None }
+            if name == "baud" {
+                let .Some(v) = comm_parse_u32(value) else { return .None }
+                out.has_baud = true
+                out.baud = v
+            } else if name == "parity" {
+                let .Some(v) = comm_parse_parity(value) else { return .None }
+                out.has_parity = true
+                out.parity = v
+            } else if name == "data" {
+                let .Some(v) = comm_parse_data_bits(value) else { return .None }
+                out.has_data = true
+                out.data = v
+            } else if name == "stop" {
+                let .Some(v) = comm_parse_stop_bits(value) else { return .None }
+                has_stop = true
+                stop_val = v
+            } else {
+                let on: bool = if value == "on" {
+                    true
+                } else if value == "off" {
+                    false
+                } else {
+                    return .None
+                }
+                if name == "to" {
+                    out.has_timeout = true
+                    out.timeout = on
+                } else if name == "xon" {
+                    comm_set_flags(mut out, DCB_FLAG_XON, if on { DCB_FLAG_XON } else { 0u32 })
+                } else if name == "octs" {
+                    comm_set_flags(mut out, DCB_FLAG_CTS, if on { DCB_FLAG_CTS } else { 0u32 })
+                } else if name == "odsr" {
+                    comm_set_flags(mut out, DCB_FLAG_DSR, if on { DCB_FLAG_DSR } else { 0u32 })
+                } else if name == "dtr" {
+                    comm_set_flags(mut out, DCB_FLAG_DTR, if on { 1u32 << 4 } else { 0u32 })
+                } else if name == "rts" {
+                    comm_set_flags(mut out, DCB_FLAG_RTS, if on { 1u32 << 12 } else { 0u32 })
+                } else if name == "idsr" {
+                    comm_set_flags(mut out, DCB_FLAG_DSR_SENSITIVITY, if on { DCB_FLAG_DSR_SENSITIVITY } else { 0u32 })
+                } else {
+                    return .None
+                }
+            }
+        }
+        out.stop = if has_stop {
+            stop_val
+        } else if out.has_baud && out.baud == 110u32 {
+            2u8
+        } else {
+            0u8
+        }
+    }
+    .Some(out)
+}
+
+priv fn build_comm_dcb_inner(
+    def_va: u64,
+    dcb_va: u64,
+    timeouts_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if def_va == 0u64 || dcb_va == 0u64 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if !guest_accessible(dcb_va, 28u64, true) {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    let def_str = guest_read_opt_text(def_va, wide) ?? ""
+    // Wine sets DCBlength even on syntax errors, consistent with Win9x MSLU.
+    let _ = guest_write_u32(dcb_va, 28u32)
+    let .Some(s) = parse_comm_settings(def_str) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if s.has_baud {
+        let _ = guest_write_u32(dcb_va + 4u64, s.baud)
+    }
+    if s.flags_mask != 0u32 {
+        let cur = port_guest_mem.GuestMemSys.rd_u32(dcb_va + 8u64)
+        let _ = guest_write_u32(dcb_va + 8u64, (cur & bnot32(s.flags_mask)) | s.flags_value)
+    }
+    if s.has_data {
+        let _ = guest_write_u8(dcb_va + 18u64, s.data)
+    }
+    if s.has_parity {
+        let _ = guest_write_u8(dcb_va + 19u64, s.parity)
+    }
+    let _ = guest_write_u8(dcb_va + 20u64, s.stop)
+    if s.has_timeout && timeouts_va != 0u64 {
+        if !guest_accessible(timeouts_va, 20u64, true) {
+            return fail_bool(ERROR_NOACCESS)
+        }
+        let tv: u32 = if s.timeout { 60_000u32 } else { 0u32 }
+        let _ = guest_write_u32(timeouts_va, 0u32)
+        let _ = guest_write_u32(timeouts_va + 4u64, 0u32)
+        let _ = guest_write_u32(timeouts_va + 8u64, 0u32)
+        let _ = guest_write_u32(timeouts_va + 12u64, 0u32)
+        let _ = guest_write_u32(timeouts_va + 16u64, tv)
+    }
+    WIN32_TRUE
+}
+
+pub fn build_comm_dcb_w(def_va: u64, dcb_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    build_comm_dcb_inner(def_va, dcb_va, 0u64, true)
+}
+
+pub fn build_comm_dcb_and_timeouts_w(
+    def_va: u64,
+    dcb_va: u64,
+    timeouts_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    build_comm_dcb_inner(def_va, dcb_va, timeouts_va, true)
+}
+
+pub fn build_comm_dcb_a(def_va: u64, dcb_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    build_comm_dcb_inner(def_va, dcb_va, 0u64, false)
+}
+
+pub fn build_comm_dcb_and_timeouts_a(
+    def_va: u64,
+    dcb_va: u64,
+    timeouts_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    build_comm_dcb_inner(def_va, dcb_va, timeouts_va, false)
+}
+
+// ---------------------------------------------------------------------------
+// Serial IOCTL requests (`comm/serial.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn serial_ioctl(function: u32) -> u32 {
+    (0x1Bu32 << 16) | (function << 2)
+}
+
+priv fn serial_issue(
+    h: u64,
+    function: u32,
+    input: [u8],
+    out_len: u32,
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    match (try Kernel32FHost.device_io_control(h, serial_ioctl(function), input, out_len)) {
+        .Err(e) => .Err(e.code)
+        .Ok(out) => {
+            if out.len() != out_len.to_u64() {
+                .Err(ERROR_BAD_LENGTH)
+            } else {
+                .Ok(move out)
+            }
+        }
+    }
+}
+
+priv fn serial_finish_empty(
+    h: u64,
+    function: u32,
+    input: [u8],
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    match serial_issue(h, function, input, 0u32) {
+        .Ok(_) => WIN32_TRUE
+        .Err(code) => fail_bool(code)
+    }
+}
+
+priv fn serial_output(
+    h: u64,
+    function: u32,
+    out_va: u64,
+    out_len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if out_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if !guest_accessible(out_va, out_len.to_u64(), true) { return fail_bool(ERROR_NOACCESS) }
+    let empty: Vec<u8> = Vec.new()
+    let data = match serial_issue(h, function, empty.view_of(), out_len) {
+        .Ok(b) => move b
+        .Err(code) => { return fail_bool(code) }
+    }
+    if (try guest_write_checked(out_va, data.view_of())).is_err() {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    WIN32_TRUE
+}
+
+pub fn get_comm_mask(h: u64, mask_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    serial_output(h, 16u32, mask_va, 4u32)
+}
+
+pub fn set_comm_mask(h: u64, mask: u32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let b = u32_le_bytes(mask)
+    serial_finish_empty(h, 17u32, b.view_of())
+}
+
+pub fn get_comm_modem_status(h: u64, status_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    serial_output(h, 26u32, status_va, 4u32)
+}
+
+pub fn get_comm_properties(h: u64, prop_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    serial_output(h, 29u32, prop_va, 64u32)
+}
+
+pub fn get_comm_timeouts(h: u64, timeouts_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    serial_output(h, 8u32, timeouts_va, 20u32)
+}
+
+pub fn set_comm_timeouts(h: u64, timeouts_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if timeouts_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    match (try guest_read_checked(timeouts_va, 20u64)) {
+        .Ok(b) => serial_finish_empty(h, 7u32, b.view_of())
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+pub fn setup_comm(h: u64, input: u32, output: u32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let sizes = zero_vec(8u64)
+    set_u32_le(mut sizes, 0u64, input)
+    set_u32_le(mut sizes, 4u64, output)
+    serial_finish_empty(h, 2u32, sizes.view_of())
+}
+
+pub fn transmit_comm_char(h: u64, ch: u8) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let b: Vec<u8> = Vec.with_capacity(1u64)
+    b.push(ch)
+    serial_finish_empty(h, 6u32, b.view_of())
+}
+
+pub fn purge_comm(h: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if (flags & bnot32(0xFu32)) != 0u32 || flags == 0u32 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let b = u32_le_bytes(flags)
+    serial_finish_empty(h, 19u32, b.view_of())
+}
+
+pub fn wait_comm_event(
+    h: u64,
+    events_va: u64,
+    ov_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if ov_va == 0u64 {
+        return serial_output(h, 18u32, events_va, 4u32)
+    }
+    if Kernel32FHost.vm_first_inaccessible(events_va, 4u64, true).is_some()
+        || Kernel32FHost.vm_first_inaccessible(ov_va, WIN64_OVERLAPPED_SIZE, true).is_some()
+    {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    let rc = Kernel32FHost.device_io_control_overlapped(h, serial_ioctl(18u32), events_va, 4u32, ov_va)
+    if rc == ERROR_SUCCESS { WIN32_TRUE } else { fail_bool(rc) }
+}
+
+pub fn escape_comm_function(h: u64, op: u32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let function: u32 = match op {
+        1u32 => 14u32
+        2u32 => 15u32
+        3u32 => 12u32
+        4u32 => 13u32
+        5u32 => 9u32
+        6u32 => 10u32
+        7u32 => 11u32
+        8u32 => 4u32
+        9u32 => 5u32
+        _ => { return fail_bool(ERROR_INVALID_PARAMETER) }
+    }
+    let empty: Vec<u8> = Vec.new()
+    serial_finish_empty(h, function, empty.view_of())
+}
+
+pub fn clear_comm_break(h: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    escape_comm_function(h, 9u32)
+}
+
+pub fn set_comm_break(h: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    escape_comm_function(h, 8u32)
+}
+
+pub fn serial_status_fields(s: [u8]) -> (u32, Vec<u8>) {
+    let raw = rd32(s, 0u64)
+    let errors = ((raw & 1u32) << 4)
+        | ((raw & 2u32) << 2)
+        | ((raw & 4u32) >> 1)
+        | ((raw & 8u32) >> 3)
+        | ((raw & 0x10u32) >> 2)
+    let b5: u32 = if s[16u64] != 0u8 { 1u32 << 5 } else { 0u32 }
+    let b6: u32 = if s[17u64] != 0u8 { 1u32 << 6 } else { 0u32 }
+    let flags = (rd32(s, 4u64) & 31u32) | b5 | b6
+    let stat = zero_vec(12u64)
+    set_u32_le(mut stat, 0u64, flags)
+    for i in 0u64..8u64 {
+        stat[4u64 + i] = s[8u64 + i]
+    }
+    (errors, stat)
+}
+
+pub fn clear_comm_error(
+    h: u64,
+    errors_va: u64,
+    stat_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if (errors_va != 0u64 && !guest_accessible(errors_va, 4u64, true))
+        || (stat_va != 0u64 && !guest_accessible(stat_va, 12u64, true))
+    {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    let empty: Vec<u8> = Vec.new()
+    let buf = match serial_issue(h, 27u32, empty.view_of(), 20u32) {
+        .Ok(b) => move b
+        .Err(code) => { return fail_bool(code) }
+    }
+    let (codes, fields) = serial_status_fields(buf.view_of())
+    if errors_va != 0u64 && (try guest_write_u32_checked(errors_va, codes)).is_err() {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    if stat_va != 0u64 && (try guest_write_checked(stat_va, fields.view_of())).is_err() {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    WIN32_TRUE
+}
+
+pub struct SerialDriverSettings {
+    pub baud: Vec<u8>
+    pub line: Vec<u8>
+    pub flow: Vec<u8>
+    pub chars: Vec<u8>
+}
+
+pub fn serial_decode_dcb(d: [u8]) -> Result<SerialDriverSettings, u32> {
+    let f = rd32(d, 8u64)
+    if ((f >> 4) & 3u32) == 3u32 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let control = ((f >> 4) & 3u32) | ((f & 0xCu32) << 1) | (f & 0x40u32) | ((f & 0x4000u32) << 17)
+    let replace = ((f >> 8) & 15u32) | ((f >> 6) & 0xC0u32) | ((f & 0x80u32) << 24)
+    let flow = zero_vec(16u64)
+    set_u32_le(mut flow, 0u64, control)
+    set_u32_le(mut flow, 4u64, replace)
+    flow[8u64] = d[14u64]
+    flow[9u64] = d[15u64]
+    flow[12u64] = d[16u64]
+    flow[13u64] = d[17u64]
+    let baud = zero_vec(4u64)
+    for i in 0u64..4u64 { baud[i] = d[4u64 + i] }
+    let line: Vec<u8> = Vec.with_capacity(3u64)
+    line.push(d[20u64])
+    line.push(d[19u64])
+    line.push(d[18u64])
+    let chars: Vec<u8> = Vec.with_capacity(6u64)
+    chars.push(d[24u64])
+    chars.push(d[23u64])
+    chars.push(0u8)
+    chars.push(d[25u64])
+    chars.push(d[21u64])
+    chars.push(d[22u64])
+    .Ok(SerialDriverSettings { baud, line, flow, chars })
+}
+
+pub fn serial_encode_dcb(s: SerialDriverSettings) -> Vec<u8> {
+    let control = rd32(s.flow.view_of(), 0u64)
+    let replace = rd32(s.flow.view_of(), 4u64)
+    let dtr: u32 = if (control & 3u32) == 3u32 { 0u32 } else { (control & 3u32) << 4 }
+    let flags = 1u32
+        | dtr
+        | ((control & 0x18u32) >> 1)
+        | (control & 0x40u32)
+        | ((control >> 31) << 14)
+        | ((replace & 15u32) << 8)
+        | ((replace & 0xC0u32) << 6)
+        | ((replace >> 31) << 7)
+    let d = zero_vec(28u64)
+    d[0u64] = 28u8
+    for i in 0u64..4u64 { d[4u64 + i] = s.baud[i] }
+    set_u32_le(mut d, 8u64, flags)
+    d[14u64] = s.flow[8u64]
+    d[15u64] = s.flow[9u64]
+    d[16u64] = s.flow[12u64]
+    d[17u64] = s.flow[13u64]
+    d[18u64] = s.line[2u64]
+    d[19u64] = s.line[1u64]
+    d[20u64] = s.line[0u64]
+    d[21u64] = s.chars[4u64]
+    d[22u64] = s.chars[5u64]
+    d[23u64] = s.chars[1u64]
+    d[24u64] = s.chars[0u64]
+    d[25u64] = s.chars[3u64]
+    d
+}
+
+priv fn serial_get_settings(h: u64) -> Result<SerialDriverSettings, u32> needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let empty: Vec<u8> = Vec.new()
+    let baud = match serial_issue(h, 20u32, empty.view_of(), 4u32) {
+        .Ok(b) => move b
+        .Err(e) => { return .Err(e) }
+    }
+    let line = match serial_issue(h, 21u32, empty.view_of(), 3u32) {
+        .Ok(b) => move b
+        .Err(e) => { return .Err(e) }
+    }
+    let flow = match serial_issue(h, 24u32, empty.view_of(), 16u32) {
+        .Ok(b) => move b
+        .Err(e) => { return .Err(e) }
+    }
+    let chars = match serial_issue(h, 22u32, empty.view_of(), 6u32) {
+        .Ok(b) => move b
+        .Err(e) => { return .Err(e) }
+    }
+    .Ok(SerialDriverSettings { baud, line, flow, chars })
+}
+
+pub fn get_comm_state(h: u64, dcb_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if dcb_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let s = match serial_get_settings(h) {
+        .Ok(v) => move v
+        .Err(e) => { return fail_bool(e) }
+    }
+    let encoded = serial_encode_dcb(s)
+    if (try guest_write_checked(dcb_va, encoded.view_of())).is_err() {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    WIN32_TRUE
+}
+
+pub fn set_comm_state(h: u64, dcb_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if dcb_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let raw = match (try guest_read_checked(dcb_va, 28u64)) {
+        .Ok(b) => move b
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    let s = match serial_decode_dcb(raw.view_of()) {
+        .Ok(v) => move v
+        .Err(e) => { return fail_bool(e) }
+    }
+    if serial_issue(h, 1u32, s.baud.view_of(), 0u32) is .Err(e) { return fail_bool(e) }
+    if serial_issue(h, 3u32, s.line.view_of(), 0u32) is .Err(e) { return fail_bool(e) }
+    if serial_issue(h, 25u32, s.flow.view_of(), 0u32) is .Err(e) { return fail_bool(e) }
+    if serial_issue(h, 23u32, s.chars.view_of(), 0u32) is .Err(e) { return fail_bool(e) }
+    WIN32_TRUE
+}
+
+priv fn publish_comm_config_bytes(
+    config_va: u64,
+    size_va: u64,
+    dcb: [u8],
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let out = zero_vec(52u64)
+    out[0u64] = 52u8
+    out[4u64] = 1u8
+    out[36u64] = 1u8 // PST_RS232
+    for i in 0u64..28u64 {
+        out[8u64 + i] = dcb[i]
+    }
+    if (try guest_write_checked(config_va, out.view_of())).is_err() {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    if (try guest_write_u32_checked(size_va, 52u32)).is_err() {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    WIN32_TRUE
+}
+
+priv fn check_comm_config_out(
+    config_va: u64,
+    size_va: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if config_va == 0u64 || size_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let cap = match (try guest_read_u32_checked(size_va)) {
+        .Ok(v) => v
+        .Err(e) => { return .Err(e.code) }
+    }
+    if cap < 52u32 {
+        if (try guest_write_u32_checked(size_va, 52u32)).is_err() {
+            return .Err(ERROR_NOACCESS)
+        }
+        return .Err(ERROR_INSUFFICIENT_BUFFER)
+    }
+    if !guest_accessible(size_va, 4u64, true) || !guest_accessible(config_va, 52u64, true) {
+        return .Err(ERROR_NOACCESS)
+    }
+    .Ok(())
+}
+
+pub fn get_comm_config(h: u64, config_va: u64, size_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if check_comm_config_out(config_va, size_va) is .Err(e) { return fail_bool(e) }
+    let s = match serial_get_settings(h) {
+        .Ok(v) => move v
+        .Err(e) => { return fail_bool(e) }
+    }
+    let dcb = serial_encode_dcb(s)
+    publish_comm_config_bytes(config_va, size_va, dcb.view_of())
+}
+
+pub fn set_comm_config(h: u64, config_va: u64, size: u32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if size < 52u32 || config_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Ok(dcb_va) = (try port_bytes.checked_add_u64(config_va, 8u64)) else {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    set_comm_state(h, dcb_va)
+}
+
+// ---------------------------------------------------------------------------
+// `COMMCONFIG` registry defaults & dialog (`comm/defaults.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn comm_port_name(name: str) -> Result<str, u32> {
+    let up = ascii_to_upper(name)
+    if up.len() == 4u64
+        && up.byte(0u64) == 67u8
+        && up.byte(1u64) == 79u8
+        && up.byte(2u64) == 77u8
+        && up.byte(3u64) >= 49u8
+        && up.byte(3u64) <= 57u8
+    {
+        .Ok(up)
+    } else {
+        .Err(ERROR_BADKEY)
+    }
+}
+
+priv fn read_comm_port_arg(
+    addr: u64,
+    wide: bool,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let raw = match (try guest_read_terminated_bytes(addr, wide, 260u64)) {
+        .Ok(b) => move b
+        .Err(e) => { return .Err(e.code) }
+    }
+    if wide {
+        let s = (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok() ?? ""
+        comm_port_name(s)
+    } else {
+        match (try std.text.from_utf8(raw)) {
+            .Ok(s) => comm_port_name(s)
+            .Err(_) => .Err(ERROR_BADKEY)
+        }
+    }
+}
+
+priv fn comm_registry_subkey(port: str) -> str {
+    "System\\CurrentControlSet\\Services\\Class\\Ports\\$port"
+}
+
+priv fn comm_read_default_dcb(port: str) -> Result<Vec<u8>, u32> needs { Kernel32FHost } {
+    match (try Kernel32FHost.reg_read_hklm_binary(comm_registry_subkey(port), "DCB")) {
+        .Ok(data) => {
+            if data.len() != 28u64 { .Err(ERROR_INVALID_PARAMETER) } else { .Ok(move data) }
+        }
+        .Err(e) => {
+            if e.code == ERROR_FILE_NOT_FOUND || e.code == ERROR_PATH_NOT_FOUND {
+                // SerialUI default for an unconfigured port: binary, 9600 8N1.
+                let dcb = zero_vec(28u64)
+                dcb[0u64] = 28u8
+                set_u32_le(mut dcb, 4u64, 9600u32)
+                dcb[8u64] = 1u8
+                dcb[18u64] = 8u8
+                .Ok(move dcb)
+            } else {
+                .Err(e.code)
+            }
+        }
+    }
+}
+
+priv fn get_default_comm_config_inner(
+    name_va: u64,
+    config_va: u64,
+    size_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if name_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if check_comm_config_out(config_va, size_va) is .Err(e) { return fail_bool(e) }
+    let port = match read_comm_port_arg(name_va, wide) {
+        .Ok(p) => p
+        .Err(e) => { return fail_bool(e) }
+    }
+    let dcb = match comm_read_default_dcb(port) {
+        .Ok(d) => move d
+        .Err(e) => { return fail_bool(e) }
+    }
+    publish_comm_config_bytes(config_va, size_va, dcb.view_of())
+}
+
+pub fn get_default_comm_config_w(name_va: u64, config_va: u64, size_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    get_default_comm_config_inner(name_va, config_va, size_va, true)
+}
+
+pub fn get_default_comm_config_a(name_va: u64, config_va: u64, size_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    get_default_comm_config_inner(name_va, config_va, size_va, false)
+}
+
+priv fn set_default_comm_config_inner(
+    name_va: u64,
+    config_va: u64,
+    size: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if config_va == 0u64 || size < 52u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let port = match read_comm_port_arg(name_va, wide) {
+        .Ok(p) => p
+        .Err(e) => { return fail_bool(e) }
+    }
+    let .Ok(dcb_va) = (try port_bytes.checked_add_u64(config_va, 8u64)) else {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    let dcb = match (try guest_read_checked(dcb_va, 28u64)) {
+        .Ok(b) => move b
+        .Err(e) => { return fail_bool(e.code) }
+    }
+    match (try Kernel32FHost.reg_write_hklm_binary(comm_registry_subkey(port), "DCB", dcb.view_of())) {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => fail_bool(e.code)
+    }
+}
+
+pub fn set_default_comm_config_w(name_va: u64, config_va: u64, size: u32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    set_default_comm_config_inner(name_va, config_va, size, true)
+}
+
+pub fn set_default_comm_config_a(name_va: u64, config_va: u64, size: u32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    set_default_comm_config_inner(name_va, config_va, size, false)
+}
+
+priv fn comm_config_dialog_inner(
+    mut state: Kernel32FState,
+    name_va: u64,
+    hwnd: u64,
+    config_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let port = match read_comm_port_arg(name_va, wide) {
+        .Ok(p) => p
+        .Err(e) => { return fail_bool(e) }
+    }
+    if hwnd != 0u64 && !Kernel32FHost.is_window(hwnd) {
+        return fail_bool(ERROR_INVALID_WINDOW_HANDLE)
+    }
+    if config_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if !guest_accessible(config_va, 52u64, true) { return fail_bool(ERROR_NOACCESS) }
+    let .Some(ui) = Kernel32FHost.loader_get_module_handle("serialui.dll") else {
+        return fail_bool(ERROR_MOD_NOT_FOUND)
+    }
+    let .Some(proc_va) = Kernel32FHost.loader_get_proc_address(ui, "drvCommConfigDialogW") else {
+        return fail_bool(ERROR_PROC_NOT_FOUND)
+    }
+    if !Kernel32FHost.is_valid_callback(proc_va) {
+        return fail_bool(ERROR_PROC_NOT_FOUND)
+    }
+    let wide_z = win32_rt_base.utf8_to_utf16le_z(port)
+    let scratch = alloc_scratch_bytes(mut state, wide_z.view_of())
+    if scratch == 0u64 { return fail_bool(ERROR_NOT_ENOUGH_MEMORY) }
+    let res = try Kernel32FHost.call_guest5(proc_va, scratch, hwnd, config_va, 0u64, 0u64)
+    free_scratch(mut state, scratch)
+    match res {
+        .Err(e) => fail_bool(e.code)
+        .Ok(rc) => {
+            let code = low_u32(rc)
+            if code != 0u32 { fail_bool(code) } else { WIN32_TRUE }
+        }
+    }
+}
+
+pub fn comm_config_dialog_w(
+    mut state: Kernel32FState,
+    name_va: u64,
+    hwnd: u64,
+    config_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    comm_config_dialog_inner(mut state, name_va, hwnd, config_va, true)
+}
+
+pub fn comm_config_dialog_a(
+    mut state: Kernel32FState,
+    name_va: u64,
+    hwnd: u64,
+    config_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    comm_config_dialog_inner(mut state, name_va, hwnd, config_va, false)
+}

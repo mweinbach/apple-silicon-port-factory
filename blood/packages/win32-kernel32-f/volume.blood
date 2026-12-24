@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/file/volume.rs.
+// Adapted from Wine 12.0-rc2 dlls/{kernel32,kernelbase}/volume.c,
+// dlls/ntdll/unix/file.c, include/winbase.h and include/winerror.h.
+// Copyright 1993 Erik Bos, 1996, 2004 Alexandre Julliard, 1999 Petr Tomasek,
+// 2000 Andreas Mohr, 2003 Eric Pouech and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest volume enumeration, virtual label, and disk-space allocation APIs
+/// (12 `kernel32.dll` exports). Exposes `volume_mount_name`, `volume_label`,
+/// and `volume_query_space` helpers for sibling `win32-kernel32-b` (`0x21`).
+namespace win32_kernel32_f
+
+pub const VIRTUAL_VOLUME_ROOT: str = "\\\\?\\Volume{00000000-0000-0000-0000-000000000001}\\"
+priv const DEFAULT_VOLUME_LABEL: str = "Macintosh HD"
+
+priv fn drive_list_contains(drives: [u8], ch: u8) -> bool {
+    let up = ascii_upper_byte(ch)
+    for i in 0u64..drives.len() {
+        if ascii_upper_byte(drives[i]) == up { return true }
+    }
+    false
+}
+
+priv fn validate_volume_root(root_in: str) -> Result<(), u32> needs { Kernel32FHost } {
+    if ascii_eq_ci(root_in, VIRTUAL_VOLUME_ROOT) { return .Ok(()) }
+    if root_in.is_empty() || root_in.byte(root_in.len() - 1u64) != 92u8 {
+        return .Err(ERROR_INVALID_NAME)
+    }
+    let root: str = if root_in.starts_with("\\\\?\\") {
+        str_slice(root_in, 4u64, root_in.len())
+    } else {
+        root_in.clone()
+    }
+    if Kernel32FHost.vfs_dos_mount_status(root) is .Some(is_vol) {
+        return if is_vol { .Ok(()) } else { .Err(ERROR_INVALID_PARAMETER) }
+    }
+    if root.len() > 3u64 { return .Err(ERROR_NOT_A_REPARSE_POINT) }
+    if root.len() != 3u64 || !is_ascii_alpha(root.byte(0u64)) || root.byte(1u64) != 58u8 {
+        return .Err(ERROR_INVALID_NAME)
+    }
+    let drives = Kernel32FHost.vfs_mounted_drives()
+    if !drive_list_contains(drives.view_of(), root.byte(0u64)) {
+        return .Err(ERROR_FILE_NOT_FOUND)
+    }
+    .Ok(())
+}
+
+/// Shared helper for `GetVolumeNameForVolumeMountPoint{A,W}`.
+pub fn volume_mount_name(
+    mount_opt: Option<str>,
+    out_va: u64,
+    cap: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let .Some(mount) = mount_opt else { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if out_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if validate_volume_root(mount) is .Err(e) { return fail_bool(e) }
+    if cap.to_u64() <= VIRTUAL_VOLUME_ROOT.len() {
+        return fail_bool(ERROR_FILENAME_EXCED_RANGE)
+    }
+    if !write_text_with_nul(VIRTUAL_VOLUME_ROOT, out_va, cap.to_u64(), wide) {
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+pub fn get_volume_name_for_volume_mount_point_a(
+    mount_va: u64,
+    out_va: u64,
+    cap: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    volume_mount_name(guest_read_opt_text(mount_va, false), out_va, cap, false)
+}
+
+priv fn is_volume_guid_path(name: str) -> bool {
+    if name.len() != VIRTUAL_VOLUME_ROOT.len() { return false }
+    if !ascii_eq_ci(str_slice(name, 0u64, 11u64), "\\\\?\\Volume{") { return false }
+    if !name.ends_with("}\\") { return false }
+    for i in 0u64..36u64 {
+        let b = name.byte(11u64 + i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if b != 45u8 { return false }
+        } else if hex_nibble(b).is_none() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn volume_paths_inner(
+    name: str,
+    out_va: u64,
+    cap: u32,
+    returned_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if !ascii_eq_ci(name, VIRTUAL_VOLUME_ROOT) {
+        return fail_bool(if is_volume_guid_path(name) { ERROR_FILE_NOT_FOUND } else { ERROR_INVALID_NAME })
+    }
+    let paths = std.bytes.Bytes.new()
+    let drives = Kernel32FHost.vfs_mounted_drives()
+    for i in 0u64..drives.len() {
+        let d = ascii_upper_byte(drives[i])
+        let db = std.bytes.Bytes.with_capacity(2u64)
+        db.push_byte(d)
+        db.push_byte(58u8)
+        let dstr = (try db.to_str()).ok() ?? ""
+        if Kernel32FHost.vfs_dos_mount_status(dstr) is .Some(is_vol) {
+            if !is_vol { continue }
+        }
+        paths.push_byte(d)
+        paths.push_str(":\\")
+        paths.push_byte(0u8)
+    }
+    let folders = Kernel32FHost.vfs_dos_mount_folders()
+    for fi in 0u64..folders.len() {
+        if folders.get_view(fi) is .Some(f) {
+            paths.push_str(f)
+            paths.push_byte(0u8)
+        }
+    }
+    let text = (try paths.to_str()).ok() ?? ""
+    let units: u64 = if wide { win32_rt_base.utf16_code_unit_len(text) } else { text.len() }
+    let need = (units + 1u64).to_u32()
+    if returned_va != 0u64 && guest_accessible(returned_va, 4u64, true) {
+        port_guest_mem.GuestMemSys.wr_u32(returned_va, need)
+    }
+    if cap < need { return fail_bool(ERROR_MORE_DATA) }
+    if out_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if !write_text_with_nul(text, out_va, cap.to_u64(), wide) {
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+pub fn get_volume_path_names_for_volume_name_w(
+    name_va: u64,
+    out_va: u64,
+    cap: u32,
+    returned_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    volume_paths_inner(guest_read_opt_text(name_va, true) ?? "", out_va, cap, returned_va, true)
+}
+
+pub fn get_volume_path_names_for_volume_name_a(
+    name_va: u64,
+    out_va: u64,
+    cap: u32,
+    returned_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    volume_paths_inner(guest_read_opt_text(name_va, false) ?? "", out_va, cap, returned_va, false)
+}
+
+priv fn first_volume_inner(
+    mut state: Kernel32FState,
+    out_va: u64,
+    cap: u32,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if cap.to_u64() <= VIRTUAL_VOLUME_ROOT.len() {
+        set_last_error(ERROR_FILENAME_EXCED_RANGE)
+        return INVALID_HANDLE_VALUE
+    }
+    if out_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return INVALID_HANDLE_VALUE
+    }
+    if !write_text_with_nul(VIRTUAL_VOLUME_ROOT, out_va, cap.to_u64(), wide) {
+        return INVALID_HANDLE_VALUE
+    }
+    let h = alloc_vol_search_handle(mut state)
+    let _ = state.volume_searches.insert(h)
+    h
+}
+
+pub fn find_first_volume_w(
+    mut state: Kernel32FState,
+    out_va: u64,
+    cap: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    first_volume_inner(mut state, out_va, cap, true)
+}
+
+pub fn find_first_volume_a(
+    mut state: Kernel32FState,
+    out_va: u64,
+    cap: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    first_volume_inner(mut state, out_va, cap, false)
+}
+
+priv fn next_volume_inner(
+    state: Kernel32FState,
+    h: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.volume_searches.contains(h) {
+        fail_bool(ERROR_NO_MORE_FILES)
+    } else {
+        fail_bool(ERROR_INVALID_HANDLE)
+    }
+}
+
+pub fn find_next_volume_w(state: Kernel32FState, h: u64, _out: u64, _cap: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    next_volume_inner(state, h)
+}
+
+pub fn find_next_volume_a(state: Kernel32FState, h: u64, _out: u64, _cap: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    next_volume_inner(state, h)
+}
+
+pub fn find_volume_close(mut state: Kernel32FState, h: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.volume_searches.remove(h) {
+        WIN32_TRUE
+    } else {
+        fail_bool(ERROR_INVALID_HANDLE)
+    }
+}
+
+/// Return the current virtual volume label (for `GetVolumeInformation{A,W}` wiring).
+pub fn volume_label(state: Kernel32FState) -> str {
+    if state.volume_label is .Some(lbl) { lbl.clone() } else { DEFAULT_VOLUME_LABEL }
+}
+
+priv fn is_bad_label_char(cp: u32) -> bool {
+    cp < 32u32
+        || cp == 92u32 || cp == 47u32 || cp == 58u32 || cp == 42u32
+        || cp == 63u32 || cp == 34u32 || cp == 60u32 || cp == 62u32 || cp == 124u32
+}
+
+priv fn set_volume_label_inner(
+    mut state: Kernel32FState,
+    root_opt: Option<str>,
+    label: str,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let root: str = match root_opt {
+        .Some(r) => r
+        .None => volume_root_for_path(Kernel32FHost.current_dir())
+    }
+    if validate_volume_root(root) is .Err(e) { return fail_bool(e) }
+    if win32_rt_base.utf16_code_unit_len(label) > 32u64 {
+        return fail_bool(ERROR_INVALID_LABEL)
+    }
+    for cp in label.chars() {
+        if is_bad_label_char(cp) { return fail_bool(ERROR_INVALID_LABEL) }
+    }
+    state.volume_label = .Some(label.clone())
+    WIN32_TRUE
+}
+
+pub fn set_volume_label_w(
+    mut state: Kernel32FState,
+    root_va: u64,
+    name_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    set_volume_label_inner(mut state, guest_read_opt_text(root_va, true), guest_read_opt_text(name_va, true) ?? "")
+}
+
+pub fn set_volume_label_a(
+    mut state: Kernel32FState,
+    root_va: u64,
+    name_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    set_volume_label_inner(mut state, guest_read_opt_text(root_va, false), guest_read_opt_text(name_va, false) ?? "")
+}
+
+pub fn volume_query_space(root_opt: Option<str>) -> Result<VolumeSpace, u32> needs { Kernel32FHost } {
+    let root: str = match root_opt {
+        .Some(r) => r
+        .None => Kernel32FHost.current_dir()
+    }
+    if root.is_empty() { return .Err(ERROR_PATH_NOT_FOUND) }
+    let query_path: str = if ascii_eq_ci(root, VIRTUAL_VOLUME_ROOT) { "C:\\" } else { root }
+    match (try Kernel32FHost.vfs_volume_space(query_path)) {
+        .Ok(sp) => .Ok(sp)
+        .Err(e) => .Err(e.code)
+    }
+}
+
+priv fn disk_space_info_inner(
+    root_opt: Option<str>,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if info_va == 0u64 { return HRESULT_NT_INVALID_PARAMETER }
+    let space = match volume_query_space(root_opt) {
+        .Ok(s) => s
+        .Err(e) => {
+            set_last_error(e)
+            return HRESULT_ERROR_PATH_NOT_FOUND
+        }
+    }
+    let unit_bytes = space.sector_size.to_u64() * space.sectors_per_unit.to_u64()
+    if unit_bytes == 0u64 {
+        set_last_error(ERROR_INVALID_DATA)
+        return HRESULT_ERROR_PATH_NOT_FOUND
+    }
+    let total = space.total / unit_bytes
+    let free = space.free / unit_bytes
+    let avail = space.available / unit_bytes
+    if total < free {
+        set_last_error(ERROR_INVALID_DATA)
+        return HRESULT_ERROR_PATH_NOT_FOUND
+    }
+    let used = total - free
+    let .Ok(caller_total) = (try port_bytes.checked_add_u64(used, avail)) else {
+        set_last_error(ERROR_INVALID_DATA)
+        return HRESULT_ERROR_PATH_NOT_FOUND
+    }
+    if !guest_accessible(info_va, 96u64, true) {
+        set_last_error(ERROR_NOACCESS)
+        return HRESULT_ERROR_PATH_NOT_FOUND
+    }
+    let staged = zero_vec(96u64)
+    for i in 0u64..8u64 { staged[i] = ((total >> (i * 8u64)) & 0xFFu64).to_u8() }
+    for i in 0u64..8u64 { staged[8u64 + i] = ((free >> (i * 8u64)) & 0xFFu64).to_u8() }
+    for i in 0u64..8u64 { staged[24u64 + i] = ((caller_total >> (i * 8u64)) & 0xFFu64).to_u8() }
+    for i in 0u64..8u64 { staged[32u64 + i] = ((avail >> (i * 8u64)) & 0xFFu64).to_u8() }
+    for i in 0u64..8u64 { staged[48u64 + i] = ((used >> (i * 8u64)) & 0xFFu64).to_u8() }
+    set_u32_le(mut staged, 88u64, space.sectors_per_unit)
+    set_u32_le(mut staged, 92u64, space.sector_size)
+    port_guest_mem.GuestMemSys.write_from(info_va, staged.view_of(), 96u64)
+    S_OK
+}
+
+pub fn get_disk_space_information_w(
+    root_va: u64,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    disk_space_info_inner(guest_read_opt_text(root_va, true), info_va)
+}
+
+pub fn get_disk_space_information_a(
+    root_va: u64,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    disk_space_info_inner(guest_read_opt_text(root_va, false), info_va)
+}

@@ -1,0 +1,603 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/module/{mui.rs,mui/paths.rs}.
+// FILEMUIINFO and RC Config layout follow Wine 12.0-rc2 dlls/kernelbase/locale.c,
+// dlls/kernel32/tests/resource.c, and include/winnls.h (Copyright 1995 Martin
+// von Loewis, 1998 David Lee Lambert, 2000 Julio Cesar Gazquez, 2002, 2019
+// Alexandre Julliard, 2003 Jon Griffiths, 2005 Dmitry Timoshkov, 2006 Mike McCormack).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `GetFileMUIInfo` and `GetFileMUIPath` (2 `kernel32.dll` exports), plus
+/// RC Config parsing helpers (`alternate_mui_path`, `matching_mui_satellite`).
+namespace win32_kernel32_f
+
+priv const MUI_QUERY_TYPE: u32 = 1u32
+priv const MUI_QUERY_CHECKSUM: u32 = 2u32
+priv const MUI_QUERY_LANGUAGE: u32 = 4u32
+priv const MUI_QUERY_RESOURCE_TYPES: u32 = 8u32
+priv const MUI_FILE_ORDINARY: u32 = 1u32
+priv const MUI_FILE_MAIN: u32 = 2u32
+priv const MUI_FILE_MUI: u32 = 4u32
+priv const MUI_VERSION: u32 = 1u32
+priv const MUI_SIGNATURE: u32 = 0xFECD_FECDu32
+priv const MUI_INFO_SIZE: u64 = 80u64
+priv const MUI_BUFFER_OFF: u64 = 72u64
+priv const MUI_CONFIG_HEADER: u64 = 132u64
+priv const LOAD_LIB_AS_DATAFILE: u32 = 0x0000_0002u32
+priv const LOAD_LIB_AS_IMAGE_RESOURCE: u32 = 0x0000_0020u32
+
+priv const MUI_LANGUAGE_ID: u32 = 4u32
+priv const MUI_LANGUAGE_NAME: u32 = 8u32
+priv const MUI_USER_PREFERRED_UI_LANGUAGES: u32 = 0x10u32
+priv const MUI_USE_INSTALLED_LANGUAGES: u32 = 0x20u32
+priv const MUI_USE_SEARCH_ALL_LANGUAGES: u32 = 0x40u32
+priv const MUI_LANG_NEUTRAL_PE_FILE: u32 = 0x100u32
+priv const MUI_NON_LANG_NEUTRAL_FILE: u32 = 0x200u32
+priv const MUI_FORMAT_MASK: u32 = MUI_LANGUAGE_ID | MUI_LANGUAGE_NAME
+priv const MUI_FILTER_MASK: u32 = MUI_USER_PREFERRED_UI_LANGUAGES | MUI_USE_INSTALLED_LANGUAGES | MUI_USE_SEARCH_ALL_LANGUAGES
+priv const MUI_KIND_MASK: u32 = MUI_LANG_NEUTRAL_PE_FILE | MUI_NON_LANG_NEUTRAL_FILE
+priv const MUI_MAX_LANGUAGE: u32 = 85u32
+priv const MUI_MAX_PATH: u32 = 260u32
+
+@derive(Copy, Default, Eq, Show)
+priv struct MuiField {
+    pub start: u64 = 0u64
+    pub len: u64 = 0u64
+}
+
+priv struct MuiConfig {
+    pub kind: u32
+    pub checksum: Vec<u8>
+    pub service_checksum: Vec<u8>
+    pub language: MuiField
+    pub main_ids: MuiField
+    pub main_names: MuiField
+    pub satellite_ids: MuiField
+    pub satellite_names: MuiField
+}
+
+priv fn mui_ordinary() -> MuiConfig {
+    MuiConfig {
+        kind: MUI_FILE_ORDINARY
+        checksum: zero_vec(16u64)
+        service_checksum: zero_vec(16u64)
+        language: MuiField {}
+        main_ids: MuiField {}
+        main_names: MuiField {}
+        satellite_ids: MuiField {}
+        satellite_names: MuiField {}
+    }
+}
+
+priv fn mui_section(header: [u8], extent: u64, off: u64) -> Result<MuiField, u32> {
+    let start = rd32(header, off).to_u64()
+    let len = rd32(header, off + 4u64).to_u64()
+    if start >= extent || len > extent - start { return .Err(ERROR_BAD_EXE_FORMAT) }
+    if start == 0u64 { .Ok(MuiField {}) } else { .Ok(MuiField { start, len }) }
+}
+
+priv fn mui_parse_config(header: [u8], resource_len: u64) -> Result<MuiConfig, u32> {
+    if header.len() >= 4u64 && rd32(header, 0u64) != MUI_SIGNATURE {
+        return .Err(ERROR_MUI_INVALID_RC_CONFIG)
+    }
+    if header.len() < MUI_CONFIG_HEADER { return .Err(ERROR_BAD_EXE_FORMAT) }
+    let decl_len = rd32(header, 4u64).to_u64()
+    let extent = if resource_len < decl_len { resource_len } else { decl_len }
+    if extent < MUI_CONFIG_HEADER { return .Err(ERROR_BAD_EXE_FORMAT) }
+    let local_names = match mui_section(header, extent, 84u64) { .Ok(f) => f, .Err(e) => { return .Err(e) } }
+    let local_ids = match mui_section(header, extent, 92u64) { .Ok(f) => f, .Err(e) => { return .Err(e) } }
+    let mui_names = match mui_section(header, extent, 100u64) { .Ok(f) => f, .Err(e) => { return .Err(e) } }
+    let mui_ids = match mui_section(header, extent, 108u64) { .Ok(f) => f, .Err(e) => { return .Err(e) } }
+    let language = match mui_section(header, extent, 116u64) { .Ok(f) => f, .Err(e) => { return .Err(e) } }
+    let fallback = match mui_section(header, extent, 124u64) { .Ok(f) => f, .Err(e) => { return .Err(e) } }
+    let kind = rd32(header, 16u64)
+    let res = mui_ordinary()
+    if (kind & (MUI_FILE_MAIN >> 1)) != 0u32 {
+        res.kind = MUI_FILE_MAIN
+        res.main_names = local_names
+        res.main_ids = local_ids
+        res.satellite_names = mui_names
+        res.satellite_ids = mui_ids
+        res.language = fallback
+    } else if (kind & (MUI_FILE_MUI >> 1)) != 0u32 {
+        res.kind = MUI_FILE_MUI
+        res.satellite_names = local_names
+        res.satellite_ids = local_ids
+        res.language = language
+    } else {
+        return .Ok(move res)
+    }
+    for i in 0u64..16u64 {
+        res.checksum[i] = header[44u64 + i]
+        res.service_checksum[i] = header[28u64 + i]
+    }
+    .Ok(move res)
+}
+
+priv fn mui_append_field(
+    base: u64,
+    field_off: u64,
+    sec: MuiField,
+    mut out: Vec<u8>,
+    mut off: u64,
+) -> Result<(), u32> needs { Kernel32FHost } {
+    if sec.start == 0u64 || sec.len == 0u64 { return .Ok(()) }
+    set_u32_le(mut out, field_off, off.to_u32())
+    if field_off == 52u64 || field_off == 64u64 {
+        set_u32_le(mut out, field_off - 4u64, (sec.len / 4u64).to_u32())
+    }
+    let .Ok(addr) = (try port_bytes.checked_add_u64(base, sec.start)) else {
+        return .Err(ERROR_BAD_EXE_FORMAT)
+    }
+    let .Some(bytes) = Kernel32FHost.safe_read(addr, sec.len) else {
+        return .Err(ERROR_BAD_EXE_FORMAT)
+    }
+    if bytes.len() < sec.len { return .Err(ERROR_BAD_EXE_FORMAT) }
+    for i in 0u64..sec.len { out[off + i] = bytes[i] }
+    off += sec.len
+    .Ok(())
+}
+
+priv fn mui_write_config(
+    cfg: MuiConfig,
+    base: u64,
+    flags_in: u32,
+    info_va: u64,
+    capacity: u32,
+    size_va: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let flags = if flags_in == 0u32 { MUI_QUERY_TYPE | MUI_QUERY_CHECKSUM } else { flags_in }
+    let extent = MUI_BUFFER_OFF
+    if (flags & MUI_QUERY_LANGUAGE) != 0u32 {
+        let .Ok(v) = (try port_bytes.checked_add_u64(extent, cfg.language.len)) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+        extent = v
+    }
+    if (flags & MUI_QUERY_RESOURCE_TYPES) != 0u32 {
+        let .Ok(v1) = (try port_bytes.checked_add_u64(extent, cfg.main_ids.len)) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+        let .Ok(v2) = (try port_bytes.checked_add_u64(v1, cfg.main_names.len)) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+        let .Ok(v3) = (try port_bytes.checked_add_u64(v2, cfg.satellite_ids.len)) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+        let .Ok(v4) = (try port_bytes.checked_add_u64(v3, cfg.satellite_names.len)) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+        extent = v4
+    }
+    if extent < MUI_INFO_SIZE { extent = MUI_INFO_SIZE }
+    if extent > U32_MAX_U64 { return .Err(ERROR_BAD_EXE_FORMAT) }
+    let required = extent.to_u32()
+    if info_va == 0u64 || capacity < required {
+        if (try guest_write_u32_checked(size_va, required)).is_err() {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+        if info_va == 0u64 && cfg.kind == MUI_FILE_ORDINARY { return .Ok(()) }
+        return .Err(ERROR_INSUFFICIENT_BUFFER)
+    }
+    if !guest_accessible(info_va, extent, true) { return .Err(ERROR_INVALID_PARAMETER) }
+    let out = zero_vec(extent)
+    set_u32_le(mut out, 0u64, capacity)
+    set_u32_le(mut out, 4u64, MUI_VERSION)
+    if (flags & MUI_QUERY_TYPE) != 0u32 { set_u32_le(mut out, 8u64, cfg.kind) }
+    if (flags & MUI_QUERY_CHECKSUM) != 0u32 {
+        for i in 0u64..16u64 {
+            out[12u64 + i] = cfg.checksum[i]
+            out[28u64 + i] = cfg.service_checksum[i]
+        }
+    }
+    let off = MUI_BUFFER_OFF
+    if (flags & MUI_QUERY_LANGUAGE) != 0u32 {
+        if mui_append_field(base, 44u64, cfg.language, mut out, mut off) is .Err(e) { return .Err(e) }
+    }
+    if (flags & MUI_QUERY_RESOURCE_TYPES) != 0u32 {
+        if mui_append_field(base, 52u64, cfg.main_ids, mut out, mut off) is .Err(e) { return .Err(e) }
+        if mui_append_field(base, 56u64, cfg.main_names, mut out, mut off) is .Err(e) { return .Err(e) }
+        if mui_append_field(base, 64u64, cfg.satellite_ids, mut out, mut off) is .Err(e) { return .Err(e) }
+        if mui_append_field(base, 68u64, cfg.satellite_names, mut out, mut off) is .Err(e) { return .Err(e) }
+    }
+    if (try guest_write_checked(info_va, out.view_of())).is_err() {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    .Ok(())
+}
+
+priv fn mui_read_rc_config(d: ResDirView) -> Result<(u64, MuiConfig), u32> needs { Kernel32FHost } {
+    let mui_u: Vec<u16> = Vec.with_capacity(3u64)
+    mui_u.push(77u16)
+    mui_u.push(85u16)
+    mui_u.push(73u16)
+    let (base, len) = match res_dir_find_first(d, res_key_text(move mui_u), res_key_id(1u16)) {
+        .Ok(pair) => pair
+        .Err(e) => {
+            if e == ERROR_RESOURCE_TYPE_NOT_FOUND || e == ERROR_RESOURCE_NAME_NOT_FOUND || e == ERROR_RESOURCE_LANG_NOT_FOUND {
+                return .Ok((0u64, mui_ordinary()))
+            }
+            return .Err(ERROR_BAD_EXE_FORMAT)
+        }
+    }
+    let hlen = if len < MUI_CONFIG_HEADER { len } else { MUI_CONFIG_HEADER }
+    let header = if hlen == 0u64 {
+        Vec.new()
+    } else {
+        let .Some(b) = Kernel32FHost.safe_read(base, hlen) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+        if b.len() < hlen { return .Err(ERROR_BAD_EXE_FORMAT) }
+        move b
+    }
+    match mui_parse_config(header.view_of(), len) {
+        .Ok(cfg) => .Ok((base, move cfg))
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn mui_load_kind(path: str) -> Result<u32, u32> needs { Kernel32FHost } {
+    let opts = LOAD_LIB_AS_DATAFILE | LOAD_LIB_AS_IMAGE_RESOURCE
+    let module = match (try Kernel32FHost.loader_load_library(path, opts)) {
+        .Ok(m) => m
+        .Err(e) => { return .Err(if e.code == ERROR_MOD_NOT_FOUND { ERROR_FILE_NOT_FOUND } else { e.code }) }
+    }
+    let res: Result<u32, u32> = match res_dir_open_optional(module) {
+        .Ok(.None) => .Ok(MUI_FILE_ORDINARY)
+        .Ok(.Some(dir)) => {
+            match mui_read_rc_config(dir) {
+                .Ok((_, cfg)) => .Ok(cfg.kind)
+                .Err(e) => .Err(e)
+            }
+        }
+        .Err(e) => .Err(e)
+    }
+    let _ = Kernel32FHost.loader_free_library(module)
+    res
+}
+
+pub fn get_file_mui_info(
+    flags: u32,
+    path_va: u64,
+    info_va: u64,
+    size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if size_va == 0u64 || !guest_accessible(size_va, 4u64, true) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let capacity = match (try guest_read_u32_checked(size_va)) {
+        .Ok(v) => v
+        .Err(_) => { return fail_bool(ERROR_INVALID_PARAMETER) }
+    }
+    let bad_hdr = false
+    if info_va != 0u64 {
+        if capacity.to_u64() < MUI_INFO_SIZE {
+            bad_hdr = true
+        } else {
+            match (try guest_read_checked(info_va, 8u64)) {
+                .Ok(b) => {
+                    if rd32(b.view_of(), 0u64) != capacity || rd32(b.view_of(), 4u64) != MUI_VERSION {
+                        bad_hdr = true
+                    }
+                }
+                .Err(_) => { bad_hdr = true }
+            }
+        }
+    }
+    if path_va == 0u64 || (info_va == 0u64 && capacity != 0u32) || bad_hdr {
+        let _ = guest_write_u32(size_va, 0u32)
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let raw = match (try guest_read_terminated_bytes(path_va, true, 0x8000u64)) {
+        .Ok(b) => move b
+        .Err(_) => { return fail_bool(ERROR_INVALID_PARAMETER) }
+    }
+    let path = (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok() ?? ""
+    if !Kernel32FHost.loader_is_present() {
+        return fail_bool(ERROR_FILE_NOT_FOUND)
+    }
+    let opts = LOAD_LIB_AS_DATAFILE | LOAD_LIB_AS_IMAGE_RESOURCE
+    let module = match (try Kernel32FHost.loader_load_library(path, opts)) {
+        .Ok(m) => m
+        .Err(e) => {
+            return fail_bool(if e.code == ERROR_MOD_NOT_FOUND { ERROR_FILE_NOT_FOUND } else { e.code })
+        }
+    }
+    let res: Result<(), u32> = match res_dir_open_optional(module) {
+        .Ok(.None) => mui_write_config(mui_ordinary(), 0u64, flags, info_va, capacity, size_va)
+        .Ok(.Some(dir)) => {
+            match mui_read_rc_config(dir) {
+                .Ok((base, cfg)) => mui_write_config(cfg, base, flags, info_va, capacity, size_va)
+                .Err(e) => .Err(e)
+            }
+        }
+        .Err(_) => .Err(ERROR_BAD_EXE_FORMAT)
+    }
+    let _ = Kernel32FHost.loader_free_library(module)
+    match res {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => fail_bool(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `GetFileMUIPath` (`module/mui/paths.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn popcount_mask(v: u32) -> u32 {
+    let x = v
+    let c: u32 = 0u32
+    while x != 0u32 {
+        c += x & 1u32
+        x = x >> 1
+    }
+    c
+}
+
+priv fn mui_validate_flags(flags: u32) -> bool {
+    if (flags & bnot32(MUI_FORMAT_MASK | MUI_FILTER_MASK | MUI_KIND_MASK)) != 0u32 {
+        return false
+    }
+    popcount_mask(flags & MUI_FORMAT_MASK) <= 1u32
+        && popcount_mask(flags & MUI_FILTER_MASK) <= 1u32
+        && popcount_mask(flags & MUI_KIND_MASK) <= 1u32
+}
+
+priv fn mui_valid_lcid(id: u32) -> bool {
+    id <= 0xFFFFu32
+        && id != 0u32 && id != 0x7Fu32 && id != 0x400u32
+        && id != 0x800u32 && id != 0xC00u32 && id != 0x1000u32 && id != 0x1400u32
+}
+
+priv fn mui_from_id(id: u32) -> Option<ResolvedLocale> needs { Kernel32FHost } {
+    if !mui_valid_lcid(id) { return .None }
+    if id == 9u32 { Kernel32FHost.nls_resolve_tag("en") } else { Kernel32FHost.nls_resolve_lcid(id) }
+}
+
+priv fn mui_from_name(name: str) -> Option<ResolvedLocale> needs { Kernel32FHost } {
+    if name.is_empty() || name.len() >= MUI_MAX_LANGUAGE.to_u64() { return .None }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if !is_ascii_alnum(b) && b != 45u8 { return .None }
+    }
+    match Kernel32FHost.nls_resolve_tag(name) {
+        .Some(loc) => if loc.invariant { .None } else { .Some(move loc) }
+        .None => .None
+    }
+}
+
+priv fn mui_parse_language(value: str, flags: u32) -> Option<ResolvedLocale> needs { Kernel32FHost } {
+    if (flags & MUI_LANGUAGE_ID) != 0u32 {
+        if value.len() != 4u64 { return .None }
+        let acc: u32 = 0u32
+        for i in 0u64..4u64 {
+            let .Some(d) = hex_nibble(value.byte(i)) else { return .None }
+            acc = (acc << 4) | d
+        }
+        mui_from_id(acc)
+    } else {
+        mui_from_name(value)
+    }
+}
+
+priv fn str_less_ci(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        let la = ascii_lower_byte(a.byte(i))
+        let lb = ascii_lower_byte(b.byte(i))
+        if la < lb { return true }
+        if la > lb { return false }
+    }
+    a.len() < b.len()
+}
+
+priv fn mui_candidates(
+    folder: str,
+    flags: u32,
+    requested: str,
+) -> Result<Vec<ResolvedLocale>, u32> needs { Kernel32FHost } {
+    if !requested.is_empty() {
+        let .Some(loc) = mui_parse_language(requested, flags) else {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+        let out: Vec<ResolvedLocale> = Vec.with_capacity(1u64)
+        out.push(move loc)
+        return .Ok(move out)
+    }
+    if (flags & (MUI_USE_SEARCH_ALL_LANGUAGES | MUI_USE_INSTALLED_LANGUAGES)) == 0u32 {
+        let order = Kernel32FHost.nls_resource_language_order()
+        let out: Vec<ResolvedLocale> = Vec.new()
+        for i in 0u64..order.len() {
+            match mui_from_id(order[i].to_u32()) {
+                .Some(loc) => { out.push(move loc) }
+                .None => {}
+            }
+        }
+        return .Ok(move out)
+    }
+    let dirs = match (try Kernel32FHost.vfs_list_subdirs(folder)) {
+        .Ok(d) => move d
+        .Err(_) => { return .Ok(Vec.new()) }
+    }
+    let filter_installed = (flags & MUI_USE_INSTALLED_LANGUAGES) != 0u32
+    let installed: Set<str> = Set.new()
+    if filter_installed {
+        for s in Kernel32FHost.nls_installed_ui_languages() {
+            let _ = installed.insert(ascii_to_lower(s))
+        }
+    }
+    let found: Vec<ResolvedLocale> = Vec.new()
+    for name in dirs {
+        match mui_from_name(name) {
+            .None => {}
+            .Some(loc) => {
+                if !ascii_eq_ci(loc.bcp47, name) { continue }
+                let key = ascii_to_lower(name)
+                if filter_installed && !installed.contains(key) { continue }
+                // Insert sorted & deduplicated by lowercase name.
+                let dup = false
+                let pos = found.len()
+                for fi in 0u64..found.len() {
+                    if found.get_view(fi) is .Some(ex) {
+                        if ascii_eq_ci(ex.bcp47, key) {
+                            dup = true
+                            break
+                        }
+                        if str_less_ci(key, ex.bcp47) {
+                            pos = fi
+                            break
+                        }
+                    }
+                }
+                if !dup {
+                    vec_insert_at(mut found, pos, ResolvedLocale {
+                        lcid: loc.lcid
+                        bcp47: loc.bcp47.clone()
+                        invariant: loc.invariant
+                    })
+                }
+            }
+        }
+    }
+    .Ok(move found)
+}
+
+priv fn mui_locate(
+    path: str,
+    flags: u32,
+    requested: str,
+    index_in: u64,
+) -> Result<(str, str), u32> needs { Kernel32FHost } {
+    let full = absolute_win_path(path)
+    let .Some(slash) = rfind_byte(full, 92u8) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let folder = str_slice(full, 0u64, slash + 1u64)
+    let file = str_slice(full, slash + 1u64, full.len())
+    if file.is_empty()
+        || str_contains_byte(file, 42u8)
+        || str_contains_byte(file, 63u8)
+        || str_contains_byte(file, 58u8)
+        || is_dos_device_name(full)
+    {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let langs = match mui_candidates(folder, flags, requested) {
+        .Ok(v) => move v
+        .Err(e) => { return .Err(e) }
+    }
+    let kind_bits = flags & MUI_KIND_MASK
+    let neutral: bool = if kind_bits == MUI_LANG_NEUTRAL_PE_FILE {
+        true
+    } else if kind_bits == MUI_NON_LANG_NEUTRAL_FILE {
+        false
+    } else if !Kernel32FHost.vfs_is_file(full) {
+        false
+    } else {
+        match mui_load_kind(full) {
+            .Ok(k) => k == MUI_FILE_MAIN
+            .Err(_) => false
+        }
+    }
+    let suffix: str = if neutral { ".mui" } else { "" }
+    let index = index_in
+    for loc in langs {
+        let text: str = if (flags & MUI_LANGUAGE_ID) != 0u32 {
+            if !mui_valid_lcid(loc.lcid) { continue }
+            u32_to_hex4_lower(loc.lcid)
+        } else {
+            loc.bcp47.clone()
+        }
+        let tag = loc.bcp47
+        let cand = "$folder$tag\\$file$suffix"
+        if !Kernel32FHost.vfs_is_file(cand) { continue }
+        if index == 0u64 { return .Ok((text, cand)) }
+        index -= 1u64
+    }
+    .Err(ERROR_NO_MORE_FILES)
+}
+
+priv fn mui_path_read_w(addr: u64, max_units: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let raw = match (try guest_read_terminated_bytes(addr, true, max_units)) {
+        .Ok(b) => move b
+        .Err(_) => { return .Err(ERROR_INVALID_PARAMETER) }
+    }
+    match (try win32_rt_base.utf16le_to_utf8(raw.view_of())) {
+        .Ok(s) => .Ok(s)
+        .Err(_) => .Err(ERROR_INVALID_PARAMETER)
+    }
+}
+
+priv fn mui_path_inner(
+    flags: u32,
+    source_va: u64,
+    lang_va: u64,
+    lang_len_va: u64,
+    path_va: u64,
+    path_len_va: u64,
+    cursor_va: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if !mui_validate_flags(flags) { return .Err(ERROR_INVALID_FLAGS) }
+    if source_va == 0u64
+        || lang_len_va == 0u64 || !guest_accessible(lang_len_va, 4u64, true)
+        || path_len_va == 0u64 || !guest_accessible(path_len_va, 4u64, true)
+        || cursor_va == 0u64 || !guest_accessible(cursor_va, 8u64, true)
+    {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let lang_cap = port_guest_mem.GuestMemSys.rd_u32(lang_len_va)
+    let path_cap = port_guest_mem.GuestMemSys.rd_u32(path_len_va)
+    if (lang_va == 0u64) != (lang_cap == 0u32) || (path_va == 0u64) != (path_cap == 0u32) {
+        return .Err(ERROR_INSUFFICIENT_BUFFER)
+    }
+    let source = match mui_path_read_w(source_va, 0x8000u64) {
+        .Ok(s) => s
+        .Err(e) => { return .Err(e) }
+    }
+    if source.is_empty() { return .Err(ERROR_INVALID_PARAMETER) }
+    if lang_cap == 0u32 && path_cap == 0u32 {
+        port_guest_mem.GuestMemSys.wr_u32(lang_len_va, MUI_MAX_LANGUAGE)
+        port_guest_mem.GuestMemSys.wr_u32(path_len_va, MUI_MAX_PATH)
+        return .Ok(())
+    }
+    let requested: str = if lang_cap == 0u32 {
+        ""
+    } else {
+        let lim = if lang_cap < MUI_MAX_LANGUAGE { lang_cap } else { MUI_MAX_LANGUAGE }
+        match mui_path_read_w(lang_va, lim.to_u64()) {
+            .Ok(s) => s
+            .Err(e) => { return .Err(e) }
+        }
+    }
+    let index = port_guest_mem.GuestMemSys.rd_u64(cursor_va)
+    let (tag, file) = match mui_locate(source, flags, requested, index) {
+        .Ok(pair) => pair
+        .Err(e) => { return .Err(e) }
+    }
+    let tag_bytes = win32_rt_base.utf8_to_utf16le_z(tag)
+    let file_bytes = win32_rt_base.utf8_to_utf16le_z(file)
+    let tag_units = tag_bytes.len() >> 1
+    let file_units = file_bytes.len() >> 1
+    if (lang_cap != 0u32 && (tag_units > lang_cap.to_u64() || !guest_accessible(lang_va, tag_bytes.len(), true)))
+        || (path_cap != 0u32 && (file_units > path_cap.to_u64() || !guest_accessible(path_va, file_bytes.len(), true)))
+    {
+        return .Err(ERROR_INSUFFICIENT_BUFFER)
+    }
+    if lang_cap == 0u32 {
+        port_guest_mem.GuestMemSys.wr_u32(lang_len_va, MUI_MAX_LANGUAGE)
+    } else {
+        port_guest_mem.GuestMemSys.write_from(lang_va, tag_bytes.view_of(), tag_bytes.len())
+    }
+    if path_cap == 0u32 {
+        port_guest_mem.GuestMemSys.wr_u32(path_len_va, MUI_MAX_PATH)
+    } else {
+        port_guest_mem.GuestMemSys.write_from(path_va, file_bytes.view_of(), file_bytes.len())
+        port_guest_mem.GuestMemSys.wr_u32(path_len_va, file_units.to_u32())
+    }
+    port_guest_mem.GuestMemSys.wr_u64(cursor_va, index + 1u64)
+    .Ok(())
+}
+
+pub fn get_file_mui_path(
+    flags: u32,
+    source_va: u64,
+    lang_va: u64,
+    lang_len_va: u64,
+    path_va: u64,
+    path_len_va: u64,
+    cursor_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let saved = get_last_error()
+    match mui_path_inner(flags, source_va, lang_va, lang_len_va, path_va, path_len_va, cursor_va) {
+        .Ok(_) => {
+            set_last_error(saved)
+            WIN32_TRUE
+        }
+        .Err(e) => fail_bool(e)
+    }
+}

@@ -1,0 +1,223 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/tape.rs.
+// Tape controls adapted from Wine 12.0-rc2 dlls/kernel32/tape.c
+// (Copyright 1999 Chris Morgan and James Abbatiello, 2006 Hans Leidekker).
+// IOCTL layout from include/ddk/ntddtape.h.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Tape control APIs (9 `kernel32.dll` exports). Dispatched strictly through
+/// `Kernel32FHost.device_io_control`; ordinary files never masquerade as tape drives.
+namespace win32_kernel32_f
+
+/// Compute the `IOCTL_TAPE_*` control code (`FILE_DEVICE_TAPE = 0x1F`).
+pub fn tape_ioctl(function: u32) -> u32 {
+    let access: u32 = if function == 0u32 || function == 2u32 || function == 6u32 || function == 10u32 {
+        3u32 // FILE_READ_ACCESS | FILE_WRITE_ACCESS
+    } else {
+        1u32 // FILE_READ_ACCESS
+    }
+    (0x1Fu32 << 16) | (access << 14) | (function << 2)
+}
+
+priv fn tape_control(
+    device: u64,
+    function: u32,
+    input: [u8],
+    out_len: u32,
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    match (try Kernel32FHost.device_io_control(device, tape_ioctl(function), input, out_len)) {
+        .Err(e) => {
+            set_last_error(e.code)
+            .Err(e.code)
+        }
+        .Ok(out) => {
+            if out.len() != out_len.to_u64() {
+                set_last_error(ERROR_BAD_LENGTH)
+                .Err(ERROR_BAD_LENGTH)
+            } else {
+                set_last_error(ERROR_SUCCESS)
+                .Ok(move out)
+            }
+        }
+    }
+}
+
+priv fn tape_control_empty(
+    device: u64,
+    function: u32,
+    input: [u8],
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    match tape_control(device, function, input, 0u32) {
+        .Ok(_) => ERROR_SUCCESS
+        .Err(code) => code
+    }
+}
+
+pub fn get_tape_status(device: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let empty: Vec<u8> = Vec.new()
+    tape_control_empty(device, 9u32, empty.view_of())
+}
+
+pub fn create_tape_partition(
+    device: u64,
+    method: u32,
+    count: u32,
+    size: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let data = zero_vec(12u64)
+    set_u32_le(mut data, 0u64, method)
+    set_u32_le(mut data, 4u64, count)
+    set_u32_le(mut data, 8u64, size)
+    tape_control_empty(device, 10u32, data.view_of())
+}
+
+priv fn tape_operation(
+    device: u64,
+    function: u32,
+    op: u32,
+    immediate: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let data = zero_vec(8u64)
+    set_u32_le(mut data, 0u64, op)
+    data[4u64] = if immediate != 0i32 { 1u8 } else { 0u8 }
+    tape_control_empty(device, function, data.view_of())
+}
+
+pub fn erase_tape(
+    device: u64,
+    kind: u32,
+    immediate: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    tape_operation(device, 0u32, kind, immediate)
+}
+
+pub fn prepare_tape(
+    device: u64,
+    op: u32,
+    immediate: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    tape_operation(device, 1u32, op, immediate)
+}
+
+pub fn write_tapemark(
+    device: u64,
+    kind: u32,
+    count: u32,
+    immediate: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let data = zero_vec(12u64)
+    set_u32_le(mut data, 0u64, kind)
+    set_u32_le(mut data, 4u64, count)
+    data[8u64] = if immediate != 0i32 { 1u8 } else { 0u8 }
+    tape_control_empty(device, 2u32, data.view_of())
+}
+
+pub fn set_tape_position(
+    device: u64,
+    method: u32,
+    partition: u32,
+    low: u32,
+    high: u32,
+    immediate: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let data = zero_vec(24u64)
+    set_u32_le(mut data, 0u64, method)
+    set_u32_le(mut data, 4u64, partition)
+    set_u32_le(mut data, 8u64, low)
+    set_u32_le(mut data, 12u64, high)
+    data[16u64] = if immediate != 0i32 { 1u8 } else { 0u8 }
+    tape_control_empty(device, 4u32, data.view_of())
+}
+
+pub fn get_tape_position(
+    device: u64,
+    kind: u32,
+    partition: u64,
+    low: u64,
+    high: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if !guest_accessible(partition, 4u64, true)
+        || !guest_accessible(low, 4u64, true)
+        || !guest_accessible(high, 4u64, true)
+        || partition == 0u64 || low == 0u64 || high == 0u64
+    {
+        return status_u32(ERROR_NOACCESS)
+    }
+    let req = zero_vec(16u64)
+    set_u32_le(mut req, 0u64, kind)
+    let answer = match tape_control(device, 3u32, req.view_of(), 16u32) {
+        .Ok(b) => move b
+        .Err(code) => { return code }
+    }
+    if (try guest_write_u32_checked(partition, rd32(answer.view_of(), 4u64))).is_err() {
+        return status_u32(ERROR_NOACCESS)
+    }
+    if (try guest_write_u32_checked(low, rd32(answer.view_of(), 8u64))).is_err() {
+        return status_u32(ERROR_NOACCESS)
+    }
+    if (try guest_write_u32_checked(high, rd32(answer.view_of(), 12u64))).is_err() {
+        return status_u32(ERROR_NOACCESS)
+    }
+    ERROR_SUCCESS
+}
+
+pub fn set_tape_parameters(
+    device: u64,
+    op: u32,
+    info: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if op == 0u32 {
+        match (try guest_read_checked(info, 4u64)) {
+            .Ok(b) => tape_control_empty(device, 8u32, b.view_of())
+            .Err(e) => status_u32(e.code)
+        }
+    } else if op == 1u32 {
+        match (try guest_read_checked(info, 8u64)) {
+            .Ok(b) => tape_control_empty(device, 6u32, b.view_of())
+            .Err(e) => status_u32(e.code)
+        }
+    } else {
+        status_u32(ERROR_INVALID_PARAMETER)
+    }
+}
+
+pub fn get_tape_parameters(
+    device: u64,
+    op: u32,
+    size: u64,
+    info: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    let function: u32 = if op == 0u32 {
+        7u32
+    } else if op == 1u32 {
+        5u32
+    } else {
+        return status_u32(ERROR_INVALID_PARAMETER)
+    }
+    let capacity = match (try guest_read_u32_checked(size)) {
+        .Ok(v) => v
+        .Err(e) => { return status_u32(e.code) }
+    }
+    // Both Win64 GET structures are 32 bytes, including padding.
+    if capacity < 32u32 {
+        match (try guest_write_u32_checked(size, 32u32)) {
+            .Ok(_) => { return status_u32(ERROR_MORE_DATA) }
+            .Err(e) => { return status_u32(e.code) }
+        }
+    }
+    if size == 0u64 || info == 0u64 || !guest_accessible(size, 4u64, true) || !guest_accessible(info, 32u64, true) {
+        return status_u32(ERROR_NOACCESS)
+    }
+    let empty: Vec<u8> = Vec.new()
+    let data = match tape_control(device, function, empty.view_of(), 32u32) {
+        .Ok(b) => move b
+        .Err(code) => { return code }
+    }
+    if (try guest_write_checked(info, data.view_of())).is_err() {
+        return status_u32(ERROR_NOACCESS)
+    }
+    if (try guest_write_u32_checked(size, 32u32)).is_err() {
+        return status_u32(ERROR_NOACCESS)
+    }
+    status_u32(ERROR_SUCCESS)
+}

@@ -1,0 +1,807 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/{comm,ioring,memory,module,profile,tape}.rs
+// and crates/win32-rt/src/kernel32/file/volume.rs (including Wine 12.0-rc2 ports;
+// see per-file upstream copyright headers).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core state (`Kernel32FState`), synthetic dispatch band constants (`slot 0x25`),
+/// `Kernel32FHost` service contract (fail-closed `.Unavailable` default),
+/// `Win64Args`, Win32/NTSTATUS/HRESULT error codes, and lazy scratch `GuestHeap`
+/// helpers for `win32_kernel32_f`.
+namespace win32_kernel32_f
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const KERNEL32_DLL: str = "kernel32.dll"
+
+/// Default synthetic `FnPtr` dispatch base (Wave W2 slot `0x25`, 16 MiB band).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_2500_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Number of `FnPtr` exports registered on `kernel32.dll` (185 real + 3 partial).
+pub const EXPORT_COUNT: u64 = 188u64
+/// Exclusive upper bound of the default synthetic dispatch band.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+/// Number of `DataPtr` exports (none).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Byte offset from Win64 `HostCall` `rsp` to the 5th argument (after shadow home).
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+
+/// Dense `u32` handle ID bases (`0x00` top byte; zero `*_TAG: u64` constants).
+priv const DLL_DIR_COOKIE_BASE: u32 = 0x0001_0000u32
+priv const IORING_HANDLE_BASE: u32 = 0x494F_0008u32
+priv const RES_UPDATE_HANDLE_BASE: u32 = 0x5255_0004u32
+priv const VOL_SEARCH_HANDLE_BASE: u32 = 0x5653_0004u32
+
+priv const INITIAL_SCRATCH_HEAP_BYTES: u64 = 65_536u64
+pub const DEFAULT_MAX_STR_LEN: u64 = 65_536u64
+pub const DEFAULT_WINDOWS_DIR: str = "C:\\Windows"
+pub const DEFAULT_CURRENT_DIR: str = "C:\\"
+
+// ---------------------------------------------------------------------------
+// Win32 booleans, handles, wait results, and error codes
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = 0i32
+pub const WIN32_TRUE: i32 = 1i32
+pub const INVALID_HANDLE_VALUE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const CURRENT_PROCESS_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const WAIT_OBJECT_0: u32 = 0u32
+pub const WAIT_TIMEOUT: u32 = 0x0000_0102u32
+pub const WAIT_FAILED: u32 = 0xFFFF_FFFFu32
+
+pub const ERROR_SUCCESS: u32 = 0u32
+pub const ERROR_INVALID_FUNCTION: u32 = 1u32
+pub const ERROR_FILE_NOT_FOUND: u32 = 2u32
+pub const ERROR_PATH_NOT_FOUND: u32 = 3u32
+pub const ERROR_ACCESS_DENIED: u32 = 5u32
+pub const ERROR_INVALID_HANDLE: u32 = 6u32
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const ERROR_INVALID_DATA: u32 = 13u32
+pub const ERROR_OUTOFMEMORY: u32 = 14u32
+pub const ERROR_NO_MORE_FILES: u32 = 18u32
+pub const ERROR_BAD_LENGTH: u32 = 24u32
+pub const ERROR_GEN_FAILURE: u32 = 31u32
+pub const ERROR_SHARING_VIOLATION: u32 = 32u32
+pub const ERROR_HANDLE_EOF: u32 = 38u32
+pub const ERROR_NOT_SUPPORTED: u32 = 50u32
+pub const ERROR_FILE_EXISTS: u32 = 80u32
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122u32
+pub const ERROR_INVALID_NAME: u32 = 123u32
+pub const ERROR_MOD_NOT_FOUND: u32 = 126u32
+pub const ERROR_PROC_NOT_FOUND: u32 = 127u32
+pub const ERROR_BAD_PATHNAME: u32 = 161u32
+pub const ERROR_ALREADY_EXISTS: u32 = 183u32
+pub const ERROR_BAD_EXE_FORMAT: u32 = 193u32
+pub const ERROR_FILENAME_EXCED_RANGE: u32 = 206u32
+pub const ERROR_MORE_DATA: u32 = 234u32
+pub const ERROR_NO_MORE_ITEMS: u32 = 259u32
+pub const ERROR_PARTIAL_COPY: u32 = 299u32
+pub const ERROR_MR_MID_NOT_FOUND: u32 = 317u32
+pub const ERROR_INVALID_ADDRESS: u32 = 487u32
+pub const ERROR_OPERATION_ABORTED: u32 = 995u32
+pub const ERROR_IO_PENDING: u32 = 997u32
+pub const ERROR_NOACCESS: u32 = 998u32
+pub const ERROR_INVALID_FLAGS: u32 = 1004u32
+pub const ERROR_FILE_INVALID: u32 = 1006u32
+pub const ERROR_BADKEY: u32 = 1010u32
+pub const ERROR_NO_UNICODE_TRANSLATION: u32 = 1113u32
+pub const ERROR_IO_DEVICE: u32 = 1117u32
+pub const ERROR_NOT_FOUND: u32 = 1168u32
+pub const ERROR_INVALID_LABEL: u32 = 1299u32
+pub const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314u32
+pub const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400u32
+pub const ERROR_TIMEOUT: u32 = 1460u32
+pub const ERROR_RESOURCE_DATA_NOT_FOUND: u32 = 1812u32
+pub const ERROR_RESOURCE_TYPE_NOT_FOUND: u32 = 1813u32
+pub const ERROR_RESOURCE_NAME_NOT_FOUND: u32 = 1814u32
+pub const ERROR_RESOURCE_LANG_NOT_FOUND: u32 = 1815u32
+pub const ERROR_NOT_ENOUGH_QUOTA: u32 = 1816u32
+pub const ERROR_NOT_A_REPARSE_POINT: u32 = 4390u32
+pub const ERROR_MUI_INVALID_RC_CONFIG: u32 = 15102u32
+pub const APPMODEL_ERROR_NO_PACKAGE: u32 = 15700u32
+
+// ---------------------------------------------------------------------------
+// NTSTATUS codes (signed i32)
+// ---------------------------------------------------------------------------
+
+pub const STATUS_SUCCESS: i32 = 0i32
+pub const STATUS_TIMEOUT: i32 = 0x0000_0102i32
+pub const STATUS_PENDING: i32 = 0x0000_0103i32
+pub const STATUS_BUFFER_OVERFLOW: i32 = -0x7FFF_FFFBi32          // 0x8000_0005
+pub const STATUS_NO_MORE_FILES: i32 = -0x7FFF_FFFAi32            // 0x8000_0006
+pub const STATUS_NO_MORE_ENTRIES: i32 = -0x7FFF_FFE6i32          // 0x8000_001A
+pub const STATUS_UNSUCCESSFUL: i32 = -0x3FFF_FFFFi32             // 0xC000_0001
+pub const STATUS_NOT_IMPLEMENTED: i32 = -0x3FFF_FFFEi32          // 0xC000_0002
+pub const STATUS_INVALID_INFO_CLASS: i32 = -0x3FFF_FFFDi32       // 0xC000_0003
+pub const STATUS_INFO_LENGTH_MISMATCH: i32 = -0x3FFF_FFFCi32     // 0xC000_0004
+pub const STATUS_ACCESS_VIOLATION: i32 = -0x3FFF_FFFBi32         // 0xC000_0005
+pub const STATUS_INVALID_HANDLE: i32 = -0x3FFF_FFF8i32           // 0xC000_0008
+pub const STATUS_INVALID_PARAMETER: i32 = -0x3FFF_FFF3i32        // 0xC000_000D
+pub const STATUS_NO_SUCH_FILE: i32 = -0x3FFF_FFF1i32             // 0xC000_000F
+pub const STATUS_INVALID_DEVICE_REQUEST: i32 = -0x3FFF_FFF0i32   // 0xC000_0010
+pub const STATUS_END_OF_FILE: i32 = -0x3FFF_FFEFi32              // 0xC000_0011
+pub const STATUS_NO_MEMORY: i32 = -0x3FFF_FFE9i32                // 0xC000_0017
+pub const STATUS_CONFLICTING_ADDRESSES: i32 = -0x3FFF_FFE8i32    // 0xC000_0018
+pub const STATUS_ACCESS_DENIED: i32 = -0x3FFF_FFDEi32            // 0xC000_0022
+pub const STATUS_BUFFER_TOO_SMALL: i32 = -0x3FFF_FFDDi32         // 0xC000_0023
+pub const STATUS_OBJECT_TYPE_MISMATCH: i32 = -0x3FFF_FFDCi32     // 0xC000_0024
+pub const STATUS_NOT_LOCKED: i32 = -0x3FFF_FFD6i32               // 0xC000_002A
+pub const STATUS_OBJECT_NAME_INVALID: i32 = -0x3FFF_FFCDi32      // 0xC000_0033
+pub const STATUS_OBJECT_NAME_NOT_FOUND: i32 = -0x3FFF_FFCCi32    // 0xC000_0034
+pub const STATUS_OBJECT_NAME_COLLISION: i32 = -0x3FFF_FFCBi32    // 0xC000_0035
+pub const STATUS_OBJECT_PATH_INVALID: i32 = -0x3FFF_FFC7i32      // 0xC000_0039
+pub const STATUS_OBJECT_PATH_NOT_FOUND: i32 = -0x3FFF_FFC6i32    // 0xC000_003A
+pub const STATUS_SHARING_VIOLATION: i32 = -0x3FFF_FFBDi32        // 0xC000_0043
+pub const STATUS_PRIVILEGE_NOT_HELD: i32 = -0x3FFF_FF9Fi32       // 0xC000_0061
+pub const STATUS_NOT_SUPPORTED: i32 = -0x3FFF_FF45i32            // 0xC000_00BB
+pub const STATUS_INVALID_ADDRESS: i32 = -0x3FFF_FEBFi32          // 0xC000_0141
+pub const STATUS_INVALID_PARAMETER_3: i32 = -0x3FFF_FF0Fi32      // 0xC000_00F1
+pub const STATUS_INVALID_PARAMETER_4: i32 = -0x3FFF_FF0Ei32      // 0xC000_00F2
+pub const STATUS_INVALID_PARAMETER_5: i32 = -0x3FFF_FF0Di32      // 0xC000_00F3
+pub const STATUS_NAME_TOO_LONG: i32 = -0x3FFF_FEFAi32            // 0xC000_0106
+pub const STATUS_CANCELLED: i32 = -0x3FFF_FEE0i32                // 0xC000_0120
+pub const STATUS_NOT_FOUND: i32 = -0x3FFF_FDDBi32                // 0xC000_0225
+pub const STATUS_SXS_KEY_NOT_FOUND: i32 = -0x3FEA_FFFFi32        // 0xC015_0001
+pub const STATUS_SXS_SECTION_NOT_FOUND: i32 = -0x3FEA_FFFCi32    // 0xC015_0004
+pub const STATUS_SXS_INVALID_ACTCTXDATA: i32 = -0x3FEA_FFF4i32   // 0xC015_000C
+pub const STATUS_RESOURCE_DATA_NOT_FOUND: i32 = -0x3FFF_FF77i32  // 0xC000_0089
+pub const STATUS_RESOURCE_TYPE_NOT_FOUND: i32 = -0x3FFF_FF76i32  // 0xC000_008A
+pub const STATUS_RESOURCE_NAME_NOT_FOUND: i32 = -0x3FFF_FF75i32  // 0xC000_008B
+pub const STATUS_RESOURCE_LANG_NOT_FOUND: i32 = -0x3FFF_FF5Ci32  // 0xC000_00A4
+
+// ---------------------------------------------------------------------------
+// HRESULT codes (signed i32)
+// ---------------------------------------------------------------------------
+
+pub const S_OK: i32 = 0i32
+pub const S_FALSE: i32 = 1i32
+pub const E_POINTER: i32 = -0x7FFF_BFFDi32                       // 0x8000_4003
+pub const E_ACCESSDENIED: i32 = -0x7FF8_FFFBi32                  // 0x8007_0005
+pub const E_HANDLE: i32 = -0x7FF8_FFFAi32                        // 0x8007_0006
+pub const E_OUTOFMEMORY: i32 = -0x7FF8_FFF2i32                   // 0x8007_000E
+pub const E_INVALIDARG: i32 = -0x7FF8_FFA9i32                    // 0x8007_0057
+pub const HRESULT_ERROR_PATH_NOT_FOUND: i32 = -0x7FF8_FFFDi32    // 0x8007_0003
+pub const HRESULT_ERROR_HANDLE_EOF: i32 = -0x7FF8_FFDAi32        // 0x8007_0026
+pub const HRESULT_ERROR_NOT_SUPPORTED: i32 = -0x7FF8_FFCEi32     // 0x8007_0032
+pub const HRESULT_WAIT_TIMEOUT: i32 = -0x7FF8_FEFEi32            // 0x8007_0102
+pub const HRESULT_NT_INVALID_PARAMETER: i32 = -0x2FFF_FFF3i32    // 0xD000_000D
+
+pub const IORING_E_REQUIRED_FLAG_NOT_SUPPORTED: i32 = -0x7FB9_FFFFi32 // 0x8046_0001
+pub const IORING_E_SUBMISSION_QUEUE_FULL: i32 = -0x7FB9_FFFEi32       // 0x8046_0002
+pub const IORING_E_VERSION_NOT_SUPPORTED: i32 = -0x7FB9_FFFDi32       // 0x8046_0003
+pub const IORING_E_SUBMISSION_QUEUE_TOO_BIG: i32 = -0x7FB9_FFFCi32    // 0x8046_0004
+pub const IORING_E_COMPLETION_QUEUE_TOO_BIG: i32 = -0x7FB9_FFFBi32    // 0x8046_0005
+pub const IORING_E_SUBMIT_IN_PROGRESS: i32 = -0x7FB9_FFFAi32          // 0x8046_0006
+pub const IORING_E_CORRUPT: i32 = -0x7FB9_FFF9i32                     // 0x8046_0007
+pub const IORING_E_COMPLETION_QUEUE_TOO_FULL: i32 = -0x7FB9_FFF8i32   // 0x8046_0008
+
+// ---------------------------------------------------------------------------
+// Error & record types shared with `Kernel32FHost`
+// ---------------------------------------------------------------------------
+
+/// Win32 error code returned by `Kernel32FHost` operations.
+@derive(Copy, Eq, Show)
+pub struct HostWin32Error {
+    pub code: u32
+}
+
+/// `NTSTATUS` returned by `Kernel32FHost` operations.
+@derive(Copy, Eq, Show)
+pub struct HostNtError {
+    pub status: i32
+}
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Result of `Kernel32FHost.file_pread_handle`.
+@derive(Eq, Show)
+pub enum IoRingReadResult {
+    Data { pub bytes: Vec<u8> }
+    Eof
+    Err { pub hr: i32 }
+}
+
+/// File snapshot with a 128-bit identity stamp `(dev/ino/mtime/size)` for rename guards.
+@derive(Eq, Show)
+pub struct StampedFile {
+    pub stamp_lo: u64
+    pub stamp_hi: u64
+    pub bytes: Vec<u8>
+}
+
+/// One registry value entry beneath `HKLM\Software\Microsoft\Windows NT\CurrentVersion\IniFileMapping`.
+@derive(Eq, Show)
+pub struct IniRegEntry {
+    /// Original-case relative subkey path (e.g. `""`, `"Odd.ini"`, or `"Odd.ini\\Sec"`).
+    pub rel_subkey: str
+    /// Original-case value name.
+    pub value_name: str
+    /// Win32 registry value type (`REG_SZ = 1`).
+    pub ty: u32
+    /// Raw value bytes (UTF-16LE for `REG_SZ`).
+    pub data: Vec<u8>
+}
+
+/// Guest volume allocation counters returned by `Kernel32FHost.vfs_volume_space`.
+@derive(Copy, Eq, Show)
+pub struct VolumeSpace {
+    pub available: u64
+    pub total: u64
+    pub free: u64
+    pub sector_size: u32
+    pub sectors_per_unit: u32
+}
+
+/// Win64 `MEMORY_REGION_INFORMATION` prefix (32 bytes, plus reserved trailing 16).
+@derive(Copy, Eq, Show)
+pub struct VmRegionInfo {
+    pub base: u64
+    pub protection: u32
+    pub flags: u32
+    pub size: u64
+    pub commit: u64
+}
+
+/// Live allocated/committed totals returned by `Kernel32FHost.heap_summary`.
+@derive(Copy, Eq, Show)
+pub struct HeapSummaryInfo {
+    pub allocated: u64
+    pub committed: u64
+}
+
+/// Loaded module size and entry point for `GetModuleInformation`.
+@derive(Copy, Eq, Show)
+pub struct ModuleImageInfo {
+    pub size: u32
+    pub entry: u64
+}
+
+/// Mapped PE image and resource directory bounds for a live `HMODULE` or datafile handle.
+@derive(Copy, Eq, Show)
+pub struct ResourceBounds {
+    pub base: u64
+    pub image_size: u64
+    pub root: u64
+    pub size: u64
+    pub has_resources: bool
+}
+
+/// Resolved Windows locale descriptor used by `GetFileMUIPath`.
+@derive(Eq, Show)
+pub struct ResolvedLocale {
+    pub lcid: u32
+    pub bcp47: str
+    pub invariant: bool
+}
+
+/// Snapshot of process-wide DLL search-path configuration (for loader wiring).
+@derive(Eq, Show)
+pub struct DllSearchConfig {
+    pub default_dirs_mask: Option<u32>
+    pub legacy_dll_dir: Option<Option<str>>
+    pub added_dirs: Vec<str>
+}
+
+// ---------------------------------------------------------------------------
+// Host service contract (`Kernel32FHost`, fail-closed `.Unavailable` default)
+// ---------------------------------------------------------------------------
+
+/// Optional host hooks connecting `win32_kernel32_f` to `port-runner`,
+/// `win32-ntdll*`, `win32-kernel32`, `win32-registry`, `win32-window`, and the
+/// guest VFS / VM / loader. Every `.Unavailable` operation fails closed.
+pub service Kernel32FHost default Kernel32FHost.Unavailable {
+    // Scratch guest heap (for temporary callback argument strings)
+    fn heap_alloc(bytes: u64, zero: bool) -> u64
+    fn heap_free(ptr: u64) -> bool
+
+    // Struct-buffer accessibility (caller-owned struct pointers)
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    // Strict VM probe returning first inaccessible guest byte (fail-closed)
+    fn vm_first_inaccessible(addr: u64, len: u64, write: bool) -> Option<u64>
+    // Fault-safe guest memory read returning `None` if any byte is unreadable
+    fn safe_read(addr: u64, len: u64) -> Option<Vec<u8>>
+    // Read readable prefix up to 4 KiB page boundary (for `IsBadStringPtr` / guarded reads)
+    fn string_page_prefix(addr: u64, max_len: u64) -> Vec<u8>
+
+    // Process handle, privileges, and system memory
+    fn check_process_handle(handle: u64) -> u32
+    fn has_privilege(luid_low: u32) -> bool
+    fn reported_physical_memory() -> Option<u64>
+    fn windows_dir() -> str
+    fn current_dir() -> str
+
+    // Device I/O (`tape.rs`, `comm/serial.rs`)
+    fn device_io_control(handle: u64, ioctl: u32, input: [u8], out_len: u32) -> Vec<u8> fails { HostWin32Error }
+    fn device_io_control_overlapped(handle: u64, ioctl: u32, out_va: u64, out_len: u32, ov_va: u64) -> u32
+
+    // Registry (`comm/defaults.rs`, `QueryWin31IniFilesMappedToRegistry`)
+    fn reg_read_hklm_binary(subkey: str, value_name: str) -> Vec<u8> fails { HostWin32Error }
+    fn reg_write_hklm_binary(subkey: str, value_name: str, data: [u8]) fails { HostWin32Error }
+    fn reg_list_ini_mappings() -> Vec<IniRegEntry> fails { HostWin32Error }
+
+    // Window & guest callbacks
+    fn is_window(hwnd: u64) -> bool
+    fn is_valid_callback(va: u64) -> bool
+    fn call_guest5(fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 fails { HostWin32Error }
+
+    // File handles, events, and VFS
+    fn file_pread_handle(handle: u64, offset: u64, len: u32) -> IoRingReadResult
+    fn event_is_valid(handle: u64) -> bool
+    fn event_signal(handle: u64) -> bool
+    fn wait_single_zero(handle: u64) -> u32
+    fn vfs_read_file(win_path: str, max_bytes: u64) -> StampedFile fails { HostWin32Error }
+    fn vfs_write_file(win_path: str, data: [u8], create_new: bool) fails { HostWin32Error }
+    fn vfs_replace_file_if_stamp(win_path: str, expected_lo: u64, expected_hi: u64, data: [u8]) fails { HostWin32Error }
+    fn vfs_is_file(win_path: str) -> bool
+    fn vfs_list_subdirs(win_path: str) -> Vec<str> fails { HostWin32Error }
+    fn vfs_mounted_drives() -> Vec<u8>
+    fn vfs_dos_mount_status(root: str) -> Option<bool>
+    fn vfs_dos_mount_folders() -> Vec<str>
+    fn vfs_volume_space(win_path: str) -> VolumeSpace fails { HostWin32Error }
+
+    // VM, heap, global handle, and secure memory cache callbacks
+    fn kuser_shared_data_base() -> u64
+    fn read_kuser_shadow(offset: u64, len: u64) -> Option<Vec<u8>>
+    fn read_passive_snapshot(proc_h: u64, addr: u64, buf: u64, size: u64, out_read: u64) -> Option<i32>
+    fn read_process_memory(addr: u64, buf: u64, size: u64) -> u64 fails { HostWin32Error }
+    fn write_process_memory(addr: u64, buf: u64, size: u64) -> u64 fails { HostWin32Error }
+    fn vm_alloc(addr: u64, size: u64, ty: u32, prot: u32) -> u64 fails { HostWin32Error }
+    fn vm_alloc_extended(addr: u64, size: u64, ty: u32, prot: u32, low: u64, high: u64, align: u64) -> u64 fails { HostWin32Error }
+    fn vm_free(addr: u64, size: u64, ty: u32) fails { HostWin32Error }
+    fn vm_protect(addr: u64, size: u64, prot: u32, old_out: u64) fails { HostWin32Error }
+    fn vm_query(addr: u64, out_va: u64, len: u64) -> u64 fails { HostWin32Error }
+    fn vm_query_region_info(addr: u64) -> Option<VmRegionInfo>
+    fn vm_lock(addr: u64, size: u64) -> i32
+    fn vm_prefetch_range(start: u64, end: u64) -> bool
+    fn vm_discard(addr: u64, size: u64) -> u32
+    fn heap_all_handles() -> Vec<u64> fails { HostWin32Error }
+    fn heap_lock(h: u64) -> bool
+    fn heap_unlock(h: u64) -> bool
+    fn heap_summary(h: u64) -> HeapSummaryInfo fails { HostNtError }
+    fn global_lock(h: u64) -> u64 fails { HostWin32Error }
+    fn global_unlock(h: u64) -> bool fails { HostWin32Error }
+    fn register_secure_mem_callback(cb: u64) -> i32
+    fn deregister_secure_mem_callback(cb: u64) -> bool
+
+    // Module loader & resources
+    fn loader_is_present() -> bool
+    fn loader_main_module() -> Option<u64>
+    fn loader_get_module_handle(name: str) -> Option<u64>
+    fn loader_get_proc_address(hmod: u64, name: str) -> Option<u64>
+    fn loader_is_module_live(base: u64) -> bool
+    fn loader_module_path(base: u64) -> Option<str>
+    fn loader_module_image_info(base: u64) -> Option<ModuleImageInfo>
+    fn loader_module_from_address(addr: u64) -> Option<u64>
+    fn loader_loaded_modules() -> Vec<u64>
+    fn loader_process_image(proc_h: u64) -> str fails { HostWin32Error }
+    fn loader_mapped_file_name(proc_h: u64, addr: u64) -> str fails { HostWin32Error }
+    fn loader_load_library(path: str, flags: u32) -> u64 fails { HostWin32Error }
+    fn loader_free_library(base: u64) -> bool
+    fn loader_resource_bounds(hmod: u64) -> Option<ResourceBounds>
+    fn loader_has_datafile_tag(base: u64) -> bool
+
+    // NLS / locale lookup (for `GetFileMUIPath` and `FindResource` fallback)
+    fn nls_resolve_lcid(lcid: u32) -> Option<ResolvedLocale>
+    fn nls_resolve_tag(tag: str) -> Option<ResolvedLocale>
+    fn nls_resource_language_order() -> Vec<u16>
+    fn nls_installed_ui_languages() -> Vec<str>
+
+    // Activation context (`ntdll.Rtl*ActivationContext` in `win32-ntdll-b`)
+    fn actctx_create(desc_va: u64, wide: bool) -> u64 fails { HostNtError }
+    fn actctx_add_ref(h: u64)
+    fn actctx_release(h: u64)
+    fn actctx_activate(flags: u32, h: u64, cookie_out_va: u64) -> i32
+    fn actctx_deactivate(flags: u32, cookie: u64) -> i32
+    fn actctx_get_current(out_va: u64) -> i32
+    fn actctx_find_section_guid(flags: u32, ext_va: u64, section: u32, key_va: u64, info_va: u64) -> i32
+    fn actctx_find_section_string(flags: u32, ext_va: u64, section: u32, key_us_va: u64, info_va: u64) -> i32
+    fn actctx_query(flags: u32, h: u64, index_va: u64, class: u32, buf_va: u64, cap: u64, req_va: u64) -> i32
+    fn actctx_query_settings(flags: u32, h: u64, ns_va: u64, name_va: u64, buf_va: u64, cap: u64, req_va: u64) -> i32
+    fn actctx_zombify(h: u64) -> i32
+}
+
+/// Fail-closed default `Kernel32FHost` layer.
+pub layer Kernel32FHost.Unavailable: Kernel32FHost {
+    fn heap_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) -> bool { false }
+
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { checked_va_span(addr, len) }
+    fn vm_first_inaccessible(addr: u64, len: u64, _write: bool) -> Option<u64> {
+        if len == 0u64 { .None } else { .Some(addr) }
+    }
+    fn safe_read(_addr: u64, _len: u64) -> Option<Vec<u8>> { .None }
+    fn string_page_prefix(_addr: u64, _max_len: u64) -> Vec<u8> { Vec.new() }
+
+    fn check_process_handle(handle: u64) -> u32 {
+        if handle == CURRENT_PROCESS_HANDLE { ERROR_SUCCESS } else { ERROR_INVALID_HANDLE }
+    }
+    fn has_privilege(_luid_low: u32) -> bool { false }
+    fn reported_physical_memory() -> Option<u64> { .None }
+    fn windows_dir() -> str { DEFAULT_WINDOWS_DIR }
+    fn current_dir() -> str { DEFAULT_CURRENT_DIR }
+
+    fn device_io_control(handle: u64, _ioctl: u32, _input: [u8], _out_len: u32) -> Vec<u8> fails { HostWin32Error } {
+        if handle == 0u64 || handle == INVALID_HANDLE_VALUE {
+            fail HostWin32Error { code: ERROR_INVALID_HANDLE }
+        }
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn device_io_control_overlapped(handle: u64, _ioctl: u32, _out_va: u64, _out_len: u32, _ov_va: u64) -> u32 {
+        if handle == 0u64 || handle == INVALID_HANDLE_VALUE { ERROR_INVALID_HANDLE } else { ERROR_NOT_SUPPORTED }
+    }
+
+    fn reg_read_hklm_binary(_subkey: str, _value_name: str) -> Vec<u8> fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn reg_write_hklm_binary(_subkey: str, _value_name: str, _data: [u8]) fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn reg_list_ini_mappings() -> Vec<IniRegEntry> fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+
+    fn is_window(_hwnd: u64) -> bool { false }
+    fn is_valid_callback(_va: u64) -> bool { false }
+    fn call_guest5(_fn_va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64) -> u64 fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+
+    fn file_pread_handle(handle: u64, _offset: u64, _len: u32) -> IoRingReadResult {
+        if handle == 0u64 || handle == INVALID_HANDLE_VALUE {
+            .Err { hr: E_HANDLE }
+        } else {
+            .Err { hr: HRESULT_ERROR_NOT_SUPPORTED }
+        }
+    }
+    fn event_is_valid(_handle: u64) -> bool { false }
+    fn event_signal(_handle: u64) -> bool { false }
+    fn wait_single_zero(_handle: u64) -> u32 { WAIT_FAILED }
+    fn vfs_read_file(_win_path: str, _max_bytes: u64) -> StampedFile fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn vfs_write_file(_win_path: str, _data: [u8], _create_new: bool) fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn vfs_replace_file_if_stamp(_win_path: str, _expected_lo: u64, _expected_hi: u64, _data: [u8]) fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn vfs_is_file(_win_path: str) -> bool { false }
+    fn vfs_list_subdirs(_win_path: str) -> Vec<str> fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn vfs_mounted_drives() -> Vec<u8> { Vec.new() }
+    fn vfs_dos_mount_status(_root: str) -> Option<bool> { .None }
+    fn vfs_dos_mount_folders() -> Vec<str> { Vec.new() }
+    fn vfs_volume_space(_win_path: str) -> VolumeSpace fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+
+    fn kuser_shared_data_base() -> u64 { 0x7FFE_0000u64 }
+    fn read_kuser_shadow(_offset: u64, _len: u64) -> Option<Vec<u8>> { .None }
+    fn read_passive_snapshot(_proc_h: u64, _addr: u64, _buf: u64, _size: u64, _out_read: u64) -> Option<i32> { .None }
+    fn read_process_memory(_addr: u64, _buf: u64, _size: u64) -> u64 fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn write_process_memory(_addr: u64, _buf: u64, _size: u64) -> u64 fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn vm_alloc(_addr: u64, _size: u64, _ty: u32, _prot: u32) -> u64 fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn vm_alloc_extended(_addr: u64, _size: u64, _ty: u32, _prot: u32, _low: u64, _high: u64, _align: u64) -> u64 fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn vm_free(_addr: u64, _size: u64, _ty: u32) fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn vm_protect(_addr: u64, _size: u64, _prot: u32, _old_out: u64) fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn vm_query(_addr: u64, _out_va: u64, _len: u64) -> u64 fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn vm_query_region_info(_addr: u64) -> Option<VmRegionInfo> { .None }
+    fn vm_lock(_addr: u64, _size: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn vm_prefetch_range(_start: u64, _end: u64) -> bool { false }
+    fn vm_discard(_addr: u64, _size: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn heap_all_handles() -> Vec<u64> fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn heap_lock(_h: u64) -> bool { false }
+    fn heap_unlock(_h: u64) -> bool { false }
+    fn heap_summary(_h: u64) -> HeapSummaryInfo fails { HostNtError } {
+        fail HostNtError { status: STATUS_NOT_SUPPORTED }
+    }
+    fn global_lock(_h: u64) -> u64 fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn global_unlock(_h: u64) -> bool fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn register_secure_mem_callback(_cb: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn deregister_secure_mem_callback(_cb: u64) -> bool { false }
+
+    fn loader_is_present() -> bool { false }
+    fn loader_main_module() -> Option<u64> { .None }
+    fn loader_get_module_handle(_name: str) -> Option<u64> { .None }
+    fn loader_get_proc_address(_hmod: u64, _name: str) -> Option<u64> { .None }
+    fn loader_is_module_live(_base: u64) -> bool { false }
+    fn loader_module_path(_base: u64) -> Option<str> { .None }
+    fn loader_module_image_info(_base: u64) -> Option<ModuleImageInfo> { .None }
+    fn loader_module_from_address(_addr: u64) -> Option<u64> { .None }
+    fn loader_loaded_modules() -> Vec<u64> { Vec.new() }
+    fn loader_process_image(_proc_h: u64) -> str fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn loader_mapped_file_name(_proc_h: u64, _addr: u64) -> str fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn loader_load_library(_path: str, _flags: u32) -> u64 fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn loader_free_library(_base: u64) -> bool { false }
+    fn loader_resource_bounds(_hmod: u64) -> Option<ResourceBounds> { .None }
+    fn loader_has_datafile_tag(_base: u64) -> bool { false }
+
+    fn nls_resolve_lcid(_lcid: u32) -> Option<ResolvedLocale> { .None }
+    fn nls_resolve_tag(_tag: str) -> Option<ResolvedLocale> { .None }
+    fn nls_resource_language_order() -> Vec<u16> { Vec.new() }
+    fn nls_installed_ui_languages() -> Vec<str> { Vec.new() }
+
+    fn actctx_create(_desc_va: u64, _wide: bool) -> u64 fails { HostNtError } {
+        fail HostNtError { status: STATUS_NOT_SUPPORTED }
+    }
+    fn actctx_add_ref(_h: u64) {}
+    fn actctx_release(_h: u64) {}
+    fn actctx_activate(_flags: u32, _h: u64, _cookie_out_va: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn actctx_deactivate(_flags: u32, _cookie: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn actctx_get_current(_out_va: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn actctx_find_section_guid(_flags: u32, _ext_va: u64, _section: u32, _key_va: u64, _info_va: u64) -> i32 {
+        STATUS_NOT_SUPPORTED
+    }
+    fn actctx_find_section_string(_flags: u32, _ext_va: u64, _section: u32, _key_us_va: u64, _info_va: u64) -> i32 {
+        STATUS_NOT_SUPPORTED
+    }
+    fn actctx_query(_flags: u32, _h: u64, _index_va: u64, _class: u32, _buf_va: u64, _cap: u64, _req_va: u64) -> i32 {
+        STATUS_NOT_SUPPORTED
+    }
+    fn actctx_query_settings(_flags: u32, _h: u64, _ns_va: u64, _name_va: u64, _buf_va: u64, _cap: u64, _req_va: u64) -> i32 {
+        STATUS_NOT_SUPPORTED
+    }
+    fn actctx_zombify(_h: u64) -> i32 { STATUS_NOT_SUPPORTED }
+}
+
+// ---------------------------------------------------------------------------
+// Win64 arguments envelope (`HostCall` convention: 5th arg at `[rsp + 0x20]`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+    }
+}
+
+pub fn win64_stack_arg(rsp: u64, k: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if rsp == 0u64 { return .None }
+    let .Ok(off) = (try port_bytes.checked_mul_u64(k, 8u64)) else { return .None }
+    let .Ok(total) = (try port_bytes.checked_add_u64(WIN64_STACK_ARG_OFFSET, off)) else { return .None }
+    let .Ok(addr) = (try port_bytes.checked_add_u64(rsp, total)) else { return .None }
+    guest_read_u64(addr)
+}
+
+pub fn Win64Args.arg(args: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => args.rcx
+        1u64 => args.rdx
+        2u64 => args.r8
+        3u64 => args.r9
+        _ => win64_stack_arg(args.rsp, index - 4u64) ?? 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal state records
+// ---------------------------------------------------------------------------
+
+/// One `AddDllDirectory` entry (`cookie` has `0x00` top 32 bits).
+pub struct AddedDllDir {
+    pub cookie: u32
+    pub path: str
+}
+
+/// Caller-owned aggregate state for `win32_kernel32_f`.
+pub struct Kernel32FState {
+    priv heap: Option<win32_rt_base.GuestHeap>
+    pub next_dll_dir_cookie: u32
+    pub next_ioring_id: u32
+    pub next_res_update_id: u32
+    pub next_vol_search_id: u32
+    // DLL search path state (`module.rs`)
+    pub default_dll_dirs_mask: Option<u32>
+    pub legacy_dll_dir: Option<Option<str>>
+    pub legacy_dll_text: Vec<u16>
+    pub added_dll_dirs: Vec<AddedDllDir>
+    // I/O rings (`ioring.rs`)
+    pub iorings: Map<u64, IoRingObj>
+    // Pending PE resource updates (`module/update.rs`)
+    pub res_updates: Map<u64, PendingResUpdate>
+    // Virtual volume state (`file/volume.rs`)
+    pub volume_label: Option<str>
+    pub volume_searches: Set<u64>
+    pub destroyed: bool
+}
+
+/// Create a fresh, empty `Kernel32FState` (pure; scratch guest heap is lazy).
+pub fn Kernel32FState.new() -> Kernel32FState {
+    Kernel32FState {
+        heap: .None
+        next_dll_dir_cookie: DLL_DIR_COOKIE_BASE
+        next_ioring_id: IORING_HANDLE_BASE
+        next_res_update_id: RES_UPDATE_HANDLE_BASE
+        next_vol_search_id: VOL_SEARCH_HANDLE_BASE
+        default_dll_dirs_mask: .None
+        legacy_dll_dir: .None
+        legacy_dll_text: Vec.new()
+        added_dll_dirs: Vec.new()
+        iorings: Map.new()
+        res_updates: Map.new()
+        volume_label: .None
+        volume_searches: Set.new()
+        destroyed: false
+    }
+}
+
+/// Top-level convenience constructor returning `Kernel32FState.new()`.
+pub fn new() -> Kernel32FState {
+    Kernel32FState.new()
+}
+
+pub fn Kernel32FState.is_destroyed(state: Kernel32FState) -> bool {
+    state.destroyed
+}
+
+/// Release all tables and the lazily allocated scratch `GuestHeap`. Idempotent.
+pub fn Kernel32FState.destroy(
+    mut state: Kernel32FState,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    state.default_dll_dirs_mask = .None
+    state.legacy_dll_dir = .None
+    state.legacy_dll_text = Vec.new()
+    state.added_dll_dirs = Vec.new()
+    state.iorings = Map.new()
+    state.res_updates = Map.new()
+    state.volume_label = .None
+    state.volume_searches = Set.new()
+    let old_heap = std.mem.replace(mut state.heap, .None)
+    if old_heap is .Some(h) {
+        let mut_h = move h
+        let _ = (try mut_h.destroy()).is_ok()
+    }
+}
+
+@overflow(wrap)
+pub fn alloc_dll_dir_cookie(mut state: Kernel32FState) -> u32 {
+    let id = state.next_dll_dir_cookie
+    state.next_dll_dir_cookie = id + 1u32
+    if state.next_dll_dir_cookie == 0u32 {
+        state.next_dll_dir_cookie = DLL_DIR_COOKIE_BASE
+    }
+    id
+}
+
+@overflow(wrap)
+pub fn alloc_ioring_handle(mut state: Kernel32FState) -> u64 {
+    let id = state.next_ioring_id
+    state.next_ioring_id = id + 8u32
+    if state.next_ioring_id == 0u32 {
+        state.next_ioring_id = IORING_HANDLE_BASE
+    }
+    id.to_u64()
+}
+
+@overflow(wrap)
+pub fn alloc_res_update_handle(mut state: Kernel32FState) -> u64 {
+    let id = state.next_res_update_id
+    state.next_res_update_id = id + 4u32
+    if state.next_res_update_id == 0u32 {
+        state.next_res_update_id = RES_UPDATE_HANDLE_BASE
+    }
+    id.to_u64()
+}
+
+@overflow(wrap)
+pub fn alloc_vol_search_handle(mut state: Kernel32FState) -> u64 {
+    let id = state.next_vol_search_id
+    state.next_vol_search_id = id + 4u32
+    if state.next_vol_search_id == 0u32 {
+        state.next_vol_search_id = VOL_SEARCH_HANDLE_BASE
+    }
+    id.to_u64()
+}
+
+// ---------------------------------------------------------------------------
+// Scratch guest heap allocation (host heap with lazy owned `GuestHeap` fallback)
+// ---------------------------------------------------------------------------
+
+pub fn alloc_scratch_bytes(
+    mut state: Kernel32FState,
+    data: [u8],
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if state.destroyed { return 0u64 }
+    let req = if data.len() == 0u64 { 1u64 } else { data.len() }
+    let ptr = Kernel32FHost.heap_alloc(req, false)
+    if ptr == 0u64 {
+        if state.heap.is_none() {
+            let init = if req > INITIAL_SCRATCH_HEAP_BYTES { req } else { INITIAL_SCRATCH_HEAP_BYTES }
+            match (try win32_rt_base.GuestHeap.create(0u32, init, 0u64)) {
+                .Ok(h) => { state.heap = .Some(move h) }
+                .Err(_) => { return 0u64 }
+            }
+        }
+        let taken = std.mem.replace(mut state.heap, .None)
+        if taken is .Some(h) {
+            let heap = move h
+            let res = try heap.alloc(0u32, req)
+            state.heap = .Some(move heap)
+            match res {
+                .Ok(p) => { ptr = p }
+                .Err(_) => { return 0u64 }
+            }
+        } else {
+            return 0u64
+        }
+    }
+    if data.len() > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(ptr, data, data.len())
+    }
+    ptr
+}
+
+pub fn free_scratch(
+    mut state: Kernel32FState,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    if ptr == 0u64 { return }
+    if Kernel32FHost.heap_free(ptr) { return }
+    let taken = std.mem.replace(mut state.heap, .None)
+    if taken is .Some(h) {
+        let heap = move h
+        let _ = (try heap.free(ptr)).is_ok()
+        state.heap = .Some(move heap)
+    }
+}
