@@ -1,0 +1,490 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/cryptbase.rs.
+// Derived from Wine 11.23 dlls/cryptbase/ (LGPL-2.1-or-later).
+// Copyright the Wine project authors.
+
+/// `cryptbase.dll` (`SystemFunction001`..`034`, `040`, `041` — 36 exports).
+///
+/// `SystemFunction036` (`RtlGenRandom`) is skipped because it is already
+/// concretely registered by `win32_bcrypt`; `SystemFunction035` is a `failing`
+/// TSV row and is intentionally omitted.
+///
+/// Constant-time 16-byte equality (`SystemFunction030`/`031`) and sensitive
+/// scratch-buffer zeroing delegate to `win32_bcrypt` (`BcryptAppleFfi`).
+/// Legacy 56-bit DES (`001..006`, `008..009`, `012..027`), MD4 (`007`, `010`,
+/// `011`), RC4 (`032`, `033`), and 3DES-CBC (`040`, `041`) delegate to
+/// fail-closed `CryptoSec1Host` hooks (returning `STATUS_NOT_IMPLEMENTED` when
+/// `.Unavailable`) with zero hand-rolled cryptographic primitives and zero
+/// `std.crypto` imports.
+namespace win32_t3_crypto_sec_1
+
+priv const RTL_ENCRYPT_MEMORY_SIZE: u32 = 8u32
+priv const MAX_CRYPTBASE_BUF: u32 = 64u32 * 1024u32 * 1024u32
+
+// ASCII `"KGS!@#$%"`
+priv const LMHASH_MAGIC: [u8; 8] = [0x4Bu8, 0x47u8, 0x53u8, 0x21u8, 0x40u8, 0x23u8, 0x24u8, 0x25u8]
+
+priv fn rd_arr7(addr: u64) -> [u8; 7] needs { port_guest_mem.GuestMemSys } {
+    let b: [u8; 7] = [0u8; 7]
+    for i in 0u64..7u64 { b[i] = rd_u8(addr + i) }
+    b
+}
+
+priv fn rd_arr8(addr: u64) -> [u8; 8] needs { port_guest_mem.GuestMemSys } {
+    let b: [u8; 8] = [0u8; 8]
+    for i in 0u64..8u64 { b[i] = rd_u8(addr + i) }
+    b
+}
+
+priv fn wr_arr8(addr: u64, b: [u8; 8]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..8u64 { wr_u8(addr + i, b[i]) }
+}
+
+priv fn zero_arr7(mut b: [u8; 7]) needs { win32_bcrypt.BcryptAppleFfi } {
+    crypto_secure_zero(mut b)
+}
+
+priv fn zero_arr8(mut b: [u8; 8]) needs { win32_bcrypt.BcryptAppleFfi } {
+    crypto_secure_zero(mut b)
+}
+
+pub fn cb_sf001_002(
+    encrypt: bool,
+    data: u64,
+    key: u64,
+    output: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec1Host } {
+    if data == 0u64 || key == 0u64 || output == 0u64 { return STATUS_UNSUCCESSFUL }
+    if !accessible_bytes(data, 8u64, false)
+        || !accessible_bytes(key, 7u64, false)
+        || !accessible_bytes(output, 8u64, true)
+    {
+        return STATUS_UNSUCCESSFUL
+    }
+    let d = rd_arr8(data)
+    let k = rd_arr7(key)
+    let res = CryptoSec1Host.des_block(encrypt, k, d)
+    zero_arr7(mut k)
+    zero_arr8(mut d)
+    let .Some(out) = res else { return STATUS_NOT_IMPLEMENTED }
+    wr_arr8(output, out)
+    STATUS_SUCCESS
+}
+
+pub fn cb_sf003(
+    key: u64,
+    output: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec1Host } {
+    if key == 0u64 || output == 0u64 { return STATUS_UNSUCCESSFUL }
+    if !accessible_bytes(key, 7u64, false) || !accessible_bytes(output, 8u64, true) {
+        return STATUS_UNSUCCESSFUL
+    }
+    let k = rd_arr7(key)
+    let res = CryptoSec1Host.des_block(true, k, LMHASH_MAGIC)
+    zero_arr7(mut k)
+    let .Some(out) = res else { return STATUS_NOT_IMPLEMENTED }
+    wr_arr8(output, out)
+    STATUS_SUCCESS
+}
+
+pub fn cb_sf004(
+    in_str: u64,
+    key_str: u64,
+    out_str: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec1Host } {
+    if in_str == 0u64 || key_str == 0u64 || out_str == 0u64 { return STATUS_INVALID_PARAMETER }
+    if !accessible_bytes(in_str, 16u64, false)
+        || !accessible_bytes(key_str, 16u64, false)
+        || !accessible_bytes(out_str, 16u64, true)
+    {
+        return STATUS_INVALID_PARAMETER
+    }
+    let inp_len = rd_u32(in_str)
+    let inp_buf = rd_u64(in_str + 8u64)
+    let key_len = rd_u32(key_str)
+    let key_buf = rd_u64(key_str + 8u64)
+    let out_max = rd_u32(out_str + 4u64)
+    let out_buf = rd_u64(out_str + 8u64)
+
+    if key_len == 0u32 || key_buf == 0u64 { return STATUS_INVALID_PARAMETER_2 }
+    if inp_len > 0u32 && (inp_buf == 0u64 || inp_len > MAX_CRYPTBASE_BUF) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if inp_len > std.u32.MAX - 7u32 { return STATUS_BUFFER_TOO_SMALL }
+    let crypt_len = (inp_len + 7u32) & 0xFFFF_FFF8u32
+    if crypt_len > std.u32.MAX - 8u32 { return STATUS_BUFFER_TOO_SMALL }
+    let total_len = crypt_len + 8u32
+    if out_max < total_len {
+        wr_u32(out_str, total_len)
+        return STATUS_BUFFER_TOO_SMALL
+    }
+    let copy_k = min_u32(key_len, 7u32).to_u64()
+    if out_buf == 0u64
+        || !accessible_bytes(key_buf, copy_k, false)
+        || (inp_len > 0u32 && !accessible_bytes(inp_buf, inp_len.to_u64(), false))
+        || !accessible_bytes(out_buf, total_len.to_u64(), true)
+    {
+        return STATUS_INVALID_PARAMETER
+    }
+
+    let deskey: [u8; 7] = [0u8; 7]
+    for i in 0u64..copy_k { deskey[i] = rd_u8(key_buf + i) }
+
+    let hdr: [u8; 8] = [
+        u32_low_u8(inp_len), u32_low_u8(inp_len >> 8u32),
+        u32_low_u8(inp_len >> 16u32), u32_low_u8(inp_len >> 24u32),
+        1u8, 0u8, 0u8, 0u8,
+    ]
+    let .Some(enc_hdr) = CryptoSec1Host.des_block(true, deskey, hdr) else {
+        zero_arr7(mut deskey)
+        return STATUS_NOT_IMPLEMENTED
+    }
+    let enc_all: Vec<u8> = Vec.with_capacity(total_len.to_u64())
+    for i in 0u64..8u64 { enc_all.push(enc_hdr[i]) }
+
+    if crypt_len > 0u32 {
+        let ofs: u64 = 0u64
+        let cl = crypt_len.to_u64()
+        let il = inp_len.to_u64()
+        while ofs < cl {
+            let blk: [u8; 8] = [0u8; 8]
+            let take = min_u64(8u64, sat_sub64(il, ofs))
+            for j in 0u64..take { blk[j] = rd_u8(inp_buf + ofs + j) }
+            let r = CryptoSec1Host.des_block(true, deskey, blk)
+            zero_arr8(mut blk)
+            let .Some(eb) = r else {
+                zero_arr7(mut deskey)
+                return STATUS_NOT_IMPLEMENTED
+            }
+            for j in 0u64..8u64 { enc_all.push(eb[j]) }
+            ofs += 8u64
+        }
+    }
+    zero_arr7(mut deskey)
+    wr_bytes(out_buf, enc_all)
+    wr_u32(out_str, total_len)
+    STATUS_SUCCESS
+}
+
+pub fn cb_sf005(
+    in_str: u64,
+    key_str: u64,
+    out_str: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec1Host } {
+    if in_str == 0u64 || key_str == 0u64 || out_str == 0u64 { return STATUS_INVALID_PARAMETER }
+    if !accessible_bytes(in_str, 16u64, false)
+        || !accessible_bytes(key_str, 16u64, false)
+        || !accessible_bytes(out_str, 16u64, true)
+    {
+        return STATUS_INVALID_PARAMETER
+    }
+    let inp_len = rd_u32(in_str)
+    let inp_buf = rd_u64(in_str + 8u64)
+    let key_len = rd_u32(key_str)
+    let key_buf = rd_u64(key_str + 8u64)
+    let out_max = rd_u32(out_str + 4u64)
+    let out_buf = rd_u64(out_str + 8u64)
+
+    if key_len == 0u32 || key_buf == 0u64 { return STATUS_INVALID_PARAMETER_2 }
+    if inp_len < 8u32 || inp_buf == 0u64 || inp_len > MAX_CRYPTBASE_BUF {
+        return STATUS_INVALID_PARAMETER
+    }
+    let copy_k = min_u32(key_len, 7u32).to_u64()
+    if !accessible_bytes(key_buf, copy_k, false) || !accessible_bytes(inp_buf, 8u64, false) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let deskey: [u8; 7] = [0u8; 7]
+    for i in 0u64..copy_k { deskey[i] = rd_u8(key_buf + i) }
+    let hdr_enc = rd_arr8(inp_buf)
+    let .Some(hdr) = CryptoSec1Host.des_block(false, deskey, hdr_enc) else {
+        zero_arr7(mut deskey)
+        return STATUS_NOT_IMPLEMENTED
+    }
+    let crypt_len = hdr[0u64].to_u32()
+        | (hdr[1u64].to_u32() << 8u32)
+        | (hdr[2u64].to_u32() << 16u32)
+        | (hdr[3u64].to_u32() << 24u32)
+    let rev = hdr[4u64].to_u32()
+        | (hdr[5u64].to_u32() << 8u32)
+        | (hdr[6u64].to_u32() << 16u32)
+        | (hdr[7u64].to_u32() << 24u32)
+    if rev != 1u32 {
+        zero_arr7(mut deskey)
+        return STATUS_UNKNOWN_REVISION
+    }
+    if crypt_len > out_max {
+        zero_arr7(mut deskey)
+        wr_u32(out_str, crypt_len)
+        return STATUS_BUFFER_TOO_SMALL
+    }
+    let padded_in = (crypt_len.to_u64() + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64
+    if inp_len.to_u64() < 8u64 + padded_in {
+        zero_arr7(mut deskey)
+        return STATUS_INVALID_PARAMETER
+    }
+    let total = crypt_len.to_u64()
+    if !accessible_bytes(inp_buf, 8u64 + padded_in, false)
+        || (total > 0u64 && (out_buf == 0u64 || !accessible_bytes(out_buf, total, true)))
+    {
+        zero_arr7(mut deskey)
+        return STATUS_INVALID_PARAMETER
+    }
+    let ofs: u64 = 0u64
+    while ofs < total {
+        let blk = rd_arr8(inp_buf + 8u64 + ofs)
+        let r = CryptoSec1Host.des_block(false, deskey, blk)
+        let .Some(dec0) = r else {
+            zero_arr7(mut deskey)
+            return STATUS_NOT_IMPLEMENTED
+        }
+        let dec = dec0
+        let take = min_u64(8u64, total - ofs)
+        for j in 0u64..take { wr_u8(out_buf + ofs + j, dec[j]) }
+        zero_arr8(mut dec)
+        ofs += 8u64
+    }
+    zero_arr7(mut deskey)
+    wr_u32(out_str, crypt_len)
+    STATUS_SUCCESS
+}
+
+pub fn cb_sf006(
+    password: u64,
+    hash: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec1Host } {
+    if password == 0u64 || hash == 0u64 || !accessible_bytes(hash, 16u64, true) {
+        return STATUS_UNSUCCESSFUL
+    }
+    let k1: [u8; 7] = [0u8; 7]
+    let k2: [u8; 7] = [0u8; 7]
+    for i in 0u64..14u64 {
+        let .Some(p) = checked_add64(password, i) else { break }
+        if !accessible_bytes(p, 1u64, false) {
+            zero_arr7(mut k1)
+            zero_arr7(mut k2)
+            return STATUS_UNSUCCESSFUL
+        }
+        let b = rd_u8(p)
+        if b == 0u8 { break }
+        if i < 7u64 { k1[i] = b } else { k2[i - 7u64] = b }
+    }
+    let r1 = CryptoSec1Host.des_block(true, k1, LMHASH_MAGIC)
+    let r2 = CryptoSec1Host.des_block(true, k2, LMHASH_MAGIC)
+    zero_arr7(mut k1)
+    zero_arr7(mut k2)
+    let .Some(h1) = r1 else { return STATUS_NOT_IMPLEMENTED }
+    let .Some(h2) = r2 else { return STATUS_NOT_IMPLEMENTED }
+    wr_arr8(hash, h1)
+    wr_arr8(hash + 8u64, h2)
+    STATUS_SUCCESS
+}
+
+pub fn cb_sf007(
+    string_va: u64,
+    hash: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec1Host } {
+    if string_va == 0u64 || hash == 0u64 { return STATUS_UNSUCCESSFUL }
+    if !accessible_bytes(string_va, 16u64, false) || !accessible_bytes(hash, 16u64, true) {
+        return STATUS_UNSUCCESSFUL
+    }
+    let len = rd_u16(string_va).to_u64()
+    let buf_va = rd_u64(string_va + 8u64)
+    let data: Vec<u8> = if len == 0u64 {
+        []
+    } else if buf_va == 0u64 || !accessible_bytes(buf_va, len, false) {
+        return STATUS_UNSUCCESSFUL
+    } else {
+        rd_bytes(buf_va, len)
+    }
+    let res = CryptoSec1Host.md4_hash(data)
+    crypto_secure_zero(mut data)
+    let .Some(digest) = res else { return STATUS_NOT_IMPLEMENTED }
+    wr_bytes(hash, digest)
+    STATUS_SUCCESS
+}
+
+pub fn cb_sf008_009(
+    challenge: u64,
+    hash: u64,
+    response: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec1Host } {
+    if challenge == 0u64 || hash == 0u64 || response == 0u64 { return STATUS_UNSUCCESSFUL }
+    if !accessible_bytes(challenge, 8u64, false)
+        || !accessible_bytes(hash, 16u64, false)
+        || !accessible_bytes(response, 24u64, true)
+    {
+        return STATUS_UNSUCCESSFUL
+    }
+    let key: [u8; 21] = [0u8; 21]
+    for i in 0u64..16u64 { key[i] = rd_u8(hash + i) }
+    let ch = rd_arr8(challenge)
+    let k0: [u8; 7] = [key[0u64], key[1u64], key[2u64], key[3u64], key[4u64], key[5u64], key[6u64]]
+    let k1: [u8; 7] = [key[7u64], key[8u64], key[9u64], key[10u64], key[11u64], key[12u64], key[13u64]]
+    let k2: [u8; 7] = [key[14u64], key[15u64], 0u8, 0u8, 0u8, 0u8, 0u8]
+    crypto_secure_zero(mut key)
+    let r0 = CryptoSec1Host.des_block(true, k0, ch)
+    let r1 = CryptoSec1Host.des_block(true, k1, ch)
+    let r2 = CryptoSec1Host.des_block(true, k2, ch)
+    zero_arr7(mut k0)
+    zero_arr7(mut k1)
+    zero_arr7(mut k2)
+    let .Some(o0) = r0 else { return STATUS_NOT_IMPLEMENTED }
+    let .Some(o1) = r1 else { return STATUS_NOT_IMPLEMENTED }
+    let .Some(o2) = r2 else { return STATUS_NOT_IMPLEMENTED }
+    wr_arr8(response, o0)
+    wr_arr8(response + 8u64, o1)
+    wr_arr8(response + 16u64, o2)
+    STATUS_SUCCESS
+}
+
+pub fn cb_sf010_011(
+    data: u64,
+    hash: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec1Host } {
+    if data == 0u64 || hash == 0u64 { return STATUS_UNSUCCESSFUL }
+    if !accessible_bytes(data, 16u64, false) || !accessible_bytes(hash, 16u64, true) {
+        return STATUS_UNSUCCESSFUL
+    }
+    let slice = rd_bytes(data, 16u64)
+    let res = CryptoSec1Host.md4_hash(slice)
+    crypto_secure_zero(mut slice)
+    let .Some(digest) = res else { return STATUS_NOT_IMPLEMENTED }
+    wr_bytes(hash, digest)
+    STATUS_SUCCESS
+}
+
+pub fn cb_sf012_023(
+    encrypt: bool,
+    inp: u64,
+    key: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec1Host } {
+    if inp == 0u64 || key == 0u64 || out == 0u64 { return STATUS_UNSUCCESSFUL }
+    if !accessible_bytes(inp, 16u64, false)
+        || !accessible_bytes(key, 14u64, false)
+        || !accessible_bytes(out, 16u64, true)
+    {
+        return STATUS_UNSUCCESSFUL
+    }
+    let d0 = rd_arr8(inp)
+    let d1 = rd_arr8(inp + 8u64)
+    let k0 = rd_arr7(key)
+    let k1 = rd_arr7(key + 7u64)
+    let r0 = CryptoSec1Host.des_block(encrypt, k0, d0)
+    let r1 = CryptoSec1Host.des_block(encrypt, k1, d1)
+    zero_arr7(mut k0)
+    zero_arr7(mut k1)
+    zero_arr8(mut d0)
+    zero_arr8(mut d1)
+    let .Some(o0) = r0 else { return STATUS_NOT_IMPLEMENTED }
+    let .Some(o1) = r1 else { return STATUS_NOT_IMPLEMENTED }
+    wr_arr8(out, o0)
+    wr_arr8(out + 8u64, o1)
+    STATUS_SUCCESS
+}
+
+pub fn cb_sf024_027(
+    encrypt: bool,
+    inp: u64,
+    key: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec1Host } {
+    if inp == 0u64 || key == 0u64 || out == 0u64 { return STATUS_UNSUCCESSFUL }
+    if !accessible_bytes(inp, 16u64, false)
+        || !accessible_bytes(key, 4u64, false)
+        || !accessible_bytes(out, 16u64, true)
+    {
+        return STATUS_UNSUCCESSFUL
+    }
+    let k4: [u8; 4] = [rd_u8(key), rd_u8(key + 1u64), rd_u8(key + 2u64), rd_u8(key + 3u64)]
+    let k0: [u8; 7] = [k4[0u64], k4[1u64], k4[2u64], k4[3u64], k4[0u64], k4[1u64], k4[2u64]]
+    let k1: [u8; 7] = [k4[3u64], k4[0u64], k4[1u64], k4[2u64], k4[3u64], k4[0u64], k4[1u64]]
+    crypto_secure_zero(mut k4)
+    let d0 = rd_arr8(inp)
+    let d1 = rd_arr8(inp + 8u64)
+    let r0 = CryptoSec1Host.des_block(encrypt, k0, d0)
+    let r1 = CryptoSec1Host.des_block(encrypt, k1, d1)
+    zero_arr7(mut k0)
+    zero_arr7(mut k1)
+    zero_arr8(mut d0)
+    zero_arr8(mut d1)
+    let .Some(o0) = r0 else { return STATUS_NOT_IMPLEMENTED }
+    let .Some(o1) = r1 else { return STATUS_NOT_IMPLEMENTED }
+    wr_arr8(out, o0)
+    wr_arr8(out + 8u64, o1)
+    STATUS_SUCCESS
+}
+
+pub fn cb_sf030_031(
+    b1: u64,
+    b2: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec1Host } {
+    if b1 == 0u64 || b2 == 0u64 { return WIN32_FALSE }
+    if !accessible_bytes(b1, 16u64, false) || !accessible_bytes(b2, 16u64, false) {
+        return WIN32_FALSE
+    }
+    let s1 = rd_bytes(b1, 16u64)
+    let s2 = rd_bytes(b2, 16u64)
+    let eq = crypto_consttime_eq(s1, s2)
+    crypto_secure_zero(mut s1)
+    crypto_secure_zero(mut s2)
+    bool_i32(eq)
+}
+
+pub fn cb_sf032_033(
+    data_va: u64,
+    key_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec1Host } {
+    if data_va == 0u64 || key_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    if !accessible_bytes(data_va, 16u64, false) || !accessible_bytes(key_va, 16u64, false) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let d_len = rd_u32(data_va)
+    let d_buf = rd_u64(data_va + 8u64)
+    let k_len = rd_u32(key_va)
+    let k_buf = rd_u64(key_va + 8u64)
+    if k_len == 0u32 || k_buf == 0u64 || k_len > MAX_CRYPTBASE_BUF {
+        return STATUS_INVALID_PARAMETER_2
+    }
+    if d_len == 0u32 { return STATUS_SUCCESS }
+    if d_buf == 0u64 || d_len > MAX_CRYPTBASE_BUF { return STATUS_INVALID_PARAMETER }
+    if !accessible_bytes(k_buf, k_len.to_u64(), false)
+        || !accessible_bytes(d_buf, d_len.to_u64(), true)
+    {
+        return STATUS_INVALID_PARAMETER
+    }
+    let key = rd_bytes(k_buf, k_len.to_u64())
+    let data = rd_bytes(d_buf, d_len.to_u64())
+    let res = CryptoSec1Host.rc4_crypt(key, data)
+    crypto_secure_zero(mut key)
+    crypto_secure_zero(mut data)
+    let .Some(out) = res else { return STATUS_NOT_IMPLEMENTED }
+    if out.len() != d_len.to_u64() { return STATUS_UNSUCCESSFUL }
+    wr_bytes(d_buf, out)
+    STATUS_SUCCESS
+}
+
+pub fn cb_sf040_041(
+    encrypt: bool,
+    memory: u64,
+    length: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec1Host } {
+    if flags != 0u32 && flags != 1u32 && flags != 2u32 { return STATUS_INVALID_PARAMETER }
+    if (length % RTL_ENCRYPT_MEMORY_SIZE) != 0u32 { return STATUS_INVALID_PARAMETER }
+    if length == 0u32 { return STATUS_SUCCESS }
+    if memory == 0u64 || length > MAX_CRYPTBASE_BUF || !accessible_bytes(memory, length.to_u64(), true) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let tmp = rd_bytes(memory, length.to_u64())
+    let res = CryptoSec1Host.rtl_crypt_memory(encrypt, flags, tmp)
+    crypto_secure_zero(mut tmp)
+    match res {
+        .Ok(out) => {
+            if out.len() != length.to_u64() { return STATUS_UNSUCCESSFUL }
+            wr_bytes(memory, out)
+            STATUS_SUCCESS
+        }
+        .Err(st) => st
+    }
+}

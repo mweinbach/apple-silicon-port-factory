@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{capi2032,initpki,scarddlg,wldp}.rs.
+// Derived from Wine 11.23 dlls/{capi2032,initpki,scarddlg,wldp}/ (LGPL-2.1-or-later).
+// Copyright the Wine project authors.
+
+/// `capi2032.dll` (11 exports, `@1..=10, @99`), `initpki.dll` (4 exports),
+/// `scarddlg.dll` (5 exports, `@1..=5`), and `wldp.dll` (29 exports).
+namespace win32_t3_crypto_sec_1
+
+// ---------------------------------------------------------------------------
+// capi2032.dll (11 exports)
+// ---------------------------------------------------------------------------
+
+pub fn capi_register(p_appl_id: u64) -> u32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if p_appl_id == 0u64 || !accessible_bytes(p_appl_id, 4u64, true) {
+        return CAPI_ERR_REG_OS_RESOURCE
+    }
+    wr_u32(p_appl_id, 0u32)
+    CAPI_ERR_REG_NOT_INSTALLED
+}
+
+pub fn capi_release(appl_id: u32) -> u32 {
+    if appl_id == 0u32 { CAPI_ERR_ILLEGAL_APP_ID } else { CAPI_ERR_NOT_INSTALLED }
+}
+
+pub fn capi_put_message(appl_id: u32, p_msg: u64) -> u32 {
+    if appl_id == 0u32 { return CAPI_ERR_ILLEGAL_APP_ID }
+    if p_msg == 0u64 { return CAPI_ERR_OS_RESOURCE }
+    CAPI_ERR_NOT_INSTALLED
+}
+
+pub fn capi_get_message(appl_id: u32, pp_msg: u64) -> u32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if pp_msg != 0u64 && accessible_bytes(pp_msg, 8u64, true) {
+        wr_u64(pp_msg, 0u64)
+    }
+    if appl_id == 0u32 { return CAPI_ERR_ILLEGAL_APP_ID }
+    if pp_msg == 0u64 { return CAPI_ERR_OS_RESOURCE }
+    CAPI_ERR_NOT_INSTALLED
+}
+
+pub fn capi_wait_for_signal(appl_id: u32) -> u32 {
+    if appl_id == 0u32 { CAPI_ERR_ILLEGAL_APP_ID } else { CAPI_ERR_NOT_INSTALLED }
+}
+
+pub fn capi_get_manufacturer(sz_buffer: u64) -> u32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if sz_buffer == 0u64 || !accessible_bytes(sz_buffer, 1u64, true) {
+        return CAPI_ERR_OS_RESOURCE
+    }
+    wr_u8(sz_buffer, 0u8)
+    CAPI_ERR_NOT_INSTALLED
+}
+
+pub fn capi_get_version(
+    p_capi_major: u64,
+    p_capi_minor: u64,
+    p_mfr_major: u64,
+    p_mfr_minor: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if p_capi_major != 0u64 && accessible_bytes(p_capi_major, 4u64, true) { wr_u32(p_capi_major, 0u32) }
+    if p_capi_minor != 0u64 && accessible_bytes(p_capi_minor, 4u64, true) { wr_u32(p_capi_minor, 0u32) }
+    if p_mfr_major != 0u64 && accessible_bytes(p_mfr_major, 4u64, true) { wr_u32(p_mfr_major, 0u32) }
+    if p_mfr_minor != 0u64 && accessible_bytes(p_mfr_minor, 4u64, true) { wr_u32(p_mfr_minor, 0u32) }
+    if p_capi_major == 0u64 || p_capi_minor == 0u64 || p_mfr_major == 0u64 || p_mfr_minor == 0u64 {
+        return CAPI_ERR_OS_RESOURCE
+    }
+    CAPI_ERR_NOT_INSTALLED
+}
+
+pub fn capi_get_serial_number(sz_buffer: u64) -> u32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if sz_buffer == 0u64 || !accessible_bytes(sz_buffer, 1u64, true) {
+        return CAPI_ERR_OS_RESOURCE
+    }
+    wr_u8(sz_buffer, 0u8)
+    CAPI_ERR_NOT_INSTALLED
+}
+
+pub fn capi_get_profile(sz_buffer: u64, ctlr_nr: u32) -> u32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if sz_buffer == 0u64 { return CAPI_ERR_OS_RESOURCE }
+    if ctlr_nr == 0u32 {
+        if !accessible_bytes(sz_buffer, 2u64, true) { return CAPI_ERR_OS_RESOURCE }
+        wr_u16(sz_buffer, 0u16)
+    } else {
+        if !accessible_bytes(sz_buffer, 64u64, true) { return CAPI_ERR_OS_RESOURCE }
+        wr_zero(sz_buffer, 64u64)
+    }
+    CAPI_ERR_NOT_INSTALLED
+}
+
+// ---------------------------------------------------------------------------
+// scarddlg.dll (5 exports)
+// ---------------------------------------------------------------------------
+
+pub fn scard_validate_opencard(
+    mut st: CryptoSec1State,
+    p: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if p == 0u64 || !accessible_bytes(p, 4u64, false) {
+        st.scard_last_error = SCARD_E_INVALID_PARAMETER
+        return SCARD_E_INVALID_PARAMETER
+    }
+    let sz = rd_u32(p)
+    if sz < 4u32 {
+        st.scard_last_error = SCARD_E_INVALID_PARAMETER
+        return SCARD_E_INVALID_PARAMETER
+    }
+    st.scard_last_error = SCARD_E_NO_READERS_AVAILABLE
+    SCARD_E_NO_READERS_AVAILABLE
+}
+
+pub fn scard_dlg_extended_error(st: CryptoSec1State) -> i32 {
+    st.scard_last_error
+}
+
+// ---------------------------------------------------------------------------
+// wldp.dll (29 exports)
+// ---------------------------------------------------------------------------
+
+pub fn wldp_get_lockdown_policy(
+    host_info: u64,
+    lockdown_state: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if lockdown_state == 0u64 || !accessible_bytes(lockdown_state, 4u64, true) {
+        return E_INVALIDARG
+    }
+    wr_u32(lockdown_state, WLDP_LOCKDOWN_DEFINED_FLAG)
+    if host_info == 0u64 { HRESULT_FROM_NT_SUCCESS } else { S_OK }
+}
+
+pub fn wldp_write_req_u32(out_va: u64, val: u32) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if out_va == 0u64 || !accessible_bytes(out_va, 4u64, true) {
+        return E_INVALIDARG
+    }
+    wr_u32(out_va, val)
+    S_OK
+}
+
+pub fn wldp_write_opt_u32(out_va: u64, val: u32, hr: i32) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if out_va != 0u64 && accessible_bytes(out_va, 4u64, true) {
+        wr_u32(out_va, val)
+    }
+    hr
+}

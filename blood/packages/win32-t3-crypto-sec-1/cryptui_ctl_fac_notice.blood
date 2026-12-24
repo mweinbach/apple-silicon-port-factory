@@ -1,0 +1,638 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/cryptui/{ctl270,factory598,notice603}.rs.
+// Derived from Wine 11.23 dlls/cryptui/ (LGPL-2.1-or-later).
+// Copyright the Wine project authors.
+
+/// `cryptui.dll` `CryptUIWizBuildCTL` (`ctl270`),
+/// `EnrollmentCOMObjectFactory_getInstance` (`factory598`), and
+/// `I_CryptUIProtectFailure` + `protect_failure_dialog_proc` (`notice603`).
+namespace win32_t3_crypto_sec_1
+
+// ---------------------------------------------------------------------------
+// 1. CryptUIWizBuildCTL (ctl270)
+// ---------------------------------------------------------------------------
+
+priv const REG_SZ: u32 = 1u32
+priv const REG_EXPAND_SZ: u32 = 2u32
+priv const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664u16
+priv const MAX_REG_VALUE_BYTES: u64 = 8192u64
+priv const MAX_EXPANDED_PATH_CCH: u64 = 4096u64
+priv const MAX_PE_INSPECT_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const MAX_PE_SECTIONS: u64 = 96u64
+priv const MAX_FUNCTION_TABLE_ENTRIES: u32 = 1024u32
+priv const WIZ_FUNC_ID_BUILD_CTL: u32 = 1u32
+priv const WIZARD_EXT_REG_KEY: str = "SOFTWARE\\Microsoft\\Cryptography\\UserInterface"
+priv const WIZARD_EXT_VALUE_NAME: str = "WizardExtension"
+
+priv fn is_dos_device_name(s: str) -> bool {
+    let base = path_file_name(s)
+    let dot_idx = base.len()
+    for i in 0u64..base.len() {
+        if base.byte(i) == 0x2Eu8 {
+            dot_idx = i
+            break
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..dot_idx { out.push_byte(ascii_lower_byte(base.byte(i))) }
+    let stem = (try out.to_str()).ok() ?? ""
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" { return true }
+    if stem.len() == 4u64 && (stem.starts_with("com") || stem.starts_with("lpt")) {
+        let d = stem.byte(3u64)
+        return d >= 0x31u8 && d <= 0x39u8
+    }
+    false
+}
+
+pub fn ctl_is_forbidden_extension_path(path: str) -> bool {
+    let trimmed = path.trim()
+    if trimmed.is_empty() || trimmed.len() >= MAX_EXPANDED_PATH_CCH { return true }
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 0u8 || b < 0x20u8 { return true }
+    }
+    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") { return true }
+    if is_dos_device_name(trimmed) { return true }
+    let base = path_file_name(trimmed)
+    base.is_empty() || eq_ascii_ignore_case(base, "cryptui.dll")
+}
+
+pub fn ctl_verify_guest_pe_dll_bytes(bytes: [u8]) -> bool {
+    let .Ok(pe) = (try pe_image.Pe.parse(bytes)) else { return false }
+    if pe.headers.machine != IMAGE_FILE_MACHINE_AMD64 || !pe.headers.is_dll() { return false }
+    let nsec = pe.sections.len()
+    if nsec == 0u64 || nsec > MAX_PE_SECTIONS { return false }
+    let has_exec = for i in 0u64..nsec {
+        if pe.sections[i].is_exec() { break true }
+    } else { false }
+    if !has_exec { return false }
+    let dir = pe.headers.dir(0u64)
+    if dir.size != 0u32 {
+        if dir.size < 40u32 { return false }
+        let end64 = dir.rva.to_u64() + dir.size.to_u64()
+        if end64 > pe.headers.size_of_image.to_u64() { return false }
+    }
+    true
+}
+
+priv fn ctl_read_and_expand_path() -> Result<str, u32> needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let rv = CryptoSec1Host.reg_query_hklm(WIZARD_EXT_REG_KEY, WIZARD_EXT_VALUE_NAME)
+    if !rv.ok { return .Err(hresult_from_win32_u32(rv.err)) }
+    if rv.val_type != REG_SZ && rv.val_type != REG_EXPAND_SZ {
+        return .Err(hresult_from_win32_u32(ERROR_INVALID_DATA))
+    }
+    let cb = rv.data.len()
+    if cb == 0u64 { return .Err(hresult_from_win32_u32(ERROR_MOD_NOT_FOUND)) }
+    if (cb % 2u64) != 0u64 || cb > MAX_REG_VALUE_BYTES {
+        return .Err(hresult_from_win32_u32(ERROR_INVALID_DATA))
+    }
+    let units: Vec<u16> = Vec.with_capacity(cb / 2u64)
+    for i in 0u64..(cb / 2u64) {
+        let u = le_u16(rv.data, i * 2u64)
+        if u == 0u16 { break }
+        units.push(u)
+    }
+    if units.is_empty() { return .Err(hresult_from_win32_u32(ERROR_MOD_NOT_FOUND)) }
+    let raw = wunits_to_str_lossy(units)
+    let .Some(expanded) = CryptoSec1Host.expand_env_strings(raw) else {
+        return .Err(hresult_from_win32_u32(last_error_or(ERROR_INVALID_DATA)))
+    }
+    if expanded.len() >= MAX_EXPANDED_PATH_CCH {
+        return .Err(hresult_from_win32_u32(ERROR_INVALID_DATA))
+    }
+    if expanded.is_empty() { return .Err(hresult_from_win32_u32(ERROR_MOD_NOT_FOUND)) }
+    .Ok(move expanded)
+}
+
+priv fn ctl_free_mod_preserving_error(hmod: u64) needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if hmod == 0u64 { return }
+    let saved = get_last_error()
+    CryptoSec1Host.free_library(hmod)
+    set_last_error(saved)
+}
+
+pub fn cui_wiz_build_ctl(
+    mut st: CryptoSec1State,
+    dw_flags: u32,
+    hwnd_parent: u64,
+    pwsz_title: u64,
+    p_src_info: u64,
+    p_dest_info: u64,
+    pp_ctl_ctx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let expanded = match ctl_read_and_expand_path() {
+        .Ok(p) => p
+        .Err(hr) => return fail_bool(win32_from_hresult(hr))
+    }
+    if ctl_is_forbidden_extension_path(expanded) {
+        return fail_bool(ERROR_MOD_NOT_FOUND)
+    }
+    let pin = CryptoSec1Host.resolve_and_pin_guest_dll(expanded)
+    if !pin.ok { return fail_bool(pin.err) }
+    if pin.bytes.is_empty() || pin.bytes.len() > MAX_PE_INSPECT_BYTES
+        || !ctl_verify_guest_pe_dll_bytes(pin.bytes)
+    {
+        CryptoSec1Host.unpin_guest_dll(pin.pin_id)
+        return fail_bool(ERROR_BAD_EXE_FORMAT)
+    }
+    let loaded = CryptoSec1Host.load_library_w(pin.disk_path)
+    if !loaded.ok || loaded.val == 0u64 {
+        CryptoSec1Host.unpin_guest_dll(pin.pin_id)
+        return fail_bool(if loaded.err != 0u32 { loaded.err } else { ERROR_MOD_NOT_FOUND })
+    }
+    let hmod = loaded.val
+    let id_ok = CryptoSec1Host.module_is_live_guest_dll(hmod)
+        && CryptoSec1Host.module_matches_identity(hmod, pin.dev, pin.ino)
+    CryptoSec1Host.unpin_guest_dll(pin.pin_id)
+    if !id_ok {
+        ctl_free_mod_preserving_error(hmod)
+        return fail_bool(ERROR_MOD_NOT_FOUND)
+    }
+
+    let proc = CryptoSec1Host.get_proc_address(hmod, "GetFunctionTable")
+    if !proc.ok || proc.val == 0u64 || !CryptoSec1Host.is_same_image_callback(hmod, proc.val) {
+        set_last_error(if !proc.ok && proc.err != 0u32 { proc.err } else { ERROR_PROC_NOT_FOUND })
+        ctl_free_mod_preserving_error(hmod)
+        return WIN32_FALSE
+    }
+
+    let scratch = state_heap_alloc(mut st, 16u64, true)
+    if scratch == 0u64 {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        ctl_free_mod_preserving_error(hmod)
+        return WIN32_FALSE
+    }
+    let pp_table = scratch
+    let pc_entries = scratch + 8u64
+    let hr = low_u32(CryptoSec1Host.call_guest(proc.val, [pp_table, pc_entries]) ?? 0x8000_4005u64)
+    let table_ptr = rd_u64(pp_table)
+    let entry_count = rd_u32(pc_entries)
+    state_heap_free(mut st, scratch)
+
+    if hr.cast_signed() < 0i32 {
+        set_last_error(win32_from_hresult(hr))
+        ctl_free_mod_preserving_error(hmod)
+        return WIN32_FALSE
+    }
+    if entry_count == 0u32 {
+        set_last_error(win32_from_hresult(OLE_E_BLANK_U32))
+        ctl_free_mod_preserving_error(hmod)
+        return WIN32_FALSE
+    }
+    if !CryptoSec1Host.module_is_live_guest_dll(hmod) {
+        set_last_error(ERROR_MOD_NOT_FOUND)
+        ctl_free_mod_preserving_error(hmod)
+        return WIN32_FALSE
+    }
+    if entry_count > MAX_FUNCTION_TABLE_ENTRIES {
+        set_last_error(ERROR_INVALID_DATA)
+        ctl_free_mod_preserving_error(hmod)
+        return WIN32_FALSE
+    }
+    if table_ptr == 0u64 || !accessible_units(table_ptr, entry_count.to_u64(), 0x18u64, false) {
+        set_last_error(ERROR_NOACCESS)
+        ctl_free_mod_preserving_error(hmod)
+        return WIN32_FALSE
+    }
+    if pp_ctl_ctx != 0u64 {
+        if !accessible_bytes(pp_ctl_ctx, 8u64, true) {
+            set_last_error(ERROR_NOACCESS)
+            ctl_free_mod_preserving_error(hmod)
+            return WIN32_FALSE
+        }
+        wr_u64(pp_ctl_ctx, 0u64)
+    }
+    let pfn_build = for i in 0u64..entry_count.to_u64() {
+        let ea = table_ptr + i * 0x18u64
+        let fid = rd_u32(ea + 0x10u64)
+        if fid == WIZ_FUNC_ID_BUILD_CTL {
+            break rd_u64(ea + 0x08u64)
+        }
+    } else { 0u64 }
+    if pfn_build == 0u64 {
+        set_last_error(ERROR_NOT_FOUND)
+        ctl_free_mod_preserving_error(hmod)
+        return WIN32_FALSE
+    }
+    if !CryptoSec1Host.is_same_image_callback(hmod, pfn_build) {
+        set_last_error(ERROR_PROC_NOT_FOUND)
+        ctl_free_mod_preserving_error(hmod)
+        return WIN32_FALSE
+    }
+    let ret = low_i32(CryptoSec1Host.call_guest(
+        pfn_build,
+        [dw_flags.to_u64(), hwnd_parent, pwsz_title, p_src_info, p_dest_info, pp_ctl_ctx],
+    ) ?? 0u64)
+    ctl_free_mod_preserving_error(hmod)
+    ret
+}
+
+// ---------------------------------------------------------------------------
+// 2. EnrollmentCOMObjectFactory_getInstance (factory598)
+// ---------------------------------------------------------------------------
+
+priv const CLSCTX_INPROC_SERVER: u32 = 1u32
+priv const MAX_FACTORY_DEPTH: u64 = 16u64
+
+priv fn com_read_slot(obj: u64, slot: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if obj == 0u64 || !accessible_bytes(obj, 8u64, false) { return .None }
+    let vtbl = rd_u64(obj)
+    let .Some(off) = checked_mul64(slot, 8u64) else { return .None }
+    let .Some(ea) = checked_add64(vtbl, off) else { return .None }
+    if vtbl == 0u64 || !accessible_bytes(ea, 8u64, false) { return .None }
+    let fn_va = rd_u64(ea)
+    if fn_va == 0u64 || !CryptoSec1Host.is_valid_com_method(fn_va) { return .None }
+    .Some(fn_va)
+}
+
+priv fn com_release_if_valid(obj: u64) needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if com_read_slot(obj, 2u64) is .Some(rel) {
+        let _ = CryptoSec1Host.call_guest(rel, [obj])
+    }
+}
+
+priv fn com_obj_overlaps(obj: u64, a0: u64, a1: u64, a2: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let vtbl = rd_u64(obj)
+    if ranges_overlap(obj, 8u64, a0, 4u64)
+        || ranges_overlap(obj, 8u64, a1, 8u64)
+        || ranges_overlap(obj, 8u64, a2, 8u64)
+    {
+        return true
+    }
+    ranges_overlap(vtbl, 24u64, a0, 4u64)
+        || ranges_overlap(vtbl, 24u64, a1, 8u64)
+        || ranges_overlap(vtbl, 24u64, a2, 8u64)
+}
+
+pub fn cui_enrollment_factory_get_instance(
+    mut st: CryptoSec1State,
+    pf_co_init: u64,
+    rclsid: u64,
+    riid: u64,
+    pp_cached: u64,
+    ppv_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if ppv_out == 0u64 { return E_INVALIDARG }
+    if pf_co_init == 0u64 || pp_cached == 0u64
+        || !accessible_bytes(pf_co_init, 4u64, true)
+        || !accessible_bytes(pp_cached, 8u64, true)
+        || !accessible_bytes(ppv_out, 8u64, true)
+    {
+        return E_POINTER
+    }
+    if ranges_overlap(pf_co_init, 4u64, pp_cached, 8u64)
+        || ranges_overlap(pf_co_init, 4u64, ppv_out, 8u64)
+        || ranges_overlap(pp_cached, 8u64, ppv_out, 8u64)
+    {
+        return E_POINTER
+    }
+    if st.active_factory.len() >= MAX_FACTORY_DEPTH { return E_UNEXPECTED }
+    for i in 0u64..st.active_factory.len() {
+        let e = st.active_factory[i]
+        if ranges_overlap(e.a0, 4u64, pf_co_init, 4u64)
+            || ranges_overlap(e.a0, 4u64, pp_cached, 8u64)
+            || ranges_overlap(e.a0, 4u64, ppv_out, 8u64)
+            || ranges_overlap(e.a1, 8u64, pf_co_init, 4u64)
+            || ranges_overlap(e.a1, 8u64, pp_cached, 8u64)
+            || ranges_overlap(e.a1, 8u64, ppv_out, 8u64)
+            || ranges_overlap(e.a2, 8u64, pf_co_init, 4u64)
+            || ranges_overlap(e.a2, 8u64, pp_cached, 8u64)
+            || ranges_overlap(e.a2, 8u64, ppv_out, 8u64)
+        {
+            return E_UNEXPECTED
+        }
+    }
+    st.active_factory.push(ActiveFactoryCall { a0: pf_co_init, a1: pp_cached, a2: ppv_out })
+    let res = factory_get_instance_inner(pf_co_init, rclsid, riid, pp_cached, ppv_out)
+    let _ = (try st.active_factory.pop()).is_ok()
+    res
+}
+
+priv fn factory_commit_fail(
+    init_flag: i32,
+    pf_co_init: u64,
+    pp_cached: u64,
+    co_inited: bool,
+    hr: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if !accessible_bytes(pp_cached, 8u64, true)
+        || (init_flag == WIN32_FALSE && !accessible_bytes(pf_co_init, 4u64, true))
+    {
+        if co_inited { CryptoSec1Host.co_uninitialize() }
+        return E_POINTER
+    }
+    if init_flag == WIN32_FALSE { wr_i32(pf_co_init, WIN32_TRUE) }
+    wr_u64(pp_cached, 0u64)
+    hr
+}
+
+priv fn factory_get_instance_inner(
+    pf_co_init: u64,
+    rclsid: u64,
+    riid: u64,
+    pp_cached: u64,
+    ppv_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if !accessible_bytes(pf_co_init, 4u64, false) || !accessible_bytes(pp_cached, 8u64, false) {
+        return E_POINTER
+    }
+    let init_flag = rd_u32(pf_co_init).cast_signed()
+    let initial_cached = rd_u64(pp_cached)
+    if initial_cached != 0u64 {
+        if com_read_slot(initial_cached, 1u64).is_none()
+            || com_read_slot(initial_cached, 2u64).is_none()
+            || com_obj_overlaps(initial_cached, pf_co_init, pp_cached, ppv_out)
+        {
+            return E_POINTER
+        }
+    }
+
+    let hr = S_OK
+    let co_inited = false
+    if init_flag == WIN32_FALSE {
+        hr = CryptoSec1Host.co_initialize()
+        if hr < 0i32 {
+            if initial_cached != 0u64 {
+                let .Some(rel) = com_read_slot(initial_cached, 2u64) else { return E_POINTER }
+                if !accessible_bytes(pp_cached, 8u64, true) { return E_POINTER }
+                wr_u64(pp_cached, 0u64)
+                let _ = CryptoSec1Host.call_guest(rel, [initial_cached])
+            }
+            return hr
+        }
+        co_inited = true
+    }
+
+    if initial_cached != 0u64 {
+        let .Some(add_fn) = com_read_slot(initial_cached, 1u64) else {
+            if co_inited { CryptoSec1Host.co_uninitialize() }
+            return E_POINTER
+        }
+        if com_read_slot(initial_cached, 2u64).is_none() {
+            if co_inited { CryptoSec1Host.co_uninitialize() }
+            return E_POINTER
+        }
+        let _ = CryptoSec1Host.call_guest(add_fn, [initial_cached])
+        let still_ok = com_read_slot(initial_cached, 1u64).is_some()
+            && com_read_slot(initial_cached, 2u64).is_some()
+            && accessible_bytes(ppv_out, 8u64, true)
+            && (init_flag != WIN32_FALSE || accessible_bytes(pf_co_init, 4u64, true))
+        if !still_ok {
+            com_release_if_valid(initial_cached)
+            if co_inited { CryptoSec1Host.co_uninitialize() }
+            return E_POINTER
+        }
+        if init_flag == WIN32_FALSE { wr_i32(pf_co_init, WIN32_TRUE) }
+        wr_u64(ppv_out, initial_cached)
+        return hr
+    }
+
+    if rclsid == 0u64 || riid == 0u64 {
+        return factory_commit_fail(init_flag, pf_co_init, pp_cached, co_inited, E_INVALIDARG)
+    }
+    let .Some(clsid) = read_guid_opt(rclsid) else {
+        if co_inited { CryptoSec1Host.co_uninitialize() }
+        return E_POINTER
+    }
+    let .Some(iid) = read_guid_opt(riid) else {
+        if co_inited { CryptoSec1Host.co_uninitialize() }
+        return E_POINTER
+    }
+
+    let created: u64 = match CryptoSec1Host.co_create_instance(clsid, CLSCTX_INPROC_SERVER, iid) {
+        .Ok(p) => p
+        .Err(chr) => return factory_commit_fail(init_flag, pf_co_init, pp_cached, co_inited, chr)
+    }
+    if created == 0u64 {
+        if co_inited { CryptoSec1Host.co_uninitialize() }
+        return E_POINTER
+    }
+    let .Some(add_fn) = com_read_slot(created, 1u64) else {
+        com_release_if_valid(created)
+        if co_inited { CryptoSec1Host.co_uninitialize() }
+        return E_POINTER
+    }
+    if com_read_slot(created, 2u64).is_none() || com_obj_overlaps(created, pf_co_init, pp_cached, ppv_out) {
+        com_release_if_valid(created)
+        if co_inited { CryptoSec1Host.co_uninitialize() }
+        return E_POINTER
+    }
+    let _ = CryptoSec1Host.call_guest(add_fn, [created])
+    let ok_pub = com_read_slot(created, 1u64).is_some()
+        && com_read_slot(created, 2u64).is_some()
+        && accessible_bytes(pp_cached, 8u64, true)
+        && accessible_bytes(ppv_out, 8u64, true)
+        && (init_flag != WIN32_FALSE || accessible_bytes(pf_co_init, 4u64, true))
+    if !ok_pub {
+        com_release_if_valid(created)
+        com_release_if_valid(created)
+        if co_inited { CryptoSec1Host.co_uninitialize() }
+        return E_POINTER
+    }
+    if init_flag == WIN32_FALSE { wr_i32(pf_co_init, WIN32_TRUE) }
+    wr_u64(pp_cached, created)
+    wr_u64(ppv_out, created)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// 3. I_CryptUIProtectFailure (notice603)
+// ---------------------------------------------------------------------------
+
+priv const CRYPTPROTECT_PROMPT_ON_UNPROTECT: u32 = 0x0000_0001u32
+priv const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x0000_0001u32
+priv const IDC_NOTICE_ICON: i32 = 20i32
+priv const IDC_NOTICE_TEXT: i32 = 0xFFFFi32
+priv const MAX_NESTED_DIALOGS: u64 = 8u64
+priv const MAX_IGNORED_INTERACTIONS: u32 = 64u32
+
+pub fn cui_normalize_owner(hwnd: u64) -> Result<u64, u32> needs { CryptoSec1Host } {
+    if hwnd == 0u64 || hwnd == CryptoSec1Host.get_desktop_window() { return .Ok(0u64) }
+    let wi = CryptoSec1Host.get_window_info(hwnd)
+    if !wi.exists || wi.destroying { return .Err(ERROR_INVALID_WINDOW_HANDLE) }
+    if wi.tid != CryptoSec1Host.current_thread_id() { return .Err(ERROR_WINDOW_OF_OTHER_THREAD) }
+    .Ok(hwnd)
+}
+
+priv fn find_notice_idx(st: CryptoSec1State, msg: u32, hwnd: u64, lp: u64) -> Option<u64> {
+    let i = st.active_notices.len()
+    while i > 0u64 {
+        i -= 1u64
+        if msg == WM_INITDIALOG {
+            if st.active_notices[i].token == lp && st.active_notices[i].hwnd == 0u64 { return .Some(i) }
+        } else if st.active_notices[i].hwnd == hwnd {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn notice_record_ignored(mut st: CryptoSec1State, idx: u64, hwnd: u64) -> u64 needs { CryptoSec1Host } {
+    let next = sat_add32(st.active_notices[idx].ignored_interactions, 1u32)
+    st.active_notices[idx].ignored_interactions = next
+    if next >= MAX_IGNORED_INTERACTIONS && !st.active_notices[idx].ended {
+        st.active_notices[idx].error = ERROR_CANCELLED
+        st.active_notices[idx].ended = true
+        CryptoSec1Host.end_dialog(hwnd, -1i64)
+    }
+    1u64
+}
+
+pub fn cui_protect_failure_dlgproc(
+    mut st: CryptoSec1State,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> u64 needs { CryptoSec1Host } {
+    let .Some(idx) = find_notice_idx(st, msg, hwnd, lp) else { return 0u64 }
+    if msg == WM_INITDIALOG {
+        st.active_notices[idx].hwnd = hwnd
+        CryptoSec1Host.mark_window_msgbox(hwnd)
+        if CryptoSec1Host.is_interactive() {
+            let ok_btn = CryptoSec1Host.get_dlg_item(hwnd, IDOK)
+            let wi = CryptoSec1Host.get_window_info(ok_btn)
+            if !wi.exists || !wi.native_control {
+                st.active_notices[idx].error = ERROR_NOT_SUPPORTED
+                st.active_notices[idx].ended = true
+                CryptoSec1Host.end_dialog(hwnd, -1i64)
+                return 1u64
+            }
+        }
+        let icon = CryptoSec1Host.load_icon_w(IDI_WARNING)
+        if icon != 0u64 {
+            let _ = CryptoSec1Host.send_dlg_item_message_w(hwnd, IDC_NOTICE_ICON, WM_STM_SETICON, icon, 0i64)
+        }
+        let ok_btn = CryptoSec1Host.get_dlg_item(hwnd, IDOK)
+        if ok_btn != 0u64 {
+            CryptoSec1Host.set_focus(ok_btn)
+            return 0u64
+        }
+        return 1u64
+    }
+    if msg == WM_COMMAND {
+        if st.active_notices[idx].ended { return 1u64 }
+        let id = (wp & 0xFFFFu64).to_i32()
+        let notify = low_u16(wp >> 16u64)
+        if notify != 0u16 { return notice_record_ignored(mut st, idx, hwnd) }
+        if id == IDOK {
+            let target = CryptoSec1Host.get_dlg_item(hwnd, IDOK)
+            if target == 0u64 || (lp != 0u64 && lp != target) || !CryptoSec1Host.is_window_enabled(target) {
+                return notice_record_ignored(mut st, idx, hwnd)
+            }
+            st.active_notices[idx].dismissed = true
+            st.active_notices[idx].ended = true
+            CryptoSec1Host.end_dialog(hwnd, IDOK.to_i64())
+            return 1u64
+        }
+        if id == IDCANCEL {
+            let ok_btn = CryptoSec1Host.get_dlg_item(hwnd, IDOK)
+            if ok_btn == 0u64 || lp != 0u64 || !CryptoSec1Host.is_window_enabled(ok_btn) {
+                return notice_record_ignored(mut st, idx, hwnd)
+            }
+            st.active_notices[idx].dismissed = true
+            st.active_notices[idx].ended = true
+            CryptoSec1Host.end_dialog(hwnd, IDOK.to_i64())
+            return 1u64
+        }
+        return notice_record_ignored(mut st, idx, hwnd)
+    }
+    if msg == WM_CLOSE {
+        if st.active_notices[idx].ended { return 1u64 }
+        let ok_btn = CryptoSec1Host.get_dlg_item(hwnd, IDOK)
+        if ok_btn != 0u64 && CryptoSec1Host.is_window_enabled(ok_btn) {
+            st.active_notices[idx].dismissed = true
+            st.active_notices[idx].ended = true
+            CryptoSec1Host.end_dialog(hwnd, IDOK.to_i64())
+            return 1u64
+        }
+        return notice_record_ignored(mut st, idx, hwnd)
+    }
+    if msg == WM_NCDESTROY {
+        st.active_notices[idx].hwnd = 0u64
+        return 0u64
+    }
+    0u64
+}
+
+pub fn cui_protect_failure(
+    mut st: CryptoSec1State,
+    prompt_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    CryptoSec1Host.ensure_common_ui_init()
+    if prompt_va == 0u64 || !accessible_bytes(prompt_va, 24u64, false)
+        || rd_u32(prompt_va) != 24u32
+    {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return ERROR_INVALID_PARAMETER
+    }
+    let prompt_flags = rd_u32(prompt_va + 4u64)
+    let hwnd_app = rd_u64(prompt_va + 8u64)
+    if (prompt_flags & CRYPTPROTECT_PROMPT_ON_UNPROTECT) == 0u32 { return ERROR_SUCCESS }
+    if (flags & CRYPTPROTECT_UI_FORBIDDEN) != 0u32 { return ERROR_PASSWORD_RESTRICTION }
+    let owner = match cui_normalize_owner(hwnd_app) {
+        .Ok(h) => h
+        .Err(code) => {
+            set_last_error(code)
+            return code
+        }
+    }
+    if st.active_notices.len() >= MAX_NESTED_DIALOGS {
+        set_last_error(ERROR_NESTING_NOT_ALLOWED)
+        return ERROR_NESTING_NOT_ALLOWED
+    }
+    if !CryptoSec1Host.is_interactive() && !CryptoSec1Host.has_modal_driver() {
+        set_last_error(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+        return ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION
+    }
+    let b = TemplateBuilder.new("Data protection", 240u16, 72u16)
+    b.control(CLASS_STATIC, IDC_NOTICE_ICON, SS_ICON, 10u16, 12u16, 20u16, 20u16, "")
+    b.control(CLASS_STATIC, IDC_NOTICE_TEXT, SS_NOPREFIX, 38u16, 14u16, 192u16, 26u16, "Windows could not unprotect the data.")
+    b.control(CLASS_BUTTON, IDOK, WS_GROUP | WS_TABSTOP | BS_DEFPUSHBUTTON, 92u16, 48u16, 56u16, 15u16, "OK")
+    let tmpl_va = state_heap_alloc(mut st, b.bytes.len(), false)
+    if tmpl_va == 0u64 {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    wr_bytes(tmpl_va, b.bytes)
+    let tok = next_token(mut st)
+    st.active_notices.push(NoticeSession {
+        token: tok, hwnd: 0u64, dismissed: false, ended: false, ignored_interactions: 0u32, error: 0u32,
+    })
+    let proc = internal_token(st, SLOT_UI_PROTECT_FAIL_DLG)
+    let res = CryptoSec1Host.dialog_box_indirect_param_w(tmpl_va, owner, proc, tok.cast_signed())
+    state_heap_free(mut st, tmpl_va)
+
+    let s_err = 0u32
+    let dismissed = false
+    let keep: Vec<NoticeSession> = []
+    while st.active_notices.len() > 0u64 {
+        let .Ok(item) = (try st.active_notices.pop()) else { break }
+        if item.token == tok {
+            s_err = item.error
+            dismissed = item.dismissed
+        } else {
+            keep.push(move item)
+        }
+    }
+    while keep.len() > 0u64 {
+        let .Ok(item) = (try keep.pop()) else { break }
+        st.active_notices.push(move item)
+    }
+
+    if s_err != 0u32 {
+        set_last_error(s_err)
+        return s_err
+    }
+    if res == -1i64 {
+        let code = last_error_or(ERROR_GEN_FAILURE)
+        set_last_error(code)
+        return code
+    }
+    if !dismissed || res != IDOK.to_i64() {
+        set_last_error(ERROR_CANCELLED)
+        return ERROR_CANCELLED
+    }
+    ERROR_SUCCESS
+}

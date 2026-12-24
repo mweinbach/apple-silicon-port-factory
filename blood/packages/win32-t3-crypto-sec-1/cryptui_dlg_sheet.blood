@@ -1,0 +1,756 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/cryptui/dlg132.rs (modal sheet host).
+// Derived from Wine 11.23 dlls/cryptui/ (LGPL-2.1-or-later).
+// Copyright the Wine project authors.
+
+/// Modal property-sheet dialog host (`sheet_proc`, `SLOT_UI_SHEET_DLG`) and the
+/// 6 exported `cryptui.dll` view-dialog functions: `CryptUIDlgViewCRL{A,W}`,
+/// `CryptUIDlgViewCTL{A,W}`, and `CryptUIDlgViewCertificateProperties{A,W}`.
+namespace win32_t3_crypto_sec_1
+
+priv const CRYPTUI_HIDE_SECOND_PAGE: u32 = 0x0000_0001u32
+priv const ID_APPLY: i32 = 0x3021i32
+priv const IDC_PAGE_LIST: i32 = 0x0064i32
+priv const IDC_DESCRIPTION: i32 = 0x0065i32
+priv const IDC_FRIENDLY_NAME: i32 = 0x0066i32
+priv const IDC_SUMMARY: i32 = 0x0067i32
+priv const IDC_FRIENDLY_LABEL: i32 = 0x0068i32
+priv const IDC_DESC_LABEL: i32 = 0x0069i32
+priv const IDC_TAB_BASE: u16 = 0x0600u16
+priv const MAX_VISIBLE_TABS: u64 = 16u64
+
+priv fn push_tmpl_wide_z(mut bytes: Vec<u8>, text: str) {
+    let u = str_to_wunits(text)
+    for i in 0u64..u.len() { push_u16_le(mut bytes, u[i]) }
+    push_u16_le(mut bytes, 0u16)
+}
+
+priv fn push_sheet_item(
+    mut bytes: Vec<u8>,
+    style: u32,
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+    id: u16,
+    class_ord: u16,
+    text: str,
+) {
+    while (bytes.len() & 3u64) != 0u64 { bytes.push(0u8) }
+    let cur = le_u16(bytes, 8u64)
+    let next = wrap_add_u16(cur, 1u16)
+    bytes[8u64] = u16_low_u8(next)
+    bytes[9u64] = u16_low_u8(next >> 8u16)
+    push_u32_le(mut bytes, WS_CHILD | WS_VISIBLE | style)
+    push_u32_le(mut bytes, 0u32)
+    push_u16_le(mut bytes, x)
+    push_u16_le(mut bytes, y)
+    push_u16_le(mut bytes, w)
+    push_u16_le(mut bytes, h)
+    push_u16_le(mut bytes, id)
+    push_u16_le(mut bytes, 0xFFFFu16)
+    push_u16_le(mut bytes, class_ord)
+    push_tmpl_wide_z(mut bytes, text)
+    push_u16_le(mut bytes, 0u16)
+}
+
+priv struct BuiltSheetTmpl {
+    bytes: Vec<u8>
+    area: HostRect
+}
+
+priv fn build_sheet_template(caption: str, titles: [str], has_editor: bool) -> BuiltSheetTmpl {
+    let width: u16 = 320u16
+    let vis = min_u64(titles.len(), MAX_VISIBLE_TABS)
+    let cols64: u64 = if vis == 0u64 { 1u64 } else if vis > 4u64 { 4u64 } else { vis }
+    let rows64: u64 = if vis == 0u64 { 0u64 } else { (vis + cols64 - 1u64) / cols64 }
+    let cols = low_u16(cols64)
+    let tab_top: u16 = 6u16
+    let content_top: u16 = tab_top + low_u16(rows64) * 16u16 + 4u16
+    let content_h: u16 = 166u16
+    let button_y: u16 = content_top + content_h + 8u16
+    let height: u16 = button_y + 20u16
+
+    let bytes: Vec<u8> = Vec.with_capacity(1024u64)
+    push_u32_le(mut bytes, WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_SETFONT)
+    push_u32_le(mut bytes, 0u32)
+    push_u16_le(mut bytes, 0u16)
+    push_u16_le(mut bytes, 32u16)
+    push_u16_le(mut bytes, 24u16)
+    push_u16_le(mut bytes, width)
+    push_u16_le(mut bytes, height)
+    push_u16_le(mut bytes, 0u16)
+    push_u16_le(mut bytes, 0u16)
+    push_tmpl_wide_z(mut bytes, caption)
+    push_u16_le(mut bytes, 8u16)
+    push_tmpl_wide_z(mut bytes, "MS Shell Dlg")
+
+    let usable_w = width - 12u16
+    let col_w = usable_w / cols
+    for i in 0u64..vis {
+        let iu = low_u16(i)
+        let x = 6u16 + (iu % cols) * col_w
+        let y = tab_top + (iu / cols) * 16u16
+        push_sheet_item(mut bytes, WS_TABSTOP | BS_PUSHBUTTON, x, y, col_w - 2u16, 14u16, IDC_TAB_BASE + iu, CLASS_BUTTON, titles[i])
+    }
+    push_sheet_item(mut bytes, SS_LEFT, 6u16, content_top, usable_w, 12u16, u32_low_u16(IDC_SUMMARY.cast_unsigned()), CLASS_STATIC, "")
+    let list_top: u16 = if has_editor {
+        push_sheet_item(mut bytes, SS_LEFT, 6u16, content_top + 16u16, 62u16, 12u16, u32_low_u16(IDC_FRIENDLY_LABEL.cast_unsigned()), CLASS_STATIC, "Friendly name:")
+        push_sheet_item(mut bytes, WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, 70u16, content_top + 14u16, usable_w - 64u16, 14u16, u32_low_u16(IDC_FRIENDLY_NAME.cast_unsigned()), CLASS_EDIT, "")
+        push_sheet_item(mut bytes, SS_LEFT, 6u16, content_top + 34u16, 62u16, 12u16, u32_low_u16(IDC_DESC_LABEL.cast_unsigned()), CLASS_STATIC, "Description:")
+        push_sheet_item(mut bytes, WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, 70u16, content_top + 32u16, usable_w - 64u16, 14u16, u32_low_u16(IDC_DESCRIPTION.cast_unsigned()), CLASS_EDIT, "")
+        content_top + 52u16
+    } else {
+        content_top + 16u16
+    }
+    let list_h = (content_top + content_h) - list_top
+    push_sheet_item(mut bytes, WS_TABSTOP | WS_BORDER | WS_VSCROLL, 6u16, list_top, usable_w, if list_h < 24u16 { 24u16 } else { list_h }, u32_low_u16(IDC_PAGE_LIST.cast_unsigned()), CLASS_LISTBOX, "")
+    push_sheet_item(mut bytes, WS_TABSTOP | BS_DEFPUSHBUTTON, width - 166u16, button_y, 50u16, 14u16, u32_low_u16(IDOK.cast_unsigned()), CLASS_BUTTON, "OK")
+    push_sheet_item(mut bytes, WS_TABSTOP | BS_PUSHBUTTON, width - 112u16, button_y, 50u16, 14u16, u32_low_u16(IDCANCEL.cast_unsigned()), CLASS_BUTTON, "Cancel")
+    let apply_extra = if has_editor { 0u32 } else { WS_DISABLED }
+    push_sheet_item(mut bytes, WS_TABSTOP | BS_PUSHBUTTON | apply_extra, width - 58u16, button_y, 50u16, 14u16, u32_low_u16(ID_APPLY.cast_unsigned()), CLASS_BUTTON, "Apply")
+    let area = HostRect { left: 6i32, top: content_top.to_i32(), right: (width - 6u16).to_i32(), bottom: (content_top + content_h).to_i32() }
+    BuiltSheetTmpl { bytes: move bytes, area }
+}
+
+priv fn build_child_template(title: str) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    push_u32_le(mut bytes, WS_CHILD | DS_CONTROL)
+    push_u32_le(mut bytes, 0u32)
+    push_u16_le(mut bytes, 0u16)
+    push_u16_le(mut bytes, 0u16)
+    push_u16_le(mut bytes, 0u16)
+    push_u16_le(mut bytes, 280u16)
+    push_u16_le(mut bytes, 140u16)
+    push_u16_le(mut bytes, 0u16)
+    push_u16_le(mut bytes, 0u16)
+    push_tmpl_wide_z(mut bytes, title)
+    move bytes
+}
+
+priv fn find_sheet_idx(st: CryptoSec1State, msg: u32, hwnd: u64, lp: u64) -> Option<u64> {
+    let i = st.active_sheets.len()
+    while i > 0u64 {
+        i -= 1u64
+        if msg == WM_INITDIALOG {
+            if st.active_sheets[i].id == lp && st.active_sheets[i].hwnd == 0u64 { return .Some(i) }
+        } else if st.active_sheets[i].hwnd == hwnd {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn sheet_set_ctrl_vis(hwnd: u64, id: i32, vis: bool) needs { CryptoSec1Host } {
+    let ch = CryptoSec1Host.get_dlg_item(hwnd, id)
+    if ch != 0u64 { CryptoSec1Host.show_window(ch, if vis { SW_SHOW } else { SW_HIDE }) }
+}
+
+priv fn sheet_send_notify(
+    mut st: CryptoSec1State,
+    sheet_hwnd: u64,
+    page_hwnd: u64,
+    code: u32,
+    lp: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if page_hwnd == 0u64 || !CryptoSec1Host.is_window(page_hwnd) { return 0i64 }
+    CryptoSec1Host.set_window_long_ptr_w(page_hwnd, DWLP_MSGRESULT, 0i64)
+    let buf = state_heap_alloc(mut st, 32u64, true)
+    if buf == 0u64 { return 0i64 }
+    wr_u64(buf + 0u64, sheet_hwnd)
+    wr_u64(buf + 8u64, 0u64)
+    wr_u32(buf + 16u64, code)
+    wr_u64(buf + 24u64, lp.cast_unsigned())
+    let _ = CryptoSec1Host.send_message_w(page_hwnd, WM_NOTIFY, 0u64, buf.cast_signed())
+    state_heap_free(mut st, buf)
+    if !CryptoSec1Host.is_window(page_hwnd) { return 0i64 }
+    CryptoSec1Host.get_window_long_ptr_w(page_hwnd, DWLP_MSGRESULT)
+}
+
+priv fn sheet_destroy_custom(mut st: CryptoSec1State, idx: u64) needs { CryptoSec1Host } {
+    for i in 0u64..st.active_sheets[idx].custom_pages.len() {
+        let ch = st.active_sheets[idx].custom_pages[i].hwnd
+        st.active_sheets[idx].custom_pages[i].hwnd = 0u64
+        if ch != 0u64 && CryptoSec1Host.is_window(ch) { CryptoSec1Host.destroy_window(ch) }
+    }
+}
+
+priv fn sheet_select_page(
+    mut st: CryptoSec1State,
+    idx: u64,
+    sheet_hwnd: u64,
+    new_idx: u64,
+    notify_old: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let nb = st.active_sheets[idx].builtin_pages.len()
+    let total = nb + st.active_sheets[idx].custom_pages.len()
+    if new_idx >= total { return false }
+    let old_idx = st.active_sheets[idx].selected
+    if notify_old && old_idx == new_idx { return true }
+    if notify_old && old_idx >= nb {
+        let ci = old_idx - nb
+        let old_h = st.active_sheets[idx].custom_pages[ci].hwnd
+        if sheet_send_notify(mut st, sheet_hwnd, old_h, PSN_KILLACTIVE, 0i64) != 0i64 { return false }
+        if old_h != 0u64 && CryptoSec1Host.is_window(old_h) { CryptoSec1Host.show_window(old_h, SW_HIDE) }
+    }
+    st.active_sheets[idx].selected = new_idx
+    let has_ed = st.active_sheets[idx].has_editor
+    if new_idx < nb {
+        CryptoSec1Host.set_dlg_item_text_w(sheet_hwnd, IDC_SUMMARY, st.active_sheets[idx].builtin_pages[new_idx].summary)
+        sheet_set_ctrl_vis(sheet_hwnd, IDC_SUMMARY, true)
+        sheet_set_ctrl_vis(sheet_hwnd, IDC_PAGE_LIST, true)
+        if has_ed {
+            let show_ed = st.active_sheets[idx].builtin_pages[new_idx].editable_cert_props
+            sheet_set_ctrl_vis(sheet_hwnd, IDC_FRIENDLY_LABEL, show_ed)
+            sheet_set_ctrl_vis(sheet_hwnd, IDC_FRIENDLY_NAME, show_ed)
+            sheet_set_ctrl_vis(sheet_hwnd, IDC_DESC_LABEL, show_ed)
+            sheet_set_ctrl_vis(sheet_hwnd, IDC_DESCRIPTION, show_ed)
+        }
+        let list = CryptoSec1Host.get_dlg_item(sheet_hwnd, IDC_PAGE_LIST)
+        if list != 0u64 {
+            let _ = CryptoSec1Host.send_message_w(list, LB_RESETCONTENT, 0u64, 0i64)
+            let ni = st.active_sheets[idx].builtin_pages[new_idx].items.len()
+            for j in 0u64..ni {
+                let _ = CryptoSec1Host.send_message_str_w(list, LB_ADDSTRING, 0u64, st.active_sheets[idx].builtin_pages[new_idx].items[j])
+            }
+        }
+    } else {
+        sheet_set_ctrl_vis(sheet_hwnd, IDC_SUMMARY, false)
+        sheet_set_ctrl_vis(sheet_hwnd, IDC_PAGE_LIST, false)
+        if has_ed {
+            sheet_set_ctrl_vis(sheet_hwnd, IDC_FRIENDLY_LABEL, false)
+            sheet_set_ctrl_vis(sheet_hwnd, IDC_FRIENDLY_NAME, false)
+            sheet_set_ctrl_vis(sheet_hwnd, IDC_DESC_LABEL, false)
+            sheet_set_ctrl_vis(sheet_hwnd, IDC_DESCRIPTION, false)
+        }
+        let ch = st.active_sheets[idx].custom_pages[new_idx - nb].hwnd
+        if ch != 0u64 && CryptoSec1Host.is_window(ch) {
+            CryptoSec1Host.show_window(ch, SW_SHOW)
+            let _ = sheet_send_notify(mut st, sheet_hwnd, ch, PSN_SETACTIVE, 0i64)
+        }
+    }
+    true
+}
+
+priv fn sheet_apply_all(
+    mut st: CryptoSec1State,
+    idx: u64,
+    sheet_hwnd: u64,
+    is_ok: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let lp = if is_ok { 1i64 } else { 0i64 }
+    let nc = st.active_sheets[idx].custom_pages.len()
+    for i in 0u64..nc {
+        let ch = st.active_sheets[idx].custom_pages[i].hwnd
+        if ch != 0u64 && CryptoSec1Host.is_window(ch) {
+            if sheet_send_notify(mut st, sheet_hwnd, ch, PSN_APPLY, lp) != 0i64 { return false }
+        }
+    }
+    if st.active_sheets[idx].has_editor {
+        let cert = st.active_sheets[idx].editor.cert
+        let cf = CryptoSec1Host.get_dlg_item_text_w(sheet_hwnd, IDC_FRIENDLY_NAME)
+        let cd = CryptoSec1Host.get_dlg_item_text_w(sheet_hwnd, IDC_DESCRIPTION)
+        if cf != st.active_sheets[idx].editor.saved_friendly {
+            let opt: Option<str> = if cf.is_empty() { .None } else { .Some(cf.clone()) }
+            if CryptoSec1Host.cert_set_property_wide(cert, CERT_FRIENDLY_NAME_PROP_ID, opt) {
+                st.active_sheets[idx].editor.saved_friendly = move cf
+                st.active_sheets[idx].editor.changed = true
+            }
+        }
+        if cd != st.active_sheets[idx].editor.saved_description {
+            let opt: Option<str> = if cd.is_empty() { .None } else { .Some(cd.clone()) }
+            if CryptoSec1Host.cert_set_property_wide(cert, CERT_DESCRIPTION_PROP_ID, opt) {
+                st.active_sheets[idx].editor.saved_description = move cd
+                st.active_sheets[idx].editor.changed = true
+            }
+        }
+    }
+    true
+}
+
+priv fn sheet_cancel(mut st: CryptoSec1State, idx: u64, sheet_hwnd: u64) needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let nc = st.active_sheets[idx].custom_pages.len()
+    for i in 0u64..nc {
+        let ch = st.active_sheets[idx].custom_pages[i].hwnd
+        if ch != 0u64 && CryptoSec1Host.is_window(ch) {
+            if sheet_send_notify(mut st, sheet_hwnd, ch, PSN_QUERYCANCEL, 0i64) != 0i64 { return }
+        }
+    }
+    for i in 0u64..nc {
+        let ch = st.active_sheets[idx].custom_pages[i].hwnd
+        if ch != 0u64 && CryptoSec1Host.is_window(ch) {
+            let _ = sheet_send_notify(mut st, sheet_hwnd, ch, PSN_RESET, 0i64)
+        }
+    }
+    st.active_sheets[idx].cancelled = true
+    CryptoSec1Host.end_dialog(sheet_hwnd, 0i64)
+}
+
+pub fn cui_sheet_dlgproc(
+    mut st: CryptoSec1State,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let .Some(idx) = find_sheet_idx(st, msg, hwnd, lp) else { return 0u64 }
+    if msg == WM_DESTROY {
+        st.active_sheets[idx].hwnd = 0u64
+        sheet_destroy_custom(mut st, idx)
+        return 0u64
+    }
+    if msg == PSM_GETCURRENTPAGEHWND {
+        let nb = st.active_sheets[idx].builtin_pages.len()
+        let sel = st.active_sheets[idx].selected
+        let cur = if sel >= nb && st.active_sheets[idx].custom_pages[sel - nb].hwnd != 0u64 {
+            st.active_sheets[idx].custom_pages[sel - nb].hwnd
+        } else {
+            hwnd
+        }
+        CryptoSec1Host.set_window_long_ptr_w(hwnd, DWLP_MSGRESULT, cur.cast_signed())
+        return 1u64
+    }
+    if msg == PSM_CHANGED || msg == PSM_UNCHANGED {
+        let ab = CryptoSec1Host.get_dlg_item(hwnd, ID_APPLY)
+        if ab != 0u64 { CryptoSec1Host.enable_window(ab, msg == PSM_CHANGED) }
+        CryptoSec1Host.set_window_long_ptr_w(hwnd, DWLP_MSGRESULT, 1i64)
+        return 1u64
+    }
+    if msg == WM_INITDIALOG {
+        st.active_sheets[idx].hwnd = hwnd
+        st.active_sheets[idx].init_hwnd_for_release = hwnd
+        if CryptoSec1Host.map_dialog_rect(hwnd, st.active_sheets[idx].page_area) is .Some(mapped) {
+            st.active_sheets[idx].page_area = mapped
+        }
+        if st.active_sheets[idx].has_editor {
+            CryptoSec1Host.set_dlg_item_text_w(hwnd, IDC_FRIENDLY_NAME, st.active_sheets[idx].editor.initial_friendly)
+            CryptoSec1Host.set_dlg_item_text_w(hwnd, IDC_DESCRIPTION, st.active_sheets[idx].editor.initial_description)
+        }
+        let area = st.active_sheets[idx].page_area
+        let aw = max_i32(area.right - area.left, 60i32)
+        let ah = max_i32(area.bottom - area.top, 40i32)
+        let nc = st.active_sheets[idx].custom_pages.len()
+        for i in 0u64..nc {
+            let pfn = st.active_sheets[idx].custom_pages[i].pfn_dlg_proc
+            let fl = st.active_sheets[idx].custom_pages[i].dw_flags
+            if pfn == 0u64 && (fl & PSP_DLGINDIRECT) == 0u32 { continue }
+            let hi = st.active_sheets[idx].custom_pages[i].h_instance
+            let pt = st.active_sheets[idx].custom_pages[i].psz_template
+            let psp_lp = st.active_sheets[idx].custom_pages[i].psp_va.cast_signed()
+            let ansi = st.active_sheets[idx].custom_pages[i].ansi
+            let tname = st.active_sheets[idx].custom_pages[i].template_name.clone()
+            let ch: u64 = if (fl & PSP_DLGINDIRECT) != 0u32 {
+                CryptoSec1Host.create_dialog_indirect_param(hi, pt, hwnd, pfn, psp_lp, ansi)
+            } else if hi != 0u64 && pt != 0u64 && CryptoSec1Host.find_dialog_resource(hi, pt, tname, ansi) {
+                CryptoSec1Host.create_dialog_param(hi, pt, tname, hwnd, pfn, psp_lp, ansi)
+            } else {
+                let fb = build_child_template(st.active_sheets[idx].custom_pages[i].title)
+                let fb_va = state_heap_alloc(mut st, fb.len(), false)
+                let c = if fb_va != 0u64 {
+                    wr_bytes(fb_va, fb)
+                    let r = CryptoSec1Host.create_dialog_indirect_param(hi, fb_va, hwnd, pfn, psp_lp, ansi)
+                    state_heap_free(mut st, fb_va)
+                    r
+                } else {
+                    0u64
+                }
+                c
+            }
+            if ch != 0u64 && CryptoSec1Host.is_window(ch) {
+                CryptoSec1Host.move_window(ch, area.left, area.top, aw, ah, false)
+                CryptoSec1Host.show_window(ch, SW_HIDE)
+                st.active_sheets[idx].custom_pages[i].hwnd = ch
+            }
+            if !CryptoSec1Host.is_window(hwnd) { return 0u64 }
+        }
+        if !CryptoSec1Host.is_window(hwnd) || st.active_sheets[idx].accepted || st.active_sheets[idx].cancelled {
+            return 0u64
+        }
+        let _ = sheet_select_page(mut st, idx, hwnd, 0u64, false)
+        let scb = st.active_sheets[idx].sheet_callback
+        let sdata = st.active_sheets[idx].sheet_callback_data
+        if scb != 0u64 && CryptoSec1Host.is_valid_callback(scb) && CryptoSec1Host.can_invoke_guest_hooks() {
+            let _ = CryptoSec1Host.call_guest(scb, [hwnd, PSPCB_CREATE.to_u64(), sdata])
+        }
+        return 1u64
+    }
+    if st.active_sheets[idx].busy {
+        if msg == WM_COMMAND || msg == WM_CLOSE || msg == PSM_SETCURSEL || msg == PSM_PRESSBUTTON {
+            CryptoSec1Host.post_message_w(hwnd, msg, wp, lp.cast_signed())
+        }
+        return 1u64
+    }
+    st.active_sheets[idx].busy = true
+    let ret = 0u64
+    if msg == WM_CLOSE {
+        sheet_cancel(mut st, idx, hwnd)
+        ret = 1u64
+    } else if msg == PSM_SETCURSEL {
+        let ok = sheet_select_page(mut st, idx, hwnd, wp, true)
+        CryptoSec1Host.set_window_long_ptr_w(hwnd, DWLP_MSGRESULT, if ok { 1i64 } else { 0i64 })
+        ret = 1u64
+    } else if msg == PSM_PRESSBUTTON {
+        if wp == PSBTN_OK || wp == PSBTN_FINISH {
+            if sheet_apply_all(mut st, idx, hwnd, true) {
+                st.active_sheets[idx].accepted = true
+                CryptoSec1Host.end_dialog(hwnd, IDOK.to_i64())
+            }
+        } else if wp == PSBTN_APPLYNOW {
+            let _ = sheet_apply_all(mut st, idx, hwnd, false)
+        } else if wp == PSBTN_CANCEL {
+            sheet_cancel(mut st, idx, hwnd)
+        }
+        CryptoSec1Host.set_window_long_ptr_w(hwnd, DWLP_MSGRESULT, 1i64)
+        ret = 1u64
+    } else if msg == WM_COMMAND {
+        let id = low_u16(wp)
+        let code = low_u16(wp >> 16u64)
+        if code == EN_CHANGE && (id.to_i32() == IDC_FRIENDLY_NAME || id.to_i32() == IDC_DESCRIPTION) {
+            let ab = CryptoSec1Host.get_dlg_item(hwnd, ID_APPLY)
+            if ab != 0u64 { CryptoSec1Host.enable_window(ab, true) }
+            ret = 1u64
+        } else if code == 0u16 {
+            if id.to_i32() == IDOK {
+                if sheet_apply_all(mut st, idx, hwnd, true) {
+                    st.active_sheets[idx].accepted = true
+                    CryptoSec1Host.end_dialog(hwnd, IDOK.to_i64())
+                }
+                ret = 1u64
+            } else if id.to_i32() == ID_APPLY {
+                let _ = sheet_apply_all(mut st, idx, hwnd, false)
+                ret = 1u64
+            } else if id.to_i32() == IDCANCEL {
+                sheet_cancel(mut st, idx, hwnd)
+                ret = 1u64
+            } else if id >= IDC_TAB_BASE {
+                let total = st.active_sheets[idx].builtin_pages.len() + st.active_sheets[idx].custom_pages.len()
+                let ti = (id - IDC_TAB_BASE).to_u64()
+                if ti < total {
+                    let _ = sheet_select_page(mut st, idx, hwnd, ti, true)
+                    ret = 1u64
+                }
+            }
+        }
+    }
+    st.active_sheets[idx].busy = false
+    ret
+}
+
+priv fn release_custom_callbacks(pages: [CustomPageSpec]) needs { CryptoSec1Host } {
+    if !CryptoSec1Host.can_invoke_guest_hooks() { return }
+    for i in 0u64..pages.len() {
+        let cb = pages[i].raw.pfn_callback
+        if (pages[i].raw.dw_flags & PSP_USECALLBACK) != 0u32 && cb != 0u64
+            && CryptoSec1Host.is_valid_callback(cb)
+        {
+            let _ = CryptoSec1Host.call_guest(cb, [0u64, PSPCB_RELEASE.to_u64(), pages[i].guest_psp_va])
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct SheetRunResult {
+    ok: i32
+    changed: bool
+}
+
+priv fn run_property_sheet(
+    mut st: CryptoSec1State,
+    owner: u64,
+    caption: str,
+    move builtin_pages: Vec<BuiltinPageData>,
+    move custom_pages: Vec<CustomPageSpec>,
+    has_editor: bool,
+    move editor: CertPropEditor,
+    sheet_cb: u64,
+    sheet_cb_data: u64,
+) -> SheetRunResult needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let any_driver = sheet_cb != 0u64 || CryptoSec1Host.has_modal_driver()
+    for i in 0u64..custom_pages.len() {
+        if custom_pages[i].raw.pfn_dlg_proc != 0u64
+            || ((custom_pages[i].raw.dw_flags & PSP_USECALLBACK) != 0u32 && custom_pages[i].raw.pfn_callback != 0u64)
+        {
+            any_driver = true
+            break
+        }
+    }
+    if !CryptoSec1Host.can_invoke_guest_hooks() || (!CryptoSec1Host.is_interactive() && !any_driver) {
+        dlg_free_custom_pages(mut st, custom_pages)
+        return SheetRunResult { ok: fail_bool(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION), changed: false }
+    }
+
+    let active_custom: Vec<ActiveCustomPage> = []
+    for i in 0u64..custom_pages.len() {
+        let cb = custom_pages[i].raw.pfn_callback
+        if (custom_pages[i].raw.dw_flags & PSP_USECALLBACK) != 0u32 && cb != 0u64
+            && CryptoSec1Host.is_valid_callback(cb)
+        {
+            let allow = low_u32(CryptoSec1Host.call_guest(cb, [0u64, PSPCB_CREATE.to_u64(), custom_pages[i].guest_psp_va]) ?? 0u64)
+            if allow == 0u32 { continue }
+        }
+        active_custom.push(ActiveCustomPage {
+            title: custom_pages[i].title.clone()
+            ansi: custom_pages[i].ansi
+            h_instance: custom_pages[i].raw.h_instance
+            dw_flags: custom_pages[i].raw.dw_flags
+            psz_template: custom_pages[i].raw.psz_template
+            pfn_dlg_proc: custom_pages[i].raw.pfn_dlg_proc
+            psp_va: custom_pages[i].guest_psp_va
+            template_name: custom_pages[i].template_name.clone()
+            hwnd: 0u64
+        })
+    }
+
+    let active_driver = sheet_cb != 0u64 || CryptoSec1Host.has_modal_driver()
+    for i in 0u64..active_custom.len() {
+        if active_custom[i].pfn_dlg_proc != 0u64 {
+            active_driver = true
+            break
+        }
+    }
+    if !CryptoSec1Host.is_interactive() && !active_driver {
+        release_custom_callbacks(custom_pages)
+        dlg_free_custom_pages(mut st, custom_pages)
+        return SheetRunResult { ok: fail_bool(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION), changed: false }
+    }
+
+    let titles: Vec<str> = []
+    for i in 0u64..builtin_pages.len() { titles.push(builtin_pages[i].title.clone()) }
+    for i in 0u64..active_custom.len() { titles.push(active_custom[i].title.clone()) }
+    let built = build_sheet_template(caption, titles, has_editor)
+    let tmpl_va = state_heap_alloc(mut st, built.bytes.len(), false)
+    if tmpl_va == 0u64 {
+        release_custom_callbacks(custom_pages)
+        dlg_free_custom_pages(mut st, custom_pages)
+        return SheetRunResult { ok: fail_bool(ERROR_NOT_ENOUGH_MEMORY), changed: false }
+    }
+    wr_bytes(tmpl_va, built.bytes)
+
+    let tok = next_token(mut st)
+    st.active_sheets.push(SheetSession {
+        id: tok, hwnd: 0u64, builtin_pages: move builtin_pages, custom_pages: move active_custom,
+        has_editor, editor: move editor, sheet_callback: sheet_cb, sheet_callback_data: sheet_cb_data,
+        selected: 0u64, page_area: built.area, busy: false, accepted: false, cancelled: false,
+        error: 0u32, init_hwnd_for_release: 0u64,
+    })
+    let proc = internal_token(st, SLOT_UI_SHEET_DLG)
+    let dlg_res = CryptoSec1Host.dialog_box_indirect_param_w(tmpl_va, owner, proc, tok.cast_signed())
+    state_heap_free(mut st, tmpl_va)
+
+    let accepted = false
+    let cancelled = false
+    let s_err = 0u32
+    let changed = false
+    let init_hwnd = 0u64
+    let keep: Vec<SheetSession> = []
+    while st.active_sheets.len() > 0u64 {
+        let .Ok(item) = (try st.active_sheets.pop()) else { break }
+        if item.id == tok {
+            for i in 0u64..item.custom_pages.len() {
+                let ch = item.custom_pages[i].hwnd
+                if ch != 0u64 && CryptoSec1Host.is_window(ch) { CryptoSec1Host.destroy_window(ch) }
+            }
+            accepted = item.accepted
+            cancelled = item.cancelled
+            s_err = item.error
+            changed = item.has_editor && item.editor.changed
+            init_hwnd = item.init_hwnd_for_release
+        } else {
+            keep.push(move item)
+        }
+    }
+    while keep.len() > 0u64 {
+        let .Ok(item) = (try keep.pop()) else { break }
+        st.active_sheets.push(move item)
+    }
+
+    if sheet_cb != 0u64 && CryptoSec1Host.is_valid_callback(sheet_cb) && CryptoSec1Host.can_invoke_guest_hooks() {
+        let _ = CryptoSec1Host.call_guest(sheet_cb, [init_hwnd, PSPCB_RELEASE.to_u64(), sheet_cb_data])
+    }
+    release_custom_callbacks(custom_pages)
+    dlg_free_custom_pages(mut st, custom_pages)
+
+    if cancelled {
+        set_last_error(ERROR_CANCELLED)
+        return SheetRunResult { ok: WIN32_FALSE, changed }
+    }
+    if dlg_res >= 1i64 && accepted {
+        return SheetRunResult { ok: WIN32_TRUE, changed }
+    }
+    if s_err != 0u32 { set_last_error(s_err) }
+    SheetRunResult { ok: WIN32_FALSE, changed }
+}
+
+// ---------------------------------------------------------------------------
+// Exported dialog entry points (6)
+// ---------------------------------------------------------------------------
+
+pub fn cui_dlg_view_crl(
+    mut st: CryptoSec1State,
+    p_view: u64,
+    ansi: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if p_view == 0u64 || !accessible_bytes(p_view, 0x48u64, false) || rd_u32(p_view) != 0x48u32 {
+        return fail_bool(E_INVALIDARG_U32)
+    }
+    let owner = match dlg_valid_owner(rd_u64(p_view + 0x08u64)) {
+        .Ok(h) => h
+        .Err(c) => return fail_bool(c)
+    }
+    let title = match dlg_read_opt_title(rd_u64(p_view + 0x18u64), ansi) {
+        .Ok(t) => t
+        .Err(c) => return fail_bool(c)
+    }
+    let crl = match dlg_acquire_crl(rd_u64(p_view + 0x20u64)) {
+        .Ok(h) => h
+        .Err(c) => return fail_bool(c)
+    }
+    let stores = match dlg_snapshot_stores(rd_u32(p_view + 0x28u64), rd_u64(p_view + 0x30u64)) {
+        .Ok(s) => s
+        .Err(c) => {
+            CryptoSec1Host.cert_free_crl(crl)
+            return fail_bool(c)
+        }
+    }
+    let custom = match dlg_snapshot_custom_pages(mut st, rd_u32(p_view + 0x38u64), rd_u64(p_view + 0x40u64), ansi) {
+        .Ok(p) => p
+        .Err(c) => {
+            dlg_close_stores(stores)
+            CryptoSec1Host.cert_free_crl(crl)
+            return fail_bool(c)
+        }
+    }
+    let hide = (rd_u32(p_view + 0x10u64) & CRYPTUI_HIDE_SECOND_PAGE) != 0u32
+    let builtin = dlg_extract_crl_pages(crl, hide)
+    let caption = title ?? "Certificate Revocation List"
+    let r = run_property_sheet(mut st, owner, caption, move builtin, move custom, false, empty_cert_editor(), 0u64, 0u64)
+    dlg_close_stores(stores)
+    CryptoSec1Host.cert_free_crl(crl)
+    r.ok
+}
+
+pub fn cui_dlg_view_ctl(
+    mut st: CryptoSec1State,
+    p_view: u64,
+    ansi: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if p_view == 0u64 || !accessible_bytes(p_view, 0x58u64, false) || rd_u32(p_view) != 0x58u32 {
+        return fail_bool(E_INVALIDARG_U32)
+    }
+    let owner = match dlg_valid_owner(rd_u64(p_view + 0x08u64)) {
+        .Ok(h) => h
+        .Err(c) => return fail_bool(c)
+    }
+    let title = match dlg_read_opt_title(rd_u64(p_view + 0x18u64), ansi) {
+        .Ok(t) => t
+        .Err(c) => return fail_bool(c)
+    }
+    let ctl = match dlg_acquire_ctl(rd_u64(p_view + 0x20u64)) {
+        .Ok(h) => h
+        .Err(c) => return fail_bool(c)
+    }
+    let stores = match dlg_snapshot_stores(rd_u32(p_view + 0x38u64), rd_u64(p_view + 0x40u64)) {
+        .Ok(s) => s
+        .Err(c) => {
+            CryptoSec1Host.cert_free_ctl(ctl)
+            return fail_bool(c)
+        }
+    }
+    let custom = match dlg_snapshot_custom_pages(mut st, rd_u32(p_view + 0x48u64), rd_u64(p_view + 0x50u64), ansi) {
+        .Ok(p) => p
+        .Err(c) => {
+            dlg_close_stores(stores)
+            CryptoSec1Host.cert_free_ctl(ctl)
+            return fail_bool(c)
+        }
+    }
+    let h_msg = rd_u64(ctl + 0x28u64)
+    let saved_err = get_last_error()
+    let msg_store = if h_msg != 0u64 { CryptoSec1Host.cert_open_store_msg(h_msg) } else { 0u64 }
+    set_last_error(saved_err)
+
+    let hide = (rd_u32(p_view + 0x10u64) & CRYPTUI_HIDE_SECOND_PAGE) != 0u32
+    let ext = dlg_extract_ctl_pages(ctl, hide)
+    let def_cap = if ext.is_catalog { "Security Catalog" } else { "Certificate Trust List" }
+    let caption = title ?? def_cap
+    let r = run_property_sheet(mut st, owner, caption, move ext.pages, move custom, false, empty_cert_editor(), 0u64, 0u64)
+    if msg_store != 0u64 { CryptoSec1Host.cert_close_store(msg_store, 0u32) }
+    dlg_close_stores(stores)
+    CryptoSec1Host.cert_free_ctl(ctl)
+    r.ok
+}
+
+pub fn cui_dlg_view_cert_props(
+    mut st: CryptoSec1State,
+    p_view: u64,
+    pf_changed: u64,
+    ansi: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if pf_changed != 0u64 {
+        if !accessible_bytes(pf_changed, 4u64, true) { return fail_bool(E_INVALIDARG_U32) }
+        wr_i32(pf_changed, WIN32_FALSE)
+    }
+    if p_view == 0u64 || !accessible_bytes(p_view, 0x58u64, false) || rd_u32(p_view) != 0x58u32 {
+        return fail_bool(E_INVALIDARG_U32)
+    }
+    let owner = match dlg_valid_owner(rd_u64(p_view + 0x08u64)) {
+        .Ok(h) => h
+        .Err(c) => return fail_bool(c)
+    }
+    let title = match dlg_read_opt_title(rd_u64(p_view + 0x18u64), ansi) {
+        .Ok(t) => t
+        .Err(c) => return fail_bool(c)
+    }
+    let sheet_cb = rd_u64(p_view + 0x28u64)
+    let sheet_cb_data = rd_u64(p_view + 0x30u64)
+    if sheet_cb != 0u64 && !CryptoSec1Host.is_valid_callback(sheet_cb) {
+        return fail_bool(E_INVALIDARG_U32)
+    }
+    let cert = match dlg_acquire_cert(rd_u64(p_view + 0x20u64)) {
+        .Ok(h) => h
+        .Err(c) => return fail_bool(c)
+    }
+    let stores = match dlg_snapshot_stores(rd_u32(p_view + 0x38u64), rd_u64(p_view + 0x40u64)) {
+        .Ok(s) => s
+        .Err(c) => {
+            CryptoSec1Host.cert_free_context(cert)
+            return fail_bool(c)
+        }
+    }
+    let custom = match dlg_snapshot_custom_pages(mut st, rd_u32(p_view + 0x48u64), rd_u64(p_view + 0x50u64), ansi) {
+        .Ok(p) => p
+        .Err(c) => {
+            dlg_close_stores(stores)
+            CryptoSec1Host.cert_free_context(cert)
+            return fail_bool(c)
+        }
+    }
+    match dlg_collect_oid_pages(mut st, cert) {
+        .Ok(ext_pages) => {
+            for p in move ext_pages { custom.push(move p) }
+        }
+        .Err(c) => {
+            dlg_free_custom_pages(mut st, custom)
+            dlg_close_stores(stores)
+            CryptoSec1Host.cert_free_context(cert)
+            return fail_bool(c)
+        }
+    }
+    let cp = dlg_extract_cert_pages(cert, stores.len())
+    let editor = CertPropEditor {
+        cert
+        initial_friendly: cp.friendly.clone()
+        initial_description: cp.description.clone()
+        saved_friendly: move cp.friendly
+        saved_description: move cp.description
+        changed: false
+    }
+    let caption = title ?? "Certificate Properties"
+    let r = run_property_sheet(mut st, owner, caption, move cp.pages, move custom, true, move editor, sheet_cb, sheet_cb_data)
+    dlg_close_stores(stores)
+    CryptoSec1Host.cert_free_context(cert)
+    if r.changed && pf_changed != 0u64 && accessible_bytes(pf_changed, 4u64, true) {
+        wr_i32(pf_changed, WIN32_TRUE)
+    }
+    r.ok
+}

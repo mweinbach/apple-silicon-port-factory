@@ -1,0 +1,1066 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/pstorec.rs.
+// Derived from Wine 11.23 dlls/pstorec/ and include/pstore.idl (LGPL-2.1-or-later).
+// Copyright the Wine project authors.
+
+/// `pstorec.dll` (7 exports) plus full in-memory COM implementations of
+/// `IPStore` (22 vtable slots), `IEnumPStoreTypes` (7), `IEnumPStoreItems` (7),
+/// `IEnumPStoreProviders` (7), and `IClassFactory` (5), stored exclusively
+/// inside caller-owned `CryptoSec1State` with synthetic vtables.
+namespace win32_t3_crypto_sec_1
+
+priv const PST_KEY_CURRENT_USER: u32 = 0u32
+priv const PST_KEY_LOCAL_MACHINE: u32 = 1u32
+priv const PST_NO_OVERWRITE: u32 = 0x0000_0002u32
+priv const MAX_PST_DATA_BYTES: u32 = 16u32 * 1024u32 * 1024u32
+priv const BASE_PROVIDER_NAME: str = "System Protected Storage"
+
+priv fn pst_is_valid_key(key: u32) -> bool {
+    key == PST_KEY_CURRENT_USER || key == PST_KEY_LOCAL_MACHINE
+}
+
+priv fn pst_wr_null(ppv: u64) needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if ppv != 0u64 && accessible_bytes(ppv, 8u64, true) { wr_u64(ppv, 0u64) }
+}
+
+priv fn pst_alloc_vtbl(mut st: CryptoSec1State, slots: [u32]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = state_heap_alloc(mut st, slots.len() * 8u64, false)
+    if va == 0u64 { return 0u64 }
+    for i in 0u64..slots.len() {
+        wr_u64(va + i * 8u64, internal_token(st, slots[i]))
+    }
+    va
+}
+
+priv fn pst_ensure_vtables(mut st: CryptoSec1State) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.pst_vtbl_pstore != 0u64 { return true }
+    let et = pst_alloc_vtbl(mut st, [SLOT_COM_QI, SLOT_COM_ADDREF, SLOT_COM_RELEASE, SLOT_ET_NEXT, SLOT_ET_SKIP, SLOT_ET_RESET, SLOT_ET_CLONE])
+    let ei = pst_alloc_vtbl(mut st, [SLOT_COM_QI, SLOT_COM_ADDREF, SLOT_COM_RELEASE, SLOT_EI_NEXT, SLOT_EI_SKIP, SLOT_EI_RESET, SLOT_EI_CLONE])
+    let ep = pst_alloc_vtbl(mut st, [SLOT_COM_QI, SLOT_COM_ADDREF, SLOT_COM_RELEASE, SLOT_EP_NEXT, SLOT_EP_SKIP, SLOT_EP_RESET, SLOT_EP_CLONE])
+    let cf = pst_alloc_vtbl(mut st, [SLOT_COM_QI, SLOT_COM_ADDREF, SLOT_COM_RELEASE, SLOT_CF_CREATE_INSTANCE, SLOT_CF_LOCK_SERVER])
+    let ps = pst_alloc_vtbl(mut st, [
+        SLOT_COM_QI, SLOT_COM_ADDREF, SLOT_COM_RELEASE,
+        SLOT_PS_GET_INFO, SLOT_PS_GET_PROV_PARAM, SLOT_PS_SET_PROV_PARAM,
+        SLOT_PS_CREATE_TYPE, SLOT_PS_GET_TYPE_INFO, SLOT_PS_DELETE_TYPE,
+        SLOT_PS_CREATE_SUBTYPE, SLOT_PS_GET_SUBTYPE_INFO, SLOT_PS_DELETE_SUBTYPE,
+        SLOT_PS_READ_RULESET, SLOT_PS_WRITE_RULESET,
+        SLOT_PS_ENUM_TYPES, SLOT_PS_ENUM_SUBTYPES,
+        SLOT_PS_DELETE_ITEM, SLOT_PS_READ_ITEM, SLOT_PS_WRITE_ITEM,
+        SLOT_PS_OPEN_ITEM, SLOT_PS_CLOSE_ITEM, SLOT_PS_ENUM_ITEMS,
+    ])
+    if et == 0u64 || ei == 0u64 || ep == 0u64 || cf == 0u64 || ps == 0u64 {
+        state_heap_free(mut st, et)
+        state_heap_free(mut st, ei)
+        state_heap_free(mut st, ep)
+        state_heap_free(mut st, cf)
+        state_heap_free(mut st, ps)
+        return false
+    }
+    st.pst_vtbl_enum_types = et
+    st.pst_vtbl_enum_items = ei
+    st.pst_vtbl_enum_providers = ep
+    st.pst_vtbl_cf = cf
+    st.pst_vtbl_pstore = ps
+    true
+}
+
+priv fn pst_next_idx(mut st: CryptoSec1State) -> u32 {
+    let idx = st.pst_next_data_idx
+    st.pst_next_data_idx = wrap_add_u32(idx, 1u32)
+    if st.pst_next_data_idx == 0u32 { st.pst_next_data_idx = 1u32 }
+    idx
+}
+
+priv fn pst_alloc_obj(
+    mut st: CryptoSec1State,
+    kind: u8,
+    vtbl: u64,
+    data_idx: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let obj = state_heap_alloc(mut st, 16u64, true)
+    if obj == 0u64 { return 0u64 }
+    wr_u64(obj, vtbl)
+    wr_u32(obj + 8u64, 1u32)
+    st.pst_objs.insert(obj, PstObjHeader { kind, refs: 1u32, data_idx })
+    st.pst_live_objects = sat_add32(st.pst_live_objects, 1u32)
+    obj
+}
+
+priv fn pst_new_pstore(mut st: CryptoSec1State, prov_id: Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !pst_ensure_vtables(mut st) { return 0u64 }
+    let idx = pst_next_idx(mut st)
+    let vtbl = st.pst_vtbl_pstore
+    let obj = pst_alloc_obj(mut st, PST_KIND_PSTORE, vtbl, idx)
+    if obj != 0u64 { st.pst_provider_ids.insert(idx, prov_id) }
+    obj
+}
+
+priv fn pst_new_cf(mut st: CryptoSec1State, prov_id: Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !pst_ensure_vtables(mut st) { return 0u64 }
+    let idx = pst_next_idx(mut st)
+    let vtbl = st.pst_vtbl_cf
+    let obj = pst_alloc_obj(mut st, PST_KIND_CLASS_FACTORY, vtbl, idx)
+    if obj != 0u64 { st.pst_provider_ids.insert(idx, prov_id) }
+    obj
+}
+
+priv fn pst_new_enum_types(
+    mut st: CryptoSec1State,
+    move items: Vec<Guid>,
+    pos: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !pst_ensure_vtables(mut st) { return 0u64 }
+    let idx = pst_next_idx(mut st)
+    let vtbl = st.pst_vtbl_enum_types
+    let obj = pst_alloc_obj(mut st, PST_KIND_ENUM_TYPES, vtbl, idx)
+    if obj != 0u64 { st.pst_enum_types.insert(idx, PstEnumTypes { items: move items, pos }) }
+    obj
+}
+
+priv fn pst_new_enum_items(
+    mut st: CryptoSec1State,
+    move items: Vec<str>,
+    pos: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !pst_ensure_vtables(mut st) { return 0u64 }
+    let idx = pst_next_idx(mut st)
+    let vtbl = st.pst_vtbl_enum_items
+    let obj = pst_alloc_obj(mut st, PST_KIND_ENUM_ITEMS, vtbl, idx)
+    if obj != 0u64 { st.pst_enum_items.insert(idx, PstEnumItems { items: move items, pos }) }
+    obj
+}
+
+priv fn pst_new_enum_providers(
+    mut st: CryptoSec1State,
+    move providers: Vec<PstProviderPair>,
+    pos: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !pst_ensure_vtables(mut st) { return 0u64 }
+    let idx = pst_next_idx(mut st)
+    let vtbl = st.pst_vtbl_enum_providers
+    let obj = pst_alloc_obj(mut st, PST_KIND_ENUM_PROVIDERS, vtbl, idx)
+    if obj != 0u64 {
+        st.pst_enum_providers.insert(idx, PstEnumProviders { providers: move providers, pos })
+    }
+    obj
+}
+
+// `PST_PROVIDERINFO` (32B): +0x00 cbSize, +0x04 ID (16B, align 4), +0x14 Capabilities, +0x18 szProviderName
+priv fn pst_alloc_provider_info(
+    mut st: CryptoSec1State,
+    id: Guid,
+    name: str,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let units = str_to_wunits(name)
+    let total = 32u64 + (units.len() + 1u64) * 2u64
+    let base = alloc_co_task(mut st, total, true)
+    if base == 0u64 { return 0u64 }
+    let name_ptr = base + 32u64
+    for i in 0u64..units.len() { wr_u16(name_ptr + i * 2u64, units[i]) }
+    wr_u16(name_ptr + units.len() * 2u64, 0u16)
+    wr_u32(base + 0u64, 32u32)
+    wr_guid(base + 4u64, id)
+    wr_u32(base + 20u64, 0u32)
+    wr_u64(base + 24u64, name_ptr)
+    base
+}
+
+priv fn pst_alloc_type_info(
+    mut st: CryptoSec1State,
+    display_name: str,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let units = str_to_wunits(display_name)
+    let total = 16u64 + (units.len() + 1u64) * 2u64
+    let base = alloc_co_task(mut st, total, true)
+    if base == 0u64 { return 0u64 }
+    let name_ptr = base + 16u64
+    for i in 0u64..units.len() { wr_u16(name_ptr + i * 2u64, units[i]) }
+    wr_u16(name_ptr + units.len() * 2u64, 0u16)
+    wr_u32(base + 0u64, 16u32)
+    wr_u32(base + 4u64, 0u32)
+    wr_u64(base + 8u64, name_ptr)
+    base
+}
+
+priv fn pst_find_db(st: CryptoSec1State, id: Guid) -> Option<u64> {
+    for i in 0u64..st.pst_dbs.len() {
+        if st.pst_dbs[i].provider_id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn pst_get_or_create_db(mut st: CryptoSec1State, id: Guid) -> u64 {
+    if pst_find_db(st, id) is .Some(i) { return i }
+    let idx = st.pst_dbs.len()
+    st.pst_dbs.push(PstProviderDb { provider_id: id, params: [], types: [] })
+    idx
+}
+
+priv fn pst_find_type(db: PstProviderDb, key: u32, id: Guid) -> Option<u64> {
+    for i in 0u64..db.types.len() {
+        if db.types[i].key == key && db.types[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn pst_find_subtype(tr: PstTypeRecord, id: Guid) -> Option<u64> {
+    for i in 0u64..tr.subtypes.len() {
+        if tr.subtypes[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn pst_find_item(sr: PstSubtypeRecord, name: str) -> Option<u64> {
+    for i in 0u64..sr.items.len() {
+        if sr.items[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn pst_read_type_display(p_info: u64) -> str needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if p_info == 0u64 || !accessible_bytes(p_info, 16u64, false) { return "" }
+    let p_name = rd_u64(p_info + 8u64)
+    if p_name == 0u64 { return "" }
+    read_wide_str_checked(p_name, MAX_STRING_UNITS) ?? ""
+}
+
+priv fn pst_obj_provider(st: CryptoSec1State, this_va: u64, kind: u8) -> Option<Guid> {
+    let .Some(hdr) = st.pst_objs.lookup(this_va) else { return .None }
+    if hdr.kind != kind { return .None }
+    st.pst_provider_ids.lookup(hdr.data_idx)
+}
+
+// ---------------------------------------------------------------------------
+// Shared IUnknown (QI, AddRef, Release)
+// ---------------------------------------------------------------------------
+
+pub fn pst_com_qi(
+    mut st: CryptoSec1State,
+    this_va: u64,
+    riid_va: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if ppv == 0u64 { return E_POINTER }
+    pst_wr_null(ppv)
+    let .Some(hdr) = st.pst_objs.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(iid) = read_guid_opt(riid_va) else { return E_INVALIDARG }
+    let matches = iid == IID_IUNKNOWN
+        || (hdr.kind == PST_KIND_PSTORE && iid == IID_IPSTORE)
+        || (hdr.kind == PST_KIND_ENUM_TYPES && iid == IID_IENUM_PSTORE_TYPES)
+        || (hdr.kind == PST_KIND_ENUM_ITEMS && iid == IID_IENUM_PSTORE_ITEMS)
+        || (hdr.kind == PST_KIND_ENUM_PROVIDERS && iid == IID_IENUM_PSTORE_PROVIDERS)
+        || (hdr.kind == PST_KIND_CLASS_FACTORY && iid == IID_ICLASSFACTORY)
+    if !matches { return E_NOINTERFACE }
+    let _ = pst_com_addref(mut st, this_va)
+    wr_u64(ppv, this_va)
+    S_OK
+}
+
+pub fn pst_com_addref(mut st: CryptoSec1State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(hdr0) = st.pst_objs.lookup(this_va) else { return 0u32 }
+    let next = sat_add32(hdr0.refs, 1u32)
+    st.pst_objs.insert(this_va, PstObjHeader { kind: hdr0.kind, refs: next, data_idx: hdr0.data_idx })
+    wr_u32(this_va + 8u64, next)
+    next
+}
+
+pub fn pst_com_release(mut st: CryptoSec1State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(hdr0) = st.pst_objs.lookup(this_va) else { return 0u32 }
+    if hdr0.refs > 1u32 {
+        let next = hdr0.refs - 1u32
+        st.pst_objs.insert(this_va, PstObjHeader { kind: hdr0.kind, refs: next, data_idx: hdr0.data_idx })
+        wr_u32(this_va + 8u64, next)
+        return next
+    }
+    let _ = st.pst_objs.remove(this_va)
+    if hdr0.kind == PST_KIND_PSTORE || hdr0.kind == PST_KIND_CLASS_FACTORY {
+        let _ = st.pst_provider_ids.remove(hdr0.data_idx)
+    } else if hdr0.kind == PST_KIND_ENUM_TYPES {
+        let _ = st.pst_enum_types.remove(hdr0.data_idx)
+    } else if hdr0.kind == PST_KIND_ENUM_ITEMS {
+        let _ = st.pst_enum_items.remove(hdr0.data_idx)
+    } else if hdr0.kind == PST_KIND_ENUM_PROVIDERS {
+        let _ = st.pst_enum_providers.remove(hdr0.data_idx)
+    }
+    state_heap_free(mut st, this_va)
+    if st.pst_live_objects > 0u32 { st.pst_live_objects -= 1u32 }
+    0u32
+}
+
+// ---------------------------------------------------------------------------
+// IEnumPStoreTypes
+// ---------------------------------------------------------------------------
+
+pub fn pst_et_next(
+    mut st: CryptoSec1State,
+    this_va: u64,
+    celt: u32,
+    rgelt: u64,
+    pcelt: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let .Some(hdr) = st.pst_objs.lookup(this_va) else { return E_INVALIDARG }
+    if hdr.kind != PST_KIND_ENUM_TYPES { return E_INVALIDARG }
+    if celt > 0u32 && rgelt == 0u64 { return E_POINTER }
+    if celt > 1u32 && pcelt == 0u64 { return E_INVALIDARG }
+    if celt > 0u32 && !accessible_units(rgelt, celt.to_u64(), 16u64, true) { return E_POINTER }
+    let .Some(es0) = st.pst_enum_types.remove(hdr.data_idx) else { return E_INVALIDARG }
+    let es = move es0
+    let fetched: u32 = 0u32
+    while fetched < celt && es.pos < es.items.len() {
+        wr_guid(rgelt + fetched.to_u64() * 16u64, es.items[es.pos])
+        es.pos += 1u64
+        fetched += 1u32
+    }
+    st.pst_enum_types.insert(hdr.data_idx, move es)
+    if pcelt != 0u64 && accessible_bytes(pcelt, 4u64, true) { wr_u32(pcelt, fetched) }
+    if fetched == celt { S_OK } else { S_FALSE }
+}
+
+pub fn pst_et_skip(mut st: CryptoSec1State, this_va: u64, celt: u32) -> i32 {
+    let .Some(hdr) = st.pst_objs.lookup(this_va) else { return E_INVALIDARG }
+    if hdr.kind != PST_KIND_ENUM_TYPES { return E_INVALIDARG }
+    let .Some(es0) = st.pst_enum_types.remove(hdr.data_idx) else { return E_INVALIDARG }
+    let es = move es0
+    let rem = sat_sub64(es.items.len(), es.pos)
+    let step = min_u64(celt.to_u64(), rem)
+    es.pos += step
+    st.pst_enum_types.insert(hdr.data_idx, move es)
+    if step == celt.to_u64() { S_OK } else { S_FALSE }
+}
+
+pub fn pst_et_reset(mut st: CryptoSec1State, this_va: u64) -> i32 {
+    let .Some(hdr) = st.pst_objs.lookup(this_va) else { return E_INVALIDARG }
+    if hdr.kind != PST_KIND_ENUM_TYPES { return E_INVALIDARG }
+    let .Some(es0) = st.pst_enum_types.remove(hdr.data_idx) else { return E_INVALIDARG }
+    let es = move es0
+    es.pos = 0u64
+    st.pst_enum_types.insert(hdr.data_idx, move es)
+    S_OK
+}
+
+pub fn pst_et_clone(
+    mut st: CryptoSec1State,
+    this_va: u64,
+    ppenum: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if ppenum == 0u64 { return E_POINTER }
+    pst_wr_null(ppenum)
+    let .Some(hdr) = st.pst_objs.lookup(this_va) else { return E_INVALIDARG }
+    if hdr.kind != PST_KIND_ENUM_TYPES { return E_INVALIDARG }
+    let .Some(es0) = st.pst_enum_types.remove(hdr.data_idx) else { return E_INVALIDARG }
+    let es = move es0
+    let copy: Vec<Guid> = Vec.with_capacity(es.items.len())
+    for i in 0u64..es.items.len() { copy.push(es.items[i]) }
+    let pos = es.pos
+    st.pst_enum_types.insert(hdr.data_idx, move es)
+    let obj = pst_new_enum_types(mut st, move copy, pos)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    wr_u64(ppenum, obj)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IEnumPStoreItems
+// ---------------------------------------------------------------------------
+
+pub fn pst_ei_next(
+    mut st: CryptoSec1State,
+    this_va: u64,
+    celt: u32,
+    rgelt: u64,
+    pcelt: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let .Some(hdr) = st.pst_objs.lookup(this_va) else { return E_INVALIDARG }
+    if hdr.kind != PST_KIND_ENUM_ITEMS { return E_INVALIDARG }
+    if celt > 0u32 && rgelt == 0u64 { return E_POINTER }
+    if celt > 1u32 && pcelt == 0u64 { return E_INVALIDARG }
+    if celt > 0u32 && !accessible_units(rgelt, celt.to_u64(), 8u64, true) { return E_POINTER }
+    let .Some(es0) = st.pst_enum_items.remove(hdr.data_idx) else { return E_INVALIDARG }
+    let es = move es0
+    let fetched: u32 = 0u32
+    while fetched < celt && es.pos < es.items.len() {
+        let w = alloc_co_task_wide(mut st, es.items[es.pos])
+        if w == 0u64 {
+            for k in 0u64..fetched.to_u64() { free_co_task(mut st, rd_u64(rgelt + k * 8u64)) }
+            st.pst_enum_items.insert(hdr.data_idx, move es)
+            return E_OUTOFMEMORY
+        }
+        wr_u64(rgelt + fetched.to_u64() * 8u64, w)
+        es.pos += 1u64
+        fetched += 1u32
+    }
+    st.pst_enum_items.insert(hdr.data_idx, move es)
+    if pcelt != 0u64 && accessible_bytes(pcelt, 4u64, true) { wr_u32(pcelt, fetched) }
+    if fetched == celt { S_OK } else { S_FALSE }
+}
+
+pub fn pst_ei_skip(mut st: CryptoSec1State, this_va: u64, celt: u32) -> i32 {
+    let .Some(hdr) = st.pst_objs.lookup(this_va) else { return E_INVALIDARG }
+    if hdr.kind != PST_KIND_ENUM_ITEMS { return E_INVALIDARG }
+    let .Some(es0) = st.pst_enum_items.remove(hdr.data_idx) else { return E_INVALIDARG }
+    let es = move es0
+    let step = min_u64(celt.to_u64(), sat_sub64(es.items.len(), es.pos))
+    es.pos += step
+    st.pst_enum_items.insert(hdr.data_idx, move es)
+    if step == celt.to_u64() { S_OK } else { S_FALSE }
+}
+
+pub fn pst_ei_reset(mut st: CryptoSec1State, this_va: u64) -> i32 {
+    let .Some(hdr) = st.pst_objs.lookup(this_va) else { return E_INVALIDARG }
+    if hdr.kind != PST_KIND_ENUM_ITEMS { return E_INVALIDARG }
+    let .Some(es0) = st.pst_enum_items.remove(hdr.data_idx) else { return E_INVALIDARG }
+    let es = move es0
+    es.pos = 0u64
+    st.pst_enum_items.insert(hdr.data_idx, move es)
+    S_OK
+}
+
+pub fn pst_ei_clone(
+    mut st: CryptoSec1State,
+    this_va: u64,
+    ppenum: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if ppenum == 0u64 { return E_POINTER }
+    pst_wr_null(ppenum)
+    let .Some(hdr) = st.pst_objs.lookup(this_va) else { return E_INVALIDARG }
+    if hdr.kind != PST_KIND_ENUM_ITEMS { return E_INVALIDARG }
+    let .Some(es0) = st.pst_enum_items.remove(hdr.data_idx) else { return E_INVALIDARG }
+    let es = move es0
+    let copy: Vec<str> = Vec.with_capacity(es.items.len())
+    for i in 0u64..es.items.len() { copy.push(es.items[i].clone()) }
+    let pos = es.pos
+    st.pst_enum_items.insert(hdr.data_idx, move es)
+    let obj = pst_new_enum_items(mut st, move copy, pos)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    wr_u64(ppenum, obj)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IEnumPStoreProviders
+// ---------------------------------------------------------------------------
+
+pub fn pst_ep_next(
+    mut st: CryptoSec1State,
+    this_va: u64,
+    celt: u32,
+    rgelt: u64,
+    pcelt: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let .Some(hdr) = st.pst_objs.lookup(this_va) else { return E_INVALIDARG }
+    if hdr.kind != PST_KIND_ENUM_PROVIDERS { return E_INVALIDARG }
+    if celt > 0u32 && rgelt == 0u64 { return E_POINTER }
+    if celt > 1u32 && pcelt == 0u64 { return E_INVALIDARG }
+    if celt > 0u32 && !accessible_units(rgelt, celt.to_u64(), 8u64, true) { return E_POINTER }
+    let .Some(es0) = st.pst_enum_providers.remove(hdr.data_idx) else { return E_INVALIDARG }
+    let es = move es0
+    let fetched: u32 = 0u32
+    while fetched < celt && es.pos < es.providers.len() {
+        let p = pst_alloc_provider_info(mut st, es.providers[es.pos].id, es.providers[es.pos].name)
+        if p == 0u64 {
+            for k in 0u64..fetched.to_u64() { free_co_task(mut st, rd_u64(rgelt + k * 8u64)) }
+            st.pst_enum_providers.insert(hdr.data_idx, move es)
+            return E_OUTOFMEMORY
+        }
+        wr_u64(rgelt + fetched.to_u64() * 8u64, p)
+        es.pos += 1u64
+        fetched += 1u32
+    }
+    st.pst_enum_providers.insert(hdr.data_idx, move es)
+    if pcelt != 0u64 && accessible_bytes(pcelt, 4u64, true) { wr_u32(pcelt, fetched) }
+    if fetched == celt { S_OK } else { S_FALSE }
+}
+
+pub fn pst_ep_skip(mut st: CryptoSec1State, this_va: u64, celt: u32) -> i32 {
+    let .Some(hdr) = st.pst_objs.lookup(this_va) else { return E_INVALIDARG }
+    if hdr.kind != PST_KIND_ENUM_PROVIDERS { return E_INVALIDARG }
+    let .Some(es0) = st.pst_enum_providers.remove(hdr.data_idx) else { return E_INVALIDARG }
+    let es = move es0
+    let step = min_u64(celt.to_u64(), sat_sub64(es.providers.len(), es.pos))
+    es.pos += step
+    st.pst_enum_providers.insert(hdr.data_idx, move es)
+    if step == celt.to_u64() { S_OK } else { S_FALSE }
+}
+
+pub fn pst_ep_reset(mut st: CryptoSec1State, this_va: u64) -> i32 {
+    let .Some(hdr) = st.pst_objs.lookup(this_va) else { return E_INVALIDARG }
+    if hdr.kind != PST_KIND_ENUM_PROVIDERS { return E_INVALIDARG }
+    let .Some(es0) = st.pst_enum_providers.remove(hdr.data_idx) else { return E_INVALIDARG }
+    let es = move es0
+    es.pos = 0u64
+    st.pst_enum_providers.insert(hdr.data_idx, move es)
+    S_OK
+}
+
+pub fn pst_ep_clone(
+    mut st: CryptoSec1State,
+    this_va: u64,
+    ppenum: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if ppenum == 0u64 { return E_POINTER }
+    pst_wr_null(ppenum)
+    let .Some(hdr) = st.pst_objs.lookup(this_va) else { return E_INVALIDARG }
+    if hdr.kind != PST_KIND_ENUM_PROVIDERS { return E_INVALIDARG }
+    let .Some(es0) = st.pst_enum_providers.remove(hdr.data_idx) else { return E_INVALIDARG }
+    let es = move es0
+    let copy: Vec<PstProviderPair> = Vec.with_capacity(es.providers.len())
+    for i in 0u64..es.providers.len() {
+        copy.push(PstProviderPair { id: es.providers[i].id, name: es.providers[i].name.clone() })
+    }
+    let pos = es.pos
+    st.pst_enum_providers.insert(hdr.data_idx, move es)
+    let obj = pst_new_enum_providers(mut st, move copy, pos)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    wr_u64(ppenum, obj)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IPStore (19 methods beyond IUnknown)
+// ---------------------------------------------------------------------------
+
+pub fn pst_get_info(
+    mut st: CryptoSec1State,
+    this_va: u64,
+    pp_props: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let .Some(prov) = pst_obj_provider(st, this_va, PST_KIND_PSTORE) else { return E_INVALIDARG }
+    if pp_props == 0u64 { return E_POINTER }
+    if !accessible_bytes(pp_props, 8u64, true) { return E_POINTER }
+    let info = pst_alloc_provider_info(mut st, prov, BASE_PROVIDER_NAME)
+    if info == 0u64 { return E_OUTOFMEMORY }
+    wr_u64(pp_props, info)
+    PST_E_OK
+}
+
+pub fn pst_get_prov_param(
+    mut st: CryptoSec1State,
+    this_va: u64,
+    dw_param: u32,
+    pcb_data: u64,
+    ppb_data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let .Some(prov) = pst_obj_provider(st, this_va, PST_KIND_PSTORE) else { return E_INVALIDARG }
+    if pcb_data == 0u64 || ppb_data == 0u64
+        || !accessible_bytes(pcb_data, 4u64, true)
+        || !accessible_bytes(ppb_data, 8u64, true)
+    {
+        return E_INVALIDARG
+    }
+    wr_u32(pcb_data, 0u32)
+    wr_u64(ppb_data, 0u64)
+    let .Some(di) = pst_find_db(st, prov) else { return PST_E_ITEM_NO_ITEM }
+    let found = false
+    let data: Vec<u8> = []
+    for i in 0u64..st.pst_dbs[di].params.len() {
+        if st.pst_dbs[di].params[i].id == dw_param {
+            data = vec_from_slice(st.pst_dbs[di].params[i].data)
+            found = true
+            break
+        }
+    }
+    if !found { return PST_E_ITEM_NO_ITEM }
+    let buf = alloc_co_task(mut st, max_u64(data.len(), 1u64), false)
+    if buf == 0u64 { return E_OUTOFMEMORY }
+    wr_bytes(buf, data)
+    wr_u32(pcb_data, low_u32(data.len()))
+    wr_u64(ppb_data, buf)
+    PST_E_OK
+}
+
+pub fn pst_set_prov_param(
+    mut st: CryptoSec1State,
+    this_va: u64,
+    dw_param: u32,
+    cb_data: u32,
+    pb_data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let .Some(prov) = pst_obj_provider(st, this_va, PST_KIND_PSTORE) else { return E_INVALIDARG }
+    if cb_data > 0u32 && (pb_data == 0u64 || cb_data > MAX_PST_DATA_BYTES
+        || !accessible_bytes(pb_data, cb_data.to_u64(), false))
+    {
+        return E_INVALIDARG
+    }
+    let data: Vec<u8> = if cb_data == 0u32 { [] } else { rd_bytes(pb_data, cb_data.to_u64()) }
+    let di = pst_get_or_create_db(mut st, prov)
+    for i in 0u64..st.pst_dbs[di].params.len() {
+        if st.pst_dbs[di].params[i].id == dw_param {
+            st.pst_dbs[di].params[i].data = move data
+            return PST_E_OK
+        }
+    }
+    st.pst_dbs[di].params.push(PstParamEntry { id: dw_param, data: move data })
+    PST_E_OK
+}
+
+pub fn pst_create_type(
+    mut st: CryptoSec1State,
+    this_va: u64,
+    key: u32,
+    p_type: u64,
+    p_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let .Some(prov) = pst_obj_provider(st, this_va, PST_KIND_PSTORE) else { return E_INVALIDARG }
+    if !pst_is_valid_key(key) { return E_INVALIDARG }
+    let .Some(ty) = read_guid_opt(p_type) else { return E_INVALIDARG }
+    let display = pst_read_type_display(p_info)
+    let di = pst_get_or_create_db(mut st, prov)
+    if pst_find_type(st.pst_dbs[di], key, ty).is_some() { return PST_E_TYPE_EXISTS }
+    st.pst_dbs[di].types.push(PstTypeRecord { key, id: ty, display_name: move display, subtypes: [] })
+    PST_E_OK
+}
+
+pub fn pst_get_type_info(
+    mut st: CryptoSec1State,
+    this_va: u64,
+    key: u32,
+    p_type: u64,
+    pp_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let .Some(prov) = pst_obj_provider(st, this_va, PST_KIND_PSTORE) else { return E_INVALIDARG }
+    if !pst_is_valid_key(key) || pp_info == 0u64 || !accessible_bytes(pp_info, 8u64, true) {
+        return E_INVALIDARG
+    }
+    wr_u64(pp_info, 0u64)
+    let .Some(ty) = read_guid_opt(p_type) else { return E_INVALIDARG }
+    let .Some(di) = pst_find_db(st, prov) else { return PST_E_TYPE_NO_EXISTS }
+    let .Some(ti) = pst_find_type(st.pst_dbs[di], key, ty) else { return PST_E_TYPE_NO_EXISTS }
+    let display = st.pst_dbs[di].types[ti].display_name.clone()
+    let out = pst_alloc_type_info(mut st, display)
+    if out == 0u64 { return E_OUTOFMEMORY }
+    wr_u64(pp_info, out)
+    PST_E_OK
+}
+
+pub fn pst_delete_type(
+    mut st: CryptoSec1State,
+    this_va: u64,
+    key: u32,
+    p_type: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let .Some(prov) = pst_obj_provider(st, this_va, PST_KIND_PSTORE) else { return E_INVALIDARG }
+    if !pst_is_valid_key(key) { return E_INVALIDARG }
+    let .Some(ty) = read_guid_opt(p_type) else { return E_INVALIDARG }
+    let .Some(di) = pst_find_db(st, prov) else { return PST_E_TYPE_NO_EXISTS }
+    let .Some(ti) = pst_find_type(st.pst_dbs[di], key, ty) else { return PST_E_TYPE_NO_EXISTS }
+    if !st.pst_dbs[di].types[ti].subtypes.is_empty() { return PST_E_ITEM_NOT_EMPTY }
+    try { let _ = st.pst_dbs[di].types.remove(ti)? } catch { std.NotFound { .. } => return PST_E_TYPE_NO_EXISTS }
+    PST_E_OK
+}
+
+pub fn pst_create_subtype(
+    mut st: CryptoSec1State,
+    this_va: u64,
+    key: u32,
+    p_type: u64,
+    p_sub: u64,
+    p_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let .Some(prov) = pst_obj_provider(st, this_va, PST_KIND_PSTORE) else { return E_INVALIDARG }
+    if !pst_is_valid_key(key) { return E_INVALIDARG }
+    let .Some(ty) = read_guid_opt(p_type) else { return E_INVALIDARG }
+    let .Some(sub) = read_guid_opt(p_sub) else { return E_INVALIDARG }
+    let display = pst_read_type_display(p_info)
+    let .Some(di) = pst_find_db(st, prov) else { return PST_E_TYPE_NO_EXISTS }
+    let .Some(ti) = pst_find_type(st.pst_dbs[di], key, ty) else { return PST_E_TYPE_NO_EXISTS }
+    if pst_find_subtype(st.pst_dbs[di].types[ti], sub).is_some() { return PST_E_TYPE_EXISTS }
+    st.pst_dbs[di].types[ti].subtypes.push(PstSubtypeRecord { id: sub, display_name: move display, items: [] })
+    PST_E_OK
+}
+
+pub fn pst_get_subtype_info(
+    mut st: CryptoSec1State,
+    this_va: u64,
+    key: u32,
+    p_type: u64,
+    p_sub: u64,
+    pp_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let .Some(prov) = pst_obj_provider(st, this_va, PST_KIND_PSTORE) else { return E_INVALIDARG }
+    if !pst_is_valid_key(key) || pp_info == 0u64 || !accessible_bytes(pp_info, 8u64, true) {
+        return E_INVALIDARG
+    }
+    wr_u64(pp_info, 0u64)
+    let .Some(ty) = read_guid_opt(p_type) else { return E_INVALIDARG }
+    let .Some(sub) = read_guid_opt(p_sub) else { return E_INVALIDARG }
+    let .Some(di) = pst_find_db(st, prov) else { return PST_E_TYPE_NO_EXISTS }
+    let .Some(ti) = pst_find_type(st.pst_dbs[di], key, ty) else { return PST_E_TYPE_NO_EXISTS }
+    let .Some(si) = pst_find_subtype(st.pst_dbs[di].types[ti], sub) else { return PST_E_TYPE_NO_EXISTS }
+    let display = st.pst_dbs[di].types[ti].subtypes[si].display_name.clone()
+    let out = pst_alloc_type_info(mut st, display)
+    if out == 0u64 { return E_OUTOFMEMORY }
+    wr_u64(pp_info, out)
+    PST_E_OK
+}
+
+pub fn pst_delete_subtype(
+    mut st: CryptoSec1State,
+    this_va: u64,
+    key: u32,
+    p_type: u64,
+    p_sub: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let .Some(prov) = pst_obj_provider(st, this_va, PST_KIND_PSTORE) else { return E_INVALIDARG }
+    if !pst_is_valid_key(key) { return E_INVALIDARG }
+    let .Some(ty) = read_guid_opt(p_type) else { return E_INVALIDARG }
+    let .Some(sub) = read_guid_opt(p_sub) else { return E_INVALIDARG }
+    let .Some(di) = pst_find_db(st, prov) else { return PST_E_TYPE_NO_EXISTS }
+    let .Some(ti) = pst_find_type(st.pst_dbs[di], key, ty) else { return PST_E_TYPE_NO_EXISTS }
+    let .Some(si) = pst_find_subtype(st.pst_dbs[di].types[ti], sub) else { return PST_E_TYPE_NO_EXISTS }
+    if !st.pst_dbs[di].types[ti].subtypes[si].items.is_empty() { return PST_E_ITEM_NOT_EMPTY }
+    try { let _ = st.pst_dbs[di].types[ti].subtypes.remove(si)? } catch { std.NotFound { .. } => return PST_E_TYPE_NO_EXISTS }
+    PST_E_OK
+}
+
+pub fn pst_read_access_ruleset(
+    mut st: CryptoSec1State,
+    this_va: u64,
+    key: u32,
+    p_type: u64,
+    p_sub: u64,
+    pp_rules: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let .Some(prov) = pst_obj_provider(st, this_va, PST_KIND_PSTORE) else { return E_INVALIDARG }
+    if !pst_is_valid_key(key) || pp_rules == 0u64 || !accessible_bytes(pp_rules, 8u64, true) {
+        return E_INVALIDARG
+    }
+    wr_u64(pp_rules, 0u64)
+    let .Some(ty) = read_guid_opt(p_type) else { return E_INVALIDARG }
+    let .Some(sub) = read_guid_opt(p_sub) else { return E_INVALIDARG }
+    let .Some(di) = pst_find_db(st, prov) else { return PST_E_TYPE_NO_EXISTS }
+    let .Some(ti) = pst_find_type(st.pst_dbs[di], key, ty) else { return PST_E_TYPE_NO_EXISTS }
+    if pst_find_subtype(st.pst_dbs[di].types[ti], sub).is_none() { return PST_E_TYPE_NO_EXISTS }
+    let rules = alloc_co_task(mut st, 16u64, true)
+    if rules == 0u64 { return E_OUTOFMEMORY }
+    wr_u32(rules + 0u64, 16u32)
+    wr_u32(rules + 4u64, 0u32)
+    wr_u64(rules + 8u64, 0u64)
+    wr_u64(pp_rules, rules)
+    PST_E_OK
+}
+
+pub fn pst_write_access_ruleset(
+    st: CryptoSec1State,
+    this_va: u64,
+    key: u32,
+    p_type: u64,
+    p_sub: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let .Some(prov) = pst_obj_provider(st, this_va, PST_KIND_PSTORE) else { return E_INVALIDARG }
+    if !pst_is_valid_key(key) { return E_INVALIDARG }
+    let .Some(ty) = read_guid_opt(p_type) else { return E_INVALIDARG }
+    let .Some(sub) = read_guid_opt(p_sub) else { return E_INVALIDARG }
+    let .Some(di) = pst_find_db(st, prov) else { return PST_E_TYPE_NO_EXISTS }
+    let .Some(ti) = pst_find_type(st.pst_dbs[di], key, ty) else { return PST_E_TYPE_NO_EXISTS }
+    if pst_find_subtype(st.pst_dbs[di].types[ti], sub).is_some() { PST_E_OK } else { PST_E_TYPE_NO_EXISTS }
+}
+
+pub fn pst_enum_types(
+    mut st: CryptoSec1State,
+    this_va: u64,
+    key: u32,
+    ppenum: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let .Some(prov) = pst_obj_provider(st, this_va, PST_KIND_PSTORE) else { return E_INVALIDARG }
+    if !pst_is_valid_key(key) { return E_INVALIDARG }
+    if ppenum == 0u64 || !accessible_bytes(ppenum, 8u64, true) { return E_POINTER }
+    let list: Vec<Guid> = []
+    if pst_find_db(st, prov) is .Some(di) {
+        for i in 0u64..st.pst_dbs[di].types.len() {
+            if st.pst_dbs[di].types[i].key == key { list.push(st.pst_dbs[di].types[i].id) }
+        }
+    }
+    sort_guids(mut list)
+    let obj = pst_new_enum_types(mut st, move list, 0u64)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    wr_u64(ppenum, obj)
+    PST_E_OK
+}
+
+pub fn pst_enum_subtypes(
+    mut st: CryptoSec1State,
+    this_va: u64,
+    key: u32,
+    p_type: u64,
+    ppenum: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let .Some(prov) = pst_obj_provider(st, this_va, PST_KIND_PSTORE) else { return E_INVALIDARG }
+    if !pst_is_valid_key(key) { return E_INVALIDARG }
+    if ppenum == 0u64 { return E_POINTER }
+    pst_wr_null(ppenum)
+    let .Some(ty) = read_guid_opt(p_type) else { return E_INVALIDARG }
+    let .Some(di) = pst_find_db(st, prov) else { return PST_E_TYPE_NO_EXISTS }
+    let .Some(ti) = pst_find_type(st.pst_dbs[di], key, ty) else { return PST_E_TYPE_NO_EXISTS }
+    let list: Vec<Guid> = []
+    for i in 0u64..st.pst_dbs[di].types[ti].subtypes.len() {
+        list.push(st.pst_dbs[di].types[ti].subtypes[i].id)
+    }
+    sort_guids(mut list)
+    let obj = pst_new_enum_types(mut st, move list, 0u64)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    wr_u64(ppenum, obj)
+    PST_E_OK
+}
+
+pub fn pst_delete_item(
+    mut st: CryptoSec1State,
+    this_va: u64,
+    key: u32,
+    p_type: u64,
+    p_sub: u64,
+    sz_name: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec1Host } {
+    let .Some(prov) = pst_obj_provider(st, this_va, PST_KIND_PSTORE) else { return E_INVALIDARG }
+    if !pst_is_valid_key(key) || sz_name == 0u64 { return E_INVALIDARG }
+    let .Some(ty) = read_guid_opt(p_type) else { return E_INVALIDARG }
+    let .Some(sub) = read_guid_opt(p_sub) else { return E_INVALIDARG }
+    let .Some(name) = read_wide_str_checked(sz_name, MAX_STRING_UNITS) else { return E_INVALIDARG }
+    let .Some(di) = pst_find_db(st, prov) else { return PST_E_TYPE_NO_EXISTS }
+    let .Some(ti) = pst_find_type(st.pst_dbs[di], key, ty) else { return PST_E_TYPE_NO_EXISTS }
+    let .Some(si) = pst_find_subtype(st.pst_dbs[di].types[ti], sub) else { return PST_E_TYPE_NO_EXISTS }
+    let .Some(ii) = pst_find_item(st.pst_dbs[di].types[ti].subtypes[si], name) else {
+        return PST_E_ITEM_NO_ITEM
+    }
+    let removed = try { st.pst_dbs[di].types[ti].subtypes[si].items.remove(ii)? } catch { std.NotFound { .. } => return PST_E_ITEM_NO_ITEM }
+    let buf = move removed.data
+    crypto_secure_zero(mut buf)
+    PST_E_OK
+}
+
+pub fn pst_read_item(
+    mut st: CryptoSec1State,
+    this_va: u64,
+    key: u32,
+    p_type: u64,
+    p_sub: u64,
+    sz_name: u64,
+    pcb_data: u64,
+    ppb_data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec1Host } {
+    let .Some(prov) = pst_obj_provider(st, this_va, PST_KIND_PSTORE) else { return E_INVALIDARG }
+    if !pst_is_valid_key(key) || sz_name == 0u64 || pcb_data == 0u64 || ppb_data == 0u64
+        || !accessible_bytes(pcb_data, 4u64, true)
+        || !accessible_bytes(ppb_data, 8u64, true)
+    {
+        return E_INVALIDARG
+    }
+    wr_u32(pcb_data, 0u32)
+    wr_u64(ppb_data, 0u64)
+    let .Some(ty) = read_guid_opt(p_type) else { return E_INVALIDARG }
+    let .Some(sub) = read_guid_opt(p_sub) else { return E_INVALIDARG }
+    let .Some(name) = read_wide_str_checked(sz_name, MAX_STRING_UNITS) else { return E_INVALIDARG }
+    let .Some(di) = pst_find_db(st, prov) else { return PST_E_TYPE_NO_EXISTS }
+    let .Some(ti) = pst_find_type(st.pst_dbs[di], key, ty) else { return PST_E_TYPE_NO_EXISTS }
+    let .Some(si) = pst_find_subtype(st.pst_dbs[di].types[ti], sub) else { return PST_E_TYPE_NO_EXISTS }
+    let .Some(ii) = pst_find_item(st.pst_dbs[di].types[ti].subtypes[si], name) else {
+        return PST_E_ITEM_NO_ITEM
+    }
+    let data = vec_from_slice(st.pst_dbs[di].types[ti].subtypes[si].items[ii].data)
+    let buf = alloc_co_task(mut st, max_u64(data.len(), 1u64), false)
+    if buf == 0u64 {
+        crypto_secure_zero(mut data)
+        return E_OUTOFMEMORY
+    }
+    wr_bytes(buf, data)
+    let n = low_u32(data.len())
+    crypto_secure_zero(mut data)
+    wr_u32(pcb_data, n)
+    wr_u64(ppb_data, buf)
+    PST_E_OK
+}
+
+pub fn pst_write_item(
+    mut st: CryptoSec1State,
+    this_va: u64,
+    key: u32,
+    p_type: u64,
+    p_sub: u64,
+    sz_name: u64,
+    cb_data: u32,
+    pb_data: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec1Host } {
+    let .Some(prov) = pst_obj_provider(st, this_va, PST_KIND_PSTORE) else { return E_INVALIDARG }
+    if !pst_is_valid_key(key) || sz_name == 0u64
+        || (cb_data > 0u32 && (pb_data == 0u64 || cb_data > MAX_PST_DATA_BYTES
+            || !accessible_bytes(pb_data, cb_data.to_u64(), false)))
+    {
+        return E_INVALIDARG
+    }
+    let .Some(ty) = read_guid_opt(p_type) else { return E_INVALIDARG }
+    let .Some(sub) = read_guid_opt(p_sub) else { return E_INVALIDARG }
+    let .Some(name) = read_wide_str_checked(sz_name, MAX_STRING_UNITS) else { return E_INVALIDARG }
+    let bytes: Vec<u8> = if cb_data == 0u32 { [] } else { rd_bytes(pb_data, cb_data.to_u64()) }
+    let .Some(di) = pst_find_db(st, prov) else {
+        crypto_secure_zero(mut bytes)
+        return PST_E_TYPE_NO_EXISTS
+    }
+    let .Some(ti) = pst_find_type(st.pst_dbs[di], key, ty) else {
+        crypto_secure_zero(mut bytes)
+        return PST_E_TYPE_NO_EXISTS
+    }
+    let .Some(si) = pst_find_subtype(st.pst_dbs[di].types[ti], sub) else {
+        crypto_secure_zero(mut bytes)
+        return PST_E_TYPE_NO_EXISTS
+    }
+    if pst_find_item(st.pst_dbs[di].types[ti].subtypes[si], name) is .Some(ii) {
+        if (dw_flags & PST_NO_OVERWRITE) != 0u32 {
+            crypto_secure_zero(mut bytes)
+            return PST_E_ITEM_EXISTS
+        }
+        let old = std.mem.replace(mut st.pst_dbs[di].types[ti].subtypes[si].items[ii].data, move bytes)
+        crypto_secure_zero(mut old)
+        return PST_E_OK
+    }
+    st.pst_dbs[di].types[ti].subtypes[si].items.push(PstItemEntry {
+        name: move name
+        data: move bytes
+        is_open: false
+    })
+    PST_E_OK
+}
+
+pub fn pst_open_close_item(
+    mut st: CryptoSec1State,
+    this_va: u64,
+    key: u32,
+    p_type: u64,
+    p_sub: u64,
+    sz_name: u64,
+    is_open: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let .Some(prov) = pst_obj_provider(st, this_va, PST_KIND_PSTORE) else { return E_INVALIDARG }
+    if !pst_is_valid_key(key) || sz_name == 0u64 { return E_INVALIDARG }
+    let .Some(ty) = read_guid_opt(p_type) else { return E_INVALIDARG }
+    let .Some(sub) = read_guid_opt(p_sub) else { return E_INVALIDARG }
+    let .Some(name) = read_wide_str_checked(sz_name, MAX_STRING_UNITS) else { return E_INVALIDARG }
+    let .Some(di) = pst_find_db(st, prov) else { return PST_E_TYPE_NO_EXISTS }
+    let .Some(ti) = pst_find_type(st.pst_dbs[di], key, ty) else { return PST_E_TYPE_NO_EXISTS }
+    let .Some(si) = pst_find_subtype(st.pst_dbs[di].types[ti], sub) else { return PST_E_TYPE_NO_EXISTS }
+    if pst_find_item(st.pst_dbs[di].types[ti].subtypes[si], name) is .Some(ii) {
+        st.pst_dbs[di].types[ti].subtypes[si].items[ii].is_open = is_open
+        PST_E_OK
+    } else if is_open {
+        PST_E_ITEM_NO_ITEM
+    } else {
+        PST_E_OK
+    }
+}
+
+pub fn pst_enum_items(
+    mut st: CryptoSec1State,
+    this_va: u64,
+    key: u32,
+    p_type: u64,
+    p_sub: u64,
+    ppenum: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let .Some(prov) = pst_obj_provider(st, this_va, PST_KIND_PSTORE) else { return E_INVALIDARG }
+    if !pst_is_valid_key(key) { return E_INVALIDARG }
+    if ppenum == 0u64 { return E_POINTER }
+    pst_wr_null(ppenum)
+    let .Some(ty) = read_guid_opt(p_type) else { return E_INVALIDARG }
+    let .Some(sub) = read_guid_opt(p_sub) else { return E_INVALIDARG }
+    let .Some(di) = pst_find_db(st, prov) else { return PST_E_TYPE_NO_EXISTS }
+    let .Some(ti) = pst_find_type(st.pst_dbs[di], key, ty) else { return PST_E_TYPE_NO_EXISTS }
+    let .Some(si) = pst_find_subtype(st.pst_dbs[di].types[ti], sub) else { return PST_E_TYPE_NO_EXISTS }
+    let list: Vec<str> = []
+    for i in 0u64..st.pst_dbs[di].types[ti].subtypes[si].items.len() {
+        list.push(st.pst_dbs[di].types[ti].subtypes[si].items[i].name.clone())
+    }
+    sort_strs(mut list)
+    let obj = pst_new_enum_items(mut st, move list, 0u64)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    wr_u64(ppenum, obj)
+    PST_E_OK
+}
+
+// ---------------------------------------------------------------------------
+// IClassFactory
+// ---------------------------------------------------------------------------
+
+pub fn pst_cf_create_instance(
+    mut st: CryptoSec1State,
+    this_va: u64,
+    p_unk_outer: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if ppv == 0u64 { return E_POINTER }
+    pst_wr_null(ppv)
+    let .Some(prov) = pst_obj_provider(st, this_va, PST_KIND_CLASS_FACTORY) else { return E_INVALIDARG }
+    if p_unk_outer != 0u64 { return CLASS_E_NOAGGREGATION }
+    let obj = pst_new_pstore(mut st, prov)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    let hr = pst_com_qi(mut st, obj, riid, ppv)
+    let _ = pst_com_release(mut st, obj)
+    hr
+}
+
+pub fn pst_cf_lock_server(mut st: CryptoSec1State, f_lock: i32) -> i32 {
+    if f_lock != WIN32_FALSE {
+        st.pst_server_locks = sat_add32(st.pst_server_locks, 1u32)
+    } else if st.pst_server_locks > 0u32 {
+        st.pst_server_locks -= 1u32
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Exported `pstorec.dll` entry points (7)
+// ---------------------------------------------------------------------------
+
+pub fn pstore_create_instance(
+    mut st: CryptoSec1State,
+    pp_provider: u64,
+    p_provider_id: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if pp_provider == 0u64 { return E_POINTER }
+    pst_wr_null(pp_provider)
+    let id = read_guid_opt(p_provider_id) ?? MS_BASE_PSTPROVIDER_ID
+    let obj = pst_new_pstore(mut st, id)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    wr_u64(pp_provider, obj)
+    S_OK
+}
+
+pub fn pstore_enum_providers(
+    mut st: CryptoSec1State,
+    ppenum: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if ppenum == 0u64 { return E_POINTER }
+    pst_wr_null(ppenum)
+    let list: Vec<PstProviderPair> = []
+    list.push(PstProviderPair { id: MS_BASE_PSTPROVIDER_ID, name: BASE_PROVIDER_NAME })
+    let obj = pst_new_enum_providers(mut st, move list, 0u64)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    wr_u64(ppenum, obj)
+    S_OK
+}
+
+pub fn pstore_dll_get_class_object(
+    mut st: CryptoSec1State,
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if ppv == 0u64 { return E_POINTER }
+    pst_wr_null(ppv)
+    let .Some(clsid) = read_guid_opt(rclsid) else { return CLASS_E_CLASSNOTAVAILABLE }
+    if clsid != CLSID_CPSTORE
+        && clsid != CLSID_PSTORE_ALT
+        && clsid != MS_BASE_PSTPROVIDER_ID
+        && clsid != IID_IPSTORE
+    {
+        return CLASS_E_CLASSNOTAVAILABLE
+    }
+    let cf = pst_new_cf(mut st, MS_BASE_PSTPROVIDER_ID)
+    if cf == 0u64 { return E_OUTOFMEMORY }
+    let hr = pst_com_qi(mut st, cf, riid, ppv)
+    let _ = pst_com_release(mut st, cf)
+    hr
+}
+
+pub fn pstore_dll_can_unload_now(st: CryptoSec1State) -> i32 {
+    if st.pst_live_objects == 0u32 && st.pst_server_locks == 0u32 { S_OK } else { S_FALSE }
+}

@@ -1,0 +1,407 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{capi2032,cryptbase,cryptui,initpki,
+// mssign32,mssip32,pstorec,rsaenh,scarddlg,slbcsp,wldp}.rs and cryptui/*.rs.
+// Derived from Wine 11.23 (LGPL-2.1-or-later). Copyright the Wine project authors.
+
+/// Fail-closed host bridge service `CryptoSec1Host` (default `.Unavailable`)
+/// decoupling `win32_t3_crypto_sec_1` from guest memory probing, guest
+/// callbacks, shared allocators, legacy CommonCrypto ciphers/MD4 (zero
+/// hand-rolled crypto, zero `std.crypto`), CAPI 1.0 (`advapi32`/`cryptsp`),
+/// VFS, registry, loader, COM (`ole32`), `crypt32`, and modal `user32` UI.
+namespace win32_t3_crypto_sec_1
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostBool {
+    pub ok: bool = false
+    pub err: u32 = ERROR_NOT_SUPPORTED
+}
+
+pub fn HostBool.success() -> HostBool { HostBool { ok: true, err: 0u32 } }
+pub fn HostBool.fail(err: u32) -> HostBool { HostBool { ok: false, err } }
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostU32 {
+    pub ok: bool = false
+    pub err: u32 = ERROR_NOT_SUPPORTED
+    pub val: u32 = 0u32
+}
+
+pub fn HostU32.success(val: u32) -> HostU32 { HostU32 { ok: true, err: 0u32, val } }
+pub fn HostU32.fail(err: u32) -> HostU32 { HostU32 { ok: false, err, val: 0u32 } }
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostU64 {
+    pub ok: bool = false
+    pub err: u32 = ERROR_NOT_SUPPORTED
+    pub val: u64 = 0u64
+}
+
+pub fn HostU64.success(val: u64) -> HostU64 { HostU64 { ok: true, err: 0u32, val } }
+pub fn HostU64.fail(err: u32) -> HostU64 { HostU64 { ok: false, err, val: 0u64 } }
+
+@derive(Eq, Show)
+pub struct HostBytes {
+    pub ok: bool
+    pub err: u32
+    pub data: Vec<u8>
+}
+
+pub fn HostBytes.success(move data: Vec<u8>) -> HostBytes {
+    HostBytes { ok: true, err: 0u32, data: move data }
+}
+
+pub fn HostBytes.fail(err: u32) -> HostBytes {
+    HostBytes { ok: false, err, data: [] }
+}
+
+@derive(Eq, Show)
+pub struct HostRegValue {
+    pub ok: bool
+    pub err: u32
+    pub val_type: u32
+    pub data: Vec<u8>
+}
+
+pub fn HostRegValue.fail(err: u32) -> HostRegValue {
+    HostRegValue { ok: false, err, val_type: 0u32, data: [] }
+}
+
+@derive(Eq, Show)
+pub struct HostPinnedDll {
+    pub ok: bool
+    pub err: u32
+    pub pin_id: u64
+    pub disk_path: str
+    pub dev: u64
+    pub ino: u64
+    pub bytes: Vec<u8>
+}
+
+pub fn HostPinnedDll.fail(err: u32) -> HostPinnedDll {
+    HostPinnedDll { ok: false, err, pin_id: 0u64, disk_path: "", dev: 0u64, ino: 0u64, bytes: [] }
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostOidAddr {
+    pub ok: bool = false
+    pub pfn: u64 = 0u64
+    pub h_addr: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostWinInfo {
+    pub exists: bool = false
+    pub tid: u64 = 0u64
+    pub destroying: bool = false
+    pub native_control: bool = false
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostRect {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+/// Decoupled host hook service for `win32_t3_crypto_sec_1`.
+pub service CryptoSec1Host default CryptoSec1Host.Unavailable {
+    // -- Guest memory validation & callback invocation --
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn is_valid_callback(addr: u64) -> bool
+    fn is_valid_dialog_proc(addr: u64) -> bool
+    fn is_valid_com_method(addr: u64) -> bool
+    fn can_invoke_guest_hooks() -> bool
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+
+    // -- Shared guest allocators (return 0 to use local owned GuestHeap) --
+    fn heap_alloc(size: u64, zero: bool) -> u64
+    fn heap_free(ptr: u64) -> bool
+    fn heap_is_ours(ptr: u64) -> bool
+    fn co_task_mem_alloc(size: u64) -> u64
+    fn co_task_mem_free(ptr: u64) -> bool
+    fn local_alloc(size: u64, zero: bool) -> u64
+    fn local_free(ptr: u64) -> bool
+
+    // -- Legacy CommonCrypto primitives (zero hand-rolled crypto) --
+    /// Single 8-byte 56-bit DES ECB block (`key` is 7 raw bytes, bit-packed).
+    fn des_block(encrypt: bool, key: [u8; 7], block: [u8; 8]) -> Option<[u8; 8]>
+    /// Legacy 16-byte MD4 digest (`SystemFunction007`/`010`/`011`).
+    fn md4_hash(data: [u8]) -> Option<[u8; 16]>
+    /// Legacy RC4 stream transform (`SystemFunction032`/`033`).
+    fn rc4_crypt(key: [u8], data: [u8]) -> Option<Vec<u8>>
+    /// `RtlEncryptMemory`/`RtlDecryptMemory` (`SystemFunction040`/`041`, 3DES-CBC).
+    fn rtl_crypt_memory(encrypt: bool, flags: u32, data: [u8]) -> Result<Vec<u8>, i32>
+
+    // -- CAPI 1.0 (`advapi32` / `cryptsp`) --
+    fn capi_check_prov(h_prov: u64) -> bool
+    fn capi_acquire_context_a(ph_prov: u64, container: u64, provider: u64, prov_type: u32, flags: u32) -> HostBool
+    fn capi_acquire_context_w(container: u64, provider: u64, prov_type: u32, flags: u32) -> HostU64
+    fn capi_acquire_context_a_handle(container: u64, provider: u64, prov_type: u32, flags: u32) -> HostU64
+    fn capi_release_context(h_prov: u64, flags: u32) -> HostBool
+    fn capi_gen_random(h_prov: u64, len: u32, buf: u64) -> HostBool
+    fn capi_create_hash(h_prov: u64, alg_id: u32, h_key: u64, flags: u32, ph_hash: u64) -> HostBool
+    fn capi_hash_data(h_hash: u64, data: u64, len: u32, flags: u32) -> HostBool
+    fn capi_hash_session_key(h_hash: u64, h_key: u64, flags: u32) -> HostBool
+    fn capi_get_hash_param(h_hash: u64, param: u32, data: u64, pdw_len: u64, flags: u32) -> HostBool
+    fn capi_set_hash_param(h_hash: u64, param: u32, data: u64, flags: u32) -> HostBool
+    fn capi_destroy_hash(h_hash: u64) -> HostBool
+    fn capi_duplicate_hash(h_hash: u64, reserved: u64, flags: u32, ph_hash: u64) -> HostBool
+    fn capi_gen_key(h_prov: u64, alg_id: u32, flags: u32, ph_key: u64) -> HostBool
+    fn capi_derive_key(h_prov: u64, alg_id: u32, h_base: u64, flags: u32, ph_key: u64) -> HostBool
+    fn capi_import_key(h_prov: u64, data: u64, len: u32, h_pub: u64, flags: u32, ph_key: u64) -> HostBool
+    fn capi_import_key_bytes(h_prov: u64, blob: [u8], h_pub: u64, flags: u32) -> HostU64
+    fn capi_export_key(h_key: u64, h_pub: u64, blob_type: u32, flags: u32, data: u64, pdw_len: u64) -> HostBool
+    fn capi_export_key_bytes(h_key: u64, h_pub: u64, blob_type: u32, flags: u32) -> HostBytes
+    fn capi_destroy_key(h_key: u64) -> HostBool
+    fn capi_duplicate_key(h_key: u64, reserved: u64, flags: u32, ph_key: u64) -> HostBool
+    fn capi_encrypt(h_key: u64, h_hash: u64, final_blk: i32, flags: u32, data: u64, pdw_len: u64, buf_len: u32) -> HostBool
+    fn capi_decrypt(h_key: u64, h_hash: u64, final_blk: i32, flags: u32, data: u64, pdw_len: u64) -> HostBool
+    fn capi_sign_hash_w(h_hash: u64, key_spec: u32, desc: u64, flags: u32, sig: u64, pdw_len: u64) -> HostBool
+    fn capi_verify_signature_w(h_hash: u64, sig: u64, sig_len: u32, h_pub: u64, desc: u64, flags: u32) -> HostBool
+    fn capi_get_prov_param(h_prov: u64, param: u32, data: u64, pdw_len: u64, flags: u32) -> HostBool
+    fn capi_set_prov_param(h_prov: u64, param: u32, data: u64, flags: u32) -> HostBool
+    fn capi_get_key_param(h_key: u64, param: u32, data: u64, pdw_len: u64, flags: u32) -> HostBool
+    fn capi_set_key_param(h_key: u64, param: u32, data: u64, flags: u32) -> HostBool
+    fn capi_get_user_key(h_prov: u64, key_spec: u32, ph_key: u64) -> HostBool
+    fn capi_get_user_key_handle(h_prov: u64, key_spec: u32) -> HostU64
+
+    // -- VFS, registry, env, loader, handles --
+    fn read_vfs_file(win_path: str) -> HostBytes
+    fn write_vfs_file(win_path: str, data: [u8]) -> HostBool
+    fn reg_query_hklm(subkey: str, value_name: str) -> HostRegValue
+    fn expand_env_strings(raw: str) -> Option<str>
+    fn resolve_and_pin_guest_dll(expanded: str) -> HostPinnedDll
+    fn unpin_guest_dll(pin_id: u64)
+    fn get_module_handle_w(name: str) -> u64
+    fn load_library_w(path: str) -> HostU64
+    fn free_library(hmod: u64)
+    fn get_proc_address(hmod: u64, proc_name: str) -> HostU64
+    fn module_is_live_guest_dll(hmod: u64) -> bool
+    fn module_matches_identity(hmod: u64, dev: u64, ino: u64) -> bool
+    fn is_same_image_callback(hmod: u64, proc_va: u64) -> bool
+    fn find_dialog_resource(hinst: u64, res_id_or_name: u64, name_str: str, ansi: bool) -> bool
+    fn close_handle(h: u64)
+
+    // -- COM (`ole32`) --
+    fn co_initialize() -> i32
+    fn co_uninitialize()
+    fn co_create_instance(clsid: Guid, clsctx: u32, iid: Guid) -> Result<u64, i32>
+
+    // -- `crypt32` --
+    fn cert_open_store_system(store_name: str, encoding: u32, loc_flags: u32) -> HostU64
+    fn cert_open_store_pkcs7(blob: [u8]) -> u64
+    fn cert_open_store_msg(h_msg: u64) -> u64
+    fn cert_close_store(h_store: u64, flags: u32)
+    fn cert_duplicate_store(h_store: u64) -> u64
+    fn cert_is_owned_store(h_store: u64) -> bool
+    fn cert_create_context(encoding: u32, der: [u8]) -> u64
+    fn cert_duplicate_context(cert: u64) -> u64
+    fn cert_free_context(cert: u64)
+    fn cert_is_owned_context(cert: u64) -> bool
+    fn cert_add_context_to_store(h_store: u64, cert: u64, disp: u32) -> HostBool
+    fn cert_delete_from_store(cert: u64)
+    fn cert_enum_in_store(h_store: u64, prev: u64) -> u64
+    fn cert_duplicate_crl(crl: u64) -> u64
+    fn cert_free_crl(crl: u64)
+    fn cert_duplicate_ctl(ctl: u64) -> u64
+    fn cert_free_ctl(ctl: u64)
+    fn cert_find_extension_bytes(oid: str, c_ext: u32, rg_ext: u64) -> Option<Vec<u8>>
+    fn cert_decode_basic_constraints2_ca(der: [u8]) -> Option<bool>
+    fn cert_compare_names_eq(blob_a: u64, blob_b: u64) -> bool
+    fn crypt_binary_to_base64_header(data: [u8]) -> Option<Vec<u8>>
+    fn crypt_base64_any_to_binary(raw: [u8]) -> Option<Vec<u8>>
+    fn pfx_import_cert_store(pfx: [u8], password_va: u64, flags: u32) -> u64
+    fn crypt_msg_duplicate(h_msg: u64) -> u64
+    fn crypt_msg_close(h_msg: u64)
+    fn cert_enum_properties(cert: u64, prev: u32) -> u32
+    fn cert_get_property(cert: u64, prop_id: u32) -> Option<Vec<u8>>
+    fn cert_set_property_wide(cert: u64, prop_id: u32, text: Option<str>) -> bool
+    fn cert_get_simple_name(cert: u64, issuer: bool) -> str
+    fn cert_name_to_x500_str(blob_va: u64) -> str
+    fn cert_matches_eku(cert: u64, target_oid: str) -> bool
+    fn oid_init_function_set(name: str) -> u64
+    fn oid_get_default_address(h_set: u64, dll_name: Option<str>, h_addr_in: u64) -> HostOidAddr
+    fn oid_free_address(h_addr: u64)
+    fn oid_get_default_dll_list(h_set: u64) -> Vec<str>
+
+    // -- `user32` / modal dialog & thread --
+    fn current_thread_id() -> u64
+    fn is_interactive() -> bool
+    fn has_modal_driver() -> bool
+    fn ensure_common_ui_init()
+    fn get_desktop_window() -> u64
+    fn is_window(hwnd: u64) -> bool
+    fn get_window_info(hwnd: u64) -> HostWinInfo
+    fn mark_window_msgbox(hwnd: u64)
+    fn is_window_enabled(hwnd: u64) -> bool
+    fn enable_window(hwnd: u64, enable: bool)
+    fn show_window(hwnd: u64, cmd: i32)
+    fn move_window(hwnd: u64, x: i32, y: i32, w: i32, h: i32, repaint: bool)
+    fn destroy_window(hwnd: u64)
+    fn set_focus(hwnd: u64)
+    fn get_dlg_item(hwnd: u64, id: i32) -> u64
+    fn set_dlg_item_text_w(hwnd: u64, id: i32, text: str)
+    fn get_dlg_item_text_w(hwnd: u64, id: i32) -> str
+    fn send_dlg_item_message_w(hwnd: u64, id: i32, msg: u32, wp: u64, lp: i64) -> i64
+    fn send_dlg_item_str_w(hwnd: u64, id: i32, msg: u32, wp: u64, text: str) -> i64
+    fn send_message_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64
+    fn send_message_str_w(hwnd: u64, msg: u32, wp: u64, text: str) -> i64
+    fn post_message_w(hwnd: u64, msg: u32, wp: u64, lp: i64)
+    fn check_radio_button(hwnd: u64, first: i32, last: i32, check: i32)
+    fn is_dlg_button_checked(hwnd: u64, id: i32) -> u32
+    fn end_dialog(hwnd: u64, result: i64)
+    fn map_dialog_rect(hwnd: u64, r: HostRect) -> Option<HostRect>
+    fn get_window_long_ptr_w(hwnd: u64, idx: i32) -> i64
+    fn set_window_long_ptr_w(hwnd: u64, idx: i32, val: i64)
+    fn load_icon_w(icon_id: u64) -> u64
+    fn dialog_box_indirect_param_w(tmpl_va: u64, owner: u64, dlg_proc: u64, lparam: i64) -> i64
+    fn create_dialog_indirect_param(hinst: u64, tmpl_va: u64, parent: u64, dlg_proc: u64, lparam: i64, ansi: bool) -> u64
+    fn create_dialog_param(hinst: u64, res_id: u64, name_str: str, parent: u64, dlg_proc: u64, lparam: i64, ansi: bool) -> u64
+}
+
+/// Fail-closed default `CryptoSec1Host` layer when no host is wired.
+pub layer CryptoSec1Host.Unavailable: CryptoSec1Host {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn is_valid_callback(_addr: u64) -> bool { false }
+    fn is_valid_dialog_proc(_addr: u64) -> bool { false }
+    fn is_valid_com_method(_addr: u64) -> bool { false }
+    fn can_invoke_guest_hooks() -> bool { false }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+
+    fn heap_alloc(_size: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn heap_is_ours(_ptr: u64) -> bool { false }
+    fn co_task_mem_alloc(_size: u64) -> u64 { 0u64 }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn local_alloc(_size: u64, _zero: bool) -> u64 { 0u64 }
+    fn local_free(_ptr: u64) -> bool { false }
+
+    fn des_block(_encrypt: bool, _key: [u8; 7], _block: [u8; 8]) -> Option<[u8; 8]> { .None }
+    fn md4_hash(_data: [u8]) -> Option<[u8; 16]> { .None }
+    fn rc4_crypt(_key: [u8], _data: [u8]) -> Option<Vec<u8>> { .None }
+    fn rtl_crypt_memory(_encrypt: bool, _flags: u32, _data: [u8]) -> Result<Vec<u8>, i32> {
+        .Err(STATUS_NOT_IMPLEMENTED)
+    }
+
+    fn capi_check_prov(_h_prov: u64) -> bool { false }
+    fn capi_acquire_context_a(_ph: u64, _c: u64, _p: u64, _pt: u32, _f: u32) -> HostBool { HostBool.fail(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn capi_acquire_context_w(_c: u64, _p: u64, _pt: u32, _f: u32) -> HostU64 { HostU64.fail(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn capi_acquire_context_a_handle(_c: u64, _p: u64, _pt: u32, _f: u32) -> HostU64 { HostU64.fail(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn capi_release_context(_h: u64, _f: u32) -> HostBool { HostBool.fail(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn capi_gen_random(_h: u64, _l: u32, _b: u64) -> HostBool { HostBool.fail(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn capi_create_hash(_hp: u64, _a: u32, _hk: u64, _f: u32, _ph: u64) -> HostBool { HostBool.fail(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn capi_hash_data(_hh: u64, _d: u64, _l: u32, _f: u32) -> HostBool { HostBool.fail(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn capi_hash_session_key(_hh: u64, _hk: u64, _f: u32) -> HostBool { HostBool.fail(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn capi_get_hash_param(_hh: u64, _p: u32, _d: u64, _pl: u64, _f: u32) -> HostBool { HostBool.fail(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn capi_set_hash_param(_hh: u64, _p: u32, _d: u64, _f: u32) -> HostBool { HostBool.fail(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn capi_destroy_hash(_hh: u64) -> HostBool { HostBool.fail(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn capi_duplicate_hash(_hh: u64, _r: u64, _f: u32, _ph: u64) -> HostBool { HostBool.fail(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn capi_gen_key(_hp: u64, _a: u32, _f: u32, _pk: u64) -> HostBool { HostBool.fail(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn capi_derive_key(_hp: u64, _a: u32, _hb: u64, _f: u32, _pk: u64) -> HostBool { HostBool.fail(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn capi_import_key(_hp: u64, _d: u64, _l: u32, _hpub: u64, _f: u32, _pk: u64) -> HostBool { HostBool.fail(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn capi_import_key_bytes(_hp: u64, _b: [u8], _hpub: u64, _f: u32) -> HostU64 { HostU64.fail(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn capi_export_key(_hk: u64, _hpub: u64, _bt: u32, _f: u32, _d: u64, _pl: u64) -> HostBool { HostBool.fail(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn capi_export_key_bytes(_hk: u64, _hpub: u64, _bt: u32, _f: u32) -> HostBytes { HostBytes.fail(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn capi_destroy_key(_hk: u64) -> HostBool { HostBool.fail(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn capi_duplicate_key(_hk: u64, _r: u64, _f: u32, _pk: u64) -> HostBool { HostBool.fail(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn capi_encrypt(_hk: u64, _hh: u64, _fin: i32, _f: u32, _d: u64, _pl: u64, _bl: u32) -> HostBool { HostBool.fail(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn capi_decrypt(_hk: u64, _hh: u64, _fin: i32, _f: u32, _d: u64, _pl: u64) -> HostBool { HostBool.fail(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn capi_sign_hash_w(_hh: u64, _ks: u32, _desc: u64, _f: u32, _s: u64, _pl: u64) -> HostBool { HostBool.fail(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn capi_verify_signature_w(_hh: u64, _s: u64, _sl: u32, _hpub: u64, _desc: u64, _f: u32) -> HostBool { HostBool.fail(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn capi_get_prov_param(_hp: u64, _p: u32, _d: u64, _pl: u64, _f: u32) -> HostBool { HostBool.fail(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn capi_set_prov_param(_hp: u64, _p: u32, _d: u64, _f: u32) -> HostBool { HostBool.fail(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn capi_get_key_param(_hk: u64, _p: u32, _d: u64, _pl: u64, _f: u32) -> HostBool { HostBool.fail(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn capi_set_key_param(_hk: u64, _p: u32, _d: u64, _f: u32) -> HostBool { HostBool.fail(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn capi_get_user_key(_hp: u64, _ks: u32, _pk: u64) -> HostBool { HostBool.fail(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn capi_get_user_key_handle(_hp: u64, _ks: u32) -> HostU64 { HostU64.fail(ERROR_CALL_NOT_IMPLEMENTED) }
+
+    fn read_vfs_file(_win_path: str) -> HostBytes { HostBytes.fail(ERROR_FILE_NOT_FOUND) }
+    fn write_vfs_file(_win_path: str, _data: [u8]) -> HostBool { HostBool.fail(ERROR_ACCESS_DENIED) }
+    fn reg_query_hklm(_subkey: str, _value_name: str) -> HostRegValue { HostRegValue.fail(ERROR_FILE_NOT_FOUND) }
+    fn expand_env_strings(_raw: str) -> Option<str> { .None }
+    fn resolve_and_pin_guest_dll(_expanded: str) -> HostPinnedDll { HostPinnedDll.fail(ERROR_MOD_NOT_FOUND) }
+    fn unpin_guest_dll(_pin_id: u64) {}
+    fn get_module_handle_w(_name: str) -> u64 { 0u64 }
+    fn load_library_w(_path: str) -> HostU64 { HostU64.fail(ERROR_MOD_NOT_FOUND) }
+    fn free_library(_hmod: u64) {}
+    fn get_proc_address(_hmod: u64, _proc_name: str) -> HostU64 { HostU64.fail(ERROR_PROC_NOT_FOUND) }
+    fn module_is_live_guest_dll(_hmod: u64) -> bool { false }
+    fn module_matches_identity(_hmod: u64, _dev: u64, _ino: u64) -> bool { false }
+    fn is_same_image_callback(_hmod: u64, _proc_va: u64) -> bool { false }
+    fn find_dialog_resource(_hinst: u64, _res_id: u64, _name_str: str, _ansi: bool) -> bool { false }
+    fn close_handle(_h: u64) {}
+
+    fn co_initialize() -> i32 { E_NOTIMPL }
+    fn co_uninitialize() {}
+    fn co_create_instance(_clsid: Guid, _clsctx: u32, _iid: Guid) -> Result<u64, i32> { .Err(CLASS_E_CLASSNOTAVAILABLE) }
+
+    fn cert_open_store_system(_n: str, _e: u32, _l: u32) -> HostU64 { HostU64.fail(ERROR_NOT_SUPPORTED) }
+    fn cert_open_store_pkcs7(_blob: [u8]) -> u64 { 0u64 }
+    fn cert_open_store_msg(_h_msg: u64) -> u64 { 0u64 }
+    fn cert_close_store(_h_store: u64, _flags: u32) {}
+    fn cert_duplicate_store(_h_store: u64) -> u64 { 0u64 }
+    fn cert_is_owned_store(_h_store: u64) -> bool { false }
+    fn cert_create_context(_encoding: u32, _der: [u8]) -> u64 { 0u64 }
+    fn cert_duplicate_context(_cert: u64) -> u64 { 0u64 }
+    fn cert_free_context(_cert: u64) {}
+    fn cert_is_owned_context(_cert: u64) -> bool { false }
+    fn cert_add_context_to_store(_hs: u64, _c: u64, _d: u32) -> HostBool { HostBool.fail(ERROR_NOT_SUPPORTED) }
+    fn cert_delete_from_store(_cert: u64) {}
+    fn cert_enum_in_store(_hs: u64, _prev: u64) -> u64 { 0u64 }
+    fn cert_duplicate_crl(_crl: u64) -> u64 { 0u64 }
+    fn cert_free_crl(_crl: u64) {}
+    fn cert_duplicate_ctl(_ctl: u64) -> u64 { 0u64 }
+    fn cert_free_ctl(_ctl: u64) {}
+    fn cert_find_extension_bytes(_oid: str, _c: u32, _rg: u64) -> Option<Vec<u8>> { .None }
+    fn cert_decode_basic_constraints2_ca(_der: [u8]) -> Option<bool> { .None }
+    fn cert_compare_names_eq(_a: u64, _b: u64) -> bool { false }
+    fn crypt_binary_to_base64_header(_data: [u8]) -> Option<Vec<u8>> { .None }
+    fn crypt_base64_any_to_binary(_raw: [u8]) -> Option<Vec<u8>> { .None }
+    fn pfx_import_cert_store(_pfx: [u8], _pw: u64, _f: u32) -> u64 { 0u64 }
+    fn crypt_msg_duplicate(_h_msg: u64) -> u64 { 0u64 }
+    fn crypt_msg_close(_h_msg: u64) {}
+    fn cert_enum_properties(_cert: u64, _prev: u32) -> u32 { 0u32 }
+    fn cert_get_property(_cert: u64, _prop_id: u32) -> Option<Vec<u8>> { .None }
+    fn cert_set_property_wide(_cert: u64, _prop_id: u32, _text: Option<str>) -> bool { false }
+    fn cert_get_simple_name(_cert: u64, _issuer: bool) -> str { "" }
+    fn cert_name_to_x500_str(_blob_va: u64) -> str { "Unknown" }
+    fn cert_matches_eku(_cert: u64, _target_oid: str) -> bool { false }
+    fn oid_init_function_set(_name: str) -> u64 { 0u64 }
+    fn oid_get_default_address(_hs: u64, _dll: Option<str>, _ha: u64) -> HostOidAddr { HostOidAddr {} }
+    fn oid_free_address(_ha: u64) {}
+    fn oid_get_default_dll_list(_hs: u64) -> Vec<str> { [] }
+
+    fn current_thread_id() -> u64 { 1u64 }
+    fn is_interactive() -> bool { false }
+    fn has_modal_driver() -> bool { false }
+    fn ensure_common_ui_init() {}
+    fn get_desktop_window() -> u64 { 0u64 }
+    fn is_window(_hwnd: u64) -> bool { false }
+    fn get_window_info(_hwnd: u64) -> HostWinInfo { HostWinInfo {} }
+    fn mark_window_msgbox(_hwnd: u64) {}
+    fn is_window_enabled(_hwnd: u64) -> bool { false }
+    fn enable_window(_hwnd: u64, _enable: bool) {}
+    fn show_window(_hwnd: u64, _cmd: i32) {}
+    fn move_window(_hwnd: u64, _x: i32, _y: i32, _w: i32, _h: i32, _repaint: bool) {}
+    fn destroy_window(_hwnd: u64) {}
+    fn set_focus(_hwnd: u64) {}
+    fn get_dlg_item(_hwnd: u64, _id: i32) -> u64 { 0u64 }
+    fn set_dlg_item_text_w(_hwnd: u64, _id: i32, _text: str) {}
+    fn get_dlg_item_text_w(_hwnd: u64, _id: i32) -> str { "" }
+    fn send_dlg_item_message_w(_hwnd: u64, _id: i32, _msg: u32, _wp: u64, _lp: i64) -> i64 { -1i64 }
+    fn send_dlg_item_str_w(_hwnd: u64, _id: i32, _msg: u32, _wp: u64, _text: str) -> i64 { -1i64 }
+    fn send_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn send_message_str_w(_hwnd: u64, _msg: u32, _wp: u64, _text: str) -> i64 { -1i64 }
+    fn post_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) {}
+    fn check_radio_button(_hwnd: u64, _first: i32, _last: i32, _check: i32) {}
+    fn is_dlg_button_checked(_hwnd: u64, _id: i32) -> u32 { 0u32 }
+    fn end_dialog(_hwnd: u64, _result: i64) {}
+    fn map_dialog_rect(_hwnd: u64, _r: HostRect) -> Option<HostRect> { .None }
+    fn get_window_long_ptr_w(_hwnd: u64, _idx: i32) -> i64 { 0i64 }
+    fn set_window_long_ptr_w(_hwnd: u64, _idx: i32, _val: i64) {}
+    fn load_icon_w(_icon_id: u64) -> u64 { 0u64 }
+    fn dialog_box_indirect_param_w(_t: u64, _o: u64, _p: u64, _lp: i64) -> i64 { -1i64 }
+    fn create_dialog_indirect_param(_hi: u64, _t: u64, _par: u64, _p: u64, _lp: i64, _a: bool) -> u64 { 0u64 }
+    fn create_dialog_param(_hi: u64, _r: u64, _n: str, _par: u64, _p: u64, _lp: i64, _a: bool) -> u64 { 0u64 }
+}

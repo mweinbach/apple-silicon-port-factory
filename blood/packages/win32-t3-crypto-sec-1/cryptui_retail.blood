@@ -1,0 +1,556 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/cryptui/retail.rs.
+// Derived from Wine 11.23 dlls/cryptui/ (LGPL-2.1-or-later).
+// Copyright the Wine project authors.
+
+/// `cryptui.dll` retail property-sheet page & CA-context exports (9 exports):
+/// `CryptUIGetCertificatePropertiesPages{A,W}`,
+/// `CryptUIFreeCertificatePropertiesPages{A,W}`,
+/// `CryptUIGetViewSignaturesPages{A,W}`,
+/// `CryptUIFreeViewSignaturesPages{A,W}`, and `CryptUIDlgFreeCAContext`, plus
+/// their internal synthetic `pfnDlgProc` and `pfnCallback` handlers.
+namespace win32_t3_crypto_sec_1
+
+priv const CERT_PROPS_TEMPLATE_GENERAL: u64 = 0x89u64
+priv const CERT_PROPS_TEMPLATE_DETAILS: u64 = 0x9Cu64
+priv const CERT_PROPS_TEMPLATE_HIERARCHY: u64 = 0x9Fu64
+priv const CERT_PROPS_TEMPLATE_CTL: u64 = 0xA1u64
+priv const VIEW_SIG_TEMPLATE: u64 = 0x91u64
+
+priv const VIEW_SIG_CHOICE_NONE: u16 = 0u16
+priv const VIEW_SIG_CHOICE_BLOB: u16 = 1u16
+priv const VIEW_SIG_CHOICE_MSG: u16 = 2u16
+
+pub const MAX_CUI_STORES: u32 = 0x1000u32
+pub const MAX_EXT_PAGES_PER_PROVIDER: u64 = 20u64
+pub const MAX_TOTAL_EXT_PAGES: u64 = 0xFFu64
+pub const MAX_OID_PROVIDERS: u64 = 64u64
+priv const MAX_SIG_BLOB_BYTES: u32 = 16u32 * 1024u32 * 1024u32
+
+pub fn rd_propsheet_page(va: u64) -> PropSheetPageRaw needs { port_guest_mem.GuestMemSys } {
+    PropSheetPageRaw {
+        dw_size: rd_u32(va + 0x00u64)
+        dw_flags: rd_u32(va + 0x04u64)
+        h_instance: rd_u64(va + 0x08u64)
+        psz_template: rd_u64(va + 0x10u64)
+        psz_icon: rd_u64(va + 0x18u64)
+        psz_title: rd_u64(va + 0x20u64)
+        pfn_dlg_proc: rd_u64(va + 0x28u64)
+        l_param: rd_u64(va + 0x30u64)
+        pfn_callback: rd_u64(va + 0x38u64)
+        pc_ref_parent: rd_u64(va + 0x40u64)
+        psz_header_title: rd_u64(va + 0x48u64)
+        psz_header_sub_title: rd_u64(va + 0x50u64)
+        h_act_ctx: rd_u64(va + 0x58u64)
+        hbm_header: rd_u64(va + 0x60u64)
+    }
+}
+
+pub fn wr_propsheet_page(va: u64, p: PropSheetPageRaw) needs { port_guest_mem.GuestMemSys } {
+    wr_u32(va + 0x00u64, p.dw_size)
+    wr_u32(va + 0x04u64, p.dw_flags)
+    wr_u64(va + 0x08u64, p.h_instance)
+    wr_u64(va + 0x10u64, p.psz_template)
+    wr_u64(va + 0x18u64, p.psz_icon)
+    wr_u64(va + 0x20u64, p.psz_title)
+    wr_u64(va + 0x28u64, p.pfn_dlg_proc)
+    wr_u64(va + 0x30u64, p.l_param)
+    wr_u64(va + 0x38u64, p.pfn_callback)
+    wr_u64(va + 0x40u64, p.pc_ref_parent)
+    wr_u64(va + 0x48u64, p.psz_header_title)
+    wr_u64(va + 0x50u64, p.psz_header_sub_title)
+    wr_u64(va + 0x58u64, p.h_act_ctx)
+    wr_u64(va + 0x60u64, p.hbm_header)
+}
+
+pub fn cui_default_page_dlgproc(u_msg: u32) -> u64 {
+    if u_msg == WM_INITDIALOG { 1u64 } else { 0u64 }
+}
+
+pub fn cui_retail_page_callback(
+    mut st: CryptoSec1State,
+    is_view_sig: bool,
+    hwnd: u64,
+    msg: u32,
+    page_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if !accessible_bytes(page_va, PROPSHEETPAGE_SIZE, false) { return 1u64 }
+    let key = rd_u64(page_va + 0x30u64)
+    if msg == PSPCB_RELEASE {
+        let removed: Option<PageResources> = if is_view_sig {
+            st.view_sig_states.remove(key)
+        } else {
+            st.cert_props_states.remove(key)
+        }
+        if removed is .Some(owner) {
+            let cb = owner.callback
+            let data = owner.data
+            if cb != 0u64 && CryptoSec1Host.is_valid_callback(cb) {
+                let _ = CryptoSec1Host.call_guest(cb, [hwnd, msg.to_u64(), data])
+            }
+            release_page_resources(mut st, owner)
+        }
+    } else {
+        let cb: u64 = 0u64
+        let data: u64 = 0u64
+        let found = false
+        if is_view_sig {
+            if st.view_sig_states.get_view(key) is .Some(v) {
+                cb = v.callback
+                data = v.data
+                found = true
+            }
+        } else if st.cert_props_states.get_view(key) is .Some(v) {
+            cb = v.callback
+            data = v.data
+            found = true
+        }
+        if found && cb != 0u64 && CryptoSec1Host.is_valid_callback(cb) {
+            let _ = CryptoSec1Host.call_guest(cb, [hwnd, msg.to_u64(), data])
+        }
+    }
+    1u64
+}
+
+priv fn invoke_oid_provider_raw(
+    mut st: CryptoSec1State,
+    pfn: u64,
+    p_cert: u64,
+    require_hooks: bool,
+    mut out: Vec<PropSheetPageRaw>,
+) -> u32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if pfn == 0u64 || !CryptoSec1Host.is_valid_callback(pfn) { return 0u32 }
+    if require_hooks && !CryptoSec1Host.can_invoke_guest_hooks() { return 0u32 }
+    let buf_bytes = MAX_EXT_PAGES_PER_PROVIDER * PROPSHEETPAGE_SIZE
+    let scratch = state_heap_alloc(mut st, buf_bytes + 8u64, true)
+    if scratch == 0u64 { return ERROR_NOT_ENOUGH_MEMORY }
+    let count_va = scratch + buf_bytes
+    wr_u32(count_va, low_u32(MAX_EXT_PAGES_PER_PROVIDER))
+    let ok = low_i32(CryptoSec1Host.call_guest(pfn, [p_cert, scratch, count_va]) ?? 0u64)
+    let count = rd_u32(count_va).to_u64()
+    if ok == WIN32_FALSE || count == 0u64 {
+        state_heap_free(mut st, scratch)
+        return 0u32
+    }
+    if count > MAX_EXT_PAGES_PER_PROVIDER || out.len() + count > MAX_TOTAL_EXT_PAGES {
+        state_heap_free(mut st, scratch)
+        return ERROR_ARITHMETIC_OVERFLOW
+    }
+    for i in 0u64..count {
+        out.push(rd_propsheet_page(scratch + i * PROPSHEETPAGE_SIZE))
+    }
+    state_heap_free(mut st, scratch)
+    0u32
+}
+
+pub fn collect_cert_prop_ext_pages_raw(
+    mut st: CryptoSec1State,
+    p_cert: u64,
+    require_hooks: bool,
+) -> Result<Vec<PropSheetPageRaw>, u32> needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let h_set = CryptoSec1Host.oid_init_function_set(OID_CERT_PROP_PAGES_CALLBACK)
+    if h_set == 0u64 { return .Ok([]) }
+    let pages: Vec<PropSheetPageRaw> = []
+    let h_addr: u64 = 0u64
+    for _ in 0u64..MAX_OID_PROVIDERS {
+        let r = CryptoSec1Host.oid_get_default_address(h_set, .None, h_addr)
+        if !r.ok { break }
+        h_addr = r.h_addr
+        let err = invoke_oid_provider_raw(mut st, r.pfn, p_cert, require_hooks, mut pages)
+        if err != 0u32 {
+            if h_addr != 0u64 { CryptoSec1Host.oid_free_address(h_addr) }
+            return .Err(err)
+        }
+    }
+    if h_addr != 0u64 { CryptoSec1Host.oid_free_address(h_addr) }
+
+    let dlls = CryptoSec1Host.oid_get_default_dll_list(h_set)
+    let limit = min_u64(dlls.len(), MAX_OID_PROVIDERS)
+    for i in 0u64..limit {
+        let dll_name = dlls[i].clone()
+        let r = CryptoSec1Host.oid_get_default_address(h_set, .Some(dll_name), 0u64)
+        if r.ok {
+            let err = invoke_oid_provider_raw(mut st, r.pfn, p_cert, require_hooks, mut pages)
+            if r.h_addr != 0u64 { CryptoSec1Host.oid_free_address(r.h_addr) }
+            if err != 0u32 { return .Err(err) }
+        }
+    }
+    .Ok(move pages)
+}
+
+priv struct DupStores {
+    arr_va: u64
+    handles: Vec<u64>
+}
+
+priv fn dup_store_array(
+    mut st: CryptoSec1State,
+    c_stores: u32,
+    rgh_stores: u64,
+) -> Result<DupStores, u32> needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if c_stores == 0u32 { return .Ok(DupStores { arr_va: 0u64, handles: [] }) }
+    let .Some(bytes) = checked_mul64(c_stores.to_u64(), 8u64) else { return .Err(E_INVALIDARG_U32) }
+    let arr = alloc_local(mut st, bytes, true)
+    if arr == 0u64 { return .Err(E_OUTOFMEMORY_U32) }
+    let handles: Vec<u64> = Vec.with_capacity(c_stores.to_u64())
+    for i in 0u64..c_stores.to_u64() {
+        let src = rd_u64(rgh_stores + i * 8u64)
+        let dup: u64 = if src == 0u64 {
+            0u64
+        } else {
+            let d = CryptoSec1Host.cert_duplicate_store(src)
+            if d == 0u64 {
+                for j in 0u64..handles.len() {
+                    if handles[j] != 0u64 { CryptoSec1Host.cert_close_store(handles[j], 0u32) }
+                }
+                free_local(mut st, arr)
+                return .Err(ERROR_INVALID_HANDLE)
+            }
+            d
+        }
+        wr_u64(arr + i * 8u64, dup)
+        handles.push(dup)
+    }
+    .Ok(DupStores { arr_va: arr, handles: move handles })
+}
+
+priv fn cryptui_hinstance() -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let saved = get_last_error()
+    let h = CryptoSec1Host.get_module_handle_w("cryptui.dll")
+    set_last_error(saved)
+    h
+}
+
+pub fn cui_get_cert_props_pages(
+    mut st: CryptoSec1State,
+    p_info: u64,
+    pf_changed: u64,
+    pp_pages: u64,
+    pc_pages: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let pp_ok = pp_pages != 0u64 && accessible_bytes(pp_pages, 8u64, true)
+    let pc_ok = pc_pages != 0u64 && accessible_bytes(pc_pages, 4u64, true)
+    if pp_ok { wr_u64(pp_pages, 0u64) }
+    if pc_ok { wr_u32(pc_pages, 0u32) }
+    if !pp_ok || !pc_ok || p_info == 0u64 { return fail_bool(E_INVALIDARG_U32) }
+    if pf_changed != 0u64 && !accessible_bytes(pf_changed, 4u64, true) {
+        return fail_bool(E_INVALIDARG_U32)
+    }
+    if !accessible_bytes(p_info, 0x58u64, false) || rd_u32(p_info) != 0x58u32 {
+        return fail_bool(E_INVALIDARG_U32)
+    }
+    let p_cert = rd_u64(p_info + 0x20u64)
+    let pfn_cb = rd_u64(p_info + 0x28u64)
+    let cb_data = rd_u64(p_info + 0x30u64)
+    let c_stores = rd_u32(p_info + 0x38u64)
+    let rgh_stores = rd_u64(p_info + 0x40u64)
+    if p_cert == 0u64 || !accessible_bytes(p_cert, CERT_CONTEXT_SIZE, false) {
+        return fail_bool(E_INVALIDARG_U32)
+    }
+    if pfn_cb != 0u64 && !CryptoSec1Host.is_valid_callback(pfn_cb) {
+        return fail_bool(E_INVALIDARG_U32)
+    }
+    if c_stores > MAX_CUI_STORES { return fail_bool(E_INVALIDARG_U32) }
+    if c_stores > 0u32 && (rgh_stores == 0u64 || !accessible_units(rgh_stores, c_stores.to_u64(), 8u64, false)) {
+        return fail_bool(E_INVALIDARG_U32)
+    }
+
+    let cloned_va = alloc_local(mut st, 0x58u64, true)
+    if cloned_va == 0u64 { return fail_bool(E_OUTOFMEMORY_U32) }
+    let orig_bytes = rd_bytes(p_info, 0x58u64)
+    wr_bytes(cloned_va, orig_bytes)
+    wr_u64(cloned_va + 0x20u64, 0u64)
+    wr_u64(cloned_va + 0x40u64, 0u64)
+    wr_u32(cloned_va + 0x48u64, 0u32)
+    wr_u64(cloned_va + 0x50u64, 0u64)
+
+    let dup_cert = CryptoSec1Host.cert_duplicate_context(p_cert)
+    if dup_cert == 0u64 {
+        free_local(mut st, cloned_va)
+        return fail_bool(E_INVALIDARG_U32)
+    }
+    wr_u64(cloned_va + 0x20u64, dup_cert)
+
+    let ds = match dup_store_array(mut st, c_stores, rgh_stores) {
+        .Ok(v) => v
+        .Err(code) => {
+            CryptoSec1Host.cert_free_context(dup_cert)
+            free_local(mut st, cloned_va)
+            return fail_bool(code)
+        }
+    }
+    wr_u64(cloned_va + 0x40u64, ds.arr_va)
+
+    let helper_va = alloc_local(mut st, 0x58u64, true)
+    if helper_va == 0u64 {
+        release_page_resources(mut st, PageResources {
+            callback: 0u64, data: 0u64, helper: 0u64, info: cloned_va,
+            stores: move ds.handles, store_array: ds.arr_va, cert: dup_cert,
+            message: 0u64, blob: 0u64, filename: 0u64, store: 0u64,
+        })
+        return fail_bool(E_OUTOFMEMORY_U32)
+    }
+    wr_u64(helper_va + 0x00u64, cloned_va)
+    wr_u32(helper_va + 0x18u64, 1u32)
+    wr_u64(helper_va + 0x20u64, pf_changed)
+    wr_u32(helper_va + 0x2Cu64, 1u32)
+
+    if pf_changed != 0u64 { wr_i32(pf_changed, WIN32_FALSE) }
+
+    let ext_pages = match collect_cert_prop_ext_pages_raw(mut st, p_cert, false) {
+        .Ok(v) => v
+        .Err(code) => {
+            release_page_resources(mut st, PageResources {
+                callback: 0u64, data: 0u64, helper: helper_va, info: cloned_va,
+                stores: move ds.handles, store_array: ds.arr_va, cert: dup_cert,
+                message: 0u64, blob: 0u64, filename: 0u64, store: 0u64,
+            })
+            return fail_bool(code)
+        }
+    }
+
+    if !accessible_bytes(pp_pages, 8u64, true) || !accessible_bytes(pc_pages, 4u64, true) {
+        release_page_resources(mut st, PageResources {
+            callback: 0u64, data: 0u64, helper: helper_va, info: cloned_va,
+            stores: move ds.handles, store_array: ds.arr_va, cert: dup_cert,
+            message: 0u64, blob: 0u64, filename: 0u64, store: 0u64,
+        })
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let total = 4u64 + ext_pages.len()
+    let pages_va = alloc_local(mut st, total * PROPSHEETPAGE_SIZE, true)
+    if pages_va == 0u64 {
+        release_page_resources(mut st, PageResources {
+            callback: 0u64, data: 0u64, helper: helper_va, info: cloned_va,
+            stores: move ds.handles, store_array: ds.arr_va, cert: dup_cert,
+            message: 0u64, blob: 0u64, filename: 0u64, store: 0u64,
+        })
+        return fail_bool(E_OUTOFMEMORY_U32)
+    }
+
+    let h_inst = cryptui_hinstance()
+    let cb_tok = internal_token(st, SLOT_UI_CERT_PROPS_CB)
+    let tmpls: [u64; 4] = [CERT_PROPS_TEMPLATE_GENERAL, CERT_PROPS_TEMPLATE_DETAILS, CERT_PROPS_TEMPLATE_HIERARCHY, CERT_PROPS_TEMPLATE_CTL]
+    let dlgs: [u32; 4] = [SLOT_UI_CERT_GEN_DLG, SLOT_UI_CERT_DET_DLG, SLOT_UI_CERT_HIER_DLG, SLOT_UI_CERT_CTL_DLG]
+    for i in 0u64..4u64 {
+        let p = PropSheetPageRaw {
+            dw_size: low_u32(PROPSHEETPAGE_SIZE)
+            dw_flags: PSP_USECALLBACK
+            h_instance: h_inst
+            psz_template: tmpls[i]
+            pfn_dlg_proc: internal_token(st, dlgs[i])
+            l_param: helper_va
+            pfn_callback: if i == 0u64 { cb_tok } else { 0u64 }
+        }
+        wr_propsheet_page(pages_va + i * PROPSHEETPAGE_SIZE, p)
+    }
+    for i in 0u64..ext_pages.len() {
+        wr_propsheet_page(pages_va + (4u64 + i) * PROPSHEETPAGE_SIZE, ext_pages[i])
+    }
+
+    let owner = PageResources {
+        callback: pfn_cb, data: cb_data, helper: helper_va, info: cloned_va,
+        stores: move ds.handles, store_array: ds.arr_va, cert: dup_cert,
+        message: 0u64, blob: 0u64, filename: 0u64, store: 0u64,
+    }
+    if st.cert_props_states.remove(helper_va) is .Some(old) {
+        release_page_resources(mut st, old)
+    }
+    st.cert_props_states.insert(helper_va, move owner)
+    wr_u64(pp_pages, pages_va)
+    wr_u32(pc_pages, low_u32(total))
+    WIN32_TRUE
+}
+
+pub fn cui_free_pages(mut st: CryptoSec1State, p_pages: u64) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    free_local(mut st, p_pages)
+    WIN32_TRUE
+}
+
+pub fn cui_get_view_sig_pages(
+    mut st: CryptoSec1State,
+    p_info: u64,
+    pp_pages: u64,
+    pc_pages: u64,
+    ansi: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let pp_ok = pp_pages != 0u64 && accessible_bytes(pp_pages, 8u64, true)
+    let pc_ok = pc_pages != 0u64 && accessible_bytes(pc_pages, 4u64, true)
+    if pp_ok { wr_u64(pp_pages, 0u64) }
+    if pc_ok { wr_u32(pc_pages, 0u32) }
+    if !pp_ok || !pc_ok || p_info == 0u64 { return fail_bool(E_INVALIDARG_U32) }
+    if !accessible_bytes(p_info, 0x78u64, false) || rd_u32(p_info) != 0x78u32 {
+        return fail_bool(E_INVALIDARG_U32)
+    }
+    let choice = rd_u16(p_info + 0x20u64)
+    let word0 = rd_u64(p_info + 0x28u64)
+    let word1 = rd_u64(p_info + 0x30u64)
+    let sz_file = rd_u64(p_info + 0x38u64)
+    let pfn_cb = rd_u64(p_info + 0x48u64)
+    let cb_data = rd_u64(p_info + 0x50u64)
+    let c_stores = rd_u32(p_info + 0x58u64)
+    let rgh_stores = rd_u64(p_info + 0x60u64)
+    if choice != VIEW_SIG_CHOICE_NONE && choice != VIEW_SIG_CHOICE_BLOB && choice != VIEW_SIG_CHOICE_MSG {
+        return fail_bool(E_INVALIDARG_U32)
+    }
+    if pfn_cb != 0u64 && !CryptoSec1Host.is_valid_callback(pfn_cb) {
+        return fail_bool(E_INVALIDARG_U32)
+    }
+    if c_stores > MAX_CUI_STORES { return fail_bool(E_INVALIDARG_U32) }
+    if c_stores > 0u32 && (rgh_stores == 0u64 || !accessible_units(rgh_stores, c_stores.to_u64(), 8u64, false)) {
+        return fail_bool(E_INVALIDARG_U32)
+    }
+    let has_fn = sz_file != 0u64
+    let fn_units: Vec<u16> = []
+    if has_fn {
+        if ansi {
+            let .Some(ab) = read_ansi_bytes_checked(sz_file, MAX_RETAIL_STRING_UNITS) else {
+                return fail_bool(E_INVALIDARG_U32)
+            }
+            fn_units = ansi_bytes_to_wunits(ab)
+        } else {
+            let .Some(wu) = read_wide_units_checked(sz_file, MAX_RETAIL_STRING_UNITS) else {
+                return fail_bool(E_INVALIDARG_U32)
+            }
+            fn_units = move wu
+        }
+    }
+    if choice == VIEW_SIG_CHOICE_BLOB {
+        let cb = low_u32(word0)
+        if cb > MAX_SIG_BLOB_BYTES || (cb > 0u32 && (word1 == 0u64 || !accessible_bytes(word1, cb.to_u64(), false))) {
+            return fail_bool(E_INVALIDARG_U32)
+        }
+    }
+
+    let cloned_va = alloc_local(mut st, 0x78u64, true)
+    if cloned_va == 0u64 { return fail_bool(E_OUTOFMEMORY_U32) }
+    wr_bytes(cloned_va, rd_bytes(p_info, 0x78u64))
+    wr_u64(cloned_va + 0x38u64, 0u64)
+    wr_u64(cloned_va + 0x40u64, INVALID_HANDLE_VALUE)
+    wr_u64(cloned_va + 0x60u64, 0u64)
+    wr_u32(cloned_va + 0x68u64, 0u32)
+    wr_u64(cloned_va + 0x70u64, 0u64)
+
+    let fn_va: u64 = 0u64
+    if has_fn {
+        fn_va = alloc_local_wide_copy(mut st, fn_units)
+        if fn_va == 0u64 {
+            free_local(mut st, cloned_va)
+            return fail_bool(E_OUTOFMEMORY_U32)
+        }
+        wr_u64(cloned_va + 0x38u64, fn_va)
+    }
+    let ds = match dup_store_array(mut st, c_stores, rgh_stores) {
+        .Ok(v) => v
+        .Err(code) => {
+            free_local(mut st, fn_va)
+            free_local(mut st, cloned_va)
+            return fail_bool(code)
+        }
+    }
+    wr_u64(cloned_va + 0x60u64, ds.arr_va)
+
+    let blob_va: u64 = 0u64
+    let blob_cb: u32 = 0u32
+    let msg_h: u64 = 0u64
+    let blob_bytes: Vec<u8> = []
+    if choice == VIEW_SIG_CHOICE_BLOB {
+        let cb = low_u32(word0)
+        if cb > 0u32 {
+            blob_va = alloc_local(mut st, cb.to_u64(), true)
+            if blob_va == 0u64 {
+                release_page_resources(mut st, PageResources {
+                    callback: 0u64, data: 0u64, helper: 0u64, info: cloned_va,
+                    stores: move ds.handles, store_array: ds.arr_va, cert: 0u64,
+                    message: 0u64, blob: 0u64, filename: fn_va, store: 0u64,
+                })
+                return fail_bool(E_OUTOFMEMORY_U32)
+            }
+            blob_bytes = rd_bytes(word1, cb.to_u64())
+            wr_bytes(blob_va, blob_bytes)
+            blob_cb = cb
+        }
+        wr_u64(cloned_va + 0x28u64, blob_cb.to_u64())
+        wr_u64(cloned_va + 0x30u64, blob_va)
+    } else if choice == VIEW_SIG_CHOICE_MSG {
+        if word0 != 0u64 {
+            let dup = CryptoSec1Host.crypt_msg_duplicate(word0)
+            if dup == 0u64 {
+                release_page_resources(mut st, PageResources {
+                    callback: 0u64, data: 0u64, helper: 0u64, info: cloned_va,
+                    stores: move ds.handles, store_array: ds.arr_va, cert: 0u64,
+                    message: 0u64, blob: 0u64, filename: fn_va, store: 0u64,
+                })
+                return fail_bool(ERROR_INVALID_HANDLE)
+            }
+            msg_h = dup
+        }
+        wr_u64(cloned_va + 0x28u64, msg_h)
+    }
+
+    let state_va = alloc_local(mut st, 0x20u64, true)
+    if state_va == 0u64 {
+        release_page_resources(mut st, PageResources {
+            callback: 0u64, data: 0u64, helper: 0u64, info: cloned_va,
+            stores: move ds.handles, store_array: ds.arr_va, cert: 0u64,
+            message: msg_h, blob: blob_va, filename: fn_va, store: 0u64,
+        })
+        return fail_bool(E_OUTOFMEMORY_U32)
+    }
+    let h_store: u64 = if choice == VIEW_SIG_CHOICE_BLOB && blob_cb > 0u32 {
+        CryptoSec1Host.cert_open_store_pkcs7(blob_bytes)
+    } else if choice == VIEW_SIG_CHOICE_MSG && msg_h != 0u64 {
+        CryptoSec1Host.cert_open_store_msg(msg_h)
+    } else {
+        0u64
+    }
+    wr_u64(state_va + 0x00u64, cloned_va)
+    wr_u64(state_va + 0x08u64, 0u64)
+    wr_u32(state_va + 0x10u64, 1u32)
+    wr_u64(state_va + 0x18u64, h_store)
+
+    let page_va = alloc_local(mut st, PROPSHEETPAGE_SIZE, true)
+    if page_va == 0u64 {
+        release_page_resources(mut st, PageResources {
+            callback: 0u64, data: 0u64, helper: state_va, info: cloned_va,
+            stores: move ds.handles, store_array: ds.arr_va, cert: 0u64,
+            message: msg_h, blob: blob_va, filename: fn_va, store: h_store,
+        })
+        return fail_bool(E_OUTOFMEMORY_U32)
+    }
+    wr_propsheet_page(page_va, PropSheetPageRaw {
+        dw_size: low_u32(PROPSHEETPAGE_SIZE)
+        dw_flags: PSP_USECALLBACK
+        h_instance: cryptui_hinstance()
+        psz_template: VIEW_SIG_TEMPLATE
+        pfn_dlg_proc: internal_token(st, SLOT_UI_VIEW_SIG_DLG)
+        l_param: state_va
+        pfn_callback: internal_token(st, SLOT_UI_VIEW_SIG_CB)
+    })
+    let owner = PageResources {
+        callback: pfn_cb, data: cb_data, helper: state_va, info: cloned_va,
+        stores: move ds.handles, store_array: ds.arr_va, cert: 0u64,
+        message: msg_h, blob: blob_va, filename: fn_va, store: h_store,
+    }
+    if st.view_sig_states.remove(state_va) is .Some(old) {
+        release_page_resources(mut st, old)
+    }
+    st.view_sig_states.insert(state_va, move owner)
+    wr_u64(pp_pages, page_va)
+    wr_u32(pc_pages, 1u32)
+    WIN32_TRUE
+}
+
+pub fn cui_free_ca_context(
+    mut st: CryptoSec1State,
+    p_ca: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if p_ca == 0u64 { return WIN32_TRUE }
+    if !accessible_bytes(p_ca, 0x18u64, false) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let name_ptr = rd_u64(p_ca + 0x08u64)
+    let mach_ptr = rd_u64(p_ca + 0x10u64)
+    free_local(mut st, name_ptr)
+    free_local(mut st, mach_ptr)
+    free_local(mut st, p_ca)
+    WIN32_TRUE
+}

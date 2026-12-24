@@ -1,0 +1,602 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{capi2032,cryptbase,cryptui,initpki,
+// mssign32,mssip32,pstorec,rsaenh,scarddlg,slbcsp,wldp}.rs and cryptui/*.rs.
+// Derived from Wine 11.23 (LGPL-2.1-or-later). Copyright the Wine project authors.
+
+/// Uniform descriptor/error types, caller-owned `CryptoSec1State` (lazy
+/// `GuestHeap`, zero globals, zero new TLS slots, idempotent `.destroy()` /
+/// `.destroy_with_host()`), and shared heap/`CoTaskMem`/`LocalAlloc` wrappers.
+namespace win32_t3_crypto_sec_1
+
+priv const INITIAL_HEAP_BYTES: u64 = 64u64 * 1024u64
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub ord_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+@derive(Eq, Show)
+pub struct OrdinalExport {
+    pub dll: str
+    pub ordinal: u16
+    pub name: str
+    pub ordinal_only: bool
+    pub index: u32
+}
+
+// ---------------------------------------------------------------------------
+// `pstorec` state records (all owned by `CryptoSec1State`)
+// ---------------------------------------------------------------------------
+
+pub const PST_KIND_PSTORE: u8 = 1u8
+pub const PST_KIND_ENUM_TYPES: u8 = 2u8
+pub const PST_KIND_ENUM_ITEMS: u8 = 3u8
+pub const PST_KIND_ENUM_PROVIDERS: u8 = 4u8
+pub const PST_KIND_CLASS_FACTORY: u8 = 5u8
+
+pub struct PstParamEntry {
+    pub id: u32
+    pub data: Vec<u8>
+}
+
+pub struct PstItemEntry {
+    pub name: str
+    pub data: Vec<u8>
+    pub is_open: bool
+}
+
+pub struct PstSubtypeRecord {
+    pub id: Guid
+    pub display_name: str
+    pub items: Vec<PstItemEntry>
+}
+
+pub struct PstTypeRecord {
+    pub key: u32
+    pub id: Guid
+    pub display_name: str
+    pub subtypes: Vec<PstSubtypeRecord>
+}
+
+pub struct PstProviderDb {
+    pub provider_id: Guid
+    pub params: Vec<PstParamEntry>
+    pub types: Vec<PstTypeRecord>
+}
+
+@derive(Copy, Eq, Show)
+pub struct PstObjHeader {
+    pub kind: u8
+    pub refs: u32
+    pub data_idx: u32
+}
+
+pub struct PstEnumTypes {
+    pub items: Vec<Guid>
+    pub pos: u64
+}
+
+pub struct PstEnumItems {
+    pub items: Vec<str>
+    pub pos: u64
+}
+
+pub struct PstProviderPair {
+    pub id: Guid
+    pub name: str
+}
+
+pub struct PstEnumProviders {
+    pub providers: Vec<PstProviderPair>
+    pub pos: u64
+}
+
+// ---------------------------------------------------------------------------
+// `cryptui` state records (all owned by `CryptoSec1State`)
+// ---------------------------------------------------------------------------
+
+pub struct PageResources {
+    pub callback: u64
+    pub data: u64
+    pub helper: u64
+    pub info: u64
+    pub stores: Vec<u64>
+    pub store_array: u64
+    pub cert: u64
+    pub message: u64
+    pub blob: u64
+    pub filename: u64
+    pub store: u64
+}
+
+pub struct CaEntry {
+    pub has_name: bool
+    pub name: Vec<u16>
+    pub has_machine: bool
+    pub machine: Vec<u16>
+}
+
+pub struct SelectCaSession {
+    pub token: u64
+    pub hwnd: u64
+    pub entries: Vec<CaEntry>
+    pub initial_selected: Option<u64>
+    pub has_selected: bool
+    pub selected: CaEntry
+    pub error: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct NoticeSession {
+    pub token: u64
+    pub hwnd: u64
+    pub dismissed: bool
+    pub ended: bool
+    pub ignored_interactions: u32
+    pub error: u32
+}
+
+pub struct CertMgrEntry {
+    pub cert: u64
+    pub subject: str
+    pub issuer: str
+    pub friendly: Option<str>
+}
+
+pub struct CertMgrSession {
+    pub token: u64
+    pub hwnd: u64
+    pub active_tab: u64
+    pub active_purpose: u64
+    pub store: u64
+    pub entries: Vec<CertMgrEntry>
+    pub error: u32
+}
+
+pub struct AcuiSession {
+    pub token: u64
+    pub hwnd: u64
+    pub verified: bool
+    pub allow_yes: bool
+    pub has_signer_cert: bool
+    pub program_name: str
+    pub publisher_name: str
+    pub reason_text: str
+    pub more_info_link: str
+    pub signer_cert: u64
+    pub p_personal_trust_db: u64
+    pub p_disallowed_db: u64
+    pub options_expanded: bool
+    pub result_hr: i32
+    pub error: u32
+}
+
+pub struct BuiltinPageData {
+    pub title: str
+    pub summary: str
+    pub items: Vec<str>
+    pub editable_cert_props: bool
+}
+
+@derive(Default, Eq, Show)
+pub struct PropSheetPageRaw {
+    pub dw_size: u32 = 0u32
+    pub dw_flags: u32 = 0u32
+    pub h_instance: u64 = 0u64
+    pub psz_template: u64 = 0u64
+    pub psz_icon: u64 = 0u64
+    pub psz_title: u64 = 0u64
+    pub pfn_dlg_proc: u64 = 0u64
+    pub l_param: u64 = 0u64
+    pub pfn_callback: u64 = 0u64
+    pub pc_ref_parent: u64 = 0u64
+    pub psz_header_title: u64 = 0u64
+    pub psz_header_sub_title: u64 = 0u64
+    pub h_act_ctx: u64 = 0u64
+    pub hbm_header: u64 = 0u64
+}
+
+pub struct CustomPageSpec {
+    pub title: str
+    pub ansi: bool
+    pub raw: PropSheetPageRaw
+    pub guest_psp_va: u64
+    pub title_va: u64
+    pub template_name: str
+}
+
+pub struct ActiveCustomPage {
+    pub title: str
+    pub ansi: bool
+    pub h_instance: u64
+    pub dw_flags: u32
+    pub psz_template: u64
+    pub pfn_dlg_proc: u64
+    pub psp_va: u64
+    pub template_name: str
+    pub hwnd: u64
+}
+
+pub struct CertPropEditor {
+    pub cert: u64
+    pub initial_friendly: str
+    pub initial_description: str
+    pub saved_friendly: str
+    pub saved_description: str
+    pub changed: bool
+}
+
+pub struct SheetSession {
+    pub id: u64
+    pub hwnd: u64
+    pub builtin_pages: Vec<BuiltinPageData>
+    pub custom_pages: Vec<ActiveCustomPage>
+    pub has_editor: bool
+    pub editor: CertPropEditor
+    pub sheet_callback: u64
+    pub sheet_callback_data: u64
+    pub selected: u64
+    pub page_area: HostRect
+    pub busy: bool
+    pub accepted: bool
+    pub cancelled: bool
+    pub error: u32
+    pub init_hwnd_for_release: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct ActiveFactoryCall {
+    pub a0: u64
+    pub a1: u64
+    pub a2: u64
+}
+
+// ---------------------------------------------------------------------------
+// Caller-owned package state
+// ---------------------------------------------------------------------------
+
+pub struct CryptoSec1State {
+    pub destroyed: bool
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    priv heap: Option<win32_rt_base.GuestHeap>
+    pub local_heap_allocs: Set<u64>
+    pub local_cotask_allocs: Set<u64>
+    pub local_allocs: Set<u64>
+
+    // scarddlg
+    pub scard_last_error: i32
+
+    // rsaenh
+    pub rsaenh_enum_cursors: Map<u64, u64>
+
+    // pstorec
+    pub pst_dbs: Vec<PstProviderDb>
+    pub pst_vtbl_pstore: u64
+    pub pst_vtbl_enum_types: u64
+    pub pst_vtbl_enum_items: u64
+    pub pst_vtbl_enum_providers: u64
+    pub pst_vtbl_cf: u64
+    pub pst_objs: Map<u64, PstObjHeader>
+    pub pst_provider_ids: Map<u32, Guid>
+    pub pst_enum_types: Map<u32, PstEnumTypes>
+    pub pst_enum_items: Map<u32, PstEnumItems>
+    pub pst_enum_providers: Map<u32, PstEnumProviders>
+    pub pst_next_data_idx: u32
+    pub pst_live_objects: u32
+    pub pst_server_locks: u32
+
+    // cryptui
+    pub next_session_token: u64
+    pub cert_props_states: Map<u64, PageResources>
+    pub view_sig_states: Map<u64, PageResources>
+    pub active_select_ca: Vec<SelectCaSession>
+    pub active_notices: Vec<NoticeSession>
+    pub active_certmgr: Vec<CertMgrSession>
+    pub active_acui: Vec<AcuiSession>
+    pub active_sheets: Vec<SheetSession>
+    pub active_factory: Vec<ActiveFactoryCall>
+}
+
+pub fn empty_ca_entry() -> CaEntry {
+    CaEntry { has_name: false, name: [], has_machine: false, machine: [] }
+}
+
+pub fn empty_cert_editor() -> CertPropEditor {
+    CertPropEditor {
+        cert: 0u64
+        initial_friendly: ""
+        initial_description: ""
+        saved_friendly: ""
+        saved_description: ""
+        changed: false
+    }
+}
+
+pub fn CryptoSec1State.with_band(base: u64, stride: u64) -> CryptoSec1State {
+    CryptoSec1State {
+        destroyed: false
+        dispatch_base: base
+        dispatch_stride: stride
+        heap: .None
+        local_heap_allocs: Set.new()
+        local_cotask_allocs: Set.new()
+        local_allocs: Set.new()
+        scard_last_error: 0i32
+        rsaenh_enum_cursors: Map.new()
+        pst_dbs: []
+        pst_vtbl_pstore: 0u64
+        pst_vtbl_enum_types: 0u64
+        pst_vtbl_enum_items: 0u64
+        pst_vtbl_enum_providers: 0u64
+        pst_vtbl_cf: 0u64
+        pst_objs: Map.new()
+        pst_provider_ids: Map.new()
+        pst_enum_types: Map.new()
+        pst_enum_items: Map.new()
+        pst_enum_providers: Map.new()
+        pst_next_data_idx: 1u32
+        pst_live_objects: 0u32
+        pst_server_locks: 0u32
+        next_session_token: 1u64
+        cert_props_states: Map.new()
+        view_sig_states: Map.new()
+        active_select_ca: []
+        active_notices: []
+        active_certmgr: []
+        active_acui: []
+        active_sheets: []
+        active_factory: []
+    }
+}
+
+pub fn CryptoSec1State.new() -> CryptoSec1State {
+    CryptoSec1State.with_band(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+pub fn CryptoSec1State.is_destroyed(st: CryptoSec1State) -> bool {
+    st.destroyed
+}
+
+pub fn next_token(mut st: CryptoSec1State) -> u64 {
+    let tok = st.next_session_token
+    st.next_session_token = sat_add64(tok, 1u64)
+    if st.next_session_token == 0u64 { st.next_session_token = 1u64 }
+    tok
+}
+
+pub fn internal_token_at(base: u64, stride: u64, slot: u32) -> u64 {
+    base + (INTERNAL_BASE_INDEX + slot.to_u64()) * stride
+}
+
+pub fn internal_token(st: CryptoSec1State, slot: u32) -> u64 {
+    internal_token_at(st.dispatch_base, st.dispatch_stride, slot)
+}
+
+/// Idempotently destroy `st`, releasing owned `cryptui` host handles first.
+pub fn CryptoSec1State.destroy_with_host(
+    mut st: CryptoSec1State,
+) needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if st.destroyed { return }
+    let cp_keys: Vec<u64> = []
+    for k in st.cert_props_states.keys_view() { cp_keys.push(k) }
+    for k in cp_keys {
+        if st.cert_props_states.remove(k) is .Some(res) {
+            release_page_resources(mut st, res)
+        }
+    }
+    let vs_keys: Vec<u64> = []
+    for k in st.view_sig_states.keys_view() { vs_keys.push(k) }
+    for k in vs_keys {
+        if st.view_sig_states.remove(k) is .Some(res) {
+            release_page_resources(mut st, res)
+        }
+    }
+    st.destroy()
+}
+
+/// Idempotently destroy `st` and its lazy owned `GuestHeap`.
+pub fn CryptoSec1State.destroy(mut st: CryptoSec1State) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return }
+    st.destroyed = true
+    st.scard_last_error = 0i32
+    st.rsaenh_enum_cursors.clear()
+    st.pst_dbs.clear()
+    st.pst_vtbl_pstore = 0u64
+    st.pst_vtbl_enum_types = 0u64
+    st.pst_vtbl_enum_items = 0u64
+    st.pst_vtbl_enum_providers = 0u64
+    st.pst_vtbl_cf = 0u64
+    st.pst_objs.clear()
+    st.pst_provider_ids.clear()
+    st.pst_enum_types.clear()
+    st.pst_enum_items.clear()
+    st.pst_enum_providers.clear()
+    st.pst_live_objects = 0u32
+    st.pst_server_locks = 0u32
+    st.cert_props_states.clear()
+    st.view_sig_states.clear()
+    st.active_select_ca.clear()
+    st.active_notices.clear()
+    st.active_certmgr.clear()
+    st.active_acui.clear()
+    st.active_sheets.clear()
+    st.active_factory.clear()
+    st.local_heap_allocs.clear()
+    st.local_cotask_allocs.clear()
+    st.local_allocs.clear()
+    let prev = std.mem.replace(mut st.heap, .None)
+    if prev is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lazy owned GuestHeap & host-delegated allocators
+// ---------------------------------------------------------------------------
+
+pub fn state_heap_alloc(
+    mut st: CryptoSec1State,
+    bytes: u64,
+    zero: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return 0u64 }
+    let sz = if bytes == 0u64 { 1u64 } else { bytes }
+    let flags = if zero { 0x8u32 } else { 0u32 }
+    if st.heap is .None {
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, INITIAL_HEAP_BYTES, 0u64)) else {
+            return 0u64
+        }
+        st.heap = .Some(move h)
+    }
+    let cur = std.mem.replace(mut st.heap, .None)
+    let .Some(h) = cur else { return 0u64 }
+    let out = (try h.alloc(flags, sz)).ok() ?? 0u64
+    st.heap = .Some(move h)
+    out
+}
+
+pub fn state_heap_free(mut st: CryptoSec1State, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || ptr == 0u64 { return }
+    let cur = std.mem.replace(mut st.heap, .None)
+    if cur is .Some(h) {
+        let _ = (try h.free(ptr)).is_ok()
+        st.heap = .Some(move h)
+    }
+}
+
+pub fn alloc_heap(
+    mut st: CryptoSec1State,
+    bytes: u64,
+    zero: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let p = CryptoSec1Host.heap_alloc(bytes, zero)
+    if p != 0u64 { return p }
+    let va = state_heap_alloc(mut st, bytes, zero)
+    if va != 0u64 { let _ = st.local_heap_allocs.insert(va) }
+    va
+}
+
+pub fn heap_is_ours(st: CryptoSec1State, ptr: u64) -> bool needs { CryptoSec1Host } {
+    if ptr == 0u64 { return false }
+    if st.local_heap_allocs.contains(ptr) { return true }
+    CryptoSec1Host.heap_is_ours(ptr)
+}
+
+pub fn free_heap(mut st: CryptoSec1State, ptr: u64) needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if ptr == 0u64 { return }
+    if st.local_heap_allocs.remove(ptr) {
+        state_heap_free(mut st, ptr)
+        return
+    }
+    if CryptoSec1Host.heap_free(ptr) { return }
+    state_heap_free(mut st, ptr)
+}
+
+pub fn alloc_co_task(
+    mut st: CryptoSec1State,
+    bytes: u64,
+    zero: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let sz = if bytes == 0u64 { 1u64 } else { bytes }
+    let p = CryptoSec1Host.co_task_mem_alloc(sz)
+    if p != 0u64 {
+        if zero { wr_zero(p, sz) }
+        return p
+    }
+    let va = state_heap_alloc(mut st, sz, zero)
+    if va != 0u64 { let _ = st.local_cotask_allocs.insert(va) }
+    va
+}
+
+pub fn free_co_task(mut st: CryptoSec1State, ptr: u64) needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if ptr == 0u64 { return }
+    if st.local_cotask_allocs.remove(ptr) {
+        state_heap_free(mut st, ptr)
+        return
+    }
+    if CryptoSec1Host.co_task_mem_free(ptr) { return }
+    state_heap_free(mut st, ptr)
+}
+
+pub fn alloc_co_task_wide(
+    mut st: CryptoSec1State,
+    s: str,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let units = str_to_wunits(s)
+    let .Some(bytes) = checked_mul64(units.len() + 1u64, 2u64) else { return 0u64 }
+    let ptr = alloc_co_task(mut st, bytes, false)
+    if ptr == 0u64 { return 0u64 }
+    for i in 0u64..units.len() { wr_u16(ptr + i * 2u64, units[i]) }
+    wr_u16(ptr + units.len() * 2u64, 0u16)
+    ptr
+}
+
+pub fn alloc_local(
+    mut st: CryptoSec1State,
+    bytes: u64,
+    zero: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let p = CryptoSec1Host.local_alloc(bytes, zero)
+    if p != 0u64 { return p }
+    let va = state_heap_alloc(mut st, bytes, zero)
+    if va != 0u64 { let _ = st.local_allocs.insert(va) }
+    va
+}
+
+pub fn free_local(mut st: CryptoSec1State, ptr: u64) needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if ptr == 0u64 { return }
+    if st.local_allocs.remove(ptr) {
+        state_heap_free(mut st, ptr)
+        return
+    }
+    let _ = CryptoSec1Host.local_free(ptr)
+}
+
+pub fn alloc_local_wide_copy(
+    mut st: CryptoSec1State,
+    units: [u16],
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let .Some(n1) = checked_add64(units.len(), 1u64) else { return 0u64 }
+    let .Some(bytes) = checked_mul64(n1, 2u64) else { return 0u64 }
+    let ptr = alloc_local(mut st, bytes, true)
+    if ptr == 0u64 { return 0u64 }
+    for i in 0u64..units.len() { wr_u16(ptr + i * 2u64, units[i]) }
+    wr_u16(ptr + units.len() * 2u64, 0u16)
+    ptr
+}
+
+pub fn release_page_resources(
+    mut st: CryptoSec1State,
+    res: PageResources,
+) needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if res.store != 0u64 { CryptoSec1Host.cert_close_store(res.store, 0u32) }
+    if res.message != 0u64 { CryptoSec1Host.crypt_msg_close(res.message) }
+    if res.cert != 0u64 { CryptoSec1Host.cert_free_context(res.cert) }
+    for i in 0u64..res.stores.len() {
+        let h = res.stores[i]
+        if h != 0u64 { CryptoSec1Host.cert_close_store(h, 0u32) }
+    }
+    free_local(mut st, res.store_array)
+    free_local(mut st, res.filename)
+    free_local(mut st, res.blob)
+    free_local(mut st, res.info)
+    free_local(mut st, res.helper)
+}

@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{capi2032,cryptbase,cryptui,initpki,
+// mssign32,mssip32,pstorec,rsaenh,scarddlg,slbcsp,wldp}.rs and cryptui/*.rs.
+// Derived from Wine 11.23 (LGPL-2.1-or-later). Copyright the Wine project authors.
+
+/// Dispatch band constants, internal COM/dialog callback slot indices, GUIDs,
+/// and Win32 / NTSTATUS / HRESULT / CAPI / PKI / UI constants for slot `0xA1`.
+namespace win32_t3_crypto_sec_1
+
+pub const ABI_VERSION: u32 = 1u32
+
+/// Reserved 16 MiB synthetic dispatch band `[0xFFFF_4000_A100_0000, 0xFFFF_4000_A200_0000)`.
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_A100_0000u64
+pub const DISPATCH_STRIDE: u64 = 16u64
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_A200_0000u64
+
+pub const EXPORT_COUNT: u64 = 224u64
+pub const ORDINAL_COUNT: u64 = 55u64
+pub const ORDINAL_ONLY_COUNT: u64 = 0u64
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+pub const FORWARD_COUNT: u64 = 0u64
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Base index for internal synthetic COM vtable and dialog-proc callback VAs.
+pub const INTERNAL_BASE_INDEX: u64 = 0x1000u64
+pub const INTERNAL_COUNT: u64 = 48u64
+
+/// Byte offset from `rsp` to the 5th Win64 argument at `HostCall`.
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+
+/// All 11 canonical lowercase DLL names covered by this package.
+pub const DLL_NAMES: [str; 11] = [
+    "capi2032.dll"
+    "cryptbase.dll"
+    "cryptui.dll"
+    "initpki.dll"
+    "mssign32.dll"
+    "mssip32.dll"
+    "pstorec.dll"
+    "rsaenh.dll"
+    "scarddlg.dll"
+    "slbcsp.dll"
+    "wldp.dll"
+]
+
+/// The 10 canonical DLL names not yet present in `port-runner` `BUILTIN_DLL_NAMES`
+/// (`cryptbase.dll` is already listed).
+pub const NEW_BUILTIN_DLL_NAMES: [str; 10] = [
+    "capi2032.dll"
+    "cryptui.dll"
+    "initpki.dll"
+    "mssign32.dll"
+    "mssip32.dll"
+    "pstorec.dll"
+    "rsaenh.dll"
+    "scarddlg.dll"
+    "slbcsp.dll"
+    "wldp.dll"
+]
+
+// ---------------------------------------------------------------------------
+// Internal synthetic dispatch slots (`0..48`)
+// ---------------------------------------------------------------------------
+
+// Shared IUnknown (0..3)
+pub const SLOT_COM_QI: u32 = 0u32
+pub const SLOT_COM_ADDREF: u32 = 1u32
+pub const SLOT_COM_RELEASE: u32 = 2u32
+// IEnumPStoreTypes (3..7)
+pub const SLOT_ET_NEXT: u32 = 3u32
+pub const SLOT_ET_SKIP: u32 = 4u32
+pub const SLOT_ET_RESET: u32 = 5u32
+pub const SLOT_ET_CLONE: u32 = 6u32
+// IEnumPStoreItems (7..11)
+pub const SLOT_EI_NEXT: u32 = 7u32
+pub const SLOT_EI_SKIP: u32 = 8u32
+pub const SLOT_EI_RESET: u32 = 9u32
+pub const SLOT_EI_CLONE: u32 = 10u32
+// IEnumPStoreProviders (11..15)
+pub const SLOT_EP_NEXT: u32 = 11u32
+pub const SLOT_EP_SKIP: u32 = 12u32
+pub const SLOT_EP_RESET: u32 = 13u32
+pub const SLOT_EP_CLONE: u32 = 14u32
+// IPStore (15..34)
+pub const SLOT_PS_GET_INFO: u32 = 15u32
+pub const SLOT_PS_GET_PROV_PARAM: u32 = 16u32
+pub const SLOT_PS_SET_PROV_PARAM: u32 = 17u32
+pub const SLOT_PS_CREATE_TYPE: u32 = 18u32
+pub const SLOT_PS_GET_TYPE_INFO: u32 = 19u32
+pub const SLOT_PS_DELETE_TYPE: u32 = 20u32
+pub const SLOT_PS_CREATE_SUBTYPE: u32 = 21u32
+pub const SLOT_PS_GET_SUBTYPE_INFO: u32 = 22u32
+pub const SLOT_PS_DELETE_SUBTYPE: u32 = 23u32
+pub const SLOT_PS_READ_RULESET: u32 = 24u32
+pub const SLOT_PS_WRITE_RULESET: u32 = 25u32
+pub const SLOT_PS_ENUM_TYPES: u32 = 26u32
+pub const SLOT_PS_ENUM_SUBTYPES: u32 = 27u32
+pub const SLOT_PS_DELETE_ITEM: u32 = 28u32
+pub const SLOT_PS_READ_ITEM: u32 = 29u32
+pub const SLOT_PS_WRITE_ITEM: u32 = 30u32
+pub const SLOT_PS_OPEN_ITEM: u32 = 31u32
+pub const SLOT_PS_CLOSE_ITEM: u32 = 32u32
+pub const SLOT_PS_ENUM_ITEMS: u32 = 33u32
+// IClassFactory (34..36)
+pub const SLOT_CF_CREATE_INSTANCE: u32 = 34u32
+pub const SLOT_CF_LOCK_SERVER: u32 = 35u32
+// cryptui dialog procs & property-sheet callbacks (36..48)
+pub const SLOT_UI_CERT_GEN_DLG: u32 = 36u32
+pub const SLOT_UI_CERT_DET_DLG: u32 = 37u32
+pub const SLOT_UI_CERT_HIER_DLG: u32 = 38u32
+pub const SLOT_UI_CERT_CTL_DLG: u32 = 39u32
+pub const SLOT_UI_VIEW_SIG_DLG: u32 = 40u32
+pub const SLOT_UI_CERT_PROPS_CB: u32 = 41u32
+pub const SLOT_UI_VIEW_SIG_CB: u32 = 42u32
+pub const SLOT_UI_SELECT_CA_DLG: u32 = 43u32
+pub const SLOT_UI_PROTECT_FAIL_DLG: u32 = 44u32
+pub const SLOT_UI_CERTMGR_DLG: u32 = 45u32
+pub const SLOT_UI_ACUI_DLG: u32 = 46u32
+pub const SLOT_UI_SHEET_DLG: u32 = 47u32
+
+// ---------------------------------------------------------------------------
+// GUID representation (16 little-endian wire bytes as two u64 words)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct Guid {
+    pub lo: u64 = 0u64
+    pub hi: u64 = 0u64
+}
+
+pub const IID_IUNKNOWN: Guid = Guid { lo: 0x0000000000000000u64, hi: 0x46000000000000C0u64 }
+pub const IID_ICLASSFACTORY: Guid = Guid { lo: 0x0000000000000001u64, hi: 0x46000000000000C0u64 }
+pub const CLSID_CPSTORE: Guid = Guid { lo: 0x11D02DB15A6F1EC3u64, hi: 0x6B12D94FC000398Cu64 }
+pub const CLSID_PSTORE_ALT: Guid = Guid { lo: 0x11D02DB15A6F1EBEu64, hi: 0x6B12D94FC000398Cu64 }
+pub const MS_BASE_PSTPROVIDER_ID: Guid = Guid { lo: 0x11D11501DF9D8CD0u64, hi: 0xEB97C24FC0007A8Cu64 }
+pub const IID_IENUM_PSTORE_PROVIDERS: Guid = Guid { lo: 0x11D02DB15A6F1EBFu64, hi: 0x6B12D94FC000398Cu64 }
+pub const IID_IPSTORE: Guid = Guid { lo: 0x11D02DB15A6F1EC0u64, hi: 0x6B12D94FC000398Cu64 }
+pub const IID_IENUM_PSTORE_ITEMS: Guid = Guid { lo: 0x11D02DB15A6F1EC1u64, hi: 0x6B12D94FC000398Cu64 }
+pub const IID_IENUM_PSTORE_TYPES: Guid = Guid { lo: 0x11D031EE789C1CBFu64, hi: 0x6B12D94FC000398Cu64 }
+pub const IID_IPERSONAL_TRUST_DB: Guid = Guid { lo: 0x11CF8D764001B231u64, hi: 0x06376C00AA00CEAEu64 }
+pub const IID_IDISALLOWED_TRUST_DB: Guid = Guid { lo: 0x11CF8D764001B232u64, hi: 0x06376C00AA00CEAEu64 }
+
+// ---------------------------------------------------------------------------
+// Boolean, sentinel, and Win32 error codes
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = 0i32
+pub const WIN32_TRUE: i32 = 1i32
+pub const INVALID_HANDLE_VALUE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+pub const ERROR_SUCCESS: u32 = 0u32
+pub const ERROR_INVALID_FUNCTION: u32 = 1u32
+pub const ERROR_FILE_NOT_FOUND: u32 = 2u32
+pub const ERROR_ACCESS_DENIED: u32 = 5u32
+pub const ERROR_INVALID_HANDLE: u32 = 6u32
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const ERROR_INVALID_DATA: u32 = 13u32
+pub const ERROR_GEN_FAILURE: u32 = 31u32
+pub const ERROR_NOT_SUPPORTED: u32 = 50u32
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120u32
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122u32
+pub const ERROR_MOD_NOT_FOUND: u32 = 126u32
+pub const ERROR_PROC_NOT_FOUND: u32 = 127u32
+pub const ERROR_BAD_EXE_FORMAT: u32 = 193u32
+pub const ERROR_NESTING_NOT_ALLOWED: u32 = 215u32
+pub const ERROR_MORE_DATA: u32 = 234u32
+pub const ERROR_NO_MORE_ITEMS: u32 = 259u32
+pub const ERROR_ARITHMETIC_OVERFLOW: u32 = 534u32
+pub const ERROR_NOACCESS: u32 = 998u32
+pub const ERROR_INVALID_FLAGS: u32 = 1004u32
+pub const ERROR_NOT_FOUND: u32 = 1168u32
+pub const ERROR_CANCELLED: u32 = 1223u32
+pub const ERROR_PASSWORD_RESTRICTION: u32 = 1325u32
+pub const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400u32
+pub const ERROR_WINDOW_OF_OTHER_THREAD: u32 = 1408u32
+pub const ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION: u32 = 1459u32
+
+pub const E_INVALIDARG_U32: u32 = 0x8007_0057u32
+pub const E_OUTOFMEMORY_U32: u32 = 0x8007_000Eu32
+pub const NTE_BAD_UID: u32 = 0x8009_0001u32
+pub const NTE_NOT_SUPPORTED: u32 = 0x8009_0029u32
+pub const CRYPT_E_NOT_FOUND: u32 = 0x8009_2004u32
+pub const TRUST_E_CERT_SIGNATURE: u32 = 0x8009_6004u32
+pub const TRUST_E_BAD_DIGEST: u32 = 0x8009_6010u32
+pub const TRUST_E_PROVIDER_UNKNOWN: u32 = 0x800B_0001u32
+pub const TRUST_E_SUBJECT_FORM_UNKNOWN: u32 = 0x800B_0003u32
+pub const TRUST_E_NOSIGNATURE: u32 = 0x800B_0100u32
+pub const CERT_E_EXPIRED: u32 = 0x800B_0101u32
+pub const CERT_E_UNTRUSTEDROOT: u32 = 0x800B_0109u32
+pub const CERT_E_CHAINING: u32 = 0x800B_010Au32
+pub const CERT_E_REVOKED: u32 = 0x800B_010Cu32
+pub const CERT_E_UNTRUSTEDTESTROOT: u32 = 0x800B_010Du32
+pub const CERT_E_WRONG_USAGE: u32 = 0x800B_0110u32
+pub const OLE_E_BLANK_U32: u32 = 0x8004_0007u32
+
+// ---------------------------------------------------------------------------
+// HRESULT / NTSTATUS / SCARD / PST / CAPI20 constants
+// ---------------------------------------------------------------------------
+
+pub const S_OK: i32 = 0i32
+pub const S_FALSE: i32 = 1i32
+pub const E_NOTIMPL: i32 = -0x7FFFBFFFi32
+pub const E_NOINTERFACE: i32 = -0x7FFFBFFEi32
+pub const E_POINTER: i32 = -0x7FFFBFFDi32
+pub const E_FAIL: i32 = -0x7FFFBFFBi32
+pub const E_UNEXPECTED: i32 = -0x7FFF0001i32
+pub const CLASS_E_NOAGGREGATION: i32 = -0x7FFBFEF0i32
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = -0x7FFBFEEFi32
+pub const E_OUTOFMEMORY: i32 = -0x7FF8FFF2i32
+pub const E_INVALIDARG: i32 = -0x7FF8FFA9i32
+pub const HR_FILE_NOT_FOUND: i32 = -0x7FF8FFFEi32
+pub const TRUST_E_SUBJECT_NOT_TRUSTED: i32 = -0x7FF4FFFCi32
+
+pub const PST_E_OK: i32 = 0i32
+pub const PST_E_TYPE_EXISTS: i32 = -0x7FF3FFFCi32
+pub const PST_E_TYPE_NO_EXISTS: i32 = -0x7FF3FFFBi32
+pub const PST_E_ITEM_EXISTS: i32 = -0x7FF3FFF3i32
+pub const PST_E_ITEM_NO_ITEM: i32 = -0x7FF3FFF2i32
+pub const PST_E_ITEM_NOT_EMPTY: i32 = -0x7FF3FFF1i32
+
+pub const SCARD_E_INVALID_PARAMETER: i32 = -0x7FEFFFFCi32
+pub const SCARD_E_NO_READERS_AVAILABLE: i32 = -0x7FEFFFD2i32
+
+pub const STATUS_SUCCESS: i32 = 0i32
+pub const STATUS_UNSUCCESSFUL: i32 = -0x3FFFFFFFi32
+pub const STATUS_NOT_IMPLEMENTED: i32 = -0x3FFFFFFEi32
+pub const STATUS_INVALID_PARAMETER: i32 = -0x3FFFFFF3i32
+pub const STATUS_BUFFER_TOO_SMALL: i32 = -0x3FFFFFDDi32
+pub const STATUS_UNKNOWN_REVISION: i32 = -0x3FFFFFA8i32
+pub const STATUS_INVALID_PARAMETER_2: i32 = -0x3FFFFF10i32
+
+pub const CAPI_NOERROR: u32 = 0x0000u32
+pub const CAPI_ERR_REG_OS_RESOURCE: u32 = 0x1008u32
+pub const CAPI_ERR_REG_NOT_INSTALLED: u32 = 0x1009u32
+pub const CAPI_ERR_ILLEGAL_APP_ID: u32 = 0x1101u32
+pub const CAPI_ERR_OS_RESOURCE: u32 = 0x1108u32
+pub const CAPI_ERR_NOT_INSTALLED: u32 = 0x1109u32
+
+pub const WLDP_LOCKDOWN_DEFINED_FLAG: u32 = 0x8000_0000u32
+pub const WLDP_WINDOWS_LOCKDOWN_MODE_UNLOCKED: u32 = 0u32
+pub const WLDP_WINDOWS_LOCKDOWN_RESTRICTION_NONE: u32 = 0u32
+pub const HRESULT_FROM_NT_SUCCESS: i32 = 0x1000_0000i32
+
+// ---------------------------------------------------------------------------
+// CryptoAPI / PKI / Win32 UI shared constants
+// ---------------------------------------------------------------------------
+
+pub const X509_ASN_ENCODING: u32 = 0x0000_0001u32
+pub const PKCS_7_ASN_ENCODING: u32 = 0x0001_0000u32
+pub const CERT_STORE_PROV_MSG: u64 = 1u64
+pub const CERT_STORE_PROV_PKCS7: u64 = 5u64
+pub const CERT_STORE_PROV_SYSTEM_W: u64 = 10u64
+pub const CERT_SYSTEM_STORE_CURRENT_USER: u32 = 0x0001_0000u32
+pub const CERT_SYSTEM_STORE_LOCAL_MACHINE: u32 = 0x0002_0000u32
+pub const CERT_STORE_ADD_REPLACE_EXISTING: u32 = 3u32
+pub const CERT_SHA1_HASH_PROP_ID: u32 = 3u32
+pub const CERT_FRIENDLY_NAME_PROP_ID: u32 = 11u32
+pub const CERT_DESCRIPTION_PROP_ID: u32 = 13u32
+pub const CERT_ACCESS_STATE_PROP_ID: u32 = 14u32
+pub const CERT_NAME_SIMPLE_DISPLAY_TYPE: u32 = 4u32
+pub const CERT_NAME_ISSUER_FLAG: u32 = 0x0000_0001u32
+pub const CERT_X500_NAME_STR: u32 = 3u32
+pub const CRYPT_STRING_BASE64HEADER: u32 = 0x0000_0000u32
+pub const CRYPT_STRING_BASE64_ANY: u32 = 0x0000_0006u32
+pub const CRYPT_DECODE_ALLOC_FLAG: u32 = 0x0000_8000u32
+pub const X509_BASIC_CONSTRAINTS2: u64 = 15u64
+
+pub const CERT_CONTEXT_SIZE: u64 = 0x28u64
+pub const CERT_INFO_SIZE: u64 = 0xD0u64
+pub const PROPSHEETPAGE_SIZE: u64 = 0x68u64
+pub const MIN_PSP_SIZE: u32 = 72u32
+pub const MAX_PSP_SIZE: u32 = 4096u32
+
+pub const OID_MD5: str = "1.2.840.113549.2.5"
+pub const OID_SHA1: str = "1.3.14.3.2.26"
+pub const OID_SHA256: str = "2.16.840.1.101.3.4.2.1"
+pub const OID_SHA384: str = "2.16.840.1.101.3.4.2.2"
+pub const OID_SHA512: str = "2.16.840.1.101.3.4.2.3"
+pub const OID_BASIC_CONSTRAINTS2: str = "2.5.29.19"
+pub const OID_CATALOG_LIST: str = "1.3.6.1.4.1.311.12.1.1"
+pub const OID_CERT_PROP_PAGES_CALLBACK: str = "CryptUIDlgClientCertPropPagesCallback"
+
+pub const WS_POPUP: u32 = 0x8000_0000u32
+pub const WS_CHILD: u32 = 0x4000_0000u32
+pub const WS_VISIBLE: u32 = 0x1000_0000u32
+pub const WS_DISABLED: u32 = 0x0800_0000u32
+pub const WS_CAPTION: u32 = 0x00C0_0000u32
+pub const WS_BORDER: u32 = 0x0080_0000u32
+pub const WS_VSCROLL: u32 = 0x0020_0000u32
+pub const WS_SYSMENU: u32 = 0x0008_0000u32
+pub const WS_GROUP: u32 = 0x0002_0000u32
+pub const WS_TABSTOP: u32 = 0x0001_0000u32
+pub const WS_EX_DLGMODALFRAME: u32 = 0x0000_0001u32
+pub const DS_SETFONT: u32 = 0x0000_0040u32
+pub const DS_MODALFRAME: u32 = 0x0000_0080u32
+pub const DS_CONTROL: u32 = 0x0000_0400u32
+pub const DS_CENTER: u32 = 0x0000_0800u32
+pub const SS_LEFT: u32 = 0x0000_0000u32
+pub const SS_ICON: u32 = 0x0000_0003u32
+pub const SS_NOPREFIX: u32 = 0x0000_0080u32
+pub const ES_AUTOHSCROLL: u32 = 0x0000_0080u32
+pub const BS_PUSHBUTTON: u32 = 0x0000_0000u32
+pub const BS_DEFPUSHBUTTON: u32 = 0x0000_0001u32
+pub const BS_AUTORADIOBUTTON: u32 = 0x0000_0009u32
+pub const BST_CHECKED: u32 = 1u32
+pub const LBS_NOTIFY: u32 = 0x0000_0001u32
+pub const LBS_USETABSTOPS: u32 = 0x0000_0080u32
+pub const CBS_DROPDOWNLIST: u32 = 0x0000_0003u32
+
+pub const CLASS_BUTTON: u16 = 0x0080u16
+pub const CLASS_EDIT: u16 = 0x0081u16
+pub const CLASS_STATIC: u16 = 0x0082u16
+pub const CLASS_LISTBOX: u16 = 0x0083u16
+pub const CLASS_COMBOBOX: u16 = 0x0085u16
+
+pub const WM_DESTROY: u32 = 0x0002u32
+pub const WM_CLOSE: u32 = 0x0010u32
+pub const WM_NOTIFY: u32 = 0x004Eu32
+pub const WM_NCDESTROY: u32 = 0x0082u32
+pub const WM_INITDIALOG: u32 = 0x0110u32
+pub const WM_COMMAND: u32 = 0x0111u32
+pub const WM_STM_SETICON: u32 = 0x0170u32
+pub const WM_USER: u32 = 0x0400u32
+pub const CB_ADDSTRING: u32 = 0x0143u32
+pub const CB_GETCURSEL: u32 = 0x0147u32
+pub const CB_SETCURSEL: u32 = 0x014Eu32
+pub const CBN_SELCHANGE: u16 = 1u16
+pub const LB_ADDSTRING: u32 = 0x0180u32
+pub const LB_RESETCONTENT: u32 = 0x0184u32
+pub const LB_SETCURSEL: u32 = 0x0186u32
+pub const LB_GETCURSEL: u32 = 0x0188u32
+pub const LB_SETITEMDATA: u32 = 0x019Au32
+pub const LBN_SELCHANGE: u16 = 1u16
+pub const LBN_DBLCLK: u16 = 2u16
+pub const EN_CHANGE: u16 = 0x0300u16
+pub const SW_HIDE: i32 = 0i32
+pub const SW_SHOW: i32 = 5i32
+pub const DWLP_MSGRESULT: i32 = 0i32
+
+pub const IDOK: i32 = 1i32
+pub const IDCANCEL: i32 = 2i32
+pub const IDYES: i32 = 6i32
+pub const IDNO: i32 = 7i32
+pub const IDI_WARNING: u64 = 32515u64
+pub const RT_DIALOG: u64 = 5u64
+
+pub const PSP_DLGINDIRECT: u32 = 0x0000_0001u32
+pub const PSP_USETITLE: u32 = 0x0000_0008u32
+pub const PSP_USECALLBACK: u32 = 0x0000_0080u32
+pub const PSPCB_RELEASE: u32 = 1u32
+pub const PSPCB_CREATE: u32 = 2u32
+
+pub const PSM_SETCURSEL: u32 = WM_USER + 101u32
+pub const PSM_CHANGED: u32 = WM_USER + 104u32
+pub const PSM_UNCHANGED: u32 = WM_USER + 109u32
+pub const PSM_PRESSBUTTON: u32 = WM_USER + 113u32
+pub const PSM_GETCURRENTPAGEHWND: u32 = WM_USER + 118u32
+pub const PSBTN_FINISH: u64 = 2u64
+pub const PSBTN_OK: u64 = 3u64
+pub const PSBTN_APPLYNOW: u64 = 4u64
+pub const PSBTN_CANCEL: u64 = 5u64
+pub const PSN_SETACTIVE: u32 = 0xFFFF_FF38u32   // (0u32).wrapping_sub(200)
+pub const PSN_KILLACTIVE: u32 = 0xFFFF_FF37u32  // (0u32).wrapping_sub(201)
+pub const PSN_APPLY: u32 = 0xFFFF_FF36u32       // (0u32).wrapping_sub(202)
+pub const PSN_RESET: u32 = 0xFFFF_FF35u32       // (0u32).wrapping_sub(203)
+pub const PSN_QUERYCANCEL: u32 = 0xFFFF_FF2Fu32 // (0u32).wrapping_sub(209)

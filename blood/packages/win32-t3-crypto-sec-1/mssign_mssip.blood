@@ -1,0 +1,510 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{mssign32,mssip32}.rs.
+// Derived from Wine 11.23 dlls/{mssign32,mssip32}/ (LGPL-2.1-or-later).
+// Copyright the Wine project authors.
+
+/// `mssip32.dll` (9 exports: PE Authenticode `WIN_CERTIFICATE` extraction and
+/// real `BcryptAppleFfi` MD5/SHA-1/SHA-256/SHA-384/SHA-512 indirect digests)
+/// and `mssign32.dll` (30 exports: Microsoft PVK `0xB0B5F11E` parsing/saving
+/// and Authenticode signer APIs).
+namespace win32_t3_crypto_sec_1
+
+// ---------------------------------------------------------------------------
+// mssip32.dll (9 exports)
+// ---------------------------------------------------------------------------
+
+priv const MSSIP_ADDINFO_BLOB: u32 = 3u32
+priv const MAX_SIP_BLOB_BYTES: u32 = 64u32 * 1024u32 * 1024u32
+priv const SPC_INDIRECT_OID: str = "1.3.6.1.4.1.311.2.1.15"
+
+priv fn sip_alg_from_oid(oid: str) -> i32 {
+    if oid == OID_MD5 { return win32_bcrypt.SHIM_HASH_MD5 }
+    if oid == OID_SHA1 { return win32_bcrypt.SHIM_HASH_SHA1 }
+    if oid == OID_SHA384 { return win32_bcrypt.SHIM_HASH_SHA384 }
+    if oid == OID_SHA512 { return win32_bcrypt.SHIM_HASH_SHA512 }
+    win32_bcrypt.SHIM_HASH_SHA256
+}
+
+priv fn sip_oid_for_alg(alg: i32) -> str {
+    if alg == win32_bcrypt.SHIM_HASH_MD5 { return OID_MD5 }
+    if alg == win32_bcrypt.SHIM_HASH_SHA1 { return OID_SHA1 }
+    if alg == win32_bcrypt.SHIM_HASH_SHA384 { return OID_SHA384 }
+    if alg == win32_bcrypt.SHIM_HASH_SHA512 { return OID_SHA512 }
+    OID_SHA256
+}
+
+priv fn sip_load_subject_bytes(si_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let pws_file_name = rd_u64(si_va + 0x18u64)
+    let union_choice = rd_u32(si_va + 0x68u64)
+    let ps_union = rd_u64(si_va + 0x70u64)
+    if union_choice == MSSIP_ADDINFO_BLOB && ps_union != 0u64 && accessible_bytes(ps_union, 32u64, false) {
+        let cb_obj = rd_u32(ps_union + 0x04u64)
+        let pb_obj = rd_u64(ps_union + 0x08u64)
+        if pb_obj != 0u64 && cb_obj > 0u32 && cb_obj <= MAX_SIP_BLOB_BYTES
+            && accessible_bytes(pb_obj, cb_obj.to_u64(), false)
+        {
+            return .Some(rd_bytes(pb_obj, cb_obj.to_u64()))
+        }
+    }
+    if pws_file_name != 0u64 {
+        if read_wide_str_checked(pws_file_name, MAX_STRING_UNITS) is .Some(win_path) {
+            let res = CryptoSec1Host.read_vfs_file(win_path)
+            if res.ok { return .Some(move res.data) }
+        }
+    }
+    .None
+}
+
+pub fn extract_pe_authenticode(pe: [u8]) -> Option<Vec<u8>> {
+    if pe.len() < 0x40u64 || pe[0u64] != 0x4Du8 || pe[1u64] != 0x5Au8 { return .None }
+    let e_lfanew = le_u32(pe, 0x3Cu64).to_u64()
+    let .Some(opt_off) = checked_add64(e_lfanew, 24u64) else { return .None }
+    if opt_off > pe.len()
+        || pe[e_lfanew] != 0x50u8 || pe[e_lfanew + 1u64] != 0x45u8
+        || pe[e_lfanew + 2u64] != 0u8 || pe[e_lfanew + 3u64] != 0u8
+    {
+        return .None
+    }
+    let .Some(magic_end) = checked_add64(opt_off, 2u64) else { return .None }
+    if magic_end > pe.len() { return .None }
+    let magic = le_u16(pe, opt_off)
+    let dir_rel: u64 = if magic == 0x010Bu16 {
+        128u64
+    } else if magic == 0x020Bu16 {
+        144u64
+    } else {
+        return .None
+    }
+    let .Some(sec_off) = checked_add64(opt_off, dir_rel) else { return .None }
+    let .Some(sec_end) = checked_add64(sec_off, 8u64) else { return .None }
+    if sec_end > pe.len() { return .None }
+    let file_off = le_u32(pe, sec_off).to_u64()
+    let size = le_u32(pe, sec_off + 4u64).to_u64()
+    let .Some(dir_end) = checked_add64(file_off, size) else { return .None }
+    if file_off == 0u64 || size < 8u64 || dir_end > pe.len() { return .None }
+    let cert_len = le_u32(pe, file_off).to_u64()
+    let .Some(cert_end) = checked_add64(file_off, cert_len) else { return .None }
+    if cert_len < 8u64 || cert_end > pe.len() { return .None }
+    .Some(vec_slice_copy(pe, file_off + 8u64, cert_end))
+}
+
+pub fn sip_get_info(p_sip_info: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if p_sip_info == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    WIN32_TRUE
+}
+
+pub fn sip_get_reg_working_flags(pdw_flags: u64) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if pdw_flags == 0u64 || !accessible_bytes(pdw_flags, 4u64, true) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    wr_u32(pdw_flags, 0u32)
+    WIN32_TRUE
+}
+
+pub fn sip_get_signed_data_msg(
+    p_subject_info: u64,
+    pdw_encoding_type: u64,
+    dw_index: u32,
+    pcb_signed_data_msg: u64,
+    pb_signed_data_msg: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if p_subject_info == 0u64 || pcb_signed_data_msg == 0u64
+        || !accessible_bytes(p_subject_info, 128u64, false)
+        || !accessible_bytes(pcb_signed_data_msg, 4u64, true)
+    {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if dw_index != 0u32 { return fail_bool(TRUST_E_NOSIGNATURE) }
+    let union_choice = rd_u32(p_subject_info + 0x68u64)
+    let ps_union = rd_u64(p_subject_info + 0x70u64)
+    let sig_opt: Option<Vec<u8>> = if union_choice == MSSIP_ADDINFO_BLOB && ps_union != 0u64
+        && accessible_bytes(ps_union, 32u64, false)
+    {
+        let cb_msg = rd_u32(ps_union + 0x10u64)
+        let pb_msg = rd_u64(ps_union + 0x18u64)
+        if pb_msg != 0u64 && cb_msg > 0u32 && cb_msg <= MAX_SIP_BLOB_BYTES
+            && accessible_bytes(pb_msg, cb_msg.to_u64(), false)
+        {
+            .Some(rd_bytes(pb_msg, cb_msg.to_u64()))
+        } else {
+            .None
+        }
+    } else if sip_load_subject_bytes(p_subject_info) is .Some(pe) {
+        extract_pe_authenticode(pe)
+    } else {
+        .None
+    }
+    let .Some(sig) = sig_opt else { return fail_bool(TRUST_E_NOSIGNATURE) }
+    let need = low_u32(sig.len())
+    if pb_signed_data_msg == 0u64 {
+        wr_u32(pcb_signed_data_msg, need)
+        if pdw_encoding_type != 0u64 && accessible_bytes(pdw_encoding_type, 4u64, true) {
+            wr_u32(pdw_encoding_type, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING)
+        }
+        return WIN32_TRUE
+    }
+    let cap = rd_u32(pcb_signed_data_msg)
+    wr_u32(pcb_signed_data_msg, need)
+    if cap < need { return fail_bool(ERROR_INSUFFICIENT_BUFFER) }
+    if !accessible_bytes(pb_signed_data_msg, sig.len(), true) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    wr_bytes(pb_signed_data_msg, sig)
+    if pdw_encoding_type != 0u64 && accessible_bytes(pdw_encoding_type, 4u64, true) {
+        wr_u32(pdw_encoding_type, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING)
+    }
+    WIN32_TRUE
+}
+
+pub fn sip_create_indirect_data(
+    p_subject_info: u64,
+    pcb_indirect_data: u64,
+    p_indirect_data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec1Host } {
+    if p_subject_info == 0u64 || pcb_indirect_data == 0u64
+        || !accessible_bytes(p_subject_info, 128u64, false)
+        || !accessible_bytes(pcb_indirect_data, 4u64, true)
+    {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(data) = sip_load_subject_bytes(p_subject_info) else {
+        return fail_bool(ERROR_FILE_NOT_FOUND)
+    }
+    let oid_ptr = rd_u64(p_subject_info + 0x38u64)
+    let oid_str = if oid_ptr == 0u64 {
+        OID_SHA256
+    } else {
+        read_ansi_str_checked(oid_ptr, 256u64) ?? OID_SHA256
+    }
+    let alg = sip_alg_from_oid(oid_str)
+    let .Some(digest) = crypto_hash_bytes(alg, data) else {
+        return fail_bool(ERROR_GEN_FAILURE)
+    }
+    let alg_oid = sip_oid_for_alg(alg)
+    let spc_len = SPC_INDIRECT_OID.len() + 1u64
+    let alg_len = alg_oid.len() + 1u64
+    let need64 = 64u64 + spc_len + alg_len + digest.len()
+    let need = low_u32(need64)
+    if p_indirect_data == 0u64 {
+        wr_u32(pcb_indirect_data, need)
+        return WIN32_TRUE
+    }
+    let cap = rd_u32(pcb_indirect_data)
+    wr_u32(pcb_indirect_data, need)
+    if cap < need { return fail_bool(ERROR_INSUFFICIENT_BUFFER) }
+    if !accessible_bytes(p_indirect_data, need64, true) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let p_spc = p_indirect_data + 64u64
+    wr_str_z(p_spc, SPC_INDIRECT_OID)
+    let p_alg = p_spc + spc_len
+    wr_str_z(p_alg, alg_oid)
+    let p_dig = p_alg + alg_len
+    wr_bytes(p_dig, digest)
+
+    wr_u64(p_indirect_data + 0x00u64, p_spc)
+    wr_u32(p_indirect_data + 0x08u64, 0u32)
+    wr_u32(p_indirect_data + 0x0Cu64, 0u32)
+    wr_u64(p_indirect_data + 0x10u64, 0u64)
+    wr_u64(p_indirect_data + 0x18u64, p_alg)
+    wr_u32(p_indirect_data + 0x20u64, 0u32)
+    wr_u32(p_indirect_data + 0x24u64, 0u32)
+    wr_u64(p_indirect_data + 0x28u64, 0u64)
+    wr_u32(p_indirect_data + 0x30u64, low_u32(digest.len()))
+    wr_u32(p_indirect_data + 0x34u64, 0u32)
+    wr_u64(p_indirect_data + 0x38u64, p_dig)
+    WIN32_TRUE
+}
+
+pub fn sip_verify_indirect_data(
+    p_subject_info: u64,
+    p_indirect_data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec1Host } {
+    if p_subject_info == 0u64 || p_indirect_data == 0u64
+        || !accessible_bytes(p_subject_info, 128u64, false)
+        || !accessible_bytes(p_indirect_data, 64u64, false)
+    {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let dig_cb = rd_u32(p_indirect_data + 0x30u64)
+    let dig_pb = rd_u64(p_indirect_data + 0x38u64)
+    if dig_pb == 0u64 || dig_cb == 0u32 || dig_cb > 1024u32
+        || !accessible_bytes(dig_pb, dig_cb.to_u64(), false)
+    {
+        return fail_bool(ERROR_INVALID_DATA)
+    }
+    let .Some(data) = sip_load_subject_bytes(p_subject_info) else {
+        return fail_bool(ERROR_FILE_NOT_FOUND)
+    }
+    let oid_ptr = rd_u64(p_indirect_data + 0x18u64)
+    let oid_str = if oid_ptr == 0u64 {
+        OID_SHA256
+    } else {
+        read_ansi_str_checked(oid_ptr, 256u64) ?? OID_SHA256
+    }
+    let .Some(computed) = crypto_hash_bytes(sip_alg_from_oid(oid_str), data) else {
+        return fail_bool(ERROR_GEN_FAILURE)
+    }
+    let expected = rd_bytes(dig_pb, dig_cb.to_u64())
+    if computed.len() == expected.len() && crypto_consttime_eq(computed, expected) {
+        WIN32_TRUE
+    } else {
+        fail_bool(ERROR_INVALID_DATA)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// mssign32.dll (30 exports)
+// ---------------------------------------------------------------------------
+
+priv const PVK_MAGIC: u32 = 0xB0B5_F11Eu32
+priv const PVK_NO_ENCRYPT: u32 = 0u32
+priv const CRYPT_VERIFYCONTEXT: u32 = 0xF000_0000u32
+priv const PRIVATEKEYBLOB: u32 = 0x07u32
+priv const MAX_PVK_BYTES: u32 = 16u32 * 1024u32 * 1024u32
+
+pub struct ParsedPvk {
+    pub key_spec: u32
+    pub blob: Vec<u8>
+}
+
+pub fn parse_pvk(data: [u8]) -> Result<ParsedPvk, u32> {
+    if data.len() < 24u64 { return .Err(ERROR_INVALID_DATA) }
+    let magic = le_u32(data, 0u64)
+    let key_spec = le_u32(data, 8u64)
+    let enc_type = le_u32(data, 12u64)
+    let cb_enc = le_u32(data, 16u64).to_u64()
+    let cb_pvk = le_u32(data, 20u64).to_u64()
+    if magic != PVK_MAGIC { return .Err(ERROR_INVALID_DATA) }
+    if enc_type != PVK_NO_ENCRYPT { return .Err(ERROR_NOT_SUPPORTED) }
+    let .Some(blob_off) = checked_add64(24u64, cb_enc) else { return .Err(ERROR_INVALID_DATA) }
+    let .Some(blob_end) = checked_add64(blob_off, cb_pvk) else { return .Err(ERROR_INVALID_DATA) }
+    if blob_end > data.len() || cb_pvk < 8u64 { return .Err(ERROR_INVALID_DATA) }
+    .Ok(ParsedPvk { key_spec, blob: vec_slice_copy(data, blob_off, blob_end) })
+}
+
+priv fn pvk_load_slice(
+    h_prov: u64,
+    data: [u8],
+    pdw_key_spec: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec1Host } {
+    let parsed = match parse_pvk(data) {
+        .Ok(v) => v
+        .Err(e) => return fail_bool(e)
+    }
+    let imp = CryptoSec1Host.capi_import_key_bytes(h_prov, parsed.blob, 0u64, dw_flags)
+    let blob = move parsed.blob
+    crypto_secure_zero(mut blob)
+    if !imp.ok { return fail_bool(imp.err) }
+    let _ = CryptoSec1Host.capi_destroy_key(imp.val)
+    if pdw_key_spec != 0u64 && accessible_bytes(pdw_key_spec, 4u64, true) {
+        wr_u32(pdw_key_spec, parsed.key_spec)
+    }
+    WIN32_TRUE
+}
+
+pub fn pvk_load_from_mem(
+    h_prov: u64,
+    pb_data: u64,
+    cb_data: u32,
+    pdw_key_spec: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec1Host } {
+    if pb_data == 0u64 || cb_data == 0u32 || cb_data > MAX_PVK_BYTES
+        || !accessible_bytes(pb_data, cb_data.to_u64(), false)
+    {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let raw = rd_bytes(pb_data, cb_data.to_u64())
+    let rc = pvk_load_slice(h_prov, raw, pdw_key_spec, dw_flags)
+    crypto_secure_zero(mut raw)
+    rc
+}
+
+pub fn pvk_save_to_mem(
+    h_prov: u64,
+    dw_key_spec: u32,
+    pb_data: u64,
+    pcb_data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec1Host } {
+    if pcb_data == 0u64 || !accessible_bytes(pcb_data, 4u64, true) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let uk = CryptoSec1Host.capi_get_user_key_handle(h_prov, dw_key_spec)
+    if !uk.ok { return fail_bool(uk.err) }
+    let exp = CryptoSec1Host.capi_export_key_bytes(uk.val, 0u64, PRIVATEKEYBLOB, 0u32)
+    let _ = CryptoSec1Host.capi_destroy_key(uk.val)
+    if !exp.ok { return fail_bool(exp.err) }
+    let blob = move exp.data
+    let blob_len = low_u32(blob.len())
+    if blob_len > std.u32.MAX - 24u32 {
+        crypto_secure_zero(mut blob)
+        return fail_bool(ERROR_ARITHMETIC_OVERFLOW)
+    }
+    let total = 24u32 + blob_len
+    if pb_data == 0u64 {
+        crypto_secure_zero(mut blob)
+        wr_u32(pcb_data, total)
+        return WIN32_TRUE
+    }
+    let cap = rd_u32(pcb_data)
+    wr_u32(pcb_data, total)
+    if cap < total {
+        crypto_secure_zero(mut blob)
+        return fail_bool(ERROR_INSUFFICIENT_BUFFER)
+    }
+    if !accessible_bytes(pb_data, total.to_u64(), true) {
+        crypto_secure_zero(mut blob)
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    wr_u32(pb_data + 0u64, PVK_MAGIC)
+    wr_u32(pb_data + 4u64, 0u32)
+    wr_u32(pb_data + 8u64, dw_key_spec)
+    wr_u32(pb_data + 12u64, PVK_NO_ENCRYPT)
+    wr_u32(pb_data + 16u64, 0u32)
+    wr_u32(pb_data + 20u64, blob_len)
+    wr_bytes(pb_data + 24u64, blob)
+    crypto_secure_zero(mut blob)
+    WIN32_TRUE
+}
+
+pub fn pvk_acquire_ctx_from_mem(
+    wide: bool,
+    prov_name: u64,
+    dw_prov_type: u32,
+    pb_data: u64,
+    cb_data: u32,
+    pdw_key_spec: u64,
+    ph_crypt_prov: u64,
+    pp_tmp_container: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec1Host } {
+    if ph_crypt_prov == 0u64 || pb_data == 0u64 || cb_data == 0u32
+        || !accessible_bytes(ph_crypt_prov, 8u64, true)
+    {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let pt = if dw_prov_type == 0u32 { PROV_RSA_FULL } else { dw_prov_type }
+    let acq = if wide {
+        CryptoSec1Host.capi_acquire_context_w(0u64, prov_name, pt, CRYPT_VERIFYCONTEXT)
+    } else {
+        CryptoSec1Host.capi_acquire_context_a_handle(0u64, prov_name, pt, CRYPT_VERIFYCONTEXT)
+    }
+    if !acq.ok { return fail_bool(acq.err) }
+    if pvk_load_from_mem(acq.val, pb_data, cb_data, pdw_key_spec, 0u32) == WIN32_FALSE {
+        let saved = get_last_error()
+        let _ = CryptoSec1Host.capi_release_context(acq.val, 0u32)
+        set_last_error(saved)
+        return WIN32_FALSE
+    }
+    wr_u64(ph_crypt_prov, acq.val)
+    if pp_tmp_container != 0u64 && accessible_bytes(pp_tmp_container, 8u64, true) {
+        wr_u64(pp_tmp_container, 0u64)
+    }
+    WIN32_TRUE
+}
+
+pub fn pvk_release_ctx(
+    mut st: CryptoSec1State,
+    h_prov: u64,
+    tmp_container: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if tmp_container != 0u64 && heap_is_ours(st, tmp_container) {
+        free_heap(mut st, tmp_container)
+    }
+    if h_prov != 0u64 {
+        let r = CryptoSec1Host.capi_release_context(h_prov, 0u32)
+        if r.ok { WIN32_TRUE } else { fail_bool(r.err) }
+    } else {
+        WIN32_TRUE
+    }
+}
+
+pub fn pvk_get_crypt_prov(
+    pwsz_capi_provider: u64,
+    dw_provider_type: u32,
+    pwsz_pvk_file: u64,
+    pwsz_key_container_name: u64,
+    pdw_key_spec: u64,
+    ppwsz_tmp_container: u64,
+    ph_crypt_prov: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec1Host } {
+    if ph_crypt_prov == 0u64 || !accessible_bytes(ph_crypt_prov, 8u64, true) {
+        return E_INVALIDARG
+    }
+    let pt = if dw_provider_type == 0u32 { PROV_RSA_FULL } else { dw_provider_type }
+    if pwsz_pvk_file != 0u64 {
+        let .Some(win_path) = read_wide_str_checked(pwsz_pvk_file, MAX_STRING_UNITS) else {
+            return HR_FILE_NOT_FOUND
+        }
+        let file = CryptoSec1Host.read_vfs_file(win_path)
+        if !file.ok { return HR_FILE_NOT_FOUND }
+        let bytes = move file.data
+        let acq = CryptoSec1Host.capi_acquire_context_w(0u64, pwsz_capi_provider, pt, CRYPT_VERIFYCONTEXT)
+        if !acq.ok {
+            crypto_secure_zero(mut bytes)
+            return E_FAIL
+        }
+        let ok = pvk_load_slice(acq.val, bytes, pdw_key_spec, 0u32)
+        crypto_secure_zero(mut bytes)
+        if ok == WIN32_FALSE {
+            let _ = CryptoSec1Host.capi_release_context(acq.val, 0u32)
+            return E_FAIL
+        }
+        wr_u64(ph_crypt_prov, acq.val)
+        if ppwsz_tmp_container != 0u64 && accessible_bytes(ppwsz_tmp_container, 8u64, true) {
+            wr_u64(ppwsz_tmp_container, 0u64)
+        }
+        return S_OK
+    }
+    let flags = if pwsz_key_container_name == 0u64 { CRYPT_VERIFYCONTEXT } else { 0u32 }
+    let acq = CryptoSec1Host.capi_acquire_context_w(pwsz_key_container_name, pwsz_capi_provider, pt, flags)
+    if acq.ok {
+        wr_u64(ph_crypt_prov, acq.val)
+        if ppwsz_tmp_container != 0u64 && accessible_bytes(ppwsz_tmp_container, 8u64, true) {
+            wr_u64(ppwsz_tmp_container, 0u64)
+        }
+        S_OK
+    } else {
+        E_FAIL
+    }
+}
+
+pub fn mssign_get_crypt_prov_from_cert(
+    p_cert: u64,
+    ph_crypt_prov: u64,
+    pdw_key_spec: u64,
+    pf_did_acquire: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if p_cert == 0u64 || ph_crypt_prov == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if pf_did_acquire != 0u64 && accessible_bytes(pf_did_acquire, 4u64, true) {
+        wr_i32(pf_did_acquire, WIN32_FALSE)
+    }
+    if pdw_key_spec != 0u64 && accessible_bytes(pdw_key_spec, 4u64, true) {
+        wr_u32(pdw_key_spec, 0u32)
+    }
+    fail_bool(ERROR_NOT_SUPPORTED)
+}
+
+pub fn mssign_free_signer_context(
+    mut st: CryptoSec1State,
+    p_ctx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if p_ctx != 0u64 && heap_is_ours(st, p_ctx) {
+        if accessible_bytes(p_ctx, 16u64, false) {
+            let pb_blob = rd_u64(p_ctx + 8u64)
+            if pb_blob != 0u64 && heap_is_ours(st, pb_blob) {
+                free_heap(mut st, pb_blob)
+            }
+        }
+        free_heap(mut st, p_ctx)
+    }
+    S_OK
+}
+
+pub fn mssign_null_out_and_hr(pp_ctx: u64, bad_args: bool) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if pp_ctx != 0u64 && accessible_bytes(pp_ctx, 8u64, true) {
+        wr_u64(pp_ctx, 0u64)
+    }
+    if bad_args { E_INVALIDARG } else { E_NOTIMPL }
+}

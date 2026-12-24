@@ -1,0 +1,451 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/cryptui/dlg132.rs (data & snapshotting).
+// Derived from Wine 11.23 dlls/cryptui/ (LGPL-2.1-or-later).
+// Copyright the Wine project authors.
+
+/// Context validation, store and `PROPSHEETPAGE` snapshotting, and built-in
+/// page builders for `CryptUIDlgViewCRL{A,W}`, `CryptUIDlgViewCTL{A,W}`, and
+/// `CryptUIDlgViewCertificateProperties{A,W}`.
+namespace win32_t3_crypto_sec_1
+
+pub const MAX_CUSTOM_PAGES: u32 = 0xFFu32
+priv const MAX_DISPLAY_ENTRIES: u64 = 1024u64
+priv const CRL_CONTEXT_SIZE: u64 = 40u64
+priv const CRL_INFO_SIZE: u64 = 96u64
+priv const CTL_CONTEXT_SIZE: u64 = 64u64
+priv const CTL_INFO_SIZE: u64 = 128u64
+
+pub fn dlg_valid_owner(hwnd: u64) -> Result<u64, u32> needs { CryptoSec1Host } {
+    if hwnd == 0u64 { return .Ok(0u64) }
+    if !CryptoSec1Host.is_window(hwnd) { return .Err(ERROR_INVALID_WINDOW_HANDLE) }
+    .Ok(hwnd)
+}
+
+pub fn dlg_read_opt_title(ptr: u64, ansi: bool) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if ptr == 0u64 { return .Ok(.None) }
+    if ansi {
+        let .Some(s) = read_ansi_str_checked(ptr, MAX_STRING_UNITS) else { return .Err(E_INVALIDARG_U32) }
+        .Ok(.Some(move s))
+    } else {
+        let .Some(s) = read_wide_str_checked(ptr, MAX_STRING_UNITS) else { return .Err(E_INVALIDARG_U32) }
+        .Ok(.Some(move s))
+    }
+}
+
+pub fn dlg_acquire_cert(ptr: u64) -> Result<u64, u32> needs { CryptoSec1Host } {
+    if ptr == 0u64 || !accessible_bytes(ptr, CERT_CONTEXT_SIZE, false) { return .Err(E_INVALIDARG_U32) }
+    if !CryptoSec1Host.cert_is_owned_context(ptr) { return .Err(ERROR_INVALID_HANDLE) }
+    let dup = CryptoSec1Host.cert_duplicate_context(ptr)
+    if dup == 0u64 || !CryptoSec1Host.cert_is_owned_context(dup) { return .Err(ERROR_INVALID_HANDLE) }
+    .Ok(dup)
+}
+
+pub fn dlg_acquire_crl(ptr: u64) -> Result<u64, u32> needs { CryptoSec1Host } {
+    if ptr == 0u64 || !accessible_bytes(ptr, CRL_CONTEXT_SIZE, false) { return .Err(E_INVALIDARG_U32) }
+    let dup = CryptoSec1Host.cert_duplicate_crl(ptr)
+    if dup == 0u64 { return .Err(ERROR_INVALID_HANDLE) }
+    .Ok(dup)
+}
+
+pub fn dlg_acquire_ctl(ptr: u64) -> Result<u64, u32> needs { CryptoSec1Host } {
+    if ptr == 0u64 || !accessible_bytes(ptr, CTL_CONTEXT_SIZE, false) { return .Err(E_INVALIDARG_U32) }
+    let dup = CryptoSec1Host.cert_duplicate_ctl(ptr)
+    if dup == 0u64 { return .Err(ERROR_INVALID_HANDLE) }
+    .Ok(dup)
+}
+
+pub fn dlg_close_stores(stores: [u64]) needs { CryptoSec1Host } {
+    for i in 0u64..stores.len() {
+        if stores[i] != 0u64 { CryptoSec1Host.cert_close_store(stores[i], 0u32) }
+    }
+}
+
+pub fn dlg_snapshot_stores(count: u32, ptr: u64) -> Result<Vec<u64>, u32> needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if count == 0u32 { return .Ok([]) }
+    if count > MAX_CUI_STORES { return .Err(E_INVALIDARG_U32) }
+    if ptr == 0u64 || !accessible_units(ptr, count.to_u64(), 8u64, false) { return .Err(E_INVALIDARG_U32) }
+    let out: Vec<u64> = Vec.with_capacity(count.to_u64())
+    for i in 0u64..count.to_u64() {
+        let h = rd_u64(ptr + i * 8u64)
+        if h != 0u64 {
+            if !CryptoSec1Host.cert_is_owned_store(h) {
+                dlg_close_stores(out)
+                return .Err(ERROR_INVALID_HANDLE)
+            }
+            let dup = CryptoSec1Host.cert_duplicate_store(h)
+            if dup == 0u64 || !CryptoSec1Host.cert_is_owned_store(dup) {
+                dlg_close_stores(out)
+                return .Err(ERROR_INVALID_HANDLE)
+            }
+            out.push(dup)
+        }
+    }
+    .Ok(move out)
+}
+
+pub fn dlg_free_custom_pages(mut st: CryptoSec1State, pages: [CustomPageSpec]) needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    for i in 0u64..pages.len() {
+        free_local(mut st, pages[i].title_va)
+        state_heap_free(mut st, pages[i].guest_psp_va)
+    }
+}
+
+pub fn dlg_validate_page(
+    mut st: CryptoSec1State,
+    raw0: PropSheetPageRaw,
+    ansi: bool,
+    fallback_idx: u64,
+) -> Result<CustomPageSpec, u32> needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let raw = raw0
+    raw.dw_size = low_u32(PROPSHEETPAGE_SIZE)
+    if raw.pfn_dlg_proc != 0u64 && !CryptoSec1Host.is_valid_dialog_proc(raw.pfn_dlg_proc) {
+        return .Err(E_INVALIDARG_U32)
+    }
+    if (raw.dw_flags & PSP_USECALLBACK) != 0u32 && raw.pfn_callback != 0u64
+        && !CryptoSec1Host.is_valid_callback(raw.pfn_callback)
+    {
+        return .Err(E_INVALIDARG_U32)
+    }
+    let title: str = "Page ${fallback_idx + 1u64}"
+    let title_va = 0u64
+    if (raw.dw_flags & PSP_USETITLE) != 0u32 && raw.psz_title > 0xFFFFu64 {
+        let s: str = if ansi {
+            let .Some(t) = read_ansi_str_checked(raw.psz_title, MAX_STRING_UNITS) else {
+                return .Err(E_INVALIDARG_U32)
+            }
+            move t
+        } else {
+            let .Some(t) = read_wide_str_checked(raw.psz_title, MAX_STRING_UNITS) else {
+                return .Err(E_INVALIDARG_U32)
+            }
+            move t
+        }
+        let wu = str_to_wunits(s)
+        title_va = alloc_local_wide_copy(mut st, wu)
+        if title_va == 0u64 { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+        raw.psz_title = title_va
+        title = move s
+    }
+    let tmpl_name: str = ""
+    if (raw.dw_flags & PSP_DLGINDIRECT) != 0u32 {
+        if raw.psz_template == 0u64 || !accessible_bytes(raw.psz_template, 18u64, false) {
+            free_local(mut st, title_va)
+            return .Err(E_INVALIDARG_U32)
+        }
+    } else if raw.psz_template > 0xFFFFu64 {
+        let parsed: Option<str> = if ansi {
+            read_ansi_str_checked(raw.psz_template, MAX_STRING_UNITS)
+        } else {
+            read_wide_str_checked(raw.psz_template, MAX_STRING_UNITS)
+        }
+        let .Some(tn) = parsed else {
+            free_local(mut st, title_va)
+            return .Err(E_INVALIDARG_U32)
+        }
+        tmpl_name = move tn
+    }
+    let psp_va = state_heap_alloc(mut st, PROPSHEETPAGE_SIZE, true)
+    if psp_va == 0u64 {
+        free_local(mut st, title_va)
+        return .Err(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    wr_propsheet_page(psp_va, raw)
+    .Ok(CustomPageSpec {
+        title: move title, ansi, raw, guest_psp_va: psp_va, title_va, template_name: move tmpl_name,
+    })
+}
+
+pub fn dlg_snapshot_custom_pages(
+    mut st: CryptoSec1State,
+    count: u32,
+    ptr: u64,
+    ansi: bool,
+) -> Result<Vec<CustomPageSpec>, u32> needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if count == 0u32 { return .Ok([]) }
+    if count > MAX_CUSTOM_PAGES || ptr == 0u64 { return .Err(E_INVALIDARG_U32) }
+    let out: Vec<CustomPageSpec> = []
+    let cursor = ptr
+    for i in 0u64..count.to_u64() {
+        if !accessible_bytes(cursor, 4u64, false) {
+            dlg_free_custom_pages(mut st, out)
+            return .Err(E_INVALIDARG_U32)
+        }
+        let psz = rd_u32(cursor)
+        if psz < MIN_PSP_SIZE || psz > MAX_PSP_SIZE || !accessible_bytes(cursor, psz.to_u64(), false) {
+            dlg_free_custom_pages(mut st, out)
+            return .Err(E_INVALIDARG_U32)
+        }
+        let scratch = state_heap_alloc(mut st, PROPSHEETPAGE_SIZE, true)
+        if scratch == 0u64 {
+            dlg_free_custom_pages(mut st, out)
+            return .Err(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        let copy_len = min_u64(psz.to_u64(), PROPSHEETPAGE_SIZE)
+        wr_bytes(scratch, rd_bytes(cursor, copy_len))
+        let raw = rd_propsheet_page(scratch)
+        state_heap_free(mut st, scratch)
+        match dlg_validate_page(mut st, raw, ansi, i) {
+            .Ok(spec) => out.push(move spec)
+            .Err(code) => {
+                dlg_free_custom_pages(mut st, out)
+                return .Err(code)
+            }
+        }
+        let .Some(nxt) = checked_add64(cursor, psz.to_u64()) else {
+            dlg_free_custom_pages(mut st, out)
+            return .Err(E_INVALIDARG_U32)
+        }
+        cursor = nxt
+    }
+    .Ok(move out)
+}
+
+pub fn dlg_collect_oid_pages(
+    mut st: CryptoSec1State,
+    cert: u64,
+) -> Result<Vec<CustomPageSpec>, u32> needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let raws = match collect_cert_prop_ext_pages_raw(mut st, cert, true) {
+        .Ok(v) => v
+        .Err(code) => return .Err(code)
+    }
+    let out: Vec<CustomPageSpec> = []
+    for i in 0u64..raws.len() {
+        let psz = raws[i].dw_size
+        if psz < MIN_PSP_SIZE || psz > MAX_PSP_SIZE {
+            dlg_free_custom_pages(mut st, out)
+            return .Err(E_INVALIDARG_U32)
+        }
+        match dlg_validate_page(mut st, raws[i], false, i) {
+            .Ok(spec) => out.push(move spec)
+            .Err(code) => {
+                dlg_free_custom_pages(mut st, out)
+                return .Err(code)
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn rd_blob_bounded(blob_va: u64, max_len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let cb = rd_u32(blob_va).to_u64()
+    let pb = rd_u64(blob_va + 8u64)
+    let len = min_u64(cb, max_len)
+    if len == 0u64 || pb == 0u64 || !accessible_bytes(pb, len, false) { return [] }
+    rd_bytes(pb, len)
+}
+
+pub fn dlg_extract_crl_pages(
+    crl_va: u64,
+    hide_list: bool,
+) -> Vec<BuiltinPageData> needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let cb_enc = rd_u32(crl_va + 0x10u64)
+    let p_info = rd_u64(crl_va + 0x18u64)
+    let general: Vec<str> = []
+    let revoked: Vec<str> = []
+    if p_info != 0u64 && accessible_bytes(p_info, CRL_INFO_SIZE, false) {
+        let ver = sat_add32(rd_u32(p_info + 0x00u64), 1u32)
+        let alg_ptr = rd_u64(p_info + 0x08u64)
+        let this_upd = rd_u64(p_info + 0x30u64)
+        let next_upd = rd_u64(p_info + 0x38u64)
+        let c_entry = rd_u32(p_info + 0x40u64)
+        let rg_entry = rd_u64(p_info + 0x48u64)
+        let c_ext = rd_u32(p_info + 0x50u64)
+        general.push("Version: V$ver")
+        let iss = CryptoSec1Host.cert_name_to_x500_str(p_info + 0x20u64)
+        general.push("Issuer: $iss")
+        let alg = if alg_ptr != 0u64 { read_ansi_str_checked(alg_ptr, MAX_STRING_UNITS) ?? "Unknown" } else { "Unknown" }
+        general.push("Signature algorithm: $alg")
+        let eff = format_filetime_utc(this_upd)
+        general.push("Effective date: $eff")
+        let nxt = format_filetime_utc(next_upd)
+        general.push("Next update: $nxt")
+        general.push("Revoked certificates: $c_entry")
+        general.push("Extensions: $c_ext")
+        if c_entry > 0u32 && rg_entry != 0u64 {
+            let disp = min_u64(c_entry.to_u64(), MAX_DISPLAY_ENTRIES)
+            if accessible_units(rg_entry, disp, 40u64, false) {
+                for i in 0u64..disp {
+                    let ea = rg_entry + i * 40u64
+                    let ser = rd_blob_bounded(ea, 64u64)
+                    let sh = format_hex_bytes(ser, true, 64u64)
+                    let rd = format_filetime_utc(rd_u64(ea + 16u64))
+                    revoked.push("Serial: $sh | Revoked: $rd")
+                }
+            }
+        }
+    } else {
+        general.push("Encoded CRL bytes: $cb_enc")
+    }
+    if revoked.is_empty() { revoked.push("No revoked certificates") }
+    let pages: Vec<BuiltinPageData> = []
+    pages.push(BuiltinPageData { title: "General", summary: "Certificate Revocation List - General", items: move general, editable_cert_props: false })
+    if !hide_list {
+        pages.push(BuiltinPageData { title: "Revocation List", summary: "Certificate Revocation List - Revocation List", items: move revoked, editable_cert_props: false })
+    }
+    move pages
+}
+
+pub struct CtlPagesResult {
+    pub is_catalog: bool
+    pub pages: Vec<BuiltinPageData>
+}
+
+pub fn dlg_extract_ctl_pages(
+    ctl_va: u64,
+    hide_list: bool,
+) -> CtlPagesResult needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let cb_enc = rd_u32(ctl_va + 0x10u64)
+    let p_info = rd_u64(ctl_va + 0x18u64)
+    let is_catalog = false
+    let general: Vec<str> = []
+    let entries: Vec<str> = []
+    if p_info != 0u64 && accessible_bytes(p_info, CTL_INFO_SIZE, false) {
+        let ver = sat_add32(rd_u32(p_info + 0x00u64), 1u32)
+        let c_usage = rd_u32(p_info + 0x08u64)
+        let rg_usage = rd_u64(p_info + 0x10u64)
+        if c_usage == 1u32 && rg_usage != 0u64 && accessible_bytes(rg_usage, 8u64, false) {
+            let p0 = rd_u64(rg_usage)
+            if p0 != 0u64 {
+                if read_ansi_str_checked(p0, 128u64) is .Some(s) {
+                    is_catalog = s == OID_CATALOG_LIST
+                }
+            }
+        }
+        general.push(if is_catalog { "Type: Security Catalog" } else { "Type: Certificate Trust List" })
+        general.push("Version: V$ver")
+        let lid = rd_blob_bounded(p_info + 0x18u64, 64u64)
+        if !lid.is_empty() {
+            let lh = format_hex_bytes(lid, false, 64u64)
+            general.push("List identifier: $lh")
+        }
+        let seq = rd_blob_bounded(p_info + 0x28u64, 64u64)
+        if !seq.is_empty() {
+            let sq = format_hex_bytes(seq, true, 64u64)
+            general.push("Sequence number: $sq")
+        }
+        let eff = format_filetime_utc(rd_u64(p_info + 0x38u64))
+        general.push("Effective date: $eff")
+        let nxt = format_filetime_utc(rd_u64(p_info + 0x40u64))
+        general.push("Next update: $nxt")
+        let alg_ptr = rd_u64(p_info + 0x48u64)
+        let alg = if alg_ptr != 0u64 { read_ansi_str_checked(alg_ptr, MAX_STRING_UNITS) ?? "Unknown" } else { "Unknown" }
+        general.push("Subject algorithm: $alg")
+        let c_entry = rd_u32(p_info + 0x60u64)
+        let rg_entry = rd_u64(p_info + 0x68u64)
+        let c_ext = rd_u32(p_info + 0x70u64)
+        general.push("Entries: $c_entry")
+        general.push("Extensions: $c_ext")
+        if c_entry > 0u32 && rg_entry != 0u64 {
+            let disp = min_u64(c_entry.to_u64(), MAX_DISPLAY_ENTRIES)
+            if accessible_units(rg_entry, disp, 32u64, false) {
+                for i in 0u64..disp {
+                    let ea = rg_entry + i * 32u64
+                    let subj = rd_blob_bounded(ea, 64u64)
+                    let sh = format_hex_bytes(subj, false, 64u64)
+                    let ca = rd_u32(ea + 16u64)
+                    entries.push("Entry ${i + 1u64}: $sh (attributes: $ca)")
+                }
+            }
+        }
+    } else {
+        general.push("Encoded CTL bytes: $cb_enc")
+    }
+    if entries.is_empty() { entries.push("No entries") }
+    let kind_label = if is_catalog { "Security Catalog" } else { "Certificate Trust List" }
+    let pages: Vec<BuiltinPageData> = []
+    pages.push(BuiltinPageData { title: "General", summary: "$kind_label - General", items: move general, editable_cert_props: false })
+    if is_catalog || !hide_list {
+        let t2 = if is_catalog { "Security Catalog" } else { "Trust List" }
+        pages.push(BuiltinPageData { title: t2, summary: "$kind_label - $t2", items: move entries, editable_cert_props: false })
+    }
+    CtlPagesResult { is_catalog, pages: move pages }
+}
+
+priv fn read_cert_wide_prop_str(cert: u64, prop_id: u32) -> str needs { CryptoSec1Host } {
+    let .Some(raw) = CryptoSec1Host.cert_get_property(cert, prop_id) else { return "" }
+    if raw.len() < 2u64 || raw.len() > MAX_STRING_UNITS * 2u64 { return "" }
+    let units: Vec<u16> = []
+    for i in 0u64..(raw.len() / 2u64) {
+        units.push(le_u16(raw, i * 2u64))
+    }
+    while units.len() > 0u64 && units[units.len() - 1u64] == 0u16 {
+        let _ = (try units.pop()).is_ok()
+    }
+    wunits_to_str_lossy(units)
+}
+
+pub struct CertPagesResult {
+    pub friendly: str
+    pub description: str
+    pub pages: Vec<BuiltinPageData>
+}
+
+pub fn dlg_extract_cert_pages(
+    cert: u64,
+    store_count: u64,
+) -> CertPagesResult needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let friendly = read_cert_wide_prop_str(cert, CERT_FRIENDLY_NAME_PROP_ID)
+    let description = read_cert_wide_prop_str(cert, CERT_DESCRIPTION_PROP_ID)
+    let s0 = CryptoSec1Host.cert_get_simple_name(cert, false)
+    let subject = if s0.is_empty() { "Unknown" } else { move s0 }
+    let i0 = CryptoSec1Host.cert_get_simple_name(cert, true)
+    let issuer = if i0.is_empty() { "Unknown" } else { move i0 }
+    let thumbprint: str = if CryptoSec1Host.cert_get_property(cert, CERT_SHA1_HASH_PROP_ID) is .Some(h) {
+        if h.len() > 0u64 && h.len() <= 64u64 { format_hex_bytes(h, false, 64u64) } else { "Unavailable" }
+    } else {
+        "Unavailable"
+    }
+
+    let general: Vec<str> = []
+    general.push("Subject: $subject")
+    general.push("Issuer: $issuer")
+    general.push("Thumbprint (SHA-1): $thumbprint")
+
+    let details: Vec<str> = []
+    if accessible_bytes(cert, CERT_CONTEXT_SIZE, false) {
+        let p_ci = rd_u64(cert + 0x18u64)
+        if p_ci != 0u64 && accessible_bytes(p_ci, CERT_INFO_SIZE, false) {
+            let ver = sat_add32(rd_u32(p_ci + 0x00u64), 1u32)
+            let ser = rd_blob_bounded(p_ci + 0x08u64, 64u64)
+            let sh = format_hex_bytes(ser, true, 64u64)
+            let alg_p = rd_u64(p_ci + 0x18u64)
+            let alg = if alg_p != 0u64 { read_ansi_str_checked(alg_p, MAX_STRING_UNITS) ?? "Unknown" } else { "Unknown" }
+            let iss_x = CryptoSec1Host.cert_name_to_x500_str(p_ci + 0x30u64)
+            let nb = format_filetime_utc(rd_u64(p_ci + 0x40u64))
+            let na = format_filetime_utc(rd_u64(p_ci + 0x48u64))
+            let sub_x = CryptoSec1Host.cert_name_to_x500_str(p_ci + 0x50u64)
+            let c_ext = rd_u32(p_ci + 0xC0u64)
+            details.push("Version: V$ver")
+            details.push("Serial number: $sh")
+            details.push("Signature algorithm: $alg")
+            details.push("Issuer: $iss_x")
+            details.push("Valid from: $nb")
+            details.push("Valid to: $na")
+            details.push("Subject: $sub_x")
+            details.push("Extensions: $c_ext")
+        }
+    }
+    details.push("Thumbprint (SHA-1): $thumbprint")
+
+    let hierarchy: Vec<str> = []
+    hierarchy.push("Subject: $subject")
+    hierarchy.push("Issued by: $issuer")
+    hierarchy.push("Additional stores: $store_count")
+
+    let props: Vec<str> = []
+    let prev = 0u32
+    for _ in 0u64..128u64 {
+        let next = CryptoSec1Host.cert_enum_properties(cert, prev)
+        if next == 0u32 { break }
+        props.push("Property ID: $next")
+        prev = next
+    }
+    if props.is_empty() { props.push("No stored extended properties") }
+
+    let pages: Vec<BuiltinPageData> = []
+    pages.push(BuiltinPageData { title: "General", summary: "Certificate Properties - General", items: move general, editable_cert_props: true })
+    pages.push(BuiltinPageData { title: "Details", summary: "Certificate Properties - Details", items: move details, editable_cert_props: false })
+    pages.push(BuiltinPageData { title: "Certification Path", summary: "Certificate Properties - Certification Path", items: move hierarchy, editable_cert_props: false })
+    pages.push(BuiltinPageData { title: "Cross-Certificates", summary: "Certificate Properties - Cross-Certificates", items: move props, editable_cert_props: false })
+    CertPagesResult { friendly: move friendly, description: move description, pages: move pages }
+}

@@ -1,0 +1,703 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/cryptui/mgr290.rs.
+// Derived from Wine 11.23 dlls/cryptui/ (LGPL-2.1-or-later).
+// Copyright the Wine project authors.
+
+/// `cryptui.dll!CryptUIStartCertMgr` (`#29`) + `certmgr_dialog_proc` and
+/// `cryptui.dll!ACUIProviderInvokeUI` (`#1`) + `acui_dialog_proc`.
+namespace win32_t3_crypto_sec_1
+
+priv const MAX_CERTS_DISPLAY: u64 = 1024u64
+priv const MAX_CHAIN_CERTS: u32 = 64u32
+
+priv const IDC_CERTMGR_LIST: i32 = 0x0457i32
+priv const IDC_CERTMGR_PURPOSE: i32 = 0x0458i32
+priv const IDC_CERTMGR_STORE_TAB: i32 = 0x0459i32
+priv const IDC_CERTMGR_VIEW: i32 = 0x045Ci32
+priv const IDC_CERTMGR_REMOVE: i32 = 0x045Di32
+priv const IDC_CERTMGR_DETAIL: i32 = 0x0461i32
+
+priv const IDC_ACUI_MORE_INFO: i32 = 0x2907i32
+priv const IDC_ACUI_ALWAYS_TRUST: i32 = 0x2908i32
+priv const IDC_ACUI_NEVER_TRUST: i32 = 0x2909i32
+priv const IDC_ACUI_ASK_ONCE: i32 = 0x290Ai32
+priv const IDC_ACUI_MORE_OPTIONS: i32 = 0x290Bi32
+priv const IDC_ACUI_TITLE: i32 = 0x290Ci32
+priv const IDC_ACUI_PROGRAM: i32 = 0x290Di32
+priv const IDC_ACUI_PUBLISHER: i32 = 0x290Fi32
+priv const IDC_ACUI_REASON: i32 = 0x2912i32
+
+priv const CERTMGR_TABS: [(str, str); 6] = [
+    ("Personal", "My")
+    ("Other People", "AddressBook")
+    ("Intermediate Certification Authorities", "CA")
+    ("Trusted Root Certification Authorities", "Root")
+    ("Trusted Publishers", "TrustedPublisher")
+    ("Untrusted Certificates", "Disallowed")
+]
+
+priv const CERTMGR_PURPOSE_LABELS: [str; 5] = [
+    "<All>"
+    "Client Authentication"
+    "Code Signing"
+    "Server Authentication"
+    "Secure Email"
+]
+
+priv const CERTMGR_PURPOSE_OIDS: [str; 5] = [
+    ""
+    "1.3.6.1.5.5.7.3.2"
+    "1.3.6.1.5.5.7.3.3"
+    "1.3.6.1.5.5.7.3.1"
+    "1.3.6.1.5.5.7.3.4"
+]
+
+priv fn read_cert_friendly_opt(cert: u64) -> Option<str> needs { CryptoSec1Host } {
+    let .Some(raw) = CryptoSec1Host.cert_get_property(cert, CERT_FRIENDLY_NAME_PROP_ID) else {
+        return .None
+    }
+    if raw.len() < 2u64 || raw.len() > MAX_STRING_UNITS * 2u64 { return .None }
+    let units: Vec<u16> = []
+    for i in 0u64..(raw.len() / 2u64) {
+        let u = le_u16(raw, i * 2u64)
+        if u == 0u16 { break }
+        units.push(u)
+    }
+    if units.is_empty() { .None } else { .Some(wunits_to_str_lossy(units)) }
+}
+
+priv fn mgr_clear_session_certs(mut st: CryptoSec1State, idx: u64) needs { CryptoSec1Host } {
+    for i in 0u64..st.active_certmgr[idx].entries.len() {
+        let c = st.active_certmgr[idx].entries[i].cert
+        if c != 0u64 { CryptoSec1Host.cert_free_context(c) }
+    }
+    st.active_certmgr[idx].entries.clear()
+    let hs = st.active_certmgr[idx].store
+    if hs != 0u64 {
+        st.active_certmgr[idx].store = 0u64
+        CryptoSec1Host.cert_close_store(hs, 0u32)
+    }
+}
+
+priv fn mgr_sync_selection(st: CryptoSec1State, idx: u64, hwnd: u64) needs { CryptoSec1Host } {
+    let sel = CryptoSec1Host.send_dlg_item_message_w(hwnd, IDC_CERTMGR_LIST, LB_GETCURSEL, 0u64, 0i64)
+    let has_sel = sel >= 0i64 && sel.to_u64() < st.active_certmgr[idx].entries.len()
+    let detail: str = if has_sel {
+        let i = sel.to_u64()
+        let out = std.bytes.Bytes.new()
+        out.push_str("Subject: ")
+        out.push_str(st.active_certmgr[idx].entries[i].subject)
+        out.push_str(" | Issuer: ")
+        out.push_str(st.active_certmgr[idx].entries[i].issuer)
+        if st.active_certmgr[idx].entries[i].friendly is .Some(f) {
+            out.push_str(" | Friendly: ")
+            out.push_str(f)
+        }
+        (try out.to_str()).ok() ?? ""
+    } else {
+        ""
+    }
+    CryptoSec1Host.set_dlg_item_text_w(hwnd, IDC_CERTMGR_DETAIL, detail)
+    let vb = CryptoSec1Host.get_dlg_item(hwnd, IDC_CERTMGR_VIEW)
+    if vb != 0u64 { CryptoSec1Host.enable_window(vb, has_sel) }
+    let rb = CryptoSec1Host.get_dlg_item(hwnd, IDC_CERTMGR_REMOVE)
+    if rb != 0u64 { CryptoSec1Host.enable_window(rb, has_sel) }
+}
+
+priv fn mgr_reload_store(mut st: CryptoSec1State, idx: u64, hwnd: u64) needs { CryptoSec1Host } {
+    let tab_idx = min_u64(st.active_certmgr[idx].active_tab, 5u64)
+    let purp_idx = min_u64(st.active_certmgr[idx].active_purpose, 4u64)
+    let store_name = CERTMGR_TABS[tab_idx].1
+    let purp_oid = CERTMGR_PURPOSE_OIDS[purp_idx]
+    mgr_clear_session_certs(mut st, idx)
+
+    let opened = CryptoSec1Host.cert_open_store_system(
+        store_name, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, CERT_SYSTEM_STORE_CURRENT_USER,
+    )
+    let hs: u64 = if opened.ok { opened.val } else { 0u64 }
+    let rows: Vec<str> = []
+    if hs != 0u64 {
+        st.active_certmgr[idx].store = hs
+        let prev: u64 = 0u64
+        loop {
+            prev = CryptoSec1Host.cert_enum_in_store(hs, prev)
+            if prev == 0u64 { break }
+            if st.active_certmgr[idx].entries.len() >= MAX_CERTS_DISPLAY {
+                CryptoSec1Host.cert_free_context(prev)
+                break
+            }
+            if !purp_oid.is_empty() && !CryptoSec1Host.cert_matches_eku(prev, purp_oid) { continue }
+            if !CryptoSec1Host.cert_is_owned_context(prev) { continue }
+            let dup = CryptoSec1Host.cert_duplicate_context(prev)
+            if dup != 0u64 && CryptoSec1Host.cert_is_owned_context(dup) {
+                let subj = CryptoSec1Host.cert_get_simple_name(dup, false)
+                let iss = CryptoSec1Host.cert_get_simple_name(dup, true)
+                let fr = read_cert_friendly_opt(dup)
+                let rb = std.bytes.Bytes.new()
+                rb.push_str(subj)
+                rb.push_byte(0x09u8)
+                rb.push_str(iss)
+                rows.push((try rb.to_str()).ok() ?? "")
+                st.active_certmgr[idx].entries.push(CertMgrEntry {
+                    cert: dup, subject: move subj, issuer: move iss, friendly: move fr,
+                })
+            }
+        }
+    }
+    let _ = CryptoSec1Host.send_dlg_item_message_w(hwnd, IDC_CERTMGR_LIST, LB_RESETCONTENT, 0u64, 0i64)
+    for i in 0u64..rows.len() {
+        let added = CryptoSec1Host.send_dlg_item_str_w(hwnd, IDC_CERTMGR_LIST, LB_ADDSTRING, 0u64, rows[i])
+        if added >= 0i64 {
+            let _ = CryptoSec1Host.send_dlg_item_message_w(
+                hwnd, IDC_CERTMGR_LIST, LB_SETITEMDATA, added.to_u64(), i.cast_signed(),
+            )
+        }
+    }
+    if !rows.is_empty() {
+        let _ = CryptoSec1Host.send_dlg_item_message_w(hwnd, IDC_CERTMGR_LIST, LB_SETCURSEL, 0u64, 0i64)
+    }
+    mgr_sync_selection(st, idx, hwnd)
+}
+
+priv fn find_certmgr_idx(st: CryptoSec1State, msg: u32, hwnd: u64, lp: u64) -> Option<u64> {
+    let i = st.active_certmgr.len()
+    while i > 0u64 {
+        i -= 1u64
+        if msg == WM_INITDIALOG {
+            if st.active_certmgr[i].token == lp && st.active_certmgr[i].hwnd == 0u64 { return .Some(i) }
+        } else if st.active_certmgr[i].hwnd == hwnd {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn cui_certmgr_dlgproc(
+    mut st: CryptoSec1State,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> u64 needs { CryptoSec1Host } {
+    let .Some(idx) = find_certmgr_idx(st, msg, hwnd, lp) else { return 0u64 }
+    if msg == WM_INITDIALOG {
+        st.active_certmgr[idx].hwnd = hwnd
+        if CryptoSec1Host.is_interactive() {
+            let cb = CryptoSec1Host.get_dlg_item(hwnd, IDCANCEL)
+            let wi = CryptoSec1Host.get_window_info(cb)
+            if !wi.exists || !wi.native_control {
+                st.active_certmgr[idx].error = ERROR_NOT_SUPPORTED
+                CryptoSec1Host.end_dialog(hwnd, -1i64)
+                return 1u64
+            }
+        }
+        for i in 0u64..5u64 {
+            let _ = CryptoSec1Host.send_dlg_item_str_w(hwnd, IDC_CERTMGR_PURPOSE, CB_ADDSTRING, 0u64, CERTMGR_PURPOSE_LABELS[i])
+        }
+        let _ = CryptoSec1Host.send_dlg_item_message_w(hwnd, IDC_CERTMGR_PURPOSE, CB_SETCURSEL, 0u64, 0i64)
+        for i in 0u64..6u64 {
+            let _ = CryptoSec1Host.send_dlg_item_str_w(hwnd, IDC_CERTMGR_STORE_TAB, CB_ADDSTRING, 0u64, CERTMGR_TABS[i].0)
+        }
+        let _ = CryptoSec1Host.send_dlg_item_message_w(hwnd, IDC_CERTMGR_STORE_TAB, CB_SETCURSEL, 0u64, 0i64)
+        mgr_reload_store(mut st, idx, hwnd)
+        let list = CryptoSec1Host.get_dlg_item(hwnd, IDC_CERTMGR_LIST)
+        if list != 0u64 {
+            CryptoSec1Host.set_focus(list)
+            return 0u64
+        }
+        return 1u64
+    }
+    if msg == WM_COMMAND {
+        let id = (wp & 0xFFFFu64).to_i32()
+        let notify = low_u16(wp >> 16u64)
+        if (id == IDOK || id == IDCANCEL) && notify == 0u16 {
+            let target = CryptoSec1Host.get_dlg_item(hwnd, id)
+            if lp != 0u64 && target != 0u64 && lp != target { return 1u64 }
+            CryptoSec1Host.end_dialog(hwnd, IDCANCEL.to_i64())
+            return 1u64
+        }
+        if id == IDC_CERTMGR_STORE_TAB && notify == CBN_SELCHANGE {
+            let sel = CryptoSec1Host.send_dlg_item_message_w(hwnd, IDC_CERTMGR_STORE_TAB, CB_GETCURSEL, 0u64, 0i64)
+            if sel >= 0i64 && sel.to_u64() < 6u64 {
+                st.active_certmgr[idx].active_tab = sel.to_u64()
+                mgr_reload_store(mut st, idx, hwnd)
+            }
+            return 1u64
+        }
+        if id == IDC_CERTMGR_PURPOSE && notify == CBN_SELCHANGE {
+            let sel = CryptoSec1Host.send_dlg_item_message_w(hwnd, IDC_CERTMGR_PURPOSE, CB_GETCURSEL, 0u64, 0i64)
+            if sel >= 0i64 && sel.to_u64() < 5u64 {
+                st.active_certmgr[idx].active_purpose = sel.to_u64()
+                mgr_reload_store(mut st, idx, hwnd)
+            }
+            return 1u64
+        }
+        if id == IDC_CERTMGR_LIST && (notify == LBN_SELCHANGE || notify == LBN_DBLCLK) {
+            mgr_sync_selection(st, idx, hwnd)
+            return 1u64
+        }
+        if id == IDC_CERTMGR_VIEW && notify == 0u16 {
+            let target = CryptoSec1Host.get_dlg_item(hwnd, IDC_CERTMGR_VIEW)
+            if lp != 0u64 && lp != target { return 1u64 }
+            if target != 0u64 && !CryptoSec1Host.is_window_enabled(target) { return 1u64 }
+            mgr_sync_selection(st, idx, hwnd)
+            return 1u64
+        }
+        if id == IDC_CERTMGR_REMOVE && notify == 0u16 {
+            let target = CryptoSec1Host.get_dlg_item(hwnd, IDC_CERTMGR_REMOVE)
+            if lp != 0u64 && lp != target { return 1u64 }
+            if target != 0u64 && !CryptoSec1Host.is_window_enabled(target) { return 1u64 }
+            let sel = CryptoSec1Host.send_dlg_item_message_w(hwnd, IDC_CERTMGR_LIST, LB_GETCURSEL, 0u64, 0i64)
+            if sel >= 0i64 && sel.to_u64() < st.active_certmgr[idx].entries.len() {
+                let c = st.active_certmgr[idx].entries[sel.to_u64()].cert
+                let dup = CryptoSec1Host.cert_duplicate_context(c)
+                if dup != 0u64 { CryptoSec1Host.cert_delete_from_store(dup) }
+                mgr_reload_store(mut st, idx, hwnd)
+            }
+            return 1u64
+        }
+        return 0u64
+    }
+    if msg == WM_CLOSE {
+        CryptoSec1Host.end_dialog(hwnd, IDCANCEL.to_i64())
+        return 1u64
+    }
+    if msg == WM_NCDESTROY {
+        mgr_clear_session_certs(mut st, idx)
+        st.active_certmgr[idx].hwnd = 0u64
+        return 0u64
+    }
+    0u64
+}
+
+pub fn cui_start_cert_mgr(mut st: CryptoSec1State) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if !CryptoSec1Host.is_interactive() && !CryptoSec1Host.has_modal_driver() {
+        return fail_bool(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+    }
+    let b = TemplateBuilder.new("Certificates", 320u16, 230u16)
+    b.control(CLASS_COMBOBOX, IDC_CERTMGR_PURPOSE, WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, 10u16, 10u16, 145u16, 70u16, "")
+    b.control(CLASS_COMBOBOX, IDC_CERTMGR_STORE_TAB, WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, 165u16, 10u16, 145u16, 90u16, "")
+    b.control(CLASS_LISTBOX, IDC_CERTMGR_LIST, WS_TABSTOP | WS_GROUP | WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_USETABSTOPS, 10u16, 32u16, 300u16, 124u16, "")
+    b.control(CLASS_STATIC, IDC_CERTMGR_DETAIL, SS_NOPREFIX, 10u16, 162u16, 300u16, 34u16, "")
+    b.control(CLASS_BUTTON, IDC_CERTMGR_VIEW, WS_TABSTOP, 10u16, 204u16, 62u16, 16u16, "View...")
+    b.control(CLASS_BUTTON, IDC_CERTMGR_REMOVE, WS_TABSTOP, 78u16, 204u16, 62u16, 16u16, "Remove")
+    b.control(CLASS_BUTTON, IDCANCEL, WS_TABSTOP | BS_DEFPUSHBUTTON, 248u16, 204u16, 62u16, 16u16, "Close")
+    let tmpl_va = state_heap_alloc(mut st, b.bytes.len(), false)
+    if tmpl_va == 0u64 { return fail_bool(ERROR_NOT_ENOUGH_MEMORY) }
+    wr_bytes(tmpl_va, b.bytes)
+
+    let tok = next_token(mut st)
+    st.active_certmgr.push(CertMgrSession {
+        token: tok, hwnd: 0u64, active_tab: 0u64, active_purpose: 0u64, store: 0u64, entries: [], error: 0u32,
+    })
+    let proc = internal_token(st, SLOT_UI_CERTMGR_DLG)
+    let res = CryptoSec1Host.dialog_box_indirect_param_w(tmpl_va, 0u64, proc, tok.cast_signed())
+    state_heap_free(mut st, tmpl_va)
+
+    let s_err = 0u32
+    let keep: Vec<CertMgrSession> = []
+    while st.active_certmgr.len() > 0u64 {
+        let .Ok(item) = (try st.active_certmgr.pop()) else { break }
+        if item.token == tok {
+            s_err = item.error
+            for i in 0u64..item.entries.len() {
+                if item.entries[i].cert != 0u64 { CryptoSec1Host.cert_free_context(item.entries[i].cert) }
+            }
+            if item.store != 0u64 { CryptoSec1Host.cert_close_store(item.store, 0u32) }
+        } else {
+            keep.push(move item)
+        }
+    }
+    while keep.len() > 0u64 {
+        let .Ok(item) = (try keep.pop()) else { break }
+        st.active_certmgr.push(move item)
+    }
+
+    if s_err != 0u32 {
+        set_last_error(s_err)
+    } else if res != -1i64 {
+        set_last_error(0u32)
+    }
+    WIN32_FALSE
+}
+
+// ---------------------------------------------------------------------------
+// ACUIProviderInvokeUI (#1)
+// ---------------------------------------------------------------------------
+
+priv fn acui_is_overridable(hr: i32) -> bool {
+    let c = hr.cast_unsigned()
+    c == TRUST_E_NOSIGNATURE || c == TRUST_E_SUBJECT_FORM_UNKNOWN || c == TRUST_E_PROVIDER_UNKNOWN
+        || c == CERT_E_REVOKED || c == CERT_E_EXPIRED || c == CERT_E_UNTRUSTEDROOT
+        || c == CERT_E_UNTRUSTEDTESTROOT || c == CERT_E_CHAINING
+}
+
+priv fn acui_describe_reason(hr: i32) -> str {
+    let c = hr.cast_unsigned()
+    if c == 0u32 { return "Verified digital signature" }
+    if c == TRUST_E_NOSIGNATURE { return "No digital signature was present in the subject." }
+    if c == TRUST_E_SUBJECT_FORM_UNKNOWN { return "The subject form is not recognized." }
+    if c == TRUST_E_PROVIDER_UNKNOWN { return "Unknown trust provider." }
+    if c == CERT_E_EXPIRED { return "The publisher certificate has expired or is not yet valid." }
+    if c == CERT_E_UNTRUSTEDROOT { return "The certificate chain terminated in a root certificate that is not trusted." }
+    if c == CERT_E_UNTRUSTEDTESTROOT { return "The certificate chain terminated in an untrusted test root." }
+    if c == CERT_E_CHAINING { return "A certificate chain could not be built to a trusted root." }
+    if c == CERT_E_REVOKED { return "The publisher certificate has been revoked." }
+    if c == TRUST_E_BAD_DIGEST { return "The digital signature of the object did not verify." }
+    if c == TRUST_E_CERT_SIGNATURE { return "The signature of the certificate cannot be verified." }
+    if c == CERT_E_WRONG_USAGE { return "The certificate is not valid for the requested usage." }
+    let hex = format_u32_hex8(c)
+    "Trust verification failed (0x$hex)."
+}
+
+priv fn acui_invoke_trust_db_add(
+    mut st: CryptoSec1State,
+    unk_obj: u64,
+    iid: Guid,
+    cert_ptr: u64,
+) needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if unk_obj == 0u64 || cert_ptr == 0u64 { return }
+    let .Some(qi) = com_read_slot(unk_obj, 0u64) else { return }
+    let scratch = state_heap_alloc(mut st, 24u64, true)
+    if scratch == 0u64 { return }
+    wr_guid(scratch, iid)
+    wr_u64(scratch + 16u64, 0u64)
+    let hr = low_i32(CryptoSec1Host.call_guest(qi, [unk_obj, scratch, scratch + 16u64]) ?? 0x8000_4005u64)
+    let iface = rd_u64(scratch + 16u64)
+    state_heap_free(mut st, scratch)
+    if hr != S_OK || iface == 0u64 { return }
+    if CryptoSec1Host.cert_is_owned_context(cert_ptr) && com_read_slot(iface, 2u64).is_some() {
+        if com_read_slot(iface, 4u64) is .Some(add_fn) {
+            let _ = CryptoSec1Host.call_guest(add_fn, [iface, cert_ptr])
+        }
+    }
+    com_release_if_valid(iface)
+}
+
+priv fn find_acui_idx(st: CryptoSec1State, msg: u32, hwnd: u64, lp: u64) -> Option<u64> {
+    let i = st.active_acui.len()
+    while i > 0u64 {
+        i -= 1u64
+        if msg == WM_INITDIALOG {
+            if st.active_acui[i].token == lp && st.active_acui[i].hwnd == 0u64 { return .Some(i) }
+        } else if st.active_acui[i].hwnd == hwnd {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn acui_sync_verified_buttons(hwnd: u64) needs { CryptoSec1Host } {
+    let always = CryptoSec1Host.is_dlg_button_checked(hwnd, IDC_ACUI_ALWAYS_TRUST) == BST_CHECKED
+    let never = CryptoSec1Host.is_dlg_button_checked(hwnd, IDC_ACUI_NEVER_TRUST) == BST_CHECKED
+    let h_yes = CryptoSec1Host.get_dlg_item(hwnd, IDYES)
+    if h_yes != 0u64 { CryptoSec1Host.enable_window(h_yes, always || !never) }
+    let h_no = CryptoSec1Host.get_dlg_item(hwnd, IDNO)
+    if h_no != 0u64 { CryptoSec1Host.enable_window(h_no, never || !always) }
+}
+
+pub fn cui_acui_dlgproc(
+    mut st: CryptoSec1State,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let .Some(idx) = find_acui_idx(st, msg, hwnd, lp) else { return 0u64 }
+    if msg == WM_INITDIALOG {
+        st.active_acui[idx].hwnd = hwnd
+        if CryptoSec1Host.is_interactive() {
+            let nb = CryptoSec1Host.get_dlg_item(hwnd, IDNO)
+            let wi = CryptoSec1Host.get_window_info(nb)
+            if !wi.exists || !wi.native_control {
+                st.active_acui[idx].error = ERROR_NOT_SUPPORTED
+                CryptoSec1Host.end_dialog(hwnd, -1i64)
+                return 1u64
+            }
+        }
+        let verified = st.active_acui[idx].verified
+        let allow_yes = st.active_acui[idx].allow_yes
+        let title_text = if verified {
+            "Do you want to install and run the signed content?"
+        } else if allow_yes {
+            "The publisher could not be verified. Do you want to run this software?"
+        } else {
+            "Windows has blocked this software because it cannot verify the publisher."
+        }
+        CryptoSec1Host.set_dlg_item_text_w(hwnd, IDC_ACUI_TITLE, title_text)
+        CryptoSec1Host.set_dlg_item_text_w(hwnd, IDC_ACUI_PROGRAM, st.active_acui[idx].program_name)
+        CryptoSec1Host.set_dlg_item_text_w(hwnd, IDC_ACUI_PUBLISHER, st.active_acui[idx].publisher_name)
+        CryptoSec1Host.set_dlg_item_text_w(hwnd, IDC_ACUI_REASON, st.active_acui[idx].reason_text)
+        CryptoSec1Host.set_dlg_item_text_w(hwnd, IDC_ACUI_MORE_INFO, st.active_acui[idx].more_info_link)
+        if verified {
+            CryptoSec1Host.check_radio_button(hwnd, IDC_ACUI_ALWAYS_TRUST, IDC_ACUI_ASK_ONCE, IDC_ACUI_ASK_ONCE)
+            let has_cert = st.active_acui[idx].has_signer_cert
+            let h_a = CryptoSec1Host.get_dlg_item(hwnd, IDC_ACUI_ALWAYS_TRUST)
+            if h_a != 0u64 { CryptoSec1Host.enable_window(h_a, has_cert && st.active_acui[idx].p_personal_trust_db != 0u64) }
+            let h_n = CryptoSec1Host.get_dlg_item(hwnd, IDC_ACUI_NEVER_TRUST)
+            if h_n != 0u64 { CryptoSec1Host.enable_window(h_n, has_cert && st.active_acui[idx].p_disallowed_db != 0u64) }
+            if !has_cert {
+                let h_m = CryptoSec1Host.get_dlg_item(hwnd, IDC_ACUI_MORE_OPTIONS)
+                if h_m != 0u64 { CryptoSec1Host.show_window(h_m, SW_HIDE) }
+            }
+            acui_sync_verified_buttons(hwnd)
+        } else {
+            let h_y = CryptoSec1Host.get_dlg_item(hwnd, IDYES)
+            if h_y != 0u64 {
+                CryptoSec1Host.show_window(h_y, if allow_yes { SW_SHOW } else { SW_HIDE })
+                CryptoSec1Host.enable_window(h_y, allow_yes)
+            }
+        }
+        let nb = CryptoSec1Host.get_dlg_item(hwnd, IDNO)
+        if nb != 0u64 {
+            CryptoSec1Host.set_focus(nb)
+            return 0u64
+        }
+        return 1u64
+    }
+    if msg == WM_COMMAND {
+        let id = (wp & 0xFFFFu64).to_i32()
+        let notify = low_u16(wp >> 16u64)
+        if notify != 0u16 { return 0u64 }
+        let verified = st.active_acui[idx].verified
+        if verified && (id == IDC_ACUI_ALWAYS_TRUST || id == IDC_ACUI_NEVER_TRUST || id == IDC_ACUI_ASK_ONCE) {
+            let target = CryptoSec1Host.get_dlg_item(hwnd, id)
+            if lp != 0u64 && lp != target { return 1u64 }
+            if target != 0u64 && !CryptoSec1Host.is_window_enabled(target) { return 1u64 }
+            CryptoSec1Host.check_radio_button(hwnd, IDC_ACUI_ALWAYS_TRUST, IDC_ACUI_ASK_ONCE, id)
+            acui_sync_verified_buttons(hwnd)
+            return 1u64
+        }
+        if verified && id == IDC_ACUI_MORE_OPTIONS {
+            let exp = !st.active_acui[idx].options_expanded
+            st.active_acui[idx].options_expanded = exp
+            CryptoSec1Host.set_dlg_item_text_w(hwnd, IDC_ACUI_MORE_OPTIONS, if exp { "Fewer Options" } else { "More Options" })
+            return 1u64
+        }
+        if id == IDYES {
+            let target = CryptoSec1Host.get_dlg_item(hwnd, IDYES)
+            if lp != 0u64 && target != 0u64 && lp != target { return 1u64 }
+            if !st.active_acui[idx].allow_yes { return 0u64 }
+            if target != 0u64 && !CryptoSec1Host.is_window_enabled(target) { return 0u64 }
+            if verified && CryptoSec1Host.is_dlg_button_checked(hwnd, IDC_ACUI_ALWAYS_TRUST) == BST_CHECKED {
+                let db = st.active_acui[idx].p_personal_trust_db
+                let cert = st.active_acui[idx].signer_cert
+                if cert != 0u64 { acui_invoke_trust_db_add(mut st, db, IID_IPERSONAL_TRUST_DB, cert) }
+            }
+            st.active_acui[idx].result_hr = S_OK
+            CryptoSec1Host.end_dialog(hwnd, 0i64)
+            return 1u64
+        }
+        if id == IDNO {
+            let target = CryptoSec1Host.get_dlg_item(hwnd, IDNO)
+            if lp != 0u64 && target != 0u64 && lp != target { return 1u64 }
+            if target != 0u64 && !CryptoSec1Host.is_window_enabled(target) { return 0u64 }
+            if verified && CryptoSec1Host.is_dlg_button_checked(hwnd, IDC_ACUI_NEVER_TRUST) == BST_CHECKED {
+                let db = st.active_acui[idx].p_disallowed_db
+                let cert = st.active_acui[idx].signer_cert
+                if cert != 0u64 { acui_invoke_trust_db_add(mut st, db, IID_IDISALLOWED_TRUST_DB, cert) }
+            }
+            st.active_acui[idx].result_hr = TRUST_E_SUBJECT_NOT_TRUSTED
+            CryptoSec1Host.end_dialog(hwnd, TRUST_E_SUBJECT_NOT_TRUSTED.to_i64())
+            return 1u64
+        }
+        if id == IDCANCEL {
+            st.active_acui[idx].result_hr = TRUST_E_SUBJECT_NOT_TRUSTED
+            CryptoSec1Host.end_dialog(hwnd, TRUST_E_SUBJECT_NOT_TRUSTED.to_i64())
+            return 1u64
+        }
+        return 0u64
+    }
+    if msg == WM_CLOSE {
+        st.active_acui[idx].result_hr = TRUST_E_SUBJECT_NOT_TRUSTED
+        CryptoSec1Host.end_dialog(hwnd, TRUST_E_SUBJECT_NOT_TRUSTED.to_i64())
+        return 1u64
+    }
+    if msg == WM_NCDESTROY {
+        st.active_acui[idx].hwnd = 0u64
+        return 0u64
+    }
+    0u64
+}
+
+pub fn cui_acui_provider_invoke_ui(
+    mut st: CryptoSec1State,
+    p_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if p_info == 0u64 || !accessible_bytes(p_info, 0x40u64, false) || rd_u32(p_info) < 0x40u32 {
+        return E_INVALIDARG
+    }
+    let h_display = rd_u64(p_info + 0x08u64)
+    let p_prov_data = rd_u64(p_info + 0x10u64)
+    let p_opus = rd_u64(p_info + 0x18u64)
+    let pwcs_alt = rd_u64(p_info + 0x20u64)
+    let hr_reason = rd_u32(p_info + 0x28u64).cast_signed()
+    let p_personal = rd_u64(p_info + 0x30u64)
+    let p_disallowed = rd_u64(p_info + 0x38u64)
+
+    let owner = match cui_normalize_owner(h_display) {
+        .Ok(h) => h
+        .Err(code) => return hresult_from_win32(code)
+    }
+    if p_personal != 0u64 && (com_read_slot(p_personal, 0u64).is_none() || com_read_slot(p_personal, 2u64).is_none()) {
+        return E_INVALIDARG
+    }
+    if p_disallowed != 0u64 && (com_read_slot(p_disallowed, 0u64).is_none() || com_read_slot(p_disallowed, 2u64).is_none()) {
+        return E_INVALIDARG
+    }
+
+    let program_name: str = "Unknown Program"
+    if pwcs_alt != 0u64 {
+        let .Some(alt) = read_wide_str_checked(pwcs_alt, MAX_STRING_UNITS) else { return E_INVALIDARG }
+        let base = path_file_name(alt)
+        if !base.is_empty() { program_name = move base }
+    }
+    let more_info: str = ""
+    if p_opus != 0u64 {
+        if !accessible_bytes(p_opus, 0x18u64, false) { return E_INVALIDARG }
+        let p_prog = rd_u64(p_opus + 0x00u64)
+        let p_more = rd_u64(p_opus + 0x08u64)
+        if p_prog != 0u64 {
+            let .Some(nm) = read_wide_str_checked(p_prog, MAX_STRING_UNITS) else { return E_INVALIDARG }
+            if !nm.is_empty() { program_name = move nm }
+        }
+        if p_more != 0u64 {
+            if !accessible_bytes(p_more, 0x10u64, false) { return E_INVALIDARG }
+            let choice = rd_u32(p_more)
+            let ptr = rd_u64(p_more + 8u64)
+            if (choice == 1u32 || choice == 3u32) && ptr != 0u64 {
+                let .Some(s) = read_wide_str_checked(ptr, MAX_STRING_UNITS) else { return E_INVALIDARG }
+                if !s.is_empty() { more_info = move s }
+            }
+        }
+    }
+
+    let ui_state_flags = 0u32
+    let signer_cert = 0u64
+    let is_test_cert = false
+    if p_prov_data != 0u64 {
+        if !accessible_bytes(p_prov_data, 4u64, false) { return E_INVALIDARG }
+        let pd_size = rd_u32(p_prov_data).to_u64()
+        if pd_size < 0x88u64 || !accessible_bytes(p_prov_data, min_u64(pd_size, 0xE0u64), false) {
+            return E_INVALIDARG
+        }
+        if pd_size >= 0xE0u64 { ui_state_flags = rd_u32(p_prov_data + 0xDCu64) }
+        let cs_signers = rd_u32(p_prov_data + 0x78u64)
+        let pas_signers = rd_u64(p_prov_data + 0x80u64)
+        if cs_signers > 0u32 {
+            if pas_signers == 0u64 || !accessible_bytes(pas_signers, 0x40u64, false) {
+                return E_INVALIDARG
+            }
+            let cs_chain = rd_u32(pas_signers + 0x0Cu64)
+            let pas_chain = rd_u64(pas_signers + 0x10u64)
+            if cs_chain > 0u32 {
+                let cnt = min_u32(cs_chain, MAX_CHAIN_CERTS).to_u64()
+                if pas_chain == 0u64 || !accessible_units(pas_chain, cnt, 0x58u64, false) {
+                    return E_INVALIDARG
+                }
+                for i in 0u64..cnt {
+                    let ea = pas_chain + i * 0x58u64
+                    if rd_u32(ea + 0x1Cu64) != 0u32 { is_test_cert = true }
+                    let p_cert = rd_u64(ea + 0x08u64)
+                    if i == 0u64 && p_cert != 0u64 {
+                        if !accessible_bytes(p_cert, CERT_CONTEXT_SIZE, false) { return E_INVALIDARG }
+                        if CryptoSec1Host.cert_is_owned_context(p_cert) {
+                            let d = CryptoSec1Host.cert_duplicate_context(p_cert)
+                            if d != 0u64 && CryptoSec1Host.cert_is_owned_context(d) { signer_cert = d }
+                        } else {
+                            let pb = rd_u64(p_cert + 0x08u64)
+                            let cb = rd_u32(p_cert + 0x10u64).to_u64()
+                            if pb != 0u64 && cb > 0u64 && cb <= 1024u64 * 1024u64 && accessible_bytes(pb, cb, false) {
+                                signer_cert = CryptoSec1Host.cert_create_context(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, rd_bytes(pb, cb))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let publisher: str = "Unknown Publisher"
+    let issuer: str = ""
+    if signer_cert != 0u64 {
+        let sub = CryptoSec1Host.cert_get_simple_name(signer_cert, false)
+        issuer = CryptoSec1Host.cert_get_simple_name(signer_cert, true)
+        if !sub.is_empty() { publisher = move sub }
+    }
+    let verified = hr_reason == S_OK
+    let allow_yes = if verified { true } else { acui_is_overridable(hr_reason) && (ui_state_flags & 3u32) != 1u32 }
+    let reason_text = acui_describe_reason(hr_reason)
+    if verified && !issuer.is_empty() { reason_text = "Issued by: $issuer" }
+    if is_test_cert { reason_text.push(" (Test Root)") }
+
+    if !CryptoSec1Host.is_interactive() && !CryptoSec1Host.has_modal_driver() {
+        if signer_cert != 0u64 { CryptoSec1Host.cert_free_context(signer_cert) }
+        set_last_error(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+        return hresult_from_win32(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+    }
+
+    let caption = if verified { "Security Warning" } else { "Security Warning - Unverified Publisher" }
+    let b = TemplateBuilder.new(caption, 300u16, if verified { 210u16 } else { 150u16 })
+    b.control(CLASS_STATIC, IDC_ACUI_TITLE, SS_NOPREFIX, 10u16, 8u16, 280u16, 16u16, "")
+    b.control(CLASS_STATIC, IDC_ACUI_PROGRAM, SS_NOPREFIX, 10u16, 28u16, 280u16, 16u16, "")
+    b.control(CLASS_STATIC, IDC_ACUI_PUBLISHER, SS_NOPREFIX, 10u16, 48u16, 280u16, 16u16, "")
+    b.control(CLASS_STATIC, IDC_ACUI_REASON, SS_NOPREFIX, 10u16, 68u16, 280u16, 28u16, "")
+    b.control(CLASS_STATIC, IDC_ACUI_MORE_INFO, SS_NOPREFIX, 10u16, 98u16, 280u16, 14u16, "")
+    if verified {
+        b.control(CLASS_BUTTON, IDC_ACUI_ALWAYS_TRUST, WS_GROUP | WS_TABSTOP | BS_AUTORADIOBUTTON, 14u16, 118u16, 272u16, 14u16, "Always trust content from this publisher")
+        b.control(CLASS_BUTTON, IDC_ACUI_NEVER_TRUST, BS_AUTORADIOBUTTON, 14u16, 134u16, 272u16, 14u16, "Never trust content from this publisher")
+        b.control(CLASS_BUTTON, IDC_ACUI_ASK_ONCE, BS_AUTORADIOBUTTON, 14u16, 150u16, 272u16, 14u16, "Trust content from this publisher once")
+        b.control(CLASS_BUTTON, IDC_ACUI_MORE_OPTIONS, WS_GROUP | WS_TABSTOP, 10u16, 182u16, 76u16, 16u16, "More Options")
+        b.control(CLASS_BUTTON, IDYES, WS_TABSTOP, 176u16, 182u16, 54u16, 16u16, "Yes")
+        b.control(CLASS_BUTTON, IDNO, WS_TABSTOP | BS_DEFPUSHBUTTON, 236u16, 182u16, 54u16, 16u16, "No")
+    } else {
+        b.control(CLASS_BUTTON, IDYES, WS_GROUP | WS_TABSTOP, 176u16, 122u16, 54u16, 16u16, "Yes")
+        b.control(CLASS_BUTTON, IDNO, WS_TABSTOP | BS_DEFPUSHBUTTON, 236u16, 122u16, 54u16, 16u16, if allow_yes { "No" } else { "OK" })
+    }
+    let tmpl_va = state_heap_alloc(mut st, b.bytes.len(), false)
+    if tmpl_va == 0u64 {
+        if signer_cert != 0u64 { CryptoSec1Host.cert_free_context(signer_cert) }
+        return E_OUTOFMEMORY
+    }
+    wr_bytes(tmpl_va, b.bytes)
+
+    let tok = next_token(mut st)
+    st.active_acui.push(AcuiSession {
+        token: tok, hwnd: 0u64, verified, allow_yes, has_signer_cert: signer_cert != 0u64,
+        program_name: move program_name, publisher_name: move publisher,
+        reason_text: move reason_text, more_info_link: move more_info,
+        signer_cert, p_personal_trust_db: p_personal, p_disallowed_db: p_disallowed,
+        options_expanded: false, result_hr: TRUST_E_SUBJECT_NOT_TRUSTED, error: 0u32,
+    })
+    let proc = internal_token(st, SLOT_UI_ACUI_DLG)
+    let res = CryptoSec1Host.dialog_box_indirect_param_w(tmpl_va, owner, proc, tok.cast_signed())
+    state_heap_free(mut st, tmpl_va)
+
+    let s_err = 0u32
+    let out_hr = TRUST_E_SUBJECT_NOT_TRUSTED
+    let keep: Vec<AcuiSession> = []
+    while st.active_acui.len() > 0u64 {
+        let .Ok(item) = (try st.active_acui.pop()) else { break }
+        if item.token == tok {
+            s_err = item.error
+            out_hr = item.result_hr
+            if item.signer_cert != 0u64 { CryptoSec1Host.cert_free_context(item.signer_cert) }
+        } else {
+            keep.push(move item)
+        }
+    }
+    while keep.len() > 0u64 {
+        let .Ok(item) = (try keep.pop()) else { break }
+        st.active_acui.push(move item)
+    }
+
+    if s_err != 0u32 {
+        set_last_error(s_err)
+        return hresult_from_win32(s_err)
+    }
+    if res == -1i64 {
+        let le = get_last_error()
+        return if le != 0u32 { hresult_from_win32(le) } else { TRUST_E_SUBJECT_NOT_TRUSTED }
+    }
+    out_hr
+}

@@ -1,0 +1,483 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/cryptui.rs.
+// Derived from Wine 11.23 dlls/cryptui/ (LGPL-2.1-or-later).
+// Copyright the Wine project authors.
+
+/// Core `cryptui.dll` exports (18 exports from `cryptui.rs`):
+/// `CryptUIDlgViewCertificate{A,W}`, `CryptUIDlgViewContext`,
+/// `CryptUIDlgSelectCertificate{A,W}`, `CryptUIDlgSelectCertificateFromStore`,
+/// `CryptUIDlgCertMgr`, `CryptUIDlgSelectStore{A,W}`,
+/// `CryptUIDlgViewSignerInfo{A,W}`, `CryptUIWizImport`, `CryptUIWizExport`,
+/// `CryptUIWizDigitalSign`, `CryptUIWizFreeDigitalSignContext`,
+/// `DllRegisterServer`, `DllUnregisterServer`, and `WizardFree`.
+namespace win32_t3_crypto_sec_1
+
+priv const CERT_STORE_CERTIFICATE_CONTEXT: u32 = 1u32
+priv const CERT_STORE_CRL_CONTEXT: u32 = 2u32
+priv const CERT_STORE_CTL_CONTEXT: u32 = 3u32
+
+priv const CRYPTUI_WIZ_NO_UI: u32 = 0x0000_0001u32
+priv const CRYPTUI_WIZ_IMPORT_ALLOW_CERT: u32 = 0x0002_0000u32
+priv const CRYPTUI_WIZ_IMPORT_ALLOW_CRL: u32 = 0x0004_0000u32
+priv const CRYPTUI_WIZ_IMPORT_ALLOW_CTL: u32 = 0x0008_0000u32
+priv const CRYPTUI_WIZ_IMPORT_TO_LOCALMACHINE: u32 = 0x0010_0000u32
+
+priv const CRYPTUI_WIZ_IMPORT_SUBJECT_FILE: u32 = 1u32
+priv const CRYPTUI_WIZ_IMPORT_SUBJECT_CERT_CONTEXT: u32 = 2u32
+priv const CRYPTUI_WIZ_IMPORT_SUBJECT_CTL_CONTEXT: u32 = 3u32
+priv const CRYPTUI_WIZ_IMPORT_SUBJECT_CRL_CONTEXT: u32 = 4u32
+priv const CRYPTUI_WIZ_IMPORT_SUBJECT_CERT_STORE: u32 = 5u32
+
+priv const CRYPTUI_WIZ_EXPORT_CERT_CONTEXT: u32 = 1u32
+priv const CRYPTUI_WIZ_EXPORT_CTL_CONTEXT: u32 = 2u32
+priv const CRYPTUI_WIZ_EXPORT_CRL_CONTEXT: u32 = 3u32
+priv const CRYPTUI_WIZ_EXPORT_CERT_STORE: u32 = 4u32
+priv const CRYPTUI_WIZ_EXPORT_CERT_STORE_CERTIFICATES_ONLY: u32 = 5u32
+
+priv const CRYPTUI_WIZ_EXPORT_FORMAT_DER: u32 = 1u32
+priv const CRYPTUI_WIZ_EXPORT_FORMAT_BASE64: u32 = 4u32
+
+priv const CRYPTUI_WIZ_DIGITAL_SIGN_SUBJECT_FILE: u32 = 1u32
+priv const CRYPTUI_WIZ_DIGITAL_SIGN_SUBJECT_BLOB: u32 = 2u32
+
+priv const MAX_EXPORT_DER_BYTES: u32 = 16u32 * 1024u32 * 1024u32
+
+// ---------------------------------------------------------------------------
+// Minimal DER TLV & OID decoder (for `BasicConstraints2` extension lookup)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct DerSpan {
+    tag: u8
+    val_start: u64
+    val_end: u64
+    next: u64
+}
+
+priv fn parse_der_tlv(buf: [u8], pos: u64, end: u64) -> Option<DerSpan> {
+    if pos + 2u64 > end || end > buf.len() { return .None }
+    let tag = buf[pos]
+    let lb = buf[pos + 1u64]
+    let len: u64 = 0u64
+    let hdr: u64 = 2u64
+    if (lb & 0x80u8) == 0u8 {
+        len = lb.to_u64()
+    } else {
+        let n = (lb & 0x7Fu8).to_u64()
+        if n == 0u64 || n > 4u64 || pos + 2u64 + n > end { return .None }
+        for i in 0u64..n { len = (len << 8u64) | buf[pos + 2u64 + i].to_u64() }
+        hdr = 2u64 + n
+    }
+    let .Some(vs) = checked_add64(pos, hdr) else { return .None }
+    let .Some(ve) = checked_add64(vs, len) else { return .None }
+    if ve > end { return .None }
+    .Some(DerSpan { tag, val_start: vs, val_end: ve, next: ve })
+}
+
+priv fn decode_oid_str(buf: [u8], start: u64, end: u64) -> str {
+    if start >= end || end > buf.len() { return "" }
+    let first = buf[start].to_u64()
+    let a = if first < 40u64 { 0u64 } else if first < 80u64 { 1u64 } else { 2u64 }
+    let b = if a < 2u64 { first - a * 40u64 } else { first - 80u64 }
+    let out = std.bytes.Bytes.new()
+    out.push_u64(a)
+    out.push_byte(0x2Eu8)
+    out.push_u64(b)
+    let acc: u64 = 0u64
+    let in_arc = false
+    for i in (start + 1u64)..end {
+        let byte = buf[i]
+        if !in_arc {
+            acc = 0u64
+            in_arc = true
+        }
+        acc = (acc << 7u64) | (byte & 0x7Fu8).to_u64()
+        if (byte & 0x80u8) == 0u8 {
+            out.push_byte(0x2Eu8)
+            out.push_u64(acc)
+            in_arc = false
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn find_cert_der_extension_value(der: [u8], target_oid: str) -> Option<Vec<u8>> {
+    let .Some(cert) = parse_der_tlv(der, 0u64, der.len()) else { return .None }
+    if cert.tag != 0x30u8 { return .None }
+    let .Some(tbs) = parse_der_tlv(der, cert.val_start, cert.val_end) else { return .None }
+    if tbs.tag != 0x30u8 { return .None }
+    let cur = tbs.val_start
+    let ext_s: u64 = 0u64
+    let ext_e: u64 = 0u64
+    let found_ext = false
+    for _ in 0u64..16u64 {
+        if cur >= tbs.val_end { break }
+        let .Some(f) = parse_der_tlv(der, cur, tbs.val_end) else { return .None }
+        cur = f.next
+        if f.tag == 0xA3u8 {
+            let .Some(sq) = parse_der_tlv(der, f.val_start, f.val_end) else { return .None }
+            if sq.tag == 0x30u8 {
+                ext_s = sq.val_start
+                ext_e = sq.val_end
+                found_ext = true
+                break
+            }
+        }
+    }
+    if !found_ext { return .None }
+    let ecur = ext_s
+    for _ in 0u64..64u64 {
+        if ecur >= ext_e { break }
+        let .Some(et) = parse_der_tlv(der, ecur, ext_e) else { return .None }
+        ecur = et.next
+        if et.tag != 0x30u8 { continue }
+        let .Some(oid) = parse_der_tlv(der, et.val_start, et.val_end) else { return .None }
+        if oid.tag != 0x06u8 { continue }
+        let .Some(nxt0) = parse_der_tlv(der, oid.next, et.val_end) else { return .None }
+        let nxt = nxt0
+        if nxt.tag == 0x01u8 {
+            let .Some(v) = parse_der_tlv(der, nxt.next, et.val_end) else { return .None }
+            nxt = v
+        }
+        if nxt.tag == 0x04u8 && decode_oid_str(der, oid.val_start, oid.val_end) == target_oid {
+            return .Some(vec_slice_copy(der, nxt.val_start, nxt.val_end))
+        }
+    }
+    .None
+}
+
+priv fn cert_is_ca(cert_ptr: u64) -> bool needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if cert_ptr == 0u64 || !accessible_bytes(cert_ptr, CERT_CONTEXT_SIZE, false) { return false }
+    let pb_encoded = rd_u64(cert_ptr + 0x08u64)
+    let cb_encoded = rd_u32(cert_ptr + 0x10u64)
+    let p_cert_info = rd_u64(cert_ptr + 0x18u64)
+    if p_cert_info == 0u64 || !accessible_bytes(p_cert_info, CERT_INFO_SIZE, false) { return false }
+    let c_ext = rd_u32(p_cert_info + 0xC0u64)
+    let rg_ext = rd_u64(p_cert_info + 0xC8u64)
+    let ext_bytes: Option<Vec<u8>> = if CryptoSec1Host.cert_find_extension_bytes(OID_BASIC_CONSTRAINTS2, c_ext, rg_ext) is .Some(b) {
+        .Some(move b)
+    } else if pb_encoded != 0u64 && cb_encoded > 0u32 && cb_encoded <= MAX_EXPORT_DER_BYTES
+        && accessible_bytes(pb_encoded, cb_encoded.to_u64(), false)
+    {
+        let der = rd_bytes(pb_encoded, cb_encoded.to_u64())
+        find_cert_der_extension_value(der, OID_BASIC_CONSTRAINTS2)
+    } else {
+        .None
+    }
+    if ext_bytes is .Some(ev) {
+        if CryptoSec1Host.cert_decode_basic_constraints2_ca(ev) is .Some(is_ca) {
+            return is_ca
+        }
+    }
+    CryptoSec1Host.cert_compare_names_eq(p_cert_info + 0x30u64, p_cert_info + 0x50u64)
+}
+
+priv fn check_import_type_allowed(dw_flags: u32, subject_choice: u32) -> bool {
+    let allow_mask = CRYPTUI_WIZ_IMPORT_ALLOW_CERT | CRYPTUI_WIZ_IMPORT_ALLOW_CRL | CRYPTUI_WIZ_IMPORT_ALLOW_CTL
+    let allowed = dw_flags & allow_mask
+    if allowed == 0u32 { return true }
+    if subject_choice == CRYPTUI_WIZ_IMPORT_SUBJECT_CERT_CONTEXT {
+        return (allowed & CRYPTUI_WIZ_IMPORT_ALLOW_CERT) != 0u32
+    }
+    if subject_choice == CRYPTUI_WIZ_IMPORT_SUBJECT_CRL_CONTEXT {
+        return (allowed & CRYPTUI_WIZ_IMPORT_ALLOW_CRL) != 0u32
+    }
+    if subject_choice == CRYPTUI_WIZ_IMPORT_SUBJECT_CTL_CONTEXT {
+        return (allowed & CRYPTUI_WIZ_IMPORT_ALLOW_CTL) != 0u32
+    }
+    true
+}
+
+priv fn import_cert_into_store(
+    cert_ptr: u64,
+    h_dest_store: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if cert_ptr == 0u64 { return fail_bool(E_INVALIDARG_U32) }
+    let target_store = h_dest_store
+    let must_close = false
+    if target_store == 0u64 {
+        let store_name = if cert_is_ca(cert_ptr) { "CA" } else { "AddressBook" }
+        let loc = if (dw_flags & CRYPTUI_WIZ_IMPORT_TO_LOCALMACHINE) != 0u32 {
+            CERT_SYSTEM_STORE_LOCAL_MACHINE
+        } else {
+            CERT_SYSTEM_STORE_CURRENT_USER
+        }
+        let opened = CryptoSec1Host.cert_open_store_system(store_name, 0u32, loc)
+        if !opened.ok || opened.val == 0u64 { return fail_bool(opened.err) }
+        target_store = opened.val
+        must_close = true
+    }
+    let res = CryptoSec1Host.cert_add_context_to_store(target_store, cert_ptr, CERT_STORE_ADD_REPLACE_EXISTING)
+    if must_close { CryptoSec1Host.cert_close_store(target_store, 0u32) }
+    if res.ok { WIN32_TRUE } else { fail_bool(res.err) }
+}
+
+priv fn write_exported_bytes(
+    path_w: u64,
+    data: [u8],
+    base64: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let .Some(path_str) = read_wide_str_checked(path_w, MAX_STRING_UNITS) else {
+        return fail_bool(E_INVALIDARG_U32)
+    }
+    if path_str.is_empty() { return fail_bool(E_INVALIDARG_U32) }
+    let out_bytes: Vec<u8> = if base64 {
+        let .Some(b64) = CryptoSec1Host.crypt_binary_to_base64_header(data) else {
+            return fail_bool(ERROR_GEN_FAILURE)
+        }
+        move b64
+    } else {
+        vec_from_slice(data)
+    }
+    let wr = CryptoSec1Host.write_vfs_file(path_str, out_bytes)
+    if wr.ok { WIN32_TRUE } else { fail_bool(ERROR_ACCESS_DENIED) }
+}
+
+// ---------------------------------------------------------------------------
+// Exported core `cryptui.dll` functions
+// ---------------------------------------------------------------------------
+
+pub fn cui_view_certificate(
+    p_info: u64,
+    pf_changed: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if pf_changed != 0u64 && accessible_bytes(pf_changed, 4u64, true) {
+        wr_i32(pf_changed, WIN32_FALSE)
+    }
+    if p_info == 0u64 || !accessible_bytes(p_info, 120u64, false) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if rd_u32(p_info) != 120u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if rd_u64(p_info + 0x20u64) == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    fail_bool(ERROR_CANCELLED)
+}
+
+pub fn cui_view_context(dw_context_type: u32, pv_context: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pv_context == 0u64 { return fail_bool(E_INVALIDARG_U32) }
+    if dw_context_type == CERT_STORE_CERTIFICATE_CONTEXT
+        || dw_context_type == CERT_STORE_CRL_CONTEXT
+        || dw_context_type == CERT_STORE_CTL_CONTEXT
+    {
+        fail_bool(ERROR_CANCELLED)
+    } else {
+        fail_bool(E_INVALIDARG_U32)
+    }
+}
+
+pub fn cui_select_certificate(pcsc: u64) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if pcsc == 0u64 || !accessible_bytes(pcsc, 4u64, false) { return fail_ptr(E_INVALIDARG_U32) }
+    let sz = rd_u32(pcsc)
+    if sz != 128u32 && sz != 120u32 { return fail_ptr(E_INVALIDARG_U32) }
+    fail_ptr(ERROR_CANCELLED)
+}
+
+pub fn cui_select_certificate_from_store(h_store: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if h_store == 0u64 { fail_ptr(E_INVALIDARG_U32) } else { fail_ptr(ERROR_CANCELLED) }
+}
+
+pub fn cui_dlg_cert_mgr(p_info: u64) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if p_info == 0u64 || !accessible_bytes(p_info, 4u64, false) { return fail_bool(E_INVALIDARG_U32) }
+    if rd_u32(p_info) != 40u32 { return fail_bool(E_INVALIDARG_U32) }
+    fail_bool(ERROR_CANCELLED)
+}
+
+pub fn cui_select_store(info: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if info == 0u64 { fail_ptr(E_INVALIDARG_U32) } else { fail_ptr(ERROR_CANCELLED) }
+}
+
+pub fn cui_view_signer_info(pcvsi: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pcvsi == 0u64 { fail_bool(E_INVALIDARG_U32) } else { fail_bool(ERROR_CANCELLED) }
+}
+
+pub fn cui_wiz_import(
+    dw_flags: u32,
+    p_import_src: u64,
+    h_dest_store: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if p_import_src != 0u64 {
+        if !accessible_bytes(p_import_src, 4u64, false) || rd_u32(p_import_src) != 32u32 {
+            return fail_bool(E_INVALIDARG_U32)
+        }
+    }
+    if (dw_flags & CRYPTUI_WIZ_NO_UI) == 0u32 { return fail_bool(ERROR_CANCELLED) }
+    if p_import_src == 0u64 || !accessible_bytes(p_import_src, 32u64, false) {
+        return fail_bool(E_INVALIDARG_U32)
+    }
+    let choice = rd_u32(p_import_src + 0x04u64)
+    let subject = rd_u64(p_import_src + 0x08u64)
+    let src_flags = rd_u32(p_import_src + 0x10u64)
+    let pwsz_pw = rd_u64(p_import_src + 0x18u64)
+    if subject == 0u64 { return fail_bool(E_INVALIDARG_U32) }
+
+    if choice == CRYPTUI_WIZ_IMPORT_SUBJECT_CERT_CONTEXT {
+        if !check_import_type_allowed(dw_flags, choice) { return fail_bool(E_INVALIDARG_U32) }
+        return import_cert_into_store(subject, h_dest_store, dw_flags)
+    }
+    if choice == CRYPTUI_WIZ_IMPORT_SUBJECT_CRL_CONTEXT || choice == CRYPTUI_WIZ_IMPORT_SUBJECT_CTL_CONTEXT {
+        if !check_import_type_allowed(dw_flags, choice) { return fail_bool(E_INVALIDARG_U32) }
+        return fail_bool(ERROR_NOT_SUPPORTED)
+    }
+    if choice == CRYPTUI_WIZ_IMPORT_SUBJECT_CERT_STORE {
+        let allow_mask = CRYPTUI_WIZ_IMPORT_ALLOW_CERT | CRYPTUI_WIZ_IMPORT_ALLOW_CRL | CRYPTUI_WIZ_IMPORT_ALLOW_CTL
+        let allowed = dw_flags & allow_mask
+        let prev: u64 = 0u64
+        let certs: Vec<u64> = []
+        loop {
+            prev = CryptoSec1Host.cert_enum_in_store(subject, prev)
+            if prev == 0u64 { break }
+            if allowed != 0u32 && (allowed & CRYPTUI_WIZ_IMPORT_ALLOW_CERT) == 0u32 {
+                CryptoSec1Host.cert_free_context(prev)
+                for i in 0u64..certs.len() { CryptoSec1Host.cert_free_context(certs[i]) }
+                return fail_bool(E_INVALIDARG_U32)
+            }
+            let dup = CryptoSec1Host.cert_duplicate_context(prev)
+            if dup != 0u64 { certs.push(dup) }
+        }
+        let ok = WIN32_TRUE
+        for i in 0u64..certs.len() {
+            if import_cert_into_store(certs[i], h_dest_store, dw_flags) == WIN32_FALSE {
+                ok = WIN32_FALSE
+            }
+            CryptoSec1Host.cert_free_context(certs[i])
+        }
+        return ok
+    }
+    if choice == CRYPTUI_WIZ_IMPORT_SUBJECT_FILE {
+        let .Some(file_str) = read_wide_str_checked(subject, MAX_STRING_UNITS) else {
+            return fail_bool(E_INVALIDARG_U32)
+        }
+        if file_str.is_empty() { return fail_bool(E_INVALIDARG_U32) }
+        let file = CryptoSec1Host.read_vfs_file(file_str)
+        if !file.ok { return fail_bool(ERROR_FILE_NOT_FOUND) }
+        let der: Vec<u8> = if CryptoSec1Host.crypt_base64_any_to_binary(file.data) is .Some(dec) {
+            if dec.len() > 0u64 { move dec } else { vec_from_slice(file.data) }
+        } else {
+            vec_from_slice(file.data)
+        }
+        let cert = CryptoSec1Host.cert_create_context(X509_ASN_ENCODING, der)
+        if cert != 0u64 {
+            if !check_import_type_allowed(dw_flags, CRYPTUI_WIZ_IMPORT_SUBJECT_CERT_CONTEXT) {
+                CryptoSec1Host.cert_free_context(cert)
+                return fail_bool(E_INVALIDARG_U32)
+            }
+            let ok = import_cert_into_store(cert, h_dest_store, dw_flags)
+            CryptoSec1Host.cert_free_context(cert)
+            return ok
+        }
+        let pfx_store = CryptoSec1Host.pfx_import_cert_store(file.data, pwsz_pw, src_flags)
+        if pfx_store != 0u64 {
+            let prev: u64 = 0u64
+            let ok = WIN32_TRUE
+            loop {
+                prev = CryptoSec1Host.cert_enum_in_store(pfx_store, prev)
+                if prev == 0u64 { break }
+                if import_cert_into_store(prev, h_dest_store, dw_flags) == WIN32_FALSE {
+                    ok = WIN32_FALSE
+                }
+            }
+            CryptoSec1Host.cert_close_store(pfx_store, 0u32)
+            return ok
+        }
+        return fail_bool(ERROR_INVALID_DATA)
+    }
+    fail_bool(E_INVALIDARG_U32)
+}
+
+pub fn cui_wiz_export(
+    dw_flags: u32,
+    p_export_info: u64,
+    pvoid: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if p_export_info == 0u64 || !accessible_bytes(p_export_info, 48u64, false)
+        || rd_u32(p_export_info) != 48u32
+    {
+        return fail_bool(E_INVALIDARG_U32)
+    }
+    if (dw_flags & CRYPTUI_WIZ_NO_UI) == 0u32 { return fail_bool(ERROR_CANCELLED) }
+    let path_w = rd_u64(p_export_info + 0x08u64)
+    let choice = rd_u32(p_export_info + 0x10u64)
+    let subject = rd_u64(p_export_info + 0x18u64)
+    if path_w == 0u64 || subject == 0u64 { return fail_bool(E_INVALIDARG_U32) }
+
+    if choice == CRYPTUI_WIZ_EXPORT_CERT_CONTEXT {
+        if pvoid == 0u64 || !accessible_bytes(pvoid, 32u64, false) || rd_u32(pvoid) != 32u32 {
+            return fail_bool(E_INVALIDARG_U32)
+        }
+        let fmt = rd_u32(pvoid + 0x04u64)
+        if !accessible_bytes(subject, CERT_CONTEXT_SIZE, false) { return fail_bool(E_INVALIDARG_U32) }
+        let pb = rd_u64(subject + 0x08u64)
+        let cb = rd_u32(subject + 0x10u64)
+        if pb == 0u64 || cb == 0u32 || cb > MAX_EXPORT_DER_BYTES
+            || !accessible_bytes(pb, cb.to_u64(), false)
+        {
+            return fail_bool(E_INVALIDARG_U32)
+        }
+        let der = rd_bytes(pb, cb.to_u64())
+        if fmt == CRYPTUI_WIZ_EXPORT_FORMAT_DER {
+            return write_exported_bytes(path_w, der, false)
+        }
+        if fmt == CRYPTUI_WIZ_EXPORT_FORMAT_BASE64 {
+            return write_exported_bytes(path_w, der, true)
+        }
+        return fail_bool(ERROR_NOT_SUPPORTED)
+    }
+    if choice == CRYPTUI_WIZ_EXPORT_CRL_CONTEXT || choice == CRYPTUI_WIZ_EXPORT_CTL_CONTEXT {
+        if !accessible_bytes(subject, 24u64, false) { return fail_bool(E_INVALIDARG_U32) }
+        let pb = rd_u64(subject + 0x08u64)
+        let cb = rd_u32(subject + 0x10u64)
+        if pb == 0u64 || cb == 0u32 || cb > MAX_EXPORT_DER_BYTES
+            || !accessible_bytes(pb, cb.to_u64(), false)
+        {
+            return fail_bool(E_INVALIDARG_U32)
+        }
+        let der = rd_bytes(pb, cb.to_u64())
+        return write_exported_bytes(path_w, der, false)
+    }
+    if choice == CRYPTUI_WIZ_EXPORT_CERT_STORE || choice == CRYPTUI_WIZ_EXPORT_CERT_STORE_CERTIFICATES_ONLY {
+        return fail_bool(ERROR_NOT_SUPPORTED)
+    }
+    fail_bool(E_INVALIDARG_U32)
+}
+
+pub fn cui_wiz_digital_sign(
+    dw_flags: u32,
+    p_info: u64,
+    pp_ctx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if pp_ctx != 0u64 && accessible_bytes(pp_ctx, 8u64, true) { wr_u64(pp_ctx, 0u64) }
+    if p_info != 0u64 {
+        if !accessible_bytes(p_info, 4u64, false) || rd_u32(p_info) != 56u32 {
+            return fail_bool(E_INVALIDARG_U32)
+        }
+    }
+    if (dw_flags & CRYPTUI_WIZ_NO_UI) == 0u32 { return fail_bool(ERROR_CANCELLED) }
+    if p_info == 0u64 || !accessible_bytes(p_info, 56u64, false) {
+        return fail_bool(E_INVALIDARG_U32)
+    }
+    let choice = rd_u32(p_info + 0x04u64)
+    let subject = rd_u64(p_info + 0x08u64)
+    if (choice != CRYPTUI_WIZ_DIGITAL_SIGN_SUBJECT_FILE && choice != CRYPTUI_WIZ_DIGITAL_SIGN_SUBJECT_BLOB)
+        || subject == 0u64
+    {
+        return fail_bool(E_INVALIDARG_U32)
+    }
+    fail_bool(ERROR_NOT_SUPPORTED)
+}
+
+pub fn cui_wiz_free_digital_sign_context(
+    mut st: CryptoSec1State,
+    p_ctx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if p_ctx == 0u64 || !accessible_bytes(p_ctx, 16u64, false) {
+        return fail_bool(E_INVALIDARG_U32)
+    }
+    let pb_blob = rd_u64(p_ctx + 8u64)
+    if pb_blob != 0u64 { free_heap(mut st, pb_blob) }
+    free_heap(mut st, p_ctx)
+    WIN32_TRUE
+}
+
+pub fn cui_wizard_free(mut st: CryptoSec1State, block: u64) needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if block != 0u64 { free_local(mut st, block) }
+}

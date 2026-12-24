@@ -1,0 +1,482 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{rsaenh,slbcsp}.rs.
+// Derived from Wine 11.23 dlls/{rsaenh,slbcsp}/ (LGPL-2.1-or-later).
+// Copyright the Wine project authors.
+
+/// `rsaenh.dll` (27 exports) and `slbcsp.dll` (27 exports): Microsoft Enhanced
+/// Cryptographic Provider and Schlumberger Smart Card CSP SPI delegating to
+/// `CryptoSec1Host` CAPI 1.0 (`advapi32` / `cryptsp`) with owned per-handle
+/// algorithm enumeration cursors in `CryptoSec1State`.
+namespace win32_t3_crypto_sec_1
+
+priv const CRYPT_FIRST: u32 = 1u32
+priv const CRYPT_NEXT: u32 = 2u32
+
+priv const PROV_RSA_FULL: u32 = 1u32
+priv const PROV_RSA_AES: u32 = 24u32
+
+priv const PP_ENUMALGS: u32 = 1u32
+priv const PP_ENUMCONTAINERS: u32 = 2u32
+priv const PP_IMPTYPE: u32 = 3u32
+priv const PP_NAME: u32 = 4u32
+priv const PP_VERSION: u32 = 5u32
+priv const PP_CONTAINER: u32 = 6u32
+priv const PP_UNIQUE_CONTAINER: u32 = 36u32
+priv const PP_KEYSPEC: u32 = 39u32
+priv const PP_ENUMALGS_EX: u32 = 22u32
+
+priv const AT_KEYEXCHANGE: u32 = 1u32
+priv const AT_SIGNATURE: u32 = 2u32
+priv const CRYPT_FLAG_SIGNING: u32 = 0x20u32
+
+priv const CRYPT_IMPL_MIXED: u32 = 3u32
+priv const SLBCSP_VERSION: u32 = 0x0000_0200u32
+priv const SLBCSP_PROVIDER_NAME: str = "Schlumberger Cryptographic Service Provider"
+
+priv const RSAENH_ALG_COUNT: u64 = 17u64
+
+@derive(Eq, Show)
+priv struct RsaenhAlg {
+    alg_id: u32
+    def_len: u32
+    min_len: u32
+    max_len: u32
+    protocols: u32
+    name: str
+    long_name: str
+}
+
+priv fn rsaenh_alg_at(idx: u64) -> RsaenhAlg {
+    match idx {
+        0u64 => RsaenhAlg { alg_id: 0x6602u32, def_len: 128u32, min_len: 40u32, max_len: 128u32, protocols: 0u32, name: "RC2", long_name: "RSA Data Security's RC2" }
+        1u64 => RsaenhAlg { alg_id: 0x6801u32, def_len: 128u32, min_len: 40u32, max_len: 128u32, protocols: 0u32, name: "RC4", long_name: "RSA Data Security's RC4" }
+        2u64 => RsaenhAlg { alg_id: 0x6601u32, def_len: 56u32, min_len: 56u32, max_len: 56u32, protocols: 0u32, name: "DES", long_name: "Data Encryption Standard (DES)" }
+        3u64 => RsaenhAlg { alg_id: 0x6609u32, def_len: 112u32, min_len: 112u32, max_len: 112u32, protocols: 0u32, name: "3DES TWO KEY", long_name: "Two Key Triple DES" }
+        4u64 => RsaenhAlg { alg_id: 0x6603u32, def_len: 168u32, min_len: 168u32, max_len: 168u32, protocols: 0u32, name: "3DES", long_name: "Three Key Triple DES" }
+        5u64 => RsaenhAlg { alg_id: 0x660Eu32, def_len: 128u32, min_len: 128u32, max_len: 128u32, protocols: 0u32, name: "AES-128", long_name: "Advanced Encryption Standard (AES-128)" }
+        6u64 => RsaenhAlg { alg_id: 0x660Fu32, def_len: 192u32, min_len: 192u32, max_len: 192u32, protocols: 0u32, name: "AES-192", long_name: "Advanced Encryption Standard (AES-192)" }
+        7u64 => RsaenhAlg { alg_id: 0x6610u32, def_len: 256u32, min_len: 256u32, max_len: 256u32, protocols: 0u32, name: "AES-256", long_name: "Advanced Encryption Standard (AES-256)" }
+        8u64 => RsaenhAlg { alg_id: 0x8004u32, def_len: 160u32, min_len: 160u32, max_len: 160u32, protocols: CRYPT_FLAG_SIGNING, name: "SHA-1", long_name: "Secure Hash Algorithm (SHA-1)" }
+        9u64 => RsaenhAlg { alg_id: 0x800Cu32, def_len: 256u32, min_len: 256u32, max_len: 256u32, protocols: CRYPT_FLAG_SIGNING, name: "SHA-256", long_name: "Secure Hash Algorithm (SHA-256)" }
+        10u64 => RsaenhAlg { alg_id: 0x800Du32, def_len: 384u32, min_len: 384u32, max_len: 384u32, protocols: CRYPT_FLAG_SIGNING, name: "SHA-384", long_name: "Secure Hash Algorithm (SHA-384)" }
+        11u64 => RsaenhAlg { alg_id: 0x800Eu32, def_len: 512u32, min_len: 512u32, max_len: 512u32, protocols: CRYPT_FLAG_SIGNING, name: "SHA-512", long_name: "Secure Hash Algorithm (SHA-512)" }
+        12u64 => RsaenhAlg { alg_id: 0x8001u32, def_len: 128u32, min_len: 128u32, max_len: 128u32, protocols: CRYPT_FLAG_SIGNING, name: "MD2", long_name: "Message Digest 2 (MD2)" }
+        13u64 => RsaenhAlg { alg_id: 0x8002u32, def_len: 128u32, min_len: 128u32, max_len: 128u32, protocols: CRYPT_FLAG_SIGNING, name: "MD4", long_name: "Message Digest 4 (MD4)" }
+        14u64 => RsaenhAlg { alg_id: 0x8003u32, def_len: 128u32, min_len: 128u32, max_len: 128u32, protocols: CRYPT_FLAG_SIGNING, name: "MD5", long_name: "Message Digest 5 (MD5)" }
+        15u64 => RsaenhAlg { alg_id: 0x2400u32, def_len: 2048u32, min_len: 512u32, max_len: 4096u32, protocols: CRYPT_FLAG_SIGNING, name: "RSA_SIGN", long_name: "RSA Signature" }
+        _ => RsaenhAlg { alg_id: 0xA400u32, def_len: 2048u32, min_len: 512u32, max_len: 4096u32, protocols: 0u32, name: "RSA_KEYX", long_name: "RSA Key Exchange" }
+    }
+}
+
+priv fn apply_host_bool(r: HostBool) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if r.ok {
+        WIN32_TRUE
+    } else {
+        set_last_error(r.err)
+        WIN32_FALSE
+    }
+}
+
+// ---------------------------------------------------------------------------
+// rsaenh.dll exports (25 CP* + DllRegisterServer/DllUnregisterServer)
+// ---------------------------------------------------------------------------
+
+pub fn rsaenh_acquire_context(
+    ph_prov: u64,
+    psz_container: u64,
+    dw_flags: u32,
+    p_vtable: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let prov_type: u32 = PROV_RSA_FULL
+    let prov_name: u64 = 0u64
+    if p_vtable != 0u64 {
+        if !accessible_bytes(p_vtable, 56u64, false) {
+            return fail_bool(ERROR_INVALID_PARAMETER)
+        }
+        let ver = rd_u32(p_vtable)
+        let vt_pt = rd_u32(p_vtable + 0x18u64)
+        let vt_pn = rd_u64(p_vtable + 0x30u64)
+        prov_type = if ver >= 2u32 && vt_pt != 0u32 { vt_pt } else { PROV_RSA_AES }
+        prov_name = if ver >= 3u32 && vt_pn != 0u64 { vt_pn } else { 0u64 }
+    }
+    apply_host_bool(CryptoSec1Host.capi_acquire_context_a(ph_prov, psz_container, prov_name, prov_type, dw_flags))
+}
+
+pub fn rsaenh_release_context(
+    mut st: CryptoSec1State,
+    h_prov: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let _ = st.rsaenh_enum_cursors.remove(h_prov)
+    apply_host_bool(CryptoSec1Host.capi_release_context(h_prov, dw_flags))
+}
+
+pub fn rsaenh_gen_random(
+    h_prov: u64,
+    dw_len: u32,
+    pb_buffer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if !CryptoSec1Host.capi_check_prov(h_prov) { return fail_bool(NTE_BAD_UID) }
+    apply_host_bool(CryptoSec1Host.capi_gen_random(h_prov, dw_len, pb_buffer))
+}
+
+pub fn rsaenh_create_hash(
+    h_prov: u64,
+    alg_id: u32,
+    h_key: u64,
+    dw_flags: u32,
+    ph_hash: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    apply_host_bool(CryptoSec1Host.capi_create_hash(h_prov, alg_id, h_key, dw_flags, ph_hash))
+}
+
+pub fn rsaenh_hash_data(
+    h_prov: u64,
+    h_hash: u64,
+    pb_data: u64,
+    dw_len: u32,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if !CryptoSec1Host.capi_check_prov(h_prov) { return fail_bool(NTE_BAD_UID) }
+    apply_host_bool(CryptoSec1Host.capi_hash_data(h_hash, pb_data, dw_len, dw_flags))
+}
+
+pub fn rsaenh_hash_session_key(
+    h_prov: u64,
+    h_hash: u64,
+    h_key: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if !CryptoSec1Host.capi_check_prov(h_prov) { return fail_bool(NTE_BAD_UID) }
+    apply_host_bool(CryptoSec1Host.capi_hash_session_key(h_hash, h_key, dw_flags))
+}
+
+pub fn rsaenh_get_hash_param(
+    h_prov: u64,
+    h_hash: u64,
+    dw_param: u32,
+    pb_data: u64,
+    pdw_len: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if !CryptoSec1Host.capi_check_prov(h_prov) { return fail_bool(NTE_BAD_UID) }
+    apply_host_bool(CryptoSec1Host.capi_get_hash_param(h_hash, dw_param, pb_data, pdw_len, dw_flags))
+}
+
+pub fn rsaenh_set_hash_param(
+    h_prov: u64,
+    h_hash: u64,
+    dw_param: u32,
+    pb_data: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if !CryptoSec1Host.capi_check_prov(h_prov) { return fail_bool(NTE_BAD_UID) }
+    apply_host_bool(CryptoSec1Host.capi_set_hash_param(h_hash, dw_param, pb_data, dw_flags))
+}
+
+pub fn rsaenh_destroy_hash(
+    h_prov: u64,
+    h_hash: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if !CryptoSec1Host.capi_check_prov(h_prov) { return fail_bool(NTE_BAD_UID) }
+    apply_host_bool(CryptoSec1Host.capi_destroy_hash(h_hash))
+}
+
+pub fn rsaenh_duplicate_hash(
+    h_prov: u64,
+    h_hash: u64,
+    pdw_reserved: u64,
+    dw_flags: u32,
+    ph_hash: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if !CryptoSec1Host.capi_check_prov(h_prov) { return fail_bool(NTE_BAD_UID) }
+    apply_host_bool(CryptoSec1Host.capi_duplicate_hash(h_hash, pdw_reserved, dw_flags, ph_hash))
+}
+
+pub fn rsaenh_gen_key(
+    h_prov: u64,
+    alg_id: u32,
+    dw_flags: u32,
+    ph_key: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    apply_host_bool(CryptoSec1Host.capi_gen_key(h_prov, alg_id, dw_flags, ph_key))
+}
+
+pub fn rsaenh_derive_key(
+    h_prov: u64,
+    alg_id: u32,
+    h_base: u64,
+    dw_flags: u32,
+    ph_key: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    apply_host_bool(CryptoSec1Host.capi_derive_key(h_prov, alg_id, h_base, dw_flags, ph_key))
+}
+
+pub fn rsaenh_import_key(
+    h_prov: u64,
+    pb_data: u64,
+    dw_len: u32,
+    h_pub: u64,
+    dw_flags: u32,
+    ph_key: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    apply_host_bool(CryptoSec1Host.capi_import_key(h_prov, pb_data, dw_len, h_pub, dw_flags, ph_key))
+}
+
+pub fn rsaenh_export_key(
+    h_prov: u64,
+    h_key: u64,
+    h_pub: u64,
+    blob_type: u32,
+    dw_flags: u32,
+    pb_data: u64,
+    pdw_len: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if !CryptoSec1Host.capi_check_prov(h_prov) { return fail_bool(NTE_BAD_UID) }
+    apply_host_bool(CryptoSec1Host.capi_export_key(h_key, h_pub, blob_type, dw_flags, pb_data, pdw_len))
+}
+
+pub fn rsaenh_destroy_key(
+    h_prov: u64,
+    h_key: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if !CryptoSec1Host.capi_check_prov(h_prov) { return fail_bool(NTE_BAD_UID) }
+    apply_host_bool(CryptoSec1Host.capi_destroy_key(h_key))
+}
+
+pub fn rsaenh_duplicate_key(
+    h_prov: u64,
+    h_key: u64,
+    pdw_reserved: u64,
+    dw_flags: u32,
+    ph_key: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if !CryptoSec1Host.capi_check_prov(h_prov) { return fail_bool(NTE_BAD_UID) }
+    apply_host_bool(CryptoSec1Host.capi_duplicate_key(h_key, pdw_reserved, dw_flags, ph_key))
+}
+
+pub fn rsaenh_encrypt(
+    h_prov: u64,
+    h_key: u64,
+    h_hash: u64,
+    final_blk: i32,
+    dw_flags: u32,
+    pb_data: u64,
+    pdw_len: u64,
+    dw_buf_len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if !CryptoSec1Host.capi_check_prov(h_prov) { return fail_bool(NTE_BAD_UID) }
+    apply_host_bool(CryptoSec1Host.capi_encrypt(h_key, h_hash, final_blk, dw_flags, pb_data, pdw_len, dw_buf_len))
+}
+
+pub fn rsaenh_decrypt(
+    h_prov: u64,
+    h_key: u64,
+    h_hash: u64,
+    final_blk: i32,
+    dw_flags: u32,
+    pb_data: u64,
+    pdw_len: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if !CryptoSec1Host.capi_check_prov(h_prov) { return fail_bool(NTE_BAD_UID) }
+    apply_host_bool(CryptoSec1Host.capi_decrypt(h_key, h_hash, final_blk, dw_flags, pb_data, pdw_len))
+}
+
+pub fn rsaenh_sign_hash(
+    h_prov: u64,
+    h_hash: u64,
+    dw_key_spec: u32,
+    sz_desc: u64,
+    dw_flags: u32,
+    pb_sig: u64,
+    pdw_sig_len: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if !CryptoSec1Host.capi_check_prov(h_prov) { return fail_bool(NTE_BAD_UID) }
+    apply_host_bool(CryptoSec1Host.capi_sign_hash_w(h_hash, dw_key_spec, sz_desc, dw_flags, pb_sig, pdw_sig_len))
+}
+
+pub fn rsaenh_verify_signature(
+    h_prov: u64,
+    h_hash: u64,
+    pb_sig: u64,
+    dw_sig_len: u32,
+    h_pub: u64,
+    sz_desc: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if !CryptoSec1Host.capi_check_prov(h_prov) { return fail_bool(NTE_BAD_UID) }
+    apply_host_bool(CryptoSec1Host.capi_verify_signature_w(h_hash, pb_sig, dw_sig_len, h_pub, sz_desc, dw_flags))
+}
+
+pub fn rsaenh_get_prov_param(
+    mut st: CryptoSec1State,
+    h_prov: u64,
+    dw_param: u32,
+    pb_data: u64,
+    pdw_len: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if pdw_len == 0u64 || !accessible_bytes(pdw_len, 4u64, true) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if !CryptoSec1Host.capi_check_prov(h_prov) { return fail_bool(NTE_BAD_UID) }
+    if dw_param == PP_ENUMALGS || dw_param == PP_ENUMALGS_EX {
+        let need: u32 = if dw_param == PP_ENUMALGS { 32u32 } else { 88u32 }
+        if pb_data == 0u64 {
+            if (dw_flags & CRYPT_FIRST) != 0u32 {
+                st.rsaenh_enum_cursors.insert(h_prov, 0u64)
+            }
+            wr_u32(pdw_len, need)
+            return WIN32_TRUE
+        }
+        let cap = rd_u32(pdw_len)
+        if cap < need {
+            wr_u32(pdw_len, need)
+            return fail_bool(ERROR_MORE_DATA)
+        }
+        if !accessible_bytes(pb_data, need.to_u64(), true) {
+            return fail_bool(ERROR_INVALID_PARAMETER)
+        }
+        let cur: u64 = if (dw_flags & CRYPT_FIRST) != 0u32 {
+            0u64
+        } else if (dw_flags & CRYPT_NEXT) == 0u32 && dw_flags != 0u32 {
+            return fail_bool(ERROR_INVALID_FLAGS)
+        } else {
+            st.rsaenh_enum_cursors.lookup(h_prov) ?? 0u64
+        }
+        if cur >= RSAENH_ALG_COUNT {
+            return fail_bool(ERROR_NO_MORE_ITEMS)
+        }
+        st.rsaenh_enum_cursors.insert(h_prov, cur + 1u64)
+        let alg = rsaenh_alg_at(cur)
+        if dw_param == PP_ENUMALGS {
+            wr_u32(pb_data + 0u64, alg.alg_id)
+            wr_u32(pb_data + 4u64, alg.def_len)
+            let nlen = wr_fixed_cstr(pb_data + 12u64, 20u64, alg.name)
+            wr_u32(pb_data + 8u64, nlen)
+        } else {
+            wr_u32(pb_data + 0u64, alg.alg_id)
+            wr_u32(pb_data + 4u64, alg.def_len)
+            wr_u32(pb_data + 8u64, alg.min_len)
+            wr_u32(pb_data + 12u64, alg.max_len)
+            wr_u32(pb_data + 16u64, alg.protocols)
+            let nlen = wr_fixed_cstr(pb_data + 24u64, 20u64, alg.name)
+            wr_u32(pb_data + 20u64, nlen)
+            let llen = wr_fixed_cstr(pb_data + 48u64, 40u64, alg.long_name)
+            wr_u32(pb_data + 44u64, llen)
+        }
+        wr_u32(pdw_len, need)
+        return WIN32_TRUE
+    }
+    if dw_param == PP_ENUMCONTAINERS {
+        return fail_bool(ERROR_NO_MORE_ITEMS)
+    }
+    if dw_param == PP_KEYSPEC {
+        let val = AT_KEYEXCHANGE | AT_SIGNATURE
+        if pb_data == 0u64 {
+            wr_u32(pdw_len, 4u32)
+            return WIN32_TRUE
+        }
+        let cap = rd_u32(pdw_len)
+        wr_u32(pdw_len, 4u32)
+        if cap < 4u32 { return fail_bool(ERROR_MORE_DATA) }
+        if !accessible_bytes(pb_data, 4u64, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
+        wr_u32(pb_data, val)
+        return WIN32_TRUE
+    }
+    if dw_param == PP_UNIQUE_CONTAINER {
+        return apply_host_bool(CryptoSec1Host.capi_get_prov_param(h_prov, PP_CONTAINER, pb_data, pdw_len, dw_flags))
+    }
+    apply_host_bool(CryptoSec1Host.capi_get_prov_param(h_prov, dw_param, pb_data, pdw_len, dw_flags))
+}
+
+pub fn rsaenh_set_prov_param(
+    h_prov: u64,
+    dw_param: u32,
+    pb_data: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    apply_host_bool(CryptoSec1Host.capi_set_prov_param(h_prov, dw_param, pb_data, dw_flags))
+}
+
+pub fn rsaenh_get_key_param(
+    h_prov: u64,
+    h_key: u64,
+    dw_param: u32,
+    pb_data: u64,
+    pdw_len: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if !CryptoSec1Host.capi_check_prov(h_prov) { return fail_bool(NTE_BAD_UID) }
+    apply_host_bool(CryptoSec1Host.capi_get_key_param(h_key, dw_param, pb_data, pdw_len, dw_flags))
+}
+
+pub fn rsaenh_set_key_param(
+    h_prov: u64,
+    h_key: u64,
+    dw_param: u32,
+    pb_data: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if !CryptoSec1Host.capi_check_prov(h_prov) { return fail_bool(NTE_BAD_UID) }
+    apply_host_bool(CryptoSec1Host.capi_set_key_param(h_key, dw_param, pb_data, dw_flags))
+}
+
+pub fn rsaenh_get_user_key(
+    h_prov: u64,
+    dw_key_spec: u32,
+    ph_user_key: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    apply_host_bool(CryptoSec1Host.capi_get_user_key(h_prov, dw_key_spec, ph_user_key))
+}
+
+// ---------------------------------------------------------------------------
+// slbcsp.dll `CPGetProvParam` identity override (all other 24 CP* share rsaenh)
+// ---------------------------------------------------------------------------
+
+pub fn slbcsp_get_prov_param(
+    mut st: CryptoSec1State,
+    h_prov: u64,
+    dw_param: u32,
+    pb_data: u64,
+    pdw_len: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if pdw_len == 0u64 || !accessible_bytes(pdw_len, 4u64, true) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if dw_param == PP_NAME || dw_param == PP_IMPTYPE || dw_param == PP_VERSION {
+        let probe = state_heap_alloc(mut st, 4u64, true)
+        if probe == 0u64 { return fail_bool(ERROR_NOT_ENOUGH_MEMORY) }
+        let ok = rsaenh_get_prov_param(mut st, h_prov, PP_VERSION, 0u64, probe, 0u32)
+        state_heap_free(mut st, probe)
+        if ok == WIN32_FALSE { return WIN32_FALSE }
+        if dw_param == PP_NAME {
+            let need = low_u32(SLBCSP_PROVIDER_NAME.len() + 1u64)
+            if pb_data == 0u64 {
+                wr_u32(pdw_len, need)
+                return WIN32_TRUE
+            }
+            let cap = rd_u32(pdw_len)
+            wr_u32(pdw_len, need)
+            if cap < need { return fail_bool(ERROR_MORE_DATA) }
+            if !accessible_bytes(pb_data, need.to_u64(), true) {
+                return fail_bool(ERROR_INVALID_PARAMETER)
+            }
+            wr_str_z(pb_data, SLBCSP_PROVIDER_NAME)
+            return WIN32_TRUE
+        }
+        let val = if dw_param == PP_IMPTYPE { CRYPT_IMPL_MIXED } else { SLBCSP_VERSION }
+        if pb_data == 0u64 {
+            wr_u32(pdw_len, 4u32)
+            return WIN32_TRUE
+        }
+        let cap = rd_u32(pdw_len)
+        wr_u32(pdw_len, 4u32)
+        if cap < 4u32 { return fail_bool(ERROR_MORE_DATA) }
+        if !accessible_bytes(pb_data, 4u64, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
+        wr_u32(pb_data, val)
+        return WIN32_TRUE
+    }
+    rsaenh_get_prov_param(mut st, h_prov, dw_param, pb_data, pdw_len, dw_flags)
+}

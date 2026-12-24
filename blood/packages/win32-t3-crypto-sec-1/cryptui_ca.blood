@@ -1,0 +1,379 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/cryptui/ca270.rs.
+// Derived from Wine 11.23 dlls/cryptui/ (LGPL-2.1-or-later).
+// Copyright the Wine project authors.
+
+/// `cryptui.dll!CryptUIDlgSelectCA` (Wine `#4`, retail `#20`) and its modal
+/// dialog procedure `select_ca_dialog_proc` (`SLOT_UI_SELECT_CA_DLG`).
+namespace win32_t3_crypto_sec_1
+
+priv const CRYPTUI_DLG_SELECT_CA_FROM_NETWORK: u32 = 0x0000_0001u32
+priv const MAX_CA_CONTEXTS: u32 = 0x1000u32
+priv const IDC_SELECT_CA_PROMPT: i32 = 0x042Ci32
+priv const IDC_SELECT_CA_LIST: i32 = 0x042Di32
+
+priv fn ca_clone(e: CaEntry) -> CaEntry {
+    CaEntry {
+        has_name: e.has_name
+        name: wunits_clone(e.name)
+        has_machine: e.has_machine
+        machine: wunits_clone(e.machine)
+    }
+}
+
+priv fn ca_display_row(e: CaEntry) -> str {
+    let n = if e.has_name { wunits_to_str_lossy(e.name) } else { "" }
+    let m = if e.has_machine { wunits_to_str_lossy(e.machine) } else { "" }
+    let out = std.bytes.Bytes.new()
+    out.push_str(n)
+    out.push_byte(0x09u8)
+    out.push_str(m)
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn ca_matches_ignore_case(a: CaEntry, b: CaEntry) -> bool {
+    let n_eq = if !a.has_name && !b.has_name {
+        true
+    } else if a.has_name && b.has_name {
+        wide_eq_ignore_case(a.name, b.name)
+    } else {
+        false
+    }
+    if !n_eq { return false }
+    if !a.has_machine && !b.has_machine {
+        true
+    } else if a.has_machine && b.has_machine {
+        wide_eq_ignore_case(a.machine, b.machine)
+    } else {
+        false
+    }
+}
+
+priv fn ca_validate_owner(hwnd: u64) -> Result<(), u32> needs { CryptoSec1Host } {
+    if hwnd == 0u64 { return .Ok(()) }
+    let wi = CryptoSec1Host.get_window_info(hwnd)
+    if !wi.exists { return .Err(ERROR_INVALID_WINDOW_HANDLE) }
+    if wi.tid != CryptoSec1Host.current_thread_id() { return .Err(ERROR_WINDOW_OF_OTHER_THREAD) }
+    .Ok(())
+}
+
+priv fn ca_alloc_output(
+    mut st: CryptoSec1State,
+    entry: CaEntry,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    let ctx_va = alloc_local(mut st, 0x18u64, true)
+    if ctx_va == 0u64 { return .Err(E_OUTOFMEMORY_U32) }
+    let name_va: u64 = 0u64
+    if entry.has_name {
+        name_va = alloc_local_wide_copy(mut st, entry.name)
+        if name_va == 0u64 {
+            free_local(mut st, ctx_va)
+            return .Err(E_OUTOFMEMORY_U32)
+        }
+    }
+    let mach_va: u64 = 0u64
+    if entry.has_machine {
+        mach_va = alloc_local_wide_copy(mut st, entry.machine)
+        if mach_va == 0u64 {
+            free_local(mut st, name_va)
+            free_local(mut st, ctx_va)
+            return .Err(E_OUTOFMEMORY_U32)
+        }
+    }
+    wr_u32(ctx_va + 0x00u64, 0u32)
+    wr_u64(ctx_va + 0x08u64, name_va)
+    wr_u64(ctx_va + 0x10u64, mach_va)
+    .Ok(ctx_va)
+}
+
+priv fn find_ca_idx(st: CryptoSec1State, msg: u32, hwnd: u64, lp: u64) -> Option<u64> {
+    let i = st.active_select_ca.len()
+    while i > 0u64 {
+        i -= 1u64
+        if msg == WM_INITDIALOG {
+            if st.active_select_ca[i].token == lp && st.active_select_ca[i].hwnd == 0u64 { return .Some(i) }
+        } else if st.active_select_ca[i].hwnd == hwnd {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ca_sync_ok_enabled(st: CryptoSec1State, idx: u64, hwnd: u64) needs { CryptoSec1Host } {
+    let sel = CryptoSec1Host.send_dlg_item_message_w(hwnd, IDC_SELECT_CA_LIST, LB_GETCURSEL, 0u64, 0i64)
+    let valid = sel >= 0i64 && sel.to_u64() < st.active_select_ca[idx].entries.len()
+    let ok_btn = CryptoSec1Host.get_dlg_item(hwnd, IDOK)
+    if ok_btn != 0u64 { CryptoSec1Host.enable_window(ok_btn, valid) }
+}
+
+priv fn ca_accept_current(mut st: CryptoSec1State, idx: u64, hwnd: u64) needs { CryptoSec1Host } {
+    let sel = CryptoSec1Host.send_dlg_item_message_w(hwnd, IDC_SELECT_CA_LIST, LB_GETCURSEL, 0u64, 0i64)
+    if sel < 0i64 || sel.to_u64() >= st.active_select_ca[idx].entries.len() { return }
+    let chosen = ca_clone(st.active_select_ca[idx].entries[sel.to_u64()])
+    st.active_select_ca[idx].selected = move chosen
+    st.active_select_ca[idx].has_selected = true
+    CryptoSec1Host.end_dialog(hwnd, IDOK.to_i64())
+}
+
+pub fn cui_select_ca_dlgproc(
+    mut st: CryptoSec1State,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> u64 needs { CryptoSec1Host } {
+    let .Some(idx) = find_ca_idx(st, msg, hwnd, lp) else { return 0u64 }
+    if msg == WM_INITDIALOG {
+        st.active_select_ca[idx].hwnd = hwnd
+        if CryptoSec1Host.is_interactive() {
+            let ok_btn = CryptoSec1Host.get_dlg_item(hwnd, IDOK)
+            let wi = CryptoSec1Host.get_window_info(ok_btn)
+            if !wi.exists || !wi.native_control {
+                st.active_select_ca[idx].error = ERROR_NOT_SUPPORTED
+                CryptoSec1Host.end_dialog(hwnd, -1i64)
+                return 1u64
+            }
+        }
+        let n = st.active_select_ca[idx].entries.len()
+        for i in 0u64..n {
+            let row = ca_display_row(st.active_select_ca[idx].entries[i])
+            let added = CryptoSec1Host.send_dlg_item_str_w(hwnd, IDC_SELECT_CA_LIST, LB_ADDSTRING, 0u64, row)
+            if added >= 0i64 {
+                let _ = CryptoSec1Host.send_dlg_item_message_w(
+                    hwnd, IDC_SELECT_CA_LIST, LB_SETITEMDATA, added.to_u64(), i.cast_signed(),
+                )
+            }
+        }
+        if n == 0u64 {
+            let ok_btn = CryptoSec1Host.get_dlg_item(hwnd, IDOK)
+            if ok_btn != 0u64 { CryptoSec1Host.enable_window(ok_btn, false) }
+            let cancel_btn = CryptoSec1Host.get_dlg_item(hwnd, IDCANCEL)
+            if cancel_btn != 0u64 {
+                CryptoSec1Host.set_focus(cancel_btn)
+                return 0u64
+            }
+            return 1u64
+        }
+        let init_idx = min_u64(st.active_select_ca[idx].initial_selected ?? 0u64, n - 1u64)
+        let _ = CryptoSec1Host.send_dlg_item_message_w(hwnd, IDC_SELECT_CA_LIST, LB_SETCURSEL, init_idx, 0i64)
+        ca_sync_ok_enabled(st, idx, hwnd)
+        let list = CryptoSec1Host.get_dlg_item(hwnd, IDC_SELECT_CA_LIST)
+        if list != 0u64 {
+            CryptoSec1Host.set_focus(list)
+            return 0u64
+        }
+        return 1u64
+    }
+    if msg == WM_COMMAND {
+        let id = (wp & 0xFFFFu64).to_i32()
+        let notify = low_u16(wp >> 16u64)
+        if id == IDOK && notify == 0u16 {
+            let target = CryptoSec1Host.get_dlg_item(hwnd, IDOK)
+            if lp != 0u64 && lp != target { return 1u64 }
+            if target != 0u64 && !CryptoSec1Host.is_window_enabled(target) { return 1u64 }
+            ca_accept_current(mut st, idx, hwnd)
+            return 1u64
+        }
+        if id == IDCANCEL && notify == 0u16 {
+            let target = CryptoSec1Host.get_dlg_item(hwnd, IDCANCEL)
+            if lp != 0u64 && lp != target { return 1u64 }
+            st.active_select_ca[idx].has_selected = false
+            CryptoSec1Host.end_dialog(hwnd, IDCANCEL.to_i64())
+            return 1u64
+        }
+        if id == IDC_SELECT_CA_LIST && notify == LBN_SELCHANGE {
+            ca_sync_ok_enabled(st, idx, hwnd)
+            return 1u64
+        }
+        if id == IDC_SELECT_CA_LIST && notify == LBN_DBLCLK {
+            ca_accept_current(mut st, idx, hwnd)
+            return 1u64
+        }
+        return 0u64
+    }
+    if msg == WM_CLOSE {
+        st.active_select_ca[idx].has_selected = false
+        CryptoSec1Host.end_dialog(hwnd, IDCANCEL.to_i64())
+        return 1u64
+    }
+    if msg == WM_NCDESTROY {
+        st.active_select_ca[idx].hwnd = 0u64
+        return 0u64
+    }
+    0u64
+}
+
+pub fn cui_dlg_select_ca(
+    mut st: CryptoSec1State,
+    p_select_ca: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec1Host } {
+    if p_select_ca == 0u64 || !accessible_bytes(p_select_ca, 0x48u64, false)
+        || rd_u32(p_select_ca) != 0x48u32
+    {
+        return fail_ptr(E_INVALIDARG_U32)
+    }
+    let hwnd_parent = rd_u64(p_select_ca + 0x08u64)
+    let dw_flags = rd_u32(p_select_ca + 0x10u64)
+    let wsz_title = rd_u64(p_select_ca + 0x18u64)
+    let wsz_prompt = rd_u64(p_select_ca + 0x20u64)
+    let c_ca = rd_u32(p_select_ca + 0x28u64)
+    let rgp_ca = rd_u64(p_select_ca + 0x30u64)
+    let pfn_cb = rd_u64(p_select_ca + 0x38u64)
+    let cb_data = rd_u64(p_select_ca + 0x40u64)
+
+    let from_network = (dw_flags & CRYPTUI_DLG_SELECT_CA_FROM_NETWORK) != 0u32
+    if (!from_network && c_ca == 0u32) || c_ca > MAX_CA_CONTEXTS {
+        return fail_ptr(E_INVALIDARG_U32)
+    }
+    if pfn_cb != 0u64 && !CryptoSec1Host.is_valid_callback(pfn_cb) {
+        return fail_ptr(E_INVALIDARG_U32)
+    }
+    if ca_validate_owner(hwnd_parent) is .Err(code) { return fail_ptr(code) }
+
+    let title: str = if wsz_title == 0u64 {
+        "Select Certification Authority"
+    } else {
+        let .Some(s) = read_wide_str_checked(wsz_title, MAX_STRING_UNITS) else {
+            return fail_ptr(E_INVALIDARG_U32)
+        }
+        move s
+    }
+    let prompt: str = if wsz_prompt == 0u64 {
+        "Select a Certification Authority from the list:"
+    } else {
+        let .Some(s) = read_wide_str_checked(wsz_prompt, MAX_STRING_UNITS) else {
+            return fail_ptr(E_INVALIDARG_U32)
+        }
+        move s
+    }
+
+    let raw_entries: Vec<CaEntry> = Vec.with_capacity(c_ca.to_u64())
+    if c_ca > 0u32 {
+        if rgp_ca == 0u64 || !accessible_units(rgp_ca, c_ca.to_u64(), 8u64, false) {
+            return fail_ptr(E_INVALIDARG_U32)
+        }
+        for i in 0u64..c_ca.to_u64() {
+            let ep = rd_u64(rgp_ca + i * 8u64)
+            if ep == 0u64 || !accessible_bytes(ep, 0x18u64, false) || rd_u32(ep) != 0x18u32 {
+                return fail_ptr(E_INVALIDARG_U32)
+            }
+            let np = rd_u64(ep + 0x08u64)
+            let mp = rd_u64(ep + 0x10u64)
+            let has_name = np != 0u64
+            let name_u: Vec<u16> = []
+            if has_name {
+                let .Some(u) = read_wide_units_checked(np, MAX_STRING_UNITS) else {
+                    return fail_ptr(E_INVALIDARG_U32)
+                }
+                name_u = move u
+            }
+            let has_mach = mp != 0u64
+            let mach_u: Vec<u16> = []
+            if has_mach {
+                let .Some(u) = read_wide_units_checked(mp, MAX_STRING_UNITS) else {
+                    return fail_ptr(E_INVALIDARG_U32)
+                }
+                mach_u = move u
+            }
+            raw_entries.push(CaEntry { has_name, name: move name_u, has_machine: has_mach, machine: move mach_u })
+        }
+    }
+
+    if from_network && raw_entries.is_empty() {
+        return fail_ptr(ERROR_NOT_SUPPORTED)
+    }
+
+    let accepted: Vec<CaEntry> = []
+    let displayed: Vec<CaEntry> = []
+    let initial_selected: Option<u64> = .None
+    for i in 0u64..raw_entries.len() {
+        let f_init = WIN32_FALSE
+        if pfn_cb != 0u64 {
+            let n_va: u64 = if raw_entries[i].has_name {
+                alloc_local_wide_copy(mut st, raw_entries[i].name)
+            } else {
+                0u64
+            }
+            let m_va: u64 = if raw_entries[i].has_machine {
+                alloc_local_wide_copy(mut st, raw_entries[i].machine)
+            } else {
+                0u64
+            }
+            let scratch = state_heap_alloc(mut st, 32u64, true)
+            let include = WIN32_FALSE
+            if scratch != 0u64 {
+                wr_u32(scratch + 0u64, 0x18u32)
+                wr_u64(scratch + 8u64, n_va)
+                wr_u64(scratch + 16u64, m_va)
+                wr_i32(scratch + 24u64, WIN32_FALSE)
+                include = low_i32(CryptoSec1Host.call_guest(pfn_cb, [scratch, scratch + 24u64, cb_data]) ?? 0u64)
+                f_init = rd_u32(scratch + 24u64).cast_signed()
+                state_heap_free(mut st, scratch)
+            }
+            free_local(mut st, n_va)
+            free_local(mut st, m_va)
+            if include == WIN32_FALSE { continue }
+        }
+        let dup = for j in 0u64..accepted.len() {
+            if ca_matches_ignore_case(accepted[j], raw_entries[i]) { break true }
+        } else { false }
+        if dup { continue }
+        accepted.push(ca_clone(raw_entries[i]))
+        if raw_entries[i].has_machine {
+            let didx = displayed.len()
+            displayed.push(ca_clone(raw_entries[i]))
+            if f_init != WIN32_FALSE { initial_selected = .Some(didx) }
+        }
+    }
+
+    if ca_validate_owner(hwnd_parent) is .Err(code) { return fail_ptr(code) }
+    if !CryptoSec1Host.is_interactive() && !CryptoSec1Host.has_modal_driver() {
+        return fail_ptr(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+    }
+
+    let b = TemplateBuilder.new(title, 280u16, 176u16)
+    b.control(CLASS_STATIC, IDC_SELECT_CA_PROMPT, SS_NOPREFIX, 10u16, 10u16, 260u16, 20u16, prompt)
+    b.control(CLASS_LISTBOX, IDC_SELECT_CA_LIST, WS_TABSTOP | WS_GROUP | WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_USETABSTOPS, 10u16, 34u16, 260u16, 112u16, "")
+    b.control(CLASS_BUTTON, IDOK, WS_TABSTOP | BS_DEFPUSHBUTTON, 156u16, 152u16, 54u16, 16u16, "OK")
+    b.control(CLASS_BUTTON, IDCANCEL, WS_TABSTOP, 216u16, 152u16, 54u16, 16u16, "Cancel")
+    let tmpl_va = state_heap_alloc(mut st, b.bytes.len(), false)
+    if tmpl_va == 0u64 { return fail_ptr(E_OUTOFMEMORY_U32) }
+    wr_bytes(tmpl_va, b.bytes)
+
+    let tok = next_token(mut st)
+    st.active_select_ca.push(SelectCaSession {
+        token: tok, hwnd: 0u64, entries: move displayed, initial_selected,
+        has_selected: false, selected: empty_ca_entry(), error: 0u32,
+    })
+    let proc = internal_token(st, SLOT_UI_SELECT_CA_DLG)
+    let res = CryptoSec1Host.dialog_box_indirect_param_w(tmpl_va, hwnd_parent, proc, tok.cast_signed())
+    state_heap_free(mut st, tmpl_va)
+
+    let s_err = 0u32
+    let has_sel = false
+    let chosen = empty_ca_entry()
+    let keep: Vec<SelectCaSession> = []
+    while st.active_select_ca.len() > 0u64 {
+        let .Ok(item) = (try st.active_select_ca.pop()) else { break }
+        if item.token == tok {
+            s_err = item.error
+            has_sel = item.has_selected
+            chosen = move item.selected
+        } else {
+            keep.push(move item)
+        }
+    }
+    while keep.len() > 0u64 {
+        let .Ok(item) = (try keep.pop()) else { break }
+        st.active_select_ca.push(move item)
+    }
+
+    if s_err != 0u32 { return fail_ptr(s_err) }
+    if res == -1i64 { return 0u64 }
+    set_last_error(0u32)
+    if !has_sel { return 0u64 }
+    match ca_alloc_output(mut st, chosen) {
+        .Ok(p) => p
+        .Err(code) => fail_ptr(code)
+    }
+}
