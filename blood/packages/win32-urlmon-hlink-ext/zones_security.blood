@@ -1,0 +1,566 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/urlmon/zones.rs and urlmon/security.rs
+// (adapted from Wine 12.0-rc2 dlls/urlmon/sec_mgr.c, urlmon.inf, and urlmon.rc).
+// Copyright 2004 Huw D M Davies, 2004-2005 Jacek Caban, 2009 Detlef Riekenberg,
+// 2011 Thomas Mullaly for CodeWeavers, and the Wine project authors.
+
+/// Read-only registry helpers, `IInternetZoneManagerEx2` (21 slots),
+/// `CoInternetCreateZoneManager`, `CompareSecurityIds`, `map_zone`, and
+/// `urlmon.dll!#111` (`IsProtectedModeURL`).
+namespace win32_urlmon_hlink_ext
+
+priv struct ZoneDesc {
+    name: str
+    text: str
+    icon: str
+    v0: u32
+    v1: u32
+    v2: u32
+    v3: u32
+}
+
+priv fn standard_zone(zone: u32) -> Option<ZoneDesc> {
+    match zone {
+        0u32 => .Some(ZoneDesc {
+            name: "My Computer"
+            text: "Your computer"
+            icon: "explorer.exe#0100"
+            v0: 0u32
+            v1: 0u32
+            v2: 0u32
+            v3: 0x21u32
+        })
+        1u32 => .Some(ZoneDesc {
+            name: "Local intranet"
+            text: "This zone contains all Web sites that are on your organization's intranet."
+            icon: "shell32.dll#0018"
+            v0: 0x10000u32
+            v1: 0x10500u32
+            v2: 0x10500u32
+            v3: 0xDBu32
+        })
+        2u32 => .Some(ZoneDesc {
+            name: "Trusted sites"
+            text: "This zone contains Web sites that you trust not to damage your computer or data."
+            icon: "inetcpl.cpl#00004480"
+            v0: 0x10000u32
+            v1: 0x10000u32
+            v2: 0x10000u32
+            v3: 0x47u32
+        })
+        3u32 => .Some(ZoneDesc {
+            name: "Internet"
+            text: "This zone contains all Web sites you haven't placed in other zones."
+            icon: "inetcpl.cpl#001313"
+            v0: 0x11000u32
+            v1: 0x11000u32
+            v2: 0x11000u32
+            v3: 1u32
+        })
+        4u32 => .Some(ZoneDesc {
+            name: "Restricted sites"
+            text: "This zone contains Web sites that could potentially damage your computer or data."
+            icon: "inetcpl.cpl#00004481"
+            v0: 0x12000u32
+            v1: 0x12000u32
+            v2: 0x12000u32
+            v3: 3u32
+        })
+        _ => .None
+    }
+}
+
+pub fn reg_open_ro(root: u64, key: str) -> Option<u64> needs { UrlmonHlinkHost } fails { HrError } {
+    match try UrlmonHlinkHost.reg_open_key_w(root, key, KEY_READ) {
+        .Ok(h) => .Some(h)
+        .Err(Win32Error.Code(c)) if c == ERROR_FILE_NOT_FOUND || c == ERROR_PATH_NOT_FOUND => .None
+        .Err(_) => fail .Hr(E_FAIL)
+    }
+}
+
+pub fn reg_subkeys(root: u64, key: str) -> Vec<str> needs { UrlmonHlinkHost } fails { HrError } {
+    let .Some(h) = reg_open_ro(root, key)? else { return [] }
+    let names: Vec<str> = []
+    let idx: u32 = 0u32
+    loop {
+        let res = try UrlmonHlinkHost.reg_enum_key_w(h, idx)
+        match res {
+            .Ok(nm) => {
+                if nm.len() < 256u64 {
+                    names.push(nm.clone())
+                    idx += 1u32
+                } else {
+                    let _ = UrlmonHlinkHost.reg_close_key(h)
+                    fail .Hr(E_FAIL)
+                }
+            }
+            .Err(Win32Error.Code(c)) if c == ERROR_NO_MORE_ITEMS => {
+                let _ = UrlmonHlinkHost.reg_close_key(h)
+                return move names
+            }
+            .Err(_) => {
+                let _ = UrlmonHlinkHost.reg_close_key(h)
+                fail .Hr(E_FAIL)
+            }
+        }
+    }
+}
+
+pub fn reg_dword(root: u64, key: str, name: str) -> Option<u32> needs { UrlmonHlinkHost } fails { HrError } {
+    match try UrlmonHlinkHost.reg_get_value_w(root, key, name, RRF_RT_REG_DWORD) {
+        .Ok(rv) => {
+            if rv.data.len() != 4u64 { fail .Hr(E_FAIL) }
+            let v = rv.data[0].to_u32() | (rv.data[1].to_u32() << 8u32)
+                | (rv.data[2].to_u32() << 16u32) | (rv.data[3].to_u32() << 24u32)
+            .Some(v)
+        }
+        .Err(Win32Error.Code(c)) if c == ERROR_FILE_NOT_FOUND || c == ERROR_PATH_NOT_FOUND => .None
+        .Err(_) => fail .Hr(E_FAIL)
+    }
+}
+
+pub fn reg_text(root: u64, key: str, name: str) -> Option<str> needs { UrlmonHlinkHost } fails { HrError } {
+    match try UrlmonHlinkHost.reg_get_value_w(root, key, name, RRF_RT_REG_SZ) {
+        .Ok(rv) => {
+            if (rv.data.len() % 2u64) != 0u64 || rv.data.len() > 520u64 { fail .Hr(E_FAIL) }
+            let count = rv.data.len() / 2u64
+            let units: Vec<u16> = Vec.with_capacity(count)
+            for i in 0u64..count {
+                units.push(rv.data[i * 2u64].to_u16() | (rv.data[i * 2u64 + 1u64].to_u16() << 8u16))
+            }
+            let end = units.len()
+            if end > 0u64 && units[end - 1u64] == 0u16 { end -= 1u64 }
+            for i in 0u64..end {
+                if units[i] == 0u16 { fail .Hr(E_FAIL) }
+            }
+            let .Some(s) = wunits_to_str_strict(units.view_of()[0u64..end]) else { fail .Hr(E_FAIL) }
+            .Some(move s)
+        }
+        .Err(Win32Error.Code(c)) if c == ERROR_FILE_NOT_FOUND || c == ERROR_PATH_NOT_FOUND => .None
+        .Err(_) => fail .Hr(E_FAIL)
+    }
+}
+
+priv fn reg_text_either(key: str, name: str) -> Option<str> needs { UrlmonHlinkHost } {
+    if (try reg_text(HKCU, key, name)) is .Ok(.Some(s)) { return .Some(move s) }
+    if (try reg_text(HKLM, key, name)) is .Ok(.Some(s)) { return .Some(move s) }
+    .None
+}
+
+pub fn zone_low_rights(st: UrlmonHlinkState, zone: u32) -> bool needs { UrlmonHlinkHost } {
+    let key = "$ZONES_REG_ROOT\\${u32_to_dec(zone)}"
+    let hklm_only = get_security_hklm_only(st)
+    if !hklm_only {
+        match try reg_dword(HKCU, key, "2500") {
+            .Ok(.Some(v)) => return (v & 0xFu32) == 0u32
+            .Ok(.None) => {}
+            .Err(_) => return false
+        }
+    }
+    match try reg_dword(HKLM, key, "2500") {
+        .Ok(.Some(v)) => return (v & 0xFu32) == 0u32
+        .Ok(.None) => {}
+        .Err(_) => return false
+    }
+    zone == URLZONE_INTERNET || zone == 4u32
+}
+
+pub fn zone_action_policy(st: UrlmonHlinkState, zone: u32, action: u32, hive: u32) -> u32 needs { UrlmonHlinkHost } fails { HrError } {
+    if action == 0x1203u32 || action == 0x1401u32 { return 3u32 }
+    let roots: Vec<u64> = []
+    if hive == 0u32 {
+        if !get_security_hklm_only(st) { roots.push(HKCU) }
+        roots.push(HKLM)
+    } else if hive == 1u32 {
+        roots.push(HKLM)
+    } else if hive == 2u32 {
+        roots.push(HKCU)
+    } else {
+        fail .Hr(E_FAIL)
+    }
+    let key = "$ZONES_REG_ROOT\\${u32_to_dec(zone)}"
+    let act_name = u32_to_hex_upper(action)
+    let known = zone < 5u32
+    for i in 0u64..roots.len() {
+        let root = roots[i]
+        if reg_dword(root, key, act_name)? is .Some(pol) { return pol }
+        if !known {
+            if reg_open_ro(root, key)? is .Some(h) {
+                let _ = UrlmonHlinkHost.reg_close_key(h)
+                known = true
+            }
+        }
+    }
+    fail .Hr(if known { E_FAIL } else { E_INVALIDARG })
+}
+
+// ---------------------------------------------------------------------------
+// `IInternetZoneManagerEx2` (21 slots) & `CoInternetCreateZoneManager`
+// ---------------------------------------------------------------------------
+
+priv fn zm_get_attributes(zone: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    let size = rd_u32(out_va)
+    if size != 0u32 && size.to_u64() < ZONEATTRIBUTES_SIZE { return E_INVALIDARG }
+    let key = "$ZONES_REG_ROOT\\${u32_to_dec(zone)}"
+    let name: str = ""
+    let desc: str = ""
+    let def_icon: str = ""
+    let levels: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    if standard_zone(zone) is .Some(zd) {
+        name = zd.name.clone()
+        desc = zd.text.clone()
+        def_icon = zd.icon.clone()
+        levels[0] = zd.v0
+        levels[1] = zd.v1
+        levels[2] = zd.v2
+        levels[3] = zd.v3
+    } else {
+        match try reg_open_ro(HKCU, key) {
+            .Ok(.Some(h)) => { let _ = UrlmonHlinkHost.reg_close_key(h) }
+            _ => return E_FAIL
+        }
+        name = reg_text_either(key, "DisplayName") ?? ""
+        desc = reg_text_either(key, "Description") ?? ""
+    }
+    let icon = reg_text_either(key, "Icon") ?? def_icon
+    let fields: [str; 4] = ["MinLevel", "RecommendedLevel", "CurrentLevel", "Flags"]
+    for i in 0u64..4u64 {
+        let f = fields[i]
+        match try reg_dword(HKCU, key, f) {
+            .Ok(.Some(v)) => {
+                levels[i] = v
+                continue
+            }
+            .Ok(.None) => {}
+            .Err(HrError.Hr(hr)) => return hr
+        }
+        match try reg_dword(HKLM, key, f) {
+            .Ok(.Some(v)) => levels[i] = v
+            .Ok(.None) => {}
+            .Err(HrError.Hr(hr)) => return hr
+        }
+    }
+    write_wide_z_trunc(out_va + 4u64, 260u64, name)
+    write_wide_z_trunc(out_va + 524u64, 200u64, desc)
+    write_wide_z_trunc(out_va + 924u64, 260u64, icon)
+    wr_u32(out_va + 1444u64, levels[0])
+    wr_u32(out_va + 1448u64, levels[1])
+    wr_u32(out_va + 1452u64, levels[2])
+    wr_u32(out_va + 1456u64, levels[3])
+    S_OK
+}
+
+priv fn zm_enumerate(
+    mut st: UrlmonHlinkState,
+    this: u64,
+    id_va: u64,
+    count_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if id_va == 0u64 || count_va == 0u64 || flags != 0u32 { return E_INVALIDARG }
+    let zones: Vec<u32> = [0u32, 1u32, 2u32, 3u32, 4u32]
+    let keys = reg_subkeys(HKCU, ZONES_REG_ROOT) catch { HrError.Hr(hr) => return hr }
+    for i in 0u64..keys.len() {
+        if parse_dec_u32(keys[i]) is .Some(z) {
+            if !zones.contains(z) { zones.push(z) }
+        }
+    }
+    zones.sort()
+    let len = low_u32(zones.len())
+    let .Some(e) = st.zone_managers.remove(this) else { return E_INVALIDARG }
+    let slot_idx = e.enums.len()
+    for i in 0u64..e.enums.len() {
+        if e.enums[i].is_none() {
+            slot_idx = i
+            break
+        }
+    }
+    if slot_idx == e.enums.len() {
+        e.enums.push(.Some(move zones))
+    } else {
+        e.enums[slot_idx] = .Some(move zones)
+    }
+    st.zone_managers.insert(this, move e)
+    wr_u32(id_va, low_u32(slot_idx))
+    wr_u32(count_va, len)
+    S_OK
+}
+
+pub fn dispatch_zone_mgr_slot(
+    mut st: UrlmonHlinkState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let this = a.rcx
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 { return .Some(ret_i32(E_POINTER)) }
+            write_null_out(a.r8)
+            if !st.zone_managers.contains(this) { return .Some(ret_i32(E_INVALIDARG)) }
+            let .Some(iid) = rd_guid_opt(a.rdx) else { return .Some(ret_i32(E_POINTER)) }
+            if iid == IID_IUNKNOWN || iid == IID_IINTERNETZONEMANAGER
+                || iid == IID_IINTERNETZONEMANAGEREX || iid == IID_IINTERNETZONEMANAGEREX2
+            {
+                let .Some(e) = st.zone_managers.remove(this) else { return .Some(ret_i32(E_INVALIDARG)) }
+                e.refs = wrap_add_u32(e.refs, 1u32)
+                st.zone_managers.insert(this, move e)
+                wr_u64(a.r8, this)
+                .Some(ret_i32(S_OK))
+            } else {
+                .Some(ret_i32(E_NOINTERFACE))
+            }
+        }
+        1u32 => {
+            let .Some(e) = st.zone_managers.remove(this) else { return .Some(0u64) }
+            let next = wrap_add_u32(e.refs, 1u32)
+            e.refs = next
+            st.zone_managers.insert(this, move e)
+            .Some(ret_u32(next))
+        }
+        2u32 => {
+            let .Some(e) = st.zone_managers.remove(this) else { return .Some(0u64) }
+            if e.refs <= 1u32 {
+                state_heap_free(mut st, this)
+                .Some(0u64)
+            } else {
+                let next = e.refs - 1u32
+                e.refs = next
+                st.zone_managers.insert(this, move e)
+                .Some(ret_u32(next))
+            }
+        }
+        3u32 | 17u32 => .Some(ret_i32(zm_get_attributes(a.u32(1u64), a.r8)))
+        5u32 => {
+            write_null_out(a.r9)
+            if a.arg(4u64) != 0u64 { wr_u32(a.arg(4u64), 0u32) }
+            .Some(ret_i32(E_NOTIMPL))
+        }
+        7u32 | 15u32 => {
+            let out_va = a.r9
+            let len = a.u32(4u64)
+            if out_va == 0u64 || len < 4u32 { return .Some(ret_i32(E_INVALIDARG)) }
+            match try zone_action_policy(st, a.u32(1u64), a.u32(2u64), a.u32(5u64)) {
+                .Ok(v) => {
+                    wr_u32(out_va, v)
+                    .Some(ret_i32(S_OK))
+                }
+                .Err(HrError.Hr(hr)) => .Some(ret_i32(hr))
+            }
+        }
+        11u32 => .Some(ret_i32(zm_enumerate(mut st, this, a.rdx, a.r8, a.u32(3u64))))
+        12u32 => {
+            let out_va = a.r9
+            if out_va == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let id = a.u32(1u64).to_u64()
+            let idx = a.u32(2u64).to_u64()
+            let .Some(e) = st.zone_managers.get_view(this) else { return .Some(ret_i32(E_INVALIDARG)) }
+            if id >= e.enums.len() { return .Some(ret_i32(E_INVALIDARG)) }
+            let .Some(list) = e.enums[id] else { return .Some(ret_i32(E_INVALIDARG)) }
+            if idx >= list.len() { return .Some(ret_i32(E_INVALIDARG)) }
+            wr_u32(out_va, list[idx])
+            .Some(ret_i32(S_OK))
+        }
+        13u32 => {
+            let id = a.u32(1u64).to_u64()
+            let .Some(e) = st.zone_managers.remove(this) else { return .Some(ret_i32(E_INVALIDARG)) }
+            let ok = id < e.enums.len() && e.enums[id].is_some()
+            if ok { e.enums[id] = .None }
+            st.zone_managers.insert(this, move e)
+            .Some(ret_i32(if ok { S_OK } else { E_INVALIDARG }))
+        }
+        4u32 | 6u32 | 8u32 | 9u32 | 10u32 | 14u32 | 16u32 | 18u32 | 19u32 | 20u32 => {
+            .Some(ret_i32(E_NOTIMPL))
+        }
+        _ => .None
+    }
+}
+
+pub fn urlmon_create_zone_manager(
+    mut st: UrlmonHlinkState,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    if !ensure_vtables(mut st) { return E_OUTOFMEMORY }
+    let va = alloc_com_1(mut st, st.vtables.zonemgr)
+    if va == 0u64 { return E_OUTOFMEMORY }
+    st.zone_managers.insert(va, ZoneManagerEntry { refs: 1u32, enums: [] })
+    wr_u64(out_va, va)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// `CompareSecurityIds`, `map_zone`, `IsProtectedModeURL` (`#111`)
+// ---------------------------------------------------------------------------
+
+priv fn ordinary_security_domain(id: [u8]) -> Option<str> {
+    if id.len() < 5u64 { return .None }
+    let n = id.len()
+    let z = id[n - 4u64].to_u32() | (id[n - 3u64].to_u32() << 8u32)
+        | (id[n - 2u64].to_u32() << 16u32) | (id[n - 1u64].to_u32() << 24u32)
+    if z != URLZONE_INTERNET { return .None }
+    let .Ok(text) = (try std.text.from_utf8_slice(id[0u64..(n - 4u64)])) else { return .None }
+    let .Some((sc, host)) = split_once_byte(text, ':') else { return .None }
+    if sc != "http" && sc != "https" && sc != "ftp" { return .None }
+    if host.len() > 253u64 || !contains_byte(host, '.') { return .None }
+    let labels = host.split(".")
+    for i in 0u64..labels.len() {
+        let lbl = labels[i]
+        if lbl.is_empty() || lbl.len() > 63u64 || lbl.starts_with("-") || lbl.ends_with("-")
+            || lbl.starts_with("xn--")
+        {
+            return .None
+        }
+        let is_last = (i + 1u64) == labels.len()
+        for j in 0u64..lbl.len() {
+            let b = lbl.byte(j)
+            let is_lo = b >= 'a' && b <= 'z'
+            if is_last {
+                if !is_lo { return .None }
+            } else if !is_lo && !is_ascii_digit(b) && b != '-' {
+                return .None
+            }
+        }
+    }
+    .Some(move host)
+}
+
+pub fn urlmon_compare_security_ids(
+    first_va: u64,
+    first_size: u32,
+    second_va: u64,
+    second_size: u32,
+    reserved: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if reserved != 0u32 || first_va == 0u64 || second_va == 0u64
+        || first_size < 5u32 || first_size > MAX_SIZE_SECURITY_ID
+        || second_size < 5u32 || second_size > MAX_SIZE_SECURITY_ID
+    {
+        return E_INVALIDARG
+    }
+    let b1 = rd_bytes(first_va, first_size.to_u64())
+    let b2 = rd_bytes(second_va, second_size.to_u64())
+    let .Some(a) = ordinary_security_domain(b1.view_of()) else { return E_INVALIDARG }
+    let .Some(b) = ordinary_security_domain(b2.view_of()) else { return E_INVALIDARG }
+    if a == b { S_OK } else { S_FALSE }
+}
+
+priv fn is_hierarchical_scheme(scheme: u32) -> bool {
+    scheme == URL_SCHEME_HTTP || scheme == URL_SCHEME_HTTPS || scheme == URL_SCHEME_FTP
+        || scheme == URL_SCHEME_FILE || scheme == URL_SCHEME_GOPHER || scheme == URL_SCHEME_NNTP
+        || scheme == URL_SCHEME_TELNET || scheme == URL_SCHEME_WAIS || scheme == URL_SCHEME_RES
+}
+
+priv fn unmatched_prefix(host: str, pattern: str, first: bool) -> Option<str> {
+    if pattern.is_empty() || host.is_empty() { return .None }
+    let wildcard = pattern.starts_with("*.")
+    let suffix = if wildcard { pattern[2u64..pattern.len()] } else { pattern[0u64..pattern.len()] }
+    let .Some(prefix0) = strip_suffix_str(host, suffix) else { return .None }
+    if prefix0.is_empty() {
+        return if wildcard { .None } else { .Some("") }
+    }
+    let .Some(prefix) = strip_suffix_str(prefix0, ".") else { return .None }
+    if prefix.is_empty() { return .None }
+    if wildcard {
+        let (rest, lbl) = match rsplit_once_byte(prefix, '.') {
+            .Some((r, l)) => (move r, move l)
+            .None => ("", prefix.clone())
+        }
+        if lbl.is_empty() || (!rest.is_empty() && !first) { return .None }
+        .Some(move rest)
+    } else if first {
+        .Some(move prefix)
+    } else {
+        .None
+    }
+}
+
+priv fn domain_zone(root: u64, key: str, scheme: str) -> Option<u32> needs { UrlmonHlinkHost } fails { HrError } {
+    if reg_dword(root, key, scheme)? is .Some(z) { return .Some(z) }
+    reg_dword(root, key, "*")?
+}
+
+priv fn registered_domain_zone(root: u64, host_in: str, scheme: str) -> Option<u32> needs { UrlmonHlinkHost } fails { HrError } {
+    let parent = "$ZONE_MAP_REG_ROOT\\Domains"
+    let host = ascii_lower(host_in)
+    let domains = reg_subkeys(root, parent)?
+    for i in 0u64..domains.len() {
+        let dom = domains[i]
+        let lower = ascii_lower(dom)
+        let .Some(prefix) = unmatched_prefix(host, lower, true) else { continue }
+        let key = "$parent\\$dom"
+        if !prefix.is_empty() {
+            let matched = false
+            let pats = reg_subkeys(root, key)?
+            for j in 0u64..pats.len() {
+                let pat = pats[j]
+                if unmatched_prefix(prefix, ascii_lower(pat), false).is_some() {
+                    if domain_zone(root, "$key\\$pat", scheme)? is .Some(z) { return .Some(z) }
+                    matched = true
+                    break
+                }
+            }
+            if matched || extract_domain_name(lower) != .Some(lower.clone()) { continue }
+        }
+        if domain_zone(root, key, scheme)? is .Some(z) { return .Some(z) }
+    }
+    .None
+}
+
+pub fn security_map_zone(uri: ParsedUri) -> u32 needs { UrlmonHlinkHost } fails { HrError } {
+    let .Some(scheme) = uri.scheme_name else { fail .Hr(E_INVALIDARG) }
+    let host = parsed_uri_string_prop(uri, URI_PROPERTY_HOST) ?? ""
+    if uri.scheme == URL_SCHEME_FILE && (uri.user_info.is_some() || uri.port.is_some()) {
+        fail .Hr(E_INVALIDARG)
+    }
+    if uri.scheme == URL_SCHEME_FILE && host.is_empty() {
+        let p0 = match uri.path { .Some(p) => p, .None => "" }
+        let p = if p0.starts_with("/") { p0[1u64..p0.len()] } else { p0[0u64..p0.len()] }
+        if is_dos_drive_path(p) {
+            let drive = ascii_upper_byte(p.byte(0u64))
+            let mask = UrlmonHlinkHost.get_logical_drives()
+            if (mask & (1u32 << (drive - 'A').to_u32())) != 0u32 {
+                let dt = UrlmonHlinkHost.get_drive_type_w(drive)
+                if dt == 2u32 || dt == 3u32 || dt == 5u32 || dt == 6u32 {
+                    return URLZONE_LOCAL_MACHINE
+                }
+                if dt == 4u32 { return URLZONE_INTERNET }
+            }
+        }
+    }
+    if uri.scheme != URL_SCHEME_FILE && is_hierarchical_scheme(uri.scheme) && host.is_empty() {
+        return URLZONE_INVALID
+    }
+    if uri.scheme != URL_SCHEME_UNKNOWN && !host.is_empty() {
+        if registered_domain_zone(HKCU, host, scheme)? is .Some(z) { return z }
+        if registered_domain_zone(HKLM, host, scheme)? is .Some(z) { return z }
+    }
+    let protos = "$ZONE_MAP_REG_ROOT\\ProtocolDefaults"
+    if reg_dword(HKCU, protos, scheme)? is .Some(z) { return z }
+    if reg_dword(HKLM, protos, scheme)? is .Some(z) { return z }
+    URLZONE_INTERNET
+}
+
+pub fn urlmon_is_protected_mode_url(
+    mut st: UrlmonHlinkState,
+    url_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let saved = get_last_error()
+    let enabled = false
+    if url_va != 0u64 {
+        let orig = read_wide_z(url_va)
+        if !has_control_char(orig) {
+            if (try protocol_security_url(mut st, orig, PSU_SECURITY_URL_ONLY)) is .Ok(name) {
+                if !has_control_char(name) {
+                    if (try parse_uri(name, URI_CREATE_ALLOW_IMPLICIT_FILE_SCHEME)) is .Ok(uri) {
+                        if (try security_map_zone(uri)) is .Ok(zone) && zone != URLZONE_INVALID {
+                            enabled = zone_low_rights(st, zone)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    set_last_error(saved)
+    if enabled { WIN32_TRUE } else { WIN32_FALSE }
+}

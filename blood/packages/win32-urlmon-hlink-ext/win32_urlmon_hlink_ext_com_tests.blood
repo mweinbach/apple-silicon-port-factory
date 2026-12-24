@@ -1,0 +1,402 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Unit tests for `win32_urlmon_hlink_ext` (slot `0x8A`): protocol/session,
+// FileProtocol, BindCtx/BscHolder/streams, UrlMoniker/FormatEnum/StgMedium/
+// BindInfo/Extract, software/retail, `hlink.dll`, and `urlmon!Hlink*`.
+
+namespace win32_urlmon_hlink_ext
+
+test "urlmon protocol session and file protocol" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = UrlmonHlinkState.new()?
+        let sc = tm_init_scratch(mut st)
+        defer { provide { MockHost(sc) } { st.destroy_with_host() } }
+        provide { MockHost(sc) } {
+            let a = tm_put_w(mut st, "https://a.test/x/")
+            let b = tm_put_w(mut st, "https://a.test/x")
+            assert tm_call(mut st, URLMON_DLL, "CoInternetCompareUrl", [a, b, 0u64]) == ret_i32(S_FALSE)
+            assert tm_call(mut st, URLMON_DLL, "CoInternetCompareUrl", [a, b, 1u64]) == 0u64
+
+            let qbuf = state_heap_alloc(mut st, 8u64, true)
+            let qw = qbuf + 4u64
+            assert tm_call(mut st, URLMON_DLL, "CoInternetQueryInfo", [a, QUERY_USES_NETWORK.to_u64(), 0u64, qbuf, 4u64, qw, 0u64]) == 0u64
+            assert rd_u32(qbuf) == 0u32 && rd_u32(qw) == 4u32
+            assert tm_call(mut st, URLMON_DLL, "CoInternetQueryInfo", [a, 99u64, 0u64, qbuf, 4u64, qw, 0u64]) == ret_i32(E_NOTIMPL)
+
+            let out = state_heap_alloc(mut st, 8u64, true)
+            let res_u = tm_put_w(mut st, "res://MSHTML.dll/blank.htm")
+            assert tm_call(mut st, URLMON_DLL, "CoInternetGetSecurityUrl", [res_u, out, PSU_SECURITY_URL_ONLY.to_u64(), 0u64]) == 0u64
+            assert read_wide_z(rd_u64(out)) == r"file://C:\Windows\system32\mshtml.dll"
+            assert tm_call(mut st, URLMON_DLL, "CoInternetGetSecurityUrl", [a, out, PSU_DEFAULT.to_u64(), 0u64]) == 0u64
+            assert read_wide_z(rd_u64(out)) == "https:a.test"
+
+            let uri_out = state_heap_alloc(mut st, 8u64, true)
+            assert tm_call(mut st, URLMON_DLL, "CreateUri", [a, 0u64, 0u64, uri_out]) == 0u64
+            let uri = rd_u64(uri_out)
+            assert tm_call(mut st, URLMON_DLL, "CoInternetGetSecurityUrlEx", [uri, out, PSU_DEFAULT.to_u64(), 0u64]) == 0u64
+            assert iuri_get_canonical_string(mut st, rd_u64(out)) == .Some("https://a.test/x/")
+            call_com_release(mut st, rd_u64(out))
+            call_com_release(mut st, uri)
+
+            let bc_out = state_heap_alloc(mut st, 8u64, true)
+            assert create_bind_context(mut st, 0u32, bc_out) == S_OK
+            let bc = rd_u64(bc_out)
+            let eaten = state_heap_alloc(mut st, 4u64, true)
+            assert tm_call(mut st, URLMON_DLL, "MkParseDisplayNameEx", [bc, a, eaten, out]) == 0u64
+            assert rd_u32(eaten) == 17u32
+            call_com_release(mut st, rd_u64(out))
+            call_com_release(mut st, bc)
+
+            let sess_out = state_heap_alloc(mut st, 8u64, true)
+            assert tm_call(mut st, URLMON_DLL, "CoInternetGetSession", [0u64, sess_out, 0u64]) == 0u64
+            let sess = rd_u64(sess_out)
+            let p_slots: [u64; 7] = [GFN_PROTO_QI, GFN_ADDREF, GFN_RELEASE, GFN_PROTO_PARSE, GFN_NOOP_OK, GFN_PROTO_CMP, GFN_PROTO_QRY]
+            let pcf = tm_make_com(mut st, p_slots)
+            let scheme_w = tm_put_w(mut st, "myproto")
+            assert call_com_hr(mut st, sess, 3u64, [pcf, 0u64, scheme_w, 0u64, 0u64, 0u64]) == S_OK
+            let mp_u = tm_put_w(mut st, "myproto://foo")
+            wr_u32(sc + MS_PROTO_REWRITE, 1u32)
+            assert tm_call(mut st, URLMON_DLL, "CoInternetQueryInfo", [mp_u, 1u64, 0u64, qbuf, 4u64, qw, 0u64]) == 0u64
+            assert rd_u32(qbuf) == 1u32
+            assert tm_call(mut st, URLMON_DLL, "CoInternetGetSecurityUrl", [mp_u, out, PSU_SECURITY_URL_ONLY.to_u64(), 0u64]) == 0u64
+            assert read_wide_z(rd_u64(out)) == "https://rewritten.test/ok"
+            assert call_com_hr(mut st, sess, 4u64, [pcf, scheme_w]) == S_OK
+
+            // FileProtocol 5-interface QI + Start + Read + Lock + Terminate
+            tm_set_file(sc, "hello world")
+            let fu = tm_put_w(mut st, "file:///C:/hello.txt")
+            let fp_out = state_heap_alloc(mut st, 8u64, true)
+            assert call_com_hr(mut st, sess, 7u64, [0u64, fu, 0u64, 0u64, fp_out, 0u64]) == S_OK
+            let fp = rd_u64(fp_out)
+            let .Some(pri) = call_com_qi(mut st, fp, IID_IINTERNETPRIORITY) else {
+                assert false
+                return
+            }
+            assert call_com_hr(mut st, pri, 3u64, [5u64]) == S_OK
+            assert call_com_hr(mut st, pri, 4u64, [qbuf]) == S_OK
+            assert rd_i32(qbuf) == 5i32
+            call_com_release(mut st, pri)
+
+            let sink_slots: [u64; 7] = [GFN_SINK_QI, GFN_ADDREF, GFN_RELEASE, GFN_NOOP_OK, GFN_SINK_PROG, GFN_SINK_DATA, GFN_SINK_RES]
+            let bi_slots: [u64; 5] = [GFN_QI_SELF, GFN_ADDREF, GFN_RELEASE, GFN_BI_GET, GFN_NOOP_OK]
+            let sink = tm_make_com(mut st, sink_slots)
+            let bi = tm_make_com(mut st, bi_slots)
+            assert call_com_hr(mut st, fp, 3u64, [fu, sink, bi, 0u64, 0u64]) == S_OK
+            assert (rd_u32(sc + MS_SINK_FLAGS) & 7u32) == 7u32
+            let rbuf = state_heap_alloc(mut st, 32u64, true)
+            assert call_com_hr(mut st, fp, 9u64, [rbuf, 5u64, qw]) == S_OK
+            assert rd_u32(qw) == 5u32
+            assert call_com_hr(mut st, fp, 11u64, [0u64]) == S_OK
+            assert call_com_hr(mut st, fp, 6u64, [0u64]) == S_OK
+            assert rd_u64(sc + MS_FILE_CLOSES) == 0u64
+            assert call_com_hr(mut st, fp, 12u64, []) == S_OK
+            assert rd_u64(sc + MS_FILE_CLOSES) == 1u64
+            call_com_release(mut st, fp)
+            call_com_release(mut st, sess)
+        }
+    }
+}
+
+test "urlmon bindctx callback and streams" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = UrlmonHlinkState.new()?
+        let sc = tm_init_scratch(mut st)
+        defer { provide { MockHost(sc) } { st.destroy_with_host() } }
+        provide { MockHost(sc) } {
+            let bsc = tm_make_bsc(mut st)
+            let out = state_heap_alloc(mut st, 8u64, true)
+            assert tm_call(mut st, URLMON_DLL, "CreateAsyncBindCtx", [0u64, bsc, 0u64, out]) == 0u64
+            let bc = rd_u64(out)
+            assert call_com_qi(mut st, bc, IID_IASYNCBINDCTX).is_none()
+
+            let wrap_out = state_heap_alloc(mut st, 8u64, true)
+            assert tm_call(mut st, URLMON_DLL, "CreateAsyncBindCtxEx", [bc, 0u64, 0u64, 0u64, wrap_out, 0u64]) == 0u64
+            let wrap = rd_u64(wrap_out)
+            let .Some(w2) = call_com_qi(mut st, wrap, IID_IASYNCBINDCTX) else {
+                assert false
+                return
+            }
+            call_com_release(mut st, w2)
+
+            let prev = state_heap_alloc(mut st, 8u64, true)
+            let bsc2 = tm_make_bsc(mut st)
+            assert tm_call(mut st, URLMON_DLL, "RegisterBindStatusCallback", [wrap, bsc2, prev, 0u64]) == 0u64
+            assert rd_u64(prev) == bsc
+            assert tm_call(mut st, URLMON_DLL, "RevokeBindStatusCallback", [wrap, bsc2]) == 0u64
+            call_com_release(mut st, wrap)
+            call_com_release(mut st, bc)
+
+            let _ = tm_make_mem_stream(mut st, sc)
+            let mbuf = rd_u64(sc + MS_MEM_BUF)
+            let data = std.bytes.of_str("abcdef")
+            wr_bytes(mbuf, data.view_of())
+            wr_u64(sc + MS_MEM_LEN, 6u64)
+            let fu = tm_put_w(mut st, "file:///C:/hello.txt")
+            wr_u32(sc + MS_BSC_FLAGS, 0u32)
+            assert tm_call(mut st, URLMON_DLL, "URLOpenStreamW", [0u64, fu, 0u64, bsc]) == 0u64
+            assert (rd_u32(sc + MS_BSC_FLAGS) & 31u32) == 31u32
+            assert tm_call(mut st, URLMON_DLL, "URLOpenPullStreamW", [0u64, fu, 0u64, bsc]) == 0u64
+            assert tm_call(mut st, URLMON_DLL, "URLOpenPullStreamW", [bsc, fu, 0u64, bsc]) == ret_i32(E_NOTIMPL)
+            assert tm_call(mut st, URLMON_DLL, "URLOpenPullStreamW", [0u64, fu, 1u64, bsc]) == ret_i32(E_INVALIDARG)
+            // Fail-closed Unavailable host check via dispatch_by_dll_name.
+            assert dispatch_by_dll_name(mut st, URLMON_DLL, "Extract", Win64Args.from_slice([0u64, 0u64])) == .Some(ret_i32(HR_PROC_NOT_FOUND))
+        }
+    }
+}
+
+test "urlmon moniker format medium and extract" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = UrlmonHlinkState.new()?
+        let sc = tm_init_scratch(mut st)
+        defer { provide { MockHost(sc) } { st.destroy_with_host() } }
+        provide { MockHost(sc) } {
+            let empty: [u64; 0] = []
+            assert tm_call(mut st, URLMON_DLL, "DllCanUnloadNow", empty) == ret_i32(S_FALSE)
+            let clsid_va = tm_put_guid(mut st, CLSID_STDURLMONIKER)
+            let iid_cf = tm_put_guid(mut st, IID_ICLASSFACTORY)
+            let out = state_heap_alloc(mut st, 8u64, true)
+            assert tm_call(mut st, URLMON_DLL, "DllGetClassObject", [clsid_va, iid_cf, out]) == 0u64
+            let cf = rd_u64(out)
+            let iid_mk = tm_put_guid(mut st, IID_IMONIKER)
+            assert call_com_hr(mut st, cf, 3u64, [0u64, iid_mk, out]) == S_OK
+            let empty_mk = rd_u64(out)
+            assert tm_call(mut st, URLMON_DLL, "IsAsyncMoniker", [empty_mk]) == 0u64
+            call_com_release(mut st, empty_mk)
+            call_com_release(mut st, cf)
+
+            let u1 = tm_put_w(mut st, "https://m.test/a/b")
+            let u_out = state_heap_alloc(mut st, 8u64, true)
+            assert tm_call(mut st, URLMON_DLL, "CreateUri", [u1, 0u64, 0u64, u_out]) == 0u64
+            let uri = rd_u64(u_out)
+            assert tm_call(mut st, URLMON_DLL, "CreateURLMonikerEx2", [0u64, uri, out, URL_MK_UNIFORM.to_u64()]) == 0u64
+            let mk = rd_u64(out)
+            let stm = tm_make_mem_stream(mut st, sc)
+            wr_u64(sc + MS_MEM_POS, 0u64)
+            wr_u64(sc + MS_MEM_LEN, 0u64)
+            assert call_com_hr(mut st, mk, 6u64, [stm, 0u64]) == S_OK
+            wr_u64(sc + MS_MEM_POS, 0u64)
+            assert call_com_hr(mut st, mk, 5u64, [stm]) == S_OK
+            let g_out = state_heap_alloc(mut st, 16u64, true)
+            assert call_com_hr(mut st, mk, 3u64, [g_out]) == S_OK
+            assert rd_guid(g_out) == CLSID_STDURLMONIKER
+            call_com_release(mut st, mk)
+            call_com_release(mut st, uri)
+
+            assert tm_call(mut st, URLMON_DLL, "Extract", [0u64, 0u64]) == ret_i32(HR_PROC_NOT_FOUND)
+            wr_i32(sc + MS_CAB_HR, S_OK)
+            assert tm_call(mut st, URLMON_DLL, "Extract", [0u64, 0u64]) == 0u64
+
+            let fmt_arr = state_heap_alloc(mut st, 64u64, true)
+            wr_u16(fmt_arr, 13u16)
+            wr_u16(fmt_arr + 32u64, 15u16)
+            assert tm_call(mut st, URLMON_DLL, "CreateFormatEnumerator", [0u64, fmt_arr, out]) == ret_i32(E_FAIL)
+            assert tm_call(mut st, URLMON_DLL, "CreateFormatEnumerator", [2u64, fmt_arr, out]) == 0u64
+            let fe = rd_u64(out)
+            let fbuf = state_heap_alloc(mut st, 32u64, true)
+            let fetched = state_heap_alloc(mut st, 4u64, true)
+            assert call_com_hr(mut st, fe, 3u64, [1u64, fbuf, fetched]) == S_OK
+            assert rd_u32(fetched) == 1u32 && rd_u16(fbuf) == 13u16
+            assert call_com_hr(mut st, fe, 4u64, [1u64]) == S_OK
+            assert call_com_hr(mut st, fe, 5u64, empty) == S_OK
+            call_com_release(mut st, fe)
+
+            let bi_src = state_heap_alloc(mut st, BINDINFO_SIZE, true)
+            let bi_dst = state_heap_alloc(mut st, BINDINFO_SIZE, true)
+            wr_u32(bi_src, low_u32(BINDINFO_SIZE))
+            wr_u32(bi_dst, low_u32(BINDINFO_SIZE))
+            wr_u64(bi_src + BIND_EXTRA, tm_put_w(mut st, "X-H: 1"))
+            wr_u64(bi_src + BIND_VERB, tm_put_w(mut st, "POST"))
+            wr_u32(bi_src + BIND_MEDIUM, 2u32)
+            wr_u64(bi_src + BIND_MEDIUM + 8u64, tm_put_w(mut st, "C:\\f"))
+            assert tm_call(mut st, URLMON_DLL, "CopyBindInfo", [bi_src, bi_dst]) == 0u64
+            assert read_wide_z(rd_u64(bi_dst + BIND_VERB)) == "POST"
+            assert read_wide_z(rd_u64(bi_dst + BIND_MEDIUM + 8u64)) == "C:\\f"
+            let _ = tm_call(mut st, URLMON_DLL, "ReleaseBindInfo", [bi_dst])
+            assert rd_u64(bi_dst + BIND_EXTRA) == 0u64
+        }
+    }
+}
+
+test "urlmon software and retail exports" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = UrlmonHlinkState.new()?
+        let sc = tm_init_scratch(mut st)
+        defer { provide { MockHost(sc) } { st.destroy_with_host() } }
+        provide { MockHost(sc) } {
+            let empty: [u64; 0] = []
+            let unit = tm_put_w(mut st, "MyUnit")
+            assert tm_call(mut st, URLMON_DLL, "SetSoftwareUpdateAdvertisementState", [unit, 2u64, 1u64, 3u64]) == 0u64
+            let sdi = state_heap_alloc(mut st, SOFTDISTINFO_SIZE, true)
+            wr_u32(sdi, low_u32(SOFTDISTINFO_SIZE))
+            assert tm_call(mut st, URLMON_DLL, "GetSoftwareUpdateInfo", [unit, sdi]) == 0u64
+            assert rd_u32(sdi + 8u64) == 2u32 && rd_u32(sdi + 56u64) == 1u32 && rd_u32(sdi + 60u64) == 3u32
+            let scope = state_heap_alloc(mut st, 4u64, true)
+            assert tm_call(mut st, URLMON_DLL, "IEInstallScope", [scope]) == ret_i32(E_FAIL)
+
+            let cb_url = tm_put_w(mut st, "https://dl.test/a.cab")
+            assert tm_call(mut st, URLMON_DLL, "AsyncInstallDistributionUnit", [0u64, 0u64, 0u64, 0u64, 0u64, cb_url, 0u64, 0u64, 0u64]) == ret_i32(INET_E_CODE_INSTALL_SUPPRESSED)
+            let spec = state_heap_alloc(mut st, 24u64, true)
+            wr_u32(spec, 0u32)
+            wr_guid(spec + 8u64, MOCK_CLSID_TEST)
+            wr_u32(sc + MS_ACT_INST, 2u32)
+            assert tm_call(mut st, URLMON_DLL, "FaultInIEFeature", [0u64, spec, 0u64, 0u64]) == 0u64
+            let cid_out = state_heap_alloc(mut st, 8u64, true)
+            assert tm_call(mut st, URLMON_DLL, "GetComponentIDFromCLSSPEC", [spec, cid_out]) == 0u64
+            assert read_ansi_z_opt(rd_u64(cid_out), 64u64) == .Some("MockComp")
+
+            let fac_slots: [u64; 3] = [GFN_QI_SELF, GFN_ADDREF, GFN_RELEASE]
+            let fac = tm_make_com(mut st, fac_slots)
+            wr_u64(sc + MS_FACTORY_OBJ, fac)
+            let qc = state_heap_alloc(mut st, 32u64, true)
+            wr_u32(qc, CLSCTX_ALL)
+            assert tm_call(mut st, URLMON_DLL, "CoInstall", [0u64, 0u64, spec, qc, 0u64]) == 0u64
+            let g_va = tm_put_guid(mut st, MOCK_CLSID_TEST)
+            let iid_cf = tm_put_guid(mut st, IID_ICLASSFACTORY)
+            assert tm_call(mut st, URLMON_DLL, "AsyncGetClassBits", [g_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, CLSCTX_ALL.to_u64(), iid_cf, 0u64]) == 0u64
+            assert tm_call(mut st, URLMON_DLL, "PrivateCoInstall", [0u64, 0u64, spec, qc, 0u64]) == 0u64
+
+            // Retail exports
+            assert tm_call(mut st, URLMON_DLL, "UrlMkBuildVersion", empty) == URLMON_BUILD_VERSION.to_u64()
+            wr_u32(sc + MS_HKLM_ONLY, 1u32)
+            assert tm_call(mut st, URLMON_DLL, "ZonesReInit", [0u64]) == 0u64
+            assert get_security_hklm_only(st)
+
+            let short_w = tm_put_w(mut st, "C:\\PROGRA~1")
+            let long_w = state_heap_alloc(mut st, 128u64, true)
+            assert tm_call(mut st, URLMON_DLL, "CDLGetLongPathNameW", [long_w, short_w, 64u64]) == 16u64
+            assert read_wide_z(long_w) == "C:\\Program Files"
+            let short_a = tm_put_a(mut st, "C:\\PROGRA~1")
+            let long_a = state_heap_alloc(mut st, 128u64, true)
+            assert tm_call(mut st, URLMON_DLL, "CDLGetLongPathNameA", [long_a, short_a, 64u64]) == 16u64
+            assert read_ansi_z_opt(long_a, 64u64) == .Some("C:\\Program Files")
+
+            let motw_in = tm_put_a(mut st, "https://u:p@e.test/x?q=1#f")
+            let motw_out = state_heap_alloc(mut st, 8u64, true)
+            assert tm_call(mut st, URLMON_DLL, "GetMarkOfTheWeb", [motw_in, 0u64, 0u64, motw_out]) == 0u64
+            assert read_ansi_z_opt(rd_u64(motw_out), 128u64) == .Some("<!-- saved from url=(0026)https://e.test/x -->\r\n")
+
+            let bh_slots: [u64; 5] = [GFN_QI_SELF, GFN_ADDREF, GFN_RELEASE, GFN_BH_CREATEMK, GFN_BH_BIND]
+            let caller_slots: [u64; 4] = [GFN_CALLER_QI, GFN_ADDREF, GFN_RELEASE, GFN_SP_QS]
+            let bh = tm_make_com(mut st, bh_slots)
+            let caller = tm_make_com(mut st, caller_slots)
+            wr_u64(sc + MS_BH_OBJ, bh)
+            wr_u64(sc + MS_BH_MK_OBJ, fac)
+            assert tm_call(mut st, URLMON_DLL, "URLDownloadA", [caller, motw_in, 0u64, 0u64, 0u64]) == 0u64
+            assert rd_u64(sc + MS_BH_CALLS) == 2u64
+        }
+    }
+}
+
+test "hlink and urlmon links exports" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = UrlmonHlinkState.new()?
+        let sc = tm_init_scratch(mut st)
+        defer { provide { MockHost(sc) } { st.destroy_with_host() } }
+        provide { MockHost(sc) } {
+            let empty: [u64; 0] = []
+            assert tm_call(mut st, HLINK_DLL, "DllCanUnloadNow", empty) == 0u64
+            assert tm_call(mut st, HLINK_DLL, "DllRegisterServer", empty) == 0u64
+            assert tm_call(mut st, HLINK_DLL, "DllUnregisterServer", empty) == 0u64
+
+            let iid_hl = tm_put_guid(mut st, IID_IHLINK)
+            let tgt = tm_put_w(mut st, "https://h.test/page#top")
+            let fname = tm_put_w(mut st, "Home")
+            let out = state_heap_alloc(mut st, 8u64, true)
+            assert tm_call(mut st, HLINK_DLL, "HlinkCreateFromString", [tgt, 0u64, fname, 0u64, 0u64, 0u64, iid_hl, out]) == 0u64
+            let hl = rd_u64(out)
+            assert tm_call(mut st, HLINK_DLL, "DllCanUnloadNow", empty) == ret_i32(S_FALSE)
+
+            let .Some(ps) = call_com_qi(mut st, hl, IID_IPERSISTSTREAM) else {
+                assert false
+                return
+            }
+            let stm = tm_make_mem_stream(mut st, sc)
+            wr_u64(sc + MS_MEM_POS, 0u64)
+            wr_u64(sc + MS_MEM_LEN, 0u64)
+            assert call_com_hr(mut st, ps, 6u64, [stm, 1u64]) == S_OK
+            wr_u64(sc + MS_MEM_POS, 0u64)
+            assert call_com_hr(mut st, ps, 5u64, [stm]) == S_OK
+            assert call_com_hr(mut st, ps, 4u64, empty) == S_FALSE
+            call_com_release(mut st, ps)
+
+            // hlink!HlinkSimpleNavigateToString returns DRAGDROP_S_DROP without frame;
+            // urlmon!HlinkSimpleNavigateToString returns E_NOTIMPL.
+            assert tm_call(mut st, HLINK_DLL, "HlinkSimpleNavigateToString", [tgt, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]) == ret_i32(DRAGDROP_S_DROP)
+            assert tm_call(mut st, URLMON_DLL, "HlinkSimpleNavigateToString", [tgt, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]) == ret_i32(E_NOTIMPL)
+
+            let iid_bc = tm_put_guid(mut st, IID_IHLINKBROWSECONTEXT)
+            assert tm_call(mut st, HLINK_DLL, "HlinkCreateBrowseContext", [0u64, iid_bc, out]) == 0u64
+            let bc = rd_u64(out)
+            let eaten = state_heap_alloc(mut st, 4u64, true)
+            let mk_out = state_heap_alloc(mut st, 8u64, true)
+            assert tm_call(mut st, HLINK_DLL, "HlinkParseDisplayName", [0u64, tgt, 0u64, eaten, mk_out]) == 0u64
+            let mk1 = rd_u64(mk_out)
+            let tgt2 = tm_put_w(mut st, "https://h.test/p2")
+            assert tm_call(mut st, HLINK_DLL, "HlinkParseDisplayName", [0u64, tgt2, 0u64, eaten, mk_out]) == 0u64
+            let mk2 = rd_u64(mk_out)
+            assert call_com_hr(mut st, bc, 8u64, [mk1, 0u64, fname]) == S_OK
+            assert call_com_hr(mut st, bc, 8u64, [mk1, 0u64, fname]) == CO_E_ALREADYINITIALIZED
+            let hlid_out = state_heap_alloc(mut st, 4u64, true)
+            assert call_com_hr(mut st, bc, 9u64, [0u64, mk2, 0u64, fname, hlid_out]) == S_OK
+            assert call_com_hr(mut st, bc, 12u64, [HLQF_ISCURRENT.to_u64(), rd_u32(hlid_out).to_u64()]) == S_OK
+
+            // Mock frame + registered owner for urlmon!HlinkGoBack
+            let frame_slots: [u64; 7] = [GFN_FRAME_QI, GFN_ADDREF, GFN_RELEASE, GFN_NOOP_OK, GFN_FRAME_GETBC, GFN_FRAME_NAV, GFN_NOOP_OK]
+            let frame = tm_make_com(mut st, frame_slots)
+            wr_u64(sc + MS_FRAME_BC_OBJ, bc)
+            let cookie_out = state_heap_alloc(mut st, 4u64, true)
+            assert call_com_hr(mut st, bc, 3u64, [0u64, frame, mk2, cookie_out]) == S_OK
+            call_com_add_ref(mut st, bc)
+            assert tm_call(mut st, URLMON_DLL, "HlinkGoBack", [frame]) == 0u64
+            assert rd_u64(sc + MS_FRAME_NAV_CNT) == 1u64
+            assert tm_call(mut st, URLMON_DLL, "HlinkNavigateString", [frame, tgt]) == 0u64
+            assert rd_u64(sc + MS_FRAME_NAV_CNT) == 2u64
+            assert tm_call(mut st, HLINK_DLL, "HlinkClone", [hl, iid_hl, 0u64, 0u64, out]) == 0u64
+            call_com_release(mut st, rd_u64(out))
+            let raw_w = tm_put_w(mut st, "www.hlink.test")
+            assert tm_call(mut st, HLINK_DLL, "HlinkTranslateURL", [raw_w, 0u64, out]) == 0u64
+            assert read_wide_z(rd_u64(out)) == "http://www.hlink.test"
+            assert tm_call(mut st, HLINK_DLL, "HlinkPreprocessMoniker", [0u64, mk1, out]) == 0u64
+            assert rd_u64(out) == mk1
+            call_com_release(mut st, rd_u64(out))
+            assert call_com_hr(mut st, bc, 11u64, [0u64, 0u64, out]) == S_OK
+            let eh = rd_u64(out)
+            let hli = state_heap_alloc(mut st, 32u64, true)
+            let got = state_heap_alloc(mut st, 4u64, true)
+            assert call_com_hr(mut st, eh, 3u64, [2u64, hli, got]) == S_OK
+            assert rd_u32(got) == 2u32
+            call_com_release(mut st, eh)
+            call_com_release(mut st, mk1)
+            call_com_release(mut st, mk2)
+            call_com_release(mut st, bc)
+
+            let iid_ext = tm_put_guid(mut st, IID_IEXTENSIONSERVICES)
+            let hdr = tm_put_w(mut st, "X-Test: 1")
+            assert tm_call(mut st, HLINK_DLL, "HlinkCreateExtensionServices", [hdr, 0x10u64, 0u64, 0u64, 0u64, iid_ext, out]) == 0u64
+            let ext = rd_u64(out)
+            let .Some(http) = call_com_qi(mut st, ext, IID_IHTTPNEGOTIATE) else {
+                assert false
+                return
+            }
+            assert call_com_hr(mut st, http, 3u64, [0u64, 0u64, 0u64, out]) == S_OK
+            assert read_wide_z(rd_u64(out)) == "X-Test: 1\r\n"
+            call_com_release(mut st, http)
+            call_com_release(mut st, ext)
+
+            let url_f = tm_put_w(mut st, "a.URL")
+            let txt_f = tm_put_w(mut st, "a.txt")
+            assert tm_call(mut st, HLINK_DLL, "HlinkIsShortcut", [url_f]) == 0u64
+            assert tm_call(mut st, HLINK_DLL, "HlinkIsShortcut", [txt_f]) == ret_i32(S_FALSE)
+            let params = tm_put_w(mut st, "k1=v1&Foo=Bar")
+            let key = tm_put_w(mut st, "foo")
+            assert tm_call(mut st, HLINK_DLL, "HlinkGetValueFromParams", [params, key, out]) == 0u64
+            assert read_wide_z(rd_u64(out)) == "Bar"
+            assert tm_call(mut st, HLINK_DLL, "HlinkSetSpecialReference", [HLSR_HOME.to_u64(), tgt2]) == 0u64
+            assert tm_call(mut st, HLINK_DLL, "HlinkGetSpecialReference", [HLSR_HOME.to_u64(), out]) == 0u64
+            assert read_wide_z(rd_u64(out)) == "https://h.test/p2"
+            assert tm_call(mut st, HLINK_DLL, "OleSaveToStreamEx", [0u64, 0u64, 0u64]) == ret_i32(E_NOTIMPL)
+
+            call_com_release(mut st, hl)
+            assert tm_call(mut st, HLINK_DLL, "DllCanUnloadNow", empty) == 0u64
+        }
+    }
+}

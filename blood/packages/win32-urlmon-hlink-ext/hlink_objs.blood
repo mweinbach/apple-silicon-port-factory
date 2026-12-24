@@ -1,0 +1,963 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/hlink.rs (SimpleBindCtx, FileMoniker,
+// StdHlink), adapted from Wine 11.23 dlls/hlink/link.c and hlink_main.c
+// (Copyright 2005 Aric Stewart for CodeWeavers, and the Wine project authors).
+
+/// `hlink.dll` internal `SimpleBindCtx`, `FileMoniker`, `IPersistStream`
+/// helpers, and `CLSID_StdHlink` (`IHlink`, `IPersistStream`, `IDataObject`).
+namespace win32_urlmon_hlink_ext
+
+// ---------------------------------------------------------------------------
+// `SimpleBindCtx` (`13` slots) & `FileMoniker` (`23` slots)
+// ---------------------------------------------------------------------------
+
+pub fn create_simple_bind_ctx(mut st: UrlmonHlinkState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_vtables(mut st) { return 0u64 }
+    let obj = alloc_com_1(mut st, st.vtables.sbc)
+    if obj == 0u64 { return 0u64 }
+    st.simple_bind_ctxs.insert(obj, 1u32)
+    obj
+}
+
+pub fn dispatch_sbc_slot(
+    mut st: UrlmonHlinkState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let this = a.rcx
+    match slot {
+        0u32 => {
+            let ppv = a.r8
+            if ppv == 0u64 { return .Some(ret_i32(E_POINTER)) }
+            write_null_out(ppv)
+            if this == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let .Some(iid) = rd_guid_opt(a.rdx) else { return .Some(ret_i32(E_POINTER)) }
+            if iid == IID_IUNKNOWN || iid == IID_IBINDCTX {
+                let _ = simple_com_add_ref(mut st.simple_bind_ctxs, this)
+                wr_u64(ppv, this)
+                .Some(ret_i32(S_OK))
+            } else {
+                .Some(ret_i32(E_NOINTERFACE))
+            }
+        }
+        1u32 => .Some(simple_com_add_ref(mut st.simple_bind_ctxs, this))
+        2u32 => .Some(simple_com_release(mut st.simple_bind_ctxs, mut st.heap, st.destroyed, this))
+        3u32 | 4u32 | 5u32 | 6u32 | 9u32 | 12u32 => .Some(ret_i32(S_OK))
+        7u32 | 8u32 | 10u32 | 11u32 => .Some(ret_i32(E_NOTIMPL))
+        _ => .None
+    }
+}
+
+pub fn create_file_moniker_obj(
+    mut st: UrlmonHlinkState,
+    path: str,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_vtables(mut st) { return 0u64 }
+    let obj = alloc_com_1(mut st, st.vtables.filemk)
+    if obj == 0u64 { return 0u64 }
+    st.file_monikers.insert(obj, FileMonikerEntry { refs: 1u32, path: path.clone() })
+    obj
+}
+
+pub fn create_moniker_for_target(
+    mut st: UrlmonHlinkState,
+    target: str,
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if find_byte(target, ':') is .Some(colon) && colon > 1u64 {
+        let w_va = alloc_temp_wide(mut st, target)
+        let out_va = state_heap_alloc(mut st, 8u64, true)
+        if w_va != 0u64 && out_va != 0u64 {
+            let hr = create_url_moniker_impl(mut st, 0u64, w_va, out_va)
+            let mk = rd_u64(out_va)
+            state_heap_free(mut st, out_va)
+            state_heap_free(mut st, w_va)
+            if hr >= 0i32 && mk != 0u64 { return mk }
+        } else {
+            if out_va != 0u64 { state_heap_free(mut st, out_va) }
+            if w_va != 0u64 { state_heap_free(mut st, w_va) }
+        }
+    }
+    create_file_moniker_obj(mut st, target)
+}
+
+pub fn moniker_display_name(
+    mut st: UrlmonHlinkState,
+    mk_va: u64,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if mk_va == 0u64 { return .None }
+    let bc = create_simple_bind_ctx(mut st)
+    if bc == 0u64 { return .None }
+    let out_va = state_heap_alloc(mut st, 8u64, true)
+    if out_va == 0u64 {
+        call_com_release(mut st, bc)
+        return .None
+    }
+    let args: [u64; 3] = [bc, 0u64, out_va]
+    let hr = match call_com_raw(mut st, mk_va, 20u64, args) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_FAIL
+    }
+    let name_va = rd_u64(out_va)
+    state_heap_free(mut st, out_va)
+    call_com_release(mut st, bc)
+    if hr >= 0i32 && name_va != 0u64 {
+        let s = read_wide_z(name_va)
+        free_co_task(mut st, name_va)
+        .Some(move s)
+    } else {
+        .None
+    }
+}
+
+priv fn filemk_add_ref(mut st: UrlmonHlinkState, this: u64) -> u64 {
+    let .Some(e) = st.file_monikers.remove(this) else { return 0u64 }
+    let next = wrap_add_u32(e.refs, 1u32)
+    e.refs = next
+    st.file_monikers.insert(this, move e)
+    ret_u32(next)
+}
+
+priv fn filemk_path(st: UrlmonHlinkState, this: u64) -> str {
+    if st.file_monikers.get_view(this) is .Some(e) { e.path.clone() } else { "" }
+}
+
+pub fn dispatch_filemk_slot(
+    mut st: UrlmonHlinkState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let this = a.rcx
+    match slot {
+        0u32 => {
+            let ppv = a.r8
+            if ppv == 0u64 { return .Some(ret_i32(E_POINTER)) }
+            write_null_out(ppv)
+            if this == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let .Some(iid) = rd_guid_opt(a.rdx) else { return .Some(ret_i32(E_POINTER)) }
+            if iid == IID_IUNKNOWN || iid == IID_IMONIKER || iid == IID_IPERSISTSTREAM || iid == IID_IPERSIST {
+                let _ = filemk_add_ref(mut st, this)
+                wr_u64(ppv, this)
+                .Some(ret_i32(S_OK))
+            } else {
+                .Some(ret_i32(E_NOINTERFACE))
+            }
+        }
+        1u32 => .Some(filemk_add_ref(mut st, this))
+        2u32 => {
+            let .Some(e) = st.file_monikers.remove(this) else { return .Some(0u64) }
+            if e.refs <= 1u32 {
+                state_heap_free(mut st, this)
+                .Some(0u64)
+            } else {
+                let next = e.refs - 1u32
+                e.refs = next
+                st.file_monikers.insert(this, move e)
+                .Some(ret_u32(next))
+            }
+        }
+        3u32 => {
+            if a.rdx == 0u64 { return .Some(ret_i32(E_POINTER)) }
+            wr_guid(a.rdx, CLSID_FILEMONIKER)
+            .Some(ret_i32(S_OK))
+        }
+        4u32 => .Some(ret_i32(S_FALSE))
+        5u32 => {
+            if this == 0u64 || a.rdx == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let s = read_stream_wstring(mut st, a.rdx) catch {
+                HrError.Hr(hr) => return .Some(ret_i32(hr))
+            }
+            if st.file_monikers.remove(this) is .Some(e) {
+                e.path = move s
+                st.file_monikers.insert(this, move e)
+            }
+            .Some(ret_i32(S_OK))
+        }
+        6u32 => {
+            if this == 0u64 || a.rdx == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let p = filemk_path(st, this)
+            .Some(ret_i32(write_stream_wstring(mut st, a.rdx, p)))
+        }
+        7u32 => {
+            if a.rdx == 0u64 { return .Some(ret_i32(E_POINTER)) }
+            if this == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let p = filemk_path(st, this)
+            wr_u64(a.rdx, 4u64 + (win32_rt_base.utf16_code_unit_len(p) + 1u64) * 2u64)
+            .Some(ret_i32(S_OK))
+        }
+        13u32 => {
+            if this == 0u64 || a.rdx == 0u64 { return .Some(ret_i32(S_FALSE)) }
+            let mine = filemk_path(st, this)
+            let other = moniker_display_name(mut st, a.rdx) ?? ""
+            .Some(ret_i32(if eq_ci(mine, other) { S_OK } else { S_FALSE }))
+        }
+        14u32 => {
+            if a.rdx == 0u64 { return .Some(ret_i32(E_POINTER)) }
+            wr_u32(a.rdx, fnv1a_ascii_lower(filemk_path(st, this)))
+            .Some(ret_i32(S_OK))
+        }
+        20u32 => {
+            let out_va = a.r9
+            if out_va == 0u64 { return .Some(ret_i32(E_POINTER)) }
+            write_null_out(out_va)
+            if this == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let mem = alloc_co_wide(mut st, filemk_path(st, this))
+            if mem == 0u64 { return .Some(ret_i32(E_OUTOFMEMORY)) }
+            wr_u64(out_va, mem)
+            .Some(ret_i32(S_OK))
+        }
+        22u32 => {
+            if a.rdx == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            wr_u32(a.rdx, MKSYS_FILEMONIKER)
+            .Some(ret_i32(S_OK))
+        }
+        8u32 | 9u32 | 10u32 | 11u32 | 12u32 | 15u32 | 16u32 | 17u32 | 18u32 | 19u32 | 21u32 => .Some(ret_i32(E_NOTIMPL))
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `IPersistStream` helpers
+// ---------------------------------------------------------------------------
+
+priv fn stream_read_exact(
+    mut st: UrlmonHlinkState,
+    stm_va: u64,
+    len: u64,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+    let buf = state_heap_alloc(mut st, len + 4u64, true)
+    if buf == 0u64 { fail .Hr(E_OUTOFMEMORY) }
+    let got_va = buf + len
+    let args: [u64; 3] = [buf, len, got_va]
+    let hr = match call_com_raw(mut st, stm_va, 3u64, args) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_FAIL
+    }
+    let got = rd_u32(got_va).to_u64()
+    if hr < 0i32 {
+        state_heap_free(mut st, buf)
+        fail .Hr(hr)
+    }
+    if got != len {
+        state_heap_free(mut st, buf)
+        fail .Hr(STG_E_READFAULT)
+    }
+    let out = rd_bytes(buf, len)
+    state_heap_free(mut st, buf)
+    move out
+}
+
+priv fn stream_write_all(
+    mut st: UrlmonHlinkState,
+    stm_va: u64,
+    data: [u8],
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let buf = state_heap_alloc(mut st, data.len() + 4u64, true)
+    if buf == 0u64 { return E_OUTOFMEMORY }
+    if data.len() > 0u64 { wr_bytes(buf, data) }
+    let wr_va = buf + data.len()
+    let args: [u64; 3] = [buf, data.len(), wr_va]
+    let hr = match call_com_raw(mut st, stm_va, 4u64, args) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_FAIL
+    }
+    state_heap_free(mut st, buf)
+    if hr < 0i32 { hr } else { S_OK }
+}
+
+priv fn write_stream_wstring(
+    mut st: UrlmonHlinkState,
+    stm_va: u64,
+    s: str,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let units = str_to_wunits_z(s)
+    let b = std.bytes.Bytes.with_capacity(4u64 + units.len() * 2u64)
+    b.push_u32_le(low_u32(units.len()))
+    for i in 0u64..units.len() { b.push_u16_le(units[i]) }
+    stream_write_all(mut st, stm_va, b.view_of())
+}
+
+priv fn read_stream_wstring(
+    mut st: UrlmonHlinkState,
+    stm_va: u64,
+) -> str needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+    let hdr = stream_read_exact(mut st, stm_va, 4u64)?
+    let len = hdr[0].to_u64()
+        | (hdr[1].to_u64() << 8u64)
+        | (hdr[2].to_u64() << 16u64)
+        | (hdr[3].to_u64() << 24u64)
+    if len == 0u64 || len > 1024u64 * 1024u64 { fail .Hr(E_FAIL) }
+    let raw = stream_read_exact(mut st, stm_va, len * 2u64)?
+    let units: Vec<u16> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        let u = raw[i * 2u64].to_u16() | (raw[i * 2u64 + 1u64].to_u16() << 8u16)
+        if u == 0u16 { break }
+        units.push(u)
+    }
+    wunits_to_str_lossy(units.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// `StdHlink` (`IHlink` 17 + `IPersistStream` 8 + `IDataObject` 12 = 37 slots)
+// ---------------------------------------------------------------------------
+
+priv fn hl_add_ref(mut st: UrlmonHlinkState, owner: u64) -> u64 {
+    let .Some(e) = st.hlinks.remove(owner) else { return 0u64 }
+    let next = wrap_add_u32(e.refs, 1u32)
+    e.refs = next
+    st.hlinks.insert(owner, move e)
+    ret_u32(next)
+}
+
+priv fn hl_release(
+    mut st: UrlmonHlinkState,
+    owner: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let .Some(e) = st.hlinks.remove(owner) else { return 0u64 }
+    if e.refs <= 1u32 {
+        let mk = e.moniker_va
+        let site = e.site_va
+        state_heap_free(mut st, owner)
+        if mk != 0u64 { call_com_release(mut st, mk) }
+        if site != 0u64 { call_com_release(mut st, site) }
+        hlink_unlock_module(mut st)
+        0u64
+    } else {
+        let next = e.refs - 1u32
+        e.refs = next
+        st.hlinks.insert(owner, move e)
+        ret_u32(next)
+    }
+}
+
+priv fn hl_qi(
+    mut st: UrlmonHlinkState,
+    owner: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    if owner == 0u64 || !st.hlinks.contains(owner) { return E_INVALIDARG }
+    let .Some(iid) = rd_guid_opt(riid_va) else { return E_POINTER }
+    let ptr: u64 = if iid == IID_IUNKNOWN || iid == IID_IHLINK {
+        owner
+    } else if iid == IID_IPERSIST || iid == IID_IPERSISTSTREAM {
+        owner + 8u64
+    } else if iid == IID_IDATAOBJECT {
+        owner + 16u64
+    } else {
+        return E_NOINTERFACE
+    }
+    let _ = hl_add_ref(mut st, owner)
+    wr_u64(ppv_va, ptr)
+    S_OK
+}
+
+priv fn hl_resolve_moniker(
+    mut st: UrlmonHlinkState,
+    owner: u64,
+    which_ref: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+    let ref_type = if which_ref == HLINKGETREF_DEFAULT { HLINKGETREF_RELATIVE } else { which_ref }
+    let .Some(e) = st.hlinks.get_view(owner) else { return 0u64 }
+    let mk = e.moniker_va
+    let site = e.site_va
+    let site_data = e.site_data
+    if mk != 0u64 { call_com_add_ref(mut st, mk) }
+    if site != 0u64 { call_com_add_ref(mut st, site) }
+    if mk != 0u64 {
+        let mksys_va = state_heap_alloc(mut st, 4u64, true)
+        if mksys_va != 0u64 {
+            let a1: [u64; 1] = [mksys_va]
+            let hr = match call_com_raw(mut st, mk, 22u64, a1) {
+                .Some(v) => low_u32(v).cast_signed()
+                .None => S_FALSE
+            }
+            let mksys = rd_u32(mksys_va)
+            state_heap_free(mut st, mksys_va)
+            if hr == S_OK && mksys != 0u32 {
+                if site != 0u64 { call_com_release(mut st, site) }
+                return mk
+            }
+        }
+    }
+    if ref_type == HLINKGETREF_ABSOLUTE && site != 0u64 {
+        let out_va = state_heap_alloc(mut st, 8u64, true)
+        if out_va == 0u64 {
+            if mk != 0u64 { call_com_release(mut st, mk) }
+            call_com_release(mut st, site)
+            fail .Hr(E_OUTOFMEMORY)
+        }
+        let a4: [u64; 4] = [site_data.to_u64(), 2u64, 1u64, out_va]
+        let hr = match call_com_raw(mut st, site, 4u64, a4) {
+            .Some(v) => low_u32(v).cast_signed()
+            .None => E_FAIL
+        }
+        let hls_mk = rd_u64(out_va)
+        if hr < 0i32 {
+            state_heap_free(mut st, out_va)
+            if mk != 0u64 { call_com_release(mut st, mk) }
+            call_com_release(mut st, site)
+            fail .Hr(hr)
+        }
+        if mk != 0u64 {
+            wr_u64(out_va, 0u64)
+            let a3: [u64; 3] = [mk, 0u64, out_va]
+            let comp_hr = match call_com_raw(mut st, hls_mk, 11u64, a3) {
+                .Some(v) => low_u32(v).cast_signed()
+                .None => E_FAIL
+            }
+            let composed = rd_u64(out_va)
+            state_heap_free(mut st, out_va)
+            if hls_mk != 0u64 { call_com_release(mut st, hls_mk) }
+            call_com_release(mut st, mk)
+            call_com_release(mut st, site)
+            if comp_hr >= 0i32 { return composed }
+            fail .Hr(comp_hr)
+        }
+        state_heap_free(mut st, out_va)
+        call_com_release(mut st, site)
+        return hls_mk
+    }
+    if site != 0u64 { call_com_release(mut st, site) }
+    mk
+}
+
+priv fn hl_set_moniker_ref(
+    mut st: UrlmonHlinkState,
+    owner: u64,
+    grf: u32,
+    pmk_va: u64,
+    loc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if owner == 0u64 || grf == 0u32 { return E_INVALIDARG }
+    if (grf & (HLINKSETF_TARGET | HLINKSETF_LOCATION)) == 0u32 { return grf.cast_signed() }
+    if (grf & HLINKSETF_TARGET) != 0u32 {
+        let new_mk: u64 = 0u64
+        let is_abs = false
+        if pmk_va != 0u64 {
+            call_com_add_ref(mut st, pmk_va)
+            new_mk = pmk_va
+            if moniker_display_name(mut st, pmk_va) is .Some(n) { is_abs = contains_byte(n, ':') }
+        }
+        let old_mk: u64 = 0u64
+        if st.hlinks.remove(owner) is .Some(e) {
+            old_mk = e.moniker_va
+            e.moniker_va = new_mk
+            e.is_absolute = is_abs
+            e.dirty = true
+            st.hlinks.insert(owner, move e)
+        } else if new_mk != 0u64 {
+            call_com_release(mut st, new_mk)
+            return E_INVALIDARG
+        }
+        if old_mk != 0u64 { call_com_release(mut st, old_mk) }
+    }
+    if (grf & HLINKSETF_LOCATION) != 0u32 {
+        let loc: Option<str> = match read_wide_z_opt(loc_va) {
+            .Some(s) if !s.is_empty() => .Some(move s)
+            _ => .None
+        }
+        if st.hlinks.remove(owner) is .Some(e) {
+            e.location = move loc
+            e.dirty = true
+            st.hlinks.insert(owner, move e)
+        }
+    }
+    S_OK
+}
+
+priv fn hl_set_string_ref(
+    mut st: UrlmonHlinkState,
+    owner: u64,
+    grf: u32,
+    tgt_va: u64,
+    loc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if owner == 0u64 { return E_INVALIDARG }
+    let valid = HLINKSETF_TARGET | HLINKSETF_LOCATION
+    let wrap_hi = 0xFFFF_FFFFu32 - valid + 1u32
+    if grf > valid && grf < wrap_hi { return grf.cast_signed() }
+    if (grf & HLINKSETF_TARGET) != 0u32 {
+        let tgt_opt: Option<str> = match read_wide_z_opt(tgt_va) {
+            .Some(s) if !s.is_empty() => .Some(move s)
+            _ => .None
+        }
+        if tgt_opt is .Some(t) {
+            let mk = create_moniker_for_target(mut st, t)
+            if mk == 0u64 { return E_OUTOFMEMORY }
+            let hr = hl_set_moniker_ref(mut st, owner, HLINKSETF_TARGET, mk, 0u64)
+            call_com_release(mut st, mk)
+            if hr < 0i32 { return hr }
+        } else {
+            let old_mk: u64 = 0u64
+            if st.hlinks.remove(owner) is .Some(e) {
+                old_mk = e.moniker_va
+                e.moniker_va = 0u64
+                st.hlinks.insert(owner, move e)
+            }
+            if old_mk != 0u64 { call_com_release(mut st, old_mk) }
+        }
+    }
+    if (grf & HLINKSETF_LOCATION) != 0u32 {
+        let loc: Option<str> = match read_wide_z_opt(loc_va) {
+            .Some(s) if !s.is_empty() => .Some(move s)
+            _ => .None
+        }
+        if st.hlinks.remove(owner) is .Some(e) {
+            e.location = move loc
+            e.dirty = true
+            st.hlinks.insert(owner, move e)
+        }
+    }
+    S_OK
+}
+
+priv fn hl_navigate(
+    mut st: UrlmonHlinkState,
+    owner: u64,
+    flags: u32,
+    user_bc: u64,
+    browse_ctx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if owner == 0u64 { return E_INVALIDARG }
+    let .Some(e) = st.hlinks.get_view(owner) else { return E_INVALIDARG }
+    let loc_opt = clone_opt_str(e.location)
+    let site = e.site_va
+    let site_data = e.site_data
+    if site != 0u64 { call_com_add_ref(mut st, site) }
+    let hr = match try hl_resolve_moniker(mut st, owner, HLINKGETREF_ABSOLUTE) {
+        .Err(HrError.Hr(err)) => err
+        .Ok(0u64) => S_OK
+        .Ok(mk) => {
+            let res = if browse_ctx != 0u64 {
+                let sc = state_heap_alloc(mut st, 24u64, true)
+                let r = E_OUTOFMEMORY
+                let unk: u64 = 0u64
+                if sc != 0u64 {
+                    let a_get: [u64; 3] = [mk, 1u64, sc]
+                    r = match call_com_raw(mut st, browse_ctx, 4u64, a_get) {
+                        .Some(v) => low_u32(v).cast_signed()
+                        .None => E_FAIL
+                    }
+                    unk = rd_u64(sc)
+                    if r != S_OK {
+                        let bc = if user_bc != 0u64 {
+                            call_com_add_ref(mut st, user_bc)
+                            user_bc
+                        } else {
+                            create_simple_bind_ctx(mut st)
+                        }
+                        wr_guid(sc, IID_IUNKNOWN)
+                        let out_va = sc + 16u64
+                        wr_u64(out_va, 0u64)
+                        let a_bto: [u64; 4] = [bc, 0u64, sc, out_va]
+                        r = match call_com_raw(mut st, mk, 8u64, a_bto) {
+                            .Some(v) => low_u32(v).cast_signed()
+                            .None => E_FAIL
+                        }
+                        unk = rd_u64(out_va)
+                        if bc != 0u64 { call_com_release(mut st, bc) }
+                    }
+                    state_heap_free(mut st, sc)
+                }
+                if r == S_OK && unk != 0u64 {
+                    let qres = try call_com_qi_hr(mut st, unk, IID_IHLINKTARGET)
+                    call_com_release(mut st, unk)
+                    match qres {
+                        .Ok(target) => {
+                            let a_sbc: [u64; 1] = [browse_ctx]
+                            let _ = call_com_raw(mut st, target, 3u64, a_sbc)
+                            let loc_va = if loc_opt is .Some(ref_l) { alloc_temp_wide(mut st, ref_l) } else { 0u64 }
+                            let a_nav: [u64; 2] = [flags.to_u64(), loc_va]
+                            r = match call_com_raw(mut st, target, 5u64, a_nav) {
+                                .Some(v) => low_u32(v).cast_signed()
+                                .None => E_FAIL
+                            }
+                            if loc_va != 0u64 { state_heap_free(mut st, loc_va) }
+                            call_com_release(mut st, target)
+                        }
+                        .Err(HrError.Hr(err)) => r = err
+                    }
+                }
+                r
+            } else {
+                if moniker_display_name(mut st, mk).is_some() { DRAGDROP_S_DROP } else { E_FAIL }
+            }
+            call_com_release(mut st, mk)
+            res
+        }
+    }
+    if site != 0u64 {
+        let a_done: [u64; 4] = [site_data.to_u64(), 0u64, hr.cast_unsigned().to_u64(), 0u64]
+        let _ = call_com_raw(mut st, site, 6u64, a_done)
+        call_com_release(mut st, site)
+    }
+    hr
+}
+
+pub fn dispatch_hlink_slot(
+    mut st: UrlmonHlinkState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let this = a.rcx
+    match slot {
+        0u32 => .Some(ret_i32(hl_qi(mut st, this, a.rdx, a.r8)))
+        1u32 => .Some(hl_add_ref(mut st, this))
+        2u32 => .Some(hl_release(mut st, this))
+        3u32 => {
+            if this == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let new_site = a.rdx
+            if new_site != 0u64 { call_com_add_ref(mut st, new_site) }
+            let old_site: u64 = 0u64
+            if st.hlinks.remove(this) is .Some(e) {
+                old_site = e.site_va
+                e.site_va = new_site
+                e.site_data = a.u32(2u64)
+                e.dirty = true
+                st.hlinks.insert(this, move e)
+            } else if new_site != 0u64 {
+                call_com_release(mut st, new_site)
+            }
+            if old_site != 0u64 { call_com_release(mut st, old_site) }
+            .Some(ret_i32(S_OK))
+        }
+        4u32 => {
+            let pp_site = a.rdx
+            if pp_site == 0u64 { return .Some(ret_i32(E_POINTER)) }
+            write_null_out(pp_site)
+            if this == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            if st.hlinks.get_view(this) is .Some(e) && e.site_va != 0u64 {
+                let s = e.site_va
+                let sd = e.site_data
+                call_com_add_ref(mut st, s)
+                wr_u64(pp_site, s)
+                if a.r8 != 0u64 { wr_u32(a.r8, sd) }
+            }
+            .Some(ret_i32(S_OK))
+        }
+        5u32 => .Some(ret_i32(hl_set_moniker_ref(mut st, this, a.u32(1u64), a.r8, a.r9)))
+        6u32 => {
+            if this == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let pp_mk = a.r8
+            let pp_loc = a.r9
+            if pp_mk != 0u64 {
+                write_null_out(pp_mk)
+                match try hl_resolve_moniker(mut st, this, a.u32(1u64)) {
+                    .Ok(mk) => if mk != 0u64 { wr_u64(pp_mk, mk) }
+                    .Err(HrError.Hr(hr)) => {
+                        write_null_out(pp_loc)
+                        return .Some(ret_i32(hr))
+                    }
+                }
+            }
+            if pp_loc != 0u64 {
+                let loc: Option<str> = if st.hlinks.get_view(this) is .Some(e) { clone_opt_str(e.location) } else { .None }
+                wr_u64(pp_loc, alloc_co_wide_opt(mut st, loc))
+            }
+            .Some(ret_i32(S_OK))
+        }
+        7u32 => .Some(ret_i32(hl_set_string_ref(mut st, this, a.u32(1u64), a.r8, a.r9)))
+        8u32 => {
+            if this == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let which = a.u32(1u64)
+            let pp_tgt = a.r8
+            let pp_loc = a.r9
+            if which != 0xFFFF_FFFFu32 && (which & (3u32 ^ 0xFFFF_FFFFu32)) != 0u32 {
+                write_null_out(pp_tgt)
+                write_null_out(pp_loc)
+                return .Some(ret_i32(E_INVALIDARG))
+            }
+            if pp_tgt != 0u64 {
+                write_null_out(pp_tgt)
+                match try hl_resolve_moniker(mut st, this, which) {
+                    .Ok(mk) => {
+                        if mk != 0u64 {
+                            let disp = moniker_display_name(mut st, mk)
+                            call_com_release(mut st, mk)
+                            wr_u64(pp_tgt, alloc_co_wide_opt(mut st, disp))
+                        }
+                    }
+                    .Err(HrError.Hr(hr)) => {
+                        write_null_out(pp_loc)
+                        return .Some(ret_i32(hr))
+                    }
+                }
+            }
+            if pp_loc != 0u64 {
+                let loc: Option<str> = if st.hlinks.get_view(this) is .Some(e) { clone_opt_str(e.location) } else { .None }
+                wr_u64(pp_loc, alloc_co_wide_opt(mut st, loc))
+            }
+            .Some(ret_i32(S_OK))
+        }
+        9u32 => {
+            if this == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let fn_opt = read_wide_z_opt(a.rdx)
+            if st.hlinks.remove(this) is .Some(e) {
+                e.friendly_name = move fn_opt
+                e.dirty = true
+                st.hlinks.insert(this, move e)
+            }
+            .Some(ret_i32(S_OK))
+        }
+        10u32 => {
+            let out_va = a.r8
+            if out_va == 0u64 { return .Some(ret_i32(E_POINTER)) }
+            write_null_out(out_va)
+            if this == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let explicit: Option<str> = if st.hlinks.get_view(this) is .Some(e) { clone_opt_str(e.friendly_name) } else { .None }
+            if explicit is .Some(name) {
+                wr_u64(out_va, alloc_co_wide(mut st, name))
+                return .Some(ret_i32(S_OK))
+            }
+            match try hl_resolve_moniker(mut st, this, HLINKGETREF_DEFAULT) {
+                .Ok(mk) => {
+                    if mk != 0u64 {
+                        let disp = moniker_display_name(mut st, mk)
+                        call_com_release(mut st, mk)
+                        wr_u64(out_va, alloc_co_wide_opt(mut st, disp))
+                    }
+                    .Some(ret_i32(S_OK))
+                }
+                .Err(HrError.Hr(hr)) => .Some(ret_i32(hr))
+            }
+        }
+        11u32 => {
+            if this == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let tf_opt = read_wide_z_opt(a.rdx)
+            if st.hlinks.remove(this) is .Some(e) {
+                e.target_frame = move tf_opt
+                e.dirty = true
+                st.hlinks.insert(this, move e)
+            }
+            .Some(ret_i32(S_OK))
+        }
+        12u32 => {
+            let out_va = a.rdx
+            if out_va == 0u64 { return .Some(ret_i32(E_POINTER)) }
+            write_null_out(out_va)
+            if this == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let frame: Option<str> = if st.hlinks.get_view(this) is .Some(e) { clone_opt_str(e.target_frame) } else { .None }
+            let .Some(f) = move frame else { return .Some(ret_i32(S_FALSE)) }
+            let mem = alloc_co_wide(mut st, f)
+            if mem == 0u64 { return .Some(ret_i32(E_OUTOFMEMORY)) }
+            wr_u64(out_va, mem)
+            .Some(ret_i32(S_OK))
+        }
+        13u32 => {
+            if a.rdx == 0u64 { return .Some(ret_i32(E_POINTER)) }
+            if this == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let abs = if st.hlinks.get_view(this) is .Some(e) { e.is_absolute } else { false }
+            wr_u32(a.rdx, if abs { 0u32 } else { HLINKMISC_RELATIVE })
+            .Some(ret_i32(S_OK))
+        }
+        14u32 => .Some(ret_i32(hl_navigate(mut st, this, a.u32(1u64), a.r8, a.arg(4u64))))
+        15u32 => .Some(ret_i32(E_NOTIMPL))
+        16u32 => {
+            write_null_out(a.rdx)
+            .Some(ret_i32(E_NOTIMPL))
+        }
+        _ => .None
+    }
+}
+
+priv fn hl_ps_load(
+    mut st: UrlmonHlinkState,
+    owner: u64,
+    stm_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if stm_va == 0u64 { return E_INVALIDARG }
+    let .Ok(hdr) = (try stream_read_exact(mut st, stm_va, 8u64)) else { return E_FAIL }
+    let magic = hdr[0].to_u32() | (hdr[1].to_u32() << 8u32) | (hdr[2].to_u32() << 16u32) | (hdr[3].to_u32() << 24u32)
+    let flags = hdr[4].to_u32() | (hdr[5].to_u32() << 8u32) | (hdr[6].to_u32() << 16u32) | (hdr[7].to_u32() << 24u32)
+    if magic != HLINK_SAVE_MAGIC { return E_FAIL }
+    let frame: Option<str> = .None
+    let friendly: Option<str> = .None
+    let new_mk: u64 = 0u64
+    let loc: Option<str> = .None
+    let is_abs = (flags & HLINK_SAVE_MONIKER_IS_ABSOLUTE) != 0u32
+    if (flags & HLINK_SAVE_TARGET_FRAME_PRESENT) != 0u32 {
+        let s = read_stream_wstring(mut st, stm_va) catch { HrError.Hr(hr) => return hr }
+        frame = .Some(move s)
+    }
+    if (flags & HLINK_SAVE_FRIENDLY_PRESENT) != 0u32 {
+        let s = read_stream_wstring(mut st, stm_va) catch { HrError.Hr(hr) => return hr }
+        friendly = .Some(move s)
+    }
+    if (flags & HLINK_SAVE_MONIKER_PRESENT) != 0u32 {
+        if (try stream_read_exact(mut st, stm_va, 16u64)) is .Err(HrError.Hr(hr)) { return hr }
+        let tgt = read_stream_wstring(mut st, stm_va) catch {
+            HrError.Hr(hr) => return hr
+        }
+        new_mk = create_moniker_for_target(mut st, tgt)
+        if new_mk == 0u64 { return E_OUTOFMEMORY }
+    }
+    if (flags & HLINK_SAVE_LOCATION_PRESENT) != 0u32 {
+        let s = read_stream_wstring(mut st, stm_va) catch {
+            HrError.Hr(hr) => {
+                if new_mk != 0u64 { call_com_release(mut st, new_mk) }
+                return hr
+            }
+        }
+        loc = .Some(move s)
+    }
+    let old_mk: u64 = 0u64
+    if st.hlinks.remove(owner) is .Some(e) {
+        old_mk = e.moniker_va
+        e.target_frame = move frame
+        e.friendly_name = move friendly
+        e.location = move loc
+        e.is_absolute = is_abs
+        e.dirty = false
+        e.moniker_va = new_mk
+        st.hlinks.insert(owner, move e)
+    } else if new_mk != 0u64 {
+        call_com_release(mut st, new_mk)
+    }
+    if old_mk != 0u64 { call_com_release(mut st, old_mk) }
+    S_OK
+}
+
+priv fn hl_ps_save(
+    mut st: UrlmonHlinkState,
+    owner: u64,
+    stm_va: u64,
+    clear_dirty: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if stm_va == 0u64 { return E_INVALIDARG }
+    let mk = match try hl_resolve_moniker(mut st, owner, HLINKGETREF_DEFAULT) {
+        .Ok(m) => m
+        .Err(HrError.Hr(hr)) => return hr
+    }
+    let .Some(e) = st.hlinks.get_view(owner) else {
+        if mk != 0u64 { call_com_release(mut st, mk) }
+        return E_INVALIDARG
+    }
+    let frame = clone_opt_str(e.target_frame)
+    let friendly = clone_opt_str(e.friendly_name)
+    let loc = clone_opt_str(e.location)
+    let is_abs = e.is_absolute
+    let flags: u32 = 0u32
+    if mk != 0u64 { flags = flags | HLINK_SAVE_MONIKER_PRESENT }
+    if is_abs { flags = flags | HLINK_SAVE_MONIKER_IS_ABSOLUTE }
+    if loc.is_some() { flags = flags | HLINK_SAVE_LOCATION_PRESENT }
+    if friendly.is_some() { flags = flags | HLINK_SAVE_FRIENDLY_PRESENT | 0x04u32 }
+    if frame.is_some() { flags = flags | HLINK_SAVE_TARGET_FRAME_PRESENT }
+    let hdr = std.bytes.Bytes.with_capacity(8u64)
+    hdr.push_u32_le(HLINK_SAVE_MAGIC)
+    hdr.push_u32_le(flags)
+    let hr = stream_write_all(mut st, stm_va, hdr.view_of())
+    if hr >= 0i32 && frame is .Some(f) { hr = write_stream_wstring(mut st, stm_va, f) }
+    if hr >= 0i32 && friendly is .Some(fr) { hr = write_stream_wstring(mut st, stm_va, fr) }
+    if hr >= 0i32 && mk != 0u64 {
+        let g_va = alloc_temp_guid(mut st, CLSID_FILEMONIKER)
+        let clsid = CLSID_FILEMONIKER
+        if g_va != 0u64 {
+            let a1: [u64; 1] = [g_va]
+            let _ = call_com_raw(mut st, mk, 3u64, a1)
+            clsid = rd_guid(g_va)
+            state_heap_free(mut st, g_va)
+        }
+        let disp = moniker_display_name(mut st, mk) ?? ""
+        let cb = guid_to_le_bytes(clsid)
+        hr = stream_write_all(mut st, stm_va, cb)
+        if hr >= 0i32 { hr = write_stream_wstring(mut st, stm_va, disp) }
+    }
+    if hr >= 0i32 && loc is .Some(l) { hr = write_stream_wstring(mut st, stm_va, l) }
+    if mk != 0u64 { call_com_release(mut st, mk) }
+    if hr >= 0i32 && clear_dirty != WIN32_FALSE {
+        if st.hlinks.remove(owner) is .Some(e2) {
+            e2.dirty = false
+            st.hlinks.insert(owner, move e2)
+        }
+    }
+    hr
+}
+
+pub fn dispatch_hlink_ps_slot(
+    mut st: UrlmonHlinkState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if a.rcx < 8u64 { return .Some(ret_i32(E_INVALIDARG)) }
+    let owner = a.rcx - 8u64
+    match slot {
+        0u32 => .Some(ret_i32(hl_qi(mut st, owner, a.rdx, a.r8)))
+        1u32 => .Some(hl_add_ref(mut st, owner))
+        2u32 => .Some(hl_release(mut st, owner))
+        3u32 => {
+            if a.rdx == 0u64 { return .Some(ret_i32(E_POINTER)) }
+            wr_guid(a.rdx, CLSID_STDHLINK)
+            .Some(ret_i32(S_OK))
+        }
+        4u32 => {
+            let dirty = if st.hlinks.get_view(owner) is .Some(e) { e.dirty } else { false }
+            .Some(ret_i32(if dirty { S_OK } else { S_FALSE }))
+        }
+        5u32 => .Some(ret_i32(hl_ps_load(mut st, owner, a.rdx)))
+        6u32 => .Some(ret_i32(hl_ps_save(mut st, owner, a.rdx, a.i32(2u64))))
+        7u32 => {
+            if a.rdx == 0u64 { return .Some(ret_i32(E_POINTER)) }
+            let sz: u64 = 8u64
+            if st.hlinks.get_view(owner) is .Some(e) {
+                if e.target_frame is .Some(f) { sz += 4u64 + (win32_rt_base.utf16_code_unit_len(f) + 1u64) * 2u64 }
+                if e.friendly_name is .Some(fr) { sz += 4u64 + (win32_rt_base.utf16_code_unit_len(fr) + 1u64) * 2u64 }
+                if e.location is .Some(l) { sz += 4u64 + (win32_rt_base.utf16_code_unit_len(l) + 1u64) * 2u64 }
+            }
+            if (try hl_resolve_moniker(mut st, owner, HLINKGETREF_DEFAULT)) is .Ok(mk) && mk != 0u64 {
+                let disp = moniker_display_name(mut st, mk) ?? ""
+                call_com_release(mut st, mk)
+                sz += 16u64 + 4u64 + (win32_rt_base.utf16_code_unit_len(disp) + 1u64) * 2u64
+            }
+            wr_u64(a.rdx, sz)
+            .Some(ret_i32(S_OK))
+        }
+        _ => .None
+    }
+}
+
+pub fn dispatch_hlink_do_slot(
+    mut st: UrlmonHlinkState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if a.rcx < 16u64 { return .Some(ret_i32(E_INVALIDARG)) }
+    let owner = a.rcx - 16u64
+    match slot {
+        0u32 => .Some(ret_i32(hl_qi(mut st, owner, a.rdx, a.r8)))
+        1u32 => .Some(hl_add_ref(mut st, owner))
+        2u32 => .Some(hl_release(mut st, owner))
+        3u32 | 4u32 | 5u32 | 6u32 | 7u32 | 8u32 | 9u32 | 10u32 | 11u32 => .Some(ret_i32(E_NOTIMPL))
+        _ => .None
+    }
+}
+
+pub fn create_std_hlink(
+    mut st: UrlmonHlinkState,
+    outer_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    if outer_va != 0u64 { return CLASS_E_NOAGGREGATION }
+    if !ensure_vtables(mut st) { return E_OUTOFMEMORY }
+    let obj = alloc_com_3(mut st, st.vtables.hlink, st.vtables.hlink_ps, st.vtables.hlink_do)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    hlink_lock_module(mut st)
+    st.hlinks.insert(obj, StdHlinkEntry {
+        refs: 1u32
+        friendly_name: .None
+        location: .None
+        target_frame: .None
+        moniker_va: 0u64
+        site_va: 0u64
+        site_data: 0u32
+        is_absolute: false
+        dirty: false
+    })
+    let hr = hl_qi(mut st, obj, riid_va, ppv_va)
+    let _ = hl_release(mut st, obj)
+    hr
+}

@@ -1,0 +1,422 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{hlink,jsproxy,url,urlmon}.rs and
+// crates/win32-rt/src/misc/urlmon/*.rs (adapted from Wine 11.23 / 12.0-rc2
+// dlls/{hlink,jsproxy,url,urlmon,iertutil}).
+// Copyright 1998-1999 Juergen Schmied, 1999 Noomen Hamza, 1999 Ulrich Czekalla,
+// 2000 Patrik Stridvall, 2002 Huw D M Davies, 2003 Mike McCormack,
+// 2004-2012 Jacek Caban for CodeWeavers, 2005 Aric Stewart for CodeWeavers,
+// 2006 Alexandre Julliard, 2009 Detlef Riekenberg, 2010-2011 Thomas Mullaly,
+// 2014 Hans Leidekker for CodeWeavers, 2026 Zhiyi Zhang, and the Wine project authors.
+
+/// Uniform slot `0x8A` dispatcher (`dispatch_by_id*`, `dispatch_com_slot_with_host`,
+/// `dispatch_va*`, `dispatch_token*`, `dispatch_host_call*`, `dispatch_by_dll_name*`,
+/// `dispatch_by_name*`) routing the `148` local `.FnPtr` exports (`0..148`, split
+/// into 3 `match` bands of at most `50` arms) and `337` internal COM vtable slots
+/// (`COM_VTABLE_BASE_INDEX + 0..337`, range-routed to per-interface dispatchers).
+namespace win32_urlmon_hlink_ext
+
+priv fn null_out_notimpl(out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(out_va)
+    ret_i32(E_NOTIMPL)
+}
+
+priv fn dispatch_band_0(
+    mut st: UrlmonHlinkState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    match id {
+        // hlink.dll (0..35)
+        0u32 => .Some(ret_i32(hlink_dll_can_unload_now(st)))
+        1u32 => .Some(ret_i32(hlink_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8)))
+        2u32 | 3u32 => .Some(ret_i32(S_OK))
+        4u32 => .Some(ret_i32(hlink_clone(mut st, a.rcx, a.rdx, a.r8, a.u32(3u64), a.arg(4u64))))
+        5u32 => .Some(ret_i32(create_browse_ctx(mut st, a.rcx, a.rdx, a.r8)))
+        6u32 => .Some(ret_i32(create_ext_serv(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64))))
+        7u32 => .Some(null_out_notimpl(a.arg(5u64)))
+        8u32 => .Some(ret_i32(hlink_create_from_moniker(
+            mut st, a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64),
+        )))
+        9u32 => .Some(ret_i32(hlink_create_from_string(
+            mut st, a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64),
+        )))
+        10u32 => .Some(null_out_notimpl(a.arg(4u64)))
+        11u32 | 12u32 => .Some(null_out_notimpl(a.arg(5u64)))
+        13u32 => .Some(ret_i32(hlink_get_special_ref(mut st, a.u32(0u64), a.rdx)))
+        14u32 => .Some(ret_i32(hlink_get_value_from_params(mut st, a.rcx, a.rdx, a.r8)))
+        15u32 => .Some(ret_i32(hlink_is_shortcut(a.rcx)))
+        16u32 => .Some(ret_i32(hlink_navigate(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64))))
+        17u32 => .Some(ret_i32(hlink_simple_navigate_to_string(mut st, a.rdx, 0u64, 0u64, a.rcx, 0u64, 0u64, 0u32)))
+        18u32 => .Some(ret_i32(hlink_navigate_to_string_ref(
+            mut st, a.rcx, a.rdx, a.r8, a.u32(3u64), a.arg(4u64), a.u32(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64),
+        )))
+        19u32 => .Some(ret_i32(hlink_on_navigate(
+            mut st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64),
+        )))
+        20u32 => .Some(ret_i32(E_NOTIMPL))
+        21u32 => .Some(ret_i32(hlink_parse_display_name(mut st, a.rdx, a.r9, a.arg(4u64))))
+        22u32 => .Some(ret_i32(hlink_preprocess_moniker(mut st, a.rdx, a.r8)))
+        23u32 => .Some(ret_i32(S_FALSE))
+        24u32 => .Some(ret_i32(hlink_resolve_moniker_for_data(mut st, a.rcx, a.r8)))
+        25u32 => .Some(null_out_notimpl(a.arg(5u64)))
+        26u32 | 27u32 => {
+            write_null_out(a.rdx)
+            write_null_out(a.r8)
+            .Some(ret_i32(E_NOTIMPL))
+        }
+        28u32 => .Some(ret_i32(hlink_resolve_string_for_data(mut st, a.rcx, a.r8)))
+        29u32 => .Some(ret_i32(hlink_set_special_ref(mut st, a.u32(0u64), a.rdx)))
+        30u32 => .Some(ret_i32(hlink_simple_navigate_to_moniker(
+            mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.u32(6u64),
+        )))
+        31u32 => .Some(ret_i32(hlink_simple_navigate_to_string(
+            mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.u32(6u64),
+        )))
+        32u32 => .Some(ret_i32(hlink_translate_url(mut st, a.rcx, a.u32(1u64), a.r8)))
+        33u32 => .Some(ret_i32(hlink_update_stack_item(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64))))
+        34u32 => .Some(ret_i32(E_NOTIMPL))
+        // jsproxy.dll (35..42)
+        35u32 => .Some(ret_i32(jsproxy_detect_auto_proxy_url(a.rcx, a.u32(1u64), a.u32(2u64))))
+        36u32 | 37u32 => .Some(ret_i32(jsproxy_deinit_auto_proxy_dll(mut st)))
+        38u32 | 39u32 => .Some(ret_i32(jsproxy_get_proxy_info(
+            mut st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64), a.arg(5u64),
+        )))
+        40u32 | 41u32 => .Some(ret_i32(jsproxy_init_auto_proxy_dll(mut st, a.rdx, a.arg(4u64))))
+        // url.dll (42..50)
+        42u32 => .Some(url_add_mime_file_types_ps())
+        43u32 | 44u32 | 45u32 | 46u32 | 47u32 => .Some(url_noop_void())
+        48u32 => .Some(url_inet_is_offline())
+        49u32 => .Some(ret_i32(url_assoc_dialog_a(a.r8, a.r9, a.arg(4u64), a.u32(5u64))))
+        _ => .None
+    }
+}
+
+priv fn dispatch_band_1(
+    mut st: UrlmonHlinkState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    match id {
+        // url.dll (50..63)
+        50u32 => .Some(ret_i32(url_assoc_dialog_w(a.r8, a.r9, a.arg(4u64), a.u32(5u64))))
+        51u32 | 52u32 | 53u32 | 54u32 | 55u32 | 56u32 => .Some(url_noop_void())
+        57u32 | 58u32 => .Some(url_telnet_protocol_handler())
+        59u32 => .Some(ret_i32(url_translate_a(mut st, a.rcx, a.u32(1u64), a.r8)))
+        60u32 => .Some(ret_i32(url_translate_w(mut st, a.rcx, a.u32(1u64), a.r8)))
+        61u32 => .Some(ret_i32(url_assoc_dialog_a(a.r8, a.r9, a.arg(4u64), a.u32(5u64))))
+        62u32 => .Some(ret_i32(url_assoc_dialog_w(a.r8, a.r9, a.arg(4u64), a.u32(5u64))))
+        // urlmon.dll named (63..100)
+        63u32 => .Some(ret_i32(urlmon_async_get_class_bits(
+            mut st, a.rcx, a.rdx, a.r8, a.u32(3u64), a.u32(4u64), a.arg(5u64), a.arg(6u64), a.u32(7u64), a.arg(8u64),
+        )))
+        64u32 => .Some(ret_i32(urlmon_async_install_dist_unit(mut st, a.arg(5u64), a.arg(7u64), a.u32(8u64))))
+        65u32 => .Some(ret_i32(urlmon_bind_async_moniker(mut st, a.rcx, a.r8, a.r9, a.arg(4u64))))
+        66u32 => .Some(ret_u32(urlmon_cdl_get_long_path_name_a(a.rcx, a.rdx, a.u32(2u64))))
+        67u32 => .Some(ret_u32(urlmon_cdl_get_long_path_name_w(a.rcx, a.rdx, a.u32(2u64))))
+        68u32 => .Some(ret_i32(urlmon_co_get_class_object_from_url(
+            mut st, a.rcx, a.rdx, a.u32(2u64), a.u32(3u64), a.arg(4u64), a.arg(5u64), a.u32(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64),
+        )))
+        69u32 => .Some(ret_i32(urlmon_co_install(mut st, a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64))))
+        70u32 => .Some(ret_i32(urlmon_combine_iuri(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9)))
+        71u32 => .Some(ret_i32(urlmon_combine_url_ex(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9)))
+        72u32 => .Some(ret_i32(urlmon_compare_url(mut st, a.rcx, a.rdx, a.u32(2u64))))
+        73u32 => .Some(ret_i32(urlmon_create_zone_manager(mut st, a.rdx)))
+        74u32 => .Some(ret_i32(urlmon_get_security_url(mut st, a.rcx, a.rdx, a.u32(2u64))))
+        75u32 => .Some(ret_i32(urlmon_get_security_url_ex(mut st, a.rcx, a.rdx, a.u32(2u64))))
+        76u32 => .Some(ret_i32(urlmon_get_session(mut st, a.rdx)))
+        77u32 => .Some(ret_i32(urlmon_is_feature_enabled(mut st, a.u32(0u64), a.u32(1u64))))
+        78u32 => .Some(ret_i32(urlmon_is_feature_enabled_for_url(mut st, a.u32(0u64), a.u32(1u64), a.r8, a.r9)))
+        79u32 => .Some(ret_i32(urlmon_is_feature_zone_elevation_enabled(mut st, a.rdx, a.r8, a.u32(3u64))))
+        80u32 => .Some(ret_i32(urlmon_query_info(
+            mut st, a.rcx, a.u32(1u64), a.u32(2u64), a.r9, a.u32(4u64), a.arg(5u64), a.u32(6u64),
+        )))
+        81u32 => .Some(ret_i32(urlmon_set_feature_enabled(mut st, a.u32(0u64), a.u32(1u64), a.i32(2u64))))
+        82u32 => .Some(ret_i32(urlmon_compare_security_ids(a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.u32(4u64))))
+        83u32 => .Some(ret_i32(urlmon_copy_bind_info(mut st, a.rcx, a.rdx)))
+        84u32 => .Some(ret_i32(urlmon_copy_stg_medium(mut st, a.rcx, a.rdx)))
+        85u32 => .Some(ret_i32(urlmon_create_async_bind_ctx(mut st, a.rdx, a.r8, a.r9)))
+        86u32 => .Some(ret_i32(urlmon_create_async_bind_ctx_ex(mut st, a.rcx, a.r8, a.r9, a.arg(4u64))))
+        87u32 => .Some(ret_i32(urlmon_create_format_enumerator(mut st, a.u32(0u64), a.rdx, a.r8)))
+        88u32 => .Some(ret_i32(urlmon_create_iuri_builder(mut st, a.rcx, a.r9)))
+        89u32 => .Some(ret_i32(urlmon_create_url_moniker_ex2(mut st, a.rcx, a.rdx, a.r8, a.u32(3u64))))
+        90u32 => .Some(ret_i32(urlmon_create_uri(mut st, a.rcx, a.u32(1u64), a.r8, a.r9)))
+        91u32 => .Some(ret_i32(urlmon_create_uri_from_multibyte(
+            mut st, a.rcx, a.u32(1u64), a.u32(2u64), a.u32(3u64), a.arg(4u64), a.arg(5u64),
+        )))
+        92u32 => .Some(ret_i32(urlmon_create_uri_with_fragment(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64))))
+        93u32 => .Some(ret_i32(urlmon_dll_can_unload_now()))
+        94u32 => .Some(ret_i32(urlmon_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8)))
+        95u32 => .Some(ret_i32(urlmon_extract(a.rcx, a.rdx)))
+        96u32 => .Some(ret_i32(urlmon_fault_in_ie_feature(mut st, a.rdx, a.r8, a.u32(3u64))))
+        97u32 => .Some(ret_i32(urlmon_find_media_type(a.rcx, a.rdx)))
+        98u32 => .Some(ret_i32(urlmon_find_media_type_class(st, a.rcx, a.rdx, a.r8, a.u32(3u64))))
+        99u32 => .Some(ret_i32(urlmon_get_class_file_or_mime(
+            st, a.rcx, a.rdx, a.r8, a.u32(3u64), a.arg(4u64), a.u32(5u64), a.arg(6u64),
+        )))
+        _ => .None
+    }
+}
+
+priv fn dispatch_band_2(
+    mut st: UrlmonHlinkState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    match id {
+        // urlmon.dll named (100..139)
+        100u32 => .Some(ret_i32(urlmon_get_component_id_from_clsspec(mut st, a.rcx, a.rdx)))
+        101u32 => .Some(ret_i32(urlmon_get_iuri_priv(mut st, a.rcx, a.rdx)))
+        102u32 => .Some(ret_i32(urlmon_get_mark_of_the_web(mut st, a.rcx, a.r9)))
+        103u32 => .Some(ret_i32(urlmon_get_software_update_info(st, a.rcx, a.rdx)))
+        104u32 => .Some(ret_i32(urlmon_hlink_go_back(mut st, a.rcx)))
+        105u32 => .Some(ret_i32(urlmon_hlink_go_forward(mut st, a.rcx)))
+        106u32 => .Some(ret_i32(urlmon_hlink_navigate_moniker(mut st, a.rcx, a.rdx)))
+        107u32 => .Some(ret_i32(urlmon_hlink_navigate_string(mut st, a.rcx, a.rdx)))
+        108u32 => .Some(ret_i32(urlmon_hlink_simple_navigate_to_moniker(mut st, a)))
+        109u32 => .Some(ret_i32(urlmon_hlink_simple_navigate_to_string(mut st, a)))
+        110u32 => .Some(ret_i32(urlmon_ie_install_scope(a.rcx)))
+        111u32 => .Some(ret_i32(urlmon_is_async_moniker(mut st, a.rcx)))
+        112u32 | 113u32 => .Some(ret_i32(WIN32_FALSE))
+        114u32 => .Some(ret_i32(urlmon_mk_parse_display_name_ex(mut st, a.rcx, a.rdx, a.r8, a.r9)))
+        115u32 => .Some(ret_i32(urlmon_private_co_install(mut st, a.rcx, a.r8, a.r9, a.arg(4u64))))
+        116u32 => .Some(ret_i32(urlmon_private_combine_iuri(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64))))
+        117u32 => .Some(ret_i32(urlmon_private_parse_iuri(
+            st, a.rcx, a.u32(1u64), a.u32(2u64), a.r9, a.u32(4u64), a.arg(5u64),
+        )))
+        118u32 => .Some(ret_i32(urlmon_register_bsc(mut st, a.rcx, a.rdx, a.r8)))
+        119u32 => .Some(ret_i32(urlmon_register_format_enumerator(mut st, a.rcx, a.rdx)))
+        120u32 => .Some(ret_i32(urlmon_register_media_type_class(
+            mut st, a.rcx, a.u32(1u64), a.r8, a.r9, a.u32(4u64),
+        )))
+        121u32 => .Some(ret_i32(urlmon_register_media_types(a.u32(0u64), a.rdx, a.r8)))
+        122u32 => {
+            urlmon_release_bind_info(mut st, a.rcx)
+            .Some(0u64)
+        }
+        123u32 => .Some(ret_i32(urlmon_revoke_bsc(mut st, a.rcx, a.rdx)))
+        124u32 => .Some(ret_i32(urlmon_revoke_format_enumerator(mut st, a.rcx)))
+        125u32 => .Some(ret_i32(urlmon_set_software_update_ad_state(
+            mut st, a.rcx, a.u32(1u64), a.u32(2u64), a.u32(3u64),
+        )))
+        126u32 => .Some(ret_i32(WIN32_FALSE))
+        127u32 => .Some(ret_i32(urlmon_download_a(mut st, a.rcx, a.rdx, a.r9)))
+        128u32 => .Some(ret_i32(urlmon_download_w(mut st, a.rcx, a.rdx, a.r9)))
+        129u32 => .Some(ret_i32(urlmon_open_pull_stream_a(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9)))
+        130u32 => .Some(ret_i32(urlmon_open_pull_stream_w(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9)))
+        131u32 => .Some(ret_i32(urlmon_open_stream_a(mut st, a.rdx, a.r9)))
+        132u32 => .Some(ret_i32(urlmon_open_stream_w(mut st, a.rdx, a.r9)))
+        133u32 => .Some(ret_u32(urlmon_build_version()))
+        134u32 => .Some(ret_i32(urlmon_get_session_option(st, a.u32(0u64), a.rdx, a.u32(2u64), a.r9)))
+        135u32 => .Some(ret_i32(urlmon_set_session_option(mut st, a.u32(0u64), a.rdx, a.u32(2u64))))
+        136u32 => .Some(ret_i32(urlmon_write_hit_logging(a.rcx)))
+        137u32 => .Some(ret_i32(urlmon_zones_reinit(mut st)))
+        138u32 => .Some(urlmon_wine_get_canonicalized_uri(mut st, a.rcx))
+        // urlmon.dll strictly ordinal-only (139..148)
+        139u32 => .Some(ret_i32(urlmon_is_internet_esc_enabled(mut st))) // #108
+        140u32 => .Some(ret_i32(urlmon_is_protected_mode_url(mut st, a.rcx))) // #111
+        141u32 => .Some(urlmon_log_sqm_bits(mut st, a.u32(0u64), a.u32(1u64))) // #410
+        142u32 => .Some(urlmon_log_sqm_increment(mut st, a.u32(0u64), a.u32(1u64))) // #414
+        143u32 => .Some(urlmon_log_sqm_command(mut st, a.u32(0u64), a.u32(1u64), a.u32(2u64), a.u32(3u64))) // #423
+        144u32 => .Some(urlmon_map_emulation_state(mut st, a.u32(0u64), a.u32(1u64), a.u32(2u64))) // #444
+        145u32 => .Some(ret_i32(urlmon_map_emulation_to_ua(mut st, a.rcx, a.rdx))) // #445
+        146u32 => .Some(urlmon_get_browser_profile(mut st, a.u32(0u64))) // #446
+        147u32 => {
+            urlmon_flush_zones_cache(mut st) // #455
+            .Some(0u64)
+        }
+        _ => .None
+    }
+}
+
+pub fn dispatch_by_id_with_host(
+    mut st: UrlmonHlinkState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if st.destroyed { return .None }
+    if id < 50u32 {
+        dispatch_band_0(mut st, id, a)
+    } else if id < 100u32 {
+        dispatch_band_1(mut st, id, a)
+    } else {
+        dispatch_band_2(mut st, id, a)
+    }
+}
+
+pub fn dispatch_by_id(
+    mut st: UrlmonHlinkState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { UrlmonHlinkHost.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+pub fn dispatch_com_slot_with_host(
+    mut st: UrlmonHlinkState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if st.destroyed { return .None }
+    if slot < COM_URI_FAC_BASE { return dispatch_uri_slot(mut st, slot - COM_URI_BASE, a) }
+    if slot < COM_BUILDER_BASE { return dispatch_uri_factory_slot(mut st, slot - COM_URI_FAC_BASE, a) }
+    if slot < COM_BINDCTX_BASE { return dispatch_uri_builder_slot(mut st, slot - COM_BUILDER_BASE, a) }
+    if slot < COM_BSC_BASE { return dispatch_bindctx_slot(mut st, slot - COM_BINDCTX_BASE, a) }
+    if slot < COM_BSC_SP_BASE { return dispatch_bsc_slot(mut st, slot - COM_BSC_BASE, a) }
+    if slot < COM_BSC_BI_BASE { return dispatch_bsc_sp_slot(mut st, slot - COM_BSC_SP_BASE, a) }
+    if slot < COM_FMTENUM_BASE { return dispatch_bsc_bi_slot(mut st, slot - COM_BSC_BI_BASE, a) }
+    if slot < COM_SESSION_BASE { return dispatch_fmtenum_slot(mut st, slot - COM_FMTENUM_BASE, a) }
+    if slot < COM_FPROT_BASE { return dispatch_session_slot(mut st, slot - COM_SESSION_BASE, a) }
+    if slot < COM_FPROT_BI_BASE { return dispatch_fprot_slot(mut st, slot - COM_FPROT_BASE, a) }
+    if slot < COM_FPROT_SINK_BASE { return dispatch_fprot_bi_slot(mut st, slot - COM_FPROT_BI_BASE, a) }
+    if slot < COM_FPROT_SP_BASE { return dispatch_fprot_sink_slot(mut st, slot - COM_FPROT_SINK_BASE, a) }
+    if slot < COM_FPROT_PRI_BASE { return dispatch_fprot_sp_slot(mut st, slot - COM_FPROT_SP_BASE, a) }
+    if slot < COM_ZONEMGR_BASE { return dispatch_fprot_pri_slot(mut st, slot - COM_FPROT_PRI_BASE, a) }
+    if slot < COM_URLMK_BASE { return dispatch_zone_mgr_slot(mut st, slot - COM_ZONEMGR_BASE, a) }
+    if slot < COM_URLMK_UC_BASE { return dispatch_urlmk_slot(mut st, slot - COM_URLMK_BASE, a) }
+    if slot < COM_URLMK_CF_BASE { return dispatch_urlmk_uc_slot(mut st, slot - COM_URLMK_UC_BASE, a) }
+    if slot < COM_FSTM_BASE { return dispatch_urlmk_cf_slot(mut st, slot - COM_URLMK_CF_BASE, a) }
+    if slot < COM_BINDING_BASE { return dispatch_fstm_slot(mut st, slot - COM_FSTM_BASE, a) }
+    if slot < COM_SBC_BASE { return dispatch_binding_slot(mut st, slot - COM_BINDING_BASE, a) }
+    if slot < COM_FILEMK_BASE { return dispatch_sbc_slot(mut st, slot - COM_SBC_BASE, a) }
+    if slot < COM_HLINK_BASE { return dispatch_filemk_slot(mut st, slot - COM_FILEMK_BASE, a) }
+    if slot < COM_HLINK_PS_BASE { return dispatch_hlink_slot(mut st, slot - COM_HLINK_BASE, a) }
+    if slot < COM_HLINK_DO_BASE { return dispatch_hlink_ps_slot(mut st, slot - COM_HLINK_PS_BASE, a) }
+    if slot < COM_ENUMHL_BASE { return dispatch_hlink_do_slot(mut st, slot - COM_HLINK_DO_BASE, a) }
+    if slot < COM_BROWSE_BASE { return dispatch_enumhl_slot(mut st, slot - COM_ENUMHL_BASE, a) }
+    if slot < COM_EXT_BASE { return dispatch_browse_slot(mut st, slot - COM_BROWSE_BASE, a) }
+    if slot < COM_EXT_AUTH_BASE { return dispatch_ext_slot(mut st, slot - COM_EXT_BASE, a) }
+    if slot < COM_EXT_HTTP_BASE { return dispatch_ext_auth_slot(mut st, slot - COM_EXT_AUTH_BASE, a) }
+    if slot < COM_HLCF_BASE { return dispatch_ext_http_slot(mut st, slot - COM_EXT_HTTP_BASE, a) }
+    if slot < (COM_HLCF_BASE + COM_HLCF_COUNT) { return dispatch_hlcf_slot(mut st, slot - COM_HLCF_BASE, a) }
+    .None
+}
+
+pub fn dispatch_va_at_with_host(
+    mut st: UrlmonHlinkState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut st, id, a)
+    }
+    if com_slot_from_va_at(base, stride, va) is .Some(slot) {
+        return dispatch_com_slot_with_host(mut st, slot, a)
+    }
+    .None
+}
+
+pub fn dispatch_va_at(
+    mut st: UrlmonHlinkState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { UrlmonHlinkHost.Unavailable } {
+        dispatch_va_at_with_host(mut st, base, stride, va, a)
+    }
+}
+
+pub fn dispatch_va_with_host(
+    mut st: UrlmonHlinkState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let base = st.dispatch_base
+    let stride = st.dispatch_stride
+    dispatch_va_at_with_host(mut st, base, stride, va, a)
+}
+
+pub fn dispatch_va(
+    mut st: UrlmonHlinkState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { UrlmonHlinkHost.Unavailable } {
+        dispatch_va_with_host(mut st, va, a)
+    }
+}
+
+pub fn dispatch_token_with_host(
+    mut st: UrlmonHlinkState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    dispatch_va_with_host(mut st, token, a)
+}
+
+pub fn dispatch_token(
+    mut st: UrlmonHlinkState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, token, a)
+}
+
+pub fn dispatch_host_call_with_host(
+    mut st: UrlmonHlinkState,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    dispatch_va_with_host(mut st, va, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}
+
+pub fn dispatch_host_call(
+    mut st: UrlmonHlinkState,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, va, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}
+
+pub fn dispatch_by_dll_name_with_host(
+    mut st: UrlmonHlinkState,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let .Some(id) = export_id_by_dll_name(dll, name) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+pub fn dispatch_by_dll_name(
+    mut st: UrlmonHlinkState,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { UrlmonHlinkHost.Unavailable } {
+        dispatch_by_dll_name_with_host(mut st, dll, name, a)
+    }
+}
+
+pub fn dispatch_by_name_with_host(
+    mut st: UrlmonHlinkState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+pub fn dispatch_by_name(
+    mut st: UrlmonHlinkState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { UrlmonHlinkHost.Unavailable } {
+        dispatch_by_name_with_host(mut st, name, a)
+    }
+}

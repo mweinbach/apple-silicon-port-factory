@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/url.rs (adapted from Wine 11.23 /
+// 12.0-rc2 dlls/url/url_main.c and dlls/url/url.spec).
+// Copyright 2006 Alexandre Julliard, and the Wine project authors.
+
+/// `url.dll`: Internet Shortcut & URL Translation Shell Extension DLL
+/// (`21` exports). Shares `translate_url_str` with `hlink!HlinkTranslateURL`.
+namespace win32_urlmon_hlink_ext
+
+/// Return `true` when `scheme` matches RFC 3986 `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`.
+pub fn is_valid_rfc3986_scheme(scheme: str) -> bool {
+    if scheme.is_empty() || !is_ascii_alpha(scheme.byte(0u64)) { return false }
+    for i in 1u64..scheme.len() {
+        let b = scheme.byte(i)
+        if !is_ascii_alnum(b) && b != '+' && b != '-' && b != '.' { return false }
+    }
+    true
+}
+
+/// Translate a URL string according to `TRANSLATEURL_FL_*`.
+/// Returns `.Some(translated)` for `S_OK`, `.None` for `S_FALSE`, or fails with `HrError`.
+pub fn translate_url_str(input: str, flags: u32) -> Option<str> fails { HrError } {
+    if (flags & (ALL_TRANSLATEURL_FLAGS ^ 0xFFFF_FFFFu32)) != 0u32 {
+        fail .Hr(E_FLAGS)
+    }
+    let trimmed = input.trim()
+    if trimmed.is_empty() {
+        fail .Hr(URL_E_INVALID_SYNTAX)
+    }
+    if find_byte(trimmed, ':') is .Some(colon_idx) {
+        let scheme = trimmed[0u64..colon_idx]
+        if is_valid_rfc3986_scheme(scheme) && colon_idx >= 2u64 {
+            return .None
+        }
+        if colon_idx == 1u64 && (colon_idx + 1u64) < trimmed.len() {
+            let next = trimmed.byte(colon_idx + 1u64)
+            if next == '\\' || next == '/' {
+                if (flags & TRANSLATEURL_FL_GUESS_PROTOCOL) != 0u32 {
+                    let norm = trimmed.replace("\\", "/")
+                    return .Some("file:///$norm")
+                }
+                return .None
+            }
+        }
+    }
+    if trimmed.starts_with(r"\\") {
+        if (flags & TRANSLATEURL_FL_GUESS_PROTOCOL) != 0u32 {
+            let i: u64 = 0u64
+            while i < trimmed.len() && trimmed.byte(i) == '\\' { i += 1u64 }
+            let rest = trimmed[i..trimmed.len()].clone()
+            let norm = rest.replace("\\", "/")
+            return .Some("file://$norm")
+        }
+        return .None
+    }
+    if (flags & TRANSLATEURL_FL_GUESS_PROTOCOL) != 0u32 {
+        if starts_with_ci(trimmed, "ftp.") { return .Some("ftp://$trimmed") }
+        if starts_with_ci(trimmed, "gopher.") { return .Some("gopher://$trimmed") }
+        if starts_with_ci(trimmed, "www.") { return .Some("http://$trimmed") }
+        if contains_byte(trimmed, '@') && !contains_byte(trimmed, '/') && !contains_byte(trimmed, '\\') {
+            return .Some("mailto:$trimmed")
+        }
+        if (flags & TRANSLATEURL_FL_USE_DEFAULT_PROTOCOL) != 0u32 || contains_byte(trimmed, '.') {
+            return .Some("http://$trimmed")
+        }
+        return .None
+    }
+    if (flags & TRANSLATEURL_FL_USE_DEFAULT_PROTOCOL) != 0u32 {
+        return .Some("http://$trimmed")
+    }
+    .None
+}
+
+pub fn url_add_mime_file_types_ps() -> u64 { 0u64 }
+pub fn url_noop_void() -> u64 { 0u64 }
+pub fn url_telnet_protocol_handler() -> u64 { ret_i32(E_NOTIMPL) }
+
+pub fn url_inet_is_offline() -> u64 needs { UrlmonHlinkHost } {
+    ret_bool(UrlmonHlinkHost.sh_is_global_offline())
+}
+
+pub fn url_translate_a(
+    mut st: UrlmonHlinkState,
+    pcsz_url: u64,
+    dw_in_flags: u32,
+    ppsz_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if ppsz_out == 0u64 { return E_INVALIDARG }
+    write_null_out(ppsz_out)
+    let .Some(s) = read_ansi_z_opt(pcsz_url, DEFAULT_MAX_STR_LEN) else { return E_INVALIDARG }
+    let translated_opt = translate_url_str(s, dw_in_flags) catch { HrError.Hr(hr) => return hr }
+    let .Some(translated) = translated_opt else { return S_FALSE }
+    let raw = std.bytes.of_str(translated)
+    let mem = alloc_local(mut st, LMEM_FIXED, raw.len() + 1u64)
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    wr_bytes(mem, raw.view_of())
+    wr_u8(mem + raw.len(), 0u8)
+    wr_u64(ppsz_out, mem)
+    S_OK
+}
+
+pub fn url_translate_w(
+    mut st: UrlmonHlinkState,
+    pcsz_url: u64,
+    dw_in_flags: u32,
+    ppsz_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if ppsz_out == 0u64 { return E_INVALIDARG }
+    write_null_out(ppsz_out)
+    let .Some(s) = read_wide_z_opt(pcsz_url) else { return E_INVALIDARG }
+    let translated_opt = translate_url_str(s, dw_in_flags) catch { HrError.Hr(hr) => return hr }
+    let .Some(translated) = translated_opt else { return S_FALSE }
+    let wide = str_to_wunits_z(translated)
+    let raw = wunits_to_le_bytes(wide.view_of())
+    let mem = alloc_local(mut st, LMEM_FIXED, raw.len())
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    wr_bytes(mem, raw.view_of())
+    wr_u64(ppsz_out, mem)
+    S_OK
+}
+
+pub fn url_assoc_dialog_a(
+    pcsz_a: u64,
+    pcsz_b: u64,
+    psz_app_buf: u64,
+    uc_app_buf_len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pcsz_a == 0u64 || pcsz_b == 0u64 { return E_INVALIDARG }
+    if psz_app_buf != 0u64 && uc_app_buf_len > 0u32 { wr_u8(psz_app_buf, 0u8) }
+    E_NOTIMPL
+}
+
+pub fn url_assoc_dialog_w(
+    pcsz_a: u64,
+    pcsz_b: u64,
+    psz_app_buf: u64,
+    uc_app_buf_len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pcsz_a == 0u64 || pcsz_b == 0u64 { return E_INVALIDARG }
+    if psz_app_buf != 0u64 && uc_app_buf_len > 0u32 { wr_u16(psz_app_buf, 0u16) }
+    E_NOTIMPL
+}

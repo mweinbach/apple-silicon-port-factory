@@ -1,0 +1,450 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/urlmon/{features,session,browser}.rs
+// (adapted from Wine 12.0-rc2 dlls/urlmon/{internet,sec_mgr,session,urlmon_main}.c).
+// Copyright 2000 Patrik Stridvall, 2004 Huw D M Davies, 2004-2006 Jacek Caban
+// for CodeWeavers, 2009 Detlef Riekenberg, 2011 Thomas Mullaly,
+// and the Wine project authors.
+
+/// Feature control (`CoInternetIsFeatureEnabled*`, `CoInternetSetFeatureEnabled`,
+/// `#108`, `#455`), session options & user-agent (`UrlMkGetSessionOption`,
+/// `UrlMkSetSessionOption`, `#445`), and browser/logging private entry points
+/// (`#410`, `#414`, `#423`, `#444`, `#446`, `IsLoggingEnabledA/W`,
+/// `WriteHitLogging`, `ShouldShowIntranetWarningSecband`, `GetIUriPriv`).
+namespace win32_urlmon_hlink_ext
+
+priv fn feature_info(index: u32) -> Option<(str, bool)> {
+    match index {
+        0u32 => .Some(("FEATURE_OBJECT_CACHING", true))
+        1u32 => .Some(("FEATURE_ZONE_ELEVATION", false))
+        2u32 => .Some(("FEATURE_MIME_HANDLING", false))
+        3u32 => .Some(("FEATURE_MIME_SNIFFING", false))
+        4u32 => .Some(("FEATURE_WINDOW_RESTRICTIONS", false))
+        5u32 => .Some(("FEATURE_WEBOC_POPUPMANAGEMENT", false))
+        6u32 => .Some(("FEATURE_BEHAVIORS", true))
+        7u32 => .Some(("FEATURE_DISABLE_MK_PROTOCOL", true))
+        8u32 => .Some(("FEATURE_LOCALMACHINE_LOCKDOWN", false))
+        9u32 => .Some(("FEATURE_SECURITYBAND", false))
+        10u32 => .Some(("FEATURE_RESTRICT_ACTIVEXINSTALL", false))
+        11u32 => .Some(("FEATURE_VALIDATE_NAVIGATE_URL", false))
+        12u32 => .Some(("FEATURE_RESTRICT_FILEDOWNLOAD", false))
+        13u32 => .Some(("FEATURE_ADDON_MANAGEMENT", false))
+        14u32 => .Some(("FEATURE_PROTOCOL_LOCKDOWN", false))
+        15u32 => .Some(("FEATURE_HTTP_USERNAME_PASSWORD_DISABLE", false))
+        16u32 => .Some(("FEATURE_SAFE_BINDTOOBJECT", false))
+        17u32 => .Some(("FEATURE_UNC_SAVEDFILECHECK", false))
+        18u32 => .Some(("FEATURE_GET_URL_DOM_FILEPATH_UNENCODED", true))
+        19u32 => .Some(("FEATURE_TABBED_BROWSING", false))
+        20u32 => .Some(("FEATURE_SSLUX", false))
+        21u32 => .Some(("FEATURE_DISABLE_NAVIGATION_SOUNDS", false))
+        22u32 => .Some(("FEATURE_DISABLE_LEGACY_COMPRESSION", true))
+        23u32 => .Some(("FEATURE_FORCE_ADDR_AND_STATUS", false))
+        24u32 => .Some(("FEATURE_XMLHTTP", true))
+        25u32 => .Some(("FEATURE_DISABLE_TELNET_PROTOCOL", false))
+        26u32 => .Some(("FEATURE_FEEDS", false))
+        27u32 => .Some(("FEATURE_BLOCK_INPUT_PROMPTS", false))
+        _ => .None
+    }
+}
+
+priv fn load_feature_reg(name: str, default_val: bool) -> bool needs { UrlmonHlinkHost } {
+    let prefix = r"Software\Microsoft\Internet Explorer\Main\FeatureControl"
+    let key = "$prefix\\$name"
+    let exe = UrlmonHlinkHost.module_exe_name()
+    let roots: [u64; 2] = [HKCU, HKLM]
+    for i in 0u64..2u64 {
+        let root = roots[i]
+        if exe is .Some(proc_name) {
+            if (try reg_dword(root, key, proc_name)) is .Ok(.Some(v)) {
+                return v == 1u32
+            }
+        }
+        if (try reg_dword(root, key, "*")) is .Ok(.Some(v)) {
+            return v == 1u32
+        }
+    }
+    default_val
+}
+
+pub fn urlmon_is_internet_esc_enabled(mut st: UrlmonHlinkState) -> i32 needs { UrlmonHlinkHost } {
+    if st.esc_cached < 0i8 {
+        let val = match try reg_dword(HKCU, ZONE_MAP_REG_ROOT, "IEHarden") {
+            .Ok(.Some(v)) => v != 0u32
+            _ => false
+        }
+        st.esc_cached = if val { 1i8 } else { 0i8 }
+    }
+    if st.esc_cached != 0i8 { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+pub fn urlmon_flush_zones_cache(mut st: UrlmonHlinkState) {
+    st.esc_cached = -1i8
+}
+
+pub fn urlmon_is_feature_enabled(
+    mut st: UrlmonHlinkState,
+    feature: u32,
+    flags: u32,
+) -> i32 needs { UrlmonHlinkHost } {
+    let .Some((name, def_val)) = feature_info(feature) else { return E_FAIL }
+    if flags != FEATURE_ON_PROCESS { return E_NOTIMPL }
+    let idx = feature.to_u64()
+    let cached = st.feature_flags[idx]
+    let enabled = if cached >= 0i8 {
+        cached != 0i8
+    } else {
+        let init = load_feature_reg(name, def_val)
+        st.feature_flags[idx] = if init { 1i8 } else { 0i8 }
+        init
+    }
+    if enabled { S_OK } else { S_FALSE }
+}
+
+pub fn urlmon_set_feature_enabled(
+    mut st: UrlmonHlinkState,
+    feature: u32,
+    flags: u32,
+    enable: i32,
+) -> i32 {
+    if feature.to_u64() >= FEATURE_COUNT { return E_FAIL }
+    if flags != FEATURE_ON_PROCESS { return E_NOTIMPL }
+    st.feature_flags[feature.to_u64()] = if enable != WIN32_FALSE { 1i8 } else { 0i8 }
+    S_OK
+}
+
+priv fn feature_policy(
+    mut st: UrlmonHlinkState,
+    feature: u32,
+    flags: u32,
+    url_va: u64,
+    manager_va: u64,
+    zone_elev: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if manager_va == 0u64 || url_va == 0u64 {
+        return urlmon_is_feature_enabled(mut st, feature, flags)
+    }
+    let action: u32 = match feature {
+        FEATURE_MIME_SNIFFING => 0x2100u32
+        FEATURE_ZONE_ELEVATION => 0x2101u32
+        FEATURE_WINDOW_RESTRICTIONS => 0x2102u32
+        _ => return urlmon_is_feature_enabled(mut st, feature, flags)
+    }
+    if flags == 1u32 || flags == 8u32 || flags == 16u32 || flags == 32u32 || flags == 64u32 || flags == 128u32 {
+        return E_NOTIMPL
+    }
+    if flags == FEATURE_ON_PROCESS {
+        let r = urlmon_is_feature_enabled(mut st, feature, flags)
+        if r != S_OK { return r }
+    }
+    let pol_va = state_heap_alloc(mut st, 4u64, false)
+    if pol_va == 0u64 { return E_OUTOFMEMORY }
+    wr_u32(pol_va, 3u32)
+    let args: [u64; 8] = [url_va, action.to_u64(), pol_va, 4u64, 0u64, 0u64, 1u64, 0u64]
+    let res = call_com_raw(mut st, manager_va, 7u64, args)
+    let policy = rd_u32(pol_va)
+    state_heap_free(mut st, pol_va)
+    let .Some(rv) = res else { return E_NOTIMPL }
+    let hr = low_u32(rv).cast_signed()
+    if policy == 0u32 && (hr == S_OK || (zone_elev && hr >= 0i32)) { S_FALSE } else { S_OK }
+}
+
+pub fn urlmon_is_feature_enabled_for_url(
+    mut st: UrlmonHlinkState,
+    feature: u32,
+    flags: u32,
+    url_va: u64,
+    manager_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    feature_policy(mut st, feature, flags, url_va, manager_va, false)
+}
+
+pub fn urlmon_is_feature_zone_elevation_enabled(
+    mut st: UrlmonHlinkState,
+    to_va: u64,
+    manager_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    feature_policy(mut st, FEATURE_ZONE_ELEVATION, flags, to_va, manager_va, true)
+}
+
+// ---------------------------------------------------------------------------
+// Session options & user-agent (`urlmon/session.rs` + `urlmon.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn session_url_encoding() -> u32 needs { UrlmonHlinkHost } {
+    let key = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+    let disabled: u32 = if (try reg_dword(HKCU, key, "UrlEncoding")) is .Ok(.Some(v)) {
+        v
+    } else if (try reg_dword(HKLM, key, "UrlEncoding")) is .Ok(.Some(v)) {
+        v
+    } else {
+        0u32
+    }
+    if disabled == 0u32 { URL_ENCODING_ENABLE_UTF8 } else { URL_ENCODING_DISABLE_UTF8 }
+}
+
+priv fn append_post_platform(mut ua: str) needs { UrlmonHlinkHost } {
+    let path = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings\5.0\User Agent\Post Platform"
+    let .Ok(hkey) = (try UrlmonHlinkHost.reg_open_key_w(HKLM, path, KEY_QUERY_VALUE)) else {
+        return
+    }
+    let remaining = sat_sub64(1024u64, win32_rt_base.utf16_code_unit_len(ua) + 2u64)
+    let idx: u32 = 0u32
+    loop {
+        let max_len = sat_sub64(remaining, 2u64)
+        if max_len == 0u64 { break }
+        let .Ok(vname) = (try UrlmonHlinkHost.reg_enum_value_name_w(hkey, idx)) else { break }
+        let ulen = win32_rt_base.utf16_code_unit_len(vname)
+        if ulen > max_len { break }
+        ua.push("; ")
+        ua.push(vname)
+        remaining -= 2u64 + ulen
+        idx += 1u32
+    }
+    let _ = UrlmonHlinkHost.reg_close_key(hkey)
+}
+
+pub fn build_user_agent(st: UrlmonHlinkState, option: u32) -> str needs { UrlmonHlinkHost } {
+    let exact = (option & UAS_EXACTLEGACY) != 0u32
+    let requested = option & (UAS_EXACTLEGACY ^ 0xFFFF_FFFFu32)
+    let quirks = exact && requested == 7u32
+    if requested < 7u32 || (exact && !quirks) {
+        if get_custom_ua(st) is .Some(ua) { return move ua }
+    }
+    let version: u32 = if exact {
+        7u32
+    } else if requested < 7u32 {
+        7u32
+    } else if requested > 11u32 {
+        11u32
+    } else {
+        requested
+    }
+    let moz = if version < 9u32 { "4" } else { "5" }
+    let ua = "Mozilla/$moz.0 ("
+    if version < 11u32 {
+        ua.push("compatible; MSIE ")
+        ua.push(u32_to_dec(version))
+        ua.push(".0; ")
+    }
+    ua.push("Windows NT ")
+    ua.push(u32_to_dec(win32_abi_core.OS_MAJOR))
+    ua.push(".")
+    ua.push(u32_to_dec(win32_abi_core.OS_MINOR))
+    ua.push("; Win64; x64")
+    if !quirks { ua.push("; Trident/7.0") }
+    if version < 9u32 { append_post_platform(mut ua) }
+    if version == 11u32 {
+        ua.push("; rv:11.0) like Gecko")
+    } else {
+        ua.push(")")
+    }
+    move ua
+}
+
+pub fn urlmon_map_emulation_to_ua(
+    mut st: UrlmonHlinkState,
+    mode_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    let ua: str = if get_custom_ua(st) is .Some(v) {
+        move v
+    } else {
+        if mode_va == 0u64 { return E_INVALIDARG }
+        let raw_v = rd_u32(mode_va)
+        let ver: u32 = if raw_v == 5u32 {
+            7u32
+        } else if raw_v >= 7u32 && raw_v <= 11u32 {
+            raw_v
+        } else {
+            return E_FAIL
+        }
+        build_user_agent(st, ver)
+    }
+    let p = alloc_co_wide(mut st, ua)
+    if p == 0u64 { return E_OUTOFMEMORY }
+    wr_u64(out_va, p)
+    S_OK
+}
+
+pub fn urlmon_get_session_option(
+    st: UrlmonHlinkState,
+    option: u32,
+    buf_va: u64,
+    buf_len: u32,
+    out_len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if out_len_va == 0u64 { return E_INVALIDARG }
+    if option == URLMON_OPTION_USERAGENT {
+        let ua = build_user_agent(st, 0u32)
+        let needed = low_u32(ua.len() + 1u64)
+        wr_u32(out_len_va, needed)
+        if needed <= buf_len {
+            if buf_va == 0u64 { return E_INVALIDARG }
+            write_ansi_z_trunc(buf_va, needed.to_u64(), ua)
+        }
+        // Windows/Wine quirk: UrlMkGetSessionOption(USERAGENT) returns E_OUTOFMEMORY.
+        return E_OUTOFMEMORY
+    }
+    if option == URLMON_OPTION_URL_ENCODING {
+        if buf_va == 0u64 || buf_len < 4u32 { return E_INVALIDARG }
+        wr_u32(out_len_va, 4u32)
+        wr_u32(buf_va, session_url_encoding())
+        return S_OK
+    }
+    E_INVALIDARG
+}
+
+pub fn urlmon_set_session_option(
+    mut st: UrlmonHlinkState,
+    option: u32,
+    buf_va: u64,
+    buf_len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if option == URLMON_OPTION_USERAGENT {
+        if buf_va == 0u64 || buf_len == 0u32 { return E_INVALIDARG }
+        let count = buf_len.to_u64()
+        let raw = read_ansi_bytes_z(buf_va, min64(count, DEFAULT_MAX_STR_LEN))
+        if count > DEFAULT_MAX_STR_LEN && raw.len() == DEFAULT_MAX_STR_LEN {
+            return E_INVALIDARG
+        }
+        set_custom_ua(mut st, bytes_to_str_lossy(raw.view_of()))
+        return S_OK
+    }
+    E_INVALIDARG
+}
+
+// ---------------------------------------------------------------------------
+// IE private browser/SQM/logging entry points (`urlmon/browser.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn browser_dispatch(
+    mut st: UrlmonHlinkState,
+    ordinal: u16,
+    bit: u8,
+    disabled: u64,
+    args: [u64],
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let .Some(ptr) = UrlmonHlinkHost.lookup_browser_override(ordinal) else { return disabled }
+    if ptr == 0u64 || is_dispatch_va(ptr) { return disabled }
+    if (st.browser_active_mask & bit) != 0u8 { return disabled }
+    let prev = st.browser_active_mask
+    st.browser_active_mask = prev | bit
+    let res = UrlmonHlinkHost.call_guest(ptr, args) ?? disabled
+    st.browser_active_mask = prev
+    res
+}
+
+pub fn urlmon_log_sqm_bits(mut st: UrlmonHlinkState, id: u32, bits: u32) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let args: [u64; 2] = [id.to_u64(), bits.to_u64()]
+    ret_u32(low_u32(browser_dispatch(mut st, 410u16, 1u8, 0u64, args)))
+}
+
+pub fn urlmon_log_sqm_increment(mut st: UrlmonHlinkState, id: u32, inc: u32) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let args: [u64; 2] = [id.to_u64(), inc.to_u64()]
+    ret_u32(low_u32(browser_dispatch(mut st, 414u16, 2u8, 0u64, args)))
+}
+
+pub fn urlmon_log_sqm_command(mut st: UrlmonHlinkState, a: u32, b: u32, c: u32, d: u32) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let args: [u64; 4] = [a.to_u64(), b.to_u64(), c.to_u64(), d.to_u64()]
+    let _ = browser_dispatch(mut st, 423u16, 4u8, 0u64, args)
+    0u64
+}
+
+pub fn urlmon_map_emulation_state(mut st: UrlmonHlinkState, a: u32, b: u32, c: u32) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let args: [u64; 3] = [a.to_u64(), b.to_u64(), c.to_u64()]
+    ret_u32(low_u32(browser_dispatch(mut st, 444u16, 8u8, 0u64, args)))
+}
+
+pub fn urlmon_get_browser_profile(mut st: UrlmonHlinkState, arg: u32) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let args: [u64; 1] = [arg.to_u64()]
+    ret_u32(low_u32(browser_dispatch(mut st, 446u16, 16u8, ret_i32(E_NOTIMPL), args)))
+}
+
+priv fn read_hit_time(info_va: u64, off: u64) -> Option<Option<u64>> needs { port_guest_mem.GuestMemSys } {
+    let p = info_va + off
+    let y = rd_u16(p)
+    let mo = rd_u16(p + 2u64)
+    let d = rd_u16(p + 6u64)
+    let h = rd_u16(p + 8u64)
+    let mi = rd_u16(p + 10u64)
+    let s = rd_u16(p + 12u64)
+    let ms = rd_u16(p + 14u64)
+    if (y | mo | d | h | mi | s | ms) == 0u16 {
+        return .Some(.None)
+    }
+    match systemtime_to_filetime(y, mo, d, h, mi, s, ms) {
+        .Some(ft) => .Some(.Some(ft))
+        .None => .None
+    }
+}
+
+pub fn urlmon_write_hit_logging(info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if info_va == 0u64 || rd_u32(info_va) != HIT_LOGGING_INFO_SIZE {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(start_opt) = read_hit_time(info_va, 16u64) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(end_opt) = read_hit_time(info_va, 32u64) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if start_opt is .Some(a) && end_opt is .Some(b) && a > b {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    set_last_error(ERROR_NOT_SUPPORTED)
+    WIN32_FALSE
+}
+
+priv fn private_uri_iid() -> Option<Guid> needs { UrlmonHlinkHost } fails { HrError } {
+    let found: Option<Guid> = .None
+    let names = reg_subkeys(HKCR, "Interface")?
+    for i in 0u64..names.len() {
+        let name = names[i]
+        let .Some(id) = parse_braced_guid(name) else { continue }
+        if id == IID_IUNKNOWN || id == IID_IURI || id == IID_IURICONTAINER
+            || id == IID_IURIBUILDERFACTORY || id == GUID_ZERO
+        {
+            continue
+        }
+        if (try reg_text(HKCR, "Interface\\$name", "")) is .Ok(.Some(v)) && v == "IUriPriv" {
+            if found.is_some() { fail .Hr(E_NOINTERFACE) }
+            found = .Some(id)
+        }
+    }
+    found
+}
+
+pub fn urlmon_get_iuri_priv(
+    mut st: UrlmonHlinkState,
+    uri_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    if uri_va == 0u64 { return E_INVALIDARG }
+    if uri_is_native(st, uri_va) { return E_NOTIMPL }
+    let iid_opt = match try private_uri_iid() {
+        .Ok(v) => v
+        .Err(HrError.Hr(hr)) => return hr
+    }
+    let .Some(iid) = iid_opt else { return E_NOTIMPL }
+    let pub_uri = match try call_com_qi_hr(mut st, uri_va, IID_IURI) {
+        .Ok(p) => p
+        .Err(HrError.Hr(hr)) => return hr
+    }
+    let res = try call_com_qi_hr(mut st, pub_uri, iid)
+    call_com_release(mut st, pub_uri)
+    match res {
+        .Ok(iface) => {
+            wr_u64(out_va, iface)
+            S_OK
+        }
+        .Err(HrError.Hr(hr)) => hr
+    }
+}

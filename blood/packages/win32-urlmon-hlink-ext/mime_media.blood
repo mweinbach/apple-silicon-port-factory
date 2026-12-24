@@ -1,0 +1,486 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/urlmon/mime.rs and urlmon/media.rs
+// (adapted from Wine 12.0-rc2 dlls/urlmon/mimefilter.c and dlls/urlmon/binding.c).
+// Copyright 2005-2009 Jacek Caban for CodeWeavers, and the Wine project authors.
+
+/// MIME sniffing (`sniff_mime_from_url`, `detected_mime`), media type format
+/// registration (`RegisterMediaTypes`, `FindMediaType`), bind-context CLSID
+/// overrides (`RegisterMediaTypeClass`, `FindMediaTypeClass`),
+/// `GetClassFileOrMime`, and `CoGetClassObjectFromURL`.
+namespace win32_urlmon_hlink_ext
+
+priv const MIME_PLAIN: str = "text/plain"
+priv const MIME_BINARY: str = "application/octet-stream"
+priv const MIME_HTML: str = "text/html"
+priv const MIME_XML: str = "text/xml"
+priv const REGISTERED_FORMAT_COUNT: u32 = 0x4000u32
+priv const MAX_FORMAT_NAME: u64 = 255u64
+
+priv fn is_mime_token(value: str) -> bool {
+    if value.is_empty() { return false }
+    for i in 0u64..value.len() {
+        let b = value.byte(i)
+        let ok = is_ascii_alnum(b) || b == '!' || b == '#' || b == '$' || b == '%'
+            || b == '&' || b == '\'' || b == '*' || b == '+' || b == '-' || b == '.'
+            || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn media_canonical(name: str) -> str fails { HrError } {
+    let .Some((kind, subtype)) = split_once_byte(name, '/') else { fail .Hr(E_INVALIDARG) }
+    if name.len() > MAX_FORMAT_NAME || !is_mime_token(kind) || !is_mime_token(subtype) {
+        fail .Hr(E_INVALIDARG)
+    }
+    ascii_lower(name)
+}
+
+priv fn registered_mime_for_ext(ext: str) -> Option<str> needs { UrlmonHlinkHost } {
+    if ext.len() > 255u64 || ext.len() < 2u64 || contains_byte(ext, '/') || contains_byte(ext, '\\') {
+        return .None
+    }
+    if has_control_char(ext) { return .None }
+    let .Ok(rv) = (try UrlmonHlinkHost.reg_get_value_w(HKCR, ext, "Content Type", RRF_RT_REG_SZ)) else {
+        return .None
+    }
+    if rv.data.len() < 4u64 || (rv.data.len() % 2u64) != 0u64 || rv.data.len() > 128u64 {
+        return .None
+    }
+    let count = rv.data.len() / 2u64
+    let units: Vec<u16> = Vec.with_capacity(count - 1u64)
+    let last_u = rv.data[(count - 1u64) * 2u64].to_u16() | (rv.data[(count - 1u64) * 2u64 + 1u64].to_u16() << 8u16)
+    if last_u != 0u16 { return .None }
+    for i in 0u64..(count - 1u64) {
+        let u = rv.data[i * 2u64].to_u16() | (rv.data[i * 2u64 + 1u64].to_u16() << 8u16)
+        if u == 0u16 { return .None }
+        units.push(u)
+    }
+    let .Some(name) = wunits_to_str_strict(units.view_of()) else { return .None }
+    if (try media_canonical(name)).is_err() { return .None }
+    .Some(move name)
+}
+
+pub fn sniff_mime_from_url(url: str) -> Option<str> needs { UrlmonHlinkHost } {
+    let end = url.len()
+    for i in 0u64..url.len() {
+        let b = url.byte(i)
+        if b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    let no_qf = url[0u64..end]
+    let .Some(dot) = rfind_byte(no_qf, '.') else { return .None }
+    let ext = ascii_lower(no_qf[dot..no_qf.len()].clone())
+    if registered_mime_for_ext(ext) is .Some(m) { return .Some(move m) }
+    match ext {
+        ".html" | ".htm" => .Some("text/html")
+        ".xml" => .Some("text/xml")
+        ".txt" | ".log" | ".ini" | ".cfg" => .Some("text/plain")
+        ".css" => .Some("text/css")
+        ".js" | ".mjs" => .Some("application/javascript")
+        ".json" => .Some("application/json")
+        ".svg" => .Some("image/svg+xml")
+        ".png" => .Some("image/png")
+        ".jpg" | ".jpeg" => .Some("image/jpeg")
+        ".gif" => .Some("image/gif")
+        ".bmp" => .Some("image/bmp")
+        ".webp" => .Some("image/webp")
+        ".ico" => .Some("image/x-icon")
+        ".tif" | ".tiff" => .Some("image/tiff")
+        ".pdf" => .Some("application/pdf")
+        ".zip" => .Some("application/x-zip-compressed")
+        ".gz" => .Some("application/x-gzip-compressed")
+        ".wav" => .Some("audio/wav")
+        ".mp3" => .Some("audio/mpeg")
+        ".ogg" => .Some("audio/ogg")
+        ".mp4" => .Some("video/mp4")
+        ".avi" => .Some("video/avi")
+        ".wasm" => .Some("application/wasm")
+        ".exe" | ".dll" => .Some("application/x-msdownload")
+        _ => .None
+    }
+}
+
+priv fn is_plain_byte(b: u8) -> bool {
+    b >= ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn sniff_markup(buf: [u8], preferred: Option<str>, plain_prefix: bool) -> Option<str> {
+    let first: Option<str> = .None
+    let n = buf.len()
+    for i in 0u64..n {
+        let b = buf[i]
+        if plain_prefix && !is_plain_byte(b) { break }
+        if b != '<' { continue }
+        let rem = n - i
+        let found: str = if rem >= 6u64
+            && (bytes_eq_ci_at(buf, i, "<html")
+                || bytes_eq_ci_at(buf, i, "<head")
+                || bytes_eq_ci_at(buf, i, "<body"))
+        {
+            MIME_HTML.clone()
+        } else if rem >= 7u64 && bytes_eq_ci_at(buf, i, "<?xml ") {
+            MIME_XML.clone()
+        } else {
+            continue
+        }
+        if preferred.is_none() || preferred == .Some(found.clone()) {
+            return .Some(move found)
+        }
+        if first.is_none() { first = .Some(move found) }
+    }
+    first
+}
+
+priv fn match_signature(buf: [u8]) -> Option<str> {
+    let n = buf.len()
+    if n > 5u64 && bytes_starts_with(buf, r"{\rtf") { return .Some("text/richtext") }
+    if n > 4u64 && bytes_starts_with(buf, ".snd") { return .Some("audio/basic") }
+    if n > 12u64 && bytes_starts_with(buf, "RIFF")
+        && buf[8] == 'W' && buf[9] == 'A' && buf[10] == 'V' && buf[11] == 'E'
+    {
+        return .Some("audio/wav")
+    }
+    if n >= 6u64 && (bytes_eq_ci_at(buf, 0u64, "GIF87a") || bytes_eq_ci_at(buf, 0u64, "GIF89a")) {
+        return .Some("image/gif")
+    }
+    if n > 2u64 && buf[0] == 0xFFu8 && buf[1] == 0xD8u8 { return .Some("image/pjpeg") }
+    if n >= 4u64
+        && ((buf[0] == 'M' && buf[1] == 'M' && buf[2] == 0u8 && buf[3] == '*')
+            || (buf[0] == 'I' && buf[1] == 'I' && buf[2] == '*' && buf[3] == 0xFFu8))
+    {
+        return .Some("image/tiff")
+    }
+    if n > 8u64 && buf[0] == 0x89u8 && buf[1] == 'P' && buf[2] == 'N' && buf[3] == 'G'
+        && buf[4] == '\r' && buf[5] == '\n' && buf[6] == 0x1Au8 && buf[7] == '\n'
+    {
+        return .Some("image/x-png")
+    }
+    if n >= 14u64 && buf[0] == 'B' && buf[1] == 'M'
+        && buf[6] == 0u8 && buf[7] == 0u8 && buf[8] == 0u8 && buf[9] == 0u8
+    {
+        return .Some("image/bmp")
+    }
+    if n > 12u64 && bytes_starts_with(buf, "RIFF")
+        && buf[8] == 'A' && buf[9] == 'V' && buf[10] == 'I' && buf[11] == ' '
+    {
+        return .Some("video/avi")
+    }
+    if n > 4u64 && buf[0] == 0u8 && buf[1] == 0u8 && buf[2] == 1u8
+        && (buf[3] == 0xB3u8 || buf[3] == 0xBAu8)
+    {
+        return .Some("video/mpeg")
+    }
+    if n > 2u64 && buf[0] == '%' && buf[1] == '!' { return .Some("application/postscript") }
+    if n > 4u64 && bytes_starts_with(buf, "%PDF") { return .Some("application/pdf") }
+    if n > 2u64 && buf[0] == 'P' && buf[1] == 'K' { return .Some("application/x-zip-compressed") }
+    if n > 2u64 && buf[0] == 0x1Fu8 && buf[1] == 0x8Bu8 { return .Some("application/x-gzip-compressed") }
+    if n > 4u64 && buf[0] == 0xCAu8 && buf[1] == 0xFEu8 && buf[2] == 0xBAu8 && buf[3] == 0xBEu8 {
+        return .Some("application/java")
+    }
+    if n > 2u64 && buf[0] == 'M' && buf[1] == 'Z' { return .Some("application/x-msdownload") }
+    let check_n = sat_sub64(n, 1u64)
+    let all_plain = for i in 0u64..check_n {
+        if !is_plain_byte(buf[i]) { break false }
+    } else {
+        true
+    }
+    if all_plain { .Some(MIME_PLAIN.clone()) } else { .None }
+}
+
+priv fn is_known_mime(name: str) -> bool {
+    match name {
+        "text/html" | "text/xml" | "text/plain" | "text/richtext"
+        | "application/octet-stream" | "application/postscript" | "application/pdf"
+        | "application/x-zip-compressed" | "application/x-gzip-compressed"
+        | "application/java" | "application/x-msdownload"
+        | "audio/basic" | "audio/wav"
+        | "image/gif" | "image/pjpeg" | "image/tiff" | "image/x-png" | "image/bmp"
+        | "video/avi" | "video/mpeg" => true
+        _ => false
+    }
+}
+
+priv fn sniff_buffer(buf: [u8], proposed_in: Option<str>) -> str {
+    let proposed: Option<str> = match proposed_in {
+        .Some(m) if m != MIME_PLAIN && m != MIME_BINARY => .Some(m.clone())
+        _ => .None
+    }
+    let markup_hint: Option<str> = match proposed {
+        .Some(m) if m == MIME_HTML || m == MIME_XML => .Some(m.clone())
+        _ => .None
+    }
+    if proposed.is_none() || markup_hint.is_some() {
+        if sniff_markup(buf, clone_opt_str(markup_hint), false) is .Some(m) { return move m }
+    } else if proposed is .Some(name) {
+        if !is_known_mime(name) { return name.clone() }
+    }
+    if match_signature(buf) is .Some(name) {
+        if name == MIME_PLAIN { return markup_hint ?? MIME_PLAIN.clone() }
+        return move name
+    }
+    if proposed is .Some(hint) {
+        if sniff_markup(buf, .None, true).is_some() { return MIME_PLAIN.clone() }
+        return hint.clone()
+    }
+    MIME_BINARY.clone()
+}
+
+priv fn strip_mime_params(s: str) -> str {
+    match find_byte(s, ';') {
+        .Some(i) => s[0u64..i].clone()
+        .None => s.clone()
+    }
+}
+
+pub fn detected_mime(
+    url_opt: Option<str>,
+    has_buf: bool,
+    buf: [u8],
+    proposed_opt: Option<str>,
+) -> str needs { UrlmonHlinkHost } fails { HrError } {
+    if has_buf && buf.len() > 0u64 {
+        let found = sniff_buffer(buf, clone_opt_str(proposed_opt))
+        if found == MIME_PLAIN || found == MIME_BINARY {
+            if url_opt is .Some(u) {
+                if sniff_mime_from_url(u) is .Some(m) && !is_known_mime(m) {
+                    return move m
+                }
+            }
+        }
+        return strip_mime_params(found)
+    }
+    if proposed_opt is .Some(name) {
+        return strip_mime_params(name)
+    }
+    if has_buf { fail .Hr(E_FAIL) }
+    if url_opt is .Some(u) {
+        if sniff_mime_from_url(u) is .Some(m) { return move m }
+    }
+    fail .Hr(E_FAIL)
+}
+
+// ---------------------------------------------------------------------------
+// Media type registration & CLSID lookup (`urlmon/media.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn read_media_name(ptr: u64) -> str needs { port_guest_mem.GuestMemSys } fails { HrError } {
+    if ptr == 0u64 { fail .Hr(E_INVALIDARG) }
+    let bytes = read_ansi_bytes_z(ptr, MAX_FORMAT_NAME + 1u64)
+    if bytes.len() > MAX_FORMAT_NAME { fail .Hr(E_INVALIDARG) }
+    media_canonical(bytes_to_str_lossy(bytes.view_of()))?
+}
+
+priv fn read_media_names(count: u32, input_va: u64) -> Vec<str> needs { port_guest_mem.GuestMemSys } fails { HrError } {
+    if count == 0u32 || input_va == 0u64 || count > REGISTERED_FORMAT_COUNT {
+        fail .Hr(E_INVALIDARG)
+    }
+    let out: Vec<str> = Vec.with_capacity(count.to_u64())
+    for i in 0u64..count.to_u64() {
+        let p = rd_u64(input_va + i * 8u64)
+        out.push(read_media_name(p)?)
+    }
+    move out
+}
+
+pub fn urlmon_register_media_types(
+    count: u32,
+    input_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    let list = read_media_names(count, input_va) catch {
+        HrError.Hr(hr) => return hr
+    }
+    let formats: Vec<u16> = Vec.with_capacity(list.len())
+    for i in 0u64..list.len() {
+        let name = list[i]
+        let fmt = UrlmonHlinkHost.global_find_atom_w(name)
+        if fmt == 0u16 {
+            let val = UrlmonHlinkHost.register_clipboard_format_w(name)
+            if val < 0xC000u32 || val > 0xFFFFu32 { return E_OUTOFMEMORY }
+            fmt = low_u16(val.to_u64())
+        }
+        formats.push(fmt)
+    }
+    for i in 0u64..formats.len() {
+        wr_u16(out_va + i * 2u64, formats[i])
+    }
+    S_OK
+}
+
+pub fn urlmon_find_media_type(
+    input_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    let name = read_media_name(input_va) catch { HrError.Hr(hr) => return hr }
+    let fmt = UrlmonHlinkHost.global_find_atom_w(name)
+    if fmt < 0xC000u16 { return DV_E_CLIPFORMAT }
+    wr_u16(out_va, fmt)
+    S_OK
+}
+
+pub fn urlmon_register_media_type_class(
+    mut st: UrlmonHlinkState,
+    ctx_va: u64,
+    count: u32,
+    input_va: u64,
+    classes_va: u64,
+    reserved: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ctx_va == 0u64 || classes_va == 0u64 || reserved != 0u32 { return E_INVALIDARG }
+    let list = read_media_names(count, input_va) catch {
+        HrError.Hr(hr) => return hr
+    }
+    let .Some(root_va) = bindctx_resolve_local(st, ctx_va) else { return E_NOINTERFACE }
+    let .Some(entry) = st.bind_ctxs.remove(root_va) else { return E_NOINTERFACE }
+    for i in 0u64..list.len() {
+        entry.media_classes.insert(list[i].clone(), rd_guid(classes_va + i * 16u64))
+    }
+    st.bind_ctxs.insert(root_va, move entry)
+    S_OK
+}
+
+priv fn registry_media_class(name: str) -> Guid needs { UrlmonHlinkHost } fails { HrError } {
+    let key = "$MIME_DB_ROOT\\$name"
+    let rv = UrlmonHlinkHost.reg_get_value_w(HKCR, key, "CLSID", RRF_RT_REG_SZ) catch {
+        Win32Error.Code(c) => {
+            if c == ERROR_PATH_NOT_FOUND || c == ERROR_FILE_NOT_FOUND { fail .Hr(REGDB_E_CLASSNOTREG) }
+            fail .Hr(E_FAIL)
+        }
+    }
+    if rv.data.len() != 78u64 { fail .Hr(E_FAIL) }
+    if rv.data[76] != 0u8 || rv.data[77] != 0u8 { fail .Hr(E_FAIL) }
+    let units: Vec<u16> = Vec.with_capacity(38u64)
+    for i in 0u64..38u64 {
+        units.push(rv.data[i * 2u64].to_u16() | (rv.data[i * 2u64 + 1u64].to_u16() << 8u16))
+    }
+    let .Some(val) = wunits_to_str_strict(units.view_of()) else { fail .Hr(E_FAIL) }
+    let .Some(g) = parse_braced_guid(val) else { fail .Hr(E_FAIL) }
+    g
+}
+
+pub fn media_find_class(
+    st: UrlmonHlinkState,
+    ctx_va: u64,
+    name: str,
+) -> Guid needs { UrlmonHlinkHost } fails { HrError } {
+    if ctx_va != 0u64 {
+        let .Some(root_va) = bindctx_resolve_local(st, ctx_va) else { fail .Hr(E_NOINTERFACE) }
+        if st.bind_ctxs.get_view(root_va) is .Some(entry) {
+            if entry.media_classes.lookup(name) is .Some(g) { return g }
+        }
+    }
+    registry_media_class(name)?
+}
+
+pub fn urlmon_find_media_type_class(
+    st: UrlmonHlinkState,
+    ctx_va: u64,
+    input_va: u64,
+    out_va: u64,
+    reserved: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if ctx_va == 0u64 || out_va == 0u64 || reserved != 0u32 { return E_INVALIDARG }
+    let name = read_media_name(input_va) catch { HrError.Hr(hr) => return hr }
+    match try media_find_class(st, ctx_va, name) {
+        .Ok(g) => {
+            wr_guid(out_va, g)
+            S_OK
+        }
+        .Err(HrError.Hr(hr)) => hr
+    }
+}
+
+pub fn urlmon_get_class_file_or_mime(
+    st: UrlmonHlinkState,
+    ctx_va: u64,
+    filename_va: u64,
+    buf_va: u64,
+    size: u32,
+    mime_va: u64,
+    reserved: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if out_va == 0u64 || reserved != 0u32 || (buf_va == 0u64 && size != 0u32)
+        || (filename_va == 0u64 && mime_va == 0u64 && size == 0u32)
+    {
+        return E_INVALIDARG
+    }
+    let bytes: Vec<u8> = if size != 0u32 { rd_bytes(buf_va, size.to_u64()) } else { [] }
+    if bytes.len() >= 8u64 && bytes[0] == 0xD0u8 && bytes[1] == 0xCFu8 && bytes[2] == 0x11u8
+        && bytes[3] == 0xE0u8 && bytes[4] == 0xA1u8 && bytes[5] == 0xB1u8
+        && bytes[6] == 0x1Au8 && bytes[7] == 0xE1u8
+    {
+        return E_NOTIMPL
+    }
+    let fname_opt = read_wide_z_opt(filename_va)
+    let prop_opt = read_wide_z_opt(mime_va)
+    let det = detected_mime(fname_opt, buf_va != 0u64, bytes.view_of(), prop_opt) catch {
+        HrError.Hr(hr) => return hr
+    }
+    let canon = media_canonical(det) catch { HrError.Hr(hr) => return hr }
+    match try media_find_class(st, ctx_va, canon) {
+        .Ok(g) => {
+            wr_guid(out_va, g)
+            S_OK
+        }
+        .Err(HrError.Hr(hr)) => hr
+    }
+}
+
+pub fn urlmon_co_get_class_object_from_url(
+    mut st: UrlmonHlinkState,
+    clsid_va: u64,
+    code_url_va: u64,
+    ver_ms: u32,
+    ver_ls: u32,
+    mime_va: u64,
+    ctx_va: u64,
+    clsctx: u32,
+    reserved: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    let .Some(class_in) = rd_guid_opt(clsid_va) else { return E_INVALIDARG }
+    let .Some(iid) = rd_guid_opt(iid_va) else { return E_INVALIDARG }
+    if reserved != 0u64 || ctx_va == 0u64 || code_url_va == 0u64 { return E_INVALIDARG }
+    if clsctx != CLSCTX_INPROC_SERVER { return E_NOINTERFACE }
+    if ver_ms != 0u32 || ver_ls != 0u32 { return INET_E_CODE_INSTALL_SUPPRESSED }
+    let .Ok(loc) = (try parse_uri(read_wide_z(code_url_va), 0u32)) else {
+        return INET_E_INVALID_URL
+    }
+    let valid_loc = if loc.scheme == URL_SCHEME_HTTP || loc.scheme == URL_SCHEME_HTTPS {
+        loc.host.is_some() && loc.user_info.is_none()
+    } else if loc.scheme == URL_SCHEME_FILE {
+        (try local_file_path(loc)).is_ok()
+    } else {
+        false
+    }
+    if !valid_loc { return INET_E_INVALID_URL }
+    let class = class_in
+    if class == GUID_ZERO {
+        if mime_va == 0u64 { return E_INVALIDARG }
+        let name = media_canonical(read_wide_z(mime_va)) catch { HrError.Hr(hr) => return hr }
+        let .Ok(found_g) = (try media_find_class(st, ctx_va, name)) else { return E_NOINTERFACE }
+        if found_g == GUID_ZERO { return E_NOINTERFACE }
+        class = found_g
+    }
+    let .Some(factory) = UrlmonHlinkHost.find_registered_class_object(class, CLSCTX_INPROC_SERVER) else {
+        return INET_E_CODE_INSTALL_SUPPRESSED
+    }
+    let res = try call_com_qi_hr(mut st, factory, iid)
+    call_com_release(mut st, factory)
+    match res {
+        .Ok(iface) => {
+            wr_u64(out_va, iface)
+            S_OK
+        }
+        .Err(HrError.Hr(hr)) => hr
+    }
+}

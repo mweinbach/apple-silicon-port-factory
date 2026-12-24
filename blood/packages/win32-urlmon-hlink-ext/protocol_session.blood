@@ -1,0 +1,1145 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/urlmon/protocol.rs,
+// crates/win32-rt/src/misc/urlmon/file_protocol.rs, and
+// crates/win32-rt/src/misc/urlmon.rs (IInternetSession).
+// Adapted from Wine 12.0-rc2 dlls/urlmon/internet.c (Copyright 2005 Jacek Caban,
+// 2011 Thomas Mullaly), dlls/urlmon/sec_mgr.c (Copyright 2004 Huw D M Davies,
+// 2004 Jacek Caban, 2009 Detlef Riekenberg, 2011 Thomas Mullaly),
+// dlls/urlmon/session.c (Copyright 2005-2006 Jacek Caban), dlls/urlmon/umon.c
+// (Copyright 1999 Ulrich Czekalla, 2002 Huw D M Davies, 2005 Jacek Caban),
+// dlls/urlmon/bindprot.c (Copyright 2007-2009 Jacek Caban for CodeWeavers),
+// dlls/urlmon/file.c (Copyright 2005 Jacek Caban), and dlls/mshtml/protocol.c
+// (Copyright 2005 Jacek Caban).
+
+/// `urlmon.dll` protocol helpers (`CoInternetCompareUrl`, `CoInternetQueryInfo`,
+/// `CoInternetGetSecurityUrl`, `CoInternetGetSecurityUrlEx`,
+/// `MkParseDisplayNameEx`), `IInternetSession` (`CoInternetGetSession`), and
+/// the synchronous offline read-only `FileProtocol` COM object (`5` interfaces).
+namespace win32_urlmon_hlink_ext
+
+priv const FILE_PROTOCOL_ID: str = "{79EAC9E7-BAF9-11CE-8C82-00AA004BA90B}"
+priv const BINDF_FROMURLMON: u32 = 0x0010_0000u32
+priv const BINDF_IGNORESECURITYPROBLEM: u32 = 0x0000_0100u32
+priv const BINDF_GETCLASSOBJECT: u32 = 0x0000_4000u32
+priv const BINDF_FORMS_SUBMIT: u32 = 0x0004_0000u32
+priv const BINDF_ENFORCERESTRICTED: u32 = 0x0080_0000u32
+
+priv const FPROT_PHASE_NEW: u32 = 0u32
+priv const FPROT_PHASE_ACTIVE: u32 = 1u32
+priv const FPROT_PHASE_REPORTED: u32 = 2u32
+priv const FPROT_PHASE_TERMINATED: u32 = 3u32
+
+// ---------------------------------------------------------------------------
+// Registered namespace lookup & `IInternetProtocolInfo`
+// ---------------------------------------------------------------------------
+
+priv fn url_scheme_name(url: str) -> Option<str> {
+    let .Some((name, _)) = split_once_byte(url, ':') else { return .None }
+    if name.len() < 64u64 && is_valid_scheme_str(name) { .Some(move name) } else { .None }
+}
+
+pub fn has_registered_factory(st: UrlmonHlinkState, name: str) -> bool {
+    let i = st.session_namespaces.len()
+    while i > 0u64 {
+        i -= 1u64
+        if st.session_namespaces.get_view(i) is .Some(entry) && eq_ci(entry.key, name) {
+            return true
+        }
+    }
+    false
+}
+
+/// Return an `AddRef`'d `IClassFactory` pointer for the most recently
+/// registered namespace handler matching `name` (ASCII case-insensitive).
+pub fn registered_factory(
+    mut st: UrlmonHlinkState,
+    name: str,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let found: u64 = 0u64
+    let i = st.session_namespaces.len()
+    while i > 0u64 {
+        i -= 1u64
+        if st.session_namespaces.get_view(i) is .Some(entry) && eq_ci(entry.key, name) {
+            found = entry.cf_va
+            break
+        }
+    }
+    if found == 0u64 { return .None }
+    call_com_add_ref(mut st, found)
+    .Some(found)
+}
+
+/// Return an `AddRef`'d `IInternetProtocolInfo` pointer for `url`'s scheme.
+pub fn protocol_info(
+    mut st: UrlmonHlinkState,
+    url: str,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let .Some(sc) = url_scheme_name(url) else { return .None }
+    let .Some(factory) = registered_factory(mut st, sc) else { return .None }
+    let info: u64 = call_com_qi(mut st, factory, IID_IINTERNETPROTOCOLINFO) ?? 0u64
+    if info == 0u64 {
+        let scratch = state_heap_alloc(mut st, 24u64, true)
+        if scratch != 0u64 {
+            wr_guid(scratch, IID_IINTERNETPROTOCOLINFO)
+            let out_va = scratch + 16u64
+            let args: [u64; 3] = [0u64, scratch, out_va]
+            let hr = call_com_hr(mut st, factory, 3u64, args)
+            if hr >= 0i32 { info = rd_u64(out_va) }
+            state_heap_free(mut st, scratch)
+        }
+    }
+    call_com_release(mut st, factory)
+    if info != 0u64 { .Some(info) } else { .None }
+}
+
+priv fn resource_security_text(url: str) -> str needs { UrlmonHlinkHost } fails { HrError } {
+    let .Some(rest) = strip_prefix_str(url, "res://") else { fail .Hr(E_INVALIDARG) }
+    let .Some((module, _)) = split_once_byte(rest, '/') else { fail .Hr(E_INVALIDARG) }
+    if module.len() >= 260u64 || module.is_empty() || !is_ascii_alnum(module.byte(0u64)) {
+        fail .Hr(MK_E_SYNTAX)
+    }
+    for i in 0u64..module.len() {
+        let b = module.byte(i)
+        if !is_ascii_alnum(b) && b != '.' && b != '_' && b != '-' {
+            fail .Hr(MK_E_SYNTAX)
+        }
+    }
+    if module.contains("..") { fail .Hr(MK_E_SYNTAX) }
+    let .Some(rec) = UrlmonHlinkHost.has_builtin_dll(module) else { fail .Hr(MK_E_SYNTAX) }
+    if !rec.ends_with(".dll") || !eq_ci(rec, module) { fail .Hr(MK_E_SYNTAX) }
+    let sysdir = UrlmonHlinkHost.system_dir()
+    "file://$sysdir\\$rec"
+}
+
+// ---------------------------------------------------------------------------
+// Protocol exports
+// ---------------------------------------------------------------------------
+
+pub fn urlmon_compare_url(
+    mut st: UrlmonHlinkState,
+    a_va: u64,
+    b_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if a_va == 0u64 || b_va == 0u64 { return E_INVALIDARG }
+    let a_str = read_wide_z(a_va)
+    if protocol_info(mut st, a_str) is .Some(info) {
+        let args: [u64; 3] = [a_va, b_va, flags.to_u64()]
+        let hr = call_com_hr(mut st, info, 5u64, args)
+        call_com_release(mut st, info)
+        if hr >= 0i32 { return hr }
+    }
+    let ua = read_wide_units_z(a_va, DEFAULT_MAX_STR_LEN)
+    let ub = read_wide_units_z(b_va, DEFAULT_MAX_STR_LEN)
+    let la = ua.len()
+    let lb = ub.len()
+    if flags != 0u32 {
+        if la > 0u64 && ua[la - 1u64] == 0x002Fu16 { la -= 1u64 }
+        if lb > 0u64 && ub[lb - 1u64] == 0x002Fu16 { lb -= 1u64 }
+    }
+    if la != lb { return S_FALSE }
+    for i in 0u64..la {
+        if ua[i] != ub[i] { return S_FALSE }
+    }
+    S_OK
+}
+
+pub fn urlmon_query_info(
+    mut st: UrlmonHlinkState,
+    url_va: u64,
+    option: u32,
+    flags: u32,
+    buf_va: u64,
+    capacity: u32,
+    written_va: u64,
+    reserved: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if url_va == 0u64 { return E_INVALIDARG }
+    let url_str = read_wide_z(url_va)
+    if protocol_info(mut st, url_str) is .Some(info) {
+        let args: [u64; 7] = [
+            url_va,
+            option.to_u64(),
+            flags.to_u64(),
+            buf_va,
+            capacity.to_u64(),
+            written_va,
+            reserved.to_u64(),
+        ]
+        let raw = call_com_raw(mut st, info, 6u64, args)
+        call_com_release(mut st, info)
+        let .Some(rv) = raw else { return E_FAIL }
+        let hr = low_u32(rv).cast_signed()
+        return if hr < 0i32 { E_FAIL } else { hr }
+    }
+    if option != QUERY_USES_NETWORK { return E_NOTIMPL }
+    if buf_va == 0u64 || capacity < 4u32 { return E_FAIL }
+    wr_u32(buf_va, 0u32)
+    if written_va != 0u64 { wr_u32(written_va, 4u32) }
+    S_OK
+}
+
+priv fn parse_security_part(
+    mut st: UrlmonHlinkState,
+    info_va: u64,
+    url: str,
+    action: u32,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+    let units = str_to_wunits_z(url)
+    let input_raw = wunits_to_le_bytes(units.view_of())
+    let input_va = state_heap_alloc(mut st, input_raw.len(), false)
+    if input_va == 0u64 { fail .Hr(E_OUTOFMEMORY) }
+    wr_bytes(input_va, input_raw.view_of())
+    let capacity = units.len()
+    let size_va = state_heap_alloc(mut st, 4u64, true)
+    if size_va == 0u64 {
+        state_heap_free(mut st, input_va)
+        fail .Hr(E_OUTOFMEMORY)
+    }
+    for attempt in 0u32..2u32 {
+        if capacity > DEFAULT_MAX_STR_LEN {
+            state_heap_free(mut st, size_va)
+            state_heap_free(mut st, input_va)
+            fail .Hr(E_OUTOFMEMORY)
+        }
+        let out_va = state_heap_alloc(mut st, capacity * 2u64, true)
+        if out_va == 0u64 {
+            state_heap_free(mut st, size_va)
+            state_heap_free(mut st, input_va)
+            fail .Hr(E_OUTOFMEMORY)
+        }
+        wr_u32(size_va, 0u32)
+        let args: [u64; 7] = [
+            input_va,
+            action.to_u64(),
+            0u64,
+            out_va,
+            capacity,
+            size_va,
+            0u64,
+        ]
+        let raw = call_com_raw(mut st, info_va, 3u64, args)
+        let hr = match raw {
+            .Some(v) => low_u32(v).cast_signed()
+            .None => E_FAIL
+        }
+        let sz = rd_u32(size_va)
+        if hr == S_OK {
+            let found_nul = false
+            let res_units: Vec<u16> = []
+            for i in 0u64..capacity {
+                let u = rd_u16(out_va + i * 2u64)
+                if u == 0u16 {
+                    found_nul = true
+                    break
+                }
+                res_units.push(u)
+            }
+            state_heap_free(mut st, out_va)
+            state_heap_free(mut st, size_va)
+            state_heap_free(mut st, input_va)
+            if !found_nul { fail .Hr(E_FAIL) }
+            let .Some(decoded) = wunits_to_str_strict(res_units.view_of()) else { fail .Hr(E_FAIL) }
+            return .Some(move decoded)
+        }
+        state_heap_free(mut st, out_va)
+        if hr == S_FALSE {
+            if attempt != 0u32 {
+                state_heap_free(mut st, size_va)
+                state_heap_free(mut st, input_va)
+                fail .Hr(E_FAIL)
+            }
+            if sz == 0u32 {
+                state_heap_free(mut st, size_va)
+                state_heap_free(mut st, input_va)
+                fail .Hr(E_UNEXPECTED)
+            }
+            capacity = sz.to_u64()
+        } else {
+            state_heap_free(mut st, size_va)
+            state_heap_free(mut st, input_va)
+            return .None
+        }
+    }
+    state_heap_free(mut st, size_va)
+    state_heap_free(mut st, input_va)
+    fail .Hr(E_FAIL)
+}
+
+pub fn protocol_security_url(
+    mut st: UrlmonHlinkState,
+    url_in: str,
+    action: u32,
+) -> str needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+    let url = url_in.clone()
+    for _ in 0u32..32u32 {
+        let .Some(info) = protocol_info(mut st, url) else { return move url }
+        let sec_res = try parse_security_part(mut st, info, url, PARSE_SECURITY_URL)
+        call_com_release(mut st, info)
+        let next_opt: Option<str> = match sec_res {
+            .Ok(v) => clone_opt_str(v)
+            .Err(HrError.Hr(hr)) => fail .Hr(hr)
+        }
+        if next_opt is .Some(next) && next != url {
+            url = next.clone()
+            continue
+        }
+        if action == PSU_DEFAULT {
+            if protocol_info(mut st, url) is .Some(info2) {
+                let dom_res = try parse_security_part(mut st, info2, url, PARSE_SECURITY_DOMAIN)
+                call_com_release(mut st, info2)
+                let dom_opt: Option<str> = match dom_res {
+                    .Ok(v) => clone_opt_str(v)
+                    .Err(HrError.Hr(hr)) => fail .Hr(hr)
+                }
+                if dom_opt is .Some(dom) { return dom.clone() }
+            }
+        }
+        return move url
+    }
+    fail .Hr(E_FAIL)
+}
+
+pub fn urlmon_get_security_url(
+    mut st: UrlmonHlinkState,
+    url_va: u64,
+    out_va: u64,
+    action: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if url_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
+    let orig = read_wide_z(url_va)
+    let result = protocol_security_url(mut st, orig, action) catch {
+        HrError.Hr(hr) => return hr
+    }
+    if action == PSU_SECURITY_URL_ONLY && result.starts_with("res://") && !has_registered_factory(st, "res") {
+        if (try resource_security_text(result)) is .Ok(path) {
+            result = move path
+        }
+    }
+    if action != PSU_SECURITY_URL_ONLY {
+        if url_scheme_name(result) is .Some(name) {
+            let sid = scheme_from_name(name)
+            if sid == URL_SCHEME_HTTP || sid == URL_SCHEME_HTTPS || sid == URL_SCHEME_FTP {
+                let .Ok(parsed) = (try parse_uri(result, URI_CREATE_NO_CANONICALIZE)) else {
+                    return E_FAIL
+                }
+                if !parsed.has_authority { return E_FAIL }
+                let .Some(host) = parsed.host else { return E_FAIL }
+                result = "$name:$host"
+            }
+        }
+    }
+    let mem = alloc_co_wide(mut st, result)
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    wr_u64(out_va, mem)
+    S_OK
+}
+
+pub fn urlmon_get_security_url_ex(
+    mut st: UrlmonHlinkState,
+    uri_va: u64,
+    out_va: u64,
+    action: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if uri_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
+    let scratch = state_heap_alloc(mut st, 8u64, true)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    let a1: [u64; 1] = [scratch]
+    let hr = call_com_hr(mut st, uri_va, 9u64, a1)
+    let display = rd_u64(scratch)
+    if hr < 0i32 || display == 0u64 {
+        if display != 0u64 { free_bstr(mut st, display) }
+        state_heap_free(mut st, scratch)
+        return if hr < 0i32 { hr } else { E_FAIL }
+    }
+    let text = read_wide_z(display)
+    free_bstr(mut st, display)
+    let result = protocol_security_url(mut st, text, action) catch {
+        HrError.Hr(e) => {
+            state_heap_free(mut st, scratch)
+            return e
+        }
+    }
+    wr_u32(scratch, URL_SCHEME_UNKNOWN)
+    let hr2 = call_com_hr(mut st, uri_va, 24u64, a1)
+    let scheme_id = rd_u32(scratch)
+    state_heap_free(mut st, scratch)
+    if hr2 < 0i32 { return hr2 }
+    if scheme_id == URL_SCHEME_FILE {
+        if result.len() < 7u64 || result.byte(5u64) != '/' || result.byte(6u64) != '/' {
+            return E_INVALIDARG
+        }
+    }
+    create_uri_str(mut st, result, URI_CREATE_ALLOW_IMPLICIT_WILDCARD_SCHEME, out_va)
+}
+
+priv fn is_builtin_url_scheme(s: str) -> bool {
+    eq_ci(s, "cdl") || eq_ci(s, "file") || eq_ci(s, "local") || eq_ci(s, "ftp")
+        || eq_ci(s, "gopher") || eq_ci(s, "http") || eq_ci(s, "https") || eq_ci(s, "mk")
+}
+
+pub fn urlmon_mk_parse_display_name_ex(
+    mut st: UrlmonHlinkState,
+    ctx_va: u64,
+    display_va: u64,
+    eaten_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if ctx_va == 0u64 || display_va == 0u64 || rd_u16(display_va) == 0u16 || eaten_va == 0u64 || out_va == 0u64 {
+        return E_INVALIDARG
+    }
+    let url = read_wide_z(display_va)
+    if url_scheme_name(url) is .Some(sc) && (is_builtin_url_scheme(sc) || has_registered_factory(st, sc)) {
+        let hr = create_url_moniker_impl(mut st, 0u64, display_va, out_va)
+        if hr >= 0i32 {
+            wr_u32(eaten_va, low_u32(win32_rt_base.utf16_code_unit_len(url)))
+            return hr
+        }
+    }
+    match try UrlmonHlinkHost.mk_parse_display_name(ctx_va, url) {
+        .Ok((cnt, mk)) => {
+            wr_u32(eaten_va, cnt)
+            wr_u64(out_va, mk)
+            S_OK
+        }
+        .Err(HrError.Hr(hr)) => {
+            wr_u32(eaten_va, 0u32)
+            wr_u64(out_va, 0u64)
+            hr
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `IInternetSession` (`10` slots) & `CoInternetGetSession`
+// ---------------------------------------------------------------------------
+
+priv fn session_unregister_vec(mut list: Vec<SessionHandler>, cf_va: u64, key: str) -> u64 {
+    let idx: Option<u64> = .None
+    let i = list.len()
+    while i > 0u64 {
+        i -= 1u64
+        if list.get_view(i) is .Some(h) && h.cf_va == cf_va && h.key == key {
+            idx = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = idx else { return 0u64 }
+    if (try list.remove(pos)) is .Ok(removed) { removed.cf_va } else { 0u64 }
+}
+
+pub fn dispatch_session_slot(
+    mut st: UrlmonHlinkState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let this = a.rcx
+    match slot {
+        0u32 => {
+            let ppv = a.r8
+            if ppv == 0u64 { return .Some(ret_i32(E_POINTER)) }
+            write_null_out(ppv)
+            if this == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let .Some(iid) = rd_guid_opt(a.rdx) else { return .Some(ret_i32(E_POINTER)) }
+            if iid == IID_IUNKNOWN || iid == IID_IINTERNETSESSION {
+                let _ = simple_com_add_ref(mut st.sessions, this)
+                wr_u64(ppv, this)
+                .Some(ret_i32(S_OK))
+            } else {
+                .Some(ret_i32(E_NOINTERFACE))
+            }
+        }
+        1u32 => .Some(simple_com_add_ref(mut st.sessions, this))
+        2u32 => .Some(simple_com_release(mut st.sessions, mut st.heap, st.destroyed, this))
+        3u32 => {
+            let cf = a.rdx
+            let proto_va = a.r9
+            if cf == 0u64 || proto_va == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let clsid = rd_guid_opt(a.r8) ?? GUID_ZERO
+            let proto = ascii_lower(read_wide_z(proto_va))
+            call_com_add_ref(mut st, cf)
+            st.session_namespaces.push(SessionHandler { cf_va: cf, clsid, key: move proto })
+            .Some(ret_i32(S_OK))
+        }
+        4u32 => {
+            let cf = a.rdx
+            let proto_va = a.r8
+            if cf == 0u64 || proto_va == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let proto = ascii_lower(read_wide_z(proto_va))
+            let rem = session_unregister_vec(mut st.session_namespaces, cf, proto)
+            if rem != 0u64 { call_com_release(mut st, rem) }
+            .Some(ret_i32(S_OK))
+        }
+        5u32 => {
+            let cf = a.rdx
+            let mime_va = a.r9
+            if cf == 0u64 || mime_va == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let clsid = rd_guid_opt(a.r8) ?? GUID_ZERO
+            let mime = ascii_lower(read_wide_z(mime_va))
+            call_com_add_ref(mut st, cf)
+            st.session_mime_filters.push(SessionHandler { cf_va: cf, clsid, key: move mime })
+            .Some(ret_i32(S_OK))
+        }
+        6u32 => {
+            let cf = a.rdx
+            let mime_va = a.r8
+            if cf == 0u64 || mime_va == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let mime = ascii_lower(read_wide_z(mime_va))
+            let rem = session_unregister_vec(mut st.session_mime_filters, cf, mime)
+            if rem != 0u64 { call_com_release(mut st, rem) }
+            .Some(ret_i32(S_OK))
+        }
+        7u32 => .Some(ret_i32(file_protocol_create(
+            mut st, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.u32(6u64),
+        )))
+        8u32 => .Some(ret_i32(urlmon_set_session_option(mut st, a.u32(1u64), a.r8, a.u32(3u64))))
+        9u32 => {
+            let pdw = a.r9
+            let buf_len = if pdw == 0u64 { 0u32 } else { rd_u32(pdw) }
+            .Some(ret_i32(urlmon_get_session_option(st, a.u32(1u64), a.r8, buf_len, pdw)))
+        }
+        _ => .None
+    }
+}
+
+pub fn urlmon_get_session(
+    mut st: UrlmonHlinkState,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    if !ensure_vtables(mut st) { return E_OUTOFMEMORY }
+    let obj = alloc_com_1(mut st, st.vtables.session)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    st.sessions.insert(obj, 1u32)
+    wr_u64(out_va, obj)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Offline synchronous `FileProtocol` (`5` interfaces, `35` slots)
+// ---------------------------------------------------------------------------
+
+priv fn fprot_add_ref(mut st: UrlmonHlinkState, owner: u64) -> u64 {
+    let .Some(e) = st.file_protocols.remove(owner) else { return 0u64 }
+    let next = wrap_add_u32(e.refs, 1u32)
+    e.refs = next
+    st.file_protocols.insert(owner, move e)
+    ret_u32(next)
+}
+
+priv fn fprot_release(
+    mut st: UrlmonHlinkState,
+    owner: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let .Some(e) = st.file_protocols.remove(owner) else { return 0u64 }
+    if e.refs <= 1u32 {
+        let sink = e.sink_va
+        let info = e.info_va
+        let svcs = e.services_va
+        let fh = e.file_handle
+        state_heap_free(mut st, owner)
+        if sink != 0u64 { call_com_release(mut st, sink) }
+        if info != 0u64 { call_com_release(mut st, info) }
+        if svcs != 0u64 { call_com_release(mut st, svcs) }
+        if fh != 0u64 && fh != INVALID_HANDLE_VALUE { let _ = UrlmonHlinkHost.close_handle(fh) }
+        0u64
+    } else {
+        let next = e.refs - 1u32
+        e.refs = next
+        st.file_protocols.insert(owner, move e)
+        ret_u32(next)
+    }
+}
+
+priv fn fprot_qi(
+    mut st: UrlmonHlinkState,
+    owner: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return ret_i32(E_POINTER) }
+    write_null_out(ppv_va)
+    if owner == 0u64 || !st.file_protocols.contains(owner) { return ret_i32(E_INVALIDARG) }
+    let .Some(iid) = rd_guid_opt(riid_va) else { return ret_i32(E_POINTER) }
+    let target: u64 = if iid == IID_IUNKNOWN || iid == IID_IINTERNETPROTOCOLROOT
+        || iid == IID_IINTERNETPROTOCOL || iid == IID_IINTERNETPROTOCOLEX
+    {
+        owner
+    } else if iid == IID_IINTERNETBINDINFO {
+        owner + 8u64
+    } else if iid == IID_IINTERNETPROTOCOLSINK {
+        owner + 16u64
+    } else if iid == IID_ISERVICEPROVIDER {
+        owner + 24u64
+    } else if iid == IID_IINTERNETPRIORITY {
+        owner + 32u64
+    } else {
+        return ret_i32(E_NOINTERFACE)
+    }
+    let _ = fprot_add_ref(mut st, owner)
+    wr_u64(ppv_va, target)
+    ret_i32(S_OK)
+}
+
+priv fn fprot_check_active(st: UrlmonHlinkState, owner: u64) -> i32 {
+    let .Some(e) = st.file_protocols.get_view(owner) else { return E_FAIL }
+    if e.has_cancelled { return e.cancelled_hr }
+    if e.phase != FPROT_PHASE_ACTIVE || e.sink_va == 0u64 { return E_FAIL }
+    S_OK
+}
+
+priv fn fprot_retain_sink(
+    mut st: UrlmonHlinkState,
+    owner: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+    let status = fprot_check_active(st, owner)
+    if status < 0i32 { fail .Hr(status) }
+    let .Some(e) = st.file_protocols.get_view(owner) else { fail .Hr(E_FAIL) }
+    let sink = e.sink_va
+    call_com_add_ref(mut st, sink)
+    sink
+}
+
+priv fn fprot_get_bind_info(
+    mut st: UrlmonHlinkState,
+    owner: u64,
+    flags_va: u64,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if flags_va == 0u64 || info_va == 0u64 { return E_INVALIDARG }
+    let .Some(e) = st.file_protocols.get_view(owner) else { return E_FAIL }
+    let cb_info = e.info_va
+    if cb_info == 0u64 { return E_FAIL }
+    call_com_add_ref(mut st, cb_info)
+    let args: [u64; 2] = [flags_va, info_va]
+    let hr = call_com_hr(mut st, cb_info, 3u64, args)
+    call_com_release(mut st, cb_info)
+    if hr >= 0i32 {
+        wr_u32(flags_va, rd_u32(flags_va) | BINDF_FROMURLMON)
+    }
+    hr
+}
+
+priv fn fprot_report_progress(
+    mut st: UrlmonHlinkState,
+    owner: u64,
+    status: u32,
+    text_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let sink = match try fprot_retain_sink(mut st, owner) {
+        .Ok(s) => s
+        .Err(HrError.Hr(hr)) => return hr
+    }
+    let args: [u64; 2] = [status.to_u64(), text_va]
+    let hr = call_com_hr(mut st, sink, 4u64, args)
+    call_com_release(mut st, sink)
+    hr
+}
+
+priv fn fprot_report_data(
+    mut st: UrlmonHlinkState,
+    owner: u64,
+    flags: u32,
+    current: u32,
+    total: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let sink = match try fprot_retain_sink(mut st, owner) {
+        .Ok(s) => s
+        .Err(HrError.Hr(hr)) => return hr
+    }
+    let args: [u64; 3] = [flags.to_u64(), current.to_u64(), total.to_u64()]
+    let hr = call_com_hr(mut st, sink, 5u64, args)
+    call_com_release(mut st, sink)
+    hr
+}
+
+priv fn fprot_report_result(
+    mut st: UrlmonHlinkState,
+    owner: u64,
+    hr_in: i32,
+    error: u32,
+    msg_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let .Some(e) = st.file_protocols.remove(owner) else { return E_FAIL }
+    if e.phase != FPROT_PHASE_ACTIVE || (hr_in >= 0i32 && e.file_handle == 0u64) || e.sink_va == 0u64 {
+        st.file_protocols.insert(owner, move e)
+        return E_FAIL
+    }
+    let result = if e.has_cancelled { e.cancelled_hr } else { hr_in }
+    e.phase = FPROT_PHASE_REPORTED
+    e.reported_hr = result
+    let sink = e.sink_va
+    let discarded: u64 = 0u64
+    if result < 0i32 {
+        discarded = e.file_handle
+        e.file_handle = 0u64
+    }
+    st.file_protocols.insert(owner, move e)
+    call_com_add_ref(mut st, sink)
+    if discarded != 0u64 && discarded != INVALID_HANDLE_VALUE {
+        let _ = UrlmonHlinkHost.close_handle(discarded)
+    }
+    let args: [u64; 3] = [ret_i32(result), error.to_u64(), msg_va]
+    let hr = call_com_hr(mut st, sink, 6u64, args)
+    call_com_release(mut st, sink)
+    hr
+}
+
+priv fn fprot_progress_str(
+    mut st: UrlmonHlinkState,
+    owner: u64,
+    status: u32,
+    msg: str,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let msg_va = alloc_temp_wide(mut st, msg)
+    if msg_va == 0u64 { return E_OUTOFMEMORY }
+    let hr = fprot_report_progress(mut st, owner, status, msg_va)
+    state_heap_free(mut st, msg_va)
+    let act = fprot_check_active(st, owner)
+    if act < 0i32 { return act }
+    if hr == E_ABORT { E_ABORT } else { S_OK }
+}
+
+priv fn fprot_open(
+    mut st: UrlmonHlinkState,
+    owner: u64,
+    path: str,
+) -> (i32, u32) needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let p0 = fprot_progress_str(mut st, owner, BINDSTATUS_PROTOCOLCLASSID, FILE_PROTOCOL_ID)
+    if p0 < 0i32 { return (p0, 0u32) }
+    let info_va = state_heap_alloc(mut st, BINDINFO_SIZE + 8u64, true)
+    if info_va == 0u64 { return (E_OUTOFMEMORY, 0u32) }
+    let flags_va = info_va + BINDINFO_SIZE
+    wr_u32(info_va, low_u32(BINDINFO_SIZE))
+    let hr = fprot_get_bind_info(mut st, owner, flags_va, info_va)
+    let verb = rd_u32(info_va + 44u64)
+    let flags = rd_u32(flags_va)
+    wr_u32(info_va, low_u32(BINDINFO_SIZE))
+    urlmon_release_bind_info(mut st, info_va)
+    state_heap_free(mut st, info_va)
+    if hr < 0i32 { return (hr, 0u32) }
+    let act1 = fprot_check_active(st, owner)
+    if act1 < 0i32 { return (act1, 0u32) }
+    let unsup = BINDF_IGNORESECURITYPROBLEM | BINDF_GETCLASSOBJECT | BINDF_FORMS_SUBMIT | BINDF_ENFORCERESTRICTED
+    if verb != 0u32 || (flags & unsup) != 0u32 { return (E_NOTIMPL, 0u32) }
+    let p1 = fprot_progress_str(mut st, owner, BINDSTATUS_SENDINGREQUEST, "")
+    if p1 < 0i32 { return (p1, 0u32) }
+    let handle = match try UrlmonHlinkHost.create_file_w(
+        path, GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+    ) {
+        .Ok(h) => h
+        .Err(Win32Error.Code(c)) => return (INET_E_RESOURCE_NOT_FOUND, c)
+    }
+    if handle == 0u64 || handle == INVALID_HANDLE_VALUE {
+        return (INET_E_RESOURCE_NOT_FOUND, ERROR_FILE_NOT_FOUND)
+    }
+    let fsize64 = match try UrlmonHlinkHost.get_file_size(handle) {
+        .Ok(sz) => sz
+        .Err(Win32Error.Code(c)) => {
+            let _ = UrlmonHlinkHost.close_handle(handle)
+            return (INET_E_RESOURCE_NOT_FOUND, c)
+        }
+    }
+    let size = low_u32(fsize64)
+    let .Some(e) = st.file_protocols.remove(owner) else {
+        let _ = UrlmonHlinkHost.close_handle(handle)
+        return (E_FAIL, 0u32)
+    }
+    if e.phase != FPROT_PHASE_ACTIVE {
+        st.file_protocols.insert(owner, move e)
+        let _ = UrlmonHlinkHost.close_handle(handle)
+        return (E_FAIL, 0u32)
+    }
+    if e.has_cancelled {
+        let reason = e.cancelled_hr
+        st.file_protocols.insert(owner, move e)
+        let _ = UrlmonHlinkHost.close_handle(handle)
+        return (reason, 0u32)
+    }
+    e.file_handle = handle
+    st.file_protocols.insert(owner, move e)
+    let p2 = fprot_progress_str(mut st, owner, BINDSTATUS_CACHEFILENAMEAVAILABLE, path)
+    if p2 < 0i32 { return (p2, 0u32) }
+    if sniff_mime_from_url(path) is .Some(mime) {
+        let p3 = fprot_progress_str(mut st, owner, BINDSTATUS_MIMETYPEAVAILABLE, mime)
+        if p3 < 0i32 { return (p3, 0u32) }
+    }
+    let rd_hr = fprot_report_data(mut st, owner, 5u32, size, size)
+    let act2 = fprot_check_active(st, owner)
+    if act2 < 0i32 { return (act2, 0u32) }
+    if rd_hr == E_ABORT { (E_ABORT, 0u32) } else { (S_OK, 0u32) }
+}
+
+priv fn fprot_check_file_path(st: UrlmonHlinkState, uri: ParsedUri) -> str fails { HrError } {
+    if uri.scheme != URL_SCHEME_FILE { fail .Hr(INET_E_UNKNOWN_PROTOCOL) }
+    if has_registered_factory(st, "file") { fail .Hr(E_NOTIMPL) }
+    local_file_path(uri)?
+}
+
+priv fn fprot_bind(
+    mut st: UrlmonHlinkState,
+    owner: u64,
+    uri: ParsedUri,
+    sink_va: u64,
+    info_va: u64,
+    flags: u32,
+    reserved: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if sink_va == 0u64 || info_va == 0u64 || reserved != 0u64
+        || sink_va == owner + 16u64 || info_va == owner + 8u64
+    {
+        return E_INVALIDARG
+    }
+    if (flags & (0x01C0u32 ^ 0xFFFF_FFFFu32)) != 0u32 { return E_NOTIMPL }
+    let path = fprot_check_file_path(st, uri) catch {
+        HrError.Hr(hr) => return hr
+    }
+    let _ = fprot_add_ref(mut st, owner)
+    let .Some(e) = st.file_protocols.remove(owner) else {
+        let _ = fprot_release(mut st, owner)
+        return E_FAIL
+    }
+    if e.phase != FPROT_PHASE_NEW {
+        st.file_protocols.insert(owner, move e)
+        let _ = fprot_release(mut st, owner)
+        return E_FAIL
+    }
+    e.phase = FPROT_PHASE_ACTIVE
+    st.file_protocols.insert(owner, move e)
+    call_com_add_ref(mut st, sink_va)
+    call_com_add_ref(mut st, info_va)
+    let svcs = call_com_qi(mut st, sink_va, IID_ISERVICEPROVIDER) ?? 0u64
+    if svcs != 0u64 {
+        let scratch = state_heap_alloc(mut st, 24u64, true)
+        if scratch != 0u64 {
+            wr_guid(scratch, IID_IINTERNETPROTOCOL)
+            let out_va = scratch + 16u64
+            let args: [u64; 3] = [scratch, scratch, out_va]
+            let hr = call_com_hr(mut st, svcs, 3u64, args)
+            let repl = rd_u64(out_va)
+            state_heap_free(mut st, scratch)
+            if hr >= 0i32 && repl != 0u64 {
+                call_com_release(mut st, repl)
+                call_com_release(mut st, svcs)
+                call_com_release(mut st, info_va)
+                call_com_release(mut st, sink_va)
+                if st.file_protocols.remove(owner) is .Some(e2) {
+                    let ent = e2
+                    ent.phase = FPROT_PHASE_NEW
+                    ent.has_cancelled = false
+                    ent.cancelled_hr = S_OK
+                    st.file_protocols.insert(owner, ent)
+                }
+                let _ = fprot_release(mut st, owner)
+                return E_NOTIMPL
+            }
+        }
+    }
+    if st.file_protocols.remove(owner) is .Some(e3) {
+        let ent = e3
+        ent.sink_va = sink_va
+        ent.info_va = info_va
+        ent.services_va = svcs
+        st.file_protocols.insert(owner, ent)
+    } else {
+        if svcs != 0u64 { call_com_release(mut st, svcs) }
+        call_com_release(mut st, info_va)
+        call_com_release(mut st, sink_va)
+        let _ = fprot_release(mut st, owner)
+        return E_FAIL
+    }
+    let (result, err_code) = fprot_open(mut st, owner, path)
+    let _ = fprot_report_result(mut st, owner, result, err_code, 0u64)
+    let final_hr = if st.file_protocols.get_view(owner) is .Some(ef) {
+        if ef.phase == FPROT_PHASE_REPORTED {
+            ef.reported_hr
+        } else if ef.has_cancelled {
+            ef.cancelled_hr
+        } else {
+            result
+        }
+    } else {
+        result
+    }
+    let _ = fprot_release(mut st, owner)
+    final_hr
+}
+
+pub fn file_protocol_create(
+    mut st: UrlmonHlinkState,
+    ctx_va: u64,
+    url_va: u64,
+    outer_va: u64,
+    unk_out_va: u64,
+    out_va: u64,
+    options: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(unk_out_va)
+    write_null_out(out_va)
+    if url_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
+    if outer_va != 0u64 { return CLASS_E_NOAGGREGATION }
+    if ctx_va != 0u64 || unk_out_va != 0u64 || options != 0u32 { return E_NOTIMPL }
+    let parsed = parse_uri(read_wide_z(url_va), URI_CREATE_FILE_USE_DOS_PATH) catch {
+        HrError.Hr(hr) => return hr
+    }
+    if (try fprot_check_file_path(st, parsed)) is .Err(HrError.Hr(hr)) { return hr }
+    if !ensure_vtables(mut st) { return E_OUTOFMEMORY }
+    let obj = alloc_com_5(
+        mut st,
+        st.vtables.fprot,
+        st.vtables.fprot_bi,
+        st.vtables.fprot_sink,
+        st.vtables.fprot_sp,
+        st.vtables.fprot_pri,
+    )
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    st.file_protocols.insert(obj, FileProtocolEntry {
+        refs: 1u32
+        priority: 0i32
+        phase: FPROT_PHASE_NEW
+        reported_hr: S_OK
+        has_cancelled: false
+        cancelled_hr: S_OK
+        sink_va: 0u64
+        info_va: 0u64
+        services_va: 0u64
+        file_handle: 0u64
+        pins: 0u32
+    })
+    wr_u64(out_va, obj)
+    S_OK
+}
+
+pub fn dispatch_fprot_slot(
+    mut st: UrlmonHlinkState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let this = a.rcx
+    match slot {
+        0u32 => .Some(fprot_qi(mut st, this, a.rdx, a.r8))
+        1u32 => .Some(fprot_add_ref(mut st, this))
+        2u32 => .Some(fprot_release(mut st, this))
+        3u32 => {
+            if a.rdx == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let parsed = parse_uri(read_wide_z(a.rdx), URI_CREATE_FILE_USE_DOS_PATH) catch {
+                HrError.Hr(hr) => return .Some(ret_i32(hr))
+            }
+            .Some(ret_i32(fprot_bind(mut st, this, parsed, a.r8, a.r9, a.u32(4u64), a.arg(5u64))))
+        }
+        4u32 => .Some(ret_i32(E_NOTIMPL))
+        5u32 => {
+            if a.u32(2u64) != 0u32 { return .Some(ret_i32(E_INVALIDARG)) }
+            let hr_arg = a.i32(1u64)
+            if st.file_protocols.remove(this) is .Some(e) {
+                let ent = e
+                if ent.phase == FPROT_PHASE_ACTIVE && !ent.has_cancelled {
+                    ent.has_cancelled = true
+                    ent.cancelled_hr = if hr_arg < 0i32 { hr_arg } else { E_ABORT }
+                }
+                st.file_protocols.insert(this, ent)
+            }
+            .Some(ret_i32(S_OK))
+        }
+        6u32 => {
+            if a.u32(1u64) != 0u32 { return .Some(ret_i32(E_INVALIDARG)) }
+            let _ = fprot_add_ref(mut st, this)
+            let .Some(e) = st.file_protocols.remove(this) else {
+                let _ = fprot_release(mut st, this)
+                return .Some(ret_i32(E_FAIL))
+            }
+            if e.phase == FPROT_PHASE_NEW || e.phase == FPROT_PHASE_ACTIVE {
+                st.file_protocols.insert(this, move e)
+                let _ = fprot_release(mut st, this)
+                return .Some(ret_i32(E_FAIL))
+            }
+            if e.phase == FPROT_PHASE_TERMINATED {
+                st.file_protocols.insert(this, move e)
+                let _ = fprot_release(mut st, this)
+                return .Some(ret_i32(S_OK))
+            }
+            e.phase = FPROT_PHASE_TERMINATED
+            let sink = e.sink_va
+            let info = e.info_va
+            let svcs = e.services_va
+            e.sink_va = 0u64
+            e.info_va = 0u64
+            e.services_va = 0u64
+            let fh: u64 = 0u64
+            if e.pins == 0u32 {
+                fh = e.file_handle
+                e.file_handle = 0u64
+            }
+            st.file_protocols.insert(this, move e)
+            if sink != 0u64 { call_com_release(mut st, sink) }
+            if info != 0u64 { call_com_release(mut st, info) }
+            if svcs != 0u64 { call_com_release(mut st, svcs) }
+            if fh != 0u64 && fh != INVALID_HANDLE_VALUE { let _ = UrlmonHlinkHost.close_handle(fh) }
+            let _ = fprot_release(mut st, this)
+            .Some(ret_i32(S_OK))
+        }
+        7u32 | 8u32 | 10u32 => .Some(ret_i32(E_NOTIMPL))
+        9u32 => {
+            let buf_va = a.rdx
+            let size = a.u32(2u64)
+            let out_va = a.r9
+            if out_va != 0u64 { wr_u32(out_va, 0u32) }
+            if size == 0u32 { return .Some(ret_i32(S_OK)) }
+            if buf_va == 0u64 { return .Some(ret_i32(E_POINTER)) }
+            let .Some(e) = st.file_protocols.get_view(this) else { return .Some(ret_i32(INET_E_DATA_NOT_AVAILABLE)) }
+            if e.has_cancelled { return .Some(ret_i32(e.cancelled_hr)) }
+            let fh = e.file_handle
+            if fh == 0u64 || fh == INVALID_HANDLE_VALUE { return .Some(ret_i32(INET_E_DATA_NOT_AVAILABLE)) }
+            let data = UrlmonHlinkHost.read_file(fh, size) catch {
+                Win32Error.Code(_) => return .Some(ret_i32(INET_E_DOWNLOAD_FAILURE))
+            }
+            let got = low_u32(min64(data.len(), size.to_u64()))
+            if got > 0u32 { wr_bytes(buf_va, data[0u64..got.to_u64()]) }
+            if out_va != 0u64 { wr_u32(out_va, got) }
+            .Some(ret_i32(if got == size { S_OK } else { S_FALSE }))
+        }
+        11u32 => {
+            if a.u32(1u64) != 0u32 { return .Some(ret_i32(E_INVALIDARG)) }
+            let .Some(e) = st.file_protocols.remove(this) else { return .Some(ret_i32(INET_E_DATA_NOT_AVAILABLE)) }
+            if e.file_handle == 0u64 || e.phase == FPROT_PHASE_TERMINATED || e.has_cancelled {
+                st.file_protocols.insert(this, move e)
+                return .Some(ret_i32(INET_E_DATA_NOT_AVAILABLE))
+            }
+            if e.pins == 0xFFFF_FFFFu32 {
+                st.file_protocols.insert(this, move e)
+                return .Some(ret_i32(E_FAIL))
+            }
+            e.pins += 1u32
+            st.file_protocols.insert(this, move e)
+            .Some(ret_i32(S_OK))
+        }
+        12u32 => {
+            let .Some(e) = st.file_protocols.remove(this) else { return .Some(ret_i32(E_FAIL)) }
+            if e.pins == 0u32 {
+                st.file_protocols.insert(this, move e)
+                return .Some(ret_i32(E_FAIL))
+            }
+            e.pins -= 1u32
+            let fh: u64 = 0u64
+            if e.pins == 0u32 && e.phase == FPROT_PHASE_TERMINATED {
+                fh = e.file_handle
+                e.file_handle = 0u64
+            }
+            st.file_protocols.insert(this, move e)
+            if fh != 0u64 && fh != INVALID_HANDLE_VALUE { let _ = UrlmonHlinkHost.close_handle(fh) }
+            .Some(ret_i32(S_OK))
+        }
+        13u32 => {
+            let uri_va = a.rdx
+            let .Some(parsed) = uri_native_clone(st, uri_va) else { return .Some(ret_i32(E_INVALIDARG)) }
+            call_com_add_ref(mut st, uri_va)
+            let hr = fprot_bind(mut st, this, parsed, a.r8, a.r9, a.u32(4u64), a.arg(5u64))
+            call_com_release(mut st, uri_va)
+            .Some(ret_i32(hr))
+        }
+        _ => .None
+    }
+}
+
+pub fn dispatch_fprot_bi_slot(
+    mut st: UrlmonHlinkState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if a.rcx < 8u64 { return .Some(ret_i32(E_INVALIDARG)) }
+    let owner = a.rcx - 8u64
+    match slot {
+        0u32 => .Some(fprot_qi(mut st, owner, a.rdx, a.r8))
+        1u32 => .Some(fprot_add_ref(mut st, owner))
+        2u32 => .Some(fprot_release(mut st, owner))
+        3u32 => .Some(ret_i32(fprot_get_bind_info(mut st, owner, a.rdx, a.r8)))
+        4u32 => {
+            let .Some(e) = st.file_protocols.get_view(owner) else { return .Some(ret_i32(E_FAIL)) }
+            let cb_info = e.info_va
+            if cb_info == 0u64 { return .Some(ret_i32(E_FAIL)) }
+            call_com_add_ref(mut st, cb_info)
+            let args: [u64; 4] = [a.u32(1u64).to_u64(), a.r8, a.u32(3u64).to_u64(), a.arg(4u64)]
+            let hr = call_com_hr(mut st, cb_info, 4u64, args)
+            call_com_release(mut st, cb_info)
+            .Some(ret_i32(hr))
+        }
+        _ => .None
+    }
+}
+
+pub fn dispatch_fprot_sink_slot(
+    mut st: UrlmonHlinkState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if a.rcx < 16u64 { return .Some(ret_i32(E_INVALIDARG)) }
+    let owner = a.rcx - 16u64
+    match slot {
+        0u32 => .Some(fprot_qi(mut st, owner, a.rdx, a.r8))
+        1u32 => .Some(fprot_add_ref(mut st, owner))
+        2u32 => .Some(fprot_release(mut st, owner))
+        3u32 => .Some(ret_i32(E_NOTIMPL))
+        4u32 => .Some(ret_i32(fprot_report_progress(mut st, owner, a.u32(1u64), a.r8)))
+        5u32 => .Some(ret_i32(fprot_report_data(mut st, owner, a.u32(1u64), a.u32(2u64), a.u32(3u64))))
+        6u32 => .Some(ret_i32(fprot_report_result(mut st, owner, a.i32(1u64), a.u32(2u64), a.r9)))
+        _ => .None
+    }
+}
+
+pub fn dispatch_fprot_sp_slot(
+    mut st: UrlmonHlinkState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if a.rcx < 24u64 { return .Some(ret_i32(E_INVALIDARG)) }
+    let owner = a.rcx - 24u64
+    match slot {
+        0u32 => .Some(fprot_qi(mut st, owner, a.rdx, a.r8))
+        1u32 => .Some(fprot_add_ref(mut st, owner))
+        2u32 => .Some(fprot_release(mut st, owner))
+        3u32 => {
+            let out_va = a.r9
+            write_null_out(out_va)
+            if a.rdx == 0u64 || a.r8 == 0u64 || out_va == 0u64 { return .Some(ret_i32(E_POINTER)) }
+            let .Some(e) = st.file_protocols.get_view(owner) else { return .Some(ret_i32(E_NOINTERFACE)) }
+            let svcs = e.services_va
+            if svcs == 0u64 { return .Some(ret_i32(E_NOINTERFACE)) }
+            call_com_add_ref(mut st, svcs)
+            let args: [u64; 3] = [a.rdx, a.r8, out_va]
+            let hr = call_com_hr(mut st, svcs, 3u64, args)
+            call_com_release(mut st, svcs)
+            .Some(ret_i32(hr))
+        }
+        _ => .None
+    }
+}
+
+pub fn dispatch_fprot_pri_slot(
+    mut st: UrlmonHlinkState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if a.rcx < 32u64 { return .Some(ret_i32(E_INVALIDARG)) }
+    let owner = a.rcx - 32u64
+    match slot {
+        0u32 => .Some(fprot_qi(mut st, owner, a.rdx, a.r8))
+        1u32 => .Some(fprot_add_ref(mut st, owner))
+        2u32 => .Some(fprot_release(mut st, owner))
+        3u32 => {
+            if st.file_protocols.remove(owner) is .Some(e) {
+                let ent = e
+                ent.priority = a.i32(1u64)
+                st.file_protocols.insert(owner, ent)
+            }
+            .Some(ret_i32(S_OK))
+        }
+        4u32 => {
+            let out_va = a.rdx
+            if out_va == 0u64 { return .Some(ret_i32(E_POINTER)) }
+            let pri = if st.file_protocols.get_view(owner) is .Some(e) { e.priority } else { 0i32 }
+            wr_i32(out_va, pri)
+            .Some(ret_i32(S_OK))
+        }
+        _ => .None
+    }
+}

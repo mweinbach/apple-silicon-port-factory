@@ -1,0 +1,1349 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/urlmon.rs and urlmon/encoding.rs
+// (adapted from Wine 11.23 / 12.0-rc2 dlls/iertutil/uri.c and dlls/urlmon/uri.c).
+// Copyright 2000 Patrik Stridvall, 2005 Jacek Caban, 2010 Jacek Caban,
+// 2010 Thomas Mullaly, 2026 Zhiyi Zhang, and the Wine project authors.
+
+/// URI parsing, canonicalization, domain extraction, multibyte/IDN encoding,
+/// `IUri` (28 COM slots), `CreateUri`, `CreateUriWithFragment`, and
+/// `CreateUriFromMultiByteString`.
+namespace win32_urlmon_hlink_ext
+
+priv const DISPLAY_NO_FRAGMENT: u32 = 1u32
+priv const PUNYCODE_IDN_HOST: u32 = 2u32
+priv const DISPLAY_IDN_HOST: u32 = 4u32
+
+priv const USER_AND_PATH_CP: u32 = 2u32
+priv const HOST_PERCENT_UTF8: u32 = 8u32
+priv const HOST_PERCENT_CP: u32 = 0x10u32
+priv const QUERY_AND_FRAGMENT_CP: u32 = 0x40u32
+
+pub struct UriComponents {
+    pub scheme_name: Option<str>
+    pub user_name: Option<str>
+    pub password: Option<str>
+    pub host: Option<str>
+    pub explicit_port: Option<u32>
+    pub path: str
+    pub query: Option<str>
+    pub fragment: Option<str>
+    pub has_authority: bool
+}
+
+pub fn scheme_from_name(s: str) -> u32 {
+    match ascii_lower(s) {
+        "ftp" => URL_SCHEME_FTP
+        "http" => URL_SCHEME_HTTP
+        "gopher" => URL_SCHEME_GOPHER
+        "mailto" => URL_SCHEME_MAILTO
+        "news" => URL_SCHEME_NEWS
+        "nntp" => URL_SCHEME_NNTP
+        "telnet" => URL_SCHEME_TELNET
+        "wais" => URL_SCHEME_WAIS
+        "file" => URL_SCHEME_FILE
+        "mk" => URL_SCHEME_MK
+        "https" => URL_SCHEME_HTTPS
+        "shell" => URL_SCHEME_SHELL
+        "snews" => URL_SCHEME_SNEWS
+        "local" => URL_SCHEME_LOCAL
+        "javascript" => URL_SCHEME_JAVASCRIPT
+        "vbscript" => URL_SCHEME_VBSCRIPT
+        "about" => URL_SCHEME_ABOUT
+        "res" => URL_SCHEME_RES
+        "*" => URL_SCHEME_WILDCARD
+        _ => URL_SCHEME_UNKNOWN
+    }
+}
+
+pub fn default_port_for_scheme(scheme: u32) -> Option<u32> {
+    match scheme {
+        URL_SCHEME_HTTP => .Some(80u32)
+        URL_SCHEME_HTTPS => .Some(443u32)
+        URL_SCHEME_FTP => .Some(21u32)
+        URL_SCHEME_GOPHER => .Some(70u32)
+        URL_SCHEME_NNTP => .Some(119u32)
+        URL_SCHEME_TELNET => .Some(23u32)
+        URL_SCHEME_SNEWS => .Some(563u32)
+        _ => .None
+    }
+}
+
+pub fn is_valid_scheme_str(s: str) -> bool {
+    is_valid_rfc3986_scheme(s)
+}
+
+pub fn classify_host(host: str) -> u32 {
+    if host.is_empty() { return URI_HOST_UNKNOWN }
+    if host.starts_with("[") && host.ends_with("]") { return URI_HOST_IPV6 }
+    if parse_ipv4(host).is_some() { return URI_HOST_IPV4 }
+    if is_valid_ipv6(host) { return URI_HOST_IPV6 }
+    for i in 0u64..host.len() {
+        if host.byte(i) >= 0x80u8 { return URI_HOST_IDN }
+    }
+    URI_HOST_DNS
+}
+
+priv fn is_recognized_tld(s: str) -> bool {
+    eq_ci(s, "com") || eq_ci(s, "edu") || eq_ci(s, "gov") || eq_ci(s, "int")
+        || eq_ci(s, "mil") || eq_ci(s, "net") || eq_ci(s, "org")
+}
+
+pub fn extract_domain_name(host: str) -> Option<str> {
+    let ht = classify_host(host)
+    if host.len() < 4u64 || ht == URI_HOST_IPV4 || ht == URI_HOST_IPV6 { return .None }
+    let has_last = false
+    let last: u64 = 0u64
+    let has_sec = false
+    let sec: u64 = 0u64
+    for i in 0u64..host.len() {
+        if host.byte(i) == '.' {
+            has_sec = has_last
+            sec = last
+            has_last = true
+            last = i
+        }
+    }
+    if !has_last { return .None }
+    let domain_start: u64 = if !has_sec {
+        if last == 0u64 {
+            if host.len() < 4u64 { return .None }
+        } else if last == 3u64 {
+            if is_recognized_tld(host[0u64..3u64]) { return .None }
+        } else if last < 3u64 {
+            let all_ascii = true
+            for i in 0u64..last {
+                if host.byte(i) >= 0x80u8 { all_ascii = false }
+            }
+            if all_ascii { return .None }
+        }
+        0u64
+    } else {
+        let tld_len = host.len() - 1u64 - last
+        let mid_len = last - (sec + 1u64)
+        if tld_len >= 3u64 {
+            sec + 1u64
+        } else if mid_len < 4u64 {
+            let is_rec = mid_len == 3u64 && is_recognized_tld(host[(sec + 1u64)..last])
+            if mid_len < 3u64 || is_rec {
+                let p = sec
+                while p > 0u64 && host.byte(p - 1u64) != '.' { p -= 1u64 }
+                p
+            } else {
+                sec + 1u64
+            }
+        } else {
+            sec + 1u64
+        }
+    }
+    .Some(host[domain_start..host.len()].clone())
+}
+
+pub fn is_dos_drive_path(s: str) -> bool {
+    if s.len() < 2u64 { return false }
+    if !is_ascii_alpha(s.byte(0u64)) || s.byte(1u64) != ':' { return false }
+    if s.len() == 2u64 { return true }
+    let c2 = s.byte(2u64)
+    c2 == '\\' || c2 == '/'
+}
+
+pub fn normalize_dot_segments(path: str) -> str {
+    if path.is_empty() { return "" }
+    let leading_slash = path.starts_with("/")
+    let trailing_slash = path.ends_with("/") || path.ends_with("/.") || path.ends_with("/..")
+    let segs: Vec<str> = []
+    let parts = path.split("/")
+    for seg in parts {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if segs.len() > 0u64 && segs[segs.len() - 1u64] != ".." {
+                let _ = (try segs.pop()).is_ok()
+            } else if !leading_slash {
+                segs.push("..")
+            }
+        } else {
+            segs.push(seg.clone())
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(path.len() + 2u64)
+    if leading_slash { out.push_byte('/') }
+    for i in 0u64..segs.len() {
+        if i > 0u64 { out.push_byte('/') }
+        out.push_str(segs[i])
+    }
+    let s = (try out.to_str()).ok() ?? ""
+    if trailing_slash && !s.ends_with("/") && (!segs.is_empty() || leading_slash) {
+        s.push("/")
+    }
+    if s.is_empty() && leading_slash { return "/" }
+    move s
+}
+
+pub fn normalize_uri_path(scheme: u32, path: str) -> str {
+    if scheme == URL_SCHEME_FILE && path.starts_with("/") && is_dos_drive_path(path[1u64..path.len()]) {
+        let head = path[0u64..3u64]
+        let tail = normalize_dot_segments(path[3u64..path.len()])
+        return "$head$tail"
+    }
+    normalize_dot_segments(path)
+}
+
+pub fn percent_decode(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        if s.byte(i) == '%' && (i + 2u64) < n {
+            if hex_val(s.byte(i + 1u64)) is .Some(h1) {
+                if hex_val(s.byte(i + 2u64)) is .Some(h2) {
+                    out.push((h1 << 4u8) | h2)
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        out.push(s.byte(i))
+        i += 1u64
+    }
+    bytes_to_str_lossy(out.view_of())
+}
+
+pub fn percent_encode_spaces(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        match b {
+            ' ' => out.push_str("%20")
+            '"' => out.push_str("%22")
+            '<' => out.push_str("%3C")
+            '>' => out.push_str("%3E")
+            '^' => out.push_str("%5E")
+            '`' => out.push_str("%60")
+            '{' => out.push_str("%7B")
+            '|' => out.push_str("%7C")
+            '}' => out.push_str("%7D")
+            _ => out.push_byte(b)
+        }
+    }
+    bytes_to_str_lossy(out.view_of())
+}
+
+pub fn valid_percent_escapes(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        if s.byte(i) == '%' {
+            if (i + 2u64) >= n { return false }
+            if hex_val(s.byte(i + 1u64)).is_none() || hex_val(s.byte(i + 2u64)).is_none() {
+                return false
+            }
+            i += 3u64
+        } else {
+            i += 1u64
+        }
+    }
+    true
+}
+
+priv fn is_unreserved_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '-' || b == '.' || b == '_' || b == '~'
+}
+
+priv fn is_allowed_extra_byte(b: u8) -> bool {
+    if is_unreserved_byte(b) { return true }
+    b == ':' || b == '/' || b == '?' || b == '#' || b == '[' || b == ']' || b == '@'
+        || b == '!' || b == '$' || b == '&' || b == '\'' || b == '(' || b == ')'
+        || b == '*' || b == '+' || b == ',' || b == ';' || b == '=' || b == '\\'
+}
+
+priv fn canonical_extra_info(input: str, flags: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let n = input.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = input.byte(i)
+        if b == '%' && (i + 2u64) < n {
+            if hex_val(input.byte(i + 1u64)) is .Some(a) {
+                if hex_val(input.byte(i + 2u64)) is .Some(c) {
+                    let dec = (a << 4u8) | c
+                    if is_unreserved_byte(dec) {
+                        out.push_byte(dec)
+                        i += 3u64
+                        continue
+                    }
+                }
+            }
+        } else if (flags & URI_CREATE_NO_ENCODE_FORBIDDEN_CHARACTERS) == 0u32
+            && b < 0x80u8 && !is_allowed_extra_byte(b)
+        {
+            out.push_byte('%')
+            push_hex_byte(mut out, b)
+            i += 1u64
+            continue
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    bytes_to_str_lossy(out.view_of())
+}
+
+pub fn normalized_create_flags(flags_in: u32) -> u32 {
+    let flags = flags_in
+    if (flags & URI_CREATE_NO_CANONICALIZE) == 0u32 { flags = flags | 0x0100u32 }
+    if (flags & URI_CREATE_NO_DECODE_EXTRA_INFO) == 0u32 { flags = flags | 0x0040u32 }
+    if (flags & 0x0400u32) == 0u32 { flags = flags | 0x0200u32 }
+    if (flags & 0x1000u32) == 0u32 { flags = flags | 0x0800u32 }
+    if (flags & 0x2000u32) == 0u32 { flags = flags | 0x4000u32 }
+    flags
+}
+
+pub fn conflicting_create_flags(flags: u32) -> bool {
+    (flags & 0x00C0u32) == 0x00C0u32
+        || (flags & 0x0110u32) == 0x0110u32
+        || (flags & 0x0600u32) == 0x0600u32
+        || (flags & 0x1800u32) == 0x1800u32
+        || (flags & 0x6000u32) == 0x6000u32
+}
+
+pub fn uri_comp_scheme(c: UriComponents) -> u32 {
+    match c.scheme_name {
+        .Some(name) => scheme_from_name(name)
+        .None => URL_SCHEME_UNKNOWN
+    }
+}
+
+pub fn uri_comp_user_info(c: UriComponents) -> Option<str> {
+    match c.password {
+        .Some(pass) => {
+            let u = match c.user_name { .Some(v) => v, .None => "" }
+            .Some("$u:$pass")
+        }
+        .None => match c.user_name { .Some(v) => .Some(v.clone()), .None => .None }
+    }
+}
+
+pub fn uri_comp_authority(c: UriComponents, display: bool) -> Option<str> {
+    if !c.has_authority { return .None }
+    let out = std.bytes.Bytes.new()
+    if !display || uri_comp_scheme(c) == URL_SCHEME_UNKNOWN {
+        if uri_comp_user_info(c) is .Some(ui) {
+            out.push_str(ui)
+            out.push_byte('@')
+        }
+    }
+    if c.host is .Some(h) { out.push_str(h) }
+    if c.explicit_port is .Some(p) {
+        if default_port_for_scheme(uri_comp_scheme(c)) != .Some(p) {
+            out.push_byte(':')
+            out.push_u64(p.to_u64())
+        }
+    }
+    if out.len() > 0u64 || c.host.is_some() {
+        .Some(bytes_to_str_lossy(out.view_of()))
+    } else {
+        .None
+    }
+}
+
+pub fn uri_comp_serialize(c: UriComponents, display: bool) -> str {
+    let s = std.bytes.Bytes.new()
+    if c.scheme_name is .Some(name) {
+        s.push_str(name)
+        s.push_byte(':')
+    }
+    if c.has_authority {
+        s.push_str("//")
+        if uri_comp_authority(c, display) is .Some(auth) { s.push_str(auth) }
+        if !c.path.is_empty() && !c.path.starts_with("/") { s.push_byte('/') }
+    }
+    s.push_str(c.path)
+    if c.query is .Some(q) { s.push_str(q) }
+    if c.fragment is .Some(f) { s.push_str(f) }
+    bytes_to_str_lossy(s.view_of())
+}
+
+pub fn file_url_to_dos_path(url: str) -> Option<str> {
+    if !starts_with_ci(url, "file:") { return .None }
+    let rest = url[5u64..url.len()]
+    let stripped: str = if strip_prefix_str(rest, "///") is .Some(r) {
+        move r
+    } else if strip_prefix_str(rest, "//localhost/") is .Some(r) {
+        move r
+    } else if strip_prefix_str(rest, "//") is .Some(r) {
+        let dec = percent_decode(r).replace("/", "\\")
+        let unc = r"\\"
+        return .Some("$unc$dec")
+    } else {
+        let i: u64 = 0u64
+        while i < rest.len() && rest.byte(i) == '/' { i += 1u64 }
+        rest[i..rest.len()].clone()
+    }
+    let end = stripped.len()
+    for i in 0u64..stripped.len() {
+        let b = stripped.byte(i)
+        if b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    let dec = percent_decode(stripped[0u64..end]).replace("/", "\\")
+    .Some(move dec)
+}
+
+pub fn local_file_path(parsed: ParsedUri) -> str fails { HrError } {
+    if parsed.scheme != URL_SCHEME_FILE {
+        if parsed.scheme == URL_SCHEME_HTTP || parsed.scheme == URL_SCHEME_HTTPS || parsed.scheme == URL_SCHEME_FTP {
+            fail .Hr(INET_E_DOWNLOAD_FAILURE)
+        }
+        fail .Hr(INET_E_UNKNOWN_PROTOCOL)
+    }
+    let abs = match parsed.absolute_uri { .Some(a) => a, .None => fail .Hr(INET_E_INVALID_URL) }
+    let .Some(path) = file_url_to_dos_path(abs) else { fail .Hr(INET_E_INVALID_URL) }
+    if !is_dos_drive_path(path) || path.len() < 3u64 || contains_byte(path, 0u8) {
+        fail .Hr(INET_E_INVALID_URL)
+    }
+    move path
+}
+
+pub fn compose_parsed_uri(move parts_in: UriComponents, raw_uri: str, flags: u32) -> ParsedUri {
+    let parts = move parts_in
+    let scheme = uri_comp_scheme(parts)
+    let is_relative = parts.scheme_name.is_none()
+    let no_canon = (flags & URI_CREATE_NO_CANONICALIZE) != 0u32
+    if parts.scheme_name is .Some(name) {
+        parts.scheme_name = .Some(ascii_lower(name))
+    }
+    if !no_canon {
+        if parts.host is .Some(h) {
+            parts.host = .Some(ascii_lower(h))
+        }
+        if parts.has_authority && parts.path.is_empty() && scheme != URL_SCHEME_WILDCARD {
+            parts.path = "/"
+        }
+        let is_hier_s = scheme == URL_SCHEME_HTTP || scheme == URL_SCHEME_HTTPS
+            || scheme == URL_SCHEME_FTP || scheme == URL_SCHEME_FILE || scheme == URL_SCHEME_GOPHER
+        if (is_relative || is_hier_s) && !parts.path.is_empty() {
+            let norm = normalize_uri_path(scheme, parts.path.replace("\\", "/"))
+            parts.path = if (flags & URI_CREATE_NO_ENCODE_FORBIDDEN_CHARACTERS) == 0u32 {
+                percent_encode_spaces(norm)
+            } else {
+                move norm
+            }
+        }
+    }
+    if scheme != URL_SCHEME_UNKNOWN && (flags & URI_CREATE_NO_DECODE_EXTRA_INFO) == 0u32 {
+        if parts.query is .Some(q) { parts.query = .Some(canonical_extra_info(q, flags)) }
+        if parts.fragment is .Some(f) { parts.fragment = .Some(canonical_extra_info(f, flags)) }
+    }
+    let abs_uri: Option<str> = if is_relative { .None } else { .Some(uri_comp_serialize(parts, false)) }
+    let disp_uri: str = if scheme == URL_SCHEME_FILE && (flags & URI_CREATE_FILE_USE_DOS_PATH) != 0u32 {
+        match abs_uri {
+            .Some(a) => match file_url_to_dos_path(a) {
+                .Some(p) => "file://$p"
+                .None => uri_comp_serialize(parts, true)
+            }
+            .None => uri_comp_serialize(parts, true)
+        }
+    } else {
+        uri_comp_serialize(parts, true)
+    }
+    let user_info = uri_comp_user_info(parts)
+    let authority = uri_comp_authority(parts, false)
+    let port: Option<u32> = match parts.explicit_port {
+        .Some(p) => .Some(p)
+        .None => default_port_for_scheme(scheme)
+    }
+    let domain: Option<str> = match parts.host {
+        .Some(h) => extract_domain_name(h)
+        .None => .None
+    }
+    let host_type: u32 = match parts.host {
+        .Some(h) => classify_host(h)
+        .None => URI_HOST_UNKNOWN
+    }
+    let keep_empty_path = is_relative && !parts.has_authority && parts.query.is_none() && parts.fragment.is_none()
+    let path_opt: Option<str> = if parts.path.is_empty() && !keep_empty_path { .None } else { .Some(parts.path.clone()) }
+    let ext_opt: Option<str> = match path_opt {
+        .Some(p) => {
+            let tail = match rfind_byte(p, '/') { .Some(i) => p[(i + 1u64)..p.len()], .None => p[0u64..p.len()] }
+            match rfind_byte(tail, '.') {
+                .Some(dot) if (tail.len() - dot) > 1u64 => .Some(tail[dot..tail.len()].clone())
+                _ => .None
+            }
+        }
+        .None => .None
+    }
+    let pq_opt: Option<str> = match path_opt {
+        .Some(p) => match parts.query {
+            .Some(q) => .Some("$p$q")
+            .None => .Some(p.clone())
+        }
+        .None => match parts.query {
+            .Some(q) => .Some(q.clone())
+            .None => .None
+        }
+    }
+    ParsedUri {
+        create_flags: normalized_create_flags(flags)
+        raw_uri: raw_uri.clone()
+        absolute_uri: move abs_uri
+        display_uri: .Some(move disp_uri)
+        authority: move authority
+        scheme_name: move parts.scheme_name
+        scheme
+        user_info: move user_info
+        user_name: move parts.user_name
+        password: move parts.password
+        host: move parts.host
+        host_type: .Some(host_type)
+        domain: move domain
+        port
+        path: move path_opt
+        query: move parts.query
+        path_and_query: move pq_opt
+        fragment: move parts.fragment
+        extension: move ext_opt
+        is_relative
+        has_authority: parts.has_authority
+    }
+}
+
+pub fn clone_opt_str(o: Option<str>) -> Option<str> {
+    match o { .Some(s) => .Some(s.clone()), .None => .None }
+}
+
+pub fn clone_parsed_uri(u: ParsedUri) -> ParsedUri {
+    ParsedUri {
+        create_flags: u.create_flags
+        raw_uri: u.raw_uri.clone()
+        absolute_uri: clone_opt_str(u.absolute_uri)
+        display_uri: clone_opt_str(u.display_uri)
+        authority: clone_opt_str(u.authority)
+        scheme_name: clone_opt_str(u.scheme_name)
+        scheme: u.scheme
+        user_info: clone_opt_str(u.user_info)
+        user_name: clone_opt_str(u.user_name)
+        password: clone_opt_str(u.password)
+        host: clone_opt_str(u.host)
+        host_type: u.host_type
+        domain: clone_opt_str(u.domain)
+        port: u.port
+        path: clone_opt_str(u.path)
+        query: clone_opt_str(u.query)
+        path_and_query: clone_opt_str(u.path_and_query)
+        fragment: clone_opt_str(u.fragment)
+        extension: clone_opt_str(u.extension)
+        is_relative: u.is_relative
+        has_authority: u.has_authority
+    }
+}
+
+pub fn parse_uri(input: str, flags: u32) -> ParsedUri fails { HrError } {
+    let trimmed = input.trim()
+    let no_canon = (flags & URI_CREATE_NO_CANONICALIZE) != 0u32
+    let no_frag = (flags & URI_CREATE_NOFRAG) != 0u32
+    let allow_rel = (flags & URI_CREATE_ALLOW_RELATIVE) != 0u32
+    let allow_file = (flags & URI_CREATE_ALLOW_IMPLICIT_FILE_SCHEME) != 0u32
+    let allow_wild = (flags & URI_CREATE_ALLOW_IMPLICIT_WILDCARD_SCHEME) != 0u32
+
+    let working: str = if allow_file && is_dos_drive_path(trimmed) {
+        let norm = trimmed.replace("\\", "/")
+        "file:///$norm"
+    } else if allow_file && trimmed.starts_with(r"\\") {
+        let norm = trimmed.replace("\\", "/")
+        "file:$norm"
+    } else {
+        trimmed.clone()
+    }
+
+    let before_frag = working.clone()
+    let fragment: Option<str> = .None
+    if find_byte(working, '#') is .Some(idx) {
+        before_frag = working[0u64..idx].clone()
+        if !no_frag { fragment = .Some(working[idx..working.len()].clone()) }
+    }
+
+    let before_query = before_frag.clone()
+    let query: Option<str> = .None
+    if find_byte(before_frag, '?') is .Some(idx) {
+        before_query = before_frag[0u64..idx].clone()
+        query = .Some(before_frag[idx..before_frag.len()].clone())
+    }
+
+    let scheme_name: Option<str> = .None
+    let scheme_val = URL_SCHEME_UNKNOWN
+    let rest = before_query.clone()
+    let is_relative = false
+    if find_byte(before_query, ':') is .Some(colon) {
+        let cand = before_query[0u64..colon].clone()
+        if !contains_byte(cand, '/') && !contains_byte(cand, '\\')
+            && (is_valid_scheme_str(cand) || (allow_wild && cand == "*"))
+        {
+            scheme_val = scheme_from_name(cand)
+            scheme_name = .Some(ascii_lower(cand))
+            rest = before_query[(colon + 1u64)..before_query.len()].clone()
+        }
+    }
+    if scheme_name.is_none() {
+        if allow_wild {
+            scheme_name = .Some("*")
+            scheme_val = URL_SCHEME_WILDCARD
+        } else if allow_rel {
+            is_relative = true
+        } else {
+            fail .Hr(E_INVALIDARG)
+        }
+    }
+
+    let is_hier = scheme_val == URL_SCHEME_HTTP || scheme_val == URL_SCHEME_HTTPS
+        || scheme_val == URL_SCHEME_FTP || scheme_val == URL_SCHEME_FILE || scheme_val == URL_SCHEME_GOPHER
+    if (is_hier || is_relative) && contains_byte(rest, '\\') && (scheme_val == URL_SCHEME_FILE || !no_canon) {
+        rest = rest.replace("\\", "/")
+    }
+    if scheme_val == URL_SCHEME_FILE {
+        if rest.starts_with("//") && is_dos_drive_path(rest[2u64..rest.len()]) {
+            let tail = rest[2u64..rest.len()]
+            rest = "///$tail"
+        } else if is_dos_drive_path(rest) {
+            rest = "///$rest"
+        } else if rest.starts_with("////") {
+            let i: u64 = 0u64
+            while i < rest.len() && rest.byte(i) == '/' { i += 1u64 }
+            let tail = rest[i..rest.len()]
+            rest = "//$tail"
+        }
+    }
+
+    let has_authority = false
+    let user_name: Option<str> = .None
+    let password: Option<str> = .None
+    let host: Option<str> = .None
+    let explicit_port: Option<u32> = .None
+    let path_str: str = ""
+
+    if scheme_name.is_some() && scheme_val == URL_SCHEME_UNKNOWN
+        && (flags & URI_CREATE_NO_CRACK_UNKNOWN_SCHEMES) != 0u32
+        && rest.starts_with("//")
+    {
+        path_str = "/.$rest"
+    } else if strip_prefix_str(rest, "//") is .Some(after_slashes) {
+        has_authority = true
+        let slash_pos = find_byte(after_slashes, '/') ?? after_slashes.len()
+        let auth_slice = after_slashes[0u64..slash_pos]
+        path_str = after_slashes[slash_pos..after_slashes.len()].clone()
+        let hostport = if rfind_byte(auth_slice, '@') is .Some(at) {
+            let ui = auth_slice[0u64..at]
+            if split_once_byte(ui, ':') is .Some((u, p)) {
+                if !u.is_empty() { user_name = .Some(move u) }
+                password = .Some(move p)
+            } else {
+                user_name = .Some(ui.clone())
+            }
+            auth_slice[(at + 1u64)..auth_slice.len()].clone()
+        } else {
+            auth_slice.clone()
+        }
+        let h_part: str = ""
+        let p_part: Option<str> = .None
+        if hostport.starts_with("[") {
+            let .Some(end_b) = find_byte(hostport, ']') else { fail .Hr(E_INVALIDARG) }
+            h_part = hostport[0u64..(end_b + 1u64)].clone()
+            let after = hostport[(end_b + 1u64)..hostport.len()]
+            if !after.is_empty() {
+                if !after.starts_with(":") { fail .Hr(E_INVALIDARG) }
+                p_part = .Some(after[1u64..after.len()].clone())
+            }
+        } else if rfind_byte(hostport, ':') is .Some(colon) {
+            h_part = hostport[0u64..colon].clone()
+            p_part = .Some(hostport[(colon + 1u64)..hostport.len()].clone())
+        } else {
+            h_part = hostport.clone()
+        }
+        if p_part is .Some(ps) && !ps.is_empty() {
+            let .Some(pnum) = parse_dec_u32(ps) else { fail .Hr(E_INVALIDARG) }
+            if pnum > 65535u32 { fail .Hr(E_INVALIDARG) }
+            explicit_port = .Some(pnum)
+        }
+        if !h_part.is_empty() {
+            host = .Some(move h_part)
+        } else if scheme_val == URL_SCHEME_HTTP || scheme_val == URL_SCHEME_HTTPS {
+            fail .Hr(E_INVALIDARG)
+        }
+    } else {
+        path_str = move rest
+    }
+
+    compose_parsed_uri(
+        UriComponents {
+            scheme_name: move scheme_name
+            user_name: move user_name
+            password: move password
+            host: move host
+            explicit_port
+            path: move path_str
+            query: move query
+            fragment: move fragment
+            has_authority
+        },
+        input,
+        flags,
+    )
+}
+
+pub fn parsed_uri_string_prop(u: ParsedUri, prop: u32) -> Option<str> {
+    match prop {
+        URI_PROPERTY_ABSOLUTE_URI => clone_opt_str(u.absolute_uri)
+        URI_PROPERTY_AUTHORITY => clone_opt_str(u.authority)
+        URI_PROPERTY_DISPLAY_URI => clone_opt_str(u.display_uri)
+        URI_PROPERTY_DOMAIN => clone_opt_str(u.domain)
+        URI_PROPERTY_EXTENSION => clone_opt_str(u.extension)
+        URI_PROPERTY_FRAGMENT => clone_opt_str(u.fragment)
+        URI_PROPERTY_HOST => match u.host {
+            .Some(h) => {
+                if h.starts_with("[") && h.ends_with("]") && h.len() >= 2u64 {
+                    .Some(h[1u64..(h.len() - 1u64)].clone())
+                } else {
+                    .Some(h.clone())
+                }
+            }
+            .None => .None
+        }
+        URI_PROPERTY_PASSWORD => clone_opt_str(u.password)
+        URI_PROPERTY_PATH => clone_opt_str(u.path)
+        URI_PROPERTY_PATH_AND_QUERY => clone_opt_str(u.path_and_query)
+        URI_PROPERTY_QUERY => clone_opt_str(u.query)
+        URI_PROPERTY_RAW_URI => .Some(u.raw_uri.clone())
+        URI_PROPERTY_SCHEME_NAME => clone_opt_str(u.scheme_name)
+        URI_PROPERTY_USER_INFO => clone_opt_str(u.user_info)
+        URI_PROPERTY_USER_NAME => clone_opt_str(u.user_name)
+        _ => .None
+    }
+}
+
+pub fn parsed_uri_dword_prop(u: ParsedUri, prop: u32) -> Option<u32> {
+    match prop {
+        URI_PROPERTY_HOST_TYPE => u.host_type
+        URI_PROPERTY_PORT => u.port
+        URI_PROPERTY_SCHEME => .Some(u.scheme)
+        _ => .None
+    }
+}
+
+pub fn parsed_uri_property_mask(u: ParsedUri) -> u32 {
+    let mask: u32 = 0u32
+    for p in 0u32..=URI_PROPERTY_STRING_LAST {
+        if parsed_uri_string_prop(u, p).is_some() { mask = mask | (1u32 << p) }
+    }
+    for p in URI_PROPERTY_HOST_TYPE..=URI_PROPERTY_DWORD_LAST {
+        if parsed_uri_dword_prop(u, p).is_some() { mask = mask | (1u32 << p) }
+    }
+    mask
+}
+
+pub fn parsed_uri_canonical(u: ParsedUri) -> str {
+    match u.absolute_uri { .Some(a) => a.clone(), .None => u.raw_uri.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Encoding & IDN helpers (`urlmon/encoding.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn idn_convert(host: str, ascii: bool) -> str needs { UrlmonHlinkHost } fails { HrError } {
+    let res = if ascii { UrlmonHlinkHost.idn_to_ascii(host) } else { UrlmonHlinkHost.idn_to_unicode(host) }
+    match res {
+        .Some(s) => move s
+        .None => fail .Hr(INET_E_INVALID_URL)
+    }
+}
+
+pub fn uri_encoding_property(
+    parsed: ParsedUri,
+    prop: u32,
+    flags: u32,
+    length_only: bool,
+) -> Option<str> needs { UrlmonHlinkHost } fails { HrError } {
+    let valid_flag = if flags == 0u32 {
+        true
+    } else if flags == DISPLAY_NO_FRAGMENT {
+        length_only || prop == URI_PROPERTY_DISPLAY_URI
+    } else if flags == PUNYCODE_IDN_HOST || flags == DISPLAY_IDN_HOST {
+        length_only || prop == URI_PROPERTY_HOST || prop == URI_PROPERTY_DOMAIN || prop == URI_PROPERTY_ABSOLUTE_URI
+    } else {
+        false
+    }
+    if !valid_flag { fail .Hr(E_INVALIDARG) }
+    let .Some(value) = parsed_uri_string_prop(parsed, prop) else { return .None }
+    if flags == DISPLAY_NO_FRAGMENT && prop == URI_PROPERTY_DISPLAY_URI {
+        if parsed.fragment is .Some(frag) {
+            return .Some(strip_suffix_str(value, frag) ?? value)
+        }
+    }
+    if flags == PUNYCODE_IDN_HOST && parsed.host_type == .Some(URI_HOST_IDN) {
+        if prop == URI_PROPERTY_HOST || prop == URI_PROPERTY_DOMAIN {
+            return .Some(idn_convert(value, true)?)
+        }
+        if prop == URI_PROPERTY_ABSOLUTE_URI {
+            let .Some(host) = parsed.host else { fail .Hr(INET_E_INVALID_URL) }
+            let encoded = idn_convert(host, true)?
+            let comp = UriComponents {
+                scheme_name: clone_opt_str(parsed.scheme_name)
+                user_name: clone_opt_str(parsed.user_name)
+                password: clone_opt_str(parsed.password)
+                host: .Some(move encoded)
+                explicit_port: parsed.port
+                path: match parsed.path { .Some(p) => p.clone(), .None => "" }
+                query: clone_opt_str(parsed.query)
+                fragment: clone_opt_str(parsed.fragment)
+                has_authority: parsed.has_authority
+            }
+            return .Some(uri_comp_serialize(comp, false))
+        }
+    }
+    .Some(move value)
+}
+
+priv fn is_uri_delim_byte(b: u8) -> bool {
+    b == ':' || b == '/' || b == '?' || b == '#' || b == '@' || b == '\\' || b == 0u8
+}
+
+priv fn decode_mb_bytes(bytes: [u8], cp: u32) -> str needs { UrlmonHlinkHost } fails { HrError } {
+    if cp == CP_UTF8 {
+        let .Ok(s) = (try std.text.from_utf8_slice(bytes)) else { fail .Hr(INET_E_INVALID_URL) }
+        return move s
+    }
+    let units = UrlmonHlinkHost.decode_cp_to_utf16(cp, bytes) catch { _ => fail .Hr(INET_E_INVALID_URL) }
+    let .Some(text) = wunits_to_str_strict(units.view_of()) else { fail .Hr(INET_E_INVALID_URL) }
+    let in_d: Vec<u8> = []
+    for i in 0u64..bytes.len() {
+        if is_uri_delim_byte(bytes[i]) { in_d.push(bytes[i]) }
+    }
+    let out_d: Vec<u8> = []
+    for i in 0u64..text.len() {
+        if is_uri_delim_byte(text.byte(i)) { out_d.push(text.byte(i)) }
+    }
+    if in_d.len() != out_d.len() { fail .Hr(INET_E_SECURITY_PROBLEM) }
+    for i in 0u64..in_d.len() {
+        if in_d[i] != out_d[i] { fail .Hr(INET_E_SECURITY_PROBLEM) }
+    }
+    move text
+}
+
+priv fn percent_mb_bytes(input: [u8], host: bool) -> Vec<u8> fails { HrError } {
+    let out: Vec<u8> = Vec.with_capacity(input.len())
+    let n = input.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = input[i]
+        if b == '%' && (i + 2u64) < n {
+            if hex_val(input[i + 1u64]) is .Some(hi) {
+                if hex_val(input[i + 2u64]) is .Some(lo) {
+                    let val = (hi << 4u8) | lo
+                    if host || val >= 0x80u8 {
+                        if host && val < 0x80u8 && !is_ascii_alnum(val) && val != '-' && val != '_' {
+                            fail .Hr(INET_E_SECURITY_PROBLEM)
+                        }
+                        out.push(val)
+                        i += 3u64
+                        continue
+                    }
+                    out.push(b)
+                    i += 1u64
+                    continue
+                }
+            }
+            if host { fail .Hr(INET_E_INVALID_URL) }
+        }
+        out.push(b)
+        i += 1u64
+    }
+    move out
+}
+
+priv fn mb_text_component(bytes: [u8], cp: Option<u32>) -> str needs { UrlmonHlinkHost } fails { HrError } {
+    match cp {
+        .Some(c) => decode_mb_bytes(bytes, c)?
+        .None => {
+            let dec = percent_mb_bytes(bytes, false)?
+            decode_mb_bytes(dec.view_of(), CP_UTF8)?
+        }
+    }
+}
+
+priv fn mb_host_component(input: [u8], encoding: u32, cp: u32) -> str needs { UrlmonHlinkHost } fails { HrError } {
+    if input.len() > 0u64 && input[0] == '[' {
+        return decode_mb_bytes(input, CP_UTF8)?
+    }
+    let host_mask = encoding & (HOST_PERCENT_UTF8 | HOST_PERCENT_CP)
+    let host: str = if host_mask == HOST_PERCENT_UTF8 {
+        let dec = percent_mb_bytes(input, true)?
+        decode_mb_bytes(dec.view_of(), CP_UTF8)?
+    } else if host_mask == HOST_PERCENT_CP {
+        let dec = percent_mb_bytes(input, true)?
+        decode_mb_bytes(dec.view_of(), cp)?
+    } else {
+        let name = decode_mb_bytes(input, CP_UTF8)?
+        let has_xn = false
+        for lbl in name.split(".") {
+            if lbl.len() >= 4u64 && starts_with_ci(lbl, "xn--") { has_xn = true }
+        }
+        if has_xn {
+            let unicode = idn_convert(name, false)?
+            let round = idn_convert(unicode, true)?
+            if !eq_ci(round, name) { fail .Hr(INET_E_SECURITY_PROBLEM) }
+            move unicode
+        } else {
+            move name
+        }
+    }
+    for i in 0u64..host.len() {
+        let b = host.byte(i)
+        if b == '%' || b == '@' || b == ':' || b == '/' || b == '\\'
+            || b == '#' || b == '?' || b == '[' || b == ']' || is_ascii_space(b)
+        {
+            fail .Hr(INET_E_SECURITY_PROBLEM)
+        }
+    }
+    if has_control_char(host) { fail .Hr(INET_E_SECURITY_PROBLEM) }
+    move host
+}
+
+pub fn uri_multibyte(input: [u8], flags: u32, code_page: u32, create: u32) -> str needs { UrlmonHlinkHost } fails { HrError } {
+    if (flags & (0x7Fu32 ^ 0xFFFF_FFFFu32)) != 0u32
+        || popcount_u32(flags & 0x03u32) > 1u32
+        || popcount_u32(flags & 0x1Cu32) > 1u32
+        || popcount_u32(flags & 0x60u32) > 1u32
+    {
+        fail .Hr(E_INVALIDARG)
+    }
+    let cp = UrlmonHlinkHost.resolve_cp(code_page)
+    if (flags & (USER_AND_PATH_CP | HOST_PERCENT_CP | QUERY_AND_FRAGMENT_CP)) != 0u32
+        && !UrlmonHlinkHost.valid_cp(cp)
+    {
+        fail .Hr(E_INVALIDARG)
+    }
+    let path_cp: Option<u32> = if (flags & USER_AND_PATH_CP) != 0u32 { .Some(cp) } else { .None }
+    let extra_cp: Option<u32> = if (flags & QUERY_AND_FRAGMENT_CP) != 0u32 { .Some(cp) } else { .None }
+    let extra = input.len()
+    for i in 0u64..input.len() {
+        if input[i] == '?' || input[i] == '#' {
+            extra = i
+            break
+        }
+    }
+    let body = input[0u64..extra]
+    let suffix = input[extra..input.len()]
+    let scheme_opt: Option<str> = .None
+    let prefix: u64 = 0u64
+    for i in 0u64..body.len() {
+        if body[i] == ':' {
+            if (try std.text.from_utf8_slice(body[0u64..i])) is .Ok(cand) && is_valid_scheme_str(cand) {
+                scheme_opt = .Some(move cand)
+                prefix = i + 1u64
+            }
+            break
+        }
+    }
+    let output = std.bytes.Bytes.with_capacity(input.len())
+    let rest = body[prefix..body.len()]
+    let scheme_is_unknown = false
+    if scheme_opt is .Some(sc) {
+        scheme_is_unknown = scheme_from_name(sc) == URL_SCHEME_UNKNOWN
+        output.push_str(sc)
+        output.push_byte(':')
+    }
+    let opaque = (create & URI_CREATE_NO_CRACK_UNKNOWN_SCHEMES) != 0u32 && scheme_is_unknown
+    if !opaque && rest.len() >= 2u64 && rest[0] == '/' && rest[1] == '/' {
+        output.push_str("//")
+        let authority = rest[2u64..rest.len()]
+        let end = authority.len()
+        for i in 0u64..authority.len() {
+            if authority[i] == '/' {
+                end = i
+                break
+            }
+        }
+        let host_port = authority[0u64..end]
+        rest = authority[end..authority.len()]
+        let has_at = false
+        let at_pos: u64 = 0u64
+        for i in 0u64..host_port.len() {
+            if host_port[i] == '@' {
+                has_at = true
+                at_pos = i
+            }
+        }
+        if has_at {
+            output.push_str(mb_text_component(host_port[0u64..at_pos], path_cp)?)
+            output.push_byte('@')
+            host_port = host_port[(at_pos + 1u64)..host_port.len()]
+        }
+        let index = host_port.len()
+        if host_port.len() > 0u64 && host_port[0] == '[' {
+            let found = for i in 0u64..host_port.len() {
+                if host_port[i] == ']' {
+                    index = i + 1u64
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found { fail .Hr(INET_E_INVALID_URL) }
+        } else {
+            for i in 0u64..host_port.len() {
+                if host_port[i] == ':' { index = i }
+            }
+        }
+        let host_b = host_port[0u64..index]
+        let port_b = host_port[index..host_port.len()]
+        output.push_str(mb_host_component(host_b, flags, cp)?)
+        if port_b.len() > 0u64 {
+            if port_b[0] != ':' { fail .Hr(INET_E_INVALID_URL) }
+            for i in 1u64..port_b.len() {
+                if !is_ascii_digit(port_b[i]) { fail .Hr(INET_E_INVALID_URL) }
+            }
+            let .Ok(ps) = (try std.text.from_utf8_slice(port_b)) else { fail .Hr(INET_E_INVALID_URL) }
+            output.push_str(ps)
+        }
+    }
+    output.push_str(mb_text_component(rest, path_cp)?)
+    output.push_str(mb_text_component(suffix, extra_cp)?)
+    bytes_to_str_lossy(output.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// `IUri` COM object (28 slots) + `CreateUri*` exports
+// ---------------------------------------------------------------------------
+
+pub fn uri_native_clone(st: UrlmonHlinkState, ptr: u64) -> Option<ParsedUri> {
+    if ptr == 0u64 { return .None }
+    match st.uris.get_view(ptr) {
+        .Some(e) => .Some(clone_parsed_uri(e.parsed))
+        .None => .None
+    }
+}
+
+pub fn uri_is_native(st: UrlmonHlinkState, ptr: u64) -> bool {
+    ptr != 0u64 && st.uris.contains(ptr)
+}
+
+pub fn new_uri_obj(mut st: UrlmonHlinkState, move parsed: ParsedUri, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_vtables(mut st) { return E_OUTOFMEMORY }
+    let va = alloc_com_2(mut st, st.vtables.uri, st.vtables.uri_fac)
+    if va == 0u64 { return E_OUTOFMEMORY }
+    st.uris.insert(va, UriEntry { refs: 1u32, parsed: move parsed, canonical_wide_va: 0u64 })
+    wr_u64(out_va, va)
+    S_OK
+}
+
+pub fn uri_add_ref(mut st: UrlmonHlinkState, this: u64) -> u64 {
+    let .Some(e) = st.uris.remove(this) else { return 0u64 }
+    let next = wrap_add_u32(e.refs, 1u32)
+    e.refs = next
+    st.uris.insert(this, move e)
+    ret_u32(next)
+}
+
+pub fn uri_release(mut st: UrlmonHlinkState, this: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = st.uris.remove(this) else { return 0u64 }
+    if e.refs <= 1u32 {
+        if e.canonical_wide_va != 0u64 { state_heap_free(mut st, e.canonical_wide_va) }
+        state_heap_free(mut st, this)
+        0u64
+    } else {
+        let next = e.refs - 1u32
+        e.refs = next
+        st.uris.insert(this, move e)
+        ret_u32(next)
+    }
+}
+
+pub fn uri_qi(mut st: UrlmonHlinkState, this: u64, riid_va: u64, ppv_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return ret_i32(E_POINTER) }
+    write_null_out(ppv_va)
+    if !st.uris.contains(this) { return ret_i32(E_INVALIDARG) }
+    let .Some(iid) = rd_guid_opt(riid_va) else { return ret_i32(E_POINTER) }
+    if iid == IID_IURIBUILDERFACTORY {
+        let _ = uri_add_ref(mut st, this)
+        wr_u64(ppv_va, this + 8u64)
+        return ret_i32(S_OK)
+    }
+    if iid == IID_IUNKNOWN || iid == IID_IURI {
+        let _ = uri_add_ref(mut st, this)
+        wr_u64(ppv_va, this)
+        return ret_i32(S_OK)
+    }
+    ret_i32(E_NOINTERFACE)
+}
+
+pub fn uri_get_property_bstr(
+    mut st: UrlmonHlinkState,
+    this: u64,
+    prop: u32,
+    pbstr_va: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if pbstr_va == 0u64 { return ret_i32(E_POINTER) }
+    if prop == URI_PROPERTY_ZONE {
+        let empty = alloc_bstr_empty(mut st)
+        wr_u64(pbstr_va, empty)
+        return ret_i32(if empty == 0u64 { E_OUTOFMEMORY } else { S_FALSE })
+    }
+    if prop > URI_PROPERTY_STRING_LAST {
+        write_null_out(pbstr_va)
+        return ret_i32(E_INVALIDARG)
+    }
+    let .Some(parsed) = uri_native_clone(st, this) else { return ret_i32(E_INVALIDARG) }
+    match try uri_encoding_property(parsed, prop, flags, false) {
+        .Err(HrError.Hr(hr)) => ret_i32(hr)
+        .Ok(.Some(s)) => {
+            let b = alloc_bstr(mut st, s)
+            if b == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+            wr_u64(pbstr_va, b)
+            ret_i32(S_OK)
+        }
+        .Ok(.None) => {
+            let b = alloc_bstr_empty(mut st)
+            wr_u64(pbstr_va, b)
+            ret_i32(if b == 0u64 { E_OUTOFMEMORY } else { S_FALSE })
+        }
+    }
+}
+
+pub fn uri_get_property_length(
+    st: UrlmonHlinkState,
+    this: u64,
+    prop: u32,
+    pcch_va: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if pcch_va == 0u64 { return ret_i32(E_POINTER) }
+    if prop > URI_PROPERTY_STRING_LAST {
+        wr_u32(pcch_va, 0u32)
+        return ret_i32(E_INVALIDARG)
+    }
+    let .Some(parsed) = uri_native_clone(st, this) else { return ret_i32(E_INVALIDARG) }
+    match try uri_encoding_property(parsed, prop, flags, true) {
+        .Err(HrError.Hr(hr)) => {
+            wr_u32(pcch_va, 0u32)
+            ret_i32(hr)
+        }
+        .Ok(.Some(s)) => {
+            wr_u32(pcch_va, low_u32(win32_rt_base.utf16_code_unit_len(s)))
+            ret_i32(S_OK)
+        }
+        .Ok(.None) => {
+            wr_u32(pcch_va, 0u32)
+            ret_i32(S_FALSE)
+        }
+    }
+}
+
+pub fn uri_get_property_dword(
+    st: UrlmonHlinkState,
+    this: u64,
+    prop: u32,
+    pdw_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if pdw_va == 0u64 { return ret_i32(E_INVALIDARG) }
+    if prop == URI_PROPERTY_ZONE {
+        wr_u32(pdw_va, 0xFFFF_FFFFu32)
+        return ret_i32(E_NOTIMPL)
+    }
+    if prop < URI_PROPERTY_HOST_TYPE || prop > URI_PROPERTY_DWORD_LAST {
+        wr_u32(pdw_va, 0u32)
+        return ret_i32(E_INVALIDARG)
+    }
+    let .Some(parsed) = uri_native_clone(st, this) else { return ret_i32(E_INVALIDARG) }
+    match parsed_uri_dword_prop(parsed, prop) {
+        .Some(v) => {
+            wr_u32(pdw_va, v)
+            ret_i32(S_OK)
+        }
+        .None => {
+            wr_u32(pdw_va, 0u32)
+            ret_i32(S_FALSE)
+        }
+    }
+}
+
+pub fn iuri_get_canonical_string(
+    mut st: UrlmonHlinkState,
+    iuri: u64,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if iuri == 0u64 { return .None }
+    if uri_native_clone(st, iuri) is .Some(p) {
+        return .Some(parsed_uri_canonical(p))
+    }
+    let out_va = state_heap_alloc(mut st, 8u64, true)
+    if out_va == 0u64 { return .None }
+    let a1: [u64; 1] = [out_va]
+    let hr = match call_com_raw(mut st, iuri, 7u64, a1) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_FAIL
+    }
+    let bstr = rd_u64(out_va)
+    if hr == S_OK && bstr != 0u64 {
+        let s = read_wide_z(bstr)
+        free_bstr(mut st, bstr)
+        state_heap_free(mut st, out_va)
+        return .Some(move s)
+    }
+    if bstr != 0u64 { free_bstr(mut st, bstr) }
+    wr_u64(out_va, 0u64)
+    let hr2 = match call_com_raw(mut st, iuri, 18u64, a1) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_FAIL
+    }
+    let raw = rd_u64(out_va)
+    state_heap_free(mut st, out_va)
+    if hr2 >= 0i32 && raw != 0u64 {
+        let s = read_wide_z(raw)
+        free_bstr(mut st, raw)
+        return .Some(move s)
+    }
+    .None
+}
+
+pub fn dispatch_uri_slot(
+    mut st: UrlmonHlinkState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let this = a.rcx
+    match slot {
+        0u32 => .Some(uri_qi(mut st, this, a.rdx, a.r8))
+        1u32 => .Some(uri_add_ref(mut st, this))
+        2u32 => .Some(uri_release(mut st, this))
+        3u32 => .Some(uri_get_property_bstr(mut st, this, a.u32(1u64), a.r8, a.u32(3u64)))
+        4u32 => .Some(uri_get_property_length(st, this, a.u32(1u64), a.r8, a.u32(3u64)))
+        5u32 => .Some(uri_get_property_dword(st, this, a.u32(1u64), a.r8))
+        6u32 => {
+            let prop = a.u32(1u64)
+            let pf = a.r8
+            if pf == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            if prop > URI_PROPERTY_DWORD_LAST {
+                wr_i32(pf, WIN32_FALSE)
+                return .Some(ret_i32(E_INVALIDARG))
+            }
+            let .Some(p) = uri_native_clone(st, this) else { return .Some(ret_i32(E_INVALIDARG)) }
+            let mask = parsed_uri_property_mask(p)
+            wr_i32(pf, if (mask & (1u32 << prop)) != 0u32 { WIN32_TRUE } else { WIN32_FALSE })
+            .Some(ret_i32(S_OK))
+        }
+        7u32 => .Some(uri_get_property_bstr(mut st, this, URI_PROPERTY_ABSOLUTE_URI, a.rdx, 0u32))
+        8u32 => .Some(uri_get_property_bstr(mut st, this, URI_PROPERTY_AUTHORITY, a.rdx, 0u32))
+        9u32 => .Some(uri_get_property_bstr(mut st, this, URI_PROPERTY_DISPLAY_URI, a.rdx, 0u32))
+        10u32 => .Some(uri_get_property_bstr(mut st, this, URI_PROPERTY_DOMAIN, a.rdx, 0u32))
+        11u32 => .Some(uri_get_property_bstr(mut st, this, URI_PROPERTY_EXTENSION, a.rdx, 0u32))
+        12u32 => .Some(uri_get_property_bstr(mut st, this, URI_PROPERTY_FRAGMENT, a.rdx, 0u32))
+        13u32 => .Some(uri_get_property_bstr(mut st, this, URI_PROPERTY_HOST, a.rdx, 0u32))
+        14u32 => .Some(uri_get_property_bstr(mut st, this, URI_PROPERTY_PASSWORD, a.rdx, 0u32))
+        15u32 => .Some(uri_get_property_bstr(mut st, this, URI_PROPERTY_PATH, a.rdx, 0u32))
+        16u32 => .Some(uri_get_property_bstr(mut st, this, URI_PROPERTY_PATH_AND_QUERY, a.rdx, 0u32))
+        17u32 => .Some(uri_get_property_bstr(mut st, this, URI_PROPERTY_QUERY, a.rdx, 0u32))
+        18u32 => .Some(uri_get_property_bstr(mut st, this, URI_PROPERTY_RAW_URI, a.rdx, 0u32))
+        19u32 => .Some(uri_get_property_bstr(mut st, this, URI_PROPERTY_SCHEME_NAME, a.rdx, 0u32))
+        20u32 => .Some(uri_get_property_bstr(mut st, this, URI_PROPERTY_USER_INFO, a.rdx, 0u32))
+        21u32 => .Some(uri_get_property_bstr(mut st, this, URI_PROPERTY_USER_NAME, a.rdx, 0u32))
+        22u32 => .Some(uri_get_property_dword(st, this, URI_PROPERTY_HOST_TYPE, a.rdx))
+        23u32 => .Some(uri_get_property_dword(st, this, URI_PROPERTY_PORT, a.rdx))
+        24u32 => .Some(uri_get_property_dword(st, this, URI_PROPERTY_SCHEME, a.rdx))
+        25u32 => .Some(uri_get_property_dword(st, this, URI_PROPERTY_ZONE, a.rdx))
+        26u32 => {
+            if a.rdx == 0u64 { return .Some(ret_i32(E_POINTER)) }
+            let .Some(p) = uri_native_clone(st, this) else { return .Some(ret_i32(E_INVALIDARG)) }
+            wr_u32(a.rdx, parsed_uri_property_mask(p))
+            .Some(ret_i32(S_OK))
+        }
+        27u32 => {
+            let other = a.rdx
+            let pf = a.r8
+            if pf == 0u64 { return .Some(ret_i32(E_POINTER)) }
+            if other == 0u64 {
+                wr_i32(pf, WIN32_FALSE)
+                return .Some(ret_i32(S_OK))
+            }
+            let .Some(p) = uri_native_clone(st, this) else { return .Some(ret_i32(E_INVALIDARG)) }
+            let self_str = parsed_uri_canonical(p)
+            let eq = match iuri_get_canonical_string(mut st, other) {
+                .Some(o) => o == self_str
+                .None => false
+            }
+            wr_i32(pf, if eq { WIN32_TRUE } else { WIN32_FALSE })
+            .Some(ret_i32(S_OK))
+        }
+        _ => .None
+    }
+}
+
+pub fn create_uri_str(
+    mut st: UrlmonHlinkState,
+    text: str,
+    flags: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    write_null_out(out_va)
+    if conflicting_create_flags(flags) { return E_INVALIDARG }
+    let parsed = parse_uri(text, flags) catch {
+        HrError.Hr(hr) => return hr
+    }
+    new_uri_obj(mut st, move parsed, out_va)
+}
+
+pub fn urlmon_create_uri(
+    mut st: UrlmonHlinkState,
+    pwz_uri: u64,
+    dw_flags: u32,
+    dw_reserved: u64,
+    pp_uri: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_uri == 0u64 { return E_INVALIDARG }
+    write_null_out(pp_uri)
+    if pwz_uri == 0u64 || dw_reserved != 0u64 || conflicting_create_flags(dw_flags) {
+        return E_INVALIDARG
+    }
+    create_uri_str(mut st, read_wide_z(pwz_uri), dw_flags, pp_uri)
+}
+
+pub fn urlmon_create_uri_with_fragment(
+    mut st: UrlmonHlinkState,
+    pwz_uri: u64,
+    pwz_fragment: u64,
+    dw_flags: u32,
+    dw_reserved: u64,
+    pp_uri: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_uri == 0u64 { return E_POINTER }
+    write_null_out(pp_uri)
+    if pwz_uri == 0u64 || dw_reserved != 0u64 { return E_INVALIDARG }
+    let base = read_wide_z(pwz_uri)
+    if read_wide_z_opt(pwz_fragment) is .Some(frag) {
+        if contains_byte(base, '#') { return E_INVALIDARG }
+        let combined = if frag.starts_with("#") { "$base$frag" } else { "$base#$frag" }
+        return create_uri_str(mut st, combined, dw_flags, pp_uri)
+    }
+    create_uri_str(mut st, base, dw_flags, pp_uri)
+}
+
+pub fn urlmon_create_uri_from_multibyte(
+    mut st: UrlmonHlinkState,
+    psz_ansi: u64,
+    enc_flags: u32,
+    code_page: u32,
+    create_flags: u32,
+    reserved: u64,
+    pp_uri: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if pp_uri == 0u64 { return E_INVALIDARG }
+    write_null_out(pp_uri)
+    if psz_ansi == 0u64 || reserved != 0u64 || conflicting_create_flags(create_flags) {
+        return E_INVALIDARG
+    }
+    let bytes = read_ansi_bytes_z(psz_ansi, DEFAULT_MAX_STR_LEN)
+    let text = uri_multibyte(bytes.view_of(), enc_flags, code_page, create_flags) catch {
+        HrError.Hr(hr) => return hr
+    }
+    create_uri_str(mut st, text, create_flags, pp_uri)
+}

@@ -1,0 +1,1101 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{hlink,jsproxy,url,urlmon}.rs and
+// crates/win32-rt/src/misc/urlmon/*.rs (adapted from Wine 11.23 / 12.0-rc2
+// dlls/{hlink,jsproxy,url,urlmon,iertutil}).
+// Copyright 1998-1999 Juergen Schmied, 1999 Noomen Hamza, 1999 Ulrich Czekalla,
+// 2000 Patrik Stridvall, 2002 Huw D M Davies, 2003 Mike McCormack,
+// 2004-2012 Jacek Caban for CodeWeavers, 2005 Aric Stewart for CodeWeavers,
+// 2006 Alexandre Julliard, 2009 Detlef Riekenberg, 2010-2011 Thomas Mullaly,
+// 2014 Hans Leidekker for CodeWeavers, 2026 Zhiyi Zhang, and the Wine project authors.
+
+/// Core slot `0x8A` dispatch band constants, COM vtable slot layout (`337`
+/// slots across `31` interfaces), uniform descriptor structs, `Win64Args`,
+/// caller-owned `UrlmonHlinkState` (zero globals, zero new TLS slots,
+/// idempotent `.destroy()`), allocator helpers, and COM invocation helpers
+/// (with direct reentrant in-process dispatch for package-owned COM tokens).
+namespace win32_urlmon_hlink_ext
+
+pub const ABI_VERSION: u32 = 1u32
+
+pub const HLINK_DLL: str = "hlink.dll"
+pub const JSPROXY_DLL: str = "jsproxy.dll"
+pub const URL_DLL: str = "url.dll"
+pub const URLMON_DLL: str = "urlmon.dll"
+pub const PROPSYS_DLL: str = "propsys.dll"
+
+/// Reserved 16 MiB synthetic dispatch band (Wave W5 slot `0x8A`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_8A00_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper bound of the reserved 16 MiB slot `0x8A` band.
+pub const BAND_END: u64 = 0xFFFF_4000_8B00_0000u64
+
+/// Starting token index for internal COM vtable methods (`0xFFFF_4000_8A01_0000`).
+pub const COM_VTABLE_BASE_INDEX: u64 = 0x1000u64
+pub const COM_DISPATCH_BASE: u64 = DISPATCH_BASE + (COM_VTABLE_BASE_INDEX * DISPATCH_STRIDE)
+
+// Internal COM vtable method offsets relative to `COM_VTABLE_BASE_INDEX` (`0..337`).
+pub const COM_URI_BASE: u32 = 0u32
+pub const COM_URI_COUNT: u32 = 28u32
+pub const COM_URI_FAC_BASE: u32 = 28u32
+pub const COM_URI_FAC_COUNT: u32 = 5u32
+pub const COM_BUILDER_BASE: u32 = 33u32
+pub const COM_BUILDER_COUNT: u32 = 26u32
+pub const COM_BINDCTX_BASE: u32 = 59u32
+pub const COM_BINDCTX_COUNT: u32 = 13u32
+pub const COM_BSC_BASE: u32 = 72u32
+pub const COM_BSC_COUNT: u32 = 12u32
+pub const COM_BSC_SP_BASE: u32 = 84u32
+pub const COM_BSC_SP_COUNT: u32 = 4u32
+pub const COM_BSC_BI_BASE: u32 = 88u32
+pub const COM_BSC_BI_COUNT: u32 = 5u32
+pub const COM_FMTENUM_BASE: u32 = 93u32
+pub const COM_FMTENUM_COUNT: u32 = 7u32
+pub const COM_SESSION_BASE: u32 = 100u32
+pub const COM_SESSION_COUNT: u32 = 10u32
+pub const COM_FPROT_BASE: u32 = 110u32
+pub const COM_FPROT_COUNT: u32 = 14u32
+pub const COM_FPROT_BI_BASE: u32 = 124u32
+pub const COM_FPROT_BI_COUNT: u32 = 5u32
+pub const COM_FPROT_SINK_BASE: u32 = 129u32
+pub const COM_FPROT_SINK_COUNT: u32 = 7u32
+pub const COM_FPROT_SP_BASE: u32 = 136u32
+pub const COM_FPROT_SP_COUNT: u32 = 4u32
+pub const COM_FPROT_PRI_BASE: u32 = 140u32
+pub const COM_FPROT_PRI_COUNT: u32 = 5u32
+pub const COM_ZONEMGR_BASE: u32 = 145u32
+pub const COM_ZONEMGR_COUNT: u32 = 21u32
+pub const COM_URLMK_BASE: u32 = 166u32
+pub const COM_URLMK_COUNT: u32 = 23u32
+pub const COM_URLMK_UC_BASE: u32 = 189u32
+pub const COM_URLMK_UC_COUNT: u32 = 4u32
+pub const COM_URLMK_CF_BASE: u32 = 193u32
+pub const COM_URLMK_CF_COUNT: u32 = 5u32
+pub const COM_FSTM_BASE: u32 = 198u32
+pub const COM_FSTM_COUNT: u32 = 14u32
+pub const COM_BINDING_BASE: u32 = 212u32
+pub const COM_BINDING_COUNT: u32 = 9u32
+pub const COM_SBC_BASE: u32 = 221u32
+pub const COM_SBC_COUNT: u32 = 13u32
+pub const COM_FILEMK_BASE: u32 = 234u32
+pub const COM_FILEMK_COUNT: u32 = 23u32
+pub const COM_HLINK_BASE: u32 = 257u32
+pub const COM_HLINK_COUNT: u32 = 17u32
+pub const COM_HLINK_PS_BASE: u32 = 274u32
+pub const COM_HLINK_PS_COUNT: u32 = 8u32
+pub const COM_HLINK_DO_BASE: u32 = 282u32
+pub const COM_HLINK_DO_COUNT: u32 = 12u32
+pub const COM_ENUMHL_BASE: u32 = 294u32
+pub const COM_ENUMHL_COUNT: u32 = 7u32
+pub const COM_BROWSE_BASE: u32 = 301u32
+pub const COM_BROWSE_COUNT: u32 = 17u32
+pub const COM_EXT_BASE: u32 = 318u32
+pub const COM_EXT_COUNT: u32 = 5u32
+pub const COM_EXT_AUTH_BASE: u32 = 323u32
+pub const COM_EXT_AUTH_COUNT: u32 = 4u32
+pub const COM_EXT_HTTP_BASE: u32 = 327u32
+pub const COM_EXT_HTTP_COUNT: u32 = 5u32
+pub const COM_HLCF_BASE: u32 = 332u32
+pub const COM_HLCF_COUNT: u32 = 5u32
+
+pub const COM_METHOD_COUNT: u64 = 337u64
+pub const COM_DISPATCH_END: u64 = COM_DISPATCH_BASE + (COM_METHOD_COUNT * DISPATCH_STRIDE)
+
+/// Offset from `x86_interp.HostCall` `rsp` to the 5th Win64 argument (`0x20`).
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+
+priv const INITIAL_HEAP_BYTES: u64 = 64u64 * 1024u64
+
+// ---------------------------------------------------------------------------
+// Public errors and descriptor structs
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum StateError {
+    Heap(win32_rt_base.HeapError)
+}
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub ord_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+@derive(Eq, Show)
+pub struct OrdinalExport {
+    pub dll: str
+    pub ordinal: u16
+    pub name: str
+    pub ordinal_only: bool
+    pub is_forward: bool
+    pub index: u32
+}
+
+@derive(Eq, Show)
+pub struct ForwardExport {
+    pub dll: str
+    pub name: str
+    pub ordinal: u16
+    pub ordinal_only: bool
+    pub target_dll: str
+    pub target_name: str
+    pub target_ordinal: u16
+}
+
+// ---------------------------------------------------------------------------
+// Win64 ABI argument snapshot (GPRs + `HostCall` stack + inline COM args)
+// ---------------------------------------------------------------------------
+
+@derive(Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+    pub inline_stack: bool = false
+    pub s4: u64 = 0u64
+    pub s5: u64 = 0u64
+    pub s6: u64 = 0u64
+    pub s7: u64 = 0u64
+    pub s8: u64 = 0u64
+    pub s9: u64 = 0u64
+    pub s10: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, inline_stack: false, s4: 0u64, s5: 0u64, s6: 0u64, s7: 0u64, s8: 0u64, s9: 0u64, s10: 0u64 }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let adj = if rsp != 0u64 && rsp <= std.u64.MAX - 8u64 { rsp + 8u64 } else { 0u64 }
+    Win64Args.from_host_call(rcx, rdx, r8, r9, adj)
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args.from_regs(
+        ctx.gpr[win32_abi_core.RCX],
+        ctx.gpr[win32_abi_core.RDX],
+        ctx.gpr[win32_abi_core.R8],
+        ctx.gpr[win32_abi_core.R9],
+        ctx.gpr[win32_abi_core.RSP],
+    )
+}
+
+pub fn Win64Args.from_slice(args: [u64]) -> Win64Args {
+    let n = args.len()
+    Win64Args {
+        rcx: if n > 0u64 { args[0] } else { 0u64 }
+        rdx: if n > 1u64 { args[1] } else { 0u64 }
+        r8: if n > 2u64 { args[2] } else { 0u64 }
+        r9: if n > 3u64 { args[3] } else { 0u64 }
+        rsp: 0u64
+        inline_stack: true
+        s4: if n > 4u64 { args[4] } else { 0u64 }
+        s5: if n > 5u64 { args[5] } else { 0u64 }
+        s6: if n > 6u64 { args[6] } else { 0u64 }
+        s7: if n > 7u64 { args[7] } else { 0u64 }
+        s8: if n > 8u64 { args[8] } else { 0u64 }
+        s9: if n > 9u64 { args[9] } else { 0u64 }
+        s10: if n > 10u64 { args[10] } else { 0u64 }
+    }
+}
+
+pub fn Win64Args.try_arg(a: Win64Args, index: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if a.inline_stack {
+        return match index {
+            0u64 => .Some(a.rcx)
+            1u64 => .Some(a.rdx)
+            2u64 => .Some(a.r8)
+            3u64 => .Some(a.r9)
+            4u64 => .Some(a.s4)
+            5u64 => .Some(a.s5)
+            6u64 => .Some(a.s6)
+            7u64 => .Some(a.s7)
+            8u64 => .Some(a.s8)
+            9u64 => .Some(a.s9)
+            10u64 => .Some(a.s10)
+            _ => .None
+        }
+    }
+    match index {
+        0u64 => .Some(a.rcx)
+        1u64 => .Some(a.rdx)
+        2u64 => .Some(a.r8)
+        3u64 => .Some(a.r9)
+        _ => {
+            if a.rsp == 0u64 { return .None }
+            let .Some(slot) = checked_mul64(index - 4u64, 8u64) else { return .None }
+            let .Some(off) = checked_add64(WIN64_STACK_ARG_OFFSET, slot) else { return .None }
+            let .Some(va) = checked_add64(a.rsp, off) else { return .None }
+            if !is_valid_guest_span(va, 8u64) { return .None }
+            .Some(rd_u64(va))
+        }
+    }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    a.try_arg(index) ?? 0u64
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+pub fn Win64Args.i64(a: Win64Args, index: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    a.arg(index).cast_signed()
+}
+
+// ---------------------------------------------------------------------------
+// COM object records & owned package state (zero globals)
+// ---------------------------------------------------------------------------
+
+@derive(Default, Eq, Show)
+pub struct ComVtables {
+    pub initialized: bool = false
+    pub uri: u64 = 0u64
+    pub uri_fac: u64 = 0u64
+    pub builder: u64 = 0u64
+    pub bindctx: u64 = 0u64
+    pub bsc: u64 = 0u64
+    pub bsc_sp: u64 = 0u64
+    pub bsc_bi: u64 = 0u64
+    pub fmtenum: u64 = 0u64
+    pub session: u64 = 0u64
+    pub fprot: u64 = 0u64
+    pub fprot_bi: u64 = 0u64
+    pub fprot_sink: u64 = 0u64
+    pub fprot_sp: u64 = 0u64
+    pub fprot_pri: u64 = 0u64
+    pub zonemgr: u64 = 0u64
+    pub urlmk: u64 = 0u64
+    pub urlmk_uc: u64 = 0u64
+    pub urlmk_cf: u64 = 0u64
+    pub fstm: u64 = 0u64
+    pub binding: u64 = 0u64
+    pub sbc: u64 = 0u64
+    pub filemk: u64 = 0u64
+    pub hlink: u64 = 0u64
+    pub hlink_ps: u64 = 0u64
+    pub hlink_do: u64 = 0u64
+    pub enumhl: u64 = 0u64
+    pub browse: u64 = 0u64
+    pub ext: u64 = 0u64
+    pub ext_auth: u64 = 0u64
+    pub ext_http: u64 = 0u64
+    pub hlcf: u64 = 0u64
+}
+
+pub struct ParsedUri {
+    pub create_flags: u32
+    pub raw_uri: str
+    pub absolute_uri: Option<str>
+    pub display_uri: Option<str>
+    pub authority: Option<str>
+    pub scheme_name: Option<str>
+    pub scheme: u32
+    pub user_info: Option<str>
+    pub user_name: Option<str>
+    pub password: Option<str>
+    pub host: Option<str>
+    pub host_type: Option<u32>
+    pub domain: Option<str>
+    pub port: Option<u32>
+    pub path: Option<str>
+    pub query: Option<str>
+    pub path_and_query: Option<str>
+    pub fragment: Option<str>
+    pub extension: Option<str>
+    pub is_relative: bool
+    pub has_authority: bool
+}
+
+pub struct UriEntry {
+    pub refs: u32
+    pub parsed: ParsedUri
+    pub canonical_wide_va: u64
+}
+
+/// Guest-allocated NUL-terminated wide string retained by `IUriBuilder` (index 0..15).
+pub struct BuilderStrSlot {
+    pub present: bool
+    pub va: u64
+    pub unit_len: u32
+    pub text: str
+}
+
+pub struct UriBuilderEntry {
+    pub refs: u32
+    pub base_uri: u64
+    pub original_flags: u32
+    pub slots: Vec<BuilderStrSlot> // length 15 (0..=URI_PROPERTY_STRING_LAST)
+    pub modified: u32
+    pub has_base_port: bool
+    pub base_port: u32
+    pub has_port: i32
+    pub port: u32
+}
+
+pub struct BindParamEntry {
+    pub is_bound: bool
+    pub has_key: bool
+    pub key: Vec<u16>
+    pub object_va: u64
+}
+
+pub struct BindCtxEntry {
+    pub refs: u32
+    pub is_async: bool
+    pub base_ctx: u64
+    pub options: Vec<u8> // 48 bytes
+    pub entries: Vec<BindParamEntry>
+    pub media_classes: Map<str, Guid>
+}
+
+@derive(Copy, Eq, Show)
+pub struct BscHolderEntry {
+    pub refs: u32
+    pub callback_va: u64
+    pub services_va: u64
+}
+
+pub struct FormatEnumEntry {
+    pub refs: u32
+    pub shell: bool
+    pub count: u64
+    pub data: Vec<u8> // count * 32 bytes
+    pub pos: u64
+}
+
+pub struct SessionHandler {
+    pub cf_va: u64
+    pub clsid: Guid
+    pub key: str
+}
+
+// FileProtocol phase: 0=New, 1=Active, 2=Reported, 3=Terminated
+@derive(Copy, Eq, Show)
+pub struct FileProtocolEntry {
+    pub refs: u32
+    pub priority: i32
+    pub phase: u32
+    pub reported_hr: i32
+    pub has_cancelled: bool
+    pub cancelled_hr: i32
+    pub sink_va: u64
+    pub info_va: u64
+    pub services_va: u64
+    pub file_handle: u64
+    pub pins: u32
+}
+
+pub struct ZoneManagerEntry {
+    pub refs: u32
+    pub enums: Vec<Option<Vec<u32>>>
+}
+
+@derive(Copy, Eq, Show)
+pub struct UrlMonikerEntry {
+    pub refs: u32
+    pub uri_va: u64
+    pub url_name_bstr: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct UrlFileStreamEntry {
+    pub refs: u32
+    pub inner_stream_va: u64
+}
+
+// SyncBinding phase: 0=Active, 1=Aborted, 2=Stopped
+@derive(Copy, Eq, Show)
+pub struct SyncBindingEntry {
+    pub refs: u32
+    pub phase: u32
+    pub stopped_hr: i32
+}
+
+pub struct FileMonikerEntry {
+    pub refs: u32
+    pub path: str
+}
+
+pub struct StdHlinkEntry {
+    pub refs: u32
+    pub friendly_name: Option<str>
+    pub location: Option<str>
+    pub target_frame: Option<str>
+    pub moniker_va: u64
+    pub site_va: u64
+    pub site_data: u32
+    pub is_absolute: bool
+    pub dirty: bool
+}
+
+pub struct EnumHlItemEntry {
+    pub refs: u32
+    pub ids: Vec<u32>
+    pub names: Vec<str>
+    pub pos: u64
+}
+
+pub struct BrowseRegObj {
+    pub cookie: u32
+    pub key: str
+    pub punk_va: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct BrowseStackItem {
+    pub hlid: u32
+    pub link_va: u64
+}
+
+pub struct BrowseCtxEntry {
+    pub refs: u32
+    pub has_window_info: bool
+    pub window_info: Vec<u8>
+    pub links: Vec<BrowseStackItem>
+    pub current: Option<u64>
+    pub next_hlid: u32
+    pub next_cookie: u32
+    pub registered: Vec<BrowseRegObj>
+}
+
+pub struct ExtServEntry {
+    pub refs: u32
+    pub hwnd: u64
+    pub username: Option<str>
+    pub password: Option<str>
+    pub headers: Option<str>
+}
+
+@derive(Copy, Eq, Show)
+pub struct HlinkFactoryEntry {
+    pub refs: u32
+    pub is_browse_ctx: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct Advertisement {
+    pub state: u32
+    pub version_ms: u32
+    pub version_ls: u32
+}
+
+/// Caller-owned runtime state for `win32_urlmon_hlink_ext` (slot `0x8A`).
+pub struct UrlmonHlinkState {
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    pub destroyed: bool
+    pub com_depth: u32
+    pub heap: win32_rt_base.GuestHeap
+    pub vtables: ComVtables
+    pub owned_co_allocs: Set<u64>
+    pub owned_local_allocs: Set<u64>
+    pub owned_global_allocs: Map<u64, u64>
+    pub owned_bstrs: Map<u64, u32>
+    pub pac_script: Option<str>
+    pub custom_user_agent: Option<str>
+    pub feature_flags: [i8; 28]
+    pub esc_cached: i8
+    pub security_hklm_only: u32
+    pub browser_active_mask: u8
+    pub advertisements: Map<str, Advertisement>
+    pub session_namespaces: Vec<SessionHandler>
+    pub session_mime_filters: Vec<SessionHandler>
+    pub hlink_module_refs: u32
+    pub hlink_special_refs: Map<u32, str>
+    pub uris: Map<u64, UriEntry>
+    pub uri_builders: Map<u64, UriBuilderEntry>
+    pub bind_ctxs: Map<u64, BindCtxEntry>
+    pub bsc_holders: Map<u64, BscHolderEntry>
+    pub format_enums: Map<u64, FormatEnumEntry>
+    pub sessions: Map<u64, u32>
+    pub file_protocols: Map<u64, FileProtocolEntry>
+    pub zone_managers: Map<u64, ZoneManagerEntry>
+    pub url_monikers: Map<u64, UrlMonikerEntry>
+    pub url_mk_factories: Map<u64, u32>
+    pub url_file_streams: Map<u64, UrlFileStreamEntry>
+    pub sync_bindings: Map<u64, SyncBindingEntry>
+    pub simple_bind_ctxs: Map<u64, u32>
+    pub file_monikers: Map<u64, FileMonikerEntry>
+    pub hlinks: Map<u64, StdHlinkEntry>
+    pub enum_hlitems: Map<u64, EnumHlItemEntry>
+    pub browse_ctxs: Map<u64, BrowseCtxEntry>
+    pub ext_servs: Map<u64, ExtServEntry>
+    pub hlink_factories: Map<u64, HlinkFactoryEntry>
+}
+
+pub fn UrlmonHlinkState.new_at(
+    base: u64,
+    stride: u64,
+) -> UrlmonHlinkState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    let heap = win32_rt_base.GuestHeap.create(0u32, INITIAL_HEAP_BYTES, 0u64) catch {
+        e => fail .Heap(e)
+    }
+    UrlmonHlinkState {
+        dispatch_base: base
+        dispatch_stride: stride
+        destroyed: false
+        com_depth: 0u32
+        heap: move heap
+        vtables: ComVtables {}
+        owned_co_allocs: Set.new()
+        owned_local_allocs: Set.new()
+        owned_global_allocs: Map.new()
+        owned_bstrs: Map.new()
+        pac_script: .None
+        custom_user_agent: .None
+        feature_flags: [-1i8; 28]
+        esc_cached: -1i8
+        security_hklm_only: 0u32
+        browser_active_mask: 0u8
+        advertisements: Map.new()
+        session_namespaces: []
+        session_mime_filters: []
+        hlink_module_refs: 0u32
+        hlink_special_refs: Map.new()
+        uris: Map.new()
+        uri_builders: Map.new()
+        bind_ctxs: Map.new()
+        bsc_holders: Map.new()
+        format_enums: Map.new()
+        sessions: Map.new()
+        file_protocols: Map.new()
+        zone_managers: Map.new()
+        url_monikers: Map.new()
+        url_mk_factories: Map.new()
+        url_file_streams: Map.new()
+        sync_bindings: Map.new()
+        simple_bind_ctxs: Map.new()
+        file_monikers: Map.new()
+        hlinks: Map.new()
+        enum_hlitems: Map.new()
+        browse_ctxs: Map.new()
+        ext_servs: Map.new()
+        hlink_factories: Map.new()
+    }
+}
+
+pub fn UrlmonHlinkState.new() -> UrlmonHlinkState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    UrlmonHlinkState.new_at(DISPATCH_BASE, DISPATCH_STRIDE)?
+}
+
+pub fn UrlmonHlinkState.is_destroyed(st: UrlmonHlinkState) -> bool {
+    st.destroyed
+}
+
+pub fn UrlmonHlinkState.destroy_with_host(
+    mut st: UrlmonHlinkState,
+) needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if st.destroyed { return }
+    let handles: Vec<u64> = []
+    for k in st.file_protocols.keys_view() {
+        if st.file_protocols.get_view(k) is .Some(e) && e.file_handle != 0u64 && e.file_handle != INVALID_HANDLE_VALUE {
+            handles.push(e.file_handle)
+        }
+    }
+    for h in handles.view_of() { let _ = UrlmonHlinkHost.close_handle(h) }
+    st.owned_co_allocs.clear()
+    st.owned_local_allocs.clear()
+    st.owned_global_allocs.clear()
+    st.owned_bstrs.clear()
+    st.pac_script = .None
+    st.custom_user_agent = .None
+    st.feature_flags = [-1i8; 28]
+    st.esc_cached = -1i8
+    st.security_hklm_only = 0u32
+    st.browser_active_mask = 0u8
+    st.advertisements.clear()
+    st.session_namespaces.clear()
+    st.session_mime_filters.clear()
+    st.hlink_module_refs = 0u32
+    st.hlink_special_refs.clear()
+    st.uris.clear()
+    st.uri_builders.clear()
+    st.bind_ctxs.clear()
+    st.bsc_holders.clear()
+    st.format_enums.clear()
+    st.sessions.clear()
+    st.file_protocols.clear()
+    st.zone_managers.clear()
+    st.url_monikers.clear()
+    st.url_mk_factories.clear()
+    st.url_file_streams.clear()
+    st.sync_bindings.clear()
+    st.simple_bind_ctxs.clear()
+    st.file_monikers.clear()
+    st.hlinks.clear()
+    st.enum_hlitems.clear()
+    st.browse_ctxs.clear()
+    st.ext_servs.clear()
+    st.hlink_factories.clear()
+    st.vtables = ComVtables {}
+    let _ = (try st.heap.destroy()).is_ok()
+    st.destroyed = true
+}
+
+pub fn UrlmonHlinkState.destroy(mut st: UrlmonHlinkState) needs { port_guest_mem.GuestMemSys } {
+    provide { UrlmonHlinkHost.Unavailable } {
+        st.destroy_with_host()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Heap, CoTaskMem, LocalAlloc, GlobalAlloc, and BSTR helpers
+// ---------------------------------------------------------------------------
+
+pub fn state_heap_alloc(mut st: UrlmonHlinkState, bytes: u64, zero: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return 0u64 }
+    let sz = if bytes == 0u64 { 1u64 } else { bytes }
+    let flags = if zero { 0x8u32 } else { 0u32 }
+    (try st.heap.alloc(flags, sz)).ok() ?? 0u64
+}
+
+pub fn state_heap_free(mut st: UrlmonHlinkState, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || ptr == 0u64 { return }
+    let _ = (try st.heap.free(ptr)).is_ok()
+}
+
+pub fn alloc_co_task(mut st: UrlmonHlinkState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let p = UrlmonHlinkHost.co_task_mem_alloc(bytes)
+    if p != 0u64 { return p }
+    let local = state_heap_alloc(mut st, bytes, false)
+    if local != 0u64 { let _ = st.owned_co_allocs.insert(local) }
+    local
+}
+
+pub fn free_co_task(mut st: UrlmonHlinkState, ptr: u64) needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if ptr == 0u64 { return }
+    if st.owned_co_allocs.remove(ptr) {
+        state_heap_free(mut st, ptr)
+        return
+    }
+    let _ = UrlmonHlinkHost.co_task_mem_free(ptr)
+}
+
+pub fn alloc_local(mut st: UrlmonHlinkState, flags: u32, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let p = UrlmonHlinkHost.local_alloc(flags, bytes)
+    if p != 0u64 { return p }
+    let local = state_heap_alloc(mut st, bytes, (flags & 0x40u32) != 0u32)
+    if local != 0u64 { let _ = st.owned_local_allocs.insert(local) }
+    local
+}
+
+pub fn alloc_global(mut st: UrlmonHlinkState, flags: u32, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let p = UrlmonHlinkHost.global_alloc(flags, bytes)
+    if p != 0u64 { return p }
+    let local = state_heap_alloc(mut st, bytes, (flags & 0x40u32) != 0u32)
+    if local != 0u64 { st.owned_global_allocs.insert(local, bytes) }
+    local
+}
+
+pub fn free_global(mut st: UrlmonHlinkState, handle: u64) needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if handle == 0u64 { return }
+    if st.owned_global_allocs.remove(handle).is_some() {
+        state_heap_free(mut st, handle)
+        return
+    }
+    let _ = UrlmonHlinkHost.global_free(handle)
+}
+
+pub fn query_global_size(st: UrlmonHlinkState, handle: u64) -> u64 needs { UrlmonHlinkHost } {
+    if handle == 0u64 { return 0u64 }
+    let sz = UrlmonHlinkHost.global_size(handle)
+    if sz != 0u64 { return sz }
+    st.owned_global_allocs.lookup(handle) ?? 0u64
+}
+
+pub fn lock_global(st: UrlmonHlinkState, handle: u64) -> u64 needs { UrlmonHlinkHost } {
+    if handle == 0u64 { return 0u64 }
+    if st.owned_global_allocs.contains(handle) { return handle }
+    UrlmonHlinkHost.global_lock(handle)
+}
+
+pub fn unlock_global(st: UrlmonHlinkState, handle: u64) needs { UrlmonHlinkHost } {
+    if handle == 0u64 || st.owned_global_allocs.contains(handle) { return }
+    let _ = UrlmonHlinkHost.global_unlock(handle)
+}
+
+pub fn alloc_bstr_units(mut st: UrlmonHlinkState, units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let p = UrlmonHlinkHost.sys_alloc_string_len(units)
+    if p != 0u64 { return p }
+    let byte_len = units.len() * 2u64
+    if byte_len > 0xFFFF_FFF0u64 { return 0u64 }
+    let raw = state_heap_alloc(mut st, 4u64 + byte_len + 2u64, false)
+    if raw == 0u64 { return 0u64 }
+    wr_u32(raw, low_u32(byte_len))
+    let bstr = raw + 4u64
+    write_wide_units(bstr, units)
+    wr_u16(bstr + byte_len, 0u16)
+    st.owned_bstrs.insert(bstr, low_u32(units.len()))
+    bstr
+}
+
+pub fn alloc_bstr(mut st: UrlmonHlinkState, s: str) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let units = str_to_wunits(s)
+    alloc_bstr_units(mut st, units.view_of())
+}
+
+pub fn alloc_bstr_empty(mut st: UrlmonHlinkState) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let empty: Vec<u16> = []
+    alloc_bstr_units(mut st, empty.view_of())
+}
+
+pub fn free_bstr(mut st: UrlmonHlinkState, bstr: u64) needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if bstr == 0u64 { return }
+    if st.owned_bstrs.remove(bstr).is_some() {
+        state_heap_free(mut st, bstr - 4u64)
+        return
+    }
+    let _ = UrlmonHlinkHost.sys_free_string(bstr)
+}
+
+pub fn bstr_len(st: UrlmonHlinkState, bstr: u64) -> u32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if bstr == 0u64 { return 0u32 }
+    if st.owned_bstrs.lookup(bstr) is .Some(n) { return n }
+    if UrlmonHlinkHost.sys_string_len(bstr) is .Some(n) { return n }
+    if bstr < 4u64 { return 0u32 }
+    rd_u32(bstr - 4u64) / 2u32
+}
+
+pub fn alloc_co_wide(mut st: UrlmonHlinkState, s: str) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let units = str_to_wunits_z(s)
+    let raw = wunits_to_le_bytes(units.view_of())
+    let mem = alloc_co_task(mut st, raw.len())
+    if mem == 0u64 { return 0u64 }
+    wr_bytes(mem, raw.view_of())
+    mem
+}
+
+pub fn alloc_co_wide_opt(mut st: UrlmonHlinkState, s: Option<str>) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    match s {
+        .Some(v) => alloc_co_wide(mut st, v)
+        .None => 0u64
+    }
+}
+
+pub fn copy_task_wide(mut st: UrlmonHlinkState, src: u64) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+    if src == 0u64 { return 0u64 }
+    let units = read_wide_units_z(src, DEFAULT_MAX_STR_LEN)
+    units.push(0u16)
+    let raw = wunits_to_le_bytes(units.view_of())
+    let dst = alloc_co_task(mut st, raw.len())
+    if dst == 0u64 { fail .Hr(E_OUTOFMEMORY) }
+    wr_bytes(dst, raw.view_of())
+    dst
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic COM vtable allocation (`PROT_RW` GuestHeap, zero executable writes)
+// ---------------------------------------------------------------------------
+
+priv fn alloc_one_vtbl(
+    mut st: UrlmonHlinkState,
+    slot_base: u32,
+    count: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = state_heap_alloc(mut st, count.to_u64() * 8u64, false)
+    if va == 0u64 { return 0u64 }
+    for i in 0u64..count.to_u64() {
+        let tok = st.dispatch_base + (COM_VTABLE_BASE_INDEX + slot_base.to_u64() + i) * st.dispatch_stride
+        wr_u64(va + i * 8u64, tok)
+    }
+    va
+}
+
+pub fn ensure_vtables(mut st: UrlmonHlinkState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.vtables.initialized { return true }
+    let v = ComVtables {
+        initialized: true
+        uri: alloc_one_vtbl(mut st, COM_URI_BASE, COM_URI_COUNT)
+        uri_fac: alloc_one_vtbl(mut st, COM_URI_FAC_BASE, COM_URI_FAC_COUNT)
+        builder: alloc_one_vtbl(mut st, COM_BUILDER_BASE, COM_BUILDER_COUNT)
+        bindctx: alloc_one_vtbl(mut st, COM_BINDCTX_BASE, COM_BINDCTX_COUNT)
+        bsc: alloc_one_vtbl(mut st, COM_BSC_BASE, COM_BSC_COUNT)
+        bsc_sp: alloc_one_vtbl(mut st, COM_BSC_SP_BASE, COM_BSC_SP_COUNT)
+        bsc_bi: alloc_one_vtbl(mut st, COM_BSC_BI_BASE, COM_BSC_BI_COUNT)
+        fmtenum: alloc_one_vtbl(mut st, COM_FMTENUM_BASE, COM_FMTENUM_COUNT)
+        session: alloc_one_vtbl(mut st, COM_SESSION_BASE, COM_SESSION_COUNT)
+        fprot: alloc_one_vtbl(mut st, COM_FPROT_BASE, COM_FPROT_COUNT)
+        fprot_bi: alloc_one_vtbl(mut st, COM_FPROT_BI_BASE, COM_FPROT_BI_COUNT)
+        fprot_sink: alloc_one_vtbl(mut st, COM_FPROT_SINK_BASE, COM_FPROT_SINK_COUNT)
+        fprot_sp: alloc_one_vtbl(mut st, COM_FPROT_SP_BASE, COM_FPROT_SP_COUNT)
+        fprot_pri: alloc_one_vtbl(mut st, COM_FPROT_PRI_BASE, COM_FPROT_PRI_COUNT)
+        zonemgr: alloc_one_vtbl(mut st, COM_ZONEMGR_BASE, COM_ZONEMGR_COUNT)
+        urlmk: alloc_one_vtbl(mut st, COM_URLMK_BASE, COM_URLMK_COUNT)
+        urlmk_uc: alloc_one_vtbl(mut st, COM_URLMK_UC_BASE, COM_URLMK_UC_COUNT)
+        urlmk_cf: alloc_one_vtbl(mut st, COM_URLMK_CF_BASE, COM_URLMK_CF_COUNT)
+        fstm: alloc_one_vtbl(mut st, COM_FSTM_BASE, COM_FSTM_COUNT)
+        binding: alloc_one_vtbl(mut st, COM_BINDING_BASE, COM_BINDING_COUNT)
+        sbc: alloc_one_vtbl(mut st, COM_SBC_BASE, COM_SBC_COUNT)
+        filemk: alloc_one_vtbl(mut st, COM_FILEMK_BASE, COM_FILEMK_COUNT)
+        hlink: alloc_one_vtbl(mut st, COM_HLINK_BASE, COM_HLINK_COUNT)
+        hlink_ps: alloc_one_vtbl(mut st, COM_HLINK_PS_BASE, COM_HLINK_PS_COUNT)
+        hlink_do: alloc_one_vtbl(mut st, COM_HLINK_DO_BASE, COM_HLINK_DO_COUNT)
+        enumhl: alloc_one_vtbl(mut st, COM_ENUMHL_BASE, COM_ENUMHL_COUNT)
+        browse: alloc_one_vtbl(mut st, COM_BROWSE_BASE, COM_BROWSE_COUNT)
+        ext: alloc_one_vtbl(mut st, COM_EXT_BASE, COM_EXT_COUNT)
+        ext_auth: alloc_one_vtbl(mut st, COM_EXT_AUTH_BASE, COM_EXT_AUTH_COUNT)
+        ext_http: alloc_one_vtbl(mut st, COM_EXT_HTTP_BASE, COM_EXT_HTTP_COUNT)
+        hlcf: alloc_one_vtbl(mut st, COM_HLCF_BASE, COM_HLCF_COUNT)
+    }
+    let ok = v.uri != 0u64 && v.hlcf != 0u64 && v.hlink != 0u64 && v.fprot != 0u64 && v.urlmk != 0u64
+    if !ok { return false }
+    st.vtables = move v
+    true
+}
+
+pub fn alloc_com_1(mut st: UrlmonHlinkState, vt0: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = state_heap_alloc(mut st, 16u64, true)
+    if va != 0u64 { wr_u64(va, vt0) }
+    va
+}
+
+pub fn alloc_com_2(mut st: UrlmonHlinkState, vt0: u64, vt1: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = state_heap_alloc(mut st, 24u64, true)
+    if va != 0u64 {
+        wr_u64(va, vt0)
+        wr_u64(va + 8u64, vt1)
+    }
+    va
+}
+
+pub fn alloc_com_3(mut st: UrlmonHlinkState, vt0: u64, vt1: u64, vt2: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = state_heap_alloc(mut st, 32u64, true)
+    if va != 0u64 {
+        wr_u64(va, vt0)
+        wr_u64(va + 8u64, vt1)
+        wr_u64(va + 16u64, vt2)
+    }
+    va
+}
+
+pub fn alloc_com_5(mut st: UrlmonHlinkState, vt0: u64, vt1: u64, vt2: u64, vt3: u64, vt4: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = state_heap_alloc(mut st, 48u64, true)
+    if va != 0u64 {
+        wr_u64(va, vt0)
+        wr_u64(va + 8u64, vt1)
+        wr_u64(va + 16u64, vt2)
+        wr_u64(va + 24u64, vt3)
+        wr_u64(va + 32u64, vt4)
+    }
+    va
+}
+
+pub fn hlink_lock_module(mut st: UrlmonHlinkState) {
+    st.hlink_module_refs = wrap_add_u32(st.hlink_module_refs, 1u32)
+}
+
+pub fn hlink_unlock_module(mut st: UrlmonHlinkState) {
+    if st.hlink_module_refs > 0u32 { st.hlink_module_refs -= 1u32 }
+}
+
+// ---------------------------------------------------------------------------
+// COM invocation & vtable validation (direct in-process + host fallback)
+// ---------------------------------------------------------------------------
+
+pub fn call_com_raw(
+    mut st: UrlmonHlinkState,
+    obj: u64,
+    slot: u64,
+    extra_args: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if obj == 0u64 || st.destroyed || st.com_depth >= MAX_COM_DEPTH { return .None }
+    if !is_valid_guest_span(obj, 8u64) { return .None }
+    let vtbl = rd_u64(obj)
+    if vtbl == 0u64 { return .None }
+    let .Some(slot_off) = checked_mul64(slot, 8u64) else { return .None }
+    let .Some(entry_va) = checked_add64(vtbl, slot_off) else { return .None }
+    if !is_valid_guest_span(entry_va, 8u64) { return .None }
+    let method = rd_u64(entry_va)
+    if method == 0u64 { return .None }
+    let full: Vec<u64> = Vec.with_capacity(1u64 + extra_args.len())
+    full.push(obj)
+    for i in 0u64..extra_args.len() { full.push(extra_args[i]) }
+    st.com_depth += 1u32
+    let res = if com_slot_from_va_at(st.dispatch_base, st.dispatch_stride, method) is .Some(com_slot) {
+        dispatch_com_slot_with_host(mut st, com_slot, Win64Args.from_slice(full.view_of()))
+    } else if export_id_from_va_at(st.dispatch_base, st.dispatch_stride, method) is .Some(exp_id) {
+        dispatch_by_id_with_host(mut st, exp_id, Win64Args.from_slice(full.view_of()))
+    } else {
+        UrlmonHlinkHost.call_guest(method, full.view_of())
+    }
+    st.com_depth -= 1u32
+    res
+}
+
+pub fn call_com_hr(
+    mut st: UrlmonHlinkState,
+    obj: u64,
+    slot: u64,
+    extra_args: [u64],
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    match call_com_raw(mut st, obj, slot, extra_args) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_NOINTERFACE
+    }
+}
+
+pub fn call_com_add_ref(mut st: UrlmonHlinkState, obj: u64) needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if obj == 0u64 { return }
+    let empty: Vec<u64> = []
+    let _ = call_com_raw(mut st, obj, 1u64, empty.view_of())
+}
+
+pub fn call_com_release(mut st: UrlmonHlinkState, obj: u64) needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if obj == 0u64 { return }
+    let empty: Vec<u64> = []
+    let _ = call_com_raw(mut st, obj, 2u64, empty.view_of())
+}
+
+pub fn call_com_qi(
+    mut st: UrlmonHlinkState,
+    obj: u64,
+    iid: Guid,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    match try call_com_qi_hr(mut st, obj, iid) {
+        .Ok(p) => .Some(p)
+        .Err(_) => .None
+    }
+}
+
+pub fn call_com_qi_hr(
+    mut st: UrlmonHlinkState,
+    obj: u64,
+    iid: Guid,
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+    if obj == 0u64 { fail .Hr(E_NOINTERFACE) }
+    let scratch = state_heap_alloc(mut st, 24u64, true)
+    if scratch == 0u64 { fail .Hr(E_OUTOFMEMORY) }
+    wr_guid(scratch, iid)
+    let out_va = scratch + 16u64
+    let args: [u64; 2] = [scratch, out_va]
+    let hr = call_com_hr(mut st, obj, 0u64, args)
+    let res = rd_u64(out_va)
+    state_heap_free(mut st, scratch)
+    if hr < 0i32 { fail .Hr(hr) }
+    if res == 0u64 { fail .Hr(E_NOINTERFACE) }
+    res
+}
+
+pub fn call_com_qi_raw_out(
+    mut st: UrlmonHlinkState,
+    obj: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let args: [u64; 2] = [iid_va, out_va]
+    call_com_hr(mut st, obj, 0u64, args)
+}
+
+pub fn alloc_temp_guid(mut st: UrlmonHlinkState, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = state_heap_alloc(mut st, 16u64, false)
+    if p != 0u64 { wr_guid(p, g) }
+    p
+}
+
+pub fn alloc_temp_wide(mut st: UrlmonHlinkState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let units = str_to_wunits_z(s)
+    let raw = wunits_to_le_bytes(units.view_of())
+    let p = state_heap_alloc(mut st, raw.len(), false)
+    if p != 0u64 { wr_bytes(p, raw.view_of()) }
+    p
+}
+
+pub fn valid_com_vtable(st: UrlmonHlinkState, obj: u64, min_slots: u64) -> bool needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if !accessible_bytes(obj, 8u64, false) { return false }
+    let vtbl = rd_u64(obj)
+    let .Some(bytes) = checked_mul64(min_slots, 8u64) else { return false }
+    if vtbl == 0u64 || !accessible_bytes(vtbl, bytes, false) { return false }
+    for i in 0u64..min_slots {
+        let addr = rd_u64(vtbl + i * 8u64)
+        if addr == 0u64 { return false }
+        let is_local = com_slot_from_va_at(st.dispatch_base, st.dispatch_stride, addr).is_some()
+        if !is_local && !UrlmonHlinkHost.is_valid_com_method(addr) { return false }
+    }
+    true
+}
+
+pub fn qi_checked(
+    mut st: UrlmonHlinkState,
+    obj: u64,
+    iid: Guid,
+    min_slots: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if obj == 0u64 || !valid_com_vtable(st, obj, 1u64) { return .None }
+    let .Some(out) = call_com_qi(mut st, obj, iid) else { return .None }
+    let req = if min_slots < 3u64 { 3u64 } else { min_slots }
+    if !valid_com_vtable(st, out, req) { return .None }
+    .Some(out)
+}
+
+pub fn release_if_valid(mut st: UrlmonHlinkState, obj: u64) needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if obj != 0u64 && valid_com_vtable(st, obj, 3u64) {
+        call_com_release(mut st, obj)
+    }
+}
+
+pub fn get_custom_ua(st: UrlmonHlinkState) -> Option<str> needs { UrlmonHlinkHost } {
+    if st.custom_user_agent is .Some(ref_ua) {
+        return .Some(ref_ua.clone())
+    }
+    UrlmonHlinkHost.get_custom_user_agent()
+}
+
+pub fn set_custom_ua(mut st: UrlmonHlinkState, ua: str) needs { UrlmonHlinkHost } {
+    st.custom_user_agent = .Some(ua.clone())
+    UrlmonHlinkHost.set_custom_user_agent(ua)
+}
+
+pub fn get_security_hklm_only(st: UrlmonHlinkState) -> bool {
+    st.security_hklm_only != 0u32
+}
+
+/// Simple shared helper for refcount-only COM classes (`Session`, `UrlMonikerFactory`, `SimpleBindCtx`).
+pub fn simple_com_add_ref(mut map: Map<u64, u32>, this: u64) -> u64 {
+    let .Some(r) = map.lookup(this) else { return 0u64 }
+    let next = wrap_add_u32(r, 1u32)
+    map.insert(this, next)
+    ret_u32(next)
+}
+
+pub fn simple_com_release(
+    mut map: Map<u64, u32>,
+    mut heap: win32_rt_base.GuestHeap,
+    destroyed: bool,
+    this: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(r) = map.lookup(this) else { return 0u64 }
+    if r <= 1u32 {
+        let _ = map.remove(this)
+        if !destroyed { let _ = (try heap.free(this)).is_ok() }
+        0u64
+    } else {
+        let next = r - 1u32
+        map.insert(this, next)
+        ret_u32(next)
+    }
+}

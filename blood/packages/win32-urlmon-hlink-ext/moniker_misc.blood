@@ -1,0 +1,878 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/urlmon.rs (UrlMoniker, FormatEnum,
+// CopyStgMedium, CopyBindInfo, ReleaseBindInfo, DllGetClassObject,
+// DllCanUnloadNow) and Wine 12.0-rc2 dlls/urlmon/urlmon_main.c (Extract).
+// Adapted from Wine 11.23 / 12.0-rc2 dlls/urlmon/umon.c (Copyright 1999
+// Ulrich Czekalla, 2002 Huw D M Davies, 2005 Jacek Caban),
+// dlls/urlmon/format.c (Copyright 2005 Jacek Caban),
+// dlls/urlmon/urlmon_main.c (Copyright 2000 Patrik Stridvall), and
+// dlls/shell32/dataobject.c (Copyright 1998, 1999 Juergen Schmied).
+
+/// `UrlMoniker` (`IMoniker` + `IPersistStream` + `IAsyncMoniker` +
+/// `IUriContainer`), `UrlMonikerFactory`, `CreateURLMonikerEx2`,
+/// `IsAsyncMoniker`, `urlmon!DllGetClassObject`, `urlmon!DllCanUnloadNow`,
+/// `Extract`, `FormatEnum` (`IEnumFORMATETC`), `CreateFormatEnumerator`,
+/// `RegisterFormatEnumerator`, `RevokeFormatEnumerator`, `CopyStgMedium`,
+/// `CopyBindInfo`, and `ReleaseBindInfo`.
+namespace win32_urlmon_hlink_ext
+
+priv const MAX_MONIKER_STREAM_BYTES: u32 = 16u32 * 1024u32 * 1024u32
+
+// ---------------------------------------------------------------------------
+// `UrlMoniker` (`23` + `4` slots) & `UrlMonikerFactory` (`5` slots)
+// ---------------------------------------------------------------------------
+
+priv fn urlmk_add_ref(mut st: UrlmonHlinkState, owner: u64) -> u64 {
+    let .Some(e) = st.url_monikers.remove(owner) else { return 0u64 }
+    let next = wrap_add_u32(e.refs, 1u32)
+    e.refs = next
+    st.url_monikers.insert(owner, move e)
+    ret_u32(next)
+}
+
+priv fn urlmk_release(
+    mut st: UrlmonHlinkState,
+    owner: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let .Some(e) = st.url_monikers.remove(owner) else { return 0u64 }
+    if e.refs <= 1u32 {
+        let uri_va = e.uri_va
+        let bstr = e.url_name_bstr
+        state_heap_free(mut st, owner)
+        if bstr != 0u64 { free_bstr(mut st, bstr) }
+        if uri_va != 0u64 { call_com_release(mut st, uri_va) }
+        0u64
+    } else {
+        let next = e.refs - 1u32
+        e.refs = next
+        st.url_monikers.insert(owner, move e)
+        ret_u32(next)
+    }
+}
+
+priv fn urlmk_qi(
+    mut st: UrlmonHlinkState,
+    owner: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return ret_i32(E_INVALIDARG) }
+    write_null_out(ppv_va)
+    let .Some(iid) = rd_guid_opt(riid_va) else { return ret_i32(E_INVALIDARG) }
+    if iid == IID_IUNKNOWN || iid == IID_IPERSIST || iid == IID_IPERSISTSTREAM
+        || iid == IID_IMONIKER || iid == IID_IASYNCMONIKER
+    {
+        let _ = urlmk_add_ref(mut st, owner)
+        wr_u64(ppv_va, owner)
+        ret_i32(S_OK)
+    } else if iid == IID_IURICONTAINER {
+        let _ = urlmk_add_ref(mut st, owner)
+        wr_u64(ppv_va, owner + 8u64)
+        ret_i32(S_OK)
+    } else {
+        ret_i32(E_NOINTERFACE)
+    }
+}
+
+priv fn urlmk_bstr(st: UrlmonHlinkState, owner: u64) -> u64 {
+    if st.url_monikers.get_view(owner) is .Some(e) { e.url_name_bstr } else { 0u64 }
+}
+
+priv fn urlmk_load(
+    mut st: UrlmonHlinkState,
+    owner: u64,
+    pstm_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if pstm_va == 0u64 { return E_INVALIDARG }
+    let hdr = state_heap_alloc(mut st, 8u64, true)
+    if hdr == 0u64 { return E_OUTOFMEMORY }
+    let got_va = hdr + 4u64
+    let a1: [u64; 3] = [hdr, 4u64, got_va]
+    let hr = match call_com_raw(mut st, pstm_va, 3u64, a1) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_FAIL
+    }
+    let byte_size = rd_u32(hdr)
+    let got = rd_u32(got_va)
+    if hr < 0i32 || got != 4u32 {
+        state_heap_free(mut st, hdr)
+        return if hr < 0i32 { hr } else { E_FAIL }
+    }
+    if byte_size > MAX_MONIKER_STREAM_BYTES {
+        state_heap_free(mut st, hdr)
+        return E_OUTOFMEMORY
+    }
+    let buf = state_heap_alloc(mut st, byte_size.to_u64() + 2u64, true)
+    if buf == 0u64 {
+        state_heap_free(mut st, hdr)
+        return E_OUTOFMEMORY
+    }
+    wr_u32(got_va, 0u32)
+    let a2: [u64; 3] = [buf, byte_size.to_u64(), got_va]
+    let hr2 = match call_com_raw(mut st, pstm_va, 3u64, a2) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_FAIL
+    }
+    state_heap_free(mut st, hdr)
+    if hr2 < 0i32 {
+        state_heap_free(mut st, buf)
+        return hr2
+    }
+    let out_va = state_heap_alloc(mut st, 16u64, true)
+    if out_va == 0u64 {
+        state_heap_free(mut st, buf)
+        return E_OUTOFMEMORY
+    }
+    let hr3 = urlmon_create_uri(mut st, buf, 0u32, 0u64, out_va)
+    state_heap_free(mut st, buf)
+    if hr3 < 0i32 {
+        state_heap_free(mut st, out_va)
+        return hr3
+    }
+    let new_uri = rd_u64(out_va)
+    let url_out = out_va + 8u64
+    let a3: [u64; 1] = [url_out]
+    let _ = call_com_raw(mut st, new_uri, 9u64, a3)
+    let new_url = rd_u64(url_out)
+    state_heap_free(mut st, out_va)
+    let .Some(e) = st.url_monikers.remove(owner) else {
+        if new_url != 0u64 { free_bstr(mut st, new_url) }
+        if new_uri != 0u64 { call_com_release(mut st, new_uri) }
+        return E_FAIL
+    }
+    let old_uri = e.uri_va
+    let old_url = e.url_name_bstr
+    e.uri_va = new_uri
+    e.url_name_bstr = new_url
+    st.url_monikers.insert(owner, move e)
+    if old_uri != 0u64 { call_com_release(mut st, old_uri) }
+    if old_url != 0u64 { free_bstr(mut st, old_url) }
+    S_OK
+}
+
+priv fn urlmk_save(
+    mut st: UrlmonHlinkState,
+    owner: u64,
+    pstm_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if pstm_va == 0u64 { return E_INVALIDARG }
+    let units = read_wide_units_z(urlmk_bstr(st, owner), DEFAULT_MAX_STR_LEN)
+    units.push(0u16)
+    let raw = wunits_to_le_bytes(units.view_of())
+    let byte_size = low_u32(raw.len())
+    let buf = state_heap_alloc(mut st, 8u64 + raw.len(), true)
+    if buf == 0u64 { return E_OUTOFMEMORY }
+    wr_u32(buf, byte_size)
+    let wr_va = buf + 4u64
+    let data_va = buf + 8u64
+    wr_bytes(data_va, raw.view_of())
+    let a1: [u64; 3] = [buf, 4u64, wr_va]
+    let hr = match call_com_raw(mut st, pstm_va, 4u64, a1) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_FAIL
+    }
+    if hr < 0i32 {
+        state_heap_free(mut st, buf)
+        return hr
+    }
+    let a2: [u64; 3] = [data_va, byte_size.to_u64(), wr_va]
+    let hr2 = match call_com_raw(mut st, pstm_va, 4u64, a2) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_FAIL
+    }
+    state_heap_free(mut st, buf)
+    hr2
+}
+
+priv fn container_get_iuri(
+    mut st: UrlmonHlinkState,
+    obj_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if obj_va == 0u64 { return 0u64 }
+    let .Some(cont) = call_com_qi(mut st, obj_va, IID_IURICONTAINER) else { return 0u64 }
+    let out_va = state_heap_alloc(mut st, 8u64, true)
+    if out_va == 0u64 {
+        call_com_release(mut st, cont)
+        return 0u64
+    }
+    let a1: [u64; 1] = [out_va]
+    let hr = match call_com_raw(mut st, cont, 3u64, a1) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_FAIL
+    }
+    let uri = rd_u64(out_va)
+    state_heap_free(mut st, out_va)
+    call_com_release(mut st, cont)
+    if hr >= 0i32 { uri } else { 0u64 }
+}
+
+pub fn dispatch_urlmk_slot(
+    mut st: UrlmonHlinkState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let this = a.rcx
+    match slot {
+        0u32 => .Some(urlmk_qi(mut st, this, a.rdx, a.r8))
+        1u32 => .Some(urlmk_add_ref(mut st, this))
+        2u32 => .Some(urlmk_release(mut st, this))
+        3u32 => {
+            if a.rdx == 0u64 { return .Some(ret_i32(E_POINTER)) }
+            wr_guid(a.rdx, CLSID_STDURLMONIKER)
+            .Some(ret_i32(S_OK))
+        }
+        4u32 => .Some(ret_i32(S_FALSE))
+        5u32 => .Some(ret_i32(urlmk_load(mut st, this, a.rdx)))
+        6u32 => .Some(ret_i32(urlmk_save(mut st, this, a.rdx)))
+        7u32 => {
+            if a.rdx == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let len = bstr_len(st, urlmk_bstr(st, this)).to_u64()
+            wr_u64(a.rdx, 4u64 + (len + 1u64) * 2u64)
+            .Some(ret_i32(S_OK))
+        }
+        9u32 => .Some(ret_i32(moniker_bind_to_storage(mut st, this, a.rdx, a.r9, a.arg(4u64))))
+        10u32 => {
+            let out_va = a.arg(4u64)
+            if out_va == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let _ = urlmk_add_ref(mut st, this)
+            wr_u64(out_va, this)
+            .Some(ret_i32(MK_S_REDUCED_TO_SELF))
+        }
+        11u32 => {
+            let right = a.rdx
+            let comp_va = a.r9
+            if comp_va == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            write_null_out(comp_va)
+            if right == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let right_uri = container_get_iuri(mut st, right)
+            if right_uri != 0u64 {
+                let res = urlmon_create_url_moniker_ex2(mut st, this, right_uri, comp_va, 0u32)
+                call_com_release(mut st, right_uri)
+                return .Some(ret_i32(res))
+            }
+            .Some(ret_i32(E_NOTIMPL))
+        }
+        13u32 => {
+            let other = a.rdx
+            if other == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let other_uri = container_get_iuri(mut st, other)
+            if other_uri == 0u64 { return .Some(ret_i32(S_FALSE)) }
+            let self_uri = if st.url_monikers.get_view(this) is .Some(e) { e.uri_va } else { 0u64 }
+            let eq = false
+            if self_uri != 0u64 {
+                call_com_add_ref(mut st, self_uri)
+                let flag_va = state_heap_alloc(mut st, 4u64, true)
+                if flag_va != 0u64 {
+                    let args: [u64; 2] = [other_uri, flag_va]
+                    let _ = call_com_raw(mut st, self_uri, 27u64, args)
+                    eq = rd_i32(flag_va) != WIN32_FALSE
+                    state_heap_free(mut st, flag_va)
+                }
+                call_com_release(mut st, self_uri)
+            }
+            call_com_release(mut st, other_uri)
+            .Some(ret_i32(if eq { S_OK } else { S_FALSE }))
+        }
+        14u32 => {
+            if a.rdx == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let s = read_wide_z(urlmk_bstr(st, this))
+            let bytes = std.bytes.of_str(s)
+            wr_u32(a.rdx, fnv1a_bytes(bytes.view_of()))
+            .Some(ret_i32(S_OK))
+        }
+        20u32 => {
+            let out_va = a.r9
+            if out_va == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let units = read_wide_units_z(urlmk_bstr(st, this), DEFAULT_MAX_STR_LEN)
+            units.push(0u16)
+            let raw = wunits_to_le_bytes(units.view_of())
+            let mem = alloc_co_task(mut st, raw.len())
+            if mem == 0u64 { return .Some(ret_i32(E_OUTOFMEMORY)) }
+            wr_bytes(mem, raw.view_of())
+            wr_u64(out_va, mem)
+            .Some(ret_i32(S_OK))
+        }
+        22u32 => {
+            if a.rdx == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            wr_u32(a.rdx, MKSYS_URLMONIKER)
+            .Some(ret_i32(S_OK))
+        }
+        8u32 | 12u32 | 15u32 | 16u32 | 17u32 | 18u32 | 19u32 | 21u32 => .Some(ret_i32(E_NOTIMPL))
+        _ => .None
+    }
+}
+
+pub fn dispatch_urlmk_uc_slot(
+    mut st: UrlmonHlinkState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if a.rcx < 8u64 { return .Some(ret_i32(E_INVALIDARG)) }
+    let owner = a.rcx - 8u64
+    match slot {
+        0u32 => .Some(urlmk_qi(mut st, owner, a.rdx, a.r8))
+        1u32 => .Some(urlmk_add_ref(mut st, owner))
+        2u32 => .Some(urlmk_release(mut st, owner))
+        3u32 => {
+            let out_va = a.rdx
+            if out_va == 0u64 { return .Some(ret_i32(E_POINTER)) }
+            let uri_va = if st.url_monikers.get_view(owner) is .Some(e) { e.uri_va } else { 0u64 }
+            if uri_va != 0u64 { call_com_add_ref(mut st, uri_va) }
+            wr_u64(out_va, uri_va)
+            .Some(ret_i32(if uri_va == 0u64 { S_FALSE } else { S_OK }))
+        }
+        _ => .None
+    }
+}
+
+priv fn create_moniker_from_uri(
+    mut st: UrlmonHlinkState,
+    uri_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+    if !ensure_vtables(mut st) { fail .Hr(E_OUTOFMEMORY) }
+    let obj = alloc_com_2(mut st, st.vtables.urlmk, st.vtables.urlmk_uc)
+    if obj == 0u64 { fail .Hr(E_OUTOFMEMORY) }
+    let url_bstr: u64 = 0u64
+    if uri_va != 0u64 {
+        call_com_add_ref(mut st, uri_va)
+        let out_va = state_heap_alloc(mut st, 8u64, true)
+        if out_va != 0u64 {
+            let a1: [u64; 1] = [out_va]
+            let _ = call_com_raw(mut st, uri_va, 9u64, a1)
+            url_bstr = rd_u64(out_va)
+            state_heap_free(mut st, out_va)
+        }
+    }
+    st.url_monikers.insert(obj, UrlMonikerEntry {
+        refs: 1u32
+        uri_va: uri_va
+        url_name_bstr: url_bstr
+    })
+    obj
+}
+
+pub fn create_url_moniker_ex_impl(
+    mut st: UrlmonHlinkState,
+    ctx_mk_va: u64,
+    url_va: u64,
+    out_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    write_null_out(out_va)
+    if url_va == 0u64 || out_va == 0u64 || flags > URL_MK_NO_CANONICALIZE { return E_INVALIDARG }
+    let create_flag: u32 = match flags {
+        0u32 => URI_CREATE_FILE_USE_DOS_PATH
+        1u32 => 0u32
+        2u32 => URI_CREATE_NO_CANONICALIZE
+        _ => return E_INVALIDARG
+    }
+    let combine_flag: u32 = if flags == URL_MK_NO_CANONICALIZE { URL_DONT_SIMPLIFY } else { 0u32 }
+    let base_uri = container_get_iuri(mut st, ctx_mk_va)
+    let uri_slot = state_heap_alloc(mut st, 8u64, true)
+    if uri_slot == 0u64 {
+        if base_uri != 0u64 { call_com_release(mut st, base_uri) }
+        return E_OUTOFMEMORY
+    }
+    let hr = if base_uri != 0u64 {
+        let r = urlmon_combine_url_ex(mut st, base_uri, url_va, combine_flag, uri_slot)
+        call_com_release(mut st, base_uri)
+        r
+    } else {
+        urlmon_create_uri(
+            mut st,
+            url_va,
+            URI_CREATE_ALLOW_RELATIVE | URI_CREATE_ALLOW_IMPLICIT_FILE_SCHEME | create_flag,
+            0u64,
+            uri_slot,
+        )
+    }
+    let uri = rd_u64(uri_slot)
+    state_heap_free(mut st, uri_slot)
+    if hr < 0i32 {
+        if uri != 0u64 { call_com_release(mut st, uri) }
+        return MK_E_SYNTAX
+    }
+    let mk_res = try create_moniker_from_uri(mut st, uri)
+    if uri != 0u64 { call_com_release(mut st, uri) }
+    match mk_res {
+        .Ok(ptr) => {
+            wr_u64(out_va, ptr)
+            S_OK
+        }
+        .Err(HrError.Hr(e)) => e
+    }
+}
+
+pub fn create_url_moniker_impl(
+    mut st: UrlmonHlinkState,
+    ctx_mk_va: u64,
+    url_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    create_url_moniker_ex_impl(mut st, ctx_mk_va, url_va, out_va, URL_MK_LEGACY)
+}
+
+pub fn urlmon_create_url_moniker_ex2(
+    mut st: UrlmonHlinkState,
+    ctx_mk_va: u64,
+    uri_va: u64,
+    out_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    write_null_out(out_va)
+    if uri_va == 0u64 || out_va == 0u64 || flags > URL_MK_NO_CANONICALIZE { return E_INVALIDARG }
+    let combine_flag = if flags == URL_MK_NO_CANONICALIZE { URL_DONT_SIMPLIFY } else { 0u32 }
+    let ctx_uri = container_get_iuri(mut st, ctx_mk_va)
+    let owned_uri: u64 = if ctx_uri != 0u64 {
+        let slot = state_heap_alloc(mut st, 8u64, true)
+        if slot == 0u64 {
+            call_com_release(mut st, ctx_uri)
+            return E_OUTOFMEMORY
+        }
+        let hr = urlmon_combine_iuri(mut st, ctx_uri, uri_va, combine_flag, slot)
+        let comb = rd_u64(slot)
+        state_heap_free(mut st, slot)
+        call_com_release(mut st, ctx_uri)
+        if hr < 0i32 { return hr }
+        comb
+    } else {
+        call_com_add_ref(mut st, uri_va)
+        uri_va
+    }
+    let mk_res = try create_moniker_from_uri(mut st, owned_uri)
+    call_com_release(mut st, owned_uri)
+    match mk_res {
+        .Ok(ptr) => {
+            wr_u64(out_va, ptr)
+            S_OK
+        }
+        .Err(HrError.Hr(e)) => e
+    }
+}
+
+pub fn urlmon_is_async_moniker(
+    mut st: UrlmonHlinkState,
+    pmk_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if pmk_va == 0u64 { return E_INVALIDARG }
+    if call_com_qi(mut st, pmk_va, IID_IASYNCMONIKER) is .Some(am) {
+        call_com_release(mut st, am)
+        S_OK
+    } else {
+        S_FALSE
+    }
+}
+
+priv fn urlmk_cf_qi(
+    mut st: UrlmonHlinkState,
+    this: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    if this == 0u64 { return E_INVALIDARG }
+    let .Some(iid) = rd_guid_opt(riid_va) else { return E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_ICLASSFACTORY {
+        let _ = simple_com_add_ref(mut st.url_mk_factories, this)
+        wr_u64(ppv_va, this)
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+pub fn dispatch_urlmk_cf_slot(
+    mut st: UrlmonHlinkState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let this = a.rcx
+    match slot {
+        0u32 => .Some(ret_i32(urlmk_cf_qi(mut st, this, a.rdx, a.r8)))
+        1u32 => .Some(simple_com_add_ref(mut st.url_mk_factories, this))
+        2u32 => .Some(simple_com_release(mut st.url_mk_factories, mut st.heap, st.destroyed, this))
+        3u32 => {
+            let ppv = a.r9
+            write_null_out(ppv)
+            if a.rdx != 0u64 { return .Some(ret_i32(CLASS_E_NOAGGREGATION)) }
+            let mk = match try create_moniker_from_uri(mut st, 0u64) {
+                .Ok(m) => m
+                .Err(HrError.Hr(hr)) => return .Some(ret_i32(hr))
+            }
+            let hr = call_com_qi_raw_out(mut st, mk, a.r8, ppv)
+            call_com_release(mut st, mk)
+            .Some(ret_i32(hr))
+        }
+        4u32 => .Some(ret_i32(S_OK))
+        _ => .None
+    }
+}
+
+pub fn urlmon_dll_get_class_object(
+    mut st: UrlmonHlinkState,
+    rclsid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    let .Some(clsid) = rd_guid_opt(rclsid_va) else { return E_INVALIDARG }
+    if clsid != CLSID_STDURLMONIKER { return CLASS_E_CLASSNOTAVAILABLE }
+    if !ensure_vtables(mut st) { return E_OUTOFMEMORY }
+    let obj = alloc_com_1(mut st, st.vtables.urlmk_cf)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    st.url_mk_factories.insert(obj, 1u32)
+    let hr = urlmk_cf_qi(mut st, obj, riid_va, ppv_va)
+    let _ = simple_com_release(mut st.url_mk_factories, mut st.heap, st.destroyed, obj)
+    hr
+}
+
+pub fn urlmon_dll_can_unload_now() -> i32 {
+    S_FALSE
+}
+
+pub fn urlmon_extract(session_va: u64, cab_name_va: u64) -> i32 needs { UrlmonHlinkHost } {
+    UrlmonHlinkHost.cabinet_extract(session_va, cab_name_va)
+}
+
+// ---------------------------------------------------------------------------
+// `FormatEnum` (`IEnumFORMATETC`, `7` slots)
+// ---------------------------------------------------------------------------
+
+priv fn fmtenum_new(
+    mut st: UrlmonHlinkState,
+    shell: bool,
+    count: u64,
+    move data: Vec<u8>,
+    pos: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_vtables(mut st) { return 0u64 }
+    let obj = alloc_com_1(mut st, st.vtables.fmtenum)
+    if obj == 0u64 { return 0u64 }
+    st.format_enums.insert(obj, FormatEnumEntry {
+        refs: 1u32
+        shell
+        count
+        data: move data
+        pos
+    })
+    obj
+}
+
+priv fn fmtenum_add_ref(mut st: UrlmonHlinkState, this: u64) -> u64 {
+    let .Some(e) = st.format_enums.remove(this) else { return 0u64 }
+    let next = wrap_add_u32(e.refs, 1u32)
+    e.refs = next
+    st.format_enums.insert(this, move e)
+    ret_u32(next)
+}
+
+pub fn dispatch_fmtenum_slot(
+    mut st: UrlmonHlinkState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let this = a.rcx
+    match slot {
+        0u32 => {
+            let ppv = a.r8
+            if ppv == 0u64 { return .Some(ret_i32(E_POINTER)) }
+            write_null_out(ppv)
+            if this == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let .Some(iid) = rd_guid_opt(a.rdx) else { return .Some(ret_i32(E_POINTER)) }
+            if iid == IID_IUNKNOWN || iid == IID_IENUMFORMATETC {
+                let _ = fmtenum_add_ref(mut st, this)
+                wr_u64(ppv, this)
+                .Some(ret_i32(S_OK))
+            } else {
+                .Some(ret_i32(E_NOINTERFACE))
+            }
+        }
+        1u32 => .Some(fmtenum_add_ref(mut st, this))
+        2u32 => {
+            let .Some(e) = st.format_enums.remove(this) else { return .Some(0u64) }
+            if e.refs <= 1u32 {
+                state_heap_free(mut st, this)
+                .Some(0u64)
+            } else {
+                let next = e.refs - 1u32
+                e.refs = next
+                st.format_enums.insert(this, move e)
+                .Some(ret_u32(next))
+            }
+        }
+        3u32 => {
+            let req = a.u32(1u64).to_u64()
+            let out_va = a.r8
+            let fetched_va = a.r9
+            if out_va == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let .Some(e) = st.format_enums.remove(this) else { return .Some(ret_i32(E_INVALIDARG)) }
+            let cnt = min64(sat_sub64(e.count, e.pos), req)
+            if cnt != 0u64 {
+                let start = e.pos * FORMATETC_SIZE
+                let end = start + cnt * FORMATETC_SIZE
+                wr_bytes(out_va, e.data[start..end])
+                e.pos += cnt
+            }
+            st.format_enums.insert(this, move e)
+            if fetched_va != 0u64 { wr_u32(fetched_va, low_u32(cnt)) }
+            .Some(ret_i32(if cnt == req { S_OK } else { S_FALSE }))
+        }
+        4u32 => {
+            let .Some(e) = st.format_enums.remove(this) else { return .Some(ret_i32(E_INVALIDARG)) }
+            let target = sat_add64(e.pos, a.u32(1u64).to_u64())
+            if e.shell && target >= e.count {
+                st.format_enums.insert(this, move e)
+                return .Some(ret_i32(S_FALSE))
+            }
+            e.pos = target
+            let past = e.pos > e.count
+            st.format_enums.insert(this, move e)
+            .Some(ret_i32(if past { S_FALSE } else { S_OK }))
+        }
+        5u32 => {
+            if st.format_enums.remove(this) is .Some(e) {
+                e.pos = 0u64
+                st.format_enums.insert(this, move e)
+            }
+            .Some(ret_i32(S_OK))
+        }
+        6u32 => {
+            let out_va = a.rdx
+            if out_va == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let .Some(e) = st.format_enums.get_view(this) else { return .Some(ret_i32(E_INVALIDARG)) }
+            let pos = if e.shell && e.pos >= e.count { 0u64 } else { e.pos }
+            let cnt = e.count
+            let sh = e.shell
+            let copy = e.data.slice(0u64, e.data.len())
+            let cloned = fmtenum_new(mut st, sh, cnt, move copy, pos)
+            if cloned == 0u64 { return .Some(ret_i32(E_OUTOFMEMORY)) }
+            wr_u64(out_va, cloned)
+            .Some(ret_i32(S_OK))
+        }
+        _ => .None
+    }
+}
+
+pub fn urlmon_create_format_enumerator(
+    mut st: UrlmonHlinkState,
+    count: u32,
+    formats_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    if count == 0u32 { return E_FAIL }
+    let cnt = count.to_u64()
+    let .Some(bytes) = checked_mul64(cnt, FORMATETC_SIZE) else { return E_OUTOFMEMORY }
+    if formats_va == 0u64 || !accessible_bytes(formats_va, bytes, false) { return E_INVALIDARG }
+    let data = rd_bytes(formats_va, bytes)
+    let obj = fmtenum_new(mut st, false, cnt, move data, 0u64)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    wr_u64(out_va, obj)
+    S_OK
+}
+
+pub fn urlmon_register_format_enumerator(
+    mut st: UrlmonHlinkState,
+    ctx_va: u64,
+    enum_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if ctx_va == 0u64 || enum_va == 0u64 { return E_INVALIDARG }
+    let key_va = alloc_temp_wide(mut st, "_EnumFORMATETC_")
+    if key_va == 0u64 { return E_OUTOFMEMORY }
+    let args: [u64; 2] = [key_va, enum_va]
+    let hr = call_com_hr(mut st, ctx_va, 9u64, args)
+    state_heap_free(mut st, key_va)
+    hr
+}
+
+pub fn urlmon_revoke_format_enumerator(
+    mut st: UrlmonHlinkState,
+    ctx_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if ctx_va == 0u64 { return E_INVALIDARG }
+    let key_va = alloc_temp_wide(mut st, "_EnumFORMATETC_")
+    if key_va == 0u64 { return E_OUTOFMEMORY }
+    let args: [u64; 1] = [key_va]
+    let hr = call_com_hr(mut st, ctx_va, 12u64, args)
+    state_heap_free(mut st, key_va)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// `CopyStgMedium`, `CopyBindInfo`, `ReleaseBindInfo`, `release_stg_medium_impl`
+// ---------------------------------------------------------------------------
+
+pub fn release_stg_medium_impl(
+    mut st: UrlmonHlinkState,
+    med_va: u64,
+) needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if med_va == 0u64 || !accessible_bytes(med_va, STGMEDIUM_SIZE, true) { return }
+    let tymed = rd_u32(med_va)
+    let data = rd_u64(med_va + 8u64)
+    let punk = rd_u64(med_va + 16u64)
+    if tymed == 0u32 && data == 0u64 && punk == 0u64 { return }
+    let owned_local = (tymed == 1u32 && st.owned_global_allocs.contains(data))
+        || (tymed == 2u32 && st.owned_co_allocs.contains(data))
+    if !owned_local && UrlmonHlinkHost.release_stg_medium(med_va) { return }
+    wr_zero(med_va, STGMEDIUM_SIZE)
+    if data != 0u64 {
+        match tymed {
+            1u32 => if punk == 0u64 { free_global(mut st, data) }
+            2u32 => if st.owned_co_allocs.contains(data) { free_co_task(mut st, data) }
+            4u32 | 8u32 => call_com_release(mut st, data)
+            _ => {}
+        }
+    }
+    if punk != 0u64 { call_com_release(mut st, punk) }
+}
+
+pub fn urlmon_copy_stg_medium(
+    mut st: UrlmonHlinkState,
+    src_va: u64,
+    dst_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if src_va == 0u64 || dst_va == 0u64 { return E_POINTER }
+    if !accessible_bytes(src_va, STGMEDIUM_SIZE, false)
+        || !accessible_bytes(dst_va, STGMEDIUM_SIZE, true)
+    {
+        return E_INVALIDARG
+    }
+    if src_va == dst_va { return S_OK }
+    let tymed = rd_u32(src_va)
+    let data = rd_u64(src_va + 8u64)
+    let owner = rd_u64(src_va + 16u64)
+    let copy = data
+    if owner != 0u64 {
+        call_com_add_ref(mut st, owner)
+    } else if data != 0u64 {
+        match tymed {
+            0u32 => {}
+            1u32 => {
+                let sz = query_global_size(st, data)
+                if sz == 0u64 { return E_INVALIDARG }
+                let block = alloc_global(mut st, 0u32, sz)
+                if block == 0u64 { return E_OUTOFMEMORY }
+                let from = lock_global(st, data)
+                let to = lock_global(st, block)
+                if from == 0u64 || to == 0u64 {
+                    if from != 0u64 { unlock_global(st, data) }
+                    if to != 0u64 { unlock_global(st, block) }
+                    free_global(mut st, block)
+                    return E_FAIL
+                }
+                mem_move(to, from, sz)
+                unlock_global(st, data)
+                unlock_global(st, block)
+                copy = block
+            }
+            2u32 => {
+                match try copy_task_wide(mut st, data) {
+                    .Ok(name) => copy = name
+                    .Err(HrError.Hr(hr)) => return hr
+                }
+            }
+            4u32 | 8u32 => call_com_add_ref(mut st, data)
+            _ => return E_NOTIMPL
+        }
+    }
+    mem_move(dst_va, src_va, STGMEDIUM_SIZE)
+    wr_u64(dst_va + 8u64, copy)
+    S_OK
+}
+
+priv fn dup_bind_wide(
+    mut st: UrlmonHlinkState,
+    src_va: u64,
+    common: u64,
+    off: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+    if common < off + 8u64 { return 0u64 }
+    copy_task_wide(mut st, rd_u64(src_va + off))?
+}
+
+pub fn urlmon_copy_bind_info(
+    mut st: UrlmonHlinkState,
+    src_va: u64,
+    dst_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if src_va == 0u64 || dst_va == 0u64 { return E_POINTER }
+    if !accessible_bytes(src_va, 4u64, false) || !accessible_bytes(dst_va, 4u64, true) {
+        return E_INVALIDARG
+    }
+    let src_sz = rd_u32(src_va).to_u64()
+    let dst_sz = rd_u32(dst_va).to_u64()
+    if src_sz == 0u64 || dst_sz < 4u64 { return E_INVALIDARG }
+    if src_va == dst_va { return S_OK }
+    let common = min64(src_sz, dst_sz)
+    if !accessible_bytes(src_va, common, false) || !accessible_bytes(dst_va, dst_sz, true) {
+        return E_INVALIDARG
+    }
+    let extra = match try dup_bind_wide(mut st, src_va, common, BIND_EXTRA) {
+        .Ok(v) => v
+        .Err(HrError.Hr(hr)) => return hr
+    }
+    let verb = match try dup_bind_wide(mut st, src_va, common, BIND_VERB) {
+        .Ok(v) => v
+        .Err(HrError.Hr(hr)) => {
+            free_co_task(mut st, extra)
+            return hr
+        }
+    }
+    let med_tmp = state_heap_alloc(mut st, STGMEDIUM_SIZE, true)
+    if med_tmp == 0u64 {
+        free_co_task(mut st, extra)
+        free_co_task(mut st, verb)
+        return E_OUTOFMEMORY
+    }
+    if common >= BIND_MEDIUM + STGMEDIUM_SIZE {
+        let hr = urlmon_copy_stg_medium(mut st, src_va + BIND_MEDIUM, med_tmp)
+        if hr < 0i32 {
+            state_heap_free(mut st, med_tmp)
+            free_co_task(mut st, extra)
+            free_co_task(mut st, verb)
+            return hr
+        }
+    }
+    let unknown: u64 = 0u64
+    if common >= BIND_UNKNOWN + 8u64 {
+        unknown = rd_u64(src_va + BIND_UNKNOWN)
+        if unknown != 0u64 { call_com_add_ref(mut st, unknown) }
+    }
+    mem_move(dst_va, src_va, common)
+    if dst_sz > common { wr_zero(dst_va + common, dst_sz - common) }
+    wr_u32(dst_va, low_u32(dst_sz))
+    if dst_sz >= BIND_EXTRA + 8u64 { wr_u64(dst_va + BIND_EXTRA, extra) }
+    if dst_sz >= BIND_MEDIUM + STGMEDIUM_SIZE { mem_move(dst_va + BIND_MEDIUM, med_tmp, STGMEDIUM_SIZE) }
+    state_heap_free(mut st, med_tmp)
+    if dst_sz >= BIND_VERB + 8u64 { wr_u64(dst_va + BIND_VERB, verb) }
+    if dst_sz >= BIND_SECURITY + 24u64 { wr_zero(dst_va + BIND_SECURITY, 24u64) }
+    if dst_sz >= BIND_UNKNOWN + 8u64 { wr_u64(dst_va + BIND_UNKNOWN, unknown) }
+    S_OK
+}
+
+pub fn urlmon_release_bind_info(
+    mut st: UrlmonHlinkState,
+    info_va: u64,
+) needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if info_va == 0u64 || !accessible_bytes(info_va, 4u64, true) { return }
+    let sz = rd_u32(info_va).to_u64()
+    if sz < 4u64 || !accessible_bytes(info_va, sz, true) { return }
+    let extra = if sz >= BIND_EXTRA + 8u64 { rd_u64(info_va + BIND_EXTRA) } else { 0u64 }
+    let verb = if sz >= BIND_VERB + 8u64 { rd_u64(info_va + BIND_VERB) } else { 0u64 }
+    let unknown = if sz >= BIND_UNKNOWN + 8u64 { rd_u64(info_va + BIND_UNKNOWN) } else { 0u64 }
+    let med_tmp: u64 = 0u64
+    if sz >= BIND_MEDIUM + STGMEDIUM_SIZE {
+        med_tmp = state_heap_alloc(mut st, STGMEDIUM_SIZE, true)
+        if med_tmp != 0u64 { mem_move(med_tmp, info_va + BIND_MEDIUM, STGMEDIUM_SIZE) }
+    }
+    if sz > 4u64 { wr_zero(info_va + 4u64, sz - 4u64) }
+    free_co_task(mut st, extra)
+    free_co_task(mut st, verb)
+    if med_tmp != 0u64 {
+        release_stg_medium_impl(mut st, med_tmp)
+        state_heap_free(mut st, med_tmp)
+    }
+    if unknown != 0u64 { call_com_release(mut st, unknown) }
+}

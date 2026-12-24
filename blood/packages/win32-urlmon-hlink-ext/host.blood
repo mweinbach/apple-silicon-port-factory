@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{hlink,jsproxy,url,urlmon}.rs and
+// crates/win32-rt/src/misc/urlmon/*.rs (adapted from Wine 11.23 / 12.0-rc2
+// dlls/{hlink,jsproxy,url,urlmon,iertutil}).
+// Copyright 1999 Ulrich Czekalla, 2000 Patrik Stridvall, 2002 Huw D M Davies,
+// 2005 Aric Stewart for CodeWeavers, 2005-2012 Jacek Caban for CodeWeavers,
+// 2006 Alexandre Julliard, 2010-2011 Thomas Mullaly, 2014 Hans Leidekker,
+// and the Wine project authors.
+
+/// Fail-closed host service `UrlmonHlinkHost` decoupling `win32_urlmon_hlink_ext`
+/// from external registry, VFS, COM/OLE32, NLS/IDN, clipboard/atom, allocator,
+/// DNS/WPAD, sibling DLL (`cabinet.dll`, `shcore.dll`, `shdocvw.dll`), and
+/// guest callback dispatch.
+namespace win32_urlmon_hlink_ext
+
+/// Error carrying a raw Win32 `ERROR_*` code.
+@derive(Copy, Eq, Show)
+pub enum Win32Error {
+    Code(u32)
+}
+
+/// Error carrying a raw Win32 `HRESULT` (negative on failure).
+@derive(Copy, Eq, Show)
+pub enum HrError {
+    Hr(i32)
+}
+
+/// Registry value returned by `UrlmonHlinkHost.reg_get_value_w`.
+@derive(Eq, Show)
+pub struct RegValue {
+    pub ty: u32
+    pub data: Vec<u8>
+}
+
+/// Host hook service for `win32_urlmon_hlink_ext`.
+pub service UrlmonHlinkHost default UrlmonHlinkHost.Unavailable {
+    // Memory validation, COM/guest calls, and private ordinal overrides.
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn is_valid_com_method(addr: u64) -> bool
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+    /// Lookup an explicit embedding-runtime `DllRegistry` override for
+    /// `urlmon.dll` ordinal-only private keys `#410/#414/#423/#444/#446`.
+    fn lookup_browser_override(ordinal: u16) -> Option<u64>
+
+    // Allocators (return `0` / `false` / `.None` to use package-owned fallback).
+    fn co_task_mem_alloc(bytes: u64) -> u64
+    fn co_task_mem_free(ptr: u64) -> bool
+    fn local_alloc(flags: u32, bytes: u64) -> u64
+    fn global_alloc(flags: u32, bytes: u64) -> u64
+    fn global_free(handle: u64) -> bool
+    fn global_size(handle: u64) -> u64
+    fn global_lock(handle: u64) -> u64
+    fn global_unlock(handle: u64) -> bool
+    fn sys_alloc_string_len(units: [u16]) -> u64
+    fn sys_free_string(bstr: u64) -> bool
+    fn sys_string_len(bstr: u64) -> Option<u32>
+
+    // Registry (`advapi32` / `shlwapi`).
+    fn reg_open_key_w(root: u64, subkey: str, access: u32) -> u64 fails { Win32Error }
+    fn reg_create_key_w(root: u64, subkey: str, access: u32) -> u64 fails { Win32Error }
+    fn reg_close_key(hkey: u64) -> u32
+    fn reg_get_value_w(root: u64, subkey: str, name: str, flags: u32) -> RegValue fails { Win32Error }
+    fn reg_set_value_w(hkey: u64, name: str, ty: u32, data: [u8]) -> u32
+    fn reg_enum_key_w(hkey: u64, index: u32) -> str fails { Win32Error }
+    fn reg_enum_value_name_w(hkey: u64, index: u32) -> str fails { Win32Error }
+    fn sh_reg_get_us_dword_w(subkey: str, name: str, ignore_hkcu: bool, default_val: u32) -> u32 fails { Win32Error }
+
+    // VFS / filesystem / paths / module lookup.
+    fn read_file_text_a(raw_path: str) -> Option<str>
+    fn create_file_w(path: str, access: u32, share: u32, disposition: u32, flags_and_attrs: u32) -> u64 fails { Win32Error }
+    fn get_file_size(handle: u64) -> u64 fails { Win32Error }
+    fn read_file(handle: u64, count: u32) -> Vec<u8> fails { Win32Error }
+    fn close_handle(handle: u64) -> bool
+    fn sh_create_stream_on_file_w(path: str, mode: u32) -> u64 fails { HrError }
+    fn get_long_path_name_w(short_path: str) -> str fails { Win32Error }
+    fn get_long_path_name_a(short_path: [u8]) -> Vec<u8> fails { Win32Error }
+    fn get_logical_drives() -> u32
+    fn get_drive_type_w(drive_letter: u8) -> u32
+    fn module_exe_name() -> Option<str>
+    fn has_builtin_dll(name: str) -> Option<str>
+    fn system_dir() -> str
+
+    // COM / OLE32 / sibling DLLs.
+    /// Return an `AddRef`'d class factory pointer registered for `(clsid, clsctx)`.
+    fn find_registered_class_object(clsid: Guid, clsctx: u32) -> Option<u64>
+    fn get_running_object_table() -> u64 fails { HrError }
+    fn mk_parse_display_name(ctx_va: u64, display_name: str) -> (u32, u64) fails { HrError }
+    fn clsid_from_string(text: str) -> Option<Guid>
+    fn release_stg_medium(medium_va: u64) -> bool
+    fn cabinet_extract(session_va: u64, cab_name_va: u64) -> i32
+    fn sh_is_global_offline() -> bool
+    fn get_thread_locale() -> u32
+    fn global_find_atom_w(name: str) -> u16
+    fn register_clipboard_format_w(name: str) -> u32
+
+    // NLS / codepages / IDN (`kernel32` / `normaliz`).
+    fn resolve_cp(cp: u32) -> u32
+    fn valid_cp(cp: u32) -> bool
+    fn decode_cp_to_utf16(cp: u32, bytes: [u8]) -> Vec<u16> fails { Win32Error }
+    fn wide_to_mb(cp: u32, units: [u16]) -> Vec<u8> fails { Win32Error }
+    fn idn_to_ascii(host: str) -> Option<str>
+    fn idn_to_unicode(host: str) -> Option<str>
+
+    // Network / WPAD / env (`jsproxy.dll`).
+    fn dns_resolve_ipv4(host: str) -> Option<str>
+    fn my_ip_address() -> Option<str>
+    fn wpad_env_url() -> Option<str>
+    fn wpad_dns_exists() -> bool
+
+    // Optional cross-package custom user-agent sync with `win32-system-misc`.
+    fn get_custom_user_agent() -> Option<str>
+    fn set_custom_user_agent(ua: str)
+}
+
+/// Fail-closed default `UrlmonHlinkHost` layer when no host is wired.
+pub layer UrlmonHlinkHost.Unavailable: UrlmonHlinkHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        is_valid_guest_span(addr, len)
+    }
+    fn is_valid_com_method(_addr: u64) -> bool { false }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+    fn lookup_browser_override(_ordinal: u16) -> Option<u64> { .None }
+
+    fn co_task_mem_alloc(_bytes: u64) -> u64 { 0u64 }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn local_alloc(_flags: u32, _bytes: u64) -> u64 { 0u64 }
+    fn global_alloc(_flags: u32, _bytes: u64) -> u64 { 0u64 }
+    fn global_free(_handle: u64) -> bool { false }
+    fn global_size(_handle: u64) -> u64 { 0u64 }
+    fn global_lock(_handle: u64) -> u64 { 0u64 }
+    fn global_unlock(_handle: u64) -> bool { false }
+    fn sys_alloc_string_len(_units: [u16]) -> u64 { 0u64 }
+    fn sys_free_string(_bstr: u64) -> bool { false }
+    fn sys_string_len(_bstr: u64) -> Option<u32> { .None }
+
+    fn reg_open_key_w(_root: u64, _subkey: str, _access: u32) -> u64 fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn reg_create_key_w(_root: u64, _subkey: str, _access: u32) -> u64 fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn reg_close_key(_hkey: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_get_value_w(_root: u64, _subkey: str, _name: str, _flags: u32) -> RegValue fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn reg_set_value_w(_hkey: u64, _name: str, _ty: u32, _data: [u8]) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_enum_key_w(_hkey: u64, _index: u32) -> str fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn reg_enum_value_name_w(_hkey: u64, _index: u32) -> str fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn sh_reg_get_us_dword_w(_subkey: str, _name: str, _ignore_hkcu: bool, _default_val: u32) -> u32 fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+
+    fn read_file_text_a(_raw_path: str) -> Option<str> { .None }
+    fn create_file_w(_path: str, _access: u32, _share: u32, _disposition: u32, _flags_and_attrs: u32) -> u64 fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn get_file_size(_handle: u64) -> u64 fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn read_file(_handle: u64, _count: u32) -> Vec<u8> fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn close_handle(_handle: u64) -> bool { false }
+    fn sh_create_stream_on_file_w(_path: str, _mode: u32) -> u64 fails { HrError } {
+        fail .Hr(E_NOTIMPL)
+    }
+    fn get_long_path_name_w(_short_path: str) -> str fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn get_long_path_name_a(_short_path: [u8]) -> Vec<u8> fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn get_logical_drives() -> u32 { 0u32 }
+    fn get_drive_type_w(_drive_letter: u8) -> u32 { 1u32 }
+    fn module_exe_name() -> Option<str> { .None }
+    fn has_builtin_dll(_name: str) -> Option<str> { .None }
+    fn system_dir() -> str { r"C:\Windows\system32" }
+
+    fn find_registered_class_object(_clsid: Guid, _clsctx: u32) -> Option<u64> { .None }
+    fn get_running_object_table() -> u64 fails { HrError } { fail .Hr(E_NOTIMPL) }
+    fn mk_parse_display_name(_ctx_va: u64, _display_name: str) -> (u32, u64) fails { HrError } {
+        fail .Hr(E_NOTIMPL)
+    }
+    fn clsid_from_string(_text: str) -> Option<Guid> { .None }
+    fn release_stg_medium(_medium_va: u64) -> bool { false }
+    fn cabinet_extract(_session_va: u64, _cab_name_va: u64) -> i32 { HR_PROC_NOT_FOUND }
+    fn sh_is_global_offline() -> bool { false }
+    fn get_thread_locale() -> u32 { 0x0409u32 }
+    fn global_find_atom_w(_name: str) -> u16 { 0u16 }
+    fn register_clipboard_format_w(_name: str) -> u32 { 0u32 }
+
+    fn resolve_cp(cp: u32) -> u32 {
+        if cp == CP_ACP || cp == CP_THREAD_ACP { CP_UTF8 } else { cp }
+    }
+    fn valid_cp(cp: u32) -> bool {
+        let eff = if cp == CP_ACP || cp == CP_THREAD_ACP { CP_UTF8 } else { cp }
+        eff == CP_UTF8 || eff == 1252u32 || eff == 28591u32 || eff == 437u32
+    }
+    fn decode_cp_to_utf16(cp: u32, bytes: [u8]) -> Vec<u16> fails { Win32Error } {
+        let eff = if cp == CP_ACP || cp == CP_THREAD_ACP { CP_UTF8 } else { cp }
+        if eff == CP_UTF8 {
+            return str_to_wunits(bytes_to_str_lossy(bytes))
+        }
+        if eff == 1252u32 || eff == 28591u32 || eff == 437u32 {
+            let out: Vec<u16> = Vec.with_capacity(bytes.len())
+            for i in 0u64..bytes.len() { out.push(bytes[i].to_u16()) }
+            return move out
+        }
+        fail .Code(ERROR_INVALID_PARAMETER)
+    }
+    fn wide_to_mb(cp: u32, units: [u16]) -> Vec<u8> fails { Win32Error } {
+        let eff = if cp == CP_ACP || cp == CP_THREAD_ACP { CP_UTF8 } else { cp }
+        if eff == CP_UTF8 {
+            return std.bytes.of_str(wunits_to_str_lossy(units))
+        }
+        if eff == 1252u32 || eff == 28591u32 || eff == 437u32 {
+            let out: Vec<u8> = Vec.with_capacity(units.len())
+            for i in 0u64..units.len() {
+                let u = units[i]
+                out.push(if u <= 0xFFu16 { u16_low_u8(u) } else { '?' })
+            }
+            return move out
+        }
+        fail .Code(ERROR_INVALID_PARAMETER)
+    }
+    fn idn_to_ascii(_host: str) -> Option<str> { .None }
+    fn idn_to_unicode(_host: str) -> Option<str> { .None }
+
+    fn dns_resolve_ipv4(_host: str) -> Option<str> { .None }
+    fn my_ip_address() -> Option<str> { .None }
+    fn wpad_env_url() -> Option<str> { .None }
+    fn wpad_dns_exists() -> bool { false }
+
+    fn get_custom_user_agent() -> Option<str> { .None }
+    fn set_custom_user_agent(_ua: str) {}
+}

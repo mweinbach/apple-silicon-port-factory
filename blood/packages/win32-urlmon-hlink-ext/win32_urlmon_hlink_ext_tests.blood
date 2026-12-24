@@ -1,0 +1,958 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Unit tests for `win32_urlmon_hlink_ext` (slot `0x8A`): registration,
+// `url.dll`, `jsproxy.dll`, `urlmon.dll` URI/builder/ops/MIME/media/zones/
+// security/features/session/browser exports, and shared mock host helpers.
+
+namespace win32_urlmon_hlink_ext
+
+// Scratch layout for `MockHost` (zero `&mut` captures in Blood `layer`).
+priv const MS_OFFLINE: u64 = 0u64          // u32
+priv const MS_HKLM_ONLY: u64 = 4u64        // u32 (0xFFFF_FFFF = absent)
+priv const MS_ESC_VAL: u64 = 8u64          // u32 (0xFFFF_FFFF = absent)
+priv const MS_WPAD_MODE: u64 = 12u64       // u32 (0=none, 1=env, 2=dns)
+priv const MS_CAB_HR: u64 = 16u64          // i32
+priv const MS_OVERRIDE_410: u64 = 24u64    // u64
+priv const MS_OVERRIDE_RET: u64 = 32u64    // u64
+priv const MS_FILE_LEN: u64 = 40u64        // u64
+priv const MS_FILE_POS: u64 = 48u64        // u64
+priv const MS_FILE_CLOSES: u64 = 56u64     // u64
+priv const MS_FILE_STREAM_OBJ: u64 = 64u64 // u64
+priv const MS_FACTORY_OBJ: u64 = 72u64     // u64
+priv const MS_PARSE_MK_OBJ: u64 = 80u64    // u64
+priv const MS_SECMGR_POL: u64 = 88u64      // u32
+priv const MS_FEAT10_POL: u64 = 92u64      // u32 (0xFFFF_FFFF = absent)
+priv const MS_ACT_INST: u64 = 96u64        // u32 (0=missing, 1=disabled, 2=v2.0, 3=v1.0)
+priv const MS_MEM_POS: u64 = 104u64        // u64 (mock IStream cursor)
+priv const MS_MEM_LEN: u64 = 112u64        // u64 (mock IStream length)
+priv const MS_MEM_BUF: u64 = 120u64        // u64 (mock IStream backing VA)
+priv const MS_MEM_CAP: u64 = 128u64        // u64
+priv const MS_BSC_FLAGS: u64 = 136u64      // u32 (bitmask of callbacks fired)
+priv const MS_BSC_VERB: u64 = 140u64       // u32
+priv const MS_BSC_ABORT: u64 = 144u64      // u32
+priv const MS_BSC_STOP_HR: u64 = 148u64    // i32
+priv const MS_SINK_FLAGS: u64 = 152u64     // u32
+priv const MS_FRAME_NAV_CNT: u64 = 160u64  // u64
+priv const MS_FRAME_LAST_FL: u64 = 168u64  // u32
+priv const MS_FRAME_BC_OBJ: u64 = 176u64   // u64
+priv const MS_BH_OBJ: u64 = 184u64         // u64
+priv const MS_BH_MK_OBJ: u64 = 192u64      // u64
+priv const MS_BH_CALLS: u64 = 200u64       // u64
+priv const MS_TGT_NAV_CNT: u64 = 208u64    // u64
+priv const MS_SITE_DONE_CNT: u64 = 216u64  // u64
+priv const MS_REG_WRITES: u64 = 224u64     // u64
+priv const MS_PROTO_REWRITE: u64 = 232u64  // u32
+priv const MS_FILE_DATA: u64 = 512u64      // 256 bytes
+
+priv const MOCK_CLSID_TEST: Guid = Guid { lo: 0x1111222233334444u64, hi: 0x5555666677778888u64 }
+
+priv const GFN_BASE: u64 = 0x3100_0000u64
+priv const GFN_NOOP_OK: u64 = 0x3100_0000u64
+priv const GFN_ADDREF: u64 = 0x3100_0010u64
+priv const GFN_RELEASE: u64 = 0x3100_0020u64
+priv const GFN_QI_SELF: u64 = 0x3100_0030u64
+priv const GFN_QI_NOIF: u64 = 0x3100_0040u64
+priv const GFN_OVERRIDE_410: u64 = 0x3100_0050u64
+priv const GFN_SECMGR_PROC: u64 = 0x3100_0060u64
+priv const GFN_STM_READ: u64 = 0x3100_0070u64
+priv const GFN_STM_WRITE: u64 = 0x3100_0080u64
+priv const GFN_STM_SEEK: u64 = 0x3100_0090u64
+priv const GFN_STM_STAT: u64 = 0x3100_00A0u64
+priv const GFN_STM_CLONE: u64 = 0x3100_00B0u64
+priv const GFN_BSC_START: u64 = 0x3100_00C0u64
+priv const GFN_BSC_PROG: u64 = 0x3100_00D0u64
+priv const GFN_BSC_STOP: u64 = 0x3100_00E0u64
+priv const GFN_BSC_INFO: u64 = 0x3100_00F0u64
+priv const GFN_BSC_DATA: u64 = 0x3100_0100u64
+priv const GFN_BSC_QI: u64 = 0x3100_0110u64
+priv const GFN_SINK_QI: u64 = 0x3100_0120u64
+priv const GFN_SINK_PROG: u64 = 0x3100_0130u64
+priv const GFN_SINK_DATA: u64 = 0x3100_0140u64
+priv const GFN_SINK_RES: u64 = 0x3100_0150u64
+priv const GFN_BI_GET: u64 = 0x3100_0160u64
+priv const GFN_SP_QS: u64 = 0x3100_0170u64
+priv const GFN_BH_CREATEMK: u64 = 0x3100_0180u64
+priv const GFN_BH_BIND: u64 = 0x3100_0190u64
+priv const GFN_FRAME_GETBC: u64 = 0x3100_01A0u64
+priv const GFN_FRAME_NAV: u64 = 0x3100_01B0u64
+priv const GFN_FRAME_QI: u64 = 0x3100_01C0u64
+priv const GFN_TGT_NAV: u64 = 0x3100_01D0u64
+priv const GFN_SITE_DONE: u64 = 0x3100_01E0u64
+priv const GFN_PROTO_PARSE: u64 = 0x3100_01F0u64
+priv const GFN_PROTO_CMP: u64 = 0x3100_0200u64
+priv const GFN_PROTO_QRY: u64 = 0x3100_0210u64
+priv const GFN_PROTO_QI: u64 = 0x3100_0220u64
+priv const GFN_CALLER_QI: u64 = 0x3100_0230u64
+priv const GFN_END: u64 = 0x3100_1000u64
+
+priv fn tm_u32(v: u32) -> Vec<u8> {
+    [u32_low_u8(v), u32_low_u8(v >> 8u32), u32_low_u8(v >> 16u32), u32_low_u8(v >> 24u32)]
+}
+
+priv fn tm_wsz(s: str) -> Vec<u8> {
+    wunits_to_le_bytes(str_to_wunits_z(s).view_of())
+}
+
+priv fn tm_put_w(mut st: UrlmonHlinkState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    alloc_temp_wide(mut st, s)
+}
+
+priv fn tm_put_a(mut st: UrlmonHlinkState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.of_str(s)
+    let p = state_heap_alloc(mut st, b.len() + 1u64, true)
+    if b.len() > 0u64 { wr_bytes(p, b.view_of()) }
+    p
+}
+
+priv fn tm_put_sid(mut st: UrlmonHlinkState, prefix: str, zone: u32) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.of_str(prefix)
+    let total = b.len() + 4u64
+    let p = state_heap_alloc(mut st, total, true)
+    if b.len() > 0u64 { wr_bytes(p, b.view_of()) }
+    wr_u32(p + b.len(), zone)
+    (p, total)
+}
+
+priv fn tm_put_guid(mut st: UrlmonHlinkState, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+    alloc_temp_guid(mut st, g)
+}
+
+priv fn tm_make_com(mut st: UrlmonHlinkState, slots: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vt = state_heap_alloc(mut st, slots.len() * 8u64, false)
+    for i in 0u64..slots.len() { wr_u64(vt + i * 8u64, slots[i]) }
+    let obj = state_heap_alloc(mut st, 16u64, true)
+    wr_u64(obj, vt)
+    obj
+}
+
+priv fn tm_init_scratch(mut st: UrlmonHlinkState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let sc = state_heap_alloc(mut st, 1024u64, true)
+    wr_u32(sc + MS_HKLM_ONLY, 0xFFFF_FFFFu32)
+    wr_u32(sc + MS_ESC_VAL, 0xFFFF_FFFFu32)
+    wr_i32(sc + MS_CAB_HR, HR_PROC_NOT_FOUND)
+    wr_u32(sc + MS_FEAT10_POL, 0xFFFF_FFFFu32)
+    let mbuf = state_heap_alloc(mut st, 4096u64, true)
+    wr_u64(sc + MS_MEM_BUF, mbuf)
+    wr_u64(sc + MS_MEM_CAP, 4096u64)
+    sc
+}
+
+priv fn tm_set_file(sc: u64, content: str) needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.of_str(content)
+    wr_bytes(sc + MS_FILE_DATA, b.view_of())
+    wr_u64(sc + MS_FILE_LEN, b.len())
+    wr_u64(sc + MS_FILE_POS, 0u64)
+}
+
+priv fn tm_make_mem_stream(mut st: UrlmonHlinkState, sc: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let slots: [u64; 14] = [
+        GFN_QI_SELF, GFN_ADDREF, GFN_RELEASE,
+        GFN_STM_READ, GFN_STM_WRITE, GFN_STM_SEEK, GFN_NOOP_OK,
+        GFN_NOOP_OK, GFN_NOOP_OK, GFN_NOOP_OK, GFN_NOOP_OK, GFN_NOOP_OK,
+        GFN_STM_STAT, GFN_STM_CLONE,
+    ]
+    let obj = tm_make_com(mut st, slots)
+    wr_u64(sc + MS_FILE_STREAM_OBJ, obj)
+    obj
+}
+
+priv fn tm_make_bsc(mut st: UrlmonHlinkState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let slots: [u64; 11] = [
+        GFN_BSC_QI, GFN_ADDREF, GFN_RELEASE,
+        GFN_BSC_START, GFN_NOOP_OK, GFN_NOOP_OK, GFN_BSC_PROG,
+        GFN_BSC_STOP, GFN_BSC_INFO, GFN_BSC_DATA, GFN_NOOP_OK,
+    ]
+    tm_make_com(mut st, slots)
+}
+
+priv fn tm_call_guest(sc: u64, fn_va: u64, args: [u64]) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match fn_va {
+        0x3100_0000u64 => .Some(0u64)
+        0x3100_0010u64 => .Some(2u64)
+        0x3100_0020u64 => .Some(1u64)
+        0x3100_0030u64 => {
+            wr_u64(args[2], args[0])
+            .Some(0u64)
+        }
+        0x3100_0040u64 => {
+            write_null_out(args[2])
+            .Some(ret_i32(E_NOINTERFACE))
+        }
+        0x3100_0050u64 => .Some(rd_u64(sc + MS_OVERRIDE_RET))
+        0x3100_0060u64 => {
+            wr_u32(args[3], rd_u32(sc + MS_SECMGR_POL))
+            .Some(0u64)
+        }
+        0x3100_0070u64 => {
+            let pos = rd_u64(sc + MS_MEM_POS)
+            let len = rd_u64(sc + MS_MEM_LEN)
+            let buf = rd_u64(sc + MS_MEM_BUF)
+            let req = low_u32(args[2]).to_u64()
+            let take = min64(sat_sub64(len, pos), req)
+            if take > 0u64 { mem_move(args[1], buf + pos, take) }
+            wr_u64(sc + MS_MEM_POS, pos + take)
+            if args[3] != 0u64 { wr_u32(args[3], low_u32(take)) }
+            .Some(ret_i32(if take == req { S_OK } else { S_FALSE }))
+        }
+        0x3100_0080u64 => {
+            let pos = rd_u64(sc + MS_MEM_POS)
+            let cap = rd_u64(sc + MS_MEM_CAP)
+            let buf = rd_u64(sc + MS_MEM_BUF)
+            let cnt = low_u32(args[2]).to_u64()
+            if pos + cnt > cap { return .Some(ret_i32(E_OUTOFMEMORY)) }
+            if cnt > 0u64 { mem_move(buf + pos, args[1], cnt) }
+            let npos = pos + cnt
+            wr_u64(sc + MS_MEM_POS, npos)
+            if npos > rd_u64(sc + MS_MEM_LEN) { wr_u64(sc + MS_MEM_LEN, npos) }
+            if args[3] != 0u64 { wr_u32(args[3], low_u32(cnt)) }
+            .Some(0u64)
+        }
+        0x3100_0090u64 => {
+            let off = args[1]
+            let orig = low_u32(args[2])
+            let npos = match orig {
+                0u32 => off
+                1u32 => rd_u64(sc + MS_MEM_POS) + off
+                _ => rd_u64(sc + MS_MEM_LEN)
+            }
+            wr_u64(sc + MS_MEM_POS, npos)
+            if args[3] != 0u64 { wr_u64(args[3], npos) }
+            .Some(0u64)
+        }
+        0x3100_00A0u64 => {
+            wr_zero(args[1], STATSTG_SIZE)
+            wr_u64(args[1] + 16u64, rd_u64(sc + MS_MEM_LEN))
+            .Some(0u64)
+        }
+        0x3100_00B0u64 => {
+            wr_u64(args[1], args[0])
+            .Some(0u64)
+        }
+        0x3100_00C0u64 => {
+            wr_u32(sc + MS_BSC_FLAGS, rd_u32(sc + MS_BSC_FLAGS) | 1u32)
+            .Some(ret_i32(if rd_u32(sc + MS_BSC_ABORT) == 1u32 { E_ABORT } else { S_OK }))
+        }
+        0x3100_00D0u64 => {
+            wr_u32(sc + MS_BSC_FLAGS, rd_u32(sc + MS_BSC_FLAGS) | 2u32)
+            .Some(0u64)
+        }
+        0x3100_00E0u64 => {
+            wr_u32(sc + MS_BSC_FLAGS, rd_u32(sc + MS_BSC_FLAGS) | 4u32)
+            wr_i32(sc + MS_BSC_STOP_HR, low_u32(args[1]).cast_signed())
+            .Some(0u64)
+        }
+        0x3100_00F0u64 => {
+            wr_u32(sc + MS_BSC_FLAGS, rd_u32(sc + MS_BSC_FLAGS) | 8u32)
+            wr_u32(args[1], 0u32)
+            wr_u32(args[2] + 44u64, rd_u32(sc + MS_BSC_VERB))
+            .Some(0u64)
+        }
+        0x3100_0100u64 => {
+            wr_u32(sc + MS_BSC_FLAGS, rd_u32(sc + MS_BSC_FLAGS) | 16u32)
+            .Some(0u64)
+        }
+        0x3100_0110u64 => {
+            let iid = rd_guid(args[1])
+            if iid == IID_IUNKNOWN || iid == IID_IBINDSTATUSCALLBACK {
+                wr_u64(args[2], args[0])
+                .Some(0u64)
+            } else {
+                write_null_out(args[2])
+                .Some(ret_i32(E_NOINTERFACE))
+            }
+        }
+        0x3100_0120u64 => {
+            let iid = rd_guid(args[1])
+            if iid == IID_IUNKNOWN || iid == IID_IINTERNETPROTOCOLSINK {
+                wr_u64(args[2], args[0])
+                .Some(0u64)
+            } else {
+                write_null_out(args[2])
+                .Some(ret_i32(E_NOINTERFACE))
+            }
+        }
+        0x3100_0130u64 => {
+            wr_u32(sc + MS_SINK_FLAGS, rd_u32(sc + MS_SINK_FLAGS) | 1u32)
+            .Some(0u64)
+        }
+        0x3100_0140u64 => {
+            wr_u32(sc + MS_SINK_FLAGS, rd_u32(sc + MS_SINK_FLAGS) | 2u32)
+            .Some(0u64)
+        }
+        0x3100_0150u64 => {
+            wr_u32(sc + MS_SINK_FLAGS, rd_u32(sc + MS_SINK_FLAGS) | 4u32)
+            .Some(0u64)
+        }
+        0x3100_0160u64 => {
+            wr_u32(args[1], 8u32)
+            wr_u32(args[2] + 44u64, rd_u32(sc + MS_BSC_VERB))
+            .Some(0u64)
+        }
+        0x3100_0170u64 => {
+            let iid = rd_guid(args[2])
+            if iid == IID_IBINDHOST {
+                let bh = rd_u64(sc + MS_BH_OBJ)
+                if bh != 0u64 {
+                    wr_u64(args[3], bh)
+                    return .Some(0u64)
+                }
+            }
+            write_null_out(args[3])
+            .Some(ret_i32(E_NOINTERFACE))
+        }
+        0x3100_0180u64 => {
+            wr_u64(sc + MS_BH_CALLS, rd_u64(sc + MS_BH_CALLS) + 1u64)
+            wr_u64(args[3], rd_u64(sc + MS_BH_MK_OBJ))
+            .Some(0u64)
+        }
+        0x3100_0190u64 => {
+            wr_u64(sc + MS_BH_CALLS, rd_u64(sc + MS_BH_CALLS) + 1u64)
+            write_null_out(args[5])
+            .Some(0u64)
+        }
+        0x3100_01A0u64 => {
+            let bc = rd_u64(sc + MS_FRAME_BC_OBJ)
+            if bc == 0u64 {
+                write_null_out(args[1])
+                .Some(ret_i32(E_FAIL))
+            } else {
+                wr_u64(args[1], bc)
+                .Some(0u64)
+            }
+        }
+        0x3100_01B0u64 => {
+            wr_u64(sc + MS_FRAME_NAV_CNT, rd_u64(sc + MS_FRAME_NAV_CNT) + 1u64)
+            wr_u32(sc + MS_FRAME_LAST_FL, low_u32(args[1]))
+            .Some(0u64)
+        }
+        0x3100_01C0u64 => {
+            let iid = rd_guid(args[1])
+            if iid == IID_IUNKNOWN || iid == IID_IHLINKFRAME {
+                wr_u64(args[2], args[0])
+                .Some(0u64)
+            } else {
+                write_null_out(args[2])
+                .Some(ret_i32(E_NOINTERFACE))
+            }
+        }
+        0x3100_01D0u64 => {
+            wr_u64(sc + MS_TGT_NAV_CNT, rd_u64(sc + MS_TGT_NAV_CNT) + 1u64)
+            .Some(0u64)
+        }
+        0x3100_01E0u64 => {
+            wr_u64(sc + MS_SITE_DONE_CNT, rd_u64(sc + MS_SITE_DONE_CNT) + 1u64)
+            .Some(0u64)
+        }
+        0x3100_01F0u64 => {
+            let action = low_u32(args[2])
+            if action == PARSE_SECURITY_URL && rd_u32(sc + MS_PROTO_REWRITE) != 0u32 {
+                let txt = "https://rewritten.test/ok"
+                let u = str_to_wunits_z(txt)
+                wr_u32(args[6], low_u32(u.len()))
+                if low_u32(args[5]).to_u64() < u.len() { return .Some(ret_i32(S_FALSE)) }
+                write_wide_units(args[4], u.view_of())
+                return .Some(0u64)
+            }
+            .Some(ret_i32(E_NOTIMPL))
+        }
+        0x3100_0200u64 => .Some(0u64)
+        0x3100_0210u64 => {
+            wr_u32(args[4], 1u32)
+            if args[6] != 0u64 { wr_u32(args[6], 4u32) }
+            .Some(0u64)
+        }
+        0x3100_0220u64 => {
+            let iid = rd_guid(args[1])
+            if iid == IID_IUNKNOWN || iid == IID_IINTERNETPROTOCOLINFO {
+                wr_u64(args[2], args[0])
+                .Some(0u64)
+            } else {
+                write_null_out(args[2])
+                .Some(ret_i32(E_NOINTERFACE))
+            }
+        }
+        0x3100_0230u64 => {
+            let iid = rd_guid(args[1])
+            if iid == IID_IUNKNOWN || iid == IID_ISERVICEPROVIDER {
+                wr_u64(args[2], args[0])
+                .Some(0u64)
+            } else {
+                write_null_out(args[2])
+                .Some(ret_i32(E_NOINTERFACE))
+            }
+        }
+        _ => .None
+    }
+}
+
+priv layer MockHost(sc: u64): UrlmonHlinkHost needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn is_valid_com_method(addr: u64) -> bool { addr >= GFN_BASE && addr < GFN_END }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> { tm_call_guest(sc, fn_va, args) }
+    fn lookup_browser_override(ordinal: u16) -> Option<u64> {
+        if ordinal == 410u16 {
+            let v = rd_u64(sc + MS_OVERRIDE_410)
+            if v != 0u64 { return .Some(v) }
+        }
+        .None
+    }
+    fn co_task_mem_alloc(_bytes: u64) -> u64 { 0u64 }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn local_alloc(_flags: u32, _bytes: u64) -> u64 { 0u64 }
+    fn global_alloc(_flags: u32, _bytes: u64) -> u64 { 0u64 }
+    fn global_free(_handle: u64) -> bool { false }
+    fn global_size(_handle: u64) -> u64 { 0u64 }
+    fn global_lock(_handle: u64) -> u64 { 0u64 }
+    fn global_unlock(_handle: u64) -> bool { false }
+    fn sys_alloc_string_len(_units: [u16]) -> u64 { 0u64 }
+    fn sys_free_string(_bstr: u64) -> bool { false }
+    fn sys_string_len(_bstr: u64) -> Option<u32> { .None }
+
+    fn reg_open_key_w(_root: u64, subkey: str, _access: u32) -> u64 fails { Win32Error } {
+        if subkey == ZONES_REG_ROOT { return 0x601u64 }
+        fail .Code(ERROR_FILE_NOT_FOUND)
+    }
+    fn reg_create_key_w(_root: u64, _subkey: str, _access: u32) -> u64 fails { Win32Error } {
+        0x602u64
+    }
+    fn reg_close_key(_hkey: u64) -> u32 { ERROR_SUCCESS }
+    fn reg_get_value_w(root: u64, subkey: str, name: str, _flags: u32) -> RegValue fails { Win32Error } {
+        if name == "IEHarden" {
+            let v = rd_u32(sc + MS_ESC_VAL)
+            if v != 0xFFFF_FFFFu32 { return RegValue { ty: 4u32, data: tm_u32(v) } }
+        }
+        if subkey.contains("FEATURE_RESTRICT_ACTIVEXINSTALL") {
+            let v = rd_u32(sc + MS_FEAT10_POL)
+            if v != 0xFFFF_FFFFu32 { return RegValue { ty: 4u32, data: tm_u32(v) } }
+        }
+        if root == HKCR && subkey == r"MIME\Database\Content Type\application/x-mock" && name == "CLSID" {
+            return RegValue { ty: REG_SZ, data: tm_wsz(guid_to_braced_upper(MOCK_CLSID_TEST)) }
+        }
+        if root == HKCR && subkey == r"MIME\Database\Content Type\application/x-mock" && name == "Extension" {
+            return RegValue { ty: REG_SZ, data: tm_wsz(".mck") }
+        }
+        if root == HKCR && subkey == ".mck" && name == "" {
+            return RegValue { ty: REG_SZ, data: tm_wsz("Mock.ProgId") }
+        }
+        if root == HKCR && subkey == r"Mock.ProgId\CLSID" && name == "" {
+            return RegValue { ty: REG_SZ, data: tm_wsz(guid_to_braced_upper(MOCK_CLSID_TEST)) }
+        }
+        if subkey == "$ZONES_REG_ROOT\\3" {
+            if name == "DisplayName" { return RegValue { ty: REG_SZ, data: tm_wsz("Internet") } }
+            if name == "2500" { return RegValue { ty: 4u32, data: tm_u32(0u32) } }
+        }
+        if subkey.contains("Active Setup\\Installed Components\\${guid_to_braced_upper(MOCK_CLSID_TEST)}") {
+            let st_v = rd_u32(sc + MS_ACT_INST)
+            if name == "IsInstalled" {
+                if st_v == 1u32 { return RegValue { ty: 4u32, data: tm_u32(0u32) } }
+                if st_v >= 2u32 { return RegValue { ty: 4u32, data: tm_u32(1u32) } }
+            }
+            if name == "Version" {
+                if st_v == 2u32 { return RegValue { ty: REG_SZ, data: tm_wsz("2,0,0,0") } }
+                if st_v == 3u32 { return RegValue { ty: REG_SZ, data: tm_wsz("1,0,0,0") } }
+            }
+            if name == "ComponentID" && st_v >= 2u32 {
+                return RegValue { ty: REG_SZ, data: tm_wsz("MockComp") }
+            }
+        }
+        fail .Code(ERROR_FILE_NOT_FOUND)
+    }
+    fn reg_set_value_w(_hkey: u64, _name: str, _ty: u32, _data: [u8]) -> u32 {
+        wr_u64(sc + MS_REG_WRITES, rd_u64(sc + MS_REG_WRITES) + 1u64)
+        ERROR_SUCCESS
+    }
+    fn reg_enum_key_w(hkey: u64, index: u32) -> str fails { Win32Error } {
+        if hkey == 0x601u64 && index == 0u32 { return "3" }
+        fail .Code(ERROR_NO_MORE_ITEMS)
+    }
+    fn reg_enum_value_name_w(_hkey: u64, _index: u32) -> str fails { Win32Error } {
+        fail .Code(ERROR_NO_MORE_ITEMS)
+    }
+    fn sh_reg_get_us_dword_w(_subkey: str, _name: str, _ignore_hkcu: bool, default_val: u32) -> u32 fails { Win32Error } {
+        let v = rd_u32(sc + MS_HKLM_ONLY)
+        if v == 0xFFFF_FFFFu32 { default_val } else { v }
+    }
+
+    fn read_file_text_a(raw_path: str) -> Option<str> {
+        if raw_path == "C:\\proxy.pac" {
+            return .Some("function FindProxyForURL(u, h) { return \"PROXY 10.0.0.1:8080\"; }")
+        }
+        .None
+    }
+    fn create_file_w(path: str, _access: u32, _share: u32, _disp: u32, _attrs: u32) -> u64 fails { Win32Error } {
+        if path.contains("hello.txt") {
+            wr_u64(sc + MS_FILE_POS, 0u64)
+            return 0x701u64
+        }
+        fail .Code(ERROR_FILE_NOT_FOUND)
+    }
+    fn get_file_size(_handle: u64) -> u64 fails { Win32Error } { rd_u64(sc + MS_FILE_LEN) }
+    fn read_file(_handle: u64, count: u32) -> Vec<u8> fails { Win32Error } {
+        let pos = rd_u64(sc + MS_FILE_POS)
+        let len = rd_u64(sc + MS_FILE_LEN)
+        if pos >= len { return [] }
+        let take = min64(len - pos, count.to_u64())
+        let out = rd_bytes(sc + MS_FILE_DATA + pos, take)
+        wr_u64(sc + MS_FILE_POS, pos + take)
+        move out
+    }
+    fn close_handle(_handle: u64) -> bool {
+        wr_u64(sc + MS_FILE_CLOSES, rd_u64(sc + MS_FILE_CLOSES) + 1u64)
+        true
+    }
+    fn sh_create_stream_on_file_w(path: str, _mode: u32) -> u64 fails { HrError } {
+        if path.contains("hello.txt") {
+            wr_u64(sc + MS_MEM_POS, 0u64)
+            let obj = rd_u64(sc + MS_FILE_STREAM_OBJ)
+            if obj != 0u64 { return obj }
+        }
+        fail .Hr(HR_FILE_NOT_FOUND)
+    }
+    fn get_long_path_name_w(short_path: str) -> str fails { Win32Error } {
+        if short_path == "C:\\PROGRA~1" { return "C:\\Program Files" }
+        fail .Code(ERROR_FILE_NOT_FOUND)
+    }
+    fn get_long_path_name_a(short_path: [u8]) -> Vec<u8> fails { Win32Error } {
+        if bytes_to_str_lossy(short_path) == "C:\\PROGRA~1" { return std.bytes.of_str("C:\\Program Files") }
+        fail .Code(ERROR_FILE_NOT_FOUND)
+    }
+    fn get_logical_drives() -> u32 { 4u32 }
+    fn get_drive_type_w(_drive_letter: u8) -> u32 { 3u32 }
+    fn module_exe_name() -> Option<str> { .Some("app.exe") }
+    fn has_builtin_dll(name: str) -> Option<str> {
+        if eq_ci(name, "mshtml.dll") { .Some("mshtml.dll") } else { .None }
+    }
+    fn system_dir() -> str { r"C:\Windows\system32" }
+
+    fn find_registered_class_object(clsid: Guid, _clsctx: u32) -> Option<u64> {
+        if clsid == MOCK_CLSID_TEST {
+            let f = rd_u64(sc + MS_FACTORY_OBJ)
+            if f != 0u64 { return .Some(f) }
+        }
+        .None
+    }
+    fn get_running_object_table() -> u64 fails { HrError } { fail .Hr(E_NOTIMPL) }
+    fn mk_parse_display_name(_ctx_va: u64, display_name: str) -> (u32, u64) fails { HrError } {
+        let mk = rd_u64(sc + MS_PARSE_MK_OBJ)
+        if mk != 0u64 && display_name == "custom:ok" { return (9u32, mk) }
+        fail .Hr(MK_E_SYNTAX)
+    }
+    fn clsid_from_string(text: str) -> Option<Guid> { parse_braced_guid(text) }
+    fn release_stg_medium(_medium_va: u64) -> bool { false }
+    fn cabinet_extract(_session_va: u64, _cab_name_va: u64) -> i32 { rd_i32(sc + MS_CAB_HR) }
+    fn sh_is_global_offline() -> bool { rd_u32(sc + MS_OFFLINE) != 0u32 }
+    fn get_thread_locale() -> u32 { 0x0409u32 }
+    fn global_find_atom_w(name: str) -> u16 { if eq_ci(name, "text/plain") { 0xC001u16 } else { 0u16 } }
+    fn register_clipboard_format_w(_name: str) -> u32 { 0xC010u32 }
+
+    fn resolve_cp(cp: u32) -> u32 { if cp == CP_ACP || cp == CP_THREAD_ACP { CP_UTF8 } else { cp } }
+    fn valid_cp(cp: u32) -> bool {
+        let e = if cp == CP_ACP || cp == CP_THREAD_ACP { CP_UTF8 } else { cp }
+        e == CP_UTF8 || e == 1252u32
+    }
+    fn decode_cp_to_utf16(cp: u32, bytes: [u8]) -> Vec<u16> fails { Win32Error } {
+        let e = if cp == CP_ACP || cp == CP_THREAD_ACP { CP_UTF8 } else { cp }
+        if e == CP_UTF8 { return str_to_wunits(bytes_to_str_lossy(bytes)) }
+        if e == 1252u32 {
+            let out: Vec<u16> = Vec.with_capacity(bytes.len())
+            for i in 0u64..bytes.len() { out.push(bytes[i].to_u16()) }
+            return move out
+        }
+        fail .Code(ERROR_INVALID_PARAMETER)
+    }
+    fn wide_to_mb(cp: u32, units: [u16]) -> Vec<u8> fails { Win32Error } {
+        let e = if cp == CP_ACP || cp == CP_THREAD_ACP { CP_UTF8 } else { cp }
+        if e == CP_UTF8 { return std.bytes.of_str(wunits_to_str_lossy(units)) }
+        fail .Code(ERROR_INVALID_PARAMETER)
+    }
+    fn idn_to_ascii(_host: str) -> Option<str> { .None }
+    fn idn_to_unicode(_host: str) -> Option<str> { .None }
+
+    fn dns_resolve_ipv4(host: str) -> Option<str> {
+        if host == "corp.local" { .Some("10.20.30.40") } else { .None }
+    }
+    fn my_ip_address() -> Option<str> { .Some("10.1.2.3") }
+    fn wpad_env_url() -> Option<str> {
+        if rd_u32(sc + MS_WPAD_MODE) == 1u32 { .Some("http://env.local/wpad.dat") } else { .None }
+    }
+    fn wpad_dns_exists() -> bool { rd_u32(sc + MS_WPAD_MODE) == 2u32 }
+
+    fn get_custom_user_agent() -> Option<str> { .None }
+    fn set_custom_user_agent(_ua: str) {}
+}
+
+priv fn tm_call(
+    mut st: UrlmonHlinkState,
+    dll: str,
+    name: str,
+    xs: [u64],
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let .Some(r) = dispatch_by_dll_name_with_host(mut st, dll, name, Win64Args.from_slice(xs)) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn tm_call_ord(
+    mut st: UrlmonHlinkState,
+    dll: str,
+    ord: u16,
+    xs: [u64],
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let .Some(id) = export_id_by_ordinal(dll, ord) else {
+        assert false
+        return 0u64
+    }
+    let .Some(r) = dispatch_by_id_with_host(mut st, id, Win64Args.from_slice(xs)) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+test "urlmon hlink ext registration counts ordinals forwards disjointness" {
+    assert DISPATCH_BASE == 0xFFFF_4000_8A00_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 148u64
+    assert FORWARD_COUNT == 8u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert ORDINAL_COUNT == 53u64
+    assert COM_METHOD_COUNT == 337u64
+    assert EXPORT_DISPATCH_END < COM_DISPATCH_BASE
+    assert DISPATCH_END == COM_DISPATCH_END
+    assert DISPATCH_END < BAND_END
+    assert data_exports().is_empty()
+    assert ordinal_exports().len() == 53u64
+    assert forward_exports().len() == 8u64
+    assert all_internal_dispatch_vas().len() == 337u64
+
+    for i in 0u64..LOCAL_NAMED_COUNT {
+        let id = low_u32(i)
+        let .Some(dll) = export_dll_by_id(id) else {
+            assert false
+            return
+        }
+        let .Some(nm) = export_name_by_id(id) else {
+            assert false
+            return
+        }
+        assert export_id_by_dll_name(dll, nm) == .Some(id)
+        let .Some(tok) = export_token(id) else {
+            assert false
+            return
+        }
+        assert export_id_from_va(tok) == .Some(id)
+        assert is_dispatch_va(tok)
+    }
+    assert export_id_by_dll_name("iertutil.dll", "CreateUri").is_some()
+    assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+    assert !is_dispatch_va(DISPATCH_BASE + 8u64)
+    assert is_dispatch_va(COM_DISPATCH_BASE)
+    assert !is_dispatch_va(COM_DISPATCH_END)
+
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)).is_err()
+    assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)).is_err()
+    assert (try register_exports_at(mut reg, std.u64.MAX - 16u64, 16u64)).is_err()
+
+    // Preserve concrete FnPtr/DataPtr, upgrade WineStub and Forward.
+    reg.register_export(URL_DLL, .Name("InetIsOffline"), .FnPtr(0x1234_0000u64))
+    reg.register_export(URL_DLL, .Name("DummyEntryPoint"), .DataPtr(0x1235_0000u64))
+    reg.register_export(URL_DLL, .Name("TranslateURLA"), .WineStub { module: "url", key: .Name("TranslateURLA"), syscall: false })
+    reg.register_forward(URL_DLL, .Name("TranslateURLW"), "other.dll", .Name("X"))
+    let stats = register_exports(mut reg)
+    assert stats.skipped_existing == 2u64
+    assert stats.fn_added == 146u64
+    assert stats.fwd_added == 8u64
+    assert stats.ord_added == 53u64
+    assert (try reg.resolve_detailed(URL_DLL, .Name("InetIsOffline"))).ok() is .Some(r0) && r0.target is .FnPtr(0x1234_0000u64)
+    assert (try reg.resolve_detailed(URL_DLL, .Name("DummyEntryPoint"))).ok() is .Some(rd0) && rd0.target is .DataPtr(0x1235_0000u64)
+    assert (try reg.resolve_detailed(URL_DLL, .Name("TranslateURLA"))).ok() is .Some(r1) && r1.target is .FnPtr(_)
+    assert (try reg.resolve_detailed(URL_DLL, .Name("TranslateURLW"))).ok() is .Some(r2) && r2.target is .FnPtr(_)
+
+    // Ordinal-only exports registered strictly via .Ordinal(N), never .Name("#N").
+    let ord_only: [u16; 11] = [108u16, 111u16, 363u16, 387u16, 410u16, 414u16, 423u16, 444u16, 445u16, 446u16, 455u16]
+    for i in 0u64..11u64 {
+        let o = ord_only[i]
+        assert reg.contains_direct(URLMON_DLL, .Ordinal(o))
+        let ou = o.to_u64()
+        assert !reg.contains_direct(URLMON_DLL, .Name("#$ou"))
+    }
+    assert reg.contains_direct(URLMON_DLL, .Ordinal(1u16))
+    assert reg.contains_direct(URLMON_DLL, .Name("CDLGetLongPathNameA"))
+    assert reg.contains_direct(URLMON_DLL, .Name("VariantCompare"))
+    assert reg.contains_direct(URLMON_DLL, .Ordinal(328u16))
+
+    // Zero overlap with the 15 win32-system-misc urlmon.dll exports.
+    let skipped: [str; 15] = [
+        "CoInternetParseUrl", "CoInternetParseIUri", "CoInternetCombineUrl", "IsValidURL",
+        "FindMimeFromData", "CreateURLMoniker", "CreateURLMonikerEx", "URLDownloadToFileA",
+        "URLDownloadToFileW", "URLDownloadToCacheFileA", "URLDownloadToCacheFileW",
+        "URLOpenBlockingStreamA", "URLOpenBlockingStreamW", "CoInternetCreateSecurityManager",
+        "ObtainUserAgentString",
+    ]
+    for i in 0u64..15u64 {
+        assert !reg.contains_direct(URLMON_DLL, .Name(skipped[i].clone()))
+    }
+    assert !reg.contains_direct(URLMON_DLL, .Name("CoInternetGetProtocolFlags"))
+    assert !reg.contains_direct(URLMON_DLL, .Name("GetClassURL"))
+
+    // Distinct hlink.dll vs urlmon.dll IDs for shared export names.
+    assert export_id_by_dll_name(HLINK_DLL, "DllCanUnloadNow") != export_id_by_dll_name(URLMON_DLL, "DllCanUnloadNow")
+    assert export_id_by_dll_name(HLINK_DLL, "HlinkNavigateString") != export_id_by_dll_name(URLMON_DLL, "HlinkNavigateString")
+
+    provide { port_guest_mem.GuestMemSys } {
+        let st = UrlmonHlinkState.new()?
+        let .Some(tok_ver) = export_token(133u32) else {
+            assert false
+            return
+        }
+        assert dispatch_va(mut st, tok_ver, Win64Args {}) == .Some(URLMON_BUILD_VERSION.to_u64())
+        assert dispatch_token(mut st, tok_ver, Win64Args {}) == .Some(URLMON_BUILD_VERSION.to_u64())
+        assert dispatch_host_call(mut st, tok_ver, 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(URLMON_BUILD_VERSION.to_u64())
+        assert dispatch_by_name(mut st, "UrlMkBuildVersion", Win64Args {}) == .Some(URLMON_BUILD_VERSION.to_u64())
+        st.destroy()
+        st.destroy()
+        assert st.is_destroyed()
+        assert dispatch_va(mut st, tok_ver, Win64Args {}).is_none()
+    }
+}
+
+test "url dll exports translate and dialogs" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = UrlmonHlinkState.new()?
+        let sc = tm_init_scratch(mut st)
+        defer { provide { MockHost(sc) } { st.destroy_with_host() } }
+        provide { MockHost(sc) } {
+            let empty: [u64; 0] = []
+            assert tm_call(mut st, URL_DLL, "AddMIMEFileTypesPS", empty) == 0u64
+            assert tm_call(mut st, URL_DLL, "OpenURL", empty) == 0u64
+            assert tm_call(mut st, URL_DLL, "TelnetProtocolHandler", empty) == ret_i32(E_NOTIMPL)
+            assert tm_call(mut st, URL_DLL, "InetIsOffline", empty) == 0u64
+            wr_u32(sc + MS_OFFLINE, 1u32)
+            assert tm_call(mut st, URL_DLL, "InetIsOffline", empty) == 1u64
+
+            let out = state_heap_alloc(mut st, 8u64, true)
+            let www = tm_put_a(mut st, "www.example.com")
+            assert tm_call(mut st, URL_DLL, "TranslateURLA", [www, TRANSLATEURL_FL_GUESS_PROTOCOL.to_u64(), out]) == 0u64
+            let p = rd_u64(out)
+            assert read_ansi_z_opt(p, 256u64) == .Some("http://www.example.com")
+            let mail = tm_put_w(mut st, "a@b.com")
+            assert tm_call(mut st, URL_DLL, "TranslateURLW", [mail, TRANSLATEURL_FL_GUESS_PROTOCOL.to_u64(), out]) == 0u64
+            assert read_wide_z(rd_u64(out)) == "mailto:a@b.com"
+            let already = tm_put_w(mut st, "https://ok")
+            assert tm_call(mut st, URL_DLL, "TranslateURLW", [already, 3u64, out]) == ret_i32(S_FALSE)
+            assert tm_call(mut st, URL_DLL, "TranslateURLW", [already, 0x80u64, out]) == ret_i32(E_FLAGS)
+            assert tm_call(mut st, URL_DLL, "MIMEAssociationDialogA", [0u64, 0u64, 0u64, www, 0u64, 0u64]) == ret_i32(E_INVALIDARG)
+        }
+    }
+}
+
+test "jsproxy dll pac lifecycle and wpad" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = UrlmonHlinkState.new()?
+        let sc = tm_init_scratch(mut st)
+        defer { provide { MockHost(sc) } { st.destroy_with_host() } }
+        provide { MockHost(sc) } {
+            let pac = "/* c */ function FindProxyForURL(url, host) {\n if (isPlainHostName(host) || shExpMatch(host, \"*.local\")) { return \"DIRECT\"; } if (isInNet(host, \"10.0.0.0\", \"255.0.0.0\")) { return \"PROXY \" + myIpAddress() + \":3128\"; } return \"PROXY p:80\"; }"
+            let pac_va = tm_put_a(mut st, pac)
+            let sbuf = state_heap_alloc(mut st, 24u64, true)
+            wr_u32(sbuf, AUTOPROXY_SCRIPT_BUF_SIZE)
+            wr_u64(sbuf + 8u64, pac_va)
+            wr_u32(sbuf + 16u64, low_u32(pac.len()))
+            assert tm_call(mut st, JSPROXY_DLL, "InternetInitializeAutoProxyDll", [0u64, 0u64, 0u64, 0u64, sbuf]) == 1u64
+            let u1 = tm_put_a(mut st, "http://intranet/")
+            let h1 = tm_put_a(mut st, "intranet")
+            let out_p = state_heap_alloc(mut st, 16u64, true)
+            let out_l = out_p + 8u64
+            assert tm_call(mut st, JSPROXY_DLL, "InternetGetProxyInfo", [u1, 16u64, h1, 8u64, out_p, out_l]) == 1u64
+            assert read_ansi_z_opt(rd_u64(out_p), 64u64) == .Some("DIRECT")
+            free_global(mut st, rd_u64(out_p))
+            assert tm_call(mut st, JSPROXY_DLL, "InternetDeInitializeAutoProxyDllEx", [0u64, 0u64, 0u64]) == 1u64
+            assert tm_call(mut st, JSPROXY_DLL, "InternetGetProxyInfoEx", [u1, 16u64, h1, 8u64, out_p, out_l, 0u64]) == 0u64
+
+            let fpath = tm_put_a(mut st, "C:\\proxy.pac")
+            assert tm_call(mut st, JSPROXY_DLL, "InternetInitializeAutoProxyDllEx", [0u64, fpath, 0u64, 0u64, 0u64, 0u64]) == 1u64
+            let wbuf = state_heap_alloc(mut st, 64u64, true)
+            assert tm_call(mut st, JSPROXY_DLL, "DetectAutoProxyUrl", [wbuf, 64u64, 3u64]) == 0u64
+            wr_u32(sc + MS_WPAD_MODE, 1u32)
+            assert tm_call(mut st, JSPROXY_DLL, "DetectAutoProxyUrl", [wbuf, 4u64, 3u64]) == 0u64
+            assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+            assert tm_call(mut st, JSPROXY_DLL, "DetectAutoProxyUrl", [wbuf, 64u64, 3u64]) == 1u64
+            assert read_ansi_z_opt(wbuf, 64u64) == .Some("http://env.local/wpad.dat")
+        }
+    }
+}
+
+test "urlmon uri create builder and ops" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = UrlmonHlinkState.new()?
+        let sc = tm_init_scratch(mut st)
+        defer { provide { MockHost(sc) } { st.destroy_with_host() } }
+        provide { MockHost(sc) } {
+            let out = state_heap_alloc(mut st, 8u64, true)
+            let u_va = tm_put_w(mut st, "HTTP://USER:PASS@Example.COM:8080/a/../b?q=1#frag")
+            assert tm_call(mut st, URLMON_DLL, "CreateUri", [u_va, 0u64, 0u64, out]) == 0u64
+            let uri = rd_u64(out)
+            let b_va = state_heap_alloc(mut st, 8u64, true)
+            assert call_com_hr(mut st, uri, 9u64, [b_va]) == S_OK
+            let disp = rd_u64(b_va)
+            assert read_wide_z(disp) == "http://example.com:8080/b?q=1#frag"
+            free_bstr(mut st, disp)
+            assert call_com_hr(mut st, uri, 7u64, [b_va]) == S_OK
+            assert read_wide_z(rd_u64(b_va)) == "http://USER:PASS@example.com:8080/b?q=1#frag"
+            free_bstr(mut st, rd_u64(b_va))
+
+            let bldr_out = state_heap_alloc(mut st, 8u64, true)
+            assert tm_call(mut st, URLMON_DLL, "CreateIUriBuilder", [uri, 0u64, 0u64, bldr_out]) == 0u64
+            let bldr = rd_u64(bldr_out)
+            assert call_com_hr(mut st, bldr, 24u64, [MOTW_STRIP_MASK.to_u64()]) == S_OK
+            let mod_va = state_heap_alloc(mut st, 4u64, true)
+            assert call_com_hr(mut st, bldr, 25u64, [mod_va]) == S_OK
+            assert rd_u32(mod_va) != 0u32
+            let built_out = state_heap_alloc(mut st, 8u64, true)
+            assert call_com_hr(mut st, bldr, 3u64, [0u64, 0u64, built_out]) == S_OK
+            let built = rd_u64(built_out)
+            assert iuri_get_canonical_string(mut st, built) == .Some("http://example.com:8080/b")
+
+            let pbuf = state_heap_alloc(mut st, 256u64, true)
+            let pw = state_heap_alloc(mut st, 4u64, true)
+            assert tm_call(mut st, URLMON_DLL, "PrivateCoInternetParseIUri", [built, PARSE_SCHEMA.to_u64(), 0u64, pbuf, 64u64, pw, 0u64]) == 0u64
+            assert read_wide_z(pbuf) == "http"
+
+            let rel = tm_put_w(mut st, "c/d")
+            let comb_out = state_heap_alloc(mut st, 8u64, true)
+            assert tm_call(mut st, URLMON_DLL, "CoInternetCombineUrlEx", [built, rel, 0u64, comb_out, 0u64]) == 0u64
+            let comb = rd_u64(comb_out)
+            assert iuri_get_canonical_string(mut st, comb) == .Some("http://example.com:8080/c/d")
+
+            let cw = tm_call(mut st, URLMON_DLL, "wine_get_canonicalized_uri", [comb])
+            assert cw != 0u64
+            assert read_wide_z(cw) == "http://example.com:8080/c/d"
+
+            let base_w = tm_put_w(mut st, "https://x.test/p")
+            let frag_w = tm_put_w(mut st, "sec")
+            assert tm_call(mut st, URLMON_DLL, "CreateUriWithFragment", [base_w, frag_w, 0u64, 0u64, out]) == 0u64
+            let uf = rd_u64(out)
+            assert iuri_get_canonical_string(mut st, uf) == .Some("https://x.test/p#sec")
+
+            let mb = tm_put_a(mut st, "https://mb.test/")
+            assert tm_call(mut st, URLMON_DLL, "CreateUriFromMultiByteString", [mb, 0u64, 0u64, 0u64, 0u64, out]) == 0u64
+            call_com_release(mut st, rd_u64(out))
+            call_com_release(mut st, uf)
+            call_com_release(mut st, comb)
+            call_com_release(mut st, built)
+            call_com_release(mut st, bldr)
+            call_com_release(mut st, uri)
+        }
+    }
+}
+
+test "urlmon mime media zones and security" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = UrlmonHlinkState.new()?
+        let sc = tm_init_scratch(mut st)
+        defer { provide { MockHost(sc) } { st.destroy_with_host() } }
+        provide { MockHost(sc) } {
+            let mt = tm_put_a(mut st, "text/plain")
+            let cf_out = state_heap_alloc(mut st, 4u64, true)
+            assert tm_call(mut st, URLMON_DLL, "FindMediaType", [mt, cf_out]) == 0u64
+            assert rd_u16(cf_out) == 0xC001u16
+
+            let arr = state_heap_alloc(mut st, 8u64, true)
+            wr_u64(arr, mt)
+            assert tm_call(mut st, URLMON_DLL, "RegisterMediaTypes", [1u64, arr, cf_out]) == 0u64
+
+            let bc_out = state_heap_alloc(mut st, 8u64, true)
+            assert create_bind_context(mut st, 0u32, bc_out) == S_OK
+            let bc = rd_u64(bc_out)
+            let g_va = tm_put_guid(mut st, MOCK_CLSID_TEST)
+            assert tm_call(mut st, URLMON_DLL, "RegisterMediaTypeClass", [bc, 1u64, arr, g_va, 0u64]) == 0u64
+            let g_out = state_heap_alloc(mut st, 16u64, true)
+            assert tm_call(mut st, URLMON_DLL, "FindMediaTypeClass", [bc, mt, g_out, 0u64]) == 0u64
+            assert rd_guid(g_out) == MOCK_CLSID_TEST
+
+            let mock_mime = tm_put_w(mut st, "application/x-mock")
+            assert tm_call(mut st, URLMON_DLL, "GetClassFileOrMime", [0u64, 0u64, 0u64, 0u64, mock_mime, 0u64, g_out]) == 0u64
+            assert rd_guid(g_out) == MOCK_CLSID_TEST
+            call_com_release(mut st, bc)
+
+            let zm_out = state_heap_alloc(mut st, 8u64, true)
+            assert tm_call(mut st, URLMON_DLL, "CoInternetCreateZoneManager", [0u64, zm_out, 0u64]) == 0u64
+            let zm = rd_u64(zm_out)
+            let pol = state_heap_alloc(mut st, 4u64, true)
+            assert call_com_hr(mut st, zm, 7u64, [3u64, 0x2500u64, pol, 4u64, 0u64]) == S_OK
+            let en = state_heap_alloc(mut st, 8u64, true)
+            let ec = en + 4u64
+            assert call_com_hr(mut st, zm, 11u64, [en, ec, 0u64]) == S_OK
+            assert rd_u32(ec) == 5u32
+            assert call_com_hr(mut st, zm, 13u64, [rd_u32(en).to_u64()]) == S_OK
+            call_com_release(mut st, zm)
+
+            let (s1, n1) = tm_put_sid(mut st, "http:example.com", URLZONE_INTERNET)
+            let (s2, n2) = tm_put_sid(mut st, "https:example.com", URLZONE_INTERNET)
+            let (s3, n3) = tm_put_sid(mut st, "http:other.com", URLZONE_INTERNET)
+            let (s_bad, n_bad) = tm_put_sid(mut st, "http:example.com", 1u32)
+            assert tm_call(mut st, URLMON_DLL, "CompareSecurityIds", [s1, n1, s2, n2, 0u64]) == 0u64
+            assert tm_call(mut st, URLMON_DLL, "CompareSecurityIds", [s1, n1, s3, n3, 0u64]) == ret_i32(S_FALSE)
+            assert tm_call(mut st, URLMON_DLL, "CompareSecurityIds", [s_bad, n_bad, s1, n1, 0u64]) == ret_i32(E_INVALIDARG)
+            let u_inet = tm_put_w(mut st, "https://example.test/")
+            let pm = tm_call_ord(mut st, URLMON_DLL, 111u16, [u_inet])
+            assert pm == ret_i32(WIN32_FALSE) || pm == ret_i32(WIN32_TRUE)
+        }
+    }
+}
+
+test "urlmon features session and browser ordinals" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = UrlmonHlinkState.new()?
+        let sc = tm_init_scratch(mut st)
+        defer { provide { MockHost(sc) } { st.destroy_with_host() } }
+        provide { MockHost(sc) } {
+            let empty: [u64; 0] = []
+            assert tm_call(mut st, URLMON_DLL, "CoInternetSetFeatureEnabled", [10u64, FEATURE_ON_PROCESS.to_u64(), 1u64]) == 0u64
+            assert tm_call(mut st, URLMON_DLL, "CoInternetIsFeatureEnabled", [10u64, FEATURE_ON_PROCESS.to_u64()]) == 0u64
+            assert tm_call(mut st, URLMON_DLL, "CoInternetSetFeatureEnabled", [FEATURE_MIME_SNIFFING.to_u64(), FEATURE_ON_PROCESS.to_u64(), 1u64]) == 0u64
+            let sm_slots: [u64; 9] = [GFN_QI_SELF, GFN_ADDREF, GFN_RELEASE, 0u64, 0u64, 0u64, 0u64, GFN_SECMGR_PROC, 0u64]
+            let sm = tm_make_com(mut st, sm_slots)
+            wr_u32(sc + MS_SECMGR_POL, 3u32)
+            let u_va = tm_put_w(mut st, "https://x.test/")
+            assert tm_call(mut st, URLMON_DLL, "CoInternetIsFeatureEnabledForUrl", [FEATURE_MIME_SNIFFING.to_u64(), FEATURE_ON_PROCESS.to_u64(), u_va, sm]) == 0u64
+            wr_u32(sc + MS_SECMGR_POL, 0u32)
+            assert tm_call(mut st, URLMON_DLL, "CoInternetIsFeatureEnabledForUrl", [FEATURE_MIME_SNIFFING.to_u64(), FEATURE_ON_PROCESS.to_u64(), u_va, sm]) == ret_i32(S_FALSE)
+            let _ = tm_call(mut st, URLMON_DLL, "CoInternetIsFeatureZoneElevationEnabled", [u_va, u_va, sm, FEATURE_ON_PROCESS.to_u64()])
+            wr_u32(sc + MS_ESC_VAL, 1u32)
+            assert tm_call_ord(mut st, URLMON_DLL, 108u16, empty) == 1u64
+            let _ = tm_call_ord(mut st, URLMON_DLL, 455u16, empty)
+            wr_u32(sc + MS_ESC_VAL, 0u32)
+            assert tm_call_ord(mut st, URLMON_DLL, 108u16, empty) == 0u64
+
+            let ua = tm_put_a(mut st, "CustomAgent/1.0")
+            assert tm_call(mut st, URLMON_DLL, "UrlMkSetSessionOption", [URLMON_OPTION_USERAGENT.to_u64(), ua, 15u64, 0u64]) == 0u64
+            let ubuf = state_heap_alloc(mut st, 64u64, true)
+            let ulen = state_heap_alloc(mut st, 4u64, true)
+            assert tm_call(mut st, URLMON_DLL, "UrlMkGetSessionOption", [URLMON_OPTION_USERAGENT.to_u64(), ubuf, 64u64, ulen, 0u64]) == ret_i32(E_OUTOFMEMORY)
+            assert read_ansi_z_opt(ubuf, 64u64) == .Some("CustomAgent/1.0")
+            assert tm_call(mut st, URLMON_DLL, "UrlMkGetSessionOption", [URLMON_OPTION_URL_ENCODING.to_u64(), ubuf, 4u64, ulen, 0u64]) == 0u64
+            assert rd_u32(ubuf) == URL_ENCODING_ENABLE_UTF8
+
+            assert tm_call(mut st, URLMON_DLL, "IsLoggingEnabledA", [ua]) == 0u64
+            assert tm_call(mut st, URLMON_DLL, "IsLoggingEnabledW", [u_va]) == 0u64
+            assert tm_call(mut st, URLMON_DLL, "ShouldShowIntranetWarningSecband", [0u64]) == 0u64
+            let hli = state_heap_alloc(mut st, 56u64, true)
+            wr_u32(hli, HIT_LOGGING_INFO_SIZE)
+            let _ = tm_call(mut st, URLMON_DLL, "WriteHitLogging", [hli])
+            wr_u32(hli, 12u32)
+            assert tm_call(mut st, URLMON_DLL, "WriteHitLogging", [hli]) == 0u64
+
+            wr_u64(sc + MS_OVERRIDE_410, GFN_OVERRIDE_410)
+            wr_u64(sc + MS_OVERRIDE_RET, 0xCAFEu64)
+            assert tm_call_ord(mut st, URLMON_DLL, 410u16, [1u64, 2u64]) == 0xCAFEu64
+            assert tm_call_ord(mut st, URLMON_DLL, 414u16, [1u64, 2u64]) == 0u64
+            let out_ua = state_heap_alloc(mut st, 8u64, true)
+            let mode = state_heap_alloc(mut st, 4u64, true)
+            wr_u32(mode, 11u32)
+            assert tm_call_ord(mut st, URLMON_DLL, 445u16, [mode, out_ua]) == 0u64
+        }
+    }
+}

@@ -1,0 +1,424 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/urlmon/software.rs and
+// crates/win32-rt/src/misc/urlmon/software/active.rs.
+// Adapted from Wine 12.0-rc2 dlls/urlmon/axinstall.c (Copyright 2012 Jacek Caban),
+// dlls/urlmon/umon.c (Copyright 1999 Ulrich Czekalla, 2002 Huw D M Davies,
+// 2005 Jacek Caban), dlls/urlmon/urlmon_main.c (Copyright 2000 Patrik Stridvall),
+// and include/{urlmon,wtypes,objidl}.idl.
+
+/// Software distribution advertisement state and read-only Active Setup
+/// metadata (`SetSoftwareUpdateAdvertisementState`, `GetSoftwareUpdateInfo`,
+/// `IEInstallScope`, `AsyncInstallDistributionUnit`, `FaultInIEFeature`,
+/// `CoInstall`, `GetComponentIDFromCLSSPEC`, `AsyncGetClassBits`).
+namespace win32_urlmon_hlink_ext
+
+@derive(Copy, Eq, Show)
+pub enum ActiveComponent {
+    Missing
+    Disabled
+    InstalledNone
+    Installed(u32, u32)
+}
+
+pub fn software_parse_version(text: str) -> (u32, u32) fails { HrError } {
+    let parts: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b == ',' || b == '.' {
+            parts.push(text[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    parts.push(text[start..text.len()].clone())
+    if parts.len() != 4u64 { fail .Hr(E_FAIL) }
+    let vals: Vec<u32> = []
+    for i in 0u64..4u64 {
+        let p = parts[i].trim()
+        if p.is_empty() { fail .Hr(E_FAIL) }
+        let .Some(v) = parse_dec_u32(p) else { fail .Hr(E_FAIL) }
+        if v > 0xFFFFu32 { fail .Hr(E_FAIL) }
+        vals.push(v)
+    }
+    let ms = (vals[0] << 16u32) | vals[1]
+    let ls = (vals[2] << 16u32) | vals[3]
+    (ms, ls)
+}
+
+pub fn version_ge(a_ms: u32, a_ls: u32, b_ms: u32, b_ls: u32) -> bool {
+    a_ms > b_ms || (a_ms == b_ms && a_ls >= b_ls)
+}
+
+pub fn software_active_component(id: Guid) -> ActiveComponent needs { UrlmonHlinkHost } fails { HrError } {
+    let key = "$ACTIVE_SETUP_COMPONENTS\\${guid_to_braced_upper(id)}"
+    let inst = reg_dword(HKLM, key, "IsInstalled")?
+    match inst {
+        .None => .Missing
+        .Some(0u32) => .Disabled
+        .Some(1u32) => {
+            let raw = reg_text(HKLM, key, "Version")?
+            match move raw {
+                .None => .InstalledNone
+                .Some(s) => {
+                    let (ms, ls) = software_parse_version(s)?
+                    .Installed(ms, ls)
+                }
+            }
+        }
+        .Some(_) => fail .Hr(E_FAIL)
+    }
+}
+
+pub fn software_active_version(id: Guid) -> Option<(u32, u32)> needs { UrlmonHlinkHost } fails { HrError } {
+    match software_active_component(id)? {
+        .Missing | .Disabled | .InstalledNone => .None
+        .Installed(ms, ls) => .Some((ms, ls))
+    }
+}
+
+priv fn software_component_id(id: Guid) -> Option<str> needs { UrlmonHlinkHost } fails { HrError } {
+    let key = "$ACTIVE_SETUP_COMPONENTS\\${guid_to_braced_upper(id)}"
+    let raw = reg_text(HKLM, key, "ComponentID")?
+    match move raw {
+        .Some(s) if !s.is_empty() => .Some(move s)
+        _ => .None
+    }
+}
+
+pub fn software_unit_guid(text: str) -> Option<Guid> {
+    parse_braced_guid(text)
+}
+
+pub fn software_class_from_progid(name: str) -> Option<Guid> needs { UrlmonHlinkHost } fails { HrError } {
+    if name.is_empty() || name.len() > 255u64 || contains_byte(name, '\\') || contains_byte(name, '/') {
+        fail .Hr(E_INVALIDARG)
+    }
+    let raw = reg_text(HKCR, "$name\\CLSID", "")?
+    let .Some(s) = move raw else { return .None }
+    let .Some(g) = software_unit_guid(s) else { fail .Hr(E_FAIL) }
+    .Some(g)
+}
+
+priv fn unit_key(unit_va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if unit_va == 0u64 { return .None }
+    let units = read_wide_units_z(unit_va, DEFAULT_MAX_STR_LEN)
+    if units.is_empty() || units.len() >= DEFAULT_MAX_STR_LEN { return .None }
+    let key = wunits_to_str_lossy(units.view_of())
+    if key.is_empty() || has_control_char(key) { return .None }
+    .Some(move key)
+}
+
+priv fn valid_spec(spec_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    spec_va != 0u64 && rd_u32(spec_va) <= 6u32
+}
+
+priv fn spec_class(
+    mut st: UrlmonHlinkState,
+    spec_va: u64,
+) -> Option<Guid> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+    let kind = rd_u32(spec_va)
+    let payload = spec_va + 8u64
+    if kind == 0u32 || kind == 6u32 {
+        return .Some(rd_guid(payload))
+    }
+    let name_va = rd_u64(payload)
+    let .Some(value) = unit_key(name_va) else { fail .Hr(E_INVALIDARG) }
+    match kind {
+        1u32 => {
+            if !value.starts_with(".") || value.len() > 255u64 || contains_byte(value, '\\') || contains_byte(value, '/') {
+                fail .Hr(E_INVALIDARG)
+            }
+            let .Some(progid) = reg_text(HKCR, value, "")? else { return .None }
+            software_class_from_progid(progid)?
+        }
+        2u32 | 4u32 => {
+            let file_va = if kind == 2u32 { 0u64 } else { name_va }
+            let mime_va = if kind == 2u32 { name_va } else { 0u64 }
+            let scratch = state_heap_alloc(mut st, 16u64, true)
+            if scratch == 0u64 { fail .Hr(E_OUTOFMEMORY) }
+            let hr = urlmon_get_class_file_or_mime(st, 0u64, file_va, 0u64, 0u32, mime_va, 0u32, scratch)
+            let g = rd_guid(scratch)
+            state_heap_free(mut st, scratch)
+            if hr == S_OK {
+                .Some(g)
+            } else if hr == E_INVALIDARG {
+                fail .Hr(E_INVALIDARG)
+            } else {
+                .None
+            }
+        }
+        3u32 => software_class_from_progid(value)?
+        5u32 => software_unit_guid(value)
+        _ => fail .Hr(E_INVALIDARG)
+    }
+}
+
+priv fn query_version(query_va: u64) -> (u32, u32) needs { port_guest_mem.GuestMemSys } {
+    if query_va == 0u64 { return (0u32, 0u32) }
+    (rd_u32(query_va + 24u64), rd_u32(query_va + 28u64))
+}
+
+pub fn software_install_location(
+    mut st: UrlmonHlinkState,
+    url_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if url_va == 0u64 { return E_INVALIDARG }
+    let text = read_wide_z(url_va)
+    let .Ok(uri) = (try parse_uri(text, 0u32)) else { return INET_E_INVALID_URL }
+    if uri.user_info.is_some() || has_control_char(text) { return INET_E_INVALID_URL }
+    if uri.scheme == URL_SCHEME_HTTP || uri.scheme == URL_SCHEME_HTTPS {
+        let has_host = if uri.host is .Some(h) { !h.is_empty() } else { false }
+        if !has_host { return INET_E_INVALID_URL }
+    } else if uri.scheme == URL_SCHEME_FILE {
+        if (try local_file_path(uri)).is_err() { return INET_E_INVALID_URL }
+    } else {
+        return INET_E_INVALID_URL
+    }
+    if urlmon_is_feature_enabled(mut st, 10u32, FEATURE_ON_PROCESS) == S_OK {
+        return E_ACCESSDENIED
+    }
+    if (try security_map_zone(uri)) is .Ok(zone) {
+        if (try zone_action_policy(st, zone, 0x1004u32, 0u32)) is .Ok(val) && (val & 0xFu32) == 3u32 {
+            return E_ACCESSDENIED
+        }
+    }
+    INET_E_CODE_INSTALL_SUPPRESSED
+}
+
+// ---------------------------------------------------------------------------
+// Exported software-distribution APIs
+// ---------------------------------------------------------------------------
+
+pub fn urlmon_set_software_update_ad_state(
+    mut st: UrlmonHlinkState,
+    unit_va: u64,
+    ad_state: u32,
+    ver_ms: u32,
+    ver_ls: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ad_state > 3u32 { return E_INVALIDARG }
+    let .Some(key) = unit_key(unit_va) else { return E_INVALIDARG }
+    st.advertisements.insert(move key, Advertisement {
+        state: ad_state
+        version_ms: ver_ms
+        version_ls: ver_ls
+    })
+    S_OK
+}
+
+pub fn urlmon_get_software_update_info(
+    st: UrlmonHlinkState,
+    unit_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if out_va == 0u64 || rd_u32(out_va).to_u64() != SOFTDISTINFO_SIZE || rd_u32(out_va + 64u64) != 0u32 {
+        return E_INVALIDARG
+    }
+    let .Some(key) = unit_key(unit_va) else { return E_INVALIDARG }
+    let rec_opt = st.advertisements.lookup(key)
+    let installed: Option<(u32, u32)> = .None
+    if software_unit_guid(key) is .Some(g) {
+        match try software_active_component(g) {
+            .Ok(.Installed(ms, ls)) => installed = .Some((ms, ls))
+            .Err(HrError.Hr(hr)) => return hr
+            _ => {}
+        }
+    }
+    if rec_opt.is_none() && installed.is_none() { return E_FAIL }
+    let rec = rec_opt ?? Advertisement { state: 0u32, version_ms: 0u32, version_ls: 0u32 }
+    let (inst_ms, inst_ls) = installed ?? (0u32, 0u32)
+    wr_zero(out_va, SOFTDISTINFO_SIZE)
+    wr_u32(out_va, low_u32(SOFTDISTINFO_SIZE))
+    wr_u32(out_va + 8u64, rec.state)
+    wr_u32(out_va + 40u64, inst_ms)
+    wr_u32(out_va + 44u64, inst_ls)
+    wr_u32(out_va + 56u64, rec.version_ms)
+    wr_u32(out_va + 60u64, rec.version_ls)
+    S_OK
+}
+
+pub fn urlmon_ie_install_scope(scope_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if scope_va == 0u64 { return E_POINTER }
+    wr_u32(scope_va, 0u32)
+    E_FAIL
+}
+
+pub fn urlmon_async_install_dist_unit(
+    mut st: UrlmonHlinkState,
+    url_va: u64,
+    reserved_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if reserved_va != 0u64 || flags != 0u32 { return E_INVALIDARG }
+    software_install_location(mut st, url_va)
+}
+
+pub fn urlmon_fault_in_ie_feature(
+    mut st: UrlmonHlinkState,
+    spec_va: u64,
+    query_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if !valid_spec(spec_va) || (flags & (7u32 ^ 0xFFFF_FFFFu32)) != 0u32 { return E_INVALIDARG }
+    if (flags & 5u32) != 0u32 { return E_ACCESSDENIED }
+    let id = match try spec_class(mut st, spec_va) {
+        .Ok(.Some(g)) => g
+        .Ok(.None) => return S_FALSE
+        .Err(HrError.Hr(hr)) => return hr
+    }
+    let comp = match try software_active_component(id) {
+        .Ok(c) => c
+        .Err(HrError.Hr(hr)) => return hr
+    }
+    match comp {
+        .Missing => S_FALSE
+        .Disabled => E_ACCESSDENIED
+        .InstalledNone => {
+            if (flags & 2u32) != 0u32 && query_va != 0u64 { return E_FAIL }
+            let (req_ms, req_ls) = query_version(query_va)
+            if req_ms != 0u32 || req_ls != 0u32 { return E_ACCESSDENIED }
+            S_OK
+        }
+        .Installed(hi, lo) => {
+            let (req_ms, req_ls) = query_version(query_va)
+            if (flags & 2u32) != 0u32 && query_va != 0u64 {
+                wr_u32(query_va + 24u64, hi)
+                wr_u32(query_va + 28u64, lo)
+            }
+            if (req_ms != 0u32 || req_ls != 0u32) && !version_ge(hi, lo, req_ms, req_ls) {
+                return E_ACCESSDENIED
+            }
+            S_OK
+        }
+    }
+}
+
+pub fn urlmon_co_install(
+    mut st: UrlmonHlinkState,
+    ctx_va: u64,
+    flags: u32,
+    spec_va: u64,
+    query_va: u64,
+    code_base_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if ctx_va != 0u64 || flags != 0u32 || code_base_va != 0u64 || spec_va == 0u64 || query_va == 0u64 {
+        return E_INVALIDARG
+    }
+    if rd_u32(spec_va) != 0u32 { return CS_E_PACKAGE_NOTFOUND }
+    let clsctx = rd_u32(query_va)
+    let class = rd_guid(spec_va + 8u64)
+    if clsctx == 0u32 || class == GUID_ZERO { return E_INVALIDARG }
+    let .Some(factory) = UrlmonHlinkHost.find_registered_class_object(class, clsctx) else {
+        return CS_E_PACKAGE_NOTFOUND
+    }
+    let (req_ms, req_ls) = query_version(query_va)
+    if req_ms != 0u32 || req_ls != 0u32 {
+        let comp = try software_active_component(class)
+        let ok = match comp {
+            .Ok(.Installed(hi, lo)) => version_ge(hi, lo, req_ms, req_ls)
+            .Err(HrError.Hr(hr)) => {
+                call_com_release(mut st, factory)
+                return hr
+            }
+            _ => false
+        }
+        if !ok {
+            call_com_release(mut st, factory)
+            return CS_E_PACKAGE_NOTFOUND
+        }
+    }
+    let qres = try call_com_qi_hr(mut st, factory, IID_ICLASSFACTORY)
+    call_com_release(mut st, factory)
+    match qres {
+        .Ok(iface) => {
+            call_com_release(mut st, iface)
+            S_OK
+        }
+        .Err(HrError.Hr(hr)) => hr
+    }
+}
+
+pub fn urlmon_get_component_id_from_clsspec(
+    mut st: UrlmonHlinkState,
+    spec_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    if !valid_spec(spec_va) { return E_INVALIDARG }
+    let id = match try spec_class(mut st, spec_va) {
+        .Ok(.Some(g)) => g
+        .Ok(.None) => return S_FALSE
+        .Err(HrError.Hr(hr)) => return hr
+    }
+    if id == GUID_ZERO { return E_INVALIDARG }
+    let name_opt = software_component_id(id) catch { HrError.Hr(hr) => return hr }
+    let .Some(name) = move name_opt else { return S_FALSE }
+    let units = str_to_wunits(name)
+    let .Ok(bytes) = (try UrlmonHlinkHost.wide_to_mb(0u32, units.view_of())) else { return E_FAIL }
+    let mem = alloc_co_task(mut st, bytes.len() + 1u64)
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    wr_bytes(mem, bytes.view_of())
+    wr_u8(mem + bytes.len(), 0u8)
+    wr_u64(out_va, mem)
+    S_OK
+}
+
+pub fn urlmon_async_get_class_bits(
+    mut st: UrlmonHlinkState,
+    rclsid_va: u64,
+    type_va: u64,
+    ext_va: u64,
+    ver_ms: u32,
+    ver_ls: u32,
+    code_base_va: u64,
+    pbc_va: u64,
+    clsctx: u32,
+    riid_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let .Some(iid) = rd_guid_opt(riid_va) else { return E_INVALIDARG }
+    let class = rd_guid_opt(rclsid_va) ?? GUID_ZERO
+    if class == GUID_ZERO {
+        if type_va == 0u64 && ext_va == 0u64 { return E_INVALIDARG }
+        let scratch = state_heap_alloc(mut st, 16u64, true)
+        if scratch == 0u64 { return E_OUTOFMEMORY }
+        let hr = urlmon_get_class_file_or_mime(st, pbc_va, ext_va, 0u64, 0u32, type_va, 0u32, scratch)
+        let resolved = rd_guid(scratch)
+        state_heap_free(mut st, scratch)
+        if hr == S_OK {
+            class = resolved
+        } else if hr == E_INVALIDARG {
+            return E_INVALIDARG
+        }
+    }
+    if class != GUID_ZERO && clsctx != 0u32 {
+        if UrlmonHlinkHost.find_registered_class_object(class, clsctx) is .Some(factory) {
+            let ver_ok = if ver_ms == 0u32 && ver_ls == 0u32 {
+                true
+            } else {
+                match try software_active_component(class) {
+                    .Ok(.Installed(hi, lo)) => version_ge(hi, lo, ver_ms, ver_ls)
+                    .Err(HrError.Hr(hr)) => {
+                        call_com_release(mut st, factory)
+                        return hr
+                    }
+                    _ => false
+                }
+            }
+            if ver_ok {
+                let qres = try call_com_qi_hr(mut st, factory, iid)
+                call_com_release(mut st, factory)
+                return match qres {
+                    .Ok(iface) => {
+                        call_com_release(mut st, iface)
+                        S_OK
+                    }
+                    .Err(HrError.Hr(hr)) => hr
+                }
+            }
+            call_com_release(mut st, factory)
+        }
+    }
+    if code_base_va == 0u64 { return CS_E_PACKAGE_NOTFOUND }
+    software_install_location(mut st, code_base_va)
+}

@@ -1,0 +1,842 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/hlink.rs (IEnumHLITEM,
+// StdHlinkBrowseContext, ExtensionServices, HlinkFactory), adapted from
+// Wine 11.23 dlls/hlink/browse_ctx.c (Copyright 2005 Aric Stewart for
+// CodeWeavers), dlls/hlink/extserv.c (Copyright 2007 Jacek Caban for
+// CodeWeavers), and dlls/hlink/hlink_main.c (Copyright 2005 Aric Stewart).
+
+/// `hlink.dll` `IEnumHLITEM`, `CLSID_StdHlinkBrowseContext`,
+/// `ExtensionServices` (`IExtensionServices`, `IAuthenticate`,
+/// `IHttpNegotiate`), and `HlinkFactory`.
+namespace win32_urlmon_hlink_ext
+
+// ---------------------------------------------------------------------------
+// `IEnumHLITEM` (`7` slots)
+// ---------------------------------------------------------------------------
+
+priv fn enumhl_new(
+    mut st: UrlmonHlinkState,
+    move ids: Vec<u32>,
+    move names: Vec<str>,
+    pos: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_vtables(mut st) { return 0u64 }
+    let obj = alloc_com_1(mut st, st.vtables.enumhl)
+    if obj == 0u64 { return 0u64 }
+    st.enum_hlitems.insert(obj, EnumHlItemEntry { refs: 1u32, ids: move ids, names: move names, pos })
+    obj
+}
+
+priv fn enumhl_add_ref(mut st: UrlmonHlinkState, this: u64) -> u64 {
+    let .Some(e) = st.enum_hlitems.remove(this) else { return 0u64 }
+    let next = wrap_add_u32(e.refs, 1u32)
+    e.refs = next
+    st.enum_hlitems.insert(this, move e)
+    ret_u32(next)
+}
+
+pub fn dispatch_enumhl_slot(
+    mut st: UrlmonHlinkState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let this = a.rcx
+    match slot {
+        0u32 => {
+            let ppv = a.r8
+            if ppv == 0u64 { return .Some(ret_i32(E_POINTER)) }
+            write_null_out(ppv)
+            if this == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let .Some(iid) = rd_guid_opt(a.rdx) else { return .Some(ret_i32(E_POINTER)) }
+            if iid == IID_IUNKNOWN || iid == IID_IENUMHLITEM {
+                let _ = enumhl_add_ref(mut st, this)
+                wr_u64(ppv, this)
+                .Some(ret_i32(S_OK))
+            } else {
+                .Some(ret_i32(E_NOINTERFACE))
+            }
+        }
+        1u32 => .Some(enumhl_add_ref(mut st, this))
+        2u32 => {
+            let .Some(e) = st.enum_hlitems.remove(this) else { return .Some(0u64) }
+            if e.refs <= 1u32 {
+                state_heap_free(mut st, this)
+                .Some(0u64)
+            } else {
+                let next = e.refs - 1u32
+                e.refs = next
+                st.enum_hlitems.insert(this, move e)
+                .Some(ret_u32(next))
+            }
+        }
+        3u32 => {
+            let celt = a.u32(1u64).to_u64()
+            let rgelt = a.r8
+            let fetched_va = a.r9
+            if fetched_va != 0u64 { wr_u32(fetched_va, 0u32) }
+            if this == 0u64 || rgelt == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let .Some(e) = st.enum_hlitems.remove(this) else { return .Some(ret_i32(E_INVALIDARG)) }
+            let avail = sat_sub64(e.ids.len(), e.pos)
+            let take = min64(celt, avail)
+            let out_ids: Vec<u32> = Vec.with_capacity(take)
+            let out_names: Vec<str> = Vec.with_capacity(take)
+            for i in 0u64..take {
+                out_ids.push(e.ids[e.pos + i])
+                out_names.push(e.names[e.pos + i].clone())
+            }
+            e.pos += take
+            st.enum_hlitems.insert(this, move e)
+            for i in 0u64..take {
+                let base = rgelt + i * 16u64
+                wr_u32(base, out_ids[i])
+                wr_u32(base + 4u64, 0u32)
+                wr_u64(base + 8u64, alloc_co_wide(mut st, out_names[i]))
+            }
+            if fetched_va != 0u64 { wr_u32(fetched_va, low_u32(take)) }
+            .Some(ret_i32(if take == celt { S_OK } else { S_FALSE }))
+        }
+        4u32 => {
+            if this == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let .Some(e) = st.enum_hlitems.remove(this) else { return .Some(ret_i32(E_INVALIDARG)) }
+            let target = sat_add64(e.pos, a.u32(1u64).to_u64())
+            let past = target > e.ids.len()
+            e.pos = if past { e.ids.len() } else { target }
+            st.enum_hlitems.insert(this, move e)
+            .Some(ret_i32(if past { S_FALSE } else { S_OK }))
+        }
+        5u32 => {
+            if this == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            if st.enum_hlitems.remove(this) is .Some(e) {
+                e.pos = 0u64
+                st.enum_hlitems.insert(this, move e)
+            }
+            .Some(ret_i32(S_OK))
+        }
+        6u32 => {
+            let out_va = a.rdx
+            if out_va == 0u64 { return .Some(ret_i32(E_POINTER)) }
+            write_null_out(out_va)
+            if this == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let .Some(e) = st.enum_hlitems.get_view(this) else { return .Some(ret_i32(E_INVALIDARG)) }
+            let ids: Vec<u32> = Vec.with_capacity(e.ids.len())
+            let names: Vec<str> = Vec.with_capacity(e.names.len())
+            for i in 0u64..e.ids.len() {
+                ids.push(e.ids[i])
+                names.push(e.names[i].clone())
+            }
+            let pos = e.pos
+            let obj = enumhl_new(mut st, move ids, move names, pos)
+            if obj == 0u64 { return .Some(ret_i32(E_OUTOFMEMORY)) }
+            wr_u64(out_va, obj)
+            .Some(ret_i32(S_OK))
+        }
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `StdHlinkBrowseContext` (`17` slots)
+// ---------------------------------------------------------------------------
+
+priv fn hbc_resolve_idx(e: BrowseCtxEntry, hlid: u32) -> Option<u64> {
+    if e.links.is_empty() { return .None }
+    match hlid {
+        0xFFFF_FFFFu32 => match e.current {
+            .Some(c) if c > 0u64 => .Some(c - 1u64)
+            _ => .None
+        }
+        0xFFFF_FFFEu32 => match e.current {
+            .Some(c) if c + 1u64 < e.links.len() => .Some(c + 1u64)
+            _ => .None
+        }
+        0xFFFF_FFFDu32 => e.current
+        0xFFFF_FFFCu32 => .Some(e.links.len() - 1u64)
+        0xFFFF_FFFBu32 => .Some(0u64)
+        _ => {
+            for i in 0u64..e.links.len() {
+                if e.links.get_view(i) is .Some(it) && it.hlid == hlid { return .Some(i) }
+            }
+            .None
+        }
+    }
+}
+
+priv fn hbc_add_ref(mut st: UrlmonHlinkState, this: u64) -> u64 {
+    let .Some(e) = st.browse_ctxs.remove(this) else { return 0u64 }
+    let next = wrap_add_u32(e.refs, 1u32)
+    e.refs = next
+    st.browse_ctxs.insert(this, move e)
+    ret_u32(next)
+}
+
+priv fn hbc_release(
+    mut st: UrlmonHlinkState,
+    this: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let .Some(e) = st.browse_ctxs.remove(this) else { return 0u64 }
+    if e.refs <= 1u32 {
+        let drop_ptrs: Vec<u64> = []
+        for i in 0u64..e.links.len() {
+            if e.links.get_view(i) is .Some(it) && it.link_va != 0u64 { drop_ptrs.push(it.link_va) }
+        }
+        for i in 0u64..e.registered.len() {
+            if e.registered.get_view(i) is .Some(r) && r.punk_va != 0u64 { drop_ptrs.push(r.punk_va) }
+        }
+        state_heap_free(mut st, this)
+        for p in drop_ptrs.view_of() { call_com_release(mut st, p) }
+        hlink_unlock_module(mut st)
+        0u64
+    } else {
+        let next = e.refs - 1u32
+        e.refs = next
+        st.browse_ctxs.insert(this, move e)
+        ret_u32(next)
+    }
+}
+
+priv fn hbc_create_link(
+    mut st: UrlmonHlinkState,
+    pmk_va: u64,
+    loc_va: u64,
+    fname_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+    let sc = state_heap_alloc(mut st, 24u64, true)
+    if sc == 0u64 { fail .Hr(E_OUTOFMEMORY) }
+    wr_guid(sc, IID_IHLINK)
+    let out_va = sc + 16u64
+    let hr = hlink_create_from_moniker(mut st, pmk_va, loc_va, fname_va, 0u64, 0u32, 0u64, sc, out_va)
+    let link = rd_u64(out_va)
+    state_heap_free(mut st, sc)
+    if hr < 0i32 { fail .Hr(hr) }
+    if link == 0u64 { fail .Hr(E_OUTOFMEMORY) }
+    link
+}
+
+priv fn hbc_qi(
+    mut st: UrlmonHlinkState,
+    this: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    if this == 0u64 { return E_INVALIDARG }
+    let .Some(iid) = rd_guid_opt(riid_va) else { return E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_IHLINKBROWSECONTEXT {
+        let _ = hbc_add_ref(mut st, this)
+        wr_u64(ppv_va, this)
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+pub fn dispatch_browse_slot(
+    mut st: UrlmonHlinkState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let this = a.rcx
+    match slot {
+        0u32 => .Some(ret_i32(hbc_qi(mut st, this, a.rdx, a.r8)))
+        1u32 => .Some(hbc_add_ref(mut st, this))
+        2u32 => .Some(hbc_release(mut st, this))
+        3u32 => {
+            let punk = a.r8
+            let pmk = a.r9
+            let out_cookie = a.arg(4u64)
+            if this == 0u64 || punk == 0u64 || pmk == 0u64 || out_cookie == 0u64 {
+                return .Some(ret_i32(E_INVALIDARG))
+            }
+            let key = ascii_lower(moniker_display_name(mut st, pmk) ?? "")
+            call_com_add_ref(mut st, punk)
+            let .Some(e) = st.browse_ctxs.remove(this) else {
+                call_com_release(mut st, punk)
+                return .Some(ret_i32(E_INVALIDARG))
+            }
+            let c = e.next_cookie
+            let nc = wrap_add_u32(c, 1u32)
+            e.next_cookie = if nc == 0u32 { 1u32 } else { nc }
+            e.registered.push(BrowseRegObj { cookie: c, key: move key, punk_va: punk })
+            st.browse_ctxs.insert(this, move e)
+            wr_u32(out_cookie, c)
+            .Some(ret_i32(S_OK))
+        }
+        4u32 => {
+            let out_va = a.r9
+            if out_va == 0u64 { return .Some(ret_i32(E_POINTER)) }
+            write_null_out(out_va)
+            if this == 0u64 || a.rdx == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let key = ascii_lower(moniker_display_name(mut st, a.rdx) ?? "")
+            let found: u64 = 0u64
+            if st.browse_ctxs.get_view(this) is .Some(e) {
+                for i in 0u64..e.registered.len() {
+                    if e.registered.get_view(i) is .Some(r) && r.key == key {
+                        found = r.punk_va
+                        break
+                    }
+                }
+            }
+            if found == 0u64 { return .Some(ret_i32(S_FALSE)) }
+            call_com_add_ref(mut st, found)
+            wr_u64(out_va, found)
+            .Some(ret_i32(S_OK))
+        }
+        5u32 => {
+            if this == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let cookie = a.u32(1u64)
+            let .Some(e) = st.browse_ctxs.remove(this) else { return .Some(ret_i32(E_INVALIDARG)) }
+            let found: Option<u64> = .None
+            for i in 0u64..e.registered.len() {
+                if e.registered.get_view(i) is .Some(r) && r.cookie == cookie {
+                    found = .Some(i)
+                    break
+                }
+            }
+            let .Some(idx) = found else {
+                st.browse_ctxs.insert(this, move e)
+                return .Some(ret_i32(E_INVALIDARG))
+            }
+            let rem_va: u64 = if (try e.registered.remove(idx)) is .Ok(rem) { rem.punk_va } else { 0u64 }
+            st.browse_ctxs.insert(this, move e)
+            if rem_va != 0u64 { call_com_release(mut st, rem_va) }
+            .Some(ret_i32(S_OK))
+        }
+        6u32 => {
+            let info_va = a.rdx
+            if this == 0u64 || info_va == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let cb = rd_u32(info_va).to_u64()
+            if cb < 4u64 || cb > 4096u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let copy = rd_bytes(info_va, cb)
+            if st.browse_ctxs.remove(this) is .Some(e) {
+                e.has_window_info = true
+                e.window_info = move copy
+                st.browse_ctxs.insert(this, move e)
+            }
+            .Some(ret_i32(S_OK))
+        }
+        7u32 => {
+            let info_va = a.rdx
+            if this == 0u64 || info_va == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            if st.browse_ctxs.get_view(this) is .Some(e) && e.has_window_info {
+                wr_bytes(info_va, e.window_info.view_of())
+            } else {
+                wr_u32(info_va, 0u32)
+            }
+            .Some(ret_i32(S_OK))
+        }
+        8u32 => {
+            if this == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let non_empty = if st.browse_ctxs.get_view(this) is .Some(e) { !e.links.is_empty() } else { true }
+            if non_empty { return .Some(ret_i32(CO_E_ALREADYINITIALIZED)) }
+            let link = match try hbc_create_link(mut st, a.rdx, a.r8, a.r9) {
+                .Ok(l) => l
+                .Err(HrError.Hr(hr)) => return .Some(ret_i32(hr))
+            }
+            let .Some(e) = st.browse_ctxs.remove(this) else {
+                call_com_release(mut st, link)
+                return .Some(ret_i32(E_INVALIDARG))
+            }
+            if !e.links.is_empty() {
+                st.browse_ctxs.insert(this, move e)
+                call_com_release(mut st, link)
+                return .Some(ret_i32(CO_E_ALREADYINITIALIZED))
+            }
+            let id = e.next_hlid
+            e.next_hlid = wrap_add_u32(id, 1u32)
+            e.links.push(BrowseStackItem { hlid: id, link_va: link })
+            e.current = .Some(0u64)
+            st.browse_ctxs.insert(this, move e)
+            .Some(ret_i32(S_OK))
+        }
+        9u32 => {
+            if this == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let grf = a.u32(1u64)
+            let out_id = a.arg(5u64)
+            if (grf & HLNF_CREATENOHISTORY) != 0u32 {
+                if out_id != 0u64 { wr_u32(out_id, 0u32) }
+                return .Some(ret_i32(S_OK))
+            }
+            let link = match try hbc_create_link(mut st, a.r8, a.r9, a.arg(4u64)) {
+                .Ok(l) => l
+                .Err(HrError.Hr(hr)) => return .Some(ret_i32(hr))
+            }
+            let .Some(e) = st.browse_ctxs.remove(this) else {
+                call_com_release(mut st, link)
+                return .Some(ret_i32(E_INVALIDARG))
+            }
+            let discarded: Vec<u64> = []
+            if e.current is .Some(cur) {
+                while e.links.len() > cur + 1u64 {
+                    if (try e.links.pop()) is .Ok(it) { discarded.push(it.link_va) }
+                }
+            }
+            let id = e.next_hlid
+            e.next_hlid = wrap_add_u32(id, 1u32)
+            e.links.push(BrowseStackItem { hlid: id, link_va: link })
+            e.current = .Some(e.links.len() - 1u64)
+            st.browse_ctxs.insert(this, move e)
+            for p in discarded.view_of() { call_com_release(mut st, p) }
+            if out_id != 0u64 { wr_u32(out_id, id) }
+            .Some(ret_i32(S_OK))
+        }
+        10u32 => {
+            if this == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let hlid = a.u32(1u64)
+            let has_idx = if st.browse_ctxs.get_view(this) is .Some(e) { hbc_resolve_idx(e, hlid).is_some() } else { false }
+            if !has_idx { return .Some(ret_i32(E_INVALIDARG)) }
+            let link = match try hbc_create_link(mut st, a.r8, a.r9, a.arg(4u64)) {
+                .Ok(l) => l
+                .Err(HrError.Hr(hr)) => return .Some(ret_i32(hr))
+            }
+            let .Some(e) = st.browse_ctxs.remove(this) else {
+                call_com_release(mut st, link)
+                return .Some(ret_i32(E_INVALIDARG))
+            }
+            let .Some(idx) = hbc_resolve_idx(e, hlid) else {
+                st.browse_ctxs.insert(this, move e)
+                call_com_release(mut st, link)
+                return .Some(ret_i32(E_INVALIDARG))
+            }
+            let old_va = e.links[idx].link_va
+            e.links[idx].link_va = link
+            st.browse_ctxs.insert(this, move e)
+            if old_va != 0u64 { call_com_release(mut st, old_va) }
+            .Some(ret_i32(S_OK))
+        }
+        11u32 => {
+            let out_va = a.r9
+            if out_va == 0u64 { return .Some(ret_i32(E_POINTER)) }
+            write_null_out(out_va)
+            if this == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let grf = a.u32(2u64)
+            let snap_ids: Vec<u32> = []
+            let snap_links: Vec<u64> = []
+            if st.browse_ctxs.get_view(this) is .Some(e) {
+                for i in 0u64..e.links.len() {
+                    if e.links.get_view(i) is .Some(it) {
+                        snap_ids.push(it.hlid)
+                        snap_links.push(it.link_va)
+                    }
+                }
+            }
+            for p in snap_links.view_of() { call_com_add_ref(mut st, p) }
+            let names: Vec<str> = Vec.with_capacity(snap_links.len())
+            let fn_out = state_heap_alloc(mut st, 8u64, true)
+            for i in 0u64..snap_links.len() {
+                let name = ""
+                if fn_out != 0u64 {
+                    wr_u64(fn_out, 0u64)
+                    let args: [u64; 2] = [grf.to_u64(), fn_out]
+                    let hr = match call_com_raw(mut st, snap_links[i], 10u64, args) {
+                        .Some(v) => low_u32(v).cast_signed()
+                        .None => E_FAIL
+                    }
+                    let fv = rd_u64(fn_out)
+                    if hr >= 0i32 && fv != 0u64 {
+                        name = read_wide_z(fv)
+                        free_co_task(mut st, fv)
+                    }
+                }
+                names.push(move name)
+                call_com_release(mut st, snap_links[i])
+            }
+            if fn_out != 0u64 { state_heap_free(mut st, fn_out) }
+            let obj = enumhl_new(mut st, move snap_ids, move names, 0u64)
+            if obj == 0u64 { return .Some(ret_i32(E_OUTOFMEMORY)) }
+            wr_u64(out_va, obj)
+            .Some(ret_i32(S_OK))
+        }
+        12u32 => {
+            if this == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let grf = a.u32(1u64)
+            let hlid = a.u32(2u64)
+            let .Some(e) = st.browse_ctxs.get_view(this) else { return .Some(ret_i32(S_FALSE)) }
+            let .Some(idx) = hbc_resolve_idx(e, hlid) else { return .Some(ret_i32(S_FALSE)) }
+            if (grf & HLQF_ISCURRENT) != 0u32 && e.current != .Some(idx) {
+                return .Some(ret_i32(S_FALSE))
+            }
+            let ok = (grf & (HLQF_ISVALID | HLQF_ISCURRENT)) != 0u32 || grf == 0u32
+            .Some(ret_i32(if ok { S_OK } else { S_FALSE }))
+        }
+        13u32 => {
+            let out_va = a.r8
+            if out_va == 0u64 { return .Some(ret_i32(E_POINTER)) }
+            write_null_out(out_va)
+            if this == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let found: u64 = 0u64
+            if st.browse_ctxs.get_view(this) is .Some(e) {
+                if hbc_resolve_idx(e, a.u32(1u64)) is .Some(idx) {
+                    found = e.links[idx].link_va
+                }
+            }
+            if found == 0u64 { return .Some(ret_i32(E_FAIL)) }
+            call_com_add_ref(mut st, found)
+            wr_u64(out_va, found)
+            .Some(ret_i32(S_OK))
+        }
+        14u32 => {
+            if this == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let .Some(e) = st.browse_ctxs.remove(this) else { return .Some(ret_i32(E_FAIL)) }
+            let .Some(idx) = hbc_resolve_idx(e, a.u32(1u64)) else {
+                st.browse_ctxs.insert(this, move e)
+                return .Some(ret_i32(E_FAIL))
+            }
+            e.current = .Some(idx)
+            st.browse_ctxs.insert(this, move e)
+            .Some(ret_i32(S_OK))
+        }
+        15u32 => {
+            let out_va = a.r9
+            if out_va == 0u64 { return .Some(ret_i32(E_POINTER)) }
+            write_null_out(out_va)
+            if this == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            if a.rdx != 0u64 { return .Some(ret_i32(CLASS_E_NOAGGREGATION)) }
+            let .Some(e) = st.browse_ctxs.get_view(this) else { return .Some(ret_i32(E_INVALIDARG)) }
+            let has_wi = e.has_window_info
+            let wi = e.window_info.slice(0u64, e.window_info.len())
+            let cur = e.current
+            let next_hlid = e.next_hlid
+            let links_copy: Vec<BrowseStackItem> = Vec.with_capacity(e.links.len())
+            for i in 0u64..e.links.len() {
+                if e.links.get_view(i) is .Some(it) {
+                    links_copy.push(BrowseStackItem { hlid: it.hlid, link_va: it.link_va })
+                }
+            }
+            for i in 0u64..links_copy.len() { call_com_add_ref(mut st, links_copy[i].link_va) }
+            if !ensure_vtables(mut st) {
+                for i in 0u64..links_copy.len() { call_com_release(mut st, links_copy[i].link_va) }
+                return .Some(ret_i32(E_OUTOFMEMORY))
+            }
+            let cloned = alloc_com_1(mut st, st.vtables.browse)
+            if cloned == 0u64 {
+                for i in 0u64..links_copy.len() { call_com_release(mut st, links_copy[i].link_va) }
+                return .Some(ret_i32(E_OUTOFMEMORY))
+            }
+            hlink_lock_module(mut st)
+            st.browse_ctxs.insert(cloned, BrowseCtxEntry {
+                refs: 1u32
+                has_window_info: has_wi
+                window_info: move wi
+                links: move links_copy
+                current: cur
+                next_hlid
+                next_cookie: 1u32
+                registered: []
+            })
+            let hr = hbc_qi(mut st, cloned, a.r8, out_va)
+            let _ = hbc_release(mut st, cloned)
+            .Some(ret_i32(hr))
+        }
+        16u32 => {
+            if this == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let .Some(e) = st.browse_ctxs.remove(this) else { return .Some(ret_i32(S_OK)) }
+            let drop_ptrs: Vec<u64> = []
+            for i in 0u64..e.links.len() {
+                if e.links.get_view(i) is .Some(it) { drop_ptrs.push(it.link_va) }
+            }
+            for i in 0u64..e.registered.len() {
+                if e.registered.get_view(i) is .Some(r) { drop_ptrs.push(r.punk_va) }
+            }
+            e.links.clear()
+            e.registered.clear()
+            e.current = .None
+            st.browse_ctxs.insert(this, move e)
+            for p in drop_ptrs.view_of() { call_com_release(mut st, p) }
+            .Some(ret_i32(S_OK))
+        }
+        _ => .None
+    }
+}
+
+pub fn create_browse_ctx(
+    mut st: UrlmonHlinkState,
+    outer_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    if outer_va != 0u64 { return CLASS_E_NOAGGREGATION }
+    if !ensure_vtables(mut st) { return E_OUTOFMEMORY }
+    let obj = alloc_com_1(mut st, st.vtables.browse)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    hlink_lock_module(mut st)
+    st.browse_ctxs.insert(obj, BrowseCtxEntry {
+        refs: 1u32
+        has_window_info: false
+        window_info: []
+        links: []
+        current: .None
+        next_hlid: 1u32
+        next_cookie: 1u32
+        registered: []
+    })
+    let hr = hbc_qi(mut st, obj, riid_va, ppv_va)
+    let _ = hbc_release(mut st, obj)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// `ExtensionServices` (`5` + `4` + `5` = `14` slots) & `HlinkFactory` (`5`)
+// ---------------------------------------------------------------------------
+
+pub fn normalize_ext_headers(h: Option<str>) -> Option<str> {
+    match h {
+        .Some(s) => {
+            if !s.is_empty() && !s.ends_with("\n") && !s.ends_with("\r") {
+                .Some("$s\r\n")
+            } else {
+                .Some(s.clone())
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn ext_add_ref(mut st: UrlmonHlinkState, owner: u64) -> u64 {
+    let .Some(e) = st.ext_servs.remove(owner) else { return 0u64 }
+    let next = wrap_add_u32(e.refs, 1u32)
+    e.refs = next
+    st.ext_servs.insert(owner, move e)
+    ret_u32(next)
+}
+
+priv fn ext_release(mut st: UrlmonHlinkState, owner: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = st.ext_servs.remove(owner) else { return 0u64 }
+    if e.refs <= 1u32 {
+        state_heap_free(mut st, owner)
+        hlink_unlock_module(mut st)
+        0u64
+    } else {
+        let next = e.refs - 1u32
+        e.refs = next
+        st.ext_servs.insert(owner, move e)
+        ret_u32(next)
+    }
+}
+
+priv fn ext_qi(
+    mut st: UrlmonHlinkState,
+    owner: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    if owner == 0u64 || !st.ext_servs.contains(owner) { return E_INVALIDARG }
+    let .Some(iid) = rd_guid_opt(riid_va) else { return E_POINTER }
+    let ptr: u64 = if iid == IID_IUNKNOWN || iid == IID_IEXTENSIONSERVICES {
+        owner
+    } else if iid == IID_IAUTHENTICATE {
+        owner + 8u64
+    } else if iid == IID_IHTTPNEGOTIATE {
+        owner + 16u64
+    } else {
+        return E_NOINTERFACE
+    }
+    let _ = ext_add_ref(mut st, owner)
+    wr_u64(ppv_va, ptr)
+    S_OK
+}
+
+pub fn create_ext_serv(
+    mut st: UrlmonHlinkState,
+    headers_va: u64,
+    hwnd: u64,
+    user_va: u64,
+    pass_va: u64,
+    outer_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    if outer_va != 0u64 { return CLASS_E_NOAGGREGATION }
+    if !ensure_vtables(mut st) { return E_OUTOFMEMORY }
+    let obj = alloc_com_3(mut st, st.vtables.ext, st.vtables.ext_auth, st.vtables.ext_http)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    hlink_lock_module(mut st)
+    st.ext_servs.insert(obj, ExtServEntry {
+        refs: 1u32
+        hwnd
+        username: read_wide_z_opt(user_va)
+        password: read_wide_z_opt(pass_va)
+        headers: normalize_ext_headers(read_wide_z_opt(headers_va))
+    })
+    let hr = ext_qi(mut st, obj, riid_va, ppv_va)
+    let _ = ext_release(mut st, obj)
+    hr
+}
+
+pub fn dispatch_ext_slot(
+    mut st: UrlmonHlinkState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let this = a.rcx
+    match slot {
+        0u32 => .Some(ret_i32(ext_qi(mut st, this, a.rdx, a.r8)))
+        1u32 => .Some(ext_add_ref(mut st, this))
+        2u32 => .Some(ext_release(mut st, this))
+        3u32 => {
+            if this == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let h = normalize_ext_headers(read_wide_z_opt(a.rdx))
+            if st.ext_servs.remove(this) is .Some(e) {
+                e.headers = move h
+                st.ext_servs.insert(this, move e)
+            }
+            .Some(ret_i32(S_OK))
+        }
+        4u32 => {
+            if this == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let u = read_wide_z_opt(a.r8)
+            let p = read_wide_z_opt(a.r9)
+            if st.ext_servs.remove(this) is .Some(e) {
+                e.hwnd = a.rdx
+                e.username = move u
+                e.password = move p
+                st.ext_servs.insert(this, move e)
+            }
+            .Some(ret_i32(S_OK))
+        }
+        _ => .None
+    }
+}
+
+pub fn dispatch_ext_auth_slot(
+    mut st: UrlmonHlinkState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if a.rcx < 8u64 { return .Some(ret_i32(E_INVALIDARG)) }
+    let owner = a.rcx - 8u64
+    match slot {
+        0u32 => .Some(ret_i32(ext_qi(mut st, owner, a.rdx, a.r8)))
+        1u32 => .Some(ext_add_ref(mut st, owner))
+        2u32 => .Some(ext_release(mut st, owner))
+        3u32 => {
+            let phwnd = a.rdx
+            let puser = a.r8
+            let ppass = a.r9
+            if phwnd == 0u64 || puser == 0u64 || ppass == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let .Some(e) = st.ext_servs.get_view(owner) else { return .Some(ret_i32(E_INVALIDARG)) }
+            let hwnd = e.hwnd
+            let user = clone_opt_str(e.username)
+            let pass = clone_opt_str(e.password)
+            wr_u64(phwnd, hwnd)
+            wr_u64(puser, alloc_co_wide_opt(mut st, user))
+            wr_u64(ppass, alloc_co_wide_opt(mut st, pass))
+            .Some(ret_i32(S_OK))
+        }
+        _ => .None
+    }
+}
+
+pub fn dispatch_ext_http_slot(
+    mut st: UrlmonHlinkState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if a.rcx < 16u64 { return .Some(ret_i32(E_INVALIDARG)) }
+    let owner = a.rcx - 16u64
+    match slot {
+        0u32 => .Some(ret_i32(ext_qi(mut st, owner, a.rdx, a.r8)))
+        1u32 => .Some(ext_add_ref(mut st, owner))
+        2u32 => .Some(ext_release(mut st, owner))
+        3u32 => {
+            let out_va = a.arg(4u64)
+            if out_va == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+            let hdrs: Option<str> = if st.ext_servs.get_view(owner) is .Some(e) { clone_opt_str(e.headers) } else { .None }
+            wr_u64(out_va, alloc_co_wide_opt(mut st, hdrs))
+            .Some(ret_i32(S_OK))
+        }
+        4u32 => {
+            write_null_out(a.arg(4u64))
+            .Some(ret_i32(S_OK))
+        }
+        _ => .None
+    }
+}
+
+priv fn hlcf_add_ref(mut st: UrlmonHlinkState, this: u64) -> u64 {
+    let .Some(e) = st.hlink_factories.remove(this) else { return 0u64 }
+    let next = wrap_add_u32(e.refs, 1u32)
+    e.refs = next
+    st.hlink_factories.insert(this, e)
+    ret_u32(next)
+}
+
+priv fn hlcf_release(mut st: UrlmonHlinkState, this: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = st.hlink_factories.remove(this) else { return 0u64 }
+    if e.refs <= 1u32 {
+        state_heap_free(mut st, this)
+        0u64
+    } else {
+        let next = e.refs - 1u32
+        e.refs = next
+        st.hlink_factories.insert(this, e)
+        ret_u32(next)
+    }
+}
+
+priv fn hlcf_qi(
+    mut st: UrlmonHlinkState,
+    this: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    if this == 0u64 { return E_INVALIDARG }
+    let .Some(iid) = rd_guid_opt(riid_va) else { return E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_ICLASSFACTORY {
+        let _ = hlcf_add_ref(mut st, this)
+        wr_u64(ppv_va, this)
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+pub fn hlink_create_factory(
+    mut st: UrlmonHlinkState,
+    is_browse_ctx: bool,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_vtables(mut st) { return E_OUTOFMEMORY }
+    let obj = alloc_com_1(mut st, st.vtables.hlcf)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    st.hlink_factories.insert(obj, HlinkFactoryEntry { refs: 1u32, is_browse_ctx })
+    let hr = hlcf_qi(mut st, obj, riid_va, ppv_va)
+    let _ = hlcf_release(mut st, obj)
+    hr
+}
+
+pub fn dispatch_hlcf_slot(
+    mut st: UrlmonHlinkState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let this = a.rcx
+    match slot {
+        0u32 => .Some(ret_i32(hlcf_qi(mut st, this, a.rdx, a.r8)))
+        1u32 => .Some(hlcf_add_ref(mut st, this))
+        2u32 => .Some(hlcf_release(mut st, this))
+        3u32 => {
+            let .Some(e) = st.hlink_factories.lookup(this) else { return .Some(ret_i32(E_INVALIDARG)) }
+            let hr = if e.is_browse_ctx {
+                create_browse_ctx(mut st, a.rdx, a.r8, a.r9)
+            } else {
+                create_std_hlink(mut st, a.rdx, a.r8, a.r9)
+            }
+            .Some(ret_i32(hr))
+        }
+        4u32 => {
+            if a.i32(1u64) != WIN32_FALSE { hlink_lock_module(mut st) } else { hlink_unlock_module(mut st) }
+            .Some(ret_i32(S_OK))
+        }
+        _ => .None
+    }
+}

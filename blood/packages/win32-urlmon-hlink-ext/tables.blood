@@ -1,0 +1,522 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and Wine 12.0-rc2 dlls/hlink/hlink.spec,
+// dlls/jsproxy/jsproxy.spec, dlls/url/url.spec, and dlls/urlmon/urlmon.spec.
+// Copyright 2000 Patrik Stridvall, 2005 Aric Stewart for CodeWeavers,
+// 2006 Alexandre Julliard, 2014 Hans Leidekker for CodeWeavers,
+// and the Wine project authors.
+
+/// Authoritative slot `0x8A` export tables, verified forwarder tables, fixed
+/// PE32+ ordinal tables, VA decoders, and concrete-preserving `DllRegistry`
+/// registration across `hlink.dll` (`35`), `jsproxy.dll` (`7`), `url.dll`
+/// (`21`), and `urlmon.dll` (`93`: `85` local `.FnPtr` + `8` `.Forward` to
+/// `propsys.dll`), strictly disjoint from the `15` `urlmon.dll` exports already
+/// registered by `win32_system_misc`.
+///
+/// Ordinal-only `-noname` exports (`urlmon.dll` `#108`, `#111`, `#363`, `#387`,
+/// `#410`, `#414`, `#423`, `#444`, `#445`, `#446`, `#455`) are registered
+/// strictly via `.Ordinal(N)`, never `.Name("#N")`.
+namespace win32_urlmon_hlink_ext
+
+pub const HLINK_LOCAL_COUNT: u64 = 35u64
+pub const JSPROXY_LOCAL_COUNT: u64 = 7u64
+pub const URL_LOCAL_COUNT: u64 = 21u64
+pub const URLMON_LOCAL_NAMED_COUNT: u64 = 76u64
+pub const URLMON_LOCAL_ORD_ONLY_COUNT: u64 = 9u64
+pub const URLMON_LOCAL_COUNT: u64 = URLMON_LOCAL_NAMED_COUNT + URLMON_LOCAL_ORD_ONLY_COUNT
+
+pub const HLINK_START: u64 = 0u64
+pub const JSPROXY_START: u64 = 35u64
+pub const URL_START: u64 = 42u64
+pub const URLMON_START: u64 = 63u64
+pub const URLMON_ORD_ONLY_START: u64 = 139u64
+
+pub const LOCAL_NAMED_COUNT: u64 = 139u64
+pub const LOCAL_ORDINAL_ONLY_COUNT: u64 = 9u64
+pub const EXPORT_COUNT: u64 = LOCAL_NAMED_COUNT + LOCAL_ORDINAL_ONLY_COUNT // 148
+pub const FWD_DUAL_COUNT: u64 = 6u64
+pub const FWD_ORD_ONLY_COUNT: u64 = 2u64
+pub const FORWARD_COUNT: u64 = FWD_DUAL_COUNT + FWD_ORD_ONLY_COUNT // 8
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+pub const ORDINAL_COUNT: u64 = 53u64 // 28 hlink + 6 jsproxy + 0 url + 19 urlmon
+
+/// Exclusive upper bound of default-band public `.FnPtr` dispatch tokens.
+pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+/// Exclusive upper bound of the active default dispatch band (exports + COM vtables).
+pub const DISPATCH_END: u64 = COM_DISPATCH_END
+
+/// Exact case-sensitive exported names for local `.FnPtr` slots `0..139`.
+/// Slots `139..148` are strictly ordinal-only `urlmon.dll` exports.
+pub const LOCAL_NAMED_NAMES: [str; 139] = [
+    // hlink.dll (0..35)
+    "DllCanUnloadNow"                 // 0
+    "DllGetClassObject"               // 1
+    "DllRegisterServer"               // 2
+    "DllUnregisterServer"             // 3
+    "HlinkClone"                      // 4  (ord 7)
+    "HlinkCreateBrowseContext"        // 5  (ord 6)
+    "HlinkCreateExtensionServices"    // 6  (ord 32)
+    "HlinkCreateFromData"             // 7  (ord 5)
+    "HlinkCreateFromMoniker"          // 8  (ord 3)
+    "HlinkCreateFromString"           // 9  (ord 4)
+    "HlinkCreateShortcut"             // 10 (ord 23)
+    "HlinkCreateShortcutFromMoniker"  // 11 (ord 29)
+    "HlinkCreateShortcutFromString"   // 12 (ord 27)
+    "HlinkGetSpecialReference"        // 13 (ord 22)
+    "HlinkGetValueFromParams"         // 14 (ord 28)
+    "HlinkIsShortcut"                 // 15 (ord 25)
+    "HlinkNavigate"                   // 16 (ord 10)
+    "HlinkNavigateString"             // 17
+    "HlinkNavigateToStringReference"  // 18 (ord 8)
+    "HlinkOnNavigate"                 // 19 (ord 9)
+    "HlinkOnRenameDocument"           // 20 (ord 12)
+    "HlinkParseDisplayName"           // 21 (ord 18)
+    "HlinkPreprocessMoniker"          // 22 (ord 33)
+    "HlinkQueryCreateFromData"        // 23 (ord 20)
+    "HlinkResolveMonikerForData"      // 24 (ord 14)
+    "HlinkResolveShortcut"            // 25 (ord 24)
+    "HlinkResolveShortcutToMoniker"   // 26 (ord 30)
+    "HlinkResolveShortcutToString"    // 27 (ord 26)
+    "HlinkResolveStringForData"       // 28 (ord 15)
+    "HlinkSetSpecialReference"        // 29 (ord 21)
+    "HlinkSimpleNavigateToMoniker"    // 30
+    "HlinkSimpleNavigateToString"     // 31
+    "HlinkTranslateURL"               // 32 (ord 31)
+    "HlinkUpdateStackItem"            // 33 (ord 11)
+    "OleSaveToStreamEx"               // 34 (ord 16)
+    // jsproxy.dll (35..42)
+    "DetectAutoProxyUrl"                  // 35
+    "InternetDeInitializeAutoProxyDll"    // 36 (ord 102)
+    "InternetDeInitializeAutoProxyDllEx"  // 37 (ord 105)
+    "InternetGetProxyInfo"                // 38 (ord 103)
+    "InternetGetProxyInfoEx"              // 39 (ord 106)
+    "InternetInitializeAutoProxyDll"      // 40 (ord 101)
+    "InternetInitializeAutoProxyDllEx"    // 41 (ord 104)
+    // url.dll (42..63)
+    "AddMIMEFileTypesPS"              // 42
+    "AutodialHookCallback"            // 43
+    "DummyEntryPoint"                 // 44
+    "DummyEntryPointA"                // 45
+    "FileProtocolHandler"             // 46
+    "FileProtocolHandlerA"            // 47
+    "InetIsOffline"                   // 48
+    "MIMEAssociationDialogA"          // 49
+    "MIMEAssociationDialogW"          // 50
+    "MailToProtocolHandler"           // 51
+    "MailToProtocolHandlerA"          // 52
+    "NewsProtocolHandler"             // 53
+    "NewsProtocolHandlerA"            // 54
+    "OpenURL"                         // 55
+    "OpenURLA"                        // 56
+    "TelnetProtocolHandler"           // 57
+    "TelnetProtocolHandlerA"          // 58
+    "TranslateURLA"                   // 59
+    "TranslateURLW"                   // 60
+    "URLAssociationDialogA"           // 61
+    "URLAssociationDialogW"           // 62
+    // urlmon.dll named (63..139)
+    "AsyncGetClassBits"                      // 63
+    "AsyncInstallDistributionUnit"           // 64
+    "BindAsyncMoniker"                       // 65
+    "CDLGetLongPathNameA"                    // 66 (ord 1)
+    "CDLGetLongPathNameW"                    // 67 (ord 2)
+    "CoGetClassObjectFromURL"                // 68
+    "CoInstall"                              // 69
+    "CoInternetCombineIUri"                  // 70
+    "CoInternetCombineUrlEx"                 // 71
+    "CoInternetCompareUrl"                   // 72
+    "CoInternetCreateZoneManager"            // 73
+    "CoInternetGetSecurityUrl"               // 74
+    "CoInternetGetSecurityUrlEx"             // 75
+    "CoInternetGetSession"                   // 76
+    "CoInternetIsFeatureEnabled"             // 77
+    "CoInternetIsFeatureEnabledForUrl"       // 78
+    "CoInternetIsFeatureZoneElevationEnabled" // 79
+    "CoInternetQueryInfo"                    // 80
+    "CoInternetSetFeatureEnabled"            // 81
+    "CompareSecurityIds"                     // 82
+    "CopyBindInfo"                           // 83
+    "CopyStgMedium"                          // 84
+    "CreateAsyncBindCtx"                     // 85
+    "CreateAsyncBindCtxEx"                   // 86
+    "CreateFormatEnumerator"                 // 87
+    "CreateIUriBuilder"                      // 88
+    "CreateURLMonikerEx2"                    // 89
+    "CreateUri"                              // 90
+    "CreateUriFromMultiByteString"           // 91
+    "CreateUriWithFragment"                  // 92
+    "DllCanUnloadNow"                        // 93
+    "DllGetClassObject"                      // 94
+    "Extract"                                // 95
+    "FaultInIEFeature"                       // 96
+    "FindMediaType"                          // 97
+    "FindMediaTypeClass"                     // 98
+    "GetClassFileOrMime"                     // 99
+    "GetComponentIDFromCLSSPEC"              // 100
+    "GetIUriPriv"                            // 101
+    "GetMarkOfTheWeb"                        // 102
+    "GetSoftwareUpdateInfo"                  // 103
+    "HlinkGoBack"                            // 104
+    "HlinkGoForward"                         // 105
+    "HlinkNavigateMoniker"                   // 106
+    "HlinkNavigateString"                    // 107
+    "HlinkSimpleNavigateToMoniker"           // 108
+    "HlinkSimpleNavigateToString"            // 109
+    "IEInstallScope"                         // 110
+    "IsAsyncMoniker"                         // 111
+    "IsLoggingEnabledA"                      // 112
+    "IsLoggingEnabledW"                      // 113
+    "MkParseDisplayNameEx"                   // 114
+    "PrivateCoInstall"                       // 115
+    "PrivateCoInternetCombineIUri"           // 116
+    "PrivateCoInternetParseIUri"             // 117
+    "RegisterBindStatusCallback"             // 118
+    "RegisterFormatEnumerator"               // 119
+    "RegisterMediaTypeClass"                 // 120
+    "RegisterMediaTypes"                     // 121
+    "ReleaseBindInfo"                        // 122
+    "RevokeBindStatusCallback"               // 123
+    "RevokeFormatEnumerator"                 // 124
+    "SetSoftwareUpdateAdvertisementState"    // 125
+    "ShouldShowIntranetWarningSecband"       // 126
+    "URLDownloadA"                           // 127
+    "URLDownloadW"                           // 128
+    "URLOpenPullStreamA"                     // 129
+    "URLOpenPullStreamW"                     // 130
+    "URLOpenStreamA"                         // 131
+    "URLOpenStreamW"                         // 132
+    "UrlMkBuildVersion"                      // 133
+    "UrlMkGetSessionOption"                  // 134
+    "UrlMkSetSessionOption"                  // 135
+    "WriteHitLogging"                        // 136
+    "ZonesReInit"                            // 137
+    "wine_get_canonicalized_uri"             // 138
+]
+
+/// Fixed PE32+ ordinals for local `.FnPtr` slots `0..148` (`0` = name-only).
+pub const LOCAL_ORDINALS: [u16; 148] = [
+    // hlink.dll (0..35)
+    0u16, 0u16, 0u16, 0u16, 7u16, 6u16, 32u16, 5u16, 3u16, 4u16,
+    23u16, 29u16, 27u16, 22u16, 28u16, 25u16, 10u16, 0u16, 8u16, 9u16,
+    12u16, 18u16, 33u16, 20u16, 14u16, 24u16, 30u16, 26u16, 15u16, 21u16,
+    0u16, 0u16, 31u16, 11u16, 16u16,
+    // jsproxy.dll (35..42)
+    0u16, 102u16, 105u16, 103u16, 106u16, 101u16, 104u16,
+    // url.dll (42..63)
+    0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16,
+    0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16,
+    0u16,
+    // urlmon.dll named (63..139)
+    0u16, 0u16, 0u16, 1u16, 2u16, 0u16, 0u16, 0u16, 0u16, 0u16, // 63..72
+    0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, // 73..82
+    0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, // 83..92
+    0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, // 93..102
+    0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, // 103..112
+    0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, // 113..122
+    0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, // 123..132
+    0u16, 0u16, 0u16, 0u16, 0u16, 0u16,                         // 133..138
+    // urlmon.dll strictly ordinal-only (139..148)
+    108u16, 111u16, 410u16, 414u16, 423u16, 444u16, 445u16, 446u16, 455u16,
+]
+
+/// Verified `urlmon.dll` -> `propsys.dll` forwarder names (`""` for ordinal-only `#363`, `#387`).
+pub const FWD_NAMES: [str; 8] = [
+    "InitPropVariantFromBuffer"   // 0 (ord 331)
+    "InitVariantFromBuffer"       // 1 (ord 335)
+    "InitVariantFromGUIDAsString" // 2 (ord 362)
+    "PropVariantToGUID"           // 3 (ord 350)
+    "VariantCompare"              // 4 (ord 328)
+    "VariantToGUID"               // 5 (ord 329)
+    ""                            // 6 (ord 363, ordinal-only)
+    ""                            // 7 (ord 387, ordinal-only)
+]
+
+pub const FWD_ORDINALS: [u16; 8] = [
+    331u16, 335u16, 362u16, 350u16, 328u16, 329u16, 363u16, 387u16,
+]
+
+pub const FWD_TARGET_NAMES: [str; 8] = [
+    "InitPropVariantFromBuffer"
+    "InitVariantFromBuffer"
+    "InitVariantFromGUIDAsString"
+    "PropVariantToGUID"
+    "VariantCompare"
+    "VariantToGUID"
+    "InitVariantFromResource"
+    "VariantToUInt32WithDefault"
+]
+
+pub fn is_ordinal_only(id: u32) -> bool {
+    let idx = id.to_u64()
+    idx >= URLMON_ORD_ONLY_START && idx < EXPORT_COUNT
+}
+
+pub fn export_dll_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx < JSPROXY_START { return .Some(HLINK_DLL.clone()) }
+    if idx < URL_START { return .Some(JSPROXY_DLL.clone()) }
+    if idx < URLMON_START { return .Some(URL_DLL.clone()) }
+    if idx < EXPORT_COUNT { return .Some(URLMON_DLL.clone()) }
+    .None
+}
+
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx < LOCAL_NAMED_COUNT { .Some(LOCAL_NAMED_NAMES[idx].clone()) } else { .None }
+}
+
+pub fn export_label_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    if idx < LOCAL_NAMED_COUNT { return .Some(LOCAL_NAMED_NAMES[idx].clone()) }
+    let ord = LOCAL_ORDINALS[idx].to_u64()
+    .Some("#$ord")
+}
+
+pub fn ordinal_for_id(id: u32) -> Option<u16> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    let ord = LOCAL_ORDINALS[idx]
+    if ord == 0u16 { .None } else { .Some(ord) }
+}
+
+pub fn export_id_by_dll_name(dll: str, name: str) -> Option<u32> {
+    let (start, end) = if eq_ci(dll, HLINK_DLL) {
+        (HLINK_START, JSPROXY_START)
+    } else if eq_ci(dll, JSPROXY_DLL) {
+        (JSPROXY_START, URL_START)
+    } else if eq_ci(dll, URL_DLL) {
+        (URL_START, URLMON_START)
+    } else if eq_ci(dll, URLMON_DLL) || eq_ci(dll, "iertutil.dll") {
+        (URLMON_START, URLMON_ORD_ONLY_START)
+    } else {
+        return .None
+    }
+    let lo = start
+    let hi = end
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let cur = LOCAL_NAMED_NAMES[mid]
+        if cur == name { return .Some(low_u32(mid)) }
+        if cur < name { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..LOCAL_NAMED_COUNT {
+        if LOCAL_NAMED_NAMES[i] == name { return .Some(low_u32(i)) }
+    }
+    .None
+}
+
+pub fn export_id_by_ordinal(dll: str, ord: u16) -> Option<u32> {
+    if ord == 0u16 { return .None }
+    let (start, end) = if eq_ci(dll, HLINK_DLL) {
+        (HLINK_START, JSPROXY_START)
+    } else if eq_ci(dll, JSPROXY_DLL) {
+        (JSPROXY_START, URL_START)
+    } else if eq_ci(dll, URLMON_DLL) || eq_ci(dll, "iertutil.dll") {
+        (URLMON_START, EXPORT_COUNT)
+    } else {
+        return .None
+    }
+    for i in start..end {
+        if LOCAL_ORDINALS[i] == ord { return .Some(low_u32(i)) }
+    }
+    .None
+}
+
+pub fn export_token(id: u32) -> Option<u64> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { .None } else { .Some(DISPATCH_BASE + idx * DISPATCH_STRIDE) }
+}
+
+pub fn export_id_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx < EXPORT_COUNT { .Some(low_u32(idx)) } else { .None }
+}
+
+pub fn export_id_from_va(va: u64) -> Option<u32> {
+    export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+pub fn com_slot_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= COM_VTABLE_BASE_INDEX && idx < (COM_VTABLE_BASE_INDEX + COM_METHOD_COUNT) {
+        .Some(low_u32(idx - COM_VTABLE_BASE_INDEX))
+    } else {
+        .None
+    }
+}
+
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(va).is_some()
+        || com_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+pub fn all_internal_dispatch_vas_at(base: u64, stride: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(COM_METHOD_COUNT)
+    for i in 0u64..COM_METHOD_COUNT {
+        out.push(base + (COM_VTABLE_BASE_INDEX + i) * stride)
+    }
+    move out
+}
+
+pub fn all_internal_dispatch_vas() -> Vec<u64> {
+    all_internal_dispatch_vas_at(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+pub fn data_exports() -> Vec<DataExport> {
+    []
+}
+
+pub fn ordinal_exports() -> Vec<OrdinalExport> {
+    let out: Vec<OrdinalExport> = Vec.with_capacity(ORDINAL_COUNT)
+    for i in 0u64..EXPORT_COUNT {
+        let ord = LOCAL_ORDINALS[i]
+        if ord != 0u16 {
+            let dll = export_dll_by_id(low_u32(i)) ?? URLMON_DLL.clone()
+            let nm = if i < LOCAL_NAMED_COUNT {
+                LOCAL_NAMED_NAMES[i].clone()
+            } else {
+                let o = ord.to_u64()
+                "#$o"
+            }
+            out.push(OrdinalExport {
+                dll: move dll
+                ordinal: ord
+                name: move nm
+                ordinal_only: i >= LOCAL_NAMED_COUNT
+                is_forward: false
+                index: low_u32(i)
+            })
+        }
+    }
+    for i in 0u64..FORWARD_COUNT {
+        let ord = FWD_ORDINALS[i]
+        let nm = if i < FWD_DUAL_COUNT {
+            FWD_NAMES[i].clone()
+        } else {
+            let o = ord.to_u64()
+            "#$o"
+        }
+        out.push(OrdinalExport {
+            dll: URLMON_DLL.clone()
+            ordinal: ord
+            name: move nm
+            ordinal_only: i >= FWD_DUAL_COUNT
+            is_forward: true
+            index: low_u32(i)
+        })
+    }
+    move out
+}
+
+pub fn forward_exports() -> Vec<ForwardExport> {
+    let out: Vec<ForwardExport> = Vec.with_capacity(FORWARD_COUNT)
+    for i in 0u64..FORWARD_COUNT {
+        out.push(ForwardExport {
+            dll: URLMON_DLL.clone()
+            name: FWD_NAMES[i].clone()
+            ordinal: FWD_ORDINALS[i]
+            ordinal_only: i >= FWD_DUAL_COUNT
+            target_dll: PROPSYS_DLL.clone()
+            target_name: FWD_TARGET_NAMES[i].clone()
+            target_ordinal: 0u16
+        })
+    }
+    move out
+}
+
+/// True iff `(dll, key)` already has a direct (0-hop) concrete `.FnPtr` or `.DataPtr`.
+/// `.WineStub` and `.Forward` entries return `false` so they are upgraded.
+priv fn has_direct_concrete(
+    reg: win32_abi_core.DllRegistry,
+    dll: str,
+    key: win32_abi_core.ExportKey,
+) -> bool {
+    if !reg.contains_direct(dll, key) { return false }
+    match try reg.resolve_detailed(dll, key) {
+        .Ok(r) => r.hops == 0u64 && (r.target is .FnPtr(_) | .DataPtr(_))
+        .Err(_) => false
+    }
+}
+
+/// Validate `(base, stride)` and register all `148` local `.FnPtr` exports and
+/// `8` verified `urlmon.dll` -> `propsys.dll` `.Forward` exports (`53` fixed
+/// ordinals total), preserving existing direct 0-hop `.FnPtr`/`.DataPtr`
+/// entries and upgrading `.WineStub`/`.Forward` entries.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> RegisterStats fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64((COM_VTABLE_BASE_INDEX + COM_METHOD_COUNT) - 1u64, stride) else {
+        fail .AddressOverflow
+    }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+    let stats = RegisterStats {}
+    for i in 0u64..EXPORT_COUNT {
+        let dll = export_dll_by_id(low_u32(i)) ?? URLMON_DLL.clone()
+        let va = base + i * stride
+        let registered_any = false
+        if i < LOCAL_NAMED_COUNT {
+            let nkey: win32_abi_core.ExportKey = .Name(LOCAL_NAMED_NAMES[i].clone())
+            if has_direct_concrete(reg, dll, nkey) {
+                stats.skipped_existing += 1u64
+            } else {
+                reg.register_export(dll, move nkey, .FnPtr(va))
+                registered_any = true
+            }
+        }
+        let ord = LOCAL_ORDINALS[i]
+        if ord != 0u16 {
+            let okey: win32_abi_core.ExportKey = .Ordinal(ord)
+            if has_direct_concrete(reg, dll, okey) {
+                stats.skipped_existing += 1u64
+            } else {
+                reg.register_export(dll, move okey, .FnPtr(va))
+                stats.ord_added += 1u64
+                registered_any = true
+            }
+        }
+        if registered_any { stats.fn_added += 1u64 }
+    }
+    for i in 0u64..FORWARD_COUNT {
+        let tname = FWD_TARGET_NAMES[i]
+        let registered_any = false
+        if i < FWD_DUAL_COUNT {
+            let nkey: win32_abi_core.ExportKey = .Name(FWD_NAMES[i].clone())
+            if has_direct_concrete(reg, URLMON_DLL, nkey) {
+                stats.skipped_existing += 1u64
+            } else {
+                reg.register_forward(URLMON_DLL, move nkey, PROPSYS_DLL, .Name(tname.clone()))
+                registered_any = true
+            }
+        }
+        let ord = FWD_ORDINALS[i]
+        let okey: win32_abi_core.ExportKey = .Ordinal(ord)
+        if has_direct_concrete(reg, URLMON_DLL, okey) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_forward(URLMON_DLL, move okey, PROPSYS_DLL, .Name(tname.clone()))
+            stats.ord_added += 1u64
+            registered_any = true
+        }
+        if registered_any { stats.fwd_added += 1u64 }
+    }
+    stats
+}
+
+/// Register all `win32_urlmon_hlink_ext` exports at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats {}
+}

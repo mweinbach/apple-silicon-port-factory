@@ -1,0 +1,492 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/hlink.rs (Win64 DLL exports), adapted
+// from Wine 11.23 dlls/hlink/hlink_main.c (Copyright 2005 Aric Stewart for
+// CodeWeavers, and the Wine project authors).
+
+/// All `35` `hlink.dll` exported Win64 functions.
+namespace win32_urlmon_hlink_ext
+
+priv const IE_MAIN_KEY: str = r"Software\Microsoft\Internet Explorer\Main"
+
+pub fn hlink_dll_can_unload_now(st: UrlmonHlinkState) -> i32 {
+    if st.hlink_module_refs == 0u32 { S_OK } else { S_FALSE }
+}
+
+pub fn hlink_dll_get_class_object(
+    mut st: UrlmonHlinkState,
+    rclsid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_INVALIDARG }
+    write_null_out(ppv_va)
+    let .Some(clsid) = rd_guid_opt(rclsid_va) else { return E_INVALIDARG }
+    if riid_va == 0u64 { return E_INVALIDARG }
+    if clsid == CLSID_STDHLINK {
+        hlink_create_factory(mut st, false, riid_va, ppv_va)
+    } else if clsid == CLSID_STDHLINKBROWSECONTEXT {
+        hlink_create_factory(mut st, true, riid_va, ppv_va)
+    } else {
+        CLASS_E_CLASSNOTAVAILABLE
+    }
+}
+
+pub fn hlink_create_from_moniker(
+    mut st: UrlmonHlinkState,
+    pmk_va: u64,
+    loc_va: u64,
+    fname_va: u64,
+    site_va: u64,
+    site_data: u32,
+    outer_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    let sc = state_heap_alloc(mut st, 24u64, true)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    wr_guid(sc, IID_IHLINK)
+    let hl_out = sc + 16u64
+    let hr = create_std_hlink(mut st, outer_va, sc, hl_out)
+    let hl = rd_u64(hl_out)
+    state_heap_free(mut st, sc)
+    if hr < 0i32 || hl == 0u64 { return hr }
+    let a_mk: [u64; 3] = [(HLINKSETF_LOCATION | HLINKSETF_TARGET).to_u64(), pmk_va, loc_va]
+    let _ = call_com_raw(mut st, hl, 5u64, a_mk)
+    if fname_va != 0u64 {
+        let a_fn: [u64; 1] = [fname_va]
+        let _ = call_com_raw(mut st, hl, 9u64, a_fn)
+    }
+    if site_va != 0u64 {
+        let a_st: [u64; 2] = [site_va, site_data.to_u64()]
+        let _ = call_com_raw(mut st, hl, 3u64, a_st)
+    }
+    let qi_hr = call_com_qi_raw_out(mut st, hl, riid_va, ppv_va)
+    call_com_release(mut st, hl)
+    qi_hr
+}
+
+pub fn hlink_create_from_string(
+    mut st: UrlmonHlinkState,
+    tgt_va: u64,
+    loc_va: u64,
+    fname_va: u64,
+    site_va: u64,
+    site_data: u32,
+    outer_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    let sc = state_heap_alloc(mut st, 24u64, true)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    wr_guid(sc, IID_IHLINK)
+    let hl_out = sc + 16u64
+    let hr = create_std_hlink(mut st, outer_va, sc, hl_out)
+    let hl = rd_u64(hl_out)
+    state_heap_free(mut st, sc)
+    if hr < 0i32 || hl == 0u64 { return hr }
+    let tgt_opt = read_wide_z_opt(tgt_va)
+    let loc_opt = read_wide_z_opt(loc_va)
+    let split_tgt: Option<str> = .None
+    let split_loc: Option<str> = move loc_opt
+    if move tgt_opt is .Some(t) {
+        if find_byte(t, '#') is .Some(hash) {
+            if hash > 0u64 { split_tgt = .Some(t[0u64..hash].clone()) }
+            if split_loc.is_none() { split_loc = .Some(t[(hash + 1u64)..t.len()].clone()) }
+        } else {
+            split_tgt = .Some(move t)
+        }
+    }
+    let tw = if split_tgt is .Some(ts) { alloc_temp_wide(mut st, ts) } else { 0u64 }
+    let lw = if split_loc is .Some(ls) { alloc_temp_wide(mut st, ls) } else { 0u64 }
+    let a_sr: [u64; 3] = [(HLINKSETF_TARGET | HLINKSETF_LOCATION).to_u64(), tw, lw]
+    let _ = call_com_raw(mut st, hl, 7u64, a_sr)
+    if tw != 0u64 { state_heap_free(mut st, tw) }
+    if lw != 0u64 { state_heap_free(mut st, lw) }
+    if fname_va != 0u64 {
+        let a_fn: [u64; 1] = [fname_va]
+        let _ = call_com_raw(mut st, hl, 9u64, a_fn)
+    }
+    if site_va != 0u64 {
+        let a_st: [u64; 2] = [site_va, site_data.to_u64()]
+        let _ = call_com_raw(mut st, hl, 3u64, a_st)
+    }
+    let qi_hr = call_com_qi_raw_out(mut st, hl, riid_va, ppv_va)
+    call_com_release(mut st, hl)
+    qi_hr
+}
+
+pub fn hlink_clone(
+    mut st: UrlmonHlinkState,
+    hlink_va: u64,
+    riid_va: u64,
+    hls_va: u64,
+    site_data: u32,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if hlink_va == 0u64 || riid_va == 0u64 || ppv_va == 0u64 { return E_INVALIDARG }
+    write_null_out(ppv_va)
+    let sc = state_heap_alloc(mut st, 24u64, true)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    let a_gs: [u64; 3] = [HLINKGETREF_DEFAULT.to_u64(), sc, sc + 8u64]
+    let hr = match call_com_raw(mut st, hlink_va, 8u64, a_gs) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_FAIL
+    }
+    let tgt = rd_u64(sc)
+    let loc = rd_u64(sc + 8u64)
+    if hr < 0i32 {
+        state_heap_free(mut st, sc)
+        return hr
+    }
+    let a_gf: [u64; 2] = [0u64, sc + 16u64]
+    let _ = call_com_raw(mut st, hlink_va, 10u64, a_gf)
+    let fname = rd_u64(sc + 16u64)
+    state_heap_free(mut st, sc)
+    let res = hlink_create_from_string(mut st, tgt, loc, fname, hls_va, site_data, 0u64, riid_va, ppv_va)
+    free_co_task(mut st, tgt)
+    free_co_task(mut st, loc)
+    free_co_task(mut st, fname)
+    res
+}
+
+pub fn hlink_navigate(
+    mut st: UrlmonHlinkState,
+    phl_va: u64,
+    frame_va: u64,
+    grf: u32,
+    pbc_va: u64,
+    pbsc_va: u64,
+    hl_bc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if frame_va != 0u64 {
+        let args: [u64; 4] = [grf.to_u64(), pbc_va, pbsc_va, phl_va]
+        match call_com_raw(mut st, frame_va, 5u64, args) {
+            .Some(v) => low_u32(v).cast_signed()
+            .None => E_FAIL
+        }
+    } else if phl_va != 0u64 {
+        let args: [u64; 4] = [grf.to_u64(), pbc_va, pbsc_va, hl_bc_va]
+        match call_com_raw(mut st, phl_va, 14u64, args) {
+            .Some(v) => low_u32(v).cast_signed()
+            .None => E_FAIL
+        }
+    } else {
+        S_OK
+    }
+}
+
+pub fn hlink_on_navigate(
+    mut st: UrlmonHlinkState,
+    frame_va: u64,
+    hl_bc_va: u64,
+    grf: u32,
+    pmk_va: u64,
+    loc_va: u64,
+    fname_va: u64,
+    out_hlid_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let r = if hl_bc_va != 0u64 {
+        let args: [u64; 5] = [grf.to_u64(), pmk_va, loc_va, fname_va, out_hlid_va]
+        match call_com_raw(mut st, hl_bc_va, 9u64, args) {
+            .Some(v) => low_u32(v).cast_signed()
+            .None => E_FAIL
+        }
+    } else {
+        S_OK
+    }
+    if frame_va != 0u64 {
+        let args: [u64; 5] = [grf.to_u64(), pmk_va, loc_va, fname_va, 0u64]
+        r = match call_com_raw(mut st, frame_va, 6u64, args) {
+            .Some(v) => low_u32(v).cast_signed()
+            .None => E_FAIL
+        }
+    }
+    r
+}
+
+pub fn hlink_navigate_to_string_ref(
+    mut st: UrlmonHlinkState,
+    tgt_va: u64,
+    loc_va: u64,
+    site_va: u64,
+    site_data: u32,
+    frame_va: u64,
+    grf: u32,
+    pbc_va: u64,
+    pbsc_va: u64,
+    hl_bc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let sc = state_heap_alloc(mut st, 24u64, true)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    wr_guid(sc, IID_IHLINK)
+    let out_va = sc + 16u64
+    let hr = hlink_create_from_string(mut st, tgt_va, loc_va, 0u64, site_va, site_data, 0u64, sc, out_va)
+    let hl = rd_u64(out_va)
+    state_heap_free(mut st, sc)
+    if hr < 0i32 { return hr }
+    let nav_hr = hlink_navigate(mut st, hl, frame_va, grf, pbc_va, pbsc_va, hl_bc_va)
+    call_com_release(mut st, hl)
+    nav_hr
+}
+
+pub fn hlink_simple_navigate_to_string(
+    mut st: UrlmonHlinkState,
+    tgt_va: u64,
+    loc_va: u64,
+    frame_name_va: u64,
+    punk_va: u64,
+    pbc_va: u64,
+    pbsc_va: u64,
+    grf: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let sc = state_heap_alloc(mut st, 24u64, true)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    wr_guid(sc, IID_IHLINK)
+    let out_va = sc + 16u64
+    let hr = hlink_create_from_string(mut st, tgt_va, loc_va, 0u64, 0u64, 0u32, 0u64, sc, out_va)
+    let hl = rd_u64(out_va)
+    state_heap_free(mut st, sc)
+    if hr < 0i32 { return hr }
+    if frame_name_va != 0u64 {
+        let a1: [u64; 1] = [frame_name_va]
+        let _ = call_com_raw(mut st, hl, 11u64, a1)
+    }
+    let frame = if punk_va != 0u64 { call_com_qi(mut st, punk_va, IID_IHLINKFRAME) ?? 0u64 } else { 0u64 }
+    let nav_hr = hlink_navigate(mut st, hl, frame, grf, pbc_va, pbsc_va, 0u64)
+    if frame != 0u64 { call_com_release(mut st, frame) }
+    call_com_release(mut st, hl)
+    nav_hr
+}
+
+pub fn hlink_simple_navigate_to_moniker(
+    mut st: UrlmonHlinkState,
+    pmk_va: u64,
+    loc_va: u64,
+    frame_name_va: u64,
+    punk_va: u64,
+    pbc_va: u64,
+    pbsc_va: u64,
+    grf: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let tgt_va = if moniker_display_name(mut st, pmk_va) is .Some(s) { alloc_temp_wide(mut st, s) } else { 0u64 }
+    let hr = hlink_simple_navigate_to_string(mut st, tgt_va, loc_va, frame_name_va, punk_va, pbc_va, pbsc_va, grf)
+    if tgt_va != 0u64 { state_heap_free(mut st, tgt_va) }
+    hr
+}
+
+pub fn hlink_update_stack_item(
+    mut st: UrlmonHlinkState,
+    frame_va: u64,
+    bc_va: u64,
+    hlid: u32,
+    tgt_va: u64,
+    loc_va: u64,
+    fname_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if frame_va == 0u64 && bc_va == 0u64 { return E_INVALIDARG }
+    let args: [u64; 4] = [hlid.to_u64(), tgt_va, loc_va, fname_va]
+    let obj = if frame_va != 0u64 { frame_va } else { bc_va }
+    let slot = if frame_va != 0u64 { 7u64 } else { 10u64 }
+    match call_com_raw(mut st, obj, slot, args) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_FAIL
+    }
+}
+
+pub fn hlink_parse_display_name(
+    mut st: UrlmonHlinkState,
+    display_va: u64,
+    eaten_va: u64,
+    out_mk_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if out_mk_va == 0u64 || eaten_va == 0u64 { return E_POINTER }
+    write_null_out(out_mk_va)
+    wr_u32(eaten_va, 0u32)
+    let .Some(raw) = read_wide_z_opt(display_va) else { return E_INVALIDARG }
+    let total_units = low_u32(win32_rt_base.utf16_code_unit_len(raw))
+    let mk = if starts_with_ci(raw, "file:") {
+        let rest = raw[5u64..raw.len()]
+        let i: u64 = 0u64
+        while i < rest.len() && rest.byte(i) == '/' { i += 1u64 }
+        create_file_moniker_obj(mut st, rest[i..rest.len()].clone())
+    } else {
+        create_moniker_for_target(mut st, raw)
+    }
+    if mk == 0u64 { return E_OUTOFMEMORY }
+    wr_u64(out_mk_va, mk)
+    wr_u32(eaten_va, total_units)
+    S_OK
+}
+
+pub fn hlink_resolve_moniker_for_data(
+    mut st: UrlmonHlinkState,
+    pmk_va: u64,
+    pibc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if pmk_va == 0u64 { return E_INVALIDARG }
+    let bc = if pibc_va != 0u64 {
+        call_com_add_ref(mut st, pibc_va)
+        pibc_va
+    } else {
+        create_simple_bind_ctx(mut st)
+    }
+    let sc = state_heap_alloc(mut st, 24u64, true)
+    if sc == 0u64 {
+        if bc != 0u64 { call_com_release(mut st, bc) }
+        return E_OUTOFMEMORY
+    }
+    wr_guid(sc, IID_IUNKNOWN)
+    let out_va = sc + 16u64
+    let args: [u64; 4] = [bc, 0u64, sc, out_va]
+    let hr = match call_com_raw(mut st, pmk_va, 9u64, args) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_NOTIMPL
+    }
+    let obj = rd_u64(out_va)
+    state_heap_free(mut st, sc)
+    if obj != 0u64 { call_com_release(mut st, obj) }
+    if bc != 0u64 { call_com_release(mut st, bc) }
+    hr
+}
+
+pub fn hlink_resolve_string_for_data(
+    mut st: UrlmonHlinkState,
+    ref_va: u64,
+    pibc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let sc = state_heap_alloc(mut st, 16u64, true)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    let hr = hlink_parse_display_name(mut st, ref_va, sc, sc + 8u64)
+    let mk = rd_u64(sc + 8u64)
+    state_heap_free(mut st, sc)
+    if hr < 0i32 { return hr }
+    let res = hlink_resolve_moniker_for_data(mut st, mk, pibc_va)
+    call_com_release(mut st, mk)
+    res
+}
+
+pub fn hlink_is_shortcut(file_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(s) = read_wide_z_opt(file_va) else { return E_INVALIDARG }
+    if ends_with_ci(s, ".url") { S_OK } else { S_FALSE }
+}
+
+priv fn special_ref_value_name(u_ref: u32) -> Option<str> {
+    match u_ref {
+        0u32 => .Some("Start Page")
+        1u32 => .Some("Search Page")
+        _ => .None
+    }
+}
+
+pub fn hlink_set_special_ref(
+    mut st: UrlmonHlinkState,
+    u_ref: u32,
+    ref_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if u_ref == HLSR_HISTORYFOLDER { return E_NOTIMPL }
+    let .Some(vname) = special_ref_value_name(u_ref) else { return E_INVALIDARG }
+    let val = read_wide_z_opt(ref_va) ?? ""
+    st.hlink_special_refs.insert(u_ref, val.clone())
+    if (try UrlmonHlinkHost.reg_create_key_w(HKCU, IE_MAIN_KEY, KEY_WRITE)) is .Ok(hkey) {
+        let raw = wunits_to_le_bytes(str_to_wunits_z(val).view_of())
+        let _ = UrlmonHlinkHost.reg_set_value_w(hkey, vname, REG_SZ, raw.view_of())
+        let _ = UrlmonHlinkHost.reg_close_key(hkey)
+    }
+    S_OK
+}
+
+pub fn hlink_get_special_ref(
+    mut st: UrlmonHlinkState,
+    u_ref: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    if u_ref == HLSR_HISTORYFOLDER { return E_NOTIMPL }
+    let .Some(vname) = special_ref_value_name(u_ref) else { return E_INVALIDARG }
+    if (try UrlmonHlinkHost.reg_open_key_w(HKCU, IE_MAIN_KEY, KEY_READ)) is .Ok(hkey) {
+        let rv = try UrlmonHlinkHost.reg_get_value_w(hkey, "", vname, 0xFFFFu32)
+        let _ = UrlmonHlinkHost.reg_close_key(hkey)
+        if rv is .Ok(val) && !val.data.is_empty() {
+            let n = val.data.len() / 2u64
+            let units: Vec<u16> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let u = val.data[i * 2u64].to_u16() | (val.data[i * 2u64 + 1u64].to_u16() << 8u16)
+                if u == 0u16 { break }
+                units.push(u)
+            }
+            let s = wunits_to_str_lossy(units.view_of())
+            wr_u64(out_va, alloc_co_wide(mut st, s))
+            return S_OK
+        }
+    }
+    if st.hlink_special_refs.lookup(u_ref) is .Some(s) {
+        wr_u64(out_va, alloc_co_wide(mut st, s))
+        return S_OK
+    }
+    HR_FILE_NOT_FOUND
+}
+
+pub fn hlink_translate_url(
+    mut st: UrlmonHlinkState,
+    url_va: u64,
+    grf_flags: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    write_null_out(out_va)
+    let .Some(s) = read_wide_z_opt(url_va) else { return E_INVALIDARG }
+    let flags = if grf_flags == 0u32 { TRANSLATEURL_FL_GUESS_PROTOCOL } else { grf_flags & 3u32 }
+    match try translate_url_str(s, flags) {
+        .Ok(.Some(t)) => {
+            let mem = alloc_co_wide(mut st, t)
+            if mem == 0u64 { return E_OUTOFMEMORY }
+            wr_u64(out_va, mem)
+            S_OK
+        }
+        .Ok(.None) => S_FALSE
+        .Err(HrError.Hr(hr)) => hr
+    }
+}
+
+pub fn hlink_get_value_from_params(
+    mut st: UrlmonHlinkState,
+    params_va: u64,
+    name_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    let .Some(params) = read_wide_z_opt(params_va) else { return E_INVALIDARG }
+    let .Some(name) = read_wide_z_opt(name_va) else { return E_INVALIDARG }
+    let needle = name.trim()
+    let pairs = params.split("&")
+    for i in 0u64..pairs.len() {
+        if split_once_byte(pairs[i], '=') is .Some((k, v)) {
+            if eq_ci(k.trim(), needle) {
+                let mem = alloc_co_wide(mut st, v.trim())
+                if mem == 0u64 { return E_OUTOFMEMORY }
+                wr_u64(out_va, mem)
+                return S_OK
+            }
+        }
+    }
+    S_FALSE
+}
+
+pub fn hlink_preprocess_moniker(
+    mut st: UrlmonHlinkState,
+    in_mk_va: u64,
+    out_mk_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if out_mk_va == 0u64 { return E_POINTER }
+    write_null_out(out_mk_va)
+    if in_mk_va == 0u64 { return E_INVALIDARG }
+    call_com_add_ref(mut st, in_mk_va)
+    wr_u64(out_mk_va, in_mk_va)
+    S_OK
+}

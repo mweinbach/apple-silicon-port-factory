@@ -1,0 +1,872 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/urlmon/builder.rs and urlmon/uri_ops.rs
+// (adapted from Wine 12.0-rc2 dlls/iertutil/uri.c, dlls/urlmon/uri.c, and
+// include/urlmon.idl).
+// Copyright 2010 Jacek Caban, 2010 Thomas Mullaly, 2026 Zhiyi Zhang,
+// and the Wine project authors.
+
+/// `IUriBuilder` (26 slots), `IUriBuilderFactory` (5 slots), `CreateIUriBuilder`,
+/// `wine_get_canonicalized_uri`, `PrivateCoInternetParseIUri`,
+/// `PrivateCoInternetCombineIUri`, `CoInternetCombineUrlEx`, and
+/// `CoInternetCombineIUri`.
+namespace win32_urlmon_hlink_ext
+
+priv const BUILDER_USE_ORIGINAL_FLAGS: u32 = 1u32
+priv const COMBINE_URI_FORCE_FLAG_USE: u64 = 1u64
+priv const BUILDER_SLOT_COUNT: u64 = 15u64
+
+priv fn is_editable_uri_prop(p: u32) -> bool {
+    p == URI_PROPERTY_FRAGMENT || p == URI_PROPERTY_HOST || p == URI_PROPERTY_PASSWORD
+        || p == URI_PROPERTY_PATH || p == URI_PROPERTY_QUERY
+        || p == URI_PROPERTY_SCHEME_NAME || p == URI_PROPERTY_USER_NAME
+}
+
+priv fn empty_builder_slots() -> Vec<BuilderStrSlot> {
+    let out: Vec<BuilderStrSlot> = Vec.with_capacity(BUILDER_SLOT_COUNT)
+    for _ in 0u64..BUILDER_SLOT_COUNT {
+        out.push(BuilderStrSlot { present: false, va: 0u64, unit_len: 0u32, text: "" })
+    }
+    move out
+}
+
+priv fn alloc_builder_slot_str(
+    mut st: UrlmonHlinkState,
+    text: str,
+) -> Option<BuilderStrSlot> needs { port_guest_mem.GuestMemSys } {
+    let units = str_to_wunits_z(text)
+    let raw = wunits_to_le_bytes(units.view_of())
+    let va = state_heap_alloc(mut st, raw.len(), false)
+    if va == 0u64 { return .None }
+    wr_bytes(va, raw.view_of())
+    .Some(BuilderStrSlot {
+        present: true
+        va
+        unit_len: low_u32(units.len() - 1u64)
+        text: text.clone()
+    })
+}
+
+priv fn alloc_builder_slot_units(
+    mut st: UrlmonHlinkState,
+    units: [u16],
+) -> Option<BuilderStrSlot> needs { port_guest_mem.GuestMemSys } {
+    let raw = wunits_to_le_bytes(units)
+    let va = state_heap_alloc(mut st, raw.len() + 2u64, false)
+    if va == 0u64 { return .None }
+    wr_bytes(va, raw.view_of())
+    wr_u16(va + raw.len(), 0u16)
+    .Some(BuilderStrSlot {
+        present: true
+        va
+        unit_len: low_u32(units.len())
+        text: wunits_to_str_lossy(units)
+    })
+}
+
+priv fn free_builder_slots(mut st: UrlmonHlinkState, slots: Vec<BuilderStrSlot>) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..slots.len() {
+        if slots[i].present && slots[i].va != 0u64 {
+            state_heap_free(mut st, slots[i].va)
+        }
+    }
+}
+
+priv fn builder_entry_from_base(
+    mut st: UrlmonHlinkState,
+    base: u64,
+) -> UriBuilderEntry needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } fails { HrError } {
+    if base == 0u64 {
+        return UriBuilderEntry {
+            refs: 1u32
+            base_uri: 0u64
+            original_flags: 0u32
+            slots: empty_builder_slots()
+            modified: 0u32
+            has_base_port: false
+            base_port: 0u32
+            has_port: WIN32_FALSE
+            port: 0u32
+        }
+    }
+    let .Some(parsed) = uri_native_clone(st, base) else { fail .Hr(E_NOTIMPL) }
+    let slots = empty_builder_slots()
+    let props: [u32; 7] = [
+        URI_PROPERTY_FRAGMENT, URI_PROPERTY_HOST, URI_PROPERTY_PASSWORD,
+        URI_PROPERTY_PATH, URI_PROPERTY_QUERY, URI_PROPERTY_SCHEME_NAME, URI_PROPERTY_USER_NAME,
+    ]
+    for i in 0u64..7u64 {
+        let p = props[i]
+        if parsed_uri_string_prop(parsed, p) is .Some(val) {
+            let .Some(slot) = alloc_builder_slot_str(mut st, val) else {
+                free_builder_slots(mut st, slots)
+                fail .Hr(E_OUTOFMEMORY)
+            }
+            slots[p.to_u64()] = move slot
+        }
+    }
+    call_com_add_ref(mut st, base)
+    let has_bp = parsed.port.is_some()
+    let bp = parsed.port ?? 0u32
+    UriBuilderEntry {
+        refs: 1u32
+        base_uri: base
+        original_flags: parsed.create_flags
+        slots: move slots
+        modified: 0u32
+        has_base_port: has_bp
+        base_port: bp
+        has_port: WIN32_FALSE
+        port: bp
+    }
+}
+
+priv fn builder_prop_opt(slots: [BuilderStrSlot], prop: u32) -> Option<str> {
+    let idx = prop.to_u64()
+    if idx < slots.len() && slots[idx].present { .Some(slots[idx].text.clone()) } else { .None }
+}
+
+priv fn has_bad_userinfo_byte(s: str, known: bool) -> bool {
+    if contains_byte(s, '@') || contains_byte(s, '/') || contains_byte(s, '?') || contains_byte(s, '#') {
+        return true
+    }
+    known && (contains_byte(s, '\\') || !valid_percent_escapes(s))
+}
+
+priv fn builder_assemble(e: UriBuilderEntry, flags: u32) -> ParsedUri fails { HrError } {
+    let scheme_name = builder_prop_opt(e.slots.view_of(), URI_PROPERTY_SCHEME_NAME)
+    match scheme_name {
+        .Some(name) if name != "*" && !is_valid_scheme_str(name) => fail .Hr(INET_E_INVALID_URL)
+        .None if (flags & URI_CREATE_ALLOW_RELATIVE) == 0u32 => fail .Hr(INET_E_INVALID_URL)
+        _ => {}
+    }
+    let scheme = match scheme_name {
+        .Some(name) => scheme_from_name(name)
+        .None => URL_SCHEME_UNKNOWN
+    }
+    let known = scheme != URL_SCHEME_UNKNOWN
+    let user_name = builder_prop_opt(e.slots.view_of(), URI_PROPERTY_USER_NAME)
+    let password = builder_prop_opt(e.slots.view_of(), URI_PROPERTY_PASSWORD)
+    if scheme == URL_SCHEME_FILE && (user_name.is_some() || password.is_some()) {
+        fail .Hr(INET_E_INVALID_URL)
+    }
+    if user_name is .Some(u) {
+        if contains_byte(u, ':') || has_bad_userinfo_byte(u, known) { fail .Hr(INET_E_INVALID_URL) }
+    }
+    if password is .Some(p) {
+        if has_bad_userinfo_byte(p, known) { fail .Hr(INET_E_INVALID_URL) }
+    }
+    let host = builder_prop_opt(e.slots.view_of(), URI_PROPERTY_HOST)
+    if host is .Some(name) {
+        if contains_byte(name, '/') || contains_byte(name, '?') || contains_byte(name, '#')
+            || contains_byte(name, '@') || (known && contains_byte(name, '\\'))
+        {
+            fail .Hr(INET_E_INVALID_URL)
+        }
+        if is_valid_ipv6(name) {
+            host = .Some("[$name]")
+        } else if contains_byte(name, '[') || contains_byte(name, ']') {
+            let valid_b = name.starts_with("[") && name.ends_with("]") && name.len() >= 2u64
+                && is_valid_ipv6(name[1u64..(name.len() - 1u64)])
+            if !valid_b { fail .Hr(INET_E_INVALID_URL) }
+        }
+    }
+    let explicit_port: Option<u32> = if (e.modified & (1u32 << URI_PROPERTY_PORT)) == 0u32 {
+        if e.has_base_port { .Some(e.base_port) } else { .None }
+    } else if e.has_port != WIN32_FALSE {
+        .Some(e.port)
+    } else {
+        .None
+    }
+    let has_authority = host.is_some() || explicit_port.is_some()
+        || (scheme_name.is_some() && (user_name.is_some() || password.is_some() || scheme == URL_SCHEME_FILE))
+    let path: str = builder_prop_opt(e.slots.view_of(), URI_PROPERTY_PATH) ?? ""
+    let query = builder_prop_opt(e.slots.view_of(), URI_PROPERTY_QUERY)
+    let fragment = builder_prop_opt(e.slots.view_of(), URI_PROPERTY_FRAGMENT)
+    if contains_byte(path, '?') || (scheme != URL_SCHEME_FILE && contains_byte(path, '#')) {
+        fail .Hr(INET_E_INVALID_URL)
+    }
+    if known && scheme != URL_SCHEME_FILE {
+        if !valid_percent_escapes(path)
+            || ((flags & URI_CREATE_NO_CANONICALIZE) != 0u32 && contains_byte(path, '\\'))
+        {
+            fail .Hr(INET_E_INVALID_URL)
+        }
+    }
+    if scheme == URL_SCHEME_FILE && (flags & URI_CREATE_FILE_USE_DOS_PATH) != 0u32 {
+        if contains_byte(path, '<') || contains_byte(path, '>') || contains_byte(path, '"') {
+            fail .Hr(INET_E_INVALID_URL)
+        }
+    }
+    if query is .Some(q) {
+        if contains_byte(q, '#') { fail .Hr(INET_E_INVALID_URL) }
+        if known && (flags & URI_CREATE_NO_DECODE_EXTRA_INFO) == 0u32 && !valid_percent_escapes(q) {
+            fail .Hr(INET_E_INVALID_URL)
+        }
+    }
+    if fragment is .Some(f) {
+        if known && (flags & URI_CREATE_NO_DECODE_EXTRA_INFO) == 0u32 && !valid_percent_escapes(f) {
+            fail .Hr(INET_E_INVALID_URL)
+        }
+    }
+    if has_authority && !path.starts_with("/") {
+        if !path.is_empty() || ((flags & URI_CREATE_NO_CANONICALIZE) == 0u32 && scheme != URL_SCHEME_WILDCARD) {
+            path = "/$path"
+        }
+    }
+    let parts = UriComponents {
+        scheme_name: move scheme_name
+        user_name: move user_name
+        password: move password
+        host: move host
+        explicit_port
+        path: move path
+        query: move query
+        fragment: move fragment
+        has_authority
+    }
+    let raw = uri_comp_serialize(parts, false)
+    compose_parsed_uri(move parts, raw, flags)
+}
+
+priv fn builder_build(
+    mut st: UrlmonHlinkState,
+    this: u64,
+    requested: u32,
+    builder_flags: u32,
+    encoding_mask: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    let .Some(e) = st.uri_builders.remove(this) else { return E_INVALIDARG }
+    if encoding_mask != 0u32 && (e.base_uri == 0u64 || e.modified != 0u32) {
+        st.uri_builders.insert(this, move e)
+        return E_NOTIMPL
+    }
+    let flags: u32 = if (builder_flags & BUILDER_USE_ORIGINAL_FLAGS) != 0u32 && e.base_uri != 0u64 {
+        e.original_flags
+    } else if conflicting_create_flags(requested) {
+        st.uri_builders.insert(this, move e)
+        return E_INVALIDARG
+    } else {
+        normalized_create_flags(requested)
+    }
+    if e.modified == 0u32 && e.base_uri != 0u64 && e.original_flags == flags {
+        let base = e.base_uri
+        st.uri_builders.insert(this, move e)
+        call_com_add_ref(mut st, base)
+        wr_u64(out_va, base)
+        return S_OK
+    }
+    let parsed = builder_assemble(e, flags) catch {
+        HrError.Hr(hr) => {
+            st.uri_builders.insert(this, move e)
+            return hr
+        }
+    }
+    st.uri_builders.insert(this, move e)
+    new_uri_obj(mut st, move parsed, out_va)
+}
+
+priv fn builder_get_str(st: UrlmonHlinkState, this: u64, prop: u32, len_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if len_va == 0u64 || out_va == 0u64 {
+        if len_va != 0u64 { wr_u32(len_va, 0u32) }
+        write_null_out(out_va)
+        return E_POINTER
+    }
+    let .Some(e) = st.uri_builders.get_view(this) else { return E_INVALIDARG }
+    let idx = prop.to_u64()
+    if idx < e.slots.len() && e.slots[idx].present {
+        wr_u32(len_va, e.slots[idx].unit_len)
+        wr_u64(out_va, e.slots[idx].va)
+        S_OK
+    } else {
+        wr_u32(len_va, 0u32)
+        wr_u64(out_va, 0u64)
+        S_FALSE
+    }
+}
+
+priv fn builder_set_str(mut st: UrlmonHlinkState, this: u64, prop: u32, input_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if prop == URI_PROPERTY_HOST && input_va == 0u64 { return E_INVALIDARG }
+    if prop == URI_PROPERTY_SCHEME_NAME && (input_va == 0u64 || rd_u16(input_va) == 0u16) {
+        return E_INVALIDARG
+    }
+    if !st.uri_builders.contains(this) { return E_INVALIDARG }
+    // Copy input before mutating/freeing existing slot (caller may pass our own getter buffer).
+    let has_new = input_va != 0u64
+    let units: Vec<u16> = []
+    if has_new {
+        let raw = read_wide_units_z(input_va, DEFAULT_MAX_STR_LEN)
+        if prop == URI_PROPERTY_FRAGMENT && (raw.is_empty() || raw[0] != 0x23u16) {
+            units.push(0x23u16)
+        } else if prop == URI_PROPERTY_QUERY && (raw.is_empty() || raw[0] != 0x3Fu16) {
+            units.push(0x3Fu16)
+        }
+        for i in 0u64..raw.len() { units.push(raw[i]) }
+    }
+    let new_slot: BuilderStrSlot = if has_new {
+        let .Some(s) = alloc_builder_slot_units(mut st, units.view_of()) else { return E_OUTOFMEMORY }
+        move s
+    } else {
+        BuilderStrSlot { present: false, va: 0u64, unit_len: 0u32, text: "" }
+    }
+    let .Some(e) = st.uri_builders.remove(this) else {
+        if new_slot.va != 0u64 { state_heap_free(mut st, new_slot.va) }
+        return E_INVALIDARG
+    }
+    let old_va = if e.slots[prop.to_u64()].present { e.slots[prop.to_u64()].va } else { 0u64 }
+    e.slots[prop.to_u64()] = move new_slot
+    e.modified = e.modified | (1u32 << prop)
+    st.uri_builders.insert(this, move e)
+    if old_va != 0u64 { state_heap_free(mut st, old_va) }
+    S_OK
+}
+
+priv fn builder_release(mut st: UrlmonHlinkState, this: u64) -> u64 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let .Some(e) = st.uri_builders.remove(this) else { return 0u64 }
+    if e.refs <= 1u32 {
+        let base = e.base_uri
+        free_builder_slots(mut st, e.slots)
+        state_heap_free(mut st, this)
+        if base != 0u64 { call_com_release(mut st, base) }
+        0u64
+    } else {
+        let next = e.refs - 1u32
+        e.refs = next
+        st.uri_builders.insert(this, move e)
+        ret_u32(next)
+    }
+}
+
+pub fn dispatch_uri_builder_slot(
+    mut st: UrlmonHlinkState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let this = a.rcx
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 { return .Some(ret_i32(E_POINTER)) }
+            write_null_out(a.r8)
+            if !st.uri_builders.contains(this) { return .Some(ret_i32(E_INVALIDARG)) }
+            let .Some(iid) = rd_guid_opt(a.rdx) else { return .Some(ret_i32(E_POINTER)) }
+            if iid == IID_IUNKNOWN || iid == IID_IURIBUILDER {
+                let .Some(e) = st.uri_builders.remove(this) else { return .Some(ret_i32(E_INVALIDARG)) }
+                e.refs = wrap_add_u32(e.refs, 1u32)
+                st.uri_builders.insert(this, move e)
+                wr_u64(a.r8, this)
+                .Some(ret_i32(S_OK))
+            } else {
+                .Some(ret_i32(E_NOINTERFACE))
+            }
+        }
+        1u32 => {
+            let .Some(e) = st.uri_builders.remove(this) else { return .Some(0u64) }
+            let next = wrap_add_u32(e.refs, 1u32)
+            e.refs = next
+            st.uri_builders.insert(this, move e)
+            .Some(ret_u32(next))
+        }
+        2u32 => .Some(builder_release(mut st, this))
+        3u32 => .Some(ret_i32(builder_build(mut st, this, 0u32, BUILDER_USE_ORIGINAL_FLAGS, a.u32(1u64), a.r9)))
+        4u32 => {
+            let fl = a.u32(1u64)
+            let hr = if fl == 0xFFFF_FFFFu32 {
+                builder_build(mut st, this, 0u32, BUILDER_USE_ORIGINAL_FLAGS, a.u32(2u64), a.arg(4u64))
+            } else {
+                builder_build(mut st, this, fl, 0u32, a.u32(2u64), a.arg(4u64))
+            }
+            .Some(ret_i32(hr))
+        }
+        5u32 => .Some(ret_i32(builder_build(mut st, this, a.u32(1u64), a.u32(2u64), a.u32(3u64), a.arg(5u64))))
+        6u32 => {
+            if a.rdx == 0u64 { return .Some(ret_i32(E_POINTER)) }
+            let base = match st.uri_builders.get_view(this) { .Some(e) => e.base_uri, .None => 0u64 }
+            if base != 0u64 { call_com_add_ref(mut st, base) }
+            wr_u64(a.rdx, base)
+            .Some(ret_i32(S_OK))
+        }
+        7u32 => {
+            let base = a.rdx
+            let rep = builder_entry_from_base(mut st, base) catch {
+                HrError.Hr(hr) => return .Some(ret_i32(hr))
+            }
+            let .Some(old) = st.uri_builders.remove(this) else {
+                let rb = rep.base_uri
+                free_builder_slots(mut st, rep.slots)
+                if rb != 0u64 { call_com_release(mut st, rb) }
+                return .Some(ret_i32(E_INVALIDARG))
+            }
+            if old.base_uri == base {
+                st.uri_builders.insert(this, move old)
+                let rb = rep.base_uri
+                free_builder_slots(mut st, rep.slots)
+                if rb != 0u64 { call_com_release(mut st, rb) }
+                return .Some(ret_i32(S_OK))
+            }
+            rep.refs = old.refs
+            let old_base = old.base_uri
+            st.uri_builders.insert(this, move rep)
+            free_builder_slots(mut st, old.slots)
+            if old_base != 0u64 { call_com_release(mut st, old_base) }
+            .Some(ret_i32(S_OK))
+        }
+        8u32 => .Some(ret_i32(builder_get_str(st, this, URI_PROPERTY_FRAGMENT, a.rdx, a.r8)))
+        9u32 => .Some(ret_i32(builder_get_str(st, this, URI_PROPERTY_HOST, a.rdx, a.r8)))
+        10u32 => .Some(ret_i32(builder_get_str(st, this, URI_PROPERTY_PASSWORD, a.rdx, a.r8)))
+        11u32 => .Some(ret_i32(builder_get_str(st, this, URI_PROPERTY_PATH, a.rdx, a.r8)))
+        12u32 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 {
+                if a.rdx != 0u64 { wr_i32(a.rdx, WIN32_FALSE) }
+                if a.r8 != 0u64 { wr_u32(a.r8, 0u32) }
+                return .Some(ret_i32(E_POINTER))
+            }
+            let .Some(e) = st.uri_builders.get_view(this) else { return .Some(ret_i32(E_INVALIDARG)) }
+            wr_i32(a.rdx, e.has_port)
+            wr_u32(a.r8, e.port)
+            .Some(ret_i32(S_OK))
+        }
+        13u32 => .Some(ret_i32(builder_get_str(st, this, URI_PROPERTY_QUERY, a.rdx, a.r8)))
+        14u32 => .Some(ret_i32(builder_get_str(st, this, URI_PROPERTY_SCHEME_NAME, a.rdx, a.r8)))
+        15u32 => .Some(ret_i32(builder_get_str(st, this, URI_PROPERTY_USER_NAME, a.rdx, a.r8)))
+        16u32 => .Some(ret_i32(builder_set_str(mut st, this, URI_PROPERTY_FRAGMENT, a.rdx)))
+        17u32 => .Some(ret_i32(builder_set_str(mut st, this, URI_PROPERTY_HOST, a.rdx)))
+        18u32 => .Some(ret_i32(builder_set_str(mut st, this, URI_PROPERTY_PASSWORD, a.rdx)))
+        19u32 => .Some(ret_i32(builder_set_str(mut st, this, URI_PROPERTY_PATH, a.rdx)))
+        20u32 => {
+            let .Some(e) = st.uri_builders.remove(this) else { return .Some(ret_i32(E_INVALIDARG)) }
+            e.has_port = a.i32(1u64)
+            e.port = a.u32(2u64)
+            e.modified = e.modified | (1u32 << URI_PROPERTY_PORT)
+            st.uri_builders.insert(this, move e)
+            .Some(ret_i32(S_OK))
+        }
+        21u32 => .Some(ret_i32(builder_set_str(mut st, this, URI_PROPERTY_QUERY, a.rdx)))
+        22u32 => .Some(ret_i32(builder_set_str(mut st, this, URI_PROPERTY_SCHEME_NAME, a.rdx)))
+        23u32 => .Some(ret_i32(builder_set_str(mut st, this, URI_PROPERTY_USER_NAME, a.rdx)))
+        24u32 => {
+            let mask = a.u32(1u64)
+            let accepted: u32 = (1u32 << URI_PROPERTY_AUTHORITY) | (1u32 << URI_PROPERTY_DOMAIN)
+                | (1u32 << URI_PROPERTY_EXTENSION) | (1u32 << URI_PROPERTY_FRAGMENT)
+                | (1u32 << URI_PROPERTY_HOST) | (1u32 << URI_PROPERTY_PASSWORD)
+                | (1u32 << URI_PROPERTY_PATH) | (1u32 << URI_PROPERTY_PATH_AND_QUERY)
+                | (1u32 << URI_PROPERTY_QUERY) | (1u32 << URI_PROPERTY_USER_INFO)
+                | (1u32 << URI_PROPERTY_USER_NAME)
+            if (mask & (accepted ^ 0xFFFF_FFFFu32)) != 0u32 { return .Some(ret_i32(E_INVALIDARG)) }
+            let .Some(e) = st.uri_builders.remove(this) else { return .Some(ret_i32(E_INVALIDARG)) }
+            let to_free: Vec<u64> = []
+            for p in 0u32..=URI_PROPERTY_STRING_LAST {
+                if is_editable_uri_prop(p) && (mask & (1u32 << p)) != 0u32 {
+                    let idx = p.to_u64()
+                    if e.slots[idx].present && e.slots[idx].va != 0u64 {
+                        to_free.push(e.slots[idx].va)
+                    }
+                    e.slots[idx] = BuilderStrSlot { present: false, va: 0u64, unit_len: 0u32, text: "" }
+                    e.modified = e.modified | (1u32 << p)
+                }
+            }
+            st.uri_builders.insert(this, move e)
+            for va in to_free.view_of() { state_heap_free(mut st, va) }
+            .Some(ret_i32(S_OK))
+        }
+        25u32 => {
+            if a.rdx == 0u64 { return .Some(ret_i32(E_POINTER)) }
+            let .Some(e) = st.uri_builders.get_view(this) else { return .Some(ret_i32(E_INVALIDARG)) }
+            wr_i32(a.rdx, if e.modified != 0u32 { WIN32_TRUE } else { WIN32_FALSE })
+            .Some(ret_i32(S_OK))
+        }
+        _ => .None
+    }
+}
+
+pub fn urlmon_create_iuri_builder(
+    mut st: UrlmonHlinkState,
+    base: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    let entry = builder_entry_from_base(mut st, base) catch {
+        HrError.Hr(hr) => return hr
+    }
+    if !ensure_vtables(mut st) {
+        let rb = entry.base_uri
+        free_builder_slots(mut st, entry.slots)
+        if rb != 0u64 { call_com_release(mut st, rb) }
+        return E_OUTOFMEMORY
+    }
+    let va = alloc_com_1(mut st, st.vtables.builder)
+    if va == 0u64 {
+        let rb = entry.base_uri
+        free_builder_slots(mut st, entry.slots)
+        if rb != 0u64 { call_com_release(mut st, rb) }
+        return E_OUTOFMEMORY
+    }
+    st.uri_builders.insert(va, move entry)
+    wr_u64(out_va, va)
+    S_OK
+}
+
+pub fn dispatch_uri_factory_slot(
+    mut st: UrlmonHlinkState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let owner = sat_sub64(a.rcx, 8u64)
+    match slot {
+        0u32 => .Some(uri_qi(mut st, owner, a.rdx, a.r8))
+        1u32 => .Some(uri_add_ref(mut st, owner))
+        2u32 => .Some(uri_release(mut st, owner))
+        3u32 | 4u32 => {
+            if a.r9 == 0u64 { return .Some(ret_i32(E_POINTER)) }
+            if a.u32(1u64) != 0u32 || a.r8 != 0u64 {
+                write_null_out(a.r9)
+                return .Some(ret_i32(E_INVALIDARG))
+            }
+            let base = if slot == 4u32 { owner } else { 0u64 }
+            .Some(ret_i32(urlmon_create_iuri_builder(mut st, base, a.r9)))
+        }
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `urlmon/uri_ops.rs`
+// ---------------------------------------------------------------------------
+
+pub fn urlmon_wine_get_canonicalized_uri(
+    mut st: UrlmonHlinkState,
+    ptr: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = st.uris.remove(ptr) else { return 0u64 }
+    if e.canonical_wide_va != 0u64 {
+        let va = e.canonical_wide_va
+        st.uris.insert(ptr, move e)
+        return va
+    }
+    let text: str = match e.parsed.absolute_uri {
+        .Some(a) => a.clone()
+        .None => match e.parsed.display_uri {
+            .Some(d) => d.clone()
+            .None => e.parsed.raw_uri.clone()
+        }
+    }
+    let va = alloc_temp_wide(mut st, text)
+    e.canonical_wide_va = va
+    st.uris.insert(ptr, move e)
+    va
+}
+
+priv fn is_url_safe_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '-' || b == '.' || b == '_' || b == '~' || b == '!'
+        || b == '$' || b == '&' || b == '\'' || b == '(' || b == ')' || b == '*'
+        || b == '+' || b == ',' || b == ';' || b == '=' || b == ':' || b == '/'
+        || b == '?' || b == '#' || b == '[' || b == ']' || b == '@'
+}
+
+priv fn uri_ops_canonicalize(uri: ParsedUri, flags: u32) -> str {
+    let source = parsed_uri_canonical(uri)
+    if uri.has_authority && (flags & URL_DONT_SIMPLIFY) == 0u32 {
+        if uri.path is .Some(path) {
+            let qlen = match uri.query { .Some(q) => q.len(), .None => 0u64 }
+            let flen = match uri.fragment { .Some(f) => f.len(), .None => 0u64 }
+            let end = sat_sub64(source.len(), qlen + flen)
+            let start = sat_sub64(end, path.len())
+            if source.is_char_boundary(start) && source.is_char_boundary(end) && source[start..end] == path {
+                let norm = normalize_uri_path(uri.scheme, path)
+                let head = source[0u64..start]
+                let tail = source[end..source.len()]
+                source = "$head$norm$tail"
+            }
+        }
+    }
+    let unescape = (flags & URL_UNESCAPE_FLAG) != 0u32
+        && (flags & (URL_ESCAPE_UNSAFE | URL_ESCAPE_SPACES_ONLY | URL_ESCAPE_PERCENT)) == 0u32
+    let out = std.bytes.Bytes.with_capacity(source.len())
+    let n = source.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = source.byte(i)
+        if b == '%' && unescape && (i + 2u64) < n {
+            if hex_val(source.byte(i + 1u64)) is .Some(hi) {
+                if hex_val(source.byte(i + 2u64)) is .Some(lo) {
+                    let val = (hi << 4u8) | lo
+                    if val != 0u8 {
+                        out.push_byte(val)
+                        i += 3u64
+                        continue
+                    }
+                }
+            }
+        }
+        let escape = if b == '%' {
+            (flags & URL_ESCAPE_PERCENT) != 0u32
+        } else if b == ' ' {
+            (flags & URL_ESCAPE_SPACES_ONLY) != 0u32 && (flags & URL_ESCAPE_UNSAFE) == 0u32
+        } else {
+            (flags & URL_ESCAPE_UNSAFE) != 0u32 && b < 0x80u8 && !is_url_safe_byte(b)
+        }
+        if escape {
+            out.push_byte('%')
+            push_hex_byte(mut out, b)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    bytes_to_str_lossy(out.view_of())
+}
+
+priv fn uri_ops_parse_component(uri: ParsedUri, action: u32, flags: u32) -> str fails { HrError } {
+    let known_auth = uri.has_authority && uri.scheme != URL_SCHEME_FILE && uri.scheme != URL_SCHEME_UNKNOWN
+    match action {
+        PARSE_CANONICALIZE => uri_ops_canonicalize(uri, flags)
+        PARSE_FRIENDLY => parsed_uri_string_prop(uri, URI_PROPERTY_DISPLAY_URI) ?? ""
+        PARSE_ROOTDOCUMENT => {
+            if !known_auth { return "" }
+            let sc = match uri.scheme_name { .Some(s) => s, .None => "" }
+            let au = match uri.authority { .Some(a) => a, .None => "" }
+            "$sc://$au/"
+        }
+        PARSE_DOCUMENT => {
+            if !known_auth { return "" }
+            let can = parsed_uri_canonical(uri)
+            match find_byte(can, '#') {
+                .Some(i) => can[0u64..i].clone()
+                .None => move can
+            }
+        }
+        PARSE_PATH_FROM_URL => {
+            if uri.scheme != URL_SCHEME_FILE { fail .Hr(E_INVALIDARG) }
+            let path = match uri.path { .Some(p) => p, .None => "" }
+            let stripped: str = if path.starts_with("/") && is_dos_drive_path(path[1u64..path.len()]) {
+                path[1u64..path.len()].clone()
+            } else {
+                path.clone()
+            }
+            let dec = percent_decode(stripped.replace("/", "\\"))
+            let clean = std.bytes.Bytes.with_capacity(dec.len())
+            for i in 0u64..dec.len() {
+                let b = dec.byte(i)
+                if b == 0u8 { clean.push_str("%00") } else { clean.push_byte(b) }
+            }
+            let tail = bytes_to_str_lossy(clean.view_of())
+            match uri.host {
+                .Some(h) => {
+                    let unc = r"\\"
+                    "$unc$h$tail"
+                }
+                .None => move tail
+            }
+        }
+        PARSE_URL_FROM_PATH => parsed_uri_canonical(uri)
+        PARSE_SCHEMA => parsed_uri_string_prop(uri, URI_PROPERTY_SCHEME_NAME) ?? ""
+        PARSE_SITE => parsed_uri_string_prop(uri, URI_PROPERTY_HOST) ?? ""
+        PARSE_DOMAIN => parsed_uri_string_prop(uri, URI_PROPERTY_DOMAIN) ?? ""
+        PARSE_ANCHOR | PARSE_LOCATION => parsed_uri_string_prop(uri, URI_PROPERTY_FRAGMENT) ?? ""
+        PARSE_SECURITY_URL | PARSE_MIME | PARSE_SERVER | PARSE_SECURITY_DOMAIN => fail .Hr(E_FAIL)
+        _ => fail .Hr(E_NOTIMPL)
+    }
+}
+
+pub fn urlmon_private_parse_iuri(
+    st: UrlmonHlinkState,
+    uri_va: u64,
+    action: u32,
+    flags: u32,
+    out_va: u64,
+    capacity: u32,
+    written_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if written_va == 0u64 { return E_POINTER }
+    if uri_va == 0u64 || out_va == 0u64 {
+        wr_u32(written_va, 0u32)
+        return E_INVALIDARG
+    }
+    let .Some(parsed) = uri_native_clone(st, uri_va) else {
+        wr_u32(written_va, 0u32)
+        return E_NOTIMPL
+    }
+    let component = match try uri_ops_parse_component(parsed, action, flags) {
+        .Ok(t) => t.clone()
+        .Err(HrError.Hr(hr)) => {
+            wr_u32(written_va, 0u32)
+            if action == PARSE_PATH_FROM_URL && capacity != 0u32 { wr_u16(out_va, 0u16) }
+            return hr
+        }
+    }
+    let units = str_to_wunits(component)
+    if units.len() > 0xFFFF_FFFFu64 {
+        wr_u32(written_va, 0u32)
+        return E_OUTOFMEMORY
+    }
+    let count = low_u32(units.len())
+    wr_u32(written_va, count)
+    if count >= capacity && (capacity == 0u32 || action != PARSE_CANONICALIZE) {
+        return STRSAFE_E_INSUFFICIENT_BUFFER
+    }
+    let copy_n = min64(count.to_u64(), (capacity - 1u32).to_u64())
+    for i in 0u64..copy_n { wr_u16(out_va + i * 2u64, units[i]) }
+    wr_u16(out_va + copy_n * 2u64, 0u16)
+    if count >= capacity { STRSAFE_E_INSUFFICIENT_BUFFER } else { S_OK }
+}
+
+priv fn combine_registered(
+    mut st: UrlmonHlinkState,
+    base: str,
+    relative: str,
+    flags: u32,
+    out_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    let .Some(proto) = protocol_info(mut st, base) else { return .None }
+    let a_va = alloc_temp_wide(mut st, base)
+    let b_va = alloc_temp_wide(mut st, relative)
+    let res_cap: u64 = 2085u64
+    let res_va = state_heap_alloc(mut st, res_cap * 2u64 + 4u64, true)
+    if a_va == 0u64 || b_va == 0u64 || res_va == 0u64 {
+        state_heap_free(mut st, a_va)
+        state_heap_free(mut st, b_va)
+        state_heap_free(mut st, res_va)
+        call_com_release(mut st, proto)
+        return .None
+    }
+    let len_va = res_va + res_cap * 2u64
+    let args: [u64; 7] = [a_va, b_va, flags.to_u64(), res_va, res_cap, len_va, 0u64]
+    let raw_hr = call_com_raw(mut st, proto, 4u64, args)
+    call_com_release(mut st, proto)
+    state_heap_free(mut st, a_va)
+    state_heap_free(mut st, b_va)
+    let .Some(rv) = raw_hr else {
+        state_heap_free(mut st, res_va)
+        return .None
+    }
+    let hr = low_u32(rv).cast_signed()
+    let has_nul = for i in 0u64..res_cap {
+        if rd_u16(res_va + i * 2u64) == 0u16 { break true }
+    } else {
+        false
+    }
+    if hr < 0i32 || !has_nul {
+        state_heap_free(mut st, res_va)
+        return .None
+    }
+    let hr2 = urlmon_create_uri(mut st, res_va, URI_CREATE_ALLOW_RELATIVE, 0u64, out_va)
+    state_heap_free(mut st, res_va)
+    if hr2 >= 0i32 { .Some(hr2) } else { .None }
+}
+
+pub fn urlmon_private_combine_iuri(
+    mut st: UrlmonHlinkState,
+    base_va: u64,
+    rel_va: u64,
+    flags: u32,
+    out_va: u64,
+    extras: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    write_null_out(out_va)
+    if base_va == 0u64 || rel_va == 0u64 { return E_INVALIDARG }
+    let .Some(a) = uri_native_clone(st, base_va) else { return E_NOTIMPL }
+    let .Some(b) = uri_native_clone(st, rel_va) else { return E_NOTIMPL }
+    let create_flags = URI_CREATE_ALLOW_RELATIVE | URI_CREATE_ALLOW_IMPLICIT_FILE_SCHEME
+    if (flags & URL_DONT_SIMPLIFY) != 0u32 && (b.is_relative || (extras & COMBINE_URI_FORCE_FLAG_USE) != 0u64) {
+        create_flags = create_flags | URI_CREATE_NO_CANONICALIZE
+    }
+    if b.is_relative && (flags & URL_FILE_USE_PATHURL) != 0u32 {
+        create_flags = create_flags | URI_CREATE_FILE_USE_DOS_PATH
+    }
+    let result: str = if !b.is_relative {
+        b.raw_uri.clone()
+    } else {
+        let out = std.bytes.Bytes.new()
+        if a.scheme_name is .Some(sn) {
+            out.push_str(sn)
+            out.push_byte(':')
+        }
+        let use_b_auth = b.has_authority
+        let has_auth = if use_b_auth { b.has_authority } else { a.has_authority }
+        if has_auth {
+            out.push_str("//")
+            let auth_opt = if use_b_auth { clone_opt_str(b.authority) } else { clone_opt_str(a.authority) }
+            if auth_opt is .Some(au) { out.push_str(au) }
+        }
+        let base_path = match a.path { .Some(p) => p, .None => "" }
+        let rel_path = match b.path { .Some(p) => p, .None => "" }
+        let query = clone_opt_str(b.query)
+        if b.has_authority {
+            out.push_str(rel_path)
+        } else if rel_path.is_empty() {
+            out.push_str(base_path)
+            if query.is_none() { query = clone_opt_str(a.query) }
+        } else if rel_path.starts_with("/") {
+            if a.scheme == URL_SCHEME_FILE && base_path.starts_with("/")
+                && is_dos_drive_path(base_path[1u64..base_path.len()])
+            {
+                out.push_str(base_path[0u64..3u64])
+            }
+            out.push_str(rel_path)
+        } else {
+            if rfind_byte(base_path, '/') is .Some(slash) {
+                out.push_str(base_path[0u64..(slash + 1u64)])
+            } else if a.has_authority {
+                out.push_byte('/')
+            }
+            out.push_str(rel_path)
+        }
+        if query is .Some(q) { out.push_str(q) }
+        if b.fragment is .Some(f) { out.push_str(f) }
+        bytes_to_str_lossy(out.view_of())
+    }
+    create_uri_str(mut st, result, create_flags, out_va)
+}
+
+pub fn urlmon_combine_iuri(
+    mut st: UrlmonHlinkState,
+    base_va: u64,
+    rel_va: u64,
+    flags: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    write_null_out(out_va)
+    if base_va == 0u64 || rel_va == 0u64 { return E_INVALIDARG }
+    let .Some(a) = uri_native_clone(st, base_va) else { return E_NOTIMPL }
+    let .Some(b) = uri_native_clone(st, rel_va) else { return E_NOTIMPL }
+    if combine_registered(mut st, parsed_uri_canonical(a), parsed_uri_canonical(b), flags, out_va) is .Some(hr) {
+        return hr
+    }
+    urlmon_private_combine_iuri(mut st, base_va, rel_va, flags, out_va, 0u64)
+}
+
+pub fn urlmon_combine_url_ex(
+    mut st: UrlmonHlinkState,
+    base_va: u64,
+    rel_va: u64,
+    flags: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UrlmonHlinkHost } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    if rel_va == 0u64 { return E_UNEXPECTED }
+    if base_va == 0u64 { return E_INVALIDARG }
+    let .Some(parsed) = uri_native_clone(st, base_va) else { return E_NOTIMPL }
+    let rel_str = read_wide_z(rel_va)
+    if combine_registered(mut st, parsed_uri_canonical(parsed), rel_str, flags, out_va) is .Some(hr) {
+        return hr
+    }
+    let tmp_out = state_heap_alloc(mut st, 8u64, true)
+    if tmp_out == 0u64 { return E_OUTOFMEMORY }
+    let hr = create_uri_str(
+        mut st,
+        rel_str,
+        URI_CREATE_ALLOW_RELATIVE | URI_CREATE_ALLOW_IMPLICIT_FILE_SCHEME,
+        tmp_out,
+    )
+    let temp = rd_u64(tmp_out)
+    state_heap_free(mut st, tmp_out)
+    if hr < 0i32 { return hr }
+    let hr2 = urlmon_private_combine_iuri(mut st, base_va, temp, flags, out_va, COMBINE_URI_FORCE_FLAG_USE)
+    call_com_release(mut st, temp)
+    hr2
+}
