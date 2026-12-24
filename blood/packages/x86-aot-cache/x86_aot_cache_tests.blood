@@ -3705,7 +3705,10 @@ test "opt_region pack_image trims trailing B and pinned adjacent fallthrough tai
     let r_on = prewarm_code("trim_on", code, base, roots, po_on)?
     let r_skip = prewarm_code("trim_skip", code, base, roots, po_skip)?
     let r_skip_b4 = prewarm_code("trim_skip_b4", code, base, roots, po_skip_b4)?
-    assert r_off.stats.trimmed_tail_branches == 0u64
+    // Pinned `chain_entry_offset == 0` blocks trim adjacent tails even when `opt_region == false`.
+    assert r_off.stats.trimmed_tail_branches >= 1u64
+    assert r_off.stats.trimmed_tail_words >= 3u64
+    assert r_off.image.is_valid()
     assert r_skip.stats.trimmed_tail_branches == 0u64
     assert r_on.stats.trimmed_tail_branches >= 1u64
     assert r_on.stats.trimmed_tail_words >= 3u64
@@ -3924,4 +3927,476 @@ test "loader appends and registers per-bank 64 KiB LSE2 tails only when KNOB_BIT
         assert l_zc.lse2_handles[0u64] != h0 && l_zc.lse2_handles[1u64] != h1
         assert l_zc.region_size() == l_off.region_size() + (2u64 * AOT_LSE2_TAIL_BYTES)
     }
+}
+
+test "multi-hop FLAGLAZY_DEPTH liveness flags_dead_at_call and knobs digest isolation" {
+    assert FLAGLAZY_DEPTH == 6u32
+    let base: u64 = 0x1_4000_1000u64
+
+    // 5-hop jmp chain ending in `xor eax, eax; ret` (all flags killed at hop 5) vs `ret` (live).
+    //   0x00: add rax, rbx (48 01 D8); jmp +0 (EB 00)  [5 B]
+    //   0x05: mov r8, r9   (4D 89 C8); jmp +0 (EB 00)  [hop 1, 5 B]
+    //   0x0A: mov r8, r9   (4D 89 C8); jmp +0 (EB 00)  [hop 2, 5 B]
+    //   0x0F: mov r8, r9   (4D 89 C8); jmp +0 (EB 00)  [hop 3, 5 B]
+    //   0x14: mov r8, r9   (4D 89 C8); jmp +0 (EB 00)  [hop 4, 5 B]
+    //   0x19: xor eax, eax (31 C0);    ret    (C3)     [hop 5, 3 B]
+    let hop5_kill: [u8; 28] = [
+        0x48u8, 0x01u8, 0xD8u8, 0xEBu8, 0x00u8,
+        0x4Du8, 0x89u8, 0xC8u8, 0xEBu8, 0x00u8,
+        0x4Du8, 0x89u8, 0xC8u8, 0xEBu8, 0x00u8,
+        0x4Du8, 0x89u8, 0xC8u8, 0xEBu8, 0x00u8,
+        0x4Du8, 0x89u8, 0xC8u8, 0xEBu8, 0x00u8,
+        0x31u8, 0xC0u8, 0xC3u8,
+    ]
+    let hop5_live: [u8; 28] = [
+        0x48u8, 0x01u8, 0xD8u8, 0xEBu8, 0x00u8,
+        0x4Du8, 0x89u8, 0xC8u8, 0xEBu8, 0x00u8,
+        0x4Du8, 0x89u8, 0xC8u8, 0xEBu8, 0x00u8,
+        0x4Du8, 0x89u8, 0xC8u8, 0xEBu8, 0x00u8,
+        0x4Du8, 0x89u8, 0xC8u8, 0xEBu8, 0x00u8,
+        0x90u8, 0x90u8, 0xC3u8,
+    ]
+    // 2-cycle: `add rax, rbx; jmp +0; mov r8, r9; jmp -5` -> conservative FLAG_ALL (no infinite loop).
+    let cycle_code: [u8; 10] = [
+        0x48u8, 0x01u8, 0xD8u8, 0xEBu8, 0x00u8,
+        0x4Du8, 0x89u8, 0xC8u8, 0xEBu8, 0xFBu8,
+    ]
+    // Exceeds depth 6 (7 hops before kill) -> stays conservative FLAG_ALL.
+    let hop7_kill: [u8; 38] = [
+        0x48u8, 0x01u8, 0xD8u8, 0xEBu8, 0x00u8,
+        0x4Du8, 0x89u8, 0xC8u8, 0xEBu8, 0x00u8,
+        0x4Du8, 0x89u8, 0xC8u8, 0xEBu8, 0x00u8,
+        0x4Du8, 0x89u8, 0xC8u8, 0xEBu8, 0x00u8,
+        0x4Du8, 0x89u8, 0xC8u8, 0xEBu8, 0x00u8,
+        0x4Du8, 0x89u8, 0xC8u8, 0xEBu8, 0x00u8,
+        0x4Du8, 0x89u8, 0xC8u8, 0xEBu8, 0x00u8,
+        0x31u8, 0xC0u8, 0xC3u8,
+    ]
+    let po_pin = PrewarmOptions.default()
+    po_pin.jit = runner_aot_jit_opts()
+    assert po_pin.effective_flags_dead_at_call()
+    assert !PrewarmOptions.default().effective_flags_dead_at_call()
+
+    let cfg_pin = make_compile_config(po_pin, base, base, 64u64)
+    let spans5: [CodeSpan; 1] = [CodeSpan { rva_start: 0u64, rva_end: hop5_kill.len(), data_off: 0u64 }]
+    let empty_pdata: [PdataRange; 0] = []
+    let empty_skip: [u64; 0] = []
+    let b0_k = decode_slice_block(hop5_kill, base, 16u32, 64u32)?
+    assert compute_exit_live_flags(hop5_kill, spans5, empty_pdata, cfg_pin, .None, empty_skip, b0_k.view_of()) == 0u8
+    let b0_l = decode_slice_block(hop5_live, base, 16u32, 64u32)?
+    assert compute_exit_live_flags(hop5_live, spans5, empty_pdata, cfg_pin, .None, empty_skip, b0_l.view_of()) == x86_jit.FLAG_ALL
+
+    // Hooking hop 3 stops backward scan conservatively at FLAG_ALL.
+    let hook3: [u64; 1] = [base + 0x0Fu64]
+    assert compute_exit_live_flags(hop5_kill, spans5, empty_pdata, cfg_pin, .None, hook3, b0_k.view_of()) == x86_jit.FLAG_ALL
+
+    // `.pdata` boundary before hop 5 stops scan conservatively at FLAG_ALL.
+    let pd_split: [PdataRange; 2] = [
+        PdataRange { begin_rva: 0u32, end_rva: 0x19u32, root_rva: 0u32 },
+        PdataRange { begin_rva: 0x19u32, end_rva: 0x1Cu32, root_rva: 0x19u32 },
+    ]
+    assert compute_exit_live_flags(hop5_kill, spans5, pd_split, cfg_pin, .Some(0u32), empty_skip, b0_k.view_of()) == x86_jit.FLAG_ALL
+    let pd_same: [PdataRange; 1] = [PdataRange { begin_rva: 0u32, end_rva: 0x1Cu32, root_rva: 0u32 }]
+    assert compute_exit_live_flags(hop5_kill, spans5, pd_same, cfg_pin, .Some(0u32), empty_skip, b0_k.view_of()) == 0u8
+
+    // Cycle -> FLAG_ALL.
+    let spans_c: [CodeSpan; 1] = [CodeSpan { rva_start: 0u64, rva_end: cycle_code.len(), data_off: 0u64 }]
+    let b0_c = decode_slice_block(cycle_code, base, 16u32, 64u32)?
+    assert compute_exit_live_flags(cycle_code, spans_c, empty_pdata, cfg_pin, .None, empty_skip, b0_c.view_of()) == x86_jit.FLAG_ALL
+
+    // 7 hops exceeds FLAGLAZY_DEPTH=6 -> FLAG_ALL.
+    let spans7: [CodeSpan; 1] = [CodeSpan { rva_start: 0u64, rva_end: hop7_kill.len(), data_off: 0u64 }]
+    let b0_7 = decode_slice_block(hop7_kill, base, 16u32, 64u32)?
+    assert compute_exit_live_flags(hop7_kill, spans7, empty_pdata, cfg_pin, .None, empty_skip, b0_7.view_of()) == x86_jit.FLAG_ALL
+
+    // `flags_dead_at_call`: `add rax, rbx; call +0; ret` (plus unpinned mode & knob digest).
+    let call_code: [u8; 9] = [0x48u8, 0x01u8, 0xD8u8, 0xE8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8]
+    let spans_call: [CodeSpan; 1] = [CodeSpan { rva_start: 0u64, rva_end: call_code.len(), data_off: 0u64 }]
+    let b0_call = decode_slice_block(call_code, base, 16u32, 64u32)?
+    assert compute_exit_live_flags(call_code, spans_call, empty_pdata, cfg_pin, .None, empty_skip, b0_call.view_of()) == 0u8
+    let hook_callee: [u64; 1] = [base + 8u64]
+    assert compute_exit_live_flags(call_code, spans_call, empty_pdata, cfg_pin, .None, hook_callee, b0_call.view_of()) == x86_jit.FLAG_ALL
+
+    let po_pin_strict = PrewarmOptions.default()
+    po_pin_strict.jit = runner_aot_jit_opts()
+    po_pin_strict.flags_dead_at_call_override = .Some(false)
+    let cfg_strict = make_compile_config(po_pin_strict, base, base, 64u64)
+    assert compute_exit_live_flags(call_code, spans_call, empty_pdata, cfg_strict, .None, empty_skip, b0_call.view_of()) == x86_jit.FLAG_ALL
+
+    // Unpinned default keeps FLAG_ALL; setting `flags_dead_at_call = true` enables it and changes `[63:39]` only.
+    let po_unpin_off = PrewarmOptions.default()
+    let po_unpin_on = PrewarmOptions.default()
+    po_unpin_on.flags_dead_at_call = true
+    let cfg_uo = make_compile_config(po_unpin_off, base, base, 64u64)
+    let cfg_un = make_compile_config(po_unpin_on, base, base, 64u64)
+    assert compute_exit_live_flags(call_code, spans_call, empty_pdata, cfg_uo, .None, empty_skip, b0_call.view_of()) == x86_jit.FLAG_ALL
+    assert compute_exit_live_flags(call_code, spans_call, empty_pdata, cfg_un, .None, empty_skip, b0_call.view_of()) == 0u8
+    assert compute_exit_live_flags(hop5_kill, spans5, empty_pdata, cfg_un, .None, empty_skip, b0_k.view_of()) == 0u8
+
+    // Code-size reduction on actual prewarm (`call_code` and `hop5_kill`).
+    let no_roots: [u64; 0] = []
+    let r_call_off = prewarm_code("call_off", call_code, base, no_roots, po_pin_strict)?
+    let r_call_on = prewarm_code("call_on", call_code, base, no_roots, po_pin)?
+    assert r_call_on.image.blocks[0u64].words < r_call_off.image.blocks[0u64].words
+    assert r_call_on.key.knobs != r_call_off.key.knobs
+    assert (r_call_on.key.knobs & aot_format.KNOB_EXPLICIT_MASK) == (r_call_off.key.knobs & aot_format.KNOB_EXPLICIT_MASK)
+    assert mix_prewarm_flags_dead_knobs(encode_jit_knobs(po_pin_strict.jit, .Base, false), po_pin_strict) == r_call_off.key.knobs
+    // Default runner prewarm key still matches `module_key_for_code` (so `port-runner` lookups hit).
+    assert r_call_on.key == module_key_for_code(call_code, base, po_pin.jit, 0u64)
+
+    let po_ret_on = PrewarmOptions.default()
+    po_ret_on.jit = runner_aot_jit_opts()
+    po_ret_on.flags_dead_at_ret = true
+    let cfg_ret = make_compile_config(po_ret_on, base, base, 64u64)
+    assert compute_exit_live_flags(hop5_live, spans5, empty_pdata, cfg_ret, .None, empty_skip, b0_l.view_of()) == 0u8
+    let r_ret_on = prewarm_code("ret_on", hop5_live, base, no_roots, po_ret_on)?
+    assert r_ret_on.key.knobs != r_call_on.key.knobs
+
+    let r_uo = prewarm_code("uo", call_code, base, no_roots, po_unpin_off)?
+    let r_un = prewarm_code("un", call_code, base, no_roots, po_unpin_on)?
+    assert r_un.image.blocks[0u64].words < r_uo.image.blocks[0u64].words
+    assert r_un.key.knobs != r_uo.key.knobs
+    assert (r_un.key.knobs & aot_format.KNOB_EXPLICIT_MASK) == (r_uo.key.knobs & aot_format.KNOB_EXPLICIT_MASK)
+
+    let r_h5_k = prewarm_code("h5k", hop5_kill, base, no_roots, po_pin)?
+    let r_h5_l = prewarm_code("h5l", hop5_live, base, no_roots, po_pin)?
+    // Exact 9-word (36 B) dead-flag spill elimination (4x `cset`+`strb` + `strb` pfv).
+    assert r_call_on.image.blocks[0u64].words + 9u32 == r_call_off.image.blocks[0u64].words
+    assert r_un.image.blocks[0u64].words + 9u32 == r_uo.image.blocks[0u64].words
+    assert r_h5_k.image.blocks[0u64].words + 9u32 == r_h5_l.image.blocks[0u64].words
+    assert r_ret_on.image.blocks[0u64].words + 9u32 == r_h5_l.image.blocks[0u64].words
+
+    // `opt_region` side-exit refinement: when fallthrough is inside the region (ending in `ret`
+    // which keeps flags live) and taken exits to a block that kills all flags (or calls), `b0`'s
+    // external side exit drops to `0` instead of `FLAG_ALL`.
+    //   0x00: add rax, rbx (48 01 D8); cmp rax, rcx (48 39 C8); je +1 (74 01)  [8 B]
+    //   0x08: ret (C3)                                                         [1 B, merged into region]
+    //   0x09: mov r8, r9 (4D 89 C8); xor eax, eax (31 C0); ret (C3)            [6 B, kills flags]
+    let opt_side: [u8; 15] = [
+        0x48u8, 0x01u8, 0xD8u8, 0x48u8, 0x39u8, 0xC8u8, 0x74u8, 0x01u8,
+        0xC3u8,
+        0x4Du8, 0x89u8, 0xC8u8, 0x31u8, 0xC0u8, 0xC3u8,
+    ]
+    let po_opt_on = PrewarmOptions.default()
+    po_opt_on.jit = runner_aot_jit_opts_with_flags(RunnerAotFlags { lse2_tso: false, opt_region: true })
+    let cfg_opt = make_compile_config(po_opt_on, base, base, opt_side.len())
+    let sp_opt: [CodeSpan; 1] = [CodeSpan { rva_start: 0u64, rva_end: opt_side.len(), data_off: 0u64 }]
+    let entry_opt = decode_slice_block(opt_side, base, 16u32, 64u32)?
+    let fall_opt = decode_slice_block(opt_side[8u64..opt_side.len()], base + 8u64, 16u32, 64u32)?
+    let cands_only_fall: [x86_jit.RegionBlock; 1] = [x86_jit.RegionBlock {
+        entry_rip: base + 8u64
+        insns: move fall_opt
+        exit_live_flags: x86_jit.FLAG_ALL
+        is_leaf_callee: false
+    }]
+    let reg = x86_jit.build_forward_region(entry_opt.view_of(), cands_only_fall, 0u64, empty_skip, x86_jit.FLAG_ALL)
+    assert reg.blocks.len() == 2u64
+    refine_region_side_exit_liveness(opt_side, sp_opt, empty_pdata, cfg_opt, .None, empty_skip, mut reg)
+    assert reg.blocks[0u64].exit_live_flags == 0u8
+    assert reg.blocks[1u64].exit_live_flags == x86_jit.FLAG_ALL
+    assert reg.exit_live_flags == x86_jit.FLAG_ALL
+}
+
+test "unpinned and pinned flags_dead_at_call prewarm_code_parallel determinism 1 == 4 == 8" {
+    let stride: u64 = 16u64
+    let count: u64 = 600u64
+    let code: Vec<u8> = Vec.filled(count * stride, 0xCCu8)
+    let roots: Vec<u64> = Vec.with_capacity(count)
+    let base: u64 = 0x1_4002_0000u64
+    let pat: [u8; 9] = [0x48u8, 0x01u8, 0xD8u8, 0xE8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8]
+    for i in 0u64..count {
+        let off = i * stride
+        roots.push(base + off)
+        for j in 0u64..pat.len() { code[off + j] = pat[j] }
+    }
+    provide { std.tasks.PoolTasks } {
+        let o1 = PrewarmOptions.default()
+        o1.flags_dead_at_call = true
+        o1.threads = 1u32
+        let o4 = PrewarmOptions.default()
+        o4.flags_dead_at_call = true
+        o4.threads = 4u32
+        let o8 = PrewarmOptions.default()
+        o8.flags_dead_at_call = true
+        o8.threads = 8u32
+        let r1 = prewarm_code_parallel("det_fdc", code.view_of(), base, roots.view_of(), o1)?
+        let r4 = prewarm_code_parallel("det_fdc", code.view_of(), base, roots.view_of(), o4)?
+        let r8 = prewarm_code_parallel("det_fdc", code.view_of(), base, roots.view_of(), o8)?
+        assert_bytes_eq(r1.bytes.view_of(), r4.bytes.view_of())
+        assert_bytes_eq(r1.bytes.view_of(), r8.bytes.view_of())
+    }
+}
+
+test "non-opt_region pinned tail trim skips unpinned and loader emits NOP for adjacent pinned B" {
+    let base: u64 = 0x1_4000_3000u64
+    let code: [u8; 13] = [
+        0x48u8, 0x83u8, 0xC0u8, 0x01u8, // add rax, 1
+        0x48u8, 0x83u8, 0xC0u8, 0x02u8, // add rax, 2
+        0x48u8, 0x83u8, 0xC0u8, 0x03u8, // add rax, 3
+        0xC3u8,                         // ret
+    ]
+    let roots: [u64; 1] = [base]
+    let po_unpin = PrewarmOptions.default()
+    po_unpin.jit.max_insns = 1u32
+    let r_unpin = prewarm_code("unpin_notrim", code, base, roots, po_unpin)?
+    assert r_unpin.stats.trimmed_tail_branches == 0u64
+
+    let po_pin = PrewarmOptions.default()
+    po_pin.jit = runner_aot_jit_opts()
+    assert !po_pin.jit.opt_region
+    po_pin.jit.max_insns = 1u32
+    let r_pin = prewarm_code("pin_trim", code, base, roots, po_pin)?
+    assert r_pin.stats.trimmed_tail_branches == 3u64
+    assert r_pin.stats.trimmed_tail_words == 15u64
+    assert r_pin.image.is_valid()
+
+    provide { port_guest_mem.GuestMemSys } {
+        if !port_guest_mem.jit_probe_writable() {
+            return
+        }
+        let loaded = load_bytes(r_pin.bytes.view_of(), StubBindings.empty(), LoaderOptions.default())?
+        defer { let _ = try loaded.destroy() }
+        let (stk_pg, stk_len) = alloc_rw_page()?
+        defer { let _ = try port_guest_mem.vm_free(stk_pg, stk_len) }
+        let sent: u64 = 0xDEAD_BEEF_1111_2222u64
+        let rsp0 = stk_pg + stk_len - 0x100u64
+        port_guest_mem.wr_u64(rsp0, sent)?
+        let tcpu = x86_cpu.Cpu.new()
+        tcpu.rip = base
+        tcpu.write_gpr(.RSP, rsp0)
+        let tr = loaded.run(mut tcpu, sent, 64u64)?
+        assert tr.stop == .Returned
+        assert tcpu.gpr[x86_cpu.GPR_RAX] == 6u64
+
+        // Non-opt_region pinned adjacent `B .+4` link is patched to `ARM64_NOP`.
+        let sb_ref = x86_jit.emit_pinned_stub_bank_words(aot_format.BUILD_VBASE)?
+        let adj_img = aot_format.Image.new()
+        adj_img.stubs = pinned_stub_offs(sb_ref.offs)
+        let stub_sz = aot_format.AOT_STUBS_BYTES.to_u32()
+        adj_img.code = [0x9100_0673u32, 0x1400_0001u32, 0xD65F_03C0u32]
+        adj_img.code_words_len = 3u64
+        adj_img.blocks = [
+            aot_format.BlockEnt { ip: base, code_off: stub_sz, cold_off: stub_sz + 8u32, words: 2u32, main: 2u32, guest: 4u32, link_lo: 0u32, link_n: 1u32 },
+            aot_format.BlockEnt { ip: base + 4u64, code_off: stub_sz + 8u32, cold_off: stub_sz + 12u32, words: 1u32, main: 1u32, guest: 4u32 },
+        ]
+        adj_img.links = [
+            aot_format.LinkEnt { site_off: stub_sz + 4u32, fallback_off: stub_sz + 8u32, cond_off: aot_format.NO_COND_OFF, target: base + 4u64 },
+        ]
+        let pin_key = module_key_for_code(b"\x90", base, runner_aot_jit_opts(), 19u64)
+        assert !aot_format.knob_bit_set(pin_key.knobs, KNOB_BIT_OPT_REGION)
+        let lopts = LoaderOptions.default()
+        lopts.chain_entry_offset = 16u32
+        let la = load_image("adj_pin_nop", pin_key, 9u32, adj_img, StubBindings.empty(), lopts)?
+        defer { let _ = try la.destroy() }
+        assert la.lookup(base + 4u64) == la.lookup_chain(base + 4u64) // auto-overridden to 0 for pinned
+        assert port_guest_mem.rd_u32(la.region_base() + aot_format.AOT_STUBS_BYTES + 4u64)? == aot_format.ARM64_NOP
+    }
+}
+
+test "disk AOT loader stamps APFT PIC fast-thunk table in bank 0 for standard and zero-copy paths" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        if !port_guest_mem.jit_probe_writable() {
+            return
+        }
+        let base: u64 = 0x1_4000_5000u64
+        let code: [u8; 6] = [0xB8u8, 0x2Au8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8]
+        let no_roots: [u64; 0] = []
+        let po_pin = PrewarmOptions.default()
+        po_pin.jit = runner_aot_jit_opts()
+        let pre_pin = prewarm_code("apft_pin", code, base, no_roots, po_pin)?
+        let pre_unpin = prewarm_code("apft_unpin", code, base, no_roots, PrewarmOptions.default())?
+
+        let l_std = load_bytes(pre_pin.bytes.view_of(), StubBindings.empty(), LoaderOptions.default())?
+        let ft_base_std = l_std.fast_thunk_code_base()
+        assert ft_base_std == l_std.region_base()
+        assert ft_base_std != 0u64
+        let hdr_addr = ft_base_std + x86_jit.STATIC_FAST_THUNK_BANK_OFF.to_u64()
+        assert port_guest_mem.rd_u32(hdr_addr)? == x86_jit.STATIC_FAST_THUNK_MAGIC
+        let tid_va = x86_jit.read_static_fast_thunk_addr(ft_base_std, .GetCurrentThreadId)
+        assert tid_va > hdr_addr && tid_va < ft_base_std + x86_jit.STATIC_FAST_THUNK_END_OFF.to_u64()
+        assert port_guest_mem.rd_u32(ft_base_std + x86_jit.STATIC_FAST_THUNK_END_OFF.to_u64())? == ARM64_BRK_UNBOUND
+        l_std.destroy()?
+        assert l_std.fast_thunk_code_base() == 0u64
+
+        // Zero-copy mapped path also stamps APFT table in bank 0.
+        let tmp = std.r#test.TempDir.with_prefix("x86_aot_apft_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = AotStore.new(tmp.path())?
+        let p = store.save_prewarmed(pre_pin)?
+        let lopts = LoaderOptions.default()
+        lopts.chain_entry_offset = 16u32
+        let l_zc = store.load_file_zero_copy(p, StubBindings.empty(), lopts)?
+        defer { let _ = try l_zc.destroy() }
+        assert l_zc.fast_thunk_code_base() == l_zc.region_base()
+        assert port_guest_mem.rd_u32(l_zc.fast_thunk_code_base() + x86_jit.STATIC_FAST_THUNK_BANK_OFF.to_u64())? == x86_jit.STATIC_FAST_THUNK_MAGIC
+        assert l_zc.lookup(base) == l_zc.lookup_chain(base)
+
+        // Unpinned image does not stamp APFT table.
+        let l_unpin = load_bytes(pre_unpin.bytes.view_of(), StubBindings.empty(), LoaderOptions.default())?
+        defer { let _ = try l_unpin.destroy() }
+        assert l_unpin.fast_thunk_code_base() == 0u64
+    }
+}
+
+test "load_file_zero_copy_verified samples clears writable pending flag skips read-only and rejects mismatch" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        if !port_guest_mem.jit_probe_writable() {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("x86_aot_lzv_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = AotStore.new(std.path.join(tmp.path(), "cache"))?
+        let base: u64 = 0x1_4000_7000u64
+        let code: [u8; 16] = [
+            0x48u8, 0x01u8, 0xD8u8, 0x48u8, 0x39u8, 0xC8u8, 0x74u8, 0x03u8,
+            0x31u8, 0xC0u8, 0xC3u8,
+            0xB8u8, 0x01u8, 0x00u8, 0x00u8, 0xC3u8,
+        ]
+        let no_roots: [u64; 0] = []
+        let po = PrewarmOptions.default()
+        po.jit = runner_aot_jit_opts()
+        let pre = prewarm_code("vpmod", code, base, no_roots, po)?
+        let raw_pending = aot_format.encode("vpmod", pre.key, pre.image, aot_format.FLAG_VERIFY_PENDING)?
+        let p = store.save_raw("vpmod", pre.key, raw_pending.view_of())?
+        assert (store.peek_path(p)?.flags & aot_format.FLAG_VERIFY_PENDING) != 0u32
+
+        let vopts = VerifyPendingOptions { sample_seed: 42u64 }
+        let l1 = store.load_file_zero_copy_verified(p, code, base, StubBindings.empty(), LoaderOptions.default(), vopts)?
+        defer { let _ = try l1.destroy() }
+        assert l1.stats().blocks_verified == pre.stats.blocks_compiled
+        assert l1.stats().verify_mismatches == 0u64
+        assert l1.stats().verify_pending_cleared
+        assert (store.peek_path(p)?.flags & aot_format.FLAG_VERIFY_PENDING) == 0u32
+
+        // Second load sees flag already clear and skips verification.
+        let l2 = load_file_zero_copy_verified(p, code, base, StubBindings.empty(), LoaderOptions.default(), vopts)?
+        defer { let _ = try l2.destroy() }
+        assert l2.stats().blocks_verified == 0u64
+        assert !l2.stats().verify_pending_cleared
+
+        // Mutated machine-code word (with valid recomputed checksum) is rejected without clearing flag.
+        let bad_img = aot_format.decode(raw_pending.view_of())?.image
+        bad_img.code[0u64] = bad_img.code[0u64] ^ 0x0000_0001u32
+        let raw_bad = aot_format.encode("vpbad", pre.key, bad_img, aot_format.FLAG_VERIFY_PENDING)?
+        let p_bad = std.path.join(store.dir, "vpbad.aot")
+        std.sys.Fs.write_atomic(p_bad, raw_bad.view_of())?
+        let bad_res = try load_file_zero_copy_verified(p_bad, code, base, StubBindings.empty(), LoaderOptions.default(), vopts)
+        assert bad_res is .Err(.VerifyMismatch { .. })
+        assert (store.peek_path(p_bad)?.flags & aot_format.FLAG_VERIFY_PENDING) != 0u32
+
+        // `clear_if_clean = false` leaves pending flag intact while still verifying.
+        let p_keep = std.path.join(store.dir, "vpkeep.aot")
+        std.sys.Fs.write_atomic(p_keep, raw_pending.view_of())?
+        let vopts_keep = VerifyPendingOptions { sample_seed: 7u64, clear_if_clean: false }
+        let l_keep = load_file_zero_copy_verified(p_keep, code, base, StubBindings.empty(), LoaderOptions.default(), vopts_keep)?
+        defer { let _ = try l_keep.destroy() }
+        assert l_keep.stats().blocks_verified == pre.stats.blocks_compiled
+        assert !l_keep.stats().verify_pending_cleared
+        assert (store.peek_path(p_keep)?.flags & aot_format.FLAG_VERIFY_PENDING) != 0u32
+
+        // Read-only path (simulated via `FailWriteFs`) still loads & verifies without failing.
+        provide { FailWriteFs } {
+            let l_ro = load_file_zero_copy_verified(p_keep, code, base, StubBindings.empty(), LoaderOptions.default(), vopts)?
+            defer { let _ = try l_ro.destroy() }
+            assert l_ro.stats().blocks_verified == pre.stats.blocks_compiled
+            assert !l_ro.stats().verify_pending_cleared
+        }
+        assert (store.peek_path(p_keep)?.flags & aot_format.FLAG_VERIFY_PENDING) != 0u32
+
+        // Trimmed-tail pinned `.aot` verifies cleanly via `check_trimmable_tail_target` and clears flag.
+        let trim_code: [u8; 9] = [0x48u8, 0x83u8, 0xC0u8, 0x01u8, 0x48u8, 0x83u8, 0xC0u8, 0x02u8, 0xC3u8]
+        let po_trim = PrewarmOptions.default()
+        po_trim.jit = runner_aot_jit_opts()
+        po_trim.jit.max_insns = 1u32
+        let pre_trim = prewarm_code("vptrim", trim_code, base, no_roots, po_trim)?
+        assert pre_trim.stats.trimmed_tail_branches >= 1u64
+        let raw_trim = aot_format.encode("vptrim", pre_trim.key, pre_trim.image, aot_format.FLAG_VERIFY_PENDING)?
+        let p_trim = std.path.join(store.dir, "vptrim.aot")
+        std.sys.Fs.write_atomic(p_trim, raw_trim.view_of())?
+        let vopts_trim = VerifyPendingOptions { sample_seed: 1u64, jit: .Some(po_trim.jit) }
+        let l_trim = load_file_zero_copy_verified(p_trim, trim_code, base, StubBindings.empty(), LoaderOptions.default(), vopts_trim)?
+        defer { let _ = try l_trim.destroy() }
+        assert l_trim.stats().blocks_verified == pre_trim.stats.blocks_compiled
+        assert l_trim.stats().verify_pending_cleared
+    }
+}
+
+test "jumptable discovers scaled-slot computed jump tables like MSVC memcpy and rejects escaping slots" {
+    let base: u64 = 0x1_8000_0000u64
+    let rx = pe_image.consts.IMAGE_SCN_CNT_CODE
+        | pe_image.consts.IMAGE_SCN_MEM_EXECUTE
+        | pe_image.consts.IMAGE_SCN_MEM_READ
+    let ro = pe_image.consts.IMAGE_SCN_CNT_INITIALIZED_DATA | pe_image.consts.IMAGE_SCN_MEM_READ
+    let secs: [(str, u32, u32, u32, u32, u32); 2] = [
+        (".text", 0x1000u32, 0x1000u32, 0x1000u32, 0x1000u32, rx),
+        (".pdata", 0x2000u32, 0x1000u32, 0x2000u32, 0x1000u32, ro),
+    ]
+    let buf = build_custom_pe(base, 0x3000u32, 0x3000u64, secs)?
+    let img = buf.slice_mut(0u64, buf.len())
+    let opt: u64 = 0x98u64
+    port_bytes.write_u32_le(mut img, opt + 0x70u64 + 3u64 * 8u64, 0x2000u32)?
+    port_bytes.write_u32_le(mut img, opt + 0x70u64 + 3u64 * 8u64 + 4u64, 48u32)?
+
+    // Fn 1 @ [0x1000, 0x1080): `cmp ecx, 2; ja +0x12; lea rdx, [rip+slots]; lea rax, [rdx+rcx*4]; jmp rax`
+    //   0x1000: 83 F9 02 (cmp ecx, 2)
+    //   0x1003: 77 1B    (ja 0x1020)
+    //   0x1005: 48 8D 15 24 00 00 00 (lea rdx, [rip + (0x1030 - 0x100C)])
+    //   0x100C: 48 8D 04 8A (lea rax, [rdx + rcx*4])
+    //   0x1010: FF E0    (jmp rax)
+    port_bytes.write_bytes(mut img, 0x1000u64, [
+        0x83u8, 0xF9u8, 0x02u8,
+        0x77u8, 0x1Bu8,
+        0x48u8, 0x8Du8, 0x15u8, 0x24u8, 0x00u8, 0x00u8, 0x00u8,
+        0x48u8, 0x8Du8, 0x04u8, 0x8Au8,
+        0xFFu8, 0xE0u8,
+    ])?
+    port_bytes.write_bytes(mut img, 0x1020u64, [0xC3u8])?
+    // 3 4-byte code slots at 0x1030, 0x1034, 0x1038: `nop; nop; nop; ret`
+    for s in 0u64..3u64 {
+        port_bytes.write_bytes(mut img, 0x1030u64 + s * 4u64, [0x90u8, 0x90u8, 0x90u8, 0xC3u8])?
+    }
+    // Fn 2 @ [0x1100, 0x1180): `and ecx, 1; shl rcx, 4; lea rdx, [rip+0x1140]; add rdx, rcx; jmp rdx` (16-byte slots).
+    port_bytes.write_bytes(mut img, 0x1100u64, [
+        0x83u8, 0xE1u8, 0x01u8,                               // 0x1100 (3)
+        0x48u8, 0xC1u8, 0xE1u8, 0x04u8,                       // 0x1103 (4)
+        0x48u8, 0x8Du8, 0x15u8, 0x32u8, 0x00u8, 0x00u8, 0x00u8, // 0x1107 (7) -> 0x110E + 0x32 = 0x1140
+        0x48u8, 0x01u8, 0xCAu8,                               // 0x110E (3)
+        0xFFu8, 0xE2u8,                                       // 0x1111 (2)
+    ])?
+    port_bytes.write_bytes(mut img, 0x1140u64, [0x31u8, 0xC0u8, 0xC3u8])?
+    port_bytes.write_bytes(mut img, 0x1150u64, [0xB8u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8])?
+    // Fn 3 @ [0x1200, 0x1228): slot 2 (0x1228) escapes `.pdata` end -> rejected.
+    port_bytes.write_bytes(mut img, 0x1200u64, [
+        0x83u8, 0xF9u8, 0x02u8,
+        0x77u8, 0x1Bu8,
+        0x48u8, 0x8Du8, 0x15u8, 0x14u8, 0x00u8, 0x00u8, 0x00u8, // -> 0x1220
+        0x48u8, 0x8Du8, 0x04u8, 0x8Au8,
+        0xFFu8, 0xE0u8,
+    ])?
+    port_bytes.write_bytes(mut img, 0x1220u64, [0x90u8, 0x90u8, 0x90u8, 0xC3u8, 0x90u8, 0x90u8, 0x90u8, 0xC3u8, 0xC3u8])?
+    // Fn 4 @ [0x1300, 0x1380): reverse scaled-slot `and ecx, 1; shl rcx, 3; lea rdx, [rip+0x1348]; sub rdx, rcx; jmp rdx`.
+    port_bytes.write_bytes(mut img, 0x1300u64, [
+        0x83u8, 0xE1u8, 0x01u8,
+        0x48u8, 0xC1u8, 0xE1u8, 0x03u8,
+        0x48u8, 0x8Du8, 0x15u8, 0x3Au8, 0x00u8, 0x00u8, 0x00u8, // 0x130E + 0x3A = 0x1348
+        0x48u8, 0x29u8, 0xCAu8,                               // sub rdx, rcx
+        0xFFu8, 0xE2u8,                                       // jmp rdx
+    ])?
+    port_bytes.write_bytes(mut img, 0x1340u64, [0x31u8, 0xC0u8, 0xC3u8])?
+    port_bytes.write_bytes(mut img, 0x1348u64, [0xB8u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8])?
+
+    // `.pdata` entries (begin, end, unwind=0)
+    port_bytes.write_u32_le(mut img, 0x2000u64, 0x1000u32)?
+    port_bytes.write_u32_le(mut img, 0x2004u64, 0x1080u32)?
+    port_bytes.write_u32_le(mut img, 0x200Cu64, 0x1100u32)?
+    port_bytes.write_u32_le(mut img, 0x2010u64, 0x1180u32)?
+    port_bytes.write_u32_le(mut img, 0x2018u64, 0x1200u32)?
+    port_bytes.write_u32_le(mut img, 0x201Cu64, 0x1228u32)?
+    port_bytes.write_u32_le(mut img, 0x2024u64, 0x1300u32)?
+    port_bytes.write_u32_le(mut img, 0x2028u64, 0x1380u32)?
+
+    let no_roots: [u64; 0] = []
+    let res = prewarm_pe_bytes("memcpy_jt", buf.view_of(), .Mapped, .None, no_roots, PrewarmOptions.default())?
+    assert res.stats.jump_tables_discovered == 3u64
+    assert res.stats.jump_table_targets == 7u64
 }

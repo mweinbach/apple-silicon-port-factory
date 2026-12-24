@@ -1,0 +1,918 @@
+/// macOS `.app` payload entry filtering and fixed-point symlink safety analysis/pruning
+/// (`needs { std.sys.Fs }`, strictly zero-FFI).
+///
+/// Mirrors `crates/port-factory/src/bundle_common.rs` (`copy_macos_payload`,
+/// `verify_relative_resolution_within_root`, `creates_dir_cycle`, and the post-copy
+/// fixed-point prune loop) plus `crates/port-factory/src/storage_opt.rs::macos_installer`:
+/// - Skips `.DepotDownloader`, `.DS_Store`, and (when `skip_installers` is `true`)
+///   redistributable Windows installers (`vc_redist.x64.exe`, `vc_redist.x86.exe`,
+///   `vcredist_x64.exe`, `vcredist_x86.exe`, `dxsetup.exe`, and `exe`/`msi`/`msu`/`cab`/
+///   `msp` files under `_CommonRedist`).
+/// - Never follows symlinks during traversal.
+/// - Rejects empty, NUL-containing, absolute, drive-prefixed, and root-escaping relative
+///   symlink targets (`SymlinkStatus.Escaping`), dangling or non-file/dir targets
+///   (`SymlinkStatus.Dangling`), and symlink chains exceeding `MAX_SYMLINK_HOPS` (`40`) or
+///   forming direct/mutual directory cycles (`SymlinkStatus.Cycle`).
+/// - Runs a deterministic fixed-point prune loop so links chained through skipped entries
+///   (e.g. `.DepotDownloader`) or rejected cyclic/escaping symlinks are removed transitively.
+namespace factory_bundle
+
+/// Maximum intermediate symlink expansions permitted before classifying a loop (`ELOOP`).
+pub const MAX_SYMLINK_HOPS: u64 = 40u64
+
+/// Classification of a bundle payload symlink relative to its bundle root.
+@derive(Copy, Eq, Hash, Show)
+pub enum SymlinkStatus {
+    ValidFile
+    ValidDir
+    Escaping
+    Dangling
+    Cycle
+}
+
+/// One symlink rejected by payload planning, inspection, or fixed-point pruning.
+@derive(Eq, Show)
+pub struct InvalidSymlink {
+    pub rel_path: str
+    pub target: str
+    pub status: SymlinkStatus
+}
+
+/// One safe interior relative symlink preserved by `plan_macos_payload_copy`.
+@derive(Eq, Show)
+pub struct PreservedSymlink {
+    pub rel_path: str
+    pub rel_parent: str
+    pub target: str
+    pub is_dir: bool
+}
+
+/// Options controlling macOS payload filtering (`plan_macos_payload_copy`,
+/// `prune_macos_payload_dir`).
+@derive(Copy, Eq, Show)
+pub struct PayloadCopyOptions {
+    /// Strip redistributable Windows installers matching `is_macos_installer_rel_path`.
+    pub skip_installers: bool = true
+}
+
+/// Summary counters produced by payload planning and in-place pruning.
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct PayloadCopyReport {
+    pub files_copied: u64 = 0u64
+    pub dirs_created: u64 = 0u64
+    pub entries_skipped: u64 = 0u64
+    pub symlinks_preserved: u64 = 0u64
+    pub symlinks_skipped_escaping: u64 = 0u64
+    pub symlinks_skipped_dangling: u64 = 0u64
+    pub symlinks_skipped_cycle: u64 = 0u64
+}
+
+/// Total number of unsafe symlinks skipped or pruned.
+pub fn PayloadCopyReport.skipped_symlinks(r: PayloadCopyReport) -> u64 {
+    r.symlinks_skipped_escaping + r.symlinks_skipped_dangling + r.symlinks_skipped_cycle
+}
+
+/// Deterministic copy plan for a macOS game payload directory (zero filesystem writes).
+@derive(Eq)
+pub struct PayloadCopyPlan {
+    pub dirs: Vec<str> = []
+    pub files: Vec<str> = []
+    pub skipped_entries: Vec<str> = []
+    pub preserved_symlinks: Vec<PreservedSymlink> = []
+    pub invalid_symlinks: Vec<InvalidSymlink> = []
+    pub report: PayloadCopyReport = PayloadCopyReport {}
+}
+
+/// True iff single directory-entry basename `name` is always skipped when staging a macOS
+/// bundle payload (`.DepotDownloader` or `.DS_Store`).
+pub fn is_skipped_bundle_entry_name(name: str) -> bool {
+    name == ".DepotDownloader" || name == ".DS_Store"
+}
+
+priv fn extension_view(name: str) -> Option<view str> from { name } {
+    let n = name.len()
+    if n < 2u64 {
+        return .None
+    }
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if name.byte(i) == '.' {
+            if i == 0u64 || i + 1u64 >= n {
+                return .None
+            }
+            return .Some(name[(i + 1u64)..n])
+        }
+    }
+    .None
+}
+
+/// True iff `rel_path` matches Rust `storage_opt::macos_installer` (top-level or nested
+/// `vc_redist.x64/x86.exe`, `vcredist_x64/x86.exe`, `dxsetup.exe`, or `exe`/`msi`/`msu`/
+/// `cab`/`msp` under a `_CommonRedist` directory component, ASCII case-insensitive).
+pub fn is_macos_installer_rel_path(rel_path: str) -> bool {
+    let file = basename_view(rel_path)
+    if file.is_empty() {
+        return false
+    }
+    if std.text.eq_ignore_ascii_case(file, "vc_redist.x64.exe")
+        || std.text.eq_ignore_ascii_case(file, "vc_redist.x86.exe")
+        || std.text.eq_ignore_ascii_case(file, "vcredist_x64.exe")
+        || std.text.eq_ignore_ascii_case(file, "vcredist_x86.exe")
+        || std.text.eq_ignore_ascii_case(file, "dxsetup.exe")
+    {
+        return true
+    }
+    let under_redist = false
+    let n = rel_path.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let start = pos
+        while pos < n && rel_path.byte(pos) != '/' && rel_path.byte(pos) != '\\' {
+            pos += 1u64
+        }
+        if pos > start && std.text.eq_ignore_ascii_case(rel_path[start..pos], "_CommonRedist") {
+            under_redist = true
+            break
+        }
+        if pos < n {
+            pos += 1u64
+        }
+    }
+    if !under_redist {
+        return false
+    }
+    let .Some(ext) = extension_view(file) else {
+        return false
+    }
+    std.text.eq_ignore_ascii_case(ext, "exe")
+        || std.text.eq_ignore_ascii_case(ext, "msi")
+        || std.text.eq_ignore_ascii_case(ext, "msu")
+        || std.text.eq_ignore_ascii_case(ext, "cab")
+        || std.text.eq_ignore_ascii_case(ext, "msp")
+}
+
+/// True iff payload-relative path `rel_path` should be skipped during macOS payload staging
+/// (contains `.DepotDownloader` or `.DS_Store`, or matches `is_macos_installer_rel_path`
+/// when `skip_installers` is `true`).
+pub fn is_skipped_bundle_entry(rel_path: str, skip_installers: bool) -> bool {
+    let n = rel_path.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let start = pos
+        while pos < n && rel_path.byte(pos) != '/' && rel_path.byte(pos) != '\\' {
+            pos += 1u64
+        }
+        if pos > start && is_skipped_bundle_entry_name(rel_path[start..pos]) {
+            return true
+        }
+        if pos < n {
+            pos += 1u64
+        }
+    }
+    skip_installers && is_macos_installer_rel_path(rel_path)
+}
+
+priv fn join_rel(parent: str, name: str) -> str {
+    if parent.is_empty() {
+        name.clone()
+    } else {
+        "$parent/$name"
+    }
+}
+
+priv fn is_rel_within(ancestor: str, candidate: str) -> bool {
+    if ancestor.is_empty() {
+        return true
+    }
+    if ancestor == candidate {
+        return true
+    }
+    if candidate.len() <= ancestor.len() {
+        return false
+    }
+    candidate.starts_with(ancestor) && candidate.byte(ancestor.len()) == '/'
+}
+
+/// True iff adding a directory symlink inside `link_parent` targeting `link_target`
+/// (both normalized payload-relative paths, `""` for root) creates a cycle given the
+/// already-accepted acyclic directory symlinks `(parent, target)`.
+priv fn creates_rel_dir_cycle(
+    link_parent: str,
+    link_target: str,
+    accepted_dir_links: [(str, str)],
+) -> bool {
+    if is_rel_within(link_target, link_parent) {
+        return true
+    }
+    let stack: Vec<str> = [link_target.clone()]
+    let visited: Set<str> = Set.new()
+    let _ = visited.insert(link_target.clone())
+    while !stack.is_empty() {
+        let cur = try { stack.pop()? } catch { NotFound { .. } => break }
+        if is_rel_within(cur, link_parent) {
+            return true
+        }
+        for pair in accepted_dir_links {
+            if is_rel_within(cur, pair.0) && visited.insert(pair.1.clone()) {
+                stack.push(pair.1.clone())
+            }
+        }
+    }
+    false
+}
+
+/// Parse `raw_target` as a strictly relative POSIX path and push its components onto
+/// `rev_stack` in reverse order (so `rev_stack.pop()` yields the first component).
+/// Returns `false` if `raw_target` is empty, contains NUL, starts with `/` or `\`, or
+/// has a Windows drive prefix.
+priv fn push_rel_components_front(raw_target: str, mut rev_stack: Vec<str>) -> bool {
+    if raw_target.is_empty() || factory_doctor.contains_nul(raw_target) {
+        return false
+    }
+    let b0 = raw_target.byte(0u64)
+    if b0 == '/' || b0 == '\\' || has_windows_drive_prefix(raw_target) {
+        return false
+    }
+    let comps: Vec<str> = []
+    let n = raw_target.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let start = pos
+        while pos < n && raw_target.byte(pos) != '/' {
+            pos += 1u64
+        }
+        if pos > start {
+            comps.push(raw_target[start..pos].clone())
+        }
+        if pos < n {
+            pos += 1u64
+        }
+    }
+    let i = comps.len()
+    while i > 0u64 {
+        i -= 1u64
+        rev_stack.push(comps[i].clone())
+    }
+    true
+}
+
+priv fn join_parts(parts: [str]) -> str {
+    if parts.is_empty() {
+        return ""
+    }
+    let b = std.text.Builder.new()
+    for i in 0u64..parts.len() {
+        if i > 0u64 {
+            b.push_byte('/')
+        }
+        b.push_str(parts[i])
+    }
+    b.finish()
+}
+
+priv fn split_rel_parts(rel_dir: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = rel_dir.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let start = pos
+        while pos < n && rel_dir.byte(pos) != '/' {
+            pos += 1u64
+        }
+        if pos > start {
+            out.push(rel_dir[start..pos].clone())
+        }
+        if pos < n {
+            pos += 1u64
+        }
+    }
+    out
+}
+
+priv fn resolve_rel_in_snapshot(
+    start_parent: str,
+    raw_target: str,
+    dirs: Set<str>,
+    files: Set<str>,
+    kept_links: Map<str, str>,
+) -> (SymlinkStatus, str) {
+    let rev_stack: Vec<str> = []
+    if !push_rel_components_front(raw_target, mut rev_stack) {
+        return (.Escaping, "")
+    }
+    let must_be_dir = raw_target.ends_with("/")
+    let cur_parts = split_rel_parts(start_parent)
+    let hops: u64 = 0u64
+    while !rev_stack.is_empty() {
+        let comp = try { rev_stack.pop()? } catch { NotFound { .. } => break }
+        if comp == "." {
+            continue
+        }
+        if comp == ".." {
+            if cur_parts.is_empty() {
+                return (.Escaping, "")
+            }
+            if (try cur_parts.pop()).is_err() {
+                return (.Escaping, "")
+            }
+            continue
+        }
+        let cur_rel = join_parts(cur_parts.view_of())
+        let next_rel = join_rel(cur_rel, comp)
+        if kept_links.lookup(next_rel) is .Some(inter_target) {
+            hops += 1u64
+            if hops > MAX_SYMLINK_HOPS {
+                return (.Cycle, "")
+            }
+            if !push_rel_components_front(inter_target, mut rev_stack) {
+                return (.Escaping, "")
+            }
+            if inter_target.ends_with("/") {
+                must_be_dir = true
+            }
+        } else if dirs.contains(next_rel) {
+            cur_parts.push(move comp)
+        } else if files.contains(next_rel) {
+            if !rev_stack.is_empty() || must_be_dir {
+                return (.Dangling, "")
+            }
+            cur_parts.push(move comp)
+        } else {
+            return (.Dangling, "")
+        }
+    }
+    let resolved = join_parts(cur_parts.view_of())
+    if dirs.contains(resolved) {
+        (.ValidDir, move resolved)
+    } else if files.contains(resolved) && !must_be_dir {
+        (.ValidFile, move resolved)
+    } else {
+        (.Dangling, "")
+    }
+}
+
+priv fn cmp_str_lex(a: str, b: str) -> Ordering {
+    let na = a.len()
+    let nb = b.len()
+    let n = std.num.min(na, nb)
+    for i in 0u64..n {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+    }
+    if na < nb { .Less } else if na > nb { .Greater } else { .Equal }
+}
+
+priv fn validate_root_dir(root: str) -> (str, str) needs { std.sys.Fs } fails { BundleError } {
+    if root.is_empty() || factory_doctor.contains_nul(root) {
+        fail BundleError.InvalidPath { path: root.clone(), reason: "root path is empty or contains NUL" }
+    }
+    let root_norm = strip_trailing_slashes(std.path.normalize(root))
+    match factory_doctor.lstat_kind(root_norm) {
+        .Some(.Dir) => {}
+        .Some(.Symlink) => {
+            fail BundleError.PathTraversal { path: root_norm, reason: "payload root must not be a symlink" }
+        }
+        .Some(_) => {
+            fail BundleError.InvalidPath { path: root_norm, reason: "payload root is not a directory" }
+        }
+        .None => {
+            fail BundleError.NotFound { item: root_norm }
+        }
+    }
+    let root_canon = strip_trailing_slashes(try {
+        std.sys.Fs.resolve(root_norm)?
+    } catch {
+        e => fail map_io_err(root_norm, "resolve", e)
+    })
+    (move root_norm, move root_canon)
+}
+
+priv fn canon_opt(p_opt: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    let .Some(p) = p_opt else { return .None }
+    if p.is_empty() { return .None }
+    let resolved = try {
+        std.sys.Fs.resolve(p)?
+    } catch {
+        std.sys.IoError { .. } => std.path.normalize(p)
+    }
+    .Some(strip_trailing_slashes(resolved))
+}
+
+priv struct PendingLink {
+    rel_path: str
+    rel_parent: str
+    target: str
+    unreadable: bool
+}
+
+priv fn walk_payload_tree(
+    cur_abs: str,
+    rel_parent: str,
+    dst_canon: Option<str>,
+    skip_canon: Option<str>,
+    filter_entries: bool,
+    skip_installers: bool,
+    mut active_dirs: Set<str>,
+    mut dirs_set: Set<str>,
+    mut files_set: Set<str>,
+    mut dirs_out: Vec<str>,
+    mut files_out: Vec<str>,
+    mut skipped_out: Vec<str>,
+    mut links_out: Vec<PendingLink>,
+) needs { std.sys.Fs } fails { BundleError } {
+    let entries = list_dir_entries(cur_abs)?
+    entries.sort_by { a, b => cmp_str_lex(a.name, b.name) }
+    for entry in entries {
+        let name = entry.name
+        let rel = join_rel(rel_parent, name)
+        if filter_entries && is_skipped_bundle_entry_name(name) {
+            skipped_out.push(move rel)
+            continue
+        }
+        let full = std.path.join(cur_abs, name)
+        match factory_doctor.lstat_kind(full) {
+            .Some(.Symlink) => {
+                match (try std.sys.Fs.read_link(full)) {
+                    .Ok(tgt) => links_out.push(PendingLink {
+                        rel_path: move rel
+                        rel_parent: rel_parent.clone()
+                        target: move tgt
+                        unreadable: false
+                    })
+                    .Err(_) => links_out.push(PendingLink {
+                        rel_path: move rel
+                        rel_parent: rel_parent.clone()
+                        target: ""
+                        unreadable: true
+                    })
+                }
+            }
+            .Some(.Dir) => {
+                let full_canon = strip_trailing_slashes(try {
+                    std.sys.Fs.resolve(full)?
+                } catch {
+                    std.sys.IoError { .. } => std.path.normalize(full)
+                })
+                if skip_canon is .Some(sc) && is_path_within(sc, full_canon) {
+                    skipped_out.push(move rel)
+                    continue
+                }
+                if dst_canon is .Some(dc) && is_path_within(dc, full_canon) {
+                    skipped_out.push(move rel)
+                    continue
+                }
+                if !active_dirs.insert(full_canon.clone()) {
+                    continue
+                }
+                let _ = dirs_set.insert(rel.clone())
+                dirs_out.push(rel.clone())
+                let res = try {
+                    walk_payload_tree(
+                        full,
+                        rel,
+                        dst_canon,
+                        skip_canon,
+                        filter_entries,
+                        skip_installers,
+                        mut active_dirs,
+                        mut dirs_set,
+                        mut files_set,
+                        mut dirs_out,
+                        mut files_out,
+                        mut skipped_out,
+                        mut links_out,
+                    )?
+                }
+                let _ = active_dirs.remove(full_canon)
+                res?
+            }
+            .Some(.File) => {
+                if filter_entries && skip_installers && is_macos_installer_rel_path(rel) {
+                    skipped_out.push(move rel)
+                    continue
+                }
+                if skip_canon is .Some(sc) {
+                    if (try std.sys.Fs.resolve(full)) is .Ok(fc) && strip_trailing_slashes(fc) == sc {
+                        skipped_out.push(move rel)
+                        continue
+                    }
+                }
+                let _ = files_set.insert(rel.clone())
+                files_out.push(move rel)
+            }
+            _ => {
+                skipped_out.push(move rel)
+            }
+        }
+    }
+}
+
+/// Pure fixed-point symlink classifier & pruner over an in-memory payload snapshot
+/// (`dirs_set` must include `""` for root; `pending` is sorted by `rel_path` internally).
+/// Returns `(preserved, invalid)` sorted deterministically by `rel_path`.
+priv fn prune_symlinks_fixed_point(
+    dirs_set: Set<str>,
+    files_set: Set<str>,
+    mut pending: Vec<PendingLink>,
+) -> (Vec<PreservedSymlink>, Vec<InvalidSymlink>) {
+    pending.sort_by { a, b => cmp_str_lex(a.rel_path, b.rel_path) }
+    let invalid: Vec<InvalidSymlink> = []
+    let kept_links: Map<str, str> = Map.with_capacity(pending.len())
+    let active: Vec<PendingLink> = Vec.with_capacity(pending.len())
+    for pl in pending {
+        if pl.unreadable {
+            invalid.push(InvalidSymlink { rel_path: pl.rel_path.clone(), target: "", status: .Dangling })
+        } else {
+            kept_links.insert(pl.rel_path.clone(), pl.target.clone())
+            active.push(PendingLink {
+                rel_path: pl.rel_path.clone()
+                rel_parent: pl.rel_parent.clone()
+                target: pl.target.clone()
+                unreadable: false
+            })
+        }
+    }
+
+    let preserved: Vec<PreservedSymlink> = []
+    loop {
+        let removed_any = false
+        let accepted_dir_links: Vec<(str, str)> = []
+        let next_active: Vec<PendingLink> = Vec.with_capacity(active.len())
+        let to_remove: Vec<str> = []
+        preserved.clear()
+        for pl in active {
+            let (status, resolved) = resolve_rel_in_snapshot(
+                pl.rel_parent,
+                pl.target,
+                dirs_set,
+                files_set,
+                kept_links,
+            )
+            match status {
+                .ValidFile => {
+                    preserved.push(PreservedSymlink {
+                        rel_path: pl.rel_path.clone()
+                        rel_parent: pl.rel_parent.clone()
+                        target: pl.target.clone()
+                        is_dir: false
+                    })
+                    next_active.push(PendingLink {
+                        rel_path: pl.rel_path.clone()
+                        rel_parent: pl.rel_parent.clone()
+                        target: pl.target.clone()
+                        unreadable: false
+                    })
+                }
+                .ValidDir => {
+                    if creates_rel_dir_cycle(pl.rel_parent, resolved, accepted_dir_links.view_of()) {
+                        invalid.push(InvalidSymlink {
+                            rel_path: pl.rel_path.clone()
+                            target: pl.target.clone()
+                            status: .Cycle
+                        })
+                        to_remove.push(pl.rel_path.clone())
+                        removed_any = true
+                    } else {
+                        accepted_dir_links.push((pl.rel_parent.clone(), move resolved))
+                        preserved.push(PreservedSymlink {
+                            rel_path: pl.rel_path.clone()
+                            rel_parent: pl.rel_parent.clone()
+                            target: pl.target.clone()
+                            is_dir: true
+                        })
+                        next_active.push(PendingLink {
+                            rel_path: pl.rel_path.clone()
+                            rel_parent: pl.rel_parent.clone()
+                            target: pl.target.clone()
+                            unreadable: false
+                        })
+                    }
+                }
+                .Escaping | .Dangling | .Cycle => {
+                    invalid.push(InvalidSymlink {
+                        rel_path: pl.rel_path.clone()
+                        target: pl.target.clone()
+                        status
+                    })
+                    to_remove.push(pl.rel_path.clone())
+                    removed_any = true
+                }
+            }
+        }
+        if !removed_any {
+            break
+        }
+        for rp in to_remove {
+            let _ = kept_links.remove(rp)
+        }
+        active = move next_active
+    }
+
+    preserved.sort_by { a, b => cmp_str_lex(a.rel_path, b.rel_path) }
+    invalid.sort_by { a, b => cmp_str_lex(a.rel_path, b.rel_path) }
+    (move preserved, move invalid)
+}
+
+/// Classify a single symlink whose target string is `raw_target`, located inside
+/// `start_dir` beneath `root` (component-by-component via `std.sys.Fs.lstat` and
+/// `std.sys.Fs.read_link`, expanding intermediate symlinks up to `MAX_SYMLINK_HOPS`).
+/// Does not modify the filesystem.
+pub fn classify_symlink_target(
+    root: str,
+    start_dir: str,
+    raw_target: str,
+) -> SymlinkStatus needs { std.sys.Fs } {
+    let .Ok((_, root_canon)) = try validate_root_dir(root) else {
+        return .Dangling
+    }
+    let start_canon = strip_trailing_slashes(try {
+        std.sys.Fs.resolve(start_dir)?
+    } catch {
+        std.sys.IoError { .. } => return .Dangling
+    })
+    if !is_path_within(root_canon, start_canon) {
+        return .Escaping
+    }
+    let rev_stack: Vec<str> = []
+    if !push_rel_components_front(raw_target, mut rev_stack) {
+        return .Escaping
+    }
+    let must_be_dir = raw_target.ends_with("/")
+    let cur = start_canon.clone()
+    let hops: u64 = 0u64
+    while !rev_stack.is_empty() {
+        let comp = try { rev_stack.pop()? } catch { NotFound { .. } => break }
+        if comp == "." {
+            continue
+        }
+        if comp == ".." {
+            if cur == root_canon {
+                return .Escaping
+            }
+            let .Some(parent) = std.path.parent_view(cur) else {
+                return .Escaping
+            }
+            let p_str = strip_trailing_slashes(parent.to_owned())
+            if !is_path_within(root_canon, p_str) {
+                return .Escaping
+            }
+            cur = move p_str
+            continue
+        }
+        let next = std.path.join(cur, comp)
+        match factory_doctor.lstat_kind(next) {
+            .Some(.Symlink) => {
+                hops += 1u64
+                if hops > MAX_SYMLINK_HOPS {
+                    return .Cycle
+                }
+                let .Ok(inter) = try std.sys.Fs.read_link(next) else {
+                    return .Dangling
+                }
+                if !push_rel_components_front(inter, mut rev_stack) {
+                    return .Escaping
+                }
+                if inter.ends_with("/") {
+                    must_be_dir = true
+                }
+            }
+            .Some(.Dir) => {
+                cur = move next
+            }
+            .Some(.File) => {
+                if !rev_stack.is_empty() || must_be_dir {
+                    return .Dangling
+                }
+                cur = move next
+            }
+            _ => return .Dangling
+        }
+    }
+    match factory_doctor.lstat_kind(cur) {
+        .Some(.Dir) => {
+            if is_path_within(cur, start_canon) {
+                .Cycle
+            } else {
+                .ValidDir
+            }
+        }
+        .Some(.File) => if must_be_dir { .Dangling } else { .ValidFile }
+        _ => .Dangling
+    }
+}
+
+/// Build a deterministic `PayloadCopyPlan` for `src_root`, excluding `.DepotDownloader`,
+/// `.DS_Store`, optional `dst_path` / `skip_path`, optional macOS installers, and all
+/// dangling, escaping, cyclic, or transitively broken symlinks (via fixed-point pruning).
+pub fn plan_macos_payload_copy(
+    src_root: str,
+    dst_path: Option<str>,
+    skip_path: Option<str>,
+    opts: PayloadCopyOptions,
+) -> PayloadCopyPlan needs { std.sys.Fs } fails { BundleError } {
+    let (src_norm, src_canon) = validate_root_dir(src_root)?
+    let dst_canon = canon_opt(dst_path)
+    let skip_canon = canon_opt(skip_path)
+    let active_dirs: Set<str> = Set.new()
+    let _ = active_dirs.insert(src_canon)
+    let dirs_set: Set<str> = Set.new()
+    let _ = dirs_set.insert("")
+    let files_set: Set<str> = Set.new()
+    let dirs_out: Vec<str> = []
+    let files_out: Vec<str> = []
+    let skipped_out: Vec<str> = []
+    let pending: Vec<PendingLink> = []
+    walk_payload_tree(
+        src_norm,
+        "",
+        dst_canon,
+        skip_canon,
+        true,
+        opts.skip_installers,
+        mut active_dirs,
+        mut dirs_set,
+        mut files_set,
+        mut dirs_out,
+        mut files_out,
+        mut skipped_out,
+        mut pending,
+    )?
+    let (preserved, invalid) = prune_symlinks_fixed_point(dirs_set, files_set, mut pending)
+    let report = PayloadCopyReport {
+        files_copied: files_out.len()
+        dirs_created: dirs_out.len()
+        entries_skipped: skipped_out.len()
+        symlinks_preserved: preserved.len()
+    }
+    for inv in invalid {
+        match inv.status {
+            .Escaping => report.symlinks_skipped_escaping += 1u64
+            .Dangling => report.symlinks_skipped_dangling += 1u64
+            .Cycle => report.symlinks_skipped_cycle += 1u64
+            _ => {}
+        }
+    }
+    PayloadCopyPlan {
+        dirs: move dirs_out
+        files: move files_out
+        skipped_entries: move skipped_out
+        preserved_symlinks: move preserved
+        invalid_symlinks: move invalid
+        report
+    }
+}
+
+/// Inspect `root` without modifying it and return every dangling, escaping, cyclic, or
+/// transitively broken symlink (sorted deterministically by payload-relative path).
+pub fn find_invalid_bundle_symlinks(
+    root: str,
+) -> Vec<InvalidSymlink> needs { std.sys.Fs } fails { BundleError } {
+    let (root_norm, root_canon) = validate_root_dir(root)?
+    let active_dirs: Set<str> = Set.new()
+    let _ = active_dirs.insert(root_canon)
+    let dirs_set: Set<str> = Set.new()
+    let _ = dirs_set.insert("")
+    let files_set: Set<str> = Set.new()
+    let dirs_out: Vec<str> = []
+    let files_out: Vec<str> = []
+    let skipped_out: Vec<str> = []
+    let pending: Vec<PendingLink> = []
+    walk_payload_tree(
+        root_norm,
+        "",
+        .None,
+        .None,
+        false,
+        false,
+        mut active_dirs,
+        mut dirs_set,
+        mut files_set,
+        mut dirs_out,
+        mut files_out,
+        mut skipped_out,
+        mut pending,
+    )?
+    let (_, invalid) = prune_symlinks_fixed_point(dirs_set, files_set, mut pending)
+    invalid
+}
+
+/// Remove every invalid (dangling, escaping, cyclic, or transitively broken) symlink
+/// under `root` via `std.sys.Fs.remove` (never following symlinks) and return the pruned
+/// entries. Safe to run on a staged `.app` payload after CoW cloning.
+pub fn prune_invalid_bundle_symlinks(
+    root: str,
+) -> Vec<InvalidSymlink> needs { std.sys.Fs } fails { BundleError } {
+    let (root_norm, _) = validate_root_dir(root)?
+    let invalid = find_invalid_bundle_symlinks(root_norm)?
+    for inv in invalid {
+        let full = std.path.join(root_norm, inv.rel_path)
+        try {
+            std.sys.Fs.remove(full)?
+        } catch {
+            e => {
+                if !(e.kind is .NotFound) {
+                    fail map_io_err(full, "remove symlink", e)
+                }
+            }
+        }
+    }
+    invalid
+}
+
+priv fn remove_skipped_entries_in_place(
+    cur_abs: str,
+    rel_parent: str,
+    skip_installers: bool,
+) -> u64 needs { std.sys.Fs } fails { BundleError } {
+    let removed: u64 = 0u64
+    let entries = list_dir_entries(cur_abs)?
+    entries.sort_by { a, b => cmp_str_lex(a.name, b.name) }
+    for entry in entries {
+        let name = entry.name
+        let rel = join_rel(rel_parent, name)
+        let full = std.path.join(cur_abs, name)
+        let kind = factory_doctor.lstat_kind(full)
+        if is_skipped_bundle_entry_name(name) {
+            try {
+                std.sys.Fs.remove_tree(full)?
+            } catch {
+                e => fail map_io_err(full, "remove skipped entry", e)
+            }
+            removed += 1u64
+            continue
+        }
+        match kind {
+            .Some(.File) => {
+                if skip_installers && is_macos_installer_rel_path(rel) {
+                    try {
+                        std.sys.Fs.remove(full)?
+                    } catch {
+                        e => fail map_io_err(full, "remove installer", e)
+                    }
+                    removed += 1u64
+                }
+            }
+            .Some(.Dir) => {
+                removed += remove_skipped_entries_in_place(full, rel, skip_installers)?
+            }
+            _ => {}
+        }
+    }
+    removed
+}
+
+/// Sanitize an already-staged macOS payload directory `root` in place (e.g. right after
+/// APFS CoW `cp -cR`): removes `.DepotDownloader`, `.DS_Store`, and (when
+/// `opts.skip_installers` is `true`) redistributable Windows installers without following
+/// symlinks, then runs fixed-point pruning on all dangling, escaping, cyclic, or
+/// transitively broken symlinks.
+pub fn prune_macos_payload_dir(
+    root: str,
+    opts: PayloadCopyOptions,
+) -> PayloadCopyReport needs { std.sys.Fs } fails { BundleError } {
+    let (root_norm, _) = validate_root_dir(root)?
+    let entries_skipped = remove_skipped_entries_in_place(root_norm, "", opts.skip_installers)?
+    let invalid = prune_invalid_bundle_symlinks(root_norm)?
+    let report = PayloadCopyReport { entries_skipped }
+    for inv in invalid {
+        match inv.status {
+            .Escaping => report.symlinks_skipped_escaping += 1u64
+            .Dangling => report.symlinks_skipped_dangling += 1u64
+            .Cycle => report.symlinks_skipped_cycle += 1u64
+            _ => {}
+        }
+    }
+    // Count surviving files, directories, and valid symlinks (reusing `walk_payload_tree`).
+    let (_, root_canon) = validate_root_dir(root_norm)?
+    let active_dirs: Set<str> = Set.new()
+    let _ = active_dirs.insert(root_canon)
+    let dirs_set: Set<str> = Set.new()
+    let _ = dirs_set.insert("")
+    let files_set: Set<str> = Set.new()
+    let dirs_out: Vec<str> = []
+    let files_out: Vec<str> = []
+    let skipped_out: Vec<str> = []
+    let pending: Vec<PendingLink> = []
+    walk_payload_tree(
+        root_norm,
+        "",
+        .None,
+        .None,
+        false,
+        false,
+        mut active_dirs,
+        mut dirs_set,
+        mut files_set,
+        mut dirs_out,
+        mut files_out,
+        mut skipped_out,
+        mut pending,
+    )?
+    report.dirs_created = dirs_out.len()
+    report.files_copied = files_out.len()
+    report.symlinks_preserved = pending.len()
+    report
+}

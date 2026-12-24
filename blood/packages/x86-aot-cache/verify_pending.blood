@@ -67,6 +67,304 @@ priv fn open_unique_sibling_tmp(
     fail .Io { path: dest.clone(), kind: .Exists, action: "atomic write" }
 }
 
+/// Options controlling `FLAG_VERIFY_PENDING` sampling and clearing during
+/// `load_file_zero_copy_verified` (and `AotStore.load_file_zero_copy_verified`).
+@derive(Eq, Show)
+pub struct VerifyPendingOptions {
+    /// Deterministic sampling seed passed to `should_sample_verify`. If `0` and
+    /// `LoaderOptions.sample_seed != 0`, `LoaderOptions.sample_seed` is used instead.
+    pub sample_seed: u64 = 0u64
+    /// Verify sampled blocks even when `FLAG_VERIFY_PENDING` is already clear.
+    pub force_verify: bool = false
+    /// Clear `FLAG_VERIFY_PENDING` atomically after a clean verification pass when the
+    /// cache path is writable (read-only failures are ignored cleanly).
+    pub clear_if_clean: bool = true
+    /// Maximum `.aot` file bytes accepted when mapping or clearing in place.
+    pub max_file_bytes: u64 = DEFAULT_MAX_AOT_BYTES
+    /// When `true` and `guest_code` is empty, read each sampled block's `b.guest` bytes
+    /// directly from `port_guest_mem.GuestMemSys` at `b.ip`.
+    pub read_guest_from_mem: bool = false
+    /// When `true`, parse non-empty `guest_code` as a `Layout.Mapped` PE32+ image to
+    /// recover executable section spans and `.pdata` boundaries for exact liveness parity.
+    pub is_mapped_pe: bool = false
+    /// Optional `JitOptions` used to compile the `.aot` (re-derived from `key.knobs`
+    /// when `.None`).
+    pub jit: Option<x86_jit.JitOptions> = .None
+    /// Whether `flags_dead_at_call` was enabled when building the `.aot` (automatically
+    /// defaults to `default_flags_dead_at_call(jit)` unless overridden below).
+    pub flags_dead_at_call: bool = false
+    /// Optional explicit override for `flags_dead_at_call`.
+    pub flags_dead_at_call_override: Option<bool> = .None
+    /// Whether `flags_dead_at_ret` was enabled when building the `.aot`.
+    pub flags_dead_at_ret: bool = false
+    /// Whether `guard_indirect_calls` was enabled when building the `.aot` (default `true`).
+    pub guard_indirect_calls: bool = true
+    /// Maximum block bytes used when decoding sampled guest blocks.
+    pub max_block_bytes: u32 = x86_jit.DEFAULT_MAX_BLOCK_BYTES
+}
+
+priv fn effective_verify_dead_call(vopts: VerifyPendingOptions, jit_opts: x86_jit.JitOptions) -> bool {
+    match vopts.flags_dead_at_call_override {
+        .Some(v) => v
+        .None => vopts.flags_dead_at_call || default_flags_dead_at_call(jit_opts)
+    }
+}
+
+priv fn bank_off_for_code_off(img: aot_format.Image, code_off: u32) -> u64 {
+    let bi = img.bank_index_of(code_off)
+    match (try img.bank_at(bi)) {
+        .Ok(bo) => bo.to_u64()
+        .Err(_) => 0u64
+    }
+}
+
+priv fn build_code_off_index(img: aot_format.Image) -> Map<u32, u64> {
+    let m: Map<u32, u64> = Map.with_capacity(img.blocks.len())
+    for i in 0u64..img.blocks.len() {
+        m.insert(img.blocks[i].code_off, i)
+    }
+    m
+}
+
+priv fn verify_decoded_mapped_blocks(
+    path: str,
+    decoded: aot_format.DecodedImage,
+    code_addr: u64,
+    guest_code: [u8],
+    guest_base_va: u64,
+    skip_hook_vas: [u64],
+    seed: u64,
+    vopts: VerifyPendingOptions,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    let img = decoded.image
+    let nb = img.blocks.len()
+    if nb == 0u64 {
+        return 0u64
+    }
+    if guest_code.is_empty() && !vopts.read_guest_from_mem {
+        fail .InvalidOptions {
+            reason: "guest_code is required to verify FLAG_VERIFY_PENDING blocks (or set read_guest_from_mem)"
+        }
+    }
+    let jit_opts = vopts.jit ?? jit_opts_from_knobs(decoded.key.knobs)
+    let dead_call = effective_verify_dead_call(vopts, jit_opts)
+    let stub_offs_opt: Option<x86_jit.StubBankOffsets> = if jit_opts.pin_regs {
+        let sb_img = try { x86_jit.emit_pinned_stub_bank_words(aot_format.BUILD_VBASE)? } catch { e => fail .Jit(e) }
+        .Some(sb_img.offs)
+    } else if jit_opts.use_stubs {
+        let sb_img = try { x86_jit.emit_stub_bank_words(aot_format.BUILD_VBASE)? } catch { e => fail .Jit(e) }
+        .Some(sb_img.offs)
+    } else {
+        .None
+    }
+    let stub_opts = if jit_opts.use_stubs {
+        x86_jit.StubCompileOptions {
+            mode: .Direct
+            guard_indirect_call: vopts.guard_indirect_calls
+            enable_ic: true
+            enable_ras: true
+        }
+    } else {
+        x86_jit.StubCompileOptions.default()
+    }
+    let spans: Vec<CodeSpan> = []
+    let pdata: Vec<PdataRange> = []
+    if !guest_code.is_empty() {
+        if vopts.is_mapped_pe {
+            let pe = try { pe_image.Pe.parse_mapped(guest_code)? } catch { e => fail .Pe(e) }
+            spans = build_pe_exec_spans(pe)
+            pdata = build_pe_pdata(pe)
+        } else {
+            let len = std.num.min(guest_code.len(), std.u32.MAX.to_u64() + 1u64)
+            spans.push(CodeSpan { rva_start: 0u64, rva_end: len, data_off: 0u64 })
+        }
+    }
+    let cfg = CompileConfig {
+        jit: jit_opts
+        max_block_bytes: vopts.max_block_bytes
+        leaf_limit: DEFAULT_MAX_CLOSURE_DEPTH
+        intra_limit: DEFAULT_MAX_INTRA_PDATA_DEPTH
+        continue_after_bailout: false
+        use_direct_stubs: jit_opts.use_stubs
+        guard_indirect_calls: vopts.guard_indirect_calls
+        flags_dead_at_call: dead_call
+        flags_dead_at_ret: vopts.flags_dead_at_ret
+        base_va: guest_base_va
+        pref_base: guest_base_va
+        img_size: guest_code.len()
+    }
+
+    let code_off_map: Map<u32, u64> = Map.new()
+    let has_code_off_map = false
+    let mem_buf: Vec<u8> = []
+    let verified: u64 = 0u64
+    let empty_pdata: [PdataRange; 0] = []
+    for bi in 0u64..nb {
+        if !should_sample_verify(nb, bi, seed) {
+            continue
+        }
+        let b = img.blocks[bi]
+        if b.words != b.main {
+            fail .VerifyMismatch { path: path.clone(), rip: b.ip, reason: "split hot/cold block mismatch" }
+        }
+        let recomp_opt: Option<(x86_jit.CompiledBlock, Vec<x86_jit.StubPatchSite>)> = if !guest_code.is_empty() {
+            recompile_block_for_verify(guest_code, spans.view_of(), pdata.view_of(), cfg, skip_hook_vas, b.ip, stub_opts)
+        } else {
+            let glen = b.guest.to_u64()
+            if glen == 0u64 {
+                .None
+            } else {
+                mem_buf = Vec.filled(glen, 0u8)
+                let dst = mem_buf.slice_mut(0u64, glen)
+                try { port_guest_mem.read_into(b.ip, mut dst)? } catch { e => fail .Mem(e) }
+                let mspans: [CodeSpan; 1] = [CodeSpan { rva_start: 0u64, rva_end: glen, data_off: 0u64 }]
+                let mcfg = cfg
+                mcfg.base_va = b.ip
+                mcfg.pref_base = b.ip
+                mcfg.img_size = glen
+                recompile_block_for_verify(mem_buf.view_of(), mspans, empty_pdata, mcfg, skip_hook_vas, b.ip, stub_opts)
+            }
+        }
+        let .Some((exp_blk, exp_sites)) = move recomp_opt else {
+            fail .VerifyMismatch { path: path.clone(), rip: b.ip, reason: "block failed to recompile" }
+        }
+        if exp_blk.guest_bytes != b.guest {
+            fail .VerifyMismatch {
+                path: path.clone()
+                rip: b.ip
+                reason: "guest byte length ${b.guest} != expected ${exp_blk.guest_bytes}"
+            }
+        }
+        if b.insn_count != 0u16
+            && exp_blk.insn_count <= aot_format.BLOCK_INSN_COUNT_MASK
+            && b.insn_count.to_u32() != exp_blk.insn_count
+        {
+            fail .VerifyMismatch {
+                path: path.clone()
+                rip: b.ip
+                reason: "insn_count ${b.insn_count} != expected ${exp_blk.insn_count}"
+            }
+        }
+        let exp_len = exp_blk.aot_words.len()
+        let act_len = b.words.to_u64()
+        if act_len > exp_len {
+            fail .VerifyMismatch {
+                path: path.clone()
+                rip: b.ip
+                reason: "word count $act_len exceeds expected $exp_len"
+            }
+        }
+        if act_len < exp_len {
+            if !jit_opts.pin_regs || !exp_blk.is_pinned || act_len < 1u64 {
+                fail .VerifyMismatch {
+                    path: path.clone()
+                    rip: b.ip
+                    reason: "word count $act_len != expected $exp_len"
+                }
+            }
+            if !has_code_off_map {
+                code_off_map = build_code_off_index(img)
+                has_code_off_map = true
+            }
+            let next_off = b.code_off + b.words * 4u32
+            let trim_ok = false
+            if code_off_map.lookup(next_off) is .Some(ni) {
+                let nb_ent = img.blocks[ni]
+                if img.bank_index_of(nb_ent.code_off) == img.bank_index_of(b.code_off)
+                    && nb_ent.ip != b.ip
+                    && !is_hook_va(skip_hook_vas, nb_ent.ip, nb_ent.guest)
+                {
+                    if check_trimmable_tail_target(exp_blk, exp_sites.view_of(), nb_ent.ip, stub_offs_opt.is_some()) is .Some((trimmed_len, _)) {
+                        trim_ok = trimmed_len == act_len
+                    }
+                }
+            }
+            if !trim_ok {
+                fail .VerifyMismatch {
+                    path: path.clone()
+                    rip: b.ip
+                    reason: "word count $act_len != expected $exp_len (invalid tail trim)"
+                }
+            }
+        }
+        // Apply per-bank stub branch patches to `exp_blk.aot_words` to match on-disk encoding.
+        let bank_off = bank_off_for_code_off(img, b.code_off)
+        let blk_off64 = b.code_off.to_u64()
+        if stub_offs_opt is .Some(soffs) {
+            for site in exp_sites {
+                let swo = site.word_offset.to_u64()
+                if swo >= act_len {
+                    continue
+                }
+                let site_region_off = checked_add_u64_err(blk_off64, swo * aot_format.CODE_WORD_BYTES)?
+                let tgt_word = stub_kind_word_off(soffs, site.kind).to_u64()
+                let tgt_region_off = checked_add_u64_err(bank_off, tgt_word * aot_format.CODE_WORD_BYTES)?
+                exp_blk.aot_words[swo] = encode_branch_checked(site_region_off, tgt_region_off, false)?
+            }
+        }
+        let base_word_idx = (blk_off64 - aot_format.AOT_STUBS_BYTES) / aot_format.CODE_WORD_BYTES
+        for wi in 0u64..act_len {
+            let actual = port_guest_mem.GuestMemSys.rd_u32(
+                code_addr + (base_word_idx + wi) * aot_format.CODE_WORD_BYTES,
+            )
+            let expected = exp_blk.aot_words[wi]
+            if actual != expected {
+                fail .VerifyMismatch {
+                    path: path.clone()
+                    rip: b.ip
+                    reason: "word $wi mismatch: actual=$actual expected=$expected"
+                }
+            }
+        }
+        verified += 1u64
+    }
+    verified
+}
+
+priv fn load_and_verify_mapped_file(
+    path: str,
+    guest_code: [u8],
+    guest_base_va: u64,
+    bindings: StubBindings,
+    opts: LoaderOptions,
+    vopts: VerifyPendingOptions,
+) -> (LoadedAot, bool, u64) needs { std.sys.Fs, port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    let mapped = map_regular_nofollow(path, vopts.max_file_bytes)?
+    defer unmap_quiet(mapped)
+    if mapped.len < 16u64 {
+        fail .Format(.UnexpectedEof)
+    }
+    let decoded = decode_mapped_image(mapped.addr, mapped.len)?
+    let code_bytes = checked_mul_u64_err(decoded.image.code_words_len, aot_format.CODE_WORD_BYTES)?
+    let code_addr: u64 = 0u64
+    if code_bytes > 0u64 {
+        code_addr = checked_add_u64_err(mapped.addr, decoded.code_byte_off)?
+        let code_end = checked_add_u64_err(decoded.code_byte_off, code_bytes)?
+        if code_end > mapped.len - 8u64 {
+            fail .MissingCodeWords
+        }
+    }
+    let pending = (decoded.flags & aot_format.FLAG_VERIFY_PENDING) != 0u32
+    let verified: u64 = 0u64
+    if pending || vopts.force_verify {
+        let seed = if vopts.sample_seed != 0u64 { vopts.sample_seed } else { opts.sample_seed }
+        let skip_sorted = sort_skip_hook_vas(opts.skip_hook_vas.view_of())
+        let eff_base = if guest_base_va != 0u64 { guest_base_va } else { decoded.key.image_base }
+        verified = verify_decoded_mapped_blocks(
+            path,
+            decoded,
+            code_addr,
+            guest_code,
+            eff_base,
+            skip_sorted.view_of(),
+            seed,
+            vopts,
+        )?
+    }
+    let loaded = load_decoded_with_mapped(decoded, code_addr, code_bytes, bindings, opts)?
+    (move loaded, pending, verified)
+}
+
 /// Clear `aot_format.FLAG_VERIFY_PENDING` on the `.aot` file at `path` and recompute its
 /// trailing `checksum64` in a single streaming pass using a bounded `<= 256 KiB` scratch
 /// buffer over `port_guest_mem.map_file_ro_nofollow`, publishing via an exclusive sibling

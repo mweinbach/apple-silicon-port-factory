@@ -101,6 +101,8 @@ priv const RAW_CODE_HASH_DOMAIN: u64 = 0x5241_5743_4F44_4531u64 // "RAWCODE1"
 priv const PE_FILE_HASH_DOMAIN: u64 = 0x5045_4649_4C45_3031u64  // "PEFILE01"
 priv const PE_META_KNOB_DOMAIN: u64 = 0x5045_4D45_5441_3031u64  // "PEMETA01"
 priv const JIT_KNOB_DOMAIN: u64 = 0x4A49_544B_4E4F_4231u64      // "JITKNOB1"
+priv const FLAGS_DEAD_CALL_KNOB_TAG: u64 = 0x464C_4147_4341_4C4Cu64 // "FLAGCALL"
+priv const FLAGS_DEAD_RET_KNOB_TAG: u64 = 0x464C_4147_5245_5431u64  // "FLAGRET1"
 priv const TARGET_ABI_TAG: [u8; 22] = b"x86_64->aarch64-darwin"
 
 /// Typed, recoverable failure returned across `store`, `prewarm`, and `loader`.
@@ -135,6 +137,7 @@ pub enum AotCacheError {
     UnresolvedReloc { kind: u8, va: u64, slot_off: u32 }
     Destroyed
     BlockNotFound { rip: u64 }
+    VerifyMismatch { path: str, rip: u64, reason: str }
 }
 
 /// Format `std.sys.IoKind` as a short diagnostic string.
@@ -195,6 +198,9 @@ pub fn AotCacheError.message(err: AotCacheError) -> str {
         }
         .Destroyed => "loaded AOT image has already been destroyed"
         .BlockNotFound { rip } => "no compiled AOT block at guest RIP $rip"
+        .VerifyMismatch { path, rip, reason } => {
+            "AOT verify mismatch in '$path' at RIP $rip: $reason"
+        }
     }
 }
 
@@ -375,6 +381,66 @@ pub fn pe_meta_hash(headers: pe_image.Headers) -> u64 {
     h.finish()[0]
 }
 
+/// Return the default Win64 `flags_dead_at_call` setting for `jit_opts`:
+/// `true` when `pin_regs && budget_light` (i.e. `runner_aot_jit_opts()`), else `false`.
+pub fn default_flags_dead_at_call(jit_opts: x86_jit.JitOptions) -> bool {
+    jit_opts.pin_regs && jit_opts.budget_light
+}
+
+/// Fold `flags_dead_at_call` and `flags_dead_at_ret` into `AotKey.knobs` digest bits
+/// `[63:39]` without touching the explicit ABI bits `[38:0]`. Leaves `knobs` unchanged
+/// when `flags_dead_at_call == default_flags_dead_at_call(jit_opts)` and `!flags_dead_at_ret`
+/// so default `encode_jit_knobs` / `encode_pe_knobs` keys match `prewarm_*` keys exactly.
+priv fn mix_flags_dead_knobs(
+    knobs: u64,
+    jit_opts: x86_jit.JitOptions,
+    flags_dead_at_call: bool,
+    flags_dead_at_ret: bool,
+) -> u64 {
+    let out = knobs
+    if flags_dead_at_call != default_flags_dead_at_call(jit_opts) {
+        out = aot_format.mix_knob_digest(out, FLAGS_DEAD_CALL_KNOB_TAG)
+    }
+    if flags_dead_at_ret {
+        out = aot_format.mix_knob_digest(out, FLAGS_DEAD_RET_KNOB_TAG)
+    }
+    out
+}
+
+/// Fold `opts`'s effective `flags_dead_at_call` and `flags_dead_at_ret` settings into
+/// `knobs` digest bits `[63:39]` without touching explicit ABI bits `[38:0]`.
+pub fn mix_prewarm_flags_dead_knobs(knobs: u64, opts: PrewarmOptions) -> u64 {
+    mix_flags_dead_knobs(
+        knobs,
+        opts.jit,
+        opts.effective_flags_dead_at_call(),
+        opts.flags_dead_at_ret,
+    )
+}
+
+priv fn jit_opts_from_knobs(knobs: u64) -> x86_jit.JitOptions {
+    let is_pinned = aot_format.knob_bit_set(knobs, aot_format.KNOB_BIT_XMM_PIN)
+    let use_stubs = aot_format.knob_bit_set(knobs, aot_format.KNOB_BIT_RAS)
+        && aot_format.knob_bit_set(knobs, aot_format.KNOB_BIT_AOT_PROBE)
+    let opts = if is_pinned {
+        x86_jit.JitOptions.new_pinned()
+    } else if use_stubs {
+        x86_jit.JitOptions.new_tuned()
+    } else {
+        x86_jit.JitOptions.default()
+    }
+    opts.tso = aot_format.knob_bit_set(knobs, aot_format.KNOB_BIT_TSO)
+    opts.stack_tso = aot_format.knob_bit_set(knobs, aot_format.KNOB_BIT_STACK_TSO)
+    opts.exact_nan = !aot_format.knob_bit_set(knobs, aot_format.KNOB_BIT_FAST_NAN)
+    opts.track_last_bits = aot_format.knob_bit_set(knobs, aot_format.KNOB_BIT_LAST_BITS)
+    opts.use_stubs = use_stubs
+    opts.pin_regs = is_pinned
+    opts.lse2_tso = aot_format.knob_bit_set(knobs, aot_format.KNOB_BIT_LSE2_TRAP)
+    opts.budget_light = aot_format.knob_bit_set(knobs, aot_format.KNOB_BIT_BUDGET_LIGHT)
+    opts.opt_region = aot_format.knob_bit_set(knobs, KNOB_BIT_OPT_REGION)
+    opts
+}
+
 /// Encode `JitOptions`, `ImageHashMode`, and PE layout flag into `AotKey.knobs` using
 /// Rust-aligned explicit bit positions in bits `[38:0]` (`KNOB_BIT_RAS = 0` and
 /// `KNOB_BIT_AOT_PROBE = 27` when `use_stubs`, `KNOB_BIT_RO_PLAIN = 3`,
@@ -430,7 +496,12 @@ pub fn encode_jit_knobs(
     h.word(jit_opts.max_insns.to_u64())
     h.word(hash_mode_tag(mode))
     h.word(if is_file_layout { 1u64 } else { 0u64 })
-    aot_format.mix_knob_digest(low, h.finish()[0])
+    let mixed = aot_format.mix_knob_digest(low, h.finish()[0])
+    if default_flags_dead_at_call(jit_opts) {
+        aot_format.mix_knob_digest(mixed, FLAGS_DEAD_CALL_KNOB_TAG)
+    } else {
+        mixed
+    }
 }
 
 /// Compute a deterministic `AotKey.knobs` word for a PE32+ module.

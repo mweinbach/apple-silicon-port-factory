@@ -59,8 +59,12 @@ priv const MIN_CC_PAD: u64 = 4u64
 priv const MAX_TRAMP_LEN: u64 = 32u64
 priv const MAX_TRAMP_INSNS: u64 = 4u64
 priv const MAX_EXTRA_ROOTS: u64 = 4_000_000u64
-priv const MAX_LIVENESS_PEEK_INSNS: u32 = 8u32
-priv const MAX_LIVENESS_PEEK_BYTES: u32 = 64u32
+/// Maximum number of successor-block hops scanned by intraprocedural flag liveness
+/// (matches Rust `FLAGLAZY_DEPTH = 6`).
+pub const FLAGLAZY_DEPTH: u32 = 6u32
+
+priv const MAX_LIVENESS_PEEK_INSNS: u32 = 64u32
+priv const MAX_LIVENESS_PEEK_BYTES: u32 = 512u32
 
 /// Default worker thread count for pure `PrewarmOptions.default()` (`1`; `x86_aot_cache`
 /// keeps `caps: []` and stays single-threaded unless a caller explicitly requests more).
@@ -141,14 +145,37 @@ pub struct PrewarmOptions {
     /// `call r/m64` (`W6-H3` host-hook safety; defaults to `true` for offline AOT).
     pub guard_indirect_calls: bool = true
     /// Optional guest hook VAs excluded from Phase 3 `opt_region` multi-block merging,
-    /// leaf-call inlining, 1-hop inter-block flag peeking, and trailing `b next` trimming
+    /// leaf-call inlining, inter-block flag peeking, and trailing `b next` trimming
     /// (sorted internally so callers may pass VAs in any order).
     pub skip_hook_vas: Vec<u64> = []
+    /// Under Win64 ABI, treat architectural flags (`CF|PF|ZF|SF|OF`) as dead (`0`) across
+    /// `.Call` / `.IndirectCall` and enable multi-hop flag liveness even for unpinned AOT.
+    /// Defaults to `false` in `PrewarmOptions.default()` so strict/synthetic tests checking
+    /// flags across calls remain valid; automatically defaults to `true` when
+    /// `jit.pin_regs && jit.budget_light` (i.e. `runner_aot_jit_opts()`) unless overridden
+    /// via `flags_dead_at_call_override`.
+    pub flags_dead_at_call: bool = false
+    /// Optional explicit override for `flags_dead_at_call` that applies even when
+    /// `jit.pin_regs && jit.budget_light`.
+    pub flags_dead_at_call_override: Option<bool> = .None
+    /// Under Win64 ABI, treat architectural flags as dead (`0`) at `.Return` when `true`
+    /// (defaults to `false`; `.Return` stays conservative `FLAG_ALL` unless opted in).
+    pub flags_dead_at_ret: bool = false
+}
+
+/// Resolve the effective `flags_dead_at_call` flag for `opts`: honors
+/// `flags_dead_at_call_override` when `.Some`, otherwise enables dead-at-call when
+/// `opts.flags_dead_at_call` is set or `default_flags_dead_at_call(opts.jit)` is `true`.
+pub fn PrewarmOptions.effective_flags_dead_at_call(opts: PrewarmOptions) -> bool {
+    match opts.flags_dead_at_call_override {
+        .Some(v) => v
+        .None => opts.flags_dead_at_call || default_flags_dead_at_call(opts.jit)
+    }
 }
 
 /// Default `PrewarmOptions` (`x86_jit.JitOptions.default()`, `standard_stub_offs()`,
 /// leaf depth `128`, intra-`.pdata` depth `1024`, `65_536` max blocks, `threads: 1`,
-/// `schedule_layout: true`, `continue_after_bailout: true`).
+/// `schedule_layout: true`, `continue_after_bailout: true`, `flags_dead_at_call: false`).
 pub fn PrewarmOptions.default() -> PrewarmOptions {
     PrewarmOptions {
         jit: x86_jit.JitOptions.default()
@@ -169,6 +196,9 @@ pub fn PrewarmOptions.default() -> PrewarmOptions {
         profile_roots: []
         guard_indirect_calls: true
         skip_hook_vas: []
+        flags_dead_at_call: false
+        flags_dead_at_call_override: .None
+        flags_dead_at_ret: false
     }
 }
 
@@ -513,6 +543,8 @@ priv struct CompileConfig {
     continue_after_bailout: bool
     use_direct_stubs: bool
     guard_indirect_calls: bool
+    flags_dead_at_call: bool
+    flags_dead_at_ret: bool
     base_va: u64
     pref_base: u64
     img_size: u64
@@ -883,12 +915,24 @@ priv fn check_trimmable_tail(
         return .None
     }
     let words = prev_blk.aot_words.view_of()
+    if words.len() < 2u64 || words.len() > std.u32.MAX.to_u64() {
+        return .None
+    }
+    check_trimmable_tail_target(prev_blk, prev_sites, next_blk.entry_rip, has_stub_offs)
+}
+
+priv fn check_trimmable_tail_target(
+    prev_blk: x86_jit.CompiledBlock,
+    prev_sites: [x86_jit.StubPatchSite],
+    target: u64,
+    has_stub_offs: bool,
+) -> Option<(u64, u64)> {
+    let words = prev_blk.aot_words.view_of()
     let wlen = words.len()
     if wlen < 2u64 || wlen > std.u32.MAX.to_u64() {
         return .None
     }
     let links = prev_blk.links.view_of()
-    let target = next_blk.entry_rip
 
     // Case 1: trailing unconditional `B` at `wlen - 1`.
     let last_idx = wlen - 1u64
@@ -909,6 +953,16 @@ priv fn check_trimmable_tail(
             }
         }
         if match_li != std.u64.MAX {
+            for li in 0u64..links.len() {
+                if li != match_li {
+                    let l = links[li]
+                    if l.word_offset.to_u64() >= last_idx
+                        || (l.orig_word == x86_jit.A64_NOP && l.word_offset.to_u64() + 1u64 >= last_idx)
+                    {
+                        return .None
+                    }
+                }
+            }
             for s in prev_sites {
                 if s.word_offset.to_u64() >= last_idx {
                     return .None
@@ -960,8 +1014,13 @@ priv fn check_trimmable_tail(
         return .None
     }
     for li in 0u64..links.len() {
-        if li != match_li && links[li].word_offset.to_u64() >= site {
-            return .None
+        if li != match_li {
+            let l = links[li]
+            if l.word_offset.to_u64() >= site
+                || (l.orig_word == x86_jit.A64_NOP && l.word_offset.to_u64() + 1u64 >= site)
+            {
+                return .None
+            }
         }
     }
     for si in 0u64..prev_sites.len() {
@@ -1157,7 +1216,7 @@ priv fn pack_image_full(
         for bi in 0u64..chunk_len {
             trim_lens.push(compiled[order[chunk_start + bi].1].aot_words.len())
         }
-        if opt_region && phys.len() >= 2u64 {
+        if phys.len() >= 2u64 {
             let has_soffs = stub_offs_opt.is_some()
             let empty_sv: Vec<x86_jit.StubPatchSite> = []
             for p in 0u64..(phys.len() - 1u64) {
@@ -1332,13 +1391,30 @@ priv fn insn_uses_fs_seg(ins: x86_ir.DecodedInsn) -> bool {
     false
 }
 
-/// Conservatively compute the 5-bit architectural flag mask (`CF|PF|ZF|SF|OF`) live on
-/// entry to static successor `target_va` via a pure 1-hop decode (up to 8 instructions)
-/// and `x86_jit.compute_liveness(..., FLAG_ALL)`. Returns `FLAG_ALL` (`0x1F`) whenever
-/// `target_va` is outside executable spans, crosses `.pdata` function roots (so external
-/// hook entries are never assumed to kill flags), fails to decode, or does not kill flags
-/// before reading them. Pure and order-independent so parallel prewarm stays deterministic.
-priv fn target_entry_live_flags(
+priv fn is_hook_va(skip_hook_vas: [u64], va: u64, len: u32) -> bool {
+    !skip_hook_vas.is_empty() && aot_format.range_hits_sorted_va(skip_hook_vas, va, len)
+}
+
+priv fn insn_near_target(ins: x86_ir.DecodedInsn) -> u64 {
+    if ins.op_count >= 1u8 {
+        let op0 = ins.op(0u8)
+        if op0.kind == .NearBranch || op0.kind == .Imm { op0.imm } else { 0u64 }
+    } else {
+        0u64
+    }
+}
+
+priv fn call_target_dead_flags(cfg: CompileConfig, skip_hook_vas: [u64], target: u64) -> u8 {
+    if !cfg.flags_dead_at_call {
+        return x86_jit.FLAG_ALL
+    }
+    if target != 0u64 && is_hook_va(skip_hook_vas, target, 1u32) {
+        return x86_jit.FLAG_ALL
+    }
+    0u8
+}
+
+priv fn target_entry_live_flags_rec(
     data: [u8],
     spans: [CodeSpan],
     pdata: [PdataRange],
@@ -1346,9 +1422,17 @@ priv fn target_entry_live_flags(
     cur_root: Option<u32>,
     skip_hook_vas: [u64],
     target_va: u64,
+    depth: u32,
+    mut visited: [u64; 8],
+    vlen: u64,
 ) -> u8 {
-    if !skip_hook_vas.is_empty() && aot_format.range_hits_sorted_va(skip_hook_vas, target_va, 1u32) {
+    if is_hook_va(skip_hook_vas, target_va, 1u32) || vlen >= 8u64 {
         return x86_jit.FLAG_ALL
+    }
+    for vi in 0u64..vlen {
+        if visited[vi] == target_va {
+            return x86_jit.FLAG_ALL
+        }
     }
     let .Some(dst_rva) = va_to_exec_rva(spans, cfg.base_va, target_va) else {
         return x86_jit.FLAG_ALL
@@ -1376,7 +1460,8 @@ priv fn target_entry_live_flags(
         return x86_jit.FLAG_ALL
     }
     let max_n = std.num.min(cfg.jit.max_insns, MAX_LIVENESS_PEEK_INSNS)
-    let .Ok(t_insns) = try decode_slice_block(data[slice_start..slice_end], target_va, max_n, MAX_LIVENESS_PEEK_BYTES) else {
+    let max_b = std.num.min(cfg.max_block_bytes, MAX_LIVENESS_PEEK_BYTES)
+    let .Ok(t_insns) = try decode_slice_block(data[slice_start..slice_end], target_va, max_n, max_b) else {
         return x86_jit.FLAG_ALL
     }
     if t_insns.is_empty() {
@@ -1385,7 +1470,11 @@ priv fn target_entry_live_flags(
     let safe_len: u64 = 0u64
     while safe_len < t_insns.len() {
         let ti = t_insns[safe_len]
-        if !ti.is_valid() || ti.mnemonic == .Invalid || insn_uses_fs_seg(ti) {
+        if !ti.is_valid()
+            || ti.mnemonic == .Invalid
+            || insn_uses_fs_seg(ti)
+            || is_hook_va(skip_hook_vas, ti.ip, ti.len.to_u32())
+        {
             break
         }
         safe_len += 1u64
@@ -1393,12 +1482,90 @@ priv fn target_entry_live_flags(
     if safe_len == 0u64 {
         return x86_jit.FLAG_ALL
     }
-    let live = x86_jit.compute_liveness(t_insns.view_of()[0u64..safe_len], cfg.jit, x86_jit.FLAG_ALL)
-    if live.is_empty() { x86_jit.FLAG_ALL } else { live[0u64] & x86_jit.FLAG_ALL }
+    let t_slice = t_insns.view_of()[0u64..safe_len]
+    let live_all_vec = x86_jit.compute_liveness(t_slice, cfg.jit, x86_jit.FLAG_ALL)
+    let live_if_all = if live_all_vec.is_empty() { x86_jit.FLAG_ALL } else { live_all_vec[0u64] & x86_jit.FLAG_ALL }
+    if live_if_all == 0u8 || safe_len < t_insns.len() {
+        return live_if_all
+    }
+    let live_none_vec = x86_jit.compute_liveness(t_slice, cfg.jit, 0u8)
+    let live_if_none = if live_none_vec.is_empty() { x86_jit.FLAG_ALL } else { live_none_vec[0u64] & x86_jit.FLAG_ALL }
+    let through = live_if_all & (x86_jit.FLAG_ALL ^ live_if_none)
+    if through == 0u8 {
+        return live_if_none
+    }
+    let last = t_insns[safe_len - 1u64]
+    let last_tgt = insn_near_target(last)
+    let succ_live: u8 = match last.flow {
+        .Call => call_target_dead_flags(cfg, skip_hook_vas, last_tgt)
+        .IndirectCall => if cfg.flags_dead_at_call { 0u8 } else { x86_jit.FLAG_ALL }
+        .Return => if cfg.flags_dead_at_ret { 0u8 } else { x86_jit.FLAG_ALL }
+        _ => {
+            if depth <= 1u32 {
+                x86_jit.FLAG_ALL
+            } else {
+                visited[vlen] = target_va
+                let next_vlen = vlen + 1u64
+                match last.flow {
+                    .Next => {
+                        let nxt = last.next_ip()
+                        if nxt > last.ip {
+                            target_entry_live_flags_rec(data, spans, pdata, cfg, cur_root, skip_hook_vas, nxt, depth - 1u32, mut visited, next_vlen)
+                        } else {
+                            x86_jit.FLAG_ALL
+                        }
+                    }
+                    .UnconditionalBranch => {
+                        if last_tgt != 0u64 {
+                            target_entry_live_flags_rec(data, spans, pdata, cfg, cur_root, skip_hook_vas, last_tgt, depth - 1u32, mut visited, next_vlen)
+                        } else {
+                            x86_jit.FLAG_ALL
+                        }
+                    }
+                    .ConditionalBranch => {
+                        let nxt = last.next_ip()
+                        let fl = if nxt > last.ip {
+                            target_entry_live_flags_rec(data, spans, pdata, cfg, cur_root, skip_hook_vas, nxt, depth - 1u32, mut visited, next_vlen)
+                        } else {
+                            x86_jit.FLAG_ALL
+                        }
+                        if (fl & through) == through || last_tgt == 0u64 {
+                            x86_jit.FLAG_ALL
+                        } else {
+                            fl | target_entry_live_flags_rec(data, spans, pdata, cfg, cur_root, skip_hook_vas, last_tgt, depth - 1u32, mut visited, next_vlen)
+                        }
+                    }
+                    _ => x86_jit.FLAG_ALL
+                }
+            }
+        }
+    }
+    live_if_none | (succ_live & through)
 }
 
-/// Compute conservative inter-block `exit_live_flags` for `insns` under pinned AOT mode.
-/// Always keeps `FLAG_ALL` (`0x1F`) for unpinned mode, `ret`, `call`, indirect branches,
+/// Conservatively compute the 5-bit architectural flag mask (`CF|PF|ZF|SF|OF`) live on
+/// entry to static successor `target_va` via bounded multi-hop backward intraprocedural
+/// flag liveness (up to `FLAGLAZY_DEPTH = 6` hops) over `x86_jit.compute_liveness`.
+/// Stops conservatively with `FLAG_ALL` (`0x1F`) at executable-span bounds, `.pdata`
+/// function-root boundaries, `skip_hook_vas`, indirect/unknown targets, decode failures,
+/// and cycles. Pure and order-independent so parallel prewarm stays deterministic.
+priv fn target_entry_live_flags(
+    data: [u8],
+    spans: [CodeSpan],
+    pdata: [PdataRange],
+    cfg: CompileConfig,
+    cur_root: Option<u32>,
+    skip_hook_vas: [u64],
+    target_va: u64,
+) -> u8 {
+    let visited: [u64; 8] = [0u64; 8]
+    target_entry_live_flags_rec(data, spans, pdata, cfg, cur_root, skip_hook_vas, target_va, FLAGLAZY_DEPTH, mut visited, 0u64)
+}
+
+/// Compute conservative inter-block `exit_live_flags` for `insns` under pinned AOT or when
+/// `flags_dead_at_call` / `flags_dead_at_ret` is enabled. Marks `.Call`/`.IndirectCall`
+/// dead (`0`) when `cfg.flags_dead_at_call` (respecting `skip_hook_vas`), `.Return` dead
+/// only when `cfg.flags_dead_at_ret`, and keeps `FLAG_ALL` (`0x1F`) for indirect branches
 /// and unknown or cross-function targets.
 priv fn compute_exit_live_flags(
     data: [u8],
@@ -1409,16 +1576,11 @@ priv fn compute_exit_live_flags(
     skip_hook_vas: [u64],
     insns: [x86_ir.DecodedInsn],
 ) -> u8 {
-    if !cfg.jit.pin_regs || insns.is_empty() {
+    if (!cfg.jit.pin_regs && !cfg.flags_dead_at_call && !cfg.flags_dead_at_ret) || insns.is_empty() {
         return x86_jit.FLAG_ALL
     }
     let last = insns[insns.len() - 1u64]
-    let last_tgt: u64 = if last.op_count >= 1u8 {
-        let op0 = last.op(0u8)
-        if op0.kind == .NearBranch || op0.kind == .Imm { op0.imm } else { 0u64 }
-    } else {
-        0u64
-    }
+    let last_tgt = insn_near_target(last)
     match last.flow {
         .Next => {
             let nxt = last.next_ip()
@@ -1448,7 +1610,120 @@ priv fn compute_exit_live_flags(
                 fall_live | target_entry_live_flags(data, spans, pdata, cfg, cur_root, skip_hook_vas, last_tgt)
             }
         }
+        .Call => call_target_dead_flags(cfg, skip_hook_vas, last_tgt)
+        .IndirectCall => if cfg.flags_dead_at_call { 0u8 } else { x86_jit.FLAG_ALL }
+        .Return => if cfg.flags_dead_at_ret { 0u8 } else { x86_jit.FLAG_ALL }
         _ => x86_jit.FLAG_ALL
+    }
+}
+
+priv fn region_has_forward_succ(blocks: [x86_jit.RegionBlock], bi: u64, rip: u64) -> bool {
+    let i = bi + 1u64
+    while i < blocks.len() {
+        if blocks[i].entry_rip == rip {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn region_has_leaf(leaves: [x86_jit.RegionBlock], rip: u64) -> bool {
+    for lf in leaves {
+        if lf.entry_rip == rip {
+            return true
+        }
+    }
+    false
+}
+
+/// Tighten `reg.blocks[bi].exit_live_flags` for every block in a finalized multi-block or
+/// leaf-inlining forward region so each block's external-exit mask reflects ONLY the
+/// multi-hop `target_entry_live_flags` of outgoing edges that actually leave `reg` (never
+/// polluted by sibling successors merged inside `reg`). Leaves `reg.exit_live_flags`
+/// unchanged so fallback to single-block compilation of `reg.blocks[0]` stays sound.
+priv fn refine_region_side_exit_liveness(
+    data: [u8],
+    spans: [CodeSpan],
+    pdata: [PdataRange],
+    cfg: CompileConfig,
+    cur_root: Option<u32>,
+    skip_hook_vas: [u64],
+    mut reg: x86_jit.Region,
+) {
+    if !cfg.jit.pin_regs && !cfg.flags_dead_at_call && !cfg.flags_dead_at_ret {
+        return
+    }
+    let nb = reg.blocks.len()
+    if nb == 0u64 || (nb == 1u64 && reg.leaf_callees.is_empty()) {
+        return
+    }
+    let side_masks: Vec<u8> = Vec.with_capacity(nb)
+    let b_view = reg.blocks.view_of()
+    let l_view = reg.leaf_callees.view_of()
+    for bi in 0u64..nb {
+        let ins_view = b_view[bi].insns.view_of()
+        let ilen = ins_view.len()
+        if ilen == 0u64 {
+            side_masks.push(x86_jit.FLAG_ALL)
+            continue
+        }
+        let mask: u8 = match x86_jit.classify_region_term(ins_view, ilen) {
+            .Fallthrough { next_rip } => {
+                if region_has_forward_succ(b_view, bi, next_rip) {
+                    0u8
+                } else {
+                    target_entry_live_flags(data, spans, pdata, cfg, cur_root, skip_hook_vas, next_rip)
+                }
+            }
+            .Jump { target } => {
+                if region_has_forward_succ(b_view, bi, target) {
+                    0u8
+                } else {
+                    target_entry_live_flags(data, spans, pdata, cfg, cur_root, skip_hook_vas, target)
+                }
+            }
+            .Cond { fall_rip, taken_rip, .. } => {
+                let m: u8 = 0u8
+                if !region_has_forward_succ(b_view, bi, fall_rip) {
+                    m |= target_entry_live_flags(data, spans, pdata, cfg, cur_root, skip_hook_vas, fall_rip)
+                }
+                if m != x86_jit.FLAG_ALL && !region_has_forward_succ(b_view, bi, taken_rip) {
+                    m |= target_entry_live_flags(data, spans, pdata, cfg, cur_root, skip_hook_vas, taken_rip)
+                }
+                m
+            }
+            .Call { target, ret_rip } => {
+                if region_has_leaf(l_view, target) {
+                    if region_has_forward_succ(b_view, bi, ret_rip) {
+                        0u8
+                    } else if cfg.flags_dead_at_call && !is_hook_va(skip_hook_vas, target, 1u32) {
+                        0u8
+                    } else {
+                        target_entry_live_flags(data, spans, pdata, cfg, cur_root, skip_hook_vas, ret_rip)
+                    }
+                } else {
+                    call_target_dead_flags(cfg, skip_hook_vas, target)
+                }
+            }
+            .Ret => if cfg.flags_dead_at_ret { 0u8 } else { x86_jit.FLAG_ALL }
+            .Other => {
+                let last = ins_view[ilen - 1u64]
+                if last.flow == .IndirectCall && cfg.flags_dead_at_call {
+                    0u8
+                } else if last.flow == .Call {
+                    call_target_dead_flags(cfg, skip_hook_vas, insn_near_target(last))
+                } else if last.flow == .Return && cfg.flags_dead_at_ret {
+                    0u8
+                } else {
+                    x86_jit.FLAG_ALL
+                }
+            }
+        }
+        side_masks.push(mask & x86_jit.FLAG_ALL)
+    }
+    for bi in 0u64..nb {
+        reg.blocks[bi].exit_live_flags = side_masks[bi]
     }
 }
 
@@ -1785,6 +2060,7 @@ priv fn compile_one_item(
             skip_hook_vas,
             exit_live,
         )
+        refine_region_side_exit_liveness(data, spans, pdata, cfg, cur_root, skip_hook_vas, mut reg)
         try x86_jit.compile_region_outcome_with_stats(reg, cfg.jit, stub_opts)
     } else {
         match move (try x86_jit.compile_block_outcome_with_stubs(insns.view_of(), cfg.jit, exit_live, stub_opts)) {
@@ -2278,6 +2554,109 @@ priv fn finish_prewarm(
     }
 }
 
+priv fn recompile_block_for_verify(
+    data: [u8],
+    spans: [CodeSpan],
+    pdata: [PdataRange],
+    cfg: CompileConfig,
+    skip_hook_vas: [u64],
+    va: u64,
+    stub_opts: x86_jit.StubCompileOptions,
+) -> Option<(x86_jit.CompiledBlock, Vec<x86_jit.StubPatchSite>)> {
+    let .Some(rva) = va_to_exec_rva(spans, cfg.base_va, va) else {
+        return .None
+    }
+    let .Some(si) = find_span_idx(spans, rva) else {
+        return .None
+    }
+    let sp = spans[si]
+    let span_rva_end = sp.rva_end
+    let cur_root: Option<u32> = .None
+    if find_pdata_range(pdata, rva) is .Some(pr) {
+        cur_root = .Some(pr.root_rva)
+        let pr_end = pr.end_rva.to_u64()
+        if pr_end < span_rva_end {
+            span_rva_end = pr_end
+        }
+    }
+    let slice_start = sp.data_off + (rva - sp.rva_start)
+    let slice_end = sp.data_off + (span_rva_end - sp.rva_start)
+    if slice_start >= slice_end || slice_end > data.len() {
+        return .None
+    }
+    let .Ok(insns) = try decode_slice_block(data[slice_start..slice_end], va, cfg.jit.max_insns, cfg.max_block_bytes) else {
+        return .None
+    }
+    if insns.is_empty() {
+        return .None
+    }
+    let exit_live = compute_exit_live_flags(data, spans, pdata, cfg, cur_root, skip_hook_vas, insns.view_of())
+    if cfg.jit.opt_region {
+        let cands = gather_region_candidates(
+            data,
+            spans,
+            pdata,
+            cfg,
+            cur_root,
+            skip_hook_vas,
+            va,
+            insns.view_of(),
+        )
+        let pdata_end_va = std.u64.saturating_add(cfg.base_va, span_rva_end)
+        let reg = x86_jit.build_forward_region(
+            insns.view_of(),
+            cands.view_of(),
+            pdata_end_va,
+            skip_hook_vas,
+            exit_live,
+        )
+        refine_region_side_exit_liveness(data, spans, pdata, cfg, cur_root, skip_hook_vas, mut reg)
+        match move (try x86_jit.compile_region_outcome_with_stats(reg, cfg.jit, stub_opts)) {
+            .Ok(.Compiled(cr)) => .Some((move cr.stub_block.block, move cr.stub_block.stub_sites))
+            _ => .None
+        }
+    } else {
+        match move (try x86_jit.compile_block_outcome_with_stubs(insns.view_of(), cfg.jit, exit_live, stub_opts)) {
+            .Ok(.Compiled(sb)) => .Some((move sb.block, move sb.stub_sites))
+            _ => .None
+        }
+    }
+}
+
+priv fn build_pe_pdata(pe: pe_image.Pe) -> Vec<PdataRange> {
+    let .Ok(rfs) = try pe.runtime_functions() else {
+        return []
+    }
+    let pdata: Vec<PdataRange> = Vec.with_capacity(rfs.len())
+    for i in 0u64..rfs.len() {
+        let rf = rfs[i]
+        if rf.begin_rva == 0u32 || rf.end_rva <= rf.begin_rva {
+            continue
+        }
+        let root_rva = resolve_pdata_root(pe, rf)
+        pdata.push(PdataRange { begin_rva: rf.begin_rva, end_rva: rf.end_rva, root_rva })
+    }
+    pdata.sort_unstable_by { a, b =>
+        let c = cmp_u64(a.begin_rva.to_u64(), b.begin_rva.to_u64())
+        if c == .Equal { cmp_u64(a.end_rva.to_u64(), b.end_rva.to_u64()) } else { c }
+    }
+    pdata
+}
+
+priv fn apply_prewarm_key_flags(key: aot_format.AotKey, opts: PrewarmOptions) -> aot_format.AotKey {
+    let knobs = mix_flags_dead_knobs(
+        key.knobs,
+        opts.jit,
+        opts.effective_flags_dead_at_call(),
+        opts.flags_dead_at_ret,
+    )
+    if knobs == key.knobs {
+        key
+    } else {
+        aot_format.AotKey.new(key.image_hash, key.image_base, key.image_size, key.codegen_hash, knobs)
+    }
+}
+
 priv fn make_compile_config(opts: PrewarmOptions, base_va: u64, pref_base: u64, img_size: u64) -> CompileConfig {
     CompileConfig {
         jit: opts.jit
@@ -2287,6 +2666,8 @@ priv fn make_compile_config(opts: PrewarmOptions, base_va: u64, pref_base: u64, 
         continue_after_bailout: opts.continue_after_bailout
         use_direct_stubs: opts.jit.use_stubs
         guard_indirect_calls: opts.guard_indirect_calls
+        flags_dead_at_call: opts.effective_flags_dead_at_call()
+        flags_dead_at_ret: opts.flags_dead_at_ret
         base_va
         pref_base
         img_size
@@ -2405,7 +2786,7 @@ pub fn prewarm_code(
     roots: [u64],
     opts: PrewarmOptions,
 ) -> PrewarmResult fails { AotCacheError } {
-    let key = module_key_for_code(code, base_va, opts.jit, opts.version_salt)
+    let key = apply_prewarm_key_flags(module_key_for_code(code, base_va, opts.jit, opts.version_salt), opts)
     let spans: Vec<CodeSpan> = []
     if !code.is_empty() {
         let len = std.num.min(code.len(), std.u32.MAX.to_u64() + 1u64)
@@ -2427,7 +2808,7 @@ pub fn prewarm_code_parallel(
     roots: [u64],
     opts: PrewarmOptions,
 ) -> PrewarmResult needs { std.tasks.Tasks } fails { AotCacheError } {
-    let key = module_key_for_code(code, base_va, opts.jit, opts.version_salt)
+    let key = apply_prewarm_key_flags(module_key_for_code(code, base_va, opts.jit, opts.version_salt), opts)
     let spans: Vec<CodeSpan> = []
     if !code.is_empty() {
         let len = std.num.min(code.len(), std.u32.MAX.to_u64() + 1u64)
@@ -3043,7 +3424,10 @@ priv fn prepare_pe(
     let base_va = mapped_base ?? pe.headers.image_base
     let pref_base = pe.headers.image_base
     let img_size = pe_img_limit(pe)
-    let key = module_key_for_pe(pe, mapped_base, opts.jit, opts.hash_mode, opts.version_salt, opts.lse2_digest)
+    let key = apply_prewarm_key_flags(
+        module_key_for_pe(pe, mapped_base, opts.jit, opts.hash_mode, opts.version_salt, opts.lse2_digest),
+        opts,
+    )
     let spans = build_pe_exec_spans(pe)
     let ro_spans = build_pe_ro_spans(pe)
     let data = pe.data()

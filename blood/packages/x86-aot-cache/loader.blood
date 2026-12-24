@@ -89,6 +89,12 @@ pub struct LoaderOptions {
     /// Diagnostic/testing switch forcing every reachable direct `LinkEnt` (`NOP`/`B`/`BL`)
     /// through the owning bank's 128 KiB far-branch island slab (`ldr x16, .+8; br x16; .quad`).
     pub force_far_links: bool = false
+    /// When `true` in `load_file_zero_copy_verified`, sample and verify blocks against
+    /// `x86_jit` when `FLAG_VERIFY_PENDING` is set on the `.aot` header.
+    pub verify_sample: bool = false
+    /// Deterministic sampling seed passed to `should_sample_verify` when `verify_sample`
+    /// is active.
+    pub sample_seed: u64 = 0u64
 }
 
 /// Default loader options for images produced by `prewarm` (`x86_jit` chained-entry ABI).
@@ -102,6 +108,8 @@ pub fn LoaderOptions.default() -> LoaderOptions {
         strict_cond_range: false
         skip_hook_vas: []
         force_far_links: false
+        verify_sample: false
+        sample_seed: 0u64
     }
 }
 
@@ -116,6 +124,8 @@ pub fn LoaderOptions.raw() -> LoaderOptions {
         strict_cond_range: false
         skip_hook_vas: []
         force_far_links: false
+        verify_sample: false
+        sample_seed: 0u64
     }
 }
 
@@ -132,6 +142,9 @@ pub struct LoadStats {
     pub far_islands_emitted: u64 = 0u64
     pub relocs_patched: u64 = 0u64
     pub region_bytes: u64 = 0u64
+    pub blocks_verified: u64 = 0u64
+    pub verify_mismatches: u64 = 0u64
+    pub verify_pending_cleared: bool = false
 }
 
 /// Read-only metadata entry for one loaded basic block (kept off executable pages).
@@ -641,6 +654,7 @@ pub struct LoadedAot {
     priv size_bytes: u64
     priv is_pinned_val: bool
     priv enter_stub_addr: u64
+    priv fast_thunk_base: u64 = 0u64
     priv stub_offs_val: x86_jit.StubBankOffsets
     priv bank_bases: Vec<u64>
     priv block_index: Map<u64, u64>
@@ -654,6 +668,13 @@ pub struct LoadedAot {
 priv fn preserve_populate_err(
     move primary: AotCacheError,
     _destroy_res: Result<(), x86_exec.ExecError>,
+) -> AotCacheError {
+    primary
+}
+
+priv fn preserve_cache_err(
+    move primary: AotCacheError,
+    _destroy_res: Result<(), AotCacheError>,
 ) -> AotCacheError {
     primary
 }
@@ -677,6 +698,17 @@ priv fn build_stub_page_with_words(words: [u32]) -> Vec<u8> {
         std.bytes.store_u32_le_slice(mut dst, i * aot_format.CODE_WORD_BYTES, words[i])
     }
     buf
+}
+
+priv fn stamp_words_into_stub_page(mut buf: Vec<u8>, word_off: u64, words: [u32]) {
+    let dst = buf.slice_mut(0u64, buf.len())
+    for i in 0u64..words.len() {
+        std.bytes.store_u32_le_slice(
+            mut dst,
+            (word_off + i) * aot_format.CODE_WORD_BYTES,
+            words[i],
+        )
+    }
 }
 
 priv fn copy_code_slice(
@@ -946,8 +978,8 @@ priv fn load_image_impl(
                 x86_jit.encode_link_branch(orig, site_va, dst_va)
             }
             if direct_opt is .Some(patched) {
-                let is_opt_region = aot_format.knob_bit_set(key.knobs, KNOB_BIT_OPT_REGION)
-                let final_word = if is_opt_region && !is_bl && (is_nop || is_b) && site_rt + 4u64 == dst_rt {
+                let allow_adj_nop = is_pinned || aot_format.knob_bit_set(key.knobs, KNOB_BIT_OPT_REGION)
+                let final_word = if allow_adj_nop && !is_bl && (is_nop || is_b) && site_rt + 4u64 == dst_rt {
                     aot_format.ARM64_NOP
                 } else {
                     patched
@@ -1051,11 +1083,15 @@ priv fn load_image_impl(
         stats.relocs_patched += 1u64
     }
 
-    // Assemble embedded real stub-bank code for pinned (241 words) or unpinned `use_stubs`
-    // (149 words) images; legacy images keep the external-trampoline `StubBindings` path.
+    // Assemble embedded real stub-bank code for pinned or unpinned `use_stubs` images;
+    // legacy images keep the external-trampoline `StubBindings` path. For pinned images,
+    // also stamp the PIC `APFT` fast-thunk table at bank 0 `+STATIC_FAST_THUNK_BANK_OFF`
+    // (`1024`), ending strictly `<= STATIC_FAST_THUNK_END_OFF` (`4080`).
     let use_embedded_stubs = false
+    let has_fast_thunks = false
     let stub_offs_val = x86_jit.StubBankOffsets.default()
     let stub_page_buf: Vec<u8> = []
+    let bank0_stub_page_buf: Vec<u8> = []
     let planned_stubs: Vec<PlannedStub> = []
     if is_pinned {
         let sb_img = try {
@@ -1065,6 +1101,20 @@ priv fn load_image_impl(
         }
         stub_offs_val = sb_img.offs
         stub_page_buf = build_stub_page_with_words(sb_img.words.view_of())
+        let ft_off_w = x86_jit.STATIC_FAST_THUNK_BANK_OFF.to_u64() / aot_format.CODE_WORD_BYTES
+        let ft_end_w = x86_jit.STATIC_FAST_THUNK_END_OFF.to_u64() / aot_format.CODE_WORD_BYTES
+        let pinned_bank = x86_jit.PinnedStubBank.from_offsets(aot_format.BUILD_VBASE, sb_img.offs)
+        let ft_words = x86_jit.emit_static_fast_thunk_table_words(pinned_bank)
+        if ft_words.is_empty()
+            || sb_img.words.len() > ft_off_w
+            || ft_off_w + ft_words.len() > ft_end_w
+            || ft_end_w * aot_format.CODE_WORD_BYTES > aot_format.AOT_STUBS_BYTES
+        {
+            fail .StubOverlap { index: 0u64, word_off: x86_jit.STATIC_FAST_THUNK_BANK_OFF / 4u32 }
+        }
+        bank0_stub_page_buf = build_stub_page_with_words(sb_img.words.view_of())
+        stamp_words_into_stub_page(mut bank0_stub_page_buf, ft_off_w, ft_words.view_of())
+        has_fast_thunks = true
         use_embedded_stubs = true
     } else if has_shared_stub_knobs {
         let sb_img = try {
@@ -1167,7 +1217,11 @@ priv fn load_image_impl(
             for bi in 0u64..bank_count {
                 let bbase = bank_bases[bi]
                 try {
-                    port_guest_mem.write_from(bbase, stub_page_buf.view_of())?
+                    if bi == 0u64 && has_fast_thunks {
+                        port_guest_mem.write_from(bbase, bank0_stub_page_buf.view_of())?
+                    } else {
+                        port_guest_mem.write_from(bbase, stub_page_buf.view_of())?
+                    }
                 } catch {
                     e => fail .Mem(e)
                 }
@@ -1293,6 +1347,12 @@ priv fn load_image_impl(
         }
     }
 
+    let fast_thunk_base: u64 = if has_fast_thunks && !bank_bases.is_empty() {
+        bank_bases[0u64]
+    } else {
+        0u64
+    }
+
     LoadedAot {
         arena: move arena
         key_val: key
@@ -1302,6 +1362,7 @@ priv fn load_image_impl(
         size_bytes: total_bytes
         is_pinned_val: is_pinned
         enter_stub_addr
+        fast_thunk_base
         stub_offs_val
         bank_bases: move bank_bases
         block_index: move idx_map
@@ -1415,6 +1476,51 @@ pub fn load_runtime(
     load_decoded_with_raw(rt.decoded, rt.raw.view_of(), bindings, opts)?
 }
 
+/// Zero-copy `mmap` load of an `.aot` file (v5–v9) at `path` that honors
+/// `aot_format.FLAG_VERIFY_PENDING` on the file header. When pending (or when
+/// `vopts.force_verify` is `true`), samples blocks via `should_sample_verify`, recompiles
+/// and compares each sampled block's ARM64 words against `x86_jit` (failing honestly with
+/// `AotCacheError.VerifyMismatch` without clearing the flag or leaking `MAP_JIT` on any
+/// divergence), and clears `FLAG_VERIFY_PENDING` atomically via
+/// `clear_verify_pending_in_place` when clean (silently skipping the clear on read-only
+/// paths such as `.app` bundles).
+pub fn load_file_zero_copy_verified(
+    path: str,
+    guest_code: [u8],
+    guest_base_va: u64,
+    bindings: StubBindings,
+    opts: LoaderOptions,
+    vopts: VerifyPendingOptions,
+) -> LoadedAot needs { std.sys.Fs, port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    validate_cache_dir(path)?
+    if vopts.max_file_bytes == 0u64 {
+        fail .InvalidOptions { reason: "max_file_bytes must be positive" }
+    }
+    let (loaded, was_pending, verified_count) = load_and_verify_mapped_file(
+        path,
+        guest_code,
+        guest_base_va,
+        bindings,
+        opts,
+        vopts,
+    )?
+    loaded.stats_val.blocks_verified = verified_count
+    if was_pending && vopts.clear_if_clean {
+        match (try clear_verify_pending_in_place(path, vopts.max_file_bytes)) {
+            .Ok(cleared) => loaded.stats_val.verify_pending_cleared = cleared
+            .Err(.Io { .. }) => {
+                // Read-only filesystem or un-writable `.app` bundle: keep verified load intact.
+                loaded.stats_val.verify_pending_cleared = false
+            }
+            .Err(e) => {
+                let destroy_res = try loaded.destroy()
+                fail preserve_cache_err(move e, destroy_res)
+            }
+        }
+    }
+    loaded
+}
+
 /// Decode raw `.aot` bytes (v5–v9) via `aot_format.decode_for_runtime` and load into a
 /// strictly W^X arena without copying clean machine code into an intermediate `Vec<u32>`.
 pub fn load_bytes(
@@ -1524,6 +1630,17 @@ pub fn LoadedAot.enter_addr(loaded: LoadedAot) -> u64 {
     }
 }
 
+/// Return the host VA of bank 0 (`bank0_base`) when the position-independent `APFT`
+/// fast-thunk table is stamped at bank 0 `+x86_jit.STATIC_FAST_THUNK_BANK_OFF` (`1024`),
+/// or `0` when unpinned, unstamped, or destroyed.
+pub fn LoadedAot.fast_thunk_code_base(loaded: LoadedAot) -> u64 {
+    if loaded.destroyed || !loaded.is_pinned_val {
+        0u64
+    } else {
+        loaded.fast_thunk_base
+    }
+}
+
 /// Return bank 0's 18-slot `aot_format.STUB_*` address table (all zeros when destroyed).
 pub fn LoadedAot.stub_bank_addrs(loaded: LoadedAot) -> [u64; 18] {
     if loaded.destroyed || loaded.bank_stubs.is_empty() {
@@ -1559,6 +1676,7 @@ pub fn LoadedAot.destroy(
     loaded.size_bytes = 0u64
     loaded.is_pinned_val = false
     loaded.enter_stub_addr = 0u64
+    loaded.fast_thunk_base = 0u64
     loaded.bank_bases.clear()
     loaded.block_index = Map.new()
     loaded.blocks.clear()

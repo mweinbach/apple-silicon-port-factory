@@ -1005,6 +1005,40 @@ pub fn AotStore.load_file_zero_copy(
     )?
 }
 
+/// Zero-copy `mmap` load of an `.aot` file at `path` bounded by `store.max_file_bytes`,
+/// verifying sampled blocks against `x86_jit` when `FLAG_VERIFY_PENDING` is set (or
+/// `vopts.force_verify` is `true`) and clearing the flag atomically when clean.
+pub fn AotStore.load_file_zero_copy_verified(
+    store: AotStore,
+    path: str,
+    guest_code: [u8],
+    guest_base_va: u64,
+    bindings: StubBindings,
+    opts: LoaderOptions,
+    vopts: VerifyPendingOptions,
+) -> LoadedAot needs { std.sys.Fs, port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    let eff_max = if vopts.max_file_bytes > store.max_file_bytes {
+        store.max_file_bytes
+    } else {
+        vopts.max_file_bytes
+    }
+    let eff = VerifyPendingOptions {
+        sample_seed: vopts.sample_seed
+        force_verify: vopts.force_verify
+        clear_if_clean: vopts.clear_if_clean
+        max_file_bytes: eff_max
+        read_guest_from_mem: vopts.read_guest_from_mem
+        is_mapped_pe: vopts.is_mapped_pe
+        jit: vopts.jit
+        flags_dead_at_call: vopts.flags_dead_at_call
+        flags_dead_at_call_override: vopts.flags_dead_at_call_override
+        flags_dead_at_ret: vopts.flags_dead_at_ret
+        guard_indirect_calls: vopts.guard_indirect_calls
+        max_block_bytes: vopts.max_block_bytes
+    }
+    x86_aot_cache.load_file_zero_copy_verified(path, guest_code, guest_base_va, bindings, opts, eff)?
+}
+
 /// Zero-copy `mmap` load of `store.path_for(name, key)` directly into a strictly W^X
 /// `LoadedAot`, verifying that `store.dir` is not a symlink and that the file's header matches
 /// `(name, key)`.

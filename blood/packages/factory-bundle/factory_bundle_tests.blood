@@ -1412,3 +1412,111 @@ test "static aot v7 pinned stub bank got veneer chain offset auto zero and clang
         assert linked_ids == [rep.symbol_id]
     }
 }
+
+test "payload entry filter rejects DepotDownloader DS_Store and macOS redistributable installers" {
+    assert is_skipped_bundle_entry_name(".DepotDownloader")
+    assert is_skipped_bundle_entry_name(".DS_Store")
+    assert !is_skipped_bundle_entry_name("data.rmdblob")
+    assert !is_skipped_bundle_entry_name(".gitignore")
+
+    assert is_macos_installer_rel_path("VC_redist.x64.exe")
+    assert is_macos_installer_rel_path("sub/vcredist_x86.EXE")
+    assert is_macos_installer_rel_path("DXSETUP.exe")
+    assert is_macos_installer_rel_path("_CommonRedist/DirectX/Jun2010/dx.cab")
+    assert is_macos_installer_rel_path("_commonredist/vcredist/setup.MSI")
+    assert !is_macos_installer_rel_path("_CommonRedist/readme.txt")
+    assert !is_macos_installer_rel_path("Game.exe")
+
+    assert is_skipped_bundle_entry(".DepotDownloader/manifest", false)
+    assert is_skipped_bundle_entry("sub/.DS_Store", false)
+    assert !is_skipped_bundle_entry("vc_redist.x64.exe", false)
+    assert is_skipped_bundle_entry("vc_redist.x64.exe", true)
+    assert !is_skipped_bundle_entry("data/pack.bin", true)
+}
+
+test "payload planner and fixed-point symlink pruner filter dangling escaping cyclic and chained links" {
+    provide { std.sys.MemFs } {
+        let root = "/payload"
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.write_atomic("/outside/secret.txt", b"no")?
+        std.sys.Fs.make_dir_all("$root/sub")?
+        std.sys.Fs.make_dir_all("$root/other")?
+        std.sys.Fs.make_dir_all("$root/d1")?
+        std.sys.Fs.make_dir_all("$root/d2")?
+        std.sys.Fs.make_dir_all("$root/.DepotDownloader")?
+        std.sys.Fs.make_dir_all("$root/_CommonRedist/vcredist")?
+
+        std.sys.Fs.write_atomic("$root/real.txt", b"ok")?
+        std.sys.Fs.write_atomic("$root/other/item.bin", b"ok")?
+        std.sys.Fs.write_atomic("$root/d1/x", b"ok")?
+        std.sys.Fs.write_atomic("$root/.DS_Store", b"junk")?
+        std.sys.Fs.write_atomic("$root/.DepotDownloader/secret", b"junk")?
+        std.sys.Fs.write_atomic("$root/_CommonRedist/vcredist/vc_redist.x64.exe", b"mz")?
+
+        // Safe relative symlinks.
+        std.sys.Fs.symlink("real.txt", "$root/ok_file")?
+        std.sys.Fs.symlink("../real.txt", "$root/sub/ok_up")?
+        std.sys.Fs.symlink("../other", "$root/sub/ok_dir")?
+        std.sys.Fs.symlink("ok_dir/../real.txt", "$root/sub/ok_via_dir")?
+
+        // Escaping symlinks (absolute, root-escaping, drive-prefixed, escaping via intermediate dir link).
+        std.sys.Fs.symlink("/outside/secret.txt", "$root/bad_abs")?
+        std.sys.Fs.symlink("../outside/secret.txt", "$root/bad_up")?
+        std.sys.Fs.symlink("C:\\Windows\\win.ini", "$root/bad_win")?
+        std.sys.Fs.symlink("ok_dir/../../outside/secret.txt", "$root/sub/bad_via_dir")?
+
+        // Dangling symlinks (missing target, trailing slash on file, through skipped `.DepotDownloader`).
+        std.sys.Fs.symlink("missing.txt", "$root/bad_missing")?
+        std.sys.Fs.symlink("real.txt/", "$root/bad_file_slash")?
+        std.sys.Fs.symlink(".DepotDownloader/secret", "$root/bad_depot")?
+
+        // Cycles: self, ancestor, 2-node symlink loop, and mutual directory cycle.
+        std.sys.Fs.symlink(".", "$root/bad_self_dir")?
+        std.sys.Fs.symlink("..", "$root/sub/bad_ancestor")?
+        std.sys.Fs.symlink("cyc_b", "$root/cyc_a")?
+        std.sys.Fs.symlink("cyc_a", "$root/cyc_b")?
+        std.sys.Fs.symlink("../d2", "$root/d1/to_d2")?
+        std.sys.Fs.symlink("../d1", "$root/d2/to_d1")?
+
+        // Fixed-point chain through rejected cyclic dir link `d2/to_d1` and skipped `.DepotDownloader` link.
+        std.sys.Fs.symlink("d2/to_d1/x", "$root/chain_mid")?
+        std.sys.Fs.symlink("chain_mid", "$root/chain_top")?
+        std.sys.Fs.symlink("bad_depot", "$root/chain_depot")?
+
+        assert classify_symlink_target(root, root, "real.txt") == .ValidFile
+        assert classify_symlink_target(root, "$root/sub", "../other") == .ValidDir
+        assert classify_symlink_target(root, root, "../outside/secret.txt") == .Escaping
+        assert classify_symlink_target(root, root, "/outside/secret.txt") == .Escaping
+        assert classify_symlink_target(root, root, "missing.txt") == .Dangling
+        assert classify_symlink_target(root, "$root/sub", "..") == .Cycle
+
+        let plan = plan_macos_payload_copy(root, .None, .None, PayloadCopyOptions { skip_installers: true })?
+        assert plan.report.files_copied == 3u64
+        assert plan.report.entries_skipped == 3u64
+        // Preserved: ok_file, sub/ok_up, sub/ok_dir, sub/ok_via_dir, d1/to_d2 (5 total).
+        assert plan.report.symlinks_preserved == 5u64
+        assert plan.report.symlinks_skipped_escaping == 4u64
+        assert plan.report.symlinks_skipped_cycle == 5u64
+        assert plan.report.symlinks_skipped_dangling == 6u64
+        assert plan.report.skipped_symlinks() == 15u64
+
+        // In-place `prune_macos_payload_dir` removes skipped entries and all 15 invalid symlinks,
+        // leaving the 5 valid symlinks and 0 remaining invalid symlinks.
+        let rep = prune_macos_payload_dir(root, PayloadCopyOptions { skip_installers: true })?
+        assert rep.entries_skipped == 3u64
+        assert rep.symlinks_preserved == 5u64
+        assert rep.skipped_symlinks() == 15u64
+        assert find_invalid_bundle_symlinks(root)?.is_empty()
+        assert factory_doctor.lstat_kind("$root/.DepotDownloader").is_none()
+        assert factory_doctor.lstat_kind("$root/.DS_Store").is_none()
+        assert factory_doctor.lstat_kind("$root/_CommonRedist/vcredist/vc_redist.x64.exe").is_none()
+        assert factory_doctor.lstat_kind("$root/chain_top").is_none()
+        assert factory_doctor.lstat_kind("$root/chain_depot").is_none()
+        assert factory_doctor.lstat_kind("$root/d2/to_d1").is_none()
+        assert factory_doctor.lstat_kind("$root/d1/to_d2") is .Some(.Symlink)
+        assert factory_doctor.lstat_kind("$root/sub/ok_via_dir") is .Some(.Symlink)
+        // Symlinked root is rejected honestly.
+        std.sys.Fs.symlink(root, "/payload_link")?
+        assert (try find_invalid_bundle_symlinks("/payload_link")) is .Err(.PathTraversal { .. })
+    }
+}

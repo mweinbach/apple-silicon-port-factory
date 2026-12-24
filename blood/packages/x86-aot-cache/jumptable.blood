@@ -10,8 +10,10 @@
 /// - 16-bit signed/unsigned relative offset tables (`movsx`/`movzx`) and secondary
 ///   8-bit/16-bit indirection tables
 /// - Hoisted `__ImageBase` tables (`[base + idx*4 + tbl_rva]; add off, base`)
-/// - Pre-scaled indices (`shl idx, 1|2|3`, `lea [idx*s]`) and slot pointers
+/// - Pre-scaled indices (`shl idx, 1..=6`, `lea [idx*s]`) and slot pointers
 ///   (`lea ptr, [base + idx*s]; mov off, [ptr]`)
+/// - Scaled-slot direct computed jump tables (`lea r, [rip+disp]; lea r, [r + idx*s]; jmp r`,
+///   or `shl idx, 1..=6; add/sub r, idx; jmp r`, as in MSVC AVX2 `memcpy`)
 /// - Direct 64-bit pointer tables (`jmp [table + idx*8]`, `mov r, [table + idx*8]; jmp r`)
 ///
 /// Strict validation: every table MUST have an explicit validated bound `1 <= count <= 4096`,
@@ -22,6 +24,8 @@ namespace x86_aot_cache
 
 /// Maximum number of entries accepted in a single statically discovered jump table.
 pub const MAX_JUMP_TABLE_ENTRIES: u64 = 4096u64
+
+priv const MAX_SCALED_SLOT_TABLE_ENTRIES: u64 = 256u64
 
 /// Maximum number of hint-upgrade re-analyses permitted per block during BFS closure.
 pub const MAX_JT_REANALYZE: u8 = 2u8
@@ -712,6 +716,68 @@ priv fn resolve_ptr_va_to_rva(va: u64, mod_base: u64, pref_base: u64, img_size: 
     .None
 }
 
+@overflow(wrap)
+priv fn resolve_scaled_slot_targets(
+    kind: JtVal,
+    data: [u8],
+    exec_spans: [CodeSpan],
+    pdata: [PdataRange],
+    cur_root: u32,
+    mod_base: u64,
+    pref_base: u64,
+    img_size: u64,
+) -> Vec<u64> {
+    if !jt_has_flag(kind, JTF_HAS_BOUND) || jt_has_flag(kind, JTF_HAS_INDIR) {
+        return []
+    }
+    let count = kind.bound.to_u64()
+    let stride = kind.stride.to_u64()
+    let valid_s = stride == 2u64 || stride == 4u64 || stride == 8u64 || stride == 16u64 || stride == 32u64 || stride == 64u64
+    if count == 0u64 || count > MAX_SCALED_SLOT_TABLE_ENTRIES || !valid_s {
+        return []
+    }
+    let .Some(tbl_rva) = resolve_ptr_va_to_rva(kind.tbl_va, mod_base, pref_base, img_size) else {
+        return []
+    }
+    let sub_from_base = jt_has_flag(kind, JTF_SUB_FROM_BASE)
+    let targets: Vec<u64> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let delta = i * stride
+        let target_rva: u64 = if sub_from_base {
+            if delta > tbl_rva {
+                return []
+            }
+            tbl_rva - delta
+        } else {
+            let sum = tbl_rva + delta
+            if sum < tbl_rva {
+                return []
+            }
+            sum
+        }
+        if target_rva >= img_size || target_rva > std.u32.MAX.to_u64() {
+            return []
+        }
+        let .Some(tpr) = find_pdata_range(pdata, target_rva) else {
+            return []
+        }
+        if tpr.root_rva != cur_root || !is_valid_jt_target(data, exec_spans, mod_base, target_rva) {
+            return []
+        }
+        targets.push(target_rva)
+    }
+    targets.sort_unstable_by { a, b => cmp_u64(a, b) }
+    let out: Vec<u64> = Vec.with_capacity(targets.len())
+    for i in 0u64..targets.len() {
+        if i == 0u64 || targets[i] != targets[i - 1u64] {
+            if (try port_bytes.checked_add_u64(mod_base, targets[i])) is .Ok(va) {
+                out.push(va)
+            }
+        }
+    }
+    out
+}
+
 /// Resolve and strictly validate a jump table for `kind` inside `.pdata` function `cur_root`.
 /// Requires an explicit bound `1 <= count <= MAX_JUMP_TABLE_ENTRIES` and rejects the ENTIRE
 /// table if ANY entry is out of bounds, unreadable, points inside the table itself, escapes
@@ -728,6 +794,9 @@ priv fn resolve_jt_targets(
     pref_base: u64,
     img_size: u64,
 ) -> Vec<u64> {
+    if kind.tag == JT_TABLE_PTR {
+        return resolve_scaled_slot_targets(kind, data, exec_spans, pdata, cur_root, mod_base, pref_base, img_size)
+    }
     if kind.tag != JT_TARGET16 && kind.tag != JT_TARGET32 && kind.tag != JT_TARGET64 {
         return []
     }
@@ -1048,6 +1117,10 @@ priv fn analyze_block_jt(
                                         mem.disp
                                     }
                                     jt_adjust_index(bv, sd)
+                                } else if bv.tag == JT_TABLE_PTR {
+                                    let updated = bv
+                                    updated.tbl_va = bv.tbl_va + disp
+                                    updated
                                 } else {
                                     jt_unknown()
                                 }
@@ -1174,6 +1247,10 @@ priv fn analyze_block_jt(
                             } else if dv.tag == JT_INDEX {
                                 let sd = if is32 { op1.imm.to_u32().cast_signed().to_i64() } else { op1.imm.cast_signed() }
                                 jt_adjust_index(dv, sd)
+                            } else if dv.tag == JT_TABLE_PTR && !is32 {
+                                let updated = dv
+                                updated.tbl_va = dv.tbl_va + op1.imm
+                                updated
                             } else {
                                 jt_unknown()
                             }
@@ -1199,6 +1276,18 @@ priv fn analyze_block_jt(
                                         } else {
                                             jt_const(regs.regs[dst].base_va - regs.regs[src].base_va)
                                         }
+                                    } else if regs.regs[dst].tag == JT_CONST && regs.regs[src].tag == JT_SCALED_INDEX {
+                                        let sv = regs.regs[src]
+                                        JtVal {
+                                            base_va: 0u64
+                                            tbl_va: regs.regs[dst].base_va
+                                            indir_va: sv.indir_va
+                                            bound: sv.bound
+                                            tag: JT_TABLE_PTR
+                                            stride: sv.stride
+                                            flags: (sv.flags & (JTF_HAS_INDIR | JTF_HAS_BOUND)) | JTF_SUB_FROM_BASE
+                                            extra: sv.extra
+                                        }
                                     } else if jt_make_target_from_off(regs.regs[src], regs.regs[dst], dst, true, mod_base) is .Some(t) {
                                         t
                                     } else {
@@ -1218,6 +1307,10 @@ priv fn analyze_block_jt(
                             } else if dv.tag == JT_INDEX {
                                 let sd = if is32 { op1.imm.to_u32().cast_signed().to_i64() } else { op1.imm.cast_signed() }
                                 jt_adjust_index(dv, 0i64 - sd)
+                            } else if dv.tag == JT_TABLE_PTR && !is32 {
+                                let updated = dv
+                                updated.tbl_va = dv.tbl_va - op1.imm
+                                updated
                             } else {
                                 jt_unknown()
                             }
@@ -1239,7 +1332,7 @@ priv fn analyze_block_jt(
             .Shl | .Sal => {
                 if op0.kind == .Reg {
                     if jt_gpr_idx(op0.reg) is .Some(dst) {
-                        let nv = if op1.kind == .Imm && (op1.imm == 1u64 || op1.imm == 2u64 || op1.imm == 3u64) {
+                        let nv = if op1.kind == .Imm && op1.imm >= 1u64 && op1.imm <= 6u64 {
                             let scale = (1u64 << op1.imm).to_u8()
                             let (hi, iva, ie, hb, bnd) = jt_extract_idx(regs.regs[dst])
                             JtVal {
