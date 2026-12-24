@@ -356,23 +356,42 @@ pub fn ucrt_cxx_detect_rethrow(
     if rec_va == cur { 1i32 } else { 0i32 }
 }
 
+/// Update `*__processing_throw()` for `__FrameUnwindFilter` and return `true`
+/// when a C++ exception (`0xE06D7363`) requires calling the thread's terminate
+/// handler. Callers holding `SLOT_CRT` or `UcrtSysState` locks should call this
+/// helper under the lock, release both locks, and then invoke the terminate
+/// handler so guest callbacks can safely re-enter CRT/UCRT exports.
+pub fn ucrt_frame_unwind_filter_should_terminate(
+    mut crt: win32_crt.CrtState,
+    ptrs_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if ptrs_va <= 0xFFFFu64 || !span_ok(ptrs_va, 8u64) { return false }
+    if probe_rd_u64(ptrs_va) is .Some(rec_va) && rec_va > 0xFFFFu64 && span_ok(rec_va, 4u64) {
+        if (try port_guest_mem.probe_ld32(rec_va)) is .Ok(code) {
+            let p_slot = win32_crt.crt_processing_throw(mut crt)
+            if code == CXX_EXCEPTION_CODE {
+                if p_slot != 0u64 && probe_span_writable(p_slot, 4u64) { let _ = wr_i32(p_slot, 0i32) }
+                return true
+            }
+            if (code == CLR_EXCEPTION || code == CLR_EXCEPTION_V4)
+                && p_slot != 0u64
+                && probe_span_writable(p_slot, 4u64)
+            {
+                let pending = rd_i32(p_slot) ?? 0i32
+                if pending > 0i32 { let _ = wr_i32(p_slot, pending - 1i32) }
+            }
+        }
+    }
+    false
+}
+
 pub fn ucrt_frame_unwind_filter(
     state: UcrtSysState,
     mut crt: win32_crt.CrtState,
     ptrs_va: u64,
 ) -> win32_crt.CrtCallOutcome needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
-    if rd_u64(ptrs_va) is .Some(rec_va) && rec_va != 0u64 {
-        if rd_u32(rec_va) is .Some(code) {
-            let p_slot = win32_crt.crt_processing_throw(mut crt)
-            if code == CXX_EXCEPTION_CODE {
-                if p_slot != 0u64 { let _ = wr_i32(p_slot, 0i32) }
-                return ucrt_terminate_now(state, mut crt)
-            }
-            if (code == CLR_EXCEPTION || code == CLR_EXCEPTION_V4) && p_slot != 0u64 {
-                let pending = rd_i32(p_slot) ?? 0i32
-                if pending > 0i32 { let _ = wr_i32(p_slot, pending - 1i32) }
-            }
-        }
+    if ucrt_frame_unwind_filter_should_terminate(mut crt, ptrs_va) {
+        return ucrt_terminate_now(state, mut crt)
     }
     .Return(0u32)
 }

@@ -274,14 +274,32 @@ pub service User32CoreHost default User32CoreHost.Unavailable {
     fn nt_user_register_pointer_input_target(hwnd: u64, pid: u32, ptr_type: u32, register: bool) -> bool
 }
 
+priv fn probe_guest_span(addr: u64, len: u64, write: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return false }
+    let .Some(last) = checked_add64(addr, len - 1u64) else { return false }
+    if last >= 0xFFFF_0000_0000_0000u64 { return false }
+    let cur = addr
+    loop {
+        let .Ok(orig) = try port_guest_mem.probe_ld8(cur) else { return false }
+        if write && port_guest_mem.GuestMemSys.probe_st8(cur, orig) != 0i32 {
+            return false
+        }
+        if cur >= last { return true }
+        let page_base = cur & 0xFFFF_FFFF_FFFF_F000u64
+        let .Some(next) = checked_add64(page_base, 0x1000u64) else { return false }
+        cur = if next > last { last } else { next }
+    }
+}
+
 /// Strictly fail-closed default host layer used when no host is wired.
-pub layer User32CoreHost.Unavailable: User32CoreHost {
+pub layer User32CoreHost.Unavailable: User32CoreHost needs { port_guest_mem.GuestMemSys } {
     fn current_thread_id() -> u32 { 0u32 }
     fn is_main_thread() -> bool { false }
     fn tick_ms() -> u32 { 0u32 }
     fn now_ms() -> u64 { 0u64 }
-    fn probe_guest_buffer(va: u64, bytes: u64, _write: bool) -> bool {
-        bytes == 0u64 || (va > 0xFFFFu64 && checked_add64(va, bytes).is_some())
+    fn probe_guest_buffer(va: u64, bytes: u64, write: bool) -> bool {
+        probe_guest_span(va, bytes, write)
     }
     fn heap_alloc_size(_va: u64) -> Option<u64> { .None }
     fn is_console_subsystem() -> bool { false }

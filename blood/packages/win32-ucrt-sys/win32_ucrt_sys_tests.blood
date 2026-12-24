@@ -681,6 +681,30 @@ test "env splitpath cp932 locale mbcs heap aligned and process" {
                 assert ucrt_undname_ex(buf + 1616u64, buf + 1600u64, 8i32, 0u64, 0u32) == buf + 1616u64
                 assert t_get_cstr(buf + 1616u64) == "int"
                 assert ucrt_undname_ex(buf + 1616u64, 0u64, 8i32, 0u64, 0u32) == 0u64
+
+                // Lock-scoped `__FrameUnwindFilter` helper updates `__processing_throw`
+                // without invoking the terminate handler and rejects low-guard pointers.
+                assert !ucrt_frame_unwind_filter_should_terminate(mut crt, 0u64)
+                assert !ucrt_frame_unwind_filter_should_terminate(mut crt, 0x1000u64)
+                let ep_va = buf + 1664u64
+                let rec_va = buf + 1680u64
+                let _ = wr_u64(ep_va, rec_va)
+                let p_slot = win32_crt.crt_processing_throw(mut crt)
+                assert p_slot != 0u64
+                let _ = wr_i32(p_slot, 2i32)
+                let _ = wr_u32(rec_va, 0xC000_0005u32)
+                assert !ucrt_frame_unwind_filter_should_terminate(mut crt, ep_va)
+                assert (rd_i32(p_slot) ?? -1i32) == 2i32
+                let _ = wr_u32(rec_va, CLR_EXCEPTION)
+                assert !ucrt_frame_unwind_filter_should_terminate(mut crt, ep_va)
+                assert (rd_i32(p_slot) ?? -1i32) == 1i32
+                let _ = wr_u32(rec_va, CLR_EXCEPTION_V4)
+                assert !ucrt_frame_unwind_filter_should_terminate(mut crt, ep_va)
+                assert (rd_i32(p_slot) ?? -1i32) == 0i32
+                let _ = wr_i32(p_slot, 3i32)
+                let _ = wr_u32(rec_va, CXX_EXCEPTION_CODE)
+                assert ucrt_frame_unwind_filter_should_terminate(mut crt, ep_va)
+                assert (rd_i32(p_slot) ?? -1i32) == 0i32
             }
         }
     }

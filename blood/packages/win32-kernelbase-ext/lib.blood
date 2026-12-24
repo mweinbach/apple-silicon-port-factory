@@ -255,9 +255,29 @@ pub service KernelbaseExtHost default KernelbaseExtHost.Unavailable {
     fn etw_event_unregister(reg_handle: u64) -> u32
 }
 
+priv fn probe_guest_span(addr: u64, len: u64, write: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if addr <= 0xFFFFu64 || addr >= GUEST_ADDR_MAX { return false }
+    let .Some(last) = checked_add64(addr, len - 1u64) else { return false }
+    if last >= GUEST_ADDR_MAX { return false }
+    let cur = addr
+    loop {
+        let .Ok(orig) = try port_guest_mem.probe_ld8(cur) else { return false }
+        if write && port_guest_mem.GuestMemSys.probe_st8(cur, orig) != 0i32 {
+            return false
+        }
+        if cur >= last { return true }
+        let page_base = cur & 0xFFFF_FFFF_FFFF_F000u64
+        let .Some(next) = checked_add64(page_base, 0x1000u64) else { return false }
+        cur = if next > last { last } else { next }
+    }
+}
+
 /// Fail-closed default `KernelbaseExtHost`.
-pub layer KernelbaseExtHost.Unavailable: KernelbaseExtHost {
-    fn check_memory(_addr: u64, _len: u64, _write: bool) -> Option<bool> { .None }
+pub layer KernelbaseExtHost.Unavailable: KernelbaseExtHost needs { port_guest_mem.GuestMemSys } {
+    fn check_memory(addr: u64, len: u64, write: bool) -> Option<bool> {
+        .Some(probe_guest_span(addr, len, write))
+    }
     fn local_alloc(_size: u64) -> u64 { 0u64 }
     fn local_free(_ptr: u64) {}
     fn sha256(_data: [u8]) -> Option<Vec<u8>> { .None }
