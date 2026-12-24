@@ -254,11 +254,17 @@ priv fn rm_start_worker(
     false
 }
 
-priv fn rm_worker_run(
+/// Transition `worker_va` to `.Running` on the current thread and apply its
+/// root's processor affinity, returning `(ctx_obj_va, set_fn, dispatch_fn)` so
+/// the runner can invoke `SetProxy` and `Dispatch` with `ConcrtState` released.
+pub fn rm_worker_begin(
     mut state: ConcrtState,
     worker_va: u64,
-) needs { port_guest_mem.GuestMemSys, ConcrtHost } {
-    let .Some(w) = state.rm_workers.get_cloned(worker_va) else { return }
+) -> Option<(u64, u64, u64)> needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let w = state.rm_workers.get_cloned(worker_va)?
+    let obj_va = w.ctx.object_va
+    let set_fn = w.ctx.set_fn
+    let disp_fn = w.ctx.dispatch_fn
     state.rm_workers.insert(worker_va, RmWorker {
         proxy_va: w.proxy_va, id: w.id, ctx: w.ctx, tid: current_tid(),
         root_va: w.root_va, mode: .Running
@@ -269,14 +275,22 @@ priv fn rm_worker_run(
             ConcrtHost.set_thread_affinity((1u64 << r.processor.to_u64()) & allowed)
         }
     }
-    let _ = (invoke_callback(mut state, w.ctx.set_fn, w.ctx.object_va, worker_va, 0u64, 0u64)).is_ok()
+    .Some((obj_va, set_fn, disp_fn))
+}
+
+/// Publish pending subscription notifications after `SetProxy` returns on a worker thread.
+pub fn rm_worker_after_set(
+    mut state: ConcrtState,
+) needs { port_guest_mem.GuestMemSys, ConcrtHost } {
     rm_publish_notifications(mut state)
-    if state_alloc(mut state, 8u64, true) is .Some(ds) {
-        let _ = guest_wr_u32(ds + 0u64, 8u32)
-        let _ = guest_wr_u32(ds + 4u64, 0u32)
-        let _ = (invoke_callback(mut state, w.ctx.dispatch_fn, w.ctx.object_va, ds, 0u64, 0u64)).is_ok()
-        state_free(mut state, ds)
-    }
+}
+
+/// Remove `worker_va`, detach its virtual processor root, and publish
+/// notifications after `IExecutionContext::Dispatch` returns.
+pub fn rm_worker_end(
+    mut state: ConcrtState,
+    worker_va: u64,
+) needs { port_guest_mem.GuestMemSys, ConcrtHost } {
     if state.rm_workers.remove(worker_va) is .Some(done_w) {
         if done_w.root_va != 0u64 {
             rm_detach_root(mut state, done_w.root_va)
@@ -284,6 +298,52 @@ priv fn rm_worker_run(
         state_free(mut state, worker_va)
     }
     rm_publish_notifications(mut state)
+}
+
+priv fn rm_worker_run(
+    mut state: ConcrtState,
+    worker_va: u64,
+) needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let .Some((obj_va, set_fn, disp_fn)) = rm_worker_begin(mut state, worker_va) else { return }
+    let _ = (invoke_callback(mut state, set_fn, obj_va, worker_va, 0u64, 0u64)).is_ok()
+    rm_worker_after_set(mut state)
+    if state_alloc(mut state, 8u64, true) is .Some(ds) {
+        let _ = guest_wr_u32(ds + 0u64, 8u32)
+        let _ = guest_wr_u32(ds + 4u64, 0u32)
+        let _ = (invoke_callback(mut state, disp_fn, obj_va, ds, 0u64, 0u64)).is_ok()
+        state_free(mut state, ds)
+    }
+    rm_worker_end(mut state, worker_va)
+}
+
+/// Poll `ISchedulerProxy::Shutdown`, returning `.None` while an active worker
+/// thread on another OS thread is still draining its `Dispatch` return or a
+/// notification delivery is in flight (so the runner can release `ConcrtState`
+/// and wait, matching `crates/win32-rt/src/misc/concrt140/manager/dispatch.rs`).
+pub fn rm_proxy_shutdown_poll(
+    mut state: ConcrtState,
+    proxy_va: u64,
+) -> Option<win32_msvcp.MsvcpOutcome> needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let .Some(p) = state.rm_proxies.get_cloned(proxy_va) else {
+        return .Some(throw_invalid_op(mut state))
+    }
+    let self_tid = current_tid()
+    if p.delivering_tid == self_tid {
+        return .Some(throw_invalid_op(mut state))
+    }
+    let waiting = p.delivering_tid != 0u64
+    let wkeys = state.rm_workers.keys_view()
+    for i in 0u64..wkeys.len() {
+        if state.rm_workers.get_view(wkeys[i]) is .Some(w) && w.proxy_va == proxy_va {
+            let drainable = w.mode is .Starting | .Running | .Returning
+            if w.tid == self_tid || !drainable {
+                return .Some(throw_invalid_op(mut state))
+            }
+            waiting = true
+        }
+    }
+    if waiting { return .None }
+    .Some(rm_proxy_shutdown(mut state, proxy_va))
 }
 
 priv fn rm_proxy_shutdown(
@@ -396,23 +456,29 @@ priv fn rm_executing(
     .Ok(r.worker_va)
 }
 
-priv fn rm_deactivate(
+/// Begin `IVirtualProcessorRoot::Deactivate`. Returns `(outcome, 0)` when
+/// complete immediately (consumed `wake_pending` or error), or `(.Return(0), worker_va)`
+/// after entering `.Paused` so the runner can release `ConcrtState` and poll
+/// `rm_deactivate_poll` until `Activate` resumes or retires the root.
+pub fn rm_deactivate_begin(
     mut state: ConcrtState,
     root_va: u64,
     obj_va: u64,
-) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+) -> (win32_msvcp.MsvcpOutcome, u64) needs { port_guest_mem.GuestMemSys, ConcrtHost } {
     let wva = match rm_executing(state, root_va, obj_va) {
         .Ok(w) => w
-        .Err(1u8) => return throw_invalid_arg(mut state, "pContext")
-        .Err(_) => return throw_invalid_op(mut state)
+        .Err(1u8) => return (throw_invalid_arg(mut state, "pContext"), 0u64)
+        .Err(_) => return (throw_invalid_op(mut state), 0u64)
     }
-    let .Some(r) = state.rm_resources.get_cloned(root_va) else { return throw_invalid_op(mut state) }
+    let .Some(r) = state.rm_resources.get_cloned(root_va) else {
+        return (throw_invalid_op(mut state), 0u64)
+    }
     if r.wake_pending {
         state.rm_resources.insert(root_va, RmResource {
             proxy_va: r.proxy_va, processor: r.processor, kind: r.kind, worker_va: r.worker_va,
             subscribed: r.subscribed, wake_pending: false, retiring: r.retiring, observed: r.observed
         })
-        return .Return(1u64)
+        return (.Return(1u64), 0u64)
     }
     state.rm_resources.insert(root_va, RmResource {
         proxy_va: r.proxy_va, processor: r.processor, kind: r.kind, worker_va: r.worker_va,
@@ -424,18 +490,36 @@ priv fn rm_deactivate(
         })
     }
     rm_publish_notifications(mut state)
-    // Without a second thread waking `ConcrtState` while paused, return `0`
-    // honestly if the root was retired during notifications, else `1` if resumed.
-    let .Some(r2) = state.rm_resources.get_cloned(root_va) else { return .Return(0u64) }
-    if r2.retiring {
-        if state.rm_workers.get_cloned(wva) is .Some(w) {
-            state.rm_workers.insert(wva, RmWorker {
+    (.Return(0u64), wva)
+}
+
+/// Poll a paused worker from `rm_deactivate_begin`:
+/// `0` = still paused, `1` = resumed (`Deactivate` returns `1`),
+/// `2` = root retired (`Deactivate` returns `0`).
+pub fn rm_deactivate_poll(mut state: ConcrtState, root_va: u64, worker_va: u64) -> u8 {
+    let .Some(r) = state.rm_resources.get_cloned(root_va) else { return 2u8 }
+    if r.retiring {
+        if state.rm_workers.get_cloned(worker_va) is .Some(w) {
+            state.rm_workers.insert(worker_va, RmWorker {
                 proxy_va: w.proxy_va, id: w.id, ctx: w.ctx, tid: w.tid, root_va: w.root_va, mode: .Running
             })
         }
-        return .Return(0u64)
+        return 2u8
     }
-    .Return(1u64)
+    let .Some(w) = state.rm_workers.get_view(worker_va) else { return 2u8 }
+    if w.mode is .Paused { 0u8 } else { 1u8 }
+}
+
+priv fn rm_deactivate(
+    mut state: ConcrtState,
+    root_va: u64,
+    obj_va: u64,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let (oc, wva) = rm_deactivate_begin(mut state, root_va, obj_va)
+    if wva == 0u64 { return move oc }
+    // Without a second thread waking `ConcrtState` while paused, return `0`
+    // honestly if the root was retired during notifications, else `1` if resumed.
+    if rm_deactivate_poll(mut state, root_va, wva) == 2u8 { .Return(0u64) } else { .Return(1u64) }
 }
 
 priv fn rm_ensure_visible(

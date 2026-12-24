@@ -322,22 +322,43 @@ priv fn rm_add_resource(
     va
 }
 
-priv fn rm_register_scheduler(
+/// Validate `IResourceManager::RegisterScheduler` arguments before invoking
+/// `IScheduler::GetPolicy` outside `ConcrtState`'s lock. Returns
+/// `(.Return(0), get_pol_va, add_roots_va)` on success, or `(.Throw, 0, 0)`.
+pub fn rm_register_begin(
     mut state: ConcrtState,
     mgr_va: u64,
     sched_va: u64,
     version: u32,
-) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
-    if sched_va == 0u64 { return throw_invalid_arg(mut state, "pScheduler") }
-    if version != RM_VERSION_1 { return throw_invalid_arg(mut state, "version") }
-    if !state.rm_managers.contains(mgr_va) { return throw_invalid_op(mut state) }
+) -> (win32_msvcp.MsvcpOutcome, u64, u64) needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if sched_va == 0u64 { return (throw_invalid_arg(mut state, "pScheduler"), 0u64, 0u64) }
+    if version != RM_VERSION_1 { return (throw_invalid_arg(mut state, "version"), 0u64, 0u64) }
+    if !state.rm_managers.contains(mgr_va) { return (throw_invalid_op(mut state), 0u64, 0u64) }
     let get_pol = read_virtual_method(state, sched_va, 2u64)
     let add_roots = read_virtual_method(state, sched_va, 3u64)
-    if get_pol == 0u64 || add_roots == 0u64 { return throw_invalid_arg(mut state, "pScheduler") }
-    let .Some(sret) = state_alloc(mut state, 8u64, true) else { return throw_bad_alloc(mut state) }
-    let _ = (invoke_callback(mut state, get_pol, sched_va, sret, 0u64, 0u64)).is_ok()
-    let pol_ptr = guest_rd_u64(sret) ?? 0u64
-    state_free(mut state, sret)
+    if get_pol == 0u64 || add_roots == 0u64 {
+        return (throw_invalid_arg(mut state, "pScheduler"), 0u64, 0u64)
+    }
+    (.Return(0u64), get_pol, add_roots)
+}
+
+/// Complete `IResourceManager::RegisterScheduler` after invoking `GetPolicy`
+/// with the returned `SchedulerPolicy` container pointer `pol_ptr`. Set
+/// `ext_policy_valid` when `pol_ptr` was validated as a live `POLICY_CONTAINER_BYTES`
+/// allocation on the shared CRT heap (e.g. constructed by `win32_msvcp`'s
+/// `SchedulerPolicy::SchedulerPolicy()`).
+pub fn rm_register_finish(
+    mut state: ConcrtState,
+    mgr_va: u64,
+    sched_va: u64,
+    add_roots: u64,
+    pol_ptr: u64,
+    ext_policy_valid: bool,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if ext_policy_valid && pol_ptr != 0u64 {
+        let _ = state.owned_policies.insert(pol_ptr)
+        let _ = state.host_heap_ptrs.insert(pol_ptr)
+    }
     let .Some(pol) = take_policy(mut state, pol_ptr) else {
         return throw_invalid_arg(mut state, "pScheduler")
     }
@@ -379,6 +400,21 @@ priv fn rm_register_scheduler(
         obs_notify_va: obs_not
     })
     .Return(proxy_va)
+}
+
+priv fn rm_register_scheduler(
+    mut state: ConcrtState,
+    mgr_va: u64,
+    sched_va: u64,
+    version: u32,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let (oc, get_pol, add_roots) = rm_register_begin(mut state, mgr_va, sched_va, version)
+    if get_pol == 0u64 { return move oc }
+    let .Some(sret) = state_alloc(mut state, 8u64, true) else { return throw_bad_alloc(mut state) }
+    let _ = (invoke_callback(mut state, get_pol, sched_va, sret, 0u64, 0u64)).is_ok()
+    let pol_ptr = guest_rd_u64(sret) ?? 0u64
+    state_free(mut state, sret)
+    rm_register_finish(mut state, mgr_va, sched_va, add_roots, pol_ptr, false)
 }
 
 priv fn rm_sub_last(state: ConcrtState, mgr_va: u64, tid: u64) -> Option<u64> {

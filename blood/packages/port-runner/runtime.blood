@@ -1854,9 +1854,11 @@ priv fn create_crt_state_above_arena(
 /// sit strictly above `PlacementArena` (within a 32-bit unsigned RVA).
 priv fn create_msvcp_state_above_arena(
     pa_range: Option<(u64, u64)>,
+    num_cpus: u32,
 ) -> win32_msvcp.MsvcpState needs { port_guest_mem.GuestMemSys } fails { win32_msvcp.MsvcpError } {
+    let cfg = win32_msvcp.MsvcpConfig { num_cpus, utc_offset_ticks: 0i64 }
     let span = win32_msvcp.CODECVT_ID_OFFSET + win32_msvcp.CODECVT_ID_COUNT * win32_msvcp.CODECVT_ID_STRIDE
-    let first = win32_msvcp.MsvcpState.default_new()?
+    let first = win32_msvcp.MsvcpState.new(cfg)?
     let (slab_base, slab_size) = first.data_slab_span()
     let msvcp_ok = if slab_base != 0u64 && slab_size != 0u64 {
         data_va_fits_placement_arena(pa_range, slab_base, slab_size)
@@ -1868,11 +1870,11 @@ priv fn create_msvcp_state_above_arena(
     }
     first.destroy()
     let .Some((pa_start, _)) = pa_range else {
-        return win32_msvcp.MsvcpState.default_new()?
+        return win32_msvcp.MsvcpState.new(cfg)?
     }
     let plugs = plug_vm_gaps_below(pa_start)
     defer release_vm_plugs(mut plugs)
-    win32_msvcp.MsvcpState.default_new()?
+    win32_msvcp.MsvcpState.new(cfg)?
 }
 
 priv fn create_sdk_version_page_above_arena(
@@ -10416,7 +10418,7 @@ priv fn run_config_inner(
 
     // Create `MsvcpState` alongside `CrtState` so `concrt140.dll!_Byte_reverse_table`
     // and the 4 `CODECVT_ID`s (plus extended ABI data exports) sit above `PlacementArena`.
-    let msvcp_opt: Option<win32_msvcp.MsvcpState> = match (try create_msvcp_state_above_arena(pa_range)) {
+    let msvcp_opt: Option<win32_msvcp.MsvcpState> = match (try create_msvcp_state_above_arena(pa_range, eff_cpus)) {
         .Ok(s) => .Some(move s)
         .Err(e) => {
             emit_stderr_line("warning: failed to initialize MsvcpState: $e")

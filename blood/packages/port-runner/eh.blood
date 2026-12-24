@@ -975,16 +975,22 @@ priv fn eh_unregister_catch_bridge(
     }
 }
 
-priv fn eh_resolve_synth_copy_va(
+priv fn eh_resolve_synth_copy_and_vtbl(
     h: RunnerHandle,
     throw_image_base: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+    catchable_type_rva: i32,
+) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
     if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
         let va = win32_crt.crt_cxx_resolve_synth_copy_va(crt, throw_image_base)
+        let vt = if va != 0u64 {
+            win32_crt.crt_cxx_resolve_synth_copy_vtable(crt, throw_image_base, catchable_type_rva)
+        } else {
+            0u64
+        }
         put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
-        va
+        (va, vt)
     } else {
-        0u64
+        (0u64, 0u64)
     }
 }
 
@@ -1028,13 +1034,18 @@ priv fn runner_cxx_consolidate_cb_with_bridge(
     let .Some(plan) = move plan_opt else {
         return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "missing FH3/FH4 catch plan" })
     }
+    let synth_vtbl: u64 = 0u64
     if plan.copy_fn_va == 0u64 && !plan.is_catch_all && !plan.is_reference && plan.throw_image_base != 0u64 {
-        let synth_copy = eh_resolve_synth_copy_va(h, plan.throw_image_base)
+        let (synth_copy, sv) = eh_resolve_synth_copy_and_vtbl(h, plan.throw_image_base, plan.catchable_type_rva)
         if synth_copy != 0u64 {
             plan.copy_fn_va = synth_copy
+            synth_vtbl = sv
         }
     }
     let _ = win32_crt.crt_cxx_build_catch_object(plan)
+    if synth_vtbl != 0u64 && plan.catch_obj_slot_va != 0u64 {
+        let _ = (try port_guest_mem.wr_u64(plan.catch_obj_slot_va, synth_vtbl)).is_ok()
+    }
     let unwind_help_va = plan.unwind_help_va
     let target_state = plan.target_state
     let catch_high = plan.catch_high
@@ -1062,7 +1073,7 @@ priv fn runner_cxx_consolidate_cb_with_bridge(
     match invoke_guest_callback_eh(h, plan.handler_va, plan.handler_va, plan.primary_frame, x86_eh.NLG_CATCH_ENTER, 0u64) {
         .Returned { rax } => {
             win32_crt.crt_cxx_reset_unwind_help(unwind_help_va)
-            .Continue { rax }
+            .Continue { rax: plan.resolve_continuation(rax) }
         }
         .Unwind { target } => .Stop(.Unwind { target })
         .Stopped { stop } => .Stop(stop)

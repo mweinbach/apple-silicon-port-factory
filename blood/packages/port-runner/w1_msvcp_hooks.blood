@@ -61,7 +61,21 @@ priv layer RunnerConcrtHost(
         addr != 0u64 && (len == 0u64 || addr <= std.u64.MAX - len)
     }
     fn queue_work(_proc_va: u64, _data_va: u64) -> win32_concrt.WorkSubmit { .Unavailable }
-    fn spawn_worker(_entry_va: u64, _arg: u64, _stack_size: u64) -> bool { false }
+    fn spawn_worker(entry_va: u64, arg: u64, stack_size: u64) -> bool {
+        if entry_va == 0u64 { return false }
+        let req = win32_kernel32.SpawnThreadRequest {
+            security_attrs_va: 0u64
+            stack_size
+            start_va: entry_va
+            param: arg
+            flags: 0u32
+            thread_id_out_va: 0u64
+        }
+        let th = spawn_guest_thread(h, req)
+        if th == 0u64 { return false }
+        let _ = close_thread_handle(h, th)
+        true
+    }
     fn set_event(_handle: u64) -> bool { false }
     fn wait_multiple_events(_events_va: u64, _count: u64, _wait_all: bool, _timeout_ms: u32) -> Option<u64> { .None }
     fn create_timer_queue() -> u64 { 0u64 }

@@ -184,6 +184,13 @@ priv fn dispatch_w1_ucrt_sys(
     x0: u64, x1: u64, x2: u64, x3: u64,
     mut cpu: x86_cpu.Cpu,
 ) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    if band_slot(va, win32_ucrt_sys.DISPATCH_BASE, win32_ucrt_sys.EXPORT_COUNT) is .Some(slot) {
+        if win32_ucrt_sys.export_name_by_id(slot) == .Some("__CxxFrameHandler4") {
+            return provide { RunnerGuestDispatch(h) } {
+                runner_cxx_frame_handler(h, cpu, true, rcx, rdx, r8, r9)
+            }
+        }
+    }
     let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.w1.ucrt_sys) }) {
         .Ready(s) => move s
         .Init => {

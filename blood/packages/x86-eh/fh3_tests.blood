@@ -338,7 +338,64 @@ test "fh3 cross-module type matching, qualifiers, ESTypeList, nested catch, and 
     let m4 = fh4_find_matching_handler_with(fi4, h_base, 0x100u32, 0, true, 0xCAFE, t_base + 0x040, t_base) { a, mut dst =>
         read_from_spans(spans4, a, mut dst)
     }?
-    assert m4 is .Some(c4) && c4.handler_va == h_base + 0x900 && c4.disp_catch_obj == 0x18 && c4.type_match.has_catchable
+    assert m4 is .Some(c4) && c4.handler_va == h_base + 0x900 && c4.disp_catch_obj == 0x18 && c4.type_match.has_catchable && c4.is_fh4 && c4.cont_count == 0u8 && c4.handler_image_base == h_base
+}
+
+test "fh4_find_matching_handler_with propagates and resolves RVA and function-relative continuations" {
+    let img = 0x1_4000_0000u64
+    let mem: [u8; 256] = [0u8; 256]
+    let fi4 = FuncInfo4 {
+        header: FH4_HAS_TRY_BLOCK_MAP
+        disp_try_block_map: 0x040
+    }
+    // TryBlockMap4 at 0x040: count=2 (0x04).
+    // try 0: [0, 0], catch_high=1, handlers=0x080 (2 RVA continuations: +0x240 and -0x10).
+    // try 1: [2, 2], catch_high=3, handlers=0x0A0 (2 function-relative continuations: +0x12 and +0x2A from fn_begin_rva=0x100).
+    mem[0x040] = 0x04u8
+    mem[0x041] = 0x00u8
+    mem[0x042] = 0x00u8
+    mem[0x043] = 0x02u8
+    fh3_put_i32(mut mem, 0x044, 0x080)
+    mem[0x048] = 0x04u8
+    mem[0x049] = 0x04u8
+    mem[0x04A] = 0x06u8
+    fh3_put_i32(mut mem, 0x04B, 0x0A0)
+
+    // HandlerMap4 at 0x080: count=1, header=0x28 (cont_count=2, cont_is_rva=1), catch-all, handler=0x500.
+    mem[0x080] = 0x02u8
+    mem[0x081] = (2u8 << 4) | FH4_HANDLER_CONT_IS_RVA
+    fh3_put_i32(mut mem, 0x082, 0x500)
+    fh3_put_i32(mut mem, 0x086, 0x240)
+    fh3_put_i32(mut mem, 0x08A, -0x10)
+
+    // HandlerMap4 at 0x0A0: count=1, header=0x20 (cont_count=2, cont_is_rva=0), catch-all, handler=0x600.
+    mem[0x0A0] = 0x02u8
+    mem[0x0A1] = 2u8 << 4
+    fh3_put_i32(mut mem, 0x0A2, 0x600)
+    mem[0x0A6] = 0x12u8 << 1
+    mem[0x0A7] = 0x2Au8 << 1
+
+    let spans = [MappedSpan { base: img, data: mem }]
+    let m_rva = fh4_find_matching_handler_with(fi4, img, 0x100u32, 0, true, 0x1000, 0, img) { a, mut dst =>
+        read_from_spans(spans, a, mut dst)
+    }?
+    let .Some(cr) = m_rva else { assert false; return }
+    assert cr.is_fh4 && cr.cont_count == 2u8 && cr.cont_is_rva && cr.handler_image_base == img
+    assert cr.cont_addr0 == 0x240u64 && cr.cont_addr1 == (-0x10i64).cast_unsigned()
+    assert fh4_resolve_continuation(cr.cont_count, cr.cont_is_rva, cr.cont_addr0, cr.cont_addr1, cr.handler_image_base, 0u64) == img + 0x240u64
+    assert fh4_resolve_continuation(cr.cont_count, cr.cont_is_rva, cr.cont_addr0, cr.cont_addr1, cr.handler_image_base, 1u64) == img - 0x10u64
+    assert fh4_resolve_continuation(cr.cont_count, cr.cont_is_rva, cr.cont_addr0, cr.cont_addr1, cr.handler_image_base, img + 0x777u64) == img + 0x777u64
+    assert fh4_resolve_continuation(1u8, true, cr.cont_addr0, cr.cont_addr1, img, 1u64) == 0u64
+    assert fh4_resolve_continuation(1u8, true, 0u64, 0u64, img, 0u64) == 0u64
+
+    let m_rel = fh4_find_matching_handler_with(fi4, img, 0x100u32, 2, true, 0x1000, 0, img) { a, mut dst =>
+        read_from_spans(spans, a, mut dst)
+    }?
+    let .Some(cf) = m_rel else { assert false; return }
+    assert cf.is_fh4 && cf.cont_count == 2u8 && !cf.cont_is_rva && cf.handler_image_base == img
+    assert cf.cont_addr0 == 0x112u64 && cf.cont_addr1 == 0x12Au64
+    assert fh4_resolve_continuation(cf.cont_count, cf.cont_is_rva, cf.cont_addr0, cf.cont_addr1, cf.handler_image_base, 0u64) == img + 0x112u64
+    assert fh4_resolve_continuation(cf.cont_count, cf.cont_is_rva, cf.cont_addr0, cf.cont_addr1, cf.handler_image_base, 1u64) == img + 0x12Au64
 }
 
 test "fh3_unwind_to_state_dispatch calls cleanup funclets and updates UnwindHelp" {

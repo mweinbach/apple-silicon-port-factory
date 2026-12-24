@@ -925,10 +925,22 @@ test "fh3 state override consumed once, sibling target_state refinement, catch b
                 type_info_vftable_va: 0u64
             })
             let ba = crt_raise_bad_alloc(mut state)
-            assert ba is .RaiseException(rt_ba)
-                && crt_cxx_resolve_synth_copy_va(state, rt_ba.param3) == 0xFFFF_1003u64
-                && crt_cxx_free_owned_exception_object(mut state, rt_ba.param1)
-                && !crt_cxx_free_owned_exception_object(mut state, rt_ba.param1)
+            let .RaiseException(rt_ba) = ba else { assert false; return }
+            assert crt_cxx_resolve_synth_copy_va(state, rt_ba.param3) == 0xFFFF_1003u64
+            // Slicing by-value base catch resolves distinct vtable for `std::exception` vs `std::bad_alloc`.
+            let ba_ti = x86_eh.decode_throw_info_with(rt_ba.param2) { a, mut dst => guest_read_bytes(a, mut dst) }?
+            let ba_cta = add_disp_i32(rt_ba.param3, ba_ti.p_catchable_type_array)
+            let ba_rvas = x86_eh.decode_catchable_type_rvas_with(ba_cta) { a, mut dst => guest_read_bytes(a, mut dst) }?
+            assert ba_rvas.len() == 2u64
+            let ba_ct0 = x86_eh.decode_catchable_type_with(add_disp_i32(rt_ba.param3, ba_rvas[0])) { a, mut dst => guest_read_bytes(a, mut dst) }?
+            let ba_ct1 = x86_eh.decode_catchable_type_with(add_disp_i32(rt_ba.param3, ba_rvas[1])) { a, mut dst => guest_read_bytes(a, mut dst) }?
+            let vt_ba = crt_cxx_resolve_synth_copy_vtable(state, rt_ba.param3, ba_ct0.p_type)
+            let vt_ex = crt_cxx_resolve_synth_copy_vtable(state, rt_ba.param3, ba_ct1.p_type)
+            assert vt_ba != 0u64 && vt_ex != 0u64 && vt_ba != vt_ex
+            assert guest_read_u64(vt_ex) == .Some(0xFFFF_1001u64) && guest_read_u64(vt_ex + 8) == .Some(0xFFFF_1002u64)
+            assert crt_cxx_resolve_synth_copy_vtable(state, 0x1234u64, ba_ct1.p_type) == 0u64
+            assert crt_cxx_free_owned_exception_object(mut state, rt_ba.param1)
+            assert !crt_cxx_free_owned_exception_object(mut state, rt_ba.param1)
             assert crt_cxx_resolve_synth_copy_va(state, 0x1234u64) == 0u64
 
             // FH3 sibling-state unwind map: state 4 -> -1 (0x740), state 5 -> 4 (0x750, sibling),
@@ -1028,5 +1040,96 @@ test "fh3 state override consumed once, sibling target_state refinement, catch b
                 assert guest_read_u64(frame_va + 0x40) == .Some(0xFFFF_FFFF_FFFF_FFFEu64)
             }
         }
+    }
+}
+
+test "crt_cxx_frame_handler4 propagates FH4 continuations into CxxCatchPlan" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ps = port_guest_mem.page_size()
+        let img = port_guest_mem.GuestMemSys.vm_alloc(0, ps, port_guest_mem.PROT_RW, 0)
+        assert img != 0u64
+        defer { let _ = port_guest_mem.GuestMemSys.vm_free(img, ps) }
+
+        let rf_va = img + 0x010
+        let hd_va = img + 0x020
+        let exc_va = img + 0x200
+        let dc_va = img + 0x300
+        let log_va = img + 0x400
+        assert guest_write_u32(rf_va, 0x100u32)
+        assert guest_write_u32(rf_va + 4, 0x200u32)
+        assert guest_write_u32(rf_va + 8, 0u32)
+        assert guest_write_u32(hd_va, 0x040u32)
+
+        // FuncInfo4 at 0x040: HAS_TRY_BLOCK_MAP (0x10), try_map=0x060, ip_map=0x080.
+        assert guest_write_u8(img + 0x040, x86_eh.FH4_HAS_TRY_BLOCK_MAP)
+        assert guest_write_u32(img + 0x041, 0x060u32)
+        assert guest_write_u32(img + 0x045, 0x080u32)
+        // IPtoStateMap4 at 0x080: count=2 (0x04), +0x10 -> state 0 (0x02), +0x10 -> state 2 (0x06).
+        assert guest_write_u8(img + 0x080, 0x04u8)
+        assert guest_write_u8(img + 0x081, 0x20u8)
+        assert guest_write_u8(img + 0x082, 0x02u8)
+        assert guest_write_u8(img + 0x083, 0x20u8)
+        assert guest_write_u8(img + 0x084, 0x06u8)
+        // TryBlockMap4 at 0x060: count=2 (0x04).
+        // try 0: [0, 0], catch_high=1, handlers=0x0A0 (1 RVA continuation: 0x188).
+        // try 1: [2, 2], catch_high=3, handlers=0x0B0 (2 fn-relative continuations: +0x14, +0x2C).
+        assert guest_write_u8(img + 0x060, 0x04u8)
+        assert guest_write_u8(img + 0x061, 0x00u8)
+        assert guest_write_u8(img + 0x062, 0x00u8)
+        assert guest_write_u8(img + 0x063, 0x02u8)
+        assert guest_write_u32(img + 0x064, 0x0A0u32)
+        assert guest_write_u8(img + 0x068, 0x04u8)
+        assert guest_write_u8(img + 0x069, 0x04u8)
+        assert guest_write_u8(img + 0x06A, 0x06u8)
+        assert guest_write_u32(img + 0x06B, 0x0B0u32)
+        // Handler 0 (RVA): count=1, header=0x18, handler=0x500, cont0=0x188.
+        assert guest_write_u8(img + 0x0A0, 0x02u8)
+        assert guest_write_u8(img + 0x0A1, (1u8 << 4) | x86_eh.FH4_HANDLER_CONT_IS_RVA)
+        assert guest_write_u32(img + 0x0A2, 0x500u32)
+        assert guest_write_u32(img + 0x0A6, 0x188u32)
+        // Handler 1 (fn-relative): count=1, header=0x20, handler=0x520, off0=0x14, off1=0x2C.
+        assert guest_write_u8(img + 0x0B0, 0x02u8)
+        assert guest_write_u8(img + 0x0B1, 2u8 << 4)
+        assert guest_write_u32(img + 0x0B2, 0x520u32)
+        assert guest_write_u8(img + 0x0B6, 0x14u8 << 1)
+        assert guest_write_u8(img + 0x0B7, 0x2Cu8 << 1)
+
+        let exc = win32_abi_core.ExceptionRecord.for_guest(
+            win32_abi_core.CXX_EXCEPTION,
+            img + 0x110,
+            [CXX_THROW_MAGIC, 0xCAFEu64, 0u64, img],
+        )
+        assert (try x86_eh.write_exception_record_raw(exc_va, exc)).is_ok()
+        let dc = win32_abi_core.DispatcherContext {
+            control_pc: img + 0x110
+            image_base: img
+            function_entry: rf_va
+            establisher_frame: img + 0xF00
+            handler_data: hd_va
+        }
+        assert (try x86_eh.write_dispatcher_context_raw(dc_va, dc)).is_ok()
+
+        provide { EhRttiRecDispatch(log_va) } {
+            let act0 = crt_cxx_frame_handler4_stateless_with_active(exc_va, img + 0xF00, 0u64, dc_va, 0u64, 0u64, 0u64, img)
+            let .UnwindToCatch(p0) = move act0 else { assert false; return }
+            assert p0.is_fh4 && p0.cont_count == 1u8 && p0.cont_is_rva && p0.handler_image_base == img
+            assert p0.resolve_continuation(0u64) == img + 0x188u64
+            assert p0.resolve_continuation(1u64) == 0u64
+            assert p0.resolve_continuation(img + 0x999u64) == img + 0x999u64
+
+            dc.control_pc = img + 0x124
+            assert (try x86_eh.write_dispatcher_context_raw(dc_va, dc)).is_ok()
+            let act1 = crt_cxx_frame_handler4_stateless_with_active(exc_va, img + 0xF00, 0u64, dc_va, 0u64, 0u64, 0u64, img)
+            let .UnwindToCatch(p1) = move act1 else { assert false; return }
+            assert p1.is_fh4 && p1.cont_count == 2u8 && !p1.cont_is_rva
+            assert p1.resolve_continuation(0u64) == img + 0x114u64
+            assert p1.resolve_continuation(1u64) == img + 0x12Cu64
+        }
+
+        // FH3 plans pass funclet RAX verbatim even when 0 or 1.
+        let fh3_plan = CxxCatchPlan { cont_count: 1u8, cont_addr0: 0x188u64, handler_image_base: img }
+        assert fh3_plan.resolve_continuation(0u64) == 0u64
+        assert fh3_plan.resolve_continuation(1u64) == 1u64
+        assert fh3_plan.resolve_continuation(img + 0x333u64) == img + 0x333u64
     }
 }

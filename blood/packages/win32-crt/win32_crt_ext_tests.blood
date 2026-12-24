@@ -743,6 +743,44 @@ test "_ldsign, asctime, wcscat_s, and vcruntime140 exception/type_info exports" 
             assert ha != 0 && ha != hb
             assert dispatch_crt_by_id(mut state, EXP_STD_TYPE_INFO_NAME, Win64Args.from_regs(ti_a, 0, 0, 0, 0)) == .Return64(ti_a + 8)
             assert dispatch_crt_by_id(mut state, EXP_STD_TYPE_INFO_DESTROY_LIST, Win64Args.from_regs(0, 0, 0, 0, 0)) == .Return(0u32)
+            assert dispatch_crt_by_id(mut state, EXP_STD_TYPE_INFO_DESTROY_LIST, Win64Args.from_regs(std.u64.MAX, 0, 0, 0, 0)) == .Return(0u32)
+
+            // `__std_type_info_destroy_list` flushes `SLIST_HEADER` and frees allocated nodes.
+            let slist = page + 0x480
+            let _ = guest_write_u64(slist, 0u64)
+            let _ = guest_write_u64(slist + 8, 0u64)
+            assert dispatch_crt_by_id(mut state, EXP_STD_TYPE_INFO_DESTROY_LIST, Win64Args.from_regs(slist, 0, 0, 0, 0)) == .Return(0u32)
+            assert guest_read_u64(slist) == .Some(0u64) && guest_read_u64(slist + 8) == .Some(0u64)
+
+            let n1 = CrtAllocator.alloc(32u64, true)
+            let n2 = CrtAllocator.alloc(24u64, true)
+            assert n1 != 0u64 && n2 != 0u64
+            let _ = guest_write_u64(n1, 0u64)
+            let _ = guest_write_u64(n2, n1)
+            let _ = guest_write_u64(ti_a, n2 + 16u64)
+            // depth=2, seq=5 in lo; head=n2 in hi (with low Win64 HeaderType bit ignored).
+            let _ = guest_write_u64(slist, 2u64 | (5u64 << 16u32))
+            let _ = guest_write_u64(slist + 8, n2 | 1u64)
+            assert dispatch_crt_by_id(mut state, EXP_STD_TYPE_INFO_DESTROY_LIST, Win64Args.from_regs(slist, 0, 0, 0, 0)) == .Return(0u32)
+            let flushed_lo = guest_read_u64(slist) ?? 0u64
+            assert (flushed_lo & 0xFFFFu64) == 0u64 && (flushed_lo >> 16u32) == 6u64
+            assert guest_read_u64(slist + 8) == .Some(0u64)
+            assert CrtAllocator.size(n1).is_none() && CrtAllocator.size(n2).is_none()
+            // Descriptor's cached pointer field is left intact, and a second destroy is a no-op.
+            assert guest_read_u64(ti_a) == .Some(n2 + 16u64)
+            assert dispatch_crt_by_id(mut state, EXP_STD_TYPE_INFO_DESTROY_LIST, Win64Args.from_regs(slist, 0, 0, 0, 0)) == .Return(0u32)
+            assert guest_read_u64(slist) == .Some(6u64 << 16u32)
+
+            // Valid head linking to a non-heap address frees the valid node and stops safely.
+            let n3 = CrtAllocator.alloc(16u64, true)
+            assert n3 != 0u64
+            let _ = guest_write_u64(n3, 0xDEAD_BEEF_0000u64)
+            let _ = guest_write_u64(slist, 2u64 | (6u64 << 16u32))
+            let _ = guest_write_u64(slist + 8, n3)
+            crt_std_type_info_destroy_list(slist)
+            assert (guest_read_u64(slist) ?? 0u64) == (7u64 << 16u32)
+            assert guest_read_u64(slist + 8) == .Some(0u64)
+            assert CrtAllocator.size(n3).is_none()
 
             // `_purecall` and `__std_terminate` exit cleanly with abort status 3.
             assert dispatch_crt_by_id(mut state, EXP_PURECALL, Win64Args {}) == .ExitProcess(CRT_ABORT_EXIT_CODE)

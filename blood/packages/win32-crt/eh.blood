@@ -518,6 +518,39 @@ pub struct CxxCatchPlan {
     /// Primary-frame Win64 FH3 `UnwindHelp` slot VA (`0` for catch funclets,
     /// FH4, or functions without `disp_unwind_help`).
     pub unwind_help_va: u64 = 0
+    /// `true` when produced by `__CxxFrameHandler4` (funclet `RAX` `0`/`1` indexes FH4 continuations).
+    pub is_fh4: bool = false
+    /// Number of decoded FH4 continuation entries (`0..=2`; `0` for FH3).
+    pub cont_count: u8 = 0
+    /// `true` when FH4 continuations are signed 32-bit RVAs rather than function-relative offsets.
+    pub cont_is_rva: bool = false
+    /// First decoded FH4 continuation displacement relative to `handler_image_base`.
+    pub cont_addr0: u64 = 0
+    /// Second decoded FH4 continuation displacement relative to `handler_image_base`.
+    pub cont_addr1: u64 = 0
+    /// Image base of the module containing the matched catch handler.
+    pub handler_image_base: u64 = 0
+    /// `CatchableType.p_type` RVA relative to `throw_image_base` (`0` for catch-all).
+    pub catchable_type_rva: i32 = 0
+}
+
+/// Resolve the catch funclet's `RAX` return value into the target frame's
+/// continuation RIP. FH3 returns the continuation RIP directly; FH4 resolves
+/// 0-based continuation indices `0` and `1` through its decoded continuation
+/// table (matching `vcruntime140_1` `__CxxCallCatchBlock`), leaving all other
+/// values verbatim as direct continuation RIPs.
+pub fn CxxCatchPlan.resolve_continuation(p: CxxCatchPlan, ret_rax: u64) -> u64 {
+    if !p.is_fh4 {
+        return ret_rax
+    }
+    x86_eh.fh4_resolve_continuation(
+        p.cont_count,
+        p.cont_is_rva,
+        p.cont_addr0,
+        p.cont_addr1,
+        p.handler_image_base,
+        ret_rax,
+    )
 }
 
 /// Pack `p`'s boolean match flags into a 64-bit bitmask for `STATUS_UNWIND_CONSOLIDATE`.
@@ -746,6 +779,13 @@ priv fn build_catch_plan_from_match(
         is_simple_type: is_simple
         is_catch_all: tm.is_catch_all
         is_rethrow
+        is_fh4: m.is_fh4
+        cont_count: m.cont_count
+        cont_is_rva: m.cont_is_rva
+        cont_addr0: m.cont_addr0
+        cont_addr1: m.cont_addr1
+        handler_image_base: m.handler_image_base
+        catchable_type_rva: if tm.has_catchable { tm.catchable.p_type } else { 0 }
     })
 }
 
@@ -1634,6 +1674,45 @@ pub fn crt_cxx_resolve_synth_copy_va(state: CrtState, throw_image_base: u64) -> 
     }
 }
 
+/// Return the synthetic `std::exception` vtable whose RTTI `TypeDescriptor` RVA
+/// matches `catchable_type_rva` when `throw_image_base` belongs to `state`'s
+/// synthetic RTTI metadata slab (used to slice by-value base-class catches).
+pub fn crt_cxx_resolve_synth_copy_vtable(
+    state: CrtState,
+    throw_image_base: u64,
+    catchable_type_rva: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || !state.rtti_meta_ready || state.rtti_meta_base == 0u64 || catchable_type_rva == 0 {
+        return 0u64
+    }
+    if throw_image_base != state.rtti_meta_base {
+        return 0u64
+    }
+    let vts: [u64; 9] = [
+        state.rtti_vt_std_exception,
+        state.rtti_vt_std_bad_alloc,
+        state.rtti_vt_std_bad_cast,
+        state.rtti_vt_std_bad_typeid,
+        state.rtti_vt_std_non_rtti,
+        state.rtti_vt_leg_exception,
+        state.rtti_vt_leg_bad_cast,
+        state.rtti_vt_leg_bad_typeid,
+        state.rtti_vt_leg_non_rtti,
+    ]
+    for vt in vts {
+        if vt >= 8u64 {
+            let col = guest_read_u64(vt - 8u64) ?? 0u64
+            if col != 0u64 {
+                let td_rva = (guest_read_u32(col + 0x0Cu64) ?? 0u32).cast_signed()
+                if td_rva == catchable_type_rva {
+                    return vt
+                }
+            }
+        }
+    }
+    0u64
+}
+
 /// MSVC `_CxxThrowException(exception_object, throw_info)` with explicit
 /// `throw_image_base` (`param3`), rethrow resolution (`0, 0`), and
 /// `__processing_throw` tracking.
@@ -1832,10 +1911,58 @@ pub fn crt_std_type_info_compare(lhs_va: u64, rhs_va: u64) -> i32 needs { port_g
     crt_strcmp(lp, rp)
 }
 
+priv fn crt_probe_span_writable(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if addr == 0u64 || checked_add64(addr, len).is_none() { return false }
+    let end = addr + len - 1u64
+    let cur = addr
+    loop {
+        let .Ok(orig) = try port_guest_mem.probe_ld8(cur) else { return false }
+        if port_guest_mem.GuestMemSys.probe_st8(cur, orig) != 0i32 { return false }
+        if cur >= end { return true }
+        let .Some(adv) = checked_add64(cur - (cur & 4095u64), 4096u64) else { return false }
+        cur = if adv > end { end } else { adv }
+    }
+}
+
+@overflow(wrap)
+priv fn crt_slist_flush(head_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Ok(init_res) = try port_guest_mem.atomic_cas_u128(
+        head_va, port_guest_mem.U128.zero(), port_guest_mem.U128.zero(),
+    ) else { return 0u64 }
+    let expected = init_res.previous
+    loop {
+        let first = expected.hi & 0xFFFF_FFFF_FFFF_FFF0u64
+        let depth = expected.lo & 0xFFFFu64
+        if first == 0u64 && depth == 0u64 { return 0u64 }
+        let seq = ((expected.lo >> 16u32) + 1u64) & 0x0000_FFFF_FFFF_FFFFu64
+        let desired = port_guest_mem.U128.new(seq << 16u32, 0u64)
+        let .Ok(res) = try port_guest_mem.atomic_cas_u128(head_va, expected, desired) else { return 0u64 }
+        if res.exchanged { return first }
+        expected = res.previous
+    }
+}
+
 /// MSVC `vcruntime140!__std_type_info_destroy_list(root_node)`.
-/// No-op because `crt_std_type_info_name` returns cached/decorated names directly
-/// without allocating heap undecoration nodes.
-pub fn crt_std_type_info_destroy_list(_root_va: u64) {}
+/// Atomically flushes the Win64 `SLIST_HEADER` of cached undecorated-name nodes
+/// and frees each live heap-allocated node via `CrtAllocator`, leaving the
+/// `__std_type_info_data` descriptor fields untouched.
+pub fn crt_std_type_info_destroy_list(
+    root_va: u64,
+) needs { port_guest_mem.GuestMemSys, CrtAllocator } {
+    if root_va == 0u64 || !crt_probe_span_writable(root_va, 16u64) { return }
+    let entry = crt_slist_flush(root_va)
+    for _ in 0u64..1_048_576u64 {
+        if entry == 0u64 { break }
+        if CrtAllocator.size(entry) is .Some(sz) && sz >= 8u64 {
+            let nxt = guest_read_u64(entry) ?? 0u64
+            let _ = CrtAllocator.free(entry)
+            entry = nxt
+        } else {
+            break
+        }
+    }
+}
 
 /// MSVC `vcruntime140!__std_type_info_hash(data)` (64-bit FNV-1a over `_DecoratedName + 1`).
 pub fn crt_std_type_info_hash(data_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {

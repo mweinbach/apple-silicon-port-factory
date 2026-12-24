@@ -278,6 +278,18 @@ pub struct CxxCatchMatch {
     pub disp_catch_obj: i32 = 0
     pub handler_va: u64 = 0
     pub disp_frame: u32 = 0
+    /// `true` when matched from an FH4 `HandlerMap4` (catch funclet `RAX` may be a continuation index).
+    pub is_fh4: bool = false
+    /// Number of decoded FH4 continuation addresses (`0..=2`; `0` for FH3).
+    pub cont_count: u8 = 0
+    /// `true` when FH4 continuations were encoded as signed RVAs rather than function-relative offsets.
+    pub cont_is_rva: bool = false
+    /// First decoded FH4 continuation displacement (relative to `handler_image_base`; `0` if absent).
+    pub cont_addr0: u64 = 0
+    /// Second decoded FH4 continuation displacement (relative to `handler_image_base`; `0` if absent).
+    pub cont_addr1: u64 = 0
+    /// Image base of the module owning the matched handler (used to resolve FH4 continuations).
+    pub handler_image_base: u64 = 0
     pub type_match: CxxTypeMatch = CxxTypeMatch {}
 }
 
@@ -1089,6 +1101,7 @@ pub fn find_matching_handler_in_range_with(
                     disp_catch_obj: h.disp_catch_obj
                     handler_va: add_signed_i32(handler_image_base, h.disp_of_handler)
                     disp_frame: h.disp_frame
+                    handler_image_base
                     type_match: tm
                 })
             }
@@ -1177,6 +1190,12 @@ pub fn fh4_find_matching_handler_with(
                     disp_catch_obj: h.disp_catch_obj.cast_signed()
                     handler_va: add_signed_i32(handler_image_base, h.disp_of_handler)
                     disp_frame: fi.disp_frame
+                    is_fh4: true
+                    cont_count: h.cont_count
+                    cont_is_rva: h.cont_is_rva
+                    cont_addr0: h.cont_addr0
+                    cont_addr1: h.cont_addr1
+                    handler_image_base
                     type_match: tm
                 })
             }

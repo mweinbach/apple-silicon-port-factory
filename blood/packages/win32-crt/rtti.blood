@@ -94,6 +94,8 @@ priv struct RttiMetaBlock {
     ti_leg_bad_cast: u64
     ti_leg_bad_typeid: u64
     ti_leg_non_rtti: u64
+    vt_std_exception: u64
+    vt_leg_exception: u64
     vt_std_bad_cast: u64
     vt_std_bad_typeid: u64
     vt_std_non_rtti: u64
@@ -262,6 +264,8 @@ priv fn ensure_rtti_meta(
         ti_leg_bad_cast: 0
         ti_leg_bad_typeid: 0
         ti_leg_non_rtti: 0
+        vt_std_exception: 0
+        vt_leg_exception: 0
         vt_std_bad_cast: 0
         vt_std_bad_typeid: 0
         vt_std_non_rtti: 0
@@ -323,6 +327,8 @@ priv fn ensure_rtti_meta(
     b.ti_leg_bad_typeid = ti_lbt
     b.ti_leg_non_rtti = ti_lnr
 
+    let .Some(vt_sex) = rtti_write_vtable(mut b, [td_std_ex], thunks) else { return false }
+    let .Some(vt_lex) = rtti_write_vtable(mut b, [td_leg_ex], thunks) else { return false }
     let .Some(vt_sba) = rtti_write_vtable(mut b, [td_std_ba, td_std_ex], thunks) else { return false }
     let .Some(vt_sbc) = rtti_write_vtable(mut b, [td_std_bc, td_std_ex], thunks) else { return false }
     let .Some(vt_sbt) = rtti_write_vtable(mut b, [td_std_bt, td_std_ex], thunks) else { return false }
@@ -330,6 +336,8 @@ priv fn ensure_rtti_meta(
     let .Some(vt_lbc) = rtti_write_vtable(mut b, [td_leg_bc, td_leg_ex], thunks) else { return false }
     let .Some(vt_lbt) = rtti_write_vtable(mut b, [td_leg_bt, td_leg_ex], thunks) else { return false }
     let .Some(vt_lnr) = rtti_write_vtable(mut b, [td_leg_nr, td_leg_bt, td_leg_ex], thunks) else { return false }
+    b.vt_std_exception = vt_sex
+    b.vt_leg_exception = vt_lex
     b.vt_std_bad_alloc = vt_sba
     b.vt_std_bad_cast = vt_sbc
     b.vt_std_bad_typeid = vt_sbt
@@ -339,6 +347,8 @@ priv fn ensure_rtti_meta(
     b.vt_leg_non_rtti = vt_lnr
 
     state.rtti_meta_base = b.base
+    state.rtti_vt_std_exception = b.vt_std_exception
+    state.rtti_vt_leg_exception = b.vt_leg_exception
     state.rtti_ti_std_bad_alloc = b.ti_std_bad_alloc
     state.rtti_vt_std_bad_alloc = b.vt_std_bad_alloc
     state.rtti_msg_bad_alloc = b.msg_bad_alloc
@@ -373,7 +383,9 @@ pub fn crt_set_std_exception_thunks(
     if !state.rtti_meta_ready {
         return
     }
-    let vts: [u64; 7] = [
+    let vts: [u64; 9] = [
+        state.rtti_vt_std_exception,
+        state.rtti_vt_leg_exception,
         state.rtti_vt_std_bad_alloc,
         state.rtti_vt_std_bad_cast,
         state.rtti_vt_std_bad_typeid,

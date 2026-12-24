@@ -797,6 +797,52 @@ test "CreateResourceManager topology, proxy registration, and notifications" {
             assert call_vt(mut st, proxy, 1u64, 0u64, 0u64, 0u64) == .Return(0u64)
             assert call_vt(mut st, rm, 1u64, 0u64, 0u64, 0u64) == .Return(1u64)
             assert call_vt(mut st, rm, 1u64, 0u64, 0u64, 0u64) == .Return(0u64)
+
+            // Split register accepts an external 40-byte policy container only when flagged valid,
+            // and shutdown/deactivate poll helpers reflect worker lifecycle cleanly.
+            let .Return(rm2) = call_export(mut st, "?CreateResourceManager@Concurrency@@YAPEAUIResourceManager@1@XZ", 0u64, 0u64, 0u64, 0u64) else {
+                assert false // rm2
+                return
+            }
+            let (beg_oc, get_pol, add_roots) = rm_register_begin(mut st, rm2, gsched, RM_VERSION_1)
+            assert beg_oc == .Return(0u64) && get_pol == CB_RM_GET_POL && add_roots == CB_RM_ADD_ROOTS
+            assert rm_register_finish(mut st, rm2, gsched, add_roots, 0xDEAD_0000u64, false) is .Throw { .. }
+            let _ = take_pending_exception(mut st)
+            let .Some(ext_bag) = state_alloc(mut st, POLICY_CONTAINER_BYTES, true) else {
+                assert false // ext_bag
+                return
+            }
+            pv_write_guest(ext_bag, PolicyValues {
+                p0: 0u32, p1: 1u32, p2: 1u32, p3: 1u32, p4: 8u32,
+                p5: 0u32, p6: 0u32, p7: 0u32, p8: 1u32, p9: 0u32,
+            })
+            let .Return(proxy2) = rm_register_finish(mut st, rm2, gsched, add_roots, ext_bag, true) else {
+                assert false // proxy2
+                return
+            }
+            assert call_vt(mut st, proxy2, 0u64, 0u64, 0u64, 0u64) == .Return(0u64)
+            let root2 = port_guest_mem.GuestMemSys.rd_u64(sc + 64u64)
+            assert root2 != 0u64
+            let ctx_va = scratch_bump(sc, 16u64)
+            let ctx_info = ExecCtxInfo {
+                object_va: ctx_va, current_proxy: 0u64, set_fn: 0x10u64, dispatch_fn: 0x20u64, scheduler_va: gsched
+            }
+            let .Ok(.Some(ws)) = rm_transfer(mut st, root2, ctx_info, false, 0u64, 0u32) else {
+                assert false // transfer
+                return
+            }
+            assert rm_proxy_shutdown_poll(mut st, proxy2).is_none()
+            assert rm_worker_begin(mut st, ws.worker_va) == .Some((ctx_va, 0x10u64, 0x20u64))
+            assert rm_proxy_shutdown_poll(mut st, proxy2) is .Some(.Throw { .. })
+            let _ = take_pending_exception(mut st)
+            let (_, paused_w) = rm_deactivate_begin(mut st, root2, ctx_va)
+            assert paused_w == ws.worker_va
+            assert rm_deactivate_poll(mut st, root2, paused_w) == 0u8
+            assert rm_transfer(mut st, root2, ctx_info, false, 0u64, 0u32) == .Ok(.None)
+            assert rm_deactivate_poll(mut st, root2, paused_w) == 1u8
+            rm_worker_end(mut st, ws.worker_va)
+            assert rm_proxy_shutdown_poll(mut st, proxy2) == .Some(.Return(0u64))
+            assert call_vt(mut st, rm2, 1u64, 0u64, 0u64, 0u64) == .Return(0u64)
         }
     }
 }

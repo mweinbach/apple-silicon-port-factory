@@ -707,6 +707,53 @@ pub fn HandlerMapEntry4.is_catch_all(h: HandlerMapEntry4) -> bool {
     h.disp_type == 0
 }
 
+/// Resolve FH4 continuation slot `index` (`0` or `1`) against `image_base`.
+/// `cont_addr0`/`cont_addr1` are the decoded image-relative entries from
+/// `HandlerMapEntry4` (signed 32-bit RVA when `cont_is_rva`, else
+/// `fn_begin_rva + offset`). Returns `0` when the slot is absent or zero.
+pub fn fh4_continuation_va(
+    cont_count: u8,
+    cont_is_rva: bool,
+    cont_addr0: u64,
+    cont_addr1: u64,
+    image_base: u64,
+    index: u64,
+) -> u64 {
+    let raw: u64 = if index == 0u64 && cont_count >= 1u8 {
+        cont_addr0
+    } else if index == 1u64 && cont_count >= 2u8 {
+        cont_addr1
+    } else {
+        0u64
+    }
+    if raw == 0u64 {
+        return 0u64
+    }
+    if cont_is_rva {
+        add_signed_i32(image_base, (raw & 0xFFFF_FFFFu64).to_u32().cast_signed())
+    } else {
+        std.u64.wrapping_add(image_base, raw & 0xFFFF_FFFFu64)
+    }
+}
+
+/// Resolve the `RAX` value returned by an FH4 catch funclet into the target
+/// continuation RIP (matching `vcruntime140_1` `__CxxCallCatchBlock`):
+/// `0` selects `cont_addr0`, `1` selects `cont_addr1`, and any other value is
+/// returned verbatim as a direct continuation RIP.
+pub fn fh4_resolve_continuation(
+    cont_count: u8,
+    cont_is_rva: bool,
+    cont_addr0: u64,
+    cont_addr1: u64,
+    image_base: u64,
+    ret_rax: u64,
+) -> u64 {
+    if ret_rax == 0u64 || ret_rax == 1u64 {
+        return fh4_continuation_va(cont_count, cont_is_rva, cont_addr0, cont_addr1, image_base, ret_rax)
+    }
+    ret_rax
+}
+
 /// Decode a `HandlerMap4` starting at `data[0]`. Rejects reserved header bits
 /// (`header & 0xC0 != 0`) and the unsupported 3-continuation tag (`0x30`).
 pub fn decode_handler_map4(data: [u8], fn_begin_rva: u32) -> Vec<HandlerMapEntry4> fails { EhError } {
