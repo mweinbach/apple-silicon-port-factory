@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/cryptxml.rs.
+// Adapted from Wine 11.23 dlls/cryptxml/ and include/cryptxml.h
+// (LGPL-2.1-or-later; Copyright the Wine project authors).
+
+/// `cryptxml.dll` (`19` exports, slots `77..96`): XML Digital Signature API.
+///
+/// Security note: `CryptXmlVerifySignature` delegates to
+/// `CryptoSec3Host.cryptxml_verify_signature` and fails closed (`E_NOTIMPL`,
+/// retaining `CRYPT_XML_STATUS_ERROR_NOT_RESOLVED`) when `.Unavailable` — it
+/// never marks an unverified signature as valid.
+namespace win32_t3_crypto_sec_3
+
+priv const XML_DOC_MAGIC: u32 = 0x584D_4C44u32 // "XMLD"
+priv const XML_SIG_MAGIC: u32 = 0x5349_474Eu32 // "SIGN"
+
+pub const CRYPT_XML_E_ALGORITHM: i32 = -2146885372 // 0x8009_2104
+pub const CRYPT_XML_E_HANDLE: i32 = -2146885370    // 0x8009_2106
+
+pub const CRYPT_XML_STATUS_NO_ERROR: u32 = 0x0000_0000u32
+pub const CRYPT_XML_STATUS_ERROR_NOT_RESOLVED: u32 = 0x0000_0001u32
+pub const CRYPT_XML_STATUS_SIGNATURE_VALID: u32 = 0x0001_0000u32
+
+priv const XML_HDR_SIZE: u64 = 16u64      // magic(4) + status(12)
+priv const XML_DOC_CTXT_SIZE: u64 = 40u64
+priv const XML_SIG_SIZE: u64 = 176u64
+priv const XML_KEY_INFO_SIZE: u64 = 40u64
+priv const XML_ALG_INFO_SIZE: u64 = 72u64
+
+@derive(Copy, Eq, Show)
+pub struct XmlDocMeta {
+    pub sig_va: u64
+    pub ctx_va: u64
+    pub err_status: u32
+    pub info_status: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct XmlSigMeta {
+    pub doc_va: u64
+    pub sig_struct_va: u64
+    pub raw_blob_va: u64
+    pub err_status: u32
+    pub info_status: u32
+}
+
+@derive(Eq, Show)
+pub struct XmlAlgEntry {
+    pub uri: str
+    pub name: str
+    pub cng_algid: str
+    pub group_id: u32
+    pub info_va: u64
+}
+
+priv const XML_ALG_DEFS: [(str, str, u32, str, str); 10] = [
+    ("http://www.w3.org/2000/09/xmldsig#sha1", "SHA1", 1u32, "SHA1", "")
+    ("http://www.w3.org/2001/04/xmlenc#sha256", "SHA256", 1u32, "SHA256", "")
+    ("http://www.w3.org/2001/04/xmldsig-more#sha384", "SHA384", 1u32, "SHA384", "")
+    ("http://www.w3.org/2001/04/xmlenc#sha512", "SHA512", 1u32, "SHA512", "")
+    ("http://www.w3.org/2000/09/xmldsig#rsa-sha1", "RSA-SHA1", 2u32, "RSA", "SHA1")
+    ("http://www.w3.org/2001/04/xmldsig-more#rsa-sha256", "RSA-SHA256", 2u32, "RSA", "SHA256")
+    ("http://www.w3.org/2001/04/xmldsig-more#rsa-sha384", "RSA-SHA384", 2u32, "RSA", "SHA384")
+    ("http://www.w3.org/2001/04/xmldsig-more#rsa-sha512", "RSA-SHA512", 2u32, "RSA", "SHA512")
+    ("http://www.w3.org/2000/09/xmldsig#hmac-sha1", "HMAC-SHA1", 2u32, "SHA1", "")
+    ("http://www.w3.org/2001/04/xmldsig-more#hmac-sha256", "HMAC-SHA256", 2u32, "SHA256", "")
+]
+
+priv fn ensure_xml_alg_catalog(mut st: Win32T3CryptoSec3State) -> bool
+    needs { port_guest_mem.GuestMemSys }
+{
+    if st.xml_alg_entries.len() > 0u64 { return true }
+    if st.destroyed { return false }
+    let list: Vec<XmlAlgEntry> = Vec.with_capacity(10u64)
+    for i in 0u64..10u64 {
+        let d = XML_ALG_DEFS[i]
+        let uri_va = alloc_guest_wstr_z(mut st, d.0)
+        let name_va = alloc_guest_wstr_z(mut st, d.1)
+        let cng_va = alloc_guest_wstr_z(mut st, d.3)
+        let extra_va = if d.4.is_empty() { 0u64 } else { alloc_guest_wstr_z(mut st, d.4) }
+        let info_va = state_heap_alloc(mut st, XML_ALG_INFO_SIZE, true)
+        if uri_va == 0u64 || name_va == 0u64 || cng_va == 0u64 || info_va == 0u64 {
+            return false
+        }
+        wr_u32(info_va, low_u32(XML_ALG_INFO_SIZE))
+        wr_u64(info_va + 8u64, uri_va)
+        wr_u64(info_va + 16u64, name_va)
+        wr_u32(info_va + 24u64, d.2)
+        wr_u64(info_va + 32u64, cng_va)
+        wr_u64(info_va + 40u64, extra_va)
+        list.push(XmlAlgEntry {
+            uri: d.0.clone()
+            name: d.1.clone()
+            cng_algid: d.3.clone()
+            group_id: d.2
+            info_va
+        })
+    }
+    st.xml_alg_entries = move list
+    true
+}
+
+priv fn xml_open_to_decode(mut st: Win32T3CryptoSec3State, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let blob_va = a.arg(4u64)
+    let out_va = a.arg(5u64)
+    if !accessible_bytes(blob_va, 16u64, false) || !accessible_bytes(out_va, 8u64, true) {
+        return ret_i32(E_INVALIDARG)
+    }
+    let cb_data = rd_u32(blob_va + 4u64).to_u64()
+    let pb_data = rd_u64(blob_va + 8u64)
+    let raw_va: u64 = 0u64
+    let raw_len: u32 = 0u32
+    if cb_data > 0u64 && pb_data != 0u64 {
+        if !accessible_bytes(pb_data, cb_data, false) { return ret_i32(E_INVALIDARG) }
+        let bytes = rd_bytes(pb_data, cb_data)
+        raw_va = alloc_guest_bytes(mut st, bytes.view_of())
+        if raw_va == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+        raw_len = low_u32(cb_data)
+    }
+
+    // Sig block: hdr(16) + CRYPT_XML_SIGNATURE(176) + CRYPT_XML_KEY_INFO(40) = 232 bytes.
+    let sig_va = state_heap_alloc(mut st, XML_HDR_SIZE + XML_SIG_SIZE + XML_KEY_INFO_SIZE, true)
+    if sig_va == 0u64 {
+        let _ = state_heap_free(mut st, raw_va)
+        return ret_i32(E_OUTOFMEMORY)
+    }
+    // Doc block: hdr(16) + CRYPT_XML_DOC_CTXT(40) + sig_slot(8) = 64 bytes.
+    let doc_va = state_heap_alloc(mut st, XML_HDR_SIZE + XML_DOC_CTXT_SIZE + 8u64, true)
+    if doc_va == 0u64 {
+        let _ = state_heap_free(mut st, sig_va)
+        let _ = state_heap_free(mut st, raw_va)
+        return ret_i32(E_OUTOFMEMORY)
+    }
+
+    let sig_struct_va = sig_va + XML_HDR_SIZE
+    let key_info_va = sig_struct_va + XML_SIG_SIZE
+    let ctx_va = doc_va + XML_HDR_SIZE
+    let sig_slot_va = ctx_va + XML_DOC_CTXT_SIZE
+
+    wr_u32(sig_va, XML_SIG_MAGIC)
+    wr_u32(sig_va + 4u64, 12u32)
+    wr_u32(sig_va + 8u64, CRYPT_XML_STATUS_ERROR_NOT_RESOLVED)
+    wr_u32(sig_struct_va, low_u32(XML_SIG_SIZE))
+    wr_u64(sig_struct_va + 8u64, sig_va)
+    // signature_value (CRYPT_DATA_BLOB) at offset 24 + 112 = 136 inside CRYPT_XML_SIGNATURE
+    wr_u32(sig_struct_va + 136u64, raw_len)
+    wr_u64(sig_struct_va + 144u64, raw_va)
+    wr_u64(sig_struct_va + 152u64, key_info_va)
+    wr_u32(key_info_va, low_u32(XML_KEY_INFO_SIZE))
+
+    wr_u32(doc_va, XML_DOC_MAGIC)
+    wr_u32(doc_va + 4u64, 12u32)
+    wr_u32(doc_va + 8u64, CRYPT_XML_STATUS_ERROR_NOT_RESOLVED)
+    wr_u32(ctx_va, low_u32(XML_DOC_CTXT_SIZE))
+    wr_u64(ctx_va + 8u64, doc_va)
+    wr_u32(ctx_va + 24u64, 1u32)
+    wr_u64(ctx_va + 32u64, sig_slot_va)
+    wr_u64(sig_slot_va, sig_struct_va)
+
+    st.xml_sigs.insert(
+        sig_va,
+        XmlSigMeta {
+            doc_va
+            sig_struct_va
+            raw_blob_va: raw_va
+            err_status: CRYPT_XML_STATUS_ERROR_NOT_RESOLVED
+            info_status: 0u32
+        },
+    )
+    st.xml_docs.insert(
+        doc_va,
+        XmlDocMeta {
+            sig_va
+            ctx_va
+            err_status: CRYPT_XML_STATUS_ERROR_NOT_RESOLVED
+            info_status: 0u32
+        },
+    )
+    wr_u64(out_va, doc_va)
+    ret_i32(S_OK)
+}
+
+priv fn xml_close(mut st: Win32T3CryptoSec3State, handle: u64) -> u64
+    needs { port_guest_mem.GuestMemSys }
+{
+    if handle == 0u64 { return ret_i32(E_INVALIDARG) }
+    if st.xml_docs.remove(handle) is .Some(doc) {
+        if st.xml_sigs.remove(doc.sig_va) is .Some(sig) {
+            let _ = state_heap_free(mut st, sig.raw_blob_va)
+        }
+        let _ = state_heap_free(mut st, doc.sig_va)
+        let _ = state_heap_free(mut st, handle)
+        return ret_i32(S_OK)
+    }
+    if st.xml_sigs.contains(handle) {
+        return ret_i32(S_FALSE)
+    }
+    ret_i32(CRYPT_XML_E_HANDLE)
+}
+
+priv fn xml_get_doc_ctx(st: Win32T3CryptoSec3State, handle: u64, out_va: u64) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if handle == 0u64 || !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_INVALIDARG) }
+    let .Some(doc) = st.xml_docs.get_cloned(handle) else {
+        wr_u64(out_va, 0u64)
+        return ret_i32(CRYPT_XML_E_HANDLE)
+    }
+    wr_u64(out_va, doc.ctx_va)
+    ret_i32(S_OK)
+}
+
+priv fn xml_get_sig(st: Win32T3CryptoSec3State, handle: u64, out_va: u64) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if handle == 0u64 || !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_INVALIDARG) }
+    let .Some(sig) = st.xml_sigs.get_cloned(handle) else {
+        wr_u64(out_va, 0u64)
+        return ret_i32(CRYPT_XML_E_HANDLE)
+    }
+    wr_u64(out_va, sig.sig_struct_va)
+    ret_i32(S_OK)
+}
+
+priv fn xml_get_status(st: Win32T3CryptoSec3State, handle: u64, out_va: u64) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if handle == 0u64 || !accessible_bytes(out_va, 12u64, true) { return ret_i32(E_INVALIDARG) }
+    if st.xml_docs.get_cloned(handle) is .Some(doc) {
+        wr_u32(out_va, 12u32)
+        wr_u32(out_va + 4u64, doc.err_status)
+        wr_u32(out_va + 8u64, doc.info_status)
+        return ret_i32(S_OK)
+    }
+    if st.xml_sigs.get_cloned(handle) is .Some(sig) {
+        wr_u32(out_va, 12u32)
+        wr_u32(out_va + 4u64, sig.err_status)
+        wr_u32(out_va + 8u64, sig.info_status)
+        return ret_i32(S_OK)
+    }
+    ret_i32(CRYPT_XML_E_HANDLE)
+}
+
+priv fn xml_verify_signature(
+    mut st: Win32T3CryptoSec3State,
+    handle: u64,
+    key_va: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    if handle == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(sig0) = st.xml_sigs.get_cloned(handle) else { return ret_i32(CRYPT_XML_E_HANDLE) }
+    let hr = CryptoSec3Host.cryptxml_verify_signature(handle, key_va, flags)
+    if hr == S_OK {
+        let sig = sig0
+        sig.err_status = CRYPT_XML_STATUS_NO_ERROR
+        sig.info_status = CRYPT_XML_STATUS_SIGNATURE_VALID
+        st.xml_sigs.insert(handle, sig)
+        wr_u32(handle + 8u64, CRYPT_XML_STATUS_NO_ERROR)
+        wr_u32(handle + 12u64, CRYPT_XML_STATUS_SIGNATURE_VALID)
+        if st.xml_docs.get_cloned(sig.doc_va) is .Some(doc0) {
+            let doc = doc0
+            doc.err_status = CRYPT_XML_STATUS_NO_ERROR
+            doc.info_status = CRYPT_XML_STATUS_SIGNATURE_VALID
+            st.xml_docs.insert(sig.doc_va, doc)
+            wr_u32(sig.doc_va + 8u64, CRYPT_XML_STATUS_NO_ERROR)
+            wr_u32(sig.doc_va + 12u64, CRYPT_XML_STATUS_SIGNATURE_VALID)
+        }
+    }
+    ret_i32(hr)
+}
+
+priv fn xml_find_alg_info_va(
+    mut st: Win32T3CryptoSec3State,
+    find_type: u32,
+    pv_find: u64,
+    group_id: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    if pv_find == 0u64 || (find_type != 1u32 && find_type != 2u32 && find_type != 3u32) {
+        return 0u64
+    }
+    let .Some(needle) = read_wstr_opt(pv_find) else { return 0u64 }
+    if !ensure_xml_alg_catalog(mut st) { return 0u64 }
+    for i in 0u64..st.xml_alg_entries.len() {
+        let e_group = st.xml_alg_entries[i].group_id
+        if group_id != 0u32 && e_group != group_id { continue }
+        let matched = match find_type {
+            1u32 => eq_ascii_ci(st.xml_alg_entries[i].uri, needle)
+            2u32 => eq_ascii_ci(st.xml_alg_entries[i].name, needle)
+            _ => eq_ascii_ci(st.xml_alg_entries[i].cng_algid, needle)
+        }
+        if matched { return st.xml_alg_entries[i].info_va }
+    }
+    0u64
+}
+
+priv fn xml_get_alg_info(mut st: Win32T3CryptoSec3State, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let p_alg = a.rcx
+    let pp_out = a.r8
+    if !accessible_bytes(p_alg, 32u64, false) || !accessible_bytes(pp_out, 8u64, true) {
+        return ret_i32(E_INVALIDARG)
+    }
+    let wsz_alg = rd_u64(p_alg + 8u64)
+    let found = xml_find_alg_info_va(mut st, 1u32, wsz_alg, 0u32)
+    if found == 0u64 {
+        wr_u64(pp_out, 0u64)
+        return ret_i32(CRYPT_XML_E_ALGORITHM)
+    }
+    let out = state_heap_alloc(mut st, XML_ALG_INFO_SIZE, true)
+    if out == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    let copy = rd_bytes(found, XML_ALG_INFO_SIZE)
+    wr_bytes(out, copy.view_of())
+    wr_u64(pp_out, out)
+    ret_i32(S_OK)
+}
+
+priv fn xml_enum_alg_info(mut st: Win32T3CryptoSec3State, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let group_id = low_u32(a.rcx)
+    let pv_arg = a.r8
+    let pfn = a.r9
+    if pfn == 0u64 { return ret_i32(E_INVALIDARG) }
+    if !ensure_xml_alg_catalog(mut st) { return ret_i32(E_OUTOFMEMORY) }
+    let vas: Vec<u64> = []
+    for i in 0u64..st.xml_alg_entries.len() {
+        if group_id == 0u32 || st.xml_alg_entries[i].group_id == group_id {
+            vas.push(st.xml_alg_entries[i].info_va)
+        }
+    }
+    for i in 0u64..vas.len() {
+        let args: [u64; 2] = [vas[i], pv_arg]
+        let .Some(cont) = CryptoSec3Host.call_guest(pfn, args) else { return ret_i32(E_NOTIMPL) }
+        if low_u32(cont) == 0u32 { break }
+    }
+    ret_i32(S_OK)
+}
+
+/// Dispatch `cryptxml.dll` slots `77..96`.
+pub fn dispatch_cryptxml(
+    mut st: Win32T3CryptoSec3State,
+    id: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    // 77: CryptXmlAddObject, 78: CryptXmlClose, 79: CryptXmlCreateReference,
+    // 80: CryptXmlDigestReference, 81: CryptXmlEncode, 82: CryptXmlEnumAlgorithmInfo,
+    // 83: CryptXmlFindAlgorithmInfo, 84: CryptXmlGetAlgorithmInfo, 85: CryptXmlGetDocContext,
+    // 86: CryptXmlGetReference, 87: CryptXmlGetSignature, 88: CryptXmlGetStatus,
+    // 89: CryptXmlGetTransforms, 90: CryptXmlImportPublicKey, 91: CryptXmlOpenToDecode,
+    // 92: CryptXmlOpenToEncode, 93: CryptXmlSetHMACSecret, 94: CryptXmlSign,
+    // 95: CryptXmlVerifySignature
+    match id {
+        78u32 => xml_close(mut st, a.rcx)
+        82u32 => xml_enum_alg_info(mut st, a)
+        83u32 => xml_find_alg_info_va(mut st, low_u32(a.rcx), a.rdx, low_u32(a.r8))
+        84u32 => xml_get_alg_info(mut st, a)
+        85u32 => xml_get_doc_ctx(st, a.rcx, a.rdx)
+        87u32 => xml_get_sig(st, a.rcx, a.rdx)
+        88u32 => xml_get_status(st, a.rcx, a.rdx)
+        91u32 => xml_open_to_decode(mut st, a)
+        95u32 => xml_verify_signature(mut st, a.rcx, a.rdx, low_u32(a.r8))
+        _ => ret_i32(E_NOTIMPL)
+    }
+}

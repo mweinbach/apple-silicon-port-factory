@@ -1,0 +1,574 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/authz.rs.
+// Adapted from Wine 11.23 dlls/authz/ and include/authz.h
+// (LGPL-2.1-or-later; Copyright the Wine project authors).
+
+/// `authz.dll` (`42` exports, slots `11..53`): Windows Authorization API with
+/// absolute and self-relative `SECURITY_DESCRIPTOR` DACL evaluation, Deny/Allow
+/// ACE ordering, `MAXIMUM_ALLOWED` resolution, resource manager/context/cached
+/// handle/audit event lifecycle, and `AuthziCheckContextMembership`.
+namespace win32_t3_crypto_sec_3
+
+priv const AUTHZ_MAXIMUM_ALLOWED: u32 = 0x0200_0000u32
+priv const AUTHZ_GENERIC_ALL: u32 = 0x1000_0000u32
+priv const AUTHZ_DEFAULT_MAX_ACCESS: u32 = 0x001F_0FFFu32
+
+priv const SE_DACL_PRESENT: u16 = 0x0004u16
+priv const SE_SELF_RELATIVE: u16 = 0x8000u16
+
+priv const ACCESS_ALLOWED_ACE_TYPE: u8 = 0x00u8
+priv const ACCESS_DENIED_ACE_TYPE: u8 = 0x01u8
+priv const INHERIT_ONLY_ACE: u8 = 0x08u8
+priv const SE_GROUP_ENABLED: u32 = 0x0000_0004u32
+
+priv const AUTHZ_INFO_USER_SID: u32 = 1u32
+priv const AUTHZ_INFO_GROUPS_SIDS: u32 = 2u32
+priv const AUTHZ_INFO_RESTRICTED_SIDS: u32 = 3u32
+priv const AUTHZ_INFO_PRIVILEGES: u32 = 4u32
+priv const AUTHZ_INFO_EXPIRATION_TIME: u32 = 5u32
+priv const AUTHZ_INFO_IDENTIFIER: u32 = 7u32
+
+priv const AUTHZ_MAX_RESULTS: u64 = 65536u64
+
+@derive(Eq, Show)
+pub struct AuthzRm {
+    pub flags: u32
+    pub name: str
+}
+
+@derive(Eq, Show)
+pub struct AuthzSidEntry {
+    pub sid: Vec<u8>
+    pub attrs: u32
+}
+
+@derive(Eq, Show)
+pub struct AuthzClientCtx {
+    pub user_sid: Vec<u8>
+    pub groups: Vec<AuthzSidEntry>
+    pub restricted_sids: Vec<AuthzSidEntry>
+    pub expire_time: i64
+    pub identifier: u64
+}
+
+priv fn authz_alloc_handle(mut st: Win32T3CryptoSec3State) -> u64 {
+    let (h, nxt) = next_u32_handle(st.next_authz_handle, 0x0A07_0001u32)
+    st.next_authz_handle = nxt
+    h
+}
+
+priv fn authz_build_sid(auth: u8, subs: [u32]) -> Vec<u8> {
+    let a: [u8; 6] = [0u8, 0u8, 0u8, 0u8, 0u8, auth]
+    encode_sid(a, subs)
+}
+
+priv fn authz_default_groups() -> Vec<AuthzSidEntry> {
+    let g: Vec<AuthzSidEntry> = Vec.with_capacity(4u64)
+    let s0: [u32; 1] = [0u32]
+    let s1: [u32; 1] = [11u32]
+    let s2: [u32; 2] = [32u32, 545u32]
+    let s3: [u32; 2] = [32u32, 544u32]
+    g.push(AuthzSidEntry { sid: authz_build_sid(1u8, s0), attrs: SE_GROUP_ENABLED })
+    g.push(AuthzSidEntry { sid: authz_build_sid(5u8, s1), attrs: SE_GROUP_ENABLED })
+    g.push(AuthzSidEntry { sid: authz_build_sid(5u8, s2), attrs: SE_GROUP_ENABLED })
+    g.push(AuthzSidEntry { sid: authz_build_sid(5u8, s3), attrs: SE_GROUP_ENABLED })
+    move g
+}
+
+priv fn authz_clone_sids(src: [AuthzSidEntry]) -> Vec<AuthzSidEntry> {
+    let out: Vec<AuthzSidEntry> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(AuthzSidEntry {
+            sid: vec_from_slice(src[i].sid.view_of())
+            attrs: src[i].attrs
+        })
+    }
+    move out
+}
+
+priv fn authz_ctx_has_sid(ctx: AuthzClientCtx, sid: [u8]) -> bool {
+    if bytes_eq(ctx.user_sid.view_of(), sid) { return true }
+    for i in 0u64..ctx.groups.len() {
+        if (ctx.groups[i].attrs & SE_GROUP_ENABLED) != 0u32
+            && bytes_eq(ctx.groups[i].sid.view_of(), sid)
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn authz_eval_sd(
+    ctx: AuthzClientCtx,
+    sd_va: u64,
+    desired: u32,
+) -> (u32, u32) needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    let want_max = (desired & AUTHZ_MAXIMUM_ALLOWED) != 0u32
+    let eff = if want_max {
+        AUTHZ_DEFAULT_MAX_ACCESS
+    } else if (desired & AUTHZ_GENERIC_ALL) != 0u32 {
+        (desired & (AUTHZ_GENERIC_ALL ^ 0xFFFF_FFFFu32)) | AUTHZ_DEFAULT_MAX_ACCESS
+    } else {
+        desired
+    }
+    if sd_va == 0u64 { return (eff, ERROR_SUCCESS) }
+    if !accessible_bytes(sd_va, 4u64, false) { return (0u32, ERROR_INVALID_PARAMETER) }
+    let rev = rd_u8(sd_va)
+    if rev != 1u8 { return (0u32, ERROR_INVALID_PARAMETER) }
+    let control = rd_u16(sd_va + 2u64)
+    if (control & SE_DACL_PRESENT) == 0u16 { return (eff, ERROR_SUCCESS) }
+
+    let dacl_va: u64 = 0u64
+    if (control & SE_SELF_RELATIVE) != 0u16 {
+        if !accessible_bytes(sd_va, 20u64, false) { return (0u32, ERROR_INVALID_PARAMETER) }
+        let dacl_off = rd_u32(sd_va + 16u64).to_u64()
+        if dacl_off == 0u64 { return (eff, ERROR_SUCCESS) }
+        let .Some(p) = checked_add64(sd_va, dacl_off) else { return (0u32, ERROR_INVALID_PARAMETER) }
+        dacl_va = p
+    } else {
+        if !accessible_bytes(sd_va, 40u64, false) { return (0u32, ERROR_INVALID_PARAMETER) }
+        let p = rd_u64(sd_va + 32u64)
+        if p == 0u64 { return (eff, ERROR_SUCCESS) }
+        dacl_va = p
+    }
+    if !accessible_bytes(dacl_va, 8u64, false) { return (0u32, ERROR_INVALID_PARAMETER) }
+    let acl_size = rd_u16(dacl_va + 2u64).to_u64()
+    let ace_count = rd_u16(dacl_va + 4u64).to_u64()
+    if acl_size < 8u64 || !accessible_bytes(dacl_va, acl_size, false) {
+        return (0u32, ERROR_INVALID_PARAMETER)
+    }
+
+    let allowed: u32 = 0u32
+    let denied: u32 = 0u32
+    let off: u64 = 8u64
+    for _ in 0u64..ace_count {
+        if off + 8u64 > acl_size { break }
+        let ace = dacl_va + off
+        let ace_type = rd_u8(ace)
+        let ace_flags = rd_u8(ace + 1u64)
+        let ace_size = rd_u16(ace + 2u64).to_u64()
+        if ace_size < 16u64 || off + ace_size > acl_size { break }
+        off += ace_size
+        if (ace_flags & INHERIT_ONLY_ACE) != 0u8 { continue }
+        let mask = rd_u32(ace + 4u64)
+        let .Some(ace_sid) = read_sid_bytes_bounded(ace + 8u64, ace_size - 8u64) else {
+            continue
+        }
+        if !authz_ctx_has_sid(ctx, ace_sid.view_of()) { continue }
+        if ace_type == ACCESS_DENIED_ACE_TYPE {
+            denied |= mask & (allowed ^ 0xFFFF_FFFFu32)
+        } else if ace_type == ACCESS_ALLOWED_ACE_TYPE {
+            allowed |= mask & (denied ^ 0xFFFF_FFFFu32)
+        }
+    }
+
+    if want_max {
+        if allowed != 0u32 { (allowed, ERROR_SUCCESS) } else { (0u32, ERROR_ACCESS_DENIED) }
+    } else if (allowed & eff) == eff && (denied & eff) == 0u32 {
+        (eff, ERROR_SUCCESS)
+    } else {
+        (0u32, ERROR_ACCESS_DENIED)
+    }
+}
+
+priv fn authz_write_sid_groups(
+    sids: [AuthzSidEntry],
+    buf_va: u64,
+    buf_len: u32,
+    size_req_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    let hdr_sz = 8u64 + sids.len() * 16u64
+    let sid_bytes: u64 = 0u64
+    for i in 0u64..sids.len() {
+        sid_bytes += sids[i].sid.len()
+    }
+    let need64 = hdr_sz + sid_bytes
+    if need64 > 0xFFFF_FFFFu64 { return fail_bool(ERROR_NOT_ENOUGH_MEMORY) }
+    let need = low_u32(need64)
+    wr_u32(size_req_va, need)
+    if buf_va == 0u64 || buf_len < need { return fail_bool(ERROR_INSUFFICIENT_BUFFER) }
+    if !accessible_bytes(buf_va, need64, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    wr_zero(buf_va, need64)
+    wr_u32(buf_va, low_u32(sids.len()))
+    let data_off = hdr_sz
+    for i in 0u64..sids.len() {
+        let dst = buf_va + data_off
+        wr_bytes(dst, sids[i].sid.view_of())
+        let slot = buf_va + 8u64 + i * 16u64
+        wr_u64(slot, dst)
+        wr_u32(slot + 8u64, sids[i].attrs)
+        data_off += sids[i].sid.len()
+    }
+    1u64
+}
+
+priv fn authz_init_rm(mut st: Win32T3CryptoSec3State, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let flags = low_u32(a.rcx)
+    let name_va = a.arg(4u64)
+    let ph_rm = a.arg(5u64)
+    if !accessible_bytes(ph_rm, 8u64, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let name = read_wstr_opt(name_va) ?? ""
+    let h = authz_alloc_handle(mut st)
+    st.authz_rms.insert(h, AuthzRm { flags, name: move name })
+    wr_u64(ph_rm, h)
+    1u64
+}
+
+priv fn authz_init_ctx_from_sid(mut st: Win32T3CryptoSec3State, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let user_sid_va = a.rdx
+    let h_rm = a.r8
+    let exp_va = a.r9
+    let ident = a.arg(4u64)
+    let ph_ctx = a.arg(6u64)
+    if !accessible_bytes(ph_ctx, 8u64, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if !st.authz_rms.contains(h_rm) { return fail_bool(ERROR_INVALID_HANDLE) }
+    let .Some(sid) = read_sid_bytes(user_sid_va) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let exp = if exp_va == 0u64 {
+        std.i64.MAX
+    } else if accessible_bytes(exp_va, 8u64, false) {
+        rd_i64(exp_va)
+    } else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let h = authz_alloc_handle(mut st)
+    st.authz_ctxs.insert(
+        h,
+        AuthzClientCtx {
+            user_sid: move sid
+            groups: authz_default_groups()
+            restricted_sids: []
+            expire_time: exp
+            identifier: ident
+        },
+    )
+    wr_u64(ph_ctx, h)
+    1u64
+}
+
+priv fn authz_init_ctx_from_token(mut st: Win32T3CryptoSec3State, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let token = a.rdx
+    let h_rm = a.r8
+    let exp_va = a.r9
+    let ident = a.arg(4u64)
+    let ph_ctx = a.arg(6u64)
+    if !accessible_bytes(ph_ctx, 8u64, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if !st.authz_rms.contains(h_rm) || token == 0u64 { return fail_bool(ERROR_INVALID_HANDLE) }
+    let .Some(user_sid) = CryptoSec3Host.get_token_user_sid(token) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    let exp = if exp_va == 0u64 {
+        std.i64.MAX
+    } else if accessible_bytes(exp_va, 8u64, false) {
+        rd_i64(exp_va)
+    } else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let h = authz_alloc_handle(mut st)
+    st.authz_ctxs.insert(
+        h,
+        AuthzClientCtx {
+            user_sid: move user_sid
+            groups: authz_default_groups()
+            restricted_sids: []
+            expire_time: exp
+            identifier: ident
+        },
+    )
+    wr_u64(ph_ctx, h)
+    1u64
+}
+
+priv fn authz_init_ctx_from_ctx(mut st: Win32T3CryptoSec3State, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let h_existing = a.rdx
+    let exp_va = a.r8
+    let ident = a.r9
+    let ph_new = a.arg(5u64)
+    if !accessible_bytes(ph_new, 8u64, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(orig) = st.authz_ctxs.get_view(h_existing) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    let exp = if exp_va == 0u64 {
+        orig.expire_time
+    } else if accessible_bytes(exp_va, 8u64, false) {
+        rd_i64(exp_va)
+    } else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let cloned = AuthzClientCtx {
+        user_sid: vec_from_slice(orig.user_sid.view_of())
+        groups: authz_clone_sids(orig.groups.view_of())
+        restricted_sids: authz_clone_sids(orig.restricted_sids.view_of())
+        expire_time: exp
+        identifier: ident
+    }
+    let h = authz_alloc_handle(mut st)
+    st.authz_ctxs.insert(h, move cloned)
+    wr_u64(ph_new, h)
+    1u64
+}
+
+priv fn authz_add_sids(mut st: Win32T3CryptoSec3State, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let h_ctx = a.rcx
+    let sids_va = a.rdx
+    let sid_cnt = low_u32(a.r8).to_u64()
+    let rest_va = a.r9
+    let rest_cnt = low_u32(a.arg(4u64)).to_u64()
+    let ph_new = a.arg(5u64)
+    if !accessible_bytes(ph_new, 8u64, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if (sid_cnt > 0u64 && !accessible_units(sids_va, sid_cnt, 16u64, false))
+        || (rest_cnt > 0u64 && !accessible_units(rest_va, rest_cnt, 16u64, false))
+    {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(orig) = st.authz_ctxs.get_view(h_ctx) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    let groups = authz_clone_sids(orig.groups.view_of())
+    let restricted = authz_clone_sids(orig.restricted_sids.view_of())
+    let user_sid = vec_from_slice(orig.user_sid.view_of())
+    let exp = orig.expire_time
+    let ident = orig.identifier
+    for i in 0u64..sid_cnt {
+        let p = rd_u64(sids_va + i * 16u64)
+        let attrs = rd_u32(sids_va + i * 16u64 + 8u64)
+        let .Some(bytes) = read_sid_bytes(p) else { return fail_bool(ERROR_INVALID_PARAMETER) }
+        groups.push(AuthzSidEntry {
+            sid: move bytes
+            attrs: if attrs == 0u32 { SE_GROUP_ENABLED } else { attrs }
+        })
+    }
+    for i in 0u64..rest_cnt {
+        let p = rd_u64(rest_va + i * 16u64)
+        let attrs = rd_u32(rest_va + i * 16u64 + 8u64)
+        let .Some(bytes) = read_sid_bytes(p) else { return fail_bool(ERROR_INVALID_PARAMETER) }
+        restricted.push(AuthzSidEntry { sid: move bytes, attrs })
+    }
+    let h = authz_alloc_handle(mut st)
+    st.authz_ctxs.insert(
+        h,
+        AuthzClientCtx {
+            user_sid: move user_sid
+            groups: move groups
+            restricted_sids: move restricted
+            expire_time: exp
+            identifier: ident
+        },
+    )
+    wr_u64(ph_new, h)
+    1u64
+}
+
+priv fn authz_get_info(st: Win32T3CryptoSec3State, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let h_ctx = a.rcx
+    let info_class = low_u32(a.rdx)
+    let buf_size = low_u32(a.r8)
+    let p_req = a.r9
+    let buf_va = a.arg(4u64)
+    if !accessible_bytes(p_req, 4u64, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(ctx) = st.authz_ctxs.get_view(h_ctx) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    match info_class {
+        AUTHZ_INFO_USER_SID => {
+            let need64 = 16u64 + ctx.user_sid.len()
+            let need = low_u32(need64)
+            wr_u32(p_req, need)
+            if buf_va == 0u64 || buf_size < need { return fail_bool(ERROR_INSUFFICIENT_BUFFER) }
+            if !accessible_bytes(buf_va, need64, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
+            wr_zero(buf_va, need64)
+            wr_bytes(buf_va + 16u64, ctx.user_sid.view_of())
+            wr_u64(buf_va, buf_va + 16u64)
+            1u64
+        }
+        AUTHZ_INFO_GROUPS_SIDS => authz_write_sid_groups(ctx.groups.view_of(), buf_va, buf_size, p_req)
+        AUTHZ_INFO_RESTRICTED_SIDS => {
+            authz_write_sid_groups(ctx.restricted_sids.view_of(), buf_va, buf_size, p_req)
+        }
+        AUTHZ_INFO_PRIVILEGES => {
+            wr_u32(p_req, 4u32)
+            if buf_va == 0u64 || buf_size < 4u32 { return fail_bool(ERROR_INSUFFICIENT_BUFFER) }
+            if !accessible_bytes(buf_va, 4u64, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
+            wr_u32(buf_va, 0u32)
+            1u64
+        }
+        AUTHZ_INFO_EXPIRATION_TIME => {
+            wr_u32(p_req, 8u32)
+            if buf_va == 0u64 || buf_size < 8u32 { return fail_bool(ERROR_INSUFFICIENT_BUFFER) }
+            if !accessible_bytes(buf_va, 8u64, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
+            wr_i64(buf_va, ctx.expire_time)
+            1u64
+        }
+        AUTHZ_INFO_IDENTIFIER => {
+            wr_u32(p_req, 8u32)
+            if buf_va == 0u64 || buf_size < 8u32 { return fail_bool(ERROR_INSUFFICIENT_BUFFER) }
+            if !accessible_bytes(buf_va, 8u64, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
+            wr_u64(buf_va, ctx.identifier)
+            1u64
+        }
+        _ => fail_bool(ERROR_INVALID_PARAMETER)
+    }
+}
+
+priv fn authz_access_check(mut st: Win32T3CryptoSec3State, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let h_ctx = a.rdx
+    let p_req = a.r8
+    let p_sd = a.arg(4u64)
+    let p_reply = a.arg(7u64)
+    let ph_res = a.arg(8u64)
+    if !accessible_bytes(p_req, 40u64, false) || !accessible_bytes(p_reply, 32u64, false) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let desired = rd_u32(p_req)
+    let res_len = rd_u32(p_reply).to_u64()
+    let p_granted = rd_u64(p_reply + 8u64)
+    let p_sacl = rd_u64(p_reply + 16u64)
+    let p_err = rd_u64(p_reply + 24u64)
+    if res_len == 0u64 || res_len > AUTHZ_MAX_RESULTS
+        || !accessible_units(p_granted, res_len, 4u64, true)
+        || !accessible_units(p_err, res_len, 4u64, true)
+    {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let eval_opt: Option<(u32, u32)> = match st.authz_ctxs.get_view(h_ctx) {
+        .Some(ctx) => .Some(authz_eval_sd(ctx, p_sd, desired))
+        .None => .None
+    }
+    let .Some((granted, status_err)) = eval_opt else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    let write_sacl = p_sacl != 0u64 && accessible_units(p_sacl, res_len, 4u64, true)
+    for i in 0u64..res_len {
+        wr_u32(p_granted + i * 4u64, granted)
+        wr_u32(p_err + i * 4u64, status_err)
+        if write_sacl {
+            wr_u32(p_sacl + i * 4u64, 0u32)
+        }
+    }
+    if ph_res != 0u64 && accessible_bytes(ph_res, 8u64, true) {
+        let h = authz_alloc_handle(mut st)
+        st.authz_cached.insert(h, granted)
+        wr_u64(ph_res, h)
+    }
+    1u64
+}
+
+priv fn authz_cached_access_check(st: Win32T3CryptoSec3State, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let h_res = a.rdx
+    let p_req = a.r8
+    let p_reply = a.arg(4u64)
+    if !accessible_bytes(p_req, 40u64, false) || !accessible_bytes(p_reply, 32u64, false) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(cached) = st.authz_cached.get_cloned(h_res) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    let desired = rd_u32(p_req)
+    let res_len = rd_u32(p_reply).to_u64()
+    let p_granted = rd_u64(p_reply + 8u64)
+    let p_err = rd_u64(p_reply + 24u64)
+    if res_len == 0u64 || res_len > AUTHZ_MAX_RESULTS
+        || !accessible_units(p_granted, res_len, 4u64, true)
+        || !accessible_units(p_err, res_len, 4u64, true)
+    {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let ok = (desired & AUTHZ_MAXIMUM_ALLOWED) != 0u32 || (cached & desired) == desired
+    for i in 0u64..res_len {
+        wr_u32(p_granted + i * 4u64, if ok { cached } else { 0u32 })
+        wr_u32(p_err + i * 4u64, if ok { ERROR_SUCCESS } else { ERROR_ACCESS_DENIED })
+    }
+    1u64
+}
+
+priv fn authz_init_audit_event(
+    mut st: Win32T3CryptoSec3State,
+    flags: u32,
+    ph_audit: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    if !accessible_bytes(ph_audit, 8u64, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let h = authz_alloc_handle(mut st)
+    st.authz_audits.insert(h, flags)
+    wr_u64(ph_audit, h)
+    1u64
+}
+
+priv fn authzi_check_membership(st: Win32T3CryptoSec3State, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let h_ctx = a.rcx
+    let p_sid = a.r8
+    let pf_member = a.r9
+    if !accessible_bytes(pf_member, 4u64, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(sid) = read_sid_bytes(p_sid) else { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(ctx) = st.authz_ctxs.get_view(h_ctx) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    wr_u32(pf_member, if authz_ctx_has_sid(ctx, sid.view_of()) { 1u32 } else { 0u32 })
+    1u64
+}
+
+/// Dispatch `authz.dll` slots `11..53`.
+pub fn dispatch_authz(
+    mut st: Win32T3CryptoSec3State,
+    id: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    match id {
+        11u32 => authz_access_check(mut st, a)
+        12u32 => authz_add_sids(mut st, a)
+        13u32 => authz_cached_access_check(st, a)
+        14u32 => fail_bool(ERROR_NO_MORE_ITEMS) // AuthzEnumerateSecurityEventSources
+        15u32 => {
+            // AuthzEvaluateSacl
+            let pb = a.arg(5u64)
+            if pb != 0u64 && accessible_bytes(pb, 4u64, true) { wr_u32(pb, 0u32) }
+            1u64
+        }
+        16u32 => {
+            if st.authz_audits.remove(a.rcx).is_some() { 1u64 } else { fail_bool(ERROR_INVALID_HANDLE) }
+        }
+        17u32 => {
+            if st.authz_ctxs.remove(a.rcx).is_some() { 1u64 } else { fail_bool(ERROR_INVALID_HANDLE) }
+        }
+        18u32 => {
+            if st.authz_cached.remove(a.rcx).is_some() { 1u64 } else { fail_bool(ERROR_INVALID_HANDLE) }
+        }
+        19u32 => {
+            if st.authz_rms.remove(a.rcx).is_some() { 1u64 } else { fail_bool(ERROR_INVALID_HANDLE) }
+        }
+        20u32 => authz_get_info(st, a)
+        21u32 => authz_init_ctx_from_ctx(mut st, a)
+        22u32 => authz_init_ctx_from_sid(mut st, a)
+        23u32 => authz_init_ctx_from_token(mut st, a)
+        24u32 => authz_init_audit_event(mut st, low_u32(a.rcx), a.arg(6u64))
+        25u32 => authz_init_audit_event(mut st, low_u32(a.rcx), a.arg(7u64))
+        26u32 => authz_init_rm(mut st, a)
+        27u32 => {
+            // AuthzInstallSecurityEventSource
+            if a.rdx == 0u64 { fail_bool(ERROR_INVALID_PARAMETER) }
+            else { fail_bool(ERROR_CALL_NOT_IMPLEMENTED) }
+        }
+        28u32 => 1u64 // AuthzOpenObjectAudit
+        35u32 => authzi_check_membership(st, a)
+        46u32 => authz_init_ctx_from_sid(mut st, a) // AuthziInitializeContextFromSid
+        _ => fail_bool(ERROR_CALL_NOT_IMPLEMENTED)
+    }
+}

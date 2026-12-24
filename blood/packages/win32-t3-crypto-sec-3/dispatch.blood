@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{acledit,aclui,authz,cryptdlg,cryptowinrt,
+// cryptsp,cryptxml,dssenh,gpkcsp,msasn1,msisip,samlib,scardsvr,softpub,winbio}.rs
+// (Wine 11.23 / 12.0-rc2; Copyright the Wine project authors).
+
+/// Top-level public export dispatch (`0..465`), internal `cryptowinrt.dll`
+/// COM/WinRT vtable slot dispatch (`0..47`), and VA/name/token dispatch entry
+/// points for slot `0xA3` (`win32_t3_crypto_sec_3`).
+namespace win32_t3_crypto_sec_3
+
+/// Dispatch a public export by dense slot ID (`0..EXPORT_COUNT`) under an
+/// active `CryptoSec3Host`.
+pub fn dispatch_by_id_with_host(
+    mut st: Win32T3CryptoSec3State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host } {
+    if st.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
+    if id < 8u32 {
+        return .Some(dispatch_acledit(id))
+    }
+    if id < 11u32 {
+        return .Some(dispatch_aclui(mut st, id, a))
+    }
+    if id < 53u32 {
+        return .Some(dispatch_authz(mut st, id, a))
+    }
+    if id < 74u32 {
+        return .Some(dispatch_cryptdlg(id, a))
+    }
+    if id < 77u32 {
+        return .Some(dispatch_cryptowinrt(mut st, id, a))
+    }
+    if id < 96u32 {
+        return .Some(dispatch_cryptxml(mut st, id, a))
+    }
+    if id < 123u32 {
+        return .Some(dispatch_dssenh(mut st, id, a))
+    }
+    if id < 127u32 {
+        return .Some(dispatch_gpkcsp(mut st, id, a))
+    }
+    if id < 315u32 {
+        return .Some(dispatch_msasn1(mut st, id, a))
+    }
+    if id < 323u32 {
+        return .Some(dispatch_msisip(id, a))
+    }
+    if id < 388u32 {
+        return .Some(dispatch_samlib(mut st, id, a))
+    }
+    if id < 391u32 {
+        return .Some(dispatch_scardsvr(mut st, id, a))
+    }
+    .Some(dispatch_winbio(mut st, id, a))
+}
+
+/// Dispatch a public export by dense slot ID under `CryptoSec3Host.Unavailable`.
+pub fn dispatch_by_id(
+    mut st: Win32T3CryptoSec3State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    provide { CryptoSec3Host.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+/// Dispatch an internal `cryptowinrt.dll` COM/WinRT vtable method slot (`0..47`)
+/// under an active `CryptoSec3Host`.
+pub fn dispatch_com_slot_with_host(
+    mut st: Win32T3CryptoSec3State,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host } {
+    dispatch_cwinrt_com_slot(mut st, slot, a)
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` (public export or
+/// internal `cryptowinrt.dll` COM/WinRT vtable slot) with active `CryptoSec3Host`.
+pub fn dispatch_va_at_with_host(
+    mut st: Win32T3CryptoSec3State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host } {
+    if st.destroyed { return .None }
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut st, id, a)
+    }
+    if com_slot_from_va_at(base, stride, va) is .Some(slot) {
+        return dispatch_com_slot_with_host(mut st, slot, a)
+    }
+    .None
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` under `CryptoSec3Host.Unavailable`.
+pub fn dispatch_va_at(
+    mut st: Win32T3CryptoSec3State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    provide { CryptoSec3Host.Unavailable } {
+        dispatch_va_at_with_host(mut st, base, stride, va, a)
+    }
+}
+
+/// Dispatch a default-band synthetic VA under an active `CryptoSec3Host`.
+pub fn dispatch_va_with_host(
+    mut st: Win32T3CryptoSec3State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host } {
+    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a default-band synthetic VA under `CryptoSec3Host.Unavailable`.
+pub fn dispatch_va(
+    mut st: Win32T3CryptoSec3State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    dispatch_va_at(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a public export by `(dll, name)` under an active `CryptoSec3Host`.
+pub fn dispatch_by_name_with_host(
+    mut st: Win32T3CryptoSec3State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host } {
+    let .Some(id) = export_id_by_name(dll, name) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+/// Dispatch a public export by `(dll, name)` under `CryptoSec3Host.Unavailable`.
+pub fn dispatch_by_name(
+    mut st: Win32T3CryptoSec3State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    provide { CryptoSec3Host.Unavailable } {
+        dispatch_by_name_with_host(mut st, dll, name, a)
+    }
+}
+
+/// Convenience default-band dispatcher taking raw Win64 `HostCall` registers
+/// under an active `CryptoSec3Host`.
+pub fn dispatch_token_with_host(
+    mut st: Win32T3CryptoSec3State,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host } {
+    dispatch_va_with_host(mut st, va, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}
+
+/// Convenience default-band dispatcher taking raw Win64 `HostCall` registers
+/// under `CryptoSec3Host.Unavailable`.
+pub fn dispatch_token(
+    mut st: Win32T3CryptoSec3State,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    dispatch_va(mut st, va, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}

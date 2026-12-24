@@ -1,0 +1,1044 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/cryptowinrt.rs.
+// Adapted from Wine 11.23 dlls/cryptowinrt/ (LGPL-2.1-or-later;
+// Copyright the Wine project authors).
+
+/// `cryptowinrt.dll` (`3` public exports, slots `74..77`, plus `47` internal
+/// COM/WinRT vtable method tokens at `COM_VTABLE_BASE_INDEX = 0x1000`):
+/// - `Windows.Security.Cryptography.CryptographicBuffer`
+/// - `Windows.Security.Cryptography.Core.HashAlgorithmProvider`
+/// - `Windows.Security.Cryptography.Core.HashAlgorithmNames`
+/// - `Windows.Security.Credentials.KeyCredentialManager`
+/// - `Windows.Storage.Streams.Buffer` (`IBuffer` + `IBufferByteAccess`)
+/// - `Windows.Security.Cryptography.Core.CryptographicHash`
+/// - `Windows.Foundation.IAsyncOperation<Boolean>` + `IAsyncInfo`
+///
+/// RNG, hashing, and constant-time comparison delegate exclusively to
+/// `win32_bcrypt.BcryptAppleFfi` / `win32_bcrypt.consttime_eq`.
+namespace win32_t3_crypto_sec_3
+
+// ---------------------------------------------------------------------------
+// IIDs & class names
+// ---------------------------------------------------------------------------
+
+pub const IID_IUNKNOWN: Guid = guid_from_parts(0x00000000u32, 0x0000u16, 0x0000u16, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8)
+pub const IID_IINSPECTABLE: Guid = guid_from_parts(0xAF86E2E0u32, 0xB12Du16, 0x4C6Au16, 0x9Cu8, 0x5Au8, 0xD7u8, 0xAAu8, 0x65u8, 0x10u8, 0x1Eu8, 0x90u8)
+pub const IID_IAGILEOBJECT: Guid = guid_from_parts(0x94EA2B94u32, 0xE9CCu16, 0x49E0u16, 0xC0u8, 0xFFu8, 0xEEu8, 0x64u8, 0xCAu8, 0x8Fu8, 0x5Bu8, 0x90u8)
+pub const IID_IACTIVATIONFACTORY: Guid = guid_from_parts(0x00000035u32, 0x0000u16, 0x0000u16, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8)
+pub const IID_IBUFFER: Guid = guid_from_parts(0x905A0FE0u32, 0xBC53u16, 0x11DFu16, 0x8Cu8, 0x49u8, 0x00u8, 0x1Eu8, 0x4Fu8, 0xC6u8, 0x86u8, 0xDAu8)
+pub const IID_IBUFFER_BYTE_ACCESS: Guid = guid_from_parts(0x905A0FEFu32, 0xBC53u16, 0x11DFu16, 0x8Cu8, 0x49u8, 0x00u8, 0x1Eu8, 0x4Fu8, 0xC6u8, 0x86u8, 0xDAu8)
+pub const IID_ICRYPTO_BUFFER_STATICS: Guid = guid_from_parts(0x320B7E22u32, 0x3CB0u16, 0x4CDFu16, 0x86u8, 0x63u8, 0x1Du8, 0x28u8, 0x91u8, 0x00u8, 0x65u8, 0xEBu8)
+pub const IID_IHASH_PROV_STATICS: Guid = guid_from_parts(0x9FA3F15Fu32, 0xC717u16, 0x41C4u16, 0x8Fu8, 0x35u8, 0x48u8, 0xC7u8, 0x09u8, 0xE9u8, 0xF9u8, 0xD4u8)
+pub const IID_IHASH_PROV: Guid = guid_from_parts(0xBE9B3080u32, 0xB2C3u16, 0x422Bu16, 0xBCu8, 0xE1u8, 0xECu8, 0x90u8, 0xEFu8, 0xB5u8, 0xD7u8, 0xB5u8)
+pub const IID_ICRYPTO_HASH: Guid = guid_from_parts(0x5904D1B6u32, 0xAD31u16, 0x4603u16, 0xA3u8, 0xA4u8, 0xB1u8, 0xBDu8, 0xA9u8, 0x8Eu8, 0x25u8, 0x62u8)
+pub const IID_IHASH_NAMES_STATICS: Guid = guid_from_parts(0x6B5E0516u32, 0xDE96u16, 0x4F0Au16, 0x8Du8, 0x57u8, 0xDCu8, 0xC9u8, 0xDAu8, 0xE3u8, 0x6Cu8, 0x76u8)
+pub const IID_IKEY_CRED_MGR_STATICS: Guid = guid_from_parts(0x6AAC468Bu32, 0x0EF1u16, 0x4CE0u16, 0x82u8, 0x90u8, 0x41u8, 0x06u8, 0xDAu8, 0x6Au8, 0x63u8, 0xB5u8)
+pub const IID_IASYNC_INFO: Guid = guid_from_parts(0x00000036u32, 0x0000u16, 0x0000u16, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8)
+pub const IID_IASYNC_OP_BOOL: Guid = guid_from_parts(0xCDB5EFB3u32, 0x5788u16, 0x509Du16, 0x9Bu8, 0xE1u8, 0x71u8, 0xCCu8, 0xB8u8, 0xA3u8, 0x36u8, 0x2Au8)
+
+priv const CLASS_CRYPTO_BUFFER: str = "Windows.Security.Cryptography.CryptographicBuffer"
+priv const CLASS_HASH_PROVIDER: str = "Windows.Security.Cryptography.Core.HashAlgorithmProvider"
+priv const CLASS_HASH_NAMES: str = "Windows.Security.Cryptography.Core.HashAlgorithmNames"
+priv const CLASS_CRYPTO_HASH: str = "Windows.Security.Cryptography.Core.CryptographicHash"
+priv const CLASS_KEY_CRED_MGR: str = "Windows.Security.Credentials.KeyCredentialManager"
+priv const CLASS_BUFFER: str = "Windows.Storage.Streams.Buffer"
+priv const CLASS_ASYNC_BOOL: str = "Windows.Foundation.IAsyncOperation`1<Boolean>"
+
+priv const ENCODING_UTF8: u32 = 0u32
+priv const ENCODING_UTF16_LE: u32 = 1u32
+priv const ENCODING_UTF16_BE: u32 = 2u32
+
+priv const ASYNC_STATUS_STARTED: u32 = 0u32
+priv const ASYNC_STATUS_COMPLETED: u32 = 1u32
+priv const ASYNC_STATUS_CANCELED: u32 = 2u32
+priv const ASYNC_STATUS_ERROR: u32 = 3u32
+priv const ASYNC_STATUS_CLOSED: u32 = 4u32
+
+// Interface IDs (`0..11`)
+priv const IF_BUFFER: u16 = 0u16
+priv const IF_BUFFER_ACCESS: u16 = 1u16
+priv const IF_ACT_FACTORY: u16 = 2u16
+priv const IF_CB_STATICS: u16 = 3u16
+priv const IF_CRYPTO_HASH: u16 = 4u16
+priv const IF_HP_PROV: u16 = 5u16
+priv const IF_HP_STATICS: u16 = 6u16
+priv const IF_HN_STATICS: u16 = 7u16
+priv const IF_ASYNC_BOOL: u16 = 8u16
+priv const IF_ASYNC_INFO: u16 = 9u16
+priv const IF_KC_STATICS: u16 = 10u16
+
+// Object kinds
+priv const OBJ_BUFFER: u16 = 1u16
+priv const OBJ_CB_FACTORY: u16 = 2u16
+priv const OBJ_CRYPTO_HASH: u16 = 3u16
+priv const OBJ_HP_PROV: u16 = 4u16
+priv const OBJ_HP_FACTORY: u16 = 5u16
+priv const OBJ_HN_FACTORY: u16 = 6u16
+priv const OBJ_ASYNC_BOOL: u16 = 7u16
+priv const OBJ_KC_FACTORY: u16 = 8u16
+
+priv const IFACE_SLOT_COUNTS: [u16; 11] = [
+    9u16, 4u16, 7u16, 17u16, 8u16, 10u16, 7u16, 11u16, 9u16, 11u16, 11u16,
+]
+
+@derive(Copy, Eq, Show)
+pub struct IfaceEntry {
+    pub obj_id: u32
+    pub iface_id: u16
+    pub sub_idx: u16
+}
+
+@derive(Copy, Eq, Show)
+pub struct ComObj {
+    pub kind: u16
+    pub iface_count: u16
+    pub refs: u32
+    pub base_va: u64
+    pub if0: u16
+    pub if1: u16
+}
+
+@derive(Copy, Eq, Show)
+pub struct CwinrtBuf {
+    pub data_va: u64
+    pub capacity: u32
+    pub length: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct CwinrtHash {
+    pub digest: Digest
+    pub shim_handle: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct CwinrtAsyncBool {
+    pub id: u32
+    pub status: u32
+    pub hr: i32
+    pub result: u8
+    pub handler_set: bool
+    pub handler_va: u64
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic vtable & COM object management
+// ---------------------------------------------------------------------------
+
+priv fn com_token_va(st: Win32T3CryptoSec3State, slot: u32) -> u64 {
+    st.dispatch_base + (COM_VTABLE_BASE_INDEX + slot.to_u64()) * st.dispatch_stride
+}
+
+priv fn ensure_cwinrt_vtables(mut st: Win32T3CryptoSec3State) -> bool
+    needs { port_guest_mem.GuestMemSys }
+{
+    if st.vtables_ready { return true }
+    if st.destroyed { return false }
+    let slot_map: Vec<u32> = Vec.with_capacity(COM_METHOD_COUNT)
+    for m in 0u32..6u32 { slot_map.push(m) }
+    let vtbls: Vec<u64> = Vec.with_capacity(IFACE_COUNT)
+    for i in 0u64..IFACE_COUNT {
+        let if_id = low_u16(i)
+        let count = IFACE_SLOT_COUNTS[i]
+        let base_m: u16 = if if_id == IF_BUFFER_ACCESS { 3u16 } else { 6u16 }
+        let va = state_heap_alloc(mut st, count.to_u64() * 8u64, false)
+        if va == 0u64 { return false }
+        for m in 0u16..count {
+            if m < base_m {
+                wr_u64(va + m.to_u64() * 8u64, com_token_va(st, m.to_u32()))
+            } else {
+                let tok = low_u32(slot_map.len())
+                slot_map.push((if_id.to_u32() << 16u32) | m.to_u32())
+                wr_u64(va + m.to_u64() * 8u64, com_token_va(st, tok))
+            }
+        }
+        vtbls.push(va)
+    }
+    st.com_slot_map = move slot_map
+    st.vtable_vas = move vtbls
+    st.vtables_ready = true
+    true
+}
+
+priv fn alloc_cwinrt_obj(
+    mut st: Win32T3CryptoSec3State,
+    kind: u16,
+    if0: u16,
+    if1: u16,
+    has_second: bool,
+    iids: [Guid],
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+    if !ensure_cwinrt_vtables(mut st) { return .None }
+    let n: u64 = if has_second { 2u64 } else { 1u64 }
+    let base_va = state_heap_alloc(mut st, n * 8u64, false)
+    if base_va == 0u64 { return .None }
+    let oid = st.next_com_obj_id
+    let nxt = wrapping_add_u32(oid, 1u32)
+    st.next_com_obj_id = if nxt == 0u32 { 1u32 } else { nxt }
+    wr_u64(base_va, st.vtable_vas[if0.to_u64()])
+    st.com_ifaces.insert(base_va, IfaceEntry { obj_id: oid, iface_id: if0, sub_idx: 0u16 })
+    if has_second {
+        wr_u64(base_va + 8u64, st.vtable_vas[if1.to_u64()])
+        st.com_ifaces.insert(base_va + 8u64, IfaceEntry { obj_id: oid, iface_id: if1, sub_idx: 1u16 })
+    }
+    let iv: Vec<Guid> = Vec.with_capacity(iids.len())
+    for i in 0u64..iids.len() { iv.push(iids[i]) }
+    st.com_obj_iids.insert(oid, move iv)
+    st.com_objects.insert(
+        oid,
+        ComObj { kind, iface_count: low_u16(n), refs: 1u32, base_va, if0, if1 },
+    )
+    st.cwinrt_live_count = wrapping_add_u32(st.cwinrt_live_count, 1u32)
+    .Some((oid, base_va))
+}
+
+priv fn cwinrt_iface_iid(if_id: u16) -> Guid {
+    match if_id {
+        IF_BUFFER => IID_IBUFFER
+        IF_BUFFER_ACCESS => IID_IBUFFER_BYTE_ACCESS
+        IF_ACT_FACTORY => IID_IACTIVATIONFACTORY
+        IF_CB_STATICS => IID_ICRYPTO_BUFFER_STATICS
+        IF_CRYPTO_HASH => IID_ICRYPTO_HASH
+        IF_HP_PROV => IID_IHASH_PROV
+        IF_HP_STATICS => IID_IHASH_PROV_STATICS
+        IF_HN_STATICS => IID_IHASH_NAMES_STATICS
+        IF_ASYNC_BOOL => IID_IASYNC_OP_BOOL
+        IF_ASYNC_INFO => IID_IASYNC_INFO
+        _ => IID_IKEY_CRED_MGR_STATICS
+    }
+}
+
+priv fn cwinrt_class_name(kind: u16) -> str {
+    match kind {
+        OBJ_BUFFER => CLASS_BUFFER
+        OBJ_CB_FACTORY => CLASS_CRYPTO_BUFFER
+        OBJ_CRYPTO_HASH => CLASS_CRYPTO_HASH
+        OBJ_HP_PROV | OBJ_HP_FACTORY => CLASS_HASH_PROVIDER
+        OBJ_HN_FACTORY => CLASS_HASH_NAMES
+        OBJ_ASYNC_BOOL => CLASS_ASYNC_BOOL
+        _ => CLASS_KEY_CRED_MGR
+    }
+}
+
+priv fn cwinrt_add_ref(mut st: Win32T3CryptoSec3State, oid: u32) -> u32 {
+    let .Some(o0) = st.com_objects.get_cloned(oid) else { return 0u32 }
+    let o = o0
+    o.refs = wrapping_add_u32(o.refs, 1u32)
+    st.com_objects.insert(oid, o)
+    o.refs
+}
+
+priv fn cwinrt_release(mut st: Win32T3CryptoSec3State, oid: u32) -> u32
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host }
+{
+    let .Some(o0) = st.com_objects.get_cloned(oid) else { return 0u32 }
+    let o = o0
+    if o.refs > 1u32 {
+        o.refs -= 1u32
+        st.com_objects.insert(oid, o)
+        return o.refs
+    }
+    let _ = st.com_objects.remove(oid)
+    let _ = st.com_obj_iids.remove(oid)
+    let _ = st.com_ifaces.remove(o.base_va)
+    if o.iface_count > 1u16 {
+        let _ = st.com_ifaces.remove(o.base_va + 8u64)
+    }
+    if st.cwinrt_bufs.remove(oid) is .Some(b) {
+        let _ = state_heap_free(mut st, b.data_va)
+    }
+    if st.cwinrt_hashes.remove(oid) is .Some(h) {
+        crypto_hash_destroy(h.shim_handle)
+    }
+    let _ = st.cwinrt_hprovs.remove(oid)
+    if st.cwinrt_asyncs.remove(oid) is .Some(ab) {
+        if ab.handler_va != 0u64 {
+            let _ = call_com_vtable(ab.handler_va, 2u64, 0u64, 0u64, 0u64)
+        }
+    }
+    let _ = state_heap_free(mut st, o.base_va)
+    if st.cwinrt_live_count > 0u32 { st.cwinrt_live_count -= 1u32 }
+    0u32
+}
+
+priv fn cwinrt_qi_obj(
+    mut st: Win32T3CryptoSec3State,
+    oid: u32,
+    riid: Guid,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    if !accessible_bytes(ppv, 8u64, true) { return E_POINTER }
+    wr_u64(ppv, 0u64)
+    let .Some(o) = st.com_objects.get_cloned(oid) else { return E_INVALIDARG }
+    if riid == IID_IUNKNOWN || riid == IID_IINSPECTABLE || riid == IID_IAGILEOBJECT
+        || riid == cwinrt_iface_iid(o.if0)
+    {
+        let _ = cwinrt_add_ref(mut st, oid)
+        wr_u64(ppv, o.base_va)
+        return S_OK
+    }
+    if o.iface_count > 1u16 && riid == cwinrt_iface_iid(o.if1) {
+        let _ = cwinrt_add_ref(mut st, oid)
+        wr_u64(ppv, o.base_va + 8u64)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+// ---------------------------------------------------------------------------
+// Object constructors & IBuffer reading
+// ---------------------------------------------------------------------------
+
+priv fn create_cwinrt_ibuffer(mut st: Win32T3CryptoSec3State, bytes: [u8]) -> u64
+    needs { port_guest_mem.GuestMemSys }
+{
+    let cap = low_u32(min64(bytes.len(), 0x7FFF_FFFFu64))
+    let data_va = alloc_guest_bytes(mut st, bytes)
+    if data_va == 0u64 { return 0u64 }
+    let iids: [Guid; 1] = [IID_IBUFFER]
+    let .Some((oid, base_va)) = alloc_cwinrt_obj(mut st, OBJ_BUFFER, IF_BUFFER, IF_BUFFER_ACCESS, true, iids) else {
+        let _ = state_heap_free(mut st, data_va)
+        return 0u64
+    }
+    st.cwinrt_bufs.insert(oid, CwinrtBuf { data_va, capacity: cap, length: cap })
+    base_va
+}
+
+priv fn read_cwinrt_ibuffer(
+    mut st: Win32T3CryptoSec3State,
+    buf_va: u64,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    if buf_va == 0u64 { return .Ok([]) }
+    // Fast path for our own IBuffer objects.
+    if st.com_ifaces.get_cloned(buf_va) is .Some(ie) {
+        if st.cwinrt_bufs.get_cloned(ie.obj_id) is .Some(b) {
+            if b.length == 0u32 { return .Ok([]) }
+            return .Ok(rd_bytes(b.data_va, b.length.to_u64()))
+        }
+        return .Err(E_INVALIDARG)
+    }
+    // External COM IBuffer via IBuffer::get_Length (slot 7) + QI IBufferByteAccess + Buffer (slot 3).
+    if st.com_depth >= MAX_COM_DEPTH { return .Err(E_FAIL) }
+    st.com_depth += 1u32
+    let scratch = state_heap_alloc(mut st, 48u64, true)
+    if scratch == 0u64 {
+        st.com_depth -= 1u32
+        return .Err(E_OUTOFMEMORY)
+    }
+    let len_va = scratch
+    let iid_va = scratch + 8u64
+    let acc_va = scratch + 24u64
+    let ptr_va = scratch + 32u64
+    let .Some(hr0_raw) = call_com_vtable(buf_va, 7u64, len_va, 0u64, 0u64) else {
+        let _ = state_heap_free(mut st, scratch)
+        st.com_depth -= 1u32
+        return .Err(E_NOTIMPL)
+    }
+    let hr0 = low_u32(hr0_raw).cast_signed()
+    if hr0 < 0i32 {
+        let _ = state_heap_free(mut st, scratch)
+        st.com_depth -= 1u32
+        return .Err(hr0)
+    }
+    let len = rd_u32(len_va).to_u64()
+    if len == 0u64 {
+        let _ = state_heap_free(mut st, scratch)
+        st.com_depth -= 1u32
+        return .Ok([])
+    }
+    wr_guid(iid_va, IID_IBUFFER_BYTE_ACCESS)
+    let .Some(hr1_raw) = call_com_vtable(buf_va, 0u64, iid_va, acc_va, 0u64) else {
+        let _ = state_heap_free(mut st, scratch)
+        st.com_depth -= 1u32
+        return .Err(E_FAIL)
+    }
+    let hr1 = low_u32(hr1_raw).cast_signed()
+    let access = rd_u64(acc_va)
+    if hr1 < 0i32 || access == 0u64 {
+        let _ = state_heap_free(mut st, scratch)
+        st.com_depth -= 1u32
+        return .Err(if hr1 < 0i32 { hr1 } else { E_FAIL })
+    }
+    let hr2_opt = call_com_vtable(access, 3u64, ptr_va, 0u64, 0u64)
+    let _ = call_com_vtable(access, 2u64, 0u64, 0u64, 0u64)
+    let .Some(hr2_raw) = hr2_opt else {
+        let _ = state_heap_free(mut st, scratch)
+        st.com_depth -= 1u32
+        return .Err(E_FAIL)
+    }
+    let hr2 = low_u32(hr2_raw).cast_signed()
+    let data_ptr = rd_u64(ptr_va)
+    let _ = state_heap_free(mut st, scratch)
+    st.com_depth -= 1u32
+    if hr2 < 0i32 || data_ptr == 0u64 || !accessible_bytes(data_ptr, len, false) {
+        return .Err(if hr2 < 0i32 { hr2 } else { E_FAIL })
+    }
+    .Ok(rd_bytes(data_ptr, len))
+}
+
+priv fn create_completed_async_bool(mut st: Win32T3CryptoSec3State, val: bool) -> u64
+    needs { port_guest_mem.GuestMemSys }
+{
+    let iids: [Guid; 2] = [IID_IASYNC_OP_BOOL, IID_IASYNC_INFO]
+    let .Some((oid, base_va)) = alloc_cwinrt_obj(mut st, OBJ_ASYNC_BOOL, IF_ASYNC_BOOL, IF_ASYNC_INFO, true, iids) else {
+        return 0u64
+    }
+    let aid = st.next_async_id
+    st.next_async_id = wrapping_add_u32(aid, 1u32)
+    st.cwinrt_asyncs.insert(
+        oid,
+        CwinrtAsyncBool {
+            id: aid
+            status: ASYNC_STATUS_COMPLETED
+            hr: S_OK
+            result: if val { 1u8 } else { 0u8 }
+            handler_set: false
+            handler_va: 0u64
+        },
+    )
+    base_va
+}
+
+// ---------------------------------------------------------------------------
+// Hex & Base64 codecs (no CRLF)
+// ---------------------------------------------------------------------------
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    .None
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8
+}
+
+priv fn encode_hex_lower(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2u64)
+    for i in 0u64..bytes.len() {
+        push_hex_pair_lower(mut out, bytes[i])
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn decode_hex(s: str) -> Option<Vec<u8>> {
+    let clean = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !is_ascii_ws(b) { clean.push_byte(b) }
+    }
+    let cv = std.bytes.Bytes.into_vec(move clean)
+    if (cv.len() % 2u64) != 0u64 { return .None }
+    let out = std.bytes.Bytes.with_capacity(cv.len() / 2u64)
+    let i: u64 = 0u64
+    while i < cv.len() {
+        let .Some(hi) = hex_val(cv[i]) else { return .None }
+        let .Some(lo) = hex_val(cv[i + 1u64]) else { return .None }
+        out.push_byte((hi << 4u8) | lo)
+        i += 2u64
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv const B64_TAB: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+priv fn encode_base64(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(((bytes.len() + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let rem = bytes.len() - i
+        let b0 = bytes[i].to_u32()
+        let b1 = if rem > 1u64 { bytes[i + 1u64].to_u32() } else { 0u32 }
+        let b2 = if rem > 2u64 { bytes[i + 2u64].to_u32() } else { 0u32 }
+        let t = (b0 << 16u32) | (b1 << 8u32) | b2
+        out.push_byte(B64_TAB.byte(((t >> 18u32) & 0x3Fu32).to_u64()))
+        out.push_byte(B64_TAB.byte(((t >> 12u32) & 0x3Fu32).to_u64()))
+        out.push_byte(if rem > 1u64 { B64_TAB.byte(((t >> 6u32) & 0x3Fu32).to_u64()) } else { 61u8 })
+        out.push_byte(if rem > 2u64 { B64_TAB.byte((t & 0x3Fu32).to_u64()) } else { 61u8 })
+        i += 3u64
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn b64_val(b: u8) -> Option<u8> {
+    if b >= 65u8 && b <= 90u8 { return .Some(b - 65u8) }
+    if b >= 97u8 && b <= 122u8 { return .Some(b - 71u8) }
+    if b >= 48u8 && b <= 57u8 { return .Some(b + 4u8) }
+    if b == 43u8 { return .Some(62u8) }
+    if b == 47u8 { return .Some(63u8) }
+    .None
+}
+
+priv fn decode_base64(s: str) -> Option<Vec<u8>> {
+    let clean = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !is_ascii_ws(b) { clean.push_byte(b) }
+    }
+    let cv = std.bytes.Bytes.into_vec(move clean)
+    if cv.len() == 0u64 { return .Some([]) }
+    if (cv.len() % 4u64) != 0u64 { return .None }
+    let out = std.bytes.Bytes.with_capacity((cv.len() / 4u64) * 3u64)
+    let i: u64 = 0u64
+    while i < cv.len() {
+        let is_last = i + 4u64 == cv.len()
+        let .Some(a) = b64_val(cv[i]) else { return .None }
+        let .Some(b) = b64_val(cv[i + 1u64]) else { return .None }
+        if cv[i + 2u64] == 61u8 {
+            if !is_last || cv[i + 3u64] != 61u8 { return .None }
+            out.push_byte((a << 2u8) | (b >> 4u8))
+        } else if cv[i + 3u64] == 61u8 {
+            if !is_last { return .None }
+            let .Some(c) = b64_val(cv[i + 2u64]) else { return .None }
+            out.push_byte((a << 2u8) | (b >> 4u8))
+            out.push_byte((b << 4u8) | (c >> 2u8))
+        } else {
+            let .Some(c) = b64_val(cv[i + 2u64]) else { return .None }
+            let .Some(d) = b64_val(cv[i + 3u64]) else { return .None }
+            out.push_byte((a << 2u8) | (b >> 4u8))
+            out.push_byte((b << 4u8) | (c >> 2u8))
+            out.push_byte((c << 6u8) | d)
+        }
+        i += 4u64
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+// ---------------------------------------------------------------------------
+// ICryptographicBufferStatics dispatch (m = 6..17)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_cb_statics(mut st: Win32T3CryptoSec3State, m: u16, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host }
+{
+    match m {
+        6u16 => {
+            // Compare(obj1, obj2, isEqual*)
+            if !accessible_bytes(a.r9, 1u64, true) { return ret_i32(E_POINTER) }
+            wr_u8(a.r9, 0u8)
+            if a.rdx == 0u64 || a.r8 == 0u64 { return ret_i32(E_INVALIDARG) }
+            let b1 = match read_cwinrt_ibuffer(mut st, a.rdx) { .Ok(v) => move v, .Err(hr) => return ret_i32(hr) }
+            let b2 = match read_cwinrt_ibuffer(mut st, a.r8) { .Ok(v) => move v, .Err(hr) => return ret_i32(hr) }
+            let eq = b1.len() == b2.len() && win32_bcrypt.consttime_eq(b1.view_of(), b2.view_of())
+            wr_u8(a.r9, if eq { 1u8 } else { 0u8 })
+            ret_i32(S_OK)
+        }
+        7u16 => {
+            // GenerateRandom(length, outBuf*)
+            if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
+            wr_u64(a.r8, 0u64)
+            let .Some(rnd) = crypto_random_bytes(low_u32(a.rdx).to_u64()) else { return ret_i32(E_FAIL) }
+            let bv = create_cwinrt_ibuffer(mut st, rnd.view_of())
+            if bv == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+            wr_u64(a.r8, bv)
+            ret_i32(S_OK)
+        }
+        8u16 => {
+            // GenerateRandomNumber(outU32*)
+            if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+            let .Some(rnd) = crypto_random_bytes(4u64) else { return ret_i32(E_FAIL) }
+            wr_u32(a.rdx, u32_le_at(rnd.view_of(), 0u64))
+            ret_i32(S_OK)
+        }
+        9u16 => {
+            // CreateFromByteArray(size, ptr, outBuf*)
+            if !accessible_bytes(a.r9, 8u64, true) { return ret_i32(E_POINTER) }
+            wr_u64(a.r9, 0u64)
+            let sz = low_u32(a.rdx).to_u64()
+            if sz > 0u64 && !accessible_bytes(a.r8, sz, false) { return ret_i32(E_INVALIDARG) }
+            let bytes = if sz > 0u64 { rd_bytes(a.r8, sz) } else { [] }
+            let bv = create_cwinrt_ibuffer(mut st, bytes.view_of())
+            if bv == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+            wr_u64(a.r9, bv)
+            ret_i32(S_OK)
+        }
+        10u16 => {
+            // CopyToByteArray(buf, outSize*, outPtr**)
+            if !accessible_bytes(a.r8, 4u64, true) || !accessible_bytes(a.r9, 8u64, true) {
+                return ret_i32(E_POINTER)
+            }
+            wr_u32(a.r8, 0u32)
+            wr_u64(a.r9, 0u64)
+            if a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
+            let bytes = match read_cwinrt_ibuffer(mut st, a.rdx) { .Ok(v) => move v, .Err(hr) => return ret_i32(hr) }
+            if bytes.len() == 0u64 { return ret_i32(S_OK) }
+            let mem = co_or_heap_alloc(mut st, bytes.len())
+            if mem == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+            wr_bytes(mem, bytes.view_of())
+            wr_u32(a.r8, low_u32(bytes.len()))
+            wr_u64(a.r9, mem)
+            ret_i32(S_OK)
+        }
+        11u16 => {
+            // DecodeFromHexString(hstr, outBuf*)
+            if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
+            wr_u64(a.r8, 0u64)
+            let s = hstring_to_str(a.rdx)
+            let .Some(bytes) = decode_hex(s) else { return ret_i32(E_INVALIDARG) }
+            let bv = create_cwinrt_ibuffer(mut st, bytes.view_of())
+            if bv == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+            wr_u64(a.r8, bv)
+            ret_i32(S_OK)
+        }
+        12u16 => {
+            // EncodeToHexString(buf, outHstr*)
+            if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
+            wr_u64(a.r8, 0u64)
+            let bytes = match read_cwinrt_ibuffer(mut st, a.rdx) { .Ok(v) => move v, .Err(hr) => return ret_i32(hr) }
+            if bytes.len() == 0u64 { return ret_i32(S_OK) }
+            ret_i32(write_hstring_out(mut st, encode_hex_lower(bytes.view_of()), a.r8))
+        }
+        13u16 => {
+            // DecodeFromBase64String(hstr, outBuf*)
+            if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
+            wr_u64(a.r8, 0u64)
+            let s = hstring_to_str(a.rdx)
+            let .Some(bytes) = decode_base64(s) else { return ret_i32(E_INVALIDARG) }
+            let bv = create_cwinrt_ibuffer(mut st, bytes.view_of())
+            if bv == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+            wr_u64(a.r8, bv)
+            ret_i32(S_OK)
+        }
+        14u16 => {
+            // EncodeToBase64String(buf, outHstr*)
+            if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
+            wr_u64(a.r8, 0u64)
+            let bytes = match read_cwinrt_ibuffer(mut st, a.rdx) { .Ok(v) => move v, .Err(hr) => return ret_i32(hr) }
+            if bytes.len() == 0u64 { return ret_i32(S_OK) }
+            ret_i32(write_hstring_out(mut st, encode_base64(bytes.view_of()), a.r8))
+        }
+        15u16 => {
+            // ConvertStringToBinary(hstr, encoding, outBuf*)
+            if !accessible_bytes(a.r9, 8u64, true) { return ret_i32(E_POINTER) }
+            wr_u64(a.r9, 0u64)
+            let s = hstring_to_str(a.rdx)
+            let enc = low_u32(a.r8)
+            let bytes: Vec<u8> = if enc == ENCODING_UTF8 {
+                let b = std.bytes.Bytes.with_capacity(s.len())
+                b.push_str(s)
+                std.bytes.Bytes.into_vec(move b)
+            } else if enc == ENCODING_UTF16_LE {
+                win32_rt_base.utf8_to_utf16le(s)
+            } else if enc == ENCODING_UTF16_BE {
+                let units = win32_rt_base.utf8_to_utf16_units(s)
+                let b = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+                for i in 0u64..units.len() { b.push_u16_be(units[i]) }
+                std.bytes.Bytes.into_vec(move b)
+            } else {
+                return ret_i32(E_INVALIDARG)
+            }
+            let bv = create_cwinrt_ibuffer(mut st, bytes.view_of())
+            if bv == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+            wr_u64(a.r9, bv)
+            ret_i32(S_OK)
+        }
+        _ => {
+            // 16: ConvertBinaryToString(encoding, buf, outHstr*)
+            if !accessible_bytes(a.r9, 8u64, true) { return ret_i32(E_POINTER) }
+            wr_u64(a.r9, 0u64)
+            let enc = low_u32(a.rdx)
+            let bytes = match read_cwinrt_ibuffer(mut st, a.r8) { .Ok(v) => move v, .Err(hr) => return ret_i32(hr) }
+            let s: str = if enc == ENCODING_UTF8 {
+                (try std.text.from_utf8_slice(bytes.view_of())).ok() ?? ""
+            } else if enc == ENCODING_UTF16_LE {
+                let even = (bytes.len() / 2u64) * 2u64
+                let sl = vec_slice_copy(bytes.view_of(), 0u64, even)
+                (try win32_rt_base.utf16le_to_utf8_lossy(sl.view_of())).ok() ?? ""
+            } else if enc == ENCODING_UTF16_BE {
+                let pairs = bytes.len() / 2u64
+                let le = std.bytes.Bytes.with_capacity(pairs * 2u64)
+                for i in 0u64..pairs {
+                    le.push_byte(bytes[i * 2u64 + 1u64])
+                    le.push_byte(bytes[i * 2u64])
+                }
+                let lv = std.bytes.Bytes.into_vec(move le)
+                (try win32_rt_base.utf16le_to_utf8_lossy(lv.view_of())).ok() ?? ""
+            } else {
+                return ret_i32(E_INVALIDARG)
+            }
+            ret_i32(write_hstring_out(mut st, s, a.r9))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal COM/WinRT slot dispatch (`0..47`)
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_cwinrt_com_slot(
+    mut st: Win32T3CryptoSec3State,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host } {
+    if st.destroyed || slot.to_u64() >= COM_METHOD_COUNT { return .None }
+    if slot < 6u32 {
+        return .Some(match slot {
+            0u32 => {
+                if !accessible_bytes(a.r8, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                wr_u64(a.r8, 0u64)
+                let .Some(ie) = st.com_ifaces.get_cloned(a.rcx) else { return .Some(ret_i32(E_INVALIDARG)) }
+                let .Some(iid) = read_checked_guid(a.rdx) else { return .Some(ret_i32(E_POINTER)) }
+                ret_i32(cwinrt_qi_obj(mut st, ie.obj_id, iid, a.r8))
+            }
+            1u32 => {
+                let .Some(ie) = st.com_ifaces.get_cloned(a.rcx) else { return .Some(0u64) }
+                cwinrt_add_ref(mut st, ie.obj_id).to_u64()
+            }
+            2u32 => {
+                let .Some(ie) = st.com_ifaces.get_cloned(a.rcx) else { return .Some(0u64) }
+                cwinrt_release(mut st, ie.obj_id).to_u64()
+            }
+            3u32 => {
+                // GetIids(count*, iids**)
+                if !accessible_bytes(a.rdx, 4u64, true) || !accessible_bytes(a.r8, 8u64, true) {
+                    return .Some(ret_i32(E_POINTER))
+                }
+                let .Some(ie) = st.com_ifaces.get_cloned(a.rcx) else { return .Some(ret_i32(E_INVALIDARG)) }
+                let iids: Vec<Guid> = match st.com_obj_iids.get_view(ie.obj_id) {
+                    .Some(v) => {
+                        let c: Vec<Guid> = Vec.with_capacity(v.len())
+                        for i in 0u64..v.len() { c.push(v[i]) }
+                        move c
+                    }
+                    .None => []
+                }
+                let mem = co_or_heap_alloc(mut st, max64(iids.len() * 16u64, 1u64))
+                if mem == 0u64 {
+                    wr_u32(a.rdx, 0u32)
+                    wr_u64(a.r8, 0u64)
+                    return .Some(ret_i32(E_OUTOFMEMORY))
+                }
+                for i in 0u64..iids.len() { wr_guid(mem + i * 16u64, iids[i]) }
+                wr_u32(a.rdx, low_u32(iids.len()))
+                wr_u64(a.r8, mem)
+                ret_i32(S_OK)
+            }
+            4u32 => {
+                // GetRuntimeClassName
+                let .Some(ie) = st.com_ifaces.get_cloned(a.rcx) else { return .Some(ret_i32(E_INVALIDARG)) }
+                let .Some(o) = st.com_objects.get_cloned(ie.obj_id) else { return .Some(ret_i32(E_INVALIDARG)) }
+                ret_i32(write_hstring_out(mut st, cwinrt_class_name(o.kind), a.rdx))
+            }
+            _ => {
+                // GetTrustLevel
+                if st.com_ifaces.get_cloned(a.rcx).is_none() { return .Some(ret_i32(E_INVALIDARG)) }
+                if !accessible_bytes(a.rdx, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
+                wr_u32(a.rdx, 0u32)
+                ret_i32(S_OK)
+            }
+        })
+    }
+    if slot.to_u64() >= st.com_slot_map.len() { return .None }
+    let packed = st.com_slot_map[slot.to_u64()]
+    let if_id = low_u16((packed >> 16u32).to_u64())
+    let m = low_u16((packed & 0xFFFFu32).to_u64())
+    let .Some(ie) = st.com_ifaces.get_cloned(a.rcx) else { return .Some(ret_i32(E_INVALIDARG)) }
+    let oid = ie.obj_id
+    match if_id {
+        IF_BUFFER => .Some(match m {
+            6u16 => {
+                if !accessible_bytes(a.rdx, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let .Some(b) = st.cwinrt_bufs.get_cloned(oid) else { return .Some(ret_i32(E_INVALIDARG)) }
+                wr_u32(a.rdx, b.capacity)
+                ret_i32(S_OK)
+            }
+            7u16 => {
+                if !accessible_bytes(a.rdx, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
+                let .Some(b) = st.cwinrt_bufs.get_cloned(oid) else { return .Some(ret_i32(E_INVALIDARG)) }
+                wr_u32(a.rdx, b.length)
+                ret_i32(S_OK)
+            }
+            _ => {
+                let .Some(b0) = st.cwinrt_bufs.get_cloned(oid) else { return .Some(ret_i32(E_INVALIDARG)) }
+                let v = low_u32(a.rdx)
+                if v > b0.capacity { return .Some(ret_i32(E_INVALIDARG)) }
+                let b = b0
+                b.length = v
+                st.cwinrt_bufs.insert(oid, b)
+                ret_i32(S_OK)
+            }
+        })
+        IF_BUFFER_ACCESS => {
+            if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+            let .Some(b) = st.cwinrt_bufs.get_cloned(oid) else { return .Some(ret_i32(E_INVALIDARG)) }
+            wr_u64(a.rdx, b.data_va)
+            .Some(ret_i32(S_OK))
+        }
+        IF_ACT_FACTORY => {
+            write_null_out(a.rdx)
+            .Some(ret_i32(E_NOTIMPL))
+        }
+        IF_CB_STATICS => .Some(dispatch_cb_statics(mut st, m, a))
+        IF_CRYPTO_HASH => .Some(match m {
+            6u16 => {
+                // Append(data)
+                if a.rdx == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+                let bytes = match read_cwinrt_ibuffer(mut st, a.rdx) { .Ok(v) => move v, .Err(hr) => return .Some(ret_i32(hr)) }
+                let .Some(ch) = st.cwinrt_hashes.get_cloned(oid) else { return .Some(ret_i32(E_INVALIDARG)) }
+                if !crypto_hash_update(ch.shim_handle, bytes.view_of()) { return .Some(ret_i32(E_FAIL)) }
+                ret_i32(S_OK)
+            }
+            _ => {
+                // 7: GetValueAndReset(outBuf*)
+                if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                wr_u64(a.rdx, 0u64)
+                let .Some(ch0) = st.cwinrt_hashes.get_cloned(oid) else { return .Some(ret_i32(E_INVALIDARG)) }
+                let .Some(dig) = crypto_hash_finish_clone(ch0.shim_handle, ch0.digest) else { return .Some(ret_i32(E_FAIL)) }
+                let .Some(fresh) = crypto_hash_create(ch0.digest) else { return .Some(ret_i32(E_FAIL)) }
+                crypto_hash_destroy(ch0.shim_handle)
+                st.cwinrt_hashes.insert(oid, CwinrtHash { digest: ch0.digest, shim_handle: fresh })
+                let bv = create_cwinrt_ibuffer(mut st, dig.view_of())
+                if bv == 0u64 { return .Some(ret_i32(E_OUTOFMEMORY)) }
+                wr_u64(a.rdx, bv)
+                ret_i32(S_OK)
+            }
+        })
+        IF_HP_PROV => {
+            let .Some(d) = st.cwinrt_hprovs.get_cloned(oid) else { return .Some(ret_i32(E_INVALIDARG)) }
+            .Some(match m {
+                6u16 => ret_i32(write_hstring_out(mut st, d.canonical_name(), a.rdx))
+                7u16 => {
+                    if !accessible_bytes(a.rdx, 4u64, true) { return .Some(ret_i32(E_POINTER)) }
+                    wr_u32(a.rdx, low_u32(d.len()))
+                    ret_i32(S_OK)
+                }
+                8u16 => {
+                    if !accessible_bytes(a.r8, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                    wr_u64(a.r8, 0u64)
+                    if a.rdx == 0u64 { return .Some(ret_i32(E_INVALIDARG)) }
+                    let bytes = match read_cwinrt_ibuffer(mut st, a.rdx) { .Ok(v) => move v, .Err(hr) => return .Some(ret_i32(hr)) }
+                    let .Some(dig) = crypto_hash_bytes(d, bytes.view_of()) else { return .Some(ret_i32(E_FAIL)) }
+                    let bv = create_cwinrt_ibuffer(mut st, dig.view_of())
+                    if bv == 0u64 { return .Some(ret_i32(E_OUTOFMEMORY)) }
+                    wr_u64(a.r8, bv)
+                    ret_i32(S_OK)
+                }
+                _ => {
+                    if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                    wr_u64(a.rdx, 0u64)
+                    let .Some(sh) = crypto_hash_create(d) else { return .Some(ret_i32(E_FAIL)) }
+                    let iids: [Guid; 1] = [IID_ICRYPTO_HASH]
+                    let .Some((hoid, hva)) = alloc_cwinrt_obj(mut st, OBJ_CRYPTO_HASH, IF_CRYPTO_HASH, 0u16, false, iids) else {
+                        crypto_hash_destroy(sh)
+                        return .Some(ret_i32(E_OUTOFMEMORY))
+                    }
+                    st.cwinrt_hashes.insert(hoid, CwinrtHash { digest: d, shim_handle: sh })
+                    wr_u64(a.rdx, hva)
+                    ret_i32(S_OK)
+                }
+            })
+        }
+        IF_HP_STATICS => {
+            if !accessible_bytes(a.r8, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+            wr_u64(a.r8, 0u64)
+            let name = hstring_to_str(a.rdx)
+            let .Some(d) = Digest.from_winrt_name(name) else { return .Some(ret_i32(E_INVALIDARG)) }
+            let iids: [Guid; 1] = [IID_IHASH_PROV]
+            let .Some((poid, pva)) = alloc_cwinrt_obj(mut st, OBJ_HP_PROV, IF_HP_PROV, 0u16, false, iids) else {
+                return .Some(ret_i32(E_OUTOFMEMORY))
+            }
+            st.cwinrt_hprovs.insert(poid, d)
+            wr_u64(a.r8, pva)
+            .Some(ret_i32(S_OK))
+        }
+        IF_HN_STATICS => {
+            let label = match m {
+                6u16 => "MD5"
+                7u16 => "SHA1"
+                8u16 => "SHA256"
+                9u16 => "SHA384"
+                _ => "SHA512"
+            }
+            .Some(ret_i32(write_hstring_out(mut st, label, a.rdx)))
+        }
+        IF_ASYNC_BOOL => .Some(dispatch_async_bool(mut st, oid, a.rcx, m, a))
+        IF_ASYNC_INFO => .Some(dispatch_async_info(mut st, oid, m, a))
+        IF_KC_STATICS => {
+            if m == 6u16 {
+                if !accessible_bytes(a.rdx, 8u64, true) { return .Some(ret_i32(E_POINTER)) }
+                wr_u64(a.rdx, 0u64)
+                let op_va = create_completed_async_bool(mut st, false)
+                if op_va == 0u64 { return .Some(ret_i32(E_OUTOFMEMORY)) }
+                wr_u64(a.rdx, op_va)
+                return .Some(ret_i32(S_OK))
+            }
+            let out_va = if m == 8u16 { a.r9 } else if m == 9u16 || m == 10u16 { a.r8 } else { a.rdx }
+            write_null_out(out_va)
+            .Some(ret_i32(E_NOTIMPL))
+        }
+        _ => .None
+    }
+}
+
+priv fn dispatch_async_bool(
+    mut st: Win32T3CryptoSec3State,
+    oid: u32,
+    this_va: u64,
+    m: u16,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    let .Some(ab0) = st.cwinrt_asyncs.get_cloned(oid) else { return ret_i32(E_INVALIDARG) }
+    match m {
+        6u16 => {
+            // put_Completed(handler)
+            let ab = ab0
+            if ab.status == ASYNC_STATUS_CLOSED { return ret_i32(E_ILLEGAL_METHOD_CALL) }
+            if ab.handler_set { return ret_i32(E_ILLEGAL_DELEGATE_ASSIGNMENT) }
+            ab.handler_set = true
+            let handler = a.rdx
+            if handler != 0u64 && ab.status > ASYNC_STATUS_STARTED {
+                st.cwinrt_asyncs.insert(oid, ab)
+                let _ = call_com_vtable(handler, 1u64, 0u64, 0u64, 0u64)
+                let _ = call_com_vtable(handler, 3u64, this_va, ab.status.to_u64(), 0u64)
+                let _ = call_com_vtable(handler, 2u64, 0u64, 0u64, 0u64)
+                return ret_i32(S_OK)
+            }
+            if handler != 0u64 {
+                let _ = call_com_vtable(handler, 1u64, 0u64, 0u64, 0u64)
+                ab.handler_va = handler
+            }
+            st.cwinrt_asyncs.insert(oid, ab)
+            ret_i32(S_OK)
+        }
+        7u16 => {
+            // get_Completed(outHandler**)
+            if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+            wr_u64(a.rdx, 0u64)
+            if ab0.status == ASYNC_STATUS_CLOSED { return ret_i32(E_ILLEGAL_METHOD_CALL) }
+            if ab0.handler_va != 0u64 {
+                let _ = call_com_vtable(ab0.handler_va, 1u64, 0u64, 0u64, 0u64)
+                wr_u64(a.rdx, ab0.handler_va)
+            }
+            ret_i32(S_OK)
+        }
+        _ => {
+            // 8: GetResults(outBool*)
+            if !accessible_bytes(a.rdx, 1u64, true) { return ret_i32(E_POINTER) }
+            if ab0.status == ASYNC_STATUS_COMPLETED || ab0.status == ASYNC_STATUS_ERROR {
+                wr_u8(a.rdx, ab0.result)
+                ret_i32(ab0.hr)
+            } else {
+                wr_u8(a.rdx, 0u8)
+                ret_i32(E_ILLEGAL_METHOD_CALL)
+            }
+        }
+    }
+}
+
+priv fn dispatch_async_info(
+    mut st: Win32T3CryptoSec3State,
+    oid: u32,
+    m: u16,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    let .Some(ab0) = st.cwinrt_asyncs.get_cloned(oid) else { return ret_i32(E_INVALIDARG) }
+    match m {
+        6u16 => {
+            if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+            wr_u32(a.rdx, ab0.id)
+            ret_i32(if ab0.status == ASYNC_STATUS_CLOSED { E_ILLEGAL_METHOD_CALL } else { S_OK })
+        }
+        7u16 => {
+            if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+            wr_u32(a.rdx, ab0.status)
+            ret_i32(if ab0.status == ASYNC_STATUS_CLOSED { E_ILLEGAL_METHOD_CALL } else { S_OK })
+        }
+        8u16 => {
+            if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+            if ab0.status == ASYNC_STATUS_CLOSED {
+                wr_i32(a.rdx, E_ILLEGAL_METHOD_CALL)
+                ret_i32(E_ILLEGAL_METHOD_CALL)
+            } else {
+                wr_i32(a.rdx, ab0.hr)
+                ret_i32(S_OK)
+            }
+        }
+        9u16 => {
+            let ab = ab0
+            if ab.status == ASYNC_STATUS_CLOSED { return ret_i32(E_ILLEGAL_METHOD_CALL) }
+            if ab.status == ASYNC_STATUS_STARTED { ab.status = ASYNC_STATUS_CANCELED }
+            st.cwinrt_asyncs.insert(oid, ab)
+            ret_i32(S_OK)
+        }
+        _ => {
+            let ab = ab0
+            if ab.status == ASYNC_STATUS_STARTED { return ret_i32(E_ILLEGAL_STATE_CHANGE) }
+            ab.status = ASYNC_STATUS_CLOSED
+            st.cwinrt_asyncs.insert(oid, ab)
+            ret_i32(S_OK)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public WinRT activation factory entry point (for combase wiring + DLL export)
+// ---------------------------------------------------------------------------
+
+/// Resolve a `cryptowinrt.dll` WinRT activation factory for `class_name`.
+pub fn try_get_activation_factory(
+    mut st: Win32T3CryptoSec3State,
+    class_name: str,
+    riid: Guid,
+    out_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    if st.destroyed { return .Some(CLASS_E_CLASSNOTAVAILABLE) }
+    let spec: Option<(u16, u16, Guid)> = if class_name == CLASS_CRYPTO_BUFFER {
+        .Some((OBJ_CB_FACTORY, IF_CB_STATICS, IID_ICRYPTO_BUFFER_STATICS))
+    } else if class_name == CLASS_HASH_PROVIDER {
+        .Some((OBJ_HP_FACTORY, IF_HP_STATICS, IID_IHASH_PROV_STATICS))
+    } else if class_name == CLASS_HASH_NAMES {
+        .Some((OBJ_HN_FACTORY, IF_HN_STATICS, IID_IHASH_NAMES_STATICS))
+    } else if class_name == CLASS_KEY_CRED_MGR {
+        .Some((OBJ_KC_FACTORY, IF_KC_STATICS, IID_IKEY_CRED_MGR_STATICS))
+    } else {
+        .None
+    }
+    let .Some((kind, stat_if, stat_iid)) = spec else { return .None }
+    let iids: [Guid; 2] = [IID_IACTIVATIONFACTORY, stat_iid]
+    let .Some((oid, _)) = alloc_cwinrt_obj(mut st, kind, IF_ACT_FACTORY, stat_if, true, iids) else {
+        return .Some(E_OUTOFMEMORY)
+    }
+    let hr = cwinrt_qi_obj(mut st, oid, riid, out_va)
+    // Drop creation ref (only QI's ref remains on success).
+    if st.com_objects.get_cloned(oid) is .Some(o0) {
+        let o = o0
+        if o.refs > 1u32 {
+            o.refs -= 1u32
+            st.com_objects.insert(oid, o)
+        } else {
+            let _ = st.com_objects.remove(oid)
+            let _ = st.com_obj_iids.remove(oid)
+            let _ = st.com_ifaces.remove(o.base_va)
+            let _ = st.com_ifaces.remove(o.base_va + 8u64)
+            let _ = state_heap_free(mut st, o.base_va)
+            if st.cwinrt_live_count > 0u32 { st.cwinrt_live_count -= 1u32 }
+        }
+    }
+    .Some(hr)
+}
+
+/// Dispatch `cryptowinrt.dll` slots `74..77`.
+pub fn dispatch_cryptowinrt(
+    mut st: Win32T3CryptoSec3State,
+    id: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    // 74: DllCanUnloadNow, 75: DllGetActivationFactory, 76: DllGetClassObject
+    match id {
+        74u32 => ret_i32(if st.cwinrt_live_count == 0u32 { S_OK } else { S_FALSE })
+        75u32 => {
+            if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+            wr_u64(a.rdx, 0u64)
+            let name = hstring_to_str(a.rcx)
+            match try_get_activation_factory(mut st, name, IID_IACTIVATIONFACTORY, a.rdx) {
+                .Some(hr) => ret_i32(hr)
+                .None => ret_i32(CLASS_E_CLASSNOTAVAILABLE)
+            }
+        }
+        _ => {
+            write_null_out(a.r8)
+            ret_i32(CLASS_E_CLASSNOTAVAILABLE)
+        }
+    }
+}

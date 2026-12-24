@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{aclui,authz,cryptdlg,cryptowinrt,
+// cryptxml,dssenh,gpkcsp,msasn1,msisip,samlib,winbio}.rs
+// (Wine 11.23 / 12.0-rc2; Copyright the Wine project authors).
+
+/// Fail-closed host hook service `CryptoSec3Host` decoupling
+/// `win32_t3_crypto_sec_3` from `advapi32` tokens, `crypt32` certificate names,
+/// `dpapi` persistent protection, `rsaenh` CSP provider queries, `combase`
+/// HSTRINGs, `ole32` `CoTaskMemAlloc`, `win32-crypt-extra` opaque `0x35`-prefixed
+/// ASN.1 handles, guest callback invocation, VFS file reads (`msisip`), host
+/// computer/user identity (`samlib`), XMLDSig verification (`cryptxml`), and
+/// legacy RC4 (`dssenh`).
+///
+/// The default `CryptoSec3Host.Unavailable` layer fails closed on every
+/// cross-package or security-sensitive operation without faking success.
+namespace win32_t3_crypto_sec_3
+
+/// Error carrying a raw Win32 `HRESULT` (negative on failure).
+@derive(Copy, Eq, Show)
+pub enum HrError {
+    Hr(i32)
+}
+
+/// Host POSIX/OS user identity used to seed `samlib.dll`'s local account domain.
+@derive(Eq, Show)
+pub struct HostUserInfo {
+    pub uid: u32
+    pub user_name: str
+    pub full_name: str
+}
+
+/// Host hook service for `win32_t3_crypto_sec_3`.
+pub service CryptoSec3Host default CryptoSec3Host.Unavailable {
+    // -----------------------------------------------------------------------
+    // Memory probing, allocators, and guest callback invocation
+    // -----------------------------------------------------------------------
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+    fn co_task_mem_alloc(bytes: u64) -> u64
+    fn co_task_mem_free(ptr: u64) -> bool
+    fn process_heap_free(ptr: u64) -> bool
+
+    // -----------------------------------------------------------------------
+    // HSTRING hooks (`cryptowinrt`)
+    // -----------------------------------------------------------------------
+    fn create_hstring(text: str) -> u64 fails { HrError }
+    fn hstring_to_str(hs: u64) -> Option<str>
+
+    // -----------------------------------------------------------------------
+    // Security / PKI / CSP cross-DLL hooks
+    // -----------------------------------------------------------------------
+    /// Return raw binary user SID bytes for an `advapi32` token handle (`TokenUser`).
+    fn get_token_user_sid(token_handle: u64) -> Option<Vec<u8>>
+    /// `crypt32!CertGetNameStringA(pccert, CERT_NAME_FRIENDLY_DISPLAY_TYPE, 0, NULL, buf, cch)`.
+    fn cert_get_friendly_name_a(pccert: u64, buf_va: u64, cch: u32) -> u32
+    /// `crypt32!CertGetNameStringW(pccert, CERT_NAME_FRIENDLY_DISPLAY_TYPE, 0, NULL, buf, cch)`.
+    fn cert_get_friendly_name_w(pccert: u64, buf_va: u64, cch: u32) -> u32
+    /// `rsaenh!CPGetProvParam` delegation for `gpkcsp.dll`.
+    fn rsaenh_get_prov_param(
+        h_prov: u64,
+        dw_param: u32,
+        pb_data: u64,
+        pdw_data_len: u64,
+        dw_flags: u32,
+    ) -> Option<bool>
+    /// Host DPAPI protect for `winbio.dll` (`.None` falls back to ephemeral `BcryptAppleFfi` EtM).
+    fn dpapi_protect(descr: str, entropy: [u8], plain: [u8]) -> Option<Vec<u8>>
+    /// Host DPAPI unprotect for `winbio.dll` (`.None` falls back to ephemeral `BcryptAppleFfi` EtM).
+    fn dpapi_unprotect(entropy: [u8], blob: [u8]) -> Option<Vec<u8>>
+    /// XMLDSig signature verification (`cryptxml!CryptXmlVerifySignature`).
+    /// Must return `S_OK` strictly when the signature cryptographically verifies.
+    fn cryptxml_verify_signature(sig_va: u64, key_va: u64, flags: u32) -> i32
+    /// Legacy RC4 stream step for `dssenh!CPEncrypt`/`CPDecrypt` (`CALG_RC4`).
+    /// Takes `(key, existing_258b_state, input)` and returns `(new_258b_state, output)`.
+    /// Default `.Unavailable` returns `.None` (fail closed with `NTE_NOT_SUPPORTED`).
+    fn rc4_apply(key: [u8], state: [u8], input: [u8]) -> Option<(Vec<u8>, Vec<u8>)>
+
+    // -----------------------------------------------------------------------
+    // VFS & host identity (`msisip`, `samlib`)
+    // -----------------------------------------------------------------------
+    /// Read a Windows path through the runtime VFS (`msisip`).
+    fn read_win_file(win_path: str) -> Option<Vec<u8>>
+    /// Optional configured/host computer name (`.None` defaults to `"WORKSTATION"`).
+    fn computer_name() -> Option<str>
+    /// Optional host user info (`.None` defaults to `uid=0, user_name="player"`).
+    fn current_user_info() -> Option<HostUserInfo>
+
+    // -----------------------------------------------------------------------
+    // Opaque `win32-crypt-extra` (`0x35` top-byte) ASN.1 handle bridge (`msasn1`)
+    // -----------------------------------------------------------------------
+    fn asn1_enc_append(enc: u64, data: [u8]) -> bool
+    fn asn1_enc_set_error(enc: u64, err: i32)
+    fn asn1_dec_take(dec: u64, len: u32) -> Option<Vec<u8>>
+    fn asn1_dec_peek(dec: u64, len: u32) -> Option<Vec<u8>>
+    fn asn1_dec_set_error(dec: u64, err: i32)
+    fn asn1_free(ptr: u64) -> bool
+}
+
+/// Fail-closed default `CryptoSec3Host` layer when no external host is wired.
+pub layer CryptoSec3Host.Unavailable: CryptoSec3Host {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        is_valid_guest_span(addr, len)
+    }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+    fn co_task_mem_alloc(_bytes: u64) -> u64 { 0u64 }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn process_heap_free(_ptr: u64) -> bool { false }
+
+    fn create_hstring(_text: str) -> u64 fails { HrError } { fail .Hr(E_NOTIMPL) }
+    fn hstring_to_str(_hs: u64) -> Option<str> { .None }
+
+    fn get_token_user_sid(_token_handle: u64) -> Option<Vec<u8>> { .None }
+    fn cert_get_friendly_name_a(_pccert: u64, _buf_va: u64, _cch: u32) -> u32 { 0u32 }
+    fn cert_get_friendly_name_w(_pccert: u64, _buf_va: u64, _cch: u32) -> u32 { 0u32 }
+    fn rsaenh_get_prov_param(
+        _h_prov: u64,
+        _dw_param: u32,
+        _pb_data: u64,
+        _pdw_data_len: u64,
+        _dw_flags: u32,
+    ) -> Option<bool> {
+        .None
+    }
+    fn dpapi_protect(_descr: str, _entropy: [u8], _plain: [u8]) -> Option<Vec<u8>> { .None }
+    fn dpapi_unprotect(_entropy: [u8], _blob: [u8]) -> Option<Vec<u8>> { .None }
+    fn cryptxml_verify_signature(_sig_va: u64, _key_va: u64, _flags: u32) -> i32 { E_NOTIMPL }
+    fn rc4_apply(_key: [u8], _state: [u8], _input: [u8]) -> Option<(Vec<u8>, Vec<u8>)> { .None }
+
+    fn read_win_file(_win_path: str) -> Option<Vec<u8>> { .None }
+    fn computer_name() -> Option<str> { .None }
+    fn current_user_info() -> Option<HostUserInfo> { .None }
+
+    fn asn1_enc_append(_enc: u64, _data: [u8]) -> bool { false }
+    fn asn1_enc_set_error(_enc: u64, _err: i32) {}
+    fn asn1_dec_take(_dec: u64, _len: u32) -> Option<Vec<u8>> { .None }
+    fn asn1_dec_peek(_dec: u64, _len: u32) -> Option<Vec<u8>> { .None }
+    fn asn1_dec_set_error(_dec: u64, _err: i32) {}
+    fn asn1_free(_ptr: u64) -> bool { false }
+}

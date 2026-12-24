@@ -1,0 +1,355 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{cryptdlg,msisip}.rs.
+// Adapted from Wine 11.23 dlls/{cryptdlg,msisip}/ and include/cryptdlg.h
+// (LGPL-2.1-or-later; Copyright the Wine project authors).
+
+/// `cryptdlg.dll` (`21` exports, slots `53..74`, `@1..@21`) and `msisip.dll`
+/// (`8` exports, slots `315..323`, `@5..@12`, backed by pure-Blood `ms_cfb`).
+namespace win32_t3_crypto_sec_3
+
+priv const CRYPT_FORMAT_STR_MULTI_LINE: u32 = 0x0001u32
+priv const X509_ASN_ENCODING: u32 = 0x0000_0001u32
+priv const PKCS_7_ASN_ENCODING: u32 = 0x0001_0000u32
+
+// `{000c10f1-0000-0000-c000-000000000046}` (MSI SIP Subject GUID)
+priv const MSI_SUBJECT_GUID: [u8; 16] = [
+    0xF1u8, 0x10u8, 0x0Cu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8,
+]
+priv const CLSID_MSI_TRANSFORM: [u8; 16] = [
+    0x82u8, 0x10u8, 0x0Cu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8,
+]
+priv const CLSID_MSI_DATABASE: [u8; 16] = [
+    0x84u8, 0x10u8, 0x0Cu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8,
+]
+priv const CLSID_MSI_PATCH: [u8; 16] = [
+    0x86u8, 0x10u8, 0x0Cu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8,
+]
+
+// ---------------------------------------------------------------------------
+// Minimal DER TLV reader for `FormatVerisignExtension` (`X509_CERT_POLICIES`)
+// ---------------------------------------------------------------------------
+
+priv fn der_parse_tlv(data: [u8], pos: u64, end: u64) -> Option<(u8, u64, u64, u64)> {
+    if pos + 2u64 > end { return .None }
+    let tag = data[pos]
+    let b1 = data[pos + 1u64]
+    let len: u64 = 0u64
+    let hdr: u64 = 2u64
+    if (b1 & 0x80u8) == 0u8 {
+        len = b1.to_u64()
+    } else {
+        let n = (b1 & 0x7Fu8).to_u64()
+        if n == 0u64 || n > 4u64 || pos + 2u64 + n > end { return .None }
+        for i in 0u64..n {
+            len = (len << 8u64) | data[pos + 2u64 + i].to_u64()
+        }
+        hdr = 2u64 + n
+    }
+    let body_start = pos + hdr
+    let .Some(body_end) = checked_add64(body_start, len) else { return .None }
+    if body_end > end { return .None }
+    .Some((tag, body_start, body_end, body_end))
+}
+
+priv fn push_hex_pair_lower(mut b: std.bytes.Bytes, v: u8) {
+    let hi = (v >> 4u8) & 0xFu8
+    let lo = v & 0xFu8
+    b.push_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+    b.push_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+}
+
+priv fn der_decode_oid_str(data: [u8], start: u64, end: u64) -> Option<str> {
+    if start >= end { return .None }
+    let out = std.bytes.Bytes.new()
+    let i = start
+    let first = true
+    while i < end {
+        let val: u32 = 0u32
+        let done = for _ in 0u32..5u32 {
+            if i >= end { return .None }
+            let b = data[i]
+            i += 1u64
+            val = (val << 7u32) | (b & 0x7Fu8).to_u32()
+            if (b & 0x80u8) == 0u8 {
+                break true
+            }
+        } else {
+            false
+        }
+        if !done { return .None }
+        if first {
+            first = false
+            if val < 40u32 {
+                out.push_str("0.")
+                out.push_u64(val.to_u64())
+            } else if val < 80u32 {
+                out.push_str("1.")
+                out.push_u64((val - 40u32).to_u64())
+            } else {
+                out.push_str("2.")
+                out.push_u64((val - 80u32).to_u64())
+            }
+        } else {
+            out.push_byte('.')
+            out.push_u64(val.to_u64())
+        }
+    }
+    (try out.to_str()).ok()
+}
+
+priv fn format_cert_policies(der: [u8], multi_line: bool) -> Option<str> {
+    let .Some((tag, r0, r_end, _)) = der_parse_tlv(der, 0u64, der.len()) else { return .None }
+    if tag != 0x30u8 { return .None }
+    let hsep = if multi_line { ":\r\n" } else { ": " }
+    let sep = if multi_line { "\r\n" } else { ", " }
+    let ind = if multi_line { "     " } else { "" }
+    let out = std.bytes.Bytes.new()
+    let pos = r0
+    let idx: u64 = 1u64
+    while pos < r_end {
+        let .Some((ptag, pb0, pb_end, pnext)) = der_parse_tlv(der, pos, r_end) else { return .None }
+        pos = pnext
+        if ptag != 0x30u8 { return .None }
+        let .Some((otag, ob0, ob_end, onext)) = der_parse_tlv(der, pb0, pb_end) else { return .None }
+        if otag != 0x06u8 { return .None }
+        let .Some(oid) = der_decode_oid_str(der, ob0, ob_end) else { return .None }
+        out.push_byte('[')
+        out.push_u64(idx)
+        out.push_str("]Certificate Policy")
+        out.push_str(hsep)
+        out.push_str(ind)
+        out.push_str("Policy Identifier=")
+        out.push_str(oid)
+        out.push_str(sep)
+        if der_parse_tlv(der, onext, pb_end) is .Some((0x30u8, q0, q_end, _)) {
+            let qp = q0
+            let qidx: u64 = 1u64
+            while qp < q_end {
+                let .Some((0x30u8, qb0, qb_end, qnext)) = der_parse_tlv(der, qp, q_end) else { break }
+                qp = qnext
+                if der_parse_tlv(der, qb0, qb_end) is .Some((0x06u8, qo0, qo_end, qv0)) {
+                    let qoid = der_decode_oid_str(der, qo0, qo_end) ?? ""
+                    let label = if qoid == "1.3.6.1.5.5.7.2.1" {
+                        "CPS"
+                    } else if qoid == "1.3.6.1.5.5.7.2.2" {
+                        "User Notice"
+                    } else {
+                        qoid
+                    }
+                    out.push_str(ind)
+                    out.push_byte('[')
+                    out.push_u64(idx)
+                    out.push_byte(',')
+                    out.push_u64(qidx)
+                    out.push_str("]Policy Qualifier Info")
+                    out.push_str(hsep)
+                    out.push_str(ind)
+                    out.push_str(ind)
+                    out.push_str("Policy Qualifier Id=")
+                    out.push_str(label)
+                    out.push_str(sep)
+                    out.push_str(ind)
+                    out.push_str(ind)
+                    out.push_str("Qualifier")
+                    out.push_str(hsep)
+                    for k in qv0..qb_end {
+                        if k > qv0 { out.push_byte(' ') }
+                        push_hex_pair_lower(mut out, der[k])
+                    }
+                    out.push_str(sep)
+                }
+                qidx += 1u64
+            }
+        }
+        idx += 1u64
+    }
+    (try out.to_str()).ok()
+}
+
+// ---------------------------------------------------------------------------
+// cryptdlg.dll (`53..74`)
+// ---------------------------------------------------------------------------
+
+priv fn cryptdlg_trust_init(p_prov_data: u64) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if !accessible_bytes(p_prov_data, 88u64, false) { return ret_i32(S_FALSE) }
+    let cdw = rd_u32(p_prov_data + 72u64)
+    if cdw == 0u32 { return ret_i32(S_FALSE) }
+    let p_errs = rd_u64(p_prov_data + 80u64)
+    if p_errs != 0u64 && accessible_bytes(p_errs, 4u64, false) && rd_u32(p_errs) == 0u32 {
+        ret_i32(S_OK)
+    } else {
+        ret_i32(S_FALSE)
+    }
+}
+
+priv fn cryptdlg_view_properties(info_va: u64) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    // Both CERT_VIEWPROPERTIES_STRUCT_A and _W place pCertContext at offset 40 (size 48).
+    if !accessible_bytes(info_va, 48u64, false) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let p_cert = rd_u64(info_va + 40u64)
+    if p_cert == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    fail_bool(ERROR_CANCELLED)
+}
+
+priv fn cryptdlg_format_verisign(a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let fmt_str_type = low_u32(a.r8)
+    let pb_encoded = a.arg(5u64)
+    let cb_encoded = low_u32(a.arg(6u64)).to_u64()
+    let pb_format = a.arg(7u64)
+    let pcb_format = a.arg(8u64)
+    if cb_encoded == 0u64
+        || !accessible_bytes(pb_encoded, cb_encoded, false)
+        || !accessible_bytes(pcb_format, 4u64, true)
+    {
+        return fail_bool(E_INVALIDARG.cast_unsigned())
+    }
+    let der = rd_bytes(pb_encoded, cb_encoded)
+    let multi = (fmt_str_type & CRYPT_FORMAT_STR_MULTI_LINE) != 0u32
+    let .Some(text) = format_cert_policies(der.view_of(), multi) else {
+        return fail_bool(ERROR_INVALID_DATA)
+    }
+    let wide = win32_rt_base.utf8_to_utf16le_z(text)
+    write_sized_bytes(wide.view_of(), pb_format, pcb_format, ERROR_MORE_DATA)
+}
+
+/// Dispatch `cryptdlg.dll` slots `53..74`.
+pub fn dispatch_cryptdlg(id: u32, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    // 53: CertConfigureTrustA@1, 54: CertConfigureTrustW@2, 55: CertModifyCertificatesToTrust@13,
+    // 56: CertSelectCertificateA@14, 57: CertSelectCertificateW@15, 58: CertTrustCertPolicy@3,
+    // 59: CertTrustCleanup@4, 60: CertTrustFinalPolicy@5, 61: CertTrustInit@6,
+    // 62: CertViewPropertiesA@16, 63: CertViewPropertiesW@17, 64: DecodeAttrSequence@7,
+    // 65: DecodeRecipientID@8, 66: DllRegisterServer@18, 67: DllUnregisterServer@19,
+    // 68: EncodeAttrSequence@9, 69: EncodeRecipientID@10, 70: FormatPKIXEmailProtection@11,
+    // 71: FormatVerisignExtension@12, 72: GetFriendlyNameOfCertA@20, 73: GetFriendlyNameOfCertW@21
+    match id {
+        55u32 => ret_i32(E_NOTIMPL)
+        58u32 => 0u64
+        59u32 => ret_i32(E_NOTIMPL)
+        60u32 => if a.rcx == 0u64 { ret_i32(E_INVALIDARG) } else { ret_i32(S_OK) }
+        61u32 => cryptdlg_trust_init(a.rcx)
+        62u32 | 63u32 => cryptdlg_view_properties(a.rcx)
+        66u32 | 67u32 => ret_i32(S_OK)
+        71u32 => cryptdlg_format_verisign(a)
+        72u32 => ret_u32(CryptoSec3Host.cert_get_friendly_name_a(a.rcx, a.rdx, low_u32(a.r8)))
+        73u32 => ret_u32(CryptoSec3Host.cert_get_friendly_name_w(a.rcx, a.rdx, low_u32(a.r8)))
+        _ => fail_bool(ERROR_CALL_NOT_IMPLEMENTED)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// msisip.dll (`315..323`, `@5..@12`)
+// ---------------------------------------------------------------------------
+
+priv fn msisip_extract_der_seq(stream: [u8]) -> Option<u64> {
+    if stream.len() < 2u64 || stream[0u64] != 0x30u8 { return .None }
+    let b1 = stream[1u64]
+    if b1 == 0x80u8 { return .None }
+    let hdr_len: u64 = 2u64
+    let data_len: u64 = 0u64
+    if (b1 & 0x80u8) != 0u8 {
+        let n = (b1 & 0x7Fu8).to_u64()
+        if n > 4u64 || 2u64 + n > stream.len() { return .None }
+        for i in 0u64..n {
+            data_len = (data_len << 8u64) | stream[2u64 + i].to_u64()
+        }
+        hdr_len = 2u64 + n
+    } else {
+        data_len = b1.to_u64()
+    }
+    let .Some(total) = checked_add64(hdr_len, data_len) else { return .None }
+    if total > stream.len() { return .None }
+    .Some(total)
+}
+
+priv fn msisip_digsig_path() -> str {
+    let b = std.bytes.Bytes.with_capacity(18u64)
+    b.push_byte(0x2Fu8) // '/'
+    b.push_byte(0x05u8) // '\x05'
+    b.push_str("DigitalSignature")
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn msisip_is_msi_clsid(c: [u8; 16]) -> bool {
+    bytes_eq(c, CLSID_MSI_DATABASE)
+        || bytes_eq(c, CLSID_MSI_PATCH)
+        || bytes_eq(c, CLSID_MSI_TRANSFORM)
+}
+
+priv fn msisip_is_my_type(name_va: u64, subject_va: u64) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if name_va == 0u64 || !accessible_bytes(subject_va, 16u64, true) { return 0u64 }
+    let .Some(win_path) = read_wstr_opt(name_va) else { return 0u64 }
+    let .Some(file_bytes) = CryptoSec3Host.read_win_file(win_path) else { return 0u64 }
+    let .Ok(cfb) = (try ms_cfb.CompoundFile.open(ms_cfb.Buffer.from_vec(move file_bytes))) else {
+        return 0u64
+    }
+    let clsid = cfb.root_entry().clsid().to_bytes_le()
+    if msisip_is_msi_clsid(clsid) {
+        wr_bytes(subject_va, MSI_SUBJECT_GUID)
+        1u64
+    } else {
+        0u64
+    }
+}
+
+priv fn msisip_get_signed_data_msg(a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let p_si = a.rcx
+    let pdw_enc = a.rdx
+    let pcb_msg = a.r9
+    let pb_msg = a.arg(4u64)
+    if !accessible_bytes(p_si, 128u64, false) || !accessible_bytes(pcb_msg, 4u64, true) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    // SipSubjectInfo.pws_file_name is at offset 24 on Win64.
+    let name_va = rd_u64(p_si + 24u64)
+    if name_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(win_path) = read_wstr_opt(name_va) else { return 0u64 }
+    let .Some(file_bytes) = CryptoSec3Host.read_win_file(win_path) else { return 0u64 }
+    let .Ok(cfb) = (try ms_cfb.CompoundFile.open(ms_cfb.Buffer.from_vec(move file_bytes))) else {
+        return 0u64
+    }
+    let .Ok(stream) = (try cfb.open_stream(msisip_digsig_path())) else { return 0u64 }
+    let buf: Vec<u8> = []
+    if (try stream.read_to_end(mut buf)).is_err() { return 0u64 }
+    let .Some(sig_len) = msisip_extract_der_seq(buf.view_of()) else { return 0u64 }
+    let sig = vec_slice_copy(buf.view_of(), 0u64, sig_len)
+    if pb_msg == 0u64 {
+        wr_u32(pcb_msg, low_u32(sig.len()))
+        return 1u64
+    }
+    let ok = write_sized_bytes(sig.view_of(), pb_msg, pcb_msg, ERROR_INSUFFICIENT_BUFFER)
+    if ok != 0u64 && pdw_enc != 0u64 && accessible_bytes(pdw_enc, 4u64, true) {
+        wr_u32(pdw_enc, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING)
+    }
+    ok
+}
+
+/// Dispatch `msisip.dll` slots `315..323`.
+pub fn dispatch_msisip(id: u32, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    // 315: DllRegisterServer@11, 316: DllUnregisterServer@12,
+    // 317: MsiSIPCreateIndirectData@9, 318: MsiSIPGetSignedDataMsg@6,
+    // 319: MsiSIPIsMyTypeOfFile@5, 320: MsiSIPPutSignedDataMsg@7,
+    // 321: MsiSIPRemoveSignedDataMsg@8, 322: MsiSIPVerifyIndirectData@10
+    match id {
+        315u32 | 316u32 => ret_i32(S_OK)
+        318u32 => msisip_get_signed_data_msg(a)
+        319u32 => msisip_is_my_type(a.rcx, a.rdx)
+        _ => fail_bool(ERROR_NOT_SUPPORTED)
+    }
+}

@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{acledit,aclui,gpkcsp,scardsvr}.rs.
+// Adapted from Wine 11.23 dlls/{acledit,aclui,gpkcsp,scardsvr}/ and
+// include/aclui.h (LGPL-2.1-or-later; Copyright the Wine project authors).
+
+/// Implementations for `acledit.dll` (`8` fn, `@1..@8`), `aclui.dll` (`3` fn +
+/// `IID_ISecurityInformation` `.DataPtr`), `gpkcsp.dll` (`4` local fn; the
+/// other `22` `CP*` entries forward to `rsaenh.dll`), and `scardsvr.dll` (`3` fn).
+namespace win32_t3_crypto_sec_3
+
+// ---------------------------------------------------------------------------
+// aclui.dll constants & types
+// ---------------------------------------------------------------------------
+
+/// `IID_ISecurityInformation` (`{965fc360-16ff-11d0-91cb-00aa00bbb723}`).
+pub const IID_ISECURITY_INFORMATION: Guid = guid_from_parts(
+    0x965FC360u32, 0x16FFu16, 0x11D0u16,
+    0x91u8, 0xCBu8, 0x00u8, 0xAAu8, 0x00u8, 0xBBu8, 0xB7u8, 0x23u8,
+)
+
+priv const SI_PAGE_PERM: u64 = 0u64
+priv const SI_PAGE_TAKEOWNERSHIP: u32 = 5u32
+priv const PSPCB_RELEASE: u64 = 1u64
+priv const PSPCB_CREATE: u64 = 2u64
+priv const SI_OBJECT_INFO_SIZE: u64 = 56u64
+
+@derive(Eq, Show)
+pub struct SecurityPageRecord {
+    pub psi_va: u64
+    pub flags: u32
+    pub server_name: str
+    pub object_name: str
+    pub page_title: str
+    pub guid_object_type: Guid
+}
+
+// ---------------------------------------------------------------------------
+// acledit.dll (`0..8`)
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_acledit(id: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    // 0: DllMain@5, 1: EditAuditInfo@1, 2: EditOwnerInfo@2, 3: EditPermissionInfo@3,
+    // 4: FMExtensionProcW@4, 5: SedDiscretionaryAclEditor@6, 6: SedSystemAclEditor@7,
+    // 7: SedTakeOwnership@8
+    match id {
+        0u32 => 1u64
+        4u32 => 0u64
+        _ => {
+            set_last_error(ERROR_CALL_NOT_IMPLEMENTED)
+            ret_u32(ERROR_CALL_NOT_IMPLEMENTED)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// aclui.dll (`8..11`)
+// ---------------------------------------------------------------------------
+
+priv fn aclui_get_object_info(
+    mut st: Win32T3CryptoSec3State,
+    psi_va: u64,
+) -> Result<(u32, str, str, str, Guid), i32>
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let info_va = state_heap_alloc(mut st, SI_OBJECT_INFO_SIZE, true)
+    if info_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+    // ISecurityInformation::GetObjectInformation is vtable slot 3.
+    let call_res = call_com_vtable(psi_va, 3u64, info_va, 0u64, 0u64)
+    let .Some(raw_hr) = call_res else {
+        let _ = state_heap_free(mut st, info_va)
+        return .Err(E_NOTIMPL)
+    }
+    let hr = low_u32(raw_hr).cast_signed()
+    if hr < 0i32 {
+        let _ = state_heap_free(mut st, info_va)
+        return .Err(hr)
+    }
+    let flags = rd_u32(info_va)
+    let srv_va = rd_u64(info_va + 16u64)
+    let obj_va = rd_u64(info_va + 24u64)
+    let title_va = rd_u64(info_va + 32u64)
+    let obj_guid = rd_guid(info_va + 40u64)
+    let _ = state_heap_free(mut st, info_va)
+    let server_name = read_wstr_opt(srv_va) ?? ""
+    let object_name = read_wstr_opt(obj_va) ?? ""
+    let page_title = read_wstr_opt(title_va) ?? ""
+    .Ok((flags, move server_name, move object_name, move page_title, obj_guid))
+}
+
+/// Release a previously created `HPROPSHEETPAGE` from `CreateSecurityPage`.
+pub fn destroy_security_page(
+    mut st: Win32T3CryptoSec3State,
+    hpage: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    if hpage == 0u64 || st.destroyed { return false }
+    let .Some(rec) = st.aclui_pages.remove(hpage) else { return false }
+    if rec.psi_va != 0u64 {
+        let _ = call_com_vtable(rec.psi_va, 2u64, 0u64, 0u64, 0u64)
+    }
+    true
+}
+
+priv fn aclui_create_security_page(
+    mut st: Win32T3CryptoSec3State,
+    psi_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    if psi_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let info = match aclui_get_object_info(mut st, psi_va) {
+        .Ok(v) => move v
+        .Err(hr) => return fail_bool(hr.cast_unsigned() & 0xFFFFu32)
+    }
+    // Retain via IUnknown::AddRef (slot 1).
+    let _ = call_com_vtable(psi_va, 1u64, 0u64, 0u64, 0u64)
+    let (h, nxt) = next_u32_handle(st.next_aclui_handle, 0xAC10_0001u32)
+    st.next_aclui_handle = nxt
+    st.aclui_pages.insert(
+        h,
+        SecurityPageRecord {
+            psi_va
+            flags: info.0
+            server_name: info.1
+            object_name: info.2
+            page_title: info.3
+            guid_object_type: info.4
+        },
+    )
+    h
+}
+
+priv fn aclui_edit_security(
+    mut st: Win32T3CryptoSec3State,
+    hwnd_owner: u64,
+    psi_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    if psi_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    match aclui_get_object_info(mut st, psi_va) {
+        .Ok(_) => {}
+        .Err(hr) => return fail_bool(hr.cast_unsigned() & 0xFFFFu32)
+    }
+    let _ = call_com_vtable(psi_va, 9u64, hwnd_owner, PSPCB_CREATE, SI_PAGE_PERM)
+    let _ = call_com_vtable(psi_va, 9u64, hwnd_owner, PSPCB_RELEASE, SI_PAGE_PERM)
+    fail_bool(ERROR_CANCELLED)
+}
+
+priv fn aclui_edit_security_advanced(
+    mut st: Win32T3CryptoSec3State,
+    hwnd_owner: u64,
+    psi_va: u64,
+    u_si_page: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    if psi_va == 0u64 || u_si_page > SI_PAGE_TAKEOWNERSHIP {
+        return ret_i32(E_INVALIDARG)
+    }
+    match aclui_get_object_info(mut st, psi_va) {
+        .Ok(_) => {}
+        .Err(hr) => return ret_i32(hr)
+    }
+    let page = u_si_page.to_u64()
+    let _ = call_com_vtable(psi_va, 9u64, hwnd_owner, PSPCB_CREATE, page)
+    let _ = call_com_vtable(psi_va, 9u64, hwnd_owner, PSPCB_RELEASE, page)
+    ret_i32(HRESULT_CANCELLED)
+}
+
+pub fn dispatch_aclui(
+    mut st: Win32T3CryptoSec3State,
+    id: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    // 8: CreateSecurityPage, 9: EditSecurity, 10: EditSecurityAdvanced
+    match id {
+        8u32 => aclui_create_security_page(mut st, a.rcx)
+        9u32 => aclui_edit_security(mut st, a.rcx, a.rdx)
+        _ => aclui_edit_security_advanced(mut st, a.rcx, a.rdx, low_u32(a.r8))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// gpkcsp.dll local exports (`123..127`; 22 CP* forward to rsaenh.dll)
+// ---------------------------------------------------------------------------
+
+priv const GPK_PP_IMPTYPE: u32 = 3u32
+priv const GPK_PP_NAME: u32 = 4u32
+priv const GPK_PP_VERSION: u32 = 5u32
+priv const GPK_CRYPT_IMPL_MIXED: u32 = 3u32
+priv const GPK_VERSION: u32 = 0x0000_0200u32
+priv const GPK_PROVIDER_NAME: str = "Gemplus GemSAFE Card CSP v1.0"
+
+priv fn gpkcsp_get_prov_param(
+    mut st: Win32T3CryptoSec3State,
+    h_prov: u64,
+    dw_param: u32,
+    pb_data: u64,
+    pdw_data_len: u64,
+    dw_flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    if !accessible_bytes(pdw_data_len, 4u64, true) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if dw_param == GPK_PP_NAME || dw_param == GPK_PP_IMPTYPE || dw_param == GPK_PP_VERSION {
+        // Validate h_prov against rsaenh first.
+        let probe_va = state_heap_alloc(mut st, 4u64, true)
+        if probe_va == 0u64 { return fail_bool(ERROR_NOT_ENOUGH_MEMORY) }
+        let ok_opt = CryptoSec3Host.rsaenh_get_prov_param(h_prov, GPK_PP_VERSION, 0u64, probe_va, 0u32)
+        let _ = state_heap_free(mut st, probe_va)
+        match ok_opt {
+            .Some(true) => {}
+            .Some(false) => return 0u64
+            .None => return fail_bool(ERROR_CALL_NOT_IMPLEMENTED)
+        }
+        if dw_param == GPK_PP_NAME {
+            return write_sized_cstr(GPK_PROVIDER_NAME, pb_data, pdw_data_len)
+        }
+        let val = if dw_param == GPK_PP_IMPTYPE { GPK_CRYPT_IMPL_MIXED } else { GPK_VERSION }
+        return write_sized_u32(val, pb_data, pdw_data_len)
+    }
+    match CryptoSec3Host.rsaenh_get_prov_param(h_prov, dw_param, pb_data, pdw_data_len, dw_flags) {
+        .Some(ok) => ret_bool(ok)
+        .None => fail_bool(ERROR_CALL_NOT_IMPLEMENTED)
+    }
+}
+
+pub fn dispatch_gpkcsp(
+    mut st: Win32T3CryptoSec3State,
+    id: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    // 123: CPGetProvParam, 124: DllMain, 125: DllRegisterServer, 126: DllUnregisterServer
+    match id {
+        123u32 => gpkcsp_get_prov_param(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, low_u32(a.arg(4u64)))
+        124u32 => 1u64
+        _ => ret_i32(S_OK)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// scardsvr.dll (`388..391`)
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_scardsvr(mut st: Win32T3CryptoSec3State, id: u32, a: Win64Args) -> u64 {
+    // 388: CalaisMain, 389: InitSmartCardService, 390: SvchostPushServiceGlobals
+    match id {
+        388u32 => {
+            st.scard_initialized = true
+            0u64
+        }
+        389u32 => {
+            st.scard_initialized = true
+            0u64
+        }
+        _ => {
+            st.scard_svchost_globals = a.rcx
+            0u64
+        }
+    }
+}

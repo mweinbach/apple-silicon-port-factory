@@ -1,0 +1,1409 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/samlib.rs.
+// Adapted from Wine 11.23 dlls/samlib/ (LGPL-2.1-or-later;
+// Copyright the Wine project authors).
+
+/// `samlib.dll` (`65` exports, slots `323..388`): Windows Security Account
+/// Manager (SAM) client runtime backed by a caller-owned local SAM store seeded
+/// lazily via `CryptoSec3Host.computer_name()` / `current_user_info()`.
+namespace win32_t3_crypto_sec_3
+
+pub const STATUS_SUCCESS: i32 = 0i32
+pub const STATUS_SOME_NOT_MAPPED: i32 = 0x0000_0107i32
+pub const STATUS_NO_MORE_ENTRIES: i32 = -2147483622       // 0x8000_001A
+pub const STATUS_NOT_IMPLEMENTED: i32 = -1073741822       // 0xC000_0002
+pub const STATUS_INVALID_INFO_CLASS: i32 = -1073741821    // 0xC000_0003
+pub const STATUS_INVALID_HANDLE: i32 = -1073741816        // 0xC000_0008
+pub const STATUS_INVALID_PARAMETER: i32 = -1073741811     // 0xC000_000D
+pub const STATUS_NO_MEMORY: i32 = -1073741801             // 0xC000_0017
+pub const STATUS_ACCESS_DENIED: i32 = -1073741790         // 0xC000_0022
+pub const STATUS_OBJECT_NAME_NOT_FOUND: i32 = -1073741772 // 0xC000_0034
+pub const STATUS_USER_EXISTS: i32 = -1073741725           // 0xC000_0063
+pub const STATUS_NO_SUCH_USER: i32 = -1073741724          // 0xC000_0064
+pub const STATUS_GROUP_EXISTS: i32 = -1073741723          // 0xC000_0065
+pub const STATUS_NO_SUCH_GROUP: i32 = -1073741722         // 0xC000_0066
+pub const STATUS_NONE_MAPPED: i32 = -1073741709           // 0xC000_0073
+pub const STATUS_NO_SUCH_DOMAIN: i32 = -1073741601        // 0xC000_00DF
+pub const STATUS_NO_SUCH_ALIAS: i32 = -1073741487         // 0xC000_0151
+pub const STATUS_ALIAS_EXISTS: i32 = -1073741484          // 0xC000_0154
+
+priv const SID_TYPE_USER: u32 = 1u32
+priv const SID_TYPE_GROUP: u32 = 2u32
+priv const SID_TYPE_ALIAS: u32 = 4u32
+priv const SID_TYPE_UNKNOWN: u32 = 8u32
+
+priv const USER_ACCOUNT_DISABLED: u32 = 0x0000_0001u32
+priv const USER_NORMAL_ACCOUNT: u32 = 0x0000_0010u32
+priv const USER_DONT_EXPIRE_PASSWORD: u32 = 0x0000_0200u32
+
+priv const DOMAIN_USER_RID_ADMIN: u32 = 500u32
+priv const DOMAIN_USER_RID_GUEST: u32 = 501u32
+priv const DOMAIN_GROUP_RID_USERS: u32 = 513u32
+priv const DOMAIN_ALIAS_RID_ADMINS: u32 = 544u32
+priv const DOMAIN_ALIAS_RID_USERS: u32 = 545u32
+priv const DOMAIN_ALIAS_RID_GUESTS: u32 = 546u32
+
+priv const NT_AUTHORITY: [u8; 6] = [0u8, 0u8, 0u8, 0u8, 0u8, 5u8]
+
+@derive(Eq, Show)
+pub struct SamUser {
+    pub rid: u32
+    pub name: str
+    pub full_name: str
+    pub home_dir: str
+    pub profile_path: str
+    pub script_path: str
+    pub admin_comment: str
+    pub user_comment: str
+    pub primary_group_rid: u32
+    pub account_control: u32
+}
+
+@derive(Eq, Show)
+pub struct SamGroup {
+    pub rid: u32
+    pub name: str
+    pub comment: str
+    pub members: Vec<u32>
+}
+
+@derive(Eq, Show)
+pub struct SamAlias {
+    pub rid: u32
+    pub name: str
+    pub comment: str
+    pub members: Vec<Vec<u8>>
+}
+
+@derive(Eq, Show)
+pub struct SamDomain {
+    pub id: u32
+    pub name: str
+    pub sid_subs: Vec<u32>
+    pub users: Vec<SamUser>
+    pub groups: Vec<SamGroup>
+    pub aliases: Vec<SamAlias>
+    pub next_rid: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum SamObject {
+    Server
+    Domain { pub domain_idx: u64 }
+    User { pub domain_idx: u64, pub rid: u32 }
+    Group { pub domain_idx: u64, pub rid: u32, pub access: u32 }
+    Alias { pub domain_idx: u64, pub rid: u32 }
+}
+
+priv fn sam_domain_sid(d: SamDomain) -> Vec<u8> {
+    encode_sid(NT_AUTHORITY, d.sid_subs.view_of())
+}
+
+priv fn sam_member_sid(d: SamDomain, rid: u32) -> Vec<u8> {
+    let subs: Vec<u32> = Vec.with_capacity(d.sid_subs.len() + 1u64)
+    for i in 0u64..d.sid_subs.len() { subs.push(d.sid_subs[i]) }
+    subs.push(rid)
+    encode_sid(NT_AUTHORITY, subs.view_of())
+}
+
+priv fn sam_ensure_init(mut st: Win32T3CryptoSec3State) needs { CryptoSec3Host } {
+    if st.sam_initialized { return }
+    st.sam_initialized = true
+    let comp = match CryptoSec3Host.computer_name() {
+        .Some(c) if !c.is_empty() => ascii_upper_str(c)
+        _ => "WORKSTATION"
+    }
+    st.sam_computer_name = comp.clone()
+    let (uid, uname, ufull): (u32, str, str) = match CryptoSec3Host.current_user_info() {
+        .Some(info) if !info.user_name.is_empty() => (info.uid, info.user_name.clone(), info.full_name.clone())
+        _ => (0u32, "player", "")
+    }
+    let cur_rid: u32 = if uid > std.u32.MAX - 1000u32 { std.u32.MAX } else { 1000u32 + uid }
+    let cur_subs: [u32; 5] = [21u32, 1000u32, 2000u32, 3000u32, cur_rid]
+    let adm_subs: [u32; 5] = [21u32, 1000u32, 2000u32, 3000u32, DOMAIN_USER_RID_ADMIN]
+    let cur_sid = encode_sid(NT_AUTHORITY, cur_subs)
+    let adm_sid = encode_sid(NT_AUTHORITY, adm_subs)
+
+    let users: Vec<SamUser> = []
+    users.push(SamUser {
+        rid: DOMAIN_USER_RID_ADMIN
+        name: "Administrator"
+        full_name: "Administrator"
+        home_dir: "C:\\Users\\Administrator"
+        profile_path: "C:\\Users\\Administrator"
+        script_path: ""
+        admin_comment: "Built-in account for administering the computer/domain"
+        user_comment: ""
+        primary_group_rid: DOMAIN_GROUP_RID_USERS
+        account_control: USER_NORMAL_ACCOUNT | USER_DONT_EXPIRE_PASSWORD
+    })
+    users.push(SamUser {
+        rid: DOMAIN_USER_RID_GUEST
+        name: "Guest"
+        full_name: "Guest"
+        home_dir: ""
+        profile_path: ""
+        script_path: ""
+        admin_comment: "Built-in account for guest access"
+        user_comment: ""
+        primary_group_rid: DOMAIN_GROUP_RID_USERS
+        account_control: USER_NORMAL_ACCOUNT | USER_ACCOUNT_DISABLED | USER_DONT_EXPIRE_PASSWORD
+    })
+    if !eq_ascii_ci(uname, "Administrator") && !eq_ascii_ci(uname, "Guest") {
+        let prof = "C:\\Users\\$uname"
+        users.push(SamUser {
+            rid: cur_rid
+            name: uname.clone()
+            full_name: ufull.clone()
+            home_dir: prof.clone()
+            profile_path: move prof
+            script_path: ""
+            admin_comment: ""
+            user_comment: ""
+            primary_group_rid: DOMAIN_GROUP_RID_USERS
+            account_control: USER_NORMAL_ACCOUNT | USER_DONT_EXPIRE_PASSWORD
+        })
+    }
+
+    let groups: Vec<SamGroup> = []
+    groups.push(SamGroup {
+        rid: DOMAIN_GROUP_RID_USERS
+        name: "None"
+        comment: "Ordinary users"
+        members: [DOMAIN_USER_RID_ADMIN, DOMAIN_USER_RID_GUEST, cur_rid]
+    })
+
+    let base_rid = if cur_rid > 1000u32 { cur_rid } else { 1000u32 }
+    let acct = SamDomain {
+        id: 0u32
+        name: move comp
+        sid_subs: [21u32, 1000u32, 2000u32, 3000u32]
+        users: move users
+        groups: move groups
+        aliases: []
+        next_rid: wrapping_add_u32(base_rid, 100u32)
+    }
+
+    let adm_mem: Vec<Vec<u8>> = []
+    adm_mem.push(move adm_sid)
+    adm_mem.push(vec_from_slice(cur_sid.view_of()))
+    let usr_mem: Vec<Vec<u8>> = []
+    usr_mem.push(move cur_sid)
+    let aliases: Vec<SamAlias> = []
+    aliases.push(SamAlias {
+        rid: DOMAIN_ALIAS_RID_ADMINS
+        name: "Administrators"
+        comment: "Administrators have complete and unrestricted access"
+        members: move adm_mem
+    })
+    aliases.push(SamAlias {
+        rid: DOMAIN_ALIAS_RID_USERS
+        name: "Users"
+        comment: "Users are prevented from making accidental system-wide changes"
+        members: move usr_mem
+    })
+    aliases.push(SamAlias {
+        rid: DOMAIN_ALIAS_RID_GUESTS
+        name: "Guests"
+        comment: "Guests have the same access as members of the Users group"
+        members: []
+    })
+    let builtin = SamDomain {
+        id: 1u32
+        name: "Builtin"
+        sid_subs: [32u32]
+        users: []
+        groups: []
+        aliases: move aliases
+        next_rid: 1000u32
+    }
+    st.sam_domains = []
+    st.sam_domains.push(move acct)
+    st.sam_domains.push(move builtin)
+}
+
+priv fn sam_alloc_handle(mut st: Win32T3CryptoSec3State, obj: SamObject) -> u64 {
+    let (h, nxt) = next_u32_handle(st.next_sam_handle, 0x5341_4D01u32)
+    st.next_sam_handle = nxt
+    st.sam_handles.insert(h, obj)
+    h
+}
+
+priv fn sam_ustr_bytes(s: str) -> u64 {
+    (win32_rt_base.utf16_code_unit_len(s) + 1u64) * 2u64
+}
+
+/// Write a `UNICODE_STRING` at `slot_va` pointing into `base_va + cursor`, returning new cursor.
+priv fn sam_pack_ustr(base_va: u64, cursor: u64, slot_va: u64, s: str) -> u64
+    needs { port_guest_mem.GuestMemSys }
+{
+    let raw = win32_rt_base.utf8_to_utf16le_z(s)
+    let max_b = raw.len()
+    let byte_len = if max_b >= 2u64 { max_b - 2u64 } else { 0u64 }
+    let dst = base_va + cursor
+    wr_bytes(dst, raw.view_of())
+    wr_u16(slot_va, low_u16(min64(byte_len, 0xFFFCu64)))
+    wr_u16(slot_va + 2u64, low_u16(min64(max_b, 0xFFFEu64)))
+    wr_u64(slot_va + 8u64, dst)
+    cursor + max_b
+}
+
+priv fn sam_alloc_single_ustr(mut st: Win32T3CryptoSec3State, text: str) -> u64
+    needs { port_guest_mem.GuestMemSys }
+{
+    let total = 16u64 + sam_ustr_bytes(text)
+    let base = state_heap_alloc(mut st, total, true)
+    if base == 0u64 { return 0u64 }
+    let _ = sam_pack_ustr(base, 16u64, base, text)
+    base
+}
+
+priv fn sam_is_local_server(comp: str, name_opt: Option<str>) -> bool {
+    let .Some(s) = name_opt else { return true }
+    let start: u64 = 0u64
+    while start < s.len() && s.byte(start) == 92u8 {
+        start += 1u64
+    }
+    let t = s[start..s.len()]
+    t.is_empty() || eq_ascii_ci(t, "localhost") || t == "." || t == "127.0.0.1" || eq_ascii_ci(t, comp)
+}
+
+priv fn sam_emit_rid_enum(
+    mut st: Win32T3CryptoSec3State,
+    items: [(u32, str)],
+    enum_ctx_va: u64,
+    buf_va: u64,
+    cnt_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let start = rd_u32(enum_ctx_va).to_u64()
+    if start >= items.len() { return ret_i32(STATUS_NO_MORE_ENTRIES) }
+    let cnt = items.len() - start
+    let hdr = cnt * 24u64
+    let str_bytes: u64 = 0u64
+    for i in start..items.len() {
+        str_bytes += sam_ustr_bytes(items[i].1)
+    }
+    let base = state_heap_alloc(mut st, hdr + str_bytes, true)
+    if base == 0u64 { return ret_i32(STATUS_NO_MEMORY) }
+    let cur = hdr
+    for k in 0u64..cnt {
+        let entry_va = base + k * 24u64
+        wr_u32(entry_va, items[start + k].0)
+        cur = sam_pack_ustr(base, cur, entry_va + 8u64, items[start + k].1)
+    }
+    wr_u32(enum_ctx_va, low_u32(items.len()))
+    wr_u64(buf_va, base)
+    wr_u32(cnt_va, low_u32(cnt))
+    ret_i32(STATUS_SUCCESS)
+}
+
+// ---------------------------------------------------------------------------
+// Query user & domain info
+// ---------------------------------------------------------------------------
+
+priv fn sam_query_info_user(mut st: Win32T3CryptoSec3State, h_user: u64, cls: u32, out_va: u64) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if !accessible_bytes(out_va, 8u64, true) { return ret_i32(STATUS_INVALID_PARAMETER) }
+    wr_u64(out_va, 0u64)
+    sam_ensure_init(mut st)
+    let (didx, rid) = match st.sam_handles.get_cloned(h_user) {
+        .Some(.User { domain_idx, rid }) => (domain_idx, rid)
+        _ => return ret_i32(STATUS_INVALID_HANDLE)
+    }
+    let found_idx: Option<u64> = .None
+    for i in 0u64..st.sam_domains[didx].users.len() {
+        if st.sam_domains[didx].users[i].rid == rid {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(ui) = found_idx else { return ret_i32(STATUS_NO_SUCH_USER) }
+    let u_name = st.sam_domains[didx].users[ui].name.clone()
+    let u_full = st.sam_domains[didx].users[ui].full_name.clone()
+    let u_home = st.sam_domains[didx].users[ui].home_dir.clone()
+    let u_prof = st.sam_domains[didx].users[ui].profile_path.clone()
+    let u_script = st.sam_domains[didx].users[ui].script_path.clone()
+    let u_adm = st.sam_domains[didx].users[ui].admin_comment.clone()
+    let u_uc = st.sam_domains[didx].users[ui].user_comment.clone()
+    let u_pg = st.sam_domains[didx].users[ui].primary_group_rid
+    let u_uac = st.sam_domains[didx].users[ui].account_control
+
+    match cls {
+        1u32 => {
+            let total = 72u64 + sam_ustr_bytes(u_name) + sam_ustr_bytes(u_full) + sam_ustr_bytes(u_adm) + sam_ustr_bytes(u_uc)
+            let b = state_heap_alloc(mut st, total, true)
+            if b == 0u64 { return ret_i32(STATUS_NO_MEMORY) }
+            let c = sam_pack_ustr(b, 72u64, b, u_name)
+            c = sam_pack_ustr(b, c, b + 16u64, u_full)
+            wr_u32(b + 32u64, u_pg)
+            c = sam_pack_ustr(b, c, b + 40u64, u_adm)
+            let _ = sam_pack_ustr(b, c, b + 56u64, u_uc)
+            wr_u64(out_va, b)
+            ret_i32(STATUS_SUCCESS)
+        }
+        3u32 => {
+            let total = 184u64 + sam_ustr_bytes(u_name) + sam_ustr_bytes(u_full) + sam_ustr_bytes(u_home) + sam_ustr_bytes("C:") + sam_ustr_bytes(u_script) + sam_ustr_bytes(u_prof)
+            let b = state_heap_alloc(mut st, total, true)
+            if b == 0u64 { return ret_i32(STATUS_NO_MEMORY) }
+            let c = sam_pack_ustr(b, 184u64, b, u_name)
+            c = sam_pack_ustr(b, c, b + 16u64, u_full)
+            wr_u32(b + 32u64, rid)
+            wr_u32(b + 36u64, u_pg)
+            c = sam_pack_ustr(b, c, b + 40u64, u_home)
+            c = sam_pack_ustr(b, c, b + 56u64, "C:")
+            c = sam_pack_ustr(b, c, b + 72u64, u_script)
+            let _ = sam_pack_ustr(b, c, b + 88u64, u_prof)
+            wr_i64(b + 152u64, std.i64.MAX)
+            wr_u16(b + 178u64, 1u16)
+            wr_u32(b + 180u64, u_uac)
+            wr_u64(out_va, b)
+            ret_i32(STATUS_SUCCESS)
+        }
+        5u32 => {
+            let total = 200u64 + sam_ustr_bytes(u_name) + sam_ustr_bytes(u_full) + sam_ustr_bytes(u_home) + sam_ustr_bytes("C:") + sam_ustr_bytes(u_script) + sam_ustr_bytes(u_prof) + sam_ustr_bytes(u_adm)
+            let b = state_heap_alloc(mut st, total, true)
+            if b == 0u64 { return ret_i32(STATUS_NO_MEMORY) }
+            let c = sam_pack_ustr(b, 200u64, b, u_name)
+            c = sam_pack_ustr(b, c, b + 16u64, u_full)
+            wr_u32(b + 32u64, rid)
+            wr_u32(b + 36u64, u_pg)
+            c = sam_pack_ustr(b, c, b + 40u64, u_home)
+            c = sam_pack_ustr(b, c, b + 56u64, "C:")
+            c = sam_pack_ustr(b, c, b + 72u64, u_script)
+            c = sam_pack_ustr(b, c, b + 88u64, u_prof)
+            let _ = sam_pack_ustr(b, c, b + 104u64, u_adm)
+            wr_u16(b + 170u64, 1u16)
+            wr_i64(b + 184u64, std.i64.MAX)
+            wr_u32(b + 192u64, u_uac)
+            wr_u64(out_va, b)
+            ret_i32(STATUS_SUCCESS)
+        }
+        6u32 => {
+            let total = 32u64 + sam_ustr_bytes(u_name) + sam_ustr_bytes(u_full)
+            let b = state_heap_alloc(mut st, total, true)
+            if b == 0u64 { return ret_i32(STATUS_NO_MEMORY) }
+            let c = sam_pack_ustr(b, 32u64, b, u_name)
+            let _ = sam_pack_ustr(b, c, b + 16u64, u_full)
+            wr_u64(out_va, b)
+            ret_i32(STATUS_SUCCESS)
+        }
+        7u32 | 8u32 | 11u32 | 12u32 | 13u32 | 14u32 => {
+            let text = if cls == 7u32 { u_name }
+                else if cls == 8u32 { u_full }
+                else if cls == 11u32 { u_script }
+                else if cls == 12u32 { u_prof }
+                else if cls == 13u32 { u_adm }
+                else { "" }
+            let b = sam_alloc_single_ustr(mut st, text)
+            if b == 0u64 { return ret_i32(STATUS_NO_MEMORY) }
+            wr_u64(out_va, b)
+            ret_i32(STATUS_SUCCESS)
+        }
+        9u32 | 16u32 => {
+            let b = state_heap_alloc(mut st, 4u64, true)
+            if b == 0u64 { return ret_i32(STATUS_NO_MEMORY) }
+            wr_u32(b, if cls == 9u32 { u_pg } else { u_uac })
+            wr_u64(out_va, b)
+            ret_i32(STATUS_SUCCESS)
+        }
+        10u32 => {
+            let total = 32u64 + sam_ustr_bytes(u_home) + sam_ustr_bytes("C:")
+            let b = state_heap_alloc(mut st, total, true)
+            if b == 0u64 { return ret_i32(STATUS_NO_MEMORY) }
+            let c = sam_pack_ustr(b, 32u64, b, u_home)
+            let _ = sam_pack_ustr(b, c, b + 16u64, "C:")
+            wr_u64(out_va, b)
+            ret_i32(STATUS_SUCCESS)
+        }
+        21u32 => {
+            let total = 320u64 + sam_ustr_bytes(u_name) + sam_ustr_bytes(u_full) + sam_ustr_bytes(u_home) + sam_ustr_bytes("C:") + sam_ustr_bytes(u_script) + sam_ustr_bytes(u_prof) + sam_ustr_bytes(u_adm) + sam_ustr_bytes(u_uc)
+            let b = state_heap_alloc(mut st, total, true)
+            if b == 0u64 { return ret_i32(STATUS_NO_MEMORY) }
+            wr_i64(b + 24u64, std.i64.MAX)
+            wr_i64(b + 40u64, std.i64.MAX)
+            let c = sam_pack_ustr(b, 320u64, b + 48u64, u_name)
+            c = sam_pack_ustr(b, c, b + 64u64, u_full)
+            c = sam_pack_ustr(b, c, b + 80u64, u_home)
+            c = sam_pack_ustr(b, c, b + 96u64, "C:")
+            c = sam_pack_ustr(b, c, b + 112u64, u_script)
+            c = sam_pack_ustr(b, c, b + 128u64, u_prof)
+            c = sam_pack_ustr(b, c, b + 144u64, u_adm)
+            let _ = sam_pack_ustr(b, c, b + 176u64, u_uc)
+            wr_u32(b + 272u64, rid)
+            wr_u32(b + 276u64, u_pg)
+            wr_u32(b + 280u64, u_uac)
+            wr_u32(b + 284u64, 0x00FF_FFFFu32)
+            wr_u16(b + 306u64, 1u16)
+            wr_u64(out_va, b)
+            ret_i32(STATUS_SUCCESS)
+        }
+        _ => ret_i32(STATUS_INVALID_INFO_CLASS)
+    }
+}
+
+priv fn sam_query_info_domain(mut st: Win32T3CryptoSec3State, h_dom: u64, cls: u32, out_va: u64) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if !accessible_bytes(out_va, 8u64, true) { return ret_i32(STATUS_INVALID_PARAMETER) }
+    wr_u64(out_va, 0u64)
+    sam_ensure_init(mut st)
+    let didx = match st.sam_handles.get_cloned(h_dom) {
+        .Some(.Domain { domain_idx }) => domain_idx
+        _ => return ret_i32(STATUS_INVALID_HANDLE)
+    }
+    let name = st.sam_domains[didx].name.clone()
+    let ucnt = low_u32(st.sam_domains[didx].users.len())
+    let gcnt = low_u32(st.sam_domains[didx].groups.len())
+    let acnt = low_u32(st.sam_domains[didx].aliases.len())
+    if cls == 5u32 {
+        let b = sam_alloc_single_ustr(mut st, name)
+        if b == 0u64 { return ret_i32(STATUS_NO_MEMORY) }
+        wr_u64(out_va, b)
+        return ret_i32(STATUS_SUCCESS)
+    }
+    if cls == 2u32 {
+        let b = state_heap_alloc(mut st, 88u64 + sam_ustr_bytes(name), true)
+        if b == 0u64 { return ret_i32(STATUS_NO_MEMORY) }
+        wr_i64(b, std.i64.MIN)
+        let _ = sam_pack_ustr(b, 88u64, b + 24u64, name)
+        wr_i64(b + 56u64, 1i64)
+        wr_u32(b + 64u32.to_u64(), 1u32)
+        wr_u32(b + 68u32.to_u64(), 3u32)
+        wr_u32(b + 76u64, ucnt)
+        wr_u32(b + 80u64, gcnt)
+        wr_u32(b + 84u64, acnt)
+        wr_u64(out_va, b)
+        return ret_i32(STATUS_SUCCESS)
+    }
+    ret_i32(STATUS_INVALID_INFO_CLASS)
+}
+
+priv fn sam_lookup_names(mut st: Win32T3CryptoSec3State, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let h_dom = a.rcx
+    let count = low_u32(a.rdx).to_u64()
+    let names_va = a.r8
+    let rids_out = a.r9
+    let uses_out = a.arg(4u64)
+    if !accessible_bytes(rids_out, 8u64, true) || !accessible_bytes(uses_out, 8u64, true) {
+        return ret_i32(STATUS_INVALID_PARAMETER)
+    }
+    wr_u64(rids_out, 0u64)
+    wr_u64(uses_out, 0u64)
+    if count == 0u64 { return ret_i32(STATUS_SUCCESS) }
+    if !accessible_units(names_va, count, 16u64, false) { return ret_i32(STATUS_INVALID_PARAMETER) }
+    sam_ensure_init(mut st)
+    let didx = match st.sam_handles.get_cloned(h_dom) {
+        .Some(.Domain { domain_idx }) => domain_idx
+        _ => return ret_i32(STATUS_INVALID_HANDLE)
+    }
+    let res_rids: Vec<u32> = Vec.with_capacity(count)
+    let res_uses: Vec<u32> = Vec.with_capacity(count)
+    let matched: u64 = 0u64
+    for i in 0u64..count {
+        let s = read_unicode_string_opt(names_va + i * 16u64) ?? ""
+        let r: u32 = 0u32
+        let u: u32 = SID_TYPE_UNKNOWN
+        for j in 0u64..st.sam_domains[didx].users.len() {
+            if eq_ascii_ci(st.sam_domains[didx].users[j].name, s) {
+                r = st.sam_domains[didx].users[j].rid
+                u = SID_TYPE_USER
+                break
+            }
+        }
+        if u == SID_TYPE_UNKNOWN {
+            for j in 0u64..st.sam_domains[didx].groups.len() {
+                if eq_ascii_ci(st.sam_domains[didx].groups[j].name, s) {
+                    r = st.sam_domains[didx].groups[j].rid
+                    u = SID_TYPE_GROUP
+                    break
+                }
+            }
+        }
+        if u == SID_TYPE_UNKNOWN {
+            for j in 0u64..st.sam_domains[didx].aliases.len() {
+                if eq_ascii_ci(st.sam_domains[didx].aliases[j].name, s) {
+                    r = st.sam_domains[didx].aliases[j].rid
+                    u = SID_TYPE_ALIAS
+                    break
+                }
+            }
+        }
+        if u != SID_TYPE_UNKNOWN { matched += 1u64 }
+        res_rids.push(r)
+        res_uses.push(u)
+    }
+    if matched == 0u64 { return ret_i32(STATUS_NONE_MAPPED) }
+    let rb = state_heap_alloc(mut st, count * 4u64, true)
+    let ub = state_heap_alloc(mut st, count * 4u64, true)
+    if rb == 0u64 || ub == 0u64 {
+        let _ = state_heap_free(mut st, rb)
+        let _ = state_heap_free(mut st, ub)
+        return ret_i32(STATUS_NO_MEMORY)
+    }
+    for i in 0u64..count {
+        wr_u32(rb + i * 4u64, res_rids[i])
+        wr_u32(ub + i * 4u64, res_uses[i])
+    }
+    wr_u64(rids_out, rb)
+    wr_u64(uses_out, ub)
+    ret_i32(if matched < count { STATUS_SOME_NOT_MAPPED } else { STATUS_SUCCESS })
+}
+
+priv fn sam_lookup_ids(mut st: Win32T3CryptoSec3State, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let h_dom = a.rcx
+    let count = low_u32(a.rdx).to_u64()
+    let rids_va = a.r8
+    let names_out = a.r9
+    let uses_out = a.arg(4u64)
+    if !accessible_bytes(names_out, 8u64, true) { return ret_i32(STATUS_INVALID_PARAMETER) }
+    wr_u64(names_out, 0u64)
+    if uses_out != 0u64 && accessible_bytes(uses_out, 8u64, true) { wr_u64(uses_out, 0u64) }
+    if count == 0u64 { return ret_i32(STATUS_SUCCESS) }
+    if !accessible_units(rids_va, count, 4u64, false) { return ret_i32(STATUS_INVALID_PARAMETER) }
+    sam_ensure_init(mut st)
+    let didx = match st.sam_handles.get_cloned(h_dom) {
+        .Some(.Domain { domain_idx }) => domain_idx
+        _ => return ret_i32(STATUS_INVALID_HANDLE)
+    }
+    let res_names: Vec<str> = Vec.with_capacity(count)
+    let res_uses: Vec<u32> = Vec.with_capacity(count)
+    let matched: u64 = 0u64
+    let str_bytes: u64 = 0u64
+    for i in 0u64..count {
+        let rid = rd_u32(rids_va + i * 4u64)
+        let nm: str = ""
+        let u: u32 = SID_TYPE_UNKNOWN
+        for j in 0u64..st.sam_domains[didx].users.len() {
+            if st.sam_domains[didx].users[j].rid == rid {
+                nm = st.sam_domains[didx].users[j].name.clone()
+                u = SID_TYPE_USER
+                break
+            }
+        }
+        if u == SID_TYPE_UNKNOWN {
+            for j in 0u64..st.sam_domains[didx].groups.len() {
+                if st.sam_domains[didx].groups[j].rid == rid {
+                    nm = st.sam_domains[didx].groups[j].name.clone()
+                    u = SID_TYPE_GROUP
+                    break
+                }
+            }
+        }
+        if u == SID_TYPE_UNKNOWN {
+            for j in 0u64..st.sam_domains[didx].aliases.len() {
+                if st.sam_domains[didx].aliases[j].rid == rid {
+                    nm = st.sam_domains[didx].aliases[j].name.clone()
+                    u = SID_TYPE_ALIAS
+                    break
+                }
+            }
+        }
+        if u != SID_TYPE_UNKNOWN {
+            matched += 1u64
+            str_bytes += sam_ustr_bytes(nm)
+        }
+        res_names.push(move nm)
+        res_uses.push(u)
+    }
+    if matched == 0u64 { return ret_i32(STATUS_NONE_MAPPED) }
+    let hdr = count * 16u64
+    let base = state_heap_alloc(mut st, hdr + str_bytes, true)
+    if base == 0u64 { return ret_i32(STATUS_NO_MEMORY) }
+    let ub: u64 = if uses_out != 0u64 && accessible_bytes(uses_out, 8u64, true) {
+        let p = state_heap_alloc(mut st, count * 4u64, true)
+        if p == 0u64 {
+            let _ = state_heap_free(mut st, base)
+            return ret_i32(STATUS_NO_MEMORY)
+        }
+        p
+    } else {
+        0u64
+    }
+    let cur = hdr
+    for i in 0u64..count {
+        if res_uses[i] != SID_TYPE_UNKNOWN {
+            cur = sam_pack_ustr(base, cur, base + i * 16u64, res_names[i])
+        }
+        if ub != 0u64 { wr_u32(ub + i * 4u64, res_uses[i]) }
+    }
+    wr_u64(names_out, base)
+    if ub != 0u64 { wr_u64(uses_out, ub) }
+    ret_i32(if matched < count { STATUS_SOME_NOT_MAPPED } else { STATUS_SUCCESS })
+}
+
+priv fn sam_domain_has_name(st: Win32T3CryptoSec3State, didx: u64, name: str, skip_group_rid: u32) -> i32 {
+    for i in 0u64..st.sam_domains[didx].groups.len() {
+        if st.sam_domains[didx].groups[i].rid != skip_group_rid
+            && eq_ascii_ci(st.sam_domains[didx].groups[i].name, name)
+        {
+            return STATUS_GROUP_EXISTS
+        }
+    }
+    for i in 0u64..st.sam_domains[didx].users.len() {
+        if eq_ascii_ci(st.sam_domains[didx].users[i].name, name) { return STATUS_USER_EXISTS }
+    }
+    for i in 0u64..st.sam_domains[didx].aliases.len() {
+        if eq_ascii_ci(st.sam_domains[didx].aliases[i].name, name) { return STATUS_ALIAS_EXISTS }
+    }
+    STATUS_SUCCESS
+}
+
+priv fn sam_is_bad_group_char(c: u32) -> bool {
+    if c < 32u32 || (c >= 0x7Fu32 && c <= 0x9Fu32) { return true }
+    // " / \ [ ] : ; | = , + * ? < >
+    c == 34u32 || c == 47u32 || c == 92u32 || c == 91u32 || c == 93u32
+        || c == 58u32 || c == 59u32 || c == 124u32 || c == 61u32 || c == 44u32
+        || c == 43u32 || c == 42u32 || c == 63u32 || c == 60u32 || c == 62u32
+}
+
+priv fn sam_set_info_group(mut st: Win32T3CryptoSec3State, h_grp: u64, cls: u32, buf_va: u64) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    sam_ensure_init(mut st)
+    let (didx, rid, access) = match st.sam_handles.get_cloned(h_grp) {
+        .Some(.Group { domain_idx, rid, access }) => (domain_idx, rid, access)
+        _ => return ret_i32(STATUS_INVALID_HANDLE)
+    }
+    if rid < 1000u32 || (access & 0x5000_0002u32) == 0u32 {
+        return ret_i32(STATUS_ACCESS_DENIED)
+    }
+    let pos_opt: Option<u64> = .None
+    for i in 0u64..st.sam_domains[didx].groups.len() {
+        if st.sam_domains[didx].groups[i].rid == rid {
+            pos_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = pos_opt else { return ret_i32(STATUS_NO_SUCH_GROUP) }
+    if cls != 2u32 && cls != 4u32 { return ret_i32(STATUS_INVALID_INFO_CLASS) }
+    if !accessible_bytes(buf_va, 16u64, false) { return ret_i32(STATUS_INVALID_PARAMETER) }
+    let byte_len = rd_u16(buf_va).to_u64()
+    let max_len = rd_u16(buf_va + 2u64).to_u64()
+    let str_va = rd_u64(buf_va + 8u64)
+    if (byte_len % 2u64) != 0u64 || byte_len > max_len
+        || (byte_len != 0u64 && !accessible_bytes(str_va, byte_len, false))
+    {
+        return ret_i32(STATUS_INVALID_PARAMETER)
+    }
+    let text: str = if byte_len == 0u64 {
+        ""
+    } else {
+        let raw = rd_bytes(str_va, byte_len)
+        let .Ok(s) = (try win32_rt_base.utf16le_to_utf8(raw.view_of())) else {
+            return ret_i32(STATUS_INVALID_PARAMETER)
+        }
+        move s
+    }
+    for i in 0u64..text.len() {
+        if text.byte(i) == 0u8 { return ret_i32(STATUS_INVALID_PARAMETER) }
+    }
+    if cls == 4u32 {
+        st.sam_domains[didx].groups[pos].comment = move text
+        return ret_i32(STATUS_SUCCESS)
+    }
+    if text.is_empty() || byte_len > 512u64 || text.ends_with(".") {
+        return ret_i32(STATUS_INVALID_PARAMETER)
+    }
+    for c in text.chars() {
+        if sam_is_bad_group_char(c) { return ret_i32(STATUS_INVALID_PARAMETER) }
+    }
+    let clash = sam_domain_has_name(st, didx, text, rid)
+    if clash != STATUS_SUCCESS { return ret_i32(clash) }
+    st.sam_domains[didx].groups[pos].name = move text
+    ret_i32(STATUS_SUCCESS)
+}
+
+priv fn sam_add_member_to_alias(mut st: Win32T3CryptoSec3State, h_alias: u64, sid_va: u64) -> i32
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let .Some(sid) = read_sid_bytes(sid_va) else { return STATUS_INVALID_PARAMETER }
+    sam_ensure_init(mut st)
+    let (didx, rid) = match st.sam_handles.get_cloned(h_alias) {
+        .Some(.Alias { domain_idx, rid }) => (domain_idx, rid)
+        _ => return STATUS_INVALID_HANDLE
+    }
+    for i in 0u64..st.sam_domains[didx].aliases.len() {
+        if st.sam_domains[didx].aliases[i].rid == rid {
+            for j in 0u64..st.sam_domains[didx].aliases[i].members.len() {
+                if bytes_eq(st.sam_domains[didx].aliases[i].members[j].view_of(), sid.view_of()) {
+                    return STATUS_SUCCESS
+                }
+            }
+            st.sam_domains[didx].aliases[i].members.push(move sid)
+            return STATUS_SUCCESS
+        }
+    }
+    STATUS_NO_SUCH_ALIAS
+}
+
+priv fn sam_remove_member_from_alias(mut st: Win32T3CryptoSec3State, h_alias: u64, sid_va: u64) -> i32
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let .Some(sid) = read_sid_bytes(sid_va) else { return STATUS_INVALID_PARAMETER }
+    sam_ensure_init(mut st)
+    let (didx, rid) = match st.sam_handles.get_cloned(h_alias) {
+        .Some(.Alias { domain_idx, rid }) => (domain_idx, rid)
+        _ => return STATUS_INVALID_HANDLE
+    }
+    for i in 0u64..st.sam_domains[didx].aliases.len() {
+        if st.sam_domains[didx].aliases[i].rid == rid {
+            let kept: Vec<Vec<u8>> = []
+            for j in 0u64..st.sam_domains[didx].aliases[i].members.len() {
+                if !bytes_eq(st.sam_domains[didx].aliases[i].members[j].view_of(), sid.view_of()) {
+                    kept.push(vec_from_slice(st.sam_domains[didx].aliases[i].members[j].view_of()))
+                }
+            }
+            st.sam_domains[didx].aliases[i].members = move kept
+            return STATUS_SUCCESS
+        }
+    }
+    STATUS_NO_SUCH_ALIAS
+}
+
+priv fn sam_create_user(
+    mut st: Win32T3CryptoSec3State,
+    h_dom: u64,
+    name_va: u64,
+    out_h: u64,
+    out_rid: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    if !accessible_bytes(out_h, 8u64, true) || !accessible_bytes(out_rid, 4u64, true) {
+        return ret_i32(STATUS_INVALID_PARAMETER)
+    }
+    wr_u64(out_h, 0u64)
+    wr_u32(out_rid, 0u32)
+    let .Some(name) = read_unicode_string_opt(name_va) else { return ret_i32(STATUS_INVALID_PARAMETER) }
+    if name.is_empty() { return ret_i32(STATUS_INVALID_PARAMETER) }
+    sam_ensure_init(mut st)
+    let didx = match st.sam_handles.get_cloned(h_dom) {
+        .Some(.Domain { domain_idx }) => domain_idx
+        _ => return ret_i32(STATUS_INVALID_HANDLE)
+    }
+    for i in 0u64..st.sam_domains[didx].users.len() {
+        if eq_ascii_ci(st.sam_domains[didx].users[i].name, name) {
+            return ret_i32(STATUS_USER_EXISTS)
+        }
+    }
+    let rid = st.sam_domains[didx].next_rid
+    st.sam_domains[didx].next_rid = wrapping_add_u32(rid, 1u32)
+    let prof = "C:\\Users\\$name"
+    st.sam_domains[didx].users.push(SamUser {
+        rid, name: move name, full_name: "", home_dir: prof.clone(), profile_path: move prof,
+        script_path: "", admin_comment: "", user_comment: "",
+        primary_group_rid: DOMAIN_GROUP_RID_USERS,
+        account_control: USER_NORMAL_ACCOUNT | USER_DONT_EXPIRE_PASSWORD,
+    })
+    let h = sam_alloc_handle(mut st, .User { domain_idx: didx, rid })
+    wr_u64(out_h, h)
+    wr_u32(out_rid, rid)
+    ret_i32(STATUS_SUCCESS)
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch `samlib.dll` slots `323..388`
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_samlib(
+    mut st: Win32T3CryptoSec3State,
+    id: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    if id < 350u32 {
+        return dispatch_samlib_a(mut st, id, a)
+    }
+    dispatch_samlib_b(mut st, id, a)
+}
+
+priv fn dispatch_samlib_a(mut st: Win32T3CryptoSec3State, id: u32, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    match id {
+        323u32 => ret_i32(sam_add_member_to_alias(mut st, a.rcx, a.rdx))
+        324u32 => {
+            sam_ensure_init(mut st)
+            let (didx, rid) = match st.sam_handles.get_cloned(a.rcx) {
+                .Some(.Group { domain_idx, rid, .. }) => (domain_idx, rid)
+                _ => return ret_i32(STATUS_INVALID_HANDLE)
+            }
+            let mid = low_u32(a.rdx)
+            for i in 0u64..st.sam_domains[didx].groups.len() {
+                if st.sam_domains[didx].groups[i].rid == rid {
+                    if !st.sam_domains[didx].groups[i].members.contains(mid) {
+                        st.sam_domains[didx].groups[i].members.push(mid)
+                    }
+                    return ret_i32(STATUS_SUCCESS)
+                }
+            }
+            ret_i32(STATUS_NO_SUCH_GROUP)
+        }
+        325u32 => {
+            let cnt = low_u32(a.r8).to_u64()
+            if cnt > 0u64 && !accessible_units(a.rdx, cnt, 8u64, false) {
+                return ret_i32(STATUS_INVALID_PARAMETER)
+            }
+            for i in 0u64..cnt {
+                let s = sam_add_member_to_alias(mut st, a.rcx, rd_u64(a.rdx + i * 8u64))
+                if s != STATUS_SUCCESS { return ret_i32(s) }
+            }
+            ret_i32(STATUS_SUCCESS)
+        }
+        329u32 => {
+            if a.rcx != 0u64 && st.sam_handles.remove(a.rcx).is_some() {
+                ret_i32(STATUS_SUCCESS)
+            } else {
+                ret_i32(STATUS_INVALID_HANDLE)
+            }
+        }
+        330u32 | 331u32 => {
+            if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(STATUS_INVALID_PARAMETER) }
+            wr_u64(a.rdx, 0u64)
+            sam_ensure_init(mut st)
+            let name_opt = read_unicode_string_opt(a.rcx)
+            if !sam_is_local_server(st.sam_computer_name, name_opt) {
+                return ret_i32(STATUS_OBJECT_NAME_NOT_FOUND)
+            }
+            let h = sam_alloc_handle(mut st, .Server)
+            wr_u64(a.rdx, h)
+            ret_i32(STATUS_SUCCESS)
+        }
+        332u32 => {
+            let out_h = a.r9
+            let out_rid = a.arg(4u64)
+            if !accessible_bytes(out_h, 8u64, true) || !accessible_bytes(out_rid, 4u64, true) {
+                return ret_i32(STATUS_INVALID_PARAMETER)
+            }
+            wr_u64(out_h, 0u64)
+            wr_u32(out_rid, 0u32)
+            let .Some(name) = read_unicode_string_opt(a.rdx) else { return ret_i32(STATUS_INVALID_PARAMETER) }
+            if name.is_empty() { return ret_i32(STATUS_INVALID_PARAMETER) }
+            sam_ensure_init(mut st)
+            let didx = match st.sam_handles.get_cloned(a.rcx) {
+                .Some(.Domain { domain_idx }) => domain_idx
+                _ => return ret_i32(STATUS_INVALID_HANDLE)
+            }
+            for i in 0u64..st.sam_domains[didx].aliases.len() {
+                if eq_ascii_ci(st.sam_domains[didx].aliases[i].name, name) { return ret_i32(STATUS_ALIAS_EXISTS) }
+            }
+            let rid = st.sam_domains[didx].next_rid
+            st.sam_domains[didx].next_rid = wrapping_add_u32(rid, 1u32)
+            st.sam_domains[didx].aliases.push(SamAlias { rid, name: move name, comment: "", members: [] })
+            wr_u64(out_h, sam_alloc_handle(mut st, .Alias { domain_idx: didx, rid }))
+            wr_u32(out_rid, rid)
+            ret_i32(STATUS_SUCCESS)
+        }
+        333u32 => {
+            let access = low_u32(a.r8)
+            let out_h = a.r9
+            let out_rid = a.arg(4u64)
+            if !accessible_bytes(out_h, 8u64, true) || !accessible_bytes(out_rid, 4u64, true) {
+                return ret_i32(STATUS_INVALID_PARAMETER)
+            }
+            wr_u64(out_h, 0u64)
+            wr_u32(out_rid, 0u32)
+            let .Some(name) = read_unicode_string_opt(a.rdx) else { return ret_i32(STATUS_INVALID_PARAMETER) }
+            if name.is_empty() { return ret_i32(STATUS_INVALID_PARAMETER) }
+            sam_ensure_init(mut st)
+            let didx = match st.sam_handles.get_cloned(a.rcx) {
+                .Some(.Domain { domain_idx }) => domain_idx
+                _ => return ret_i32(STATUS_INVALID_HANDLE)
+            }
+            for i in 0u64..st.sam_domains[didx].groups.len() {
+                if eq_ascii_ci(st.sam_domains[didx].groups[i].name, name) { return ret_i32(STATUS_GROUP_EXISTS) }
+            }
+            let rid = st.sam_domains[didx].next_rid
+            st.sam_domains[didx].next_rid = wrapping_add_u32(rid, 1u32)
+            st.sam_domains[didx].groups.push(SamGroup { rid, name: move name, comment: "", members: [] })
+            wr_u64(out_h, sam_alloc_handle(mut st, .Group { domain_idx: didx, rid, access }))
+            wr_u32(out_rid, rid)
+            ret_i32(STATUS_SUCCESS)
+        }
+        334u32 => {
+            let granted = a.arg(5u64)
+            if granted != 0u64 && accessible_bytes(granted, 4u64, true) { wr_u32(granted, low_u32(a.r9)) }
+            sam_create_user(mut st, a.rcx, a.rdx, a.arg(4u64), a.arg(6u64))
+        }
+        335u32 => sam_create_user(mut st, a.rcx, a.rdx, a.r9, a.arg(4u64))
+        336u32 | 337u32 | 338u32 => sam_delete_object(mut st, id, a.rcx)
+        339u32 | 340u32 | 341u32 | 342u32 => sam_enumerate(mut st, id, a)
+        343u32 => {
+            if a.rcx != 0u64 && !state_heap_free(mut st, a.rcx) {
+                let _ = CryptoSec3Host.process_heap_free(a.rcx)
+            }
+            ret_i32(STATUS_SUCCESS)
+        }
+        344u32 => sam_get_alias_membership(mut st, a)
+        345u32 => {
+            if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(STATUS_INVALID_PARAMETER) }
+            wr_u32(a.rdx, 0u32)
+            ret_i32(STATUS_SUCCESS)
+        }
+        346u32 => {
+            if a.r9 != 0u64 && accessible_bytes(a.r9, 4u64, true) { wr_u32(a.r9, 0u32) }
+            ret_i32(STATUS_NOT_IMPLEMENTED)
+        }
+        347u32 => sam_get_groups_for_user(mut st, a.rcx, a.rdx, a.r8)
+        348u32 => sam_get_members_in_alias(mut st, a.rcx, a.rdx, a.r8)
+        349u32 => sam_get_members_in_group(mut st, a.rcx, a.rdx, a.r8, a.r9)
+        _ => ret_i32(STATUS_NOT_IMPLEMENTED)
+    }
+}
+
+priv fn dispatch_samlib_b(mut st: Win32T3CryptoSec3State, id: u32, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    match id {
+        350u32 => {
+            // SamLookupDomainInSamServer
+            if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(STATUS_INVALID_PARAMETER) }
+            wr_u64(a.r8, 0u64)
+            let .Some(target) = read_unicode_string_opt(a.rdx) else { return ret_i32(STATUS_INVALID_PARAMETER) }
+            sam_ensure_init(mut st)
+            if !(st.sam_handles.get_cloned(a.rcx) is .Some(.Server)) { return ret_i32(STATUS_INVALID_HANDLE) }
+            for i in 0u64..st.sam_domains.len() {
+                if eq_ascii_ci(st.sam_domains[i].name, target) {
+                    let sb = sam_domain_sid(st.sam_domains[i])
+                    let ptr = alloc_guest_bytes(mut st, sb.view_of())
+                    if ptr == 0u64 { return ret_i32(STATUS_NO_MEMORY) }
+                    wr_u64(a.r8, ptr)
+                    return ret_i32(STATUS_SUCCESS)
+                }
+            }
+            ret_i32(STATUS_NO_SUCH_DOMAIN)
+        }
+        351u32 => sam_lookup_ids(mut st, a)
+        352u32 => sam_lookup_names(mut st, a)
+        353u32 | 354u32 | 355u32 | 356u32 => sam_open_object(mut st, id, a)
+        357u32 => {
+            // SamQueryDisplayInformation
+            let p5 = a.arg(5u64)
+            let p6 = a.arg(6u64)
+            let p7 = a.arg(7u64)
+            let p8 = a.arg(8u64)
+            if p5 != 0u64 && accessible_bytes(p5, 4u64, true) { wr_u32(p5, 0u32) }
+            if p6 != 0u64 && accessible_bytes(p6, 4u64, true) { wr_u32(p6, 0u32) }
+            if p7 != 0u64 && accessible_bytes(p7, 4u64, true) { wr_u32(p7, 0u32) }
+            if p8 != 0u64 && accessible_bytes(p8, 8u64, true) { wr_u64(p8, 0u64) }
+            ret_i32(STATUS_NOT_IMPLEMENTED)
+        }
+        358u32 | 360u32 => sam_query_group_or_alias(mut st, id, a.rcx, low_u32(a.rdx), a.r8)
+        359u32 => sam_query_info_domain(mut st, a.rcx, low_u32(a.rdx), a.r8)
+        361u32 => sam_query_info_user(mut st, a.rcx, low_u32(a.rdx), a.r8)
+        362u32 => {
+            if a.r8 != 0u64 && accessible_bytes(a.r8, 8u64, true) { wr_u64(a.r8, 0u64) }
+            ret_i32(STATUS_NOT_IMPLEMENTED)
+        }
+        363u32 => ret_i32(sam_remove_member_from_alias(mut st, a.rcx, a.rdx))
+        365u32 => {
+            sam_ensure_init(mut st)
+            let (didx, rid) = match st.sam_handles.get_cloned(a.rcx) {
+                .Some(.Group { domain_idx, rid, .. }) => (domain_idx, rid)
+                _ => return ret_i32(STATUS_INVALID_HANDLE)
+            }
+            let mid = low_u32(a.rdx)
+            for i in 0u64..st.sam_domains[didx].groups.len() {
+                if st.sam_domains[didx].groups[i].rid == rid {
+                    let kept: Vec<u32> = []
+                    for j in 0u64..st.sam_domains[didx].groups[i].members.len() {
+                        let m = st.sam_domains[didx].groups[i].members[j]
+                        if m != mid { kept.push(m) }
+                    }
+                    st.sam_domains[didx].groups[i].members = move kept
+                    return ret_i32(STATUS_SUCCESS)
+                }
+            }
+            ret_i32(STATUS_NO_SUCH_GROUP)
+        }
+        366u32 => {
+            let cnt = low_u32(a.r8).to_u64()
+            if cnt > 0u64 && !accessible_units(a.rdx, cnt, 8u64, false) {
+                return ret_i32(STATUS_INVALID_PARAMETER)
+            }
+            for i in 0u64..cnt {
+                let s = sam_remove_member_from_alias(mut st, a.rcx, rd_u64(a.rdx + i * 8u64))
+                if s != STATUS_SUCCESS { return ret_i32(s) }
+            }
+            ret_i32(STATUS_SUCCESS)
+        }
+        367u32 => {
+            if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(STATUS_INVALID_PARAMETER) }
+            wr_u64(a.r8, 0u64)
+            sam_ensure_init(mut st)
+            let didx = match st.sam_handles.get_cloned(a.rcx) {
+                .Some(.Domain { domain_idx }) => domain_idx
+                .Some(.User { domain_idx, .. }) => domain_idx
+                .Some(.Group { domain_idx, .. }) => domain_idx
+                .Some(.Alias { domain_idx, .. }) => domain_idx
+                _ => return ret_i32(STATUS_INVALID_HANDLE)
+            }
+            let sb = sam_member_sid(st.sam_domains[didx], low_u32(a.rdx))
+            let ptr = alloc_guest_bytes(mut st, sb.view_of())
+            if ptr == 0u64 { return ret_i32(STATUS_NO_MEMORY) }
+            wr_u64(a.r8, ptr)
+            ret_i32(STATUS_SUCCESS)
+        }
+        368u32 | 369u32 | 371u32 | 372u32 | 373u32 | 374u32 => ret_i32(STATUS_ACCESS_DENIED)
+        370u32 => sam_set_info_group(mut st, a.rcx, low_u32(a.rdx), a.r8)
+        _ => ret_i32(STATUS_NOT_IMPLEMENTED)
+    }
+}
+
+priv fn sam_delete_object(mut st: Win32T3CryptoSec3State, id: u32, h: u64) -> u64
+    needs { CryptoSec3Host }
+{
+    sam_ensure_init(mut st)
+    let .Some(obj) = st.sam_handles.get_cloned(h) else { return ret_i32(STATUS_INVALID_HANDLE) }
+    if id == 338u32 {
+        let .User { domain_idx, rid } = obj else { return ret_i32(STATUS_INVALID_HANDLE) }
+        let _ = st.sam_handles.remove(h)
+        let kept: Vec<SamUser> = []
+        let found = false
+        let old = std.mem.take(mut st.sam_domains[domain_idx].users)
+        for u in move old {
+            if u.rid == rid { found = true } else { kept.push(move u) }
+        }
+        st.sam_domains[domain_idx].users = move kept
+        return ret_i32(if found { STATUS_SUCCESS } else { STATUS_NO_SUCH_USER })
+    }
+    if id == 337u32 {
+        let .Group { domain_idx, rid, .. } = obj else { return ret_i32(STATUS_INVALID_HANDLE) }
+        let _ = st.sam_handles.remove(h)
+        let kept: Vec<SamGroup> = []
+        let found = false
+        let old = std.mem.take(mut st.sam_domains[domain_idx].groups)
+        for g in move old {
+            if g.rid == rid { found = true } else { kept.push(move g) }
+        }
+        st.sam_domains[domain_idx].groups = move kept
+        return ret_i32(if found { STATUS_SUCCESS } else { STATUS_NO_SUCH_GROUP })
+    }
+    let .Alias { domain_idx, rid } = obj else { return ret_i32(STATUS_INVALID_HANDLE) }
+    let _ = st.sam_handles.remove(h)
+    let kept: Vec<SamAlias> = []
+    let found = false
+    let old = std.mem.take(mut st.sam_domains[domain_idx].aliases)
+    for al in move old {
+        if al.rid == rid { found = true } else { kept.push(move al) }
+    }
+    st.sam_domains[domain_idx].aliases = move kept
+    ret_i32(if found { STATUS_SUCCESS } else { STATUS_NO_SUCH_ALIAS })
+}
+
+priv fn sam_enumerate(mut st: Win32T3CryptoSec3State, id: u32, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let is_users = id == 342u32
+    let ctx_va = a.rdx
+    let buf_va = if is_users { a.r9 } else { a.r8 }
+    let cnt_va = if is_users { a.arg(5u64) } else { a.arg(4u64) }
+    if !accessible_bytes(ctx_va, 4u64, true)
+        || !accessible_bytes(buf_va, 8u64, true)
+        || !accessible_bytes(cnt_va, 4u64, true)
+    {
+        return ret_i32(STATUS_INVALID_PARAMETER)
+    }
+    wr_u64(buf_va, 0u64)
+    wr_u32(cnt_va, 0u32)
+    sam_ensure_init(mut st)
+    let items: Vec<(u32, str)> = []
+    if id == 340u32 {
+        if !(st.sam_handles.get_cloned(a.rcx) is .Some(.Server)) { return ret_i32(STATUS_INVALID_HANDLE) }
+        for i in 0u64..st.sam_domains.len() {
+            items.push((st.sam_domains[i].id, st.sam_domains[i].name.clone()))
+        }
+    } else {
+        let didx = match st.sam_handles.get_cloned(a.rcx) {
+            .Some(.Domain { domain_idx }) => domain_idx
+            _ => return ret_i32(STATUS_INVALID_HANDLE)
+        }
+        if id == 342u32 {
+            let uac = low_u32(a.r8)
+            for i in 0u64..st.sam_domains[didx].users.len() {
+                if uac == 0u32 || (st.sam_domains[didx].users[i].account_control & uac) != 0u32 {
+                    items.push((st.sam_domains[didx].users[i].rid, st.sam_domains[didx].users[i].name.clone()))
+                }
+            }
+        } else if id == 341u32 {
+            for i in 0u64..st.sam_domains[didx].groups.len() {
+                items.push((st.sam_domains[didx].groups[i].rid, st.sam_domains[didx].groups[i].name.clone()))
+            }
+        } else {
+            for i in 0u64..st.sam_domains[didx].aliases.len() {
+                items.push((st.sam_domains[didx].aliases[i].rid, st.sam_domains[didx].aliases[i].name.clone()))
+            }
+        }
+    }
+    sam_emit_rid_enum(mut st, items.view_of(), ctx_va, buf_va, cnt_va)
+}
+
+priv fn sam_open_object(mut st: Win32T3CryptoSec3State, id: u32, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if !accessible_bytes(a.r9, 8u64, true) { return ret_i32(STATUS_INVALID_PARAMETER) }
+    wr_u64(a.r9, 0u64)
+    sam_ensure_init(mut st)
+    if id == 354u32 {
+        let .Some(sid) = read_sid_bytes(a.r8) else { return ret_i32(STATUS_INVALID_PARAMETER) }
+        if !(st.sam_handles.get_cloned(a.rcx) is .Some(.Server)) { return ret_i32(STATUS_INVALID_HANDLE) }
+        for i in 0u64..st.sam_domains.len() {
+            let ds = sam_domain_sid(st.sam_domains[i])
+            if bytes_eq(ds.view_of(), sid.view_of()) {
+                wr_u64(a.r9, sam_alloc_handle(mut st, .Domain { domain_idx: i }))
+                return ret_i32(STATUS_SUCCESS)
+            }
+        }
+        return ret_i32(STATUS_NO_SUCH_DOMAIN)
+    }
+    let didx = match st.sam_handles.get_cloned(a.rcx) {
+        .Some(.Domain { domain_idx }) => domain_idx
+        _ => return ret_i32(STATUS_INVALID_HANDLE)
+    }
+    let access = low_u32(a.rdx)
+    let rid = low_u32(a.r8)
+    if id == 356u32 {
+        for i in 0u64..st.sam_domains[didx].users.len() {
+            if st.sam_domains[didx].users[i].rid == rid {
+                wr_u64(a.r9, sam_alloc_handle(mut st, .User { domain_idx: didx, rid }))
+                return ret_i32(STATUS_SUCCESS)
+            }
+        }
+        return ret_i32(STATUS_NO_SUCH_USER)
+    }
+    if id == 355u32 {
+        for i in 0u64..st.sam_domains[didx].groups.len() {
+            if st.sam_domains[didx].groups[i].rid == rid {
+                wr_u64(a.r9, sam_alloc_handle(mut st, .Group { domain_idx: didx, rid, access }))
+                return ret_i32(STATUS_SUCCESS)
+            }
+        }
+        return ret_i32(STATUS_NO_SUCH_GROUP)
+    }
+    for i in 0u64..st.sam_domains[didx].aliases.len() {
+        if st.sam_domains[didx].aliases[i].rid == rid {
+            wr_u64(a.r9, sam_alloc_handle(mut st, .Alias { domain_idx: didx, rid }))
+            return ret_i32(STATUS_SUCCESS)
+        }
+    }
+    ret_i32(STATUS_NO_SUCH_ALIAS)
+}
+
+priv fn sam_query_group_or_alias(mut st: Win32T3CryptoSec3State, id: u32, h: u64, cls: u32, out_va: u64) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if !accessible_bytes(out_va, 8u64, true) { return ret_i32(STATUS_INVALID_PARAMETER) }
+    wr_u64(out_va, 0u64)
+    sam_ensure_init(mut st)
+    let text: str = if id == 360u32 {
+        let (didx, rid) = match st.sam_handles.get_cloned(h) {
+            .Some(.Group { domain_idx, rid, .. }) => (domain_idx, rid)
+            _ => return ret_i32(STATUS_INVALID_HANDLE)
+        }
+        let found: Option<(str, str)> = .None
+        for i in 0u64..st.sam_domains[didx].groups.len() {
+            if st.sam_domains[didx].groups[i].rid == rid {
+                found = .Some((st.sam_domains[didx].groups[i].name.clone(), st.sam_domains[didx].groups[i].comment.clone()))
+                break
+            }
+        }
+        let .Some((nm, cm)) = move found else { return ret_i32(STATUS_NO_SUCH_GROUP) }
+        if cls == 2u32 { move nm } else if cls == 4u32 { move cm } else { return ret_i32(STATUS_INVALID_INFO_CLASS) }
+    } else {
+        let (didx, rid) = match st.sam_handles.get_cloned(h) {
+            .Some(.Alias { domain_idx, rid }) => (domain_idx, rid)
+            _ => return ret_i32(STATUS_INVALID_HANDLE)
+        }
+        let found: Option<(str, str)> = .None
+        for i in 0u64..st.sam_domains[didx].aliases.len() {
+            if st.sam_domains[didx].aliases[i].rid == rid {
+                found = .Some((st.sam_domains[didx].aliases[i].name.clone(), st.sam_domains[didx].aliases[i].comment.clone()))
+                break
+            }
+        }
+        let .Some((nm, cm)) = move found else { return ret_i32(STATUS_NO_SUCH_ALIAS) }
+        if cls == 2u32 { move nm } else if cls == 3u32 { move cm } else { return ret_i32(STATUS_INVALID_INFO_CLASS) }
+    }
+    let b = sam_alloc_single_ustr(mut st, text)
+    if b == 0u64 { return ret_i32(STATUS_NO_MEMORY) }
+    wr_u64(out_va, b)
+    ret_i32(STATUS_SUCCESS)
+}
+
+priv fn sam_get_groups_for_user(mut st: Win32T3CryptoSec3State, h_user: u64, out_va: u64, cnt_va: u64) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if !accessible_bytes(out_va, 8u64, true) || !accessible_bytes(cnt_va, 4u64, true) {
+        return ret_i32(STATUS_INVALID_PARAMETER)
+    }
+    wr_u64(out_va, 0u64)
+    wr_u32(cnt_va, 0u32)
+    sam_ensure_init(mut st)
+    let (didx, rid) = match st.sam_handles.get_cloned(h_user) {
+        .Some(.User { domain_idx, rid }) => (domain_idx, rid)
+        _ => return ret_i32(STATUS_INVALID_HANDLE)
+    }
+    let rids: Vec<u32> = []
+    for i in 0u64..st.sam_domains[didx].groups.len() {
+        if st.sam_domains[didx].groups[i].members.contains(rid) {
+            rids.push(st.sam_domains[didx].groups[i].rid)
+        }
+    }
+    if rids.len() == 0u64 { rids.push(DOMAIN_GROUP_RID_USERS) }
+    let raw = state_heap_alloc(mut st, rids.len() * 8u64, true)
+    if raw == 0u64 { return ret_i32(STATUS_NO_MEMORY) }
+    for i in 0u64..rids.len() {
+        wr_u32(raw + i * 8u64, rids[i])
+        wr_u32(raw + i * 8u64 + 4u64, 7u32)
+    }
+    wr_u64(out_va, raw)
+    wr_u32(cnt_va, low_u32(rids.len()))
+    ret_i32(STATUS_SUCCESS)
+}
+
+priv fn sam_get_alias_membership(mut st: Win32T3CryptoSec3State, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let cnt = low_u32(a.rdx).to_u64()
+    let sids_va = a.r8
+    let cnt_out = a.r9
+    let al_out = a.arg(4u64)
+    if !accessible_bytes(cnt_out, 4u64, true) || !accessible_bytes(al_out, 8u64, true) {
+        return ret_i32(STATUS_INVALID_PARAMETER)
+    }
+    wr_u32(cnt_out, 0u32)
+    wr_u64(al_out, 0u64)
+    let qsids: Vec<Vec<u8>> = []
+    if cnt > 0u64 {
+        if !accessible_units(sids_va, cnt, 8u64, false) { return ret_i32(STATUS_INVALID_PARAMETER) }
+        for i in 0u64..cnt {
+            if read_sid_bytes(rd_u64(sids_va + i * 8u64)) is .Some(sb) {
+                qsids.push(move sb)
+            }
+        }
+    }
+    sam_ensure_init(mut st)
+    let didx = match st.sam_handles.get_cloned(a.rcx) {
+        .Some(.Domain { domain_idx }) => domain_idx
+        _ => return ret_i32(STATUS_INVALID_HANDLE)
+    }
+    let found: Vec<u32> = []
+    for i in 0u64..st.sam_domains[didx].aliases.len() {
+        let hit = false
+        for j in 0u64..st.sam_domains[didx].aliases[i].members.len() {
+            for k in 0u64..qsids.len() {
+                if bytes_eq(st.sam_domains[didx].aliases[i].members[j].view_of(), qsids[k].view_of()) {
+                    hit = true
+                    break
+                }
+            }
+            if hit { break }
+        }
+        if hit { found.push(st.sam_domains[didx].aliases[i].rid) }
+    }
+    if found.len() == 0u64 { return ret_i32(STATUS_SUCCESS) }
+    let raw = state_heap_alloc(mut st, found.len() * 4u64, true)
+    if raw == 0u64 { return ret_i32(STATUS_NO_MEMORY) }
+    for i in 0u64..found.len() { wr_u32(raw + i * 4u64, found[i]) }
+    wr_u64(al_out, raw)
+    wr_u32(cnt_out, low_u32(found.len()))
+    ret_i32(STATUS_SUCCESS)
+}
+
+priv fn sam_get_members_in_group(
+    mut st: Win32T3CryptoSec3State,
+    h_grp: u64,
+    ids_out: u64,
+    attrs_out: u64,
+    cnt_out: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    if !accessible_bytes(ids_out, 8u64, true)
+        || !accessible_bytes(attrs_out, 8u64, true)
+        || !accessible_bytes(cnt_out, 4u64, true)
+    {
+        return ret_i32(STATUS_INVALID_PARAMETER)
+    }
+    wr_u64(ids_out, 0u64)
+    wr_u64(attrs_out, 0u64)
+    wr_u32(cnt_out, 0u32)
+    sam_ensure_init(mut st)
+    let (didx, rid) = match st.sam_handles.get_cloned(h_grp) {
+        .Some(.Group { domain_idx, rid, .. }) => (domain_idx, rid)
+        _ => return ret_i32(STATUS_INVALID_HANDLE)
+    }
+    let members: Vec<u32> = []
+    let found = false
+    for i in 0u64..st.sam_domains[didx].groups.len() {
+        if st.sam_domains[didx].groups[i].rid == rid {
+            found = true
+            for j in 0u64..st.sam_domains[didx].groups[i].members.len() {
+                members.push(st.sam_domains[didx].groups[i].members[j])
+            }
+            break
+        }
+    }
+    if !found { return ret_i32(STATUS_NO_SUCH_GROUP) }
+    if members.len() == 0u64 { return ret_i32(STATUS_SUCCESS) }
+    let ib = state_heap_alloc(mut st, members.len() * 4u64, true)
+    let ab = state_heap_alloc(mut st, members.len() * 4u64, true)
+    if ib == 0u64 || ab == 0u64 {
+        let _ = state_heap_free(mut st, ib)
+        let _ = state_heap_free(mut st, ab)
+        return ret_i32(STATUS_NO_MEMORY)
+    }
+    for i in 0u64..members.len() {
+        wr_u32(ib + i * 4u64, members[i])
+        wr_u32(ab + i * 4u64, 7u32)
+    }
+    wr_u64(ids_out, ib)
+    wr_u64(attrs_out, ab)
+    wr_u32(cnt_out, low_u32(members.len()))
+    ret_i32(STATUS_SUCCESS)
+}
+
+priv fn sam_get_members_in_alias(
+    mut st: Win32T3CryptoSec3State,
+    h_alias: u64,
+    ids_out: u64,
+    cnt_out: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    if !accessible_bytes(ids_out, 8u64, true) || !accessible_bytes(cnt_out, 4u64, true) {
+        return ret_i32(STATUS_INVALID_PARAMETER)
+    }
+    wr_u64(ids_out, 0u64)
+    wr_u32(cnt_out, 0u32)
+    sam_ensure_init(mut st)
+    let (didx, rid) = match st.sam_handles.get_cloned(h_alias) {
+        .Some(.Alias { domain_idx, rid }) => (domain_idx, rid)
+        _ => return ret_i32(STATUS_INVALID_HANDLE)
+    }
+    let members: Vec<Vec<u8>> = []
+    let found = false
+    for i in 0u64..st.sam_domains[didx].aliases.len() {
+        if st.sam_domains[didx].aliases[i].rid == rid {
+            found = true
+            for j in 0u64..st.sam_domains[didx].aliases[i].members.len() {
+                members.push(vec_from_slice(st.sam_domains[didx].aliases[i].members[j].view_of()))
+            }
+            break
+        }
+    }
+    if !found { return ret_i32(STATUS_NO_SUCH_ALIAS) }
+    if members.len() == 0u64 { return ret_i32(STATUS_SUCCESS) }
+    let ptr_bytes = members.len() * 8u64
+    let sid_bytes: u64 = 0u64
+    for i in 0u64..members.len() { sid_bytes += members[i].len() }
+    let base = state_heap_alloc(mut st, ptr_bytes + sid_bytes, true)
+    if base == 0u64 { return ret_i32(STATUS_NO_MEMORY) }
+    let off = ptr_bytes
+    for i in 0u64..members.len() {
+        wr_bytes(base + off, members[i].view_of())
+        wr_u64(base + i * 8u64, base + off)
+        off += members[i].len()
+    }
+    wr_u64(ids_out, base)
+    wr_u32(cnt_out, low_u32(members.len()))
+    ret_i32(STATUS_SUCCESS)
+}

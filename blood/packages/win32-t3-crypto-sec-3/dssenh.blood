@@ -1,0 +1,1397 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/dssenh.rs.
+// Adapted from Wine 11.23 dlls/dssenh/ (LGPL-2.1-or-later;
+// Copyright the Wine project authors).
+
+/// `dssenh.dll` (`27` exports, slots `96..123`): Microsoft Enhanced DSS and
+/// Diffie-Hellman Cryptographic Provider.
+///
+/// CSPRNG and MD5/SHA-1/SHA-256/SHA-384/SHA-512 hashing delegate exclusively
+/// to `win32_bcrypt.BcryptAppleFfi` (Apple `CommonCrypto` / `arc4random_buf`),
+/// signature verification compares `v == r` via `win32_bcrypt.consttime_eq`,
+/// and private/session key buffers are wiped via `win32_bcrypt.secure_zero`.
+/// FIPS 186-2 DSA key generation, `DSS1`/`DSS2` blob import/export, signing,
+/// and verification use pure-Blood multi-precision integer arithmetic (`DssBigUint`).
+/// Legacy RC4 encryption/decryption (`CALG_RC4`) delegates through
+/// `CryptoSec3Host.rc4_apply` (fail-closed `NTE_NOT_SUPPORTED` when `.Unavailable`).
+namespace win32_t3_crypto_sec_3
+
+priv const PROV_DSS: u32 = 3u32
+priv const PROV_DSS_DH: u32 = 13u32
+
+priv const AT_KEYEXCHANGE: u32 = 1u32
+priv const AT_SIGNATURE: u32 = 2u32
+
+priv const CALG_MD5: u32 = 0x0000_8003u32
+priv const CALG_SHA1: u32 = 0x0000_8004u32
+priv const CALG_SHA_256: u32 = 0x0000_800Cu32
+priv const CALG_SHA_384: u32 = 0x0000_800Du32
+priv const CALG_SHA_512: u32 = 0x0000_800Eu32
+priv const CALG_DSS_SIGN: u32 = 0x0000_2200u32
+priv const CALG_DH_SF: u32 = 0x0000_AA01u32
+priv const CALG_DH_EPHEM: u32 = 0x0000_AA02u32
+priv const CALG_RC4: u32 = 0x0000_6801u32
+
+priv const HP_ALGID: u32 = 0x0001u32
+priv const HP_HASHVAL: u32 = 0x0002u32
+priv const HP_HASHSIZE: u32 = 0x0004u32
+
+priv const KP_ALGID: u32 = 7u32
+priv const KP_BLOCKLEN: u32 = 8u32
+priv const KP_KEYLEN: u32 = 9u32
+priv const KP_P: u32 = 11u32
+priv const KP_G: u32 = 12u32
+priv const KP_Q: u32 = 13u32
+
+priv const PP_ENUMALGS: u32 = 1u32
+priv const PP_ENUMCONTAINERS: u32 = 2u32
+priv const PP_IMPTYPE: u32 = 3u32
+priv const PP_NAME: u32 = 4u32
+priv const PP_VERSION: u32 = 5u32
+priv const PP_CONTAINER: u32 = 6u32
+priv const PP_PROVTYPE: u32 = 16u32
+priv const PP_ENUMALGS_EX: u32 = 22u32
+priv const PP_KEYSET_TYPE: u32 = 27u32
+priv const PP_KEYSPEC: u32 = 39u32
+
+priv const CRYPT_FIRST: u32 = 1u32
+priv const CRYPT_NEXT: u32 = 2u32
+priv const CRYPT_EXPORTABLE: u32 = 0x0000_0001u32
+priv const CRYPT_MACHINE_KEYSET: u32 = 0x0000_0020u32
+priv const CRYPT_FLAG_SIGNING: u32 = 0x20u32
+
+priv const PUBLICKEYBLOB: u32 = 0x06u32
+priv const PRIVATEKEYBLOB: u32 = 0x07u32
+priv const PLAINTEXTKEYBLOB: u32 = 0x08u32
+priv const CUR_BLOB_VERSION: u8 = 2u8
+priv const MAGIC_DSS1: u32 = 0x3153_5344u32 // "DSS1" LE
+priv const MAGIC_DSS2: u32 = 0x3253_5344u32 // "DSS2" LE
+
+// RFC 5114 Section 2.1: 1024-bit MODP Group with 160-bit Prime Order Subgroup (big-endian)
+priv const DEFAULT_DSA_P: [u8; 128] = [
+    0xB1u8, 0x0Bu8, 0x8Fu8, 0x96u8, 0xA0u8, 0x80u8, 0xE0u8, 0x1Du8, 0xDEu8, 0x92u8, 0xDEu8, 0x5Eu8, 0xAEu8, 0x5Du8, 0x54u8, 0xECu8,
+    0x52u8, 0xC9u8, 0x9Fu8, 0xBCu8, 0xFBu8, 0x06u8, 0xA3u8, 0xC6u8, 0x9Au8, 0x6Au8, 0x9Du8, 0xCAu8, 0x52u8, 0xD2u8, 0x3Bu8, 0x61u8,
+    0x60u8, 0x73u8, 0xE2u8, 0x86u8, 0x75u8, 0xA2u8, 0x3Du8, 0x18u8, 0x98u8, 0x38u8, 0xEFu8, 0x1Eu8, 0x2Eu8, 0xE6u8, 0x52u8, 0xC0u8,
+    0x13u8, 0xECu8, 0xB4u8, 0xAEu8, 0xA9u8, 0x06u8, 0x11u8, 0x23u8, 0x24u8, 0x97u8, 0x5Cu8, 0x3Cu8, 0xD4u8, 0x9Bu8, 0x83u8, 0xBFu8,
+    0xACu8, 0xCBu8, 0xDDu8, 0x7Du8, 0x90u8, 0xC4u8, 0xBDu8, 0x70u8, 0x98u8, 0x48u8, 0x8Eu8, 0x9Cu8, 0x21u8, 0x9Au8, 0x73u8, 0x72u8,
+    0x4Eu8, 0xFFu8, 0xD6u8, 0xFAu8, 0xE5u8, 0x64u8, 0x47u8, 0x38u8, 0xFAu8, 0xA3u8, 0x1Au8, 0x4Fu8, 0xF5u8, 0x5Bu8, 0xCCu8, 0xC0u8,
+    0xA1u8, 0x51u8, 0xAFu8, 0x5Fu8, 0x0Du8, 0xC8u8, 0xB4u8, 0xBDu8, 0x45u8, 0xBFu8, 0x37u8, 0xDFu8, 0x36u8, 0x5Cu8, 0x1Au8, 0x65u8,
+    0xE6u8, 0x8Cu8, 0xFDu8, 0xA7u8, 0x6Du8, 0x4Du8, 0xA7u8, 0x08u8, 0xDFu8, 0x1Fu8, 0xB2u8, 0xBCu8, 0x2Eu8, 0x4Au8, 0x43u8, 0x71u8,
+]
+
+priv const DEFAULT_DSA_G: [u8; 128] = [
+    0xA4u8, 0xD1u8, 0xCBu8, 0xD5u8, 0xC3u8, 0xFDu8, 0x34u8, 0x12u8, 0x67u8, 0x65u8, 0xA4u8, 0x42u8, 0xEFu8, 0xB9u8, 0x99u8, 0x05u8,
+    0xF8u8, 0x10u8, 0x4Du8, 0xD2u8, 0x58u8, 0xACu8, 0x50u8, 0x7Fu8, 0xD6u8, 0x40u8, 0x6Cu8, 0xFFu8, 0x14u8, 0x26u8, 0x6Du8, 0x31u8,
+    0x26u8, 0x6Fu8, 0xEAu8, 0x1Eu8, 0x5Cu8, 0x41u8, 0x56u8, 0x4Bu8, 0x77u8, 0x7Eu8, 0x69u8, 0x0Fu8, 0x55u8, 0x04u8, 0xF2u8, 0x13u8,
+    0x16u8, 0x02u8, 0x17u8, 0xB4u8, 0xB0u8, 0x1Bu8, 0x88u8, 0x6Au8, 0x5Eu8, 0x91u8, 0x54u8, 0x7Fu8, 0x9Eu8, 0x27u8, 0x49u8, 0xF4u8,
+    0xD7u8, 0xFBu8, 0xD7u8, 0xD3u8, 0xB9u8, 0xA9u8, 0x2Eu8, 0xE1u8, 0x90u8, 0x9Du8, 0x0Du8, 0x22u8, 0x63u8, 0xF8u8, 0x0Au8, 0x76u8,
+    0xA6u8, 0xA2u8, 0x4Cu8, 0x08u8, 0x7Au8, 0x09u8, 0x1Fu8, 0x53u8, 0x1Du8, 0xBFu8, 0x0Au8, 0x01u8, 0x69u8, 0xB6u8, 0xA2u8, 0x8Au8,
+    0xD6u8, 0x62u8, 0xA4u8, 0xD1u8, 0x8Eu8, 0x73u8, 0xAFu8, 0xA3u8, 0x2Du8, 0x77u8, 0x9Du8, 0x59u8, 0x18u8, 0xD0u8, 0x8Bu8, 0xC8u8,
+    0x85u8, 0x8Fu8, 0x4Du8, 0xCEu8, 0xF9u8, 0x7Cu8, 0x2Au8, 0x24u8, 0x85u8, 0x5Eu8, 0x6Eu8, 0xEBu8, 0x22u8, 0xB3u8, 0xB2u8, 0xE5u8,
+]
+
+priv const DEFAULT_DSA_Q: [u8; 20] = [
+    0xF5u8, 0x18u8, 0xAAu8, 0x87u8, 0x81u8, 0xA8u8, 0xDFu8, 0x27u8, 0x8Au8, 0xBAu8,
+    0x4Eu8, 0x7Du8, 0x64u8, 0xB7u8, 0xCBu8, 0x9Du8, 0x49u8, 0x46u8, 0x23u8, 0x53u8,
+]
+
+// ---------------------------------------------------------------------------
+// State structs (referenced by Win32T3CryptoSec3State)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct DssProvider {
+    pub prov_type: u32
+    pub prov_name: str
+    pub container: str
+    pub flags: u32
+    pub enum_idx: u64
+    pub sign_key: u64
+    pub exch_key: u64
+}
+
+@derive(Eq, Show)
+pub struct DssHash {
+    pub h_prov: u64
+    pub alg_id: u32
+    pub digest: Digest
+    pub shim_handle: u64
+    pub override_val: Vec<u8>
+    pub has_override: bool
+}
+
+@derive(Eq, Show)
+pub struct DssKey {
+    pub h_prov: u64
+    pub alg_id: u32
+    pub flags: u32
+    pub bit_len: u32
+    pub is_rc4: bool
+    // DSA parameters stored as LE padded byte vectors (or empty for RC4).
+    pub p_le: Vec<u8>
+    pub q_le: Vec<u8>
+    pub g_le: Vec<u8>
+    pub y_le: Vec<u8>
+    pub x_le: Vec<u8>
+    pub has_x: bool
+    pub seed: Vec<u8>
+    pub counter: u32
+    // RC4 material (delegated to CryptoSec3Host.rc4_apply on encrypt/decrypt).
+    pub rc4_key: Vec<u8>
+    pub rc4_state: Vec<u8>
+}
+
+// ---------------------------------------------------------------------------
+// Compact BigUint (little-endian base-2^32 limbs, normalized)
+// ---------------------------------------------------------------------------
+
+priv fn u32_leading_zeros(v: u32) -> u64 {
+    if v == 0u32 { return 32u64 }
+    let n: u64 = 0u64
+    let x = v
+    while (x & 0x8000_0000u32) == 0u32 {
+        n += 1u64
+        x = x << 1u32
+    }
+    n
+}
+
+priv fn bu_trim(mut limbs: Vec<u32>) {
+    while limbs.len() > 0u64 && limbs[limbs.len() - 1u64] == 0u32 {
+        let _ = (try limbs.pop()).is_ok()
+    }
+}
+
+priv fn bu_clone(src: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    move out
+}
+
+priv fn bu_one() -> Vec<u32> {
+    let out: Vec<u32> = [1u32]
+    move out
+}
+
+priv fn bu_from_le(bytes: [u8]) -> Vec<u32> {
+    let n = (bytes.len() + 3u64) / 4u64
+    let out: Vec<u32> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b0 = bytes[i].to_u32()
+        let b1 = if i + 1u64 < bytes.len() { bytes[i + 1u64].to_u32() } else { 0u32 }
+        let b2 = if i + 2u64 < bytes.len() { bytes[i + 2u64].to_u32() } else { 0u32 }
+        let b3 = if i + 3u64 < bytes.len() { bytes[i + 3u64].to_u32() } else { 0u32 }
+        out.push(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
+        i += 4u64
+    }
+    bu_trim(mut out)
+    move out
+}
+
+priv fn bu_from_be(bytes: [u8]) -> Vec<u32> {
+    let rev = std.bytes.Bytes.with_capacity(bytes.len())
+    let i = bytes.len()
+    while i > 0u64 {
+        i -= 1u64
+        rev.push_byte(bytes[i])
+    }
+    let v = std.bytes.Bytes.into_vec(move rev)
+    bu_from_le(v.view_of())
+}
+
+priv fn bu_to_le_padded(limbs: [u32], len: u64) -> Vec<u8> {
+    let out = Vec.zeroed_u8(len)
+    for i in 0u64..limbs.len() {
+        let w = limbs[i]
+        let base = i * 4u64
+        if base < len { out[base] = (w & 0xFFu32).to_u8() }
+        if base + 1u64 < len { out[base + 1u64] = ((w >> 8u32) & 0xFFu32).to_u8() }
+        if base + 2u64 < len { out[base + 2u64] = ((w >> 16u32) & 0xFFu32).to_u8() }
+        if base + 3u64 < len { out[base + 3u64] = ((w >> 24u32) & 0xFFu32).to_u8() }
+    }
+    move out
+}
+
+priv fn bu_bit_len(limbs: [u32]) -> u64 {
+    if limbs.len() == 0u64 { return 0u64 }
+    let top = limbs[limbs.len() - 1u64]
+    (limbs.len() - 1u64) * 32u64 + (32u64 - u32_leading_zeros(top))
+}
+
+priv fn bu_get_bit(limbs: [u32], bit: u64) -> bool {
+    let idx = bit / 32u64
+    if idx >= limbs.len() { return false }
+    let sh = (bit % 32u64).to_u32()
+    ((limbs[idx] >> sh) & 1u32) != 0u32
+}
+
+priv fn bu_cmp(a: [u32], b: [u32]) -> i32 {
+    if a.len() < b.len() { return -1i32 }
+    if a.len() > b.len() { return 1i32 }
+    let i = a.len()
+    while i > 0u64 {
+        i -= 1u64
+        if a[i] < b[i] { return -1i32 }
+        if a[i] > b[i] { return 1i32 }
+    }
+    0i32
+}
+
+priv fn bu_gt_two(a: [u32]) -> bool {
+    if a.len() == 0u64 { return false }
+    if a.len() > 1u64 { return true }
+    a[0u64] > 2u32
+}
+
+priv fn bu_add(a: [u32], b: [u32]) -> Vec<u32> {
+    let n = max64(a.len(), b.len())
+    let out: Vec<u32> = Vec.with_capacity(n + 1u64)
+    let carry: u64 = 0u64
+    for i in 0u64..n {
+        let av = if i < a.len() { a[i].to_u64() } else { 0u64 }
+        let bv = if i < b.len() { b[i].to_u64() } else { 0u64 }
+        let s = av + bv + carry
+        out.push(low_u32(s))
+        carry = s >> 32u64
+    }
+    if carry != 0u64 { out.push(low_u32(carry)) }
+    bu_trim(mut out)
+    move out
+}
+
+priv fn bu_sub(a: [u32], b: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(a.len())
+    let borrow: i64 = 0i64
+    for i in 0u64..a.len() {
+        let av = a[i].to_u64().to_i64()
+        let bv = if i < b.len() { b[i].to_u64().to_i64() } else { 0i64 }
+        let d = av - bv - borrow
+        if d < 0i64 {
+            d += 0x1_0000_0000i64
+            borrow = 1i64
+        } else {
+            borrow = 0i64
+        }
+        out.push(low_u32(d.cast_unsigned()))
+    }
+    bu_trim(mut out)
+    move out
+}
+
+priv fn bu_sub_in_place(mut a: Vec<u32>, b: [u32]) {
+    let borrow: i64 = 0i64
+    for i in 0u64..a.len() {
+        let av = a[i].to_u64().to_i64()
+        let bv = if i < b.len() { b[i].to_u64().to_i64() } else { 0i64 }
+        let d = av - bv - borrow
+        if d < 0i64 {
+            d += 0x1_0000_0000i64
+            borrow = 1i64
+        } else {
+            borrow = 0i64
+        }
+        a[i] = low_u32(d.cast_unsigned())
+    }
+    bu_trim(mut a)
+}
+
+priv fn bu_mul(a: [u32], b: [u32]) -> Vec<u32> {
+    if a.len() == 0u64 || b.len() == 0u64 { return [] }
+    let out: Vec<u32> = Vec.with_capacity(a.len() + b.len())
+    for _ in 0u64..(a.len() + b.len()) { out.push(0u32) }
+    for i in 0u64..a.len() {
+        let av = a[i].to_u64()
+        let carry: u64 = 0u64
+        for j in 0u64..b.len() {
+            let prod = av * b[j].to_u64() + out[i + j].to_u64() + carry
+            out[i + j] = low_u32(prod)
+            carry = prod >> 32u64
+        }
+        out[i + b.len()] = low_u32(carry)
+    }
+    bu_trim(mut out)
+    move out
+}
+
+priv fn bu_shl1_set0(mut r: Vec<u32>, set_lsb: bool) {
+    let carry: u32 = if set_lsb { 1u32 } else { 0u32 }
+    for elem in mut r {
+        let w = elem
+        let next = w >> 31u32
+        elem = (w << 1u32) | carry
+        carry = next
+    }
+    if carry != 0u32 { r.push(carry) }
+}
+
+priv fn bu_rem(a: [u32], m: [u32]) -> Vec<u32> {
+    if m.len() == 0u64 { return [] }
+    if bu_cmp(a, m) < 0i32 { return bu_clone(a) }
+    let r: Vec<u32> = Vec.with_capacity(m.len() + 1u64)
+    let bit = bu_bit_len(a)
+    while bit > 0u64 {
+        bit -= 1u64
+        bu_shl1_set0(mut r, bu_get_bit(a, bit))
+        if bu_cmp(r.view_of(), m) >= 0i32 {
+            bu_sub_in_place(mut r, m)
+        }
+    }
+    bu_trim(mut r)
+    move r
+}
+
+priv fn bu_mod_mul(a: [u32], b: [u32], m: [u32]) -> Vec<u32> {
+    let p = bu_mul(a, b)
+    bu_rem(p.view_of(), m)
+}
+
+priv fn bu_mod_pow(base0: [u32], exp: [u32], m: [u32]) -> Vec<u32> {
+    let one = bu_one()
+    let result = bu_rem(one.view_of(), m)
+    let base = bu_rem(base0, m)
+    let bits = bu_bit_len(exp)
+    for bit in 0u64..bits {
+        if bu_get_bit(exp, bit) {
+            result = bu_mod_mul(result.view_of(), base.view_of(), m)
+        }
+        base = bu_mod_mul(base.view_of(), base.view_of(), m)
+    }
+    move result
+}
+
+priv fn bu_mod_inv_prime(a0: [u32], q: [u32]) -> Option<Vec<u32>> {
+    if !bu_gt_two(q) { return .None }
+    let a = bu_rem(a0, q)
+    if a.len() == 0u64 { return .None }
+    let two: [u32; 1] = [2u32]
+    let exp = bu_sub(q, two)
+    .Some(bu_mod_pow(a.view_of(), exp.view_of(), q))
+}
+
+priv fn bu_random_nonzero_below(q: [u32]) -> Option<Vec<u32>>
+    needs { win32_bcrypt.BcryptAppleFfi }
+{
+    let nbytes = (bu_bit_len(q) + 7u64) / 8u64
+    if nbytes == 0u64 { return .None }
+    for _ in 0u32..64u32 {
+        let .Some(buf0) = crypto_random_bytes(nbytes) else { return .None }
+        let buf = move buf0
+        let raw = bu_from_be(buf.view_of())
+        win32_bcrypt.secure_zero(mut buf.view_of_mut())
+        let v = bu_rem(raw.view_of(), q)
+        if v.len() > 0u64 { return .Some(move v) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Helpers & algorithm catalog
+// ---------------------------------------------------------------------------
+
+priv fn dss_alloc_handle(mut st: Win32T3CryptoSec3State) -> u64 {
+    let (h, nxt) = next_u32_handle(st.next_dss_handle, 0x00D5_0001u32)
+    st.next_dss_handle = nxt
+    h
+}
+
+priv fn dss_alg_to_digest(alg_id: u32) -> Option<Digest> {
+    match alg_id {
+        CALG_MD5 => .Some(.Md5)
+        CALG_SHA1 => .Some(.Sha1)
+        CALG_SHA_256 => .Some(.Sha256)
+        CALG_SHA_384 => .Some(.Sha384)
+        CALG_SHA_512 => .Some(.Sha512)
+        _ => .None
+    }
+}
+
+priv fn dss_hash_bytes(h: DssHash) -> Option<Vec<u8>> needs { win32_bcrypt.BcryptAppleFfi } {
+    if h.has_override {
+        return .Some(vec_from_slice(h.override_val.view_of()))
+    }
+    crypto_hash_finish_clone(h.shim_handle, h.digest)
+}
+
+priv fn dss_clone_key(k: DssKey) -> DssKey {
+    DssKey {
+        h_prov: k.h_prov
+        alg_id: k.alg_id
+        flags: k.flags
+        bit_len: k.bit_len
+        is_rc4: k.is_rc4
+        p_le: vec_from_slice(k.p_le.view_of())
+        q_le: vec_from_slice(k.q_le.view_of())
+        g_le: vec_from_slice(k.g_le.view_of())
+        y_le: vec_from_slice(k.y_le.view_of())
+        x_le: vec_from_slice(k.x_le.view_of())
+        has_x: k.has_x
+        seed: vec_from_slice(k.seed.view_of())
+        counter: k.counter
+        rc4_key: vec_from_slice(k.rc4_key.view_of())
+        rc4_state: vec_from_slice(k.rc4_state.view_of())
+    }
+}
+
+priv const DSS_ALG_CATALOG: [(u32, u32, u32, u32, u32, str, str); 6] = [
+    (0x0000_8004u32, 160u32, 160u32, 160u32, 0x20u32, "SHA-1", "Secure Hash Algorithm (SHA-1)")
+    (0x0000_8003u32, 128u32, 128u32, 128u32, 0u32, "MD5", "Message Digest 5 (MD5)")
+    (0x0000_2200u32, 1024u32, 512u32, 1024u32, 0x20u32, "DSA_SIGN", "Digital Signature Algorithm")
+    (0x0000_AA01u32, 1024u32, 512u32, 1024u32, 0u32, "DH_SF", "Diffie-Hellman Store and Forward")
+    (0x0000_AA02u32, 1024u32, 512u32, 1024u32, 0u32, "DH_EPHEM", "Diffie-Hellman Ephemeral")
+    (0x0000_6801u32, 128u32, 40u32, 128u32, 0u32, "RC4", "RSA Data Security's RC4")
+]
+
+priv fn dss_write_fixed_ascii(dst_va: u64, cap: u64, s: str) -> u32
+    needs { port_guest_mem.GuestMemSys }
+{
+    wr_zero(dst_va, cap)
+    let n = min64(s.len(), cap - 1u64)
+    for i in 0u64..n {
+        wr_u8(dst_va + i, s.byte(i))
+    }
+    low_u32(n + 1u64)
+}
+
+// ---------------------------------------------------------------------------
+// CSP SPI operations
+// ---------------------------------------------------------------------------
+
+priv fn dss_acquire_context(mut st: Win32T3CryptoSec3State, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let ph_prov = a.rcx
+    let psz_container = a.rdx
+    let dw_flags = low_u32(a.r8)
+    let p_vtable = a.r9
+    if !accessible_bytes(ph_prov, 8u64, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let container = read_cstr_opt(psz_container) ?? ""
+    let prov_type = PROV_DSS_DH
+    let prov_name = "Microsoft Enhanced DSS and Diffie-Hellman Cryptographic Provider"
+    if p_vtable != 0u64 && accessible_bytes(p_vtable, 56u64, false) {
+        let ver = rd_u32(p_vtable)
+        let vt_pt = rd_u32(p_vtable + 24u64)
+        let vt_pn = rd_u64(p_vtable + 48u64)
+        if ver >= 2u32 && vt_pt != 0u32 { prov_type = vt_pt }
+        if ver >= 3u32 && vt_pn != 0u64 {
+            if read_cstr_opt(vt_pn) is .Some(pn) {
+                prov_name = move pn
+            }
+        } else if prov_type == PROV_DSS {
+            prov_name = "Microsoft Base DSS Cryptographic Provider"
+        }
+    }
+    let h = dss_alloc_handle(mut st)
+    st.dss_provs.insert(
+        h,
+        DssProvider {
+            prov_type
+            prov_name: move prov_name
+            container: move container
+            flags: dw_flags
+            enum_idx: 0u64
+            sign_key: 0u64
+            exch_key: 0u64
+        },
+    )
+    wr_u64(ph_prov, h)
+    1u64
+}
+
+priv fn dss_gen_random(st: Win32T3CryptoSec3State, h_prov: u64, dw_len: u32, pb_buf: u64) -> u64
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host }
+{
+    if !st.dss_provs.contains(h_prov) { return fail_bool(NTE_BAD_UID) }
+    if dw_len == 0u32 { return 1u64 }
+    if !accessible_bytes(pb_buf, dw_len.to_u64(), true) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(rnd) = crypto_random_bytes(dw_len.to_u64()) else { return fail_bool(NTE_FAIL) }
+    wr_bytes(pb_buf, rnd.view_of())
+    1u64
+}
+
+priv fn dss_create_hash(mut st: Win32T3CryptoSec3State, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host }
+{
+    let h_prov = a.rcx
+    let alg_id = low_u32(a.rdx)
+    let dw_flags = low_u32(a.r9)
+    let ph_hash = a.arg(4u64)
+    if !accessible_bytes(ph_hash, 8u64, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if dw_flags != 0u32 { return fail_bool(NTE_BAD_FLAGS) }
+    if !st.dss_provs.contains(h_prov) { return fail_bool(NTE_BAD_UID) }
+    let .Some(digest) = dss_alg_to_digest(alg_id) else { return fail_bool(NTE_BAD_ALGID) }
+    let .Some(sh) = crypto_hash_create(digest) else { return fail_bool(NTE_FAIL) }
+    let h = dss_alloc_handle(mut st)
+    st.dss_hashes.insert(
+        h,
+        DssHash { h_prov, alg_id, digest, shim_handle: sh, override_val: [], has_override: false },
+    )
+    wr_u64(ph_hash, h)
+    1u64
+}
+
+priv fn dss_hash_data(
+    mut st: Win32T3CryptoSec3State,
+    h_prov: u64,
+    h_hash: u64,
+    pb_data: u64,
+    dw_len: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host } {
+    if dw_len > 0u32 && !accessible_bytes(pb_data, dw_len.to_u64(), false) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(entry0) = st.dss_hashes.remove(h_hash) else { return fail_bool(NTE_BAD_HASH) }
+    let entry = move entry0
+    if entry.h_prov != h_prov {
+        st.dss_hashes.insert(h_hash, move entry)
+        return fail_bool(NTE_BAD_UID)
+    }
+    if dw_len > 0u32 {
+        let data = rd_bytes(pb_data, dw_len.to_u64())
+        let ok = crypto_hash_update(entry.shim_handle, data.view_of())
+        entry.has_override = false
+        entry.override_val = []
+        st.dss_hashes.insert(h_hash, move entry)
+        if !ok { return fail_bool(NTE_FAIL) }
+    } else {
+        st.dss_hashes.insert(h_hash, move entry)
+    }
+    1u64
+}
+
+priv fn dss_hash_session_key(
+    mut st: Win32T3CryptoSec3State,
+    h_prov: u64,
+    h_hash: u64,
+    h_key: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    let key_bytes: Vec<u8> = match st.dss_keys.get_view(h_key) {
+        .Some(k) => {
+            if k.h_prov != h_prov { return fail_bool(NTE_BAD_UID) }
+            if !k.is_rc4 { return fail_bool(NTE_BAD_KEY) }
+            vec_from_slice(k.rc4_key.view_of())
+        }
+        .None => return fail_bool(NTE_BAD_KEY)
+    }
+    let .Some(entry0) = st.dss_hashes.remove(h_hash) else { return fail_bool(NTE_BAD_HASH) }
+    let entry = move entry0
+    if entry.h_prov != h_prov {
+        st.dss_hashes.insert(h_hash, move entry)
+        return fail_bool(NTE_BAD_UID)
+    }
+    let ok = crypto_hash_update(entry.shim_handle, key_bytes.view_of())
+    win32_bcrypt.secure_zero(mut key_bytes.view_of_mut())
+    entry.has_override = false
+    entry.override_val = []
+    st.dss_hashes.insert(h_hash, move entry)
+    if ok { 1u64 } else { fail_bool(NTE_FAIL) }
+}
+
+priv fn dss_get_hash_param(st: Win32T3CryptoSec3State, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host }
+{
+    let h_prov = a.rcx
+    let h_hash = a.rdx
+    let dw_param = low_u32(a.r8)
+    let pb_data = a.r9
+    let pdw_len = a.arg(4u64)
+    if !accessible_bytes(pdw_len, 4u64, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(h) = st.dss_hashes.get_view(h_hash) else { return fail_bool(NTE_BAD_HASH) }
+    if h.h_prov != h_prov { return fail_bool(NTE_BAD_UID) }
+    match dw_param {
+        HP_ALGID => write_sized_u32(h.alg_id, pb_data, pdw_len)
+        HP_HASHSIZE => write_sized_u32(low_u32(h.digest.len()), pb_data, pdw_len)
+        HP_HASHVAL => {
+            let .Some(bytes) = dss_hash_bytes(h) else { return fail_bool(NTE_FAIL) }
+            write_sized_bytes(bytes.view_of(), pb_data, pdw_len, ERROR_MORE_DATA)
+        }
+        _ => fail_bool(NTE_BAD_TYPE)
+    }
+}
+
+priv fn dss_set_hash_param(mut st: Win32T3CryptoSec3State, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let h_prov = a.rcx
+    let h_hash = a.rdx
+    let dw_param = low_u32(a.r8)
+    let pb_data = a.r9
+    if pb_data == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(entry0) = st.dss_hashes.remove(h_hash) else { return fail_bool(NTE_BAD_HASH) }
+    let entry = move entry0
+    if entry.h_prov != h_prov {
+        st.dss_hashes.insert(h_hash, move entry)
+        return fail_bool(NTE_BAD_UID)
+    }
+    if dw_param == HP_HASHVAL {
+        let len = entry.digest.len()
+        if !accessible_bytes(pb_data, len, false) {
+            st.dss_hashes.insert(h_hash, move entry)
+            return fail_bool(ERROR_INVALID_PARAMETER)
+        }
+        entry.override_val = rd_bytes(pb_data, len)
+        entry.has_override = true
+        st.dss_hashes.insert(h_hash, move entry)
+        return 1u64
+    }
+    st.dss_hashes.insert(h_hash, move entry)
+    fail_bool(NTE_BAD_TYPE)
+}
+
+priv fn dss_destroy_hash(mut st: Win32T3CryptoSec3State, h_prov: u64, h_hash: u64) -> u64
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi }
+{
+    let .Some(entry) = st.dss_hashes.remove(h_hash) else { return fail_bool(NTE_BAD_HASH) }
+    if entry.h_prov != h_prov {
+        st.dss_hashes.insert(h_hash, move entry)
+        return fail_bool(NTE_BAD_UID)
+    }
+    crypto_hash_destroy(entry.shim_handle)
+    1u64
+}
+
+priv fn dss_duplicate_hash(mut st: Win32T3CryptoSec3State, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host }
+{
+    let h_prov = a.rcx
+    let h_hash = a.rdx
+    let pdw_res = a.r8
+    let dw_flags = low_u32(a.r9)
+    let ph_out = a.arg(4u64)
+    if pdw_res != 0u64 || dw_flags != 0u32 || !accessible_bytes(ph_out, 8u64, true) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let cloned_opt: Option<DssHash> = match st.dss_hashes.get_view(h_hash) {
+        .Some(orig) => {
+            if orig.h_prov != h_prov { return fail_bool(NTE_BAD_UID) }
+            let .Some(dup_sh) = crypto_hash_duplicate(orig.shim_handle) else {
+                return fail_bool(NTE_FAIL)
+            }
+            .Some(DssHash {
+                h_prov: orig.h_prov
+                alg_id: orig.alg_id
+                digest: orig.digest
+                shim_handle: dup_sh
+                override_val: vec_from_slice(orig.override_val.view_of())
+                has_override: orig.has_override
+            })
+        }
+        .None => .None
+    }
+    let .Some(cloned) = move cloned_opt else { return fail_bool(NTE_BAD_HASH) }
+    let nh = dss_alloc_handle(mut st)
+    st.dss_hashes.insert(nh, move cloned)
+    wr_u64(ph_out, nh)
+    1u64
+}
+
+priv fn dss_gen_key(mut st: Win32T3CryptoSec3State, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host }
+{
+    let h_prov = a.rcx
+    let alg_id = low_u32(a.rdx)
+    let dw_flags = low_u32(a.r8)
+    let ph_key = a.r9
+    if !accessible_bytes(ph_key, 8u64, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if !st.dss_provs.contains(h_prov) { return fail_bool(NTE_BAD_UID) }
+    let req_bits = dw_flags >> 16u32
+    let resolved = if alg_id == AT_SIGNATURE {
+        CALG_DSS_SIGN
+    } else if alg_id == AT_KEYEXCHANGE {
+        CALG_DH_SF
+    } else {
+        alg_id
+    }
+    if resolved == CALG_DSS_SIGN || resolved == CALG_DH_SF || resolved == CALG_DH_EPHEM {
+        let bit_len = if req_bits == 0u32 { 1024u32 } else { req_bits }
+        if bit_len != 512u32 && bit_len != 768u32 && bit_len != 1024u32 {
+            return fail_bool(NTE_BAD_FLAGS)
+        }
+        let p = bu_from_be(DEFAULT_DSA_P)
+        let q = bu_from_be(DEFAULT_DSA_Q)
+        let g = bu_from_be(DEFAULT_DSA_G)
+        let .Some(x) = bu_random_nonzero_below(q.view_of()) else { return fail_bool(NTE_FAIL) }
+        let y = bu_mod_pow(g.view_of(), x.view_of(), p.view_of())
+        let hk = dss_alloc_handle(mut st)
+        st.dss_keys.insert(
+            hk,
+            DssKey {
+                h_prov
+                alg_id: resolved
+                flags: dw_flags
+                bit_len: 1024u32
+                is_rc4: false
+                p_le: bu_to_le_padded(p.view_of(), 128u64)
+                q_le: bu_to_le_padded(q.view_of(), 20u64)
+                g_le: bu_to_le_padded(g.view_of(), 128u64)
+                y_le: bu_to_le_padded(y.view_of(), 128u64)
+                x_le: bu_to_le_padded(x.view_of(), 20u64)
+                has_x: true
+                seed: Vec.zeroed_u8(20u64)
+                counter: 0xFFFF_FFFFu32
+                rc4_key: []
+                rc4_state: []
+            },
+        )
+        if st.dss_provs.remove(h_prov) is .Some(prov0) {
+            let prov = move prov0
+            if alg_id == AT_SIGNATURE || alg_id == CALG_DSS_SIGN {
+                prov.sign_key = hk
+            } else if alg_id == AT_KEYEXCHANGE || alg_id == CALG_DH_SF {
+                prov.exch_key = hk
+            }
+            st.dss_provs.insert(h_prov, move prov)
+        }
+        wr_u64(ph_key, hk)
+        return 1u64
+    }
+    if resolved == CALG_RC4 {
+        let bits = if req_bits == 0u32 { 128u32 } else { req_bits }
+        let nb0 = ((bits + 7u32) / 8u32).to_u64()
+        let nbytes = max64(5u64, min64(nb0, 16u64))
+        let .Some(raw) = crypto_random_bytes(nbytes) else { return fail_bool(NTE_FAIL) }
+        let hk = dss_alloc_handle(mut st)
+        st.dss_keys.insert(
+            hk,
+            DssKey {
+                h_prov
+                alg_id: CALG_RC4
+                flags: dw_flags
+                bit_len: low_u32(nbytes * 8u64)
+                is_rc4: true
+                p_le: [], q_le: [], g_le: [], y_le: [], x_le: []
+                has_x: false, seed: [], counter: 0u32
+                rc4_key: move raw, rc4_state: []
+            },
+        )
+        wr_u64(ph_key, hk)
+        return 1u64
+    }
+    fail_bool(NTE_BAD_ALGID)
+}
+
+priv fn dss_derive_key(mut st: Win32T3CryptoSec3State, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host }
+{
+    let h_prov = a.rcx
+    let alg_id = low_u32(a.rdx)
+    let h_base = a.r8
+    let dw_flags = low_u32(a.r9)
+    let ph_key = a.arg(4u64)
+    if !accessible_bytes(ph_key, 8u64, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if alg_id != CALG_RC4 { return fail_bool(NTE_BAD_ALGID) }
+    let hval: Vec<u8> = match st.dss_hashes.get_view(h_base) {
+        .Some(h) => {
+            if h.h_prov != h_prov { return fail_bool(NTE_BAD_UID) }
+            let .Some(v) = dss_hash_bytes(h) else { return fail_bool(NTE_FAIL) }
+            move v
+        }
+        .None => return fail_bool(NTE_BAD_HASH)
+    }
+    let req_bits = dw_flags >> 16u32
+    let nbytes = if req_bits == 0u32 {
+        16u64
+    } else {
+        max64(5u64, min64(((req_bits + 7u32) / 8u32).to_u64(), 16u64))
+    }
+    let key = Vec.zeroed_u8(nbytes)
+    let take = min64(hval.len(), nbytes)
+    for i in 0u64..take { key[i] = hval[i] }
+    let hk = dss_alloc_handle(mut st)
+    st.dss_keys.insert(
+        hk,
+        DssKey {
+            h_prov
+            alg_id: CALG_RC4
+            flags: dw_flags
+            bit_len: low_u32(nbytes * 8u64)
+            is_rc4: true
+            p_le: [], q_le: [], g_le: [], y_le: [], x_le: []
+            has_x: false, seed: [], counter: 0u32
+            rc4_key: move key, rc4_state: []
+        },
+    )
+    wr_u64(ph_key, hk)
+    1u64
+}
+
+priv fn dss_import_key(mut st: Win32T3CryptoSec3State, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let h_prov = a.rcx
+    let pb_data = a.rdx
+    let dw_len = low_u32(a.r8).to_u64()
+    let dw_flags = low_u32(a.arg(4u64))
+    let ph_key = a.arg(5u64)
+    if dw_len < 8u64 || !accessible_bytes(pb_data, dw_len, false) || !accessible_bytes(ph_key, 8u64, true) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if !st.dss_provs.contains(h_prov) { return fail_bool(NTE_BAD_UID) }
+    let blob = rd_bytes(pb_data, dw_len)
+    let bv = blob.view_of()
+    let b_type = bv[0u64].to_u32()
+    let b_ver = bv[1u64]
+    let ai_alg = u32_le_at(bv, 4u64)
+    if b_ver != CUR_BLOB_VERSION { return fail_bool(NTE_BAD_DATA) }
+
+    if b_type == PLAINTEXTKEYBLOB && ai_alg == CALG_RC4 {
+        if bv.len() < 12u64 { return fail_bool(NTE_BAD_DATA) }
+        let klen = u32_le_at(bv, 8u64).to_u64()
+        if klen == 0u64 || 12u64 + klen > bv.len() { return fail_bool(NTE_BAD_DATA) }
+        let hk = dss_alloc_handle(mut st)
+        st.dss_keys.insert(
+            hk,
+            DssKey {
+                h_prov, alg_id: CALG_RC4, flags: dw_flags, bit_len: low_u32(klen * 8u64),
+                is_rc4: true, p_le: [], q_le: [], g_le: [], y_le: [], x_le: [],
+                has_x: false, seed: [], counter: 0u32,
+                rc4_key: vec_slice_copy(bv, 12u64, klen), rc4_state: [],
+            },
+        )
+        wr_u64(ph_key, hk)
+        return 1u64
+    }
+
+    if (b_type != PUBLICKEYBLOB && b_type != PRIVATEKEYBLOB)
+        || (ai_alg != CALG_DSS_SIGN && ai_alg != CALG_DH_SF && ai_alg != CALG_DH_EPHEM)
+    {
+        return fail_bool(NTE_BAD_DATA)
+    }
+    if bv.len() < 16u64 { return fail_bool(NTE_BAD_DATA) }
+    let magic = u32_le_at(bv, 8u64)
+    let bit_len = u32_le_at(bv, 12u64)
+    if (b_type == PUBLICKEYBLOB && magic != MAGIC_DSS1)
+        || (b_type == PRIVATEKEYBLOB && magic != MAGIC_DSS2)
+    {
+        return fail_bool(NTE_BAD_DATA)
+    }
+    if bit_len < 512u32 || bit_len > 4096u32 || (bit_len % 64u32) != 0u32 {
+        return fail_bool(NTE_BAD_DATA)
+    }
+    let p_len = (bit_len / 8u32).to_u64()
+    let q_len = 20u64
+    let need = if b_type == PUBLICKEYBLOB {
+        16u64 + p_len + q_len + p_len + p_len + 24u64
+    } else {
+        16u64 + p_len + q_len + p_len + q_len + 24u64
+    }
+    if bv.len() < need { return fail_bool(NTE_BAD_DATA) }
+    let off = 16u64
+    let p_le = vec_slice_copy(bv, off, p_len)
+    off += p_len
+    let q_le = vec_slice_copy(bv, off, q_len)
+    off += q_len
+    let g_le = vec_slice_copy(bv, off, p_len)
+    off += p_len
+    let p = bu_from_le(p_le.view_of())
+    let q = bu_from_le(q_le.view_of())
+    if p.len() == 0u64 || !bu_gt_two(q.view_of()) { return fail_bool(NTE_BAD_DATA) }
+    let y_le: Vec<u8> = []
+    let x_le: Vec<u8> = []
+    let has_x = false
+    if b_type == PUBLICKEYBLOB {
+        y_le = vec_slice_copy(bv, off, p_len)
+        off += p_len
+    } else {
+        x_le = vec_slice_copy(bv, off, q_len)
+        off += q_len
+        let g = bu_from_le(g_le.view_of())
+        let xv = bu_from_le(x_le.view_of())
+        let yv = bu_mod_pow(g.view_of(), xv.view_of(), p.view_of())
+        y_le = bu_to_le_padded(yv.view_of(), p_len)
+        has_x = true
+    }
+    let counter = u32_le_at(bv, off)
+    let seed = vec_slice_copy(bv, off + 4u64, 20u64)
+    let hk = dss_alloc_handle(mut st)
+    st.dss_keys.insert(
+        hk,
+        DssKey {
+            h_prov, alg_id: ai_alg, flags: dw_flags, bit_len, is_rc4: false,
+            p_le: move p_le, q_le: move q_le, g_le: move g_le, y_le: move y_le, x_le: move x_le,
+            has_x, seed: move seed, counter, rc4_key: [], rc4_state: [],
+        },
+    )
+    wr_u64(ph_key, hk)
+    1u64
+}
+
+priv fn dss_export_key(st: Win32T3CryptoSec3State, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let h_prov = a.rcx
+    let h_key = a.rdx
+    let blob_type = low_u32(a.r9)
+    let pb_data = a.arg(5u64)
+    let pdw_len = a.arg(6u64)
+    if !accessible_bytes(pdw_len, 4u64, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(k) = st.dss_keys.get_view(h_key) else { return fail_bool(NTE_BAD_KEY) }
+    if k.h_prov != h_prov { return fail_bool(NTE_BAD_UID) }
+    let out = std.bytes.Bytes.new()
+    if k.is_rc4 && blob_type == PLAINTEXTKEYBLOB {
+        if (k.flags & CRYPT_EXPORTABLE) == 0u32 { return fail_bool(NTE_BAD_KEY_STATE) }
+        out.push_byte(PLAINTEXTKEYBLOB.to_u8())
+        out.push_byte(CUR_BLOB_VERSION)
+        out.push_u16_le(0u16)
+        out.push_u32_le(k.alg_id)
+        out.push_u32_le(low_u32(k.rc4_key.len()))
+        out.push_bytes(k.rc4_key.view_of())
+    } else if !k.is_rc4 && blob_type == PUBLICKEYBLOB {
+        out.push_byte(PUBLICKEYBLOB.to_u8())
+        out.push_byte(CUR_BLOB_VERSION)
+        out.push_u16_le(0u16)
+        out.push_u32_le(k.alg_id)
+        out.push_u32_le(MAGIC_DSS1)
+        out.push_u32_le(k.bit_len)
+        out.push_bytes(k.p_le.view_of())
+        out.push_bytes(k.q_le.view_of())
+        out.push_bytes(k.g_le.view_of())
+        out.push_bytes(k.y_le.view_of())
+        out.push_u32_le(k.counter)
+        out.push_bytes(k.seed.view_of())
+    } else if !k.is_rc4 && blob_type == PRIVATEKEYBLOB && k.has_x {
+        if (k.flags & CRYPT_EXPORTABLE) == 0u32 { return fail_bool(NTE_BAD_KEY_STATE) }
+        out.push_byte(PRIVATEKEYBLOB.to_u8())
+        out.push_byte(CUR_BLOB_VERSION)
+        out.push_u16_le(0u16)
+        out.push_u32_le(k.alg_id)
+        out.push_u32_le(MAGIC_DSS2)
+        out.push_u32_le(k.bit_len)
+        out.push_bytes(k.p_le.view_of())
+        out.push_bytes(k.q_le.view_of())
+        out.push_bytes(k.g_le.view_of())
+        out.push_bytes(k.x_le.view_of())
+        out.push_u32_le(k.counter)
+        out.push_bytes(k.seed.view_of())
+    } else {
+        return fail_bool(NTE_BAD_TYPE)
+    }
+    let vec = std.bytes.Bytes.into_vec(move out)
+    write_sized_bytes(vec.view_of(), pb_data, pdw_len, ERROR_MORE_DATA)
+}
+
+priv fn dss_destroy_key(mut st: Win32T3CryptoSec3State, h_prov: u64, h_key: u64) -> u64
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi }
+{
+    let .Some(k0) = st.dss_keys.remove(h_key) else { return fail_bool(NTE_BAD_KEY) }
+    let k = move k0
+    if k.h_prov != h_prov {
+        st.dss_keys.insert(h_key, move k)
+        return fail_bool(NTE_BAD_UID)
+    }
+    if k.x_le.len() > 0u64 { win32_bcrypt.secure_zero(mut k.x_le.view_of_mut()) }
+    if k.rc4_key.len() > 0u64 { win32_bcrypt.secure_zero(mut k.rc4_key.view_of_mut()) }
+    if k.rc4_state.len() > 0u64 { win32_bcrypt.secure_zero(mut k.rc4_state.view_of_mut()) }
+    1u64
+}
+
+priv fn dss_duplicate_key(mut st: Win32T3CryptoSec3State, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let h_prov = a.rcx
+    let h_key = a.rdx
+    let pdw_res = a.r8
+    let dw_flags = low_u32(a.r9)
+    let ph_out = a.arg(4u64)
+    if pdw_res != 0u64 || dw_flags != 0u32 || !accessible_bytes(ph_out, 8u64, true) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let cloned: DssKey = match st.dss_keys.get_view(h_key) {
+        .Some(orig) => {
+            if orig.h_prov != h_prov { return fail_bool(NTE_BAD_UID) }
+            dss_clone_key(orig)
+        }
+        .None => return fail_bool(NTE_BAD_KEY)
+    }
+    let nh = dss_alloc_handle(mut st)
+    st.dss_keys.insert(nh, move cloned)
+    wr_u64(ph_out, nh)
+    1u64
+}
+
+priv fn dss_get_user_key(mut st: Win32T3CryptoSec3State, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let h_prov = a.rcx
+    let key_spec = low_u32(a.rdx)
+    let ph_out = a.r8
+    if !accessible_bytes(ph_out, 8u64, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let kh: u64 = match st.dss_provs.get_view(h_prov) {
+        .Some(prov) => {
+            if key_spec == AT_SIGNATURE { prov.sign_key }
+            else if key_spec == AT_KEYEXCHANGE { prov.exch_key }
+            else { 0u64 }
+        }
+        .None => return fail_bool(NTE_BAD_UID)
+    }
+    if kh == 0u64 { return fail_bool(NTE_NO_KEY) }
+    let cloned: DssKey = match st.dss_keys.get_view(kh) {
+        .Some(orig) => dss_clone_key(orig)
+        .None => return fail_bool(NTE_NO_KEY)
+    }
+    let nh = dss_alloc_handle(mut st)
+    st.dss_keys.insert(nh, move cloned)
+    wr_u64(ph_out, nh)
+    1u64
+}
+
+priv fn dss_crypt_rc4(
+    mut st: Win32T3CryptoSec3State,
+    h_prov: u64,
+    h_key: u64,
+    h_hash: u64,
+    final_block: u32,
+    pb_data: u64,
+    pdw_len: u64,
+    dw_buf_len: u32,
+    is_encrypt: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host } {
+    if !accessible_bytes(pdw_len, 4u64, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let len = rd_u32(pdw_len)
+    if pb_data == 0u64 {
+        return if is_encrypt { 1u64 } else { fail_bool(ERROR_INVALID_PARAMETER) }
+    }
+    if is_encrypt && dw_buf_len < len { return fail_bool(ERROR_MORE_DATA) }
+    if len > 0u32 && !accessible_bytes(pb_data, len.to_u64(), true) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(k0) = st.dss_keys.remove(h_key) else { return fail_bool(NTE_BAD_KEY) }
+    let k = move k0
+    if k.h_prov != h_prov {
+        st.dss_keys.insert(h_key, move k)
+        return fail_bool(NTE_BAD_UID)
+    }
+    if !k.is_rc4 {
+        st.dss_keys.insert(h_key, move k)
+        return fail_bool(NTE_BAD_KEY)
+    }
+    let input = rd_bytes(pb_data, len.to_u64())
+    let res_opt = CryptoSec3Host.rc4_apply(k.rc4_key.view_of(), k.rc4_state.view_of(), input.view_of())
+    let .Some((new_state, output)) = move res_opt else {
+        st.dss_keys.insert(h_key, move k)
+        return fail_bool(NTE_NOT_SUPPORTED)
+    }
+    if is_encrypt && h_hash != 0u64 && len > 0u32 {
+        st.dss_keys.insert(h_key, move k)
+        if dss_hash_data(mut st, h_prov, h_hash, pb_data, len) == 0u64 { return 0u64 }
+        let .Some(k1) = st.dss_keys.remove(h_key) else { return fail_bool(NTE_BAD_KEY) }
+        k = move k1
+    }
+    if output.len() == len.to_u64() && len > 0u32 {
+        wr_bytes(pb_data, output.view_of())
+    }
+    if final_block != 0u32 {
+        if k.rc4_state.len() > 0u64 { win32_bcrypt.secure_zero(mut k.rc4_state.view_of_mut()) }
+        k.rc4_state = []
+    } else {
+        k.rc4_state = move new_state
+    }
+    st.dss_keys.insert(h_key, move k)
+    if !is_encrypt && h_hash != 0u64 && len > 0u32 {
+        if dss_hash_data(mut st, h_prov, h_hash, pb_data, len) == 0u64 { return 0u64 }
+    }
+    1u64
+}
+
+priv fn dss_sign_hash(st: Win32T3CryptoSec3State, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host }
+{
+    let h_prov = a.rcx
+    let h_hash = a.rdx
+    let key_spec = low_u32(a.r8)
+    let pb_sig = a.arg(5u64)
+    let pdw_sig_len = a.arg(6u64)
+    if !accessible_bytes(pdw_sig_len, 4u64, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let digest: Vec<u8> = match st.dss_hashes.get_view(h_hash) {
+        .Some(h) => {
+            if h.h_prov != h_prov { return fail_bool(NTE_BAD_UID) }
+            let .Some(v) = dss_hash_bytes(h) else { return fail_bool(NTE_FAIL) }
+            move v
+        }
+        .None => return fail_bool(NTE_BAD_HASH)
+    }
+    let kh: u64 = match st.dss_provs.get_view(h_prov) {
+        .Some(prov) => {
+            if key_spec == AT_SIGNATURE { prov.sign_key }
+            else if key_spec == AT_KEYEXCHANGE { prov.exch_key }
+            else { 0u64 }
+        }
+        .None => return fail_bool(NTE_BAD_UID)
+    }
+    if kh == 0u64 { return fail_bool(NTE_NO_KEY) }
+    let .Some(k) = st.dss_keys.get_view(kh) else { return fail_bool(NTE_NO_KEY) }
+    if k.is_rc4 || !k.has_x { return fail_bool(NTE_NO_KEY) }
+    let p = bu_from_le(k.p_le.view_of())
+    let q = bu_from_le(k.q_le.view_of())
+    let g = bu_from_le(k.g_le.view_of())
+    let x = bu_from_le(k.x_le.view_of())
+    if p.len() == 0u64 || !bu_gt_two(q.view_of()) { return fail_bool(NTE_BAD_KEY) }
+
+    if pb_sig == 0u64 {
+        wr_u32(pdw_sig_len, 40u32)
+        return 1u64
+    }
+    let cap = rd_u32(pdw_sig_len)
+    wr_u32(pdw_sig_len, 40u32)
+    if cap < 40u32 { return fail_bool(ERROR_MORE_DATA) }
+    if !accessible_bytes(pb_sig, 40u64, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
+
+    let hm = vec_slice_copy(digest.view_of(), 0u64, min64(digest.len(), 20u64))
+    let z = bu_from_be(hm.view_of())
+    for _ in 0u32..32u32 {
+        let .Some(kn) = bu_random_nonzero_below(q.view_of()) else { return fail_bool(NTE_FAIL) }
+        let gk = bu_mod_pow(g.view_of(), kn.view_of(), p.view_of())
+        let r = bu_rem(gk.view_of(), q.view_of())
+        if r.len() == 0u64 { continue }
+        let .Some(k_inv) = bu_mod_inv_prime(kn.view_of(), q.view_of()) else { continue }
+        let xr = bu_mod_mul(x.view_of(), r.view_of(), q.view_of())
+        let zxr0 = bu_add(z.view_of(), xr.view_of())
+        let zxr = bu_rem(zxr0.view_of(), q.view_of())
+        let s = bu_mod_mul(k_inv.view_of(), zxr.view_of(), q.view_of())
+        if s.len() == 0u64 { continue }
+        let r_le = bu_to_le_padded(r.view_of(), 20u64)
+        let s_le = bu_to_le_padded(s.view_of(), 20u64)
+        wr_bytes(pb_sig, r_le.view_of())
+        wr_bytes(pb_sig + 20u64, s_le.view_of())
+        return 1u64
+    }
+    fail_bool(NTE_BAD_SIGNATURE)
+}
+
+priv fn dss_verify_signature(st: Win32T3CryptoSec3State, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host }
+{
+    let h_prov = a.rcx
+    let h_hash = a.rdx
+    let pb_sig = a.r8
+    let sig_len = low_u32(a.r9)
+    let h_pub = a.arg(4u64)
+    if sig_len != 40u32 || !accessible_bytes(pb_sig, 40u64, false) {
+        return fail_bool(NTE_BAD_SIGNATURE)
+    }
+    let digest: Vec<u8> = match st.dss_hashes.get_view(h_hash) {
+        .Some(h) => {
+            if h.h_prov != h_prov { return fail_bool(NTE_BAD_UID) }
+            let .Some(v) = dss_hash_bytes(h) else { return fail_bool(NTE_FAIL) }
+            move v
+        }
+        .None => return fail_bool(NTE_BAD_HASH)
+    }
+    let .Some(k) = st.dss_keys.get_view(h_pub) else { return fail_bool(NTE_BAD_KEY) }
+    if k.h_prov != h_prov { return fail_bool(NTE_BAD_UID) }
+    if k.is_rc4 { return fail_bool(NTE_BAD_KEY) }
+    let p = bu_from_le(k.p_le.view_of())
+    let q = bu_from_le(k.q_le.view_of())
+    let g = bu_from_le(k.g_le.view_of())
+    let y = bu_from_le(k.y_le.view_of())
+    if p.len() == 0u64 || !bu_gt_two(q.view_of()) { return fail_bool(NTE_BAD_KEY) }
+
+    let sig = rd_bytes(pb_sig, 40u64)
+    let r = bu_from_le(vec_slice_copy(sig.view_of(), 0u64, 20u64).view_of())
+    let s = bu_from_le(vec_slice_copy(sig.view_of(), 20u64, 20u64).view_of())
+    if r.len() == 0u64 || s.len() == 0u64
+        || bu_cmp(r.view_of(), q.view_of()) >= 0i32
+        || bu_cmp(s.view_of(), q.view_of()) >= 0i32
+    {
+        return fail_bool(NTE_BAD_SIGNATURE)
+    }
+    let .Some(w) = bu_mod_inv_prime(s.view_of(), q.view_of()) else {
+        return fail_bool(NTE_BAD_SIGNATURE)
+    }
+    let hm = vec_slice_copy(digest.view_of(), 0u64, min64(digest.len(), 20u64))
+    let z = bu_from_be(hm.view_of())
+    let u1 = bu_mod_mul(z.view_of(), w.view_of(), q.view_of())
+    let u2 = bu_mod_mul(r.view_of(), w.view_of(), q.view_of())
+    let gu1 = bu_mod_pow(g.view_of(), u1.view_of(), p.view_of())
+    let yu2 = bu_mod_pow(y.view_of(), u2.view_of(), p.view_of())
+    let prod = bu_mod_mul(gu1.view_of(), yu2.view_of(), p.view_of())
+    let v = bu_rem(prod.view_of(), q.view_of())
+    let v_le = bu_to_le_padded(v.view_of(), 20u64)
+    let r_le = bu_to_le_padded(r.view_of(), 20u64)
+    if win32_bcrypt.consttime_eq(v_le.view_of(), r_le.view_of()) {
+        1u64
+    } else {
+        fail_bool(NTE_BAD_SIGNATURE)
+    }
+}
+
+priv fn dss_get_prov_param(mut st: Win32T3CryptoSec3State, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let h_prov = a.rcx
+    let dw_param = low_u32(a.rdx)
+    let pb_data = a.r8
+    let pdw_len = a.r9
+    let dw_flags = low_u32(a.arg(4u64))
+    if !accessible_bytes(pdw_len, 4u64, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(prov0) = st.dss_provs.remove(h_prov) else { return fail_bool(NTE_BAD_UID) }
+    let prov = move prov0
+    if dw_param == PP_ENUMALGS || dw_param == PP_ENUMALGS_EX {
+        let need: u32 = if dw_param == PP_ENUMALGS { 32u32 } else { 88u32 }
+        if pb_data == 0u64 {
+            if (dw_flags & CRYPT_FIRST) != 0u32 { prov.enum_idx = 0u64 }
+            st.dss_provs.insert(h_prov, move prov)
+            wr_u32(pdw_len, need)
+            return 1u64
+        }
+        let cap = rd_u32(pdw_len)
+        if cap < need {
+            st.dss_provs.insert(h_prov, move prov)
+            wr_u32(pdw_len, need)
+            return fail_bool(ERROR_MORE_DATA)
+        }
+        if !accessible_bytes(pb_data, need.to_u64(), true) {
+            st.dss_provs.insert(h_prov, move prov)
+            return fail_bool(ERROR_INVALID_PARAMETER)
+        }
+        if (dw_flags & CRYPT_FIRST) != 0u32 {
+            prov.enum_idx = 0u64
+        } else if (dw_flags & CRYPT_NEXT) == 0u32 && dw_flags != 0u32 {
+            st.dss_provs.insert(h_prov, move prov)
+            return fail_bool(ERROR_INVALID_FLAGS)
+        }
+        let idx = prov.enum_idx
+        if idx >= 6u64 {
+            st.dss_provs.insert(h_prov, move prov)
+            return fail_bool(ERROR_NO_MORE_ITEMS)
+        }
+        prov.enum_idx = idx + 1u64
+        st.dss_provs.insert(h_prov, move prov)
+        let alg = DSS_ALG_CATALOG[idx]
+        if dw_param == PP_ENUMALGS {
+            wr_u32(pb_data, alg.0)
+            wr_u32(pb_data + 4u64, alg.1)
+            let nlen = dss_write_fixed_ascii(pb_data + 12u64, 20u64, alg.5)
+            wr_u32(pb_data + 8u64, nlen)
+        } else {
+            wr_u32(pb_data, alg.0)
+            wr_u32(pb_data + 4u64, alg.1)
+            wr_u32(pb_data + 8u64, alg.2)
+            wr_u32(pb_data + 12u64, alg.3)
+            wr_u32(pb_data + 16u64, alg.4)
+            let nlen = dss_write_fixed_ascii(pb_data + 24u64, 20u64, alg.5)
+            wr_u32(pb_data + 20u64, nlen)
+            let llen = dss_write_fixed_ascii(pb_data + 48u64, 40u64, alg.6)
+            wr_u32(pb_data + 44u64, llen)
+        }
+        wr_u32(pdw_len, need)
+        return 1u64
+    }
+    let res: u64 = match dw_param {
+        PP_ENUMCONTAINERS => fail_bool(ERROR_NO_MORE_ITEMS)
+        PP_NAME => write_sized_cstr(prov.prov_name, pb_data, pdw_len)
+        PP_CONTAINER => write_sized_cstr(prov.container, pb_data, pdw_len)
+        PP_PROVTYPE => write_sized_u32(prov.prov_type, pb_data, pdw_len)
+        PP_VERSION => write_sized_u32(0x0000_0200u32, pb_data, pdw_len)
+        PP_IMPTYPE => write_sized_u32(2u32, pb_data, pdw_len)
+        PP_KEYSET_TYPE => write_sized_u32(prov.flags & CRYPT_MACHINE_KEYSET, pb_data, pdw_len)
+        PP_KEYSPEC => write_sized_u32(AT_KEYEXCHANGE | AT_SIGNATURE, pb_data, pdw_len)
+        _ => fail_bool(NTE_BAD_TYPE)
+    }
+    st.dss_provs.insert(h_prov, move prov)
+    res
+}
+
+priv fn dss_get_key_param(st: Win32T3CryptoSec3State, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let h_prov = a.rcx
+    let h_key = a.rdx
+    let dw_param = low_u32(a.r8)
+    let pb_data = a.r9
+    let pdw_len = a.arg(4u64)
+    if !accessible_bytes(pdw_len, 4u64, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(k) = st.dss_keys.get_view(h_key) else { return fail_bool(NTE_BAD_KEY) }
+    if k.h_prov != h_prov { return fail_bool(NTE_BAD_UID) }
+    match dw_param {
+        KP_ALGID => write_sized_u32(k.alg_id, pb_data, pdw_len)
+        KP_KEYLEN => write_sized_u32(k.bit_len, pb_data, pdw_len)
+        KP_BLOCKLEN => write_sized_u32(if k.is_rc4 { 0u32 } else { k.bit_len }, pb_data, pdw_len)
+        KP_P => if !k.is_rc4 { write_sized_bytes(k.p_le.view_of(), pb_data, pdw_len, ERROR_MORE_DATA) } else { fail_bool(NTE_BAD_TYPE) }
+        KP_G => if !k.is_rc4 { write_sized_bytes(k.g_le.view_of(), pb_data, pdw_len, ERROR_MORE_DATA) } else { fail_bool(NTE_BAD_TYPE) }
+        KP_Q => if !k.is_rc4 { write_sized_bytes(k.q_le.view_of(), pb_data, pdw_len, ERROR_MORE_DATA) } else { fail_bool(NTE_BAD_TYPE) }
+        _ => fail_bool(NTE_BAD_TYPE)
+    }
+}
+
+priv fn dss_set_key_param(mut st: Win32T3CryptoSec3State, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let h_prov = a.rcx
+    let h_key = a.rdx
+    let dw_param = low_u32(a.r8)
+    let pb_data = a.r9
+    if !accessible_bytes(pb_data, 16u64, false) { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(k0) = st.dss_keys.remove(h_key) else { return fail_bool(NTE_BAD_KEY) }
+    let k = move k0
+    if k.h_prov != h_prov {
+        st.dss_keys.insert(h_key, move k)
+        return fail_bool(NTE_BAD_UID)
+    }
+    if k.is_rc4 || (dw_param != KP_P && dw_param != KP_G && dw_param != KP_Q) {
+        st.dss_keys.insert(h_key, move k)
+        return fail_bool(NTE_BAD_TYPE)
+    }
+    let cb = rd_u32(pb_data).to_u64()
+    let pb = rd_u64(pb_data + 8u64)
+    if cb == 0u64 || !accessible_bytes(pb, cb, false) {
+        st.dss_keys.insert(h_key, move k)
+        return fail_bool(NTE_BAD_LEN)
+    }
+    let raw = rd_bytes(pb, cb)
+    let val = bu_from_le(raw.view_of())
+    let p_len = (k.bit_len / 8u32).to_u64()
+    if dw_param == KP_P {
+        if val.len() == 0u64 {
+            st.dss_keys.insert(h_key, move k)
+            return fail_bool(NTE_BAD_DATA)
+        }
+        k.p_le = bu_to_le_padded(val.view_of(), p_len)
+    } else if dw_param == KP_G {
+        k.g_le = bu_to_le_padded(val.view_of(), p_len)
+    } else {
+        if !bu_gt_two(val.view_of()) {
+            st.dss_keys.insert(h_key, move k)
+            return fail_bool(NTE_BAD_DATA)
+        }
+        k.q_le = bu_to_le_padded(val.view_of(), 20u64)
+    }
+    st.dss_keys.insert(h_key, move k)
+    1u64
+}
+
+/// Dispatch `dssenh.dll` slots `96..123`.
+pub fn dispatch_dssenh(
+    mut st: Win32T3CryptoSec3State,
+    id: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host } {
+    match id {
+        96u32 => dss_acquire_context(mut st, a)
+        97u32 => dss_create_hash(mut st, a)
+        98u32 => dss_crypt_rc4(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(5u64), a.arg(6u64), 0u32, false)
+        99u32 => dss_derive_key(mut st, a)
+        100u32 => dss_destroy_hash(mut st, a.rcx, a.rdx)
+        101u32 => dss_destroy_key(mut st, a.rcx, a.rdx)
+        102u32 => dss_duplicate_hash(mut st, a)
+        103u32 => dss_duplicate_key(mut st, a)
+        104u32 => dss_crypt_rc4(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(5u64), a.arg(6u64), low_u32(a.arg(7u64)), true)
+        105u32 => dss_export_key(st, a)
+        106u32 => dss_gen_key(mut st, a)
+        107u32 => dss_gen_random(st, a.rcx, low_u32(a.rdx), a.r8)
+        108u32 => dss_get_hash_param(st, a)
+        109u32 => dss_get_key_param(st, a)
+        110u32 => dss_get_prov_param(mut st, a)
+        111u32 => dss_get_user_key(mut st, a)
+        112u32 => dss_hash_data(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9))
+        113u32 => dss_hash_session_key(mut st, a.rcx, a.rdx, a.r8)
+        114u32 => dss_import_key(mut st, a)
+        115u32 => if st.dss_provs.remove(a.rcx).is_some() { 1u64 } else { fail_bool(NTE_BAD_UID) }
+        116u32 => dss_set_hash_param(mut st, a)
+        117u32 => dss_set_key_param(mut st, a)
+        118u32 => if !st.dss_provs.contains(a.rcx) { fail_bool(NTE_BAD_UID) } else { fail_bool(NTE_BAD_TYPE) }
+        119u32 => dss_sign_hash(st, a)
+        120u32 => dss_verify_signature(st, a)
+        _ => ret_i32(S_OK) // 121: DllRegisterServer, 122: DllUnregisterServer
+    }
+}

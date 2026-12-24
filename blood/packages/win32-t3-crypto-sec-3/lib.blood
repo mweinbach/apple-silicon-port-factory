@@ -1,0 +1,476 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{acledit,aclui,authz,cryptdlg,cryptowinrt,
+// cryptsp,cryptxml,dssenh,gpkcsp,msasn1,msisip,samlib,scardsvr,softpub,winbio}.rs
+// (Wine 11.23 / 12.0-rc2; Copyright the Wine project authors).
+
+/// Core slot `0xA3` dispatch band bounds, `Win64Args` (GPR + stack + XMM0..3),
+/// uniform descriptor structs, and caller-owned `Win32T3CryptoSec3State` with
+/// idempotent `.destroy()` / `.destroy_with_host()`.
+namespace win32_t3_crypto_sec_3
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Reserved 16 MiB synthetic dispatch band (Wave W5 slot `0xA3`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_A300_0000u64
+/// Exclusive upper bound of the reserved 16 MiB slot `0xA3` band.
+pub const BAND_END: u64 = 0xFFFF_4000_A400_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+
+/// Total local `.FnPtr` exports in `[DISPATCH_BASE, EXPORT_DISPATCH_END)`.
+pub const EXPORT_COUNT: u64 = 465u64
+/// Total `.DataPtr` exports (`aclui.dll!IID_ISecurityInformation`).
+pub const DATA_EXPORT_COUNT: u64 = 1u64
+/// Total `.Forward` exports (`24` `cryptsp`, `22` `gpkcsp`, `20` `softpub`).
+pub const FORWARD_COUNT: u64 = 66u64
+/// Total TSV `impl` (`real` + `partial`) exports covered (`465 + 1 + 66 = 532`).
+pub const TOTAL_TSV_EXPORT_COUNT: u64 = EXPORT_COUNT + DATA_EXPORT_COUNT + FORWARD_COUNT
+/// Dual-key fixed ordinals bound to local `.FnPtr` slots (`39`).
+pub const FN_ORDINAL_COUNT: u64 = 39u64
+/// Dual-key fixed ordinals bound to `.Forward` entries (`20`, `softpub.dll`).
+pub const FWD_ORDINAL_COUNT: u64 = 20u64
+/// Total fixed dual-key ordinals (`59`; `0` ordinal-only).
+pub const ORDINAL_EXPORT_COUNT: u64 = FN_ORDINAL_COUNT + FWD_ORDINAL_COUNT
+
+/// Exclusive upper bound of populated public `.FnPtr` export tokens.
+pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Starting token index for internal `cryptowinrt.dll` COM/WinRT vtable tokens.
+pub const COM_VTABLE_BASE_INDEX: u64 = 0x1000u64
+/// Default base VA of internal COM/WinRT vtable tokens (`0xFFFF_4000_A301_0000`).
+pub const COM_DISPATCH_BASE: u64 = DISPATCH_BASE + (COM_VTABLE_BASE_INDEX * DISPATCH_STRIDE)
+/// Number of distinct internal `cryptowinrt.dll` COM/WinRT interfaces.
+pub const IFACE_COUNT: u64 = 11u64
+/// Total internal COM/WinRT vtable method tokens (`6` shared + `41` interface-specific).
+pub const COM_METHOD_COUNT: u64 = 47u64
+/// Exclusive upper bound of internal COM/WinRT vtable tokens.
+pub const COM_DISPATCH_END: u64 = COM_DISPATCH_BASE + (COM_METHOD_COUNT * DISPATCH_STRIDE)
+/// Exclusive upper bound of all populated synthetic tokens in slot `0xA3`.
+pub const DISPATCH_END: u64 = COM_DISPATCH_END
+
+/// Offset from `HostCall` `rsp` to the 5th Win64 argument (`index == 4`).
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+
+priv const INITIAL_HEAP_BYTES: u64 = 64u64 * 1024u64
+
+// ---------------------------------------------------------------------------
+// Public errors and descriptor structs
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum StateError {
+    Heap(win32_rt_base.HeapError)
+    OutOfMemory
+}
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+@derive(Eq, Show)
+pub struct OrdinalExport {
+    pub dll: str
+    pub ordinal: u16
+    pub name: str
+    pub ordinal_only: bool
+    pub is_forward: bool
+    pub index: u32
+}
+
+@derive(Eq, Show)
+pub struct ForwardExport {
+    pub dll: str
+    pub name: str
+    pub target_dll: str
+    pub target_name: str
+}
+
+// ---------------------------------------------------------------------------
+// Win64 ABI argument snapshot (GPRs + HostCall stack + XMM0..XMM3 low 64b)
+// ---------------------------------------------------------------------------
+
+/// Win64 argument frame supporting arbitrary stack arguments (e.g. `WinBioAsyncOpenSession`
+/// 13 args) and scalar `f64` parameters in `xmm0..xmm3` (`ASN1BEREncDouble` / `ASN1PEREncDouble`).
+@derive(Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub xmm1: u64 = 0u64
+    pub xmm2: u64 = 0u64
+    pub xmm3: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_host_call_xmm(
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    xmm0: u64,
+    xmm1: u64,
+    xmm2: u64,
+    xmm3: u64,
+) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0, xmm1, xmm2, xmm3 }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let adj = if rsp != 0u64 && rsp <= std.u64.MAX - 8u64 { rsp + 8u64 } else { 0u64 }
+    Win64Args { rcx, rdx, r8, r9, rsp: adj, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+priv fn read_flt_u64(flt: [u8; 512], off: u64) -> u64 {
+    flt[off].to_u64()
+        | (flt[off + 1u64].to_u64() << 8u64)
+        | (flt[off + 2u64].to_u64() << 16u64)
+        | (flt[off + 3u64].to_u64() << 24u64)
+        | (flt[off + 4u64].to_u64() << 32u64)
+        | (flt[off + 5u64].to_u64() << 40u64)
+        | (flt[off + 6u64].to_u64() << 48u64)
+        | (flt[off + 7u64].to_u64() << 56u64)
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    let rsp = ctx.gpr[win32_abi_core.RSP]
+    let adj = if rsp != 0u64 && rsp <= std.u64.MAX - 8u64 { rsp + 8u64 } else { 0u64 }
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: adj
+        xmm0: read_flt_u64(ctx.flt_save, 0xA0u64)
+        xmm1: read_flt_u64(ctx.flt_save, 0xB0u64)
+        xmm2: read_flt_u64(ctx.flt_save, 0xC0u64)
+        xmm3: read_flt_u64(ctx.flt_save, 0xD0u64)
+    }
+}
+
+pub fn Win64Args.try_arg(
+    a: Win64Args,
+    index: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    match index {
+        0u64 => .Some(a.rcx)
+        1u64 => .Some(a.rdx)
+        2u64 => .Some(a.r8)
+        3u64 => .Some(a.r9)
+        _ => {
+            if a.rsp == 0u64 { return .None }
+            let .Some(slot) = checked_mul64(index - 4u64, 8u64) else { return .None }
+            let .Some(off) = checked_add64(WIN64_STACK_ARG_OFFSET, slot) else { return .None }
+            let .Some(va) = checked_add64(a.rsp, off) else { return .None }
+            if !accessible_bytes(va, 8u64, false) { return .None }
+            .Some(rd_u64(va))
+        }
+    }
+}
+
+pub fn Win64Args.arg(
+    a: Win64Args,
+    index: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    a.try_arg(index) ?? 0u64
+}
+
+pub fn Win64Args.f64_at(
+    a: Win64Args,
+    index: u64,
+) -> f64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    let bits = match index {
+        0u64 => a.xmm0
+        1u64 => a.xmm1
+        2u64 => a.xmm2
+        3u64 => a.xmm3
+        _ => a.arg(index)
+    }
+    std.f64.from_bits(bits)
+}
+
+// ---------------------------------------------------------------------------
+// Caller-owned state (`Win32T3CryptoSec3State`)
+// ---------------------------------------------------------------------------
+
+/// Owned runtime state for all 15 DLLs in slot `0xA3`. Zero process-global
+/// slots and zero new TLS slots; call `.destroy()` / `.destroy_with_host()`
+/// when done (idempotent).
+pub struct Win32T3CryptoSec3State {
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    pub destroyed: bool
+    pub heap: win32_rt_base.GuestHeap
+    pub iid_sec_info_va: u64
+    pub com_depth: u32
+
+    // aclui.dll
+    pub next_aclui_handle: u32
+    pub aclui_pages: Map<u64, SecurityPageRecord>
+
+    // authz.dll
+    pub next_authz_handle: u32
+    pub authz_rms: Map<u64, AuthzRm>
+    pub authz_ctxs: Map<u64, AuthzClientCtx>
+    pub authz_cached: Map<u64, u32>
+    pub authz_audits: Map<u64, u32>
+
+    // cryptxml.dll
+    pub xml_docs: Map<u64, XmlDocMeta>
+    pub xml_sigs: Map<u64, XmlSigMeta>
+    pub xml_alg_entries: Vec<XmlAlgEntry>
+
+    // scardsvr.dll
+    pub scard_initialized: bool
+    pub scard_svchost_globals: u64
+
+    // dssenh.dll
+    pub next_dss_handle: u32
+    pub dss_provs: Map<u64, DssProvider>
+    pub dss_hashes: Map<u64, DssHash>
+    pub dss_keys: Map<u64, DssKey>
+
+    // cryptowinrt.dll
+    pub vtables_ready: bool
+    pub vtable_vas: Vec<u64>
+    pub com_slot_map: Vec<u32>
+    pub next_com_obj_id: u32
+    pub next_async_id: u32
+    pub cwinrt_live_count: u32
+    pub com_objects: Map<u32, ComObj>
+    pub com_ifaces: Map<u64, IfaceEntry>
+    pub com_obj_iids: Map<u32, Vec<Guid>>
+    pub cwinrt_bufs: Map<u32, CwinrtBuf>
+    pub cwinrt_hashes: Map<u32, CwinrtHash>
+    pub cwinrt_hprovs: Map<u32, Digest>
+    pub cwinrt_asyncs: Map<u32, CwinrtAsyncBool>
+
+    // samlib.dll
+    pub sam_initialized: bool
+    pub sam_computer_name: str
+    pub sam_domains: Vec<SamDomain>
+    pub sam_handles: Map<u64, SamObject>
+    pub next_sam_handle: u32
+
+    // winbio.dll
+    pub next_bio_session: u32
+    pub next_bio_framework: u32
+    pub bio_sessions: Map<u32, BioSession>
+    pub bio_frameworks: Set<u32>
+    pub bio_ngc_sessions: Set<u64>
+    pub winbio_master_key: Vec<u8>
+}
+
+/// Construct a new `Win32T3CryptoSec3State` at default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn new() -> Win32T3CryptoSec3State
+    needs { port_guest_mem.GuestMemSys }
+    fails { StateError }
+{
+    Win32T3CryptoSec3State.new()?
+}
+
+/// Construct a new `Win32T3CryptoSec3State` at default `(DISPATCH_BASE, DISPATCH_STRIDE)`,
+/// materializing the 16-byte `aclui.dll!IID_ISecurityInformation` `.DataPtr` block.
+pub fn Win32T3CryptoSec3State.new() -> Win32T3CryptoSec3State
+    needs { port_guest_mem.GuestMemSys }
+    fails { StateError }
+{
+    Win32T3CryptoSec3State.with_band(DISPATCH_BASE, DISPATCH_STRIDE)?
+}
+
+/// Construct a new `Win32T3CryptoSec3State` bound to an explicit `(base, stride)`.
+pub fn Win32T3CryptoSec3State.with_band(
+    base: u64,
+    stride: u64,
+) -> Win32T3CryptoSec3State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    let heap = try {
+        win32_rt_base.GuestHeap.create(0u32, INITIAL_HEAP_BYTES, 0u64)?
+    } catch {
+        e => fail .Heap(e)
+    }
+    let .Ok(iid_va) = (try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, 16u64)) else {
+        let _ = (try heap.destroy()).is_ok()
+        fail .OutOfMemory
+    }
+    wr_guid(iid_va, IID_ISECURITY_INFORMATION)
+    Win32T3CryptoSec3State {
+        dispatch_base: base
+        dispatch_stride: stride
+        destroyed: false
+        heap: move heap
+        iid_sec_info_va: iid_va
+        com_depth: 0u32
+
+        next_aclui_handle: 0xAC10_0001u32
+        aclui_pages: Map.new()
+
+        next_authz_handle: 0x0A07_0001u32
+        authz_rms: Map.new()
+        authz_ctxs: Map.new()
+        authz_cached: Map.new()
+        authz_audits: Map.new()
+
+        xml_docs: Map.new()
+        xml_sigs: Map.new()
+        xml_alg_entries: []
+
+        scard_initialized: false
+        scard_svchost_globals: 0u64
+
+        next_dss_handle: 0x00D5_0001u32
+        dss_provs: Map.new()
+        dss_hashes: Map.new()
+        dss_keys: Map.new()
+
+        vtables_ready: false
+        vtable_vas: []
+        com_slot_map: []
+        next_com_obj_id: 1u32
+        next_async_id: 1u32
+        cwinrt_live_count: 0u32
+        com_objects: Map.new()
+        com_ifaces: Map.new()
+        com_obj_iids: Map.new()
+        cwinrt_bufs: Map.new()
+        cwinrt_hashes: Map.new()
+        cwinrt_hprovs: Map.new()
+        cwinrt_asyncs: Map.new()
+
+        sam_initialized: false
+        sam_computer_name: "WORKSTATION"
+        sam_domains: []
+        sam_handles: Map.new()
+        next_sam_handle: 0x5341_4D01u32
+
+        next_bio_session: 0x5742_0001u32
+        next_bio_framework: 0x5746_0001u32
+        bio_sessions: Map.new()
+        bio_frameworks: Set.new()
+        bio_ngc_sessions: Set.new()
+        winbio_master_key: []
+    }
+}
+
+/// Idempotently release all retained `BcryptAppleFfi` hash handles, wipe the
+/// ephemeral `winbio` master key, release retained external COM pointers via
+/// `CryptoSec3Host`, clear maps, and destroy the owned `GuestHeap`.
+pub fn Win32T3CryptoSec3State.destroy_with_host(
+    mut st: Win32T3CryptoSec3State,
+) needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host } {
+    if st.destroyed { return }
+    st.destroyed = true
+
+    // Release retained aclui ISecurityInformation COM pointers.
+    let page_keys = clone_u64_keys(st.aclui_pages.keys_view())
+    for i in 0u64..page_keys.len() {
+        if st.aclui_pages.remove(page_keys[i]) is .Some(rec) {
+            if rec.psi_va != 0u64 {
+                let _ = call_com_vtable(rec.psi_va, 2u64, 0u64, 0u64, 0u64)
+            }
+        }
+    }
+
+    // Destroy live dssenh CommonCrypto hash handles and wipe RC4 key buffers.
+    let dh_keys = clone_u64_keys(st.dss_hashes.keys_view())
+    for i in 0u64..dh_keys.len() {
+        if st.dss_hashes.remove(dh_keys[i]) is .Some(h) {
+            crypto_hash_destroy(h.shim_handle)
+        }
+    }
+    let dk_keys = clone_u64_keys(st.dss_keys.keys_view())
+    for i in 0u64..dk_keys.len() {
+        if st.dss_keys.remove(dk_keys[i]) is .Some(k0) {
+            let k = move k0
+            if k.rc4_key.len() > 0u64 {
+                win32_bcrypt.secure_zero(mut k.rc4_key.view_of_mut())
+            }
+            if k.rc4_state.len() > 0u64 {
+                win32_bcrypt.secure_zero(mut k.rc4_state.view_of_mut())
+            }
+        }
+    }
+    st.dss_provs = Map.new()
+
+    // Destroy live cryptowinrt CommonCrypto hash handles and async handlers.
+    let ch_keys = clone_u32_keys(st.cwinrt_hashes.keys_view())
+    for i in 0u64..ch_keys.len() {
+        if st.cwinrt_hashes.remove(ch_keys[i]) is .Some(ch) {
+            crypto_hash_destroy(ch.shim_handle)
+        }
+    }
+    let ca_keys = clone_u32_keys(st.cwinrt_asyncs.keys_view())
+    for i in 0u64..ca_keys.len() {
+        if st.cwinrt_asyncs.remove(ca_keys[i]) is .Some(ab) {
+            if ab.handler_va != 0u64 {
+                let _ = call_com_vtable(ab.handler_va, 2u64, 0u64, 0u64, 0u64)
+            }
+        }
+    }
+
+    // Wipe ephemeral winbio master key.
+    if st.winbio_master_key.len() > 0u64 {
+        win32_bcrypt.secure_zero(mut st.winbio_master_key.view_of_mut())
+        st.winbio_master_key = []
+    }
+
+    st.authz_rms = Map.new()
+    st.authz_ctxs = Map.new()
+    st.authz_cached = Map.new()
+    st.authz_audits = Map.new()
+    st.xml_docs = Map.new()
+    st.xml_sigs = Map.new()
+    st.xml_alg_entries = []
+    st.vtable_vas = []
+    st.com_slot_map = []
+    st.vtables_ready = false
+    st.cwinrt_live_count = 0u32
+    st.com_objects = Map.new()
+    st.com_ifaces = Map.new()
+    st.com_obj_iids = Map.new()
+    st.cwinrt_bufs = Map.new()
+    st.cwinrt_hprovs = Map.new()
+    st.sam_domains = []
+    st.sam_handles = Map.new()
+    st.sam_initialized = false
+    st.bio_sessions = Map.new()
+    st.bio_frameworks = Set.new()
+    st.bio_ngc_sessions = Set.new()
+    st.iid_sec_info_va = 0u64
+
+    let _ = (try st.heap.destroy()).is_ok()
+}
+
+/// Idempotent destroy under `CryptoSec3Host.Unavailable`.
+pub fn Win32T3CryptoSec3State.destroy(
+    mut st: Win32T3CryptoSec3State,
+) needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    provide { CryptoSec3Host.Unavailable } {
+        st.destroy_with_host()
+    }
+}
+
+/// Allocate a non-zero `0x00`-top-byte handle from a `u32` cursor.
+pub fn next_u32_handle(cur: u32, start: u32) -> (u64, u32) {
+    let h = if cur == 0u32 { start } else { cur }
+    let nxt = wrapping_add_u32(h, 1u32)
+    let nxt2 = if nxt == 0u32 { start } else { nxt }
+    (h.to_u64(), nxt2)
+}

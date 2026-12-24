@@ -1,0 +1,591 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/msasn1.rs.
+// Adapted from Wine 11.23 dlls/msasn1/ and include/msasn1.h, and
+// Wine 12.0-rc2 dlls/msasn1/msasn1.spec (LGPL-2.1-or-later;
+// Copyright the Wine project authors).
+
+/// `msasn1.dll` PER bit-level primitives (`165..292`), comparison/integer/free
+/// helpers (`292..315`), and top-level `dispatch_msasn1` (`127..315`).
+namespace win32_t3_crypto_sec_3
+
+// ---------------------------------------------------------------------------
+// PER bit-level primitives (`165..292`)
+// ---------------------------------------------------------------------------
+
+priv fn asn1_per_enc_align(mut st: Win32T3CryptoSec3State, enc: u64) -> bool
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if enc == 0u64 || is_opaque_asn1(enc) || !accessible_bytes(enc, ASN1_ENC_SIZE, true) {
+        return false
+    }
+    let bit = rd_u32(enc + ASN1_OFF_BIT)
+    if bit >= 8u32 {
+        wr_i32(enc + ASN1_OFF_ERR, ASN1_ERR_CORRUPT)
+        return false
+    }
+    if bit != 0u32 {
+        if !asn1_enc_ensure_raw(mut st, enc, 1u64) { return false }
+        let buf = rd_u64(enc + ASN1_OFF_BUF)
+        let new_pos = rd_u64(enc + ASN1_OFF_POS) + 1u64
+        wr_u32(enc + ASN1_OFF_BIT, 0u32)
+        wr_u64(enc + ASN1_OFF_POS, new_pos)
+        wr_u32(enc + ASN1_OFF_LEN, low_u32(new_pos - buf))
+    }
+    true
+}
+
+priv fn asn1_per_dec_align(dec: u64) -> bool
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if dec == 0u64 || is_opaque_asn1(dec) || !accessible_bytes(dec, ASN1_DEC_SIZE, true) {
+        return false
+    }
+    let bit = rd_u32(dec + ASN1_OFF_BIT)
+    if bit >= 8u32 {
+        wr_i32(dec + ASN1_OFF_ERR, ASN1_ERR_CORRUPT)
+        return false
+    }
+    if bit != 0u32 {
+        if asn1_dec_remaining_raw(dec) == 0u64 { return false }
+        let buf = rd_u64(dec + ASN1_OFF_BUF)
+        let new_pos = rd_u64(dec + ASN1_OFF_POS) + 1u64
+        wr_u32(dec + ASN1_OFF_BIT, 0u32)
+        wr_u64(dec + ASN1_OFF_POS, new_pos)
+        wr_u32(dec + ASN1_OFF_LEN, low_u32(new_pos - buf))
+    }
+    true
+}
+
+priv fn asn1_per_enc_bit(mut st: Win32T3CryptoSec3State, enc: u64, val: u32) -> bool
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if !asn1_enc_ensure_raw(mut st, enc, 1u64) { return false }
+    let bit = rd_u32(enc + ASN1_OFF_BIT)
+    if bit >= 8u32 {
+        wr_i32(enc + ASN1_OFF_ERR, ASN1_ERR_CORRUPT)
+        return false
+    }
+    let buf = rd_u64(enc + ASN1_OFF_BUF)
+    let pos = rd_u64(enc + ASN1_OFF_POS)
+    if !accessible_bytes(pos, 1u64, true) { return false }
+    let cur = if bit == 0u32 { 0u8 } else { rd_u8(pos) }
+    let mask = 1u8 << low_u8((7u32 - bit).to_u64())
+    wr_u8(pos, if val != 0u32 { cur | mask } else { cur & (mask ^ 0xFFu8) })
+    let nb = bit + 1u32
+    if nb >= 8u32 {
+        let new_pos = pos + 1u64
+        wr_u32(enc + ASN1_OFF_BIT, 0u32)
+        wr_u64(enc + ASN1_OFF_POS, new_pos)
+        wr_u32(enc + ASN1_OFF_LEN, low_u32(new_pos - buf))
+    } else {
+        wr_u32(enc + ASN1_OFF_BIT, nb)
+    }
+    true
+}
+
+priv fn asn1_per_dec_bit_val(dec: u64) -> Option<u32>
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if asn1_dec_remaining_raw(dec) == 0u64 || !accessible_bytes(dec, ASN1_DEC_SIZE, true) {
+        return .None
+    }
+    let bit = rd_u32(dec + ASN1_OFF_BIT)
+    if bit >= 8u32 {
+        wr_i32(dec + ASN1_OFF_ERR, ASN1_ERR_CORRUPT)
+        return .None
+    }
+    let buf = rd_u64(dec + ASN1_OFF_BUF)
+    let pos = rd_u64(dec + ASN1_OFF_POS)
+    if !accessible_bytes(pos, 1u64, false) { return .None }
+    let b = rd_u8(pos)
+    let out_bit = ((b >> low_u8((7u32 - bit).to_u64())) & 1u8).to_u32()
+    let nb = bit + 1u32
+    if nb >= 8u32 {
+        let new_pos = pos + 1u64
+        wr_u32(dec + ASN1_OFF_BIT, 0u32)
+        wr_u64(dec + ASN1_OFF_POS, new_pos)
+        wr_u32(dec + ASN1_OFF_LEN, low_u32(new_pos - buf))
+    } else {
+        wr_u32(dec + ASN1_OFF_BIT, nb)
+    }
+    .Some(out_bit)
+}
+
+priv fn asn1_per_dec_bits(dec: u64, nbits: u32, out_va: u64) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let n = nbits.to_u64()
+    if n == 0u64 { return 1u64 }
+    let nbytes = (n + 7u64) / 8u64
+    if !accessible_bytes(out_va, nbytes, true) { return 0u64 }
+    wr_zero(out_va, nbytes)
+    for i in 0u64..n {
+        let .Some(bit) = asn1_per_dec_bit_val(dec) else { return 0u64 }
+        if bit != 0u32 {
+            let va = out_va + i / 8u64
+            let mask = 1u8 << low_u8(7u64 - (i % 8u64))
+            wr_u8(va, rd_u8(va) | mask)
+        }
+    }
+    1u64
+}
+
+priv fn asn1_per_enc_bits(
+    mut st: Win32T3CryptoSec3State,
+    enc: u64,
+    nbits: u32,
+    val_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    let n = nbits.to_u64()
+    if n == 0u64 { return 1u64 }
+    let nbytes = (n + 7u64) / 8u64
+    if !accessible_bytes(val_va, nbytes, false) { return 0u64 }
+    for i in 0u64..n {
+        let b = rd_u8(val_va + i / 8u64)
+        let bit = ((b >> low_u8(7u64 - (i % 8u64))) & 1u8).to_u32()
+        if !asn1_per_enc_bit(mut st, enc, bit) { return 0u64 }
+    }
+    1u64
+}
+
+// ---------------------------------------------------------------------------
+// Comparison, integer, and free utilities (`292..315`)
+// ---------------------------------------------------------------------------
+
+priv fn asn1_lenval_free(mut st: Win32T3CryptoSec3State, va: u64) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if accessible_bytes(va, ASN1_LENVAL_SIZE, true) {
+        let p = rd_u64(va + 8u64)
+        asn1_free_ptr(mut st, p)
+        asn1_write_lenval(va, 0u32, 0u64)
+    }
+    0u64
+}
+
+priv fn asn1_ptr_free(mut st: Win32T3CryptoSec3State, va: u64) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if accessible_bytes(va, 8u64, true) {
+        asn1_free_ptr(mut st, rd_u64(va))
+        wr_u64(va, 0u64)
+    }
+    0u64
+}
+
+priv fn asn1_octet_cmp(a_va: u64, b_va: u64) -> i32
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if a_va == 0u64 || b_va == 0u64 { return if a_va == b_va { 0i32 } else { 1i32 } }
+    if !accessible_bytes(a_va, ASN1_LENVAL_SIZE, false) || !accessible_bytes(b_va, ASN1_LENVAL_SIZE, false) {
+        return 1i32
+    }
+    let la = rd_u32(a_va)
+    let lb = rd_u32(b_va)
+    if la != lb { return if la < lb { -1i32 } else { 1i32 } }
+    if la == 0u32 { return 0i32 }
+    let pa = rd_u64(a_va + 8u64)
+    let pb = rd_u64(b_va + 8u64)
+    if pa == 0u64 || pb == 0u64 {
+        return if pa == pb { 0i32 } else if pa == 0u64 { -1i32 } else { 1i32 }
+    }
+    let n = la.to_u64()
+    if !accessible_bytes(pa, n, false) || !accessible_bytes(pb, n, false) { return 1i32 }
+    let sa = rd_bytes(pa, n)
+    let sb = rd_bytes(pb, n)
+    bytes_cmp(sa.view_of(), sb.view_of())
+}
+
+priv fn asn1_bitstring_cmp(a_va: u64, b_va: u64, ignore_zero: i32) -> i32
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if a_va == 0u64 || b_va == 0u64 { return if a_va == b_va { 0i32 } else { 1i32 } }
+    if !accessible_bytes(a_va, ASN1_LENVAL_SIZE, false) || !accessible_bytes(b_va, ASN1_LENVAL_SIZE, false) {
+        return 1i32
+    }
+    let pa = rd_u64(a_va + 8u64)
+    let pb = rd_u64(b_va + 8u64)
+    let la = if ignore_zero != 0i32 { asn1_trimmed_bit_len(pa, rd_u32(a_va)) } else { rd_u32(a_va) }
+    let lb = if ignore_zero != 0i32 { asn1_trimmed_bit_len(pb, rd_u32(b_va)) } else { rd_u32(b_va) }
+    if la != lb { return if la < lb { -1i32 } else { 1i32 } }
+    if la == 0u32 { return 0i32 }
+    if pa == 0u64 || pb == 0u64 {
+        return if pa == pb { 0i32 } else if pa == 0u64 { -1i32 } else { 1i32 }
+    }
+    let nbytes = (la.to_u64() + 7u64) / 8u64
+    if !accessible_bytes(pa, nbytes, false) || !accessible_bytes(pb, nbytes, false) { return 1i32 }
+    let sa = rd_bytes(pa, nbytes)
+    let sb = rd_bytes(pb, nbytes)
+    bytes_cmp(sa.view_of(), sb.view_of())
+}
+
+priv fn asn1_char16_cmp(a_va: u64, b_va: u64) -> i32
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if a_va == 0u64 || b_va == 0u64 { return if a_va == b_va { 0i32 } else { 1i32 } }
+    if !accessible_bytes(a_va, ASN1_LENVAL_SIZE, false) || !accessible_bytes(b_va, ASN1_LENVAL_SIZE, false) {
+        return 1i32
+    }
+    let la = rd_u32(a_va)
+    let lb = rd_u32(b_va)
+    if la != lb { return if la < lb { -1i32 } else { 1i32 } }
+    if la == 0u32 { return 0i32 }
+    let pa = rd_u64(a_va + 8u64)
+    let pb = rd_u64(b_va + 8u64)
+    if pa == 0u64 || pb == 0u64 {
+        return if pa == pb { 0i32 } else if pa == 0u64 { -1i32 } else { 1i32 }
+    }
+    let n = la.to_u64()
+    if !accessible_units(pa, n, 2u64, false) || !accessible_units(pb, n, 2u64, false) { return 1i32 }
+    for i in 0u64..n {
+        let ca = rd_u16(pa + i * 2u64)
+        let cb = rd_u16(pb + i * 2u64)
+        if ca != cb { return if ca < cb { -1i32 } else { 1i32 } }
+    }
+    0i32
+}
+
+priv fn asn1_char32_cmp(a_va: u64, b_va: u64) -> i32
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if a_va == 0u64 || b_va == 0u64 { return if a_va == b_va { 0i32 } else { 1i32 } }
+    if !accessible_bytes(a_va, ASN1_LENVAL_SIZE, false) || !accessible_bytes(b_va, ASN1_LENVAL_SIZE, false) {
+        return 1i32
+    }
+    let la = rd_u32(a_va)
+    let lb = rd_u32(b_va)
+    if la != lb { return if la < lb { -1i32 } else { 1i32 } }
+    if la == 0u32 { return 0i32 }
+    let pa = rd_u64(a_va + 8u64)
+    let pb = rd_u64(b_va + 8u64)
+    if pa == 0u64 || pb == 0u64 {
+        return if pa == pb { 0i32 } else if pa == 0u64 { -1i32 } else { 1i32 }
+    }
+    let n = la.to_u64()
+    if !accessible_units(pa, n, 4u64, false) || !accessible_units(pb, n, 4u64, false) { return 1i32 }
+    for i in 0u64..n {
+        let ca = rd_u32(pa + i * 4u64)
+        let cb = rd_u32(pb + i * 4u64)
+        if ca != cb { return if ca < cb { -1i32 } else { 1i32 } }
+    }
+    0i32
+}
+
+priv fn asn1_read_intx(va: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    if !accessible_bytes(va, ASN1_LENVAL_SIZE, false) { return [] }
+    let n = rd_u32(va).to_u64()
+    let p = rd_u64(va + 8u64)
+    if n == 0u64 || !accessible_bytes(p, n, false) { return [] }
+    rd_bytes(p, n)
+}
+
+priv fn asn1_intx2i32(va: u64) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    let raw = asn1_read_intx(va)
+    if raw.is_empty() { return 0i32 }
+    let .Some(v) = decode_signed_i64(raw.view_of()) else { return 0i32 }
+    low_u32(v.cast_unsigned()).cast_signed()
+}
+
+priv fn asn1_intx2u32(va: u64) -> u32 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    let raw = asn1_read_intx(va)
+    if raw.is_empty() { return 0u32 }
+    let .Some(v) = decode_unsigned_u64(raw.view_of()) else { return 0u32 }
+    low_u32(v)
+}
+
+priv fn asn1_intx_store(
+    mut st: Win32T3CryptoSec3State,
+    dst_va: u64,
+    bytes: [u8],
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    if !accessible_bytes(dst_va, ASN1_LENVAL_SIZE, true) { return 0u64 }
+    let p = alloc_guest_bytes(mut st, bytes)
+    if p != 0u64 {
+        asn1_write_lenval(dst_va, low_u32(bytes.len()), p)
+    }
+    0u64
+}
+
+priv fn asn1_read_wstr_units(addr: u64) -> Vec<u16>
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let out: Vec<u16> = []
+    if addr == 0u64 || !accessible_bytes(addr, 2u64, false) { return move out }
+    let i: u64 = 0u64
+    while i < MAX_GUEST_STR_LEN {
+        let .Some(va) = checked_add64(addr, i * 2u64) else { break }
+        if !accessible_bytes(va, 2u64, false) { break }
+        let ch = rd_u16(va)
+        if ch == 0u16 { break }
+        out.push(ch)
+        i += 1u64
+    }
+    move out
+}
+
+priv fn asn1_oid2_cmp(a_va: u64, b_va: u64) -> i32
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if a_va == 0u64 || b_va == 0u64 { return if a_va == b_va { 0i32 } else { 1i32 } }
+    if !accessible_bytes(a_va, ASN1_OID2_SIZE, false) || !accessible_bytes(b_va, ASN1_OID2_SIZE, false) {
+        return 1i32
+    }
+    let ca = min64(rd_u16(a_va).to_u64(), 16u64)
+    let cb = min64(rd_u16(b_va).to_u64(), 16u64)
+    let n = min64(ca, cb)
+    for i in 0u64..n {
+        let va = rd_u32(a_va + 4u64 + i * 4u64)
+        let vb = rd_u32(b_va + 4u64 + i * 4u64)
+        if va != vb { return if va < vb { -1i32 } else { 1i32 } }
+    }
+    if ca < cb { -1i32 } else if ca > cb { 1i32 } else { 0i32 }
+}
+
+priv fn asn1_oid_cmp(a_va: u64, b_va: u64) -> i32
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if a_va == 0u64 || b_va == 0u64 { return if a_va == b_va { 0i32 } else { 1i32 } }
+    if !accessible_bytes(a_va, 8u64, false) || !accessible_bytes(b_va, 8u64, false) { return 1i32 }
+    let pa = rd_u64(a_va)
+    let pb = rd_u64(b_va)
+    let steps: u32 = 0u32
+    while pa != 0u64 && pb != 0u64 && steps < MAX_ASN1_OID_NODES {
+        if !accessible_bytes(pa, ASN1_OIDNODE_SIZE, false) || !accessible_bytes(pb, ASN1_OIDNODE_SIZE, false) {
+            return 1i32
+        }
+        let va = rd_u32(pa + 8u64)
+        let vb = rd_u32(pb + 8u64)
+        if va != vb { return if va < vb { -1i32 } else { 1i32 } }
+        pa = rd_u64(pa)
+        pb = rd_u64(pb)
+        steps += 1u32
+    }
+    if pa == 0u64 && pb == 0u64 { 0i32 } else if pa == 0u64 { -1i32 } else { 1i32 }
+}
+
+priv fn asn1_utctime_cmp(a_va: u64, b_va: u64) -> i32
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if a_va == 0u64 || b_va == 0u64 { return if a_va == b_va { 0i32 } else { 1i32 } }
+    if !accessible_bytes(a_va, ASN1_UTCTIME_SIZE, false) || !accessible_bytes(b_va, ASN1_UTCTIME_SIZE, false) {
+        return 1i32
+    }
+    for i in 0u64..6u64 {
+        let va = rd_u8(a_va + i)
+        let vb = rd_u8(b_va + i)
+        if va != vb { return if va < vb { -1i32 } else { 1i32 } }
+    }
+    0i32
+}
+
+priv fn asn1_gentime_cmp(a_va: u64, b_va: u64) -> i32
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if a_va == 0u64 || b_va == 0u64 { return if a_va == b_va { 0i32 } else { 1i32 } }
+    if !accessible_bytes(a_va, ASN1_GENTIME_SIZE, false) || !accessible_bytes(b_va, ASN1_GENTIME_SIZE, false) {
+        return 1i32
+    }
+    let ya = rd_u16(a_va)
+    let yb = rd_u16(b_va)
+    if ya != yb { return if ya < yb { -1i32 } else { 1i32 } }
+    for i in 2u64..7u64 {
+        let va = rd_u8(a_va + i)
+        let vb = rd_u8(b_va + i)
+        if va != vb { return if va < vb { -1i32 } else { 1i32 } }
+    }
+    let ma = rd_u16(a_va + 8u64)
+    let mb = rd_u16(b_va + 8u64)
+    if ma < mb { -1i32 } else if ma > mb { 1i32 } else { 0i32 }
+}
+
+priv fn dispatch_msasn1_util(
+    mut st: Win32T3CryptoSec3State,
+    id: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    match id {
+        292u32 => ret_i32(asn1_bitstring_cmp(a.rcx, a.rdx, low_u32(a.r8).cast_signed()))
+        293u32 => ret_i32(asn1_char16_cmp(a.rcx, a.rdx))
+        294u32 | 296u32 | 301u32 => asn1_lenval_free(mut st, a.rcx)
+        295u32 => ret_i32(asn1_char32_cmp(a.rcx, a.rdx))
+        297u32 => ret_i32(asn1_gentime_cmp(a.rcx, a.rdx))
+        298u32 => ret_i32(asn1_intx2i32(a.rcx))
+        299u32 => ret_u32(asn1_intx2u32(a.rcx))
+        300u32 => {
+            let va = asn1_intx2i32(a.rdx).cast_unsigned()
+            let vb = asn1_intx2i32(a.r8).cast_unsigned()
+            let res = wrapping_add_u32(va, vb).cast_signed()
+            let bytes = encode_signed_i32_bytes(res)
+            asn1_intx_store(mut st, a.rcx, bytes.view_of())
+        }
+        302u32 => {
+            let bytes = encode_unsigned_u32_bytes(low_u32(a.rdx))
+            asn1_intx_store(mut st, a.rcx, bytes.view_of())
+        }
+        303u32 => {
+            let va = asn1_intx2i32(a.rdx).cast_unsigned()
+            let vb = asn1_intx2i32(a.r8).cast_unsigned()
+            let res = wrapping_sub_u64(va.to_u64(), vb.to_u64())
+            let bytes = encode_signed_i32_bytes(low_u32(res).cast_signed())
+            asn1_intx_store(mut st, a.rcx, bytes.view_of())
+        }
+        304u32 => {
+            if a.rcx == 0u64 { return 0u64 }
+            let raw = asn1_read_intx(a.rcx)
+            if raw.is_empty() { return 1u64 }
+            let i: u64 = 0u64
+            while i + 1u64 < raw.len() && raw[i] == 0u8 {
+                i += 1u64
+            }
+            raw.len() - i
+        }
+        305u32 => {
+            if a.rcx == 0u64 { return 0u64 }
+            let raw = asn1_read_intx(a.rcx)
+            if raw.is_empty() { return 1u64 }
+            if (raw[0u64] & 0x80u8) != 0u8 { return 0u64 }
+            match decode_unsigned_u64(raw.view_of()) {
+                .Some(n) => ret_bool(n <= 0xFFFF_FFFFu64)
+                .None => 0u64
+            }
+        }
+        306u32 => ret_i32(asn1_oid2_cmp(a.rcx, a.rdx))
+        307u32 => ret_i32(asn1_oid_cmp(a.rcx, a.rdx))
+        308u32 => ret_i32(asn1_octet_cmp(a.rcx, a.rdx))
+        309u32 => ret_i32(asn1_utctime_cmp(a.rcx, a.rdx))
+        310u32 => {
+            if a.rcx == 0u64 || a.rdx == 0u64 {
+                return ret_i32(if a.rcx == a.rdx { 0i32 } else { 1i32 })
+            }
+            if !accessible_bytes(a.rcx, 8u64, false) || !accessible_bytes(a.rdx, 8u64, false) {
+                return ret_i32(1i32)
+            }
+            let sa = asn1_read_wstr_units(rd_u64(a.rcx))
+            let sb = asn1_read_wstr_units(rd_u64(a.rdx))
+            let n = min64(sa.len(), sb.len())
+            for i in 0u64..n {
+                if sa[i] != sb[i] { return ret_i32(if sa[i] < sb[i] { -1i32 } else { 1i32 }) }
+            }
+            ret_i32(if sa.len() < sb.len() { -1i32 } else if sa.len() > sb.len() { 1i32 } else { 0i32 })
+        }
+        311u32 | 312u32 | 314u32 => asn1_ptr_free(mut st, a.rcx)
+        _ => {
+            // 313: ASN1ztcharstring_cmp
+            if a.rcx == 0u64 || a.rdx == 0u64 {
+                return ret_i32(if a.rcx == a.rdx { 0i32 } else { 1i32 })
+            }
+            if !accessible_bytes(a.rcx, 8u64, false) || !accessible_bytes(a.rdx, 8u64, false) {
+                return ret_i32(1i32)
+            }
+            let sa = asn1_read_cstr_bytes(rd_u64(a.rcx)) ?? []
+            let sb = asn1_read_cstr_bytes(rd_u64(a.rdx)) ?? []
+            ret_i32(bytes_cmp(sa.view_of(), sb.view_of()))
+        }
+    }
+}
+
+/// Dispatch `msasn1.dll` slots `127..315` (`188` exports).
+pub fn dispatch_msasn1(
+    mut st: Win32T3CryptoSec3State,
+    id: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    if id < 165u32 {
+        return dispatch_msasn1_ber(mut st, id, a)
+    }
+    if id < 240u32 {
+        return match id {
+            165u32 | 176u32 => ret_bool(asn1_per_dec_align(a.rcx))
+            166u32 => {
+                if !accessible_bytes(a.rdx, 4u64, true) { return 0u64 }
+                let .Some(bit) = asn1_per_dec_bit_val(a.rcx) else { return 0u64 }
+                wr_u32(a.rdx, bit)
+                1u64
+            }
+            167u32 => asn1_per_dec_bits(a.rcx, low_u32(a.rdx), a.r8)
+            168u32 => {
+                if !accessible_bytes(a.rdx, 1u64, true) { return 0u64 }
+                let .Some(bit) = asn1_per_dec_bit_val(a.rcx) else { return 0u64 }
+                wr_u8(a.rdx, low_u8(bit.to_u64()))
+                1u64
+            }
+            174u32 => {
+                if !accessible_bytes(a.rdx, 8u64, true) { return 0u64 }
+                let .Some((len, _)) = asn1_dec_len(a.rcx) else { return 0u64 }
+                let .Some(bytes) = asn1_dec_take(a.rcx, len.to_u64()) else { return 0u64 }
+                let .Some(v) = decode_real_double(bytes.view_of()) else { return 0u64 }
+                wr_f64(a.rdx, v)
+                1u64
+            }
+            216u32 => {
+                let n = low_u32(a.rdx)
+                let i: u32 = 0u32
+                while i < n {
+                    if asn1_per_dec_bit_val(a.rcx).is_none() { return 0u64 }
+                    i += 1u32
+                }
+                1u64
+            }
+            _ => {
+                asn1_dec_set_err(a.rcx, ASN1_ERR_NYI)
+                0u64
+            }
+        }
+    }
+    if id < 291u32 {
+        return match id {
+            240u32 | 254u32 => ret_bool(asn1_per_enc_align(mut st, a.rcx))
+            241u32 => ret_bool(asn1_per_enc_bit(mut st, a.rcx, low_u32(a.rdx)))
+            243u32 => {
+                let nbits = low_u32(a.rdx)
+                if nbits > 32u32 {
+                    asn1_enc_set_err(a.rcx, ASN1_ERR_BADARGS)
+                    return 0u64
+                }
+                let val = low_u32(a.r8)
+                let k: u32 = 0u32
+                while k < nbits {
+                    let shift = nbits - 1u32 - k
+                    if !asn1_per_enc_bit(mut st, a.rcx, (val >> shift) & 1u32) { return 0u64 }
+                    k += 1u32
+                }
+                1u64
+            }
+            244u32 => asn1_per_enc_bits(mut st, a.rcx, low_u32(a.rdx), a.r8)
+            245u32 => ret_bool(asn1_per_enc_bit(mut st, a.rcx, if low_u8(a.rdx) != 0u8 { 1u32 } else { 0u32 }))
+            251u32 => {
+                if a.rcx == 0u64 { return 0u64 }
+                let body = encode_real_double(a.f64_at(1u64))
+                let hdr = std.bytes.Bytes.with_capacity(6u64)
+                push_ber_len(mut hdr, low_u32(body.len()))
+                let hv = std.bytes.Bytes.into_vec(move hdr)
+                if !asn1_enc_put_bytes(mut st, a.rcx, hv.view_of()) { return 0u64 }
+                ret_bool(asn1_enc_put_bytes(mut st, a.rcx, body.view_of()))
+            }
+            278u32 => {
+                if !asn1_per_enc_align(mut st, a.rcx) { return 0u64 }
+                let n = low_u32(a.rdx).to_u64()
+                if n == 0u64 { return 1u64 }
+                if !accessible_bytes(a.r8, n, false) { return 0u64 }
+                let raw = rd_bytes(a.r8, n)
+                ret_bool(asn1_enc_put_bytes(mut st, a.rcx, raw.view_of()))
+            }
+            279u32 => asn1_remove_zero_bits(a.rcx, a.rdx)
+            290u32 => {
+                let n = low_u32(a.rdx)
+                let i: u32 = 0u32
+                while i < n {
+                    if !asn1_per_enc_bit(mut st, a.rcx, 0u32) { return 0u64 }
+                    i += 1u32
+                }
+                1u64
+            }
+            _ => {
+                asn1_enc_set_err(a.rcx, ASN1_ERR_NYI)
+                0u64
+            }
+        }
+    }
+    if id == 291u32 { return 0u64 }
+    dispatch_msasn1_util(mut st, id, a)
+}

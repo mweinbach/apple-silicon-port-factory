@@ -1,0 +1,1330 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/msasn1.rs.
+// Adapted from Wine 11.23 dlls/msasn1/ and include/msasn1.h, and
+// Wine 12.0-rc2 dlls/msasn1/msasn1.spec (LGPL-2.1-or-later;
+// Copyright the Wine project authors).
+
+/// Remaining `188` `msasn1.dll` exports (slots `127..315`) not already
+/// registered by `win32-crypt-extra` (`86` entries skipped with zero overlap):
+/// `38` BER/CER encoders and decoders (`127..165`), `7` real + `68` NYI
+/// `ASN1PERDec*` (`165..240`), `10` real + `41` NYI `ASN1PEREnc*` (`240..291`),
+/// `ASN1PERFreeSeqOf` (`291`), and `23` comparison/integer/free helpers
+/// (`292..315`).
+///
+/// Opaque `0x35`-top-byte handles allocated by `win32-crypt-extra` are never
+/// dereferenced; they are routed through `CryptoSec3Host.asn1_*` (fail-closed
+/// when `CryptoSec3Host.Unavailable`).
+namespace win32_t3_crypto_sec_3
+
+priv const ASN1_ERR_EOD: i32 = -1002i32
+priv const ASN1_ERR_CORRUPT: i32 = -1003i32
+priv const ASN1_ERR_LARGE: i32 = -1004i32
+priv const ASN1_ERR_MEMORY: i32 = -1006i32
+priv const ASN1_ERR_OVERFLOW: i32 = -1007i32
+priv const ASN1_ERR_BADARGS: i32 = -1009i32
+priv const ASN1_ERR_BADREAL: i32 = -1010i32
+priv const ASN1_ERR_BADTAG: i32 = -1011i32
+priv const ASN1_ERR_NYI: i32 = -1052i32
+
+priv const ASN1ENCODE_SETBUFFER: u32 = 0x0000_0008u32
+priv const ASN1ENCODE_ALLOCATEBUFFER: u32 = 0x0000_0010u32
+
+// Win64 Asn1Encoding (64 B) / Asn1Decoding (56 B) field offsets (#pragma pack(8))
+priv const ASN1_ENC_SIZE: u64 = 64u64
+priv const ASN1_DEC_SIZE: u64 = 56u64
+priv const ASN1_OFF_BUF: u64 = 16u64
+priv const ASN1_OFF_SIZE: u64 = 24u64
+priv const ASN1_OFF_LEN: u64 = 28u64
+priv const ASN1_OFF_ERR: u64 = 32u64
+priv const ASN1_OFF_BIT: u64 = 36u64
+priv const ASN1_OFF_POS: u64 = 40u64
+priv const ASN1_ENC_OFF_FLAGS: u64 = 56u64
+
+// Asn1LenVal (16 B), Asn1EncodedOid (16 B), Asn1OidNode (16 B), Asn1Oid2 (68 B)
+priv const ASN1_LENVAL_SIZE: u64 = 16u64
+priv const ASN1_EOID_SIZE: u64 = 16u64
+priv const ASN1_OIDNODE_SIZE: u64 = 16u64
+priv const ASN1_OID2_SIZE: u64 = 68u64
+priv const ASN1_UTCTIME_SIZE: u64 = 10u64
+priv const ASN1_GENTIME_SIZE: u64 = 14u64
+
+priv const MAX_ASN1_DEPTH: u32 = 64u32
+priv const MAX_ASN1_OID_NODES: u32 = 4096u32
+priv const MAX_ASN1_ALLOC: u64 = 0x4000_0000u64
+
+// ---------------------------------------------------------------------------
+// Opaque handle guard & Win64 encoder/decoder buffer helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_opaque_asn1(ptr: u64) -> bool {
+    ptr != 0u64 && ((ptr >> 56u64) == CRYPTEXTRA_ASN1_TOP_BYTE.to_u64())
+}
+
+priv fn asn1_enc_set_err(enc: u64, err: i32) needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    if enc == 0u64 { return }
+    if is_opaque_asn1(enc) {
+        CryptoSec3Host.asn1_enc_set_error(enc, err)
+        return
+    }
+    if accessible_bytes(enc, ASN1_ENC_SIZE, true) {
+        wr_i32(enc + ASN1_OFF_ERR, err)
+    }
+}
+
+priv fn asn1_dec_set_err(dec: u64, err: i32) needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    if dec == 0u64 { return }
+    if is_opaque_asn1(dec) {
+        CryptoSec3Host.asn1_dec_set_error(dec, err)
+        return
+    }
+    if accessible_bytes(dec, ASN1_DEC_SIZE, true) {
+        wr_i32(dec + ASN1_OFF_ERR, err)
+    }
+}
+
+priv fn asn1_free_ptr(
+    mut st: Win32T3CryptoSec3State,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    if ptr == 0u64 { return }
+    if state_heap_free(mut st, ptr) { return }
+    if CryptoSec3Host.asn1_free(ptr) { return }
+    let _ = CryptoSec3Host.process_heap_free(ptr)
+}
+
+priv fn asn1_next_pow2_cap(req: u64) -> Option<u64> {
+    if req > MAX_ASN1_ALLOC { return .None }
+    let cap: u64 = 256u64
+    while cap < req {
+        if cap > (MAX_ASN1_ALLOC / 2u64) { return .Some(MAX_ASN1_ALLOC) }
+        cap = cap * 2u64
+    }
+    .Some(cap)
+}
+
+priv fn asn1_enc_ensure_raw(
+    mut st: Win32T3CryptoSec3State,
+    enc: u64,
+    need: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    if enc == 0u64 || is_opaque_asn1(enc) || !accessible_bytes(enc, ASN1_ENC_SIZE, true) {
+        return false
+    }
+    let buf = rd_u64(enc + ASN1_OFF_BUF)
+    let size = rd_u32(enc + ASN1_OFF_SIZE).to_u64()
+    let pos = rd_u64(enc + ASN1_OFF_POS)
+    let flags = rd_u32(enc + ASN1_ENC_OFF_FLAGS)
+    let used = if buf == 0u64 || pos <= buf { 0u64 } else { pos - buf }
+    let .Some(req) = checked_add64(used, need) else {
+        wr_i32(enc + ASN1_OFF_ERR, ASN1_ERR_OVERFLOW)
+        return false
+    }
+    if req > 0xFFFF_FFFFu64 {
+        wr_i32(enc + ASN1_OFF_ERR, ASN1_ERR_OVERFLOW)
+        return false
+    }
+    if buf != 0u64 && size >= req {
+        return true
+    }
+    if (flags & ASN1ENCODE_SETBUFFER) != 0u32 && buf != 0u64 {
+        wr_i32(enc + ASN1_OFF_ERR, ASN1_ERR_OVERFLOW)
+        return false
+    }
+    let .Some(new_cap) = asn1_next_pow2_cap(req) else {
+        wr_i32(enc + ASN1_OFF_ERR, ASN1_ERR_OVERFLOW)
+        return false
+    }
+    let new_buf = if buf == 0u64 {
+        state_heap_alloc(mut st, new_cap, true)
+    } else if st.heap.validate(buf) {
+        state_heap_realloc(mut st, buf, new_cap, true)
+    } else {
+        let copy_len = min64(used, size)
+        if copy_len > 0u64 && !accessible_bytes(buf, copy_len, false) {
+            0u64
+        } else {
+            let nb = state_heap_alloc(mut st, new_cap, true)
+            if nb != 0u64 && copy_len > 0u64 {
+                let prev = rd_bytes(buf, copy_len)
+                wr_bytes(nb, prev.view_of())
+            }
+            nb
+        }
+    }
+    if new_buf == 0u64 {
+        wr_i32(enc + ASN1_OFF_ERR, ASN1_ERR_MEMORY)
+        return false
+    }
+    wr_u64(enc + ASN1_OFF_BUF, new_buf)
+    wr_u64(enc + ASN1_OFF_POS, new_buf + used)
+    wr_u32(enc + ASN1_OFF_SIZE, low_u32(new_cap))
+    wr_u32(enc + ASN1_ENC_OFF_FLAGS, flags | ASN1ENCODE_ALLOCATEBUFFER)
+    true
+}
+
+priv fn asn1_enc_put_bytes(
+    mut st: Win32T3CryptoSec3State,
+    enc: u64,
+    data: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    if enc == 0u64 { return false }
+    if is_opaque_asn1(enc) {
+        return CryptoSec3Host.asn1_enc_append(enc, data)
+    }
+    if !asn1_enc_ensure_raw(mut st, enc, data.len()) { return false }
+    if data.len() == 0u64 { return true }
+    let buf = rd_u64(enc + ASN1_OFF_BUF)
+    let pos = rd_u64(enc + ASN1_OFF_POS)
+    if !accessible_bytes(pos, data.len(), true) {
+        wr_i32(enc + ASN1_OFF_ERR, ASN1_ERR_MEMORY)
+        return false
+    }
+    wr_bytes(pos, data)
+    let new_pos = pos + data.len()
+    wr_u64(enc + ASN1_OFF_POS, new_pos)
+    wr_u32(enc + ASN1_OFF_LEN, low_u32(new_pos - buf))
+    true
+}
+
+priv fn asn1_dec_remaining_raw(dec: u64) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if dec == 0u64 || is_opaque_asn1(dec) || !accessible_bytes(dec, ASN1_DEC_SIZE, false) {
+        return 0u64
+    }
+    let buf = rd_u64(dec + ASN1_OFF_BUF)
+    let size = rd_u32(dec + ASN1_OFF_SIZE).to_u64()
+    let pos = rd_u64(dec + ASN1_OFF_POS)
+    if buf == 0u64 || pos < buf { return 0u64 }
+    let off = pos - buf
+    if off >= size { 0u64 } else { size - off }
+}
+
+priv fn asn1_dec_take(dec: u64, n: u64) -> Option<Vec<u8>>
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if dec == 0u64 { return .None }
+    if is_opaque_asn1(dec) {
+        if n == 0u64 { return .Some([]) }
+        if n > 0xFFFF_FFFFu64 {
+            CryptoSec3Host.asn1_dec_set_error(dec, ASN1_ERR_EOD)
+            return .None
+        }
+        return CryptoSec3Host.asn1_dec_take(dec, low_u32(n))
+    }
+    if !accessible_bytes(dec, ASN1_DEC_SIZE, true) { return .None }
+    if asn1_dec_remaining_raw(dec) < n {
+        wr_i32(dec + ASN1_OFF_ERR, ASN1_ERR_EOD)
+        return .None
+    }
+    if n == 0u64 { return .Some([]) }
+    let buf = rd_u64(dec + ASN1_OFF_BUF)
+    let pos = rd_u64(dec + ASN1_OFF_POS)
+    if !accessible_bytes(pos, n, false) {
+        wr_i32(dec + ASN1_OFF_ERR, ASN1_ERR_EOD)
+        return .None
+    }
+    let out = rd_bytes(pos, n)
+    let new_pos = pos + n
+    wr_u64(dec + ASN1_OFF_POS, new_pos)
+    wr_u32(dec + ASN1_OFF_LEN, low_u32(new_pos - buf))
+    .Some(move out)
+}
+
+priv fn asn1_dec_take_byte(dec: u64) -> Option<u8>
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let .Some(v) = asn1_dec_take(dec, 1u64) else { return .None }
+    if v.len() == 0u64 { .None } else { .Some(v[0u64]) }
+}
+
+priv fn asn1_dec_peek(dec: u64, n: u64) -> Option<Vec<u8>>
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if dec == 0u64 { return .None }
+    if is_opaque_asn1(dec) {
+        if n == 0u64 { return .Some([]) }
+        if n > 0xFFFF_FFFFu64 { return .None }
+        return CryptoSec3Host.asn1_dec_peek(dec, low_u32(n))
+    }
+    if asn1_dec_remaining_raw(dec) < n { return .None }
+    if n == 0u64 { return .Some([]) }
+    let pos = rd_u64(dec + ASN1_OFF_POS)
+    if !accessible_bytes(pos, n, false) { return .None }
+    .Some(rd_bytes(pos, n))
+}
+
+priv fn asn1_read_cstr_bytes(addr: u64) -> Option<Vec<u8>>
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if addr == 0u64 || !accessible_bytes(addr, 1u64, false) { return .None }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < MAX_GUEST_STR_LEN {
+        let .Some(va) = checked_add64(addr, i) else { break }
+        if !accessible_bytes(va, 1u64, false) { break }
+        let b = rd_u8(va)
+        if b == 0u8 { break }
+        out.push_byte(b)
+        i += 1u64
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+// ---------------------------------------------------------------------------
+// Pure BER tag/length, OID, integer, and IEEE 754 REAL codecs
+// ---------------------------------------------------------------------------
+
+priv fn push_ber_tag(mut out: std.bytes.Bytes, tag: u32) {
+    if tag <= 0xFFu32 && (tag & 0x1Fu32) != 0x1Fu32 {
+        out.push_byte(low_u8(tag.to_u64()))
+        return
+    }
+    let class_bits = low_u8(((tag >> 24u32) & 0xE0u32).to_u64())
+    let num = tag & 0x1FFF_FFFFu32
+    if num < 31u32 {
+        out.push_byte(class_bits | low_u8(num.to_u64()))
+        return
+    }
+    out.push_byte(class_bits | 0x1Fu8)
+    let tmp: [u8; 5] = [0u8, 0u8, 0u8, 0u8, 0u8]
+    let n: u64 = 0u64
+    let v = num
+    tmp[n] = low_u8((v & 0x7Fu32).to_u64())
+    n += 1u64
+    v = v >> 7u32
+    while v > 0u32 && n < 5u64 {
+        tmp[n] = low_u8((v & 0x7Fu32).to_u64()) | 0x80u8
+        n += 1u64
+        v = v >> 7u32
+    }
+    let k: u64 = n
+    while k > 0u64 {
+        k -= 1u64
+        out.push_byte(tmp[k])
+    }
+}
+
+priv fn push_ber_len(mut out: std.bytes.Bytes, len: u32) {
+    if len < 0x80u32 {
+        out.push_byte(low_u8(len.to_u64()))
+    } else if len <= 0xFFu32 {
+        out.push_byte(0x81u8)
+        out.push_byte(low_u8(len.to_u64()))
+    } else if len <= 0xFFFFu32 {
+        out.push_byte(0x82u8)
+        out.push_u16_be(low_u16(len.to_u64()))
+    } else if len <= 0xFF_FFFFu32 {
+        out.push_byte(0x83u8)
+        out.push_u24_be(len)
+    } else {
+        out.push_byte(0x84u8)
+        out.push_u32_be(len)
+    }
+}
+
+priv fn asn1_enc_tlv(
+    mut st: Win32T3CryptoSec3State,
+    enc: u64,
+    tag: u32,
+    default_tag: u32,
+    body: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    if body.len() > 0xFFFF_FFFFu64 {
+        asn1_enc_set_err(enc, ASN1_ERR_LARGE)
+        return false
+    }
+    let hdr = std.bytes.Bytes.with_capacity(12u64)
+    push_ber_tag(mut hdr, if tag == 0u32 { default_tag } else { tag })
+    push_ber_len(mut hdr, low_u32(body.len()))
+    let hv = std.bytes.Bytes.into_vec(move hdr)
+    if !asn1_enc_put_bytes(mut st, enc, hv.view_of()) { return false }
+    if body.len() == 0u64 { true } else { asn1_enc_put_bytes(mut st, enc, body) }
+}
+
+priv fn asn1_dec_tag(dec: u64) -> Option<u32>
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let .Some(b0) = asn1_dec_take_byte(dec) else { return .None }
+    let num_low = b0 & 0x1Fu8
+    if num_low < 0x1Fu8 {
+        return .Some(b0.to_u32())
+    }
+    let class_bits = (b0 & 0xE0u8).to_u32() << 24u32
+    let num: u32 = 0u32
+    let i: u32 = 0u32
+    while i < 5u32 {
+        let .Some(b) = asn1_dec_take_byte(dec) else { return .None }
+        num = (num << 7u32) | (b & 0x7Fu8).to_u32()
+        if (b & 0x80u8) == 0u8 { break }
+        i += 1u32
+    }
+    .Some(class_bits | num)
+}
+
+priv fn asn1_dec_len(dec: u64) -> Option<(u32, bool)>
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let .Some(b0) = asn1_dec_take_byte(dec) else { return .None }
+    if (b0 & 0x80u8) == 0u8 {
+        return .Some((b0.to_u32(), false))
+    }
+    let n = (b0 & 0x7Fu8).to_u64()
+    if n == 0u64 { return .Some((0u32, true)) }
+    if n > 4u64 {
+        asn1_dec_set_err(dec, ASN1_ERR_LARGE)
+        return .None
+    }
+    let .Some(bytes) = asn1_dec_take(dec, n) else { return .None }
+    let v: u32 = 0u32
+    for i in 0u64..bytes.len() {
+        v = (v << 8u32) | bytes[i].to_u32()
+    }
+    .Some((v, false))
+}
+
+priv fn asn1_dec_expect_tl(dec: u64, expected: u32, default_tag: u32) -> Option<u32>
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let exp = if expected == 0u32 { default_tag } else { expected }
+    let .Some(tag) = asn1_dec_tag(dec) else { return .None }
+    if tag != exp && (tag & 0xDFu32) != (exp & 0xDFu32) {
+        asn1_dec_set_err(dec, ASN1_ERR_BADTAG)
+        return .None
+    }
+    let .Some((len, _indef)) = asn1_dec_len(dec) else { return .None }
+    .Some(len)
+}
+
+priv fn asn1_dec_skip(dec: u64, depth: u32) -> bool
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if depth >= MAX_ASN1_DEPTH {
+        asn1_dec_set_err(dec, ASN1_ERR_CORRUPT)
+        return false
+    }
+    if asn1_dec_tag(dec).is_none() { return false }
+    let .Some((len, indef)) = asn1_dec_len(dec) else { return false }
+    if indef {
+        while true {
+            let .Some(pk) = asn1_dec_peek(dec, 2u64) else { return false }
+            if pk.len() < 2u64 { return false }
+            if pk[0u64] == 0u8 && pk[1u64] == 0u8 {
+                return asn1_dec_take(dec, 2u64).is_some()
+            }
+            if !asn1_dec_skip(dec, depth + 1u32) { return false }
+        }
+    }
+    asn1_dec_take(dec, len.to_u64()).is_some()
+}
+
+priv fn push_base128(mut out: std.bytes.Bytes, val0: u64) {
+    let tmp: [u8; 5] = [0u8, 0u8, 0u8, 0u8, 0u8]
+    let n: u64 = 0u64
+    let v = val0
+    tmp[n] = low_u8(v & 0x7Fu64)
+    n += 1u64
+    v = v >> 7u64
+    while v > 0u64 && n < 5u64 {
+        tmp[n] = low_u8(v & 0x7Fu64) | 0x80u8
+        n += 1u64
+        v = v >> 7u64
+    }
+    let k: u64 = n
+    while k > 0u64 {
+        k -= 1u64
+        out.push_byte(tmp[k])
+    }
+}
+
+priv fn encode_oid_arcs(arcs: [u32]) -> Option<Vec<u8>> {
+    if arcs.len() < 2u64 || arcs[0u64] > 2u32 || (arcs[0u64] < 2u32 && arcs[1u64] >= 40u32) {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    let first = arcs[0u64].to_u64() * 40u64 + arcs[1u64].to_u64()
+    push_base128(mut out, first)
+    for i in 2u64..arcs.len() {
+        push_base128(mut out, arcs[i].to_u64())
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn decode_oid_arcs(bytes: [u8]) -> Option<Vec<u32>> {
+    if bytes.is_empty() { return .None }
+    let arcs: Vec<u32> = []
+    let i: u64 = 0u64
+    let first = true
+    while i < bytes.len() {
+        if bytes[i] == 0x80u8 { return .None }
+        let val: u64 = 0u64
+        let steps: u32 = 0u32
+        while true {
+            if i >= bytes.len() || steps >= 5u32 { return .None }
+            let b = bytes[i]
+            i += 1u64
+            steps += 1u32
+            val = (val << 7u64) | (b & 0x7Fu8).to_u64()
+            if (b & 0x80u8) == 0u8 { break }
+        }
+        if first {
+            first = false
+            if val < 40u64 {
+                arcs.push(0u32)
+                arcs.push(low_u32(val))
+            } else if val < 80u64 {
+                arcs.push(1u32)
+                arcs.push(low_u32(val - 40u64))
+            } else {
+                let rem = val - 80u64
+                if rem > 0xFFFF_FFFFu64 { return .None }
+                arcs.push(2u32)
+                arcs.push(low_u32(rem))
+            }
+        } else {
+            if val > 0xFFFF_FFFFu64 { return .None }
+            arcs.push(low_u32(val))
+        }
+    }
+    .Some(move arcs)
+}
+
+priv fn encode_signed_i32_bytes(v: i32) -> Vec<u8> {
+    let u = v.cast_unsigned()
+    let b: [u8; 4] = [
+        low_u8((u >> 24u32).to_u64())
+        low_u8((u >> 16u32).to_u64())
+        low_u8((u >> 8u32).to_u64())
+        low_u8(u.to_u64())
+    ]
+    let start: u64 = 0u64
+    while start < 3u64 {
+        let a = b[start]
+        let nxt = b[start + 1u64]
+        if (a == 0x00u8 && (nxt & 0x80u8) == 0u8) || (a == 0xFFu8 && (nxt & 0x80u8) != 0u8) {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(4u64 - start)
+    for i in start..4u64 {
+        out.push_byte(b[i])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn encode_unsigned_u32_bytes(v: u32) -> Vec<u8> {
+    let b: [u8; 4] = [
+        low_u8((v >> 24u32).to_u64())
+        low_u8((v >> 16u32).to_u64())
+        low_u8((v >> 8u32).to_u64())
+        low_u8(v.to_u64())
+    ]
+    let start: u64 = 0u64
+    while start < 3u64 && b[start] == 0u8 {
+        start += 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(5u64)
+    if (b[start] & 0x80u8) != 0u8 {
+        out.push_byte(0u8)
+    }
+    for i in start..4u64 {
+        out.push_byte(b[i])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn decode_signed_i64(bytes: [u8]) -> Option<i64> {
+    if bytes.is_empty() || bytes.len() > 8u64 { return .None }
+    let acc: u64 = if (bytes[0u64] & 0x80u8) != 0u8 { std.u64.MAX } else { 0u64 }
+    for i in 0u64..bytes.len() {
+        acc = (acc << 8u64) | bytes[i].to_u64()
+    }
+    .Some(acc.cast_signed())
+}
+
+priv fn decode_unsigned_u64(bytes: [u8]) -> Option<u64> {
+    if bytes.is_empty() { return .None }
+    let start: u64 = if bytes.len() > 1u64 && bytes[0u64] == 0u8 { 1u64 } else { 0u64 }
+    if (bytes.len() - start) > 8u64 { return .None }
+    let v: u64 = 0u64
+    for i in start..bytes.len() {
+        v = (v << 8u64) | bytes[i].to_u64()
+    }
+    .Some(v)
+}
+
+priv fn encode_real_double(val: f64) -> Vec<u8> {
+    let bits = std.f64.to_bits(val)
+    if bits == 0u64 { return [] }
+    if bits == 0x8000_0000_0000_0000u64 { return [0x43u8] }
+    let neg = (bits >> 63u64) != 0u64
+    let raw_exp = ((bits >> 52u64) & 0x7FFu64).to_u32()
+    let mant = bits & 0x000F_FFFF_FFFF_FFFFu64
+    if raw_exp == 0x7FFu32 {
+        if mant == 0u64 {
+            return if neg { [0x41u8] } else { [0x40u8] }
+        }
+        return [0x42u8]
+    }
+    let exp: i32 = if raw_exp == 0u32 {
+        -1074i32
+    } else {
+        mant = mant | (1u64 << 52u64)
+        raw_exp.cast_signed() - 1075i32
+    }
+    while mant != 0u64 && (mant & 1u64) == 0u64 {
+        mant = mant >> 1u64
+        exp += 1i32
+    }
+    let exp_bytes = encode_signed_i32_bytes(exp)
+    let hdr: u8 = if neg { 0xC0u8 } else { 0x80u8 }
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    if exp_bytes.len() == 1u64 {
+        out.push_byte(hdr)
+    } else if exp_bytes.len() == 2u64 {
+        out.push_byte(hdr | 0x01u8)
+    } else if exp_bytes.len() == 3u64 {
+        out.push_byte(hdr | 0x02u8)
+    } else {
+        out.push_byte(hdr | 0x03u8)
+        out.push_byte(low_u8(exp_bytes.len()))
+    }
+    out.push_bytes(exp_bytes.view_of())
+    let mb: [u8; 8] = [
+        low_u8(mant >> 56u64)
+        low_u8(mant >> 48u64)
+        low_u8(mant >> 40u64)
+        low_u8(mant >> 32u64)
+        low_u8(mant >> 24u64)
+        low_u8(mant >> 16u64)
+        low_u8(mant >> 8u64)
+        low_u8(mant)
+    ]
+    let ms: u64 = 0u64
+    while ms < 7u64 && mb[ms] == 0u8 {
+        ms += 1u64
+    }
+    for i in ms..8u64 {
+        out.push_byte(mb[i])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn f64_scale_pow2(v0: f64, e0: i64) -> f64 {
+    if e0 > 2100i64 {
+        return if v0 == 0.0 { 0.0 } else { std.f64.from_bits(0x7FF0_0000_0000_0000u64) }
+    }
+    if e0 < -2200i64 { return 0.0 }
+    let v = v0
+    let e = e0
+    while e > 1023i64 {
+        v = v * std.f64.from_bits(2046u64 << 52u64)
+        e -= 1023i64
+    }
+    while e < -1022i64 {
+        v = v * std.f64.from_bits(1u64 << 52u64)
+        e += 1022i64
+    }
+    let biased = (e + 1023i64).cast_unsigned()
+    v * std.f64.from_bits(biased << 52u64)
+}
+
+priv fn decode_real_double(bytes: [u8]) -> Option<f64> {
+    if bytes.is_empty() { return .Some(0.0) }
+    let hdr = bytes[0u64]
+    if (hdr & 0xC0u8) == 0x40u8 {
+        return match hdr {
+            0x40u8 => .Some(std.f64.from_bits(0x7FF0_0000_0000_0000u64))
+            0x41u8 => .Some(std.f64.from_bits(0xFFF0_0000_0000_0000u64))
+            0x42u8 => .Some(std.f64.from_bits(0x7FF8_0000_0000_0000u64))
+            0x43u8 => .Some(std.f64.from_bits(0x8000_0000_0000_0000u64))
+            _ => .None
+        }
+    }
+    if (hdr & 0x80u8) == 0u8 { return .None }
+    let neg = (hdr & 0x40u8) != 0u8
+    let base_shift: i64 = match (hdr >> 4u8) & 0x03u8 {
+        0u8 => 1i64
+        1u8 => 3i64
+        2u8 => 4i64
+        _ => return .None
+    }
+    let scale = ((hdr >> 2u8) & 0x03u8).to_u64()
+    let (exp_len, exp_off) = match hdr & 0x03u8 {
+        0u8 => (1u64, 1u64)
+        1u8 => (2u64, 1u64)
+        2u8 => (3u64, 1u64)
+        _ => {
+            if bytes.len() < 2u64 { return .None }
+            (bytes[1u64].to_u64(), 2u64)
+        }
+    }
+    if exp_off + exp_len > bytes.len() { return .None }
+    let exp_slice = vec_slice_copy(bytes, exp_off, exp_len)
+    let .Some(exp_raw) = decode_signed_i64(exp_slice.view_of()) else { return .None }
+    let mant_slice = vec_slice_copy(bytes, exp_off + exp_len, bytes.len() - exp_off - exp_len)
+    let .Some(mant_u) = decode_unsigned_u64(mant_slice.view_of()) else { return .None }
+    let scaled_exp: i64 = if exp_raw > 1_000_000i64 {
+        1_000_000i64
+    } else if exp_raw < -1_000_000i64 {
+        -1_000_000i64
+    } else {
+        exp_raw * base_shift + scale.cast_signed()
+    }
+    let v = f64_scale_pow2(mant_u.to_f64(), scaled_exp)
+    .Some(if neg { -v } else { v })
+}
+
+priv fn push_dec2(mut out: std.bytes.Bytes, v: u8) {
+    let m = v % 100u8
+    out.push_byte(48u8 + (m / 10u8))
+    out.push_byte(48u8 + (m % 10u8))
+}
+
+priv fn push_dec4(mut out: std.bytes.Bytes, v: u16) {
+    let m = v % 10000u16
+    out.push_byte(48u8 + low_u8((m / 1000u16).to_u64()))
+    out.push_byte(48u8 + low_u8(((m / 100u16) % 10u16).to_u64()))
+    out.push_byte(48u8 + low_u8(((m / 10u16) % 10u16).to_u64()))
+    out.push_byte(48u8 + low_u8((m % 10u16).to_u64()))
+}
+
+priv fn parse_dec2(bytes: [u8], off: u64) -> Option<u8> {
+    if off + 2u64 > bytes.len() { return .None }
+    let a = bytes[off]
+    let b = bytes[off + 1u64]
+    if a < 48u8 || a > 57u8 || b < 48u8 || b > 57u8 { return .None }
+    .Some((a - 48u8) * 10u8 + (b - 48u8))
+}
+
+priv fn parse_dec4(bytes: [u8], off: u64) -> Option<u16> {
+    let .Some(hi) = parse_dec2(bytes, off) else { return .None }
+    let .Some(lo) = parse_dec2(bytes, off + 2u64) else { return .None }
+    .Some(hi.to_u16() * 100u16 + lo.to_u16())
+}
+
+// ---------------------------------------------------------------------------
+// BER / CER encoder and decoder implementations (`127..165`)
+// ---------------------------------------------------------------------------
+
+priv fn asn1_write_lenval(out_va: u64, len: u32, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    wr_u32(out_va, len)
+    wr_u32(out_va + 4u64, 0u32)
+    wr_u64(out_va + 8u64, ptr)
+}
+
+priv fn asn1_ber_enc_guest_tlv(
+    mut st: Win32T3CryptoSec3State,
+    enc: u64,
+    tag: u32,
+    default_tag: u32,
+    len: u32,
+    val_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    let n = len.to_u64()
+    if n > 0u64 && !accessible_bytes(val_va, n, false) { return 0u64 }
+    let body = if n == 0u64 { [] } else { rd_bytes(val_va, n) }
+    ret_bool(asn1_enc_tlv(mut st, enc, tag, default_tag, body.view_of()))
+}
+
+priv fn asn1_ber_dec_copy_lenval(
+    mut st: Win32T3CryptoSec3State,
+    dec: u64,
+    tag: u32,
+    default_tag: u32,
+    out_va: u64,
+    alloc_empty: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    if !accessible_bytes(out_va, ASN1_LENVAL_SIZE, true) { return 0u64 }
+    let .Some(len) = asn1_dec_expect_tl(dec, tag, default_tag) else { return 0u64 }
+    let .Some(bytes) = asn1_dec_take(dec, len.to_u64()) else { return 0u64 }
+    let p = if bytes.is_empty() && !alloc_empty {
+        0u64
+    } else {
+        alloc_guest_bytes(mut st, bytes.view_of())
+    }
+    if (!bytes.is_empty() || alloc_empty) && p == 0u64 { return 0u64 }
+    asn1_write_lenval(out_va, len, p)
+    1u64
+}
+
+priv fn asn1_ber_dec_bitstring2(dec: u64, tag: u32, out_va: u64) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if dec == 0u64 || is_opaque_asn1(dec) || !accessible_bytes(out_va, ASN1_LENVAL_SIZE, true) {
+        return 0u64
+    }
+    let .Some(len) = asn1_dec_expect_tl(dec, tag, 0x03u32) else { return 0u64 }
+    let n = len.to_u64()
+    if n == 0u64 || asn1_dec_remaining_raw(dec) < n {
+        asn1_dec_set_err(dec, ASN1_ERR_CORRUPT)
+        return 0u64
+    }
+    let buf = rd_u64(dec + ASN1_OFF_BUF)
+    let pos = rd_u64(dec + ASN1_OFF_POS)
+    if !accessible_bytes(pos, n, false) {
+        asn1_dec_set_err(dec, ASN1_ERR_EOD)
+        return 0u64
+    }
+    let unused = rd_u8(pos)
+    if unused > 7u8 || (len == 1u32 && unused != 0u8) {
+        asn1_dec_set_err(dec, ASN1_ERR_CORRUPT)
+        return 0u64
+    }
+    let body_len = len - 1u32
+    let bits_total = body_len.to_u64() * 8u64
+    if bits_total < unused.to_u64() || (bits_total - unused.to_u64()) > 0xFFFF_FFFFu64 {
+        asn1_dec_set_err(dec, ASN1_ERR_LARGE)
+        return 0u64
+    }
+    let new_pos = pos + n
+    wr_u64(dec + ASN1_OFF_POS, new_pos)
+    wr_u32(dec + ASN1_OFF_LEN, low_u32(new_pos - buf))
+    asn1_write_lenval(out_va, low_u32(bits_total - unused.to_u64()), pos + 1u64)
+    1u64
+}
+
+priv fn asn1_ber_dec_octetstring2(dec: u64, tag: u32, out_va: u64) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if dec == 0u64 || is_opaque_asn1(dec) || !accessible_bytes(out_va, ASN1_LENVAL_SIZE, true) {
+        return 0u64
+    }
+    let .Some(len) = asn1_dec_expect_tl(dec, tag, 0x04u32) else { return 0u64 }
+    let n = len.to_u64()
+    if asn1_dec_remaining_raw(dec) < n {
+        asn1_dec_set_err(dec, ASN1_ERR_EOD)
+        return 0u64
+    }
+    let buf = rd_u64(dec + ASN1_OFF_BUF)
+    let pos = rd_u64(dec + ASN1_OFF_POS)
+    let new_pos = pos + n
+    wr_u64(dec + ASN1_OFF_POS, new_pos)
+    wr_u32(dec + ASN1_OFF_LEN, low_u32(new_pos - buf))
+    asn1_write_lenval(out_va, len, pos)
+    1u64
+}
+
+priv fn asn1_ber_dec_char16(
+    mut st: Win32T3CryptoSec3State,
+    dec: u64,
+    tag: u32,
+    out_va: u64,
+    zero_term: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    let out_sz = if zero_term { 8u64 } else { ASN1_LENVAL_SIZE }
+    if !accessible_bytes(out_va, out_sz, true) { return 0u64 }
+    let .Some(len) = asn1_dec_expect_tl(dec, tag, 0x1Eu32) else { return 0u64 }
+    if (len % 2u32) != 0u32 { return 0u64 }
+    let .Some(bytes) = asn1_dec_take(dec, len.to_u64()) else { return 0u64 }
+    let count = bytes.len() / 2u64
+    let alloc_bytes = if zero_term { (count + 1u64) * 2u64 } else { max64(count * 2u64, 2u64) }
+    let p = state_heap_alloc(mut st, alloc_bytes, true)
+    if p == 0u64 { return 0u64 }
+    for i in 0u64..count {
+        let ch = (bytes[i * 2u64].to_u16() << 8u16) | bytes[i * 2u64 + 1u64].to_u16()
+        wr_u16(p + i * 2u64, ch)
+    }
+    if zero_term {
+        wr_u64(out_va, p)
+    } else {
+        asn1_write_lenval(out_va, low_u32(count), p)
+    }
+    1u64
+}
+
+priv fn asn1_ber_dec_char32(
+    mut st: Win32T3CryptoSec3State,
+    dec: u64,
+    tag: u32,
+    out_va: u64,
+    zero_term: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    let out_sz = if zero_term { 8u64 } else { ASN1_LENVAL_SIZE }
+    if !accessible_bytes(out_va, out_sz, true) { return 0u64 }
+    let .Some(len) = asn1_dec_expect_tl(dec, tag, 0x1Cu32) else { return 0u64 }
+    if (len % 4u32) != 0u32 { return 0u64 }
+    let .Some(bytes) = asn1_dec_take(dec, len.to_u64()) else { return 0u64 }
+    let count = bytes.len() / 4u64
+    let alloc_bytes = if zero_term { (count + 1u64) * 4u64 } else { max64(count * 4u64, 4u64) }
+    let p = state_heap_alloc(mut st, alloc_bytes, true)
+    if p == 0u64 { return 0u64 }
+    for i in 0u64..count {
+        let ch = (bytes[i * 4u64].to_u32() << 24u32)
+            | (bytes[i * 4u64 + 1u64].to_u32() << 16u32)
+            | (bytes[i * 4u64 + 2u64].to_u32() << 8u32)
+            | bytes[i * 4u64 + 3u64].to_u32()
+        wr_u32(p + i * 4u64, ch)
+    }
+    if zero_term {
+        wr_u64(out_va, p)
+    } else {
+        asn1_write_lenval(out_va, low_u32(count), p)
+    }
+    1u64
+}
+
+priv fn asn1_ber_dec_zero_char(
+    mut st: Win32T3CryptoSec3State,
+    dec: u64,
+    tag: u32,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    if !accessible_bytes(out_va, 8u64, true) { return 0u64 }
+    let .Some(len) = asn1_dec_expect_tl(dec, tag, 0x16u32) else { return 0u64 }
+    let .Some(bytes) = asn1_dec_take(dec, len.to_u64()) else { return 0u64 }
+    let p = state_heap_alloc(mut st, bytes.len() + 1u64, true)
+    if p == 0u64 { return 0u64 }
+    if !bytes.is_empty() { wr_bytes(p, bytes.view_of()) }
+    wr_u64(out_va, p)
+    1u64
+}
+
+priv fn asn1_ber_dec_double(dec: u64, tag: u32, out_va: u64) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if !accessible_bytes(out_va, 8u64, true) { return 0u64 }
+    let .Some(len) = asn1_dec_expect_tl(dec, tag, 0x09u32) else { return 0u64 }
+    let .Some(bytes) = asn1_dec_take(dec, len.to_u64()) else { return 0u64 }
+    let .Some(v) = decode_real_double(bytes.view_of()) else {
+        asn1_dec_set_err(dec, ASN1_ERR_BADREAL)
+        return 0u64
+    }
+    wr_f64(out_va, v)
+    1u64
+}
+
+priv fn asn1_ber_dec_eoid(
+    mut st: Win32T3CryptoSec3State,
+    dec: u64,
+    tag: u32,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    if !accessible_bytes(out_va, ASN1_EOID_SIZE, true) { return 0u64 }
+    let .Some(len) = asn1_dec_expect_tl(dec, tag, 0x06u32) else { return 0u64 }
+    if len > 0xFFFFu32 {
+        asn1_dec_set_err(dec, ASN1_ERR_LARGE)
+        return 0u64
+    }
+    let .Some(bytes) = asn1_dec_take(dec, len.to_u64()) else { return 0u64 }
+    let p = alloc_guest_bytes(mut st, bytes.view_of())
+    if p == 0u64 { return 0u64 }
+    wr_zero(out_va, ASN1_EOID_SIZE)
+    wr_u16(out_va, low_u16(bytes.len()))
+    wr_u64(out_va + 8u64, p)
+    1u64
+}
+
+priv fn asn1_ber_dec_oid2(dec: u64, tag: u32, out_va: u64) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if !accessible_bytes(out_va, ASN1_OID2_SIZE, true) { return 0u64 }
+    let .Some(len) = asn1_dec_expect_tl(dec, tag, 0x06u32) else { return 0u64 }
+    let .Some(bytes) = asn1_dec_take(dec, len.to_u64()) else { return 0u64 }
+    let .Some(arcs) = decode_oid_arcs(bytes.view_of()) else {
+        asn1_dec_set_err(dec, ASN1_ERR_CORRUPT)
+        return 0u64
+    }
+    if arcs.len() > 16u64 {
+        asn1_dec_set_err(dec, ASN1_ERR_LARGE)
+        return 0u64
+    }
+    wr_zero(out_va, ASN1_OID2_SIZE)
+    wr_u16(out_va, low_u16(arcs.len()))
+    for i in 0u64..arcs.len() {
+        wr_u32(out_va + 4u64 + i * 4u64, arcs[i])
+    }
+    1u64
+}
+
+priv fn asn1_ber_dec_utctime(dec: u64, tag: u32, out_va: u64) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if !accessible_bytes(out_va, ASN1_UTCTIME_SIZE, true) { return 0u64 }
+    let .Some(len) = asn1_dec_expect_tl(dec, tag, 0x17u32) else { return 0u64 }
+    let .Some(bytes) = asn1_dec_take(dec, len.to_u64()) else { return 0u64 }
+    if bytes.len() < 11u64 { return 0u64 }
+    let bv = bytes.view_of()
+    let .Some(yr) = parse_dec2(bv, 0u64) else { return 0u64 }
+    let .Some(mo) = parse_dec2(bv, 2u64) else { return 0u64 }
+    let .Some(dy) = parse_dec2(bv, 4u64) else { return 0u64 }
+    let .Some(hr) = parse_dec2(bv, 6u64) else { return 0u64 }
+    let .Some(mn) = parse_dec2(bv, 8u64) else { return 0u64 }
+    let sc = if bv.len() >= 13u64 { parse_dec2(bv, 10u64) ?? 0u8 } else { 0u8 }
+    wr_u8(out_va, yr)
+    wr_u8(out_va + 1u64, mo)
+    wr_u8(out_va + 2u64, dy)
+    wr_u8(out_va + 3u64, hr)
+    wr_u8(out_va + 4u64, mn)
+    wr_u8(out_va + 5u64, sc)
+    wr_u8(out_va + 6u64, 1u8)
+    wr_u8(out_va + 7u64, 0u8)
+    wr_u16(out_va + 8u64, 0u16)
+    1u64
+}
+
+priv fn asn1_ber_dec_gentime(dec: u64, tag: u32, out_va: u64) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if !accessible_bytes(out_va, ASN1_GENTIME_SIZE, true) { return 0u64 }
+    let .Some(len) = asn1_dec_expect_tl(dec, tag, 0x18u32) else { return 0u64 }
+    let .Some(bytes) = asn1_dec_take(dec, len.to_u64()) else { return 0u64 }
+    if bytes.len() < 13u64 { return 0u64 }
+    let bv = bytes.view_of()
+    let .Some(yr) = parse_dec4(bv, 0u64) else { return 0u64 }
+    let .Some(mo) = parse_dec2(bv, 4u64) else { return 0u64 }
+    let .Some(dy) = parse_dec2(bv, 6u64) else { return 0u64 }
+    let .Some(hr) = parse_dec2(bv, 8u64) else { return 0u64 }
+    let .Some(mn) = parse_dec2(bv, 10u64) else { return 0u64 }
+    let sc = if bv.len() >= 15u64 { parse_dec2(bv, 12u64) ?? 0u8 } else { 0u8 }
+    wr_u16(out_va, yr)
+    wr_u8(out_va + 2u64, mo)
+    wr_u8(out_va + 3u64, dy)
+    wr_u8(out_va + 4u64, hr)
+    wr_u8(out_va + 5u64, mn)
+    wr_u8(out_va + 6u64, sc)
+    wr_u8(out_va + 7u64, 0u8)
+    wr_u16(out_va + 8u64, 0u16)
+    wr_u8(out_va + 10u64, 1u8)
+    wr_u8(out_va + 11u64, 0u8)
+    wr_u16(out_va + 12u64, 0u16)
+    1u64
+}
+
+priv fn asn1_ber_dec_opentype(
+    mut st: Win32T3CryptoSec3State,
+    dec: u64,
+    out_va: u64,
+    copy_buf: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    if dec == 0u64 || is_opaque_asn1(dec) || !accessible_bytes(dec, ASN1_DEC_SIZE, true) {
+        if is_opaque_asn1(dec) { asn1_dec_set_err(dec, ASN1_ERR_BADARGS) }
+        return 0u64
+    }
+    if !accessible_bytes(out_va, ASN1_LENVAL_SIZE, true) { return 0u64 }
+    let start = rd_u64(dec + ASN1_OFF_POS)
+    if !asn1_dec_skip(dec, 0u32) { return 0u64 }
+    let end = rd_u64(dec + ASN1_OFF_POS)
+    let n = if end >= start { end - start } else { 0u64 }
+    if n > 0xFFFF_FFFFu64 {
+        asn1_dec_set_err(dec, ASN1_ERR_LARGE)
+        return 0u64
+    }
+    if copy_buf {
+        let p = state_heap_alloc(mut st, max64(n, 1u64), false)
+        if p == 0u64 { return 0u64 }
+        if n > 0u64 {
+            if !accessible_bytes(start, n, false) { return 0u64 }
+            let raw = rd_bytes(start, n)
+            wr_bytes(p, raw.view_of())
+        }
+        asn1_write_lenval(out_va, low_u32(n), p)
+    } else {
+        asn1_write_lenval(out_va, low_u32(n), start)
+    }
+    1u64
+}
+
+priv fn asn1_ber_dotval2eoid(
+    mut st: Win32T3CryptoSec3State,
+    enc: u64,
+    dot_va: u64,
+    eoid_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    if !accessible_bytes(eoid_va, ASN1_EOID_SIZE, true) { return 0u64 }
+    let .Some(raw) = asn1_read_cstr_bytes(dot_va) else { return 0u64 }
+    if raw.is_empty() {
+        asn1_enc_set_err(enc, ASN1_ERR_CORRUPT)
+        return 0u64
+    }
+    let arcs: Vec<u32> = []
+    let i: u64 = 0u64
+    while true {
+        if i >= raw.len() {
+            asn1_enc_set_err(enc, ASN1_ERR_CORRUPT)
+            return 0u64
+        }
+        let val: u64 = 0u64
+        let digits: u32 = 0u32
+        while i < raw.len() && raw[i] != 46u8 {
+            let b = raw[i]
+            if b < 48u8 || b > 57u8 {
+                asn1_enc_set_err(enc, ASN1_ERR_CORRUPT)
+                return 0u64
+            }
+            val = val * 10u64 + (b - 48u8).to_u64()
+            if val > 0xFFFF_FFFFu64 {
+                asn1_enc_set_err(enc, ASN1_ERR_CORRUPT)
+                return 0u64
+            }
+            digits += 1u32
+            i += 1u64
+        }
+        if digits == 0u32 {
+            asn1_enc_set_err(enc, ASN1_ERR_CORRUPT)
+            return 0u64
+        }
+        arcs.push(low_u32(val))
+        if i >= raw.len() { break }
+        i += 1u64
+    }
+    let .Some(body) = encode_oid_arcs(arcs.view_of()) else {
+        asn1_enc_set_err(enc, ASN1_ERR_CORRUPT)
+        return 0u64
+    }
+    if body.len() > 0xFFFFu64 {
+        asn1_enc_set_err(enc, ASN1_ERR_LARGE)
+        return 0u64
+    }
+    let buf = alloc_guest_bytes(mut st, body.view_of())
+    if buf == 0u64 {
+        asn1_enc_set_err(enc, ASN1_ERR_MEMORY)
+        return 0u64
+    }
+    wr_zero(eoid_va, ASN1_EOID_SIZE)
+    wr_u16(eoid_va, low_u16(body.len()))
+    wr_u64(eoid_va + 8u64, buf)
+    1u64
+}
+
+priv fn asn1_ber_eoid2dotval(
+    mut st: Win32T3CryptoSec3State,
+    dec: u64,
+    eoid_va: u64,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    if !accessible_bytes(eoid_va, ASN1_EOID_SIZE, false) || !accessible_bytes(out_va, 8u64, true) {
+        return 0u64
+    }
+    let len = rd_u16(eoid_va).to_u64()
+    let val_va = rd_u64(eoid_va + 8u64)
+    if len == 0u64 || !accessible_bytes(val_va, len, false) { return 0u64 }
+    let raw = rd_bytes(val_va, len)
+    let .Some(arcs) = decode_oid_arcs(raw.view_of()) else {
+        asn1_dec_set_err(dec, ASN1_ERR_CORRUPT)
+        return 0u64
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..arcs.len() {
+        if i > 0u64 { out.push_byte(46u8) }
+        out.push_u64(arcs[i].to_u64())
+    }
+    out.push_byte(0u8)
+    let v = std.bytes.Bytes.into_vec(move out)
+    let p = alloc_guest_bytes(mut st, v.view_of())
+    if p == 0u64 { return 0u64 }
+    wr_u64(out_va, p)
+    1u64
+}
+
+priv fn asn1_trimmed_bit_len(val_va: u64, blen0: u32) -> u32
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if blen0 == 0u32 || val_va == 0u64 { return blen0 }
+    let nbytes = (blen0.to_u64() + 7u64) / 8u64
+    if !accessible_bytes(val_va, nbytes, false) { return blen0 }
+    let blen = blen0
+    while blen > 0u32 {
+        let bit_idx = (blen - 1u32).to_u64()
+        let b = rd_u8(val_va + bit_idx / 8u64)
+        let shift = low_u8(7u64 - (bit_idx % 8u64))
+        if ((b >> shift) & 1u8) != 0u8 { break }
+        blen -= 1u32
+    }
+    blen
+}
+
+priv fn asn1_remove_zero_bits(p_bit_len: u64, val_va: u64) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if !accessible_bytes(p_bit_len, 4u64, true) { return 0u64 }
+    let blen = rd_u32(p_bit_len)
+    if blen == 0u32 || val_va == 0u64 { return 1u64 }
+    wr_u32(p_bit_len, asn1_trimmed_bit_len(val_va, blen))
+    1u64
+}
+
+priv fn asn1_ber_enc_char16(
+    mut st: Win32T3CryptoSec3State,
+    enc: u64,
+    tag: u32,
+    len: u32,
+    val_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    let n = len.to_u64()
+    if n > 0u64 && !accessible_units(val_va, n, 2u64, false) { return 0u64 }
+    let .Some(total) = checked_mul64(n, 2u64) else { return 0u64 }
+    let out = std.bytes.Bytes.with_capacity(total)
+    for i in 0u64..n {
+        out.push_u16_be(rd_u16(val_va + i * 2u64))
+    }
+    let v = std.bytes.Bytes.into_vec(move out)
+    ret_bool(asn1_enc_tlv(mut st, enc, tag, 0x1Eu32, v.view_of()))
+}
+
+priv fn asn1_ber_enc_char32(
+    mut st: Win32T3CryptoSec3State,
+    enc: u64,
+    tag: u32,
+    len: u32,
+    val_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    let n = len.to_u64()
+    if n > 0u64 && !accessible_units(val_va, n, 4u64, false) { return 0u64 }
+    let .Some(total) = checked_mul64(n, 4u64) else { return 0u64 }
+    let out = std.bytes.Bytes.with_capacity(total)
+    for i in 0u64..n {
+        out.push_u32_be(rd_u32(val_va + i * 4u64))
+    }
+    let v = std.bytes.Bytes.into_vec(move out)
+    ret_bool(asn1_enc_tlv(mut st, enc, tag, 0x1Cu32, v.view_of()))
+}
+
+priv fn asn1_ber_enc_oid2(
+    mut st: Win32T3CryptoSec3State,
+    enc: u64,
+    tag: u32,
+    val_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    if !accessible_bytes(val_va, ASN1_OID2_SIZE, false) { return 0u64 }
+    let count = rd_u16(val_va).to_u64()
+    if count > 16u64 {
+        asn1_enc_set_err(enc, ASN1_ERR_LARGE)
+        return 0u64
+    }
+    let arcs: Vec<u32> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        arcs.push(rd_u32(val_va + 4u64 + i * 4u64))
+    }
+    let .Some(body) = encode_oid_arcs(arcs.view_of()) else {
+        asn1_enc_set_err(enc, ASN1_ERR_CORRUPT)
+        return 0u64
+    }
+    ret_bool(asn1_enc_tlv(mut st, enc, tag, 0x06u32, body.view_of()))
+}
+
+priv fn asn1_ber_enc_utctime(
+    mut st: Win32T3CryptoSec3State,
+    enc: u64,
+    tag: u32,
+    val_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    if !accessible_bytes(val_va, ASN1_UTCTIME_SIZE, false) { return 0u64 }
+    let out = std.bytes.Bytes.with_capacity(13u64)
+    push_dec2(mut out, rd_u8(val_va))
+    push_dec2(mut out, rd_u8(val_va + 1u64))
+    push_dec2(mut out, rd_u8(val_va + 2u64))
+    push_dec2(mut out, rd_u8(val_va + 3u64))
+    push_dec2(mut out, rd_u8(val_va + 4u64))
+    push_dec2(mut out, rd_u8(val_va + 5u64))
+    out.push_byte(90u8)
+    let v = std.bytes.Bytes.into_vec(move out)
+    ret_bool(asn1_enc_tlv(mut st, enc, tag, 0x17u32, v.view_of()))
+}
+
+priv fn asn1_ber_enc_gentime(
+    mut st: Win32T3CryptoSec3State,
+    enc: u64,
+    tag: u32,
+    val_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    if !accessible_bytes(val_va, ASN1_GENTIME_SIZE, false) { return 0u64 }
+    let out = std.bytes.Bytes.with_capacity(15u64)
+    push_dec4(mut out, rd_u16(val_va))
+    push_dec2(mut out, rd_u8(val_va + 2u64))
+    push_dec2(mut out, rd_u8(val_va + 3u64))
+    push_dec2(mut out, rd_u8(val_va + 4u64))
+    push_dec2(mut out, rd_u8(val_va + 5u64))
+    push_dec2(mut out, rd_u8(val_va + 6u64))
+    out.push_byte(90u8)
+    let v = std.bytes.Bytes.into_vec(move out)
+    ret_bool(asn1_enc_tlv(mut st, enc, tag, 0x18u32, v.view_of()))
+}
+
+priv fn dispatch_msasn1_ber(
+    mut st: Win32T3CryptoSec3State,
+    id: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    match id {
+        127u32 => asn1_ber_dec_bitstring2(a.rcx, low_u32(a.rdx), a.r8)
+        128u32 => asn1_ber_dec_char16(mut st, a.rcx, low_u32(a.rdx), a.r8, false)
+        129u32 => asn1_ber_dec_char32(mut st, a.rcx, low_u32(a.rdx), a.r8, false)
+        130u32 => asn1_ber_dec_double(a.rcx, low_u32(a.rdx), a.r8)
+        131u32 => asn1_ber_dec_eoid(mut st, a.rcx, low_u32(a.rdx), a.r8)
+        132u32 => asn1_ber_dec_gentime(a.rcx, low_u32(a.rdx), a.r8)
+        133u32 => asn1_ber_dec_copy_lenval(mut st, a.rcx, low_u32(a.rdx), 0x16u32, a.r8, false)
+        134u32 => asn1_ber_dec_oid2(a.rcx, low_u32(a.rdx), a.r8)
+        135u32 => asn1_ber_dec_octetstring2(a.rcx, low_u32(a.rdx), a.r8)
+        136u32 => asn1_ber_dec_opentype(mut st, a.rcx, a.rdx, true)
+        137u32 => asn1_ber_dec_opentype(mut st, a.rcx, a.rdx, false)
+        138u32 => asn1_ber_dec_copy_lenval(mut st, a.rcx, low_u32(a.rdx), 0x02u32, a.r8, true)
+        139u32 => asn1_ber_dec_utctime(a.rcx, low_u32(a.rdx), a.r8)
+        140u32 => asn1_ber_dec_char16(mut st, a.rcx, low_u32(a.rdx), a.r8, true)
+        141u32 => asn1_ber_dec_char32(mut st, a.rcx, low_u32(a.rdx), a.r8, true)
+        142u32 | 143u32 => asn1_ber_dec_zero_char(mut st, a.rcx, low_u32(a.rdx), a.r8)
+        144u32 => asn1_ber_dotval2eoid(mut st, a.rcx, a.rdx, a.r8)
+        145u32 | 159u32 => asn1_ber_enc_char16(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9)
+        146u32 | 160u32 => asn1_ber_enc_char32(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9)
+        147u32 => {
+            let body = encode_real_double(a.f64_at(2u64))
+            ret_bool(asn1_enc_tlv(mut st, a.rcx, low_u32(a.rdx), 0x09u32, body.view_of()))
+        }
+        148u32 => {
+            if !accessible_bytes(a.r8, ASN1_EOID_SIZE, false) { return 0u64 }
+            asn1_ber_enc_guest_tlv(mut st, a.rcx, low_u32(a.rdx), 0x06u32, rd_u16(a.r8).to_u32(), rd_u64(a.r8 + 8u64))
+        }
+        149u32 | 161u32 => asn1_ber_enc_gentime(mut st, a.rcx, low_u32(a.rdx), a.r8)
+        150u32 | 162u32 => {
+            if !accessible_bytes(a.r8, ASN1_LENVAL_SIZE, false) { return 0u64 }
+            asn1_ber_enc_guest_tlv(mut st, a.rcx, low_u32(a.rdx), 0x16u32, rd_u32(a.r8), rd_u64(a.r8 + 8u64))
+        }
+        151u32 => asn1_ber_enc_oid2(mut st, a.rcx, low_u32(a.rdx), a.r8)
+        152u32 => {
+            if !accessible_bytes(a.rdx, ASN1_LENVAL_SIZE, false) { return 0u64 }
+            let n = rd_u32(a.rdx).to_u64()
+            if n == 0u64 { return 1u64 }
+            let p = rd_u64(a.rdx + 8u64)
+            if !accessible_bytes(p, n, false) { return 0u64 }
+            let raw = rd_bytes(p, n)
+            ret_bool(asn1_enc_put_bytes(mut st, a.rcx, raw.view_of()))
+        }
+        153u32 => asn1_remove_zero_bits(a.rcx, a.rdx)
+        154u32 => {
+            if !accessible_bytes(a.r8, ASN1_LENVAL_SIZE, false) { return 0u64 }
+            let n = rd_u32(a.r8).to_u64()
+            let p = rd_u64(a.r8 + 8u64)
+            let body: Vec<u8> = if n == 0u64 || p == 0u64 {
+                [0u8]
+            } else {
+                if !accessible_bytes(p, n, false) { return 0u64 }
+                rd_bytes(p, n)
+            }
+            ret_bool(asn1_enc_tlv(mut st, a.rcx, low_u32(a.rdx), 0x02u32, body.view_of()))
+        }
+        155u32 | 163u32 => asn1_ber_enc_utctime(mut st, a.rcx, low_u32(a.rdx), a.r8)
+        156u32 | 164u32 => {
+            if a.r8 == 0u64 {
+                return ret_bool(asn1_enc_tlv(mut st, a.rcx, low_u32(a.rdx), 0x16u32, []))
+            }
+            let .Some(raw) = asn1_read_cstr_bytes(a.r8) else { return 0u64 }
+            ret_bool(asn1_enc_tlv(mut st, a.rcx, low_u32(a.rdx), 0x16u32, raw.view_of()))
+        }
+        157u32 => asn1_ber_eoid2dotval(mut st, a.rcx, a.rdx, a.r8)
+        _ => {
+            // 158: ASN1BEREoid_free
+            if accessible_bytes(a.rcx, ASN1_EOID_SIZE, true) {
+                let p = rd_u64(a.rcx + 8u64)
+                if p != 0u64 {
+                    asn1_free_ptr(mut st, p)
+                    wr_u16(a.rcx, 0u16)
+                    wr_u64(a.rcx + 8u64, 0u64)
+                }
+            }
+            0u64
+        }
+    }
+}
+

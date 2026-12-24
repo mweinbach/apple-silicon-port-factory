@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{acledit,aclui,authz,cryptdlg,cryptowinrt,
+// cryptsp,cryptxml,dssenh,gpkcsp,msasn1,msisip,samlib,scardsvr,softpub,winbio}.rs
+// and db/win32_apis.tsv (Wine 11.23 / 12.0-rc2; Copyright 1999 Ian Schmidt,
+// 2001 Travis Michielsen, and the Wine project authors).
+
+/// `win32_t3_crypto_sec_3`: Wave W5 domain bundle 3/3 (slot `0xA3`,
+/// `0xFFFF_4000_A300_0000`, 16 MiB band) covering 100% of remaining missing
+/// `db/win32_apis.tsv` `impl` (`real` + `partial`) exports across 15 Crypto /
+/// PKI / SmartCard / Auth DLLs (`532` total: `465` local `.FnPtr`, `1`
+/// `.DataPtr` [`aclui.dll!IID_ISecurityInformation`], `66` `.Forward` [`24`
+/// `cryptsp.dll` -> `cryptbase.dll`, `22` `gpkcsp.dll` -> `rsaenh.dll`, `20`
+/// `softpub.dll` -> `wintrust.dll`], `59` dual-key fixed ordinals [`39` fn +
+/// `20` forward], `0` ordinal-only, `0` omitted; `39` `cryptsp.dll` `Crypt*`
+/// and `86` `msasn1.dll` entries already registered by `win32-crypt-extra` are
+/// skipped with zero overlap).
+///
+/// Withheld non-`impl` TSV rows:
+/// - `cryptsp.dll!CheckSignatureInFile` (`failing`)
+/// - `cryptsp.dll!SystemFunction035` (`failing`)
+/// - `softpub.dll!DriverFinalPolicy` (`@11`, `failing`)
+/// - `softpub.dll!AddPersonalTrustDBPages` (`@7`, `stub` / `wine12_exports.tsv`)
+///
+/// Strict leaf library (`caps: []`, `ffi: Ffi { symbols: [] }`): zero C/ObjC
+/// sources, zero `libs`/`frameworks`, zero unaudited stdlib crypto/TLS deps, zero
+/// Metal or Objective-C bindings, zero new TLS or process-global slots, dense
+/// `0x00`-top-byte `u32` handle IDs (zero top-byte tag constants),
+/// unaligned-safe `port_guest_mem` (`align 1`), and caller-owned
+/// `Win32T3CryptoSec3State` with idempotent `.destroy()` / `.destroy_with_host()`.
+///
+/// Real cryptographic primitives (CSPRNG, MD5/SHA-1/SHA-256/SHA-384/SHA-512
+/// hash and HMAC, AES-256-CBC, constant-time compare, secure zeroing) delegate
+/// to `win32_bcrypt.BcryptAppleFfi` (Apple `CommonCrypto` / `arc4random_buf`).
+/// Legacy RC4 encryption/decryption in `dssenh.dll` and XMLDSig verification in
+/// `cryptxml.dll` route through fail-closed `pub service CryptoSec3Host`
+/// (default `.Unavailable`, never faking success).
+Package {
+    name: "win32_t3_crypto_sec_3"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "port_bytes" }
+        Dep { name: "ms_cfb" }
+        Dep { name: "win32_abi_core" }
+        Dep { name: "port_guest_mem", allow_ffi: true }
+        Dep { name: "win32_rt_base", allow_ffi: true }
+        Dep { name: "win32_bcrypt", allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: [] }
+}

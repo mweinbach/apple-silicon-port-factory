@@ -1,0 +1,347 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/winbio.rs.
+// Adapted from Wine 11.23 dlls/winbio/ (LGPL-2.1-or-later;
+// Copyright the Wine project authors).
+
+/// `winbio.dll` (`74` exports, slots `391..465`, dual-key ordinals `@1`
+/// `WinBioNotifyPasswordChange` and `@2` `_BioLogonIdentifiedUser`): Windows
+/// Biometric Framework (WBF).
+namespace win32_t3_crypto_sec_3
+
+priv const WINBIO_POOL_SYSTEM: u32 = 1u32
+priv const WINBIO_POOL_PRIVATE: u32 = 2u32
+
+priv const WINBIO_PROP_SAMPLE_HINT: u32 = 1u32
+priv const WINBIO_PROP_EXT_SENSOR_INFO: u32 = 2u32
+priv const WINBIO_PROP_ANTI_SPOOF: u32 = 3u32
+
+priv const WINBIO_SETTING_SOURCE_DEFAULT: u32 = 1u32
+priv const WINBIO_CREDENTIAL_NOT_SET: u32 = 2u32
+
+pub const WINBIO_E_UNSUPPORTED_FACTOR: i32 = -2146861055     // 0x8009_8001
+pub const WINBIO_E_INVALID_UNIT: i32 = -2146861054           // 0x8009_8002
+pub const WINBIO_E_UNKNOWN_ID: i32 = -2146861053             // 0x8009_8003
+pub const WINBIO_E_INVALID_PROPERTY_TYPE: i32 = -2146861004  // 0x8009_8034
+pub const WINBIO_E_INVALID_PROPERTY_ID: i32 = -2146861003    // 0x8009_8035
+pub const WINBIO_E_UNSUPPORTED_PROPERTY: i32 = -2146861002   // 0x8009_8036
+pub const WINBIO_E_DISABLED: i32 = -2146860987               // 0x8009_8045
+
+priv const DEFAULT_BSP_GUID: Guid = guid_from_parts(
+    0x0C580F12u32, 0x2D1Bu16, 0x4449u16,
+    0x90u8, 0x72u8, 0x73u8, 0x15u8, 0x6Bu8, 0x2Fu8, 0x6Cu8, 0x10u8,
+)
+priv const WINBIO_BSP_SCHEMA_SIZE: u64 = 1052u64
+
+@derive(Eq, Show)
+pub struct BioSession {
+    pub factor: u32
+    pub pool_type: u32
+    pub properties: Map<u64, Vec<u8>>
+}
+
+priv fn bio_prop_key(prop_type: u32, prop_id: u32) -> u64 {
+    (prop_type.to_u64() << 32u64) | prop_id.to_u64()
+}
+
+priv fn bio_has_session(st: Win32T3CryptoSec3State, h: u32) -> bool {
+    h != 0u32 && st.bio_sessions.contains(h)
+}
+
+priv fn bio_open_session(
+    mut st: Win32T3CryptoSec3State,
+    factor: u32,
+    pool_type: u32,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec3Host } {
+    if !accessible_bytes(out_va, 4u64, true) { return ret_i32(E_POINTER) }
+    wr_u32(out_va, 0u32)
+    if factor == 0u32 { return ret_i32(WINBIO_E_UNSUPPORTED_FACTOR) }
+    if pool_type != WINBIO_POOL_SYSTEM && pool_type != WINBIO_POOL_PRIVATE {
+        return ret_i32(E_INVALIDARG)
+    }
+    let h = st.next_bio_session
+    let nxt = wrapping_add_u32(h, 1u32)
+    st.next_bio_session = if nxt == 0u32 { 0x5742_0001u32 } else { nxt }
+    st.bio_sessions.insert(h, BioSession { factor, pool_type, properties: Map.new() })
+    wr_u32(out_va, h)
+    ret_i32(S_OK)
+}
+
+priv fn bio_enum_empty(factor: u32, arr_va: u64, cnt_va: u64) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if !accessible_bytes(arr_va, 8u64, true) || !accessible_bytes(cnt_va, 8u64, true) {
+        return ret_i32(E_POINTER)
+    }
+    wr_u64(arr_va, 0u64)
+    wr_u64(cnt_va, 0u64)
+    if factor == 0u32 { return ret_i32(WINBIO_E_UNSUPPORTED_FACTOR) }
+    ret_i32(S_OK)
+}
+
+priv fn bio_enum_bsps(mut st: Win32T3CryptoSec3State, factor: u32, arr_va: u64, cnt_va: u64) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if !accessible_bytes(arr_va, 8u64, true) || !accessible_bytes(cnt_va, 8u64, true) {
+        return ret_i32(E_POINTER)
+    }
+    wr_u64(arr_va, 0u64)
+    wr_u64(cnt_va, 0u64)
+    if factor == 0u32 { return ret_i32(WINBIO_E_UNSUPPORTED_FACTOR) }
+    let ptr = state_heap_alloc(mut st, WINBIO_BSP_SCHEMA_SIZE, true)
+    if ptr == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    wr_u32(ptr, factor)
+    wr_guid(ptr + 4u64, DEFAULT_BSP_GUID)
+    let desc = win32_rt_base.utf8_to_utf16le_z("Windows Biometric Service Provider")
+    let vend = win32_rt_base.utf8_to_utf16le_z("Microsoft Corporation")
+    wr_bytes(ptr + 20u64, desc.view_of())
+    wr_bytes(ptr + 532u64, vend.view_of())
+    wr_u32(ptr + 1044u64, 1u32)
+    wr_u32(ptr + 1048u64, 0u32)
+    wr_u64(arr_va, ptr)
+    wr_u64(cnt_va, 1u64)
+    ret_i32(S_OK)
+}
+
+priv fn bio_get_property(mut st: Win32T3CryptoSec3State, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let h = low_u32(a.rcx)
+    let ptype = low_u32(a.rdx)
+    let pid = low_u32(a.r8)
+    let pbuf_va = a.arg(6u64)
+    let psz_va = a.arg(7u64)
+    if !accessible_bytes(pbuf_va, 8u64, true) || !accessible_bytes(psz_va, 8u64, true) {
+        return ret_i32(E_POINTER)
+    }
+    wr_u64(pbuf_va, 0u64)
+    wr_u64(psz_va, 0u64)
+    let custom_opt: Option<Vec<u8>> = match st.bio_sessions.get_view(h) {
+        .Some(sess) => match sess.properties.get_view(bio_prop_key(ptype, pid)) {
+            .Some(v) => .Some(vec_from_slice(v.view_of()))
+            .None => .None
+        }
+        .None => return ret_i32(E_HANDLE)
+    }
+    if custom_opt is .Some(bytes) {
+        let buf = alloc_guest_bytes(mut st, bytes.view_of())
+        if buf == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+        wr_u64(pbuf_va, buf)
+        wr_u64(psz_va, bytes.len())
+        return ret_i32(S_OK)
+    }
+    match pid {
+        WINBIO_PROP_SAMPLE_HINT => {
+            let buf = state_heap_alloc(mut st, 4u64, true)
+            if buf == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+            wr_u32(buf, 4u32)
+            wr_u64(pbuf_va, buf)
+            wr_u64(psz_va, 4u64)
+            ret_i32(S_OK)
+        }
+        WINBIO_PROP_ANTI_SPOOF => {
+            let buf = state_heap_alloc(mut st, 8u64, true)
+            if buf == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+            wr_u64(pbuf_va, buf)
+            wr_u64(psz_va, 8u64)
+            ret_i32(S_OK)
+        }
+        WINBIO_PROP_EXT_SENSOR_INFO => ret_i32(WINBIO_E_INVALID_UNIT)
+        0u32 => ret_i32(WINBIO_E_INVALID_PROPERTY_ID)
+        _ => ret_i32(WINBIO_E_UNSUPPORTED_PROPERTY)
+    }
+}
+
+priv fn bio_set_property(mut st: Win32T3CryptoSec3State, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    let h = low_u32(a.rcx)
+    let ptype = low_u32(a.rdx)
+    let pid = low_u32(a.r8)
+    let pbuf = a.arg(6u64)
+    let psz = a.arg(7u64)
+    if psz > 0u64 && !accessible_bytes(pbuf, psz, false) { return ret_i32(E_INVALIDARG) }
+    if ptype == 0u32 { return ret_i32(WINBIO_E_INVALID_PROPERTY_TYPE) }
+    if pid == 0u32 { return ret_i32(WINBIO_E_INVALID_PROPERTY_ID) }
+    let .Some(sess0) = st.bio_sessions.remove(h) else { return ret_i32(E_HANDLE) }
+    let sess = move sess0
+    let data = if psz == 0u64 { [] } else { rd_bytes(pbuf, psz) }
+    sess.properties.insert(bio_prop_key(ptype, pid), move data)
+    st.bio_sessions.insert(h, move sess)
+    ret_i32(S_OK)
+}
+
+priv const WINBIO_ENTROPY: [u8; 9] = [
+    0x77u8, 0x69u8, 0x6Eu8, 0x62u8, 0x69u8, 0x6Fu8, 0x2Du8, 0x76u8, 0x31u8, // "winbio-v1"
+]
+
+priv fn bio_protect_data(
+    mut st: Win32T3CryptoSec3State,
+    data_va: u64,
+    data_sz: u64,
+    out_ptr_va: u64,
+    out_sz_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host } {
+    if !accessible_bytes(out_ptr_va, 8u64, true)
+        || !accessible_bytes(out_sz_va, 8u64, true)
+        || (data_sz > 0u64 && !accessible_bytes(data_va, data_sz, false))
+    {
+        return ret_i32(E_INVALIDARG)
+    }
+    let plain = if data_sz == 0u64 { [] } else { rd_bytes(data_va, data_sz) }
+    let enc_opt: Option<Vec<u8>> = match CryptoSec3Host.dpapi_protect("WinBioProtectData", WINBIO_ENTROPY, plain.view_of()) {
+        .Some(v) => .Some(move v)
+        .None => winbio_local_protect(mut st, WINBIO_ENTROPY, plain.view_of())
+    }
+    let .Some(enc) = move enc_opt else { return ret_i32(E_OUTOFMEMORY) }
+    let out = alloc_guest_bytes(mut st, enc.view_of())
+    if out == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    wr_u64(out_ptr_va, out)
+    wr_u64(out_sz_va, enc.len())
+    ret_i32(S_OK)
+}
+
+priv fn bio_unprotect_data(mut st: Win32T3CryptoSec3State, a: Win64Args) -> u64
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host }
+{
+    let blob_va = a.rcx
+    let blob_sz = a.rdx
+    let out_ptr_va = a.r8
+    let out_sz_va = a.r9
+    if blob_va == 0u64
+        || !accessible_bytes(blob_va, blob_sz, false)
+        || !accessible_bytes(out_ptr_va, 8u64, true)
+        || !accessible_bytes(out_sz_va, 8u64, true)
+    {
+        return ret_i32(E_INVALIDARG)
+    }
+    let blob = if blob_sz == 0u64 { [] } else { rd_bytes(blob_va, blob_sz) }
+    let plain_opt: Option<Vec<u8>> = match CryptoSec3Host.dpapi_unprotect(WINBIO_ENTROPY, blob.view_of()) {
+        .Some(v) => .Some(move v)
+        .None => winbio_local_unprotect(st, WINBIO_ENTROPY, blob.view_of())
+    }
+    let .Some(plain) = move plain_opt else { return ret_i32(E_INVALIDARG) }
+    let out = alloc_guest_bytes(mut st, plain.view_of())
+    if out == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    wr_u64(out_ptr_va, out)
+    wr_u64(out_sz_va, plain.len())
+    ret_i32(S_OK)
+}
+
+priv fn bio_get_setting(val_va: u64, src_va: u64) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec3Host }
+{
+    if !accessible_bytes(val_va, 1u64, true) || !accessible_bytes(src_va, 4u64, true) {
+        return ret_i32(E_POINTER)
+    }
+    wr_u8(val_va, 0u8)
+    wr_u32(src_va, WINBIO_SETTING_SOURCE_DEFAULT)
+    ret_i32(S_OK)
+}
+
+/// Dispatch `winbio.dll` slots `391..465`.
+pub fn dispatch_winbio(
+    mut st: Win32T3CryptoSec3State,
+    id: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host } {
+    let sh = low_u32(a.rcx)
+    match id {
+        391u32 | 443u32 | 449u32 | 450u32 | 451u32 | 452u32 | 459u32 => ret_i32(S_OK)
+        392u32 | 393u32 | 394u32 => {
+            if !st.bio_frameworks.contains(sh) { return ret_i32(E_HANDLE) }
+            if low_u32(a.rdx) == 0u32 { ret_i32(WINBIO_E_UNSUPPORTED_FACTOR) } else { ret_i32(S_OK) }
+        }
+        395u32 => if st.bio_frameworks.contains(sh) { ret_i32(S_OK) } else { ret_i32(E_HANDLE) }
+        396u32 => {
+            // WinBioAsyncOpenFramework (out is arg 6)
+            let out_va = a.arg(6u64)
+            if !accessible_bytes(out_va, 4u64, true) { return ret_i32(E_POINTER) }
+            let fh = st.next_bio_framework
+            let nxt = wrapping_add_u32(fh, 1u32)
+            st.next_bio_framework = if nxt == 0u32 { 0x5746_0001u32 } else { nxt }
+            let _ = st.bio_frameworks.insert(fh)
+            wr_u32(out_va, fh)
+            ret_i32(S_OK)
+        }
+        397u32 => bio_open_session(mut st, sh, low_u32(a.rdx), a.arg(12u64))
+        398u32 | 406u32 | 412u32 | 413u32 | 447u32 | 458u32 | 463u32 => {
+            if bio_has_session(st, sh) { ret_i32(S_OK) } else { ret_i32(E_HANDLE) }
+        }
+        401u32 => {
+            if sh != 0u32 && st.bio_frameworks.remove(sh) { ret_i32(S_OK) } else { ret_i32(E_HANDLE) }
+        }
+        402u32 => {
+            if sh != 0u32 && st.bio_sessions.remove(sh).is_some() { ret_i32(S_OK) } else { ret_i32(E_HANDLE) }
+        }
+        415u32 | 416u32 => bio_enum_empty(sh, a.rdx, a.r8)
+        417u32 => {
+            // WinBioEnumEnrollments
+            if !bio_has_session(st, sh) { return ret_i32(E_HANDLE) }
+            let arr_va = a.arg(4u64)
+            let cnt_va = a.arg(5u64)
+            if !accessible_bytes(arr_va, 8u64, true) || !accessible_bytes(cnt_va, 8u64, true) {
+                return ret_i32(E_POINTER)
+            }
+            wr_u64(arr_va, 0u64)
+            wr_u64(cnt_va, 0u64)
+            ret_i32(S_OK)
+        }
+        418u32 => bio_enum_bsps(mut st, sh, a.rdx, a.r8)
+        419u32 => {
+            if a.rcx != 0u64 && !state_heap_free(mut st, a.rcx) {
+                let _ = CryptoSec3Host.process_heap_free(a.rcx)
+            }
+            ret_i32(S_OK)
+        }
+        420u32 => {
+            if !accessible_bytes(a.r8, 4u64, true) { return ret_i32(E_POINTER) }
+            wr_u32(a.r8, WINBIO_CREDENTIAL_NOT_SET)
+            ret_i32(S_OK)
+        }
+        421u32 => if bio_has_session(st, sh) { ret_i32(E_NOTIMPL) } else { ret_i32(E_HANDLE) }
+        422u32 | 423u32 | 427u32 => bio_get_setting(a.rcx, a.rdx)
+        424u32 => {
+            if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+            wr_u32(a.rdx, 0u32)
+            ret_i32(S_OK)
+        }
+        426u32 => {
+            if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+            wr_u64(a.rdx, 0u64)
+            ret_i32(S_OK)
+        }
+        428u32 => {
+            if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+            wr_u32(a.rdx, 0u32)
+            ret_i32(S_OK)
+        }
+        429u32 => bio_get_property(mut st, a)
+        430u32 | 439u32 | 441u32 | 448u32 | 464u32 => ret_i32(E_NOTIMPL)
+        437u32 => if bio_has_session(st, sh) { ret_i32(WINBIO_E_UNKNOWN_ID) } else { ret_i32(E_HANDLE) }
+        440u32 => {
+            if a.rcx != 0u64 && st.bio_ngc_sessions.remove(a.rcx) { ret_i32(S_OK) } else { ret_i32(E_HANDLE) }
+        }
+        442u32 => {
+            if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
+            let (nh, nxt) = next_u32_handle(st.next_bio_session, 0x5742_0001u32)
+            st.next_bio_session = nxt
+            let _ = st.bio_ngc_sessions.insert(nh)
+            wr_u64(a.r8, nh)
+            ret_i32(S_OK)
+        }
+        444u32 => bio_open_session(mut st, sh, low_u32(a.rdx), a.arg(6u64))
+        445u32 => bio_protect_data(mut st, a.r8, a.r9, a.arg(4u64), a.arg(5u64))
+        446u32 => bio_protect_data(mut st, a.r8, a.r9, a.arg(5u64), a.arg(6u64))
+        453u32 | 454u32 => ret_i32(WINBIO_E_DISABLED)
+        455u32 => bio_set_property(mut st, a)
+        457u32 => bio_unprotect_data(mut st, a)
+        460u32 | 461u32 => {
+            if !bio_has_session(st, sh) { return ret_i32(E_HANDLE) }
+            let match_out = a.arg(4u64)
+            if match_out != 0u64 && accessible_bytes(match_out, 1u64, true) { wr_u8(match_out, 0u8) }
+            ret_i32(WINBIO_E_INVALID_UNIT)
+        }
+        _ => if bio_has_session(st, sh) { ret_i32(WINBIO_E_INVALID_UNIT) } else { ret_i32(E_HANDLE) }
+    }
+}

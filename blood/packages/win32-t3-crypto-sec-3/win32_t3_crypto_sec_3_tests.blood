@@ -1,0 +1,1027 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{acledit,aclui,authz,cryptdlg,cryptowinrt,
+// cryptsp,cryptxml,dssenh,gpkcsp,msasn1,msisip,samlib,scardsvr,softpub,winbio}.rs
+// (Wine 11.23 / 12.0-rc2; Copyright the Wine project authors).
+
+/// Unit and integration tests for `win32_t3_crypto_sec_3` (Wave W5 slot `0xA3`,
+/// 15 DLLs, `532` TSV `impl` exports: `465` `.FnPtr`, `1` `.DataPtr`, `66`
+/// `.Forward`, `59` dual-key fixed ordinals).
+namespace win32_t3_crypto_sec_3
+
+// ---------------------------------------------------------------------------
+// Scratch guest-memory & ABI helpers
+// ---------------------------------------------------------------------------
+
+priv fn make_scratch(bytes: u64) -> (win32_rt_base.GuestHeap, u64)
+    needs { port_guest_mem.GuestMemSys }
+    fails { NotFound }
+{
+    let .Ok(h) = try win32_rt_base.GuestHeap.create(0u32, max64(bytes * 2u64, 16384u64), 0u64) else {
+        fail std.NotFound {}
+    }
+    let .Ok(va) = try h.alloc(win32_rt_base.HEAP_ZERO_MEMORY, bytes) else {
+        let _ = (try h.destroy()).is_ok()
+        fail std.NotFound {}
+    }
+    (move h, va)
+}
+
+priv fn salloc(mut h: win32_rt_base.GuestHeap, bytes: u64) -> u64
+    needs { port_guest_mem.GuestMemSys }
+{
+    let .Ok(va) = try h.alloc(win32_rt_base.HEAP_ZERO_MEMORY, max64(bytes, 1u64)) else {
+        assert false
+        return 0u64
+    }
+    va
+}
+
+priv fn put_cstr(mut h: win32_rt_base.GuestHeap, text: str) -> u64
+    needs { port_guest_mem.GuestMemSys }
+{
+    let b = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    b.push_str(text)
+    b.push_byte(0u8)
+    let v = std.bytes.Bytes.into_vec(move b)
+    let va = salloc(mut h, v.len())
+    wr_bytes(va, v.view_of())
+    va
+}
+
+priv fn put_wstr(mut h: win32_rt_base.GuestHeap, text: str) -> u64
+    needs { port_guest_mem.GuestMemSys }
+{
+    let v = win32_rt_base.utf8_to_utf16le_z(text)
+    let va = salloc(mut h, v.len())
+    wr_bytes(va, v.view_of())
+    va
+}
+
+priv fn put_ustr(mut h: win32_rt_base.GuestHeap, text: str) -> u64
+    needs { port_guest_mem.GuestMemSys }
+{
+    let wva = put_wstr(mut h, text)
+    let raw = win32_rt_base.utf8_to_utf16le(text)
+    let uva = salloc(mut h, 16u64)
+    wr_u16(uva, low_u16(raw.len()))
+    wr_u16(uva + 2u64, low_u16(raw.len() + 2u64))
+    wr_u64(uva + 8u64, wva)
+    uva
+}
+
+priv fn put_bytes(mut h: win32_rt_base.GuestHeap, data: [u8]) -> u64
+    needs { port_guest_mem.GuestMemSys }
+{
+    let va = salloc(mut h, max64(data.len(), 1u64))
+    if !data.is_empty() { wr_bytes(va, data) }
+    va
+}
+
+priv fn set_sarg(rsp: u64, idx: u64, val: u64) needs { port_guest_mem.GuestMemSys } {
+    wr_u64(rsp + WIN64_STACK_ARG_OFFSET + (idx - 4u64) * 8u64, val)
+}
+
+priv fn call_fn(
+    mut st: Win32T3CryptoSec3State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    let .Some(r) = dispatch_by_name(mut st, dll, name, a) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn call_fn_host(
+    mut st: Win32T3CryptoSec3State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host } {
+    let .Some(r) = dispatch_by_name_with_host(mut st, dll, name, a) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn call_com(
+    mut st: Win32T3CryptoSec3State,
+    this_va: u64,
+    slot: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host } {
+    let vtbl = rd_u64(this_va)
+    let fn_va = rd_u64(vtbl + slot * 8u64)
+    assert is_dispatch_va(fn_va)
+    let .Some(r) = dispatch_va_with_host(
+        mut st,
+        fn_va,
+        Win64Args.from_host_call(this_va, a0, a1, a2, 0u64),
+    ) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn build_test_cfb(is_msi: bool, with_sig: bool) -> Option<Vec<u8>> {
+    let .Ok(cfb0) = (try ms_cfb.CompoundFile.create(ms_cfb.Buffer.new())) else { return .None }
+    let cfb = move cfb0
+    if is_msi {
+        let clsid = ms_cfb.Uuid.from_bytes_le(CLSID_MSI_DATABASE)
+        if (try cfb.set_storage_clsid("/", clsid)).is_err() { return .None }
+    }
+    if with_sig {
+        let p = msisip_digsig_path()
+        let sig: [u8; 8] = [0x30u8, 0x05u8, 0x02u8, 0x01u8, 0x01u8, 0x05u8, 0x00u8, 0x99u8]
+        if (try cfb.write_stream(p, sig)).is_err() { return .None }
+    }
+    if (try cfb.flush()).is_err() { return .None }
+    .Some(cfb.into_inner().into_vec())
+}
+
+// ---------------------------------------------------------------------------
+// Stateless mock host layer verifying every cross-package hook path
+// ---------------------------------------------------------------------------
+
+priv layer MockHost: CryptoSec3Host {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        is_valid_guest_span(addr, len)
+    }
+    fn call_guest(fn_va: u64, _args: [u64]) -> Option<u64> {
+        if fn_va == 0x1111_2220u64 { return .Some(1u64) } // AddRef
+        if fn_va == 0x1111_2221u64 { return .Some(0u64) } // Release
+        if fn_va == 0x1111_2222u64 { return .Some(0u64) } // GetObjectInformation -> S_OK
+        if fn_va == 0x1111_2223u64 { return .Some(1u64) } // PropertySheetPageCallback
+        .None
+    }
+    fn co_task_mem_alloc(_bytes: u64) -> u64 { 0u64 }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn process_heap_free(_ptr: u64) -> bool { false }
+    fn create_hstring(_text: str) -> u64 fails { HrError } { fail .Hr(E_NOTIMPL) }
+    fn hstring_to_str(_hs: u64) -> Option<str> { .None }
+    fn get_token_user_sid(token_handle: u64) -> Option<Vec<u8>> {
+        if token_handle == 0x77u64 {
+            let subs: [u32; 5] = [21u32, 1u32, 2u32, 3u32, 1001u32]
+            return .Some(encode_sid(NT_AUTHORITY, subs))
+        }
+        .None
+    }
+    fn cert_get_friendly_name_a(_pccert: u64, _buf_va: u64, _cch: u32) -> u32 { 4u32 }
+    fn cert_get_friendly_name_w(_pccert: u64, _buf_va: u64, _cch: u32) -> u32 { 5u32 }
+    fn rsaenh_get_prov_param(
+        h_prov: u64,
+        _dw_param: u32,
+        _pb_data: u64,
+        _pdw_data_len: u64,
+        _dw_flags: u32,
+    ) -> Option<bool> {
+        if h_prov == 0x42u64 { return .Some(true) }
+        if h_prov == 0x99u64 { return .Some(false) }
+        .None
+    }
+    fn dpapi_protect(_descr: str, _entropy: [u8], _plain: [u8]) -> Option<Vec<u8>> { .None }
+    fn dpapi_unprotect(_entropy: [u8], _blob: [u8]) -> Option<Vec<u8>> { .None }
+    fn cryptxml_verify_signature(_sig_va: u64, key_va: u64, _flags: u32) -> i32 {
+        if key_va == 0xBEEFu64 { S_OK } else { E_FAIL }
+    }
+    fn rc4_apply(_key: [u8], _state: [u8], _input: [u8]) -> Option<(Vec<u8>, Vec<u8>)> { .None }
+    fn read_win_file(win_path: str) -> Option<Vec<u8>> {
+        if win_path == r"C:\setup.msi" { return build_test_cfb(true, true) }
+        if win_path == r"C:\nosig.msi" { return build_test_cfb(true, false) }
+        if win_path == r"C:\other.doc" { return build_test_cfb(false, true) }
+        .None
+    }
+    fn computer_name() -> Option<str> { .Some("TESTBOX") }
+    fn current_user_info() -> Option<HostUserInfo> {
+        .Some(HostUserInfo { uid: 501u32, user_name: "alice", full_name: "Alice Example" })
+    }
+    fn asn1_enc_append(_enc: u64, _data: [u8]) -> bool { false }
+    fn asn1_enc_set_error(_enc: u64, _err: i32) {}
+    fn asn1_dec_take(_dec: u64, _len: u32) -> Option<Vec<u8>> { .None }
+    fn asn1_dec_peek(_dec: u64, _len: u32) -> Option<Vec<u8>> { .None }
+    fn asn1_dec_set_error(_dec: u64, _err: i32) {}
+    fn asn1_free(_ptr: u64) -> bool { false }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Registration contract, counts, non-clobbering, and data export
+// ---------------------------------------------------------------------------
+
+test "band bounds counts registration preservation and zero overlap" {
+    assert DISPATCH_BASE == 0xFFFF_4000_A300_0000u64
+    assert BAND_END == 0xFFFF_4000_A400_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 465u64
+    assert DATA_EXPORT_COUNT == 1u64
+    assert FORWARD_COUNT == 66u64
+    assert TOTAL_TSV_EXPORT_COUNT == 532u64
+    assert FN_ORDINAL_COUNT == 39u64
+    assert FWD_ORDINAL_COUNT == 20u64
+    assert ORDINAL_EXPORT_COUNT == 59u64
+    assert COM_METHOD_COUNT == 47u64
+    assert NEW_BUILTIN_DLL_NAMES.len() == 13u64
+    assert SLICE_DLL_NAMES.len() == 15u64
+    assert DISPATCH_END < BAND_END
+
+    assert forward_exports().len() == 66u64
+    assert ordinal_exports().len() == 59u64
+    assert all_internal_dispatch_vas().len() == 47u64
+    assert export_name_by_id(0u32) == .Some("DllMain")
+    assert export_dll_by_id(0u32) == .Some("acledit.dll")
+    assert ordinal_for_id(0u32) == .Some(5u16)
+    assert export_name_by_id(465u32).is_none()
+
+    // Error validation on register_exports_at.
+    let bad_reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut bad_reg, 0u64, 16u64)).is_err()
+    assert (try register_exports_at(mut bad_reg, DISPATCH_BASE, 0u64)).is_err()
+    assert (try register_exports_at(mut bad_reg, std.u64.MAX - 8u64, 16u64)).is_err()
+
+    // Full empty-registry registration writes 590 + 1 = 591 keys.
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let .Ok(st0) = try new() else { assert false; return }
+        let st = move st0
+        let des = data_exports(st)
+        assert des.len() == 1u64
+        assert des[0u64].dll == "aclui.dll"
+        assert des[0u64].name == "IID_ISecurityInformation"
+        assert des[0u64].size == 16u64
+        let iid = rd_guid(des[0u64].va)
+        assert iid == IID_ISECURITY_INFORMATION
+
+        let reg = win32_abi_core.DllRegistry.new()
+        // Pre-seed concrete FnPtr, DataPtr, WineStub, and Forward to test preservation/upgrade.
+        let sentinel_fn = 0xFFFF_4000_0000_1230u64
+        let sentinel_data = 0xFFFF_4000_0000_4560u64
+        reg.register_export("authz.dll", .Name("AuthzAccessCheck"), .FnPtr(sentinel_fn))
+        reg.register_export("aclui.dll", .Name("IID_ISecurityInformation"), .DataPtr(sentinel_data))
+        reg.register_export("scardsvr.dll", .Name("CalaisMain"), .WineStub { module: "scardsvr", key: .Name("CalaisMain"), syscall: false })
+        reg.register_forward("scardsvr.dll", .Name("InitSmartCardService"), "other.dll", .Name("X"))
+        // Simulate win32-crypt-extra ownership of CryptAcquireContextW & ASN1_CreateModule.
+        reg.register_export("cryptsp.dll", .Name("CryptAcquireContextW"), .FnPtr(0xFFFF_4000_1100_0000u64))
+        reg.register_export("msasn1.dll", .Name("ASN1_CreateModule"), .FnPtr(0xFFFF_4000_1100_0010u64))
+
+        let written = register_all_exports(mut reg, st)
+        assert written == 589u64 // 591 - 2 preserved direct concrete entries
+
+        // Concrete entries preserved.
+        let .Ok(r_authz) = (try reg.resolve_detailed("authz.dll", .Name("AuthzAccessCheck"))) else {
+            assert false; return
+        }
+        assert r_authz.target == .FnPtr(sentinel_fn)
+        let .Ok(r_iid) = (try reg.resolve_detailed("aclui.dll", .Name("IID_ISecurityInformation"))) else {
+            assert false; return
+        }
+        assert r_iid.target == .DataPtr(sentinel_data)
+
+        // WineStub & Forward upgraded to slot 0xA3 FnPtr.
+        let .Ok(r_calais) = (try reg.resolve_detailed("scardsvr.dll", .Name("CalaisMain"))) else {
+            assert false; return
+        }
+        assert r_calais.target == .FnPtr(DISPATCH_BASE + 388u64 * DISPATCH_STRIDE)
+        let .Ok(r_init) = (try reg.resolve_detailed("scardsvr.dll", .Name("InitSmartCardService"))) else {
+            assert false; return
+        }
+        assert r_init.target == .FnPtr(DISPATCH_BASE + 389u64 * DISPATCH_STRIDE)
+
+        // Withheld non-impl TSV rows are NOT registered.
+        assert !reg.contains_direct("cryptsp.dll", .Name("CheckSignatureInFile"))
+        assert !reg.contains_direct("cryptsp.dll", .Name("SystemFunction035"))
+        assert !reg.contains_direct("softpub.dll", .Name("DriverFinalPolicy"))
+        assert !reg.contains_direct("softpub.dll", .Name("AddPersonalTrustDBPages"))
+        assert !reg.contains_direct("softpub.dll", .Ordinal(7u16))
+        assert !reg.contains_direct("softpub.dll", .Ordinal(11u16))
+
+        // Forwarders chain cleanly when targets are registered.
+        reg.register_export("cryptbase.dll", .Name("SystemFunction032"), .FnPtr(0xFFFF_4000_A100_0010u64))
+        reg.register_export("rsaenh.dll", .Name("CPAcquireContext"), .FnPtr(0xFFFF_4000_A100_0020u64))
+        reg.register_export("wintrust.dll", .Name("SoftpubInitialize"), .FnPtr(0xFFFF_4000_6A00_0010u64))
+        let .Ok(r_sf32) = (try reg.resolve_detailed("cryptsp.dll", .Name("SystemFunction032"))) else {
+            assert false; return
+        }
+        assert r_sf32.hops == 1u64 && r_sf32.target == .FnPtr(0xFFFF_4000_A100_0010u64)
+        let .Ok(r_gpk) = (try reg.resolve_detailed("gpkcsp.dll", .Name("CPAcquireContext"))) else {
+            assert false; return
+        }
+        assert r_gpk.hops == 1u64 && r_gpk.target == .FnPtr(0xFFFF_4000_A100_0020u64)
+        let .Ok(r_sp_ord) = (try reg.resolve_detailed("softpub.dll", .Ordinal(22u16))) else {
+            assert false; return
+        }
+        assert r_sp_ord.hops == 1u64 && r_sp_ord.target == .FnPtr(0xFFFF_4000_6A00_0010u64)
+
+        // Fresh empty registry writes exact 591.
+        let fresh = win32_abi_core.DllRegistry.new()
+        assert register_all_exports(mut fresh, st) == 591u64
+
+        // Idempotent double destroy + post-destroy dispatch returns .None.
+        st.destroy()
+        st.destroy()
+        assert dispatch_by_id(mut st, 0u32, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)).is_none()
+        assert data_exports(st).is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. acledit, aclui, gpkcsp, scardsvr
+// ---------------------------------------------------------------------------
+
+test "acledit aclui gpkcsp and scardsvr behaviors and host hooks" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let .Ok(st0) = try Win32T3CryptoSec3State.new() else { assert false; return }
+        let st = move st0
+        let (h, base) = make_scratch(4096u64)?
+        let rsp = base + 2048u64
+
+        // acledit
+        assert call_fn(mut st, "acledit.dll", "DllMain", Win64Args.from_host_call(0u64, 1u64, 0u64, 0u64, 0u64)) == 1u64
+        assert call_fn(mut st, "acledit.dll", "FMExtensionProcW", Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == 0u64
+        assert call_fn(mut st, "acledit.dll", "EditPermissionInfo", Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == ERROR_CALL_NOT_IMPLEMENTED.to_u64()
+        assert win32_rt_base.tls_get_last_error() == ERROR_CALL_NOT_IMPLEMENTED
+
+        // aclui: null & unavailable fail closed; mock host succeeds.
+        assert call_fn(mut st, "aclui.dll", "CreateSecurityPage", Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == 0u64
+        let vtbl = salloc(mut h, 80u64)
+        wr_u64(vtbl + 8u64, 0x1111_2220u64)
+        wr_u64(vtbl + 16u64, 0x1111_2221u64)
+        wr_u64(vtbl + 24u64, 0x1111_2222u64)
+        wr_u64(vtbl + 72u64, 0x1111_2223u64)
+        let psi = salloc(mut h, 8u64)
+        wr_u64(psi, vtbl)
+        assert call_fn(mut st, "aclui.dll", "CreateSecurityPage", Win64Args.from_host_call(psi, 0u64, 0u64, 0u64, 0u64)) == 0u64
+        provide { MockHost } {
+            let hpage = call_fn_host(mut st, "aclui.dll", "CreateSecurityPage", Win64Args.from_host_call(psi, 0u64, 0u64, 0u64, 0u64))
+            assert hpage != 0u64 && (hpage >> 56u64) == 0u64
+            assert destroy_security_page(mut st, hpage)
+            assert !destroy_security_page(mut st, hpage)
+            assert call_fn_host(mut st, "aclui.dll", "EditSecurity", Win64Args.from_host_call(0u64, psi, 0u64, 0u64, 0u64)) == 0u64
+            assert win32_rt_base.tls_get_last_error() == ERROR_CANCELLED
+            assert call_fn_host(mut st, "aclui.dll", "EditSecurityAdvanced", Win64Args.from_host_call(0u64, psi, 99u64, 0u64, 0u64)) == ret_i32(E_INVALIDARG)
+            assert call_fn_host(mut st, "aclui.dll", "EditSecurityAdvanced", Win64Args.from_host_call(0u64, psi, 0u64, 0u64, 0u64)) == ret_i32(HRESULT_CANCELLED)
+        }
+
+        // gpkcsp: fail closed without host; mock host overrides PP_NAME / PP_IMPTYPE / PP_VERSION.
+        let len_va = salloc(mut h, 4u64)
+        let buf_va = salloc(mut h, 64u64)
+        set_sarg(rsp, 4u64, 0u64)
+        assert call_fn(mut st, "gpkcsp.dll", "DllMain", Win64Args.from_host_call(0u64, 1u64, 0u64, 0u64, 0u64)) == 1u64
+        assert call_fn(mut st, "gpkcsp.dll", "CPGetProvParam", Win64Args.from_host_call(0x42u64, 4u64, 0u64, len_va, rsp)) == 0u64
+        assert win32_rt_base.tls_get_last_error() == ERROR_CALL_NOT_IMPLEMENTED
+        provide { MockHost } {
+            assert call_fn_host(mut st, "gpkcsp.dll", "CPGetProvParam", Win64Args.from_host_call(0x99u64, 4u64, 0u64, len_va, rsp)) == 0u64
+            assert call_fn_host(mut st, "gpkcsp.dll", "CPGetProvParam", Win64Args.from_host_call(0x42u64, 4u64, 0u64, len_va, rsp)) == 1u64
+            let nlen = rd_u32(len_va)
+            assert nlen == 30u32
+            assert call_fn_host(mut st, "gpkcsp.dll", "CPGetProvParam", Win64Args.from_host_call(0x42u64, 4u64, buf_va, len_va, rsp)) == 1u64
+            assert (try win32_rt_base.read_cstr_u8_lossy(buf_va, 64u64)).ok() == .Some("Gemplus GemSAFE Card CSP v1.0")
+            wr_u32(len_va, 4u32)
+            assert call_fn_host(mut st, "gpkcsp.dll", "CPGetProvParam", Win64Args.from_host_call(0x42u64, 3u64, buf_va, len_va, rsp)) == 1u64
+            assert rd_u32(buf_va) == 3u32
+            wr_u32(len_va, 4u32)
+            assert call_fn_host(mut st, "gpkcsp.dll", "CPGetProvParam", Win64Args.from_host_call(0x42u64, 5u64, buf_va, len_va, rsp)) == 1u64
+            assert rd_u32(buf_va) == 0x0000_0200u32
+        }
+
+        // scardsvr
+        assert call_fn(mut st, "scardsvr.dll", "SvchostPushServiceGlobals", Win64Args.from_host_call(0x1234_5678u64, 0u64, 0u64, 0u64, 0u64)) == 0u64
+        assert st.scard_svchost_globals == 0x1234_5678u64
+        assert call_fn(mut st, "scardsvr.dll", "InitSmartCardService", Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == 0u64
+        assert st.scard_initialized
+
+        let _ = (try h.destroy()).is_ok()
+        st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. authz.dll
+// ---------------------------------------------------------------------------
+
+test "authz resource manager context dacl ordering and token hook" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let .Ok(st0) = try new() else { assert false; return }
+        let st = move st0
+        let (h, base) = make_scratch(4096u64)?
+        let rsp = base + 2048u64
+
+        let ph_rm = salloc(mut h, 8u64)
+        set_sarg(rsp, 4u64, 0u64)
+        set_sarg(rsp, 5u64, ph_rm)
+        assert call_fn(mut st, "authz.dll", "AuthzInitializeResourceManager", Win64Args.from_host_call(1u64, 0u64, 0u64, 0u64, rsp)) == 1u64
+        let h_rm = rd_u64(ph_rm)
+        assert h_rm != 0u64
+
+        let subs: [u32; 5] = [21u32, 1u32, 2u32, 3u32, 1001u32]
+        let sid_bytes = encode_sid(NT_AUTHORITY, subs)
+        let sid_va = put_bytes(mut h, sid_bytes.view_of())
+        let ph_ctx = salloc(mut h, 8u64)
+        set_sarg(rsp, 4u64, 0u64)
+        set_sarg(rsp, 5u64, 0u64)
+        set_sarg(rsp, 6u64, ph_ctx)
+        assert call_fn(mut st, "authz.dll", "AuthzInitializeContextFromSid", Win64Args.from_host_call(0u64, sid_va, h_rm, 0u64, rsp)) == 1u64
+        let h_ctx = rd_u64(ph_ctx)
+        assert h_ctx != 0u64
+
+        // Self-relative SD with Deny(0x02) before Allow(0x03) for sid_bytes.
+        let ace_sz = low_u16(8u64 + sid_bytes.len())
+        let acl_sz = low_u16(8u64 + 2u64 * ace_sz.to_u64())
+        let sd_va = salloc(mut h, 20u64 + acl_sz.to_u64())
+        wr_u8(sd_va, 1u8)
+        wr_u16(sd_va + 2u64, SE_DACL_PRESENT | SE_SELF_RELATIVE)
+        wr_u32(sd_va + 16u64, 20u32)
+        let acl_va = sd_va + 20u64
+        wr_u8(acl_va, 2u8)
+        wr_u16(acl_va + 2u64, acl_sz)
+        wr_u16(acl_va + 4u64, 2u16)
+        // ACE 0: DENY 0x02
+        let a0 = acl_va + 8u64
+        wr_u8(a0, ACCESS_DENIED_ACE_TYPE)
+        wr_u16(a0 + 2u64, ace_sz)
+        wr_u32(a0 + 4u64, 0x02u32)
+        wr_bytes(a0 + 8u64, sid_bytes.view_of())
+        // ACE 1: ALLOW 0x03
+        let a1 = a0 + ace_sz.to_u64()
+        wr_u8(a1, ACCESS_ALLOWED_ACE_TYPE)
+        wr_u16(a1 + 2u64, ace_sz)
+        wr_u32(a1 + 4u64, 0x03u32)
+        wr_bytes(a1 + 8u64, sid_bytes.view_of())
+
+        let req_va = salloc(mut h, 40u64)
+        let reply_va = salloc(mut h, 32u64)
+        let granted_va = salloc(mut h, 4u64)
+        let err_va = salloc(mut h, 4u64)
+        wr_u32(reply_va, 1u32)
+        wr_u64(reply_va + 8u64, granted_va)
+        wr_u64(reply_va + 24u64, err_va)
+        set_sarg(rsp, 4u64, sd_va)
+        set_sarg(rsp, 5u64, 0u64)
+        set_sarg(rsp, 6u64, 0u64)
+        set_sarg(rsp, 7u64, reply_va)
+        let ph_cache = salloc(mut h, 8u64)
+        set_sarg(rsp, 8u64, ph_cache)
+
+        // Request 0x02 -> denied.
+        wr_u32(req_va, 0x02u32)
+        assert call_fn(mut st, "authz.dll", "AuthzAccessCheck", Win64Args.from_host_call(0u64, h_ctx, req_va, 0u64, rsp)) == 1u64
+        assert rd_u32(granted_va) == 0u32 && rd_u32(err_va) == ERROR_ACCESS_DENIED
+
+        // Request 0x01 -> allowed; cached handle issued.
+        wr_u32(req_va, 0x01u32)
+        assert call_fn(mut st, "authz.dll", "AuthzAccessCheck", Win64Args.from_host_call(0u64, h_ctx, req_va, 0u64, rsp)) == 1u64
+        assert rd_u32(granted_va) == 0x01u32 && rd_u32(err_va) == ERROR_SUCCESS
+        let h_cache = rd_u64(ph_cache)
+        assert h_cache != 0u64
+
+        // Request MAXIMUM_ALLOWED -> 0x01 (0x02 denied).
+        wr_u32(req_va, AUTHZ_MAXIMUM_ALLOWED)
+        set_sarg(rsp, 8u64, 0u64)
+        assert call_fn(mut st, "authz.dll", "AuthzAccessCheck", Win64Args.from_host_call(0u64, h_ctx, req_va, 0u64, rsp)) == 1u64
+        assert rd_u32(granted_va) == 0x01u32
+
+        // Token hook: fail closed without host; succeeds under MockHost.
+        let ph_tctx = salloc(mut h, 8u64)
+        set_sarg(rsp, 4u64, 0u64)
+        set_sarg(rsp, 5u64, 0u64)
+        set_sarg(rsp, 6u64, ph_tctx)
+        assert call_fn(mut st, "authz.dll", "AuthzInitializeContextFromToken", Win64Args.from_host_call(0u64, 0x77u64, h_rm, 0u64, rsp)) == 0u64
+        provide { MockHost } {
+            assert call_fn_host(mut st, "authz.dll", "AuthzInitializeContextFromToken", Win64Args.from_host_call(0u64, 0x77u64, h_rm, 0u64, rsp)) == 1u64
+            let h_tctx = rd_u64(ph_tctx)
+            assert h_tctx != 0u64
+            let member_va = salloc(mut h, 4u64)
+            assert call_fn_host(mut st, "authz.dll", "AuthziCheckContextMembership", Win64Args.from_host_call(h_tctx, 0u64, sid_va, 0u64, 0u64)) == 0u64
+            assert call_fn_host(mut st, "authz.dll", "AuthziCheckContextMembership", Win64Args.from_host_call(h_tctx, 0u64, sid_va, member_va, 0u64)) == 1u64
+            assert rd_u32(member_va) == 1u32
+            assert call_fn_host(mut st, "authz.dll", "AuthzFreeContext", Win64Args.from_host_call(h_tctx, 0u64, 0u64, 0u64, 0u64)) == 1u64
+        }
+
+        assert call_fn(mut st, "authz.dll", "AuthzFreeHandle", Win64Args.from_host_call(h_cache, 0u64, 0u64, 0u64, 0u64)) == 1u64
+        assert call_fn(mut st, "authz.dll", "AuthzFreeContext", Win64Args.from_host_call(h_ctx, 0u64, 0u64, 0u64, 0u64)) == 1u64
+        assert call_fn(mut st, "authz.dll", "AuthzFreeResourceManager", Win64Args.from_host_call(h_rm, 0u64, 0u64, 0u64, 0u64)) == 1u64
+        let _ = (try h.destroy()).is_ok()
+        st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. cryptdlg, msisip, cryptxml
+// ---------------------------------------------------------------------------
+
+test "cryptdlg msisip and cryptxml operations and fail closed hooks" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let .Ok(st0) = try new() else { assert false; return }
+        let st = move st0
+        let (h, base) = make_scratch(4096u64)?
+        let rsp = base + 2048u64
+
+        // cryptdlg: FormatVerisignExtension with SEQUENCE { SEQUENCE { OID 1.2.3.4 } }
+        let der: [u8; 9] = [0x30u8, 0x07u8, 0x30u8, 0x05u8, 0x06u8, 0x03u8, 0x2Au8, 0x03u8, 0x04u8]
+        let der_va = put_bytes(mut h, der)
+        let pcb = salloc(mut h, 4u64)
+        set_sarg(rsp, 4u64, 0u64)
+        set_sarg(rsp, 5u64, der_va)
+        set_sarg(rsp, 6u64, 9u64)
+        set_sarg(rsp, 7u64, 0u64)
+        set_sarg(rsp, 8u64, pcb)
+        assert call_fn(mut st, "cryptdlg.dll", "FormatVerisignExtension", Win64Args.from_host_call(1u64, 0u64, 0u64, 0u64, rsp)) == 1u64
+        let need = rd_u32(pcb)
+        assert need > 2u32
+        let fbuf = salloc(mut h, need.to_u64())
+        set_sarg(rsp, 7u64, fbuf)
+        assert call_fn(mut st, "cryptdlg.dll", "FormatVerisignExtension", Win64Args.from_host_call(1u64, 0u64, 0u64, 0u64, rsp)) == 1u64
+        let fstr = (try win32_rt_base.read_wstr_u16_lossy(fbuf, 256u64)).ok() ?? ""
+        assert fstr.contains("1.2.3.4")
+
+        // CertViewPropertiesW -> ERROR_CANCELLED; GetFriendlyNameOfCert* host hook.
+        let vp = salloc(mut h, 48u64)
+        wr_u64(vp + 40u64, 0x1000_0000u64)
+        assert call_fn(mut st, "cryptdlg.dll", "CertViewPropertiesW", Win64Args.from_host_call(vp, 0u64, 0u64, 0u64, 0u64)) == 0u64
+        assert win32_rt_base.tls_get_last_error() == ERROR_CANCELLED
+        assert call_fn(mut st, "cryptdlg.dll", "GetFriendlyNameOfCertA", Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == 0u64
+        provide { MockHost } {
+            assert call_fn_host(mut st, "cryptdlg.dll", "GetFriendlyNameOfCertA", Win64Args.from_host_call(1u64, 0u64, 0u64, 0u64, 0u64)) == 4u64
+            assert call_fn_host(mut st, "cryptdlg.dll", "GetFriendlyNameOfCertW", Win64Args.from_host_call(1u64, 0u64, 0u64, 0u64, 0u64)) == 5u64
+        }
+
+        // msisip: fail closed without host; reads real in-memory CFB under MockHost.
+        let p_msi = put_wstr(mut h, r"C:\setup.msi")
+        let p_doc = put_wstr(mut h, r"C:\other.doc")
+        let subj = salloc(mut h, 16u64)
+        assert call_fn(mut st, "msisip.dll", "MsiSIPIsMyTypeOfFile", Win64Args.from_host_call(p_msi, subj, 0u64, 0u64, 0u64)) == 0u64
+        provide { MockHost } {
+            assert call_fn_host(mut st, "msisip.dll", "MsiSIPIsMyTypeOfFile", Win64Args.from_host_call(p_doc, subj, 0u64, 0u64, 0u64)) == 0u64
+            assert call_fn_host(mut st, "msisip.dll", "MsiSIPIsMyTypeOfFile", Win64Args.from_host_call(p_msi, subj, 0u64, 0u64, 0u64)) == 1u64
+            assert bytes_eq(rd_bytes(subj, 16u64).view_of(), MSI_SUBJECT_GUID)
+            let si = salloc(mut h, 128u64)
+            wr_u64(si + 24u64, p_msi)
+            let enc_t = salloc(mut h, 4u64)
+            let sig_cb = salloc(mut h, 4u64)
+            set_sarg(rsp, 4u64, 0u64)
+            assert call_fn_host(mut st, "msisip.dll", "MsiSIPGetSignedDataMsg", Win64Args.from_host_call(si, enc_t, 0u64, sig_cb, rsp)) == 1u64
+            assert rd_u32(sig_cb) == 7u32 // trailing 0x99 stripped
+            let sbuf = salloc(mut h, 8u64)
+            set_sarg(rsp, 4u64, sbuf)
+            assert call_fn_host(mut st, "msisip.dll", "MsiSIPGetSignedDataMsg", Win64Args.from_host_call(si, enc_t, 0u64, sig_cb, rsp)) == 1u64
+            assert rd_u32(enc_t) == (X509_ASN_ENCODING | PKCS_7_ASN_ENCODING)
+            assert rd_u8(sbuf) == 0x30u8 && rd_u8(sbuf + 6u64) == 0x00u8
+        }
+
+        // cryptxml: open/get/status, VerifySignature fails closed without host, passes under MockHost.
+        let xml_va = put_cstr(mut h, "<Signature/>")
+        let blob = salloc(mut h, 16u64)
+        wr_u32(blob + 4u64, 12u32)
+        wr_u64(blob + 8u64, xml_va)
+        let ph_doc = salloc(mut h, 8u64)
+        set_sarg(rsp, 4u64, blob)
+        set_sarg(rsp, 5u64, ph_doc)
+        assert call_fn(mut st, "cryptxml.dll", "CryptXmlOpenToDecode", Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, rsp)) == 0u64
+        let h_doc = rd_u64(ph_doc)
+        assert h_doc != 0u64
+        let pp_ctx = salloc(mut h, 8u64)
+        assert call_fn(mut st, "cryptxml.dll", "CryptXmlGetDocContext", Win64Args.from_host_call(h_doc, pp_ctx, 0u64, 0u64, 0u64)) == 0u64
+        let ctx_va = rd_u64(pp_ctx)
+        assert ctx_va != 0u64
+        let sig_struct = rd_u64(rd_u64(ctx_va + 32u64))
+        assert sig_struct != 0u64
+        let h_sig = rd_u64(sig_struct + 8u64)
+        assert h_sig != 0u64
+        let pp_sig = salloc(mut h, 8u64)
+        assert call_fn(mut st, "cryptxml.dll", "CryptXmlGetSignature", Win64Args.from_host_call(h_sig, pp_sig, 0u64, 0u64, 0u64)) == 0u64
+        assert rd_u64(pp_sig) != 0u64
+        assert call_fn(mut st, "cryptxml.dll", "CryptXmlVerifySignature", Win64Args.from_host_call(h_sig, 0xBEEFu64, 0u64, 0u64, 0u64)) == ret_i32(E_NOTIMPL)
+        provide { MockHost } {
+            assert call_fn_host(mut st, "cryptxml.dll", "CryptXmlVerifySignature", Win64Args.from_host_call(h_sig, 0xBEEFu64, 0u64, 0u64, 0u64)) == 0u64
+        }
+        let st_va = salloc(mut h, 12u64)
+        assert call_fn(mut st, "cryptxml.dll", "CryptXmlGetStatus", Win64Args.from_host_call(h_sig, st_va, 0u64, 0u64, 0u64)) == 0u64
+        assert rd_u32(st_va + 4u64) == CRYPT_XML_STATUS_NO_ERROR
+        assert rd_u32(st_va + 8u64) == CRYPT_XML_STATUS_SIGNATURE_VALID
+        let w_sha256 = put_wstr(mut h, "http://www.w3.org/2001/04/xmlenc#sha256")
+        assert call_fn(mut st, "cryptxml.dll", "CryptXmlFindAlgorithmInfo", Win64Args.from_host_call(1u64, w_sha256, 0u64, 0u64, 0u64)) != 0u64
+        assert call_fn(mut st, "cryptxml.dll", "CryptXmlClose", Win64Args.from_host_call(h_doc, 0u64, 0u64, 0u64, 0u64)) == 0u64
+
+        let _ = (try h.destroy()).is_ok()
+        st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. cryptowinrt.dll (COM/WinRT vtables + BcryptAppleFfi SHA-256)
+// ---------------------------------------------------------------------------
+
+test "cryptowinrt factories codecs sha256 async and refcount unload" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec3Host.Unavailable } {
+        let .Ok(st0) = try new() else { assert false; return }
+        let st = move st0
+        let (h, _) = make_scratch(4096u64)?
+        assert call_fn_host(mut st, "cryptowinrt.dll", "DllCanUnloadNow", Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == ret_i32(S_OK)
+
+        let pp = salloc(mut h, 8u64)
+        let .Ok(hs_cb) = create_hstring(mut st, "Windows.Security.Cryptography.CryptographicBuffer") else { assert false; return }
+        assert call_fn_host(mut st, "cryptowinrt.dll", "DllGetActivationFactory", Win64Args.from_host_call(hs_cb, pp, 0u64, 0u64, 0u64)) == 0u64
+        let cb_fac = rd_u64(pp)
+        assert call_fn_host(mut st, "cryptowinrt.dll", "DllCanUnloadNow", Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == ret_i32(S_FALSE)
+        let iid_va = salloc(mut h, 16u64)
+        wr_guid(iid_va, IID_ICRYPTO_BUFFER_STATICS)
+        assert call_com(mut st, cb_fac, 0u64, iid_va, pp, 0u64) == 0u64
+        let cb = rd_u64(pp)
+        let _ = call_com(mut st, cb_fac, 2u64, 0u64, 0u64, 0u64)
+
+        // Hex decode -> Base64 encode -> "abc" = 616263 -> "YWJj".
+        let .Ok(hs_hex) = create_hstring(mut st, "616263") else { assert false; return }
+        assert call_com(mut st, cb, 11u64, hs_hex, pp, 0u64) == 0u64
+        let buf_abc = rd_u64(pp)
+        let hs_out = salloc(mut h, 8u64)
+        assert call_com(mut st, cb, 14u64, buf_abc, hs_out, 0u64) == 0u64
+        assert hstring_to_str(rd_u64(hs_out)) == "YWJj"
+
+        // Base64 decode "YWJj" -> Compare == 1.
+        assert call_com(mut st, cb, 13u64, rd_u64(hs_out), pp, 0u64) == 0u64
+        let buf_abc2 = rd_u64(pp)
+        let eq_va = salloc(mut h, 1u64)
+        assert call_com(mut st, cb, 6u64, buf_abc, buf_abc2, eq_va) == 0u64
+        assert rd_u8(eq_va) == 1u8
+        let _ = call_com(mut st, buf_abc2, 2u64, 0u64, 0u64, 0u64)
+
+        // HashAlgorithmProvider::OpenAlgorithm("SHA256") and MD2 rejection.
+        assert try_get_activation_factory(mut st, "Windows.Security.Cryptography.Core.HashAlgorithmProvider", IID_IHASH_PROV_STATICS, pp) == .Some(S_OK)
+        let hp_stat = rd_u64(pp)
+        let .Ok(hs_md2) = create_hstring(mut st, "MD2") else { assert false; return }
+        assert call_com(mut st, hp_stat, 6u64, hs_md2, pp, 0u64) == ret_i32(E_INVALIDARG)
+        let .Ok(hs_sha) = create_hstring(mut st, "SHA256") else { assert false; return }
+        assert call_com(mut st, hp_stat, 6u64, hs_sha, pp, 0u64) == 0u64
+        let hp = rd_u64(pp)
+        // One-shot SHA-256("abc") = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+        assert call_com(mut st, hp, 8u64, buf_abc, pp, 0u64) == 0u64
+        let dig1 = rd_u64(pp)
+        assert call_com(mut st, cb, 12u64, dig1, hs_out, 0u64) == 0u64
+        let want = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert hstring_to_str(rd_u64(hs_out)) == want
+        // Incremental CreateHash -> Append -> GetValueAndReset -> empty SHA-256 after reset.
+        assert call_com(mut st, hp, 9u64, pp, 0u64, 0u64) == 0u64
+        let ch = rd_u64(pp)
+        assert call_com(mut st, ch, 6u64, buf_abc, 0u64, 0u64) == 0u64
+        assert call_com(mut st, ch, 7u64, pp, 0u64, 0u64) == 0u64
+        let dig2 = rd_u64(pp)
+        assert call_com(mut st, cb, 12u64, dig2, hs_out, 0u64) == 0u64
+        assert hstring_to_str(rd_u64(hs_out)) == want
+        assert call_com(mut st, ch, 7u64, pp, 0u64, 0u64) == 0u64
+        let dig_empty = rd_u64(pp)
+        assert call_com(mut st, cb, 12u64, dig_empty, hs_out, 0u64) == 0u64
+        assert hstring_to_str(rd_u64(hs_out)) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+        // HashAlgorithmNames & KeyCredentialManager::IsSupportedAsync -> false.
+        assert try_get_activation_factory(mut st, "Windows.Security.Cryptography.Core.HashAlgorithmNames", IID_IHASH_NAMES_STATICS, pp) == .Some(S_OK)
+        let hn = rd_u64(pp)
+        assert call_com(mut st, hn, 8u64, hs_out, 0u64, 0u64) == 0u64
+        assert hstring_to_str(rd_u64(hs_out)) == "SHA256"
+        assert try_get_activation_factory(mut st, "Windows.Security.Credentials.KeyCredentialManager", IID_IKEY_CRED_MGR_STATICS, pp) == .Some(S_OK)
+        let kc = rd_u64(pp)
+        assert call_com(mut st, kc, 6u64, pp, 0u64, 0u64) == 0u64
+        let op = rd_u64(pp)
+        let res_b = salloc(mut h, 1u64)
+        wr_u8(res_b, 9u8)
+        assert call_com(mut st, op, 8u64, res_b, 0u64, 0u64) == 0u64
+        assert rd_u8(res_b) == 0u8
+
+        // Release all live COM objects -> DllCanUnloadNow == S_OK.
+        let _ = call_com(mut st, op, 2u64, 0u64, 0u64, 0u64)
+        let _ = call_com(mut st, kc, 2u64, 0u64, 0u64, 0u64)
+        let _ = call_com(mut st, hn, 2u64, 0u64, 0u64, 0u64)
+        let _ = call_com(mut st, dig_empty, 2u64, 0u64, 0u64, 0u64)
+        let _ = call_com(mut st, dig2, 2u64, 0u64, 0u64, 0u64)
+        let _ = call_com(mut st, ch, 2u64, 0u64, 0u64, 0u64)
+        let _ = call_com(mut st, dig1, 2u64, 0u64, 0u64, 0u64)
+        let _ = call_com(mut st, hp, 2u64, 0u64, 0u64, 0u64)
+        let _ = call_com(mut st, hp_stat, 2u64, 0u64, 0u64, 0u64)
+        let _ = call_com(mut st, buf_abc, 2u64, 0u64, 0u64, 0u64)
+        let _ = call_com(mut st, cb, 2u64, 0u64, 0u64, 0u64)
+        assert st.cwinrt_live_count == 0u32
+        assert call_fn_host(mut st, "cryptowinrt.dll", "DllCanUnloadNow", Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == ret_i32(S_OK)
+
+        let _ = (try h.destroy()).is_ok()
+        st.destroy_with_host()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. dssenh.dll (RNG, SHA-256, DSA keygen/export/import/sign/verify, RC4 fail-closed)
+// ---------------------------------------------------------------------------
+
+test "dssenh rng sha256 dsa roundtrip and rc4 fail closed" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let .Ok(st0) = try new() else { assert false; return }
+        let st = move st0
+        let (h, base) = make_scratch(8192u64)?
+        let rsp = base + 4096u64
+
+        let ph_prov = salloc(mut h, 8u64)
+        assert call_fn(mut st, "dssenh.dll", "CPAcquireContext", Win64Args.from_host_call(ph_prov, 0u64, 0u64, 0u64, 0u64)) == 1u64
+        let hp = rd_u64(ph_prov)
+        assert hp != 0u64
+
+        // CPGenRandom + PP_ENUMALGS.
+        let rbuf = salloc(mut h, 32u64)
+        assert call_fn(mut st, "dssenh.dll", "CPGenRandom", Win64Args.from_host_call(hp, 32u64, rbuf, 0u64, 0u64)) == 1u64
+        let elen = salloc(mut h, 4u64)
+        let ebuf = salloc(mut h, 64u64)
+        wr_u32(elen, 64u32)
+        set_sarg(rsp, 4u64, CRYPT_FIRST.to_u64())
+        assert call_fn(mut st, "dssenh.dll", "CPGetProvParam", Win64Args.from_host_call(hp, PP_ENUMALGS.to_u64(), ebuf, elen, rsp)) == 1u64
+
+        // SHA-1 hash for DSA signing (160-bit subgroup).
+        let ph_hash = salloc(mut h, 8u64)
+        set_sarg(rsp, 4u64, ph_hash)
+        assert call_fn(mut st, "dssenh.dll", "CPCreateHash", Win64Args.from_host_call(hp, CALG_SHA1.to_u64(), 0u64, 0u64, rsp)) == 1u64
+        let hh = rd_u64(ph_hash)
+        let msg = put_cstr(mut h, "hello dssenh")
+        set_sarg(rsp, 4u64, 0u64)
+        assert call_fn(mut st, "dssenh.dll", "CPHashData", Win64Args.from_host_call(hp, hh, msg, 12u64, rsp)) == 1u64
+        let ph_dup = salloc(mut h, 8u64)
+        set_sarg(rsp, 4u64, ph_dup)
+        assert call_fn(mut st, "dssenh.dll", "CPDuplicateHash", Win64Args.from_host_call(hp, hh, 0u64, 0u64, rsp)) == 1u64
+        let hh_dup = rd_u64(ph_dup)
+
+        // Generate exportable DSA key, export DSS1 (pub) & DSS2 (priv), re-import DSS1, sign & verify.
+        let ph_key = salloc(mut h, 8u64)
+        assert call_fn(mut st, "dssenh.dll", "CPGenKey", Win64Args.from_host_call(hp, CALG_DSS_SIGN.to_u64(), CRYPT_EXPORTABLE.to_u64(), ph_key, 0u64)) == 1u64
+        let hk = rd_u64(ph_key)
+        let blen = salloc(mut h, 4u64)
+        set_sarg(rsp, 4u64, 0u64)
+        set_sarg(rsp, 5u64, 0u64)
+        set_sarg(rsp, 6u64, blen)
+        assert call_fn(mut st, "dssenh.dll", "CPExportKey", Win64Args.from_host_call(hp, hk, 0u64, PUBLICKEYBLOB.to_u64(), rsp)) == 1u64
+        let pub_sz = rd_u32(blen)
+        let pub_buf = salloc(mut h, pub_sz.to_u64())
+        set_sarg(rsp, 5u64, pub_buf)
+        assert call_fn(mut st, "dssenh.dll", "CPExportKey", Win64Args.from_host_call(hp, hk, 0u64, PUBLICKEYBLOB.to_u64(), rsp)) == 1u64
+        assert rd_u32(pub_buf + 8u64) == MAGIC_DSS1
+
+        let ph_pub = salloc(mut h, 8u64)
+        set_sarg(rsp, 4u64, 0u64)
+        set_sarg(rsp, 5u64, ph_pub)
+        assert call_fn(mut st, "dssenh.dll", "CPImportKey", Win64Args.from_host_call(hp, pub_buf, pub_sz.to_u64(), 0u64, rsp)) == 1u64
+        let h_pub = rd_u64(ph_pub)
+
+        let sig_va = salloc(mut h, 40u64)
+        let sig_len = salloc(mut h, 4u64)
+        wr_u32(sig_len, 40u32)
+        set_sarg(rsp, 4u64, 0u64)
+        set_sarg(rsp, 5u64, sig_va)
+        set_sarg(rsp, 6u64, sig_len)
+        assert call_fn(mut st, "dssenh.dll", "CPSignHash", Win64Args.from_host_call(hp, hh, AT_SIGNATURE.to_u64(), 0u64, rsp)) == 1u64
+        assert rd_u32(sig_len) == 40u32
+
+        set_sarg(rsp, 4u64, h_pub)
+        set_sarg(rsp, 5u64, 0u64)
+        set_sarg(rsp, 6u64, 0u64)
+        assert call_fn(mut st, "dssenh.dll", "CPVerifySignature", Win64Args.from_host_call(hp, hh_dup, sig_va, 40u64, rsp)) == 1u64
+        // Tamper 1 bit -> rejected with NTE_BAD_SIGNATURE.
+        wr_u8(sig_va, rd_u8(sig_va) ^ 0x01u8)
+        assert call_fn(mut st, "dssenh.dll", "CPVerifySignature", Win64Args.from_host_call(hp, hh_dup, sig_va, 40u64, rsp)) == 0u64
+        assert win32_rt_base.tls_get_last_error() == NTE_BAD_SIGNATURE
+
+        // RC4 fails closed with NTE_NOT_SUPPORTED.
+        let ph_rc4 = salloc(mut h, 8u64)
+        assert call_fn(mut st, "dssenh.dll", "CPGenKey", Win64Args.from_host_call(hp, CALG_RC4.to_u64(), 0u64, ph_rc4, 0u64)) == 1u64
+        let h_rc4 = rd_u64(ph_rc4)
+        let dlen = salloc(mut h, 4u64)
+        wr_u32(dlen, 4u32)
+        let dbuf = salloc(mut h, 16u64)
+        set_sarg(rsp, 4u64, 0u64)
+        set_sarg(rsp, 5u64, dbuf)
+        set_sarg(rsp, 6u64, dlen)
+        set_sarg(rsp, 7u64, 16u64)
+        assert call_fn(mut st, "dssenh.dll", "CPEncrypt", Win64Args.from_host_call(hp, h_rc4, 0u64, 1u64, rsp)) == 0u64
+        assert win32_rt_base.tls_get_last_error() == NTE_NOT_SUPPORTED
+
+        assert call_fn(mut st, "dssenh.dll", "CPReleaseContext", Win64Args.from_host_call(hp, 0u64, 0u64, 0u64, 0u64)) == 1u64
+        let _ = (try h.destroy()).is_ok()
+        st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. msasn1.dll (BER/CER, XMM doubles, PER bits/NYI, intx, opaque 0x35 guard)
+// ---------------------------------------------------------------------------
+
+test "msasn1 ber per xmm doubles intx and opaque handle guard" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let .Ok(st0) = try new() else { assert false; return }
+        let st = move st0
+        let (h, _) = make_scratch(8192u64)?
+
+        let enc = salloc(mut h, 64u64)
+        let ebuf = salloc(mut h, 256u64)
+        wr_u64(enc + 16u64, ebuf)
+        wr_u32(enc + 24u64, 256u32)
+        wr_u64(enc + 40u64, ebuf)
+
+        // Encode double via xmm2 (-3.25) + char16 + OID2 + UTCTime + GeneralizedTime.
+        let pi_bits = std.f64.to_bits(-3.25)
+        assert call_fn(mut st, "msasn1.dll", "ASN1BEREncDouble", Win64Args.from_host_call_xmm(enc, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, pi_bits, 0u64)) == 1u64
+        let w = put_wstr(mut h, "Hi")
+        assert call_fn(mut st, "msasn1.dll", "ASN1BEREncChar16String", Win64Args.from_host_call(enc, 0u64, 2u64, w, 0u64)) == 1u64
+        let oid2 = salloc(mut h, 68u64)
+        wr_u16(oid2, 4u16)
+        wr_u32(oid2 + 4u64, 1u32)
+        wr_u32(oid2 + 8u64, 2u32)
+        wr_u32(oid2 + 12u64, 840u32)
+        wr_u32(oid2 + 16u64, 113549u32)
+        assert call_fn(mut st, "msasn1.dll", "ASN1BEREncObjectIdentifier2", Win64Args.from_host_call(enc, 0u64, oid2, 0u64, 0u64)) == 1u64
+        let utc = salloc(mut h, 10u64)
+        wr_u8(utc, 26u8)
+        wr_u8(utc + 1u64, 12u8)
+        wr_u8(utc + 2u64, 24u8)
+        assert call_fn(mut st, "msasn1.dll", "ASN1BEREncUTCTime", Win64Args.from_host_call(enc, 0u64, utc, 0u64, 0u64)) == 1u64
+        let gt = salloc(mut h, 14u64)
+        wr_u16(gt, 2026u16)
+        wr_u8(gt + 2u64, 12u8)
+        wr_u8(gt + 3u64, 24u8)
+        assert call_fn(mut st, "msasn1.dll", "ASN1CEREncGeneralizedTime", Win64Args.from_host_call(enc, 0u64, gt, 0u64, 0u64)) == 1u64
+        let encoded_len = rd_u32(enc + 28u64)
+        assert encoded_len > 20u32
+
+        let dec = salloc(mut h, 56u64)
+        wr_u64(dec + 16u64, ebuf)
+        wr_u32(dec + 24u64, encoded_len)
+        wr_u64(dec + 40u64, ebuf)
+        let d_out = salloc(mut h, 8u64)
+        assert call_fn(mut st, "msasn1.dll", "ASN1BERDecDouble", Win64Args.from_host_call(dec, 0u64, d_out, 0u64, 0u64)) == 1u64
+        assert rd_u64(d_out) == pi_bits
+        let lv = salloc(mut h, 16u64)
+        assert call_fn(mut st, "msasn1.dll", "ASN1BERDecChar16String", Win64Args.from_host_call(dec, 0u64, lv, 0u64, 0u64)) == 1u64
+        assert rd_u32(lv) == 2u32 && rd_u16(rd_u64(lv + 8u64)) == 72u16
+        assert call_fn(mut st, "msasn1.dll", "ASN1char16string_free", Win64Args.from_host_call(lv, 0u64, 0u64, 0u64, 0u64)) == 0u64
+        let oid_out = salloc(mut h, 68u64)
+        assert call_fn(mut st, "msasn1.dll", "ASN1BERDecObjectIdentifier2", Win64Args.from_host_call(dec, 0u64, oid_out, 0u64, 0u64)) == 1u64
+        assert call_fn(mut st, "msasn1.dll", "ASN1objectidentifier2_cmp", Win64Args.from_host_call(oid2, oid_out, 0u64, 0u64, 0u64)) == 0u64
+        let utc_out = salloc(mut h, 10u64)
+        assert call_fn(mut st, "msasn1.dll", "ASN1BERDecUTCTime", Win64Args.from_host_call(dec, 0u64, utc_out, 0u64, 0u64)) == 1u64
+        assert call_fn(mut st, "msasn1.dll", "ASN1utctime_cmp", Win64Args.from_host_call(utc, utc_out, 0u64, 0u64, 0u64)) == 0u64
+        let gt_out = salloc(mut h, 14u64)
+        assert call_fn(mut st, "msasn1.dll", "ASN1BERDecGeneralizedTime", Win64Args.from_host_call(dec, 0u64, gt_out, 0u64, 0u64)) == 1u64
+        assert rd_u16(gt_out) == 2026u16
+
+        // DotVal <-> Eoid roundtrip.
+        let dot = put_cstr(mut h, "1.2.840.113549")
+        let eoid = salloc(mut h, 16u64)
+        assert call_fn(mut st, "msasn1.dll", "ASN1BERDotVal2Eoid", Win64Args.from_host_call(enc, dot, eoid, 0u64, 0u64)) == 1u64
+        let pp_dot = salloc(mut h, 8u64)
+        assert call_fn(mut st, "msasn1.dll", "ASN1BEREoid2DotVal", Win64Args.from_host_call(dec, eoid, pp_dot, 0u64, 0u64)) == 1u64
+        assert (try win32_rt_base.read_cstr_u8_lossy(rd_u64(pp_dot), 64u64)).ok() == .Some("1.2.840.113549")
+        assert call_fn(mut st, "msasn1.dll", "ASN1BEREoid_free", Win64Args.from_host_call(eoid, 0u64, 0u64, 0u64, 0u64)) == 0u64
+
+        // PER bit-level + PER double via xmm1 + PER NYI sets -1052.
+        let penc = salloc(mut h, 64u64)
+        let pbuf = salloc(mut h, 128u64)
+        wr_u64(penc + 16u64, pbuf)
+        wr_u32(penc + 24u64, 128u32)
+        wr_u64(penc + 40u64, pbuf)
+        assert call_fn(mut st, "msasn1.dll", "ASN1PEREncBitVal", Win64Args.from_host_call(penc, 5u64, 0b10110u64, 0u64, 0u64)) == 1u64
+        assert call_fn(mut st, "msasn1.dll", "ASN1PEREncFlush", Win64Args.from_host_call(penc, 0u64, 0u64, 0u64, 0u64)) == 1u64
+        let two_bits = std.f64.to_bits(2.5)
+        assert call_fn(mut st, "msasn1.dll", "ASN1PEREncDouble", Win64Args.from_host_call_xmm(penc, 0u64, 0u64, 0u64, 0u64, 0u64, two_bits, 0u64, 0u64)) == 1u64
+        let pdec = salloc(mut h, 56u64)
+        wr_u64(pdec + 16u64, pbuf)
+        wr_u32(pdec + 24u64, rd_u32(penc + 28u64))
+        wr_u64(pdec + 40u64, pbuf)
+        let bouts = salloc(mut h, 4u64)
+        assert call_fn(mut st, "msasn1.dll", "ASN1PERDecBits", Win64Args.from_host_call(pdec, 5u64, bouts, 0u64, 0u64)) == 1u64
+        assert rd_u8(bouts) == 0b1011_0000u8
+        assert call_fn(mut st, "msasn1.dll", "ASN1PERDecAlignment", Win64Args.from_host_call(pdec, 0u64, 0u64, 0u64, 0u64)) == 1u64
+        assert call_fn(mut st, "msasn1.dll", "ASN1PERDecDouble", Win64Args.from_host_call(pdec, d_out, 0u64, 0u64, 0u64)) == 1u64
+        assert rd_u64(d_out) == two_bits
+        assert call_fn(mut st, "msasn1.dll", "ASN1PERDecInteger", Win64Args.from_host_call(pdec, 0u64, 0u64, 0u64, 0u64)) == 0u64
+        assert rd_i32(pdec + 32u64) == ASN1_ERR_NYI
+        assert call_fn(mut st, "msasn1.dll", "ASN1PEREncInteger", Win64Args.from_host_call(penc, 0u64, 0u64, 0u64, 0u64)) == 0u64
+        assert rd_i32(penc + 32u64) == ASN1_ERR_NYI
+
+        // ASN1intx arithmetic.
+        let ix_a = salloc(mut h, 16u64)
+        let ix_b = salloc(mut h, 16u64)
+        let ix_c = salloc(mut h, 16u64)
+        let _ = call_fn(mut st, "msasn1.dll", "ASN1intx_setuint32", Win64Args.from_host_call(ix_a, 100u64, 0u64, 0u64, 0u64))
+        let _ = call_fn(mut st, "msasn1.dll", "ASN1intx_setuint32", Win64Args.from_host_call(ix_b, 27u64, 0u64, 0u64, 0u64))
+        let _ = call_fn(mut st, "msasn1.dll", "ASN1intx_add", Win64Args.from_host_call(ix_c, ix_a, ix_b, 0u64, 0u64))
+        assert call_fn(mut st, "msasn1.dll", "ASN1intx2uint32", Win64Args.from_host_call(ix_c, 0u64, 0u64, 0u64, 0u64)) == 127u64
+        let _ = call_fn(mut st, "msasn1.dll", "ASN1intx_sub", Win64Args.from_host_call(ix_c, ix_b, ix_a, 0u64, 0u64))
+        assert call_fn(mut st, "msasn1.dll", "ASN1intx2int32", Win64Args.from_host_call(ix_c, 0u64, 0u64, 0u64, 0u64)) == ret_i32(-73i32)
+
+        // Opaque 0x35-prefixed win32-crypt-extra handle never dereferences and fails closed.
+        let opaque = (0x35u64 << 56u64) | 1u64
+        assert call_fn(mut st, "msasn1.dll", "ASN1BERDecDouble", Win64Args.from_host_call(opaque, 0u64, d_out, 0u64, 0u64)) == 0u64
+        assert call_fn(mut st, "msasn1.dll", "ASN1BEREncDouble", Win64Args.from_host_call_xmm(opaque, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, pi_bits, 0u64)) == 0u64
+        assert call_fn(mut st, "msasn1.dll", "ASN1BERDecOpenType", Win64Args.from_host_call(opaque, lv, 0u64, 0u64, 0u64)) == 0u64
+
+        let _ = (try h.destroy()).is_ok()
+        st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. samlib.dll and winbio.dll
+// ---------------------------------------------------------------------------
+
+test "samlib lifecycle and group validation plus winbio protect roundtrip" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, MockHost } {
+        let .Ok(st0) = try new() else { assert false; return }
+        let st = move st0
+        let (h, base) = make_scratch(8192u64)?
+        let rsp = base + 4096u64
+
+        // samlib: remote server rejected, local connects.
+        let hs_out = salloc(mut h, 8u64)
+        let u_remote = put_ustr(mut h, r"\\REMOTEBOX")
+        assert call_fn_host(mut st, "samlib.dll", "SamConnect", Win64Args.from_host_call(u_remote, hs_out, 0u64, 0u64, 0u64)) == ret_i32(STATUS_OBJECT_NAME_NOT_FOUND)
+        assert call_fn_host(mut st, "samlib.dll", "SamConnect", Win64Args.from_host_call(0u64, hs_out, 0u64, 0u64, 0u64)) == 0u64
+        let h_srv = rd_u64(hs_out)
+        assert st.sam_computer_name == "TESTBOX"
+
+        let u_dom = put_ustr(mut h, "TESTBOX")
+        let pp_sid = salloc(mut h, 8u64)
+        assert call_fn_host(mut st, "samlib.dll", "SamLookupDomainInSamServer", Win64Args.from_host_call(h_srv, u_dom, pp_sid, 0u64, 0u64)) == 0u64
+        let h_dom_out = salloc(mut h, 8u64)
+        assert call_fn_host(mut st, "samlib.dll", "SamOpenDomain", Win64Args.from_host_call(h_srv, 0u64, rd_u64(pp_sid), h_dom_out, 0u64)) == 0u64
+        let h_dom = rd_u64(h_dom_out)
+
+        // Create user & group, add member, verify SamSetInformationGroup validation.
+        let u_bob = put_ustr(mut h, "bob")
+        let h_u_out = salloc(mut h, 8u64)
+        let rid_u = salloc(mut h, 4u64)
+        set_sarg(rsp, 4u64, rid_u)
+        assert call_fn_host(mut st, "samlib.dll", "SamCreateUserInDomain", Win64Args.from_host_call(h_dom, u_bob, 0u64, h_u_out, rsp)) == 0u64
+        let u_devs = put_ustr(mut h, "devs")
+        let h_g_out = salloc(mut h, 8u64)
+        let rid_g = salloc(mut h, 4u64)
+        set_sarg(rsp, 4u64, rid_g)
+        assert call_fn_host(mut st, "samlib.dll", "SamCreateGroupInDomain", Win64Args.from_host_call(h_dom, u_devs, 0x02u64, h_g_out, rsp)) == 0u64
+        let h_grp = rd_u64(h_g_out)
+        assert call_fn_host(mut st, "samlib.dll", "SamAddMemberToGroup", Win64Args.from_host_call(h_grp, rd_u32(rid_u).to_u64(), 7u64, 0u64, 0u64)) == 0u64
+
+        // Bad char, duplicate name ("bob"), and built-in RID 513 rename rejected; valid rename passes.
+        let u_bad = put_ustr(mut h, "bad/name")
+        assert call_fn_host(mut st, "samlib.dll", "SamSetInformationGroup", Win64Args.from_host_call(h_grp, 2u64, u_bad, 0u64, 0u64)) == ret_i32(STATUS_INVALID_PARAMETER)
+        assert call_fn_host(mut st, "samlib.dll", "SamSetInformationGroup", Win64Args.from_host_call(h_grp, 2u64, u_bob, 0u64, 0u64)) == ret_i32(STATUS_USER_EXISTS)
+        let u_eng = put_ustr(mut h, "engineers")
+        assert call_fn_host(mut st, "samlib.dll", "SamSetInformationGroup", Win64Args.from_host_call(h_grp, 2u64, u_eng, 0u64, 0u64)) == 0u64
+        let h_builtin = salloc(mut h, 8u64)
+        assert call_fn_host(mut st, "samlib.dll", "SamOpenGroup", Win64Args.from_host_call(h_dom, 0x02u64, 513u64, h_builtin, 0u64)) == 0u64
+        let u_other = put_ustr(mut h, "renamed")
+        assert call_fn_host(mut st, "samlib.dll", "SamSetInformationGroup", Win64Args.from_host_call(rd_u64(h_builtin), 2u64, u_other, 0u64, 0u64)) == ret_i32(STATUS_ACCESS_DENIED)
+
+        // winbio: 13-arg WinBioAsyncOpenSession, property get/set, ProtectData/UnprotectData.
+        let bio_h = salloc(mut h, 4u64)
+        for idx in 4u64..12u64 { set_sarg(rsp, idx, 0u64) }
+        set_sarg(rsp, 12u64, bio_h)
+        assert call_fn_host(mut st, "winbio.dll", "WinBioAsyncOpenSession", Win64Args.from_host_call(8u64, 1u64, 0u64, 0u64, rsp)) == 0u64
+        let sh = rd_u32(bio_h)
+        assert sh != 0u32
+
+        let pv = salloc(mut h, 4u64)
+        wr_u32(pv, 0xCAFEu32)
+        set_sarg(rsp, 6u64, pv)
+        set_sarg(rsp, 7u64, 4u64)
+        assert call_fn_host(mut st, "winbio.dll", "WinBioSetProperty", Win64Args.from_host_call(sh.to_u64(), 1u64, 99u64, 0u64, rsp)) == 0u64
+        let pp_pv = salloc(mut h, 8u64)
+        let p_psz = salloc(mut h, 8u64)
+        set_sarg(rsp, 6u64, pp_pv)
+        set_sarg(rsp, 7u64, p_psz)
+        assert call_fn_host(mut st, "winbio.dll", "WinBioGetProperty", Win64Args.from_host_call(sh.to_u64(), 1u64, 99u64, 0u64, rsp)) == 0u64
+        assert rd_u64(p_psz) == 4u64 && rd_u32(rd_u64(pp_pv)) == 0xCAFEu32
+        assert call_fn_host(mut st, "winbio.dll", "WinBioFree", Win64Args.from_host_call(rd_u64(pp_pv), 0u64, 0u64, 0u64, 0u64)) == 0u64
+
+        // Protect/Unprotect roundtrip, tamper reject, and wrong-state reject.
+        let secret = put_cstr(mut h, "biometric-secret-42")
+        let pp_blob = salloc(mut h, 8u64)
+        let p_bsz = salloc(mut h, 8u64)
+        set_sarg(rsp, 4u64, pp_blob)
+        set_sarg(rsp, 5u64, p_bsz)
+        assert call_fn_host(mut st, "winbio.dll", "WinBioProtectData", Win64Args.from_host_call(sh.to_u64(), 0u64, secret, 19u64, rsp)) == 0u64
+        let bva = rd_u64(pp_blob)
+        let bsz = rd_u64(p_bsz)
+        assert bva != 0u64 && bsz > 56u64
+        let pp_plain = salloc(mut h, 8u64)
+        let p_plsz = salloc(mut h, 8u64)
+        assert call_fn_host(mut st, "winbio.dll", "WinBioUnprotectData", Win64Args.from_host_call(bva, bsz, pp_plain, p_plsz, 0u64)) == 0u64
+        assert rd_u64(p_plsz) == 19u64
+        assert bytes_eq(rd_bytes(rd_u64(pp_plain), 19u64).view_of(), rd_bytes(secret, 19u64).view_of())
+        // Wrong state fails.
+        let .Ok(st_other0) = try new() else { assert false; return }
+        let st_other = move st_other0
+        assert call_fn_host(mut st_other, "winbio.dll", "WinBioUnprotectData", Win64Args.from_host_call(bva, bsz, pp_plain, p_plsz, 0u64)) == ret_i32(E_INVALIDARG)
+        st_other.destroy_with_host()
+        // Tamper 1 byte -> rejected.
+        wr_u8(bva + 30u64, rd_u8(bva + 30u64) ^ 0xFFu8)
+        assert call_fn_host(mut st, "winbio.dll", "WinBioUnprotectData", Win64Args.from_host_call(bva, bsz, pp_plain, p_plsz, 0u64)) == ret_i32(E_INVALIDARG)
+
+        assert call_fn_host(mut st, "winbio.dll", "WinBioCloseSession", Win64Args.from_host_call(sh.to_u64(), 0u64, 0u64, 0u64, 0u64)) == 0u64
+        let _ = (try h.destroy()).is_ok()
+        st.destroy_with_host()
+    }
+}
