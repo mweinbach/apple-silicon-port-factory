@@ -1,0 +1,459 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Virtual child window transitions (`AnimateWindow`, `DrawAnimatedRects`).
+// Ported from crates/win32-rt/src/user32/window/animation.rs.
+// Adapted from Wine 12.0-rc2 include/winuser.h and dlls/user32/win.c.
+// Copyright 1993, 1994, 2001 Alexandre Julliard.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_user32_c
+
+pub const IDANI_CAPTION: i32 = 3i32
+pub const AW_HOR_POSITIVE: u32 = 0x0001u32
+pub const AW_HOR_NEGATIVE: u32 = 0x0002u32
+pub const AW_VER_POSITIVE: u32 = 0x0004u32
+pub const AW_VER_NEGATIVE: u32 = 0x0008u32
+pub const AW_CENTER: u32 = 0x0010u32
+pub const AW_HIDE: u32 = 0x0001_0000u32
+pub const AW_ACTIVATE: u32 = 0x0002_0000u32
+pub const AW_SLIDE: u32 = 0x0004_0000u32
+pub const AW_BLEND: u32 = 0x0008_0000u32
+priv const AW_HORIZONTAL: u32 = AW_HOR_POSITIVE | AW_HOR_NEGATIVE
+priv const AW_VERTICAL: u32 = AW_VER_POSITIVE | AW_VER_NEGATIVE
+priv const AW_DIRECTIONS: u32 = AW_HORIZONTAL | AW_VERTICAL
+priv const SRCCOPY: u32 = 0x00CC_0020u32
+priv const ANIM_COMPLETE: i32 = 65536i32
+priv const ANIM_MAX_PIXELS: i64 = 67_108_864i64 // 256 MiB / 4
+
+@derive(Copy, Default, Eq, Show)
+priv struct AnimBitmap {
+    dc: u64 = 0u64
+    bitmap: u64 = 0u64
+    previous: u64 = 0u64
+}
+
+priv fn anim_bitmap_drop(b: AnimBitmap) needs { User32CHost } {
+    if b.dc != 0u64 {
+        if b.previous != 0u64 {
+            let _ = User32CHost.gdi_select_object(b.dc, b.previous)
+        }
+        if b.bitmap != 0u64 {
+            let _ = User32CHost.gdi_delete_object(b.bitmap)
+        }
+        User32CHost.gdi_delete_dc(b.dc)
+    }
+}
+
+priv fn anim_bitmap_new(width: i32, height: i32) -> Result<AnimBitmap, u32> needs { User32CHost } {
+    if width <= 0i32 || height <= 0i32 || (width.to_i64() * height.to_i64()) > ANIM_MAX_PIXELS {
+        return .Err(ERR_NOT_ENOUGH_MEMORY)
+    }
+    let dc = User32CHost.gdi_create_compatible_dc(0u64)
+    if dc == 0u64 { return .Err(ERR_NOT_ENOUGH_MEMORY) }
+    let bitmap = User32CHost.gdi_create_compatible_bitmap(dc, width, height)
+    if bitmap == 0u64 {
+        User32CHost.gdi_delete_dc(dc)
+        return .Err(ERR_NOT_ENOUGH_MEMORY)
+    }
+    let previous = User32CHost.gdi_select_object(dc, bitmap)
+    if previous == 0u64 {
+        let _ = User32CHost.gdi_delete_object(bitmap)
+        User32CHost.gdi_delete_dc(dc)
+        return .Err(ERR_INVALID_HANDLE)
+    }
+    .Ok(AnimBitmap { dc, bitmap, previous })
+}
+
+@derive(Default, Eq, Show)
+priv struct AnimCanvas {
+    parent: u64 = 0u64
+    dc: u64 = 0u64
+    has_clip: bool = false
+    clip: Rect = Rect {}
+    area: Rect = Rect {}
+    bg: AnimBitmap = AnimBitmap {}
+}
+
+priv fn anim_canvas_new(parent: u64, region_bounds: Rect, bounds: Rect) -> Result<AnimCanvas, u32> needs { User32CHost } {
+    let .Some(area) = Rect.intersect(region_bounds, bounds) else {
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    let dc = User32CHost.window_client_dc(parent)
+    if dc == 0u64 { return .Err(ERR_INVALID_HANDLE) }
+    let bg = match anim_bitmap_new(Rect.width(area), Rect.height(area)) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e)
+    }
+    let saved = User32CHost.gdi_save_dc(dc)
+    if saved == 0i32 {
+        anim_bitmap_drop(bg)
+        return .Err(ERR_INVALID_HANDLE)
+    }
+    let _ = User32CHost.gdi_intersect_clip_rect(dc, region_bounds)
+    let (rgn_type, _cb) = User32CHost.gdi_get_clip_box(dc)
+    let ok = rgn_type > 1i32 && User32CHost.gdi_bit_blt(
+        bg.dc, 0i32, 0i32, Rect.width(area), Rect.height(area),
+        dc, area.left, area.top, SRCCOPY,
+    )
+    let _ = User32CHost.gdi_restore_dc(dc, saved)
+    if !ok {
+        anim_bitmap_drop(bg)
+        return .Err(ERR_INVALID_HANDLE)
+    }
+    .Ok(AnimCanvas { parent, dc, has_clip: true, clip: region_bounds, area, bg })
+}
+
+priv fn anim_restore_bg(c: AnimCanvas) -> bool needs { User32CHost } {
+    if !User32CHost.window_exists(c.parent) || User32CHost.dc_window_handle(c.dc) != c.parent {
+        return false
+    }
+    let saved = User32CHost.gdi_save_dc(c.dc)
+    if saved == 0i32 { return false }
+    if c.has_clip { let _ = User32CHost.gdi_intersect_clip_rect(c.dc, c.clip) }
+    let ok = User32CHost.gdi_bit_blt(
+        c.dc, c.area.left, c.area.top, Rect.width(c.area), Rect.height(c.area),
+        c.bg.dc, 0i32, 0i32, SRCCOPY,
+    )
+    let _ = User32CHost.gdi_restore_dc(c.dc, saved)
+    ok
+}
+
+priv fn anim_virtual_child(w: WindowSnapshot) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if w.tid != current_tid() {
+        // AnimateWindow explicitly leaves ERROR_SUCCESS on wrong-thread use.
+        return .Err(ERR_SUCCESS)
+    }
+    let supported = (w.style & WS_CHILD) != 0u32
+        && !w.native
+        && !w.native_control
+        && !w.message_only
+        && (w.exstyle & WS_EX_LAYERED) == 0u32
+        && !w.minimized
+    let parent_ok = false
+    if User32CHost.window_snapshot(w.parent) is .Some(p) {
+        parent_ok = !p.native
+            && !p.native_control
+            && !p.message_only
+            && p.visible
+            && !p.minimized
+            && !p.destroying
+            && p.tid == w.tid
+    }
+    if !supported || !parent_ok || User32CHost.is_main_thread() {
+        return .Err(ERR_NOT_SUPPORTED)
+    }
+    .Ok(w.parent)
+}
+
+pub fn anim_interpolate(a: i32, b: i32, step: i32) -> i32 {
+    let t = step.to_i64()
+    let comp = ANIM_COMPLETE.to_i64()
+    sat_i64_to_i32(((a.to_i64() * (comp - t)) + (b.to_i64() * t)) / comp)
+}
+
+priv fn anim_axis(size: i32, mask: u32, positive: u32, flags: u32, hiding: bool, visible: i32) -> (i32, i32, i32) {
+    if (flags & AW_CENTER) == 0u32 && (flags & mask) == 0u32 {
+        return (0i32, size, 0i32)
+    }
+    let len = anim_interpolate(0i32, size, visible)
+    let gap = size - len
+    if (flags & AW_CENTER) != 0u32 {
+        let half = gap / 2i32
+        return (half, half + len, half)
+    }
+    let at_start = ((flags & positive) != 0u32) != hiding
+    let pos = if at_start { 0i32 } else { gap }
+    let src = if (flags & AW_SLIDE) != 0u32 { gap - pos } else { pos }
+    (pos, pos + len, src)
+}
+
+pub fn anim_frame_rect(width: i32, height: i32, flags: u32, step: i32) -> (Rect, Point) {
+    let hiding = (flags & AW_HIDE) != 0u32
+    let visible = if hiding { ANIM_COMPLETE - step } else { step }
+    let (left, right, x) = anim_axis(width, AW_HORIZONTAL, AW_HOR_POSITIVE, flags, hiding, visible)
+    let (top, bottom, y) = anim_axis(height, AW_VERTICAL, AW_VER_POSITIVE, flags, hiding, visible)
+    (Rect.new(left, top, right, bottom), Point { x, y })
+}
+
+priv fn anim_next_step(start_ns: u64, span_ns: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if span_ns == 0u64 { return ANIM_COMPLETE }
+    let now = now_ns()
+    let elapsed = if now >= start_ns { min_u64(now - start_ns, span_ns) } else { 0u64 }
+    if elapsed >= span_ns { return ANIM_COMPLETE }
+    let comp: u64 = 65536u64
+    let raw = if elapsed <= (std.u64.MAX / comp) {
+        (elapsed * comp) / span_ns
+    } else {
+        let denom = max_u64(span_ns / 1000u64, 1u64)
+        ((elapsed / 1000u64) * comp) / denom
+    }
+    clamp_i32(sat_i64_to_i32(raw.cast_signed()), 0i32, ANIM_COMPLETE)
+}
+
+priv fn anim_capture(hwnd: u64, width: i32, height: i32) -> Result<AnimBitmap, u32> needs { User32CHost } {
+    let src = User32CHost.window_outer_dc(hwnd)
+    let image = match anim_bitmap_new(width, height) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e)
+    }
+    if src == 0u64 {
+        anim_bitmap_drop(image)
+        return .Err(ERR_INVALID_HANDLE)
+    }
+    let copied = User32CHost.gdi_bit_blt(image.dc, 0i32, 0i32, width, height, src, 0i32, 0i32, SRCCOPY)
+    if !copied {
+        anim_bitmap_drop(image)
+        return .Err(ERR_INVALID_HANDLE)
+    }
+    let level = User32CHost.gdi_save_dc(image.dc)
+    if level == 0i32 {
+        anim_bitmap_drop(image)
+        return .Err(ERR_NOT_ENOUGH_MEMORY)
+    }
+    // WM_PRINT: PRF_NONCLIENT | PRF_CLIENT | PRF_ERASEBKGND | PRF_CHILDREN
+    let _ = User32CHost.send_message(hwnd, WM_PRINT, image.dc, 0x1Ei64)
+    let restored = User32CHost.gdi_restore_dc(image.dc, level)
+    let cur_bmp = User32CHost.gdi_get_current_object(image.dc, 7u32)
+    if !restored || cur_bmp != image.bitmap {
+        anim_bitmap_drop(image)
+        return .Err(ERR_INVALID_HANDLE)
+    }
+    if !User32CHost.window_exists(hwnd) {
+        anim_bitmap_drop(image)
+        return .Err(ERR_INVALID_WINDOW_HANDLE)
+    }
+    .Ok(image)
+}
+
+priv fn animate_impl(mut s: User32CState, hwnd: u64, time: u32, flags: u32) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let .Some(w) = User32CHost.window_snapshot(hwnd) else { return .Err(ERR_INVALID_PARAMETER) }
+    let hide = (flags & AW_HIDE) != 0u32
+    let valid_mask = AW_DIRECTIONS | AW_CENTER | AW_HIDE | AW_ACTIVATE | AW_SLIDE | AW_BLEND
+    if (flags & (valid_mask ^ std.u32.MAX)) != 0u32
+        || User32CHost.is_window_visible(hwnd) != hide
+        || (hide && (flags & AW_ACTIVATE) != 0u32)
+        || ((w.style & WS_CHILD) != 0u32 && (flags & AW_BLEND) != 0u32)
+        || ((flags & (AW_BLEND | AW_CENTER)) == 0u32
+            && ((flags & AW_DIRECTIONS) == 0u32
+                || (flags & AW_HORIZONTAL) == AW_HORIZONTAL
+                || (flags & AW_VERTICAL) == AW_VERTICAL))
+    {
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    let parent = match anim_virtual_child(w) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    if w.destroying || s.animating_hwnds.contains(hwnd) {
+        return .Err(ERR_BUSY)
+    }
+    let _ = s.animating_hwnds.insert(hwnd)
+    let res = animate_body(w.rect, hwnd, parent, time, flags, hide)
+    let _ = s.animating_hwnds.remove(hwnd)
+    res
+}
+
+priv fn animate_body(rect: Rect, hwnd: u64, parent: u64, time: u32, flags: u32, hide: bool) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let .Some(area) = User32CHost.physical_child_rect(parent, rect) else { return .Err(ERR_INVALID_PARAMETER) }
+    let .Some(width) = checked_sub_i32(area.right, area.left) else { return .Err(ERR_INVALID_PARAMETER) }
+    let .Some(height) = checked_sub_i32(area.bottom, area.top) else { return .Err(ERR_INVALID_PARAMETER) }
+    let image = match anim_capture(hwnd, width, height) {
+        .Ok(img) => img
+        .Err(e) => return .Err(e)
+    }
+    let still_same = false
+    if User32CHost.window_snapshot(hwnd) is .Some(cur) {
+        still_same = cur.rect == rect
+    }
+    if !still_same || !User32CHost.window_exists(parent) {
+        anim_bitmap_drop(image)
+        return .Err(ERR_CANCELLED)
+    }
+    let .Some(raw_rgn) = User32CHost.dc_region_bounds(hwnd, true) else {
+        anim_bitmap_drop(image)
+        return .Err(ERR_NOT_ENOUGH_MEMORY)
+    }
+    let .Some(rl) = checked_add_i32(raw_rgn.left, area.left) else { anim_bitmap_drop(image); return .Err(ERR_INVALID_PARAMETER) }
+    let .Some(rt) = checked_add_i32(raw_rgn.top, area.top) else { anim_bitmap_drop(image); return .Err(ERR_INVALID_PARAMETER) }
+    let .Some(rr) = checked_add_i32(raw_rgn.right, area.left) else { anim_bitmap_drop(image); return .Err(ERR_INVALID_PARAMETER) }
+    let .Some(rb) = checked_add_i32(raw_rgn.bottom, area.top) else { anim_bitmap_drop(image); return .Err(ERR_INVALID_PARAMETER) }
+    let canvas = match anim_canvas_new(parent, Rect.new(rl, rt, rr, rb), area) {
+        .Ok(c) => c
+        .Err(e) => { anim_bitmap_drop(image); return .Err(e) }
+    }
+    if hide {
+        let _ = User32CHost.show_window(hwnd, SW_HIDE)
+        let hid_ok = false
+        if User32CHost.window_snapshot(hwnd) is .Some(cur) {
+            hid_ok = !cur.visible
+        }
+        if !hid_ok {
+            anim_bitmap_drop(canvas.bg)
+            anim_bitmap_drop(image)
+            return .Err(ERR_CANCELLED)
+        }
+    }
+    let span_ns = time.to_u64() * 1_000_000u64
+    let start_ns = now_ns()
+    let step = if time == 0u32 { ANIM_COMPLETE } else { 0i32 }
+    let ok = true
+    while true {
+        if !User32CHost.window_exists(hwnd) { ok = false; break }
+        if !User32CHost.window_exists(canvas.parent) || User32CHost.dc_window_handle(canvas.dc) != canvas.parent {
+            ok = false
+            break
+        }
+        let saved = User32CHost.gdi_save_dc(canvas.dc)
+        if saved == 0i32 { ok = false; break }
+        let _ = User32CHost.gdi_intersect_clip_rect(canvas.dc, canvas.clip)
+        let drew = User32CHost.gdi_bit_blt(
+            canvas.dc, canvas.area.left, canvas.area.top, Rect.width(canvas.area), Rect.height(canvas.area),
+            canvas.bg.dc, 0i32, 0i32, SRCCOPY,
+        )
+        if drew {
+            let (fr, from_pt) = anim_frame_rect(Rect.width(area), Rect.height(area), flags, step)
+            let fw = Rect.width(fr)
+            let fh = Rect.height(fr)
+            if fw != 0i32 && fh != 0i32 {
+                drew = User32CHost.gdi_bit_blt(
+                    canvas.dc, area.left + fr.left, area.top + fr.top, fw, fh,
+                    image.dc, from_pt.x, from_pt.y, SRCCOPY,
+                )
+            }
+        }
+        let _ = User32CHost.gdi_restore_dc(canvas.dc, saved)
+        if !drew { ok = false; break }
+        if step == ANIM_COMPLETE { break }
+        let elapsed = sat_sub_u64(now_ns(), start_ns)
+        let left_ns = sat_sub_u64(span_ns, elapsed)
+        let sleep_ms = min_u64((left_ns + 999_999u64) / 1_000_000u64, 16u64).to_u32()
+        if sleep_ms > 0u32 { User32CHost.sleep_ms(sleep_ms) }
+        step = anim_next_step(start_ns, span_ns)
+    }
+    let _ = anim_restore_bg(canvas)
+    anim_bitmap_drop(canvas.bg)
+    anim_bitmap_drop(image)
+    if (!hide && ok) || (hide && !ok) {
+        if User32CHost.window_exists(hwnd) {
+            let cmd = if (flags & AW_ACTIVATE) != 0u32 { SW_SHOW } else { SW_SHOWNA }
+            let _ = User32CHost.show_window(hwnd, cmd)
+        }
+    }
+    if !ok { return .Err(ERR_CANCELLED) }
+    if !User32CHost.window_exists(hwnd) || User32CHost.is_window_visible(hwnd) == hide {
+        return .Err(ERR_CANCELLED)
+    }
+    .Ok(())
+}
+
+pub fn u32_animate_window(mut s: User32CState, hwnd: u64, time: u32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if s.destroyed {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    match animate_impl(mut s, hwnd, time, flags) {
+        .Ok(_) => WIN32_TRUE
+        .Err(code) => { set_last_error(code); WIN32_FALSE }
+    }
+}
+
+priv fn rect_coord_ok(r: Rect) -> bool {
+    r.left < r.right
+        && r.top < r.bottom
+        && abs_u32_of_i32(r.left) <= 0x3FFF_FFFFu32
+        && abs_u32_of_i32(r.top) <= 0x3FFF_FFFFu32
+        && abs_u32_of_i32(r.right) <= 0x3FFF_FFFFu32
+        && abs_u32_of_i32(r.bottom) <= 0x3FFF_FFFFu32
+}
+
+priv fn draw_rects_impl(mut s: User32CState, hwnd: u64, id: i32, from_ptr: u64, to_ptr: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if id != IDANI_CAPTION || from_ptr == 0u64 || to_ptr == 0u64 {
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    if !guest_buffer(from_ptr, 1u64, 16u64, false) || !guest_buffer(to_ptr, 1u64, 16u64, false) {
+        return .Err(ERR_NOACCESS)
+    }
+    let from = rd_rect(from_ptr)
+    let to = rd_rect(to_ptr)
+    if !rect_coord_ok(from) || !rect_coord_ok(to) {
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    let .Some(w) = User32CHost.window_snapshot(hwnd) else { return .Err(ERR_INVALID_WINDOW_HANDLE) }
+    let parent = match anim_virtual_child(w) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    if w.destroying || s.animating_hwnds.contains(hwnd) {
+        return .Err(ERR_BUSY)
+    }
+    let _ = s.animating_hwnds.insert(hwnd)
+    let res = draw_rects_body(hwnd, parent, w.exstyle, w.nc_activated, from, to)
+    let _ = s.animating_hwnds.remove(hwnd)
+    res
+}
+
+priv fn draw_rects_body(hwnd: u64, parent: u64, exstyle: u32, nc_active: bool, from: Rect, to: Rect) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let .Some(rgn) = User32CHost.dc_region_bounds(parent, false) else { return .Err(ERR_NOT_ENOUGH_MEMORY) }
+    let bounds = Rect.new(
+        min_i32(from.left, to.left),
+        min_i32(from.top, to.top),
+        max_i32(from.right, to.right),
+        max_i32(from.bottom, to.bottom),
+    )
+    let canvas = match anim_canvas_new(parent, rgn, bounds) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    let small = (exstyle & WS_EX_TOOLWINDOW) != 0u32
+    let cap_h = max_i32(User32CHost.get_system_metrics(if small { 51i32 } else { 4i32 }), 1i32)
+    let cflags = 8u32 | (if nc_active { 1u32 } else { 0u32 }) | (if small { 2u32 } else { 0u32 })
+    let span_ns: u64 = 200u64 * 1_000_000u64
+    let start_ns = now_ns()
+    let step: i32 = 0i32
+    let ok = true
+    while true {
+        if !User32CHost.window_exists(hwnd) { ok = false; break }
+        if !User32CHost.window_exists(canvas.parent) || User32CHost.dc_window_handle(canvas.dc) != canvas.parent {
+            ok = false
+            break
+        }
+        let saved = User32CHost.gdi_save_dc(canvas.dc)
+        if saved == 0i32 { ok = false; break }
+        let _ = User32CHost.gdi_intersect_clip_rect(canvas.dc, canvas.clip)
+        let drew = User32CHost.gdi_bit_blt(
+            canvas.dc, canvas.area.left, canvas.area.top, Rect.width(canvas.area), Rect.height(canvas.area),
+            canvas.bg.dc, 0i32, 0i32, SRCCOPY,
+        )
+        if drew {
+            let top = anim_interpolate(from.top, to.top, step)
+            let cr = Rect.new(
+                anim_interpolate(from.left, to.left, step),
+                top,
+                anim_interpolate(from.right, to.right, step),
+                min_i32(anim_interpolate(from.bottom, to.bottom, step), sat_add_i32(top, cap_h)),
+            )
+            drew = User32CHost.draw_caption(hwnd, canvas.dc, cr, cflags)
+        }
+        let _ = User32CHost.gdi_restore_dc(canvas.dc, saved)
+        if !drew { ok = false; break }
+        if step == ANIM_COMPLETE { break }
+        let elapsed = sat_sub_u64(now_ns(), start_ns)
+        let left_ns = sat_sub_u64(span_ns, elapsed)
+        let sleep_ms = min_u64((left_ns + 999_999u64) / 1_000_000u64, 16u64).to_u32()
+        if sleep_ms > 0u32 { User32CHost.sleep_ms(sleep_ms) }
+        step = anim_next_step(start_ns, span_ns)
+    }
+    let restored = anim_restore_bg(canvas)
+    anim_bitmap_drop(canvas.bg)
+    if !ok || !restored { .Err(ERR_CANCELLED) } else { .Ok(()) }
+}
+
+pub fn u32_draw_animated_rects(mut s: User32CState, hwnd: u64, id: i32, from: u64, to: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if s.destroyed {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return WIN32_FALSE
+    }
+    match draw_rects_impl(mut s, hwnd, id, from, to) {
+        .Ok(_) => WIN32_TRUE
+        .Err(code) => { set_last_error(code); WIN32_FALSE }
+    }
+}

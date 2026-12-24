@@ -1,0 +1,1400 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Win32 list box (`ListBox` and `ComboLBox`): storage, sorting, virtual
+// `LBS_NODATA` selection spans, multicolumn/variable-height geometry, owner
+// draw, `LB_DIR`, pointer/keyboard/wheel interaction, and GDI rendering.
+// Ported from crates/win32-rt/src/user32/controls/{list.rs,list/interaction.rs}.
+// Adapted from Wine 12.0-rc2 dlls/user32/listbox.c. Copyright 1996 Alexandre
+// Julliard. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_user32_c
+
+pub const LB_ADDSTRING: u32 = 0x180u32
+pub const LB_INSERTSTRING: u32 = 0x181u32
+pub const LB_DELETESTRING: u32 = 0x182u32
+pub const LB_SELITEMRANGEEX: u32 = 0x183u32
+pub const LB_RESETCONTENT: u32 = 0x184u32
+pub const LB_SETSEL: u32 = 0x185u32
+pub const LB_SETCURSEL: u32 = 0x186u32
+pub const LB_GETSEL: u32 = 0x187u32
+pub const LB_GETCURSEL: u32 = 0x188u32
+pub const LB_GETTEXT: u32 = 0x189u32
+pub const LB_GETTEXTLEN: u32 = 0x18Au32
+pub const LB_GETCOUNT: u32 = 0x18Bu32
+pub const LB_SELECTSTRING: u32 = 0x18Cu32
+pub const LB_DIR: u32 = 0x18Du32
+pub const LB_GETTOPINDEX: u32 = 0x18Eu32
+pub const LB_FINDSTRING: u32 = 0x18Fu32
+pub const LB_GETSELCOUNT: u32 = 0x190u32
+pub const LB_GETSELITEMS: u32 = 0x191u32
+pub const LB_SETTABSTOPS: u32 = 0x192u32
+pub const LB_GETHORIZONTALEXTENT: u32 = 0x193u32
+pub const LB_SETHORIZONTALEXTENT: u32 = 0x194u32
+pub const LB_SETCOLUMNWIDTH: u32 = 0x195u32
+pub const LB_ADDFILE: u32 = 0x196u32
+pub const LB_SETTOPINDEX: u32 = 0x197u32
+pub const LB_GETITEMRECT: u32 = 0x198u32
+pub const LB_GETITEMDATA: u32 = 0x199u32
+pub const LB_SETITEMDATA: u32 = 0x19Au32
+pub const LB_SELITEMRANGE: u32 = 0x19Bu32
+pub const LB_SETANCHORINDEX: u32 = 0x19Cu32
+pub const LB_GETANCHORINDEX: u32 = 0x19Du32
+pub const LB_SETCARETINDEX: u32 = 0x19Eu32
+pub const LB_GETCARETINDEX: u32 = 0x19Fu32
+pub const LB_SETITEMHEIGHT: u32 = 0x1A0u32
+pub const LB_GETITEMHEIGHT: u32 = 0x1A1u32
+pub const LB_FINDSTRINGEXACT: u32 = 0x1A2u32
+pub const LB_SETLOCALE: u32 = 0x1A5u32
+pub const LB_GETLOCALE: u32 = 0x1A6u32
+pub const LB_SETCOUNT: u32 = 0x1A7u32
+pub const LB_INITSTORAGE: u32 = 0x1A8u32
+pub const LB_ITEMFROMPOINT: u32 = 0x1A9u32
+pub const LB_GETLISTBOXINFO: u32 = 0x1B2u32
+
+pub const LBS_NOTIFY: u32 = 1u32
+pub const LBS_SORT: u32 = 2u32
+pub const LBS_MULTIPLESEL: u32 = 8u32
+pub const LBS_OWNERDRAWFIXED: u32 = 0x10u32
+pub const LBS_OWNERDRAWVARIABLE: u32 = 0x20u32
+pub const LBS_HASSTRINGS: u32 = 0x40u32
+pub const LBS_USETABSTOPS: u32 = 0x80u32
+pub const LBS_MULTICOLUMN: u32 = 0x200u32
+pub const LBS_WANTKEYBOARDINPUT: u32 = 0x400u32
+pub const LBS_EXTENDEDSEL: u32 = 0x800u32
+pub const LBS_DISABLENOSCROLL: u32 = 0x1000u32
+pub const LBS_NODATA: u32 = 0x2000u32
+pub const LBS_NOSEL: u32 = 0x4000u32
+pub const LBS_COMBO_LIST: u32 = 0x8000u32
+
+priv const LB_ERR: i64 = -1i64
+priv const LB_ERRSPACE: i64 = -2i64
+priv const LIST_DRAG_TIMER: u64 = 2u64
+
+@derive(Default, Eq, Show)
+pub struct ListRow {
+    pub text: Vec<u16> = []
+    pub data: u64 = 0u64
+    pub selected: bool = false
+    pub height: i32 = 0i32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct ListDrag {
+    pub active: bool = false
+    pub point: i64 = 0i64
+    pub direction: i32 = 0i32
+    pub select: bool = false
+    pub additive: bool = false
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct ListRange {
+    pub start: i32 = 0i32
+    pub end: i32 = 0i32
+}
+
+@derive(Default, Eq, Show)
+pub struct ListState {
+    pub style: u32 = 0u32
+    pub font: u64 = 0u64
+    pub tabs: Vec<i32> = []
+    pub height: i32 = 16i32
+    pub column: i32 = 150i32
+    pub extent: i32 = 0i32
+    pub horizontal: i32 = 0i32
+    pub wheel_remainder: i32 = 0i32
+    pub drag: ListDrag = ListDrag {}
+    pub locale: u32 = 0x0409u32
+    pub rows: Vec<ListRow> = []
+    pub revision: u64 = 0u64
+    pub redraw: bool = true
+    pub virtual_count: i32 = 0i32
+    pub virtual_sel: Vec<ListRange> = []
+    pub top: i32 = 0i32
+    pub current: i32 = -1i32
+    pub focus: i32 = 0i32
+    pub anchor: i32 = -1i32
+}
+
+priv fn list_get(s: User32CState, h: u64) -> Option<ListState> {
+    if s.lists.get_view(h) is .Some(v) { .Some(v.to_owned()) } else { .None }
+}
+
+priv fn lb_invalid_index() -> i64 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(ERR_INVALID_INDEX)
+    LB_ERR
+}
+
+priv fn lb_count(l: ListState) -> i32 {
+    if (l.style & LBS_NODATA) != 0u32 { l.virtual_count } else { sat_i64_to_i32(l.rows.len().cast_signed()) }
+}
+
+priv fn lb_has_strings(l: ListState) -> bool {
+    (l.style & (LBS_OWNERDRAWFIXED | LBS_OWNERDRAWVARIABLE)) == 0u32 || (l.style & LBS_HASSTRINGS) != 0u32
+}
+
+priv fn lb_multi(l: ListState) -> bool {
+    (l.style & (LBS_MULTIPLESEL | LBS_EXTENDEDSEL)) != 0u32 && (l.style & LBS_NOSEL) == 0u32
+}
+
+priv fn lb_page(l: ListState, height: i32) -> i32 {
+    max_i32(height / max_i32(l.height, 1i32), 1i32)
+}
+
+priv fn lb_visible_page(l: ListState, height: i32) -> i32 {
+    if (l.style & LBS_OWNERDRAWVARIABLE) == 0u32 { return lb_page(l, height) }
+    let avail = height
+    let rows = 0i32
+    let i = max_i32(l.top, 0i32).cast_unsigned().to_u64()
+    while i < l.rows.len() {
+        let rh = l.rows[i].height
+        if avail < rh { break }
+        avail -= rh
+        rows += 1i32
+        i += 1u64
+    }
+    max_i32(rows, 1i32)
+}
+
+priv fn lb_selection(l: ListState) -> i32 {
+    if lb_count(l) == 0i32 { -1i32 }
+    else if lb_multi(l) && l.current == -1i32 { l.focus }
+    else { l.current }
+}
+
+priv fn lb_columns(l: ListState, width: i32) -> i32 {
+    if (l.style & LBS_MULTICOLUMN) != 0u32 { max_i32(width / max_i32(l.column, 1i32), 1i32) } else { 1i32 }
+}
+
+priv fn lb_max_top(l: ListState, width: i32, height: i32) -> i32 {
+    let cnt = lb_count(l)
+    let page = lb_page(l, height)
+    if (l.style & LBS_OWNERDRAWVARIABLE) != 0u32 {
+        let avail = height
+        let top = cnt
+        let i = l.rows.len()
+        while i > 0u64 {
+            i -= 1u64
+            let rh = l.rows[i].height
+            if avail < rh { break }
+            top -= 1i32
+            avail -= rh
+        }
+        return max_i32(min_i32(top, cnt - 1i32), 0i32)
+    }
+    if (l.style & LBS_MULTICOLUMN) != 0u32 {
+        let cols = (cnt / page) + (if (cnt % page) != 0i32 { 1i32 } else { 0i32 })
+        return sat_mul_i32(max_i32(cols - lb_columns(l, width), 0i32), page)
+    }
+    max_i32(cnt - page, 0i32)
+}
+
+priv fn lb_keep_visible(mut l: ListState, index: i32, width: i32, height: i32, fully: bool) {
+    if (l.style & LBS_OWNERDRAWVARIABLE) != 0u32 {
+        if index < 0i32 || index.cast_unsigned().to_u64() >= l.rows.len() { return }
+        let rh = l.rows[index.cast_unsigned().to_u64()].height
+        let avail = sat_sub_i32(height, if fully { rh } else { 1i32 })
+        let top = index
+        while top > l.top {
+            let prev = l.rows[(top - 1i32).cast_unsigned().to_u64()].height
+            if prev > avail { break }
+            top -= 1i32
+            avail -= prev
+        }
+        l.top = min_i32(top, lb_max_top(l, width, height))
+        return
+    }
+    let page = lb_page(l, height)
+    let mc = (l.style & LBS_MULTICOLUMN) != 0u32
+    let visible = if fully {
+        sat_mul_i32(page, lb_columns(l, width))
+    } else if mc {
+        let c = (width / max_i32(l.column, 1i32)) + (if (width % max_i32(l.column, 1i32)) != 0i32 { 1i32 } else { 0i32 })
+        sat_mul_i32(page, max_i32(c, 1i32))
+    } else {
+        sat_add_i32(page, if height > sat_mul_i32(page, l.height) { 1i32 } else { 0i32 })
+    }
+    if index < l.top {
+        l.top = index
+    } else if (index - l.top) >= visible {
+        l.top = index - visible + 1i32
+        if mc && (l.top % page) != 0i32 {
+            l.top = sat_add_i32(l.top, page - (l.top % page))
+        }
+    }
+    if mc { l.top = l.top - (l.top % page) }
+}
+
+priv fn lb_choose(mut l: ListState, index: i32, width: i32, height: i32) -> i64 {
+    if (l.style & LBS_NOSEL) != 0u32 || index < -1i32 || index >= lb_count(l) { return LB_ERR }
+    if l.current >= 0i32 && l.current.cast_unsigned().to_u64() < l.rows.len() {
+        let ci = l.current.cast_unsigned().to_u64()
+        let r = l.rows[ci].clone()
+        r.selected = false
+        l.rows[ci] = move r
+    }
+    l.current = index
+    if index >= 0i32 {
+        let ii = index.cast_unsigned().to_u64()
+        if ii < l.rows.len() {
+            let r = l.rows[ii].clone()
+            r.selected = true
+            l.rows[ii] = move r
+        }
+        l.focus = index
+        lb_keep_visible(mut l, index, width, height, true)
+    }
+    index.to_i64()
+}
+
+priv fn lb_select_range(mut l: ListState, first_in: i32, last_in: i32, on: bool) -> i64 {
+    if !lb_multi(l) || (l.style & LBS_NOSEL) != 0u32 { return LB_ERR }
+    let cnt = lb_count(l)
+    let last = if last_in == -1i32 { cnt - 1i32 } else { min_i32(last_in, cnt - 1i32) }
+    let first = max_i32(first_in, 0i32)
+    if first <= last {
+        if (l.style & LBS_NODATA) == 0u32 {
+            let i = first.cast_unsigned().to_u64()
+            let end = last.cast_unsigned().to_u64()
+            while i <= end && i < l.rows.len() {
+                let r = l.rows[i].clone()
+                r.selected = on
+                l.rows[i] = move r
+                i += 1u64
+            }
+        } else {
+            let next: Vec<ListRange> = []
+            for sp in l.virtual_sel.view_of() {
+                if sp.start < first { next.push(ListRange { start: sp.start, end: min_i32(sp.end, first) }) }
+                if sp.end > last + 1i32 { next.push(ListRange { start: max_i32(sp.start, last + 1i32), end: sp.end }) }
+            }
+            if on { next.push(ListRange { start: first, end: last + 1i32 }) }
+            // Sort spans by start.
+            let n = next.len()
+            let i: u64 = 1u64
+            while i < n {
+                let key = next[i]
+                let j = i
+                while j > 0u64 && next[j - 1u64].start > key.start {
+                    next[j] = next[j - 1u64]
+                    j -= 1u64
+                }
+                next[j] = key
+                i += 1u64
+            }
+            l.virtual_sel = move next
+        }
+    }
+    0i64
+}
+
+priv fn lb_selected(l: ListState, index: i32) -> bool {
+    if !lb_multi(l) { return l.current == index }
+    if (l.style & LBS_NODATA) != 0u32 {
+        for sp in l.virtual_sel.view_of() {
+            if index >= sp.start && index < sp.end { return true }
+        }
+        return false
+    }
+    if index >= 0i32 && index.cast_unsigned().to_u64() < l.rows.len() {
+        l.rows[index.cast_unsigned().to_u64()].selected
+    } else {
+        false
+    }
+}
+
+priv fn lb_sel_count(l: ListState) -> i64 {
+    if (l.style & LBS_NODATA) != 0u32 {
+        let total = 0i64
+        for sp in l.virtual_sel.view_of() { total += (sp.end - sp.start).to_i64() }
+        return total
+    }
+    let total = 0i64
+    for r in l.rows.view_of() { if r.selected { total += 1i64 } }
+    total
+}
+
+priv fn lb_file_group(text: [u16]) -> u32 {
+    if text.len() >= 2u64 && text[0] == 91u16 && text[1] == 45u16 { 2u32 }
+    else if text.len() >= 1u64 && text[0] == 91u16 { 1u32 }
+    else { 0u32 }
+}
+
+priv fn lb_find(l: ListState, after: i32, text: [u16], data: u64, exact: bool) -> i64 {
+    if l.rows.is_empty() || (l.style & LBS_NODATA) != 0u32 { return LB_ERR }
+    let cnt = lb_count(l)
+    let start: u64 = if after < 0i32 || after >= cnt - 1i32 { 0u64 } else { (after + 1i32).cast_unsigned().to_u64() }
+    let has_str = lb_has_strings(l)
+    let n = l.rows.len()
+    for step in 0u64..n {
+        let i = (start + step) % n
+        let hit = if !has_str {
+            l.rows[i].data == data
+        } else if text.is_empty() {
+            false
+        } else if exact && l.rows[i].text.len() != text.len() {
+            false
+        } else {
+            u16_starts_with_folded(l.rows[i].text.view_of(), text)
+        }
+        if hit { return i.cast_signed() }
+    }
+    LB_ERR
+}
+
+priv fn lb_insert_row(mut l: ListState, msg: u32, idx_in: i32, text: Vec<u16>, data: u64, height: i32) -> i64 needs { port_guest_mem.GuestMemSys } {
+    let cnt = lb_count(l)
+    let index = if msg == LB_INSERTSTRING {
+        if idx_in < -1i32 || idx_in > cnt { return lb_invalid_index() }
+        if idx_in == -1i32 { cnt } else { idx_in }
+    } else if msg == LB_ADDFILE || (l.style & LBS_SORT) != 0u32 {
+        let pos: u64 = 0u64
+        let tg = lb_file_group(text.view_of())
+        while pos < l.rows.len() {
+            let less = if msg == LB_ADDFILE {
+                let rg = lb_file_group(l.rows[pos].text.view_of())
+                if rg != tg { rg < tg } else { u16_cmp_folded(l.rows[pos].text.view_of(), text.view_of()) < 0i32 }
+            } else {
+                u16_cmp_folded(l.rows[pos].text.view_of(), text.view_of()) < 0i32
+            }
+            if !less { break }
+            pos += 1u64
+        }
+        sat_i64_to_i32(pos.cast_signed())
+    } else {
+        cnt
+    }
+    if cnt == std.i32.MAX { return LB_ERRSPACE }
+    l.revision = std.u64.wrapping_add(l.revision, 1u64)
+    let had = !l.rows.is_empty()
+    let ins_u = index.cast_unsigned().to_u64()
+    let updated: Vec<ListRow> = Vec.with_capacity(l.rows.len() + 1u64)
+    for i in 0u64..ins_u { updated.push(l.rows[i].clone()) }
+    updated.push(ListRow { text: text.clone(), data, selected: false, height })
+    for i in ins_u..l.rows.len() { updated.push(l.rows[i].clone()) }
+    l.rows = move updated
+    if l.current >= index { l.current += 1i32 }
+    if l.anchor >= index { l.anchor += 1i32 }
+    if had && l.focus >= index { l.focus += 1i32 }
+    index.to_i64()
+}
+
+priv fn lb_remove_row(mut l: ListState, index: i32, width: i32, height: i32) -> i64 needs { port_guest_mem.GuestMemSys } {
+    if index < 0i32 || index >= lb_count(l) { return lb_invalid_index() }
+    if (l.style & LBS_NODATA) != 0u32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return LB_ERR
+    }
+    l.revision = std.u64.wrapping_add(l.revision, 1u64)
+    let rm_u = index.cast_unsigned().to_u64()
+    let updated: Vec<ListRow> = []
+    for i in 0u64..l.rows.len() {
+        if i != rm_u { updated.push(l.rows[i].clone()) }
+    }
+    l.rows = move updated
+    if l.current == index { l.current = -1i32 } else if l.current > index { l.current -= 1i32 }
+    if l.anchor == index { l.anchor = -1i32 } else if l.anchor > index { l.anchor -= 1i32 }
+    let nc = lb_count(l)
+    if l.focus > index || l.focus == nc { l.focus = max_i32(l.focus - 1i32, 0i32) }
+    l.top = min_i32(l.top, lb_max_top(l, width, height))
+    nc.to_i64()
+}
+
+priv fn lb_item_rect(l: ListState, index: i32, width: i32, height: i32) -> Option<Rect> {
+    if index < 0i32 || index >= lb_count(l) { return .None }
+    let offset = index - l.top
+    if (l.style & LBS_MULTICOLUMN) != 0u32 {
+        let page = lb_page(l, height)
+        let x = sat_mul_i32(div_euclid_i32(offset, page), l.column)
+        let y = sat_mul_i32(rem_euclid_i32(offset, page), l.height)
+        return .Some(Rect.new(x, y, sat_add_i32(x, l.column), sat_add_i32(y, l.height)))
+    }
+    let y = 0i32
+    let rh = l.height
+    if (l.style & LBS_OWNERDRAWVARIABLE) != 0u32 {
+        let lo = min_i32(l.top, index).cast_unsigned().to_u64()
+        let hi = max_i32(l.top, index).cast_unsigned().to_u64()
+        let dist = 0i32
+        let i = lo
+        while i < hi && i < l.rows.len() {
+            dist = sat_add_i32(dist, l.rows[i].height)
+            i += 1u64
+        }
+        y = if offset < 0i32 { sat_sub_i32(0i32, dist) } else { dist }
+        rh = l.rows[index.cast_unsigned().to_u64()].height
+    } else {
+        y = sat_mul_i32(offset, l.height)
+    }
+    .Some(Rect.new(sat_sub_i32(0i32, l.horizontal), y, sat_sub_i32(max_i32(width, l.extent), l.horizontal), sat_add_i32(y, rh)))
+}
+
+priv fn lb_hit(l: ListState, x_in: i32, y_in: i32, width: i32, height: i32) -> (i32, bool) {
+    let cnt = lb_count(l)
+    if cnt == 0i32 { return (-1i32, false) }
+    let inside = x_in >= 0i32 && y_in >= 0i32 && x_in < width && y_in < height
+    let x = clamp_i32(x_in, 0i32, max_i32(sat_sub_i32(width, 1i32), 0i32))
+    let y = clamp_i32(y_in, 0i32, max_i32(sat_sub_i32(height, 1i32), 0i32))
+    let index = 0i32
+    if (l.style & LBS_OWNERDRAWVARIABLE) != 0u32 {
+        let i = l.top
+        while i < cnt && y >= l.rows[i.cast_unsigned().to_u64()].height {
+            y -= l.rows[i.cast_unsigned().to_u64()].height
+            i += 1i32
+        }
+        index = i
+    } else {
+        let col = if (l.style & LBS_MULTICOLUMN) != 0u32 { x / max_i32(l.column, 1i32) } else { 0i32 }
+        index = sat_add_i32(sat_add_i32(l.top, sat_mul_i32(col, lb_page(l, height))), y / max_i32(l.height, 1i32))
+    }
+    (min_i32(index, cnt - 1i32), inside && index < cnt)
+}
+
+priv fn lb_read_text(l: ListState, index: i32, has_out: bool, out_lp: i64, ansi: bool) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if index < 0i32 || index >= lb_count(l) { return lb_invalid_index() }
+    if has_out && out_lp == 0i64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return LB_ERR
+    }
+    let idx_u = index.cast_unsigned().to_u64()
+    if !lb_has_strings(l) {
+        let val = if idx_u < l.rows.len() { l.rows[idx_u].data } else { 0u64 }
+        if has_out {
+            let dst = out_lp.cast_unsigned()
+            if !guest_valid(dst, 8u64, true) { set_last_error(ERR_NOACCESS); return LB_ERR }
+            let _ = wr_u64(dst, val)
+        }
+        return 8i64
+    }
+    if idx_u >= l.rows.len() { return LB_ERR }
+    let text_units = l.rows[idx_u].text.clone()
+    if ansi {
+        let s = utf16_units_to_utf8_lossy(text_units.view_of())
+        if has_out {
+            let dst = out_lp.cast_unsigned()
+            if !guest_valid(dst, s.len() + 1u64, true) { set_last_error(ERR_NOACCESS); return LB_ERR }
+            let raw = std.bytes.of_str(s)
+            let _ = wr_bytes(dst, raw.view_of())
+            let _ = wr_u8(dst + s.len(), 0u8)
+        }
+        return s.len().cast_signed()
+    }
+    if has_out {
+        let dst = out_lp.cast_unsigned()
+        let .Some(bytes) = checked_mul64(text_units.len() + 1u64, 2u64) else { set_last_error(ERR_NOACCESS); return LB_ERR }
+        if !guest_valid(dst, bytes, true) { set_last_error(ERR_NOACCESS); return LB_ERR }
+        write_u16_to_guest(dst, text_units.view_of(), text_units.len(), true)
+    }
+    text_units.len().cast_signed()
+}
+
+pub fn list_accepts_directory(s: User32CState, h: u64) -> bool {
+    if list_get(s, h) is .Some(l) { lb_has_strings(l) } else { false }
+}
+
+pub fn list_combo_hit(s: User32CState, h: u64, lp: i64, width: i32, height: i32) -> Option<i32> {
+    let .Some(l) = list_get(s, h) else { return .None }
+    let u = lp.cast_unsigned()
+    let (idx, inside) = lb_hit(l, sign_ext_i16(low_u16(u)), sign_ext_i16(hi_u16(u)), width, height)
+    if inside { .Some(idx) } else { .None }
+}
+
+pub fn list_combo_content_height(s: User32CState, h: u64) -> Option<i32> {
+    let .Some(l) = list_get(s, h) else { return .None }
+    let cnt = lb_count(l)
+    if cnt == 0i32 { return .None }
+    if (l.style & LBS_OWNERDRAWVARIABLE) != 0u32 {
+        let sum = 0i32
+        for r in l.rows.view_of() { sum = sat_add_i32(sum, r.height) }
+        .Some(sum)
+    } else {
+        .Some(sat_mul_i32(cnt, l.height))
+    }
+}
+
+pub fn list_selected_text(s: User32CState, h: u64) -> Option<Vec<u16>> {
+    let .Some(l) = list_get(s, h) else { return .None }
+    if !lb_has_strings(l) { return .None }
+    let sel = lb_selection(l)
+    if sel < 0i32 || sel.cast_unsigned().to_u64() >= l.rows.len() { return .None }
+    .Some(l.rows[sel.cast_unsigned().to_u64()].text.clone())
+}
+
+pub fn list_paint_combo_item(mut s: User32CState, canvas: PaintCanvas, combo_h: u64, list_h: u64, rect: Rect, state: u32) needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let .Some(l) = list_get(s, list_h) else { return }
+    let idx = lb_selection(l)
+    let has_text = (l.style & (LBS_OWNERDRAWFIXED | LBS_OWNERDRAWVARIABLE)) == 0u32
+    let has_tabs = (l.style & LBS_USETABSTOPS) != 0u32
+    let data: u64 = if idx < 0i32 { std.u64.MAX } else { 0u64 }
+    let text: Vec<u16> = []
+    if idx >= 0i32 && idx.cast_unsigned().to_u64() < l.rows.len() {
+        let r = l.rows[idx.cast_unsigned().to_u64()].clone()
+        data = r.data
+        text = move r.text
+    }
+    paint_item(mut s, canvas, combo_h, ODT_COMBOBOX, rect, idx, state, data, PaintItemFlags { has_text, has_tabs }, text.view_of(), l.tabs.view_of())
+}
+
+pub fn list_input_ansi(s: User32CState, hwnd: u64, msg: u32, lp: i64) -> Option<Result<Vec<u16>, ()>> needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if lp == 0i64 { return .None }
+    let is_lb = msg == LB_ADDSTRING || msg == LB_INSERTSTRING || msg == LB_SELECTSTRING || msg == LB_DIR || msg == LB_FINDSTRING || msg == LB_ADDFILE || msg == LB_FINDSTRINGEXACT
+    let is_cb = msg == 0x143u32 || msg == 0x145u32 || msg == 0x14Au32 || msg == 0x14Cu32 || msg == 0x14Du32 || msg == 0x158u32
+    if !is_lb && !is_cb { return .None }
+    let list_h = if is_cb {
+        let .Some(lh) = combo_list_handle(s, hwnd) else { return .None }
+        lh
+    } else {
+        hwnd
+    }
+    let .Some(l) = list_get(s, list_h) else { return .None }
+    if !lb_has_strings(l) && msg != LB_DIR && msg != 0x145u32 { return .None }
+    match guest_text(lp.cast_unsigned(), true, 1_048_576u64) {
+        .Some(t) => .Some(.Ok(str_to_utf16_z(t)))
+        .None => {
+            set_last_error(ERR_NOACCESS)
+            .Some(.Err(()))
+        }
+    }
+}
+
+pub fn list_get_ansi(s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> Option<i64> needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if msg != LB_GETTEXT && msg != LB_GETTEXTLEN && msg != 0x148u32 && msg != 0x149u32 { return .None }
+    let list_h = if msg < LB_ADDSTRING {
+        let .Some(lh) = combo_list_handle(s, hwnd) else { return .None }
+        lh
+    } else {
+        hwnd
+    }
+    let .Some(l) = list_get(s, list_h) else { return .None }
+    .Some(lb_read_text(l, low_u32(wp).cast_signed(), msg == LB_GETTEXT || msg == 0x148u32, lp, true))
+}
+
+pub fn list_font_height(font: u64) -> i32 needs { User32CHost } {
+    let h = if User32CHost.dialog_font_units(font) is .Some((_w, ch)) { ch } else { 16i32 }
+    clamp_i32(h, 1i32, 0xFFFFi32)
+}
+
+priv fn list_sync_scroll(mut s: User32CState, h: u64, width: i32, height: i32) needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let .Some(l0) = s.lists.remove(h) else { return }
+    let l = move l0
+    l.top = min_i32(l.top, lb_max_top(l, width, height))
+    let page = lb_visible_page(l, height)
+    if (l.style & LBS_MULTICOLUMN) != 0u32 { l.top = l.top - (l.top % page) }
+    l.horizontal = min_i32(l.horizontal, max_i32(l.extent - width, 0i32))
+    let style = l.style
+    let cnt = lb_count(l)
+    let top = l.top
+    let extent = l.extent
+    let horiz = l.horizontal
+    let col = l.column
+    s.lists.insert(h, move l)
+    let dns = (style & LBS_DISABLENOSCROLL) != 0u32
+    if (style & LBS_MULTICOLUMN) != 0u32 {
+        if (style & WS_HSCROLL) != 0u32 {
+            let total = (cnt / page) + (if (cnt % page) != 0i32 { 1i32 } else { 0i32 })
+            scroll_sync_standard(mut s, h, 0i32, total, max_i32(width / max_i32(col, 1i32), 1i32), top / page, dns)
+        }
+    } else {
+        if (style & WS_VSCROLL) != 0u32 { scroll_sync_standard(mut s, h, 1i32, cnt, page, top, dns) }
+        if (style & WS_HSCROLL) != 0u32 { scroll_sync_standard(mut s, h, 0i32, extent, width, horiz, dns) }
+    }
+}
+
+priv fn list_sorted_position(mut s: User32CState, h: u64, data: u64, exact: bool) -> Option<i32> needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let .Some(l0) = list_get(s, h) else { return .None }
+    let hi = lb_count(l0) - 1i32
+    let rev = l0.revision
+    let locale = l0.locale
+    let lo = 0i32
+    while lo <= hi {
+        let mid = lo + ((hi - lo) / 2i32)
+        let .Some(lm) = list_get(s, h) else { return .None }
+        if mid.cast_unsigned().to_u64() >= lm.rows.len() { return .None }
+        let val = lm.rows[mid.cast_unsigned().to_u64()].data
+        let cmp = owner_compare(mut s, h, mid.cast_unsigned(), val, data, locale)
+        let .Some(la) = list_get(s, h) else { return .None }
+        if la.revision != rev { return .None }
+        if cmp < 0i32 { lo = mid + 1i32 }
+        else if cmp > 0i32 { hi = mid - 1i32 }
+        else { return .Some(mid) }
+    }
+    if exact { .None } else { .Some(lo) }
+}
+
+priv fn list_insert_one(mut s: User32CState, h: u64, msg_in: u32, idx_in: i32, text: Vec<u16>, data: u64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let .Some(l0) = list_get(s, h) else { return LB_ERR }
+    let style = l0.style
+    let strings = lb_has_strings(l0)
+    let height = l0.height
+    let msg = msg_in
+    let index = idx_in
+    if !strings && msg != LB_INSERTSTRING && (style & LBS_SORT) != 0u32 {
+        let .Some(pos) = list_sorted_position(mut s, h, data, false) else { return LB_ERR }
+        msg = LB_INSERTSTRING
+        index = pos
+    }
+    let .Some(lm0) = s.lists.remove(h) else { return LB_ERR }
+    let lm = move lm0
+    let res = lb_insert_row(mut lm, msg, index, text, data, height)
+    let rev = lm.revision
+    s.lists.insert(h, move lm)
+    if res < 0i64 { return res }
+    if (style & LBS_OWNERDRAWVARIABLE) != 0u32 {
+        let val = data
+        let alloc_va: u64 = 0u64
+        if strings {
+            alloc_va = alloc_guest_wstr_z(mut s, text.view_of())
+            if alloc_va == 0u64 { return LB_ERR }
+            val = alloc_va
+        }
+        let actual = owner_measure(mut s, h, ODT_LISTBOX, low_u32(res.cast_unsigned()), height, val)
+        if alloc_va != 0u64 { guest_vm_free(mut s, alloc_va) }
+        if s.lists.remove(h) is .Some(lu0) {
+            let lu = move lu0
+            if lu.revision == rev && res.cast_unsigned() < lu.rows.len() {
+                let row = lu.rows[res.cast_unsigned()].clone()
+                row.height = actual
+                lu.rows[res.cast_unsigned()] = move row
+            }
+            s.lists.insert(h, move lu)
+        }
+    }
+    if list_get(s, h) is .Some(lc) && lc.revision == rev {
+        User32CHost.notify_win_event(0x8000u32, h, -4i32, low_u32(res.cast_unsigned()).cast_signed() + 1i32)
+    }
+    res
+}
+
+priv fn list_directory(pattern_ptr: u64, flags: u32) -> Result<Vec<Vec<u16>>, ()> needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let dir_bit: u32 = 0x10u32
+    let drv_bit: u32 = 0x4000u32
+    let exc_bit: u32 = 0x8000u32
+    let attr_bits: u32 = 0x27u32
+    let out: Vec<Vec<u16>> = []
+    if (flags & (drv_bit | exc_bit | dir_bit | attr_bits)) != (drv_bit | exc_bit) {
+        if pattern_ptr == 0u64 { set_last_error(ERR_INVALID_PARAMETER); return .Err(()) }
+        let .Some(pat) = guest_text(pattern_ptr, false, 32768u64) else { set_last_error(ERR_NOACCESS); return .Err(()) }
+        match User32CHost.enum_directory(pat) {
+            .Ok(entries) => {
+                for e in entries.view_of() {
+                    if (e.attrs & dir_bit) != 0u32 {
+                        if (flags & dir_bit) != 0u32 && e.name != "." {
+                            let units = str_to_utf16(e.name)
+                            let wrapped: Vec<u16> = [91u16]
+                            for u in units.view_of() { wrapped.push(u) }
+                            wrapped.push(93u16)
+                            out.push(move wrapped)
+                        }
+                    } else if (flags & exc_bit) == 0u32 || ((flags & attr_bits) != 0u32 && (flags & attr_bits) == (e.attrs & attr_bits)) {
+                        out.push(str_to_utf16(e.name))
+                    }
+                }
+            }
+            .Err(code) => {
+                if code != 2u32 && code != 18u32 {
+                    set_last_error(code)
+                    return .Err(())
+                }
+            }
+        }
+    }
+    if (flags & drv_bit) != 0u32 {
+        let mask = User32CHost.get_logical_drives()
+        for letter in 0u64..26u64 {
+            if (mask & (1u32 << low_u32(letter))) != 0u32 {
+                let ch = (0x61u16 + (letter & 0xFFu64).to_u16())
+                let label: Vec<u16> = [91u16, 45u16, ch, 45u16, 93u16]
+                out.push(move label)
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn list_reset(mut s: User32CState, h: u64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let .Some(l0) = s.lists.remove(h) else { return LB_ERR }
+    let l = move l0
+    let old_rows = l.rows.clone()
+    let ownerdraw = (l.style & (LBS_OWNERDRAWFIXED | LBS_OWNERDRAWVARIABLE)) != 0u32
+    l.revision = std.u64.wrapping_add(l.revision, 1u64)
+    l.virtual_count = 0i32
+    l.virtual_sel = []
+    l.current = -1i32
+    l.top = 0i32
+    l.focus = 0i32
+    l.anchor = -1i32
+    l.rows = []
+    s.lists.insert(h, move l)
+    let i = old_rows.len()
+    while i > 0u64 {
+        i -= 1u64
+        if ownerdraw || old_rows[i].data != 0u64 {
+            owner_delete(mut s, h, low_u32(i), old_rows[i].data)
+        }
+    }
+    0i64
+}
+
+priv fn lb_move_selection(mut l: ListState, index: i32, width: i32, height: i32, mods: u64, click: bool) -> bool {
+    if (l.style & LBS_NOSEL) != 0u32 || index < 0i32 || index >= lb_count(l) { return false }
+    if !lb_multi(l) {
+        l.anchor = index
+        let _ = lb_choose(mut l, index, width, height)
+        return true
+    }
+    let ctrl = (mods & 8u64) != 0u64
+    let extend = (mods & 4u64) != 0u64 && (l.style & LBS_EXTENDEDSEL) != 0u32
+    if l.anchor < 0i32 { l.anchor = l.focus }
+    if !extend && (!ctrl || click) { l.anchor = index }
+    l.focus = index
+    lb_keep_visible(mut l, index, width, height, true)
+    if (l.style & LBS_EXTENDEDSEL) != 0u32 && (!ctrl || extend) {
+        if !ctrl { let _ = lb_select_range(mut l, 0i32, -1i32, false) }
+        let _ = lb_select_range(mut l, min_i32(index, l.anchor), max_i32(index, l.anchor), true)
+    } else if click {
+        let on = !lb_selected(l, index)
+        let _ = lb_select_range(mut l, index, index, on)
+    }
+    true
+}
+
+priv fn list_finish_drag(mut s: User32CState, hwnd: u64, commit: bool) needs { User32CHost } {
+    let .Some(l0) = s.lists.remove(hwnd) else { return }
+    let l = move l0
+    if !l.drag.active {
+        s.lists.insert(hwnd, move l)
+        return
+    }
+    let dir = l.drag.direction
+    let notify = (l.style & LBS_NOTIFY) != 0u32 && lb_count(l) != 0i32
+    l.drag = ListDrag {}
+    s.lists.insert(hwnd, move l)
+    if dir != 0i32 { User32CHost.kill_system_timer(hwnd, LIST_DRAG_TIMER) }
+    if User32CHost.get_capture() == hwnd { User32CHost.release_capture() }
+    if notify && commit && User32CHost.window_exists(hwnd) {
+        notify_parent_command(hwnd, 1u64)
+    }
+}
+
+priv fn list_pointer(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64, width: i32, height: i32) needs { User32CHost } {
+    if msg == WM_MOUSEMOVE || msg == WM_SYSTIMER {
+        if User32CHost.get_capture() != hwnd { return }
+        let .Some(l0) = s.lists.remove(hwnd) else { return }
+        let l = move l0
+        if !l.drag.active { s.lists.insert(hwnd, move l); return }
+        let pt = if msg == WM_SYSTIMER { l.drag.point } else { lp }
+        let old_t = l.drag.direction != 0i32
+        let u = pt.cast_unsigned()
+        let x = sign_ext_i16(low_u16(u))
+        let y = sign_ext_i16(hi_u16(u))
+        let page = lb_page(l.clone(), height)
+        let mc = (l.style & LBS_MULTICOLUMN) != 0u32
+        let pos = if mc { x } else { y }
+        let edge = if mc { width } else { height }
+        let dir = if pos < 0i32 { -1i32 } else if pos >= edge { 1i32 } else { 0i32 }
+        let (idx0, _in0) = lb_hit(l.clone(), x, y, width, height)
+        let index = idx0
+        if dir != 0i32 {
+            let stride = if mc { page } else { 1i32 }
+            l.top = clamp_i32(sat_add_i32(l.top, sat_mul_i32(dir, stride)), 0i32, lb_max_top(l.clone(), width, height))
+            let (idx1, _in1) = lb_hit(l.clone(), x, y, width, height)
+            index = idx1
+        }
+        let max_t = lb_max_top(l.clone(), width, height)
+        let new_dir = if dir == -1i32 && l.top > 0i32 { -1i32 } else if dir == 1i32 && l.top < max_t { 1i32 } else { 0i32 }
+        l.drag.point = pt
+        l.drag.direction = new_dir
+        let drag_sel = l.drag.select
+        let drag_add = l.drag.additive
+        if index >= 0i32 && index != l.focus {
+            if !lb_multi(l.clone()) {
+                let _ = lb_choose(mut l, index, width, height)
+            } else {
+                let prev = l.focus
+                l.focus = index
+                lb_keep_visible(mut l, index, width, height, true)
+                if (l.style & LBS_EXTENDEDSEL) != 0u32 && !drag_add {
+                    let _ = lb_select_range(mut l, 0i32, -1i32, false)
+                    let _ = lb_select_range(mut l, min_i32(index, l.anchor), max_i32(index, l.anchor), true)
+                } else {
+                    let _ = lb_select_range(mut l, min_i32(index, prev), max_i32(index, prev), drag_sel)
+                }
+            }
+        }
+        s.lists.insert(hwnd, move l)
+        let new_t = new_dir != 0i32
+        if !old_t && new_t { User32CHost.set_system_timer(hwnd, LIST_DRAG_TIMER, 50u32) }
+        else if old_t && !new_t { User32CHost.kill_system_timer(hwnd, LIST_DRAG_TIMER) }
+        return
+    }
+    let focus_h = hwnd
+    if list_get(s, hwnd) is .Some(lc) && (lc.style & LBS_COMBO_LIST) != 0u32 {
+        if User32CHost.window_snapshot(hwnd) is .Some(w) { focus_h = w.parent }
+    }
+    if User32CHost.focus_window() != focus_h { let _ = User32CHost.set_focus(focus_h) }
+    let .Some(l0) = s.lists.remove(hwnd) else { return }
+    let l = move l0
+    let u = lp.cast_unsigned()
+    let (index, inside) = lb_hit(l, sign_ext_i16(low_u16(u)), sign_ext_i16(hi_u16(u)), width, height)
+    if !inside || !lb_move_selection(mut l, index, width, height, wp, true) {
+        s.lists.insert(hwnd, move l)
+        return
+    }
+    if msg == WM_LBUTTONDOWN {
+        let sel = lb_selected(l, index)
+        l.drag = ListDrag { active: true, point: lp, direction: 0i32, select: sel, additive: (wp & 8u64) != 0u64 }
+    }
+    let notify = (l.style & LBS_NOTIFY) != 0u32
+    s.lists.insert(hwnd, move l)
+    if msg == WM_LBUTTONDOWN {
+        let _ = User32CHost.set_capture(hwnd)
+        if User32CHost.get_capture() != hwnd { list_finish_drag(mut s, hwnd, false) }
+    }
+    if User32CHost.window_exists(hwnd) {
+        User32CHost.notify_win_event(0x8005u32, hwnd, -4i32, index + 1i32)
+        User32CHost.notify_win_event(0x8006u32, hwnd, -4i32, index + 1i32)
+    }
+    if notify && msg == WM_LBUTTONDBLCLK { notify_parent_command(hwnd, 2u64) }
+}
+
+priv fn list_keyboard(mut s: User32CState, h: u64, msg: u32, wp: u64, width: i32, height: i32) needs { User32CHost } {
+    let .Some(lc) = list_get(s, h) else { return }
+    let custom = -1i32
+    if (lc.style & LBS_WANTKEYBOARDINPUT) != 0u32 {
+        let parent = if User32CHost.window_snapshot(h) is .Some(w) { w.parent } else { 0u64 }
+        if parent != 0u64 {
+            let q = if msg == WM_KEYDOWN { WM_VKEYTOITEM } else { WM_CHARTOITEM }
+            let mwp = low_u32(make_long(low_u32(wp).cast_signed(), lc.focus).cast_unsigned()).to_u64()
+            custom = low_u32(User32CHost.send_message(parent, q, mwp, h.cast_signed()).cast_unsigned()).cast_signed()
+        }
+    }
+    if custom == -2i32 { return }
+    let mods: u64 = 0u64
+    if User32CHost.get_key_state(0x10i32) < 0i16 { mods = mods | 4u64 }
+    if User32CHost.get_key_state(0x11i32) < 0i16 { mods = mods | 8u64 }
+    let .Some(l0) = s.lists.remove(h) else { return }
+    let l = move l0
+    let page = lb_visible_page(l, height)
+    let mc = (l.style & LBS_MULTICOLUMN) != 0u32
+    let step = max_i32(sat_mul_i32(page, lb_columns(l, width)) - 1i32, 1i32)
+    let last = lb_count(l) - 1i32
+    let target = -1i32
+    let valid_key = true
+    if custom != -1i32 {
+        target = custom
+    } else if msg == WM_CHAR {
+        if wp < 0x20u64 || !lb_has_strings(l) {
+            valid_key = false
+        } else {
+            let ch: Vec<u16> = [low_u16(wp)]
+            target = low_u32(lb_find(l, l.focus, ch.view_of(), 0u64, false).cast_unsigned()).cast_signed()
+        }
+    } else {
+        let idx = if wp == 0x25u64 && mc { max_i32(l.focus - page, 0i32) }
+            else if wp == 0x27u64 && mc { min_i32(sat_add_i32(l.focus, page), last) }
+            else if wp == 0x26u64 || wp == 0x25u64 { max_i32(l.focus - 1i32, 0i32) }
+            else if wp == 0x28u64 || wp == 0x27u64 { min_i32(sat_add_i32(l.focus, 1i32), last) }
+            else if wp == 0x21u64 { max_i32(l.focus - step, 0i32) }
+            else if wp == 0x22u64 { min_i32(sat_add_i32(l.focus, step), last) }
+            else if wp == 0x24u64 { 0i32 }
+            else if wp == 0x23u64 { last }
+            else if wp == 0x20u64 && lb_multi(l) { l.focus }
+            else { valid_key = false; 0i32 }
+        target = if !lb_multi(l) && l.current < 0i32 && !mc { l.focus } else { idx }
+    }
+    let notify = valid_key && lb_move_selection(mut l, target, width, height, mods, msg == WM_KEYDOWN && wp == 0x20u64) && (l.style & LBS_NOTIFY) != 0u32
+    s.lists.insert(h, move l)
+    if notify { notify_parent_command(h, 1u64) }
+}
+
+priv fn list_draw(mut s: User32CState, h: u64, canvas: PaintCanvas) needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let width = Rect.width(canvas.client)
+    let height = Rect.height(canvas.client)
+    let brush = paint_background(canvas, h, WM_CTLCOLORLISTBOX, 5i32)
+    let .Some(l0) = list_get(s, h) else { return }
+    if !l0.redraw { return }
+    let _ = User32CHost.fill_rect(canvas.dc, canvas.client, brush)
+    if l0.font != 0u64 { let _ = User32CHost.gdi_select_object(canvas.dc, l0.font) }
+    let count = lb_count(l0)
+    let page = lb_page(l0, height)
+    let focus = User32CHost.focus_window() == h
+    let disabled = !User32CHost.is_window_enabled(h)
+    if count == 0i32 && focus {
+        User32CHost.draw_focus_rect(canvas.dc, Rect.new(0i32, 0i32, width, l0.height))
+    }
+    let clip = canvas.clip
+    let mc = (l0.style & LBS_MULTICOLUMN) != 0u32
+    let var_h = (l0.style & LBS_OWNERDRAWVARIABLE) != 0u32
+    let index = if mc { sat_add_i32(l0.top, sat_mul_i32(clip.left / max_i32(l0.column, 1i32), page)) }
+        else if var_h { l0.top }
+        else { sat_add_i32(l0.top, clip.top / max_i32(l0.height, 1i32)) }
+    let y = 0i32
+    let rev = l0.revision
+    let has_text = (l0.style & (LBS_OWNERDRAWFIXED | LBS_OWNERDRAWVARIABLE)) == 0u32
+    let has_tabs = (l0.style & LBS_USETABSTOPS) != 0u32
+    while index < count {
+        let .Some(l) = list_get(s, h) else { break }
+        if l.revision != rev { break }
+        let r_opt: Option<Rect> = if var_h {
+            if index < 0i32 || index.cast_unsigned().to_u64() >= l.rows.len() { .None }
+            else {
+                let bot = sat_add_i32(y, l.rows[index.cast_unsigned().to_u64()].height)
+                .Some(Rect.new(sat_sub_i32(0i32, l.horizontal), y, sat_sub_i32(max_i32(width, l.extent), l.horizontal), bot))
+            }
+        } else {
+            lb_item_rect(l, index, width, height)
+        }
+        let .Some(rect) = r_opt else { break }
+        if rect.left >= clip.right || (!mc && rect.top >= clip.bottom) { break }
+        if Rect.intersect(rect, clip).is_some() {
+            let st: u32 = if disabled { ODS_DISABLED } else { 0u32 }
+            if (l.style & LBS_NOSEL) == 0u32 && lb_selected(l, index) { st = st | ODS_SELECTED }
+            if focus && l.focus == index { st = st | ODS_FOCUS }
+            let data: u64 = 0u64
+            let text: Vec<u16> = []
+            if index >= 0i32 && index.cast_unsigned().to_u64() < l.rows.len() {
+                let row = l.rows[index.cast_unsigned().to_u64()].clone()
+                data = row.data
+                text = move row.text
+            }
+            paint_item(mut s, canvas, h, ODT_LISTBOX, rect, index, st, data, PaintItemFlags { has_text, has_tabs }, text.view_of(), l.tabs.view_of())
+        }
+        y = rect.bottom
+        if mc && rect.bottom >= clip.bottom {
+            index = sat_add_i32(index, page - ((index - l.top) % page))
+        } else {
+            index += 1i32
+        }
+    }
+}
+
+priv fn list_simple_msg(mut l: ListState, msg: u32, wp: u64, lp: i64, width: i32, height: i32) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let index = low_u32(wp).cast_signed()
+    let page = lb_page(l.clone(), height)
+    if msg == WM_GETFONT { return l.font.cast_signed() }
+    if msg == LB_GETCOUNT { return lb_count(l).to_i64() }
+    if msg == LB_GETLISTBOXINFO { return page.to_i64() }
+    if msg == LB_GETTEXTLEN { return lb_read_text(l, index, false, 0i64, false) }
+    if msg == LB_GETTEXT { return lb_read_text(l, index, true, lp, false) }
+    if msg == LB_GETCURSEL { return lb_selection(l).to_i64() }
+    if msg == LB_SETCURSEL { return if lb_multi(l.clone()) { LB_ERR } else { lb_choose(mut l, index, width, height) } }
+    if msg == LB_GETSEL && index >= 0i32 && index < lb_count(l.clone()) { return if lb_selected(l, index) { 1i64 } else { 0i64 } }
+    if msg == LB_SETSEL {
+        let idx = low_u32(lp.cast_unsigned()).cast_signed()
+        if !lb_multi(l.clone()) || idx < -1i32 || idx >= lb_count(l.clone()) { return LB_ERR }
+        if wp != 0u64 {
+            l.anchor = idx
+            if idx != -1i32 {
+                l.focus = idx
+                lb_keep_visible(mut l, idx, width, height, true)
+            }
+        }
+        return lb_select_range(mut l, max_i32(idx, 0i32), idx, wp != 0u64)
+    }
+    if msg == LB_GETSELCOUNT { return if lb_multi(l.clone()) { lb_sel_count(l) } else { LB_ERR } }
+    if msg == LB_GETSELITEMS {
+        if !lb_multi(l.clone()) { return LB_ERR }
+        if index <= 0i32 { return 0i64 }
+        if lp == 0i64 { set_last_error(ERR_INVALID_PARAMETER); return LB_ERR }
+        let total = lb_sel_count(l.clone()).cast_unsigned()
+        let req = min_u64(index.cast_unsigned().to_u64(), total)
+        let dst = lp.cast_unsigned()
+        if req != 0u64 && !guest_buffer(dst, req, 4u64, true) { return LB_ERR }
+        let written: u64 = 0u64
+        for i in 0u64..l.rows.len() {
+            if written >= req { break }
+            if l.rows[i].selected {
+                let _ = wr_i32(dst + (written * 4u64), sat_i64_to_i32(i.cast_signed()))
+                written += 1u64
+            }
+        }
+        for sp in l.virtual_sel.view_of() {
+            let v = sp.start
+            while v < sp.end && written < req {
+                let _ = wr_i32(dst + (written * 4u64), v)
+                written += 1u64
+                v += 1i32
+            }
+        }
+        return written.cast_signed()
+    }
+    if msg == LB_SELITEMRANGE {
+        let u = lp.cast_unsigned()
+        let f = low_u16(u).to_i32()
+        let la = hi_u16(u).to_i32()
+        return lb_select_range(mut l, min_i32(f, la), max_i32(f, la), wp != 0u64)
+    }
+    if msg == LB_SELITEMRANGEEX {
+        let la = low_u32(lp.cast_unsigned()).cast_signed()
+        return lb_select_range(mut l, min_i32(index, la), max_i32(index, la), index <= la)
+    }
+    if msg == LB_GETANCHORINDEX { return l.anchor.to_i64() }
+    if msg == LB_SETANCHORINDEX {
+        if index < -1i32 || index >= lb_count(l.clone()) { return lb_invalid_index() }
+        l.anchor = index
+        return 0i64
+    }
+    if msg == LB_GETCARETINDEX { return l.focus.to_i64() }
+    if msg == LB_SETCARETINDEX {
+        if index < 0i32 || index >= lb_count(l.clone()) || (l.style & LBS_NOSEL) != 0u32 || (!lb_multi(l.clone()) && l.current >= 0i32) { return LB_ERR }
+        l.focus = index
+        lb_keep_visible(mut l, index, width, height, lp == 0i64)
+        return 0i64
+    }
+    if msg == LB_GETTOPINDEX { return l.top.to_i64() }
+    if msg == LB_SETTOPINDEX {
+        if index < 0i32 || index >= lb_count(l.clone()) { return LB_ERR }
+        l.top = min_i32(index, lb_max_top(l.clone(), width, height))
+        if (l.style & LBS_MULTICOLUMN) != 0u32 { l.top = l.top - (l.top % page) }
+        return 0i64
+    }
+    if msg == LB_GETITEMDATA || msg == LB_SETITEMDATA {
+        if index < 0i32 || index >= lb_count(l.clone()) { return lb_invalid_index() }
+        let iu = index.cast_unsigned().to_u64()
+        if iu >= l.rows.len() { return if msg == LB_SETITEMDATA { 1i64 } else { 0i64 } }
+        if msg == LB_GETITEMDATA { return l.rows[iu].data.cast_signed() }
+        l.revision = std.u64.wrapping_add(l.revision, 1u64)
+        let r = l.rows[iu].clone()
+        r.data = lp.cast_unsigned()
+        l.rows[iu] = move r
+        return 1i64
+    }
+    if msg == LB_GETITEMHEIGHT {
+        if (l.style & LBS_OWNERDRAWVARIABLE) == 0u32 || l.rows.is_empty() { return l.height.to_i64() }
+        if index < 0i32 || index.cast_unsigned().to_u64() >= l.rows.len() { return lb_invalid_index() }
+        return l.rows[index.cast_unsigned().to_u64()].height.to_i64()
+    }
+    if msg == LB_SETITEMHEIGHT {
+        let nh = low_u32(lp.cast_unsigned()).cast_signed()
+        if nh < 0i32 || nh > 255i32 { return LB_ERR }
+        if (l.style & LBS_OWNERDRAWVARIABLE) != 0u32 {
+            if index < 0i32 || index.cast_unsigned().to_u64() >= l.rows.len() { return lb_invalid_index() }
+            let iu = index.cast_unsigned().to_u64()
+            let r = l.rows[iu].clone()
+            r.height = max_i32(nh, 1i32)
+            l.rows[iu] = move r
+        } else {
+            l.height = max_i32(nh, 1i32)
+        }
+        return 0i64
+    }
+    if msg == LB_GETITEMRECT {
+        if lp == 0i64 { set_last_error(ERR_INVALID_PARAMETER); return LB_ERR }
+        let .Some(rect) = lb_item_rect(l, index, width, height) else { return lb_invalid_index() }
+        let dst = lp.cast_unsigned()
+        if !guest_valid(dst, 16u64, true) { set_last_error(ERR_NOACCESS); return LB_ERR }
+        wr_rect(dst, rect)
+        return if Rect.intersect(rect, Rect.new(0i32, 0i32, width, height)).is_some() { 1i64 } else { 0i64 }
+    }
+    if msg == LB_ITEMFROMPOINT {
+        let u = lp.cast_unsigned()
+        let (idx, inside) = lb_hit(l, sign_ext_i16(low_u16(u)), sign_ext_i16(hi_u16(u)), width, height)
+        return make_long(idx, if inside { 0i32 } else { 1i32 })
+    }
+    if msg == LB_SETCOUNT {
+        if (l.style & LBS_NODATA) == 0u32 { set_last_error(ERR_SETCOUNT_ON_BAD_LB); return LB_ERR }
+        if index < 0i32 { set_last_error(ERR_INVALID_PARAMETER); return LB_ERR }
+        l.virtual_count = index
+        let kept: Vec<ListRange> = []
+        for sp in l.virtual_sel.view_of() {
+            let e = min_i32(sp.end, index)
+            if sp.start < e { kept.push(ListRange { start: sp.start, end: e }) }
+        }
+        l.virtual_sel = move kept
+        l.anchor = min_i32(l.anchor, index - 1i32)
+        if l.current >= index { l.current = -1i32 }
+        l.focus = min_i32(l.focus, max_i32(index - 1i32, 0i32))
+        l.top = min_i32(l.top, max_i32(index - 1i32, 0i32))
+        return 0i64
+    }
+    if msg == LB_INITSTORAGE {
+        let cnt = lb_count(l.clone())
+        if index < 0i32 || checked_add_i32(cnt, index).is_none() { return LB_ERRSPACE }
+        return (cnt + index).to_i64()
+    }
+    if msg == LB_GETLOCALE { return l.locale.to_i64() }
+    if msg == LB_SETLOCALE {
+        let lc = low_u32(wp)
+        if !User32CHost.is_valid_locale(lc) { return LB_ERR }
+        l.revision = std.u64.wrapping_add(l.revision, 1u64)
+        let old = l.locale
+        l.locale = lc
+        return old.to_i64()
+    }
+    if msg == LB_GETHORIZONTALEXTENT { return l.extent.to_i64() }
+    if msg == LB_SETHORIZONTALEXTENT {
+        if (l.style & LBS_MULTICOLUMN) == 0u32 { l.extent = max_i32(index, 0i32) }
+        return 0i64
+    }
+    if msg == LB_SETCOLUMNWIDTH {
+        l.column = max_i32(index, 1i32)
+        return 0i64
+    }
+    LB_ERR
+}
+
+priv fn list_needs_refresh(msg: u32) -> bool {
+    msg == WM_SIZE || msg == WM_ENABLE || msg == WM_SETFONT || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK
+        || msg == WM_MOUSEMOVE || msg == WM_SYSTIMER || msg == WM_MOUSEWHEEL || msg == WM_KEYDOWN || msg == WM_CHAR
+        || msg == LB_ADDSTRING || msg == LB_INSERTSTRING || msg == LB_DELETESTRING || msg == LB_DIR || msg == LB_ADDFILE
+        || msg == LB_RESETCONTENT || msg == LB_SETCOUNT || msg == LB_SETCURSEL || msg == LB_SELECTSTRING
+        || msg == LB_SETITEMHEIGHT || msg == LB_SETCARETINDEX || msg == LB_SETTOPINDEX || msg == LB_SETHORIZONTALEXTENT
+        || msg == LB_SETCOLUMNWIDTH || msg == LB_SETSEL || msg == LB_SELITEMRANGE || msg == LB_SELITEMRANGEEX
+        || msg == WM_HSCROLL || msg == WM_VSCROLL
+}
+
+pub fn list_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let (width, height) = User32CHost.client_size(hwnd) ?? (0i32, 0i32)
+    if msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK || msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED || msg == WM_CANCELMODE {
+        if scroll_window_message(mut s, hwnd, msg, wp, lp) is .Some(r) { return r }
+        if combo_list_pointer(mut s, hwnd, msg, lp, width, height) is .Some(r) { return r }
+    }
+    if msg == WM_CREATE {
+        let .Some(w) = User32CHost.window_snapshot(hwnd) else { return -1i64 }
+        let style = w.style
+        if (style & LBS_MULTICOLUMN) != 0u32 { style = style & (LBS_OWNERDRAWVARIABLE ^ std.u32.MAX) }
+        if (style & (LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_SORT | LBS_OWNERDRAWVARIABLE)) != LBS_OWNERDRAWFIXED {
+            style = style & (LBS_NODATA ^ std.u32.MAX)
+        }
+        let fh = list_font_height(0u64)
+        let st = ListState { style, height: fh, locale: User32CHost.get_user_default_lcid() }
+        s.lists.insert(hwnd, move st)
+        if (style & LBS_OWNERDRAWFIXED) != 0u32 && (style & LBS_COMBO_LIST) == 0u32 {
+            let mh = owner_measure(mut s, hwnd, ODT_LISTBOX, std.u32.MAX, fh, 0u64)
+            if s.lists.remove(hwnd) is .Some(l0) {
+                let lm = move l0
+                lm.height = mh
+                s.lists.insert(hwnd, move lm)
+            }
+        }
+        return 0i64
+    }
+    if msg == WM_DESTROY {
+        list_finish_drag(mut s, hwnd, false)
+        return list_reset(mut s, hwnd)
+    }
+    if (msg == WM_PAINT || msg == WM_PRINTCLIENT) && (wp != 0u64 || msg == WM_PAINT) {
+        let canvas = paint_begin(hwnd, wp)
+        if canvas.active {
+            list_draw(mut s, hwnd, canvas)
+            paint_end(hwnd, canvas)
+        }
+        return 0i64
+    }
+    if msg == WM_ERASEBKGND {
+        if wp != 0u64 && list_get(s, hwnd) is .Some(l) && l.redraw && (l.style & (LBS_OWNERDRAWFIXED | LBS_OWNERDRAWVARIABLE)) != 0u32 {
+            let canvas = paint_begin(hwnd, wp)
+            if canvas.active {
+                let brush = paint_background(canvas, hwnd, WM_CTLCOLORLISTBOX, 5i32)
+                let _ = User32CHost.fill_rect(canvas.dc, canvas.client, brush)
+                paint_end(hwnd, canvas)
+            }
+        }
+        return 1i64
+    }
+    if msg == WM_SETREDRAW {
+        let was = false
+        if s.lists.remove(hwnd) is .Some(l0) {
+            let lm = move l0
+            was = lm.redraw
+            lm.redraw = wp != 0u64
+            s.lists.insert(hwnd, move lm)
+        }
+        if !was && wp != 0u64 {
+            list_sync_scroll(mut s, hwnd, width, height)
+            User32CHost.invalidate_rect(hwnd, false, Rect {}, true)
+        }
+        return 0i64
+    }
+    if msg == WM_GETDLGCODE { return DLGC_WANTARROWS | DLGC_WANTCHARS }
+    if msg == WM_SETFOCUS || msg == WM_KILLFOCUS {
+        User32CHost.invalidate_rect(hwnd, false, Rect {}, false)
+        if list_get(s, hwnd) is .Some(l) && (l.style & LBS_NOTIFY) != 0u32 {
+            notify_parent_command(hwnd, if msg == WM_SETFOCUS { 4u64 } else { 5u64 })
+        }
+        return 0i64
+    }
+    if msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED || msg == WM_CANCELMODE {
+        list_finish_drag(mut s, hwnd, msg == WM_LBUTTONUP)
+        return 0i64
+    }
+    if msg == WM_MOUSEMOVE {
+        if !(list_get(s, hwnd) is .Some(l) && l.drag.active) { return 0i64 }
+    }
+    let result = 0i64
+    if msg == WM_SIZE || msg == WM_ENABLE {
+        result = 0i64
+    } else if msg == WM_SETFONT {
+        let fh = list_font_height(wp)
+        if s.lists.remove(hwnd) is .Some(l0) {
+            let lm = move l0
+            lm.font = wp
+            if (lm.style & (LBS_OWNERDRAWFIXED | LBS_OWNERDRAWVARIABLE)) == 0u32 { lm.height = fh }
+            s.lists.insert(hwnd, move lm)
+        }
+    } else if msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK || msg == WM_MOUSEMOVE {
+        if User32CHost.is_window_enabled(hwnd) { list_pointer(mut s, hwnd, msg, wp, lp, width, height) }
+    } else if msg == WM_SYSTIMER && wp == LIST_DRAG_TIMER {
+        list_pointer(mut s, hwnd, msg, wp, lp, width, height)
+    } else if msg == WM_KEYDOWN || msg == WM_CHAR {
+        if User32CHost.is_window_enabled(hwnd) { list_keyboard(mut s, hwnd, msg, wp, width, height) }
+    } else if msg == WM_MOUSEWHEEL && (wp & 12u64) == 0u64 {
+        let wl = User32CHost.get_wheel_scroll_lines()
+        if wl != 0u32 {
+            let delta = sign_ext_i16(hi_u16(wp))
+            if s.lists.remove(hwnd) is .Some(l0) {
+                let lm = move l0
+                let page = lb_visible_page(lm, height)
+                let mc = (lm.style & LBS_MULTICOLUMN) != 0u32
+                let max_l = max_i32(if mc { lb_columns(lm, width) } else { page }, 1i32)
+                let lines = min_u64(wl.to_u64(), max_l.cast_unsigned().to_u64()).cast_signed()
+                if signum_i32(lm.wheel_remainder) != signum_i32(delta) { lm.wheel_remainder = 0i32 }
+                lm.wheel_remainder = sat_add_i32(lm.wheel_remainder, delta)
+                let steps = (lm.wheel_remainder.to_i64() * lines) / 120i64
+                lm.wheel_remainder = sat_sub_i32(lm.wheel_remainder, sat_i64_to_i32((steps * 120i64) / lines))
+                let rows = steps * (if mc { page.to_i64() } else { 1i64 })
+                let nt = lm.top.to_i64() - rows
+                lm.top = clamp_i32(sat_i64_to_i32(nt), 0i32, lb_max_top(lm, width, height))
+                s.lists.insert(hwnd, move lm)
+            }
+        }
+    } else if msg == LB_SETTABSTOPS {
+        let .Some(lc) = list_get(s, hwnd) else { return 0i64 }
+        if (lc.style & LBS_USETABSTOPS) == 0u32 { set_last_error(ERR_LB_WITHOUT_TABSTOPS); return 0i64 }
+        let .Some(tabs) = paint_read_tab_stops(wp, lp) else { return 0i64 }
+        let scaled: Vec<i32> = []
+        if !tabs.is_empty() {
+            let .Some((cw, _ch)) = User32CHost.dialog_font_units(lc.font) else { return 0i64 }
+            for st in tabs.view_of() { scaled.push(paint_tab_pixel(st, cw)) }
+        }
+        if s.lists.remove(hwnd) is .Some(l0) {
+            let lm = move l0
+            lm.tabs = move scaled
+            s.lists.insert(hwnd, move lm)
+            return 1i64
+        }
+        return 0i64
+    } else if msg == LB_ADDSTRING || msg == LB_INSERTSTRING || msg == LB_ADDFILE || msg == LB_DIR {
+        let .Some(lc) = list_get(s, hwnd) else { return LB_ERR }
+        let strings = lb_has_strings(lc)
+        if (lc.style & LBS_NODATA) != 0u32 || (!strings && (msg == LB_DIR || msg == LB_ADDFILE)) {
+            set_last_error(ERR_INVALID_PARAMETER)
+            result = LB_ERR
+        } else if msg == LB_DIR {
+            match list_directory(lp.cast_unsigned(), low_u32(wp)) {
+                .Err(_) => result = LB_ERR
+                .Ok(rows) => {
+                    let last = LB_ERR
+                    for r in rows.view_of() {
+                        let idx = list_insert_one(mut s, hwnd, LB_ADDFILE, -1i32, r, 0u64)
+                        if idx < 0i64 { last = idx; break }
+                        last = if (last + 1i64) > idx { last + 1i64 } else { idx }
+                    }
+                    result = last
+                }
+            }
+        } else if strings {
+            if input_text(lp) is .Some(t) {
+                result = list_insert_one(mut s, hwnd, msg, low_u32(wp).cast_signed(), t, 0u64)
+            } else {
+                result = LB_ERR
+            }
+        } else {
+            result = list_insert_one(mut s, hwnd, msg, low_u32(wp).cast_signed(), [], lp.cast_unsigned())
+        }
+    } else if msg == LB_DELETESTRING {
+        let index = low_u32(wp).cast_signed()
+        let .Some(l0) = s.lists.remove(hwnd) else { return LB_ERR }
+        let l = move l0
+        let del_data: Option<u64> = if index >= 0i32 && index.cast_unsigned().to_u64() < l.rows.len() {
+            let r = l.rows[index.cast_unsigned().to_u64()].clone()
+            if (l.style & (LBS_OWNERDRAWFIXED | LBS_OWNERDRAWVARIABLE)) != 0u32 || r.data != 0u64 { .Some(r.data) } else { .None }
+        } else { .None }
+        result = lb_remove_row(mut l, index, width, height)
+        s.lists.insert(hwnd, move l)
+        if result >= 0i64 {
+            User32CHost.notify_win_event(0x8001u32, hwnd, -4i32, index + 1i32)
+            if del_data is .Some(d) { owner_delete(mut s, hwnd, index.cast_unsigned(), d) }
+        }
+    } else if msg == LB_RESETCONTENT {
+        result = list_reset(mut s, hwnd)
+    } else if msg == LB_FINDSTRING || msg == LB_FINDSTRINGEXACT || msg == LB_SELECTSTRING {
+        let .Some(lc) = list_get(s, hwnd) else { return LB_ERR }
+        let strings = lb_has_strings(lc)
+        let found = if (lc.style & LBS_SORT) != 0u32 && !strings {
+            match list_sorted_position(mut s, hwnd, lp.cast_unsigned(), true) {
+                .Some(i) => i.to_i64()
+                .None => LB_ERR
+            }
+        } else {
+            let text: Vec<u16> = if strings {
+                let .Some(t) = input_text(lp) else { return LB_ERR }
+                move t
+            } else { [] }
+            if list_get(s, hwnd) is .Some(l2) { lb_find(l2, low_u32(wp).cast_signed(), text.view_of(), lp.cast_unsigned(), msg == LB_FINDSTRINGEXACT) } else { LB_ERR }
+        }
+        if msg == LB_SELECTSTRING && found >= 0i64 {
+            if s.lists.remove(hwnd) is .Some(l0) {
+                let lm = move l0
+                let fi = low_u32(found.cast_unsigned()).cast_signed()
+                if lb_multi(lm) {
+                    let _ = lb_select_range(mut lm, fi, fi, true)
+                    lm.focus = fi
+                    lb_keep_visible(mut lm, fi, width, height, true)
+                } else {
+                    let _ = lb_choose(mut lm, fi, width, height)
+                }
+                s.lists.insert(hwnd, move lm)
+            }
+        }
+        result = found
+    } else if msg == WM_HSCROLL || msg == WM_VSCROLL {
+        let vert = msg == WM_VSCROLL
+        let thumb = scroll_tracked_position(s, hwnd, if vert { 1i32 } else { 0i32 }, wp) ?? hi_u16(wp).to_i32()
+        if s.lists.remove(hwnd) is .Some(l0) {
+            let lm = move l0
+            let page = lb_visible_page(lm, height)
+            let mc = (lm.style & LBS_MULTICOLUMN) != 0u32
+            if !(vert && mc) {
+                let val = if vert { lm.top } else if mc { lm.top / page } else { lm.horizontal }
+                let step = if vert { page } else if mc { max_i32(width / max_i32(lm.column, 1i32), 1i32) } else { width }
+                let code = low_u16(wp)
+                let ok = true
+                if code == 0u16 { val = sat_sub_i32(val, 1i32) }
+                else if code == 1u16 { val = sat_add_i32(val, 1i32) }
+                else if code == 2u16 { val = sat_sub_i32(val, step) }
+                else if code == 3u16 { val = sat_add_i32(val, step) }
+                else if code == 4u16 || code == 5u16 { val = thumb }
+                else if code == 6u16 { val = 0i32 }
+                else if code == 7u16 { val = std.i32.MAX }
+                else { ok = false }
+                if ok {
+                    if mc { val = sat_mul_i32(val, page) }
+                    if vert || mc { lm.top = clamp_i32(val, 0i32, lb_max_top(lm, width, height)) }
+                    else { lm.horizontal = clamp_i32(val, 0i32, max_i32(lm.extent - width, 0i32)) }
+                }
+            }
+            s.lists.insert(hwnd, move lm)
+        }
+    } else if (msg >= LB_ADDSTRING && msg <= LB_GETLISTBOXINFO) || msg == WM_GETFONT {
+        if s.lists.remove(hwnd) is .Some(l0) {
+            let lm = move l0
+            result = list_simple_msg(mut lm, msg, wp, lp, width, height)
+            s.lists.insert(hwnd, move lm)
+        } else {
+            result = LB_ERR
+        }
+    } else {
+        return User32CHost.def_window_proc_w(hwnd, msg, wp, lp)
+    }
+    if list_needs_refresh(msg) && User32CHost.window_exists(hwnd) && list_get(s, hwnd) is .Some(lr) && lr.redraw {
+        list_sync_scroll(mut s, hwnd, width, height)
+        if msg != WM_SETFONT || lp != 0i64 {
+            User32CHost.invalidate_rect(hwnd, false, Rect {}, true)
+        }
+    }
+    if msg == LB_SETCURSEL && result >= 0i64 && User32CHost.window_exists(hwnd) {
+        let child_id = low_u32(result.cast_unsigned()).cast_signed() + 1i32
+        User32CHost.notify_win_event(0x8005u32, hwnd, -4i32, child_id)
+        User32CHost.notify_win_event(0x8006u32, hwnd, -4i32, child_id)
+    }
+    result
+}

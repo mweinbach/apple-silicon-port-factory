@@ -1,0 +1,286 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Transient Alt+Tab switch window (`#32771`, `GetAltTabInfo`, `GetAltTabInfoA`,
+// `GetAltTabInfoW`).
+// Ported from crates/win32-rt/src/user32/defproc/switcher.rs.
+// Adapted from Wine 12.0-rc2 dlls/win32u/defwnd.c and win32u/ntuser_private.h.
+// Copyright 1993, 1996 Alexandre Julliard, 1995 Alex Korobka, 2022 Jacek Caban
+// for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_user32_c
+
+pub const SWITCHER_CLASS_ATOM: u16 = 32771u16
+priv const SW_EDGE: i32 = 10i32
+priv const SW_SLOT: i32 = 40i32
+priv const SW_LABEL: i32 = 24i32
+priv const ALTTABINFO_SIZE: u64 = 40u64
+
+@derive(Eq, Show)
+pub struct Switcher {
+    pub hwnd: u64
+    pub tid: u64
+    pub entries: Vec<u64>
+    pub selected: u64
+    pub columns: u64
+}
+
+priv fn switcher_rows(list: Switcher) -> u64 {
+    if list.columns == 0u64 { return 0u64 }
+    (list.entries.len() + list.columns - 1u64) / list.columns
+}
+
+priv fn switcher_width(list: Switcher) -> i32 {
+    sat_add_i32(sat_mul_i32(sat_i64_to_i32(list.columns.cast_signed()), SW_SLOT), 2i32 * SW_EDGE)
+}
+
+priv fn switcher_height(list: Switcher) -> i32 {
+    sat_add_i32(sat_add_i32(sat_mul_i32(sat_i64_to_i32(switcher_rows(list).cast_signed()), SW_SLOT), 2i32 * SW_EDGE), SW_LABEL)
+}
+
+priv fn switcher_label(hwnd: u64) -> Vec<u16> needs { User32CHost } {
+    let .Some(w) = User32CHost.window_snapshot(hwnd) else { return [] }
+    if User32CHost.internal_text(hwnd) is .Some(t) && !t.is_empty() {
+        return move t
+    }
+    str_to_utf16(w.class_name)
+}
+
+priv fn switcher_by_handle(s: User32CState, hwnd: u64) -> Option<Switcher> {
+    for item in s.switchers.view_of() {
+        if item.hwnd == hwnd { return .Some(item.clone()) }
+    }
+    .None
+}
+
+pub fn switcher_destroyed(mut s: User32CState, hwnd: u64) {
+    let kept: Vec<Switcher> = []
+    for item in s.switchers.view_of() {
+        if item.hwnd != hwnd { kept.push(item.clone()) }
+    }
+    s.switchers = move kept
+}
+
+priv fn switcher_candidates() -> Vec<u64> needs { User32CHost } {
+    let out: Vec<u64> = []
+    for h in User32CHost.top_level_windows().view_of() {
+        let .Some(d) = User32CHost.window_snapshot(h) else { continue }
+        if d.visible
+            && !d.destroying
+            && d.parent == 0u64
+            && !d.message_only
+            && (d.style & WS_CHILD) == 0u32
+            && d.class_atom != SWITCHER_CLASS_ATOM
+            && ((d.exstyle & WS_EX_APPWINDOW) != 0u32
+                || (d.owner == 0u64 && (d.exstyle & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) == 0u32))
+        {
+            out.push(h)
+        }
+    }
+    move out
+}
+
+priv fn switcher_step(entries: [u64], selected: u64, reverse: bool) -> u64 needs { User32CHost } {
+    let count = entries.len()
+    if count == 0u64 { return 0u64 }
+    let sel = selected
+    for _ in 0u64..count {
+        let delta = if reverse { count - 1u64 } else { 1u64 }
+        sel = (sel + delta) % count
+        if User32CHost.window_exists(entries[sel]) { break }
+    }
+    sel
+}
+
+pub fn switcher_advance(mut s: User32CState, origin: u64, reverse: bool) needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let tid = current_tid()
+    let active_idx: Option<u64> = .None
+    for i in 0u64..s.switchers.len() {
+        if s.switchers[i].tid == tid { active_idx = .Some(i); break }
+    }
+    if active_idx is .Some(idx) {
+        let cur = s.switchers[idx].clone()
+        let next_sel = switcher_step(cur.entries.view_of(), cur.selected, reverse)
+        let kept: Vec<Switcher> = []
+        let found = false
+        for item in s.switchers.view_of() {
+            if item.hwnd == cur.hwnd {
+                kept.push(Switcher { hwnd: item.hwnd, tid: item.tid, entries: item.entries.clone(), selected: next_sel, columns: item.columns })
+                found = true
+            } else {
+                kept.push(item.clone())
+            }
+        }
+        s.switchers = move kept
+        if found {
+            User32CHost.invalidate_rect(cur.hwnd, false, Rect {}, false)
+            User32CHost.update_window(cur.hwnd)
+        }
+        return
+    }
+    let entries = switcher_candidates()
+    if entries.len() < 2u64 { return }
+    let selected = vec_u64_index_of(entries.view_of(), origin) ?? 0u64
+    let screen_w = max_i32(User32CHost.get_system_metrics(0i32), 160i32)
+    let screen_h = max_i32(User32CHost.get_system_metrics(1i32), 160i32)
+    let max_cols = clamp_i32((screen_w - (2i32 * SW_EDGE)) / SW_SLOT, 2i32, 12i32).cast_unsigned().to_u64()
+    let columns = min_u64(entries.len(), max_cols)
+    let next_sel = switcher_step(entries.view_of(), selected, reverse)
+    let probe = Switcher { hwnd: 0u64, tid, entries: entries.clone(), selected: next_sel, columns }
+    let w = switcher_width(probe)
+    let h = switcher_height(probe)
+    let hwnd = User32CHost.create_window_ex_w(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+        SWITCHER_CLASS_ATOM.to_u64(),
+        0u64,
+        WS_POPUP,
+        (screen_w - w) / 2i32,
+        (screen_h - h) / 2i32,
+        w,
+        h,
+        0u64, 0u64, 0u64, 0u64,
+    )
+    if hwnd == 0u64 { return }
+    for item in s.switchers.view_of() {
+        if item.tid == tid {
+            let _ = User32CHost.destroy_window(hwnd)
+            return
+        }
+    }
+    s.switchers.push(Switcher { hwnd, tid, entries: move entries, selected: next_sel, columns })
+    let _ = User32CHost.show_window(hwnd, SW_SHOWNOACTIVATE)
+    User32CHost.update_window(hwnd)
+}
+
+pub fn switcher_finish(mut s: User32CState, commit: bool) needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let tid = current_tid()
+    let kept: Vec<Switcher> = []
+    let found: Option<Switcher> = .None
+    for item in s.switchers.view_of() {
+        if found.is_none() && item.tid == tid {
+            found = .Some(item.clone())
+        } else {
+            kept.push(item.clone())
+        }
+    }
+    s.switchers = move kept
+    let .Some(list) = found else { return }
+    let _ = User32CHost.destroy_window(list.hwnd)
+    if list.selected < list.entries.len() {
+        let target = list.entries[list.selected]
+        if commit && User32CHost.window_exists(target) {
+            if User32CHost.is_iconic(target) {
+                let _ = User32CHost.show_window(target, SW_RESTORE)
+            }
+            let _ = User32CHost.set_foreground_window(target)
+        }
+    }
+}
+
+priv fn switcher_draw(list: Switcher, dc: u64) needs { User32CHost } {
+    let w = switcher_width(list)
+    let h = switcher_height(list)
+    let rect = Rect.new(0i32, 0i32, w, h)
+    let _ = User32CHost.fill_rect(dc, rect, User32CHost.get_sys_color_brush(15i32))
+    let _ = User32CHost.frame_rect(dc, rect, User32CHost.get_sys_color_brush(16i32))
+    for i in 0u64..list.entries.len() {
+        let left = SW_EDGE + ((i % list.columns).to_i64() * SW_SLOT.to_i64()).to_i32()
+        let top = SW_EDGE + ((i / list.columns).to_i64() * SW_SLOT.to_i64()).to_i32()
+        if list.selected == i {
+            let _ = User32CHost.frame_rect(dc, Rect.new(left, top, left + SW_SLOT, top + SW_SLOT), User32CHost.get_sys_color_brush(13i32))
+        }
+        let icon = User32CHost.default_get_icon(list.entries[i], 1u64)
+        if icon == 0u64 {
+            icon = User32CHost.load_icon_w(0u64, 32512u64)
+        }
+        if icon != 0u64 {
+            let _ = User32CHost.draw_icon_ex(dc, left + 4i32, top + 4i32, icon, 32i32, 32i32)
+        }
+    }
+    if list.selected < list.entries.len() {
+        let label = switcher_label(list.entries[list.selected])
+        let cap = Rect.new(SW_EDGE, h - SW_EDGE - SW_LABEL, w - SW_EDGE, h - SW_EDGE)
+        let _ = User32CHost.draw_text_w(dc, label.view_of(), cap, 0x8825u32)
+    }
+}
+
+pub fn switcher_window_proc(s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { User32CHost } {
+    if msg == WM_PAINT {
+        if switcher_by_handle(s, hwnd) is .Some(list) {
+            let dc = User32CHost.begin_paint(hwnd)
+            if dc != 0u64 {
+                switcher_draw(list, dc)
+                User32CHost.end_paint(hwnd)
+            }
+            return 0i64
+        }
+    }
+    User32CHost.def_window_proc_w(hwnd, msg, wp, lp)
+}
+
+priv fn alt_tab_info_impl(s: User32CState, hwnd: u64, index: i32, out: u64, text: u64, capacity: u32, ansi: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if !User32CHost.window_exists(hwnd) {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return WIN32_FALSE
+    }
+    let .Some(list) = switcher_by_handle(s, hwnd) else { return WIN32_FALSE }
+    if !guest_valid(out, ALTTABINFO_SIZE, true) {
+        set_last_error(ERR_NOACCESS)
+        return WIN32_FALSE
+    }
+    let count_i32 = sat_i64_to_i32(list.entries.len().cast_signed())
+    if (rd_u32(out) ?? 0u32) != ALTTABINFO_SIZE.to_u32() || index < -1i32 || index >= count_i32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if index != -1i32 && text != 0u64 && capacity > 0u32 {
+        let label = switcher_label(list.entries[index.cast_unsigned().to_u64()])
+        let room = (capacity - 1u32).to_u64()
+        if ansi {
+            let converted = match User32CHost.wide_to_mb(0u32, label.view_of()) {
+                .Ok(b) => move b
+                .Err(e) => { set_last_error(e); return WIN32_FALSE }
+            }
+            let n = min_u64(converted.len(), room)
+            if !guest_valid(text, n + 1u64, true) {
+                set_last_error(ERR_NOACCESS)
+                return WIN32_FALSE
+            }
+            if n > 0u64 {
+                let prefix = converted.slice(0u64, n)
+                let _ = wr_bytes(text, prefix.view_of())
+            }
+            let _ = wr_u8(text + n, 0u8)
+        } else {
+            let n = min_u64(label.len(), room)
+            let .Some(bytes) = checked_mul64(n + 1u64, 2u64) else {
+                set_last_error(ERR_NOACCESS)
+                return WIN32_FALSE
+            }
+            if !guest_valid(text, bytes, true) {
+                set_last_error(ERR_NOACCESS)
+                return WIN32_FALSE
+            }
+            write_u16_to_guest(text, label.view_of(), n, true)
+        }
+    }
+    let cols = if list.columns == 0u64 { 1u64 } else { list.columns }
+    let _ = wr_u32(out, ALTTABINFO_SIZE.to_u32())
+    let _ = wr_i32(out + 4u64, count_i32)
+    let _ = wr_i32(out + 8u64, sat_i64_to_i32(cols.cast_signed()))
+    let _ = wr_i32(out + 12u64, sat_i64_to_i32(switcher_rows(list).cast_signed()))
+    let _ = wr_i32(out + 16u64, sat_i64_to_i32((list.selected % cols).cast_signed()))
+    let _ = wr_i32(out + 20u64, sat_i64_to_i32((list.selected / cols).cast_signed()))
+    let _ = wr_i32(out + 24u64, SW_SLOT)
+    let _ = wr_i32(out + 28u64, SW_SLOT)
+    let _ = wr_i32(out + 32u64, SW_EDGE)
+    let _ = wr_i32(out + 36u64, SW_EDGE)
+    WIN32_TRUE
+}
+
+pub fn u32_get_alt_tab_info_a(s: User32CState, hwnd: u64, index: i32, out: u64, text: u64, capacity: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    alt_tab_info_impl(s, hwnd, index, out, text, capacity, true)
+}
+
+pub fn u32_get_alt_tab_info_w(s: User32CState, hwnd: u64, index: i32, out: u64, text: u64, capacity: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    alt_tab_info_impl(s, hwnd, index, out, text, capacity, false)
+}

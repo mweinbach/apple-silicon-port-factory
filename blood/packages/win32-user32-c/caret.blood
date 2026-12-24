@@ -1,0 +1,393 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Per-input-thread carets (`CreateCaret`, `DestroyCaret`, `ShowCaret`,
+// `HideCaret`, `GetCaretPos`, `SetCaretPos`, `GetCaretBlinkTime`,
+// `SetCaretBlinkTime`) and reserved `WM_SYSTIMER` (`0xFFFF`).
+// Ported from crates/win32-rt/src/user32/controls/caret.rs.
+// Adapted from Wine 12.0-rc2 dlls/win32u/input.c and server/queue.c.
+// Copyright 1993 Bob Amstadt, David Metcalfe, 1996 Albrecht Kleine, Frans van
+// Dorsselaer, 1997 David Faure, 1998 Morten Welinder, Ulrich Weigand, 2000,
+// 2002 Alexandre Julliard, 2001 Eric Pouech.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_user32_c
+
+pub const SYSTEM_TIMER_CARET: u64 = 0xFFFFu64
+priv const CARET_MASK_SOLID: u32 = 0u32
+priv const CARET_MASK_GRAY: u32 = 1u32
+priv const CARET_MASK_IMAGE: u32 = 2u32
+priv const ROP_DSTINVERT: u32 = 0x0055_0009u32
+priv const ROP_PATINVERT: u32 = 0x005A_0049u32
+priv const ROP_SRCINVERT: u32 = 0x0066_0046u32
+
+@derive(Copy, Default, Eq, Show)
+pub struct CaretState {
+    pub hwnd: u64 = 0u64
+    pub pos: Point = Point {}
+    pub has_edit_clip: bool = false
+    pub edit_clip: Rect = Rect {}
+    pub width: i32 = 0i32
+    pub height: i32 = 0i32
+    pub mask_kind: u32 = 0u32
+    pub bitmap: u64 = 0u64
+    pub hidden: u32 = 1u32
+    pub painting: u32 = 0u32
+    pub lit: bool = false
+    pub drawn: bool = false
+}
+
+priv fn caret_rect(c: CaretState) -> Rect {
+    Rect.new(
+        c.pos.x,
+        c.pos.y,
+        std.i32.wrapping_add(c.pos.x, c.width),
+        std.i32.wrapping_add(c.pos.y, c.height),
+    )
+}
+
+pub fn caret_info(s: User32CState, tid_in: u64) -> Option<(u64, Rect, bool)> needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let tid = if tid_in == 0u64 {
+        let fg = User32CHost.get_foreground_window()
+        if User32CHost.window_snapshot(fg) is .Some(w) {
+            w.tid
+        } else if User32CHost.window_snapshot(User32CHost.focus_window()) is .Some(w) {
+            w.tid
+        } else {
+            current_tid()
+        }
+    } else {
+        tid_in
+    }
+    let .Some(c) = s.carets.lookup(tid) else { return .None }
+    .Some((c.hwnd, caret_rect(c), c.hidden == 0u32 && c.painting == 0u32))
+}
+
+pub fn u32_get_caret_blink_time(s: User32CState) -> u32 {
+    s.caret_blink_ms
+}
+
+priv fn caret_arm(s: User32CState, hwnd: u64, visible: bool) needs { User32CHost } {
+    let delay = s.caret_blink_ms
+    if visible && delay != std.u32.MAX {
+        User32CHost.set_system_timer(hwnd, SYSTEM_TIMER_CARET, delay)
+    } else {
+        User32CHost.kill_system_timer(hwnd, SYSTEM_TIMER_CARET)
+    }
+}
+
+pub fn u32_set_caret_blink_time(mut s: User32CState, value: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if s.destroyed { return WIN32_FALSE }
+    s.caret_blink_ms = value
+    let tid = current_tid()
+    let before: Option<CaretState> = .None
+    if s.carets.remove(tid) is .Some(c) {
+        if c.hidden == 0u32 {
+            before = .Some(c)
+            let upd = CaretState {
+                hwnd: c.hwnd, pos: c.pos, has_edit_clip: c.has_edit_clip, edit_clip: c.edit_clip,
+                width: c.width, height: c.height, mask_kind: c.mask_kind, bitmap: c.bitmap,
+                hidden: c.hidden, painting: c.painting, lit: true, drawn: c.drawn,
+            }
+            s.carets.insert(tid, upd)
+        } else {
+            s.carets.insert(tid, c)
+        }
+    }
+    if before is .Some(b) {
+        if !b.lit {
+            caret_reconcile(mut s, .Some(b))
+        }
+        caret_arm(s, b.hwnd, true)
+    }
+    WIN32_TRUE
+}
+
+pub fn caret_toggle(mut s: User32CState, hwnd: u64) needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let tid = current_tid()
+    let before: Option<CaretState> = .None
+    if s.carets.remove(tid) is .Some(c) {
+        if c.hwnd == hwnd && c.hidden == 0u32 {
+            before = .Some(c)
+            let next_lit = s.caret_blink_ms == std.u32.MAX || !c.lit
+            let upd = CaretState {
+                hwnd: c.hwnd, pos: c.pos, has_edit_clip: c.has_edit_clip, edit_clip: c.edit_clip,
+                width: c.width, height: c.height, mask_kind: c.mask_kind, bitmap: c.bitmap,
+                hidden: c.hidden, painting: c.painting, lit: next_lit, drawn: c.drawn,
+            }
+            s.carets.insert(tid, upd)
+        } else {
+            s.carets.insert(tid, c)
+        }
+    }
+    if before.is_some() {
+        caret_reconcile(mut s, before)
+    }
+}
+
+pub fn caret_paint(mut s: User32CState, hwnd: u64, entering: bool) needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if hwnd == 0u64 || User32CHost.is_main_thread() { return }
+    let tid = current_tid()
+    let before: Option<CaretState> = .None
+    if s.carets.remove(tid) is .Some(c) {
+        if c.hwnd == hwnd {
+            let next_p = if entering {
+                if c.painting == std.u32.MAX { std.u32.MAX } else { c.painting + 1u32 }
+            } else {
+                if c.painting == 0u32 { 0u32 } else { c.painting - 1u32 }
+            }
+            if (next_p == 0u32) != (c.painting == 0u32) {
+                before = .Some(c)
+            }
+            let upd = CaretState {
+                hwnd: c.hwnd, pos: c.pos, has_edit_clip: c.has_edit_clip, edit_clip: c.edit_clip,
+                width: c.width, height: c.height, mask_kind: c.mask_kind, bitmap: c.bitmap,
+                hidden: c.hidden, painting: next_p, lit: c.lit, drawn: c.drawn,
+            }
+            s.carets.insert(tid, upd)
+        } else {
+            s.carets.insert(tid, c)
+        }
+    }
+    if before.is_some() {
+        caret_reconcile(mut s, before)
+    }
+}
+
+priv fn caret_clone_image(bitmap: u64) -> Option<(u64, i32, i32)> needs { User32CHost } {
+    if User32CHost.gdi_get_object_type(bitmap) != 7u32 { return .None }
+    let .Some(info) = User32CHost.gdi_get_bitmap_info(bitmap) else { return .None }
+    if info.width <= 0i32 || info.height <= 0i32 || info.planes != 1u16 || info.bpp == 0u16 {
+        return .None
+    }
+    let size = User32CHost.gdi_get_bitmap_bits_len(bitmap)
+    if size <= 0i32 { return .None }
+    let copy = User32CHost.gdi_clone_bitmap(bitmap, info.width, info.height, info.bpp.to_u32())
+    if copy == 0u64 { return .None }
+    .Some((copy, info.width, info.height))
+}
+
+pub fn u32_create_caret(mut s: User32CState, hwnd: u64, bitmap: u64, width_in: i32, height_in: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if s.destroyed {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return WIN32_FALSE
+    }
+    let .Some(w) = User32CHost.window_snapshot(hwnd) else {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return WIN32_FALSE
+    }
+    let tid = current_tid()
+    if w.tid != tid {
+        set_last_error(ERR_WINDOW_OF_OTHER_THREAD)
+        return WIN32_FALSE
+    }
+    let mask_kind = CARET_MASK_SOLID
+    let owned_bmp: u64 = 0u64
+    let width = width_in
+    let height = height_in
+    if bitmap > 1u64 {
+        let .Some((copy, bw, bh)) = caret_clone_image(bitmap) else {
+            set_last_error(ERR_INVALID_HANDLE)
+            return WIN32_FALSE
+        }
+        mask_kind = CARET_MASK_IMAGE
+        owned_bmp = copy
+        width = bw
+        height = bh
+    } else {
+        if width == 0i32 { width = User32CHost.get_system_metrics(5i32) }
+        if height == 0i32 { height = User32CHost.get_system_metrics(6i32) }
+        if width <= 0i32 || height <= 0i32 || checked_mul_i32(width, height).is_none() {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+        mask_kind = if bitmap == 1u64 { CARET_MASK_GRAY } else { CARET_MASK_SOLID }
+    }
+    let old = s.carets.remove(tid)
+    let pos = if old is .Some(prev) && prev.hwnd == hwnd { prev.pos } else { Point {} }
+    s.carets.insert(tid, CaretState {
+        hwnd, pos, has_edit_clip: false, edit_clip: Rect {},
+        width, height, mask_kind, bitmap: owned_bmp,
+        hidden: 1u32, painting: 0u32, lit: false, drawn: false,
+    })
+    caret_reconcile(mut s, old)
+    if old is .Some(c) {
+        if c.hidden == 0u32 { caret_arm(s, c.hwnd, false) }
+        if c.bitmap != 0u64 { let _ = User32CHost.gdi_delete_object(c.bitmap) }
+    }
+    WIN32_TRUE
+}
+
+pub fn caret_destroy_impl(mut s: User32CState, hwnd: Option<u64>) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if User32CHost.is_main_thread() || s.destroyed { return WIN32_FALSE }
+    let tid = current_tid()
+    let .Some(c) = s.carets.remove(tid) else { return WIN32_FALSE }
+    if hwnd is .Some(h) {
+        if c.hwnd != h {
+            s.carets.insert(tid, c)
+            return WIN32_FALSE
+        }
+    }
+    caret_reconcile(mut s, .Some(c))
+    if c.hidden == 0u32 { caret_arm(s, c.hwnd, false) }
+    if c.bitmap != 0u64 { let _ = User32CHost.gdi_delete_object(c.bitmap) }
+    WIN32_TRUE
+}
+
+pub fn u32_destroy_caret(mut s: User32CState) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    caret_destroy_impl(mut s, .None)
+}
+
+priv fn caret_visible(mut s: User32CState, hwnd: u64, show: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let tid = current_tid()
+    let .Some(c) = s.carets.remove(tid) else { return WIN32_FALSE }
+    if hwnd != 0u64 && hwnd != c.hwnd {
+        s.carets.insert(tid, c)
+        set_last_error(ERR_ACCESS_DENIED)
+        return WIN32_FALSE
+    }
+    let next_hidden = if show {
+        if c.hidden == 0u32 { 0u32 } else { c.hidden - 1u32 }
+    } else {
+        if c.hidden == std.u32.MAX { std.u32.MAX } else { c.hidden + 1u32 }
+    }
+    let toggled = (c.hidden == 0u32) != (next_hidden == 0u32)
+    let next_lit = if toggled { next_hidden == 0u32 } else { c.lit }
+    s.carets.insert(tid, CaretState {
+        hwnd: c.hwnd, pos: c.pos, has_edit_clip: c.has_edit_clip, edit_clip: c.edit_clip,
+        width: c.width, height: c.height, mask_kind: c.mask_kind, bitmap: c.bitmap,
+        hidden: next_hidden, painting: c.painting, lit: next_lit, drawn: c.drawn,
+    })
+    if toggled {
+        caret_reconcile(mut s, .Some(c))
+        caret_arm(s, c.hwnd, show)
+    }
+    WIN32_TRUE
+}
+
+pub fn u32_show_caret(mut s: User32CState, hwnd: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    caret_visible(mut s, hwnd, true)
+}
+
+pub fn u32_hide_caret(mut s: User32CState, hwnd: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    caret_visible(mut s, hwnd, false)
+}
+
+pub fn u32_get_caret_pos(s: User32CState, output: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if !guest_valid(output, 8u64, true) {
+        set_last_error(ERR_NOACCESS)
+        return WIN32_FALSE
+    }
+    let tid = current_tid()
+    let .Some(c) = s.carets.lookup(tid) else { return WIN32_FALSE }
+    wr_point(output, c.pos)
+    WIN32_TRUE
+}
+
+priv fn caret_move_to(mut s: User32CState, x: i32, y: i32, edit: Option<(u64, Rect)>) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let tid = current_tid()
+    let .Some(c) = s.carets.remove(tid) else { return WIN32_FALSE }
+    let has_clip = c.has_edit_clip
+    let clip = c.edit_clip
+    if edit is .Some((hwnd, r)) {
+        if hwnd != c.hwnd {
+            s.carets.insert(tid, c)
+            return WIN32_FALSE
+        }
+        has_clip = true
+        clip = r
+    }
+    if c.pos.x == x && c.pos.y == y && has_clip == c.has_edit_clip && (!has_clip || clip == c.edit_clip) {
+        s.carets.insert(tid, c)
+        return WIN32_TRUE
+    }
+    let lit = c.hidden == 0u32
+    s.carets.insert(tid, CaretState {
+        hwnd: c.hwnd, pos: Point { x, y }, has_edit_clip: has_clip, edit_clip: clip,
+        width: c.width, height: c.height, mask_kind: c.mask_kind, bitmap: c.bitmap,
+        hidden: c.hidden, painting: c.painting, lit, drawn: c.drawn,
+    })
+    if lit {
+        caret_reconcile(mut s, .Some(c))
+        caret_arm(s, c.hwnd, true)
+    }
+    WIN32_TRUE
+}
+
+pub fn u32_set_caret_pos(mut s: User32CState, x: i32, y: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    caret_move_to(mut s, x, y, .None)
+}
+
+pub fn caret_set_edit_pos(mut s: User32CState, hwnd: u64, pos: Point, clip: Rect) needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let _ = caret_move_to(mut s, pos.x, pos.y, .Some((hwnd, clip)))
+}
+
+pub fn caret_drawable(dc: u64) -> bool needs { User32CHost } {
+    let bmp = User32CHost.gdi_get_current_object(dc, 7u32)
+    bmp != 0u64 && User32CHost.gdi_get_bitmap_bits_len(bmp) > 0i32
+}
+
+priv fn caret_xor_mask(c: CaretState, dc: u64) -> bool needs { User32CHost } {
+    if c.mask_kind == CARET_MASK_SOLID {
+        User32CHost.gdi_pat_blt(dc, c.pos.x, c.pos.y, c.width, c.height, ROP_DSTINVERT)
+    } else if c.mask_kind == CARET_MASK_GRAY {
+        let prev = User32CHost.gdi_select_object(dc, User32CHost.gdi_get_stock_object(2i32))
+        if prev == 0u64 { return false }
+        let ok = User32CHost.gdi_pat_blt(dc, c.pos.x, c.pos.y, c.width, c.height, ROP_PATINVERT)
+        let _ = User32CHost.gdi_select_object(dc, prev)
+        ok
+    } else {
+        if c.bitmap == 0u64 { return false }
+        let src = User32CHost.gdi_create_compatible_dc(dc)
+        if src == 0u64 { return false }
+        let prev = User32CHost.gdi_select_object(src, c.bitmap)
+        let ok = prev != 0u64 && User32CHost.gdi_bit_blt(dc, c.pos.x, c.pos.y, c.width, c.height, src, 0i32, 0i32, ROP_SRCINVERT)
+        if prev != 0u64 { let _ = User32CHost.gdi_select_object(src, prev) }
+        User32CHost.gdi_delete_dc(src)
+        ok
+    }
+}
+
+priv fn caret_raster(c: CaretState, dc: u64) -> bool needs { User32CHost } {
+    if !c.has_edit_clip { return caret_xor_mask(c, dc) }
+    if Rect.intersect(c.edit_clip, caret_rect(c)).is_none() { return false }
+    let saved = User32CHost.gdi_save_dc(dc)
+    if saved == 0i32 { return false }
+    let drawn = User32CHost.gdi_intersect_clip_rect(dc, c.edit_clip) > 1i32 && caret_xor_mask(c, dc)
+    let _ = User32CHost.gdi_restore_dc(dc, saved)
+    drawn
+}
+
+priv fn caret_on_window(frame: CaretState) -> bool needs { User32CHost } {
+    if !User32CHost.window_exists(frame.hwnd) { return false }
+    let dc = User32CHost.get_dc(frame.hwnd)
+    if dc == 0u64 { return false }
+    let ok = caret_drawable(dc) && caret_raster(frame, dc)
+    User32CHost.release_dc(frame.hwnd, dc)
+    ok
+}
+
+pub fn caret_reconcile(mut s: User32CState, previous: Option<CaretState>) needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let last = get_last_error()
+    if previous is .Some(old) && old.drawn {
+        let _ = caret_on_window(old)
+    }
+    let tid = current_tid()
+    let drawn = false
+    if s.carets.lookup(tid) is .Some(cur) && cur.hidden == 0u32 && cur.painting == 0u32 && cur.lit {
+        drawn = caret_on_window(cur)
+    }
+    if s.carets.remove(tid) is .Some(c) {
+        s.carets.insert(tid, CaretState {
+            hwnd: c.hwnd, pos: c.pos, has_edit_clip: c.has_edit_clip, edit_clip: c.edit_clip,
+            width: c.width, height: c.height, mask_kind: c.mask_kind, bitmap: c.bitmap,
+            hidden: c.hidden, painting: c.painting, lit: c.lit, drawn,
+        })
+    }
+    set_last_error(last)
+}
+
+pub fn caret_draw(s: User32CState, hwnd: u64, dc: u64) -> bool needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let tid = current_tid()
+    let .Some(c) = s.carets.lookup(tid) else { return false }
+    if c.hwnd != hwnd || c.hidden != 0u32 || c.painting != 0u32 || !c.lit { return false }
+    caret_drawable(dc) && caret_raster(c, dc)
+}

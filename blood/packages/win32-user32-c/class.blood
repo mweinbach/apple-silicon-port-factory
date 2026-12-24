@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Window class lookup and unregistration (`GetClassInfo{A,W,ExA,ExW}`,
+// `UnregisterClassA`) plus built-in system class table and atom recycling.
+// Ported from crates/win32-rt/src/user32/class.rs.
+// Adapted from Wine 12.0-rc2 dlls/win32u/class.c (Copyright 1993, 1996, 2003
+// Alexandre Julliard, 1995 Martin von Loewis, 1998 Juergen Schmied) and
+// server/{class,atom}.c (Copyright 1999-2000, 2003 Alexandre Julliard, 2000
+// Turchanov Sergei, 2002 Mike McCormack).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_user32_c
+
+pub const CS_VREDRAW: u32 = 0x0001u32
+pub const CS_HREDRAW: u32 = 0x0002u32
+pub const CS_DBLCLKS: u32 = 0x0008u32
+pub const CS_PARENTDC: u32 = 0x0080u32
+pub const CS_NOCLOSE: u32 = 0x0200u32
+pub const CS_SAVEBITS: u32 = 0x0800u32
+pub const CS_GLOBALCLASS: u32 = 0x4000u32
+
+/// Predefined dialog box class atom (`WC_DIALOG` = `#32770`).
+pub const ATOM_DIALOG: u16 = 32770u16
+/// First string-class atom allocated in the local table (`0xC000`).
+pub const FIRST_CLASS_ATOM: u16 = 0xC000u16
+priv const DLGWINDOWEXTRA: i32 = 30i32
+priv const MAX_CLASS_EXTRA: i32 = 4096i32
+priv const WNDCLASS_SIZE: u64 = 72u64
+priv const WNDCLASSEX_SIZE: u64 = 80u64
+
+/// Metadata record for a registered window class.
+@derive(Default, Eq, Show)
+pub struct ClassRecord {
+    pub atom: u16 = 0u16
+    pub name: str = ""
+    pub style: u32 = 0u32
+    pub wndproc: u64 = 0u64
+    pub cls_extra: i32 = 0i32
+    pub wnd_extra: i32 = 0i32
+    pub instance: u64 = 0u64
+    pub icon: u64 = 0u64
+    pub icon_sm: u64 = 0u64
+    pub cursor: u64 = 0u64
+    pub background: u64 = 0u64
+    pub menu_name: u64 = 0u64
+    pub unicode: bool = true
+    pub system: bool = false
+    pub global: bool = false
+}
+
+/// Class name argument: an integer atom (`MAKEINTATOM`) or a string.
+@derive(Eq, Show)
+pub enum ClassName {
+    Atom(u16)
+    Name(str)
+}
+
+priv fn make_sys_class(
+    mut next_atom: u16,
+    atom_override: Option<u16>,
+    name: str,
+    style: u32,
+    wndproc: u64,
+    wnd_extra: i32,
+    background: u64,
+) -> ClassRecord {
+    let atom = match atom_override {
+        .Some(a) => a
+        .None => {
+            let a = next_atom
+            next_atom = std.u16.wrapping_add(a, 1u16)
+            a
+        }
+    }
+    ClassRecord {
+        atom
+        name: name.clone()
+        style: style | CS_GLOBALCLASS
+        wndproc
+        cls_extra: 0i32
+        wnd_extra
+        instance: 0u64
+        icon: 0u64
+        icon_sm: 0u64
+        cursor: 0u64
+        background
+        menu_name: 0u64
+        unicode: true
+        system: true
+        global: true
+    }
+}
+
+/// Build the 11 built-in USER32 global system classes matching `class.rs`.
+pub fn builtin_system_classes(mut next_atom: u16) -> Vec<ClassRecord> {
+    let out: Vec<ClassRecord> = []
+    let switcher_proc = DISPATCH_INTERNAL_BASE + (INT_SLOT_SWITCHER_WNDPROC * DISPATCH_STRIDE)
+    out.push(make_sys_class(mut next_atom, .Some(ATOM_DIALOG), "#32770", CS_DBLCLKS | CS_SAVEBITS, WNDPROC_HANDLE_DEF_DLG_W, DLGWINDOWEXTRA, 0u64))
+    out.push(make_sys_class(mut next_atom, .Some(SWITCHER_CLASS_ATOM), "#32771", CS_SAVEBITS | CS_HREDRAW | CS_VREDRAW, switcher_proc, 0i32, 0u64))
+    out.push(make_sys_class(mut next_atom, .None, "Button", CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW | CS_PARENTDC, WNDPROC_HANDLE_BUTTON, 8i32, 0u64))
+    out.push(make_sys_class(mut next_atom, .None, "Edit", CS_DBLCLKS | CS_PARENTDC, WNDPROC_HANDLE_EDIT, 0i32, 0u64))
+    out.push(make_sys_class(mut next_atom, .None, "Static", CS_DBLCLKS | CS_PARENTDC, WNDPROC_HANDLE_STATIC, 0i32, 0u64))
+    out.push(make_sys_class(mut next_atom, .None, "ListBox", CS_DBLCLKS | CS_PARENTDC, WNDPROC_HANDLE_DEFAULT_CTRL, 0i32, 0u64))
+    out.push(make_sys_class(mut next_atom, .None, "ScrollBar", CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW | CS_PARENTDC, WNDPROC_HANDLE_DEFAULT_CTRL, 0i32, 0u64))
+    out.push(make_sys_class(mut next_atom, .None, "ComboBox", CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW | CS_PARENTDC, WNDPROC_HANDLE_DEFAULT_CTRL, 0i32, 0u64))
+    out.push(make_sys_class(mut next_atom, .None, "ComboLBox", CS_DBLCLKS | CS_SAVEBITS, WNDPROC_HANDLE_DEFAULT_CTRL, 8i32, 0u64))
+    out.push(make_sys_class(mut next_atom, .None, "IME", 0u32, WNDPROC_HANDLE_IME, 16i32, 0u64))
+    // COLOR_APPWORKSPACE + 1 encoded as a class background brush.
+    out.push(make_sys_class(mut next_atom, .None, "MDIClient", 0u32, WNDPROC_HANDLE_DEFAULT_CTRL, 16i32, 13u64))
+    move out
+}
+
+priv fn ctz_u64(v: u64) -> u64 {
+    let x = v
+    let n: u64 = 0u64
+    while n < 64u64 && (x & 1u64) == 0u64 {
+        x = x >> 1u64
+        n += 1u64
+    }
+    n
+}
+
+/// Allocate the next available class atom in `0xC000..=0xFFFF`, recycling once wrapped.
+pub fn next_class_atom(next: u16, used: [u16]) -> Option<u16> {
+    if next >= FIRST_CLASS_ATOM {
+        return .Some(next)
+    }
+    let free: [u64; 256] = [std.u64.MAX; 256]
+    for atom in used {
+        if atom >= FIRST_CLASS_ATOM {
+            let offset = (atom - FIRST_CLASS_ATOM).to_u64()
+            let word = offset / 64u64
+            let bit = offset % 64u64
+            free[word] = free[word] & ((1u64 << bit) ^ std.u64.MAX)
+        }
+    }
+    for i in 0u64..256u64 {
+        let w = free[i]
+        if w != 0u64 {
+            let slot = (i * 64u64) + ctz_u64(w)
+            return .Some(FIRST_CLASS_ATOM + (slot & 0xFFFFu64).to_u16())
+        }
+    }
+    .None
+}
+
+/// Register a class into the local `User32CState.classes` table (returns `0` on error).
+pub fn register_class_local(mut s: User32CState, desc: ClassRecord) -> u16 needs { port_guest_mem.GuestMemSys } {
+    if s.destroyed {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u16
+    }
+    if desc.wndproc == 0u64
+        || desc.cls_extra < 0i32 || desc.cls_extra > MAX_CLASS_EXTRA
+        || desc.wnd_extra < 0i32 || desc.wnd_extra > MAX_CLASS_EXTRA
+    {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u16
+    }
+    let used: Vec<u16> = []
+    for c in s.classes.view_of() {
+        if ascii_eq_ignore_case(c.name, desc.name) {
+            set_last_error(ERR_CLASS_ALREADY_EXISTS)
+            return 0u16
+        }
+        used.push(c.atom)
+    }
+    let .Some(atom) = next_class_atom(s.next_class_atom, used.view_of()) else {
+        set_last_error(ERR_NOT_ENOUGH_MEMORY)
+        return 0u16
+    }
+    if s.next_class_atom != 0u16 {
+        s.next_class_atom = if atom == std.u16.MAX { 0u16 } else { atom + 1u16 }
+    }
+    s.classes.push(ClassRecord {
+        atom
+        name: desc.name.clone()
+        style: desc.style
+        wndproc: desc.wndproc
+        cls_extra: desc.cls_extra
+        wnd_extra: desc.wnd_extra
+        instance: desc.instance
+        icon: desc.icon
+        icon_sm: desc.icon_sm
+        cursor: desc.cursor
+        background: desc.background
+        menu_name: desc.menu_name
+        unicode: desc.unicode
+        system: false
+        global: (desc.style & CS_GLOBALCLASS) != 0u32
+    })
+    atom
+}
+
+priv fn class_name_from_guest(ptr: u64, unicode: bool) -> ClassName needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if ptr <= 0xFFFFu64 {
+        return .Atom(low_u16(ptr))
+    }
+    let max_units: u64 = if unicode { 0x8000u64 } else { 0x10000u64 }
+    match guest_text_lossy(ptr, !unicode, max_units) {
+        .Some(name) => .Name(move name)
+        .None => .Atom(0u16)
+    }
+}
+
+priv fn find_class_local(s: User32CState, target: ClassName) -> Option<ClassRecord> {
+    for c in s.classes.view_of() {
+        let hit = match target {
+            .Atom(a) => c.atom == a
+            .Name(n) => ascii_eq_ignore_case(c.name, n)
+        }
+        if hit {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+/// Look up a window class via `User32CHost` first, falling back to `s.classes` when `.Unavailable`.
+pub fn find_class(s: User32CState, target: ClassName) -> Option<ClassRecord> needs { User32CHost } {
+    if s.destroyed { return .None }
+    let res = match target {
+        .Atom(a) => User32CHost.find_class_by_atom(a)
+        .Name(n) => User32CHost.find_class_by_name(n)
+    }
+    match res {
+        .Found(c) => .Some(move c)
+        .NotFound => .None
+        .Unavailable => find_class_local(s, target)
+    }
+}
+
+/// Write `WNDCLASS` / `WNDCLASSEX` fields individually, preserving caller-owned
+/// `cbSize` (offset `0` when `ex`) and `lpszClassName` (offset `64`).
+pub fn fill_class_info(c: ClassRecord, out: u64, ex: bool) needs { port_guest_mem.GuestMemSys } {
+    let style_off: u64 = if ex { 4u64 } else { 0u64 }
+    let _ = wr_u32(out + style_off, c.style)
+    let _ = wr_u64(out + 8u64, c.wndproc)
+    let _ = wr_i32(out + 16u64, c.cls_extra)
+    let _ = wr_i32(out + 20u64, c.wnd_extra)
+    let _ = wr_u64(out + 24u64, c.instance)
+    let _ = wr_u64(out + 32u64, c.icon)
+    let _ = wr_u64(out + 40u64, c.cursor)
+    let _ = wr_u64(out + 48u64, c.background)
+    let _ = wr_u64(out + 56u64, c.menu_name)
+    if ex {
+        let _ = wr_u64(out + 72u64, c.icon_sm)
+    }
+}
+
+priv fn get_class_info_impl(s: User32CState, target: ClassName, out: u64, ex: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if out == 0u64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let bytes = if ex { WNDCLASSEX_SIZE } else { WNDCLASS_SIZE }
+    if !guest_valid(out, bytes, true) {
+        set_last_error(ERR_NOACCESS)
+        return WIN32_FALSE
+    }
+    match find_class(s, target) {
+        .Some(c) => {
+            fill_class_info(c, out, ex)
+            c.atom.to_i32()
+        }
+        .None => {
+            set_last_error(ERR_CLASS_DOES_NOT_EXIST)
+            WIN32_FALSE
+        }
+    }
+}
+
+pub fn u32_get_class_info_a(s: User32CState, _inst: u64, name: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    get_class_info_impl(s, class_name_from_guest(name, false), out, false)
+}
+
+pub fn u32_get_class_info_w(s: User32CState, _inst: u64, name: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    get_class_info_impl(s, class_name_from_guest(name, true), out, false)
+}
+
+pub fn u32_get_class_info_ex_a(s: User32CState, _inst: u64, name: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    get_class_info_impl(s, class_name_from_guest(name, false), out, true)
+}
+
+pub fn u32_get_class_info_ex_w(s: User32CState, _inst: u64, name: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    get_class_info_impl(s, class_name_from_guest(name, true), out, true)
+}
+
+/// Remove a non-system class from `s.classes` if no live window still references it.
+pub fn unregister_class_local(mut s: User32CState, target: ClassName) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let .Some(c) = find_class_local(s, target) else {
+        set_last_error(ERR_CLASS_DOES_NOT_EXIST)
+        return WIN32_FALSE
+    }
+    if c.system {
+        set_last_error(ERR_CLASS_DOES_NOT_EXIST)
+        return WIN32_FALSE
+    }
+    if User32CHost.class_has_windows(c.atom, c.name) {
+        set_last_error(ERR_CLASS_HAS_WINDOWS)
+        return WIN32_FALSE
+    }
+    let kept: Vec<ClassRecord> = []
+    let removed = false
+    for item in s.classes.view_of() {
+        if !removed && item.atom == c.atom && !item.system {
+            removed = true
+        } else {
+            kept.push(item.clone())
+        }
+    }
+    if !removed {
+        set_last_error(ERR_CLASS_DOES_NOT_EXIST)
+        return WIN32_FALSE
+    }
+    s.classes = move kept
+    WIN32_TRUE
+}
+
+pub fn u32_unregister_class_a(mut s: User32CState, name: u64, inst: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if s.destroyed {
+        set_last_error(ERR_CLASS_DOES_NOT_EXIST)
+        return WIN32_FALSE
+    }
+    let target = class_name_from_guest(name, false)
+    let status = match target {
+        .Atom(a) => User32CHost.unregister_class(true, a, "", inst)
+        .Name(n) => User32CHost.unregister_class(false, 0u16, n, inst)
+    }
+    match status {
+        .Ok => WIN32_TRUE
+        .Err(code) => {
+            set_last_error(code)
+            WIN32_FALSE
+        }
+        .Unavailable => unregister_class_local(mut s, target)
+    }
+}

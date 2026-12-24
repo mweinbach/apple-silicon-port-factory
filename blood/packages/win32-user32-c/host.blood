@@ -1,0 +1,540 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Decoupled `User32CHost` service contract and fail-closed `.Unavailable`
+// default layer for `win32_user32_c`. All cross-package window, class,
+// message, input, GDI, menu, dialog, monitor, cursor, clipboard, DWM, VFS,
+// and `win32u` calls route through this service so `win32_user32_c` stays
+// strictly `caps: []` with `ffi: Ffi { symbols: [] }`.
+
+namespace win32_user32_c
+
+// ---------------------------------------------------------------------------
+// Host exchange structs and enums
+// ---------------------------------------------------------------------------
+
+/// Snapshot of a host `HWND`'s mutable window properties.
+@derive(Default, Eq, Show)
+pub struct WindowSnapshot {
+    pub hwnd: u64 = 0u64
+    pub tid: u64 = 0u64
+    pub parent: u64 = 0u64
+    pub owner: u64 = 0u64
+    pub instance: u64 = 0u64
+    pub id: u64 = 0u64
+    pub style: u32 = 0u32
+    pub exstyle: u32 = 0u32
+    pub class_name: str = ""
+    pub class_atom: u16 = 0u16
+    pub class_style: u32 = 0u32
+    pub class_unicode: bool = true
+    pub rect: Rect = Rect {}
+    pub client: Rect = Rect {}
+    pub normal: Rect = Rect {}
+    pub has_arranged: bool = false
+    pub arranged: Rect = Rect {}
+    pub visible: bool = false
+    pub enabled: bool = true
+    pub minimized: bool = false
+    pub maximized: bool = false
+    pub destroying: bool = false
+    pub message_only: bool = false
+    pub native: bool = false
+    pub native_control: bool = false
+    pub nc_activated: bool = false
+    pub is_msgbox: bool = false
+    pub is_top_level: bool = false
+}
+
+/// Screen-space outer/client rectangles paired with current window style bits.
+@derive(Copy, Default, Eq, Show)
+pub struct ScreenRects {
+    pub outer: Rect = Rect {}
+    pub client: Rect = Rect {}
+    pub style: u32 = 0u32
+    pub exstyle: u32 = 0u32
+}
+
+/// Screen-space title-bar and caption-button geometry.
+@derive(Default, Eq, Show)
+pub struct CaptionParts {
+    pub title: Rect = Rect {}
+    pub b0: Rect = Rect {}
+    pub b1: Rect = Rect {}
+    pub b2: Rect = Rect {}
+    pub b3: Rect = Rect {}
+    pub b4: Rect = Rect {}
+    pub b5: Rect = Rect {}
+}
+
+/// Monitor geometry used by non-client edge snap and dropdown positioning.
+@derive(Copy, Default, Eq, Show)
+pub struct MonitorRects {
+    pub rect: Rect = Rect {}
+    pub work: Rect = Rect {}
+}
+
+/// Result of querying the host window-class registry.
+@derive(Eq, Show)
+pub enum ClassLookup {
+    Found(ClassRecord)
+    NotFound
+    Unavailable
+}
+
+/// Result of a host mutation that may succeed, fail with a Win32 error, or be unwired.
+@derive(Copy, Eq, Show)
+pub enum HostStatus {
+    Ok
+    Err(u32)
+    Unavailable
+}
+
+/// Bitmap metadata returned by `User32CHost.gdi_get_bitmap_info`.
+@derive(Copy, Default, Eq, Show)
+pub struct BitmapInfo {
+    pub width: i32 = 0i32
+    pub height: i32 = 0i32
+    pub planes: u16 = 0u16
+    pub bpp: u16 = 0u16
+}
+
+/// Minimized-window metrics (`MINIMIZEDMETRICS` for `ArrangeIconicWindows`).
+@derive(Copy, Default, Eq, Show)
+pub struct MinimizedMetrics {
+    pub width: i32 = 154i32
+    pub horz_gap: i32 = 0i32
+    pub vert_gap: i32 = 0i32
+    pub arrange: i32 = 0i32
+}
+
+/// Directory entry returned by `User32CHost.enum_directory` for `LB_DIR`.
+@derive(Eq, Show)
+pub struct DirEntry {
+    pub attrs: u32
+    pub name: str
+}
+
+// ---------------------------------------------------------------------------
+// `User32CHost` service contract
+// ---------------------------------------------------------------------------
+
+/// Decoupled host interface for `win32_user32_c`. Defaults to `.Unavailable`
+/// (fail-closed; never fabricates success).
+pub service User32CHost default User32CHost.Unavailable {
+    // --- Memory validation, thread, clock, and guest callbacks ---
+    /// Optional host override for `guest_valid` (`.None` uses `addr > 0xFFFF` + wrap check).
+    fn guest_valid_override(addr: u64, size: u64, write: bool) -> Option<bool>
+    fn is_main_thread() -> bool
+    fn has_guest_dispatcher() -> bool
+    fn is_valid_guest_wndproc(addr: u64) -> bool
+    fn can_invoke_guest_hooks() -> bool
+    fn call_guest8(addr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64) -> u64
+    fn call_guest13(addr: u64, a: [u64; 13]) -> Option<u64>
+    fn sleep_ms(ms: u32)
+
+    // --- Class registry bridge ---
+    fn find_class_by_atom(atom: u16) -> ClassLookup
+    fn find_class_by_name(name: str) -> ClassLookup
+    fn unregister_class(is_atom: bool, atom: u16, name: str, inst: u64) -> HostStatus
+    fn class_has_windows(atom: u16, name: str) -> bool
+
+    // --- Window queries and mutations ---
+    fn desktop_hwnd() -> u64
+    fn desktop_handle_allowed(hwnd: u64) -> bool
+    fn window_exists(hwnd: u64) -> bool
+    fn window_snapshot(hwnd: u64) -> Option<WindowSnapshot>
+    fn is_window_visible(hwnd: u64) -> bool
+    fn is_window_enabled(hwnd: u64) -> bool
+    fn is_window_unicode(hwnd: u64) -> bool
+    fn is_iconic(hwnd: u64) -> bool
+    fn is_zoomed(hwnd: u64) -> bool
+    fn client_size(hwnd: u64) -> Option<(i32, i32)>
+    fn client_origin_screen(hwnd: u64) -> Option<Point>
+    fn window_rect_screen(hwnd: u64) -> Option<Rect>
+    fn screen_rects(hwnd: u64) -> Option<ScreenRects>
+    fn children_of(parent: u64) -> Vec<u64>
+    fn top_level_windows() -> Vec<u64>
+    fn internal_text(hwnd: u64) -> Option<Vec<u16>>
+    fn set_internal_text(hwnd: u64, text: [u16])
+    fn set_window_style(hwnd: u64, style: u32, dirty: bool)
+    fn set_window_exstyle(hwnd: u64, exstyle: u32)
+    fn set_window_id(hwnd: u64, id: u64)
+    fn set_window_nc_activated(hwnd: u64, active: bool)
+    fn set_window_arranged(hwnd: u64, has_arranged: bool, arranged: Rect, normal: Rect)
+    fn set_window_pos(hwnd: u64, after: u64, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> bool
+    fn move_window(hwnd: u64, x: i32, y: i32, cx: i32, cy: i32, repaint: bool) -> bool
+    fn show_window(hwnd: u64, cmd: i32) -> bool
+    fn enable_window(hwnd: u64, enable: bool) -> bool
+    fn destroy_window(hwnd: u64) -> bool
+    fn create_window_ex_w(
+        exstyle: u32,
+        class_ptr: u64,
+        name_ptr: u64,
+        style: u32,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        parent: u64,
+        menu: u64,
+        instance: u64,
+        param: u64,
+    ) -> u64
+    fn invalidate_rect(hwnd: u64, has_rect: bool, rect: Rect, erase: bool)
+    fn invalidate_frame(hwnd: u64)
+    fn update_window(hwnd: u64)
+    fn scroll_window_ex(hwnd: u64, dx: i32, dy: i32, flags: u32)
+    fn begin_paint(hwnd: u64) -> u64
+    fn end_paint(hwnd: u64)
+    fn get_dc(hwnd: u64) -> u64
+    fn release_dc(hwnd: u64, dc: u64)
+    fn window_outer_dc(hwnd: u64) -> u64
+    fn window_client_dc(hwnd: u64) -> u64
+    fn dc_window_handle(dc: u64) -> u64
+    fn client_to_screen(hwnd: u64, pt: Point) -> Option<Point>
+    fn map_window_points(from: u64, to: u64, pt: Point) -> Option<Point>
+    fn full_window_handle(hwnd: u64) -> u64
+    fn get_dpi_for_window(hwnd: u64) -> u32
+    fn get_window_dpi_context(hwnd: u64) -> i64
+    fn set_thread_dpi_context(ctx: i64) -> i64
+    fn physical_child_rect(parent: u64, rect: Rect) -> Option<Rect>
+    fn dc_region_bounds(hwnd: u64, outer: bool) -> Option<Rect>
+    fn default_minmax(style: u32, exstyle: u32) -> MinMaxInfo
+    fn window_from_client(hwnd: u64, client: Rect, style: u32, exstyle: u32) -> Rect
+    fn default_hit_test(hwnd: u64, pt: Point) -> i64
+    fn caption_bounds(outer: Rect, client: Rect, style: u32, exstyle: u32) -> Option<Rect>
+    fn caption_parts(hwnd: u64, caption: Rect, style: u32, exstyle: u32) -> CaptionParts
+    fn default_nc_paint(hwnd: u64, rgn: u64)
+    fn default_get_icon(hwnd: u64, kind: u64) -> u64
+    fn single_surface_mode() -> bool
+    fn single_surface_has_rect(style: u32) -> bool
+    fn notify_win_event(event: u32, hwnd: u64, id_object: i32, id_child: i32)
+
+    // --- Messages and timers ---
+    fn send_message(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64
+    fn send_message_checked(hwnd: u64, msg: u32, wp: u64, lp: i64) -> Option<i64>
+    fn post_message(hwnd: u64, msg: u32, wp: u64, lp: i64)
+    fn def_window_proc_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64
+    fn def_window_proc_a(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64
+    fn set_system_timer(hwnd: u64, id: u64, delay_ms: u32)
+    fn kill_system_timer(hwnd: u64, id: u64)
+
+    // --- Input, focus, and capture ---
+    fn get_foreground_window() -> u64
+    fn set_foreground_window(hwnd: u64) -> bool
+    fn active_window() -> u64
+    fn focus_window() -> u64
+    fn set_focus(hwnd: u64) -> u64
+    fn get_capture() -> u64
+    fn set_capture(hwnd: u64) -> u64
+    fn release_capture()
+    fn get_key_state(vk: i32) -> i16
+
+    // --- Metrics, menus, monitors, cursors, clipboard, dialogs ---
+    fn get_system_metrics(index: i32) -> i32
+    fn get_minimized_metrics() -> Option<MinimizedMetrics>
+    fn get_wheel_scroll_lines() -> u32
+    fn get_sys_color(index: i32) -> u32
+    fn get_sys_color_brush(index: i32) -> u64
+    fn primary_work_area() -> Rect
+    fn work_area_for_window(hwnd: u64) -> Rect
+    fn guest_monitors() -> Vec<MonitorRects>
+    fn get_menu(hwnd: u64) -> u64
+    fn set_menu(hwnd: u64, menu: u64) -> bool
+    fn get_system_menu(hwnd: u64, revert: bool) -> u64
+    fn is_menu(menu: u64) -> bool
+    fn get_menu_item_count(menu: u64) -> i32
+    fn get_menu_state(menu: u64, id: u32, flags: u32) -> u32
+    fn get_menu_item_id(menu: u64, pos: i32) -> u32
+    fn get_sub_menu(menu: u64, pos: i32) -> u64
+    fn get_menu_item_bitmap(menu: u64, pos: i32) -> u64
+    fn append_menu_w(menu: u64, flags: u32, id: u64, text_ptr: u64) -> bool
+    fn insert_menu_w(menu: u64, pos: u32, flags: u32, id: u64, text_ptr: u64) -> bool
+    fn remove_menu(menu: u64, pos: u32, flags: u32) -> bool
+    fn enable_menu_item(menu: u64, id: u32, flags: u32) -> i32
+    fn get_menu_default_item(menu: u64, by_pos: u32, flags: u32) -> u32
+    fn set_menu_default_item(menu: u64, id: u32, by_pos: u32)
+    fn draw_menu_bar(hwnd: u64)
+    fn load_icon_w(inst: u64, name_ptr: u64) -> u64
+    fn load_cursor_w(inst: u64, name_ptr: u64) -> u64
+    fn load_bitmap_w(inst: u64, name_ptr: u64) -> u64
+    fn load_image_w(inst: u64, name_ptr: u64, kind: u32, cx: i32, cy: i32, flags: u32) -> u64
+    fn icon_dimensions(hicon: u64) -> Option<(u32, u32)>
+    fn draw_icon_ex(dc: u64, x: i32, y: i32, hicon: u64, cx: i32, cy: i32) -> bool
+    fn clipboard_read_unicode(hwnd: u64, multiline: bool) -> Option<Vec<u16>>
+    fn clipboard_write_unicode(hwnd: u64, text: [u16]) -> bool
+    fn get_dlg_item(dlg: u64, id: i32) -> u64
+    fn end_dialog(dlg: u64, result: i64)
+    fn run_modal_dialog(template_va: u64, template_len: u64, owner: u64, dlgproc: u64, param: i64) -> i64
+    fn dialog_font_units(hfont: u64) -> Option<(i32, i32)>
+    fn dialog_proc_alias(hwnd: u64, target: u64, ansi: bool) -> u64
+    fn dialog_wow_get_info(hwnd: u64, create: i32) -> u64
+    fn dialog_wow_run(hwnd: u64, dlg: u64) -> i64
+    fn scroll_draw_target() -> Option<u64>
+    fn user_api_scroll_proc(hwnd: u64, msg: u32, wp: u64, lp: i64, unicode: i32) -> Option<i64>
+
+    // --- GDI / drawing primitives ---
+    fn gdi_get_object_type(h: u64) -> u32
+    fn gdi_get_bitmap_info(hbmp: u64) -> Option<BitmapInfo>
+    fn gdi_get_bitmap_bits_len(hbmp: u64) -> i32
+    fn gdi_clone_bitmap(hbmp: u64, w: i32, h: i32, bpp: u32) -> u64
+    fn gdi_delete_object(h: u64) -> bool
+    fn gdi_get_current_object(dc: u64, kind: u32) -> u64
+    fn gdi_create_compatible_dc(dc: u64) -> u64
+    fn gdi_create_compatible_bitmap(dc: u64, w: i32, h: i32) -> u64
+    fn gdi_delete_dc(dc: u64)
+    fn gdi_select_object(dc: u64, h: u64) -> u64
+    fn gdi_get_stock_object(idx: i32) -> u64
+    fn gdi_save_dc(dc: u64) -> i32
+    fn gdi_restore_dc(dc: u64, level: i32) -> bool
+    fn gdi_intersect_clip_rect(dc: u64, r: Rect) -> i32
+    fn gdi_get_clip_box(dc: u64) -> (i32, Rect)
+    fn gdi_pat_blt(dc: u64, x: i32, y: i32, w: i32, h: i32, rop: u32) -> bool
+    fn gdi_bit_blt(dst: u64, dx: i32, dy: i32, w: i32, h: i32, src: u64, sx: i32, sy: i32, rop: u32) -> bool
+    fn gdi_stretch_blt(dst: u64, dr: Rect, src: u64, sr: Rect, rop: u32) -> bool
+    fn gdi_get_pixel(dc: u64, x: i32, y: i32) -> u32
+    fn gdi_create_solid_brush(color: u32) -> u64
+    fn gdi_set_bk_mode(dc: u64, mode: i32)
+    fn gdi_set_bk_color(dc: u64, color: u32)
+    fn gdi_set_text_color(dc: u64, color: u32)
+    fn gdi_get_text_color(dc: u64) -> u32
+    fn gdi_text_out_w(dc: u64, x: i32, y: i32, text: [u16])
+    fn gdi_ext_text_out_w(dc: u64, x: i32, y: i32, opts: u32, r: Rect, text: [u16])
+    fn gdi_tabbed_text_out_w(dc: u64, x: i32, y: i32, text: [u16], tabs: [i32], origin: i32)
+    fn gdi_get_char_dimensions(dc: u64) -> Option<(i32, i32)>
+    fn gdi_get_text_extent_ex_w(dc: u64, text: [u16]) -> Option<Vec<i32>>
+    fn gdi_get_text_extent_cx(dc: u64, text: [u16]) -> Option<i32>
+    fn fill_rect(dc: u64, r: Rect, brush: u64) -> bool
+    fn frame_rect(dc: u64, r: Rect, brush: u64) -> bool
+    fn invert_rect(dc: u64, r: Rect) -> bool
+    fn draw_focus_rect(dc: u64, r: Rect)
+    fn draw_edge(dc: u64, r: Rect, edge: u32, flags: u32) -> bool
+    fn draw_frame_control(dc: u64, r: Rect, kind: u32, state: u32) -> Option<Rect>
+    fn draw_caption(hwnd: u64, dc: u64, r: Rect, flags: u32) -> bool
+    fn draw_text_w(dc: u64, text: [u16], r: Rect, flags: u32) -> (i32, Rect)
+
+    // --- NLS / VFS / DWM / win32u ---
+    fn wide_to_mb(cp: u32, units: [u16]) -> Result<Vec<u8>, u32>
+    fn is_valid_locale(lcid: u32) -> bool
+    fn get_user_default_lcid() -> u32
+    fn enum_directory(pattern: str) -> Result<Vec<DirEntry>, u32>
+    fn get_logical_drives() -> u32
+    fn dwm_set_accent(hwnd: u64, p0: u32, p1: u32, p2: u32, p3: u32) -> bool
+    fn dwm_set_caption_attribute(hwnd: u64, selector: u32, value: u32) -> i32
+    fn nt_user_acquire_iam_key(key_out: u64) -> Option<i32>
+    fn nt_user_enable_iam_access(key_ptr: u64, enable: i32) -> Option<i32>
+    fn nt_user_register_window_arrangement_callout(hwnd: u64, register: i32) -> Option<i32>
+    fn nt_user_enable_shell_window_management_behavior(mask: u32, flags: u32) -> Option<i32>
+    fn win32u_delegate_move_size_to_shell(hwnd: u64, edge: u64) -> bool
+    fn win32u_on_begin_size_drag(hwnd: u64, drag_id: u64, edge: u64, keyboard: bool)
+    fn win32u_on_move_drag_motion(hwnd: u64, drag_id: u64, pt: Point, min_t: Point, max_t: Point)
+    fn win32u_validate_custom_dock_drop(hwnd: u64, drag_id: u64, min_t: Point, max_t: Point) -> Option<Rect>
+}
+
+/// Fail-closed default `User32CHost` layer used when no host is wired.
+pub layer User32CHost.Unavailable: User32CHost {
+    fn guest_valid_override(_a: u64, _s: u64, _w: bool) -> Option<bool> { .None }
+    fn is_main_thread() -> bool { false }
+    fn has_guest_dispatcher() -> bool { false }
+    fn is_valid_guest_wndproc(_a: u64) -> bool { false }
+    fn can_invoke_guest_hooks() -> bool { false }
+    fn call_guest8(_a: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64, _a7: u64) -> u64 { 0u64 }
+    fn call_guest13(_a: u64, _args: [u64; 13]) -> Option<u64> { .None }
+    fn sleep_ms(_ms: u32) {}
+
+    fn find_class_by_atom(_atom: u16) -> ClassLookup { .Unavailable }
+    fn find_class_by_name(_name: str) -> ClassLookup { .Unavailable }
+    fn unregister_class(_ia: bool, _atom: u16, _name: str, _inst: u64) -> HostStatus { .Unavailable }
+    fn class_has_windows(_atom: u16, _name: str) -> bool { false }
+
+    fn desktop_hwnd() -> u64 { 0u64 }
+    fn desktop_handle_allowed(_h: u64) -> bool { true }
+    fn window_exists(_h: u64) -> bool { false }
+    fn window_snapshot(_h: u64) -> Option<WindowSnapshot> { .None }
+    fn is_window_visible(_h: u64) -> bool { false }
+    fn is_window_enabled(_h: u64) -> bool { false }
+    fn is_window_unicode(_h: u64) -> bool { true }
+    fn is_iconic(_h: u64) -> bool { false }
+    fn is_zoomed(_h: u64) -> bool { false }
+    fn client_size(_h: u64) -> Option<(i32, i32)> { .None }
+    fn client_origin_screen(_h: u64) -> Option<Point> { .None }
+    fn window_rect_screen(_h: u64) -> Option<Rect> { .None }
+    fn screen_rects(_h: u64) -> Option<ScreenRects> { .None }
+    fn children_of(_p: u64) -> Vec<u64> { [] }
+    fn top_level_windows() -> Vec<u64> { [] }
+    fn internal_text(_h: u64) -> Option<Vec<u16>> { .None }
+    fn set_internal_text(_h: u64, _t: [u16]) {}
+    fn set_window_style(_h: u64, _s: u32, _d: bool) {}
+    fn set_window_exstyle(_h: u64, _e: u32) {}
+    fn set_window_id(_h: u64, _id: u64) {}
+    fn set_window_nc_activated(_h: u64, _a: bool) {}
+    fn set_window_arranged(_h: u64, _ha: bool, _a: Rect, _n: Rect) {}
+    fn set_window_pos(_h: u64, _a: u64, _x: i32, _y: i32, _cx: i32, _cy: i32, _f: u32) -> bool { false }
+    fn move_window(_h: u64, _x: i32, _y: i32, _cx: i32, _cy: i32, _r: bool) -> bool { false }
+    fn show_window(_h: u64, _c: i32) -> bool { false }
+    fn enable_window(_h: u64, _e: bool) -> bool { false }
+    fn destroy_window(_h: u64) -> bool { false }
+    fn create_window_ex_w(_es: u32, _c: u64, _n: u64, _s: u32, _x: i32, _y: i32, _cx: i32, _cy: i32, _p: u64, _m: u64, _i: u64, _pm: u64) -> u64 { 0u64 }
+    fn invalidate_rect(_h: u64, _hr: bool, _r: Rect, _e: bool) {}
+    fn invalidate_frame(_h: u64) {}
+    fn update_window(_h: u64) {}
+    fn scroll_window_ex(_h: u64, _dx: i32, _dy: i32, _f: u32) {}
+    fn begin_paint(_h: u64) -> u64 { 0u64 }
+    fn end_paint(_h: u64) {}
+    fn get_dc(_h: u64) -> u64 { 0u64 }
+    fn release_dc(_h: u64, _dc: u64) {}
+    fn window_outer_dc(_h: u64) -> u64 { 0u64 }
+    fn window_client_dc(_h: u64) -> u64 { 0u64 }
+    fn dc_window_handle(_dc: u64) -> u64 { 0u64 }
+    fn client_to_screen(_h: u64, _p: Point) -> Option<Point> { .None }
+    fn map_window_points(_f: u64, _t: u64, _p: Point) -> Option<Point> { .None }
+    fn full_window_handle(h: u64) -> u64 { h }
+    fn get_dpi_for_window(_h: u64) -> u32 { 96u32 }
+    fn get_window_dpi_context(_h: u64) -> i64 { 0i64 }
+    fn set_thread_dpi_context(_c: i64) -> i64 { 0i64 }
+    fn physical_child_rect(_p: u64, _r: Rect) -> Option<Rect> { .None }
+    fn dc_region_bounds(_h: u64, _o: bool) -> Option<Rect> { .None }
+    fn default_minmax(_s: u32, _e: u32) -> MinMaxInfo {
+        MinMaxInfo {
+            min_track: Point { x: 1i32, y: 1i32 }
+            max_track: Point { x: 1920i32, y: 1080i32 }
+        }
+    }
+    fn window_from_client(_h: u64, c: Rect, _s: u32, _e: u32) -> Rect { c }
+    fn default_hit_test(_h: u64, _p: Point) -> i64 { HTNOWHERE }
+    fn caption_bounds(_o: Rect, _c: Rect, _s: u32, _e: u32) -> Option<Rect> { .None }
+    fn caption_parts(_h: u64, _c: Rect, _s: u32, _e: u32) -> CaptionParts { CaptionParts {} }
+    fn default_nc_paint(_h: u64, _r: u64) {}
+    fn default_get_icon(_h: u64, _k: u64) -> u64 { 0u64 }
+    fn single_surface_mode() -> bool { false }
+    fn single_surface_has_rect(_s: u32) -> bool { false }
+    fn notify_win_event(_e: u32, _h: u64, _o: i32, _c: i32) {}
+
+    fn send_message(_h: u64, _m: u32, _w: u64, _l: i64) -> i64 { 0i64 }
+    fn send_message_checked(_h: u64, _m: u32, _w: u64, _l: i64) -> Option<i64> { .None }
+    fn post_message(_h: u64, _m: u32, _w: u64, _l: i64) {}
+    fn def_window_proc_w(_h: u64, _m: u32, _w: u64, _l: i64) -> i64 { 0i64 }
+    fn def_window_proc_a(_h: u64, _m: u32, _w: u64, _l: i64) -> i64 { 0i64 }
+    fn set_system_timer(_h: u64, _id: u64, _d: u32) {}
+    fn kill_system_timer(_h: u64, _id: u64) {}
+
+    fn get_foreground_window() -> u64 { 0u64 }
+    fn set_foreground_window(_h: u64) -> bool { false }
+    fn active_window() -> u64 { 0u64 }
+    fn focus_window() -> u64 { 0u64 }
+    fn set_focus(_h: u64) -> u64 { 0u64 }
+    fn get_capture() -> u64 { 0u64 }
+    fn set_capture(_h: u64) -> u64 { 0u64 }
+    fn release_capture() {}
+    fn get_key_state(_vk: i32) -> i16 { 0i16 }
+
+    fn get_system_metrics(index: i32) -> i32 {
+        match index {
+            0i32 => 1920i32
+            1i32 => 1080i32
+            2i32 | 3i32 => 17i32
+            4i32 => 23i32
+            5i32 | 6i32 => 1i32
+            8i32 => 4i32
+            33i32 => 4i32
+            51i32 => 19i32
+            57i32 => 154i32
+            58i32 => 27i32
+            _ => 0i32
+        }
+    }
+    fn get_minimized_metrics() -> Option<MinimizedMetrics> { .None }
+    fn get_wheel_scroll_lines() -> u32 { 3u32 }
+    fn get_sys_color(_i: i32) -> u32 { 0u32 }
+    fn get_sys_color_brush(_i: i32) -> u64 { 0u64 }
+    fn primary_work_area() -> Rect { Rect {} }
+    fn work_area_for_window(_h: u64) -> Rect { Rect {} }
+    fn guest_monitors() -> Vec<MonitorRects> { [] }
+    fn get_menu(_h: u64) -> u64 { 0u64 }
+    fn set_menu(_h: u64, _m: u64) -> bool { false }
+    fn get_system_menu(_h: u64, _r: bool) -> u64 { 0u64 }
+    fn is_menu(_m: u64) -> bool { false }
+    fn get_menu_item_count(_m: u64) -> i32 { -1i32 }
+    fn get_menu_state(_m: u64, _id: u32, _f: u32) -> u32 { 0xFFFF_FFFFu32 }
+    fn get_menu_item_id(_m: u64, _p: i32) -> u32 { 0xFFFF_FFFFu32 }
+    fn get_sub_menu(_m: u64, _p: i32) -> u64 { 0u64 }
+    fn get_menu_item_bitmap(_m: u64, _p: i32) -> u64 { 0u64 }
+    fn append_menu_w(_m: u64, _f: u32, _id: u64, _t: u64) -> bool { false }
+    fn insert_menu_w(_m: u64, _p: u32, _f: u32, _id: u64, _t: u64) -> bool { false }
+    fn remove_menu(_m: u64, _p: u32, _f: u32) -> bool { false }
+    fn enable_menu_item(_m: u64, _id: u32, _f: u32) -> i32 { -1i32 }
+    fn get_menu_default_item(_m: u64, _bp: u32, _f: u32) -> u32 { 0xFFFF_FFFFu32 }
+    fn set_menu_default_item(_m: u64, _id: u32, _bp: u32) {}
+    fn draw_menu_bar(_h: u64) {}
+    fn load_icon_w(_i: u64, _n: u64) -> u64 { 0u64 }
+    fn load_cursor_w(_i: u64, _n: u64) -> u64 { 0u64 }
+    fn load_bitmap_w(_i: u64, _n: u64) -> u64 { 0u64 }
+    fn load_image_w(_i: u64, _n: u64, _k: u32, _cx: i32, _cy: i32, _f: u32) -> u64 { 0u64 }
+    fn icon_dimensions(_h: u64) -> Option<(u32, u32)> { .None }
+    fn draw_icon_ex(_dc: u64, _x: i32, _y: i32, _h: u64, _cx: i32, _cy: i32) -> bool { false }
+    fn clipboard_read_unicode(_h: u64, _ml: bool) -> Option<Vec<u16>> { .None }
+    fn clipboard_write_unicode(_h: u64, _t: [u16]) -> bool { false }
+    fn get_dlg_item(_d: u64, _id: i32) -> u64 { 0u64 }
+    fn end_dialog(_d: u64, _r: i64) {}
+    fn run_modal_dialog(_va: u64, _len: u64, _o: u64, _p: u64, _pm: i64) -> i64 { -1i64 }
+    fn dialog_font_units(_f: u64) -> Option<(i32, i32)> { .None }
+    fn dialog_proc_alias(_h: u64, _t: u64, _a: bool) -> u64 { 0u64 }
+    fn dialog_wow_get_info(_h: u64, _c: i32) -> u64 { 0u64 }
+    fn dialog_wow_run(_h: u64, _d: u64) -> i64 { 0i64 }
+    fn scroll_draw_target() -> Option<u64> { .None }
+    fn user_api_scroll_proc(_h: u64, _m: u32, _w: u64, _l: i64, _u: i32) -> Option<i64> { .None }
+
+    fn gdi_get_object_type(_h: u64) -> u32 { 0u32 }
+    fn gdi_get_bitmap_info(_h: u64) -> Option<BitmapInfo> { .None }
+    fn gdi_get_bitmap_bits_len(_h: u64) -> i32 { 0i32 }
+    fn gdi_clone_bitmap(_h: u64, _w: i32, _ht: i32, _bpp: u32) -> u64 { 0u64 }
+    fn gdi_delete_object(_h: u64) -> bool { false }
+    fn gdi_get_current_object(_dc: u64, _k: u32) -> u64 { 0u64 }
+    fn gdi_create_compatible_dc(_dc: u64) -> u64 { 0u64 }
+    fn gdi_create_compatible_bitmap(_dc: u64, _w: i32, _h: i32) -> u64 { 0u64 }
+    fn gdi_delete_dc(_dc: u64) {}
+    fn gdi_select_object(_dc: u64, _h: u64) -> u64 { 0u64 }
+    fn gdi_get_stock_object(_i: i32) -> u64 { 0u64 }
+    fn gdi_save_dc(_dc: u64) -> i32 { 0i32 }
+    fn gdi_restore_dc(_dc: u64, _l: i32) -> bool { false }
+    fn gdi_intersect_clip_rect(_dc: u64, _r: Rect) -> i32 { 0i32 }
+    fn gdi_get_clip_box(_dc: u64) -> (i32, Rect) { (0i32, Rect {}) }
+    fn gdi_pat_blt(_dc: u64, _x: i32, _y: i32, _w: i32, _h: i32, _rop: u32) -> bool { false }
+    fn gdi_bit_blt(_d: u64, _dx: i32, _dy: i32, _w: i32, _h: i32, _s: u64, _sx: i32, _sy: i32, _rop: u32) -> bool { false }
+    fn gdi_stretch_blt(_d: u64, _dr: Rect, _s: u64, _sr: Rect, _rop: u32) -> bool { false }
+    fn gdi_get_pixel(_dc: u64, _x: i32, _y: i32) -> u32 { 0xFFFF_FFFFu32 }
+    fn gdi_create_solid_brush(_c: u32) -> u64 { 0u64 }
+    fn gdi_set_bk_mode(_dc: u64, _m: i32) {}
+    fn gdi_set_bk_color(_dc: u64, _c: u32) {}
+    fn gdi_set_text_color(_dc: u64, _c: u32) {}
+    fn gdi_get_text_color(_dc: u64) -> u32 { 0u32 }
+    fn gdi_text_out_w(_dc: u64, _x: i32, _y: i32, _t: [u16]) {}
+    fn gdi_ext_text_out_w(_dc: u64, _x: i32, _y: i32, _o: u32, _r: Rect, _t: [u16]) {}
+    fn gdi_tabbed_text_out_w(_dc: u64, _x: i32, _y: i32, _t: [u16], _tabs: [i32], _o: i32) {}
+    fn gdi_get_char_dimensions(_dc: u64) -> Option<(i32, i32)> { .None }
+    fn gdi_get_text_extent_ex_w(_dc: u64, _t: [u16]) -> Option<Vec<i32>> { .None }
+    fn gdi_get_text_extent_cx(_dc: u64, _t: [u16]) -> Option<i32> { .None }
+    fn fill_rect(_dc: u64, _r: Rect, _b: u64) -> bool { false }
+    fn frame_rect(_dc: u64, _r: Rect, _b: u64) -> bool { false }
+    fn invert_rect(_dc: u64, _r: Rect) -> bool { false }
+    fn draw_focus_rect(_dc: u64, _r: Rect) {}
+    fn draw_edge(_dc: u64, _r: Rect, _e: u32, _f: u32) -> bool { false }
+    fn draw_frame_control(_dc: u64, _r: Rect, _k: u32, _s: u32) -> Option<Rect> { .None }
+    fn draw_caption(_h: u64, _dc: u64, _r: Rect, _f: u32) -> bool { false }
+    fn draw_text_w(_dc: u64, _t: [u16], r: Rect, _f: u32) -> (i32, Rect) { (0i32, r) }
+
+    fn wide_to_mb(_cp: u32, _u: [u16]) -> Result<Vec<u8>, u32> { .Err(ERR_NOT_SUPPORTED) }
+    fn is_valid_locale(_lcid: u32) -> bool { false }
+    fn get_user_default_lcid() -> u32 { 0x0409u32 }
+    fn enum_directory(_p: str) -> Result<Vec<DirEntry>, u32> { .Err(ERR_NOT_SUPPORTED) }
+    fn get_logical_drives() -> u32 { 0u32 }
+    fn dwm_set_accent(_h: u64, _p0: u32, _p1: u32, _p2: u32, _p3: u32) -> bool { false }
+    fn dwm_set_caption_attribute(_h: u64, _s: u32, _v: u32) -> i32 { -0x7FFF_BFFF } // E_FAIL
+    fn nt_user_acquire_iam_key(_k: u64) -> Option<i32> { .None }
+    fn nt_user_enable_iam_access(_k: u64, _e: i32) -> Option<i32> { .None }
+    fn nt_user_register_window_arrangement_callout(_h: u64, _r: i32) -> Option<i32> { .None }
+    fn nt_user_enable_shell_window_management_behavior(_m: u32, _f: u32) -> Option<i32> { .None }
+    fn win32u_delegate_move_size_to_shell(_h: u64, _e: u64) -> bool { false }
+    fn win32u_on_begin_size_drag(_h: u64, _id: u64, _e: u64, _k: bool) {}
+    fn win32u_on_move_drag_motion(_h: u64, _id: u64, _pt: Point, _mn: Point, _mx: Point) {}
+    fn win32u_validate_custom_dock_drop(_h: u64, _id: u64, _mn: Point, _mx: Point) -> Option<Rect> { .None }
+}

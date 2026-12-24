@@ -1,0 +1,854 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// ANSI `EditWndProc`, text layout, wrapping, caret placement, scrolling, and
+// offscreen GDI rendering for `Edit` controls.
+// Ported from crates/win32-rt/src/user32/controls/edit.rs.
+// Adapted from Wine 12.0-rc2 dlls/user32/edit.c and winproc.c.
+// Copyright 1994 David W. Metcalfe, 1995-1996 William Magro, 1996-1997 Frans
+// van Dorsselaer, 1995 Martin von Loewis, 1996 Alexandre Julliard.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_user32_c
+
+priv const SC_CAUSE_LAYOUT: u32 = 0u32
+priv const SC_CAUSE_MOVE: u32 = 1u32
+priv const SC_CAUSE_TRACK_H: u32 = 2u32
+priv const SC_CAUSE_TRACK_V: u32 = 3u32
+priv const SC_CAUSE_POS_H: u32 = 4u32
+priv const SC_CAUSE_POS_V: u32 = 5u32
+
+@derive(Default, Eq, Show)
+pub struct EditLayout {
+    pub state: EditState = EditState {}
+    pub style: u32 = 0u32
+    pub client: Rect = Rect {}
+    pub format: Rect = Rect {}
+    pub width: i32 = 0i32
+    pub height: i32 = 0i32
+    pub text: Vec<u16> = []
+    pub display: Vec<u16> = []
+    pub lines: Vec<(u64, u64)> = []
+    pub advances: Vec<i32> = []
+}
+
+priv fn layout_wrap(l: EditLayout) -> bool {
+    (l.style & ES_MULTILINE) != 0u32
+        && ((l.style & (ES_AUTOHSCROLL | WS_HSCROLL)) == 0u32 || (l.style & (ES_RIGHT | ES_CENTER)) != 0u32)
+}
+
+priv fn layout_next_tab(tabs: [i32], char_w: i32, x: i32, mut stop: u64) -> i32 {
+    if tabs.len() == 1u64 {
+        let interval = max_i32(paint_tab_pixel(tabs[0], char_w), 1i32)
+        return sat_add_i32(x, interval - (x % interval))
+    }
+    while stop < tabs.len() {
+        let dlu = tabs[stop]
+        stop += 1u64
+        let at = paint_tab_pixel(dlu, char_w)
+        if at > x { return at }
+    }
+    let interval = max_i32(sat_mul_i32(char_w, 8i32), 1i32)
+    sat_add_i32(x, interval - (x % interval))
+}
+
+priv fn layout_state_unchanged(s: User32CState, h: u64, orig: EditState, orig_text: [u16]) -> bool needs { User32CHost } {
+    let .Some(cur_t) = User32CHost.internal_text(h) else { return false }
+    if !u16_eq(cur_t.view_of(), orig_text) { return false }
+    let .Some(cur) = edit_state_get(s, h) else { return false }
+    cur.word_break_proc == orig.word_break_proc
+        && cur.word_break_ansi == orig.word_break_ansi
+        && cur.font == orig.font
+        && cur.margin_left == orig.margin_left
+        && cur.margin_right == orig.margin_right
+        && cur.password_char == orig.password_char
+        && cur.tabs == orig.tabs
+        && cur.has_format == orig.has_format
+        && (!cur.has_format || cur.format == orig.format)
+}
+
+priv fn layout_break_lines(mut s: User32CState, h: u64, mut l: EditLayout) -> bool needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if (l.style & ES_MULTILINE) == 0u32 {
+        l.lines.push((0u64, l.text.len()))
+        return true
+    }
+    let width = sat_sub_i32(l.format.right, l.format.left)
+    let wrap = layout_wrap(l) && width > l.width
+    let use_hook = wrap && l.state.word_break_proc != 0u64
+    let raw = l.advances.clone()
+    let hard = edit_line_ranges(l.text.view_of())
+    for pair in hard.view_of() {
+        let (start_init, end) = pair
+        let start = start_init
+        while true {
+            let i = start
+            let x = 0i32
+            let stop: u64 = 0u64
+            let boundary: Option<u64> = .None
+            while i < end {
+                let j = edit_next(l.text.view_of(), i)
+                let next_x = if l.text[i] == 9u16 {
+                    layout_next_tab(l.state.tabs.view_of(), l.width, x, mut stop)
+                } else {
+                    let before = if i == 0u64 { 0i32 } else { raw[i - 1u64] }
+                    sat_add_i32(x, sat_sub_i32(raw[j - 1u64], before))
+                }
+                if wrap && next_x > width && i > start {
+                    if use_hook {
+                        let res = edit_wordbreak_call(
+                            mut s, h, l.state.word_break_proc,
+                            WordBreakFlags { ansi: l.state.word_break_ansi, right: false },
+                            l.text.view_of(), l.display.view_of(), start, i, end,
+                        )
+                        if !layout_state_unchanged(s, h, l.state, l.text.view_of()) { return false }
+                        if res is .Some(at) && at > start && at <= i { i = at }
+                    } else if boundary is .Some(b) {
+                        i = b
+                    }
+                    break
+                }
+                for k in i..j { l.advances[k] = next_x }
+                if l.text[i] == 9u16 || l.text[i] == 32u16 { boundary = .Some(j) }
+                x = next_x
+                i = j
+            }
+            l.lines.push((start, i))
+            if i == end { break }
+            start = i
+        }
+    }
+    true
+}
+
+pub fn edit_layout_read(mut s: User32CState, h: u64) -> Option<EditLayout> needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let .Some(w) = User32CHost.window_snapshot(h) else { return .None }
+    let .Some(state) = edit_state_get(s, h) else { return .None }
+    let .Some(text) = User32CHost.internal_text(h) else { return .None }
+    let display: Vec<u16> = if state.password_char != 0u16 {
+        let m: Vec<u16> = Vec.with_capacity(text.len())
+        for _ in 0u64..text.len() { m.push(state.password_char) }
+        move m
+    } else {
+        text.clone()
+    }
+    let .Some((cx, cy)) = User32CHost.client_size(h) else { return .None }
+    let client = Rect.new(0i32, 0i32, cx, cy)
+    let fmt = if state.has_format { state.format } else { client }
+    let border = if !state.has_format && (w.style & WS_BORDER) != 0u32 { 1i32 } else { 0i32 }
+    let fl = sat_add_i32(fmt.left, state.margin_left.to_i32() + border)
+    let fr = max_i32(sat_sub_i32(fmt.right, state.margin_right.to_i32() + border), fl)
+    let ft = sat_add_i32(fmt.top, border)
+    let fb = max_i32(sat_sub_i32(fmt.bottom, border), ft)
+    let format = Rect.new(fl, ft, fr, fb)
+    let dc = User32CHost.gdi_create_compatible_dc(0u64)
+    if dc == 0u64 { return .None }
+    if state.font != 0u64 { let _ = User32CHost.gdi_select_object(dc, state.font) }
+    let dims = User32CHost.gdi_get_char_dimensions(dc)
+    let adv_opt: Option<Vec<i32>> = if text.is_empty() {
+        .Some([])
+    } else {
+        User32CHost.gdi_get_text_extent_ex_w(dc, display.view_of())
+    }
+    User32CHost.gdi_delete_dc(dc)
+    let .Some((cw, ch)) = dims else { return .None }
+    let .Some(advances) = adv_opt else { return .None }
+    if cw <= 0i32 || ch <= 0i32 || advances.len() < text.len() { return .None }
+    let layout = EditLayout {
+        state: move state,
+        style: w.style,
+        client,
+        format,
+        width: cw,
+        height: ch,
+        text: move text,
+        display: move display,
+        lines: [],
+        advances: move advances,
+    }
+    if !layout_break_lines(mut s, h, mut layout) { return .None }
+    .Some(move layout)
+}
+
+priv fn layout_line(l: EditLayout, index: u64) -> u64 {
+    let i: u64 = 0u64
+    while i < l.lines.len() {
+        let (st, _en) = l.lines[i]
+        if st > index { break }
+        i += 1u64
+    }
+    sat_sub_u64(i, 1u64)
+}
+
+priv fn layout_width(l: EditLayout, start: u64, end: u64) -> i32 {
+    if end <= start { 0i32 } else { l.advances[end - 1u64] }
+}
+
+priv fn layout_line_start(l: EditLayout, row: u64) -> Point {
+    let (start, end) = l.lines[row]
+    let align = l.style & (ES_CENTER | ES_RIGHT)
+    let extra = if align == 0u32 {
+        0i32
+    } else {
+        let space = sat_sub_i32(sat_sub_i32(l.format.right, l.format.left), layout_width(l, start, end))
+        if align == ES_CENTER { space / 2i32 } else { space }
+    }
+    Point {
+        x: sat_add_i32(sat_sub_i32(l.format.left, l.state.scroll_x), extra)
+        y: sat_add_i32(l.format.top, sat_mul_i32(sat_sub_i32(sat_i64_to_i32(row.cast_signed()), l.state.scroll_y), l.height))
+    }
+}
+
+priv fn layout_pos(l: EditLayout, index: u64) -> Point {
+    let row = layout_line(l, index)
+    let (start, end) = l.lines[row]
+    let p = layout_line_start(l, row)
+    Point { x: sat_add_i32(p.x, layout_width(l, start, min_u64(index, end))), y: p.y }
+}
+
+priv fn layout_hit(l: EditLayout, x: i32, y: i32) -> (u64, u64) {
+    let max_row = sat_sub_i32(sat_i64_to_i32(l.lines.len().cast_signed()), 1i32)
+    let row_i = clamp_i32(sat_add_i32(div_euclid_i32(sat_sub_i32(y, l.format.top), l.height), l.state.scroll_y), 0i32, max_row)
+    let row = row_i.cast_unsigned().to_u64()
+    let (start, end) = l.lines[row]
+    let dx = sat_sub_i32(x, layout_line_start(l, row).x)
+    if dx <= 0i32 || start == end { return (start, row) }
+    let idx = start
+    while idx < end && l.advances[idx] <= dx { idx += 1u64 }
+    if idx < end {
+        let step = min_u64(edit_next(l.text.view_of(), idx), end) - idx
+        let low = layout_width(l, start, idx)
+        let high = layout_width(l, start, idx + step)
+        if sat_sub_i32(dx, low) >= sat_sub_i32(high, dx) { idx += step }
+    }
+    (idx, row)
+}
+
+priv fn layout_page(l: EditLayout) -> i32 {
+    max_i32(sat_sub_i32(l.format.bottom, l.format.top) / l.height, 1i32)
+}
+
+priv fn layout_text_width(l: EditLayout) -> i32 {
+    let best = 0i32
+    for pair in l.lines.view_of() {
+        let (st, en) = pair
+        best = max_i32(best, layout_width(l, st, en))
+    }
+    best
+}
+
+priv fn layout_page_width(l: EditLayout) -> i32 {
+    max_i32(sat_sub_i32(l.format.right, l.format.left), 1i32)
+}
+
+priv fn layout_scroll_extent(l: EditLayout, bar: i32) -> i32 {
+    if bar == 1i32 {
+        max_i32(sat_sub_i32(sat_i64_to_i32(l.lines.len().cast_signed()), layout_page(l)), 0i32)
+    } else {
+        max_i32(sat_sub_i32(layout_text_width(l), layout_page_width(l)), 0i32)
+    }
+}
+
+priv fn layout_has_sb(l: EditLayout, bar: i32) -> bool {
+    let flag = if bar == 1i32 { WS_VSCROLL } else { WS_HSCROLL }
+    (l.style & ES_MULTILINE) != 0u32 && (l.style & flag) != 0u32
+}
+
+priv fn layout_auto_scroll(l: EditLayout, bar: i32) -> bool {
+    if (l.style & ES_MULTILINE) == 0u32 { return false }
+    if bar == 1i32 { (l.style & (ES_AUTOVSCROLL | WS_VSCROLL)) != 0u32 } else { !layout_wrap(l) }
+}
+
+priv fn layout_thumb(mut s: User32CState, l: EditLayout, h: u64, bar: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if !layout_auto_scroll(l, bar) { return 0i32 }
+    if layout_has_sb(l, bar) { return u32_get_scroll_pos(mut s, h, bar) }
+    let extent = layout_scroll_extent(l, bar)
+    if extent == 0i32 { return 0i32 }
+    let pos = if bar == 1i32 { l.state.scroll_y } else { l.state.scroll_x }
+    sat_i64_to_i32((min_i32(pos, extent).to_i64() * 100i64) / extent.to_i64())
+}
+
+priv fn layout_scroll(mut s: User32CState, mut l: EditLayout, h: u64, x: i32, y: i32, cause: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let row = clamp_i32(y, 0i32, layout_scroll_extent(l, 1i32))
+    let col = if x <= 0i32 || layout_wrap(l) {
+        0i32
+    } else {
+        min_i32(x, max_i32(sat_sub_i32(sat_add_i32(layout_text_width(l), 1i32), layout_page_width(l)), 0i32))
+    }
+    let dx = col - l.state.scroll_x
+    let dy = row - l.state.scroll_y
+    if dx != 0i32 || dy != 0i32 {
+        l.state.scroll_x = col
+        l.state.scroll_y = row
+        if s.edits.remove(h) is .Some(st0) {
+            let st = move st0
+            st.scroll_x = col
+            st.scroll_y = row
+            s.edits.insert(h, move st)
+        }
+        User32CHost.invalidate_rect(h, false, Rect {}, true)
+    }
+    if layout_has_sb(l, 0i32) && cause != SC_CAUSE_TRACK_H {
+        scroll_sync_standard(mut s, h, 0i32, layout_text_width(l), layout_page_width(l), col, true)
+    }
+    if layout_has_sb(l, 1i32) && cause != SC_CAUSE_TRACK_V {
+        scroll_sync_standard(mut s, h, 1i32, sat_i64_to_i32(l.lines.len().cast_signed()), layout_page(l), row, true)
+    }
+    let p = layout_pos(l, edit_active_end(l.state))
+    caret_set_edit_pos(mut s, h, p, l.format)
+    if cause != SC_CAUSE_LAYOUT {
+        if cause != SC_CAUSE_TRACK_H && (dx != 0i32 || cause == SC_CAUSE_POS_H) {
+            notify_parent_command(h, EN_HSCROLL)
+        }
+        if cause != SC_CAUSE_TRACK_V && (dy != 0i32 || cause == SC_CAUSE_POS_V) {
+            notify_parent_command(h, EN_VSCROLL)
+        }
+    }
+    dy
+}
+
+priv fn layout_get_line(l: EditLayout, row_in: u64, lp: i64, ansi: bool) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let row = if (l.style & ES_MULTILINE) != 0u32 { row_in } else { 0u64 }
+    if row >= l.lines.len() { return 0i64 }
+    let (start, end) = l.lines[row]
+    let lpu = lp.cast_unsigned()
+    if !guest_valid(lpu, 2u64, false) {
+        set_last_error(ERR_NOACCESS)
+        return 0i64
+    }
+    let cap = (rd_u16(lpu) ?? 0u16).to_u64()
+    let line = l.text.slice(start, end)
+    if ansi { return write_ansi_out(line.view_of(), lp, cap, true) }
+    if cap == 0u64 { return 0i64 }
+    let n = min_u64(line.len(), cap)
+    let nul = n < cap
+    let need = (n + (if nul { 1u64 } else { 0u64 })) * 2u64
+    if !guest_valid(lpu, need, true) {
+        set_last_error(ERR_NOACCESS)
+        return 0i64
+    }
+    write_u16_to_guest(lpu, line.view_of(), n, nul)
+    n.cast_signed()
+}
+
+pub fn edit_focus(mut s: User32CState, h: u64) needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let .Some(l) = edit_layout_read(mut s, h) else { return }
+    if u32_create_caret(mut s, h, 0u64, 1i32, l.height) == WIN32_TRUE {
+        let p = layout_pos(l, edit_active_end(l.state))
+        caret_set_edit_pos(mut s, h, p, l.format)
+        let _ = u32_show_caret(mut s, h)
+    }
+}
+
+pub fn edit_sync(mut s: User32CState, h: u64) needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if edit_layout_read(mut s, h) is .Some(l) {
+        let sx = l.state.scroll_x
+        let sy = l.state.scroll_y
+        let _ = layout_scroll(mut s, mut l, h, sx, sy, SC_CAUSE_LAYOUT)
+    }
+}
+
+pub fn edit_set_word_break(mut s: User32CState, h: u64, proc: u64, ansi: bool) needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let .Some(st0) = s.edits.remove(h) else { return }
+    let st = move st0
+    let same = st.word_break_proc == proc && st.word_break_ansi == ansi
+    st.word_break_proc = proc
+    st.word_break_ansi = ansi
+    s.edits.insert(h, move st)
+    if same { return }
+    if User32CHost.window_snapshot(h) is .Some(w) && (w.style & ES_MULTILINE) != 0u32 {
+        edit_sync(mut s, h)
+        if User32CHost.window_exists(h) { User32CHost.invalidate_rect(h, false, Rect {}, true) }
+    }
+}
+
+priv fn edit_default_break(text: [u16], index: u64, right: bool) -> u64 {
+    let i = min_u64(index, text.len())
+    if right {
+        while i < text.len() && !u16_is_whitespace(text[i]) { i = edit_next(text, i) }
+        while i < text.len() && u16_is_whitespace(text[i]) { i = edit_next(text, i) }
+    } else {
+        while i > 0u64 && u16_is_whitespace(text[i - 1u64]) { i = edit_prev(text, i) }
+        while i > 0u64 && !u16_is_whitespace(text[i - 1u64]) { i = edit_prev(text, i) }
+    }
+    i
+}
+
+priv fn edit_word_break(mut s: User32CState, h: u64, l: EditLayout, index_in: u64, right: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let row = layout_line(l, index_in)
+    let (start, end) = l.lines[row]
+    let index = clamp_u64(index_in, start, end)
+    if l.state.word_break_proc == 0u64 {
+        let sub = l.display.slice(start, end)
+        return .Some(start + edit_default_break(sub.view_of(), index - start, right))
+    }
+    let res = edit_wordbreak_call(
+        mut s, h, l.state.word_break_proc,
+        WordBreakFlags { ansi: l.state.word_break_ansi, right },
+        l.text.view_of(), l.display.view_of(), start, index, end,
+    )
+    if !layout_state_unchanged(s, h, l.state, l.text.view_of()) { return .None }
+    res
+}
+
+priv fn edit_paint_span(dc: u64, l: EditLayout, origin: Point, from: u64, a: u64, b: u64, selected: bool, normal: u32) needs { User32CHost } {
+    if a == b { return }
+    let x = sat_add_i32(origin.x, layout_width(l, from, a))
+    if selected {
+        let r = Rect.new(x, origin.y, sat_add_i32(origin.x, layout_width(l, from, b)), sat_add_i32(origin.y, l.height))
+        let _ = User32CHost.fill_rect(dc, r, User32CHost.get_sys_color_brush(13i32))
+    }
+    User32CHost.gdi_set_text_color(dc, if selected { User32CHost.get_sys_color(14i32) } else { normal })
+    let run = a
+    while run < b {
+        let end = b
+        if (l.style & ES_MULTILINE) != 0u32 {
+            let k = run
+            while k < b {
+                if l.display[k] == 9u16 { end = k; break }
+                k += 1u64
+            }
+        }
+        if end > run {
+            let rx = sat_add_i32(origin.x, layout_width(l, from, run))
+            let seg = l.display.slice(run, end)
+            User32CHost.gdi_text_out_w(dc, rx, origin.y, seg.view_of())
+        }
+        run = end + 1u64
+    }
+}
+
+priv fn edit_paint(mut s: User32CState, h: u64, dc: u64) needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if !caret_drawable(dc) { return }
+    let .Some(w) = User32CHost.window_snapshot(h) else { return }
+    let disabled = (w.style & WS_DISABLED) != 0u32
+    let readonly = disabled || (w.style & ES_READONLY) != 0u32
+    let saved = User32CHost.gdi_save_dc(dc)
+    if saved == 0i32 { return }
+    let brush = if w.parent == 0u64 {
+        0u64
+    } else {
+        User32CHost.send_message(w.parent, if readonly { WM_CTLCOLORSTATIC } else { WM_CTLCOLOREDIT }, dc, h.cast_signed()).cast_unsigned()
+    }
+    if edit_layout_read(mut s, h) is .Some(l) {
+        let bg = if brush != 0u64 { brush } else { User32CHost.get_sys_color_brush(if readonly { 15i32 } else { 5i32 }) }
+        let _ = User32CHost.gdi_intersect_clip_rect(dc, l.client)
+        let _ = User32CHost.fill_rect(dc, l.client, bg)
+        if l.state.font != 0u64 { let _ = User32CHost.gdi_select_object(dc, l.state.font) }
+        let _ = User32CHost.gdi_intersect_clip_rect(dc, l.format)
+        User32CHost.gdi_set_bk_mode(dc, 1i32)
+        let normal = if disabled { User32CHost.get_sys_color(17i32) }
+            else if brush == 0u64 { User32CHost.get_sys_color(8i32) }
+            else { User32CHost.gdi_get_text_color(dc) }
+        let rev = !disabled && (h == User32CHost.focus_window() || (w.style & ES_NOHIDESEL) != 0u32)
+        let row = max_i32(l.state.scroll_y, 0i32).cast_unsigned().to_u64()
+        while row < l.lines.len() {
+            let origin = layout_line_start(l, row)
+            if origin.y >= l.format.bottom { break }
+            let (from, to) = l.lines[row]
+            let lo = if rev { clamp_u64(l.state.sel_start, from, to) } else { to }
+            let hi = if rev { clamp_u64(l.state.sel_end, lo, to) } else { to }
+            edit_paint_span(dc, l, origin, from, from, lo, false, normal)
+            edit_paint_span(dc, l, origin, from, lo, hi, true, normal)
+            edit_paint_span(dc, l, origin, from, hi, to, false, normal)
+            row += 1u64
+        }
+        let _ = caret_draw(s, h, dc)
+    }
+    let _ = User32CHost.gdi_restore_dc(dc, saved)
+}
+
+pub fn edit_message(mut s: User32CState, h: u64, msg: u32, wp: u64, lp: i64) -> Option<i64> needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if msg == WM_KEYDOWN {
+        if !((wp >= 0x21u64 && wp <= 0x28u64) || wp == 0x73u64) { return .None }
+        if User32CHost.get_key_state(0x12i32) < 0i16 { return .Some(0i64) }
+        if wp == 0x21u64 || wp == 0x22u64 || wp == 0x26u64 || wp == 0x28u64 || wp == 0x73u64 {
+            if combo_edit_owner(s, h) is .Some((parent, _)) {
+                return .Some(User32CHost.send_message(parent, WM_KEYDOWN, wp, 0i64))
+            }
+        }
+        let .Some(l) = edit_layout_read(mut s, h) else { return .None }
+        let multi = (l.style & ES_MULTILINE) != 0u32
+        let extend = User32CHost.get_key_state(0x10i32) < 0i16
+        let ctrl = User32CHost.get_key_state(0x11i32) < 0i16
+        let end = min_u64(edit_active_end(l.state), l.text.len())
+        let row = layout_line(l, end)
+        let (first, last) = l.lines[row]
+        let next_idx: u64 = if wp == 0x23u64 {
+            if ctrl { l.text.len() } else { last }
+        } else if wp == 0x24u64 {
+            if ctrl { 0u64 } else { first }
+        } else if multi && (wp == 0x21u64 || wp == 0x22u64 || wp == 0x26u64 || wp == 0x28u64) {
+            let delta = if wp == 0x21u64 { -layout_page(l) } else if wp == 0x22u64 { layout_page(l) } else if wp == 0x26u64 { -1i32 } else { 1i32 }
+            let p = layout_pos(l, end)
+            let (hi_idx, _hr) = layout_hit(l, p.x, sat_add_i32(p.y, sat_mul_i32(delta, l.height)))
+            hi_idx
+        } else if ctrl && (wp == 0x25u64 || wp == 0x26u64) && end > first {
+            let .Some(nb) = edit_word_break(mut s, h, l, end, false) else { return .None }
+            nb
+        } else if ctrl && (wp == 0x27u64 || wp == 0x28u64) && end < last {
+            let .Some(nb) = edit_word_break(mut s, h, l, end + 1u64, true) else { return .None }
+            nb
+        } else if wp == 0x25u64 || wp == 0x26u64 {
+            edit_prev(l.text.view_of(), end)
+        } else if wp == 0x27u64 || wp == 0x28u64 {
+            edit_next(l.text.view_of(), end)
+        } else {
+            return .None
+        }
+        let anchor = if extend { edit_anchor(l.state) } else { next_idx }
+        edit_select(mut s, h, anchor, next_idx)
+        return .Some(0i64)
+    }
+    if msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK || msg == WM_LBUTTONUP || msg == WM_MOUSEMOVE {
+        if msg == WM_MOUSEMOVE || msg == WM_LBUTTONUP {
+            if scroll_window_message(mut s, h, msg, wp, lp) is .Some(r) { return .Some(r) }
+        }
+        if msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK {
+            if !User32CHost.is_window_enabled(h) { return .Some(0i64) }
+            let _ = User32CHost.set_capture(h)
+        }
+        if User32CHost.get_capture() != h { return .None }
+        if msg == WM_LBUTTONUP {
+            User32CHost.release_capture()
+            return .Some(0i64)
+        }
+        let .Some(l) = edit_layout_read(mut s, h) else { return .None }
+        let u = lp.cast_unsigned()
+        let (pt, _pr) = layout_hit(l, sign_ext_i16(low_u16(u)), sign_ext_i16(hi_u16(u)))
+        if msg == WM_LBUTTONDBLCLK {
+            let .Some(f) = edit_word_break(mut s, h, l, pt, false) else { return .None }
+            let .Some(la) = edit_word_break(mut s, h, l, pt, true) else { return .None }
+            edit_select(mut s, h, f, la)
+        } else {
+            let anchor = if msg == WM_MOUSEMOVE || (wp & 4u64) != 0u64 { edit_anchor(l.state) } else { pt }
+            edit_select(mut s, h, anchor, pt)
+        }
+        if msg == WM_LBUTTONDOWN && User32CHost.focus_window() != h && User32CHost.window_exists(h) {
+            let _ = User32CHost.set_focus(h)
+        }
+        return .Some(0i64)
+    }
+    if msg == WM_PAINT && wp == 0u64 {
+        let dc = User32CHost.begin_paint(h)
+        if dc != 0u64 {
+            edit_paint(mut s, h, dc)
+            User32CHost.end_paint(h)
+        }
+        return .Some(0i64)
+    }
+    if (msg == WM_PRINTCLIENT || msg == WM_PAINT) && wp != 0u64 {
+        edit_paint(mut s, h, wp)
+        return .Some(0i64)
+    }
+    if msg == EM_GETIMESTATUS || msg == EM_SETIMESTATUS {
+        if wp != 1u64 { return .Some(1i64) }
+        let .Some(st0) = s.edits.remove(h) else { return .None }
+        let st = move st0
+        if msg == EM_GETIMESTATUS {
+            let v = st.ime_status.to_i64()
+            s.edits.insert(h, move st)
+            return .Some(v)
+        }
+        st.ime_status = low_u16(lp.cast_unsigned())
+        s.edits.insert(h, move st)
+        return .Some(1i64)
+    }
+    let needs_layout = (msg >= EM_GETRECT && msg <= EM_LINESCROLL)
+        || msg == EM_SCROLLCARET || msg == WM_MOUSEWHEEL || msg == WM_HSCROLL || msg == WM_VSCROLL
+        || msg == EM_GETTHUMB || msg == EM_LINEINDEX || msg == EM_LINELENGTH || msg == EM_GETLINE
+        || msg == EM_GETLINECOUNT || msg == EM_SETTABSTOPS || msg == EM_LINEFROMCHAR
+        || msg == EM_GETFIRSTVISIBLELINE || msg == EM_SETMARGINS || msg == EM_GETMARGINS
+        || msg == EM_POSFROMCHAR || msg == EM_CHARFROMPOS
+    if !needs_layout { return .None }
+    let .Some(l) = edit_layout_read(mut s, h) else { return .None }
+    let multi = (l.style & ES_MULTILINE) != 0u32
+    if msg == WM_MOUSEWHEEL && multi && (wp & 12u64) == 0u64 {
+        let wl = User32CHost.get_wheel_scroll_lines()
+        if wl == 0u32 { return .Some(0i64) }
+        let lines = min_u64(wl.to_u64(), l.lines.len()).cast_signed()
+        if lines == 0i64 { return .Some(0i64) }
+        let delta = sign_ext_i16(hi_u16(wp))
+        let .Some(st0) = s.edits.remove(h) else { return .Some(0i64) }
+        let st = move st0
+        if signum_i32(st.wheel_remainder) != signum_i32(delta) { st.wheel_remainder = 0i32 }
+        st.wheel_remainder = sat_add_i32(st.wheel_remainder, delta)
+        let n = (st.wheel_remainder.to_i64() * lines) / 120i64
+        st.wheel_remainder = sat_sub_i32(st.wheel_remainder, sat_i64_to_i32((n * 120i64) / lines))
+        s.edits.insert(h, move st)
+        let sx = l.state.scroll_x
+        let sy = sat_sub_i32(l.state.scroll_y, sat_i64_to_i32(n))
+        let _ = layout_scroll(mut s, mut l, h, sx, sy, SC_CAUSE_MOVE)
+        return .Some(1i64)
+    }
+    if msg == WM_HSCROLL || msg == WM_VSCROLL {
+        let bar = if msg == WM_VSCROLL { 1i32 } else { 0i32 }
+        if !layout_auto_scroll(l, bar) { return .Some(0i64) }
+        let cause = SC_CAUSE_MOVE
+        let act = low_u16(wp).to_u32()
+        let pos = hi_u16(wp).to_i32()
+        let extent = layout_scroll_extent(l, bar)
+        let prev = if bar == 1i32 { l.state.scroll_y } else { l.state.scroll_x }
+        let line = if bar == 1i32 { 1i32 } else { l.width }
+        let page = if bar == 1i32 { layout_page(l) } else { sat_mul_i32(max_i32((layout_page_width(l) / 3i32) / l.width, 1i32), l.width) }
+        let target = if act == 0u32 { sat_sub_i32(prev, line) }
+            else if act == 1u32 { sat_add_i32(prev, line) }
+            else if act == 2u32 { sat_sub_i32(prev, page) }
+            else if act == 3u32 { sat_add_i32(prev, page) }
+            else if act == 4u32 || act == 5u32 {
+                cause = if act == 5u32 {
+                    if bar == 1i32 { SC_CAUSE_TRACK_V } else { SC_CAUSE_TRACK_H }
+                } else {
+                    if bar == 1i32 { SC_CAUSE_POS_V } else { SC_CAUSE_POS_H }
+                }
+                if layout_has_sb(l, bar) {
+                    scroll_tracked_position(s, h, bar, wp) ?? pos
+                } else if pos <= 100i32 {
+                    sat_i64_to_i32((pos.to_i64() * extent.to_i64()) / 100i64)
+                } else {
+                    return .Some(0i64)
+                }
+            }
+            else if act == 6u32 { 0i32 }
+            else if act == 7u32 { extent }
+            else if act == EM_GETTHUMB { return .Some(layout_thumb(mut s, l, h, bar).to_i64()) }
+            else if act == EM_LINESCROLL { sat_add_i32(prev, sign_ext_i16(hi_u16(wp))) }
+            else { return .Some(0i64) }
+        let ct = clamp_i32(target, 0i32, extent)
+        let nx = if bar == 1i32 { l.state.scroll_x } else { ct }
+        let ny = if bar == 1i32 { ct } else { l.state.scroll_y }
+        let _ = layout_scroll(mut s, mut l, h, nx, ny, cause)
+        return .Some(0i64)
+    }
+    if msg == EM_GETTHUMB {
+        let tv = layout_thumb(mut s, l, h, 1i32)
+        let th = layout_thumb(mut s, l, h, 0i32)
+        return .Some(make_long(tv, th))
+    }
+    if msg == EM_GETRECT {
+        let lpu = lp.cast_unsigned()
+        if guest_valid(lpu, 16u64, true) { wr_rect(lpu, l.format) }
+        else if lpu != 0u64 { set_last_error(ERR_NOACCESS) }
+        return .Some(0i64)
+    }
+    if msg == EM_SETRECT || msg == EM_SETRECTNP {
+        if !multi || lp == 0i64 { return .Some(0i64) }
+        let lpu = lp.cast_unsigned()
+        if !guest_valid(lpu, 16u64, false) { set_last_error(ERR_NOACCESS); return .Some(0i64) }
+        let r = rd_rect(lpu)
+        if s.edits.remove(h) is .Some(st0) {
+            let st = move st0
+            st.has_format = true
+            st.format = r
+            s.edits.insert(h, move st)
+        }
+        if msg == EM_SETRECT { User32CHost.invalidate_rect(h, false, Rect {}, true) }
+        edit_sync(mut s, h)
+        return .Some(0i64)
+    }
+    if msg == EM_GETMARGINS {
+        return .Some(make_long(l.state.margin_left.to_i32(), l.state.margin_right.to_i32()))
+    }
+    if msg == EM_SETMARGINS {
+        let u = lp.cast_unsigned()
+        let def_m = max_i32(l.width / 2i32, 0i32).cast_unsigned()
+        let def_u16 = (def_m & 0xFFFFu32).to_u16()
+        if s.edits.remove(h) is .Some(st0) {
+            let st = move st0
+            if (wp & 1u64) != 0u64 {
+                let v = low_u16(u)
+                st.margin_left = if v == 0xFFFFu16 { def_u16 } else { v }
+            }
+            if (wp & 2u64) != 0u64 {
+                let v = hi_u16(u)
+                st.margin_right = if v == 0xFFFFu16 { def_u16 } else { v }
+            }
+            s.edits.insert(h, move st)
+        }
+        User32CHost.invalidate_rect(h, false, Rect {}, true)
+        edit_sync(mut s, h)
+        return .Some(0i64)
+    }
+    if msg == EM_SETTABSTOPS {
+        if !multi { return .Some(0i64) }
+        let .Some(tabs) = paint_read_tab_stops(wp, lp) else { return .Some(0i64) }
+        if s.edits.remove(h) is .Some(st0) {
+            let st = move st0
+            st.tabs = move tabs
+            s.edits.insert(h, move st)
+        }
+        edit_sync(mut s, h)
+        return .Some(1i64)
+    }
+    if msg == EM_GETLINECOUNT { return .Some(l.lines.len().cast_signed()) }
+    if msg == EM_LINEINDEX {
+        if !multi { return .Some(0i64) }
+        let row = if low_u32(wp).cast_signed() == -1i32 { layout_line(l, edit_active_end(l.state)) } else { wp }
+        if row >= l.lines.len() { return .Some(-1i64) }
+        let (st, _en) = l.lines[row]
+        return .Some(st.cast_signed())
+    }
+    if msg == EM_LINELENGTH {
+        if !multi { return .Some(l.text.len().cast_signed()) }
+        if low_u32(wp).cast_signed() == -1i32 {
+            let (from, first_end) = l.lines[layout_line(l, l.state.sel_start)]
+            let (_s2, to) = l.lines[layout_line(l, l.state.sel_end)]
+            return .Some((sat_sub_u64(min_u64(l.state.sel_start, first_end), from) + sat_sub_u64(to, l.state.sel_end)).cast_signed())
+        }
+        let (from, to) = l.lines[layout_line(l, wp)]
+        return .Some((to - from).cast_signed())
+    }
+    if msg == EM_GETLINE { return .Some(layout_get_line(l, wp, lp, false)) }
+    if msg == EM_LINEFROMCHAR {
+        let idx = if low_u32(wp).cast_signed() == -1i32 { l.state.sel_start } else { low_u32(wp).to_u64() }
+        return .Some(layout_line(l, idx).cast_signed())
+    }
+    if msg == EM_POSFROMCHAR {
+        if wp >= l.text.len() { return .Some(-1i64) }
+        let p = layout_pos(l, wp)
+        return .Some(make_long(p.x, p.y))
+    }
+    if msg == EM_CHARFROMPOS {
+        let u = lp.cast_unsigned()
+        let x = sign_ext_i16(low_u16(u))
+        let y = sign_ext_i16(hi_u16(u))
+        if !Rect.contains(l.client, x, y) { return .Some(-1i64) }
+        let (idx, row) = layout_hit(l, x, y)
+        return .Some(make_long(sat_i64_to_i32(idx.cast_signed()), sat_i64_to_i32(row.cast_signed())))
+    }
+    if msg == EM_GETFIRSTVISIBLELINE {
+        if multi { return .Some(l.state.scroll_y.to_i64()) }
+        let (idx, _r) = layout_hit(l, l.format.left, l.format.top)
+        return .Some(idx.cast_signed())
+    }
+    if msg == EM_SCROLL || msg == EM_LINESCROLL {
+        if !multi { return .Some(0i64) }
+        let dx = if msg == EM_LINESCROLL { sat_mul_i32(low_u32(wp).cast_signed(), l.width) } else { 0i32 }
+        let dy = if msg == EM_LINESCROLL {
+            low_u32(lp.cast_unsigned()).cast_signed()
+        } else if wp == 0u64 { -1i32 }
+            else if wp == 1u64 { 1i32 }
+            else if wp == 2u64 { -layout_page(l) }
+            else if wp == 3u64 { layout_page(l) }
+            else { return .Some(0i64) }
+        let nx = sat_add_i32(l.state.scroll_x, dx)
+        let ny = sat_add_i32(l.state.scroll_y, dy)
+        let delta = layout_scroll(mut s, mut l, h, nx, ny, SC_CAUSE_MOVE)
+        if msg == EM_SCROLL {
+            return .Some(if delta == 0i32 { 0i64 } else { make_long(delta, 1i32) })
+        }
+        return .Some(1i64)
+    }
+    if msg == EM_SCROLLCARET {
+        let ae = edit_active_end(l.state)
+        let p = layout_pos(l, ae)
+        let row = sat_i64_to_i32(layout_line(l, ae).cast_signed())
+        let y = clamp_i32(l.state.scroll_y, max_i32(sat_add_i32(sat_sub_i32(row, layout_page(l)), 1i32), 0i32), row)
+        let x = if p.x < l.format.left {
+            sat_sub_i32(l.state.scroll_x, sat_sub_i32(l.format.left, p.x))
+        } else if p.x >= l.format.right {
+            sat_add_i32(sat_add_i32(l.state.scroll_x, sat_sub_i32(p.x, l.format.right)), 1i32)
+        } else {
+            l.state.scroll_x
+        }
+        let _ = layout_scroll(mut s, mut l, h, x, y, SC_CAUSE_MOVE)
+        return .Some(1i64)
+    }
+    .Some(0i64)
+}
+
+/// Public `user32!EditWndProc` export (ANSI edit window procedure).
+pub fn u32_edit_wndproc_ansi(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let .Some(w) = User32CHost.window_snapshot(hwnd) else {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return 0i64
+    }
+    if w.tid != current_tid() {
+        set_last_error(ERR_WINDOW_OF_OTHER_THREAD)
+        return 0i64
+    }
+    let is_edit = ascii_eq_ignore_case(w.class_name, "Edit") || s.edits.contains(hwnd)
+    if !is_edit && msg != WM_NCCREATE {
+        return User32CHost.def_window_proc_a(hwnd, msg, wp, lp)
+    }
+    if msg == EM_SETWORDBREAKPROC {
+        edit_set_word_break(mut s, hwnd, lp.cast_unsigned(), true)
+        return 0i64
+    }
+    if msg == WM_NCCREATE && lp != 0i64 {
+        let lpu = lp.cast_unsigned()
+        if !guest_valid(lpu, 80u64, false) {
+            set_last_error(ERR_NOACCESS)
+            return 0i64
+        }
+        let cs = rd_createstruct(lpu)
+        let name_va: u64 = 0u64
+        let eff_name = cs.name
+        if cs.name > 0xFFFFu64 {
+            let .Some(text) = guest_text(cs.name, true, 1_048_576u64) else {
+                set_last_error(ERR_NOACCESS)
+                return 0i64
+            }
+            name_va = alloc_guest_str_as_wstr_z(mut s, text)
+            if name_va == 0u64 { return 0i64 }
+            eff_name = name_va
+        }
+        let cs_va = guest_vm_alloc_zero(mut s, 80u64)
+        if cs_va == 0u64 {
+            if name_va != 0u64 { guest_vm_free(mut s, name_va) }
+            return 0i64
+        }
+        let _ = wr_u64(cs_va + 0u64, cs.create_params)
+        let _ = wr_u64(cs_va + 8u64, cs.instance)
+        let _ = wr_u64(cs_va + 16u64, cs.menu)
+        let _ = wr_u64(cs_va + 24u64, cs.parent)
+        let _ = wr_i32(cs_va + 32u64, cs.cy)
+        let _ = wr_i32(cs_va + 36u64, cs.cx)
+        let _ = wr_i32(cs_va + 40u64, cs.y)
+        let _ = wr_i32(cs_va + 44u64, cs.x)
+        let _ = wr_i32(cs_va + 48u64, cs.style)
+        let _ = wr_u64(cs_va + 56u64, eff_name)
+        let _ = wr_u64(cs_va + 64u64, cs.class)
+        let _ = wr_u32(cs_va + 72u64, cs.exstyle)
+        let ret = edit_wndproc(mut s, hwnd, msg, wp, cs_va.cast_signed())
+        guest_vm_free(mut s, cs_va)
+        if name_va != 0u64 { guest_vm_free(mut s, name_va) }
+        if ret != 0i64 && !s.edits.contains(hwnd) {
+            s.edits.insert(hwnd, EditState {})
+        }
+        return ret
+    }
+    if (msg == WM_SETTEXT || msg == EM_REPLACESEL) && lp != 0i64 {
+        let .Some(text) = guest_text(lp.cast_unsigned(), true, 1_048_576u64) else {
+            set_last_error(ERR_NOACCESS)
+            return 0i64
+        }
+        let va = alloc_guest_str_as_wstr_z(mut s, text)
+        if va == 0u64 { return 0i64 }
+        let ret = edit_wndproc(mut s, hwnd, msg, wp, va.cast_signed())
+        guest_vm_free(mut s, va)
+        return ret
+    }
+    if msg == WM_GETTEXTLENGTH {
+        let text = User32CHost.internal_text(hwnd) ?? []
+        return utf16_units_to_utf8_lossy(text.view_of()).len().cast_signed()
+    }
+    if msg == WM_GETTEXT {
+        let text = User32CHost.internal_text(hwnd) ?? []
+        return write_ansi_out(text.view_of(), lp, low_u32(wp).to_u64(), false)
+    }
+    if msg == EM_GETLINE {
+        return if edit_layout_read(mut s, hwnd) is .Some(l) { layout_get_line(l, wp, lp, true) } else { 0i64 }
+    }
+    if msg == WM_CHAR || msg == EM_SETPASSWORDCHAR {
+        let ch = low_u16(wp)
+        let b0 = (ch & 0xFFu16).to_u8()
+        let b1 = ((ch >> 8u16) & 0xFFu16).to_u8()
+        let raw: Vec<u8> = if b1 == 0u8 { [b0] } else { [b0, b1] }
+        let wide_units = str_to_utf16(bytes_to_utf8_lossy(raw.view_of()))
+        let wide = if wide_units.is_empty() { 0u64 } else { wide_units[0].to_u64() }
+        return edit_wndproc(mut s, hwnd, msg, wide, lp)
+    }
+    if msg == EM_GETPASSWORDCHAR {
+        let c = edit_wndproc(mut s, hwnd, msg, wp, lp)
+        return if c > 0x7Fi64 { 0i64 } else { c }
+    }
+    edit_wndproc(mut s, hwnd, msg, wp, lp)
+}

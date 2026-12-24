@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Synchronous Win64 owner-draw notifications (`WM_MEASUREITEM`,
+// `WM_COMPAREITEM`, `WM_DELETEITEM`, `WM_DRAWITEM`) and shared GDI control
+// painting helpers.
+// Ported from crates/win32-rt/src/user32/controls/{owner,paint}.rs.
+// Adapted from Wine 12.0-rc2 dlls/user32/listbox.c, combo.c, scroll.c and
+// include/winuser.h. Copyright 1996 Alexandre Julliard, 1997 Alex Korobka,
+// 1993 Martin Ayotte.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_user32_c
+
+pub const ODT_LISTBOX: u32 = 2u32
+pub const ODT_COMBOBOX: u32 = 3u32
+pub const ODT_BUTTON: u32 = 4u32
+pub const ODT_STATIC: u32 = 5u32
+
+pub const ODS_SELECTED: u32 = 1u32
+pub const ODS_DISABLED: u32 = 4u32
+pub const ODS_FOCUS: u32 = 0x10u32
+pub const ODS_COMBOBOXEDIT: u32 = 0x1000u32
+
+priv const MEASURE_ITEM_SIZE: u64 = 32u64
+priv const COMPARE_ITEM_SIZE: u64 = 56u64
+priv const DELETE_ITEM_SIZE: u64 = 32u64
+priv const DRAW_ITEM_SIZE: u64 = 64u64
+
+priv fn owner_target(h: u64) -> Option<(u64, u32)> needs { User32CHost } {
+    let .Some(d) = User32CHost.window_snapshot(h) else { return .None }
+    if d.parent == 0u64 { .None } else { .Some((d.parent, low_u32(d.id))) }
+}
+
+pub fn owner_measure(mut s: User32CState, h: u64, kind: u32, index: u32, initial: i32, data: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let .Some((parent, id)) = owner_target(h) else { return initial }
+    let width: u32 = if kind == ODT_COMBOBOX {
+        let (cw, _ch) = User32CHost.client_size(h) ?? (0i32, 0i32)
+        max_i32(cw, 0i32).cast_unsigned()
+    } else {
+        0u32
+    }
+    let va = guest_vm_alloc_zero(mut s, MEASURE_ITEM_SIZE)
+    if va == 0u64 { return initial }
+    let _ = wr_u32(va + 0u64, kind)
+    let _ = wr_u32(va + 4u64, id)
+    let _ = wr_u32(va + 8u64, index)
+    let _ = wr_u32(va + 12u64, width)
+    let _ = wr_u32(va + 16u64, initial.cast_unsigned())
+    let _ = wr_u64(va + 24u64, data)
+    let _ = User32CHost.send_message(parent, WM_MEASUREITEM, id.to_u64(), va.cast_signed())
+    let out_h = rd_u32(va + 16u64) ?? initial.cast_unsigned()
+    guest_vm_free(mut s, va)
+    let clamped = if out_h < 1u32 { 1u32 } else if out_h > 0xFFFFu32 { 0xFFFFu32 } else { out_h }
+    clamped.cast_signed()
+}
+
+pub fn owner_compare(mut s: User32CState, h: u64, first: u32, data1: u64, data2: u64, locale: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let .Some((parent, id)) = owner_target(h) else { return 0i32 }
+    let va = guest_vm_alloc_zero(mut s, COMPARE_ITEM_SIZE)
+    if va == 0u64 { return 0i32 }
+    let _ = wr_u32(va + 0u64, ODT_LISTBOX)
+    let _ = wr_u32(va + 4u64, id)
+    let _ = wr_u64(va + 8u64, h)
+    let _ = wr_u32(va + 16u64, first)
+    let _ = wr_u64(va + 24u64, data1)
+    let _ = wr_u32(va + 32u64, std.u32.MAX)
+    let _ = wr_u64(va + 40u64, data2)
+    let _ = wr_u32(va + 48u64, locale)
+    let res = User32CHost.send_message(parent, WM_COMPAREITEM, id.to_u64(), va.cast_signed())
+    guest_vm_free(mut s, va)
+    low_u32(res.cast_unsigned()).cast_signed()
+}
+
+pub fn owner_delete(mut s: User32CState, h: u64, index: u32, data: u64) needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let .Some((parent, id)) = owner_target(h) else { return }
+    let va = guest_vm_alloc_zero(mut s, DELETE_ITEM_SIZE)
+    if va == 0u64 { return }
+    let _ = wr_u32(va + 0u64, ODT_LISTBOX)
+    let _ = wr_u32(va + 4u64, id)
+    let _ = wr_u32(va + 8u64, index)
+    let _ = wr_u64(va + 16u64, h)
+    let _ = wr_u64(va + 24u64, data)
+    let _ = User32CHost.send_message(parent, WM_DELETEITEM, id.to_u64(), va.cast_signed())
+    guest_vm_free(mut s, va)
+}
+
+pub fn owner_draw(mut s: User32CState, h: u64, kind: u32, index: u32, state: u32, dc: u64, rect: Rect, data: u64) needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let .Some((parent, id)) = owner_target(h) else { return }
+    let va = guest_vm_alloc_zero(mut s, DRAW_ITEM_SIZE)
+    if va == 0u64 { return }
+    let _ = wr_u32(va + 0u64, kind)
+    let _ = wr_u32(va + 4u64, id)
+    let _ = wr_u32(va + 8u64, index)
+    let _ = wr_u32(va + 12u64, 1u32) // ODA_DRAWENTIRE
+    let _ = wr_u32(va + 16u64, state)
+    let _ = wr_u64(va + 24u64, h)
+    let _ = wr_u64(va + 32u64, dc)
+    wr_rect(va + 40u64, rect)
+    let _ = wr_u64(va + 56u64, data)
+    let _ = User32CHost.send_message(parent, WM_DRAWITEM, id.to_u64(), va.cast_signed())
+    guest_vm_free(mut s, va)
+}
+
+/// Forward a combo dropdown list's owner-draw message to the combo's parent,
+/// rewriting `CtlType = ODT_COMBOBOX`, `CtlID`, and `hwndItem` (when present).
+pub fn owner_forward(h: u64, msg: u32, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let .Some((parent, id)) = owner_target(h) else { return 0i64 }
+    let size: u64 = 0u64
+    let hwnd_off: Option<u64> = .None
+    if msg == WM_DRAWITEM {
+        size = DRAW_ITEM_SIZE
+        hwnd_off = .Some(24u64)
+    } else if msg == WM_MEASUREITEM {
+        size = MEASURE_ITEM_SIZE
+    } else if msg == WM_DELETEITEM {
+        size = DELETE_ITEM_SIZE
+        hwnd_off = .Some(16u64)
+    } else if msg == WM_COMPAREITEM {
+        size = COMPARE_ITEM_SIZE
+        hwnd_off = .Some(8u64)
+    } else {
+        return 0i64
+    }
+    let addr = lp.cast_unsigned()
+    if !guest_valid(addr, size, true) {
+        set_last_error(ERR_NOACCESS)
+        return 0i64
+    }
+    let _ = wr_u32(addr + 0u64, ODT_COMBOBOX)
+    let _ = wr_u32(addr + 4u64, id)
+    if hwnd_off is .Some(off) {
+        let _ = wr_u64(addr + off, h)
+    }
+    User32CHost.send_message(parent, msg, id.to_u64(), lp)
+}
+
+/// Copy a caller-owned `INT` tab-stop array for `EM_SETTABSTOPS` / `LB_SETTABSTOPS`.
+pub fn paint_read_tab_stops(count: u64, pointer: i64) -> Option<Vec<i32>> needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if count > std.i32.MAX.cast_unsigned().to_u64() {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return .None
+    }
+    if count != 0u64 && !guest_buffer(pointer.cast_unsigned(), count, 4u64, false) {
+        return .None
+    }
+    let out: Vec<i32> = Vec.with_capacity(min_u64(count, 4096u64))
+    let base = pointer.cast_unsigned()
+    for i in 0u64..count {
+        out.push(rd_i32(base + (i * 4u64)) ?? 0i32)
+    }
+    .Some(move out)
+}
+
+/// Convert a horizontal dialog-unit tab stop into pixels (`round(stop * width / 4)`).
+pub fn paint_tab_pixel(stop: i32, width: i32) -> i32 {
+    let n = stop.to_i64() * width.to_i64()
+    let sgn: i64 = if n > 0i64 { 1i64 } else if n < 0i64 { -1i64 } else { 0i64 }
+    sat_i64_to_i32((n + (sgn * 2i64)) / 4i64)
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct PaintCanvas {
+    pub dc: u64 = 0u64
+    pub saved: i32 = 0i32
+    pub from_wp: bool = false
+    pub client: Rect = Rect {}
+    pub clip: Rect = Rect {}
+    pub active: bool = false
+}
+
+pub fn paint_begin(h: u64, wp: u64) -> PaintCanvas needs { User32CHost } {
+    let from_wp = wp != 0u64
+    let dc = if from_wp { wp } else { User32CHost.begin_paint(h) }
+    if dc == 0u64 {
+        return PaintCanvas {}
+    }
+    if caret_drawable(dc) {
+        let saved = User32CHost.gdi_save_dc(dc)
+        if saved != 0i32 {
+            let (width, height) = User32CHost.client_size(h) ?? (0i32, 0i32)
+            let client = Rect.new(0i32, 0i32, width, height)
+            let _ = User32CHost.gdi_intersect_clip_rect(dc, client)
+            let (kind, rc) = User32CHost.gdi_get_clip_box(dc)
+            if kind > 1i32 {
+                if Rect.intersect(client, rc) is .Some(clip) {
+                    return PaintCanvas { dc, saved, from_wp, client, clip, active: true }
+                }
+            }
+            let _ = User32CHost.gdi_restore_dc(dc, saved)
+        }
+    }
+    if !from_wp {
+        User32CHost.end_paint(h)
+    }
+    PaintCanvas {}
+}
+
+pub fn paint_end(h: u64, c: PaintCanvas) needs { User32CHost } {
+    if !c.active { return }
+    if c.saved != 0i32 {
+        let _ = User32CHost.gdi_restore_dc(c.dc, c.saved)
+    }
+    if !c.from_wp {
+        User32CHost.end_paint(h)
+    }
+}
+
+pub fn paint_background(c: PaintCanvas, h: u64, msg: u32, fallback: i32) -> u64 needs { User32CHost } {
+    let parent = if User32CHost.window_snapshot(h) is .Some(d) { d.parent } else { 0u64 }
+    let brush = if parent == 0u64 {
+        0u64
+    } else {
+        User32CHost.send_message(parent, msg, c.dc, h.cast_signed()).cast_unsigned()
+    }
+    if brush != 0u64 { return brush }
+    User32CHost.gdi_set_text_color(c.dc, User32CHost.get_sys_color(8i32))
+    User32CHost.gdi_set_bk_color(c.dc, User32CHost.get_sys_color(fallback))
+    User32CHost.get_sys_color_brush(fallback)
+}
+
+/// Flags selecting whether `paint_item` draws built-in text and expands tabs.
+@derive(Copy, Default, Eq, Show)
+pub struct PaintItemFlags {
+    pub has_text: bool = false
+    pub has_tabs: bool = false
+}
+
+pub fn paint_item(
+    mut s: User32CState,
+    c: PaintCanvas,
+    h: u64,
+    kind: u32,
+    r: Rect,
+    index: i32,
+    state: u32,
+    data: u64,
+    flags: PaintItemFlags,
+    text: [u16],
+    tabs: [i32],
+) needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let dc = c.dc
+    let saved = User32CHost.gdi_save_dc(dc)
+    if saved == 0i32 { return }
+    let _ = User32CHost.gdi_intersect_clip_rect(dc, r)
+    if flags.has_text {
+        if (state & ODS_SELECTED) != 0u32 {
+            let _ = User32CHost.fill_rect(dc, r, User32CHost.get_sys_color_brush(13i32))
+            User32CHost.gdi_set_text_color(dc, User32CHost.get_sys_color(14i32))
+        }
+        if (state & ODS_DISABLED) != 0u32 {
+            User32CHost.gdi_set_text_color(dc, User32CHost.get_sys_color(17i32))
+        }
+        if !text.is_empty() {
+            User32CHost.gdi_set_bk_mode(dc, 1i32)
+            let left = sat_add_i32(r.left, 2i32)
+            if flags.has_tabs {
+                User32CHost.gdi_tabbed_text_out_w(dc, left, r.top, text, tabs, r.left)
+            } else {
+                let dt_flags = 0x820u32 | (if kind == ODT_COMBOBOX { 4u32 } else { 0u32 })
+                let _ = User32CHost.draw_text_w(dc, text, Rect.new(left, r.top, r.right, r.bottom), dt_flags)
+            }
+        }
+        if (state & ODS_FOCUS) != 0u32 {
+            User32CHost.draw_focus_rect(dc, r)
+        }
+    } else {
+        owner_draw(mut s, h, kind, index.cast_unsigned(), state, dc, r, data)
+    }
+    let _ = User32CHost.gdi_restore_dc(dc, saved)
+}

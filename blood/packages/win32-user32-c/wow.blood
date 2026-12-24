@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Wine's private `UserRegisterWowHandlers` table and default WOW16/32
+// control-hook dispatch.
+// Ported from crates/win32-rt/src/user32/controls/wow.rs.
+// Adapted from Wine 12.0-rc2 dlls/user32/controls.h (Copyright 2000 Alexandre
+// Julliard), winproc.c (Copyright 1995 Martin von Loewis, 1996 Alexandre
+// Julliard) and win.c.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_user32_c
+
+priv const WOW_NEW_BYTES: u64 = 80u64 // [u64; 10]
+priv const WOW_OLD_BYTES: u64 = 96u64 // [u64; 12]
+
+priv fn wow_default_token(idx: u64) -> u64 {
+    DISPATCH_INTERNAL_BASE + ((INT_SLOT_WOW_BASE + idx) * DISPATCH_STRIDE)
+}
+
+priv fn wow_allowed(addr: u64) -> bool needs { User32CHost } {
+    User32CHost.has_guest_dispatcher() && User32CHost.is_valid_guest_wndproc(addr)
+}
+
+/// Register guest WOW handler table (`new: *const [u64; 10]`) and write the 12
+/// synthetic internal default handler tokens into `old: *mut [u64; 12]`.
+/// Leaves `old` untouched on validation failure.
+pub fn u32_user_register_wow_handlers(mut s: User32CState, new_ptr: u64, old_ptr: u64) needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if !guest_valid(new_ptr, WOW_NEW_BYTES, false) || !guest_valid(old_ptr, WOW_OLD_BYTES, true) {
+        set_last_error(ERR_NOACCESS)
+        return
+    }
+    if s.destroyed {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return
+    }
+    let input: [u64; 10] = [0u64; 10]
+    let any_active = false
+    for i in 0u64..10u64 {
+        let item = rd_u64(new_ptr + (i * 8u64)) ?? 0u64
+        if i < 8u64 && item == wow_default_token(i) {
+            item = 0u64
+        }
+        if item != 0u64 && !wow_allowed(item) {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return
+        }
+        input[i] = item
+        if i < 8u64 && item != 0u64 {
+            any_active = true
+        }
+    }
+    for i in 0u64..12u64 {
+        let _ = wr_u64(old_ptr + (i * 8u64), wow_default_token(i))
+    }
+    s.wow_hooks = input
+    s.wow_active = any_active
+}
+
+priv fn wow_target(s: User32CState, idx: u64) -> Option<u64> needs { User32CHost } {
+    if idx >= 10u64 { return .None }
+    let p = s.wow_hooks[idx]
+    if p != 0u64 && wow_allowed(p) && User32CHost.can_invoke_guest_hooks() {
+        .Some(p)
+    } else {
+        .None
+    }
+}
+
+pub fn wow_control_hook(s: User32CState, proc: u64, hwnd: u64, msg: u32, wp: u64, lp: i64) -> Option<i64> needs { User32CHost } {
+    if !s.wow_active { return .None }
+    let idx: Option<u64> = if proc == WNDPROC_HANDLE_BUTTON {
+        .Some(0u64)
+    } else if proc == WNDPROC_HANDLE_EDIT {
+        .Some(2u64)
+    } else if proc == WNDPROC_HANDLE_STATIC {
+        .Some(6u64)
+    } else if proc == WNDPROC_HANDLE_DEFAULT_CTRL {
+        let .Some(w) = User32CHost.window_snapshot(hwnd) else { return .None }
+        if w.class_name == "ComboBox" {
+            .Some(1u64)
+        } else if w.class_name == "ListBox" {
+            .Some(3u64)
+        } else if w.class_name == "MDIClient" {
+            .Some(4u64)
+        } else if w.class_name == "ScrollBar" {
+            .Some(5u64)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let .Some(i) = idx else { return .None }
+    let .Some(p) = wow_target(s, i) else { return .None }
+    let unicode: u64 = if User32CHost.is_window_unicode(hwnd) { 1u64 } else { 0u64 }
+    let r = User32CHost.call_guest8(p, hwnd, msg.to_u64(), wp, lp.cast_unsigned(), unicode, 0u64, 0u64, 0u64)
+    .Some(r.cast_signed())
+}
+
+pub fn wow_create_hook(s: User32CState, cs_va: u64, cls_va: u64, module: u64, unicode: bool) -> Option<u64> needs { User32CHost } {
+    if !s.wow_active { return .None }
+    let .Some(p) = wow_target(s, 7u64) else { return .None }
+    let uni: u64 = if unicode { 1u64 } else { 0u64 }
+    .Some(User32CHost.call_guest8(p, cs_va, cls_va, module, uni, 0u64, 0u64, 0u64, 0u64))
+}
+
+priv fn wow_default_create(mut s: User32CState, raw: u64, class_ptr: u64, unicode: i32) -> u64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if !guest_valid(raw, 80u64, false) {
+        set_last_error(ERR_NOACCESS)
+        return 0u64
+    }
+    let cs = rd_createstruct(raw)
+    let alloc_name: u64 = 0u64
+    let name_ptr = cs.name
+    if unicode == 0i32 && cs.name > 0xFFFFu64 {
+        let .Some(text) = guest_text_lossy(cs.name, true, 1_048_576u64) else {
+            set_last_error(ERR_NOACCESS)
+            return 0u64
+        }
+        alloc_name = alloc_guest_str_as_wstr_z(mut s, text)
+        if alloc_name == 0u64 {
+            set_last_error(ERR_NOT_ENOUGH_MEMORY)
+            return 0u64
+        }
+        name_ptr = alloc_name
+    }
+    let hwnd = User32CHost.create_window_ex_w(
+        cs.exstyle, class_ptr, name_ptr, cs.style.cast_unsigned(),
+        cs.x, cs.y, cs.cx, cs.cy, cs.parent, cs.menu, cs.instance, cs.create_params,
+    )
+    if alloc_name != 0u64 {
+        guest_vm_free(mut s, alloc_name)
+    }
+    hwnd
+}
+
+/// Dispatch one of the 12 synthetic WOW default handler slots (`wow_idx` in `0..12`).
+pub fn wow_default_dispatch(mut s: User32CState, wow_idx: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if wow_idx <= 6u64 {
+        let hwnd = a.rcx
+        let msg = low_u32(a.rdx)
+        let wp = a.r8
+        let lp = a.r9.cast_signed()
+        if !User32CHost.window_exists(hwnd) {
+            set_last_error(ERR_INVALID_WINDOW_HANDLE)
+            return 0u64
+        }
+        let res = match wow_idx {
+            0u64 => button_wndproc(mut s, hwnd, msg, wp, lp)
+            1u64 => combo_wndproc(mut s, hwnd, msg, wp, lp)
+            2u64 => edit_wndproc(mut s, hwnd, msg, wp, lp)
+            3u64 => list_wndproc(mut s, hwnd, msg, wp, lp)
+            4u64 => mdi_wndproc(mut s, hwnd, msg, wp, lp)
+            5u64 => scroll_wndproc(mut s, hwnd, msg, wp, lp)
+            _ => static_wndproc(mut s, hwnd, msg, wp, lp)
+        }
+        return i64_to_rax(res)
+    }
+    match wow_idx {
+        7u64 => wow_default_create(mut s, a.rcx, a.rdx, low_u32(a.r9).cast_signed())
+        8u64 => User32CHost.full_window_handle(a.rcx)
+        9u64 => {
+            if a.rcx == 0u64 { 0u64 } else { User32CHost.dialog_proc_alias(0u64, a.rcx, low_u32(a.rdx) == 0u32) }
+        }
+        10u64 => User32CHost.dialog_wow_get_info(a.rcx, low_u32(a.rdx).cast_signed())
+        11u64 => i64_to_rax(User32CHost.dialog_wow_run(a.rcx, a.rdx))
+        _ => 0u64
+    }
+}

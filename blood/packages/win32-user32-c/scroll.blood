@@ -1,0 +1,1251 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Standard window scrollbars and the `ScrollBar` control (`GetScrollInfo`,
+// `SetScrollInfo`, `GetScrollPos`, `SetScrollPos`, `GetScrollRange`,
+// `SetScrollRange`, `ShowScrollBar`, `EnableScrollBar`, `GetScrollBarInfo`,
+// `nt_get_scroll_info`, `sb_get_parms`, `scroll_original_draw`, `scroll_wndproc`).
+// Ported from crates/win32-rt/src/user32/controls/scroll.rs.
+// Adapted from Wine 12.0-rc2 dlls/user32/scroll.c, dlls/win32u/scroll.c,
+// include/winuser.h, user_main.c. Copyright 1993 Martin Ayotte, 1994, 1996
+// Alexandre Julliard. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_user32_c
+
+pub const SB_HORZ: i32 = 0i32
+pub const SB_VERT: i32 = 1i32
+pub const SB_CTL: i32 = 2i32
+pub const SB_BOTH: i32 = 3i32
+priv const SBS_VERT: u32 = 1u32
+priv const SBS_TOPLEFTALIGN: u32 = 2u32
+priv const SBS_BOTTOMRIGHTALIGN: u32 = 4u32
+priv const SBS_SIZEBOX: u32 = 8u32
+priv const SBS_SIZEGRIP: u32 = 16u32
+priv const ESB_DISABLE_BOTH: u32 = 3u32
+priv const OBJID_CLIENT: i32 = -4i32
+priv const OBJID_VSCROLL: i32 = -5i32
+priv const OBJID_HSCROLL: i32 = -6i32
+
+pub const SBM_SETPOS: u32 = 0xE0u32
+pub const SBM_GETPOS: u32 = 0xE1u32
+pub const SBM_SETRANGE: u32 = 0xE2u32
+pub const SBM_GETRANGE: u32 = 0xE3u32
+pub const SBM_ENABLE_ARROWS: u32 = 0xE4u32
+pub const SBM_SETRANGEREDRAW: u32 = 0xE6u32
+pub const SBM_SETSCROLLINFO: u32 = 0xE9u32
+pub const SBM_GETSCROLLINFO: u32 = 0xEAu32
+pub const SBM_GETSCROLLBARINFO: u32 = 0xEBu32
+
+pub const SIF_RANGE: u32 = 1u32
+pub const SIF_PAGE: u32 = 2u32
+pub const SIF_POS: u32 = 4u32
+pub const SIF_DISABLENOSCROLL: u32 = 8u32
+pub const SIF_TRACKPOS: u32 = 0x10u32
+pub const SIF_ALL: u32 = SIF_RANGE | SIF_PAGE | SIF_POS | SIF_TRACKPOS
+pub const SIF_RETURNPREV: u32 = 0x1000u32
+priv const SI_SIZE: u32 = 28u32
+priv const OLD_SI_SIZE: u32 = 24u32
+priv const SBI_SIZE: u32 = 60u32
+priv const SBDATA_SIZE: u64 = 16u64
+
+priv const SB_TOP_ARROW: u64 = 1u64
+priv const SB_TOP_TRACK: u64 = 2u64
+priv const SB_THUMB: u64 = 3u64
+priv const SB_BOTTOM_TRACK: u64 = 4u64
+priv const SB_BOTTOM_ARROW: u64 = 5u64
+priv const SCROLL_TIMER: u64 = 0u64
+
+@derive(Copy, Default, Eq, Show)
+pub struct ScrollTrack {
+    pub active: bool = false
+    pub part: u64 = 0u64
+    pub grab_offset: i32 = 0i32
+    pub pos: i32 = 0i32
+    pub pressed: bool = false
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct ScrollBarState {
+    pub min: i32 = 0i32
+    pub max: i32 = 0i32
+    pub page: i32 = 0i32
+    pub pos: i32 = 0i32
+    pub arrows: u32 = 0u32
+    pub track: ScrollTrack = ScrollTrack {}
+}
+
+@derive(Default, Eq, Show)
+pub struct WindowScrollBars {
+    pub has_standard: bool = false
+    pub horz: ScrollBarState = ScrollBarState {}
+    pub vert: ScrollBarState = ScrollBarState {}
+    pub has_control: bool = false
+    pub control: ScrollBarState = ScrollBarState {}
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct ScrollLayout {
+    pub length: i32 = 0i32
+    pub arrow: i32 = 0i32
+    pub thumb: i32 = 0i32
+    pub size: i32 = 0i32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct ScrollBarInfo {
+    pub size: u32 = 60u32
+    pub rect: Rect = Rect {}
+    pub line: i32 = 0i32
+    pub thumb_top: i32 = 0i32
+    pub thumb_bottom: i32 = 0i32
+    pub reserved: i32 = 0i32
+    pub state: [u32; 6] = [0u32; 6]
+}
+
+priv fn bar_last(b: ScrollBarState) -> i32 {
+    b.max - max_i32(sat_sub_i32(b.page, 1i32), 0i32)
+}
+
+priv fn bar_track_pos(b: ScrollBarState) -> i32 {
+    if b.track.active && b.track.part == SB_THUMB { b.track.pos } else { b.pos }
+}
+
+priv fn scroll_valid(hwnd: u64, bar: i32, both: bool) -> bool needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if !User32CHost.window_exists(hwnd) {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return false
+    }
+    let ok = bar == SB_HORZ || bar == SB_VERT || bar == SB_CTL || (both && bar == SB_BOTH)
+    if !ok {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return false
+    }
+    true
+}
+
+priv fn get_bar(mut s: User32CState, hwnd: u64, bar: i32, allocate: bool) -> Option<ScrollBarState> needs { User32CHost } {
+    let .Some(w) = User32CHost.window_snapshot(hwnd) else { return .None }
+    let styled = (w.style & (WS_HSCROLL | WS_VSCROLL)) != 0u32
+    if !User32CHost.window_exists(hwnd) { return .None }
+    let entry = match s.scroll_bars.get_view(hwnd) {
+        .Some(v) => v.to_owned()
+        .None => WindowScrollBars {}
+    }
+    if bar == SB_CTL {
+        if entry.has_control { return .Some(entry.control) }
+        return .None
+    }
+    if bar != SB_HORZ && bar != SB_VERT { return .None }
+    if !entry.has_standard {
+        if !allocate && !styled { return .None }
+        let def_bar = ScrollBarState { max: 100i32 }
+        entry.has_standard = true
+        entry.horz = def_bar
+        entry.vert = def_bar
+        s.scroll_bars.insert(hwnd, entry)
+        return .Some(def_bar)
+    }
+    if bar == SB_HORZ { .Some(entry.horz) } else { .Some(entry.vert) }
+}
+
+priv fn put_bar(mut s: User32CState, hwnd: u64, bar: i32, b: ScrollBarState) {
+    let entry = match s.scroll_bars.remove(hwnd) {
+        .Some(v) => move v
+        .None => WindowScrollBars {}
+    }
+    if bar == SB_CTL {
+        entry.has_control = true
+        entry.control = b
+    } else if bar == SB_HORZ {
+        entry.has_standard = true
+        entry.horz = b
+    } else if bar == SB_VERT {
+        entry.has_standard = true
+        entry.vert = b
+    }
+    s.scroll_bars.insert(hwnd, entry)
+}
+
+priv fn scroll_invalidate(hwnd: u64, bar: i32) needs { User32CHost } {
+    if bar == SB_CTL {
+        User32CHost.invalidate_rect(hwnd, false, Rect {}, false)
+    } else {
+        User32CHost.invalidate_frame(hwnd)
+    }
+}
+
+pub fn u32_show_scroll_bar(mut s: User32CState, hwnd: u64, bar: i32, show: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if s.destroyed || !scroll_valid(hwnd, bar, true) { return WIN32_FALSE }
+    if bar == SB_CTL {
+        let _ = User32CHost.show_window(hwnd, if show != 0i32 { SW_SHOW } else { SW_HIDE })
+        return WIN32_TRUE
+    }
+    let .Some(w) = User32CHost.window_snapshot(hwnd) else { return WIN32_FALSE }
+    let bits = if bar == SB_HORZ { WS_HSCROLL } else if bar == SB_VERT { WS_VSCROLL } else { WS_HSCROLL | WS_VSCROLL }
+    if show != 0i32 || (w.style & bits) != 0u32 {
+        let _ = get_bar(mut s, hwnd, if bar == SB_BOTH { SB_HORZ } else { bar }, true)
+    }
+    let next_style = if show != 0i32 { w.style | bits } else { w.style & (bits ^ std.u32.MAX) }
+    if next_style == w.style { return WIN32_TRUE }
+    User32CHost.set_window_style(hwnd, next_style, true)
+    let ok = User32CHost.set_window_pos(
+        hwnd, 0u64, 0i32, 0i32, 0i32, 0i32,
+        SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED,
+    )
+    if ok { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+priv fn enable_one_bar(mut s: User32CState, hwnd: u64, bar: i32, flags: u32) -> Option<bool> needs { User32CHost } {
+    let .Some(b) = get_bar(mut s, hwnd, bar, true) else { return .None }
+    let changed = b.arrows != flags
+    b.arrows = flags
+    put_bar(mut s, hwnd, bar, b)
+    .Some(changed)
+}
+
+pub fn u32_enable_scroll_bar(mut s: User32CState, hwnd: u64, bar: i32, flags_in: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if s.destroyed || !scroll_valid(hwnd, bar, true) { return WIN32_FALSE }
+    let flags = flags_in & ESB_DISABLE_BOTH
+    let changed = false
+    if bar == SB_BOTH {
+        let v = enable_one_bar(mut s, hwnd, SB_VERT, flags) ?? false
+        let h = enable_one_bar(mut s, hwnd, SB_HORZ, flags) ?? false
+        changed = h || v
+    } else {
+        let .Some(c) = enable_one_bar(mut s, hwnd, bar, flags) else {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+        changed = c
+    }
+    if bar == SB_CTL && (flags == 0u32 || flags == ESB_DISABLE_BOTH) {
+        let _ = User32CHost.enable_window(hwnd, flags == 0u32)
+    }
+    if changed || bar == SB_CTL {
+        scroll_invalidate(hwnd, bar)
+        WIN32_TRUE
+    } else {
+        WIN32_FALSE
+    }
+}
+
+priv fn scroll_header(info: u64) -> Option<(u32, u32)> needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if info != 0u64 {
+        if !guest_valid(info, 4u64, false) {
+            set_last_error(ERR_NOACCESS)
+            return .None
+        }
+        let size = rd_u32(info) ?? 0u32
+        if size == SI_SIZE || size == OLD_SI_SIZE {
+            if !guest_valid(info, size.to_u64(), false) {
+                set_last_error(ERR_NOACCESS)
+                return .None
+            }
+            let mask = rd_u32(info + 4u64) ?? 0u32
+            if (mask & ((SIF_ALL | SIF_DISABLENOSCROLL | SIF_RETURNPREV) ^ std.u32.MAX)) == 0u32 {
+                return .Some((size, mask))
+            }
+        }
+    }
+    set_last_error(ERR_INVALID_PARAMETER)
+    .None
+}
+
+priv fn write_scroll_info(info: u64, size: u32, mask: u32, min: i32, max: i32, page: i32, pos: i32, track_pos: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if (mask & SIF_RANGE) != 0u32 {
+        let _ = wr_i32(info + 8u64, min)
+        let _ = wr_i32(info + 12u64, max)
+    }
+    if (mask & SIF_PAGE) != 0u32 {
+        let _ = wr_i32(info + 16u64, page)
+    }
+    if (mask & SIF_POS) != 0u32 {
+        let _ = wr_i32(info + 20u64, pos)
+    }
+    if (mask & SIF_TRACKPOS) != 0u32 && size == SI_SIZE {
+        let _ = wr_i32(info + 24u64, track_pos)
+    }
+    if (mask & SIF_ALL) != 0u32 { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+priv fn read_scroll_info(mut s: User32CState, hwnd: u64, bar: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let .Some((size, mask)) = scroll_header(info) else { return WIN32_FALSE }
+    if !guest_valid(info, size.to_u64(), true) {
+        set_last_error(ERR_NOACCESS)
+        return WIN32_FALSE
+    }
+    let .Some(b) = get_bar(mut s, hwnd, bar, false) else { return WIN32_FALSE }
+    write_scroll_info(info, size, mask, b.min, b.max, b.page, b.pos, bar_track_pos(b))
+}
+
+pub fn sb_get_parms(mut s: User32CState, hwnd: u64, bar: i32, sb_data: u64, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if !scroll_valid(hwnd, bar, false) { return WIN32_FALSE }
+    if bar == SB_CTL && sb_data == 0u64 {
+        return low_u32(User32CHost.send_message(hwnd, SBM_GETSCROLLINFO, 0u64, info.cast_signed()).cast_unsigned()).cast_signed()
+    }
+    let .Some((size, mask)) = scroll_header(info) else { return WIN32_FALSE }
+    if !guest_valid(info, size.to_u64(), true) {
+        set_last_error(ERR_NOACCESS)
+        return WIN32_FALSE
+    }
+    if bar == SB_CTL {
+        if !guest_valid(sb_data, SBDATA_SIZE, false) {
+            set_last_error(ERR_NOACCESS)
+            return WIN32_FALSE
+        }
+        let min = rd_i32(sb_data + 0u64) ?? 0i32
+        let max = rd_i32(sb_data + 4u64) ?? 0i32
+        let page = rd_i32(sb_data + 8u64) ?? 0i32
+        let pos = rd_i32(sb_data + 12u64) ?? 0i32
+        let tp = pos
+        if get_bar(mut s, hwnd, SB_CTL, false) is .Some(b) && b.track.active && b.track.part == SB_THUMB {
+            tp = b.track.pos
+        }
+        return write_scroll_info(info, size, mask, min, max, page, pos, tp)
+    }
+    let .Some(b) = get_bar(mut s, hwnd, bar, false) else { return WIN32_FALSE }
+    if sb_data != 0u64 {
+        if !guest_valid(sb_data, SBDATA_SIZE, true) {
+            set_last_error(ERR_NOACCESS)
+            return WIN32_FALSE
+        }
+        let _ = wr_i32(sb_data + 0u64, b.min)
+        let _ = wr_i32(sb_data + 4u64, b.max)
+        let _ = wr_i32(sb_data + 8u64, b.page)
+        let _ = wr_i32(sb_data + 12u64, b.pos)
+    }
+    write_scroll_info(info, size, mask, b.min, b.max, b.page, b.pos, bar_track_pos(b))
+}
+
+pub fn nt_get_scroll_info(mut s: User32CState, hwnd: u64, bar: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if !scroll_valid(hwnd, bar, false) { return WIN32_FALSE }
+    read_scroll_info(mut s, hwnd, bar, info)
+}
+
+pub fn u32_get_scroll_info(mut s: User32CState, hwnd: u64, bar: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if !scroll_valid(hwnd, bar, false) { return WIN32_FALSE }
+    if bar == SB_CTL {
+        return low_u32(User32CHost.send_message(hwnd, SBM_GETSCROLLINFO, 0u64, info.cast_signed()).cast_unsigned()).cast_signed()
+    }
+    read_scroll_info(mut s, hwnd, bar, info)
+}
+
+priv fn scroll_update_words(
+    mut s: User32CState,
+    hwnd: u64,
+    bar: i32,
+    mask: u32,
+    in_min: i32,
+    in_max: i32,
+    in_page: i32,
+    in_pos: i32,
+    redraw: i32,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let .Some(b) = get_bar(mut s, hwnd, bar, true) else { return .None }
+    let old_pos = b.pos
+    let changed = false
+    let vis_opt: Option<i32> = .None
+    let en_opt: Option<i32> = .None
+    let repaint = redraw != 0i32
+    if (mask & SIF_PAGE) != 0u32 {
+        if in_page != b.page { changed = true }
+        b.page = max_i32(in_page, 0i32)
+    }
+    if (mask & SIF_POS) != 0u32 {
+        b.pos = in_pos
+        if old_pos != b.pos { changed = true }
+    }
+    if (mask & SIF_RANGE) != 0u32 {
+        let invalid = in_min > in_max || checked_sub_i32(in_max, in_min).is_none()
+        if invalid || b.min != in_min || b.max != in_max { changed = true }
+        if invalid {
+            b.min = 0i32
+            b.max = 0i32
+        } else {
+            b.min = in_min
+            b.max = in_max
+        }
+    }
+    b.page = min_i32(b.page, sat_add_i32(b.max - b.min, 1i32))
+    let last = bar_last(b)
+    b.pos = clamp_i32(b.pos, b.min, last)
+    if (mask & SIF_ALL) != 0u32 && (mask & (SIF_RANGE | SIF_PAGE | SIF_DISABLENOSCROLL)) != 0u32 {
+        let old_arrows = b.arrows
+        if b.min == last {
+            if (mask & SIF_DISABLENOSCROLL) != 0u32 {
+                b.arrows = ESB_DISABLE_BOTH
+            } else if bar != SB_CTL && changed {
+                vis_opt = .Some(WIN32_FALSE)
+            }
+        } else if mask != SIF_PAGE {
+            b.arrows = 0u32
+            if bar != SB_CTL && changed {
+                vis_opt = .Some(WIN32_TRUE)
+            }
+        }
+        if old_arrows != b.arrows { repaint = true }
+        if bar == SB_CTL && redraw != 0i32 && (b.arrows == 0u32 || b.arrows == ESB_DISABLE_BOTH) {
+            en_opt = .Some(if b.arrows == 0u32 { WIN32_TRUE } else { WIN32_FALSE })
+        }
+    }
+    let result = if (mask & SIF_RETURNPREV) != 0u32 { old_pos } else { b.pos }
+    put_bar(mut s, hwnd, bar, b)
+    if vis_opt is .Some(v) {
+        let _ = u32_show_scroll_bar(mut s, hwnd, bar, v)
+    }
+    if en_opt is .Some(e) && User32CHost.is_window_visible(hwnd) {
+        let _ = User32CHost.enable_window(hwnd, e != 0i32)
+    }
+    if bar == SB_CTL && User32CHost.focus_window() == hwnd {
+        scroll_update_focus_caret(mut s, hwnd, false)
+    }
+    if repaint && User32CHost.window_exists(hwnd) {
+        scroll_invalidate(hwnd, bar)
+        if redraw != 0i32 {
+            let style = if User32CHost.window_snapshot(hwnd) is .Some(w) { w.style } else { 0u32 }
+            let obj: Option<i32> = if bar == SB_CTL {
+                .Some(OBJID_CLIENT)
+            } else if bar == SB_HORZ && (style & WS_HSCROLL) != 0u32 {
+                .Some(OBJID_HSCROLL)
+            } else if bar == SB_VERT && (style & WS_VSCROLL) != 0u32 {
+                .Some(OBJID_VSCROLL)
+            } else {
+                .None
+            }
+            if obj is .Some(id) {
+                User32CHost.notify_win_event(0x800Eu32, hwnd, id, 0i32)
+            }
+        }
+    }
+    .Some(result)
+}
+
+priv fn scroll_update_from_guest(mut s: User32CState, hwnd: u64, bar: i32, info: u64, redraw: i32) -> Option<i32> needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let .Some((_size, mask)) = scroll_header(info) else { return .None }
+    let in_min = rd_i32(info + 8u64) ?? 0i32
+    let in_max = rd_i32(info + 12u64) ?? 0i32
+    let in_page = rd_i32(info + 16u64) ?? 0i32
+    let in_pos = rd_i32(info + 20u64) ?? 0i32
+    scroll_update_words(mut s, hwnd, bar, mask, in_min, in_max, in_page, in_pos, redraw)
+}
+
+priv fn alloc_scroll_info_guest(mut s: User32CState, mask: u32, min: i32, max: i32, page: i32, pos: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = guest_vm_alloc_zero(mut s, 28u64)
+    if va == 0u64 { return 0u64 }
+    let _ = wr_u32(va + 0u64, SI_SIZE)
+    let _ = wr_u32(va + 4u64, mask)
+    let _ = wr_i32(va + 8u64, min)
+    let _ = wr_i32(va + 12u64, max)
+    let _ = wr_i32(va + 16u64, page)
+    let _ = wr_i32(va + 20u64, pos)
+    va
+}
+
+pub fn scroll_set_info_words(mut s: User32CState, hwnd: u64, bar: i32, mask: u32, min: i32, max: i32, page: i32, pos: i32, redraw: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if !scroll_valid(hwnd, bar, false) { return 0i32 }
+    if bar == SB_CTL {
+        let va = alloc_scroll_info_guest(mut s, mask, min, max, page, pos)
+        if va == 0u64 { return 0i32 }
+        let r = User32CHost.send_message(hwnd, SBM_SETSCROLLINFO, redraw.cast_unsigned().to_u64(), va.cast_signed())
+        guest_vm_free(mut s, va)
+        return low_u32(r.cast_unsigned()).cast_signed()
+    }
+    scroll_update_words(mut s, hwnd, bar, mask, min, max, page, pos, redraw) ?? 0i32
+}
+
+pub fn u32_set_scroll_info(mut s: User32CState, hwnd: u64, bar: i32, info: u64, redraw: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if s.destroyed || !scroll_valid(hwnd, bar, false) { return 0i32 }
+    if bar == SB_CTL {
+        return low_u32(User32CHost.send_message(hwnd, SBM_SETSCROLLINFO, redraw.cast_unsigned().to_u64(), info.cast_signed()).cast_unsigned()).cast_signed()
+    }
+    scroll_update_from_guest(mut s, hwnd, bar, info, redraw) ?? 0i32
+}
+
+pub fn scroll_sync_standard(mut s: User32CState, h: u64, bar: i32, count: i32, page: i32, pos: i32, disable_no_scroll: bool) needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let old = get_bar(mut s, h, bar, false)
+    let mask = if disable_no_scroll { 0x0Fu32 } else { 0x07u32 }
+    let _ = scroll_set_info_words(mut s, h, bar, mask, 0i32, max_i32(sat_sub_i32(count, 1i32), 0i32), page, pos, WIN32_FALSE)
+    let cur = get_bar(mut s, h, bar, false)
+    let changed = match (old, cur) {
+        (.Some(a), .Some(b)) => a.min != b.min || a.max != b.max || a.page != b.page || a.pos != b.pos
+        (.None, .None) => false
+        _ => true
+    }
+    if changed {
+        User32CHost.invalidate_frame(h)
+    }
+}
+
+pub fn u32_get_scroll_pos(mut s: User32CState, hwnd: u64, bar: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if !scroll_valid(hwnd, bar, false) { return 0i32 }
+    if bar == SB_CTL {
+        return low_u32(User32CHost.send_message(hwnd, SBM_GETPOS, 0u64, 0i64).cast_unsigned()).cast_signed()
+    }
+    if get_bar(mut s, hwnd, bar, false) is .Some(b) { b.pos } else { 0i32 }
+}
+
+pub fn u32_set_scroll_pos(mut s: User32CState, hwnd: u64, bar: i32, pos: i32, redraw: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if s.destroyed { return 0i32 }
+    scroll_set_info_words(mut s, hwnd, bar, SIF_POS | SIF_RETURNPREV, 0i32, 0i32, 0i32, pos, redraw)
+}
+
+priv fn read_scroll_range(mut s: User32CState, hwnd: u64, bar: i32, min_ptr: u64, max_ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if (min_ptr != 0u64 && !guest_valid(min_ptr, 4u64, true)) || (max_ptr != 0u64 && !guest_valid(max_ptr, 4u64, true)) {
+        set_last_error(ERR_NOACCESS)
+        return WIN32_FALSE
+    }
+    let bounds = get_bar(mut s, hwnd, bar, false)
+    if bounds.is_none() && bar == SB_CTL { return WIN32_FALSE }
+    let lo = if bounds is .Some(b) { b.min } else { 0i32 }
+    let hi = if bounds is .Some(b) { b.max } else { 0i32 }
+    if min_ptr != 0u64 { let _ = wr_i32(min_ptr, lo) }
+    if max_ptr != 0u64 { let _ = wr_i32(max_ptr, hi) }
+    WIN32_TRUE
+}
+
+pub fn u32_get_scroll_range(mut s: User32CState, hwnd: u64, bar: i32, min_ptr: u64, max_ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if !scroll_valid(hwnd, bar, false) { return WIN32_FALSE }
+    if bar == SB_CTL {
+        return low_u32(User32CHost.send_message(hwnd, SBM_GETRANGE, min_ptr, max_ptr.cast_signed()).cast_unsigned()).cast_signed()
+    }
+    read_scroll_range(mut s, hwnd, bar, min_ptr, max_ptr)
+}
+
+pub fn scroll_get_range_pair(mut s: User32CState, hwnd: u64, bar: i32) -> Option<(i32, i32)> needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if !scroll_valid(hwnd, bar, false) { return .None }
+    if bar == SB_CTL {
+        let va = guest_vm_alloc_zero(mut s, 8u64)
+        if va == 0u64 { return .None }
+        let ok = User32CHost.send_message(hwnd, SBM_GETRANGE, va, (va + 4u64).cast_signed()) != 0i64
+        let lo = rd_i32(va) ?? 0i32
+        let hi = rd_i32(va + 4u64) ?? 0i32
+        guest_vm_free(mut s, va)
+        return if ok { .Some((lo, hi)) } else { .None }
+    }
+    match get_bar(mut s, hwnd, bar, false) {
+        .Some(b) => .Some((b.min, b.max))
+        .None => .Some((0i32, 0i32))
+    }
+}
+
+pub fn u32_set_scroll_range(mut s: User32CState, hwnd: u64, bar: i32, min: i32, max: i32, redraw: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if s.destroyed || !scroll_valid(hwnd, bar, false) { return WIN32_FALSE }
+    if bar == SB_CTL {
+        let va = alloc_scroll_info_guest(mut s, SIF_RANGE, min, max, 0i32, 0i32)
+        if va == 0u64 { return WIN32_FALSE }
+        let ok = User32CHost.send_message_checked(hwnd, SBM_SETSCROLLINFO, redraw.cast_unsigned().to_u64(), va.cast_signed()).is_some()
+        guest_vm_free(mut s, va)
+        return if ok { WIN32_TRUE } else { WIN32_FALSE }
+    }
+    if scroll_update_words(mut s, hwnd, bar, SIF_RANGE, min, max, 0i32, 0i32, redraw).is_some() {
+        WIN32_TRUE
+    } else {
+        WIN32_FALSE
+    }
+}
+
+priv fn scroll_scale(value: i32, extent: i32, range: i64) -> i32 {
+    if range == 0i64 { return 0i32 }
+    sat_i64_to_i32(((value.to_i64() * extent.to_i64()) + (range / 2i64)) / range)
+}
+
+priv fn scroll_layout_new(hwnd: u64, length: i32, b: ScrollBarState) -> ScrollLayout needs { User32CHost } {
+    let metric = User32CHost.get_system_metrics(2i32)
+    let layout = ScrollLayout { length, arrow: metric, thumb: 0i32, size: 0i32 }
+    if length <= (metric * 2i32) + 4i32 {
+        layout.arrow = max_i32(sat_sub_i32(length, 4i32), 0i32) / 2i32
+        return layout
+    }
+    let track = length - (2i32 * metric)
+    let size = if b.page == 0i32 {
+        metric
+    } else {
+        let min_thumb = scroll_scale(17i32, User32CHost.get_dpi_for_window(hwnd).cast_signed(), 96i64)
+        max_i32(scroll_scale(track, b.page, (b.max - b.min).to_i64() + 1i64), min_thumb)
+    }
+    if size > track || b.arrows == ESB_DISABLE_BOTH { return layout }
+    let last = bar_last(b)
+    let span = last - b.min
+    let offset = if span == 0i32 {
+        0i32
+    } else {
+        scroll_scale(clamp_i32(bar_track_pos(b), b.min, last) - b.min, track - size, span.to_i64())
+    }
+    layout.thumb = metric + offset
+    layout.size = size
+    layout
+}
+
+priv fn scroll_layout_hit(l: ScrollLayout, pt: i32) -> u64 {
+    if pt < l.arrow { SB_TOP_ARROW }
+    else if pt >= l.length - l.arrow { SB_BOTTOM_ARROW }
+    else if pt < l.thumb { SB_TOP_TRACK }
+    else if pt < l.thumb + l.size { SB_THUMB }
+    else { SB_BOTTOM_TRACK }
+}
+
+priv fn scroll_layout_pos(l: ScrollLayout, pt: i32, b: ScrollBarState) -> i32 {
+    let pixels = l.length - (l.arrow * 2i32) - l.size
+    if pixels <= 0i32 { return b.min }
+    let offset = clamp_i32(sat_sub_i32(pt, l.arrow), 0i32, pixels)
+    b.min + scroll_scale(offset, bar_last(b) - b.min, pixels.to_i64())
+}
+
+priv fn scroll_geometry(mut s: User32CState, hwnd: u64, bar: i32) -> Option<ScrollBarInfo> needs { User32CHost } {
+    let .Some(w) = User32CHost.window_snapshot(hwnd) else { return .None }
+    let .Some(b) = get_bar(mut s, hwnd, bar, true) else { return .None }
+    let .Some(origin) = User32CHost.client_origin_screen(hwnd) else { return .None }
+    let .Some((width, height)) = User32CHost.client_size(hwnd) else { return .None }
+    let r = Rect.new(origin.x, origin.y, sat_add_i32(origin.x, width), sat_add_i32(origin.y, height))
+    let state: [u32; 6] = [0u32; 6]
+    let vertical = false
+    if bar == SB_HORZ {
+        if (w.style & WS_HSCROLL) == 0u32 { state[0] = 0x8000u32 }
+        r = Rect.new(r.left, r.bottom, r.right, sat_add_i32(r.bottom, User32CHost.get_system_metrics(3i32)))
+    } else if bar == SB_VERT {
+        if (w.style & WS_VSCROLL) == 0u32 { state[0] = 0x8000u32 }
+        let left_side = ((w.exstyle & WS_EX_LEFTSCROLLBAR) != 0u32) != ((w.exstyle & WS_EX_LAYOUTRTL) != 0u32)
+        if left_side {
+            r = Rect.new(sat_sub_i32(r.left, User32CHost.get_system_metrics(2i32)), r.top, r.left, r.bottom)
+        } else {
+            r = Rect.new(r.right, r.top, sat_add_i32(r.right, User32CHost.get_system_metrics(2i32)), r.bottom)
+        }
+        vertical = true
+    } else {
+        if !w.enabled { state[0] = 1u32 }
+        vertical = (w.style & SBS_VERT) != 0u32
+    }
+    let layout = scroll_layout_new(hwnd, if vertical { height } else { width }, b)
+    let last = bar_last(b)
+    if b.min == last {
+        state[0] = state[0] | (if (state[0] & 0x8000u32) != 0u32 { 0x10000u32 } else { 1u32 })
+    }
+    if (b.arrows & 1u32) != 0u32 { state[SB_TOP_ARROW] = 1u32 }
+    if (b.arrows & 2u32) != 0u32 { state[SB_BOTTOM_ARROW] = 1u32 }
+    if b.pos == b.min { state[SB_TOP_TRACK] = 0x8000u32 }
+    if b.pos == last { state[SB_BOTTOM_TRACK] = 0x8000u32 }
+    if b.track.active && b.track.pressed && User32CHost.get_capture() == hwnd {
+        state[b.track.part] = state[b.track.part] | 8u32
+    }
+    .Some(ScrollBarInfo {
+        size: SBI_SIZE,
+        rect: r,
+        line: layout.arrow,
+        thumb_top: layout.thumb,
+        thumb_bottom: layout.thumb + layout.size,
+        reserved: 0i32,
+        state,
+    })
+}
+
+priv fn scroll_bar_info(mut s: User32CState, hwnd: u64, bar: i32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if out == 0u64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if !guest_valid(out, 4u64, false) {
+        set_last_error(ERR_NOACCESS)
+        return WIN32_FALSE
+    }
+    if (rd_u32(out) ?? 0u32) != SBI_SIZE {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if !guest_valid(out, SBI_SIZE.to_u64(), true) {
+        set_last_error(ERR_NOACCESS)
+        return WIN32_FALSE
+    }
+    let .Some(info) = scroll_geometry(mut s, hwnd, bar) else { return WIN32_FALSE }
+    let _ = wr_u32(out + 0u64, info.size)
+    wr_rect(out + 4u64, info.rect)
+    let _ = wr_i32(out + 20u64, info.line)
+    let _ = wr_i32(out + 24u64, info.thumb_top)
+    let _ = wr_i32(out + 28u64, info.thumb_bottom)
+    let _ = wr_i32(out + 32u64, 0i32)
+    for i in 0u64..6u64 {
+        let _ = wr_u32(out + 36u64 + (i * 4u64), info.state[i])
+    }
+    WIN32_TRUE
+}
+
+pub fn u32_get_scroll_bar_info(mut s: User32CState, hwnd: u64, id: i32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let bar = if id == OBJID_CLIENT { SB_CTL } else if id == OBJID_HSCROLL { SB_HORZ } else if id == OBJID_VSCROLL { SB_VERT } else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if !scroll_valid(hwnd, bar, false) { return WIN32_FALSE }
+    if bar == SB_CTL {
+        return low_u32(User32CHost.send_message(hwnd, SBM_GETSCROLLBARINFO, 0u64, out.cast_signed()).cast_unsigned()).cast_signed()
+    }
+    scroll_bar_info(mut s, hwnd, bar, out)
+}
+
+pub fn scroll_tracked_position(s: User32CState, hwnd: u64, bar: i32, wp: u64) -> Option<i32> {
+    let code = low_u16(wp)
+    if code != 4u16 && code != 5u16 { return .None }
+    let .Some(entry) = s.scroll_bars.get_view(hwnd) else { return .None }
+    if !entry.has_standard { return .None }
+    let b = if bar == SB_HORZ { entry.horz } else if bar == SB_VERT { entry.vert } else { return .None }
+    if !b.track.active || b.track.part != SB_THUMB { return .None }
+    let low_t = (b.track.pos.cast_unsigned() & 0xFFFFu32).to_u16()
+    if low_t == hi_u16(wp) { .Some(b.track.pos) } else { .None }
+}
+
+priv fn scroll_notify(hwnd: u64, bar: i32, code: u32, pos: i32) needs { User32CHost } {
+    let .Some(w) = User32CHost.window_snapshot(hwnd) else { return }
+    let owner = if bar == SB_CTL { w.parent } else { hwnd }
+    if owner == 0u64 { return }
+    let vert = if bar == SB_CTL { (w.style & SBS_VERT) != 0u32 } else { bar == SB_VERT }
+    let ctrl = if bar == SB_CTL { hwnd.cast_signed() } else { 0i64 }
+    let msg = if vert { WM_VSCROLL } else { WM_HSCROLL }
+    let wp = code.to_u64() | ((pos.cast_unsigned() & 0xFFFFu32).to_u64() << 16u64)
+    let _ = User32CHost.send_message(owner, msg, wp, ctrl)
+}
+
+priv fn scroll_repeat(mut s: User32CState, hwnd: u64, bar: i32, part: u64, first: bool) needs { User32CHost } {
+    let code: u32 = if part == SB_TOP_ARROW { 0u32 }
+        else if part == SB_BOTTOM_ARROW { 1u32 }
+        else if part == SB_TOP_TRACK { 2u32 }
+        else if part == SB_BOTTOM_TRACK { 3u32 }
+        else { return }
+    scroll_notify(hwnd, bar, code, 0i32)
+    if User32CHost.get_capture() == hwnd {
+        if get_bar(mut s, hwnd, bar, false) is .Some(b) && b.track.active && b.track.part == part && b.track.pressed {
+            User32CHost.set_system_timer(hwnd, SCROLL_TIMER, if first { 200u32 } else { 50u32 })
+        }
+    }
+}
+
+priv fn scroll_stop(mut s: User32CState, hwnd: u64, bar: i32) needs { User32CHost } {
+    let kill = false
+    if get_bar(mut s, hwnd, bar, false) is .Some(b0) {
+        let b = b0
+        if b.track.active && b.track.part != SB_THUMB { kill = true }
+        b.track = ScrollTrack {}
+        put_bar(mut s, hwnd, bar, b)
+    }
+    if kill {
+        User32CHost.kill_system_timer(hwnd, SCROLL_TIMER)
+    }
+}
+
+priv fn scroll_mouse(mut s: User32CState, hwnd: u64, bar: i32, msg: u32, lp: i64) needs { User32CHost } {
+    let .Some(w) = User32CHost.window_snapshot(hwnd) else { return }
+    let .Some(b) = get_bar(mut s, hwnd, bar, false) else { return }
+    if msg == WM_CAPTURECHANGED || msg == WM_CANCELMODE {
+        scroll_stop(mut s, hwnd, bar)
+        if msg == WM_CANCELMODE && User32CHost.get_capture() == hwnd {
+            User32CHost.release_capture()
+        }
+        return
+    }
+    if msg == WM_SYSTIMER {
+        if b.track.active && b.track.pressed && User32CHost.get_capture() == hwnd {
+            scroll_repeat(mut s, hwnd, bar, b.track.part, false)
+        } else {
+            scroll_stop(mut s, hwnd, bar)
+        }
+        return
+    }
+    let u = lp.cast_unsigned()
+    let x = sign_ext_i16(low_u16(u))
+    let y = sign_ext_i16(hi_u16(u))
+    let width = 0i32
+    let height = 0i32
+    if bar == SB_CTL {
+        let .Some((cw, ch)) = User32CHost.client_size(hwnd) else { return }
+        width = cw
+        height = ch
+    } else {
+        let .Some(g) = scroll_geometry(mut s, hwnd, bar) else { return }
+        if msg != WM_LBUTTONDOWN {
+            let .Some(origin) = User32CHost.client_origin_screen(hwnd) else { return }
+            x = sat_add_i32(x, origin.x)
+            y = sat_add_i32(y, origin.y)
+        }
+        x = sat_sub_i32(x, g.rect.left)
+        y = sat_sub_i32(y, g.rect.top)
+        width = Rect.width(g.rect)
+        height = Rect.height(g.rect)
+    }
+    let vert = bar == SB_VERT || (bar == SB_CTL && (w.style & SBS_VERT) != 0u32)
+    let pt = if vert { y } else { x }
+    let layout = scroll_layout_new(hwnd, if vert { height } else { width }, b)
+    let inside = x >= 0i32 && y >= 0i32 && x < width && y < height
+    if msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK {
+        if !w.enabled || !inside || b.arrows == ESB_DISABLE_BOTH { return }
+        let part = scroll_layout_hit(layout, pt)
+        if (part == SB_TOP_ARROW && (b.arrows & 1u32) != 0u32) || (part == SB_BOTTOM_ARROW && (b.arrows & 2u32) != 0u32) {
+            return
+        }
+        if bar == SB_CTL && (w.style & WS_TABSTOP) != 0u32 {
+            let _ = User32CHost.set_focus(hwnd)
+        }
+        if !User32CHost.window_exists(hwnd) { return }
+        let _ = User32CHost.set_capture(hwnd)
+        if User32CHost.get_capture() != hwnd { return }
+        if get_bar(mut s, hwnd, bar, false) is .Some(st0) {
+            let st = st0
+            st.track = ScrollTrack {
+                active: true,
+                part,
+                grab_offset: sat_sub_i32(pt, layout.thumb),
+                pos: st.pos,
+                pressed: true,
+            }
+            put_bar(mut s, hwnd, bar, st)
+        }
+        scroll_repeat(mut s, hwnd, bar, part, true)
+    } else if msg == WM_MOUSEMOVE && User32CHost.get_capture() == hwnd {
+        if !b.track.active { return }
+        let t = b.track
+        if t.part == SB_THUMB {
+            let pos = scroll_layout_pos(layout, sat_sub_i32(pt, t.grab_offset), b)
+            if pos == t.pos { return }
+            t.pos = pos
+            if get_bar(mut s, hwnd, bar, false) is .Some(st0) {
+                let st = st0
+                st.track = t
+                put_bar(mut s, hwnd, bar, st)
+            }
+            scroll_notify(hwnd, bar, 5u32, pos)
+        } else {
+            let pressed = inside && scroll_layout_hit(layout, pt) == t.part
+            if t.pressed == pressed { return }
+            t.pressed = pressed
+            if get_bar(mut s, hwnd, bar, false) is .Some(st0) {
+                let st = st0
+                st.track = t
+                put_bar(mut s, hwnd, bar, st)
+            }
+            if pressed {
+                scroll_repeat(mut s, hwnd, bar, t.part, false)
+            } else {
+                User32CHost.kill_system_timer(hwnd, SCROLL_TIMER)
+            }
+        }
+    } else if msg == WM_LBUTTONUP && User32CHost.get_capture() == hwnd {
+        if !b.track.active { return }
+        let t = b.track
+        if t.part == SB_THUMB {
+            scroll_notify(hwnd, bar, 4u32, t.pos)
+        }
+        scroll_stop(mut s, hwnd, bar)
+        if User32CHost.get_capture() == hwnd {
+            User32CHost.release_capture()
+        }
+        scroll_notify(hwnd, bar, 8u32, 0i32)
+    } else {
+        return
+    }
+    if User32CHost.window_exists(hwnd) {
+        scroll_invalidate(hwnd, bar)
+    }
+}
+
+pub fn scroll_window_message(mut s: User32CState, h: u64, msg: u32, wp: u64, lp: i64) -> Option<i64> needs { User32CHost } {
+    if msg == WM_NCHITTEST {
+        let .Some(w) = User32CHost.window_snapshot(h) else { return .None }
+        if (w.style & (WS_HSCROLL | WS_VSCROLL)) == 0u32 { return .None }
+        let u = lp.cast_unsigned()
+        let x = sign_ext_i16(low_u16(u))
+        let y = sign_ext_i16(hi_u16(u))
+        let .Some(wr) = User32CHost.window_rect_screen(h) else { return .None }
+        if !Rect.contains(wr, x, y) { return .None }
+        if (w.style & WS_HSCROLL) != 0u32 {
+            if scroll_geometry(mut s, h, SB_HORZ) is .Some(g) && Rect.contains(g.rect, x, y) {
+                return .Some(HTHSCROLL)
+            }
+        }
+        if (w.style & WS_VSCROLL) != 0u32 {
+            if scroll_geometry(mut s, h, SB_VERT) is .Some(g) && Rect.contains(g.rect, x, y) {
+                return .Some(HTVSCROLL)
+            }
+        }
+        return .None
+    }
+    if (msg == WM_NCLBUTTONDOWN || msg == WM_NCLBUTTONDBLCLK) && (wp == HTHSCROLL.cast_unsigned() || wp == HTVSCROLL.cast_unsigned()) {
+        let cmd = if wp == HTHSCROLL.cast_unsigned() { SC_HSCROLL } else { SC_VSCROLL }
+        return .Some(User32CHost.send_message(h, WM_SYSCOMMAND, cmd | wp, lp))
+    }
+    if msg == WM_SYSCOMMAND {
+        let sc = wp & 0xFFF0u64
+        let bar = if sc == SC_HSCROLL { SB_HORZ } else if sc == SC_VSCROLL { SB_VERT } else { return .None }
+        let bit = if bar == SB_HORZ { WS_HSCROLL } else { WS_VSCROLL }
+        let .Some(w) = User32CHost.window_snapshot(h) else { return .None }
+        if (w.style & bit) == 0u32 { return .None }
+        if get_bar(mut s, h, bar, true).is_none() { return .None }
+        scroll_mouse(mut s, h, bar, WM_LBUTTONDOWN, lp)
+        return .Some(0i64)
+    }
+    if msg == WM_MOUSEMOVE || msg == WM_LBUTTONUP || msg == WM_CANCELMODE || msg == WM_CAPTURECHANGED || msg == WM_SYSTIMER {
+        if msg == WM_SYSTIMER && wp != SCROLL_TIMER { return .None }
+        let .Some(entry) = s.scroll_bars.get_view(h) else { return .None }
+        if !entry.has_standard { return .None }
+        let bar = if entry.horz.track.active { SB_HORZ } else if entry.vert.track.active { SB_VERT } else { return .None }
+        scroll_mouse(mut s, h, bar, msg, lp)
+        return .Some(0i64)
+    }
+    .None
+}
+
+priv fn scroll_align(hwnd: u64, lp: i64) needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if !guest_valid(lp.cast_unsigned(), 80u64, false) { return }
+    let cs = rd_createstruct(lp.cast_unsigned())
+    let style = cs.style.cast_unsigned()
+    if (style & (SBS_TOPLEFTALIGN | SBS_BOTTOMRIGHTALIGN)) == 0u32 { return }
+    let box_s = (style & (SBS_SIZEBOX | SBS_SIZEGRIP)) != 0u32
+    let width = if box_s || (style & SBS_VERT) != 0u32 { User32CHost.get_system_metrics(2i32) + 1i32 } else { cs.cx }
+    let height = if box_s || (style & SBS_VERT) == 0u32 { User32CHost.get_system_metrics(3i32) + 1i32 } else { cs.cy }
+    let x = if (style & SBS_TOPLEFTALIGN) != 0u32 { cs.x } else { sat_add_i32(cs.x, sat_sub_i32(cs.cx, width)) }
+    let y = if (style & SBS_TOPLEFTALIGN) != 0u32 { cs.y } else { sat_add_i32(cs.y, sat_sub_i32(cs.cy, height)) }
+    let _ = User32CHost.move_window(hwnd, x, y, width, height, false)
+}
+
+priv fn scroll_update_focus_caret(mut s: User32CState, hwnd: u64, entering: bool) needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let .Some(w) = User32CHost.window_snapshot(hwnd) else { return }
+    if (w.style & (SBS_SIZEBOX | SBS_SIZEGRIP)) != 0u32 { return }
+    let .Some(b) = get_bar(mut s, hwnd, SB_CTL, false) else { return }
+    let (width, height) = User32CHost.client_size(hwnd) ?? (0i32, 0i32)
+    let vert = (w.style & SBS_VERT) != 0u32
+    let layout = scroll_layout_new(hwnd, if vert { height } else { width }, b)
+    let x = if vert { 1i32 } else { layout.thumb + 1i32 }
+    let y = if vert { layout.thumb + 1i32 } else { 1i32 }
+    let cx = if vert { width - 2i32 } else { layout.size - 2i32 }
+    let cy = if vert { layout.size - 2i32 } else { height - 2i32 }
+    let old = caret_info(s, current_tid())
+    let same_hwnd = false
+    let same_size = false
+    if old is .Some((oh, or_rect, _vis)) && oh == hwnd {
+        same_hwnd = true
+        same_size = Rect.width(or_rect) == cx && Rect.height(or_rect) == cy
+    }
+    if cx <= 0i32 || cy <= 0i32 {
+        if same_hwnd {
+            let _ = caret_destroy_impl(mut s, .Some(hwnd))
+        }
+        return
+    }
+    let create = entering || !same_hwnd || !same_size
+    if create && u32_create_caret(mut s, hwnd, 1u64, cx, cy) == WIN32_FALSE { return }
+    let _ = u32_set_caret_pos(mut s, x, y)
+    if create {
+        let _ = u32_show_caret(mut s, hwnd)
+    }
+}
+
+priv fn scroll_segment(area: Rect, vertical: bool, start: i32, end: i32) -> Rect {
+    if vertical {
+        Rect.new(area.left, sat_add_i32(area.top, start), area.right, sat_add_i32(area.top, end))
+    } else {
+        Rect.new(sat_add_i32(area.left, start), area.top, sat_add_i32(area.left, end), area.bottom)
+    }
+}
+
+priv fn scroll_draw_parts(dc: u64, area: Rect, clip: Rect, vertical: bool, info: ScrollBarInfo, brush: u64) -> bool needs { User32CHost } {
+    let length = if vertical { Rect.height(area) } else { Rect.width(area) }
+    let ok = true
+    let track = scroll_segment(area, vertical, info.line, length - info.line)
+    if Rect.intersect(track, clip).is_some() {
+        ok = ok && User32CHost.fill_rect(dc, track, brush)
+    }
+    if info.thumb_top != 0i32 {
+        let tt = scroll_segment(area, vertical, info.line, info.thumb_top)
+        if (info.state[SB_TOP_TRACK] & 8u32) != 0u32 && Rect.intersect(tt, clip).is_some() {
+            ok = ok && User32CHost.invert_rect(dc, tt)
+        }
+        let bt = scroll_segment(area, vertical, info.thumb_bottom, length - info.line)
+        if (info.state[SB_BOTTOM_TRACK] & 8u32) != 0u32 && Rect.intersect(bt, clip).is_some() {
+            ok = ok && User32CHost.invert_rect(dc, bt)
+        }
+        let thumb = scroll_segment(area, vertical, info.thumb_top, info.thumb_bottom)
+        if Rect.intersect(thumb, clip).is_some() {
+            ok = ok && User32CHost.fill_rect(dc, thumb, User32CHost.get_sys_color_brush(15i32))
+            ok = ok && User32CHost.draw_edge(dc, thumb, 5u32, 15u32)
+        }
+    }
+    let a0 = scroll_segment(area, vertical, 0i32, info.line)
+    if Rect.intersect(a0, clip).is_some() {
+        let f0: u32 = if vertical { 0u32 } else { 2u32 }
+        if (info.state[SB_TOP_ARROW] & 1u32) != 0u32 { f0 = f0 | 0x100u32 }
+        if (info.state[SB_TOP_ARROW] & 8u32) != 0u32 { f0 = f0 | 0x200u32 }
+        ok = ok && User32CHost.draw_frame_control(dc, a0, 3u32, f0).is_some()
+    }
+    let a1 = scroll_segment(area, vertical, length - info.line, length)
+    if Rect.intersect(a1, clip).is_some() {
+        let f1: u32 = if vertical { 1u32 } else { 3u32 }
+        if (info.state[SB_BOTTOM_ARROW] & 1u32) != 0u32 { f1 = f1 | 0x100u32 }
+        if (info.state[SB_BOTTOM_ARROW] & 8u32) != 0u32 { f1 = f1 | 0x200u32 }
+        ok = ok && User32CHost.draw_frame_control(dc, a1, 3u32, f1).is_some()
+    }
+    ok
+}
+
+priv fn scroll_hook_draw(mut s: User32CState, hwnd: u64, dc: u64, bar: i32, area: Rect, vertical: bool, info: ScrollBarInfo) -> bool needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let .Some(target) = User32CHost.scroll_draw_target() else { return false }
+    let .Some(b) = get_bar(mut s, hwnd, bar, false) else { return false }
+    let track_va = guest_vm_alloc_zero(mut s, 32u64)
+    if track_va == 0u64 { return false }
+    let area_va = guest_vm_alloc_zero(mut s, 16u64)
+    if area_va == 0u64 {
+        guest_vm_free(mut s, track_va)
+        return false
+    }
+    let hit: u32 = 0u32
+    if b.track.active {
+        hit = low_u32(b.track.part)
+        let _ = wr_u64(track_va + 0u64, hwnd)
+        let _ = wr_i32(track_va + 8u64, bar)
+        let _ = wr_i32(track_va + 12u64, info.thumb_top)
+        let _ = wr_i32(track_va + 16u64, b.track.pos)
+        let _ = wr_i32(track_va + 20u64, if vertical { 1i32 } else { 0i32 })
+        let _ = wr_u32(track_va + 24u64, hit)
+    }
+    wr_rect(area_va, area)
+    let args: [u64; 13] = [
+        hwnd,
+        dc,
+        bar.cast_unsigned().to_u64(),
+        hit.to_u64(),
+        track_va,
+        1u64,
+        1u64,
+        area_va,
+        b.arrows.to_u64(),
+        info.line.cast_unsigned().to_u64(),
+        info.thumb_top.cast_unsigned().to_u64(),
+        (info.thumb_bottom - info.thumb_top).cast_unsigned().to_u64(),
+        if vertical { 1u64 } else { 0u64 },
+    ]
+    let ok = User32CHost.call_guest13(target, args).is_some()
+    guest_vm_free(mut s, area_va)
+    guest_vm_free(mut s, track_va)
+    ok
+}
+
+priv fn scroll_draw_ctl(mut s: User32CState, hwnd: u64, c: PaintCanvas) needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let .Some(w) = User32CHost.window_snapshot(hwnd) else { return }
+    let vert = (w.style & SBS_VERT) != 0u32
+    if User32CHost.scroll_draw_target().is_some() {
+        if scroll_geometry(mut s, hwnd, SB_CTL) is .Some(info) {
+            if scroll_hook_draw(mut s, hwnd, c.dc, SB_CTL, c.client, vert, info) {
+                if User32CHost.window_exists(hwnd) {
+                    let _ = caret_draw(s, hwnd, c.dc)
+                }
+                return
+            }
+        }
+    }
+    if (w.style & SBS_SIZEGRIP) != 0u32 {
+        let _ = User32CHost.draw_frame_control(c.dc, c.client, 3u32, 8u32)
+        return
+    }
+    if (w.style & SBS_SIZEBOX) != 0u32 {
+        let _ = User32CHost.fill_rect(c.dc, c.client, User32CHost.get_sys_color_brush(15i32))
+        return
+    }
+    let brush = paint_background(c, hwnd, WM_CTLCOLORSCROLLBAR, 0i32)
+    let .Some(info) = scroll_geometry(mut s, hwnd, SB_CTL) else { return }
+    let _ = scroll_draw_parts(c.dc, c.client, c.clip, vert, info, brush)
+    let _ = caret_draw(s, hwnd, c.dc)
+}
+
+pub fn scroll_draw_nonclient(mut s: User32CState, h: u64, dc: u64, outer: Rect) -> bool needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let .Some(w) = User32CHost.window_snapshot(h) else { return false }
+    if (w.style & (WS_VSCROLL | WS_HSCROLL)) == 0u32 { return true }
+    let (kind, clip) = User32CHost.gdi_get_clip_box(dc)
+    if kind == 0i32 { return false }
+    if kind == 1i32 { return true }
+    let ok = true
+    let bars: [i32; 2] = [SB_HORZ, SB_VERT]
+    for bar in bars {
+        let flag = if bar == SB_HORZ { WS_HSCROLL } else { WS_VSCROLL }
+        if (w.style & flag) == 0u32 { continue }
+        let .Some(info) = scroll_geometry(mut s, h, bar) else { return false }
+        let area = Rect.new(
+            sat_sub_i32(info.rect.left, outer.left),
+            sat_sub_i32(info.rect.top, outer.top),
+            sat_sub_i32(info.rect.right, outer.left),
+            sat_sub_i32(info.rect.bottom, outer.top),
+        )
+        let vert = bar == SB_VERT
+        if Rect.intersect(area, clip).is_some() && !scroll_hook_draw(mut s, h, dc, bar, area, vert, info) {
+            ok = ok && scroll_draw_parts(dc, area, clip, vert, info, User32CHost.get_sys_color_brush(0i32))
+        }
+    }
+    ok
+}
+
+/// 13-argument Win64 original scrollbar draw callback (`RegisterUserApiHook`).
+pub fn scroll_original_draw(mut s: User32CState, a: Win64Args) needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let hwnd = a.arg(0u64)
+    let dc = a.arg(1u64)
+    let bar = a.i32(2u64)
+    let hit = a.u32(3u64)
+    let tracking = a.arg(4u64)
+    let arrows = a.i32(5u64)
+    let interior = a.i32(6u64)
+    let rect_ptr = a.arg(7u64)
+    let flags = a.u32(8u64)
+    let line = a.i32(9u64)
+    let thumb_top = a.i32(10u64)
+    let thumb_size = a.i32(11u64)
+    let vertical_i = a.i32(12u64)
+    let .Some(w) = User32CHost.window_snapshot(hwnd) else { return }
+    if (bar != SB_HORZ && bar != SB_VERT && bar != SB_CTL) || !guest_valid(rect_ptr, 16u64, false) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return
+    }
+    let area = rd_rect(rect_ptr)
+    let .Some(width) = checked_sub_i32(area.right, area.left) else { return }
+    let .Some(height) = checked_sub_i32(area.bottom, area.top) else { return }
+    let vertical = vertical_i != 0i32
+    let length = if vertical { height } else { width }
+    let .Some(thumb_bottom) = checked_add_i32(thumb_top, thumb_size) else { return }
+    if width <= 0i32 || height <= 0i32 || line < 0i32 || line > (length / 2i32) || thumb_top < 0i32 || thumb_size < 0i32 || thumb_bottom > length {
+        return
+    }
+    if bar == SB_CTL && (w.style & (SBS_SIZEBOX | SBS_SIZEGRIP)) != 0u32 {
+        let _ = User32CHost.fill_rect(dc, area, User32CHost.get_sys_color_brush(15i32))
+        if (w.style & SBS_SIZEGRIP) != 0u32 {
+            let grip = Rect.new(
+                max_i32(area.left, sat_sub_i32(area.right, User32CHost.get_system_metrics(2i32) + 1i32)),
+                max_i32(area.top, sat_sub_i32(area.bottom, User32CHost.get_system_metrics(3i32) + 1i32)),
+                area.right,
+                area.bottom,
+            )
+            let _ = User32CHost.draw_frame_control(dc, grip, 3u32, 8u32)
+        }
+        return
+    }
+    let state: [u32; 6] = [0u32; 6]
+    state[SB_TOP_ARROW] = flags & 1u32
+    state[SB_BOTTOM_ARROW] = (flags >> 1u32) & 1u32
+    if tracking != 0u64 && guest_valid(tracking, 28u64, false) && hit >= 1u32 && hit <= 5u32 && User32CHost.get_capture() == hwnd {
+        let tv = rd_i32(tracking + 20u64) ?? 0i32
+        let th = rd_u32(tracking + 24u64) ?? 0u32
+        if tv == vertical_i && th == hit {
+            state[hit.to_u64()] = state[hit.to_u64()] | 8u32
+        }
+    }
+    let info = ScrollBarInfo { size: SBI_SIZE, rect: area, line, thumb_top, thumb_bottom, reserved: 0i32, state }
+    let brush = User32CHost.get_sys_color_brush(0i32)
+    if arrows != 0i32 && line != 0i32 {
+        let _ = scroll_draw_parts(dc, area, scroll_segment(area, vertical, 0i32, line), vertical, info, brush)
+        let _ = scroll_draw_parts(dc, area, scroll_segment(area, vertical, length - line, length), vertical, info, brush)
+    }
+    if interior != 0i32 {
+        let _ = scroll_draw_parts(dc, area, scroll_segment(area, vertical, line, length - line), vertical, info, brush)
+    }
+    if bar == SB_CTL && User32CHost.focus_window() == hwnd {
+        scroll_update_focus_caret(mut s, hwnd, false)
+    }
+}
+
+pub fn scroll_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if msg == WM_CREATE {
+        let .Some(w) = User32CHost.window_snapshot(hwnd) else { return -1i64 }
+        let arrows = if w.enabled { 0u32 } else { ESB_DISABLE_BOTH }
+        put_bar(mut s, hwnd, SB_CTL, ScrollBarState { arrows })
+        scroll_align(hwnd, lp)
+        return 0i64
+    }
+    if (msg == WM_PAINT || msg == WM_PRINTCLIENT) && (wp != 0u64 || msg == WM_PAINT) {
+        let c = paint_begin(hwnd, wp)
+        if c.active {
+            scroll_draw_ctl(mut s, hwnd, c)
+            paint_end(hwnd, c)
+        }
+        return 0i64
+    }
+    if msg == WM_ERASEBKGND { return 1i64 }
+    if msg == WM_SETFOCUS {
+        scroll_update_focus_caret(mut s, hwnd, true)
+        return 0i64
+    }
+    if msg == WM_KILLFOCUS {
+        let _ = caret_destroy_impl(mut s, .Some(hwnd))
+        return 0i64
+    }
+    if msg == WM_SIZE {
+        if User32CHost.focus_window() == hwnd {
+            scroll_update_focus_caret(mut s, hwnd, false)
+        }
+        User32CHost.invalidate_rect(hwnd, false, Rect {}, false)
+        return 0i64
+    }
+    if msg == WM_ENABLE {
+        if get_bar(mut s, hwnd, SB_CTL, false) is .Some(b0) {
+            let b = b0
+            b.arrows = if wp != 0u64 { 0u32 } else { ESB_DISABLE_BOTH }
+            put_bar(mut s, hwnd, SB_CTL, b)
+        }
+        return 0i64
+    }
+    if msg == WM_GETDLGCODE { return DLGC_WANTARROWS }
+    if msg == WM_KEYDOWN {
+        let code = match wp {
+            0x25u64 | 0x26u64 => 0u32
+            0x27u64 | 0x28u64 => 1u32
+            0x21u64 => 2u32
+            0x22u64 => 3u32
+            0x24u64 => 6u32
+            0x23u64 => 7u32
+            _ => return 0i64
+        }
+        if (lp & 0x4000_0000i64) == 0i64 && User32CHost.focus_window() == hwnd {
+            let _ = u32_hide_caret(mut s, hwnd)
+        }
+        scroll_notify(hwnd, SB_CTL, code, 0i32)
+        return 0i64
+    }
+    if msg == WM_KEYUP {
+        if User32CHost.focus_window() == hwnd {
+            let _ = u32_show_caret(mut s, hwnd)
+        }
+        return 0i64
+    }
+    if msg == WM_SYSTIMER && wp == SCROLL_TIMER {
+        if get_bar(mut s, hwnd, SB_CTL, false) is .Some(b) && b.track.active {
+            scroll_mouse(mut s, hwnd, SB_CTL, msg, lp)
+            return 0i64
+        }
+    }
+    if msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK || msg == WM_MOUSEMOVE || msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED || msg == WM_CANCELMODE {
+        if msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK {
+            if User32CHost.window_snapshot(hwnd) is .Some(w) {
+                if (w.style & SBS_SIZEGRIP) != 0u32 {
+                    let corner: u64 = if (w.exstyle & WS_EX_LAYOUTRTL) != 0u32 { 7u64 } else { 8u64 }
+                    if w.parent != 0u64 {
+                        let _ = User32CHost.send_message(w.parent, WM_SYSCOMMAND, SC_SIZE + corner, lp)
+                    }
+                    return 0i64
+                }
+                if (w.style & SBS_SIZEBOX) != 0u32 { return 0i64 }
+            }
+        }
+        scroll_mouse(mut s, hwnd, SB_CTL, msg, lp)
+        return 0i64
+    }
+    if msg == SBM_GETSCROLLINFO { return read_scroll_info(mut s, hwnd, SB_CTL, lp.cast_unsigned()).to_i64() }
+    if msg == SBM_SETSCROLLINFO { return (scroll_update_from_guest(mut s, hwnd, SB_CTL, lp.cast_unsigned(), low_u32(wp).cast_signed()) ?? 0i32).to_i64() }
+    if msg == SBM_GETSCROLLBARINFO { return scroll_bar_info(mut s, hwnd, SB_CTL, lp.cast_unsigned()).to_i64() }
+    if msg == SBM_GETPOS {
+        return if get_bar(mut s, hwnd, SB_CTL, false) is .Some(b) { b.pos.to_i64() } else { 0i64 }
+    }
+    if msg == SBM_SETPOS {
+        return (scroll_update_words(mut s, hwnd, SB_CTL, SIF_POS | SIF_RETURNPREV, 0i32, 0i32, 0i32, low_u32(wp).cast_signed(), low_u32(lp.cast_unsigned()).cast_signed()) ?? 0i32).to_i64()
+    }
+    if msg == SBM_GETRANGE { return read_scroll_range(mut s, hwnd, SB_CTL, wp, lp.cast_unsigned()).to_i64() }
+    if msg == SBM_SETRANGE || msg == SBM_SETRANGEREDRAW {
+        let redraw = if msg == SBM_SETRANGEREDRAW { WIN32_TRUE } else { WIN32_FALSE }
+        let old = scroll_update_words(mut s, hwnd, SB_CTL, SIF_RANGE | SIF_RETURNPREV, low_u32(wp).cast_signed(), low_u32(lp.cast_unsigned()).cast_signed(), 0i32, 0i32, redraw)
+        let cur: Option<i32> = if get_bar(mut s, hwnd, SB_CTL, false) is .Some(b) { .Some(b.pos) } else { .None }
+        let diff = match (old, cur) {
+            (.Some(a), .Some(b)) => a != b
+            (.None, .None) => false
+            _ => true
+        }
+        return if diff { (old ?? 0i32).to_i64() } else { 0i64 }
+    }
+    if msg == SBM_ENABLE_ARROWS { return u32_enable_scroll_bar(mut s, hwnd, SB_CTL, low_u32(wp)).to_i64() }
+    User32CHost.def_window_proc_w(hwnd, msg, wp, lp)
+}

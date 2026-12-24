@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ordinal-only private USER32 IAM / Shell Window Management wrappers:
+// - `#2509` `AcquireIAMKey(key_out) -> BOOL`
+// - `#2510` `EnableIAMAccess(key, enable) -> BOOL` (spills by-value `key` to `&key`)
+// - `#2564` `RegisterWindowArrangementCallout(hwnd, register) -> BOOL`
+// - `#2567` `EnableShellWindowManagementBehavior(mask, flags) -> BOOL`
+// Ported from crates/win32-rt/src/user32/iam286.rs. Fails closed with
+// `ERROR_NOT_SUPPORTED` when `User32CHost` does not wire `win32u`.
+
+namespace win32_user32_c
+
+/// Ordinal `#2509` (`AcquireIAMKey`, `-noname`).
+pub fn iam_acquire_key(key_out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    match User32CHost.nt_user_acquire_iam_key(key_out) {
+        .Some(v) => v
+        .None => {
+            set_last_error(ERR_NOT_SUPPORTED)
+            WIN32_FALSE
+        }
+    }
+}
+
+/// Ordinal `#2510` (`EnableIAMAccess`, `-noname`): spills by-value `key` into a
+/// tracked guest scratch slot and forwards `&key` to `NtUserEnableIAMAccess`.
+pub fn iam_enable_access(mut s: User32CState, key: u64, enable: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let scratch = ensure_scratch_page(mut s)
+    if scratch == 0u64 {
+        set_last_error(ERR_NOT_ENOUGH_MEMORY)
+        return WIN32_FALSE
+    }
+    let prev = rd_u64(scratch) ?? 0u64
+    let _ = wr_u64(scratch, key)
+    let res = User32CHost.nt_user_enable_iam_access(scratch, enable)
+    let _ = wr_u64(scratch, prev)
+    match res {
+        .Some(v) => v
+        .None => {
+            set_last_error(ERR_NOT_SUPPORTED)
+            WIN32_FALSE
+        }
+    }
+}
+
+/// Ordinal `#2564` (`RegisterWindowArrangementCallout`, `-noname`).
+pub fn iam_register_window_arrangement_callout(hwnd: u64, register: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    match User32CHost.nt_user_register_window_arrangement_callout(hwnd, register) {
+        .Some(v) => v
+        .None => {
+            set_last_error(ERR_NOT_SUPPORTED)
+            WIN32_FALSE
+        }
+    }
+}
+
+/// Ordinal `#2567` (`EnableShellWindowManagementBehavior`, `-noname`).
+pub fn iam_enable_shell_window_management_behavior(mask: u32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    match User32CHost.nt_user_enable_shell_window_management_behavior(mask, flags) {
+        .Some(v) => v
+        .None => {
+            set_last_error(ERR_NOT_SUPPORTED)
+            WIN32_FALSE
+        }
+    }
+}

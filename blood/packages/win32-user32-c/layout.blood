@@ -1,0 +1,293 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Child and desktop window layout (`CascadeWindows`, `CascadeChildWindows`,
+// `TileWindows`, `TileChildWindows`, `ArrangeIconicWindows`).
+// Ported from crates/win32-rt/src/user32/window/layout.rs.
+// Adapted from Wine 12.0-rc2 dlls/user32/win.c, dlls/win32u/window.c and
+// dlls/win32u/defwnd.c. Copyright 1993, 1994, 1996 Alexandre Julliard, 1995
+// Alex Korobka, 2022 Jacek Caban for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_user32_c
+
+pub const MDITILE_HORIZONTAL: u32 = 1u32
+pub const MDITILE_SKIPDISABLED: u32 = 2u32
+pub const MDITILE_ZORDER: u32 = 4u32
+
+priv const ARW_STARTRIGHT: i32 = 1i32
+priv const ARW_STARTTOP: i32 = 2i32
+priv const ARW_UP: i32 = 4i32
+priv const MINMAXINFO_SIZE: u64 = 40u64
+
+priv fn layout_children(parent: u64, desktop: u64) -> Vec<u64> needs { User32CHost } {
+    if parent == desktop {
+        User32CHost.top_level_windows()
+    } else {
+        User32CHost.children_of(parent)
+    }
+}
+
+priv fn layout_style(hwnd: u64, parent: u64, desktop: u64, flags: u32) -> Option<(u32, u32)> needs { User32CHost } {
+    let .Some(d) = User32CHost.window_snapshot(hwnd) else { return .None }
+    let direct_parent = if d.is_top_level { desktop } else { d.parent }
+    if d.message_only
+        || direct_parent != parent
+        || !d.visible
+        || d.minimized
+        || (d.style & WS_CAPTION) != WS_CAPTION
+        || ((flags & MDITILE_SKIPDISABLED) != 0u32 && !d.enabled)
+    {
+        return .None
+    }
+    .Some((d.style, d.exstyle))
+}
+
+priv fn sort_by_rank(items: Vec<u64>, rank: Map<u64, u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for h in items.view_of() {
+        out.push(h)
+    }
+    let n = out.len()
+    // Stable insertion sort preserves caller order on ties.
+    let i: u64 = 1u64
+    while i < n {
+        let key = out[i]
+        let kr = rank.lookup(key) ?? std.u64.MAX
+        let j = i
+        while j > 0u64 {
+            let prev = out[j - 1u64]
+            let pr = rank.lookup(prev) ?? std.u64.MAX
+            if pr <= kr { break }
+            out[j] = prev
+            j -= 1u64
+        }
+        out[j] = key
+        i += 1u64
+    }
+    move out
+}
+
+priv fn layout_input(
+    parent: u64,
+    desktop: u64,
+    flags: u32,
+    bounds: u64,
+    count: u32,
+    list: u64,
+) -> Option<(Rect, Vec<u64>)> needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let .Some((width, height)) = User32CHost.client_size(parent) else {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return .None
+    }
+    let area = if bounds == 0u64 {
+        Rect.new(0i32, 0i32, width, height)
+    } else {
+        if !guest_buffer(bounds, 1u64, 16u64, false) { return .None }
+        rd_rect(bounds)
+    }
+    let .Some(aw) = checked_sub_i32(area.right, area.left) else { return .None }
+    let .Some(ah) = checked_sub_i32(area.bottom, area.top) else { return .None }
+    if aw <= 0i32 || ah <= 0i32 { return .None }
+
+    let raw_targets = if list == 0u64 {
+        layout_children(parent, desktop)
+    } else {
+        let cnt = count.to_u64()
+        if !guest_buffer(list, cnt, 8u64, false) { return .None }
+        let handles: Vec<u64> = Vec.with_capacity(min_u64(cnt, 4096u64))
+        for i in 0u64..cnt {
+            handles.push(rd_u64(list + (i * 8u64)) ?? 0u64)
+        }
+        if (flags & MDITILE_ZORDER) != 0u32 {
+            let kids = layout_children(parent, desktop)
+            let rank: Map<u64, u64> = Map.new()
+            for i in 0u64..kids.len() {
+                rank.insert(kids[i], i)
+            }
+            sort_by_rank(handles, rank)
+        } else {
+            move handles
+        }
+    }
+    let targets: Vec<u64> = []
+    for h in raw_targets.view_of() {
+        if layout_style(h, parent, desktop, flags).is_some() {
+            targets.push(h)
+        }
+    }
+    if targets.is_empty() { .None } else { .Some((area, move targets)) }
+}
+
+/// Dispatch `WM_GETMINMAXINFO` using a tracked guest scratch allocation.
+pub fn query_minmax_info(mut s: User32CState, hwnd: u64, initial: MinMaxInfo) -> MinMaxInfo needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let va = guest_vm_alloc_zero(mut s, MINMAXINFO_SIZE)
+    if va == 0u64 { return initial }
+    wr_minmaxinfo(va, initial)
+    let _ = User32CHost.send_message(hwnd, WM_GETMINMAXINFO, 0u64, va.cast_signed())
+    let out = rd_minmaxinfo(va)
+    guest_vm_free(mut s, va)
+    out
+}
+
+priv fn layout_place(
+    mut s: User32CState,
+    hwnd: u64,
+    parent: u64,
+    desktop: u64,
+    flags: u32,
+    pos: Point,
+    width_in: i32,
+    height_in: i32,
+) -> bool needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let .Some((style, exstyle)) = layout_style(hwnd, parent, desktop, flags) else { return false }
+    let swp = SWP_NOZORDER | SWP_NOACTIVATE
+    let width = width_in
+    let height = height_in
+    if (style & WS_THICKFRAME) == 0u32 {
+        swp = swp | SWP_NOSIZE
+    } else {
+        let base = User32CHost.default_minmax(style, exstyle)
+        let limits = query_minmax_info(mut s, hwnd, base)
+        width = max_i32(min_i32(width, limits.max_track.x), limits.min_track.x)
+        height = max_i32(min_i32(height, limits.max_track.y), limits.min_track.y)
+    }
+    User32CHost.set_window_pos(hwnd, 0u64, pos.x, pos.y, width, height, swp)
+}
+
+pub fn u32_cascade_windows(
+    mut s: User32CState,
+    parent_in: u64,
+    flags: u32,
+    bounds: u64,
+    count: u32,
+    list: u64,
+) -> u16 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if !User32CHost.desktop_handle_allowed(parent_in) { return 0u16 }
+    let desktop = resolve_desktop_hwnd()
+    let parent = if parent_in == 0u64 { desktop } else { parent_in }
+    let .Some((r, targets)) = layout_input(parent, desktop, flags, bounds, count, list) else { return 0u16 }
+    let width = sat_i64_to_i32((r.right.to_i64() * 3i64) / 4i64)
+    let height = sat_i64_to_i32((r.bottom.to_i64() * 3i64) / 4i64)
+    let step = sat_add_i32(User32CHost.get_system_metrics(4i32), User32CHost.get_system_metrics(8i32))
+    let px = r.left
+    let py = r.top
+    let placed: u16 = 0u16
+    let i = targets.len()
+    while i > 0u64 {
+        i -= 1u64
+        let hwnd = targets[i]
+        if !layout_place(mut s, hwnd, parent, desktop, flags, Point { x: px, y: py }, width, height) {
+            continue
+        }
+        placed = std.u16.wrapping_add(placed, 1u16)
+        px = sat_add_i32(px, step)
+        py = sat_add_i32(py, step)
+        if sat_add_i32(px, width) > r.right { px = r.left }
+        if sat_add_i32(py, height) > r.bottom { py = r.top }
+    }
+    placed
+}
+
+pub fn u32_cascade_child_windows(mut s: User32CState, parent: u64, flags: u32) -> u16 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    u32_cascade_windows(mut s, parent, flags, 0u64, 0u32, 0u64)
+}
+
+pub fn u32_tile_windows(
+    mut s: User32CState,
+    parent_in: u64,
+    flags: u32,
+    bounds: u64,
+    count: u32,
+    list: u64,
+) -> u16 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if !User32CHost.desktop_handle_allowed(parent_in) { return 0u16 }
+    let desktop = resolve_desktop_hwnd()
+    let parent = if parent_in == 0u64 { desktop } else { parent_in }
+    let .Some((r, targets)) = layout_input(parent, desktop, flags, bounds, count, list) else { return 0u16 }
+    let n = targets.len()
+    let root = isqrt_u64(n)
+    let columns = if (flags & MDITILE_HORIZONTAL) != 0u32 { root } else { n / root }
+    let rows = n / columns
+    let short_columns = columns - (n % columns)
+    let width = sat_i64_to_i32((r.right.to_i64() - r.left.to_i64()) / columns.cast_signed())
+    let placed: u16 = 0u16
+    let idx: u64 = 0u64
+    for column in 0u64..columns {
+        let this_rows = rows + (if column >= short_columns { 1u64 } else { 0u64 })
+        let height = sat_i64_to_i32((r.bottom.to_i64() - r.top.to_i64()) / this_rows.cast_signed())
+        for row in 0u64..this_rows {
+            if idx >= n { return placed }
+            let hwnd = targets[idx]
+            idx += 1u64
+            let pos = Point {
+                x: sat_add_i32(r.left, sat_mul_i32(sat_i64_to_i32(column.cast_signed()), width))
+                y: sat_add_i32(r.top, sat_mul_i32(sat_i64_to_i32(row.cast_signed()), height))
+            }
+            if layout_place(mut s, hwnd, parent, desktop, flags, pos, width, height) {
+                placed = std.u16.wrapping_add(placed, 1u16)
+            }
+        }
+    }
+    placed
+}
+
+pub fn u32_tile_child_windows(mut s: User32CState, parent: u64, flags: u32) -> u16 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    u32_tile_windows(mut s, parent, flags, 0u64, 0u32, 0u64)
+}
+
+/// Compute the icon slot position for `ArrangeIconicWindows` given `MINIMIZEDMETRICS`.
+pub fn minimized_position(area: Rect, size: Point, gap: Point, arrange: i32, index: u32) -> Point {
+    let dx = max_i32(sat_add_i32(size.x, gap.x), 1i32)
+    let dy = max_i32(sat_add_i32(size.y, gap.y), 1i32)
+    let col: u32 = 0u32
+    let row: u32 = 0u32
+    if (arrange & ARW_UP) != 0i32 {
+        let rows = max_i32(sat_i64_to_i32((area.bottom.to_i64() - area.top.to_i64()) / dy.to_i64()), 1i32).cast_unsigned()
+        col = index / rows
+        row = index % rows
+    } else {
+        let columns = max_i32(sat_i64_to_i32((area.right.to_i64() - area.left.to_i64()) / dx.to_i64()), 1i32).cast_unsigned()
+        col = index % columns
+        row = index / columns
+    }
+    let col_i = sat_i64_to_i32(col.to_u64().cast_signed())
+    let row_i = sat_i64_to_i32(row.to_u64().cast_signed())
+    let x = if (arrange & ARW_STARTRIGHT) != 0i32 {
+        sat_sub_i32(area.right, sat_mul_i32(dx, sat_add_i32(col_i, 1i32)))
+    } else {
+        sat_add_i32(sat_add_i32(area.left, gap.x), sat_mul_i32(dx, col_i))
+    }
+    let y = if (arrange & ARW_STARTTOP) != 0i32 {
+        sat_add_i32(sat_add_i32(area.top, gap.y), sat_mul_i32(dy, row_i))
+    } else {
+        sat_sub_i32(area.bottom, sat_mul_i32(dy, sat_add_i32(row_i, 1i32)))
+    }
+    Point { x, y }
+}
+
+pub fn u32_arrange_iconic_windows(parent: u64) -> u32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if !User32CHost.desktop_handle_allowed(parent) { return 0u32 }
+    let desktop = resolve_desktop_hwnd()
+    let area = if parent == desktop {
+        User32CHost.primary_work_area()
+    } else if User32CHost.client_size(parent) is .Some((width, height)) {
+        Rect.new(0i32, 0i32, width, height)
+    } else {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return 0u32
+    }
+    let .Some(metrics) = User32CHost.get_minimized_metrics() else { return 0u32 }
+    let size = Point {
+        x: User32CHost.get_system_metrics(57i32)
+        y: User32CHost.get_system_metrics(58i32)
+    }
+    let gap = Point { x: metrics.horz_gap, y: metrics.vert_gap }
+    let index: u32 = 0u32
+    for hwnd in layout_children(parent, desktop).view_of() {
+        if !User32CHost.is_iconic(hwnd) { continue }
+        let pt = minimized_position(area, size, gap, metrics.arrange, index)
+        if User32CHost.set_window_pos(hwnd, 0u64, pt.x, pt.y, 0i32, 0i32, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) {
+            index += 1u32
+        }
+    }
+    index
+}

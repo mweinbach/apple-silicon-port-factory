@@ -1,0 +1,791 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Core state (`User32CState`), dispatch-band constants (slot `0x28`), Win64
+// ABI argument envelope, shared Win32 geometry/message/style constants, and
+// Win64 ABI record types for `win32_user32_c`.
+// Ported from crates/win32-rt/src/user32/{mod,class,controls,defproc,window}.rs.
+// Adapted from Wine 12.0-rc2 include/winuser.h and dlls/user32/*.c.
+// Copyright 1993-2003 Alexandre Julliard, 1993 Bob Amstadt, David Metcalfe,
+// 1993 Martin Ayotte, 1995-1997 Alex Korobka, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_user32_c
+
+/// Package ABI contract version for `win32_user32_c`.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const USER32_DLL: str = "user32.dll"
+
+// ---------------------------------------------------------------------------
+// Synthetic dispatch VA band (slot 0x28: 16 MiB band, stride 16)
+// ---------------------------------------------------------------------------
+
+/// Default synthetic `FnPtr` dispatch base (`0xFFFF_4000_2800_0000..+0x100_0000`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_2800_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper limit of the 16 MiB slot-`0x28` dispatch band.
+pub const DISPATCH_BAND_LIMIT: u64 = 0xFFFF_4000_2900_0000u64
+/// Number of named `user32.dll` function exports registered by `win32_user32_c`.
+pub const NAMED_EXPORT_COUNT: u64 = 50u64
+/// Number of ordinal-only (`-noname`) `user32.dll` exports registered (`#2509,#2510,#2564,#2567`).
+pub const ORDINAL_ONLY_EXPORT_COUNT: u64 = 4u64
+/// Total number of `user32.dll` function exports registered by `win32_user32_c`.
+pub const EXPORT_COUNT: u64 = 54u64
+/// Exclusive upper bound of the default public export dispatch range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+/// Number of global data exports (`0` for `win32_user32_c`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+
+/// Base synthetic token VA for internal host control `WNDPROC`s and WOW default
+/// handlers (inside the slot-`0x28` 16 MiB band, outside `DISPATCH_BASE..DISPATCH_END`).
+pub const DISPATCH_INTERNAL_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
+/// Total number of internal synthetic dispatch tokens (`23`).
+pub const INTERNAL_COUNT: u64 = 23u64
+/// Exclusive upper bound of the internal synthetic dispatch token range.
+pub const DISPATCH_INTERNAL_END: u64 = DISPATCH_INTERNAL_BASE + (INTERNAL_COUNT * DISPATCH_STRIDE)
+
+// Internal synthetic dispatch slot indices (0..23).
+pub const INT_SLOT_BUTTON_WNDPROC: u64 = 0u64
+pub const INT_SLOT_EDIT_WNDPROC: u64 = 1u64
+pub const INT_SLOT_STATIC_WNDPROC: u64 = 2u64
+pub const INT_SLOT_DEFAULT_CTRL_WNDPROC: u64 = 3u64
+pub const INT_SLOT_COMBO_WNDPROC: u64 = 4u64
+pub const INT_SLOT_LIST_WNDPROC: u64 = 5u64
+pub const INT_SLOT_MDI_WNDPROC: u64 = 6u64
+pub const INT_SLOT_SCROLL_WNDPROC: u64 = 7u64
+pub const INT_SLOT_SWITCHER_WNDPROC: u64 = 8u64
+pub const INT_SLOT_MDI_CHOOSER_DLGPROC: u64 = 9u64
+pub const INT_SLOT_ORIGINAL_SCROLL_DRAW: u64 = 10u64
+pub const INT_SLOT_WOW_BASE: u64 = 11u64 // 11..23: 12 WOW default handler entries
+
+/// Byte offset from `RSP` to the 5th Win64 argument in `x86_interp.HostCall`
+/// (return address already popped; points to the 32-byte shadow home area).
+pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20u64
+/// Byte offset from `RSP` to the 5th Win64 argument on raw callee entry
+/// (8-byte return address + 32-byte shadow home area).
+pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28u64
+
+/// Dense 4-byte-aligned `HDWP` handle base (top byte strictly `0x00`).
+priv const DWP_HANDLE_BASE: u64 = 0x0000_0000_2800_0000u64
+/// Default fallback pseudo-desktop `HWND` when `User32CHost.desktop_hwnd()` returns `0`.
+pub const DEFAULT_DESKTOP_HWND: u64 = 0x0001_0000u64
+
+// Opaque Windows-style `0xFFFFxxxx` built-in WNDPROC handles (top byte `0x00`).
+pub const WNDPROC_HANDLE_DEF_WINDOW_W: u64 = 0xFFFF_0001u64
+pub const WNDPROC_HANDLE_DEF_WINDOW_A: u64 = 0xFFFF_0002u64
+pub const WNDPROC_HANDLE_DEF_DLG_W: u64 = 0xFFFF_0003u64
+pub const WNDPROC_HANDLE_DEF_DLG_A: u64 = 0xFFFF_0004u64
+pub const WNDPROC_HANDLE_BUTTON: u64 = 0xFFFF_0005u64
+pub const WNDPROC_HANDLE_EDIT: u64 = 0xFFFF_0006u64
+pub const WNDPROC_HANDLE_DEFAULT_CTRL: u64 = 0xFFFF_0007u64
+pub const WNDPROC_HANDLE_STATIC: u64 = 0xFFFF_0008u64
+pub const WNDPROC_HANDLE_IME: u64 = 0xFFFF_0009u64
+
+// ---------------------------------------------------------------------------
+// Win32 error codes and booleans (`winerror.h`)
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = 0i32
+pub const WIN32_TRUE: i32 = 1i32
+
+pub const ERR_SUCCESS: u32 = 0u32
+pub const ERR_ACCESS_DENIED: u32 = 5u32
+pub const ERR_INVALID_HANDLE: u32 = 6u32
+pub const ERR_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const ERR_INVALID_DATA: u32 = 13u32
+pub const ERR_NOT_SUPPORTED: u32 = 50u32
+pub const ERR_INVALID_PARAMETER: u32 = 87u32
+pub const ERR_CALL_NOT_IMPLEMENTED: u32 = 120u32
+pub const ERR_INSUFFICIENT_BUFFER: u32 = 122u32
+pub const ERR_BUSY: u32 = 170u32
+pub const ERR_NOACCESS: u32 = 998u32
+pub const ERR_INVALID_FLAGS: u32 = 1004u32
+pub const ERR_CANCELLED: u32 = 1223u32
+pub const ERR_INVALID_WINDOW_HANDLE: u32 = 1400u32
+pub const ERR_INVALID_MENU_HANDLE: u32 = 1401u32
+pub const ERR_INVALID_DWP_HANDLE: u32 = 1405u32
+pub const ERR_CANNOT_FIND_WND_CLASS: u32 = 1407u32
+pub const ERR_WINDOW_OF_OTHER_THREAD: u32 = 1408u32
+pub const ERR_CLASS_ALREADY_EXISTS: u32 = 1410u32
+pub const ERR_CLASS_DOES_NOT_EXIST: u32 = 1411u32
+pub const ERR_CLASS_HAS_WINDOWS: u32 = 1412u32
+pub const ERR_INVALID_INDEX: u32 = 1413u32
+pub const ERR_SETCOUNT_ON_BAD_LB: u32 = 1433u32
+pub const ERR_LB_WITHOUT_TABSTOPS: u32 = 1434u32
+
+pub const E_INVALIDARG: i32 = -0x7FF8_FFA9i32 // 0x8007_0057
+
+// ---------------------------------------------------------------------------
+// Win32 window styles, messages, SWP, SW, and hit-test constants
+// ---------------------------------------------------------------------------
+
+pub const WS_POPUP: u32 = 0x8000_0000u32
+pub const WS_CHILD: u32 = 0x4000_0000u32
+pub const WS_MINIMIZE: u32 = 0x2000_0000u32
+pub const WS_VISIBLE: u32 = 0x1000_0000u32
+pub const WS_DISABLED: u32 = 0x0800_0000u32
+pub const WS_CLIPSIBLINGS: u32 = 0x0400_0000u32
+pub const WS_MAXIMIZE: u32 = 0x0100_0000u32
+pub const WS_CAPTION: u32 = 0x00C0_0000u32
+pub const WS_BORDER: u32 = 0x0080_0000u32
+pub const WS_DLGFRAME: u32 = 0x0040_0000u32
+pub const WS_VSCROLL: u32 = 0x0020_0000u32
+pub const WS_HSCROLL: u32 = 0x0010_0000u32
+pub const WS_SYSMENU: u32 = 0x0008_0000u32
+pub const WS_THICKFRAME: u32 = 0x0004_0000u32
+pub const WS_MINIMIZEBOX: u32 = 0x0002_0000u32
+pub const WS_MAXIMIZEBOX: u32 = 0x0001_0000u32
+pub const WS_GROUP: u32 = 0x0002_0000u32
+pub const WS_TABSTOP: u32 = 0x0001_0000u32
+
+pub const WS_EX_DLGMODALFRAME: u32 = 0x0000_0001u32
+pub const WS_EX_TOPMOST: u32 = 0x0000_0008u32
+pub const WS_EX_MDICHILD: u32 = 0x0000_0040u32
+pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080u32
+pub const WS_EX_CLIENTEDGE: u32 = 0x0000_0200u32
+pub const WS_EX_CONTEXTHELP: u32 = 0x0000_0400u32
+pub const WS_EX_RIGHT: u32 = 0x0000_1000u32
+pub const WS_EX_LEFTSCROLLBAR: u32 = 0x0000_4000u32
+pub const WS_EX_APPWINDOW: u32 = 0x0004_0000u32
+pub const WS_EX_LAYERED: u32 = 0x0008_0000u32
+pub const WS_EX_LAYOUTRTL: u32 = 0x0040_0000u32
+pub const WS_EX_NOACTIVATE: u32 = 0x0800_0000u32
+
+pub const SWP_NOSIZE: u32 = 0x0001u32
+pub const SWP_NOMOVE: u32 = 0x0002u32
+pub const SWP_NOZORDER: u32 = 0x0004u32
+pub const SWP_NOREDRAW: u32 = 0x0008u32
+pub const SWP_NOACTIVATE: u32 = 0x0010u32
+pub const SWP_FRAMECHANGED: u32 = 0x0020u32
+pub const SWP_SHOWWINDOW: u32 = 0x0040u32
+pub const SWP_HIDEWINDOW: u32 = 0x0080u32
+pub const SWP_NOCOPYBITS: u32 = 0x0100u32
+pub const SWP_NOOWNERZORDER: u32 = 0x0200u32
+pub const SWP_STATECHANGED: u32 = 0x8000u32
+
+pub const SW_HIDE: i32 = 0i32
+pub const SW_SHOWNORMAL: i32 = 1i32
+pub const SW_SHOWMINIMIZED: i32 = 2i32
+pub const SW_MAXIMIZE: i32 = 3i32
+pub const SW_SHOWNOACTIVATE: i32 = 4i32
+pub const SW_SHOW: i32 = 5i32
+pub const SW_MINIMIZE: i32 = 6i32
+pub const SW_SHOWNA: i32 = 8i32
+pub const SW_RESTORE: i32 = 9i32
+
+pub const SIZE_RESTORED: u64 = 0u64
+pub const SIZE_MINIMIZED: u64 = 1u64
+pub const SIZE_MAXIMIZED: u64 = 2u64
+
+pub const HWND_TOP: u64 = 0u64
+pub const HWND_BOTTOM: u64 = 1u64
+pub const HWND_TOPMOST: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+// Common window messages
+pub const WM_CREATE: u32 = 0x0001u32
+pub const WM_DESTROY: u32 = 0x0002u32
+pub const WM_MOVE: u32 = 0x0003u32
+pub const WM_SIZE: u32 = 0x0005u32
+pub const WM_ACTIVATE: u32 = 0x0006u32
+pub const WM_SETFOCUS: u32 = 0x0007u32
+pub const WM_KILLFOCUS: u32 = 0x0008u32
+pub const WM_ENABLE: u32 = 0x000Au32
+pub const WM_SETREDRAW: u32 = 0x000Bu32
+pub const WM_SETTEXT: u32 = 0x000Cu32
+pub const WM_GETTEXT: u32 = 0x000Du32
+pub const WM_GETTEXTLENGTH: u32 = 0x000Eu32
+pub const WM_PAINT: u32 = 0x000Fu32
+pub const WM_CLOSE: u32 = 0x0010u32
+pub const WM_QUERYENDSESSION: u32 = 0x0011u32
+pub const WM_QUERYOPEN: u32 = 0x0013u32
+pub const WM_ERASEBKGND: u32 = 0x0014u32
+pub const WM_SHOWWINDOW: u32 = 0x0018u32
+pub const WM_CANCELMODE: u32 = 0x001Fu32
+pub const WM_SETCURSOR: u32 = 0x0020u32
+pub const WM_MOUSEACTIVATE: u32 = 0x0021u32
+pub const WM_CHILDACTIVATE: u32 = 0x0022u32
+pub const WM_GETMINMAXINFO: u32 = 0x0024u32
+pub const WM_PAINTICON: u32 = 0x0026u32
+pub const WM_ICONERASEBKGND: u32 = 0x0027u32
+pub const WM_DRAWITEM: u32 = 0x002Bu32
+pub const WM_MEASUREITEM: u32 = 0x002Cu32
+pub const WM_DELETEITEM: u32 = 0x002Du32
+pub const WM_VKEYTOITEM: u32 = 0x002Eu32
+pub const WM_CHARTOITEM: u32 = 0x002Fu32
+pub const WM_SETFONT: u32 = 0x0030u32
+pub const WM_GETFONT: u32 = 0x0031u32
+pub const WM_ISACTIVEICON: u32 = 0x0035u32
+pub const WM_COMPAREITEM: u32 = 0x0039u32
+pub const WM_MDICALCCHILDSCROLL: u32 = 0x003Fu32
+pub const WM_WINDOWPOSCHANGING: u32 = 0x0046u32
+pub const WM_WINDOWPOSCHANGED: u32 = 0x0047u32
+pub const WM_HELP: u32 = 0x0053u32
+pub const WM_NOTIFYFORMAT: u32 = 0x0055u32
+pub const WM_CONTEXTMENU: u32 = 0x007Bu32
+pub const WM_GETICON: u32 = 0x007Fu32
+pub const WM_SETICON: u32 = 0x0080u32
+pub const WM_NCCREATE: u32 = 0x0081u32
+pub const WM_NCDESTROY: u32 = 0x0082u32
+pub const WM_NCCALCSIZE: u32 = 0x0083u32
+pub const WM_NCHITTEST: u32 = 0x0084u32
+pub const WM_NCPAINT: u32 = 0x0085u32
+pub const WM_NCACTIVATE: u32 = 0x0086u32
+pub const WM_GETDLGCODE: u32 = 0x0087u32
+pub const WM_SYNCPAINT: u32 = 0x0088u32
+pub const WM_NCMOUSEMOVE: u32 = 0x00A0u32
+pub const WM_NCLBUTTONDOWN: u32 = 0x00A1u32
+pub const WM_NCLBUTTONUP: u32 = 0x00A2u32
+pub const WM_NCLBUTTONDBLCLK: u32 = 0x00A3u32
+pub const WM_NCRBUTTONDOWN: u32 = 0x00A4u32
+pub const WM_NCRBUTTONUP: u32 = 0x00A5u32
+pub const WM_KEYDOWN: u32 = 0x0100u32
+pub const WM_KEYUP: u32 = 0x0101u32
+pub const WM_CHAR: u32 = 0x0102u32
+pub const WM_DEADCHAR: u32 = 0x0103u32
+pub const WM_SYSKEYDOWN: u32 = 0x0104u32
+pub const WM_SYSKEYUP: u32 = 0x0105u32
+pub const WM_SYSCHAR: u32 = 0x0106u32
+pub const WM_SYSDEADCHAR: u32 = 0x0107u32
+pub const WM_INITDIALOG: u32 = 0x0110u32
+pub const WM_COMMAND: u32 = 0x0111u32
+pub const WM_SYSCOMMAND: u32 = 0x0112u32
+pub const WM_HSCROLL: u32 = 0x0114u32
+pub const WM_VSCROLL: u32 = 0x0115u32
+pub const WM_SYSTIMER: u32 = 0x0118u32
+pub const WM_MENUCHAR: u32 = 0x0120u32
+pub const WM_CTLCOLOREDIT: u32 = 0x0133u32
+pub const WM_CTLCOLORLISTBOX: u32 = 0x0134u32
+pub const WM_CTLCOLORBTN: u32 = 0x0135u32
+pub const WM_CTLCOLORSCROLLBAR: u32 = 0x0137u32
+pub const WM_CTLCOLORSTATIC: u32 = 0x0138u32
+pub const WM_MOUSEMOVE: u32 = 0x0200u32
+pub const WM_LBUTTONDOWN: u32 = 0x0201u32
+pub const WM_LBUTTONUP: u32 = 0x0202u32
+pub const WM_LBUTTONDBLCLK: u32 = 0x0203u32
+pub const WM_RBUTTONUP: u32 = 0x0205u32
+pub const WM_MOUSEWHEEL: u32 = 0x020Au32
+pub const WM_MOUSEHWHEEL: u32 = 0x020Eu32
+pub const WM_PARENTNOTIFY: u32 = 0x0210u32
+pub const WM_NEXTMENU: u32 = 0x0213u32
+pub const WM_SIZING: u32 = 0x0214u32
+pub const WM_CAPTURECHANGED: u32 = 0x0215u32
+pub const WM_MOVING: u32 = 0x0216u32
+pub const WM_MDICREATE: u32 = 0x0220u32
+pub const WM_MDIDESTROY: u32 = 0x0221u32
+pub const WM_MDIACTIVATE: u32 = 0x0222u32
+pub const WM_MDIRESTORE: u32 = 0x0223u32
+pub const WM_MDINEXT: u32 = 0x0224u32
+pub const WM_MDIMAXIMIZE: u32 = 0x0225u32
+pub const WM_MDITILE: u32 = 0x0226u32
+pub const WM_MDICASCADE: u32 = 0x0227u32
+pub const WM_MDIICONARRANGE: u32 = 0x0228u32
+pub const WM_MDIGETACTIVE: u32 = 0x0229u32
+pub const WM_MDISETMENU: u32 = 0x0230u32
+pub const WM_ENTERSIZEMOVE: u32 = 0x0231u32
+pub const WM_EXITSIZEMOVE: u32 = 0x0232u32
+pub const WM_MDIREFRESHMENU: u32 = 0x0234u32
+pub const WM_TOUCH: u32 = 0x0240u32
+pub const WM_CUT: u32 = 0x0300u32
+pub const WM_COPY: u32 = 0x0301u32
+pub const WM_PASTE: u32 = 0x0302u32
+pub const WM_CLEAR: u32 = 0x0303u32
+pub const WM_UNDO: u32 = 0x0304u32
+pub const WM_PRINT: u32 = 0x0317u32
+pub const WM_PRINTCLIENT: u32 = 0x0318u32
+pub const WM_GETTITLEBARINFOEX: u32 = 0x033Fu32
+
+pub const SC_SIZE: u64 = 0xF000u64
+pub const SC_MOVE: u64 = 0xF010u64
+pub const SC_MINIMIZE: u64 = 0xF020u64
+pub const SC_MAXIMIZE: u64 = 0xF030u64
+pub const SC_NEXTWINDOW: u64 = 0xF040u64
+pub const SC_PREVWINDOW: u64 = 0xF050u64
+pub const SC_CLOSE: u64 = 0xF060u64
+pub const SC_VSCROLL: u64 = 0xF070u64
+pub const SC_HSCROLL: u64 = 0xF080u64
+pub const SC_MOUSEMENU: u64 = 0xF090u64
+pub const SC_KEYMENU: u64 = 0xF100u64
+pub const SC_ARRANGE: u64 = 0xF110u64
+pub const SC_RESTORE: u64 = 0xF120u64
+pub const SC_TASKLIST: u64 = 0xF130u64
+pub const SC_SCREENSAVE: u64 = 0xF140u64
+pub const SC_HOTKEY: u64 = 0xF150u64
+pub const SC_DEFAULT: u64 = 0xF160u64
+pub const SC_MONITORPOWER: u64 = 0xF170u64
+pub const SC_CONTEXTHELP: u64 = 0xF180u64
+
+pub const HTNOWHERE: i64 = 0i64
+pub const HTCLIENT: i64 = 1i64
+pub const HTCAPTION: i64 = 2i64
+pub const HTSYSMENU: i64 = 3i64
+pub const HTMENU: i64 = 5i64
+pub const HTHSCROLL: i64 = 6i64
+pub const HTVSCROLL: i64 = 7i64
+pub const HTMINBUTTON: i64 = 8i64
+pub const HTMAXBUTTON: i64 = 9i64
+pub const HTLEFT: i64 = 10i64
+pub const HTRIGHT: i64 = 11i64
+pub const HTTOP: i64 = 12i64
+pub const HTTOPLEFT: i64 = 13i64
+pub const HTTOPRIGHT: i64 = 14i64
+pub const HTBOTTOM: i64 = 15i64
+pub const HTBOTTOMLEFT: i64 = 16i64
+pub const HTBOTTOMRIGHT: i64 = 17i64
+pub const HTCLOSE: i64 = 20i64
+pub const HTHELP: i64 = 21i64
+
+// ---------------------------------------------------------------------------
+// Registration error and Win64 geometry / ABI records
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct Point {
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct Rect {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+pub fn Rect.new(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+    Rect { left, top, right, bottom }
+}
+
+pub fn Rect.width(r: Rect) -> i32 {
+    sat_sub_i32(r.right, r.left)
+}
+
+pub fn Rect.height(r: Rect) -> i32 {
+    sat_sub_i32(r.bottom, r.top)
+}
+
+pub fn Rect.contains(r: Rect, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+pub fn Rect.offset(r: Rect, dx: i32, dy: i32) -> Rect {
+    Rect {
+        left: sat_add_i32(r.left, dx)
+        top: sat_add_i32(r.top, dy)
+        right: sat_add_i32(r.right, dx)
+        bottom: sat_add_i32(r.bottom, dy)
+    }
+}
+
+pub fn Rect.intersect(a: Rect, b: Rect) -> Option<Rect> {
+    let l = max_i32(a.left, b.left)
+    let t = max_i32(a.top, b.top)
+    let r = min_i32(a.right, b.right)
+    let bt = min_i32(a.bottom, b.bottom)
+    if r > l && bt > t {
+        .Some(Rect { left: l, top: t, right: r, bottom: bt })
+    } else {
+        .None
+    }
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct Msg {
+    pub hwnd: u64 = 0u64
+    pub message: u32 = 0u32
+    pub wparam: u64 = 0u64
+    pub lparam: i64 = 0i64
+    pub time: u32 = 0u32
+    pub pt: Point = Point {}
+}
+
+@derive(Default, Eq, Show)
+pub struct CreateStruct {
+    pub create_params: u64 = 0u64
+    pub instance: u64 = 0u64
+    pub menu: u64 = 0u64
+    pub parent: u64 = 0u64
+    pub cy: i32 = 0i32
+    pub cx: i32 = 0i32
+    pub y: i32 = 0i32
+    pub x: i32 = 0i32
+    pub style: i32 = 0i32
+    pub name: u64 = 0u64
+    pub class: u64 = 0u64
+    pub exstyle: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct WindowPos {
+    pub hwnd: u64 = 0u64
+    pub insert_after: u64 = 0u64
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+    pub cx: i32 = 0i32
+    pub cy: i32 = 0i32
+    pub flags: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct MinMaxInfo {
+    pub reserved: Point = Point {}
+    pub max_size: Point = Point {}
+    pub max_position: Point = Point {}
+    pub min_track: Point = Point {}
+    pub max_track: Point = Point {}
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct MdiCreate {
+    pub class: u64 = 0u64
+    pub title: u64 = 0u64
+    pub instance: u64 = 0u64
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+    pub width: i32 = 0i32
+    pub height: i32 = 0i32
+    pub style: u32 = 0u32
+    pub param: i64 = 0i64
+}
+
+// ---------------------------------------------------------------------------
+// Win64 ABI argument envelope
+// ---------------------------------------------------------------------------
+
+/// Snapshot of Win64 integer entry registers (`rcx`, `rdx`, `r8`, `r9`) and the
+/// guest VA of the 5th stack argument (`index == 4`, right past shadow space).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+/// Construct `Win64Args` from an `x86_interp.HostCall` frame (`[rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Construct `Win64Args` from a raw Win64 callee entry frame (`[rsp + 0x28]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Construct `Win64Args` from registers and an explicit 5th-arg VA (`0` if none).
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+/// Construct `Win64Args` from a `win32_abi_core.Context` (callee-entry `RSP + 0x28`).
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args.from_callee_entry(
+        ctx.gpr[win32_abi_core.RCX],
+        ctx.gpr[win32_abi_core.RDX],
+        ctx.gpr[win32_abi_core.R8],
+        ctx.gpr[win32_abi_core.R9],
+        ctx.gpr[win32_abi_core.RSP],
+    )
+}
+
+/// Read zero-based Win64 argument `index` unaligned-safely via `port_guest_mem`.
+pub fn Win64Args.try_arg(a: Win64Args, index: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => .Some(a.rcx)
+        1u64 => .Some(a.rdx)
+        2u64 => .Some(a.r8)
+        3u64 => .Some(a.r9)
+        _ => {
+            if a.stack_args_va == 0u64 { return .None }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return .None }
+            let .Some(addr) = checked_add64(a.stack_args_va, off) else { return .None }
+            rd_u64(addr)
+        }
+    }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    a.try_arg(index) ?? 0u64
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+pub fn Win64Args.i64(a: Win64Args, index: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    a.arg(index).cast_signed()
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    low_u16(a.arg(index))
+}
+
+// ---------------------------------------------------------------------------
+// Tracked guest-page allocations (unmapped on explicit free or `.destroy()`)
+// ---------------------------------------------------------------------------
+
+pub fn guest_vm_alloc_zero(mut s: User32CState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s.destroyed { return 0u64 }
+    let need = if bytes == 0u64 { 1u64 } else { bytes }
+    let ps = port_guest_mem.page_size()
+    let eff_ps = if ps == 0u64 { 4096u64 } else { ps }
+    let .Some(len) = align_up64(need, eff_ps) else { return 0u64 }
+    let base = port_guest_mem.GuestMemSys.vm_alloc(0u64, len, port_guest_mem.PROT_RW, 0i32)
+    if base == 0u64 { return 0u64 }
+    port_guest_mem.GuestMemSys.zero(base, len)
+    s.tracked_vm.insert(base, len)
+    base
+}
+
+pub fn guest_vm_free(mut s: User32CState, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return }
+    if s.tracked_vm.remove(va) is .Some(len) {
+        let _ = port_guest_mem.GuestMemSys.vm_free(va, len)
+    }
+}
+
+/// Write a NUL-terminated UTF-16LE copy of `units` into a tracked scratch guest page.
+/// Caller must free the returned non-zero VA via `guest_vm_free`.
+pub fn alloc_guest_wstr_z(mut s: User32CState, units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(bytes) = checked_mul64(units.len() + 1u64, 2u64) else { return 0u64 }
+    let va = guest_vm_alloc_zero(mut s, bytes)
+    if va == 0u64 { return 0u64 }
+    let raw = std.bytes.Bytes.with_capacity(bytes)
+    for u in units {
+        raw.push_u16_le(u)
+    }
+    raw.push_u16_le(0u16)
+    let _ = wr_bytes(va, raw.view_of())
+    va
+}
+
+/// Write a UTF-16LE NUL-terminated copy of UTF-8 `text` into a tracked scratch guest page.
+pub fn alloc_guest_str_as_wstr_z(mut s: User32CState, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(text)
+    let va = guest_vm_alloc_zero(mut s, raw.len())
+    if va == 0u64 { return 0u64 }
+    let _ = wr_bytes(va, raw.view_of())
+    va
+}
+
+/// Write raw bytes into a tracked scratch guest page.
+pub fn alloc_guest_bytes(mut s: User32CState, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = guest_vm_alloc_zero(mut s, data.len())
+    if va == 0u64 { return 0u64 }
+    let _ = wr_bytes(va, data)
+    va
+}
+
+// ---------------------------------------------------------------------------
+// Owned `User32CState` (zero TLS, zero process-global slots)
+// ---------------------------------------------------------------------------
+
+/// Owned runtime state for all `win32_user32_c` subsystems. Call `.destroy()`
+/// (or `.destroy_with_host()`) to release tracked guest VM mappings (idempotent).
+pub struct User32CState {
+    pub destroyed: bool
+    pub tracked_vm: Map<u64, u64>
+    /// Reusable 1-page scratch VA for small outbound ABI spills (e.g. `EnableIAMAccess`).
+    pub scratch_va: u64
+
+    // Window classes (local table + 11 built-in system classes)
+    pub next_class_atom: u16
+    pub classes: Vec<ClassRecord>
+
+    // Deferred window positioning (`BeginDeferWindowPos` / `DeferWindowPos` / `EndDeferWindowPos`)
+    pub next_dwp_id: u32
+    pub dwp_batches: Map<u64, Vec<WindowPos>>
+
+    // Active window animations (prevents concurrent reentrant animation on same HWND)
+    pub animating_hwnds: Set<u64>
+
+    // Non-client gestures (`nonclient.blood`)
+    pub next_gesture_id: u64
+    pub gestures: Map<u64, NcGesture>
+    pub pressed_caption: Map<u64, u64>
+
+    // Alt+Tab switcher list (`defproc.blood`)
+    pub switchers: Vec<Switcher>
+
+    // Per-thread carets (`caret.blood`)
+    pub caret_blink_ms: u32
+    pub carets: Map<u64, CaretState>
+
+    // Scrollbars (`scroll.blood`)
+    pub scroll_bars: Map<u64, WindowScrollBars>
+
+    // Built-in controls
+    pub buttons: Map<u64, ButtonState>
+    pub edits: Map<u64, EditState>
+    pub wordbreak_active: Set<u64>
+    pub statics: Map<u64, StaticState>
+    pub lists: Map<u64, ListState>
+    pub combos: Map<u64, ComboState>
+    pub next_combo_drop_order: u64
+    pub mdi_clients: Map<u64, MdiClient>
+
+    // WOW16/32 control handlers (`wow.blood`)
+    pub wow_active: bool
+    pub wow_hooks: [u64; 10]
+}
+
+/// Construct a fresh `User32CState` seeded with the 11 built-in system classes.
+pub fn User32CState.new() -> User32CState {
+    let next_atom: u16 = FIRST_CLASS_ATOM
+    let classes = builtin_system_classes(mut next_atom)
+    User32CState {
+        destroyed: false
+        tracked_vm: Map.new()
+        scratch_va: 0u64
+        next_class_atom: next_atom
+        classes: move classes
+        next_dwp_id: 1u32
+        dwp_batches: Map.new()
+        animating_hwnds: Set.new()
+        next_gesture_id: 1u64
+        gestures: Map.new()
+        pressed_caption: Map.new()
+        switchers: []
+        caret_blink_ms: 500u32
+        carets: Map.new()
+        scroll_bars: Map.new()
+        buttons: Map.new()
+        edits: Map.new()
+        wordbreak_active: Set.new()
+        statics: Map.new()
+        lists: Map.new()
+        combos: Map.new()
+        next_combo_drop_order: 1u64
+        mdi_clients: Map.new()
+        wow_active: false
+        wow_hooks: [0u64; 10]
+    }
+}
+
+/// True iff `.destroy()` has been called.
+pub fn User32CState.is_destroyed(s: User32CState) -> bool {
+    s.destroyed
+}
+
+/// Number of currently tracked guest VM mappings owned by `s`.
+pub fn User32CState.tracked_vm_count(s: User32CState) -> u64 {
+    s.tracked_vm.len()
+}
+
+/// Unmap all tracked guest VM allocations and clear all tables (idempotent).
+pub fn User32CState.destroy(mut s: User32CState) needs { port_guest_mem.GuestMemSys } {
+    if s.destroyed { return }
+    s.destroyed = true
+    let keys: Vec<u64> = []
+    for k in s.tracked_vm.keys_view() {
+        keys.push(k)
+    }
+    for k in keys {
+        if s.tracked_vm.remove(k) is .Some(len) {
+            if k != 0u64 && len != 0u64 {
+                let _ = port_guest_mem.GuestMemSys.vm_free(k, len)
+            }
+        }
+    }
+    s.tracked_vm = Map.new()
+    s.scratch_va = 0u64
+    s.classes = []
+    s.dwp_batches = Map.new()
+    s.animating_hwnds = Set.new()
+    s.gestures = Map.new()
+    s.pressed_caption = Map.new()
+    s.switchers = []
+    s.carets = Map.new()
+    s.scroll_bars = Map.new()
+    s.buttons = Map.new()
+    s.edits = Map.new()
+    s.wordbreak_active = Set.new()
+    s.statics = Map.new()
+    s.lists = Map.new()
+    s.combos = Map.new()
+    s.mdi_clients = Map.new()
+    s.wow_active = false
+    s.wow_hooks = [0u64; 10]
+}
+
+/// Release host-backed GDI bitmaps owned by carets/static controls, then destroy `s`.
+pub fn User32CState.destroy_with_host(mut s: User32CState) needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if s.destroyed { return }
+    let ckeys: Vec<u64> = []
+    for k in s.carets.keys_view() { ckeys.push(k) }
+    for k in ckeys {
+        if s.carets.remove(k) is .Some(c) {
+            if c.bitmap != 0u64 {
+                let _ = User32CHost.gdi_delete_object(c.bitmap)
+            }
+        }
+    }
+    let skeys: Vec<u64> = []
+    for k in s.statics.keys_view() { skeys.push(k) }
+    for k in skeys {
+        if s.statics.remove(k) is .Some(st) {
+            if st.loaded_bitmap && st.image != 0u64 {
+                let _ = User32CHost.gdi_delete_object(st.image)
+            }
+        }
+    }
+    s.destroy()
+}
+
+/// Cross-package teardown hook invoked when `hwnd` is destroyed.
+pub fn User32CState.forget_window(mut s: User32CState, hwnd: u64) needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if hwnd == 0u64 || s.destroyed { return }
+    let _ = s.animating_hwnds.remove(hwnd)
+    let _ = s.gestures.remove(hwnd)
+    let _ = s.pressed_caption.remove(hwnd)
+    switcher_destroyed(mut s, hwnd)
+    let _ = caret_destroy_impl(mut s, .Some(hwnd))
+    let _ = s.combos.remove(hwnd)
+    let _ = s.lists.remove(hwnd)
+    let _ = s.scroll_bars.remove(hwnd)
+    mdi_forget(mut s, hwnd)
+    let _ = s.buttons.remove(hwnd)
+    let _ = s.edits.remove(hwnd)
+    let _ = s.wordbreak_active.remove(hwnd)
+    static_forget(mut s, hwnd)
+}
+
+/// Allocate a non-zero, 4-byte-aligned `HDWP` handle with `0x00` top byte.
+pub fn alloc_dwp_handle(mut s: User32CState) -> u64 {
+    let id = s.next_dwp_id
+    s.next_dwp_id = std.u32.wrapping_add(id, 1u32)
+    if (s.next_dwp_id & 0x003F_FFFFu32) == 0u32 {
+        s.next_dwp_id = 1u32
+    }
+    DWP_HANDLE_BASE | ((id & 0x003F_FFFFu32).to_u64() << 2u64)
+}
+
+/// Return the reusable 1-page scratch VA (allocating lazily on first use).
+pub fn ensure_scratch_page(mut s: User32CState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s.scratch_va != 0u64 { return s.scratch_va }
+    let va = guest_vm_alloc_zero(mut s, 4096u64)
+    s.scratch_va = va
+    va
+}
+
+/// Return the synthetic desktop `HWND` (`User32CHost.desktop_hwnd()` or default fallback).
+pub fn resolve_desktop_hwnd() -> u64 needs { User32CHost } {
+    let d = User32CHost.desktop_hwnd()
+    if d != 0u64 { d } else { DEFAULT_DESKTOP_HWND }
+}

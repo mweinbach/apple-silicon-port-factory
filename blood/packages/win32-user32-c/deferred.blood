@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Deferred window positioning (`BeginDeferWindowPos`, `DeferWindowPos`,
+// `EndDeferWindowPos`).
+// Ported from crates/win32-rt/src/user32/window/deferred.rs.
+// Adapted from Wine 12.0-rc2 dlls/win32u/window.c and dlls/user32/win.c.
+// Copyright 1993, 1994 Alexandre Julliard.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_user32_c
+
+priv const DWP_VETO_FLAGS: u32 = SWP_NOSIZE
+    | SWP_NOMOVE
+    | SWP_NOZORDER
+    | SWP_NOREDRAW
+    | SWP_NOACTIVATE
+    | SWP_NOCOPYBITS
+    | SWP_NOOWNERZORDER
+
+priv const DWP_REQUEST_FLAGS: u32 = SWP_SHOWWINDOW | SWP_HIDEWINDOW | SWP_FRAMECHANGED
+priv const DWP_MAX_INITIAL_CAP: u64 = 1024u64
+
+pub fn is_valid_dwp(s: User32CState, h: u64) -> bool {
+    !s.destroyed && h != 0u64 && s.dwp_batches.contains(h)
+}
+
+pub fn u32_begin_defer_window_pos(mut s: User32CState, count: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if count < 0i32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if s.destroyed {
+        set_last_error(ERR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    let initial = if count == 0i32 {
+        8u64
+    } else {
+        min_u64(count.cast_unsigned().to_u64(), DWP_MAX_INITIAL_CAP)
+    }
+    let moves: Vec<WindowPos> = Vec.with_capacity(initial)
+    let handle = alloc_dwp_handle(mut s)
+    let tries: u32 = 0u32
+    while s.dwp_batches.contains(handle) {
+        tries += 1u32
+        if tries > 0x0040_0000u32 {
+            set_last_error(ERR_NOT_ENOUGH_MEMORY)
+            return 0u64
+        }
+        handle = alloc_dwp_handle(mut s)
+    }
+    s.dwp_batches.insert(handle, move moves)
+    handle
+}
+
+priv fn merge_window_pos(cur: WindowPos, next: WindowPos) -> WindowPos {
+    let insert_after = if (next.flags & SWP_NOZORDER) == 0u32 { next.insert_after } else { cur.insert_after }
+    let x = if (next.flags & SWP_NOMOVE) == 0u32 { next.x } else { cur.x }
+    let y = if (next.flags & SWP_NOMOVE) == 0u32 { next.y } else { cur.y }
+    let cx = if (next.flags & SWP_NOSIZE) == 0u32 { next.cx } else { cur.cx }
+    let cy = if (next.flags & SWP_NOSIZE) == 0u32 { next.cy } else { cur.cy }
+    let flags = (cur.flags & ((DWP_VETO_FLAGS ^ std.u32.MAX) | next.flags)) | (next.flags & DWP_REQUEST_FLAGS)
+    WindowPos { hwnd: cur.hwnd, insert_after, x, y, cx, cy, flags }
+}
+
+pub fn u32_defer_window_pos(
+    mut s: User32CState,
+    batch: u64,
+    hwnd: u64,
+    after: u64,
+    x: i32,
+    y: i32,
+    cx: i32,
+    cy: i32,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    if s.destroyed {
+        set_last_error(ERR_INVALID_DWP_HANDLE)
+        return 0u64
+    }
+    let live = User32CHost.window_exists(hwnd)
+    let .Some(moves_val) = s.dwp_batches.remove(batch) else {
+        set_last_error(ERR_INVALID_DWP_HANDLE)
+        return 0u64
+    }
+    let moves = move moves_val
+    if !live {
+        s.dwp_batches.insert(batch, move moves)
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return 0u64
+    }
+    let pos = WindowPos { hwnd, insert_after: after, x, y, cx, cy, flags }
+    let found = false
+    let n = moves.len()
+    let updated: Vec<WindowPos> = Vec.with_capacity(n + 1u64)
+    for i in 0u64..n {
+        let cur = moves[i]
+        if cur.hwnd == hwnd && !found {
+            updated.push(merge_window_pos(cur, pos))
+            found = true
+        } else {
+            updated.push(cur)
+        }
+    }
+    if !found {
+        updated.push(pos)
+    }
+    s.dwp_batches.insert(batch, move updated)
+    batch
+}
+
+pub fn u32_end_defer_window_pos(mut s: User32CState, batch: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    // Invalidate the handle before any callback.
+    let .Some(moves) = s.dwp_batches.remove(batch) else {
+        set_last_error(ERR_INVALID_DWP_HANDLE)
+        return WIN32_FALSE
+    }
+    for pos in moves.view_of() {
+        if User32CHost.window_exists(pos.hwnd) {
+            let _ = User32CHost.set_window_pos(
+                pos.hwnd,
+                pos.insert_after,
+                pos.x,
+                pos.y,
+                pos.cx,
+                pos.cy,
+                pos.flags,
+            )
+        }
+    }
+    WIN32_TRUE
+}
