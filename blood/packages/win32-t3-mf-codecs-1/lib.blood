@@ -1,0 +1,1110 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{mfasfsrcsnk,mfmp4srcsnk,msdmo,
+// msmpeg2vdec,msvproc,wmp}.rs and Wine 11.23 / 12.0-rc2 dlls/{mfasfsrcsnk,
+// mfmp4srcsnk,msdmo,msmpeg2vdec,msvproc,wmp}/.
+// Copyright (C) 2001 John R. Sheets (for CodeWeavers),
+// Copyright (C) 2003 Michael Günnewig and CodeWeavers Inc. (Ulrich Czekalla),
+// Copyright (C) 2006, 2014 Jacek Caban for CodeWeavers,
+// Copyright (C) 2022, 2024 Rémi Bernon for CodeWeavers,
+// and the Wine project authors.
+
+/// Core caller-owned state (`MfCodecs1State`), `Win64Args` (including
+/// `xmm0..xmm3`), `RegisterError`, `DataExport`, COM vtable page and header
+/// allocation, internal object records, `new()`, `.destroy()`, and
+/// `.destroy_with_host()`.
+namespace win32_t3_mf_codecs_1
+
+priv const RETIRED_HEADER_LIMIT: u64 = 4096u64
+priv const DEFAULT_PAGE_SIZE: u64 = 4096u64
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 integer/pointer call frame (`[rsp + 0x20]` = 5th arg at `HostCall`),
+/// plus the low 64 IEEE-754 bits of `xmm0..xmm3` for COM methods taking `f32`/`f64`.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub xmm1: u64 = 0u64
+    pub xmm2: u64 = 0u64
+    pub xmm3: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    let rsp = ctx.gpr[win32_abi_core.RSP]
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        stack_args_va: sva
+        xmm0: ctx.xmm(0u64).low
+        xmm1: ctx.xmm(1u64).low
+        xmm2: ctx.xmm(2u64).low
+        xmm3: ctx.xmm(3u64).low
+    }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFFu64).to_u16()
+}
+
+/// Decoded COM vtable dispatch target `(iface, slot)`.
+@derive(Copy, Eq, Show)
+pub struct VtableTarget {
+    pub iface: u32
+    pub slot: u32
+}
+
+/// Return the synthetic thunk VA for interface `iface` vtable `slot`.
+pub fn vtable_slot_va(iface: u32, slot: u32) -> Option<u64> {
+    if iface >= COM_VTABLE_IFACE_COUNT { return .None }
+    if slot >= VTABLE_SLOT_COUNTS[iface.to_u64()] { return .None }
+    .Some(COM_VTABLE_BASE + iface.to_u64() * COM_VTABLE_IFACE_STRIDE + slot.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Decode a synthetic COM vtable thunk VA into `(iface, slot)`.
+pub fn decode_vtable_va(va: u64) -> Option<VtableTarget> {
+    if va < COM_VTABLE_BASE || va >= COM_VTABLE_END { return .None }
+    let rel = va - COM_VTABLE_BASE
+    if (rel & 0xFu64) != 0u64 { return .None }
+    let iface = (rel >> 12u64).to_u32()
+    let slot = ((rel & 0xFFFu64) >> 4u64).to_u32()
+    if iface >= COM_VTABLE_IFACE_COUNT { return .None }
+    if slot >= VTABLE_SLOT_COUNTS[iface.to_u64()] { return .None }
+    .Some(VtableTarget { iface, slot })
+}
+
+@derive(Copy, Eq, Show)
+pub struct ComEntry {
+    pub kind: u32
+    pub view: u32
+    pub id: u32
+    pub base: u64
+    pub size: u64
+    pub num_views: u32
+}
+
+/// 128-bit bitmask for ASF stream numbers `1..=127` (Blood has no `u128`).
+@derive(Copy, Default, Eq, Show)
+pub struct StreamMask {
+    pub lo: u64 = 0u64
+    pub hi: u64 = 0u64
+}
+
+pub fn StreamMask.contains(m: StreamMask, n: u16) -> bool {
+    if n < 1u16 || n > 127u16 { return false }
+    if n < 64u16 {
+        (m.lo & (1u64 << n.to_u64())) != 0u64
+    } else {
+        (m.hi & (1u64 << (n - 64u16).to_u64())) != 0u64
+    }
+}
+
+pub fn StreamMask.set(m: StreamMask, n: u16) -> StreamMask {
+    if n < 1u16 || n > 127u16 { return m }
+    if n < 64u16 {
+        StreamMask { lo: m.lo | (1u64 << n.to_u64()), hi: m.hi }
+    } else {
+        StreamMask { lo: m.lo, hi: m.hi | (1u64 << (n - 64u16).to_u64()) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal object records across all 6 DLLs
+// ---------------------------------------------------------------------------
+
+// msdmo
+@derive(Copy, Eq, Show)
+priv struct DmoPartialType {
+    major: port_bytes.Guid
+    subtype: port_bytes.Guid
+}
+
+priv struct DmoEntry {
+    clsid: port_bytes.Guid
+    key_bytes: [u8; 16]
+    name: str
+    categories: Vec<port_bytes.Guid>
+    keyed: bool
+    in_types: Vec<DmoPartialType>
+    out_types: Vec<DmoPartialType>
+}
+
+priv struct DmoEnumItem {
+    clsid: port_bytes.Guid
+    name: str
+}
+
+priv struct EnumDmoObj {
+    base: u64
+    refs: u32
+    items: Vec<DmoEnumItem>
+    index: u64
+}
+
+// msvproc
+@derive(Copy, Eq, Show)
+pub enum VideoPixelFormat {
+    Rgb32
+    Argb32
+    Rgb24
+    Rgb565
+    Rgb555
+    Nv12
+    I420
+    Iyuv
+    Yv12
+    Yuy2
+    Uyvy
+    Ayuv
+}
+
+@derive(Copy, Eq, Show)
+pub struct VideoStreamSpec {
+    pub format: VideoPixelFormat
+    pub subtype: port_bytes.Guid
+    pub width: u64
+    pub height: u64
+    pub stride: u64
+    pub top_down: bool
+    pub rc_source: [i32; 4]
+    pub rc_target: [i32; 4]
+    pub frame_rate: u64
+    pub pixel_aspect: u64
+}
+
+priv struct XvpPendingFrame {
+    rgba: Vec<u8>
+    src_w: u64
+    src_h: u64
+    rc_source: [i32; 4]
+    timestamp: Option<i64>
+    duration: Option<i64>
+}
+
+@derive(Copy)
+priv struct SimpleCfObj {
+    base: u64
+    refs: u32
+}
+
+priv struct XvpMftObj {
+    base: u64
+    refs: u32
+    attributes_va: u64
+    output_attributes_va: u64
+    device_manager_va: u64
+    input: Option<VideoStreamSpec>
+    output: Option<VideoStreamSpec>
+    pending: Option<XvpPendingFrame>
+}
+
+// wmp
+priv struct WmpAttr {
+    key: str
+    val: str
+}
+
+priv struct WmpMediaObj {
+    base: u64
+    refs: u32
+    source_url: str
+    name: str
+    duration: f64
+    attrs: Vec<WmpAttr>
+}
+
+priv struct WmpPlaylistObj {
+    base: u64
+    refs: u32
+    name: str
+    items: Vec<u64>
+    attrs: Vec<WmpAttr>
+}
+
+priv struct WmpModeEntry {
+    key: str
+    val: bool
+}
+
+priv struct WmpPlayerObj {
+    base: u64
+    refs: u32
+    url: str
+    open_state: i32
+    play_state: i32
+    enabled: bool
+    full_screen: bool
+    enable_context_menu: bool
+    ui_mode: str
+    stretch_to_fit: bool
+    windowless_video: bool
+    current_position: f64
+    current_marker: i32
+    current_media_va: u64
+    current_playlist_va: u64
+    auto_start: bool
+    base_url: str
+    default_frame: str
+    invoke_urls: bool
+    mute: bool
+    play_count: i32
+    rate: f64
+    balance: i32
+    volume: i32
+    enable_error_dialogs: bool
+    modes: Vec<WmpModeEntry>
+}
+
+// msmpeg2vdec
+pub struct DecodedYuv420Frame {
+    pub width: u32
+    pub height: u32
+    pub y: Vec<u8>
+    pub u: Vec<u8>
+    pub v: Vec<u8>
+    pub timestamp: Option<i64>
+    pub duration: Option<i64>
+}
+
+priv struct H264MftObj {
+    base: u64
+    refs: u32
+    input_type_va: u64
+    output_type_va: u64
+    output_subtype: port_bytes.Guid
+    attributes_va: u64
+    d3d_manager_va: u64
+    width: u32
+    height: u32
+    frame_rate: u64
+    pixel_aspect: u64
+    draining: bool
+    sps: Option<Vec<u8>>
+    pps: Option<Vec<u8>>
+    decoder_handle: Option<u32>
+    decoded_output: Vec<DecodedYuv420Frame>
+}
+
+// mfmp4srcsnk
+@derive(Copy, Eq, Show)
+priv enum ContainerKind {
+    AudioAc3
+    AudioAdts
+    Mp3
+    Mpeg4
+    FMpeg4
+    ThreeGp
+}
+
+@derive(Copy, Eq, Show)
+priv enum AudioFraming {
+    PassThrough
+    RawAac { profile: u8, frequency: u8, channels: u8 }
+}
+
+@derive(Copy)
+priv struct Mp4FactoryObj {
+    base: u64
+    refs: u32
+    is_handler: bool
+    kind: ContainerKind
+}
+
+@derive(Copy)
+priv struct ContainerStream {
+    id: u32
+    major_type: port_bytes.Guid
+    framing: AudioFraming
+    media_type_va: u64
+    event_queue_va: u64
+}
+
+priv struct ContainerSinkObj {
+    base: u64
+    refs: u32
+    kind: ContainerKind
+    shutdown: bool
+    finalized: bool
+    writing: bool
+    started: bool
+    muxer_id: Option<u32>
+    bytestream_va: u64
+    event_queue_va: u64
+    clock_va: u64
+    streams: Vec<ContainerStream>
+}
+
+@derive(Copy)
+priv struct ContainerStreamSinkObj {
+    base: u64
+    refs: u32
+    parent_sink_va: u64
+    stream_id: u32
+}
+
+// mfasfsrcsnk
+priv struct AsfPayloadExt {
+    ext_type: port_bytes.Guid
+    data_size: u16
+    sys_info: Vec<u8>
+}
+
+priv struct AsfStreamConfigObj {
+    base: u64
+    refs: u32
+    attrs_va: u64
+    stream_type: port_bytes.Guid
+    stream_number: u16
+    media_type_va: u64
+    payload_extensions: Vec<AsfPayloadExt>
+}
+
+@derive(Copy)
+priv struct AsfProfileStream {
+    number: u16
+    config_va: u64
+}
+
+priv struct AsfProfileObj {
+    base: u64
+    refs: u32
+    attrs_va: u64
+    streams: Vec<AsfProfileStream>
+    mutex_objects: Vec<u64>
+    prioritization_va: u64
+}
+
+priv struct AsfMutexObj {
+    base: u64
+    refs: u32
+    kind: port_bytes.Guid
+    members: Vec<Vec<u16>>
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct AsfStats {
+    packets: u64 = 0u64
+    duration: u64 = 0u64
+    max_bitrate: u32 = 0u32
+}
+
+priv struct AsfStreamInfo {
+    stream_number: u16
+    stream_type: port_bytes.Guid
+    type_specific_data: Vec<u8>
+}
+
+priv struct AsfHeaderInfo {
+    header_size: u64
+    file_id: port_bytes.Guid
+    file_size: u64
+    data_packets_count: u64
+    play_duration_100ns: u64
+    send_duration_100ns: u64
+    preroll_ms: u64
+    flags: u32
+    min_packet_size: u32
+    max_packet_size: u32
+    max_bitrate: u32
+    is_protected: bool
+    streams: Vec<AsfStreamInfo>
+}
+
+priv struct AsfPendingHeader {
+    expected: u64
+    bytes: Vec<u8>
+    pins: Vec<u64>
+}
+
+priv struct AsfEncodedIndex {
+    gen_id: u64
+    bytes: Vec<u8>
+    parameters: Vec<u8>
+}
+
+@derive(Copy)
+priv struct AsfPropStoreEntry {
+    stream: u16
+    store_va: u64
+}
+
+priv struct AsfContentInfoObj {
+    base: u64
+    refs: u32
+    file_id: port_bytes.Guid
+    stats: AsfStats
+    properties: Vec<AsfPropStoreEntry>
+    header_info: Option<AsfHeaderInfo>
+    raw_header: Vec<u8>
+    pending: Option<AsfPendingHeader>
+    parsing: bool
+    index: Option<AsfEncodedIndex>
+    profile_va: u64
+    packet_size: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct AsfStamp {
+    pub stream: u16
+    pub clean: bool
+    pub object: u32
+    pub pts_ms: u32
+    pub duration_ms: u16
+}
+
+pub struct AsfFrame {
+    pub stamp: AsfStamp
+    pub bytes: Vec<u8>
+}
+
+priv struct AsfFragment {
+    frame: AsfFrame
+    expected: u64
+}
+
+priv struct AsfPacketDecoder {
+    pending: Map<u16, AsfFragment>
+}
+
+priv struct AsfLayout {
+    file_id: Option<port_bytes.Guid>
+    streams: StreamMask
+    audio: StreamMask
+    packet_size: u64
+    preroll_ms: u32
+    max_bitrate: u32
+    bytes_per_second: Vec<u32>
+}
+
+priv struct AsfEncoder {
+    frames: Vec<u32>
+    stats: AsfStats
+    last_send: Option<u32>
+}
+
+priv struct AsfSplitterObj {
+    base: u64
+    refs: u32
+    initialized: bool
+    flags: u32
+    selected_streams: Vec<u16>
+    layout: AsfLayout
+    decoder: AsfPacketDecoder
+    pending_bytes: Vec<u8>
+    ready_samples: Vec<AsfFrame>
+    last_send_time_ms: u32
+}
+
+priv struct AsfMuxObj {
+    base: u64
+    refs: u32
+    initialized: bool
+    flags: u32
+    sync_tolerance_ms: u32
+    content_va: u64
+    previous_index_gen: u64
+    layout: AsfLayout
+    encoder: AsfEncoder
+    times: Vec<Option<u32>>
+    packets: Vec<Vec<u8>>
+}
+
+@derive(Copy, Eq, Show)
+priv struct AsfIdxLayout {
+    file_id: port_bytes.Guid
+    offset: u64
+    size: u32
+    packets: u64
+    streams: StreamMask
+    video: StreamMask
+    preroll: u64
+    duration: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct AsfIdxPoint {
+    time: u64
+    offset: u64
+    payload: u32
+}
+
+priv struct AsfIdxTrack {
+    stream_id: u16
+    points: Vec<AsfIdxPoint>
+}
+
+priv struct AsfTemporalIndex {
+    layout: AsfIdxLayout
+    packets: u64
+    step: u64
+    count: u64
+    last_time: u64
+    tracks: Vec<AsfIdxTrack>
+}
+
+priv struct AsfIndexerObj {
+    base: u64
+    refs: u32
+    flags: u32
+    index: Option<AsfTemporalIndex>
+    stream_va: u64
+    completed: Option<AsfEncodedIndex>
+}
+
+priv struct AsfHeaderBuf {
+    bytes: Vec<u8>
+    file_id: port_bytes.Guid
+    packet_size: u32
+    bitrate: u32
+}
+
+priv struct AsfSinkWriter {
+    header: AsfHeaderBuf
+    data_prefix: [u8; 50]
+    layout: AsfLayout
+    encoder: AsfEncoder
+    streaming: bool
+    position: Option<u64>
+    poison: Option<i32>
+}
+
+@derive(Copy)
+priv struct AsfSinkStream {
+    id: u32
+    media_type_va: u64
+    event_queue_va: u64
+}
+
+priv struct AsfMediaSinkObj {
+    base: u64
+    refs: u32
+    shutdown: bool
+    finalized: bool
+    busy: bool
+    streaming: bool
+    profile_dirty: bool
+    writer: Option<AsfSinkWriter>
+    content_va: u64
+    parsing_va: u64
+    bytestream_va: u64
+    event_queue_va: u64
+    clock_va: u64
+    clock_changing: bool
+    streams: Vec<AsfSinkStream>
+}
+
+@derive(Copy)
+priv struct AsfStreamSinkObj {
+    base: u64
+    refs: u32
+    parent_sink_va: u64
+    stream_id: u32
+    queue_va: u64
+}
+
+@derive(Copy)
+priv struct FinalizedToken {
+    owner_sink_va: u64
+    consumed: bool
+}
+
+@derive(Copy)
+priv struct BsHandlerObj {
+    base: u64
+    refs: u32
+    is_asf: bool
+}
+
+@derive(Copy)
+priv struct CancelCookieObj {
+    base: u64
+    refs: u32
+    owner_handler_va: u64
+    phase: u8 // 0 = requested, 1 = canceled, 2 = completed
+}
+
+@derive(Copy)
+priv struct HandlerResultToken {
+    owner_handler_va: u64
+    cookie_va: u64
+    object_va: u64
+    hr: i32
+    consumed: bool
+}
+
+/// Owned, global-free state for `win32_t3_mf_codecs_1` (slot `0x93`).
+/// Zero new TLS or process-global slots; call `.destroy()` or
+/// `.destroy_with_host()` on teardown.
+pub struct MfCodecs1State {
+    priv destroyed: bool
+    priv heaps: Vec<win32_rt_base.GuestHeap>
+    priv task_ptrs: Map<u64, u64>
+    priv bstr_ptrs: Map<u64, u64>
+    priv vtbl_page_va: u64
+    priv vtbl_page_len: u64
+    priv vtbl_addrs: Vec<u64>
+    priv next_id: u32
+    priv next_index_gen: u64
+    priv com_map: Map<u64, ComEntry>
+    priv com_spans: Map<u64, u64>
+    priv retired_headers: Vec<u64>
+
+    // Per-DLL lock / active-object counters
+    priv xvp_active: u32
+    priv xvp_locks: u32
+    priv wmp_active: u32
+    priv wmp_locks: u32
+    priv h264_locks: u64
+    priv mp4_locks: u64
+    priv asf_locks: u64
+
+    // msdmo
+    priv dmo_initialized: bool
+    priv dmo_entries: Vec<DmoEntry>
+    priv enum_dmos: Map<u32, EnumDmoObj>
+
+    // msvproc
+    priv xvp_cfs: Map<u32, SimpleCfObj>
+    priv xvp_mfts: Map<u32, XvpMftObj>
+
+    // wmp
+    priv wmp_cfs: Map<u32, SimpleCfObj>
+    priv wmp_players: Map<u32, WmpPlayerObj>
+    priv wmp_medias: Map<u32, WmpMediaObj>
+    priv wmp_playlists: Map<u32, WmpPlaylistObj>
+
+    // msmpeg2vdec
+    priv h264_cfs: Map<u32, SimpleCfObj>
+    priv h264_mfts: Map<u32, H264MftObj>
+
+    // mfmp4srcsnk
+    priv mp4_cfs: Map<u32, Mp4FactoryObj>
+    priv mp4_sinks: Map<u32, ContainerSinkObj>
+    priv mp4_streams: Map<u32, ContainerStreamSinkObj>
+
+    // mfasfsrcsnk
+    priv asf_cfs: Map<u32, SimpleCfObj>
+    priv bs_handlers: Map<u32, BsHandlerObj>
+    priv cancel_cookies: Map<u32, CancelCookieObj>
+    priv handler_results: Map<u64, HandlerResultToken>
+    priv asf_stream_cfgs: Map<u32, AsfStreamConfigObj>
+    priv asf_profiles: Map<u32, AsfProfileObj>
+    priv asf_mutexes: Map<u32, AsfMutexObj>
+    priv asf_content_infos: Map<u32, AsfContentInfoObj>
+    priv asf_splitters: Map<u32, AsfSplitterObj>
+    priv asf_muxes: Map<u32, AsfMuxObj>
+    priv asf_indexers: Map<u32, AsfIndexerObj>
+    priv asf_sinks: Map<u32, AsfMediaSinkObj>
+    priv asf_streams: Map<u32, AsfStreamSinkObj>
+    priv finalized_tokens: Map<u64, FinalizedToken>
+}
+
+/// Construct a fresh, empty `MfCodecs1State` (lazy guest heap, zero globals).
+pub fn MfCodecs1State.new() -> MfCodecs1State {
+    MfCodecs1State {
+        destroyed: false
+        heaps: []
+        task_ptrs: Map.new()
+        bstr_ptrs: Map.new()
+        vtbl_page_va: 0u64
+        vtbl_page_len: 0u64
+        vtbl_addrs: []
+        next_id: 1u32
+        next_index_gen: 1u64
+        com_map: Map.new()
+        com_spans: Map.new()
+        retired_headers: []
+        xvp_active: 0u32
+        xvp_locks: 0u32
+        wmp_active: 0u32
+        wmp_locks: 0u32
+        h264_locks: 0u64
+        mp4_locks: 0u64
+        asf_locks: 0u64
+        dmo_initialized: false
+        dmo_entries: []
+        enum_dmos: Map.new()
+        xvp_cfs: Map.new()
+        xvp_mfts: Map.new()
+        wmp_cfs: Map.new()
+        wmp_players: Map.new()
+        wmp_medias: Map.new()
+        wmp_playlists: Map.new()
+        h264_cfs: Map.new()
+        h264_mfts: Map.new()
+        mp4_cfs: Map.new()
+        mp4_sinks: Map.new()
+        mp4_streams: Map.new()
+        asf_cfs: Map.new()
+        bs_handlers: Map.new()
+        cancel_cookies: Map.new()
+        handler_results: Map.new()
+        asf_stream_cfgs: Map.new()
+        asf_profiles: Map.new()
+        asf_mutexes: Map.new()
+        asf_content_infos: Map.new()
+        asf_splitters: Map.new()
+        asf_muxes: Map.new()
+        asf_indexers: Map.new()
+        asf_sinks: Map.new()
+        asf_streams: Map.new()
+        finalized_tokens: Map.new()
+    }
+}
+
+/// Top-level convenience constructor matching the uniform leaf contract.
+pub fn new() -> MfCodecs1State {
+    MfCodecs1State.new()
+}
+
+/// Return `true` after `.destroy()` or `.destroy_with_host()` has completed.
+pub fn MfCodecs1State.is_destroyed(st: MfCodecs1State) -> bool {
+    st.destroyed
+}
+
+/// Release owned state, closing any open host H.264 decoder or `Mp4Sink`
+/// handles without invoking guest COM `Release` callbacks. Idempotent.
+pub fn MfCodecs1State.destroy_with_host(mut st: MfCodecs1State) needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    if st.destroyed { return }
+    let decs: Vec<u32> = []
+    let h_keys = st.h264_mfts.keys_view()
+    for i in 0u64..h_keys.len() {
+        if st.h264_mfts.get_view(h_keys[i]) is .Some(m) {
+            if m.decoder_handle is .Some(h) { decs.push(h) }
+        }
+    }
+    let muxs: Vec<u32> = []
+    let m_keys = st.mp4_sinks.keys_view()
+    for i in 0u64..m_keys.len() {
+        if st.mp4_sinks.get_view(m_keys[i]) is .Some(s) {
+            if s.muxer_id is .Some(mid) { muxs.push(mid) }
+        }
+    }
+    st.destroy()
+    for i in 0u64..decs.len() { MfCodecs1Host.h264_decoder_close(decs[i]) }
+    for i in 0u64..muxs.len() { MfCodecs1Host.mp4_sink_close(muxs[i]) }
+}
+
+/// Unmap owned `PROT_RW` vtable pages and lazy `GuestHeap`, and clear all
+/// object tables without calling guest COM callbacks. Idempotent.
+pub fn MfCodecs1State.destroy(mut st: MfCodecs1State) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return }
+    st.destroyed = true
+    st.task_ptrs.clear()
+    st.bstr_ptrs.clear()
+    st.com_map.clear()
+    st.com_spans.clear()
+    st.retired_headers.clear()
+    st.vtbl_addrs.clear()
+    st.dmo_entries.clear()
+    st.dmo_initialized = false
+    st.enum_dmos.clear()
+    st.xvp_cfs.clear()
+    st.xvp_mfts.clear()
+    st.wmp_cfs.clear()
+    st.wmp_players.clear()
+    st.wmp_medias.clear()
+    st.wmp_playlists.clear()
+    st.h264_cfs.clear()
+    st.h264_mfts.clear()
+    st.mp4_cfs.clear()
+    st.mp4_sinks.clear()
+    st.mp4_streams.clear()
+    st.asf_cfs.clear()
+    st.bs_handlers.clear()
+    st.cancel_cookies.clear()
+    st.handler_results.clear()
+    st.asf_stream_cfgs.clear()
+    st.asf_profiles.clear()
+    st.asf_mutexes.clear()
+    st.asf_content_infos.clear()
+    st.asf_splitters.clear()
+    st.asf_muxes.clear()
+    st.asf_indexers.clear()
+    st.asf_sinks.clear()
+    st.asf_streams.clear()
+    st.finalized_tokens.clear()
+    st.xvp_active = 0u32
+    st.xvp_locks = 0u32
+    st.wmp_active = 0u32
+    st.wmp_locks = 0u32
+    st.h264_locks = 0u64
+    st.mp4_locks = 0u64
+    st.asf_locks = 0u64
+    if st.vtbl_page_va != 0u64 && st.vtbl_page_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(st.vtbl_page_va, st.vtbl_page_len)).is_ok()
+        st.vtbl_page_va = 0u64
+        st.vtbl_page_len = 0u64
+    }
+    while st.heaps.len() > 0u64 {
+        let .Ok(h) = (try st.heaps.pop()) else { break }
+        let _ = (try h.destroy()).is_ok()
+    }
+}
+
+/// Free a fallback `CoTaskMem` pointer allocated when no host allocator was wired.
+pub fn MfCodecs1State.task_mem_free(mut st: MfCodecs1State, ptr: u64) -> bool needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ptr == 0u64 || st.destroyed { return false }
+    if st.task_ptrs.remove(ptr).is_some() {
+        priv_heap_free(mut st, ptr)
+        return true
+    }
+    false
+}
+
+/// Free a fallback `BSTR` pointer allocated when no host allocator was wired.
+pub fn MfCodecs1State.sys_free_string(mut st: MfCodecs1State, bstr: u64) -> bool needs {
+    port_guest_mem.GuestMemSys
+} {
+    if bstr == 0u64 || st.destroyed { return false }
+    if st.bstr_ptrs.remove(bstr).is_some() && bstr >= 4u64 {
+        priv_heap_free(mut st, bstr - 4u64)
+        return true
+    }
+    false
+}
+
+/// Return global PE `DataPtr` exports (`win32_t3_mf_codecs_1` has none).
+pub fn data_exports(_st: MfCodecs1State) -> Vec<DataExport> {
+    []
+}
+
+// ---------------------------------------------------------------------------
+// Internal lazy GuestHeap, COM vtable page & object header lifecycle helpers
+// ---------------------------------------------------------------------------
+
+priv fn alloc_obj_id(mut st: MfCodecs1State) -> Option<u32> {
+    if st.next_id == std.u32.MAX { return .None }
+    let id = st.next_id
+    st.next_id += 1u32
+    .Some(id)
+}
+
+priv fn alloc_index_gen(mut st: MfCodecs1State) -> u64 {
+    let g = st.next_index_gen
+    if st.next_index_gen < std.u64.MAX { st.next_index_gen += 1u64 }
+    g
+}
+
+priv fn priv_heap_alloc(mut st: MfCodecs1State, bytes: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return .None }
+    let sz = if bytes == 0u64 { 8u64 } else { bytes }
+    if st.heaps.len() == 0u64 {
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { return .None }
+        st.heaps.push(move h)
+    }
+    let .Ok(va) = (try st.heaps[0u64].alloc(0u32, sz)) else { return .None }
+    .Some(va)
+}
+
+priv fn priv_heap_free(mut st: MfCodecs1State, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va != 0u64 && !st.destroyed && st.heaps.len() > 0u64 {
+        let _ = (try st.heaps[0u64].free(va)).is_ok()
+    }
+}
+
+priv fn ensure_vtables(mut st: MfCodecs1State) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.vtbl_page_va != 0u64 { return true }
+    let total_slots: u64 = 0u64
+    for i in 0u64..COM_VTABLE_IFACE_COUNT.to_u64() {
+        total_slots += VTABLE_SLOT_COUNTS[i].to_u64()
+    }
+    let raw_bytes = total_slots * 8u64
+    let ps = port_guest_mem.page_size()
+    let page = if ps == 0u64 { DEFAULT_PAGE_SIZE } else { ps }
+    let .Ok(alloc_len) = (try port_bytes.align_up_u64(raw_bytes, page)) else { return false }
+    let .Ok(va) = (try port_guest_mem.vm_alloc(0u64, alloc_len, port_guest_mem.PROT_RW, false)) else {
+        return false
+    }
+    let addrs: Vec<u64> = []
+    let cursor = va
+    for i in 0u64..COM_VTABLE_IFACE_COUNT.to_u64() {
+        addrs.push(cursor)
+        let cnt = VTABLE_SLOT_COUNTS[i].to_u64()
+        for s in 0u64..cnt {
+            let thunk = COM_VTABLE_BASE + i * COM_VTABLE_IFACE_STRIDE + s * DISPATCH_STRIDE
+            if (try port_guest_mem.wr_u64(cursor + s * 8u64, thunk)).is_err() {
+                let _ = (try port_guest_mem.vm_free(va, alloc_len)).is_ok()
+                return false
+            }
+        }
+        cursor += cnt * 8u64
+    }
+    st.vtbl_page_va = va
+    st.vtbl_page_len = alloc_len
+    st.vtbl_addrs = move addrs
+    true
+}
+
+priv fn alloc_com_header(
+    mut st: MfCodecs1State,
+    kind: u32,
+    id: u32,
+    views: [u32],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || views.len() == 0u64 { return .None }
+    if !ensure_vtables(mut st) { return .None }
+    let n = views.len()
+    let raw_size = n * 8u64
+    let size = if raw_size < 16u64 { 16u64 } else { raw_size }
+    let .Some(base) = priv_heap_alloc(mut st, size) else { return .None }
+    let _ = (try port_guest_mem.zero(base, size)).is_ok()
+    for i in 0u64..n {
+        let iface = views[i].to_u64()
+        let vptr = st.vtbl_addrs[iface]
+        if (try port_guest_mem.wr_u64(base + i * 8u64, vptr)).is_err() {
+            priv_heap_free(mut st, base)
+            return .None
+        }
+    }
+    for i in 0u64..n {
+        st.com_map.insert(
+            base + i * 8u64,
+            ComEntry { kind, view: i.to_u32(), id, base, size, num_views: n.to_u32() },
+        )
+    }
+    st.com_spans.insert(base, size)
+    .Some(base)
+}
+
+priv fn free_com_header(mut st: MfCodecs1State, base: u64, num_views: u32) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..num_views.to_u64() {
+        let _ = st.com_map.remove(base + i * 8u64)
+        let _ = (try port_guest_mem.wr_u64(base + i * 8u64, 0u64)).is_ok()
+    }
+    let _ = st.com_spans.remove(base)
+    if st.retired_headers.len() < RETIRED_HEADER_LIMIT {
+        st.retired_headers.push(base)
+    } else {
+        priv_heap_free(mut st, base)
+    }
+}
+
+priv fn lookup_com(st: MfCodecs1State, this_va: u64, expected_kind: u32) -> Option<ComEntry> {
+    let .Some(e) = st.com_map.lookup(this_va) else { return .None }
+    if e.kind != expected_kind { return .None }
+    .Some(e)
+}
+
+priv fn lookup_com_view(st: MfCodecs1State, this_va: u64, expected_kind: u32, expected_view: u32) -> Option<ComEntry> {
+    let .Some(e) = st.com_map.lookup(this_va) else { return .None }
+    if e.kind != expected_kind || e.view != expected_view { return .None }
+    .Some(e)
+}
+
+priv fn co_alloc(mut st: MfCodecs1State, bytes: u64, zeroed: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    match MfCodecs1Host.co_task_mem_alloc(bytes, zeroed) {
+        .Handled(p) => p
+        .Unavailable => {
+            let .Some(p) = priv_heap_alloc(mut st, bytes) else { return 0u64 }
+            if zeroed && bytes > 0u64 {
+                if (try port_guest_mem.zero(p, bytes)).is_err() {
+                    priv_heap_free(mut st, p)
+                    return 0u64
+                }
+            }
+            st.task_ptrs.insert(p, bytes)
+            p
+        }
+    }
+}
+
+priv fn co_free(mut st: MfCodecs1State, ptr: u64) needs { port_guest_mem.GuestMemSys, MfCodecs1Host } {
+    if ptr == 0u64 { return }
+    if st.task_mem_free(ptr) { return }
+    let _ = MfCodecs1Host.co_task_mem_free(ptr)
+}
+
+priv fn alloc_bstr_str(mut st: MfCodecs1State, text: str) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    let units = win32_rt_base.utf8_to_utf16_units(text)
+    match MfCodecs1Host.sys_alloc_string_units(units.view_of()) {
+        .Handled(p) => p
+        .Unavailable => {
+            let byte_len = units.len() * 2u64
+            let .Some(total) = checked_add64(byte_len, 6u64) else { return 0u64 }
+            let .Some(raw) = priv_heap_alloc(mut st, total) else { return 0u64 }
+            if !guest_wr_u32(raw, (byte_len & 0xFFFF_FFFFu64).to_u32()) {
+                priv_heap_free(mut st, raw)
+                return 0u64
+            }
+            let bstr = raw + 4u64
+            for i in 0u64..units.len() {
+                if !guest_wr_u16(bstr + i * 2u64, units[i]) {
+                    priv_heap_free(mut st, raw)
+                    return 0u64
+                }
+            }
+            if !guest_wr_u16(bstr + byte_len, 0u16) {
+                priv_heap_free(mut st, raw)
+                return 0u64
+            }
+            st.bstr_ptrs.insert(bstr, byte_len)
+            bstr
+        }
+    }
+}

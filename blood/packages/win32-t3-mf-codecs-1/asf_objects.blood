@@ -1,0 +1,1129 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{mfasfsrcsnk,mfasfsrcsnk/mutual_exclusion}.rs
+// and Wine 11.23 / 12.0-rc2 dlls/mfasfsrcsnk/.
+// Copyright (C) 2022, 2024 Rémi Bernon for CodeWeavers, and the Wine project authors.
+
+/// `mfasfsrcsnk.dll` metadata COM objects: `IMFASFStreamConfig` (43 slots),
+/// `IMFASFProfile` (49 slots), `IMFASFMutualExclusion` (12 slots),
+/// `IMFASFContentInfo` (10 slots), and `presentation_descriptor_from_profile`.
+namespace win32_t3_mf_codecs_1
+
+priv fn try_alloc_inner_attrs(n: u32) -> Result<u64, i32> needs { MfCodecs1Host } {
+    match MfCodecs1Host.mf_create_attributes(n) {
+        .Handled { hr, ptr } => if hr < 0i32 { .Err(hr) } else if ptr == 0u64 { .Err(E_OUTOFMEMORY) } else { .Ok(ptr) }
+        .Unavailable => .Ok(0u64)
+    }
+}
+
+priv fn receive_com_slot0(mut st: MfCodecs1State, obj: u64, slot: u32) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    let .Some(sc) = scratch_alloc(mut st, 8u64) else { return .Err(E_OUTOFMEMORY) }
+    let hr = com_call_hr(mut st, obj, slot, [sc])
+    let out = guest_rd_u64(sc) ?? 0u64
+    scratch_free(mut st, sc)
+    if hr < 0i32 || out == 0u64 {
+        com_release(mut st, out)
+        return .Err(if hr < 0i32 { hr } else { E_FAIL })
+    }
+    .Ok(out)
+}
+
+priv fn release_vec_u64(mut st: MfCodecs1State, move items: Vec<u64>) needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    for i in 0u64..items.len() { com_release(mut st, items[i]) }
+}
+
+// ---------------------------------------------------------------------------
+// `IMFASFStreamConfig` (43 slots; slot 23 uses `xmm2` f64, slot 34 returns `u16`)
+// ---------------------------------------------------------------------------
+
+priv fn alloc_asf_stream_config(mut st: MfCodecs1State, mt: u64, stream_num: u16) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    let .Ok(stype) = attr_get_guid(mut st, mt, MF_MT_MAJOR_TYPE) else { return .Err(MF_E_INVALIDMEDIATYPE) }
+    let cloned_mt = match copy_media_type(mut st, mt) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let attrs = match try_alloc_inner_attrs(4u32) {
+        .Ok(v) => v
+        .Err(hr) => { com_release(mut st, cloned_mt); return .Err(hr) }
+    }
+    let .Some(id) = alloc_obj_id(mut st) else {
+        com_release(mut st, attrs)
+        com_release(mut st, cloned_mt)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let views: [u32; 1] = [VT_ASF_STREAM_CFG]
+    let .Some(base) = alloc_com_header(mut st, KIND_ASF_STREAM_CFG, id, views) else {
+        com_release(mut st, attrs)
+        com_release(mut st, cloned_mt)
+        return .Err(E_OUTOFMEMORY)
+    }
+    st.asf_stream_cfgs.insert(id, AsfStreamConfigObj {
+        base, refs: 1u32, attrs_va: attrs, stream_type: stype, stream_number: stream_num,
+        media_type_va: cloned_mt, payload_extensions: [],
+    })
+    .Ok(base)
+}
+
+priv fn dispatch_asf_stream_cfg_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_STREAM_CFG) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(iid) = read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_IMFATTRIBUTES && iid != IID_IMFASFSTREAMCONFIG {
+                return hr_to_rax(E_NOINTERFACE)
+            }
+            let .Some(o) = st.asf_stream_cfgs.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.refs += 1u32
+            st.asf_stream_cfgs.insert(ce.id, move o)
+            let _ = guest_wr_u64(a.r8, ce.base)
+            hr_to_rax(S_OK)
+        }
+        1u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_STREAM_CFG) else { return 0u64 }
+            let .Some(o) = st.asf_stream_cfgs.remove(ce.id) else { return 0u64 }
+            o.refs += 1u32
+            let r = o.refs.to_u64()
+            st.asf_stream_cfgs.insert(ce.id, move o)
+            r
+        }
+        2u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_STREAM_CFG) else { return 0u64 }
+            let .Some(o) = st.asf_stream_cfgs.remove(ce.id) else { return 0u64 }
+            if o.refs <= 1u32 {
+                let av = o.attrs_va
+                let mt = o.media_type_va
+                free_com_header(mut st, ce.base, 1u32)
+                com_release(mut st, mt)
+                com_release(mut st, av)
+                0u64
+            } else {
+                o.refs -= 1u32
+                let r = o.refs.to_u64()
+                st.asf_stream_cfgs.insert(ce.id, move o)
+                r
+            }
+        }
+        s if s >= 3u32 && s <= 32u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_STREAM_CFG) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.asf_stream_cfgs.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let inner = o.attrs_va
+            com_add_ref(mut st, inner)
+            let hr = forward_attributes_slot(mut st, inner, s, a)
+            com_release(mut st, inner)
+            hr_to_rax(hr)
+        }
+        33u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_STREAM_CFG) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.asf_stream_cfgs.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = write_guid(a.rdx, o.stream_type)
+            hr_to_rax(S_OK)
+        }
+        34u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_STREAM_CFG) else { return 0u64 }
+            let .Some(o) = st.asf_stream_cfgs.get_view(ce.id) else { return 0u64 }
+            o.stream_number.to_u64()
+        }
+        35u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_STREAM_CFG) else { return hr_to_rax(E_INVALIDARG) }
+            let num = a.u16(1u64)
+            if num == 0u16 || num > 127u16 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let .Some(o) = st.asf_stream_cfgs.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.stream_number = num
+            st.asf_stream_cfgs.insert(ce.id, move o)
+            hr_to_rax(S_OK)
+        }
+        36u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_STREAM_CFG) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.asf_stream_cfgs.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            if o.media_type_va == 0u64 { return hr_to_rax(MF_E_NOT_FOUND) }
+            let mt = o.media_type_va
+            com_add_ref(mut st, mt)
+            let _ = guest_wr_u64(a.rdx, mt)
+            hr_to_rax(S_OK)
+        }
+        37u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_STREAM_CFG) else { return hr_to_rax(E_INVALIDARG) }
+            let .Ok(major) = attr_get_guid(mut st, a.rdx, MF_MT_MAJOR_TYPE) else { return hr_to_rax(MF_E_INVALIDMEDIATYPE) }
+            let cloned = match copy_media_type(mut st, a.rdx) { .Ok(v) => v, .Err(hr) => return hr_to_rax(hr) }
+            let old: u64 = 0u64
+            if st.asf_stream_cfgs.remove(ce.id) is .Some(o) {
+                o.stream_type = major
+                old = o.media_type_va
+                o.media_type_va = cloned
+                st.asf_stream_cfgs.insert(ce.id, move o)
+            } else {
+                com_release(mut st, cloned)
+                return hr_to_rax(E_INVALIDARG)
+            }
+            com_release(mut st, old)
+            hr_to_rax(S_OK)
+        }
+        38u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_STREAM_CFG) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.asf_stream_cfgs.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let n = std.num.min(o.payload_extensions.len(), std.u16.MAX.to_u64())
+            let _ = guest_wr_u16(a.rdx, low_u16(n))
+            hr_to_rax(S_OK)
+        }
+        39u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_STREAM_CFG) else { return hr_to_rax(E_INVALIDARG) }
+            let idx = a.u16(1u64).to_u64()
+            let p_guid = a.arg(2u64)
+            let p_dsz = a.arg(3u64)
+            let p_sys = a.arg(4u64)
+            let p_csys = a.arg(5u64)
+            let .Some(o) = st.asf_stream_cfgs.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            if idx >= o.payload_extensions.len() { return hr_to_rax(MF_E_INVALIDINDEX) }
+            let ext = o.payload_extensions[idx]
+            if p_guid != 0u64 { let _ = write_guid(p_guid, ext.ext_type) }
+            if p_dsz != 0u64 { let _ = guest_wr_u16(p_dsz, ext.data_size) }
+            if p_csys != 0u64 {
+                let cap = (guest_rd_u32(p_csys) ?? 0u32).to_u64()
+                let _ = guest_wr_u32(p_csys, low_u32(ext.sys_info.len()))
+                if p_sys != 0u64 {
+                    if cap < ext.sys_info.len() { return hr_to_rax(MF_E_BUFFERTOOSMALL) }
+                    if ext.sys_info.len() > 0u64 { let _ = guest_write_slice(p_sys, ext.sys_info.view_of()) }
+                }
+            }
+            hr_to_rax(S_OK)
+        }
+        40u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_STREAM_CFG) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(g) = read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let dsz = a.u16(2u64)
+            let p_sys = a.r9
+            let c_sys = a.u32(4u64).to_u64()
+            let info: Vec<u8> = if c_sys > 0u64 {
+                if p_sys == 0u64 { return hr_to_rax(E_POINTER) }
+                let .Some(v) = guest_read_vec(p_sys, c_sys) else { return hr_to_rax(E_POINTER) }
+                move v
+            } else {
+                []
+            }
+            let .Some(o) = st.asf_stream_cfgs.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.payload_extensions.push(AsfPayloadExt { ext_type: g, data_size: dsz, sys_info: move info })
+            st.asf_stream_cfgs.insert(ce.id, move o)
+            hr_to_rax(S_OK)
+        }
+        41u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_STREAM_CFG) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.asf_stream_cfgs.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.payload_extensions.clear()
+            st.asf_stream_cfgs.insert(ce.id, move o)
+            hr_to_rax(S_OK)
+        }
+        42u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_STREAM_CFG) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.asf_stream_cfgs.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let stype = o.stream_type
+            let snum = o.stream_number
+            let src_mt = o.media_type_va
+            let src_attrs = o.attrs_va
+            let exts: Vec<AsfPayloadExt> = []
+            for i in 0u64..o.payload_extensions.len() {
+                exts.push(AsfPayloadExt {
+                    ext_type: o.payload_extensions[i].ext_type
+                    data_size: o.payload_extensions[i].data_size
+                    sys_info: vec_clone_u8(o.payload_extensions[i].sys_info.view_of())
+                })
+            }
+            com_add_ref(mut st, src_mt)
+            com_add_ref(mut st, src_attrs)
+            let cmt: u64 = if src_mt != 0u64 {
+                match copy_media_type(mut st, src_mt) {
+                    .Ok(v) => v
+                    .Err(hr) => { com_release(mut st, src_attrs); com_release(mut st, src_mt); return hr_to_rax(hr) }
+                }
+            } else {
+                0u64
+            }
+            com_release(mut st, src_mt)
+            let nattrs = match try_alloc_inner_attrs(4u32) {
+                .Ok(v) => v
+                .Err(hr) => { com_release(mut st, cmt); com_release(mut st, src_attrs); return hr_to_rax(hr) }
+            }
+            if src_attrs != 0u64 && nattrs != 0u64 {
+                let chr = com_call_hr(mut st, src_attrs, 32u32, [nattrs])
+                if chr < 0i32 {
+                    com_release(mut st, nattrs)
+                    com_release(mut st, cmt)
+                    com_release(mut st, src_attrs)
+                    return hr_to_rax(chr)
+                }
+            }
+            com_release(mut st, src_attrs)
+            let .Some(nid) = alloc_obj_id(mut st) else {
+                com_release(mut st, nattrs); com_release(mut st, cmt); return hr_to_rax(E_OUTOFMEMORY)
+            }
+            let views: [u32; 1] = [VT_ASF_STREAM_CFG]
+            let .Some(nbase) = alloc_com_header(mut st, KIND_ASF_STREAM_CFG, nid, views) else {
+                com_release(mut st, nattrs); com_release(mut st, cmt); return hr_to_rax(E_OUTOFMEMORY)
+            }
+            st.asf_stream_cfgs.insert(nid, AsfStreamConfigObj {
+                base: nbase, refs: 1u32, attrs_va: nattrs, stream_type: stype, stream_number: snum,
+                media_type_va: cmt, payload_extensions: move exts,
+            })
+            let _ = guest_wr_u64(a.rdx, nbase)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `IMFASFMutualExclusion` (12 slots)
+// ---------------------------------------------------------------------------
+
+priv fn alloc_asf_mutex(mut st: MfCodecs1State, kind: port_bytes.Guid, move members: Vec<Vec<u16>>) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(id) = alloc_obj_id(mut st) else { return .None }
+    let views: [u32; 1] = [VT_ASF_MUTEX]
+    let .Some(base) = alloc_com_header(mut st, KIND_ASF_MUTEX, id, views) else { return .None }
+    st.asf_mutexes.insert(id, AsfMutexObj { base, refs: 1u32, kind, members: move members })
+    .Some(base)
+}
+
+priv fn dispatch_asf_mutex_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_MUTEX) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(iid) = read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_IMFASFMUTUALEXCLUSION { return hr_to_rax(E_NOINTERFACE) }
+            let .Some(o) = st.asf_mutexes.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.refs += 1u32
+            st.asf_mutexes.insert(ce.id, move o)
+            let _ = guest_wr_u64(a.r8, ce.base)
+            hr_to_rax(S_OK)
+        }
+        1u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_MUTEX) else { return 0u64 }
+            let .Some(o) = st.asf_mutexes.remove(ce.id) else { return 0u64 }
+            o.refs += 1u32
+            let r = o.refs.to_u64()
+            st.asf_mutexes.insert(ce.id, move o)
+            r
+        }
+        2u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_MUTEX) else { return 0u64 }
+            let .Some(o) = st.asf_mutexes.remove(ce.id) else { return 0u64 }
+            if o.refs <= 1u32 { free_com_header(mut st, ce.base, 1u32); 0u64 }
+            else { o.refs -= 1u32; let r = o.refs.to_u64(); st.asf_mutexes.insert(ce.id, move o); r }
+        }
+        3u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_MUTEX) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.asf_mutexes.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = write_guid(a.rdx, o.kind)
+            hr_to_rax(S_OK)
+        }
+        4u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_MUTEX) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(g) = read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let .Some(o) = st.asf_mutexes.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.kind = g
+            st.asf_mutexes.insert(ce.id, move o)
+            hr_to_rax(S_OK)
+        }
+        5u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_MUTEX) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.asf_mutexes.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, low_u32(o.members.len()))
+            hr_to_rax(S_OK)
+        }
+        6u32 => {
+            let p_sz = a.r9
+            if p_sz == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_MUTEX) else { return hr_to_rax(E_INVALIDARG) }
+            let idx = a.u32(1u64).to_u64()
+            let .Some(o) = st.asf_mutexes.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            if idx >= o.members.len() { return hr_to_rax(MF_E_INVALIDINDEX) }
+            let rec = o.members[idx]
+            if a.r8 != 0u64 {
+                let cap = (guest_rd_u32(p_sz) ?? 0u32).to_u64()
+                let n = std.num.min(cap, rec.len())
+                for i in 0u64..n { let _ = guest_wr_u16(a.r8 + i * 2u64, rec[i]) }
+            }
+            let _ = guest_wr_u32(p_sz, low_u32(rec.len()))
+            hr_to_rax(S_OK)
+        }
+        7u32 => {
+            let num = a.u16(2u64)
+            if num < 1u16 || num > 127u16 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_MUTEX) else { return hr_to_rax(E_INVALIDARG) }
+            let idx = a.u32(1u64).to_u64()
+            let .Some(o) = st.asf_mutexes.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let hr = if idx >= o.members.len() {
+                MF_E_INVALIDINDEX
+            } else if o.members[idx].contains(num) {
+                MF_E_INVALIDREQUEST
+            } else {
+                o.members[idx].push(num)
+                S_OK
+            }
+            st.asf_mutexes.insert(ce.id, move o)
+            hr_to_rax(hr)
+        }
+        8u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_MUTEX) else { return hr_to_rax(E_INVALIDARG) }
+            let idx = a.u32(1u64).to_u64()
+            let num = a.u16(2u64)
+            let .Some(o) = st.asf_mutexes.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let hr = if idx >= o.members.len() {
+                MF_E_INVALIDINDEX
+            } else {
+                let old = std.mem.take(mut o.members[idx])
+                let kept: Vec<u16> = []
+                let removed = false
+                for i in 0u64..old.len() {
+                    if !removed && old[i] == num { removed = true } else { kept.push(old[i]) }
+                }
+                o.members[idx] = move kept
+                if removed { S_OK } else { MF_E_INVALIDREQUEST }
+            }
+            st.asf_mutexes.insert(ce.id, move o)
+            hr_to_rax(hr)
+        }
+        9u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_MUTEX) else { return hr_to_rax(E_INVALIDARG) }
+            let idx = a.u32(1u64).to_u64()
+            let .Some(o) = st.asf_mutexes.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            if idx >= o.members.len() { st.asf_mutexes.insert(ce.id, move o); return hr_to_rax(MF_E_INVALIDINDEX) }
+            let old = std.mem.take(mut o.members)
+            let kept: Vec<Vec<u16>> = []
+            let i: u64 = 0u64
+            for r in move old { if i != idx { kept.push(move r) }; i += 1u64 }
+            o.members = move kept
+            st.asf_mutexes.insert(ce.id, move o)
+            hr_to_rax(S_OK)
+        }
+        10u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_MUTEX) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.asf_mutexes.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let len = o.members.len()
+            if len >= std.u32.MAX.to_u64() { st.asf_mutexes.insert(ce.id, move o); return hr_to_rax(E_OUTOFMEMORY) }
+            o.members.push([])
+            st.asf_mutexes.insert(ce.id, move o)
+            let _ = guest_wr_u32(a.rdx, low_u32(len))
+            hr_to_rax(S_OK)
+        }
+        11u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_MUTEX) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.asf_mutexes.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let kind = o.kind
+            let copy: Vec<Vec<u16>> = []
+            for i in 0u64..o.members.len() {
+                let row: Vec<u16> = []
+                for j in 0u64..o.members[i].len() { row.push(o.members[i][j]) }
+                copy.push(move row)
+            }
+            let .Some(va) = alloc_asf_mutex(mut st, kind, move copy) else { return hr_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, va)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `IMFASFProfile` (49 slots; slot 23 uses `xmm2` f64)
+// ---------------------------------------------------------------------------
+
+priv fn alloc_asf_profile(mut st: MfCodecs1State) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    let attrs = match try_alloc_inner_attrs(8u32) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let .Some(id) = alloc_obj_id(mut st) else { com_release(mut st, attrs); return .Err(E_OUTOFMEMORY) }
+    let views: [u32; 1] = [VT_ASF_PROFILE]
+    let .Some(base) = alloc_com_header(mut st, KIND_ASF_PROFILE, id, views) else {
+        com_release(mut st, attrs)
+        return .Err(E_OUTOFMEMORY)
+    }
+    st.asf_profiles.insert(id, AsfProfileObj {
+        base, refs: 1u32, attrs_va: attrs, streams: [], mutex_objects: [], prioritization_va: 0u64,
+    })
+    .Ok(base)
+}
+
+priv fn dispatch_asf_profile_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(iid) = read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_IMFATTRIBUTES && iid != IID_IMFASFPROFILE {
+                return hr_to_rax(E_NOINTERFACE)
+            }
+            let .Some(o) = st.asf_profiles.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.refs += 1u32
+            st.asf_profiles.insert(ce.id, move o)
+            let _ = guest_wr_u64(a.r8, ce.base)
+            hr_to_rax(S_OK)
+        }
+        1u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_PROFILE) else { return 0u64 }
+            let .Some(o) = st.asf_profiles.remove(ce.id) else { return 0u64 }
+            o.refs += 1u32
+            let r = o.refs.to_u64()
+            st.asf_profiles.insert(ce.id, move o)
+            r
+        }
+        2u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_PROFILE) else { return 0u64 }
+            let .Some(o) = st.asf_profiles.remove(ce.id) else { return 0u64 }
+            if o.refs <= 1u32 {
+                let av = o.attrs_va
+                let ss = std.mem.take(mut o.streams)
+                let ms = std.mem.take(mut o.mutex_objects)
+                let pr = o.prioritization_va
+                free_com_header(mut st, ce.base, 1u32)
+                for i in 0u64..ss.len() { com_release(mut st, ss[i].config_va) }
+                release_vec_u64(mut st, move ms)
+                com_release(mut st, pr)
+                com_release(mut st, av)
+                0u64
+            } else {
+                o.refs -= 1u32
+                let r = o.refs.to_u64()
+                st.asf_profiles.insert(ce.id, move o)
+                r
+            }
+        }
+        s if s >= 3u32 && s <= 32u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.asf_profiles.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let inner = o.attrs_va
+            com_add_ref(mut st, inner)
+            let hr = forward_attributes_slot(mut st, inner, s, a)
+            com_release(mut st, inner)
+            hr_to_rax(hr)
+        }
+        33u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.asf_profiles.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, low_u32(o.streams.len()))
+            hr_to_rax(S_OK)
+        }
+        34u32 => {
+            write_null_out(a.r9)
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            let idx = a.u32(1u64).to_u64()
+            let .Some(o) = st.asf_profiles.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            if idx >= o.streams.len() { return hr_to_rax(MF_E_INVALIDINDEX) }
+            let entry = o.streams[idx]
+            if a.r8 != 0u64 { let _ = guest_wr_u16(a.r8, entry.number) }
+            if a.r9 != 0u64 {
+                com_add_ref(mut st, entry.config_va)
+                let _ = guest_wr_u64(a.r9, entry.config_va)
+            }
+            hr_to_rax(S_OK)
+        }
+        35u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            let num = a.u16(1u64)
+            let .Some(o) = st.asf_profiles.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let cfg: u64 = 0u64
+            for i in 0u64..o.streams.len() { if o.streams[i].number == num { cfg = o.streams[i].config_va; break } }
+            if cfg == 0u64 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            com_add_ref(mut st, cfg)
+            let _ = guest_wr_u64(a.r8, cfg)
+            hr_to_rax(S_OK)
+        }
+        36u32 => {
+            let p_stream = a.rdx
+            if p_stream == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            let snum = low_u16(com_call_raw(mut st, p_stream, 34u32, []) ?? 0u64)
+            if snum == 0u16 || snum > 127u16 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            com_add_ref(mut st, p_stream)
+            let old: u64 = 0u64
+            if st.asf_profiles.remove(ce.id) is .Some(o) {
+                let replaced = for i in 0u64..o.streams.len() {
+                    if o.streams[i].number == snum {
+                        old = o.streams[i].config_va
+                        o.streams[i].config_va = p_stream
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !replaced { o.streams.push(AsfProfileStream { number: snum, config_va: p_stream }) }
+                st.asf_profiles.insert(ce.id, move o)
+            } else {
+                com_release(mut st, p_stream)
+                return hr_to_rax(E_INVALIDARG)
+            }
+            com_release(mut st, old)
+            hr_to_rax(S_OK)
+        }
+        37u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            let num = a.u16(1u64)
+            let .Some(o) = st.asf_profiles.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let old_va: u64 = 0u64
+            let kept: Vec<AsfProfileStream> = []
+            for i in 0u64..o.streams.len() {
+                if old_va == 0u64 && o.streams[i].number == num { old_va = o.streams[i].config_va }
+                else { kept.push(o.streams[i]) }
+            }
+            o.streams = move kept
+            st.asf_profiles.insert(ce.id, move o)
+            if old_va == 0u64 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            com_release(mut st, old_va)
+            hr_to_rax(S_OK)
+        }
+        38u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            write_null_out(a.r8)
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.asf_profiles.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let next_num: u16 = 1u16
+            for cand in 1u16..=127u16 {
+                let used = for i in 0u64..o.streams.len() {
+                    if o.streams[i].number == cand { break true }
+                } else {
+                    false
+                }
+                if !used { next_num = cand; break }
+            }
+            match alloc_asf_stream_config(mut st, a.rdx, next_num) {
+                .Ok(p) => { let _ = guest_wr_u64(a.r8, p); hr_to_rax(S_OK) }
+                .Err(hr) => hr_to_rax(hr)
+            }
+        }
+        39u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.asf_profiles.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, low_u32(o.mutex_objects.len()))
+            hr_to_rax(S_OK)
+        }
+        40u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            let idx = a.u32(1u64).to_u64()
+            let .Some(o) = st.asf_profiles.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            if idx >= o.mutex_objects.len() { return hr_to_rax(MF_E_INVALIDINDEX) }
+            let m = o.mutex_objects[idx]
+            com_add_ref(mut st, m)
+            let _ = guest_wr_u64(a.r8, m)
+            hr_to_rax(S_OK)
+        }
+        41u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            com_add_ref(mut st, a.rdx)
+            if st.asf_profiles.remove(ce.id) is .Some(o) {
+                o.mutex_objects.push(a.rdx)
+                st.asf_profiles.insert(ce.id, move o)
+            } else {
+                com_release(mut st, a.rdx)
+                return hr_to_rax(E_INVALIDARG)
+            }
+            hr_to_rax(S_OK)
+        }
+        42u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            let idx = a.u32(1u64).to_u64()
+            let .Some(o) = st.asf_profiles.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let rem = vec_remove_u64(mut o.mutex_objects, idx)
+            st.asf_profiles.insert(ce.id, move o)
+            let .Some(old) = rem else { return hr_to_rax(MF_E_INVALIDINDEX) }
+            com_release(mut st, old)
+            hr_to_rax(S_OK)
+        }
+        43u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            if lookup_com(st, a.rcx, KIND_ASF_PROFILE).is_none() { return hr_to_rax(E_INVALIDARG) }
+            let .Some(va) = alloc_asf_mutex(mut st, GUID_NULL, []) else { return hr_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, va)
+            hr_to_rax(S_OK)
+        }
+        44u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.asf_profiles.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            if o.prioritization_va == 0u64 { return hr_to_rax(MF_E_NOT_FOUND) }
+            let pr = o.prioritization_va
+            com_add_ref(mut st, pr)
+            let _ = guest_wr_u64(a.rdx, pr)
+            hr_to_rax(S_OK)
+        }
+        45u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            com_add_ref(mut st, a.rdx)
+            let old: u64 = 0u64
+            if st.asf_profiles.remove(ce.id) is .Some(o) {
+                old = o.prioritization_va
+                o.prioritization_va = a.rdx
+                st.asf_profiles.insert(ce.id, move o)
+            } else {
+                com_release(mut st, a.rdx)
+                return hr_to_rax(E_INVALIDARG)
+            }
+            com_release(mut st, old)
+            hr_to_rax(S_OK)
+        }
+        46u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.asf_profiles.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let old = o.prioritization_va
+            o.prioritization_va = 0u64
+            st.asf_profiles.insert(ce.id, move o)
+            com_release(mut st, old)
+            hr_to_rax(S_OK)
+        }
+        47u32 => hr_to_rax(E_NOTIMPL)
+        48u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_PROFILE) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.asf_profiles.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let s_snap: Vec<AsfProfileStream> = []
+            for i in 0u64..o.streams.len() { s_snap.push(o.streams[i]) }
+            let m_snap: Vec<u64> = []
+            for i in 0u64..o.mutex_objects.len() { m_snap.push(o.mutex_objects[i]) }
+            let p_snap = o.prioritization_va
+            let a_snap = o.attrs_va
+            for i in 0u64..s_snap.len() { com_add_ref(mut st, s_snap[i].config_va) }
+            for i in 0u64..m_snap.len() { com_add_ref(mut st, m_snap[i]) }
+            com_add_ref(mut st, p_snap)
+            com_add_ref(mut st, a_snap)
+            let new_streams: Vec<AsfProfileStream> = []
+            let new_mutexes: Vec<u64> = []
+            let new_prio: u64 = 0u64
+            let err_hr = S_OK
+            for i in 0u64..s_snap.len() {
+                if err_hr >= 0i32 {
+                    match receive_com_slot0(mut st, s_snap[i].config_va, 42u32) {
+                        .Ok(c) => new_streams.push(AsfProfileStream { number: s_snap[i].number, config_va: c })
+                        .Err(hr) => err_hr = hr
+                    }
+                }
+                com_release(mut st, s_snap[i].config_va)
+            }
+            for i in 0u64..m_snap.len() {
+                if err_hr >= 0i32 {
+                    match receive_com_slot0(mut st, m_snap[i], 11u32) {
+                        .Ok(c) => new_mutexes.push(c)
+                        .Err(hr) => err_hr = hr
+                    }
+                }
+                com_release(mut st, m_snap[i])
+            }
+            if p_snap != 0u64 {
+                if err_hr >= 0i32 {
+                    match receive_com_slot0(mut st, p_snap, 7u32) {
+                        .Ok(c) => new_prio = c
+                        .Err(hr) => err_hr = hr
+                    }
+                }
+                com_release(mut st, p_snap)
+            }
+            if err_hr < 0i32 {
+                com_release(mut st, a_snap)
+                for i in 0u64..new_streams.len() { com_release(mut st, new_streams[i].config_va) }
+                release_vec_u64(mut st, move new_mutexes)
+                com_release(mut st, new_prio)
+                return hr_to_rax(err_hr)
+            }
+            let nattrs = match try_alloc_inner_attrs(8u32) {
+                .Ok(v) => v
+                .Err(hr) => {
+                    com_release(mut st, a_snap)
+                    for i in 0u64..new_streams.len() { com_release(mut st, new_streams[i].config_va) }
+                    release_vec_u64(mut st, move new_mutexes)
+                    com_release(mut st, new_prio)
+                    return hr_to_rax(hr)
+                }
+            }
+            if a_snap != 0u64 && nattrs != 0u64 {
+                let chr = com_call_hr(mut st, a_snap, 32u32, [nattrs])
+                if chr < 0i32 {
+                    com_release(mut st, nattrs)
+                    com_release(mut st, a_snap)
+                    for i in 0u64..new_streams.len() { com_release(mut st, new_streams[i].config_va) }
+                    release_vec_u64(mut st, move new_mutexes)
+                    com_release(mut st, new_prio)
+                    return hr_to_rax(chr)
+                }
+            }
+            com_release(mut st, a_snap)
+            let .Some(nid) = alloc_obj_id(mut st) else {
+                com_release(mut st, nattrs)
+                for i in 0u64..new_streams.len() { com_release(mut st, new_streams[i].config_va) }
+                release_vec_u64(mut st, move new_mutexes)
+                com_release(mut st, new_prio)
+                return hr_to_rax(E_OUTOFMEMORY)
+            }
+            let views: [u32; 1] = [VT_ASF_PROFILE]
+            let .Some(nbase) = alloc_com_header(mut st, KIND_ASF_PROFILE, nid, views) else {
+                com_release(mut st, nattrs)
+                for i in 0u64..new_streams.len() { com_release(mut st, new_streams[i].config_va) }
+                release_vec_u64(mut st, move new_mutexes)
+                com_release(mut st, new_prio)
+                return hr_to_rax(E_OUTOFMEMORY)
+            }
+            st.asf_profiles.insert(nid, AsfProfileObj {
+                base: nbase, refs: 1u32, attrs_va: nattrs, streams: move new_streams,
+                mutex_objects: move new_mutexes, prioritization_va: new_prio,
+            })
+            let _ = guest_wr_u64(a.rdx, nbase)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `IMFASFContentInfo` (10 slots) & Profile <-> PresentationDescriptor
+// ---------------------------------------------------------------------------
+
+priv fn create_asf_content_info_raw(mut st: MfCodecs1State) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    let fid = new_v4_guid()
+    let .Some(id) = alloc_obj_id(mut st) else { return .Err(E_OUTOFMEMORY) }
+    let views: [u32; 1] = [VT_ASF_CONTENT_INFO]
+    let .Some(base) = alloc_com_header(mut st, KIND_ASF_CONTENT_INFO, id, views) else { return .Err(E_OUTOFMEMORY) }
+    st.asf_content_infos.insert(id, AsfContentInfoObj {
+        base, refs: 1u32, file_id: fid,
+        stats: AsfStats { packets: 0u64, duration: 0u64, max_bitrate: 0u32 },
+        properties: [], header_info: .None, raw_header: [], pending: .None,
+        parsing: false, index: .None, profile_va: 0u64, packet_size: ASF_DEFAULT_PACKET_SIZE.to_u32(),
+    })
+    .Ok(base)
+}
+
+priv fn build_profile_from_asf_info(mut st: MfCodecs1State, info: AsfHeaderInfo) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    let prof = match alloc_asf_profile(mut st) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let mask = StreamMask { lo: 0u64, hi: 0u64 }
+    for i in 0u64..info.streams.len() {
+        let s = info.streams[i]
+        if s.stream_number < 1u16 || s.stream_number > 127u16 || mask.contains(s.stream_number) {
+            com_release(mut st, prof)
+            return .Err(MF_E_INVALIDSTREAMNUMBER)
+        }
+        mask = mask.set(s.stream_number)
+        let mt = match unwrap_host_ptr(MfCodecs1Host.mf_create_media_type()) {
+            .Ok(v) => v
+            .Err(hr) => { com_release(mut st, prof); return .Err(hr) }
+        }
+        let ihr = if s.stream_type == ASF_AUDIO_MEDIA {
+            unwrap_host_hr(MfCodecs1Host.mf_init_media_type_from_wfx(mt, s.type_specific_data.view_of()))
+        } else if s.stream_type == ASF_VIDEO_MEDIA {
+            asf_init_video(mt, s.type_specific_data.view_of())
+        } else {
+            attr_set_guid(mut st, mt, MF_MT_MAJOR_TYPE, s.stream_type)
+        }
+        if ihr < 0i32 { com_release(mut st, mt); com_release(mut st, prof); return .Err(ihr) }
+        let cfg = match alloc_asf_stream_config(mut st, mt, s.stream_number) {
+            .Ok(v) => v
+            .Err(hr) => { com_release(mut st, mt); com_release(mut st, prof); return .Err(hr) }
+        }
+        com_release(mut st, mt)
+        let shr = com_call_hr(mut st, prof, 36u32, [cfg])
+        com_release(mut st, cfg)
+        if shr < 0i32 { com_release(mut st, prof); return .Err(shr) }
+    }
+    .Ok(prof)
+}
+
+/// Convert an `IMFASFProfile*` into an `IMFPresentationDescriptor*`.
+pub fn presentation_descriptor_from_profile(
+    mut st: MfCodecs1State,
+    profile: u64,
+    pp_pd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs1Host } {
+    if profile == 0u64 || pp_pd == 0u64 { return E_POINTER }
+    write_null_out(pp_pd)
+    let .Some(sc) = scratch_alloc(mut st, 16u64) else { return E_OUTOFMEMORY }
+    let chr = com_call_hr(mut st, profile, 33u32, [sc])
+    let count = guest_rd_u32(sc) ?? 0u32
+    if chr < 0i32 { scratch_free(mut st, sc); return chr }
+    if count > 127u32 { scratch_free(mut st, sc); return MF_E_INVALIDSTREAMNUMBER }
+    let descs: Vec<u64> = []
+    let ids = StreamMask { lo: 0u64, hi: 0u64 }
+    for i in 0u64..count.to_u64() {
+        let _ = guest_wr_u16(sc + 4u64, 0u16)
+        let _ = guest_wr_u64(sc + 8u64, 0u64)
+        let ghr = com_call_hr(mut st, profile, 34u32, [i, sc + 4u64, sc + 8u64])
+        let num = guest_rd_u16(sc + 4u64) ?? 0u16
+        let cfg = guest_rd_u64(sc + 8u64) ?? 0u64
+        if ghr < 0i32 || cfg == 0u64 {
+            com_release(mut st, cfg); scratch_free(mut st, sc); release_vec_u64(mut st, move descs)
+            return if ghr < 0i32 { ghr } else { E_FAIL }
+        }
+        if num < 1u16 || num > 127u16 || ids.contains(num) {
+            com_release(mut st, cfg); scratch_free(mut st, sc); release_vec_u64(mut st, move descs)
+            return MF_E_INVALIDSTREAMNUMBER
+        }
+        ids = ids.set(num)
+        let mt = match receive_com_slot0(mut st, cfg, 36u32) {
+            .Ok(v) => v
+            .Err(hr) => { com_release(mut st, cfg); scratch_free(mut st, sc); release_vec_u64(mut st, move descs); return hr }
+        }
+        com_release(mut st, cfg)
+        let sd = match unwrap_host_ptr(MfCodecs1Host.mf_create_stream_descriptor(num.to_u32(), mt)) {
+            .Ok(v) => v
+            .Err(hr) => { com_release(mut st, mt); scratch_free(mut st, sc); release_vec_u64(mut st, move descs); return hr }
+        }
+        let handler = match receive_com_slot0(mut st, sd, 34u32) {
+            .Ok(v) => v
+            .Err(hr) => { com_release(mut st, sd); com_release(mut st, mt); scratch_free(mut st, sc); release_vec_u64(mut st, move descs); return hr }
+        }
+        let shr = com_call_hr(mut st, handler, 6u32, [mt])
+        com_release(mut st, handler)
+        com_release(mut st, mt)
+        if shr < 0i32 { com_release(mut st, sd); scratch_free(mut st, sc); release_vec_u64(mut st, move descs); return shr }
+        descs.push(sd)
+    }
+    scratch_free(mut st, sc)
+    let res = unwrap_host_ptr(MfCodecs1Host.mf_create_presentation_descriptor(descs.view_of()))
+    release_vec_u64(mut st, move descs)
+    match res {
+        .Ok(pd) => { let _ = guest_wr_u64(pp_pd, pd); S_OK }
+        .Err(hr) => hr
+    }
+}
+
+priv fn serialize_content_info_header(mut st: MfCodecs1State, ce: ComEntry) -> Result<Vec<u8>, i32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    let .Some(ci) = st.asf_content_infos.get_view(ce.id) else { return .Err(E_INVALIDARG) }
+    if ci.header_info.is_some() && ci.raw_header.len() > 0u64 {
+        return .Ok(vec_clone_u8(ci.raw_header.view_of()))
+    }
+    if ci.profile_va == 0u64 { return .Err(MF_E_INVALIDREQUEST) }
+    let prof = ci.profile_va
+    let fid = ci.file_id
+    let psz = ci.packet_size
+    let stats = ci.stats
+    let idx_opt: Option<AsfEncodedIndex> = match ci.index {
+        .Some(e) => .Some(encoded_index_clone(e))
+        .None => .None
+    }
+    com_add_ref(mut st, prof)
+    let built = asf_header_from_profile(mut st, prof, fid, psz, stats)
+    com_release(mut st, prof)
+    let b = match move built { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+    if idx_opt is .Some(enc) {
+        let hr = encoded_add_parameters(enc, mut b.header)
+        if hr < 0i32 { return .Err(hr) }
+    }
+    if b.header.len() > ASF_MAX_HEADER_SIZE { return .Err(MF_E_ASF_INVALIDDATA) }
+    slice_push_all(mut b.header, b.data, 0u64, ASF_DATA_HEADER_SIZE)
+    .Ok(move b.header)
+}
+
+priv fn ci_set_profile_inner(mut st: MfCodecs1State, ci_va: u64, profile_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    if profile_va == 0u64 { return E_POINTER }
+    let .Some(ce) = lookup_com(st, ci_va, KIND_ASF_CONTENT_INFO) else { return E_INVALIDARG }
+    let retained = match receive_com_slot0(mut st, profile_va, 48u32) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let fid = new_v4_guid()
+    let .Some(ci) = st.asf_content_infos.remove(ce.id) else {
+        com_release(mut st, retained)
+        return E_INVALIDARG
+    }
+    if ci.parsing {
+        st.asf_content_infos.insert(ce.id, move ci)
+        com_release(mut st, retained)
+        return MF_E_NOTACCEPTING
+    }
+    ci.raw_header.clear()
+    ci.header_info = .None
+    ci.index = .None
+    ci.stats = AsfStats { packets: 0u64, duration: 0u64, max_bitrate: 0u32 }
+    ci.file_id = fid
+    let old_prof = ci.profile_va
+    ci.profile_va = retained
+    let old_pend = std.mem.take(mut ci.pending)
+    st.asf_content_infos.insert(ce.id, move ci)
+    com_release(mut st, old_prof)
+    if move old_pend is .Some(p) { release_vec_u64(mut st, move p.pins) }
+    S_OK
+}
+
+priv fn dispatch_asf_content_info_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_CONTENT_INFO) else { return hr_to_rax(E_INVALIDARG) }
+            if iid != IID_IUNKNOWN && iid != IID_IMFASFCONTENTINFO { return hr_to_rax(E_NOINTERFACE) }
+            let .Some(o) = st.asf_content_infos.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            o.refs += 1u32
+            st.asf_content_infos.insert(ce.id, move o)
+            let _ = guest_wr_u64(a.r8, ce.base)
+            hr_to_rax(S_OK)
+        }
+        1u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_CONTENT_INFO) else { return 0u64 }
+            let .Some(o) = st.asf_content_infos.remove(ce.id) else { return 0u64 }
+            o.refs += 1u32
+            let r = o.refs.to_u64()
+            st.asf_content_infos.insert(ce.id, move o)
+            r
+        }
+        2u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_CONTENT_INFO) else { return 0u64 }
+            let .Some(o) = st.asf_content_infos.remove(ce.id) else { return 0u64 }
+            if o.refs <= 1u32 {
+                let props = std.mem.take(mut o.properties)
+                let pend = std.mem.take(mut o.pending)
+                let prof = o.profile_va
+                free_com_header(mut st, ce.base, 1u32)
+                for i in 0u64..props.len() { com_release(mut st, props[i].store_va) }
+                if move pend is .Some(p) { release_vec_u64(mut st, move p.pins) }
+                com_release(mut st, prof)
+                0u64
+            } else {
+                o.refs -= 1u32
+                let r = o.refs.to_u64()
+                st.asf_content_infos.insert(ce.id, move o)
+                r
+            }
+        }
+        3u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            if lookup_com(st, a.rcx, KIND_ASF_CONTENT_INFO).is_none() { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let bytes = match read_buffer_prefix(mut st, a.rdx, ASF_OBJECT_HEADER_SIZE) {
+                .Ok(v) => move v
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            match header_input_size(bytes.view_of()) {
+                .Ok(sz) => { let _ = guest_wr_u64(a.r8, sz); hr_to_rax(S_OK) }
+                .Err(hr) => hr_to_rax(hr)
+            }
+        }
+        4u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_CONTENT_INFO) else { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            hr_to_rax(asf_header_input_parse(mut st, ce, a.rdx, a.r8))
+        }
+        5u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_CONTENT_INFO) else { return hr_to_rax(E_INVALIDARG) }
+            let bytes = match serialize_content_info_header(mut st, ce) {
+                .Ok(v) => move v
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            let _ = guest_wr_u32(a.r8, low_u32(bytes.len()))
+            if a.rdx == 0u64 { return hr_to_rax(S_OK) }
+            hr_to_rax(write_buffer_bytes(mut st, a.rdx, bytes.view_of()))
+        }
+        6u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_CONTENT_INFO) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(ci) = st.asf_content_infos.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            if ci.profile_va == 0u64 { return hr_to_rax(MF_E_NOT_INITIALIZED) }
+            let prof = ci.profile_va
+            com_add_ref(mut st, prof)
+            let res = receive_com_slot0(mut st, prof, 48u32)
+            com_release(mut st, prof)
+            match res {
+                .Ok(copy) => { let _ = guest_wr_u64(a.rdx, copy); hr_to_rax(S_OK) }
+                .Err(hr) => hr_to_rax(hr)
+            }
+        }
+        7u32 => hr_to_rax(ci_set_profile_inner(mut st, a.rcx, a.rdx))
+        8u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_CONTENT_INFO) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(ci) = st.asf_content_infos.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            if ci.profile_va == 0u64 { return hr_to_rax(MF_E_NOT_INITIALIZED) }
+            let prof = ci.profile_va
+            com_add_ref(mut st, prof)
+            let hr = presentation_descriptor_from_profile(mut st, prof, a.rdx)
+            com_release(mut st, prof)
+            hr_to_rax(hr)
+        }
+        9u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_CONTENT_INFO) else { return hr_to_rax(E_INVALIDARG) }
+            let stream = a.u16(1u64)
+            if stream > 127u16 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let .Some(ci) = st.asf_content_infos.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let existing: u64 = 0u64
+            for i in 0u64..ci.properties.len() {
+                if ci.properties[i].stream == stream { existing = ci.properties[i].store_va; break }
+            }
+            if existing != 0u64 {
+                com_add_ref(mut st, existing)
+                let _ = guest_wr_u64(a.r8, existing)
+                return hr_to_rax(S_OK)
+            }
+            let fresh = match unwrap_host_ptr(MfCodecs1Host.ps_create_memory_property_store(IID_IPROPERTYSTORE)) {
+                .Ok(v) => v
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            let chosen = fresh
+            let unused: u64 = 0u64
+            if st.asf_content_infos.remove(ce.id) is .Some(ci2) {
+                let found: u64 = 0u64
+                for i in 0u64..ci2.properties.len() {
+                    if ci2.properties[i].stream == stream { found = ci2.properties[i].store_va; break }
+                }
+                if found != 0u64 {
+                    chosen = found
+                    unused = fresh
+                } else {
+                    ci2.properties.push(AsfPropStoreEntry { stream, store_va: fresh })
+                }
+                st.asf_content_infos.insert(ce.id, move ci2)
+            } else {
+                com_release(mut st, fresh)
+                return hr_to_rax(E_INVALIDARG)
+            }
+            com_add_ref(mut st, chosen)
+            com_release(mut st, unused)
+            let _ = guest_wr_u64(a.r8, chosen)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}

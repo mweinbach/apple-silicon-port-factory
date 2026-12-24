@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{mfasfsrcsnk,mfmp4srcsnk,msdmo,
+// msmpeg2vdec,msvproc,wmp}.rs and Wine 11.23 / 12.0-rc2 dlls/{mfasfsrcsnk,
+// mfmp4srcsnk,msdmo,msmpeg2vdec,msvproc,wmp}/.
+// Copyright (C) 2001 John R. Sheets (for CodeWeavers),
+// Copyright (C) 2003 Michael Günnewig and CodeWeavers Inc. (Ulrich Czekalla),
+// Copyright (C) 2006, 2014 Jacek Caban for CodeWeavers,
+// Copyright (C) 2022, 2024 Rémi Bernon for CodeWeavers,
+// and the Wine project authors.
+
+/// Decoupled fail-closed host service contract (`MfCodecs1Host`, default
+/// `MfCodecs1Host.Unavailable`) bridging `win32_t3_mf_codecs_1` to guest COM
+/// invocation, `CoTaskMem` / `BSTR` / `propsys`, `mfplat` factories and format
+/// helpers, `win32-mfreadwrite-ext` `Mp4Sink`, `mf` source/handler helpers,
+/// and the platform H.264 decoder (Apple VideoToolbox).
+namespace win32_t3_mf_codecs_1
+
+/// Compressed elementary audio sink kind shared with `win32-mf-core`.
+@derive(Copy, Eq, Show)
+pub enum AudioSinkKind {
+    Ac3
+    Adts
+}
+
+/// Container muxer mode mirroring `win32_mfreadwrite_ext.Mp4Mode`.
+@derive(Copy, Eq, Show)
+pub enum Mp4Mode {
+    File
+    Fragmented
+    ThreeGp
+}
+
+/// Distinguishes a host-handled allocation (`0` = OOM) from an unwired host.
+@derive(Copy, Eq, Show)
+pub enum HostPtrResult {
+    Handled(u64)
+    Unavailable
+}
+
+/// Distinguishes a host-handled `HRESULT` from an unwired host.
+@derive(Copy, Eq, Show)
+pub enum HostI32Result {
+    Handled(i32)
+    Unavailable
+}
+
+/// Distinguishes a host-handled `(HRESULT, ptr)` from an unwired host.
+@derive(Copy, Eq, Show)
+pub enum HostI32PtrResult {
+    Handled { pub hr: i32, pub ptr: u64 }
+    Unavailable
+}
+
+/// Distinguishes a host-handled `(HRESULT, u32)` from an unwired host.
+@derive(Copy, Eq, Show)
+pub enum HostI32U32Result {
+    Handled { pub hr: i32, pub value: u32 }
+    Unavailable
+}
+
+/// Distinguishes a host-handled `(HRESULT, u64)` from an unwired host.
+@derive(Copy, Eq, Show)
+pub enum HostI32U64Result {
+    Handled { pub hr: i32, pub value: u64 }
+    Unavailable
+}
+
+/// Result of `h264_decoder_decode_avcc`.
+pub struct HostH264Frame {
+    pub width: u32
+    pub height: u32
+    pub y: Vec<u8>
+    pub u: Vec<u8>
+    pub v: Vec<u8>
+    pub timestamp: Option<i64>
+    pub duration: Option<i64>
+}
+
+pub enum HostH264DecodeResult {
+    Ok(Vec<HostH264Frame>)
+    Err(i32)
+    Unavailable
+}
+
+/// Byte span `(physical_offset, length)` inside an ASF byte stream.
+@derive(Copy, Eq, Show)
+pub struct PayloadSpan {
+    pub offset: u64
+    pub length: u64
+}
+
+/// One indexed media sample passed to `mf_open_indexed_stream`.
+@derive(Copy, Eq, Show)
+pub struct AsfIndexedSample {
+    pub offset: u64
+    pub size: u32
+    pub pts: i64
+    pub dts: i64
+    pub duration: i64
+    pub clean: bool
+}
+
+/// One indexed track passed to `mf_open_indexed_stream`.
+pub struct AsfIndexedTrack {
+    pub id: u32
+    pub media_type_va: u64
+    pub samples: Vec<AsfIndexedSample>
+}
+
+/// Host hook service for `win32_t3_mf_codecs_1`. Default `.Unavailable` fails closed.
+pub service MfCodecs1Host default MfCodecs1Host.Unavailable {
+    // Guest memory safety & Win64 callback invocation (up to 10 args)
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn is_callable(fn_va: u64) -> bool
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+    fn call_guest_xmm2(fn_va: u64, args: [u64], xmm2: u64) -> Option<u64>
+
+    // Allocators (`ole32` CoTaskMem, `oleaut32` BSTR)
+    fn co_task_mem_alloc(bytes: u64, zeroed: bool) -> HostPtrResult
+    fn co_task_mem_free(ptr: u64) -> bool
+    fn sys_alloc_string_units(units: [u16]) -> HostPtrResult
+
+    // `propsys` & GUID generation
+    fn ps_create_memory_property_store(riid: port_bytes.Guid) -> HostI32PtrResult
+    fn new_guid() -> Option<port_bytes.Guid>
+
+    // `mfplat` COM & format helpers
+    fn mf_create_attributes(initial_size: u32) -> HostI32PtrResult
+    fn mf_create_media_type() -> HostI32PtrResult
+    fn mf_create_event_queue() -> HostI32PtrResult
+    fn mf_create_memory_buffer(max_len: u32) -> HostI32PtrResult
+    fn mf_create_sample() -> HostI32PtrResult
+    fn mf_create_stream_descriptor(stream_id: u32, media_type_va: u64) -> HostI32PtrResult
+    fn mf_create_presentation_descriptor(stream_descs: [u64]) -> HostI32PtrResult
+    fn mf_create_async_result(obj_va: u64, cb_va: u64, state_va: u64) -> HostI32PtrResult
+    fn mf_put_work_item_ex(queue_id: u32, result_va: u64) -> HostI32Result
+    fn mf_calculate_image_size(subtype: port_bytes.Guid, width: u32, height: u32) -> HostI32U32Result
+    fn mf_init_media_type_from_wfx(mt_va: u64, wfx: [u8]) -> HostI32Result
+    fn mf_create_wfx_from_media_type(mt_va: u64, flags: u32) -> Result<Vec<u8>, i32>
+    fn mf_init_am_media_type_from_media_type(mt_va: u64, format_type: port_bytes.Guid, am_out_va: u64) -> HostI32Result
+    fn mf_init_media_type_from_vih(mt_va: u64, vih: [u8]) -> HostI32Result
+    fn mf_create_payload_byte_stream(parent_va: u64, spans: [PayloadSpan]) -> HostI32PtrResult
+
+    // `mf` source / handler helpers
+    fn mf_open_indexed_stream(stream_va: u64, mime: str, length: u64, tracks: [AsfIndexedTrack]) -> HostI32PtrResult
+    fn mf_open_mp4_stream(stream_va: u64) -> HostI32PtrResult
+
+    // `win32-mfreadwrite-ext` standalone `Mp4Sink`
+    fn mp4_sink_open(stream_va: u64, mode: Mp4Mode, type_vas: [u64]) -> HostI32U32Result
+    fn mp4_sink_started(sink_id: u32) -> bool
+    fn mp4_sink_sample(sink_id: u32, index: u64, sample_va: u64, bytes: [u8]) -> HostI32U64Result
+    fn mp4_sink_finalize(sink_id: u32) -> HostI32Result
+    fn mp4_sink_close(sink_id: u32)
+
+    // Platform H.264 decoder (Apple VideoToolbox on macOS/iOS)
+    fn h264_decoder_open() -> Option<u32>
+    fn h264_decoder_configure(handle: u32, sps: [u8], pps: [u8]) -> HostI32Result
+    fn h264_decoder_decode_avcc(
+        handle: u32,
+        avcc_au: [u8],
+        timestamp: Option<i64>,
+        duration: Option<i64>,
+    ) -> HostH264DecodeResult
+    fn h264_decoder_drain(handle: u32) -> Vec<HostH264Frame>
+    fn h264_decoder_flush(handle: u32)
+    fn h264_decoder_close(handle: u32)
+}
+
+/// Fail-closed default `MfCodecs1Host` layer when no external host is wired.
+pub layer MfCodecs1Host.Unavailable: MfCodecs1Host {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_span(addr, len) }
+    fn is_callable(_fn_va: u64) -> bool { false }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+    fn call_guest_xmm2(_fn_va: u64, _args: [u64], _xmm2: u64) -> Option<u64> { .None }
+
+    fn co_task_mem_alloc(_bytes: u64, _zeroed: bool) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn sys_alloc_string_units(_units: [u16]) -> HostPtrResult { .Unavailable }
+
+    fn ps_create_memory_property_store(_riid: port_bytes.Guid) -> HostI32PtrResult { .Unavailable }
+    fn new_guid() -> Option<port_bytes.Guid> { .None }
+
+    fn mf_create_attributes(_initial_size: u32) -> HostI32PtrResult { .Unavailable }
+    fn mf_create_media_type() -> HostI32PtrResult { .Unavailable }
+    fn mf_create_event_queue() -> HostI32PtrResult { .Unavailable }
+    fn mf_create_memory_buffer(_max_len: u32) -> HostI32PtrResult { .Unavailable }
+    fn mf_create_sample() -> HostI32PtrResult { .Unavailable }
+    fn mf_create_stream_descriptor(_stream_id: u32, _media_type_va: u64) -> HostI32PtrResult { .Unavailable }
+    fn mf_create_presentation_descriptor(_stream_descs: [u64]) -> HostI32PtrResult { .Unavailable }
+    fn mf_create_async_result(_obj_va: u64, _cb_va: u64, _state_va: u64) -> HostI32PtrResult { .Unavailable }
+    fn mf_put_work_item_ex(_queue_id: u32, _result_va: u64) -> HostI32Result { .Unavailable }
+    fn mf_calculate_image_size(_subtype: port_bytes.Guid, _width: u32, _height: u32) -> HostI32U32Result { .Unavailable }
+    fn mf_init_media_type_from_wfx(_mt_va: u64, _wfx: [u8]) -> HostI32Result { .Unavailable }
+    fn mf_create_wfx_from_media_type(_mt_va: u64, _flags: u32) -> Result<Vec<u8>, i32> { .Err(E_NOTIMPL) }
+    fn mf_init_am_media_type_from_media_type(_mt_va: u64, _format_type: port_bytes.Guid, _am_out_va: u64) -> HostI32Result { .Unavailable }
+    fn mf_init_media_type_from_vih(_mt_va: u64, _vih: [u8]) -> HostI32Result { .Unavailable }
+    fn mf_create_payload_byte_stream(_parent_va: u64, _spans: [PayloadSpan]) -> HostI32PtrResult { .Unavailable }
+
+    fn mf_open_indexed_stream(_stream_va: u64, _mime: str, _length: u64, _tracks: [AsfIndexedTrack]) -> HostI32PtrResult { .Unavailable }
+    fn mf_open_mp4_stream(_stream_va: u64) -> HostI32PtrResult { .Unavailable }
+
+    fn mp4_sink_open(_stream_va: u64, _mode: Mp4Mode, _type_vas: [u64]) -> HostI32U32Result { .Unavailable }
+    fn mp4_sink_started(_sink_id: u32) -> bool { false }
+    fn mp4_sink_sample(_sink_id: u32, _index: u64, _sample_va: u64, _bytes: [u8]) -> HostI32U64Result { .Unavailable }
+    fn mp4_sink_finalize(_sink_id: u32) -> HostI32Result { .Unavailable }
+    fn mp4_sink_close(_sink_id: u32) {}
+
+    fn h264_decoder_open() -> Option<u32> { .None }
+    fn h264_decoder_configure(_handle: u32, _sps: [u8], _pps: [u8]) -> HostI32Result { .Unavailable }
+    fn h264_decoder_decode_avcc(
+        _handle: u32,
+        _avcc_au: [u8],
+        _timestamp: Option<i64>,
+        _duration: Option<i64>,
+    ) -> HostH264DecodeResult { .Unavailable }
+    fn h264_decoder_drain(_handle: u32) -> Vec<HostH264Frame> { [] }
+    fn h264_decoder_flush(_handle: u32) {}
+    fn h264_decoder_close(_handle: u32) {}
+}

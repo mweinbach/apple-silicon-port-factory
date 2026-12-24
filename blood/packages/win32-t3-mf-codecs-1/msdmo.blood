@@ -1,0 +1,701 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msdmo.rs and Wine 11.23 / 12.0-rc2
+// dlls/msdmo/{dmort,dmoreg}.c.
+// Copyright (C) 2003 Michael Günnewig and CodeWeavers Inc. (Ulrich Czekalla)
+// and the Wine project authors.
+
+/// `msdmo.dll`: DirectX Media Object (DMO) runtime (`Mo*`), registration
+/// catalog (`DMORegister`/`DMOUnregister`/`DMOGetName`/`DMOGetTypes`/`DMOEnum`),
+/// GUID formatting (`DMOGuidToStr{A,W}`/`DMOStrToGuid{A,W}`), and `IEnumDMO`.
+namespace win32_t3_mf_codecs_1
+
+priv fn bytes16_lt(a: [u8; 16], b: [u8; 16]) -> bool {
+    for i in 0u64..16u64 {
+        if a[i] < b[i] { return true }
+        if a[i] > b[i] { return false }
+    }
+    false
+}
+
+priv fn make_pcm_float_types() -> Vec<DmoPartialType> {
+    let v: Vec<DmoPartialType> = []
+    v.push(DmoPartialType { major: MF_MEDIA_TYPE_AUDIO, subtype: MF_AUDIO_FORMAT_PCM })
+    v.push(DmoPartialType { major: MF_MEDIA_TYPE_AUDIO, subtype: MF_AUDIO_FORMAT_FLOAT })
+    move v
+}
+
+priv fn push_dmo_sorted(mut entries: Vec<DmoEntry>, move item: DmoEntry) {
+    let key = item.key_bytes
+    let n = entries.len()
+    let pos = n
+    for i in 0u64..n {
+        if bytes16_lt(key, entries[i].key_bytes) {
+            pos = i
+            break
+        }
+    }
+    let pending: Option<DmoEntry> = .Some(move item)
+    let old = std.mem.take(mut entries)
+    let out = Vec.with_capacity<DmoEntry>(n + 1u64)
+    let idx: u64 = 0u64
+    for e in move old {
+        if idx == pos {
+            if std.mem.take(mut pending) is .Some(it) { out.push(move it) }
+        }
+        out.push(move e)
+        idx += 1u64
+    }
+    if std.mem.take(mut pending) is .Some(it) { out.push(move it) }
+    entries = move out
+}
+
+priv fn add_builtin_dmo(mut st: MfCodecs1State, name: str, clsid: port_bytes.Guid) {
+    let cats: Vec<port_bytes.Guid> = []
+    cats.push(DMOCATEGORY_AUDIO_EFFECT)
+    let entry = DmoEntry {
+        clsid
+        key_bytes: clsid.to_le_bytes()
+        name: name.clone()
+        categories: move cats
+        keyed: false
+        in_types: make_pcm_float_types()
+        out_types: make_pcm_float_types()
+    }
+    push_dmo_sorted(mut st.dmo_entries, move entry)
+}
+
+priv fn ensure_dmo_registry(mut st: MfCodecs1State) {
+    if st.dmo_initialized { return }
+    st.dmo_initialized = true
+    add_builtin_dmo(mut st, "Resampler DMO", CLSID_RESAMPLER_DMO)
+    add_builtin_dmo(mut st, "DirectSound Chorus DMO", CLSID_DSOUND_CHORUS_DMO)
+    add_builtin_dmo(mut st, "DirectSound Compressor DMO", CLSID_DSOUND_COMPRESSOR_DMO)
+    add_builtin_dmo(mut st, "DirectSound Distortion DMO", CLSID_DSOUND_DISTORTION_DMO)
+    add_builtin_dmo(mut st, "DirectSound Echo DMO", CLSID_DSOUND_ECHO_DMO)
+    add_builtin_dmo(mut st, "DirectSound Flanger DMO", CLSID_DSOUND_FLANGER_DMO)
+    add_builtin_dmo(mut st, "DirectSound Gargle DMO", CLSID_DSOUND_GARGLE_DMO)
+    add_builtin_dmo(mut st, "DirectSound ParamEq DMO", CLSID_DSOUND_PARAMEQ_DMO)
+    add_builtin_dmo(mut st, "DirectSound WavesReverb DMO", CLSID_DSOUND_WAVESREVERB_DMO)
+    add_builtin_dmo(mut st, "DirectSound I3DL2Reverb DMO", CLSID_DSOUND_I3DL2REVERB_DMO)
+}
+
+priv fn partial_type_matches(a: DmoPartialType, b: DmoPartialType) -> bool {
+    let type_ok = a.major == b.major || a.major == GUID_NULL || b.major == GUID_NULL
+    let sub_ok = a.subtype == b.subtype || a.subtype == GUID_NULL || b.subtype == GUID_NULL
+    type_ok && sub_ok
+}
+
+priv fn any_types_match(a: [DmoPartialType], b: [DmoPartialType]) -> bool {
+    for i in 0u64..a.len() {
+        for j in 0u64..b.len() {
+            if partial_type_matches(a[i], b[j]) { return true }
+        }
+    }
+    false
+}
+
+priv fn read_partial_types(ptr: u64, count: u32) -> Result<Vec<DmoPartialType>, i32> needs {
+    port_guest_mem.GuestMemSys
+} {
+    if count == 0u32 { return .Ok([]) }
+    if ptr == 0u64 { return .Err(E_POINTER) }
+    if checked_mul32(count, DMO_PARTIAL_MEDIA_TYPE_SIZE.to_u32()).is_none() {
+        return .Err(E_INVALIDARG)
+    }
+    let n = count.to_u64()
+    let .Some(total) = checked_mul64(n, DMO_PARTIAL_MEDIA_TYPE_SIZE) else { return .Err(E_INVALIDARG) }
+    if checked_add64(ptr, total).is_none() { return .Err(E_POINTER) }
+    let out = Vec.with_capacity<DmoPartialType>(n)
+    for i in 0u64..n {
+        let base = ptr + i * DMO_PARTIAL_MEDIA_TYPE_SIZE
+        let .Some(major) = read_guid(base) else { return .Err(E_POINTER) }
+        let .Some(subtype) = read_guid(base + 16u64) else { return .Err(E_POINTER) }
+        out.push(DmoPartialType { major, subtype })
+    }
+    .Ok(move out)
+}
+
+priv fn write_partial_type(addr: u64, ty: DmoPartialType) -> bool needs { port_guest_mem.GuestMemSys } {
+    write_guid(addr, ty.major) && write_guid(addr + 16u64, ty.subtype)
+}
+
+priv fn hex_upper_byte(nibble: u8) -> u8 {
+    let n = nibble & 0x0Fu8
+    if n < 10u8 { 48u8 + n } else { 55u8 + n }
+}
+
+priv fn put_hex_u32(mut buf: [u8; 36], off: u64, v: u32) {
+    for i in 0u64..8u64 {
+        let shift = ((7u64 - i) * 4u64).to_u32()
+        buf[off + i] = hex_upper_byte(low_u8((v >> shift).to_u64()))
+    }
+}
+
+priv fn put_hex_u16(mut buf: [u8; 36], off: u64, v: u16) {
+    for i in 0u64..4u64 {
+        let shift = ((3u64 - i) * 4u64).to_u16()
+        buf[off + i] = hex_upper_byte(((v >> shift) & 0x0Fu16).to_u8())
+    }
+}
+
+priv fn put_hex_u8(mut buf: [u8; 36], off: u64, v: u8) {
+    buf[off] = hex_upper_byte(v >> 4u8)
+    buf[off + 1u64] = hex_upper_byte(v)
+}
+
+priv fn format_dmo_guid(g: port_bytes.Guid) -> [u8; 36] {
+    let buf: [u8; 36] = [0u8; 36]
+    put_hex_u32(mut buf, 0u64, g.data1)
+    buf[8u64] = 45u8
+    put_hex_u16(mut buf, 9u64, g.data2)
+    buf[13u64] = 45u8
+    put_hex_u16(mut buf, 14u64, g.data3)
+    buf[18u64] = 45u8
+    put_hex_u8(mut buf, 19u64, g.data4[0u64])
+    put_hex_u8(mut buf, 21u64, g.data4[1u64])
+    buf[23u64] = 45u8
+    for i in 0u64..6u64 {
+        put_hex_u8(mut buf, 24u64 + i * 2u64, g.data4[2u64 + i])
+    }
+    buf
+}
+
+priv fn parse_hex_n(s: str, start: u64, len: u64) -> Option<u32> {
+    let v: u32 = 0u32
+    for i in 0u64..len {
+        let c = s.byte(start + i)
+        let d: u32 = if c >= 48u8 && c <= 57u8 {
+            (c - 48u8).to_u32()
+        } else if c >= 97u8 && c <= 102u8 {
+            (c - 97u8 + 10u8).to_u32()
+        } else if c >= 65u8 && c <= 70u8 {
+            (c - 65u8 + 10u8).to_u32()
+        } else {
+            return .None
+        }
+        v = (v << 4u32) | d
+    }
+    .Some(v)
+}
+
+pub fn parse_dmo_guid(s: str) -> Option<port_bytes.Guid> {
+    let trimmed = s.trim()
+    let start: u64 = 0u64
+    let len = trimmed.len()
+    if len >= 2u64 && trimmed.byte(0u64) == 123u8 && trimmed.byte(len - 1u64) == 125u8 {
+        start = 1u64
+        len -= 2u64
+    }
+    if len != 36u64 { return .None }
+    if trimmed.byte(start + 8u64) != 45u8
+        || trimmed.byte(start + 13u64) != 45u8
+        || trimmed.byte(start + 18u64) != 45u8
+        || trimmed.byte(start + 23u64) != 45u8
+    {
+        return .None
+    }
+    let .Some(d1) = parse_hex_n(trimmed, start, 8u64) else { return .None }
+    let .Some(d2) = parse_hex_n(trimmed, start + 9u64, 4u64) else { return .None }
+    let .Some(d3) = parse_hex_n(trimmed, start + 14u64, 4u64) else { return .None }
+    let .Some(b0) = parse_hex_n(trimmed, start + 19u64, 2u64) else { return .None }
+    let .Some(b1) = parse_hex_n(trimmed, start + 21u64, 2u64) else { return .None }
+    let d4: [u8; 8] = [0u8; 8]
+    d4[0u64] = low_u8(b0.to_u64())
+    d4[1u64] = low_u8(b1.to_u64())
+    for i in 0u64..6u64 {
+        let .Some(bi) = parse_hex_n(trimmed, start + 24u64 + i * 2u64, 2u64) else { return .None }
+        d4[2u64 + i] = low_u8(bi.to_u64())
+    }
+    .Some(port_bytes.Guid { data1: d1, data2: d2.to_u16(), data3: d3.to_u16(), data4: d4 })
+}
+
+// ---------------------------------------------------------------------------
+// Media Type Helpers (`Mo*`)
+// ---------------------------------------------------------------------------
+
+priv fn mo_init_media_type(mut st: MfCodecs1State, pmedia: u64, cb_format: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    if pmedia == 0u64 || checked_add64(pmedia, DMO_MEDIA_TYPE_SIZE).is_none() { return E_POINTER }
+    if !guest_zero(pmedia, DMO_MEDIA_TYPE_SIZE) { return E_POINTER }
+    if cb_format > 0u32 {
+        let mem = co_alloc(mut st, cb_format.to_u64(), true)
+        if mem == 0u64 { return E_OUTOFMEMORY }
+        if !guest_wr_u64(pmedia + 80u64, mem) || !guest_wr_u32(pmedia + 72u64, cb_format) {
+            co_free(mut st, mem)
+            return E_POINTER
+        }
+    }
+    S_OK
+}
+
+priv fn mo_free_media_type(mut st: MfCodecs1State, pmedia: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    if pmedia == 0u64 || checked_add64(pmedia, DMO_MEDIA_TYPE_SIZE).is_none() { return E_POINTER }
+    let unk = guest_rd_u64(pmedia + 64u64) ?? 0u64
+    let fmt = guest_rd_u64(pmedia + 80u64) ?? 0u64
+    if !guest_wr_u64(pmedia + 64u64, 0u64) || !guest_wr_u64(pmedia + 80u64, 0u64) {
+        return E_POINTER
+    }
+    if unk != 0u64 { com_release(mut st, unk) }
+    if fmt != 0u64 { co_free(mut st, fmt) }
+    S_OK
+}
+
+priv fn mo_copy_media_type(mut st: MfCodecs1State, pdst: u64, psrc: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    if pdst == 0u64 || psrc == 0u64 { return E_POINTER }
+    let .Some(major) = read_guid(psrc) else { return E_POINTER }
+    let .Some(sub) = read_guid(psrc + 16u64) else { return E_POINTER }
+    let .Some(fixed) = guest_rd_u32(psrc + 32u64) else { return E_POINTER }
+    let .Some(temp) = guest_rd_u32(psrc + 36u64) else { return E_POINTER }
+    let .Some(ssz) = guest_rd_u32(psrc + 40u64) else { return E_POINTER }
+    let .Some(ft) = read_guid(psrc + 44u64) else { return E_POINTER }
+    let .Some(src_unk) = guest_rd_u64(psrc + 64u64) else { return E_POINTER }
+    let .Some(cb_fmt) = guest_rd_u32(psrc + 72u64) else { return E_POINTER }
+    let .Some(src_fmt) = guest_rd_u64(psrc + 80u64) else { return E_POINTER }
+
+    let dst_fmt: u64 = 0u64
+    if src_fmt != 0u64 && cb_fmt > 0u32 {
+        let .Some(bytes) = guest_read_vec(src_fmt, cb_fmt.to_u64()) else { return E_POINTER }
+        let mem = co_alloc(mut st, cb_fmt.to_u64(), false)
+        if mem == 0u64 { return E_OUTOFMEMORY }
+        if !guest_write_slice(mem, bytes.view_of()) {
+            co_free(mut st, mem)
+            return E_POINTER
+        }
+        dst_fmt = mem
+    }
+    if src_unk != 0u64 { com_add_ref(mut st, src_unk) }
+    if !guest_zero(pdst, DMO_MEDIA_TYPE_SIZE) {
+        if src_unk != 0u64 { com_release(mut st, src_unk) }
+        co_free(mut st, dst_fmt)
+        return E_POINTER
+    }
+    let ok = write_guid(pdst, major)
+        && write_guid(pdst + 16u64, sub)
+        && guest_wr_u32(pdst + 32u64, fixed)
+        && guest_wr_u32(pdst + 36u64, temp)
+        && guest_wr_u32(pdst + 40u64, ssz)
+        && write_guid(pdst + 44u64, ft)
+        && guest_wr_u64(pdst + 64u64, src_unk)
+        && guest_wr_u32(pdst + 72u64, cb_fmt)
+        && guest_wr_u64(pdst + 80u64, dst_fmt)
+    if !ok {
+        if src_unk != 0u64 { com_release(mut st, src_unk) }
+        co_free(mut st, dst_fmt)
+        return E_POINTER
+    }
+    S_OK
+}
+
+priv fn mo_create_media_type(mut st: MfCodecs1State, ppmedia: u64, cb_format: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    if ppmedia == 0u64 { return E_POINTER }
+    write_null_out(ppmedia)
+    let mem = co_alloc(mut st, DMO_MEDIA_TYPE_SIZE, false)
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    let hr = mo_init_media_type(mut st, mem, cb_format)
+    if hr < 0i32 {
+        co_free(mut st, mem)
+        return hr
+    }
+    if !guest_wr_u64(ppmedia, mem) {
+        let _ = mo_free_media_type(mut st, mem)
+        co_free(mut st, mem)
+        return E_POINTER
+    }
+    S_OK
+}
+
+priv fn mo_delete_media_type(mut st: MfCodecs1State, pmedia: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    if pmedia == 0u64 { return E_POINTER }
+    let _ = mo_free_media_type(mut st, pmedia)
+    co_free(mut st, pmedia)
+    S_OK
+}
+
+priv fn mo_duplicate_media_type(mut st: MfCodecs1State, ppdst: u64, psrc: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    if ppdst == 0u64 || psrc == 0u64 { return E_POINTER }
+    write_null_out(ppdst)
+    let mem = co_alloc(mut st, DMO_MEDIA_TYPE_SIZE, true)
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    let hr = mo_copy_media_type(mut st, mem, psrc)
+    if hr < 0i32 {
+        let _ = mo_free_media_type(mut st, mem)
+        co_free(mut st, mem)
+        return hr
+    }
+    if !guest_wr_u64(ppdst, mem) {
+        let _ = mo_free_media_type(mut st, mem)
+        co_free(mut st, mem)
+        return E_POINTER
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// GUID String Conversions & DMO Registry Exports
+// ---------------------------------------------------------------------------
+
+priv fn dmo_guid_to_str_a(sz_str: u64, rguid: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if sz_str == 0u64 || rguid == 0u64 { return E_POINTER }
+    let .Some(g) = read_guid(rguid) else { return E_POINTER }
+    let buf = format_dmo_guid(g)
+    if !guest_write_slice(sz_str, buf) || !guest_wr_u8(sz_str + 36u64, 0u8) { return E_POINTER }
+    S_OK
+}
+
+priv fn dmo_guid_to_str_w(sz_str: u64, rguid: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if sz_str == 0u64 || rguid == 0u64 { return E_POINTER }
+    let .Some(g) = read_guid(rguid) else { return E_POINTER }
+    let buf = format_dmo_guid(g)
+    for i in 0u64..36u64 {
+        if !guest_wr_u16(sz_str + i * 2u64, buf[i].to_u16()) { return E_POINTER }
+    }
+    if !guest_wr_u16(sz_str + 72u64, 0u16) { return E_POINTER }
+    S_OK
+}
+
+priv fn dmo_str_to_guid_a(sz_str: u64, pguid: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if sz_str == 0u64 || pguid == 0u64 { return E_POINTER }
+    let s = read_cstr_opt(sz_str)
+    let .Some(g) = parse_dmo_guid(s) else { return E_INVALIDARG }
+    if !write_guid(pguid, g) { return E_POINTER }
+    S_OK
+}
+
+priv fn dmo_str_to_guid_w(sz_str: u64, pguid: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if sz_str == 0u64 || pguid == 0u64 { return E_POINTER }
+    let s = read_wstr_opt(sz_str)
+    let .Some(g) = parse_dmo_guid(s) else { return E_INVALIDARG }
+    if !write_guid(pguid, g) { return E_POINTER }
+    S_OK
+}
+
+priv fn dmo_register(mut st: MfCodecs1State, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let sz_name = a.arg(0u64)
+    let .Some(clsid) = read_guid(a.arg(1u64)) else { return E_POINTER }
+    let .Some(category) = read_guid(a.arg(2u64)) else { return E_POINTER }
+    let dw_flags = a.u32(3u64)
+    let c_in = a.u32(4u64)
+    let p_in = a.arg(5u64)
+    let c_out = a.u32(6u64)
+    let p_out = a.arg(7u64)
+    if category == GUID_NULL || sz_name == 0u64 { return E_INVALIDARG }
+    let in_types = match read_partial_types(p_in, c_in) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    let out_types = match read_partial_types(p_out, c_out) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    let name = read_wstr_opt(sz_name)
+    let keyed = (dw_flags & DMO_REGISTERF_IS_KEYED) != 0u32
+    ensure_dmo_registry(mut st)
+    let key = clsid.to_le_bytes()
+    let found_idx: Option<u64> = .None
+    for i in 0u64..st.dmo_entries.len() {
+        if st.dmo_entries[i].key_bytes == key {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    if found_idx is .Some(i) {
+        st.dmo_entries[i].name = move name
+        st.dmo_entries[i].keyed = keyed
+        st.dmo_entries[i].in_types = move in_types
+        st.dmo_entries[i].out_types = move out_types
+        if !st.dmo_entries[i].categories.contains(category) {
+            st.dmo_entries[i].categories.push(category)
+        }
+    } else {
+        let cats: Vec<port_bytes.Guid> = []
+        cats.push(category)
+        push_dmo_sorted(mut st.dmo_entries, DmoEntry {
+            clsid
+            key_bytes: key
+            name: move name
+            categories: move cats
+            keyed
+            in_types: move in_types
+            out_types: move out_types
+        })
+    }
+    S_OK
+}
+
+priv fn dmo_unregister(mut st: MfCodecs1State, clsid_ptr: u64, cat_ptr: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(clsid) = read_guid(clsid_ptr) else { return E_POINTER }
+    let .Some(category) = read_guid(cat_ptr) else { return E_POINTER }
+    ensure_dmo_registry(mut st)
+    let key = clsid.to_le_bytes()
+    let old = std.mem.take(mut st.dmo_entries)
+    let kept = Vec.with_capacity<DmoEntry>(old.len())
+    let removed = false
+    for e in move old {
+        if e.key_bytes == key {
+            if category == GUID_NULL {
+                removed = true
+            } else {
+                let nc: Vec<port_bytes.Guid> = []
+                for c in 0u64..e.categories.len() {
+                    if e.categories[c] != category { nc.push(e.categories[c]) } else { removed = true }
+                }
+                if nc.len() > 0u64 {
+                    e.categories = move nc
+                    kept.push(move e)
+                }
+            }
+        } else {
+            kept.push(move e)
+        }
+    }
+    st.dmo_entries = move kept
+    if removed { S_OK } else { S_FALSE }
+}
+
+priv fn dmo_get_name(mut st: MfCodecs1State, clsid_ptr: u64, sz_name: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(clsid) = read_guid(clsid_ptr) else { return E_FAIL }
+    ensure_dmo_registry(mut st)
+    let key = clsid.to_le_bytes()
+    let found_name: Option<str> = .None
+    for i in 0u64..st.dmo_entries.len() {
+        if st.dmo_entries[i].key_bytes == key {
+            found_name = .Some(st.dmo_entries[i].name.clone())
+            break
+        }
+    }
+    let .Some(name) = found_name else { return E_FAIL }
+    if sz_name == 0u64 { return E_POINTER }
+    let units = win32_rt_base.utf8_to_utf16_units(name)
+    if units.len() == 0u64 || units.len() >= 80u64 {
+        let _ = guest_wr_u16(sz_name, 0u16)
+        return S_FALSE
+    }
+    for i in 0u64..units.len() {
+        if !guest_wr_u16(sz_name + i * 2u64, units[i]) { return E_POINTER }
+    }
+    if !guest_wr_u16(sz_name + units.len() * 2u64, 0u16) { return E_POINTER }
+    S_OK
+}
+
+priv fn dmo_get_types(mut st: MfCodecs1State, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(clsid) = read_guid(a.arg(0u64)) else { return E_POINTER }
+    let in_req = a.u32(1u64).to_u64()
+    let p_in_sup = a.arg(2u64)
+    let p_in = a.arg(3u64)
+    let out_req = a.u32(4u64).to_u64()
+    let p_out_sup = a.arg(5u64)
+    let p_out = a.arg(6u64)
+    if p_in_sup == 0u64 || p_out_sup == 0u64 { return E_POINTER }
+    ensure_dmo_registry(mut st)
+    let key = clsid.to_le_bytes()
+    let idx: Option<u64> = .None
+    for i in 0u64..st.dmo_entries.len() {
+        if st.dmo_entries[i].key_bytes == key { idx = .Some(i); break }
+    }
+    let .Some(ei) = idx else { return E_FAIL }
+    let in_avail = st.dmo_entries[ei].in_types.len()
+    let in_n = if in_req < in_avail { in_req } else { in_avail }
+    if p_in != 0u64 {
+        for i in 0u64..in_n {
+            if !write_partial_type(p_in + i * DMO_PARTIAL_MEDIA_TYPE_SIZE, st.dmo_entries[ei].in_types[i]) {
+                return E_POINTER
+            }
+        }
+    }
+    if !guest_wr_u32(p_in_sup, low_u32(in_n)) { return E_POINTER }
+    let out_avail = st.dmo_entries[ei].out_types.len()
+    let out_n = if out_req < out_avail { out_req } else { out_avail }
+    if p_out != 0u64 {
+        for i in 0u64..out_n {
+            if !write_partial_type(p_out + i * DMO_PARTIAL_MEDIA_TYPE_SIZE, st.dmo_entries[ei].out_types[i]) {
+                return E_POINTER
+            }
+        }
+    }
+    if !guest_wr_u32(p_out_sup, low_u32(out_n)) { return E_POINTER }
+    S_OK
+}
+
+priv fn alloc_enum_dmo(mut st: MfCodecs1State, move items: Vec<DmoEnumItem>, index: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(id) = alloc_obj_id(mut st) else { return .None }
+    let views: [u32; 1] = [VT_ENUM_DMO]
+    let .Some(base) = alloc_com_header(mut st, KIND_ENUM_DMO, id, views) else { return .None }
+    st.enum_dmos.insert(id, EnumDmoObj { base, refs: 1u32, items: move items, index })
+    .Some(base)
+}
+
+priv fn dmo_enum(mut st: MfCodecs1State, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let cat_ptr = a.arg(0u64)
+    let dw_flags = a.u32(1u64)
+    let c_in = a.u32(2u64)
+    let p_in = a.arg(3u64)
+    let c_out = a.u32(4u64)
+    let p_out = a.arg(5u64)
+    let pp_enum = a.arg(6u64)
+    if pp_enum == 0u64 { return E_POINTER }
+    write_null_out(pp_enum)
+    let .Some(category) = read_guid(cat_ptr) else { return E_POINTER }
+    let in_filter = match read_partial_types(p_in, c_in) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    let out_filter = match read_partial_types(p_out, c_out) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    let include_keyed = (dw_flags & DMO_ENUMF_INCLUDE_KEYED) != 0u32
+    ensure_dmo_registry(mut st)
+    let items: Vec<DmoEnumItem> = []
+    for i in 0u64..st.dmo_entries.len() {
+        let e = st.dmo_entries[i]
+        if category != GUID_NULL && !e.categories.contains(category) { continue }
+        if e.keyed && !include_keyed { continue }
+        if in_filter.len() > 0u64 && !any_types_match(e.in_types.view_of(), in_filter.view_of()) { continue }
+        if out_filter.len() > 0u64 && !any_types_match(e.out_types.view_of(), out_filter.view_of()) { continue }
+        items.push(DmoEnumItem { clsid: e.clsid, name: e.name.clone() })
+    }
+    let .Some(va) = alloc_enum_dmo(mut st, move items, 0u64) else { return E_OUTOFMEMORY }
+    if !guest_wr_u64(pp_enum, va) {
+        if lookup_com(st, va, KIND_ENUM_DMO) is .Some(ce) {
+            let _ = st.enum_dmos.remove(ce.id)
+            free_com_header(mut st, ce.base, 1u32)
+        }
+        return E_POINTER
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// `IEnumDMO` (7 slots)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_enum_dmo_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    let this_va = a.rcx
+    match slot {
+        0u32 => {
+            let ppv = a.r8
+            if ppv == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(ppv)
+            let .Some(ce) = lookup_com(st, this_va, KIND_ENUM_DMO) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(iid) = read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_IENUMDMO { return hr_to_rax(E_NOINTERFACE) }
+            let .Some(obj) = st.enum_dmos.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            obj.refs += 1u32
+            st.enum_dmos.insert(ce.id, move obj)
+            let _ = guest_wr_u64(ppv, ce.base)
+            hr_to_rax(S_OK)
+        }
+        1u32 => {
+            let .Some(ce) = lookup_com(st, this_va, KIND_ENUM_DMO) else { return 0u64 }
+            let .Some(obj) = st.enum_dmos.remove(ce.id) else { return 0u64 }
+            obj.refs += 1u32
+            let r = obj.refs.to_u64()
+            st.enum_dmos.insert(ce.id, move obj)
+            r
+        }
+        2u32 => {
+            let .Some(ce) = lookup_com(st, this_va, KIND_ENUM_DMO) else { return 0u64 }
+            let .Some(obj) = st.enum_dmos.remove(ce.id) else { return 0u64 }
+            if obj.refs <= 1u32 {
+                free_com_header(mut st, ce.base, 1u32)
+                0u64
+            } else {
+                obj.refs -= 1u32
+                let r = obj.refs.to_u64()
+                st.enum_dmos.insert(ce.id, move obj)
+                r
+            }
+        }
+        3u32 => {
+            let .Some(ce) = lookup_com(st, this_va, KIND_ENUM_DMO) else { return hr_to_rax(E_INVALIDARG) }
+            let to_fetch = a.u32(1u64).to_u64()
+            let p_clsid = a.arg(2u64)
+            let p_names = a.arg(3u64)
+            let pc_fetched = a.arg(4u64)
+            if p_clsid == 0u64 { return hr_to_rax(E_POINTER) }
+            if pc_fetched == 0u64 && to_fetch > 1u64 { return hr_to_rax(E_INVALIDARG) }
+            let fetched: Vec<DmoEnumItem> = []
+            let .Some(obj) = st.enum_dmos.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            while fetched.len() < to_fetch && obj.index < obj.items.len() {
+                let it = obj.items[obj.index]
+                fetched.push(DmoEnumItem { clsid: it.clsid, name: it.name.clone() })
+                obj.index += 1u64
+            }
+            st.enum_dmos.insert(ce.id, move obj)
+            for i in 0u64..fetched.len() {
+                let _ = write_guid(p_clsid + i * GUID_SIZE, fetched[i].clsid)
+                if p_names != 0u64 {
+                    let units = win32_rt_base.utf8_to_utf16_units(fetched[i].name)
+                    let bytes = (units.len() + 1u64) * 2u64
+                    let mem = co_alloc(mut st, bytes, false)
+                    if mem == 0u64 {
+                        let _ = guest_wr_u64(p_names + i * 8u64, 0u64)
+                    } else {
+                        for u in 0u64..units.len() { let _ = guest_wr_u16(mem + u * 2u64, units[u]) }
+                        let _ = guest_wr_u16(mem + units.len() * 2u64, 0u16)
+                        let _ = guest_wr_u64(p_names + i * 8u64, mem)
+                    }
+                }
+            }
+            if pc_fetched != 0u64 { let _ = guest_wr_u32(pc_fetched, low_u32(fetched.len())) }
+            hr_to_rax(if fetched.len() < to_fetch { S_FALSE } else { S_OK })
+        }
+        4u32 => {
+            let .Some(ce) = lookup_com(st, this_va, KIND_ENUM_DMO) else { return hr_to_rax(E_INVALIDARG) }
+            let skip = a.u32(1u64).to_u64()
+            let .Some(obj) = st.enum_dmos.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let target = checked_add64(obj.index, skip) ?? std.u64.MAX
+            let hr = if target > obj.items.len() {
+                obj.index = obj.items.len()
+                S_FALSE
+            } else {
+                obj.index = target
+                S_OK
+            }
+            st.enum_dmos.insert(ce.id, move obj)
+            hr_to_rax(hr)
+        }
+        5u32 => {
+            let .Some(ce) = lookup_com(st, this_va, KIND_ENUM_DMO) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = st.enum_dmos.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            obj.index = 0u64
+            st.enum_dmos.insert(ce.id, move obj)
+            hr_to_rax(S_OK)
+        }
+        6u32 => {
+            let pp_enum = a.rdx
+            if pp_enum == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(pp_enum)
+            let .Some(ce) = lookup_com(st, this_va, KIND_ENUM_DMO) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(obj) = st.enum_dmos.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let pos = obj.index
+            let cloned = Vec.with_capacity<DmoEnumItem>(obj.items.len())
+            for i in 0u64..obj.items.len() {
+                cloned.push(DmoEnumItem { clsid: obj.items[i].clsid, name: obj.items[i].name.clone() })
+            }
+            let .Some(va) = alloc_enum_dmo(mut st, move cloned, pos) else { return hr_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(pp_enum, va)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}

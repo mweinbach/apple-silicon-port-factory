@@ -1,0 +1,374 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Original unit tests for `win32_t3_mf_codecs_1` (Wave W5 slice 0x93).
+
+/// Pure unit tests covering export registration, ordinal-only `wmp.dll` keys,
+/// overwrite/upgrade semantics, dispatch routing, unaligned guest memory, XMM
+/// COM arguments, fail-closed `.Unavailable` default host, and functional paths
+/// across all 6 DLLs (`mfasfsrcsnk`, `mfmp4srcsnk`, `msdmo`, `msmpeg2vdec`,
+/// `msvproc`, `wmp`).
+namespace win32_t3_mf_codecs_1
+
+priv fn assert_eq_u64(got: u64, want: u64) {
+    assert(got == want)
+}
+
+priv fn assert_eq_i32(got: i32, want: i32) {
+    assert(got == want)
+}
+
+priv fn assert_hr(rax: Option<u64>, want: i32) {
+    let .Some(v) = rax else { assert(false); return }
+    assert_eq_i32(low_u32(v).cast_signed(), want)
+}
+
+priv fn call_vtbl(mut st: MfCodecs1State, obj: u64, slot: u32, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(vtbl) = guest_rd_u64(obj) else { assert(false); return 0u64 }
+    let .Some(fn_va) = guest_rd_u64(vtbl + slot.to_u64() * 8u64) else { assert(false); return 0u64 }
+    let sva: u64 = 0u64
+    if a4 != 0u64 {
+        sva = scratch_alloc(mut st, 8u64) ?? 0u64
+        let _ = guest_wr_u64(sva, a4)
+    }
+    let args = Win64Args { rcx: obj, rdx: a1, r8: a2, r9: a3, stack_args_va: sva, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+    let res = dispatch_va(mut st, fn_va, args) ?? 0u64
+    scratch_free(mut st, sva)
+    res
+}
+
+priv fn write_wstr(addr: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let u = win32_rt_base.utf8_to_utf16_units(s)
+    for i in 0u64..u.len() { let _ = guest_wr_u16(addr + i * 2u64, u[i]) }
+    let _ = guest_wr_u16(addr + u.len() * 2u64, 0u16)
+}
+
+test "registration_counts_and_ordinal_only_keys" {
+    let reg = win32_abi_core.DllRegistry.new()
+    let written = register_exports(mut reg)
+    assert_eq_u64(written, 55u64)
+    assert_eq_u64(EXPORT_COUNT, 55u64)
+    assert_eq_u64(NAMED_EXPORT_COUNT, 51u64)
+    assert_eq_u64(ORDINAL_ONLY_COUNT, 4u64)
+    assert_eq_u64(DISPATCH_BASE, 0xFFFF_4000_9300_0000u64)
+    assert_eq_u64(DISPATCH_STRIDE, 16u64)
+    assert_eq_u64(DISPATCH_END, DISPATCH_BASE + 55u64 * 16u64)
+
+    // Idempotent second call writes 0 new keys.
+    assert_eq_u64(register_exports(mut reg), 0u64)
+
+    // Verify all 51 named exports round-trip via name and token.
+    for i in 0u32..51u32 {
+        let .Some(dll) = export_dll_by_id(i) else { assert(false); return }
+        let .Some(name) = export_name_by_id(i) else { assert(false); return }
+        assert(ordinal_for_id(i).is_none())
+        let .Some(tok) = export_token(i) else { assert(false); return }
+        assert(export_id_by_name(dll, name) == .Some(i))
+        assert(reg.contains_direct(dll, .Name(name)))
+        assert(is_dispatch_va(tok))
+    }
+
+    // Verify 4 ordinal-only wmp.dll exports strictly use .Ordinal(N).
+    let ords: [u16; 4] = [3000u16, 3002u16, 3003u16, 3004u16]
+    let bad_hash: [str; 4] = ["#3000", "#3002", "#3003", "#3004"]
+    let bad_synth: [str; 4] = ["wmp_ord_3000", "wmp_ord_3002", "wmp_ord_3003", "wmp_ord_3004"]
+    for i in 0u64..4u64 {
+        let id = 51u32 + i.to_u32()
+        assert(export_name_by_id(id).is_none())
+        assert(ordinal_for_id(id) == .Some(ords[i]))
+        assert(export_id_by_ordinal("wmp.dll", ords[i]) == .Some(id))
+        assert(export_id_by_ordinal("WMP.DLL", ords[i]) == .Some(id))
+        assert(reg.contains_direct("wmp.dll", .Ordinal(ords[i])))
+        assert(!reg.contains_direct("wmp.dll", .Name(bad_hash[i].clone())))
+        assert(!reg.contains_direct("wmp.dll", .Name(bad_synth[i].clone())))
+    }
+    assert(export_name_by_id(55u32).is_none())
+    assert(export_token(55u32).is_none())
+    assert(export_id_by_ordinal("msdmo.dll", 3000u16).is_none())
+
+    let st = new()
+    assert_eq_u64(data_exports(st).len(), 0u64)
+}
+
+test "registration_preserves_concrete_and_upgrades_stub_and_forward" {
+    let reg = win32_abi_core.DllRegistry.new()
+    reg.register_export("msdmo.dll", .Name("DMOEnum"), .FnPtr(0x1111u64))
+    reg.register_export("msvproc.dll", .Name("DllRegisterServer"), .DataPtr(0x2222u64))
+    reg.register_export("msdmo.dll", .Name("DMOGetName"), .WineStub { module: "msdmo", key: .Name("DMOGetName"), syscall: false })
+    reg.register_export("wmp.dll", .Name("DllCanUnloadNow"), .Forward { dll: "missing.dll", key: .Name("Nope") })
+    reg.register_export("wmp.dll", .Ordinal(3000u16), .WineStub { module: "wmp", key: .Ordinal(3000u16), syscall: false })
+    reg.register_export("wmp.dll", .Ordinal(3002u16), .FnPtr(0x3333u64))
+    reg.register_export("msvproc.dll", .Name("DllUnregisterServer"), .Forward { dll: "msvproc.dll", key: .Name("DllUnregisterServer") })
+
+    let written = register_exports(mut reg)
+    assert_eq_u64(written, 52u64)
+
+    let r1 = (try reg.resolve_detailed("msdmo.dll", .Name("DMOEnum"))).ok()
+    assert(r1 is .Some(v) && v.target == .FnPtr(0x1111u64))
+    let r2 = (try reg.resolve_detailed("msvproc.dll", .Name("DllRegisterServer"))).ok()
+    assert(r2 is .Some(v) && v.target == .DataPtr(0x2222u64))
+    let r3 = (try reg.resolve_detailed("msdmo.dll", .Name("DMOGetName"))).ok()
+    assert(r3 is .Some(v) && v.target is .FnPtr(va) && is_dispatch_va(va))
+    let r4 = (try reg.resolve_detailed("wmp.dll", .Name("DllCanUnloadNow"))).ok()
+    assert(r4 is .Some(v) && v.target is .FnPtr(va) && is_dispatch_va(va))
+    let r5 = (try reg.resolve_detailed("wmp.dll", .Ordinal(3000u16))).ok()
+    assert(r5 is .Some(v) && v.target is .FnPtr(va) && is_dispatch_va(va))
+    let r6 = (try reg.resolve_detailed("wmp.dll", .Ordinal(3002u16))).ok()
+    assert(r6 is .Some(v) && v.target == .FnPtr(0x3333u64))
+    let r7 = (try reg.resolve_detailed("msvproc.dll", .Name("DllUnregisterServer"))).ok()
+    assert(r7 is .Some(v) && v.target is .FnPtr(va) && is_dispatch_va(va))
+
+    assert((try register_exports_at(mut reg, 0u64, 16u64)) == .Err(.NullBase))
+    assert((try register_exports_at(mut reg, 0x1000u64, 0u64)) == .Err(.ZeroStride))
+    assert((try register_exports_at(mut reg, std.u64.MAX - 16u64, 16u64)) == .Err(.AddressOverflow))
+}
+
+test "msdmo_media_type_guid_and_registry" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = MfCodecs1State.new()
+        let page = (try port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+        assert(page != 0u64)
+
+        // GUID formatting/parsing at odd unaligned offsets (+3).
+        let g_va = page + 3u64
+        let sa_va = page + 35u64
+        let sw_va = page + 99u64
+        let gout_va = page + 201u64
+        assert(write_guid(g_va, CLSID_RESAMPLER_DMO))
+        assert_hr(dispatch_by_name(mut st, "msdmo.dll", "DMOGuidToStrA", Win64Args.from_regs(sa_va, g_va, 0u64, 0u64, 0u64)), S_OK)
+        assert_hr(dispatch_by_name(mut st, "msdmo.dll", "DMOStrToGuidA", Win64Args.from_regs(sa_va, gout_va, 0u64, 0u64, 0u64)), S_OK)
+        assert(read_guid(gout_va) == .Some(CLSID_RESAMPLER_DMO))
+        assert_hr(dispatch_by_name(mut st, "msdmo.dll", "DMOGuidToStrW", Win64Args.from_regs(sw_va, g_va, 0u64, 0u64, 0u64)), S_OK)
+        assert_hr(dispatch_by_name(mut st, "msdmo.dll", "DMOStrToGuidW", Win64Args.from_regs(sw_va, gout_va + 17u64, 0u64, 0u64, 0u64)), S_OK)
+        assert(read_guid(gout_va + 17u64) == .Some(CLSID_RESAMPLER_DMO))
+        assert(parse_dmo_guid("  {f447b69e-1884-4a7e-8055-346f74d6edb3} ") == .Some(CLSID_RESAMPLER_DMO))
+        assert(parse_dmo_guid("bad").is_none())
+
+        // MoCreateMediaType / MoDuplicateMediaType / MoDeleteMediaType (fallback allocator).
+        let ppmt = page + 301u64
+        assert_hr(dispatch_by_name(mut st, "msdmo.dll", "MoCreateMediaType", Win64Args.from_regs(ppmt, 12u64, 0u64, 0u64, 0u64)), S_OK)
+        let mt = guest_rd_u64(ppmt) ?? 0u64
+        assert(mt != 0u64)
+        assert_eq_u64((guest_rd_u32(mt + 72u64) ?? 0u32).to_u64(), 12u64)
+        let pb = guest_rd_u64(mt + 80u64) ?? 0u64
+        assert(pb != 0u64)
+        let _ = guest_wr_u32(pb, 0xCAFE_BABEu32)
+        let ppdup = page + 313u64
+        assert_hr(dispatch_by_name(mut st, "msdmo.dll", "MoDuplicateMediaType", Win64Args.from_regs(ppdup, mt, 0u64, 0u64, 0u64)), S_OK)
+        let dup = guest_rd_u64(ppdup) ?? 0u64
+        let dpb = guest_rd_u64(dup + 80u64) ?? 0u64
+        assert(dpb != 0u64 && dpb != pb)
+        assert_eq_u64((guest_rd_u32(dpb) ?? 0u32).to_u64(), 0xCAFE_BABEu64)
+        assert_hr(dispatch_by_name(mut st, "msdmo.dll", "MoDeleteMediaType", Win64Args.from_regs(dup, 0u64, 0u64, 0u64, 0u64)), S_OK)
+        assert_hr(dispatch_by_name(mut st, "msdmo.dll", "MoDeleteMediaType", Win64Args.from_regs(mt, 0u64, 0u64, 0u64, 0u64)), S_OK)
+
+        // Builtin DMOGetName + DMOGetTypes + DMOEnum (10 builtins).
+        let nbuf = page + 400u64
+        assert_hr(dispatch_by_name(mut st, "msdmo.dll", "DMOGetName", Win64Args.from_regs(g_va, nbuf, 0u64, 0u64, 0u64)), S_OK)
+        assert(read_wstr_opt(nbuf) == "Resampler DMO")
+        let cat_va = page + 600u64
+        assert(write_guid(cat_va, GUID_NULL))
+        let ppenum = page + 620u64
+        let stack = page + 640u64
+        let _ = guest_wr_u64(stack, 0u64)
+        let _ = guest_wr_u64(stack + 8u64, 0u64)
+        let _ = guest_wr_u64(stack + 16u64, ppenum)
+        assert_hr(dispatch_by_name(mut st, "msdmo.dll", "DMOEnum", Win64Args.from_regs(cat_va, 0u64, 0u64, 0u64, stack)), S_OK)
+        let en = guest_rd_u64(ppenum) ?? 0u64
+        assert(en != 0u64)
+        let fetched_va = page + 700u64
+        let clsids_va = page + 720u64
+        let nhr = low_u32(call_vtbl(mut st, en, 3u32, 16u64, clsids_va, 0u64, fetched_va)).cast_signed()
+        assert_eq_i32(nhr, S_FALSE)
+        assert_eq_u64((guest_rd_u32(fetched_va) ?? 0u32).to_u64(), 10u64)
+        let _ = call_vtbl(mut st, en, 2u32, 0u64, 0u64, 0u64, 0u64)
+
+        // DMORegister + DMOUnregister.
+        let cname = page + 1000u64
+        write_wstr(cname, "Custom DMO")
+        let cguid = page + 1050u64
+        let custom = parse_dmo_guid("11111111-2222-3333-4444-555555555555") ?? GUID_NULL
+        let _ = write_guid(cguid, custom)
+        let ccat = page + 1070u64
+        let _ = write_guid(ccat, DMOCATEGORY_AUDIO_EFFECT)
+        let _ = guest_wr_u64(stack, 0u64)
+        let _ = guest_wr_u64(stack + 8u64, 0u64)
+        let _ = guest_wr_u64(stack + 16u64, 0u64)
+        let _ = guest_wr_u64(stack + 24u64, 0u64)
+        assert_hr(dispatch_by_name(mut st, "msdmo.dll", "DMORegister", Win64Args.from_regs(cname, cguid, ccat, 0u64, stack)), S_OK)
+        assert_hr(dispatch_by_name(mut st, "msdmo.dll", "DMOGetName", Win64Args.from_regs(cguid, nbuf, 0u64, 0u64, 0u64)), S_OK)
+        assert(read_wstr_opt(nbuf) == "Custom DMO")
+        assert_hr(dispatch_by_name(mut st, "msdmo.dll", "DMOUnregister", Win64Args.from_regs(cguid, ccat, 0u64, 0u64, 0u64)), S_OK)
+        assert_hr(dispatch_by_name(mut st, "msdmo.dll", "DMOGetName", Win64Args.from_regs(cguid, nbuf, 0u64, 0u64, 0u64)), E_FAIL)
+
+        let _ = (try port_guest_mem.vm_free(page, 4096u64)).is_ok()
+        st.destroy()
+        assert(st.is_destroyed())
+        st.destroy() // idempotent
+    }
+}
+
+test "wmp_player_xmm_and_ordinals" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = MfCodecs1State.new()
+        let page = (try port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+
+        // Ordinal-only #3000..#3004 return E_NOTIMPL.
+        assert_hr(dispatch_by_ordinal(mut st, "wmp.dll", 3000u16, Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)), E_NOTIMPL)
+        assert_hr(dispatch_by_ordinal(mut st, "wmp.dll", 3004u16, Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)), E_NOTIMPL)
+        assert_hr(dispatch_by_name(mut st, "wmp.dll", "DllCanUnloadNow", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)), S_OK)
+
+        let _ = write_guid(page, CLSID_WINDOWSMEDIAPLAYER)
+        let _ = write_guid(page + 16u64, IID_ICLASSFACTORY)
+        let _ = write_guid(page + 32u64, IID_IWMPPLAYER4)
+        let _ = write_guid(page + 48u64, IID_IWMPCONTROLS)
+        let _ = write_guid(page + 64u64, IID_IWMPSETTINGS)
+        assert_hr(dispatch_by_name(mut st, "wmp.dll", "DllGetClassObject", Win64Args.from_regs(page, page + 16u64, page + 80u64, 0u64, 0u64)), S_OK)
+        assert_hr(dispatch_by_name(mut st, "wmp.dll", "DllCanUnloadNow", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)), S_FALSE)
+        let cf = guest_rd_u64(page + 80u64) ?? 0u64
+        assert_eq_i32(low_u32(call_vtbl(mut st, cf, 3u32, 0u64, page + 32u64, page + 88u64, 0u64)).cast_signed(), S_OK)
+        let p4 = guest_rd_u64(page + 88u64) ?? 0u64
+
+        // uiMode validation.
+        write_wstr(page + 200u64, "mini")
+        assert_eq_i32(low_u32(call_vtbl(mut st, p4, 37u32, page + 200u64, 0u64, 0u64, 0u64)).cast_signed(), S_OK)
+        write_wstr(page + 220u64, "bogus")
+        assert_eq_i32(low_u32(call_vtbl(mut st, p4, 37u32, page + 220u64, 0u64, 0u64, 0u64)).cast_signed(), E_INVALIDARG)
+
+        // IWMPControls::put_currentPosition (slot 14, f64 in xmm1) + get_currentPositionString.
+        assert_eq_i32(low_u32(call_vtbl(mut st, p4, 0u32, page + 48u64, page + 96u64, 0u64, 0u64)).cast_signed(), S_OK)
+        let ctrl = guest_rd_u64(page + 96u64) ?? 0u64
+        let c_vtbl = guest_rd_u64(ctrl) ?? 0u64
+        let put_pos_va = guest_rd_u64(c_vtbl + 14u64 * 8u64) ?? 0u64
+        let ok_args = Win64Args { rcx: ctrl, rdx: 0u64, r8: 0u64, r9: 0u64, stack_args_va: 0u64, xmm0: 0u64, xmm1: std.f64.to_bits(125.0), xmm2: 0u64, xmm3: 0u64 }
+        assert_hr(dispatch_va(mut st, put_pos_va, ok_args), S_OK)
+        let bad_args = Win64Args { rcx: ctrl, rdx: 0u64, r8: 0u64, r9: 0u64, stack_args_va: 0u64, xmm0: 0u64, xmm1: std.f64.to_bits(-1.0), xmm2: 0u64, xmm3: 0u64 }
+        assert_hr(dispatch_va(mut st, put_pos_va, bad_args), E_INVALIDARG)
+        assert_eq_i32(low_u32(call_vtbl(mut st, ctrl, 15u32, page + 104u64, 0u64, 0u64, 0u64)).cast_signed(), S_OK)
+        let pos_bstr = guest_rd_u64(page + 104u64) ?? 0u64
+        assert(read_wstr_opt(pos_bstr) == "02:05")
+
+        // IWMPSettings::put_rate (slot 21, f64 in xmm1) + volume clamp.
+        assert_eq_i32(low_u32(call_vtbl(mut st, p4, 0u32, page + 64u64, page + 112u64, 0u64, 0u64)).cast_signed(), S_OK)
+        let sett = guest_rd_u64(page + 112u64) ?? 0u64
+        let s_vtbl = guest_rd_u64(sett) ?? 0u64
+        let put_rate_va = guest_rd_u64(s_vtbl + 21u64 * 8u64) ?? 0u64
+        let r_bad = Win64Args { rcx: sett, rdx: 0u64, r8: 0u64, r9: 0u64, stack_args_va: 0u64, xmm0: 0u64, xmm1: std.f64.to_bits(0.0), xmm2: 0u64, xmm3: 0u64 }
+        assert_hr(dispatch_va(mut st, put_rate_va, r_bad), E_INVALIDARG)
+        let r_ok = Win64Args { rcx: sett, rdx: 0u64, r8: 0u64, r9: 0u64, stack_args_va: 0u64, xmm0: 0u64, xmm1: std.f64.to_bits(1.5), xmm2: 0u64, xmm3: 0u64 }
+        assert_hr(dispatch_va(mut st, put_rate_va, r_ok), S_OK)
+        let _ = call_vtbl(mut st, sett, 25u32, 999u64, 0u64, 0u64, 0u64)
+        let _ = call_vtbl(mut st, sett, 24u32, page + 120u64, 0u64, 0u64, 0u64)
+        assert_eq_u64((guest_rd_u32(page + 120u64) ?? 0u32).to_u64(), 100u64)
+
+        let _ = call_vtbl(mut st, sett, 2u32, 0u64, 0u64, 0u64, 0u64)
+        let _ = call_vtbl(mut st, ctrl, 2u32, 0u64, 0u64, 0u64, 0u64)
+        let _ = call_vtbl(mut st, p4, 2u32, 0u64, 0u64, 0u64, 0u64)
+        let _ = call_vtbl(mut st, cf, 2u32, 0u64, 0u64, 0u64, 0u64)
+        assert_hr(dispatch_by_name(mut st, "wmp.dll", "DllCanUnloadNow", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)), S_OK)
+
+        let _ = (try port_guest_mem.vm_free(page, 4096u64)).is_ok()
+        st.destroy()
+    }
+}
+
+test "msvproc_pixels_and_h264_nalus" {
+    let spec_in = VideoStreamSpec {
+        format: .Rgb32, subtype: MF_VIDEO_FORMAT_RGB32, width: 2u64, height: 2u64,
+        stride: 8u64, top_down: true, rc_source: [0i32, 0i32, 2i32, 2i32],
+        rc_target: [0i32, 0i32, 2i32, 2i32], frame_rate: 0u64, pixel_aspect: 0u64,
+    }
+    let bgra = make_zero_vec(16u64)
+    for i in 0u64..4u64 {
+        bgra[i * 4u64] = 16u8
+        bgra[i * 4u64 + 1u64] = 128u8
+        bgra[i * 4u64 + 2u64] = 240u8
+        bgra[i * 4u64 + 3u64] = 0x55u8
+    }
+    let .Some(rgba) = decode_frame_to_rgba(spec_in, bgra.view_of()) else { assert(false); return }
+    assert_eq_u64(rgba[0u64].to_u64(), 240u64)
+    assert_eq_u64(rgba[3u64].to_u64(), 255u64)
+    let spec_nv12 = VideoStreamSpec {
+        format: .Nv12, subtype: MF_VIDEO_FORMAT_NV12, width: 2u64, height: 2u64,
+        stride: 2u64, top_down: true, rc_source: [0i32, 0i32, 2i32, 2i32],
+        rc_target: [0i32, 0i32, 2i32, 2i32], frame_rate: 0u64, pixel_aspect: 0u64,
+    }
+    let nv12 = make_zero_vec(6u64)
+    assert(encode_rgba_to_frame(spec_nv12, rgba.view_of(), mut nv12))
+    let .Some(scaled) = bilinear_resize_rgba(rgba.view_of(), 2u64, 2u64, [0i32, 0i32, 2i32, 2i32], 4u64, 4u64) else {
+        assert(false); return
+    }
+    assert_eq_u64(scaled.len(), 64u64)
+
+    // Annex-B + AVCC extradata + YUV420 NV12 packing.
+    let annex: [u8; 12] = [0u8, 0u8, 0u8, 1u8, 0x67u8, 0x42u8, 0u8, 0u8, 1u8, 0x68u8, 0xCEu8, 0x3Cu8]
+    let nalus = parse_h264_nalus(annex)
+    assert_eq_u64(nalus.len(), 2u64)
+    let sp = extract_sps_pps_from_extradata(annex)
+    assert(sp.sps.is_some() && sp.pps.is_some())
+    let f = DecodedYuv420Frame {
+        width: 2u32, height: 2u32, y: [10u8, 20u8, 30u8, 40u8], u: [100u8], v: [200u8], timestamp: .None, duration: .None,
+    }
+    let .Some(packed) = pack_yuv420_to_subtype(f, MF_VIDEO_FORMAT_NV12) else { assert(false); return }
+    assert_eq_u64(packed.len(), 6u64)
+    assert_eq_u64(packed[4u64].to_u64(), 100u64)
+    assert_eq_u64(packed[5u64].to_u64(), 200u64)
+}
+
+test "asf_packet_roundtrip_and_unavailable_fail_closed" {
+    let stamp = AsfStamp { stream: 1u16, clean: true, object: 3u32, pts_ms: 500u32, duration_ms: 40u16 }
+    let payload: Vec<u8> = []
+    for i in 0u64..120u64 { payload.push(low_u8(i)) }
+    let .Ok(pkts) = asf_packet_encode(stamp, 400u32, payload.view_of(), 64u64) else {
+        assert(false); return
+    }
+    assert(pkts.len() >= 3u64)
+    let dec = asf_decoder_new()
+    let sel: [u16; 1] = [1u16]
+    let got: Vec<u8> = []
+    for i in 0u64..pkts.len() {
+        let .Ok(dr) = asf_decoder_decode(mut dec, pkts[i].view_of(), sel) else {
+            assert(false); return
+        }
+        for f in move dr.frames { slice_push_all(mut got, f.bytes.view_of(), 0u64, f.bytes.len()) }
+    }
+    assert(vec_u8_eq(got.view_of(), payload.view_of()))
+
+    // ADTS framing helper + mp4_supports_subtype.
+    assert(mp4_supports_subtype(false, MF_MEDIA_TYPE_VIDEO, MF_VIDEO_FORMAT_HEVC))
+    assert(!mp4_supports_subtype(true, MF_MEDIA_TYPE_VIDEO, MF_VIDEO_FORMAT_HEVC))
+    let .Ok(adts) = apply_audio_framing(.RawAac { profile: 1u8, frequency: 4u8, channels: 2u8 }, [1u8, 2u8, 3u8]) else {
+        assert(false); return
+    }
+    assert_eq_u64(adts.len(), 10u64)
+    assert_eq_u64(adts[0u64].to_u64(), 0xFFu64)
+
+    // Default host (.Unavailable) fails closed on MFT creation & CVIDEOfilter stubs.
+    provide { port_guest_mem.GuestMemSys } {
+        let st = MfCodecs1State.new()
+        let page = (try port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+        let _ = guest_wr_u32(page, 99u32)
+        assert_hr(dispatch_by_name(mut st, "msmpeg2vdec.dll", "?GetSurfaceSize@CVIDEOfilter@@QEAAJHPEAJ@Z", Win64Args.from_regs(0u64, 0u64, page, 0u64, 0u64)), E_NOTIMPL)
+        assert_eq_u64((guest_rd_u32(page) ?? 1u32).to_u64(), 0u64)
+        assert_hr(dispatch_by_name(mut st, "msmpeg2vdec.dll", "GetH264DecoderFunctionTable", Win64Args.from_regs(page + 8u64, 0u64, 0u64, 0u64, 0u64)), E_NOTIMPL)
+
+        let _ = write_guid(page + 16u64, CLSID_VIDEOPROCESSORMFT)
+        let _ = write_guid(page + 32u64, IID_ICLASSFACTORY)
+        let _ = write_guid(page + 48u64, IID_IMFTRANSFORM)
+        assert_hr(dispatch_by_name(mut st, "msvproc.dll", "DllGetClassObject", Win64Args.from_regs(page + 16u64, page + 32u64, page + 64u64, 0u64, 0u64)), S_OK)
+        let cf = guest_rd_u64(page + 64u64) ?? 0u64
+        assert_eq_i32(low_u32(call_vtbl(mut st, cf, 3u32, 0u64, page + 48u64, page + 72u64, 0u64)).cast_signed(), E_NOTIMPL)
+        let _ = call_vtbl(mut st, cf, 2u32, 0u64, 0u64, 0u64, 0u64)
+        assert_hr(dispatch_by_name(mut st, "msvproc.dll", "DllCanUnloadNow", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)), S_OK)
+
+        // MFCreateASFByteStreamHandler: ASF returns ASF_MAX_SCAN, MP4 returns E_NOTIMPL.
+        assert_hr(dispatch_by_name(mut st, "mfasfsrcsnk.dll", "MFCreateASFByteStreamHandler", Win64Args.from_regs(page + 80u64, 0u64, 0u64, 0u64, 0u64)), S_OK)
+        let bsh = guest_rd_u64(page + 80u64) ?? 0u64
+        assert_eq_i32(low_u32(call_vtbl(mut st, bsh, 6u32, page + 88u64, 0u64, 0u64, 0u64)).cast_signed(), S_OK)
+        assert_eq_u64(guest_rd_u64(page + 88u64) ?? 0u64, ASF_MAX_SCAN)
+        let _ = call_vtbl(mut st, bsh, 2u32, 0u64, 0u64, 0u64, 0u64)
+
+        let _ = (try port_guest_mem.vm_free(page, 4096u64)).is_ok()
+        st.destroy()
+    }
+}

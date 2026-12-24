@@ -1,0 +1,1099 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{mfmp4srcsnk,mf/compressed_audio}.rs
+// and Wine 11.23 / 12.0-rc2 dlls/mfmp4srcsnk/.
+// Copyright (C) 2022, 2024 Rémi Bernon for CodeWeavers, and the Wine project authors.
+
+/// `mfmp4srcsnk.dll`: MPEG-4 byte stream handler plugin factory and fixed-stream
+/// MP3 / MPEG-4 / fMP4 / 3GP (plus AC-3 / ADTS elementary audio) media sinks.
+/// MP4/fMP4/3GP muxing delegates to `MfCodecs1Host.mp4_sink_*` (backed by
+/// `win32-mfreadwrite-ext`'s standalone `Mp4Sink`, fail-closed when unwired).
+namespace win32_t3_mf_codecs_1
+
+/// Return whether the MP4 (`three_gp == false`) or 3GP (`three_gp == true`)
+/// muxer accepts `(major, subtype)`. Exposed for cross-package transcode wiring.
+pub fn mp4_supports_subtype(three_gp: bool, major: port_bytes.Guid, subtype: port_bytes.Guid) -> bool {
+    if major == MF_MEDIA_TYPE_VIDEO {
+        subtype == MF_VIDEO_FORMAT_H264 || (!three_gp && subtype == MF_VIDEO_FORMAT_HEVC)
+    } else if major == MF_MEDIA_TYPE_AUDIO {
+        subtype == MF_AUDIO_FORMAT_AAC
+            || (!three_gp && (subtype == MF_AUDIO_FORMAT_FLOAT || subtype == MF_AUDIO_FORMAT_PCM))
+    } else {
+        false
+    }
+}
+
+priv fn kind_mp4_mode(k: ContainerKind) -> Option<Mp4Mode> {
+    match k {
+        .Mpeg4 => .Some(.File)
+        .FMpeg4 => .Some(.Fragmented)
+        .ThreeGp => .Some(.ThreeGp)
+        _ => .None
+    }
+}
+
+priv fn raw_aac_framing(mut st: MfCodecs1State, mt: u64) -> Result<AudioFraming, i32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    let .Some(bytes) = attr_get_blob(mut st, mt, MF_MT_USER_DATA, 65_535u64) else {
+        return .Err(MF_E_INVALIDMEDIATYPE)
+    }
+    if bytes.len() < 2u64 || bytes.len() > 65_535u64 { return .Err(MF_E_INVALIDMEDIATYPE) }
+    let off = if bytes.len() >= 14u64 { 12u64 } else { 0u64 }
+    let b0 = bytes[off]
+    let b1 = bytes[off + 1u64]
+    let obj_type = b0 >> 3u8
+    let freq = ((b0 & 7u8) << 1u8) | (b1 >> 7u8)
+    let chans = (b1 >> 3u8) & 15u8
+    if obj_type < 1u8 || obj_type > 4u8 || freq > 12u8 || chans < 1u8 || chans > 7u8 || (b1 & 7u8) != 0u8 {
+        return .Err(MF_E_INVALIDMEDIATYPE)
+    }
+    .Ok(.RawAac { profile: obj_type - 1u8, frequency: freq, channels: chans })
+}
+
+priv fn container_framing(mut st: MfCodecs1State, kind: ContainerKind, mt: u64, major: port_bytes.Guid) -> Result<AudioFraming, i32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    let .Ok(got_major) = attr_get_guid(mut st, mt, MF_MT_MAJOR_TYPE) else { return .Err(MF_E_INVALIDMEDIATYPE) }
+    if got_major != major { return .Err(MF_E_INVALIDMEDIATYPE) }
+    let .Ok(sub) = attr_get_guid(mut st, mt, MF_MT_SUBTYPE) else { return .Err(MF_E_INVALIDMEDIATYPE) }
+    match kind {
+        .AudioAc3 => {
+            if sub == MF_AUDIO_FORMAT_AC3 || sub == MF_AUDIO_FORMAT_DD_PLUS { .Ok(.PassThrough) }
+            else { .Err(MF_E_INVALIDMEDIATYPE) }
+        }
+        .AudioAdts => {
+            if sub != MF_AUDIO_FORMAT_AAC { return .Err(MF_E_INVALIDMEDIATYPE) }
+            let payload: u32 = match attr_get_u32(mut st, mt, MF_MT_AAC_PAYLOAD_TYPE) {
+                .Ok(v) => v
+                .Err(hr) => { if hr == MF_E_ATTRIBUTENOTFOUND { 0u32 } else { return .Err(MF_E_INVALIDMEDIATYPE) } }
+            }
+            match payload {
+                0u32 => raw_aac_framing(mut st, mt)
+                1u32 => .Ok(.PassThrough)
+                _ => .Err(MF_E_INVALIDMEDIATYPE)
+            }
+        }
+        .Mp3 => {
+            if sub == MF_AUDIO_FORMAT_MP3 { .Ok(.PassThrough) } else { .Err(MF_E_INVALIDMEDIATYPE) }
+        }
+        .Mpeg4 | .FMpeg4 | .ThreeGp => {
+            if !mp4_supports_subtype(kind == .ThreeGp, major, sub) { return .Err(MF_E_INVALIDMEDIATYPE) }
+            .Ok(.PassThrough)
+        }
+    }
+}
+
+priv fn apply_audio_framing(framing: AudioFraming, move bytes: Vec<u8>) -> Result<Vec<u8>, i32> {
+    match framing {
+        .PassThrough => .Ok(move bytes)
+        .RawAac { profile, frequency, channels } => {
+            let .Some(length) = checked_add64(bytes.len(), 7u64) else { return .Err(MF_E_INVALIDMEDIATYPE) }
+            if length > 0x1FFFu64 || length == 7u64 { return .Err(MF_E_INVALIDMEDIATYPE) }
+            let out = Vec.with_capacity<u8>(length)
+            out.push(0xFFu8)
+            out.push(0xF1u8)
+            out.push((profile << 6u8) | (frequency << 2u8) | (channels >> 2u8))
+            out.push(((channels & 3u8) << 6u8) | low_u8(length >> 11u64))
+            out.push(low_u8(length >> 3u64))
+            out.push(((low_u8(length) & 7u8) << 5u8) | 0x1Fu8)
+            out.push(0xFCu8)
+            slice_push_all(mut out, bytes.view_of(), 0u64, bytes.len())
+            .Ok(move out)
+        }
+    }
+}
+
+priv fn read_sample_bytes_mp4(mut st: MfCodecs1State, sample: u64) -> Result<Vec<u8>, i32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    match read_sample_bytes(mut st, sample) {
+        .Ok(v) => .Ok(move v)
+        .Err(hr) => .Err(if hr == E_INVALIDARG { E_FAIL } else { hr })
+    }
+}
+
+priv fn csink_qi(mut st: MfCodecs1State, this_va: u64, view: u32, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = read_guid(riid) else { return E_POINTER }
+    let .Some(ce) = lookup_com_view(st, this_va, KIND_MP4_SINK, view) else { return E_INVALIDARG }
+    let tv: u64 = if iid == IID_IUNKNOWN || iid == IID_IMFMEDIASINK || iid == IID_IMFFINALIZABLEMEDIASINK {
+        0u64
+    } else if iid == IID_IMFMEDIAEVENTGENERATOR {
+        1u64
+    } else if iid == IID_IMFCLOCKSTATESINK {
+        2u64
+    } else {
+        return E_NOINTERFACE
+    }
+    let .Some(s) = st.mp4_sinks.remove(ce.id) else { return E_INVALIDARG }
+    s.refs += 1u32
+    st.mp4_sinks.insert(ce.id, move s)
+    let _ = guest_wr_u64(ppv, ce.base + tv * 8u64)
+    S_OK
+}
+
+priv fn csink_add_ref(mut st: MfCodecs1State, this_va: u64, view: u32) -> u64 {
+    let .Some(ce) = lookup_com_view(st, this_va, KIND_MP4_SINK, view) else { return 0u64 }
+    let .Some(s) = st.mp4_sinks.remove(ce.id) else { return 0u64 }
+    s.refs += 1u32
+    let r = s.refs.to_u64()
+    st.mp4_sinks.insert(ce.id, move s)
+    r
+}
+
+priv fn csink_release(mut st: MfCodecs1State, this_va: u64, view: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    let .Some(ce) = lookup_com_view(st, this_va, KIND_MP4_SINK, view) else { return 0u64 }
+    let .Some(s) = st.mp4_sinks.remove(ce.id) else { return 0u64 }
+    if s.refs <= 1u32 {
+        let mux = s.muxer_id
+        let bs = s.bytestream_va
+        let eq = s.event_queue_va
+        let clk = s.clock_va
+        let streams = std.mem.take(mut s.streams)
+        free_com_header(mut st, ce.base, 3u32)
+        if mux is .Some(mid) { MfCodecs1Host.mp4_sink_close(mid) }
+        for i in 0u64..streams.len() {
+            com_release(mut st, streams[i].media_type_va)
+            com_release(mut st, streams[i].event_queue_va)
+        }
+        com_release(mut st, clk)
+        com_release(mut st, eq)
+        com_release(mut st, bs)
+        0u64
+    } else {
+        s.refs -= 1u32
+        let r = s.refs.to_u64()
+        st.mp4_sinks.insert(ce.id, move s)
+        r
+    }
+}
+
+priv fn alloc_mp4_stream_sink(mut st: MfCodecs1State, parent_ce: ComEntry, stream_id: u32) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(id) = alloc_obj_id(mut st) else { return .None }
+    let views: [u32; 2] = [VT_MP4_STREAM, VT_MP4_TH]
+    let .Some(base) = alloc_com_header(mut st, KIND_MP4_STREAM, id, views) else { return .None }
+    let .Some(ps) = st.mp4_sinks.remove(parent_ce.id) else {
+        free_com_header(mut st, base, 2u32)
+        return .None
+    }
+    ps.refs += 1u32
+    st.mp4_sinks.insert(parent_ce.id, move ps)
+    st.mp4_streams.insert(id, ContainerStreamSinkObj {
+        base, refs: 1u32, parent_sink_va: parent_ce.base, stream_id
+    })
+    .Some(base)
+}
+
+priv fn mp4_prepare_pass(
+    mut st: MfCodecs1State,
+    bs: u64,
+    mux_opt: Option<u32>,
+    setup_mode: Option<Mp4Mode>,
+    setup_mts: Vec<u64>,
+) -> Result<Option<u32>, i32> needs { port_guest_mem.GuestMemSys, MfCodecs1Host } {
+    let res: Result<Option<u32>, i32> = match setup_mode {
+        .Some(mode) => match MfCodecs1Host.mp4_sink_open(bs, mode, setup_mts.view_of()) {
+            .Handled { hr, value } => if hr < 0i32 { .Err(hr) } else { .Ok(.Some(value)) }
+            .Unavailable => .Err(E_NOTIMPL)
+        }
+        .None => .Ok(mux_opt)
+    }
+    for i in 0u64..setup_mts.len() { com_release(mut st, setup_mts[i]) }
+    res
+}
+
+priv fn csink_begin_finalize(mut st: MfCodecs1State, ce: ComEntry, cb: u64, state_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    let .Some(s) = st.mp4_sinks.remove(ce.id) else { return E_INVALIDARG }
+    if s.shutdown { st.mp4_sinks.insert(ce.id, move s); return MF_E_SHUTDOWN }
+    if s.writing { st.mp4_sinks.insert(ce.id, move s); return MF_E_NOTACCEPTING }
+    let status: i32 = if s.finalized {
+        st.mp4_sinks.insert(ce.id, move s)
+        E_INVALIDARG
+    } else {
+        s.finalized = true
+        let bs = s.bytestream_va
+        let mux_opt = s.muxer_id
+        s.muxer_id = .None
+        let setup_mode: Option<Mp4Mode> = if mux_opt.is_none() { kind_mp4_mode(s.kind) } else { .None }
+        let setup_mts: Vec<u64> = []
+        if setup_mode.is_some() {
+            for i in 0u64..s.streams.len() { setup_mts.push(s.streams[i].media_type_va) }
+        }
+        st.mp4_sinks.insert(ce.id, move s)
+        com_add_ref(mut st, bs)
+        for i in 0u64..setup_mts.len() { com_add_ref(mut st, setup_mts[i]) }
+        let st_hr = match mp4_prepare_pass(mut st, bs, mux_opt, setup_mode, setup_mts) {
+            .Err(hr) => hr
+            .Ok(.Some(mid)) => {
+                let fhr = unwrap_host_hr(MfCodecs1Host.mp4_sink_finalize(mid))
+                MfCodecs1Host.mp4_sink_close(mid)
+                if fhr < 0i32 { fhr } else { S_OK }
+            }
+            .Ok(.None) => S_OK
+        }
+        com_release(mut st, bs)
+        st_hr
+    }
+    if cb != 0u64 {
+        let ar = match unwrap_host_ptr(MfCodecs1Host.mf_create_async_result(0u64, cb, state_va)) {
+            .Ok(v) => v
+            .Err(hr) => return hr
+        }
+        let _ = com_call_hr(mut st, ar, 5u32, [hr_to_rax(status)])
+        let phr = unwrap_host_hr(MfCodecs1Host.mf_put_work_item_ex(MFASYNC_CALLBACK_QUEUE_STANDARD, ar))
+        com_release(mut st, ar)
+        return phr
+    }
+    status
+}
+
+priv fn dispatch_mp4_sink_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    match slot {
+        0u32 => hr_to_rax(csink_qi(mut st, a.rcx, 0u32, a.rdx, a.r8))
+        1u32 => csink_add_ref(mut st, a.rcx, 0u32)
+        2u32 => csink_release(mut st, a.rcx, 0u32)
+        3u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_MP4_SINK, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(s) = st.mp4_sinks.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            if s.shutdown { return hr_to_rax(MF_E_SHUTDOWN) }
+            let _ = guest_wr_u32(a.rdx, MEDIASINK_FIXED_STREAMS | MEDIASINK_RATELESS)
+            hr_to_rax(S_OK)
+        }
+        4u32 => {
+            write_null_out(a.r9)
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_MP4_SINK, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(s) = st.mp4_sinks.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(if s.shutdown { MF_E_SHUTDOWN } else { MF_E_STREAMSINKS_FIXED })
+        }
+        5u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_MP4_SINK, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(s) = st.mp4_sinks.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(if s.shutdown { MF_E_SHUTDOWN } else { MF_E_STREAMSINKS_FIXED })
+        }
+        6u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_MP4_SINK, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(s) = st.mp4_sinks.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            if s.shutdown { return hr_to_rax(MF_E_SHUTDOWN) }
+            let _ = guest_wr_u32(a.rdx, low_u32(s.streams.len()))
+            hr_to_rax(S_OK)
+        }
+        7u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_MP4_SINK, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let idx = a.u32(1u64).to_u64()
+            let .Some(s) = st.mp4_sinks.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            if s.shutdown { return hr_to_rax(MF_E_SHUTDOWN) }
+            if idx >= s.streams.len() { return hr_to_rax(MF_E_INVALIDINDEX) }
+            let sid = s.streams[idx].id
+            let .Some(ss) = alloc_mp4_stream_sink(mut st, ce, sid) else { return hr_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.r8, ss)
+            hr_to_rax(S_OK)
+        }
+        8u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_MP4_SINK, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let sid = a.u32(1u64)
+            let .Some(s) = st.mp4_sinks.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            if s.shutdown { return hr_to_rax(MF_E_SHUTDOWN) }
+            let found = for i in 0u64..s.streams.len() {
+                if s.streams[i].id == sid { break true }
+            } else {
+                false
+            }
+            if !found { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let .Some(ss) = alloc_mp4_stream_sink(mut st, ce, sid) else { return hr_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.r8, ss)
+            hr_to_rax(S_OK)
+        }
+        9u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_MP4_SINK, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let new_clk = a.rdx
+            com_add_ref(mut st, new_clk)
+            let .Some(s) = st.mp4_sinks.remove(ce.id) else {
+                com_release(mut st, new_clk)
+                return hr_to_rax(E_INVALIDARG)
+            }
+            if s.shutdown {
+                st.mp4_sinks.insert(ce.id, move s)
+                com_release(mut st, new_clk)
+                return hr_to_rax(MF_E_SHUTDOWN)
+            }
+            let old_clk = s.clock_va
+            s.clock_va = new_clk
+            st.mp4_sinks.insert(ce.id, move s)
+            com_add_ref(mut st, new_clk)
+            let clk_sink = ce.base + 16u64
+            if old_clk != 0u64 {
+                let _ = com_call_hr(mut st, old_clk, 12u32, [clk_sink])
+                com_release(mut st, old_clk)
+            }
+            if new_clk != 0u64 {
+                let _ = com_call_hr(mut st, new_clk, 11u32, [clk_sink])
+                com_release(mut st, new_clk)
+            }
+            hr_to_rax(S_OK)
+        }
+        10u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_MP4_SINK, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(s) = st.mp4_sinks.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            if s.shutdown { return hr_to_rax(MF_E_SHUTDOWN) }
+            if s.clock_va == 0u64 { return hr_to_rax(MF_E_NO_CLOCK) }
+            let clk = s.clock_va
+            com_add_ref(mut st, clk)
+            let _ = guest_wr_u64(a.rdx, clk)
+            hr_to_rax(S_OK)
+        }
+        11u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_MP4_SINK, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(s) = st.mp4_sinks.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            if s.shutdown { st.mp4_sinks.insert(ce.id, move s); return hr_to_rax(MF_E_SHUTDOWN) }
+            s.shutdown = true
+            let eq = s.event_queue_va
+            let old_clk = s.clock_va
+            s.clock_va = 0u64
+            let seqs: Vec<u64> = []
+            for i in 0u64..s.streams.len() { seqs.push(s.streams[i].event_queue_va) }
+            st.mp4_sinks.insert(ce.id, move s)
+            com_add_ref(mut st, eq)
+            for i in 0u64..seqs.len() { com_add_ref(mut st, seqs[i]) }
+            let _ = com_call_hr(mut st, eq, 9u32, [])
+            com_release(mut st, eq)
+            for i in 0u64..seqs.len() {
+                let _ = com_call_hr(mut st, seqs[i], 9u32, [])
+                com_release(mut st, seqs[i])
+            }
+            if old_clk != 0u64 {
+                let _ = com_call_hr(mut st, old_clk, 12u32, [ce.base + 16u64])
+                com_release(mut st, old_clk)
+            }
+            hr_to_rax(S_OK)
+        }
+        12u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_MP4_SINK, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(csink_begin_finalize(mut st, ce, a.rdx, a.r8))
+        }
+        13u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(com_call_hr(mut st, a.rdx, 4u32, []))
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn forward_event_gen(mut st: MfCodecs1State, eq: u64, slot: u32, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    com_add_ref(mut st, eq)
+    let hr = match slot {
+        3u32 => com_call_hr(mut st, eq, 3u32, [a.u32(1u64).to_u64(), a.r8])
+        4u32 => com_call_hr(mut st, eq, 4u32, [a.rdx, a.r8])
+        5u32 => com_call_hr(mut st, eq, 5u32, [a.rdx, a.r8])
+        6u32 => com_call_hr(mut st, eq, 7u32, [a.u32(1u64).to_u64(), a.r8, a.u32(3u64).to_u64(), a.arg(4u64)])
+        _ => E_NOTIMPL
+    }
+    com_release(mut st, eq)
+    hr
+}
+
+priv fn dispatch_mp4_events_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    match slot {
+        0u32 => hr_to_rax(csink_qi(mut st, a.rcx, 1u32, a.rdx, a.r8))
+        1u32 => csink_add_ref(mut st, a.rcx, 1u32)
+        2u32 => csink_release(mut st, a.rcx, 1u32)
+        3u32 | 4u32 | 5u32 | 6u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_MP4_SINK, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(s) = st.mp4_sinks.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let eq = s.event_queue_va
+            hr_to_rax(forward_event_gen(mut st, eq, slot, a))
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_mp4_clock_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    match slot {
+        0u32 => hr_to_rax(csink_qi(mut st, a.rcx, 2u32, a.rdx, a.r8))
+        1u32 => csink_add_ref(mut st, a.rcx, 2u32)
+        2u32 => csink_release(mut st, a.rcx, 2u32)
+        3u32 | 4u32 | 5u32 | 6u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_MP4_SINK, 2u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(s) = st.mp4_sinks.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            if s.shutdown { return hr_to_rax(MF_E_SHUTDOWN) }
+            let eqs: Vec<u64> = []
+            for i in 0u64..s.streams.len() { eqs.push(s.streams[i].event_queue_va) }
+            for i in 0u64..eqs.len() { com_add_ref(mut st, eqs[i]) }
+            let met = match slot {
+                3u32 | 6u32 => ME_STREAM_SINK_STARTED
+                4u32 => ME_STREAM_SINK_STOPPED
+                _ => ME_STREAM_SINK_PAUSED
+            }
+            for i in 0u64..eqs.len() {
+                let _ = queue_event_param_var(mut st, eqs[i], met, S_OK, 0u64)
+                com_release(mut st, eqs[i])
+            }
+            hr_to_rax(S_OK)
+        }
+        7u32 => {
+            if lookup_com_view(st, a.rcx, KIND_MP4_SINK, 2u32).is_none() { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(E_NOTIMPL)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn css_qi(mut st: MfCodecs1State, this_va: u64, view: u32, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = read_guid(riid) else { return E_POINTER }
+    let .Some(ce) = lookup_com_view(st, this_va, KIND_MP4_STREAM, view) else { return E_INVALIDARG }
+    let tv: u64 = if iid == IID_IUNKNOWN || iid == IID_IMFSTREAMSINK || iid == IID_IMFMEDIAEVENTGENERATOR {
+        0u64
+    } else if iid == IID_IMFMEDIATYPEHANDLER {
+        1u64
+    } else {
+        return E_NOINTERFACE
+    }
+    let .Some(ss) = st.mp4_streams.remove(ce.id) else { return E_INVALIDARG }
+    ss.refs += 1u32
+    st.mp4_streams.insert(ce.id, ss)
+    let _ = guest_wr_u64(ppv, ce.base + tv * 8u64)
+    S_OK
+}
+
+priv fn css_add_ref(mut st: MfCodecs1State, this_va: u64, view: u32) -> u64 {
+    let .Some(ce) = lookup_com_view(st, this_va, KIND_MP4_STREAM, view) else { return 0u64 }
+    let .Some(ss) = st.mp4_streams.remove(ce.id) else { return 0u64 }
+    ss.refs += 1u32
+    let r = ss.refs.to_u64()
+    st.mp4_streams.insert(ce.id, ss)
+    r
+}
+
+priv fn css_release(mut st: MfCodecs1State, this_va: u64, view: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    let .Some(ce) = lookup_com_view(st, this_va, KIND_MP4_STREAM, view) else { return 0u64 }
+    let .Some(ss) = st.mp4_streams.remove(ce.id) else { return 0u64 }
+    if ss.refs <= 1u32 {
+        let parent = ss.parent_sink_va
+        free_com_header(mut st, ce.base, 2u32)
+        if parent != 0u64 { let _ = csink_release(mut st, parent, 0u32) }
+        0u64
+    } else {
+        ss.refs -= 1u32
+        let r = ss.refs.to_u64()
+        st.mp4_streams.insert(ce.id, ss)
+        r
+    }
+}
+
+priv fn css_lookup_eq(st: MfCodecs1State, ss: ContainerStreamSinkObj) -> Result<u64, i32> {
+    let .Some(pce) = lookup_com_view(st, ss.parent_sink_va, KIND_MP4_SINK, 0u32) else {
+        return .Err(MF_E_STREAMSINK_REMOVED)
+    }
+    let .Some(ps) = st.mp4_sinks.get_view(pce.id) else { return .Err(MF_E_STREAMSINK_REMOVED) }
+    if ps.shutdown { return .Err(MF_E_STREAMSINK_REMOVED) }
+    for i in 0u64..ps.streams.len() {
+        if ps.streams[i].id == ss.stream_id { return .Ok(ps.streams[i].event_queue_va) }
+    }
+    .Err(MF_E_STREAMSINK_REMOVED)
+}
+
+priv fn css_process_sample(mut st: MfCodecs1State, ss: ContainerStreamSinkObj, sample: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    let .Some(pce) = lookup_com_view(st, ss.parent_sink_va, KIND_MP4_SINK, 0u32) else {
+        return MF_E_STREAMSINK_REMOVED
+    }
+    let .Some(ps) = st.mp4_sinks.remove(pce.id) else { return MF_E_STREAMSINK_REMOVED }
+    if ps.shutdown { st.mp4_sinks.insert(pce.id, move ps); return MF_E_STREAMSINK_REMOVED }
+    if ps.finalized { st.mp4_sinks.insert(pce.id, move ps); return MF_E_INVALIDREQUEST }
+    if ps.writing { st.mp4_sinks.insert(pce.id, move ps); return MF_E_NOTACCEPTING }
+    let framing_opt: Option<AudioFraming> = .None
+    for i in 0u64..ps.streams.len() {
+        if ps.streams[i].id == ss.stream_id { framing_opt = .Some(ps.streams[i].framing); break }
+    }
+    let .Some(framing) = framing_opt else {
+        st.mp4_sinks.insert(pce.id, move ps)
+        return MF_E_STREAMSINK_REMOVED
+    }
+    ps.writing = true
+    let bs = ps.bytestream_va
+    let mux_opt = ps.muxer_id
+    ps.muxer_id = .None
+    let setup_mode: Option<Mp4Mode> = if mux_opt.is_none() { kind_mp4_mode(ps.kind) } else { .None }
+    let setup_mts: Vec<u64> = []
+    if setup_mode.is_some() {
+        for i in 0u64..ps.streams.len() { setup_mts.push(ps.streams[i].media_type_va) }
+    }
+    st.mp4_sinks.insert(pce.id, move ps)
+    com_add_ref(mut st, bs)
+    for i in 0u64..setup_mts.len() { com_add_ref(mut st, setup_mts[i]) }
+
+    let out_mux: Option<u32> = mux_opt
+    let res_hr: i32 = match read_sample_bytes_mp4(mut st, sample) {
+        .Err(hr) => {
+            for i in 0u64..setup_mts.len() { com_release(mut st, setup_mts[i]) }
+            hr
+        }
+        .Ok(raw) => match apply_audio_framing(framing, move raw) {
+            .Err(hr) => {
+                for i in 0u64..setup_mts.len() { com_release(mut st, setup_mts[i]) }
+                hr
+            }
+            .Ok(bytes) => {
+                let is_shut = match st.mp4_sinks.get_view(pce.id) {
+                    .Some(v) => v.shutdown
+                    .None => true
+                }
+                if is_shut {
+                    for i in 0u64..setup_mts.len() { com_release(mut st, setup_mts[i]) }
+                    MF_E_STREAMSINK_REMOVED
+                } else {
+                    match mp4_prepare_pass(mut st, bs, mux_opt, setup_mode, setup_mts) {
+                        .Err(hr) => hr
+                        .Ok(m_opt) => {
+                            out_mux = m_opt
+                            match m_opt {
+                                .Some(mid) => match MfCodecs1Host.mp4_sink_sample(mid, (ss.stream_id - 1u32).to_u64(), sample, bytes.view_of()) {
+                                    .Handled { hr, .. } => if hr < 0i32 { hr } else { S_OK }
+                                    .Unavailable => E_NOTIMPL
+                                }
+                                .None => {
+                                    let whr = bs_write_all(mut st, bs, bytes.view_of())
+                                    if whr == STG_E_WRITEFAULT { E_FAIL } else if whr < 0i32 { whr } else { S_OK }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    com_release(mut st, bs)
+    let mux_started = match out_mux { .Some(mid) => MfCodecs1Host.mp4_sink_started(mid), .None => false }
+    if st.mp4_sinks.remove(pce.id) is .Some(ps2) {
+        ps2.writing = false
+        if res_hr >= 0i32 || mux_started { ps2.started = true }
+        ps2.muxer_id = out_mux
+        st.mp4_sinks.insert(pce.id, move ps2)
+    } else if out_mux is .Some(mid) {
+        MfCodecs1Host.mp4_sink_close(mid)
+    }
+    res_hr
+}
+
+priv fn dispatch_mp4_stream_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    match slot {
+        0u32 => hr_to_rax(css_qi(mut st, a.rcx, 0u32, a.rdx, a.r8))
+        1u32 => css_add_ref(mut st, a.rcx, 0u32)
+        2u32 => css_release(mut st, a.rcx, 0u32)
+        3u32 | 4u32 | 5u32 | 6u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_MP4_STREAM, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(ss) = st.mp4_streams.lookup(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            match css_lookup_eq(st, ss) {
+                .Ok(eq) => hr_to_rax(forward_event_gen(mut st, eq, slot, a))
+                .Err(hr) => hr_to_rax(hr)
+            }
+        }
+        7u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_MP4_STREAM, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(ss) = st.mp4_streams.lookup(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(pce) = lookup_com_view(st, ss.parent_sink_va, KIND_MP4_SINK, 0u32) else {
+                return hr_to_rax(MF_E_STREAMSINK_REMOVED)
+            }
+            let .Some(ps) = st.mp4_sinks.remove(pce.id) else { return hr_to_rax(MF_E_STREAMSINK_REMOVED) }
+            if ps.shutdown { st.mp4_sinks.insert(pce.id, move ps); return hr_to_rax(MF_E_STREAMSINK_REMOVED) }
+            ps.refs += 1u32
+            st.mp4_sinks.insert(pce.id, move ps)
+            let _ = guest_wr_u64(a.rdx, ss.parent_sink_va)
+            hr_to_rax(S_OK)
+        }
+        8u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_MP4_STREAM, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(ss) = st.mp4_streams.lookup(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, ss.stream_id)
+            hr_to_rax(S_OK)
+        }
+        9u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_MP4_STREAM, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(ss) = st.mp4_streams.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            ss.refs += 1u32
+            st.mp4_streams.insert(ce.id, ss)
+            let _ = guest_wr_u64(a.rdx, ce.base + 8u64)
+            hr_to_rax(S_OK)
+        }
+        10u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_MP4_STREAM, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(ss) = st.mp4_streams.lookup(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(css_process_sample(mut st, ss, a.rdx))
+        }
+        11u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_MP4_STREAM, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(ss) = st.mp4_streams.lookup(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(pce) = lookup_com_view(st, ss.parent_sink_va, KIND_MP4_SINK, 0u32) else {
+                return hr_to_rax(MF_E_STREAMSINK_REMOVED)
+            }
+            let mt = a.u32(1u64)
+            if mt > 3u32 || (mt >= 2u32 && a.r8 == 0u64) { return hr_to_rax(E_INVALIDARG) }
+            let .Some(ps) = st.mp4_sinks.get_view(pce.id) else { return hr_to_rax(MF_E_STREAMSINK_REMOVED) }
+            if ps.shutdown { return hr_to_rax(MF_E_STREAMSINK_REMOVED) }
+            if ps.finalized { return hr_to_rax(MF_E_INVALIDREQUEST) }
+            if ps.writing { return hr_to_rax(MF_E_NOTACCEPTING) }
+            match css_lookup_eq(st, ss) {
+                .Ok(eq) => {
+                    com_add_ref(mut st, eq)
+                    let hr = queue_event_param_var(mut st, eq, ME_STREAM_SINK_MARKER, S_OK, a.r9)
+                    com_release(mut st, eq)
+                    hr_to_rax(hr)
+                }
+                .Err(hr) => hr_to_rax(hr)
+            }
+        }
+        12u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_MP4_STREAM, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(ss) = st.mp4_streams.lookup(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            match css_lookup_eq(st, ss) {
+                .Ok(_) => hr_to_rax(S_OK)
+                .Err(_) => hr_to_rax(MF_E_STREAMSINK_REMOVED)
+            }
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn cth_get_current(mut st: MfCodecs1State, this_va: u64, pp_mt: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    if pp_mt == 0u64 { return E_POINTER }
+    write_null_out(pp_mt)
+    let .Some(ce) = lookup_com_view(st, this_va, KIND_MP4_STREAM, 1u32) else { return E_INVALIDARG }
+    let .Some(ss) = st.mp4_streams.lookup(ce.id) else { return E_INVALIDARG }
+    let .Some(pce) = lookup_com_view(st, ss.parent_sink_va, KIND_MP4_SINK, 0u32) else { return MF_E_STREAMSINK_REMOVED }
+    let .Some(ps) = st.mp4_sinks.get_view(pce.id) else { return MF_E_STREAMSINK_REMOVED }
+    let mt_va: u64 = 0u64
+    for i in 0u64..ps.streams.len() {
+        if ps.streams[i].id == ss.stream_id { mt_va = ps.streams[i].media_type_va; break }
+    }
+    if mt_va == 0u64 { return MF_E_NOT_INITIALIZED }
+    com_add_ref(mut st, mt_va)
+    let _ = guest_wr_u64(pp_mt, mt_va)
+    S_OK
+}
+
+priv fn dispatch_mp4_th_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    match slot {
+        0u32 => hr_to_rax(css_qi(mut st, a.rcx, 1u32, a.rdx, a.r8))
+        1u32 => css_add_ref(mut st, a.rcx, 1u32)
+        2u32 => css_release(mut st, a.rcx, 1u32)
+        3u32 => {
+            write_null_out(a.r8)
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_MP4_STREAM, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(ss) = st.mp4_streams.lookup(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(pce) = lookup_com_view(st, ss.parent_sink_va, KIND_MP4_SINK, 0u32) else { return hr_to_rax(MF_E_STREAMSINK_REMOVED) }
+            let .Some(ps) = st.mp4_sinks.get_view(pce.id) else { return hr_to_rax(MF_E_STREAMSINK_REMOVED) }
+            if ps.shutdown { return hr_to_rax(MF_E_STREAMSINK_REMOVED) }
+            let kind = ps.kind
+            let major_opt: Option<port_bytes.Guid> = .None
+            for i in 0u64..ps.streams.len() {
+                if ps.streams[i].id == ss.stream_id { major_opt = .Some(ps.streams[i].major_type); break }
+            }
+            let .Some(major) = major_opt else { return hr_to_rax(MF_E_STREAMSINK_REMOVED) }
+            match container_framing(mut st, kind, a.rdx, major) {
+                .Ok(_) => hr_to_rax(S_OK)
+                .Err(hr) => hr_to_rax(hr)
+            }
+        }
+        4u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            if lookup_com_view(st, a.rcx, KIND_MP4_STREAM, 1u32).is_none() { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, 1u32)
+            hr_to_rax(S_OK)
+        }
+        5u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            if a.u32(1u64) != 0u32 { return hr_to_rax(MF_E_NO_MORE_TYPES) }
+            hr_to_rax(cth_get_current(mut st, a.rcx, a.r8))
+        }
+        6u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_MP4_STREAM, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(ss) = st.mp4_streams.lookup(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(pce) = lookup_com_view(st, ss.parent_sink_va, KIND_MP4_SINK, 0u32) else { return hr_to_rax(MF_E_STREAMSINK_REMOVED) }
+            let cloned = match copy_media_type(mut st, a.rdx) {
+                .Ok(v) => v
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            let .Some(chk) = st.mp4_sinks.get_view(pce.id) else {
+                com_release(mut st, cloned)
+                return hr_to_rax(MF_E_STREAMSINK_REMOVED)
+            }
+            let kind = chk.kind
+            let major_opt: Option<port_bytes.Guid> = .None
+            for i in 0u64..chk.streams.len() {
+                if chk.streams[i].id == ss.stream_id { major_opt = .Some(chk.streams[i].major_type); break }
+            }
+            let .Some(major) = major_opt else {
+                com_release(mut st, cloned)
+                return hr_to_rax(MF_E_STREAMSINK_REMOVED)
+            }
+            let framing = match container_framing(mut st, kind, cloned, major) {
+                .Ok(v) => v
+                .Err(hr) => { com_release(mut st, cloned); return hr_to_rax(hr) }
+            }
+            let .Some(ps) = st.mp4_sinks.remove(pce.id) else {
+                com_release(mut st, cloned)
+                return hr_to_rax(MF_E_STREAMSINK_REMOVED)
+            }
+            if ps.shutdown {
+                st.mp4_sinks.insert(pce.id, move ps)
+                com_release(mut st, cloned)
+                return hr_to_rax(MF_E_STREAMSINK_REMOVED)
+            }
+            if ps.writing || ps.finalized || ps.started {
+                st.mp4_sinks.insert(pce.id, move ps)
+                com_release(mut st, cloned)
+                return hr_to_rax(MF_E_INVALIDREQUEST)
+            }
+            let old_mt: u64 = 0u64
+            let updated = for i in 0u64..ps.streams.len() {
+                if ps.streams[i].id == ss.stream_id {
+                    ps.streams[i].framing = framing
+                    old_mt = ps.streams[i].media_type_va
+                    ps.streams[i].media_type_va = cloned
+                    break true
+                }
+            } else {
+                false
+            }
+            let old_mux: Option<u32> = if updated {
+                let m = ps.muxer_id
+                ps.muxer_id = .None
+                m
+            } else {
+                .None
+            }
+            st.mp4_sinks.insert(pce.id, move ps)
+            if !updated { com_release(mut st, cloned); return hr_to_rax(MF_E_STREAMSINK_REMOVED) }
+            com_release(mut st, old_mt)
+            if old_mux is .Some(mid) { MfCodecs1Host.mp4_sink_close(mid) }
+            hr_to_rax(S_OK)
+        }
+        7u32 => hr_to_rax(cth_get_current(mut st, a.rcx, a.rdx))
+        8u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_MP4_STREAM, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(ss) = st.mp4_streams.lookup(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(pce) = lookup_com_view(st, ss.parent_sink_va, KIND_MP4_SINK, 0u32) else { return hr_to_rax(MF_E_STREAMSINK_REMOVED) }
+            let .Some(ps) = st.mp4_sinks.get_view(pce.id) else { return hr_to_rax(MF_E_STREAMSINK_REMOVED) }
+            if ps.shutdown { return hr_to_rax(MF_E_STREAMSINK_REMOVED) }
+            let major = MF_MEDIA_TYPE_AUDIO
+            for i in 0u64..ps.streams.len() {
+                if ps.streams[i].id == ss.stream_id { major = ps.streams[i].major_type; break }
+            }
+            let _ = write_guid(a.rdx, major)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn add_container_stream(
+    mut st: MfCodecs1State,
+    kind: ContainerKind,
+    mt_ptr: u64,
+    default_major: port_bytes.Guid,
+    stream_id: u32,
+) -> Result<ContainerStream, i32> needs { port_guest_mem.GuestMemSys, MfCodecs1Host } {
+    let mt = match copy_media_type(mut st, mt_ptr) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    if kind == .Mp3 {
+        if attr_get_guid(mut st, mt, MF_MT_SUBTYPE) is .Err(hr) {
+            if hr == MF_E_ATTRIBUTENOTFOUND {
+                let shr = attr_set_guid(mut st, mt, MF_MT_SUBTYPE, MF_AUDIO_FORMAT_MP3)
+                if shr < 0i32 { com_release(mut st, mt); return .Err(shr) }
+            }
+        }
+    }
+    let framing = match container_framing(mut st, kind, mt, default_major) {
+        .Ok(v) => v
+        .Err(hr) => { com_release(mut st, mt); return .Err(hr) }
+    }
+    let seq = match unwrap_host_ptr(MfCodecs1Host.mf_create_event_queue()) {
+        .Ok(v) => v
+        .Err(hr) => { com_release(mut st, mt); return .Err(hr) }
+    }
+    .Ok(ContainerStream { id: stream_id, major_type: default_major, framing, media_type_va: mt, event_queue_va: seq })
+}
+
+priv fn release_container_streams(mut st: MfCodecs1State, move streams: Vec<ContainerStream>) needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    for i in 0u64..streams.len() {
+        com_release(mut st, streams[i].media_type_va)
+        com_release(mut st, streams[i].event_queue_va)
+    }
+}
+
+priv fn create_container_sink(
+    mut st: MfCodecs1State,
+    kind: ContainerKind,
+    p_bs: u64,
+    p_video_mt: u64,
+    p_audio_mt: u64,
+    pp_sink: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs1Host } {
+    if p_bs == 0u64 || pp_sink == 0u64 { return E_POINTER }
+    write_null_out(pp_sink)
+    if p_video_mt == 0u64 && p_audio_mt == 0u64 { return E_INVALIDARG }
+    let caps = match bs_get_caps(mut st, p_bs) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    if (caps & MFBYTESTREAM_IS_WRITABLE) == 0u32 { return E_INVALIDARG }
+    if kind_mp4_mode(kind).is_some() && (caps & MFBYTESTREAM_IS_SEEKABLE) == 0u32 {
+        return MF_E_BYTESTREAM_NOT_SEEKABLE
+    }
+    com_add_ref(mut st, p_bs)
+    let eq = match unwrap_host_ptr(MfCodecs1Host.mf_create_event_queue()) {
+        .Ok(v) => v
+        .Err(hr) => { com_release(mut st, p_bs); return hr }
+    }
+    let streams: Vec<ContainerStream> = []
+    let next_id: u32 = 1u32
+    if p_video_mt != 0u64 {
+        match add_container_stream(mut st, kind, p_video_mt, MF_MEDIA_TYPE_VIDEO, next_id) {
+            .Ok(cs) => { streams.push(cs); next_id += 1u32 }
+            .Err(hr) => { com_release(mut st, eq); com_release(mut st, p_bs); return hr }
+        }
+    }
+    if p_audio_mt != 0u64 {
+        match add_container_stream(mut st, kind, p_audio_mt, MF_MEDIA_TYPE_AUDIO, next_id) {
+            .Ok(cs) => streams.push(cs)
+            .Err(hr) => {
+                release_container_streams(mut st, move streams)
+                com_release(mut st, eq)
+                com_release(mut st, p_bs)
+                return hr
+            }
+        }
+    }
+    let .Some(id) = alloc_obj_id(mut st) else {
+        release_container_streams(mut st, move streams)
+        com_release(mut st, eq)
+        com_release(mut st, p_bs)
+        return E_OUTOFMEMORY
+    }
+    let views: [u32; 3] = [VT_MP4_SINK, VT_MP4_EVENTS, VT_MP4_CLOCK]
+    let .Some(base) = alloc_com_header(mut st, KIND_MP4_SINK, id, views) else {
+        release_container_streams(mut st, move streams)
+        com_release(mut st, eq)
+        com_release(mut st, p_bs)
+        return E_OUTOFMEMORY
+    }
+    st.mp4_sinks.insert(id, ContainerSinkObj {
+        base, refs: 1u32, kind, shutdown: false, finalized: false, writing: false, started: false,
+        muxer_id: .None, bytestream_va: p_bs, event_queue_va: eq, clock_va: 0u64, streams: move streams,
+    })
+    let _ = guest_wr_u64(pp_sink, base)
+    S_OK
+}
+
+/// Cross-package helper for `win32-mf-core`'s AC-3 / ADTS media sink factories.
+pub fn create_compressed_audio_sink(
+    mut st: MfCodecs1State,
+    kind: AudioSinkKind,
+    stream_va: u64,
+    audio_type_va: u64,
+    pp_sink: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs1Host } {
+    write_null_out(pp_sink)
+    if audio_type_va == 0u64 { return E_POINTER }
+    let ck: ContainerKind = match kind { .Ac3 => .AudioAc3, .Adts => .AudioAdts }
+    create_container_sink(mut st, ck, stream_va, 0u64, audio_type_va, pp_sink)
+}
+
+priv fn mp4_fac_qi(mut st: MfCodecs1State, this_va: u64, view: u32, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = read_guid(riid) else { return E_POINTER }
+    let .Some(ce) = lookup_com_view(st, this_va, KIND_MP4_CF, view) else { return E_INVALIDARG }
+    let .Some(f) = st.mp4_cfs.remove(ce.id) else { return E_INVALIDARG }
+    let tv: Option<u64> = if iid == IID_IUNKNOWN || iid == IID_ICLASSFACTORY {
+        .Some(0u64)
+    } else if iid == IID_IMFSINKCLASSFACTORY && !f.is_handler {
+        .Some(1u64)
+    } else {
+        .None
+    }
+    let .Some(v) = tv else { st.mp4_cfs.insert(ce.id, f); return E_NOINTERFACE }
+    f.refs += 1u32
+    st.mp4_cfs.insert(ce.id, f)
+    let _ = guest_wr_u64(ppv, ce.base + v * 8u64)
+    S_OK
+}
+
+priv fn mp4_fac_add_ref(mut st: MfCodecs1State, this_va: u64, view: u32) -> u64 {
+    let .Some(ce) = lookup_com_view(st, this_va, KIND_MP4_CF, view) else { return 0u64 }
+    let .Some(f) = st.mp4_cfs.remove(ce.id) else { return 0u64 }
+    f.refs += 1u32
+    let r = f.refs.to_u64()
+    st.mp4_cfs.insert(ce.id, f)
+    r
+}
+
+priv fn mp4_fac_release(mut st: MfCodecs1State, this_va: u64, view: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(ce) = lookup_com_view(st, this_va, KIND_MP4_CF, view) else { return 0u64 }
+    let .Some(f) = st.mp4_cfs.remove(ce.id) else { return 0u64 }
+    if f.refs <= 1u32 {
+        free_com_header(mut st, ce.base, 2u32)
+        0u64
+    } else {
+        f.refs -= 1u32
+        let r = f.refs.to_u64()
+        st.mp4_cfs.insert(ce.id, f)
+        r
+    }
+}
+
+priv fn dispatch_mp4_cf_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    match slot {
+        0u32 => hr_to_rax(mp4_fac_qi(mut st, a.rcx, 0u32, a.rdx, a.r8))
+        1u32 => mp4_fac_add_ref(mut st, a.rcx, 0u32)
+        2u32 => mp4_fac_release(mut st, a.rcx, 0u32)
+        3u32 => {
+            if a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r9)
+            if a.rdx != 0u64 { return hr_to_rax(CLASS_E_NOAGGREGATION) }
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_MP4_CF, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(f) = st.mp4_cfs.lookup(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            if f.is_handler {
+                let .Some(h) = create_bs_handler(mut st, false) else { return hr_to_rax(E_OUTOFMEMORY) }
+                let hr = bs_handler_qi(mut st, h, a.r8, a.r9)
+                let _ = bs_handler_release(mut st, h)
+                return hr_to_rax(hr)
+            }
+            hr_to_rax(mp4_fac_qi(mut st, a.rcx, 0u32, a.r8, a.r9))
+        }
+        4u32 => {
+            if a.u32(1u64) != 0u32 { st.mp4_locks += 1u64 }
+            else if st.mp4_locks > 0u64 { st.mp4_locks -= 1u64 }
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_mp4_scf_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    match slot {
+        0u32 => hr_to_rax(mp4_fac_qi(mut st, a.rcx, 1u32, a.rdx, a.r8))
+        1u32 => mp4_fac_add_ref(mut st, a.rcx, 1u32)
+        2u32 => mp4_fac_release(mut st, a.rcx, 1u32)
+        3u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_MP4_CF, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(f) = st.mp4_cfs.lookup(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            if f.is_handler { return hr_to_rax(E_NOTIMPL) }
+            let p_bs = a.arg(1u64)
+            let p_vid = a.arg(2u64)
+            let p_aud = a.arg(3u64)
+            let pp_sink = a.arg(4u64)
+            match f.kind {
+                .Mp3 | .AudioAc3 | .AudioAdts => hr_to_rax(create_container_sink(mut st, f.kind, p_bs, 0u64, p_aud, pp_sink))
+                .Mpeg4 => hr_to_rax(create_container_sink(mut st, .Mpeg4, p_bs, p_vid, p_aud, pp_sink))
+                .FMpeg4 => hr_to_rax(create_container_sink(mut st, .FMpeg4, p_bs, p_vid, p_aud, pp_sink))
+                .ThreeGp => hr_to_rax(create_container_sink(mut st, .ThreeGp, p_bs, p_vid, p_aud, pp_sink))
+            }
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn mfmp4srcsnk_dll_can_unload_now(st: MfCodecs1State) -> i32 {
+    if st.mp4_locks == 0u64 { S_OK } else { S_FALSE }
+}
+
+priv fn mfmp4srcsnk_dll_get_class_object(mut st: MfCodecs1State, rclsid: u64, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(clsid) = read_guid(rclsid) else { return E_INVALIDARG }
+    let is_handler = false
+    let kind: ContainerKind = .Mp3
+    if clsid == CLSID_MPEG4BYTESTREAMHANDLERPLUGIN { is_handler = true }
+    else if clsid == CLSID_MFMP3SINKCLASSFACTORY { kind = .Mp3 }
+    else if clsid == CLSID_MFMPEG4SINKCLASSFACTORY { kind = .Mpeg4 }
+    else if clsid == CLSID_MFFMPEG4SINKCLASSFACTORY { kind = .FMpeg4 }
+    else if clsid == CLSID_MF3GPSINKCLASSFACTORY { kind = .ThreeGp }
+    else { return CLASS_E_CLASSNOTAVAILABLE }
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let views: [u32; 2] = [VT_MP4_CF, VT_MP4_SCF]
+    let .Some(base) = alloc_com_header(mut st, KIND_MP4_CF, id, views) else { return E_OUTOFMEMORY }
+    st.mp4_cfs.insert(id, Mp4FactoryObj { base, refs: 1u32, is_handler, kind })
+    let hr = mp4_fac_qi(mut st, base, 0u32, riid, ppv)
+    let _ = mp4_fac_release(mut st, base, 0u32)
+    hr
+}
+
+priv fn mfmp4srcsnk_dll_register_server() -> i32 { S_OK }
+priv fn mfmp4srcsnk_dll_unregister_server() -> i32 { S_OK }
+
+priv fn mf_create_mp3_media_sink(mut st: MfCodecs1State, p_bs: u64, pp_sink: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    if pp_sink == 0u64 { return E_POINTER }
+    write_null_out(pp_sink)
+    if p_bs == 0u64 { return E_POINTER }
+    let mt = match unwrap_host_ptr(MfCodecs1Host.mf_create_media_type()) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let _ = attr_set_guid(mut st, mt, MF_MT_MAJOR_TYPE, MF_MEDIA_TYPE_AUDIO)
+    let _ = attr_set_guid(mut st, mt, MF_MT_SUBTYPE, MF_AUDIO_FORMAT_MP3)
+    let hr = create_container_sink(mut st, .Mp3, p_bs, 0u64, mt, pp_sink)
+    com_release(mut st, mt)
+    hr
+}

@@ -1,0 +1,1292 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{mfasfsrcsnk,mfasfsrcsnk/sink_info,
+// mfasfsrcsnk/sink_writer,mfplat/sink_io}.rs and Wine 11.23 / 12.0-rc2
+// dlls/mfasfsrcsnk/.
+// Copyright (C) 2022, 2024 Rémi Bernon for CodeWeavers, and the Wine project authors.
+
+/// `mfasfsrcsnk.dll` rateless ASF media sink: `IMFFinalizableMediaSink` (14
+/// slots), `IMFMediaEventGenerator` (7 slots), `IMFClockStateSink` (8 slots,
+/// slot 7 uses `xmm2` `f32`), shared `IMFASFContentInfo` view (10 slots),
+/// `IMFStreamSink` (13 slots), `IMFMediaTypeHandler` (9 slots), synchronous
+/// `AsfSinkWriter`, clock replacement, and finalized async token tracking.
+namespace win32_t3_mf_codecs_1
+
+priv fn asf_claim_enter(mut st: MfCodecs1State, sink_id: u32, configuring: bool) -> i32 {
+    let .Some(s) = st.asf_sinks.remove(sink_id) else { return E_INVALIDARG }
+    let hr = if s.shutdown {
+        MF_E_SHUTDOWN
+    } else if s.busy {
+        MF_E_NOTACCEPTING
+    } else if s.finalized || (configuring && s.writer.is_some()) {
+        MF_E_INVALIDREQUEST
+    } else {
+        s.busy = true
+        S_OK
+    }
+    st.asf_sinks.insert(sink_id, move s)
+    hr
+}
+
+priv fn asf_claim_exit(mut st: MfCodecs1State, sink_id: u32) {
+    if st.asf_sinks.remove(sink_id) is .Some(s) {
+        s.busy = false
+        st.asf_sinks.insert(sink_id, move s)
+    }
+}
+
+priv fn release_asf_sink_streams(mut st: MfCodecs1State, move streams: Vec<AsfSinkStream>, shutdown_eq: bool) needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    for i in 0u64..streams.len() {
+        if shutdown_eq { let _ = com_call_hr(mut st, streams[i].event_queue_va, 9u32, []) }
+        com_release(mut st, streams[i].media_type_va)
+        com_release(mut st, streams[i].event_queue_va)
+    }
+}
+
+priv fn sink_info_make_stream(mut st: MfCodecs1State, number: u16, mt: u64) -> Result<AsfSinkStream, i32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    if number < 1u16 || number > 127u16 { return .Err(MF_E_INVALIDSTREAMNUMBER) }
+    let media_va: u64 = 0u64
+    if mt != 0u64 {
+        let copy = match copy_media_type(mut st, mt) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        match asf_spec(mut st, number, copy) {
+            .Ok(_) => media_va = copy
+            .Err(hr) => { com_release(mut st, copy); return .Err(hr) }
+        }
+    }
+    let eq = match unwrap_host_ptr(MfCodecs1Host.mf_create_event_queue()) {
+        .Ok(v) => v
+        .Err(hr) => { com_release(mut st, media_va); return .Err(hr) }
+    }
+    .Ok(AsfSinkStream { id: number.to_u32(), media_type_va: media_va, event_queue_va: eq })
+}
+
+priv fn sink_info_prepared(mut st: MfCodecs1State, profile: u64) -> Result<Vec<AsfSinkStream>, i32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    let entries = match asf_media(mut st, profile, true) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+    let out: Vec<AsfSinkStream> = []
+    let err_hr = S_OK
+    for i in 0u64..entries.len() {
+        if err_hr >= 0i32 {
+            match sink_info_make_stream(mut st, entries[i].0, entries[i].1) {
+                .Ok(ss) => out.push(ss)
+                .Err(hr) => err_hr = hr
+            }
+        }
+        com_release(mut st, entries[i].1)
+    }
+    if err_hr < 0i32 {
+        release_asf_sink_streams(mut st, move out, false)
+        return .Err(err_hr)
+    }
+    .Ok(move out)
+}
+
+priv struct SinkInfoInit {
+    content_va: u64
+    streams: Vec<AsfSinkStream>
+}
+
+priv fn sink_info_create(mut st: MfCodecs1State, info_va: u64) -> Result<SinkInfoInit, i32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    let owned = match create_asf_content_info_raw(mut st) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let streams: Vec<AsfSinkStream> = []
+    if info_va != 0u64 {
+        let vhr = validate_asf_sink_profile(mut st, info_va)
+        if vhr < 0i32 { com_release(mut st, owned); return .Err(vhr) }
+        let profile = match receive_com_slot0(mut st, info_va, 6u32) {
+            .Ok(v) => v
+            .Err(hr) => { com_release(mut st, owned); return .Err(hr) }
+        }
+        match sink_info_prepared(mut st, profile) {
+            .Ok(v) => streams = move v
+            .Err(hr) => { com_release(mut st, profile); com_release(mut st, owned); return .Err(hr) }
+        }
+        let shr = ci_set_profile_inner(mut st, owned, profile)
+        com_release(mut st, profile)
+        if shr < 0i32 {
+            release_asf_sink_streams(mut st, move streams, false)
+            com_release(mut st, owned)
+            return .Err(shr)
+        }
+        if lookup_com(st, info_va, KIND_ASF_CONTENT_INFO) is .Some(src_ce) {
+            let props_copy: Vec<AsfPropStoreEntry> = []
+            let psz: u32 = ASF_DEFAULT_PACKET_SIZE.to_u32()
+            let has_src = false
+            if st.asf_content_infos.get_view(src_ce.id) is .Some(src_ci) {
+                psz = src_ci.packet_size
+                for i in 0u64..src_ci.properties.len() { props_copy.push(src_ci.properties[i]) }
+                has_src = true
+            }
+            if has_src {
+                for i in 0u64..props_copy.len() { com_add_ref(mut st, props_copy[i].store_va) }
+                if lookup_com(st, owned, KIND_ASF_CONTENT_INFO) is .Some(dst_ce) {
+                    if st.asf_content_infos.remove(dst_ce.id) is .Some(dst_ci) {
+                        dst_ci.properties = move props_copy
+                        dst_ci.packet_size = psz
+                        st.asf_content_infos.insert(dst_ce.id, move dst_ci)
+                    } else {
+                        for i in 0u64..props_copy.len() { com_release(mut st, props_copy[i].store_va) }
+                    }
+                }
+            }
+        }
+    }
+    .Ok(SinkInfoInit { content_va: owned, streams: move streams })
+}
+
+priv fn sink_info_synchronize(mut st: MfCodecs1State, sink_id: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    let .Some(s) = st.asf_sinks.get_view(sink_id) else { return E_INVALIDARG }
+    if !s.profile_dirty { return S_OK }
+    if s.content_va == 0u64 { return MF_E_SHUTDOWN }
+    let info_va = s.content_va
+    let entries: Vec<(u16, u64)> = []
+    for i in 0u64..s.streams.len() {
+        entries.push((low_u16(s.streams[i].id.to_u64()), s.streams[i].media_type_va))
+    }
+    com_add_ref(mut st, info_va)
+    for i in 0u64..entries.len() { com_add_ref(mut st, entries[i].1) }
+    let prof = match alloc_asf_profile(mut st) {
+        .Ok(v) => v
+        .Err(hr) => {
+            release_u16_u64_pairs(mut st, move entries)
+            com_release(mut st, info_va)
+            return hr
+        }
+    }
+    let err_hr = S_OK
+    for i in 0u64..entries.len() {
+        if err_hr >= 0i32 {
+            let mt = entries[i].1
+            if mt == 0u64 {
+                err_hr = MF_E_NOT_INITIALIZED
+            } else {
+                match alloc_asf_stream_config(mut st, mt, entries[i].0) {
+                    .Ok(cfg) => {
+                        let shr = com_call_hr(mut st, prof, 36u32, [cfg])
+                        com_release(mut st, cfg)
+                        if shr < 0i32 { err_hr = shr }
+                    }
+                    .Err(hr) => err_hr = hr
+                }
+            }
+        }
+        com_release(mut st, entries[i].1)
+    }
+    if err_hr < 0i32 {
+        com_release(mut st, prof)
+        com_release(mut st, info_va)
+        return err_hr
+    }
+    let phr = ci_set_profile_inner(mut st, info_va, prof)
+    com_release(mut st, prof)
+    com_release(mut st, info_va)
+    if phr < 0i32 { return phr }
+    if st.asf_sinks.remove(sink_id) is .Some(s2) {
+        s2.profile_dirty = false
+        st.asf_sinks.insert(sink_id, move s2)
+    }
+    S_OK
+}
+
+priv fn sink_info_synced(mut st: MfCodecs1State, sink_id: u32) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    let .Some(chk) = st.asf_sinks.get_view(sink_id) else { return .Err(E_INVALIDARG) }
+    if chk.profile_dirty {
+        let chr = asf_claim_enter(mut st, sink_id, true)
+        if chr < 0i32 { return .Err(chr) }
+        let shr = sink_info_synchronize(mut st, sink_id)
+        asf_claim_exit(mut st, sink_id)
+        if shr < 0i32 { return .Err(shr) }
+    }
+    let .Some(s) = st.asf_sinks.get_view(sink_id) else { return .Err(E_INVALIDARG) }
+    if s.content_va == 0u64 { return .Err(MF_E_SHUTDOWN) }
+    .Ok(s.content_va)
+}
+
+priv fn sink_info_replace_streams(mut st: MfCodecs1State, sink_id: u32, move streams: Vec<AsfSinkStream>) needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    let old_streams: Vec<AsfSinkStream> = []
+    let old_parsing: u64 = 0u64
+    if st.asf_sinks.remove(sink_id) is .Some(s) {
+        s.profile_dirty = false
+        old_streams = std.mem.take(mut s.streams)
+        s.streams = move streams
+        old_parsing = s.parsing_va
+        s.parsing_va = 0u64
+        st.asf_sinks.insert(sink_id, move s)
+    } else {
+        release_asf_sink_streams(mut st, move streams, false)
+        return
+    }
+    com_release(mut st, old_parsing)
+    release_asf_sink_streams(mut st, move old_streams, true)
+}
+
+// ---------------------------------------------------------------------------
+// `AsfSinkWriter`
+// ---------------------------------------------------------------------------
+
+priv fn writer_prepare(mut st: MfCodecs1State, sink_id: u32) -> Result<AsfSinkWriter, i32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    let shr = sink_info_synchronize(mut st, sink_id)
+    if shr < 0i32 { return .Err(shr) }
+    let .Some(s) = st.asf_sinks.get_view(sink_id) else { return .Err(E_INVALIDARG) }
+    let streaming = s.streaming
+    let content = s.content_va
+    if content == 0u64 { return .Err(MF_E_SHUTDOWN) }
+    let entries: Vec<(u16, u64)> = []
+    for i in 0u64..s.streams.len() {
+        entries.push((low_u16(s.streams[i].id.to_u64()), s.streams[i].media_type_va))
+    }
+    com_add_ref(mut st, content)
+    for i in 0u64..entries.len() { com_add_ref(mut st, entries[i].1) }
+    let layout = asf_layout_empty()
+    let specs: Vec<AsfStreamSpec> = []
+    let err_hr = S_OK
+    for i in 0u64..entries.len() {
+        if err_hr >= 0i32 {
+            let mt = entries[i].1
+            if mt == 0u64 {
+                err_hr = MF_E_NOT_INITIALIZED
+            } else {
+                match asf_spec(mut st, entries[i].0, mt) {
+                    .Ok(sp) => { asf_layout_add(mut layout, sp); specs.push(move sp) }
+                    .Err(hr) => err_hr = hr
+                }
+            }
+        }
+        com_release(mut st, entries[i].1)
+    }
+    if err_hr < 0i32 { com_release(mut st, content); return .Err(err_hr) }
+    let file_id = if lookup_com(st, content, KIND_ASF_CONTENT_INFO) is .Some(ci_ce) {
+        if st.asf_content_infos.get_view(ci_ce.id) is .Some(ci) {
+            if ci.header_info is .Some(hi) {
+                if hi.is_protected { com_release(mut st, content); return .Err(MF_E_UNSUPPORTED_REPRESENTATION) }
+            }
+            layout.packet_size = ci.packet_size.to_u64()
+            ci.file_id
+        } else {
+            new_v4_guid()
+        }
+    } else {
+        new_v4_guid()
+    }
+    com_release(mut st, content)
+    if layout.packet_size < 29u64 || layout.packet_size > ASF_MAX_PACKET_SIZE {
+        return .Err(MF_E_ASF_INVALIDDATA)
+    }
+    let header = match asf_header_new(file_id, specs.view_of(), low_u32(layout.packet_size)) {
+        .Ok(v) => move v
+        .Err(hr) => return .Err(hr)
+    }
+    .Ok(AsfSinkWriter {
+        header: move header
+        data_prefix: [0u8; 50]
+        layout: move layout
+        encoder: asf_encoder_new()
+        streaming
+        position: .None
+        poison: .None
+    })
+}
+
+priv fn writer_write_header(mut st: MfCodecs1State, mut w: AsfSinkWriter, bs: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    let data = match asf_header_finish(mut w.header, w.encoder.stats, w.streaming) {
+        .Ok(d) => d
+        .Err(hr) => return hr
+    }
+    let hr1 = bs_write_all(mut st, bs, w.header.bytes.view_of())
+    if hr1 < 0i32 { return hr1 }
+    let hr2 = bs_write_all(mut st, bs, data)
+    if hr2 < 0i32 { return hr2 }
+    w.data_prefix = data
+    S_OK
+}
+
+priv fn writer_start(mut st: MfCodecs1State, mut w: AsfSinkWriter, bs: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    if w.position.is_some() { return S_OK }
+    let start: u64 = if w.streaming {
+        0u64
+    } else {
+        match bs_get_pos(mut st, bs) { .Ok(p) => p, .Err(hr) => return hr }
+    }
+    let hr = writer_write_header(mut st, mut w, bs)
+    if hr < 0i32 { return hr }
+    w.position = .Some(start)
+    S_OK
+}
+
+priv fn writer_output_sample(mut st: MfCodecs1State, mut w: AsfSinkWriter, bs: u64, id: u16, move inp: AsfInput) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    if w.poison is .Some(hr) { return hr }
+    let cand = asf_encoder_clone(w.encoder)
+    let pkts = match asf_encoder_packetize(mut cand, w.layout, id, move inp) {
+        .Ok(v) => move v
+        .Err(hr) => { w.poison = .Some(hr); return hr }
+    }
+    let shr = writer_start(mut st, mut w, bs)
+    if shr < 0i32 { w.poison = .Some(shr); return shr }
+    for i in 0u64..pkts.len() {
+        let whr = bs_write_all(mut st, bs, pkts[i].view_of())
+        if whr < 0i32 { w.poison = .Some(whr); return whr }
+    }
+    w.encoder = move cand
+    S_OK
+}
+
+priv fn writer_output_finish(mut st: MfCodecs1State, mut w: AsfSinkWriter, bs: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    if w.poison is .Some(hr) { return hr }
+    let shr = writer_start(mut st, mut w, bs)
+    if shr < 0i32 { w.poison = .Some(shr); return shr }
+    if !w.streaming {
+        let end = match bs_get_pos(mut st, bs) { .Ok(p) => p, .Err(hr) => { w.poison = .Some(hr); return hr } }
+        let .Some(pos) = w.position else { w.poison = .Some(MF_E_NOT_INITIALIZED); return MF_E_NOT_INITIALIZED }
+        let hr1 = bs_set_pos(mut st, bs, pos)
+        if hr1 < 0i32 { w.poison = .Some(hr1); return hr1 }
+        let hhr = writer_write_header(mut st, mut w, bs)
+        let rhr = bs_set_pos(mut st, bs, end)
+        if hhr < 0i32 { w.poison = .Some(hhr); return hhr }
+        if rhr < 0i32 { w.poison = .Some(rhr); return rhr }
+    }
+    let fhr = com_call_hr(mut st, bs, 16u32, [])
+    if fhr < 0i32 { w.poison = .Some(fhr); return fhr }
+    S_OK
+}
+
+priv fn sink_writer_run(
+    mut st: MfCodecs1State,
+    sink_id: u32,
+    ss_opt: Option<AsfStreamSinkObj>,
+    sample_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs1Host } {
+    let chr = asf_claim_enter(mut st, sink_id, false)
+    if chr < 0i32 { return chr }
+    let is_sample = ss_opt.is_some()
+    let sid: u16 = 0u16
+    let frame_inp: Option<AsfInput> = .None
+    if ss_opt is .Some(ss) {
+        let lhr = asf_stream_lookup_eq(st, ss)
+        if lhr is .Err(hr) { asf_claim_exit(mut st, sink_id); return hr }
+        sid = low_u16(ss.stream_id.to_u64())
+        match asf_input_read(mut st, sample_va, 0i64) {
+            .Ok(inp) => frame_inp = .Some(move inp)
+            .Err(hr) => { asf_claim_exit(mut st, sink_id); return hr }
+        }
+    }
+    let .Some(s) = st.asf_sinks.remove(sink_id) else { return E_INVALIDARG }
+    let bs = s.bytestream_va
+    let prev_w = std.mem.take(mut s.writer)
+    st.asf_sinks.insert(sink_id, move s)
+    if bs == 0u64 { asf_claim_exit(mut st, sink_id); return MF_E_SHUTDOWN }
+    com_add_ref(mut st, bs)
+    let writer = match move prev_w {
+        .Some(w) => move w
+        .None => match writer_prepare(mut st, sink_id) {
+            .Ok(w) => move w
+            .Err(hr) => { com_release(mut st, bs); asf_claim_exit(mut st, sink_id); return hr }
+        }
+    }
+    let res_hr = if is_sample {
+        let .Some(inp) = move frame_inp else {
+            com_release(mut st, bs); asf_claim_exit(mut st, sink_id); return E_INVALIDARG
+        }
+        writer_output_sample(mut st, mut writer, bs, sid, move inp)
+    } else {
+        writer_output_finish(mut st, mut writer, bs)
+    }
+    com_release(mut st, bs)
+    let completed: Option<AsfHeaderInfo> = if !is_sample && res_hr >= 0i32 {
+        match parse_asf_header(writer.header.bytes.view_of()) {
+            .Ok(hi) => .Some(move hi)
+            .Err(hr) => { writer.poison = .Some(hr); res_hr = hr; .None }
+        }
+    } else {
+        .None
+    }
+    if st.asf_sinks.remove(sink_id) is .Some(s2) {
+        if move completed is .Some(hi) {
+            s2.finalized = true
+            if lookup_com(st, s2.content_va, KIND_ASF_CONTENT_INFO) is .Some(ci_ce) {
+                if st.asf_content_infos.remove(ci_ce.id) is .Some(ci) {
+                    let raw = vec_clone_u8(writer.header.bytes.view_of())
+                    slice_push_all(mut raw, writer.data_prefix, 0u64, ASF_DATA_HEADER_SIZE)
+                    ci.raw_header = move raw
+                    ci.header_info = .Some(move hi)
+                    ci.index = .None
+                    ci.stats = writer.encoder.stats
+                    st.asf_content_infos.insert(ci_ce.id, move ci)
+                }
+            }
+        }
+        if writer.position.is_some() || writer.poison.is_some() {
+            s2.writer = .Some(move writer)
+        }
+        s2.busy = false
+        st.asf_sinks.insert(sink_id, move s2)
+    }
+    res_hr
+}
+
+// ---------------------------------------------------------------------------
+// `AsfMediaSink` (views 0..4)
+// ---------------------------------------------------------------------------
+
+priv fn asf_sink_qi(mut st: MfCodecs1State, this_va: u64, view: u32, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = read_guid(riid) else { return E_POINTER }
+    let .Some(ce) = lookup_com_view(st, this_va, KIND_ASF_SINK, view) else { return E_INVALIDARG }
+    let tv: u64 = if iid == IID_IUNKNOWN || iid == IID_IMFMEDIASINK || iid == IID_IMFFINALIZABLEMEDIASINK {
+        0u64
+    } else if iid == IID_IMFMEDIAEVENTGENERATOR {
+        1u64
+    } else if iid == IID_IMFCLOCKSTATESINK {
+        2u64
+    } else if iid == IID_IMFASFCONTENTINFO {
+        3u64
+    } else {
+        return E_NOINTERFACE
+    }
+    let .Some(s) = st.asf_sinks.remove(ce.id) else { return E_INVALIDARG }
+    s.refs += 1u32
+    st.asf_sinks.insert(ce.id, move s)
+    let _ = guest_wr_u64(ppv, ce.base + tv * 8u64)
+    S_OK
+}
+
+priv fn asf_sink_add_ref(mut st: MfCodecs1State, this_va: u64, view: u32) -> u64 {
+    let .Some(ce) = lookup_com_view(st, this_va, KIND_ASF_SINK, view) else { return 0u64 }
+    let .Some(s) = st.asf_sinks.remove(ce.id) else { return 0u64 }
+    s.refs += 1u32
+    let r = s.refs.to_u64()
+    st.asf_sinks.insert(ce.id, move s)
+    r
+}
+
+priv fn asf_sink_release(mut st: MfCodecs1State, this_va: u64, view: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    let .Some(ce) = lookup_com_view(st, this_va, KIND_ASF_SINK, view) else { return 0u64 }
+    let .Some(s) = st.asf_sinks.remove(ce.id) else { return 0u64 }
+    if s.refs <= 1u32 {
+        let cv = s.content_va
+        let pv = s.parsing_va
+        let bs = s.bytestream_va
+        let eq = s.event_queue_va
+        let clk = s.clock_va
+        let streams = std.mem.take(mut s.streams)
+        free_com_header(mut st, ce.base, 4u32)
+        release_asf_sink_streams(mut st, move streams, false)
+        com_release(mut st, clk)
+        com_release(mut st, eq)
+        com_release(mut st, bs)
+        com_release(mut st, pv)
+        com_release(mut st, cv)
+        0u64
+    } else {
+        s.refs -= 1u32
+        let r = s.refs.to_u64()
+        st.asf_sinks.insert(ce.id, move s)
+        r
+    }
+}
+
+priv fn alloc_asf_stream_sink(mut st: MfCodecs1State, parent_ce: ComEntry, stream_id: u32, queue_va: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    let .Some(id) = alloc_obj_id(mut st) else { return .None }
+    let views: [u32; 2] = [VT_ASF_STREAM, VT_ASF_TH]
+    let .Some(base) = alloc_com_header(mut st, KIND_ASF_STREAM, id, views) else { return .None }
+    let .Some(ps) = st.asf_sinks.remove(parent_ce.id) else {
+        free_com_header(mut st, base, 2u32)
+        return .None
+    }
+    ps.refs += 1u32
+    st.asf_sinks.insert(parent_ce.id, move ps)
+    com_add_ref(mut st, queue_va)
+    st.asf_streams.insert(id, AsfStreamSinkObj {
+        base, refs: 1u32, parent_sink_va: parent_ce.base, stream_id, queue_va,
+    })
+    .Some(base)
+}
+
+priv fn asf_replace_clock(mut st: MfCodecs1State, ce: ComEntry, clock_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    let .Some(s) = st.asf_sinks.remove(ce.id) else { return E_INVALIDARG }
+    if s.shutdown { st.asf_sinks.insert(ce.id, move s); return MF_E_SHUTDOWN }
+    if s.clock_changing { st.asf_sinks.insert(ce.id, move s); return MF_E_INVALIDREQUEST }
+    if s.clock_va == clock_va { st.asf_sinks.insert(ce.id, move s); return S_OK }
+    s.clock_changing = true
+    let old = s.clock_va
+    st.asf_sinks.insert(ce.id, move s)
+    com_add_ref(mut st, old)
+    com_add_ref(mut st, clock_va)
+    let sub = ce.base + 16u64
+    let update_hr = S_OK
+    if clock_va != 0u64 {
+        if scratch_alloc(mut st, 8u64) is .Some(sc) {
+            let thr = com_call_hr(mut st, clock_va, 9u32, [sc])
+            let src = guest_rd_u64(sc) ?? 0u64
+            scratch_free(mut st, sc)
+            com_release(mut st, src)
+            if thr < 0i32 { update_hr = thr }
+            else if src == 0u64 { update_hr = MF_E_CLOCK_NO_TIME_SOURCE }
+            else { update_hr = com_call_hr(mut st, clock_va, 11u32, [sub]) }
+        } else {
+            update_hr = E_OUTOFMEMORY
+        }
+    }
+    if update_hr >= 0i32 && old != 0u64 {
+        let rhr = com_call_hr(mut st, old, 12u32, [sub])
+        if rhr < 0i32 {
+            if clock_va != 0u64 { let _ = com_call_hr(mut st, clock_va, 12u32, [sub]) }
+            update_hr = rhr
+        }
+    }
+    let drop_slot_old: u64 = 0u64
+    let retain_new = false
+    let ret_hr = if st.asf_sinks.remove(ce.id) is .Some(s2) {
+        s2.clock_changing = false
+        if update_hr >= 0i32 {
+            drop_slot_old = s2.clock_va
+            s2.clock_va = clock_va
+            retain_new = clock_va != 0u64
+        }
+        let shut = s2.shutdown
+        st.asf_sinks.insert(ce.id, move s2)
+        if shut { MF_E_SHUTDOWN } else if update_hr < 0i32 { update_hr } else { S_OK }
+    } else {
+        MF_E_SHUTDOWN
+    }
+    if retain_new { com_add_ref(mut st, clock_va) }
+    com_release(mut st, drop_slot_old)
+    com_release(mut st, old)
+    com_release(mut st, clock_va)
+    ret_hr
+}
+
+priv fn asf_begin_finalize(mut st: MfCodecs1State, ce: ComEntry, cb: u64, state_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    if cb == 0u64 { return sink_writer_run(mut st, ce.id, .None, 0u64) }
+    let ar = match unwrap_host_ptr(MfCodecs1Host.mf_create_async_result(0u64, cb, state_va)) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let .Some(s) = st.asf_sinks.remove(ce.id) else {
+        com_release(mut st, ar)
+        return E_INVALIDARG
+    }
+    s.refs += 1u32
+    st.asf_sinks.insert(ce.id, move s)
+    st.finalized_tokens.insert(ar, FinalizedToken { owner_sink_va: ce.base, consumed: false })
+    let fhr = sink_writer_run(mut st, ce.id, .None, 0u64)
+    let status = if fhr < 0i32 { fhr } else { S_OK }
+    let shr = com_call_hr(mut st, ar, 5u32, [hr_to_rax(status)])
+    let phr = if shr >= 0i32 {
+        unwrap_host_hr(MfCodecs1Host.mf_put_work_item_ex(MFASYNC_CALLBACK_QUEUE_STANDARD, ar))
+    } else {
+        shr
+    }
+    com_release(mut st, ar)
+    if phr < 0i32 {
+        if st.finalized_tokens.remove(ar) is .Some(tok) {
+            let _ = asf_sink_release(mut st, tok.owner_sink_va, 0u32)
+        }
+        return phr
+    }
+    S_OK
+}
+
+priv fn asf_end_finalize(mut st: MfCodecs1State, this_va: u64, ar: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    if ar == 0u64 { return E_INVALIDARG }
+    let .Some(tok) = st.finalized_tokens.lookup(ar) else { return E_INVALIDARG }
+    if tok.owner_sink_va != this_va || tok.consumed { return E_INVALIDARG }
+    let _ = st.finalized_tokens.remove(ar)
+    let hr = com_call_hr(mut st, ar, 4u32, [])
+    let _ = asf_sink_release(mut st, tok.owner_sink_va, 0u32)
+    hr
+}
+
+priv fn asf_sink_get_stream_by_id_inner(mut st: MfCodecs1State, ce: ComEntry, sid: u32, pp_ss: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    if pp_ss == 0u64 { return E_POINTER }
+    write_null_out(pp_ss)
+    let .Some(s) = st.asf_sinks.get_view(ce.id) else { return E_INVALIDARG }
+    if s.shutdown { return MF_E_SHUTDOWN }
+    let eq_va: u64 = 0u64
+    for i in 0u64..s.streams.len() { if s.streams[i].id == sid { eq_va = s.streams[i].event_queue_va; break } }
+    if eq_va == 0u64 { return MF_E_INVALIDSTREAMNUMBER }
+    let .Some(ss) = alloc_asf_stream_sink(mut st, ce, sid, eq_va) else { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(pp_ss, ss)
+    S_OK
+}
+
+priv fn dispatch_asf_sink_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    match slot {
+        0u32 => hr_to_rax(asf_sink_qi(mut st, a.rcx, 0u32, a.rdx, a.r8))
+        1u32 => asf_sink_add_ref(mut st, a.rcx, 0u32)
+        2u32 => asf_sink_release(mut st, a.rcx, 0u32)
+        3u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_ASF_SINK, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(s) = st.asf_sinks.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            if s.shutdown { return hr_to_rax(MF_E_SHUTDOWN) }
+            let _ = guest_wr_u32(a.rdx, MEDIASINK_RATELESS)
+            hr_to_rax(S_OK)
+        }
+        4u32 => {
+            write_null_out(a.r9)
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_ASF_SINK, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let sid = a.u32(1u64)
+            if sid < 1u32 || sid > 127u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let chr = asf_claim_enter(mut st, ce.id, true)
+            if chr < 0i32 { return hr_to_rax(chr) }
+            let stream = match sink_info_make_stream(mut st, low_u16(sid.to_u64()), a.r8) {
+                .Ok(v) => v
+                .Err(hr) => { asf_claim_exit(mut st, ce.id); return hr_to_rax(hr) }
+            }
+            let dup = false
+            if st.asf_sinks.remove(ce.id) is .Some(s) {
+                for i in 0u64..s.streams.len() { if s.streams[i].id == sid { dup = true; break } }
+                if !dup { s.streams.push(stream); s.profile_dirty = true }
+                s.busy = false
+                st.asf_sinks.insert(ce.id, move s)
+            } else {
+                dup = true
+            }
+            if dup {
+                com_release(mut st, stream.media_type_va)
+                com_release(mut st, stream.event_queue_va)
+                return hr_to_rax(MF_E_STREAMSINK_EXISTS)
+            }
+            if a.r9 != 0u64 { return hr_to_rax(asf_sink_get_stream_by_id_inner(mut st, ce, sid, a.r9)) }
+            hr_to_rax(S_OK)
+        }
+        5u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_ASF_SINK, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let sid = a.u32(1u64)
+            let chr = asf_claim_enter(mut st, ce.id, true)
+            if chr < 0i32 { return hr_to_rax(chr) }
+            let rem_opt: Option<AsfSinkStream> = .None
+            if st.asf_sinks.remove(ce.id) is .Some(s) {
+                let kept: Vec<AsfSinkStream> = []
+                for i in 0u64..s.streams.len() {
+                    if rem_opt.is_none() && s.streams[i].id == sid {
+                        rem_opt = .Some(s.streams[i])
+                        s.profile_dirty = true
+                    } else {
+                        kept.push(s.streams[i])
+                    }
+                }
+                s.streams = move kept
+                s.busy = false
+                st.asf_sinks.insert(ce.id, move s)
+            }
+            let .Some(rem) = rem_opt else { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let _ = com_call_hr(mut st, rem.event_queue_va, 9u32, [])
+            com_release(mut st, rem.media_type_va)
+            com_release(mut st, rem.event_queue_va)
+            hr_to_rax(S_OK)
+        }
+        6u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_ASF_SINK, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(s) = st.asf_sinks.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            if s.shutdown { return hr_to_rax(MF_E_SHUTDOWN) }
+            let _ = guest_wr_u32(a.rdx, low_u32(s.streams.len()))
+            hr_to_rax(S_OK)
+        }
+        7u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_ASF_SINK, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let idx = a.u32(1u64).to_u64()
+            let .Some(s) = st.asf_sinks.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            if s.shutdown { return hr_to_rax(MF_E_SHUTDOWN) }
+            if idx >= s.streams.len() { return hr_to_rax(MF_E_INVALIDINDEX) }
+            let entry = s.streams[idx]
+            let .Some(ss) = alloc_asf_stream_sink(mut st, ce, entry.id, entry.event_queue_va) else {
+                return hr_to_rax(E_OUTOFMEMORY)
+            }
+            let _ = guest_wr_u64(a.r8, ss)
+            hr_to_rax(S_OK)
+        }
+        8u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_ASF_SINK, 0u32) else {
+                write_null_out(a.r8); return hr_to_rax(E_INVALIDARG)
+            }
+            hr_to_rax(asf_sink_get_stream_by_id_inner(mut st, ce, a.u32(1u64), a.r8))
+        }
+        9u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_ASF_SINK, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(asf_replace_clock(mut st, ce, a.rdx))
+        }
+        10u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_ASF_SINK, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(s) = st.asf_sinks.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            if s.shutdown { return hr_to_rax(MF_E_SHUTDOWN) }
+            if s.clock_va == 0u64 { return hr_to_rax(MF_E_NO_CLOCK) }
+            let clk = s.clock_va
+            com_add_ref(mut st, clk)
+            let _ = guest_wr_u64(a.rdx, clk)
+            hr_to_rax(S_OK)
+        }
+        11u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_ASF_SINK, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(s) = st.asf_sinks.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            if s.shutdown { st.asf_sinks.insert(ce.id, move s); return hr_to_rax(MF_E_SHUTDOWN) }
+            if s.busy || s.clock_changing { st.asf_sinks.insert(ce.id, move s); return hr_to_rax(MF_E_NOTACCEPTING) }
+            s.shutdown = true
+            let eq = s.event_queue_va
+            let clk = s.clock_va
+            s.clock_va = 0u64
+            let bs = s.bytestream_va
+            s.bytestream_va = 0u64
+            let cv = s.content_va
+            s.content_va = 0u64
+            let pv = s.parsing_va
+            s.parsing_va = 0u64
+            s.writer = .None
+            let streams = std.mem.take(mut s.streams)
+            st.asf_sinks.insert(ce.id, move s)
+            com_add_ref(mut st, eq)
+            let _ = com_call_hr(mut st, eq, 9u32, [])
+            com_release(mut st, eq)
+            release_asf_sink_streams(mut st, move streams, true)
+            com_release(mut st, bs)
+            com_release(mut st, cv)
+            com_release(mut st, pv)
+            if clk != 0u64 {
+                let _ = com_call_hr(mut st, clk, 12u32, [ce.base + 16u64])
+                com_release(mut st, clk)
+            }
+            hr_to_rax(S_OK)
+        }
+        12u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_ASF_SINK, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(asf_begin_finalize(mut st, ce, a.rdx, a.r8))
+        }
+        13u32 => hr_to_rax(asf_end_finalize(mut st, a.rcx, a.rdx))
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_asf_sink_events_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    match slot {
+        0u32 => hr_to_rax(asf_sink_qi(mut st, a.rcx, 1u32, a.rdx, a.r8))
+        1u32 => asf_sink_add_ref(mut st, a.rcx, 1u32)
+        2u32 => asf_sink_release(mut st, a.rcx, 1u32)
+        3u32 | 4u32 | 5u32 | 6u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_ASF_SINK, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(s) = st.asf_sinks.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let eq = s.event_queue_va
+            hr_to_rax(forward_event_gen(mut st, eq, slot, a))
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn asf_broadcast_event(mut st: MfCodecs1State, ce: ComEntry, met: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    let .Some(s) = st.asf_sinks.get_view(ce.id) else { return E_INVALIDARG }
+    if s.shutdown { return MF_E_SHUTDOWN }
+    let eqs: Vec<u64> = []
+    for i in 0u64..s.streams.len() { eqs.push(s.streams[i].event_queue_va) }
+    for i in 0u64..eqs.len() { com_add_ref(mut st, eqs[i]) }
+    let err_hr = S_OK
+    for i in 0u64..eqs.len() {
+        if err_hr >= 0i32 {
+            let hr = queue_event_param_var(mut st, eqs[i], met, S_OK, 0u64)
+            if hr < 0i32 { err_hr = hr }
+            else if met == ME_STREAM_SINK_STARTED {
+                let hr2 = queue_event_param_var(mut st, eqs[i], ME_STREAM_SINK_REQUEST_SAMPLE, S_OK, 0u64)
+                if hr2 < 0i32 { err_hr = hr2 }
+            }
+        }
+        com_release(mut st, eqs[i])
+    }
+    err_hr
+}
+
+priv fn dispatch_asf_sink_clock_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    match slot {
+        0u32 => hr_to_rax(asf_sink_qi(mut st, a.rcx, 2u32, a.rdx, a.r8))
+        1u32 => asf_sink_add_ref(mut st, a.rcx, 2u32)
+        2u32 => asf_sink_release(mut st, a.rcx, 2u32)
+        3u32 | 6u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_ASF_SINK, 2u32) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(asf_broadcast_event(mut st, ce, ME_STREAM_SINK_STARTED))
+        }
+        4u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_ASF_SINK, 2u32) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(asf_broadcast_event(mut st, ce, ME_STREAM_SINK_STOPPED))
+        }
+        5u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_ASF_SINK, 2u32) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(asf_broadcast_event(mut st, ce, ME_STREAM_SINK_PAUSED))
+        }
+        7u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_ASF_SINK, 2u32) else { return hr_to_rax(E_INVALIDARG) }
+            let rate = std.f32.from_bits(low_u32(a.xmm2))
+            if !std.f32.is_finite(rate) { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(asf_broadcast_event(mut st, ce, ME_STREAM_SINK_RATE_CHANGED))
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_asf_sink_info_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    match slot {
+        0u32 => hr_to_rax(asf_sink_qi(mut st, a.rcx, 3u32, a.rdx, a.r8))
+        1u32 => asf_sink_add_ref(mut st, a.rcx, 3u32)
+        2u32 => asf_sink_release(mut st, a.rcx, 3u32)
+        3u32 | 9u32 => {
+            if slot == 9u32 { write_null_out(a.r8) }
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_ASF_SINK, 3u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(s) = st.asf_sinks.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            if s.content_va == 0u64 { return hr_to_rax(MF_E_SHUTDOWN) }
+            let ci = s.content_va
+            com_add_ref(mut st, ci)
+            let fwd = Win64Args { rcx: ci, rdx: a.rdx, r8: a.r8, r9: a.r9, stack_args_va: a.stack_args_va, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+            let res = dispatch_asf_content_info_slot(mut st, slot, fwd)
+            com_release(mut st, ci)
+            res
+        }
+        5u32 | 6u32 | 8u32 => {
+            if slot == 6u32 || slot == 8u32 { write_null_out(a.rdx) }
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_ASF_SINK, 3u32) else { return hr_to_rax(E_INVALIDARG) }
+            let ci = match sink_info_synced(mut st, ce.id) { .Ok(v) => v, .Err(hr) => return hr_to_rax(hr) }
+            com_add_ref(mut st, ci)
+            let fwd = Win64Args { rcx: ci, rdx: a.rdx, r8: a.r8, r9: a.r9, stack_args_va: a.stack_args_va, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+            let res = dispatch_asf_content_info_slot(mut st, slot, fwd)
+            com_release(mut st, ci)
+            res
+        }
+        7u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_ASF_SINK, 3u32) else { return hr_to_rax(E_INVALIDARG) }
+            let chr = asf_claim_enter(mut st, ce.id, true)
+            if chr < 0i32 { return hr_to_rax(chr) }
+            let copy = match receive_com_slot0(mut st, a.rdx, 48u32) {
+                .Ok(v) => v
+                .Err(hr) => { asf_claim_exit(mut st, ce.id); return hr_to_rax(hr) }
+            }
+            let streams = match sink_info_prepared(mut st, copy) {
+                .Ok(v) => move v
+                .Err(hr) => { com_release(mut st, copy); asf_claim_exit(mut st, ce.id); return hr_to_rax(hr) }
+            }
+            let ci_va = match st.asf_sinks.get_view(ce.id) { .Some(s) => s.content_va, .None => 0u64 }
+            if ci_va == 0u64 {
+                release_asf_sink_streams(mut st, move streams, false)
+                com_release(mut st, copy)
+                asf_claim_exit(mut st, ce.id)
+                return hr_to_rax(MF_E_SHUTDOWN)
+            }
+            com_add_ref(mut st, ci_va)
+            let shr = ci_set_profile_inner(mut st, ci_va, copy)
+            com_release(mut st, ci_va)
+            com_release(mut st, copy)
+            if shr < 0i32 {
+                release_asf_sink_streams(mut st, move streams, false)
+                asf_claim_exit(mut st, ce.id)
+                return hr_to_rax(shr)
+            }
+            sink_info_replace_streams(mut st, ce.id, move streams)
+            asf_claim_exit(mut st, ce.id)
+            hr_to_rax(S_OK)
+        }
+        4u32 => {
+            let buffer = a.rdx
+            let offset = a.r8
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_ASF_SINK, 3u32) else { return hr_to_rax(E_INVALIDARG) }
+            let chr = asf_claim_enter(mut st, ce.id, true)
+            if chr < 0i32 { return hr_to_rax(chr) }
+            let prev_cand: u64 = 0u64
+            if st.asf_sinks.remove(ce.id) is .Some(s) {
+                prev_cand = s.parsing_va
+                s.parsing_va = 0u64
+                st.asf_sinks.insert(ce.id, move s)
+            }
+            let cand: u64 = if prev_cand != 0u64 && offset != 0u64 {
+                prev_cand
+            } else {
+                com_release(mut st, prev_cand)
+                match create_asf_content_info_raw(mut st) {
+                    .Ok(v) => v
+                    .Err(hr) => { asf_claim_exit(mut st, ce.id); return hr_to_rax(hr) }
+                }
+            }
+            let fwd = Win64Args { rcx: cand, rdx: buffer, r8: offset, r9: 0u64, stack_args_va: 0u64, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+            let phr = low_u32(dispatch_asf_content_info_slot(mut st, 4u32, fwd)).cast_signed()
+            if phr != S_OK {
+                if st.asf_sinks.remove(ce.id) is .Some(s2) {
+                    s2.parsing_va = cand
+                    s2.busy = false
+                    st.asf_sinks.insert(ce.id, move s2)
+                } else {
+                    com_release(mut st, cand)
+                }
+                return hr_to_rax(phr)
+            }
+            let is_prot = match lookup_com(st, cand, KIND_ASF_CONTENT_INFO) {
+                .Some(cci) => match st.asf_content_infos.get_view(cci.id) {
+                    .Some(ci) => match ci.header_info { .Some(hi) => hi.is_protected, .None => false }
+                    .None => false
+                }
+                .None => false
+            }
+            if is_prot {
+                com_release(mut st, cand)
+                asf_claim_exit(mut st, ce.id)
+                return hr_to_rax(MF_E_UNSUPPORTED_REPRESENTATION)
+            }
+            let prof = match receive_com_slot0(mut st, cand, 6u32) {
+                .Ok(v) => v
+                .Err(hr) => { com_release(mut st, cand); asf_claim_exit(mut st, ce.id); return hr_to_rax(hr) }
+            }
+            let streams = match sink_info_prepared(mut st, prof) {
+                .Ok(v) => move v
+                .Err(hr) => { com_release(mut st, prof); com_release(mut st, cand); asf_claim_exit(mut st, ce.id); return hr_to_rax(hr) }
+            }
+            com_release(mut st, prof)
+            let old_ci: u64 = 0u64
+            if st.asf_sinks.remove(ce.id) is .Some(s3) {
+                old_ci = s3.content_va
+                s3.content_va = cand
+                st.asf_sinks.insert(ce.id, move s3)
+            } else {
+                com_release(mut st, cand)
+            }
+            sink_info_replace_streams(mut st, ce.id, move streams)
+            asf_claim_exit(mut st, ce.id)
+            com_release(mut st, old_ci)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `AsfStreamSink` (13 slots) + `IMFMediaTypeHandler` (9 slots)
+// ---------------------------------------------------------------------------
+
+priv fn asf_ss_qi(mut st: MfCodecs1State, this_va: u64, view: u32, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = read_guid(riid) else { return E_POINTER }
+    let .Some(ce) = lookup_com_view(st, this_va, KIND_ASF_STREAM, view) else { return E_INVALIDARG }
+    let tv: u64 = if iid == IID_IUNKNOWN || iid == IID_IMFSTREAMSINK || iid == IID_IMFMEDIAEVENTGENERATOR {
+        0u64
+    } else if iid == IID_IMFMEDIATYPEHANDLER {
+        1u64
+    } else {
+        return E_NOINTERFACE
+    }
+    let .Some(ss) = st.asf_streams.remove(ce.id) else { return E_INVALIDARG }
+    ss.refs += 1u32
+    st.asf_streams.insert(ce.id, ss)
+    let _ = guest_wr_u64(ppv, ce.base + tv * 8u64)
+    S_OK
+}
+
+priv fn asf_ss_add_ref(mut st: MfCodecs1State, this_va: u64, view: u32) -> u64 {
+    let .Some(ce) = lookup_com_view(st, this_va, KIND_ASF_STREAM, view) else { return 0u64 }
+    let .Some(ss) = st.asf_streams.remove(ce.id) else { return 0u64 }
+    ss.refs += 1u32
+    let r = ss.refs.to_u64()
+    st.asf_streams.insert(ce.id, ss)
+    r
+}
+
+priv fn asf_ss_release(mut st: MfCodecs1State, this_va: u64, view: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    let .Some(ce) = lookup_com_view(st, this_va, KIND_ASF_STREAM, view) else { return 0u64 }
+    let .Some(ss) = st.asf_streams.remove(ce.id) else { return 0u64 }
+    if ss.refs <= 1u32 {
+        let parent = ss.parent_sink_va
+        let q = ss.queue_va
+        free_com_header(mut st, ce.base, 2u32)
+        com_release(mut st, q)
+        if parent != 0u64 { let _ = asf_sink_release(mut st, parent, 0u32) }
+        0u64
+    } else {
+        ss.refs -= 1u32
+        let r = ss.refs.to_u64()
+        st.asf_streams.insert(ce.id, ss)
+        r
+    }
+}
+
+priv fn asf_stream_lookup_mt(st: MfCodecs1State, ss: AsfStreamSinkObj) -> Result<u64, i32> {
+    let .Some(pce) = lookup_com_view(st, ss.parent_sink_va, KIND_ASF_SINK, 0u32) else {
+        return .Err(MF_E_STREAMSINK_REMOVED)
+    }
+    let .Some(ps) = st.asf_sinks.get_view(pce.id) else { return .Err(MF_E_STREAMSINK_REMOVED) }
+    if ps.shutdown { return .Err(MF_E_SHUTDOWN) }
+    for i in 0u64..ps.streams.len() {
+        if ps.streams[i].event_queue_va == ss.queue_va { return .Ok(ps.streams[i].media_type_va) }
+    }
+    .Err(MF_E_STREAMSINK_REMOVED)
+}
+
+priv fn asf_stream_lookup_eq(st: MfCodecs1State, ss: AsfStreamSinkObj) -> Result<u64, i32> {
+    match asf_stream_lookup_mt(st, ss) {
+        .Ok(_) => .Ok(ss.queue_va)
+        .Err(hr) => .Err(hr)
+    }
+}
+
+priv fn dispatch_asf_stream_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    match slot {
+        0u32 => hr_to_rax(asf_ss_qi(mut st, a.rcx, 0u32, a.rdx, a.r8))
+        1u32 => asf_ss_add_ref(mut st, a.rcx, 0u32)
+        2u32 => asf_ss_release(mut st, a.rcx, 0u32)
+        3u32 | 4u32 | 5u32 | 6u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_ASF_STREAM, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(ss) = st.asf_streams.lookup(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            match asf_stream_lookup_eq(st, ss) {
+                .Ok(eq) => hr_to_rax(forward_event_gen(mut st, eq, slot, a))
+                .Err(hr) => hr_to_rax(hr)
+            }
+        }
+        7u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_ASF_STREAM, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(ss) = st.asf_streams.lookup(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            if asf_stream_lookup_mt(st, ss) is .Err(hr) { return hr_to_rax(hr) }
+            let .Some(pce) = lookup_com_view(st, ss.parent_sink_va, KIND_ASF_SINK, 0u32) else {
+                return hr_to_rax(MF_E_STREAMSINK_REMOVED)
+            }
+            let .Some(ps) = st.asf_sinks.remove(pce.id) else { return hr_to_rax(MF_E_STREAMSINK_REMOVED) }
+            ps.refs += 1u32
+            st.asf_sinks.insert(pce.id, move ps)
+            let _ = guest_wr_u64(a.rdx, ss.parent_sink_va)
+            hr_to_rax(S_OK)
+        }
+        8u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_ASF_STREAM, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(ss) = st.asf_streams.lookup(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            if asf_stream_lookup_mt(st, ss) is .Err(hr) { return hr_to_rax(hr) }
+            let _ = guest_wr_u32(a.rdx, ss.stream_id)
+            hr_to_rax(S_OK)
+        }
+        9u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_ASF_STREAM, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(ss) = st.asf_streams.lookup(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            if asf_stream_lookup_mt(st, ss) is .Err(hr) { return hr_to_rax(hr) }
+            let .Some(ss2) = st.asf_streams.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            ss2.refs += 1u32
+            st.asf_streams.insert(ce.id, ss2)
+            let _ = guest_wr_u64(a.rdx, ce.base + 8u64)
+            hr_to_rax(S_OK)
+        }
+        10u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_ASF_STREAM, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(ss) = st.asf_streams.lookup(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(pce) = lookup_com_view(st, ss.parent_sink_va, KIND_ASF_SINK, 0u32) else {
+                return hr_to_rax(MF_E_STREAMSINK_REMOVED)
+            }
+            let hr = sink_writer_run(mut st, pce.id, .Some(ss), a.rdx)
+            if hr < 0i32 { return hr_to_rax(hr) }
+            match asf_stream_lookup_eq(st, ss) {
+                .Ok(eq) => {
+                    com_add_ref(mut st, eq)
+                    let qhr = queue_event_param_var(mut st, eq, ME_STREAM_SINK_REQUEST_SAMPLE, S_OK, 0u64)
+                    com_release(mut st, eq)
+                    hr_to_rax(qhr)
+                }
+                .Err(ehr) => hr_to_rax(ehr)
+            }
+        }
+        11u32 => {
+            if a.u32(1u64) > 3u32 { return hr_to_rax(E_INVALIDARG) }
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_ASF_STREAM, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(ss) = st.asf_streams.lookup(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(pce) = lookup_com_view(st, ss.parent_sink_va, KIND_ASF_SINK, 0u32) else {
+                return hr_to_rax(MF_E_STREAMSINK_REMOVED)
+            }
+            let chr = asf_claim_enter(mut st, pce.id, false)
+            if chr < 0i32 { return hr_to_rax(chr) }
+            asf_claim_exit(mut st, pce.id)
+            match asf_stream_lookup_eq(st, ss) {
+                .Ok(eq) => {
+                    com_add_ref(mut st, eq)
+                    let qhr = queue_event_param_var(mut st, eq, ME_STREAM_SINK_MARKER, S_OK, a.r9)
+                    com_release(mut st, eq)
+                    hr_to_rax(qhr)
+                }
+                .Err(ehr) => hr_to_rax(ehr)
+            }
+        }
+        12u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_ASF_STREAM, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(ss) = st.asf_streams.lookup(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(pce) = lookup_com_view(st, ss.parent_sink_va, KIND_ASF_SINK, 0u32) else {
+                return hr_to_rax(MF_E_STREAMSINK_REMOVED)
+            }
+            let chr = asf_claim_enter(mut st, pce.id, false)
+            if chr < 0i32 { return hr_to_rax(chr) }
+            if asf_stream_lookup_eq(st, ss) is .Err(hr) { asf_claim_exit(mut st, pce.id); return hr_to_rax(hr) }
+            let bs = match st.asf_sinks.get_view(pce.id) { .Some(ps) => ps.bytestream_va, .None => 0u64 }
+            if bs == 0u64 { asf_claim_exit(mut st, pce.id); return hr_to_rax(MF_E_SHUTDOWN) }
+            com_add_ref(mut st, bs)
+            let fhr = com_call_hr(mut st, bs, 16u32, [])
+            com_release(mut st, bs)
+            asf_claim_exit(mut st, pce.id)
+            hr_to_rax(fhr)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn asf_th_get_current(mut st: MfCodecs1State, this_va: u64, pp_mt: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    if pp_mt == 0u64 { return E_POINTER }
+    write_null_out(pp_mt)
+    let .Some(ce) = lookup_com_view(st, this_va, KIND_ASF_STREAM, 1u32) else { return E_INVALIDARG }
+    let .Some(ss) = st.asf_streams.lookup(ce.id) else { return E_INVALIDARG }
+    let mt = match asf_stream_lookup_mt(st, ss) {
+        .Ok(v) => if v == 0u64 { return MF_E_NOT_INITIALIZED } else { v }
+        .Err(hr) => return hr
+    }
+    com_add_ref(mut st, mt)
+    let _ = guest_wr_u64(pp_mt, mt)
+    S_OK
+}
+
+priv fn dispatch_asf_th_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    match slot {
+        0u32 => hr_to_rax(asf_ss_qi(mut st, a.rcx, 1u32, a.rdx, a.r8))
+        1u32 => asf_ss_add_ref(mut st, a.rcx, 1u32)
+        2u32 => asf_ss_release(mut st, a.rcx, 1u32)
+        3u32 => {
+            write_null_out(a.r8)
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_ASF_STREAM, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(ss) = st.asf_streams.lookup(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            if asf_stream_lookup_eq(st, ss) is .Err(hr) { return hr_to_rax(hr) }
+            match asf_spec(mut st, low_u16(ss.stream_id.to_u64()), a.rdx) {
+                .Ok(_) => hr_to_rax(S_OK)
+                .Err(hr) => hr_to_rax(hr)
+            }
+        }
+        4u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_ASF_STREAM, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(ss) = st.asf_streams.lookup(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            match asf_stream_lookup_mt(st, ss) {
+                .Ok(mt) => { let _ = guest_wr_u32(a.rdx, if mt != 0u64 { 1u32 } else { 0u32 }); hr_to_rax(S_OK) }
+                .Err(hr) => hr_to_rax(hr)
+            }
+        }
+        5u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            if a.u32(1u64) != 0u32 { return hr_to_rax(MF_E_NO_MORE_TYPES) }
+            hr_to_rax(asf_th_get_current(mut st, a.rcx, a.r8))
+        }
+        6u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_ASF_STREAM, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(ss) = st.asf_streams.lookup(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(pce) = lookup_com_view(st, ss.parent_sink_va, KIND_ASF_SINK, 0u32) else {
+                return hr_to_rax(MF_E_STREAMSINK_REMOVED)
+            }
+            let chr = asf_claim_enter(mut st, pce.id, true)
+            if chr < 0i32 { return hr_to_rax(chr) }
+            let cloned = match copy_media_type(mut st, a.rdx) {
+                .Ok(v) => v
+                .Err(hr) => { asf_claim_exit(mut st, pce.id); return hr_to_rax(hr) }
+            }
+            if asf_spec(mut st, low_u16(ss.stream_id.to_u64()), cloned) is .Err(hr) {
+                com_release(mut st, cloned)
+                asf_claim_exit(mut st, pce.id)
+                return hr_to_rax(hr)
+            }
+            let old_mt: u64 = 0u64
+            let found = false
+            if st.asf_sinks.remove(pce.id) is .Some(ps) {
+                for i in 0u64..ps.streams.len() {
+                    if ps.streams[i].event_queue_va == ss.queue_va {
+                        old_mt = ps.streams[i].media_type_va
+                        ps.streams[i].media_type_va = cloned
+                        ps.profile_dirty = true
+                        found = true
+                        break
+                    }
+                }
+                ps.busy = false
+                st.asf_sinks.insert(pce.id, move ps)
+            }
+            if !found { com_release(mut st, cloned); return hr_to_rax(MF_E_STREAMSINK_REMOVED) }
+            com_release(mut st, old_mt)
+            hr_to_rax(S_OK)
+        }
+        7u32 => hr_to_rax(asf_th_get_current(mut st, a.rcx, a.rdx))
+        8u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_ASF_STREAM, 1u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(ss) = st.asf_streams.lookup(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let mt = match asf_stream_lookup_mt(st, ss) {
+                .Ok(v) => if v == 0u64 { return hr_to_rax(MF_E_NOT_INITIALIZED) } else { v }
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            com_add_ref(mut st, mt)
+            let res = attr_get_guid(mut st, mt, MF_MT_MAJOR_TYPE)
+            com_release(mut st, mt)
+            match res {
+                .Ok(g) => { let _ = write_guid(a.rdx, g); hr_to_rax(S_OK) }
+                .Err(_) => hr_to_rax(MF_E_INVALIDMEDIATYPE)
+            }
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}

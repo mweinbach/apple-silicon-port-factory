@@ -1,0 +1,636 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{colorcnv,vidreszr,iyuv_32}.rs and
+// Wine 11.23 / 12.0-rc2 dlls/msvproc/.
+// Copyright (C) 2022, 2024 Rémi Bernon for CodeWeavers, and the Wine project authors.
+
+/// Pure-Blood BT.601 RGB/YUV pixel conversion kernels (all 12 `VideoPixelFormat`
+/// layouts), pixel-center bilinear RGBA8 resizer, and `IMFMediaType` video spec
+/// parsing/construction for `msvproc.dll`.
+namespace win32_t3_mf_codecs_1
+
+priv fn clamp_i32_u8(v: i32, lo: i32, hi: i32) -> u8 {
+    let c = if v < lo { lo } else if v > hi { hi } else { v }
+    c.cast_unsigned().to_u8()
+}
+
+pub fn rgb_to_yuv_bt601(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
+    let ri = r.to_i32()
+    let gi = g.to_i32()
+    let bi = b.to_i32()
+    let y = clamp_i32_u8(((66i32 * ri + 129i32 * gi + 25i32 * bi + 128i32) >> 8i32) + 16i32, 16i32, 235i32)
+    let u = clamp_i32_u8(((-38i32 * ri - 74i32 * gi + 112i32 * bi + 128i32) >> 8i32) + 128i32, 16i32, 240i32)
+    let v = clamp_i32_u8(((112i32 * ri - 94i32 * gi - 18i32 * bi + 128i32) >> 8i32) + 128i32, 16i32, 240i32)
+    (y, u, v)
+}
+
+pub fn yuv_to_rgb_bt601(y: u8, u: u8, v: u8) -> (u8, u8, u8) {
+    let c = y.to_i32() - 16i32
+    let d = u.to_i32() - 128i32
+    let e = v.to_i32() - 128i32
+    let r = clamp_i32_u8((298i32 * c + 409i32 * e + 128i32) >> 8i32, 0i32, 255i32)
+    let g = clamp_i32_u8((298i32 * c - 100i32 * d - 208i32 * e + 128i32) >> 8i32, 0i32, 255i32)
+    let b = clamp_i32_u8((298i32 * c + 516i32 * d + 128i32) >> 8i32, 0i32, 255i32)
+    (r, g, b)
+}
+
+pub fn VideoPixelFormat.from_subtype(g: port_bytes.Guid) -> Option<VideoPixelFormat> {
+    if g == MF_VIDEO_FORMAT_RGB32 || g == MEDIASUBTYPE_RGB32 || g == DMO_VIDEO_RGB32 {
+        .Some(.Rgb32)
+    } else if g == MF_VIDEO_FORMAT_ARGB32 || g == MEDIASUBTYPE_ARGB32 || g == DMO_VIDEO_ARGB32 {
+        .Some(.Argb32)
+    } else if g == MF_VIDEO_FORMAT_RGB24 || g == MEDIASUBTYPE_RGB24 || g == DMO_VIDEO_RGB24 {
+        .Some(.Rgb24)
+    } else if g == MF_VIDEO_FORMAT_RGB565 || g == MEDIASUBTYPE_RGB565 || g == DMO_VIDEO_RGB565 {
+        .Some(.Rgb565)
+    } else if g == MF_VIDEO_FORMAT_RGB555 || g == MEDIASUBTYPE_RGB555 || g == DMO_VIDEO_RGB555 {
+        .Some(.Rgb555)
+    } else if g == MF_VIDEO_FORMAT_NV12 {
+        .Some(.Nv12)
+    } else if g == MF_VIDEO_FORMAT_I420 {
+        .Some(.I420)
+    } else if g == MF_VIDEO_FORMAT_IYUV {
+        .Some(.Iyuv)
+    } else if g == MF_VIDEO_FORMAT_YV12 {
+        .Some(.Yv12)
+    } else if g == MF_VIDEO_FORMAT_YUY2 {
+        .Some(.Yuy2)
+    } else if g == MF_VIDEO_FORMAT_UYVY {
+        .Some(.Uyvy)
+    } else if g == MF_VIDEO_FORMAT_AYUV {
+        .Some(.Ayuv)
+    } else {
+        .None
+    }
+}
+
+pub fn VideoPixelFormat.mf_subtype(f: VideoPixelFormat) -> port_bytes.Guid {
+    match f {
+        .Rgb32 => MF_VIDEO_FORMAT_RGB32
+        .Argb32 => MF_VIDEO_FORMAT_ARGB32
+        .Rgb24 => MF_VIDEO_FORMAT_RGB24
+        .Rgb565 => MF_VIDEO_FORMAT_RGB565
+        .Rgb555 => MF_VIDEO_FORMAT_RGB555
+        .Nv12 => MF_VIDEO_FORMAT_NV12
+        .I420 => MF_VIDEO_FORMAT_I420
+        .Iyuv => MF_VIDEO_FORMAT_IYUV
+        .Yv12 => MF_VIDEO_FORMAT_YV12
+        .Yuy2 => MF_VIDEO_FORMAT_YUY2
+        .Uyvy => MF_VIDEO_FORMAT_UYVY
+        .Ayuv => MF_VIDEO_FORMAT_AYUV
+    }
+}
+
+pub fn VideoPixelFormat.min_row_bytes(f: VideoPixelFormat, width: u64) -> Option<u64> {
+    match f {
+        .Rgb32 | .Argb32 | .Ayuv => checked_mul64(width, 4u64)
+        .Rgb24 => checked_mul64(width, 3u64)
+        .Rgb565 | .Rgb555 | .Yuy2 | .Uyvy => checked_mul64(width, 2u64)
+        .Nv12 | .I420 | .Iyuv | .Yv12 => .Some(width)
+    }
+}
+
+pub fn VideoPixelFormat.default_stride_checked(f: VideoPixelFormat, width: u64) -> Option<u64> {
+    match f {
+        .Rgb32 | .Argb32 | .Ayuv => checked_mul64(width, 4u64)
+        .Rgb24 => {
+            let .Some(b) = checked_mul64(width, 3u64) else { return .None }
+            let .Some(p) = checked_add64(b, 3u64) else { return .None }
+            .Some(p & ~3u64)
+        }
+        .Rgb565 | .Rgb555 => {
+            let .Some(b) = checked_mul64(width, 2u64) else { return .None }
+            let .Some(p) = checked_add64(b, 3u64) else { return .None }
+            .Some(p & ~3u64)
+        }
+        .Yuy2 | .Uyvy => checked_mul64(width, 2u64)
+        .Nv12 | .I420 | .Iyuv | .Yv12 => .Some(width)
+    }
+}
+
+pub fn VideoPixelFormat.frame_size_checked(f: VideoPixelFormat, height: u64, stride: u64) -> Option<u64> {
+    match f {
+        .Rgb32 | .Argb32 | .Rgb24 | .Rgb565 | .Rgb555 | .Yuy2 | .Uyvy | .Ayuv => {
+            checked_mul64(stride, height)
+        }
+        .Nv12 => {
+            let .Some(ys) = checked_mul64(stride, height) else { return .None }
+            let .Some(uvs) = checked_mul64(stride, height / 2u64) else { return .None }
+            checked_add64(ys, uvs)
+        }
+        .I420 | .Iyuv | .Yv12 => {
+            let .Some(ys) = checked_mul64(stride, height) else { return .None }
+            let .Some(cs) = checked_mul64(stride / 2u64, height / 2u64) else { return .None }
+            let .Some(t) = checked_add64(ys, cs) else { return .None }
+            checked_add64(t, cs)
+        }
+    }
+}
+
+pub fn spec_frame_byte_size(spec: VideoStreamSpec) -> u64 {
+    let .Some(min_row) = spec.format.min_row_bytes(spec.width) else { return 0u64 }
+    if spec.width == 0u64 || spec.height == 0u64 || spec.stride < min_row { return 0u64 }
+    spec.format.frame_size_checked(spec.height, spec.stride) ?? 0u64
+}
+
+pub fn decode_frame_to_rgba(spec: VideoStreamSpec, src: [u8]) -> Option<Vec<u8>> {
+    let w = spec.width
+    let h = spec.height
+    let stride = spec.stride
+    let .Some(min_row) = spec.format.min_row_bytes(w) else { return .None }
+    if w == 0u64 || h == 0u64 || stride < min_row { return .None }
+    let .Some(needed) = spec.format.frame_size_checked(h, stride) else { return .None }
+    if src.len() < needed { return .None }
+    let .Some(wh) = checked_mul64(w, h) else { return .None }
+    let .Some(rgba_len) = checked_mul64(wh, 4u64) else { return .None }
+    let rgba = make_zero_vec(rgba_len)
+    match spec.format {
+        .Rgb32 | .Argb32 => {
+            let keep_alpha = spec.format == .Argb32
+            for y in 0u64..h {
+                let sr = if spec.top_down { y } else { h - 1u64 - y }
+                let rb = sr * stride
+                for x in 0u64..w {
+                    let o = (y * w + x) * 4u64
+                    rgba[o] = src[rb + x * 4u64 + 2u64]
+                    rgba[o + 1u64] = src[rb + x * 4u64 + 1u64]
+                    rgba[o + 2u64] = src[rb + x * 4u64]
+                    rgba[o + 3u64] = if keep_alpha { src[rb + x * 4u64 + 3u64] } else { 0xFFu8 }
+                }
+            }
+        }
+        .Rgb24 => {
+            for y in 0u64..h {
+                let sr = if spec.top_down { y } else { h - 1u64 - y }
+                let rb = sr * stride
+                for x in 0u64..w {
+                    let o = (y * w + x) * 4u64
+                    rgba[o] = src[rb + x * 3u64 + 2u64]
+                    rgba[o + 1u64] = src[rb + x * 3u64 + 1u64]
+                    rgba[o + 2u64] = src[rb + x * 3u64]
+                    rgba[o + 3u64] = 0xFFu8
+                }
+            }
+        }
+        .Rgb565 => {
+            for y in 0u64..h {
+                let sr = if spec.top_down { y } else { h - 1u64 - y }
+                let rb = sr * stride
+                for x in 0u64..w {
+                    let c = src[rb + x * 2u64].to_u16() | (src[rb + x * 2u64 + 1u64].to_u16() << 8u16)
+                    let b5 = (c & 0x1Fu16).to_u8()
+                    let g6 = ((c >> 5u16) & 0x3Fu16).to_u8()
+                    let r5 = ((c >> 11u16) & 0x1Fu16).to_u8()
+                    let o = (y * w + x) * 4u64
+                    rgba[o] = (r5 << 3u8) | (r5 >> 2u8)
+                    rgba[o + 1u64] = (g6 << 2u8) | (g6 >> 4u8)
+                    rgba[o + 2u64] = (b5 << 3u8) | (b5 >> 2u8)
+                    rgba[o + 3u64] = 0xFFu8
+                }
+            }
+        }
+        .Rgb555 => {
+            for y in 0u64..h {
+                let sr = if spec.top_down { y } else { h - 1u64 - y }
+                let rb = sr * stride
+                for x in 0u64..w {
+                    let c = src[rb + x * 2u64].to_u16() | (src[rb + x * 2u64 + 1u64].to_u16() << 8u16)
+                    let b5 = (c & 0x1Fu16).to_u8()
+                    let g5 = ((c >> 5u16) & 0x1Fu16).to_u8()
+                    let r5 = ((c >> 10u16) & 0x1Fu16).to_u8()
+                    let o = (y * w + x) * 4u64
+                    rgba[o] = (r5 << 3u8) | (r5 >> 2u8)
+                    rgba[o + 1u64] = (g5 << 3u8) | (g5 >> 2u8)
+                    rgba[o + 2u64] = (b5 << 3u8) | (b5 >> 2u8)
+                    rgba[o + 3u64] = 0xFFu8
+                }
+            }
+        }
+        .Nv12 => {
+            let uv_base = stride * h
+            for y in 0u64..h {
+                let cy = y / 2u64
+                for x in 0u64..w {
+                    let yv = src[y * stride + x]
+                    let uo = uv_base + cy * stride + (x & ~1u64)
+                    let uv = if uo < src.len() { src[uo] } else { 128u8 }
+                    let vv = if uo + 1u64 < src.len() { src[uo + 1u64] } else { 128u8 }
+                    let rgb = yuv_to_rgb_bt601(yv, uv, vv)
+                    let o = (y * w + x) * 4u64
+                    rgba[o] = rgb.0
+                    rgba[o + 1u64] = rgb.1
+                    rgba[o + 2u64] = rgb.2
+                    rgba[o + 3u64] = 0xFFu8
+                }
+            }
+        }
+        .I420 | .Iyuv | .Yv12 => {
+            let y_size = stride * h
+            let c_stride = stride / 2u64
+            let c_h = h / 2u64
+            let c_size = c_stride * c_h
+            let u_base = if spec.format == .Yv12 { y_size + c_size } else { y_size }
+            let v_base = if spec.format == .Yv12 { y_size } else { y_size + c_size }
+            let u_lim = if spec.format == .Yv12 { src.len() } else { y_size + c_size }
+            let v_lim = if spec.format == .Yv12 { y_size + c_size } else { src.len() }
+            let max_cy = if c_h > 0u64 { c_h - 1u64 } else { 0u64 }
+            let max_cx = if c_stride > 0u64 { c_stride - 1u64 } else { 0u64 }
+            for y in 0u64..h {
+                let cy = std.num.min(y / 2u64, max_cy)
+                for x in 0u64..w {
+                    let cx = std.num.min(x / 2u64, max_cx)
+                    let yv = src[y * stride + x]
+                    let uo = u_base + cy * c_stride + cx
+                    let vo = v_base + cy * c_stride + cx
+                    let uv = if uo < u_lim && uo < src.len() { src[uo] } else { 128u8 }
+                    let vv = if vo < v_lim && vo < src.len() { src[vo] } else { 128u8 }
+                    let rgb = yuv_to_rgb_bt601(yv, uv, vv)
+                    let o = (y * w + x) * 4u64
+                    rgba[o] = rgb.0
+                    rgba[o + 1u64] = rgb.1
+                    rgba[o + 2u64] = rgb.2
+                    rgba[o + 3u64] = 0xFFu8
+                }
+            }
+        }
+        .Yuy2 | .Uyvy => {
+            let is_yuy2 = spec.format == .Yuy2
+            for y in 0u64..h {
+                let rb = y * stride
+                for pair in 0u64..(w / 2u64) {
+                    let b0 = src[rb + pair * 4u64]
+                    let b1 = src[rb + pair * 4u64 + 1u64]
+                    let b2 = src[rb + pair * 4u64 + 2u64]
+                    let b3 = src[rb + pair * 4u64 + 3u64]
+                    let y0 = if is_yuy2 { b0 } else { b1 }
+                    let y1 = if is_yuy2 { b2 } else { b3 }
+                    let u = if is_yuy2 { b1 } else { b0 }
+                    let v = if is_yuy2 { b3 } else { b2 }
+                    let c0 = yuv_to_rgb_bt601(y0, u, v)
+                    let c1 = yuv_to_rgb_bt601(y1, u, v)
+                    let o0 = (y * w + pair * 2u64) * 4u64
+                    rgba[o0] = c0.0
+                    rgba[o0 + 1u64] = c0.1
+                    rgba[o0 + 2u64] = c0.2
+                    rgba[o0 + 3u64] = 0xFFu8
+                    rgba[o0 + 4u64] = c1.0
+                    rgba[o0 + 5u64] = c1.1
+                    rgba[o0 + 6u64] = c1.2
+                    rgba[o0 + 7u64] = 0xFFu8
+                }
+            }
+        }
+        .Ayuv => {
+            for y in 0u64..h {
+                let rb = y * stride
+                for x in 0u64..w {
+                    let vv = src[rb + x * 4u64]
+                    let uv = src[rb + x * 4u64 + 1u64]
+                    let yv = src[rb + x * 4u64 + 2u64]
+                    let av = src[rb + x * 4u64 + 3u64]
+                    let rgb = yuv_to_rgb_bt601(yv, uv, vv)
+                    let o = (y * w + x) * 4u64
+                    rgba[o] = rgb.0
+                    rgba[o + 1u64] = rgb.1
+                    rgba[o + 2u64] = rgb.2
+                    rgba[o + 3u64] = av
+                }
+            }
+        }
+    }
+    .Some(move rgba)
+}
+
+pub fn encode_rgba_to_frame(spec: VideoStreamSpec, rgba: [u8], mut dst: Vec<u8>) -> bool {
+    let w = spec.width
+    let h = spec.height
+    let stride = spec.stride
+    let .Some(min_row) = spec.format.min_row_bytes(w) else { return false }
+    if w == 0u64 || h == 0u64 || stride < min_row { return false }
+    let .Some(needed) = spec.format.frame_size_checked(h, stride) else { return false }
+    let .Some(wh) = checked_mul64(w, h) else { return false }
+    let .Some(rgba_len) = checked_mul64(wh, 4u64) else { return false }
+    if rgba.len() < rgba_len || dst.len() < needed { return false }
+    match spec.format {
+        .Rgb32 | .Argb32 => {
+            let keep_alpha = spec.format == .Argb32
+            for y in 0u64..h {
+                let dr = if spec.top_down { y } else { h - 1u64 - y }
+                let rb = dr * stride
+                for x in 0u64..w {
+                    let o = (y * w + x) * 4u64
+                    dst[rb + x * 4u64] = rgba[o + 2u64]
+                    dst[rb + x * 4u64 + 1u64] = rgba[o + 1u64]
+                    dst[rb + x * 4u64 + 2u64] = rgba[o]
+                    dst[rb + x * 4u64 + 3u64] = if keep_alpha { rgba[o + 3u64] } else { 0xFFu8 }
+                }
+            }
+        }
+        .Rgb24 => {
+            for y in 0u64..h {
+                let dr = if spec.top_down { y } else { h - 1u64 - y }
+                let rb = dr * stride
+                for x in 0u64..w {
+                    let o = (y * w + x) * 4u64
+                    dst[rb + x * 3u64] = rgba[o + 2u64]
+                    dst[rb + x * 3u64 + 1u64] = rgba[o + 1u64]
+                    dst[rb + x * 3u64 + 2u64] = rgba[o]
+                }
+            }
+        }
+        .Rgb565 => {
+            for y in 0u64..h {
+                let dr = if spec.top_down { y } else { h - 1u64 - y }
+                let rb = dr * stride
+                for x in 0u64..w {
+                    let o = (y * w + x) * 4u64
+                    let packed = ((rgba[o] >> 3u8).to_u16() << 11u16)
+                        | ((rgba[o + 1u64] >> 2u8).to_u16() << 5u16)
+                        | (rgba[o + 2u64] >> 3u8).to_u16()
+                    dst[rb + x * 2u64] = (packed & 0xFFu16).to_u8()
+                    dst[rb + x * 2u64 + 1u64] = ((packed >> 8u16) & 0xFFu16).to_u8()
+                }
+            }
+        }
+        .Rgb555 => {
+            for y in 0u64..h {
+                let dr = if spec.top_down { y } else { h - 1u64 - y }
+                let rb = dr * stride
+                for x in 0u64..w {
+                    let o = (y * w + x) * 4u64
+                    let packed = ((rgba[o] >> 3u8).to_u16() << 10u16)
+                        | ((rgba[o + 1u64] >> 3u8).to_u16() << 5u16)
+                        | (rgba[o + 2u64] >> 3u8).to_u16()
+                    dst[rb + x * 2u64] = (packed & 0xFFu16).to_u8()
+                    dst[rb + x * 2u64 + 1u64] = ((packed >> 8u16) & 0xFFu16).to_u8()
+                }
+            }
+        }
+        .Nv12 => {
+            let uv_base = stride * h
+            for by in 0u64..(h / 2u64) {
+                for bx in 0u64..(w / 2u64) {
+                    let u_sum: u32 = 0u32
+                    let v_sum: u32 = 0u32
+                    for sy in 0u64..2u64 {
+                        for sx in 0u64..2u64 {
+                            let px = bx * 2u64 + sx
+                            let py = by * 2u64 + sy
+                            let o = (py * w + px) * 4u64
+                            let yuv = rgb_to_yuv_bt601(rgba[o], rgba[o + 1u64], rgba[o + 2u64])
+                            dst[py * stride + px] = yuv.0
+                            u_sum += yuv.1.to_u32()
+                            v_sum += yuv.2.to_u32()
+                        }
+                    }
+                    let uo = uv_base + by * stride + bx * 2u64
+                    if uo + 1u64 < dst.len() {
+                        dst[uo] = ((u_sum + 2u32) / 4u32).to_u8()
+                        dst[uo + 1u64] = ((v_sum + 2u32) / 4u32).to_u8()
+                    }
+                }
+            }
+        }
+        .I420 | .Iyuv | .Yv12 => {
+            let y_size = stride * h
+            let c_stride = stride / 2u64
+            let c_size = c_stride * (h / 2u64)
+            let u_base = if spec.format == .Yv12 { y_size + c_size } else { y_size }
+            let v_base = if spec.format == .Yv12 { y_size } else { y_size + c_size }
+            for by in 0u64..(h / 2u64) {
+                for bx in 0u64..(w / 2u64) {
+                    let u_sum: u32 = 0u32
+                    let v_sum: u32 = 0u32
+                    for sy in 0u64..2u64 {
+                        for sx in 0u64..2u64 {
+                            let px = bx * 2u64 + sx
+                            let py = by * 2u64 + sy
+                            let o = (py * w + px) * 4u64
+                            let yuv = rgb_to_yuv_bt601(rgba[o], rgba[o + 1u64], rgba[o + 2u64])
+                            dst[py * stride + px] = yuv.0
+                            u_sum += yuv.1.to_u32()
+                            v_sum += yuv.2.to_u32()
+                        }
+                    }
+                    let co = by * c_stride + bx
+                    if co < c_size {
+                        dst[u_base + co] = ((u_sum + 2u32) / 4u32).to_u8()
+                        dst[v_base + co] = ((v_sum + 2u32) / 4u32).to_u8()
+                    }
+                }
+            }
+        }
+        .Yuy2 | .Uyvy => {
+            let is_yuy2 = spec.format == .Yuy2
+            for y in 0u64..h {
+                let rb = y * stride
+                for pair in 0u64..(w / 2u64) {
+                    let o0 = (y * w + pair * 2u64) * 4u64
+                    let o1 = o0 + 4u64
+                    let c0 = rgb_to_yuv_bt601(rgba[o0], rgba[o0 + 1u64], rgba[o0 + 2u64])
+                    let c1 = rgb_to_yuv_bt601(rgba[o1], rgba[o1 + 1u64], rgba[o1 + 2u64])
+                    let u = ((c0.1.to_u16() + c1.1.to_u16() + 1u16) / 2u16).to_u8()
+                    let v = ((c0.2.to_u16() + c1.2.to_u16() + 1u16) / 2u16).to_u8()
+                    let bo = rb + pair * 4u64
+                    if is_yuy2 {
+                        dst[bo] = c0.0
+                        dst[bo + 1u64] = u
+                        dst[bo + 2u64] = c1.0
+                        dst[bo + 3u64] = v
+                    } else {
+                        dst[bo] = u
+                        dst[bo + 1u64] = c0.0
+                        dst[bo + 2u64] = v
+                        dst[bo + 3u64] = c1.0
+                    }
+                }
+            }
+        }
+        .Ayuv => {
+            for y in 0u64..h {
+                let rb = y * stride
+                for x in 0u64..w {
+                    let o = (y * w + x) * 4u64
+                    let yuv = rgb_to_yuv_bt601(rgba[o], rgba[o + 1u64], rgba[o + 2u64])
+                    dst[rb + x * 4u64] = yuv.2
+                    dst[rb + x * 4u64 + 1u64] = yuv.1
+                    dst[rb + x * 4u64 + 2u64] = yuv.0
+                    dst[rb + x * 4u64 + 3u64] = rgba[o + 3u64]
+                }
+            }
+        }
+    }
+    true
+}
+
+pub fn bilinear_resize_rgba(
+    src: [u8],
+    src_w: u64,
+    src_h: u64,
+    rc_src: [i32; 4],
+    dst_w: u64,
+    dst_h: u64,
+) -> Option<Vec<u8>> {
+    let .Some(swh) = checked_mul64(src_w, src_h) else { return .None }
+    let .Some(src_bytes) = checked_mul64(swh, 4u64) else { return .None }
+    if src_w == 0u64 || src_h == 0u64 || dst_w == 0u64 || dst_h == 0u64 || src.len() < src_bytes {
+        return .None
+    }
+    let crop_x: u64 = 0u64
+    let crop_y: u64 = 0u64
+    let crop_w = src_w
+    let crop_h = src_h
+    if rc_src[2u64] > rc_src[0u64] && rc_src[3u64] > rc_src[1u64] {
+        let rx0 = std.num.max(rc_src[0u64], 0i32).cast_unsigned().to_u64()
+        let ry0 = std.num.max(rc_src[1u64], 0i32).cast_unsigned().to_u64()
+        let rx1 = std.num.max(rc_src[2u64], 0i32).cast_unsigned().to_u64()
+        let ry1 = std.num.max(rc_src[3u64], 0i32).cast_unsigned().to_u64()
+        crop_x = std.num.min(rx0, src_w - 1u64)
+        crop_y = std.num.min(ry0, src_h - 1u64)
+        let x1 = std.num.max(std.num.min(rx1, src_w), crop_x + 1u64)
+        let y1 = std.num.max(std.num.min(ry1, src_h), crop_y + 1u64)
+        crop_w = x1 - crop_x
+        crop_h = y1 - crop_y
+    }
+    if crop_x == 0u64 && crop_y == 0u64 && crop_w == src_w && crop_h == src_h && dst_w == src_w && dst_h == src_h {
+        let copy = Vec.with_capacity<u8>(src_bytes)
+        slice_push_all(mut copy, src, 0u64, src_bytes)
+        return .Some(move copy)
+    }
+    let .Some(dwh) = checked_mul64(dst_w, dst_h) else { return .None }
+    let .Some(dst_bytes) = checked_mul64(dwh, 4u64) else { return .None }
+    let dst = make_zero_vec(dst_bytes)
+    let scale_x = crop_w.to_f64() / dst_w.to_f64()
+    let scale_y = crop_h.to_f64() / dst_h.to_f64()
+    let min_x = crop_x.to_f64()
+    let max_x = (crop_x + crop_w - 1u64).to_f64()
+    let min_y = crop_y.to_f64()
+    let max_y = (crop_y + crop_h - 1u64).to_f64()
+    for dy in 0u64..dst_h {
+        let fy = std.num.clamp(min_y + (dy.to_f64() + 0.5) * scale_y - 0.5, min_y, max_y)
+        let y0 = std.num.min(std.f64.to_i32_sat(std.f64.floor(fy)).cast_unsigned().to_u64(), crop_y + crop_h - 1u64)
+        let y1 = std.num.min(y0 + 1u64, crop_y + crop_h - 1u64)
+        let wy = fy - y0.to_f64()
+        let inv_wy = 1.0 - wy
+        for dx in 0u64..dst_w {
+            let fx = std.num.clamp(min_x + (dx.to_f64() + 0.5) * scale_x - 0.5, min_x, max_x)
+            let x0 = std.num.min(std.f64.to_i32_sat(std.f64.floor(fx)).cast_unsigned().to_u64(), crop_x + crop_w - 1u64)
+            let x1 = std.num.min(x0 + 1u64, crop_x + crop_w - 1u64)
+            let wx = fx - x0.to_f64()
+            let inv_wx = 1.0 - wx
+            let p00 = (y0 * src_w + x0) * 4u64
+            let p10 = (y0 * src_w + x1) * 4u64
+            let p01 = (y1 * src_w + x0) * 4u64
+            let p11 = (y1 * src_w + x1) * 4u64
+            let out = (dy * dst_w + dx) * 4u64
+            let w00 = inv_wx * inv_wy
+            let w10 = wx * inv_wy
+            let w01 = inv_wx * wy
+            let w11 = wx * wy
+            for c in 0u64..4u64 {
+                let v = src[p00 + c].to_f64() * w00
+                    + src[p10 + c].to_f64() * w10
+                    + src[p01 + c].to_f64() * w01
+                    + src[p11 + c].to_f64() * w11
+                let ri = std.f64.to_i32_sat(std.f64.clamp(std.f64.round(v), 0.0, 255.0))
+                dst[out + c] = clamp_i32_u8(ri, 0i32, 255i32)
+            }
+        }
+    }
+    .Some(move dst)
+}
+
+pub fn parse_video_mf_media_type(mut st: MfCodecs1State, mt: u64) -> Result<VideoStreamSpec, i32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    if mt == 0u64 { return .Err(E_POINTER) }
+    let .Ok(major) = attr_get_guid(mut st, mt, MF_MT_MAJOR_TYPE) else { return .Err(MF_E_INVALIDMEDIATYPE) }
+    if major != MF_MEDIA_TYPE_VIDEO { return .Err(MF_E_INVALIDMEDIATYPE) }
+    let .Ok(subtype) = attr_get_guid(mut st, mt, MF_MT_SUBTYPE) else { return .Err(MF_E_INVALIDMEDIATYPE) }
+    let .Some(format) = VideoPixelFormat.from_subtype(subtype) else { return .Err(MF_E_INVALIDMEDIATYPE) }
+    let .Ok(fs) = attr_get_u64(mut st, mt, MF_MT_FRAME_SIZE) else { return .Err(MF_E_INVALIDMEDIATYPE) }
+    let width = fs >> 32u64
+    let height = fs & 0xFFFF_FFFFu64
+    let max_dim = std.i32.MAX.cast_unsigned().to_u64()
+    if width == 0u64 || height == 0u64 || width > max_dim || height > max_dim {
+        return .Err(MF_E_INVALIDMEDIATYPE)
+    }
+    let .Some(min_row) = format.min_row_bytes(width) else { return .Err(MF_E_INVALIDMEDIATYPE) }
+    let .Some(def_stride) = format.default_stride_checked(width) else { return .Err(MF_E_INVALIDMEDIATYPE) }
+    let stride = def_stride
+    let top_down = true
+    if attr_get_u32(mut st, mt, MF_MT_DEFAULT_STRIDE) is .Ok(raw) {
+        let signed = raw.cast_signed()
+        if signed == std.i32.MIN { return .Err(MF_E_INVALIDMEDIATYPE) }
+        if signed < 0i32 {
+            stride = (-signed).cast_unsigned().to_u64()
+            top_down = false
+        } else if signed > 0i32 {
+            stride = signed.cast_unsigned().to_u64()
+            top_down = true
+        }
+    }
+    if stride < min_row || stride > max_dim { return .Err(MF_E_INVALIDMEDIATYPE) }
+    let .Some(frame_sz) = format.frame_size_checked(height, stride) else { return .Err(MF_E_INVALIDMEDIATYPE) }
+    let .Some(wh) = checked_mul64(width, height) else { return .Err(MF_E_INVALIDMEDIATYPE) }
+    if frame_sz > std.u32.MAX.to_u64() || checked_mul64(wh, 4u64).is_none() {
+        return .Err(MF_E_INVALIDMEDIATYPE)
+    }
+    let fr = match attr_get_u64(mut st, mt, MF_MT_FRAME_RATE) {
+        .Ok(v) => v
+        .Err(_) => (30u64 << 32u64) | 1u64
+    }
+    let par = match attr_get_u64(mut st, mt, MF_MT_PIXEL_ASPECT_RATIO) {
+        .Ok(v) => v
+        .Err(_) => (1u64 << 32u64) | 1u64
+    }
+    let wi = width.to_u32().cast_signed()
+    let hi = height.to_u32().cast_signed()
+    .Ok(VideoStreamSpec {
+        format
+        subtype
+        width
+        height
+        stride
+        top_down
+        rc_source: [0i32, 0i32, wi, hi]
+        rc_target: [0i32, 0i32, wi, hi]
+        frame_rate: fr
+        pixel_aspect: par
+    })
+}
+
+pub fn create_video_mf_media_type(
+    mut st: MfCodecs1State,
+    spec: Option<VideoStreamSpec>,
+    format: VideoPixelFormat,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCodecs1Host } {
+    let mt = match unwrap_host_ptr(MfCodecs1Host.mf_create_media_type()) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let _ = attr_set_guid(mut st, mt, MF_MT_MAJOR_TYPE, MF_MEDIA_TYPE_VIDEO)
+    let _ = attr_set_guid(mut st, mt, MF_MT_SUBTYPE, format.mf_subtype())
+    let _ = attr_set_u32(mut st, mt, MF_MT_ALL_SAMPLES_INDEPENDENT, 1u32)
+    let _ = attr_set_u32(mut st, mt, MF_MT_FIXED_SIZE_SAMPLES, 1u32)
+    if spec is .Some(s) {
+        if s.width > 0u64 && s.height > 0u64 {
+            let _ = attr_set_u64(mut st, mt, MF_MT_FRAME_SIZE, (s.width << 32u64) | s.height)
+            if format.default_stride_checked(s.width) is .Some(stride) {
+                if stride <= std.i32.MAX.cast_unsigned().to_u64() {
+                    let sp = stride.to_u32().cast_signed()
+                    let ss = if s.top_down { sp } else { -sp }
+                    let _ = attr_set_u32(mut st, mt, MF_MT_DEFAULT_STRIDE, ss.cast_unsigned())
+                }
+                if format.frame_size_checked(s.height, stride) is .Some(sz) {
+                    if sz <= std.u32.MAX.to_u64() {
+                        let _ = attr_set_u32(mut st, mt, MF_MT_SAMPLE_SIZE, low_u32(sz))
+                    }
+                }
+            }
+            let _ = attr_set_u64(mut st, mt, MF_MT_FRAME_RATE, s.frame_rate)
+            let _ = attr_set_u64(mut st, mt, MF_MT_PIXEL_ASPECT_RATIO, s.pixel_aspect)
+            let _ = attr_set_u32(mut st, mt, MF_MT_INTERLACE_MODE, 2u32)
+        }
+    }
+    .Ok(mt)
+}

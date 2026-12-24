@@ -1,0 +1,687 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wmp.rs and Wine 11.23 / 12.0-rc2
+// dlls/wmp/.
+// Copyright (C) 2001 John R. Sheets (for CodeWeavers),
+// Copyright (C) 2006, 2014 Jacek Caban for CodeWeavers,
+// and the Wine project authors.
+
+/// `wmp.dll` multi-interface `WindowsMediaPlayer` COM object: `IWMPPlayer4`
+/// (46 slots), `IWMPPlayer` (36 slots), `IWMPControls` (23 slots, slot 14 uses
+/// `xmm1` `f64`), `IWMPSettings` (30 slots, slot 21 uses `xmm1` `f64`), and
+/// `IPersistStreamInit` (9 slots).
+namespace win32_t3_mf_codecs_1
+
+priv fn default_wmp_modes() -> Vec<WmpModeEntry> {
+    let m: Vec<WmpModeEntry> = []
+    m.push(WmpModeEntry { key: "autoRewind", val: false })
+    m.push(WmpModeEntry { key: "loop", val: false })
+    m.push(WmpModeEntry { key: "showFrame", val: false })
+    m.push(WmpModeEntry { key: "shuffle", val: false })
+    move m
+}
+
+priv fn new_wmp_player(mut st: MfCodecs1State, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let views: [u32; 5] = [VT_WMP_PLAYER4, VT_WMP_PLAYER1, VT_WMP_CONTROLS, VT_WMP_SETTINGS, VT_WMP_PERSIST]
+    let .Some(base) = alloc_com_header(mut st, KIND_WMP_PLAYER, id, views) else { return E_OUTOFMEMORY }
+    st.wmp_players.insert(id, WmpPlayerObj {
+        base
+        refs: 1u32
+        url: ""
+        open_state: WMPOS_UNDEFINED
+        play_state: WMPPS_UNDEFINED
+        enabled: true
+        full_screen: false
+        enable_context_menu: true
+        ui_mode: "full"
+        stretch_to_fit: false
+        windowless_video: false
+        current_position: 0.0
+        current_marker: 0i32
+        current_media_va: 0u64
+        current_playlist_va: 0u64
+        auto_start: true
+        base_url: ""
+        default_frame: ""
+        invoke_urls: true
+        mute: false
+        play_count: 1i32
+        rate: 1.0
+        balance: 0i32
+        volume: 50i32
+        enable_error_dialogs: false
+        modes: default_wmp_modes()
+    })
+    st.wmp_active += 1u32
+    let hr = wmp_player_qi(mut st, base, 0u32, riid, ppv)
+    let _ = wmp_player_release(mut st, base, 0u32)
+    hr
+}
+
+priv fn wmp_player_qi(mut st: MfCodecs1State, this_va: u64, view: u32, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(ce) = lookup_com_view(st, this_va, KIND_WMP_PLAYER, view) else { return E_INVALIDARG }
+    let .Some(iid) = read_guid(riid) else { return E_POINTER }
+    let target_view: Option<u64> = if iid == IID_IUNKNOWN
+        || iid == IID_IDISPATCH
+        || iid == IID_IWMPCORE
+        || iid == IID_IWMPCORE2
+        || iid == IID_IWMPCORE3
+        || iid == IID_IWMPPLAYER4
+    {
+        .Some(0u64)
+    } else if iid == IID_IWMPPLAYER {
+        .Some(1u64)
+    } else if iid == IID_IWMPCONTROLS {
+        .Some(2u64)
+    } else if iid == IID_IWMPSETTINGS {
+        .Some(3u64)
+    } else if iid == IID_IPERSIST || iid == IID_IPERSISTSTREAMINIT {
+        .Some(4u64)
+    } else {
+        .None
+    }
+    let .Some(tv) = target_view else { return E_NOINTERFACE }
+    let .Some(p) = st.wmp_players.remove(ce.id) else { return E_INVALIDARG }
+    p.refs += 1u32
+    st.wmp_players.insert(ce.id, move p)
+    let _ = guest_wr_u64(ppv, ce.base + tv * 8u64)
+    S_OK
+}
+
+priv fn wmp_player_add_ref(mut st: MfCodecs1State, this_va: u64, view: u32) -> u64 {
+    let .Some(ce) = lookup_com_view(st, this_va, KIND_WMP_PLAYER, view) else { return 0u64 }
+    let .Some(p) = st.wmp_players.remove(ce.id) else { return 0u64 }
+    p.refs += 1u32
+    let r = p.refs.to_u64()
+    st.wmp_players.insert(ce.id, move p)
+    r
+}
+
+priv fn wmp_player_release(mut st: MfCodecs1State, this_va: u64, view: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    let .Some(ce) = lookup_com_view(st, this_va, KIND_WMP_PLAYER, view) else { return 0u64 }
+    let .Some(p) = st.wmp_players.remove(ce.id) else { return 0u64 }
+    if p.refs <= 1u32 {
+        let m = p.current_media_va
+        let pl = p.current_playlist_va
+        if st.wmp_active > 0u32 { st.wmp_active -= 1u32 }
+        free_com_header(mut st, ce.base, 5u32)
+        com_release(mut st, m)
+        com_release(mut st, pl)
+        0u64
+    } else {
+        p.refs -= 1u32
+        let r = p.refs.to_u64()
+        st.wmp_players.insert(ce.id, move p)
+        r
+    }
+}
+
+priv fn wmp_dispatch_stub(slot: u32, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        3u32 => {
+            if a.rdx == 0u64 { return E_POINTER }
+            let _ = guest_wr_u32(a.rdx, 0u32)
+            S_OK
+        }
+        4u32 => {
+            write_null_out(a.r9)
+            E_NOTIMPL
+        }
+        5u32 => {
+            let cnames = a.u32(3u64).to_u64()
+            let rg = a.arg(5u64)
+            if rg != 0u64 {
+                for i in 0u64..cnames { let _ = guest_wr_u32(rg + i * 4u64, 0xFFFF_FFFFu32) }
+            }
+            DISP_E_UNKNOWNNAME
+        }
+        6u32 => DISP_E_MEMBERNOTFOUND
+        _ => E_NOTIMPL
+    }
+}
+
+priv fn wmp_p4_get_current_media(mut st: MfCodecs1State, ce: ComEntry, out: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    if out == 0u64 { return E_POINTER }
+    write_null_out(out)
+    let .Some(p) = st.wmp_players.get_view(ce.id) else { return E_POINTER }
+    let m = p.current_media_va
+    if m != 0u64 {
+        com_add_ref(mut st, m)
+        let _ = guest_wr_u64(out, m)
+    }
+    S_OK
+}
+
+priv fn wmp_p4_put_current_media(mut st: MfCodecs1State, ce: ComEntry, media: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    com_add_ref(mut st, media)
+    let .Some(p) = st.wmp_players.remove(ce.id) else {
+        com_release(mut st, media)
+        return E_INVALIDARG
+    }
+    let old = p.current_media_va
+    p.current_media_va = media
+    p.open_state = if media != 0u64 { WMPOS_MEDIA_OPEN } else { WMPOS_UNDEFINED }
+    st.wmp_players.insert(ce.id, move p)
+    com_release(mut st, old)
+    S_OK
+}
+
+priv fn wmp_write_bool(out: u64, v: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    let _ = guest_wr_u16(out, if v { VARIANT_TRUE } else { VARIANT_FALSE })
+    S_OK
+}
+
+priv fn dispatch_wmp_player4_inner(
+    mut st: MfCodecs1State,
+    this_va: u64,
+    view: u32,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs1Host } {
+    match slot {
+        0u32 => hr_to_rax(wmp_player_qi(mut st, this_va, view, a.rdx, a.r8))
+        1u32 => wmp_player_add_ref(mut st, this_va, view)
+        2u32 => wmp_player_release(mut st, this_va, view)
+        3u32 | 4u32 | 5u32 | 6u32 => {
+            if lookup_com_view(st, this_va, KIND_WMP_PLAYER, view).is_none() { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(wmp_dispatch_stub(slot, a))
+        }
+        7u32 => {
+            let .Some(ce) = lookup_com_view(st, this_va, KIND_WMP_PLAYER, view) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(p) = st.wmp_players.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            p.url = ""
+            p.open_state = WMPOS_UNDEFINED
+            p.play_state = WMPPS_UNDEFINED
+            p.current_position = 0.0
+            let old = p.current_media_va
+            p.current_media_va = 0u64
+            st.wmp_players.insert(ce.id, move p)
+            com_release(mut st, old)
+            hr_to_rax(S_OK)
+        }
+        8u32 => {
+            let .Some(ce) = lookup_com_view(st, this_va, KIND_WMP_PLAYER, view) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(p) = st.wmp_players.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let s = p.url.clone()
+            hr_to_rax(write_bstr_out(mut st, a.rdx, s))
+        }
+        9u32 | 45u32 => {
+            let .Some(ce) = lookup_com_view(st, this_va, KIND_WMP_PLAYER, view) else { return hr_to_rax(E_INVALIDARG) }
+            let u = read_wstr_opt(a.rdx)
+            let new_med = if u.is_empty() { 0u64 } else { new_wmp_media(mut st, u) ?? 0u64 }
+            let .Some(p) = st.wmp_players.remove(ce.id) else {
+                com_release(mut st, new_med)
+                return hr_to_rax(E_INVALIDARG)
+            }
+            p.current_position = 0.0
+            if u.is_empty() {
+                p.open_state = WMPOS_UNDEFINED
+                p.play_state = WMPPS_STOPPED
+            } else {
+                p.open_state = WMPOS_MEDIA_OPEN
+                p.play_state = if p.auto_start { WMPPS_PLAYING } else { WMPPS_READY }
+            }
+            p.url = move u
+            let old = p.current_media_va
+            p.current_media_va = new_med
+            st.wmp_players.insert(ce.id, move p)
+            com_release(mut st, old)
+            hr_to_rax(S_OK)
+        }
+        10u32 | 11u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com_view(st, this_va, KIND_WMP_PLAYER, view) else { return hr_to_rax(E_POINTER) }
+            let .Some(p) = st.wmp_players.get_view(ce.id) else { return hr_to_rax(E_POINTER) }
+            let v = if slot == 10u32 { p.open_state } else { p.play_state }
+            let _ = guest_wr_u32(a.rdx, v.cast_unsigned())
+            hr_to_rax(S_OK)
+        }
+        12u32 => {
+            let .Some(g) = scratch_guid(mut st, IID_IWMPCONTROLS) else { return hr_to_rax(E_OUTOFMEMORY) }
+            let hr = wmp_player_qi(mut st, this_va, view, g, a.rdx)
+            scratch_free(mut st, g)
+            hr_to_rax(hr)
+        }
+        13u32 => {
+            let .Some(g) = scratch_guid(mut st, IID_IWMPSETTINGS) else { return hr_to_rax(E_OUTOFMEMORY) }
+            let hr = wmp_player_qi(mut st, this_va, view, g, a.rdx)
+            scratch_free(mut st, g)
+            hr_to_rax(hr)
+        }
+        14u32 => {
+            let .Some(ce) = lookup_com_view(st, this_va, KIND_WMP_PLAYER, view) else { return hr_to_rax(E_POINTER) }
+            hr_to_rax(wmp_p4_get_current_media(mut st, ce, a.rdx))
+        }
+        15u32 => {
+            let .Some(ce) = lookup_com_view(st, this_va, KIND_WMP_PLAYER, view) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(wmp_p4_put_current_media(mut st, ce, a.rdx))
+        }
+        16u32 | 17u32 | 20u32 | 23u32 | 24u32 | 26u32 | 28u32 | 44u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.rdx)
+            hr_to_rax(E_NOTIMPL)
+        }
+        18u32 => hr_to_rax(write_bstr_out(mut st, a.rdx, "12.0.19041.1"))
+        19u32 => hr_to_rax(S_OK)
+        21u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com_view(st, this_va, KIND_WMP_PLAYER, view) else { return hr_to_rax(E_POINTER) }
+            let .Some(p) = st.wmp_players.get_view(ce.id) else { return hr_to_rax(E_POINTER) }
+            let existing = p.current_playlist_va
+            if existing != 0u64 {
+                com_add_ref(mut st, existing)
+                let _ = guest_wr_u64(a.rdx, existing)
+                return hr_to_rax(S_OK)
+            }
+            let .Some(fresh) = new_wmp_playlist(mut st, "") else { return hr_to_rax(E_OUTOFMEMORY) }
+            com_add_ref(mut st, fresh)
+            let unused: u64 = 0u64
+            if st.wmp_players.remove(ce.id) is .Some(p2) {
+                if p2.current_playlist_va == 0u64 {
+                    p2.current_playlist_va = fresh
+                } else {
+                    unused = fresh
+                }
+                st.wmp_players.insert(ce.id, move p2)
+            } else {
+                unused = fresh
+            }
+            com_release(mut st, unused)
+            let _ = guest_wr_u64(a.rdx, fresh)
+            hr_to_rax(S_OK)
+        }
+        22u32 => {
+            let .Some(ce) = lookup_com_view(st, this_va, KIND_WMP_PLAYER, view) else { return hr_to_rax(E_INVALIDARG) }
+            let pl = a.rdx
+            com_add_ref(mut st, pl)
+            let .Some(p) = st.wmp_players.remove(ce.id) else {
+                com_release(mut st, pl)
+                return hr_to_rax(E_INVALIDARG)
+            }
+            let old = p.current_playlist_va
+            p.current_playlist_va = pl
+            st.wmp_players.insert(ce.id, move p)
+            com_release(mut st, old)
+            hr_to_rax(S_OK)
+        }
+        25u32 => hr_to_rax(wmp_write_bool(a.rdx, true))
+        27u32 => {
+            let .Some(ce) = lookup_com_view(st, this_va, KIND_WMP_PLAYER, view) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(p) = st.wmp_players.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let label = match p.play_state {
+                WMPPS_PLAYING => "Playing"
+                WMPPS_PAUSED => "Paused"
+                WMPPS_STOPPED => "Stopped"
+                WMPPS_READY => "Ready"
+                _ => ""
+            }
+            hr_to_rax(write_bstr_out(mut st, a.rdx, label))
+        }
+        29u32 => {
+            if a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(pl) = new_wmp_playlist(mut st, read_wstr_opt(a.rdx)) else { return hr_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.r9, pl)
+            hr_to_rax(S_OK)
+        }
+        30u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(m) = new_wmp_media(mut st, read_wstr_opt(a.rdx)) else { return hr_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.r8, m)
+            hr_to_rax(S_OK)
+        }
+        31u32 | 33u32 | 35u32 | 39u32 | 41u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com_view(st, this_va, KIND_WMP_PLAYER, view) else { return hr_to_rax(E_POINTER) }
+            let .Some(p) = st.wmp_players.get_view(ce.id) else { return hr_to_rax(E_POINTER) }
+            let v = match slot {
+                31u32 => p.enabled
+                33u32 => p.full_screen
+                35u32 => p.enable_context_menu
+                39u32 => p.stretch_to_fit
+                _ => p.windowless_video
+            }
+            hr_to_rax(wmp_write_bool(a.rdx, v))
+        }
+        32u32 | 34u32 | 36u32 | 40u32 | 42u32 => {
+            let .Some(ce) = lookup_com_view(st, this_va, KIND_WMP_PLAYER, view) else { return hr_to_rax(E_INVALIDARG) }
+            let b = a.u16(1u64) != 0u16
+            let .Some(p) = st.wmp_players.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            match slot {
+                32u32 => p.enabled = b
+                34u32 => p.full_screen = b
+                36u32 => p.enable_context_menu = b
+                40u32 => p.stretch_to_fit = b
+                _ => p.windowless_video = b
+            }
+            st.wmp_players.insert(ce.id, move p)
+            hr_to_rax(S_OK)
+        }
+        37u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let .Some(ce) = lookup_com_view(st, this_va, KIND_WMP_PLAYER, view) else { return hr_to_rax(E_INVALIDARG) }
+            let s = read_wstr_opt(a.rdx)
+            if s != "invisible" && s != "none" && s != "mini" && s != "full" && s != "custom" {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            let .Some(p) = st.wmp_players.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            p.ui_mode = move s
+            st.wmp_players.insert(ce.id, move p)
+            hr_to_rax(S_OK)
+        }
+        38u32 => {
+            let .Some(ce) = lookup_com_view(st, this_va, KIND_WMP_PLAYER, view) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(p) = st.wmp_players.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let s = p.ui_mode.clone()
+            hr_to_rax(write_bstr_out(mut st, a.rdx, s))
+        }
+        43u32 => hr_to_rax(wmp_write_bool(a.rdx, false))
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_wmp_player4_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    dispatch_wmp_player4_inner(mut st, a.rcx, 0u32, slot, a)
+}
+
+priv fn dispatch_wmp_player1_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    let mapped = if slot >= 28u32 && slot <= 35u32 { slot + 3u32 } else { slot }
+    if slot > 2u32 && lookup_com_view(st, a.rcx, KIND_WMP_PLAYER, 1u32).is_none() {
+        return hr_to_rax(E_INVALIDARG)
+    }
+    dispatch_wmp_player4_inner(mut st, a.rcx, 1u32, mapped, a)
+}
+
+priv fn dispatch_wmp_controls_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    match slot {
+        0u32 => hr_to_rax(wmp_player_qi(mut st, a.rcx, 2u32, a.rdx, a.r8))
+        1u32 => wmp_player_add_ref(mut st, a.rcx, 2u32)
+        2u32 => wmp_player_release(mut st, a.rcx, 2u32)
+        3u32 | 4u32 | 5u32 | 6u32 => {
+            if slot == 4u32 { write_null_out(a.r9) }
+            if lookup_com_view(st, a.rcx, KIND_WMP_PLAYER, 2u32).is_none() { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(wmp_dispatch_stub(slot, a))
+        }
+        7u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_WMP_PLAYER, 2u32) else { return hr_to_rax(E_INVALIDARG) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(p) = st.wmp_players.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let s = read_wstr_opt(a.rdx)
+            let avail = if ascii_eq_ci(s, "play") || ascii_eq_ci(s, "currentposition") {
+                p.open_state == WMPOS_MEDIA_OPEN
+            } else if ascii_eq_ci(s, "stop") {
+                p.play_state == WMPPS_PLAYING || p.play_state == WMPPS_PAUSED
+            } else if ascii_eq_ci(s, "pause") {
+                p.play_state == WMPPS_PLAYING
+            } else {
+                false
+            }
+            hr_to_rax(wmp_write_bool(a.r8, avail))
+        }
+        8u32 | 9u32 | 10u32 | 11u32 | 12u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_WMP_PLAYER, 2u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(p) = st.wmp_players.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            match slot {
+                8u32 => { if p.open_state == WMPOS_MEDIA_OPEN { p.play_state = WMPPS_PLAYING } }
+                9u32 => { p.play_state = WMPPS_STOPPED; p.current_position = 0.0 }
+                10u32 => { if p.play_state == WMPPS_PLAYING { p.play_state = WMPPS_PAUSED } }
+                11u32 => { p.play_state = WMPPS_SCAN_FORWARD }
+                _ => { p.play_state = WMPPS_SCAN_REVERSE }
+            }
+            st.wmp_players.insert(ce.id, move p)
+            hr_to_rax(S_OK)
+        }
+        13u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_WMP_PLAYER, 2u32) else { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(p) = st.wmp_players.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_f64(a.rdx, p.current_position)
+            hr_to_rax(S_OK)
+        }
+        14u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_WMP_PLAYER, 2u32) else { return hr_to_rax(E_INVALIDARG) }
+            let pos = std.f64.from_bits(a.xmm1)
+            if pos < 0.0 || !std.f64.is_finite(pos) { return hr_to_rax(E_INVALIDARG) }
+            let .Some(p) = st.wmp_players.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            p.current_position = pos
+            st.wmp_players.insert(ce.id, move p)
+            hr_to_rax(S_OK)
+        }
+        15u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_WMP_PLAYER, 2u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(p) = st.wmp_players.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(write_bstr_out(mut st, a.rdx, format_mmss(p.current_position)))
+        }
+        16u32 | 17u32 => {
+            if lookup_com_view(st, a.rcx, KIND_WMP_PLAYER, 2u32).is_none() { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(S_OK)
+        }
+        18u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_WMP_PLAYER, 2u32) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(wmp_p4_get_current_media(mut st, ce, a.rdx))
+        }
+        19u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_WMP_PLAYER, 2u32) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(wmp_p4_put_current_media(mut st, ce, a.rdx))
+        }
+        20u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_WMP_PLAYER, 2u32) else { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(p) = st.wmp_players.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, p.current_marker.cast_unsigned())
+            hr_to_rax(S_OK)
+        }
+        21u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_WMP_PLAYER, 2u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(p) = st.wmp_players.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            p.current_marker = a.i32(1u64)
+            st.wmp_players.insert(ce.id, move p)
+            hr_to_rax(S_OK)
+        }
+        22u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_WMP_PLAYER, 2u32) else { return hr_to_rax(E_INVALIDARG) }
+            let med = a.rdx
+            let hr = wmp_p4_put_current_media(mut st, ce, med)
+            if hr == S_OK && med != 0u64 {
+                if st.wmp_players.remove(ce.id) is .Some(p) {
+                    p.play_state = WMPPS_PLAYING
+                    st.wmp_players.insert(ce.id, move p)
+                }
+            }
+            hr_to_rax(hr)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_wmp_settings_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    match slot {
+        0u32 => hr_to_rax(wmp_player_qi(mut st, a.rcx, 3u32, a.rdx, a.r8))
+        1u32 => wmp_player_add_ref(mut st, a.rcx, 3u32)
+        2u32 => wmp_player_release(mut st, a.rcx, 3u32)
+        3u32 | 4u32 | 5u32 | 6u32 => {
+            if slot == 4u32 { write_null_out(a.r9) }
+            if lookup_com_view(st, a.rcx, KIND_WMP_PLAYER, 3u32).is_none() { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(wmp_dispatch_stub(slot, a))
+        }
+        7u32 => {
+            if lookup_com_view(st, a.rcx, KIND_WMP_PLAYER, 3u32).is_none() { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(wmp_write_bool(a.r8, true))
+        }
+        8u32 | 14u32 | 16u32 | 28u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_WMP_PLAYER, 3u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(p) = st.wmp_players.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let v = match slot {
+                8u32 => p.auto_start
+                14u32 => p.invoke_urls
+                16u32 => p.mute
+                _ => p.enable_error_dialogs
+            }
+            hr_to_rax(wmp_write_bool(a.rdx, v))
+        }
+        9u32 | 15u32 | 17u32 | 29u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_WMP_PLAYER, 3u32) else { return hr_to_rax(E_INVALIDARG) }
+            let b = a.u16(1u64) != 0u16
+            let .Some(p) = st.wmp_players.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            match slot {
+                9u32 => p.auto_start = b
+                15u32 => p.invoke_urls = b
+                17u32 => p.mute = b
+                _ => p.enable_error_dialogs = b
+            }
+            st.wmp_players.insert(ce.id, move p)
+            hr_to_rax(S_OK)
+        }
+        10u32 | 12u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_WMP_PLAYER, 3u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(p) = st.wmp_players.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let s = if slot == 10u32 { p.base_url.clone() } else { p.default_frame.clone() }
+            hr_to_rax(write_bstr_out(mut st, a.rdx, s))
+        }
+        11u32 | 13u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_WMP_PLAYER, 3u32) else { return hr_to_rax(E_INVALIDARG) }
+            let s = read_wstr_opt(a.rdx)
+            let .Some(p) = st.wmp_players.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            if slot == 11u32 { p.base_url = move s } else { p.default_frame = move s }
+            st.wmp_players.insert(ce.id, move p)
+            hr_to_rax(S_OK)
+        }
+        18u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_WMP_PLAYER, 3u32) else { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(p) = st.wmp_players.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, p.play_count.cast_unsigned())
+            hr_to_rax(S_OK)
+        }
+        19u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_WMP_PLAYER, 3u32) else { return hr_to_rax(E_INVALIDARG) }
+            let v = a.i32(1u64)
+            if v <= 0i32 { return hr_to_rax(E_INVALIDARG) }
+            let .Some(p) = st.wmp_players.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            p.play_count = v
+            st.wmp_players.insert(ce.id, move p)
+            hr_to_rax(S_OK)
+        }
+        20u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_WMP_PLAYER, 3u32) else { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(p) = st.wmp_players.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_f64(a.rdx, p.rate)
+            hr_to_rax(S_OK)
+        }
+        21u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_WMP_PLAYER, 3u32) else { return hr_to_rax(E_INVALIDARG) }
+            let rate = std.f64.from_bits(a.xmm1)
+            if rate <= 0.0 || !std.f64.is_finite(rate) { return hr_to_rax(E_INVALIDARG) }
+            let .Some(p) = st.wmp_players.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            p.rate = rate
+            st.wmp_players.insert(ce.id, move p)
+            hr_to_rax(S_OK)
+        }
+        22u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_WMP_PLAYER, 3u32) else { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(p) = st.wmp_players.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, p.balance.cast_unsigned())
+            hr_to_rax(S_OK)
+        }
+        23u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_WMP_PLAYER, 3u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(p) = st.wmp_players.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            p.balance = std.num.clamp(a.i32(1u64), -100i32, 100i32)
+            st.wmp_players.insert(ce.id, move p)
+            hr_to_rax(S_OK)
+        }
+        24u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_WMP_PLAYER, 3u32) else { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(p) = st.wmp_players.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, p.volume.cast_unsigned())
+            hr_to_rax(S_OK)
+        }
+        25u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_WMP_PLAYER, 3u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(p) = st.wmp_players.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            p.volume = std.num.clamp(a.i32(1u64), 0i32, 100i32)
+            st.wmp_players.insert(ce.id, move p)
+            hr_to_rax(S_OK)
+        }
+        26u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_WMP_PLAYER, 3u32) else { return hr_to_rax(E_INVALIDARG) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let k = read_wstr_opt(a.rdx)
+            let .Some(p) = st.wmp_players.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let found = false
+            for i in 0u64..p.modes.len() {
+                if p.modes[i].key == k { found = p.modes[i].val; break }
+            }
+            hr_to_rax(wmp_write_bool(a.r8, found))
+        }
+        27u32 => {
+            let .Some(ce) = lookup_com_view(st, a.rcx, KIND_WMP_PLAYER, 3u32) else { return hr_to_rax(E_INVALIDARG) }
+            let k = read_wstr_opt(a.rdx)
+            let v = a.u16(2u64) != 0u16
+            let .Some(p) = st.wmp_players.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let updated = for i in 0u64..p.modes.len() {
+                if p.modes[i].key == k { p.modes[i].val = v; break true }
+            } else {
+                false
+            }
+            if !updated { p.modes.push(WmpModeEntry { key: move k, val: v }) }
+            st.wmp_players.insert(ce.id, move p)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_wmp_persist_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    match slot {
+        0u32 => hr_to_rax(wmp_player_qi(mut st, a.rcx, 4u32, a.rdx, a.r8))
+        1u32 => wmp_player_add_ref(mut st, a.rcx, 4u32)
+        2u32 => wmp_player_release(mut st, a.rcx, 4u32)
+        3u32 => {
+            if lookup_com_view(st, a.rcx, KIND_WMP_PLAYER, 4u32).is_none() { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let _ = write_guid(a.rdx, CLSID_WINDOWSMEDIAPLAYER)
+            hr_to_rax(S_OK)
+        }
+        4u32 => {
+            if lookup_com_view(st, a.rcx, KIND_WMP_PLAYER, 4u32).is_none() { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(S_FALSE)
+        }
+        5u32 | 6u32 | 8u32 => {
+            if lookup_com_view(st, a.rcx, KIND_WMP_PLAYER, 4u32).is_none() { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(S_OK)
+        }
+        7u32 => {
+            if lookup_com_view(st, a.rcx, KIND_WMP_PLAYER, 4u32).is_none() { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, 0u64)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}

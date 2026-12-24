@@ -1,0 +1,568 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfasfsrcsnk/{packet,framing}.rs and
+// Wine 11.23 / 12.0-rc2 dlls/mfasfsrcsnk/.
+// Copyright (C) 2022, 2024 Rémi Bernon for CodeWeavers, and the Wine project authors.
+
+/// ASF Data Packet encoder/decoder (single, multi-payload, compressed, and
+/// split media objects) and MF sample boundary helpers (`AsfLayout`,
+/// `AsfInput`, `AsfEncoder`, `asf_make_sample`, `asf_frame_sample`).
+namespace win32_t3_mf_codecs_1
+
+@derive(Copy)
+priv struct AsfByteCursor {
+    pos: u64
+    end: u64
+}
+
+priv fn cursor_take(mut c: AsfByteCursor, len: u64) -> Result<u64, i32> {
+    let .Some(next) = checked_add64(c.pos, len) else { return .Err(MF_E_ASF_INVALIDDATA) }
+    if next > c.end { return .Err(MF_E_ASF_INVALIDDATA) }
+    let start = c.pos
+    c.pos = next
+    .Ok(start)
+}
+
+priv fn cursor_byte(b: [u8], mut c: AsfByteCursor) -> Result<u8, i32> {
+    let start = match cursor_take(mut c, 1u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    .Ok(b[start])
+}
+
+priv fn cursor_field(b: [u8], mut c: AsfByteCursor, kind: u8) -> Result<u32, i32> {
+    let width: u64 = match kind & 3u8 {
+        0u8 => 0u64
+        1u8 => 1u64
+        2u8 => 2u64
+        _ => 4u64
+    }
+    let start = match cursor_take(mut c, width) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let val: u32 = 0u32
+    for i in 0u64..width {
+        val |= b[start + i].to_u32() << (i * 8u64).to_u32()
+    }
+    .Ok(val)
+}
+
+@derive(Copy, Eq, Show)
+pub struct AsfVisitedPayload {
+    pub stamp: AsfStamp
+    pub offset: u64
+    pub expected: Option<u64>
+    pub data_off: u64
+    pub data_len: u64
+}
+
+pub struct AsfVisitResult {
+    pub send_ms: u32
+    pub payloads: Vec<AsfVisitedPayload>
+}
+
+@overflow(wrap)
+priv fn advance_compressed_stamp(s: AsfStamp) -> AsfStamp {
+    AsfStamp {
+        stream: s.stream
+        clean: s.clean
+        object: s.object + 1u32
+        pts_ms: s.pts_ms + s.duration_ms.to_u32()
+        duration_ms: s.duration_ms
+    }
+}
+
+pub fn asf_packet_encode(
+    stamp: AsfStamp,
+    send_ms: u32,
+    payload: [u8],
+    packet_size: u64,
+) -> Result<Vec<Vec<u8>>, i32> {
+    if stamp.stream < 1u16 || stamp.stream > 127u16 { return .Err(MF_E_INVALIDSTREAMNUMBER) }
+    if payload.len() == 0u64 || payload.len() > std.u32.MAX.to_u64() || packet_size > std.u32.MAX.to_u64() {
+        return .Err(MF_E_ASF_INVALIDDATA)
+    }
+    let size = low_u32(payload.len())
+    let wide_padding = packet_size > std.u16.MAX.to_u64()
+    let header_len: u64 = if wide_padding { 30u64 } else { 28u64 }
+    let .Some(capacity) = checked_sub64(packet_size, header_len) else { return .Err(MF_E_ASF_INVALIDDATA) }
+    if capacity == 0u64 { return .Err(MF_E_ASF_INVALIDDATA) }
+    let count = div_ceil64(payload.len(), capacity)
+    let .Some(total_alloc) = checked_mul64(count, packet_size) else { return .Err(E_OUTOFMEMORY) }
+    if total_alloc > std.u32.MAX.to_u64() { return .Err(E_OUTOFMEMORY) }
+    let packets = Vec.with_capacity<Vec<u8>>(count)
+    for i in 0u64..count {
+        let start = i * capacity
+        let rem = payload.len() - start
+        let clen = if rem < capacity { rem } else { capacity }
+        let p = Vec.with_capacity<u8>(packet_size)
+        p.push(0x82u8)
+        p.push(0u8)
+        p.push(0u8)
+        p.push(if wide_padding { 0x18u8 } else { 0x10u8 })
+        p.push(0x5Du8)
+        let pad = capacity - clen
+        if wide_padding {
+            push_u32_le(mut p, low_u32(pad))
+        } else {
+            push_u16_le(mut p, low_u16(pad))
+        }
+        push_u32_le(mut p, send_ms)
+        push_u16_le(mut p, stamp.duration_ms)
+        p.push(low_u8(stamp.stream.to_u64()) | if stamp.clean { 0x80u8 } else { 0u8 })
+        p.push(low_u8(stamp.object.to_u64()))
+        push_u32_le(mut p, low_u32(start))
+        p.push(8u8)
+        push_u32_le(mut p, size)
+        push_u32_le(mut p, stamp.pts_ms)
+        slice_push_all(mut p, payload, start, clen)
+        if p.len() < packet_size {
+            p.reserve(packet_size - p.len())
+            while p.len() < packet_size { p.push(0u8) }
+        }
+        packets.push(move p)
+    }
+    .Ok(move packets)
+}
+
+pub fn asf_packet_visit(packet: [u8]) -> Result<AsfVisitResult, i32> {
+    let inp = AsfByteCursor { pos: 0u64, end: packet.len() }
+    let flags = match cursor_byte(packet, mut inp) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    if (flags & 0x80u8) != 0u8 {
+        if (flags & 0x10u8) != 0u8 { return .Err(MF_E_ASF_OPAQUEPACKET) }
+        if (flags & 0x60u8) != 0u8 { return .Err(MF_E_ASF_INVALIDDATA) }
+        if cursor_take(mut inp, (flags & 15u8).to_u64()) is .Err(hr) { return .Err(hr) }
+        flags = match cursor_byte(packet, mut inp) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    }
+    let props = match cursor_byte(packet, mut inp) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    if (props >> 6u8) != 1u8 { return .Err(MF_E_ASF_INVALIDDATA) }
+    let coded_size = match cursor_field(packet, mut inp, flags >> 5u8) { .Ok(v) => v.to_u64(), .Err(hr) => return .Err(hr) }
+    let size = if coded_size == 0u64 { packet.len() } else { coded_size }
+    if cursor_field(packet, mut inp, flags >> 1u8) is .Err(hr) { return .Err(hr) }
+    let padding = match cursor_field(packet, mut inp, flags >> 3u8) { .Ok(v) => v.to_u64(), .Err(hr) => return .Err(hr) }
+    let send_ms = match cursor_field(packet, mut inp, 3u8) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let duration = match cursor_field(packet, mut inp, 2u8) { .Ok(v) => low_u16(v.to_u64()), .Err(hr) => return .Err(hr) }
+    let start = inp.pos
+    let .Some(end) = checked_sub64(size, padding) else { return .Err(MF_E_ASF_INVALIDDATA) }
+    if size > packet.len() || start > end || end > packet.len() { return .Err(MF_E_ASF_INVALIDDATA) }
+    inp = AsfByteCursor { pos: start, end }
+    let count: u8 = 1u8
+    let lengths: u8 = 0u8
+    if (flags & 1u8) != 0u8 {
+        let f = match cursor_byte(packet, mut inp) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        if (f & 0x3Fu8) == 0u8 || (f >> 6u8) == 0u8 { return .Err(MF_E_ASF_INVALIDDATA) }
+        count = f & 0x3Fu8
+        lengths = f >> 6u8
+    }
+    let payloads: Vec<AsfVisitedPayload> = []
+    for _ in 0u64..count.to_u64() {
+        let sb = match cursor_byte(packet, mut inp) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        let stream = (sb & 0x7Fu8).to_u16()
+        if stream == 0u16 { return .Err(MF_E_ASF_INVALIDDATA) }
+        let object = match cursor_field(packet, mut inp, props >> 4u8) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        let offset = match cursor_field(packet, mut inp, props >> 2u8) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        let rep_len = match cursor_field(packet, mut inp, props) { .Ok(v) => v.to_u64(), .Err(hr) => return .Err(hr) }
+        let rep_start = match cursor_take(mut inp, rep_len) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        let replica = AsfByteCursor { pos: rep_start, end: rep_start + rep_len }
+        let len = if lengths == 0u8 {
+            inp.end - inp.pos
+        } else {
+            match cursor_field(packet, mut inp, lengths) { .Ok(v) => v.to_u64(), .Err(hr) => return .Err(hr) }
+        }
+        let data_off = match cursor_take(mut inp, len) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        let stamp = AsfStamp {
+            stream
+            object
+            clean: (sb & 0x80u8) != 0u8
+            pts_ms: send_ms
+            duration_ms: if count == 1u8 { duration } else { 0u16 }
+        }
+        if rep_len == 1u64 {
+            let sub = AsfByteCursor { pos: data_off, end: data_off + len }
+            stamp.pts_ms = offset
+            let delta = match cursor_byte(packet, mut replica) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+            stamp.duration_ms = delta.to_u16()
+            if sub.pos == sub.end { return .Err(MF_E_ASF_INVALIDDATA) }
+            while sub.pos < sub.end {
+                let n = match cursor_byte(packet, mut sub) { .Ok(v) => v.to_u64(), .Err(hr) => return .Err(hr) }
+                if n == 0u64 { return .Err(MF_E_ASF_INVALIDDATA) }
+                let s_off = match cursor_take(mut sub, n) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+                payloads.push(AsfVisitedPayload { stamp, offset: 0u64, expected: .Some(n), data_off: s_off, data_len: n })
+                stamp = advance_compressed_stamp(stamp)
+            }
+        } else {
+            let expected: Option<u64> = if rep_len == 0u64 {
+                .None
+            } else {
+                let sz = match cursor_field(packet, mut replica, 3u8) { .Ok(v) => v.to_u64(), .Err(hr) => return .Err(hr) }
+                stamp.pts_ms = match cursor_field(packet, mut replica, 3u8) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+                .Some(sz)
+            }
+            payloads.push(AsfVisitedPayload { stamp, offset: offset.to_u64(), expected, data_off, data_len: len })
+        }
+    }
+    if inp.pos != inp.end { return .Err(MF_E_ASF_INVALIDDATA) }
+    .Ok(AsfVisitResult { send_ms, payloads: move payloads })
+}
+
+priv fn asf_decoder_new() -> AsfPacketDecoder {
+    AsfPacketDecoder { pending: Map.new() }
+}
+
+pub struct AsfDecodeResult {
+    pub send_ms: u32
+    pub frames: Vec<AsfFrame>
+}
+
+priv fn asf_decoder_append(
+    mut dec: AsfPacketDecoder,
+    packet: [u8],
+    vp: AsfVisitedPayload,
+    mut ready: Vec<AsfFrame>,
+) -> i32 {
+    if vp.data_len == 0u64 { return MF_E_ASF_INVALIDDATA }
+    if vp.offset == 0u64 {
+        dec.pending.insert(vp.stamp.stream, AsfFragment {
+            frame: AsfFrame { stamp: vp.stamp, bytes: [] }
+            expected: vp.expected ?? vp.data_len
+        })
+    }
+    let .Some(frag) = dec.pending.remove(vp.stamp.stream) else { return MF_E_ASF_INVALIDDATA }
+    let mismatch_exp = match vp.expected {
+        .Some(s) => s != frag.expected || vp.stamp.pts_ms != frag.frame.stamp.pts_ms
+        .None => false
+    }
+    let .Some(new_len) = checked_add64(vp.offset, vp.data_len) else { return MF_E_ASF_INVALIDDATA }
+    if frag.frame.stamp.object != vp.stamp.object
+        || frag.frame.bytes.len() != vp.offset
+        || mismatch_exp
+        || new_len > frag.expected
+    {
+        return MF_E_ASF_INVALIDDATA
+    }
+    slice_push_all(mut frag.frame.bytes, packet, vp.data_off, vp.data_len)
+    if frag.frame.bytes.len() == frag.expected {
+        ready.push(move frag.frame)
+    } else {
+        dec.pending.insert(vp.stamp.stream, move frag)
+    }
+    S_OK
+}
+
+priv fn asf_decoder_decode(
+    mut dec: AsfPacketDecoder,
+    packet: [u8],
+    selected: [u16],
+) -> Result<AsfDecodeResult, i32> {
+    let vis = match asf_packet_visit(packet) {
+        .Ok(v) => move v
+        .Err(hr) => { dec.pending.clear(); return .Err(hr) }
+    }
+    let ready: Vec<AsfFrame> = []
+    for i in 0u64..vis.payloads.len() {
+        let vp = vis.payloads[i]
+        let is_sel = for j in 0u64..selected.len() {
+            if selected[j] == vp.stamp.stream { break true }
+        } else {
+            false
+        }
+        if is_sel {
+            let hr = asf_decoder_append(mut dec, packet, vp, mut ready)
+            if hr < 0i32 { dec.pending.clear(); return .Err(hr) }
+        }
+    }
+    .Ok(AsfDecodeResult { send_ms: vis.send_ms, frames: move ready })
+}
+
+// ---------------------------------------------------------------------------
+// Framing: AsfLayout, AsfInput, AsfEncoder, MF sample helpers
+// ---------------------------------------------------------------------------
+
+priv fn zero_u32_128() -> Vec<u32> {
+    let v = Vec.with_capacity<u32>(128u64)
+    for _ in 0u64..128u64 { v.push(0u32) }
+    move v
+}
+
+priv fn asf_layout_empty() -> AsfLayout {
+    AsfLayout {
+        file_id: .None
+        streams: StreamMask { lo: 0u64, hi: 0u64 }
+        audio: StreamMask { lo: 0u64, hi: 0u64 }
+        packet_size: ASF_DEFAULT_PACKET_SIZE
+        preroll_ms: 0u32
+        max_bitrate: 0u32
+        bytes_per_second: zero_u32_128()
+    }
+}
+
+priv fn asf_layout_clone(l: AsfLayout) -> AsfLayout {
+    let bps = Vec.with_capacity<u32>(128u64)
+    for i in 0u64..l.bytes_per_second.len() { bps.push(l.bytes_per_second[i]) }
+    AsfLayout {
+        file_id: l.file_id
+        streams: l.streams
+        audio: l.audio
+        packet_size: l.packet_size
+        preroll_ms: l.preroll_ms
+        max_bitrate: l.max_bitrate
+        bytes_per_second: move bps
+    }
+}
+
+priv fn asf_layout_add(mut l: AsfLayout, spec: AsfStreamSpec) {
+    l.streams = l.streams.set(spec.number)
+    if spec.kind == ASF_AUDIO_MEDIA {
+        l.audio = l.audio.set(spec.number)
+        if spec.number.to_u64() < l.bytes_per_second.len() {
+            l.bytes_per_second[spec.number.to_u64()] = spec.bitrate / 8u32
+        }
+    }
+}
+
+priv fn asf_encoder_new() -> AsfEncoder {
+    AsfEncoder { frames: zero_u32_128(), stats: AsfStats { packets: 0u64, duration: 0u64, max_bitrate: 0u32 }, last_send: .None }
+}
+
+priv fn asf_encoder_clone(e: AsfEncoder) -> AsfEncoder {
+    let f = Vec.with_capacity<u32>(128u64)
+    for i in 0u64..e.frames.len() { f.push(e.frames[i]) }
+    AsfEncoder { frames: move f, stats: e.stats, last_send: e.last_send }
+}
+
+priv struct AsfInput {
+    timestamp: i64
+    duration: Option<u64>
+    clean: Option<bool>
+    data: Vec<u8>
+}
+
+priv fn checked_add_i64(a: i64, b: i64) -> Option<i64> {
+    if b > 0i64 && a > std.i64.MAX - b { return .None }
+    if b < 0i64 && a < std.i64.MIN - b { return .None }
+    .Some(a + b)
+}
+
+priv fn asf_input_read(mut st: MfCodecs1State, sample: u64, adjustment: i64) -> Result<AsfInput, i32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    let .Some(sc) = scratch_alloc(mut st, 16u64) else { return .Err(E_OUTOFMEMORY) }
+    let phr = com_call_hr(mut st, sample, 35u32, [sc])
+    let pts = (guest_rd_u64(sc) ?? 0u64).cast_signed()
+    if phr < 0i32 { scratch_free(mut st, sc); return .Err(phr) }
+    let .Some(timestamp) = checked_add_i64(pts, adjustment) else {
+        scratch_free(mut st, sc)
+        return .Err(MF_E_ASF_OUTOFRANGE)
+    }
+    let dhr = com_call_hr(mut st, sample, 37u32, [sc + 8u64])
+    let raw_dur = (guest_rd_u64(sc + 8u64) ?? 0u64).cast_signed()
+    scratch_free(mut st, sc)
+    let duration: Option<u64> = if dhr >= 0i32 {
+        if raw_dur < 0i64 { return .Err(E_INVALIDARG) }
+        .Some(raw_dur.cast_unsigned())
+    } else {
+        .None
+    }
+    let clean: Option<bool> = match attr_get_u32(mut st, sample, MFSAMPLE_EXTENSION_CLEAN_POINT) {
+        .Ok(k) => .Some(k != 0u32)
+        .Err(_) => .None
+    }
+    let data = match read_sample_bytes(mut st, sample) {
+        .Ok(v) => move v
+        .Err(hr) => return .Err(hr)
+    }
+    if data.len() == 0u64 { return .Err(MF_E_ASF_MISSINGDATA) }
+    .Ok(AsfInput { timestamp, duration, clean, data: move data })
+}
+
+priv fn asf_calc_bitrate_u32(total_bytes: u64, duration_100ns: u64) -> u32 {
+    if duration_100ns == 0u64 { return 0u32 }
+    let scale = 80_000_000u64
+    let bits = if checked_mul64(total_bytes, scale) is .Some(prod) {
+        prod / duration_100ns
+    } else {
+        let q = total_bytes / duration_100ns
+        let r = total_bytes % duration_100ns
+        let p1 = checked_mul64(q, scale) ?? std.u64.MAX
+        let p2 = (checked_mul64(r, scale) ?? std.u64.MAX) / duration_100ns
+        checked_add64(p1, p2) ?? std.u64.MAX
+    }
+    if bits > std.u32.MAX.to_u64() { std.u32.MAX } else { low_u32(bits) }
+}
+
+priv fn asf_encoder_packetize(
+    mut enc: AsfEncoder,
+    layout: AsfLayout,
+    id: u16,
+    move input: AsfInput,
+) -> Result<Vec<Vec<u8>>, i32> {
+    if !layout.streams.contains(id) { return .Err(MF_E_INVALIDSTREAMNUMBER) }
+    if input.timestamp < 0i64 { return .Err(MF_E_LATE_SAMPLE) }
+    let pts = input.timestamp.cast_unsigned()
+    let send64 = pts / TICKS_PER_MS
+    if send64 > std.u32.MAX.to_u64() { return .Err(MF_E_ASF_OUTOFRANGE) }
+    let send = low_u32(send64)
+    if enc.last_send is .Some(t) { if t > send { return .Err(MF_E_LATE_SAMPLE) } }
+    let pts_ms64 = send.to_u64() + layout.preroll_ms.to_u64()
+    if pts_ms64 > std.u32.MAX.to_u64() { return .Err(MF_E_ASF_OUTOFRANGE) }
+    let pts_ms = low_u32(pts_ms64)
+    let rate = layout.bytes_per_second[id.to_u64()].to_u64()
+    let duration = match input.duration {
+        .Some(d) => d
+        .None => {
+            if rate == 0u64 { 0u64 }
+            else { (checked_mul64(input.data.len(), 10_000_000u64) ?? std.u64.MAX) / rate }
+        }
+    }
+    let dur_ms64 = duration / TICKS_PER_MS
+    let dur_ms = if dur_ms64 > std.u16.MAX.to_u64() { std.u16.MAX } else { low_u16(dur_ms64) }
+    let stamp = AsfStamp {
+        stream: id
+        clean: input.clean ?? layout.audio.contains(id)
+        object: enc.frames[id.to_u64()]
+        pts_ms
+        duration_ms: dur_ms
+    }
+    let packets = match asf_packet_encode(stamp, send, input.data.view_of(), layout.packet_size) {
+        .Ok(v) => move v
+        .Err(hr) => return .Err(hr)
+    }
+    let .Some(end) = checked_add64(pts, duration) else { return .Err(MF_E_ASF_OUTOFRANGE) }
+    let .Some(npkts) = checked_add64(enc.stats.packets, packets.len()) else { return .Err(MF_E_ASF_OUTOFRANGE) }
+    enc.stats.packets = npkts
+    if end > enc.stats.duration { enc.stats.duration = end }
+    if duration > 0u64 {
+        let tb = checked_mul64(packets.len(), layout.packet_size) ?? std.u64.MAX
+        let br = asf_calc_bitrate_u32(tb, duration)
+        if br > enc.stats.max_bitrate { enc.stats.max_bitrate = br }
+    }
+    let cur_f = enc.frames[id.to_u64()]
+    if cur_f < std.u32.MAX { enc.frames[id.to_u64()] = cur_f + 1u32 }
+    enc.last_send = .Some(send)
+    .Ok(move packets)
+}
+
+priv fn asf_layout_load(mut st: MfCodecs1State, info_va: u64, writing: bool) -> Result<AsfLayout, i32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    let native_ce = lookup_com(st, info_va, KIND_ASF_CONTENT_INFO)
+    let identity: Option<port_bytes.Guid> = match native_ce {
+        .Some(ce) => match st.asf_content_infos.get_view(ce.id) { .Some(c) => .Some(c.file_id), .None => .None }
+        .None => .None
+    }
+    let .Some(sc) = scratch_alloc(mut st, 8u64) else { return .Err(E_OUTOFMEMORY) }
+    let phr = com_call_hr(mut st, info_va, 6u32, [sc])
+    let profile = guest_rd_u64(sc) ?? 0u64
+    scratch_free(mut st, sc)
+    if phr < 0i32 || profile == 0u64 {
+        com_release(mut st, profile)
+        return .Err(if phr < 0i32 { phr } else { E_FAIL })
+    }
+    let entries = match asf_media(mut st, profile, writing) {
+        .Ok(v) => move v
+        .Err(hr) => { com_release(mut st, profile); return .Err(hr) }
+    }
+    com_release(mut st, profile)
+    let layout = asf_layout_empty()
+    let ok_hr = S_OK
+    for i in 0u64..entries.len() {
+        if ok_hr >= 0i32 {
+            if writing {
+                match asf_spec(mut st, entries[i].0, entries[i].1) {
+                    .Ok(sp) => asf_layout_add(mut layout, sp)
+                    .Err(hr) => ok_hr = hr
+                }
+            } else {
+                layout.streams = layout.streams.set(entries[i].0)
+            }
+        }
+        com_release(mut st, entries[i].1)
+    }
+    if ok_hr < 0i32 { return .Err(ok_hr) }
+
+    let parsed: Option<AsfHeaderInfo> = if native_ce is .Some(ce) {
+        let .Some(c) = st.asf_content_infos.get_view(ce.id) else { return .Err(MF_E_NOTACCEPTING) }
+        if identity != .Some(c.file_id) || c.parsing { return .Err(MF_E_NOTACCEPTING) }
+        layout.file_id = identity
+        layout.packet_size = c.packet_size.to_u64()
+        match c.header_info {
+            .Some(hi) => .Some(asf_header_info_clone(hi))
+            .None => .None
+        }
+    } else {
+        let .Some(ssc) = scratch_alloc(mut st, 8u64) else { return .Err(E_OUTOFMEMORY) }
+        let ghr = com_call_hr(mut st, info_va, 5u32, [0u64, ssc])
+        let sz = (guest_rd_u32(ssc) ?? 0u32).to_u64()
+        if ghr < 0i32 { scratch_free(mut st, ssc); return .Err(ghr) }
+        if sz < ASF_MIN_HEADER_SIZE || sz > ASF_MAX_SECTION_SIZE {
+            scratch_free(mut st, ssc)
+            return .Err(MF_E_ASF_INVALIDDATA)
+        }
+        let buf = match unwrap_host_ptr(MfCodecs1Host.mf_create_memory_buffer(low_u32(sz))) {
+            .Ok(v) => v
+            .Err(hr) => { scratch_free(mut st, ssc); return .Err(hr) }
+        }
+        let ghr2 = com_call_hr(mut st, info_va, 5u32, [buf, ssc])
+        scratch_free(mut st, ssc)
+        if ghr2 < 0i32 { com_release(mut st, buf); return .Err(ghr2) }
+        let raw = match read_buffer_bytes(mut st, buf) {
+            .Ok(v) => move v
+            .Err(hr) => { com_release(mut st, buf); return .Err(hr) }
+        }
+        com_release(mut st, buf)
+        match parse_asf_header(raw.view_of()) {
+            .Ok(hi) => .Some(move hi)
+            .Err(hr) => return .Err(hr)
+        }
+    }
+    if parsed is .Some(hi) {
+        if hi.is_protected { return .Err(MF_E_UNSUPPORTED_REPRESENTATION) }
+        if hi.min_packet_size != hi.max_packet_size { return .Err(MF_E_UNSUPPORTED_REPRESENTATION) }
+        layout.packet_size = hi.max_packet_size.to_u64()
+        layout.max_bitrate = hi.max_bitrate
+        if !writing {
+            if hi.preroll_ms > std.u32.MAX.to_u64() { return .Err(MF_E_ASF_INVALIDDATA) }
+            layout.preroll_ms = low_u32(hi.preroll_ms)
+        }
+    }
+    if layout.packet_size < 29u64 || layout.packet_size > ASF_MAX_PACKET_SIZE {
+        return .Err(MF_E_ASF_INVALIDDATA)
+    }
+    .Ok(move layout)
+}
+
+priv fn asf_make_sample(mut st: MfCodecs1State, bytes: [u8], time: i64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    if bytes.len() > std.u32.MAX.to_u64() { return .Err(MF_E_ASF_INVALIDDATA) }
+    let s = match unwrap_host_ptr(MfCodecs1Host.mf_create_sample()) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let buf = match unwrap_host_ptr(MfCodecs1Host.mf_create_memory_buffer(low_u32(bytes.len()))) {
+        .Ok(v) => v
+        .Err(hr) => { com_release(mut st, s); return .Err(hr) }
+    }
+    let whr = write_buffer_bytes(mut st, buf, bytes)
+    if whr < 0i32 { com_release(mut st, buf); com_release(mut st, s); return .Err(whr) }
+    let ahr = com_call_hr(mut st, s, 42u32, [buf])
+    com_release(mut st, buf)
+    if ahr < 0i32 { com_release(mut st, s); return .Err(ahr) }
+    let thr = com_call_hr(mut st, s, 36u32, [time.cast_unsigned()])
+    if thr < 0i32 { com_release(mut st, s); return .Err(thr) }
+    .Ok(s)
+}
+
+priv fn asf_frame_sample(mut st: MfCodecs1State, frame: AsfFrame, preroll: u32) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    let time = (frame.stamp.pts_ms.to_u64().cast_signed() - preroll.to_u64().cast_signed()) * 10_000i64
+    let s = match asf_make_sample(mut st, frame.bytes.view_of(), time) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    if frame.stamp.clean {
+        let chr = attr_set_u32(mut st, s, MFSAMPLE_EXTENSION_CLEAN_POINT, 1u32)
+        if chr < 0i32 { com_release(mut st, s); return .Err(chr) }
+    }
+    if frame.stamp.duration_ms != 0u16 {
+        let dhr = com_call_hr(mut st, s, 38u32, [frame.stamp.duration_ms.to_u64() * TICKS_PER_MS])
+        if dhr < 0i32 { com_release(mut st, s); return .Err(dhr) }
+    }
+    .Ok(s)
+}

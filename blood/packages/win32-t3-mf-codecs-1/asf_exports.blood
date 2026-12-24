@@ -1,0 +1,525 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{mfasfsrcsnk,mf/source_resolver,
+// mf/source_resolver/direct}.rs and Wine 12.0-rc2 dlls/{mfasfsrcsnk,mfsrcsnk}/.
+// Copyright (C) 2022, 2024 Rémi Bernon for CodeWeavers, and the Wine project authors.
+
+/// Direct `IMFByteStreamHandler` (7 slots, shared by ASF and MP4 plugins),
+/// cancel cookie `IUnknown` (3 slots), `mfasfsrcsnk.dll` `IClassFactory` (5
+/// slots), all 12 `mfasfsrcsnk.dll` primary exports, and cross-package helpers
+/// (`create_asf_streaming_media_sink`, `validate_asf_sink_profile`,
+/// `create_configured_asf_sink`).
+namespace win32_t3_mf_codecs_1
+
+priv const MF_OBJECT_INVALID: u32 = 2u32
+
+priv fn create_bs_handler(mut st: MfCodecs1State, is_asf: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = alloc_obj_id(mut st) else { return .None }
+    let views: [u32; 1] = [VT_BS_HANDLER]
+    let .Some(base) = alloc_com_header(mut st, KIND_BS_HANDLER, id, views) else { return .None }
+    st.bs_handlers.insert(id, BsHandlerObj { base, refs: 1u32, is_asf })
+    .Some(base)
+}
+
+priv fn bs_handler_qi(mut st: MfCodecs1State, this_va: u64, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = read_guid(riid) else { return E_POINTER }
+    let .Some(ce) = lookup_com(st, this_va, KIND_BS_HANDLER) else { return E_INVALIDARG }
+    if iid != IID_IUNKNOWN && iid != IID_IMFBYTESTREAMHANDLER { return E_NOINTERFACE }
+    let .Some(h) = st.bs_handlers.remove(ce.id) else { return E_INVALIDARG }
+    h.refs += 1u32
+    st.bs_handlers.insert(ce.id, h)
+    let _ = guest_wr_u64(ppv, ce.base)
+    S_OK
+}
+
+priv fn bs_handler_release(mut st: MfCodecs1State, this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(ce) = lookup_com(st, this_va, KIND_BS_HANDLER) else { return 0u64 }
+    let .Some(h) = st.bs_handlers.remove(ce.id) else { return 0u64 }
+    if h.refs <= 1u32 { free_com_header(mut st, ce.base, 1u32); 0u64 }
+    else { h.refs -= 1u32; let r = h.refs.to_u64(); st.bs_handlers.insert(ce.id, h); r }
+}
+
+priv fn dispatch_cancel_cookie_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_CANCEL_COOKIE) else { return hr_to_rax(E_INVALIDARG) }
+            if iid != IID_IUNKNOWN { return hr_to_rax(E_NOINTERFACE) }
+            let .Some(c) = st.cancel_cookies.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            c.refs += 1u32
+            st.cancel_cookies.insert(ce.id, c)
+            let _ = guest_wr_u64(a.r8, ce.base)
+            hr_to_rax(S_OK)
+        }
+        1u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_CANCEL_COOKIE) else { return 0u64 }
+            let .Some(c) = st.cancel_cookies.remove(ce.id) else { return 0u64 }
+            c.refs += 1u32
+            let r = c.refs.to_u64()
+            st.cancel_cookies.insert(ce.id, c)
+            r
+        }
+        2u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_CANCEL_COOKIE) else { return 0u64 }
+            let .Some(c) = st.cancel_cookies.remove(ce.id) else { return 0u64 }
+            if c.refs <= 1u32 { free_com_header(mut st, ce.base, 1u32); 0u64 }
+            else { c.refs -= 1u32; let r = c.refs.to_u64(); st.cancel_cookies.insert(ce.id, c); r }
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_bs_handler_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    match slot {
+        0u32 => hr_to_rax(bs_handler_qi(mut st, a.rcx, a.rdx, a.r8))
+        1u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_BS_HANDLER) else { return 0u64 }
+            let .Some(h) = st.bs_handlers.remove(ce.id) else { return 0u64 }
+            h.refs += 1u32
+            let r = h.refs.to_u64()
+            st.bs_handlers.insert(ce.id, h)
+            r
+        }
+        2u32 => bs_handler_release(mut st, a.rcx)
+        3u32 => {
+            // BeginCreateObject(this, pByteStream, pwszURL, dwFlags, pProps, ppCancelCookie, pCallback, punkState)
+            let p_bs = a.arg(1u64)
+            let flags = a.u32(3u64)
+            let pp_cookie = a.arg(5u64)
+            let cb = a.arg(6u64)
+            let state_va = a.arg(7u64)
+            write_null_out(pp_cookie)
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_BS_HANDLER) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(h) = st.bs_handlers.lookup(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            if cb == 0u64 { return hr_to_rax(E_POINTER) }
+            if p_bs == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            if (flags & (MF_RESOLUTION_MEDIASOURCE | MF_RESOLUTION_BYTESTREAM)) != MF_RESOLUTION_MEDIASOURCE {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            let bs_qi = match com_qi(mut st, p_bs, IID_IMFBYTESTREAM) {
+                .Ok(v) => v
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            let caps = match bs_get_caps(mut st, bs_qi) {
+                .Ok(v) => v
+                .Err(hr) => { com_release(mut st, bs_qi); return hr_to_rax(hr) }
+            }
+            if (caps & MFBYTESTREAM_IS_SEEKABLE) == 0u32 {
+                com_release(mut st, bs_qi)
+                return hr_to_rax(MF_E_BYTESTREAM_NOT_SEEKABLE)
+            }
+            let open_res = if h.is_asf {
+                open_asf_stream(mut st, bs_qi)
+            } else {
+                unwrap_host_ptr(MfCodecs1Host.mf_open_mp4_stream(bs_qi))
+            }
+            com_release(mut st, bs_qi)
+            let obj_va: u64 = 0u64
+            let res_hr = match open_res {
+                .Ok(v) => { obj_va = v; S_OK }
+                .Err(hr) => hr
+            }
+            let ar = match unwrap_host_ptr(MfCodecs1Host.mf_create_async_result(obj_va, cb, state_va)) {
+                .Ok(v) => v
+                .Err(hr) => { com_release(mut st, obj_va); return hr_to_rax(hr) }
+            }
+            if res_hr < 0i32 { let _ = com_call_hr(mut st, ar, 5u32, [hr_to_rax(res_hr)]) }
+            let cookie_va: u64 = 0u64
+            if pp_cookie != 0u64 {
+                if alloc_obj_id(mut st) is .Some(cid) {
+                    let cviews: [u32; 1] = [VT_CANCEL_COOKIE]
+                    if alloc_com_header(mut st, KIND_CANCEL_COOKIE, cid, cviews) is .Some(cbase) {
+                        st.cancel_cookies.insert(cid, CancelCookieObj {
+                            base: cbase, refs: 2u32, owner_handler_va: ce.base, phase: 0u8,
+                        })
+                        cookie_va = cbase
+                    }
+                }
+            }
+            st.handler_results.insert(ar, HandlerResultToken {
+                owner_handler_va: ce.base, cookie_va, object_va: obj_va, hr: res_hr, consumed: false,
+            })
+            let phr = unwrap_host_hr(MfCodecs1Host.mf_put_work_item_ex(MFASYNC_CALLBACK_QUEUE_STANDARD, ar))
+            com_release(mut st, ar)
+            if phr < 0i32 {
+                let _ = st.handler_results.remove(ar)
+                com_release(mut st, obj_va)
+                if cookie_va != 0u64 {
+                    com_release(mut st, cookie_va)
+                    com_release(mut st, cookie_va)
+                }
+                return hr_to_rax(phr)
+            }
+            if pp_cookie != 0u64 && cookie_va != 0u64 { let _ = guest_wr_u64(pp_cookie, cookie_va) }
+            hr_to_rax(S_OK)
+        }
+        4u32 => {
+            // EndCreateObject(this, pResult, pObjectType, ppObject)
+            let ar = a.rdx
+            let p_kind = a.r8
+            let pp_obj = a.r9
+            if ar == 0u64 || p_kind == 0u64 || pp_obj == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_BS_HANDLER) else { return hr_to_rax(E_UNEXPECTED) }
+            let .Some(tok) = st.handler_results.remove(ar) else { return hr_to_rax(E_UNEXPECTED) }
+            if tok.owner_handler_va != ce.base || tok.consumed {
+                st.handler_results.insert(ar, tok)
+                return hr_to_rax(E_UNEXPECTED)
+            }
+            let canceled = false
+            if tok.cookie_va != 0u64 {
+                if lookup_com(st, tok.cookie_va, KIND_CANCEL_COOKIE) is .Some(cce) {
+                    if st.cancel_cookies.remove(cce.id) is .Some(c) {
+                        let c2 = c
+                        if c2.phase == 1u8 { canceled = true } else { c2.phase = 2u8 }
+                        st.cancel_cookies.insert(cce.id, c2)
+                    }
+                }
+                com_release(mut st, tok.cookie_va)
+            }
+            if canceled {
+                com_release(mut st, tok.object_va)
+                let _ = guest_wr_u32(p_kind, MF_OBJECT_INVALID)
+                write_null_out(pp_obj)
+                return hr_to_rax(MF_E_OPERATION_CANCELLED)
+            }
+            if tok.hr < 0i32 {
+                com_release(mut st, tok.object_va)
+                let _ = guest_wr_u32(p_kind, MF_OBJECT_INVALID)
+                write_null_out(pp_obj)
+                return hr_to_rax(tok.hr)
+            }
+            let _ = guest_wr_u32(p_kind, MF_OBJECT_MEDIASOURCE)
+            let _ = guest_wr_u64(pp_obj, tok.object_va)
+            hr_to_rax(S_OK)
+        }
+        5u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_BS_HANDLER) else { return hr_to_rax(E_UNEXPECTED) }
+            let .Some(cce) = lookup_com(st, a.rdx, KIND_CANCEL_COOKIE) else { return hr_to_rax(E_UNEXPECTED) }
+            let .Some(c) = st.cancel_cookies.remove(cce.id) else { return hr_to_rax(E_UNEXPECTED) }
+            let hr = if c.owner_handler_va != ce.base {
+                E_UNEXPECTED
+            } else if c.phase == 0u8 {
+                c.phase = 1u8
+                S_OK
+            } else {
+                MF_E_UNEXPECTED
+            }
+            st.cancel_cookies.insert(cce.id, c)
+            hr_to_rax(hr)
+        }
+        6u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_BS_HANDLER) else { return hr_to_rax(E_UNEXPECTED) }
+            let .Some(h) = st.bs_handlers.lookup(ce.id) else { return hr_to_rax(E_UNEXPECTED) }
+            if h.is_asf {
+                let _ = guest_wr_u64(a.rdx, ASF_MAX_SCAN)
+                hr_to_rax(S_OK)
+            } else {
+                hr_to_rax(E_NOTIMPL)
+            }
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_asf_cf_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_CF) else { return hr_to_rax(E_INVALIDARG) }
+            if iid != IID_IUNKNOWN && iid != IID_ICLASSFACTORY { return hr_to_rax(E_NOINTERFACE) }
+            let .Some(cf) = st.asf_cfs.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            cf.refs += 1u32
+            st.asf_cfs.insert(ce.id, cf)
+            let _ = guest_wr_u64(a.r8, ce.base)
+            hr_to_rax(S_OK)
+        }
+        1u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_CF) else { return 0u64 }
+            let .Some(cf) = st.asf_cfs.remove(ce.id) else { return 0u64 }
+            cf.refs += 1u32
+            let r = cf.refs.to_u64()
+            st.asf_cfs.insert(ce.id, cf)
+            r
+        }
+        2u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_ASF_CF) else { return 0u64 }
+            let .Some(cf) = st.asf_cfs.remove(ce.id) else { return 0u64 }
+            if cf.refs <= 1u32 { free_com_header(mut st, ce.base, 1u32); 0u64 }
+            else { cf.refs -= 1u32; let r = cf.refs.to_u64(); st.asf_cfs.insert(ce.id, cf); r }
+        }
+        3u32 => {
+            if a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r9)
+            if a.rdx != 0u64 { return hr_to_rax(CLASS_E_NOAGGREGATION) }
+            let .Some(h) = create_bs_handler(mut st, true) else { return hr_to_rax(E_OUTOFMEMORY) }
+            let hr = bs_handler_qi(mut st, h, a.r8, a.r9)
+            let _ = bs_handler_release(mut st, h)
+            hr_to_rax(hr)
+        }
+        4u32 => {
+            if a.u32(1u64) != 0u32 { st.asf_locks += 1u64 }
+            else if st.asf_locks > 0u64 { st.asf_locks -= 1u64 }
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Primary `mfasfsrcsnk.dll` exports & cross-package helpers
+// ---------------------------------------------------------------------------
+
+priv fn mfasfsrcsnk_dll_can_unload_now(st: MfCodecs1State) -> i32 {
+    if st.asf_locks == 0u64 { S_OK } else { S_FALSE }
+}
+
+priv fn mfasfsrcsnk_dll_get_class_object(mut st: MfCodecs1State, rclsid: u64, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(clsid) = read_guid(rclsid) else { return E_INVALIDARG }
+    if clsid != CLSID_ASFBYTESTREAMPLUGIN { return CLASS_E_CLASSNOTAVAILABLE }
+    let .Some(iid) = read_guid(riid) else { return E_POINTER }
+    if iid != IID_IUNKNOWN && iid != IID_ICLASSFACTORY { return E_NOINTERFACE }
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let views: [u32; 1] = [VT_ASF_CF]
+    let .Some(base) = alloc_com_header(mut st, KIND_ASF_CF, id, views) else { return E_OUTOFMEMORY }
+    st.asf_cfs.insert(id, SimpleCfObj { base, refs: 1u32 })
+    let _ = guest_wr_u64(ppv, base)
+    S_OK
+}
+
+priv fn mfasfsrcsnk_dll_register_server() -> i32 { S_OK }
+priv fn mfasfsrcsnk_dll_unregister_server() -> i32 { S_OK }
+
+/// Create an ASF `IMFByteStreamHandler*` (also exposed for `win32-mf-core` wiring).
+pub fn mf_create_asf_byte_stream_handler(mut st: MfCodecs1State, pp_handler: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if pp_handler == 0u64 { return E_POINTER }
+    let .Some(h) = create_bs_handler(mut st, true) else { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(pp_handler, h)
+    S_OK
+}
+
+/// Validate an `IMFASFContentInfo*` profile for ASF sink creation.
+pub fn validate_asf_sink_profile(mut st: MfCodecs1State, info_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    if info_va == 0u64 { return E_POINTER }
+    match asf_layout_load(mut st, info_va, true) {
+        .Ok(_) => S_OK
+        .Err(hr) => hr
+    }
+}
+
+/// Create a file or streaming ASF media sink, optionally pre-configured from `info_va`.
+pub fn create_configured_asf_sink(
+    mut st: MfCodecs1State,
+    stream_va: u64,
+    info_va: u64,
+    streaming: bool,
+    pp_sink: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs1Host } {
+    if pp_sink == 0u64 { return E_POINTER }
+    write_null_out(pp_sink)
+    if stream_va == 0u64 { return E_POINTER }
+    let caps = match bs_get_caps(mut st, stream_va) { .Ok(v) => v, .Err(hr) => return hr }
+    if (caps & MFBYTESTREAM_IS_WRITABLE) == 0u32 { return E_INVALIDARG }
+    if !streaming && (caps & MFBYTESTREAM_IS_SEEKABLE) == 0u32 { return MF_E_UNSUPPORTED_REPRESENTATION }
+    let init = match sink_info_create(mut st, info_va) { .Ok(v) => move v, .Err(hr) => return hr }
+    let eq = match unwrap_host_ptr(MfCodecs1Host.mf_create_event_queue()) {
+        .Ok(v) => v
+        .Err(hr) => {
+            release_asf_sink_streams(mut st, move init.streams, false)
+            com_release(mut st, init.content_va)
+            return hr
+        }
+    }
+    let .Some(id) = alloc_obj_id(mut st) else {
+        com_release(mut st, eq)
+        release_asf_sink_streams(mut st, move init.streams, false)
+        com_release(mut st, init.content_va)
+        return E_OUTOFMEMORY
+    }
+    let views: [u32; 4] = [VT_ASF_SINK, VT_ASF_SINK_EVENTS, VT_ASF_SINK_CLOCK, VT_ASF_SINK_INFO]
+    let .Some(base) = alloc_com_header(mut st, KIND_ASF_SINK, id, views) else {
+        com_release(mut st, eq)
+        release_asf_sink_streams(mut st, move init.streams, false)
+        com_release(mut st, init.content_va)
+        return E_OUTOFMEMORY
+    }
+    com_add_ref(mut st, stream_va)
+    st.asf_sinks.insert(id, AsfMediaSinkObj {
+        base, refs: 1u32, shutdown: false, finalized: false, busy: false, streaming, profile_dirty: false,
+        writer: .None, content_va: init.content_va, parsing_va: 0u64, bytestream_va: stream_va,
+        event_queue_va: eq, clock_va: 0u64, clock_changing: false, streams: move init.streams,
+    })
+    let _ = guest_wr_u64(pp_sink, base)
+    S_OK
+}
+
+priv fn mf_create_asf_media_sink(mut st: MfCodecs1State, stream_va: u64, pp_sink: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    create_configured_asf_sink(mut st, stream_va, 0u64, false, pp_sink)
+}
+
+/// Cross-package helper for `win32-mf-core`'s `MFCreateASFStreamingMediaSink`.
+pub fn create_asf_streaming_media_sink(mut st: MfCodecs1State, stream_va: u64, pp_sink: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    create_configured_asf_sink(mut st, stream_va, 0u64, true, pp_sink)
+}
+
+priv fn mf_create_asf_content_info(mut st: MfCodecs1State, pp_ci: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    if pp_ci == 0u64 { return E_POINTER }
+    write_null_out(pp_ci)
+    match create_asf_content_info_raw(mut st) {
+        .Ok(v) => { let _ = guest_wr_u64(pp_ci, v); S_OK }
+        .Err(hr) => hr
+    }
+}
+
+priv fn mf_create_asf_profile(mut st: MfCodecs1State, pp_prof: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    if pp_prof == 0u64 { return E_POINTER }
+    write_null_out(pp_prof)
+    match alloc_asf_profile(mut st) {
+        .Ok(v) => { let _ = guest_wr_u64(pp_prof, v); S_OK }
+        .Err(hr) => hr
+    }
+}
+
+priv fn mf_create_asf_profile_from_pd(mut st: MfCodecs1State, p_pd: u64, pp_prof: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    if p_pd == 0u64 || pp_prof == 0u64 { return E_POINTER }
+    write_null_out(pp_prof)
+    let .Some(sc) = scratch_alloc(mut st, 24u64) else { return E_OUTOFMEMORY }
+    let chr = com_call_hr(mut st, p_pd, 33u32, [sc])
+    let count = guest_rd_u32(sc) ?? 0u32
+    if chr < 0i32 { scratch_free(mut st, sc); return chr }
+    if count > 127u32 { scratch_free(mut st, sc); return MF_E_INVALIDSTREAMNUMBER }
+    let prof = match alloc_asf_profile(mut st) {
+        .Ok(v) => v
+        .Err(hr) => { scratch_free(mut st, sc); return hr }
+    }
+    let ids = StreamMask { lo: 0u64, hi: 0u64 }
+    for i in 0u64..count.to_u64() {
+        let _ = guest_wr_u32(sc + 4u64, 0u32)
+        let _ = guest_wr_u64(sc + 8u64, 0u64)
+        let ghr = com_call_hr(mut st, p_pd, 34u32, [i, sc + 4u64, sc + 8u64])
+        let sd = guest_rd_u64(sc + 8u64) ?? 0u64
+        if ghr < 0i32 || sd == 0u64 {
+            com_release(mut st, sd); com_release(mut st, prof); scratch_free(mut st, sc)
+            return if ghr < 0i32 { ghr } else { E_FAIL }
+        }
+        let _ = guest_wr_u32(sc + 16u64, 0u32)
+        let ihr = com_call_hr(mut st, sd, 33u32, [sc + 16u64])
+        let sid = guest_rd_u32(sc + 16u64) ?? 0u32
+        if ihr < 0i32 {
+            com_release(mut st, sd); com_release(mut st, prof); scratch_free(mut st, sc); return ihr
+        }
+        if sid < 1u32 || sid > 127u32 || ids.contains(low_u16(sid.to_u64())) {
+            com_release(mut st, sd); com_release(mut st, prof); scratch_free(mut st, sc)
+            return MF_E_INVALIDSTREAMNUMBER
+        }
+        ids = ids.set(low_u16(sid.to_u64()))
+        let handler = match receive_com_slot0(mut st, sd, 34u32) {
+            .Ok(v) => v
+            .Err(hr) => { com_release(mut st, sd); com_release(mut st, prof); scratch_free(mut st, sc); return hr }
+        }
+        com_release(mut st, sd)
+        let mt = match receive_com_slot0(mut st, handler, 7u32) {
+            .Ok(v) => v
+            .Err(hr) => {
+                if hr == MF_E_NOT_INITIALIZED {
+                    let _ = guest_wr_u64(sc + 8u64, 0u64)
+                    let hr0 = com_call_hr(mut st, handler, 5u32, [0u64, sc + 8u64])
+                    let m0 = guest_rd_u64(sc + 8u64) ?? 0u64
+                    if hr0 < 0i32 || m0 == 0u64 {
+                        com_release(mut st, m0); com_release(mut st, handler); com_release(mut st, prof); scratch_free(mut st, sc)
+                        return if hr0 < 0i32 { hr0 } else { E_FAIL }
+                    }
+                    m0
+                } else {
+                    com_release(mut st, handler); com_release(mut st, prof); scratch_free(mut st, sc); return hr
+                }
+            }
+        }
+        com_release(mut st, handler)
+        let cfg = match alloc_asf_stream_config(mut st, mt, low_u16(sid.to_u64())) {
+            .Ok(v) => v
+            .Err(hr) => { com_release(mut st, mt); com_release(mut st, prof); scratch_free(mut st, sc); return hr }
+        }
+        com_release(mut st, mt)
+        let shr = com_call_hr(mut st, prof, 36u32, [cfg])
+        com_release(mut st, cfg)
+        if shr < 0i32 { com_release(mut st, prof); scratch_free(mut st, sc); return shr }
+    }
+    scratch_free(mut st, sc)
+    let _ = guest_wr_u64(pp_prof, prof)
+    S_OK
+}
+
+priv fn mf_create_asf_splitter(mut st: MfCodecs1State, pp_spl: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_spl == 0u64 { return E_POINTER }
+    write_null_out(pp_spl)
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let views: [u32; 1] = [VT_ASF_SPLITTER]
+    let .Some(base) = alloc_com_header(mut st, KIND_ASF_SPLITTER, id, views) else { return E_OUTOFMEMORY }
+    st.asf_splitters.insert(id, AsfSplitterObj {
+        base, refs: 1u32, initialized: false, flags: 0u32, selected_streams: [],
+        layout: asf_layout_empty(), decoder: asf_decoder_new(),
+        pending_bytes: [], ready_samples: [], last_send_time_ms: 0u32,
+    })
+    let _ = guest_wr_u64(pp_spl, base)
+    S_OK
+}
+
+priv fn mf_create_asf_multiplexer(mut st: MfCodecs1State, pp_mux: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_mux == 0u64 { return E_POINTER }
+    write_null_out(pp_mux)
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let views: [u32; 1] = [VT_ASF_MUX]
+    let .Some(base) = alloc_com_header(mut st, KIND_ASF_MUX, id, views) else { return E_OUTOFMEMORY }
+    st.asf_muxes.insert(id, AsfMuxObj {
+        base, refs: 1u32, initialized: false, flags: 0u32, sync_tolerance_ms: 3000u32,
+        content_va: 0u64, previous_index_gen: 0u64, layout: asf_layout_empty(),
+        encoder: asf_encoder_new(), times: none_u32_128(), packets: [],
+    })
+    let _ = guest_wr_u64(pp_mux, base)
+    S_OK
+}
+
+priv fn mf_create_asf_indexer(mut st: MfCodecs1State, pp_idx: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_idx == 0u64 { return E_POINTER }
+    write_null_out(pp_idx)
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let views: [u32; 1] = [VT_ASF_INDEXER]
+    let .Some(base) = alloc_com_header(mut st, KIND_ASF_INDEXER, id, views) else { return E_OUTOFMEMORY }
+    st.asf_indexers.insert(id, AsfIndexerObj {
+        base, refs: 1u32, flags: 0u32, index: .None, stream_va: 0u64, completed: .None,
+    })
+    let _ = guest_wr_u64(pp_idx, base)
+    S_OK
+}

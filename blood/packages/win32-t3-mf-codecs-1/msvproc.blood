@@ -1,0 +1,466 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msvproc.rs and Wine 11.23 / 12.0-rc2
+// dlls/msvproc/.
+// Copyright (C) 2022, 2024 Rémi Bernon for CodeWeavers, and the Wine project authors.
+
+/// `msvproc.dll`: Microsoft Video Processor MFT (`CLSID_VideoProcessorMFT`,
+/// 26-slot `IMFTransform`) performing pure-Blood RGB/YUV color conversion and
+/// bilinear scaling with `MF_SA_D3D_AWARE` / `MF_SA_D3D11_AWARE`.
+namespace win32_t3_mf_codecs_1
+
+priv const XVP_FORMATS: [VideoPixelFormat; 12] = [
+    .Iyuv, .Yv12, .Nv12, .Uyvy, .Yuy2, .Ayuv,
+    .Argb32, .Rgb32, .Rgb24, .I420, .Rgb555, .Rgb565,
+]
+
+priv fn create_video_processor(mut st: MfCodecs1State, iid: port_bytes.Guid, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    let attrs = match unwrap_host_ptr(MfCodecs1Host.mf_create_attributes(4u32)) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let _ = attr_set_u32(mut st, attrs, MF_SA_D3D11_AWARE, 1u32)
+    let _ = attr_set_u32(mut st, attrs, MF_SA_D3D_AWARE, 1u32)
+    let out_attrs = match unwrap_host_ptr(MfCodecs1Host.mf_create_attributes(2u32)) {
+        .Ok(v) => v
+        .Err(hr) => { com_release(mut st, attrs); return hr }
+    }
+    if iid != IID_IUNKNOWN && iid != IID_IMFTRANSFORM {
+        com_release(mut st, out_attrs)
+        com_release(mut st, attrs)
+        return E_NOINTERFACE
+    }
+    let .Some(id) = alloc_obj_id(mut st) else {
+        com_release(mut st, out_attrs)
+        com_release(mut st, attrs)
+        return E_OUTOFMEMORY
+    }
+    let views: [u32; 1] = [VT_XVP_MFT]
+    let .Some(base) = alloc_com_header(mut st, KIND_XVP_MFT, id, views) else {
+        com_release(mut st, out_attrs)
+        com_release(mut st, attrs)
+        return E_OUTOFMEMORY
+    }
+    st.xvp_mfts.insert(id, XvpMftObj {
+        base
+        refs: 1u32
+        attributes_va: attrs
+        output_attributes_va: out_attrs
+        device_manager_va: 0u64
+        input: .None
+        output: .None
+        pending: .None
+    })
+    st.xvp_active += 1u32
+    let _ = guest_wr_u64(ppv, base)
+    S_OK
+}
+
+priv fn msvproc_dll_can_unload_now(st: MfCodecs1State) -> i32 {
+    if st.xvp_active == 0u32 && st.xvp_locks == 0u32 { S_OK } else { S_FALSE }
+}
+
+priv fn msvproc_dll_get_class_object(mut st: MfCodecs1State, rclsid: u64, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(clsid) = read_guid(rclsid) else { return E_POINTER }
+    let .Some(iid) = read_guid(riid) else { return E_POINTER }
+    if clsid != CLSID_VIDEOPROCESSORMFT { return CLASS_E_CLASSNOTAVAILABLE }
+    if iid != IID_IUNKNOWN && iid != IID_ICLASSFACTORY { return E_NOINTERFACE }
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let views: [u32; 1] = [VT_XVP_CF]
+    let .Some(base) = alloc_com_header(mut st, KIND_XVP_CF, id, views) else { return E_OUTOFMEMORY }
+    st.xvp_cfs.insert(id, SimpleCfObj { base, refs: 1u32 })
+    st.xvp_active += 1u32
+    let _ = guest_wr_u64(ppv, base)
+    S_OK
+}
+
+priv fn msvproc_dll_register_server() -> i32 { S_OK }
+priv fn msvproc_dll_unregister_server() -> i32 { S_OK }
+
+priv fn dispatch_xvp_cf_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_XVP_CF) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(iid) = read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_ICLASSFACTORY { return hr_to_rax(E_NOINTERFACE) }
+            let .Some(cf) = st.xvp_cfs.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            cf.refs += 1u32
+            st.xvp_cfs.insert(ce.id, cf)
+            let _ = guest_wr_u64(a.r8, ce.base)
+            hr_to_rax(S_OK)
+        }
+        1u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_XVP_CF) else { return 0u64 }
+            let .Some(cf) = st.xvp_cfs.remove(ce.id) else { return 0u64 }
+            cf.refs += 1u32
+            let r = cf.refs.to_u64()
+            st.xvp_cfs.insert(ce.id, cf)
+            r
+        }
+        2u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_XVP_CF) else { return 0u64 }
+            let .Some(cf) = st.xvp_cfs.remove(ce.id) else { return 0u64 }
+            if cf.refs <= 1u32 {
+                if st.xvp_active > 0u32 { st.xvp_active -= 1u32 }
+                free_com_header(mut st, ce.base, 1u32)
+                0u64
+            } else {
+                cf.refs -= 1u32
+                let r = cf.refs.to_u64()
+                st.xvp_cfs.insert(ce.id, cf)
+                r
+            }
+        }
+        3u32 => {
+            let ppv = a.r9
+            if ppv == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(ppv)
+            if lookup_com(st, a.rcx, KIND_XVP_CF).is_none() { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx != 0u64 { return hr_to_rax(CLASS_E_NOAGGREGATION) }
+            let .Some(iid) = read_guid(a.r8) else { return hr_to_rax(E_POINTER) }
+            hr_to_rax(create_video_processor(mut st, iid, ppv))
+        }
+        4u32 => {
+            if lookup_com(st, a.rcx, KIND_XVP_CF).is_none() { return hr_to_rax(E_INVALIDARG) }
+            if a.u32(1u64) != 0u32 {
+                st.xvp_locks += 1u32
+            } else if st.xvp_locks > 0u32 {
+                st.xvp_locks -= 1u32
+            }
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn xvp_process_input(mut st: MfCodecs1State, ce: ComEntry, stream_id: u32, sample: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    if stream_id != 0u32 { return MF_E_INVALIDSTREAMNUMBER }
+    if sample == 0u64 { return E_POINTER }
+    let .Some(obj) = st.xvp_mfts.get_view(ce.id) else { return E_INVALIDARG }
+    let .Some(in_spec) = obj.input else { return MF_E_TRANSFORM_TYPE_NOT_SET }
+    if obj.output.is_none() { return MF_E_TRANSFORM_TYPE_NOT_SET }
+    if obj.pending.is_some() { return MF_E_NOTACCEPTING }
+    let .Some(sd) = read_mf_sample(mut st, sample) else { return E_INVALIDARG }
+    let .Some(rgba) = decode_frame_to_rgba(in_spec, sd.bytes.view_of()) else { return E_INVALIDARG }
+    let .Some(m) = st.xvp_mfts.remove(ce.id) else { return E_INVALIDARG }
+    m.pending = .Some(XvpPendingFrame {
+        rgba: move rgba
+        src_w: in_spec.width
+        src_h: in_spec.height
+        rc_source: in_spec.rc_source
+        timestamp: sd.timestamp
+        duration: sd.duration
+    })
+    st.xvp_mfts.insert(ce.id, move m)
+    S_OK
+}
+
+priv fn xvp_process_output(mut st: MfCodecs1State, ce: ComEntry, count: u32, p_output: u64, p_status: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    if p_status != 0u64 { let _ = guest_wr_u32(p_status, 0u32) }
+    if count != 1u32 { return E_INVALIDARG }
+    if p_output == 0u64 { return E_POINTER }
+    let .Some(m) = st.xvp_mfts.remove(ce.id) else { return E_INVALIDARG }
+    let .Some(out_spec) = m.output else {
+        st.xvp_mfts.insert(ce.id, move m)
+        return MF_E_TRANSFORM_TYPE_NOT_SET
+    }
+    if m.input.is_none() {
+        st.xvp_mfts.insert(ce.id, move m)
+        return MF_E_TRANSFORM_TYPE_NOT_SET
+    }
+    let taken = std.mem.take(mut m.pending)
+    st.xvp_mfts.insert(ce.id, move m)
+    let .Some(frame) = move taken else { return MF_E_TRANSFORM_NEED_MORE_INPUT }
+    let .Some(resized) = bilinear_resize_rgba(
+        frame.rgba.view_of(), frame.src_w, frame.src_h, frame.rc_source, out_spec.width, out_spec.height,
+    ) else { return E_INVALIDARG }
+    let encoded = make_zero_vec(spec_frame_byte_size(out_spec))
+    if !encode_rgba_to_frame(out_spec, resized.view_of(), mut encoded) { return E_INVALIDARG }
+    let cur_sample = guest_rd_u64(p_output + 8u64) ?? 0u64
+    let sample_va = match write_mf_sample(mut st, cur_sample, encoded.view_of(), frame.timestamp, frame.duration) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    if sample_va != 0u64 {
+        let _ = attr_set_u32(mut st, sample_va, MFSAMPLE_EXTENSION_CLEAN_POINT, 1u32)
+    }
+    let _ = guest_wr_u64(p_output + 8u64, sample_va)
+    let _ = guest_wr_u32(p_output + 16u64, 0u32)
+    S_OK
+}
+
+priv fn dispatch_xvp_mft_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs1Host
+} {
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_XVP_MFT) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(iid) = read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_IMFTRANSFORM { return hr_to_rax(E_NOINTERFACE) }
+            let .Some(m) = st.xvp_mfts.remove(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            m.refs += 1u32
+            st.xvp_mfts.insert(ce.id, move m)
+            let _ = guest_wr_u64(a.r8, ce.base)
+            hr_to_rax(S_OK)
+        }
+        1u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_XVP_MFT) else { return 0u64 }
+            let .Some(m) = st.xvp_mfts.remove(ce.id) else { return 0u64 }
+            m.refs += 1u32
+            let r = m.refs.to_u64()
+            st.xvp_mfts.insert(ce.id, move m)
+            r
+        }
+        2u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_XVP_MFT) else { return 0u64 }
+            let .Some(m) = st.xvp_mfts.remove(ce.id) else { return 0u64 }
+            if m.refs <= 1u32 {
+                let a1 = m.attributes_va
+                let a2 = m.output_attributes_va
+                let dm = m.device_manager_va
+                if st.xvp_active > 0u32 { st.xvp_active -= 1u32 }
+                free_com_header(mut st, ce.base, 1u32)
+                com_release(mut st, dm)
+                com_release(mut st, a2)
+                com_release(mut st, a1)
+                0u64
+            } else {
+                m.refs -= 1u32
+                let r = m.refs.to_u64()
+                st.xvp_mfts.insert(ce.id, move m)
+                r
+            }
+        }
+        3u32 => {
+            if lookup_com(st, a.rcx, KIND_XVP_MFT).is_none() { return hr_to_rax(E_INVALIDARG) }
+            let p1 = a.arg(1u64)
+            let p2 = a.arg(2u64)
+            let p3 = a.arg(3u64)
+            let p4 = a.arg(4u64)
+            if p1 == 0u64 || p2 == 0u64 || p3 == 0u64 || p4 == 0u64 { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(p1, 1u32)
+            let _ = guest_wr_u32(p2, 1u32)
+            let _ = guest_wr_u32(p3, 1u32)
+            let _ = guest_wr_u32(p4, 1u32)
+            hr_to_rax(S_OK)
+        }
+        4u32 => {
+            if lookup_com(st, a.rcx, KIND_XVP_MFT).is_none() { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, 1u32)
+            let _ = guest_wr_u32(a.r8, 1u32)
+            hr_to_rax(S_OK)
+        }
+        5u32 | 11u32 | 12u32 | 21u32 | 22u32 => hr_to_rax(E_NOTIMPL)
+        6u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_XVP_MFT) else { return hr_to_rax(E_INVALIDARG) }
+            if a.u32(1u64) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(m) = st.xvp_mfts.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let cb = match m.input { .Some(s) => low_u32(spec_frame_byte_size(s)), .None => 0u32 }
+            let flags = MFT_INPUT_STREAM_WHOLE_SAMPLES
+                | MFT_INPUT_STREAM_SINGLE_SAMPLE_PER_BUFFER
+                | MFT_INPUT_STREAM_FIXED_SAMPLE_SIZE
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let _ = guest_wr_u32(a.r8 + 8u64, flags)
+            let _ = guest_wr_u32(a.r8 + 12u64, cb)
+            let _ = guest_wr_u32(a.r8 + 16u64, 0u32)
+            let _ = guest_wr_u32(a.r8 + 20u64, 1u32)
+            hr_to_rax(S_OK)
+        }
+        7u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_XVP_MFT) else { return hr_to_rax(E_INVALIDARG) }
+            if a.u32(1u64) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(m) = st.xvp_mfts.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let cb = match m.output { .Some(s) => low_u32(spec_frame_byte_size(s)), .None => 0u32 }
+            let flags = MFT_OUTPUT_STREAM_WHOLE_SAMPLES
+                | MFT_OUTPUT_STREAM_SINGLE_SAMPLE_PER_BUFFER
+                | MFT_OUTPUT_STREAM_FIXED_SAMPLE_SIZE
+                | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES
+            if m.device_manager_va != 0u64 { flags |= MFT_OUTPUT_STREAM_PROVIDES_SAMPLES }
+            let _ = guest_wr_u32(a.r8, flags)
+            let _ = guest_wr_u32(a.r8 + 4u64, cb)
+            let _ = guest_wr_u32(a.r8 + 8u64, 1u32)
+            hr_to_rax(S_OK)
+        }
+        8u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_XVP_MFT) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(m) = st.xvp_mfts.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let p = m.attributes_va
+            if p == 0u64 { return hr_to_rax(E_NOTIMPL) }
+            com_add_ref(mut st, p)
+            let _ = guest_wr_u64(a.rdx, p)
+            hr_to_rax(S_OK)
+        }
+        9u32 => {
+            write_null_out(a.r8)
+            hr_to_rax(E_NOTIMPL)
+        }
+        10u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_XVP_MFT) else { return hr_to_rax(E_INVALIDARG) }
+            if a.u32(1u64) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let .Some(m) = st.xvp_mfts.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let p = m.output_attributes_va
+            if p == 0u64 { return hr_to_rax(E_NOTIMPL) }
+            com_add_ref(mut st, p)
+            let _ = guest_wr_u64(a.r8, p)
+            hr_to_rax(S_OK)
+        }
+        13u32 => {
+            let pp = a.r9
+            if pp == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(pp)
+            if lookup_com(st, a.rcx, KIND_XVP_MFT).is_none() { return hr_to_rax(E_INVALIDARG) }
+            if a.u32(1u64) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let idx = a.u32(2u64).to_u64()
+            if idx >= 12u64 { return hr_to_rax(MF_E_NO_MORE_TYPES) }
+            let mt = match unwrap_host_ptr(MfCodecs1Host.mf_create_media_type()) {
+                .Ok(v) => v
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            let _ = attr_set_guid(mut st, mt, MF_MT_MAJOR_TYPE, MF_MEDIA_TYPE_VIDEO)
+            let _ = attr_set_guid(mut st, mt, MF_MT_SUBTYPE, XVP_FORMATS[idx].mf_subtype())
+            let _ = guest_wr_u64(pp, mt)
+            hr_to_rax(S_OK)
+        }
+        14u32 => {
+            let pp = a.r9
+            if pp == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(pp)
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_XVP_MFT) else { return hr_to_rax(E_INVALIDARG) }
+            if a.u32(1u64) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let .Some(m) = st.xvp_mfts.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(inp) = m.input else { return hr_to_rax(MF_E_NO_MORE_TYPES) }
+            let idx = a.u32(2u64).to_u64()
+            let sub = if idx == 0u64 {
+                inp.subtype
+            } else if idx - 1u64 < 12u64 {
+                XVP_FORMATS[idx - 1u64].mf_subtype()
+            } else {
+                return hr_to_rax(MF_E_NO_MORE_TYPES)
+            }
+            let mt = match unwrap_host_ptr(MfCodecs1Host.mf_create_media_type()) {
+                .Ok(v) => v
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            let _ = attr_set_guid(mut st, mt, MF_MT_MAJOR_TYPE, MF_MEDIA_TYPE_VIDEO)
+            let _ = attr_set_guid(mut st, mt, MF_MT_SUBTYPE, sub)
+            let _ = guest_wr_u64(pp, mt)
+            hr_to_rax(S_OK)
+        }
+        15u32 | 16u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_XVP_MFT) else { return hr_to_rax(E_INVALIDARG) }
+            if a.u32(1u64) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let p_type = a.r8
+            let test_only = (a.u32(3u64) & MFT_SET_TYPE_TEST_ONLY) != 0u32
+            if p_type == 0u64 {
+                if !test_only {
+                    if st.xvp_mfts.remove(ce.id) is .Some(m) {
+                        if slot == 15u32 { m.input = .None } else { m.output = .None }
+                        m.pending = .None
+                        st.xvp_mfts.insert(ce.id, move m)
+                    }
+                }
+                return hr_to_rax(S_OK)
+            }
+            let spec = match parse_video_mf_media_type(mut st, p_type) {
+                .Ok(s) => s
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            if !test_only {
+                if st.xvp_mfts.remove(ce.id) is .Some(m) {
+                    if slot == 15u32 { m.input = .Some(spec) } else { m.output = .Some(spec) }
+                    m.pending = .None
+                    st.xvp_mfts.insert(ce.id, move m)
+                }
+            }
+            hr_to_rax(S_OK)
+        }
+        17u32 | 18u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_XVP_MFT) else { return hr_to_rax(E_INVALIDARG) }
+            if a.u32(1u64) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            let .Some(m) = st.xvp_mfts.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            let opt = if slot == 17u32 { m.input } else { m.output }
+            let .Some(spec) = opt else { return hr_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            match create_video_mf_media_type(mut st, .Some(spec), spec.format) {
+                .Ok(mt) => { let _ = guest_wr_u64(a.r8, mt); hr_to_rax(S_OK) }
+                .Err(hr) => hr_to_rax(hr)
+            }
+        }
+        19u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_XVP_MFT) else { return hr_to_rax(E_INVALIDARG) }
+            if a.u32(1u64) != 0u32 { return hr_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(m) = st.xvp_mfts.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            if m.input.is_none() { return hr_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            let _ = guest_wr_u32(a.r8, if m.pending.is_none() { MFT_INPUT_STATUS_ACCEPT_DATA } else { 0u32 })
+            hr_to_rax(S_OK)
+        }
+        20u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_XVP_MFT) else { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(m) = st.xvp_mfts.get_view(ce.id) else { return hr_to_rax(E_INVALIDARG) }
+            if m.output.is_none() { return hr_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            let _ = guest_wr_u32(a.rdx, if m.pending.is_some() { MFT_OUTPUT_STATUS_SAMPLE_READY } else { 0u32 })
+            hr_to_rax(S_OK)
+        }
+        23u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_XVP_MFT) else { return hr_to_rax(E_INVALIDARG) }
+            let msg = a.u32(1u64)
+            if msg == MFT_MESSAGE_SET_D3D_MANAGER {
+                let next_dm = a.r8
+                com_add_ref(mut st, next_dm)
+                let prev_dm: u64 = 0u64
+                if st.xvp_mfts.remove(ce.id) is .Some(m) {
+                    prev_dm = m.device_manager_va
+                    m.device_manager_va = next_dm
+                    st.xvp_mfts.insert(ce.id, move m)
+                } else {
+                    com_release(mut st, next_dm)
+                    return hr_to_rax(E_INVALIDARG)
+                }
+                com_release(mut st, prev_dm)
+            } else if msg == MFT_MESSAGE_COMMAND_FLUSH {
+                if st.xvp_mfts.remove(ce.id) is .Some(m) {
+                    m.pending = .None
+                    st.xvp_mfts.insert(ce.id, move m)
+                }
+            }
+            hr_to_rax(S_OK)
+        }
+        24u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_XVP_MFT) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(xvp_process_input(mut st, ce, a.u32(1u64), a.r8))
+        }
+        25u32 => {
+            let .Some(ce) = lookup_com(st, a.rcx, KIND_XVP_MFT) else {
+                if a.arg(4u64) != 0u64 { let _ = guest_wr_u32(a.arg(4u64), 0u32) }
+                return hr_to_rax(E_INVALIDARG)
+            }
+            hr_to_rax(xvp_process_output(mut st, ce, a.u32(2u64), a.r9, a.arg(4u64)))
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
