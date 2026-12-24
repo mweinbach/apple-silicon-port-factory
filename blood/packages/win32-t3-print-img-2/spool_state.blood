@@ -1,0 +1,1142 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/winspool_drv/state.rs and packing
+// helpers in crates/win32-rt/src/misc/winspool_drv.rs
+// (Ported from Wine 11.23 dlls/winspool.drv/ and dlls/localspl/; LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// Print spooler constants, 116 built-in paper forms, domain records, lazy
+/// initialization (with optional host printer discovery via `PrintImg2Host`),
+/// handle allocation (dense `u32` IDs, `0x00` top byte), server/environment
+/// validation, and Win64 `PackedBuf` serializers for printer/job/form/driver
+/// info structures.
+namespace win32_t3_print_img_2
+
+priv const PRINTER_ATTRIBUTE_DEFAULT: u32 = 0x0000_0004u32
+priv const PRINTER_ATTRIBUTE_SHARED: u32 = 0x0000_0008u32
+priv const PRINTER_ATTRIBUTE_LOCAL: u32 = 0x0000_0040u32
+priv const PRINTER_ATTRIBUTE_DO_COMPLETE_FIRST: u32 = 0x0000_0200u32
+
+priv const PRINTER_CONTROL_PAUSE: u32 = 1u32
+priv const PRINTER_CONTROL_RESUME: u32 = 2u32
+priv const PRINTER_CONTROL_PURGE: u32 = 3u32
+priv const PRINTER_CONTROL_SET_STATUS: u32 = 4u32
+priv const PRINTER_STATUS_PAUSED: u32 = 0x0000_0001u32
+
+priv const PRINTER_ENUM_DEFAULT: u32 = 0x0000_0001u32
+priv const PRINTER_ENUM_LOCAL: u32 = 0x0000_0002u32
+priv const PRINTER_ENUM_CONNECTIONS: u32 = 0x0000_0004u32
+priv const PRINTER_ENUM_NAME: u32 = 0x0000_0008u32
+priv const PRINTER_ENUM_SHARED: u32 = 0x0000_0020u32
+priv const PRINTER_ENUM_ICON8: u32 = 0x0080_0000u32
+
+priv const JOB_CONTROL_PAUSE: u32 = 1u32
+priv const JOB_CONTROL_RESUME: u32 = 2u32
+priv const JOB_CONTROL_CANCEL: u32 = 3u32
+priv const JOB_CONTROL_RESTART: u32 = 4u32
+priv const JOB_CONTROL_DELETE: u32 = 5u32
+priv const JOB_CONTROL_SENT_TO_PRINTER: u32 = 6u32
+priv const JOB_CONTROL_LAST_PAGE_EJECTED: u32 = 7u32
+
+priv const JOB_STATUS_PAUSED: u32 = 0x0001u32
+priv const JOB_STATUS_SPOOLING: u32 = 0x0008u32
+priv const JOB_STATUS_PRINTED: u32 = 0x0080u32
+priv const JOB_STATUS_DELETED: u32 = 0x0100u32
+priv const JOB_STATUS_RESTART: u32 = 0x0800u32
+
+priv const FORM_USER: u32 = 0u32
+priv const FORM_BUILTIN: u32 = 1u32
+priv const FORM_PRINTER: u32 = 2u32
+priv const STRING_NONE: u32 = 1u32
+priv const PORT_TYPE_WRITE: u32 = 1u32
+priv const REG_SZ: u32 = 1u32
+priv const REG_EXPAND_SZ: u32 = 2u32
+priv const REG_DWORD: u32 = 4u32
+
+priv const DEFAULT_PRINTER_NAME: str = "Microsoft Print to PDF"
+priv const DEFAULT_DRIVER_NAME: str = "Microsoft Print To PDF"
+priv const DEFAULT_PORT_NAME: str = "PORTPROMPT:"
+priv const DEFAULT_PRINT_PROCESSOR: str = "winprint"
+priv const DEFAULT_DATATYPE: str = "RAW"
+priv const LOCAL_MONITOR_NAME: str = "Local Port"
+priv const LOCAL_PORT_DESC: str = "Local Port"
+priv const DEFAULT_ENV: str = "Windows x64"
+
+// Dense u32 handle base ranges (top byte 0x00; no top-byte tag constants).
+priv const SPOOL_HANDLE_BASE: u32 = 0x5052_0001u32
+priv const SPOOL_IC_HANDLE_BASE: u32 = 0x5049_0001u32
+
+priv const BUILTIN_FORMS: [(str, i32, i32); 116] = [
+    ("Letter", 215900i32, 279400i32)
+    ("Letter Small", 215900i32, 279400i32)
+    ("Tabloid", 279400i32, 431800i32)
+    ("Ledger", 431800i32, 279400i32)
+    ("Legal", 215900i32, 355600i32)
+    ("Statement", 139700i32, 215900i32)
+    ("Executive", 184150i32, 266700i32)
+    ("A3", 297000i32, 420000i32)
+    ("A4", 210000i32, 297000i32)
+    ("A4 Small", 210000i32, 297000i32)
+    ("A5", 148000i32, 210000i32)
+    ("B4 (JIS)", 257000i32, 364000i32)
+    ("B5 (JIS)", 182000i32, 257000i32)
+    ("Folio", 215900i32, 330200i32)
+    ("Quarto", 215000i32, 275000i32)
+    ("10x14", 254000i32, 355600i32)
+    ("11x17", 279400i32, 431800i32)
+    ("Note", 215900i32, 279400i32)
+    ("Envelope #9", 98425i32, 225425i32)
+    ("Envelope #10", 104775i32, 241300i32)
+    ("Envelope #11", 114300i32, 263525i32)
+    ("Envelope #12", 120650i32, 279400i32)
+    ("Envelope #14", 127000i32, 292100i32)
+    ("C size sheet", 431800i32, 558800i32)
+    ("D size sheet", 558800i32, 863600i32)
+    ("E size sheet", 863600i32, 1117600i32)
+    ("Envelope DL", 110000i32, 220000i32)
+    ("Envelope C5", 162000i32, 229000i32)
+    ("Envelope C3", 324000i32, 458000i32)
+    ("Envelope C4", 229000i32, 324000i32)
+    ("Envelope C6", 114000i32, 162000i32)
+    ("Envelope C65", 114000i32, 229000i32)
+    ("Envelope B4", 250000i32, 353000i32)
+    ("Envelope B5", 176000i32, 250000i32)
+    ("Envelope B6", 176000i32, 125000i32)
+    ("Envelope", 110000i32, 230000i32)
+    ("Envelope Monarch", 98425i32, 190500i32)
+    ("6 3/4 Envelope", 92075i32, 165100i32)
+    ("US Std Fanfold", 377825i32, 279400i32)
+    ("German Std Fanfold", 215900i32, 304800i32)
+    ("German Legal Fanfold", 215900i32, 330200i32)
+    ("B4 (ISO)", 250000i32, 353000i32)
+    ("Japanese Postcard", 100000i32, 148000i32)
+    ("9x11", 228600i32, 279400i32)
+    ("10x11", 254000i32, 279400i32)
+    ("15x11", 381000i32, 279400i32)
+    ("Envelope Invite", 220000i32, 220000i32)
+    ("Letter Extra", 241300i32, 304800i32)
+    ("Legal Extra", 241300i32, 381000i32)
+    ("Tabloid Extra", 304800i32, 457200i32)
+    ("A4 Extra", 235458i32, 322326i32)
+    ("Letter Transverse", 215900i32, 279400i32)
+    ("A4 Transverse", 210000i32, 297000i32)
+    ("Letter Extra Transverse", 241300i32, 304800i32)
+    ("Super A", 227000i32, 356000i32)
+    ("Super B", 305000i32, 487000i32)
+    ("Letter Plus", 215900i32, 322326i32)
+    ("A4 Plus", 210000i32, 330000i32)
+    ("A5 Transverse", 148000i32, 210000i32)
+    ("B5 (JIS) Transverse", 182000i32, 257000i32)
+    ("A3 Extra", 322000i32, 445000i32)
+    ("A5 Extra", 174000i32, 235000i32)
+    ("B5 (ISO) Extra", 201000i32, 276000i32)
+    ("A2", 420000i32, 594000i32)
+    ("A3 Transverse", 297000i32, 420000i32)
+    ("A3 Extra Transverse", 322000i32, 445000i32)
+    ("Japanese Double Postcard", 200000i32, 148000i32)
+    ("A6", 105000i32, 148000i32)
+    ("Japanese Envelope Kaku #2", 240000i32, 332000i32)
+    ("Japanese Envelope Kaku #3", 216000i32, 277000i32)
+    ("Japanese Envelope Chou #3", 120000i32, 235000i32)
+    ("Japanese Envelope Chou #4", 90000i32, 205000i32)
+    ("Letter Rotated", 279400i32, 215900i32)
+    ("A3 Rotated", 420000i32, 297000i32)
+    ("A4 Rotated", 297000i32, 210000i32)
+    ("A5 Rotated", 210000i32, 148000i32)
+    ("B4 (JIS) Rotated", 364000i32, 257000i32)
+    ("B5 (JIS) Rotated", 257000i32, 182000i32)
+    ("Japanese Postcard Rotated", 148000i32, 100000i32)
+    ("Double Japan Postcard Rotated", 148000i32, 200000i32)
+    ("A6 Rotated", 148000i32, 105000i32)
+    ("Japan Envelope Kaku #2 Rotated", 332000i32, 240000i32)
+    ("Japan Envelope Kaku #3 Rotated", 277000i32, 216000i32)
+    ("Japan Envelope Chou #3 Rotated", 235000i32, 120000i32)
+    ("Japan Envelope Chou #4 Rotated", 205000i32, 90000i32)
+    ("B6 (JIS)", 128000i32, 182000i32)
+    ("B6 (JIS) Rotated", 182000i32, 128000i32)
+    ("12x11", 304932i32, 279521i32)
+    ("Japan Envelope You #4", 105000i32, 235000i32)
+    ("Japan Envelope You #4 Rotated", 235000i32, 105000i32)
+    ("PRC 16K", 188000i32, 260000i32)
+    ("PRC 32K", 130000i32, 184000i32)
+    ("PRC 32K(Big)", 140000i32, 203000i32)
+    ("PRC Envelope #1", 102000i32, 165000i32)
+    ("PRC Envelope #2", 102000i32, 176000i32)
+    ("PRC Envelope #3", 125000i32, 176000i32)
+    ("PRC Envelope #4", 110000i32, 208000i32)
+    ("PRC Envelope #5", 110000i32, 220000i32)
+    ("PRC Envelope #6", 120000i32, 230000i32)
+    ("PRC Envelope #7", 160000i32, 230000i32)
+    ("PRC Envelope #8", 120000i32, 309000i32)
+    ("PRC Envelope #9", 229000i32, 324000i32)
+    ("PRC Envelope #10", 324000i32, 458000i32)
+    ("PRC 16K Rotated", 260000i32, 188000i32)
+    ("PRC 32K Rotated", 184000i32, 130000i32)
+    ("PRC 32K(Big) Rotated", 203000i32, 140000i32)
+    ("PRC Envelope #1 Rotated", 165000i32, 102000i32)
+    ("PRC Envelope #2 Rotated", 176000i32, 102000i32)
+    ("PRC Envelope #3 Rotated", 176000i32, 125000i32)
+    ("PRC Envelope #4 Rotated", 208000i32, 110000i32)
+    ("PRC Envelope #5 Rotated", 220000i32, 110000i32)
+    ("PRC Envelope #6 Rotated", 230000i32, 120000i32)
+    ("PRC Envelope #7 Rotated", 230000i32, 160000i32)
+    ("PRC Envelope #8 Rotated", 309000i32, 120000i32)
+    ("PRC Envelope #9 Rotated", 324000i32, 229000i32)
+    ("PRC Envelope #10 Rotated", 458000i32, 324000i32)
+]
+
+// ---------------------------------------------------------------------------
+// Sorted printer-data store (mirrors BTreeMap<String, BTreeMap<String, Val>>)
+// ---------------------------------------------------------------------------
+
+priv struct DataValEntry {
+    name: str
+    ty: u32
+    data: Vec<u8>
+}
+
+priv fn DataValEntry.dup(e: DataValEntry) -> DataValEntry {
+    let d: Vec<u8> = Vec.with_capacity(e.data.len())
+    for i in 0u64..e.data.len() {
+        d.push(e.data[i])
+    }
+    DataValEntry { name: e.name.clone(), ty: e.ty, data: move d }
+}
+
+priv struct DataKeyEntry {
+    key_lower: str
+    values: Vec<DataValEntry>
+}
+
+priv fn vec_insert_key_sorted(mut keys: Vec<DataKeyEntry>, move entry: DataKeyEntry) -> u64 {
+    let pos: u64 = 0u64
+    while pos < keys.len() && str_cmp_ascii(keys[pos].key_lower, entry.key_lower) < 0i32 {
+        pos += 1u64
+    }
+    keys.push(move entry)
+    let i = keys.len() - 1u64
+    while i > pos {
+        keys.swap(i - 1u64, i)
+        i -= 1u64
+    }
+    pos
+}
+
+priv fn vec_insert_val_sorted(mut vals: Vec<DataValEntry>, move entry: DataValEntry) {
+    let pos: u64 = 0u64
+    while pos < vals.len() && str_cmp_ascii(vals[pos].name, entry.name) < 0i32 {
+        pos += 1u64
+    }
+    vals.push(move entry)
+    let i = vals.len() - 1u64
+    while i > pos {
+        vals.swap(i - 1u64, i)
+        i -= 1u64
+    }
+}
+
+priv fn data_map_set(mut keys: Vec<DataKeyEntry>, key: str, val_name: str, ty: u32, move data: Vec<u8>) {
+    let kl = to_ascii_lower(key)
+    let kidx: Option<u64> = .None
+    for i in 0u64..keys.len() {
+        if keys[i].key_lower == kl {
+            kidx = .Some(i)
+            break
+        }
+    }
+    let idx = match kidx {
+        .Some(i) => i
+        .None => vec_insert_key_sorted(mut keys, DataKeyEntry { key_lower: move kl, values: [] })
+    }
+    for j in 0u64..keys[idx].values.len() {
+        if keys[idx].values[j].name == val_name {
+            keys[idx].values[j].ty = ty
+            keys[idx].values[j].data = move data
+            return
+        }
+    }
+    vec_insert_val_sorted(mut keys[idx].values, DataValEntry { name: val_name.clone(), ty, data: move data })
+}
+
+priv fn data_val_dup(e: DataValEntry) -> DataValEntry { e.dup() }
+
+priv fn data_map_get(keys: [DataKeyEntry], key: str, val_name: str) -> Option<DataValEntry> {
+    let kl = to_ascii_lower(key)
+    for i in 0u64..keys.len() {
+        if keys[i].key_lower == kl {
+            for j in 0u64..keys[i].values.len() {
+                if eq_ci(keys[i].values[j].name, val_name) {
+                    return .Some(keys[i].values[j].dup())
+                }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn data_map_delete(mut keys: Vec<DataKeyEntry>, key: str, val_name: str) -> bool {
+    let kl = to_ascii_lower(key)
+    for i in 0u64..keys.len() {
+        if keys[i].key_lower == kl {
+            for j in 0u64..keys[i].values.len() {
+                if eq_ci(keys[i].values[j].name, val_name) {
+                    if (try keys[i].values.remove(j)) is .Err(_) {}
+                    return true
+                }
+            }
+            return false
+        }
+    }
+    false
+}
+
+priv fn data_map_values(keys: [DataKeyEntry], key_lower: str) -> Vec<DataValEntry> {
+    let out: Vec<DataValEntry> = []
+    for i in 0u64..keys.len() {
+        if keys[i].key_lower == key_lower {
+            for j in 0u64..keys[i].values.len() {
+                out.push(keys[i].values[j].dup())
+            }
+            return move out
+        }
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Domain records
+// ---------------------------------------------------------------------------
+
+priv struct FormRecord {
+    name: str
+    flags: u32
+    cx: i32
+    cy: i32
+    left: i32
+    top: i32
+    right: i32
+    bottom: i32
+    keyword: str
+    display_name: str
+}
+
+priv struct PortRecord {
+    name: str
+    monitor_name: str
+    description: str
+    port_type: u32
+}
+
+priv struct MonitorRecord {
+    name: str
+    environment: str
+    dll_name: str
+}
+
+priv struct PrintProcessorRecord {
+    name: str
+    environment: str
+    dll_name: str
+    datatypes: Vec<str>
+}
+
+priv struct DriverRecord {
+    version: u32
+    name: str
+    environment: str
+    driver_path: str
+    data_file: str
+    config_file: str
+    help_file: str
+    dependent_files: Vec<str>
+    monitor_name: str
+    default_datatype: str
+    previous_names: Vec<str>
+    mfg_name: str
+    oem_url: str
+    hardware_id: str
+    provider: str
+    print_processor: str
+    vendor_setup: str
+    inf_path: str
+}
+
+priv struct JobRecord {
+    id: u32
+    printer_name: str
+    document: str
+    output_file: Option<str>
+    datatype: str
+    user_name: str
+    machine_name: str
+    print_processor: str
+    driver_name: str
+    status: u32
+    status_text: str
+    priority: u32
+    position: u32
+    total_pages: u32
+    pages_printed: u32
+    submitted: [u16; 8]
+    devmode: DevModeW
+    spool_path: Option<str>
+    data: Vec<u8>
+    cursor: u64
+    in_page: bool
+    ended: bool
+}
+
+priv struct PrinterRecord {
+    name: str
+    server_name: str
+    share_name: str
+    port_name: str
+    driver_name: str
+    comment: str
+    location: str
+    sep_file: str
+    print_processor: str
+    datatype: str
+    parameters: str
+    attributes: u32
+    priority: u32
+    default_priority: u32
+    start_time: u32
+    until_time: u32
+    status: u32
+    average_ppm: u32
+    devmode: DevModeW
+    data_keys: Vec<DataKeyEntry>
+}
+
+priv enum OpenHandleKind {
+    Server
+    Printer {
+        printer_name: str
+        datatype: str
+        devmode: DevModeW
+        active_job: Option<u32>
+    }
+    Xcv {
+        target: str
+        is_monitor: bool
+        granted_access: u32
+    }
+    Port {
+        port_name: str
+        active_output: Option<str>
+        buffer: Vec<u8>
+    }
+    Job {
+        printer_name: str
+        job_id: u32
+        cursor: u64
+    }
+}
+
+priv struct OpenHandleEntry {
+    id: u32
+    kind: OpenHandleKind
+}
+
+priv struct IcHandleEntry {
+    id: u32
+    printer_name: str
+    devmode: DevModeW
+}
+
+@derive(Copy)
+priv struct ChangeNotifyEntry {
+    handle: u64
+    printer_handle: u64
+    flags: u32
+}
+
+priv struct SpoolerState {
+    initialized: bool
+    next_handle: u32
+    next_job_id: u32
+    next_ic_handle: u32
+    default_printer: Option<str>
+    transmission_retry_timeout: u32
+    printers: Vec<PrinterRecord>
+    jobs: Vec<JobRecord>
+    forms: Vec<FormRecord>
+    ports: Vec<PortRecord>
+    monitors: Vec<MonitorRecord>
+    print_processors: Vec<PrintProcessorRecord>
+    drivers: Vec<DriverRecord>
+    providers: Vec<MonitorRecord>
+    server_data: Vec<DataKeyEntry>
+    handles: Vec<OpenHandleEntry>
+    ic_handles: Vec<IcHandleEntry>
+    notify_handles: Vec<ChangeNotifyEntry>
+}
+
+priv fn spooler_state_empty() -> SpoolerState {
+    SpoolerState {
+        initialized: false
+        next_handle: SPOOL_HANDLE_BASE
+        next_job_id: 1u32
+        next_ic_handle: SPOOL_IC_HANDLE_BASE
+        default_printer: .None
+        transmission_retry_timeout: 45u32
+        printers: []
+        jobs: []
+        forms: []
+        ports: []
+        monitors: []
+        print_processors: []
+        drivers: []
+        providers: []
+        server_data: []
+        handles: []
+        ic_handles: []
+        notify_handles: []
+    }
+}
+
+priv fn ensure_spooler_init(mut state: PrintImg2State) needs { PrintImg2Host } {
+    if state.spool.initialized || state.destroyed { return }
+    state.spool.initialized = true
+
+    for f in BUILTIN_FORMS {
+        state.spool.forms.push(FormRecord {
+            name: f.0.clone()
+            flags: FORM_BUILTIN
+            cx: f.1
+            cy: f.2
+            left: 0i32
+            top: 0i32
+            right: f.1
+            bottom: f.2
+            keyword: f.0.clone()
+            display_name: f.0.clone()
+        })
+    }
+
+    let init_ports: [str; 5] = ["FILE:", "PORTPROMPT:", "LPT1:", "COM1:", "NUL:"]
+    for pn in init_ports {
+        state.spool.ports.push(PortRecord {
+            name: pn.clone()
+            monitor_name: LOCAL_MONITOR_NAME
+            description: LOCAL_PORT_DESC
+            port_type: PORT_TYPE_WRITE
+        })
+    }
+
+    state.spool.monitors.push(MonitorRecord {
+        name: LOCAL_MONITOR_NAME
+        environment: DEFAULT_ENV
+        dll_name: "localspl.dll"
+    })
+    state.spool.monitors.push(MonitorRecord {
+        name: "Standard TCP/IP Port"
+        environment: DEFAULT_ENV
+        dll_name: "tcpmon.dll"
+    })
+
+    let dts: Vec<str> = []
+    dts.push("RAW")
+    dts.push("TEXT")
+    dts.push("NT EMF 1.008")
+    dts.push("XPS_PASS")
+    state.spool.print_processors.push(PrintProcessorRecord {
+        name: DEFAULT_PRINT_PROCESSOR
+        environment: DEFAULT_ENV
+        dll_name: "winprint.dll"
+        datatypes: move dts
+    })
+
+    let deps: Vec<str> = []
+    deps.push("unidrv.dll")
+    deps.push("unires.dll")
+    state.spool.drivers.push(DriverRecord {
+        version: 3u32
+        name: DEFAULT_DRIVER_NAME
+        environment: DEFAULT_ENV
+        driver_path: "C:\\Windows\\System32\\spool\\DRIVERS\\x64\\3\\mxdwdrv.dll"
+        data_file: "C:\\Windows\\System32\\spool\\DRIVERS\\x64\\3\\mxdwdrv.gpd"
+        config_file: "C:\\Windows\\System32\\spool\\DRIVERS\\x64\\3\\unidrvui.dll"
+        help_file: "C:\\Windows\\System32\\spool\\DRIVERS\\x64\\3\\unidrv.hlp"
+        dependent_files: move deps
+        monitor_name: LOCAL_MONITOR_NAME
+        default_datatype: DEFAULT_DATATYPE
+        previous_names: []
+        mfg_name: "Microsoft"
+        oem_url: ""
+        hardware_id: "PRINTENUM\\MicrosoftPrintToPDF"
+        provider: "Microsoft"
+        print_processor: DEFAULT_PRINT_PROCESSOR
+        vendor_setup: ""
+        inf_path: "C:\\Windows\\INF\\ntprint.inf"
+    })
+
+    state.spool.printers.push(PrinterRecord {
+        name: DEFAULT_PRINTER_NAME
+        server_name: ""
+        share_name: ""
+        port_name: DEFAULT_PORT_NAME
+        driver_name: DEFAULT_DRIVER_NAME
+        comment: "Virtual PDF Printer"
+        location: "Local"
+        sep_file: ""
+        print_processor: DEFAULT_PRINT_PROCESSOR
+        datatype: DEFAULT_DATATYPE
+        parameters: ""
+        attributes: PRINTER_ATTRIBUTE_LOCAL | PRINTER_ATTRIBUTE_DEFAULT | PRINTER_ATTRIBUTE_DO_COMPLETE_FIRST
+        priority: 1u32
+        default_priority: 1u32
+        start_time: 0u32
+        until_time: 0u32
+        status: 0u32
+        average_ppm: 24u32
+        devmode: default_devmode_w(DEFAULT_PRINTER_NAME)
+        data_keys: []
+    })
+    state.spool.default_printer = .Some(DEFAULT_PRINTER_NAME)
+
+    let host_printers = PrintImg2Host.discover_host_printers()
+    for hp in move host_printers {
+        if spool_find_printer_idx(state.spool, hp.name).is_some() { continue }
+        let attrs = PRINTER_ATTRIBUTE_LOCAL | (if hp.is_default { PRINTER_ATTRIBUTE_DEFAULT } else { 0u32 })
+        let port: str = "CUPS:"
+        port.push(hp.name)
+        let pname = hp.name.clone()
+        state.spool.printers.push(PrinterRecord {
+            name: hp.name.clone()
+            server_name: ""
+            share_name: ""
+            port_name: move port
+            driver_name: DEFAULT_DRIVER_NAME
+            comment: hp.comment.clone()
+            location: hp.location.clone()
+            sep_file: ""
+            print_processor: DEFAULT_PRINT_PROCESSOR
+            datatype: DEFAULT_DATATYPE
+            parameters: ""
+            attributes: attrs
+            priority: 1u32
+            default_priority: 1u32
+            start_time: 0u32
+            until_time: 0u32
+            status: 0u32
+            average_ppm: 20u32
+            devmode: default_devmode_w(pname)
+            data_keys: []
+        })
+        if hp.is_default {
+            state.spool.default_printer = .Some(pname)
+        }
+    }
+
+    state.spool.providers.push(MonitorRecord {
+        name: "Local Print Provider"
+        environment: DEFAULT_ENV
+        dll_name: "localspl.dll"
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Handle & lookup helpers
+// ---------------------------------------------------------------------------
+
+priv fn spool_alloc_handle(mut sp: SpoolerState, move kind: OpenHandleKind) -> u64 {
+    let id = sp.next_handle
+    let next = wrap_add32(id, 1u32)
+    sp.next_handle = if next < SPOOL_HANDLE_BASE { SPOOL_HANDLE_BASE } else { next }
+    sp.handles.push(OpenHandleEntry { id, kind: move kind })
+    id.to_u64()
+}
+
+priv fn spool_find_handle_idx(sp: SpoolerState, h: u64) -> Option<u64> {
+    if h == 0u64 || (h >> 32u64) != 0u64 { return .None }
+    let id = h.to_u32()
+    for i in 0u64..sp.handles.len() {
+        if sp.handles[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn spool_alloc_ic(mut sp: SpoolerState, printer_name: str, dm: DevModeW) -> u64 {
+    let id = sp.next_ic_handle
+    let next = wrap_add32(id, 1u32)
+    sp.next_ic_handle = if next < SPOOL_IC_HANDLE_BASE { SPOOL_IC_HANDLE_BASE } else { next }
+    sp.ic_handles.push(IcHandleEntry { id, printer_name: printer_name.clone(), devmode: dm })
+    id.to_u64()
+}
+
+priv fn spool_find_ic_idx(sp: SpoolerState, h: u64) -> Option<u64> {
+    if h == 0u64 || (h >> 32u64) != 0u64 { return .None }
+    let id = h.to_u32()
+    for i in 0u64..sp.ic_handles.len() {
+        if sp.ic_handles[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn spool_alloc_job_id(mut sp: SpoolerState) -> u32 {
+    let id = sp.next_job_id
+    sp.next_job_id = if id >= 99999u32 { 1u32 } else { id + 1u32 }
+    id
+}
+
+priv fn strip_local_server_prefix(name: str) -> str {
+    if str_strip_prefix(name, "\\\\") is .Some(rest) {
+        if str_split_once(rest, "\\") is .Some(pair) {
+            return pair.1
+        }
+    }
+    name.clone()
+}
+
+priv fn spool_find_printer_idx(sp: SpoolerState, name: str) -> Option<u64> {
+    let stripped = strip_local_server_prefix(name)
+    for i in 0u64..sp.printers.len() {
+        if eq_ci(sp.printers[i].name, stripped) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn spool_count_jobs_for(sp: SpoolerState, printer_name: str) -> u32 {
+    let c: u32 = 0u32
+    for i in 0u64..sp.jobs.len() {
+        if eq_ci(sp.jobs[i].printer_name, printer_name) && (sp.jobs[i].status & JOB_STATUS_DELETED) == 0u32 {
+            c += 1u32
+        }
+    }
+    c
+}
+
+priv fn spool_find_job_idx(sp: SpoolerState, job_id: u32) -> Option<u64> {
+    for i in 0u64..sp.jobs.len() {
+        if sp.jobs[i].id == job_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn spool_find_form_idx(sp: SpoolerState, name: str) -> Option<u64> {
+    for i in 0u64..sp.forms.len() {
+        if eq_ci(sp.forms[i].name, name) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn spool_find_port_idx(sp: SpoolerState, name: str) -> Option<u64> {
+    for i in 0u64..sp.ports.len() {
+        if eq_ci(sp.ports[i].name, name) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn spool_find_monitor_idx(sp: SpoolerState, name: str) -> Option<u64> {
+    for i in 0u64..sp.monitors.len() {
+        if eq_ci(sp.monitors[i].name, name) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn spool_find_proc_idx(sp: SpoolerState, name: str) -> Option<u64> {
+    for i in 0u64..sp.print_processors.len() {
+        if eq_ci(sp.print_processors[i].name, name) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn local_computer_name() -> str needs { PrintImg2Host } {
+    PrintImg2Host.get_computer_name() ?? "APPLE-SILICON"
+}
+
+priv fn current_system_time() -> [u16; 8] needs { PrintImg2Host } {
+    PrintImg2Host.get_system_time() ?? [0u16; 8]
+}
+
+priv fn validate_server_name(server: Option<str>) -> Result<(), u32> needs { PrintImg2Host } {
+    let .Some(s) = server else { return .Ok(()) }
+    if s.is_empty() { return .Ok(()) }
+    if str_strip_prefix(s, "\\\\") is .Some(rest) {
+        if rest.is_empty() || rest.contains("\\") {
+            return .Err(ERROR_INVALID_NAME)
+        }
+        let local = local_computer_name()
+        if eq_ci(rest, local) || eq_ci(rest, "localhost") || rest == "127.0.0.1" || rest == "." {
+            return .Ok(())
+        }
+        return .Err(RPC_S_SERVER_UNAVAILABLE)
+    }
+    .Err(ERROR_INVALID_NAME)
+}
+
+priv fn resolve_print_environment(env: Option<str>) -> Result<(str, str), u32> {
+    let .Some(s) = env else { return .Ok(("Windows x64", "x64")) }
+    if s.is_empty() || eq_ci(s, "all") || eq_ci(s, "Windows x64") {
+        return .Ok(("Windows x64", "x64"))
+    }
+    if eq_ci(s, "Windows NT x86") { return .Ok(("Windows NT x86", "w32x86")) }
+    if eq_ci(s, "Windows 4.0") { return .Ok(("Windows 4.0", "win40")) }
+    if eq_ci(s, "Windows IA64") { return .Ok(("Windows IA64", "IA64")) }
+    if eq_ci(s, "Windows ARM64") { return .Ok(("Windows ARM64", "ARM64")) }
+    .Err(ERROR_INVALID_ENVIRONMENT)
+}
+
+priv fn system_directory_win() -> str needs { PrintImg2Host } {
+    PrintImg2Host.get_system_directory() ?? "C:\\Windows\\System32"
+}
+
+priv fn driver_directory_win(env: Option<str>) -> Result<str, u32> needs { PrintImg2Host } {
+    let .Ok(pair) = resolve_print_environment(env) else {
+        return .Err(ERROR_INVALID_ENVIRONMENT)
+    }
+    let dir = system_directory_win()
+    dir.push("\\spool\\DRIVERS\\")
+    dir.push(pair.1)
+    .Ok(move dir)
+}
+
+priv fn print_processor_directory_win(env: Option<str>) -> Result<str, u32> needs { PrintImg2Host } {
+    let .Ok(pair) = resolve_print_environment(env) else {
+        return .Err(ERROR_INVALID_ENVIRONMENT)
+    }
+    let dir = system_directory_win()
+    dir.push("\\spool\\PRTPROCS\\")
+    dir.push(pair.1)
+    .Ok(move dir)
+}
+
+priv fn spool_directory_win() -> str needs { PrintImg2Host } {
+    let dir = system_directory_win()
+    dir.push("\\spool\\PRINTERS")
+    move dir
+}
+
+priv fn reg_dword_bytes(v: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    b.push_u32_le(v)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn server_splreg_value(name: str) -> Option<(u32, Vec<u8>)> needs { PrintImg2Host } {
+    if eq_ci(name, "DefaultSpoolDirectory") {
+        return .Some((REG_SZ, win32_rt_base.utf8_to_utf16le_z(spool_directory_win())))
+    }
+    if eq_ci(name, "MajorVersion") { return .Some((REG_DWORD, reg_dword_bytes(3u32))) }
+    if eq_ci(name, "MinorVersion") { return .Some((REG_DWORD, reg_dword_bytes(0u32))) }
+    if eq_ci(name, "Architecture") {
+        return .Some((REG_SZ, win32_rt_base.utf8_to_utf16le_z(DEFAULT_ENV)))
+    }
+    if eq_ci(name, "DNSMachineName") {
+        return .Some((REG_SZ, win32_rt_base.utf8_to_utf16le_z(local_computer_name())))
+    }
+    if eq_ci(name, "DsPresent")
+        || eq_ci(name, "DsPresentForUser")
+        || eq_ci(name, "BeepEnabled")
+        || eq_ci(name, "NetPopup")
+    {
+        return .Some((REG_DWORD, reg_dword_bytes(0u32)))
+    }
+    if eq_ci(name, "EventLog") { return .Some((REG_DWORD, reg_dword_bytes(7u32))) }
+    .None
+}
+
+priv fn flush_job_to_output_file(output_file: str, data: [u8]) needs { PrintImg2Host } {
+    if output_file.is_empty()
+        || eq_ci(output_file, "FILE:")
+        || eq_ci(output_file, "NUL:")
+        || eq_ci(output_file, "PORTPROMPT:")
+    {
+        return
+    }
+    let _ = PrintImg2Host.vfs_write_file(output_file, data)
+}
+
+// ---------------------------------------------------------------------------
+// Win64 ABI PackedBuf serializers (exact x64 offsets, A and W unified)
+// ---------------------------------------------------------------------------
+
+priv fn printer_struct_size(level: u32) -> Option<u64> {
+    match level {
+        1u32 => .Some(32u64)
+        2u32 => .Some(136u64)
+        3u32 => .Some(8u64)
+        4u32 => .Some(24u64)
+        5u32 => .Some(32u64)
+        6u32 => .Some(4u64)
+        7u32 => .Some(16u64)
+        8u32 | 9u32 => .Some(8u64)
+        _ => .None
+    }
+}
+
+priv fn pack_printer_info(
+    p: PrinterRecord,
+    c_jobs: u32,
+    level: u32,
+    wide: bool,
+    mut pb: PackedBuf,
+    idx: u64,
+) -> Result<(), u32> {
+    let .Some(sz) = printer_struct_size(level) else { return .Err(ERROR_INVALID_LEVEL) }
+    let o = idx * sz
+    match level {
+        1u32 => {
+            let desc = p.name.clone()
+            desc.push(",")
+            desc.push(p.driver_name)
+            desc.push(",")
+            desc.push(p.comment)
+            let p_desc = pb_push_str(mut pb, desc, wide)
+            let p_name = pb_push_str(mut pb, p.name, wide)
+            let p_cmt = pb_push_str(mut pb, p.comment, wide)
+            pb_set_u32(mut pb, o, PRINTER_ENUM_ICON8 | p.attributes)
+            pb_set_u64(mut pb, o + 8u64, p_desc)
+            pb_set_u64(mut pb, o + 16u64, p_name)
+            pb_set_u64(mut pb, o + 24u64, p_cmt)
+        }
+        2u32 => {
+            let p_srv = pb_push_str_nonempty(mut pb, p.server_name, wide)
+            let p_prn = pb_push_str(mut pb, p.name, wide)
+            let p_shr = pb_push_str(mut pb, p.share_name, wide)
+            let p_prt = pb_push_str(mut pb, p.port_name, wide)
+            let p_drv = pb_push_str(mut pb, p.driver_name, wide)
+            let p_cmt = pb_push_str(mut pb, p.comment, wide)
+            let p_loc = pb_push_str(mut pb, p.location, wide)
+            let p_dm = pb_push_devmode(mut pb, p.devmode, wide)
+            let p_sep = pb_push_str(mut pb, p.sep_file, wide)
+            let p_pp = pb_push_str(mut pb, p.print_processor, wide)
+            let p_dt = pb_push_str(mut pb, p.datatype, wide)
+            let p_par = pb_push_str(mut pb, p.parameters, wide)
+            pb_set_u64(mut pb, o, p_srv)
+            pb_set_u64(mut pb, o + 8u64, p_prn)
+            pb_set_u64(mut pb, o + 16u64, p_shr)
+            pb_set_u64(mut pb, o + 24u64, p_prt)
+            pb_set_u64(mut pb, o + 32u64, p_drv)
+            pb_set_u64(mut pb, o + 40u64, p_cmt)
+            pb_set_u64(mut pb, o + 48u64, p_loc)
+            pb_set_u64(mut pb, o + 56u64, p_dm)
+            pb_set_u64(mut pb, o + 64u64, p_sep)
+            pb_set_u64(mut pb, o + 72u64, p_pp)
+            pb_set_u64(mut pb, o + 80u64, p_dt)
+            pb_set_u64(mut pb, o + 88u64, p_par)
+            pb_set_u64(mut pb, o + 96u64, 0u64)
+            pb_set_u32(mut pb, o + 104u64, p.attributes)
+            pb_set_u32(mut pb, o + 108u64, p.priority)
+            pb_set_u32(mut pb, o + 112u64, p.default_priority)
+            pb_set_u32(mut pb, o + 116u64, p.start_time)
+            pb_set_u32(mut pb, o + 120u64, p.until_time)
+            pb_set_u32(mut pb, o + 124u64, p.status)
+            pb_set_u32(mut pb, o + 128u64, c_jobs)
+            pb_set_u32(mut pb, o + 132u64, p.average_ppm)
+        }
+        3u32 => pb_set_u64(mut pb, o, 0u64)
+        4u32 => {
+            let p_prn = pb_push_str(mut pb, p.name, wide)
+            let p_srv = pb_push_str_nonempty(mut pb, p.server_name, wide)
+            pb_set_u64(mut pb, o, p_prn)
+            pb_set_u64(mut pb, o + 8u64, p_srv)
+            pb_set_u32(mut pb, o + 16u64, p.attributes)
+        }
+        5u32 => {
+            let p_prn = pb_push_str(mut pb, p.name, wide)
+            let p_prt = pb_push_str(mut pb, p.port_name, wide)
+            pb_set_u64(mut pb, o, p_prn)
+            pb_set_u64(mut pb, o + 8u64, p_prt)
+            pb_set_u32(mut pb, o + 16u64, p.attributes)
+            pb_set_u32(mut pb, o + 20u64, 15u32)
+            pb_set_u32(mut pb, o + 24u64, 45u32)
+        }
+        6u32 => pb_set_u32(mut pb, o, p.status)
+        7u32 => {
+            pb_set_u64(mut pb, o, 0u64)
+            pb_set_u32(mut pb, o + 8u64, 0u32)
+        }
+        8u32 | 9u32 => {
+            let p_dm = pb_push_devmode(mut pb, p.devmode, wide)
+            pb_set_u64(mut pb, o, p_dm)
+        }
+        _ => return .Err(ERROR_INVALID_LEVEL)
+    }
+    .Ok(())
+}
+
+priv fn job_struct_size(level: u32) -> Option<u64> {
+    match level {
+        1u32 => .Some(96u64)
+        2u32 => .Some(160u64)
+        3u32 => .Some(12u64)
+        _ => .None
+    }
+}
+
+priv fn pack_systemtime(mut pb: PackedBuf, off: u64, st: [u16; 8]) {
+    for i in 0u64..8u64 {
+        pb_set_u16(mut pb, off + i * 2u64, st[i])
+    }
+}
+
+priv fn pack_job(j: JobRecord, level: u32, wide: bool, mut pb: PackedBuf, idx: u64) -> Result<(), u32> {
+    let .Some(sz) = job_struct_size(level) else { return .Err(ERROR_INVALID_LEVEL) }
+    let o = idx * sz
+    match level {
+        1u32 => {
+            let p_prn = pb_push_str(mut pb, j.printer_name, wide)
+            let p_mach = pb_push_str(mut pb, j.machine_name, wide)
+            let p_usr = pb_push_str(mut pb, j.user_name, wide)
+            let p_doc = pb_push_str(mut pb, j.document, wide)
+            let p_dt = pb_push_str(mut pb, j.datatype, wide)
+            let p_st = pb_push_str_nonempty(mut pb, j.status_text, wide)
+            pb_set_u32(mut pb, o, j.id)
+            pb_set_u64(mut pb, o + 8u64, p_prn)
+            pb_set_u64(mut pb, o + 16u64, p_mach)
+            pb_set_u64(mut pb, o + 24u64, p_usr)
+            pb_set_u64(mut pb, o + 32u64, p_doc)
+            pb_set_u64(mut pb, o + 40u64, p_dt)
+            pb_set_u64(mut pb, o + 48u64, p_st)
+            pb_set_u32(mut pb, o + 56u64, j.status)
+            pb_set_u32(mut pb, o + 60u64, j.priority)
+            pb_set_u32(mut pb, o + 64u64, j.position)
+            pb_set_u32(mut pb, o + 68u64, j.total_pages)
+            pb_set_u32(mut pb, o + 72u64, j.pages_printed)
+            pack_systemtime(mut pb, o + 76u64, j.submitted)
+        }
+        2u32 => {
+            let p_prn = pb_push_str(mut pb, j.printer_name, wide)
+            let p_mach = pb_push_str(mut pb, j.machine_name, wide)
+            let p_usr = pb_push_str(mut pb, j.user_name, wide)
+            let p_doc = pb_push_str(mut pb, j.document, wide)
+            let p_not = pb_push_str(mut pb, j.user_name, wide)
+            let p_dt = pb_push_str(mut pb, j.datatype, wide)
+            let p_pp = pb_push_str(mut pb, j.print_processor, wide)
+            let p_par = pb_push_str(mut pb, "", wide)
+            let p_drv = pb_push_str(mut pb, j.driver_name, wide)
+            let p_dm = pb_push_devmode(mut pb, j.devmode, wide)
+            let p_st = pb_push_str_nonempty(mut pb, j.status_text, wide)
+            pb_set_u32(mut pb, o, j.id)
+            pb_set_u64(mut pb, o + 8u64, p_prn)
+            pb_set_u64(mut pb, o + 16u64, p_mach)
+            pb_set_u64(mut pb, o + 24u64, p_usr)
+            pb_set_u64(mut pb, o + 32u64, p_doc)
+            pb_set_u64(mut pb, o + 40u64, p_not)
+            pb_set_u64(mut pb, o + 48u64, p_dt)
+            pb_set_u64(mut pb, o + 56u64, p_pp)
+            pb_set_u64(mut pb, o + 64u64, p_par)
+            pb_set_u64(mut pb, o + 72u64, p_drv)
+            pb_set_u64(mut pb, o + 80u64, p_dm)
+            pb_set_u64(mut pb, o + 88u64, p_st)
+            pb_set_u64(mut pb, o + 96u64, 0u64)
+            pb_set_u32(mut pb, o + 104u64, j.status)
+            pb_set_u32(mut pb, o + 108u64, j.priority)
+            pb_set_u32(mut pb, o + 112u64, j.position)
+            pb_set_u32(mut pb, o + 116u64, 0u32)
+            pb_set_u32(mut pb, o + 120u64, 0u32)
+            pb_set_u32(mut pb, o + 124u64, j.total_pages)
+            pb_set_u32(mut pb, o + 128u64, low_u32(j.data.len()))
+            pack_systemtime(mut pb, o + 132u64, j.submitted)
+            pb_set_u32(mut pb, o + 148u64, 0u32)
+            pb_set_u32(mut pb, o + 152u64, j.pages_printed)
+        }
+        3u32 => pb_set_u32(mut pb, o, j.id)
+        _ => return .Err(ERROR_INVALID_LEVEL)
+    }
+    .Ok(())
+}
+
+priv fn pack_form(f: FormRecord, level: u32, wide: bool, mut pb: PackedBuf, idx: u64) -> Result<(), u32> {
+    let sz = if level == 1u32 { 40u64 } else if level == 2u32 { 88u64 } else { return .Err(ERROR_INVALID_LEVEL) }
+    let o = idx * sz
+    let p_name = pb_push_str(mut pb, f.name, wide)
+    pb_set_u32(mut pb, o, f.flags)
+    pb_set_u64(mut pb, o + 8u64, p_name)
+    pb_set_i32(mut pb, o + 16u64, f.cx)
+    pb_set_i32(mut pb, o + 20u64, f.cy)
+    pb_set_i32(mut pb, o + 24u64, f.left)
+    pb_set_i32(mut pb, o + 28u64, f.top)
+    pb_set_i32(mut pb, o + 32u64, f.right)
+    pb_set_i32(mut pb, o + 36u64, f.bottom)
+    if level == 2u32 {
+        // FORM_INFO_2 pKeyword is always LPCSTR (ANSI) even in FORM_INFO_2W.
+        let p_kw = pb_push_ansi(mut pb, f.keyword)
+        let p_disp = pb_push_str(mut pb, f.display_name, wide)
+        pb_set_u64(mut pb, o + 40u64, p_kw)
+        pb_set_u32(mut pb, o + 48u64, STRING_NONE)
+        pb_set_u64(mut pb, o + 56u64, 0u64)
+        pb_set_u32(mut pb, o + 64u64, 0u32)
+        pb_set_u64(mut pb, o + 72u64, p_disp)
+        pb_set_u16(mut pb, o + 80u64, 0x0409u16)
+    }
+    .Ok(())
+}
+
+priv fn driver_struct_size(level: u32) -> Option<u64> {
+    match level {
+        1u32 => .Some(8u64)
+        2u32 => .Some(48u64)
+        3u32 => .Some(80u64)
+        4u32 => .Some(88u64)
+        5u32 => .Some(64u64)
+        6u32 => .Some(136u64)
+        8u32 => .Some(200u64)
+        _ => .None
+    }
+}
+
+priv fn pack_driver(d: DriverRecord, level: u32, wide: bool, mut pb: PackedBuf, idx: u64) -> Result<(), u32> {
+    let .Some(sz) = driver_struct_size(level) else { return .Err(ERROR_INVALID_LEVEL) }
+    let o = idx * sz
+    if level == 1u32 {
+        let p_name = pb_push_str(mut pb, d.name, wide)
+        pb_set_u64(mut pb, o, p_name)
+        return .Ok(())
+    }
+    let p_name = pb_push_str(mut pb, d.name, wide)
+    let p_env = pb_push_str(mut pb, d.environment, wide)
+    let p_dp = pb_push_str(mut pb, d.driver_path, wide)
+    let p_df = pb_push_str(mut pb, d.data_file, wide)
+    let p_cf = pb_push_str(mut pb, d.config_file, wide)
+    pb_set_u32(mut pb, o, d.version)
+    pb_set_u64(mut pb, o + 8u64, p_name)
+    pb_set_u64(mut pb, o + 16u64, p_env)
+    pb_set_u64(mut pb, o + 24u64, p_dp)
+    pb_set_u64(mut pb, o + 32u64, p_df)
+    pb_set_u64(mut pb, o + 40u64, p_cf)
+    if level == 2u32 { return .Ok(()) }
+    if level == 5u32 {
+        pb_set_u32(mut pb, o + 48u64, 2u32) // DRIVER_USERMODE
+        pb_set_u32(mut pb, o + 52u64, d.version)
+        pb_set_u32(mut pb, o + 56u64, d.version)
+        return .Ok(())
+    }
+    let p_hf = pb_push_str(mut pb, d.help_file, wide)
+    let p_dep = pb_push_multi_str(mut pb, d.dependent_files.view_of(), wide)
+    let p_mon = pb_push_str(mut pb, d.monitor_name, wide)
+    let p_dt = pb_push_str(mut pb, d.default_datatype, wide)
+    pb_set_u64(mut pb, o + 48u64, p_hf)
+    pb_set_u64(mut pb, o + 56u64, p_dep)
+    pb_set_u64(mut pb, o + 64u64, p_mon)
+    pb_set_u64(mut pb, o + 72u64, p_dt)
+    if level == 3u32 { return .Ok(()) }
+    let p_prev = pb_push_multi_str(mut pb, d.previous_names.view_of(), wide)
+    pb_set_u64(mut pb, o + 80u64, p_prev)
+    if level == 4u32 { return .Ok(()) }
+    let p_mfg = pb_push_str(mut pb, d.mfg_name, wide)
+    let p_url = pb_push_str(mut pb, d.oem_url, wide)
+    let p_hw = pb_push_str(mut pb, d.hardware_id, wide)
+    let p_prov = pb_push_str(mut pb, d.provider, wide)
+    pb_set_u64(mut pb, o + 96u64, 0x000A_0000_0000_0000u64)
+    pb_set_u64(mut pb, o + 104u64, p_mfg)
+    pb_set_u64(mut pb, o + 112u64, p_url)
+    pb_set_u64(mut pb, o + 120u64, p_hw)
+    pb_set_u64(mut pb, o + 128u64, p_prov)
+    if level == 6u32 { return .Ok(()) }
+    let empty: Vec<str> = []
+    let p_pp = pb_push_str(mut pb, d.print_processor, wide)
+    let p_vs = pb_push_str(mut pb, d.vendor_setup, wide)
+    let p_cp = pb_push_multi_str(mut pb, empty.view_of(), wide)
+    let p_inf = pb_push_str(mut pb, d.inf_path, wide)
+    let p_cdd = pb_push_multi_str(mut pb, empty.view_of(), wide)
+    pb_set_u64(mut pb, o + 136u64, p_pp)
+    pb_set_u64(mut pb, o + 144u64, p_vs)
+    pb_set_u64(mut pb, o + 152u64, p_cp)
+    pb_set_u64(mut pb, o + 160u64, p_inf)
+    pb_set_u64(mut pb, o + 176u64, p_cdd)
+    .Ok(())
+}

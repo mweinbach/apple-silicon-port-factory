@@ -1,0 +1,617 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/winspool_drv/devmode.rs
+// (Ported from Wine 11.23 dlls/winspool.drv/; LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `DEVMODEA` (156 B) / `DEVMODEW` (220 B) definitions, validation, conversion,
+/// merging, capability tables, and unaligned-safe guest serialization.
+namespace win32_t3_print_img_2
+
+priv const CCHDEVICENAME: u64 = 32u64
+priv const CCHFORMNAME: u64 = 32u64
+priv const DEVMODEA_SIZE: u64 = 156u64
+priv const DEVMODEW_SIZE: u64 = 220u64
+
+priv const DM_SPECVERSION: u16 = 0x0401u16
+
+// DocumentProperties / ExtDeviceMode fMode flags
+priv const DM_UPDATE: u32 = 1u32
+priv const DM_COPY: u32 = 2u32
+priv const DM_PROMPT: u32 = 4u32
+priv const DM_MODIFY: u32 = 8u32
+priv const DM_IN_BUFFER: u32 = DM_MODIFY
+priv const DM_IN_PROMPT: u32 = DM_PROMPT
+priv const DM_OUT_BUFFER: u32 = DM_COPY
+priv const DM_OUT_DEFAULT: u32 = DM_UPDATE
+
+// dmFields flags
+priv const DM_ORIENTATION: u32 = 0x0000_0001u32
+priv const DM_PAPERSIZE: u32 = 0x0000_0002u32
+priv const DM_PAPERLENGTH: u32 = 0x0000_0004u32
+priv const DM_PAPERWIDTH: u32 = 0x0000_0008u32
+priv const DM_SCALE: u32 = 0x0000_0010u32
+priv const DM_POSITION: u32 = 0x0000_0020u32
+priv const DM_NUP: u32 = 0x0000_0040u32
+priv const DM_DISPLAYORIENTATION: u32 = 0x0000_0080u32
+priv const DM_COPIES: u32 = 0x0000_0100u32
+priv const DM_DEFAULTSOURCE: u32 = 0x0000_0200u32
+priv const DM_PRINTQUALITY: u32 = 0x0000_0400u32
+priv const DM_COLOR: u32 = 0x0000_0800u32
+priv const DM_DUPLEX: u32 = 0x0000_1000u32
+priv const DM_YRESOLUTION: u32 = 0x0000_2000u32
+priv const DM_TTOPTION: u32 = 0x0000_4000u32
+priv const DM_COLLATE: u32 = 0x0000_8000u32
+priv const DM_FORMNAME: u32 = 0x0001_0000u32
+priv const DM_LOGPIXELS: u32 = 0x0002_0000u32
+priv const DM_BITSPERPEL: u32 = 0x0004_0000u32
+priv const DM_PELSWIDTH: u32 = 0x0008_0000u32
+priv const DM_PELSHEIGHT: u32 = 0x0010_0000u32
+priv const DM_DISPLAYFLAGS: u32 = 0x0020_0000u32
+priv const DM_DISPLAYFREQUENCY: u32 = 0x0040_0000u32
+priv const DM_ICMMETHOD: u32 = 0x0080_0000u32
+priv const DM_ICMINTENT: u32 = 0x0100_0000u32
+priv const DM_MEDIATYPE: u32 = 0x0200_0000u32
+priv const DM_DITHERTYPE: u32 = 0x0400_0000u32
+priv const DM_PANNINGWIDTH: u32 = 0x0800_0000u32
+priv const DM_PANNINGHEIGHT: u32 = 0x1000_0000u32
+priv const DM_DISPLAYFIXEDOUTPUT: u32 = 0x2000_0000u32
+
+priv const DMORIENT_PORTRAIT: i16 = 1i16
+priv const DMPAPER_LETTER: i16 = 1i16
+priv const DMPAPER_LEGAL: i16 = 5i16
+priv const DMPAPER_EXECUTIVE: i16 = 7i16
+priv const DMPAPER_A3: i16 = 8i16
+priv const DMPAPER_A4: i16 = 9i16
+priv const DMPAPER_A5: i16 = 11i16
+priv const DMPAPER_B4: i16 = 12i16
+priv const DMPAPER_B5: i16 = 13i16
+
+priv const DMBIN_UPPER: i16 = 1i16
+priv const DMBIN_MANUAL: i16 = 4i16
+priv const DMBIN_AUTO: i16 = 7i16
+priv const DMCOLOR_COLOR: i16 = 2i16
+priv const DMDUP_SIMPLEX: i16 = 1i16
+priv const DMTT_DOWNLOAD: i16 = 2i16
+priv const DMCOLLATE_FALSE: i16 = 0i16
+
+// DeviceCapabilities indices
+priv const DC_FIELDS: u16 = 1u16
+priv const DC_PAPERS: u16 = 2u16
+priv const DC_PAPERSIZE: u16 = 3u16
+priv const DC_MINEXTENT: u16 = 4u16
+priv const DC_MAXEXTENT: u16 = 5u16
+priv const DC_BINS: u16 = 6u16
+priv const DC_DUPLEX: u16 = 7u16
+priv const DC_SIZE: u16 = 8u16
+priv const DC_EXTRA: u16 = 9u16
+priv const DC_VERSION: u16 = 10u16
+priv const DC_DRIVER: u16 = 11u16
+priv const DC_BINNAMES: u16 = 12u16
+priv const DC_ENUMRESOLUTIONS: u16 = 13u16
+priv const DC_FILEDEPENDENCIES: u16 = 14u16
+priv const DC_TRUETYPE: u16 = 15u16
+priv const DC_PAPERNAMES: u16 = 16u16
+priv const DC_ORIENTATION: u16 = 17u16
+priv const DC_COPIES: u16 = 18u16
+priv const DC_BINADJUST: u16 = 19u16
+priv const DC_EMF_COMPLIANT: u16 = 20u16
+priv const DC_DATATYPE_PRODUCED: u16 = 21u16
+priv const DC_COLLATE: u16 = 22u16
+priv const DC_MANUFACTURER: u16 = 23u16
+priv const DC_MODEL: u16 = 24u16
+priv const DC_PERSONALITY: u16 = 25u16
+priv const DC_PRINTRATE: u16 = 26u16
+priv const DC_PRINTRATEUNIT: u16 = 27u16
+priv const DC_PRINTERMEM: u16 = 28u16
+priv const DC_MEDIAREADY: u16 = 29u16
+priv const DC_STAPLE: u16 = 30u16
+priv const DC_PRINTRATEPPM: u16 = 31u16
+priv const DC_COLORDEVICE: u16 = 32u16
+priv const DC_NUP: u16 = 33u16
+priv const DC_MEDIATYPENAMES: u16 = 34u16
+priv const DC_MEDIATYPES: u16 = 35u16
+
+priv const DCTT_DOWNLOAD: i32 = 2i32
+priv const PRINTRATEUNIT_PPM: i32 = 1i32
+
+@derive(Copy, Eq)
+priv struct DevModeW {
+    device_name: [u16; 32] = [0u16; 32]
+    spec_version: u16 = 0u16
+    driver_version: u16 = 0u16
+    size: u16 = 0u16
+    driver_extra: u16 = 0u16
+    fields: u32 = 0u32
+    orientation: i16 = 0i16
+    paper_size: i16 = 0i16
+    paper_length: i16 = 0i16
+    paper_width: i16 = 0i16
+    scale: i16 = 0i16
+    copies: i16 = 0i16
+    default_source: i16 = 0i16
+    print_quality: i16 = 0i16
+    color: i16 = 0i16
+    duplex: i16 = 0i16
+    y_resolution: i16 = 0i16
+    tt_option: i16 = 0i16
+    collate: i16 = 0i16
+    form_name: [u16; 32] = [0u16; 32]
+    log_pixels: u16 = 0u16
+    bits_per_pel: u32 = 0u32
+    pels_width: u32 = 0u32
+    pels_height: u32 = 0u32
+    display_flags: u32 = 0u32
+    display_frequency: u32 = 0u32
+    icm_method: u32 = 0u32
+    icm_intent: u32 = 0u32
+    media_type: u32 = 0u32
+    dither_type: u32 = 0u32
+    reserved1: u32 = 0u32
+    reserved2: u32 = 0u32
+    panning_width: u32 = 0u32
+    panning_height: u32 = 0u32
+}
+
+priv struct PaperSpec {
+    id: i16
+    name: str
+    w_tenth_mm: i32
+    h_tenth_mm: i32
+}
+
+priv const SUPPORTED_PAPERS: [PaperSpec; 8] = [
+    PaperSpec { id: DMPAPER_LETTER, name: "Letter", w_tenth_mm: 2159i32, h_tenth_mm: 2794i32 }
+    PaperSpec { id: DMPAPER_LEGAL, name: "Legal", w_tenth_mm: 2159i32, h_tenth_mm: 3556i32 }
+    PaperSpec { id: DMPAPER_EXECUTIVE, name: "Executive", w_tenth_mm: 1842i32, h_tenth_mm: 2667i32 }
+    PaperSpec { id: DMPAPER_A3, name: "A3", w_tenth_mm: 2970i32, h_tenth_mm: 4200i32 }
+    PaperSpec { id: DMPAPER_A4, name: "A4", w_tenth_mm: 2100i32, h_tenth_mm: 2970i32 }
+    PaperSpec { id: DMPAPER_A5, name: "A5", w_tenth_mm: 1480i32, h_tenth_mm: 2100i32 }
+    PaperSpec { id: DMPAPER_B4, name: "B4 (JIS)", w_tenth_mm: 2570i32, h_tenth_mm: 3640i32 }
+    PaperSpec { id: DMPAPER_B5, name: "B5 (JIS)", w_tenth_mm: 1820i32, h_tenth_mm: 2570i32 }
+]
+
+priv const SUPPORTED_BINS: [(i16, str); 3] = [
+    (DMBIN_AUTO, "Automatically Select")
+    (DMBIN_UPPER, "Upper Tray")
+    (DMBIN_MANUAL, "Manual Feed")
+]
+
+priv const SUPPORTED_RESOLUTIONS: [(i32, i32); 2] = [
+    (300i32, 300i32)
+    (600i32, 600i32)
+]
+
+priv const SUPPORTED_MEDIA_TYPES: [(u32, str); 3] = [
+    (1u32, "Plain")
+    (2u32, "Transparency")
+    (3u32, "Glossy")
+]
+
+priv fn fill_wide32(s: str) -> [u16; 32] {
+    let dst: [u16; 32] = [0u16; 32]
+    let units = win32_rt_base.utf8_to_utf16_units(s)
+    let n = if units.len() < 31u64 { units.len() } else { 31u64 }
+    for i in 0u64..n {
+        dst[i] = units[i]
+    }
+    dst
+}
+
+priv fn read_wide32(src: [u16; 32]) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..32u64 {
+        if src[i] == 0u16 { break }
+        b.push_u16_le(src[i])
+    }
+    utf16le_even_to_str(b.view_of())
+}
+
+priv fn default_devmode_w(printer_name: str) -> DevModeW {
+    let dm = DevModeW {}
+    dm.device_name = fill_wide32(printer_name)
+    dm.spec_version = DM_SPECVERSION
+    dm.driver_version = 0x0600u16
+    dm.size = DEVMODEW_SIZE.to_u16()
+    dm.driver_extra = 0u16
+    dm.fields = DM_ORIENTATION
+        | DM_PAPERSIZE
+        | DM_PAPERLENGTH
+        | DM_PAPERWIDTH
+        | DM_SCALE
+        | DM_COPIES
+        | DM_DEFAULTSOURCE
+        | DM_PRINTQUALITY
+        | DM_COLOR
+        | DM_DUPLEX
+        | DM_YRESOLUTION
+        | DM_TTOPTION
+        | DM_COLLATE
+        | DM_FORMNAME
+    dm.orientation = DMORIENT_PORTRAIT
+    dm.paper_size = DMPAPER_LETTER
+    dm.paper_width = 2159i16
+    dm.paper_length = 2794i16
+    dm.scale = 100i16
+    dm.copies = 1i16
+    dm.default_source = DMBIN_AUTO
+    dm.print_quality = 600i16
+    dm.color = DMCOLOR_COLOR
+    dm.duplex = DMDUP_SIMPLEX
+    dm.y_resolution = 600i16
+    dm.tt_option = DMTT_DOWNLOAD
+    dm.collate = DMCOLLATE_FALSE
+    dm.form_name = fill_wide32("Letter")
+    dm.log_pixels = 600u16
+    dm
+}
+
+priv fn merge_devmode_w(base: DevModeW, input: DevModeW) -> DevModeW {
+    let out = base
+    let f = input.fields
+    if (f & DM_ORIENTATION) != 0u32 {
+        out.orientation = input.orientation
+        out.fields |= DM_ORIENTATION
+    }
+    if (f & DM_PAPERSIZE) != 0u32 {
+        out.paper_size = input.paper_size
+        out.fields |= DM_PAPERSIZE
+        for p in SUPPORTED_PAPERS {
+            if p.id == input.paper_size {
+                out.paper_width = p.w_tenth_mm.to_i16()
+                out.paper_length = p.h_tenth_mm.to_i16()
+                out.form_name = fill_wide32(p.name)
+                break
+            }
+        }
+    }
+    if (f & DM_PAPERLENGTH) != 0u32 {
+        out.paper_length = input.paper_length
+        out.fields |= DM_PAPERLENGTH
+    }
+    if (f & DM_PAPERWIDTH) != 0u32 {
+        out.paper_width = input.paper_width
+        out.fields |= DM_PAPERWIDTH
+    }
+    if (f & DM_SCALE) != 0u32 {
+        out.scale = input.scale
+        out.fields |= DM_SCALE
+    }
+    if (f & DM_COPIES) != 0u32 {
+        out.copies = if input.copies < 1i16 { 1i16 } else { input.copies }
+        out.fields |= DM_COPIES
+    }
+    if (f & DM_DEFAULTSOURCE) != 0u32 {
+        out.default_source = input.default_source
+        out.fields |= DM_DEFAULTSOURCE
+    }
+    if (f & DM_PRINTQUALITY) != 0u32 {
+        out.print_quality = input.print_quality
+        out.fields |= DM_PRINTQUALITY
+    }
+    if (f & DM_COLOR) != 0u32 {
+        out.color = input.color
+        out.fields |= DM_COLOR
+    }
+    if (f & DM_DUPLEX) != 0u32 {
+        out.duplex = input.duplex
+        out.fields |= DM_DUPLEX
+    }
+    if (f & DM_YRESOLUTION) != 0u32 {
+        out.y_resolution = input.y_resolution
+        out.fields |= DM_YRESOLUTION
+    }
+    if (f & DM_TTOPTION) != 0u32 {
+        out.tt_option = input.tt_option
+        out.fields |= DM_TTOPTION
+    }
+    if (f & DM_COLLATE) != 0u32 {
+        out.collate = input.collate
+        out.fields |= DM_COLLATE
+    }
+    if (f & DM_FORMNAME) != 0u32 {
+        out.form_name = input.form_name
+        out.fields |= DM_FORMNAME
+    }
+    if (f & DM_LOGPIXELS) != 0u32 {
+        out.log_pixels = input.log_pixels
+        out.fields |= DM_LOGPIXELS
+    }
+    if (f & DM_NUP) != 0u32 {
+        out.display_flags = input.display_flags
+        out.fields |= DM_NUP
+    }
+    if (f & DM_ICMMETHOD) != 0u32 {
+        out.icm_method = input.icm_method
+        out.fields |= DM_ICMMETHOD
+    }
+    if (f & DM_ICMINTENT) != 0u32 {
+        out.icm_intent = input.icm_intent
+        out.fields |= DM_ICMINTENT
+    }
+    if (f & DM_MEDIATYPE) != 0u32 {
+        out.media_type = input.media_type
+        out.fields |= DM_MEDIATYPE
+    }
+    if (f & DM_DITHERTYPE) != 0u32 {
+        out.dither_type = input.dither_type
+        out.fields |= DM_DITHERTYPE
+    }
+    out
+}
+
+priv fn buf_u16_le(b: [u8], off: u64) -> u16 {
+    if off + 2u64 > b.len() { return 0u16 }
+    std.bytes.load_u16_le(b, off)
+}
+
+priv fn buf_i16_le(b: [u8], off: u64) -> i16 {
+    u16_to_i16(buf_u16_le(b, off))
+}
+
+priv fn buf_u32_le(b: [u8], off: u64) -> u32 {
+    if off + 4u64 > b.len() { return 0u32 }
+    std.bytes.load_u32_le(b, off)
+}
+
+priv fn read_devmode_w_unaligned(addr: u64) -> Option<DevModeW> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    let .Some(dm_size) = guest_rd_u16(addr + 68u64) else { return .None }
+    let copy_len = if dm_size.to_u64() < DEVMODEW_SIZE { dm_size.to_u64() } else { DEVMODEW_SIZE }
+    let raw = if copy_len > 0u64 { guest_read_bytes(addr, copy_len) } else { [] }
+    let b = raw.view_of()
+    let dm = DevModeW {}
+    for i in 0u64..32u64 { dm.device_name[i] = buf_u16_le(b, i * 2u64) }
+    dm.spec_version = buf_u16_le(b, 64u64)
+    dm.driver_version = buf_u16_le(b, 66u64)
+    dm.size = buf_u16_le(b, 68u64)
+    dm.driver_extra = buf_u16_le(b, 70u64)
+    dm.fields = buf_u32_le(b, 72u64)
+    dm.orientation = buf_i16_le(b, 76u64)
+    dm.paper_size = buf_i16_le(b, 78u64)
+    dm.paper_length = buf_i16_le(b, 80u64)
+    dm.paper_width = buf_i16_le(b, 82u64)
+    dm.scale = buf_i16_le(b, 84u64)
+    dm.copies = buf_i16_le(b, 86u64)
+    dm.default_source = buf_i16_le(b, 88u64)
+    dm.print_quality = buf_i16_le(b, 90u64)
+    dm.color = buf_i16_le(b, 92u64)
+    dm.duplex = buf_i16_le(b, 94u64)
+    dm.y_resolution = buf_i16_le(b, 96u64)
+    dm.tt_option = buf_i16_le(b, 98u64)
+    dm.collate = buf_i16_le(b, 100u64)
+    for i in 0u64..32u64 { dm.form_name[i] = buf_u16_le(b, 102u64 + i * 2u64) }
+    dm.log_pixels = buf_u16_le(b, 166u64)
+    dm.bits_per_pel = buf_u32_le(b, 168u64)
+    dm.pels_width = buf_u32_le(b, 172u64)
+    dm.pels_height = buf_u32_le(b, 176u64)
+    dm.display_flags = buf_u32_le(b, 180u64)
+    dm.display_frequency = buf_u32_le(b, 184u64)
+    dm.icm_method = buf_u32_le(b, 188u64)
+    dm.icm_intent = buf_u32_le(b, 192u64)
+    dm.media_type = buf_u32_le(b, 196u64)
+    dm.dither_type = buf_u32_le(b, 200u64)
+    dm.reserved1 = buf_u32_le(b, 204u64)
+    dm.reserved2 = buf_u32_le(b, 208u64)
+    dm.panning_width = buf_u32_le(b, 212u64)
+    dm.panning_height = buf_u32_le(b, 216u64)
+    .Some(dm)
+}
+
+priv fn read_ansi32_from_buf(b: [u8], off: u64) -> str {
+    let tmp = std.bytes.Bytes.new()
+    for i in 0u64..32u64 {
+        if off + i >= b.len() { break }
+        let c = b[off + i]
+        if c == 0u8 { break }
+        tmp.push_byte(c)
+    }
+    bytes_to_ascii_lossy(tmp.view_of())
+}
+
+/// Read an unaligned `DEVMODEA` and return `(converted_DevModeW, original_dmSize, dmDriverExtra)`.
+priv fn read_devmode_a_as_w(addr: u64) -> Option<(DevModeW, u16, u16)> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    let .Some(orig_size) = guest_rd_u16(addr + 36u64) else { return .None }
+    let copy_len = if orig_size.to_u64() < DEVMODEA_SIZE { orig_size.to_u64() } else { DEVMODEA_SIZE }
+    let raw = if copy_len > 0u64 { guest_read_bytes(addr, copy_len) } else { [] }
+    let b = raw.view_of()
+    let dm = DevModeW {}
+    dm.device_name = fill_wide32(read_ansi32_from_buf(b, 0u64))
+    dm.spec_version = buf_u16_le(b, 32u64)
+    dm.driver_version = buf_u16_le(b, 34u64)
+    dm.size = DEVMODEW_SIZE.to_u16()
+    let extra = buf_u16_le(b, 38u64)
+    dm.driver_extra = extra
+    dm.fields = buf_u32_le(b, 40u64)
+    dm.orientation = buf_i16_le(b, 44u64)
+    dm.paper_size = buf_i16_le(b, 46u64)
+    dm.paper_length = buf_i16_le(b, 48u64)
+    dm.paper_width = buf_i16_le(b, 50u64)
+    dm.scale = buf_i16_le(b, 52u64)
+    dm.copies = buf_i16_le(b, 54u64)
+    dm.default_source = buf_i16_le(b, 56u64)
+    dm.print_quality = buf_i16_le(b, 58u64)
+    dm.color = buf_i16_le(b, 60u64)
+    dm.duplex = buf_i16_le(b, 62u64)
+    dm.y_resolution = buf_i16_le(b, 64u64)
+    dm.tt_option = buf_i16_le(b, 66u64)
+    dm.collate = buf_i16_le(b, 68u64)
+    dm.form_name = fill_wide32(read_ansi32_from_buf(b, 70u64))
+    dm.log_pixels = buf_u16_le(b, 102u64)
+    dm.bits_per_pel = buf_u32_le(b, 104u64)
+    dm.pels_width = buf_u32_le(b, 108u64)
+    dm.pels_height = buf_u32_le(b, 112u64)
+    dm.display_flags = buf_u32_le(b, 116u64)
+    dm.display_frequency = buf_u32_le(b, 120u64)
+    dm.icm_method = buf_u32_le(b, 124u64)
+    dm.icm_intent = buf_u32_le(b, 128u64)
+    dm.media_type = buf_u32_le(b, 132u64)
+    dm.dither_type = buf_u32_le(b, 136u64)
+    dm.reserved1 = buf_u32_le(b, 140u64)
+    dm.reserved2 = buf_u32_le(b, 144u64)
+    dm.panning_width = buf_u32_le(b, 148u64)
+    dm.panning_height = buf_u32_le(b, 152u64)
+    .Some((dm, orig_size, extra))
+}
+
+priv fn read_devmode_opt(addr: u64, wide: bool) -> Option<DevModeW> needs { port_guest_mem.GuestMemSys } {
+    if wide {
+        read_devmode_w_unaligned(addr)
+    } else {
+        match read_devmode_a_as_w(addr) {
+            .Some(t) => .Some(t.0)
+            .None => .None
+        }
+    }
+}
+
+priv fn encode_devmode_w(dm: DevModeW) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(DEVMODEW_SIZE)
+    for i in 0u64..32u64 { b.push_u16_le(dm.device_name[i]) }
+    b.push_u16_le(dm.spec_version)
+    b.push_u16_le(dm.driver_version)
+    b.push_u16_le(DEVMODEW_SIZE.to_u16())
+    b.push_u16_le(dm.driver_extra)
+    b.push_u32_le(dm.fields)
+    b.push_u16_le(i16_to_u16(dm.orientation))
+    b.push_u16_le(i16_to_u16(dm.paper_size))
+    b.push_u16_le(i16_to_u16(dm.paper_length))
+    b.push_u16_le(i16_to_u16(dm.paper_width))
+    b.push_u16_le(i16_to_u16(dm.scale))
+    b.push_u16_le(i16_to_u16(dm.copies))
+    b.push_u16_le(i16_to_u16(dm.default_source))
+    b.push_u16_le(i16_to_u16(dm.print_quality))
+    b.push_u16_le(i16_to_u16(dm.color))
+    b.push_u16_le(i16_to_u16(dm.duplex))
+    b.push_u16_le(i16_to_u16(dm.y_resolution))
+    b.push_u16_le(i16_to_u16(dm.tt_option))
+    b.push_u16_le(i16_to_u16(dm.collate))
+    for i in 0u64..32u64 { b.push_u16_le(dm.form_name[i]) }
+    b.push_u16_le(dm.log_pixels)
+    b.push_u32_le(dm.bits_per_pel)
+    b.push_u32_le(dm.pels_width)
+    b.push_u32_le(dm.pels_height)
+    b.push_u32_le(dm.display_flags)
+    b.push_u32_le(dm.display_frequency)
+    b.push_u32_le(dm.icm_method)
+    b.push_u32_le(dm.icm_intent)
+    b.push_u32_le(dm.media_type)
+    b.push_u32_le(dm.dither_type)
+    b.push_u32_le(dm.reserved1)
+    b.push_u32_le(dm.reserved2)
+    b.push_u32_le(dm.panning_width)
+    b.push_u32_le(dm.panning_height)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn push_ansi32(mut b: std.bytes.Bytes, s: str) {
+    let n = if s.len() < 31u64 { s.len() } else { 31u64 }
+    for i in 0u64..n { b.push_byte(s.byte(i)) }
+    for _ in n..32u64 { b.push_byte(0u8) }
+}
+
+priv fn encode_devmode_a(dm: DevModeW) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(DEVMODEA_SIZE)
+    push_ansi32(mut b, read_wide32(dm.device_name))
+    b.push_u16_le(dm.spec_version)
+    b.push_u16_le(dm.driver_version)
+    b.push_u16_le(DEVMODEA_SIZE.to_u16())
+    b.push_u16_le(dm.driver_extra)
+    b.push_u32_le(dm.fields)
+    b.push_u16_le(i16_to_u16(dm.orientation))
+    b.push_u16_le(i16_to_u16(dm.paper_size))
+    b.push_u16_le(i16_to_u16(dm.paper_length))
+    b.push_u16_le(i16_to_u16(dm.paper_width))
+    b.push_u16_le(i16_to_u16(dm.scale))
+    b.push_u16_le(i16_to_u16(dm.copies))
+    b.push_u16_le(i16_to_u16(dm.default_source))
+    b.push_u16_le(i16_to_u16(dm.print_quality))
+    b.push_u16_le(i16_to_u16(dm.color))
+    b.push_u16_le(i16_to_u16(dm.duplex))
+    b.push_u16_le(i16_to_u16(dm.y_resolution))
+    b.push_u16_le(i16_to_u16(dm.tt_option))
+    b.push_u16_le(i16_to_u16(dm.collate))
+    push_ansi32(mut b, read_wide32(dm.form_name))
+    b.push_u16_le(dm.log_pixels)
+    b.push_u32_le(dm.bits_per_pel)
+    b.push_u32_le(dm.pels_width)
+    b.push_u32_le(dm.pels_height)
+    b.push_u32_le(dm.display_flags)
+    b.push_u32_le(dm.display_frequency)
+    b.push_u32_le(dm.icm_method)
+    b.push_u32_le(dm.icm_intent)
+    b.push_u32_le(dm.media_type)
+    b.push_u32_le(dm.dither_type)
+    b.push_u32_le(dm.reserved1)
+    b.push_u32_le(dm.reserved2)
+    b.push_u32_le(dm.panning_width)
+    b.push_u32_le(dm.panning_height)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn write_devmode_unaligned(dst: u64, dm: DevModeW, wide: bool) needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 { return }
+    let bytes = if wide { encode_devmode_w(dm) } else { encode_devmode_a(dm) }
+    let _ = guest_write_bytes(dst, bytes.view_of())
+}
+
+priv fn pb_push_devmode(mut pb: PackedBuf, dm: DevModeW, wide: bool) -> u64 {
+    let bytes = if wide { encode_devmode_w(dm) } else { encode_devmode_a(dm) }
+    pb_push_bytes(mut pb, bytes.view_of(), 4u64)
+}
+
+priv const FIELD_MIN_SIZES_W: [(u32, u64); 30] = [
+    (DM_ORIENTATION, 78u64), (DM_PAPERSIZE, 80u64), (DM_PAPERLENGTH, 82u64)
+    (DM_PAPERWIDTH, 84u64), (DM_SCALE, 86u64), (DM_COPIES, 88u64)
+    (DM_DEFAULTSOURCE, 90u64), (DM_PRINTQUALITY, 92u64), (DM_POSITION, 84u64)
+    (DM_DISPLAYORIENTATION, 88u64), (DM_DISPLAYFIXEDOUTPUT, 92u64), (DM_COLOR, 94u64)
+    (DM_DUPLEX, 96u64), (DM_YRESOLUTION, 98u64), (DM_TTOPTION, 100u64)
+    (DM_COLLATE, 102u64), (DM_FORMNAME, 166u64), (DM_LOGPIXELS, 168u64)
+    (DM_BITSPERPEL, 172u64), (DM_PELSWIDTH, 176u64), (DM_PELSHEIGHT, 180u64)
+    (DM_DISPLAYFLAGS, 184u64), (DM_NUP, 184u64), (DM_DISPLAYFREQUENCY, 188u64)
+    (DM_ICMMETHOD, 192u64), (DM_ICMINTENT, 196u64), (DM_MEDIATYPE, 200u64)
+    (DM_DITHERTYPE, 204u64), (DM_PANNINGWIDTH, 216u64), (DM_PANNINGHEIGHT, 220u64)
+]
+
+priv const FIELD_MIN_SIZES_A: [(u32, u64); 30] = [
+    (DM_ORIENTATION, 46u64), (DM_PAPERSIZE, 48u64), (DM_PAPERLENGTH, 50u64)
+    (DM_PAPERWIDTH, 52u64), (DM_SCALE, 54u64), (DM_COPIES, 56u64)
+    (DM_DEFAULTSOURCE, 58u64), (DM_PRINTQUALITY, 60u64), (DM_POSITION, 52u64)
+    (DM_DISPLAYORIENTATION, 56u64), (DM_DISPLAYFIXEDOUTPUT, 60u64), (DM_COLOR, 62u64)
+    (DM_DUPLEX, 64u64), (DM_YRESOLUTION, 66u64), (DM_TTOPTION, 68u64)
+    (DM_COLLATE, 70u64), (DM_FORMNAME, 102u64), (DM_LOGPIXELS, 104u64)
+    (DM_BITSPERPEL, 108u64), (DM_PELSWIDTH, 112u64), (DM_PELSHEIGHT, 116u64)
+    (DM_DISPLAYFLAGS, 120u64), (DM_NUP, 120u64), (DM_DISPLAYFREQUENCY, 124u64)
+    (DM_ICMMETHOD, 128u64), (DM_ICMINTENT, 132u64), (DM_MEDIATYPE, 136u64)
+    (DM_DITHERTYPE, 140u64), (DM_PANNINGWIDTH, 152u64), (DM_PANNINGHEIGHT, 156u64)
+]
+
+priv fn is_valid_devmode_common(dm_va: u64, size: u64, wide: bool) -> bool needs {
+    port_guest_mem.GuestMemSys
+} {
+    let fields_end = if wide { 76u64 } else { 44u64 }
+    let sz_off = if wide { 68u64 } else { 36u64 }
+    if dm_va == 0u64 || size < fields_end { return false }
+    let .Some(dm_size_u16) = guest_rd_u16(dm_va + sz_off) else { return false }
+    let .Some(dm_extra_u16) = guest_rd_u16(dm_va + sz_off + 2u64) else { return false }
+    let .Some(dm_fields) = guest_rd_u32(dm_va + sz_off + 4u64) else { return false }
+    let dm_size = dm_size_u16.to_u64()
+    if dm_size < fields_end { return false }
+    let .Some(total) = checked_add64(dm_size, dm_extra_u16.to_u64()) else { return false }
+    if size < total { return false }
+    let table = if wide { FIELD_MIN_SIZES_W } else { FIELD_MIN_SIZES_A }
+    for pair in table {
+        if (dm_fields & pair.0) != 0u32 && dm_size < pair.1 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_devmode_w(dm_va: u64, size: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    is_valid_devmode_common(dm_va, size, true)
+}
+
+priv fn is_valid_devmode_a(dm_va: u64, size: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    is_valid_devmode_common(dm_va, size, false)
+}

@@ -1,0 +1,835 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/colorcnv.rs.
+// Ported from Wine 11.23 dlls/colorcnv/ (LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `colorcnv.dll` COM objects (`IClassFactory` + 4-vtable `CColorConvertDMO`
+/// implementing `IMediaObject`, `IMFTransform`, `IPropertyStore`, and
+/// `IPropertyBag`) and 4 DLL exports (`DllCanUnloadNow`, `DllGetClassObject`,
+/// `DllRegisterServer`, `DllUnregisterServer`).
+namespace win32_t3_print_img_2
+
+priv struct PendingFrame {
+    rgba: Vec<u8>
+    flags: u32
+    timestamp: Option<i64>
+    duration: Option<i64>
+}
+
+@derive(Copy, Eq)
+priv struct CcPropEntry {
+    key: PropertyKey
+    val: PropVariantRaw
+}
+
+priv struct CcBagEntry {
+    name: str
+    val: PropVariantRaw
+}
+
+priv struct ColorConvertEntry {
+    ptr: u64
+    refs: u32
+    input: Option<VideoStreamSpec>
+    output: Option<VideoStreamSpec>
+    pending: Option<PendingFrame>
+    properties: Vec<CcPropEntry>
+    bag_props: Vec<CcBagEntry>
+}
+
+@derive(Copy)
+priv struct CcFactoryEntry {
+    ptr: u64
+    refs: u32
+}
+
+priv struct ColorCnvTable {
+    factories: Vec<CcFactoryEntry>
+    objs: Vec<ColorConvertEntry>
+}
+
+priv fn colorcnv_table_empty() -> ColorCnvTable {
+    ColorCnvTable { factories: [], objs: [] }
+}
+
+priv fn cc_find_obj(tbl: ColorCnvTable, base: u64) -> Option<u64> {
+    if base == 0u64 { return .None }
+    for i in 0u64..tbl.objs.len() {
+        if tbl.objs[i].ptr == base { return .Some(i) }
+    }
+    .None
+}
+
+priv fn cc_find_fac(tbl: ColorCnvTable, ptr: u64) -> Option<u64> {
+    if ptr == 0u64 { return .None }
+    for i in 0u64..tbl.factories.len() {
+        if tbl.factories[i].ptr == ptr { return .Some(i) }
+    }
+    .None
+}
+
+priv fn cc_base_from_off(this: u64, off: u64) -> u64 {
+    if this <= off { 0u64 } else { this - off }
+}
+
+priv fn cc_add_ref(mut state: PrintImg2State, base: u64) -> u32 {
+    let .Some(idx) = cc_find_obj(state.colorcnv, base) else { return 0u32 }
+    let n = sat_add32(state.colorcnv.objs[idx].refs, 1u32)
+    state.colorcnv.objs[idx].refs = n
+    n
+}
+
+priv fn cc_release(mut state: PrintImg2State, base: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(idx) = cc_find_obj(state.colorcnv, base) else { return 0u32 }
+    let prev = state.colorcnv.objs[idx].refs
+    if prev > 1u32 {
+        state.colorcnv.objs[idx].refs = prev - 1u32
+        return prev - 1u32
+    }
+    if (try state.colorcnv.objs.remove(idx)) is .Err(_) {}
+    priv_free(mut state, base)
+    0u32
+}
+
+priv fn cc_qi(
+    mut state: PrintImg2State,
+    base: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_POINTER }
+    guest_wr_null_out(ppv_va)
+    if base == 0u64 || cc_find_obj(state.colorcnv, base).is_none() { return E_POINTER }
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+    let target = if iid == IID_IUNKNOWN || iid == IID_IMEDIA_OBJECT {
+        base
+    } else if iid == IID_IMF_TRANSFORM {
+        base + 8u64
+    } else if iid == IID_IPROPERTYSTORE {
+        base + 16u64
+    } else if iid == IID_IPROPERTYBAG {
+        base + 24u64
+    } else {
+        return E_NOINTERFACE
+    }
+    let _ = cc_add_ref(mut state, base)
+    let _ = guest_wr_u64(ppv_va, target)
+    S_OK
+}
+
+priv fn cc_bare_spec(fmt: VideoPixelFormat) -> VideoStreamSpec {
+    VideoStreamSpec {
+        format: fmt
+        subtype: vfmt_dmo_subtype(fmt)
+        width: 0u64, height: 0u64, stride: 0u64
+        top_down: !vfmt_is_rgb(fmt)
+        rc_source: [0i32, 0i32, 0i32, 0i32]
+        rc_target: [0i32, 0i32, 0i32, 0i32]
+        frame_rate: 0u64, pixel_aspect: 0u64, avg_time_per_frame: 0i64
+    }
+}
+
+priv fn cc_empty_spec_for_input(fmt: VideoPixelFormat, inp: Option<VideoStreamSpec>) -> VideoStreamSpec {
+    match inp {
+        .Some(s) => VideoStreamSpec {
+            format: fmt
+            subtype: vfmt_dmo_subtype(fmt)
+            width: s.width, height: s.height
+            stride: vfmt_default_stride(fmt, s.width)
+            top_down: !vfmt_is_rgb(fmt)
+            rc_source: s.rc_source, rc_target: s.rc_target
+            frame_rate: s.frame_rate, pixel_aspect: s.pixel_aspect
+            avg_time_per_frame: s.avg_time_per_frame
+        }
+        .None => cc_bare_spec(fmt)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IMediaObject (24 slots)
+// ---------------------------------------------------------------------------
+
+priv fn cc_dmo_process_input(mut state: PrintImg2State, base: u64, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImg2Host
+} {
+    let .Some(idx) = cc_find_obj(state.colorcnv, base) else { return E_POINTER }
+    if a.u32(1u64) != 0u32 { return DMO_E_INVALIDSTREAMINDEX }
+    if a.r8 == 0u64 { return E_POINTER }
+    let .Some(in_spec) = state.colorcnv.objs[idx].input else { return DMO_E_TYPE_NOT_SET }
+    if state.colorcnv.objs[idx].output.is_none() { return DMO_E_TYPE_NOT_SET }
+    if state.colorcnv.objs[idx].pending.is_some() { return DMO_E_NOTACCEPTING }
+
+    let .Some(bytes) = read_dmo_buffer(mut state, a.r8) else { return E_INVALIDARG }
+    let .Some(rgba) = decode_frame_to_rgba(in_spec, bytes.view_of()) else { return E_INVALIDARG }
+
+    let .Some(idx2) = cc_find_obj(state.colorcnv, base) else { return E_POINTER }
+    if state.colorcnv.objs[idx2].pending.is_some() { return DMO_E_NOTACCEPTING }
+    let dw_flags = a.u32(3u64)
+    let ts: Option<i64> = if (dw_flags & DMO_DATA_BUFFERF_TIME) != 0u32 {
+        .Some(a.arg(4u64).cast_signed())
+    } else { .None }
+    let dur: Option<i64> = if (dw_flags & DMO_DATA_BUFFERF_TIMELENGTH) != 0u32 {
+        .Some(a.arg(5u64).cast_signed())
+    } else { .None }
+    state.colorcnv.objs[idx2].pending = .Some(PendingFrame {
+        rgba: move rgba, flags: dw_flags, timestamp: ts, duration: dur
+    })
+    S_OK
+}
+
+priv fn cc_dmo_process_output(mut state: PrintImg2State, base: u64, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImg2Host
+} {
+    let .Some(idx) = cc_find_obj(state.colorcnv, base) else { return E_POINTER }
+    let pdw_status = a.arg(4u64)
+    if pdw_status != 0u64 { let _ = guest_wr_u32(pdw_status, 0u32) }
+    if a.u32(2u64) != 1u32 { return E_INVALIDARG }
+    let p_outputs = a.r9
+    if p_outputs == 0u64 || !is_valid_guest_span(p_outputs, DMO_OUTPUT_BUFFER_SIZE) { return E_POINTER }
+    if state.colorcnv.objs[idx].input.is_none() { return DMO_E_TYPE_NOT_SET }
+    let .Some(out_spec) = state.colorcnv.objs[idx].output else { return DMO_E_TYPE_NOT_SET }
+    let .Some(frame) = std.mem.take(mut state.colorcnv.objs[idx].pending) else { return S_FALSE }
+
+    let p_buf = guest_rd_u64(p_outputs) ?? 0u64
+    let dw_flags = a.u32(1u64)
+    if p_buf == 0u64 {
+        if (dw_flags & DMO_PROCESS_OUTPUT_DISCARD_WHEN_NO_BUFFER) != 0u32 {
+            let _ = guest_wr_u32(p_outputs + 8u64, 0u32)
+            return S_OK
+        }
+        state.colorcnv.objs[idx].pending = .Some(move frame)
+        return S_FALSE
+    }
+    let .Some(encoded) = encode_rgba_to_frame(out_spec, frame.rgba.view_of()) else {
+        return E_INVALIDARG
+    }
+    let hr = write_dmo_buffer(mut state, p_buf, encoded.view_of())
+    if hr != S_OK {
+        if cc_find_obj(state.colorcnv, base) is .Some(i2) {
+            state.colorcnv.objs[i2].pending = .Some(move frame)
+        }
+        return hr
+    }
+    let status = 0u32
+    if (frame.flags & DMO_DATA_BUFFERF_SYNCPOINT) != 0u32 {
+        status = status | DMO_DATA_BUFFERF_SYNCPOINT
+    }
+    if frame.timestamp is .Some(ts) {
+        status = status | DMO_DATA_BUFFERF_TIME
+        let _ = guest_wr_u64(p_outputs + 16u64, ts.cast_unsigned())
+    }
+    if frame.duration is .Some(dur) {
+        status = status | DMO_DATA_BUFFERF_TIMELENGTH
+        let _ = guest_wr_u64(p_outputs + 24u64, dur.cast_unsigned())
+    }
+    let _ = guest_wr_u32(p_outputs + 8u64, status)
+    S_OK
+}
+
+priv fn cc_dispatch_dmo(mut state: PrintImg2State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, PrintImg2Host
+} {
+    let base = a.rcx
+    match slot {
+        0u64 => hresult_to_rax(cc_qi(mut state, base, a.rdx, a.r8))
+        1u64 => cc_add_ref(mut state, base).to_u64()
+        2u64 => cc_release(mut state, base).to_u64()
+        3u64 => {
+            if cc_find_obj(state.colorcnv, base).is_none() || a.rdx == 0u64 || a.r8 == 0u64 {
+                return hresult_to_rax(E_POINTER)
+            }
+            let _ = guest_wr_u32(a.rdx, 1u32)
+            let _ = guest_wr_u32(a.r8, 1u32)
+            hresult_to_rax(S_OK)
+        }
+        4u64 | 5u64 => {
+            if cc_find_obj(state.colorcnv, base).is_none() { return hresult_to_rax(E_POINTER) }
+            if a.u32(1u64) != 0u32 { return hresult_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.r8, DMO_STREAMF_ALL)
+            hresult_to_rax(S_OK)
+        }
+        6u64 => {
+            if cc_find_obj(state.colorcnv, base).is_none() { return hresult_to_rax(E_POINTER) }
+            if a.u32(1u64) != 0u32 { return hresult_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let ti = a.u32(2u64).to_u64()
+            if ti >= 12u64 { return hresult_to_rax(DMO_E_NO_MORE_ITEMS) }
+            if a.r9 == 0u64 { return hresult_to_rax(S_OK) }
+            hresult_to_rax(write_video_dmo_media_type(mut state, a.r9, cc_bare_spec(SUPPORTED_VIDEO_FORMATS[ti]), false))
+        }
+        7u64 => {
+            let .Some(idx) = cc_find_obj(state.colorcnv, base) else { return hresult_to_rax(E_POINTER) }
+            if a.u32(1u64) != 0u32 { return hresult_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let ti = a.u32(2u64).to_u64()
+            if ti >= 12u64 { return hresult_to_rax(DMO_E_NO_MORE_ITEMS) }
+            if a.r9 == 0u64 { return hresult_to_rax(S_OK) }
+            let spec = cc_empty_spec_for_input(SUPPORTED_VIDEO_FORMATS[ti], state.colorcnv.objs[idx].input)
+            hresult_to_rax(write_video_dmo_media_type(mut state, a.r9, spec, spec.width > 0u64))
+        }
+        8u64 => {
+            let .Some(idx) = cc_find_obj(state.colorcnv, base) else { return hresult_to_rax(E_POINTER) }
+            if a.u32(1u64) != 0u32 { return hresult_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let flags = a.u32(3u64)
+            if (flags & DMO_SET_TYPEF_CLEAR) != 0u32 {
+                state.colorcnv.objs[idx].input = .None
+                state.colorcnv.objs[idx].pending = .None
+                return hresult_to_rax(S_OK)
+            }
+            let spec = match parse_video_dmo_media_type(a.r8) {
+                .Ok(s) => s
+                .Err(hr) => return hresult_to_rax(hr)
+            }
+            if state.colorcnv.objs[idx].output is .Some(out) {
+                if out.width != spec.width || out.height != spec.height {
+                    return hresult_to_rax(DMO_E_TYPE_NOT_ACCEPTED)
+                }
+            }
+            if (flags & DMO_SET_TYPEF_TEST_ONLY) == 0u32 {
+                state.colorcnv.objs[idx].input = .Some(spec)
+                state.colorcnv.objs[idx].pending = .None
+            }
+            hresult_to_rax(S_OK)
+        }
+        9u64 => {
+            let .Some(idx) = cc_find_obj(state.colorcnv, base) else { return hresult_to_rax(E_POINTER) }
+            if a.u32(1u64) != 0u32 { return hresult_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let flags = a.u32(3u64)
+            if (flags & DMO_SET_TYPEF_CLEAR) != 0u32 {
+                state.colorcnv.objs[idx].output = .None
+                return hresult_to_rax(S_OK)
+            }
+            let spec = match parse_video_dmo_media_type(a.r8) {
+                .Ok(s) => s
+                .Err(hr) => return hresult_to_rax(hr)
+            }
+            let .Some(inp) = state.colorcnv.objs[idx].input else { return hresult_to_rax(DMO_E_TYPE_NOT_SET) }
+            if inp.width != spec.width || inp.height != spec.height {
+                return hresult_to_rax(DMO_E_TYPE_NOT_ACCEPTED)
+            }
+            if (flags & DMO_SET_TYPEF_TEST_ONLY) == 0u32 {
+                state.colorcnv.objs[idx].output = .Some(spec)
+            }
+            hresult_to_rax(S_OK)
+        }
+        10u64 | 11u64 => {
+            let .Some(idx) = cc_find_obj(state.colorcnv, base) else { return hresult_to_rax(E_POINTER) }
+            if a.u32(1u64) != 0u32 { return hresult_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            let opt = if slot == 10u64 { state.colorcnv.objs[idx].input } else { state.colorcnv.objs[idx].output }
+            let .Some(spec) = opt else { return hresult_to_rax(DMO_E_TYPE_NOT_SET) }
+            hresult_to_rax(write_video_dmo_media_type(mut state, a.r8, spec, true))
+        }
+        12u64 => {
+            let .Some(idx) = cc_find_obj(state.colorcnv, base) else { return hresult_to_rax(E_POINTER) }
+            if a.u32(1u64) != 0u32 { return hresult_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let pcb_align = a.arg(4u64)
+            if a.r8 == 0u64 || a.r9 == 0u64 || pcb_align == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(inp) = state.colorcnv.objs[idx].input else { return hresult_to_rax(DMO_E_TYPE_NOT_SET) }
+            if state.colorcnv.objs[idx].output.is_none() { return hresult_to_rax(DMO_E_TYPE_NOT_SET) }
+            let _ = guest_wr_u32(a.r8, low_u32(vspec_frame_byte_size(inp)))
+            let _ = guest_wr_u32(a.r9, 0u32)
+            let _ = guest_wr_u32(pcb_align, 1u32)
+            hresult_to_rax(S_OK)
+        }
+        13u64 => {
+            let .Some(idx) = cc_find_obj(state.colorcnv, base) else { return hresult_to_rax(E_POINTER) }
+            if a.u32(1u64) != 0u32 { return hresult_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            if a.r8 == 0u64 || a.r9 == 0u64 { return hresult_to_rax(E_POINTER) }
+            if state.colorcnv.objs[idx].input.is_none() { return hresult_to_rax(DMO_E_TYPE_NOT_SET) }
+            let .Some(out) = state.colorcnv.objs[idx].output else { return hresult_to_rax(DMO_E_TYPE_NOT_SET) }
+            let _ = guest_wr_u32(a.r8, low_u32(vspec_frame_byte_size(out)))
+            let _ = guest_wr_u32(a.r9, 1u32)
+            hresult_to_rax(S_OK)
+        }
+        14u64 | 15u64 => {
+            if cc_find_obj(state.colorcnv, base).is_none() { return hresult_to_rax(E_POINTER) }
+            if a.u32(1u64) != 0u32 { return hresult_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            hresult_to_rax(E_NOTIMPL)
+        }
+        16u64 | 19u64 => {
+            let .Some(idx) = cc_find_obj(state.colorcnv, base) else { return hresult_to_rax(E_POINTER) }
+            state.colorcnv.objs[idx].pending = .None
+            hresult_to_rax(S_OK)
+        }
+        17u64 => {
+            if cc_find_obj(state.colorcnv, base).is_none() { return hresult_to_rax(E_POINTER) }
+            if a.u32(1u64) != 0u32 { return hresult_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            hresult_to_rax(S_OK)
+        }
+        18u64 | 23u64 => {
+            if cc_find_obj(state.colorcnv, base).is_none() { return hresult_to_rax(E_POINTER) }
+            hresult_to_rax(S_OK)
+        }
+        20u64 => {
+            let .Some(idx) = cc_find_obj(state.colorcnv, base) else { return hresult_to_rax(E_POINTER) }
+            if a.u32(1u64) != 0u32 { return hresult_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            if state.colorcnv.objs[idx].input.is_none() || state.colorcnv.objs[idx].output.is_none() {
+                return hresult_to_rax(DMO_E_TYPE_NOT_SET)
+            }
+            let acc = if state.colorcnv.objs[idx].pending.is_none() { DMO_INPUT_STATUSF_ACCEPT_DATA } else { 0u32 }
+            let _ = guest_wr_u32(a.r8, acc)
+            hresult_to_rax(S_OK)
+        }
+        21u64 => hresult_to_rax(cc_dmo_process_input(mut state, base, a))
+        22u64 => hresult_to_rax(cc_dmo_process_output(mut state, base, a))
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IMFTransform (26 slots)
+// ---------------------------------------------------------------------------
+
+priv fn cc_mft_process_input(mut state: PrintImg2State, base: u64, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImg2Host
+} {
+    let .Some(idx) = cc_find_obj(state.colorcnv, base) else { return E_POINTER }
+    if a.u32(1u64) != 0u32 { return MF_E_INVALIDSTREAMNUMBER }
+    if a.r8 == 0u64 { return E_POINTER }
+    let .Some(in_spec) = state.colorcnv.objs[idx].input else { return MF_E_TRANSFORM_TYPE_NOT_SET }
+    if state.colorcnv.objs[idx].output.is_none() { return MF_E_TRANSFORM_TYPE_NOT_SET }
+    if state.colorcnv.objs[idx].pending.is_some() { return MF_E_NOTACCEPTING }
+
+    let .Some(sd) = read_mf_sample(mut state, a.r8) else { return E_INVALIDARG }
+    let .Some(rgba) = decode_frame_to_rgba(in_spec, sd.bytes.view_of()) else { return E_INVALIDARG }
+
+    let .Some(idx2) = cc_find_obj(state.colorcnv, base) else { return E_POINTER }
+    if state.colorcnv.objs[idx2].pending.is_some() { return MF_E_NOTACCEPTING }
+    state.colorcnv.objs[idx2].pending = .Some(PendingFrame {
+        rgba: move rgba, flags: 0u32, timestamp: sd.timestamp, duration: sd.duration
+    })
+    S_OK
+}
+
+priv fn cc_mft_process_output(mut state: PrintImg2State, base: u64, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImg2Host
+} {
+    let .Some(idx) = cc_find_obj(state.colorcnv, base) else { return E_POINTER }
+    let status_va = a.arg(4u64)
+    if status_va != 0u64 { let _ = guest_wr_u32(status_va, 0u32) }
+    if a.u32(2u64) != 1u32 { return E_INVALIDARG }
+    let samples = a.r9
+    if samples == 0u64 || !is_valid_guest_span(samples, MFT_OUTPUT_BUFFER_SIZE) { return E_POINTER }
+    if state.colorcnv.objs[idx].input.is_none() { return MF_E_TRANSFORM_TYPE_NOT_SET }
+    let .Some(out_spec) = state.colorcnv.objs[idx].output else { return MF_E_TRANSFORM_TYPE_NOT_SET }
+    let .Some(frame) = std.mem.take(mut state.colorcnv.objs[idx].pending) else {
+        return MF_E_TRANSFORM_NEED_MORE_INPUT
+    }
+    let .Some(encoded) = encode_rgba_to_frame(out_spec, frame.rgba.view_of()) else {
+        return E_INVALIDARG
+    }
+    let in_sample = guest_rd_u64(samples + 8u64) ?? 0u64
+    let out_sample = match write_mf_sample(mut state, in_sample, encoded.view_of(), frame.timestamp, frame.duration) {
+        .Ok(s) => s
+        .Err(hr) => {
+            if cc_find_obj(state.colorcnv, base) is .Some(i2) {
+                state.colorcnv.objs[i2].pending = .Some(move frame)
+            }
+            return hr
+        }
+    }
+    let _ = guest_wr_u64(samples + 8u64, out_sample)
+    let _ = guest_wr_u32(samples + 16u64, 0u32)
+    let _ = guest_wr_u64(samples + 24u64, 0u64)
+    S_OK
+}
+
+priv fn cc_dispatch_mft(mut state: PrintImg2State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, PrintImg2Host
+} {
+    let base = cc_base_from_off(a.rcx, 8u64)
+    match slot {
+        0u64 => hresult_to_rax(cc_qi(mut state, base, a.rdx, a.r8))
+        1u64 => cc_add_ref(mut state, base).to_u64()
+        2u64 => cc_release(mut state, base).to_u64()
+        3u64 => {
+            let out_max = a.arg(4u64)
+            if cc_find_obj(state.colorcnv, base).is_none() || a.rdx == 0u64 || a.r8 == 0u64 || a.r9 == 0u64 || out_max == 0u64 {
+                return hresult_to_rax(E_POINTER)
+            }
+            let _ = guest_wr_u32(a.rdx, 1u32)
+            let _ = guest_wr_u32(a.r8, 1u32)
+            let _ = guest_wr_u32(a.r9, 1u32)
+            let _ = guest_wr_u32(out_max, 1u32)
+            hresult_to_rax(S_OK)
+        }
+        4u64 => {
+            if cc_find_obj(state.colorcnv, base).is_none() || a.rdx == 0u64 || a.r8 == 0u64 {
+                return hresult_to_rax(E_POINTER)
+            }
+            let _ = guest_wr_u32(a.rdx, 1u32)
+            let _ = guest_wr_u32(a.r8, 1u32)
+            hresult_to_rax(S_OK)
+        }
+        5u64 | 11u64 | 12u64 | 21u64 => {
+            if cc_find_obj(state.colorcnv, base).is_none() { return hresult_to_rax(E_POINTER) }
+            hresult_to_rax(E_NOTIMPL)
+        }
+        6u64 => {
+            let .Some(idx) = cc_find_obj(state.colorcnv, base) else { return hresult_to_rax(E_POINTER) }
+            if a.u32(1u64) != 0u32 { return hresult_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 || !is_valid_guest_span(a.r8, MFT_INPUT_STREAM_INFO_SIZE) { return hresult_to_rax(E_POINTER) }
+            let sz = match state.colorcnv.objs[idx].input {
+                .Some(s) => low_u32(vspec_frame_byte_size(s))
+                .None => 0u32
+            }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let _ = guest_wr_u32(a.r8 + 8u64, MFT_INPUT_STREAMF_ALL)
+            let _ = guest_wr_u32(a.r8 + 12u64, sz)
+            let _ = guest_wr_u32(a.r8 + 16u64, 0u32)
+            let _ = guest_wr_u32(a.r8 + 20u64, 1u32)
+            hresult_to_rax(S_OK)
+        }
+        7u64 => {
+            let .Some(idx) = cc_find_obj(state.colorcnv, base) else { return hresult_to_rax(E_POINTER) }
+            if a.u32(1u64) != 0u32 { return hresult_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 || !is_valid_guest_span(a.r8, MFT_OUTPUT_STREAM_INFO_SIZE) { return hresult_to_rax(E_POINTER) }
+            let sz = match state.colorcnv.objs[idx].output {
+                .Some(s) => low_u32(vspec_frame_byte_size(s))
+                .None => 0u32
+            }
+            let _ = guest_wr_u32(a.r8, MFT_OUTPUT_STREAMF_ALL)
+            let _ = guest_wr_u32(a.r8 + 4u64, sz)
+            let _ = guest_wr_u32(a.r8 + 8u64, 1u32)
+            hresult_to_rax(S_OK)
+        }
+        8u64 => {
+            if cc_find_obj(state.colorcnv, base).is_none() || a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(a.rdx)
+            match PrintImg2Host.mf_create_attributes(0u32) {
+                .Ok(p) => {
+                    if p == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+                    let _ = guest_wr_u64(a.rdx, p)
+                    hresult_to_rax(S_OK)
+                }
+                .Err(hr) => hresult_to_rax(hr)
+            }
+        }
+        9u64 | 10u64 => {
+            if cc_find_obj(state.colorcnv, base).is_none() { return hresult_to_rax(E_POINTER) }
+            if a.u32(1u64) != 0u32 { return hresult_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            guest_wr_null_out(a.r8)
+            hresult_to_rax(E_NOTIMPL)
+        }
+        13u64 | 14u64 => {
+            let .Some(idx) = cc_find_obj(state.colorcnv, base) else { return hresult_to_rax(E_POINTER) }
+            if a.u32(1u64) != 0u32 { return hresult_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r9 == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(a.r9)
+            let ti = a.u32(2u64).to_u64()
+            if ti >= 12u64 { return hresult_to_rax(MF_E_NO_MORE_TYPES) }
+            let in_opt: Option<VideoStreamSpec> = if slot == 14u64 { state.colorcnv.objs[idx].input } else { .None }
+            match create_video_mf_media_type(mut state, in_opt, SUPPORTED_VIDEO_FORMATS[ti]) {
+                .Ok(mt) => {
+                    let _ = guest_wr_u64(a.r9, mt)
+                    hresult_to_rax(S_OK)
+                }
+                .Err(hr) => hresult_to_rax(hr)
+            }
+        }
+        15u64 => {
+            let .Some(idx) = cc_find_obj(state.colorcnv, base) else { return hresult_to_rax(E_POINTER) }
+            if a.u32(1u64) != 0u32 { return hresult_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 {
+                state.colorcnv.objs[idx].input = .None
+                state.colorcnv.objs[idx].pending = .None
+                return hresult_to_rax(S_OK)
+            }
+            let spec = match parse_video_mf_media_type(mut state, a.r8) {
+                .Ok(s) => s
+                .Err(hr) => return hresult_to_rax(hr)
+            }
+            let .Some(idx2) = cc_find_obj(state.colorcnv, base) else { return hresult_to_rax(E_POINTER) }
+            if state.colorcnv.objs[idx2].output is .Some(out) {
+                if out.width != spec.width || out.height != spec.height {
+                    return hresult_to_rax(MF_E_INVALIDMEDIATYPE)
+                }
+            }
+            if (a.u32(3u64) & MFT_SET_TYPE_TEST_ONLY) == 0u32 {
+                state.colorcnv.objs[idx2].input = .Some(spec)
+                state.colorcnv.objs[idx2].pending = .None
+            }
+            hresult_to_rax(S_OK)
+        }
+        16u64 => {
+            let .Some(idx) = cc_find_obj(state.colorcnv, base) else { return hresult_to_rax(E_POINTER) }
+            if a.u32(1u64) != 0u32 { return hresult_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 {
+                state.colorcnv.objs[idx].output = .None
+                return hresult_to_rax(S_OK)
+            }
+            let spec = match parse_video_mf_media_type(mut state, a.r8) {
+                .Ok(s) => s
+                .Err(hr) => return hresult_to_rax(hr)
+            }
+            let .Some(idx2) = cc_find_obj(state.colorcnv, base) else { return hresult_to_rax(E_POINTER) }
+            let .Some(inp) = state.colorcnv.objs[idx2].input else { return hresult_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            if inp.width != spec.width || inp.height != spec.height {
+                return hresult_to_rax(MF_E_INVALIDMEDIATYPE)
+            }
+            if (a.u32(3u64) & MFT_SET_TYPE_TEST_ONLY) == 0u32 {
+                state.colorcnv.objs[idx2].output = .Some(spec)
+            }
+            hresult_to_rax(S_OK)
+        }
+        17u64 | 18u64 => {
+            let .Some(idx) = cc_find_obj(state.colorcnv, base) else { return hresult_to_rax(E_POINTER) }
+            if a.u32(1u64) != 0u32 { return hresult_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(a.r8)
+            let opt = if slot == 17u64 { state.colorcnv.objs[idx].input } else { state.colorcnv.objs[idx].output }
+            let .Some(spec) = opt else { return hresult_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            match create_video_mf_media_type(mut state, .Some(spec), spec.format) {
+                .Ok(mt) => {
+                    let _ = guest_wr_u64(a.r8, mt)
+                    hresult_to_rax(S_OK)
+                }
+                .Err(hr) => hresult_to_rax(hr)
+            }
+        }
+        19u64 => {
+            let .Some(idx) = cc_find_obj(state.colorcnv, base) else { return hresult_to_rax(E_POINTER) }
+            if a.u32(1u64) != 0u32 { return hresult_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            if state.colorcnv.objs[idx].input.is_none() || state.colorcnv.objs[idx].output.is_none() {
+                return hresult_to_rax(MF_E_TRANSFORM_TYPE_NOT_SET)
+            }
+            let acc = if state.colorcnv.objs[idx].pending.is_none() { MFT_INPUT_STATUS_ACCEPT_DATA } else { 0u32 }
+            let _ = guest_wr_u32(a.r8, acc)
+            hresult_to_rax(S_OK)
+        }
+        20u64 => {
+            let .Some(idx) = cc_find_obj(state.colorcnv, base) else { return hresult_to_rax(E_POINTER) }
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let rdy = if state.colorcnv.objs[idx].pending.is_some() { MFT_OUTPUT_STATUS_SAMPLE_READY } else { 0u32 }
+            let _ = guest_wr_u32(a.rdx, rdy)
+            hresult_to_rax(S_OK)
+        }
+        22u64 => {
+            if cc_find_obj(state.colorcnv, base).is_none() { return hresult_to_rax(E_POINTER) }
+            if a.u32(1u64) != 0u32 { return hresult_to_rax(MF_E_INVALIDSTREAMNUMBER) }
+            hresult_to_rax(E_NOTIMPL)
+        }
+        23u64 => {
+            let .Some(idx) = cc_find_obj(state.colorcnv, base) else { return hresult_to_rax(E_POINTER) }
+            if a.u32(1u64) == MFT_MESSAGE_COMMAND_FLUSH {
+                state.colorcnv.objs[idx].pending = .None
+            }
+            hresult_to_rax(S_OK)
+        }
+        24u64 => hresult_to_rax(cc_mft_process_input(mut state, base, a))
+        25u64 => hresult_to_rax(cc_mft_process_output(mut state, base, a))
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IPropertyStore (8 slots), IPropertyBag (5 slots), IClassFactory (5 slots)
+// ---------------------------------------------------------------------------
+
+priv fn cc_dispatch_props(mut state: PrintImg2State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let base = cc_base_from_off(a.rcx, 16u64)
+    match slot {
+        0u64 => hresult_to_rax(cc_qi(mut state, base, a.rdx, a.r8))
+        1u64 => cc_add_ref(mut state, base).to_u64()
+        2u64 => cc_release(mut state, base).to_u64()
+        3u64 => {
+            let .Some(idx) = cc_find_obj(state.colorcnv, base) else { return hresult_to_rax(E_POINTER) }
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, low_u32(state.colorcnv.objs[idx].properties.len()))
+            hresult_to_rax(S_OK)
+        }
+        4u64 => {
+            let .Some(idx) = cc_find_obj(state.colorcnv, base) else { return hresult_to_rax(E_POINTER) }
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            let k = a.u32(1u64).to_u64()
+            if k >= state.colorcnv.objs[idx].properties.len() { return hresult_to_rax(E_INVALIDARG) }
+            let _ = guest_write_pkey(a.r8, state.colorcnv.objs[idx].properties[k].key)
+            hresult_to_rax(S_OK)
+        }
+        5u64 => {
+            let .Some(idx) = cc_find_obj(state.colorcnv, base) else { return hresult_to_rax(E_POINTER) }
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(want) = guest_read_pkey(a.rdx) else { return hresult_to_rax(E_POINTER) }
+            let out = PropVariantRaw {}
+            for i in 0u64..state.colorcnv.objs[idx].properties.len() {
+                if state.colorcnv.objs[idx].properties[i].key == want {
+                    out = state.colorcnv.objs[idx].properties[i].val
+                    break
+                }
+            }
+            let _ = guest_write_pv(a.r8, out)
+            hresult_to_rax(S_OK)
+        }
+        6u64 => {
+            let .Some(idx) = cc_find_obj(state.colorcnv, base) else { return hresult_to_rax(E_POINTER) }
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(k) = guest_read_pkey(a.rdx) else { return hresult_to_rax(E_POINTER) }
+            let .Some(v) = guest_read_pv(a.r8) else { return hresult_to_rax(E_POINTER) }
+            for i in 0u64..state.colorcnv.objs[idx].properties.len() {
+                if state.colorcnv.objs[idx].properties[i].key == k {
+                    state.colorcnv.objs[idx].properties[i].val = v
+                    return hresult_to_rax(S_OK)
+                }
+            }
+            state.colorcnv.objs[idx].properties.push(CcPropEntry { key: k, val: v })
+            hresult_to_rax(S_OK)
+        }
+        7u64 => {
+            if cc_find_obj(state.colorcnv, base).is_none() { return hresult_to_rax(E_POINTER) }
+            hresult_to_rax(S_OK)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn cc_dispatch_bag(mut state: PrintImg2State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let base = cc_base_from_off(a.rcx, 24u64)
+    match slot {
+        0u64 => hresult_to_rax(cc_qi(mut state, base, a.rdx, a.r8))
+        1u64 => cc_add_ref(mut state, base).to_u64()
+        2u64 => cc_release(mut state, base).to_u64()
+        3u64 => {
+            let .Some(idx) = cc_find_obj(state.colorcnv, base) else { return hresult_to_rax(E_POINTER) }
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            let key = read_wide_z(a.rdx, MAX_GUEST_STR)
+            for i in 0u64..state.colorcnv.objs[idx].bag_props.len() {
+                if state.colorcnv.objs[idx].bag_props[i].name == key {
+                    let _ = guest_write_pv(a.r8, state.colorcnv.objs[idx].bag_props[i].val)
+                    return hresult_to_rax(S_OK)
+                }
+            }
+            hresult_to_rax(E_INVALIDARG)
+        }
+        4u64 => {
+            let .Some(idx) = cc_find_obj(state.colorcnv, base) else { return hresult_to_rax(E_POINTER) }
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            let key = read_wide_z(a.rdx, MAX_GUEST_STR)
+            let .Some(val) = guest_read_pv(a.r8) else { return hresult_to_rax(E_POINTER) }
+            for i in 0u64..state.colorcnv.objs[idx].bag_props.len() {
+                if state.colorcnv.objs[idx].bag_props[i].name == key {
+                    state.colorcnv.objs[idx].bag_props[i].val = val
+                    return hresult_to_rax(S_OK)
+                }
+            }
+            state.colorcnv.objs[idx].bag_props.push(CcBagEntry { name: move key, val })
+            hresult_to_rax(S_OK)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn cc_fac_add_ref(mut state: PrintImg2State, ptr: u64) -> u32 {
+    let .Some(idx) = cc_find_fac(state.colorcnv, ptr) else { return 0u32 }
+    let n = sat_add32(state.colorcnv.factories[idx].refs, 1u32)
+    state.colorcnv.factories[idx].refs = n
+    n
+}
+
+priv fn cc_fac_release(mut state: PrintImg2State, ptr: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(idx) = cc_find_fac(state.colorcnv, ptr) else { return 0u32 }
+    let prev = state.colorcnv.factories[idx].refs
+    if prev > 1u32 {
+        state.colorcnv.factories[idx].refs = prev - 1u32
+        return prev - 1u32
+    }
+    if (try state.colorcnv.factories.remove(idx)) is .Err(_) {}
+    priv_free(mut state, ptr)
+    0u32
+}
+
+priv fn cc_fac_qi(mut state: PrintImg2State, ptr: u64, riid_va: u64, ppv_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ppv_va == 0u64 { return E_POINTER }
+    guest_wr_null_out(ppv_va)
+    if cc_find_fac(state.colorcnv, ptr).is_none() { return E_POINTER }
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_ICLASSFACTORY {
+        let _ = cc_fac_add_ref(mut state, ptr)
+        let _ = guest_wr_u64(ppv_va, ptr)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn cc_dispatch_cf(mut state: PrintImg2State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    match slot {
+        0u64 => hresult_to_rax(cc_fac_qi(mut state, a.rcx, a.rdx, a.r8))
+        1u64 => cc_fac_add_ref(mut state, a.rcx).to_u64()
+        2u64 => cc_fac_release(mut state, a.rcx).to_u64()
+        3u64 => {
+            if a.r9 == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(a.r9)
+            if a.rdx != 0u64 { return hresult_to_rax(CLASS_E_NOAGGREGATION) }
+            if !ensure_vtables(mut state) { return hresult_to_rax(E_OUTOFMEMORY) }
+            let vtbls: [u64; 4] = [
+                vtbl_addr(state, VT_CC_DMO_BASE)
+                vtbl_addr(state, VT_CC_MFT_BASE)
+                vtbl_addr(state, VT_CC_PS_BASE)
+                vtbl_addr(state, VT_CC_BAG_BASE)
+            ]
+            let obj = alloc_com_header(mut state, vtbls)
+            if obj == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+            state.colorcnv.objs.push(ColorConvertEntry {
+                ptr: obj, refs: 1u32
+                input: .None, output: .None, pending: .None
+                properties: [], bag_props: []
+            })
+            let hr = cc_qi(mut state, obj, a.r8, a.r9)
+            let _ = cc_release(mut state, obj)
+            hresult_to_rax(hr)
+        }
+        4u64 => hresult_to_rax(S_OK)
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_colorcnv_com(mut state: PrintImg2State, s: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, PrintImg2Host
+} {
+    if s < VT_CC_DMO_BASE { return cc_dispatch_cf(mut state, s - VT_CC_CF_BASE, a) }
+    if s < VT_CC_MFT_BASE { return cc_dispatch_dmo(mut state, s - VT_CC_DMO_BASE, a) }
+    if s < VT_CC_PS_BASE { return cc_dispatch_mft(mut state, s - VT_CC_MFT_BASE, a) }
+    if s < VT_CC_BAG_BASE { return cc_dispatch_props(mut state, s - VT_CC_PS_BASE, a) }
+    cc_dispatch_bag(mut state, s - VT_CC_BAG_BASE, a)
+}
+
+priv fn dispatch_colorcnv_export(
+    mut state: PrintImg2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match id {
+        0u32 => .Some(hresult_to_rax(S_FALSE)) // DllCanUnloadNow
+        1u32 => {
+            if a.r8 == 0u64 { return .Some(hresult_to_rax(E_POINTER)) }
+            guest_wr_null_out(a.r8)
+            let .Some(clsid) = guest_read_guid(a.rcx) else { return .Some(hresult_to_rax(E_POINTER)) }
+            if clsid != CLSID_CCOLOR_CONVERT_DMO {
+                return .Some(hresult_to_rax(CLASS_E_CLASSNOTAVAILABLE))
+            }
+            if !ensure_vtables(mut state) { return .Some(hresult_to_rax(E_OUTOFMEMORY)) }
+            let vtbls: [u64; 1] = [vtbl_addr(state, VT_CC_CF_BASE)]
+            let fac = alloc_com_header(mut state, vtbls)
+            if fac == 0u64 { return .Some(hresult_to_rax(E_OUTOFMEMORY)) }
+            state.colorcnv.factories.push(CcFactoryEntry { ptr: fac, refs: 1u32 })
+            let hr = cc_fac_qi(mut state, fac, a.rdx, a.r8)
+            let _ = cc_fac_release(mut state, fac)
+            .Some(hresult_to_rax(hr))
+        }
+        2u32 | 3u32 => .Some(hresult_to_rax(S_OK))
+        _ => .None
+    }
+}

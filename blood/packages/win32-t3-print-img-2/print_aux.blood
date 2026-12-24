@@ -1,0 +1,627 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{localui,winprint,ntprint}.rs.
+// Ported from Wine 11.23 dlls/localui/, dlls/winprint/, and dlls/ntprint/
+// (LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `localui.dll` (`InitializePrintMonitorUI` + 3 `MONITORUI` callbacks),
+/// `winprint.dll` (standard `RAW`/`TEXT` print processor, 7 exports), and
+/// `ntprint.dll` (Print Spooler Setup API, 35 exports).
+namespace win32_t3_print_img_2
+
+// ===========================================================================
+// localui.dll (1 export + 3 internal MONITORUI callbacks)
+// ===========================================================================
+
+priv fn localui_open_xcv(
+    mut state: PrintImg2State,
+    prefix: str,
+    name_va: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    let .Some(target) = read_wide_z_opt(name_va, 1024u64) else { return .None }
+    if target.is_empty() { return .None }
+    let full = prefix.clone()
+    full.push(target)
+    match open_printer_core(mut state, .Some(move full), .None, .None, 0x0000_0001u32) {
+        .Ok(h) => if h != 0u64 { .Some(h) } else { .None }
+        .Err(_) => .None
+    }
+}
+
+priv fn localui_initialize_monitor_ui(mut state: PrintImg2State) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if !ensure_vtables(mut state) { return 0u64 }
+    state.vtbl_page_va + MONITORUI_PAGE_OFFSET
+}
+
+priv fn dispatch_localui_cb(
+    mut state: PrintImg2State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    match slot {
+        0u64 => {
+            // AddPortUI(_server, _hwnd, monitor_name, pp_port_name)
+            guest_wr_null_out(a.r9)
+            let .Some(h_xcv) = localui_open_xcv(mut state, ",XcvMonitor ", a.r8) else {
+                set_last_error(ERROR_UNKNOWN_PORT)
+                return bool_to_rax(WIN32_FALSE)
+            }
+            let _ = spool_close_printer(mut state, h_xcv)
+            set_last_error(ERROR_CANCELLED)
+            bool_to_rax(WIN32_FALSE)
+        }
+        1u64 => {
+            // ConfigurePortUI(_server, _hwnd, port_name)
+            let .Some(h_xcv) = localui_open_xcv(mut state, ",XcvPort ", a.r8) else {
+                set_last_error(ERROR_UNKNOWN_PORT)
+                return bool_to_rax(WIN32_FALSE)
+            }
+            let _ = spool_close_printer(mut state, h_xcv)
+            set_last_error(ERROR_CANCELLED)
+            bool_to_rax(WIN32_FALSE)
+        }
+        2u64 => {
+            // DeletePortUI(_server, _hwnd, port_name)
+            let .Some(port) = read_wide_z_opt(a.r8, 1024u64) else {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return bool_to_rax(WIN32_FALSE)
+            }
+            if port.is_empty() {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return bool_to_rax(WIN32_FALSE)
+            }
+            let .Some(h_xcv) = localui_open_xcv(mut state, ",XcvPort ", a.r8) else {
+                set_last_error(ERROR_UNKNOWN_PORT)
+                return bool_to_rax(WIN32_FALSE)
+            }
+            let port_bytes = win32_rt_base.utf8_to_utf16le_z(port)
+            let in_len = port_bytes.len()
+            let scratch = priv_alloc_zero(mut state, in_len + 8u64)
+            if scratch == 0u64 {
+                let _ = spool_close_printer(mut state, h_xcv)
+                set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+                return bool_to_rax(WIN32_FALSE)
+            }
+            let _ = guest_write_bytes(scratch, port_bytes.view_of())
+            let dummy_va = scratch + in_len
+            let needed_va = scratch + in_len + 4u64
+            let status = spool_xcv_data_core(
+                mut state,
+                "DeletePort",
+                scratch,
+                low_u32(in_len),
+                dummy_va,
+                0u32,
+                needed_va,
+            )
+            priv_free(mut state, scratch)
+            let _ = spool_close_printer(mut state, h_xcv)
+            if status != ERROR_SUCCESS {
+                set_last_error(status)
+                return bool_to_rax(WIN32_FALSE)
+            }
+            bool_to_rax(WIN32_TRUE)
+        }
+        _ => 0u64
+    }
+}
+
+// ===========================================================================
+// winprint.dll (7 exports)
+// ===========================================================================
+
+priv const WINPRINT_ID_BASE: u32 = 0x5750_0001u32
+
+priv struct PrintProcHandle {
+    id: u32
+    hport: u64
+    doc_name: Option<str>
+    out_file: Option<str>
+    paused: bool
+    cancelled: bool
+}
+
+priv struct WinprintState {
+    next_id: u32
+    handles: Vec<PrintProcHandle>
+}
+
+priv fn winprint_state_empty() -> WinprintState {
+    WinprintState { next_id: WINPRINT_ID_BASE, handles: [] }
+}
+
+priv fn winprint_find_idx(wp: WinprintState, h: u64) -> Option<u64> {
+    if h == 0u64 || h > 0xFFFF_FFFFu64 { return .None }
+    let want = h.to_u32()
+    for i in 0u64..wp.handles.len() {
+        if wp.handles[i].id == want { return .Some(i) }
+    }
+    .None
+}
+
+priv fn winprint_alloc_id(mut wp: WinprintState) -> u32 {
+    let id = wp.next_id
+    let nxt = wrap_add32(id, 1u32)
+    wp.next_id = if nxt < WINPRINT_ID_BASE { WINPRINT_ID_BASE } else { nxt }
+    id
+}
+
+priv fn winprint_enum_datatypes_w(
+    level: u32,
+    datatypes: u64,
+    size: u32,
+    needed: u64,
+    returned: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if needed == 0u64 || returned == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let pb = pb_new(16u64, datatypes)
+    let p0 = pb_push_wide(mut pb, "RAW")
+    let p1 = pb_push_wide(mut pb, "TEXT")
+    pb_set_u64(mut pb, 0u64, p0)
+    pb_set_u64(mut pb, 8u64, p1)
+    let req = low_u32(pb_total_len(pb))
+    let _ = guest_wr_u32(returned, 0u32)
+    let _ = guest_wr_u32(needed, req)
+    if level != 1u32 || (size > 0u32 && datatypes == 0u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    pb_commit(pb, datatypes, size, needed, returned, 2u32)
+}
+
+priv fn winprint_open(
+    mut state: PrintImg2State,
+    port_va: u64,
+    open_data_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    if port_va == 0u64 || open_data_va == 0u64 || !is_valid_guest_span(open_data_va, 56u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let dt_va = guest_rd_u64(open_data_va + 8u64) ?? 0u64
+    let doc_va = guest_rd_u64(open_data_va + 24u64) ?? 0u64
+    let out_va = guest_rd_u64(open_data_va + 40u64) ?? 0u64
+    let .Some(dt) = read_wide_z_opt(dt_va, 256u64) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if dt.is_empty() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if dt != "RAW" && dt != "TEXT" {
+        set_last_error(ERROR_INVALID_DATATYPE)
+        return 0u64
+    }
+    let port_name = read_wide_z_opt(port_va, MAX_GUEST_STR)
+    let hport = match open_printer_core(mut state, port_name, .None, .None, 0u32) {
+        .Ok(h) => h
+        .Err(e) => {
+            set_last_error(e)
+            return 0u64
+        }
+    }
+    let doc_name = read_wide_z_opt(doc_va, 1024u64)
+    let out_file = read_wide_z_opt(out_va, 1024u64)
+    let id = winprint_alloc_id(mut state.winprint)
+    state.winprint.handles.push(PrintProcHandle {
+        id
+        hport
+        doc_name: move doc_name
+        out_file: move out_file
+        paused: false
+        cancelled: false
+    })
+    id.to_u64()
+}
+
+priv fn winprint_print_document(
+    mut state: PrintImg2State,
+    pp: u64,
+    doc_name_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    let .Some(idx) = winprint_find_idx(state.winprint, pp) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if state.winprint.handles[idx].cancelled {
+        return WIN32_TRUE
+    }
+    let hport = state.winprint.handles[idx].hport
+    let title = match state.winprint.handles[idx].doc_name {
+        .Some(s) => s.clone()
+        .None => ""
+    }
+    let out_file: Option<str> = match state.winprint.handles[idx].out_file {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    let spool_name = read_wide_z_opt(doc_name_va, MAX_GUEST_STR)
+    let spool_data = match open_printer_core(mut state, spool_name, .None, .None, 0u32) {
+        .Ok(h) => h
+        .Err(e) => {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    let job_id = spool_start_doc_core(mut state, hport, title, out_file, .Some("RAW"))
+    if job_id == 0u32 {
+        let _ = spool_close_printer(mut state, spool_data)
+        return WIN32_FALSE
+    }
+    let ok = true
+    loop {
+        let chunk = match spool_read_chunk(mut state, spool_data, 4096u32) {
+            .Ok(c) => move c
+            .Err(_) => break
+        }
+        if chunk.len() == 0u64 { break }
+        let want = low_u32(chunk.len())
+        match spool_write_bytes(mut state, hport, chunk.view_of()) {
+            .Ok(w) => {
+                if w != want {
+                    ok = false
+                    break
+                }
+            }
+            .Err(e) => {
+                set_last_error(e)
+                ok = false
+                break
+            }
+        }
+    }
+    let _ = spool_close_printer(mut state, spool_data)
+    let end_ok = spool_end_doc_printer(mut state, hport)
+    if ok { end_ok } else { WIN32_FALSE }
+}
+
+priv fn winprint_control(mut state: PrintImg2State, pp: u64, cmd: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(idx) = winprint_find_idx(state.winprint, pp) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    match cmd {
+        JOB_CONTROL_PAUSE => {
+            state.winprint.handles[idx].paused = true
+            WIN32_TRUE
+        }
+        JOB_CONTROL_RESUME => {
+            state.winprint.handles[idx].paused = false
+            WIN32_TRUE
+        }
+        JOB_CONTROL_CANCEL => {
+            state.winprint.handles[idx].cancelled = true
+            WIN32_TRUE
+        }
+        _ => {
+            set_last_error(ERROR_CALL_NOT_IMPLEMENTED)
+            WIN32_FALSE
+        }
+    }
+}
+
+priv fn winprint_close(mut state: PrintImg2State, pp: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImg2Host
+} {
+    let .Some(idx) = winprint_find_idx(state.winprint, pp) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let hport = state.winprint.handles[idx].hport
+    if (try state.winprint.handles.remove(idx)) is .Err(_) {}
+    let _ = spool_close_printer(mut state, hport)
+    WIN32_TRUE
+}
+
+priv fn winprint_get_caps(
+    datatype_va: u64,
+    level: u32,
+    data_va: u64,
+    cb_buf: u32,
+    pcb_needed: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if level != 1u32 { return ERROR_INVALID_LEVEL }
+    let .Some(dt) = read_wide_z_opt(datatype_va, 256u64) else {
+        return ERROR_INVALID_DATATYPE
+    }
+    if dt != "RAW" && dt != "TEXT" {
+        return ERROR_INVALID_DATATYPE
+    }
+    let needed = 16u32
+    if pcb_needed != 0u64 {
+        let _ = guest_wr_u32(pcb_needed, needed)
+    }
+    if data_va == 0u64 || cb_buf < needed {
+        return ERROR_INSUFFICIENT_BUFFER
+    }
+    let _ = guest_wr_u32(data_va, 1u32)
+    let _ = guest_wr_u32(data_va + 4u64, 1u32)
+    let _ = guest_wr_u32(data_va + 8u64, 1u32)
+    let _ = guest_wr_u32(data_va + 12u64, 1u32)
+    ERROR_SUCCESS
+}
+
+priv fn dispatch_winprint_export(
+    mut state: PrintImg2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    match id {
+        0u32 => .Some(bool_to_rax(winprint_close(mut state, a.rcx)))
+        1u32 => .Some(bool_to_rax(winprint_control(mut state, a.rcx, a.u32(1u64))))
+        2u32 => {
+            let _ = spool_add_print_processor_core(mut state, .None, .Some("Windows 4.0"), "winprint.dll", "winprint")
+            let _ = spool_add_print_processor_core(mut state, .None, .None, "winprint.dll", "winprint")
+            .Some(hresult_to_rax(S_OK))
+        }
+        3u32 => .Some(bool_to_rax(winprint_enum_datatypes_w(a.u32(2u64), a.r9, a.u32(4u64), a.arg(5u64), a.arg(6u64))))
+        4u32 => .Some(winprint_get_caps(a.rcx, a.u32(2u64), a.r9, a.u32(4u64), a.arg(5u64)).to_u64())
+        5u32 => .Some(winprint_open(mut state, a.rcx, a.rdx))
+        6u32 => .Some(bool_to_rax(winprint_print_document(mut state, a.rcx, a.rdx)))
+        _ => .None
+    }
+}
+
+// ===========================================================================
+// ntprint.dll (35 exports)
+// ===========================================================================
+
+priv const NTPRINT_ID_BASE: u32 = 0x4E50_0001u32
+
+priv struct MonitorInfoEntry {
+    id: u32
+    names: Vec<str>
+}
+
+priv struct DevInfoListEntry {
+    id: u32
+    items: Vec<str>
+}
+
+priv struct NtPrintState {
+    next_id: u32
+    monitor_infos: Vec<MonitorInfoEntry>
+    dev_info_lists: Vec<DevInfoListEntry>
+}
+
+priv fn ntprint_state_empty() -> NtPrintState {
+    NtPrintState {
+        next_id: NTPRINT_ID_BASE
+        monitor_infos: []
+        dev_info_lists: []
+    }
+}
+
+priv fn ntprint_alloc_id(mut nt: NtPrintState) -> u32 {
+    let id = nt.next_id
+    let nxt = wrap_add32(id, 1u32)
+    nt.next_id = if nxt < NTPRINT_ID_BASE { NTPRINT_ID_BASE } else { nxt }
+    id
+}
+
+priv fn ntprint_find_mon_idx(nt: NtPrintState, h: u64) -> Option<u64> {
+    if h == 0u64 || h > 0xFFFF_FFFFu64 { return .None }
+    let want = h.to_u32()
+    for i in 0u64..nt.monitor_infos.len() {
+        if nt.monitor_infos[i].id == want { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ntprint_create_monitor_info(
+    mut state: PrintImg2State,
+    server_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    ensure_spooler_init(mut state)
+    let srv = read_wide_z_opt(server_va, 1024u64)
+    if validate_server_name(srv) is .Err(e) {
+        set_last_error(e)
+        return 0u64
+    }
+    let names: Vec<str> = Vec.with_capacity(state.spool.monitors.len())
+    for i in 0u64..state.spool.monitors.len() {
+        names.push(state.spool.monitors[i].name.clone())
+    }
+    let id = ntprint_alloc_id(mut state.ntprint)
+    state.ntprint.monitor_infos.push(MonitorInfoEntry { id, names: move names })
+    id.to_u64()
+}
+
+priv fn ntprint_destroy_monitor_info(mut state: PrintImg2State, h: u64) {
+    let .Some(idx) = ntprint_find_mon_idx(state.ntprint, h) else { return }
+    if (try state.ntprint.monitor_infos.remove(idx)) is .Err(_) {}
+}
+
+priv fn ntprint_enum_monitor(
+    state: PrintImg2State,
+    h: u64,
+    index: u32,
+    buf_va: u64,
+    psize_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if h == 0u64 || psize_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(idx) = ntprint_find_mon_idx(state.ntprint, h) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let slot = index.to_u64()
+    if slot >= state.ntprint.monitor_infos[idx].names.len() {
+        set_last_error(ERROR_NO_MORE_ITEMS)
+        return WIN32_FALSE
+    }
+    let name = state.ntprint.monitor_infos[idx].names[slot].clone()
+    let needed = low_u32(win32_rt_base.utf16_code_unit_len(name) + 1u64)
+    let cap = guest_rd_u32(psize_va) ?? 0u32
+    if buf_va == 0u64 || cap < needed {
+        let _ = guest_wr_u32(psize_va, needed)
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    write_wide_z(buf_va, cap.to_u64(), name)
+    WIN32_TRUE
+}
+
+priv fn ntprint_is_monitor_installed(
+    mut state: PrintImg2State,
+    h: u64,
+    name_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    let .Some(target) = read_wide_z_opt(name_va, 1024u64) else { return WIN32_FALSE }
+    if target.is_empty() { return WIN32_FALSE }
+    if h != 0u64 {
+        if ntprint_find_mon_idx(state.ntprint, h) is .Some(idx) {
+            for i in 0u64..state.ntprint.monitor_infos[idx].names.len() {
+                if eq_ci(state.ntprint.monitor_infos[idx].names[i], target) {
+                    return WIN32_TRUE
+                }
+            }
+            return WIN32_FALSE
+        }
+    }
+    ensure_spooler_init(mut state)
+    for i in 0u64..state.spool.monitors.len() {
+        if eq_ci(state.spool.monitors[i].name, target) {
+            return WIN32_TRUE
+        }
+    }
+    WIN32_FALSE
+}
+
+priv fn ntprint_is_driver_installed(
+    mut state: PrintImg2State,
+    server_va: u64,
+    driver_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    let srv = read_wide_z_opt(server_va, 1024u64)
+    if validate_server_name(srv) is .Err(e) {
+        set_last_error(e)
+        return WIN32_FALSE
+    }
+    let .Some(target) = read_wide_z_opt(driver_va, 1024u64) else { return WIN32_FALSE }
+    if target.is_empty() { return WIN32_FALSE }
+    ensure_spooler_init(mut state)
+    for i in 0u64..state.spool.drivers.len() {
+        if eq_ci(state.spool.drivers[i].name, target) {
+            return WIN32_TRUE
+        }
+    }
+    WIN32_FALSE
+}
+
+priv fn ntprint_create_dev_info_list(mut state: PrintImg2State) -> u64 {
+    let id = ntprint_alloc_id(mut state.ntprint)
+    state.ntprint.dev_info_lists.push(DevInfoListEntry { id, items: [] })
+    id.to_u64()
+}
+
+priv fn ntprint_destroy_dev_info_list(mut state: PrintImg2State, h: u64) -> i32 {
+    if h == 0u64 || h > 0xFFFF_FFFFu64 { return WIN32_FALSE }
+    let want = h.to_u32()
+    let found: Option<u64> = .None
+    for i in 0u64..state.ntprint.dev_info_lists.len() {
+        if state.ntprint.dev_info_lists[i].id == want {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found else { return WIN32_FALSE }
+    if (try state.ntprint.dev_info_lists.remove(idx)) is .Err(_) {}
+    WIN32_TRUE
+}
+
+priv fn ntprint_get_path_to_search(out_va: u64, cch_out: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if out_va == 0u64 || cch_out == 0u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let inf_dir = "C:\\Windows\\INF"
+    if cch_out.to_u64() <= inf_dir.len() {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    write_wide_z(out_va, cch_out.to_u64(), inf_dir)
+    WIN32_TRUE
+}
+
+priv fn ntprint_fail_bool(err: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(err)
+    bool_to_rax(WIN32_FALSE)
+}
+
+priv fn ntprint_fail_null(err: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(err)
+    0u64
+}
+
+priv fn dispatch_ntprint_export(
+    mut state: PrintImg2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    match id {
+        0u32 => .Some(ERROR_DI_DO_DEFAULT.to_u64()) // ClassInstall32
+        1u32 => .Some(bool_to_rax(WIN32_TRUE)) // PSetupAssociateICMProfiles
+        2u32 => .Some(ntprint_fail_bool(ERROR_NOT_SUPPORTED)) // PSetupBuildDriversFromPath
+        3u32 => .Some(ntprint_fail_null(ERROR_NOT_SUPPORTED)) // PSetupCreateDrvSetupPage
+        4u32 => .Some(ntprint_create_monitor_info(mut state, a.rdx)) // PSetupCreateMonitorInfo
+        5u32 => .Some(ntprint_create_dev_info_list(mut state)) // PSetupCreatePrinterDeviceInfoList
+        6u32 => {
+            heap_free_mem(mut state, a.rcx)
+            .Some(0u64)
+        } // PSetupDestroyDriverInfo3
+        7u32 => {
+            ntprint_destroy_monitor_info(mut state, a.rcx)
+            .Some(0u64)
+        } // PSetupDestroyMonitorInfo
+        8u32 => .Some(bool_to_rax(ntprint_destroy_dev_info_list(mut state, a.rcx))) // PSetupDestroyPrinterDeviceInfoList
+        9u32 => {
+            heap_free_mem(mut state, a.rcx)
+            .Some(0u64)
+        } // PSetupDestroySelectedDriverInfo
+        10u32 => .Some(ntprint_fail_null(ERROR_UNKNOWN_PRINTER_DRIVER)) // PSetupDriverInfoFromName
+        11u32 => .Some(bool_to_rax(ntprint_enum_monitor(state, a.rcx, a.u32(1u64), a.r8, a.r9))) // PSetupEnumMonitor
+        12u32 => {
+            heap_free_mem(mut state, a.rcx)
+            .Some(0u64)
+        } // PSetupFreeDrvField
+        13u32 => .Some(ntprint_fail_bool(ERROR_FILE_NOT_FOUND)) // PSetupGetDriverInfForPrinter
+        14u32 => .Some(ntprint_fail_null(ERROR_NOT_SUPPORTED)) // PSetupGetDriverInfo3
+        15u32 => {
+            guest_wr_null_out(a.r8)
+            .Some(ntprint_fail_bool(ERROR_NOT_SUPPORTED))
+        } // PSetupGetLocalDataField
+        16u32 => .Some(bool_to_rax(ntprint_get_path_to_search(a.arg(5u64), a.u32(6u64)))) // PSetupGetPathToSearch
+        17u32 => .Some(ntprint_fail_null(ERROR_NOT_FOUND)) // PSetupGetSelectedDriverInfo
+        18u32 => .Some(bool_to_rax(WIN32_TRUE)) // PSetupInstallICMProfiles
+        19u32 => .Some(ntprint_fail_bool(ERROR_CANCELLED)) // PSetupInstallMonitor
+        20u32 => .Some(ERROR_NOT_SUPPORTED.to_u64()) // PSetupInstallPrinterDriver
+        21u32 => .Some(ERROR_NOT_SUPPORTED.to_u64()) // PSetupInstallPrinterDriverFromTheWeb
+        22u32 => .Some(bool_to_rax(WIN32_FALSE)) // PSetupIsCompatibleDriver
+        23u32 => .Some(bool_to_rax(ntprint_is_driver_installed(mut state, a.rcx, a.rdx))) // PSetupIsDriverInstalled
+        24u32 => .Some(bool_to_rax(ntprint_is_monitor_installed(mut state, a.rcx, a.rdx))) // PSetupIsMonitorInstalled
+        25u32 => .Some(bool_to_rax(WIN32_FALSE)) // PSetupIsOemDriver
+        26u32 => .Some(bool_to_rax(WIN32_FALSE)) // PSetupIsTheDriverFoundInInfInstalled
+        27u32 => .Some(bool_to_rax(WIN32_TRUE)) // PSetupKillBadUserConnections
+        28u32 => .Some(ntprint_fail_bool(ERROR_NOT_FOUND)) // PSetupPreSelectDriver
+        29u32 => .Some(bool_to_rax(WIN32_TRUE)) // PSetupProcessPrinterAdded
+        30u32 => .Some(bool_to_rax(WIN32_TRUE)) // PSetupRefreshDriverList
+        31u32 => .Some(bool_to_rax(WIN32_TRUE)) // PSetupSelectDeviceButtons
+        32u32 => .Some(ntprint_fail_bool(ERROR_NOT_SUPPORTED)) // PSetupSelectDriver
+        33u32 => .Some(bool_to_rax(WIN32_TRUE)) // PSetupSetSelectDevTitleAndInstructions
+        34u32 => .Some(1u64) // PSetupThisPlatform (PlatformAMD64)
+        _ => .None
+    }
+}

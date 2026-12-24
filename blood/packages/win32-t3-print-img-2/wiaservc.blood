@@ -1,0 +1,437 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wiaservc.rs.
+// Ported from Wine 11.23 dlls/wiaservc/ and include/wia_lh.idl
+// (LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `wiaservc.dll`: Windows Image Acquisition (WIA) Service & Minidriver Helper
+/// Library (59 exports including 3 XMM float helpers, plus `IClassFactory`,
+/// `IEnumWIA_DEV_INFO`, `IWiaDevMgr`, and `IWiaDevMgr2` COM objects).
+namespace win32_t3_print_img_2
+
+priv const CLSID_WIA_DEV_MGR: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xA1F4_E726u32
+    data2: 0x8CF1u16
+    data3: 0x11D1u16
+    data4: [0xBFu8, 0x92u8, 0x00u8, 0x60u8, 0x08u8, 0x1Eu8, 0xD8u8, 0x11u8]
+}
+priv const CLSID_WIA_DEV_MGR2: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xB6C2_92BCu32
+    data2: 0x7C88u16
+    data3: 0x41EEu16
+    data4: [0x8Bu8, 0x54u8, 0x8Eu8, 0xC9u8, 0x26u8, 0x17u8, 0xE5u8, 0x99u8]
+}
+priv const IID_IWIA_DEV_MGR: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x5EB2_502Au32
+    data2: 0x8CF1u16
+    data3: 0x11D1u16
+    data4: [0xBFu8, 0x92u8, 0x00u8, 0x60u8, 0x08u8, 0x1Eu8, 0xD8u8, 0x11u8]
+}
+priv const IID_IWIA_DEV_MGR2: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x79C0_7CF1u32
+    data2: 0xCBDDu16
+    data3: 0x41EEu16
+    data4: [0x8Eu8, 0xC3u8, 0xF0u8, 0x00u8, 0x80u8, 0xCAu8, 0xDAu8, 0x7Au8]
+}
+priv const IID_IENUM_WIA_DEV_INFO: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x5E38_B83Cu32
+    data2: 0x8CF1u16
+    data3: 0x11D1u16
+    data4: [0xBFu8, 0x92u8, 0x00u8, 0x60u8, 0x08u8, 0x1Eu8, 0xD8u8, 0x11u8]
+}
+
+/// `MAKE_HRESULT(SEVERITY_ERROR, FACILITY_WIA (33), 21)` = `0x8021_0015`.
+priv const WIA_S_NO_DEVICE_AVAILABLE: i32 = -0x7FDE_FFEB
+
+@derive(Copy, Eq)
+priv enum WiaObjKind {
+    FactoryV1
+    FactoryV2
+    EnumDevInfo
+    DevMgr
+    DevMgr2
+}
+
+@derive(Copy)
+priv struct WiaComEntry {
+    ptr: u64
+    refs: u32
+    kind: WiaObjKind
+}
+
+priv struct WiaState {
+    live_objects: u32
+    server_locks: u32
+    service_started: bool
+    objs: Vec<WiaComEntry>
+}
+
+priv fn wia_state_empty() -> WiaState {
+    WiaState {
+        live_objects: 0u32
+        server_locks: 0u32
+        service_started: false
+        objs: []
+    }
+}
+
+priv fn wia_find_idx(wia: WiaState, ptr: u64) -> Option<u64> {
+    if ptr == 0u64 { return .None }
+    for i in 0u64..wia.objs.len() {
+        if wia.objs[i].ptr == ptr { return .Some(i) }
+    }
+    .None
+}
+
+priv fn wia_counts_live(kind: WiaObjKind) -> bool {
+    match kind {
+        .FactoryV1 | .FactoryV2 => false
+        .EnumDevInfo | .DevMgr | .DevMgr2 => true
+    }
+}
+
+priv fn wia_spawn(mut state: PrintImg2State, kind: WiaObjKind) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if !ensure_vtables(mut state) { return 0u64 }
+    let base = match kind {
+        .FactoryV1 | .FactoryV2 => VT_WIA_CF_BASE
+        .EnumDevInfo => VT_WIA_ENUM_BASE
+        .DevMgr => VT_WIA_MGR_BASE
+        .DevMgr2 => VT_WIA_MGR2_BASE
+    }
+    let vtbls: [u64; 1] = [vtbl_addr(state, base)]
+    let p = alloc_com_header(mut state, vtbls)
+    if p == 0u64 { return 0u64 }
+    if wia_counts_live(kind) {
+        state.wia.live_objects = sat_add32(state.wia.live_objects, 1u32)
+    }
+    state.wia.objs.push(WiaComEntry { ptr: p, refs: 1u32, kind })
+    p
+}
+
+priv fn wia_add_ref(mut state: PrintImg2State, ptr: u64) -> u32 {
+    let .Some(idx) = wia_find_idx(state.wia, ptr) else { return 0u32 }
+    let n = sat_add32(state.wia.objs[idx].refs, 1u32)
+    state.wia.objs[idx].refs = n
+    n
+}
+
+priv fn wia_release(mut state: PrintImg2State, ptr: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(idx) = wia_find_idx(state.wia, ptr) else { return 0u32 }
+    let prev = state.wia.objs[idx].refs
+    if prev > 1u32 {
+        state.wia.objs[idx].refs = prev - 1u32
+        return prev - 1u32
+    }
+    let kind = state.wia.objs[idx].kind
+    let kept: Vec<WiaComEntry> = Vec.with_capacity(state.wia.objs.len() - 1u64)
+    for i in 0u64..state.wia.objs.len() {
+        if i != idx { kept.push(state.wia.objs[i]) }
+    }
+    state.wia.objs = move kept
+    if wia_counts_live(kind) {
+        state.wia.live_objects = sat_sub32(state.wia.live_objects, 1u32)
+    }
+    priv_free(mut state, ptr)
+    0u32
+}
+
+priv fn wia_qi(
+    mut state: PrintImg2State,
+    ptr: u64,
+    riid_va: u64,
+    ppv_va: u64,
+    want_iid: port_bytes.Guid,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_POINTER }
+    guest_wr_null_out(ppv_va)
+    if wia_find_idx(state.wia, ptr).is_none() { return E_POINTER }
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+    if iid == IID_IUNKNOWN || iid == want_iid {
+        let _ = wia_add_ref(mut state, ptr)
+        let _ = guest_wr_u64(ppv_va, ptr)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn wia_zero_u32_out(addr: u64) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0u64 {
+        let _ = guest_wr_u32(addr, 0u32)
+    }
+}
+
+priv fn wia_dispatch_cf(
+    mut state: PrintImg2State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0u64 => hresult_to_rax(wia_qi(mut state, a.rcx, a.rdx, a.r8, IID_ICLASSFACTORY))
+        1u64 => wia_add_ref(mut state, a.rcx).to_u64()
+        2u64 => wia_release(mut state, a.rcx).to_u64()
+        3u64 => {
+            // CreateInstance(this, pUnkOuter, riid, ppv)
+            if a.r9 == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(a.r9)
+            if a.rdx != 0u64 { return hresult_to_rax(CLASS_E_NOAGGREGATION) }
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(idx) = wia_find_idx(state.wia, a.rcx) else {
+                return hresult_to_rax(E_POINTER)
+            }
+            let is_v2 = state.wia.objs[idx].kind == .FactoryV2
+            let kind = if is_v2 { WiaObjKind.DevMgr2 } else { WiaObjKind.DevMgr }
+            let iid = if is_v2 { IID_IWIA_DEV_MGR2 } else { IID_IWIA_DEV_MGR }
+            let obj = wia_spawn(mut state, kind)
+            if obj == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+            let hr = wia_qi(mut state, obj, a.r8, a.r9, iid)
+            let _ = wia_release(mut state, obj)
+            hresult_to_rax(hr)
+        }
+        4u64 => {
+            if a.i32(1u64) != 0i32 {
+                state.wia.server_locks = sat_add32(state.wia.server_locks, 1u32)
+            } else {
+                state.wia.server_locks = sat_sub32(state.wia.server_locks, 1u32)
+            }
+            hresult_to_rax(S_OK)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn wia_dispatch_enum(
+    mut state: PrintImg2State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0u64 => hresult_to_rax(wia_qi(mut state, a.rcx, a.rdx, a.r8, IID_IENUM_WIA_DEV_INFO))
+        1u64 => wia_add_ref(mut state, a.rcx).to_u64()
+        2u64 => wia_release(mut state, a.rcx).to_u64()
+        3u64 => {
+            // Next(this, celt, rgelt, pceltFetched)
+            let celt = a.u32(1u64)
+            wia_zero_u32_out(a.r9)
+            if celt > 0u32 && a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            if celt > 1u32 && a.r9 == 0u64 { return hresult_to_rax(E_INVALIDARG) }
+            hresult_to_rax(if celt == 0u32 { S_OK } else { S_FALSE })
+        }
+        4u64 => hresult_to_rax(if a.u32(1u64) == 0u32 { S_OK } else { S_FALSE })
+        5u64 => hresult_to_rax(S_OK)
+        6u64 => {
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let cloned = wia_spawn(mut state, .EnumDevInfo)
+            if cloned == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, cloned)
+            hresult_to_rax(S_OK)
+        }
+        7u64 => {
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, 0u32)
+            hresult_to_rax(S_OK)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn wia_enum_device_info(mut state: PrintImg2State, pp_enum: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if pp_enum == 0u64 { return E_POINTER }
+    let e = wia_spawn(mut state, .EnumDevInfo)
+    if e == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(pp_enum, e)
+    S_OK
+}
+
+priv fn wia_create_device_common(dev_id: u64, pp_root: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if pp_root != 0u64 { guest_wr_null_out(pp_root) }
+    if pp_root == 0u64 { return E_POINTER }
+    if dev_id == 0u64 { return E_INVALIDARG }
+    WIA_S_NO_DEVICE_AVAILABLE
+}
+
+priv fn wia_select_device_dlg_common(pbstr_id: u64, pp_root: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if pbstr_id == 0u64 && pp_root == 0u64 { return E_POINTER }
+    guest_wr_null_out(pbstr_id)
+    guest_wr_null_out(pp_root)
+    WIA_S_NO_DEVICE_AVAILABLE
+}
+
+priv fn wia_dispatch_mgr(
+    mut state: PrintImg2State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0u64 => hresult_to_rax(wia_qi(mut state, a.rcx, a.rdx, a.r8, IID_IWIA_DEV_MGR))
+        1u64 => wia_add_ref(mut state, a.rcx).to_u64()
+        2u64 => wia_release(mut state, a.rcx).to_u64()
+        3u64 => hresult_to_rax(wia_enum_device_info(mut state, a.r8))
+        4u64 => hresult_to_rax(wia_create_device_common(a.rdx, a.r8))
+        5u64 => hresult_to_rax(wia_select_device_dlg_common(a.arg(4u64), a.arg(5u64)))
+        6u64 => {
+            if a.arg(4u64) == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(a.arg(4u64))
+            hresult_to_rax(WIA_S_NO_DEVICE_AVAILABLE)
+        }
+        7u64 => hresult_to_rax(WIA_S_NO_DEVICE_AVAILABLE) // GetImageDlg
+        8u64 => hresult_to_rax(E_NOTIMPL) // RegisterEventCallbackProgram
+        9u64 => {
+            guest_wr_null_out(a.arg(5u64))
+            hresult_to_rax(E_NOTIMPL)
+        } // RegisterEventCallbackInterface
+        10u64 => hresult_to_rax(E_NOTIMPL) // RegisterEventCallbackCLSID
+        11u64 => hresult_to_rax(E_NOTIMPL) // AddDeviceDlg
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn wia_dispatch_mgr2(
+    mut state: PrintImg2State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0u64 => hresult_to_rax(wia_qi(mut state, a.rcx, a.rdx, a.r8, IID_IWIA_DEV_MGR2))
+        1u64 => wia_add_ref(mut state, a.rcx).to_u64()
+        2u64 => wia_release(mut state, a.rcx).to_u64()
+        3u64 => hresult_to_rax(wia_enum_device_info(mut state, a.r8))
+        4u64 => hresult_to_rax(wia_create_device_common(a.r8, a.r9))
+        5u64 => hresult_to_rax(wia_select_device_dlg_common(a.arg(4u64), a.arg(5u64)))
+        6u64 => {
+            if a.arg(4u64) == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(a.arg(4u64))
+            hresult_to_rax(WIA_S_NO_DEVICE_AVAILABLE)
+        }
+        7u64 => {
+            guest_wr_null_out(a.arg(5u64))
+            hresult_to_rax(E_NOTIMPL)
+        } // RegisterEventCallbackInterface
+        8u64 => hresult_to_rax(E_NOTIMPL) // RegisterEventCallbackProgram
+        9u64 => hresult_to_rax(E_NOTIMPL) // RegisterEventCallbackCLSID
+        10u64 => {
+            wia_zero_u32_out(a.arg(6u64))
+            guest_wr_null_out(a.arg(7u64))
+            guest_wr_null_out(a.arg(8u64))
+            hresult_to_rax(WIA_S_NO_DEVICE_AVAILABLE)
+        } // GetImageDlg
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_wiaservc_com(
+    mut state: PrintImg2State,
+    s: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s < VT_WIA_ENUM_BASE {
+        return wia_dispatch_cf(mut state, s - VT_WIA_CF_BASE, a)
+    }
+    if s < VT_WIA_MGR_BASE {
+        return wia_dispatch_enum(mut state, s - VT_WIA_ENUM_BASE, a)
+    }
+    if s < VT_WIA_MGR2_BASE {
+        return wia_dispatch_mgr(mut state, s - VT_WIA_MGR_BASE, a)
+    }
+    wia_dispatch_mgr2(mut state, s - VT_WIA_MGR2_BASE, a)
+}
+
+priv fn wia_dll_get_class_object(
+    mut state: PrintImg2State,
+    rclsid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_POINTER }
+    guest_wr_null_out(ppv_va)
+    let .Some(clsid) = guest_read_guid(rclsid_va) else { return E_INVALIDARG }
+    if riid_va == 0u64 { return E_INVALIDARG }
+    let kind = if clsid == CLSID_WIA_DEV_MGR {
+        WiaObjKind.FactoryV1
+    } else if clsid == CLSID_WIA_DEV_MGR2 {
+        WiaObjKind.FactoryV2
+    } else {
+        return CLASS_E_CLASSNOTAVAILABLE
+    }
+    let cf = wia_spawn(mut state, kind)
+    if cf == 0u64 { return E_OUTOFMEMORY }
+    let hr = wia_qi(mut state, cf, riid_va, ppv_va, IID_ICLASSFACTORY)
+    let _ = wia_release(mut state, cf)
+    hr
+}
+
+priv fn dispatch_wiaservc_export(
+    mut state: PrintImg2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if id >= 59u32 { return .None }
+    match id {
+        0u32 => {
+            let hr = if state.wia.live_objects == 0u32 && state.wia.server_locks == 0u32 {
+                S_OK
+            } else {
+                S_FALSE
+            }
+            .Some(hresult_to_rax(hr))
+        } // DllCanUnloadNow
+        1u32 => .Some(hresult_to_rax(wia_dll_get_class_object(mut state, a.rcx, a.rdx, a.r8)))
+        2u32 => .Some(hresult_to_rax(S_OK)) // DllRegisterServer
+        3u32 => .Some(hresult_to_rax(S_OK)) // DllUnregisterServer
+        4u32 => {
+            state.wia.service_started = true
+            .Some(0u64)
+        } // ServiceMain
+        5u32 => {
+            guest_wr_null_out(a.arg(4u64))
+            .Some(hresult_to_rax(E_NOTIMPL))
+        } // wiasCreateChildAppItem
+        6u32 => {
+            guest_wr_null_out(a.arg(5u64))
+            guest_wr_null_out(a.arg(6u64))
+            .Some(hresult_to_rax(E_NOTIMPL))
+        } // wiasCreateDrvItem
+        7u32 | 20u32 | 24u32 => {
+            guest_wr_null_out(a.rdx)
+            .Some(hresult_to_rax(E_NOTIMPL))
+        } // wiasCreateLogInstance, wiasGetDrvItem, wiasGetRootItem
+        9u32 | 10u32 | 12u32 | 27u32 => .Some(0u64) // wiasDebugError/Trace, wiasFormatArgs, wiasPrintDebugHResult
+        18u32 => {
+            wia_zero_u32_out(a.rdx)
+            guest_wr_null_out(a.r8)
+            .Some(hresult_to_rax(E_NOTIMPL))
+        } // wiasGetChildrenContexts
+        19u32 => {
+            guest_wr_null_out(a.r9)
+            .Some(hresult_to_rax(E_NOTIMPL))
+        } // wiasGetContextFromName
+        22u32 => {
+            wia_zero_u32_out(a.rdx)
+            .Some(hresult_to_rax(E_NOTIMPL))
+        } // wiasGetItemType
+        25u32 => {
+            wia_zero_u32_out(a.r8)
+            .Some(hresult_to_rax(E_NOTIMPL))
+        } // wiasIsPropChanged
+        30u32 | 34u32 => {
+            guest_wr_null_out(a.r8)
+            guest_wr_null_out(a.r9)
+            .Some(hresult_to_rax(E_NOTIMPL))
+        } // wiasReadPropBin, wiasReadPropStr
+        31u32 | 33u32 => {
+            wia_zero_u32_out(a.r8)
+            wia_zero_u32_out(a.r9)
+            .Some(hresult_to_rax(E_NOTIMPL))
+        } // wiasReadPropFloat, wiasReadPropLong
+        _ => .Some(hresult_to_rax(E_NOTIMPL))
+    }
+}

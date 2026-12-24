@@ -1,0 +1,815 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/twaindsm.rs.
+// Ported from Wine 11.23 dlls/twaindsm/ and dlls/twain_32/ (LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `twaindsm.dll` (and `twain_32.dll` alias): TWAIN 1.x/2.x Data Source Manager
+/// implementing `DSM_Entry` (fixed ordinal `@1`) and `.ds` source routing.
+namespace win32_t3_print_img_2
+
+// Protocol version (<twain.h>)
+priv const TWON_PROTOCOLMAJOR: u16 = 1u16
+priv const TWON_PROTOCOLMINOR: u16 = 8u16
+
+// Data Groups
+priv const DG_CONTROL: u32 = 0x0001u32
+
+// TWAIN 2.x flags
+priv const DF_DSM2: u32 = 0x1000_0000u32
+priv const DF_APP2: u32 = 0x2000_0000u32
+priv const DF_DS2: u32 = 0x4000_0000u32
+
+// Data Argument Types (DG_CONTROL)
+priv const DAT_NULL: u16 = 0x0000u16
+priv const DAT_EVENT: u16 = 0x0002u16
+priv const DAT_IDENTITY: u16 = 0x0003u16
+priv const DAT_PARENT: u16 = 0x0004u16
+priv const DAT_STATUS: u16 = 0x0008u16
+priv const DAT_USERINTERFACE: u16 = 0x0009u16
+priv const DAT_CALLBACK: u16 = 0x0010u16
+priv const DAT_CALLBACK2: u16 = 0x0012u16
+priv const DAT_ENTRYPOINT: u16 = 0x0403u16
+
+// Messages
+priv const MSG_NULL: u16 = 0x0000u16
+priv const MSG_GET: u16 = 0x0001u16
+priv const MSG_GETDEFAULT: u16 = 0x0003u16
+priv const MSG_GETFIRST: u16 = 0x0004u16
+priv const MSG_GETNEXT: u16 = 0x0005u16
+priv const MSG_SET: u16 = 0x0006u16
+priv const MSG_XFERREADY: u16 = 0x0101u16
+priv const MSG_CLOSEDSREQ: u16 = 0x0102u16
+priv const MSG_DEVICEEVENT: u16 = 0x0104u16
+priv const MSG_OPENDSM: u16 = 0x0301u16
+priv const MSG_CLOSEDSM: u16 = 0x0302u16
+priv const MSG_OPENDS: u16 = 0x0401u16
+priv const MSG_CLOSEDS: u16 = 0x0402u16
+priv const MSG_USERSELECT: u16 = 0x0403u16
+priv const MSG_ENABLEDS: u16 = 0x0502u16
+priv const MSG_ENABLEDSUIONLY: u16 = 0x0503u16
+priv const MSG_PROCESSEVENT: u16 = 0x0601u16
+priv const MSG_REGISTER_CALLBACK: u16 = 0x0902u16
+
+// Return Codes
+priv const TWRC_SUCCESS: u16 = 0u16
+priv const TWRC_FAILURE: u16 = 1u16
+priv const TWRC_CANCEL: u16 = 3u16
+priv const TWRC_DSEVENT: u16 = 4u16
+priv const TWRC_NOTDSEVENT: u16 = 5u16
+priv const TWRC_ENDOFLIST: u16 = 7u16
+
+// Condition Codes
+priv const TWCC_SUCCESS: u16 = 0u16
+priv const TWCC_LOWMEMORY: u16 = 2u16
+priv const TWCC_NODS: u16 = 3u16
+priv const TWCC_OPERATIONERROR: u16 = 5u16
+priv const TWCC_BADPROTOCOL: u16 = 9u16
+priv const TWCC_BADVALUE: u16 = 10u16
+priv const TWCC_SEQERROR: u16 = 11u16
+priv const TWCC_BADDEST: u16 = 12u16
+
+priv const GMEM_MOVEABLE: u32 = 0x0002u32
+
+// Exact 2-byte packed `#pragma pack(push, 2)` sizes & offsets (<twain.h>)
+priv const TW_IDENTITY_SIZE: u64 = 156u64
+priv const TW_ID_OFF_ID: u64 = 0u64
+priv const TW_ID_OFF_PROTO_MAJOR: u64 = 46u64
+priv const TW_ID_OFF_PROTO_MINOR: u64 = 48u64
+priv const TW_ID_OFF_GROUPS: u64 = 50u64
+priv const TW_ID_OFF_PRODUCT_NAME: u64 = 122u64
+priv const TW_ENTRYPOINT_SIZE: u64 = 44u64
+priv const TW_STATUS_SIZE: u64 = 4u64
+priv const TW_EVENT_SIZE: u64 = 10u64
+priv const TW_UI_SIZE: u64 = 12u64
+priv const TW_CB_SIZE: u64 = 14u64
+priv const TW_CB2_SIZE: u64 = 18u64
+priv const WIN_MSG_SIZE: u64 = 48u64
+
+/// 156-byte raw `TW_IDENTITY` image preserving exact 2-byte packed layout.
+@derive(Copy, Eq)
+priv struct TwIdentityRaw {
+    bytes: [u8; 156]
+}
+
+priv fn tw_identity_zero() -> TwIdentityRaw {
+    TwIdentityRaw { bytes: [0u8; 156] }
+}
+
+priv fn tw_id_get_u32(id: TwIdentityRaw, off: u64) -> u32 {
+    std.bytes.load_u32_le(id.bytes, off)
+}
+
+priv fn tw_id_set_u32(mut id: TwIdentityRaw, off: u64, v: u32) {
+    id.bytes[off] = (v & 0xFFu32).to_u8()
+    id.bytes[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    id.bytes[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    id.bytes[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn tw_id_set_u16(mut id: TwIdentityRaw, off: u64, v: u16) {
+    id.bytes[off] = (v & 0xFFu16).to_u8()
+    id.bytes[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+priv fn tw_read_identity(addr: u64) -> Option<TwIdentityRaw> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, TW_IDENTITY_SIZE) { return .None }
+    let out = tw_identity_zero()
+    for i in 0u64..TW_IDENTITY_SIZE {
+        out.bytes[i] = port_guest_mem.GuestMemSys.rd_u8(addr + i)
+    }
+    .Some(out)
+}
+
+priv fn tw_write_identity(addr: u64, id: TwIdentityRaw) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_write_bytes(addr, id.bytes)
+}
+
+priv fn tw_product_name_eq(a: TwIdentityRaw, b: TwIdentityRaw) -> bool {
+    let a_len: u64 = 34u64
+    for i in 0u64..34u64 {
+        if a.bytes[TW_ID_OFF_PRODUCT_NAME + i] == 0u8 {
+            a_len = i
+            break
+        }
+    }
+    let b_len: u64 = 34u64
+    for i in 0u64..34u64 {
+        if b.bytes[TW_ID_OFF_PRODUCT_NAME + i] == 0u8 {
+            b_len = i
+            break
+        }
+    }
+    if a_len != b_len { return false }
+    for i in 0u64..a_len {
+        if a.bytes[TW_ID_OFF_PRODUCT_NAME + i] != b.bytes[TW_ID_OFF_PRODUCT_NAME + i] {
+            return false
+        }
+    }
+    true
+}
+
+priv struct DiscoveredDevice {
+    mod_path: str
+    identity: TwIdentityRaw
+}
+
+priv struct ActiveSource {
+    identity: TwIdentityRaw
+    hmod: u64
+    ds_entry: u64
+    pending_messages: Vec<u16>
+    ui_window: u64
+    event_window: u64
+    callback_proc: u64
+    callback_refcon: u64
+}
+
+priv struct DsmState {
+    initialized: bool
+    tw_cc: u16
+    next_source_id: u32
+    current_device: u64
+    parent_hwnd: u64
+    event_message: u32
+    detection_run: bool
+    processing_callback: bool
+    devices: Vec<DiscoveredDevice>
+    active_sources: Vec<ActiveSource>
+}
+
+priv fn dsm_state_empty() -> DsmState {
+    DsmState {
+        initialized: false
+        tw_cc: TWCC_SUCCESS
+        next_source_id: 1u32
+        current_device: 0u64
+        parent_hwnd: 0u64
+        event_message: 0u32
+        detection_run: false
+        processing_callback: false
+        devices: []
+        active_sources: []
+    }
+}
+
+priv fn dispatch_twain_mem_cb(
+    mut state: PrintImg2State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    match slot {
+        0u64 => global_alloc_mem(mut state, GMEM_MOVEABLE, a.u32(0u64).to_u64())
+        1u64 => {
+            global_free_mem(mut state, a.rcx)
+            0u64
+        }
+        2u64 => global_lock_mem(state, a.rcx)
+        3u64 => {
+            global_unlock_mem(state, a.rcx)
+            0u64
+        }
+        _ => 0u64
+    }
+}
+
+priv fn tw_write_entrypoint(state: PrintImg2State, addr: u64) -> bool needs {
+    port_guest_mem.GuestMemSys
+} {
+    if !is_valid_guest_span(addr, TW_ENTRYPOINT_SIZE) { return false }
+    let dsm_va = wrap_add64(state.dispatch_base, SLOT_DSM_ENTRY.to_u64() * state.dispatch_stride)
+    let _ = guest_wr_u32(addr, TW_ENTRYPOINT_SIZE.to_u32())
+    let _ = guest_wr_u64(addr + 4u64, dsm_va)
+    let _ = guest_wr_u64(addr + 12u64, com_vtable_token(VT_TWAIN_MEM_BASE))
+    let _ = guest_wr_u64(addr + 20u64, com_vtable_token(VT_TWAIN_MEM_BASE + 1u64))
+    let _ = guest_wr_u64(addr + 28u64, com_vtable_token(VT_TWAIN_MEM_BASE + 2u64))
+    let _ = guest_wr_u64(addr + 36u64, com_vtable_token(VT_TWAIN_MEM_BASE + 3u64))
+    true
+}
+
+priv fn tw_alloc_source_id(mut dsm: DsmState) -> u32 {
+    let id = dsm.next_source_id
+    let nxt = wrap_add32(id, 1u32)
+    dsm.next_source_id = if nxt == 0u32 { 1u32 } else { nxt }
+    id
+}
+
+priv fn tw_find_active_idx(dsm: DsmState, source_id: u32) -> Option<u64> {
+    for i in 0u64..dsm.active_sources.len() {
+        if tw_id_get_u32(dsm.active_sources[i].identity, TW_ID_OFF_ID) == source_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn tw_invoke_ds_entry(
+    mut state: PrintImg2State,
+    ds_entry: u64,
+    origin_va: u64,
+    dg: u32,
+    dat: u16,
+    msg: u16,
+    data_va: u64,
+) -> u16 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    if ds_entry == 0u64 { return TWRC_FAILURE }
+    let args: [u64; 5] = [origin_va, dg.to_u64(), dat.to_u64(), msg.to_u64(), data_va]
+    match invoke_target(mut state, ds_entry, args) {
+        .Some(v) => (v & 0xFFFFu64).to_u16()
+        .None => TWRC_FAILURE
+    }
+}
+
+priv fn tw_autodetect_sources(mut state: PrintImg2State) needs {
+    port_guest_mem.GuestMemSys, PrintImg2Host
+} {
+    if state.twain.detection_run { return }
+    state.twain.detection_run = true
+
+    let win_dir = PrintImg2Host.get_windows_directory() ?? "C:\\Windows"
+    let base = str_trim_end_char(win_dir, 92u8)
+    let twain_dir = base.clone()
+    twain_dir.push("\\twain_64")
+    let ds_paths = PrintImg2Host.vfs_list_ds_files(twain_dir)
+    if ds_paths.len() == 0u64 { return }
+
+    let scratch = priv_alloc_zero(mut state, TW_IDENTITY_SIZE * 2u64)
+    if scratch == 0u64 { return }
+    let fake_origin_va = scratch
+    let src_id_va = scratch + TW_IDENTITY_SIZE
+
+    for p_idx in 0u64..ds_paths.len() {
+        let win_full = ds_paths[p_idx].clone()
+        let hmod = PrintImg2Host.load_library(win_full)
+        if hmod == 0u64 { continue }
+        let ds_entry = PrintImg2Host.get_proc_address(hmod, "DS_Entry")
+        if ds_entry == 0u64 {
+            PrintImg2Host.free_library(hmod)
+            continue
+        }
+        for _ in 0u64..32u64 {
+            let _ = guest_zero(fake_origin_va, TW_IDENTITY_SIZE)
+            let src_id = tw_identity_zero()
+            tw_id_set_u32(mut src_id, TW_ID_OFF_ID, state.twain.next_source_id)
+            tw_id_set_u16(mut src_id, TW_ID_OFF_PROTO_MAJOR, TWON_PROTOCOLMAJOR)
+            tw_id_set_u16(mut src_id, TW_ID_OFF_PROTO_MINOR, TWON_PROTOCOLMINOR)
+            let _ = tw_write_identity(src_id_va, src_id)
+            let rc = tw_invoke_ds_entry(
+                mut state,
+                ds_entry,
+                fake_origin_va,
+                DG_CONTROL,
+                DAT_IDENTITY,
+                MSG_GET,
+                src_id_va,
+            )
+            if rc != TWRC_SUCCESS { break }
+            let .Some(filled) = tw_read_identity(src_id_va) else { break }
+            let dup = for d_idx in 0u64..state.twain.devices.len() {
+                if tw_product_name_eq(state.twain.devices[d_idx].identity, filled) {
+                    break true
+                }
+            } else { false }
+            if dup { break }
+            let _ = tw_alloc_source_id(mut state.twain)
+            state.twain.devices.push(DiscoveredDevice {
+                mod_path: win_full.clone()
+                identity: filled
+            })
+        }
+        PrintImg2Host.free_library(hmod)
+    }
+    priv_free(mut state, scratch)
+}
+
+priv fn tw_handle_open_dsm(
+    mut state: PrintImg2State,
+    origin_va: u64,
+    data_va: u64,
+) -> u16 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    let ev_msg = PrintImg2Host.register_window_message("WINE TWAIN_32 EVENT")
+    if !state.twain.initialized {
+        if origin_va != 0u64 && is_valid_guest_span(origin_va, TW_IDENTITY_SIZE) {
+            let groups = guest_rd_u32(origin_va + TW_ID_OFF_GROUPS) ?? 0u32
+            if (groups & DF_APP2) != 0u32 {
+                let _ = guest_wr_u32(origin_va + TW_ID_OFF_GROUPS, groups | DF_DSM2)
+            }
+        }
+        state.twain.parent_hwnd = if data_va == 0u64 { 0u64 } else { guest_rd_u64(data_va) ?? 0u64 }
+        state.twain.event_message = ev_msg
+        state.twain.current_device = 0u64
+        state.twain.initialized = true
+        state.twain.tw_cc = TWCC_SUCCESS
+        TWRC_SUCCESS
+    } else {
+        state.twain.tw_cc = TWCC_SEQERROR
+        TWRC_FAILURE
+    }
+}
+
+priv fn tw_handle_close_dsm(
+    mut state: PrintImg2State,
+    origin_va: u64,
+) -> u16 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    if !state.twain.initialized {
+        state.twain.tw_cc = TWCC_SEQERROR
+        return TWRC_FAILURE
+    }
+    state.twain.initialized = false
+    state.twain.parent_hwnd = 0u64
+    state.twain.tw_cc = TWCC_SUCCESS
+    let open_sources = std.mem.take(mut state.twain.active_sources)
+    let scratch = if open_sources.len() > 0u64 { priv_alloc_zero(mut state, TW_IDENTITY_SIZE) } else { 0u64 }
+    for src in open_sources {
+        if scratch != 0u64 {
+            let _ = tw_write_identity(scratch, src.identity)
+            let _ = tw_invoke_ds_entry(
+                mut state,
+                src.ds_entry,
+                origin_va,
+                DG_CONTROL,
+                DAT_IDENTITY,
+                MSG_CLOSEDS,
+                scratch,
+            )
+        }
+        if src.hmod != 0u64 {
+            PrintImg2Host.free_library(src.hmod)
+        }
+    }
+    priv_free(mut state, scratch)
+    TWRC_SUCCESS
+}
+
+priv fn tw_handle_get_status(
+    mut state: PrintImg2State,
+    data_va: u64,
+) -> u16 needs { port_guest_mem.GuestMemSys } {
+    if data_va == 0u64 || !is_valid_guest_span(data_va, TW_STATUS_SIZE) {
+        state.twain.tw_cc = TWCC_BADVALUE
+        return TWRC_FAILURE
+    }
+    let _ = guest_wr_u16(data_va, state.twain.tw_cc)
+    let _ = guest_wr_u16(data_va + 2u64, 0u16)
+    state.twain.tw_cc = TWCC_SUCCESS
+    TWRC_SUCCESS
+}
+
+priv fn tw_handle_get_entrypoint(
+    mut state: PrintImg2State,
+    data_va: u64,
+) -> u16 needs { port_guest_mem.GuestMemSys } {
+    if data_va == 0u64 || !is_valid_guest_span(data_va, TW_ENTRYPOINT_SIZE) {
+        state.twain.tw_cc = TWCC_BADVALUE
+        return TWRC_FAILURE
+    }
+    let in_size = guest_rd_u32(data_va) ?? 0u32
+    if in_size.to_u64() < TW_ENTRYPOINT_SIZE {
+        state.twain.tw_cc = TWCC_BADVALUE
+        return TWRC_FAILURE
+    }
+    let _ = tw_write_entrypoint(state, data_va)
+    state.twain.tw_cc = TWCC_SUCCESS
+    TWRC_SUCCESS
+}
+
+priv fn tw_handle_identity_get_default(
+    mut state: PrintImg2State,
+    data_va: u64,
+) -> u16 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    if data_va == 0u64 || !is_valid_guest_span(data_va, TW_IDENTITY_SIZE) {
+        state.twain.tw_cc = TWCC_BADVALUE
+        return TWRC_FAILURE
+    }
+    tw_autodetect_sources(mut state)
+    if state.twain.devices.len() == 0u64 {
+        state.twain.tw_cc = TWCC_NODS
+        return TWRC_FAILURE
+    }
+    let _ = tw_write_identity(data_va, state.twain.devices[0u64].identity)
+    state.twain.tw_cc = TWCC_SUCCESS
+    TWRC_SUCCESS
+}
+
+priv fn tw_handle_identity_get_first(
+    mut state: PrintImg2State,
+    data_va: u64,
+) -> u16 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    if data_va == 0u64 || !is_valid_guest_span(data_va, TW_IDENTITY_SIZE) {
+        state.twain.tw_cc = TWCC_BADVALUE
+        return TWRC_FAILURE
+    }
+    tw_autodetect_sources(mut state)
+    if state.twain.devices.len() == 0u64 {
+        state.twain.tw_cc = TWCC_NODS
+        return TWRC_FAILURE
+    }
+    let id = state.twain.devices[0u64].identity
+    state.twain.current_device = 1u64
+    let _ = tw_write_identity(data_va, id)
+    state.twain.tw_cc = TWCC_SUCCESS
+    TWRC_SUCCESS
+}
+
+priv fn tw_handle_identity_get_next(
+    mut state: PrintImg2State,
+    data_va: u64,
+) -> u16 needs { port_guest_mem.GuestMemSys } {
+    if data_va == 0u64 || !is_valid_guest_span(data_va, TW_IDENTITY_SIZE) {
+        state.twain.tw_cc = TWCC_BADVALUE
+        return TWRC_FAILURE
+    }
+    let cur = state.twain.current_device
+    if state.twain.devices.len() == 0u64 || cur >= state.twain.devices.len() {
+        state.twain.tw_cc = TWCC_SUCCESS
+        return TWRC_ENDOFLIST
+    }
+    let id = state.twain.devices[cur].identity
+    state.twain.current_device = cur + 1u64
+    let _ = tw_write_identity(data_va, id)
+    state.twain.tw_cc = TWCC_SUCCESS
+    TWRC_SUCCESS
+}
+
+priv fn tw_handle_open_ds(
+    mut state: PrintImg2State,
+    origin_va: u64,
+    data_va: u64,
+) -> u16 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    if data_va == 0u64 || !is_valid_guest_span(data_va, TW_IDENTITY_SIZE) {
+        state.twain.tw_cc = TWCC_BADVALUE
+        return TWRC_FAILURE
+    }
+    if !state.twain.initialized {
+        state.twain.tw_cc = TWCC_SEQERROR
+        return TWRC_FAILURE
+    }
+    tw_autodetect_sources(mut state)
+    let .Some(req) = tw_read_identity(data_va) else {
+        state.twain.tw_cc = TWCC_BADVALUE
+        return TWRC_FAILURE
+    }
+    if state.twain.devices.len() == 0u64 {
+        state.twain.tw_cc = TWCC_NODS
+        return TWRC_FAILURE
+    }
+    let pick: u64 = 0u64
+    if req.bytes[TW_ID_OFF_PRODUCT_NAME] != 0u8 {
+        for i in 0u64..state.twain.devices.len() {
+            if tw_product_name_eq(state.twain.devices[i].identity, req) {
+                pick = i
+                break
+            }
+        }
+    }
+    let assigned_id = tw_alloc_source_id(mut state.twain)
+    let mod_path = state.twain.devices[pick].mod_path.clone()
+
+    let hmod = PrintImg2Host.load_library(mod_path)
+    if hmod == 0u64 {
+        state.twain.tw_cc = TWCC_OPERATIONERROR
+        return TWRC_FAILURE
+    }
+    let ds_entry = PrintImg2Host.get_proc_address(hmod, "DS_Entry")
+    if ds_entry == 0u64 {
+        PrintImg2Host.free_library(hmod)
+        state.twain.tw_cc = TWCC_OPERATIONERROR
+        return TWRC_FAILURE
+    }
+
+    let ident = req
+    tw_id_set_u32(mut ident, TW_ID_OFF_ID, assigned_id)
+    let _ = tw_write_identity(data_va, ident)
+
+    if tw_invoke_ds_entry(mut state, ds_entry, 0u64, DG_CONTROL, DAT_IDENTITY, MSG_GET, data_va)
+        != TWRC_SUCCESS
+    {
+        PrintImg2Host.free_library(hmod)
+        state.twain.tw_cc = TWCC_OPERATIONERROR
+        return TWRC_FAILURE
+    }
+    let updated = tw_read_identity(data_va) ?? ident
+    if (tw_id_get_u32(updated, TW_ID_OFF_GROUPS) & DF_DS2) != 0u32 {
+        let ep_va = priv_alloc_zero(mut state, TW_ENTRYPOINT_SIZE)
+        if ep_va == 0u64 {
+            PrintImg2Host.free_library(hmod)
+            state.twain.tw_cc = TWCC_LOWMEMORY
+            return TWRC_FAILURE
+        }
+        let _ = tw_write_entrypoint(state, ep_va)
+        let _ = tw_invoke_ds_entry(mut state, ds_entry, origin_va, DG_CONTROL, DAT_ENTRYPOINT, MSG_SET, ep_va)
+        priv_free(mut state, ep_va)
+    }
+    if tw_invoke_ds_entry(mut state, ds_entry, origin_va, DG_CONTROL, DAT_IDENTITY, MSG_OPENDS, data_va)
+        != TWRC_SUCCESS
+    {
+        PrintImg2Host.free_library(hmod)
+        state.twain.tw_cc = TWCC_OPERATIONERROR
+        return TWRC_FAILURE
+    }
+    let final_ident = tw_read_identity(data_va) ?? updated
+    state.twain.active_sources.push(ActiveSource {
+        identity: final_ident
+        hmod
+        ds_entry
+        pending_messages: []
+        ui_window: 0u64
+        event_window: 0u64
+        callback_proc: 0u64
+        callback_refcon: 0u64
+    })
+    state.twain.tw_cc = TWCC_SUCCESS
+    TWRC_SUCCESS
+}
+
+priv fn tw_handle_close_ds(
+    mut state: PrintImg2State,
+    origin_va: u64,
+    data_va: u64,
+) -> u16 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    if data_va == 0u64 || !is_valid_guest_span(data_va, TW_IDENTITY_SIZE) {
+        state.twain.tw_cc = TWCC_BADVALUE
+        return TWRC_FAILURE
+    }
+    let req_id = guest_rd_u32(data_va + TW_ID_OFF_ID) ?? 0u32
+    let .Some(pos) = tw_find_active_idx(state.twain, req_id) else {
+        state.twain.tw_cc = TWCC_NODS
+        return TWRC_FAILURE
+    }
+    let ds_entry = state.twain.active_sources[pos].ds_entry
+    let hmod = state.twain.active_sources[pos].hmod
+    if (try state.twain.active_sources.remove(pos)) is .Err(_) {}
+
+    let rc = tw_invoke_ds_entry(mut state, ds_entry, origin_va, DG_CONTROL, DAT_IDENTITY, MSG_CLOSEDS, data_va)
+    if hmod != 0u64 {
+        PrintImg2Host.free_library(hmod)
+    }
+    state.twain.tw_cc = if rc == TWRC_SUCCESS { TWCC_SUCCESS } else { TWCC_SEQERROR }
+    rc
+}
+
+priv fn tw_handle_control_null(
+    mut state: PrintImg2State,
+    origin_va: u64,
+    dest_va: u64,
+    msg: u16,
+) -> u16 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    if origin_va == 0u64 || !is_valid_guest_span(origin_va, TW_IDENTITY_SIZE) {
+        state.twain.tw_cc = TWCC_BADPROTOCOL
+        return TWRC_FAILURE
+    }
+    if msg != MSG_CLOSEDSREQ && msg != MSG_DEVICEEVENT && msg != MSG_XFERREADY {
+        state.twain.tw_cc = TWCC_BADPROTOCOL
+        return TWRC_FAILURE
+    }
+    let origin_id = guest_rd_u32(origin_va + TW_ID_OFF_ID) ?? 0u32
+    let .Some(idx) = tw_find_active_idx(state.twain, origin_id) else {
+        state.twain.tw_cc = TWCC_BADPROTOCOL
+        return TWRC_FAILURE
+    }
+    let cb = state.twain.active_sources[idx].callback_proc
+    let refcon = state.twain.active_sources[idx].callback_refcon
+    if cb != 0u64 {
+        if state.twain.processing_callback {
+            state.twain.tw_cc = TWCC_BADPROTOCOL
+            return TWRC_FAILURE
+        }
+        state.twain.processing_callback = true
+        let args: [u64; 6] = [
+            origin_va
+            dest_va
+            DG_CONTROL.to_u64()
+            DAT_NULL.to_u64()
+            msg.to_u64()
+            refcon
+        ]
+        let rc = match invoke_target(mut state, cb, args) {
+            .Some(v) => (v & 0xFFFFu64).to_u16()
+            .None => TWRC_FAILURE
+        }
+        state.twain.processing_callback = false
+        if rc != TWRC_SUCCESS {
+            state.twain.tw_cc = TWCC_BADPROTOCOL
+        }
+        return rc
+    }
+    state.twain.active_sources[idx].pending_messages.push(msg)
+    let ev_msg = state.twain.event_message
+    let parent = state.twain.parent_hwnd
+    let ui_w = state.twain.active_sources[idx].ui_window
+    let ev_w = state.twain.active_sources[idx].event_window
+    if ev_msg != 0u32 {
+        if parent != 0u64 { PrintImg2Host.post_message(parent, ev_msg, 0u64, 0u64) }
+        if ui_w != 0u64 && ui_w != parent { PrintImg2Host.post_message(ui_w, ev_msg, 0u64, 0u64) }
+        if ev_w != 0u64 && ev_w != ui_w && ev_w != parent {
+            PrintImg2Host.post_message(ev_w, ev_msg, 0u64, 0u64)
+        }
+        PrintImg2Host.post_message(0u64, ev_msg, 0u64, 0u64)
+    }
+    TWRC_SUCCESS
+}
+
+priv fn tw_pop_front_u16(mut v: Vec<u16>) -> Option<u16> {
+    (try v.remove(0u64)).ok()
+}
+
+priv fn tw_handle_process_event(
+    mut state: PrintImg2State,
+    dest_id: u32,
+    data_va: u64,
+) -> u16 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    if data_va == 0u64 || !is_valid_guest_span(data_va, TW_EVENT_SIZE) {
+        return TWRC_NOTDSEVENT
+    }
+    let p_event = guest_rd_u64(data_va) ?? 0u64
+    if p_event == 0u64 || !is_valid_guest_span(p_event, WIN_MSG_SIZE) {
+        return TWRC_NOTDSEVENT
+    }
+    let msg_hwnd = guest_rd_u64(p_event) ?? 0u64
+    let msg_code = guest_rd_u32(p_event + 8u64) ?? 0u32
+    let ev_msg = state.twain.event_message
+    let .Some(idx) = tw_find_active_idx(state.twain, dest_id) else {
+        return TWRC_NOTDSEVENT
+    }
+    let res = TWRC_NOTDSEVENT
+    if msg_code == ev_msg && ev_msg != 0u32 {
+        let tw_msg = tw_pop_front_u16(mut state.twain.active_sources[idx].pending_messages) ?? MSG_NULL
+        let _ = guest_wr_u16(data_va + 8u64, tw_msg)
+        res = TWRC_DSEVENT
+    }
+    let repost_hwnd: u64 = 0u64
+    if msg_hwnd != 0u64 {
+        state.twain.active_sources[idx].event_window = msg_hwnd
+        if state.twain.active_sources[idx].pending_messages.len() > 0u64 {
+            repost_hwnd = msg_hwnd
+        }
+    }
+    if repost_hwnd != 0u64 && ev_msg != 0u32 {
+        if !PrintImg2Host.peek_message_exists(repost_hwnd, ev_msg, ev_msg) {
+            PrintImg2Host.post_message(repost_hwnd, ev_msg, 0u64, 0u64)
+        }
+    }
+    res
+}
+
+priv fn tw_source_manager_handler(
+    mut state: PrintImg2State,
+    origin_va: u64,
+    dat: u16,
+    msg: u16,
+    data_va: u64,
+) -> u16 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    match dat {
+        DAT_IDENTITY => match msg {
+            MSG_CLOSEDS => tw_handle_close_ds(mut state, origin_va, data_va)
+            MSG_GETDEFAULT => tw_handle_identity_get_default(mut state, data_va)
+            MSG_GETFIRST => tw_handle_identity_get_first(mut state, data_va)
+            MSG_GETNEXT => tw_handle_identity_get_next(mut state, data_va)
+            MSG_OPENDS => tw_handle_open_ds(mut state, origin_va, data_va)
+            MSG_USERSELECT => {
+                tw_autodetect_sources(mut state)
+                state.twain.tw_cc = TWCC_SUCCESS
+                TWRC_CANCEL
+            }
+            _ => {
+                state.twain.tw_cc = TWCC_BADPROTOCOL
+                TWRC_FAILURE
+            }
+        }
+        DAT_PARENT => match msg {
+            MSG_CLOSEDSM => tw_handle_close_dsm(mut state, origin_va)
+            MSG_OPENDSM => tw_handle_open_dsm(mut state, origin_va, data_va)
+            _ => {
+                state.twain.tw_cc = TWCC_BADPROTOCOL
+                TWRC_FAILURE
+            }
+        }
+        DAT_ENTRYPOINT => {
+            if msg == MSG_GET {
+                tw_handle_get_entrypoint(mut state, data_va)
+            } else {
+                state.twain.tw_cc = TWCC_BADPROTOCOL
+                TWRC_FAILURE
+            }
+        }
+        DAT_STATUS => {
+            if msg == MSG_GET {
+                tw_handle_get_status(mut state, data_va)
+            } else {
+                state.twain.tw_cc = TWCC_BADPROTOCOL
+                TWRC_FAILURE
+            }
+        }
+        _ => {
+            state.twain.tw_cc = TWCC_BADPROTOCOL
+            TWRC_FAILURE
+        }
+    }
+}
+
+priv fn twain_dsm_entry(
+    mut state: PrintImg2State,
+    origin_va: u64,
+    dest_va: u64,
+    dg: u32,
+    dat: u16,
+    msg: u16,
+    data_va: u64,
+) -> u16 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    if dg == DG_CONTROL && dat == DAT_NULL {
+        return tw_handle_control_null(mut state, origin_va, dest_va, msg)
+    }
+    if dest_va != 0u64 {
+        if !is_valid_guest_span(dest_va, TW_IDENTITY_SIZE) {
+            state.twain.tw_cc = TWCC_BADDEST
+            return TWRC_FAILURE
+        }
+        let dest_id = guest_rd_u32(dest_va + TW_ID_OFF_ID) ?? 0u32
+        let .Some(idx) = tw_find_active_idx(state.twain, dest_id) else {
+            state.twain.tw_cc = TWCC_BADDEST
+            return TWRC_FAILURE
+        }
+        if dg == DG_CONTROL
+            && dat == DAT_USERINTERFACE
+            && (msg == MSG_ENABLEDS || msg == MSG_ENABLEDSUIONLY)
+            && data_va != 0u64
+            && is_valid_guest_span(data_va, TW_UI_SIZE)
+        {
+            state.twain.active_sources[idx].ui_window = guest_rd_u64(data_va + 4u64) ?? 0u64
+        }
+        if dg == DG_CONTROL
+            && msg == MSG_REGISTER_CALLBACK
+            && (dat == DAT_CALLBACK || dat == DAT_CALLBACK2)
+            && data_va != 0u64
+        {
+            if dat == DAT_CALLBACK {
+                if !is_valid_guest_span(data_va, TW_CB_SIZE) {
+                    state.twain.tw_cc = TWCC_BADVALUE
+                    return TWRC_FAILURE
+                }
+                state.twain.active_sources[idx].callback_proc = guest_rd_u64(data_va) ?? 0u64
+                state.twain.active_sources[idx].callback_refcon = (guest_rd_u32(data_va + 8u64) ?? 0u32).to_u64()
+            } else {
+                if !is_valid_guest_span(data_va, TW_CB2_SIZE) {
+                    state.twain.tw_cc = TWCC_BADVALUE
+                    return TWRC_FAILURE
+                }
+                state.twain.active_sources[idx].callback_proc = guest_rd_u64(data_va) ?? 0u64
+                state.twain.active_sources[idx].callback_refcon = guest_rd_u64(data_va + 8u64) ?? 0u64
+            }
+            state.twain.tw_cc = TWCC_SUCCESS
+            return TWRC_SUCCESS
+        }
+        let ds_entry = state.twain.active_sources[idx].ds_entry
+        if dg == DG_CONTROL && dat == DAT_EVENT && msg == MSG_PROCESSEVENT {
+            let rc = tw_handle_process_event(mut state, dest_id, data_va)
+            if rc == TWRC_DSEVENT { return rc }
+        }
+        state.twain.tw_cc = TWCC_SUCCESS
+        return tw_invoke_ds_entry(mut state, ds_entry, origin_va, dg, dat, msg, data_va)
+    }
+    if dg == DG_CONTROL {
+        return tw_source_manager_handler(mut state, origin_va, dat, msg, data_va)
+    }
+    state.twain.tw_cc = TWCC_BADPROTOCOL
+    TWRC_FAILURE
+}

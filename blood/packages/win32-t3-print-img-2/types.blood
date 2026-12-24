@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/// Dispatch band constants, canonical DLL keys, internal COM/callback vtable
+/// slot layout, standard Win32/COM error codes, and Win64 argument/result ABI
+/// structures for `win32_t3_print_img_2` (slot `0x92`).
+namespace win32_t3_print_img_2
+
+// ---------------------------------------------------------------------------
+// Package ABI & dispatch band layout (slot 0x92, 16 MiB band)
+// ---------------------------------------------------------------------------
+
+pub const ABI_VERSION: u32 = 1u32
+
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_9200_0000u64
+pub const DISPATCH_STRIDE: u64 = 16u64
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_9300_0000u64
+
+pub const EXPORT_COUNT: u64 = 296u64
+pub const FIXED_ORDINAL_COUNT: u64 = 34u64
+pub const ORDINAL_FORWARD_COUNT: u64 = 2u64
+pub const ORDINAL_ONLY_COUNT: u64 = 0u64
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+pub const FORWARD_COUNT: u64 = 2u64
+pub const XMM_EXPORT_COUNT: u64 = 3u64
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Base VA of internal COM vtable and callback dispatch tokens (stride `16`).
+pub const COM_VTABLE_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
+/// Total internal COM vtable and callback dispatch token slots.
+pub const COM_VTABLE_COUNT: u64 = 171u64
+/// Exclusive upper bound of internal COM vtable and callback dispatch tokens.
+pub const COM_VTABLE_END: u64 = COM_VTABLE_BASE + (COM_VTABLE_COUNT * DISPATCH_STRIDE)
+
+/// Win64 stack argument offset at `InterpStop.HostCall` (`[RSP]` = shadow space).
+pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20u64
+/// Win64 stack argument offset on raw callee entry (`[RSP]` = return address).
+pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28u64
+
+// ---------------------------------------------------------------------------
+// Canonical DLL keys (matching `port_manifest.dll_map.canonical_dll` & TSV)
+// ---------------------------------------------------------------------------
+
+pub const DLL_COLORCNV: str = "colorcnv.dll"
+pub const DLL_LOCALUI: str = "localui.dll"
+pub const DLL_NTPRINT: str = "ntprint.dll"
+pub const DLL_PHOTOMETADATAHANDLER: str = "photometadatahandler.dll"
+pub const DLL_TWAINDSM: str = "twaindsm.dll"
+pub const DLL_WIASERVC: str = "wiaservc.dll"
+pub const DLL_WINPRINT: str = "winprint.dll"
+pub const DLL_WINSPOOL: str = "winspool_drv.dll"
+pub const DLL_WMPHOTO: str = "wmphoto.dll"
+
+/// PE-facing alias names folded by `port_manifest.dll_map.canonical_dll`.
+pub const PE_ALIAS_WINSPOOL: str = "winspool.drv"
+pub const PE_ALIAS_TWAIN_32: str = "twain_32.dll"
+
+/// Canonical DLL names owned by this slice that are not yet present in
+/// `port-runner/bands.blood`'s `BUILTIN_DLL_NAMES` (162 entries; `winspool.drv`
+/// and `winspool_drv.dll` are already listed).
+pub const NEW_BUILTIN_DLL_NAMES: [str; 8] = [
+    "colorcnv.dll"
+    "localui.dll"
+    "ntprint.dll"
+    "photometadatahandler.dll"
+    "twaindsm.dll"
+    "wiaservc.dll"
+    "winprint.dll"
+    "wmphoto.dll"
+]
+
+/// Optional PE-facing alias not yet listed in `BUILTIN_DLL_NAMES` (`twain_32.dll`
+/// maps to `twaindsm.dll` via `port_manifest.dll_map.canonical_dll`).
+pub const NEW_BUILTIN_DLL_ALIASES: [str; 1] = ["twain_32.dll"]
+
+// Per-DLL dense export ranges inside `0..296`
+pub const RANGE_COLORCNV_START: u64 = 0u64
+pub const RANGE_LOCALUI_START: u64 = 4u64
+pub const RANGE_NTPRINT_START: u64 = 5u64
+pub const RANGE_PHOTO_START: u64 = 40u64
+pub const RANGE_TWAIN_START: u64 = 44u64
+pub const RANGE_WIA_START: u64 = 45u64
+pub const RANGE_WINPRINT_START: u64 = 104u64
+pub const RANGE_WINSPOOL_START: u64 = 111u64
+pub const RANGE_WMPHOTO_START: u64 = 292u64
+
+/// Dense slot ID for `twaindsm.dll!DSM_Entry` (fixed ordinal `@1`).
+pub const SLOT_DSM_ENTRY: u32 = 44u32
+
+// ---------------------------------------------------------------------------
+// Internal callback & COM vtable token slot bases (relative to COM_VTABLE_BASE / 16)
+// ---------------------------------------------------------------------------
+
+// localui.dll MONITORUI callbacks (3 slots)
+priv const VT_LOCALUI_BASE: u64 = 0u64
+// twaindsm.dll TW_ENTRYPOINT memory callbacks (4 slots)
+priv const VT_TWAIN_MEM_BASE: u64 = 3u64
+// photometadatahandler.dll (5 + 8 + 4 = 17 slots)
+priv const VT_PHOTO_CF_BASE: u64 = 7u64
+priv const VT_PHOTO_PS_BASE: u64 = 12u64
+priv const VT_PHOTO_INIT_BASE: u64 = 20u64
+// wmphoto.dll (5 + 14 + 11 + 13 = 43 slots)
+priv const VT_WMP_CF_BASE: u64 = 24u64
+priv const VT_WMP_DEC_BASE: u64 = 29u64
+priv const VT_WMP_FRM_BASE: u64 = 43u64
+priv const VT_WMP_ENC_BASE: u64 = 54u64
+// wiaservc.dll (5 + 8 + 12 + 11 = 36 slots)
+priv const VT_WIA_CF_BASE: u64 = 67u64
+priv const VT_WIA_ENUM_BASE: u64 = 72u64
+priv const VT_WIA_MGR_BASE: u64 = 80u64
+priv const VT_WIA_MGR2_BASE: u64 = 92u64
+// colorcnv.dll (5 + 24 + 26 + 8 + 5 = 68 slots)
+priv const VT_CC_CF_BASE: u64 = 103u64
+priv const VT_CC_DMO_BASE: u64 = 108u64
+priv const VT_CC_MFT_BASE: u64 = 132u64
+priv const VT_CC_PS_BASE: u64 = 158u64
+priv const VT_CC_BAG_BASE: u64 = 166u64
+
+// Sealed PROT_READ page holding 171 * 8 = 1,368 B of vtable entries + 32 B MONITORUI.
+priv const VTBL_PAGE_BYTES: u64 = 0x4000u64
+priv const MONITORUI_PAGE_OFFSET: u64 = COM_VTABLE_COUNT * 8u64
+
+// ---------------------------------------------------------------------------
+// Standard HRESULTs, Win32 & Spooler error codes, COM IIDs
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = 0i32
+pub const WIN32_TRUE: i32 = 1i32
+pub const INVALID_HANDLE_VALUE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+
+pub const STG_E_ACCESSDENIED: i32 = -0x7FFC_FFFB // 0x8003_0005
+pub const CLASS_E_NOAGGREGATION: i32 = -0x7FFB_FEF0 // 0x8004_0110
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = -0x7FFB_FEEF // 0x8004_0111
+
+pub const ERROR_SUCCESS: u32 = 0u32
+pub const ERROR_FILE_NOT_FOUND: u32 = win32_abi_core.ERROR_FILE_NOT_FOUND
+pub const ERROR_PATH_NOT_FOUND: u32 = win32_abi_core.ERROR_PATH_NOT_FOUND
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_BAD_NETPATH: u32 = 53u32
+pub const ERROR_FILE_EXISTS: u32 = win32_abi_core.ERROR_FILE_EXISTS
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+pub const ERROR_INVALID_NAME: u32 = win32_abi_core.ERROR_INVALID_NAME
+pub const ERROR_INVALID_LEVEL: u32 = 124u32
+pub const ERROR_NEGATIVE_SEEK: u32 = win32_abi_core.ERROR_NEGATIVE_SEEK
+pub const ERROR_ALREADY_EXISTS: u32 = win32_abi_core.ERROR_ALREADY_EXISTS
+pub const ERROR_MORE_DATA: u32 = win32_abi_core.ERROR_MORE_DATA
+pub const ERROR_NO_MORE_ITEMS: u32 = win32_abi_core.ERROR_NO_MORE_ITEMS
+pub const ERROR_CAN_NOT_COMPLETE: u32 = 1003u32
+pub const ERROR_NOT_FOUND: u32 = win32_abi_core.ERROR_NOT_FOUND
+pub const ERROR_CANCELLED: u32 = 1223u32
+pub const ERROR_UNSUPPORTED_TYPE: u32 = 1630u32
+pub const RPC_S_SERVER_UNAVAILABLE: u32 = 1722u32
+pub const RPC_X_NULL_REF_POINTER: u32 = 1780u32
+pub const ERROR_INVALID_USER_BUFFER: u32 = 1784u32
+pub const ERROR_PRINTER_DRIVER_ALREADY_INSTALLED: u32 = 1795u32
+pub const ERROR_UNKNOWN_PORT: u32 = 1796u32
+pub const ERROR_UNKNOWN_PRINTER_DRIVER: u32 = 1797u32
+pub const ERROR_UNKNOWN_PRINTPROCESSOR: u32 = 1798u32
+pub const ERROR_INVALID_PRIORITY: u32 = 1800u32
+pub const ERROR_INVALID_PRINTER_NAME: u32 = 1801u32
+pub const ERROR_PRINTER_ALREADY_EXISTS: u32 = 1802u32
+pub const ERROR_INVALID_PRINTER_COMMAND: u32 = 1803u32
+pub const ERROR_INVALID_DATATYPE: u32 = 1804u32
+pub const ERROR_INVALID_ENVIRONMENT: u32 = 1805u32
+pub const ERROR_INVALID_FORM_NAME: u32 = 1902u32
+pub const ERROR_INVALID_FORM_SIZE: u32 = 1903u32
+pub const ERROR_INVALID_PRINTER_STATE: u32 = 1906u32
+pub const ERROR_UNKNOWN_PRINT_MONITOR: u32 = 3000u32
+pub const ERROR_SPL_NO_STARTDOC: u32 = 3003u32
+pub const ERROR_PRINT_PROCESSOR_ALREADY_INSTALLED: u32 = 3005u32
+pub const ERROR_PRINT_MONITOR_ALREADY_INSTALLED: u32 = 3006u32
+pub const ERROR_PRINTER_HAS_JOBS_QUEUED: u32 = 3009u32
+pub const ERROR_PRINTER_NOT_FOUND: u32 = 3012u32
+pub const ERROR_DI_DO_DEFAULT: u32 = 0xE000_020Eu32
+pub const ERR_CPSUI_GETLASTERROR: i32 = -1i32
+
+// Standard COM IIDs
+pub const IID_IUNKNOWN: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_0000u32
+    data2: 0x0000u16
+    data3: 0x0000u16
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_ICLASSFACTORY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_0001u32
+    data2: 0x0000u16
+    data3: 0x0000u16
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IPROPERTYSTORE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x886D_8EEBu32
+    data2: 0x8CF2u16
+    data3: 0x4446u16
+    data4: [0x8Du8, 0x02u8, 0xCDu8, 0xBAu8, 0x1Du8, 0xBDu8, 0xCFu8, 0x99u8]
+}
+pub const IID_IPROPERTYBAG: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x5527_2A00u32
+    data2: 0x42CBu16
+    data3: 0x11CEu16
+    data4: [0x81u8, 0x35u8, 0x00u8, 0xAAu8, 0x00u8, 0x4Bu8, 0xB8u8, 0x51u8]
+}
+
+// ---------------------------------------------------------------------------
+// Public errors, export descriptors, and Win64 argument/result frames
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+@derive(Eq, Show)
+pub struct PrintImg2DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+@derive(Eq, Show)
+pub struct PrintImg2ForwardExport {
+    pub dll: str
+    pub ordinal: u16
+    pub target_dll: str
+    pub target_name: str
+}
+
+/// Distinguishes a host-handled allocation (`0` = OOM) from an unwired host.
+@derive(Copy, Eq, Show)
+pub enum HostPtrResult {
+    Handled(u64)
+    Unavailable
+}
+
+/// Printer entry returned by `PrintImg2Host.discover_host_printers` (e.g. CUPS).
+@derive(Eq, Show)
+pub struct HostPrinterInfo {
+    pub name: str
+    pub comment: str
+    pub location: str
+    pub is_default: bool
+}
+
+/// 20-byte Win32 `PROPERTYKEY` (`fmtid` + `pid`).
+@derive(Copy, Eq, Hash, Show)
+pub struct PropertyKey {
+    pub fmtid: port_bytes.Guid
+    pub pid: u32
+}
+
+/// 24-byte raw `PROPVARIANT` header + payload words.
+@derive(Copy, Default, Eq, Show)
+pub struct PropVariantRaw {
+    pub vt: u16 = 0u16
+    pub w_reserved1: u16 = 0u16
+    pub w_reserved2: u16 = 0u16
+    pub w_reserved3: u16 = 0u16
+    pub val1: u64 = 0u64
+    pub val2: u64 = 0u64
+}
+
+/// Win64 integer/pointer arguments (`rcx`, `rdx`, `r8`, `r9`, and stack arg base).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    let rsp = ctx.gpr[win32_abi_core.RSP]
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        stack_args_va: sva
+    }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFFu64).to_u16()
+}
+
+/// Win64 scalar XMM register low 64-bit lanes (`xmm0..xmm3`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64XmmArgs {
+    pub xmm0: u64 = 0u64
+    pub xmm1: u64 = 0u64
+    pub xmm2: u64 = 0u64
+    pub xmm3: u64 = 0u64
+}
+
+pub fn Win64XmmArgs.new(xmm0: u64, xmm1: u64, xmm2: u64, xmm3: u64) -> Win64XmmArgs {
+    Win64XmmArgs { xmm0, xmm1, xmm2, xmm3 }
+}
+
+pub fn Win64XmmArgs.from_context(ctx: win32_abi_core.Context) -> Win64XmmArgs {
+    let base = win32_abi_core.CTX_FLT_SAVE_XMM_OFFSET
+    Win64XmmArgs {
+        xmm0: std.bytes.load_u64_le(ctx.flt_save, base)
+        xmm1: std.bytes.load_u64_le(ctx.flt_save, base + 16u64)
+        xmm2: std.bytes.load_u64_le(ctx.flt_save, base + 32u64)
+        xmm3: std.bytes.load_u64_le(ctx.flt_save, base + 48u64)
+    }
+}
+
+/// Dispatch result carrying `rax` and optional scalar `xmm0` return lane.
+@derive(Copy, Default, Eq, Show)
+pub struct DispatchResult {
+    pub rax: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub returns_xmm0: bool = false
+}
+
+priv fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn hresult_to_rax(hr: i32) -> u64 {
+    hr.cast_unsigned().to_u64()
+}
+
+priv fn bool_to_rax(v: i32) -> u64 {
+    v.cast_unsigned().to_u64()
+}
+
+priv fn i32_to_rax(v: i32) -> u64 {
+    v.cast_unsigned().to_u64()
+}

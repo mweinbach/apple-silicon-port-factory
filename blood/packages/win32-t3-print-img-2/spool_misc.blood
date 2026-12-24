@@ -1,0 +1,734 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/winspool_drv.rs
+// (Ported from Wine 11.23 dlls/winspool.drv/; LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `winspool_drv.dll` DEVMODE conversion, `DocumentProperties*`,
+/// `DeviceCapabilities*`, `XcvDataW`, change notifications, `StartDocDlg*`,
+/// PrinterIC, connections, `Perf*`, legacy 16-bit wrappers, and fixed-ordinal
+/// (`100..103`, `205..232`) exports.
+namespace win32_t3_print_img_2
+
+priv fn spool_convert_ansi_dm_to_unicode(dm_in: u64, dm_out: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(t) = read_devmode_a_as_w(dm_in) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if dm_out == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    write_devmode_unaligned(dm_out, t.0, true)
+    if t.2 > 0u16 {
+        let _ = guest_copy(dm_out + DEVMODEW_SIZE, dm_in + t.1.to_u64(), t.2.to_u64())
+    }
+    WIN32_TRUE
+}
+
+priv fn spool_convert_unicode_dm_to_ansi(dm_in: u64, dm_out: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(w) = read_devmode_w_unaligned(dm_in) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if dm_out == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    write_devmode_unaligned(dm_out, w, false)
+    if w.driver_extra > 0u16 {
+        let _ = guest_copy(dm_out + DEVMODEA_SIZE, dm_in + w.size.to_u64(), w.driver_extra.to_u64())
+    }
+    WIN32_TRUE
+}
+
+priv fn spool_document_properties(
+    mut state: PrintImg2State,
+    _hwnd: u64,
+    printer: u64,
+    device_name_va: u64,
+    dm_out_va: u64,
+    dm_in_va: u64,
+    mode: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    ensure_spooler_init(mut state)
+    let target_name: Option<str> = if printer != 0u64 {
+        match spool_find_handle_idx(state.spool, printer) {
+            .Some(hi) => match state.spool.handles[hi].kind {
+                .Printer { printer_name, .. } => .Some(printer_name.clone())
+                _ => .None
+            }
+            .None => .None
+        }
+    } else {
+        read_str_nonempty(device_name_va, MAX_GUEST_STR, wide)
+    }
+    let .Some(pname) = target_name else { return -1i32 }
+    let dm = match spool_find_printer_idx(state.spool, pname) {
+        .Some(pi) => state.spool.printers[pi].devmode
+        .None => default_devmode_w(pname)
+    }
+    if mode == 0u32 || (dm_out_va == 0u64 && (mode & (DM_IN_BUFFER | DM_OUT_DEFAULT | DM_IN_PROMPT)) == 0u32) {
+        return (if wide { DEVMODEW_SIZE } else { DEVMODEA_SIZE }).to_i32()
+    }
+    if (mode & DM_IN_BUFFER) != 0u32 {
+        if read_devmode_opt(dm_in_va, wide) is .Some(in_dm) {
+            dm = merge_devmode_w(dm, in_dm)
+        }
+    }
+    if (mode & DM_OUT_DEFAULT) != 0u32 {
+        if spool_find_printer_idx(state.spool, pname) is .Some(pi) {
+            state.spool.printers[pi].devmode = dm
+        }
+    }
+    if (mode & DM_OUT_BUFFER) != 0u32 && dm_out_va != 0u64 {
+        write_devmode_unaligned(dm_out_va, dm, wide)
+    }
+    1i32 // IDOK
+}
+
+priv fn spool_advanced_document_properties(
+    mut state: PrintImg2State,
+    hwnd: u64,
+    printer: u64,
+    device_name_va: u64,
+    dm_out_va: u64,
+    dm_in_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    let mode = DM_OUT_BUFFER | (if dm_in_va != 0u64 { DM_IN_BUFFER } else { 0u32 })
+    spool_document_properties(mut state, hwnd, printer, device_name_va, dm_out_va, dm_in_va, mode, wide)
+}
+
+priv fn spool_ext_device_mode(
+    mut state: PrintImg2State,
+    hwnd: u64,
+    dm_out_va: u64,
+    dev_va: u64,
+    dm_in_va: u64,
+    mode: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    spool_document_properties(mut state, hwnd, 0u64, dev_va, dm_out_va, dm_in_va, mode, false)
+}
+
+priv fn spool_device_mode(
+    mut state: PrintImg2State,
+    hwnd: u64,
+    _hinst: u64,
+    dev_va: u64,
+    _port_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    spool_ext_device_mode(mut state, hwnd, 0u64, dev_va, 0u64, DM_IN_PROMPT | DM_OUT_DEFAULT)
+}
+
+priv fn spool_advanced_setup_dialog(
+    mut state: PrintImg2State,
+    hwnd: u64,
+    _hinst: u64,
+    dm_in_va: u64,
+    dm_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    let mode = DM_OUT_BUFFER | (if dm_in_va != 0u64 { DM_IN_BUFFER } else { 0u32 })
+    spool_document_properties(mut state, hwnd, 0u64, 0u64, dm_out_va, dm_in_va, mode, false)
+}
+
+priv fn write_cap_str_slot(output: u64, idx: u64, stride_chars: u64, text: str, wide: bool) needs {
+    port_guest_mem.GuestMemSys
+} {
+    if wide {
+        write_wide_fixed(output + idx * stride_chars * 2u64, stride_chars, text)
+    } else {
+        write_ansi_fixed(output + idx * stride_chars, stride_chars, text)
+    }
+}
+
+priv fn spool_device_capabilities_core(
+    mut state: PrintImg2State,
+    device_va: u64,
+    cap: u16,
+    output: u64,
+    devmode_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    ensure_spooler_init(mut state)
+    let .Some(dev_name) = read_str_nonempty(device_va, MAX_GUEST_STR, wide) else {
+        set_last_error(ERROR_INVALID_PRINTER_NAME)
+        return -1i32
+    }
+    let .Some(pi) = spool_find_printer_idx(state.spool, dev_name) else {
+        set_last_error(ERROR_INVALID_PRINTER_NAME)
+        return -1i32
+    }
+    let dm = state.spool.printers[pi].devmode
+    if read_devmode_opt(devmode_va, wide) is .Some(in_dm) {
+        dm = merge_devmode_w(dm, in_dm)
+    }
+    match cap {
+        1u16 => dm.fields.cast_signed() // DC_FIELDS
+        2u16 => { // DC_PAPERS
+            if output != 0u64 {
+                for i in 0u64..8u64 {
+                    let _ = guest_wr_u16(output + i * 2u64, i16_to_u16(SUPPORTED_PAPERS[i].id))
+                }
+            }
+            8i32
+        }
+        3u16 => { // DC_PAPERSIZE
+            if output != 0u64 {
+                for i in 0u64..8u64 {
+                    let _ = guest_wr_u32(output + i * 8u64, SUPPORTED_PAPERS[i].w_tenth_mm.cast_unsigned())
+                    let _ = guest_wr_u32(output + i * 8u64 + 4u64, SUPPORTED_PAPERS[i].h_tenth_mm.cast_unsigned())
+                }
+            }
+            8i32
+        }
+        16u16 => { // DC_PAPERNAMES
+            if output != 0u64 {
+                for i in 0u64..8u64 {
+                    write_cap_str_slot(output, i, 64u64, SUPPORTED_PAPERS[i].name, wide)
+                }
+            }
+            8i32
+        }
+        4u16 => ((1000u32 << 16u32) | 1000u32).cast_signed() // DC_MINEXTENT
+        5u16 => ((4200u32 << 16u32) | 2970u32).cast_signed() // DC_MAXEXTENT
+        6u16 => { // DC_BINS
+            if output != 0u64 {
+                for i in 0u64..3u64 {
+                    let _ = guest_wr_u16(output + i * 2u64, i16_to_u16(SUPPORTED_BINS[i].0))
+                }
+            }
+            3i32
+        }
+        12u16 => { // DC_BINNAMES
+            if output != 0u64 {
+                for i in 0u64..3u64 {
+                    write_cap_str_slot(output, i, 24u64, SUPPORTED_BINS[i].1, wide)
+                }
+            }
+            3i32
+        }
+        7u16 => 0i32 // DC_DUPLEX
+        8u16 => (if wide { DEVMODEW_SIZE } else { DEVMODEA_SIZE }).to_i32() // DC_SIZE
+        9u16 => 0i32 // DC_EXTRA
+        10u16 => DM_SPECVERSION.to_i32() // DC_VERSION
+        11u16 => dm.driver_version.to_i32() // DC_DRIVER
+        13u16 => { // DC_ENUMRESOLUTIONS
+            if output != 0u64 {
+                for i in 0u64..2u64 {
+                    let _ = guest_wr_u32(output + i * 8u64, SUPPORTED_RESOLUTIONS[i].0.cast_unsigned())
+                    let _ = guest_wr_u32(output + i * 8u64 + 4u64, SUPPORTED_RESOLUTIONS[i].1.cast_unsigned())
+                }
+            }
+            2i32
+        }
+        14u16 => 0i32 // DC_FILEDEPENDENCIES
+        15u16 => DCTT_DOWNLOAD // DC_TRUETYPE
+        17u16 => 90i32 // DC_ORIENTATION
+        18u16 => 9999i32 // DC_COPIES
+        19u16 => 0i32 // DC_BINADJUST
+        20u16 => 1i32 // DC_EMF_COMPLIANT
+        21u16 => -1i32 // DC_DATATYPE_PRODUCED
+        22u16 => 1i32 // DC_COLLATE
+        23u16 | 24u16 => -1i32 // DC_MANUFACTURER | DC_MODEL
+        25u16 => { // DC_PERSONALITY
+            if output != 0u64 {
+                write_cap_str_slot(output, 0u64, 32u64, "PDF", wide)
+            }
+            1i32
+        }
+        26u16 | 31u16 => 24i32 // DC_PRINTRATE | DC_PRINTRATEPPM
+        27u16 => PRINTRATEUNIT_PPM // DC_PRINTRATEUNIT
+        28u16 => 65536i32 // DC_PRINTERMEM
+        29u16 => { // DC_MEDIAREADY
+            if output != 0u64 {
+                write_cap_str_slot(output, 0u64, 64u64, "Letter", wide)
+            }
+            1i32
+        }
+        30u16 => 0i32 // DC_STAPLE
+        32u16 => 1i32 // DC_COLORDEVICE
+        33u16 => { // DC_NUP
+            if output != 0u64 { let _ = guest_wr_u32(output, 1u32) }
+            1i32
+        }
+        35u16 => { // DC_MEDIATYPES
+            if output != 0u64 {
+                for i in 0u64..3u64 {
+                    let _ = guest_wr_u32(output + i * 4u64, SUPPORTED_MEDIA_TYPES[i].0)
+                }
+            }
+            3i32
+        }
+        34u16 => { // DC_MEDIATYPENAMES
+            if output != 0u64 {
+                for i in 0u64..3u64 {
+                    write_cap_str_slot(output, i, 64u64, SUPPORTED_MEDIA_TYPES[i].1, wide)
+                }
+            }
+            3i32
+        }
+        _ => -1i32
+    }
+}
+
+priv fn spool_device_capabilities_w(
+    mut state: PrintImg2State,
+    device_va: u64,
+    _port_va: u64,
+    cap: u16,
+    output: u64,
+    devmode_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    spool_device_capabilities_core(mut state, device_va, cap, output, devmode_va, true)
+}
+
+priv fn spool_device_capabilities_a(
+    mut state: PrintImg2State,
+    device_va: u64,
+    _port_va: u64,
+    cap: u16,
+    output: u64,
+    devmode_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    spool_device_capabilities_core(mut state, device_va, cap, output, devmode_va, false)
+}
+
+// ---------------------------------------------------------------------------
+// XcvDataW
+// ---------------------------------------------------------------------------
+
+priv fn spool_xcv_data_core(
+    mut state: PrintImg2State,
+    cmd: str,
+    input_data: u64,
+    cb_input: u32,
+    output_data: u64,
+    cb_output: u32,
+    pcb_needed: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    ensure_spooler_init(mut state)
+    if cmd == "MonitorUI" {
+        let ui_bytes = win32_rt_base.utf8_to_utf16le_z("localui.dll")
+        let needed = ui_bytes.len().to_u32()
+        if pcb_needed != 0u64 { let _ = guest_wr_u32(pcb_needed, needed) }
+        if output_data == 0u64 || cb_output < needed { return ERROR_INSUFFICIENT_BUFFER }
+        let _ = guest_write_bytes(output_data, ui_bytes.view_of())
+        return ERROR_SUCCESS
+    }
+    if cmd == "AddPort" {
+        if input_data == 0u64 || cb_input < 2u32 { return ERROR_INVALID_PARAMETER }
+        let port = read_wide_z(input_data, (cb_input / 2u32).to_u64())
+        if port.is_empty() { return ERROR_INVALID_PARAMETER }
+        if spool_find_port_idx(state.spool, port).is_some() { return ERROR_ALREADY_EXISTS }
+        state.spool.ports.push(PortRecord {
+            name: move port
+            monitor_name: LOCAL_MONITOR_NAME
+            description: LOCAL_PORT_DESC
+            port_type: PORT_TYPE_WRITE
+        })
+        return ERROR_SUCCESS
+    }
+    if cmd == "DeletePort" {
+        if input_data == 0u64 || cb_input < 2u32 { return ERROR_INVALID_PARAMETER }
+        let port = read_wide_z(input_data, (cb_input / 2u32).to_u64())
+        let before = state.spool.ports.len()
+        state.spool.ports.retain { p => !eq_ci(p.name, port) }
+        if state.spool.ports.len() == before { return ERROR_FILE_NOT_FOUND }
+        return ERROR_SUCCESS
+    }
+    if cmd == "PortIsValid" {
+        if input_data == 0u64 || cb_input < 2u32 { return ERROR_INVALID_NAME }
+        let port = read_wide_z(input_data, (cb_input / 2u32).to_u64())
+        if port.is_empty() { return ERROR_INVALID_NAME }
+        let upper = to_ascii_upper(port)
+        if upper.starts_with("LPT")
+            || upper.starts_with("COM")
+            || upper == "FILE:"
+            || upper == "NUL:"
+            || upper == "PORTPROMPT:"
+            || upper.starts_with("CUPS:")
+            || upper.starts_with("LPR:")
+            || port.starts_with("/")
+            || port.starts_with("|")
+        {
+            return ERROR_SUCCESS
+        }
+        if PrintImg2Host.vfs_path_or_parent_exists(port) {
+            return ERROR_SUCCESS
+        }
+        return ERROR_PATH_NOT_FOUND
+    }
+    if cmd == "GetTransmissionRetryTimeout" {
+        if pcb_needed != 0u64 { let _ = guest_wr_u32(pcb_needed, 4u32) }
+        if output_data == 0u64 || cb_output < 4u32 { return ERROR_INSUFFICIENT_BUFFER }
+        let _ = guest_wr_u32(output_data, state.spool.transmission_retry_timeout)
+        return ERROR_SUCCESS
+    }
+    if cmd == "ConfigureLPTPortCommandOK" {
+        if input_data == 0u64 || cb_input < 2u32 { return ERROR_INVALID_PARAMETER }
+        let s = read_wide_z(input_data, (cb_input / 2u32).to_u64())
+        let v = std.num.parse_u64(s.trim()) catch {
+            std.Malformed { .. } => return ERROR_INVALID_PARAMETER
+            std.Overflow { .. } => return ERROR_INVALID_PARAMETER
+        }
+        if v > std.u32.MAX.to_u64() { return ERROR_INVALID_PARAMETER }
+        state.spool.transmission_retry_timeout = v.to_u32()
+        return ERROR_SUCCESS
+    }
+    ERROR_INVALID_PARAMETER
+}
+
+priv fn spool_xcv_data_w(
+    mut state: PrintImg2State,
+    h_xcv: u64,
+    data_name_va: u64,
+    input_data: u64,
+    cb_input: u32,
+    output_data: u64,
+    cb_output: u32,
+    pcb_needed: u64,
+    pdw_status: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    ensure_spooler_init(mut state)
+    if data_name_va == 0u64 || pdw_status == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let is_xcv = match spool_find_handle_idx(state.spool, h_xcv) {
+        .Some(hi) => state.spool.handles[hi].kind is .Xcv { .. }
+        .None => false
+    }
+    if !is_xcv {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let cmd = read_wide_z(data_name_va, MAX_GUEST_STR)
+    let status = spool_xcv_data_core(mut state, cmd, input_data, cb_input, output_data, cb_output, pcb_needed)
+    let _ = guest_wr_u32(pdw_status, status)
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Change Notifications, StartDocDlg, PrinterIC, Connections, Perf & Ordinals
+// ---------------------------------------------------------------------------
+
+priv fn spool_find_first_change_notify(mut state: PrintImg2State, printer: u64, flags: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys, PrintImg2Host
+} {
+    ensure_spooler_init(mut state)
+    if spool_find_handle_idx(state.spool, printer).is_none() {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return INVALID_HANDLE_VALUE
+    }
+    let .Some(h) = PrintImg2Host.create_manual_reset_event(false) else {
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return INVALID_HANDLE_VALUE
+    }
+    state.spool.notify_handles.push(ChangeNotifyEntry { handle: h, printer_handle: printer, flags })
+    h
+}
+
+priv fn spool_find_next_change_notify(
+    mut state: PrintImg2State,
+    h_change: u64,
+    pdw_change: u64,
+    pp_notify_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    ensure_spooler_init(mut state)
+    let found = for i in 0u64..state.spool.notify_handles.len() {
+        if state.spool.notify_handles[i].handle == h_change {
+            break true
+        }
+    } else { false }
+    if !found {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    PrintImg2Host.reset_event(h_change)
+    if pdw_change != 0u64 { let _ = guest_wr_u32(pdw_change, 0u32) }
+    if pp_notify_info != 0u64 {
+        let info = heap_alloc_mem(mut state, 48u64, true)
+        if info != 0u64 {
+            let _ = guest_wr_u32(info, 2u32) // Version = 2
+        }
+        let _ = guest_wr_u64(pp_notify_info, info)
+    }
+    WIN32_TRUE
+}
+
+priv fn spool_free_notify_info(mut state: PrintImg2State, info_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImg2Host
+} {
+    if info_va != 0u64 {
+        heap_free_mem(mut state, info_va)
+    }
+    WIN32_TRUE
+}
+
+priv fn spool_find_close_change_notify(mut state: PrintImg2State, h_change: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImg2Host
+} {
+    ensure_spooler_init(mut state)
+    for i in 0u64..state.spool.notify_handles.len() {
+        if state.spool.notify_handles[i].handle == h_change {
+            if (try state.spool.notify_handles.remove(i)) is .Err(_) {}
+            PrintImg2Host.close_handle(h_change)
+            return WIN32_TRUE
+        }
+    }
+    set_last_error(ERROR_INVALID_HANDLE)
+    WIN32_FALSE
+}
+
+priv fn spool_wait_for_printer_change(mut state: PrintImg2State, printer: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, PrintImg2Host
+} {
+    ensure_spooler_init(mut state)
+    if spool_find_handle_idx(state.spool, printer).is_none() {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    0x8000_0000u32 // PRINTER_CHANGE_TIMEOUT
+}
+
+priv fn spool_start_doc_dlg(
+    mut state: PrintImg2State,
+    printer: u64,
+    doc_va: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    ensure_spooler_init(mut state)
+    if doc_va == 0u64 { return 0u64 }
+    let .Some(hidx) = spool_find_handle_idx(state.spool, printer) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let pname = match state.spool.handles[hidx].kind {
+        .Printer { printer_name, .. } => printer_name.clone()
+        _ => {
+            set_last_error(ERROR_INVALID_HANDLE)
+            return 0u64
+        }
+    }
+    let port_name = match spool_find_printer_idx(state.spool, pname) {
+        .Some(pi) => state.spool.printers[pi].port_name.clone()
+        .None => ""
+    }
+    let .Some(output) = read_str_nonempty(guest_rd_u64(doc_va + 16u64) ?? 0u64, MAX_GUEST_STR, wide) else {
+        return 0u64
+    }
+    if eq_ci(output, "FILE:") || eq_ci(output, port_name) { return 0u64 }
+    if output.contains(":") && !(output.len() >= 2u64 && output.byte(1u64) == 58u8) {
+        return 0u64
+    }
+    if wide {
+        let enc = win32_rt_base.utf8_to_utf16le_z(output)
+        let mem = heap_alloc_mem(mut state, enc.len(), false)
+        if mem != 0u64 { let _ = guest_write_bytes(mem, enc.view_of()) }
+        mem
+    } else {
+        let mem = heap_alloc_mem(mut state, output.len() + 1u64, false)
+        if mem != 0u64 { write_ansi_z(mem, output.len() + 1u64, output) }
+        mem
+    }
+}
+
+priv fn spool_create_printer_ic(mut state: PrintImg2State, printer: u64, dm_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, PrintImg2Host
+} {
+    ensure_spooler_init(mut state)
+    let .Some(hidx) = spool_find_handle_idx(state.spool, printer) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let (pname, base_dm) = match state.spool.handles[hidx].kind {
+        .Printer { printer_name, devmode, .. } => (printer_name.clone(), devmode)
+        _ => {
+            set_last_error(ERROR_INVALID_HANDLE)
+            return 0u64
+        }
+    }
+    let dm = match read_devmode_w_unaligned(dm_va) {
+        .Some(in_dm) => merge_devmode_w(base_dm, in_dm)
+        .None => base_dm
+    }
+    spool_alloc_ic(mut state.spool, pname, dm)
+}
+
+priv fn spool_delete_printer_ic(mut state: PrintImg2State, h_ic: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImg2Host
+} {
+    ensure_spooler_init(mut state)
+    let .Some(idx) = spool_find_ic_idx(state.spool, h_ic) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if (try state.spool.ic_handles.remove(idx)) is .Err(_) {}
+    WIN32_TRUE
+}
+
+priv fn spool_play_gdi_script_on_ic(mut state: PrintImg2State, h_ic: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImg2Host
+} {
+    ensure_spooler_init(mut state)
+    if spool_find_ic_idx(state.spool, h_ic).is_none() {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    set_last_error(ERROR_CALL_NOT_IMPLEMENTED)
+    WIN32_FALSE
+}
+
+priv fn spool_dev_query_print(
+    mut state: PrintImg2State,
+    printer: u64,
+    dm_va: u64,
+    res_id_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    ensure_spooler_init(mut state)
+    if spool_find_handle_idx(state.spool, printer).is_none() {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if dm_va != 0u64 && !is_valid_devmode_w(dm_va, DEVMODEW_SIZE) {
+        if res_id_va != 0u64 { let _ = guest_wr_u32(res_id_va, 1u32) }
+        return WIN32_FALSE
+    }
+    if res_id_va != 0u64 { let _ = guest_wr_u32(res_id_va, 0u32) }
+    WIN32_TRUE
+}
+
+priv fn spool_printer_properties(mut state: PrintImg2State, printer: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImg2Host
+} {
+    ensure_spooler_init(mut state)
+    if spool_find_handle_idx(state.spool, printer).is_none() {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+priv fn spool_connect_to_printer_dlg() -> u64 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(ERROR_CANCELLED)
+    0u64
+}
+
+priv fn spool_check_printer_connection(
+    mut state: PrintImg2State,
+    name_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    ensure_spooler_init(mut state)
+    let .Some(s) = read_str_nonempty(name_va, MAX_GUEST_STR, wide) else {
+        set_last_error(ERROR_INVALID_PRINTER_NAME)
+        return WIN32_FALSE
+    }
+    if spool_find_printer_idx(state.spool, s).is_some() {
+        return WIN32_TRUE
+    }
+    set_last_error(ERROR_INVALID_PRINTER_NAME)
+    WIN32_FALSE
+}
+
+priv fn spool_get_spool_file_handle(mut state: PrintImg2State, printer: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, PrintImg2Host
+} {
+    ensure_spooler_init(mut state)
+    if spool_find_handle_idx(state.spool, printer).is_none() {
+        set_last_error(ERROR_INVALID_HANDLE)
+    } else {
+        set_last_error(ERROR_NOT_SUPPORTED)
+    }
+    INVALID_HANDLE_VALUE
+}
+
+priv fn spool_perf_collect(size_va: u64, obj_count_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if size_va != 0u64 { let _ = guest_wr_u32(size_va, 0u32) }
+    if obj_count_va != 0u64 { let _ = guest_wr_u32(obj_count_va, 0u32) }
+    ERROR_SUCCESS
+}
+
+priv fn spool_fail_not_supported() -> i32 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(ERROR_NOT_SUPPORTED)
+    WIN32_FALSE
+}
+
+priv fn spool_null_not_supported() -> u64 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(ERROR_NOT_SUPPORTED)
+    0u64
+}
+
+priv fn spool_cluster_spl_open(ph_spooler: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    guest_wr_null_out(ph_spooler)
+    spool_fail_not_supported()
+}
+
+priv fn spool_read_printer_alloc(
+    mut state: PrintImg2State,
+    printer: u64,
+    pp_buf: u64,
+    cb_buf: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    if pp_buf == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let req = if cb_buf == 0u32 { 1u64 } else { cb_buf.to_u64() }
+    let buf = heap_alloc_mem(mut state, req, true)
+    if buf == 0u64 {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return WIN32_FALSE
+    }
+    match spool_read_chunk(mut state, printer, cb_buf) {
+        .Ok(chunk) => {
+            if !chunk.is_empty() { let _ = guest_write_bytes(buf, chunk.view_of()) }
+            let _ = guest_wr_u64(pp_buf, buf)
+            WIN32_TRUE
+        }
+        .Err(e) => {
+            heap_free_mem(mut state, buf)
+            guest_wr_null_out(pp_buf)
+            set_last_error(e)
+            WIN32_FALSE
+        }
+    }
+}
+
+priv fn spool_enum_per_machine_connections(pcb_needed: u64, pc_returned: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if pcb_needed != 0u64 { let _ = guest_wr_u32(pcb_needed, 0u32) }
+    if pc_returned != 0u64 { let _ = guest_wr_u32(pc_returned, 0u32) }
+    WIN32_TRUE
+}
+
+priv fn spool_call_common_property_sheet_ui(
+    hwnd: u64,
+    callback: u64,
+    lparam: u64,
+    result_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    match PrintImg2Host.common_property_sheet_ui(hwnd, callback, lparam, result_va) {
+        .Some(v) => v
+        .None => {
+            set_last_error(ERROR_NOT_SUPPORTED)
+            ERR_CPSUI_GETLASTERROR
+        }
+    }
+}
+
+priv fn spool_send_recv_bidi_data(pp_res: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_wr_null_out(pp_res)
+    ERROR_NOT_SUPPORTED
+}
+
+priv fn spool_print_ui_create_instance(ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    guest_wr_null_out(ppv)
+    E_NOINTERFACE
+}

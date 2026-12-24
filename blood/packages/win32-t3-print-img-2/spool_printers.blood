@@ -1,0 +1,1351 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/winspool_drv.rs
+// (Ported from Wine 11.23 dlls/winspool.drv/; LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `winspool_drv.dll` printer lifecycle (`OpenPrinter*`, `ClosePrinter`,
+/// `ResetPrinter*`, `Get/SetDefaultPrinter*`, `Enum/Get/Set/Add/DeletePrinter`)
+/// and print-job operations (`StartDoc/StartPage/Write/EndPage/EndDoc/Abort`,
+/// `Read/Seek`, `AddJob/ScheduleJob`, `Enum/Get/SetJob`).
+namespace win32_t3_print_img_2
+
+priv fn open_printer_core(
+    mut state: PrintImg2State,
+    name: Option<str>,
+    default_datatype: Option<str>,
+    default_devmode: Option<DevModeW>,
+    desired_access: u32,
+) -> Result<u64, u32> needs { PrintImg2Host } {
+    ensure_spooler_init(mut state)
+    let .Some(raw_name) = name else {
+        return .Ok(spool_alloc_handle(mut state.spool, .Server))
+    }
+    if raw_name.is_empty() {
+        return .Ok(spool_alloc_handle(mut state.spool, .Server))
+    }
+    let trimmed = raw_name.trim_start()
+    if str_strip_prefix(trimmed, ",XcvMonitor ") is .Some(rest) {
+        let mon = rest.trim()
+        if mon.is_empty() || spool_find_monitor_idx(state.spool, mon).is_none() {
+            return .Err(ERROR_INVALID_PRINTER_NAME)
+        }
+        return .Ok(spool_alloc_handle(mut state.spool, .Xcv {
+            target: move mon
+            is_monitor: true
+            granted_access: desired_access
+        }))
+    }
+    if str_strip_prefix(trimmed, ",XcvPort ") is .Some(rest) {
+        let port = rest.trim()
+        if port.is_empty() || spool_find_port_idx(state.spool, port).is_none() {
+            return .Err(ERROR_INVALID_PRINTER_NAME)
+        }
+        return .Ok(spool_alloc_handle(mut state.spool, .Xcv {
+            target: move port
+            is_monitor: false
+            granted_access: desired_access
+        }))
+    }
+    if str_split_once(trimmed, ",XcvMonitor ") is .Some(pair) {
+        if validate_server_name(.Some(pair.0)) is .Err(_) {
+            return .Err(ERROR_INVALID_PRINTER_NAME)
+        }
+        let mon = pair.1.trim()
+        if mon.is_empty() || spool_find_monitor_idx(state.spool, mon).is_none() {
+            return .Err(ERROR_INVALID_PRINTER_NAME)
+        }
+        return .Ok(spool_alloc_handle(mut state.spool, .Xcv {
+            target: move mon
+            is_monitor: true
+            granted_access: desired_access
+        }))
+    }
+    if str_split_once(trimmed, ",XcvPort ") is .Some(pair) {
+        if validate_server_name(.Some(pair.0)) is .Err(_) {
+            return .Err(ERROR_INVALID_PRINTER_NAME)
+        }
+        let port = pair.1.trim()
+        if port.is_empty() || spool_find_port_idx(state.spool, port).is_none() {
+            return .Err(ERROR_INVALID_PRINTER_NAME)
+        }
+        return .Ok(spool_alloc_handle(mut state.spool, .Xcv {
+            target: move port
+            is_monitor: false
+            granted_access: desired_access
+        }))
+    }
+    if str_split_once(raw_name, ",Job ") is .Some(pair) {
+        let jid_u64 = std.num.parse_u64(pair.1.trim()) catch { _ => return .Err(ERROR_INVALID_PRINTER_NAME) }
+        if jid_u64 > std.u32.MAX.to_u64() { return .Err(ERROR_INVALID_PRINTER_NAME) }
+        let job_id = jid_u64.to_u32()
+        let stripped = strip_local_server_prefix(pair.0)
+        for i in 0u64..state.spool.jobs.len() {
+            if state.spool.jobs[i].id == job_id && (pair.0.is_empty() || eq_ci(state.spool.jobs[i].printer_name, stripped)) {
+                return .Ok(spool_alloc_handle(mut state.spool, .Job {
+                    printer_name: move stripped
+                    job_id
+                    cursor: 0u64
+                }))
+            }
+        }
+        return .Err(ERROR_INVALID_PRINTER_NAME)
+    }
+    if raw_name.starts_with("\\\\") && !raw_name[2u64..raw_name.len()].contains("\\") {
+        if validate_server_name(.Some(raw_name.clone())) is .Err(e) {
+            return .Err(e)
+        }
+        return .Ok(spool_alloc_handle(mut state.spool, .Server))
+    }
+    if spool_find_printer_idx(state.spool, raw_name) is .Some(pidx) {
+        let dm = state.spool.printers[pidx].devmode
+        if default_devmode is .Some(in_dm) {
+            dm = merge_devmode_w(dm, in_dm)
+        }
+        let dt = match default_datatype {
+            .Some(s) if !s.is_empty() => s.clone()
+            _ => state.spool.printers[pidx].datatype.clone()
+        }
+        let pname = state.spool.printers[pidx].name.clone()
+        return .Ok(spool_alloc_handle(mut state.spool, .Printer {
+            printer_name: move pname
+            datatype: move dt
+            devmode: dm
+            active_job: .None
+        }))
+    }
+    if spool_find_port_idx(state.spool, raw_name) is .Some(port_idx) {
+        let pname = state.spool.ports[port_idx].name.clone()
+        return .Ok(spool_alloc_handle(mut state.spool, .Port {
+            port_name: move pname
+            active_output: .None
+            buffer: []
+        }))
+    }
+    .Err(ERROR_INVALID_PRINTER_NAME)
+}
+
+priv fn spool_open_printer2(
+    mut state: PrintImg2State,
+    name_va: u64,
+    out_printer_va: u64,
+    defaults_va: u64,
+    options_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    if out_printer_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    guest_wr_null_out(out_printer_va)
+    if options_va != 0u64 {
+        let cb = guest_rd_u32(options_va) ?? 0u32
+        if cb != 8u32 {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+    }
+    let name_opt = read_str_opt(name_va, MAX_GUEST_STR, wide)
+    let dt: Option<str> = .None
+    let dm: Option<DevModeW> = .None
+    let access: u32 = 0u32
+    if defaults_va != 0u64 {
+        dt = read_str_opt(guest_rd_u64(defaults_va) ?? 0u64, MAX_GUEST_STR, wide)
+        dm = read_devmode_opt(guest_rd_u64(defaults_va + 8u64) ?? 0u64, wide)
+        access = guest_rd_u32(defaults_va + 16u64) ?? 0u32
+    }
+    match open_printer_core(mut state, name_opt, dt, dm, access) {
+        .Ok(h) => {
+            let _ = guest_wr_u64(out_printer_va, h)
+            WIN32_TRUE
+        }
+        .Err(e) => {
+            set_last_error(e)
+            WIN32_FALSE
+        }
+    }
+}
+
+priv fn spool_close_printer(mut state: PrintImg2State, printer: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImg2Host
+} {
+    ensure_spooler_init(mut state)
+    let .Some(idx) = spool_find_handle_idx(state.spool, printer) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if (try state.spool.handles.remove(idx)) is .Err(_) {}
+    WIN32_TRUE
+}
+
+priv fn spool_reset_printer(
+    mut state: PrintImg2State,
+    printer: u64,
+    defaults_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    ensure_spooler_init(mut state)
+    let .Some(hidx) = spool_find_handle_idx(state.spool, printer) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let pname = match state.spool.handles[hidx].kind {
+        .Printer { printer_name, .. } => printer_name.clone()
+        _ => {
+            set_last_error(ERROR_INVALID_HANDLE)
+            return WIN32_FALSE
+        }
+    }
+    let .Some(pidx) = spool_find_printer_idx(state.spool, pname) else {
+        set_last_error(ERROR_INVALID_PRINTER_NAME)
+        return WIN32_FALSE
+    }
+    let new_dt = state.spool.printers[pidx].datatype.clone()
+    let new_dm = state.spool.printers[pidx].devmode
+    if defaults_va != 0u64 {
+        if read_str_nonempty(guest_rd_u64(defaults_va) ?? 0u64, MAX_GUEST_STR, wide) is .Some(s) {
+            new_dt = move s
+        }
+        if read_devmode_opt(guest_rd_u64(defaults_va + 8u64) ?? 0u64, wide) is .Some(in_dm) {
+            new_dm = merge_devmode_w(new_dm, in_dm)
+        }
+    }
+    let active_job: Option<u32> = match state.spool.handles[hidx].kind {
+        .Printer { active_job, .. } => active_job
+        _ => .None
+    }
+    state.spool.handles[hidx].kind = .Printer {
+        printer_name: move pname
+        datatype: move new_dt
+        devmode: new_dm
+        active_job
+    }
+    WIN32_TRUE
+}
+
+priv fn spool_get_default_printer(
+    mut state: PrintImg2State,
+    name_va: u64,
+    namesize_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    ensure_spooler_init(mut state)
+    if namesize_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(def) = state.spool.default_printer else {
+        set_last_error(ERROR_FILE_NOT_FOUND)
+        return WIN32_FALSE
+    }
+    let def_s = def.clone()
+    let needed = (if wide { win32_rt_base.utf16_code_unit_len(def_s) + 1u64 } else { def_s.len() + 1u64 }).to_u32()
+    let in_size = guest_rd_u32(namesize_va) ?? 0u32
+    let _ = guest_wr_u32(namesize_va, needed)
+    if name_va == 0u64 || in_size < needed {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    if wide {
+        write_wide_z(name_va, in_size.to_u64(), def_s)
+    } else {
+        write_ansi_z(name_va, in_size.to_u64(), def_s)
+    }
+    WIN32_TRUE
+}
+
+priv fn spool_set_default_printer(
+    mut state: PrintImg2State,
+    printer_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    ensure_spooler_init(mut state)
+    let req = read_str_nonempty(printer_va, MAX_GUEST_STR, wide)
+    let target = match req {
+        .None => {
+            if state.spool.default_printer.is_some() { return WIN32_TRUE }
+            if state.spool.printers.is_empty() {
+                set_last_error(ERROR_FILE_NOT_FOUND)
+                return WIN32_FALSE
+            }
+            state.spool.printers[0u64].name.clone()
+        }
+        .Some(n) => {
+            let .Some(pidx) = spool_find_printer_idx(state.spool, n) else {
+                set_last_error(ERROR_INVALID_PRINTER_NAME)
+                return WIN32_FALSE
+            }
+            state.spool.printers[pidx].name.clone()
+        }
+    }
+    for i in 0u64..state.spool.printers.len() {
+        if eq_ci(state.spool.printers[i].name, target) {
+            state.spool.printers[i].attributes |= PRINTER_ATTRIBUTE_DEFAULT
+        } else {
+            state.spool.printers[i].attributes &= PRINTER_ATTRIBUTE_DEFAULT ^ std.u32.MAX
+        }
+    }
+    state.spool.default_printer = .Some(move target)
+    WIN32_TRUE
+}
+
+priv fn spool_enum_printers(
+    mut state: PrintImg2State,
+    flags: u32,
+    name_va: u64,
+    level: u32,
+    out_buf: u64,
+    cb_buf: u32,
+    pcb_needed: u64,
+    pc_returned: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    ensure_spooler_init(mut state)
+    if pcb_needed == 0u64 || pc_returned == 0u64 {
+        set_last_error(RPC_X_NULL_REF_POINTER)
+        return WIN32_FALSE
+    }
+    if out_buf == 0u64 && cb_buf > 0u32 {
+        set_last_error(ERROR_INVALID_USER_BUFFER)
+        return WIN32_FALSE
+    }
+    if level != 1u32 && level != 2u32 && level != 4u32 && level != 5u32 {
+        let _ = guest_wr_u32(pcb_needed, 0u32)
+        let _ = guest_wr_u32(pc_returned, 0u32)
+        set_last_error(ERROR_INVALID_LEVEL)
+        return WIN32_FALSE
+    }
+    if (flags & PRINTER_ENUM_NAME) != 0u32 {
+        if validate_server_name(read_str_opt(name_va, MAX_GUEST_STR, wide)) is .Err(e) {
+            let _ = guest_wr_u32(pcb_needed, 0u32)
+            let _ = guest_wr_u32(pc_returned, 0u32)
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    let .Some(elem_sz) = printer_struct_size(level) else {
+        set_last_error(ERROR_INVALID_LEVEL)
+        return WIN32_FALSE
+    }
+    let indices: Vec<u64> = []
+    if (flags & PRINTER_ENUM_DEFAULT) != 0u32 {
+        if state.spool.default_printer is .Some(d) {
+            if spool_find_printer_idx(state.spool, d) is .Some(pidx) {
+                indices.push(pidx)
+            }
+        }
+    } else if (flags & (PRINTER_ENUM_LOCAL | PRINTER_ENUM_NAME | PRINTER_ENUM_CONNECTIONS)) != 0u32 {
+        for i in 0u64..state.spool.printers.len() {
+            if (flags & PRINTER_ENUM_SHARED) != 0u32 && (state.spool.printers[i].attributes & PRINTER_ATTRIBUTE_SHARED) == 0u32 {
+                continue
+            }
+            indices.push(i)
+        }
+    }
+    let pb = pb_new(indices.len() * elem_sz, out_buf)
+    for i in 0u64..indices.len() {
+        let pidx = indices[i]
+        let c_jobs = spool_count_jobs_for(state.spool, state.spool.printers[pidx].name)
+        if pack_printer_info(state.spool.printers[pidx], c_jobs, level, wide, mut pb, i) is .Err(e) {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    pb_commit(pb, out_buf, cb_buf, pcb_needed, pc_returned, indices.len().to_u32())
+}
+
+priv fn spool_get_printer(
+    mut state: PrintImg2State,
+    printer: u64,
+    level: u32,
+    out_buf: u64,
+    cb_buf: u32,
+    pcb_needed: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    ensure_spooler_init(mut state)
+    if out_buf == 0u64 && cb_buf > 0u32 {
+        set_last_error(ERROR_INVALID_USER_BUFFER)
+        return WIN32_FALSE
+    }
+    let .Some(elem_sz) = printer_struct_size(level) else {
+        set_last_error(ERROR_INVALID_LEVEL)
+        return WIN32_FALSE
+    }
+    let .Some(hidx) = spool_find_handle_idx(state.spool, printer) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let pname = match state.spool.handles[hidx].kind {
+        .Printer { printer_name, .. } => printer_name.clone()
+        _ => {
+            set_last_error(ERROR_INVALID_HANDLE)
+            return WIN32_FALSE
+        }
+    }
+    let .Some(pidx) = spool_find_printer_idx(state.spool, pname) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let c_jobs = spool_count_jobs_for(state.spool, state.spool.printers[pidx].name)
+    let pb = pb_new(elem_sz, out_buf)
+    if pack_printer_info(state.spool.printers[pidx], c_jobs, level, wide, mut pb, 0u64) is .Err(e) {
+        set_last_error(e)
+        return WIN32_FALSE
+    }
+    pb_commit(pb, out_buf, cb_buf, pcb_needed, 0u64, 0u32)
+}
+
+priv fn spool_set_printer(
+    mut state: PrintImg2State,
+    printer: u64,
+    level: u32,
+    data_va: u64,
+    command: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    ensure_spooler_init(mut state)
+    let .Some(hidx) = spool_find_handle_idx(state.spool, printer) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let pname = match state.spool.handles[hidx].kind {
+        .Printer { printer_name, .. } => printer_name.clone()
+        _ => {
+            set_last_error(ERROR_INVALID_HANDLE)
+            return WIN32_FALSE
+        }
+    }
+    let .Some(pidx) = spool_find_printer_idx(state.spool, pname) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if command != 0u32 {
+        match command {
+            1u32 => state.spool.printers[pidx].status |= PRINTER_STATUS_PAUSED
+            2u32 => state.spool.printers[pidx].status &= PRINTER_STATUS_PAUSED ^ std.u32.MAX
+            3u32 => state.spool.jobs.retain { j => !eq_ci(j.printer_name, pname) }
+            4u32 => {
+                if level == 0u32 {
+                    state.spool.printers[pidx].status = low_u32(data_va)
+                }
+            }
+            _ => {
+                set_last_error(ERROR_INVALID_PRINTER_COMMAND)
+                return WIN32_FALSE
+            }
+        }
+        if level == 0u32 { return WIN32_TRUE }
+    }
+    if data_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    match level {
+        0u32 | 3u32 | 7u32 => WIN32_TRUE
+        2u32 => {
+            if read_str_nonempty(guest_rd_u64(data_va + 8u64) ?? 0u64, MAX_GUEST_STR, wide) is .Some(n) {
+                state.spool.printers[pidx].name = move n
+            }
+            if read_str_opt(guest_rd_u64(data_va + 16u64) ?? 0u64, MAX_GUEST_STR, wide) is .Some(s) {
+                state.spool.printers[pidx].share_name = move s
+            }
+            if read_str_nonempty(guest_rd_u64(data_va + 24u64) ?? 0u64, MAX_GUEST_STR, wide) is .Some(pt) {
+                state.spool.printers[pidx].port_name = move pt
+            }
+            if read_str_nonempty(guest_rd_u64(data_va + 32u64) ?? 0u64, MAX_GUEST_STR, wide) is .Some(drv) {
+                state.spool.printers[pidx].driver_name = move drv
+            }
+            if read_str_opt(guest_rd_u64(data_va + 40u64) ?? 0u64, MAX_GUEST_STR, wide) is .Some(c) {
+                state.spool.printers[pidx].comment = move c
+            }
+            if read_str_opt(guest_rd_u64(data_va + 48u64) ?? 0u64, MAX_GUEST_STR, wide) is .Some(l) {
+                state.spool.printers[pidx].location = move l
+            }
+            if read_devmode_opt(guest_rd_u64(data_va + 56u64) ?? 0u64, wide) is .Some(dm) {
+                state.spool.printers[pidx].devmode = merge_devmode_w(state.spool.printers[pidx].devmode, dm)
+            }
+            if read_str_nonempty(guest_rd_u64(data_va + 72u64) ?? 0u64, MAX_GUEST_STR, wide) is .Some(pp) {
+                state.spool.printers[pidx].print_processor = move pp
+            }
+            if read_str_nonempty(guest_rd_u64(data_va + 80u64) ?? 0u64, MAX_GUEST_STR, wide) is .Some(dt) {
+                state.spool.printers[pidx].datatype = move dt
+            }
+            state.spool.printers[pidx].attributes = guest_rd_u32(data_va + 104u64) ?? 0u32
+            state.spool.printers[pidx].priority = guest_rd_u32(data_va + 108u64) ?? 0u32
+            state.spool.printers[pidx].default_priority = guest_rd_u32(data_va + 112u64) ?? 0u32
+            state.spool.printers[pidx].start_time = guest_rd_u32(data_va + 116u64) ?? 0u32
+            state.spool.printers[pidx].until_time = guest_rd_u32(data_va + 120u64) ?? 0u32
+            WIN32_TRUE
+        }
+        4u32 => {
+            if read_str_nonempty(guest_rd_u64(data_va) ?? 0u64, MAX_GUEST_STR, wide) is .Some(n) {
+                state.spool.printers[pidx].name = move n
+            }
+            state.spool.printers[pidx].attributes = guest_rd_u32(data_va + 16u64) ?? 0u32
+            WIN32_TRUE
+        }
+        5u32 => {
+            if read_str_nonempty(guest_rd_u64(data_va + 8u64) ?? 0u64, MAX_GUEST_STR, wide) is .Some(pt) {
+                state.spool.printers[pidx].port_name = move pt
+            }
+            state.spool.printers[pidx].attributes = guest_rd_u32(data_va + 16u64) ?? 0u32
+            WIN32_TRUE
+        }
+        6u32 => {
+            state.spool.printers[pidx].status = guest_rd_u32(data_va) ?? 0u32
+            WIN32_TRUE
+        }
+        8u32 | 9u32 => {
+            if read_devmode_opt(guest_rd_u64(data_va) ?? 0u64, wide) is .Some(dm) {
+                state.spool.printers[pidx].devmode = merge_devmode_w(state.spool.printers[pidx].devmode, dm)
+            }
+            WIN32_TRUE
+        }
+        _ => {
+            set_last_error(ERROR_INVALID_LEVEL)
+            WIN32_FALSE
+        }
+    }
+}
+
+priv fn spool_add_printer(
+    mut state: PrintImg2State,
+    server_va: u64,
+    level: u32,
+    p_printer_va: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    ensure_spooler_init(mut state)
+    if level != 2u32 {
+        set_last_error(ERROR_INVALID_LEVEL)
+        return 0u64
+    }
+    if p_printer_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if validate_server_name(read_str_opt(server_va, MAX_GUEST_STR, wide)) is .Err(e) {
+        set_last_error(e)
+        return 0u64
+    }
+    let .Some(name) = read_str_nonempty(guest_rd_u64(p_printer_va + 8u64) ?? 0u64, MAX_GUEST_STR, wide) else {
+        set_last_error(ERROR_INVALID_PRINTER_NAME)
+        return 0u64
+    }
+    if spool_find_printer_idx(state.spool, name).is_some() {
+        set_last_error(ERROR_PRINTER_ALREADY_EXISTS)
+        return 0u64
+    }
+    let port_name = read_str_opt(guest_rd_u64(p_printer_va + 24u64) ?? 0u64, MAX_GUEST_STR, wide) ?? DEFAULT_PORT_NAME
+    let driver_name = read_str_opt(guest_rd_u64(p_printer_va + 32u64) ?? 0u64, MAX_GUEST_STR, wide) ?? DEFAULT_DRIVER_NAME
+    let print_processor = read_str_opt(guest_rd_u64(p_printer_va + 72u64) ?? 0u64, MAX_GUEST_STR, wide) ?? DEFAULT_PRINT_PROCESSOR
+    let datatype = read_str_nonempty(guest_rd_u64(p_printer_va + 80u64) ?? 0u64, MAX_GUEST_STR, wide) ?? DEFAULT_DATATYPE
+    let dm = default_devmode_w(name)
+    if read_devmode_opt(guest_rd_u64(p_printer_va + 56u64) ?? 0u64, wide) is .Some(in_dm) {
+        dm = merge_devmode_w(dm, in_dm)
+    }
+    let pri = guest_rd_u32(p_printer_va + 108u64) ?? 0u32
+    let dpri = guest_rd_u32(p_printer_va + 112u64) ?? 0u32
+    state.spool.printers.push(PrinterRecord {
+        name: name.clone()
+        server_name: read_str_opt(guest_rd_u64(p_printer_va) ?? 0u64, MAX_GUEST_STR, wide) ?? ""
+        share_name: read_str_opt(guest_rd_u64(p_printer_va + 16u64) ?? 0u64, MAX_GUEST_STR, wide) ?? ""
+        port_name: move port_name
+        driver_name: move driver_name
+        comment: read_str_opt(guest_rd_u64(p_printer_va + 40u64) ?? 0u64, MAX_GUEST_STR, wide) ?? ""
+        location: read_str_opt(guest_rd_u64(p_printer_va + 48u64) ?? 0u64, MAX_GUEST_STR, wide) ?? ""
+        sep_file: read_str_opt(guest_rd_u64(p_printer_va + 64u64) ?? 0u64, MAX_GUEST_STR, wide) ?? ""
+        print_processor: move print_processor
+        datatype: datatype.clone()
+        parameters: read_str_opt(guest_rd_u64(p_printer_va + 88u64) ?? 0u64, MAX_GUEST_STR, wide) ?? ""
+        attributes: (guest_rd_u32(p_printer_va + 104u64) ?? 0u32) | PRINTER_ATTRIBUTE_LOCAL
+        priority: if pri == 0u32 { 1u32 } else { pri }
+        default_priority: if dpri == 0u32 { 1u32 } else { dpri }
+        start_time: guest_rd_u32(p_printer_va + 116u64) ?? 0u32
+        until_time: guest_rd_u32(p_printer_va + 120u64) ?? 0u32
+        status: guest_rd_u32(p_printer_va + 124u64) ?? 0u32
+        average_ppm: guest_rd_u32(p_printer_va + 132u64) ?? 0u32
+        devmode: dm
+        data_keys: []
+    })
+    if state.spool.default_printer.is_none() {
+        state.spool.default_printer = .Some(name.clone())
+    }
+    spool_alloc_handle(mut state.spool, .Printer {
+        printer_name: move name
+        datatype: move datatype
+        devmode: dm
+        active_job: .None
+    })
+}
+
+priv fn spool_delete_printer(mut state: PrintImg2State, printer: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImg2Host
+} {
+    ensure_spooler_init(mut state)
+    let .Some(hidx) = spool_find_handle_idx(state.spool, printer) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let pname = match state.spool.handles[hidx].kind {
+        .Printer { printer_name, .. } => printer_name.clone()
+        _ => {
+            set_last_error(ERROR_INVALID_HANDLE)
+            return WIN32_FALSE
+        }
+    }
+    let before = state.spool.printers.len()
+    state.spool.printers.retain { p => !eq_ci(p.name, pname) }
+    if state.spool.printers.len() == before {
+        set_last_error(ERROR_INVALID_PRINTER_NAME)
+        return WIN32_FALSE
+    }
+    if state.spool.default_printer is .Some(d) && eq_ci(d, pname) {
+        state.spool.default_printer = if state.spool.printers.is_empty() {
+            .None
+        } else {
+            .Some(state.spool.printers[0u64].name.clone())
+        }
+    }
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Document / Page / Write / Read / Seek / Abort / AddJob / ScheduleJob / Jobs
+// ---------------------------------------------------------------------------
+
+priv fn spool_start_doc_core(
+    mut state: PrintImg2State,
+    printer: u64,
+    doc_name: str,
+    output_file: Option<str>,
+    datatype: Option<str>,
+) -> u32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    ensure_spooler_init(mut state)
+    let .Some(hidx) = spool_find_handle_idx(state.spool, printer) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    match state.spool.handles[hidx].kind {
+        .Printer { printer_name, datatype: h_dt, devmode, .. } => {
+            let pname = printer_name.clone()
+            let cur_dt = h_dt.clone()
+            let dm = devmode
+            let (proc_name, drv_name) = match spool_find_printer_idx(state.spool, pname) {
+                .Some(pi) => (state.spool.printers[pi].print_processor.clone(), state.spool.printers[pi].driver_name.clone())
+                .None => (DEFAULT_PRINT_PROCESSOR, DEFAULT_DRIVER_NAME)
+            }
+            let job_id = spool_alloc_job_id(mut state.spool)
+            let pos = spool_count_jobs_for(state.spool, pname) + 1u32
+            let jdt = match datatype {
+                .Some(s) => s.clone()
+                .None => cur_dt.clone()
+            }
+            let out_copy: Option<str> = match output_file {
+                .Some(s) => .Some(s.clone())
+                .None => .None
+            }
+            state.spool.jobs.push(JobRecord {
+                id: job_id
+                printer_name: pname.clone()
+                document: doc_name.clone()
+                output_file: move out_copy
+                datatype: move jdt
+                user_name: "User"
+                machine_name: local_computer_name()
+                print_processor: move proc_name
+                driver_name: move drv_name
+                status: JOB_STATUS_SPOOLING
+                status_text: ""
+                priority: 1u32
+                position: pos
+                total_pages: 0u32
+                pages_printed: 0u32
+                submitted: current_system_time()
+                devmode: dm
+                spool_path: .None
+                data: []
+                cursor: 0u64
+                in_page: false
+                ended: false
+            })
+            state.spool.handles[hidx].kind = .Printer {
+                printer_name: move pname
+                datatype: move cur_dt
+                devmode: dm
+                active_job: .Some(job_id)
+            }
+            job_id
+        }
+        .Port { port_name, .. } => {
+            let pn = port_name.clone()
+            let out_copy: Option<str> = match output_file {
+                .Some(s) => .Some(s.clone())
+                .None => .None
+            }
+            state.spool.handles[hidx].kind = .Port {
+                port_name: move pn
+                active_output: move out_copy
+                buffer: []
+            }
+            1u32
+        }
+        _ => {
+            set_last_error(ERROR_INVALID_HANDLE)
+            0u32
+        }
+    }
+}
+
+priv fn spool_start_doc_printer(
+    mut state: PrintImg2State,
+    printer: u64,
+    level: u32,
+    p_doc_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    if level != 1u32 && level != 2u32 {
+        set_last_error(ERROR_INVALID_LEVEL)
+        return 0u32
+    }
+    let doc_name: str = "Untitled"
+    let output_file: Option<str> = .None
+    let datatype: Option<str> = .None
+    if p_doc_va != 0u64 {
+        doc_name = read_str_nonempty(guest_rd_u64(p_doc_va) ?? 0u64, MAX_GUEST_STR, wide) ?? "Untitled"
+        output_file = read_str_nonempty(guest_rd_u64(p_doc_va + 8u64) ?? 0u64, MAX_GUEST_STR, wide)
+        datatype = read_str_nonempty(guest_rd_u64(p_doc_va + 16u64) ?? 0u64, MAX_GUEST_STR, wide)
+    }
+    spool_start_doc_core(mut state, printer, doc_name, output_file, datatype)
+}
+
+priv fn spool_page_op(mut state: PrintImg2State, printer: u64, start: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImg2Host
+} {
+    ensure_spooler_init(mut state)
+    let .Some(hidx) = spool_find_handle_idx(state.spool, printer) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let active = match state.spool.handles[hidx].kind {
+        .Printer { active_job, .. } => active_job
+        _ => {
+            set_last_error(ERROR_INVALID_HANDLE)
+            return WIN32_FALSE
+        }
+    }
+    let .Some(job_id) = active else {
+        set_last_error(ERROR_SPL_NO_STARTDOC)
+        return WIN32_FALSE
+    }
+    let .Some(jidx) = spool_find_job_idx(state.spool, job_id) else {
+        set_last_error(ERROR_SPL_NO_STARTDOC)
+        return WIN32_FALSE
+    }
+    if start {
+        state.spool.jobs[jidx].in_page = true
+        state.spool.jobs[jidx].total_pages = sat_add32(state.spool.jobs[jidx].total_pages, 1u32)
+    } else {
+        state.spool.jobs[jidx].in_page = false
+        state.spool.jobs[jidx].pages_printed = sat_add32(state.spool.jobs[jidx].pages_printed, 1u32)
+    }
+    WIN32_TRUE
+}
+
+priv fn spool_start_page_printer(mut state: PrintImg2State, printer: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImg2Host
+} {
+    spool_page_op(mut state, printer, true)
+}
+
+priv fn spool_end_page_printer(mut state: PrintImg2State, printer: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImg2Host
+} {
+    spool_page_op(mut state, printer, false)
+}
+
+priv fn spool_write_bytes(mut state: PrintImg2State, printer: u64, data: [u8]) -> Result<u32, u32> needs {
+    PrintImg2Host
+} {
+    ensure_spooler_init(mut state)
+    let .Some(hidx) = spool_find_handle_idx(state.spool, printer) else {
+        return .Err(ERROR_INVALID_HANDLE)
+    }
+    match state.spool.handles[hidx].kind {
+        .Printer { active_job, .. } => {
+            let .Some(job_id) = active_job else { return .Err(ERROR_SPL_NO_STARTDOC) }
+            let .Some(jidx) = spool_find_job_idx(state.spool, job_id) else {
+                return .Err(ERROR_SPL_NO_STARTDOC)
+            }
+            for i in 0u64..data.len() {
+                state.spool.jobs[jidx].data.push(data[i])
+            }
+            .Ok(low_u32(data.len()))
+        }
+        .Port { .. } => {
+            match state.spool.handles[hidx].kind {
+                .Port { port_name, active_output, buffer } => {
+                    let pn = port_name.clone()
+                    let ao: Option<str> = match active_output {
+                        .Some(s) => .Some(s.clone())
+                        .None => .None
+                    }
+                    let nb: Vec<u8> = Vec.with_capacity(buffer.len() + data.len())
+                    for i in 0u64..buffer.len() { nb.push(buffer[i]) }
+                    for i in 0u64..data.len() { nb.push(data[i]) }
+                    state.spool.handles[hidx].kind = .Port { port_name: move pn, active_output: move ao, buffer: move nb }
+                }
+                _ => {}
+            }
+            .Ok(low_u32(data.len()))
+        }
+        _ => .Err(ERROR_INVALID_HANDLE)
+    }
+}
+
+priv fn spool_write_printer(
+    mut state: PrintImg2State,
+    printer: u64,
+    p_buf: u64,
+    cb_buf: u32,
+    pc_written: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    if pc_written == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let _ = guest_wr_u32(pc_written, 0u32)
+    if cb_buf > 0u32 && p_buf == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let data = if cb_buf == 0u32 { [] } else { guest_read_bytes(p_buf, cb_buf.to_u64()) }
+    match spool_write_bytes(mut state, printer, data.view_of()) {
+        .Ok(n) => {
+            let _ = guest_wr_u32(pc_written, n)
+            WIN32_TRUE
+        }
+        .Err(e) => {
+            set_last_error(e)
+            WIN32_FALSE
+        }
+    }
+}
+
+priv fn spool_end_doc_printer(mut state: PrintImg2State, printer: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImg2Host
+} {
+    ensure_spooler_init(mut state)
+    let .Some(hidx) = spool_find_handle_idx(state.spool, printer) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let flush_path: Option<str> = .None
+    let flush_data: Vec<u8> = []
+    match state.spool.handles[hidx].kind {
+        .Printer { printer_name, datatype, devmode, active_job } => {
+            let .Some(job_id) = active_job else {
+                set_last_error(ERROR_SPL_NO_STARTDOC)
+                return WIN32_FALSE
+            }
+            let pn = printer_name.clone()
+            let dt = datatype.clone()
+            let dm = devmode
+            if spool_find_job_idx(state.spool, job_id) is .Some(jidx) {
+                state.spool.jobs[jidx].status = JOB_STATUS_PRINTED
+                state.spool.jobs[jidx].ended = true
+                state.spool.jobs[jidx].in_page = false
+                if state.spool.jobs[jidx].output_file is .Some(op) {
+                    flush_path = .Some(op.clone())
+                    for i in 0u64..state.spool.jobs[jidx].data.len() {
+                        flush_data.push(state.spool.jobs[jidx].data[i])
+                    }
+                }
+            }
+            state.spool.handles[hidx].kind = .Printer {
+                printer_name: move pn
+                datatype: move dt
+                devmode: dm
+                active_job: .None
+            }
+        }
+        .Port { port_name, active_output, buffer } => {
+            let pn = port_name.clone()
+            if active_output is .Some(op) {
+                flush_path = .Some(op.clone())
+                for i in 0u64..buffer.len() {
+                    flush_data.push(buffer[i])
+                }
+            }
+            state.spool.handles[hidx].kind = .Port {
+                port_name: move pn
+                active_output: .None
+                buffer: []
+            }
+        }
+        _ => {
+            set_last_error(ERROR_INVALID_HANDLE)
+            return WIN32_FALSE
+        }
+    }
+    if flush_path is .Some(op) {
+        flush_job_to_output_file(op, flush_data.view_of())
+    }
+    WIN32_TRUE
+}
+
+priv fn spool_abort_printer(mut state: PrintImg2State, printer: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImg2Host
+} {
+    ensure_spooler_init(mut state)
+    let .Some(hidx) = spool_find_handle_idx(state.spool, printer) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    match state.spool.handles[hidx].kind {
+        .Printer { printer_name, datatype, devmode, active_job } => {
+            let .Some(job_id) = active_job else {
+                set_last_error(ERROR_SPL_NO_STARTDOC)
+                return WIN32_FALSE
+            }
+            let pn = printer_name.clone()
+            let dt = datatype.clone()
+            let dm = devmode
+            state.spool.jobs.retain { j => j.id != job_id }
+            state.spool.handles[hidx].kind = .Printer {
+                printer_name: move pn
+                datatype: move dt
+                devmode: dm
+                active_job: .None
+            }
+            WIN32_TRUE
+        }
+        _ => {
+            set_last_error(ERROR_INVALID_HANDLE)
+            WIN32_FALSE
+        }
+    }
+}
+
+priv fn spool_read_chunk(mut state: PrintImg2State, printer: u64, cb_buf: u32) -> Result<Vec<u8>, u32> needs {
+    PrintImg2Host
+} {
+    ensure_spooler_init(mut state)
+    let .Some(hidx) = spool_find_handle_idx(state.spool, printer) else {
+        return .Err(ERROR_INVALID_HANDLE)
+    }
+    match state.spool.handles[hidx].kind {
+        .Job { printer_name, job_id, cursor } => {
+            let pn = printer_name.clone()
+            let .Some(jidx) = spool_find_job_idx(state.spool, job_id) else {
+                return .Ok([])
+            }
+            let avail = sat_sub64(state.spool.jobs[jidx].data.len(), cursor)
+            let n = if avail < cb_buf.to_u64() { avail } else { cb_buf.to_u64() }
+            let out: Vec<u8> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                out.push(state.spool.jobs[jidx].data[cursor + i])
+            }
+            state.spool.handles[hidx].kind = .Job { printer_name: move pn, job_id, cursor: cursor + n }
+            .Ok(move out)
+        }
+        .Printer { active_job: .Some(job_id), .. } => {
+            let .Some(jidx) = spool_find_job_idx(state.spool, job_id) else {
+                return .Ok([])
+            }
+            let cur = state.spool.jobs[jidx].cursor
+            let avail = sat_sub64(state.spool.jobs[jidx].data.len(), cur)
+            let n = if avail < cb_buf.to_u64() { avail } else { cb_buf.to_u64() }
+            let out: Vec<u8> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                out.push(state.spool.jobs[jidx].data[cur + i])
+            }
+            state.spool.jobs[jidx].cursor = cur + n
+            .Ok(move out)
+        }
+        _ => .Ok([])
+    }
+}
+
+priv fn spool_read_printer(
+    mut state: PrintImg2State,
+    printer: u64,
+    p_buf: u64,
+    cb_buf: u32,
+    p_bytes_read: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    if p_bytes_read == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let _ = guest_wr_u32(p_bytes_read, 0u32)
+    if cb_buf > 0u32 && p_buf == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    match spool_read_chunk(mut state, printer, cb_buf) {
+        .Ok(chunk) => {
+            if !chunk.is_empty() {
+                let _ = guest_write_bytes(p_buf, chunk.view_of())
+            }
+            let _ = guest_wr_u32(p_bytes_read, low_u32(chunk.len()))
+            WIN32_TRUE
+        }
+        .Err(e) => {
+            set_last_error(e)
+            WIN32_FALSE
+        }
+    }
+}
+
+priv fn spool_seek_printer(
+    mut state: PrintImg2State,
+    printer: u64,
+    distance: i64,
+    new_pos_va: u64,
+    move_method: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    ensure_spooler_init(mut state)
+    let .Some(hidx) = spool_find_handle_idx(state.spool, printer) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let (cur, len, target_job_id, is_job_handle, j_pname) = match state.spool.handles[hidx].kind {
+        .Job { printer_name, job_id, cursor } => {
+            let l = match spool_find_job_idx(state.spool, job_id) {
+                .Some(ji) => state.spool.jobs[ji].data.len()
+                .None => 0u64
+            }
+            (cursor, l, job_id, true, printer_name.clone())
+        }
+        .Printer { active_job: .Some(job_id), .. } => {
+            let .Some(ji) = spool_find_job_idx(state.spool, job_id) else {
+                set_last_error(ERROR_SPL_NO_STARTDOC)
+                return WIN32_FALSE
+            }
+            (state.spool.jobs[ji].cursor, state.spool.jobs[ji].data.len(), job_id, false, "")
+        }
+        _ => {
+            set_last_error(ERROR_INVALID_HANDLE)
+            return WIN32_FALSE
+        }
+    }
+    let base: i64 = match move_method {
+        0u32 => 0i64
+        1u32 => cur.cast_signed()
+        2u32 => len.cast_signed()
+        _ => {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+    }
+    let pos = sat_add_i64(base, distance)
+    if pos < 0i64 {
+        set_last_error(ERROR_NEGATIVE_SEEK)
+        return WIN32_FALSE
+    }
+    let pos_raw = pos.cast_unsigned()
+    let pos_u = if pos_raw < len { pos_raw } else { len }
+    if is_job_handle {
+        state.spool.handles[hidx].kind = .Job {
+            printer_name: move j_pname
+            job_id: target_job_id
+            cursor: pos_u
+        }
+    } else if spool_find_job_idx(state.spool, target_job_id) is .Some(ji) {
+        state.spool.jobs[ji].cursor = pos_u
+    }
+    if new_pos_va != 0u64 {
+        let _ = guest_wr_u64(new_pos_va, pos_u)
+    }
+    WIN32_TRUE
+}
+
+priv fn spool_add_job(
+    mut state: PrintImg2State,
+    printer: u64,
+    level: u32,
+    data_va: u64,
+    cb_buf: u32,
+    pcb_needed: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    ensure_spooler_init(mut state)
+    if level != 1u32 {
+        set_last_error(ERROR_INVALID_LEVEL)
+        return WIN32_FALSE
+    }
+    let .Some(hidx) = spool_find_handle_idx(state.spool, printer) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let (pname, dt, dm) = match state.spool.handles[hidx].kind {
+        .Printer { printer_name, datatype, devmode, .. } => (printer_name.clone(), datatype.clone(), devmode)
+        _ => {
+            set_last_error(ERROR_INVALID_HANDLE)
+            return WIN32_FALSE
+        }
+    }
+    let job_id = state.spool.next_job_id
+    let spool_path = spool_directory_win()
+    spool_path.push("\\")
+    spool_path.push(format_u32_pad5(job_id))
+    spool_path.push(".SPL")
+    let pb = pb_new(16u64, data_va)
+    let p_path = pb_push_str(mut pb, spool_path, wide)
+    pb_set_u64(mut pb, 0u64, p_path)
+    pb_set_u32(mut pb, 8u64, job_id)
+    let needed = pb_total_len(pb)
+    if pcb_needed != 0u64 {
+        let _ = guest_wr_u32(pcb_needed, low_u32(needed))
+    }
+    if data_va == 0u64 || cb_buf.to_u64() < needed {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    let alloc_id = spool_alloc_job_id(mut state.spool)
+    let (proc_name, drv_name) = match spool_find_printer_idx(state.spool, pname) {
+        .Some(pi) => (state.spool.printers[pi].print_processor.clone(), state.spool.printers[pi].driver_name.clone())
+        .None => (DEFAULT_PRINT_PROCESSOR, DEFAULT_DRIVER_NAME)
+    }
+    let pos = spool_count_jobs_for(state.spool, pname) + 1u32
+    state.spool.jobs.push(JobRecord {
+        id: alloc_id
+        printer_name: move pname
+        document: "Local Downlevel Document"
+        output_file: .None
+        datatype: move dt
+        user_name: "User"
+        machine_name: local_computer_name()
+        print_processor: move proc_name
+        driver_name: move drv_name
+        status: JOB_STATUS_SPOOLING
+        status_text: ""
+        priority: 1u32
+        position: pos
+        total_pages: 0u32
+        pages_printed: 0u32
+        submitted: current_system_time()
+        devmode: dm
+        spool_path: .Some(spool_path.clone())
+        data: []
+        cursor: 0u64
+        in_page: false
+        ended: false
+    })
+    let _ = PrintImg2Host.vfs_touch_file(spool_path)
+    pb_commit(pb, data_va, cb_buf, pcb_needed, 0u64, 0u32)
+}
+
+priv fn spool_schedule_job(mut state: PrintImg2State, printer: u64, job_id: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, PrintImg2Host
+} {
+    ensure_spooler_init(mut state)
+    let .Some(hidx) = spool_find_handle_idx(state.spool, printer) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let pname = match state.spool.handles[hidx].kind {
+        .Printer { printer_name, .. } => printer_name.clone()
+        _ => {
+            set_last_error(ERROR_INVALID_HANDLE)
+            return WIN32_FALSE
+        }
+    }
+    let jidx: Option<u64> = .None
+    for i in 0u64..state.spool.jobs.len() {
+        if state.spool.jobs[i].id == job_id && eq_ci(state.spool.jobs[i].printer_name, pname) {
+            jidx = .Some(i)
+            break
+        }
+    }
+    let .Some(ji) = jidx else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if state.spool.jobs[ji].spool_path is .Some(sp) {
+        if PrintImg2Host.vfs_read_file(sp) is .Some(bytes) {
+            state.spool.jobs[ji].data = move bytes
+        }
+    }
+    state.spool.jobs[ji].status = JOB_STATUS_PRINTED
+    state.spool.jobs[ji].ended = true
+    WIN32_TRUE
+}
+
+priv fn spool_enum_jobs(
+    mut state: PrintImg2State,
+    printer: u64,
+    first_job: u32,
+    no_jobs: u32,
+    level: u32,
+    out_buf: u64,
+    cb_buf: u32,
+    pcb_needed: u64,
+    pc_returned: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    ensure_spooler_init(mut state)
+    if pcb_needed == 0u64 || pc_returned == 0u64 {
+        set_last_error(RPC_X_NULL_REF_POINTER)
+        return WIN32_FALSE
+    }
+    let .Some(elem_sz) = job_struct_size(level) else {
+        set_last_error(ERROR_INVALID_LEVEL)
+        return WIN32_FALSE
+    }
+    let .Some(hidx) = spool_find_handle_idx(state.spool, printer) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let pname = match state.spool.handles[hidx].kind {
+        .Printer { printer_name, .. } => printer_name.clone()
+        _ => {
+            set_last_error(ERROR_INVALID_HANDLE)
+            return WIN32_FALSE
+        }
+    }
+    let indices: Vec<u64> = []
+    let skipped: u64 = 0u64
+    for i in 0u64..state.spool.jobs.len() {
+        if eq_ci(state.spool.jobs[i].printer_name, pname) && (state.spool.jobs[i].status & JOB_STATUS_DELETED) == 0u32 {
+            if skipped < first_job.to_u64() {
+                skipped += 1u64
+            } else if indices.len() < no_jobs.to_u64() {
+                indices.push(i)
+            }
+        }
+    }
+    let pb = pb_new(indices.len() * elem_sz, out_buf)
+    for i in 0u64..indices.len() {
+        if pack_job(state.spool.jobs[indices[i]], level, wide, mut pb, i) is .Err(e) {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    pb_commit(pb, out_buf, cb_buf, pcb_needed, pc_returned, indices.len().to_u32())
+}
+
+priv fn spool_get_job(
+    mut state: PrintImg2State,
+    printer: u64,
+    job_id: u32,
+    level: u32,
+    out_buf: u64,
+    cb_buf: u32,
+    pcb_needed: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    ensure_spooler_init(mut state)
+    let .Some(elem_sz) = job_struct_size(level) else {
+        set_last_error(ERROR_INVALID_LEVEL)
+        return WIN32_FALSE
+    }
+    let .Some(hidx) = spool_find_handle_idx(state.spool, printer) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let pname = match state.spool.handles[hidx].kind {
+        .Printer { printer_name, .. } => printer_name.clone()
+        _ => {
+            set_last_error(ERROR_INVALID_HANDLE)
+            return WIN32_FALSE
+        }
+    }
+    let jidx: Option<u64> = .None
+    for i in 0u64..state.spool.jobs.len() {
+        if state.spool.jobs[i].id == job_id && eq_ci(state.spool.jobs[i].printer_name, pname) {
+            jidx = .Some(i)
+            break
+        }
+    }
+    let .Some(ji) = jidx else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let pb = pb_new(elem_sz, out_buf)
+    if pack_job(state.spool.jobs[ji], level, wide, mut pb, 0u64) is .Err(e) {
+        set_last_error(e)
+        return WIN32_FALSE
+    }
+    pb_commit(pb, out_buf, cb_buf, pcb_needed, 0u64, 0u32)
+}
+
+priv fn spool_set_job(
+    mut state: PrintImg2State,
+    printer: u64,
+    job_id: u32,
+    level: u32,
+    p_job_va: u64,
+    command: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    ensure_spooler_init(mut state)
+    let .Some(hidx) = spool_find_handle_idx(state.spool, printer) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let pname = match state.spool.handles[hidx].kind {
+        .Printer { printer_name, .. } => printer_name.clone()
+        _ => {
+            set_last_error(ERROR_INVALID_HANDLE)
+            return WIN32_FALSE
+        }
+    }
+    let pos_opt: Option<u64> = .None
+    for i in 0u64..state.spool.jobs.len() {
+        if state.spool.jobs[i].id == job_id && eq_ci(state.spool.jobs[i].printer_name, pname) {
+            pos_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = pos_opt else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if level != 0u32 && p_job_va != 0u64 {
+        if level == 1u32 {
+            if read_str_nonempty(guest_rd_u64(p_job_va + 32u64) ?? 0u64, MAX_GUEST_STR, wide) is .Some(doc) {
+                state.spool.jobs[pos].document = move doc
+            }
+            if read_str_nonempty(guest_rd_u64(p_job_va + 40u64) ?? 0u64, MAX_GUEST_STR, wide) is .Some(dt) {
+                state.spool.jobs[pos].datatype = move dt
+            }
+            let pri = guest_rd_u32(p_job_va + 60u64) ?? 0u32
+            if pri != 0u32 { state.spool.jobs[pos].priority = pri }
+        } else if level == 2u32 {
+            if read_str_nonempty(guest_rd_u64(p_job_va + 32u64) ?? 0u64, MAX_GUEST_STR, wide) is .Some(doc) {
+                state.spool.jobs[pos].document = move doc
+            }
+            if read_str_nonempty(guest_rd_u64(p_job_va + 48u64) ?? 0u64, MAX_GUEST_STR, wide) is .Some(dt) {
+                state.spool.jobs[pos].datatype = move dt
+            }
+            if read_devmode_opt(guest_rd_u64(p_job_va + 80u64) ?? 0u64, wide) is .Some(dm) {
+                state.spool.jobs[pos].devmode = merge_devmode_w(state.spool.jobs[pos].devmode, dm)
+            }
+            let pri = guest_rd_u32(p_job_va + 108u64) ?? 0u32
+            if pri != 0u32 { state.spool.jobs[pos].priority = pri }
+        } else {
+            set_last_error(ERROR_INVALID_LEVEL)
+            return WIN32_FALSE
+        }
+    }
+    match command {
+        0u32 => {}
+        1u32 => state.spool.jobs[pos].status |= JOB_STATUS_PAUSED
+        2u32 => state.spool.jobs[pos].status &= JOB_STATUS_PAUSED ^ std.u32.MAX
+        3u32 | 5u32 => {
+            if (try state.spool.jobs.remove(pos)) is .Err(_) {}
+        }
+        4u32 => {
+            state.spool.jobs[pos].status |= JOB_STATUS_RESTART
+            state.spool.jobs[pos].cursor = 0u64
+        }
+        6u32 | 7u32 => state.spool.jobs[pos].status |= JOB_STATUS_PRINTED
+        _ => {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+    }
+    WIN32_TRUE
+}

@@ -1,0 +1,926 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{photometadatahandler,wmphoto}.rs.
+// Ported from Wine 11.23 dlls/photometadatahandler/ and dlls/wmphoto/
+// (LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `photometadatahandler.dll` (Shell Photo Metadata Property Handler: PNG, BMP,
+/// GIF, JPEG dimension probing via `IInitializeWithStream` + `IPropertyStore`)
+/// and `wmphoto.dll` (JPEG XR / HD Photo WIC Decoder & Encoder with real
+/// `II\xBC\x01` TIFF-IFD container header parsing).
+namespace win32_t3_print_img_2
+
+// ===========================================================================
+// photometadatahandler.dll (4 exports + 17 internal COM vtable slots)
+// ===========================================================================
+
+priv const CLSID_PHOTO_METADATA_HANDLER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xA38B_883Cu32
+    data2: 0x1682u16
+    data3: 0x497Eu16
+    data4: [0x97u8, 0xB0u8, 0x0Au8, 0x3Au8, 0x9Eu8, 0x80u8, 0x16u8, 0x82u8]
+}
+priv const IID_IINITIALIZE_WITH_STREAM: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xB824_B49Du32
+    data2: 0x22ACu16
+    data3: 0x4161u16
+    data4: [0xACu8, 0x8Au8, 0x99u8, 0x16u8, 0xE8u8, 0xFAu8, 0x3Fu8, 0x7Fu8]
+}
+priv const FMTID_IMAGE_PROPERTIES: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x6444_048Fu32
+    data2: 0x4C8Bu16
+    data3: 0x11D1u16
+    data4: [0x8Bu8, 0x70u8, 0x08u8, 0x00u8, 0x36u8, 0xB1u8, 0x1Au8, 0x03u8]
+}
+priv const PID_IMAGE_HORIZONTAL_SIZE: u32 = 3u32
+priv const PID_IMAGE_VERTICAL_SIZE: u32 = 4u32
+priv const VT_EMPTY: u16 = 0u16
+priv const VT_UI4: u16 = 19u16
+
+@derive(Copy, Eq)
+priv struct PhotoProp {
+    key: PropertyKey
+    val: u32
+}
+
+priv struct PhotoHandlerEntry {
+    ptr: u64
+    refs: u32
+    props: Vec<PhotoProp>
+}
+
+@derive(Copy)
+priv struct PhotoFactoryEntry {
+    ptr: u64
+    refs: u32
+}
+
+priv struct PhotoState {
+    active_objects: u32
+    server_locks: u32
+    factories: Vec<PhotoFactoryEntry>
+    handlers: Vec<PhotoHandlerEntry>
+}
+
+priv fn photo_state_empty() -> PhotoState {
+    PhotoState {
+        active_objects: 0u32
+        server_locks: 0u32
+        factories: []
+        handlers: []
+    }
+}
+
+priv fn rd_u16_be(b: [u8], off: u64) -> u16 {
+    (b[off].to_u16() << 8u16) | b[off + 1u64].to_u16()
+}
+
+priv fn rd_u32_be(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 24u32)
+        | (b[off + 1u64].to_u32() << 16u32)
+        | (b[off + 2u64].to_u32() << 8u32)
+        | b[off + 3u64].to_u32()
+}
+
+priv fn probe_image_dimensions(bytes: [u8]) -> Option<(u32, u32)> {
+    // PNG: 8-byte signature + IHDR chunk (width @ 16..20, height @ 20..24 BE)
+    if bytes.len() >= 24u64
+        && bytes[0u64] == 0x89u8 && bytes[1u64] == 0x50u8 && bytes[2u64] == 0x4Eu8 && bytes[3u64] == 0x47u8
+        && bytes[4u64] == 0x0Du8 && bytes[5u64] == 0x0Au8 && bytes[6u64] == 0x1Au8 && bytes[7u64] == 0x0Au8
+        && bytes[12u64] == 0x49u8 && bytes[13u64] == 0x48u8 && bytes[14u64] == 0x44u8 && bytes[15u64] == 0x52u8
+    {
+        return .Some((rd_u32_be(bytes, 16u64), rd_u32_be(bytes, 20u64)))
+    }
+    // BMP: 'B','M', BITMAPINFOHEADER width @ 18..22 LE, height @ 22..26 LE
+    if bytes.len() >= 26u64 && bytes[0u64] == 0x42u8 && bytes[1u64] == 0x4Du8 {
+        let w = abs_i32_to_u32(std.bytes.load_u32_le(bytes, 18u64).cast_signed())
+        let h = abs_i32_to_u32(std.bytes.load_u32_le(bytes, 22u64).cast_signed())
+        if w > 0u32 && h > 0u32 { return .Some((w, h)) }
+    }
+    // GIF: GIF87a / GIF89a, width @ 6..8 LE, height @ 8..10 LE
+    if bytes.len() >= 10u64
+        && bytes[0u64] == 0x47u8 && bytes[1u64] == 0x49u8 && bytes[2u64] == 0x46u8
+        && bytes[3u64] == 0x38u8 && (bytes[4u64] == 0x37u8 || bytes[4u64] == 0x39u8)
+        && bytes[5u64] == 0x61u8
+    {
+        return .Some((
+            std.bytes.load_u16_le(bytes, 6u64).to_u32(),
+            std.bytes.load_u16_le(bytes, 8u64).to_u32(),
+        ))
+    }
+    // JPEG: SOI (FF D8) followed by SOF0..SOF3 marker
+    if bytes.len() >= 4u64 && bytes[0u64] == 0xFFu8 && bytes[1u64] == 0xD8u8 {
+        let i: u64 = 2u64
+        while i + 4u64 <= bytes.len() {
+            if bytes[i] != 0xFFu8 {
+                i += 1u64
+                continue
+            }
+            while i < bytes.len() && bytes[i] == 0xFFu8 {
+                i += 1u64
+            }
+            if i >= bytes.len() { break }
+            let marker = bytes[i]
+            i += 1u64
+            if marker == 0xD9u8 || marker == 0xDAu8 { break }
+            if i + 2u64 > bytes.len() { break }
+            let seg_len = rd_u16_be(bytes, i).to_u64()
+            if seg_len < 2u64 || i + seg_len > bytes.len() { break }
+            if marker >= 0xC0u8 && marker <= 0xC3u8 && seg_len >= 7u64 {
+                let h = rd_u16_be(bytes, i + 3u64).to_u32()
+                let w = rd_u16_be(bytes, i + 5u64).to_u32()
+                return .Some((w, h))
+            }
+            i += seg_len
+        }
+    }
+    .None
+}
+
+priv fn photo_find_handler(ph: PhotoState, base: u64) -> Option<u64> {
+    if base == 0u64 { return .None }
+    for i in 0u64..ph.handlers.len() {
+        if ph.handlers[i].ptr == base { return .Some(i) }
+    }
+    .None
+}
+
+priv fn photo_find_factory(ph: PhotoState, ptr: u64) -> Option<u64> {
+    if ptr == 0u64 { return .None }
+    for i in 0u64..ph.factories.len() {
+        if ph.factories[i].ptr == ptr { return .Some(i) }
+    }
+    .None
+}
+
+priv fn photo_base_from_init(p: u64) -> u64 {
+    if p <= 8u64 { 0u64 } else { p - 8u64 }
+}
+
+priv fn photo_handler_add_ref(mut state: PrintImg2State, base: u64) -> u32 {
+    let .Some(idx) = photo_find_handler(state.photo, base) else { return 0u32 }
+    let n = sat_add32(state.photo.handlers[idx].refs, 1u32)
+    state.photo.handlers[idx].refs = n
+    n
+}
+
+priv fn photo_handler_release(mut state: PrintImg2State, base: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(idx) = photo_find_handler(state.photo, base) else { return 0u32 }
+    let prev = state.photo.handlers[idx].refs
+    if prev > 1u32 {
+        state.photo.handlers[idx].refs = prev - 1u32
+        return prev - 1u32
+    }
+    if (try state.photo.handlers.remove(idx)) is .Err(_) {}
+    state.photo.active_objects = sat_sub32(state.photo.active_objects, 1u32)
+    priv_free(mut state, base)
+    0u32
+}
+
+priv fn photo_handler_qi(
+    mut state: PrintImg2State,
+    base: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_POINTER }
+    guest_wr_null_out(ppv_va)
+    if base == 0u64 || photo_find_handler(state.photo, base).is_none() { return E_INVALIDARG }
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_IPROPERTYSTORE {
+        let _ = photo_handler_add_ref(mut state, base)
+        let _ = guest_wr_u64(ppv_va, base)
+        return S_OK
+    }
+    if iid == IID_IINITIALIZE_WITH_STREAM {
+        let _ = photo_handler_add_ref(mut state, base)
+        let _ = guest_wr_u64(ppv_va, base + 8u64)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn photo_init_with_stream(
+    mut state: PrintImg2State,
+    base: u64,
+    stream_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    if base == 0u64 || stream_va == 0u64 || photo_find_handler(state.photo, base).is_none() {
+        return E_INVALIDARG
+    }
+    let scratch = priv_alloc_zero(mut state, 16u64 + 65536u64)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    let pos_va = scratch
+    let got_va = scratch + 8u64
+    let buf_va = scratch + 16u64
+    let _ = com_call_slot(mut state, stream_va, 5u64, 0u64, 0u64, pos_va)
+    let hr = com_call_slot(mut state, stream_va, 3u64, buf_va, 65536u64, got_va)
+    if hr < 0i32 {
+        priv_free(mut state, scratch)
+        return hr
+    }
+    let got = (guest_rd_u32(got_va) ?? 0u32).to_u64()
+    let n = if got < 65536u64 { got } else { 65536u64 }
+    let bytes = guest_read_bytes(buf_va, n)
+    priv_free(mut state, scratch)
+
+    let parsed: Vec<PhotoProp> = []
+    if probe_image_dimensions(bytes.view_of()) is .Some(dims) {
+        parsed.push(PhotoProp {
+            key: PropertyKey { fmtid: FMTID_IMAGE_PROPERTIES, pid: PID_IMAGE_HORIZONTAL_SIZE }
+            val: dims.0
+        })
+        parsed.push(PhotoProp {
+            key: PropertyKey { fmtid: FMTID_IMAGE_PROPERTIES, pid: PID_IMAGE_VERTICAL_SIZE }
+            val: dims.1
+        })
+    }
+    if photo_find_handler(state.photo, base) is .Some(idx) {
+        state.photo.handlers[idx].props = move parsed
+    }
+    S_OK
+}
+
+priv fn photo_factory_add_ref(mut state: PrintImg2State, ptr: u64) -> u32 {
+    let .Some(idx) = photo_find_factory(state.photo, ptr) else { return 0u32 }
+    let n = sat_add32(state.photo.factories[idx].refs, 1u32)
+    state.photo.factories[idx].refs = n
+    n
+}
+
+priv fn photo_factory_release(mut state: PrintImg2State, ptr: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(idx) = photo_find_factory(state.photo, ptr) else { return 0u32 }
+    let prev = state.photo.factories[idx].refs
+    if prev > 1u32 {
+        state.photo.factories[idx].refs = prev - 1u32
+        return prev - 1u32
+    }
+    let kept: Vec<PhotoFactoryEntry> = Vec.with_capacity(state.photo.factories.len() - 1u64)
+    for i in 0u64..state.photo.factories.len() {
+        if i != idx { kept.push(state.photo.factories[i]) }
+    }
+    state.photo.factories = move kept
+    state.photo.active_objects = sat_sub32(state.photo.active_objects, 1u32)
+    priv_free(mut state, ptr)
+    0u32
+}
+
+priv fn photo_factory_qi(
+    mut state: PrintImg2State,
+    ptr: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_POINTER }
+    guest_wr_null_out(ppv_va)
+    if photo_find_factory(state.photo, ptr).is_none() { return E_POINTER }
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_ICLASSFACTORY {
+        let _ = photo_factory_add_ref(mut state, ptr)
+        let _ = guest_wr_u64(ppv_va, ptr)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn dispatch_photo_com(
+    mut state: PrintImg2State,
+    s: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    if s < VT_PHOTO_PS_BASE {
+        let slot = s - VT_PHOTO_CF_BASE
+        return match slot {
+            0u64 => hresult_to_rax(photo_factory_qi(mut state, a.rcx, a.rdx, a.r8))
+            1u64 => photo_factory_add_ref(mut state, a.rcx).to_u64()
+            2u64 => photo_factory_release(mut state, a.rcx).to_u64()
+            3u64 => {
+                if a.r9 == 0u64 { return hresult_to_rax(E_POINTER) }
+                guest_wr_null_out(a.r9)
+                if a.rdx != 0u64 { return hresult_to_rax(CLASS_E_NOAGGREGATION) }
+                if !ensure_vtables(mut state) { return hresult_to_rax(E_OUTOFMEMORY) }
+                let vtbls: [u64; 2] = [vtbl_addr(state, VT_PHOTO_PS_BASE), vtbl_addr(state, VT_PHOTO_INIT_BASE)]
+                let obj = alloc_com_header(mut state, vtbls)
+                if obj == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+                state.photo.active_objects = sat_add32(state.photo.active_objects, 1u32)
+                state.photo.handlers.push(PhotoHandlerEntry { ptr: obj, refs: 1u32, props: [] })
+                let hr = photo_handler_qi(mut state, obj, a.r8, a.r9)
+                let _ = photo_handler_release(mut state, obj)
+                hresult_to_rax(hr)
+            }
+            4u64 => {
+                if a.i32(1u64) != 0i32 {
+                    state.photo.server_locks = sat_add32(state.photo.server_locks, 1u32)
+                } else {
+                    state.photo.server_locks = sat_sub32(state.photo.server_locks, 1u32)
+                }
+                hresult_to_rax(S_OK)
+            }
+            _ => hresult_to_rax(E_NOTIMPL)
+        }
+    }
+    if s < VT_PHOTO_INIT_BASE {
+        let slot = s - VT_PHOTO_PS_BASE
+        return match slot {
+            0u64 => hresult_to_rax(photo_handler_qi(mut state, a.rcx, a.rdx, a.r8))
+            1u64 => photo_handler_add_ref(mut state, a.rcx).to_u64()
+            2u64 => photo_handler_release(mut state, a.rcx).to_u64()
+            3u64 => {
+                if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+                let .Some(idx) = photo_find_handler(state.photo, a.rcx) else {
+                    return hresult_to_rax(E_POINTER)
+                }
+                let _ = guest_wr_u32(a.rdx, low_u32(state.photo.handlers[idx].props.len()))
+                hresult_to_rax(S_OK)
+            }
+            4u64 => {
+                if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+                let .Some(idx) = photo_find_handler(state.photo, a.rcx) else {
+                    return hresult_to_rax(E_POINTER)
+                }
+                let k = a.u32(1u64).to_u64()
+                if k >= state.photo.handlers[idx].props.len() { return hresult_to_rax(E_INVALIDARG) }
+                let _ = guest_write_pkey(a.r8, state.photo.handlers[idx].props[k].key)
+                hresult_to_rax(S_OK)
+            }
+            5u64 => {
+                if a.rdx == 0u64 || a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+                let .Some(idx) = photo_find_handler(state.photo, a.rcx) else {
+                    return hresult_to_rax(E_POINTER)
+                }
+                let _ = guest_zero(a.r8, 24u64)
+                let .Some(want) = guest_read_pkey(a.rdx) else { return hresult_to_rax(E_POINTER) }
+                let found: Option<u32> = .None
+                for i in 0u64..state.photo.handlers[idx].props.len() {
+                    if state.photo.handlers[idx].props[i].key == want {
+                        found = .Some(state.photo.handlers[idx].props[i].val)
+                        break
+                    }
+                }
+                if found is .Some(v) {
+                    let _ = guest_wr_u16(a.r8, VT_UI4)
+                    let _ = guest_wr_u32(a.r8 + 8u64, v)
+                } else {
+                    let _ = guest_wr_u16(a.r8, VT_EMPTY)
+                }
+                hresult_to_rax(S_OK)
+            }
+            6u64 | 7u64 => hresult_to_rax(STG_E_ACCESSDENIED)
+            _ => hresult_to_rax(E_NOTIMPL)
+        }
+    }
+    let slot = s - VT_PHOTO_INIT_BASE
+    let base = photo_base_from_init(a.rcx)
+    match slot {
+        0u64 => hresult_to_rax(photo_handler_qi(mut state, base, a.rdx, a.r8))
+        1u64 => photo_handler_add_ref(mut state, base).to_u64()
+        2u64 => photo_handler_release(mut state, base).to_u64()
+        3u64 => hresult_to_rax(photo_init_with_stream(mut state, base, a.rdx))
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_photo_export(
+    mut state: PrintImg2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match id {
+        0u32 => {
+            let hr = if state.photo.active_objects == 0u32 && state.photo.server_locks == 0u32 {
+                S_OK
+            } else {
+                S_FALSE
+            }
+            .Some(hresult_to_rax(hr))
+        }
+        1u32 => {
+            if a.r8 == 0u64 { return .Some(hresult_to_rax(E_POINTER)) }
+            guest_wr_null_out(a.r8)
+            let .Some(clsid) = guest_read_guid(a.rcx) else { return .Some(hresult_to_rax(E_INVALIDARG)) }
+            if clsid != CLSID_PHOTO_METADATA_HANDLER {
+                return .Some(hresult_to_rax(CLASS_E_CLASSNOTAVAILABLE))
+            }
+            if !ensure_vtables(mut state) { return .Some(hresult_to_rax(E_OUTOFMEMORY)) }
+            let vtbls: [u64; 1] = [vtbl_addr(state, VT_PHOTO_CF_BASE)]
+            let fac = alloc_com_header(mut state, vtbls)
+            if fac == 0u64 { return .Some(hresult_to_rax(E_OUTOFMEMORY)) }
+            state.photo.active_objects = sat_add32(state.photo.active_objects, 1u32)
+            state.photo.factories.push(PhotoFactoryEntry { ptr: fac, refs: 1u32 })
+            let hr = photo_factory_qi(mut state, fac, a.rdx, a.r8)
+            let _ = photo_factory_release(mut state, fac)
+            .Some(hresult_to_rax(hr))
+        }
+        2u32 | 3u32 => .Some(hresult_to_rax(S_OK))
+        _ => .None
+    }
+}
+
+// ===========================================================================
+// wmphoto.dll (4 exports + 43 internal COM vtable slots)
+// ===========================================================================
+
+priv const CLSID_WIC_WMP_DECODER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xA26C_EC36u32
+    data2: 0x234Cu16
+    data3: 0x4950u16
+    data4: [0xAEu8, 0x16u8, 0xE3u8, 0x4Au8, 0xACu8, 0xE7u8, 0x1Du8, 0x0Du8]
+}
+priv const CLSID_WIC_WMP_ENCODER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xAC4C_E3CBu32
+    data2: 0xE1C1u16
+    data3: 0x44CDu16
+    data4: [0x82u8, 0x15u8, 0x5Au8, 0x16u8, 0x65u8, 0x50u8, 0x9Eu8, 0xC2u8]
+}
+priv const GUID_CONTAINER_FORMAT_WMP: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x57A3_7CAAu32
+    data2: 0x367Au16
+    data3: 0x4540u16
+    data4: [0x91u8, 0x6Bu8, 0xF1u8, 0x83u8, 0xC5u8, 0x09u8, 0x3Au8, 0x4Bu8]
+}
+priv const IID_IWIC_BITMAP_SOURCE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_0120u32
+    data2: 0xA8F2u16
+    data3: 0x4877u16
+    data4: [0xBAu8, 0x0Au8, 0xFDu8, 0x2Bu8, 0x66u8, 0x45u8, 0xFBu8, 0x94u8]
+}
+priv const IID_IWIC_BITMAP_FRAME_DECODE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x3B16_811Bu32
+    data2: 0x6A43u16
+    data3: 0x4EC9u16
+    data4: [0xA8u8, 0x13u8, 0x3Du8, 0x93u8, 0x0Cu8, 0x13u8, 0xB9u8, 0x40u8]
+}
+priv const IID_IWIC_BITMAP_DECODER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x9EDD_E9E7u32
+    data2: 0x8DEEu16
+    data3: 0x47EAu16
+    data4: [0x99u8, 0xDFu8, 0xE6u8, 0xFAu8, 0xF2u8, 0xEDu8, 0x44u8, 0xBFu8]
+}
+priv const IID_IWIC_BITMAP_ENCODER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_0103u32
+    data2: 0xA8F2u16
+    data3: 0x4877u16
+    data4: [0xBAu8, 0x0Au8, 0xFDu8, 0x2Bu8, 0x66u8, 0x45u8, 0xFBu8, 0x94u8]
+}
+priv const GUID_WIC_PIXEL_FORMAT_24BPP_BGR: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x6FDD_C324u32
+    data2: 0x4E03u16
+    data3: 0x4BFEu16
+    data4: [0xB1u8, 0x85u8, 0x3Du8, 0x77u8, 0x76u8, 0x8Du8, 0xC9u8, 0x0Cu8]
+}
+
+priv const WINCODEC_ERR_WRONGSTATE: i32 = -0x7767_D0FC // 0x8898_2F04
+priv const WINCODEC_ERR_NOTINITIALIZED: i32 = -0x7767_D0F4 // 0x8898_2F0C
+priv const WINCODEC_ERR_CODECNOTHUMBNAIL: i32 = -0x7767_D0BC // 0x8898_2F44
+priv const WINCODEC_ERR_PALETTEUNAVAILABLE: i32 = -0x7767_D0BB // 0x8898_2F45
+priv const WINCODEC_ERR_BADHEADER: i32 = -0x7767_D09F // 0x8898_2F61
+priv const WINCODEC_ERR_FRAMEMISSING: i32 = -0x7767_D09E // 0x8898_2F62
+priv const WINCODEC_ERR_STREAMREAD: i32 = -0x7767_D08E // 0x8898_2F72
+priv const WINCODEC_ERR_UNSUPPORTEDOPERATION: i32 = -0x7767_D07F // 0x8898_2F81
+
+priv const WIC_DECODER_CAP_SAME_ENCODER: u32 = 0x01u32
+priv const WIC_DECODER_CAP_CAN_DECODE_SOME: u32 = 0x10u32
+
+@derive(Copy, Eq)
+priv struct JxrHeaderInfo {
+    width: u32
+    height: u32
+    dpi_x_bits: u64
+    dpi_y_bits: u64
+    pixel_format: port_bytes.Guid
+}
+
+priv fn parse_jxr_header(data: [u8]) -> Result<JxrHeaderInfo, i32> {
+    if data.len() < 8u64
+        || data[0u64] != 0x49u8 || data[1u64] != 0x49u8
+        || data[2u64] != 0xBCu8 || data[3u64] != 0x01u8
+    {
+        return .Err(WINCODEC_ERR_BADHEADER)
+    }
+    let ifd_off = std.bytes.load_u32_le(data, 4u64).to_u64()
+    if ifd_off > data.len() || data.len() - ifd_off < 2u64 {
+        return .Err(WINCODEC_ERR_BADHEADER)
+    }
+    let entry_count = std.bytes.load_u16_le(data, ifd_off).to_u64()
+    let width = 0u32
+    let height = 0u32
+    let dpi_x_bits = std.f64.to_bits(96.0)
+    let dpi_y_bits = std.f64.to_bits(96.0)
+    let pixel_format = GUID_WIC_PIXEL_FORMAT_24BPP_BGR
+
+    for i in 0u64..entry_count {
+        let .Some(step) = checked_mul64(i, 12u64) else { return .Err(WINCODEC_ERR_BADHEADER) }
+        let .Some(head) = checked_add64(ifd_off, 2u64) else { return .Err(WINCODEC_ERR_BADHEADER) }
+        let .Some(base) = checked_add64(head, step) else { return .Err(WINCODEC_ERR_BADHEADER) }
+        if base > data.len() || data.len() - base < 12u64 { break }
+        let tag = std.bytes.load_u16_le(data, base)
+        let typ = std.bytes.load_u16_le(data, base + 2u64)
+        let count = std.bytes.load_u32_le(data, base + 4u64)
+        let val_or_off = std.bytes.load_u32_le(data, base + 8u64)
+        if tag == 0xBC01u16 && count == 16u32 {
+            let off = val_or_off.to_u64()
+            if off <= data.len() && data.len() - off >= 16u64 {
+                pixel_format = port_bytes.Guid {
+                    data1: std.bytes.load_u32_le(data, off)
+                    data2: std.bytes.load_u16_le(data, off + 4u64)
+                    data3: std.bytes.load_u16_le(data, off + 6u64)
+                    data4: [
+                        data[off + 8u64], data[off + 9u64], data[off + 10u64], data[off + 11u64]
+                        data[off + 12u64], data[off + 13u64], data[off + 14u64], data[off + 15u64]
+                    ]
+                }
+            }
+        } else if tag == 0xBC80u16 {
+            width = if typ == 3u16 { val_or_off & 0xFFFFu32 } else { val_or_off }
+        } else if tag == 0xBC81u16 {
+            height = if typ == 3u16 { val_or_off & 0xFFFFu32 } else { val_or_off }
+        } else if tag == 0xBC82u16 && typ == 11u16 {
+            let f = std.f32.from_bits(val_or_off).to_f64()
+            if std.f64.is_finite(f) && f > 0.0 {
+                dpi_x_bits = std.f64.to_bits(f)
+            }
+        } else if tag == 0xBC83u16 && typ == 11u16 {
+            let f = std.f32.from_bits(val_or_off).to_f64()
+            if std.f64.is_finite(f) && f > 0.0 {
+                dpi_y_bits = std.f64.to_bits(f)
+            }
+        }
+    }
+    if width == 0u32 || height == 0u32 {
+        return .Err(WINCODEC_ERR_BADHEADER)
+    }
+    .Ok(JxrHeaderInfo { width, height, dpi_x_bits, dpi_y_bits, pixel_format })
+}
+
+@derive(Copy, Eq)
+priv enum WmpObjKind {
+    FactoryDecoder
+    FactoryEncoder
+    Decoder
+    Frame
+    Encoder
+}
+
+@derive(Copy)
+priv struct WmpComEntry {
+    ptr: u64
+    refs: u32
+    kind: WmpObjKind
+    has_info: bool
+    info: JxrHeaderInfo
+    enc_init: bool
+}
+
+priv struct WmphotoState {
+    active_objects: u32
+    server_locks: u32
+    objs: Vec<WmpComEntry>
+}
+
+priv fn wmphoto_state_empty() -> WmphotoState {
+    WmphotoState { active_objects: 0u32, server_locks: 0u32, objs: [] }
+}
+
+priv fn jxr_info_zero() -> JxrHeaderInfo {
+    JxrHeaderInfo {
+        width: 0u32
+        height: 0u32
+        dpi_x_bits: 0u64
+        dpi_y_bits: 0u64
+        pixel_format: GUID_WIC_PIXEL_FORMAT_24BPP_BGR
+    }
+}
+
+priv fn wmp_find_idx(wmp: WmphotoState, ptr: u64) -> Option<u64> {
+    if ptr == 0u64 { return .None }
+    for i in 0u64..wmp.objs.len() {
+        if wmp.objs[i].ptr == ptr { return .Some(i) }
+    }
+    .None
+}
+
+priv fn wmp_spawn(mut state: PrintImg2State, kind: WmpObjKind, has_info: bool, info: JxrHeaderInfo) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if !ensure_vtables(mut state) { return 0u64 }
+    let base = match kind {
+        .FactoryDecoder | .FactoryEncoder => VT_WMP_CF_BASE
+        .Decoder => VT_WMP_DEC_BASE
+        .Frame => VT_WMP_FRM_BASE
+        .Encoder => VT_WMP_ENC_BASE
+    }
+    let vtbls: [u64; 1] = [vtbl_addr(state, base)]
+    let p = alloc_com_header(mut state, vtbls)
+    if p == 0u64 { return 0u64 }
+    state.wmp.active_objects = sat_add32(state.wmp.active_objects, 1u32)
+    state.wmp.objs.push(WmpComEntry { ptr: p, refs: 1u32, kind, has_info, info, enc_init: false })
+    p
+}
+
+priv fn wmp_add_ref(mut state: PrintImg2State, ptr: u64) -> u32 {
+    let .Some(idx) = wmp_find_idx(state.wmp, ptr) else { return 0u32 }
+    let n = sat_add32(state.wmp.objs[idx].refs, 1u32)
+    state.wmp.objs[idx].refs = n
+    n
+}
+
+priv fn wmp_release(mut state: PrintImg2State, ptr: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(idx) = wmp_find_idx(state.wmp, ptr) else { return 0u32 }
+    let prev = state.wmp.objs[idx].refs
+    if prev > 1u32 {
+        state.wmp.objs[idx].refs = prev - 1u32
+        return prev - 1u32
+    }
+    let kept: Vec<WmpComEntry> = Vec.with_capacity(state.wmp.objs.len() - 1u64)
+    for i in 0u64..state.wmp.objs.len() {
+        if i != idx { kept.push(state.wmp.objs[i]) }
+    }
+    state.wmp.objs = move kept
+    state.wmp.active_objects = sat_sub32(state.wmp.active_objects, 1u32)
+    priv_free(mut state, ptr)
+    0u32
+}
+
+priv fn wmp_qi(
+    mut state: PrintImg2State,
+    ptr: u64,
+    riid_va: u64,
+    ppv_va: u64,
+    iid1: port_bytes.Guid,
+    iid2: port_bytes.Guid,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_POINTER }
+    guest_wr_null_out(ppv_va)
+    if wmp_find_idx(state.wmp, ptr).is_none() { return E_POINTER }
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+    if iid == IID_IUNKNOWN || iid == iid1 || iid == iid2 {
+        let _ = wmp_add_ref(mut state, ptr)
+        let _ = guest_wr_u64(ppv_va, ptr)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn wmp_dispatch_cf(
+    mut state: PrintImg2State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0u64 => hresult_to_rax(wmp_qi(mut state, a.rcx, a.rdx, a.r8, IID_ICLASSFACTORY, IID_ICLASSFACTORY))
+        1u64 => wmp_add_ref(mut state, a.rcx).to_u64()
+        2u64 => wmp_release(mut state, a.rcx).to_u64()
+        3u64 => {
+            if a.r9 == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(a.r9)
+            if a.rdx != 0u64 { return hresult_to_rax(CLASS_E_NOAGGREGATION) }
+            let .Some(idx) = wmp_find_idx(state.wmp, a.rcx) else {
+                return hresult_to_rax(E_INVALIDARG)
+            }
+            let is_dec = state.wmp.objs[idx].kind == .FactoryDecoder
+            let obj = wmp_spawn(mut state, if is_dec { .Decoder } else { .Encoder }, false, jxr_info_zero())
+            if obj == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+            let iid = if is_dec { IID_IWIC_BITMAP_DECODER } else { IID_IWIC_BITMAP_ENCODER }
+            let hr = wmp_qi(mut state, obj, a.r8, a.r9, iid, iid)
+            let _ = wmp_release(mut state, obj)
+            hresult_to_rax(hr)
+        }
+        4u64 => {
+            if a.i32(1u64) != 0i32 {
+                state.wmp.server_locks = sat_add32(state.wmp.server_locks, 1u32)
+            } else {
+                state.wmp.server_locks = sat_sub32(state.wmp.server_locks, 1u32)
+            }
+            hresult_to_rax(S_OK)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn wmp_dispatch_dec(
+    mut state: PrintImg2State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    match slot {
+        0u64 => hresult_to_rax(wmp_qi(mut state, a.rcx, a.rdx, a.r8, IID_IWIC_BITMAP_DECODER, IID_IWIC_BITMAP_DECODER))
+        1u64 => wmp_add_ref(mut state, a.rcx).to_u64()
+        2u64 => wmp_release(mut state, a.rcx).to_u64()
+        3u64 => {
+            // QueryCapability(this, pStream, pdwCap)
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hresult_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.r8, 0u32)
+            let .Some(data) = read_all_from_istream(mut state, a.rdx, 16u64) else {
+                return hresult_to_rax(WINCODEC_ERR_STREAMREAD)
+            }
+            if data.len() >= 4u64
+                && data[0u64] == 0x49u8 && data[1u64] == 0x49u8
+                && data[2u64] == 0xBCu8 && data[3u64] == 0x01u8
+            {
+                let _ = guest_wr_u32(a.r8, WIC_DECODER_CAP_SAME_ENCODER | WIC_DECODER_CAP_CAN_DECODE_SOME)
+            }
+            hresult_to_rax(S_OK)
+        }
+        4u64 => {
+            // Initialize(this, pStream, cacheOpts)
+            if a.rcx == 0u64 || a.rdx == 0u64 { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(idx) = wmp_find_idx(state.wmp, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if state.wmp.objs[idx].has_info { return hresult_to_rax(WINCODEC_ERR_WRONGSTATE) }
+            let .Some(data) = read_all_from_istream(mut state, a.rdx, 16u64 * 1024u64 * 1024u64) else {
+                return hresult_to_rax(WINCODEC_ERR_STREAMREAD)
+            }
+            let info = match parse_jxr_header(data.view_of()) {
+                .Ok(i) => i
+                .Err(hr) => return hresult_to_rax(hr)
+            }
+            let .Some(idx2) = wmp_find_idx(state.wmp, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if state.wmp.objs[idx2].has_info { return hresult_to_rax(WINCODEC_ERR_WRONGSTATE) }
+            state.wmp.objs[idx2].has_info = true
+            state.wmp.objs[idx2].info = info
+            hresult_to_rax(S_OK)
+        }
+        5u64 => {
+            if a.rdx == 0u64 { return hresult_to_rax(E_INVALIDARG) }
+            let _ = guest_write_guid(a.rdx, GUID_CONTAINER_FORMAT_WMP)
+            hresult_to_rax(S_OK)
+        }
+        6u64 | 8u64 | 9u64 => {
+            guest_wr_null_out(a.rdx)
+            hresult_to_rax(WINCODEC_ERR_UNSUPPORTEDOPERATION)
+        }
+        7u64 => hresult_to_rax(WINCODEC_ERR_PALETTEUNAVAILABLE)
+        10u64 => {
+            if a.r9 == 0u64 { return hresult_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.r9, 0u32)
+            hresult_to_rax(S_OK)
+        }
+        11u64 => {
+            guest_wr_null_out(a.rdx)
+            hresult_to_rax(WINCODEC_ERR_CODECNOTHUMBNAIL)
+        }
+        12u64 => {
+            if a.rcx == 0u64 || a.rdx == 0u64 { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(idx) = wmp_find_idx(state.wmp, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if !state.wmp.objs[idx].has_info { return hresult_to_rax(WINCODEC_ERR_NOTINITIALIZED) }
+            let _ = guest_wr_u32(a.rdx, 1u32)
+            hresult_to_rax(S_OK)
+        }
+        13u64 => {
+            if a.rcx == 0u64 || a.r8 == 0u64 { return hresult_to_rax(E_INVALIDARG) }
+            guest_wr_null_out(a.r8)
+            let .Some(idx) = wmp_find_idx(state.wmp, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if !state.wmp.objs[idx].has_info { return hresult_to_rax(WINCODEC_ERR_NOTINITIALIZED) }
+            if a.u32(1u64) != 0u32 { return hresult_to_rax(WINCODEC_ERR_FRAMEMISSING) }
+            let info = state.wmp.objs[idx].info
+            let frm = wmp_spawn(mut state, .Frame, true, info)
+            if frm == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.r8, frm)
+            hresult_to_rax(S_OK)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn wmp_dispatch_frm(
+    mut state: PrintImg2State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0u64 => hresult_to_rax(wmp_qi(mut state, a.rcx, a.rdx, a.r8, IID_IWIC_BITMAP_SOURCE, IID_IWIC_BITMAP_FRAME_DECODE))
+        1u64 => wmp_add_ref(mut state, a.rcx).to_u64()
+        2u64 => wmp_release(mut state, a.rcx).to_u64()
+        3u64 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(idx) = wmp_find_idx(state.wmp, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let info = state.wmp.objs[idx].info
+            let _ = guest_wr_u32(a.rdx, info.width)
+            let _ = guest_wr_u32(a.r8, info.height)
+            hresult_to_rax(S_OK)
+        }
+        4u64 => {
+            if a.rdx == 0u64 { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(idx) = wmp_find_idx(state.wmp, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let _ = guest_write_guid(a.rdx, state.wmp.objs[idx].info.pixel_format)
+            hresult_to_rax(S_OK)
+        }
+        5u64 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(idx) = wmp_find_idx(state.wmp, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let info = state.wmp.objs[idx].info
+            let _ = guest_wr_u64(a.rdx, info.dpi_x_bits)
+            let _ = guest_wr_u64(a.r8, info.dpi_y_bits)
+            hresult_to_rax(S_OK)
+        }
+        6u64 => hresult_to_rax(WINCODEC_ERR_PALETTEUNAVAILABLE)
+        7u64 => hresult_to_rax(WINCODEC_ERR_UNSUPPORTEDOPERATION)
+        8u64 => {
+            guest_wr_null_out(a.rdx)
+            hresult_to_rax(WINCODEC_ERR_UNSUPPORTEDOPERATION)
+        }
+        9u64 => {
+            if a.r9 == 0u64 { return hresult_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.r9, 0u32)
+            hresult_to_rax(S_OK)
+        }
+        10u64 => {
+            guest_wr_null_out(a.rdx)
+            hresult_to_rax(WINCODEC_ERR_CODECNOTHUMBNAIL)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn wmp_dispatch_enc(
+    mut state: PrintImg2State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0u64 => hresult_to_rax(wmp_qi(mut state, a.rcx, a.rdx, a.r8, IID_IWIC_BITMAP_ENCODER, IID_IWIC_BITMAP_ENCODER))
+        1u64 => wmp_add_ref(mut state, a.rcx).to_u64()
+        2u64 => wmp_release(mut state, a.rcx).to_u64()
+        3u64 => {
+            if a.rcx == 0u64 || a.rdx == 0u64 { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(idx) = wmp_find_idx(state.wmp, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if state.wmp.objs[idx].enc_init { return hresult_to_rax(WINCODEC_ERR_WRONGSTATE) }
+            state.wmp.objs[idx].enc_init = true
+            hresult_to_rax(S_OK)
+        }
+        4u64 => {
+            if a.rdx == 0u64 { return hresult_to_rax(E_INVALIDARG) }
+            let _ = guest_write_guid(a.rdx, GUID_CONTAINER_FORMAT_WMP)
+            hresult_to_rax(S_OK)
+        }
+        5u64 | 12u64 => {
+            guest_wr_null_out(a.rdx)
+            hresult_to_rax(WINCODEC_ERR_UNSUPPORTEDOPERATION)
+        }
+        6u64 | 7u64 | 8u64 | 9u64 | 11u64 => hresult_to_rax(WINCODEC_ERR_UNSUPPORTEDOPERATION)
+        10u64 => {
+            guest_wr_null_out(a.rdx)
+            guest_wr_null_out(a.r8)
+            hresult_to_rax(WINCODEC_ERR_UNSUPPORTEDOPERATION)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_wmphoto_com(
+    mut state: PrintImg2State,
+    s: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    if s < VT_WMP_DEC_BASE {
+        return wmp_dispatch_cf(mut state, s - VT_WMP_CF_BASE, a)
+    }
+    if s < VT_WMP_FRM_BASE {
+        return wmp_dispatch_dec(mut state, s - VT_WMP_DEC_BASE, a)
+    }
+    if s < VT_WMP_ENC_BASE {
+        return wmp_dispatch_frm(mut state, s - VT_WMP_FRM_BASE, a)
+    }
+    wmp_dispatch_enc(mut state, s - VT_WMP_ENC_BASE, a)
+}
+
+priv fn dispatch_wmphoto_export(
+    mut state: PrintImg2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match id {
+        0u32 => {
+            let hr = if state.wmp.active_objects == 0u32 && state.wmp.server_locks == 0u32 {
+                S_OK
+            } else {
+                S_FALSE
+            }
+            .Some(hresult_to_rax(hr))
+        }
+        1u32 => {
+            if a.r8 == 0u64 { return .Some(hresult_to_rax(E_POINTER)) }
+            guest_wr_null_out(a.r8)
+            let .Some(clsid) = guest_read_guid(a.rcx) else { return .Some(hresult_to_rax(E_INVALIDARG)) }
+            let kind = if clsid == CLSID_WIC_WMP_DECODER {
+                WmpObjKind.FactoryDecoder
+            } else if clsid == CLSID_WIC_WMP_ENCODER {
+                WmpObjKind.FactoryEncoder
+            } else {
+                return .Some(hresult_to_rax(CLASS_E_CLASSNOTAVAILABLE))
+            }
+            let fac = wmp_spawn(mut state, kind, false, jxr_info_zero())
+            if fac == 0u64 { return .Some(hresult_to_rax(E_OUTOFMEMORY)) }
+            let hr = wmp_qi(mut state, fac, a.rdx, a.r8, IID_ICLASSFACTORY, IID_ICLASSFACTORY)
+            let _ = wmp_release(mut state, fac)
+            .Some(hresult_to_rax(hr))
+        }
+        2u32 | 3u32 => .Some(hresult_to_rax(S_OK))
+        _ => .None
+    }
+}

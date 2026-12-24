@@ -1,0 +1,1081 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit tests for win32_t3_print_img_2 (slot 0x92) covering export catalog
+// integrity, canonical DLL aliasing, 0 overlap with win32_system_misc, strict
+// .Ordinal(N) + forward registration, fail-closed PrintImg2Host.Unavailable,
+// unaligned guest memory access, idempotent destroy(), and functional behavior
+// across all 9 DLLs (colorcnv, localui, ntprint, photometadatahandler,
+// twaindsm, wiaservc, winprint, winspool_drv, wmphoto).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+namespace win32_t3_print_img_2
+
+priv fn t_eq<T: Eq>(a: T, b: T) {
+    assert(a == b)
+}
+
+priv fn t_hr(raw: u64) -> i32 {
+    low_u32(raw).cast_signed()
+}
+
+priv fn t_alloc(mut h: win32_rt_base.GuestHeap, bytes: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let p = (try h.alloc(0u32, bytes)).ok() ?? 0u64
+    if p != 0u64 { port_guest_mem.GuestMemSys.zero(p, bytes) }
+    p
+}
+
+priv fn t_free_heap(mut h: win32_rt_base.GuestHeap) needs { port_guest_mem.GuestMemSys } {
+    if (try h.destroy()) is .Err(_) {}
+}
+
+priv fn t_wstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let enc = win32_rt_base.utf8_to_utf16le_z(s)
+    let p = t_alloc(mut h, enc.len() + 2u64)
+    let _ = guest_write_bytes(p, enc.view_of())
+    p
+}
+
+priv fn t_astr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = t_alloc(mut h, s.len() + 2u64)
+    write_ansi_z(p, s.len() + 1u64, s)
+    p
+}
+
+priv fn t_guid(mut h: win32_rt_base.GuestHeap, g: port_bytes.Guid) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let p = t_alloc(mut h, 20u64)
+    let _ = guest_write_guid(p, g)
+    p
+}
+
+priv fn t_stack(mut h: win32_rt_base.GuestHeap, vals: [u64]) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let p = t_alloc(mut h, (vals.len() + 1u64) * 8u64)
+    for i in 0u64..vals.len() {
+        port_guest_mem.GuestMemSys.wr_u64(p + i * 8u64, vals[i])
+    }
+    p
+}
+
+priv fn t_call(mut s: PrintImg2State, dll: str, name: str, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    dispatch_by_dll_and_name(mut s, dll, name, a) ?? 0xDEAD_BEEFu64
+}
+
+priv fn t_call_h(mut s: PrintImg2State, dll: str, name: str, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, PrintImg2Host
+} {
+    dispatch_by_dll_and_name_with_host(mut s, dll, name, a) ?? 0xDEAD_BEEFu64
+}
+
+priv fn t_com(mut s: PrintImg2State, obj: u64, slot: u64, rdx: u64, r8: u64, r9: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj)
+    let fn_va = port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8u64)
+    dispatch_va(mut s, fn_va, Win64Args.from_regs(obj, rdx, r8, r9, 0u64)) ?? 0xDEAD_BEEFu64
+}
+
+priv fn t_com_s(mut s: PrintImg2State, obj: u64, slot: u64, rdx: u64, r8: u64, r9: u64, sva: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj)
+    let fn_va = port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8u64)
+    dispatch_va(mut s, fn_va, Win64Args.from_regs(obj, rdx, r8, r9, sva)) ?? 0xDEAD_BEEFu64
+}
+
+priv fn t_com_h(mut s: PrintImg2State, obj: u64, slot: u64, rdx: u64, r8: u64, r9: u64, sva: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, PrintImg2Host
+} {
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj)
+    let fn_va = port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8u64)
+    dispatch_va_with_host(mut s, fn_va, Win64Args.from_regs(obj, rdx, r8, r9, sva)) ?? 0xDEAD_BEEFu64
+}
+
+// ---------------------------------------------------------------------------
+// Stateless mock guest-memory COM objects & PrintImg2Host test layer
+// Mock object layout (40 bytes): vtbl@0, data_ptr@8, cur_len@16, max_len@24, pos@32
+// ---------------------------------------------------------------------------
+
+priv const MOCK_FN_ISTREAM_READ: u64 = 0x1000_0010u64
+priv const MOCK_FN_ISTREAM_SEEK: u64 = 0x1000_0020u64
+priv const MOCK_FN_MBUF_SETLEN: u64 = 0x1000_0030u64
+priv const MOCK_FN_MBUF_GETMAX: u64 = 0x1000_0040u64
+priv const MOCK_FN_MBUF_GETBUF: u64 = 0x1000_0050u64
+priv const MOCK_FN_DS_ENTRY: u64 = 0x1000_0060u64
+priv const MOCK_FN_TW_CB: u64 = 0x1000_0070u64
+priv const MOCK_HMOD_DS: u64 = 0x2000_0000u64
+priv const MOCK_EVENT_HANDLE: u64 = 0x3000_0001u64
+priv const MOCK_EV_MSG: u32 = 0xC123u32
+
+priv fn t_make_stream(mut h: win32_rt_base.GuestHeap, data: [u8]) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let vtbl = t_alloc(mut h, 64u64)
+    port_guest_mem.GuestMemSys.wr_u64(vtbl + 24u64, MOCK_FN_ISTREAM_READ)
+    port_guest_mem.GuestMemSys.wr_u64(vtbl + 40u64, MOCK_FN_ISTREAM_SEEK)
+    let buf = t_alloc(mut h, data.len() + 4u64)
+    let _ = guest_write_bytes(buf, data)
+    let obj = t_alloc(mut h, 40u64)
+    port_guest_mem.GuestMemSys.wr_u64(obj, vtbl)
+    port_guest_mem.GuestMemSys.wr_u64(obj + 8u64, buf)
+    port_guest_mem.GuestMemSys.wr_u64(obj + 16u64, data.len())
+    port_guest_mem.GuestMemSys.wr_u64(obj + 24u64, data.len())
+    port_guest_mem.GuestMemSys.wr_u64(obj + 32u64, 0u64)
+    obj
+}
+
+priv fn t_make_mbuf(mut h: win32_rt_base.GuestHeap, data: [u8], cap: u64) -> (u64, u64) needs {
+    port_guest_mem.GuestMemSys
+} {
+    let vtbl = t_alloc(mut h, 64u64)
+    port_guest_mem.GuestMemSys.wr_u64(vtbl + 24u64, MOCK_FN_MBUF_SETLEN)
+    port_guest_mem.GuestMemSys.wr_u64(vtbl + 32u64, MOCK_FN_MBUF_GETMAX)
+    port_guest_mem.GuestMemSys.wr_u64(vtbl + 40u64, MOCK_FN_MBUF_GETBUF)
+    let buf = t_alloc(mut h, cap + 4u64)
+    let _ = guest_write_bytes(buf, data)
+    let obj = t_alloc(mut h, 40u64)
+    port_guest_mem.GuestMemSys.wr_u64(obj, vtbl)
+    port_guest_mem.GuestMemSys.wr_u64(obj + 8u64, buf)
+    port_guest_mem.GuestMemSys.wr_u64(obj + 16u64, data.len())
+    port_guest_mem.GuestMemSys.wr_u64(obj + 24u64, cap)
+    port_guest_mem.GuestMemSys.wr_u64(obj + 32u64, 0u64)
+    (obj, buf)
+}
+
+priv fn mock_call_guest_inner(fn_va: u64, args: [u64]) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys
+} {
+    if fn_va == MOCK_FN_ISTREAM_SEEK {
+        let obj = args[0u64]
+        port_guest_mem.GuestMemSys.wr_u64(obj + 32u64, args[1u64])
+        if args[3u64] != 0u64 { port_guest_mem.GuestMemSys.wr_u64(args[3u64], args[1u64]) }
+        return .Some(0u64)
+    }
+    if fn_va == MOCK_FN_ISTREAM_READ {
+        let obj = args[0u64]
+        let dst = args[1u64]
+        let want = args[2u64]
+        let got_va = args[3u64]
+        let src = port_guest_mem.GuestMemSys.rd_u64(obj + 8u64)
+        let len = port_guest_mem.GuestMemSys.rd_u64(obj + 16u64)
+        let pos = port_guest_mem.GuestMemSys.rd_u64(obj + 32u64)
+        let rem = if len > pos { len - pos } else { 0u64 }
+        let n = if want < rem { want } else { rem }
+        if n > 0u64 { let _ = guest_copy(dst, src + pos, n) }
+        port_guest_mem.GuestMemSys.wr_u64(obj + 32u64, pos + n)
+        if got_va != 0u64 { port_guest_mem.GuestMemSys.wr_u32(got_va, low_u32(n)) }
+        return .Some(if n == want { 0u64 } else { 1u64 })
+    }
+    if fn_va == MOCK_FN_MBUF_SETLEN {
+        port_guest_mem.GuestMemSys.wr_u64(args[0u64] + 16u64, args[1u64])
+        return .Some(0u64)
+    }
+    if fn_va == MOCK_FN_MBUF_GETMAX {
+        let cap = port_guest_mem.GuestMemSys.rd_u64(args[0u64] + 24u64)
+        port_guest_mem.GuestMemSys.wr_u32(args[1u64], low_u32(cap))
+        return .Some(0u64)
+    }
+    if fn_va == MOCK_FN_MBUF_GETBUF {
+        let obj = args[0u64]
+        if args[1u64] != 0u64 {
+            port_guest_mem.GuestMemSys.wr_u64(args[1u64], port_guest_mem.GuestMemSys.rd_u64(obj + 8u64))
+        }
+        if args[2u64] != 0u64 {
+            port_guest_mem.GuestMemSys.wr_u32(args[2u64], low_u32(port_guest_mem.GuestMemSys.rd_u64(obj + 16u64)))
+        }
+        return .Some(0u64)
+    }
+    if fn_va == MOCK_FN_DS_ENTRY {
+        let dat = (args[2u64] & 0xFFFFu64).to_u16()
+        let msg = (args[3u64] & 0xFFFFu64).to_u16()
+        let data_va = args[4u64]
+        if dat == DAT_IDENTITY && msg == MSG_GET && data_va != 0u64 {
+            let _ = guest_wr_u32(data_va + TW_ID_OFF_GROUPS, DG_CONTROL | DF_DS2)
+            write_ansi_z(data_va + TW_ID_OFF_PRODUCT_NAME, 34u64, "MockScanner")
+            return .Some(TWRC_SUCCESS.to_u64())
+        }
+        if dat == DAT_ENTRYPOINT && msg == MSG_SET {
+            let sz = guest_rd_u32(data_va) ?? 0u32
+            return .Some(if sz == 44u32 { TWRC_SUCCESS.to_u64() } else { TWRC_FAILURE.to_u64() })
+        }
+        return .Some(TWRC_SUCCESS.to_u64())
+    }
+    if fn_va == MOCK_FN_TW_CB {
+        // Record (msg | (refcon << 16)) into guest refcon slot if args[5] is a VA? Just check msg == MSG_XFERREADY.
+        let msg = (args[4u64] & 0xFFFFu64).to_u16()
+        let refcon = args[5u64]
+        if msg == MSG_XFERREADY && refcon == 0xCAFE_BABEu64 {
+            return .Some(TWRC_SUCCESS.to_u64())
+        }
+        return .Some(TWRC_FAILURE.to_u64())
+    }
+    .None
+}
+
+priv layer MockPrintHost: PrintImg2Host needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn is_callable(fn_va: u64) -> bool { fn_va >= MOCK_FN_ISTREAM_READ && fn_va <= MOCK_FN_TW_CB }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
+        mock_call_guest_inner(fn_va, args)
+    }
+    fn heap_alloc(_bytes: u64, _zero: bool) -> HostPtrResult { .Unavailable }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn global_alloc(_flags: u32, _bytes: u64) -> HostPtrResult { .Unavailable }
+    fn global_free(_handle: u64) -> bool { false }
+    fn global_lock(_handle: u64) -> HostPtrResult { .Unavailable }
+    fn global_unlock(_handle: u64) -> bool { false }
+    fn create_manual_reset_event(_init: bool) -> Option<u64> { .Some(MOCK_EVENT_HANDLE) }
+    fn reset_event(_handle: u64) {}
+    fn close_handle(_handle: u64) {}
+    fn get_computer_name() -> Option<str> { .Some("TESTHOST") }
+    fn get_system_directory() -> Option<str> { .Some("C:\\Windows\\System32") }
+    fn get_windows_directory() -> Option<str> { .Some("C:\\Windows") }
+    fn get_system_time() -> Option<[u16; 8]> { .Some([2026u16, 12u16, 4u16, 24u16, 12u16, 0u16, 0u16, 0u16]) }
+    fn discover_host_printers() -> Vec<HostPrinterInfo> { [] }
+    fn vfs_write_file(_win_path: str, _data: [u8]) -> bool { true }
+    fn vfs_touch_file(_win_path: str) -> bool { true }
+    fn vfs_read_file(_win_path: str) -> Option<Vec<u8>> { .None }
+    fn vfs_path_or_parent_exists(_win_path: str) -> bool { true }
+    fn vfs_list_ds_files(_win_dir: str) -> Vec<str> {
+        let out: Vec<str> = []
+        out.push("C:\\Windows\\twain_64\\mock.ds")
+        move out
+    }
+    fn load_library(win_path: str) -> u64 {
+        if win_path == "C:\\Windows\\twain_64\\mock.ds" { MOCK_HMOD_DS } else { 0u64 }
+    }
+    fn get_proc_address(hmod: u64, proc_name: str) -> u64 {
+        if hmod == MOCK_HMOD_DS && proc_name == "DS_Entry" { MOCK_FN_DS_ENTRY } else { 0u64 }
+    }
+    fn free_library(_hmod: u64) {}
+    fn register_window_message(_name: str) -> u32 { MOCK_EV_MSG }
+    fn post_message(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) {}
+    fn peek_message_exists(_hwnd: u64, _lo: u32, _hi: u32) -> bool { false }
+    fn common_property_sheet_ui(_hwnd: u64, _cb: u64, _lp: u64, _res: u64) -> Option<i32> { .Some(1i32) }
+    fn mf_create_attributes(_sz: u32) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn mf_create_media_type() -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn mf_create_sample() -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn mf_create_memory_buffer(_sz: u32) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Catalog, band layout, registry, zero overlap & idempotent destroy
+// ---------------------------------------------------------------------------
+
+test "catalog layout, ordinals, forwards and destroy idempotency" {
+    t_eq(ABI_VERSION, 1u32)
+    t_eq(DISPATCH_BASE, 0xFFFF_4000_9200_0000u64)
+    t_eq(DISPATCH_STRIDE, 16u64)
+    t_eq(DISPATCH_BAND_END, 0xFFFF_4000_9300_0000u64)
+    t_eq(EXPORT_COUNT, 296u64)
+    t_eq(FIXED_ORDINAL_COUNT, 34u64)
+    t_eq(ORDINAL_FORWARD_COUNT, 2u64)
+    t_eq(ORDINAL_ONLY_COUNT, 0u64)
+    t_eq(DATA_EXPORT_COUNT, 0u64)
+    t_eq(FORWARD_COUNT, 2u64)
+    t_eq(XMM_EXPORT_COUNT, 3u64)
+    t_eq(DISPATCH_END, DISPATCH_BASE + 296u64 * 16u64)
+    t_eq(COM_VTABLE_COUNT, 171u64)
+    assert(COM_VTABLE_BASE >= DISPATCH_END && COM_VTABLE_END <= DISPATCH_BAND_END)
+    t_eq(NEW_BUILTIN_DLL_NAMES.len(), 8u64)
+    t_eq(NEW_BUILTIN_DLL_ALIASES.len(), 1u64)
+
+    let ord_count = 0u64
+    let xmm_count = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        assert(!is_ordinal_only(id))
+        let .Some(dll) = export_dll_by_id(id) else { assert(false); return }
+        let .Some(name) = export_name_by_id(id) else { assert(false); return }
+        assert(!name.starts_with("#"))
+        t_eq(export_id_by_dll_and_name(dll, name), .Some(id))
+        let .Some(tok) = export_token(id) else { assert(false); return }
+        t_eq(tok, DISPATCH_BASE + i * 16u64)
+        assert(is_dispatch_va(tok))
+        assert(!is_dispatch_va(tok + 1u64))
+        t_eq(export_id_from_va(DISPATCH_BASE, 16u64, tok), .Some(id))
+        if ordinal_for_id(id) is .Some(ord) {
+            ord_count += 1u64
+            t_eq(export_id_by_dll_and_ordinal(dll, ord), .Some(id))
+        }
+        if export_uses_xmm(id) {
+            assert(is_xmm_export_id(id))
+            assert(id == 86u32 || id == 90u32 || id == 100u32)
+            xmm_count += 1u64
+        }
+    }
+    t_eq(ord_count, 34u64)
+    t_eq(xmm_count, 3u64)
+    t_eq(ordinal_exports().len(), 34u64)
+    t_eq(forward_exports().len(), 2u64)
+    t_eq(export_name_by_id(296u32), .None)
+    t_eq(export_dll_by_id(296u32), .None)
+    t_eq(export_token(296u32), .None)
+    t_eq(export_id_by_dll_and_name("winspool.drv", "AbortPrinter"), .Some(112u32))
+    t_eq(export_id_by_dll_and_name("twain_32.dll", "DSM_Entry"), .Some(44u32))
+    t_eq(export_id_by_dll_and_ordinal("twain_32.dll", 1u16), .Some(44u32))
+    assert(is_dispatch_va(COM_VTABLE_BASE))
+    assert(is_dispatch_va(COM_VTABLE_END - 16u64))
+    assert(!is_dispatch_va(COM_VTABLE_END))
+    assert(!is_dispatch_va(DISPATCH_END))
+
+    provide { port_guest_mem.GuestMemSys } {
+        let s = new()
+        t_eq(data_exports(s).len(), 0u64)
+        assert(!s.is_destroyed())
+        assert(!try_free_alloc(mut s, 0u64))
+        t_eq(owns_task_alloc(s, 0x1234u64), .None)
+        s.destroy()
+        assert(s.is_destroyed())
+        s.destroy()
+        assert(s.is_destroyed())
+        t_eq(dispatch_va(mut s, DISPATCH_BASE, Win64Args.default()), .None)
+        t_eq(dispatch_by_id(mut s, 0u32, Win64Args.default()), .None)
+        t_eq(dispatch_by_name(mut s, "DSM_Entry", Win64Args.default()), .None)
+        t_eq(dispatch_by_dll_and_name(mut s, DLL_WINSPOOL, "SpoolerInit", Win64Args.default()), .None)
+    }
+}
+
+test "register_exports: 332 clean, 0 repeat, aliases, zero overlap, upgrades" {
+    let clean = win32_abi_core.DllRegistry.new()
+    assert((try register_exports_at(mut clean, 0u64, 16u64)).is_err())
+    assert((try register_exports_at(mut clean, 0x1000u64, 0u64)).is_err())
+    assert((try register_exports_at(mut clean, std.u64.MAX - 16u64, 16u64)).is_err())
+    t_eq(register_exports(mut clean), 332u64)
+    t_eq(register_exports(mut clean), 0u64)
+
+    // Pre-register all 9 win32-system-misc winspool.drv exports + 1 existing FnPtr + 1 DataPtr + 1 WineStub + 1 resolved/dangling Forward
+    let reg = win32_abi_core.DllRegistry.new()
+    let sys_misc: [str; 9] = [
+        "ClosePrinter", "DocumentPropertiesA", "DocumentPropertiesW"
+        "EnumPrintersA", "EnumPrintersW", "GetDefaultPrinterA"
+        "GetDefaultPrinterW", "OpenPrinterA", "OpenPrinterW"
+    ]
+    for i in 0u64..9u64 {
+        reg.register_export("winspool.drv", .Name(sys_misc[i].clone()), .FnPtr(0xAAAA_0000u64 + i * 16u64))
+    }
+    reg.register_export(DLL_WINSPOOL, .Name("AbortPrinter"), .FnPtr(0xBBBB_0001u64))
+    reg.register_export(DLL_WINSPOOL, .Name("SpoolerInit"), .DataPtr(0xBBBB_0002u64))
+    reg.register_export(
+        DLL_WINSPOOL,
+        .Name("EndDocPrinter"),
+        .WineStub { module: DLL_WINSPOOL, key: .Name("EndDocPrinter"), syscall: false },
+    )
+    reg.register_forward(DLL_WINSPOOL, .Name("PerfOpen"), DLL_WINSPOOL, .Name("AbortPrinter"))
+    reg.register_forward(DLL_WINSPOOL, .Name("PerfClose"), "missing_dll.dll", .Name("Nope"))
+
+    // 332 - 2 preserved (AbortPrinter FnPtr, SpoolerInit DataPtr) = 330
+    t_eq(register_exports(mut reg), 330u64)
+    t_eq(register_exports(mut reg), 0u64)
+
+    // All 9 win32-system-misc names untouched
+    for i in 0u64..9u64 {
+        let .Ok(r) = (try reg.resolve_detailed("winspool.drv", .Name(sys_misc[i].clone()))) else {
+            assert(false)
+            return
+        }
+        assert(r.target is .FnPtr(v) && v == 0xAAAA_0000u64 + i * 16u64)
+    }
+    // #201 and #203 forward strictly via .Ordinal to GetDefaultPrinterA/W, never .Name("#201")
+    assert(!reg.contains_direct("winspool.drv", .Name("#201")))
+    assert(!reg.contains_direct("winspool.drv", .Name("#203")))
+    let .Ok(r201) = (try reg.resolve_detailed("winspool.drv", .Ordinal(201u16))) else { assert(false); return }
+    assert(r201.target is .FnPtr(v201) && v201 == 0xAAAA_0050u64)
+    let .Ok(r203) = (try reg.resolve_detailed("winspool.drv", .Ordinal(203u16))) else { assert(false); return }
+    assert(r203.target is .FnPtr(v203) && v203 == 0xAAAA_0060u64)
+
+    // Preserved FnPtr/DataPtr, upgraded WineStub + forwards
+    let .Ok(ra) = (try reg.resolve_detailed(DLL_WINSPOOL, .Name("AbortPrinter"))) else { assert(false); return }
+    assert(ra.target is .FnPtr(va) && va == 0xBBBB_0001u64)
+    let .Ok(rs) = (try reg.resolve_detailed(DLL_WINSPOOL, .Name("SpoolerInit"))) else { assert(false); return }
+    assert(rs.target is .DataPtr(vs) && vs == 0xBBBB_0002u64)
+    let .Ok(re) = (try reg.resolve_detailed(DLL_WINSPOOL, .Name("EndDocPrinter"))) else { assert(false); return }
+    assert(re.target is .FnPtr(ve) && ve == (export_va_for_dll(DLL_WINSPOOL, "EndDocPrinter") ?? 0u64))
+    let .Ok(rpo) = (try reg.resolve_detailed(DLL_WINSPOOL, .Name("PerfOpen"))) else { assert(false); return }
+    assert(rpo.target is .FnPtr(vpo) && vpo == (export_va_for_dll(DLL_WINSPOOL, "PerfOpen") ?? 0u64))
+    let .Ok(rpc) = (try reg.resolve_detailed(DLL_WINSPOOL, .Name("PerfClose"))) else { assert(false); return }
+    assert(rpc.target is .FnPtr(vpc) && vpc == (export_va_for_dll(DLL_WINSPOOL, "PerfClose") ?? 0u64))
+
+    // Alias twain_32.dll @1 == twaindsm.dll!DSM_Entry
+    let .Ok(rt) = (try reg.resolve_detailed("twain_32.dll", .Ordinal(1u16))) else { assert(false); return }
+    assert(rt.target is .FnPtr(vt) && vt == (export_token(44u32) ?? 0u64))
+
+    // Idempotent even when #201 targets a WineStub
+    let reg_ws = win32_abi_core.DllRegistry.new()
+    reg_ws.register_export(
+        DLL_WINSPOOL,
+        .Name("GetDefaultPrinterA"),
+        .WineStub { module: DLL_WINSPOOL, key: .Name("GetDefaultPrinterA"), syscall: false },
+    )
+    t_eq(register_exports(mut reg_ws), 332u64)
+    t_eq(register_exports(mut reg_ws), 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// 2. colorcnv.dll (BT.601, 12 formats, DMO/MFT/PropertyStore/PropertyBag)
+// ---------------------------------------------------------------------------
+
+test "colorcnv BT.601 roundtrips, DMO pipeline and property interfaces" {
+    // BT.601 sanity including negative intermediate U for pure red
+    let red_yuv = rgb_to_yuv_bt601(255u8, 0u8, 0u8)
+    t_eq(red_yuv, (82u8, 90u8, 240u8))
+    let red_rgb = yuv_to_rgb_bt601(red_yuv.0, red_yuv.1, red_yuv.2)
+    assert(red_rgb.0 >= 250u8 && red_rgb.1 <= 5u8 && red_rgb.2 <= 5u8)
+    t_eq(rgb_to_yuv_bt601(0u8, 0u8, 0u8), (16u8, 128u8, 128u8))
+    t_eq(rgb_to_yuv_bt601(255u8, 255u8, 255u8), (235u8, 128u8, 128u8))
+
+    // 4x2 uniform green frame across all 12 formats
+    let rgba: Vec<u8> = Vec.with_capacity(32u64)
+    for _ in 0u64..8u64 {
+        rgba.push(40u8)
+        rgba.push(200u8)
+        rgba.push(80u8)
+        rgba.push(0x99u8)
+    }
+    for fi in 0u64..12u64 {
+        let fmt = SUPPORTED_VIDEO_FORMATS[fi]
+        let spec = VideoStreamSpec {
+            format: fmt
+            subtype: vfmt_dmo_subtype(fmt)
+            width: 4u64, height: 2u64
+            stride: vfmt_default_stride(fmt, 4u64)
+            top_down: !vfmt_is_rgb(fmt)
+            rc_source: [0i32, 0i32, 4i32, 2i32]
+            rc_target: [0i32, 0i32, 4i32, 2i32]
+            frame_rate: 0u64, pixel_aspect: 0u64, avg_time_per_frame: 0i64
+        }
+        let .Some(enc) = encode_rgba_to_frame(spec, rgba.view_of()) else { assert(false); return }
+        t_eq(enc.len(), vspec_frame_byte_size(spec))
+        let .Some(dec) = decode_frame_to_rgba(spec, enc.view_of()) else { assert(false); return }
+        t_eq(dec.len(), 32u64)
+        assert(dec[1u64] > 180u8 && dec[0u64] < 60u8 && dec[2u64] < 100u8)
+        if fmt == .Argb32 || fmt == .Ayuv { t_eq(dec[3u64], 0x99u8) } else { t_eq(dec[3u64], 0xFFu8) }
+    }
+
+    provide { port_guest_mem.GuestMemSys, MockPrintHost } {
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert(false); return }
+        let s = new()
+        t_eq(t_hr(t_call(mut s, DLL_COLORCNV, "DllCanUnloadNow", Win64Args.default())), S_FALSE)
+        t_eq(t_hr(t_call(mut s, DLL_COLORCNV, "DllRegisterServer", Win64Args.default())), S_OK)
+
+        let clsid_va = t_guid(mut h, CLSID_CCOLOR_CONVERT_DMO)
+        let iid_cf_va = t_guid(mut h, IID_ICLASSFACTORY)
+        let iid_dmo_va = t_guid(mut h, IID_IMEDIA_OBJECT)
+        let iid_mft_va = t_guid(mut h, IID_IMF_TRANSFORM)
+        let iid_ps_va = t_guid(mut h, IID_IPROPERTYSTORE)
+        let iid_bag_va = t_guid(mut h, IID_IPROPERTYBAG)
+        let ppv = t_alloc(mut h, 16u64) + 1u64 // unaligned!
+
+        t_eq(t_hr(t_call(mut s, DLL_COLORCNV, "DllGetClassObject", Win64Args.from_regs(clsid_va, iid_cf_va, ppv, 0u64, 0u64))), S_OK)
+        let cf = guest_rd_u64(ppv) ?? 0u64
+        assert(cf != 0u64)
+        t_eq(t_hr(t_com(mut s, cf, 3u64, 0u64, iid_dmo_va, ppv)), S_OK)
+        let dmo = guest_rd_u64(ppv) ?? 0u64
+        t_eq(t_com(mut s, cf, 2u64, 0u64, 0u64, 0u64), 0u64)
+
+        // DMO GetInputType/SetInputType/SetOutputType (RGB32 -> NV12, 2x2)
+        let mt_in = t_alloc(mut h, 100u64) + 1u64
+        let mt_out = t_alloc(mut h, 100u64) + 1u64
+        let vih_in = t_alloc(mut h, 96u64) + 1u64
+        let vih_out = t_alloc(mut h, 96u64) + 1u64
+        let _ = guest_write_guid(mt_in, MF_MEDIA_TYPE_VIDEO)
+        let _ = guest_write_guid(mt_in + 16u64, vfmt_dmo_subtype(.Rgb32))
+        let _ = guest_write_guid(mt_in + 44u64, FORMAT_VIDEO_INFO)
+        let _ = guest_wr_u32(mt_in + 72u64, 88u32)
+        let _ = guest_wr_u64(mt_in + 80u64, vih_in)
+        let _ = guest_wr_u32(vih_in + 48u64, 40u32)
+        let _ = guest_wr_u32(vih_in + 52u64, 2u32)
+        let _ = guest_wr_u32(vih_in + 56u64, (-2i32).cast_unsigned())
+        t_eq(t_hr(t_com_h(mut s, dmo, 8u64, 0u64, mt_in, 0u64, 0u64)), S_OK)
+
+        let _ = guest_write_guid(mt_out, MF_MEDIA_TYPE_VIDEO)
+        let _ = guest_write_guid(mt_out + 16u64, vfmt_dmo_subtype(.Nv12))
+        let _ = guest_write_guid(mt_out + 44u64, FORMAT_VIDEO_INFO)
+        let _ = guest_wr_u32(mt_out + 72u64, 88u32)
+        let _ = guest_wr_u64(mt_out + 80u64, vih_out)
+        let _ = guest_wr_u32(vih_out + 48u64, 40u32)
+        let _ = guest_wr_u32(vih_out + 52u64, 2u32)
+        let _ = guest_wr_u32(vih_out + 56u64, 2u32)
+        t_eq(t_hr(t_com_h(mut s, dmo, 9u64, 0u64, mt_out, 0u64, 0u64)), S_OK)
+
+        // Pure white 2x2 BGRX -> NV12 (4 Y=235 + 2 UV=128)
+        let white: [u8; 16] = [255u8; 16]
+        let empty: [u8; 0] = []
+        let in_mb = t_make_mbuf(mut h, white, 16u64)
+        let out_mb = t_make_mbuf(mut h, empty, 16u64)
+        let ts_sva = t_stack(mut h, [12345u64, 6789u64])
+        t_eq(t_hr(t_com_h(mut s, dmo, 21u64, 0u64, in_mb.0, 0x7u64, ts_sva)), S_OK)
+        let out_desc = t_alloc(mut h, 40u64) + 1u64
+        let _ = guest_wr_u64(out_desc, out_mb.0)
+        let st_out = t_alloc(mut h, 8u64)
+        let po_sva = t_stack(mut h, [st_out])
+        t_eq(t_hr(t_com_h(mut s, dmo, 22u64, 0u64, 1u64, out_desc, po_sva)), S_OK)
+        t_eq(guest_rd_u32(out_desc + 8u64), .Some(0x7u32))
+        t_eq(guest_rd_u64(out_desc + 16u64), .Some(12345u64))
+        t_eq(guest_rd_u8(out_mb.1), .Some(235u8))
+        t_eq(guest_rd_u8(out_mb.1 + 4u64), .Some(128u8))
+        t_eq(guest_rd_u8(out_mb.1 + 5u64), .Some(128u8))
+
+        // QI IMFTransform, IPropertyStore, IPropertyBag
+        t_eq(t_hr(t_com(mut s, dmo, 0u64, iid_mft_va, ppv, 0u64)), S_OK)
+        let mft = guest_rd_u64(ppv) ?? 0u64
+        t_eq(t_hr(t_com(mut s, mft, 8u64, ppv, 0u64, 0u64)), E_NOTIMPL)
+        let _ = t_com(mut s, mft, 2u64, 0u64, 0u64, 0u64)
+
+        t_eq(t_hr(t_com(mut s, dmo, 0u64, iid_ps_va, ppv, 0u64)), S_OK)
+        let ps = guest_rd_u64(ppv) ?? 0u64
+        let pk_va = t_alloc(mut h, 24u64)
+        let pv_in = t_alloc(mut h, 24u64)
+        let pv_out = t_alloc(mut h, 24u64)
+        let _ = guest_write_pkey(pk_va, PropertyKey { fmtid: FMTID_IMAGE_PROPERTIES, pid: 7u32 })
+        let _ = guest_write_pv(pv_in, PropVariantRaw { vt: 19u16, val1: 42u64 })
+        t_eq(t_hr(t_com(mut s, ps, 6u64, pk_va, pv_in, 0u64)), S_OK)
+        t_eq(t_hr(t_com(mut s, ps, 5u64, pk_va, pv_out, 0u64)), S_OK)
+        t_eq(guest_rd_u64(pv_out + 8u64), .Some(42u64))
+        let _ = t_com(mut s, ps, 2u64, 0u64, 0u64, 0u64)
+
+        t_eq(t_hr(t_com(mut s, dmo, 0u64, iid_bag_va, ppv, 0u64)), S_OK)
+        let bag = guest_rd_u64(ppv) ?? 0u64
+        let kname = t_wstr(mut h, "Quality")
+        t_eq(t_hr(t_com(mut s, bag, 4u64, kname, pv_in, 0u64)), S_OK)
+        let _ = guest_zero(pv_out, 24u64)
+        t_eq(t_hr(t_com(mut s, bag, 3u64, kname, pv_out, 0u64)), S_OK)
+        t_eq(guest_rd_u64(pv_out + 8u64), .Some(42u64))
+        let _ = t_com(mut s, bag, 2u64, 0u64, 0u64, 0u64)
+
+        t_eq(t_com(mut s, dmo, 2u64, 0u64, 0u64, 0u64), 0u64)
+        s.destroy()
+        t_free_heap(mut h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. photometadatahandler.dll & wmphoto.dll
+// ---------------------------------------------------------------------------
+
+test "photometadatahandler probes PNG/BMP/GIF/JPEG and tracks refcounts" {
+    let png: [u8; 24] = [
+        0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8
+        0u8, 0u8, 0u8, 13u8, 0x49u8, 0x48u8, 0x44u8, 0x52u8
+        0u8, 0u8, 0x02u8, 0x80u8, 0u8, 0u8, 0x01u8, 0xE0u8
+    ]
+    t_eq(probe_image_dimensions(png), .Some((640u32, 480u32)))
+    let gif: [u8; 10] = [0x47u8, 0x49u8, 0x46u8, 0x38u8, 0x39u8, 0x61u8, 0x40u8, 0x01u8, 0xF0u8, 0x00u8]
+    t_eq(probe_image_dimensions(gif), .Some((320u32, 240u32)))
+    let jpg: [u8; 11] = [0xFFu8, 0xD8u8, 0xFFu8, 0xC0u8, 0x00u8, 0x07u8, 8u8, 0x00u8, 0x64u8, 0x00u8, 0xC8u8]
+    t_eq(probe_image_dimensions(jpg), .Some((200u32, 100u32)))
+
+    provide { port_guest_mem.GuestMemSys, MockPrintHost } {
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert(false); return }
+        let s = new()
+        t_eq(t_hr(t_call(mut s, DLL_PHOTOMETADATAHANDLER, "DllCanUnloadNow", Win64Args.default())), S_OK)
+        let clsid = t_guid(mut h, CLSID_PHOTO_METADATA_HANDLER)
+        let iid_cf = t_guid(mut h, IID_ICLASSFACTORY)
+        let iid_ps = t_guid(mut h, IID_IPROPERTYSTORE)
+        let iid_init = t_guid(mut h, IID_IINITIALIZE_WITH_STREAM)
+        let ppv = t_alloc(mut h, 16u64)
+
+        t_eq(t_hr(t_call(mut s, DLL_PHOTOMETADATAHANDLER, "DllGetClassObject", Win64Args.from_regs(clsid, iid_cf, ppv, 0u64, 0u64))), S_OK)
+        let cf = guest_rd_u64(ppv) ?? 0u64
+        t_eq(t_hr(t_call(mut s, DLL_PHOTOMETADATAHANDLER, "DllCanUnloadNow", Win64Args.default())), S_FALSE)
+        t_eq(t_hr(t_com(mut s, cf, 3u64, 0u64, iid_ps, ppv)), S_OK)
+        let ps = guest_rd_u64(ppv) ?? 0u64
+        let _ = t_com(mut s, cf, 2u64, 0u64, 0u64, 0u64)
+
+        t_eq(t_hr(t_com(mut s, ps, 0u64, iid_init, ppv, 0u64)), S_OK)
+        let init = guest_rd_u64(ppv) ?? 0u64
+        let stm = t_make_stream(mut h, png)
+        t_eq(t_hr(t_com_h(mut s, init, 3u64, stm, 0u64, 0u64, 0u64)), S_OK)
+        let _ = t_com(mut s, init, 2u64, 0u64, 0u64, 0u64)
+
+        let cnt = t_alloc(mut h, 8u64)
+        t_eq(t_hr(t_com(mut s, ps, 3u64, cnt, 0u64, 0u64)), S_OK)
+        t_eq(guest_rd_u32(cnt), .Some(2u32))
+        let pk = t_alloc(mut h, 24u64)
+        let pv = t_alloc(mut h, 24u64)
+        let _ = guest_write_pkey(pk, PropertyKey { fmtid: FMTID_IMAGE_PROPERTIES, pid: 3u32 })
+        t_eq(t_hr(t_com(mut s, ps, 5u64, pk, pv, 0u64)), S_OK)
+        t_eq(guest_rd_u16(pv), .Some(VT_UI4))
+        t_eq(guest_rd_u32(pv + 8u64), .Some(640u32))
+        t_eq(t_hr(t_com(mut s, ps, 6u64, pk, pv, 0u64)), STG_E_ACCESSDENIED)
+        t_eq(t_hr(t_com(mut s, ps, 7u64, 0u64, 0u64, 0u64)), STG_E_ACCESSDENIED)
+
+        t_eq(t_com(mut s, ps, 2u64, 0u64, 0u64, 0u64), 0u64)
+        t_eq(t_hr(t_call(mut s, DLL_PHOTOMETADATAHANDLER, "DllCanUnloadNow", Win64Args.default())), S_OK)
+        s.destroy()
+        t_free_heap(mut h)
+    }
+}
+
+test "wmphoto JXR decoder/frame/encoder lifecycle" {
+    // Build minimal JPEG XR header: 'I','I',0xBC,0x01 + IFD0@8 with width=800, height=600, dpiX=144.0
+    let jxr = std.bytes.Bytes.new()
+    jxr.push_byte(0x49u8)
+    jxr.push_byte(0x49u8)
+    jxr.push_byte(0xBCu8)
+    jxr.push_byte(0x01u8)
+    jxr.push_u32_le(8u32)
+    jxr.push_u16_le(3u16)
+    // 0xBC80 width = 800
+    jxr.push_u16_le(0xBC80u16)
+    jxr.push_u16_le(4u16)
+    jxr.push_u32_le(1u32)
+    jxr.push_u32_le(800u32)
+    // 0xBC81 height = 600
+    jxr.push_u16_le(0xBC81u16)
+    jxr.push_u16_le(3u16)
+    jxr.push_u32_le(1u32)
+    jxr.push_u32_le(600u32)
+    // 0xBC82 dpiX = 144.0f32 (0x4310_0000)
+    jxr.push_u16_le(0xBC82u16)
+    jxr.push_u16_le(11u16)
+    jxr.push_u32_le(1u32)
+    jxr.push_u32_le(0x4310_0000u32)
+    jxr.push_u32_le(0u32)
+
+    let bad: [u8; 4] = [0u8, 1u8, 2u8, 3u8]
+    assert(parse_jxr_header(bad).is_err())
+
+    provide { port_guest_mem.GuestMemSys, MockPrintHost } {
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert(false); return }
+        let s = new()
+        let clsid = t_guid(mut h, CLSID_WIC_WMP_DECODER)
+        let iid_cf = t_guid(mut h, IID_ICLASSFACTORY)
+        let iid_dec = t_guid(mut h, IID_IWIC_BITMAP_DECODER)
+        let ppv = t_alloc(mut h, 16u64)
+        t_eq(t_hr(t_call(mut s, DLL_WMPHOTO, "DllGetClassObject", Win64Args.from_regs(clsid, iid_cf, ppv, 0u64, 0u64))), S_OK)
+        let cf = guest_rd_u64(ppv) ?? 0u64
+        t_eq(t_hr(t_com(mut s, cf, 3u64, 0u64, iid_dec, ppv)), S_OK)
+        let dec = guest_rd_u64(ppv) ?? 0u64
+        let _ = t_com(mut s, cf, 2u64, 0u64, 0u64, 0u64)
+
+        let stm = t_make_stream(mut h, jxr.view_of())
+        let cap = t_alloc(mut h, 8u64)
+        t_eq(t_hr(t_com_h(mut s, dec, 3u64, stm, cap, 0u64, 0u64)), S_OK)
+        t_eq(guest_rd_u32(cap), .Some(0x11u32))
+        t_eq(t_hr(t_com_h(mut s, dec, 4u64, stm, 0u64, 0u64, 0u64)), S_OK)
+        t_eq(t_hr(t_com_h(mut s, dec, 4u64, stm, 0u64, 0u64, 0u64)), WINCODEC_ERR_WRONGSTATE)
+        t_eq(t_hr(t_com(mut s, dec, 12u64, cap, 0u64, 0u64)), S_OK)
+        t_eq(guest_rd_u32(cap), .Some(1u32))
+        t_eq(t_hr(t_com(mut s, dec, 13u64, 0u64, ppv, 0u64)), S_OK)
+        let frm = guest_rd_u64(ppv) ?? 0u64
+        let w_va = t_alloc(mut h, 8u64)
+        let h_va = t_alloc(mut h, 8u64)
+        t_eq(t_hr(t_com(mut s, frm, 3u64, w_va, h_va, 0u64)), S_OK)
+        t_eq(guest_rd_u32(w_va), .Some(800u32))
+        t_eq(guest_rd_u32(h_va), .Some(600u32))
+        t_eq(t_hr(t_com(mut s, frm, 5u64, w_va, h_va, 0u64)), S_OK)
+        t_eq(guest_rd_u64(w_va), .Some(std.f64.to_bits(144.0)))
+        t_eq(guest_rd_u64(h_va), .Some(std.f64.to_bits(96.0)))
+        t_eq(t_hr(t_com(mut s, frm, 7u64, 0u64, 0u64, 0u64)), WINCODEC_ERR_UNSUPPORTEDOPERATION)
+        let _ = t_com(mut s, frm, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, dec, 2u64, 0u64, 0u64, 0u64)
+        t_eq(t_hr(t_call(mut s, DLL_WMPHOTO, "DllCanUnloadNow", Win64Args.default())), S_OK)
+
+        // Encoder
+        let eclsid = t_guid(mut h, CLSID_WIC_WMP_ENCODER)
+        let iid_enc = t_guid(mut h, IID_IWIC_BITMAP_ENCODER)
+        t_eq(t_hr(t_call(mut s, DLL_WMPHOTO, "DllGetClassObject", Win64Args.from_regs(eclsid, iid_cf, ppv, 0u64, 0u64))), S_OK)
+        let ecf = guest_rd_u64(ppv) ?? 0u64
+        t_eq(t_hr(t_com(mut s, ecf, 3u64, 0u64, iid_enc, ppv)), S_OK)
+        let enc = guest_rd_u64(ppv) ?? 0u64
+        t_eq(t_hr(t_com(mut s, enc, 3u64, stm, 0u64, 0u64)), S_OK)
+        t_eq(t_hr(t_com(mut s, enc, 3u64, stm, 0u64, 0u64)), WINCODEC_ERR_WRONGSTATE)
+        let _ = t_com(mut s, enc, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, ecf, 2u64, 0u64, 0u64, 0u64)
+        t_eq(t_hr(t_call(mut s, DLL_WMPHOTO, "DllCanUnloadNow", Win64Args.default())), S_OK)
+        s.destroy()
+        t_free_heap(mut h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. twaindsm.dll & wiaservc.dll
+// ---------------------------------------------------------------------------
+
+test "twaindsm open/status/entrypoint/mem and mock ds callback" {
+    provide { port_guest_mem.GuestMemSys, MockPrintHost } {
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert(false); return }
+        let s = new()
+        let app = t_alloc(mut h, 160u64) + 1u64
+        let _ = guest_wr_u32(app + TW_ID_OFF_GROUPS, DG_CONTROL | DF_APP2)
+        let hwnd_va = t_alloc(mut h, 8u64)
+        let _ = guest_wr_u64(hwnd_va, 0x5555u64)
+        let sv_open = t_stack(mut h, [MSG_OPENDSM.to_u64(), hwnd_va])
+        t_eq(t_call_h(mut s, DLL_TWAINDSM, "DSM_Entry", Win64Args.from_regs(app, 0u64, DG_CONTROL.to_u64(), DAT_PARENT.to_u64(), sv_open)), TWRC_SUCCESS.to_u64())
+        let groups = guest_rd_u32(app + TW_ID_OFF_GROUPS) ?? 0u32
+        assert((groups & DF_DSM2) != 0u32)
+        // Double-open -> TWCC_SEQERROR
+        t_eq(t_call_h(mut s, DLL_TWAINDSM, "DSM_Entry", Win64Args.from_regs(app, 0u64, DG_CONTROL.to_u64(), DAT_PARENT.to_u64(), sv_open)), TWRC_FAILURE.to_u64())
+        let st_va = t_alloc(mut h, 8u64)
+        let sv_st = t_stack(mut h, [MSG_GET.to_u64(), st_va])
+        t_eq(t_call_h(mut s, DLL_TWAINDSM, "DSM_Entry", Win64Args.from_regs(app, 0u64, DG_CONTROL.to_u64(), DAT_STATUS.to_u64(), sv_st)), TWRC_SUCCESS.to_u64())
+        t_eq(guest_rd_u16(st_va), .Some(TWCC_SEQERROR))
+
+        // DAT_ENTRYPOINT + mem callbacks
+        let ep_va = t_alloc(mut h, 48u64) + 1u64
+        let _ = guest_wr_u32(ep_va, 44u32)
+        let sv_ep = t_stack(mut h, [MSG_GET.to_u64(), ep_va])
+        t_eq(t_call(mut s, DLL_TWAINDSM, "DSM_Entry", Win64Args.from_regs(app, 0u64, DG_CONTROL.to_u64(), DAT_ENTRYPOINT.to_u64(), sv_ep)), TWRC_SUCCESS.to_u64())
+        let fn_alloc = guest_rd_u64(ep_va + 12u64) ?? 0u64
+        let fn_free = guest_rd_u64(ep_va + 20u64) ?? 0u64
+        let fn_lock = guest_rd_u64(ep_va + 28u64) ?? 0u64
+        let fn_unlock = guest_rd_u64(ep_va + 36u64) ?? 0u64
+        let mem_h = dispatch_va(mut s, fn_alloc, Win64Args.from_regs(64u64, 0u64, 0u64, 0u64, 0u64)) ?? 0u64
+        assert(mem_h != 0u64)
+        t_eq(dispatch_va(mut s, fn_lock, Win64Args.from_regs(mem_h, 0u64, 0u64, 0u64, 0u64)), .Some(mem_h))
+        let _ = dispatch_va(mut s, fn_unlock, Win64Args.from_regs(mem_h, 0u64, 0u64, 0u64, 0u64))
+        let _ = dispatch_va(mut s, fn_free, Win64Args.from_regs(mem_h, 0u64, 0u64, 0u64, 0u64))
+        t_eq(owns_task_alloc(s, mem_h), .None)
+
+        // Open mock .ds, register TW_CALLBACK2, trigger DAT_NULL / MSG_XFERREADY
+        let ds = t_alloc(mut h, 160u64)
+        let sv_ods = t_stack(mut h, [MSG_OPENDS.to_u64(), ds])
+        t_eq(t_call_h(mut s, DLL_TWAINDSM, "DSM_Entry", Win64Args.from_regs(app, 0u64, DG_CONTROL.to_u64(), DAT_IDENTITY.to_u64(), sv_ods)), TWRC_SUCCESS.to_u64())
+        let cb2 = t_alloc(mut h, 24u64)
+        let _ = guest_wr_u64(cb2, MOCK_FN_TW_CB)
+        let _ = guest_wr_u64(cb2 + 8u64, 0xCAFE_BABEu64)
+        let sv_cb = t_stack(mut h, [MSG_REGISTER_CALLBACK.to_u64(), cb2])
+        t_eq(t_call_h(mut s, DLL_TWAINDSM, "DSM_Entry", Win64Args.from_regs(app, ds, DG_CONTROL.to_u64(), DAT_CALLBACK2.to_u64(), sv_cb)), TWRC_SUCCESS.to_u64())
+        let sv_xr = t_stack(mut h, [MSG_XFERREADY.to_u64(), 0u64])
+        t_eq(t_call_h(mut s, DLL_TWAINDSM, "DSM_Entry", Win64Args.from_regs(ds, app, DG_CONTROL.to_u64(), DAT_NULL.to_u64(), sv_xr)), TWRC_SUCCESS.to_u64())
+
+        // Close DSM (auto-closes open source)
+        let sv_cls = t_stack(mut h, [MSG_CLOSEDSM.to_u64(), 0u64])
+        t_eq(t_call_h(mut s, DLL_TWAINDSM, "DSM_Entry", Win64Args.from_regs(app, 0u64, DG_CONTROL.to_u64(), DAT_PARENT.to_u64(), sv_cls)), TWRC_SUCCESS.to_u64())
+        s.destroy_with_host()
+        t_free_heap(mut h)
+    }
+
+    // Fail-closed under Unavailable: GETFIRST -> TWCC_NODS
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert(false); return }
+        let s = new()
+        let ds = t_alloc(mut h, 160u64)
+        let sv = t_stack(mut h, [MSG_GETFIRST.to_u64(), ds])
+        t_eq(t_call(mut s, DLL_TWAINDSM, "DSM_Entry", Win64Args.from_regs(0u64, 0u64, DG_CONTROL.to_u64(), DAT_IDENTITY.to_u64(), sv)), TWRC_FAILURE.to_u64())
+        let st_va = t_alloc(mut h, 8u64)
+        let sv_st = t_stack(mut h, [MSG_GET.to_u64(), st_va])
+        t_eq(t_call(mut s, DLL_TWAINDSM, "DSM_Entry", Win64Args.from_regs(0u64, 0u64, DG_CONTROL.to_u64(), DAT_STATUS.to_u64(), sv_st)), TWRC_SUCCESS.to_u64())
+        t_eq(guest_rd_u16(st_va), .Some(TWCC_NODS))
+        s.destroy()
+        t_free_heap(mut h)
+    }
+}
+
+test "wiaservc COM objects, ServiceMain, out-ptr zeroing and XMM dispatch" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert(false); return }
+        let s = new()
+        t_eq(t_call(mut s, DLL_WIASERVC, "ServiceMain", Win64Args.default()), 0u64)
+        assert(s.wia.service_started)
+
+        let clsid1 = t_guid(mut h, CLSID_WIA_DEV_MGR)
+        let clsid2 = t_guid(mut h, CLSID_WIA_DEV_MGR2)
+        let iid_cf = t_guid(mut h, IID_ICLASSFACTORY)
+        let iid_m1 = t_guid(mut h, IID_IWIA_DEV_MGR)
+        let iid_m2 = t_guid(mut h, IID_IWIA_DEV_MGR2)
+        let ppv = t_alloc(mut h, 16u64)
+        let out_id = t_alloc(mut h, 16u64)
+        let _ = guest_wr_u64(out_id, 0x9999u64)
+
+        t_eq(t_hr(t_call(mut s, DLL_WIASERVC, "DllGetClassObject", Win64Args.from_regs(clsid1, iid_cf, ppv, 0u64, 0u64))), S_OK)
+        let cf1 = guest_rd_u64(ppv) ?? 0u64
+        // Factory does not count as live object in wiaservc.rs
+        t_eq(t_hr(t_call(mut s, DLL_WIASERVC, "DllCanUnloadNow", Win64Args.default())), S_OK)
+        t_eq(t_hr(t_com(mut s, cf1, 3u64, 0u64, iid_m1, ppv)), S_OK)
+        let m1 = guest_rd_u64(ppv) ?? 0u64
+        t_eq(t_hr(t_call(mut s, DLL_WIASERVC, "DllCanUnloadNow", Win64Args.default())), S_FALSE)
+
+        // SelectDeviceDlg(this, hwnd, type, flags, pbstrId@arg4, ppItem@arg5)
+        let sv_dlg = t_stack(mut h, [out_id, 0u64])
+        t_eq(t_hr(t_com_s(mut s, m1, 5u64, 0u64, 0u64, 0u64, sv_dlg)), WIA_S_NO_DEVICE_AVAILABLE)
+        t_eq(guest_rd_u64(out_id), .Some(0u64))
+
+        // EnumDeviceInfo -> empty enumerator
+        t_eq(t_hr(t_com(mut s, m1, 3u64, 0xFu64, ppv, 0u64)), S_OK)
+        let en = guest_rd_u64(ppv) ?? 0u64
+        let cnt = t_alloc(mut h, 8u64)
+        t_eq(t_hr(t_com(mut s, en, 7u64, cnt, 0u64, 0u64)), S_OK)
+        t_eq(guest_rd_u32(cnt), .Some(0u32))
+        t_eq(t_hr(t_com(mut s, en, 3u64, 1u64, out_id, cnt)), S_FALSE)
+        let _ = t_com(mut s, en, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, m1, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, cf1, 2u64, 0u64, 0u64, 0u64)
+
+        // DevMgr2 GetImageDlg zeroes 3 out params
+        t_eq(t_hr(t_call(mut s, DLL_WIASERVC, "DllGetClassObject", Win64Args.from_regs(clsid2, iid_cf, ppv, 0u64, 0u64))), S_OK)
+        let cf2 = guest_rd_u64(ppv) ?? 0u64
+        t_eq(t_hr(t_com(mut s, cf2, 3u64, 0u64, iid_m2, ppv)), S_OK)
+        let m2 = guest_rd_u64(ppv) ?? 0u64
+        let _ = guest_wr_u32(cnt, 7u32)
+        let _ = guest_wr_u64(out_id, 0x123u64)
+        let sv_gi = t_stack(mut h, [0u64, 0u64, cnt, out_id, 0u64])
+        t_eq(t_hr(t_com_s(mut s, m2, 10u64, 0u64, 0u64, 0u64, sv_gi)), WIA_S_NO_DEVICE_AVAILABLE)
+        t_eq(guest_rd_u32(cnt), .Some(0u32))
+        t_eq(guest_rd_u64(out_id), .Some(0u64))
+        let _ = t_com(mut s, m2, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, cf2, 2u64, 0u64, 0u64, 0u64)
+        t_eq(t_hr(t_call(mut s, DLL_WIASERVC, "DllCanUnloadNow", Win64Args.default())), S_OK)
+
+        // wias* out-ptr zeroing + void/null + XMM
+        let _ = guest_wr_u64(out_id, 0x5555u64)
+        t_eq(t_hr(t_call(mut s, DLL_WIASERVC, "wiasGetRootItem", Win64Args.from_regs(0u64, out_id, 0u64, 0u64, 0u64))), E_NOTIMPL)
+        t_eq(guest_rd_u64(out_id), .Some(0u64))
+        t_eq(t_call(mut s, DLL_WIASERVC, "wiasFormatArgs", Win64Args.default()), 0u64)
+        t_eq(t_call(mut s, DLL_WIASERVC, "wiasDebugTrace", Win64Args.default()), 0u64)
+        let .Some(xr) = dispatch_va_xmm(mut s, export_token(86u32) ?? 0u64, Win64Args.default(), Win64XmmArgs.default()) else {
+            assert(false)
+            return
+        }
+        t_eq(t_hr(xr.rax), E_NOTIMPL)
+        assert(!xr.returns_xmm0)
+        s.destroy()
+        t_free_heap(mut h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. localui.dll, winprint.dll, ntprint.dll & winspool_drv.dll
+// ---------------------------------------------------------------------------
+
+test "localui, winprint and ntprint end-to-end" {
+    provide { port_guest_mem.GuestMemSys, MockPrintHost } {
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert(false); return }
+        let s = new()
+
+        // localui: MONITORUI table + AddPortUI / DeletePortUI
+        let mui = t_call(mut s, DLL_LOCALUI, "InitializePrintMonitorUI", Win64Args.default())
+        assert(mui != 0u64)
+        t_eq(guest_rd_u32(mui), .Some(32u32))
+        let fn_add = guest_rd_u64(mui + 8u64) ?? 0u64
+        let fn_del = guest_rd_u64(mui + 24u64) ?? 0u64
+        let mon_w = t_wstr(mut h, "Local Port")
+        let out_p = t_alloc(mut h, 16u64) + 1u64
+        let _ = guest_wr_u64(out_p, 0x1234u64)
+        t_eq(dispatch_va(mut s, fn_add, Win64Args.from_regs(0u64, 0u64, mon_w, out_p, 0u64)), .Some(0u64))
+        t_eq(get_last_error(), ERROR_CANCELLED)
+        t_eq(guest_rd_u64(out_p), .Some(0u64))
+
+        let port_w = t_wstr(mut h, "LOCALUI_T1:")
+        let pi1 = t_alloc(mut h, 16u64) + 1u64
+        let _ = guest_wr_u64(pi1, port_w)
+        t_eq(t_call(mut s, DLL_WINSPOOL, "AddPortExW", Win64Args.from_regs(0u64, 1u64, pi1, mon_w, 0u64)), 1u64)
+        t_eq(dispatch_va(mut s, fn_del, Win64Args.from_regs(0u64, 0u64, port_w, 0u64, 0u64)), .Some(1u64))
+
+        // winprint: enum datatypes, caps, open/control/close, DllRegisterServer
+        let need = t_alloc(mut h, 8u64)
+        let ret = t_alloc(mut h, 8u64)
+        let sv_e0 = t_stack(mut h, [0u64, need, ret])
+        t_eq(t_call(mut s, DLL_WINPRINT, "EnumPrintProcessorDatatypesW", Win64Args.from_regs(0u64, 0u64, 1u64, 0u64, sv_e0)), 0u64)
+        t_eq(get_last_error(), ERROR_INSUFFICIENT_BUFFER)
+        let req = guest_rd_u32(need) ?? 0u32
+        let dt_buf = t_alloc(mut h, req.to_u64() + 4u64) + 1u64
+        let sv_e1 = t_stack(mut h, [req.to_u64(), need, ret])
+        t_eq(t_call(mut s, DLL_WINPRINT, "EnumPrintProcessorDatatypesW", Win64Args.from_regs(0u64, 0u64, 1u64, dt_buf, sv_e1)), 1u64)
+        t_eq(guest_rd_u32(ret), .Some(2u32))
+        t_eq(read_wide_z(guest_rd_u64(dt_buf) ?? 0u64, 32u64), "RAW")
+        t_eq(read_wide_z(guest_rd_u64(dt_buf + 8u64) ?? 0u64, 32u64), "TEXT")
+
+        let raw_w = t_wstr(mut h, "RAW")
+        let caps = t_alloc(mut h, 20u64) + 1u64
+        let sv_c = t_stack(mut h, [16u64, need])
+        t_eq(t_call(mut s, DLL_WINPRINT, "GetPrintProcessorCapabilities", Win64Args.from_regs(raw_w, 0u64, 1u64, caps, sv_c)), 0u64)
+        t_eq(guest_rd_u32(caps), .Some(1u32))
+
+        let file_w = t_wstr(mut h, "FILE:")
+        let od = t_alloc(mut h, 64u64) + 1u64
+        let _ = guest_wr_u64(od + 8u64, raw_w)
+        let pp = t_call(mut s, DLL_WINPRINT, "OpenPrintProcessor", Win64Args.from_regs(file_w, od, 0u64, 0u64, 0u64))
+        assert(pp != 0u64)
+        t_eq(t_call(mut s, DLL_WINPRINT, "ControlPrintProcessor", Win64Args.from_regs(pp, JOB_CONTROL_PAUSE.to_u64(), 0u64, 0u64, 0u64)), 1u64)
+        t_eq(t_call(mut s, DLL_WINPRINT, "ControlPrintProcessor", Win64Args.from_regs(pp, 999u64, 0u64, 0u64, 0u64)), 0u64)
+        t_eq(get_last_error(), ERROR_CALL_NOT_IMPLEMENTED)
+        t_eq(t_call(mut s, DLL_WINPRINT, "ClosePrintProcessor", Win64Args.from_regs(pp, 0u64, 0u64, 0u64, 0u64)), 1u64)
+        t_eq(t_hr(t_call(mut s, DLL_WINPRINT, "DllRegisterServer", Win64Args.default())), S_OK)
+
+        // ntprint
+        t_eq(t_call(mut s, DLL_NTPRINT, "ClassInstall32", Win64Args.default()), ERROR_DI_DO_DEFAULT.to_u64())
+        t_eq(t_call(mut s, DLL_NTPRINT, "PSetupThisPlatform", Win64Args.default()), 1u64)
+        let bad_srv = t_wstr(mut h, "\\LOCALHOST")
+        t_eq(t_call(mut s, DLL_NTPRINT, "PSetupCreateMonitorInfo", Win64Args.from_regs(0u64, bad_srv, 0u64, 0u64, 0u64)), 0u64)
+        t_eq(get_last_error(), ERROR_INVALID_NAME)
+        let mi = t_call(mut s, DLL_NTPRINT, "PSetupCreateMonitorInfo", Win64Args.default())
+        assert(mi != 0u64)
+        t_eq(t_call(mut s, DLL_NTPRINT, "PSetupEnumMonitor", Win64Args.from_regs(mi, 0u64, 0u64, need, 0u64)), 0u64)
+        t_eq(get_last_error(), ERROR_INSUFFICIENT_BUFFER)
+        let m_cch = guest_rd_u32(need) ?? 0u32
+        let m_buf = t_alloc(mut h, m_cch.to_u64() * 2u64 + 4u64)
+        t_eq(t_call(mut s, DLL_NTPRINT, "PSetupEnumMonitor", Win64Args.from_regs(mi, 0u64, m_buf, need, 0u64)), 1u64)
+        assert(!read_wide_z(m_buf, 128u64).is_empty())
+        t_eq(t_call(mut s, DLL_NTPRINT, "PSetupIsMonitorInstalled", Win64Args.from_regs(mi, mon_w, 0u64, 0u64, 0u64)), 1u64)
+        let _ = t_call(mut s, DLL_NTPRINT, "PSetupDestroyMonitorInfo", Win64Args.from_regs(mi, 0u64, 0u64, 0u64, 0u64))
+        let inf_buf = t_alloc(mut h, 64u64)
+        let sv_inf = t_stack(mut h, [0u64, inf_buf, 32u64])
+        t_eq(t_call(mut s, DLL_NTPRINT, "PSetupGetPathToSearch", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, sv_inf)), 1u64)
+        t_eq(read_wide_z(inf_buf, 32u64), "C:\\Windows\\INF")
+        let dl = t_call(mut s, DLL_NTPRINT, "PSetupCreatePrinterDeviceInfoList", Win64Args.default())
+        assert(dl != 0u64)
+        t_eq(t_call(mut s, DLL_NTPRINT, "PSetupDestroyPrinterDeviceInfoList", Win64Args.from_regs(dl, 0u64, 0u64, 0u64, 0u64)), 1u64)
+        s.destroy_with_host()
+        t_free_heap(mut h)
+    }
+}
+
+test "winspool_drv printers, jobs, data, devmode, xcv and notifications" {
+    provide { port_guest_mem.GuestMemSys, MockPrintHost } {
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert(false); return }
+        let s = new()
+        assert(t_call_h(mut s, DLL_WINSPOOL, "SpoolerInit", Win64Args.default()) == 1u64)
+
+        // Default printer via compat helper
+        let cch = t_alloc(mut h, 8u64)
+        let _ = guest_wr_u32(cch, 128u32)
+        let def_buf = t_alloc(mut h, 256u64)
+        assert(spool_get_default_printer_w(mut s, def_buf, cch) == 1i32)
+        let def_name = read_wide_z(def_buf, 128u64)
+        assert(!def_name.is_empty())
+
+        // Open printer via OpenPrinter2W and run job write/seek/read/end
+        let hp_va = t_alloc(mut h, 8u64)
+        assert(t_call_h(mut s, DLL_WINSPOOL, "OpenPrinter2W", Win64Args.from_regs(def_buf, hp_va, 0u64, 0u64, 0u64)) == 1u64)
+        let hp = guest_rd_u64(hp_va) ?? 0u64
+        assert(hp != 0u64)
+
+        let doc_w = t_wstr(mut h, "Report.pdf")
+        let di1 = t_alloc(mut h, 32u64) + 1u64
+        let _ = guest_wr_u64(di1, doc_w)
+        let jid = t_call_h(mut s, DLL_WINSPOOL, "StartDocPrinterW", Win64Args.from_regs(hp, 1u64, di1, 0u64, 0u64))
+        assert(jid != 0u64)
+        assert(t_call_h(mut s, DLL_WINSPOOL, "StartPagePrinter", Win64Args.from_regs(hp, 0u64, 0u64, 0u64, 0u64)) == 1u64)
+        let payload = t_astr(mut h, "HELLO-SPOOL")
+        let written = t_alloc(mut h, 8u64)
+        assert(t_call_h(mut s, DLL_WINSPOOL, "WritePrinter", Win64Args.from_regs(hp, payload, 11u64, written, 0u64)) == 1u64)
+        assert(guest_rd_u32(written) == .Some(11u32))
+        let new_pos = t_alloc(mut h, 8u64)
+        assert(t_call_h(mut s, DLL_WINSPOOL, "SeekPrinter", Win64Args.from_regs(hp, 0u64, new_pos, 0u64, 0u64)) == 1u64)
+        let rbuf = t_alloc(mut h, 32u64)
+        assert(t_call_h(mut s, DLL_WINSPOOL, "ReadPrinter", Win64Args.from_regs(hp, rbuf, 11u64, written, 0u64)) == 1u64)
+        assert(guest_rd_u32(written) == .Some(11u32))
+        assert(read_ansi_z_opt(rbuf, 16u64) == .Some("HELLO-SPOOL"))
+        assert(t_call_h(mut s, DLL_WINSPOOL, "EndPagePrinter", Win64Args.from_regs(hp, 0u64, 0u64, 0u64, 0u64)) == 1u64)
+        assert(t_call_h(mut s, DLL_WINSPOOL, "EndDocPrinter", Win64Args.from_regs(hp, 0u64, 0u64, 0u64, 0u64)) == 1u64)
+
+        // PrinterDataEx W write -> A read (REG_SZ conversion)
+        let key_w = t_wstr(mut h, "PrinterDriverData")
+        let val_w = t_wstr(mut h, "Greeting")
+        let dat_w = t_wstr(mut h, "Hi")
+        let sv_sp = t_stack(mut h, [dat_w, 6u64])
+        assert(t_call_h(mut s, DLL_WINSPOOL, "SetPrinterDataExW", Win64Args.from_regs(hp, key_w, val_w, 1u64, sv_sp)) == 0u64)
+        let key_a = t_astr(mut h, "PrinterDriverData")
+        let val_a = t_astr(mut h, "Greeting")
+        let ty_va = t_alloc(mut h, 8u64)
+        let out_a = t_alloc(mut h, 32u64)
+        let need = t_alloc(mut h, 8u64)
+        let sv_gp = t_stack(mut h, [out_a, 32u64, need])
+        assert(t_call_h(mut s, DLL_WINSPOOL, "GetPrinterDataExA", Win64Args.from_regs(hp, key_a, val_a, ty_va, sv_gp)) == 0u64)
+        assert(guest_rd_u32(ty_va) == .Some(1u32))
+        assert(read_ansi_z_opt(out_a, 16u64) == .Some("Hi"))
+
+        // DEVMODE convert W -> A -> W & validate
+        let dm_w = t_alloc(mut h, 240u64) + 1u64
+        let dm_a = t_alloc(mut h, 180u64) + 1u64
+        let dm_w2 = t_alloc(mut h, 240u64) + 1u64
+        assert(spool_document_properties_w(mut s, 0u64, hp, def_buf, dm_w, 0u64, 2u32) == 1i32)
+        assert(t_call(mut s, DLL_WINSPOOL, "IsValidDevmodeW", Win64Args.from_regs(dm_w, 220u64, 0u64, 0u64, 0u64)) == 1u64)
+        assert(t_call(mut s, DLL_WINSPOOL, "ConvertUnicodeDevModeToAnsiDevMode", Win64Args.from_regs(0u64, dm_w, dm_a, 0u64, 0u64)) == 1u64)
+        assert(t_call(mut s, DLL_WINSPOOL, "IsValidDevmodeA", Win64Args.from_regs(dm_a, 156u64, 0u64, 0u64, 0u64)) == 1u64)
+        assert(t_call(mut s, DLL_WINSPOOL, "ConvertAnsiDevModeToUnicodeDevMode", Win64Args.from_regs(0u64, dm_a, dm_w2, 0u64, 0u64)) == 1u64)
+        assert(t_call(mut s, DLL_WINSPOOL, "IsValidDevmodeW", Win64Args.from_regs(dm_w2, 220u64, 0u64, 0u64, 0u64)) == 1u64)
+
+        // DeviceCapabilitiesW (DC_PAPERS = 2 -> 8 papers)
+        assert(t_call_h(mut s, DLL_WINSPOOL, "DeviceCapabilitiesW", Win64Args.from_regs(def_buf, 0u64, 2u64, 0u64, 0u64)) == 8u64)
+
+        // XcvDataW MonitorUI -> "localui.dll"
+        let xcv_name = t_wstr(mut h, ",XcvMonitor Local Port")
+        let hxcv_va = t_alloc(mut h, 8u64)
+        assert(t_call_h(mut s, DLL_WINSPOOL, "OpenPrinter2W", Win64Args.from_regs(xcv_name, hxcv_va, 0u64, 0u64, 0u64)) == 1u64)
+        let hxcv = guest_rd_u64(hxcv_va) ?? 0u64
+        let cmd_mui = t_wstr(mut h, "MonitorUI")
+        let xout = t_alloc(mut h, 64u64)
+        let xstat = t_alloc(mut h, 8u64)
+        let sv_xcv = t_stack(mut h, [xout, 64u64, need, xstat])
+        assert(t_call_h(mut s, DLL_WINSPOOL, "XcvDataW", Win64Args.from_regs(hxcv, cmd_mui, 0u64, 0u64, sv_xcv)) == 1u64)
+        assert(guest_rd_u32(xstat) == .Some(0u32))
+        assert(read_wide_z(xout, 32u64) == "localui.dll")
+        assert(spool_close_printer_handle(mut s, hxcv) == 1i32)
+
+        // Change notifications: fail-closed under Unavailable, succeed under MockPrintHost
+        assert(t_call(mut s, DLL_WINSPOOL, "FindFirstPrinterChangeNotification", Win64Args.from_regs(hp, 1u64, 0u64, 0u64, 0u64)) == INVALID_HANDLE_VALUE)
+        assert(get_last_error() == ERROR_NOT_SUPPORTED)
+        let hn = t_call_h(mut s, DLL_WINSPOOL, "FindFirstPrinterChangeNotification", Win64Args.from_regs(hp, 1u64, 0u64, 0u64, 0u64))
+        assert(hn == MOCK_EVENT_HANDLE)
+        assert(t_call_h(mut s, DLL_WINSPOOL, "FindClosePrinterChangeNotification", Win64Args.from_regs(hn, 0u64, 0u64, 0u64, 0u64)) == 1u64)
+
+        // PrinterIC, Perf, Driver dir, PrintUICreateInstance, CallCommonPropertySheetUI
+        let hic = t_call_h(mut s, DLL_WINSPOOL, "CreatePrinterIC", Win64Args.from_regs(hp, 0u64, 0u64, 0u64, 0u64))
+        assert(hic != 0u64)
+        assert(t_call_h(mut s, DLL_WINSPOOL, "DeletePrinterIC", Win64Args.from_regs(hic, 0u64, 0u64, 0u64, 0u64)) == 1u64)
+        assert(t_call(mut s, DLL_WINSPOOL, "PerfOpen", Win64Args.default()) == 0u64)
+        assert(t_call(mut s, DLL_WINSPOOL, "PerfClose", Win64Args.default()) == 0u64)
+        let pui_out = t_alloc(mut h, 8u64)
+        let _ = guest_wr_u64(pui_out, 0xCAFEu64)
+        assert(t_hr(t_call(mut s, DLL_WINSPOOL, "PrintUICreateInstance", Win64Args.from_regs(0u64, pui_out, 0u64, 0u64, 0u64))) == E_NOINTERFACE)
+        assert(guest_rd_u64(pui_out) == .Some(0u64))
+        assert(t_call(mut s, DLL_WINSPOOL, "CallCommonPropertySheetUI", Win64Args.default()) == i32_to_rax(ERR_CPSUI_GETLASTERROR))
+        assert(t_call_h(mut s, DLL_WINSPOOL, "CallCommonPropertySheetUI", Win64Args.default()) == 1u64)
+
+        // EnumFormsW (116 built-in forms), AddFormW / DeleteFormW
+        let f_ret = t_alloc(mut h, 8u64)
+        let sv_f0 = t_stack(mut h, [need, f_ret])
+        assert(t_call_h(mut s, DLL_WINSPOOL, "EnumFormsW", Win64Args.from_regs(hp, 1u64, 0u64, 0u64, sv_f0)) == 0u64)
+        let f_need = guest_rd_u32(need) ?? 0u32
+        assert(f_need > 116u32 * 32u32)
+        let fname = t_wstr(mut h, "CustomTestForm")
+        let fi1 = t_alloc(mut h, 40u64)
+        let _ = guest_wr_u32(fi1, 0u32)
+        let _ = guest_wr_u64(fi1 + 8u64, fname)
+        let _ = guest_wr_u32(fi1 + 16u64, 100000u32)
+        let _ = guest_wr_u32(fi1 + 20u64, 150000u32)
+        let _ = guest_wr_u32(fi1 + 32u64, 100000u32)
+        let _ = guest_wr_u32(fi1 + 36u64, 150000u32)
+        assert(t_call_h(mut s, DLL_WINSPOOL, "AddFormW", Win64Args.from_regs(hp, 1u64, fi1, 0u64, 0u64)) == 1u64)
+        assert(t_call_h(mut s, DLL_WINSPOOL, "DeleteFormW", Win64Args.from_regs(hp, fname, 0u64, 0u64, 0u64)) == 1u64)
+
+        // Driver / print processor directories & DeletePrinterDataExW
+        let dir_buf = t_alloc(mut h, 256u64)
+        let sv_dir = t_stack(mut h, [256u64, need])
+        assert(t_call_h(mut s, DLL_WINSPOOL, "GetPrinterDriverDirectoryW", Win64Args.from_regs(0u64, 0u64, 1u64, dir_buf, sv_dir)) == 1u64)
+        assert(read_wide_z(dir_buf, 128u64) == "C:\\Windows\\System32\\spool\\DRIVERS\\x64")
+        assert(t_call_h(mut s, DLL_WINSPOOL, "GetPrintProcessorDirectoryW", Win64Args.from_regs(0u64, 0u64, 1u64, dir_buf, sv_dir)) == 1u64)
+        assert(read_wide_z(dir_buf, 128u64) == "C:\\Windows\\System32\\spool\\PRTPROCS\\x64")
+        assert(t_call_h(mut s, DLL_WINSPOOL, "DeletePrinterDataExW", Win64Args.from_regs(hp, key_w, val_w, 0u64, 0u64)) == 0u64)
+
+        // AddJobW + ScheduleJob + StartDocDlgW
+        let aj_buf = t_alloc(mut h, 512u64)
+        let sv_aj = t_stack(mut h, [need])
+        assert(t_call_h(mut s, DLL_WINSPOOL, "AddJobW", Win64Args.from_regs(hp, 1u64, aj_buf, 512u64, sv_aj)) == 1u64)
+        let aj_id = guest_rd_u32(aj_buf + 8u64) ?? 0u32
+        assert(aj_id != 0u32)
+        assert(t_call_h(mut s, DLL_WINSPOOL, "ScheduleJob", Win64Args.from_regs(hp, aj_id.to_u64(), 0u64, 0u64, 0u64)) == 1u64)
+        let out_file_w = t_wstr(mut h, "C:\\out.prn")
+        let di_dlg = t_alloc(mut h, 40u64)
+        let _ = guest_wr_u32(di_dlg, 40u32)
+        let _ = guest_wr_u64(di_dlg + 8u64, doc_w)
+        let _ = guest_wr_u64(di_dlg + 16u64, out_file_w)
+        let dlg_p = t_call_h(mut s, DLL_WINSPOOL, "StartDocDlgW", Win64Args.from_regs(hp, di_dlg, 0u64, 0u64, 0u64))
+        assert(dlg_p != 0u64 && read_wide_z(dlg_p, 64u64) == "C:\\out.prn")
+        assert(try_free_alloc(mut s, dlg_p))
+
+        assert(spool_close_printer_handle(mut s, hp) == 1i32)
+        s.destroy_with_host()
+        t_free_heap(mut h)
+    }
+}

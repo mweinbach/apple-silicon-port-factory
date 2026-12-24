@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{colorcnv,localui,ntprint,
+// photometadatahandler,twaindsm,wiaservc,winprint,winspool_drv,wmphoto}.rs
+// (Ported from Wine 11.23; LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// Caller-owned package state (`PrintImg2State`) with infallible `new()`,
+/// idempotent `destroy()` / `destroy_with_host()`, zero global/TLS slots,
+/// lazy private `GuestHeap` fallback tracking, `data_exports()`, and optional
+/// compatibility helpers for the 9 `winspool.drv` exports registered by
+/// `win32_system_misc`.
+namespace win32_t3_print_img_2
+
+/// Caller-owned state for `win32_t3_print_img_2` (slot `0x92`).
+pub struct PrintImg2State {
+    priv heaps: Vec<win32_rt_base.GuestHeap>
+    priv vtbl_page_va: u64
+    priv vtbl_page_len: u64
+    priv task_ptrs: Map<u64, u64>
+    priv dispatch_base: u64
+    priv dispatch_stride: u64
+    priv destroyed: bool
+
+    // Substates (all zero-initialized lazily; zero global/TLS slots)
+    priv spool: SpoolerState
+    priv winprint: WinprintState
+    priv ntprint: NtPrintState
+    priv twain: DsmState
+    priv wia: WiaState
+    priv photo: PhotoState
+    priv wmp: WmphotoState
+    priv colorcnv: ColorCnvTable
+}
+
+/// Construct a fresh, infallible `PrintImg2State` (all allocations are lazy).
+pub fn PrintImg2State.new() -> PrintImg2State {
+    PrintImg2State.with_dispatch_base(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Construct a fresh `PrintImg2State` bound to custom `(base, stride)`.
+pub fn PrintImg2State.with_dispatch_base(base: u64, stride: u64) -> PrintImg2State {
+    PrintImg2State {
+        heaps: []
+        vtbl_page_va: 0u64
+        vtbl_page_len: 0u64
+        task_ptrs: Map.new()
+        dispatch_base: base
+        dispatch_stride: stride
+        destroyed: false
+        spool: spooler_state_empty()
+        winprint: winprint_state_empty()
+        ntprint: ntprint_state_empty()
+        twain: dsm_state_empty()
+        wia: wia_state_empty()
+        photo: photo_state_empty()
+        wmp: wmphoto_state_empty()
+        colorcnv: colorcnv_table_empty()
+    }
+}
+
+/// Package-level constructor alias for `PrintImg2State.new()`.
+pub fn new() -> PrintImg2State {
+    PrintImg2State.new()
+}
+
+/// Return `true` iff `.destroy()` / `.destroy_with_host()` has already run.
+pub fn PrintImg2State.is_destroyed(state: PrintImg2State) -> bool {
+    state.destroyed
+}
+
+/// Idempotently tear down `state` using the default `PrintImg2Host.Unavailable` layer.
+pub fn PrintImg2State.destroy(mut state: PrintImg2State) needs { port_guest_mem.GuestMemSys } {
+    provide { PrintImg2Host.Unavailable } {
+        state.destroy_with_host()
+    }
+}
+
+/// Idempotently release host-owned handles (spooler change-notification events
+/// and loaded TWAIN `.ds` modules without re-entering guest callbacks), unmap
+/// the sealed `PROT_READ` vtable/`MONITORUI` page, clear all substate tables,
+/// and destroy the private `GuestHeap`.
+pub fn PrintImg2State.destroy_with_host(mut state: PrintImg2State) needs {
+    port_guest_mem.GuestMemSys, PrintImg2Host
+} {
+    if state.destroyed { return }
+    state.destroyed = true
+
+    for i in 0u64..state.spool.notify_handles.len() {
+        let h = state.spool.notify_handles[i].handle
+        if h != 0u64 {
+            PrintImg2Host.close_handle(h)
+        }
+    }
+    for i in 0u64..state.twain.active_sources.len() {
+        let hmod = state.twain.active_sources[i].hmod
+        if hmod != 0u64 {
+            PrintImg2Host.free_library(hmod)
+        }
+    }
+
+    state.spool = spooler_state_empty()
+    state.winprint = winprint_state_empty()
+    state.ntprint = ntprint_state_empty()
+    state.twain = dsm_state_empty()
+    state.wia = wia_state_empty()
+    state.photo = photo_state_empty()
+    state.wmp = wmphoto_state_empty()
+    state.colorcnv = colorcnv_table_empty()
+    state.task_ptrs.clear()
+
+    if state.vtbl_page_va != 0u64 {
+        let p = state.vtbl_page_va
+        let len = state.vtbl_page_len
+        state.vtbl_page_va = 0u64
+        state.vtbl_page_len = 0u64
+        if (try port_guest_mem.vm_free(p, len)) is .Err(_) {}
+    }
+    while state.heaps.len() > 0u64 {
+        if (try state.heaps.pop()) is .Ok(h) {
+            if (try h.destroy()) is .Err(_) {}
+        }
+    }
+}
+
+/// Global `DataPtr` exports published by this package (always empty).
+pub fn data_exports(_state: PrintImg2State) -> Vec<PrintImg2DataExport> {
+    []
+}
+
+/// Free a pointer returned by the private `GuestHeap` fallback (used when host
+/// `heap_alloc`/`co_task_mem_alloc`/`global_alloc` returns `.Unavailable`).
+pub fn try_free_alloc(mut state: PrintImg2State, ptr: u64) -> bool needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ptr == 0u64 || state.destroyed { return false }
+    if state.task_ptrs.remove(ptr).is_some() {
+        priv_free(mut state, ptr)
+        return true
+    }
+    false
+}
+
+/// Return the requested byte size if `ptr` is a live private fallback allocation.
+pub fn owns_task_alloc(state: PrintImg2State, ptr: u64) -> Option<u64> {
+    if ptr == 0u64 || state.destroyed { return .None }
+    state.task_ptrs.lookup(ptr)
+}
+
+// ---------------------------------------------------------------------------
+// Optional spooler-backed helpers for the 9 `winspool.drv` exports owned by
+// `win32_system_misc` (not registered in `register_exports` to keep 0 overlap).
+// ---------------------------------------------------------------------------
+
+pub fn spool_open_printer_w(
+    mut state: PrintImg2State,
+    name_va: u64,
+    out_printer_va: u64,
+    defaults_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    spool_open_printer2(mut state, name_va, out_printer_va, defaults_va, 0u64, true)
+}
+
+pub fn spool_open_printer_a(
+    mut state: PrintImg2State,
+    name_va: u64,
+    out_printer_va: u64,
+    defaults_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    spool_open_printer2(mut state, name_va, out_printer_va, defaults_va, 0u64, false)
+}
+
+pub fn spool_close_printer_handle(
+    mut state: PrintImg2State,
+    printer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    spool_close_printer(mut state, printer)
+}
+
+pub fn spool_enum_printers_w(
+    mut state: PrintImg2State,
+    flags: u32,
+    name_va: u64,
+    level: u32,
+    out_buf: u64,
+    cb_buf: u32,
+    pcb_needed: u64,
+    pc_returned: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    spool_enum_printers(mut state, flags, name_va, level, out_buf, cb_buf, pcb_needed, pc_returned, true)
+}
+
+pub fn spool_enum_printers_a(
+    mut state: PrintImg2State,
+    flags: u32,
+    name_va: u64,
+    level: u32,
+    out_buf: u64,
+    cb_buf: u32,
+    pcb_needed: u64,
+    pc_returned: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    spool_enum_printers(mut state, flags, name_va, level, out_buf, cb_buf, pcb_needed, pc_returned, false)
+}
+
+pub fn spool_get_default_printer_w(
+    mut state: PrintImg2State,
+    name_va: u64,
+    namesize_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    spool_get_default_printer(mut state, name_va, namesize_va, true)
+}
+
+pub fn spool_get_default_printer_a(
+    mut state: PrintImg2State,
+    name_va: u64,
+    namesize_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    spool_get_default_printer(mut state, name_va, namesize_va, false)
+}
+
+pub fn spool_document_properties_w(
+    mut state: PrintImg2State,
+    hwnd: u64,
+    printer: u64,
+    device_name_va: u64,
+    dm_out_va: u64,
+    dm_in_va: u64,
+    mode: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    spool_document_properties(mut state, hwnd, printer, device_name_va, dm_out_va, dm_in_va, mode, true)
+}
+
+pub fn spool_document_properties_a(
+    mut state: PrintImg2State,
+    hwnd: u64,
+    printer: u64,
+    device_name_va: u64,
+    dm_out_va: u64,
+    dm_in_va: u64,
+    mode: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    spool_document_properties(mut state, hwnd, printer, device_name_va, dm_out_va, dm_in_va, mode, false)
+}
