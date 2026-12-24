@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/odbc32/{odbc157,perf}.rs, adapted from
+// Wine 12.0-rc2 dlls/odbc32/odbc32.spec and Windows SDK winperf.h contracts.
+// Copyright 1993-2026 the Wine project authors and 1999 Xiang Li, Corel
+// Corporation. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Per-handle recursive locking (`LockHandle`) and extensible performance
+/// counter exports (`OpenODBCPerfData`, `CollectODBCPerfData`,
+/// `CloseODBCPerfData`) for `odbc32.dll`.
+namespace win32_odbc_ext
+
+// ---------------------------------------------------------------------------
+// Per-handle recursive locking (`LockHandle`, named-only)
+// ---------------------------------------------------------------------------
+
+priv fn parse_lock_handle_type(raw: i32) -> Option<i16> {
+    match raw {
+        1i32 => .Some(SQL_HANDLE_ENV)
+        2i32 => .Some(SQL_HANDLE_DBC)
+        3i32 => .Some(SQL_HANDLE_STMT)
+        4i32 => .Some(SQL_HANDLE_DESC)
+        _ => .None
+    }
+}
+
+pub fn handle_is_live(st: OdbcExtState, id: u64, expected: Option<i16>) -> bool {
+    if id == 0u64 { return false }
+    let .Some(kind) = st.handle_kinds.lookup(id) else { return false }
+    if expected is .Some(ty) { kind == ty } else { true }
+}
+
+pub fn acquire_handle_lock(mut st: OdbcExtState, id: u64, expected: Option<i16>) -> bool needs { OdbcExtHost } {
+    if !handle_is_live(st, id, expected) { return false }
+    let me = OdbcExtHost.current_thread_id()
+    if st.locks.lookup(id) is .Some(entry) {
+        if entry.owner_tid == me {
+            let next = entry
+            next.depth += 1u64
+            st.locks.insert(id, next)
+            return true
+        }
+        return false
+    }
+    st.locks.insert(id, HandleLockEntry { owner_tid: me, depth: 1u64 })
+    true
+}
+
+pub fn release_handle_lock(mut st: OdbcExtState, id: u64) needs { OdbcExtHost } {
+    if id == 0u64 { return }
+    let me = OdbcExtHost.current_thread_id()
+    let .Some(entry) = st.locks.lookup(id) else { return }
+    if entry.owner_tid != me || entry.depth == 0u64 { return }
+    if entry.depth == 1u64 {
+        let _ = st.locks.remove(id)
+    } else {
+        st.locks.insert(id, HandleLockEntry { owner_tid: me, depth: entry.depth - 1u64 })
+    }
+}
+
+pub fn busy_children(st: OdbcExtState, ids: [u64]) -> bool needs { OdbcExtHost } {
+    let me = OdbcExtHost.current_thread_id()
+    for i in 0u64..ids.len() {
+        if st.locks.lookup(ids[i]) is .Some(entry) {
+            if entry.owner_tid != me && entry.depth > 0u64 { return true }
+        }
+    }
+    false
+}
+
+pub fn retire_handle_locks(mut st: OdbcExtState, ids: [u64]) {
+    for i in 0u64..ids.len() {
+        let _ = st.locks.remove(ids[i])
+    }
+}
+
+pub fn api_lock_handle(mut st: OdbcExtState, handle: u64, handle_type: i32, lock: i32) needs { OdbcExtHost } {
+    if handle == 0u64 { return }
+    let .Some(ty) = parse_lock_handle_type(handle_type) else { return }
+    if lock != 0i32 {
+        let _ = acquire_handle_lock(mut st, handle, .Some(ty))
+    } else if handle_is_live(st, handle, .Some(ty)) {
+        release_handle_lock(mut st, handle)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Extensible performance counters (`OpenODBCPerfData`, `CollectODBCPerfData`,
+// `CloseODBCPerfData`)
+// ---------------------------------------------------------------------------
+
+priv const PERF_NO_UNIQUE_ID: i32 = -1i32
+priv const PERF_DETAIL_NOVICE: u32 = 100u32
+priv const PERF_COUNTER_RAWCOUNT: u32 = 0x0001_0000u32
+priv const PERF_COUNTER_COUNTER: u32 = 0x1041_0400u32
+priv const PERF_REG_SUBKEY: str = "SYSTEM\\CurrentControlSet\\Services\\ODBC\\Performance"
+priv const NUM_PERF_COUNTERS: u64 = 6u64
+priv const MAX_COUNTER_OFFSET: u32 = 12u32
+priv const PERF_OBJ_BYTES: u64 = 64u64
+priv const PERF_DEF_BYTES: u64 = 40u64
+priv const PERF_INST_BYTES: u64 = 24u64
+priv const PERF_BLOCK_BYTES: u64 = 32u64
+priv const PERF_DEFINITION_BYTES: u64 = 304u64
+
+priv const COUNTER_TYPES: [u32; 6] = [
+    PERF_COUNTER_COUNTER,
+    PERF_COUNTER_COUNTER,
+    PERF_COUNTER_COUNTER,
+    PERF_COUNTER_COUNTER,
+    PERF_COUNTER_RAWCOUNT,
+    PERF_COUNTER_RAWCOUNT,
+]
+
+pub fn perf_record_connect(mut st: OdbcExtState) {
+    st.perf.hard_connects = sat_add_u32(st.perf.hard_connects, 1u32)
+}
+
+pub fn perf_record_disconnect(mut st: OdbcExtState) {
+    st.perf.hard_disconnects = sat_add_u32(st.perf.hard_disconnects, 1u32)
+}
+
+priv fn load_perf_indices() -> Result<PerfIndices, u32> needs { OdbcExtHost } {
+    let fc_opt = match OdbcExtHost.reg_query_dword(true, PERF_REG_SUBKEY, "First Counter") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let .Some(first_counter) = fc_opt else { return .Err(ERROR_FILE_NOT_FOUND) }
+    let fh_opt = match OdbcExtHost.reg_query_dword(true, PERF_REG_SUBKEY, "First Help") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let .Some(first_help) = fh_opt else { return .Err(ERROR_FILE_NOT_FOUND) }
+    let min_lc_u64 = first_counter.to_u64() + MAX_COUNTER_OFFSET.to_u64()
+    let min_lh_u64 = first_help.to_u64() + MAX_COUNTER_OFFSET.to_u64()
+    if min_lc_u64 > std.u32.MAX.to_u64() || min_lh_u64 > std.u32.MAX.to_u64() {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    if first_counter == 0u32 || first_help == 0u32 {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let lc_opt = match OdbcExtHost.reg_query_dword(true, PERF_REG_SUBKEY, "Last Counter") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if lc_opt is .Some(lc) {
+        if lc.to_u64() < min_lc_u64 { return .Err(ERROR_INVALID_DATA) }
+    }
+    let lh_opt = match OdbcExtHost.reg_query_dword(true, PERF_REG_SUBKEY, "Last Help") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if lh_opt is .Some(lh) {
+        if lh.to_u64() < min_lh_u64 { return .Err(ERROR_INVALID_DATA) }
+    }
+    .Ok(PerfIndices { first_counter, first_help })
+}
+
+pub fn api_open_odbc_perf_data(mut st: OdbcExtState, _device_names: u64) -> u32 needs { OdbcExtHost } {
+    let indices = match load_perf_indices() {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    st.perf.indices = .Some(indices)
+    st.perf.open_count = sat_add_u32(st.perf.open_count, 1u32)
+    ERROR_SUCCESS
+}
+
+pub fn api_close_odbc_perf_data(mut st: OdbcExtState) -> u32 {
+    st.perf.open_count = sat_sub_u32(st.perf.open_count, 1u32)
+    if st.perf.open_count == 0u32 {
+        st.perf.indices = .None
+    }
+    ERROR_SUCCESS
+}
+
+priv fn query_wants_odbc_object(value_name: u64, object_index: u32) -> bool needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    if value_name == 0u64 { return true }
+    let text = read_wide_z(value_name, 4096u64)
+    let trimmed = text.trim()
+    if trimmed.is_empty() || ascii_eq_ci(trimmed, "Global") { return true }
+    if ascii_eq_ci(trimmed, "Costly") { return false }
+    let toks = split_whitespace_owned(trimmed)
+    if !toks.is_empty() && ascii_eq_ci(toks[0u64], "Foreign") { return false }
+    for i in 0u64..toks.len() {
+        if parse_u64_strict_dec(toks[i]) is .Some(idx) {
+            if idx == object_index.to_u64() { return true }
+        }
+    }
+    false
+}
+
+priv fn live_active_connections(st: OdbcExtState) -> u32 {
+    let active: u32 = 0u32
+    for i in 0u64..st.dbcs.len() {
+        if st.dbcs[i].live && st.dbcs[i].connected {
+            active = sat_add_u32(active, 1u32)
+        }
+    }
+    active
+}
+
+priv fn current_process_instance_name() -> str needs { OdbcExtHost } {
+    if OdbcExtHost.current_exe_path() is .Some(exe) {
+        let leaf = path_leaf_str(exe)
+        if !leaf.is_empty() {
+            let dot: Option<u64> = .None
+            for i in 0u64..leaf.len() {
+                if leaf.byte(i) == 0x2Eu8 { dot = .Some(i) }
+            }
+            let stem = if dot is .Some(d) {
+                let ext = str_slice_owned(leaf, d, leaf.len())
+                if ascii_eq_ci(ext, ".exe") { str_slice_owned(leaf, 0u64, d) } else { leaf.clone() }
+            } else {
+                leaf.clone()
+            }
+            if !stem.is_empty() { return move stem }
+        }
+    }
+    "process"
+}
+
+pub fn api_collect_odbc_perf_data(
+    st: OdbcExtState,
+    value_name: u64,
+    lpp_data: u64,
+    lpcb_total_bytes: u64,
+    lp_num_objects: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    if lpp_data == 0u64 || lpcb_total_bytes == 0u64 || lp_num_objects == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if mem_inaccessible(lpp_data, 8u64, true)
+        || mem_inaccessible(lpcb_total_bytes, 4u64, true)
+        || mem_inaccessible(lp_num_objects, 4u64, true)
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let indices_opt: Option<PerfIndices> = if st.perf.open_count == 0u32 { .None } else { st.perf.indices }
+    let .Some(indices) = indices_opt else {
+        let _ = wr_u32(lpcb_total_bytes, 0u32)
+        let _ = wr_u32(lp_num_objects, 0u32)
+        return ERROR_SUCCESS
+    }
+    if !query_wants_odbc_object(value_name, indices.first_counter) {
+        let _ = wr_u32(lpcb_total_bytes, 0u32)
+        let _ = wr_u32(lp_num_objects, 0u32)
+        return ERROR_SUCCESS
+    }
+    let out_ptr = rd_u64(lpp_data) ?? 0u64
+    let capacity = (rd_u32(lpcb_total_bytes) ?? 0u32).to_u64()
+    if out_ptr == 0u64 {
+        let _ = wr_u32(lpcb_total_bytes, 0u32)
+        let _ = wr_u32(lp_num_objects, 0u32)
+        return ERROR_INVALID_PARAMETER
+    }
+    let inst_units = str_to_utf16(current_process_instance_name())
+    inst_units.push(0u16)
+    let name_bytes = inst_units.len() * 2u64
+    let raw_inst_bytes = PERF_INST_BYTES + name_bytes
+    let inst_byte_len = (raw_inst_bytes + 7u64) & (std.u64.MAX ^ 7u64)
+    let pad_bytes = inst_byte_len - raw_inst_bytes
+    let total_bytes = PERF_DEFINITION_BYTES + inst_byte_len + PERF_BLOCK_BYTES
+    if capacity < total_bytes {
+        let _ = wr_u32(lpcb_total_bytes, 0u32)
+        let _ = wr_u32(lp_num_objects, 0u32)
+        return ERROR_MORE_DATA
+    }
+    if mem_inaccessible(out_ptr, total_bytes, true) {
+        let _ = wr_u32(lpcb_total_bytes, 0u32)
+        let _ = wr_u32(lp_num_objects, 0u32)
+        return ERROR_INVALID_PARAMETER
+    }
+    let perf_time = OdbcExtHost.query_perf_counter()
+    let perf_freq = OdbcExtHost.query_perf_freq()
+    let active = live_active_connections(st)
+    let buf = std.bytes.Bytes.with_capacity(total_bytes)
+
+    // PERF_OBJECT_TYPE (64 bytes)
+    buf.push_u32_le(total_bytes.to_u32())
+    buf.push_u32_le(PERF_DEFINITION_BYTES.to_u32())
+    buf.push_u32_le(PERF_OBJ_BYTES.to_u32())
+    buf.push_u32_le(indices.first_counter)
+    buf.push_u32_le(0u32)
+    buf.push_u32_le(indices.first_help)
+    buf.push_u32_le(0u32)
+    buf.push_u32_le(PERF_DETAIL_NOVICE)
+    buf.push_u32_le(NUM_PERF_COUNTERS.to_u32())
+    buf.push_u32_le(4u32)
+    buf.push_u32_le(1u32)
+    buf.push_u32_le(0u32)
+    buf.push_u64_le(perf_time.cast_unsigned())
+    buf.push_u64_le(perf_freq.cast_unsigned())
+
+    // 6 * PERF_COUNTER_DEFINITION (40 bytes each)
+    for i in 0u64..NUM_PERF_COUNTERS {
+        let off = ((i + 1u64) * 2u64).to_u32()
+        buf.push_u32_le(PERF_DEF_BYTES.to_u32())
+        buf.push_u32_le(indices.first_counter + off)
+        buf.push_u32_le(0u32)
+        buf.push_u32_le(indices.first_help + off)
+        buf.push_u32_le(0u32)
+        buf.push_u32_le(0u32)
+        buf.push_u32_le(PERF_DETAIL_NOVICE)
+        buf.push_u32_le(COUNTER_TYPES[i])
+        buf.push_u32_le(4u32)
+        buf.push_u32_le((4u64 + i * 4u64).to_u32())
+    }
+
+    // PERF_INSTANCE_DEFINITION (24 bytes) + UTF-16LE name + alignment pad
+    buf.push_u32_le(inst_byte_len.to_u32())
+    buf.push_u32_le(0u32)
+    buf.push_u32_le(0u32)
+    buf.push_u32_le(PERF_NO_UNIQUE_ID.cast_unsigned())
+    buf.push_u32_le(PERF_INST_BYTES.to_u32())
+    buf.push_u32_le(name_bytes.to_u32())
+    for i in 0u64..inst_units.len() {
+        buf.push_u16_le(inst_units[i])
+    }
+    for _ in 0u64..pad_bytes {
+        buf.push_byte(0u8)
+    }
+
+    // OdbcPerfCounterBlock (32 bytes)
+    buf.push_u32_le(PERF_BLOCK_BYTES.to_u32())
+    buf.push_u32_le(st.perf.hard_connects)
+    buf.push_u32_le(0u32)
+    buf.push_u32_le(st.perf.hard_disconnects)
+    buf.push_u32_le(0u32)
+    buf.push_u32_le(active)
+    buf.push_u32_le(0u32)
+    buf.push_u32_le(0u32)
+
+    let _ = write_guest_bytes(out_ptr, buf.view_of())
+    let _ = wr_u64(lpp_data, out_ptr + total_bytes)
+    let _ = wr_u32(lpcb_total_bytes, total_bytes.to_u32())
+    let _ = wr_u32(lp_num_objects, 1u32)
+    ERROR_SUCCESS
+}

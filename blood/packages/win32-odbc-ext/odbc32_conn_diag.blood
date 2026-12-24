@@ -1,0 +1,739 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/odbc32.rs, adapted from Wine 12.0-rc2
+// dlls/odbc32/{odbc32.spec,proxyodbc.c} and include/{sql,sqlext,sqlucode}.h.
+// Copyright 1999 Xiang Li, Corel Corporation. See THIRD_PARTY_NOTICES.md and
+// LICENSE-LGPL-2.1.
+
+/// `odbc32.dll` enumeration (`SQLDrivers*`, `SQLDataSources*`), diagnostics
+/// (`SQLGetDiagRec*`, `SQLGetDiagField*`, `SQLError*`), connection lifecycle
+/// (`SQLBrowseConnect*`, `SQLDriverConnect*`, `SQLConnect*`, `SQLDisconnect`),
+/// transactions (`SQLEndTran`, `SQLTransact`), metadata (`SQLGetInfo*`,
+/// `SQLGetFunctions`, `SQLNativeSql*`, `SQLGetCursorName*`, `SQLSetCursorName*`).
+namespace win32_odbc_ext
+
+pub fn database_error(db: u64, state: str, rc: i32) -> DiagRecord needs { OdbcExtHost } {
+    let msg = OdbcExtHost.sqlite_errmsg(db)
+    let eff = if msg.is_empty() { "SQLite error" } else { move msg }
+    diag_new(state, rc, eff)
+}
+
+pub fn transaction_sql(db: u64, cmd: str) -> Result<(), DiagRecord> needs { OdbcExtHost } {
+    let rc = OdbcExtHost.sqlite_exec(db, cmd)
+    if rc == SQLITE_OK { .Ok(()) } else { .Err(database_error(db, "HY000", rc)) }
+}
+
+pub fn parse_conn_string(s: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let parts = s.split(";")
+    for i in 0u64..parts.len() {
+        let p = parts[i].trim()
+        if p.is_empty() { continue }
+        if split_once_byte(p, 0x3Du8) is .Some((k, v)) {
+            let key = to_ascii_upper(k.trim())
+            let val = trim_matching_byte(trim_matching_byte(v.trim(), 0x7Bu8), 0x7Du8)
+            out.insert(move key, move val)
+        }
+    }
+    move out
+}
+
+pub fn is_sqlite_driver(name: str) -> bool {
+    ascii_eq_ci(name, BUILTIN_SQLITE_DRIVER)
+        || ascii_eq_ci(name, "SQLite ODBC Driver")
+        || ascii_eq_ci(name, "SQLite")
+        || ascii_eq_ci(name, "SQLite3")
+}
+
+// ---------------------------------------------------------------------------
+// Drivers & Data Sources enumeration
+// ---------------------------------------------------------------------------
+
+pub fn enum_drivers_impl(
+    mut st: OdbcExtState,
+    henv: u64,
+    direction: u16,
+    desc_buf: u64,
+    cap1: i16,
+    len1_ptr: u64,
+    attr_buf: u64,
+    cap2: i16,
+    len2_ptr: u64,
+    wide: bool,
+) -> i16 needs { port_guest_mem.GuestMemSys } {
+    let drivers = cfg_list_installed_drivers(st.config)
+    let .Some(ei) = st.env_slots.lookup(henv) else { return SQL_INVALID_HANDLE }
+    st.envs[ei].diag.clear()
+    if direction == SQL_FETCH_FIRST || direction == SQL_FETCH_FIRST_USER || direction == SQL_FETCH_FIRST_SYSTEM {
+        st.envs[ei].driver_enum_idx = 0u64
+    } else if direction != SQL_FETCH_NEXT {
+        return SQL_ERROR
+    }
+    let idx = st.envs[ei].driver_enum_idx
+    if idx >= drivers.len() { return SQL_NO_DATA }
+    st.envs[ei].driver_enum_idx = idx + 1u64
+    let (t1, l1) = if wide {
+        write_sql_str_w(drivers[idx].0, desc_buf, cap1.to_i32())
+    } else {
+        write_sql_str_a(drivers[idx].0, desc_buf, cap1.to_i32())
+    }
+    if len1_ptr != 0u64 { let _ = wr_i16(len1_ptr, clamp_u64_to_i16(l1)) }
+    let (t2, l2) = if wide {
+        write_sql_str_w(drivers[idx].1, attr_buf, cap2.to_i32())
+    } else {
+        write_sql_str_a(drivers[idx].1, attr_buf, cap2.to_i32())
+    }
+    if len2_ptr != 0u64 { let _ = wr_i16(len2_ptr, clamp_u64_to_i16(l2)) }
+    if (t1 && desc_buf != 0u64) || (t2 && attr_buf != 0u64) { SQL_SUCCESS_WITH_INFO } else { SQL_SUCCESS }
+}
+
+pub fn enum_data_sources_impl(
+    mut st: OdbcExtState,
+    henv: u64,
+    direction: u16,
+    srv_buf: u64,
+    cap1: i16,
+    len1_ptr: u64,
+    desc_buf: u64,
+    cap2: i16,
+    len2_ptr: u64,
+    wide: bool,
+) -> i16 needs { port_guest_mem.GuestMemSys } {
+    let dsns = cfg_list_data_sources(st.config)
+    let .Some(ei) = st.env_slots.lookup(henv) else { return SQL_INVALID_HANDLE }
+    st.envs[ei].diag.clear()
+    if direction == SQL_FETCH_FIRST || direction == SQL_FETCH_FIRST_USER || direction == SQL_FETCH_FIRST_SYSTEM {
+        st.envs[ei].dsn_enum_idx = 0u64
+    } else if direction != SQL_FETCH_NEXT {
+        return SQL_ERROR
+    }
+    let idx = st.envs[ei].dsn_enum_idx
+    if idx >= dsns.len() { return SQL_NO_DATA }
+    st.envs[ei].dsn_enum_idx = idx + 1u64
+    let (t1, l1) = if wide {
+        write_sql_str_w(dsns[idx].0, srv_buf, cap1.to_i32())
+    } else {
+        write_sql_str_a(dsns[idx].0, srv_buf, cap1.to_i32())
+    }
+    if len1_ptr != 0u64 { let _ = wr_i16(len1_ptr, clamp_u64_to_i16(l1)) }
+    let (t2, l2) = if wide {
+        write_sql_str_w(dsns[idx].1, desc_buf, cap2.to_i32())
+    } else {
+        write_sql_str_a(dsns[idx].1, desc_buf, cap2.to_i32())
+    }
+    if len2_ptr != 0u64 { let _ = wr_i16(len2_ptr, clamp_u64_to_i16(l2)) }
+    if (t1 && srv_buf != 0u64) || (t2 && desc_buf != 0u64) { SQL_SUCCESS_WITH_INFO } else { SQL_SUCCESS }
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics
+// ---------------------------------------------------------------------------
+
+pub fn get_diag_rec_impl(
+    st: OdbcExtState,
+    handle_type: i16,
+    handle: u64,
+    rec_number: i16,
+    sqlstate: u64,
+    native_ptr: u64,
+    msg_buf: u64,
+    buf_len: i16,
+    len_ptr: u64,
+    wide: bool,
+) -> i16 needs { port_guest_mem.GuestMemSys } {
+    if rec_number < 1i16 { return SQL_ERROR }
+    let .Some(kind) = st.handle_kinds.lookup(handle) else { return SQL_INVALID_HANDLE }
+    if kind != handle_type { return SQL_INVALID_HANDLE }
+    let .Some(rec) = handle_diag_get(st, handle, (rec_number - 1i16).to_u64()) else {
+        return SQL_NO_DATA
+    }
+    if sqlstate != 0u64 {
+        if wide {
+            for i in 0u64..5u64 { let _ = wr_u16(sqlstate + i * 2u64, rec.sqlstate[i].to_u16()) }
+            let _ = wr_u16(sqlstate + 10u64, 0u16)
+        } else {
+            for i in 0u64..5u64 { let _ = wr_u8(sqlstate + i, rec.sqlstate[i]) }
+            let _ = wr_u8(sqlstate + 5u64, 0u8)
+        }
+    }
+    if native_ptr != 0u64 { let _ = wr_i32(native_ptr, rec.native_error) }
+    let (trunc, full_len) = if wide {
+        write_sql_str_w(rec.message, msg_buf, buf_len.to_i32())
+    } else {
+        write_sql_str_a(rec.message, msg_buf, buf_len.to_i32())
+    }
+    if len_ptr != 0u64 { let _ = wr_i16(len_ptr, clamp_u64_to_i16(full_len)) }
+    if trunc && msg_buf != 0u64 { SQL_SUCCESS_WITH_INFO } else { SQL_SUCCESS }
+}
+
+pub fn get_diag_field_impl(
+    st: OdbcExtState,
+    handle_type: i16,
+    handle: u64,
+    rec_number: i16,
+    diag_id: i16,
+    info_ptr: u64,
+    buf_len: i16,
+    len_ptr: u64,
+    wide: bool,
+) -> i16 needs { port_guest_mem.GuestMemSys } {
+    let .Some(kind) = st.handle_kinds.lookup(handle) else { return SQL_INVALID_HANDLE }
+    if kind != handle_type { return SQL_INVALID_HANDLE }
+    let .Some(dlen) = handle_diag_len(st, handle) else { return SQL_INVALID_HANDLE }
+    if diag_id == SQL_DIAG_NUMBER {
+        if info_ptr != 0u64 { let _ = wr_i32(info_ptr, clamp_u64_to_i32(dlen)) }
+        return SQL_SUCCESS
+    }
+    if diag_id == SQL_DIAG_RETURNCODE {
+        if info_ptr != 0u64 {
+            let rc = if handle_diag_get(st, handle, 0u64) is .Some(r) { r.return_code } else { SQL_SUCCESS }
+            let _ = wr_i16(info_ptr, rc)
+        }
+        return SQL_SUCCESS
+    }
+    if diag_id == SQL_DIAG_ROW_COUNT {
+        let rc: i64 = if handle_type == SQL_HANDLE_STMT {
+            if st.stmt_slots.lookup(handle) is .Some(si) { st.stmts[si].row_count } else { 0i64 }
+        } else { 0i64 }
+        if info_ptr != 0u64 { let _ = wr_i64(info_ptr, rc) }
+        return SQL_SUCCESS
+    }
+    if diag_id == SQL_DIAG_ROW_NUMBER || diag_id == SQL_DIAG_COLUMN_NUMBER {
+        if handle_type != SQL_HANDLE_STMT || rec_number < 1i16 { return SQL_ERROR }
+        let .Some(rec) = handle_diag_get(st, handle, (rec_number - 1i16).to_u64()) else {
+            return SQL_NO_DATA
+        }
+        if info_ptr != 0u64 {
+            if diag_id == SQL_DIAG_ROW_NUMBER {
+                let _ = wr_i64(info_ptr, rec.row)
+            } else {
+                let _ = wr_i32(info_ptr, rec.column)
+            }
+        }
+        return SQL_SUCCESS
+    }
+    if diag_id == SQL_DIAG_SQLSTATE || diag_id == SQL_DIAG_NATIVE || diag_id == SQL_DIAG_MESSAGE_TEXT {
+        if rec_number < 1i16 { return SQL_ERROR }
+        let .Some(rec) = handle_diag_get(st, handle, (rec_number - 1i16).to_u64()) else {
+            return SQL_NO_DATA
+        }
+        if diag_id == SQL_DIAG_NATIVE {
+            if info_ptr != 0u64 { let _ = wr_i32(info_ptr, rec.native_error) }
+            return SQL_SUCCESS
+        }
+        let text = if diag_id == SQL_DIAG_SQLSTATE { diag_sqlstate_str(rec.sqlstate) } else { rec.message.clone() }
+        if wide {
+            let (_, n) = write_sql_str_w(text, info_ptr, (buf_len / 2i16).to_i32())
+            if len_ptr != 0u64 { let _ = wr_i16(len_ptr, clamp_u64_to_i16(n * 2u64)) }
+        } else {
+            let (_, n) = write_sql_str_a(text, info_ptr, buf_len.to_i32())
+            if len_ptr != 0u64 { let _ = wr_i16(len_ptr, clamp_u64_to_i16(n)) }
+        }
+        return SQL_SUCCESS
+    }
+    SQL_ERROR
+}
+
+pub fn sql_error_impl(
+    mut st: OdbcExtState,
+    henv: u64,
+    hdbc: u64,
+    hstmt: u64,
+    sqlstate: u64,
+    native_ptr: u64,
+    msg_buf: u64,
+    buf_len: i16,
+    len_ptr: u64,
+    wide: bool,
+) -> i16 needs { port_guest_mem.GuestMemSys } {
+    let ht: i16 = if hstmt != 0u64 { SQL_HANDLE_STMT } else if hdbc != 0u64 { SQL_HANDLE_DBC } else { SQL_HANDLE_ENV }
+    let h: u64 = if hstmt != 0u64 { hstmt } else if hdbc != 0u64 { hdbc } else { henv }
+    let rc = get_diag_rec_impl(st, ht, h, 1i16, sqlstate, native_ptr, msg_buf, buf_len, len_ptr, wide)
+    if rc == SQL_SUCCESS || rc == SQL_SUCCESS_WITH_INFO {
+        handle_diag_pop_front(mut st, h)
+    }
+    rc
+}
+
+// ---------------------------------------------------------------------------
+// Connection management & transactions
+// ---------------------------------------------------------------------------
+
+priv fn connect_with_params(
+    mut st: OdbcExtState,
+    hdbc: u64,
+    driver: Option<str>,
+    database: Option<str>,
+    full_conn: str,
+) -> i16 needs { OdbcExtHost } {
+    let .Some(di) = st.dbc_slots.lookup(hdbc) else { return SQL_INVALID_HANDLE }
+    let .Some(drv) = driver else {
+        st.dbcs[di].diag.clear()
+        st.dbcs[di].diag.push(diag_new("IM002", 0i32, "Data source name not found and no default driver specified"))
+        return SQL_ERROR
+    }
+    if !is_sqlite_driver(drv) {
+        st.dbcs[di].diag.clear()
+        st.dbcs[di].diag.push(diag_new("IM002", 0i32, "ODBC driver '$drv' is not installed"))
+        return SQL_ERROR
+    }
+    let db_path = if database is .Some(d) {
+        if str_contains_byte(d, 0u8) { ":memory:" } else { d.clone() }
+    } else { ":memory:" }
+    let open_res = OdbcExtHost.sqlite_open(db_path)
+    if open_res.rc != SQLITE_OK || open_res.db == 0u64 {
+        let err_msg = if open_res.db != 0u64 {
+            let s = OdbcExtHost.sqlite_errmsg(open_res.db)
+            let _ = OdbcExtHost.sqlite_close(open_res.db)
+            if s.is_empty() { "sqlite3_open failed" } else { move s }
+        } else {
+            "sqlite3_open failed"
+        }
+        st.dbcs[di].diag.clear()
+        st.dbcs[di].diag.push(diag_new("08001", open_res.rc, err_msg))
+        return SQL_ERROR
+    }
+    st.dbcs[di].diag.clear()
+    st.dbcs[di].browse_driver = .None
+    let was_conn = st.dbcs[di].connected
+    let old_db = st.dbcs[di].sqlite_db
+    st.dbcs[di].sqlite_db = open_res.db
+    st.dbcs[di].connected = true
+    st.dbcs[di].conn_str = full_conn.clone()
+    st.dbcs[di].driver_name = drv.clone()
+    if old_db != 0u64 { let _ = OdbcExtHost.sqlite_close(old_db) }
+    if !was_conn { perf_record_connect(mut st) }
+    SQL_SUCCESS
+}
+
+priv fn merge_props_ci(mut kv: Map<str, str>, props: Map<str, str>) {
+    for k in props.keys_view() {
+        let up = to_ascii_upper(k)
+        if !kv.contains(up) {
+            if props.get_cloned(k) is .Some(v) {
+                kv.insert(move up, move v)
+            }
+        }
+    }
+}
+
+pub fn browse_connect_impl(
+    mut st: OdbcExtState,
+    hdbc: u64,
+    input: u64,
+    length: i16,
+    output: u64,
+    capacity: i16,
+    out_len: u64,
+    wide: bool,
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    let .Some(di) = st.dbc_slots.lookup(hdbc) else { return SQL_INVALID_HANDLE }
+    st.dbcs[di].diag.clear()
+    if st.dbcs[di].connected {
+        st.dbcs[di].diag.push(diag_new("08002", 0i32, "Connection already open"))
+        return SQL_ERROR
+    }
+    if capacity < 0i16 || (length < 0i16 && length.to_i32() != SQL_NTS) {
+        st.dbcs[di].diag.push(diag_new("HY090", 0i32, "Invalid connection string length"))
+        return SQL_ERROR
+    }
+    if input == 0u64 {
+        st.dbcs[di].diag.push(diag_new("HY009", 0i32, "Null connection string"))
+        return SQL_ERROR
+    }
+    let text = if wide { read_sql_str_w(input, length.to_i32()) } else { read_sql_str_a(input, length.to_i32()) }
+    if str_contains_byte(text, 0u8) {
+        st.dbcs[di].diag.push(diag_new("HY090", 0i32, "Embedded null in connection string"))
+        return SQL_ERROR
+    }
+    let params = parse_conn_string(text)
+    if params.get_view("DSN") is .Some(dsn) {
+        let .Some(vals) = cfg_lookup_dsn_props(st.config, dsn) else {
+            st.dbcs[di].diag.push(diag_new("IM002", 0i32, "Unknown data source"))
+            return SQL_ERROR
+        }
+        merge_props_ci(mut params, vals)
+    }
+    let prev_drv = std.mem.take(mut st.dbcs[di].browse_driver)
+    let drv_opt: Option<str> = if params.remove("DRIVER") is .Some(d) { .Some(move d) } else { move prev_drv }
+    let drv_ok = if drv_opt is .Some(d) { is_sqlite_driver(d) } else { false }
+    if !drv_ok {
+        st.dbcs[di].diag.push(diag_new("IM002", 0i32, "Unknown driver or data source"))
+        return SQL_ERROR
+    }
+    let db_raw: Option<str> = if params.remove("DATABASE") is .Some(d) {
+        .Some(move d)
+    } else {
+        params.remove("DBQ")
+    }
+    let db_opt: Option<str> = if db_raw is .Some(d) {
+        if !d.is_empty() && d != "?" { .Some(d.clone()) } else { .None }
+    } else { .None }
+    let (rc, answer) = if db_opt is .Some(db) {
+        let esc = db.replace("}", "}}")
+        let completed = "DRIVER={$BUILTIN_SQLITE_DRIVER};DATABASE={$esc};"
+        let crc = connect_with_params(mut st, hdbc, .Some(BUILTIN_SQLITE_DRIVER), .Some(db), completed)
+        if crc != SQL_SUCCESS { return crc }
+        (SQL_SUCCESS, move completed)
+    } else {
+        st.dbcs[di].browse_driver = .Some(BUILTIN_SQLITE_DRIVER)
+        (SQL_NEED_DATA, "DATABASE:Database=?;")
+    }
+    let (trunc, n) = if wide {
+        write_sql_str_w(answer, output, capacity.to_i32())
+    } else {
+        write_sql_str_a(answer, output, capacity.to_i32())
+    }
+    if out_len != 0u64 { let _ = wr_i16(out_len, clamp_u64_to_i16(n)) }
+    if trunc && output != 0u64 {
+        st.dbcs[di].diag.push(diag_new("01004", 0i32, "Connection string truncated"))
+        if rc == SQL_SUCCESS { return SQL_SUCCESS_WITH_INFO }
+    }
+    rc
+}
+
+pub fn driver_connect_impl(
+    mut st: OdbcExtState,
+    hdbc: u64,
+    in_str: u64,
+    len1: i16,
+    out_str: u64,
+    buf_len: i16,
+    len2_ptr: u64,
+    wide: bool,
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    let conn = if wide { read_sql_str_w(in_str, len1.to_i32()) } else { read_sql_str_a(in_str, len1.to_i32()) }
+    let kv = parse_conn_string(conn)
+    if kv.get_view("DSN") is .Some(dsn) {
+        if cfg_lookup_dsn_props(st.config, dsn) is .Some(props) {
+            merge_props_ci(mut kv, props)
+        }
+    }
+    if kv.get_view("FILEDSN") is .Some(fdsn) {
+        if cfg_lookup_file_dsn_props(st.config, fdsn) is .Some(props) {
+            merge_props_ci(mut kv, props)
+        }
+    }
+    let drv: Option<str> = kv.get_cloned("DRIVER")
+    let db: Option<str> = if kv.get_cloned("DATABASE") is .Some(v) {
+        .Some(move v)
+    } else {
+        kv.get_cloned("DBQ")
+    }
+    let rc = connect_with_params(mut st, hdbc, drv, db, conn)
+    if rc == SQL_SUCCESS {
+        let (_, n) = if wide {
+            write_sql_str_w(conn, out_str, buf_len.to_i32())
+        } else {
+            write_sql_str_a(conn, out_str, buf_len.to_i32())
+        }
+        if len2_ptr != 0u64 { let _ = wr_i16(len2_ptr, clamp_u64_to_i16(n)) }
+    }
+    rc
+}
+
+pub fn api_sql_driver_connect_w(
+    mut st: OdbcExtState,
+    hdbc: u64,
+    _hwnd: u64,
+    in_str: u64,
+    len1: i16,
+    out_str: u64,
+    buf_len: i16,
+    len2_ptr: u64,
+    _completion: u16,
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    driver_connect_impl(mut st, hdbc, in_str, len1, out_str, buf_len, len2_ptr, true)
+}
+
+pub fn connect_impl(
+    mut st: OdbcExtState,
+    hdbc: u64,
+    server: u64,
+    len1: i16,
+    wide: bool,
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    let dsn = if wide { read_sql_str_w(server, len1.to_i32()) } else { read_sql_str_a(server, len1.to_i32()) }
+    let drv: Option<str> = .None
+    let db: Option<str> = .None
+    if cfg_lookup_dsn_props(st.config, dsn) is .Some(props) {
+        for k in props.keys_view() {
+            if props.get_cloned(k) is .Some(v) {
+                if drv.is_none() && ascii_eq_ci(k, "Driver") { drv = .Some(v.clone()) }
+                if db.is_none() && (ascii_eq_ci(k, "Database") || ascii_eq_ci(k, "DBQ")) { db = .Some(move v) }
+            }
+        }
+    }
+    connect_with_params(mut st, hdbc, drv, db, "DSN=$dsn;")
+}
+
+pub fn api_sql_disconnect(mut st: OdbcExtState, hdbc: u64) -> i16 needs { OdbcExtHost } {
+    let .Some(di) = st.dbc_slots.lookup(hdbc) else { return SQL_INVALID_HANDLE }
+    if retirement_blocked(mut st, hdbc) { return SQL_ERROR }
+    st.dbcs[di].diag.clear()
+    if !st.dbcs[di].connected && st.dbcs[di].browse_driver.is_some() {
+        st.dbcs[di].browse_driver = .None
+        return SQL_SUCCESS
+    }
+    if !st.dbcs[di].connected {
+        st.dbcs[di].diag.push(diag_new("08003", 0i32, "Connection not open"))
+        return SQL_ERROR
+    }
+    let db = st.dbcs[di].sqlite_db
+    if db != 0u64 {
+        if OdbcExtHost.sqlite_get_autocommit(db) == 0i32 {
+            st.dbcs[di].diag.push(diag_new("25000", 0i32, "Transaction is still active"))
+            return SQL_ERROR
+        }
+        let rc = OdbcExtHost.sqlite_close(db)
+        if rc != SQLITE_OK {
+            st.dbcs[di].diag.push(database_error(db, "HY000", rc))
+            return SQL_ERROR
+        }
+    }
+    st.dbcs[di].connected = false
+    st.dbcs[di].sqlite_db = 0u64
+    perf_record_disconnect(mut st)
+    let retired: Vec<u64> = Vec.new()
+    remove_connection_children(mut st, hdbc, mut retired)
+    retire_handle_locks(mut st, retired.view_of())
+    SQL_SUCCESS
+}
+
+pub fn api_sql_end_tran(
+    mut st: OdbcExtState,
+    handle_type: i16,
+    handle: u64,
+    completion_type: i16,
+) -> i16 needs { OdbcExtHost } {
+    let .Some(kind) = st.handle_kinds.lookup(handle) else { return SQL_INVALID_HANDLE }
+    if kind != handle_type || (handle_type != SQL_HANDLE_DBC && handle_type != SQL_HANDLE_ENV) {
+        return SQL_INVALID_HANDLE
+    }
+    let _ = handle_diag_clear(mut st, handle)
+    let sql = if completion_type == SQL_COMMIT {
+        "COMMIT"
+    } else if completion_type == SQL_ROLLBACK {
+        "ROLLBACK"
+    } else {
+        let _ = handle_diag_push(mut st, handle, diag_new("HY012", 0i32, "Invalid transaction operation"))
+        return SQL_ERROR
+    }
+    if handle_type == SQL_HANDLE_DBC {
+        let .Some(di) = st.dbc_slots.lookup(handle) else { return SQL_INVALID_HANDLE }
+        if !st.dbcs[di].connected {
+            st.dbcs[di].diag.push(diag_new("08003", 0i32, "Connection not open"))
+            return SQL_ERROR
+        }
+    }
+    let result = SQL_SUCCESS
+    for i in 0u64..st.dbcs.len() {
+        if !st.dbcs[i].live || st.dbcs[i].sqlite_db == 0u64 { continue }
+        let applies = if handle_type == SQL_HANDLE_ENV { st.dbcs[i].env_id == handle } else { st.dbcs[i].id == handle }
+        if !applies { continue }
+        let db = st.dbcs[i].sqlite_db
+        if OdbcExtHost.sqlite_get_autocommit(db) == 0i32 {
+            if transaction_sql(db, sql) is .Err(d) {
+                st.dbcs[i].diag.clear()
+                st.dbcs[i].diag.push(move d)
+                result = SQL_ERROR
+            }
+        }
+    }
+    if result == SQL_ERROR && handle_type == SQL_HANDLE_ENV {
+        if st.env_slots.lookup(handle) is .Some(ei) {
+            st.envs[ei].diag.push(diag_new("HY000", 0i32, "Transaction failed on a connection"))
+        }
+    }
+    result
+}
+
+pub fn api_sql_transact(mut st: OdbcExtState, henv: u64, hdbc: u64, completion: u16) -> i16 needs { OdbcExtHost } {
+    if hdbc != 0u64 {
+        api_sql_end_tran(mut st, SQL_HANDLE_DBC, hdbc, u16_to_i16(completion))
+    } else {
+        api_sql_end_tran(mut st, SQL_HANDLE_ENV, henv, u16_to_i16(completion))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `SQLGetInfo*`, `SQLGetFunctions`, `SQLNativeSql*`, cursor names
+// ---------------------------------------------------------------------------
+
+pub fn get_info_impl(
+    mut st: OdbcExtState,
+    hdbc: u64,
+    kind: u16,
+    output: u64,
+    capacity: i16,
+    length: u64,
+    wide: bool,
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    let .Some(di) = st.dbc_slots.lookup(hdbc) else { return SQL_INVALID_HANDLE }
+    st.dbcs[di].diag.clear()
+    let small: Option<u16> = .None
+    let large: Option<u32> = .None
+    let text = ""
+    if kind == 6u16 {
+        text = if st.dbcs[di].driver_name.is_empty() { BUILTIN_SQLITE_DRIVER } else { st.dbcs[di].driver_name.clone() }
+    } else if kind == 7u16 || kind == 18u16 {
+        let n = OdbcExtHost.sqlite_libversion_number()
+        if n <= 0i32 {
+            st.dbcs[di].diag.push(diag_new("IM003", 0i32, "SQLite driver unavailable"))
+            return SQL_ERROR
+        }
+        let nu = n.cast_unsigned()
+        let maj = format_u32_pad(nu / 1_000_000u32, 2u64)
+        let min = format_u32_pad((nu / 1_000u32) % 1000u32, 2u64)
+        let pat = format_u32_pad(nu % 1000u32, 4u64)
+        text = "$maj.$min.$pat"
+    } else if kind == 10u16 || kind == 77u16 { text = "03.80" }
+    else if kind == 14u16 { text = "\\" }
+    else if kind == 17u16 { text = "SQLite" }
+    else if kind == 19u16 || kind == 38u16 || kind == 87u16 || kind == 10002u16 { text = "Y" }
+    else if kind == 20u16 || kind == 21u16 || kind == 36u16 || kind == 37u16 || kind == 111u16 || kind == 10003u16 { text = "N" }
+    else if kind == 25u16 { text = if st.dbcs[di].access_mode == 1u64 { "Y" } else { "N" } }
+    else if kind == 29u16 { text = "\"" }
+    else if kind == 39u16 || kind == 42u16 || kind == 47u16 { text = "" }
+    else if kind == 45u16 { text = "table" }
+    else if kind == 0u16 || kind == 1u16 || kind == 22u16 || kind == 30u16 || kind == 35u16 { small = .Some(0u16) }
+    else if kind == 23u16 || kind == 24u16 || kind == 46u16 { small = .Some(2u16) }
+    else if kind == 28u16 || kind == 93u16 { small = .Some(4u16) }
+    else if kind == 85u16 { small = .Some(1u16) }
+    else if kind == 8u16 { large = .Some(0xBFu32) }
+    else if kind == 26u16 || kind == 72u16 { large = .Some(8u32) }
+    else if kind == 44u16 { large = .Some(0x11u32) }
+    else if kind == 78u16 { large = .Some(1u32) }
+    else if kind == 79u16 { large = .Some(3u32) }
+    else if kind == 81u16 { large = .Some(0xFu32) }
+    else if kind == 82u16 { large = .Some(0x48u32) }
+    else if kind == 153u16 { large = .Some(1u32) }
+    else if kind == 154u16 { large = .Some(3u32) }
+    else if kind == 146u16 { large = .Some(1u32) }
+    else if kind == 167u16 { large = .Some(0x0008_124Fu32) }
+    else if kind == 147u16 || kind == 168u16 { large = .Some(0x1001u32) }
+    else {
+        st.dbcs[di].diag.push(diag_new("HY096", 0i32, "Unsupported information type"))
+        return SQL_ERROR
+    }
+    let width: u64 = if small.is_some() { 2u64 } else if large.is_some() { 4u64 } else if capacity > 0i16 { i16_to_u16(capacity).to_u64() } else { 0u64 }
+    if !mem_writable_opt(output, width) || !mem_writable_opt(length, 2u64) {
+        st.dbcs[di].diag.push(diag_new("HY009", 0i32, "Inaccessible information output"))
+        return SQL_ERROR
+    }
+    let (trunc, len) = if small is .Some(v) {
+        if output != 0u64 { let _ = wr_u16(output, v) }
+        (false, 2u64)
+    } else if large is .Some(v) {
+        if output != 0u64 { let _ = wr_u32(output, v) }
+        (false, 4u64)
+    } else if capacity < 0i16 {
+        st.dbcs[di].diag.push(diag_new("HY090", 0i32, "Invalid information buffer length"))
+        return SQL_ERROR
+    } else if wide {
+        let (tr, n) = write_sql_str_w(text, output, capacity.to_i32() / 2i32)
+        (tr, n * 2u64)
+    } else {
+        write_sql_str_a(text, output, capacity.to_i32())
+    }
+    if length != 0u64 { let _ = wr_i16(length, clamp_u64_to_i16(len)) }
+    if output != 0u64 && trunc {
+        st.dbcs[di].diag.push(diag_new("01004", 0i32, "String data, right truncated"))
+        return SQL_SUCCESS_WITH_INFO
+    }
+    SQL_SUCCESS
+}
+
+priv const SUPPORTED_FUNCTIONS: [u16; 77] = [
+    1u16, 2u16, 3u16, 4u16, 5u16, 6u16, 7u16, 8u16, 9u16, 10u16, 11u16, 12u16,
+    13u16, 14u16, 15u16, 16u16, 17u16, 18u16, 19u16, 20u16, 21u16, 22u16, 23u16, 24u16,
+    40u16, 41u16, 42u16, 43u16, 44u16, 45u16, 46u16, 47u16, 48u16, 49u16, 50u16, 51u16,
+    52u16, 53u16, 54u16, 55u16, 56u16, 57u16, 58u16, 59u16, 60u16, 61u16, 62u16, 63u16,
+    64u16, 65u16, 66u16, 67u16, 68u16, 69u16, 70u16, 71u16, 72u16, 73u16,
+    1001u16, 1002u16, 1003u16, 1004u16, 1005u16, 1006u16, 1007u16, 1008u16, 1009u16,
+    1010u16, 1011u16, 1012u16, 1014u16, 1016u16, 1017u16, 1018u16, 1019u16, 1020u16, 1021u16,
+]
+
+priv fn fn_is_supported(id: u16) -> bool {
+    for i in 0u64..77u64 {
+        if SUPPORTED_FUNCTIONS[i] == id { return true }
+    }
+    false
+}
+
+pub fn api_sql_get_functions(
+    mut st: OdbcExtState,
+    hdbc: u64,
+    function_id: u16,
+    supported_ptr: u64,
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    let .Some(di) = st.dbc_slots.lookup(hdbc) else { return SQL_INVALID_HANDLE }
+    st.dbcs[di].diag.clear()
+    let units: u64 = if function_id == 999u16 { 250u64 } else if function_id == 0u16 { 100u64 } else { 1u64 }
+    if supported_ptr == 0u64 || !mem_writable_opt(supported_ptr, units * 2u64) {
+        st.dbcs[di].diag.push(diag_new("HY009", 0i32, "Inaccessible capability output"))
+        return SQL_ERROR
+    }
+    if function_id == 999u16 {
+        let bits: Vec<u16> = Vec.with_capacity(250u64)
+        for _ in 0u64..250u64 { bits.push(0u16) }
+        for i in 0u64..77u64 {
+            let id = SUPPORTED_FUNCTIONS[i]
+            let wi = (id >> 4u16).to_u64()
+            bits[wi] = bits[wi] | (1u16 << (id & 15u16))
+        }
+        let raw = u16_slice_to_le_bytes(bits.view_of())
+        let _ = write_guest_bytes(supported_ptr, raw.view_of())
+    } else if function_id == 0u16 {
+        for i in 0u64..100u64 {
+            let _ = wr_u16(supported_ptr + i * 2u64, if fn_is_supported(i.to_u16()) { 1u16 } else { 0u16 })
+        }
+    } else {
+        let _ = wr_u16(supported_ptr, if fn_is_supported(function_id) { 1u16 } else { 0u16 })
+    }
+    SQL_SUCCESS
+}
+
+pub fn native_sql_impl(
+    st: OdbcExtState,
+    hdbc: u64,
+    in_stmt: u64,
+    in_len: i32,
+    out_stmt: u64,
+    buf_len: i32,
+    out_len_ptr: u64,
+    wide: bool,
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    if st.dbc_slots.lookup(hdbc).is_none() { return SQL_INVALID_HANDLE }
+    let sql = if wide { read_sql_str_w(in_stmt, in_len) } else { read_sql_str_a(in_stmt, in_len) }
+    let (_, n) = if wide { write_sql_str_w(sql, out_stmt, buf_len) } else { write_sql_str_a(sql, out_stmt, buf_len) }
+    if out_len_ptr != 0u64 { let _ = wr_i32(out_len_ptr, clamp_u64_to_i32(n)) }
+    SQL_SUCCESS
+}
+
+pub fn set_cursor_name_impl(
+    mut st: OdbcExtState,
+    hstmt: u64,
+    name_va: u64,
+    name_len: i16,
+    wide: bool,
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    let name = if wide { read_sql_str_w(name_va, name_len.to_i32()) } else { read_sql_str_a(name_va, name_len.to_i32()) }
+    let .Some(si) = st.stmt_slots.lookup(hstmt) else { return SQL_INVALID_HANDLE }
+    st.stmts[si].cursor_name = move name
+    SQL_SUCCESS
+}
+
+pub fn get_cursor_name_impl(
+    st: OdbcExtState,
+    hstmt: u64,
+    buf_va: u64,
+    buf_len: i16,
+    len_ptr: u64,
+    wide: bool,
+) -> i16 needs { port_guest_mem.GuestMemSys } {
+    let .Some(si) = st.stmt_slots.lookup(hstmt) else { return SQL_INVALID_HANDLE }
+    let name = st.stmts[si].cursor_name.clone()
+    let (_, n) = if wide { write_sql_str_w(name, buf_va, buf_len.to_i32()) } else { write_sql_str_a(name, buf_va, buf_len.to_i32()) }
+    if len_ptr != 0u64 { let _ = wr_i16(len_ptr, clamp_u64_to_i16(n)) }
+    SQL_SUCCESS
+}

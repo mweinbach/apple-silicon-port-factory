@@ -1,0 +1,1011 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/odbc32/{parameters,input,metadata}.rs,
+// adapted from Wine 12.0-rc2 dlls/odbc32/{odbc32.spec,proxyodbc.c} and
+// include/{sql,sqlext,sqltypes}.h.
+// Copyright 1999 Xiang Li, Corel Corporation. See THIRD_PARTY_NOTICES.md and
+// LICENSE-LGPL-2.1.
+
+/// Bounded SQL string scanners, `SQLDescribeParam` tokenizer & schema lookup,
+/// driver-side parameter array binding (`input_execute`), and prepared result
+/// metadata (`sqlite_columns`, `stmt_metadata_count`, `describe_column`).
+namespace win32_odbc_ext
+
+// ---------------------------------------------------------------------------
+// Bounded scanners & SQL metadata helpers
+// ---------------------------------------------------------------------------
+
+pub fn terminated_bytes(text: u64, wide: bool, max_bytes: u64) -> Result<Option<u64>, DiagRecord> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    let unit: u64 = if wide { 2u64 } else { 1u64 }
+    let offset: u64 = 0u64
+    while offset <= max_bytes {
+        let .Some(at) = checked_add64(text, offset) else {
+            return .Err(diag_new("HY009", 0i32, "Inaccessible SQL input"))
+        }
+        let rem_page = (4096u64 - (at & 4095u64)) / unit
+        let rem_max = (max_bytes - offset) / unit + 1u64
+        let count = min_u64(max_u64(rem_page, 1u64), rem_max)
+        if mem_inaccessible(at, count * unit, false) {
+            return .Err(diag_new("HY009", 0i32, "Inaccessible SQL input"))
+        }
+        for i in 0u64..count {
+            if wide {
+                let .Some(u) = rd_u16(at + i * 2u64) else {
+                    return .Err(diag_new("HY009", 0i32, "Inaccessible SQL input"))
+                }
+                if u == 0u16 { return .Ok(.Some(offset + i * 2u64)) }
+            } else {
+                let .Some(b) = rd_u8(at + i) else {
+                    return .Err(diag_new("HY009", 0i32, "Inaccessible SQL input"))
+                }
+                if b == 0u8 { return .Ok(.Some(offset + i)) }
+            }
+        }
+        offset += count * unit
+    }
+    .Ok(.None)
+}
+
+pub fn statement_text(text: u64, length: i32, wide: bool) -> Result<str, DiagRecord> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    let max_chars: u64 = 1024u64 * 1024u64
+    if text == 0u64 { return .Err(diag_new("HY009", 0i32, "Inaccessible statement text")) }
+    let unit: u64 = if wide { 2u64 } else { 1u64 }
+    let chars: u64 = if length == SQL_NTS {
+        let tb = match terminated_bytes(text, wide, max_chars * unit) {
+            .Ok(v) => v
+            .Err(d) => return .Err(move d)
+        }
+        let .Some(n) = tb else { return .Err(diag_new("HY090", 0i32, "Invalid statement length")) }
+        if n == 0u64 { return .Err(diag_new("HY090", 0i32, "Invalid statement length")) }
+        n / unit
+    } else {
+        if length <= 0i32 || length.cast_unsigned().to_u64() > max_chars {
+            return .Err(diag_new("HY090", 0i32, "Invalid statement length"))
+        }
+        let c = length.cast_unsigned().to_u64()
+        if mem_inaccessible(text, c * unit, false) {
+            return .Err(diag_new("HY009", 0i32, "Inaccessible statement text"))
+        }
+        c
+    }
+    if wide { .Ok(read_sql_str_w(text, chars.to_i32())) } else { .Ok(read_sql_str_a(text, chars.to_i32())) }
+}
+
+pub fn sql_keyword(raw: str) -> str {
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if is_ascii_ws(b) || b == 0x3Bu8 {
+            i += 1u64
+            continue
+        }
+        if i + 2u64 < n && b == 0xEFu8 && raw.byte(i + 1u64) == 0xBBu8 && raw.byte(i + 2u64) == 0xBFu8 {
+            i += 3u64
+            continue
+        }
+        if i + 1u64 < n && b == 0x2Du8 && raw.byte(i + 1u64) == 0x2Du8 {
+            i += 2u64
+            while i < n && raw.byte(i) != 0x0Au8 { i += 1u64 }
+            continue
+        }
+        if i + 1u64 < n && b == 0x2Fu8 && raw.byte(i + 1u64) == 0x2Au8 {
+            i += 2u64
+            while i + 1u64 < n && !(raw.byte(i) == 0x2Au8 && raw.byte(i + 1u64) == 0x2Fu8) { i += 1u64 }
+            i = if i + 1u64 < n { i + 2u64 } else { n }
+            continue
+        }
+        let start = i
+        while i < n && is_ascii_alpha(raw.byte(i)) { i += 1u64 }
+        return str_slice_owned(raw, start, i)
+    }
+    ""
+}
+
+pub fn prepare_local(db: u64, sql: str) -> Result<u64, DiagRecord> needs { OdbcExtHost } {
+    if str_contains_byte(sql, 0u8) {
+        return .Err(diag_new("42000", 0i32, "Embedded null in SQL text"))
+    }
+    let res = OdbcExtHost.sqlite_prepare_v2(db, sql)
+    if res.rc != SQLITE_OK {
+        if res.stmt != 0u64 { let _ = OdbcExtHost.sqlite_finalize(res.stmt) }
+        return .Err(database_error(db, "42000", res.rc))
+    }
+    if res.stmt == 0u64 { return .Err(diag_new("42000", 0i32, "Empty SQL statement")) }
+    .Ok(res.stmt)
+}
+
+pub fn metadata_statement(db: u64, sql: str) -> Result<u64, DiagRecord> needs { OdbcExtHost } {
+    let first = sql_keyword(sql)
+    if ascii_eq_ci(first, "PRAGMA") || ascii_eq_ci(first, "EXPLAIN") {
+        return .Err(diag_new("HYC00", 0i32, "Cannot determine the parameter's target column"))
+    }
+    prepare_local(db, sql)
+}
+
+pub fn count_markers(db: u64, sql: str) -> Result<i32, DiagRecord> needs { OdbcExtHost } {
+    let native = match metadata_statement(db, sql) {
+        .Ok(s) => s
+        .Err(d) => return .Err(move d)
+    }
+    let c = OdbcExtHost.sqlite_bind_parameter_count(native)
+    let _ = OdbcExtHost.sqlite_finalize(native)
+    .Ok(c)
+}
+
+// ---------------------------------------------------------------------------
+// Prepared result metadata (`metadata.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn declared_type(ty_upper: str) -> (i16, u64) {
+    if ty_upper.contains("INT") { return (SQL_INTEGER_TYPE, 10u64) }
+    if ty_upper.contains("BLOB") || ty_upper.contains("BIN") || ty_upper.is_empty() {
+        return (SQL_VARBINARY, 4096u64)
+    }
+    if ty_upper.contains("REAL") || ty_upper.contains("FLOA") || ty_upper.contains("DOUB") {
+        return (SQL_DOUBLE, 15u64)
+    }
+    let width: u64 = 255u64
+    if split_once_byte(ty_upper, 0x28u8) is .Some((_, tail)) {
+        let end: u64 = tail.len()
+        for i in 0u64..tail.len() {
+            let b = tail.byte(i)
+            if b == 0x2Cu8 || b == 0x29u8 {
+                end = i
+                break
+            }
+        }
+        let num_s = str_slice_owned(tail, 0u64, end).trim()
+        if parse_u64_strict_dec(num_s) is .Some(v) {
+            if v > 0u64 { width = v }
+        }
+    }
+    (SQL_VARCHAR, width)
+}
+
+pub fn sqlite_columns(native: u64, catalog: bool) -> Vec<ColMeta> needs { OdbcExtHost } {
+    let cnt_i = OdbcExtHost.sqlite_column_count(native)
+    let count: u64 = if cnt_i > 0i32 { cnt_i.cast_unsigned().to_u64() } else { 0u64 }
+    let out: Vec<ColMeta> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let ii = i.to_i32()
+        let name = if OdbcExtHost.sqlite_column_name(native, ii) is .Some(s) {
+            move s
+        } else {
+            let n1 = format_u64_dec(i + 1u64)
+            "col$n1"
+        }
+        if catalog {
+            let (st_ty, csz) = catalog_column_type(name, count)
+            out.push(ColMeta { name: move name, sql_type: st_ty, col_size: csz })
+            continue
+        }
+        let (st_ty, csz) = if OdbcExtHost.sqlite_column_decltype(native, ii) is .Some(decl) {
+            declared_type(to_ascii_upper(decl))
+        } else { (SQL_VARCHAR, 255u64) }
+        let base_col = OdbcExtHost.sqlite_column_origin_name(native, ii) ?? ""
+        let base_tbl = OdbcExtHost.sqlite_column_table_name(native, ii) ?? ""
+        out.push(ColMeta { name: move name, sql_type: st_ty, col_size: csz, base_column: move base_col, base_table: move base_tbl })
+    }
+    move out
+}
+
+pub fn stmt_metadata_count(mut s: StmtHandle, db: u64) -> Result<u64, i16> needs { OdbcExtHost } {
+    if s.pending.is_some() { return .Err(stmt_error(mut s, "HY010", "Parameter input is pending")) }
+    if !s.cols.is_empty() || s.row_count >= 0i64 || s.last_direct.is_some() { return .Ok(s.cols.len()) }
+    let .Some(sql_v) = s.prepared_sql else {
+        return .Err(stmt_error(mut s, "HY010", "No prepared or executed statement"))
+    }
+    let sql = sql_v.clone()
+    if s.prepared_columns is .Some(pc) { return .Ok(pc.len()) }
+    let native = match metadata_statement(db, sql) {
+        .Ok(h) => h
+        .Err(d) => {
+            s.diag.push(move d)
+            return .Err(SQL_ERROR)
+        }
+    }
+    let cols = sqlite_columns(native, false)
+    let _ = OdbcExtHost.sqlite_finalize(native)
+    let n = cols.len()
+    s.prepared_columns = .Some(move cols)
+    .Ok(n)
+}
+
+pub fn stmt_column_meta(s: StmtHandle, number: u16) -> Option<ColMeta> {
+    let has_pc = s.prepared_columns.is_some()
+    let col_len = if s.prepared_columns is .Some(pc) { pc.len() } else { s.cols.len() }
+    if number == 0u16 {
+        if stmt_bookmarks_enabled(s) && col_len > 0u64 {
+            return .Some(ColMeta { name: "", sql_type: SQL_BINARY, col_size: BOOKMARK_BYTES })
+        }
+        return .None
+    }
+    let idx = (number - 1u16).to_u64()
+    if has_pc {
+        if s.prepared_columns is .Some(pc) {
+            if idx < pc.len() { return .Some(col_meta_clone(pc[idx])) }
+        }
+    } else if idx < s.cols.len() {
+        return .Some(col_meta_clone(s.cols[idx]))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// `SQLDescribeParam` tokenizer & resolver
+// ---------------------------------------------------------------------------
+
+priv struct SqlTok {
+    text: str
+    slot: i32
+}
+
+priv fn is_sql_word(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 0x5Fu8 || b == 0x24u8 || b >= 0x80u8
+}
+
+priv fn tok_name(t: SqlTok) -> Option<str> {
+    if t.text.is_empty() { return .None }
+    let b0 = t.text.byte(0u64)
+    if b0 == 0x5Bu8 && t.text.len() >= 2u64 { return .Some(str_slice_owned(t.text, 1u64, t.text.len() - 1u64)) }
+    if b0 == 0x22u8 && t.text.len() >= 2u64 { return .Some(str_slice_owned(t.text, 1u64, t.text.len() - 1u64).replace("\"\"", "\"")) }
+    if b0 == 0x60u8 && t.text.len() >= 2u64 { return .Some(str_slice_owned(t.text, 1u64, t.text.len() - 1u64).replace("``", "`")) }
+    if is_ascii_alpha(b0) || b0 == 0x5Fu8 || b0 >= 0x80u8 { return .Some(t.text.clone()) }
+    .None
+}
+
+priv fn unsup_diag() -> DiagRecord {
+    diag_new("HYC00", 0i32, "Cannot determine the parameter's target column")
+}
+
+priv fn bad_idx_diag() -> DiagRecord {
+    diag_new("07009", 0i32, "Invalid parameter marker")
+}
+
+priv fn tokenize_sql(sql: str, native: u64, count: i32) -> Result<Vec<SqlTok>, DiagRecord> needs { OdbcExtHost } {
+    let n = sql.len()
+    let at: u64 = 0u64
+    let max_slot: i32 = 0i32
+    let out: Vec<SqlTok> = Vec.new()
+    while at < n {
+        let begin = at
+        let ch = sql.byte(at)
+        at += 1u64
+        let slot: i32 = 0i32
+        if is_ascii_ws(ch) { continue }
+        if ch == 0x3Bu8 {
+            if out.is_empty() { continue }
+            break
+        }
+        if ch == 0x2Du8 && at < n && sql.byte(at) == 0x2Du8 {
+            while at < n && sql.byte(at) != 0x0Au8 { at += 1u64 }
+            continue
+        }
+        if ch == 0x2Fu8 && at < n && sql.byte(at) == 0x2Au8 {
+            at += 1u64
+            while at + 1u64 < n && !(sql.byte(at) == 0x2Au8 && sql.byte(at + 1u64) == 0x2Fu8) { at += 1u64 }
+            at = if at + 1u64 < n { at + 2u64 } else { n }
+            continue
+        }
+        if ch == 0x27u8 || ch == 0x22u8 || ch == 0x60u8 || ch == 0x5Bu8 {
+            let end_b = if ch == 0x5Bu8 { 0x5Du8 } else { ch }
+            let closed = false
+            while at < n {
+                if sql.byte(at) == end_b {
+                    at += 1u64
+                    if ch != 0x5Bu8 && at < n && sql.byte(at) == end_b {
+                        at += 1u64
+                        continue
+                    }
+                    closed = true
+                    break
+                }
+                at += 1u64
+            }
+            if !closed { return .Err(unsup_diag()) }
+        } else if ch == 0x3Fu8 {
+            while at < n && is_ascii_digit(sql.byte(at)) { at += 1u64 }
+            if begin + 1u64 == at {
+                if max_slot == std.i32.MAX { return .Err(unsup_diag()) }
+                slot = max_slot + 1i32
+            } else {
+                let .Some(parsed) = parse_i32_strict_dec(str_slice_owned(sql, begin + 1u64, at)) else {
+                    return .Err(unsup_diag())
+                }
+                slot = parsed
+            }
+        } else if ch == 0x3Au8 || ch == 0x40u8 || ch == 0x24u8 {
+            while at < n && is_sql_word(sql.byte(at)) { at += 1u64 }
+            let nm = str_slice_owned(sql, begin, at)
+            if str_contains_byte(nm, 0u8) { return .Err(unsup_diag()) }
+            slot = OdbcExtHost.sqlite_bind_parameter_index(native, nm)
+            if slot <= 0i32 { return .Err(unsup_diag()) }
+        } else if is_sql_word(ch) {
+            while at < n && is_sql_word(sql.byte(at)) { at += 1u64 }
+        } else if (ch == 0x21u8 || ch == 0x3Cu8 || ch == 0x3Eu8 || ch == 0x3Du8) && at < n {
+            let nx = sql.byte(at)
+            if nx == 0x3Du8 || (ch == 0x3Cu8 && nx == 0x3Eu8) { at += 1u64 }
+        }
+        if slot > max_slot { max_slot = slot }
+        out.push(SqlTok { text: str_slice_owned(sql, begin, at), slot })
+    }
+    if max_slot != count { return .Err(unsup_diag()) }
+    .Ok(move out)
+}
+
+priv enum ColRef {
+    Name(str)
+    Position(u64)
+}
+
+priv fn col_ref_eq(a: ColRef, b: ColRef) -> bool {
+    if a is .Name(na) && b is .Name(nb) { return na == nb }
+    if a is .Position(pa) && b is .Position(pb) { return pa == pb }
+    false
+}
+
+priv fn insert_column(toks: [SqlTok], start_at: u64, slot: i32) -> Option<ColRef> {
+    let at = start_at
+    let n = toks.len()
+    let names: Vec<str> = Vec.new()
+    if at < n && toks[at].text == "(" {
+        while true {
+            at += 1u64
+            if at >= n { return .None }
+            let .Some(nm) = tok_name(toks[at]) else { return .None }
+            names.push(move nm)
+            at += 1u64
+            if at >= n { return .None }
+            if toks[at].text == ")" {
+                at += 1u64
+                break
+            } else if toks[at].text != "," {
+                return .None
+            }
+        }
+    }
+    if at >= n || !ascii_eq_ci(toks[at].text, "VALUES") { return .None }
+    let assigned: Option<u64> = .None
+    at += 1u64
+    while true {
+        if at >= n || toks[at].text != "(" { return .None }
+        let position: u64 = 0u64
+        let depth: i32 = 1i32
+        while depth > 0i32 {
+            at += 1u64
+            if at >= n { return .None }
+            let t = toks[at]
+            if t.slot == slot {
+                let prev_t = toks[at - 1u64].text
+                if at + 1u64 >= n { return .None }
+                let next_t = toks[at + 1u64].text
+                if depth != 1i32 || (prev_t != "(" && prev_t != ",") || (next_t != ")" && next_t != ",") {
+                    return .None
+                }
+                if assigned is .Some(prev_pos) {
+                    if prev_pos != position { return .None }
+                }
+                assigned = .Some(position)
+            }
+            if t.text == "(" { depth += 1i32 }
+            else if t.text == ")" { depth -= 1i32 }
+            else if t.text == "," && depth == 1i32 { position += 1u64 }
+        }
+        if at + 1u64 >= n || toks[at + 1u64].text != "," {
+            for j in (at + 1u64)..n {
+                if toks[j].slot == slot { return .None }
+            }
+            let .Some(index) = assigned else { return .None }
+            if names.is_empty() { return .Some(.Position(index)) }
+            if index < names.len() { return .Some(.Name(names[index].clone())) }
+            return .None
+        }
+        at += 2u64
+    }
+    .None
+}
+
+priv fn is_boundary_tok(s: str) -> bool {
+    ascii_eq_ci(s, "WHERE") || ascii_eq_ci(s, "AND") || ascii_eq_ci(s, "OR")
+        || ascii_eq_ci(s, "SET") || s == "," || s == "("
+}
+
+priv fn is_end_tok(toks: [SqlTok], idx: u64) -> bool {
+    if idx >= toks.len() { return true }
+    let s = toks[idx].text
+    ascii_eq_ci(s, "WHERE") || ascii_eq_ci(s, "AND") || ascii_eq_ci(s, "OR")
+        || ascii_eq_ci(s, "ORDER") || ascii_eq_ci(s, "GROUP") || ascii_eq_ci(s, "LIMIT")
+        || ascii_eq_ci(s, "RETURNING") || s == "," || s == ")"
+}
+
+priv fn is_cmp_tok(s: str) -> bool {
+    s == "=" || s == "==" || s == "!=" || s == "<>" || s == "<" || s == ">" || s == ">=" || s == "<="
+        || ascii_eq_ci(s, "IS") || ascii_eq_ci(s, "LIKE") || ascii_eq_ci(s, "GLOB")
+}
+
+priv fn compared_column(toks: [SqlTok], marker: u64) -> Option<ColRef> {
+    if marker >= 3u64 && is_cmp_tok(toks[marker - 1u64].text) && is_end_tok(toks, marker + 1u64) {
+        let has_dot = toks[marker - 3u64].text == "."
+        if !has_dot || marker >= 5u64 {
+            let before = if has_dot { marker - 5u64 } else { marker - 3u64 }
+            if is_boundary_tok(toks[before].text) {
+                if tok_name(toks[marker - 2u64]) is .Some(nm) { return .Some(.Name(move nm)) }
+            }
+        }
+    }
+    if marker > 0u64 && is_boundary_tok(toks[marker - 1u64].text)
+        && marker + 1u64 < toks.len() && is_cmp_tok(toks[marker + 1u64].text)
+    {
+        let col = if marker + 3u64 < toks.len() && toks[marker + 3u64].text == "." {
+            marker + 4u64
+        } else { marker + 2u64 }
+        if col < toks.len() && is_end_tok(toks, col + 1u64) {
+            if tok_name(toks[col]) is .Some(nm) { return .Some(.Name(move nm)) }
+        }
+    }
+    .None
+}
+
+priv fn describe_param_core(db: u64, sql: str, number: u16) -> Result<(i16, u64, i16), DiagRecord> needs { OdbcExtHost } {
+    if number == 0u16 { return .Err(bad_idx_diag()) }
+    let first = sql_keyword(sql)
+    if !ascii_eq_ci(first, "INSERT") && !ascii_eq_ci(first, "REPLACE") && !ascii_eq_ci(first, "DELETE")
+        && !ascii_eq_ci(first, "UPDATE") && !ascii_eq_ci(first, "SELECT")
+    {
+        return .Err(unsup_diag())
+    }
+    let app = match prepare_local(db, sql) {
+        .Ok(h) => h
+        .Err(d) => return .Err(move d)
+    }
+    let count = OdbcExtHost.sqlite_bind_parameter_count(app)
+    if number.to_i32() > count {
+        let _ = OdbcExtHost.sqlite_finalize(app)
+        return .Err(bad_idx_diag())
+    }
+    let .Some(stmt_sql) = OdbcExtHost.sqlite_sql(app) else {
+        let _ = OdbcExtHost.sqlite_finalize(app)
+        return .Err(unsup_diag())
+    }
+    let toks = match tokenize_sql(stmt_sql, app, count) {
+        .Ok(t) => t
+        .Err(d) => {
+            let _ = OdbcExtHost.sqlite_finalize(app)
+            return .Err(move d)
+        }
+    }
+    let _ = OdbcExtHost.sqlite_finalize(app)
+    if toks.is_empty() { return .Err(bad_idx_diag()) }
+    let slot = number.to_i32()
+    let f0 = toks[0u64].text
+    let is_ins = ascii_eq_ci(f0, "INSERT") || ascii_eq_ci(f0, "REPLACE")
+    let is_upd = ascii_eq_ci(f0, "UPDATE")
+    let pos: u64 = 0u64
+    if is_ins {
+        let found_into: Option<u64> = .None
+        for i in 0u64..toks.len() {
+            if ascii_eq_ci(toks[i].text, "INTO") { found_into = .Some(i); break }
+        }
+        let .Some(ii) = found_into else { return .Err(unsup_diag()) }
+        pos = ii + 1u64
+    } else if is_upd {
+        pos = if toks.len() > 1u64 && ascii_eq_ci(toks[1u64].text, "OR") { 3u64 } else { 1u64 }
+    } else if ascii_eq_ci(f0, "SELECT") || ascii_eq_ci(f0, "DELETE") {
+        let found_from: Option<u64> = .None
+        for i in 0u64..toks.len() {
+            if ascii_eq_ci(toks[i].text, "FROM") { found_from = .Some(i); break }
+        }
+        let .Some(fi) = found_from else { return .Err(bad_idx_diag()) }
+        for i in 0u64..fi {
+            if toks[i].slot == slot { return .Err(bad_idx_diag()) }
+        }
+        pos = fi + 1u64
+    } else {
+        return .Err(bad_idx_diag())
+    }
+    if pos >= toks.len() { return .Err(unsup_diag()) }
+    let .Some(tname) = tok_name(toks[pos]) else { return .Err(unsup_diag()) }
+    pos += 1u64
+    let schema: Option<str> = .None
+    if pos < toks.len() && toks[pos].text == "." {
+        if pos + 1u64 >= toks.len() { return .Err(unsup_diag()) }
+        let .Some(tbl2) = tok_name(toks[pos + 1u64]) else { return .Err(unsup_diag()) }
+        schema = .Some(move tname)
+        tname = move tbl2
+        pos += 2u64
+    }
+    if pos < toks.len() && ascii_eq_ci(toks[pos].text, "AS") { pos += 2u64 }
+    let has_slot = for i in 0u64..toks.len() {
+        if toks[i].slot == slot { break true }
+    } else { false }
+    if !has_slot { return .Err(bad_idx_diag()) }
+    let col_ref: ColRef = if is_ins {
+        let .Some(c) = insert_column(toks.view_of(), pos, slot) else { return .Err(unsup_diag()) }
+        move c
+    } else {
+        if pos >= toks.len() { return .Err(unsup_diag()) }
+        for i in pos..toks.len() {
+            let tt = toks[i].text
+            if ascii_eq_ci(tt, "SELECT") || ascii_eq_ci(tt, "FROM") || ascii_eq_ci(tt, "JOIN") {
+                return .Err(unsup_diag())
+            }
+        }
+        let clause = if is_upd { "SET" } else { "WHERE" }
+        if !ascii_eq_ci(toks[pos].text, clause) { pos += 1u64 }
+        if pos >= toks.len() || !ascii_eq_ci(toks[pos].text, clause) { return .Err(unsup_diag()) }
+        let chosen: Option<ColRef> = .None
+        for i in 0u64..toks.len() {
+            if toks[i].slot != slot { continue }
+            let .Some(cand) = compared_column(toks.view_of(), i) else { return .Err(unsup_diag()) }
+            if chosen is .Some(prev) {
+                if !col_ref_eq(prev, cand) { return .Err(unsup_diag()) }
+            }
+            chosen = .Some(move cand)
+        }
+        let .Some(c) = chosen else { return .Err(bad_idx_diag()) }
+        move c
+    }
+    let q = "SELECT name, type, \"notnull\", pk, hidden FROM pragma_table_xinfo(?1, ?2) ORDER BY cid"
+    let sh = match prepare_local(db, q) {
+        .Ok(h) => h
+        .Err(d) => return .Err(move d)
+    }
+    let b1 = str_to_bytes(tname)
+    let r1 = OdbcExtHost.sqlite_bind_text(sh, 1i32, b1.view_of())
+    if r1 != SQLITE_OK { let _ = OdbcExtHost.sqlite_finalize(sh); return .Err(database_error(db, "HY000", r1)) }
+    let r2 = if schema is .Some(sc) {
+        let b2 = str_to_bytes(sc)
+        OdbcExtHost.sqlite_bind_text(sh, 2i32, b2.view_of())
+    } else {
+        OdbcExtHost.sqlite_bind_null(sh, 2i32)
+    }
+    if r2 != SQLITE_OK { let _ = OdbcExtHost.sqlite_finalize(sh); return .Err(database_error(db, "HY000", r2)) }
+    let ordinal: u64 = 0u64
+    let guard: u64 = 0u64
+    while guard < 65536u64 {
+        guard += 1u64
+        let sr = OdbcExtHost.sqlite_step(sh)
+        if sr == SQLITE_DONE { let _ = OdbcExtHost.sqlite_finalize(sh); return .Err(unsup_diag()) }
+        if sr != SQLITE_ROW { let _ = OdbcExtHost.sqlite_finalize(sh); return .Err(database_error(db, "HY000", sr)) }
+        let hidden = OdbcExtHost.sqlite_column_int64(sh, 4i32).to_i32()
+        let found = match col_ref {
+            .Name(cn) => {
+                let raw = OdbcExtHost.sqlite_column_bytes_data(sh, 0i32)
+                OdbcExtHost.sqlite_column_type(sh, 0i32) != SQLITE_NULL && ascii_eq_ci(utf8_lossy(raw.view_of()), cn)
+            }
+            .Position(ix) => hidden == 0i32 && ix == ordinal
+        }
+        if hidden == 0i32 { ordinal += 1u64 }
+        if !found { continue }
+        if OdbcExtHost.sqlite_column_type(sh, 1i32) == SQLITE_NULL {
+            let _ = OdbcExtHost.sqlite_finalize(sh)
+            return .Err(unsup_diag())
+        }
+        let decl_bytes = OdbcExtHost.sqlite_column_bytes_data(sh, 1i32)
+        let ty = to_ascii_upper(utf8_lossy(decl_bytes.view_of()))
+        let not_null = OdbcExtHost.sqlite_column_int64(sh, 2i32) != 0i64
+        let pk = OdbcExtHost.sqlite_column_int64(sh, 3i32) != 0i64
+        let _ = OdbcExtHost.sqlite_finalize(sh)
+        let nullable: i16 = if !not_null && !(pk && ty == "INTEGER") { 1i16 } else { 0i16 }
+        let (kind, sz) = declared_type(ty)
+        return .Ok((kind, sz, nullable))
+    }
+    let _ = OdbcExtHost.sqlite_finalize(sh)
+    .Err(unsup_diag())
+}
+
+pub fn api_sql_describe_param(
+    mut st: OdbcExtState,
+    hstmt: u64,
+    number: u16,
+    data_type: u64,
+    size: u64,
+    decimal_digits: u64,
+    nullable: u64,
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    let (si, db, _, _) = match connected_statement(mut st, hstmt) {
+        .Ok(p) => p
+        .Err(rc) => return rc
+    }
+    if st.stmts[si].pending.is_some() { return stmt_error(mut st.stmts[si], "HY010", "Parameter input is pending") }
+    let sql: str = if st.stmts[si].last_direct is .Some(ld) {
+        if number == 0u16 || number.to_i32() > ld.count {
+            return stmt_error(mut st.stmts[si], "07009", "Invalid parameter marker")
+        }
+        ld.text.clone()
+    } else if st.stmts[si].prepared_sql is .Some(ps) {
+        ps.clone()
+    } else {
+        return stmt_error(mut st.stmts[si], "HY010", "No prepared or executed statement")
+    }
+    let (kind, width, can_null) = match describe_param_core(db, sql, number) {
+        .Ok(m) => m
+        .Err(d) => {
+            st.stmts[si].diag.push(move d)
+            return SQL_ERROR
+        }
+    }
+    if !mem_writable_opt(data_type, 2u64) || !mem_writable_opt(size, 8u64)
+        || !mem_writable_opt(decimal_digits, 2u64) || !mem_writable_opt(nullable, 2u64)
+    {
+        return stmt_error(mut st.stmts[si], "HY009", "Inaccessible parameter metadata buffer")
+    }
+    if size != 0u64 { let _ = wr_u64(size, width) }
+    if data_type != 0u64 { let _ = wr_i16(data_type, kind) }
+    if decimal_digits != 0u64 { let _ = wr_i16(decimal_digits, 0i16) }
+    if nullable != 0u64 { let _ = wr_i16(nullable, can_null) }
+    SQL_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Driver-side parameter binding & arrays (`input.rs`)
+// ---------------------------------------------------------------------------
+
+priv const SQL_PARAM_PROCEED: u16 = 0u16
+priv const SQL_PARAM_IGNORE: u16 = 1u16
+priv const SQL_PARAM_SUCCESS: u16 = 0u16
+priv const SQL_PARAM_ERROR: u16 = 5u16
+priv const SQL_PARAM_UNUSED: u16 = 7u16
+
+priv fn param_check_read(addr: u64, len: u64) -> Result<(), DiagRecord> needs { OdbcExtHost } {
+    if addr == 0u64 || mem_inaccessible(addr, len, false) {
+        return .Err(diag_new("HY009", 0i32, "Inaccessible parameter buffer"))
+    }
+    .Ok(())
+}
+
+priv fn param_element(addr: u64, offset: u64, row: u64, stride: u64) -> Result<u64, DiagRecord> {
+    if addr == 0u64 { return .Ok(0u64) }
+    let .Some(b1) = checked_mul64(row, stride) else { return .Err(diag_new("HY090", 0i32, "Invalid parameter buffer length")) }
+    let .Some(b2) = checked_add64(b1, offset) else { return .Err(diag_new("HY090", 0i32, "Invalid parameter buffer length")) }
+    let .Some(b3) = checked_add64(addr, b2) else { return .Err(diag_new("HY090", 0i32, "Invalid parameter buffer length")) }
+    .Ok(b3)
+}
+
+priv fn is_deferred_ind(ind: i64) -> bool {
+    ind == -2i64 || ind <= -100i64
+}
+
+priv fn param_indicator(p: BoundParam) -> Result<i64, DiagRecord> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    if p.ind_ptr != 0u64 {
+        if param_check_read(p.ind_ptr, 8u64) is .Err(d) { return .Err(move d) }
+        let v = rd_i64(p.ind_ptr) ?? 0i64
+        if p.ind_ptr == p.len_ptr || v == SQL_NULL_DATA { return .Ok(v) }
+    }
+    if p.len_ptr == 0u64 { return .Ok(SQL_NTS.to_i64()) }
+    if param_check_read(p.len_ptr, 8u64) is .Err(d) { return .Err(move d) }
+    .Ok(rd_i64(p.len_ptr) ?? 0i64)
+}
+
+priv fn param_bind_one(p: BoundParam, native: u64, idx: i32, ind: i64, limit: u64) -> Result<i32, DiagRecord> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    if ind == SQL_NULL_DATA { return .Ok(OdbcExtHost.sqlite_bind_null(native, idx)) }
+    if p.param_ptr == 0u64 { return .Err(diag_new("HY009", 0i32, "Inaccessible parameter buffer")) }
+    if ind < 0i64 && ind != SQL_NTS.to_i64() {
+        return .Err(diag_new("HYC00", 0i32, "Unsupported parameter indicator"))
+    }
+    let vt = p.value_type
+    if vt == SQL_C_CHAR || vt == SQL_C_WCHAR || vt == SQL_C_BINARY {
+        let wide = vt == SQL_C_WCHAR
+        let eff_lim = if wide { min_u64(limit, 64u64 * 1024u64 * 1024u64) } else { limit }
+        let unit: u64 = if wide { 2u64 } else { 1u64 }
+        let n: u64 = if ind == SQL_NTS.to_i64() {
+            let max_b = if p.buf_len > 0i64 {
+                let bu = p.buf_len.cast_unsigned()
+                if bu < unit { return .Err(diag_new("HY090", 0i32, "Invalid parameter buffer length")) }
+                min_u64(bu - unit, eff_lim)
+            } else { eff_lim }
+            let tb = match terminated_bytes(p.param_ptr, wide, max_b) {
+                .Ok(v) => v
+                .Err(d) => return .Err(move d)
+            }
+            let .Some(found) = tb else {
+                if max_b < eff_lim {
+                    return .Err(diag_new("HY090", 0i32, "Invalid parameter buffer length"))
+                }
+                return .Err(diag_new("22001", 0i32, "Parameter exceeds the SQLite length limit"))
+            }
+            found
+        } else {
+            let bytes = ind.cast_unsigned()
+            if (bytes % unit) != 0u64 || (p.buf_len > 0i64 && bytes > p.buf_len.cast_unsigned()) {
+                return .Err(diag_new("HY090", 0i32, "Invalid parameter buffer length"))
+            }
+            if bytes > eff_lim { return .Err(diag_new("22001", 0i32, "Parameter exceeds the SQLite length limit")) }
+            if param_check_read(p.param_ptr, bytes) is .Err(d) { return .Err(move d) }
+            bytes
+        }
+        if n > std.i32.MAX.to_u64() {
+            return .Err(diag_new("22001", 0i32, "Parameter exceeds the SQLite length limit"))
+        }
+        let .Some(raw) = read_guest_bytes(p.param_ptr, n) else {
+            return .Err(diag_new("HY009", 0i32, "Inaccessible parameter buffer"))
+        }
+        if vt == SQL_C_WCHAR { return .Ok(OdbcExtHost.sqlite_bind_text16(native, idx, raw.view_of())) }
+        if vt == SQL_C_BINARY { return .Ok(OdbcExtHost.sqlite_bind_blob(native, idx, raw.view_of())) }
+        return .Ok(OdbcExtHost.sqlite_bind_text(native, idx, raw.view_of()))
+    }
+    let w = match output_width(vt, 0i64) {
+        .Ok(v) => v
+        .Err(d) => return .Err(move d)
+    }
+    if param_check_read(p.param_ptr, w) is .Err(d) { return .Err(move d) }
+    if vt == SQL_C_FLOAT || vt == SQL_C_DOUBLE {
+        let fv = if vt == SQL_C_FLOAT { (rd_f32(p.param_ptr) ?? 0.0f32).to_f64() } else { rd_f64(p.param_ptr) ?? 0.0f64 }
+        return .Ok(OdbcExtHost.sqlite_bind_double(native, idx, fv))
+    }
+    let iv: i64 = if vt == SQL_C_BIT || vt == SQL_C_UTINYINT { (rd_u8(p.param_ptr) ?? 0u8).to_i64() }
+        else if vt == SQL_C_TINYINT || vt == SQL_C_STINYINT { u8_to_i8(rd_u8(p.param_ptr) ?? 0u8).to_i64() }
+        else if vt == SQL_C_USHORT { (rd_u16(p.param_ptr) ?? 0u16).to_i64() }
+        else if vt == SQL_C_SHORT || vt == SQL_C_SSHORT { (rd_i16(p.param_ptr) ?? 0i16).to_i64() }
+        else if vt == SQL_C_LONG || vt == SQL_C_SLONG { (rd_i32(p.param_ptr) ?? 0i32).to_i64() }
+        else if vt == SQL_C_ULONG { (rd_u32(p.param_ptr) ?? 0u32).to_i64() }
+        else if vt == SQL_C_SBIGINT { rd_i64(p.param_ptr) ?? 0i64 }
+        else if vt == SQL_C_UBIGINT {
+            let u = rd_u64(p.param_ptr) ?? 0u64
+            if u > std.i64.MAX.cast_unsigned() {
+                return .Err(diag_new("22003", 0i32, "Integer out of range"))
+            }
+            u.cast_signed()
+        } else {
+            return .Err(diag_new("HY003", 0i32, "Unsupported parameter C type"))
+        }
+    .Ok(OdbcExtHost.sqlite_bind_int64(native, idx, iv))
+}
+
+pub fn capture_param_layout(st: OdbcExtState, hstmt: u64) -> Option<ParamLayout> {
+    let .Some(si) = st.stmt_slots.lookup(hstmt) else { return .None }
+    let apd_id = stmt_active_desc(st.stmts[si], SQL_ATTR_APP_PARAM_DESC)
+    let ipd_id = stmt_active_desc(st.stmts[si], SQL_ATTR_IMP_PARAM_DESC)
+    let .Some(ai) = st.desc_slots.lookup(apd_id) else { return .None }
+    let .Some(ii) = st.desc_slots.lookup(ipd_id) else { return .None }
+    let app = st.descs[ai].data
+    let imp = st.descs[ii].data
+    .Some(ParamLayout {
+        size: max_u64(app.array_size, 1u64)
+        stride: app.bind_type
+        offset_ptr: app.bind_offset_ptr
+        offset: 0u64
+        operations: app.array_status_ptr
+        status: imp.array_status_ptr
+        processed: imp.rows_processed_ptr
+        params: desc_data_bound_params(app)
+        proceed: Vec.new()
+    })
+}
+
+priv fn layout_check_outputs(l: ParamLayout) -> Result<(), DiagRecord> needs { OdbcExtHost } {
+    if !mem_writable_opt(l.processed, 8u64) || !mem_writable_opt(l.status, l.size * 2u64) {
+        return .Err(diag_new("HY009", 0i32, "Inaccessible parameter status output"))
+    }
+    .Ok(())
+}
+
+priv fn layout_set_status(l: ParamLayout, row: u64, v: u16) needs { port_guest_mem.GuestMemSys } {
+    if l.status != 0u64 { let _ = wr_u16(l.status + row * 2u64, v) }
+}
+
+priv fn layout_set_processed(l: ParamLayout, count: u64) needs { port_guest_mem.GuestMemSys } {
+    if l.processed != 0u64 { let _ = wr_u64(l.processed, count) }
+}
+
+priv fn batch_finish(mut s: StmtHandle, move batch: ParamBatch, move err: Option<DiagRecord>) -> i16 {
+    let empty_counts = batch.counts.is_empty()
+    let rc: i16 = if err.is_none() { SQL_SUCCESS } else if empty_counts { SQL_ERROR } else { SQL_SUCCESS_WITH_INFO }
+    if err is .Some(d) {
+        let diag = diag_clone(d)
+        if batch.count != 0i32 { diag.row = batch.row.cast_signed() + 1i64 }
+        diag.return_code = rc
+        s.diag.push(move diag)
+    }
+    if batch.count != 0i32 {
+        s.row_count = if !batch.counts.is_empty() {
+            batch.counts[0u64]
+        } else if rc == SQL_ERROR { -1i64 } else { 0i64 }
+        if batch.layout.size > 1u64 {
+            s.batch_counts = move batch.counts
+            s.batch_head = 0u64
+        }
+    }
+    rc
+}
+
+priv fn deferred_bind_one(item: DeferredInput, native: u64) -> i32 needs { OdbcExtHost } {
+    if item.is_null { return OdbcExtHost.sqlite_bind_null(native, item.number) }
+    if item.c_type == SQL_C_CHAR { return OdbcExtHost.sqlite_bind_text(native, item.number, item.bytes.view_of()) }
+    if item.c_type == SQL_C_WCHAR { return OdbcExtHost.sqlite_bind_text16(native, item.number, item.bytes.view_of()) }
+    if item.c_type == SQL_C_BINARY { return OdbcExtHost.sqlite_bind_blob(native, item.number, item.bytes.view_of()) }
+    SQLITE_ERROR
+}
+
+priv fn batch_bind_row(
+    batch: ParamBatch,
+    native: u64,
+    db: u64,
+    limit: u64,
+    supplied: [DeferredInput],
+) -> Result<Vec<DeferredInput>, DiagRecord> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    let requested: Vec<DeferredInput> = Vec.new()
+    let sup_pos: u64 = 0u64
+    let cnt = batch.count
+    let idx: i32 = 1i32
+    while idx <= cnt {
+        let rc: i32 = if sup_pos < supplied.len() && supplied[sup_pos].number == idx {
+            let r = deferred_bind_one(supplied[sup_pos], native)
+            sup_pos += 1u64
+            r
+        } else {
+            let binding_opt: Option<BoundParam> = if idx <= std.u16.MAX.to_i32() { batch.layout.params.lookup(idx.cast_unsigned().to_u16()) } else { .None }
+            let .Some(binding) = binding_opt else {
+                return .Err(diag_new("07002", 0i32, "Parameter not bound"))
+            }
+            let p = binding
+            let ind_stride = if batch.layout.stride == 0u64 { 8u64 } else { batch.layout.stride }
+            p.ind_ptr = match param_element(binding.ind_ptr, batch.layout.offset, batch.row, ind_stride) {
+                .Ok(v) => v
+                .Err(d) => { d.column = idx; return .Err(move d) }
+            }
+            p.len_ptr = match param_element(binding.len_ptr, batch.layout.offset, batch.row, ind_stride) {
+                .Ok(v) => v
+                .Err(d) => { d.column = idx; return .Err(move d) }
+            }
+            let ind = match param_indicator(p) {
+                .Ok(v) => v
+                .Err(d) => { d.column = idx; return .Err(move d) }
+            }
+            if ind != SQL_NULL_DATA && !is_deferred_ind(ind) {
+                let dstride: u64 = if batch.layout.stride != 0u64 {
+                    batch.layout.stride
+                } else if batch.layout.size > 1u64 {
+                    let w = match output_width(binding.value_type, binding.buf_len) {
+                        .Ok(v) => v
+                        .Err(d) => { d.column = idx; return .Err(move d) }
+                    }
+                    if w == 0u64 {
+                        let d = diag_new("HY090", 0i32, "Invalid parameter buffer length")
+                        d.column = idx
+                        return .Err(move d)
+                    }
+                    w
+                } else { 0u64 }
+                p.param_ptr = match param_element(binding.param_ptr, batch.layout.offset, batch.row, dstride) {
+                    .Ok(v) => v
+                    .Err(d) => { d.column = idx; return .Err(move d) }
+                }
+            }
+            if is_deferred_ind(ind) {
+                if !supplied.is_empty() {
+                    return .Err(diag_new("HY010", 0i32, "Deferred binding changed during input"))
+                }
+                if p.value_type != SQL_C_CHAR && p.value_type != SQL_C_WCHAR && p.value_type != SQL_C_BINARY {
+                    let d = diag_new("HYC00", 0i32, "Unsupported deferred C type")
+                    d.column = idx
+                    return .Err(move d)
+                }
+                requested.push(DeferredInput { number: idx, token: p.param_ptr, c_type: p.value_type, bytes: Vec.new() })
+                idx += 1i32
+                continue
+            }
+            match param_bind_one(p, native, idx, ind, limit) {
+                .Ok(v) => v
+                .Err(d) => { d.column = idx; return .Err(move d) }
+            }
+        }
+        if rc != SQLITE_OK { return .Err(database_error(db, "HY000", rc)) }
+        idx += 1i32
+    }
+    .Ok(move requested)
+}
+
+pub fn input_execute(
+    mut s: StmtHandle,
+    db: u64,
+    auto: bool,
+    native: u64,
+    sql: str,
+    count: i32,
+    move layout_opt: Option<ParamLayout>,
+    move ready_opt: Option<PendingExecution>,
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    let (batch, supplied, limit) = if move ready_opt is .Some(ready) {
+        if ready.batch.count != count {
+            return stmt_error(mut s, "HY010", "Parameter count changed during input")
+        }
+        if layout_check_outputs(ready.batch.layout) is .Err(d) {
+            s.diag.push(move d)
+            return SQL_ERROR
+        }
+        (move ready.batch, move ready.inputs, ready.limit)
+    } else {
+        let .Some(layout) = move layout_opt else { return SQL_INVALID_HANDLE }
+        if count == 0i32 {
+            layout.size = 1u64
+            layout.operations = 0u64
+            layout.offset_ptr = 0u64
+            layout.status = 0u64
+        }
+        if layout.size > MAX_ROWSET {
+            return stmt_error(mut s, "HY090", "Invalid parameter buffer length")
+        }
+        if layout_check_outputs(layout) is .Err(d) {
+            s.diag.push(move d)
+            return SQL_ERROR
+        }
+        if layout.offset_ptr != 0u64 {
+            if param_check_read(layout.offset_ptr, 8u64) is .Err(d) {
+                s.diag.push(move d)
+                return SQL_ERROR
+            }
+            layout.offset = rd_u64(layout.offset_ptr) ?? 0u64
+        }
+        if layout.operations != 0u64 {
+            if param_check_read(layout.operations, layout.size * 2u64) is .Err(d) {
+                s.diag.push(move d)
+                return SQL_ERROR
+            }
+        }
+        for r in 0u64..layout.size {
+            let op = if layout.operations == 0u64 { SQL_PARAM_PROCEED } else { rd_u16(layout.operations + r * 2u64) ?? 0u16 }
+            if op == SQL_PARAM_PROCEED { layout.proceed.push(true) }
+            else if op == SQL_PARAM_IGNORE { layout.proceed.push(false) }
+            else { return stmt_error(mut s, "HY024", "Invalid parameter operation") }
+        }
+        layout_set_processed(layout, 0u64)
+        for r in 0u64..layout.size { layout_set_status(layout, r, SQL_PARAM_UNUSED) }
+        let b = ParamBatch { layout: move layout, count, row: 0u64, counts: Vec.new() }
+        let lim_i = OdbcExtHost.sqlite_limit(db, 0i32, -1i32)
+        let lim: u64 = if lim_i > 0i32 { lim_i.cast_unsigned().to_u64() } else { 0u64 }
+        let empty_sup: Vec<DeferredInput> = Vec.new()
+        (move b, move empty_sup, lim)
+    }
+    if batch.layout.size > 1u64 {
+        let kw = sql_keyword(sql)
+        if OdbcExtHost.sqlite_column_count(native) != 0i32
+            || (!ascii_eq_ci(kw, "INSERT") && !ascii_eq_ci(kw, "UPDATE")
+                && !ascii_eq_ci(kw, "DELETE") && !ascii_eq_ci(kw, "REPLACE"))
+        {
+            return stmt_error(mut s, "HYC00", "Parameter arrays require DML without a result set")
+        }
+    }
+    let stepped = false
+    while batch.row < batch.layout.size {
+        layout_set_processed(batch.layout, batch.row + 1u64)
+        if !batch.layout.proceed[batch.row] {
+            batch.row += 1u64
+            continue
+        }
+        if stepped {
+            let rc = OdbcExtHost.sqlite_reset(native)
+            if rc != SQLITE_OK {
+                layout_set_status(batch.layout, batch.row, SQL_PARAM_ERROR)
+                return batch_finish(mut s, move batch, .Some(database_error(db, "HY000", rc)))
+            }
+        }
+        let requested = match batch_bind_row(batch, native, db, limit, supplied.view_of()) {
+            .Ok(v) => v
+            .Err(d) => {
+                layout_set_status(batch.layout, batch.row, SQL_PARAM_ERROR)
+                return batch_finish(mut s, move batch, .Some(move d))
+            }
+        }
+        supplied.clear()
+        if !requested.is_empty() {
+            s.pending = .Some(PendingExecution {
+                batch: move batch
+                sql: sql.clone()
+                requested: 0u64
+                limit
+                inputs: move requested
+            })
+            return SQL_NEED_DATA
+        }
+        if execute_bound(mut s, db, auto, native, false) is .Err(d) {
+            layout_set_status(batch.layout, batch.row, SQL_PARAM_ERROR)
+            return batch_finish(mut s, move batch, .Some(move d))
+        }
+        stepped = true
+        layout_set_status(batch.layout, batch.row, SQL_PARAM_SUCCESS)
+        batch.counts.push(s.row_count)
+        batch.row += 1u64
+    }
+    batch_finish(mut s, move batch, .None)
+}

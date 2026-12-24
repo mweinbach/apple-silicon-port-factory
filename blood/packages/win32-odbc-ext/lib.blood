@@ -1,0 +1,1218 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{odbc32,odbcbcp,odbccp32,odbccu32}.rs
+// and crates/win32-rt/src/misc/odbc32/{descriptors,input,perf,rowset}.rs,
+// adapted from Wine 11.23 / 12.0-rc2 dlls/{odbc32,odbcbcp,odbccp32,odbccu32}/
+// and include/{sql,sqlext,sqltypes,sqlucode,odbcinst}.h.
+// Copyright 1993-2026 the Wine project authors, 1999 Xiang Li, Corel
+// Corporation, 2005 Mike McCormack for CodeWeavers, 2005 Hans Leidekker,
+// and 2007 Bill Medland. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core dispatch-band constants, Win64 argument envelope, ODBC/BCP/Installer
+/// constants, and caller-owned `OdbcExtState` (with idempotent `.destroy()` /
+/// `.destroy_with_host()`) for `win32_odbc_ext` (slot `0x86`).
+namespace win32_odbc_ext
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL names registered into `win32_abi_core.DllRegistry`.
+pub const ODBC32_DLL: str = "odbc32.dll"
+pub const ODBCBCP_DLL: str = "odbcbcp.dll"
+pub const ODBCCP32_DLL: str = "odbccp32.dll"
+pub const ODBCCU32_DLL: str = "odbccu32.dll"
+
+/// Built-in DLL names provided by `win32_odbc_ext` not yet present in
+/// `port-runner`'s `BUILTIN_DLL_NAMES` (all 4 must be added on wire-up).
+pub const NEW_BUILTIN_DLL_NAMES: [str; 4] = [
+    "odbc32.dll",
+    "odbcbcp.dll",
+    "odbccp32.dll",
+    "odbccu32.dll",
+]
+
+// ---------------------------------------------------------------------------
+// Synthetic dispatch VA band (slot 0x86: 16 MiB band, stride 16)
+// ---------------------------------------------------------------------------
+
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_8600_0000u64
+pub const DISPATCH_STRIDE: u64 = 16u64
+pub const DISPATCH_BAND_LIMIT: u64 = 0xFFFF_4000_8700_0000u64
+
+/// Unique local `.FnPtr` dispatch slot counts per DLL:
+/// - `odbc32.dll`: `167` unique slots (`0..167`) + `1` shared-VA alias (`ODBSetTryWaitValue`)
+/// - `odbcbcp.dll`: `28` slots (`167..195`)
+/// - `odbccp32.dll`: `56` slots (`195..251`)
+pub const ODBC32_SLOT_COUNT: u64 = 167u64
+pub const ODBCBCP_SLOT_COUNT: u64 = 28u64
+pub const ODBCCP32_SLOT_COUNT: u64 = 56u64
+pub const EXPORT_COUNT: u64 = ODBC32_SLOT_COUNT + ODBCBCP_SLOT_COUNT + ODBCCP32_SLOT_COUNT
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Total named `.FnPtr` entries registered (`251` unique slots + `1` alias `ODBSetTryWaitValue`).
+pub const FN_EXPORT_COUNT: u64 = 252u64
+/// Global writable `.DataPtr` export count (`odbc32.dll!ODBCSharedTraceFlag`, ordinal `300`).
+pub const DATA_EXPORT_COUNT: u64 = 1u64
+/// Cross-DLL `.Forward` count (`odbccu32.dll` -> `odbc32.dll`, name + fixed ordinal).
+pub const FORWARD_EXPORT_COUNT: u64 = 36u64
+/// Fixed PE ordinals (`158` odbc32 fn + `1` odbc32 data + `0` odbcbcp + `56` odbccp32 + `36` odbccu32).
+pub const FIXED_ORDINAL_COUNT: u64 = 251u64
+/// Ordinal-only `-noname` exports (`0`).
+pub const ORDINAL_ONLY_EXPORT_COUNT: u64 = 0u64
+
+/// Fixed PE ordinal for `odbc32.dll!ODBCSharedTraceFlag` (`DataPtr`).
+pub const ORD_ODBC_SHARED_TRACE_FLAG: u16 = 300u16
+
+/// Byte offset from `RSP` to the 5th Win64 argument in `HostCall` (`[rsp + 0x20]`).
+pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20u64
+/// Byte offset from `RSP` to the 5th Win64 argument on raw callee entry (`[rsp + 0x28]`).
+pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28u64
+
+/// Guest handle ID base (`0x00` top byte; zero `*_TAG: u64` top-byte constants).
+priv const INITIAL_HANDLE_ID: u64 = 0x0DBC_0001u64
+pub const MAX_HANDLES: u64 = 65_536u64
+
+/// Owned guest page sizes (rounded up to host `page_size()` when allocated).
+priv const MIN_DATA_PAGE_BYTES: u64 = 4096u64
+priv const MIN_SCRATCH_PAGE_BYTES: u64 = 16384u64
+priv const MIN_BCP_STR_PAGE_BYTES: u64 = 4096u64
+
+// ---------------------------------------------------------------------------
+// Contract types
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub ordinal: Option<u16>
+    pub va: u64
+    pub size: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub data_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub ord_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    low_u8(a.arg(index))
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    low_u16(a.arg(index))
+}
+
+pub fn Win64Args.i16(a: Win64Args, index: u64) -> i16 needs { port_guest_mem.GuestMemSys } {
+    u16_to_i16(low_u16(a.arg(index)))
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+pub fn Win64Args.i64(a: Win64Args, index: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    a.arg(index).cast_signed()
+}
+
+// ---------------------------------------------------------------------------
+// Win32 / SQLite / ODBC / BCP / Installer constants
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = 0i32
+pub const WIN32_TRUE: i32 = 1i32
+
+pub const ERROR_SUCCESS: u32 = 0u32
+pub const ERROR_FILE_NOT_FOUND: u32 = 2u32
+pub const ERROR_INVALID_DATA: u32 = 13u32
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const ERROR_MORE_DATA: u32 = 234u32
+
+pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10u32
+pub const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFFu32
+pub const HKEY_CURRENT_USER: u64 = 0x8000_0001u64
+pub const HKEY_LOCAL_MACHINE: u64 = 0x8000_0002u64
+
+// SQLite status & column type constants
+pub const SQLITE_OK: i32 = 0i32
+pub const SQLITE_ERROR: i32 = 1i32
+pub const SQLITE_CANTOPEN: i32 = 14i32
+pub const SQLITE_CONSTRAINT: i32 = 19i32
+pub const SQLITE_ROW: i32 = 100i32
+pub const SQLITE_DONE: i32 = 101i32
+pub const SQLITE_INTEGER: i32 = 1i32
+pub const SQLITE_FLOAT: i32 = 2i32
+pub const SQLITE_TEXT: i32 = 3i32
+pub const SQLITE_BLOB: i32 = 4i32
+pub const SQLITE_NULL: i32 = 5i32
+
+// ODBC return & indicator codes
+pub const SQL_SUCCESS: i16 = 0i16
+pub const SQL_SUCCESS_WITH_INFO: i16 = 1i16
+pub const SQL_STILL_EXECUTING: i16 = 2i16
+pub const SQL_NEED_DATA: i16 = 99i16
+pub const SQL_NO_DATA: i16 = 100i16
+pub const SQL_ERROR: i16 = -1i16
+pub const SQL_INVALID_HANDLE: i16 = -2i16
+pub const SQL_NULL_DATA: i64 = -1i64
+pub const SQL_NTS: i32 = -3i32
+
+// ODBC handle types
+pub const SQL_HANDLE_ENV: i16 = 1i16
+pub const SQL_HANDLE_DBC: i16 = 2i16
+pub const SQL_HANDLE_STMT: i16 = 3i16
+pub const SQL_HANDLE_DESC: i16 = 4i16
+
+// Environment attributes
+pub const SQL_ATTR_ODBC_VERSION: i32 = 200i32
+pub const SQL_ATTR_CONNECTION_POOLING: i32 = 201i32
+pub const SQL_ATTR_CP_MATCH: i32 = 202i32
+pub const SQL_ATTR_OUTPUT_NTS: i32 = 10001i32
+pub const SQL_OV_ODBC2: u64 = 2u64
+pub const SQL_OV_ODBC3: u64 = 3u64
+pub const SQL_OV_ODBC3_80: u64 = 380u64
+
+// Connection attributes
+pub const SQL_ATTR_ACCESS_MODE: i32 = 101i32
+pub const SQL_ATTR_AUTOCOMMIT: i32 = 102i32
+pub const SQL_ATTR_LOGIN_TIMEOUT: i32 = 103i32
+pub const SQL_ATTR_TRACE: i32 = 104i32
+pub const SQL_ATTR_TRACEFILE: i32 = 105i32
+pub const SQL_ATTR_CONNECTION_DEAD: i32 = 1209i32
+pub const SQL_ATTR_METADATA_ID: i32 = 10014i32
+pub const SQL_OPT_TRACE_OFF: u64 = 0u64
+pub const SQL_OPT_TRACE_ON: u64 = 1u64
+pub const SQL_OPT_TRACE_FILE_DEFAULT: str = "\\SQL.LOG"
+pub const SQL_MAX_OPTION_STRING_LENGTH: i32 = 256i32
+
+// Statement attributes
+pub const SQL_MAX_ROWS: i32 = 1i32
+pub const SQL_ATTR_ROW_BIND_TYPE: i32 = 5i32
+pub const SQL_ATTR_CURSOR_TYPE: i32 = 6i32
+pub const SQL_ATTR_CONCURRENCY: i32 = 7i32
+pub const SQL_ROWSET_SIZE: i32 = 9i32
+pub const SQL_ATTR_RETRIEVE_DATA: i32 = 11i32
+pub const SQL_ATTR_USE_BOOKMARKS: i32 = 12i32
+pub const SQL_ROW_NUMBER: i32 = 14i32
+pub const SQL_ATTR_ENABLE_AUTO_IPD: i32 = 15i32
+pub const SQL_ATTR_FETCH_BOOKMARK_PTR: i32 = 16i32
+pub const SQL_ATTR_PARAM_BIND_OFFSET_PTR: i32 = 17i32
+pub const SQL_ATTR_PARAM_BIND_TYPE: i32 = 18i32
+pub const SQL_ATTR_PARAM_OPERATION_PTR: i32 = 19i32
+pub const SQL_ATTR_PARAM_STATUS_PTR: i32 = 20i32
+pub const SQL_ATTR_PARAMS_PROCESSED_PTR: i32 = 21i32
+pub const SQL_ATTR_PARAMSET_SIZE: i32 = 22i32
+pub const SQL_ATTR_ROW_BIND_OFFSET_PTR: i32 = 23i32
+pub const SQL_ATTR_ROW_OPERATION_PTR: i32 = 24i32
+pub const SQL_ATTR_ROW_STATUS_PTR: i32 = 25i32
+pub const SQL_ATTR_ROWS_FETCHED_PTR: i32 = 26i32
+pub const SQL_ATTR_ROW_ARRAY_SIZE: i32 = 27i32
+pub const SQL_ATTR_APP_ROW_DESC: i32 = 10010i32
+pub const SQL_ATTR_APP_PARAM_DESC: i32 = 10011i32
+pub const SQL_ATTR_IMP_ROW_DESC: i32 = 10012i32
+pub const SQL_ATTR_IMP_PARAM_DESC: i32 = 10013i32
+
+// Descriptor fields
+pub const SQL_DESC_CONCISE_TYPE: i16 = 2i16
+pub const SQL_DESC_ARRAY_SIZE: i16 = 20i16
+pub const SQL_DESC_ARRAY_STATUS_PTR: i16 = 21i16
+pub const SQL_DESC_BIND_OFFSET_PTR: i16 = 24i16
+pub const SQL_DESC_BIND_TYPE: i16 = 25i16
+pub const SQL_DESC_NUM_PREC_RADIX: i16 = 32i16
+pub const SQL_DESC_PARAMETER_TYPE: i16 = 33i16
+pub const SQL_DESC_ROWS_PROCESSED_PTR: i16 = 34i16
+pub const SQL_DESC_COUNT: i16 = 1001i16
+pub const SQL_DESC_TYPE: i16 = 1002i16
+pub const SQL_DESC_LENGTH: i16 = 1003i16
+pub const SQL_DESC_OCTET_LENGTH_PTR: i16 = 1004i16
+pub const SQL_DESC_PRECISION: i16 = 1005i16
+pub const SQL_DESC_SCALE: i16 = 1006i16
+pub const SQL_DESC_DATETIME_INTERVAL_CODE: i16 = 1007i16
+pub const SQL_DESC_NULLABLE: i16 = 1008i16
+pub const SQL_DESC_INDICATOR_PTR: i16 = 1009i16
+pub const SQL_DESC_DATA_PTR: i16 = 1010i16
+pub const SQL_DESC_NAME: i16 = 1011i16
+pub const SQL_DESC_UNNAMED: i16 = 1012i16
+pub const SQL_DESC_OCTET_LENGTH: i16 = 1013i16
+pub const SQL_DESC_ALLOC_TYPE: i16 = 1099i16
+
+// Fetch & rowset
+pub const SQL_FETCH_NEXT: u16 = 1u16
+pub const SQL_FETCH_FIRST: u16 = 2u16
+pub const SQL_FETCH_LAST: u16 = 3u16
+pub const SQL_FETCH_PRIOR: u16 = 4u16
+pub const SQL_FETCH_ABSOLUTE: u16 = 5u16
+pub const SQL_FETCH_RELATIVE: u16 = 6u16
+pub const SQL_FETCH_BOOKMARK: u16 = 8u16
+pub const SQL_FETCH_FIRST_USER: u16 = 31u16
+pub const SQL_FETCH_FIRST_SYSTEM: u16 = 32u16
+pub const SQL_UB_VARIABLE: u64 = 2u64
+pub const BOOKMARK_BYTES: u64 = 8u64
+pub const MAX_ROWSET: u64 = 65535u64
+pub const SQL_FETCH_BY_BOOKMARK: i16 = 7i16
+
+// FreeStmt & Transactions
+pub const SQL_CLOSE: u16 = 0u16
+pub const SQL_DROP: u16 = 1u16
+pub const SQL_UNBIND: u16 = 2u16
+pub const SQL_RESET_PARAMS: u16 = 3u16
+pub const SQL_COMMIT: i16 = 0i16
+pub const SQL_ROLLBACK: i16 = 1i16
+
+// SQL & C types
+pub const SQL_CHAR: i16 = 1i16
+pub const SQL_INTEGER_TYPE: i16 = 4i16
+pub const SQL_SMALLINT_TYPE: i16 = 5i16
+pub const SQL_REAL: i16 = 7i16
+pub const SQL_DOUBLE: i16 = 8i16
+pub const SQL_VARCHAR: i16 = 12i16
+pub const SQL_WCHAR: i16 = -8i16
+pub const SQL_WVARCHAR: i16 = -9i16
+pub const SQL_BINARY: i16 = -2i16
+pub const SQL_VARBINARY: i16 = -3i16
+pub const SQL_BIGINT: i16 = -5i16
+
+pub const SQL_C_CHAR: i16 = 1i16
+pub const SQL_C_LONG: i16 = 4i16
+pub const SQL_C_SHORT: i16 = 5i16
+pub const SQL_C_FLOAT: i16 = 7i16
+pub const SQL_C_DOUBLE: i16 = 8i16
+pub const SQL_C_DEFAULT: i16 = 99i16
+pub const SQL_C_BINARY: i16 = -2i16
+pub const SQL_C_TINYINT: i16 = -6i16
+pub const SQL_C_BIT: i16 = -7i16
+pub const SQL_C_WCHAR: i16 = -8i16
+pub const SQL_C_SSHORT: i16 = -15i16
+pub const SQL_C_SLONG: i16 = -16i16
+pub const SQL_C_USHORT: i16 = -17i16
+pub const SQL_C_ULONG: i16 = -18i16
+pub const SQL_C_SBIGINT: i16 = -25i16
+pub const SQL_C_STINYINT: i16 = -26i16
+pub const SQL_C_UBIGINT: i16 = -27i16
+pub const SQL_C_UTINYINT: i16 = -28i16
+pub const SQL_NULLABLE_UNKNOWN: i16 = 2i16
+
+// Diagnostics
+pub const SQL_DIAG_RETURNCODE: i16 = 1i16
+pub const SQL_DIAG_NUMBER: i16 = 2i16
+pub const SQL_DIAG_ROW_COUNT: i16 = 3i16
+pub const SQL_DIAG_SQLSTATE: i16 = 4i16
+pub const SQL_DIAG_NATIVE: i16 = 5i16
+pub const SQL_DIAG_MESSAGE_TEXT: i16 = 6i16
+pub const SQL_DIAG_ROW_NUMBER: i16 = -1248i16
+pub const SQL_DIAG_COLUMN_NUMBER: i16 = -1247i16
+
+// Installer (`odbccp32`) constants
+pub const ODBC_BOTH_DSN: u16 = 0u16
+pub const ODBC_USER_DSN: u16 = 1u16
+pub const ODBC_SYSTEM_DSN: u16 = 2u16
+pub const ODBC_ADD_DSN: u16 = 1u16
+pub const ODBC_CONFIG_DSN: u16 = 2u16
+pub const ODBC_REMOVE_DSN: u16 = 3u16
+pub const ODBC_ADD_SYS_DSN: u16 = 4u16
+pub const ODBC_CONFIG_SYS_DSN: u16 = 5u16
+pub const ODBC_REMOVE_SYS_DSN: u16 = 6u16
+pub const ODBC_REMOVE_DEFAULT_DSN: u16 = 7u16
+pub const ODBC_INSTALL_COMPLETE: u16 = 2u16
+
+pub const ODBC_ERROR_INVALID_BUFF_LEN: u32 = 2u32
+pub const ODBC_ERROR_INVALID_STR: u32 = 4u32
+pub const ODBC_ERROR_INVALID_REQUEST_TYPE: u32 = 5u32
+pub const ODBC_ERROR_COMPONENT_NOT_FOUND: u32 = 6u32
+pub const ODBC_ERROR_INVALID_DSN: u32 = 9u32
+pub const ODBC_ERROR_INVALID_PATH: u32 = 12u32
+pub const ODBC_ERROR_INVALID_PARAM_SEQUENCE: u32 = 14u32
+pub const ODBC_ERROR_USER_CANCELED: u32 = 16u32
+pub const ODBC_ERROR_CREATE_DSN_FAILED: u32 = 18u32
+
+pub const EV_CREATE_ANY_DSN: u32 = 0u32
+pub const EV_CREATE_MACHINE_DSN: u32 = 1u32
+pub const EV_CREATE_USER_DSN: u32 = 2u32
+pub const EV_CREATE_SYSTEM_DSN: u32 = 3u32
+pub const EV_CREATE_FILE_DSN: u32 = 4u32
+pub const DSNC_ATTEMPT_CONN: u32 = 1u32
+pub const DSNC_DRIVER_ONLY: u32 = 2u32
+pub const ODBC_MAX_PATH_DSN: u64 = 261u64
+pub const BUILTIN_SQLITE_DRIVER: str = "SQLite3 ODBC Driver"
+
+// ---------------------------------------------------------------------------
+// Internal handle & subsystem state structures
+// ---------------------------------------------------------------------------
+
+pub struct DiagRecord {
+    pub sqlstate: [u8; 5]
+    pub native_error: i32
+    pub row: i64
+    pub column: i32
+    pub return_code: i16
+    pub message: str
+}
+
+pub fn diag_new(state: str, native: i32, msg: str) -> DiagRecord {
+    let s: [u8; 5] = [0x48u8, 0x59u8, 0x30u8, 0x30u8, 0x30u8]
+    let n = min_u64(5u64, state.len())
+    for i in 0u64..n {
+        s[i] = state.byte(i)
+    }
+    let rc = if state.starts_with("01") { SQL_SUCCESS_WITH_INFO } else { SQL_ERROR }
+    DiagRecord { sqlstate: s, native_error: native, row: -1i64, column: -1i32, return_code: rc, message: msg.clone() }
+}
+
+pub fn diag_clone(d: DiagRecord) -> DiagRecord {
+    DiagRecord {
+        sqlstate: d.sqlstate
+        native_error: d.native_error
+        row: d.row
+        column: d.column
+        return_code: d.return_code
+        message: d.message.clone()
+    }
+}
+
+pub fn diag_sqlstate_str(s: [u8; 5]) -> str {
+    let out = std.bytes.Bytes.with_capacity(5u64)
+    for i in 0u64..5u64 {
+        out.push_byte(s[i])
+    }
+    (try out.to_str()).ok() ?? "HY000"
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct AutoOwner {
+    pub statement: u64 = 0u64
+    pub role: i32 = 0i32
+}
+
+pub struct DescRecord {
+    pub data_type: i16 = 0i16
+    pub subtype: i16 = 0i16
+    pub length: u64 = 0u64
+    pub octets: i64 = 0i64
+    pub precision: i16 = 0i16
+    pub scale: i16 = 0i16
+    pub data_ptr: u64 = 0u64
+    pub length_ptr: u64 = 0u64
+    pub indicator_ptr: u64 = 0u64
+    pub name: str = ""
+    pub base_column: str = ""
+    pub base_table: str = ""
+    pub parameter_type: i16 = 0i16
+    pub radix: i32 = 0i32
+    pub suspended: bool = false
+}
+
+pub fn desc_rec_clone(r: DescRecord) -> DescRecord {
+    DescRecord {
+        data_type: r.data_type
+        subtype: r.subtype
+        length: r.length
+        octets: r.octets
+        precision: r.precision
+        scale: r.scale
+        data_ptr: r.data_ptr
+        length_ptr: r.length_ptr
+        indicator_ptr: r.indicator_ptr
+        name: r.name.clone()
+        base_column: r.base_column.clone()
+        base_table: r.base_table.clone()
+        parameter_type: r.parameter_type
+        radix: r.radix
+        suspended: r.suspended
+    }
+}
+
+pub fn desc_rec_application() -> DescRecord {
+    DescRecord { data_type: SQL_C_DEFAULT }
+}
+
+pub fn desc_rec_bound(r: DescRecord) -> bool {
+    !r.suspended && (r.data_ptr != 0u64 || r.indicator_ptr != 0u64 || r.length_ptr != 0u64)
+}
+
+pub fn desc_rec_concise_type(r: DescRecord) -> i16 {
+    if r.data_type == 9i16 && r.subtype >= 1i16 && r.subtype <= 3i16 {
+        return 90i16 + r.subtype
+    }
+    if r.data_type == 10i16 && r.subtype >= 1i16 && r.subtype <= 13i16 {
+        return 100i16 + r.subtype
+    }
+    r.data_type
+}
+
+pub fn desc_rec_set_concise_type(mut r: DescRecord, kind: i16) {
+    if kind >= 91i16 && kind <= 93i16 {
+        r.data_type = 9i16
+        r.subtype = kind - 90i16
+    } else if kind >= 101i16 && kind <= 113i16 {
+        r.data_type = 10i16
+        r.subtype = kind - 100i16
+    } else {
+        r.data_type = kind
+        r.subtype = 0i16
+    }
+}
+
+pub struct DescriptorData {
+    pub records: Vec<DescRecord>
+    pub bookmark: Option<DescRecord>
+    pub array_size: u64 = 0u64
+    pub bind_offset_ptr: u64 = 0u64
+    pub bind_type: u64 = 0u64
+    pub array_status_ptr: u64 = 0u64
+    pub rows_processed_ptr: u64 = 0u64
+}
+
+pub fn desc_data_empty() -> DescriptorData {
+    DescriptorData { records: Vec.new(), bookmark: .None }
+}
+
+pub fn desc_data_clone(d: DescriptorData) -> DescriptorData {
+    let recs: Vec<DescRecord> = Vec.with_capacity(d.records.len())
+    for i in 0u64..d.records.len() {
+        recs.push(desc_rec_clone(d.records[i]))
+    }
+    let bm: Option<DescRecord> = if d.bookmark is .Some(r) { .Some(desc_rec_clone(r)) } else { .None }
+    DescriptorData {
+        records: move recs
+        bookmark: move bm
+        array_size: d.array_size
+        bind_offset_ptr: d.bind_offset_ptr
+        bind_type: d.bind_type
+        array_status_ptr: d.array_status_ptr
+        rows_processed_ptr: d.rows_processed_ptr
+    }
+}
+
+pub fn desc_data_resize(mut d: DescriptorData, count: u64) {
+    while d.records.len() < count {
+        d.records.push(desc_rec_application())
+    }
+    while d.records.len() > count {
+        let _ = (try d.records.pop()).is_ok()
+    }
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct BoundCol {
+    pub target_type: i16 = 0i16
+    pub target_ptr: u64 = 0u64
+    pub buf_len: i64 = 0i64
+    pub ind_ptr: u64 = 0u64
+    pub len_ptr: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct BoundParam {
+    pub value_type: i16 = 0i16
+    pub param_ptr: u64 = 0u64
+    pub buf_len: i64 = 0i64
+    pub ind_ptr: u64 = 0u64
+    pub len_ptr: u64 = 0u64
+}
+
+pub enum CellVal {
+    Null
+    Int(i64)
+    Float(f64)
+    Text(str)
+    Blob(Vec<u8>)
+}
+
+pub struct ColMeta {
+    pub name: str = ""
+    pub sql_type: i16 = 0i16
+    pub col_size: u64 = 0u64
+    pub base_column: str = ""
+    pub base_table: str = ""
+}
+
+pub fn col_meta_clone(m: ColMeta) -> ColMeta {
+    ColMeta {
+        name: m.name.clone()
+        sql_type: m.sql_type
+        col_size: m.col_size
+        base_column: m.base_column.clone()
+        base_table: m.base_table.clone()
+    }
+}
+
+pub struct Rowset {
+    pub first: u64 = 0u64
+    pub count: u64 = 0u64
+    pub capacity: u64 = 0u64
+    pub failed_slots: Vec<u64>
+    pub extended: bool = false
+    pub after_bulk: bool = false
+    pub bookmark_base: u64 = 0u64
+}
+
+pub fn rowset_empty() -> Rowset {
+    Rowset { failed_slots: Vec.new() }
+}
+
+pub struct ColumnRead {
+    pub column: u16 = 0u16
+    pub target: i16 = 0i16
+    pub data: Vec<u8>
+    pub offset: u64 = 0u64
+    pub done: bool = false
+}
+
+pub struct DeferredInput {
+    pub number: i32 = 0i32
+    pub token: u64 = 0u64
+    pub c_type: i16 = 0i16
+    pub bytes: Vec<u8>
+    pub received: bool = false
+    pub is_null: bool = false
+}
+
+pub struct ParamLayout {
+    pub size: u64 = 1u64
+    pub stride: u64 = 0u64
+    pub offset_ptr: u64 = 0u64
+    pub offset: u64 = 0u64
+    pub operations: u64 = 0u64
+    pub status: u64 = 0u64
+    pub processed: u64 = 0u64
+    pub params: Map<u16, BoundParam>
+    pub proceed: Vec<bool>
+}
+
+pub struct ParamBatch {
+    pub layout: ParamLayout
+    pub count: i32 = 0i32
+    pub row: u64 = 0u64
+    pub counts: Vec<i64>
+}
+
+pub struct PendingExecution {
+    pub batch: ParamBatch
+    pub sql: str
+    pub requested: u64 = 0u64
+    pub limit: u64 = 0u64
+    pub inputs: Vec<DeferredInput>
+}
+
+pub struct DirectStmtInfo {
+    pub text: str
+    pub count: i32
+}
+
+pub struct EnvHandle {
+    pub live: bool = true
+    pub id: u64 = 0u64
+    pub odbc_version: u64 = 0u64
+    pub connection_pooling: u64 = 0u64
+    pub cp_match: u64 = 0u64
+    pub output_nts: u64 = 1u64
+    pub driver_enum_idx: u64 = 0u64
+    pub dsn_enum_idx: u64 = 0u64
+    pub diag: Vec<DiagRecord>
+}
+
+pub struct DbcHandle {
+    pub live: bool = true
+    pub id: u64 = 0u64
+    pub env_id: u64 = 0u64
+    pub connected: bool = false
+    pub autocommit: bool = true
+    pub login_timeout: u64 = 15u64
+    pub access_mode: u64 = 0u64
+    pub metadata_id: bool = false
+    pub trace_override: Option<bool>
+    pub trace_file: Option<str>
+    pub conn_str: str = ""
+    pub browse_driver: Option<str>
+    pub driver_name: str = ""
+    pub sqlite_db: u64 = 0u64
+    pub diag: Vec<DiagRecord>
+}
+
+pub struct StmtHandle {
+    pub live: bool = true
+    pub id: u64 = 0u64
+    pub dbc_id: u64 = 0u64
+    pub cursor_name: str = ""
+    pub prepared_sql: Option<str>
+    pub prepared_columns: Option<Vec<ColMeta>>
+    pub last_direct: Option<DirectStmtInfo>
+    pub pending: Option<PendingExecution>
+    pub get_data: Option<ColumnRead>
+    pub cols: Vec<ColMeta>
+    pub rows: Vec<Vec<CellVal>>
+    pub row_cursor: i64 = -1i64
+    pub rowset: Rowset
+    pub row_count: i64 = -1i64
+    pub batch_counts: Vec<i64>
+    pub batch_head: u64 = 0u64
+    pub automatic: [u64; 4]
+    pub metadata_version: u64 = 0u64
+    pub attrs: Map<i32, u64>
+    pub diag: Vec<DiagRecord>
+}
+
+pub struct DescHandle {
+    pub live: bool = true
+    pub id: u64 = 0u64
+    pub dbc_id: u64 = 0u64
+    pub automatic: Option<AutoOwner>
+    pub cached_version: Option<u64>
+    pub data: DescriptorData
+    pub diag: Vec<DiagRecord>
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct HandleLockEntry {
+    pub owner_tid: u64 = 0u64
+    pub depth: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct BcpColBinding {
+    pub data_ptr: u64 = 0u64
+    pub prefix_len: i32 = 0i32
+    pub data_len: i32 = 0i32
+    pub col_type: i32 = 0i32
+}
+
+pub struct BcpSession {
+    pub table: str
+    pub data_file: Option<str>
+    pub err_file: Option<str>
+    pub direction: i32
+    pub column_count: i32
+    pub bindings: Map<i32, BcpColBinding>
+    pub options: Map<i32, u64>
+    pub rows_sent: i32
+}
+
+pub struct InstallerError {
+    pub code: u32
+    pub message: str
+}
+
+pub struct IniEntry {
+    pub key: str
+    pub value: str
+}
+
+pub struct IniSection {
+    pub name: str
+    pub entries: Vec<IniEntry>
+}
+
+pub struct IniFile {
+    pub name_upper: str
+    pub sections: Vec<IniSection>
+}
+
+pub struct OdbcConfigState {
+    pub config_mode: u16 = 0u16
+    pub errors: Vec<InstallerError>
+    pub files: Vec<IniFile>
+    pub driver_usage: Map<str, u32>
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct PerfIndices {
+    pub first_counter: u32 = 0u32
+    pub first_help: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct PerfSession {
+    pub open_count: u32 = 0u32
+    pub indices: Option<PerfIndices> = .None
+    pub hard_connects: u32 = 0u32
+    pub hard_disconnects: u32 = 0u32
+}
+
+/// Caller-owned state covering all 4 ODBC DLLs (`odbc32`, `odbcbcp`, `odbccp32`,
+/// `odbccu32`). Contains zero global or TLS slots; call `.destroy()` or
+/// `.destroy_with_host()` when tearing down a guest session (idempotent).
+pub struct OdbcExtState {
+    pub destroyed: bool
+    pub next_id: u64
+    pub next_bookmark: u64
+    pub handle_kinds: Map<u64, i16>
+    pub envs: Vec<EnvHandle>
+    pub env_slots: Map<u64, u64>
+    pub env_free: Vec<u64>
+    pub dbcs: Vec<DbcHandle>
+    pub dbc_slots: Map<u64, u64>
+    pub dbc_free: Vec<u64>
+    pub stmts: Vec<StmtHandle>
+    pub stmt_slots: Map<u64, u64>
+    pub stmt_free: Vec<u64>
+    pub descs: Vec<DescHandle>
+    pub desc_slots: Map<u64, u64>
+    pub desc_free: Vec<u64>
+    pub locks: Map<u64, HandleLockEntry>
+    pub process_trace: bool
+    pub shared_trace_snapshot: u32
+    pub trace_file: str
+    pub config: OdbcConfigState
+    pub perf: PerfSession
+    pub bcp_sessions: Map<u64, BcpSession>
+    /// Owned RW guest page holding `ODBCSharedTraceFlag` (`u32`) at offset `0`.
+    pub data_page_va: u64
+    pub data_page_len: u64
+    /// Owned RO guest page holding null-terminated `dbprtypeA`/`dbprtypeW` strings.
+    pub bcp_str_page_va: u64
+    pub bcp_str_page_len: u64
+    pub bcp_str_a: Map<i32, u64>
+    pub bcp_str_w: Map<i32, u64>
+    pub bcp_empty_a: u64
+    pub bcp_empty_w: u64
+    /// Owned RW guest scratch page for marshaling dialog/ListView/callback structs.
+    pub scratch_page_va: u64
+    pub scratch_page_len: u64
+}
+
+/// Construct a fresh `OdbcExtState` seeded with the built-in `SQLite3 ODBC Driver`
+/// and `ODBC Connection Pooling\Retry Wait = 120` in `ODBCINST.INI`.
+pub fn OdbcExtState.new() -> OdbcExtState {
+    let st = OdbcExtState {
+        destroyed: false
+        next_id: INITIAL_HANDLE_ID
+        next_bookmark: 1u64
+        handle_kinds: Map.new()
+        envs: Vec.new()
+        env_slots: Map.new()
+        env_free: Vec.new()
+        dbcs: Vec.new()
+        dbc_slots: Map.new()
+        dbc_free: Vec.new()
+        stmts: Vec.new()
+        stmt_slots: Map.new()
+        stmt_free: Vec.new()
+        descs: Vec.new()
+        desc_slots: Map.new()
+        desc_free: Vec.new()
+        locks: Map.new()
+        process_trace: false
+        shared_trace_snapshot: 0u32
+        trace_file: SQL_OPT_TRACE_FILE_DEFAULT
+        config: OdbcConfigState {
+            config_mode: ODBC_BOTH_DSN
+            errors: Vec.new()
+            files: Vec.new()
+            driver_usage: Map.new()
+        }
+        perf: PerfSession {}
+        bcp_sessions: Map.new()
+        data_page_va: 0u64
+        data_page_len: 0u64
+        bcp_str_page_va: 0u64
+        bcp_str_page_len: 0u64
+        bcp_str_a: Map.new()
+        bcp_str_w: Map.new()
+        bcp_empty_a: 0u64
+        bcp_empty_w: 0u64
+        scratch_page_va: 0u64
+        scratch_page_len: 0u64
+    }
+    cfg_seed_defaults(mut st.config)
+    move st
+}
+
+priv fn alloc_rw_page(min_bytes: u64) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    let ps = max_u64(port_guest_mem.page_size(), 4096u64)
+    let rem = min_bytes % ps
+    let len = if rem == 0u64 { min_bytes } else { min_bytes + (ps - rem) }
+    let prot = port_guest_mem.PROT_READ | port_guest_mem.PROT_WRITE
+    let .Ok(va) = (try port_guest_mem.vm_alloc(0u64, len, prot, false)) else { return .None }
+    let _ = zero_guest_bytes(va, len)
+    .Some((va, len))
+}
+
+/// Lazily allocate the writable guest page backing `odbc32.dll!ODBCSharedTraceFlag`.
+pub fn OdbcExtState.init_data(mut st: OdbcExtState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return false }
+    if st.data_page_va != 0u64 { return true }
+    let .Some((va, len)) = alloc_rw_page(MIN_DATA_PAGE_BYTES) else { return false }
+    st.data_page_va = va
+    st.data_page_len = len
+    let _ = wr_u32(va, 0u32)
+    st.shared_trace_snapshot = 0u32
+    true
+}
+
+/// Return the guest VA of `odbc32.dll!ODBCSharedTraceFlag`, or `0` if not yet initialized.
+pub fn OdbcExtState.shared_trace_flag_va(st: OdbcExtState) -> u64 {
+    st.data_page_va
+}
+
+/// Lazily allocate the owned RW guest scratch page (for callback / ListView structs).
+pub fn ensure_scratch_page(mut st: OdbcExtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return 0u64 }
+    if st.scratch_page_va != 0u64 { return st.scratch_page_va }
+    let .Some((va, len)) = alloc_rw_page(MIN_SCRATCH_PAGE_BYTES) else { return 0u64 }
+    st.scratch_page_va = va
+    st.scratch_page_len = len
+    va
+}
+
+/// Lazily allocate the owned RO guest string table page for `dbprtypeA`/`dbprtypeW`.
+pub fn ensure_bcp_str_page(mut st: OdbcExtState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return false }
+    if st.bcp_str_page_va != 0u64 { return true }
+    let .Some((va, len)) = alloc_rw_page(MIN_BCP_STR_PAGE_BYTES) else { return false }
+    let off = bcp_populate_str_page(mut st, va, len)
+    if off == 0u64 {
+        let _ = (try port_guest_mem.vm_free(va, len)).is_ok()
+        return false
+    }
+    let _ = (try port_guest_mem.vm_protect(va, len, port_guest_mem.PROT_READ)).is_ok()
+    st.bcp_str_page_va = va
+    st.bcp_str_page_len = len
+    true
+}
+
+/// Release all live SQLite DB handles (via `OdbcExtHost`), guest memory pages,
+/// and internal tables owned by `st`. Idempotent.
+pub fn OdbcExtState.destroy_with_host(mut st: OdbcExtState) needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    if st.destroyed { return }
+    st.destroyed = true
+    for i in 0u64..st.dbcs.len() {
+        let db = st.dbcs[i].sqlite_db
+        if st.dbcs[i].live && db != 0u64 {
+            let _ = OdbcExtHost.sqlite_close(db)
+            st.dbcs[i].sqlite_db = 0u64
+        }
+    }
+    if st.data_page_va != 0u64 && st.data_page_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(st.data_page_va, st.data_page_len)).is_ok()
+        st.data_page_va = 0u64
+        st.data_page_len = 0u64
+    }
+    if st.bcp_str_page_va != 0u64 && st.bcp_str_page_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(st.bcp_str_page_va, st.bcp_str_page_len)).is_ok()
+        st.bcp_str_page_va = 0u64
+        st.bcp_str_page_len = 0u64
+    }
+    if st.scratch_page_va != 0u64 && st.scratch_page_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(st.scratch_page_va, st.scratch_page_len)).is_ok()
+        st.scratch_page_va = 0u64
+        st.scratch_page_len = 0u64
+    }
+    st.bcp_str_a.clear()
+    st.bcp_str_w.clear()
+    st.bcp_empty_a = 0u64
+    st.bcp_empty_w = 0u64
+    st.handle_kinds.clear()
+    st.envs.clear()
+    st.env_slots.clear()
+    st.env_free.clear()
+    st.dbcs.clear()
+    st.dbc_slots.clear()
+    st.dbc_free.clear()
+    st.stmts.clear()
+    st.stmt_slots.clear()
+    st.stmt_free.clear()
+    st.descs.clear()
+    st.desc_slots.clear()
+    st.desc_free.clear()
+    st.locks.clear()
+    st.bcp_sessions.clear()
+    st.config.errors.clear()
+    st.config.files.clear()
+    st.config.driver_usage.clear()
+    st.perf = PerfSession {}
+}
+
+/// Release all guest allocations and internal tables using `OdbcExtHost.Unavailable`.
+/// Idempotent. Call `destroy_with_host` when a live SQLite host is attached.
+pub fn OdbcExtState.destroy(mut st: OdbcExtState) needs { port_guest_mem.GuestMemSys } {
+    provide { OdbcExtHost.Unavailable } {
+        st.destroy_with_host()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handle slot-pool & trace helpers
+// ---------------------------------------------------------------------------
+
+pub fn alloc_id(mut st: OdbcExtState, kind: i16) -> u64 {
+    let id = st.next_id
+    st.next_id = id + 1u64
+    st.handle_kinds.insert(id, kind)
+    id
+}
+
+pub fn push_env(mut st: OdbcExtState, move h: EnvHandle) -> u64 {
+    let id = alloc_id(mut st, SQL_HANDLE_ENV)
+    h.id = id
+    h.live = true
+    if (try st.env_free.pop()).ok() is .Some(slot) {
+        st.envs[slot] = move h
+        st.env_slots.insert(id, slot)
+    } else {
+        let slot = st.envs.len()
+        st.envs.push(move h)
+        st.env_slots.insert(id, slot)
+    }
+    id
+}
+
+pub fn push_dbc(mut st: OdbcExtState, move h: DbcHandle) -> u64 {
+    let id = alloc_id(mut st, SQL_HANDLE_DBC)
+    h.id = id
+    h.live = true
+    if (try st.dbc_free.pop()).ok() is .Some(slot) {
+        st.dbcs[slot] = move h
+        st.dbc_slots.insert(id, slot)
+    } else {
+        let slot = st.dbcs.len()
+        st.dbcs.push(move h)
+        st.dbc_slots.insert(id, slot)
+    }
+    id
+}
+
+pub fn push_stmt(mut st: OdbcExtState, move h: StmtHandle) -> u64 {
+    let id = alloc_id(mut st, SQL_HANDLE_STMT)
+    h.id = id
+    h.live = true
+    if (try st.stmt_free.pop()).ok() is .Some(slot) {
+        st.stmts[slot] = move h
+        st.stmt_slots.insert(id, slot)
+    } else {
+        let slot = st.stmts.len()
+        st.stmts.push(move h)
+        st.stmt_slots.insert(id, slot)
+    }
+    id
+}
+
+pub fn push_desc(mut st: OdbcExtState, move h: DescHandle) -> u64 {
+    let id = alloc_id(mut st, SQL_HANDLE_DESC)
+    h.id = id
+    h.live = true
+    if (try st.desc_free.pop()).ok() is .Some(slot) {
+        st.descs[slot] = move h
+        st.desc_slots.insert(id, slot)
+    } else {
+        let slot = st.descs.len()
+        st.descs.push(move h)
+        st.desc_slots.insert(id, slot)
+    }
+    id
+}
+
+pub fn stmt_reset_cursor(mut s: StmtHandle) {
+    s.metadata_version = wrap_add_u64(s.metadata_version, 1u64)
+    s.prepared_columns = .None
+    s.get_data = .None
+    s.rows.clear()
+    s.cols.clear()
+    s.row_cursor = -1i64
+    s.rowset = rowset_empty()
+    s.row_count = -1i64
+    s.batch_counts.clear()
+    s.batch_head = 0u64
+}
+
+pub fn stmt_has_batch_counts(s: StmtHandle) -> bool {
+    s.batch_head < s.batch_counts.len()
+}
+
+pub fn stmt_error(mut s: StmtHandle, code: str, msg: str) -> i16 {
+    s.diag.push(diag_new(code, 0i32, msg))
+    SQL_ERROR
+}
+
+pub fn desc_error(mut d: DescHandle, code: str, msg: str) -> i16 {
+    d.diag.push(diag_new(code, 0i32, msg))
+    SQL_ERROR
+}
+
+pub fn stmt_active_desc(s: StmtHandle, role: i32) -> u64 {
+    if s.attrs.lookup(role) is .Some(id) {
+        return id
+    }
+    let idx = (role - SQL_ATTR_APP_ROW_DESC).cast_unsigned().to_u64()
+    if idx < 4u64 { s.automatic[idx] } else { 0u64 }
+}
+
+pub fn stmt_bookmarks_enabled(s: StmtHandle) -> bool {
+    s.attrs.lookup(SQL_ATTR_USE_BOOKMARKS) == .Some(SQL_UB_VARIABLE)
+}
+
+pub fn handle_diag_push(mut st: OdbcExtState, id: u64, move rec: DiagRecord) -> bool {
+    let .Some(kind) = st.handle_kinds.lookup(id) else { return false }
+    if kind == SQL_HANDLE_ENV {
+        if st.env_slots.lookup(id) is .Some(i) {
+            st.envs[i].diag.push(move rec)
+            return true
+        }
+    } else if kind == SQL_HANDLE_DBC {
+        if st.dbc_slots.lookup(id) is .Some(i) {
+            st.dbcs[i].diag.push(move rec)
+            return true
+        }
+    } else if kind == SQL_HANDLE_STMT {
+        if st.stmt_slots.lookup(id) is .Some(i) {
+            st.stmts[i].diag.push(move rec)
+            return true
+        }
+    } else if kind == SQL_HANDLE_DESC {
+        if st.desc_slots.lookup(id) is .Some(i) {
+            st.descs[i].diag.push(move rec)
+            return true
+        }
+    }
+    false
+}
+
+pub fn handle_diag_clear(mut st: OdbcExtState, id: u64) -> bool {
+    let .Some(kind) = st.handle_kinds.lookup(id) else { return false }
+    if kind == SQL_HANDLE_ENV {
+        if st.env_slots.lookup(id) is .Some(i) {
+            st.envs[i].diag.clear()
+            return true
+        }
+    } else if kind == SQL_HANDLE_DBC {
+        if st.dbc_slots.lookup(id) is .Some(i) {
+            st.dbcs[i].diag.clear()
+            return true
+        }
+    } else if kind == SQL_HANDLE_STMT {
+        if st.stmt_slots.lookup(id) is .Some(i) {
+            st.stmts[i].diag.clear()
+            return true
+        }
+    } else if kind == SQL_HANDLE_DESC {
+        if st.desc_slots.lookup(id) is .Some(i) {
+            st.descs[i].diag.clear()
+            return true
+        }
+    }
+    false
+}
+
+pub fn handle_diag_len(st: OdbcExtState, id: u64) -> Option<u64> {
+    let .Some(kind) = st.handle_kinds.lookup(id) else { return .None }
+    if kind == SQL_HANDLE_ENV {
+        if st.env_slots.lookup(id) is .Some(i) { return .Some(st.envs[i].diag.len()) }
+    } else if kind == SQL_HANDLE_DBC {
+        if st.dbc_slots.lookup(id) is .Some(i) { return .Some(st.dbcs[i].diag.len()) }
+    } else if kind == SQL_HANDLE_STMT {
+        if st.stmt_slots.lookup(id) is .Some(i) { return .Some(st.stmts[i].diag.len()) }
+    } else if kind == SQL_HANDLE_DESC {
+        if st.desc_slots.lookup(id) is .Some(i) { return .Some(st.descs[i].diag.len()) }
+    }
+    .None
+}
+
+pub fn handle_diag_get(st: OdbcExtState, id: u64, idx: u64) -> Option<DiagRecord> {
+    let .Some(kind) = st.handle_kinds.lookup(id) else { return .None }
+    if kind == SQL_HANDLE_ENV {
+        if st.env_slots.lookup(id) is .Some(i) && idx < st.envs[i].diag.len() {
+            return .Some(diag_clone(st.envs[i].diag[idx]))
+        }
+    } else if kind == SQL_HANDLE_DBC {
+        if st.dbc_slots.lookup(id) is .Some(i) && idx < st.dbcs[i].diag.len() {
+            return .Some(diag_clone(st.dbcs[i].diag[idx]))
+        }
+    } else if kind == SQL_HANDLE_STMT {
+        if st.stmt_slots.lookup(id) is .Some(i) && idx < st.stmts[i].diag.len() {
+            return .Some(diag_clone(st.stmts[i].diag[idx]))
+        }
+    } else if kind == SQL_HANDLE_DESC {
+        if st.desc_slots.lookup(id) is .Some(i) && idx < st.descs[i].diag.len() {
+            return .Some(diag_clone(st.descs[i].diag[idx]))
+        }
+    }
+    .None
+}
+
+pub fn handle_diag_pop_front(mut st: OdbcExtState, id: u64) {
+    let .Some(kind) = st.handle_kinds.lookup(id) else { return }
+    if kind == SQL_HANDLE_ENV {
+        if st.env_slots.lookup(id) is .Some(i) { vec_pop_front_diag(mut st.envs[i].diag) }
+    } else if kind == SQL_HANDLE_DBC {
+        if st.dbc_slots.lookup(id) is .Some(i) { vec_pop_front_diag(mut st.dbcs[i].diag) }
+    } else if kind == SQL_HANDLE_STMT {
+        if st.stmt_slots.lookup(id) is .Some(i) { vec_pop_front_diag(mut st.stmts[i].diag) }
+    } else if kind == SQL_HANDLE_DESC {
+        if st.desc_slots.lookup(id) is .Some(i) { vec_pop_front_diag(mut st.descs[i].diag) }
+    }
+}
+
+priv fn vec_pop_front_diag(mut v: Vec<DiagRecord>) {
+    if v.is_empty() { return }
+    let next: Vec<DiagRecord> = Vec.with_capacity(v.len() - 1u64)
+    for i in 1u64..v.len() {
+        next.push(diag_clone(v[i]))
+    }
+    v = move next
+}
+
+pub fn load_shared_trace_flag(st: OdbcExtState) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if st.data_page_va == 0u64 { return 0u32 }
+    (try port_guest_mem.atomic_load_u32(st.data_page_va, .Relaxed)).ok() ?? (rd_u32(st.data_page_va) ?? 0u32)
+}
+
+pub fn effective_process_trace(mut st: OdbcExtState) -> bool needs { port_guest_mem.GuestMemSys } {
+    let shared = load_shared_trace_flag(st)
+    if shared != st.shared_trace_snapshot {
+        st.shared_trace_snapshot = shared
+        st.process_trace = shared != 0u32
+    }
+    st.process_trace
+}
+
+pub fn set_process_trace(mut st: OdbcExtState, enabled: bool) needs { port_guest_mem.GuestMemSys } {
+    st.shared_trace_snapshot = load_shared_trace_flag(st)
+    st.process_trace = enabled
+}

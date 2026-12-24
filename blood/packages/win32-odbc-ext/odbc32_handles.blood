@@ -1,0 +1,719 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/odbc32.rs, adapted from Wine 12.0-rc2
+// dlls/odbc32/{odbc32.spec,proxyodbc.c} and include/{sql,sqlext,sqltypes}.h.
+// Copyright 1999 Xiang Li, Corel Corporation. See THIRD_PARTY_NOTICES.md and
+// LICENSE-LGPL-2.1.
+
+/// `odbc32.dll` handle allocation/deallocation, environment/connection/statement
+/// attributes & options, and connection-pooling try-wait exports.
+namespace win32_odbc_ext
+
+pub fn api_odbc_get_try_wait_value(st: OdbcExtState) -> u32 {
+    cfg_retry_wait_seconds(st.config)
+}
+
+pub fn api_odbc_set_try_wait_value(mut st: OdbcExtState, seconds: u32) -> i32 {
+    cfg_set_retry_wait_seconds(mut st.config, seconds)
+    WIN32_TRUE
+}
+
+pub fn statement_error(mut st: OdbcExtState, hstmt: u64, code: str, msg: str) -> i16 {
+    let .Some(si) = st.stmt_slots.lookup(hstmt) else { return SQL_INVALID_HANDLE }
+    st.stmts[si].diag.clear()
+    st.stmts[si].diag.push(diag_new(code, 0i32, msg))
+    SQL_ERROR
+}
+
+pub fn retirement_blocked(mut st: OdbcExtState, id: u64) -> bool needs { OdbcExtHost } {
+    let .Some(kind) = st.handle_kinds.lookup(id) else { return false }
+    let kids: Vec<u64> = Vec.new()
+    if kind == SQL_HANDLE_STMT {
+        if st.stmt_slots.lookup(id) is .Some(si) {
+            for k in 0u64..4u64 { kids.push(st.stmts[si].automatic[k]) }
+        }
+    } else if kind == SQL_HANDLE_DBC {
+        for i in 0u64..st.stmts.len() {
+            if st.stmts[i].live && st.stmts[i].dbc_id == id { kids.push(st.stmts[i].id) }
+        }
+        for i in 0u64..st.descs.len() {
+            if st.descs[i].live && st.descs[i].dbc_id == id { kids.push(st.descs[i].id) }
+        }
+    } else if kind == SQL_HANDLE_DESC {
+        for i in 0u64..st.stmts.len() {
+            if !st.stmts[i].live { continue }
+            if st.stmts[i].attrs.lookup(SQL_ATTR_APP_ROW_DESC) == .Some(id)
+                || st.stmts[i].attrs.lookup(SQL_ATTR_APP_PARAM_DESC) == .Some(id)
+            {
+                kids.push(st.stmts[i].id)
+            }
+        }
+    }
+    if busy_children(st, kids.view_of()) {
+        let _ = handle_diag_clear(mut st, id)
+        let _ = handle_diag_push(mut st, id, diag_new("HY010", 0i32, "Related handle in use by another thread"))
+        return true
+    }
+    false
+}
+
+pub fn free_desc_slot(mut st: OdbcExtState, id: u64) {
+    let _ = st.handle_kinds.remove(id)
+    if st.desc_slots.remove(id) is .Some(slot) {
+        st.descs[slot].live = false
+        st.descs[slot].data = desc_data_empty()
+        st.descs[slot].diag.clear()
+        st.desc_free.push(slot)
+    }
+}
+
+pub fn free_stmt_slot(mut st: OdbcExtState, id: u64) {
+    let _ = st.handle_kinds.remove(id)
+    if st.stmt_slots.remove(id) is .Some(slot) {
+        st.stmts[slot].live = false
+        stmt_reset_cursor(mut st.stmts[slot])
+        st.stmts[slot].prepared_sql = .None
+        st.stmts[slot].last_direct = .None
+        st.stmts[slot].pending = .None
+        st.stmts[slot].attrs.clear()
+        st.stmts[slot].diag.clear()
+        st.stmt_free.push(slot)
+    }
+}
+
+pub fn remove_connection_children(mut st: OdbcExtState, dbc_id: u64, mut retired: Vec<u64>) {
+    let sids: Vec<u64> = Vec.new()
+    for i in 0u64..st.stmts.len() {
+        if st.stmts[i].live && st.stmts[i].dbc_id == dbc_id { sids.push(st.stmts[i].id) }
+    }
+    let dids: Vec<u64> = Vec.new()
+    for i in 0u64..st.descs.len() {
+        if st.descs[i].live && st.descs[i].dbc_id == dbc_id { dids.push(st.descs[i].id) }
+    }
+    for i in 0u64..sids.len() {
+        free_stmt_slot(mut st, sids[i])
+        retired.push(sids[i])
+    }
+    for i in 0u64..dids.len() {
+        free_desc_slot(mut st, dids[i])
+        retired.push(dids[i])
+    }
+}
+
+pub fn api_sql_alloc_handle(
+    mut st: OdbcExtState,
+    handle_type: i16,
+    input_handle: u64,
+    output_handle: u64,
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    if output_handle == 0u64 || !mem_writable_opt(output_handle, 8u64) { return SQL_ERROR }
+    let _ = wr_u64(output_handle, 0u64)
+    let needed: u64 = if handle_type == SQL_HANDLE_STMT { 5u64 } else { 1u64 }
+    if st.handle_kinds.len() > MAX_HANDLES - needed || checked_add64(st.next_id, needed).is_none() {
+        return SQL_ERROR
+    }
+    if handle_type == SQL_HANDLE_ENV {
+        if input_handle != 0u64 { return SQL_INVALID_HANDLE }
+        let h = push_env(mut st, EnvHandle { diag: Vec.new() })
+        let _ = wr_u64(output_handle, h)
+        return SQL_SUCCESS
+    }
+    if handle_type == SQL_HANDLE_DBC {
+        let .Some(ei) = st.env_slots.lookup(input_handle) else { return SQL_INVALID_HANDLE }
+        st.envs[ei].diag.clear()
+        if st.envs[ei].odbc_version == 0u64 {
+            st.envs[ei].diag.push(diag_new("HY010", 0i32, "Set the ODBC version before allocating a connection"))
+            return SQL_ERROR
+        }
+        let h = push_dbc(mut st, DbcHandle {
+            env_id: input_handle
+            trace_override: .None
+            trace_file: .None
+            browse_driver: .None
+            diag: Vec.new()
+        })
+        let _ = wr_u64(output_handle, h)
+        return SQL_SUCCESS
+    }
+    if handle_type == SQL_HANDLE_STMT {
+        let .Some(di) = st.dbc_slots.lookup(input_handle) else { return SQL_INVALID_HANDLE }
+        st.dbcs[di].diag.clear()
+        if !st.dbcs[di].connected {
+            st.dbcs[di].diag.push(diag_new("08003", 0i32, "Connection not open"))
+            return SQL_ERROR
+        }
+        let meta_id: u64 = if st.dbcs[di].metadata_id { 1u64 } else { 0u64 }
+        let attrs: Map<i32, u64> = Map.new()
+        attrs.insert(SQL_ATTR_METADATA_ID, meta_id)
+        let h = push_stmt(mut st, StmtHandle {
+            dbc_id: input_handle
+            prepared_sql: .None
+            prepared_columns: .None
+            last_direct: .None
+            pending: .None
+            get_data: .None
+            cols: Vec.new()
+            rows: Vec.new()
+            rowset: rowset_empty()
+            batch_counts: Vec.new()
+            automatic: [0u64, 0u64, 0u64, 0u64]
+            attrs: move attrs
+            diag: Vec.new()
+        })
+        desc_allocate(mut st, h, input_handle)
+        let _ = wr_u64(output_handle, h)
+        return SQL_SUCCESS
+    }
+    if handle_type == SQL_HANDLE_DESC {
+        let .Some(di) = st.dbc_slots.lookup(input_handle) else { return SQL_INVALID_HANDLE }
+        st.dbcs[di].diag.clear()
+        if !st.dbcs[di].connected {
+            st.dbcs[di].diag.push(diag_new("08003", 0i32, "Connection not open"))
+            return SQL_ERROR
+        }
+        let h = push_desc(mut st, DescHandle {
+            dbc_id: input_handle
+            automatic: .None
+            cached_version: .None
+            data: desc_data_empty()
+            diag: Vec.new()
+        })
+        let _ = wr_u64(output_handle, h)
+        return SQL_SUCCESS
+    }
+    SQL_ERROR
+}
+
+pub fn api_sql_alloc_handle_std(
+    mut st: OdbcExtState,
+    handle_type: i16,
+    input_handle: u64,
+    output_handle: u64,
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    let rc = api_sql_alloc_handle(mut st, handle_type, input_handle, output_handle)
+    if rc == SQL_SUCCESS && handle_type == SQL_HANDLE_ENV && output_handle != 0u64 {
+        let env = rd_u64(output_handle) ?? 0u64
+        let _ = api_sql_set_env_attr(mut st, env, SQL_ATTR_ODBC_VERSION, SQL_OV_ODBC3, 0i32)
+    }
+    rc
+}
+
+pub fn api_sql_free_handle(mut st: OdbcExtState, handle_type: i16, id: u64) -> i16 needs { OdbcExtHost } {
+    let .Some(existing) = st.handle_kinds.lookup(id) else { return SQL_INVALID_HANDLE }
+    if existing != handle_type { return SQL_INVALID_HANDLE }
+    if retirement_blocked(mut st, id) { return SQL_ERROR }
+    if handle_type == SQL_HANDLE_STMT {
+        if st.stmt_slots.lookup(id) is .Some(si) {
+            if st.stmts[si].pending.is_some() {
+                st.stmts[si].diag.clear()
+                return stmt_error(mut st.stmts[si], "HY010", "Parameter input is pending")
+            }
+        }
+    }
+    if handle_type == SQL_HANDLE_DBC {
+        if st.dbc_slots.lookup(id) is .Some(di) {
+            if st.dbcs[di].connected {
+                st.dbcs[di].diag.clear()
+                st.dbcs[di].diag.push(diag_new("HY010", 0i32, "Disconnect before freeing a connection"))
+                return SQL_ERROR
+            }
+        }
+    }
+    if handle_type == SQL_HANDLE_ENV {
+        let has_children = for i in 0u64..st.dbcs.len() {
+            if st.dbcs[i].live && st.dbcs[i].env_id == id {
+                break true
+            }
+        } else { false }
+        if has_children {
+            if st.env_slots.lookup(id) is .Some(ei) {
+                st.envs[ei].diag.clear()
+                st.envs[ei].diag.push(diag_new("HY010", 0i32, "Function sequence error: open connection handles exist"))
+            }
+            return SQL_ERROR
+        }
+    }
+    if handle_type == SQL_HANDLE_DESC {
+        if st.desc_slots.lookup(id) is .Some(xi) {
+            if st.descs[xi].automatic.is_some() {
+                st.descs[xi].diag.clear()
+                return desc_error(mut st.descs[xi], "HY017", "Cannot free an automatic descriptor")
+            }
+        }
+        if desc_pending(st, id) {
+            if st.desc_slots.lookup(id) is .Some(xi) {
+                st.descs[xi].diag.clear()
+                return desc_error(mut st.descs[xi], "HY010", "Descriptor has pending parameter input")
+            }
+        }
+        for i in 0u64..st.stmts.len() {
+            if !st.stmts[i].live { continue }
+            if st.stmts[i].attrs.lookup(SQL_ATTR_APP_ROW_DESC) == .Some(id) {
+                let _ = st.stmts[i].attrs.remove(SQL_ATTR_APP_ROW_DESC)
+            }
+            if st.stmts[i].attrs.lookup(SQL_ATTR_APP_PARAM_DESC) == .Some(id) {
+                let _ = st.stmts[i].attrs.remove(SQL_ATTR_APP_PARAM_DESC)
+            }
+        }
+    }
+    let retired: Vec<u64> = Vec.new()
+    retired.push(id)
+    let close_db: u64 = 0u64
+    if handle_type == SQL_HANDLE_ENV {
+        let _ = st.handle_kinds.remove(id)
+        if st.env_slots.remove(id) is .Some(slot) {
+            st.envs[slot].live = false
+            st.envs[slot].diag.clear()
+            st.env_free.push(slot)
+        }
+    } else if handle_type == SQL_HANDLE_DBC {
+        let _ = st.handle_kinds.remove(id)
+        if st.dbc_slots.remove(id) is .Some(slot) {
+            close_db = st.dbcs[slot].sqlite_db
+            st.dbcs[slot].sqlite_db = 0u64
+            st.dbcs[slot].live = false
+            st.dbcs[slot].diag.clear()
+            st.dbc_free.push(slot)
+        }
+        remove_connection_children(mut st, id, mut retired)
+    } else if handle_type == SQL_HANDLE_STMT {
+        let autos: Vec<u64> = Vec.new()
+        if st.stmt_slots.lookup(id) is .Some(si) {
+            for k in 0u64..4u64 { autos.push(st.stmts[si].automatic[k]) }
+        }
+        free_stmt_slot(mut st, id)
+        for k in 0u64..autos.len() {
+            free_desc_slot(mut st, autos[k])
+            retired.push(autos[k])
+        }
+    } else if handle_type == SQL_HANDLE_DESC {
+        free_desc_slot(mut st, id)
+    }
+    retire_handle_locks(mut st, retired.view_of())
+    if close_db != 0u64 {
+        let _ = OdbcExtHost.sqlite_close(close_db)
+    }
+    SQL_SUCCESS
+}
+
+pub fn api_sql_free_stmt(mut st: OdbcExtState, hstmt: u64, option: u16) -> i16 needs { OdbcExtHost } {
+    if option == SQL_DROP { return api_sql_free_handle(mut st, SQL_HANDLE_STMT, hstmt) }
+    if option == SQL_CLOSE { return close_cursor_impl(mut st, hstmt, false) }
+    if option == SQL_UNBIND {
+        let .Some(si) = st.stmt_slots.lookup(hstmt) else { return SQL_INVALID_HANDLE }
+        st.stmts[si].diag.clear()
+        if st.stmts[si].pending.is_some() {
+            return stmt_error(mut st.stmts[si], "HY010", "Parameter input is pending")
+        }
+        let id = stmt_active_desc(st.stmts[si], SQL_ATTR_APP_ROW_DESC)
+        if desc_check_binding(mut st, hstmt, id) is .Err(rc) { return rc }
+        let .Some(xi) = st.desc_slots.lookup(id) else { return SQL_INVALID_HANDLE }
+        st.descs[xi].data.records.clear()
+        return SQL_SUCCESS
+    }
+    if option == SQL_RESET_PARAMS {
+        let .Some(si) = st.stmt_slots.lookup(hstmt) else { return SQL_INVALID_HANDLE }
+        st.stmts[si].diag.clear()
+        if st.stmts[si].pending.is_some() {
+            return stmt_error(mut st.stmts[si], "HY010", "Parameter input is pending")
+        }
+        let apd = stmt_active_desc(st.stmts[si], SQL_ATTR_APP_PARAM_DESC)
+        let ipd = stmt_active_desc(st.stmts[si], SQL_ATTR_IMP_PARAM_DESC)
+        if desc_check_binding(mut st, hstmt, apd) is .Err(rc) { return rc }
+        let .Some(ai) = st.desc_slots.lookup(apd) else { return SQL_INVALID_HANDLE }
+        st.descs[ai].data.records.clear()
+        let .Some(ii) = st.desc_slots.lookup(ipd) else { return SQL_INVALID_HANDLE }
+        st.descs[ii].data.records.clear()
+        return SQL_SUCCESS
+    }
+    statement_error(mut st, hstmt, "HY092", "Invalid SQLFreeStmt option")
+}
+
+pub fn api_sql_set_env_attr(
+    mut st: OdbcExtState,
+    henv: u64,
+    attribute: i32,
+    value: u64,
+    _str_len: i32,
+) -> i16 {
+    let .Some(ei) = st.env_slots.lookup(henv) else { return SQL_INVALID_HANDLE }
+    st.envs[ei].diag.clear()
+    if attribute == SQL_ATTR_ODBC_VERSION {
+        if value == SQL_OV_ODBC2 || value == SQL_OV_ODBC3 || value == SQL_OV_ODBC3_80 {
+            st.envs[ei].odbc_version = value
+            return SQL_SUCCESS
+        }
+        st.envs[ei].diag.push(diag_new("HY024", 0i32, "Invalid ODBC version attribute"))
+        return SQL_ERROR
+    }
+    if attribute == SQL_ATTR_CONNECTION_POOLING {
+        st.envs[ei].connection_pooling = value
+        return SQL_SUCCESS
+    }
+    if attribute == SQL_ATTR_CP_MATCH {
+        st.envs[ei].cp_match = value
+        return SQL_SUCCESS
+    }
+    if attribute == SQL_ATTR_OUTPUT_NTS {
+        st.envs[ei].output_nts = value
+        return SQL_SUCCESS
+    }
+    st.envs[ei].diag.push(diag_new("HY092", 0i32, "Invalid environment attribute"))
+    SQL_ERROR
+}
+
+pub fn api_sql_get_env_attr(
+    mut st: OdbcExtState,
+    henv: u64,
+    attribute: i32,
+    value: u64,
+    _buf_len: i32,
+    str_len_ptr: u64,
+) -> i16 needs { port_guest_mem.GuestMemSys } {
+    let .Some(ei) = st.env_slots.lookup(henv) else { return SQL_INVALID_HANDLE }
+    st.envs[ei].diag.clear()
+    let val: u64 = if attribute == SQL_ATTR_ODBC_VERSION {
+        st.envs[ei].odbc_version
+    } else if attribute == SQL_ATTR_CONNECTION_POOLING {
+        st.envs[ei].connection_pooling
+    } else if attribute == SQL_ATTR_CP_MATCH {
+        st.envs[ei].cp_match
+    } else if attribute == SQL_ATTR_OUTPUT_NTS {
+        st.envs[ei].output_nts
+    } else {
+        st.envs[ei].diag.push(diag_new("HY092", 0i32, "Invalid environment attribute"))
+        return SQL_ERROR
+    }
+    if value != 0u64 { let _ = wr_u32(value, low_u32(val)) }
+    if str_len_ptr != 0u64 { let _ = wr_i32(str_len_ptr, 4i32) }
+    SQL_SUCCESS
+}
+
+pub fn set_connect_attr_impl(
+    mut st: OdbcExtState,
+    hdbc: u64,
+    attribute: i32,
+    value: u64,
+    str_len: i32,
+    wide: bool,
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    if attribute == SQL_ATTR_TRACE {
+        if hdbc == 0u64 {
+            if value > SQL_OPT_TRACE_ON { return SQL_ERROR }
+            set_process_trace(mut st, value == SQL_OPT_TRACE_ON)
+            return SQL_SUCCESS
+        }
+        let .Some(di) = st.dbc_slots.lookup(hdbc) else { return SQL_INVALID_HANDLE }
+        st.dbcs[di].diag.clear()
+        if value > SQL_OPT_TRACE_ON {
+            st.dbcs[di].diag.push(diag_new("HY024", 0i32, "Invalid attribute value"))
+            return SQL_ERROR
+        }
+        st.dbcs[di].trace_override = .Some(value == SQL_OPT_TRACE_ON)
+        return SQL_SUCCESS
+    }
+    if attribute == SQL_ATTR_TRACEFILE {
+        if value == 0u64 {
+            if hdbc != 0u64 {
+                let .Some(di) = st.dbc_slots.lookup(hdbc) else { return SQL_INVALID_HANDLE }
+                st.dbcs[di].diag.clear()
+                st.dbcs[di].diag.push(diag_new("HY009", 0i32, "Invalid use of null pointer"))
+            }
+            return SQL_ERROR
+        }
+        let path_str = if wide {
+            let clen = if str_len == SQL_NTS || str_len < 0i32 { SQL_NTS } else { str_len / 2i32 }
+            read_sql_str_w(value, clen)
+        } else {
+            read_sql_str_a(value, str_len)
+        }
+        if hdbc == 0u64 {
+            st.trace_file = move path_str
+            return SQL_SUCCESS
+        }
+        let .Some(di) = st.dbc_slots.lookup(hdbc) else { return SQL_INVALID_HANDLE }
+        st.dbcs[di].diag.clear()
+        st.dbcs[di].trace_file = .Some(move path_str)
+        return SQL_SUCCESS
+    }
+    let .Some(di) = st.dbc_slots.lookup(hdbc) else { return SQL_INVALID_HANDLE }
+    st.dbcs[di].diag.clear()
+    if attribute == SQL_ATTR_AUTOCOMMIT && value <= 1u64 {
+        if value == 1u64 && !st.dbcs[di].autocommit && st.dbcs[di].sqlite_db != 0u64 {
+            let db = st.dbcs[di].sqlite_db
+            if OdbcExtHost.sqlite_get_autocommit(db) == 0i32 {
+                let rc = OdbcExtHost.sqlite_exec(db, "COMMIT")
+                if rc != SQLITE_OK {
+                    st.dbcs[di].diag.push(database_error(db, "HY000", rc))
+                    return SQL_ERROR
+                }
+            }
+        }
+        st.dbcs[di].autocommit = value == 1u64
+        return SQL_SUCCESS
+    }
+    if attribute == SQL_ATTR_LOGIN_TIMEOUT && value <= std.u32.MAX.to_u64() {
+        st.dbcs[di].login_timeout = value
+        return SQL_SUCCESS
+    }
+    if attribute == SQL_ATTR_ACCESS_MODE && value <= 1u64 {
+        st.dbcs[di].access_mode = value
+        return SQL_SUCCESS
+    }
+    if attribute == SQL_ATTR_METADATA_ID && value <= 1u64 {
+        st.dbcs[di].metadata_id = value == 1u64
+        return SQL_SUCCESS
+    }
+    if attribute == SQL_ATTR_ACCESS_MODE || attribute == SQL_ATTR_LOGIN_TIMEOUT
+        || attribute == SQL_ATTR_AUTOCOMMIT || attribute == SQL_ATTR_METADATA_ID
+    {
+        st.dbcs[di].diag.push(diag_new("HY024", 0i32, "Invalid attribute value"))
+        return SQL_ERROR
+    }
+    st.dbcs[di].diag.push(diag_new("HY092", 0i32, "Unsupported connection attribute"))
+    SQL_ERROR
+}
+
+pub fn get_connect_attr_impl(
+    mut st: OdbcExtState,
+    hdbc: u64,
+    attribute: i32,
+    value: u64,
+    buf_len: i32,
+    str_len_ptr: u64,
+    wide: bool,
+) -> i16 needs { port_guest_mem.GuestMemSys } {
+    if attribute == SQL_ATTR_TRACE {
+        let enabled = if hdbc == 0u64 {
+            effective_process_trace(mut st)
+        } else {
+            let .Some(di) = st.dbc_slots.lookup(hdbc) else { return SQL_INVALID_HANDLE }
+            st.dbcs[di].diag.clear()
+            if st.dbcs[di].trace_override is .Some(ov) {
+                ov
+            } else {
+                effective_process_trace(mut st)
+            }
+        }
+        if value != 0u64 { let _ = wr_u32(value, if enabled { 1u32 } else { 0u32 }) }
+        if str_len_ptr != 0u64 { let _ = wr_i32(str_len_ptr, 4i32) }
+        return SQL_SUCCESS
+    }
+    if attribute == SQL_ATTR_TRACEFILE {
+        let path_str = if hdbc == 0u64 {
+            if buf_len < 0i32 { return SQL_ERROR }
+            st.trace_file.clone()
+        } else {
+            let .Some(di) = st.dbc_slots.lookup(hdbc) else { return SQL_INVALID_HANDLE }
+            st.dbcs[di].diag.clear()
+            if buf_len < 0i32 {
+                st.dbcs[di].diag.push(diag_new("HY090", 0i32, "Invalid string or buffer length"))
+                return SQL_ERROR
+            }
+            if st.dbcs[di].trace_file is .Some(tf) { tf.clone() } else { st.trace_file.clone() }
+        }
+        let (trunc, full_bytes) = if wide {
+            let (t, chars) = write_sql_str_w(path_str, value, buf_len / 2i32)
+            (t, chars * 2u64)
+        } else {
+            write_sql_str_a(path_str, value, buf_len)
+        }
+        if str_len_ptr != 0u64 { let _ = wr_i32(str_len_ptr, clamp_u64_to_i32(full_bytes)) }
+        if trunc && value != 0u64 {
+            if hdbc != 0u64 {
+                if st.dbc_slots.lookup(hdbc) is .Some(di) {
+                    st.dbcs[di].diag.push(diag_new("01004", 0i32, "String data, right truncated"))
+                }
+            }
+            return SQL_SUCCESS_WITH_INFO
+        }
+        return SQL_SUCCESS
+    }
+    let .Some(di) = st.dbc_slots.lookup(hdbc) else { return SQL_INVALID_HANDLE }
+    st.dbcs[di].diag.clear()
+    let out: u32 = if attribute == SQL_ATTR_AUTOCOMMIT {
+        if st.dbcs[di].autocommit { 1u32 } else { 0u32 }
+    } else if attribute == SQL_ATTR_LOGIN_TIMEOUT {
+        low_u32(st.dbcs[di].login_timeout)
+    } else if attribute == SQL_ATTR_ACCESS_MODE {
+        low_u32(st.dbcs[di].access_mode)
+    } else if attribute == SQL_ATTR_METADATA_ID {
+        if st.dbcs[di].metadata_id { 1u32 } else { 0u32 }
+    } else if attribute == SQL_ATTR_CONNECTION_DEAD {
+        if !st.dbcs[di].connected { 1u32 } else { 0u32 }
+    } else {
+        st.dbcs[di].diag.push(diag_new("HY092", 0i32, "Unsupported connection attribute"))
+        return SQL_ERROR
+    }
+    if value != 0u64 { let _ = wr_u32(value, out) }
+    if str_len_ptr != 0u64 { let _ = wr_i32(str_len_ptr, 4i32) }
+    SQL_SUCCESS
+}
+
+pub fn api_sql_set_stmt_attr(
+    mut st: OdbcExtState,
+    hstmt: u64,
+    attribute: i32,
+    value: u64,
+    _str_len: i32,
+) -> i16 {
+    let .Some(si) = st.stmt_slots.lookup(hstmt) else { return SQL_INVALID_HANDLE }
+    st.stmts[si].diag.clear()
+    if st.stmts[si].pending.is_some() {
+        return stmt_error(mut st.stmts[si], "HY010", "Parameter input is pending")
+    }
+    if attribute >= SQL_ATTR_APP_ROW_DESC && attribute <= SQL_ATTR_IMP_PARAM_DESC {
+        return desc_assign(mut st, hstmt, attribute, value)
+    }
+    if desc_valid_attribute(attribute) is .Err(code) {
+        return stmt_error(mut st.stmts[si], code, "Unsupported statement attribute")
+    }
+    if attribute == SQL_ROW_NUMBER {
+        return stmt_error(mut st.stmts[si], "HY092", "Read-only statement attribute")
+    }
+    if attribute == SQL_ATTR_ENABLE_AUTO_IPD && value != 0u64 {
+        return stmt_error(mut st.stmts[si], "HYC00", "Automatic parameter metadata is not supported")
+    }
+    if attribute == SQL_ATTR_METADATA_ID && value > 1u64 {
+        return stmt_error(mut st.stmts[si], "HY024", "Invalid metadata identifier flag")
+    }
+    if (attribute == SQL_ATTR_CURSOR_TYPE && value != 0u64 && value != 3u64)
+        || (attribute == SQL_ATTR_CONCURRENCY && value != 1u64)
+    {
+        return stmt_error(mut st.stmts[si], "HYC00", "Unsupported cursor option")
+    }
+    let raw = value
+    if attribute == SQL_ATTR_PARAMSET_SIZE && (raw == 0u64 || raw > MAX_ROWSET) {
+        return stmt_error(mut st.stmts[si], "HY024", "Invalid parameter set size")
+    }
+    if attribute == SQL_ATTR_RETRIEVE_DATA && raw > 1u64 {
+        return stmt_error(mut st.stmts[si], "HY024", "Invalid retrieve data mode")
+    }
+    if attribute == SQL_ATTR_USE_BOOKMARKS {
+        if !st.stmts[si].cols.is_empty() {
+            return stmt_error(mut st.stmts[si], "24000", "Cannot change bookmark mode with an open cursor")
+        }
+        if st.stmts[si].prepared_sql.is_some() {
+            return stmt_error(mut st.stmts[si], "HY011", "Set bookmark mode before preparing a statement")
+        }
+        if raw != 0u64 && raw != SQL_UB_VARIABLE {
+            return stmt_error(mut st.stmts[si], "HYC00", "Only variable-length bookmarks are supported")
+        }
+        if raw != 0u64 && st.stmts[si].attrs.lookup(SQL_ATTR_CURSOR_TYPE) == .Some(0u64) {
+            return stmt_error(mut st.stmts[si], "HYC00", "Bookmarks require a static cursor")
+        }
+    }
+    if attribute == SQL_ATTR_CURSOR_TYPE && raw == 0u64 && stmt_bookmarks_enabled(st.stmts[si]) {
+        return stmt_error(mut st.stmts[si], "HYC00", "Bookmarks require a static cursor")
+    }
+    let rc = SQL_SUCCESS
+    if attribute == SQL_ROWSET_SIZE || attribute == SQL_ATTR_ROW_ARRAY_SIZE {
+        if raw == 0u64 {
+            return stmt_error(mut st.stmts[si], "HY024", "Invalid row array size")
+        }
+        if raw > MAX_ROWSET {
+            st.stmts[si].diag.push(diag_new("01S02", 0i32, "Row array size reduced to driver limit"))
+            rc = SQL_SUCCESS_WITH_INFO
+            raw = MAX_ROWSET
+        }
+    }
+    if desc_header_for(attribute) is .Some((role, field)) {
+        let id = stmt_active_desc(st.stmts[si], role)
+        if desc_check_binding(mut st, hstmt, id) is .Err(erc) { return erc }
+        let .Some(xi) = st.desc_slots.lookup(id) else { return SQL_INVALID_HANDLE }
+        desc_data_set_header(mut st.descs[xi].data, field, raw)
+        return rc
+    }
+    st.stmts[si].attrs.insert(attribute, raw)
+    rc
+}
+
+pub fn api_sql_get_stmt_attr(
+    mut st: OdbcExtState,
+    hstmt: u64,
+    attribute: i32,
+    value: u64,
+    buf_len: i32,
+    str_len_ptr: u64,
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    let .Some(si) = st.stmt_slots.lookup(hstmt) else { return SQL_INVALID_HANDLE }
+    st.stmts[si].diag.clear()
+    if st.stmts[si].pending.is_some() {
+        return stmt_error(mut st.stmts[si], "HY010", "Parameter input is pending")
+    }
+    if desc_valid_attribute(attribute) is .Err(code) {
+        return stmt_error(mut st.stmts[si], code, "Unsupported statement attribute")
+    }
+    let v: u64 = if attribute == SQL_ATTR_CONCURRENCY {
+        1u64
+    } else if attribute == SQL_ROWSET_SIZE || attribute == SQL_ATTR_RETRIEVE_DATA {
+        st.stmts[si].attrs.lookup(attribute) ?? 1u64
+    } else if attribute >= SQL_ATTR_APP_ROW_DESC && attribute <= SQL_ATTR_IMP_PARAM_DESC {
+        stmt_active_desc(st.stmts[si], attribute)
+    } else if attribute == SQL_ATTR_CURSOR_TYPE {
+        st.stmts[si].attrs.lookup(attribute) ?? 3u64
+    } else if attribute == SQL_ROW_NUMBER {
+        let rc_cur = st.stmts[si].row_cursor
+        if rc_cur >= 0i64 && rc_cur.cast_unsigned() < st.stmts[si].rows.len() {
+            rc_cur.cast_unsigned() + 1u64
+        } else {
+            return stmt_error(mut st.stmts[si], "24000", "Cursor is not positioned on a row")
+        }
+    } else {
+        st.stmts[si].attrs.lookup(attribute) ?? 0u64
+    }
+    if desc_header_for(attribute) is .Some((role, field)) {
+        let id = stmt_active_desc(st.stmts[si], role)
+        let .Some(xi) = st.desc_slots.lookup(id) else { return SQL_INVALID_HANDLE }
+        v = desc_data_get_header(st.descs[xi].data, field)
+    }
+    let scalar = buf_len == 4i32
+        && (attribute == SQL_ATTR_CURSOR_TYPE || attribute == SQL_ATTR_CONCURRENCY || attribute == SQL_ATTR_METADATA_ID)
+    let width: u64 = if scalar { 4u64 } else { 8u64 }
+    if !mem_writable_opt(value, width) || !mem_writable_opt(str_len_ptr, 4u64) {
+        return stmt_error(mut st.stmts[si], "HY009", "Inaccessible statement attribute output")
+    }
+    if value != 0u64 {
+        if scalar { let _ = wr_u32(value, low_u32(v)) } else { let _ = wr_u64(value, v) }
+    }
+    if str_len_ptr != 0u64 { let _ = wr_i32(str_len_ptr, width.to_i32()) }
+    SQL_SUCCESS
+}
+
+pub fn api_sql_get_connect_option(
+    mut st: OdbcExtState,
+    hdbc: u64,
+    option: u16,
+    value: u64,
+    wide: bool,
+) -> i16 needs { port_guest_mem.GuestMemSys } {
+    let opt = option.to_i32()
+    let bl = if opt == SQL_ATTR_TRACEFILE {
+        if wide { SQL_MAX_OPTION_STRING_LENGTH * 2i32 } else { SQL_MAX_OPTION_STRING_LENGTH }
+    } else { 0i32 }
+    get_connect_attr_impl(mut st, hdbc, opt, value, bl, 0u64, wide)
+}
+
+pub fn api_sql_set_stmt_option(mut st: OdbcExtState, hstmt: u64, option: u16, value: u64) -> i16 {
+    let opt = option.to_i32()
+    if opt == SQL_MAX_ROWS || opt == SQL_ROWSET_SIZE
+        || opt == SQL_ATTR_RETRIEVE_DATA || opt == SQL_ATTR_USE_BOOKMARKS
+    {
+        return api_sql_set_stmt_attr(mut st, hstmt, opt, value, 0i32)
+    }
+    statement_error(mut st, hstmt, "HY092", "Unsupported statement option")
+}
+
+pub fn api_sql_get_stmt_option(
+    mut st: OdbcExtState,
+    hstmt: u64,
+    option: u16,
+    value: u64,
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    let opt = option.to_i32()
+    if opt == SQL_MAX_ROWS || opt == SQL_ROW_NUMBER || opt == SQL_ROWSET_SIZE
+        || opt == SQL_ATTR_RETRIEVE_DATA || opt == SQL_ATTR_USE_BOOKMARKS
+    {
+        return api_sql_get_stmt_attr(mut st, hstmt, opt, value, 0i32, 0u64)
+    }
+    statement_error(mut st, hstmt, "HY092", "Unsupported statement option")
+}

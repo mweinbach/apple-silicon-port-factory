@@ -1,0 +1,343 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/odbcbcp.rs, adapted from Wine 11.23
+// dlls/odbcbcp/ and Microsoft sqlncli.h / odbcss.h.
+// Copyright 1993-2026 the Wine project authors. See THIRD_PARTY_NOTICES.md and
+// LICENSE-LGPL-2.1.
+
+/// `odbcbcp.dll`: Microsoft SQL Server ODBC Bulk Copy Program (BCP) API (`28`
+/// exports, zero fixed ordinals).
+namespace win32_odbc_ext
+
+pub const BCP_FAIL: i32 = 0i32
+pub const BCP_SUCCEED: i32 = 1i32
+pub const BCP_DB_IN: i32 = 1i32
+pub const BCP_DB_OUT: i32 = 2i32
+
+priv const BCP_TOKENS: [(i32, str); 23] = [
+    (47i32, "char"),
+    (39i32, "varchar"),
+    (239i32, "nchar"),
+    (231i32, "nvarchar"),
+    (48i32, "tinyint"),
+    (52i32, "smallint"),
+    (56i32, "int"),
+    (127i32, "bigint"),
+    (38i32, "intn"),
+    (59i32, "real"),
+    (62i32, "float"),
+    (50i32, "bit"),
+    (35i32, "text"),
+    (34i32, "image"),
+    (45i32, "binary"),
+    (37i32, "varbinary"),
+    (61i32, "datetime"),
+    (58i32, "smalldatetime"),
+    (60i32, "money"),
+    (122i32, "smallmoney"),
+    (106i32, "decimal"),
+    (108i32, "numeric"),
+    (36i32, "uniqueidentifier"),
+]
+
+/// Populate the caller-owned `dbprtypeA`/`dbprtypeW` static string page.
+/// Returns total bytes written on success, or `0` on overflow.
+pub fn bcp_populate_str_page(mut st: OdbcExtState, base: u64, cap: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if cap < 8u64 { return 0u64 }
+    st.bcp_empty_w = base
+    let _ = wr_u16(base, 0u16)
+    st.bcp_empty_a = base + 2u64
+    let _ = wr_u8(base + 2u64, 0u8)
+    let off: u64 = 4u64
+    for i in 0u64..23u64 {
+        let pair = BCP_TOKENS[i]
+        let tok = pair.0
+        let name = pair.1
+        let a_bytes = str_to_bytes(name)
+        let a_need = a_bytes.len() + 1u64
+        if off + a_need > cap { return 0u64 }
+        let a_va = base + off
+        let _ = write_guest_bytes(a_va, a_bytes.view_of())
+        let _ = wr_u8(a_va + a_bytes.len(), 0u8)
+        st.bcp_str_a.insert(tok, a_va)
+        off += a_need
+        if (off & 1u64) != 0u64 {
+            off += 1u64
+        }
+        let w_bytes = str_to_utf16le_bytes(name)
+        let w_need = w_bytes.len() + 2u64
+        if off + w_need > cap { return 0u64 }
+        let w_va = base + off
+        let _ = write_guest_bytes(w_va, w_bytes.view_of())
+        let _ = wr_u16(w_va + w_bytes.len(), 0u16)
+        st.bcp_str_w.insert(tok, w_va)
+        off += w_need
+    }
+    off
+}
+
+pub fn api_bcp_lib_main(_hinst: u64, _reason: u32, _reserved: u64) -> i32 {
+    WIN32_TRUE
+}
+
+priv fn bcp_init_impl(
+    mut st: OdbcExtState,
+    hdbc: u64,
+    table: str,
+    move data_file: Option<str>,
+    move err_file: Option<str>,
+    direction: i32,
+) -> i32 {
+    if hdbc == 0u64 || table.is_empty() || (direction != BCP_DB_IN && direction != BCP_DB_OUT) {
+        return BCP_FAIL
+    }
+    let sess = BcpSession {
+        table: table.clone()
+        data_file: move data_file
+        err_file: move err_file
+        direction
+        column_count: 0i32
+        bindings: Map.new()
+        options: Map.new()
+        rows_sent: 0i32
+    }
+    st.bcp_sessions.insert(hdbc, move sess)
+    BCP_SUCCEED
+}
+
+pub fn api_bcp_init_w(
+    mut st: OdbcExtState,
+    hdbc: u64,
+    sz_table: u64,
+    sz_data_file: u64,
+    sz_error_file: u64,
+    direction: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    if hdbc == 0u64 || sz_table == 0u64 { return BCP_FAIL }
+    let table = read_wide_z(sz_table, 4096u64)
+    let df: Option<str> = if sz_data_file != 0u64 { .Some(read_wide_z(sz_data_file, 32768u64)) } else { .None }
+    let ef: Option<str> = if sz_error_file != 0u64 { .Some(read_wide_z(sz_error_file, 32768u64)) } else { .None }
+    bcp_init_impl(mut st, hdbc, table, move df, move ef, direction)
+}
+
+pub fn api_bcp_init_a(
+    mut st: OdbcExtState,
+    hdbc: u64,
+    sz_table: u64,
+    sz_data_file: u64,
+    sz_error_file: u64,
+    direction: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    if hdbc == 0u64 || sz_table == 0u64 { return BCP_FAIL }
+    let table = read_ansi_z(sz_table, 4096u64)
+    let df: Option<str> = if sz_data_file != 0u64 { .Some(read_ansi_z(sz_data_file, 32768u64)) } else { .None }
+    let ef: Option<str> = if sz_error_file != 0u64 { .Some(read_ansi_z(sz_error_file, 32768u64)) } else { .None }
+    bcp_init_impl(mut st, hdbc, table, move df, move ef, direction)
+}
+
+pub fn api_bcp_columns(mut st: OdbcExtState, hdbc: u64, n_columns: i32) -> i32 {
+    if hdbc == 0u64 || n_columns < 0i32 { return BCP_FAIL }
+    let .Some(sess) = st.bcp_sessions.remove(hdbc) else { return BCP_FAIL }
+    sess.column_count = n_columns
+    st.bcp_sessions.insert(hdbc, move sess)
+    BCP_SUCCEED
+}
+
+pub fn api_bcp_bind(
+    mut st: OdbcExtState,
+    hdbc: u64,
+    p_data: u64,
+    cb_indicator: i32,
+    cb_data: i32,
+    _p_term: u64,
+    _cb_term: i32,
+    e_data_type: i32,
+    idx_server_col: i32,
+) -> i32 {
+    if hdbc == 0u64 || idx_server_col <= 0i32 { return BCP_FAIL }
+    let .Some(sess) = st.bcp_sessions.remove(hdbc) else { return BCP_FAIL }
+    sess.bindings.insert(
+        idx_server_col,
+        BcpColBinding { data_ptr: p_data, prefix_len: cb_indicator, data_len: cb_data, col_type: e_data_type },
+    )
+    st.bcp_sessions.insert(hdbc, move sess)
+    BCP_SUCCEED
+}
+
+pub fn api_bcp_colptr(mut st: OdbcExtState, hdbc: u64, p_data: u64, idx_server_col: i32) -> i32 {
+    let .Some(sess) = st.bcp_sessions.remove(hdbc) else { return BCP_FAIL }
+    let ok = if sess.bindings.lookup(idx_server_col) is .Some(b) {
+        let updated = b
+        updated.data_ptr = p_data
+        sess.bindings.insert(idx_server_col, updated)
+        true
+    } else {
+        false
+    }
+    st.bcp_sessions.insert(hdbc, move sess)
+    if ok { BCP_SUCCEED } else { BCP_FAIL }
+}
+
+pub fn api_bcp_collen(mut st: OdbcExtState, hdbc: u64, cb_data: i32, idx_server_col: i32) -> i32 {
+    let .Some(sess) = st.bcp_sessions.remove(hdbc) else { return BCP_FAIL }
+    let ok = if sess.bindings.lookup(idx_server_col) is .Some(b) {
+        let updated = b
+        updated.data_len = cb_data
+        sess.bindings.insert(idx_server_col, updated)
+        true
+    } else {
+        false
+    }
+    st.bcp_sessions.insert(hdbc, move sess)
+    if ok { BCP_SUCCEED } else { BCP_FAIL }
+}
+
+pub fn api_bcp_colfmt(
+    mut st: OdbcExtState,
+    hdbc: u64,
+    idx_user_data_col: i32,
+    e_user_data_type: u8,
+    cb_indicator: i32,
+    cb_user_data: i32,
+    _p_term: u64,
+    _cb_term: i32,
+    idx_server_col: i32,
+) -> i32 {
+    if hdbc == 0u64 || idx_user_data_col <= 0i32 { return BCP_FAIL }
+    let .Some(sess) = st.bcp_sessions.remove(hdbc) else { return BCP_FAIL }
+    let key = max_i32(idx_server_col, idx_user_data_col)
+    sess.bindings.insert(
+        key,
+        BcpColBinding {
+            data_ptr: 0u64
+            prefix_len: cb_indicator
+            data_len: cb_user_data
+            col_type: e_user_data_type.to_i32()
+        },
+    )
+    st.bcp_sessions.insert(hdbc, move sess)
+    BCP_SUCCEED
+}
+
+pub fn api_bcp_getcolfmt(
+    st: OdbcExtState,
+    hdbc: u64,
+    field: i32,
+    property: i32,
+    p_value: u64,
+    cb_value: i32,
+    pcb_len: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sess) = st.bcp_sessions.get_view(hdbc) else { return BCP_FAIL }
+    let .Some(b) = sess.bindings.lookup(field) else { return BCP_FAIL }
+    let val: i32 = match property {
+        1i32 => b.col_type
+        2i32 => b.prefix_len
+        3i32 => b.data_len
+        _ => return BCP_FAIL
+    }
+    if p_value != 0u64 && cb_value >= 4i32 {
+        let _ = wr_i32(p_value, val)
+    }
+    if pcb_len != 0u64 {
+        let _ = wr_i32(pcb_len, 4i32)
+    }
+    BCP_SUCCEED
+}
+
+pub fn api_bcp_setcolfmt(
+    mut st: OdbcExtState,
+    hdbc: u64,
+    field: i32,
+    property: i32,
+    p_value: u64,
+    cb_value: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if p_value == 0u64 || cb_value < 4i32 { return BCP_FAIL }
+    let .Some(sess) = st.bcp_sessions.remove(hdbc) else { return BCP_FAIL }
+    let val = rd_i32(p_value) ?? 0i32
+    let b = sess.bindings.lookup(field) ?? BcpColBinding {}
+    let ok = true
+    match property {
+        1i32 => b.col_type = val
+        2i32 => b.prefix_len = val
+        3i32 => b.data_len = val
+        _ => ok = false
+    }
+    if ok {
+        sess.bindings.insert(field, b)
+    }
+    st.bcp_sessions.insert(hdbc, move sess)
+    if ok { BCP_SUCCEED } else { BCP_FAIL }
+}
+
+pub fn api_bcp_control(mut st: OdbcExtState, hdbc: u64, e_option: i32, i_value: u64) -> i32 {
+    let .Some(sess) = st.bcp_sessions.remove(hdbc) else { return BCP_FAIL }
+    sess.options.insert(e_option, i_value)
+    st.bcp_sessions.insert(hdbc, move sess)
+    BCP_SUCCEED
+}
+
+pub fn api_bcp_sendrow(mut st: OdbcExtState, hdbc: u64) -> i32 {
+    let .Some(sess) = st.bcp_sessions.remove(hdbc) else { return BCP_FAIL }
+    let ok = sess.direction == BCP_DB_IN && sess.data_file.is_none()
+    if ok {
+        sess.rows_sent += 1i32
+    }
+    st.bcp_sessions.insert(hdbc, move sess)
+    if ok { BCP_SUCCEED } else { BCP_FAIL }
+}
+
+pub fn api_bcp_batch(mut st: OdbcExtState, hdbc: u64) -> i32 {
+    let .Some(sess) = st.bcp_sessions.remove(hdbc) else { return -1i32 }
+    let n = sess.rows_sent
+    sess.rows_sent = 0i32
+    st.bcp_sessions.insert(hdbc, move sess)
+    n
+}
+
+pub fn api_bcp_done(mut st: OdbcExtState, hdbc: u64) -> i32 {
+    let .Some(sess) = st.bcp_sessions.remove(hdbc) else { return -1i32 }
+    sess.rows_sent
+}
+
+pub fn api_bcp_exec(st: OdbcExtState, hdbc: u64, pn_rows: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pn_rows != 0u64 {
+        let _ = wr_i64(pn_rows, 0i64)
+    }
+    if !st.bcp_sessions.contains(hdbc) { return BCP_FAIL }
+    BCP_FAIL
+}
+
+pub fn api_bcp_moretext(_hdbc: u64, _cb_data: i32, _p_data: u64) -> i32 { BCP_FAIL }
+pub fn api_bcp_readfmt_a(_hdbc: u64, _sz_fmt: u64) -> i32 { BCP_FAIL }
+pub fn api_bcp_readfmt_w(_hdbc: u64, _sz_fmt: u64) -> i32 { BCP_FAIL }
+pub fn api_bcp_writefmt_a(_hdbc: u64, _sz_fmt: u64) -> i32 { BCP_FAIL }
+pub fn api_bcp_writefmt_w(_hdbc: u64, _sz_fmt: u64) -> i32 { BCP_FAIL }
+
+pub fn api_dbprtype_a(mut st: OdbcExtState, token: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_bcp_str_page(mut st) { return 0u64 }
+    st.bcp_str_a.lookup(token) ?? st.bcp_empty_a
+}
+
+pub fn api_dbprtype_w(mut st: OdbcExtState, token: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_bcp_str_page(mut st) { return 0u64 }
+    st.bcp_str_w.lookup(token) ?? st.bcp_empty_w
+}
+
+pub fn api_sql_init_enum_servers(_server: u64, _instance: u64) -> u64 { 0u64 }
+
+pub fn api_sql_get_next_enumeration(
+    _henum: u64,
+    _prg_data: u64,
+    pi_len: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pi_len != 0u64 {
+        let _ = wr_i32(pi_len, 0i32)
+    }
+    2i32
+}
+
+pub fn api_sql_close_enum_servers(_henum: u64) {}
+pub fn api_sql_linked_catalogs_a(_hstmt: u64, _server: u64, _cb_server: i16) -> i16 { SQL_ERROR }
+pub fn api_sql_linked_catalogs_w(_hstmt: u64, _server: u64, _cb_server: i16) -> i16 { SQL_ERROR }
+pub fn api_sql_linked_servers(_hstmt: u64) -> i16 { SQL_ERROR }

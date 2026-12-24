@@ -1,0 +1,1250 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/odbccp32.rs, adapted from Wine 11.23 /
+// 12.0-rc2 dlls/odbccp32/odbccp32.c and include/odbcinst.h.
+// Copyright 2005 Mike McCormack for CodeWeavers, 2005 Hans Leidekker, and
+// 2007 Bill Medland. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `odbccp32.dll`: ODBC Installer and Data Source Configuration API (`53` core
+/// exports plus `3` retail UI helpers in `odbccp32_retail.blood` = `56`).
+namespace win32_odbc_ext
+
+priv const MAX_INSTALLER_ERRORS: u64 = 8u64
+priv const POOLING_SECTION: str = "ODBC Connection Pooling"
+priv const RETRY_WAIT: str = "Retry Wait"
+priv const DEFAULT_RETRY_WAIT: u32 = 120u32
+priv const CREATE_DS_INFO_W_SIZE: u32 = 560u32
+
+// ---------------------------------------------------------------------------
+// In-memory ODBC.INI / ODBCINST.INI profile state (sorted deterministic lookup)
+// ---------------------------------------------------------------------------
+
+pub fn norm_ini_name(name: str) -> str {
+    let trimmed = name.trim()
+    if trimmed.is_empty() { "ODBC.INI" } else { to_ascii_upper(trimmed) }
+}
+
+pub fn cfg_find_file_idx(cfg: OdbcConfigState, upper: str) -> Option<u64> {
+    for i in 0u64..cfg.files.len() {
+        if cfg.files[i].name_upper == upper { return .Some(i) }
+    }
+    .None
+}
+
+pub fn cfg_find_sec_idx(secs: [IniSection], section: str) -> Option<u64> {
+    for i in 0u64..secs.len() {
+        if ascii_eq_ci(secs[i].name, section) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn cfg_find_sec_idx_exact(secs: [IniSection], section: str) -> Option<u64> {
+    for i in 0u64..secs.len() {
+        if secs[i].name == section { return .Some(i) }
+    }
+    .None
+}
+
+pub fn cfg_find_entry_idx(entries: [IniEntry], key: str) -> Option<u64> {
+    for i in 0u64..entries.len() {
+        if ascii_eq_ci(entries[i].key, key) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn remove_sec_at(mut secs: Vec<IniSection>, idx: u64) {
+    let next: Vec<IniSection> = Vec.with_capacity(sat_sub_u64(secs.len(), 1u64))
+    for i in 0u64..secs.len() {
+        if i != idx {
+            let es: Vec<IniEntry> = Vec.with_capacity(secs[i].entries.len())
+            for j in 0u64..secs[i].entries.len() {
+                es.push(IniEntry { key: secs[i].entries[j].key.clone(), value: secs[i].entries[j].value.clone() })
+            }
+            next.push(IniSection { name: secs[i].name.clone(), entries: move es })
+        }
+    }
+    secs = move next
+}
+
+priv fn remove_entry_at(mut entries: Vec<IniEntry>, idx: u64) {
+    let next: Vec<IniEntry> = Vec.with_capacity(sat_sub_u64(entries.len(), 1u64))
+    for i in 0u64..entries.len() {
+        if i != idx {
+            next.push(IniEntry { key: entries[i].key.clone(), value: entries[i].value.clone() })
+        }
+    }
+    entries = move next
+}
+
+pub fn cfg_write_profile(
+    mut cfg: OdbcConfigState,
+    file_upper: str,
+    section: str,
+    entry: Option<str>,
+    value: Option<str>,
+) {
+    let fidx: u64 = if cfg_find_file_idx(cfg, file_upper) is .Some(i) {
+        i
+    } else {
+        if entry.is_none() || value.is_none() { return }
+        let idx = cfg.files.len()
+        cfg.files.push(IniFile { name_upper: file_upper.clone(), sections: Vec.new() })
+        idx
+    }
+    let .Some(entry_name) = entry else {
+        if cfg_find_sec_idx(cfg.files[fidx].sections.view_of(), section) is .Some(sidx) {
+            remove_sec_at(mut cfg.files[fidx].sections, sidx)
+        }
+        return
+    }
+    let sidx: u64 = if cfg_find_sec_idx(cfg.files[fidx].sections.view_of(), section) is .Some(i) {
+        i
+    } else {
+        if value.is_none() { return }
+        let idx = cfg.files[fidx].sections.len()
+        cfg.files[fidx].sections.push(IniSection { name: section.clone(), entries: Vec.new() })
+        idx
+    }
+    if value is .Some(val) {
+        if cfg_find_entry_idx(cfg.files[fidx].sections[sidx].entries.view_of(), entry_name) is .Some(eidx) {
+            cfg.files[fidx].sections[sidx].entries[eidx].value = val.clone()
+        } else {
+            cfg.files[fidx].sections[sidx].entries.push(IniEntry {
+                key: entry_name.clone()
+                value: val.clone()
+            })
+        }
+    } else {
+        if cfg_find_entry_idx(cfg.files[fidx].sections[sidx].entries.view_of(), entry_name) is .Some(eidx) {
+            remove_entry_at(mut cfg.files[fidx].sections[sidx].entries, eidx)
+        }
+    }
+}
+
+pub fn cfg_seed_defaults(mut cfg: OdbcConfigState) {
+    cfg.driver_usage.insert(BUILTIN_SQLITE_DRIVER.clone(), 1u32)
+    cfg_write_profile(mut cfg, "ODBCINST.INI", POOLING_SECTION, .Some(RETRY_WAIT), .Some("120"))
+    cfg_write_profile(mut cfg, "ODBCINST.INI", "ODBC Drivers", .Some(BUILTIN_SQLITE_DRIVER), .Some("Installed"))
+    cfg_write_profile(mut cfg, "ODBCINST.INI", BUILTIN_SQLITE_DRIVER, .Some("Driver"), .Some("winsqlite3.dll"))
+    cfg_write_profile(
+        mut cfg,
+        "ODBCINST.INI",
+        BUILTIN_SQLITE_DRIVER,
+        .Some("Description"),
+        .Some("Built-in SQLite3 ODBC Driver"),
+    )
+}
+
+pub fn cfg_clear_errors(mut cfg: OdbcConfigState) {
+    cfg.errors.clear()
+}
+
+pub fn cfg_push_error(mut cfg: OdbcConfigState, code: u32, msg: str) {
+    if cfg.errors.len() < MAX_INSTALLER_ERRORS {
+        cfg.errors.push(InstallerError { code, message: msg.clone() })
+    }
+}
+
+pub fn cfg_get_value_ci(cfg: OdbcConfigState, file_upper: str, section: str, entry: str) -> Option<str> {
+    let .Some(fi) = cfg_find_file_idx(cfg, file_upper) else { return .None }
+    let .Some(si) = cfg_find_sec_idx(cfg.files[fi].sections.view_of(), section) else { return .None }
+    let .Some(ei) = cfg_find_entry_idx(cfg.files[fi].sections[si].entries.view_of(), entry) else { return .None }
+    .Some(cfg.files[fi].sections[si].entries[ei].value.clone())
+}
+
+pub fn cfg_section_entries_sorted(cfg: OdbcConfigState, file_upper: str, section: str, exact_sec: bool) -> Vec<(str, str)> {
+    let .Some(fi) = cfg_find_file_idx(cfg, file_upper) else { return Vec.new() }
+    let sopt = if exact_sec {
+        cfg_find_sec_idx_exact(cfg.files[fi].sections.view_of(), section)
+    } else {
+        cfg_find_sec_idx(cfg.files[fi].sections.view_of(), section)
+    }
+    let .Some(si) = sopt else { return Vec.new() }
+    let keys: Vec<str> = Vec.with_capacity(cfg.files[fi].sections[si].entries.len())
+    for i in 0u64..cfg.files[fi].sections[si].entries.len() {
+        keys.push(cfg.files[fi].sections[si].entries[i].key.clone())
+    }
+    keys = sort_strs(move keys)
+    let out: Vec<(str, str)> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        for j in 0u64..cfg.files[fi].sections[si].entries.len() {
+            if cfg.files[fi].sections[si].entries[j].key == k {
+                out.push((k.clone(), cfg.files[fi].sections[si].entries[j].value.clone()))
+                break
+            }
+        }
+    }
+    move out
+}
+
+pub fn cfg_section_keys_sorted(cfg: OdbcConfigState, file_upper: str, section: str) -> Vec<str> {
+    let pairs = cfg_section_entries_sorted(cfg, file_upper, section, false)
+    let out: Vec<str> = Vec.with_capacity(pairs.len())
+    for i in 0u64..pairs.len() {
+        out.push(pairs[i].0.clone())
+    }
+    move out
+}
+
+pub fn cfg_retry_wait_seconds(cfg: OdbcConfigState) -> u32 {
+    let .Some(s) = cfg_get_value_ci(cfg, "ODBCINST.INI", POOLING_SECTION, RETRY_WAIT) else {
+        return DEFAULT_RETRY_WAIT
+    }
+    let .Some(v) = parse_u64_strict_dec(s.trim()) else { return DEFAULT_RETRY_WAIT }
+    if v > std.u32.MAX.to_u64() { DEFAULT_RETRY_WAIT } else { v.to_u32() }
+}
+
+pub fn cfg_set_retry_wait_seconds(mut cfg: OdbcConfigState, seconds: u32) {
+    cfg_write_profile(mut cfg, "ODBCINST.INI", POOLING_SECTION, .Some(RETRY_WAIT), .Some(format_u64_dec(seconds.to_u64())))
+}
+
+pub fn cfg_list_installed_drivers(cfg: OdbcConfigState) -> Vec<(str, str)> {
+    let drivers = cfg_section_entries_sorted(cfg, "ODBCINST.INI", "ODBC Drivers", true)
+    let out: Vec<(str, str)> = Vec.new()
+    for i in 0u64..drivers.len() {
+        let name = drivers[i].0
+        let status = drivers[i].1
+        if !ascii_eq_ci(status, "Installed") { continue }
+        let sec = cfg_section_entries_sorted(cfg, "ODBCINST.INI", name, true)
+        let buf = std.bytes.Bytes.new()
+        for j in 0u64..sec.len() {
+            if j > 0u64 { buf.push_byte(0u8) }
+            buf.push_str(sec[j].0)
+            buf.push_byte(0x3Du8)
+            buf.push_str(sec[j].1)
+        }
+        let attrs = (try buf.to_str()).ok() ?? ""
+        out.push((name.clone(), move attrs))
+    }
+    move out
+}
+
+pub fn cfg_list_data_sources(cfg: OdbcConfigState) -> Vec<(str, str)> {
+    cfg_section_entries_sorted(cfg, "ODBC.INI", "ODBC Data Sources", true)
+}
+
+pub fn cfg_lookup_dsn_props(cfg: OdbcConfigState, dsn: str) -> Option<Map<str, str>> {
+    let .Some(fi) = cfg_find_file_idx(cfg, "ODBC.INI") else { return .None }
+    let props: Map<str, str> = Map.new()
+    if cfg_find_sec_idx(cfg.files[fi].sections.view_of(), dsn) is .Some(si) {
+        let es = cfg.files[fi].sections[si].entries
+        for i in 0u64..es.len() {
+            props.insert(es[i].key.clone(), es[i].value.clone())
+        }
+    }
+    if cfg_find_sec_idx_exact(cfg.files[fi].sections.view_of(), "ODBC Data Sources") is .Some(di) {
+        if cfg_find_entry_idx(cfg.files[fi].sections[di].entries.view_of(), dsn) is .Some(ei) {
+            let drv = cfg.files[fi].sections[di].entries[ei].value
+            if !props.contains("Driver") {
+                props.insert("Driver", drv.clone())
+            }
+            return .Some(move props)
+        }
+    }
+    if props.is_empty() { .None } else { .Some(move props) }
+}
+
+pub fn cfg_lookup_file_dsn_props(cfg: OdbcConfigState, file_dsn: str) -> Option<Map<str, str>> {
+    let key = norm_ini_name(file_dsn)
+    let fopt = cfg_find_file_idx(cfg, key)
+    let fidx_opt: Option<u64> = if fopt.is_some() {
+        fopt
+    } else if !key.ends_with(".DSN") {
+        cfg_find_file_idx(cfg, "$key.DSN")
+    } else {
+        .None
+    }
+    let .Some(fi) = fidx_opt else {
+        return .None
+    }
+    let .Some(si) = cfg_find_sec_idx(cfg.files[fi].sections.view_of(), "ODBC") else { return .None }
+    let props: Map<str, str> = Map.new()
+    let es = cfg.files[fi].sections[si].entries
+    for i in 0u64..es.len() {
+        props.insert(es[i].key.clone(), es[i].value.clone())
+    }
+    .Some(move props)
+}
+
+pub fn cfg_installed_driver_names(cfg: OdbcConfigState) -> Vec<str> {
+    let drivers = cfg_section_entries_sorted(cfg, "ODBCINST.INI", "ODBC Drivers", true)
+    let out: Vec<str> = Vec.new()
+    for i in 0u64..drivers.len() {
+        if ascii_eq_ci(drivers[i].1, "Installed") {
+            out.push(drivers[i].0.clone())
+        }
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Validation & multistring helpers
+// ---------------------------------------------------------------------------
+
+pub fn is_valid_dsn_str(dsn: str) -> bool {
+    if dsn.is_empty() || utf16_unit_len(dsn) > 32u64 { return false }
+    for i in 0u64..dsn.len() {
+        let b = dsn.byte(i)
+        if b == 0x5Bu8 || b == 0x5Du8 || b == 0x7Bu8 || b == 0x7Du8 || b == 0x28u8 || b == 0x29u8
+            || b == 0x2Cu8 || b == 0x3Bu8 || b == 0x3Fu8 || b == 0x2Au8 || b == 0x3Du8
+            || b == 0x21u8 || b == 0x40u8 || b == 0x5Cu8
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn write_multistring_a(items: [str], buf: u64, cap: u16, out_len: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.Bytes.new()
+    for i in 0u64..items.len() {
+        raw.push_str(items[i])
+        raw.push_byte(0u8)
+    }
+    raw.push_byte(0u8)
+    let rlen = raw.len()
+    let cap_u = cap.to_u64()
+    if out_len != 0u64 {
+        let _ = wr_u16(out_len, min_u64(rlen, cap_u).to_u16())
+    }
+    if buf == 0u64 || cap == 0u16 { return WIN32_TRUE }
+    let view = raw.view_of()
+    if rlen <= cap_u {
+        let _ = write_guest_bytes(buf, view)
+    } else {
+        let n = sat_sub_u64(cap_u, 2u64)
+        if n > 0u64 {
+            let _ = write_guest_bytes(buf, view[0u64..n])
+        }
+        if cap_u >= 2u64 {
+            let _ = wr_u8(buf + n, 0u8)
+            let _ = wr_u8(buf + n + 1u64, 0u8)
+        } else if cap_u == 1u64 {
+            let _ = wr_u8(buf, 0u8)
+        }
+    }
+    WIN32_TRUE
+}
+
+priv fn write_multistring_w(items: [str], buf: u64, cap: u16, out_len: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let units: Vec<u16> = Vec.new()
+    for i in 0u64..items.len() {
+        let u = str_to_utf16(items[i])
+        for j in 0u64..u.len() {
+            units.push(u[j])
+        }
+        units.push(0u16)
+    }
+    units.push(0u16)
+    let rlen = units.len()
+    let cap_u = cap.to_u64()
+    if out_len != 0u64 {
+        let _ = wr_u16(out_len, min_u64(rlen, cap_u).to_u16())
+    }
+    if buf == 0u64 || cap == 0u16 { return WIN32_TRUE }
+    let copy_n = if rlen <= cap_u { rlen } else { sat_sub_u64(cap_u, 2u64) }
+    if copy_n > 0u64 {
+        let raw = u16_slice_to_le_bytes(units.view_of()[0u64..copy_n])
+        let _ = write_guest_bytes(buf, raw.view_of())
+    }
+    if rlen > cap_u {
+        if cap_u >= 2u64 {
+            let _ = wr_u16(buf + copy_n * 2u64, 0u16)
+            let _ = wr_u16(buf + (copy_n + 1u64) * 2u64, 0u16)
+        } else if cap_u == 1u64 {
+            let _ = wr_u16(buf, 0u16)
+        }
+    }
+    WIN32_TRUE
+}
+
+priv fn parse_double_nul_a(p: u64) -> Vec<(str, str)> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    let out: Vec<(str, str)> = Vec.new()
+    if p == 0u64 { return move out }
+    let off: u64 = 0u64
+    let guard: u64 = 0u64
+    while guard < 4096u64 {
+        guard += 1u64
+        let bytes: Vec<u8> = Vec.new()
+        while bytes.len() <= 65536u64 {
+            let .Some(cur) = checked_add64(p, off) else { break }
+            if mem_inaccessible(cur, 1u64, false) { break }
+            let .Some(b) = rd_u8(cur) else { break }
+            off += 1u64
+            if b == 0u8 { break }
+            bytes.push(b)
+        }
+        if bytes.is_empty() { break }
+        let s = utf8_lossy(bytes.view_of())
+        if split_once_byte(s, 0x3Du8) is .Some((k, v)) {
+            out.push((k.trim(), v.trim()))
+        } else {
+            out.push((s.trim(), ""))
+        }
+    }
+    move out
+}
+
+priv fn parse_double_nul_w(p: u64) -> Vec<(str, str)> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    let out: Vec<(str, str)> = Vec.new()
+    if p == 0u64 { return move out }
+    let off: u64 = 0u64
+    let guard: u64 = 0u64
+    while guard < 4096u64 {
+        guard += 1u64
+        let units: Vec<u16> = Vec.new()
+        while units.len() <= 65536u64 {
+            let .Some(boff) = checked_mul64(off, 2u64) else { break }
+            let .Some(cur) = checked_add64(p, boff) else { break }
+            if mem_inaccessible(cur, 2u64, false) { break }
+            let .Some(u) = rd_u16(cur) else { break }
+            off += 1u64
+            if u == 0u16 { break }
+            units.push(u)
+        }
+        if units.is_empty() { break }
+        let s = utf16_lossy(units.view_of())
+        if split_once_byte(s, 0x3Du8) is .Some((k, v)) {
+            out.push((k.trim(), v.trim()))
+        } else {
+            out.push((s.trim(), ""))
+        }
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Exported ODBC Installer functions (`odbccp32.dll`)
+// ---------------------------------------------------------------------------
+
+pub fn api_sql_installer_error_w(
+    st: OdbcExtState,
+    i_error: u16,
+    pf_code: u64,
+    lpsz_msg: u64,
+    cb_max: u16,
+    pcb_msg: u64,
+) -> i16 needs { port_guest_mem.GuestMemSys } {
+    if i_error == 0u16 { return SQL_ERROR }
+    let idx = (i_error - 1u16).to_u64()
+    if idx >= st.config.errors.len() {
+        if pcb_msg != 0u64 { let _ = wr_u16(pcb_msg, 0u16) }
+        if lpsz_msg != 0u64 && cb_max != 0u16 { let _ = wr_u16(lpsz_msg, 0u16) }
+        return SQL_NO_DATA
+    }
+    let code = st.config.errors[idx].code
+    let msg = st.config.errors[idx].message.clone()
+    if pf_code != 0u64 { let _ = wr_u32(pf_code, code) }
+    let units = str_to_utf16(msg)
+    if pcb_msg != 0u64 { let _ = wr_u16(pcb_msg, clamp_u64_to_u16(units.len())) }
+    if lpsz_msg == 0u64 || cb_max == 0u16 { return SQL_SUCCESS_WITH_INFO }
+    let cap = cb_max.to_u64()
+    let truncated = units.len() >= cap
+    let copy_n = min_u64(units.len(), cap - 1u64)
+    if copy_n > 0u64 {
+        let raw = u16_slice_to_le_bytes(units.view_of()[0u64..copy_n])
+        let _ = write_guest_bytes(lpsz_msg, raw.view_of())
+    }
+    let _ = wr_u16(lpsz_msg + copy_n * 2u64, 0u16)
+    if truncated { SQL_SUCCESS_WITH_INFO } else { SQL_SUCCESS }
+}
+
+pub fn api_sql_installer_error_a(
+    st: OdbcExtState,
+    i_error: u16,
+    pf_code: u64,
+    lpsz_msg: u64,
+    cb_max: u16,
+    pcb_msg: u64,
+) -> i16 needs { port_guest_mem.GuestMemSys } {
+    if i_error == 0u16 { return SQL_ERROR }
+    let idx = (i_error - 1u16).to_u64()
+    if idx >= st.config.errors.len() {
+        if pcb_msg != 0u64 { let _ = wr_u16(pcb_msg, 0u16) }
+        if lpsz_msg != 0u64 && cb_max != 0u16 { let _ = wr_u8(lpsz_msg, 0u8) }
+        return SQL_NO_DATA
+    }
+    let code = st.config.errors[idx].code
+    let bytes = str_to_bytes(st.config.errors[idx].message)
+    if pf_code != 0u64 { let _ = wr_u32(pf_code, code) }
+    if pcb_msg != 0u64 { let _ = wr_u16(pcb_msg, clamp_u64_to_u16(bytes.len())) }
+    if lpsz_msg == 0u64 || cb_max == 0u16 { return SQL_SUCCESS_WITH_INFO }
+    let cap = cb_max.to_u64()
+    let truncated = bytes.len() >= cap
+    let copy_n = min_u64(bytes.len(), cap - 1u64)
+    if copy_n > 0u64 {
+        let _ = write_guest_bytes(lpsz_msg, bytes.view_of()[0u64..copy_n])
+    }
+    let _ = wr_u8(lpsz_msg + copy_n, 0u8)
+    if truncated { SQL_SUCCESS_WITH_INFO } else { SQL_SUCCESS }
+}
+
+pub fn api_sql_post_installer_error_w(
+    mut st: OdbcExtState,
+    code: u32,
+    sz_msg: u64,
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    let msg = if sz_msg == 0u64 { "" } else { read_wide_z(sz_msg, 4096u64) }
+    if st.config.errors.len() == MAX_INSTALLER_ERRORS { return SQL_SUCCESS_WITH_INFO }
+    cfg_push_error(mut st.config, code, msg)
+    SQL_SUCCESS
+}
+
+pub fn api_sql_post_installer_error_a(
+    mut st: OdbcExtState,
+    code: u32,
+    sz_msg: u64,
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    let msg = if sz_msg == 0u64 { "" } else { read_ansi_z(sz_msg, 4096u64) }
+    if st.config.errors.len() == MAX_INSTALLER_ERRORS { return SQL_SUCCESS_WITH_INFO }
+    cfg_push_error(mut st.config, code, msg)
+    SQL_SUCCESS
+}
+
+pub fn api_sql_get_config_mode(mut st: OdbcExtState, pw_mode: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    cfg_clear_errors(mut st.config)
+    if pw_mode != 0u64 { let _ = wr_u16(pw_mode, st.config.config_mode) }
+    WIN32_TRUE
+}
+
+pub fn api_sql_set_config_mode(mut st: OdbcExtState, mode: u16) -> i32 {
+    cfg_clear_errors(mut st.config)
+    if mode == ODBC_BOTH_DSN || mode == ODBC_USER_DSN || mode == ODBC_SYSTEM_DSN {
+        st.config.config_mode = mode
+        return WIN32_TRUE
+    }
+    cfg_push_error(mut st.config, ODBC_ERROR_INVALID_PARAM_SEQUENCE, "Invalid config mode")
+    WIN32_FALSE
+}
+
+pub fn api_sql_valid_dsn_a(mut st: OdbcExtState, lpsz_dsn: u64) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    cfg_clear_errors(mut st.config)
+    if lpsz_dsn == 0u64 { return WIN32_FALSE }
+    let bytes = read_ansi_bytes_z(lpsz_dsn, 33u64)
+    if bytes.len() <= 32u64 && is_valid_dsn_str(utf8_lossy(bytes.view_of())) { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+pub fn api_sql_valid_dsn_w(mut st: OdbcExtState, lpsz_dsn: u64) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    cfg_clear_errors(mut st.config)
+    if lpsz_dsn == 0u64 { return WIN32_FALSE }
+    let s = read_wide_z(lpsz_dsn, 33u64)
+    if is_valid_dsn_str(s) { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+pub fn api_sql_get_installed_drivers_a(
+    mut st: OdbcExtState,
+    buf: u64,
+    cb_max: u16,
+    pcb_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    cfg_clear_errors(mut st.config)
+    if buf == 0u64 || cb_max == 0u16 {
+        cfg_push_error(mut st.config, ODBC_ERROR_INVALID_BUFF_LEN, "Invalid buffer length")
+        return WIN32_FALSE
+    }
+    let names = cfg_installed_driver_names(st.config)
+    write_multistring_a(names.view_of(), buf, cb_max, pcb_out)
+}
+
+pub fn api_sql_get_installed_drivers_w(
+    mut st: OdbcExtState,
+    buf: u64,
+    cb_max: u16,
+    pcb_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    cfg_clear_errors(mut st.config)
+    if buf == 0u64 || cb_max == 0u16 {
+        cfg_push_error(mut st.config, ODBC_ERROR_INVALID_BUFF_LEN, "Invalid buffer length")
+        return WIN32_FALSE
+    }
+    let names = cfg_installed_driver_names(st.config)
+    write_multistring_w(names.view_of(), buf, cb_max, pcb_out)
+}
+
+pub fn api_sql_write_private_profile_string_a(
+    mut st: OdbcExtState,
+    lpsz_sec: u64,
+    lpsz_entry: u64,
+    lpsz_val: u64,
+    lpsz_file: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    cfg_clear_errors(mut st.config)
+    if lpsz_sec == 0u64 {
+        cfg_push_error(mut st.config, ODBC_ERROR_INVALID_STR, "NULL section")
+        return WIN32_FALSE
+    }
+    let sec = read_ansi_z(lpsz_sec, 1024u64)
+    let file = if lpsz_file == 0u64 { "ODBC.INI" } else { norm_ini_name(read_ansi_z(lpsz_file, 4096u64)) }
+    let entry: Option<str> = if lpsz_entry != 0u64 { .Some(read_ansi_z(lpsz_entry, 1024u64)) } else { .None }
+    let val: Option<str> = if entry.is_some() && lpsz_val != 0u64 { .Some(read_ansi_z(lpsz_val, 65536u64)) } else { .None }
+    cfg_write_profile(mut st.config, file, sec, entry, val)
+    WIN32_TRUE
+}
+
+pub fn api_sql_write_private_profile_string_w(
+    mut st: OdbcExtState,
+    lpsz_sec: u64,
+    lpsz_entry: u64,
+    lpsz_val: u64,
+    lpsz_file: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    cfg_clear_errors(mut st.config)
+    if lpsz_sec == 0u64 {
+        cfg_push_error(mut st.config, ODBC_ERROR_INVALID_STR, "NULL section")
+        return WIN32_FALSE
+    }
+    let sec = read_wide_z(lpsz_sec, 1024u64)
+    let file = if lpsz_file == 0u64 { "ODBC.INI" } else { norm_ini_name(read_wide_z(lpsz_file, 4096u64)) }
+    let entry: Option<str> = if lpsz_entry != 0u64 { .Some(read_wide_z(lpsz_entry, 1024u64)) } else { .None }
+    let val: Option<str> = if entry.is_some() && lpsz_val != 0u64 { .Some(read_wide_z(lpsz_val, 65536u64)) } else { .None }
+    cfg_write_profile(mut st.config, file, sec, entry, val)
+    WIN32_TRUE
+}
+
+priv enum ProfileQuery {
+    List(Vec<str>)
+    Single(str)
+}
+
+priv fn query_private_profile(
+    cfg: OdbcConfigState,
+    sec: Option<str>,
+    entry: Option<str>,
+    default_val: str,
+    filename: str,
+) -> ProfileQuery {
+    let file = norm_ini_name(filename)
+    let .Some(fi) = cfg_find_file_idx(cfg, file) else {
+        if sec.is_some() && entry.is_some() { return .Single(default_val.clone()) }
+        return .List(Vec.new())
+    }
+    let .Some(sec_name) = sec else {
+        let names: Vec<str> = Vec.with_capacity(cfg.files[fi].sections.len())
+        for i in 0u64..cfg.files[fi].sections.len() {
+            names.push(cfg.files[fi].sections[i].name.clone())
+        }
+        return .List(sort_strs(move names))
+    }
+    let .Some(si) = cfg_find_sec_idx(cfg.files[fi].sections.view_of(), sec_name) else {
+        if entry.is_some() { return .Single(default_val.clone()) }
+        return .List(Vec.new())
+    }
+    let .Some(entry_name) = entry else {
+        let keys: Vec<str> = Vec.with_capacity(cfg.files[fi].sections[si].entries.len())
+        for i in 0u64..cfg.files[fi].sections[si].entries.len() {
+            keys.push(cfg.files[fi].sections[si].entries[i].key.clone())
+        }
+        return .List(sort_strs(move keys))
+    }
+    if cfg_find_entry_idx(cfg.files[fi].sections[si].entries.view_of(), entry_name) is .Some(ei) {
+        return .Single(cfg.files[fi].sections[si].entries[ei].value.clone())
+    }
+    .Single(default_val.clone())
+}
+
+priv fn write_profile_result_a(
+    mut st: OdbcExtState,
+    res: ProfileQuery,
+    ret_buf: u64,
+    cb_ret: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    match res {
+        .List(list) => {
+            let cap_u = min_i32(cb_ret, std.u16.MAX.to_i32()).cast_unsigned().to_u16()
+            let scratch = ensure_scratch_page(mut st)
+            let _ = write_multistring_a(list.view_of(), ret_buf, cap_u, scratch)
+            let out_len = if scratch != 0u64 { (rd_u16(scratch) ?? 0u16).to_i32() } else { 0i32 }
+            if out_len > 0i32 { out_len - 1i32 } else { 0i32 }
+        }
+        .Single(val) => {
+            let bytes = str_to_bytes(val)
+            let cap = cb_ret.cast_unsigned().to_u64()
+            let n = min_u64(bytes.len(), cap - 1u64)
+            if n > 0u64 { let _ = write_guest_bytes(ret_buf, bytes.view_of()[0u64..n]) }
+            let _ = wr_u8(ret_buf + n, 0u8)
+            clamp_u64_to_i32(n)
+        }
+    }
+}
+
+priv fn write_profile_result_w(
+    mut st: OdbcExtState,
+    res: ProfileQuery,
+    ret_buf: u64,
+    cb_ret: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    match res {
+        .List(list) => {
+            let cap_u = min_i32(cb_ret, std.u16.MAX.to_i32()).cast_unsigned().to_u16()
+            let scratch = ensure_scratch_page(mut st)
+            let _ = write_multistring_w(list.view_of(), ret_buf, cap_u, scratch)
+            let out_len = if scratch != 0u64 { (rd_u16(scratch) ?? 0u16).to_i32() } else { 0i32 }
+            if out_len > 0i32 { out_len - 1i32 } else { 0i32 }
+        }
+        .Single(val) => {
+            let units = str_to_utf16(val)
+            let cap = cb_ret.cast_unsigned().to_u64()
+            let n = min_u64(units.len(), cap - 1u64)
+            if n > 0u64 {
+                let raw = u16_slice_to_le_bytes(units.view_of()[0u64..n])
+                let _ = write_guest_bytes(ret_buf, raw.view_of())
+            }
+            let _ = wr_u16(ret_buf + n * 2u64, 0u16)
+            clamp_u64_to_i32(n)
+        }
+    }
+}
+
+pub fn api_sql_get_private_profile_string_a(
+    mut st: OdbcExtState,
+    lpsz_sec: u64,
+    lpsz_entry: u64,
+    lpsz_def: u64,
+    ret_buf: u64,
+    cb_ret: i32,
+    lpsz_file: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    if ret_buf == 0u64 || cb_ret <= 0i32 { return 0i32 }
+    let sec: Option<str> = if lpsz_sec != 0u64 { .Some(read_ansi_z(lpsz_sec, 1024u64)) } else { .None }
+    let entry: Option<str> = if lpsz_entry != 0u64 { .Some(read_ansi_z(lpsz_entry, 1024u64)) } else { .None }
+    let def = if lpsz_def == 0u64 { "" } else { read_ansi_z(lpsz_def, 4096u64) }
+    let file = if lpsz_file == 0u64 { "ODBC.INI" } else { read_ansi_z(lpsz_file, 4096u64) }
+    let res = query_private_profile(st.config, sec, entry, def, file)
+    write_profile_result_a(mut st, res, ret_buf, cb_ret)
+}
+
+pub fn api_sql_get_private_profile_string_w(
+    mut st: OdbcExtState,
+    lpsz_sec: u64,
+    lpsz_entry: u64,
+    lpsz_def: u64,
+    ret_buf: u64,
+    cb_ret: i32,
+    lpsz_file: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    if ret_buf == 0u64 || cb_ret <= 0i32 { return 0i32 }
+    let sec: Option<str> = if lpsz_sec != 0u64 { .Some(read_wide_z(lpsz_sec, 1024u64)) } else { .None }
+    let entry: Option<str> = if lpsz_entry != 0u64 { .Some(read_wide_z(lpsz_entry, 1024u64)) } else { .None }
+    let def = if lpsz_def == 0u64 { "" } else { read_wide_z(lpsz_def, 4096u64) }
+    let file = if lpsz_file == 0u64 { "ODBC.INI" } else { read_wide_z(lpsz_file, 4096u64) }
+    let res = query_private_profile(st.config, sec, entry, def, file)
+    write_profile_result_w(mut st, res, ret_buf, cb_ret)
+}
+
+priv fn write_dsn_to_ini_impl(mut st: OdbcExtState, dsn: str, driver: str) -> i32 {
+    cfg_clear_errors(mut st.config)
+    if !is_valid_dsn_str(dsn) {
+        cfg_push_error(mut st.config, ODBC_ERROR_INVALID_DSN, "Invalid DSN name")
+        return WIN32_FALSE
+    }
+    cfg_write_profile(mut st.config, "ODBC.INI", "ODBC Data Sources", .Some(dsn.clone()), .Some(driver.clone()))
+    cfg_write_profile(mut st.config, "ODBC.INI", dsn, .Some("Driver"), .Some(driver.clone()))
+    WIN32_TRUE
+}
+
+pub fn api_sql_write_dsn_to_ini_w(mut st: OdbcExtState, lpsz_dsn: u64, lpsz_drv: u64) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    if lpsz_dsn == 0u64 || lpsz_drv == 0u64 {
+        cfg_clear_errors(mut st.config)
+        cfg_push_error(mut st.config, ODBC_ERROR_INVALID_DSN, "Invalid DSN or driver")
+        return WIN32_FALSE
+    }
+    write_dsn_to_ini_impl(mut st, read_wide_z(lpsz_dsn, 256u64), read_wide_z(lpsz_drv, 256u64))
+}
+
+pub fn api_sql_write_dsn_to_ini_a(mut st: OdbcExtState, lpsz_dsn: u64, lpsz_drv: u64) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    if lpsz_dsn == 0u64 || lpsz_drv == 0u64 {
+        cfg_clear_errors(mut st.config)
+        cfg_push_error(mut st.config, ODBC_ERROR_INVALID_DSN, "Invalid DSN or driver")
+        return WIN32_FALSE
+    }
+    write_dsn_to_ini_impl(mut st, read_ansi_z(lpsz_dsn, 256u64), read_ansi_z(lpsz_drv, 256u64))
+}
+
+priv fn remove_dsn_impl(mut st: OdbcExtState, dsn: str) -> i32 {
+    cfg_clear_errors(mut st.config)
+    if !is_valid_dsn_str(dsn) {
+        cfg_push_error(mut st.config, ODBC_ERROR_INVALID_DSN, "Invalid DSN")
+        return WIN32_FALSE
+    }
+    cfg_write_profile(mut st.config, "ODBC.INI", "ODBC Data Sources", .Some(dsn.clone()), .None)
+    cfg_write_profile(mut st.config, "ODBC.INI", dsn, .None, .None)
+    WIN32_TRUE
+}
+
+pub fn api_sql_remove_dsn_from_ini_w(mut st: OdbcExtState, lpsz_dsn: u64) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    if lpsz_dsn == 0u64 {
+        cfg_clear_errors(mut st.config)
+        cfg_push_error(mut st.config, ODBC_ERROR_INVALID_DSN, "NULL DSN")
+        return WIN32_FALSE
+    }
+    remove_dsn_impl(mut st, read_wide_z(lpsz_dsn, 256u64))
+}
+
+pub fn api_sql_remove_dsn_from_ini_a(mut st: OdbcExtState, lpsz_dsn: u64) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    if lpsz_dsn == 0u64 { return WIN32_FALSE }
+    remove_dsn_impl(mut st, read_ansi_z(lpsz_dsn, 256u64))
+}
+
+pub fn api_sql_remove_default_data_source(mut st: OdbcExtState) -> i32 {
+    remove_dsn_impl(mut st, "Default")
+}
+
+priv fn config_data_source_impl(mut st: OdbcExtState, f_request: u16, driver: str, kvs: [(str, str)]) -> i32 {
+    cfg_clear_errors(mut st.config)
+    let dsn: Option<str> = .None
+    for i in 0u64..kvs.len() {
+        if ascii_eq_ci(kvs[i].0, "DSN") {
+            dsn = .Some(kvs[i].1.clone())
+            break
+        }
+    }
+    if f_request == ODBC_ADD_DSN || f_request == ODBC_ADD_SYS_DSN
+        || f_request == ODBC_CONFIG_DSN || f_request == ODBC_CONFIG_SYS_DSN
+    {
+        let .Some(dsn_name) = dsn else {
+            cfg_push_error(mut st.config, ODBC_ERROR_INVALID_DSN, "Missing DSN attribute")
+            return WIN32_FALSE
+        }
+        if !is_valid_dsn_str(dsn_name) {
+            cfg_push_error(mut st.config, ODBC_ERROR_INVALID_DSN, "Invalid DSN name")
+            return WIN32_FALSE
+        }
+        cfg_write_profile(mut st.config, "ODBC.INI", "ODBC Data Sources", .Some(dsn_name.clone()), .Some(driver.clone()))
+        cfg_write_profile(mut st.config, "ODBC.INI", dsn_name, .Some("Driver"), .Some(driver.clone()))
+        for i in 0u64..kvs.len() {
+            if !ascii_eq_ci(kvs[i].0, "DSN") {
+                cfg_write_profile(mut st.config, "ODBC.INI", dsn_name, .Some(kvs[i].0.clone()), .Some(kvs[i].1.clone()))
+            }
+        }
+        return WIN32_TRUE
+    }
+    if f_request == ODBC_REMOVE_DSN || f_request == ODBC_REMOVE_SYS_DSN {
+        let .Some(dsn_name) = dsn else {
+            cfg_push_error(mut st.config, ODBC_ERROR_INVALID_DSN, "Missing DSN attribute")
+            return WIN32_FALSE
+        }
+        cfg_write_profile(mut st.config, "ODBC.INI", "ODBC Data Sources", .Some(dsn_name.clone()), .None)
+        cfg_write_profile(mut st.config, "ODBC.INI", dsn_name, .None, .None)
+        return WIN32_TRUE
+    }
+    if f_request == ODBC_REMOVE_DEFAULT_DSN {
+        cfg_write_profile(mut st.config, "ODBC.INI", "Default", .None, .None)
+        return WIN32_TRUE
+    }
+    cfg_push_error(mut st.config, ODBC_ERROR_INVALID_REQUEST_TYPE, "Invalid request type")
+    WIN32_FALSE
+}
+
+pub fn api_sql_config_data_source_w(
+    mut st: OdbcExtState,
+    _hwnd: u64,
+    f_request: u16,
+    lpsz_drv: u64,
+    lpsz_attrs: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    if lpsz_drv == 0u64 {
+        cfg_clear_errors(mut st.config)
+        cfg_push_error(mut st.config, ODBC_ERROR_INVALID_STR, "NULL driver")
+        return WIN32_FALSE
+    }
+    let drv = read_wide_z(lpsz_drv, 256u64)
+    let kvs = parse_double_nul_w(lpsz_attrs)
+    config_data_source_impl(mut st, f_request, drv, kvs.view_of())
+}
+
+pub fn api_sql_config_data_source_a(
+    mut st: OdbcExtState,
+    _hwnd: u64,
+    f_request: u16,
+    lpsz_drv: u64,
+    lpsz_attrs: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    if lpsz_drv == 0u64 {
+        cfg_clear_errors(mut st.config)
+        cfg_push_error(mut st.config, ODBC_ERROR_INVALID_STR, "NULL driver")
+        return WIN32_FALSE
+    }
+    let drv = read_ansi_z(lpsz_drv, 256u64)
+    let kvs = parse_double_nul_a(lpsz_attrs)
+    config_data_source_impl(mut st, f_request, drv, kvs.view_of())
+}
+
+priv fn install_driver_ex_core(mut st: OdbcExtState, parts: [(str, str)]) -> Option<u32> {
+    cfg_clear_errors(mut st.config)
+    if parts.is_empty() {
+        cfg_push_error(mut st.config, ODBC_ERROR_INVALID_STR, "Empty driver spec")
+        return .None
+    }
+    let drv_name = parts[0u64].0.clone()
+    let prev = st.config.driver_usage.lookup(drv_name) ?? 0u32
+    let usage = sat_add_u32(prev, 1u32)
+    st.config.driver_usage.insert(drv_name.clone(), usage)
+    cfg_write_profile(mut st.config, "ODBCINST.INI", "ODBC Drivers", .Some(drv_name.clone()), .Some("Installed"))
+    for i in 1u64..parts.len() {
+        cfg_write_profile(mut st.config, "ODBCINST.INI", drv_name, .Some(parts[i].0.clone()), .Some(parts[i].1.clone()))
+    }
+    .Some(usage)
+}
+
+pub fn api_sql_install_driver_ex_w(
+    mut st: OdbcExtState,
+    lpsz_drv: u64,
+    lpsz_path_in: u64,
+    lpsz_path_out: u64,
+    cb_max: u16,
+    pcb_out: u64,
+    _f_request: u16,
+    lpdw_usage: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    if lpsz_drv == 0u64 {
+        cfg_clear_errors(mut st.config)
+        cfg_push_error(mut st.config, ODBC_ERROR_INVALID_STR, "NULL driver")
+        return WIN32_FALSE
+    }
+    let parts = parse_double_nul_w(lpsz_drv)
+    let .Some(usage) = install_driver_ex_core(mut st, parts.view_of()) else { return WIN32_FALSE }
+    let out_dir = if lpsz_path_in == 0u64 { "C:\\Windows\\System32" } else { read_wide_z(lpsz_path_in, 4096u64) }
+    let units = str_to_utf16(out_dir)
+    if pcb_out != 0u64 { let _ = wr_u16(pcb_out, clamp_u64_to_u16(units.len())) }
+    if lpsz_path_out != 0u64 && cb_max > 0u16 {
+        let n = min_u64(units.len(), cb_max.to_u64() - 1u64)
+        if n > 0u64 {
+            let raw = u16_slice_to_le_bytes(units.view_of()[0u64..n])
+            let _ = write_guest_bytes(lpsz_path_out, raw.view_of())
+        }
+        let _ = wr_u16(lpsz_path_out + n * 2u64, 0u16)
+    }
+    if lpdw_usage != 0u64 { let _ = wr_u32(lpdw_usage, usage) }
+    WIN32_TRUE
+}
+
+pub fn api_sql_install_driver_ex_a(
+    mut st: OdbcExtState,
+    lpsz_drv: u64,
+    lpsz_path_in: u64,
+    lpsz_path_out: u64,
+    cb_max: u16,
+    pcb_out: u64,
+    _f_request: u16,
+    lpdw_usage: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    if lpsz_drv == 0u64 { return WIN32_FALSE }
+    let parts = parse_double_nul_a(lpsz_drv)
+    let .Some(usage) = install_driver_ex_core(mut st, parts.view_of()) else { return WIN32_FALSE }
+    let out_dir = if lpsz_path_in == 0u64 { "C:\\Windows\\System32" } else { read_ansi_z(lpsz_path_in, 4096u64) }
+    let units_len = utf16_unit_len(out_dir)
+    if pcb_out != 0u64 { let _ = wr_u16(pcb_out, clamp_u64_to_u16(units_len)) }
+    if lpsz_path_out != 0u64 && cb_max > 0u16 {
+        write_ansi_z(lpsz_path_out, cb_max.to_u64(), out_dir)
+    }
+    if lpdw_usage != 0u64 { let _ = wr_u32(lpdw_usage, usage) }
+    WIN32_TRUE
+}
+
+priv fn remove_driver_impl(mut st: OdbcExtState, name: str, lpdw_usage: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    cfg_clear_errors(mut st.config)
+    let .Some(cur) = st.config.driver_usage.lookup(name) else {
+        cfg_push_error(mut st.config, ODBC_ERROR_COMPONENT_NOT_FOUND, "Driver not found")
+        return WIN32_FALSE
+    }
+    let next = sat_sub_u32(cur, 1u32)
+    if next == 0u32 {
+        let _ = st.config.driver_usage.remove(name)
+        cfg_write_profile(mut st.config, "ODBCINST.INI", "ODBC Drivers", .Some(name.clone()), .None)
+        cfg_write_profile(mut st.config, "ODBCINST.INI", name, .None, .None)
+    } else {
+        st.config.driver_usage.insert(name.clone(), next)
+    }
+    if lpdw_usage != 0u64 { let _ = wr_u32(lpdw_usage, next) }
+    WIN32_TRUE
+}
+
+pub fn api_sql_remove_driver_w(
+    mut st: OdbcExtState,
+    lpsz_drv: u64,
+    _f_remove_dsn: i32,
+    lpdw_usage: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    if lpsz_drv == 0u64 {
+        cfg_clear_errors(mut st.config)
+        cfg_push_error(mut st.config, ODBC_ERROR_INVALID_STR, "NULL driver")
+        return WIN32_FALSE
+    }
+    remove_driver_impl(mut st, read_wide_z(lpsz_drv, 256u64), lpdw_usage)
+}
+
+pub fn api_sql_remove_driver_a(
+    mut st: OdbcExtState,
+    lpsz_drv: u64,
+    _f_remove_dsn: i32,
+    lpdw_usage: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    if lpsz_drv == 0u64 { return WIN32_FALSE }
+    remove_driver_impl(mut st, read_ansi_z(lpsz_drv, 256u64), lpdw_usage)
+}
+
+pub fn api_sql_install_driver_manager_w(
+    mut st: OdbcExtState,
+    lpsz_path: u64,
+    cb_max: u16,
+    pcb_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    cfg_clear_errors(mut st.config)
+    if lpsz_path == 0u64 || cb_max < 260u16 {
+        cfg_push_error(mut st.config, ODBC_ERROR_INVALID_BUFF_LEN, "Invalid buffer length")
+        return WIN32_FALSE
+    }
+    let p = "C:\\Windows\\System32"
+    if pcb_out != 0u64 { let _ = wr_u16(pcb_out, utf16_unit_len(p).to_u16()) }
+    write_wide_z(lpsz_path, cb_max.to_u64(), p)
+    WIN32_TRUE
+}
+
+pub fn api_sql_install_driver_manager_a(
+    mut st: OdbcExtState,
+    lpsz_path: u64,
+    cb_max: u16,
+    pcb_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    cfg_clear_errors(mut st.config)
+    if lpsz_path == 0u64 || cb_max < 260u16 {
+        cfg_push_error(mut st.config, ODBC_ERROR_INVALID_BUFF_LEN, "Invalid buffer length")
+        return WIN32_FALSE
+    }
+    let p = "C:\\Windows\\System32"
+    if pcb_out != 0u64 { let _ = wr_u16(pcb_out, p.len().to_u16()) }
+    write_ansi_z(lpsz_path, cb_max.to_u64(), p)
+    WIN32_TRUE
+}
+
+pub fn api_sql_remove_driver_manager(lpdw_usage: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lpdw_usage != 0u64 { let _ = wr_u32(lpdw_usage, 1u32) }
+    WIN32_TRUE
+}
+
+pub fn api_sql_read_file_dsn_w(
+    mut st: OdbcExtState,
+    file: u64,
+    app: u64,
+    key: u64,
+    out: u64,
+    cb: u16,
+    pcb: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    if file == 0u64 { return WIN32_FALSE }
+    let sec: Option<str> = if app != 0u64 { .Some(read_wide_z(app, 1024u64)) } else { .None }
+    let ent: Option<str> = if key != 0u64 { .Some(read_wide_z(key, 1024u64)) } else { .None }
+    let fname = read_wide_z(file, 4096u64)
+    let n = if out == 0u64 || cb == 0u16 {
+        0i32
+    } else {
+        let res = query_private_profile(st.config, sec, ent, "", fname)
+        write_profile_result_w(mut st, res, out, cb.to_i32())
+    }
+    if pcb != 0u64 { let _ = wr_u16(pcb, clamp_u64_to_u16(if n > 0i32 { n.cast_unsigned().to_u64() } else { 0u64 })) }
+    WIN32_TRUE
+}
+
+pub fn api_sql_read_file_dsn_a(
+    mut st: OdbcExtState,
+    file: u64,
+    app: u64,
+    key: u64,
+    out: u64,
+    cb: u16,
+    pcb: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    if file == 0u64 { return WIN32_FALSE }
+    let sec: Option<str> = if app != 0u64 { .Some(read_ansi_z(app, 1024u64)) } else { .None }
+    let ent: Option<str> = if key != 0u64 { .Some(read_ansi_z(key, 1024u64)) } else { .None }
+    let fname = read_ansi_z(file, 4096u64)
+    let n = if out == 0u64 || cb == 0u16 {
+        0i32
+    } else {
+        let res = query_private_profile(st.config, sec, ent, "", fname)
+        write_profile_result_a(mut st, res, out, cb.to_i32())
+    }
+    if pcb != 0u64 { let _ = wr_u16(pcb, clamp_u64_to_u16(if n > 0i32 { n.cast_unsigned().to_u64() } else { 0u64 })) }
+    WIN32_TRUE
+}
+
+pub fn api_sql_config_driver(pcb_msg_out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pcb_msg_out != 0u64 { let _ = wr_u16(pcb_msg_out, 0u16) }
+    WIN32_TRUE
+}
+
+pub fn api_sql_install_translator(pcb_path_out: u64, lpdw_usage: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pcb_path_out != 0u64 { let _ = wr_u16(pcb_path_out, 0u16) }
+    if lpdw_usage != 0u64 { let _ = wr_u32(lpdw_usage, 1u32) }
+    WIN32_TRUE
+}
+
+pub fn api_sql_remove_translator(lpdw_usage: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lpdw_usage != 0u64 { let _ = wr_u32(lpdw_usage, 0u32) }
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// `SQLCreateDataSourceExW` (#230) & `ODBCCPlApplet` (#101)
+// ---------------------------------------------------------------------------
+
+priv fn dsn_type_mask(kind: u32) -> Option<u8> {
+    match kind {
+        0u32 => .Some(7u8)
+        1u32 => .Some(3u8)
+        2u32 => .Some(1u8)
+        3u32 => .Some(2u8)
+        4u32 => .Some(4u8)
+        _ => .None
+    }
+}
+
+priv fn resolve_create_dsn_kind(dsn_type: u32, restrict_type: u32, mode: u16) -> Option<u32> {
+    let .Some(m1) = dsn_type_mask(dsn_type) else { return .None }
+    let .Some(m2) = dsn_type_mask(restrict_type) else { return .None }
+    let compat = m1 & m2
+    if compat == 0u8 { return .None }
+    if compat == 4u8 { return .Some(EV_CREATE_FILE_DSN) }
+    if compat == 2u8 { return .Some(EV_CREATE_SYSTEM_DSN) }
+    if compat == 1u8 { return .Some(EV_CREATE_USER_DSN) }
+    if mode == ODBC_SYSTEM_DSN && (compat & 2u8) != 0u8 { return .Some(EV_CREATE_SYSTEM_DSN) }
+    .Some(EV_CREATE_USER_DSN)
+}
+
+priv fn is_valid_file_dsn_name(name: str) -> bool {
+    if name.is_empty() || name.ends_with("\\") || name.ends_with("/") { return false }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 || b == 0x2Au8 || b == 0x3Fu8 || b == 0x3Cu8 || b == 0x3Eu8 || b == 0x7Cu8 || b == 0x22u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_windows_rooted(p: str) -> bool {
+    if p.len() >= 3u64 && is_ascii_alpha(p.byte(0u64)) && p.byte(1u64) == 0x3Au8 {
+        let c2 = p.byte(2u64)
+        if c2 == 0x5Cu8 || c2 == 0x2Fu8 { return true }
+    }
+    p.starts_with("\\\\") || p.starts_with("/")
+}
+
+priv fn probe_sqlite_memory_connection() -> bool needs { OdbcExtHost } {
+    let res = OdbcExtHost.sqlite_open(":memory:")
+    let ok = res.rc == SQLITE_OK && res.db != 0u64
+    if res.db != 0u64 {
+        let _ = OdbcExtHost.sqlite_close(res.db)
+    }
+    ok
+}
+
+pub fn api_sql_create_data_source_ex_w(
+    mut st: OdbcExtState,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    cfg_clear_errors(mut st.config)
+    if info_va == 0u64 || mem_inaccessible(info_va, 560u64, true) {
+        cfg_push_error(mut st.config, ODBC_ERROR_INVALID_PARAM_SEQUENCE, "NULL creation info pointer")
+        return WIN32_FALSE
+    }
+    let dw_size = rd_u32(info_va) ?? 0u32
+    if dw_size != CREATE_DS_INFO_W_SIZE {
+        cfg_push_error(mut st.config, ODBC_ERROR_INVALID_BUFF_LEN, "Invalid ODBC_CREATE_DATASOURCE_INFOW size")
+        return WIN32_FALSE
+    }
+    let dsn_type = rd_u32(info_va + 16u64) ?? 0u32
+    let restrict_type = rd_u32(info_va + 20u64) ?? 0u32
+    let flags = rd_u32(info_va + 24u64) ?? 0u32
+    let parent_dir_va = rd_u64(info_va + 552u64) ?? 0u64
+    if (flags & (std.u32.MAX ^ (DSNC_ATTEMPT_CONN | DSNC_DRIVER_ONLY))) != 0u32 {
+        cfg_push_error(mut st.config, ODBC_ERROR_INVALID_PARAM_SEQUENCE, "Invalid creation flags")
+        return WIN32_FALSE
+    }
+    let .Some(resolved_kind) = resolve_create_dsn_kind(dsn_type, restrict_type, st.config.config_mode) else {
+        cfg_push_error(mut st.config, ODBC_ERROR_INVALID_PARAM_SEQUENCE, "Invalid or incompatible DSN type and restriction")
+        return WIN32_FALSE
+    }
+    let name_units = read_wide_units_z(info_va + 28u64, ODBC_MAX_PATH_DSN)
+    let raw_name = utf16_lossy(name_units.view_of()).trim()
+    if raw_name.is_empty() {
+        cfg_push_error(mut st.config, ODBC_ERROR_INVALID_DSN, "Missing DSN name")
+        return WIN32_FALSE
+    }
+    let sqlite_installed = if cfg_get_value_ci(st.config, "ODBCINST.INI", "ODBC Drivers", BUILTIN_SQLITE_DRIVER) is .Some(v) {
+        ascii_eq_ci(v, "Installed")
+    } else {
+        false
+    }
+    if !sqlite_installed {
+        cfg_push_error(mut st.config, ODBC_ERROR_COMPONENT_NOT_FOUND, "SQLite3 ODBC Driver is not installed")
+        return WIN32_FALSE
+    }
+    let attempt_conn = (flags & DSNC_ATTEMPT_CONN) != 0u32
+    let driver_only = (flags & DSNC_DRIVER_ONLY) != 0u32
+
+    if resolved_kind == EV_CREATE_FILE_DSN {
+        if !is_valid_file_dsn_name(raw_name) {
+            cfg_push_error(mut st.config, ODBC_ERROR_INVALID_PATH, "Invalid File DSN path")
+            return WIN32_FALSE
+        }
+        let with_ext = if to_ascii_lower(raw_name).ends_with(".dsn") { raw_name.clone() } else { "$raw_name.dsn" }
+        let parent = if parent_dir_va == 0u64 { "" } else { read_wide_z(parent_dir_va, 4096u64).trim() }
+        for i in 0u64..parent.len() {
+            let b = parent.byte(i)
+            if b < 0x20u8 || b == 0x7Fu8 || b == 0x2Au8 || b == 0x3Fu8 || b == 0x3Cu8 || b == 0x3Eu8 || b == 0x7Cu8 || b == 0x22u8 {
+                cfg_push_error(mut st.config, ODBC_ERROR_INVALID_PATH, "Invalid File DSN parent directory")
+                return WIN32_FALSE
+            }
+        }
+        let full_path = if !parent.is_empty() && !is_windows_rooted(with_ext) {
+            let base = trim_end_slashes(parent)
+            "$base\\$with_ext"
+        } else {
+            with_ext.clone()
+        }
+        let wide_units = str_to_utf16(full_path)
+        if wide_units.len() >= ODBC_MAX_PATH_DSN {
+            cfg_push_error(mut st.config, ODBC_ERROR_INVALID_PATH, "File DSN path exceeds _MAX_PATH")
+            return WIN32_FALSE
+        }
+        if attempt_conn && !probe_sqlite_memory_connection() {
+            cfg_push_error(mut st.config, ODBC_ERROR_CREATE_DSN_FAILED, "SQLite connection test failed")
+            return WIN32_FALSE
+        }
+        let file_key = norm_ini_name(full_path)
+        cfg_write_profile(mut st.config, file_key, "ODBC", .Some("DRIVER"), .Some(BUILTIN_SQLITE_DRIVER))
+        if !driver_only {
+            let has_db = cfg_get_value_ci(st.config, file_key, "ODBC", "Database").is_some()
+                || cfg_get_value_ci(st.config, file_key, "ODBC", "DBQ").is_some()
+            if !has_db {
+                cfg_write_profile(mut st.config, file_key, "ODBC", .Some("Database"), .Some(":memory:"))
+            }
+        }
+        let _ = wr_u32(info_va + 16u64, EV_CREATE_FILE_DSN)
+        let _ = zero_guest_bytes(info_va + 28u64, ODBC_MAX_PATH_DSN * 2u64)
+        let raw = u16_slice_to_le_bytes(wide_units.view_of())
+        let _ = write_guest_bytes(info_va + 28u64, raw.view_of())
+        return WIN32_TRUE
+    }
+
+    if !is_valid_dsn_str(raw_name) {
+        cfg_push_error(mut st.config, ODBC_ERROR_INVALID_DSN, "Invalid DSN name")
+        return WIN32_FALSE
+    }
+    if attempt_conn && !probe_sqlite_memory_connection() {
+        cfg_push_error(mut st.config, ODBC_ERROR_CREATE_DSN_FAILED, "SQLite connection test failed")
+        return WIN32_FALSE
+    }
+    cfg_write_profile(mut st.config, "ODBC.INI", "ODBC Data Sources", .Some(raw_name.clone()), .Some(BUILTIN_SQLITE_DRIVER))
+    cfg_write_profile(mut st.config, "ODBC.INI", raw_name, .Some("Driver"), .Some(BUILTIN_SQLITE_DRIVER))
+    if !driver_only {
+        let has_db = cfg_get_value_ci(st.config, "ODBC.INI", raw_name, "Database").is_some()
+            || cfg_get_value_ci(st.config, "ODBC.INI", raw_name, "DBQ").is_some()
+        if !has_db {
+            cfg_write_profile(mut st.config, "ODBC.INI", raw_name, .Some("Database"), .Some(":memory:"))
+        }
+    }
+    let _ = wr_u32(info_va + 16u64, resolved_kind)
+    WIN32_TRUE
+}

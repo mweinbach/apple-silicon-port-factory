@@ -1,0 +1,1055 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit and integration tests for `win32_odbc_ext` (slot `0x86`, `289` exports
+// across `odbc32.dll`, `odbcbcp.dll`, `odbccp32.dll`, and `odbccu32.dll`).
+// Derived from test expectations of crates/win32-rt/src/misc/{odbc32,odbcbcp,
+// odbccp32,odbccu32}.rs and submodules. Copyright 1993-2026 the Wine project
+// authors and Port Factory contributors. See THIRD_PARTY_NOTICES.md and
+// LICENSE-LGPL-2.1.
+
+namespace win32_odbc_ext
+
+priv const TEST_PAGE_BYTES: u64 = 65_536u64
+priv const MOCK_DB_HANDLE: u64 = 0x5100_0001u64
+priv const MOCK_STMT_SELECT: u64 = 0x5200_0001u64
+priv const MOCK_STMT_INSERT: u64 = 0x5200_0002u64
+priv const MOCK_STMT_CATALOG: u64 = 0x5200_0003u64
+priv const MOCK_STMT_FK: u64 = 0x5200_0004u64
+priv const MOCK_STMT_PARAM: u64 = 0x5200_0005u64
+priv const MOCK_CB_VALID: u64 = 0x0001_5000_1000u64
+priv const MOCK_HDLG: u64 = 0x0000_0000_0001_0100u64
+priv const MOCK_HLIST: u64 = 0x0000_0000_0001_0101u64
+priv const MOCK_HLV: u64 = 0x0000_0000_0001_0102u64
+priv const MOCK_HMOD_TRANS: u64 = 0x0000_0000_1000_0000u64
+priv const MOCK_PROC_CFG_TRANS: u64 = 0x0000_0000_1000_1000u64
+
+// Offsets inside the mock host state page (`ctl_va`, 4096 bytes)
+priv const CTL_STEP_IDX: u64 = 0u64
+priv const CTL_CLOSE_CNT: u64 = 8u64
+priv const CTL_IN_TX: u64 = 16u64
+priv const CTL_BOUND_I64: u64 = 24u64
+priv const CTL_BOUND_TXT_LEN: u64 = 32u64
+priv const CTL_LAST_ERR: u64 = 40u64
+priv const CTL_THREAD_ID: u64 = 48u64
+priv const CTL_CB_CALLS: u64 = 56u64
+priv const CTL_USERDATA: u64 = 64u64
+priv const CTL_END_DLG: u64 = 72u64
+priv const CTL_LV_INSERTS: u64 = 80u64
+priv const CTL_LV_COLS: u64 = 88u64
+priv const CTL_TRANS_TEXT: u64 = 256u64
+priv const CTL_BOUND_TXT: u64 = 512u64
+priv const CTL_FK_SQL_SEEN: u64 = 96u64
+priv const CTL_FK_PARAM6_LEN: u64 = 104u64
+priv const CTL_FK_PARAM6: u64 = 768u64
+priv const CTL_PE_LEN: u64 = 112u64
+priv const CTL_PE_BASE: u64 = 1024u64
+priv const CTL_PERF_FIRST: u64 = 120u64
+priv const CTL_PERF_LAST: u64 = 124u64
+priv const CTL_PERF_HELP: u64 = 128u64
+priv const CTL_AUTOCOMMIT_SQL: u64 = 136u64
+priv const CTL_EXEC_COMMITS: u64 = 144u64
+priv const CTL_EXEC_ROLLBACKS: u64 = 152u64
+priv const CTL_LB_ADDS: u64 = 160u64
+
+priv fn t_alloc_page(bytes: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let ps = max_u64(port_guest_mem.page_size(), 4096u64)
+    let rem = bytes % ps
+    let len = if rem == 0u64 { bytes } else { bytes + (ps - rem) }
+    let prot = port_guest_mem.PROT_READ | port_guest_mem.PROT_WRITE
+    let .Ok(va) = (try port_guest_mem.vm_alloc(0u64, len, prot, false)) else {
+        assert(false)
+        return (0u64, 0u64)
+    }
+    assert(zero_guest_bytes(va, len))
+    (va, len)
+}
+
+priv fn t_free_page(va: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if va != 0u64 && len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(va, len)).is_ok()
+    }
+}
+
+priv fn t_put_a(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let bs = str_to_bytes(s)
+    if !bs.is_empty() {
+        assert(write_guest_bytes(va, bs.view_of()))
+    }
+    assert(wr_u8(va + bs.len(), 0u8))
+}
+
+priv fn t_put_w(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let us = str_to_utf16(s)
+    us.push(0u16)
+    let raw = u16_slice_to_le_bytes(us.view_of())
+    assert(write_guest_bytes(va, raw.view_of()))
+}
+
+priv fn t_put_zz_a(va: u64, items: [str]) needs { port_guest_mem.GuestMemSys } {
+    let off = 0u64
+    for i in 0u64..items.len() {
+        let bs = str_to_bytes(items[i])
+        if !bs.is_empty() {
+            assert(write_guest_bytes(va + off, bs.view_of()))
+        }
+        off += bs.len()
+        assert(wr_u8(va + off, 0u8))
+        off += 1u64
+    }
+    assert(wr_u8(va + off, 0u8))
+}
+
+priv fn t_put_zz_w(va: u64, items: [str]) needs { port_guest_mem.GuestMemSys } {
+    let off = 0u64
+    for i in 0u64..items.len() {
+        let us = str_to_utf16(items[i])
+        let raw = u16_slice_to_le_bytes(us.view_of())
+        if !raw.is_empty() {
+            assert(write_guest_bytes(va + off, raw.view_of()))
+        }
+        off += raw.len()
+        assert(wr_u16(va + off, 0u16))
+        off += 2u64
+    }
+    assert(wr_u16(va + off, 0u16))
+}
+
+priv fn t_read_a(va: u64, max_len: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u8> = Vec.new()
+    for i in 0u64..max_len {
+        let b = rd_u8(va + i) ?? 0u8
+        if b == 0u8 { break }
+        out.push(b)
+    }
+    utf8_lossy(out.view_of())
+}
+
+priv fn t_read_w(va: u64, max_units: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u16> = Vec.new()
+    for i in 0u64..max_units {
+        let u = rd_u16(va + i * 2u64) ?? 0u16
+        if u == 0u16 { break }
+        out.push(u)
+    }
+    utf16_lossy(out.view_of())
+}
+
+priv fn t_rax_i16(r: Option<u64>) -> i16 {
+    let .Some(v) = r else {
+        assert(false)
+        return -99i16
+    }
+    u16_to_i16(low_u16(v))
+}
+
+priv fn t_rax_i32(r: Option<u64>) -> i32 {
+    let .Some(v) = r else {
+        assert(false)
+        return -99i32
+    }
+    low_u32(v).cast_signed()
+}
+
+priv fn t_rax_u32(r: Option<u64>) -> u32 {
+    let .Some(v) = r else {
+        assert(false)
+        return 0xDEADu32
+    }
+    low_u32(v)
+}
+
+/// Build a minimal valid PE32+ image containing one `.rsrc` section with an
+/// `RT_STRING` block `1` (IDs `0..15`, lang `0x0409`):
+/// - ID `1`: `"[MockDM]"` (component prefix)
+/// - ID `3`: `"S1000"` (ODBC 2 state for `state_id = 2`)
+/// - ID `4`: `"HY000"` (ODBC 3 state for `state_id = 2`)
+/// - ID `5`: `"Synthetic message"` (message body)
+priv fn build_mock_odbcint_pe() -> Vec<u8> {
+    let pe_off = 0x40u32
+    let rsrc_off = 0x200u32
+    let rsrc_rva = 0x1000u32
+    let total = 0x400u64
+    let buf = Vec.filled(total, 0u8)
+
+    // DOS header
+    buf[0u64] = 0x4Du8
+    buf[1u64] = 0x5Au8
+    t_set_u32(mut buf, 0x3Cu64, pe_off)
+    // PE signature
+    buf[0x40u64] = 0x50u8
+    buf[0x41u64] = 0x45u8
+    // COFF header (at 0x44): Machine=0x8664, NumberOfSections=1, SizeOfOptionalHeader=0xF0
+    t_set_u16(mut buf, 0x44u64, 0x8664u16)
+    t_set_u16(mut buf, 0x46u64, 1u16)
+    t_set_u16(mut buf, 0x54u64, 0x00F0u16)
+    // Optional header PE32+ (at 0x58): Magic=0x20B, NumberOfRvaAndSizes=16 (at 0xC4)
+    t_set_u16(mut buf, 0x58u64, 0x020Bu16)
+    t_set_u32(mut buf, 0xC4u64, 16u32)
+    // DataDirectory[2] (RESOURCE) at 0xC8 + 16 = 0xD8
+    t_set_u32(mut buf, 0xD8u64, rsrc_rva)
+    t_set_u32(mut buf, 0xDCu64, 0x200u32)
+    // Section header 0 at 0x58 + 0xF0 = 0x148
+    t_set_u32(mut buf, 0x148u64 + 8u64, 0x200u32)
+    t_set_u32(mut buf, 0x148u64 + 12u64, rsrc_rva)
+    t_set_u32(mut buf, 0x148u64 + 16u64, 0x200u32)
+    t_set_u32(mut buf, 0x148u64 + 20u64, rsrc_off)
+
+    // Resource directory tree at rsrc_off (0x200)
+    // Root dir (+0x00): 0 named, 1 id entry -> ID 6 (RT_STRING), subdir at +0x18
+    t_set_u16(mut buf, 0x200u64 + 14u64, 1u16)
+    t_set_u32(mut buf, 0x200u64 + 16u64, 6u32)
+    t_set_u32(mut buf, 0x200u64 + 20u64, 0x8000_0018u32)
+    // Type dir (+0x18): 0 named, 1 id entry -> ID 1 (block 1 = strings 0..15), subdir at +0x30
+    t_set_u16(mut buf, 0x218u64 + 14u64, 1u16)
+    t_set_u32(mut buf, 0x218u64 + 16u64, 1u32)
+    t_set_u32(mut buf, 0x218u64 + 20u64, 0x8000_0030u32)
+    // Name dir (+0x30): 0 named, 1 id entry -> lang 0x0409, data entry at +0x48
+    t_set_u16(mut buf, 0x230u64 + 14u64, 1u16)
+    t_set_u32(mut buf, 0x230u64 + 16u64, 0x0409u32)
+    t_set_u32(mut buf, 0x230u64 + 20u64, 0x0000_0048u32)
+
+    // Build RT_STRING block payload (16 Pascal UTF-16LE strings) at +0x60
+    let pos = 0x260u64
+    let entries: [str; 16] = [
+        "",
+        "[MockDM]",
+        "",
+        "S1000",
+        "HY000",
+        "Synthetic message",
+        "", "", "", "", "", "", "", "", "", "",
+    ]
+    for i in 0u64..16u64 {
+        let us = str_to_utf16(entries[i])
+        t_set_u16(mut buf, pos, low_u16(us.len()))
+        pos += 2u64
+        for j in 0u64..us.len() {
+            t_set_u16(mut buf, pos, us[j])
+            pos += 2u64
+        }
+    }
+    let data_len = low_u32(pos - 0x260u64)
+    // Data entry (+0x48): OffsetToData (RVA), Size
+    t_set_u32(mut buf, 0x248u64, rsrc_rva + 0x60u32)
+    t_set_u32(mut buf, 0x248u64 + 4u64, data_len)
+    move buf
+}
+
+priv fn t_set_u16(mut buf: Vec<u8>, off: u64, v: u16) {
+    buf[off] = (v & 0xFFu16).to_u8()
+    buf[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+priv fn t_set_u32(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv layer MockOdbcHost(ctl: u64): OdbcExtHost needs { port_guest_mem.GuestMemSys } {
+    fn guest_inaccessible(addr: u64, len: u64, _write: bool) -> bool {
+        if addr <= 0xFFFFu64 { return true }
+        len != 0u64 && checked_add64(addr, len).is_none()
+    }
+    fn valid_callback(addr: u64) -> bool {
+        addr == MOCK_CB_VALID || addr == MOCK_PROC_CFG_TRANS
+    }
+    fn current_thread_id() -> u64 {
+        let tid = rd_u64(ctl + CTL_THREAD_ID) ?? 1u64
+        if tid == 0u64 { 1u64 } else { tid }
+    }
+    fn get_last_error() -> u32 { rd_u32(ctl + CTL_LAST_ERR) ?? 0u32 }
+    fn set_last_error(code: u32) { let _ = wr_u32(ctl + CTL_LAST_ERR, code) }
+    fn call_guest1(addr: u64, a0: u64) -> Option<u64> {
+        if addr != MOCK_CB_VALID { return .None }
+        let n = rd_u64(ctl + CTL_CB_CALLS) ?? 0u64
+        let _ = wr_u64(ctl + CTL_CB_CALLS, n + 1u64)
+        let s = t_read_w(a0, 16u64)
+        .Some(if s == "HY000" { 1u64 } else { 0u64 })
+    }
+    fn call_guest2(addr: u64, _a0: u64, a1: u64) -> Option<u64> {
+        if addr != MOCK_PROC_CFG_TRANS { return .None }
+        if a1 != 0u64 { let _ = wr_u32(a1, 0x42u32) }
+        .Some(1u64)
+    }
+
+    fn sqlite_libversion_number() -> i32 { 3_045_001i32 }
+    fn sqlite_open(path: str) -> SqliteOpenResult {
+        if path == ":fail:" {
+            return SqliteOpenResult { rc: SQLITE_CANTOPEN, db: 0u64 }
+        }
+        SqliteOpenResult { rc: SQLITE_OK, db: MOCK_DB_HANDLE }
+    }
+    fn sqlite_close(db: u64) -> i32 {
+        if db == MOCK_DB_HANDLE {
+            let n = rd_u64(ctl + CTL_CLOSE_CNT) ?? 0u64
+            let _ = wr_u64(ctl + CTL_CLOSE_CNT, n + 1u64)
+            return SQLITE_OK
+        }
+        SQLITE_ERROR
+    }
+    fn sqlite_errmsg(_db: u64) -> str { "mock sqlite error" }
+    fn sqlite_get_autocommit(_db: u64) -> i32 {
+        if (rd_u64(ctl + CTL_IN_TX) ?? 0u64) != 0u64 { 0i32 } else { 1i32 }
+    }
+    fn sqlite_exec(_db: u64, sql: str) -> i32 {
+        let up = to_ascii_upper(sql.trim())
+        if up == "BEGIN" {
+            let _ = wr_u64(ctl + CTL_IN_TX, 1u64)
+        } else if up == "COMMIT" {
+            let _ = wr_u64(ctl + CTL_IN_TX, 0u64)
+            let c = rd_u64(ctl + CTL_EXEC_COMMITS) ?? 0u64
+            let _ = wr_u64(ctl + CTL_EXEC_COMMITS, c + 1u64)
+        } else if up == "ROLLBACK" {
+            let _ = wr_u64(ctl + CTL_IN_TX, 0u64)
+            let c = rd_u64(ctl + CTL_EXEC_ROLLBACKS) ?? 0u64
+            let _ = wr_u64(ctl + CTL_EXEC_ROLLBACKS, c + 1u64)
+        }
+        let _ = wr_u64(ctl + CTL_AUTOCOMMIT_SQL, (rd_u64(ctl + CTL_AUTOCOMMIT_SQL) ?? 0u64) + 1u64)
+        SQLITE_OK
+    }
+    fn sqlite_changes(_db: u64) -> i32 { 1i32 }
+    fn sqlite_limit(_db: u64, _id: i32, _new_val: i32) -> i32 { 1_000_000i32 }
+    fn sqlite_prepare_v2(_db: u64, sql: str) -> SqlitePrepareResult {
+        let _ = wr_u64(ctl + CTL_STEP_IDX, 0u64)
+        if sql.contains("pragma_foreign_key_list") {
+            let _ = wr_u64(ctl + CTL_FK_SQL_SEEN, 1u64)
+            return SqlitePrepareResult { rc: SQLITE_OK, stmt: MOCK_STMT_FK }
+        }
+        if sql.contains("pragma_table_xinfo") {
+            return SqlitePrepareResult { rc: SQLITE_OK, stmt: MOCK_STMT_CATALOG }
+        }
+        if sql.starts_with("INSERT") {
+            return SqlitePrepareResult { rc: SQLITE_OK, stmt: MOCK_STMT_INSERT }
+        }
+        if sql.contains("WHERE id = ?") {
+            return SqlitePrepareResult { rc: SQLITE_OK, stmt: MOCK_STMT_PARAM }
+        }
+        if sql.starts_with("SELECT") || sql.starts_with("WITH") {
+            return SqlitePrepareResult { rc: SQLITE_OK, stmt: MOCK_STMT_SELECT }
+        }
+        SqlitePrepareResult { rc: SQLITE_ERROR, stmt: 0u64 }
+    }
+    fn sqlite_finalize(_stmt: u64) -> i32 { SQLITE_OK }
+    fn sqlite_reset(_stmt: u64) -> i32 {
+        let _ = wr_u64(ctl + CTL_STEP_IDX, 0u64)
+        SQLITE_OK
+    }
+    fn sqlite_stmt_readonly(stmt: u64) -> i32 {
+        if stmt == MOCK_STMT_INSERT { 0i32 } else { 1i32 }
+    }
+    fn sqlite_sql(stmt: u64) -> Option<str> {
+        if stmt == MOCK_STMT_PARAM { .Some("SELECT id, name FROM items WHERE id = ?") }
+        else if stmt == MOCK_STMT_SELECT { .Some("SELECT id, name FROM items") }
+        else { .None }
+    }
+    fn sqlite_bind_parameter_count(stmt: u64) -> i32 {
+        if stmt == MOCK_STMT_PARAM { 1i32 }
+        else if stmt == MOCK_STMT_INSERT { 1i32 }
+        else if stmt == MOCK_STMT_FK { 6i32 }
+        else { 0i32 }
+    }
+    fn sqlite_bind_parameter_index(_stmt: u64, _name: str) -> i32 { 0i32 }
+    fn sqlite_bind_null(_stmt: u64, _idx: i32) -> i32 { SQLITE_OK }
+    fn sqlite_bind_int64(_stmt: u64, _idx: i32, val: i64) -> i32 {
+        let _ = wr_i64(ctl + CTL_BOUND_I64, val)
+        SQLITE_OK
+    }
+    fn sqlite_bind_double(_stmt: u64, _idx: i32, _val: f64) -> i32 { SQLITE_OK }
+    fn sqlite_bind_text(stmt: u64, idx: i32, data: [u8]) -> i32 {
+        let n = min_u64(data.len(), 200u64)
+        if stmt == MOCK_STMT_FK && idx == 6i32 {
+            let _ = wr_u64(ctl + CTL_FK_PARAM6_LEN, n)
+            for i in 0u64..n { let _ = wr_u8(ctl + CTL_FK_PARAM6 + i, data[i]) }
+        } else {
+            let _ = wr_u64(ctl + CTL_BOUND_TXT_LEN, n)
+            for i in 0u64..n { let _ = wr_u8(ctl + CTL_BOUND_TXT + i, data[i]) }
+        }
+        SQLITE_OK
+    }
+    fn sqlite_bind_text16(_stmt: u64, _idx: i32, _data: [u8]) -> i32 { SQLITE_OK }
+    fn sqlite_bind_blob(stmt: u64, idx: i32, data: [u8]) -> i32 {
+        let n = min_u64(data.len(), 200u64)
+        if stmt == MOCK_STMT_INSERT && idx == 1i32 {
+            let _ = wr_u64(ctl + CTL_BOUND_TXT_LEN, n)
+            for i in 0u64..n { let _ = wr_u8(ctl + CTL_BOUND_TXT + i, data[i]) }
+        }
+        SQLITE_OK
+    }
+    fn sqlite_step(stmt: u64) -> i32 {
+        if stmt == MOCK_STMT_INSERT || stmt == MOCK_STMT_FK || stmt == MOCK_STMT_CATALOG {
+            return SQLITE_DONE
+        }
+        let s = rd_u64(ctl + CTL_STEP_IDX) ?? 0u64
+        if s >= 2u64 { return SQLITE_DONE }
+        let _ = wr_u64(ctl + CTL_STEP_IDX, s + 1u64)
+        SQLITE_ROW
+    }
+    fn sqlite_column_count(stmt: u64) -> i32 {
+        if stmt == MOCK_STMT_SELECT || stmt == MOCK_STMT_PARAM { 2i32 }
+        else if stmt == MOCK_STMT_FK { 14i32 }
+        else { 0i32 }
+    }
+    fn sqlite_column_name(_stmt: u64, idx: i32) -> Option<str> {
+        if idx == 0i32 { .Some("id") } else if idx == 1i32 { .Some("name") } else { .Some("col") }
+    }
+    fn sqlite_column_decltype(_stmt: u64, idx: i32) -> Option<str> {
+        if idx == 0i32 { .Some("INTEGER") } else { .Some("VARCHAR(32)") }
+    }
+    fn sqlite_column_origin_name(_stmt: u64, idx: i32) -> Option<str> {
+        if idx == 0i32 { .Some("id") } else { .Some("name") }
+    }
+    fn sqlite_column_table_name(_stmt: u64, _idx: i32) -> Option<str> { .Some("items") }
+    fn sqlite_column_type(_stmt: u64, idx: i32) -> i32 {
+        if idx == 0i32 { SQLITE_INTEGER } else { SQLITE_TEXT }
+    }
+    fn sqlite_column_int64(_stmt: u64, _idx: i32) -> i64 {
+        let s = rd_u64(ctl + CTL_STEP_IDX) ?? 1u64
+        if s == 1u64 { 10i64 } else { 20i64 }
+    }
+    fn sqlite_column_double(_stmt: u64, _idx: i32) -> f64 { 0.0f64 }
+    fn sqlite_column_bytes_data(_stmt: u64, _idx: i32) -> Vec<u8> {
+        let s = rd_u64(ctl + CTL_STEP_IDX) ?? 1u64
+        if s == 1u64 { str_to_bytes("alpha-beta") } else { str_to_bytes("gamma") }
+    }
+
+    fn reg_query_dword(hklm: bool, subkey: str, value: str) -> Result<Option<u32>, u32> {
+        if hklm && subkey == "SYSTEM\\CurrentControlSet\\Services\\ODBC\\Performance" {
+            if value == "First Counter" { return .Ok(.Some(rd_u32(ctl + CTL_PERF_FIRST) ?? 100u32)) }
+            if value == "Last Counter" { return .Ok(.Some(rd_u32(ctl + CTL_PERF_LAST) ?? 112u32)) }
+            if value == "First Help" { return .Ok(.Some(rd_u32(ctl + CTL_PERF_HELP) ?? 101u32)) }
+            if value == "Last Help" { return .Ok(.Some(113u32)) }
+        }
+        .Err(ERROR_FILE_NOT_FOUND)
+    }
+    fn reg_query_string_w(_root: u64, subkey: str, value: str) -> Option<Vec<u16>> {
+        if subkey.contains("MockTrans") && value == "Translator" {
+            return .Some(str_to_utf16("C:\\Windows\\System32\\mocktr.dll"))
+        }
+        .None
+    }
+    fn reg_key_exists(_root: u64, subkey: str, _sam: u32) -> bool {
+        subkey.contains("SQLite3")
+    }
+    fn query_perf_counter() -> i64 { 12_345i64 }
+    fn query_perf_freq() -> i64 { 1_000_000i64 }
+    fn current_exe_path() -> Option<str> { .Some("C:\\App\\test.exe") }
+    fn get_system_dir_w() -> Vec<u16> { str_to_utf16("C:\\Windows\\System32") }
+    fn get_personal_dir_w() -> Vec<u16> { str_to_utf16("C:\\Users\\Default\\Documents") }
+    fn get_user_default_ui_lang() -> u16 { 0x0409u16 }
+    fn get_file_attributes(path: [u16]) -> u32 {
+        let s = utf16_lossy(path)
+        if s == "C:\\Windows\\System32" || s.ends_with("Documents") || s.ends_with("Data Sources") {
+            FILE_ATTRIBUTE_DIRECTORY
+        } else {
+            INVALID_FILE_ATTRIBUTES
+        }
+    }
+    fn create_directory(_path: [u16]) -> bool { true }
+    fn read_disk_file_bounded(win_path: str, _max_bytes: u64) -> Option<Vec<u8>> {
+        if ascii_eq_ci(win_path, "C:\\Windows\\System32\\odbcint.dll") {
+            let n = rd_u64(ctl + CTL_PE_LEN) ?? 0u64
+            if n > 0u64 && n <= 2048u64 {
+                return read_guest_bytes(ctl + CTL_PE_BASE, n)
+            }
+        }
+        .None
+    }
+    fn query_file_version_company(_driver_path: str) -> DriverVersionInfo {
+        DriverVersionInfo { version: .Some("3.45.1.0"), company: .Some("MockCo") }
+    }
+    fn query_file_short_date(_driver_path: str) -> Option<str> { .Some("2026-01-01") }
+
+    fn has_loader() -> bool { true }
+    fn load_library_ex(path: str, _flags: u32) -> u64 {
+        if ascii_eq_ci(path, "C:\\Windows\\System32\\mocktr.dll") { MOCK_HMOD_TRANS } else { 0u64 }
+    }
+    fn get_proc_address(hmod: u64, name: str) -> u64 {
+        if hmod == MOCK_HMOD_TRANS && name == "ConfigTranslator" { MOCK_PROC_CFG_TRANS } else { 0u64 }
+    }
+    fn free_library(_hmod: u64) {}
+    fn is_window(hwnd: u64) -> bool { hwnd == MOCK_HDLG || hwnd == MOCK_HLIST || hwnd == MOCK_HLV }
+    fn get_parent(_hwnd: u64) -> u64 { 0u64 }
+    fn get_dlg_item(hdlg: u64, ctrl_id: i32) -> u64 {
+        if hdlg == MOCK_HDLG && ctrl_id == IDC_TRANS_LIST { MOCK_HLIST } else { 0u64 }
+    }
+    fn get_window_long_ptr(hwnd: u64, index: i32) -> i64 {
+        if hwnd == MOCK_HDLG && index == GWLP_USERDATA { rd_i64(ctl + CTL_USERDATA) ?? 0i64 } else { 0i64 }
+    }
+    fn set_window_long_ptr(hwnd: u64, index: i32, val: i64) -> i64 {
+        if hwnd == MOCK_HDLG && index == GWLP_USERDATA {
+            let prev = rd_i64(ctl + CTL_USERDATA) ?? 0i64
+            let _ = wr_i64(ctl + CTL_USERDATA, val)
+            return prev
+        }
+        0i64
+    }
+    fn get_window_rect(hwnd: u64) -> Option<WinRect> {
+        if hwnd == MOCK_HDLG {
+            .Some(WinRect { left: 0i32, top: 0i32, right: 200i32, bottom: 100i32 })
+        } else { .None }
+    }
+    fn get_system_metrics(index: i32) -> i32 {
+        if index == SM_CXSCREEN { 1280i32 } else { 720i32 }
+    }
+    fn move_window(_hwnd: u64, _x: i32, _y: i32, _w: i32, _h: i32, _repaint: bool) -> bool { true }
+    fn enable_window(_hwnd: u64, _enable: bool) -> bool { true }
+    fn set_focus(_hwnd: u64) -> u64 { MOCK_HLIST }
+    fn end_dialog(hdlg: u64, result: i64) -> bool {
+        if hdlg == MOCK_HDLG { let _ = wr_i64(ctl + CTL_END_DLG, result) }
+        true
+    }
+    fn send_message_w(hwnd: u64, msg: u32, _wparam: u64, lparam: i64) -> i64 {
+        if hwnd == MOCK_HLIST {
+            if msg == LB_ADDSTRING {
+                let c = rd_u64(ctl + CTL_LB_ADDS) ?? 0u64
+                let _ = wr_u64(ctl + CTL_LB_ADDS, c + 1u64)
+                let s = t_read_w(lparam.cast_unsigned(), 64u64)
+                t_put_w(ctl + CTL_TRANS_TEXT, s)
+                return c.cast_signed()
+            }
+            if msg == LB_INSERTSTRING { return 0i64 }
+            if msg == LB_GETCURSEL { return 1i64 }
+            if msg == LB_GETTEXTLEN {
+                return utf16_unit_len(t_read_w(ctl + CTL_TRANS_TEXT, 64u64)).cast_signed()
+            }
+            if msg == LB_GETTEXT {
+                let s = t_read_w(ctl + CTL_TRANS_TEXT, 64u64)
+                t_put_w(lparam.cast_unsigned(), s)
+                return utf16_unit_len(s).cast_signed()
+            }
+            return -1i64
+        }
+        if hwnd == MOCK_HLV {
+            if msg == LVM_INSERTCOLUMNW {
+                let c = rd_u64(ctl + CTL_LV_COLS) ?? 0u64
+                let _ = wr_u64(ctl + CTL_LV_COLS, c + 1u64)
+                return c.cast_signed()
+            }
+            if msg == LVM_INSERTITEMW {
+                let c = rd_u64(ctl + CTL_LV_INSERTS) ?? 0u64
+                let _ = wr_u64(ctl + CTL_LV_INSERTS, c + 1u64)
+                return c.cast_signed()
+            }
+            if msg == LVM_GETNEXTITEM || msg == LVM_FINDITEMW { return -1i64 }
+            return 0i64
+        }
+        0i64
+    }
+    fn post_message_a(_hwnd: u64, _msg: u32, _wparam: u64, _lparam: i64) -> bool { true }
+}
+
+test "band constants sorted unique tables and registry invariants" {
+    provide { port_guest_mem.GuestMemSys } {
+        assert(DISPATCH_BASE == 0xFFFF_4000_8600_0000u64)
+        assert(DISPATCH_STRIDE == 16u64)
+        assert(EXPORT_COUNT == 251u64)
+        assert(DISPATCH_END == DISPATCH_BASE + 251u64 * 16u64)
+        assert(DISPATCH_END < DISPATCH_BAND_LIMIT)
+        assert(FN_EXPORT_COUNT == 252u64)
+        assert(DATA_EXPORT_COUNT == 1u64)
+        assert(FORWARD_EXPORT_COUNT == 36u64)
+        assert(FIXED_ORDINAL_COUNT == 251u64)
+        assert(ORDINAL_ONLY_EXPORT_COUNT == 0u64)
+        assert(NEW_BUILTIN_DLL_NAMES.len() == 4u64)
+
+        // Strictly ASCII-sorted tables
+        for i in 1u64..ODBC32_SLOT_COUNT {
+            assert(ODBC32_EXPORT_NAMES[i - 1u64] < ODBC32_EXPORT_NAMES[i])
+        }
+        for i in 1u64..ODBCBCP_SLOT_COUNT {
+            assert(ODBCBCP_EXPORT_NAMES[i - 1u64] < ODBCBCP_EXPORT_NAMES[i])
+        }
+        for i in 1u64..ODBCCP32_SLOT_COUNT {
+            assert(ODBCCP32_EXPORT_NAMES[i - 1u64] < ODBCCP32_EXPORT_NAMES[i])
+        }
+        for i in 1u64..FORWARD_EXPORT_COUNT {
+            assert(ODBCCU32_FORWARD_NAMES[i - 1u64] < ODBCCU32_FORWARD_NAMES[i])
+        }
+
+        // Round-trip lookup & VA decoding
+        let seen_names: Set<str> = Set.new()
+        let fn_ord_count = 0u64
+        for i in 0u64..EXPORT_COUNT {
+            let id = low_u32(i)
+            let .Some(name) = export_name_by_id(id) else { assert(false); return }
+            let .Some(dll) = export_dll_by_id(id) else { assert(false); return }
+            assert(seen_names.insert(name.clone()))
+            assert(export_id_by_name(name) == .Some(id))
+            assert(export_id_by_dll_name(dll, name) == .Some(id))
+            let .Some(va) = export_va(id) else { assert(false); return }
+            assert(export_token(id) == .Some(va))
+            assert(export_id_from_va(va) == .Some(id))
+            assert(is_dispatch_va(va))
+            assert(!is_dispatch_va(va + 1u64))
+            if ordinal_for_id(id) is .Some(ord) {
+                fn_ord_count += 1u64
+                assert(export_id_by_ordinal(dll, ord) == .Some(id))
+            }
+        }
+        assert(fn_ord_count == 214u64)
+        assert(export_name_by_id(251u32).is_none())
+        assert(export_id_from_va(DISPATCH_END).is_none())
+        assert(export_id_by_name("ODBSetTryWaitValue") == .Some(ID_ODBC_SET_TRY_WAIT_VALUE))
+        assert(export_id_by_dll_name("ODBC32.DLL", "ODBSetTryWaitValue") == .Some(ID_ODBC_SET_TRY_WAIT_VALUE))
+        assert(export_name_by_id(ID_ODBC_SET_TRY_WAIT_VALUE) == .Some("ODBCSetTryWaitValue"))
+        assert(ordinal_for_id(ID_ODBC_SET_TRY_WAIT_VALUE) == .Some(86u16))
+        assert(export_id_by_ordinal("odbc32.dll", 300u16).is_none())
+
+        // Error checks on register_exports_at
+        let reg_err = win32_abi_core.DllRegistry.new()
+        assert((try register_exports_at(mut reg_err, 0u64, 16u64)) == .Err(.NullBase))
+        assert((try register_exports_at(mut reg_err, DISPATCH_BASE, 0u64)) == .Err(.ZeroStride))
+        assert((try register_exports_at(mut reg_err, std.u64.MAX - 16u64, 16u64)) == .Err(.AddressOverflow))
+
+        // Preserve concrete, upgrade WineStub, leave odbccu32!#6 untouched
+        let reg = win32_abi_core.DllRegistry.new()
+        reg.register_export("odbc32.dll", .Name("SQLFetch"), .FnPtr(0x1234_5678u64))
+        reg.register_export("odbc32.dll", .Name("SQLCancel"), .WineStub { module: "odbc32.dll", key: .Name("SQLCancel"), syscall: false })
+        reg.register_export("odbccu32.dll", .Ordinal(6u16), .WineStub { module: "odbccu32.dll", key: .Name("ReleaseCLStmtResources"), syscall: false })
+
+        let st = OdbcExtState.new()
+        assert(data_exports(st).is_empty())
+        let stats = register_exports_with_state(mut st, mut reg)
+        assert(stats.fn_added == 251u64)
+        assert(stats.data_added == 1u64)
+        assert(stats.fwd_added == 36u64)
+        assert(stats.ord_added == 251u64)
+        assert(stats.skipped_existing == 1u64)
+
+        let .Ok(rf) = (try reg.resolve_detailed("odbc32.dll", .Name("SQLFetch"))) else { assert(false); return }
+        assert(rf.target == .FnPtr(0x1234_5678u64))
+        let .Ok(rc_cancel) = (try reg.resolve_detailed("odbc32.dll", .Name("SQLCancel"))) else { assert(false); return }
+        assert(rc_cancel.target is .FnPtr(_))
+
+        // ODBSetTryWaitValue shares exact VA with ODBCSetTryWaitValue and @86
+        let .Ok(r_tw1) = (try reg.resolve_detailed("odbc32.dll", .Name("ODBCSetTryWaitValue"))) else { assert(false); return }
+        let .Ok(r_tw2) = (try reg.resolve_detailed("odbc32.dll", .Name("ODBSetTryWaitValue"))) else { assert(false); return }
+        let .Ok(r_tw3) = (try reg.resolve_detailed("odbc32.dll", .Ordinal(86u16))) else { assert(false); return }
+        assert(r_tw1.target == r_tw2.target && r_tw1.target == r_tw3.target)
+
+        // ODBCSharedTraceFlag DataPtr matches @300
+        let flag_va = st.shared_trace_flag_va()
+        assert(flag_va != 0u64)
+        let .Ok(r_tf1) = (try reg.resolve_detailed("odbc32.dll", .Name("ODBCSharedTraceFlag"))) else { assert(false); return }
+        let .Ok(r_tf2) = (try reg.resolve_detailed("odbc32.dll", .Ordinal(300u16))) else { assert(false); return }
+        assert(r_tf1.target == .DataPtr(flag_va) && r_tf2.target == .DataPtr(flag_va))
+        assert(data_exports(st).len() == 1u64)
+
+        // All 36 odbccu32 forwards resolve by name and ordinal to odbc32
+        for i in 0u64..FORWARD_EXPORT_COUNT {
+            let sym = ODBCCU32_FORWARD_NAMES[i]
+            let ord = ODBCCU32_FORWARD_ORDINALS[i]
+            let .Ok(a) = (try reg.resolve_detailed("odbccu32.dll", .Name(sym.clone()))) else { assert(false); return }
+            let .Ok(b) = (try reg.resolve_detailed("odbccu32.dll", .Ordinal(ord))) else { assert(false); return }
+            let .Ok(c) = (try reg.resolve_detailed("odbc32.dll", .Name(sym.clone()))) else { assert(false); return }
+            assert(a.target == c.target && b.target == c.target)
+        }
+        // ReleaseCLStmtResources (#6) stays a WineStub
+        let .Ok(r_stub) = (try reg.resolve_detailed("odbccu32.dll", .Ordinal(6u16))) else { assert(false); return }
+        assert(r_stub.target is .WineStub { .. })
+
+        // Every one of the 251 slots is callable cleanly under .Unavailable with zeroed args
+        let zero = Win64Args {}
+        for i in 0u64..EXPORT_COUNT {
+            let .Some(va) = export_va(low_u32(i)) else { assert(false); return }
+            assert(dispatch_va(mut st, va, zero).is_some())
+        }
+
+        // Idempotent destroy and post-destroy dispatch returns .None
+        st.destroy()
+        st.destroy()
+        assert(dispatch_va(mut st, DISPATCH_BASE, zero).is_none())
+        assert(dispatch_by_id(mut st, 0u32, zero).is_none())
+        assert(dispatch_by_name(mut st, "SQLFetch", zero).is_none())
+    }
+}
+
+test "odbcbcp session bindings colfmt dbprtype and fail closed" {
+    provide { port_guest_mem.GuestMemSys, OdbcExtHost.Unavailable } {
+        let st = OdbcExtState.new()
+        let (pg, plen) = t_alloc_page(TEST_PAGE_BYTES)
+        t_put_a(pg, "dbo.items")
+
+        assert(t_rax_i32(dispatch_by_name(mut st, "LibMain", Win64Args {})) == WIN32_TRUE)
+        let hdbc = 0x0DBC_1234u64
+        let st_args = pg + 256u64
+        assert(wr_i32(st_args, BCP_DB_IN))
+        let a_init = Win64Args { rcx: hdbc, rdx: pg, r8: 0u64, r9: 0u64, stack_args_va: st_args }
+        assert(t_rax_i32(dispatch_by_name(mut st, "bcp_initA", a_init)) == BCP_SUCCEED)
+        assert(api_bcp_columns(mut st, hdbc, 2i32) == BCP_SUCCEED)
+        assert(api_bcp_bind(mut st, hdbc, pg + 512u64, 0i32, 4i32, 0u64, 0i32, 56i32, 1i32) == BCP_SUCCEED)
+        assert(api_bcp_collen(mut st, hdbc, 8i32, 1i32) == BCP_SUCCEED)
+        assert(api_bcp_colptr(mut st, hdbc, pg + 600u64, 1i32) == BCP_SUCCEED)
+        assert(wr_i32(pg + 700u64, 42i32))
+        assert(api_bcp_setcolfmt(mut st, hdbc, 1i32, 7i32, pg + 700u64, 4i32) == BCP_FAIL)
+        assert(api_bcp_setcolfmt(mut st, hdbc, 1i32, 3i32, pg + 700u64, 4i32) == BCP_SUCCEED)
+        assert(api_bcp_getcolfmt(st, hdbc, 1i32, 3i32, pg + 708u64, 4i32, pg + 716u64) == BCP_SUCCEED)
+        assert(rd_i32(pg + 708u64) == .Some(42i32))
+        assert(api_bcp_sendrow(mut st, hdbc) == BCP_SUCCEED)
+        assert(api_bcp_sendrow(mut st, hdbc) == BCP_SUCCEED)
+        assert(api_bcp_batch(mut st, hdbc) == 2i32)
+        assert(api_bcp_exec(st, hdbc, pg + 720u64) == BCP_FAIL)
+        assert(api_bcp_done(mut st, hdbc) == 0i32)
+        assert(api_bcp_done(mut st, hdbc) == -1i32)
+
+        let .Some(pa) = dispatch_by_name(mut st, "dbprtypeA", Win64Args { rcx: 56u64 }) else { assert(false); return }
+        assert(t_read_a(pa, 32u64) == "int")
+        let .Some(pw) = dispatch_by_name(mut st, "dbprtypeW", Win64Args { rcx: 231u64 }) else { assert(false); return }
+        assert(t_read_w(pw, 32u64) == "nvarchar")
+        let .Some(pu) = dispatch_by_name(mut st, "dbprtypeA", Win64Args { rcx: 9999u64 }) else { assert(false); return }
+        assert(t_read_a(pu, 8u64).is_empty())
+
+        assert(api_sql_linked_servers(0u64) == SQL_ERROR)
+        assert(api_sql_init_enum_servers(0u64, 0u64) == 0u64)
+        st.destroy()
+        t_free_page(pg, plen)
+    }
+}
+
+test "odbccp32 installer profile dsn driver manager and try wait" {
+    provide { port_guest_mem.GuestMemSys, OdbcExtHost.Unavailable } {
+        let st = OdbcExtState.new()
+        let (pg, plen) = t_alloc_page(TEST_PAGE_BYTES)
+
+        // Config mode
+        assert(api_sql_get_config_mode(mut st, pg) == WIN32_TRUE)
+        assert(rd_u16(pg) == .Some(ODBC_BOTH_DSN))
+        assert(api_sql_set_config_mode(mut st, ODBC_USER_DSN) == WIN32_TRUE)
+        assert(api_sql_set_config_mode(mut st, 99u16) == WIN32_FALSE)
+        assert(api_sql_installer_error_a(st, 1u16, pg + 4u64, pg + 16u64, 6u16, pg + 8u64) == SQL_SUCCESS_WITH_INFO)
+        assert(rd_u32(pg + 4u64) == .Some(ODBC_ERROR_INVALID_PARAM_SEQUENCE))
+        assert(t_read_a(pg + 16u64, 16u64) == "Inval")
+
+        // 8-error cap
+        for _ in 0u64..10u64 {
+            t_put_w(pg + 128u64, "err")
+            let _ = api_sql_post_installer_error_w(mut st, 7u32, pg + 128u64)
+        }
+        assert(api_sql_installer_error_w(st, 9u16, 0u64, 0u64, 0u16, 0u64) == SQL_NO_DATA)
+
+        // SQLValidDSN
+        t_put_a(pg + 256u64, "GoodDsn_1")
+        assert(api_sql_valid_dsn_a(mut st, pg + 256u64) == WIN32_TRUE)
+        t_put_w(pg + 300u64, "Bad[Dsn]")
+        assert(api_sql_valid_dsn_w(mut st, pg + 300u64) == WIN32_FALSE)
+
+        // Shared ODBCGetTryWaitValue / ODBSetTryWaitValue alias
+        assert(t_rax_u32(dispatch_by_name(mut st, "ODBCGetTryWaitValue", Win64Args {})) == 120u32)
+        assert(t_rax_i32(dispatch_by_name(mut st, "ODBSetTryWaitValue", Win64Args { rcx: 45u64 })) == WIN32_TRUE)
+        assert(t_rax_u32(dispatch_by_name(mut st, "ODBCGetTryWaitValue", Win64Args {})) == 45u32)
+
+        // INI case-insensitive overwrite & delete
+        t_put_a(pg + 400u64, "Sec")
+        t_put_a(pg + 416u64, "Key")
+        t_put_a(pg + 432u64, "v1")
+        t_put_a(pg + 448u64, "custom.ini")
+        assert(api_sql_write_private_profile_string_a(mut st, pg + 400u64, pg + 416u64, pg + 432u64, pg + 448u64) == WIN32_TRUE)
+        t_put_a(pg + 416u64, "KEY")
+        t_put_a(pg + 432u64, "v2")
+        assert(api_sql_write_private_profile_string_a(mut st, pg + 400u64, pg + 416u64, pg + 432u64, pg + 448u64) == WIN32_TRUE)
+        let n = api_sql_get_private_profile_string_a(mut st, pg + 400u64, pg + 416u64, 0u64, pg + 512u64, 64i32, pg + 448u64)
+        assert(n == 2i32 && t_read_a(pg + 512u64, 16u64) == "v2")
+
+        // SQLWriteFileDSN / SQLReadFileDSN
+        t_put_w(pg + 600u64, "app.dsn")
+        t_put_w(pg + 640u64, "ODBC")
+        t_put_w(pg + 680u64, "DBQ")
+        t_put_w(pg + 720u64, "test.db")
+        assert(t_rax_i32(dispatch_by_name(mut st, "SQLWriteFileDSNW", Win64Args { rcx: pg + 600u64, rdx: pg + 640u64, r8: pg + 680u64, r9: pg + 720u64 })) == WIN32_TRUE)
+        assert(api_sql_read_file_dsn_w(mut st, pg + 600u64, pg + 640u64, pg + 680u64, pg + 800u64, 64u16, pg + 790u64) == WIN32_TRUE)
+        assert(t_read_w(pg + 800u64, 32u64) == "test.db")
+
+        // Install / remove driver usage count
+        t_put_zz_w(pg + 1024u64, ["CustomDrv", "Driver=custom.dll"])
+        assert(api_sql_install_driver_ex_w(mut st, pg + 1024u64, 0u64, pg + 1280u64, 128u16, pg + 1200u64, ODBC_INSTALL_COMPLETE, pg + 1208u64) == WIN32_TRUE)
+        assert(rd_u32(pg + 1208u64) == .Some(1u32))
+        t_put_w(pg + 1500u64, "CustomDrv")
+        assert(api_sql_remove_driver_w(mut st, pg + 1500u64, 0i32, pg + 1208u64) == WIN32_TRUE)
+        assert(rd_u32(pg + 1208u64) == .Some(0u32))
+
+        // SQLConfigDataSource add + remove
+        t_put_w(pg + 1600u64, BUILTIN_SQLITE_DRIVER)
+        t_put_zz_w(pg + 1700u64, ["DSN=MyDsn", "Database=:memory:"])
+        assert(api_sql_config_data_source_w(mut st, 0u64, ODBC_ADD_DSN, pg + 1600u64, pg + 1700u64) == WIN32_TRUE)
+        assert(cfg_lookup_dsn_props(st.config, "MyDsn").is_some())
+        assert(api_sql_remove_dsn_from_ini_w(mut st, pg + 1708u64) == WIN32_TRUE)
+        assert(cfg_lookup_dsn_props(st.config, "MyDsn").is_none())
+
+        // SQLCreateDataSourceExW: user DSN + fail-closed DSNC_ATTEMPT_CONN under .Unavailable
+        let info = pg + 2048u64
+        assert(zero_guest_bytes(info, 560u64))
+        assert(wr_u32(info, 560u32))
+        assert(wr_u32(info + 16u64, EV_CREATE_USER_DSN))
+        assert(wr_u32(info + 24u64, DSNC_ATTEMPT_CONN))
+        t_put_w(info + 28u64, "NewDsn")
+        assert(t_rax_i32(dispatch_by_name(mut st, "SQLCreateDataSourceExW", Win64Args { rcx: info })) == WIN32_FALSE)
+        assert(wr_u32(info + 24u64, 0u32))
+        assert(t_rax_i32(dispatch_by_name(mut st, "SQLCreateDataSourceExW", Win64Args { rcx: info })) == WIN32_TRUE)
+        assert(cfg_lookup_dsn_props(st.config, "NewDsn").is_some())
+
+        // Unimplemented UI installer functions stay honest FALSE / 0
+        assert(t_rax_i32(dispatch_by_name(mut st, "SQLManageDataSources", Win64Args {})) == WIN32_FALSE)
+        assert(dispatch_by_name(mut st, "ODBCCPlApplet", Win64Args {}) == .Some(0u64))
+        assert(api_sql_remove_driver_manager(pg + 1208u64) == WIN32_TRUE)
+        st.destroy()
+        t_free_page(pg, plen)
+    }
+}
+
+test "odbc32 handles trace flag diagnostics locks and fail closed" {
+    provide { port_guest_mem.GuestMemSys, OdbcExtHost.Unavailable } {
+        let st = OdbcExtState.new()
+        let (pg, plen) = t_alloc_page(TEST_PAGE_BYTES)
+        assert(st.init_data())
+        let flag_va = st.shared_trace_flag_va()
+
+        // Alloc ENV -> DBC requires ODBC_VERSION first
+        assert(t_rax_i16(dispatch_by_name(mut st, "SQLAllocHandle", Win64Args { rcx: 1u64, r8: pg })) == SQL_SUCCESS)
+        let henv = rd_u64(pg) ?? 0u64
+        assert(henv != 0u64 && (henv >> 56u64) == 0u64)
+        assert(t_rax_i16(dispatch_by_name(mut st, "SQLAllocHandle", Win64Args { rcx: 2u64, rdx: henv, r8: pg + 8u64 })) == SQL_ERROR)
+        assert(api_sql_set_env_attr(mut st, henv, SQL_ATTR_ODBC_VERSION, SQL_OV_ODBC3, 0i32) == SQL_SUCCESS)
+        assert(api_sql_alloc_handle(mut st, SQL_HANDLE_DBC, henv, pg + 8u64) == SQL_SUCCESS)
+        let hdbc = rd_u64(pg + 8u64) ?? 0u64
+
+        // Dynamic ODBCSharedTraceFlag write overrides trace state
+        assert(wr_u32(flag_va, 1u32))
+        assert(get_connect_attr_impl(mut st, hdbc, SQL_ATTR_TRACE, pg + 16u64, 4i32, 0u64, false) == SQL_SUCCESS)
+        assert(rd_u32(pg + 16u64) == .Some(1u32))
+
+        // PostComponentError + SearchStatusCode + SQLGetDiagRec + VFreeErrors
+        let pce = pg + 256u64
+        assert(zero_guest_bytes(pce, 0x40u64))
+        t_put_w(pg + 400u64, "42S02")
+        t_put_w(pg + 432u64, "missing table")
+        assert(wr_u32(pce, 0x40u32))
+        assert(wr_u64(pce + 0x08u64, hdbc))
+        assert(wr_u64(pce + 0x10u64, pg + 400u64))
+        assert(wr_i32(pce + 0x18u64, 17i32))
+        assert(wr_u64(pce + 0x20u64, pg + 432u64))
+        assert(wr_u32(pce + 0x2Cu64, 1u32))
+        assert(dispatch_by_name(mut st, "PostComponentError", Win64Args { rcx: pce }) == .Some(0u64))
+        assert(api_search_status_code(mut st, hdbc, pg + 400u64) == WIN32_TRUE)
+        assert(get_diag_rec_impl(st, SQL_HANDLE_DBC, hdbc, 1i16, pg + 512u64, pg + 544u64, pg + 560u64, 64i16, pg + 552u64, false) == SQL_SUCCESS)
+        assert(t_read_a(pg + 512u64, 8u64) == "42S02")
+        assert(rd_i32(pg + 544u64) == .Some(17i32))
+        api_v_free_errors(mut st, hdbc)
+        assert(api_search_status_code(mut st, hdbc, pg + 400u64) == WIN32_FALSE)
+
+        // SQLGetFunctions & SQLNativeSql
+        assert(api_sql_get_functions(mut st, hdbc, 0u16, pg + 600u64) == SQL_SUCCESS)
+        t_put_a(pg + 700u64, "SELECT 1")
+        assert(native_sql_impl(st, hdbc, pg + 700u64, SQL_NTS, pg + 768u64, 32i32, pg + 760u64, false) == SQL_SUCCESS)
+        assert(t_read_a(pg + 768u64, 16u64) == "SELECT 1")
+
+        // Fail-closed connect under .Unavailable
+        t_put_a(pg + 900u64, "DRIVER={SQLite3 ODBC Driver};DATABASE=:memory:;")
+        let a_conn = Win64Args { rcx: hdbc, rdx: 0u64, r8: pg + 900u64, r9: i16_to_u16(-3i16).to_u64() }
+        assert(t_rax_i16(dispatch_by_name(mut st, "SQLDriverConnectA", a_conn)) == SQL_ERROR)
+
+        // SQLDrivers & SQLDataSources & SQLGetDiagField & SQLError
+        assert(enum_drivers_impl(mut st, henv, SQL_FETCH_FIRST, pg + 1024u64, 64i16, pg + 1000u64, pg + 1100u64, 128i16, pg + 1008u64, false) == SQL_SUCCESS)
+        assert(t_read_a(pg + 1024u64, 64u64) == BUILTIN_SQLITE_DRIVER)
+        assert(enum_data_sources_impl(mut st, henv, SQL_FETCH_FIRST, pg + 1024u64, 64i16, pg + 1000u64, pg + 1100u64, 64i16, pg + 1008u64, false) == SQL_NO_DATA)
+        assert(get_diag_field_impl(st, SQL_HANDLE_DBC, hdbc, 0i16, SQL_DIAG_NUMBER, pg + 1200u64, 4i16, 0u64, false) == SQL_SUCCESS)
+        assert(rd_i32(pg + 1200u64) == .Some(1i32))
+        assert(sql_error_impl(mut st, henv, hdbc, 0u64, pg + 1216u64, 0u64, pg + 1232u64, 64i16, 0u64, false) == SQL_SUCCESS)
+        assert(sql_error_impl(mut st, henv, hdbc, 0u64, pg + 1216u64, 0u64, pg + 1232u64, 64i16, 0u64, false) == SQL_NO_DATA)
+
+        // LockHandle recursive lock/unlock does not crash or block same thread
+        api_lock_handle(mut st, hdbc, SQL_HANDLE_DBC.to_i32(), 1i32)
+        api_lock_handle(mut st, hdbc, SQL_HANDLE_DBC.to_i32(), 0i32)
+
+        // Cannot free ENV while DBC is open
+        assert(api_sql_free_handle(mut st, SQL_HANDLE_ENV, henv) == SQL_ERROR)
+        assert(api_sql_free_handle(mut st, SQL_HANDLE_DBC, hdbc) == SQL_SUCCESS)
+        assert(api_sql_free_handle(mut st, SQL_HANDLE_ENV, henv) == SQL_SUCCESS)
+        st.destroy()
+        t_free_page(pg, plen)
+    }
+}
+
+test "odbc32 mock host sqlite query descriptors catalog perf odbcint and retail ui" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (ctl, clen) = t_alloc_page(4096u64)
+        let (pg, plen) = t_alloc_page(TEST_PAGE_BYTES)
+        assert(wr_u64(ctl + CTL_THREAD_ID, 1u64))
+        assert(wr_u32(ctl + CTL_PERF_FIRST, 100u32))
+        assert(wr_u32(ctl + CTL_PERF_LAST, 112u32))
+        assert(wr_u32(ctl + CTL_PERF_HELP, 101u32))
+        let pe = build_mock_odbcint_pe()
+        assert(wr_u64(ctl + CTL_PE_LEN, pe.len()))
+        assert(write_guest_bytes(ctl + CTL_PE_BASE, pe.view_of()))
+
+        provide { MockOdbcHost(ctl) } {
+            let st = OdbcExtState.new()
+            assert(api_sql_alloc_handle_std(mut st, SQL_HANDLE_ENV, 0u64, pg) == SQL_SUCCESS)
+            let henv = rd_u64(pg) ?? 0u64
+            assert(api_sql_set_env_attr(mut st, henv, SQL_ATTR_ODBC_VERSION, SQL_OV_ODBC3, 0i32) == SQL_SUCCESS)
+            assert(api_sql_alloc_handle(mut st, SQL_HANDLE_DBC, henv, pg + 8u64) == SQL_SUCCESS)
+            let hdbc = rd_u64(pg + 8u64) ?? 0u64
+
+            // PostODBCError loads PE32+ RT_STRING (comp=1, state=2 -> ID 4 "HY000", msg=5)
+            api_post_odbc_error(mut st, 1u16, hdbc, 2u16, 5u16)
+            assert(get_diag_rec_impl(st, SQL_HANDLE_DBC, hdbc, 1i16, pg + 64u64, 0u64, pg + 96u64, 64i16, 0u64, false) == SQL_SUCCESS)
+            assert(t_read_a(pg + 64u64, 8u64) == "HY000")
+            assert(t_read_a(pg + 96u64, 64u64) == "[MockDM]Synthetic message")
+            // ValidateErrorQueue callback invoked
+            assert(api_validate_error_queue(mut st, hdbc, MOCK_CB_VALID) == WIN32_TRUE)
+            assert((rd_u64(ctl + CTL_CB_CALLS) ?? 0u64) == 1u64)
+
+            // Connect + prepare/execute/bind/fetch/scroll/bookmark/SQLGetData
+            t_put_a(pg + 256u64, "DRIVER={SQLite3 ODBC Driver};DATABASE=:memory:;")
+            assert(driver_connect_impl(mut st, hdbc, pg + 256u64, -3i16, pg + 512u64, 128i16, pg + 500u64, false) == SQL_SUCCESS)
+            assert(api_sql_alloc_handle(mut st, SQL_HANDLE_STMT, hdbc, pg + 16u64) == SQL_SUCCESS)
+            let hstmt = rd_u64(pg + 16u64) ?? 0u64
+            assert(api_sql_set_stmt_attr(mut st, hstmt, SQL_ATTR_USE_BOOKMARKS, SQL_UB_VARIABLE, 0i32) == SQL_SUCCESS)
+
+            // Descriptor copy & set/get field
+            assert(api_sql_alloc_handle(mut st, SQL_HANDLE_DESC, hdbc, pg + 24u64) == SQL_SUCCESS)
+            assert(api_sql_alloc_handle(mut st, SQL_HANDLE_DESC, hdbc, pg + 32u64) == SQL_SUCCESS)
+            let hd1 = rd_u64(pg + 24u64) ?? 0u64
+            let hd2 = rd_u64(pg + 32u64) ?? 0u64
+            assert(set_desc_field_impl(mut st, hd1, 0i16, SQL_DESC_ARRAY_SIZE, 4u64, 0i32, false) == SQL_SUCCESS)
+            assert(api_sql_copy_desc(mut st, hd1, hd2) == SQL_SUCCESS)
+            assert(get_desc_field_impl(mut st, hd2, 0i16, SQL_DESC_ARRAY_SIZE, pg + 40u64, 8i32, 0u64, false) == SQL_SUCCESS)
+            assert(rd_u64(pg + 40u64) == .Some(4u64))
+
+            // SELECT via dispatch
+            t_put_a(pg + 700u64, "SELECT id, name FROM items WHERE id = ?")
+            assert(wr_i32(pg + 760u64, 10i32))
+            assert(api_sql_bind_parameter(mut st, hstmt, 1u16, 1i16, SQL_C_LONG, SQL_INTEGER_TYPE, 0u64, 0i16, pg + 760u64, 4i64, 0u64) == SQL_SUCCESS)
+            assert(api_sql_bind_col(mut st, hstmt, 0u16, SQL_C_BINARY, pg + 800u64, 8i64, pg + 808u64) == SQL_SUCCESS)
+            assert(api_sql_bind_col(mut st, hstmt, 1u16, SQL_C_LONG, pg + 816u64, 4i64, pg + 824u64) == SQL_SUCCESS)
+            assert(t_rax_i16(dispatch_by_name_with_host(mut st, "SQLExecDirectA", Win64Args { rcx: hstmt, rdx: pg + 700u64, r8: i32_to_rax(-3i32) })) == SQL_SUCCESS)
+            assert(rd_i64(ctl + CTL_BOUND_I64) == .Some(10i64))
+            assert(api_sql_num_result_cols(mut st, hstmt, pg + 840u64) == SQL_SUCCESS)
+            assert(rd_i16(pg + 840u64) == .Some(2i16))
+
+            // Fetch row 1 + chunked SQLGetData on col 2
+            assert(t_rax_i16(dispatch_by_name_with_host(mut st, "SQLFetch", Win64Args { rcx: hstmt })) == SQL_SUCCESS)
+            assert(rd_i32(pg + 816u64) == .Some(10i32))
+            let bm1 = rd_u64(pg + 800u64) ?? 0u64
+            assert(api_sql_get_data(mut st, hstmt, 2u16, SQL_C_CHAR, pg + 900u64, 6i64, pg + 912u64) == SQL_SUCCESS_WITH_INFO)
+            assert(t_read_a(pg + 900u64, 16u64) == "alpha")
+            assert(api_sql_get_data(mut st, hstmt, 2u16, SQL_C_CHAR, pg + 900u64, 16i64, pg + 912u64) == SQL_SUCCESS)
+            assert(t_read_a(pg + 900u64, 16u64) == "-beta")
+            assert(api_sql_get_data(mut st, hstmt, 2u16, SQL_C_CHAR, pg + 900u64, 16i64, pg + 912u64) == SQL_NO_DATA)
+
+            // Fetch row 2, then SQLBulkOperations(SQL_FETCH_BY_BOOKMARK) back to bm1
+            assert(t_rax_i16(dispatch_by_name_with_host(mut st, "SQLFetch", Win64Args { rcx: hstmt })) == SQL_SUCCESS)
+            assert(rd_i32(pg + 816u64) == .Some(20i32))
+            assert(wr_u64(pg + 800u64, bm1))
+            assert(t_rax_i16(dispatch_by_name_with_host(mut st, "SQLBulkOperations", Win64Args { rcx: hstmt, rdx: SQL_FETCH_BY_BOOKMARK.to_u64() })) == SQL_SUCCESS)
+            assert(rd_i32(pg + 816u64) == .Some(10i32))
+            assert(close_cursor_impl(mut st, hstmt, true) == SQL_SUCCESS)
+
+            // ODBCQualifyFileDSNW appends default Data Sources dir and .dsn
+            assert(zero_guest_bytes(pg + 1260u64, 520u64))
+            t_put_w(pg + 1260u64, "sample")
+            assert(api_odbc_qualify_file_dsn_w(pg + 1260u64) == SQL_SUCCESS)
+            assert(t_read_w(pg + 1260u64, 260u64).ends_with("sample.dsn"))
+
+            // PostODBCComponentError with explicit row/col on hstmt
+            let poce = pg + 1800u64
+            assert(zero_guest_bytes(poce, 0x28u64))
+            assert(wr_u32(poce, 0x28u32))
+            assert(wr_u64(poce + 0x08u64, hstmt))
+            assert(wr_u16(poce + 0x10u64, 1u16))
+            assert(wr_u16(poce + 0x12u64, 2u16))
+            assert(wr_u16(poce + 0x14u64, 5u16))
+            assert(wr_i64(poce + 0x18u64, 3i64))
+            assert(wr_i32(poce + 0x20u64, 2i32))
+            api_v_free_errors(mut st, hstmt)
+            api_post_odbc_component_error(mut st, poce)
+            assert(get_diag_field_impl(st, SQL_HANDLE_DBC, hdbc, 1i16, SQL_DIAG_ROW_NUMBER, pg + 1848u64, 8i16, 0u64, false) == SQL_ERROR)
+            assert(get_diag_field_impl(st, SQL_HANDLE_STMT, hstmt, 1i16, SQL_DIAG_ROW_NUMBER, pg + 1848u64, 8i16, 0u64, false) == SQL_SUCCESS)
+            assert(rd_i64(pg + 1848u64) == .Some(3i64))
+            assert(get_diag_field_impl(st, SQL_HANDLE_STMT, hstmt, 1i16, SQL_DIAG_COLUMN_NUMBER, pg + 1856u64, 4i16, 0u64, false) == SQL_SUCCESS)
+            assert(rd_i32(pg + 1856u64) == .Some(2i32))
+
+            // 13-arg SQLForeignKeysA via dispatch_host_call_with_host (rsp + 0x20 = stack_args_va)
+            t_put_a(pg + 1000u64, "child_tbl")
+            let rsp = pg + 1100u64
+            let sa = rsp + WIN64_HOST_CALL_STACK_ARGS_OFFSET
+            assert(zero_guest_bytes(rsp, 128u64))
+            assert(wr_u64(sa + 7u64 * 8u64, pg + 1000u64))
+            assert(wr_u64(sa + 8u64 * 8u64, i16_to_u16(-3i16).to_u64()))
+            let .Some(fk_id) = export_id_by_name("SQLForeignKeysA") else { assert(false); return }
+            let .Some(fk_tok) = export_token(fk_id) else { assert(false); return }
+            assert(t_rax_i16(dispatch_host_call_with_host(mut st, fk_tok, hstmt, 0u64, 0u64, 0u64, rsp)) == SQL_SUCCESS)
+            assert((rd_u64(ctl + CTL_FK_SQL_SEEN) ?? 0u64) == 1u64)
+            assert(t_read_a(ctl + CTL_FK_PARAM6, 32u64) == "child_tbl")
+            assert(close_cursor_impl(mut st, hstmt, false) == SQL_SUCCESS)
+
+            // Data-at-execution: SQL_DATA_AT_EXEC (-2) -> SQL_NEED_DATA -> SQLParamData -> SQLPutData -> SQLParamData
+            t_put_a(pg + 1860u64, "INSERT INTO items(name) VALUES(?)")
+            assert(wr_i64(pg + 1920u64, -2i64))
+            assert(api_sql_bind_parameter(mut st, hstmt, 1u16, 1i16, SQL_C_CHAR, SQL_VARCHAR, 32u64, 0i16, 0xCAFEu64, 32i64, pg + 1920u64) == SQL_SUCCESS)
+            assert(t_rax_i16(dispatch_by_name_with_host(mut st, "SQLExecDirectA", Win64Args { rcx: hstmt, rdx: pg + 1860u64, r8: i32_to_rax(-3i32) })) == SQL_NEED_DATA)
+            assert(api_sql_param_data(mut st, hstmt, pg + 1928u64) == SQL_NEED_DATA)
+            assert(rd_u64(pg + 1928u64) == .Some(0xCAFEu64))
+            t_put_a(pg + 1940u64, "hello")
+            assert(api_sql_put_data(mut st, hstmt, pg + 1940u64, 5i64) == SQL_SUCCESS)
+            assert(api_sql_param_data(mut st, hstmt, pg + 1928u64) == SQL_SUCCESS)
+
+            // Transactions: SQLEndTran & CursorLibTransact
+            assert(set_connect_attr_impl(mut st, hdbc, SQL_ATTR_AUTOCOMMIT, 0u64, 0i32, false) == SQL_SUCCESS)
+            assert(wr_u64(ctl + CTL_IN_TX, 1u64))
+            assert(api_cursor_lib_transact(mut st, henv, hdbc, 0u16) == SQL_SUCCESS)
+            assert((rd_u64(ctl + CTL_EXEC_COMMITS) ?? 0u64) == 1u64)
+            assert(wr_u64(ctl + CTL_IN_TX, 1u64))
+            assert(api_sql_end_tran(mut st, SQL_HANDLE_DBC, hdbc, SQL_ROLLBACK) == SQL_SUCCESS)
+            assert((rd_u64(ctl + CTL_EXEC_ROLLBACKS) ?? 0u64) == 1u64)
+
+            // Perf counters Open / Collect / Close
+            assert(api_open_odbc_perf_data(mut st, 0u64) == ERROR_SUCCESS)
+            t_put_w(pg + 2000u64, "Global")
+            assert(wr_u64(pg + 2048u64, pg + 3000u64))
+            assert(wr_u32(pg + 2056u64, 4096u32))
+            assert(wr_u32(pg + 2060u64, 0u32))
+            assert(api_collect_odbc_perf_data(st, pg + 2000u64, pg + 2048u64, pg + 2056u64, pg + 2060u64) == ERROR_SUCCESS)
+            assert(rd_u32(pg + 2060u64) == .Some(1u32))
+            assert(api_close_odbc_perf_data(mut st) == ERROR_SUCCESS)
+
+            // Retail UI: SelectTransDlg + SQLLoadDriverListBox + SQLLoadDataSourcesListBox
+            cfg_write_profile(mut st.config, "ODBCINST.INI", "ODBC Translators", .Some("MockTrans"), .Some("Installed"))
+            cfg_write_profile(mut st.config, "ODBCINST.INI", "MockTrans", .Some("Setup"), .Some("C:\\Windows\\System32\\mocktr.dll"))
+            cfg_write_profile(mut st.config, "ODBCINST.INI", "MockTrans", .Some("Translator"), .Some("C:\\Windows\\System32\\mocktr.dll"))
+            let tp = pg + 8000u64
+            assert(zero_guest_bytes(tp, 0x38u64))
+            assert(wr_u64(tp, pg + 8100u64))
+            assert(wr_u16(tp + 0x08u64, 64u16))
+            assert(wr_u64(tp + 0x10u64, pg + 8080u64))
+            assert(wr_u64(tp + 0x18u64, pg + 8300u64))
+            assert(wr_u16(tp + 0x20u64, 128u16))
+            assert(wr_u64(tp + 0x28u64, pg + 8088u64))
+            assert(wr_u64(tp + 0x30u64, pg + 8096u64))
+            assert(api_select_trans_dlg(mut st, MOCK_HDLG, WM_INITDIALOG, 0u64, tp.cast_signed()) == 0i64)
+            assert((rd_u64(ctl + CTL_LB_ADDS) ?? 0u64) == 1u64)
+            assert(api_select_trans_dlg(mut st, MOCK_HDLG, WM_COMMAND, IDOK.to_u64(), 0i64) == 1i64)
+            assert(t_read_w(pg + 8100u64, 64u64) == "MockTrans")
+            assert(rd_u32(pg + 8096u64) == .Some(0x42u32))
+            assert(rd_i64(ctl + CTL_END_DLG) == .Some(1i64))
+
+            api_sql_load_driver_list_box(mut st, MOCK_HLV)
+            assert((rd_u64(ctl + CTL_LV_COLS) ?? 0u64) >= 5u64)
+            assert((rd_u64(ctl + CTL_LV_INSERTS) ?? 0u64) >= 1u64)
+            assert(wr_u64(ctl + CTL_LV_INSERTS, 0u64))
+            cfg_write_profile(mut st.config, "ODBC.INI", "ODBC Data Sources", .Some("UiDsn"), .Some(BUILTIN_SQLITE_DRIVER))
+            // Retail behavior: ODBC_BOTH_DSN aborts on first DSN after LVM_DELETEALLITEMS
+            api_sql_load_data_sources_list_box(mut st, MOCK_HLV)
+            assert((rd_u64(ctl + CTL_LV_INSERTS) ?? 0u64) == 0u64)
+            assert(api_sql_set_config_mode(mut st, ODBC_USER_DSN) == WIN32_TRUE)
+            api_sql_load_data_sources_list_box(mut st, MOCK_HLV)
+            assert((rd_u64(ctl + CTL_LV_INSERTS) ?? 0u64) >= 1u64)
+
+            // destroy_with_host closes the live SQLite DB handle
+            st.destroy_with_host()
+            assert((rd_u64(ctl + CTL_CLOSE_CNT) ?? 0u64) == 1u64)
+        }
+        t_free_page(pg, plen)
+        t_free_page(ctl, clen)
+    }
+}

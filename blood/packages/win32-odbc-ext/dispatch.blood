@@ -1,0 +1,558 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{odbc32,odbcbcp,odbccp32}.rs and
+// crates/win32-rt/src/misc/odbc32/{catalog,descriptors,input,metadata,msg187,
+// odbc157,parameters,perf,retail,rowset}.rs, adapted from Wine 11.23 / 12.0-rc2.
+// Copyright 1993-2026 the Wine project authors, 1999 Xiang Li, Corel
+// Corporation, 2005 Mike McCormack for CodeWeavers, 2005 Hans Leidekker,
+// and 2007 Bill Medland. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Range-split Win64 ABI dispatch for all `251` unique local slots of
+/// `win32_odbc_ext` (slot `0x86`): `84` + `83` (`odbc32.dll`), `28`
+/// (`odbcbcp.dll`), and `56` (`odbccp32.dll`) arms — every `match` is
+/// strictly `<= 85` arms (`<= 128`). Zero XMM/float args or returns; zero
+/// sret; max arity `13` (`SQLForeignKeys{,A,W}`).
+namespace win32_odbc_ext
+
+priv fn dispatch_empty_cat3(
+    mut st: OdbcExtState,
+    a: Win64Args,
+    kind: u32,
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    let pts: [(u64, i16); 3] = [
+        (a.rdx, a.i16(2u64)),
+        (a.r9, a.i16(4u64)),
+        (a.arg(5u64), a.i16(6u64)),
+    ]
+    open_empty_catalog(mut st, a.rcx, kind, pts)
+}
+
+priv fn dispatch_empty_cat4(
+    mut st: OdbcExtState,
+    a: Win64Args,
+    kind: u32,
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    let pts: [(u64, i16); 4] = [
+        (a.rdx, a.i16(2u64)),
+        (a.r9, a.i16(4u64)),
+        (a.arg(5u64), a.i16(6u64)),
+        (a.arg(7u64), a.i16(8u64)),
+    ]
+    open_empty_catalog(mut st, a.rcx, kind, pts)
+}
+
+priv fn dispatch_cat3(
+    mut st: OdbcExtState,
+    a: Win64Args,
+    op: u32,
+    wide: bool,
+    opt0: u16,
+    opt1: u16,
+    opt2: u16,
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    let pts: [(u64, i16); 3] = [
+        (a.rdx, a.i16(2u64)),
+        (a.r9, a.i16(4u64)),
+        (a.arg(5u64), a.i16(6u64)),
+    ]
+    catalog_query_impl(mut st, a.rcx, op, wide, pts, opt0, opt1, opt2)
+}
+
+priv fn dispatch_cat4(
+    mut st: OdbcExtState,
+    a: Win64Args,
+    op: u32,
+    wide: bool,
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    let pts: [(u64, i16); 4] = [
+        (a.rdx, a.i16(2u64)),
+        (a.r9, a.i16(4u64)),
+        (a.arg(5u64), a.i16(6u64)),
+        (a.arg(7u64), a.i16(8u64)),
+    ]
+    catalog_query_impl(mut st, a.rcx, op, wide, pts, 0u16, 0u16, 0u16)
+}
+
+priv fn dispatch_cat6(
+    mut st: OdbcExtState,
+    a: Win64Args,
+    wide: bool,
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    let pts: [(u64, i16); 6] = [
+        (a.rdx, a.i16(2u64)),
+        (a.r9, a.i16(4u64)),
+        (a.arg(5u64), a.i16(6u64)),
+        (a.arg(7u64), a.i16(8u64)),
+        (a.arg(9u64), a.i16(10u64)),
+        (a.arg(11u64), a.i16(12u64)),
+    ]
+    catalog_query_impl(mut st, a.rcx, 3u32, wide, pts, 0u16, 0u16, 0u16)
+}
+
+priv fn dispatch_special_cols(
+    mut st: OdbcExtState,
+    a: Win64Args,
+    wide: bool,
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    let pts: [(u64, i16); 3] = [
+        (a.r8, a.i16(3u64)),
+        (a.arg(4u64), a.i16(5u64)),
+        (a.arg(6u64), a.i16(7u64)),
+    ]
+    catalog_query_impl(mut st, a.rcx, 5u32, wide, pts, a.u16(1u64), a.u16(8u64), a.u16(9u64))
+}
+
+priv fn dispatch_odbc32_0_83(
+    mut st: OdbcExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    match id {
+        0u32 => .Some((api_close_odbc_perf_data(mut st)).to_u64()) // CloseODBCPerfData
+        1u32 => .Some((api_collect_odbc_perf_data(st, a.rcx, a.rdx, a.r8, a.r9)).to_u64()) // CollectODBCPerfData
+        2u32 => .Some(i16_to_rax(api_cursor_lib_transact(mut st, a.rcx, a.rdx, a.u16(2u64)))) // CursorLibTransact
+        3u32 => {
+            api_lock_handle(mut st, a.rcx, a.i32(1u64), a.i32(2u64))
+            .Some(0u64)
+        } // LockHandle
+        4u32 => .Some((api_odbc_get_try_wait_value(st)).to_u64()) // ODBCGetTryWaitValue
+        5u32 => .Some(i16_to_rax(api_odbc_internal_connect_w(mut st, a.rcx, a.rdx, a.r8, a.i16(3u64), a.arg(4u64), a.i16(5u64), a.arg(6u64), a.u16(7u64), a.u16(8u64)))) // ODBCInternalConnectW
+        6u32 => .Some(i16_to_rax(api_odbc_qualify_file_dsn_w(a.rcx))) // ODBCQualifyFileDSNW
+        7u32 => .Some(i32_to_rax(api_odbc_set_try_wait_value(mut st, a.u32(0u64)))) // ODBCSetTryWaitValue
+        8u32 => .Some((api_open_odbc_perf_data(mut st, a.rcx)).to_u64()) // OpenODBCPerfData
+        9u32 => {
+            api_post_component_error(mut st, a.rcx)
+            .Some(0u64)
+        } // PostComponentError
+        10u32 => {
+            api_post_odbc_component_error(mut st, a.rcx)
+            .Some(0u64)
+        } // PostODBCComponentError
+        11u32 => {
+            api_post_odbc_error(mut st, a.u16(0u64), a.rdx, a.u16(2u64), a.u16(3u64))
+            .Some(0u64)
+        } // PostODBCError
+        12u32 => .Some(i16_to_rax(api_sql_alloc_handle(mut st, SQL_HANDLE_DBC, a.rcx, a.rdx))) // SQLAllocConnect
+        13u32 => .Some(i16_to_rax(api_sql_alloc_handle_std(mut st, SQL_HANDLE_ENV, 0u64, a.rcx))) // SQLAllocEnv
+        14u32 => .Some(i16_to_rax(api_sql_alloc_handle(mut st, a.i16(0u64), a.rdx, a.r8))) // SQLAllocHandle
+        15u32 => .Some(i16_to_rax(api_sql_alloc_handle_std(mut st, a.i16(0u64), a.rdx, a.r8))) // SQLAllocHandleStd
+        16u32 => .Some(i16_to_rax(api_sql_alloc_handle(mut st, SQL_HANDLE_STMT, a.rcx, a.rdx))) // SQLAllocStmt
+        17u32 => .Some(i16_to_rax(api_sql_bind_col(mut st, a.rcx, a.u16(1u64), a.i16(2u64), a.r9, a.i64(4u64), a.arg(5u64)))) // SQLBindCol
+        18u32 => .Some(i16_to_rax(api_sql_bind_parameter(mut st, a.rcx, a.u16(1u64), 1i16, a.i16(2u64), a.i16(3u64), a.arg(4u64), a.i16(5u64), a.arg(6u64), 0i64, a.arg(7u64)))) // SQLBindParam
+        19u32 => .Some(i16_to_rax(api_sql_bind_parameter(mut st, a.rcx, a.u16(1u64), a.i16(2u64), a.i16(3u64), a.i16(4u64), a.arg(5u64), a.i16(6u64), a.arg(7u64), a.i64(8u64), a.arg(9u64)))) // SQLBindParameter
+        20u32 => .Some(i16_to_rax(browse_connect_impl(mut st, a.rcx, a.rdx, a.i16(2u64), a.r9, a.i16(4u64), a.arg(5u64), false))) // SQLBrowseConnect
+        21u32 => .Some(i16_to_rax(browse_connect_impl(mut st, a.rcx, a.rdx, a.i16(2u64), a.r9, a.i16(4u64), a.arg(5u64), false))) // SQLBrowseConnectA
+        22u32 => .Some(i16_to_rax(browse_connect_impl(mut st, a.rcx, a.rdx, a.i16(2u64), a.r9, a.i16(4u64), a.arg(5u64), true))) // SQLBrowseConnectW
+        23u32 => .Some(i16_to_rax(transfer_rows(mut st, a.rcx, 1u32, 0u16, 0i64, a.i16(1u64), 0u64, false, 0u64, 0u64))) // SQLBulkOperations
+        24u32 => .Some(i16_to_rax(api_sql_cancel(mut st, a.rcx))) // SQLCancel
+        25u32 => .Some(i16_to_rax(close_cursor_impl(mut st, a.rcx, true))) // SQLCloseCursor
+        26u32 => .Some(i16_to_rax(column_attribute_impl(mut st, a.rcx, a.u16(1u64), a.u16(2u64), a.r9, a.i16(4u64), a.arg(5u64), a.arg(6u64), false))) // SQLColAttribute
+        27u32 => .Some(i16_to_rax(column_attribute_impl(mut st, a.rcx, a.u16(1u64), a.u16(2u64), a.r9, a.i16(4u64), a.arg(5u64), a.arg(6u64), false))) // SQLColAttributeA
+        28u32 => .Some(i16_to_rax(column_attribute_impl(mut st, a.rcx, a.u16(1u64), a.u16(2u64), a.r9, a.i16(4u64), a.arg(5u64), a.arg(6u64), true))) // SQLColAttributeW
+        29u32 => .Some(i16_to_rax(column_attribute_impl(mut st, a.rcx, a.u16(1u64), a.u16(2u64), a.r9, a.i16(4u64), a.arg(5u64), a.arg(6u64), false))) // SQLColAttributes
+        30u32 => .Some(i16_to_rax(column_attribute_impl(mut st, a.rcx, a.u16(1u64), a.u16(2u64), a.r9, a.i16(4u64), a.arg(5u64), a.arg(6u64), false))) // SQLColAttributesA
+        31u32 => .Some(i16_to_rax(column_attribute_impl(mut st, a.rcx, a.u16(1u64), a.u16(2u64), a.r9, a.i16(4u64), a.arg(5u64), a.arg(6u64), true))) // SQLColAttributesW
+        32u32 => .Some(i16_to_rax(dispatch_empty_cat4(mut st, a, 0u32))) // SQLColumnPrivileges
+        33u32 => .Some(i16_to_rax(dispatch_empty_cat4(mut st, a, 0u32))) // SQLColumnPrivilegesA
+        34u32 => .Some(i16_to_rax(dispatch_empty_cat4(mut st, a, 0u32))) // SQLColumnPrivilegesW
+        35u32 => .Some(i16_to_rax(dispatch_cat4(mut st, a, 1u32, false))) // SQLColumns
+        36u32 => .Some(i16_to_rax(dispatch_cat4(mut st, a, 1u32, false))) // SQLColumnsA
+        37u32 => .Some(i16_to_rax(dispatch_cat4(mut st, a, 1u32, true))) // SQLColumnsW
+        38u32 => .Some(i16_to_rax(connect_impl(mut st, a.rcx, a.rdx, a.i16(2u64), false))) // SQLConnect
+        39u32 => .Some(i16_to_rax(connect_impl(mut st, a.rcx, a.rdx, a.i16(2u64), false))) // SQLConnectA
+        40u32 => .Some(i16_to_rax(connect_impl(mut st, a.rcx, a.rdx, a.i16(2u64), true))) // SQLConnectW
+        41u32 => .Some(i16_to_rax(api_sql_copy_desc(mut st, a.rcx, a.rdx))) // SQLCopyDesc
+        42u32 => .Some(i16_to_rax(enum_data_sources_impl(mut st, a.rcx, a.u16(1u64), a.r8, a.i16(3u64), a.arg(4u64), a.arg(5u64), a.i16(6u64), a.arg(7u64), false))) // SQLDataSources
+        43u32 => .Some(i16_to_rax(enum_data_sources_impl(mut st, a.rcx, a.u16(1u64), a.r8, a.i16(3u64), a.arg(4u64), a.arg(5u64), a.i16(6u64), a.arg(7u64), false))) // SQLDataSourcesA
+        44u32 => .Some(i16_to_rax(enum_data_sources_impl(mut st, a.rcx, a.u16(1u64), a.r8, a.i16(3u64), a.arg(4u64), a.arg(5u64), a.i16(6u64), a.arg(7u64), true))) // SQLDataSourcesW
+        45u32 => .Some(i16_to_rax(describe_column_impl(mut st, a.rcx, a.u16(1u64), a.r8, a.i16(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), false))) // SQLDescribeCol
+        46u32 => .Some(i16_to_rax(describe_column_impl(mut st, a.rcx, a.u16(1u64), a.r8, a.i16(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), false))) // SQLDescribeColA
+        47u32 => .Some(i16_to_rax(describe_column_impl(mut st, a.rcx, a.u16(1u64), a.r8, a.i16(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), true))) // SQLDescribeColW
+        48u32 => .Some(i16_to_rax(api_sql_describe_param(mut st, a.rcx, a.u16(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64)))) // SQLDescribeParam
+        49u32 => .Some(i16_to_rax(api_sql_disconnect(mut st, a.rcx))) // SQLDisconnect
+        50u32 => .Some(i16_to_rax(driver_connect_impl(mut st, a.rcx, a.r8, a.i16(3u64), a.arg(4u64), a.i16(5u64), a.arg(6u64), false))) // SQLDriverConnect
+        51u32 => .Some(i16_to_rax(driver_connect_impl(mut st, a.rcx, a.r8, a.i16(3u64), a.arg(4u64), a.i16(5u64), a.arg(6u64), false))) // SQLDriverConnectA
+        52u32 => .Some(i16_to_rax(api_sql_driver_connect_w(mut st, a.rcx, a.rdx, a.r8, a.i16(3u64), a.arg(4u64), a.i16(5u64), a.arg(6u64), a.u16(7u64)))) // SQLDriverConnectW
+        53u32 => .Some(i16_to_rax(enum_drivers_impl(mut st, a.rcx, a.u16(1u64), a.r8, a.i16(3u64), a.arg(4u64), a.arg(5u64), a.i16(6u64), a.arg(7u64), false))) // SQLDrivers
+        54u32 => .Some(i16_to_rax(enum_drivers_impl(mut st, a.rcx, a.u16(1u64), a.r8, a.i16(3u64), a.arg(4u64), a.arg(5u64), a.i16(6u64), a.arg(7u64), false))) // SQLDriversA
+        55u32 => .Some(i16_to_rax(enum_drivers_impl(mut st, a.rcx, a.u16(1u64), a.r8, a.i16(3u64), a.arg(4u64), a.arg(5u64), a.i16(6u64), a.arg(7u64), true))) // SQLDriversW
+        56u32 => .Some(i16_to_rax(api_sql_end_tran(mut st, a.i16(0u64), a.rdx, a.i16(2u64)))) // SQLEndTran
+        57u32 => .Some(i16_to_rax(sql_error_impl(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.i16(6u64), a.arg(7u64), false))) // SQLError
+        58u32 => .Some(i16_to_rax(sql_error_impl(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.i16(6u64), a.arg(7u64), false))) // SQLErrorA
+        59u32 => .Some(i16_to_rax(sql_error_impl(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.i16(6u64), a.arg(7u64), true))) // SQLErrorW
+        60u32 => .Some(i16_to_rax(submit_statement_impl(mut st, a.rcx, a.rdx, a.i32(2u64), false, false))) // SQLExecDirect
+        61u32 => .Some(i16_to_rax(submit_statement_impl(mut st, a.rcx, a.rdx, a.i32(2u64), false, false))) // SQLExecDirectA
+        62u32 => .Some(i16_to_rax(submit_statement_impl(mut st, a.rcx, a.rdx, a.i32(2u64), true, false))) // SQLExecDirectW
+        63u32 => .Some(i16_to_rax(api_sql_execute(mut st, a.rcx))) // SQLExecute
+        64u32 => .Some(i16_to_rax(transfer_rows(mut st, a.rcx, 0u32, a.u16(1u64), a.i64(2u64), 0i16, 0u64, true, a.r9, a.arg(4u64)))) // SQLExtendedFetch
+        65u32 => .Some(i16_to_rax(transfer_rows(mut st, a.rcx, 0u32, SQL_FETCH_NEXT, 0i64, 0i16, 0u64, false, 0u64, 0u64))) // SQLFetch
+        66u32 => .Some(i16_to_rax(transfer_rows(mut st, a.rcx, 0u32, a.u16(1u64), a.i64(2u64), 0i16, 0u64, false, 0u64, 0u64))) // SQLFetchScroll
+        67u32 => .Some(i16_to_rax(dispatch_cat6(mut st, a, false))) // SQLForeignKeys
+        68u32 => .Some(i16_to_rax(dispatch_cat6(mut st, a, false))) // SQLForeignKeysA
+        69u32 => .Some(i16_to_rax(dispatch_cat6(mut st, a, true))) // SQLForeignKeysW
+        70u32 => .Some(i16_to_rax(api_sql_free_handle(mut st, SQL_HANDLE_DBC, a.rcx))) // SQLFreeConnect
+        71u32 => .Some(i16_to_rax(api_sql_free_handle(mut st, SQL_HANDLE_ENV, a.rcx))) // SQLFreeEnv
+        72u32 => .Some(i16_to_rax(api_sql_free_handle(mut st, a.i16(0u64), a.rdx))) // SQLFreeHandle
+        73u32 => .Some(i16_to_rax(api_sql_free_stmt(mut st, a.rcx, a.u16(1u64)))) // SQLFreeStmt
+        74u32 => .Some(i16_to_rax(get_connect_attr_impl(mut st, a.rcx, a.i32(1u64), a.r8, a.i32(3u64), a.arg(4u64), false))) // SQLGetConnectAttr
+        75u32 => .Some(i16_to_rax(get_connect_attr_impl(mut st, a.rcx, a.i32(1u64), a.r8, a.i32(3u64), a.arg(4u64), false))) // SQLGetConnectAttrA
+        76u32 => .Some(i16_to_rax(get_connect_attr_impl(mut st, a.rcx, a.i32(1u64), a.r8, a.i32(3u64), a.arg(4u64), true))) // SQLGetConnectAttrW
+        77u32 => .Some(i16_to_rax(api_sql_get_connect_option(mut st, a.rcx, a.u16(1u64), a.r8, false))) // SQLGetConnectOption
+        78u32 => .Some(i16_to_rax(api_sql_get_connect_option(mut st, a.rcx, a.u16(1u64), a.r8, false))) // SQLGetConnectOptionA
+        79u32 => .Some(i16_to_rax(api_sql_get_connect_option(mut st, a.rcx, a.u16(1u64), a.r8, true))) // SQLGetConnectOptionW
+        80u32 => .Some(i16_to_rax(get_cursor_name_impl(st, a.rcx, a.rdx, a.i16(2u64), a.r9, false))) // SQLGetCursorName
+        81u32 => .Some(i16_to_rax(get_cursor_name_impl(st, a.rcx, a.rdx, a.i16(2u64), a.r9, false))) // SQLGetCursorNameA
+        82u32 => .Some(i16_to_rax(get_cursor_name_impl(st, a.rcx, a.rdx, a.i16(2u64), a.r9, true))) // SQLGetCursorNameW
+        83u32 => .Some(i16_to_rax(api_sql_get_data(mut st, a.rcx, a.u16(1u64), a.i16(2u64), a.r9, a.i64(4u64), a.arg(5u64)))) // SQLGetData
+        _ => .None
+    }
+}
+
+priv fn dispatch_odbc32_84_166(
+    mut st: OdbcExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    match id {
+        84u32 => .Some(i16_to_rax(get_desc_field_impl(mut st, a.rcx, a.i16(1u64), a.i16(2u64), a.r9, a.i32(4u64), a.arg(5u64), false))) // SQLGetDescField
+        85u32 => .Some(i16_to_rax(get_desc_field_impl(mut st, a.rcx, a.i16(1u64), a.i16(2u64), a.r9, a.i32(4u64), a.arg(5u64), false))) // SQLGetDescFieldA
+        86u32 => .Some(i16_to_rax(get_desc_field_impl(mut st, a.rcx, a.i16(1u64), a.i16(2u64), a.r9, a.i32(4u64), a.arg(5u64), true))) // SQLGetDescFieldW
+        87u32 => .Some(i16_to_rax(get_desc_rec_impl(mut st, a.rcx, a.i16(1u64), a.r8, a.i16(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64), a.arg(10u64), false))) // SQLGetDescRec
+        88u32 => .Some(i16_to_rax(get_desc_rec_impl(mut st, a.rcx, a.i16(1u64), a.r8, a.i16(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64), a.arg(10u64), false))) // SQLGetDescRecA
+        89u32 => .Some(i16_to_rax(get_desc_rec_impl(mut st, a.rcx, a.i16(1u64), a.r8, a.i16(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64), a.arg(10u64), true))) // SQLGetDescRecW
+        90u32 => .Some(i16_to_rax(get_diag_field_impl(st, a.i16(0u64), a.rdx, a.i16(2u64), a.i16(3u64), a.arg(4u64), a.i16(5u64), a.arg(6u64), false))) // SQLGetDiagField
+        91u32 => .Some(i16_to_rax(get_diag_field_impl(st, a.i16(0u64), a.rdx, a.i16(2u64), a.i16(3u64), a.arg(4u64), a.i16(5u64), a.arg(6u64), false))) // SQLGetDiagFieldA
+        92u32 => .Some(i16_to_rax(get_diag_field_impl(st, a.i16(0u64), a.rdx, a.i16(2u64), a.i16(3u64), a.arg(4u64), a.i16(5u64), a.arg(6u64), true))) // SQLGetDiagFieldW
+        93u32 => .Some(i16_to_rax(get_diag_rec_impl(st, a.i16(0u64), a.rdx, a.i16(2u64), a.r9, a.arg(4u64), a.arg(5u64), a.i16(6u64), a.arg(7u64), false))) // SQLGetDiagRec
+        94u32 => .Some(i16_to_rax(get_diag_rec_impl(st, a.i16(0u64), a.rdx, a.i16(2u64), a.r9, a.arg(4u64), a.arg(5u64), a.i16(6u64), a.arg(7u64), false))) // SQLGetDiagRecA
+        95u32 => .Some(i16_to_rax(get_diag_rec_impl(st, a.i16(0u64), a.rdx, a.i16(2u64), a.r9, a.arg(4u64), a.arg(5u64), a.i16(6u64), a.arg(7u64), true))) // SQLGetDiagRecW
+        96u32 => .Some(i16_to_rax(api_sql_get_env_attr(mut st, a.rcx, a.i32(1u64), a.r8, a.i32(3u64), a.arg(4u64)))) // SQLGetEnvAttr
+        97u32 => .Some(i16_to_rax(api_sql_get_functions(mut st, a.rcx, a.u16(1u64), a.r8))) // SQLGetFunctions
+        98u32 => .Some(i16_to_rax(get_info_impl(mut st, a.rcx, a.u16(1u64), a.r8, a.i16(3u64), a.arg(4u64), false))) // SQLGetInfo
+        99u32 => .Some(i16_to_rax(get_info_impl(mut st, a.rcx, a.u16(1u64), a.r8, a.i16(3u64), a.arg(4u64), false))) // SQLGetInfoA
+        100u32 => .Some(i16_to_rax(get_info_impl(mut st, a.rcx, a.u16(1u64), a.r8, a.i16(3u64), a.arg(4u64), true))) // SQLGetInfoW
+        101u32 => .Some(i16_to_rax(api_sql_get_stmt_attr(mut st, a.rcx, a.i32(1u64), a.r8, a.i32(3u64), a.arg(4u64)))) // SQLGetStmtAttr
+        102u32 => .Some(i16_to_rax(api_sql_get_stmt_attr(mut st, a.rcx, a.i32(1u64), a.r8, a.i32(3u64), a.arg(4u64)))) // SQLGetStmtAttrA
+        103u32 => .Some(i16_to_rax(api_sql_get_stmt_attr(mut st, a.rcx, a.i32(1u64), a.r8, a.i32(3u64), a.arg(4u64)))) // SQLGetStmtAttrW
+        104u32 => .Some(i16_to_rax(api_sql_get_stmt_option(mut st, a.rcx, a.u16(1u64), a.r8))) // SQLGetStmtOption
+        105u32 => .Some(i16_to_rax(api_sql_get_type_info(mut st, a.rcx, a.i16(1u64)))) // SQLGetTypeInfo
+        106u32 => .Some(i16_to_rax(api_sql_get_type_info(mut st, a.rcx, a.i16(1u64)))) // SQLGetTypeInfoA
+        107u32 => .Some(i16_to_rax(api_sql_get_type_info(mut st, a.rcx, a.i16(1u64)))) // SQLGetTypeInfoW
+        108u32 => .Some(i16_to_rax(api_sql_more_results(mut st, a.rcx))) // SQLMoreResults
+        109u32 => .Some(i16_to_rax(native_sql_impl(st, a.rcx, a.rdx, a.i32(2u64), a.r9, a.i32(4u64), a.arg(5u64), false))) // SQLNativeSql
+        110u32 => .Some(i16_to_rax(native_sql_impl(st, a.rcx, a.rdx, a.i32(2u64), a.r9, a.i32(4u64), a.arg(5u64), false))) // SQLNativeSqlA
+        111u32 => .Some(i16_to_rax(native_sql_impl(st, a.rcx, a.rdx, a.i32(2u64), a.r9, a.i32(4u64), a.arg(5u64), true))) // SQLNativeSqlW
+        112u32 => .Some(i16_to_rax(api_sql_num_params(mut st, a.rcx, a.rdx))) // SQLNumParams
+        113u32 => .Some(i16_to_rax(api_sql_num_result_cols(mut st, a.rcx, a.rdx))) // SQLNumResultCols
+        114u32 => .Some(i16_to_rax(api_sql_param_data(mut st, a.rcx, a.rdx))) // SQLParamData
+        115u32 => .Some(i16_to_rax(api_sql_param_options(mut st, a.rcx, a.rdx, a.r8))) // SQLParamOptions
+        116u32 => .Some(i16_to_rax(submit_statement_impl(mut st, a.rcx, a.rdx, a.i32(2u64), false, true))) // SQLPrepare
+        117u32 => .Some(i16_to_rax(submit_statement_impl(mut st, a.rcx, a.rdx, a.i32(2u64), false, true))) // SQLPrepareA
+        118u32 => .Some(i16_to_rax(submit_statement_impl(mut st, a.rcx, a.rdx, a.i32(2u64), true, true))) // SQLPrepareW
+        119u32 => .Some(i16_to_rax(dispatch_cat3(mut st, a, 2u32, false, 0u16, 0u16, 0u16))) // SQLPrimaryKeys
+        120u32 => .Some(i16_to_rax(dispatch_cat3(mut st, a, 2u32, false, 0u16, 0u16, 0u16))) // SQLPrimaryKeysA
+        121u32 => .Some(i16_to_rax(dispatch_cat3(mut st, a, 2u32, true, 0u16, 0u16, 0u16))) // SQLPrimaryKeysW
+        122u32 => .Some(i16_to_rax(dispatch_empty_cat4(mut st, a, 3u32))) // SQLProcedureColumns
+        123u32 => .Some(i16_to_rax(dispatch_empty_cat4(mut st, a, 3u32))) // SQLProcedureColumnsA
+        124u32 => .Some(i16_to_rax(dispatch_empty_cat4(mut st, a, 3u32))) // SQLProcedureColumnsW
+        125u32 => .Some(i16_to_rax(dispatch_empty_cat3(mut st, a, 2u32))) // SQLProcedures
+        126u32 => .Some(i16_to_rax(dispatch_empty_cat3(mut st, a, 2u32))) // SQLProceduresA
+        127u32 => .Some(i16_to_rax(dispatch_empty_cat3(mut st, a, 2u32))) // SQLProceduresW
+        128u32 => .Some(i16_to_rax(api_sql_put_data(mut st, a.rcx, a.rdx, a.i64(2u64)))) // SQLPutData
+        129u32 => .Some(i16_to_rax(api_sql_row_count(mut st, a.rcx, a.rdx))) // SQLRowCount
+        130u32 => .Some(i16_to_rax(set_connect_attr_impl(mut st, a.rcx, a.i32(1u64), a.r8, a.i32(3u64), false))) // SQLSetConnectAttr
+        131u32 => .Some(i16_to_rax(set_connect_attr_impl(mut st, a.rcx, a.i32(1u64), a.r8, a.i32(3u64), false))) // SQLSetConnectAttrA
+        132u32 => .Some(i16_to_rax(set_connect_attr_impl(mut st, a.rcx, a.i32(1u64), a.r8, a.i32(3u64), true))) // SQLSetConnectAttrW
+        133u32 => .Some(i16_to_rax(set_connect_attr_impl(mut st, a.rcx, a.u16(1u64).to_i32(), a.r8, SQL_NTS, false))) // SQLSetConnectOption
+        134u32 => .Some(i16_to_rax(set_connect_attr_impl(mut st, a.rcx, a.u16(1u64).to_i32(), a.r8, SQL_NTS, false))) // SQLSetConnectOptionA
+        135u32 => .Some(i16_to_rax(set_connect_attr_impl(mut st, a.rcx, a.u16(1u64).to_i32(), a.r8, SQL_NTS, true))) // SQLSetConnectOptionW
+        136u32 => .Some(i16_to_rax(set_cursor_name_impl(mut st, a.rcx, a.rdx, a.i16(2u64), false))) // SQLSetCursorName
+        137u32 => .Some(i16_to_rax(set_cursor_name_impl(mut st, a.rcx, a.rdx, a.i16(2u64), false))) // SQLSetCursorNameA
+        138u32 => .Some(i16_to_rax(set_cursor_name_impl(mut st, a.rcx, a.rdx, a.i16(2u64), true))) // SQLSetCursorNameW
+        139u32 => .Some(i16_to_rax(set_desc_field_impl(mut st, a.rcx, a.i16(1u64), a.i16(2u64), a.r9, a.i32(4u64), false))) // SQLSetDescField
+        140u32 => .Some(i16_to_rax(set_desc_field_impl(mut st, a.rcx, a.i16(1u64), a.i16(2u64), a.r9, a.i32(4u64), false))) // SQLSetDescFieldA
+        141u32 => .Some(i16_to_rax(set_desc_field_impl(mut st, a.rcx, a.i16(1u64), a.i16(2u64), a.r9, a.i32(4u64), true))) // SQLSetDescFieldW
+        142u32 => .Some(i16_to_rax(api_sql_set_desc_rec(mut st, a.rcx, a.i16(1u64), a.i16(2u64), a.i16(3u64), a.i64(4u64), a.i16(5u64), a.i16(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64)))) // SQLSetDescRec
+        143u32 => .Some(i16_to_rax(api_sql_set_env_attr(mut st, a.rcx, a.i32(1u64), a.r8, a.i32(3u64)))) // SQLSetEnvAttr
+        144u32 => .Some(i16_to_rax(api_sql_bind_parameter(mut st, a.rcx, a.u16(1u64), 2i16, a.i16(2u64), a.i16(3u64), a.arg(4u64), a.i16(5u64), a.arg(6u64), -1i64, a.arg(7u64)))) // SQLSetParam
+        145u32 => .Some(i16_to_rax(api_sql_set_pos(mut st, a.rcx, a.rdx, a.u16(2u64), a.u16(3u64)))) // SQLSetPos
+        146u32 => .Some(i16_to_rax(api_sql_set_scroll_options(mut st, a.rcx, a.u16(1u64), a.i64(2u64), a.u16(3u64)))) // SQLSetScrollOptions
+        147u32 => .Some(i16_to_rax(api_sql_set_stmt_attr(mut st, a.rcx, a.i32(1u64), a.r8, a.i32(3u64)))) // SQLSetStmtAttr
+        148u32 => .Some(i16_to_rax(api_sql_set_stmt_attr(mut st, a.rcx, a.i32(1u64), a.r8, a.i32(3u64)))) // SQLSetStmtAttrA
+        149u32 => .Some(i16_to_rax(api_sql_set_stmt_attr(mut st, a.rcx, a.i32(1u64), a.r8, a.i32(3u64)))) // SQLSetStmtAttrW
+        150u32 => .Some(i16_to_rax(api_sql_set_stmt_option(mut st, a.rcx, a.u16(1u64), a.r8))) // SQLSetStmtOption
+        151u32 => .Some(i16_to_rax(dispatch_special_cols(mut st, a, false))) // SQLSpecialColumns
+        152u32 => .Some(i16_to_rax(dispatch_special_cols(mut st, a, false))) // SQLSpecialColumnsA
+        153u32 => .Some(i16_to_rax(dispatch_special_cols(mut st, a, true))) // SQLSpecialColumnsW
+        154u32 => .Some(i16_to_rax(dispatch_cat3(mut st, a, 4u32, false, a.u16(7u64), a.u16(8u64), 0u16))) // SQLStatistics
+        155u32 => .Some(i16_to_rax(dispatch_cat3(mut st, a, 4u32, false, a.u16(7u64), a.u16(8u64), 0u16))) // SQLStatisticsA
+        156u32 => .Some(i16_to_rax(dispatch_cat3(mut st, a, 4u32, true, a.u16(7u64), a.u16(8u64), 0u16))) // SQLStatisticsW
+        157u32 => .Some(i16_to_rax(dispatch_empty_cat3(mut st, a, 1u32))) // SQLTablePrivileges
+        158u32 => .Some(i16_to_rax(dispatch_empty_cat3(mut st, a, 1u32))) // SQLTablePrivilegesA
+        159u32 => .Some(i16_to_rax(dispatch_empty_cat3(mut st, a, 1u32))) // SQLTablePrivilegesW
+        160u32 => .Some(i16_to_rax(dispatch_cat4(mut st, a, 0u32, false))) // SQLTables
+        161u32 => .Some(i16_to_rax(dispatch_cat4(mut st, a, 0u32, false))) // SQLTablesA
+        162u32 => .Some(i16_to_rax(dispatch_cat4(mut st, a, 0u32, true))) // SQLTablesW
+        163u32 => .Some(i16_to_rax(api_sql_transact(mut st, a.rcx, a.rdx, a.u16(2u64)))) // SQLTransact
+        164u32 => .Some(i32_to_rax(api_search_status_code(mut st, a.rcx, a.rdx))) // SearchStatusCode
+        165u32 => {
+            api_v_free_errors(mut st, a.rcx)
+            .Some(0u64)
+        } // VFreeErrors
+        166u32 => .Some(i32_to_rax(api_validate_error_queue(mut st, a.rcx, a.rdx))) // ValidateErrorQueue
+        _ => .None
+    }
+}
+
+priv fn dispatch_odbcbcp_167_194(
+    mut st: OdbcExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    match id {
+        167u32 => .Some(i32_to_rax(api_bcp_lib_main(a.rcx, a.u32(1u64), a.r8))) // LibMain
+        168u32 => {
+            api_sql_close_enum_servers(a.rcx)
+            .Some(0u64)
+        } // SQLCloseEnumServers
+        169u32 => .Some(i32_to_rax(api_sql_get_next_enumeration(a.rcx, a.rdx, a.r8))) // SQLGetNextEnumeration
+        170u32 => .Some(api_sql_init_enum_servers(a.rcx, a.rdx)) // SQLInitEnumServers
+        171u32 => .Some(i16_to_rax(api_sql_linked_catalogs_a(a.rcx, a.rdx, a.i16(2u64)))) // SQLLinkedCatalogsA
+        172u32 => .Some(i16_to_rax(api_sql_linked_catalogs_w(a.rcx, a.rdx, a.i16(2u64)))) // SQLLinkedCatalogsW
+        173u32 => .Some(i16_to_rax(api_sql_linked_servers(a.rcx))) // SQLLinkedServers
+        174u32 => .Some(i32_to_rax(api_bcp_batch(mut st, a.rcx))) // bcp_batch
+        175u32 => .Some(i32_to_rax(api_bcp_bind(mut st, a.rcx, a.rdx, a.i32(2u64), a.i32(3u64), a.arg(4u64), a.i32(5u64), a.i32(6u64), a.i32(7u64)))) // bcp_bind
+        176u32 => .Some(i32_to_rax(api_bcp_colfmt(mut st, a.rcx, a.i32(1u64), a.u8(2u64), a.i32(3u64), a.i32(4u64), a.arg(5u64), a.i32(6u64), a.i32(7u64)))) // bcp_colfmt
+        177u32 => .Some(i32_to_rax(api_bcp_collen(mut st, a.rcx, a.i32(1u64), a.i32(2u64)))) // bcp_collen
+        178u32 => .Some(i32_to_rax(api_bcp_colptr(mut st, a.rcx, a.rdx, a.i32(2u64)))) // bcp_colptr
+        179u32 => .Some(i32_to_rax(api_bcp_columns(mut st, a.rcx, a.i32(1u64)))) // bcp_columns
+        180u32 => .Some(i32_to_rax(api_bcp_control(mut st, a.rcx, a.i32(1u64), a.r8))) // bcp_control
+        181u32 => .Some(i32_to_rax(api_bcp_done(mut st, a.rcx))) // bcp_done
+        182u32 => .Some(i32_to_rax(api_bcp_exec(st, a.rcx, a.rdx))) // bcp_exec
+        183u32 => .Some(i32_to_rax(api_bcp_getcolfmt(st, a.rcx, a.i32(1u64), a.i32(2u64), a.r9, a.i32(4u64), a.arg(5u64)))) // bcp_getcolfmt
+        184u32 => .Some(i32_to_rax(api_bcp_init_a(mut st, a.rcx, a.rdx, a.r8, a.r9, a.i32(4u64)))) // bcp_initA
+        185u32 => .Some(i32_to_rax(api_bcp_init_w(mut st, a.rcx, a.rdx, a.r8, a.r9, a.i32(4u64)))) // bcp_initW
+        186u32 => .Some(i32_to_rax(api_bcp_moretext(a.rcx, a.i32(1u64), a.r8))) // bcp_moretext
+        187u32 => .Some(i32_to_rax(api_bcp_readfmt_a(a.rcx, a.rdx))) // bcp_readfmtA
+        188u32 => .Some(i32_to_rax(api_bcp_readfmt_w(a.rcx, a.rdx))) // bcp_readfmtW
+        189u32 => .Some(i32_to_rax(api_bcp_sendrow(mut st, a.rcx))) // bcp_sendrow
+        190u32 => .Some(i32_to_rax(api_bcp_setcolfmt(mut st, a.rcx, a.i32(1u64), a.i32(2u64), a.r9, a.i32(4u64)))) // bcp_setcolfmt
+        191u32 => .Some(i32_to_rax(api_bcp_writefmt_a(a.rcx, a.rdx))) // bcp_writefmtA
+        192u32 => .Some(i32_to_rax(api_bcp_writefmt_w(a.rcx, a.rdx))) // bcp_writefmtW
+        193u32 => .Some(api_dbprtype_a(mut st, a.i32(0u64))) // dbprtypeA
+        194u32 => .Some(api_dbprtype_w(mut st, a.i32(0u64))) // dbprtypeW
+        _ => .None
+    }
+}
+
+priv fn dispatch_odbccp32_195_250(
+    mut st: OdbcExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    match id {
+        195u32 => .Some(0u64) // ODBCCPlApplet
+        196u32 => .Some(i32_to_rax(api_sql_config_data_source_a(mut st, a.rcx, a.u16(1u64), a.r8, a.r9))) // SQLConfigDataSource
+        197u32 => .Some(i32_to_rax(api_sql_config_data_source_w(mut st, a.rcx, a.u16(1u64), a.r8, a.r9))) // SQLConfigDataSourceW
+        198u32 => .Some(i32_to_rax(api_sql_config_driver(a.arg(6u64)))) // SQLConfigDriver
+        199u32 => .Some(i32_to_rax(api_sql_config_driver(a.arg(6u64)))) // SQLConfigDriverW
+        200u32 => .Some(i32_to_rax(WIN32_FALSE)) // SQLCreateDataSource
+        201u32 => .Some(i32_to_rax(api_sql_create_data_source_ex_w(mut st, a.rcx))) // SQLCreateDataSourceExW
+        202u32 => .Some(i32_to_rax(WIN32_FALSE)) // SQLCreateDataSourceW
+        203u32 => .Some(i32_to_rax(api_sql_get_installed_drivers_a(mut st, a.rdx, a.u16(2u64), a.r9))) // SQLGetAvailableDrivers
+        204u32 => .Some(i32_to_rax(api_sql_get_installed_drivers_w(mut st, a.rdx, a.u16(2u64), a.r9))) // SQLGetAvailableDriversW
+        205u32 => .Some(i32_to_rax(api_sql_get_config_mode(mut st, a.rcx))) // SQLGetConfigMode
+        206u32 => .Some(i32_to_rax(api_sql_get_installed_drivers_a(mut st, a.rcx, a.u16(1u64), a.r8))) // SQLGetInstalledDrivers
+        207u32 => .Some(i32_to_rax(api_sql_get_installed_drivers_w(mut st, a.rcx, a.u16(1u64), a.r8))) // SQLGetInstalledDriversW
+        208u32 => .Some(i32_to_rax(api_sql_get_private_profile_string_a(mut st, a.rcx, a.rdx, a.r8, a.r9, a.i32(4u64), a.arg(5u64)))) // SQLGetPrivateProfileString
+        209u32 => .Some(i32_to_rax(api_sql_get_private_profile_string_w(mut st, a.rcx, a.rdx, a.r8, a.r9, a.i32(4u64), a.arg(5u64)))) // SQLGetPrivateProfileStringW
+        210u32 => .Some(i32_to_rax(WIN32_FALSE)) // SQLGetTranslator
+        211u32 => .Some(i32_to_rax(WIN32_FALSE)) // SQLGetTranslatorW
+        212u32 => .Some(i32_to_rax(api_sql_install_driver_ex_a(mut st, a.rdx, 0u64, a.r8, a.u16(3u64), a.arg(4u64), ODBC_INSTALL_COMPLETE, 0u64))) // SQLInstallDriver
+        213u32 => .Some(i32_to_rax(api_sql_install_driver_ex_a(mut st, a.rcx, a.rdx, a.r8, a.u16(3u64), a.arg(4u64), a.u16(5u64), a.arg(6u64)))) // SQLInstallDriverEx
+        214u32 => .Some(i32_to_rax(api_sql_install_driver_ex_w(mut st, a.rcx, a.rdx, a.r8, a.u16(3u64), a.arg(4u64), a.u16(5u64), a.arg(6u64)))) // SQLInstallDriverExW
+        215u32 => .Some(i32_to_rax(api_sql_install_driver_manager_a(mut st, a.rcx, a.u16(1u64), a.r8))) // SQLInstallDriverManager
+        216u32 => .Some(i32_to_rax(api_sql_install_driver_manager_w(mut st, a.rcx, a.u16(1u64), a.r8))) // SQLInstallDriverManagerW
+        217u32 => .Some(i32_to_rax(api_sql_install_driver_ex_w(mut st, a.rdx, 0u64, a.r8, a.u16(3u64), a.arg(4u64), ODBC_INSTALL_COMPLETE, 0u64))) // SQLInstallDriverW
+        218u32 => .Some(i32_to_rax(WIN32_FALSE)) // SQLInstallODBC
+        219u32 => .Some(i32_to_rax(WIN32_FALSE)) // SQLInstallODBCW
+        220u32 => .Some(i32_to_rax(api_sql_install_translator(a.arg(5u64), a.arg(7u64)))) // SQLInstallTranslator
+        221u32 => .Some(i32_to_rax(api_sql_install_translator(a.arg(4u64), a.arg(6u64)))) // SQLInstallTranslatorEx
+        222u32 => .Some(i32_to_rax(api_sql_install_translator(a.arg(4u64), a.arg(6u64)))) // SQLInstallTranslatorExW
+        223u32 => .Some(i32_to_rax(api_sql_install_translator(a.arg(5u64), a.arg(7u64)))) // SQLInstallTranslatorW
+        224u32 => .Some(i16_to_rax(api_sql_installer_error_a(st, a.u16(0u64), a.rdx, a.r8, a.u16(3u64), a.arg(4u64)))) // SQLInstallerError
+        225u32 => .Some(i16_to_rax(api_sql_installer_error_w(st, a.u16(0u64), a.rdx, a.r8, a.u16(3u64), a.arg(4u64)))) // SQLInstallerErrorW
+        226u32 => {
+            api_sql_load_data_sources_list_box(mut st, a.rcx)
+            .Some(0u64)
+        } // SQLLoadDataSourcesListBox
+        227u32 => {
+            api_sql_load_driver_list_box(mut st, a.rcx)
+            .Some(0u64)
+        } // SQLLoadDriverListBox
+        228u32 => .Some(i32_to_rax(WIN32_FALSE)) // SQLManageDataSources
+        229u32 => .Some(i16_to_rax(api_sql_post_installer_error_a(mut st, a.u32(0u64), a.rdx))) // SQLPostInstallerError
+        230u32 => .Some(i16_to_rax(api_sql_post_installer_error_w(mut st, a.u32(0u64), a.rdx))) // SQLPostInstallerErrorW
+        231u32 => .Some(i32_to_rax(api_sql_read_file_dsn_a(mut st, a.rcx, a.rdx, a.r8, a.r9, a.u16(4u64), a.arg(5u64)))) // SQLReadFileDSN
+        232u32 => .Some(i32_to_rax(api_sql_read_file_dsn_w(mut st, a.rcx, a.rdx, a.r8, a.r9, a.u16(4u64), a.arg(5u64)))) // SQLReadFileDSNW
+        233u32 => .Some(i32_to_rax(api_sql_remove_dsn_from_ini_a(mut st, a.rcx))) // SQLRemoveDSNFromIni
+        234u32 => .Some(i32_to_rax(api_sql_remove_dsn_from_ini_w(mut st, a.rcx))) // SQLRemoveDSNFromIniW
+        235u32 => .Some(i32_to_rax(api_sql_remove_default_data_source(mut st))) // SQLRemoveDefaultDataSource
+        236u32 => .Some(i32_to_rax(api_sql_remove_driver_a(mut st, a.rcx, a.i32(1u64), a.r8))) // SQLRemoveDriver
+        237u32 => .Some(i32_to_rax(api_sql_remove_driver_manager(a.rcx))) // SQLRemoveDriverManager
+        238u32 => .Some(i32_to_rax(api_sql_remove_driver_w(mut st, a.rcx, a.i32(1u64), a.r8))) // SQLRemoveDriverW
+        239u32 => .Some(i32_to_rax(api_sql_remove_translator(a.rdx))) // SQLRemoveTranslator
+        240u32 => .Some(i32_to_rax(api_sql_remove_translator(a.rdx))) // SQLRemoveTranslatorW
+        241u32 => .Some(i32_to_rax(api_sql_set_config_mode(mut st, a.u16(0u64)))) // SQLSetConfigMode
+        242u32 => .Some(i32_to_rax(api_sql_valid_dsn_a(mut st, a.rcx))) // SQLValidDSN
+        243u32 => .Some(i32_to_rax(api_sql_valid_dsn_w(mut st, a.rcx))) // SQLValidDSNW
+        244u32 => .Some(i32_to_rax(api_sql_write_dsn_to_ini_a(mut st, a.rcx, a.rdx))) // SQLWriteDSNToIni
+        245u32 => .Some(i32_to_rax(api_sql_write_dsn_to_ini_w(mut st, a.rcx, a.rdx))) // SQLWriteDSNToIniW
+        246u32 => .Some(i32_to_rax(api_sql_write_private_profile_string_a(mut st, a.rdx, a.r8, a.r9, a.rcx))) // SQLWriteFileDSN
+        247u32 => .Some(i32_to_rax(api_sql_write_private_profile_string_w(mut st, a.rdx, a.r8, a.r9, a.rcx))) // SQLWriteFileDSNW
+        248u32 => .Some(i32_to_rax(api_sql_write_private_profile_string_a(mut st, a.rcx, a.rdx, a.r8, a.r9))) // SQLWritePrivateProfileString
+        249u32 => .Some(i32_to_rax(api_sql_write_private_profile_string_w(mut st, a.rcx, a.rdx, a.r8, a.r9))) // SQLWritePrivateProfileStringW
+        250u32 => .Some(i64_to_rax(api_select_trans_dlg(mut st, a.rcx, a.u32(1u64), a.r8, a.i64(3u64)))) // SelectTransDlg
+        _ => .None
+    }
+}
+
+/// Dispatch local slot `id` (`0..251`) using the active `OdbcExtHost`.
+/// Returns `.None` when `st.destroyed` is true or `id >= EXPORT_COUNT`.
+pub fn dispatch_by_id_with_host(
+    mut st: OdbcExtState,
+    id: u32,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    if st.destroyed { return .None }
+    if id < 84u32 {
+        dispatch_odbc32_0_83(mut st, id, args)
+    } else if id < 167u32 {
+        dispatch_odbc32_84_166(mut st, id, args)
+    } else if id < 195u32 {
+        dispatch_odbcbcp_167_194(mut st, id, args)
+    } else if id.to_u64() < EXPORT_COUNT {
+        dispatch_odbccp32_195_250(mut st, id, args)
+    } else {
+        .None
+    }
+}
+
+/// Dispatch local slot `id` (`0..251`) under `OdbcExtHost.Unavailable`.
+pub fn dispatch_by_id(
+    mut st: OdbcExtState,
+    id: u32,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { OdbcExtHost.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, args)
+    }
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` with active `OdbcExtHost`.
+pub fn dispatch_va_at_with_host(
+    mut st: OdbcExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    let .Some(id) = export_id_from_va_at(base, stride, va) else { return .None }
+    dispatch_by_id_with_host(mut st, id, args)
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` under `OdbcExtHost.Unavailable`.
+pub fn dispatch_va_at(
+    mut st: OdbcExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { OdbcExtHost.Unavailable } {
+        dispatch_va_at_with_host(mut st, base, stride, va, args)
+    }
+}
+
+/// Dispatch a default-band synthetic VA with active `OdbcExtHost`.
+pub fn dispatch_va_with_host(
+    mut st: OdbcExtState,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, args)
+}
+
+/// Dispatch a default-band synthetic VA under `OdbcExtHost.Unavailable`.
+pub fn dispatch_va(
+    mut st: OdbcExtState,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { OdbcExtHost.Unavailable } {
+        dispatch_va_with_host(mut st, va, args)
+    }
+}
+
+/// Dispatch a default-band token with active `OdbcExtHost`.
+pub fn dispatch_token_with_host(
+    mut st: OdbcExtState,
+    token: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    dispatch_va_with_host(mut st, token, args)
+}
+
+/// Dispatch a default-band token under `OdbcExtHost.Unavailable`.
+pub fn dispatch_token(
+    mut st: OdbcExtState,
+    token: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, token, args)
+}
+
+/// Dispatch a `HostCall` frame (`rcx, rdx, r8, r9, rsp`) with active `OdbcExtHost`.
+pub fn dispatch_host_call_with_host(
+    mut st: OdbcExtState,
+    token: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    dispatch_token_with_host(mut st, token, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}
+
+/// Dispatch a `HostCall` frame (`rcx, rdx, r8, r9, rsp`) under `OdbcExtHost.Unavailable`.
+pub fn dispatch_host_call(
+    mut st: OdbcExtState,
+    token: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_token(mut st, token, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}
+
+/// Dispatch by exact case-sensitive symbol name with active `OdbcExtHost`.
+pub fn dispatch_by_name_with_host(
+    mut st: OdbcExtState,
+    name: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id_with_host(mut st, id, args)
+}
+
+/// Dispatch by exact case-sensitive symbol name under `OdbcExtHost.Unavailable`.
+pub fn dispatch_by_name(
+    mut st: OdbcExtState,
+    name: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id(mut st, id, args)
+}

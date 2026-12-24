@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Decoupled `OdbcExtHost` service contract and fail-closed `.Unavailable`
+// default layer for `win32_odbc_ext` (slot `0x86`). All external SQLite
+// driver (`winsqlite3`) calls, guest memory accessibility probes, guest
+// callbacks, registry/VFS/version queries, module loading, and Win32
+// window/dialog messages route through this service so `win32_odbc_ext` stays
+// strictly pure Blood (`caps: []`, `ffi: Ffi { symbols: [] }`).
+
+namespace win32_odbc_ext
+
+/// Result of opening a SQLite database via `OdbcExtHost.sqlite_open`.
+@derive(Copy, Default, Eq, Show)
+pub struct SqliteOpenResult {
+    pub rc: i32 = 14i32
+    pub db: u64 = 0u64
+}
+
+/// Result of preparing a SQLite statement via `OdbcExtHost.sqlite_prepare_v2`.
+@derive(Copy, Default, Eq, Show)
+pub struct SqlitePrepareResult {
+    pub rc: i32 = 1i32
+    pub stmt: u64 = 0u64
+}
+
+/// File version and company metadata queried for `SQLLoadDriverListBox`.
+@derive(Eq, Show)
+pub struct DriverVersionInfo {
+    pub version: Option<str>
+    pub company: Option<str>
+}
+
+/// Win32 `RECT` coordinates returned by `OdbcExtHost.get_window_rect`.
+@derive(Copy, Default, Eq, Show)
+pub struct WinRect {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+/// Decoupled host interface for `win32_odbc_ext`. Defaults to `.Unavailable`
+/// (fail-closed; never fabricates SQLite connections, files, windows, or DLLs).
+pub service OdbcExtHost default OdbcExtHost.Unavailable {
+    // --- Guest memory probes, thread identity, last-error & callbacks ---
+    /// Return `true` iff `[addr, addr + len)` is inaccessible for `write`.
+    fn guest_inaccessible(addr: u64, len: u64, write: bool) -> bool
+    /// Return `true` iff `addr` is a callable guest Win64 callback address.
+    fn valid_callback(addr: u64) -> bool
+    /// Return the non-zero caller thread ID for recursive `LockHandle` tracking.
+    fn current_thread_id() -> u64
+    /// Read the calling thread's Win32 `GetLastError` value.
+    fn get_last_error() -> u32
+    /// Restore the calling thread's Win32 `SetLastError` value.
+    fn set_last_error(code: u32)
+    /// Invoke a 1-arg Win64 guest callback (`BOOL (WINAPI *)(LPCWSTR)`).
+    fn call_guest1(addr: u64, a0: u64) -> Option<u64>
+    /// Invoke a 2-arg Win64 guest callback (`BOOL (WINAPI *)(HWND, DWORD *)`).
+    fn call_guest2(addr: u64, a0: u64, a1: u64) -> Option<u64>
+
+    // --- SQLite backend (`winsqlite3`) ---
+    /// Return `sqlite3_libversion_number()`, or `<= 0` when unavailable.
+    fn sqlite_libversion_number() -> i32
+    fn sqlite_open(path: str) -> SqliteOpenResult
+    fn sqlite_close(db: u64) -> i32
+    fn sqlite_errmsg(db: u64) -> str
+    fn sqlite_get_autocommit(db: u64) -> i32
+    fn sqlite_exec(db: u64, sql: str) -> i32
+    fn sqlite_changes(db: u64) -> i32
+    fn sqlite_limit(db: u64, id: i32, new_val: i32) -> i32
+    fn sqlite_prepare_v2(db: u64, sql: str) -> SqlitePrepareResult
+    fn sqlite_finalize(stmt: u64) -> i32
+    fn sqlite_reset(stmt: u64) -> i32
+    fn sqlite_stmt_readonly(stmt: u64) -> i32
+    fn sqlite_sql(stmt: u64) -> Option<str>
+    fn sqlite_bind_parameter_count(stmt: u64) -> i32
+    fn sqlite_bind_parameter_index(stmt: u64, name: str) -> i32
+    fn sqlite_bind_null(stmt: u64, idx: i32) -> i32
+    fn sqlite_bind_int64(stmt: u64, idx: i32, val: i64) -> i32
+    fn sqlite_bind_double(stmt: u64, idx: i32, val: f64) -> i32
+    fn sqlite_bind_text(stmt: u64, idx: i32, data: [u8]) -> i32
+    fn sqlite_bind_text16(stmt: u64, idx: i32, data: [u8]) -> i32
+    fn sqlite_bind_blob(stmt: u64, idx: i32, data: [u8]) -> i32
+    fn sqlite_step(stmt: u64) -> i32
+    fn sqlite_column_count(stmt: u64) -> i32
+    fn sqlite_column_name(stmt: u64, idx: i32) -> Option<str>
+    fn sqlite_column_decltype(stmt: u64, idx: i32) -> Option<str>
+    fn sqlite_column_origin_name(stmt: u64, idx: i32) -> Option<str>
+    fn sqlite_column_table_name(stmt: u64, idx: i32) -> Option<str>
+    fn sqlite_column_type(stmt: u64, idx: i32) -> i32
+    fn sqlite_column_int64(stmt: u64, idx: i32) -> i64
+    fn sqlite_column_double(stmt: u64, idx: i32) -> f64
+    fn sqlite_column_bytes_data(stmt: u64, idx: i32) -> Vec<u8>
+
+    // --- Guest registry, clock, system info & confined VFS ---
+    /// Query a `REG_DWORD` value from HKLM (`hklm == true`) or HKCU.
+    fn reg_query_dword(hklm: bool, subkey: str, value: str) -> Result<Option<u32>, u32>
+    /// Query a `REG_SZ` UTF-16 value (without trailing NUL) under `root` (`HKEY_*`).
+    fn reg_query_string_w(root: u64, subkey: str, value: str) -> Option<Vec<u16>>
+    /// Return `true` iff `root\subkey` opens under access mask `sam`.
+    fn reg_key_exists(root: u64, subkey: str, sam: u32) -> bool
+    fn query_perf_counter() -> i64
+    fn query_perf_freq() -> i64
+    fn current_exe_path() -> Option<str>
+    /// Return `%SystemRoot%\System32` as UTF-16 code units (no trailing NUL).
+    fn get_system_dir_w() -> Vec<u16>
+    /// Return `CSIDL_PERSONAL` as UTF-16 code units (no trailing NUL).
+    fn get_personal_dir_w() -> Vec<u16>
+    fn get_user_default_ui_lang() -> u16
+    /// Return Win32 `GetFileAttributesW` result (or `INVALID_FILE_ATTRIBUTES`).
+    fn get_file_attributes(path: [u16]) -> u32
+    /// Create a single guest directory via `CreateDirectoryW`.
+    fn create_directory(path: [u16]) -> bool
+    /// Read a regular disk file (up to `max_bytes`) strictly as data (never mapped RWX).
+    fn read_disk_file_bounded(win_path: str, max_bytes: u64) -> Option<Vec<u8>>
+    /// Query `VS_FIXEDFILEINFO` version string and `CompanyName` for a driver DLL.
+    fn query_file_version_company(driver_path: str) -> DriverVersionInfo
+    /// Query formatted short local last-write date for a driver DLL.
+    fn query_file_short_date(driver_path: str) -> Option<str>
+
+    // --- Guest module loader & Win32 windowing (`odbccp32` retail dialogs/lists) ---
+    fn has_loader() -> bool
+    fn load_library_ex(path: str, flags: u32) -> u64
+    fn get_proc_address(hmod: u64, name: str) -> u64
+    fn free_library(hmod: u64)
+    fn is_window(hwnd: u64) -> bool
+    fn get_parent(hwnd: u64) -> u64
+    fn get_dlg_item(hdlg: u64, ctrl_id: i32) -> u64
+    fn get_window_long_ptr(hwnd: u64, index: i32) -> i64
+    fn set_window_long_ptr(hwnd: u64, index: i32, val: i64) -> i64
+    fn get_window_rect(hwnd: u64) -> Option<WinRect>
+    fn get_system_metrics(index: i32) -> i32
+    fn move_window(hwnd: u64, x: i32, y: i32, w: i32, h: i32, repaint: bool) -> bool
+    fn enable_window(hwnd: u64, enable: bool) -> bool
+    fn set_focus(hwnd: u64) -> u64
+    fn end_dialog(hdlg: u64, result: i64) -> bool
+    fn send_message_w(hwnd: u64, msg: u32, wparam: u64, lparam: i64) -> i64
+    fn post_message_a(hwnd: u64, msg: u32, wparam: u64, lparam: i64) -> bool
+}
+
+/// Fail-closed default `OdbcExtHost` layer when no runtime host is wired.
+pub layer OdbcExtHost.Unavailable: OdbcExtHost {
+    fn guest_inaccessible(addr: u64, len: u64, _write: bool) -> bool {
+        if addr <= 0xFFFFu64 { return true }
+        if len != 0u64 && checked_add64(addr, len).is_none() { return true }
+        false
+    }
+    fn valid_callback(_addr: u64) -> bool { false }
+    fn current_thread_id() -> u64 { 1u64 }
+    fn get_last_error() -> u32 { 0u32 }
+    fn set_last_error(_code: u32) {}
+    fn call_guest1(_addr: u64, _a0: u64) -> Option<u64> { .None }
+    fn call_guest2(_addr: u64, _a0: u64, _a1: u64) -> Option<u64> { .None }
+
+    fn sqlite_libversion_number() -> i32 { 0i32 }
+    fn sqlite_open(_path: str) -> SqliteOpenResult { SqliteOpenResult { rc: SQLITE_CANTOPEN, db: 0u64 } }
+    fn sqlite_close(_db: u64) -> i32 { SQLITE_ERROR }
+    fn sqlite_errmsg(_db: u64) -> str { "SQLite driver unavailable" }
+    fn sqlite_get_autocommit(_db: u64) -> i32 { 1i32 }
+    fn sqlite_exec(_db: u64, _sql: str) -> i32 { SQLITE_ERROR }
+    fn sqlite_changes(_db: u64) -> i32 { 0i32 }
+    fn sqlite_limit(_db: u64, _id: i32, _new_val: i32) -> i32 { 0i32 }
+    fn sqlite_prepare_v2(_db: u64, _sql: str) -> SqlitePrepareResult {
+        SqlitePrepareResult { rc: SQLITE_ERROR, stmt: 0u64 }
+    }
+    fn sqlite_finalize(_stmt: u64) -> i32 { SQLITE_OK }
+    fn sqlite_reset(_stmt: u64) -> i32 { SQLITE_ERROR }
+    fn sqlite_stmt_readonly(_stmt: u64) -> i32 { 0i32 }
+    fn sqlite_sql(_stmt: u64) -> Option<str> { .None }
+    fn sqlite_bind_parameter_count(_stmt: u64) -> i32 { 0i32 }
+    fn sqlite_bind_parameter_index(_stmt: u64, _name: str) -> i32 { 0i32 }
+    fn sqlite_bind_null(_stmt: u64, _idx: i32) -> i32 { SQLITE_ERROR }
+    fn sqlite_bind_int64(_stmt: u64, _idx: i32, _val: i64) -> i32 { SQLITE_ERROR }
+    fn sqlite_bind_double(_stmt: u64, _idx: i32, _val: f64) -> i32 { SQLITE_ERROR }
+    fn sqlite_bind_text(_stmt: u64, _idx: i32, _data: [u8]) -> i32 { SQLITE_ERROR }
+    fn sqlite_bind_text16(_stmt: u64, _idx: i32, _data: [u8]) -> i32 { SQLITE_ERROR }
+    fn sqlite_bind_blob(_stmt: u64, _idx: i32, _data: [u8]) -> i32 { SQLITE_ERROR }
+    fn sqlite_step(_stmt: u64) -> i32 { SQLITE_ERROR }
+    fn sqlite_column_count(_stmt: u64) -> i32 { 0i32 }
+    fn sqlite_column_name(_stmt: u64, _idx: i32) -> Option<str> { .None }
+    fn sqlite_column_decltype(_stmt: u64, _idx: i32) -> Option<str> { .None }
+    fn sqlite_column_origin_name(_stmt: u64, _idx: i32) -> Option<str> { .None }
+    fn sqlite_column_table_name(_stmt: u64, _idx: i32) -> Option<str> { .None }
+    fn sqlite_column_type(_stmt: u64, _idx: i32) -> i32 { SQLITE_NULL }
+    fn sqlite_column_int64(_stmt: u64, _idx: i32) -> i64 { 0i64 }
+    fn sqlite_column_double(_stmt: u64, _idx: i32) -> f64 { 0.0f64 }
+    fn sqlite_column_bytes_data(_stmt: u64, _idx: i32) -> Vec<u8> { Vec.new() }
+
+    fn reg_query_dword(_hklm: bool, _subkey: str, _value: str) -> Result<Option<u32>, u32> {
+        .Err(ERROR_FILE_NOT_FOUND)
+    }
+    fn reg_query_string_w(_root: u64, _subkey: str, _value: str) -> Option<Vec<u16>> { .None }
+    fn reg_key_exists(_root: u64, _subkey: str, _sam: u32) -> bool { false }
+    fn query_perf_counter() -> i64 { 0i64 }
+    fn query_perf_freq() -> i64 { 0i64 }
+    fn current_exe_path() -> Option<str> { .None }
+    fn get_system_dir_w() -> Vec<u16> { Vec.new() }
+    fn get_personal_dir_w() -> Vec<u16> { Vec.new() }
+    fn get_user_default_ui_lang() -> u16 { 0u16 }
+    fn get_file_attributes(_path: [u16]) -> u32 { INVALID_FILE_ATTRIBUTES }
+    fn create_directory(_path: [u16]) -> bool { false }
+    fn read_disk_file_bounded(_win_path: str, _max_bytes: u64) -> Option<Vec<u8>> { .None }
+    fn query_file_version_company(_driver_path: str) -> DriverVersionInfo {
+        DriverVersionInfo { version: .None, company: .None }
+    }
+    fn query_file_short_date(_driver_path: str) -> Option<str> { .None }
+
+    fn has_loader() -> bool { false }
+    fn load_library_ex(_path: str, _flags: u32) -> u64 { 0u64 }
+    fn get_proc_address(_hmod: u64, _name: str) -> u64 { 0u64 }
+    fn free_library(_hmod: u64) {}
+    fn is_window(_hwnd: u64) -> bool { false }
+    fn get_parent(_hwnd: u64) -> u64 { 0u64 }
+    fn get_dlg_item(_hdlg: u64, _ctrl_id: i32) -> u64 { 0u64 }
+    fn get_window_long_ptr(_hwnd: u64, _index: i32) -> i64 { 0i64 }
+    fn set_window_long_ptr(_hwnd: u64, _index: i32, _val: i64) -> i64 { 0i64 }
+    fn get_window_rect(_hwnd: u64) -> Option<WinRect> { .None }
+    fn get_system_metrics(_index: i32) -> i32 { 0i32 }
+    fn move_window(_hwnd: u64, _x: i32, _y: i32, _w: i32, _h: i32, _repaint: bool) -> bool { false }
+    fn enable_window(_hwnd: u64, _enable: bool) -> bool { false }
+    fn set_focus(_hwnd: u64) -> u64 { 0u64 }
+    fn end_dialog(_hdlg: u64, _result: i64) -> bool { false }
+    fn send_message_w(_hwnd: u64, _msg: u32, _wparam: u64, _lparam: i64) -> i64 { 0i64 }
+    fn post_message_a(_hwnd: u64, _msg: u32, _wparam: u64, _lparam: i64) -> bool { false }
+}

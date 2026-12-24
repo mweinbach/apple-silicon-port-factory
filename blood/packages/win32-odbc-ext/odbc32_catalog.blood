@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/odbc32/catalog.rs and
+// crates/win32-rt/src/misc/odbc32.rs, adapted from Wine 12.0-rc2
+// dlls/odbc32/{odbc32.spec,proxyodbc.c} and include/{sql,sqlext,sqlucode}.h.
+// Copyright (C) 1999 Xiang Li, Corel Corporation.
+// Copyright (C) 2017 Daniel Lehman. See THIRD_PARTY_NOTICES.md and
+// LICENSE-LGPL-2.1.
+
+/// `odbc32.dll` catalog functions: `SQLColumnPrivileges*`, `SQLTablePrivileges*`,
+/// `SQLProcedures*`, `SQLProcedureColumns*`, `SQLGetTypeInfo*`, `SQLTables*`,
+/// `SQLColumns*`, `SQLPrimaryKeys*`, `SQLForeignKeys*`, `SQLStatistics*`, and
+/// `SQLSpecialColumns*`.
+namespace win32_odbc_ext
+
+pub fn catalog_column_type(name: str, column_count: u64) -> (i16, u64) {
+    if name == "COLUMN_SIZE" || name == "BUFFER_LENGTH" || name == "CHAR_OCTET_LENGTH"
+        || name == "CARDINALITY" || name == "PAGES" || name == "NUM_PREC_RADIX" || name == "INTERVAL_PRECISION"
+    {
+        return (SQL_INTEGER_TYPE, 10u64)
+    }
+    if name == "ORDINAL_POSITION" && column_count == 18u64 { return (SQL_INTEGER_TYPE, 10u64) }
+    if name == "DATA_TYPE" || name == "NULLABLE" || name == "DECIMAL_DIGITS" || name == "SQL_DATA_TYPE"
+        || name == "SQL_DATETIME_SUB" || name == "KEY_SEQ" || name == "UPDATE_RULE" || name == "DELETE_RULE"
+        || name == "DEFERRABILITY" || name == "NON_UNIQUE" || name == "TYPE" || name == "ORDINAL_POSITION"
+        || name == "PSEUDO_COLUMN" || name == "SCOPE" || name == "CASE_SENSITIVE" || name == "SEARCHABLE"
+        || name == "UNSIGNED_ATTRIBUTE" || name == "FIXED_PREC_SCALE" || name == "AUTO_UNIQUE_VALUE"
+        || name == "MINIMUM_SCALE" || name == "MAXIMUM_SCALE"
+    {
+        return (SQL_SMALLINT_TYPE, 5u64)
+    }
+    (SQL_VARCHAR, 255u64)
+}
+
+priv fn cat_col(name: str, ty: i16, sz: u64) -> ColMeta {
+    ColMeta { name: name.clone(), sql_type: ty, col_size: sz }
+}
+
+priv fn cat_text(name: str) -> ColMeta {
+    let sz: u64 = if name == "IS_NULLABLE" || name == "IS_GRANTABLE" { 3u64 } else { 255u64 }
+    cat_col(name, SQL_VARCHAR, sz)
+}
+
+priv fn empty_catalog_columns(kind: u32, odbc2: bool) -> Vec<ColMeta> {
+    let c: Vec<ColMeta> = Vec.new()
+    if kind == 0u32 || kind == 1u32 {
+        c.push(cat_text(if odbc2 { "TABLE_QUALIFIER" } else { "TABLE_CAT" }))
+        c.push(cat_text(if odbc2 { "TABLE_OWNER" } else { "TABLE_SCHEM" }))
+        c.push(cat_text("TABLE_NAME"))
+        if kind == 0u32 { c.push(cat_text("COLUMN_NAME")) }
+        c.push(cat_text("GRANTOR"))
+        c.push(cat_text("GRANTEE"))
+        c.push(cat_text("PRIVILEGE"))
+        c.push(cat_text("IS_GRANTABLE"))
+        return move c
+    }
+    c.push(cat_text(if odbc2 { "PROCEDURE_QUALIFIER" } else { "PROCEDURE_CAT" }))
+    c.push(cat_text(if odbc2 { "PROCEDURE_OWNER" } else { "PROCEDURE_SCHEM" }))
+    c.push(cat_text("PROCEDURE_NAME"))
+    if kind == 2u32 {
+        c.push(cat_col("NUM_INPUT_PARAMS", SQL_SMALLINT_TYPE, 5u64))
+        c.push(cat_col("NUM_OUTPUT_PARAMS", SQL_SMALLINT_TYPE, 5u64))
+        c.push(cat_col("NUM_RESULT_SETS", SQL_SMALLINT_TYPE, 5u64))
+        c.push(cat_text("REMARKS"))
+        c.push(cat_col("PROCEDURE_TYPE", SQL_SMALLINT_TYPE, 5u64))
+        return move c
+    }
+    c.push(cat_text("COLUMN_NAME"))
+    c.push(cat_col("COLUMN_TYPE", SQL_SMALLINT_TYPE, 5u64))
+    c.push(cat_col("DATA_TYPE", SQL_SMALLINT_TYPE, 5u64))
+    c.push(cat_text("TYPE_NAME"))
+    c.push(cat_col(if odbc2 { "PRECISION" } else { "COLUMN_SIZE" }, SQL_INTEGER_TYPE, 10u64))
+    c.push(cat_col(if odbc2 { "LENGTH" } else { "BUFFER_LENGTH" }, SQL_INTEGER_TYPE, 10u64))
+    c.push(cat_col(if odbc2 { "SCALE" } else { "DECIMAL_DIGITS" }, SQL_SMALLINT_TYPE, 5u64))
+    c.push(cat_col(if odbc2 { "RADIX" } else { "NUM_PREC_RADIX" }, SQL_SMALLINT_TYPE, 5u64))
+    c.push(cat_col("NULLABLE", SQL_SMALLINT_TYPE, 5u64))
+    c.push(cat_text("REMARKS"))
+    if !odbc2 {
+        c.push(cat_text("COLUMN_DEF"))
+        c.push(cat_col("SQL_DATA_TYPE", SQL_SMALLINT_TYPE, 5u64))
+        c.push(cat_col("SQL_DATETIME_SUB", SQL_SMALLINT_TYPE, 5u64))
+        c.push(cat_col("CHAR_OCTET_LENGTH", SQL_INTEGER_TYPE, 10u64))
+        c.push(cat_col("ORDINAL_POSITION", SQL_INTEGER_TYPE, 10u64))
+        c.push(cat_text("IS_NULLABLE"))
+    }
+    move c
+}
+
+/// Kind: `0`=ColumnPrivileges, `1`=TablePrivileges, `2`=Procedures, `3`=ProcedureColumns.
+pub fn open_empty_catalog(
+    mut st: OdbcExtState,
+    hstmt: u64,
+    kind: u32,
+    ptrs: [(u64, i16)],
+) -> i16 needs { OdbcExtHost } {
+    let odbc2 = if resolve_handle_odbc_version(st, hstmt) is .Some(v) { v == SQL_OV_ODBC2 } else { false }
+    let (si, db, auto, _) = match connected_statement(mut st, hstmt) { .Ok(p) => p, .Err(rc) => return rc }
+    if st.stmts[si].pending.is_some() { return stmt_error(mut st.stmts[si], "HY010", "Parameter input is pending") }
+    if !st.stmts[si].cols.is_empty() { return stmt_error(mut st.stmts[si], "24000", "Cursor already open") }
+    let identifiers = st.stmts[si].attrs.lookup(SQL_ATTR_METADATA_ID) == .Some(1u64)
+    if kind == 0u32 && ptrs[2u64].0 == 0u64 {
+        return stmt_error(mut st.stmts[si], "HY009", "Required catalog name is null")
+    }
+    if identifiers {
+        for i in 1u64..ptrs.len() {
+            if ptrs[i].0 == 0u64 { return stmt_error(mut st.stmts[si], "HY009", "Required catalog name is null") }
+        }
+    }
+    for i in 0u64..ptrs.len() {
+        let p = ptrs[i].0
+        let l = ptrs[i].1
+        if p != 0u64 && l < 0i16 && l.to_i32() != SQL_NTS {
+            return stmt_error(mut st.stmts[si], "HY090", "Invalid catalog string length")
+        }
+    }
+    if !auto && OdbcExtHost.sqlite_get_autocommit(db) != 0i32 {
+        if transaction_sql(db, "BEGIN") is .Err(d) {
+            st.stmts[si].diag.push(move d)
+            return SQL_ERROR
+        }
+    }
+    stmt_reset_cursor(mut st.stmts[si])
+    st.stmts[si].cols = empty_catalog_columns(kind, odbc2)
+    st.stmts[si].row_count = 0i64
+    SQL_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Live SQLite catalog queries
+// ---------------------------------------------------------------------------
+
+priv const SQL_COLUMN_FIELDS: str = "WITH fields AS (SELECT m.name AS tbl, m.sql AS ddl, p.cid, p.name AS col, p.pk, p.dflt_value, coalesce(nullif(p.type,''),'BLOB') AS decl, CASE WHEN upper(p.type) LIKE '%INT%' THEN 4 WHEN upper(p.type) LIKE '%BLOB%' OR upper(p.type) LIKE '%BIN%' OR p.type='' THEN -3 WHEN upper(p.type) LIKE '%REAL%' OR upper(p.type) LIKE '%FLOA%' OR upper(p.type) LIKE '%DOUB%' THEN 8 ELSE 12 END AS dtype, CASE WHEN p.\"notnull\" OR (p.pk AND (upper(p.type)='INTEGER' OR upper(m.sql) LIKE '%WITHOUT ROWID%')) THEN 0 ELSE 1 END AS can_null FROM main.sqlite_master AS m JOIN pragma_table_xinfo(m.name, 'main') AS p WHERE m.type IN ('table','view') AND m.name NOT GLOB 'sqlite_*' AND p.hidden != 1 AND '' LIKE coalesce(?1,'%') ESCAPE '\\' AND '' LIKE coalesce(?2,'%') ESCAPE '\\'), sizes AS (SELECT *, CASE dtype WHEN 4 THEN 10 WHEN 8 THEN 15 WHEN -3 THEN 4096 ELSE coalesce(nullif(cast(substr(decl, nullif(instr(decl,'('),0)+1) AS INTEGER),0),255) END AS width FROM fields) "
+
+priv const SQL_ODBC_COLUMNS: str = "SELECT NULL AS TABLE_CAT, NULL AS TABLE_SCHEM, tbl AS TABLE_NAME, col AS COLUMN_NAME, dtype AS DATA_TYPE, decl AS TYPE_NAME, width AS COLUMN_SIZE, CASE dtype WHEN 4 THEN 4 WHEN 8 THEN 8 ELSE width END AS BUFFER_LENGTH, CASE dtype WHEN 4 THEN 0 END AS DECIMAL_DIGITS, CASE dtype WHEN 4 THEN 10 WHEN 8 THEN 2 END AS NUM_PREC_RADIX, can_null AS NULLABLE, NULL AS REMARKS, dflt_value AS COLUMN_DEF, dtype AS SQL_DATA_TYPE, NULL AS SQL_DATETIME_SUB, CASE WHEN dtype IN (-3,12) THEN width END AS CHAR_OCTET_LENGTH, cid + 1 AS ORDINAL_POSITION, CASE can_null WHEN 1 THEN 'YES' ELSE 'NO' END AS IS_NULLABLE FROM sizes WHERE tbl LIKE coalesce(?3,'%') ESCAPE '\\' AND col LIKE coalesce(?4,'%') ESCAPE '\\' ORDER BY tbl, cid"
+
+priv const SQL_ODBC_SPECIAL: str = "SELECT 2 AS SCOPE, col AS COLUMN_NAME, dtype AS DATA_TYPE, decl AS TYPE_NAME, width AS COLUMN_SIZE, CASE dtype WHEN 4 THEN 4 WHEN 8 THEN 8 ELSE width END AS BUFFER_LENGTH, CASE dtype WHEN 4 THEN 0 END AS DECIMAL_DIGITS, 1 AS PSEUDO_COLUMN FROM sizes WHERE tbl=?3 COLLATE NOCASE AND pk>0 AND ?4='1' AND (?5='1' OR NOT EXISTS (SELECT 1 FROM sizes AS other WHERE other.tbl=sizes.tbl AND other.pk>0 AND other.can_null)) UNION ALL SELECT 2, 'rowid', -5, 'INTEGER', 19, 8, 0, 2 FROM main.sqlite_master AS m WHERE m.type='table' AND m.name=?3 COLLATE NOCASE AND ?4='1' AND upper(m.sql) NOT LIKE '%WITHOUT ROWID%' AND EXISTS (SELECT 1 FROM fields WHERE tbl=m.name) AND NOT EXISTS (SELECT 1 FROM fields WHERE tbl=m.name AND (pk>0 OR lower(col)='rowid'))"
+
+priv const SQL_ODBC_PK: str = "SELECT NULL AS TABLE_CAT, NULL AS TABLE_SCHEM, m.name AS TABLE_NAME, p.name AS COLUMN_NAME, p.pk AS KEY_SEQ, NULL AS PK_NAME FROM main.sqlite_master AS m JOIN pragma_table_xinfo(m.name,'main') AS p WHERE m.type='table' AND p.pk>0 AND m.name=?3 COLLATE NOCASE AND coalesce(?1,'')='' AND coalesce(?2,'')='' ORDER BY p.pk"
+
+priv const SQL_ODBC_FK: str = "SELECT NULL AS PKTABLE_CAT, NULL AS PKTABLE_SCHEM, f.\"table\" AS PKTABLE_NAME, coalesce(f.\"to\", (SELECT p.name FROM pragma_table_info(f.\"table\",'main') AS p WHERE p.pk=f.seq+1)) AS PKCOLUMN_NAME, NULL AS FKTABLE_CAT, NULL AS FKTABLE_SCHEM, m.name AS FKTABLE_NAME, f.\"from\" AS FKCOLUMN_NAME, f.seq+1 AS KEY_SEQ, CASE f.on_update WHEN 'CASCADE' THEN 0 WHEN 'RESTRICT' THEN 1 WHEN 'SET NULL' THEN 2 WHEN 'NO ACTION' THEN 3 WHEN 'SET DEFAULT' THEN 4 END AS UPDATE_RULE, CASE f.on_delete WHEN 'CASCADE' THEN 0 WHEN 'RESTRICT' THEN 1 WHEN 'SET NULL' THEN 2 WHEN 'NO ACTION' THEN 3 WHEN 'SET DEFAULT' THEN 4 END AS DELETE_RULE, NULL AS FK_NAME, NULL AS PK_NAME, NULL AS DEFERRABILITY FROM main.sqlite_master AS m JOIN pragma_foreign_key_list(m.name,'main') AS f WHERE m.type='table' AND (?3 IS NULL OR f.\"table\"=?3 COLLATE NOCASE) AND (?6 IS NULL OR m.name=?6 COLLATE NOCASE) AND coalesce(?1,'')='' AND coalesce(?2,'')='' AND coalesce(?4,'')='' AND coalesce(?5,'')='' ORDER BY f.\"table\", m.name, f.id, f.seq"
+
+priv const SQL_ODBC_STATS: str = "SELECT NULL AS TABLE_CAT, NULL AS TABLE_SCHEM, m.name AS TABLE_NAME, 1-i.\"unique\" AS NON_UNIQUE, NULL AS INDEX_QUALIFIER, i.name AS INDEX_NAME, 3 AS TYPE, x.seqno+1 AS ORDINAL_POSITION, x.name AS COLUMN_NAME, CASE x.\"desc\" WHEN 1 THEN 'D' ELSE 'A' END AS ASC_OR_DESC, NULL AS CARDINALITY, NULL AS PAGES, NULL AS FILTER_CONDITION FROM main.sqlite_master AS m JOIN pragma_index_list(m.name,'main') AS i JOIN pragma_index_xinfo(i.name,'main') AS x WHERE m.type='table' AND m.name=?3 COLLATE NOCASE AND x.\"key\"=1 AND coalesce(?1,'')='' AND coalesce(?2,'')='' AND (i.\"unique\"=1 OR ?4='1') ORDER BY NON_UNIQUE, i.name, x.seqno"
+
+priv const SQL_ODBC_TABLES: str = "SELECT NULL AS TABLE_CAT, NULL AS TABLE_SCHEM, name AS TABLE_NAME, upper(type) AS TABLE_TYPE, NULL AS REMARKS FROM main.sqlite_master WHERE type IN ('table','view') AND name NOT GLOB 'sqlite_*' AND '' LIKE coalesce(?1,'%') ESCAPE '\\' AND '' LIKE coalesce(?2,'%') ESCAPE '\\' AND name LIKE coalesce(?3,'%') ESCAPE '\\' AND (?4 IS NULL OR instr(?4, ',' || upper(type) || ',') > 0) ORDER BY TABLE_TYPE, name"
+
+priv const SQL_ODBC_TABLE_TYPES: str = "SELECT NULL AS TABLE_CAT, NULL AS TABLE_SCHEM, NULL AS TABLE_NAME, 'TABLE' AS TABLE_TYPE, NULL AS REMARKS UNION ALL SELECT NULL,NULL,NULL,'VIEW',NULL"
+
+priv const SQL_ODBC_TYPE_INFO: str = "WITH types(tname,tcode,width,prefix,suffix,radix) AS (VALUES ('BLOB',-3,4096,'X''','''',NULL),('INTEGER',4,10,NULL,NULL,10),('DOUBLE',8,15,NULL,NULL,2),('VARCHAR',12,255,'''','''',NULL)) SELECT tname AS TYPE_NAME, tcode AS DATA_TYPE, width AS COLUMN_SIZE, prefix AS LITERAL_PREFIX, suffix AS LITERAL_SUFFIX, CASE tcode WHEN 12 THEN 'length' END AS CREATE_PARAMS, 1 AS NULLABLE, tcode=12 AS CASE_SENSITIVE, CASE tcode WHEN 12 THEN 3 ELSE 2 END AS SEARCHABLE, CASE WHEN radix IS NOT NULL THEN 0 END AS UNSIGNED_ATTRIBUTE, 0 AS FIXED_PREC_SCALE, CASE tcode WHEN 4 THEN 1 END AS AUTO_UNIQUE_VALUE, NULL AS LOCAL_TYPE_NAME, CASE tcode WHEN 4 THEN 0 END AS MINIMUM_SCALE, CASE tcode WHEN 4 THEN 0 END AS MAXIMUM_SCALE, tcode AS SQL_DATA_TYPE, NULL AS SQL_DATETIME_SUB, radix AS NUM_PREC_RADIX, NULL AS INTERVAL_PRECISION FROM types WHERE ?1='0' OR tcode=CAST(?1 AS INTEGER) ORDER BY tcode"
+
+priv fn identifier_filters(op: u32, mut args: Vec<Option<str>>) -> Result<(), str> {
+    let (count, like_count) = if op == 0u32 { (3u64, 3u64) }
+        else if op == 1u32 { (4u64, 4u64) }
+        else if op == 5u32 { (3u64, 2u64) }
+        else if op == 3u32 { (6u64, 0u64) }
+        else { (3u64, 0u64) }
+    if args.len() < count { return .Err("Missing catalog identifiers") }
+    for i in 0u64..count {
+        let qual = i == 0u64 || (i == 3u64 && op == 3u32)
+        if !qual && args[i].is_none() { return .Err("Required catalog identifier is null") }
+    }
+    for i in 0u64..count {
+        if args[i] is .Some(raw) {
+            let nm = trim_end_spaces(raw)
+            if nm.len() >= 2u64 && nm.byte(0u64) == 0x22u8 && nm.byte(nm.len() - 1u64) == 0x22u8 {
+                nm = str_slice_owned(nm, 1u64, nm.len() - 1u64).replace("\"\"", "\"")
+            }
+            if i < like_count && (str_contains_byte(nm, 0x25u8) || str_contains_byte(nm, 0x5Fu8) || str_contains_byte(nm, 0x5Cu8)) {
+                let lit = std.bytes.Bytes.with_capacity(nm.len() + 8u64)
+                for j in 0u64..nm.len() {
+                    let b = nm.byte(j)
+                    if b == 0x25u8 || b == 0x5Fu8 || b == 0x5Cu8 { lit.push_byte(0x5Cu8) }
+                    lit.push_byte(b)
+                }
+                nm = (try lit.to_str()).ok() ?? move nm
+            }
+            args[i] = .Some(move nm)
+        }
+    }
+    .Ok(())
+}
+
+/// Op: `0`=Tables, `1`=Columns, `2`=PrimaryKeys, `3`=ForeignKeys, `4`=Statistics, `5`=SpecialColumns.
+pub fn catalog_query_impl(
+    mut st: OdbcExtState,
+    hstmt: u64,
+    op: u32,
+    wide: bool,
+    inputs: [(u64, i16)],
+    opt0: u16,
+    opt1: u16,
+    opt2: u16,
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    let .Some(si) = st.stmt_slots.lookup(hstmt) else { return SQL_INVALID_HANDLE }
+    let metadata_id = st.stmts[si].attrs.lookup(SQL_ATTR_METADATA_ID) == .Some(1u64)
+    let args: Vec<Option<str>> = Vec.with_capacity(inputs.len() + 2u64)
+    for i in 0u64..inputs.len() {
+        let ptr = inputs[i].0
+        let len = inputs[i].1
+        if ptr == 0u64 {
+            args.push(.None)
+        } else if len < 0i16 && len.to_i32() != SQL_NTS {
+            return statement_error(mut st, hstmt, "HY090", "Invalid catalog string length")
+        } else if wide {
+            args.push(.Some(read_sql_str_w(ptr, len.to_i32())))
+        } else {
+            args.push(.Some(read_sql_str_a(ptr, len.to_i32())))
+        }
+    }
+    if metadata_id {
+        if identifier_filters(op, mut args) is .Err(reason) {
+            return statement_error(mut st, hstmt, "HY009", reason)
+        }
+    }
+    let sql = ""
+    if op == 0u32 {
+        let is_types = !metadata_id
+            && args[0u64] == .Some("") && args[1u64] == .Some("") && args[2u64] == .Some("")
+            && args[3u64] == .Some("%")
+        if is_types {
+            sql = SQL_ODBC_TABLE_TYPES
+        } else {
+            if args[3u64] is .Some(list) {
+                let parts = list.split(",")
+                let out = std.bytes.Bytes.new()
+                out.push_byte(0x2Cu8)
+                for i in 0u64..parts.len() {
+                    if i > 0u64 { out.push_byte(0x2Cu8) }
+                    out.push_str(to_ascii_upper(trim_matching_byte(parts[i].trim(), 0x27u8)))
+                }
+                out.push_byte(0x2Cu8)
+                let norm = (try out.to_str()).ok() ?? ",,"
+                args[3u64] = .Some(move norm)
+            }
+            sql = SQL_ODBC_TABLES
+        }
+    } else if op == 1u32 {
+        sql = "$SQL_COLUMN_FIELDS$SQL_ODBC_COLUMNS"
+    } else if op == 3u32 {
+        if args[2u64].is_none() && args[5u64].is_none() {
+            return statement_error(mut st, hstmt, "HY009", "Primary or foreign table required")
+        }
+        sql = SQL_ODBC_FK
+    } else {
+        if args[2u64].is_none() { return statement_error(mut st, hstmt, "HY009", "Table name required") }
+        if op == 2u32 {
+            sql = SQL_ODBC_PK
+        } else if op == 4u32 {
+            if opt0 > 1u16 { return statement_error(mut st, hstmt, "HY100", "Invalid uniqueness option") }
+            if opt1 > 1u16 { return statement_error(mut st, hstmt, "HY101", "Invalid accuracy option") }
+            args.push(.Some(format_u64_dec(opt0.to_u64())))
+            sql = SQL_ODBC_STATS
+        } else {
+            if opt0 != 1u16 && opt0 != 2u16 { return statement_error(mut st, hstmt, "HY097", "Invalid identifier type") }
+            if opt1 > 2u16 { return statement_error(mut st, hstmt, "HY098", "Invalid scope") }
+            if opt2 > 1u16 { return statement_error(mut st, hstmt, "HY099", "Invalid nullability") }
+            args.push(.Some(format_u64_dec(opt0.to_u64())))
+            args.push(.Some(format_u64_dec(opt2.to_u64())))
+            sql = "$SQL_COLUMN_FIELDS$SQL_ODBC_SPECIAL"
+        }
+    }
+    execute_local(mut st, hstmt, sql, .Some(move args))
+}
+
+pub fn api_sql_get_type_info(mut st: OdbcExtState, hstmt: u64, data_type: i16) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    let args: Vec<Option<str>> = Vec.with_capacity(1u64)
+    args.push(.Some(format_i64_dec(data_type.to_i64())))
+    execute_local(mut st, hstmt, SQL_ODBC_TYPE_INFO, .Some(move args))
+}

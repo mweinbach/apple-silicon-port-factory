@@ -1,0 +1,726 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/odbc32/descriptors.rs and
+// crates/win32-rt/src/misc/odbc32.rs, adapted from Wine 12.0-rc2
+// include/{sql,sqlext,sqltypes}.h.
+// Copyright 1999 Xiang Li, Corel Corporation. See THIRD_PARTY_NOTICES.md and
+// LICENSE-LGPL-2.1.
+
+/// ODBC 3.x descriptor lifecycle, header/record access, IRD refresh,
+/// `SQLCopyDesc`, `SQLSetDescRec`, `SQLGetDescRec*`, `SQLGetDescField*`,
+/// and `SQLSetDescField*`.
+namespace win32_odbc_ext
+
+priv const DESC_ROLES: [i32; 4] = [
+    SQL_ATTR_APP_ROW_DESC,
+    SQL_ATTR_APP_PARAM_DESC,
+    SQL_ATTR_IMP_ROW_DESC,
+    SQL_ATTR_IMP_PARAM_DESC,
+]
+
+pub fn desc_allocate(mut st: OdbcExtState, statement: u64, dbc_id: u64) {
+    let handles: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    for i in 0u64..4u64 {
+        let h = push_desc(mut st, DescHandle {
+            dbc_id
+            automatic: .Some(AutoOwner { statement, role: DESC_ROLES[i] })
+            cached_version: .None
+            data: desc_data_empty()
+            diag: Vec.new()
+        })
+        handles[i] = h
+    }
+    if st.stmt_slots.lookup(statement) is .Some(si) {
+        st.stmts[si].automatic = handles
+    }
+}
+
+pub fn desc_assign(mut st: OdbcExtState, statement: u64, role: i32, requested: u64) -> i16 {
+    let has_owner = false
+    let owner_dbc: u64 = 0u64
+    let owner_auto = false
+    if st.desc_slots.lookup(requested) is .Some(xi) {
+        has_owner = true
+        owner_dbc = st.descs[xi].dbc_id
+        owner_auto = st.descs[xi].automatic.is_some()
+    }
+    let .Some(si) = st.stmt_slots.lookup(statement) else { return SQL_INVALID_HANDLE }
+    if role == SQL_ATTR_IMP_ROW_DESC || role == SQL_ATTR_IMP_PARAM_DESC {
+        return stmt_error(mut st.stmts[si], "HY017", "Cannot replace an implementation descriptor")
+    }
+    let ridx = (role - SQL_ATTR_APP_ROW_DESC).cast_unsigned().to_u64()
+    if requested == 0u64 || (ridx < 4u64 && requested == st.stmts[si].automatic[ridx]) {
+        let _ = st.stmts[si].attrs.remove(role)
+        return SQL_SUCCESS
+    }
+    if has_owner && owner_auto {
+        return stmt_error(mut st.stmts[si], "HY017", "Cannot share an automatic descriptor")
+    }
+    if has_owner && !owner_auto && owner_dbc == st.stmts[si].dbc_id {
+        st.stmts[si].attrs.insert(role, requested)
+        return SQL_SUCCESS
+    }
+    stmt_error(mut st.stmts[si], "HY024", "Invalid application descriptor for this connection")
+}
+
+pub fn desc_header_for(attribute: i32) -> Option<(i32, i16)> {
+    match attribute {
+        SQL_ATTR_PARAM_BIND_OFFSET_PTR => .Some((SQL_ATTR_APP_PARAM_DESC, SQL_DESC_BIND_OFFSET_PTR))
+        SQL_ATTR_PARAM_BIND_TYPE => .Some((SQL_ATTR_APP_PARAM_DESC, SQL_DESC_BIND_TYPE))
+        SQL_ATTR_PARAM_OPERATION_PTR => .Some((SQL_ATTR_APP_PARAM_DESC, SQL_DESC_ARRAY_STATUS_PTR))
+        SQL_ATTR_PARAMSET_SIZE => .Some((SQL_ATTR_APP_PARAM_DESC, SQL_DESC_ARRAY_SIZE))
+        SQL_ATTR_PARAM_STATUS_PTR => .Some((SQL_ATTR_IMP_PARAM_DESC, SQL_DESC_ARRAY_STATUS_PTR))
+        SQL_ATTR_PARAMS_PROCESSED_PTR => .Some((SQL_ATTR_IMP_PARAM_DESC, SQL_DESC_ROWS_PROCESSED_PTR))
+        SQL_ATTR_ROW_BIND_OFFSET_PTR => .Some((SQL_ATTR_APP_ROW_DESC, SQL_DESC_BIND_OFFSET_PTR))
+        SQL_ATTR_ROW_BIND_TYPE => .Some((SQL_ATTR_APP_ROW_DESC, SQL_DESC_BIND_TYPE))
+        SQL_ATTR_ROW_OPERATION_PTR => .Some((SQL_ATTR_APP_ROW_DESC, SQL_DESC_ARRAY_STATUS_PTR))
+        SQL_ATTR_ROW_ARRAY_SIZE => .Some((SQL_ATTR_APP_ROW_DESC, SQL_DESC_ARRAY_SIZE))
+        SQL_ATTR_ROW_STATUS_PTR => .Some((SQL_ATTR_IMP_ROW_DESC, SQL_DESC_ARRAY_STATUS_PTR))
+        SQL_ATTR_ROWS_FETCHED_PTR => .Some((SQL_ATTR_IMP_ROW_DESC, SQL_DESC_ROWS_PROCESSED_PTR))
+        _ => .None
+    }
+}
+
+pub fn desc_data_get_header(d: DescriptorData, field: i16) -> u64 {
+    if field == SQL_DESC_ARRAY_SIZE { return max_u64(d.array_size, 1u64) }
+    if field == SQL_DESC_BIND_TYPE { return d.bind_type }
+    if field == SQL_DESC_BIND_OFFSET_PTR { return d.bind_offset_ptr }
+    if field == SQL_DESC_ARRAY_STATUS_PTR { return d.array_status_ptr }
+    if field == SQL_DESC_ROWS_PROCESSED_PTR { return d.rows_processed_ptr }
+    0u64
+}
+
+pub fn desc_data_set_header(mut d: DescriptorData, field: i16, value: u64) {
+    if field == SQL_DESC_ARRAY_SIZE { d.array_size = value }
+    else if field == SQL_DESC_BIND_TYPE { d.bind_type = value }
+    else if field == SQL_DESC_BIND_OFFSET_PTR { d.bind_offset_ptr = value }
+    else if field == SQL_DESC_ARRAY_STATUS_PTR { d.array_status_ptr = value }
+    else if field == SQL_DESC_ROWS_PROCESSED_PTR { d.rows_processed_ptr = value }
+}
+
+priv fn is_record_field(field: i16) -> bool {
+    field != SQL_DESC_COUNT
+        && field != SQL_DESC_ALLOC_TYPE
+        && field != SQL_DESC_ARRAY_SIZE
+        && field != SQL_DESC_ARRAY_STATUS_PTR
+        && field != SQL_DESC_BIND_OFFSET_PTR
+        && field != SQL_DESC_BIND_TYPE
+        && field != SQL_DESC_ROWS_PROCESSED_PTR
+}
+
+pub fn desc_pending(st: OdbcExtState, id: u64) -> bool {
+    let .Some(xi) = st.desc_slots.lookup(id) else { return false }
+    if st.descs[xi].automatic is .Some(owner) {
+        if st.stmt_slots.lookup(owner.statement) is .Some(si) {
+            return st.stmts[si].pending.is_some()
+        }
+        return false
+    }
+    for i in 0u64..st.stmts.len() {
+        if !st.stmts[i].live || st.stmts[i].pending.is_none() { continue }
+        if stmt_active_desc(st.stmts[i], SQL_ATTR_APP_ROW_DESC) == id
+            || stmt_active_desc(st.stmts[i], SQL_ATTR_APP_PARAM_DESC) == id
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn desc_valid_field(role: i32, field: i16, writing: bool) -> bool {
+    let imp = role == SQL_ATTR_IMP_ROW_DESC || role == SQL_ATTR_IMP_PARAM_DESC
+    if field == SQL_DESC_ARRAY_SIZE || field == SQL_DESC_BIND_TYPE
+        || field == SQL_DESC_BIND_OFFSET_PTR || field == SQL_DESC_INDICATOR_PTR
+        || field == SQL_DESC_OCTET_LENGTH_PTR
+    {
+        return !imp
+    }
+    if field == SQL_DESC_ROWS_PROCESSED_PTR || field == SQL_DESC_NULLABLE { return imp }
+    if field == SQL_DESC_PARAMETER_TYPE { return role == SQL_ATTR_IMP_PARAM_DESC }
+    if field == SQL_DESC_NAME || field == SQL_DESC_UNNAMED {
+        return role == SQL_ATTR_IMP_PARAM_DESC || (!writing && role == SQL_ATTR_IMP_ROW_DESC)
+    }
+    if field == SQL_DESC_DATA_PTR { return !imp || (role == SQL_ATTR_IMP_PARAM_DESC && writing) }
+    if field == 6i16 || field == 10i16 || (field >= 15i16 && field <= 18i16) || field == 22i16 || field == 23i16 {
+        return role == SQL_ATTR_IMP_ROW_DESC
+    }
+    if field == 14i16 { return imp }
+    true
+}
+
+priv fn desc_fail(mut st: OdbcExtState, id: u64, code: str, msg: str) -> Result<u64, i16> {
+    let .Some(xi) = st.desc_slots.lookup(id) else { return .Err(SQL_INVALID_HANDLE) }
+    .Err(desc_error(mut st.descs[xi], code, msg))
+}
+
+pub fn desc_rec_set_sql_type(mut r: DescRecord, kind: i16, size: u64, scale: i16) {
+    desc_rec_set_concise_type(mut r, kind)
+    r.length = size
+    r.octets = if kind == SQL_INTEGER_TYPE || kind == SQL_REAL {
+        4i64
+    } else if kind == SQL_SMALLINT_TYPE {
+        2i64
+    } else if kind == SQL_BIGINT || kind == SQL_DOUBLE {
+        8i64
+    } else if kind == SQL_WCHAR || kind == SQL_WVARCHAR {
+        clamp_u64_to_i64(sat_mul_u64(size, 2u64))
+    } else {
+        clamp_u64_to_i64(size)
+    }
+    r.precision = if kind == SQL_INTEGER_TYPE { 10i16 }
+        else if kind == SQL_SMALLINT_TYPE { 5i16 }
+        else if kind == SQL_DOUBLE { 53i16 }
+        else if kind == SQL_REAL { 24i16 }
+        else if kind == SQL_BIGINT { 19i16 }
+        else if kind == 2i16 || kind == 3i16 { clamp_u64_to_i16(size) }
+        else { 0i16 }
+    r.radix = if kind == SQL_DOUBLE || kind == SQL_REAL { 2i32 }
+        else if kind == 2i16 || kind == 3i16 || kind == SQL_SMALLINT_TYPE
+            || kind == SQL_INTEGER_TYPE || kind == SQL_BIGINT { 10i32 }
+        else { 0i32 }
+    r.scale = scale
+}
+
+pub fn desc_rec_from_col(meta: ColMeta) -> DescRecord {
+    let r = DescRecord {}
+    desc_rec_set_sql_type(mut r, meta.sql_type, meta.col_size, 0i16)
+    r.name = meta.name.clone()
+    r.base_column = meta.base_column.clone()
+    r.base_table = meta.base_table.clone()
+    move r
+}
+
+pub fn desc_type_name(kind: i16) -> str {
+    match kind {
+        4i16 => "INTEGER"
+        5i16 => "SMALLINT"
+        -5i16 => "BIGINT"
+        8i16 => "DOUBLE"
+        7i16 => "REAL"
+        -3i16 => "BLOB"
+        -2i16 => "BINARY"
+        -9i16 => "WVARCHAR"
+        -8i16 => "WCHAR"
+        12i16 => "VARCHAR"
+        1i16 => "CHAR"
+        2i16 => "NUMERIC"
+        3i16 => "DECIMAL"
+        _ => ""
+    }
+}
+
+pub fn desc_check_binding(mut st: OdbcExtState, statement: u64, id: u64) -> Result<(), i16> {
+    if desc_pending(st, id) {
+        let .Some(si) = st.stmt_slots.lookup(statement) else { return .Err(SQL_INVALID_HANDLE) }
+        return .Err(stmt_error(mut st.stmts[si], "HY010", "Shared descriptor has pending parameter input"))
+    }
+    .Ok(())
+}
+
+pub fn desc_valid_attribute(attribute: i32) -> Result<(), str> {
+    if (attribute >= SQL_ATTR_APP_ROW_DESC && attribute <= SQL_ATTR_IMP_PARAM_DESC)
+        || attribute == SQL_ATTR_METADATA_ID || attribute == SQL_ATTR_CONCURRENCY
+        || attribute == SQL_ATTR_CURSOR_TYPE || attribute == SQL_ATTR_RETRIEVE_DATA
+        || attribute == SQL_ATTR_USE_BOOKMARKS || attribute == SQL_ROWSET_SIZE
+        || attribute == SQL_ATTR_ENABLE_AUTO_IPD || attribute == SQL_MAX_ROWS
+        || attribute == SQL_ROW_NUMBER || attribute == SQL_ATTR_FETCH_BOOKMARK_PTR
+        || desc_header_for(attribute).is_some()
+    {
+        return .Ok(())
+    }
+    if (attribute >= -2i32 && attribute <= 0i32) || (attribute >= 2i32 && attribute <= 4i32)
+        || attribute == 8i32 || attribute == 10i32 || attribute == 13i32
+        || attribute == 29i32 || attribute == 30i32
+    {
+        return .Err("HYC00")
+    }
+    .Err("HY092")
+}
+
+priv fn desc_refresh(mut st: OdbcExtState, id: u64, owner: AutoOwner) -> Result<(), i16> needs { OdbcExtHost } {
+    let .Some(xi) = st.desc_slots.lookup(id) else { return .Err(SQL_INVALID_HANDLE) }
+    let cached = st.descs[xi].cached_version
+    let dbc_id = st.descs[xi].dbc_id
+    let .Some(di) = st.dbc_slots.lookup(dbc_id) else { return .Err(SQL_INVALID_HANDLE) }
+    let db = st.dbcs[di].sqlite_db
+    let .Some(si) = st.stmt_slots.lookup(owner.statement) else { return .Err(SQL_INVALID_HANDLE) }
+    if st.stmts[si].pending.is_some() {
+        let _ = desc_fail(mut st, id, "HY010", "Parameter input is pending")
+        return .Err(SQL_ERROR)
+    }
+    if cached == .Some(st.stmts[si].metadata_version) { return .Ok(()) }
+    if db == 0u64 || (st.stmts[si].prepared_sql.is_none()
+        && st.stmts[si].last_direct.is_none()
+        && st.stmts[si].cols.is_empty()
+        && st.stmts[si].row_count < 0i64)
+    {
+        let _ = desc_fail(mut st, id, "HY007", "No prepared or executed statement")
+        return .Err(SQL_ERROR)
+    }
+    let saved = std.mem.take(mut st.stmts[si].diag)
+    let res = stmt_metadata_count(mut st.stmts[si], db)
+    let diags = std.mem.replace(mut st.stmts[si].diag, move saved)
+    if res is .Err(rc) {
+        st.descs[xi].diag = move diags
+        return .Err(rc)
+    }
+    let records: Vec<DescRecord> = Vec.new()
+    if st.stmts[si].prepared_columns is .Some(pc) {
+        for i in 0u64..pc.len() { records.push(desc_rec_from_col(pc[i])) }
+    } else {
+        for i in 0u64..st.stmts[si].cols.len() { records.push(desc_rec_from_col(st.stmts[si].cols[i])) }
+    }
+    let bm: Option<DescRecord> = if stmt_column_meta(st.stmts[si], 0u16) is .Some(m) {
+        .Some(desc_rec_from_col(m))
+    } else { .None }
+    let ver = st.stmts[si].metadata_version
+    st.descs[xi].data.records = move records
+    st.descs[xi].data.bookmark = move bm
+    st.descs[xi].cached_version = .Some(ver)
+    .Ok(())
+}
+
+/// Validate access to descriptor `id`, refreshing IRD if needed. Returns slot index.
+pub fn desc_access(
+    mut st: OdbcExtState,
+    id: u64,
+    number: i16,
+    field: Option<i16>,
+    writing: bool,
+) -> Result<u64, i16> needs { OdbcExtHost } {
+    let .Some(xi) = st.desc_slots.lookup(id) else { return .Err(SQL_INVALID_HANDLE) }
+    st.descs[xi].diag.clear()
+    let is_rec = if field is .Some(f) { is_record_field(f) } else { true }
+    let owner_opt = st.descs[xi].automatic
+    if desc_pending(st, id) {
+        return desc_fail(mut st, id, "HY010", "Descriptor is in use by pending parameter input")
+    }
+    if owner_opt is .Some(owner) {
+        let is_ird = owner.role == SQL_ATTR_IMP_ROW_DESC
+        let allow_ird_w = field == .Some(SQL_DESC_ARRAY_STATUS_PTR) || field == .Some(SQL_DESC_ROWS_PROCESSED_PTR)
+        if is_ird && writing && !allow_ird_w {
+            return desc_fail(mut st, id, "HY016", "Cannot change an implementation row descriptor")
+        }
+        if is_rec && number == 0i16 {
+            let role_ok = owner.role == SQL_ATTR_APP_ROW_DESC || owner.role == SQL_ATTR_IMP_ROW_DESC
+            let bm_ok = if st.stmt_slots.lookup(owner.statement) is .Some(si) {
+                stmt_bookmarks_enabled(st.stmts[si])
+            } else { false }
+            if !role_ok || !bm_ok {
+                return desc_fail(mut st, id, "07009", "Invalid bookmark descriptor index")
+            }
+        }
+        if field is .Some(f) {
+            if !desc_valid_field(owner.role, f, writing) {
+                return desc_fail(mut st, id, "HY091", "Field does not apply to this descriptor")
+            }
+        }
+        if is_ird && (is_rec || field == .Some(SQL_DESC_COUNT)) {
+            if desc_refresh(mut st, id, owner) is .Err(rc) { return .Err(rc) }
+        }
+    }
+    let .Some(xi2) = st.desc_slots.lookup(id) else { return .Err(SQL_INVALID_HANDLE) }
+    .Ok(xi2)
+}
+
+pub fn desc_read_name(input: u64, bytes: i32, wide: bool) -> Result<str, DiagRecord> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    if input == 0u64 { return .Err(diag_new("HY009", 0i32, "Inaccessible descriptor name")) }
+    let unit: u64 = if wide { 2u64 } else { 1u64 }
+    let limit = std.i16.MAX.to_u64() * unit
+    let n: u64 = if bytes == SQL_NTS {
+        let tb = match terminated_bytes(input, wide, limit) {
+            .Ok(v) => v
+            .Err(d) => return .Err(move d)
+        }
+        let .Some(cnt) = tb else { return .Err(diag_new("HY090", 0i32, "Invalid descriptor name length")) }
+        cnt
+    } else {
+        if bytes < 0i32 { return .Err(diag_new("HY090", 0i32, "Invalid descriptor name length")) }
+        let bu = bytes.cast_unsigned().to_u64()
+        if bu > limit || (bu % unit) != 0u64 {
+            return .Err(diag_new("HY090", 0i32, "Invalid descriptor name length"))
+        }
+        if mem_inaccessible(input, bu, false) {
+            return .Err(diag_new("HY009", 0i32, "Inaccessible descriptor name"))
+        }
+        bu
+    }
+    if wide { .Ok(read_sql_str_w(input, (n / 2u64).to_i32())) } else { .Ok(read_sql_str_a(input, n.to_i32())) }
+}
+
+pub fn desc_data_record_cloned(d: DescriptorData, number: u64) -> Option<DescRecord> {
+    if number == 0u64 {
+        if d.bookmark is .Some(r) { return .Some(desc_rec_clone(r)) }
+        return .None
+    }
+    let idx = number - 1u64
+    if idx < d.records.len() { .Some(desc_rec_clone(d.records[idx])) } else { .None }
+}
+
+pub fn desc_data_set_record(mut d: DescriptorData, number: u64, move rec: DescRecord) {
+    if number == 0u64 {
+        d.bookmark = .Some(move rec)
+        return
+    }
+    if d.records.len() < number { desc_data_resize(mut d, number) }
+    d.records[number - 1u64] = move rec
+}
+
+pub fn desc_data_bound_rows(d: DescriptorData) -> Map<u16, BoundCol> {
+    let out: Map<u16, BoundCol> = Map.new()
+    if d.bookmark is .Some(bm) {
+        if desc_rec_bound(bm) {
+            out.insert(0u16, BoundCol {
+                target_type: desc_rec_concise_type(bm)
+                target_ptr: bm.data_ptr
+                buf_len: bm.octets
+                ind_ptr: bm.indicator_ptr
+                len_ptr: bm.length_ptr
+            })
+        }
+    }
+    for i in 0u64..d.records.len() {
+        let r = d.records[i]
+        if desc_rec_bound(r) {
+            out.insert((i + 1u64).to_u16(), BoundCol {
+                target_type: desc_rec_concise_type(r)
+                target_ptr: r.data_ptr
+                buf_len: r.octets
+                ind_ptr: r.indicator_ptr
+                len_ptr: r.length_ptr
+            })
+        }
+    }
+    move out
+}
+
+pub fn desc_data_bound_params(d: DescriptorData) -> Map<u16, BoundParam> {
+    let out: Map<u16, BoundParam> = Map.new()
+    for i in 0u64..d.records.len() {
+        let r = d.records[i]
+        if desc_rec_bound(r) {
+            out.insert((i + 1u64).to_u16(), BoundParam {
+                value_type: desc_rec_concise_type(r)
+                param_ptr: r.data_ptr
+                buf_len: r.octets
+                ind_ptr: r.indicator_ptr
+                len_ptr: r.length_ptr
+            })
+        }
+    }
+    move out
+}
+
+priv enum DescVal {
+    Small(i16)
+    Integer(i32)
+    Word(u64)
+    Text(str)
+}
+
+priv fn desc_extract_value(desc: DescHandle, number: i16, field: i16) -> Result<DescVal, i16> {
+    let d = desc.data
+    if field == SQL_DESC_COUNT { return .Ok(.Small(clamp_u64_to_i16(d.records.len()))) }
+    if field == SQL_DESC_ALLOC_TYPE { return .Ok(.Small(if desc.automatic.is_some() { 1i16 } else { 2i16 })) }
+    if field == SQL_DESC_BIND_TYPE { return .Ok(.Integer(low_u32(d.bind_type).cast_signed())) }
+    if field == SQL_DESC_ARRAY_SIZE || field == SQL_DESC_ARRAY_STATUS_PTR
+        || field == SQL_DESC_BIND_OFFSET_PTR || field == SQL_DESC_ROWS_PROCESSED_PTR
+    {
+        return .Ok(.Word(desc_data_get_header(d, field)))
+    }
+    let .Some(rec) = desc_data_record_cloned(d, i16_to_u16(number).to_u64()) else { return .Err(SQL_NO_DATA) }
+    if field == SQL_DESC_NAME || field == 18i16 { return .Ok(.Text(rec.name.clone())) }
+    if field == 14i16 { return .Ok(.Text(desc_type_name(desc_rec_concise_type(rec)))) }
+    if field == 15i16 || field == 23i16 { return .Ok(.Text(rec.base_table.clone())) }
+    if field == 16i16 || field == 17i16 { return .Ok(.Text("")) }
+    if field == 22i16 { return .Ok(.Text(rec.base_column.clone())) }
+    if field == 6i16 || field == SQL_DESC_LENGTH { return .Ok(.Word(rec.length)) }
+    if field == 10i16 { return .Ok(.Small(0i16)) }
+    if field == SQL_DESC_OCTET_LENGTH { return .Ok(.Word(rec.octets.cast_unsigned())) }
+    if field == SQL_DESC_OCTET_LENGTH_PTR { return .Ok(.Word(rec.length_ptr)) }
+    if field == SQL_DESC_INDICATOR_PTR { return .Ok(.Word(rec.indicator_ptr)) }
+    if field == SQL_DESC_DATA_PTR { return .Ok(.Word(rec.data_ptr)) }
+    if field == SQL_DESC_TYPE { return .Ok(.Small(rec.data_type)) }
+    if field == SQL_DESC_CONCISE_TYPE { return .Ok(.Small(desc_rec_concise_type(rec))) }
+    if field == SQL_DESC_PRECISION { return .Ok(.Small(rec.precision)) }
+    if field == SQL_DESC_SCALE { return .Ok(.Small(rec.scale)) }
+    if field == SQL_DESC_DATETIME_INTERVAL_CODE { return .Ok(.Small(rec.subtype)) }
+    if field == SQL_DESC_NULLABLE { return .Ok(.Small(if number == 0i16 { 0i16 } else { SQL_NULLABLE_UNKNOWN })) }
+    if field == SQL_DESC_UNNAMED { return .Ok(.Small(if rec.name.is_empty() { 1i16 } else { 0i16 })) }
+    if field == SQL_DESC_NUM_PREC_RADIX { return .Ok(.Integer(rec.radix)) }
+    if field == SQL_DESC_PARAMETER_TYPE { return .Ok(.Small(if rec.parameter_type > 1i16 { rec.parameter_type } else { 1i16 })) }
+    .Err(SQL_ERROR)
+}
+
+pub fn api_sql_copy_desc(mut st: OdbcExtState, source: u64, target: u64) -> i16 needs { OdbcExtHost } {
+    if st.desc_slots.lookup(target).is_none() { return SQL_INVALID_HANDLE }
+    let src_xi = match desc_access(mut st, source, 0i16, .Some(SQL_DESC_COUNT), false) {
+        .Ok(i) => i
+        .Err(rc) => {
+            if rc != SQL_INVALID_HANDLE && source != target {
+                let .Some(si) = st.desc_slots.lookup(source) else { return SQL_INVALID_HANDLE }
+                let msgs = std.mem.take(mut st.descs[si].diag)
+                if st.desc_slots.lookup(target) is .Some(ti) {
+                    st.descs[ti].diag = move msgs
+                }
+            }
+            return rc
+        }
+    }
+    let copied = desc_data_clone(st.descs[src_xi].data)
+    let dst_xi = match desc_access(mut st, target, 0i16, .Some(SQL_DESC_COUNT), true) {
+        .Ok(i) => i
+        .Err(rc) => return rc
+    }
+    st.descs[dst_xi].data = move copied
+    SQL_SUCCESS
+}
+
+pub fn api_sql_set_desc_rec(
+    mut st: OdbcExtState,
+    descriptor: u64,
+    number: i16,
+    data_type: i16,
+    subtype: i16,
+    length: i64,
+    precision: i16,
+    scale: i16,
+    data: u64,
+    length_ptr: u64,
+    indicator: u64,
+) -> i16 needs { OdbcExtHost } {
+    let xi = match desc_access(mut st, descriptor, number, .None, true) {
+        .Ok(i) => i
+        .Err(rc) => return rc
+    }
+    if number < 0i16 { return desc_error(mut st.descs[xi], "07009", "Invalid descriptor index") }
+    if length < 0i64 { return desc_error(mut st.descs[xi], "HY090", "Negative octet length") }
+    if (data_type == 9i16 && (subtype < 1i16 || subtype > 3i16))
+        || (data_type == 10i16 && (subtype < 1i16 || subtype > 13i16))
+    {
+        return desc_error(mut st.descs[xi], "HY021", "Inconsistent date or interval type")
+    }
+    let num_u = i16_to_u16(number).to_u64()
+    let rec = desc_data_record_cloned(st.descs[xi].data, num_u) ?? desc_rec_application()
+    rec.data_type = data_type
+    rec.subtype = if data_type == 9i16 || data_type == 10i16 { subtype } else { 0i16 }
+    rec.octets = length
+    rec.precision = precision
+    rec.scale = scale
+    rec.suspended = false
+    rec.data_ptr = data
+    rec.length_ptr = length_ptr
+    rec.indicator_ptr = indicator
+    desc_data_set_record(mut st.descs[xi].data, num_u, move rec)
+    SQL_SUCCESS
+}
+
+pub fn get_desc_rec_impl(
+    mut st: OdbcExtState,
+    descriptor: u64,
+    number: i16,
+    name: u64,
+    capacity: i16,
+    name_len: u64,
+    data_type: u64,
+    subtype: u64,
+    length: u64,
+    precision: u64,
+    scale: u64,
+    nullable: u64,
+    wide: bool,
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    let xi = match desc_access(mut st, descriptor, number, .None, false) {
+        .Ok(i) => i
+        .Err(rc) => return rc
+    }
+    if number < 0i16 { return desc_error(mut st.descs[xi], "07009", "Invalid descriptor index") }
+    if capacity < 0i16 { return desc_error(mut st.descs[xi], "HY090", "Invalid name buffer length") }
+    let .Some(rec) = desc_data_record_cloned(st.descs[xi].data, i16_to_u16(number).to_u64()) else {
+        return SQL_NO_DATA
+    }
+    let unit: u64 = if wide { 2u64 } else { 1u64 }
+    if !mem_writable_opt(name, i16_to_u16(capacity).to_u64() * unit)
+        || !mem_writable_opt(length, 8u64)
+        || !mem_writable_opt(name_len, 2u64)
+        || !mem_writable_opt(data_type, 2u64)
+        || !mem_writable_opt(subtype, 2u64)
+        || !mem_writable_opt(precision, 2u64)
+        || !mem_writable_opt(scale, 2u64)
+        || !mem_writable_opt(nullable, 2u64)
+    {
+        return desc_error(mut st.descs[xi], "HY009", "Inaccessible descriptor record output")
+    }
+    let (trunc, count) = if wide {
+        write_sql_str_w(rec.name, name, capacity.to_i32())
+    } else {
+        write_sql_str_a(rec.name, name, capacity.to_i32())
+    }
+    if length != 0u64 { let _ = wr_i64(length, rec.octets) }
+    if name_len != 0u64 { let _ = wr_i16(name_len, clamp_u64_to_i16(count)) }
+    if data_type != 0u64 { let _ = wr_i16(data_type, rec.data_type) }
+    if subtype != 0u64 { let _ = wr_i16(subtype, rec.subtype) }
+    if precision != 0u64 { let _ = wr_i16(precision, rec.precision) }
+    if scale != 0u64 { let _ = wr_i16(scale, rec.scale) }
+    if nullable != 0u64 { let _ = wr_i16(nullable, if number == 0i16 { 0i16 } else { SQL_NULLABLE_UNKNOWN }) }
+    if trunc && name != 0u64 {
+        st.descs[xi].diag.push(diag_new("01004", 0i32, "Descriptor name truncated"))
+        return SQL_SUCCESS_WITH_INFO
+    }
+    SQL_SUCCESS
+}
+
+pub fn get_desc_field_impl(
+    mut st: OdbcExtState,
+    descriptor: u64,
+    number: i16,
+    field: i16,
+    output: u64,
+    capacity: i32,
+    length: u64,
+    wide: bool,
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    let xi = match desc_access(mut st, descriptor, number, .Some(field), false) {
+        .Ok(i) => i
+        .Err(rc) => return rc
+    }
+    if is_record_field(field) && number < 0i16 {
+        return desc_error(mut st.descs[xi], "07009", "Invalid descriptor index")
+    }
+    let val = match desc_extract_value(st.descs[xi], number, field) {
+        .Ok(v) => v
+        .Err(rc) => {
+            if rc == SQL_NO_DATA { return SQL_NO_DATA }
+            return desc_error(mut st.descs[xi], "HY091", "Invalid descriptor field")
+        }
+    }
+    if val is .Text(s) {
+        if capacity < 0i32 { return desc_error(mut st.descs[xi], "HY090", "Invalid descriptor buffer length") }
+        if !mem_writable_opt(output, capacity.cast_unsigned().to_u64()) || !mem_writable_opt(length, 4u64) {
+            return desc_error(mut st.descs[xi], "HY009", "Inaccessible descriptor text output")
+        }
+        let (trunc, bytes) = if wide {
+            let (tr, n) = write_sql_str_w(s, output, capacity / 2i32)
+            (tr, n * 2u64)
+        } else {
+            write_sql_str_a(s, output, capacity)
+        }
+        if length != 0u64 { let _ = wr_i32(length, clamp_u64_to_i32(bytes)) }
+        if trunc && output != 0u64 {
+            st.descs[xi].diag.push(diag_new("01004", 0i32, "Descriptor text truncated"))
+            return SQL_SUCCESS_WITH_INFO
+        }
+        return SQL_SUCCESS
+    }
+    let sz: u64 = match val {
+        .Small(_) => 2u64
+        .Integer(_) => 4u64
+        .Word(_) => 8u64
+        .Text(_) => 0u64
+    }
+    if !mem_writable_opt(output, sz) || !mem_writable_opt(length, 4u64) {
+        return desc_error(mut st.descs[xi], "HY009", "Inaccessible descriptor field output")
+    }
+    if length != 0u64 { let _ = wr_i32(length, sz.to_i32()) }
+    if output != 0u64 {
+        match val {
+            .Small(v) => { let _ = wr_i16(output, v) }
+            .Integer(v) => { let _ = wr_i32(output, v) }
+            .Word(v) => { let _ = wr_u64(output, v) }
+            .Text(_) => {}
+        }
+    }
+    SQL_SUCCESS
+}
+
+pub fn set_desc_field_impl(
+    mut st: OdbcExtState,
+    descriptor: u64,
+    number: i16,
+    field: i16,
+    value: u64,
+    bytes: i32,
+    wide: bool,
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    let xi = match desc_access(mut st, descriptor, number, .Some(field), true) {
+        .Ok(i) => i
+        .Err(rc) => return rc
+    }
+    if field == SQL_DESC_COUNT {
+        if value <= std.i16.MAX.to_u64() {
+            desc_data_resize(mut st.descs[xi].data, value)
+            return SQL_SUCCESS
+        }
+        return desc_error(mut st.descs[xi], "HY024", "Invalid descriptor count")
+    }
+    if field == SQL_DESC_ARRAY_SIZE {
+        if value >= 1u64 && value <= MAX_ROWSET {
+            st.descs[xi].data.array_size = value
+            return SQL_SUCCESS
+        }
+        return desc_error(mut st.descs[xi], "HY024", "Invalid descriptor array size")
+    }
+    if field == SQL_DESC_ARRAY_STATUS_PTR { st.descs[xi].data.array_status_ptr = value; return SQL_SUCCESS }
+    if field == SQL_DESC_BIND_OFFSET_PTR { st.descs[xi].data.bind_offset_ptr = value; return SQL_SUCCESS }
+    if field == SQL_DESC_BIND_TYPE { st.descs[xi].data.bind_type = value; return SQL_SUCCESS }
+    if field == SQL_DESC_ROWS_PROCESSED_PTR { st.descs[xi].data.rows_processed_ptr = value; return SQL_SUCCESS }
+    if field == SQL_DESC_ALLOC_TYPE || field == SQL_DESC_NULLABLE {
+        return desc_error(mut st.descs[xi], "HY091", "Read-only descriptor field")
+    }
+    if number < 0i16 { return desc_error(mut st.descs[xi], "07009", "Invalid descriptor index") }
+    let num_u = i16_to_u16(number).to_u64()
+    let rec = desc_data_record_cloned(st.descs[xi].data, num_u) ?? desc_rec_application()
+    if field == SQL_DESC_NAME {
+        let nm = match desc_read_name(value, bytes, wide) {
+            .Ok(s) => s
+            .Err(d) => {
+                st.descs[xi].diag.push(move d)
+                return SQL_ERROR
+            }
+        }
+        if nm.len() > std.i16.MAX.to_u64() {
+            return desc_error(mut st.descs[xi], "HY090", "Descriptor name too long")
+        }
+        rec.name = move nm
+    } else if field == SQL_DESC_UNNAMED {
+        if value != 1u64 { return desc_error(mut st.descs[xi], "HY024", "Invalid name setting") }
+        rec.name = ""
+    } else if field == SQL_DESC_DATA_PTR {
+        rec.data_ptr = value
+    } else if field == SQL_DESC_PARAMETER_TYPE {
+        if value != 1u64 && value != 2u64 { return desc_error(mut st.descs[xi], "HY105", "Invalid parameter type") }
+        rec.parameter_type = value.to_i16()
+    } else if field == SQL_DESC_NUM_PREC_RADIX {
+        rec.radix = low_u32(value).cast_signed()
+    } else if field == SQL_DESC_INDICATOR_PTR {
+        rec.indicator_ptr = value
+    } else if field == SQL_DESC_OCTET_LENGTH_PTR {
+        rec.length_ptr = value
+    } else if field == SQL_DESC_LENGTH {
+        rec.length = value
+    } else if field == SQL_DESC_OCTET_LENGTH {
+        if value > std.i64.MAX.cast_unsigned() {
+            return desc_error(mut st.descs[xi], "HY090", "Negative octet length")
+        }
+        rec.octets = value.cast_signed()
+    } else if field == SQL_DESC_TYPE {
+        rec.data_type = u16_to_i16(low_u16(value))
+    } else if field == SQL_DESC_CONCISE_TYPE {
+        desc_rec_set_concise_type(mut rec, u16_to_i16(low_u16(value)))
+    } else if field == SQL_DESC_PRECISION {
+        rec.precision = u16_to_i16(low_u16(value))
+    } else if field == SQL_DESC_SCALE {
+        rec.scale = u16_to_i16(low_u16(value))
+    } else if field == SQL_DESC_DATETIME_INTERVAL_CODE {
+        rec.subtype = u16_to_i16(low_u16(value))
+    } else {
+        return desc_error(mut st.descs[xi], "HY091", "Invalid descriptor field")
+    }
+    if field == SQL_DESC_DATA_PTR || field == SQL_DESC_OCTET_LENGTH_PTR || field == SQL_DESC_INDICATOR_PTR {
+        rec.suspended = false
+    } else if field != SQL_DESC_NAME && field != SQL_DESC_UNNAMED && desc_rec_bound(rec) {
+        rec.data_ptr = 0u64
+        rec.suspended = true
+    }
+    desc_data_set_record(mut st.descs[xi].data, num_u, move rec)
+    SQL_SUCCESS
+}
