@@ -1,0 +1,673 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/propsys/storage.rs,
+// propsys/storage/bag.rs, and propsys/storage/stream.rs.
+// Microsoft [MS-PROPSTORE] §§2.1-2.3; Wine 12.0-rc2 include/{propsys,oaidl,objidl}.idl
+// (Copyright 2002 Ove Kaaven, 2009 Maarten Lankhorst) and dlls/propsys/tests/propsys.c
+// (Copyright 2006 Paul Vriens, 2010 Andrew Nguyen, 2012 Vincent Povirk).
+
+/// `PSGetPropertyFromPropertyStorage` (`#410`),
+/// `PSGetNamedPropertyFromPropertyStorage` (`#409`),
+/// `IPersistSerializedPropStorage[2]`, `IPersistStream`, and `IPropertyBag`
+/// for `InMemoryPropertyStore`.
+namespace win32_propsys_core
+
+priv const SPS_VERSION: u32 = 0x5350_5331u32 // "1SPS"
+priv const STREAM_READ_CHUNK: u64 = 65_536u64
+
+priv fn sps_begin_section(mut p: PvPacket, format: port_bytes.Guid) -> (i32, u64) {
+    let start = pkt_len(p)
+    let h1 = pkt_dword(mut p, 0u32)
+    if h1 < 0i32 { return (h1, start) }
+    let h2 = pkt_dword(mut p, SPS_VERSION)
+    if h2 < 0i32 { return (h2, start) }
+    let b = port_bytes.Guid.to_le_bytes(format)
+    let h3 = pkt_put(mut p, b)
+    (h3, start)
+}
+
+priv fn sps_finish_record(mut p: PvPacket, start: u64) {
+    let sz = (pkt_len(p) - start).to_u32()
+    pkt_patch_dword(mut p, start, sz)
+}
+
+priv fn sps_finish_section(mut p: PvPacket, start: u64) -> i32 {
+    let hr = pkt_dword(mut p, 0u32)
+    if hr < 0i32 { return hr }
+    sps_finish_record(mut p, start)
+    S_OK
+}
+
+priv fn sps_encode_raw(
+    mut s: PropsysCoreState,
+    entries: [StoredNumProp],
+    named: [StoredNamedProp],
+) -> (i32, PvPacket) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let pkt = pkt_new()
+    if entries.len() == 0u64 && named.len() == 0u64 {
+        return (S_OK, move pkt)
+    }
+    let tmp = alloc_temp(mut s, PROPVARIANT_SIZE)
+    if tmp == 0u64 { return (E_OUTOFMEMORY, move pkt) }
+    let i = 0u64
+    while i < entries.len() {
+        let fmtid = entries[i].key.fmtid
+        let (sh, sec_start) = sps_begin_section(mut pkt, fmtid)
+        if sh < 0i32 { free_temp(mut s, tmp); return (sh, move pkt) }
+        while i < entries.len() && entries[i].key.fmtid == fmtid {
+            let e_start = pkt_len(pkt)
+            let h1 = pkt_dword(mut pkt, 0u32)
+            let h2 = if h1 >= 0i32 { pkt_dword(mut pkt, entries[i].key.pid) } else { h1 }
+            let h3 = if h2 >= 0i32 { pkt_put(mut pkt, [0u8]) } else { h2 }
+            if h3 < 0i32 { free_temp(mut s, tmp); return (h3, move pkt) }
+            write_raw_pv(tmp, entries[i].val)
+            let h4 = pkt_value_guest(mut pkt, tmp, 0u8)
+            if h4 < 0i32 { free_temp(mut s, tmp); return (h4, move pkt) }
+            sps_finish_record(mut pkt, e_start)
+            i += 1u64
+        }
+        let fh = sps_finish_section(mut pkt, sec_start)
+        if fh < 0i32 { free_temp(mut s, tmp); return (fh, move pkt) }
+    }
+    if named.len() > 0u64 {
+        let (sh, sec_start) = sps_begin_section(mut pkt, FMTID_NAMED_PROPERTIES)
+        if sh < 0i32 { free_temp(mut s, tmp); return (sh, move pkt) }
+        for j in 0u64..named.len() {
+            let e_start = pkt_len(pkt)
+            let .Some(bytes) = ser_size(named[j].name.len() + 1u64, 2u64) else {
+                free_temp(mut s, tmp)
+                return (HRESULT_ARITHMETIC_OVERFLOW, move pkt)
+            }
+            let h1 = pkt_dword(mut pkt, 0u32)
+            let h2 = if h1 >= 0i32 { pkt_dword(mut pkt, bytes.to_u32()) } else { h1 }
+            let h3 = if h2 >= 0i32 { pkt_put(mut pkt, [0u8]) } else { h2 }
+            if h3 < 0i32 { free_temp(mut s, tmp); return (h3, move pkt) }
+            if bytes > 0xFFFF_FFFFu64 - pkt_len(pkt) {
+                free_temp(mut s, tmp)
+                return (HRESULT_ARITHMETIC_OVERFLOW, move pkt)
+            }
+            for k in 0u64..named[j].name.len() { pkt.buf.push_u16_le(named[j].name[k]) }
+            pkt.buf.push_u16_le(0u16)
+            write_raw_pv(tmp, named[j].val)
+            let h4 = pkt_value_guest(mut pkt, tmp, 0u8)
+            if h4 < 0i32 { free_temp(mut s, tmp); return (h4, move pkt) }
+            sps_finish_record(mut pkt, e_start)
+        }
+        let fh = sps_finish_section(mut pkt, sec_start)
+        if fh < 0i32 { free_temp(mut s, tmp); return (fh, move pkt) }
+    }
+    free_temp(mut s, tmp)
+    let th = pkt_dword(mut pkt, 0u32)
+    (th, move pkt)
+}
+
+priv fn sps_next_record(data: [u8], mut sp: ByteSpan) -> (i32, ByteSpan, Option<ByteSpan>) {
+    let .Some(sz) = span_dword(mut sp, data) else { return (SER_INVALID_DATA, sp, .None) }
+    if sz == 0u32 {
+        return if span_rem(sp) == 0u64 { (S_OK, sp, .None) } else { (SER_INVALID_DATA, sp, .None) }
+    }
+    if sz < 4u32 { return (SER_INVALID_DATA, sp, .None) }
+    let .Some((a, b)) = span_take(mut sp, (sz - 4u32).to_u64()) else { return (SER_INVALID_DATA, sp, .None) }
+    (S_OK, sp, .Some(ByteSpan { pos: a, end: b }))
+}
+
+priv enum SpsEntryKey {
+    Numeric(PropertyKey)
+    Named(Vec<u16>)
+}
+
+priv struct SpsVisitedEntry {
+    pub key: SpsEntryKey
+    pub val_span: ByteSpan
+}
+
+priv fn sps_parse_entries(data: [u8]) -> (i32, Vec<SpsVisitedEntry>) needs { PropsysCoreHost } {
+    let out: Vec<SpsVisitedEntry> = Vec.new()
+    if data.len() == 0u64 { return (S_OK, move out) }
+    let sp = ByteSpan { pos: 0u64, end: data.len() }
+    if data.len() >= 8u64 && rd_le_u32(data, 0u64).to_u64() == data.len() - 4u64 && rd_le_u32(data, 4u64) != SPS_VERSION {
+        sp.pos = 4u64
+    }
+    let formats: Set<port_bytes.Guid> = Set.new()
+    while true {
+        let (hr, nsp, sec_opt) = sps_next_record(data, mut sp)
+        sp = nsp
+        if hr < 0i32 { return (hr, move out) }
+        let .Some(sec) = sec_opt else { break }
+        let .Some(ver) = span_dword(mut sec, data) else { return (SER_INVALID_DATA, move out) }
+        if ver != SPS_VERSION { return (SER_INVALID_DATA, move out) }
+        let .Some((fa, _fb)) = span_take(mut sec, 16u64) else { return (SER_INVALID_DATA, move out) }
+        let gb: [u8; 16] = [
+            data[fa], data[fa + 1u64], data[fa + 2u64], data[fa + 3u64]
+            data[fa + 4u64], data[fa + 5u64], data[fa + 6u64], data[fa + 7u64]
+            data[fa + 8u64], data[fa + 9u64], data[fa + 10u64], data[fa + 11u64]
+            data[fa + 12u64], data[fa + 13u64], data[fa + 14u64], data[fa + 15u64]
+        ]
+        let fmt = port_bytes.Guid.from_le_bytes(gb)
+        if !formats.insert(fmt) { return (SER_INVALID_DATA, move out) }
+        let ids: Set<u32> = Set.new()
+        let names: Set<str> = Set.new()
+        while true {
+            let (ehr, nsec, ent_opt) = sps_next_record(data, mut sec)
+            sec = nsec
+            if ehr < 0i32 { return (ehr, move out) }
+            let .Some(ent) = ent_opt else { break }
+            let .Some(id) = span_dword(mut ent, data) else { return (SER_INVALID_DATA, move out) }
+            let .Some((ra, _rb)) = span_take(mut ent, 1u64) else { return (SER_INVALID_DATA, move out) }
+            if data[ra] != 0u8 { return (SER_INVALID_DATA, move out) }
+            if fmt != FMTID_NAMED_PROPERTIES {
+                if !ids.insert(id) || span_rem(ent) < 4u64 { return (SER_INVALID_DATA, move out) }
+                out.push(SpsVisitedEntry { key: .Numeric(PropertyKey { fmtid: fmt, pid: id }), val_span: ent })
+            } else {
+                let .Some((na, nb)) = span_take(mut ent, id.to_u64()) else { return (SER_INVALID_DATA, move out) }
+                if (id % 2u32) != 0u32 || id < 2u32 || data[nb - 2u64] != 0u8 || data[nb - 1u64] != 0u8 {
+                    return (SER_INVALID_DATA, move out)
+                }
+                let ulen = (id / 2u32 - 1u32).to_u64()
+                let units: Vec<u16> = Vec.with_capacity(ulen)
+                for k in 0u64..ulen {
+                    let ch = rd_le_u16(data, na + k * 2u64)
+                    if ch == 0u16 { return (SER_INVALID_DATA, move out) }
+                    units.push(ch)
+                }
+                if wide_units_to_str_strict(units.view_of()).is_none() {
+                    return (SER_INVALID_DATA, move out)
+                }
+                let fkey = folded_key_str(units.view_of())
+                if !names.insert(move fkey) || span_rem(ent) < 4u64 { return (SER_INVALID_DATA, move out) }
+                out.push(SpsVisitedEntry { key: .Named(move units), val_span: ent })
+            }
+        }
+    }
+    (S_OK, move out)
+}
+
+priv fn sps_decode_value(mut s: PropsysCoreState, data: [u8], sp: ByteSpan) -> (i32, RawPv) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let cur = sp
+    let (hr, rem, raw) = ser_read_value(mut s, data, mut cur, 0u8)
+    if hr < 0i32 { return (hr, RawPv.empty()) }
+    if span_rem(rem) != 0u64 {
+        clear_raw_pv(mut s, raw)
+        return (SER_INVALID_DATA, RawPv.empty())
+    }
+    (S_OK, raw)
+}
+
+priv fn ps_get_property_from_storage(
+    mut s: PropsysCoreState,
+    p_va: u64,
+    n: u32,
+    key_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let .Some(target) = read_pkey(key_va) else { return E_POINTER }
+    if out_va == 0u64 { return E_POINTER }
+    pv_init(out_va)
+    if p_va == 0u64 { return E_POINTER }
+    let .Some(bytes) = guest_read_bytes(p_va, n.to_u64()) else { return E_POINTER }
+    let (hr, visited) = sps_parse_entries(bytes.view_of())
+    if hr < 0i32 { return hr }
+    let found: Option<ByteSpan> = .None
+    for i in 0u64..visited.len() {
+        if visited[i].key is .Numeric(pk) {
+            if pk == target {
+                found = .Some(visited[i].val_span)
+            }
+        }
+    }
+    let .Some(vsp) = found else { return TYPE_E_ELEMENTNOTFOUND }
+    let (dhr, raw) = sps_decode_value(mut s, bytes.view_of(), vsp)
+    if dhr < 0i32 { return dhr }
+    write_raw_pv(out_va, raw)
+    S_OK
+}
+
+priv fn ps_get_named_property_from_storage(
+    mut s: PropsysCoreState,
+    p_va: u64,
+    n: u32,
+    name_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if name_va == 0u64 { return E_POINTER }
+    let target = read_wide_z_units(name_va)
+    if out_va == 0u64 { return E_POINTER }
+    pv_init(out_va)
+    if p_va == 0u64 { return E_POINTER }
+    let .Some(bytes) = guest_read_bytes(p_va, n.to_u64()) else { return E_POINTER }
+    let (hr, visited) = sps_parse_entries(bytes.view_of())
+    if hr < 0i32 { return hr }
+    let found: Option<ByteSpan> = .None
+    for i in 0u64..visited.len() {
+        if visited[i].key is .Named(nm) {
+            if folded_eq_units(nm.view_of(), target.view_of()) {
+                found = .Some(visited[i].val_span)
+            }
+        }
+    }
+    let .Some(vsp) = found else { return TYPE_E_ELEMENTNOTFOUND }
+    let (dhr, raw) = sps_decode_value(mut s, bytes.view_of(), vsp)
+    if dhr < 0i32 { return dhr }
+    write_raw_pv(out_va, raw)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IPersistSerializedPropStorage[2]
+// ---------------------------------------------------------------------------
+
+priv fn persist_set_flags(mut s: PropsysCoreState, this_va: u64, flags: u32) -> i32 {
+    if (flags & (0xFFFF_FFFFu32 ^ 3u32)) != 0u32 { return E_INVALIDARG }
+    let .Some(id) = store_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.stores.remove(id) else { return E_INVALIDARG }
+    rec.readonly = (flags & 1u32) != 0u32
+    rec.dirty_new_values = (flags & 2u32) != 0u32
+    s.stores.insert(id, move rec)
+    S_OK
+}
+
+priv fn persist_replace_bytes(mut s: PropsysCoreState, this_va: u64, data: [u8]) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let (hr, visited) = sps_parse_entries(data)
+    if hr < 0i32 { return hr }
+    let new_entries: Vec<StoredNumProp> = Vec.new()
+    let new_named: Vec<StoredNamedProp> = Vec.new()
+    for e in visited {
+        let (dhr, raw) = sps_decode_value(mut s, data, e.val_span)
+        if dhr < 0i32 {
+            for x in new_entries { clear_raw_pv(mut s, x.val) }
+            for x in new_named { clear_raw_pv(mut s, x.val) }
+            return dhr
+        }
+        match e.key {
+            .Numeric(pk) => new_entries.push(StoredNumProp { key: pk, val: raw, state: PSC_NORMAL })
+            .Named(nm) => new_named.push(StoredNamedProp { name: clone_units(nm.view_of()), val: raw, state: PSC_NORMAL })
+        }
+    }
+    let .Some(id) = store_id_for_va(s, this_va) else {
+        for x in new_entries { clear_raw_pv(mut s, x.val) }
+        for x in new_named { clear_raw_pv(mut s, x.val) }
+        return E_INVALIDARG
+    }
+    let .Some(rec) = s.stores.remove(id) else {
+        for x in new_entries { clear_raw_pv(mut s, x.val) }
+        for x in new_named { clear_raw_pv(mut s, x.val) }
+        return E_INVALIDARG
+    }
+    let old_entries = std.mem.replace(mut rec.entries, move new_entries)
+    let old_named = std.mem.replace(mut rec.named, move new_named)
+    rec.dirty = false
+    rec.revision = wrap_inc64(rec.revision)
+    s.stores.insert(id, move rec)
+    for x in old_entries { clear_raw_pv(mut s, x.val) }
+    for x in old_named { clear_raw_pv(mut s, x.val) }
+    S_OK
+}
+
+priv fn persist_set_storage(mut s: PropsysCoreState, this_va: u64, p_va: u64, n: u32) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if n == 0u32 {
+        let empty: Vec<u8> = Vec.new()
+        return persist_replace_bytes(mut s, this_va, empty.view_of())
+    }
+    if p_va == 0u64 { return E_POINTER }
+    let .Some(bytes) = guest_read_bytes(p_va, n.to_u64()) else { return E_POINTER }
+    persist_replace_bytes(mut s, this_va, bytes.view_of())
+}
+
+priv fn persist_snapshot(mut s: PropsysCoreState, this_va: u64) -> (i32, u64, PvPacket) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let .Some(id) = store_id_for_va(s, this_va) else { return (E_INVALIDARG, 0u64, pkt_new()) }
+    let entries_copy: Vec<StoredNumProp> = Vec.new()
+    let named_copy: Vec<StoredNamedProp> = Vec.new()
+    let rev = 0u64
+    if s.stores.get_view(id) is .Some(rec) {
+        rev = rec.revision
+        for i in 0u64..rec.entries.len() { entries_copy.push(rec.entries[i]) }
+        for i in 0u64..rec.named.len() {
+            named_copy.push(StoredNamedProp { name: clone_units(rec.named[i].name.view_of()), val: rec.named[i].val, state: rec.named[i].state })
+        }
+    } else {
+        return (E_INVALIDARG, 0u64, pkt_new())
+    }
+    let (hr, pkt) = sps_encode_raw(mut s, entries_copy.view_of(), named_copy.view_of())
+    (hr, rev, move pkt)
+}
+
+priv fn persist_get_storage(mut s: PropsysCoreState, this_va: u64, out_va: u64, len_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if out_va == 0u64 || len_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    let _ = guest_wr_u32(len_va, 0u32)
+    let (hr, _rev, pkt) = persist_snapshot(mut s, this_va)
+    if hr < 0i32 { return hr }
+    ser_publish(pkt, out_va, len_va)
+}
+
+priv fn persist_get_storage_size(mut s: PropsysCoreState, this_va: u64, len_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if len_va == 0u64 { return E_POINTER }
+    let _ = guest_wr_u32(len_va, 0u32)
+    let (hr, _rev, pkt) = persist_snapshot(mut s, this_va)
+    if hr < 0i32 { return hr }
+    let _ = guest_wr_u32(len_va, pkt_len(pkt).to_u32())
+    S_OK
+}
+
+priv fn persist_get_storage_buffer(
+    mut s: PropsysCoreState,
+    this_va: u64,
+    out_va: u64,
+    cap: u32,
+    written_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if written_va == 0u64 { return E_POINTER }
+    let _ = guest_wr_u32(written_va, 0u32)
+    if out_va == 0u64 { return E_POINTER }
+    let (hr, _rev, pkt) = persist_snapshot(mut s, this_va)
+    if hr < 0i32 { return hr }
+    let view = pkt.buf.view_of()
+    if view.len() > cap.to_u64() { return E_NOT_SUFFICIENT_BUFFER }
+    let _ = guest_write_bytes(out_va, view)
+    let _ = guest_wr_u32(written_va, view.len().to_u32())
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IPersistStream
+// ---------------------------------------------------------------------------
+
+priv fn stream_read_exact(mut s: PropsysCoreState, stream_va: u64, dst_va: u64, len: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let n_va = alloc_temp(mut s, 4u64)
+    if n_va == 0u64 { return E_OUTOFMEMORY }
+    let hr = com_call_hr(mut s, stream_va, 3u64, dst_va, len, n_va, 0u64)
+    let got = guest_rd_u32(n_va) ?? 0u32
+    free_temp(mut s, n_va)
+    if hr < 0i32 { return hr }
+    if got.to_u64() != len { return STG_E_READFAULT }
+    S_OK
+}
+
+priv fn stream_write_exact(mut s: PropsysCoreState, stream_va: u64, src_va: u64, len: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let n_va = alloc_temp(mut s, 4u64)
+    if n_va == 0u64 { return E_OUTOFMEMORY }
+    let hr = com_call_hr(mut s, stream_va, 4u64, src_va, len, n_va, 0u64)
+    let put = guest_rd_u32(n_va) ?? 0u32
+    free_temp(mut s, n_va)
+    if hr < 0i32 { return hr }
+    if put.to_u64() != len { return STG_E_WRITEFAULT }
+    S_OK
+}
+
+priv fn pstm_get_class_id(out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    write_guid(out_va, CLSID_IN_MEMORY_PROPERTY_STORE)
+    S_OK
+}
+
+priv fn pstm_is_dirty(s: PropsysCoreState, this_va: u64) -> i32 {
+    let .Some(id) = store_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.stores.get_view(id) else { return E_INVALIDARG }
+    if rec.dirty { S_OK } else { S_FALSE }
+}
+
+priv fn pstm_load(mut s: PropsysCoreState, this_va: u64, stream_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if stream_va == 0u64 { return E_POINTER }
+    let pfx_va = alloc_temp(mut s, 4u64)
+    if pfx_va == 0u64 { return E_OUTOFMEMORY }
+    let phr = stream_read_exact(mut s, stream_va, pfx_va, 4u64)
+    let n = (guest_rd_u32(pfx_va) ?? 0u32).to_u64()
+    free_temp(mut s, pfx_va)
+    if phr < 0i32 { return phr }
+    let acc = std.bytes.Bytes.new()
+    let chunk_cap = if n < STREAM_READ_CHUNK { n } else { STREAM_READ_CHUNK }
+    let chunk_va = if chunk_cap > 0u64 { alloc_temp(mut s, chunk_cap) } else { 0u64 }
+    if chunk_cap > 0u64 && chunk_va == 0u64 { return E_OUTOFMEMORY }
+    while acc.len() < n {
+        let rem = n - acc.len()
+        let take = if rem < chunk_cap { rem } else { chunk_cap }
+        let rhr = stream_read_exact(mut s, stream_va, chunk_va, take)
+        if rhr < 0i32 {
+            free_temp(mut s, chunk_va)
+            return rhr
+        }
+        let .Some(part) = guest_read_bytes(chunk_va, take) else {
+            free_temp(mut s, chunk_va)
+            return E_OUTOFMEMORY
+        }
+        acc.push_bytes(part.view_of())
+    }
+    if chunk_va != 0u64 { free_temp(mut s, chunk_va) }
+    persist_replace_bytes(mut s, this_va, acc.view_of())
+}
+
+priv fn pstm_packet(mut s: PropsysCoreState, this_va: u64) -> (i32, u64, PvPacket) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let (hr, rev, pkt) = persist_snapshot(mut s, this_va)
+    if hr < 0i32 { return (hr, rev, move pkt) }
+    if pkt_len(pkt) == 0u64 {
+        let dhr = pkt_dword(mut pkt, 0u32)
+        if dhr < 0i32 { return (dhr, rev, move pkt) }
+    }
+    (S_OK, rev, move pkt)
+}
+
+priv fn pstm_save(mut s: PropsysCoreState, this_va: u64, stream_va: u64, clear: i32) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if stream_va == 0u64 { return E_POINTER }
+    let (hr, rev, pkt) = pstm_packet(mut s, this_va)
+    if hr < 0i32 { return hr }
+    let view = pkt.buf.view_of()
+    let buf_va = alloc_temp(mut s, 4u64 + view.len())
+    if buf_va == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u32(buf_va, view.len().to_u32())
+    if view.len() > 0u64 { let _ = guest_write_bytes(buf_va + 4u64, view) }
+    let whr = stream_write_exact(mut s, stream_va, buf_va, 4u64)
+    let whr2 = if whr >= 0i32 && view.len() > 0u64 {
+        stream_write_exact(mut s, stream_va, buf_va + 4u64, view.len())
+    } else {
+        whr
+    }
+    free_temp(mut s, buf_va)
+    if whr2 < 0i32 { return whr2 }
+    if clear != 0i32 {
+        if store_id_for_va(s, this_va) is .Some(id) {
+            if s.stores.remove(id) is .Some(rec) {
+                if rec.revision == rev { rec.dirty = false }
+                s.stores.insert(id, move rec)
+            }
+        }
+    }
+    S_OK
+}
+
+priv fn pstm_size_max(mut s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if out_va == 0u64 { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let (hr, _rev, pkt) = pstm_packet(mut s, this_va)
+    if hr < 0i32 { return hr }
+    let _ = guest_wr_u64(out_va, 4u64 + pkt_len(pkt))
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IPropertyBag
+// ---------------------------------------------------------------------------
+
+priv fn bag_save_object(mut s: PropsysCoreState, raw_va: u64) -> (i32, RawPv) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let empty = RawPv.empty()
+    if raw_va == 0u64 { return (E_POINTER, empty) }
+    let qp = com_qi_guid(mut s, raw_va, IID_IPERSISTSTREAM)
+    if qp.hr < 0i32 { return (qp.hr, empty) }
+    if qp.ptr == 0u64 { return (E_NOINTERFACE, empty) }
+    let st = PropsysCoreHost.create_stream_on_hglobal(true)
+    if st.hr < 0i32 || st.ptr == 0u64 {
+        com_release(mut s, qp.ptr)
+        return (if st.hr < 0i32 { st.hr } else { E_FAIL }, empty)
+    }
+    let shr = PropsysCoreHost.ole_save_to_stream(qp.ptr, st.ptr)
+    com_release(mut s, qp.ptr)
+    if shr < 0i32 {
+        com_release(mut s, st.ptr)
+        return (shr, empty)
+    }
+    let pos_va = alloc_temp(mut s, 8u64)
+    if pos_va == 0u64 {
+        com_release(mut s, st.ptr)
+        return (E_OUTOFMEMORY, empty)
+    }
+    let skhr = com_call_hr(mut s, st.ptr, 5u64, 0u64, 1u64, pos_va, 0u64)
+    let n = guest_rd_u64(pos_va) ?? 0u64
+    free_temp(mut s, pos_va)
+    if skhr < 0i32 || n > 0xFFFF_FFFFu64 || n < 16u64 {
+        com_release(mut s, st.ptr)
+        let e = if skhr < 0i32 { skhr } else if n > 0xFFFF_FFFFu64 { HRESULT_ARITHMETIC_OVERFLOW } else { SER_INVALID_DATA }
+        return (e, empty)
+    }
+    let rwhr = com_call_hr(mut s, st.ptr, 5u64, 0u64, 0u64, 0u64, 0u64)
+    if rwhr < 0i32 {
+        com_release(mut s, st.ptr)
+        return (rwhr, empty)
+    }
+    let data = PropsysCoreHost.task_mem_alloc(n)
+    if data == 0u64 {
+        com_release(mut s, st.ptr)
+        return (E_OUTOFMEMORY, empty)
+    }
+    let _ = guest_zero(data, n)
+    let rdhr = stream_read_exact(mut s, st.ptr, data, n)
+    com_release(mut s, st.ptr)
+    if rdhr < 0i32 {
+        PropsysCoreHost.task_mem_free(data)
+        return (rdhr, empty)
+    }
+    let pv_tmp = alloc_temp(mut s, PROPVARIANT_SIZE)
+    if pv_tmp == 0u64 {
+        PropsysCoreHost.task_mem_free(data)
+        return (E_OUTOFMEMORY, empty)
+    }
+    pv_set_vt(pv_tmp, VT_BLOB_OBJECT)
+    let _ = guest_wr_u32(pv_tmp + 8u64, n.to_u32())
+    let _ = guest_wr_u64(pv_tmp + 16u64, data)
+    let raw = read_raw_pv(pv_tmp)
+    free_temp(mut s, pv_tmp)
+    (S_OK, raw)
+}
+
+priv fn bag_load_object(mut s: PropsysCoreState, blob_va: u64, requested: u16, var_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let (vt, iid) = if requested == VT_EMPTY || requested == VT_UNKNOWN {
+        (VT_UNKNOWN, IID_IUNKNOWN)
+    } else if requested == VT_DISPATCH {
+        (VT_DISPATCH, IID_IDISPATCH)
+    } else {
+        return DISP_E_TYPEMISMATCH
+    }
+    let n = guest_rd_u32(blob_va + 8u64) ?? 0u32
+    let p = guest_rd_u64(blob_va + 16u64) ?? 0u64
+    if n < 16u32 || p == 0u64 { return SER_INVALID_DATA }
+    let st = PropsysCoreHost.create_stream_on_hglobal(true)
+    if st.hr < 0i32 || st.ptr == 0u64 { return if st.hr < 0i32 { st.hr } else { E_FAIL } }
+    let whr = stream_write_exact(mut s, st.ptr, p, n.to_u64())
+    if whr < 0i32 { com_release(mut s, st.ptr); return whr }
+    let rwhr = com_call_hr(mut s, st.ptr, 5u64, 0u64, 0u64, 0u64, 0u64)
+    if rwhr < 0i32 { com_release(mut s, st.ptr); return rwhr }
+    let iid_va = alloc_temp(mut s, 16u64)
+    if iid_va == 0u64 { com_release(mut s, st.ptr); return E_OUTOFMEMORY }
+    write_guid(iid_va, iid)
+    let loaded = PropsysCoreHost.ole_load_from_stream(st.ptr, iid_va)
+    free_temp(mut s, iid_va)
+    com_release(mut s, st.ptr)
+    if loaded.hr < 0i32 { return loaded.hr }
+    if loaded.ptr == 0u64 { return E_FAIL }
+    pv_set_vt(var_va, vt)
+    let _ = guest_wr_u64(var_va + 8u64, loaded.ptr)
+    S_OK
+}
+
+priv fn bag_read(mut s: PropsysCoreState, this_va: u64, name_va: u64, var_va: u64, errors_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if name_va == 0u64 || var_va == 0u64 { return E_POINTER }
+    let requested = pv_vt(var_va)
+    let hr = if (requested & (VT_BYREF | VT_VECTOR | VT_RESERVED)) != 0u16 {
+        DISP_E_BADVARTYPE
+    } else {
+        let scratch = alloc_temp(mut s, 48u64) // prop(0..24), temp(24..48)
+        if scratch == 0u64 {
+            E_OUTOFMEMORY
+        } else {
+            let prop_va = scratch
+            let tmp_va = scratch + 24u64
+            let ghr = named_get_value(mut s, this_va, name_va, prop_va)
+            let out_hr = if ghr < 0i32 {
+                ghr
+            } else {
+                let pvt = pv_vt(prop_va)
+                if pvt == VT_EMPTY {
+                    E_INVALIDARG
+                } else {
+                    let chr = if pvt == VT_BLOB_OBJECT {
+                        bag_load_object(mut s, prop_va, requested, tmp_va)
+                    } else {
+                        PropsysCoreHost.prop_variant_to_variant(prop_va, tmp_va)
+                    }
+                    if chr < 0i32 {
+                        chr
+                    } else {
+                        let rhr = if requested == VT_EMPTY || requested == pv_vt(tmp_va) {
+                            PropsysCoreHost.variant_copy(var_va, tmp_va)
+                        } else {
+                            PropsysCoreHost.variant_change_type_ex(var_va, tmp_va, LOCALE_USER_DEFAULT, 0u16, requested)
+                        }
+                        let _ = PropsysCoreHost.variant_clear(tmp_va)
+                        rhr
+                    }
+                }
+            }
+            let _ = PropsysCoreHost.prop_variant_clear(prop_va)
+            free_temp(mut s, scratch)
+            out_hr
+        }
+    }
+    if hr < 0i32 && errors_va != 0u64 {
+        let ex_va = alloc_temp(mut s, 64u64)
+        if ex_va != 0u64 {
+            let _ = guest_wr_u64(ex_va + 56u64, hr.cast_unsigned().to_u64())
+            let _ = com_call_hr(mut s, errors_va, 3u64, name_va, ex_va, 0u64, 0u64)
+            free_temp(mut s, ex_va)
+        }
+    }
+    hr
+}
+
+priv fn bag_write(mut s: PropsysCoreState, this_va: u64, name_va: u64, value_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if name_va == 0u64 || value_va == 0u64 { return E_POINTER }
+    let .Some(id) = store_id_for_va(s, this_va) else { return E_INVALIDARG }
+    if s.stores.get_view(id) is .Some(rec) {
+        if rec.readonly { return STG_E_ACCESSDENIED }
+    } else {
+        return E_INVALIDARG
+    }
+    let tmp_va = alloc_temp(mut s, PROPVARIANT_SIZE)
+    if tmp_va == 0u64 { return E_OUTOFMEMORY }
+    let hr = PropsysCoreHost.variant_copy_ind(tmp_va, value_va)
+    if hr < 0i32 {
+        free_temp(mut s, tmp_va)
+        return hr
+    }
+    let vt = pv_vt(tmp_va)
+    let out_hr = if vt == VT_UNKNOWN || vt == VT_DISPATCH {
+        let obj = guest_rd_u64(tmp_va + 8u64) ?? 0u64
+        let (shr, blob) = bag_save_object(mut s, obj)
+        if shr < 0i32 {
+            shr
+        } else {
+            let b_va = alloc_temp(mut s, PROPVARIANT_SIZE)
+            if b_va == 0u64 {
+                clear_raw_pv(mut s, blob)
+                E_OUTOFMEMORY
+            } else {
+                write_raw_pv(b_va, blob)
+                let nhr = named_set_value(mut s, this_va, name_va, b_va)
+                let _ = PropsysCoreHost.prop_variant_clear(b_va)
+                free_temp(mut s, b_va)
+                nhr
+            }
+        }
+    } else {
+        named_set_value(mut s, this_va, name_va, tmp_va)
+    }
+    let _ = PropsysCoreHost.variant_clear(tmp_va)
+    free_temp(mut s, tmp_va)
+    out_hr
+}

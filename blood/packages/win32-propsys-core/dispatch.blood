@@ -1,0 +1,445 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Win64 ABI dispatch for all 110 `win32_propsys_core` exports (92 named +
+/// 18 ordinal-only, `DISPATCH_BASE..DISPATCH_END`) and all 140 internal COM
+/// vtable method thunks (`VTHUNK_BASE..VTHUNK_END`).
+///
+/// Every `match` is split into `<= 64` arms. Includes XMM0/XMM1 entry points
+/// for `InitPropVariantFromDouble` (7), `PropVariantToDoubleWithDefault` (55),
+/// and `VariantToDoubleWithDefault` (73).
+namespace win32_propsys_core
+
+// ---------------------------------------------------------------------------
+// Export dispatch (2 sub-matchers: 0..55 and 55..110)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_export_lo(
+    mut s: PropsysCoreState,
+    id: u32,
+    a: Win64Args,
+    xmm: Win64XmmArgs,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    match id {
+        0u32 => { clear_propvar_array(a.rcx, low_u32(a.rdx)); res_u32(0u32) } // ClearPropVariantArray
+        1u32 => { clear_variant_array(a.rcx, low_u32(a.rdx)); res_u32(0u32) } // ClearVariantArray
+        2u32 => res_hr(S_FALSE) // DllCanUnloadNow
+        3u32 => res_hr(dll_get_class_object(mut s, a.rcx, a.rdx, a.r8)) // DllGetClassObject
+        4u32 => res_hr(init_pv_from_boolean(low_i32(a.rcx), a.rdx)) // InitPropVariantFromBoolean
+        5u32 => res_hr(init_pv_from_buffer(a.rcx, low_u32(a.rdx), a.r8)) // InitPropVariantFromBuffer
+        6u32 => res_hr(init_pv_from_clsid(a.rcx, a.rdx)) // InitPropVariantFromCLSID
+        7u32 => res_hr(init_pv_scalar_u64(VT_R8, xmm.xmm0, a.rdx)) // InitPropVariantFromDouble
+        8u32 => res_hr(init_pv_from_filetime(a.rcx, a.rdx)) // InitPropVariantFromFileTime
+        9u32 => res_hr(init_pv_from_clsid(a.rcx, a.rdx)) // InitPropVariantFromGUID
+        10u32 => res_hr(init_pv_from_buffer(a.rcx, 16u32, a.rdx)) // InitPropVariantFromGUIDAsBuffer
+        11u32 => res_hr(init_pv_from_guid_as_string(a.rcx, a.rdx)) // InitPropVariantFromGUIDAsString
+        12u32 => res_hr(init_pv_scalar_u16(VT_I2, low_u16(a.rcx), a.rdx)) // InitPropVariantFromInt16
+        13u32 => res_hr(init_pv_scalar_u32(VT_I4, low_u32(a.rcx), a.rdx)) // InitPropVariantFromInt32
+        14u32 => res_hr(init_pv_scalar_u64(VT_I8, a.rcx, a.rdx)) // InitPropVariantFromInt64
+        15u32 => res_hr(init_resource_string(mut s, a.rcx, low_u32(a.rdx), a.r8, VT_LPWSTR)) // InitPropVariantFromResource
+        16u32 => res_hr(init_pv_from_strret(a.rcx, a.rdx, a.r8)) // InitPropVariantFromStrRet
+        17u32 => res_hr(init_pv_from_string_vector(a.rcx, low_u32(a.rdx), a.r8)) // InitPropVariantFromStringVector
+        18u32 => res_hr(init_pv_scalar_u16(VT_UI2, low_u16(a.rcx), a.rdx)) // InitPropVariantFromUInt16
+        19u32 => res_hr(init_pv_scalar_u64(VT_UI8, a.rcx, a.rdx)) // InitPropVariantFromUInt64
+        20u32 => res_hr(init_var_from_buffer(a.rcx, low_u32(a.rdx), a.r8)) // InitVariantFromBuffer
+        21u32 => res_hr(init_var_from_filetime(a.rcx, a.rdx)) // InitVariantFromFileTime
+        22u32 => res_hr(init_var_from_guid_as_string(mut s, a.rcx, a.rdx)) // InitVariantFromGUIDAsString
+        23u32 => res_hr(init_resource_string(mut s, a.rcx, low_u32(a.rdx), a.r8, VT_BSTR)) // InitVariantFromResource
+        24u32 => res_hr(init_var_from_strret(mut s, a.rcx, a.rdx, a.r8)) // InitVariantFromStrRet
+        25u32 => res_hr(ps_coerce_to_canonical_value(mut s, a.rcx, a.rdx)) // PSCoerceToCanonicalValue
+        26u32 => res_hr(ps_create_property_change_array(mut s, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), a.arg(5u64))) // PSCreatePropertyChangeArray
+        27u32 => res_hr(ps_create_property_store_from_object(mut s, a.rcx, low_u32(a.rdx), a.r8, a.r9)) // PSCreatePropertyStoreFromObject
+        28u32 => res_hr(ps_create_simple_property_change(mut s, low_i32(a.rcx), a.rdx, a.r8, a.r9, a.arg(4u64))) // PSCreateSimplePropertyChange
+        29u32 => res_hr(ps_enumerate_property_descriptions(mut s, low_i32(a.rcx), a.rdx, a.r8)) // PSEnumeratePropertyDescriptions
+        30u32 => res_hr(ps_format_for_display(mut s, a.rcx, a.rdx, low_i32(a.r8), a.r9, low_u32(a.arg(4u64)))) // PSFormatForDisplay
+        31u32 => res_hr(ps_format_for_display_alloc(mut s, a.rcx, a.rdx, low_i32(a.r8), a.r9)) // PSFormatForDisplayAlloc
+        32u32 => res_hr(ps_format_property_value(mut s, a.rcx, a.rdx, low_i32(a.r8), a.r9)) // PSFormatPropertyValue
+        33u32 => res_hr(ps_get_item_property_handler_impl(mut s, a.rcx, low_i32(a.rdx), 0u64, a.r8, a.r9)) // PSGetItemPropertyHandler
+        34u32 => res_hr(ps_get_item_property_handler_impl(mut s, a.rcx, low_i32(a.rdx), a.r8, a.r9, a.arg(4u64))) // PSGetItemPropertyHandlerWithCreateObject
+        35u32 => res_hr(ps_get_name_from_property_key(s, a.rcx, a.rdx)) // PSGetNameFromPropertyKey
+        36u32 => res_hr(ps_get_named_property_from_storage(mut s, a.rcx, low_u32(a.rdx), a.r8, a.r9)) // PSGetNamedPropertyFromPropertyStorage
+        37u32 => res_hr(ps_get_property_description(mut s, a.rcx, a.rdx, a.r8)) // PSGetPropertyDescription
+        38u32 => res_hr(ps_get_property_description_by_name(mut s, a.rcx, a.rdx, a.r8)) // PSGetPropertyDescriptionByName
+        39u32 => res_hr(ps_get_property_description_list_from_string(mut s, a.rcx, a.rdx, a.r8)) // PSGetPropertyDescriptionListFromString
+        40u32 => res_hr(ps_get_property_from_storage(mut s, a.rcx, low_u32(a.rdx), a.r8, a.r9)) // PSGetPropertyFromPropertyStorage
+        41u32 => res_hr(create_property_system(mut s, a.rcx, a.rdx)) // PSGetPropertySystem
+        42u32 => res_hr(ps_get_property_value(mut s, a.rcx, a.rdx, a.r8)) // PSGetPropertyValue
+        43u32 => res_hr(ps_lookup_property_handler_clsid(a.rcx, a.rdx)) // PSLookupPropertyHandlerCLSID
+        44u32 => res_hr(ps_refresh_property_schema(mut s)) // PSRefreshPropertySchema
+        45u32 => res_hr(ps_register_property_schema(mut s, a.rcx)) // PSRegisterPropertySchema
+        46u32 => res_hr(ps_set_property_value(mut s, a.rcx, a.rdx, a.r8)) // PSSetPropertyValue
+        47u32 => res_hr(ps_unregister_property_schema(mut s, a.rcx)) // PSUnregisterPropertySchema
+        48u32 => res_hr(pv_change_type(mut s, a.rcx, a.rdx, low_i32(a.r8), low_u16(a.r9))) // PropVariantChangeType
+        49u32 => res_i32(pv_compare_ex(mut s, a.rcx, a.rdx, 0i32, 0i32)) // PropVariantCompare
+        50u32 => res_i32(pv_compare_ex(mut s, a.rcx, a.rdx, low_i32(a.r8), low_i32(a.r9))) // PropVariantCompareEx
+        51u32 => res_hr(pv_to_bstr(mut s, a.rcx, a.rdx)) // PropVariantToBSTR
+        52u32 => res_i32(pv_to_boolean_default(mut s, a.rcx, low_i32(a.rdx))) // PropVariantToBooleanWithDefault
+        53u32 => res_hr(pv_to_buffer(a.rcx, a.rdx, low_u32(a.r8))) // PropVariantToBuffer
+        54u32 => res_hr(pv_to_double(mut s, a.rcx, a.rdx)) // PropVariantToDouble
+        _ => res_hr(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_export_hi(
+    mut s: PropsysCoreState,
+    id: u32,
+    a: Win64Args,
+    xmm: Win64XmmArgs,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    match id {
+        55u32 => res_f64_bits(pv_to_double_default_bits(mut s, a.rcx, xmm.xmm1)) // PropVariantToDoubleWithDefault
+        56u32 => res_hr(pv_to_filetime(mut s, a.rcx, low_i32(a.rdx), a.r8)) // PropVariantToFileTime
+        57u32 => res_hr(pv_to_guid(a.rcx, a.rdx)) // PropVariantToGUID
+        58u32 => res_hr(pv_to_int16(mut s, a.rcx, a.rdx)) // PropVariantToInt16
+        59u32 => res_i16(pv_to_int16_default(mut s, a.rcx, low_i16(a.rdx))) // PropVariantToInt16WithDefault
+        60u32 => res_i32(pv_to_int32_default(mut s, a.rcx, low_i32(a.rdx))) // PropVariantToInt32WithDefault
+        61u32 => res_u64(pv_to_int64_default(mut s, a.rcx, a.rdx.cast_signed()).cast_unsigned()) // PropVariantToInt64WithDefault
+        62u32 => res_hr(pv_to_strret(mut s, a.rcx, a.rdx)) // PropVariantToStrRet
+        63u32 => res_u64(pv_to_string_default(mut s, a.rcx, a.rdx)) // PropVariantToStringWithDefault
+        64u32 => res_hr(pv_to_uint16(mut s, a.rcx, a.rdx)) // PropVariantToUInt16
+        65u32 => res_u16(pv_to_uint16_default(mut s, a.rcx, low_u16(a.rdx))) // PropVariantToUInt16WithDefault
+        66u32 => res_u32(pv_to_uint32_default(mut s, a.rcx, low_u32(a.rdx))) // PropVariantToUInt32WithDefault
+        67u32 => res_u64(pv_to_uint64_default(mut s, a.rcx, a.rdx)) // PropVariantToUInt64WithDefault
+        68u32 => res_i32(coercion_compare_variants(mut s, a.rcx, a.rdx)) // VariantCompare
+        69u32 => res_hr(var_to_boolean(mut s, a.rcx, a.rdx)) // VariantToBoolean
+        70u32 => res_i32(var_to_boolean_default(mut s, a.rcx, low_i32(a.rdx))) // VariantToBooleanWithDefault
+        71u32 => res_hr(var_to_dos_datetime(mut s, a.rcx, a.rdx, a.r8)) // VariantToDosDateTime
+        72u32 => res_hr(var_to_double(mut s, a.rcx, a.rdx)) // VariantToDouble
+        73u32 => res_f64_bits(var_to_double_default_bits(mut s, a.rcx, xmm.xmm1)) // VariantToDoubleWithDefault
+        74u32 => res_hr(var_to_filetime(mut s, a.rcx, low_i32(a.rdx), a.r8)) // VariantToFileTime
+        75u32 => res_hr(var_to_guid(a.rcx, a.rdx)) // VariantToGUID
+        76u32 => res_hr(var_to_u16_vt(mut s, a.rcx, VT_I2, a.rdx)) // VariantToInt16
+        77u32 => res_u16(var_to_default_u16(mut s, a.rcx, VT_I2, low_u16(a.rdx))) // VariantToInt16WithDefault
+        78u32 => res_hr(var_to_u32_vt(mut s, a.rcx, VT_I4, a.rdx)) // VariantToInt32
+        79u32 => res_u32(var_to_default_u32(mut s, a.rcx, VT_I4, low_u32(a.rdx))) // VariantToInt32WithDefault
+        80u32 => res_hr(var_to_u64_vt(mut s, a.rcx, VT_I8, a.rdx)) // VariantToInt64
+        81u32 => res_u64(var_to_default_u64(mut s, a.rcx, VT_I8, a.rdx)) // VariantToInt64WithDefault
+        82u32 => res_hr(var_to_strret(mut s, a.rcx, a.rdx)) // VariantToStrRet
+        83u32 => res_hr(var_to_string(mut s, a.rcx, a.rdx, low_u32(a.r8))) // VariantToString
+        84u32 => res_hr(var_to_string_alloc(mut s, a.rcx, a.rdx)) // VariantToStringAlloc
+        85u32 => res_u64(var_to_string_default(mut s, a.rcx, a.rdx)) // VariantToStringWithDefault
+        86u32 => res_hr(var_to_u16_vt(mut s, a.rcx, VT_UI2, a.rdx)) // VariantToUInt16
+        87u32 => res_u16(var_to_default_u16(mut s, a.rcx, VT_UI2, low_u16(a.rdx))) // VariantToUInt16WithDefault
+        88u32 => res_hr(var_to_u32_vt(mut s, a.rcx, VT_UI4, a.rdx)) // VariantToUInt32
+        89u32 => res_u32(var_to_default_u32(mut s, a.rcx, VT_UI4, low_u32(a.rdx))) // VariantToUInt32WithDefault
+        90u32 => res_hr(var_to_u64_vt(mut s, a.rcx, VT_UI8, a.rdx)) // VariantToUInt64
+        91u32 => res_u64(var_to_default_u64(mut s, a.rcx, VT_UI8, a.rdx)) // VariantToUInt64WithDefault
+        92u32 => res_hr(ord402_init_pv_from_date_vector(a.rcx, low_u32(a.rdx), a.r8)) // #402
+        93u32 => res_hr(ord403_canon_keyword_path(a.rcx, a.rdx, a.r8)) // #403
+        94u32 => res_hr(ord404_pv_to_systemtime(a.rcx, low_i32(a.rdx), a.r8)) // #404
+        95u32 => res_hr(ord405_apply_property_change_array(mut s, a.rcx, a.rdx)) // #405
+        96u32 => res_hr(ord406_apply_property_change(mut s, a.rcx, a.rdx, a.r8, a.r9)) // #406
+        97u32 => res_hr(ord407_create_store_from_serialized(mut s, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, a.arg(4u64))) // #407
+        98u32 => res_hr(ord408_create_property_key_store(mut s, a.rcx, low_u32(a.rdx), a.r8, a.r9)) // #408
+        99u32 => res_hr(ps_get_named_property_from_storage(mut s, a.rcx, low_u32(a.rdx), a.r8, a.r9)) // #409
+        100u32 => res_hr(ps_get_property_from_storage(mut s, a.rcx, low_u32(a.rdx), a.r8, a.r9)) // #410
+        101u32 => res_hr(ord411_init_pv_from_stream(mut s, a.rcx, a.rdx)) // #411
+        102u32 => res_hr(ord412_pv_to_stream_as_blob(mut s, a.rcx, a.rdx, a.r8)) // #412
+        103u32 => res_hr(ord413_create_adapter_from_object(mut s, a.rcx, low_u32(a.rdx), a.r8, a.r9)) // #413
+        104u32 => res_hr(ord414_create_adapter_from_object_array(mut s, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, a.arg(4u64))) // #414
+        105u32 => res_hr(propsys_ordinal_417(a.rcx, low_u32(a.rdx), a.arg(6u64), a.arg(7u64))) // #417
+        106u32 => res_hr(ord418_get_kind_for_extension(a.rcx, a.rdx)) // #418
+        107u32 => res_i32(ord420_sh_format_datetime_w(a.rcx, a.rdx, a.r8, low_u32(a.r9))) // #420
+        108u32 => res_u64(ord421_str_format_byte_size_w(a.rcx.cast_signed(), a.rdx, low_u32(a.r8))) // #421
+        109u32 => res_u64(ord422_str_format_kb_size_w(a.rcx.cast_signed(), a.rdx, low_u32(a.r8))) // #422
+        _ => res_hr(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal COM vtable thunk dispatch (3 sub-matchers: 0..44, 44..93, 93..140)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_vthunk_0(
+    mut s: PropsysCoreState,
+    tid: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    match tid {
+        VT_STORE_QI | VT_NAMED_QI | VT_CAPS_QI | VT_PERSIST_QI | VT_PSTM_QI | VT_BAG_QI => {
+            res_hr(store_qi(mut s, a0, a1, a2))
+        }
+        VT_STORE_ADDREF | VT_NAMED_ADDREF | VT_CAPS_ADDREF | VT_PERSIST_ADDREF | VT_PSTM_ADDREF | VT_BAG_ADDREF => {
+            res_u32(store_add_ref(mut s, a0))
+        }
+        VT_STORE_RELEASE | VT_NAMED_RELEASE | VT_CAPS_RELEASE | VT_PERSIST_RELEASE | VT_PSTM_RELEASE | VT_BAG_RELEASE => {
+            res_u32(store_release(mut s, a0))
+        }
+        VT_STORE_GET_COUNT => res_hr(store_get_count(s, a0, a1))
+        VT_STORE_GET_AT => res_hr(store_get_at(s, a0, low_u32(a1), a2))
+        VT_STORE_GET_VALUE => res_hr(store_get_value(mut s, a0, a1, a2))
+        VT_STORE_SET_VALUE => res_hr(store_set_value(mut s, a0, a1, a2))
+        VT_STORE_COMMIT => res_hr(store_commit(s, a0))
+        VT_STORE_GET_STATE => res_hr(store_get_state(s, a0, a1, a2))
+        VT_STORE_GET_VALUE_AND_STATE => res_hr(store_get_value_and_state(mut s, a0, a1, a2, a3))
+        VT_STORE_SET_STATE => res_hr(store_set_state(mut s, a0, a1, low_u32(a2)))
+        VT_STORE_SET_VALUE_AND_STATE => res_hr(store_set_value_and_state(mut s, a0, a1, a2, low_u32(a3)))
+        VT_NAMED_GET_VALUE => res_hr(named_get_value(mut s, a0, a1, a2))
+        VT_NAMED_SET_VALUE => res_hr(named_set_value(mut s, a0, a1, a2))
+        VT_NAMED_GET_COUNT => res_hr(named_get_count(s, a0, a1))
+        VT_NAMED_GET_AT => res_hr(named_get_at(mut s, a0, low_u32(a1), a2))
+        VT_CAPS_IS_WRITABLE => res_hr(caps_is_writable(s, a0, a1))
+        VT_PERSIST_SET_FLAGS => res_hr(persist_set_flags(mut s, a0, low_u32(a1)))
+        VT_PERSIST_SET_STORAGE => res_hr(persist_set_storage(mut s, a0, a1, low_u32(a2)))
+        VT_PERSIST_GET_STORAGE => res_hr(persist_get_storage(mut s, a0, a1, a2))
+        VT_PERSIST_GET_STORAGE_SIZE => res_hr(persist_get_storage_size(mut s, a0, a1))
+        VT_PERSIST_GET_STORAGE_BUF => res_hr(persist_get_storage_buffer(mut s, a0, a1, low_u32(a2), a3))
+        VT_PSTM_GET_CLASS_ID => res_hr(pstm_get_class_id(a1))
+        VT_PSTM_IS_DIRTY => res_hr(pstm_is_dirty(s, a0))
+        VT_PSTM_LOAD => res_hr(pstm_load(mut s, a0, a1))
+        VT_PSTM_SAVE => res_hr(pstm_save(mut s, a0, a1, low_i32(a2)))
+        VT_PSTM_GET_SIZE_MAX => res_hr(pstm_size_max(mut s, a0, a1))
+        VT_BAG_READ => res_hr(bag_read(mut s, a0, a1, a2, a3))
+        VT_BAG_WRITE => res_hr(bag_write(mut s, a0, a1, a2))
+        _ => res_hr(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_vthunk_1(
+    mut s: PropsysCoreState,
+    tid: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    match tid {
+        VT_DESC_QI => res_hr(desc_qi(mut s, a0, a1, a2))
+        VT_DESC_ADDREF => res_u32(desc_add_ref(mut s, a0))
+        VT_DESC_RELEASE => res_u32(desc_release(mut s, a0))
+        VT_DESC_GET_KEY => res_hr(desc_get_key(s, a0, a1))
+        VT_DESC_GET_CANONICAL_NAME | VT_DESC_PROJECTION_STRING => res_hr(desc_get_canonical_name(s, a0, a1))
+        VT_DESC_GET_TYPE => res_hr(desc_get_type(s, a0, a1))
+        VT_DESC_GET_DISPLAY_NAME => res_hr(desc_display_name(s, a0, a1))
+        VT_DESC_GET_EDIT_INVITATION => res_hr(desc_edit_invitation(s, a0, a1))
+        VT_DESC_GET_TYPE_FLAGS => res_hr(desc_get_type_flags(s, a0, low_u32(a1), a2))
+        VT_DESC_GET_VIEW_FLAGS => res_hr(desc_get_view_flags(s, a0, a1))
+        VT_DESC_GET_COLUMN_WIDTH => res_hr(desc_column_width(s, a0, a1))
+        VT_DESC_GET_DISPLAY_TYPE => res_hr(desc_display_type(s, a0, a1))
+        VT_DESC_GET_COLUMN_STATE => res_hr(desc_column_state(s, a0, a1))
+        VT_DESC_GET_GROUPING_RANGE => res_hr(desc_grouping_range(s, a0, a1))
+        VT_DESC_GET_RELATIVE_TYPE => res_hr(desc_relative_type(s, a0, a1))
+        VT_DESC_GET_RELATIVE_DESC => res_hr(desc_relative_desc(mut s, a0, a1, a2, a3, a4))
+        VT_DESC_GET_SORT_DESC => res_hr(desc_sort_desc(s, a0, a1))
+        VT_DESC_GET_SORT_LABEL => res_hr(desc_sort_label(s, a0, low_i32(a1), a2))
+        VT_DESC_GET_AGGREGATION => res_hr(desc_aggregation(s, a0, a1))
+        VT_DESC_GET_CONDITION => res_hr(desc_condition(s, a0, a1, a2))
+        VT_DESC_GET_ENUM_TYPES => res_hr(desc_get_enum_types(mut s, a0, a1, a2))
+        VT_DESC_COERCE => res_hr(desc_coerce(mut s, a0, a1))
+        VT_DESC_FORMAT_FOR_DISPLAY => res_hr(desc_format_for_display(mut s, a0, a1, low_i32(a2), a3))
+        VT_DESC_IS_CANONICAL => res_hr(desc_is_canonical(mut s, a0, a1))
+        VT_DESC_SEARCH_INFO => res_hr(desc_search_info(s, a0, a1))
+        VT_DESC_COLUMN_INDEX => res_hr(desc_column_index(s, a0, a1))
+        VT_DESC_MAX_SIZE => res_hr(desc_max_size(s, a0, a1))
+        VT_DESC_IMAGE_FOR_VALUE => res_hr(desc_image_for_value(mut s, a0, a1, a2))
+        VT_DESC_SORT_BY_ALIAS => res_hr(desc_sort_by_alias(mut s, a0, a1, a2))
+        VT_DESC_ADDITIONAL_ALIASES => res_hr(desc_additional_aliases(mut s, a0, a1, a2))
+        VT_DESC_RELATED_PROPERTY => res_hr(desc_related_property(mut s, a0, a1, a2, a3))
+        VT_SYS_QI => res_hr(sys_qi(mut s, a0, a1, a2))
+        VT_SYS_ADDREF => res_u32(sys_add_ref(mut s, a0))
+        VT_SYS_RELEASE => res_u32(sys_release(mut s, a0))
+        VT_SYS_GET_DESC => res_hr(ps_get_property_description(mut s, a1, a2, a3))
+        VT_SYS_GET_DESC_BY_NAME => res_hr(ps_get_property_description_by_name(mut s, a1, a2, a3))
+        VT_SYS_GET_LIST => res_hr(ps_get_property_description_list_from_string(mut s, a1, a2, a3))
+        VT_SYS_ENUMERATE => res_hr(ps_enumerate_property_descriptions(mut s, low_i32(a1), a2, a3))
+        VT_SYS_FORMAT_DISPLAY => res_hr(ps_format_for_display(mut s, a1, a2, low_i32(a3), a4, low_u32(a5)))
+        VT_SYS_FORMAT_DISPLAY_ALLOC => res_hr(ps_format_for_display_alloc(mut s, a1, a2, low_i32(a3), a4))
+        VT_SYS_REGISTER_SCHEMA => res_hr(ps_register_property_schema(mut s, a1))
+        VT_SYS_UNREGISTER_SCHEMA => res_hr(ps_unregister_property_schema(mut s, a1))
+        VT_SYS_REFRESH_SCHEMA => res_hr(ps_refresh_property_schema(mut s))
+        VT_LIST_QI => res_hr(dlist_qi(mut s, a0, a1, a2))
+        VT_LIST_ADDREF => res_u32(dlist_add_ref(mut s, a0))
+        VT_LIST_RELEASE => res_u32(dlist_release(mut s, a0))
+        VT_LIST_GET_COUNT => res_hr(dlist_get_count(s, a0, a1))
+        VT_LIST_GET_AT => res_hr(dlist_get_at(mut s, a0, low_u32(a1), a2, a3))
+        _ => res_hr(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_vthunk_2(
+    mut s: PropsysCoreState,
+    tid: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    match tid {
+        VT_ELIST_QI => res_hr(elist_qi(mut s, a0, a1, a2))
+        VT_ELIST_ADDREF => res_u32(elist_add_ref(mut s, a0))
+        VT_ELIST_RELEASE => res_u32(elist_release(mut s, a0))
+        VT_ELIST_GET_COUNT => res_hr(elist_get_count(s, a0, a1))
+        VT_ELIST_GET_AT => res_hr(elist_get_at(mut s, a0, low_u32(a1), a2, a3))
+        VT_ELIST_GET_COND_AT => {
+            if a3 == 0u64 { return res_hr(E_POINTER) }
+            write_null_out(a3)
+            res_hr(E_NOTIMPL)
+        }
+        VT_ELIST_FIND => res_hr(elist_find(mut s, a0, a1, a2))
+        VT_ETYPE_QI => res_hr(etype_qi(mut s, a0, a1, a2))
+        VT_ETYPE_ADDREF => res_u32(etype_add_ref(mut s, a0))
+        VT_ETYPE_RELEASE => res_u32(etype_release(mut s, a0))
+        VT_ETYPE_GET_TYPE => res_hr(etype_get_type(s, a0, a1))
+        VT_ETYPE_GET_VALUE => res_hr(etype_publish_scalar(s, a0, 0u8, a1))
+        VT_ETYPE_GET_RANGE_MIN => res_hr(etype_publish_scalar(s, a0, 1u8, a1))
+        VT_ETYPE_GET_RANGE_SET => res_hr(etype_publish_scalar(s, a0, 2u8, a1))
+        VT_ETYPE_GET_DISPLAY_TEXT => res_hr(etype_publish_text(s, a0, false, a1))
+        VT_ETYPE_GET_IMAGE_RES => res_hr(etype_publish_text(s, a0, true, a1))
+        VT_CHG_QI => res_hr(change_qi(mut s, a0, a1, a2))
+        VT_CHG_ADDREF => res_u32(change_add_ref(mut s, a0))
+        VT_CHG_RELEASE => res_u32(change_release(mut s, a0))
+        VT_CHG_SET_KEY => res_hr(change_set_key(mut s, a0, a1))
+        VT_CHG_GET_KEY => res_hr(change_get_key(s, a0, a1))
+        VT_CHG_APPLY => res_hr(change_apply(mut s, a0, a1, a2))
+        VT_CARR_QI => res_hr(carr_qi(mut s, a0, a1, a2))
+        VT_CARR_ADDREF => res_u32(carr_add_ref(mut s, a0))
+        VT_CARR_RELEASE => res_u32(carr_release(mut s, a0))
+        VT_CARR_GET_COUNT => res_hr(carr_get_count(s, a0, a1))
+        VT_CARR_GET_AT => res_hr(carr_get_at(mut s, a0, low_u32(a1), a2, a3))
+        VT_CARR_INSERT_AT => res_hr(carr_insert(mut s, a0, true, low_u32(a1), a2))
+        VT_CARR_APPEND => res_hr(carr_insert(mut s, a0, false, 0u32, a1))
+        VT_CARR_REPLACE => res_hr(carr_replace(mut s, a0, a1))
+        VT_CARR_REMOVE_AT => res_hr(carr_remove_at(mut s, a0, low_u32(a1)))
+        VT_CARR_IS_KEY_IN_ARRAY => res_hr(carr_is_key_in_array(mut s, a0, a1))
+        VT_PKS_QI => res_hr(pks_qi(mut s, a0, a1, a2))
+        VT_PKS_ADDREF => res_u32(pks_add_ref(mut s, a0))
+        VT_PKS_RELEASE => res_u32(pks_release(mut s, a0))
+        VT_PKS_GET_KEY_COUNT => res_hr(pks_get_key_count(s, a0, a1))
+        VT_PKS_GET_KEY_AT => res_hr(pks_get_key_at(s, a0, low_i32(a1), a2))
+        VT_PKS_APPEND_KEY => res_hr(pks_append_key(mut s, a0, a1))
+        VT_PKS_DELETE_KEY => res_hr(pks_delete_key(mut s, a0, low_i32(a1)))
+        VT_PKS_IS_KEY_IN_STORE => res_hr(pks_is_key_in_store(s, a0, a1))
+        VT_PKS_REMOVE_KEY => res_hr(pks_remove_key(mut s, a0, a1))
+        VT_PKS_SET_KEYS => res_hr(pks_set_keys(mut s, a0, a1, low_i32(a2)))
+        VT_CF_QI => res_hr(factory_qi(mut s, a0, a1, a2))
+        VT_CF_ADDREF => res_u32(factory_add_ref(mut s, a0))
+        VT_CF_RELEASE => res_u32(factory_release(mut s, a0))
+        VT_CF_CREATE_INSTANCE => res_hr(factory_create_instance(mut s, a0, a1, a2, a3))
+        VT_CF_LOCK_SERVER => res_hr(S_OK)
+        _ => res_hr(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_vthunk_args(
+    mut s: PropsysCoreState,
+    tid: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    _a6: u64,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if s.destroyed || tid.to_u64() >= VTHUNK_COUNT { return res_hr(E_FAIL) }
+    if tid < 44u32 {
+        dispatch_vthunk_0(mut s, tid, a0, a1, a2, a3)
+    } else if tid < 93u32 {
+        dispatch_vthunk_1(mut s, tid, a0, a1, a2, a3, a4, a5)
+    } else {
+        dispatch_vthunk_2(mut s, tid, a0, a1, a2, a3)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public dispatch entry points
+// ---------------------------------------------------------------------------
+
+/// Dispatch export slot `id` (`0..110`) under `PropsysCoreHost` with XMM args.
+pub fn dispatch_by_id_xmm_with_host(
+    mut s: PropsysCoreState,
+    id: u32,
+    a: Win64Args,
+    xmm: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if s.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
+    if id < 55u32 {
+        .Some(dispatch_export_lo(mut s, id, a, xmm))
+    } else {
+        .Some(dispatch_export_hi(mut s, id, a, xmm))
+    }
+}
+
+/// Dispatch any slot `0x5D` export VA or internal COM vtable thunk VA under
+/// `PropsysCoreHost` with XMM args. Returns `.None` if outside this band or destroyed.
+pub fn dispatch_va_xmm_with_host(
+    mut s: PropsysCoreState,
+    va: u64,
+    a: Win64Args,
+    xmm: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if s.destroyed { return .None }
+    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
+        return dispatch_by_id_xmm_with_host(mut s, id, a, xmm)
+    }
+    if is_vthunk_va(va) {
+        let tid = ((va - VTHUNK_BASE) / DISPATCH_STRIDE).to_u32()
+        return .Some(dispatch_vthunk_args(
+            mut s, tid, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64),
+        ))
+    }
+    .None
+}
+
+/// Dispatch any slot `0x5D` VA with XMM args under fail-closed `PropsysCoreHost.Unavailable`.
+pub fn dispatch_va_xmm(
+    mut s: PropsysCoreState,
+    va: u64,
+    a: Win64Args,
+    xmm: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { PropsysCoreHost.Unavailable } {
+        dispatch_va_xmm_with_host(mut s, va, a, xmm)
+    }
+}
+
+/// Dispatch any slot `0x5D` VA under `PropsysCoreHost` (integer/pointer args only).
+pub fn dispatch_va_with_host(
+    mut s: PropsysCoreState,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    dispatch_va_xmm_with_host(mut s, va, a, Win64XmmArgs.default())
+}
+
+/// Dispatch any slot `0x5D` VA under fail-closed `PropsysCoreHost.Unavailable`.
+pub fn dispatch_va(
+    mut s: PropsysCoreState,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { PropsysCoreHost.Unavailable } {
+        dispatch_va_with_host(mut s, va, a)
+    }
+}
+
+/// Alias matching sibling `win32-*` packages (with explicit `PropsysCoreHost`).
+pub fn dispatch_token_with_host(
+    mut s: PropsysCoreState,
+    token: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    dispatch_va_with_host(mut s, token, a)
+}
+
+/// Alias matching sibling `win32-*` packages.
+pub fn dispatch_token(
+    mut s: PropsysCoreState,
+    token: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut s, token, a)
+}
+
+/// Dispatch a named `propsys.dll` export under `PropsysCoreHost`.
+pub fn dispatch_by_name(
+    mut s: PropsysCoreState,
+    name: str,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id_xmm_with_host(mut s, id, a, Win64XmmArgs.default())
+}

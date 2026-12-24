@@ -1,0 +1,653 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/propsys.rs (`MemoryPropertyStoreObj`,
+// `PSCreatePropertyStoreFromObject`, `DllGetClassObject`, `DllCanUnloadNow`,
+// `PSGetNameFromPropertyKey`, `PSGetPropertyDescription*`, `PSGetPropertySystem`).
+// Wine 12.0-rc2 dlls/propsys/{propstore.c,propsys_main.c}, Copyright 2012
+// Vincent Povirk for CodeWeavers, 1997, 2002 Alexandre Julliard, 2008 James
+// Hawkins for CodeWeavers, and the Wine project authors.
+
+/// `InMemoryPropertyStore` (`IPropertyStore`/`IPropertyStoreCache`,
+/// `INamedPropertyStore`, `IPropertyStoreCapabilities`), `IClassFactory`,
+/// `DllGetClassObject`, `DllCanUnloadNow`, and `PSCreatePropertyStoreFromObject`.
+namespace win32_propsys_core
+
+priv fn ensure_store_vtables(mut s: PropsysCoreState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if s.vtables.store != 0u64 { return true }
+    let v0 = alloc_vtable(mut s, [
+        VT_STORE_QI, VT_STORE_ADDREF, VT_STORE_RELEASE,
+        VT_STORE_GET_COUNT, VT_STORE_GET_AT, VT_STORE_GET_VALUE,
+        VT_STORE_SET_VALUE, VT_STORE_COMMIT, VT_STORE_GET_STATE,
+        VT_STORE_GET_VALUE_AND_STATE, VT_STORE_SET_STATE, VT_STORE_SET_VALUE_AND_STATE,
+    ])
+    let v1 = alloc_vtable(mut s, [
+        VT_NAMED_QI, VT_NAMED_ADDREF, VT_NAMED_RELEASE,
+        VT_NAMED_GET_VALUE, VT_NAMED_SET_VALUE, VT_NAMED_GET_COUNT, VT_NAMED_GET_AT,
+    ])
+    let v2 = alloc_vtable(mut s, [VT_CAPS_QI, VT_CAPS_ADDREF, VT_CAPS_RELEASE, VT_CAPS_IS_WRITABLE])
+    let v3 = alloc_vtable(mut s, [
+        VT_PERSIST_QI, VT_PERSIST_ADDREF, VT_PERSIST_RELEASE,
+        VT_PERSIST_SET_FLAGS, VT_PERSIST_SET_STORAGE, VT_PERSIST_GET_STORAGE,
+        VT_PERSIST_GET_STORAGE_SIZE, VT_PERSIST_GET_STORAGE_BUF,
+    ])
+    let v4 = alloc_vtable(mut s, [
+        VT_PSTM_QI, VT_PSTM_ADDREF, VT_PSTM_RELEASE,
+        VT_PSTM_GET_CLASS_ID, VT_PSTM_IS_DIRTY, VT_PSTM_LOAD,
+        VT_PSTM_SAVE, VT_PSTM_GET_SIZE_MAX,
+    ])
+    let v5 = alloc_vtable(mut s, [VT_BAG_QI, VT_BAG_ADDREF, VT_BAG_RELEASE, VT_BAG_READ, VT_BAG_WRITE])
+    if v0 == 0u64 || v1 == 0u64 || v2 == 0u64 || v3 == 0u64 || v4 == 0u64 || v5 == 0u64 {
+        return false
+    }
+    s.vtables.store = v0
+    s.vtables.named = v1
+    s.vtables.caps = v2
+    s.vtables.persist = v3
+    s.vtables.pstm = v4
+    s.vtables.bag = v5
+    true
+}
+
+priv fn ensure_factory_vtable(mut s: PropsysCoreState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s.vtables.factory != 0u64 { return s.vtables.factory }
+    let v = alloc_vtable(mut s, [VT_CF_QI, VT_CF_ADDREF, VT_CF_RELEASE, VT_CF_CREATE_INSTANCE, VT_CF_LOCK_SERVER])
+    s.vtables.factory = v
+    v
+}
+
+priv fn store_id_for_va(s: PropsysCoreState, va: u64) -> Option<u32> {
+    s.store_by_va.lookup(va)
+}
+
+priv fn store_insert_contiguous(mut entries: Vec<StoredNumProp>, item: StoredNumProp) {
+    let pos = entries.len()
+    let i = entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        if entries[i].key.fmtid == item.key.fmtid {
+            pos = i + 1u64
+            break
+        }
+    }
+    entries.push(item)
+    let k = entries.len() - 1u64
+    while k > pos {
+        entries[k] = entries[k - 1u64]
+        k -= 1u64
+    }
+    entries[pos] = item
+}
+
+@overflow(wrap)
+priv fn wrap_inc64(v: u64) -> u64 { v + 1u64 }
+
+priv fn store_add_ref(mut s: PropsysCoreState, this_va: u64) -> u32 {
+    let .Some(id) = store_id_for_va(s, this_va) else { return 0u32 }
+    let .Some(rec) = s.stores.remove(id) else { return 0u32 }
+    rec.refs += 1u32
+    let r = rec.refs
+    s.stores.insert(id, move rec)
+    r
+}
+
+priv fn store_release(mut s: PropsysCoreState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let .Some(id) = store_id_for_va(s, this_va) else { return 0u32 }
+    let .Some(rec) = s.stores.remove(id) else { return 0u32 }
+    if rec.refs > 1u32 {
+        rec.refs -= 1u32
+        let r = rec.refs
+        s.stores.insert(id, move rec)
+        return r
+    }
+    let base = rec.base_va
+    for off in 0u64..6u64 {
+        let _ = s.store_by_va.remove(base + off * 8u64)
+    }
+    let marshaler = rec.marshaler_va
+    let entries = move rec.entries
+    let named = move rec.named
+    for e in entries { clear_raw_pv(mut s, e.val) }
+    for e in named { clear_raw_pv(mut s, e.val) }
+    if marshaler != 0u64 { com_release(mut s, marshaler) }
+    free_guest_obj(mut s, base)
+    0u32
+}
+
+priv fn store_qi(
+    mut s: PropsysCoreState,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if ppv_va == 0u64 { return E_INVALIDARG }
+    write_null_out(ppv_va)
+    let .Some(iid) = read_guid(riid_va) else { return E_INVALIDARG }
+    let .Some(id) = store_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.stores.remove(id) else { return E_INVALIDARG }
+    let base = rec.base_va
+    let offset_opt: Option<u64> = if iid == IID_IUNKNOWN || iid == IID_IPROPERTYSTORE || iid == IID_IPROPERTYSTORECACHE {
+        .Some(0u64)
+    } else if iid == IID_INAMEDPROPERTYSTORE {
+        .Some(8u64)
+    } else if iid == IID_IPROPERTYSTORECAPABILITIES {
+        .Some(16u64)
+    } else if iid == IID_IPERSISTSERIALIZEDPROPSTORAGE || iid == IID_IPERSISTSERIALIZEDPROPSTORAGE2 {
+        .Some(24u64)
+    } else if iid == IID_IPERSIST || iid == IID_IPERSISTSTREAM {
+        .Some(32u64)
+    } else if iid == IID_IPROPERTYBAG {
+        .Some(40u64)
+    } else {
+        .None
+    }
+    if offset_opt is .Some(off) {
+        rec.refs += 1u32
+        s.stores.insert(id, move rec)
+        let _ = guest_wr_u64(ppv_va, base + off)
+        return S_OK
+    }
+    let marshaler = rec.marshaler_va
+    s.stores.insert(id, move rec)
+    if iid == IID_IMARSHAL {
+        let m = marshaler
+        if m == 0u64 {
+            let ftm = PropsysCoreHost.co_create_free_threaded_marshaler(base)
+            if ftm.hr < 0i32 { return ftm.hr }
+            if ftm.ptr == 0u64 { return E_NOINTERFACE }
+            if s.stores.remove(id) is .Some(r2) {
+                if r2.marshaler_va == 0u64 {
+                    r2.marshaler_va = ftm.ptr
+                    m = ftm.ptr
+                } else {
+                    m = r2.marshaler_va
+                }
+                s.stores.insert(id, move r2)
+                if m != ftm.ptr { com_release(mut s, ftm.ptr) }
+            } else {
+                com_release(mut s, ftm.ptr)
+                return E_NOINTERFACE
+            }
+        }
+        return com_qi_va(mut s, m, riid_va, ppv_va)
+    }
+    E_NOINTERFACE
+}
+
+priv fn numeric_store_key(key_va: u64) -> (i32, PropertyKey) needs { port_guest_mem.GuestMemSys } {
+    let .Some(pk) = read_pkey(key_va) else { return (E_POINTER, PropertyKey.default()) }
+    if pk.fmtid == FMTID_NAMED_PROPERTIES { return (E_FAIL, PropertyKey.default()) }
+    (S_OK, pk)
+}
+
+priv fn store_get_count(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    let .Some(id) = store_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.stores.get_view(id) else { return E_INVALIDARG }
+    let _ = guest_wr_u32(out_va, rec.entries.len().to_u32())
+    S_OK
+}
+
+priv fn store_get_at(s: PropsysCoreState, this_va: u64, idx: u32, pkey_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pkey_va == 0u64 { return E_POINTER }
+    let .Some(id) = store_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.stores.get_view(id) else { return E_INVALIDARG }
+    let i = idx.to_u64()
+    if i >= rec.entries.len() { return E_INVALIDARG }
+    write_pkey(pkey_va, rec.entries[i].key)
+    S_OK
+}
+
+priv fn store_get_value(mut s: PropsysCoreState, this_va: u64, key_va: u64, pv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if pv_va == 0u64 { return E_POINTER }
+    let (khr, pk) = numeric_store_key(key_va)
+    if khr < 0i32 { return khr }
+    let .Some(id) = store_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let found: Option<RawPv> = match s.stores.get_view(id) {
+        .Some(rec) => {
+            let r: Option<RawPv> = .None
+            for i in 0u64..rec.entries.len() {
+                if rec.entries[i].key == pk {
+                    r = .Some(rec.entries[i].val)
+                    break
+                }
+            }
+            r
+        }
+        .None => return E_INVALIDARG
+    }
+    if found is .Some(raw) {
+        return copy_from_raw_pv(mut s, pv_va, raw)
+    }
+    pv_init(pv_va)
+    S_OK
+}
+
+priv fn store_set_value(mut s: PropsysCoreState, this_va: u64, key_va: u64, pv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let (khr, pk) = numeric_store_key(key_va)
+    if khr < 0i32 { return khr }
+    if pv_va == 0u64 { return E_POINTER }
+    let .Some(id) = store_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let (chr, new_raw) = copy_to_raw_pv(mut s, pv_va)
+    if chr < 0i32 { return chr }
+    let .Some(rec) = s.stores.remove(id) else {
+        clear_raw_pv(mut s, new_raw)
+        return E_INVALIDARG
+    }
+    if rec.readonly {
+        s.stores.insert(id, move rec)
+        clear_raw_pv(mut s, new_raw)
+        return STG_E_ACCESSDENIED
+    }
+    rec.revision = wrap_inc64(rec.revision)
+    let old_opt: Option<RawPv> = .None
+    let replaced = for i in 0u64..rec.entries.len() {
+        if rec.entries[i].key == pk {
+            old_opt = .Some(rec.entries[i].val)
+            rec.entries[i].val = new_raw
+            rec.dirty = true
+            break true
+        }
+    } else {
+        false
+    }
+    if !replaced {
+        if rec.dirty_new_values { rec.dirty = true }
+        store_insert_contiguous(mut rec.entries, StoredNumProp { key: pk, val: new_raw, state: PSC_NORMAL })
+    }
+    s.stores.insert(id, move rec)
+    if old_opt is .Some(old) { clear_raw_pv(mut s, old) }
+    S_OK
+}
+
+priv fn store_commit(s: PropsysCoreState, this_va: u64) -> i32 {
+    let .Some(id) = store_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.stores.get_view(id) else { return E_INVALIDARG }
+    if rec.readonly { STG_E_ACCESSDENIED } else { S_OK }
+}
+
+priv fn store_get_state(s: PropsysCoreState, this_va: u64, key_va: u64, pstate_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pstate_va == 0u64 { return E_POINTER }
+    let (khr, pk) = numeric_store_key(key_va)
+    if khr < 0i32 {
+        let _ = guest_wr_u32(pstate_va, PSC_NORMAL)
+        return khr
+    }
+    let .Some(id) = store_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.stores.get_view(id) else { return E_INVALIDARG }
+    for i in 0u64..rec.entries.len() {
+        if rec.entries[i].key == pk {
+            let _ = guest_wr_u32(pstate_va, rec.entries[i].state)
+            return S_OK
+        }
+    }
+    let _ = guest_wr_u32(pstate_va, PSC_NORMAL)
+    TYPE_E_ELEMENTNOTFOUND
+}
+
+priv fn store_get_value_and_state(
+    mut s: PropsysCoreState,
+    this_va: u64,
+    key_va: u64,
+    pv_va: u64,
+    pstate_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if pv_va == 0u64 || pstate_va == 0u64 { return E_POINTER }
+    let (khr, pk) = numeric_store_key(key_va)
+    if khr < 0i32 {
+        pv_init(pv_va)
+        let _ = guest_wr_u32(pstate_va, PSC_NORMAL)
+        return khr
+    }
+    let .Some(id) = store_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let found: Option<(RawPv, u32)> = match s.stores.get_view(id) {
+        .Some(rec) => {
+            let r: Option<(RawPv, u32)> = .None
+            for i in 0u64..rec.entries.len() {
+                if rec.entries[i].key == pk {
+                    r = .Some((rec.entries[i].val, rec.entries[i].state))
+                    break
+                }
+            }
+            r
+        }
+        .None => return E_INVALIDARG
+    }
+    if found is .Some((raw, st)) {
+        let hr = copy_from_raw_pv(mut s, pv_va, raw)
+        if hr >= 0i32 {
+            let _ = guest_wr_u32(pstate_va, st)
+            return S_OK
+        }
+        pv_init(pv_va)
+        let _ = guest_wr_u32(pstate_va, PSC_NORMAL)
+        return hr
+    }
+    pv_init(pv_va)
+    let _ = guest_wr_u32(pstate_va, PSC_NORMAL)
+    TYPE_E_ELEMENTNOTFOUND
+}
+
+priv fn store_set_state(mut s: PropsysCoreState, this_va: u64, key_va: u64, state_val: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let (khr, pk) = numeric_store_key(key_va)
+    if khr < 0i32 { return khr }
+    let .Some(id) = store_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.stores.remove(id) else { return E_INVALIDARG }
+    if rec.readonly {
+        s.stores.insert(id, move rec)
+        return STG_E_ACCESSDENIED
+    }
+    let hr = TYPE_E_ELEMENTNOTFOUND
+    for i in 0u64..rec.entries.len() {
+        if rec.entries[i].key == pk {
+            rec.entries[i].state = state_val
+            hr = S_OK
+            break
+        }
+    }
+    s.stores.insert(id, move rec)
+    hr
+}
+
+priv fn store_set_value_and_state(
+    mut s: PropsysCoreState,
+    this_va: u64,
+    key_va: u64,
+    pv_va: u64,
+    state_val: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let (khr, pk) = numeric_store_key(key_va)
+    if khr < 0i32 { return khr }
+    let .Some(id) = store_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let new_raw = RawPv.empty()
+    if pv_va != 0u64 {
+        let (chr, r) = copy_to_raw_pv(mut s, pv_va)
+        if chr < 0i32 { return chr }
+        new_raw = r
+    }
+    let .Some(rec) = s.stores.remove(id) else {
+        clear_raw_pv(mut s, new_raw)
+        return E_INVALIDARG
+    }
+    if rec.readonly {
+        s.stores.insert(id, move rec)
+        clear_raw_pv(mut s, new_raw)
+        return STG_E_ACCESSDENIED
+    }
+    rec.revision = wrap_inc64(rec.revision)
+    if state_val == PSC_DIRTY { rec.dirty = true }
+    let old_opt: Option<RawPv> = .None
+    let replaced = for i in 0u64..rec.entries.len() {
+        if rec.entries[i].key == pk {
+            old_opt = .Some(rec.entries[i].val)
+            rec.entries[i].val = new_raw
+            rec.entries[i].state = state_val
+            break true
+        }
+    } else {
+        false
+    }
+    if !replaced {
+        store_insert_contiguous(mut rec.entries, StoredNumProp { key: pk, val: new_raw, state: state_val })
+    }
+    s.stores.insert(id, move rec)
+    if old_opt is .Some(old) { clear_raw_pv(mut s, old) }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// INamedPropertyStore & IPropertyStoreCapabilities
+// ---------------------------------------------------------------------------
+
+priv fn named_get_value(mut s: PropsysCoreState, this_va: u64, name_va: u64, pv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if pv_va == 0u64 || name_va == 0u64 { return E_POINTER }
+    let key = read_wide_z_units(name_va)
+    let .Some(id) = store_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let found: Option<RawPv> = match s.stores.get_view(id) {
+        .Some(rec) => {
+            let r: Option<RawPv> = .None
+            for i in 0u64..rec.named.len() {
+                if folded_eq_units(rec.named[i].name.view_of(), key.view_of()) {
+                    r = .Some(rec.named[i].val)
+                    break
+                }
+            }
+            r
+        }
+        .None => return E_INVALIDARG
+    }
+    if found is .Some(raw) {
+        return copy_from_raw_pv(mut s, pv_va, raw)
+    }
+    pv_init(pv_va)
+    S_OK
+}
+
+priv fn named_set_value(mut s: PropsysCoreState, this_va: u64, name_va: u64, pv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if name_va == 0u64 || pv_va == 0u64 { return E_POINTER }
+    let key = read_wide_z_units(name_va)
+    let .Some(id) = store_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let (chr, new_raw) = copy_to_raw_pv(mut s, pv_va)
+    if chr < 0i32 { return chr }
+    let .Some(rec) = s.stores.remove(id) else {
+        clear_raw_pv(mut s, new_raw)
+        return E_INVALIDARG
+    }
+    if rec.readonly {
+        s.stores.insert(id, move rec)
+        clear_raw_pv(mut s, new_raw)
+        return STG_E_ACCESSDENIED
+    }
+    rec.revision = wrap_inc64(rec.revision)
+    let old_opt: Option<RawPv> = .None
+    let replaced = for i in 0u64..rec.named.len() {
+        if folded_eq_units(rec.named[i].name.view_of(), key.view_of()) {
+            old_opt = .Some(rec.named[i].val)
+            rec.named[i].val = new_raw
+            rec.dirty = true
+            break true
+        }
+    } else {
+        false
+    }
+    if !replaced {
+        if rec.dirty_new_values { rec.dirty = true }
+        rec.named.push(StoredNamedProp { name: move key, val: new_raw, state: PSC_NORMAL })
+    }
+    s.stores.insert(id, move rec)
+    if old_opt is .Some(old) { clear_raw_pv(mut s, old) }
+    S_OK
+}
+
+priv fn named_get_count(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    let .Some(id) = store_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.stores.get_view(id) else { return E_INVALIDARG }
+    let _ = guest_wr_u32(out_va, rec.named.len().to_u32())
+    S_OK
+}
+
+priv fn named_get_at(mut s: PropsysCoreState, this_va: u64, idx: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if out_va == 0u64 { return E_POINTER }
+    let .Some(id) = store_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let name_opt: Option<Vec<u16>> = match s.stores.get_view(id) {
+        .Some(rec) => {
+            let i = idx.to_u64()
+            if i >= rec.named.len() { .None } else { .Some(clone_units(rec.named[i].name.view_of())) }
+        }
+        .None => return E_INVALIDARG
+    }
+    let .Some(units) = name_opt else {
+        write_null_out(out_va)
+        return E_INVALIDARG
+    }
+    let bstr = alloc_bstr_from_units(mut s, units.view_of())
+    let _ = guest_wr_u64(out_va, bstr)
+    if bstr == 0u64 { E_OUTOFMEMORY } else { S_OK }
+}
+
+priv fn caps_is_writable(s: PropsysCoreState, this_va: u64, key_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(pk) = read_pkey(key_va) else { return E_POINTER }
+    if pk.fmtid == FMTID_NAMED_PROPERTIES { return S_FALSE }
+    let .Some(id) = store_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.stores.get_view(id) else { return E_INVALIDARG }
+    if rec.readonly { S_FALSE } else { S_OK }
+}
+
+/// Create a new `InMemoryPropertyStore` and QI for `riid_va`.
+pub fn create_memory_property_store(
+    mut s: PropsysCoreState,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    if !ensure_store_vtables(mut s) { return E_OUTOFMEMORY }
+    let base = alloc_guest_obj(mut s, 48u64)
+    if base == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(base + 0u64, s.vtables.store)
+    let _ = guest_wr_u64(base + 8u64, s.vtables.named)
+    let _ = guest_wr_u64(base + 16u64, s.vtables.caps)
+    let _ = guest_wr_u64(base + 24u64, s.vtables.persist)
+    let _ = guest_wr_u64(base + 32u64, s.vtables.pstm)
+    let _ = guest_wr_u64(base + 40u64, s.vtables.bag)
+    let id = alloc_obj_id(mut s)
+    let rec = StoreRecord {
+        base_va: base
+        refs: 1u32
+        readonly: false
+        dirty_new_values: false
+        dirty: false
+        revision: 0u64
+        entries: Vec.new()
+        named: Vec.new()
+        marshaler_va: 0u64
+    }
+    s.stores.insert(id, move rec)
+    for off in 0u64..6u64 {
+        s.store_by_va.insert(base + off * 8u64, id)
+    }
+    let hr = store_qi(mut s, base, riid_va, ppv_va)
+    let _ = store_release(mut s, base)
+    hr
+}
+
+priv fn ps_create_property_store_from_object(
+    mut s: PropsysCoreState,
+    obj_va: u64,
+    access: u32,
+    riid_va: u64,
+    ret_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    write_null_out(ret_va)
+    if obj_va == 0u64 || ret_va == 0u64 || riid_va == 0u64 { return E_POINTER }
+    let q = com_qi_guid(mut s, obj_va, IID_IPROPERTYSTORE)
+    if q.hr >= 0i32 {
+        if q.ptr == 0u64 { return E_NOINTERFACE }
+        let hr = if read_guid(riid_va) == .Some(IID_IUNKNOWN) {
+            PropsysCoreHost.ps_create_adapter_from_property_store(q.ptr, riid_va, ret_va)
+        } else {
+            com_qi_va(mut s, q.ptr, riid_va, ret_va)
+        }
+        com_release(mut s, q.ptr)
+        return hr
+    }
+    if q.hr != E_NOINTERFACE { return q.hr }
+    let q2 = com_qi_guid(mut s, obj_va, IID_IPROPERTYSETSTORAGE)
+    if q2.hr < 0i32 { return q2.hr }
+    if q2.ptr == 0u64 { return E_NOINTERFACE }
+    let hr = PropsysCoreHost.ps_create_property_store_from_property_set_storage(q2.ptr, access, riid_va, ret_va)
+    com_release(mut s, q2.ptr)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// IClassFactory, DllGetClassObject, DllCanUnloadNow
+// ---------------------------------------------------------------------------
+
+priv fn factory_id_for_va(s: PropsysCoreState, va: u64) -> Option<u32> {
+    s.factory_by_va.lookup(va)
+}
+
+priv fn factory_add_ref(mut s: PropsysCoreState, this_va: u64) -> u32 {
+    let .Some(id) = factory_id_for_va(s, this_va) else { return 0u32 }
+    let .Some(rec) = s.factories.remove(id) else { return 0u32 }
+    rec.refs += 1u32
+    let r = rec.refs
+    s.factories.insert(id, rec)
+    r
+}
+
+priv fn factory_release(mut s: PropsysCoreState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = factory_id_for_va(s, this_va) else { return 0u32 }
+    let .Some(rec) = s.factories.remove(id) else { return 0u32 }
+    if rec.refs > 1u32 {
+        rec.refs -= 1u32
+        let r = rec.refs
+        s.factories.insert(id, rec)
+        return r
+    }
+    let _ = s.factory_by_va.remove(rec.va)
+    free_guest_obj(mut s, rec.va)
+    0u32
+}
+
+priv fn factory_qi(mut s: PropsysCoreState, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    let .Some(iid) = read_guid(riid_va) else { return E_INVALIDARG }
+    if iid == IID_IUNKNOWN || iid == IID_ICLASSFACTORY {
+        let _ = factory_add_ref(mut s, this_va)
+        let _ = guest_wr_u64(ppv_va, this_va)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn factory_create_instance(
+    mut s: PropsysCoreState,
+    this_va: u64,
+    outer_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    write_null_out(ppv_va)
+    if outer_va != 0u64 { return CLASS_E_NOAGGREGATION }
+    let .Some(id) = factory_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.factories.get_view(id) else { return E_INVALIDARG }
+    if rec.is_store {
+        create_memory_property_store(mut s, riid_va, ppv_va)
+    } else {
+        create_property_system(mut s, riid_va, ppv_va)
+    }
+}
+
+priv fn dll_get_class_object(
+    mut s: PropsysCoreState,
+    rclsid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    let .Some(clsid) = read_guid(rclsid_va) else { return E_INVALIDARG }
+    if clsid == CLSID_PS_FACTORY_BUFFER {
+        return PropsysCoreHost.ps_proxy_class_object(rclsid_va, riid_va, ppv_va)
+    }
+    let is_store = if clsid == CLSID_IN_MEMORY_PROPERTY_STORE {
+        true
+    } else if clsid == CLSID_PROPERTY_SYSTEM {
+        false
+    } else {
+        return CLASS_E_CLASSNOTAVAILABLE
+    }
+    let vt = ensure_factory_vtable(mut s)
+    if vt == 0u64 { return E_OUTOFMEMORY }
+    let va = alloc_guest_obj(mut s, 8u64)
+    if va == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(va, vt)
+    let id = alloc_obj_id(mut s)
+    s.factories.insert(id, FactoryRecord { va, refs: 1u32, is_store })
+    s.factory_by_va.insert(va, id)
+    let hr = factory_qi(mut s, va, riid_va, ppv_va)
+    let _ = factory_release(mut s, va)
+    hr
+}

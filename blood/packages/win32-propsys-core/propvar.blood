@@ -1,0 +1,958 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/propsys.rs (`PropVariantTo*`,
+// `InitPropVariantFrom*`, `InitVariantFrom*`, `PropVariantChangeType`,
+// `PropVariantCompare*`, `VariantCompare`, `VariantToGUID`, `VariantToString*`).
+// Wine 11.23 / 12.0-rc2 dlls/propsys/propvar.c, Copyright 2008 James Hawkins
+// for CodeWeavers, and the Wine project authors.
+
+/// `PROPVARIANT` and `VARIANT` scalar conversion, initialization, change-type,
+/// and comparison helpers matching `crates/win32-rt/src/misc/propsys.rs`.
+namespace win32_propsys_core
+
+// ---------------------------------------------------------------------------
+// Core numeric conversion & PropVariantTo*
+// ---------------------------------------------------------------------------
+
+priv fn propvar_convert_number(
+    mut s: PropsysCoreState,
+    pv_va: u64,
+    dest_bits: u32,
+    dest_signed: bool,
+) -> (i32, SignedMag) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let z = SignedMag.default()
+    if pv_va == 0u64 { return (E_INVALIDARG, z) }
+    let vt = pv_vt(pv_va)
+    if (vt & (VT_VECTOR | VT_ARRAY)) != 0u16 {
+        let (shr, raw) = coll_single(mut s, pv_va)
+        if shr < 0i32 { return (shr, z) }
+        let tmp = alloc_temp(mut s, PROPVARIANT_SIZE)
+        if tmp == 0u64 {
+            clear_raw_pv(mut s, raw)
+            return (E_OUTOFMEMORY, z)
+        }
+        write_raw_pv(tmp, raw)
+        let r = propvar_convert_number(mut s, tmp, dest_bits, dest_signed)
+        let _ = PropsysCoreHost.prop_variant_clear(tmp)
+        free_temp(mut s, tmp)
+        return r
+    }
+    let val = z
+    let src_signed = false
+    if vt == VT_I1 {
+        val = sm_from_i64(u8_to_i8(guest_rd_u8(pv_va + 8u64) ?? 0u8).to_i64())
+        src_signed = true
+    } else if vt == VT_UI1 {
+        val = sm_from_u64((guest_rd_u8(pv_va + 8u64) ?? 0u8).to_u64())
+    } else if vt == VT_I2 {
+        val = sm_from_i64(u16_to_i16(guest_rd_u16(pv_va + 8u64) ?? 0u16).to_i64())
+        src_signed = true
+    } else if vt == VT_UI2 {
+        val = sm_from_u64((guest_rd_u16(pv_va + 8u64) ?? 0u16).to_u64())
+    } else if vt == VT_I4 {
+        val = sm_from_i64((guest_rd_u32(pv_va + 8u64) ?? 0u32).cast_signed().to_i64())
+        src_signed = true
+    } else if vt == VT_UI4 {
+        val = sm_from_u64((guest_rd_u32(pv_va + 8u64) ?? 0u32).to_u64())
+    } else if vt == VT_I8 {
+        val = sm_from_i64((guest_rd_u64(pv_va + 8u64) ?? 0u64).cast_signed())
+        src_signed = true
+    } else if vt == VT_UI8 {
+        val = sm_from_u64(guest_rd_u64(pv_va + 8u64) ?? 0u64)
+    } else if vt == VT_BOOL {
+        let b = u16_to_i16(guest_rd_u16(pv_va + 8u64) ?? 0u16)
+        val = sm_from_u64(if b != 0i16 { 1u64 } else { 0u64 })
+        src_signed = true
+    } else if vt == VT_R4 {
+        let f = (guest_rd_f32(pv_va + 8u64) ?? 0.0f32).to_f64()
+        let .Some(sv) = f64_to_signed_mag(f) else { return (HRESULT_ARITHMETIC_OVERFLOW, z) }
+        val = sv
+        src_signed = true
+    } else if vt == VT_R8 {
+        let d = guest_rd_f64(pv_va + 8u64) ?? 0.0f64
+        let .Some(sv) = f64_to_signed_mag(d) else { return (HRESULT_ARITHMETIC_OVERFLOW, z) }
+        val = sv
+        src_signed = true
+    } else if vt == VT_EMPTY {
+        val = z
+        src_signed = false
+    } else if vt == VT_LPSTR {
+        let p = guest_rd_u64(pv_va + 8u64) ?? 0u64
+        if p == 0u64 { return (DISP_E_TYPEMISMATCH, z) }
+        let raw = read_ansi_z_bytes(p)
+        let text = match try std.text.from_utf8_slice(raw.view_of()) {
+            .Ok(t) => t
+            .Err(_) => {
+                let (dhr, u) = decode_ansi_guest(p)
+                if dhr < 0i32 { return (DISP_E_TYPEMISMATCH, z) }
+                wide_units_to_str_lossy(u.view_of())
+            }
+        }
+        let (phr, sv, neg) = parse_int_str(text)
+        if phr < 0i32 { return (phr, z) }
+        val = sv
+        src_signed = neg
+    } else if vt == VT_LPWSTR || vt == VT_BSTR {
+        let p = guest_rd_u64(pv_va + 8u64) ?? 0u64
+        if p == 0u64 { return (DISP_E_TYPEMISMATCH, z) }
+        let text = read_wide_z_str_lossy(p)
+        let (phr, sv, neg) = parse_int_str(text)
+        if phr < 0i32 { return (phr, z) }
+        val = sv
+        src_signed = neg
+    } else {
+        return (E_NOTIMPL, z)
+    }
+    if sm_is_neg(val) && src_signed != dest_signed {
+        return (HRESULT_ARITHMETIC_OVERFLOW, z)
+    }
+    if !sm_check_range(val, dest_bits, dest_signed) {
+        return (HRESULT_ARITHMETIC_OVERFLOW, z)
+    }
+    (S_OK, val)
+}
+
+priv fn pv_to_int16(mut s: PropsysCoreState, pv: u64, ret: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if ret == 0u64 { return E_POINTER }
+    let (hr, v) = propvar_convert_number(mut s, pv, 16u32, true)
+    let _ = guest_wr_u16(ret, if hr >= 0i32 { i16_to_u16(sm_to_i64(v).to_i16()) } else { 0u16 })
+    hr
+}
+
+priv fn pv_to_uint16(mut s: PropsysCoreState, pv: u64, ret: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if ret == 0u64 { return E_POINTER }
+    let (hr, v) = propvar_convert_number(mut s, pv, 16u32, false)
+    let _ = guest_wr_u16(ret, if hr >= 0i32 { v.mag.to_u16() } else { 0u16 })
+    hr
+}
+
+priv fn pv_to_int32(mut s: PropsysCoreState, pv: u64, ret: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if ret == 0u64 { return E_POINTER }
+    let (hr, v) = propvar_convert_number(mut s, pv, 32u32, true)
+    let _ = guest_wr_i32(ret, if hr >= 0i32 { sm_to_i64(v).to_i32() } else { 0i32 })
+    hr
+}
+
+priv fn pv_to_uint32(mut s: PropsysCoreState, pv: u64, ret: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if ret == 0u64 { return E_POINTER }
+    let (hr, v) = propvar_convert_number(mut s, pv, 32u32, false)
+    let _ = guest_wr_u32(ret, if hr >= 0i32 { v.mag.to_u32() } else { 0u32 })
+    hr
+}
+
+priv fn pv_to_int64(mut s: PropsysCoreState, pv: u64, ret: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if ret == 0u64 { return E_POINTER }
+    let (hr, v) = propvar_convert_number(mut s, pv, 64u32, true)
+    let _ = guest_wr_u64(ret, if hr >= 0i32 { sm_to_i64(v).cast_unsigned() } else { 0u64 })
+    hr
+}
+
+priv fn pv_to_uint64(mut s: PropsysCoreState, pv: u64, ret: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if ret == 0u64 { return E_POINTER }
+    let (hr, v) = propvar_convert_number(mut s, pv, 64u32, false)
+    let _ = guest_wr_u64(ret, if hr >= 0i32 { v.mag } else { 0u64 })
+    hr
+}
+
+priv fn pv_to_int16_default(mut s: PropsysCoreState, pv: u64, def: i16) -> i16 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if pv == 0u64 || pv_vt(pv) == VT_EMPTY { return def }
+    let (hr, v) = propvar_convert_number(mut s, pv, 16u32, true)
+    if hr >= 0i32 { sm_to_i64(v).to_i16() } else { def }
+}
+
+priv fn pv_to_uint16_default(mut s: PropsysCoreState, pv: u64, def: u16) -> u16 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if pv == 0u64 || pv_vt(pv) == VT_EMPTY { return def }
+    let (hr, v) = propvar_convert_number(mut s, pv, 16u32, false)
+    if hr >= 0i32 { v.mag.to_u16() } else { def }
+}
+
+priv fn pv_to_int32_default(mut s: PropsysCoreState, pv: u64, def: i32) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if pv == 0u64 || pv_vt(pv) == VT_EMPTY { return def }
+    let (hr, v) = propvar_convert_number(mut s, pv, 32u32, true)
+    if hr >= 0i32 { sm_to_i64(v).to_i32() } else { def }
+}
+
+priv fn pv_to_uint32_default(mut s: PropsysCoreState, pv: u64, def: u32) -> u32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if pv == 0u64 || pv_vt(pv) == VT_EMPTY { return def }
+    let (hr, v) = propvar_convert_number(mut s, pv, 32u32, false)
+    if hr >= 0i32 { v.mag.to_u32() } else { def }
+}
+
+priv fn pv_to_int64_default(mut s: PropsysCoreState, pv: u64, def: i64) -> i64 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if pv == 0u64 || pv_vt(pv) == VT_EMPTY { return def }
+    let (hr, v) = propvar_convert_number(mut s, pv, 64u32, true)
+    if hr >= 0i32 { sm_to_i64(v) } else { def }
+}
+
+priv fn pv_to_uint64_default(mut s: PropsysCoreState, pv: u64, def: u64) -> u64 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if pv == 0u64 || pv_vt(pv) == VT_EMPTY { return def }
+    let (hr, v) = propvar_convert_number(mut s, pv, 64u32, false)
+    if hr >= 0i32 { v.mag } else { def }
+}
+
+priv fn pv_to_double_val(mut s: PropsysCoreState, pv: u64) -> (i32, f64) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if pv == 0u64 { return (E_INVALIDARG, 0.0f64) }
+    let vt = pv_vt(pv)
+    if (vt & (VT_VECTOR | VT_ARRAY)) != 0u16 {
+        let (shr, raw) = coll_single(mut s, pv)
+        if shr < 0i32 { return (shr, 0.0f64) }
+        let tmp = alloc_temp(mut s, PROPVARIANT_SIZE)
+        if tmp == 0u64 {
+            clear_raw_pv(mut s, raw)
+            return (E_OUTOFMEMORY, 0.0f64)
+        }
+        write_raw_pv(tmp, raw)
+        let r = pv_to_double_val(mut s, tmp)
+        let _ = PropsysCoreHost.prop_variant_clear(tmp)
+        free_temp(mut s, tmp)
+        return r
+    }
+    if vt == VT_R8 {
+        return (S_OK, guest_rd_f64(pv + 8u64) ?? 0.0f64)
+    }
+    if vt == VT_R4 {
+        return (S_OK, (guest_rd_f32(pv + 8u64) ?? 0.0f32).to_f64())
+    }
+    if vt == VT_UI8 {
+        return (S_OK, (guest_rd_u64(pv + 8u64) ?? 0u64).to_f64())
+    }
+    if vt == VT_LPWSTR || vt == VT_BSTR || vt == VT_LPSTR {
+        let tmp = alloc_temp(mut s, 8u64)
+        if tmp == 0u64 { return (E_OUTOFMEMORY, 0.0f64) }
+        let hr = coercion_double_from_string(mut s, pv, 0i32, tmp)
+        let d = guest_rd_f64(tmp) ?? 0.0f64
+        free_temp(mut s, tmp)
+        return (hr, d)
+    }
+    let (hr, v) = propvar_convert_number(mut s, pv, 64u32, true)
+    if hr >= 0i32 { (S_OK, sm_to_i64(v).to_f64()) } else { (hr, 0.0f64) }
+}
+
+priv fn pv_to_double(mut s: PropsysCoreState, pv: u64, ret: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if ret == 0u64 { return E_POINTER }
+    let (hr, d) = pv_to_double_val(mut s, pv)
+    let _ = guest_wr_f64(ret, if hr >= 0i32 { d } else { 0.0f64 })
+    hr
+}
+
+priv fn pv_to_double_default_bits(mut s: PropsysCoreState, pv: u64, def_bits: u64) -> u64 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if pv == 0u64 || pv_vt(pv) == VT_EMPTY { return def_bits }
+    let (hr, d) = pv_to_double_val(mut s, pv)
+    if hr >= 0i32 { std.f64.to_bits(d) } else { def_bits }
+}
+
+priv fn var_to_double_default_bits(mut s: PropsysCoreState, var_va: u64, def_bits: u64) -> u64 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if var_va == 0u64 || pv_vt(var_va) == VT_EMPTY { return def_bits }
+    let tmp = alloc_temp(mut s, 8u64)
+    if tmp == 0u64 { return def_bits }
+    let hr = var_to_double(mut s, var_va, tmp)
+    let bits = guest_rd_u64(tmp) ?? def_bits
+    free_temp(mut s, tmp)
+    if hr >= 0i32 { bits } else { def_bits }
+}
+
+priv fn pv_to_boolean_val(mut s: PropsysCoreState, pv: u64) -> (i32, i32) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if pv == 0u64 { return (E_INVALIDARG, FALSE_BOOL) }
+    let vt = pv_vt(pv)
+    if (vt & (VT_VECTOR | VT_ARRAY)) != 0u16 {
+        let (shr, raw) = coll_single(mut s, pv)
+        if shr < 0i32 { return (shr, FALSE_BOOL) }
+        let tmp = alloc_temp(mut s, PROPVARIANT_SIZE)
+        if tmp == 0u64 {
+            clear_raw_pv(mut s, raw)
+            return (E_OUTOFMEMORY, FALSE_BOOL)
+        }
+        write_raw_pv(tmp, raw)
+        let r = pv_to_boolean_val(mut s, tmp)
+        let _ = PropsysCoreHost.prop_variant_clear(tmp)
+        free_temp(mut s, tmp)
+        return r
+    }
+    if vt == VT_BOOL {
+        let b = u16_to_i16(guest_rd_u16(pv + 8u64) ?? 0u16)
+        return (S_OK, if b == VARIANT_TRUE { TRUE_BOOL } else { FALSE_BOOL })
+    }
+    if vt == VT_UI8 {
+        let u = guest_rd_u64(pv + 8u64) ?? 0u64
+        return (S_OK, if u != 0u64 { TRUE_BOOL } else { FALSE_BOOL })
+    }
+    if vt == VT_R4 || vt == VT_R8 {
+        let (hr, d) = pv_to_double_val(mut s, pv)
+        if hr < 0i32 { return (hr, FALSE_BOOL) }
+        if !std.f64.is_finite(d) { return (HRESULT_ARITHMETIC_OVERFLOW, FALSE_BOOL) }
+        return (S_OK, if d != 0.0f64 { TRUE_BOOL } else { FALSE_BOOL })
+    }
+    if vt == VT_LPWSTR || vt == VT_BSTR {
+        let p = guest_rd_u64(pv + 8u64) ?? 0u64
+        if p == 0u64 { return (DISP_E_TYPEMISMATCH, FALSE_BOOL) }
+        let text = read_wide_z_str_lossy(p)
+        if eq_ignore_ascii_case(text, "true") || text == "#TRUE#" { return (S_OK, TRUE_BOOL) }
+        if eq_ignore_ascii_case(text, "false") || text == "#FALSE#" { return (S_OK, FALSE_BOOL) }
+    } else if vt == VT_LPSTR {
+        let p = guest_rd_u64(pv + 8u64) ?? 0u64
+        if p == 0u64 { return (DISP_E_TYPEMISMATCH, FALSE_BOOL) }
+        let raw = read_ansi_z_bytes(p)
+        let text = (try std.text.from_utf8_slice(raw.view_of())).ok() ?? ""
+        if eq_ignore_ascii_case(text, "true") || text == "#TRUE#" { return (S_OK, TRUE_BOOL) }
+        if eq_ignore_ascii_case(text, "false") || text == "#FALSE#" { return (S_OK, FALSE_BOOL) }
+    }
+    let (hr, v) = propvar_convert_number(mut s, pv, 64u32, true)
+    if hr >= 0i32 { (S_OK, if !sm_is_zero(v) { TRUE_BOOL } else { FALSE_BOOL }) } else { (hr, FALSE_BOOL) }
+}
+
+priv fn pv_to_boolean_default(mut s: PropsysCoreState, pv: u64, def: i32) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if pv == 0u64 || pv_vt(pv) == VT_EMPTY { return def }
+    let (hr, v) = pv_to_boolean_val(mut s, pv)
+    if hr >= 0i32 { v } else { def }
+}
+
+priv fn pv_to_string_alloc(mut s: PropsysCoreState, pv: u64, ret: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if ret == 0u64 { return E_POINTER }
+    write_null_out(ret)
+    if pv == 0u64 { return E_INVALIDARG }
+    let vt = pv_vt(pv)
+    if (vt & (VT_VECTOR | VT_ARRAY)) != 0u16 {
+        return coll_format(mut s, pv, ret)
+    }
+    if vt == VT_DATE || vt == VT_FILETIME {
+        let tmp = alloc_temp(mut s, PROPVARIANT_SIZE)
+        if tmp == 0u64 { return E_OUTOFMEMORY }
+        let hr = pv_change_type(mut s, tmp, pv, 0i32, VT_LPWSTR)
+        if hr >= 0i32 {
+            let p = guest_rd_u64(tmp + 8u64) ?? 0u64
+            let _ = guest_wr_u64(ret, p)
+        }
+        free_temp(mut s, tmp)
+        return hr
+    }
+    if vt == VT_EMPTY || vt == VT_NULL {
+        let mem = alloc_cotask_wide("")
+        if mem == 0u64 { return E_OUTOFMEMORY }
+        let _ = guest_wr_u64(ret, mem)
+        return S_OK
+    }
+    if vt == VT_LPSTR {
+        let p = guest_rd_u64(pv + 8u64) ?? 0u64
+        if p == 0u64 { return S_OK }
+        let (hr, units) = decode_ansi_guest(p)
+        if hr < 0i32 { return hr }
+        let mem = alloc_cotask_wide_units(units.view_of())
+        if mem == 0u64 { return E_OUTOFMEMORY }
+        let _ = guest_wr_u64(ret, mem)
+        return S_OK
+    }
+    if vt == VT_LPWSTR || vt == VT_BSTR {
+        let p = guest_rd_u64(pv + 8u64) ?? 0u64
+        if p == 0u64 { return S_OK }
+        let units = read_wide_z_units(p)
+        let mem = alloc_cotask_wide_units(units.view_of())
+        if mem == 0u64 { return E_OUTOFMEMORY }
+        let _ = guest_wr_u64(ret, mem)
+        return S_OK
+    }
+    if vt == VT_CLSID {
+        let p = guest_rd_u64(pv + 8u64) ?? 0u64
+        if p == 0u64 { return S_OK }
+        let .Some(g) = read_guid(p) else { return E_INVALIDARG }
+        let mem = alloc_cotask_guid_str(g)
+        if mem == 0u64 { return E_OUTOFMEMORY }
+        let _ = guest_wr_u64(ret, mem)
+        return S_OK
+    }
+    let text_opt: Option<str> = match vt {
+        VT_I1 => .Some(std.text.show(u8_to_i8(guest_rd_u8(pv + 8u64) ?? 0u8).to_i64()))
+        VT_I2 => .Some(std.text.show(u16_to_i16(guest_rd_u16(pv + 8u64) ?? 0u16).to_i64()))
+        VT_I4 => .Some(std.text.show((guest_rd_u32(pv + 8u64) ?? 0u32).cast_signed().to_i64()))
+        VT_I8 => .Some(std.text.show((guest_rd_u64(pv + 8u64) ?? 0u64).cast_signed()))
+        VT_UI1 => .Some(std.text.show((guest_rd_u8(pv + 8u64) ?? 0u8).to_u64()))
+        VT_UI2 => .Some(std.text.show((guest_rd_u16(pv + 8u64) ?? 0u16).to_u64()))
+        VT_UI4 => .Some(std.text.show((guest_rd_u32(pv + 8u64) ?? 0u32).to_u64()))
+        VT_UI8 => .Some(std.text.show(guest_rd_u64(pv + 8u64) ?? 0u64))
+        VT_R4 => .Some(std.text.show(guest_rd_f32(pv + 8u64) ?? 0.0f32))
+        VT_R8 => .Some(std.text.show(guest_rd_f64(pv + 8u64) ?? 0.0f64))
+        VT_BOOL => {
+            let b = u16_to_i16(guest_rd_u16(pv + 8u64) ?? 0u16)
+            .Some(if b != 0i16 { "-1" } else { "0" })
+        }
+        _ => .None
+    }
+    let .Some(text) = text_opt else { return E_FAIL }
+    let mem = alloc_cotask_wide(text)
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(ret, mem)
+    S_OK
+}
+
+priv fn pv_to_string_default(mut s: PropsysCoreState, pv: u64, def: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if pv == 0u64 { return def }
+    let vt = pv_vt(pv)
+    if vt == VT_BSTR {
+        let p = guest_rd_u64(pv + 8u64) ?? 0u64
+        return if p == 0u64 { ensure_empty_wstr_va(mut s) } else { p }
+    }
+    if vt == VT_LPWSTR {
+        let p = guest_rd_u64(pv + 8u64) ?? 0u64
+        if p != 0u64 { return p }
+    }
+    def
+}
+
+priv fn pv_to_bstr(mut s: PropsysCoreState, pv: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    let ptr_out = alloc_temp(mut s, 8u64)
+    if ptr_out == 0u64 { return E_OUTOFMEMORY }
+    let hr = pv_to_string_alloc(mut s, pv, ptr_out)
+    let wide = guest_rd_u64(ptr_out) ?? 0u64
+    free_temp(mut s, ptr_out)
+    if hr < 0i32 { return hr }
+    let bstr = if wide == 0u64 {
+        PropsysCoreHost.bstr_alloc_len(0u64, 0u32)
+    } else {
+        let units = read_wide_z_units(wide)
+        PropsysCoreHost.task_mem_free(wide)
+        alloc_bstr_from_units(mut s, units.view_of())
+    }
+    if bstr == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(out_va, bstr)
+    S_OK
+}
+
+priv fn pv_to_guid(pv: u64, out_guid: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if pv == 0u64 || out_guid == 0u64 { return E_INVALIDARG }
+    let _ = guest_zero(out_guid, 16u64)
+    let vt = pv_vt(pv)
+    if vt == VT_CLSID {
+        let p = guest_rd_u64(pv + 8u64) ?? 0u64
+        if p == 0u64 { return E_INVALIDARG }
+        let _ = guest_copy(out_guid, p, 16u64)
+        return S_OK
+    }
+    if vt == (VT_ARRAY | VT_UI1) {
+        if coll_element_count(pv, false) != 16u32 { return E_INVALIDARG }
+        return coll_variant_to_buffer(pv, out_guid, 16u32)
+    }
+    if vt == VT_BSTR || vt == VT_LPWSTR {
+        let p = guest_rd_u64(pv + 8u64) ?? 0u64
+        if p == 0u64 { return E_INVALIDARG }
+        if vt == VT_BSTR && (PropsysCoreHost.bstr_byte_len(p) / 2u32).to_u64() != GUID_STR_LEN {
+            return E_INVALIDARG
+        }
+        let units = read_wide_z_units(p)
+        if units.len() != GUID_STR_LEN { return E_INVALIDARG }
+        let .Some(g) = parse_braced_guid_u16(units.view_of()) else { return E_INVALIDARG }
+        write_guid(out_guid, g)
+        return S_OK
+    }
+    E_NOTIMPL
+}
+
+priv fn pv_to_buffer(pv: u64, ret: u64, cb: u32) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if pv == 0u64 || (cb > 0u32 && ret == 0u64) { return E_INVALIDARG }
+    let vt = pv_vt(pv)
+    if vt == VT_BLOB || vt == (VT_VECTOR | VT_UI1) {
+        let count = guest_rd_u32(pv + 8u64) ?? 0u32
+        let data = guest_rd_u64(pv + 16u64) ?? 0u64
+        if cb > count || (cb != 0u32 && data == 0u64) { return E_FAIL }
+        if cb != 0u32 {
+            let _ = guest_copy(ret, data, cb.to_u64())
+        }
+        return S_OK
+    }
+    if vt == (VT_ARRAY | VT_UI1) {
+        return coll_variant_to_buffer(pv, ret, cb)
+    }
+    E_INVALIDARG
+}
+
+priv fn pv_to_filetime(mut s: PropsysCoreState, pv: u64, flags: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if pv == 0u64 || out_va == 0u64 { return E_INVALIDARG }
+    let vt = pv_vt(pv)
+    if vt == VT_FILETIME {
+        let ticks = guest_rd_u64(pv + 8u64) ?? 0u64
+        return filetime_out(ticks, flags, out_va)
+    }
+    if vt == VT_DATE {
+        return var_to_filetime(mut s, pv, flags, out_va)
+    }
+    E_INVALIDARG
+}
+
+// ---------------------------------------------------------------------------
+// InitPropVariantFrom* & InitVariantFrom*
+// ---------------------------------------------------------------------------
+
+priv fn init_pv_scalar_u16(vt: u16, val: u16, pv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pv == 0u64 { return E_POINTER }
+    pv_init(pv)
+    pv_set_vt(pv, vt)
+    let _ = guest_wr_u16(pv + 8u64, val)
+    S_OK
+}
+
+priv fn init_pv_scalar_u32(vt: u16, val: u32, pv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pv == 0u64 { return E_POINTER }
+    pv_init(pv)
+    pv_set_vt(pv, vt)
+    let _ = guest_wr_u32(pv + 8u64, val)
+    S_OK
+}
+
+priv fn init_pv_scalar_u64(vt: u16, val: u64, pv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pv == 0u64 { return E_POINTER }
+    pv_init(pv)
+    pv_set_vt(pv, vt)
+    let _ = guest_wr_u64(pv + 8u64, val)
+    S_OK
+}
+
+priv fn init_pv_from_boolean(f_val: i32, pv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let b = if f_val != FALSE_BOOL { VARIANT_TRUE } else { VARIANT_FALSE }
+    init_pv_scalar_u16(VT_BOOL, i16_to_u16(b), pv)
+}
+
+priv fn init_pv_from_clsid(clsid_va: u64, pv: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if clsid_va == 0u64 || pv == 0u64 { return E_INVALIDARG }
+    pv_init(pv)
+    let mem = PropsysCoreHost.task_mem_alloc(16u64)
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_copy(mem, clsid_va, 16u64)
+    pv_set_vt(pv, VT_CLSID)
+    let _ = guest_wr_u64(pv + 8u64, mem)
+    S_OK
+}
+
+priv fn init_pv_from_guid_as_string(guid_va: u64, pv: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if pv == 0u64 { return E_POINTER }
+    if guid_va == 0u64 { return E_FAIL }
+    pv_init(pv)
+    let .Some(g) = read_guid(guid_va) else { return E_FAIL }
+    let mem = alloc_cotask_guid_str(g)
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    pv_set_vt(pv, VT_LPWSTR)
+    let _ = guest_wr_u64(pv + 8u64, mem)
+    S_OK
+}
+
+priv fn init_pv_from_buffer(src_va: u64, cb: u32, pv: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if pv == 0u64 || (cb > 0u32 && src_va == 0u64) { return E_INVALIDARG }
+    pv_init(pv)
+    let alloc_len = if cb == 0u32 { 1u64 } else { cb.to_u64() }
+    let mem = PropsysCoreHost.task_mem_alloc(alloc_len)
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    if cb > 0u32 {
+        let _ = guest_copy(mem, src_va, cb.to_u64())
+    }
+    pv_set_vt(pv, VT_VECTOR | VT_UI1)
+    let _ = guest_wr_u32(pv + 8u64, cb)
+    let _ = guest_wr_u64(pv + 16u64, mem)
+    S_OK
+}
+
+priv fn init_pv_from_string_vector(strs_va: u64, count: u32, pv: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if pv == 0u64 { return E_INVALIDARG }
+    pv_init(pv)
+    if count != 0u32 && strs_va == 0u64 { return E_INVALIDARG }
+    let alloc_count = if count == 0u32 { 1u32 } else { count }
+    let .Some(bytes) = checked_mul32(alloc_count, 8u32) else { return HRESULT_ARITHMETIC_OVERFLOW }
+    let arr = PropsysCoreHost.task_mem_alloc(bytes.to_u64())
+    if arr == 0u64 { return E_OUTOFMEMORY }
+    pv_set_vt(pv, VT_VECTOR | VT_LPWSTR)
+    let _ = guest_wr_u32(pv + 8u64, 0u32)
+    let _ = guest_wr_u64(pv + 16u64, arr)
+    for i in 0u64..count.to_u64() {
+        let src = guest_rd_u64(strs_va + i * 8u64) ?? 0u64
+        let units = read_wide_z_units(src)
+        let mem = alloc_cotask_wide_units(units.view_of())
+        if mem == 0u64 {
+            let _ = PropsysCoreHost.prop_variant_clear(pv)
+            return E_OUTOFMEMORY
+        }
+        let _ = guest_wr_u64(arr + i * 8u64, mem)
+        let _ = guest_wr_u32(pv + 8u64, (i + 1u64).to_u32())
+    }
+    S_OK
+}
+
+priv fn init_pv_from_filetime(ft_va: u64, pv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ft_va == 0u64 || pv == 0u64 { return E_INVALIDARG }
+    pv_init(pv)
+    pv_set_vt(pv, VT_FILETIME)
+    let _ = guest_copy(pv + 8u64, ft_va, 8u64)
+    S_OK
+}
+
+priv fn init_var_from_guid_as_string(mut s: PropsysCoreState, guid_va: u64, pvar: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if pvar == 0u64 { return E_POINTER }
+    if guid_va == 0u64 { return E_FAIL }
+    pv_init(pvar)
+    let .Some(g) = read_guid(guid_va) else { return E_FAIL }
+    let units = str_to_wide_units(format_guid_braced(g))
+    let bstr = alloc_bstr_from_units(mut s, units.view_of())
+    if bstr == 0u64 { return E_OUTOFMEMORY }
+    pv_set_vt(pvar, VT_BSTR)
+    let _ = guest_wr_u64(pvar + 8u64, bstr)
+    S_OK
+}
+
+priv fn init_var_from_buffer(src_va: u64, cb: u32, pvar: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if pvar == 0u64 || (cb > 0u32 && src_va == 0u64) { return E_INVALIDARG }
+    pv_init(pvar)
+    let psa = PropsysCoreHost.safearray_create_vector(VT_UI1, 0i32, cb)
+    if psa == 0u64 { return E_OUTOFMEMORY }
+    let acc = PropsysCoreHost.safearray_access_data(psa)
+    if acc.hr < 0i32 {
+        let _ = PropsysCoreHost.safearray_destroy(psa)
+        return acc.hr
+    }
+    if cb > 0u32 {
+        let _ = guest_copy(acc.ptr, src_va, cb.to_u64())
+    }
+    let uhr = PropsysCoreHost.safearray_unaccess_data(psa)
+    if uhr < 0i32 {
+        let _ = PropsysCoreHost.safearray_destroy(psa)
+        return uhr
+    }
+    pv_set_vt(pvar, VT_ARRAY | VT_UI1)
+    let _ = guest_wr_u64(pvar + 8u64, psa)
+    S_OK
+}
+
+priv fn init_var_from_filetime(ft_va: u64, pvar: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ft_va == 0u64 || pvar == 0u64 { return E_INVALIDARG }
+    pv_init(pvar)
+    let ticks = guest_rd_u64(ft_va) ?? 0u64
+    let .Some(st) = filetime_to_systemtime(ticks) else { return E_INVALIDARG }
+    let .Some(vtime) = systemtime_to_variant_time(st) else { return E_INVALIDARG }
+    pv_set_vt(pvar, VT_DATE)
+    let _ = guest_wr_f64(pvar + 8u64, vtime)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// PropVariantChangeType, PropVariantCompare / Ex, Variant helpers
+// ---------------------------------------------------------------------------
+
+priv fn pv_change_type(
+    mut s: PropsysCoreState,
+    dst: u64,
+    src: u64,
+    flags: i32,
+    vt: u16,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if dst == 0u64 || src == 0u64 || dst == src { return E_INVALIDARG }
+    let src_vt = pv_vt(src)
+    pv_init(dst)
+    if (flags & (-1i32 ^ 0x1Fi32)) != 0i32 { return E_INVALIDARG }
+    if vt == src_vt {
+        return PropsysCoreHost.prop_variant_copy(dst, src)
+    }
+    if coercion_special(mut s, dst, src, flags, vt) is .Some(hr) {
+        return hr
+    }
+    if vt == VT_EMPTY { return S_OK }
+    if vt == VT_I1 {
+        let (hr, v) = propvar_convert_number(mut s, src, 8u32, true)
+        if hr >= 0i32 {
+            pv_set_vt(dst, VT_I1)
+            let _ = guest_wr_u8(dst + 8u64, i8_to_u8(sm_to_i64(v).to_i8()))
+        }
+        return hr
+    }
+    if vt == VT_UI1 {
+        let (hr, v) = propvar_convert_number(mut s, src, 8u32, false)
+        if hr >= 0i32 {
+            pv_set_vt(dst, VT_UI1)
+            let _ = guest_wr_u8(dst + 8u64, v.mag.to_u8())
+        }
+        return hr
+    }
+    if vt == VT_I2 {
+        let (hr, v) = propvar_convert_number(mut s, src, 16u32, true)
+        if hr >= 0i32 { return init_pv_scalar_u16(VT_I2, i16_to_u16(sm_to_i64(v).to_i16()), dst) }
+        return hr
+    }
+    if vt == VT_UI2 {
+        let (hr, v) = propvar_convert_number(mut s, src, 16u32, false)
+        if hr >= 0i32 { return init_pv_scalar_u16(VT_UI2, v.mag.to_u16(), dst) }
+        return hr
+    }
+    if vt == VT_I4 {
+        let (hr, v) = propvar_convert_number(mut s, src, 32u32, true)
+        if hr >= 0i32 { return init_pv_scalar_u32(VT_I4, sm_to_i64(v).to_i32().cast_unsigned(), dst) }
+        return hr
+    }
+    if vt == VT_UI4 {
+        let (hr, v) = propvar_convert_number(mut s, src, 32u32, false)
+        if hr >= 0i32 { return init_pv_scalar_u32(VT_UI4, v.mag.to_u32(), dst) }
+        return hr
+    }
+    if vt == VT_I8 {
+        let (hr, v) = propvar_convert_number(mut s, src, 64u32, true)
+        if hr >= 0i32 { return init_pv_scalar_u64(VT_I8, sm_to_i64(v).cast_unsigned(), dst) }
+        return hr
+    }
+    if vt == VT_UI8 {
+        let (hr, v) = propvar_convert_number(mut s, src, 64u32, false)
+        if hr >= 0i32 { return init_pv_scalar_u64(VT_UI8, v.mag, dst) }
+        return hr
+    }
+    if vt == VT_R4 {
+        let (hr, d) = pv_to_double_val(mut s, src)
+        if hr >= 0i32 {
+            if std.f64.is_finite(d) && std.f64.abs(d) > 3.4028234663852886e38f64 {
+                return HRESULT_ARITHMETIC_OVERFLOW
+            }
+            pv_set_vt(dst, VT_R4)
+            let _ = guest_wr_f32(dst + 8u64, d.to_f32())
+        }
+        return hr
+    }
+    if vt == VT_R8 {
+        let (hr, d) = pv_to_double_val(mut s, src)
+        if hr >= 0i32 {
+            pv_set_vt(dst, VT_R8)
+            let _ = guest_wr_f64(dst + 8u64, d)
+        }
+        return hr
+    }
+    if vt == VT_BOOL {
+        let (hr, b) = pv_to_boolean_val(mut s, src)
+        if hr >= 0i32 { return init_pv_from_boolean(b, dst) }
+        return hr
+    }
+    if vt == VT_LPWSTR {
+        let hr = pv_to_string_alloc(mut s, src, dst + 8u64)
+        if hr >= 0i32 { pv_set_vt(dst, VT_LPWSTR) }
+        return hr
+    }
+    if vt == VT_BSTR {
+        let hr = pv_to_bstr(mut s, src, dst + 8u64)
+        if hr >= 0i32 { pv_set_vt(dst, VT_BSTR) }
+        return hr
+    }
+    if vt == VT_LPSTR {
+        return coercion_narrow(mut s, dst, src)
+    }
+    if vt == VT_CLSID {
+        let gtmp = alloc_temp(mut s, 16u64)
+        if gtmp == 0u64 { return E_OUTOFMEMORY }
+        let hr = pv_to_guid(src, gtmp)
+        let r = if hr >= 0i32 { init_pv_from_clsid(gtmp, dst) } else { hr }
+        free_temp(mut s, gtmp)
+        return r
+    }
+    E_FAIL
+}
+
+priv fn pv_is_empty_or_null(pv: u64) -> bool needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if pv == 0u64 { return true }
+    let vt = pv_vt(pv)
+    if vt == VT_EMPTY || vt == VT_NULL { return true }
+    if vt == VT_CLSID {
+        return (guest_rd_u64(pv + 8u64) ?? 0u64) == 0u64
+    }
+    if (vt & (0xFFFFu16 ^ VT_TYPEMASK)) == VT_ARRAY {
+        let psa = guest_rd_u64(pv + 8u64) ?? 0u64
+        if psa == 0u64 { return true }
+        let dims = PropsysCoreHost.safearray_get_dim(psa)
+        for i in 0u64..dims.to_u64() {
+            if (guest_rd_u32(psa + 24u64 + i * 8u64) ?? 0u32) != 0u32 {
+                return false
+            }
+        }
+        return true
+    }
+    if (vt & VT_VECTOR) != 0u16 {
+        return (guest_rd_u32(pv + 8u64) ?? 0u32) == 0u32
+    }
+    false
+}
+
+priv fn pv_compare_ex(
+    mut s: PropsysCoreState,
+    pv1: u64,
+    pv2_in: u64,
+    unit: i32,
+    flags: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let empty_gt = (flags & PVCF_TREATEMPTYASGREATERTHAN) != 0i32
+    if pv_is_empty_or_null(pv1) {
+        if pv_is_empty_or_null(pv2_in) { return 0i32 }
+        return if empty_gt { 1i32 } else { -1i32 }
+    }
+    if pv_is_empty_or_null(pv2_in) {
+        return if empty_gt { -1i32 } else { 1i32 }
+    }
+    let vt1 = pv_vt(pv1)
+    let vt2 = pv_vt(pv2_in)
+    let owned_tmp = 0u64
+    let pv2 = pv2_in
+    if vt1 != vt2 {
+        owned_tmp = alloc_temp(mut s, PROPVARIANT_SIZE)
+        if owned_tmp == 0u64 { return -1i32 }
+        if pv_change_type(mut s, owned_tmp, pv2_in, 0i32, vt1) < 0i32 {
+            free_temp(mut s, owned_tmp)
+            return -1i32
+        }
+        pv2 = owned_tmp
+    }
+    let res = if vt1 == VT_I1 {
+        let a = u8_to_i8(guest_rd_u8(pv1 + 8u64) ?? 0u8)
+        let b = u8_to_i8(guest_rd_u8(pv2 + 8u64) ?? 0u8)
+        if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+    } else if vt1 == VT_UI1 {
+        let a = guest_rd_u8(pv1 + 8u64) ?? 0u8
+        let b = guest_rd_u8(pv2 + 8u64) ?? 0u8
+        if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+    } else if vt1 == VT_I2 {
+        let a = u16_to_i16(guest_rd_u16(pv1 + 8u64) ?? 0u16)
+        let b = u16_to_i16(guest_rd_u16(pv2 + 8u64) ?? 0u16)
+        if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+    } else if vt1 == VT_UI2 {
+        let a = guest_rd_u16(pv1 + 8u64) ?? 0u16
+        let b = guest_rd_u16(pv2 + 8u64) ?? 0u16
+        if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+    } else if vt1 == VT_I4 {
+        let a = (guest_rd_u32(pv1 + 8u64) ?? 0u32).cast_signed()
+        let b = (guest_rd_u32(pv2 + 8u64) ?? 0u32).cast_signed()
+        if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+    } else if vt1 == VT_UI4 {
+        let a = guest_rd_u32(pv1 + 8u64) ?? 0u32
+        let b = guest_rd_u32(pv2 + 8u64) ?? 0u32
+        if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+    } else if vt1 == VT_I8 {
+        let a = (guest_rd_u64(pv1 + 8u64) ?? 0u64).cast_signed()
+        let b = (guest_rd_u64(pv2 + 8u64) ?? 0u64).cast_signed()
+        if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+    } else if vt1 == VT_DATE || (vt1 == VT_FILETIME && unit >= 1i32 && unit <= 6i32) {
+        coercion_compare_dates(pv1, pv2, unit)
+    } else if vt1 == VT_UI8 || vt1 == VT_FILETIME {
+        let a = guest_rd_u64(pv1 + 8u64) ?? 0u64
+        let b = guest_rd_u64(pv2 + 8u64) ?? 0u64
+        if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+    } else if vt1 == VT_BOOL {
+        let a = (guest_rd_u16(pv1 + 8u64) ?? 0u16) != 0u16
+        let b = (guest_rd_u16(pv2 + 8u64) ?? 0u16) != 0u16
+        if a == b { 0i32 } else if a { 1i32 } else { -1i32 }
+    } else if vt1 == VT_R4 {
+        let a = guest_rd_f32(pv1 + 8u64) ?? 0.0f32
+        let b = guest_rd_f32(pv2 + 8u64) ?? 0.0f32
+        if a > b { 1i32 } else if a < b { -1i32 } else { 0i32 }
+    } else if vt1 == VT_R8 {
+        let a = guest_rd_f64(pv1 + 8u64) ?? 0.0f64
+        let b = guest_rd_f64(pv2 + 8u64) ?? 0.0f64
+        if a > b { 1i32 } else if a < b { -1i32 } else { 0i32 }
+    } else if vt1 == VT_BSTR || vt1 == VT_LPWSTR || vt1 == VT_LPSTR {
+        coercion_compare_strings(pv1, pv2, flags)
+    } else if vt1 == VT_CLSID {
+        let p1 = guest_rd_u64(pv1 + 8u64) ?? 0u64
+        let p2 = guest_rd_u64(pv2 + 8u64) ?? 0u64
+        let c = 0i32
+        for i in 0u64..16u64 {
+            let x = guest_rd_u8(p1 + i) ?? 0u8
+            let y = guest_rd_u8(p2 + i) ?? 0u8
+            if x != y {
+                c = if x < y { -1i32 } else { 1i32 }
+                break
+            }
+        }
+        c
+    } else if vt1 == (VT_VECTOR | VT_UI1) {
+        let c1 = (guest_rd_u32(pv1 + 8u64) ?? 0u32).to_u64()
+        let p1 = guest_rd_u64(pv1 + 16u64) ?? 0u64
+        let c2 = (guest_rd_u32(pv2 + 8u64) ?? 0u32).to_u64()
+        let p2 = guest_rd_u64(pv2 + 16u64) ?? 0u64
+        let n1 = if p1 != 0u64 { c1 } else { 0u64 }
+        let n2 = if p2 != 0u64 { c2 } else { 0u64 }
+        let n = if n1 < n2 { n1 } else { n2 }
+        let c = if n1 < n2 { -1i32 } else if n1 > n2 { 1i32 } else { 0i32 }
+        for i in 0u64..n {
+            let x = guest_rd_u8(p1 + i) ?? 0u8
+            let y = guest_rd_u8(p2 + i) ?? 0u8
+            if x != y {
+                c = if x < y { -1i32 } else { 1i32 }
+                break
+            }
+        }
+        c
+    } else if (vt1 & (0xFFFFu16 ^ VT_TYPEMASK)) == VT_VECTOR || (vt1 & (0xFFFFu16 ^ VT_TYPEMASK)) == VT_ARRAY {
+        coll_compare(mut s, pv1, pv2, unit, flags)
+    } else {
+        -1i32
+    }
+    if owned_tmp != 0u64 {
+        let _ = PropsysCoreHost.prop_variant_clear(owned_tmp)
+        free_temp(mut s, owned_tmp)
+    }
+    res
+}
+
+priv fn validate_variant_type(vt: u16) -> i32 {
+    let extra = vt & (VT_VECTOR | VT_ARRAY | VT_BYREF | VT_RESERVED)
+    let base = vt & VT_TYPEMASK
+    if (extra & (VT_VECTOR | VT_RESERVED)) == 0u16
+        && (base < VT_VOID || base == VT_RECORD || base == VT_CLSID)
+        && !((extra & (VT_BYREF | VT_ARRAY)) != 0u16 && base <= VT_NULL)
+        && base != 15u16
+    {
+        S_OK
+    } else {
+        DISP_E_BADVARTYPE
+    }
+}
+
+priv fn var_to_guid(pvar: u64, out_guid: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if pvar == 0u64 || out_guid == 0u64 { return E_INVALIDARG }
+    if pv_vt(pvar) != VT_BSTR { return E_NOTIMPL }
+    let bstr = guest_rd_u64(pvar + 8u64) ?? 0u64
+    if bstr == 0u64 { return E_FAIL }
+    let len = (PropsysCoreHost.bstr_byte_len(bstr) / 2u32).to_u64()
+    if len != GUID_STR_LEN { return E_FAIL }
+    let units = read_wide_slice(bstr, len)
+    let .Some(g) = parse_braced_guid_u16(units.view_of()) else { return E_FAIL }
+    write_guid(out_guid, g)
+    S_OK
+}
+
+priv fn var_to_string(mut s: PropsysCoreState, var_va: u64, ret: u64, cch: u32) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if ret == 0u64 { return E_INVALIDARG }
+    let _ = guest_wr_u16(ret, 0u16)
+    if cch == 0u32 { return E_INVALIDARG }
+    let ptr_out = alloc_temp(mut s, 8u64)
+    if ptr_out == 0u64 { return E_OUTOFMEMORY }
+    let hr = var_to_string_alloc(mut s, var_va, ptr_out)
+    let text_va = guest_rd_u64(ptr_out) ?? 0u64
+    free_temp(mut s, ptr_out)
+    if hr < 0i32 { return hr }
+    let len = wcslen_guest(text_va)
+    let out_hr = if len >= cch.to_u64() {
+        STRSAFE_E_INSUFFICIENT_BUFFER
+    } else {
+        let _ = guest_copy(ret, text_va, 2u64 * (len + 1u64))
+        S_OK
+    }
+    if text_va != 0u64 { PropsysCoreHost.task_mem_free(text_va) }
+    out_hr
+}
+
+priv fn var_to_string_default(mut s: PropsysCoreState, var_va: u64, def: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if var_va == 0u64 { return def }
+    let p = var_va
+    if pv_vt(p) == (VT_BYREF | VT_VARIANT) {
+        p = guest_rd_u64(p + 8u64) ?? 0u64
+        if p == 0u64 { return def }
+    }
+    let vt = pv_vt(p)
+    if vt == VT_BSTR {
+        let b = guest_rd_u64(p + 8u64) ?? 0u64
+        return if b == 0u64 { ensure_empty_wstr_va(mut s) } else { b }
+    }
+    if vt == (VT_BYREF | VT_BSTR) {
+        let pb = guest_rd_u64(p + 8u64) ?? 0u64
+        if pb != 0u64 {
+            let b = guest_rd_u64(pb) ?? 0u64
+            return if b == 0u64 { ensure_empty_wstr_va(mut s) } else { b }
+        }
+    }
+    def
+}

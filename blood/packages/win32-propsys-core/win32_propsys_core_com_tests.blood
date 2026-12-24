@@ -1,0 +1,583 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// COM object, SPS1 serialization/persistence, `IPropertySystem`,
+/// `IPropertyDescription` (+ extensions), schema registration, canonical
+/// coercion, display formatting, `IPropertyChange[Array]`, handlers, `#417`,
+/// retail ordinals `#402`–`#422`, and 110/110 dispatch sweep tests for
+/// `win32_propsys_core` (slot `0x5D`).
+namespace win32_propsys_core
+
+// ---------------------------------------------------------------------------
+// 3. DllGetClassObject, InMemoryPropertyStore (6 interfaces) & SPS1 storage
+// ---------------------------------------------------------------------------
+
+test "propsys_core class factory memory store and sps1 persistence" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (mem, mem_len) = t_vm_alloc(65_536u64)
+        defer t_vm_free(mem, mem_len)
+        let (heap, heap_len) = t_vm_alloc(262_144u64)
+        defer t_vm_free(heap, heap_len)
+        let mh = th_new(heap, heap_len)
+        th_init_vtables(mh)
+        let mref = th_share(mh)
+        defer th_drop(move mh)
+        provide { TestHost(move mref) } {
+            let st = new()
+            defer st.destroy_with_host()
+
+            assert low_i32(t_call(mut st, "DllCanUnloadNow", 0u64, 0u64, 0u64, 0u64).rax) == S_FALSE
+
+            // Unknown CLSID -> CLASS_E_CLASSNOTAVAILABLE.
+            let g0 = mem
+            let g1 = mem + 32u64
+            let ppv = mem + 64u64
+            write_guid(g0, IID_IUNKNOWN)
+            write_guid(g1, IID_ICLASSFACTORY)
+            assert low_i32(t_call(mut st, "DllGetClassObject", g0, g1, ppv, 0u64).rax) == CLASS_E_CLASSNOTAVAILABLE
+
+            // CLSID_PSFactoryBuffer delegates to host hook.
+            write_guid(g0, CLSID_PS_FACTORY_BUFFER)
+            assert low_i32(t_call(mut st, "DllGetClassObject", g0, g1, ppv, 0u64).rax) == S_OK
+            assert std.sync.Shared.with_mutex(mh.inner) { d => d.proxy_calls } == 1u64
+
+            // CLSID_InMemoryPropertyStore -> IClassFactory -> IPropertyStoreCache.
+            write_guid(g0, CLSID_IN_MEMORY_PROPERTY_STORE)
+            assert low_i32(t_call(mut st, "DllGetClassObject", g0, g1, ppv, 0u64).rax) == S_OK
+            let cf = guest_rd_u64(ppv) ?? 0u64
+            assert cf != 0u64
+            write_guid(g1, IID_IPROPERTYSTORECACHE)
+            assert low_i32(t_com(mut st, cf, 3u64, 0u64, g1, ppv, 0u64)) == S_OK
+            let store = guest_rd_u64(ppv) ?? 0u64
+            assert store != 0u64
+            assert low_i32(t_com(mut st, cf, 4u64, 1u64, 0u64, 0u64, 0u64)) == S_OK // LockServer
+            let _ = t_com(mut st, cf, 2u64, 0u64, 0u64, 0u64, 0u64)
+
+            // Reject FMTID_NAMED_PROPERTIES in numeric IPropertyStore.
+            let pk_bad = mem + 101u64
+            let pv = mem + 201u64
+            write_pkey(pk_bad, PropertyKey { fmtid: FMTID_NAMED_PROPERTIES, pid: 2u32 })
+            assert low_i32(t_call(mut st, "InitPropVariantFromInt32", 99u64, pv, 0u64, 0u64).rax) == S_OK
+            assert low_i32(t_com(mut st, store, 6u64, pk_bad, pv, 0u64, 0u64)) == E_FAIL
+
+            // Set/Get numeric property + cache state.
+            let pk = mem + 133u64 // unaligned +1
+            write_pkey(pk, PropertyKey { fmtid: FMTID_SUMMARY_INFO, pid: 2u32 })
+            let s_title = mem + 300u64
+            t_put_w(s_title, "MyTitle")
+            pv_init(pv)
+            pv_set_vt(pv, VT_LPWSTR)
+            let _ = guest_wr_u64(pv + 8u64, s_title)
+            assert low_i32(t_com(mut st, store, 11u64, pk, pv, PSC_DIRTY.to_u64(), 0u64)) == S_OK // SetValueAndState
+            let cnt_va = mem + 360u64
+            assert low_i32(t_com(mut st, store, 3u64, cnt_va, 0u64, 0u64, 0u64)) == S_OK
+            assert guest_rd_u32(cnt_va) == .Some(1u32)
+            assert low_i32(t_com(mut st, store, 8u64, pk, cnt_va, 0u64, 0u64)) == S_OK // GetState
+            assert guest_rd_u32(cnt_va) == .Some(PSC_DIRTY)
+            assert low_i32(t_com(mut st, store, 7u64, 0u64, 0u64, 0u64, 0u64)) == S_OK // Commit
+
+            // INamedPropertyStore: case-insensitive lookup, preserves original spelling.
+            write_guid(g1, IID_INAMEDPROPERTYSTORE)
+            assert low_i32(t_com(mut st, store, 0u64, g1, ppv, 0u64, 0u64)) == S_OK
+            let named = guest_rd_u64(ppv) ?? 0u64
+            assert named == store + 8u64
+            t_put_w(mem + 400u64, "CamelKey")
+            t_put_w(mem + 440u64, "camelkey")
+            assert low_i32(t_call(mut st, "InitPropVariantFromInt32", 77u64, pv, 0u64, 0u64).rax) == S_OK
+            assert low_i32(t_com(mut st, named, 4u64, mem + 400u64, pv, 0u64, 0u64)) == S_OK
+            let pv_out = mem + 501u64
+            assert low_i32(t_com(mut st, named, 3u64, mem + 440u64, pv_out, 0u64, 0u64)) == S_OK
+            assert guest_rd_u32(pv_out + 8u64) == .Some(77u32)
+            assert low_i32(t_com(mut st, named, 6u64, 0u64, cnt_va, 0u64, 0u64)) == S_OK // GetNameAt
+            assert t_get_w(guest_rd_u64(cnt_va) ?? 0u64) == "CamelKey"
+            let _ = t_com(mut st, named, 2u64, 0u64, 0u64, 0u64, 0u64)
+
+            // IPropertyStoreCapabilities.
+            write_guid(g1, IID_IPROPERTYSTORECAPABILITIES)
+            assert low_i32(t_com(mut st, store, 0u64, g1, ppv, 0u64, 0u64)) == S_OK
+            let caps = guest_rd_u64(ppv) ?? 0u64
+            assert low_i32(t_com(mut st, caps, 3u64, pk, 0u64, 0u64, 0u64)) == S_OK
+            let _ = t_com(mut st, caps, 2u64, 0u64, 0u64, 0u64, 0u64)
+
+            // IPersistSerializedPropStorage2 + PSGet{Named,}PropertyFromPropertyStorage + #407/#409/#410.
+            write_guid(g1, IID_IPERSISTSERIALIZEDPROPSTORAGE2)
+            assert low_i32(t_com(mut st, store, 0u64, g1, ppv, 0u64, 0u64)) == S_OK
+            let persist = guest_rd_u64(ppv) ?? 0u64
+            let blob_ptr_va = mem + 600u64
+            let blob_len_va = mem + 608u64
+            assert low_i32(t_com(mut st, persist, 5u64, blob_ptr_va, blob_len_va, 0u64, 0u64)) == S_OK
+            let bptr = guest_rd_u64(blob_ptr_va) ?? 0u64
+            let blen = (guest_rd_u32(blob_len_va) ?? 0u32).to_u64()
+            assert bptr != 0u64 && blen > 0u64
+
+            // Copy to unaligned +1 buffer and query numeric + named (raw SPS1).
+            let raw_bytes = guest_read_bytes(bptr, blen) ?? []
+            let sps_u = mem + 2001u64
+            let _ = guest_write_bytes(sps_u, raw_bytes.view_of())
+            assert low_i32(t_call(mut st, "PSGetPropertyFromPropertyStorage", sps_u, blen, pk, pv_out).rax) == S_OK
+            assert t_get_w(guest_rd_u64(pv_out + 8u64) ?? 0u64) == "MyTitle"
+            assert low_i32(t_call_ord(mut st, 410u16, sps_u, blen, pk, pv_out, 0u64).rax) == S_OK
+            assert t_get_w(guest_rd_u64(pv_out + 8u64) ?? 0u64) == "MyTitle"
+            assert low_i32(t_call(mut st, "PSGetNamedPropertyFromPropertyStorage", sps_u, blen, mem + 440u64, pv_out).rax) == S_OK
+            assert guest_rd_u32(pv_out + 8u64) == .Some(77u32)
+            assert low_i32(t_call_ord(mut st, 409u16, sps_u, blen, mem + 440u64, pv_out, 0u64).rax) == S_OK
+            assert guest_rd_u32(pv_out + 8u64) == .Some(77u32)
+
+            // 4-byte length-prefixed SPS1 accepted too.
+            let sps_lp = mem + 4001u64
+            let _ = guest_wr_u32(sps_lp, blen.to_u32())
+            let _ = guest_write_bytes(sps_lp + 4u64, raw_bytes.view_of())
+            assert low_i32(t_call(mut st, "PSGetPropertyFromPropertyStorage", sps_lp, blen + 4u64, pk, pv_out).rax) == S_OK
+            assert t_get_w(guest_rd_u64(pv_out + 8u64) ?? 0u64) == "MyTitle"
+
+            // #407 CreateMemoryPropertyStoreFromSerialized.
+            let stk = mem + 8000u64
+            let _ = guest_wr_u64(stk, ppv)
+            write_guid(g1, IID_IPROPERTYSTORE)
+            assert low_i32(t_call_ord(mut st, 407u16, sps_u, blen, 0u64, g1, stk).rax) == S_OK
+            let st2 = guest_rd_u64(ppv) ?? 0u64
+            assert st2 != 0u64
+            assert low_i32(t_com(mut st, st2, 5u64, pk, pv_out, 0u64, 0u64)) == S_OK
+            assert t_get_w(guest_rd_u64(pv_out + 8u64) ?? 0u64) == "MyTitle"
+            let _ = t_com(mut st, st2, 2u64, 0u64, 0u64, 0u64, 0u64)
+
+            // IPersistStream save/load & dirty flag.
+            write_guid(g1, IID_IPERSISTSTREAM)
+            assert low_i32(t_com(mut st, store, 0u64, g1, ppv, 0u64, 0u64)) == S_OK
+            let pstm = guest_rd_u64(ppv) ?? 0u64
+            assert low_i32(t_com(mut st, pstm, 4u64, 0u64, 0u64, 0u64, 0u64)) == S_OK // IsDirty
+            let empty_b: [u8; 0] = []
+            let stm = th_make_stream(mh, empty_b)
+            assert low_i32(t_com(mut st, pstm, 6u64, stm, 1u64, 0u64, 0u64)) == S_OK // Save(clear=TRUE)
+            assert low_i32(t_com(mut st, pstm, 4u64, 0u64, 0u64, 0u64, 0u64)) == S_FALSE // now clean
+            let _ = t_com(mut st, stm, 5u64, 0u64, 0u64, 0u64, 0u64) // Seek(0, SET)
+            assert low_i32(t_com(mut st, pstm, 5u64, stm, 0u64, 0u64, 0u64)) == S_OK // Load
+            let _ = t_com(mut st, pstm, 2u64, 0u64, 0u64, 0u64, 0u64)
+
+            // IPropertyBag write/read.
+            write_guid(g1, IID_IPROPERTYBAG)
+            assert low_i32(t_com(mut st, store, 0u64, g1, ppv, 0u64, 0u64)) == S_OK
+            let bag = guest_rd_u64(ppv) ?? 0u64
+            assert low_i32(t_call(mut st, "InitPropVariantFromInt32", 314u64, pv, 0u64, 0u64).rax) == S_OK
+            t_put_w(mem + 700u64, "BagInt")
+            assert low_i32(t_com(mut st, bag, 4u64, mem + 700u64, pv, 0u64, 0u64)) == S_OK
+            pv_init(pv_out)
+            assert low_i32(t_com(mut st, bag, 3u64, mem + 700u64, pv_out, 0u64, 0u64)) == S_OK
+            assert guest_rd_u32(pv_out + 8u64) == .Some(314u32)
+            let _ = t_com(mut st, bag, 2u64, 0u64, 0u64, 0u64, 0u64)
+
+            // PSCreatePropertyStoreFromObject (direct QI).
+            write_guid(g1, IID_IPROPERTYSTORE)
+            assert low_i32(t_call(mut st, "PSCreatePropertyStoreFromObject", store, 0u64, g1, ppv).rax) == S_OK
+            let _ = t_com(mut st, guest_rd_u64(ppv) ?? 0u64, 2u64, 0u64, 0u64, 0u64, 0u64)
+
+            // PSGetPropertyValue / PSSetPropertyValue / PSFormatPropertyValue.
+            assert low_i32(t_call(mut st, "PSGetPropertyDescription", pk, g0, ppv, 0u64).rax) == E_NOINTERFACE // wrong IID check
+            write_guid(g0, IID_IPROPERTYDESCRIPTION)
+            assert low_i32(t_call(mut st, "PSGetPropertyDescription", pk, g0, ppv, 0u64).rax) == S_OK
+            let pd = guest_rd_u64(ppv) ?? 0u64
+            t_put_w(s_title, "UpdatedTitle")
+            pv_init(pv)
+            pv_set_vt(pv, VT_LPWSTR)
+            let _ = guest_wr_u64(pv + 8u64, s_title)
+            assert low_i32(t_call(mut st, "PSSetPropertyValue", store, pd, pv, 0u64).rax) == S_OK
+            assert low_i32(t_call(mut st, "PSGetPropertyValue", store, pd, pv_out, 0u64).rax) == S_OK
+            assert t_get_w(guest_rd_u64(pv_out + 8u64) ?? 0u64) == "UpdatedTitle"
+            assert low_i32(t_call(mut st, "PSFormatPropertyValue", store, pd, 0u64, cnt_va).rax) == S_OK
+            assert t_get_w(guest_rd_u64(cnt_va) ?? 0u64) == "UpdatedTitle"
+            let _ = t_com(mut st, pd, 2u64, 0u64, 0u64, 0u64, 0u64)
+
+            let _ = t_com(mut st, persist, 2u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = t_com(mut st, store, 2u64, 0u64, 0u64, 0u64, 0u64)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Property system, descriptions, schemas, coercion & display formatting
+// ---------------------------------------------------------------------------
+
+test "propsys_core property system schema coercion and display" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (mem, mem_len) = t_vm_alloc(65_536u64)
+        defer t_vm_free(mem, mem_len)
+        let (heap, heap_len) = t_vm_alloc(262_144u64)
+        defer t_vm_free(heap, heap_len)
+        let mh = th_new(heap, heap_len)
+        th_init_vtables(mh)
+        let valid_xml = "<schema xmlns=\"http://schemas.microsoft.com/windows/2006/propertydescription\" schemaVersion=\"1.0\"><propertyDescriptionList publisher=\"TestPub\" product=\"TestProd\"><propertyDescription name=\"Contoso.Mood\" formatID=\"{11111111-2222-3333-4444-555555555555}\" propID=\"100\"><typeInfo type=\"UInt32\"/><labelInfo label=\"Mood\" invitationText=\"Pick mood\"/><aliasInfo sortByAlias=\"System.Title\"/><relatedPropertyInfo><relatedProperty relationshipName=\"System.Related.Test\" propertyName=\"System.Title\"/></relatedPropertyInfo><displayInfo displayType=\"Enumerated\"><enumeratedList><enum value=\"1\" text=\"Happy\"><image res=\"mood.dll,-1\"/></enum><enum value=\"2\" text=\"Calm\"/></enumeratedList></displayInfo></propertyDescription></propertyDescriptionList></schema>"
+        let dup_xml = "<schema xmlns=\"http://schemas.microsoft.com/windows/2006/propertydescription\" schemaVersion=\"1.0\"><propertyDescriptionList publisher=\"TestPub\" product=\"TestProd\"><propertyDescription name=\"Contoso.Mood\" formatID=\"{11111111-2222-3333-4444-555555555556}\" propID=\"101\"><typeInfo type=\"UInt32\"/></propertyDescription><propertyDescription name=\"System.Bad\" formatID=\"{11111111-2222-3333-4444-555555555557}\" propID=\"102\"><typeInfo type=\"UInt32\"/></propertyDescription><propertyDescription name=\"Contoso.Tree\" formatID=\"{11111111-2222-3333-4444-555555555558}\" propID=\"103\"><typeInfo type=\"String\" multipleValues=\"true\" isTreeProperty=\"true\"/></propertyDescription></propertyDescriptionList></schema>"
+        let dtd_xml = "<!DOCTYPE schema><schema xmlns=\"http://schemas.microsoft.com/windows/2006/propertydescription\" schemaVersion=\"1.0\"/>"
+        std.sync.Shared.with_mutex(mh.inner) { mut d =>
+            d.files.insert("c:\\s1.propdesc", std.bytes.of_str(valid_xml))
+            d.files.insert("c:\\s2.propdesc", std.bytes.of_str(dup_xml))
+            d.files.insert("c:\\bad.propdesc", std.bytes.of_str(dtd_xml))
+        }
+        let mref = th_share(mh)
+        defer th_drop(move mh)
+        provide { TestHost(move mref) } {
+            let st = new()
+            defer st.destroy_with_host()
+
+            let g = mem
+            let ppv = mem + 64u64
+            let out = mem + 128u64
+
+            // PSGetPropertySystem & PSGetNameFromPropertyKey.
+            write_guid(g, IID_IPROPERTYSYSTEM)
+            assert low_i32(t_call(mut st, "PSGetPropertySystem", g, ppv, 0u64, 0u64).rax) == S_OK
+            let psys = guest_rd_u64(ppv) ?? 0u64
+            assert psys != 0u64
+
+            let pk_size = mem + 200u64
+            write_pkey(pk_size, PropertyKey { fmtid: FMTID_STORAGE, pid: 12u32 })
+            assert low_i32(t_call(mut st, "PSGetNameFromPropertyKey", pk_size, out, 0u64, 0u64).rax) == S_OK
+            assert t_get_w(guest_rd_u64(out) ?? 0u64) == "System.Size"
+
+            // Schema register / reject DTD / duplicate -> INPLACE_S_TRUNCATED / refresh / unregister.
+            t_put_w(mem + 300u64, "C:\\bad.propdesc")
+            assert low_i32(t_call(mut st, "PSRegisterPropertySchema", mem + 300u64, 0u64, 0u64, 0u64).rax) == HRESULT_ERROR_INVALID_DATA
+            t_put_w(mem + 300u64, "C:\\s1.propdesc")
+            assert low_i32(t_call(mut st, "PSRegisterPropertySchema", mem + 300u64, 0u64, 0u64, 0u64).rax) == S_OK
+            t_put_w(mem + 340u64, "C:\\s2.propdesc")
+            assert low_i32(t_call(mut st, "PSRegisterPropertySchema", mem + 340u64, 0u64, 0u64, 0u64).rax) == INPLACE_S_TRUNCATED
+            assert low_i32(t_call(mut st, "PSRefreshPropertySchema", 0u64, 0u64, 0u64, 0u64).rax) == INPLACE_S_TRUNCATED
+
+            // Custom property description + tear-off extensions & IUnknown identity.
+            t_put_w(mem + 400u64, "Contoso.Mood")
+            write_guid(g, IID_IPROPERTYDESCRIPTION)
+            assert low_i32(t_call(mut st, "PSGetPropertyDescriptionByName", mem + 400u64, g, ppv, 0u64).rax) == S_OK
+            let pd = guest_rd_u64(ppv) ?? 0u64
+            write_guid(g, IID_IPROPERTYDESCRIPTIONSEARCHINFO)
+            assert low_i32(t_com(mut st, pd, 0u64, g, ppv, 0u64, 0u64)) == S_OK
+            assert guest_rd_u64(ppv) == .Some(pd)
+            let _ = t_com(mut st, pd, 2u64, 0u64, 0u64, 0u64, 0u64)
+
+            write_guid(g, IID_IPROPERTYDESCRIPTION2)
+            assert low_i32(t_com(mut st, pd, 0u64, g, ppv, 0u64, 0u64)) == S_OK
+            let pd2 = guest_rd_u64(ppv) ?? 0u64
+            assert pd2 != pd
+            write_guid(g, IID_IUNKNOWN)
+            assert low_i32(t_com(mut st, pd2, 0u64, g, ppv, 0u64, 0u64)) == S_OK
+            assert guest_rd_u64(ppv) == .Some(pd) // COM identity
+            let _ = t_com(mut st, pd, 2u64, 0u64, 0u64, 0u64, 0u64)
+
+            let pv = mem + 500u64
+            pv_init(pv)
+            pv_set_vt(pv, VT_UI4)
+            let _ = guest_wr_u32(pv + 8u64, 1u32)
+            assert low_i32(t_com(mut st, pd2, 24u64, pv, out, 0u64, 0u64)) == S_OK // GetImageReferenceForValue
+            assert t_get_w(guest_rd_u64(out) ?? 0u64) == "mood.dll,-1"
+            let _ = t_com(mut st, pd2, 2u64, 0u64, 0u64, 0u64, 0u64)
+
+            // AliasInfo & RelatedPropertyInfo & EnumTypeList (GetConditionAt -> E_NOTIMPL).
+            write_guid(g, IID_IPROPERTYDESCRIPTIONALIASINFO)
+            assert low_i32(t_com(mut st, pd, 0u64, g, ppv, 0u64, 0u64)) == S_OK
+            let pda = guest_rd_u64(ppv) ?? 0u64
+            write_guid(g, IID_IPROPERTYDESCRIPTION)
+            assert low_i32(t_com(mut st, pda, 24u64, g, ppv, 0u64, 0u64)) == S_OK
+            let _ = t_com(mut st, guest_rd_u64(ppv) ?? 0u64, 2u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = t_com(mut st, pda, 2u64, 0u64, 0u64, 0u64, 0u64)
+
+            write_guid(g, IID_IPROPERTYDESCRIPTIONRELATED)
+            assert low_i32(t_com(mut st, pd, 0u64, g, ppv, 0u64, 0u64)) == S_OK
+            let pdr = guest_rd_u64(ppv) ?? 0u64
+            t_put_w(mem + 550u64, "System.Related.Test")
+            write_guid(g, IID_IPROPERTYDESCRIPTION)
+            assert low_i32(t_com(mut st, pdr, 24u64, mem + 550u64, g, ppv, 0u64)) == S_OK
+            let _ = t_com(mut st, guest_rd_u64(ppv) ?? 0u64, 2u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = t_com(mut st, pdr, 2u64, 0u64, 0u64, 0u64, 0u64)
+
+            write_guid(g, IID_IPROPERTYENUMTYPELIST)
+            assert low_i32(t_com(mut st, pd, 20u64, g, ppv, 0u64, 0u64)) == S_OK
+            let elist = guest_rd_u64(ppv) ?? 0u64
+            assert low_i32(t_com(mut st, elist, 3u64, out, 0u64, 0u64, 0u64)) == S_OK
+            assert guest_rd_u32(out) == .Some(2u32)
+            assert low_i32(t_com(mut st, elist, 5u64, 0u64, g, out, 0u64)) == E_NOTIMPL // GetConditionAt
+            write_guid(g, IID_IPROPERTYENUMTYPE2)
+            assert low_i32(t_com(mut st, elist, 4u64, 0u64, g, ppv, 0u64)) == S_OK
+            let et = guest_rd_u64(ppv) ?? 0u64
+            assert low_i32(t_com(mut st, et, 7u64, out, 0u64, 0u64, 0u64)) == S_OK // GetDisplayText
+            assert t_get_w(guest_rd_u64(out) ?? 0u64) == "Happy"
+            let _ = t_com(mut st, et, 2u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = t_com(mut st, elist, 2u64, 0u64, 0u64, 0u64, 0u64)
+
+            // Display formatting: enum, prefix, edit invitation + readonly, byte size, KB, duration, bitrate, attrs.
+            assert low_i32(t_com(mut st, pd, 22u64, pv, PDFF_PREFIXNAME.to_u64(), out, 0u64)) == S_OK
+            assert t_get_w(guest_rd_u64(out) ?? 0u64) == "Mood: Happy"
+            pv_init(pv)
+            assert low_i32(t_com(mut st, pd, 22u64, pv, PDFF_USEEDITINVITATION.to_u64(), out, 0u64)) == S_OK
+            assert t_get_w(guest_rd_u64(out) ?? 0u64) == "Pick mood"
+            assert low_i32(t_com(mut st, pd, 22u64, pv, (PDFF_USEEDITINVITATION | PDFF_READONLY).to_u64(), out, 0u64)) == S_OK
+            assert t_get_w(guest_rd_u64(out) ?? 0u64) == "Unknown"
+            let _ = t_com(mut st, pd, 2u64, 0u64, 0u64, 0u64, 0u64)
+
+            assert low_i32(t_call(mut st, "InitPropVariantFromUInt64", 2048u64, pv, 0u64, 0u64).rax) == S_OK
+            assert low_i32(t_call(mut st, "PSFormatForDisplayAlloc", pk_size, pv, 0u64, out).rax) == S_OK
+            assert t_get_w(guest_rd_u64(out) ?? 0u64) == "2.00 KB"
+            assert low_i32(t_call(mut st, "PSFormatForDisplayAlloc", pk_size, pv, PDFF_ALWAYSKB.to_u64(), out).rax) == S_OK
+            assert t_get_w(guest_rd_u64(out) ?? 0u64) == "2 KB"
+            let stk = mem + 8000u64
+            let _ = guest_wr_u64(stk, 32u64)
+            assert low_i32(t_call_stk(mut st, "PSFormatForDisplay", pk_size, pv, 0u64, mem + 1000u64, stk).rax) == S_OK
+            assert t_get_w(mem + 1000u64) == "2.00 KB"
+
+            // Duration, bitrate, file attributes.
+            write_pkey(mem + 220u64, PropertyKey { fmtid: FMTID_AUDIO, pid: 3u32 })
+            assert low_i32(t_call(mut st, "InitPropVariantFromUInt64", 36_610_000_000u64, pv, 0u64, 0u64).rax) == S_OK // 01:01:01
+            assert low_i32(t_call(mut st, "PSFormatForDisplayAlloc", mem + 220u64, pv, 0u64, out).rax) == S_OK
+            assert t_get_w(guest_rd_u64(out) ?? 0u64) == "01:01:01"
+            write_pkey(mem + 240u64, PropertyKey { fmtid: FMTID_AUDIO, pid: 4u32 })
+            pv_init(pv)
+            pv_set_vt(pv, VT_UI4)
+            let _ = guest_wr_u32(pv + 8u64, 128_000u32)
+            assert low_i32(t_call(mut st, "PSFormatForDisplayAlloc", mem + 240u64, pv, 0u64, out).rax) == S_OK
+            assert t_get_w(guest_rd_u64(out) ?? 0u64) == "128 Kbps"
+            write_pkey(mem + 260u64, PropertyKey { fmtid: FMTID_STORAGE, pid: 13u32 })
+            let _ = guest_wr_u32(pv + 8u64, 0x21u32) // R | A
+            assert low_i32(t_call(mut st, "PSFormatForDisplayAlloc", mem + 260u64, pv, 0u64, out).rax) == S_OK
+            assert t_get_w(guest_rd_u64(out) ?? 0u64) == "RA"
+
+            // PSGetPropertyDescriptionListFromString & PSEnumeratePropertyDescriptions.
+            t_put_w(mem + 1200u64, "prop:*System.Title;-System.Size")
+            write_guid(g, IID_IPROPERTYDESCRIPTIONLIST)
+            assert low_i32(t_call(mut st, "PSGetPropertyDescriptionListFromString", mem + 1200u64, g, ppv, 0u64).rax) == S_OK
+            let dl = guest_rd_u64(ppv) ?? 0u64
+            assert low_i32(t_com(mut st, dl, 3u64, out, 0u64, 0u64, 0u64)) == S_OK
+            assert guest_rd_u32(out) == .Some(2u32)
+            let _ = t_com(mut st, dl, 2u64, 0u64, 0u64, 0u64, 0u64)
+            t_put_w(mem + 1300u64, "prop:?System.Title")
+            assert low_i32(t_call(mut st, "PSGetPropertyDescriptionListFromString", mem + 1300u64, g, ppv, 0u64).rax) == E_NOTIMPL
+
+            assert low_i32(t_call(mut st, "PSEnumeratePropertyDescriptions", 0u64, g, ppv, 0u64).rax) == S_OK
+            let el = guest_rd_u64(ppv) ?? 0u64
+            assert low_i32(t_com(mut st, el, 3u64, out, 0u64, 0u64, 0u64)) == S_OK
+            assert (guest_rd_u32(out) ?? 0u32) >= 97u32
+            let _ = t_com(mut st, el, 2u64, 0u64, 0u64, 0u64, 0u64)
+            assert low_i32(t_call(mut st, "PSEnumeratePropertyDescriptions", 99u64, g, ppv, 0u64).rax) == E_INVALIDARG
+
+            // PSCoerceToCanonicalValue: keywords dedup, tree ancestor suppression, FILETIME < TICKS_PER_DAY.
+            let pk_kw = mem + 1400u64
+            write_pkey(pk_kw, PropertyKey { fmtid: FMTID_SUMMARY_INFO, pid: 5u32 })
+            let s1 = mem + 1500u64
+            let s2 = mem + 1540u64
+            let sarr = mem + 1600u64
+            t_put_w(s1, "  Tag  ")
+            t_put_w(s2, "Tag")
+            let _ = guest_wr_u64(sarr, s1)
+            let _ = guest_wr_u64(sarr + 8u64, s2)
+            assert low_i32(t_call(mut st, "InitPropVariantFromStringVector", sarr, 2u64, pv, 0u64).rax) == S_OK
+            assert low_i32(t_call(mut st, "PSCoerceToCanonicalValue", pk_kw, pv, 0u64, 0u64).rax) >= 0i32
+            assert guest_rd_u32(pv + 8u64) == .Some(1u32)
+
+            let pk_tree = mem + 1440u64
+            let tree_g = port_bytes.Guid { data1: 0x1111_1111u32, data2: 0x2222u16, data3: 0x3333u16, data4: [0x44u8, 0x44u8, 0x55u8, 0x55u8, 0x55u8, 0x55u8, 0x55u8, 0x58u8] }
+            write_pkey(pk_tree, PropertyKey { fmtid: tree_g, pid: 103u32 })
+            t_put_w(s1, "A")
+            t_put_w(s2, "A/B")
+            assert low_i32(t_call(mut st, "InitPropVariantFromStringVector", sarr, 2u64, pv, 0u64).rax) == S_OK
+            assert low_i32(t_call(mut st, "PSCoerceToCanonicalValue", pk_tree, pv, 0u64, 0u64).rax) >= 0i32
+            assert guest_rd_u32(pv + 8u64) == .Some(1u32)
+
+            let pk_dm = mem + 1480u64
+            write_pkey(pk_dm, PropertyKey { fmtid: FMTID_STORAGE, pid: 14u32 })
+            pv_init(pv)
+            pv_set_vt(pv, VT_FILETIME)
+            let _ = guest_wr_u64(pv + 8u64, 1000u64) // < TICKS_PER_DAY -> cleared
+            assert low_i32(t_call(mut st, "PSCoerceToCanonicalValue", pk_dm, pv, 0u64, 0u64).rax) >= 0i32
+            assert pv_vt(pv) == VT_EMPTY
+
+            // Unregister schemas.
+            t_put_w(mem + 300u64, "C:\\s1.propdesc")
+            assert low_i32(t_call(mut st, "PSUnregisterPropertySchema", mem + 300u64, 0u64, 0u64, 0u64).rax) == S_OK
+            assert low_i32(t_call(mut st, "PSUnregisterPropertySchema", mem + 300u64, 0u64, 0u64, 0u64).rax) == HRESULT_ERROR_FILE_NOT_FOUND
+            let _ = t_com(mut st, psys, 2u64, 0u64, 0u64, 0u64, 0u64)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Changes, handlers, #417 & retail ordinals #402-#422
+// ---------------------------------------------------------------------------
+
+test "propsys_core changes handlers and retail ordinals" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (mem, mem_len) = t_vm_alloc(65_536u64)
+        defer t_vm_free(mem, mem_len)
+        let (heap, heap_len) = t_vm_alloc(262_144u64)
+        defer t_vm_free(heap, heap_len)
+        let mh = th_new(heap, heap_len)
+        th_init_vtables(mh)
+        let h_clsid = "{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}"
+        let h_sub = "${HANDLER_ROOT}\\.txt"
+        std.sync.Shared.with_mutex(mh.inner) { mut d =>
+            d.reg_sz.insert("${HKEY_LOCAL_MACHINE}|${to_ascii_lowercase(h_sub)}|", h_clsid)
+            d.reg_sz.insert("${HKEY_LOCAL_MACHINE}|${to_ascii_lowercase(KINDMAP_SUBKEY)}|.mp3", "Music")
+        }
+        let mref = th_share(mh)
+        defer th_drop(move mh)
+        provide { TestHost(move mref) } {
+            let st = new()
+            defer st.destroy_with_host()
+
+            let g = mem
+            let ppv = mem + 64u64
+            let out = mem + 128u64
+            let stk = mem + 8000u64
+
+            // IPropertyChange + IPropertyChangeArray + #405/#406 + apartment check.
+            let pk = mem + 200u64
+            write_pkey(pk, PropertyKey { fmtid: FMTID_SUMMARY_INFO, pid: 4u32 })
+            let pv = mem + 240u64
+            assert low_i32(t_call(mut st, "InitPropVariantFromInt32", 55u64, pv, 0u64, 0u64).rax) == S_OK
+            write_guid(g, IID_IPROPERTYCHANGE)
+            let _ = guest_wr_u64(stk, ppv)
+            assert low_i32(t_call_stk(mut st, "PSCreateSimplePropertyChange", PKA_SET.to_u64(), pk, pv, g, stk).rax) == S_OK
+            let chg = guest_rd_u64(ppv) ?? 0u64
+            let pv_in = mem + 280u64
+            let pv_out = mem + 320u64
+            pv_init(pv_in)
+            assert low_i32(t_com(mut st, chg, 5u64, pv_in, pv_out, 0u64, 0u64)) == S_OK
+            assert guest_rd_u32(pv_out + 8u64) == .Some(55u32)
+
+            write_guid(g, IID_IPROPERTYCHANGEARRAY)
+            let _ = guest_wr_u64(stk, g)
+            let _ = guest_wr_u64(stk + 8u64, ppv)
+            assert low_i32(t_call_stk(mut st, "PSCreatePropertyChangeArray", 0u64, 0u64, 0u64, 0u64, stk).rax) == S_OK
+            let carr = guest_rd_u64(ppv) ?? 0u64
+            assert low_i32(t_com(mut st, carr, 6u64, chg, 0u64, 0u64, 0u64)) == S_OK // Append
+            assert low_i32(t_com(mut st, carr, 9u64, pk, 0u64, 0u64, 0u64)) == S_OK // IsKeyInArray
+            std.sync.Shared.with_mutex(mh.inner) { mut d => d.apt_id = 2u64 }
+            assert low_i32(t_com(mut st, carr, 3u64, out, 0u64, 0u64, 0u64)) == RPC_E_WRONG_THREAD
+            std.sync.Shared.with_mutex(mh.inner) { mut d => d.apt_id = 1u64 }
+
+            // Apply change array (#405) & single change (#406) to a fresh memory store.
+            write_guid(mem + 400u64, CLSID_IN_MEMORY_PROPERTY_STORE)
+            write_guid(g, IID_ICLASSFACTORY)
+            assert low_i32(t_call(mut st, "DllGetClassObject", mem + 400u64, g, ppv, 0u64).rax) == S_OK
+            let cf = guest_rd_u64(ppv) ?? 0u64
+            write_guid(g, IID_IPROPERTYSTORE)
+            assert low_i32(t_com(mut st, cf, 3u64, 0u64, g, ppv, 0u64)) == S_OK
+            let store = guest_rd_u64(ppv) ?? 0u64
+            let _ = t_com(mut st, cf, 2u64, 0u64, 0u64, 0u64, 0u64)
+            assert low_i32(t_call_ord(mut st, 405u16, carr, store, 0u64, 0u64, 0u64).rax) == S_OK
+            assert low_i32(t_com(mut st, store, 5u64, pk, pv_out, 0u64, 0u64)) == S_OK
+            assert guest_rd_u32(pv_out + 8u64) == .Some(55u32)
+            assert low_i32(t_call_ord(mut st, 406u16, store, chg, mem + 1200u64, mem + 1240u64, 0u64).rax) == S_FALSE
+
+            // PSLookupPropertyHandlerCLSID & PSGetItemPropertyHandler*.
+            t_put_w(mem + 500u64, "C:\\foo.txt")
+            assert low_i32(t_call(mut st, "PSLookupPropertyHandlerCLSID", mem + 500u64, g, 0u64, 0u64).rax) == S_OK
+            let item = th_alloc(mh, 8u64)
+            let iv = std.sync.Shared.with_mutex(mh.inner) { d => d.item_vtbl }
+            let _ = guest_wr_u64(item, iv)
+            write_guid(g, IID_IPROPERTYSTORE)
+            assert low_i32(t_call(mut st, "PSGetItemPropertyHandler", item, 0u64, g, ppv).rax) == S_OK
+            assert std.sync.Shared.with_mutex(mh.inner) { d => d.handler_init_path.clone() } == "C:\\docs\\sample.txt"
+            let co = th_alloc(mh, 8u64)
+            let cv = std.sync.Shared.with_mutex(mh.inner) { d => d.create_vtbl }
+            let _ = guest_wr_u64(co, cv)
+            let _ = guest_wr_u64(stk, ppv)
+            assert low_i32(t_call_stk(mut st, "PSGetItemPropertyHandlerWithCreateObject", item, 0u64, co, g, stk).rax) == S_OK
+
+            // #417.
+            let _ = guest_wr_u64(stk + 16u64, g)
+            let _ = guest_wr_u64(stk + 24u64, ppv)
+            assert low_i32(t_call_ord(mut st, 417u16, 0u64, 0u64, 0u64, 0u64, stk).rax) == E_NOTIMPL
+            assert low_i32(t_call_ord(mut st, 417u16, store, 0x4000_0001u64, 0u64, 0u64, stk).rax) == E_NOTIMPL
+            assert low_i32(t_call_ord(mut st, 417u16, 0u64, 1u64, 0u64, 0u64, stk).rax) == E_UNEXPECTED
+            assert low_i32(t_call_ord(mut st, 417u16, store, 1u64, 0u64, 0u64, stk).rax) == S_OK
+            assert std.sync.Shared.with_mutex(mh.inner) { d => d.ord400_calls } == 1u64
+
+            // #402, #403, #404.
+            let _ = guest_wr_u64(mem + 600u64, std.f64.to_bits(43_831.0f64))
+            assert low_i32(t_call_ord(mut st, 402u16, mem + 600u64, 1u64, pv, 0u64, 0u64).rax) == S_OK
+            assert pv_vt(pv) == (VT_VECTOR | VT_DATE)
+            t_put_w(mem + 640u64, "  A / / B  ")
+            assert low_i32(t_call_ord(mut st, 403u16, mem + 640u64, out, out + 8u64, 0u64, 0u64).rax) == S_OK
+            assert t_get_w(guest_rd_u64(out) ?? 0u64) == "A/B"
+            assert guest_rd_u32(out + 8u64) == .Some(2u32)
+            pv_init(pv)
+            pv_set_vt(pv, VT_FILETIME)
+            let _ = guest_wr_u64(pv + 8u64, 132_223_104_000_000_000u64)
+            assert low_i32(t_call_ord(mut st, 404u16, pv, 0u64, mem + 701u64, 0u64, 0u64).rax) == S_OK // unaligned SYSTEMTIME
+            assert read_systemtime(mem + 701u64).year == 2020u16
+
+            // #408 IPropertyKeyStore.
+            write_guid(g, IID_IPROPERTYKEYSTORE)
+            assert low_i32(t_call_ord(mut st, 408u16, 0u64, (-1i32).cast_unsigned().to_u64(), g, ppv, 0u64).rax) == S_OK
+            let _ = t_com(mut st, guest_rd_u64(ppv) ?? 0u64, 2u64, 0u64, 0u64, 0u64, 0u64)
+            assert low_i32(t_call_ord(mut st, 408u16, 0u64, 1u64, g, ppv, 0u64).rax) == E_INVALIDARG
+            assert low_i32(t_call_ord(mut st, 408u16, pk, 1u64, g, ppv, 0u64).rax) == S_OK
+            let pks = guest_rd_u64(ppv) ?? 0u64
+            assert low_i32(t_com(mut st, pks, 3u64, out, 0u64, 0u64, 0u64)) == S_OK
+            assert guest_rd_u32(out) == .Some(1u32)
+            assert low_i32(t_com(mut st, pks, 4u64, (-1i32).cast_unsigned().to_u64(), mem + 740u64, 0u64, 0u64)) == E_FAIL
+            assert low_i32(t_com(mut st, pks, 6u64, (-1i32).cast_unsigned().to_u64(), 0u64, 0u64, 0u64)) == E_INVALIDARG
+            assert low_i32(t_com(mut st, pks, 7u64, pk, 0u64, 0u64, 0u64)) == S_OK
+            let _ = t_com(mut st, pks, 2u64, 0u64, 0u64, 0u64, 0u64)
+
+            // #411, #412, #413, #414, #418, #420, #421, #422.
+            let stm = th_make_stream(mh, [1u8, 2u8, 3u8, 4u8])
+            assert low_i32(t_call_ord(mut st, 411u16, stm, pv, 0u64, 0u64, 0u64).rax) == S_OK
+            assert low_i32(t_call_ord(mut st, 412u16, pv, g, ppv, 0u64, 0u64).rax) != S_OK // non-blob rejected
+            assert low_i32(t_call(mut st, "InitPropVariantFromBuffer", mem, 4u64, pv, 0u64).rax) == S_OK
+            assert low_i32(t_call_ord(mut st, 412u16, pv, g, ppv, 0u64, 0u64).rax) == E_NOTIMPL // VT_VECTOR|VT_UI1 rejected
+            pv_init(pv)
+            pv_set_vt(pv, VT_BLOB)
+            let _ = guest_wr_u32(pv + 8u64, 4u32)
+            let _ = guest_wr_u64(pv + 16u64, mem)
+            write_guid(g, IID_MOCK_ISTREAM)
+            assert low_i32(t_call_ord(mut st, 412u16, pv, g, ppv, 0u64, 0u64).rax) == S_OK
+            write_guid(g, IID_IPROPERTYSTORE)
+            assert low_i32(t_call_ord(mut st, 413u16, store, 0u64, g, ppv, 0u64).rax) == S_OK
+            let arr2 = mem + 800u64
+            let _ = guest_wr_u64(arr2, store)
+            let _ = guest_wr_u64(stk, ppv)
+            assert low_i32(t_call_ord(mut st, 414u16, arr2, 1u64, 0u64, g, stk).rax) == S_OK
+
+            t_put_w(mem + 840u64, ".MP3")
+            assert low_i32(t_call_ord(mut st, 418u16, mem + 840u64, out, 0u64, 0u64, 0u64).rax) == S_OK
+            assert t_get_w(guest_rd_u64(out) ?? 0u64) == "music"
+
+            let _ = guest_wr_u64(mem + 880u64, 0u64)
+            assert low_i32(t_call_ord(mut st, 420u16, mem + 880u64, 0u64, mem + 900u64, 32u64, 0u64).rax) == 0i32
+            let _ = guest_wr_u64(mem + 880u64, FAT_EPOCH_SENTINEL)
+            assert low_i32(t_call_ord(mut st, 420u16, mem + 880u64, 0u64, mem + 900u64, 32u64, 0u64).rax) == 0i32
+            let _ = guest_wr_u64(mem + 880u64, 132_223_104_000_000_000u64)
+            assert low_i32(t_call_ord(mut st, 420u16, mem + 880u64, 0u64, mem + 900u64, 32u64, 0u64).rax) == 11i32
+
+            assert t_call_ord(mut st, 421u16, 0u64, mem + 1000u64, 32u64, 0u64, 0u64).rax == mem + 1000u64
+            assert t_get_w(mem + 1000u64) == "0 bytes"
+            let _ = t_call_ord(mut st, 421u16, 1024u64, mem + 1000u64, 32u64, 0u64, 0u64)
+            assert t_get_w(mem + 1000u64) == "1.00 KB"
+            assert t_call_ord(mut st, 421u16, 1024u64, mem + 1000u64, 0u64, 0u64, 0u64).rax == mem + 1000u64
+            let _ = t_call_ord(mut st, 421u16, 1024u64, mem + 1000u64, 4u64, 0u64, 0u64)
+            assert t_get_w(mem + 1000u64) == "1.0"
+            let _ = t_call_ord(mut st, 422u16, 0u64, mem + 1000u64, 32u64, 0u64, 0u64)
+            assert t_get_w(mem + 1000u64) == "0 KB"
+            let _ = t_call_ord(mut st, 422u16, 2048u64, mem + 1000u64, 32u64, 0u64, 0u64)
+            assert t_get_w(mem + 1000u64) == "2 KB"
+
+            let _ = t_com(mut st, store, 2u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = t_com(mut st, carr, 2u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = t_com(mut st, chg, 2u64, 0u64, 0u64, 0u64, 0u64)
+        }
+    }
+}
+
+test "propsys_core all 110 dispatch slots reachable" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        defer st.destroy()
+        for i in 0u64..EXPORT_COUNT {
+            let va = DISPATCH_BASE + i * DISPATCH_STRIDE
+            let r = dispatch_va(mut st, va, Win64Args.default())
+            assert r.is_some()
+        }
+        provide { PropsysCoreHost.Unavailable } {
+            assert dispatch_by_name(mut st, "DllCanUnloadNow", Win64Args.default()).is_some()
+            assert dispatch_by_name(mut st, "NoSuchExport", Win64Args.default()).is_none()
+        }
+        assert dispatch_token(mut st, DISPATCH_BASE + 2u64 * 16u64, Win64Args.default()).is_some()
+        assert dispatch_token(mut st, DISPATCH_END, Win64Args.default()).is_none()
+    }
+}

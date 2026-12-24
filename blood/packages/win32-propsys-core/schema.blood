@@ -1,0 +1,779 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/propsys/schema.rs and
+// crates/win32-rt/src/misc/propsys/schema/enumeration.rs.
+// ABI per Wine 12.0-rc2 include/propsys.idl, Copyright 2009 Maarten Lankhorst.
+// Built-in enumeration rules and schema registration per Microsoft Learn.
+
+/// Owned property-description schema catalog (`PSRegisterPropertySchema`,
+/// `PSUnregisterPropertySchema`, `PSRefreshPropertySchema`) and discrete/ranged
+/// property enumerations.
+namespace win32_propsys_core
+
+priv const MAX_SCHEMA_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+@derive(Copy, Eq, Show)
+pub enum DurPrecision {
+    Minutes
+    Seconds
+    Millis
+}
+
+@derive(Copy, Eq, Show)
+pub enum DateStyle {
+    Short
+    Long
+    Hide
+    RelativeShort
+    RelativeLong
+}
+
+@derive(Copy, Eq, Show)
+pub enum TimeStyle {
+    Short
+    Long
+    Hide
+}
+
+@derive(Copy, Eq, Show)
+pub enum DisplayFormat {
+    General
+    File
+    BoolYesNo
+    BoolOnOff
+    BoolTrueFalse
+    Percentage
+    ByteSize
+    KBSize
+    SampleSize
+    Bitrate
+    SampleRate
+    FrameRate
+    Pixels
+    Dpi
+    Duration(DurPrecision)
+    DateTime(DateStyle, TimeStyle)
+    Month
+    YearMonth
+    Year
+}
+
+pub enum EnumScalar {
+    Text(str)
+    Number(SignedMag)
+    Double(f64)
+}
+
+priv fn clone_enum_scalar(sc: EnumScalar) -> EnumScalar {
+    match sc {
+        .Text(t) => .Text(t.clone())
+        .Number(n) => .Number(n)
+        .Double(d) => .Double(d)
+    }
+}
+
+pub enum EnumRule {
+    Discrete(EnumScalar)
+    EndRange(EnumScalar)
+    Range { pub min: EnumScalar, pub set: Option<EnumScalar> }
+}
+
+priv fn clone_enum_rule(r: EnumRule) -> EnumRule {
+    match r {
+        .Discrete(v) => .Discrete(clone_enum_scalar(v))
+        .EndRange(v) => .EndRange(clone_enum_scalar(v))
+        .Range { min, set } => {
+            let s2: Option<EnumScalar> = match set {
+                .Some(sv) => .Some(clone_enum_scalar(sv))
+                .None => .None
+            }
+            .Range { min: clone_enum_scalar(min), set: move s2 }
+        }
+    }
+}
+
+pub struct EnumEntry {
+    pub rule: EnumRule
+    pub text: Option<str>
+    pub image: Option<str>
+}
+
+priv fn clone_opt_str(o: Option<str>) -> Option<str> {
+    match o {
+        .Some(t) => .Some(t.clone())
+        .None => .None
+    }
+}
+
+priv fn clone_enum_entry(e: EnumEntry) -> EnumEntry {
+    EnumEntry {
+        rule: clone_enum_rule(e.rule)
+        text: clone_opt_str(e.text)
+        image: clone_opt_str(e.image)
+    }
+}
+
+pub struct PropEnum {
+    pub vt: u16
+    pub entries: Vec<EnumEntry>
+    pub default_text: Option<str>
+    pub use_value: bool
+}
+
+priv fn clone_prop_enum(e: PropEnum) -> PropEnum {
+    let entries: Vec<EnumEntry> = Vec.with_capacity(e.entries.len())
+    for i in 0u64..e.entries.len() {
+        entries.push(clone_enum_entry(e.entries[i]))
+    }
+    PropEnum {
+        vt: e.vt
+        entries: move entries
+        default_text: clone_opt_str(e.default_text)
+        use_value: e.use_value
+    }
+}
+
+pub struct PropMeta {
+    pub label: Option<str>
+    pub sort_alias: Option<str>
+    pub extra_aliases: Option<str>
+    pub related: Vec<(str, str)>
+    pub invitation: Option<str>
+    pub type_flags: u32
+    pub view_flags: u32
+    pub search_flags: u32
+    pub column_index: u32
+    pub max_size: u32
+    pub width: u32
+    pub display: Option<i32>
+    pub format: DisplayFormat
+    pub group: Option<u32>
+    pub sort: Option<u32>
+    pub relative: Option<u32>
+    pub aggregate: u32
+    pub condition: Option<u32>
+    pub operation: Option<u32>
+    pub enumeration: Option<PropEnum>
+    pub any: bool
+}
+
+priv fn default_prop_meta() -> PropMeta {
+    PropMeta {
+        label: .None
+        sort_alias: .None
+        extra_aliases: .None
+        related: Vec.new()
+        invitation: .None
+        type_flags: 0x200u32
+        view_flags: 0u32
+        search_flags: 0u32
+        column_index: 0u32
+        max_size: 512u32
+        width: 20u32
+        display: .None
+        format: .General
+        group: .None
+        sort: .None
+        relative: .None
+        aggregate: 0u32
+        condition: .None
+        operation: .None
+        enumeration: .None
+        any: true
+    }
+}
+
+priv fn clone_prop_meta(m: PropMeta) -> PropMeta {
+    let rel: Vec<(str, str)> = Vec.with_capacity(m.related.len())
+    for i in 0u64..m.related.len() {
+        rel.push((m.related[i].0.clone(), m.related[i].1.clone()))
+    }
+    let en: Option<PropEnum> = match m.enumeration {
+        .Some(e) => .Some(clone_prop_enum(e))
+        .None => .None
+    }
+    PropMeta {
+        label: clone_opt_str(m.label)
+        sort_alias: clone_opt_str(m.sort_alias)
+        extra_aliases: clone_opt_str(m.extra_aliases)
+        related: move rel
+        invitation: clone_opt_str(m.invitation)
+        type_flags: m.type_flags
+        view_flags: m.view_flags
+        search_flags: m.search_flags
+        column_index: m.column_index
+        max_size: m.max_size
+        width: m.width
+        display: m.display
+        format: m.format
+        group: m.group
+        sort: m.sort
+        relative: m.relative
+        aggregate: m.aggregate
+        condition: m.condition
+        operation: m.operation
+        enumeration: move en
+        any: m.any
+    }
+}
+
+pub struct PropDesc {
+    pub canonical_name: str
+    pub fmtid: port_bytes.Guid
+    pub pid: u32
+    pub vt: u16
+    pub meta: Option<PropMeta>
+}
+
+priv fn clone_prop_desc(d: PropDesc) -> PropDesc {
+    let m: Option<PropMeta> = match d.meta {
+        .Some(mm) => .Some(clone_prop_meta(mm))
+        .None => .None
+    }
+    PropDesc {
+        canonical_name: d.canonical_name.clone()
+        fmtid: d.fmtid
+        pid: d.pid
+        vt: d.vt
+        meta: move m
+    }
+}
+
+priv fn prop_desc_builtin(b: BuiltinProperty) -> PropDesc {
+    PropDesc {
+        canonical_name: b.canonical_name.clone()
+        fmtid: b.fmtid
+        pid: b.pid
+        vt: b.vt
+        meta: .None
+    }
+}
+
+priv fn prop_desc_accepts_any(d: PropDesc) -> bool {
+    match d.meta {
+        .Some(m) => m.any
+        .None => false
+    }
+}
+
+priv fn prop_desc_view_flags(d: PropDesc) -> u32 {
+    match d.meta {
+        .Some(m) => m.view_flags
+        .None => 0u32
+    }
+}
+
+pub struct SchemaFile {
+    pub key: str
+    pub path: str
+    pub entries: Vec<PropDesc>
+}
+
+// ---------------------------------------------------------------------------
+// EnumScalar & PropEnum operations
+// ---------------------------------------------------------------------------
+
+priv fn parse_strict_dec_sm(s: str) -> Option<SignedMag> {
+    if s.is_empty() { return .None }
+    let neg = false
+    let start = 0u64
+    let b0 = s.byte(0u64)
+    if b0 == 45u8 { neg = true; start = 1u64 } else if b0 == 43u8 { start = 1u64 }
+    if start >= s.len() { return .None }
+    let acc = 0u64
+    for i in start..s.len() {
+        let c = s.byte(i)
+        if c < 48u8 || c > 57u8 { return .None }
+        let .Some(m) = checked_mul64(acc, 10u64) else { return .None }
+        let .Some(n) = checked_add64(m, (c - 48u8).to_u64()) else { return .None }
+        acc = n
+    }
+    if neg && acc > 0x8000_0000_0000_0000u64 { return .None }
+    .Some(SignedMag { neg: neg && acc != 0u64, mag: acc })
+}
+
+priv fn parse_strict_u32(s: str) -> Option<u32> {
+    if s.is_empty() { return .None }
+    let acc = 0u64
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c < 48u8 || c > 57u8 { return .None }
+        acc = acc * 10u64 + (c - 48u8).to_u64()
+        if acc > 0xFFFF_FFFFu64 { return .None }
+    }
+    .Some(acc.to_u32())
+}
+
+priv fn enum_scalar_parse(vt: u16, s: str) -> Option<EnumScalar> {
+    if vt == VT_LPWSTR { return .Some(.Text(s.clone())) }
+    if vt == VT_BOOL {
+        if s == "true" || s == "1" || s == "-1" { return .Some(.Number(sm_from_i64(-1i64))) }
+        if s == "false" || s == "0" { return .Some(.Number(sm_from_i64(0i64))) }
+        return .None
+    }
+    if vt == VT_R8 {
+        let .Ok(n) = (try std.num.parse_f64(s)) else { return .None }
+        return if std.f64.is_finite(n) { .Some(.Double(n)) } else { .None }
+    }
+    let .Some(v) = parse_strict_dec_sm(s) else { return .None }
+    let ok = match vt {
+        VT_UI1 => sm_check_range(v, 8u32, false)
+        VT_I2 => sm_check_range(v, 16u32, true)
+        VT_UI2 => sm_check_range(v, 16u32, false)
+        VT_I4 => sm_check_range(v, 32u32, true)
+        VT_UI4 => sm_check_range(v, 32u32, false)
+        VT_I8 => sm_check_range(v, 64u32, true)
+        VT_UI8 => sm_check_range(v, 64u32, false)
+        _ => false
+    }
+    if ok { .Some(.Number(v)) } else { .None }
+}
+
+priv fn enum_scalar_eq(a: EnumScalar, b: EnumScalar) -> bool {
+    match (a, b) {
+        (.Text(x), .Text(y)) => x == y
+        (.Number(x), .Number(y)) => sm_eq(x, y)
+        (.Double(x), .Double(y)) => x == y
+        _ => false
+    }
+}
+
+priv fn enum_scalar_less(a: EnumScalar, b: EnumScalar) -> bool {
+    match (a, b) {
+        (.Number(x), .Number(y)) => sm_cmp(x, y) < 0i32
+        (.Double(x), .Double(y)) => x < y
+        _ => false
+    }
+}
+
+priv fn enum_scalar_read(mut s: PropsysCoreState, vt: u16, value_va: u64) -> (i32, EnumScalar) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let dummy: EnumScalar = .Number(SignedMag.default())
+    if value_va == 0u64 { return (E_INVALIDARG, move dummy) }
+    let svt = pv_vt(value_va)
+    if svt == VT_EMPTY || svt == VT_NULL { return (TYPE_E_ELEMENTNOTFOUND, move dummy) }
+    let owned_tmp = 0u64
+    let v_va = value_va
+    if svt != vt {
+        owned_tmp = alloc_temp(mut s, PROPVARIANT_SIZE)
+        if owned_tmp == 0u64 { return (E_OUTOFMEMORY, move dummy) }
+        let hr = pv_change_type(mut s, owned_tmp, value_va, 0i32, vt)
+        if hr < 0i32 {
+            free_temp(mut s, owned_tmp)
+            return (hr, move dummy)
+        }
+        v_va = owned_tmp
+    }
+    let (rhr, res) = if vt == VT_LPWSTR {
+        let p = guest_rd_u64(v_va + 8u64) ?? 0u64
+        let units = read_wide_z_units(p)
+        match wide_units_to_str_strict(units.view_of()) {
+            .Some(t) => (S_OK, EnumScalar.Text(move t))
+            .None => (E_INVALIDARG, EnumScalar.Number(SignedMag.default()))
+        }
+    } else if vt == VT_BOOL {
+        let b = (guest_rd_u16(v_va + 8u64) ?? 0u16) != 0u16
+        (S_OK, EnumScalar.Number(sm_from_i64(if b { -1i64 } else { 0i64 })))
+    } else if vt == VT_R8 {
+        let n = guest_rd_f64(v_va + 8u64) ?? 0.0f64
+        if !std.f64.is_finite(n) {
+            (E_INVALIDARG, EnumScalar.Number(SignedMag.default()))
+        } else {
+            (S_OK, EnumScalar.Double(n))
+        }
+    } else {
+        let (nhr, nv) = propvar_convert_number(mut s, v_va, 65u32, true)
+        (nhr, EnumScalar.Number(nv))
+    }
+    if owned_tmp != 0u64 {
+        let _ = PropsysCoreHost.prop_variant_clear(owned_tmp)
+        free_temp(mut s, owned_tmp)
+    }
+    (rhr, move res)
+}
+
+priv fn enum_scalar_publish(sc: EnumScalar, vt: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let dst = out_va + 8u64
+    match sc {
+        .Text(t) => {
+            let p = alloc_cotask_wide(t)
+            if p == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(dst, p)
+        }
+        .Double(n) => {
+            let _ = guest_wr_f64(dst, n)
+        }
+        .Number(n) => {
+            let bits = sm_to_i64(n).cast_unsigned()
+            if vt == VT_UI1 {
+                let _ = guest_wr_u8(dst, low_u8(bits))
+            } else if vt == VT_BOOL || vt == VT_I2 || vt == VT_UI2 {
+                let _ = guest_wr_u16(dst, low_u16(bits))
+            } else if vt == VT_I4 || vt == VT_UI4 {
+                let _ = guest_wr_u32(dst, low_u32(bits))
+            } else if vt == VT_I8 || vt == VT_UI8 {
+                let _ = guest_wr_u64(dst, bits)
+            } else {
+                return E_INVALIDARG
+            }
+        }
+    }
+    pv_set_vt(out_va, vt)
+    S_OK
+}
+
+priv fn prop_enum_find_text(rules: PropEnum, text: [u16]) -> Option<u64> needs { PropsysCoreHost } {
+    for i in 0u64..rules.entries.len() {
+        if rules.entries[i].rule is .Discrete(.Text(s)) {
+            let u = str_to_wide_units(s)
+            if folded_eq_units(u.view_of(), text) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn prop_enum_find(mut s: PropsysCoreState, rules: PropEnum, value_va: u64) -> (i32, Option<u64>) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let (hr, val) = enum_scalar_read(mut s, rules.vt, value_va)
+    if hr < 0i32 { return (hr, .None) }
+    if val is .Text(t) {
+        let u = str_to_wide_units(t)
+        return (S_OK, prop_enum_find_text(rules, u.view_of()))
+    }
+    let range: Option<u64> = .None
+    for i in 0u64..rules.entries.len() {
+        match rules.entries[i].rule {
+            .Discrete(v) => {
+                if enum_scalar_eq(v, val) { return (S_OK, .Some(i)) }
+            }
+            .EndRange(lim) => {
+                if !enum_scalar_less(val, lim) { return (S_OK, .None) }
+            }
+            .Range { min, .. } => {
+                if !enum_scalar_less(val, min) { range = .Some(i) }
+            }
+        }
+    }
+    (S_OK, range)
+}
+
+priv fn prop_enum_display(mut s: PropsysCoreState, rules: PropEnum, value_va: u64) -> (i32, Option<str>) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let (hr, idx_opt) = prop_enum_find(mut s, rules, value_va)
+    if hr < 0i32 { return (hr, .None) }
+    if idx_opt is .Some(i) {
+        if rules.entries[i].text is .Some(t) {
+            return (S_OK, .Some(t.clone()))
+        }
+    }
+    if rules.use_value {
+        return (S_OK, .None)
+    }
+    match rules.default_text {
+        .Some(t) => (S_OK, .Some(t.clone()))
+        .None => (TYPE_E_ELEMENTNOTFOUND, .None)
+    }
+}
+
+priv fn make_range_entry(min: u64, set: u64, text: str) -> EnumEntry {
+    EnumEntry {
+        rule: .Range { min: .Number(sm_from_u64(min)), set: .Some(.Number(sm_from_u64(set))) }
+        text: .Some(text.clone())
+        image: .None
+    }
+}
+
+priv fn make_disc_entry(v: u64, text: str) -> EnumEntry {
+    EnumEntry {
+        rule: .Discrete(.Number(sm_from_u64(v)))
+        text: .Some(text.clone())
+        image: .None
+    }
+}
+
+priv fn prop_desc_enumeration(d: PropDesc) -> Option<PropEnum> {
+    if d.meta is .Some(m) {
+        return match m.enumeration {
+            .Some(e) => .Some(clone_prop_enum(e))
+            .None => .None
+        }
+    }
+    let nm = d.canonical_name
+    if nm == "System.Size" {
+        let entries: Vec<EnumEntry> = Vec.new()
+        entries.push(make_range_entry(0u64, 0u64, "Empty (0 KB)"))
+        entries.push(make_range_entry(1u64, 1u64, "Tiny (0 - 16 KB)"))
+        entries.push(make_range_entry(16_383u64, 16_383u64, "Small (16 KB - 1 MB)"))
+        entries.push(make_range_entry(1_048_577u64, 1_048_577u64, "Medium (1 - 128 MB)"))
+        entries.push(make_range_entry(134_217_729u64, 134_217_729u64, "Large (128 MB - 1 GB)"))
+        entries.push(make_range_entry(1_073_741_825u64, 1_073_741_825u64, "Huge (1 - 4 GB)"))
+        entries.push(make_range_entry(4_294_967_297u64, 4_294_967_297u64, "Gigantic (>4 GB)"))
+        return .Some(PropEnum { vt: VT_UI8, entries: move entries, default_text: .None, use_value: true })
+    }
+    if nm == "System.Media.Duration" {
+        let m = 600_000_000u64
+        let entries: Vec<EnumEntry> = Vec.new()
+        entries.push(make_range_entry(0u64, 0u64, "Very Short (under 1 min)"))
+        entries.push(make_range_entry(1u64 * m, 1u64 * m, "Short (1 - 5 mins)"))
+        entries.push(make_range_entry(5u64 * m, 5u64 * m, "Medium (5 - 30 mins)"))
+        entries.push(make_range_entry(30u64 * m, 30u64 * m, "Long (30 - 60 mins)"))
+        entries.push(make_range_entry(60u64 * m, 60u64 * m, "Very Long (over 60 mins)"))
+        return .Some(PropEnum { vt: VT_UI8, entries: move entries, default_text: .None, use_value: true })
+    }
+    if nm == "System.Audio.EncodingBitrate" {
+        let entries: Vec<EnumEntry> = Vec.new()
+        entries.push(make_range_entry(0u64, 0u64, "Voice and AM Broadcast (0 - 32 Kbps)"))
+        entries.push(make_range_entry(32_769u64, 32_769u64, "FM Broadcast (32 - 64 Kbps)"))
+        entries.push(make_range_entry(65_537u64, 65_537u64, "High Quality (64 - 128 Kbps)"))
+        entries.push(make_range_entry(131_073u64, 131_073u64, "Near CD Quality (over 128 Kbps)"))
+        entries.push(EnumEntry { rule: .EndRange(.Number(sm_from_u64(0xFFFF_FFFFu64))), text: .None, image: .None })
+        return .Some(PropEnum { vt: VT_UI4, entries: move entries, default_text: .None, use_value: true })
+    }
+    if nm == "System.Priority" {
+        let entries: Vec<EnumEntry> = Vec.new()
+        entries.push(make_disc_entry(0u64, "Low"))
+        entries.push(make_disc_entry(1u64, "Normal"))
+        entries.push(make_disc_entry(2u64, "High"))
+        return .Some(PropEnum { vt: VT_UI2, entries: move entries, default_text: .None, use_value: true })
+    }
+    if nm == "System.FlagStatus" {
+        let entries: Vec<EnumEntry> = Vec.new()
+        entries.push(make_disc_entry(0u64, "Not flagged"))
+        entries.push(make_disc_entry(1u64, "Completed"))
+        entries.push(make_disc_entry(2u64, "Follow Up"))
+        return .Some(PropEnum { vt: VT_I4, entries: move entries, default_text: .None, use_value: true })
+    }
+    if nm == "System.Importance" {
+        let entries: Vec<EnumEntry> = Vec.new()
+        entries.push(make_range_entry(0u64, 1u64, "Low"))
+        entries.push(make_range_entry(2u64, 3u64, "Normal"))
+        entries.push(make_range_entry(5u64, 5u64, "High"))
+        return .Some(PropEnum { vt: VT_I4, entries: move entries, default_text: .None, use_value: true })
+    }
+    if nm == "System.Rating" {
+        let entries: Vec<EnumEntry> = Vec.new()
+        entries.push(make_range_entry(1u64, 1u64, "1 Star"))
+        entries.push(make_range_entry(13u64, 25u64, "2 Stars"))
+        entries.push(make_range_entry(38u64, 50u64, "3 Stars"))
+        entries.push(make_range_entry(63u64, 75u64, "4 Stars"))
+        entries.push(make_range_entry(88u64, 99u64, "5 Stars"))
+        return .Some(PropEnum { vt: VT_UI4, entries: move entries, default_text: .None, use_value: true })
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Catalog lookup & registration
+// ---------------------------------------------------------------------------
+
+priv fn find_prop_by_name(s: PropsysCoreState, name: str) -> Option<PropDesc> {
+    for i in 0u64..BUILTIN_PROPERTY_COUNT {
+        let p = SYSTEM_PROPERTIES[i]
+        if eq_ignore_ascii_case(p.canonical_name, name) {
+            return .Some(prop_desc_builtin(p))
+        }
+    }
+    for fi in 0u64..s.schema_files.len() {
+        let entries = s.schema_files[fi].entries
+        for ei in 0u64..entries.len() {
+            if eq_ignore_ascii_case(entries[ei].canonical_name, name) {
+                return .Some(clone_prop_desc(entries[ei]))
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_prop_by_key(s: PropsysCoreState, pk: PropertyKey) -> Option<PropDesc> {
+    for i in 0u64..BUILTIN_PROPERTY_COUNT {
+        let p = SYSTEM_PROPERTIES[i]
+        if p.fmtid == pk.fmtid && p.pid == pk.pid {
+            return .Some(prop_desc_builtin(p))
+        }
+    }
+    for fi in 0u64..s.schema_files.len() {
+        let entries = s.schema_files[fi].entries
+        for ei in 0u64..entries.len() {
+            if entries[ei].fmtid == pk.fmtid && entries[ei].pid == pk.pid {
+                return .Some(clone_prop_desc(entries[ei]))
+            }
+        }
+    }
+    .None
+}
+
+priv fn all_descriptions(s: PropsysCoreState) -> Vec<PropDesc> {
+    let out: Vec<PropDesc> = Vec.with_capacity(BUILTIN_PROPERTY_COUNT + 16u64)
+    for i in 0u64..BUILTIN_PROPERTY_COUNT {
+        out.push(prop_desc_builtin(SYSTEM_PROPERTIES[i]))
+    }
+    for fi in 0u64..s.schema_files.len() {
+        let entries = s.schema_files[fi].entries
+        for ei in 0u64..entries.len() {
+            out.push(clone_prop_desc(entries[ei]))
+        }
+    }
+    out
+}
+
+priv fn schema_path_name(path_va: u64) -> (i32, str) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if path_va == 0u64 || (guest_rd_u16(path_va) ?? 0u16) == 0u16 {
+        return (E_INVALIDARG, "")
+    }
+    let raw = read_wide_z_units(path_va)
+    let .Some(expanded) = PropsysCoreHost.expand_environment_strings_w(raw.view_of()) else {
+        return (E_INVALIDARG, "")
+    }
+    if expanded.len() < 3u64 || expanded.len() > 32766u64 {
+        return (E_INVALIDARG, "")
+    }
+    let c0 = expanded[0]
+    let is_alpha = (c0 >= 65u16 && c0 <= 90u16) || (c0 >= 97u16 && c0 <= 122u16)
+    if !is_alpha || expanded[1] != 58u16 || (expanded[2] != 47u16 && expanded[2] != 92u16) {
+        return (E_INVALIDARG, "")
+    }
+    let .Some(abs_u) = PropsysCoreHost.get_full_path_name_w(expanded.view_of()) else {
+        return (E_INVALIDARG, "")
+    }
+    if abs_u.len() == 0u64 || abs_u.len() >= 32768u64 {
+        return (E_INVALIDARG, "")
+    }
+    let .Some(path_s) = wide_units_to_str_strict(abs_u.view_of()) else {
+        return (E_INVALIDARG, "")
+    }
+    (S_OK, move path_s)
+}
+
+priv fn schema_load(path: str) -> (i32, Vec<PropDesc>, bool) needs { PropsysCoreHost } {
+    let units = str_to_wide_units(path)
+    let res = PropsysCoreHost.read_guest_file(units.view_of(), MAX_SCHEMA_BYTES)
+    if res.hr < 0i32 { return (res.hr, Vec.new(), false) }
+    if res.data.len() > MAX_SCHEMA_BYTES { return (HRESULT_ERROR_FILE_TOO_LARGE, Vec.new(), false) }
+    schema_reader_parse(res.data.view_of())
+}
+
+priv fn clone_schema_file(f: SchemaFile) -> SchemaFile {
+    let entries: Vec<PropDesc> = Vec.with_capacity(f.entries.len())
+    for i in 0u64..f.entries.len() {
+        entries.push(clone_prop_desc(f.entries[i]))
+    }
+    SchemaFile { key: f.key.clone(), path: f.path.clone(), entries: move entries }
+}
+
+priv fn schema_insert_file(
+    mut files: Vec<SchemaFile>,
+    path: str,
+    entries: [PropDesc],
+    init_partial: bool,
+) -> i32 needs { PropsysCoreHost } {
+    let partial = init_partial
+    let path_units = str_to_wide_units(path)
+    let id_key = folded_key_str(path_units.view_of())
+    let names: Set<str> = Set.new()
+    let keys: Set<PropertyKey> = Set.new()
+    for i in 0u64..BUILTIN_PROPERTY_COUNT {
+        let p = SYSTEM_PROPERTIES[i]
+        let _ = names.insert(to_ascii_lowercase(p.canonical_name))
+        let _ = keys.insert(PropertyKey { fmtid: p.fmtid, pid: p.pid })
+    }
+    for fi in 0u64..files.len() {
+        if files[fi].key == id_key { continue }
+        for ei in 0u64..files[fi].entries.len() {
+            let d = files[fi].entries[ei]
+            let _ = names.insert(to_ascii_lowercase(d.canonical_name))
+            let _ = keys.insert(PropertyKey { fmtid: d.fmtid, pid: d.pid })
+        }
+    }
+    let kept: Vec<PropDesc> = Vec.new()
+    for i in 0u64..entries.len() {
+        let ln = to_ascii_lowercase(entries[i].canonical_name)
+        let pk = PropertyKey { fmtid: entries[i].fmtid, pid: entries[i].pid }
+        if names.contains(ln) || keys.contains(pk) {
+            partial = true
+        } else {
+            let _ = names.insert(move ln)
+            let _ = keys.insert(pk)
+            kept.push(clone_prop_desc(entries[i]))
+        }
+    }
+    if kept.len() == 0u64 { return HRESULT_ERROR_INVALID_DATA }
+    let kept_opt: Option<Vec<PropDesc>> = .Some(move kept)
+    let replaced = for fi in 0u64..files.len() {
+        if files[fi].key == id_key {
+            files[fi].path = path.clone()
+            files[fi].entries = std.mem.take(mut kept_opt).unwrap_or(Vec.new())
+            break true
+        }
+    } else {
+        false
+    }
+    if !replaced {
+        // Keep sorted by lowercase path key (matches BTreeMap ordering).
+        let pos = files.len()
+        for fi in 0u64..files.len() {
+            if id_key < files[fi].key {
+                pos = fi
+                break
+            }
+        }
+        let next: Vec<SchemaFile> = Vec.with_capacity(files.len() + 1u64)
+        for fi in 0u64..files.len() {
+            if fi == pos {
+                next.push(SchemaFile { key: id_key.clone(), path: path.clone(), entries: std.mem.take(mut kept_opt).unwrap_or(Vec.new()) })
+            }
+            next.push(clone_schema_file(files[fi]))
+        }
+        if pos == files.len() {
+            next.push(SchemaFile { key: id_key.clone(), path: path.clone(), entries: std.mem.take(mut kept_opt).unwrap_or(Vec.new()) })
+        }
+        files = move next
+    }
+    if partial { INPLACE_S_TRUNCATED } else { S_OK }
+}
+
+priv fn ps_register_property_schema(mut s: PropsysCoreState, path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let (phr, path) = schema_path_name(path_va)
+    if phr < 0i32 { return phr }
+    let (lhr, entries, partial) = schema_load(path)
+    if lhr < 0i32 { return lhr }
+    let ihr = schema_insert_file(mut s.schema_files, path, entries.view_of(), partial)
+    if ihr >= 0i32 { s.schema_generation = wrap_inc64(s.schema_generation) }
+    ihr
+}
+
+priv fn ps_unregister_property_schema(mut s: PropsysCoreState, path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let (phr, path) = schema_path_name(path_va)
+    if phr < 0i32 { return phr }
+    let id_key = folded_key_str(str_to_wide_units(path).view_of())
+    let next: Vec<SchemaFile> = Vec.with_capacity(s.schema_files.len())
+    let found = false
+    for i in 0u64..s.schema_files.len() {
+        if s.schema_files[i].key == id_key {
+            found = true
+        } else {
+            next.push(clone_schema_file(s.schema_files[i]))
+        }
+    }
+    s.schema_files = move next
+    if !found { return HRESULT_ERROR_FILE_NOT_FOUND }
+    s.schema_generation = wrap_inc64(s.schema_generation)
+    S_OK
+}
+
+priv fn ps_refresh_property_schema(mut s: PropsysCoreState) -> i32 needs { PropsysCoreHost } {
+    if PropsysCoreHost.current_apartment_id().is_none() { return CO_E_NOTINITIALIZED }
+    let gen = s.schema_generation
+    let paths: Vec<str> = Vec.with_capacity(s.schema_files.len())
+    for i in 0u64..s.schema_files.len() {
+        paths.push(s.schema_files[i].path.clone())
+    }
+    let files: Vec<SchemaFile> = Vec.new()
+    let hr = S_OK
+    for i in 0u64..paths.len() {
+        let (lhr, entries, partial) = schema_load(paths[i])
+        if lhr < 0i32 { return lhr }
+        let ihr = schema_insert_file(mut files, paths[i], entries.view_of(), partial)
+        if ihr < 0i32 { return ihr }
+        if ihr != S_OK { hr = ihr }
+    }
+    if s.schema_generation != gen { return HRESULT_ERROR_RETRY }
+    s.schema_files = move files
+    s.schema_generation = wrap_inc64(s.schema_generation)
+    hr
+}

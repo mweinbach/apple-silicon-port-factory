@@ -1,0 +1,738 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/propsys/properties/metadata.rs and
+// crates/win32-rt/src/misc/propsys/properties/display.rs.
+// Wine 12.0-rc2 include/{propsys,shtypes,structuredquerycondition}.idl
+// (Copyright 2009 Maarten Lankhorst) and dlls/shell32/shfldr_fs.c
+// (Copyright 1997 Marcus Meissner, 1998, 1999, 2002 Juergen Schmied).
+
+/// `IPropertyDescription` / `IPropertyDescriptionSearchInfo` metadata getters
+/// and `PROPDESC_FORMAT_FLAGS` display formatting.
+namespace win32_propsys_core
+
+priv const PDFF_PREFIXNAME: i32 = 1i32
+priv const PDFF_FILENAME: i32 = 2i32
+priv const PDFF_ALWAYSKB: i32 = 4i32
+priv const PDFF_SHORTTIME: i32 = 0x10i32
+priv const PDFF_LONGTIME: i32 = 0x20i32
+priv const PDFF_HIDETIME: i32 = 0x40i32
+priv const PDFF_SHORTDATE: i32 = 0x80i32
+priv const PDFF_LONGDATE: i32 = 0x100i32
+priv const PDFF_HIDEDATE: i32 = 0x200i32
+priv const PDFF_RELATIVEDATE: i32 = 0x400i32
+priv const PDFF_USEEDITINVITATION: i32 = 0x800i32
+priv const PDFF_READONLY: i32 = 0x1000i32
+priv const PDFF_NOAUTOREADINGORDER: i32 = 0x2000i32
+
+// ---------------------------------------------------------------------------
+// Labels, type flags & metadata getters (properties.rs + metadata.rs)
+// ---------------------------------------------------------------------------
+
+priv fn prop_column_label(d: PropDesc) -> Option<str> {
+    if d.meta is .Some(m) { return clone_opt_str(m.label) }
+    match d.canonical_name {
+        "System.ItemNameDisplay" => .Some("Name")
+        "System.ItemTypeText" => .Some("Type")
+        "System.Size" => .Some("Size")
+        "System.FileAttributes" => .Some("Attributes")
+        "System.DateModified" => .Some("Date modified")
+        "System.DateCreated" => .Some("Date created")
+        "System.DateAccessed" => .Some("Date accessed")
+        "System.FileName" => .Some("Filename")
+        "System.FileDescription" => .Some("File description")
+        "System.FileVersion" => .Some("File version")
+        "System.InternalName" => .Some("Internal name")
+        "System.OriginalFileName" => .Some("Original filename")
+        "System.Software.ProductName" => .Some("Product name")
+        "System.Trademarks" => .Some("Trademarks")
+        "System.Company" => .Some("Company")
+        "System.Copyright" => .Some("Copyright")
+        "System.FileExtension" => .Some("File extension")
+        "System.ItemPathDisplay" => .Some("Path")
+        "System.Media.Duration" => .Some("Length")
+        "System.Audio.EncodingBitrate" => .Some("Bit rate")
+        "System.Audio.SampleRate" => .Some("Audio sample rate")
+        "System.Audio.SampleSize" => .Some("Audio sample size")
+        "System.Video.FrameRate" => .Some("Frame rate")
+        "System.Video.FrameWidth" => .Some("Frame width")
+        "System.Video.FrameHeight" => .Some("Frame height")
+        "System.Image.HorizontalSize" => .Some("Width")
+        "System.Image.VerticalSize" => .Some("Height")
+        "System.PercentFull" => .Some("Percent full")
+        "System.Priority" => .Some("Priority")
+        "System.FlagStatus" => .Some("Flag status")
+        "System.Importance" => .Some("Importance")
+        "System.Rating" => .Some("Rating")
+        "System.Title" => .Some("Title")
+        "System.Author" => .Some("Authors")
+        "System.Keywords" => .Some("Tags")
+        "System.Comment" => .Some("Comments")
+        _ => .None
+    }
+}
+
+priv fn prop_type_flags(d: PropDesc) -> u32 {
+    if d.meta is .Some(m) { return m.type_flags }
+    let flags = PDTF_ISSYSTEMPROPERTY
+    if (d.vt & VT_VECTOR) != 0u16 { flags |= PDTF_MULTIPLEVALUES }
+    let nm = d.canonical_name
+    let editable = d.fmtid == FMTID_SUMMARY_INFO
+        || d.fmtid == FMTID_APP_USER_MODEL
+        || nm.starts_with("System.PropList.")
+        || nm == "System.Devices.FriendlyName"
+        || nm == "System.Company"
+        || nm == "System.Copyright"
+        || nm == "System.InternalName"
+        || nm == "System.OriginalFileName"
+        || nm == "System.Trademarks"
+        || nm == "System.Priority"
+        || nm == "System.FlagStatus"
+        || nm == "System.Importance"
+        || nm == "System.Rating"
+    if editable { flags |= 0x200u32 } else { flags |= PDTF_ISINNATE }
+    if prop_column_label(d).is_some() { flags |= PDTF_ISVIEWABLE }
+    flags
+}
+
+priv fn meta_search_flags(d: PropDesc) -> u32 {
+    if d.meta is .Some(m) { return m.search_flags }
+    match d.canonical_name {
+        "System.FileDescription" | "System.Software.ProductName" => 1u32
+        "System.ItemNameDisplay" | "System.Company" | "System.Copyright"
+        | "System.OriginalFileName" | "System.FileName" | "System.FileExtension"
+        | "System.ItemPathDisplay" | "System.ParsingName" | "System.Title"
+        | "System.Author" | "System.Keywords" | "System.Comment" => 3u32
+        "System.DateModified" | "System.DateCreated" | "System.DateAccessed"
+        | "System.FileAttributes" | "System.Size" | "System.AppUserModel.RelaunchIconResource"
+        | "System.Media.Duration" | "System.Audio.EncodingBitrate" | "System.Audio.SampleRate"
+        | "System.Audio.SampleSize" | "System.Video.FrameRate" | "System.Video.FrameWidth"
+        | "System.Video.FrameHeight" | "System.Image.HorizontalSize" | "System.Image.VerticalSize"
+        | "System.Rating" | "System.Priority" | "System.FlagStatus" | "System.Importance" => 2u32
+        _ => 0u32
+    }
+}
+
+priv fn meta_display_kind(d: PropDesc) -> i32 {
+    if d.meta is .Some(m) {
+        if m.display is .Some(k) { return k }
+    }
+    let nm = d.canonical_name
+    if nm == "System.FileAttributes" { return 0i32 }
+    if nm == "System.Rating" || nm == "System.Priority" || nm == "System.Importance" || nm == "System.FlagStatus" {
+        return 4i32
+    }
+    match d.vt & VT_TYPEMASK {
+        VT_I1 | VT_UI1 | VT_I2 | VT_UI2 | VT_I4 | VT_UI4 | VT_I8 | VT_UI8 | VT_R4 | VT_R8 => 1i32
+        VT_BOOL => 2i32
+        VT_DATE | VT_FILETIME => 3i32
+        _ => 0i32
+    }
+}
+
+priv fn meta_grouping(d: PropDesc) -> u32 {
+    if d.meta is .Some(m) {
+        if m.group is .Some(g) { return g }
+    }
+    if d.canonical_name == "System.Size" { return 2u32 }
+    let base = d.vt & VT_TYPEMASK
+    if base == VT_DATE || base == VT_FILETIME { 4u32 } else { 0u32 }
+}
+
+priv fn meta_relative(d: PropDesc) -> u32 {
+    if d.meta is .Some(m) {
+        if m.relative is .Some(r) { return r }
+    }
+    let nm = d.canonical_name
+    if nm == "System.Size" { return 2u32 }
+    if nm == "System.Media.Duration" { return 6u32 }
+    if nm == "System.Rating" { return 9u32 }
+    if nm == "System.Priority" { return 10u32 }
+    let base = d.vt & VT_TYPEMASK
+    if base == VT_DATE || base == VT_FILETIME { 1u32 } else { 0u32 }
+}
+
+priv fn meta_sort(d: PropDesc) -> u32 {
+    if d.meta is .Some(m) {
+        return m.sort ?? 0u32
+    }
+    if d.canonical_name == "System.Size" { return 3u32 }
+    match d.vt & VT_TYPEMASK {
+        VT_DATE | VT_FILETIME => 4u32
+        VT_LPWSTR => 1u32
+        _ => 0u32
+    }
+}
+
+priv fn meta_wr_u32(out_va: u64, val: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    let _ = guest_wr_u32(out_va, val)
+    S_OK
+}
+
+priv fn meta_wr_text(out_va: u64, text: str) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if out_va == 0u64 { return E_POINTER }
+    let ptr = alloc_cotask_wide(text)
+    let _ = guest_wr_u64(out_va, ptr)
+    if ptr == 0u64 { E_OUTOFMEMORY } else { S_OK }
+}
+
+priv fn desc_display_name(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
+    let nm = match prop_column_label(d) { .Some(l) => move l, .None => d.canonical_name.clone() }
+    meta_wr_text(out_va, nm)
+}
+
+priv fn desc_edit_invitation(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
+    let inv: Option<str> = match d.meta { .Some(m) => clone_opt_str(m.invitation), .None => .None }
+    match inv { .Some(t) => meta_wr_text(out_va, t), .None => TYPE_E_ELEMENTNOTFOUND }
+}
+
+priv fn desc_column_width(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
+    let w = match d.meta { .Some(m) => m.width, .None => 20u32 }
+    meta_wr_u32(out_va, w)
+}
+
+priv fn desc_display_type(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
+    meta_wr_u32(out_va, meta_display_kind(d).cast_unsigned())
+}
+
+priv fn desc_column_state(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((d, vf)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
+    let st: u32 = match meta_display_kind(d) {
+        1i32 => 2u32
+        3i32 => 3u32
+        _ => 1u32
+    }
+    if (vf & 0x40u32) != 0u32 { st |= 0x10u32 }
+    if (vf & 0x100u32) != 0u32 && (vf & 0x80u32) == 0u32 { st |= 0x80u32 }
+    if (vf & 0x800u32) != 0u32 { st |= 0x100u32 }
+    meta_wr_u32(out_va, st)
+}
+
+priv fn desc_grouping_range(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
+    meta_wr_u32(out_va, meta_grouping(d))
+}
+
+priv fn desc_relative_type(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
+    meta_wr_u32(out_va, meta_relative(d))
+}
+
+priv fn desc_relative_desc(
+    mut s: PropsysCoreState,
+    this_va: u64,
+    left_va: u64,
+    right_va: u64,
+    first_va: u64,
+    second_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    write_null_out(first_va)
+    write_null_out(second_va)
+    if left_va == 0u64 || right_va == 0u64 || first_va == 0u64 || second_va == 0u64 { return E_POINTER }
+    if first_va == second_va { return E_INVALIDARG }
+    let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
+    let (p0, p1): (str, str) = match meta_relative(d) {
+        1u32 | 4u32 => ("Earlier", "Later")
+        2u32 | 3u32 => ("Smaller", "Larger")
+        5u32 | 6u32 => ("Shorter", "Longer")
+        7u32 | 8u32 => ("Slower", "Faster")
+        9u32 | 10u32 => ("Lower", "Higher")
+        _ => ("Different", "Different")
+    }
+    let cmp = pv_compare_ex(mut s, left_va, right_va, 0i32, 0i32)
+    let (a, b) = if cmp == 0i32 { ("Same", "Same") } else if cmp > 0i32 { (p1, p0) } else { (p0, p1) }
+    let hr = meta_wr_text(first_va, a)
+    if hr < 0i32 { return hr }
+    let hr2 = meta_wr_text(second_va, b)
+    if hr2 < 0i32 {
+        let p = guest_rd_u64(first_va) ?? 0u64
+        if p != 0u64 { PropsysCoreHost.task_mem_free(p) }
+        write_null_out(first_va)
+    }
+    hr2
+}
+
+priv fn desc_sort_desc(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
+    meta_wr_u32(out_va, meta_sort(d))
+}
+
+priv fn desc_sort_label(s: PropsysCoreState, this_va: u64, descending: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
+    let (asc, dsc): (str, str) = match meta_sort(d) {
+        1u32 => ("A on top", "Z on top")
+        2u32 => ("Lowest on top", "Highest on top")
+        3u32 => ("Smallest on top", "Largest on top")
+        4u32 => ("Oldest on top", "Newest on top")
+        _ => ("Sort going up", "Sort going down")
+    }
+    meta_wr_text(out_va, if descending == FALSE_BOOL { asc } else { dsc })
+}
+
+priv fn desc_aggregation(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
+    let agg: u32 = match d.meta {
+        .Some(m) => m.aggregate
+        .None => match d.canonical_name {
+            "System.Size" => 2u32
+            "System.Author" | "System.Keywords" => 5u32
+            "System.DateModified" => 6u32
+            _ => 0u32
+        }
+    }
+    meta_wr_u32(out_va, agg)
+}
+
+priv fn desc_condition(s: PropsysCoreState, this_va: u64, kind_va: u64, op_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if kind_va == 0u64 || op_va == 0u64 { return E_POINTER }
+    let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
+    let cond_opt: Option<u32> = match d.meta { .Some(m) => m.condition, .None => .None }
+    let op_opt: Option<u32> = match d.meta { .Some(m) => m.operation, .None => .None }
+    let cond: u32 = match cond_opt {
+        .Some(c) => c
+        .None => if d.canonical_name == "System.Size" { 2u32 } else {
+            match d.vt & VT_TYPEMASK {
+                VT_DATE | VT_FILETIME => 3u32
+                VT_BOOL => 4u32
+                VT_I1 | VT_UI1 | VT_I2 | VT_UI2 | VT_I4 | VT_UI4 | VT_I8 | VT_UI8 | VT_R4 | VT_R8 => 5u32
+                _ => 1u32
+            }
+        }
+    }
+    let op: u32 = match op_opt {
+        .Some(o) => o
+        .None => match cond { 1u32 => 9u32, 2u32 => 4u32, _ => 1u32 }
+    }
+    let _ = guest_wr_u32(kind_va, cond)
+    let _ = guest_wr_u32(op_va, op)
+    S_OK
+}
+
+priv fn desc_search_info(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
+    meta_wr_u32(out_va, meta_search_flags(d))
+}
+
+priv fn desc_column_index(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
+    let idx: u32 = match d.meta {
+        .Some(m) => m.column_index
+        .None => if (meta_search_flags(d) & 2u32) != 0u32 { 3u32 } else { 0u32 }
+    }
+    meta_wr_u32(out_va, idx)
+}
+
+priv fn desc_max_size(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
+    let ms = match d.meta { .Some(m) => m.max_size, .None => 512u32 }
+    meta_wr_u32(out_va, ms)
+}
+
+// ---------------------------------------------------------------------------
+// Display formatting (properties/display.rs)
+// ---------------------------------------------------------------------------
+
+priv fn show_extension(ext: [u16]) -> bool needs { PropsysCoreHost } {
+    if PropsysCoreHost.sh_get_settings_show_extensions() is .Some(show) {
+        if !show { return false }
+    }
+    let empty_u: [u16; 0] = []
+    let r = PropsysCoreHost.reg_get_value_w(HKEY_CLASSES_ROOT, ext, false, empty_u, RRF_RT_REG_SZ)
+    if r.error != ERROR_SUCCESS || r.data.len() < 4u64 || (r.data.len() % 2u64) != 0u64 {
+        return true
+    }
+    let cls: Vec<u16> = Vec.new()
+    let found_nul = false
+    let n = r.data.len() / 2u64
+    for i in 0u64..n {
+        let ch = rd_le_u16(r.data.view_of(), i * 2u64)
+        if ch == 0u16 { found_nul = true; break }
+        cls.push(ch)
+    }
+    if !found_nul || cls.len() == 0u64 { return true }
+    let vn = str_to_wide_units("NeverShowExt")
+    let r2 = PropsysCoreHost.reg_get_value_w(HKEY_CLASSES_ROOT, cls.view_of(), true, vn.view_of(), RRF_RT_ANY)
+    r2.error != ERROR_SUCCESS
+}
+
+priv fn trim_extension(move units: Vec<u16>) -> Vec<u16> needs { PropsysCoreHost } {
+    let n = units.len()
+    let leaf = 0u64
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if units[i] == 47u16 || units[i] == 92u16 { leaf = i + 1u64; break }
+    }
+    let dot_opt: Option<u64> = .None
+    let j = n
+    while j > leaf {
+        j -= 1u64
+        if units[j] == 46u16 { dot_opt = .Some(j - leaf); break }
+    }
+    let .Some(dot) = dot_opt else { return move units }
+    if dot == 0u64 || units[leaf] == 46u16 { return move units }
+    let ext = clone_units(units.view_of()[leaf + dot..n])
+    if show_extension(ext.view_of()) { return move units }
+    let out: Vec<u16> = Vec.with_capacity(leaf + dot)
+    for k in 0u64..(leaf + dot) { out.push(units[k]) }
+    out
+}
+
+priv fn apply_reading_order(move units: Vec<u16>) -> Vec<u16> needs { PropsysCoreHost } {
+    let .Some(dir) = PropsysCoreHost.get_locale_info_w(LOCALE_USER_DEFAULT, 0x70u32) else { return move units }
+    if dir.len() == 0u64 { return move units }
+    let rtl = dir[0] == 49u16 // '1'
+    let .Some(classes) = PropsysCoreHost.get_string_type_bidi(units.view_of()) else { return move units }
+    let n = if classes.len() < units.len() { classes.len() } else { units.len() }
+    for i in 0u64..n {
+        let c = classes[i]
+        if c == 1u16 || c == 2u16 {
+            if (c == 2u16) != rtl {
+                let out: Vec<u16> = Vec.with_capacity(units.len() + 1u64)
+                out.push(if rtl { 0x200Eu16 } else { 0x200Fu16 })
+                for k in 0u64..units.len() { out.push(units[k]) }
+                return out
+            }
+            return move units
+        }
+    }
+    units
+}
+
+priv fn format_date_text(mut s: PropsysCoreState, value_va: u64, flags: i32) -> (i32, Vec<u16>) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let empty: Vec<u16> = Vec.new()
+    let ft_tmp = alloc_temp(mut s, 8u64)
+    if ft_tmp == 0u64 { return (E_OUTOFMEMORY, move empty) }
+    let hr = pv_to_filetime(mut s, value_va, 1i32, ft_tmp)
+    let local_ticks = guest_rd_u64(ft_tmp) ?? 0u64
+    free_temp(mut s, ft_tmp)
+    if hr < 0i32 { return (hr, move empty) }
+    let .Some(date) = filetime_to_systemtime(local_ticks) else { return (E_INVALIDARG, move empty) }
+    let res: Vec<u16> = Vec.new()
+    if (flags & PDFF_HIDEDATE) == 0i32 {
+        let rel: Option<str> = .None
+        if (flags & PDFF_RELATIVEDATE) != 0i32 {
+            if PropsysCoreHost.get_local_time() is .Some(today) {
+                if systemtime_to_filetime(today) is .Some(now_ticks) {
+                    let diff = (local_ticks / TICKS_PER_DAY).to_i64() - (now_ticks / TICKS_PER_DAY).to_i64()
+                    if diff == -1i64 { rel = .Some("Yesterday") }
+                    else if diff == 0i64 { rel = .Some("Today") }
+                    else if diff == 1i64 { rel = .Some("Tomorrow") }
+                }
+            }
+        }
+        if rel is .Some(rt) {
+            push_units_from_str(mut res, rt)
+        } else {
+            let style = if (flags & PDFF_LONGDATE) != 0i32 { 2u32 } else { 1u32 }
+            let .Some(du) = PropsysCoreHost.get_date_format_w(LOCALE_USER_DEFAULT, style, date) else { return (E_FAIL, Vec.new()) }
+            for i in 0u64..du.len() { res.push(du[i]) }
+        }
+    }
+    if (flags & PDFF_HIDETIME) == 0i32 {
+        let style = if (flags & PDFF_LONGTIME) != 0i32 { 0u32 } else { 2u32 }
+        let .Some(tu) = PropsysCoreHost.get_time_format_w(LOCALE_USER_DEFAULT, style, date) else { return (E_FAIL, Vec.new()) }
+        if res.len() > 0u64 && tu.len() > 0u64 { res.push(32u16) }
+        for i in 0u64..tu.len() { res.push(tu[i]) }
+    }
+    (S_OK, move res)
+}
+
+priv fn format_duration(ticks: u64, prec: DurPrecision) -> str {
+    let ms = ticks / 10_000u64
+    let total = ms / 1000u64
+    let hours = total / 3600u64
+    let minutes = (total / 60u64) % 60u64
+    let seconds = total % 60u64
+    let b = std.bytes.Bytes.new()
+    push_pad_u64(mut b, hours, 2u64)
+    b.push_byte(58u8)
+    push_pad_u64(mut b, minutes, 2u64)
+    match prec {
+        .Minutes => {}
+        .Seconds => {
+            b.push_byte(58u8)
+            push_pad_u64(mut b, seconds, 2u64)
+        }
+        .Millis => {
+            b.push_byte(58u8)
+            push_pad_u64(mut b, seconds, 2u64)
+            b.push_byte(46u8)
+            push_pad_u64(mut b, ms % 1000u64, 3u64)
+        }
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn prop_presentation(has_desc: bool, desc: PropDesc, vt: u16) -> DisplayFormat {
+    if !has_desc { return .General }
+    if desc.meta is .Some(m) { return m.format }
+    match desc.canonical_name {
+        "System.Size" => .ByteSize
+        "System.Media.Duration" => .Duration(.Seconds)
+        "System.Audio.EncodingBitrate" => .Bitrate
+        "System.Audio.SampleRate" => .SampleRate
+        "System.Audio.SampleSize" => .SampleSize
+        "System.Video.FrameRate" => .FrameRate
+        "System.Video.FrameWidth" | "System.Video.FrameHeight" | "System.Image.HorizontalSize" | "System.Image.VerticalSize" => .Pixels
+        "System.PercentFull" => .Percentage
+        _ => if vt == VT_BOOL { .BoolYesNo } else { .General }
+    }
+}
+
+priv fn apply_date_flags(flags: i32, ds: DateStyle, ts: TimeStyle) -> i32 {
+    let eff = flags
+    if (flags & (PDFF_SHORTDATE | PDFF_LONGDATE | PDFF_HIDEDATE)) == 0i32 {
+        eff |= match ds {
+            .Short => PDFF_SHORTDATE
+            .Long => PDFF_LONGDATE
+            .Hide => PDFF_HIDEDATE
+            .RelativeShort => PDFF_RELATIVEDATE | PDFF_SHORTDATE
+            .RelativeLong => PDFF_RELATIVEDATE | PDFF_LONGDATE
+        }
+    }
+    if (flags & (PDFF_SHORTTIME | PDFF_LONGTIME | PDFF_HIDETIME)) == 0i32 {
+        eff |= match ts {
+            .Short => PDFF_SHORTTIME
+            .Long => PDFF_LONGTIME
+            .Hide => PDFF_HIDETIME
+        }
+    }
+    eff
+}
+
+priv fn format_month_text(mut s: PropsysCoreState, value_va: u64, include_year: bool) -> (i32, Vec<u16>) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let (hr, nv) = propvar_convert_number(mut s, value_va, 32u32, true)
+    if hr < 0i32 { return (hr, Vec.new()) }
+    let nu = sm_to_i64(nv).to_i32().cast_unsigned()
+    let month = if include_year { nu & 0xFFFFu32 } else { nu }
+    if month < 1u32 || month > 12u32 { return (E_INVALIDARG, Vec.new()) }
+    let .Some(mu) = PropsysCoreHost.get_locale_info_w(LOCALE_USER_DEFAULT, 0x38u32 + month - 1u32) else { return (E_FAIL, Vec.new()) }
+    let out: Vec<u16> = Vec.new()
+    if include_year {
+        let yr = std.text.show((nu >> 16).to_u64())
+        push_units_from_str(mut out, yr)
+        push_units_from_str(mut out, " - ")
+    }
+    for i in 0u64..mu.len() { out.push(mu[i]) }
+    (S_OK, move out)
+}
+
+priv fn format_thousandths(n: u32) -> str {
+    let q = (n / 1000u32).to_u64()
+    let r = (n % 1000u32).to_u64()
+    if r == 0u64 { return std.text.show(q) }
+    let b = std.bytes.Bytes.new()
+    b.push_u64(q)
+    b.push_byte(46u8)
+    let d0 = (r / 100u64).to_u8() + 48u8
+    let d1 = ((r / 10u64) % 10u64).to_u8() + 48u8
+    let d2 = (r % 10u64).to_u8() + 48u8
+    b.push_byte(d0)
+    if d2 != 48u8 {
+        b.push_byte(d1)
+        b.push_byte(d2)
+    } else if d1 != 48u8 {
+        b.push_byte(d1)
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn format_number_text(mut s: PropsysCoreState, value_va: u64, mode: DisplayFormat) -> (i32, Vec<u16>) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let (hr, nv) = propvar_convert_number(mut s, value_va, 32u32, false)
+    if hr < 0i32 { return (hr, Vec.new()) }
+    let n = nv.mag.to_u32()
+    let text = match mode {
+        .Bitrate => { let t = format_thousandths(n); t.push(" Kbps"); t }
+        .SampleRate => { let t = format_thousandths(n); t.push(" KHz"); t }
+        .FrameRate => { let t = format_thousandths(n); t.push(" frames/second"); t }
+        .Percentage => { let t = std.text.show(n.to_u64()); t.push("%"); t }
+        .SampleSize => { let t = std.text.show(n.to_u64()); t.push(" bits"); t }
+        .Pixels => { let t = std.text.show(n.to_u64()); t.push(" pixels"); t }
+        .Dpi => { let t = std.text.show(n.to_u64()); t.push(" dpi"); t }
+        _ => return (E_INVALIDARG, Vec.new())
+    }
+    (S_OK, str_to_wide_units(text))
+}
+
+priv fn display_as_text(
+    mut s: PropsysCoreState,
+    has_desc: bool,
+    desc: PropDesc,
+    value_va: u64,
+    flags: i32,
+) -> (i32, Vec<u16>) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let vt = pv_vt(value_va)
+    if vt == VT_EMPTY { return (S_OK, Vec.new()) }
+    let mask = 0xFFFFu16 ^ VT_TYPEMASK
+    let rules_opt: Option<PropEnum> = if has_desc { prop_desc_enumeration(desc) } else { .None }
+    if (vt & mask) == VT_VECTOR && has_desc && desc.vt == vt && rules_opt.is_some() {
+        let out: Vec<u16> = Vec.new()
+        let count = coll_element_count(value_va, true)
+        let item_tmp = alloc_temp(mut s, PROPVARIANT_SIZE)
+        if item_tmp == 0u64 { return (E_OUTOFMEMORY, Vec.new()) }
+        for i in 0u64..count.to_u64() {
+            let ehr = coll_init_propvar_vector_elem(mut s, value_va, i.to_u32(), item_tmp)
+            if ehr < 0i32 { free_temp(mut s, item_tmp); return (ehr, Vec.new()) }
+            if i != 0u64 { out.push(59u16); out.push(32u16) }
+            let (thr, part) = display_as_text(mut s, true, clone_prop_desc(desc), item_tmp, flags)
+            let _ = PropsysCoreHost.prop_variant_clear(item_tmp)
+            if thr < 0i32 { free_temp(mut s, item_tmp); return (thr, Vec.new()) }
+            for k in 0u64..part.len() { out.push(part[k]) }
+        }
+        free_temp(mut s, item_tmp)
+        return (S_OK, move out)
+    }
+    let mode = prop_presentation(has_desc, desc, vt)
+    match mode {
+        .ByteSize | .KBSize => {
+            let (hr, nv) = propvar_convert_number(mut s, value_va, 64u32, true)
+            if hr < 0i32 { return (hr, Vec.new()) }
+            let bytes = sm_to_i64(nv)
+            let use_kb = (mode is .KBSize) || (flags & PDFF_ALWAYSKB) != 0i32
+            if use_kb {
+                if PropsysCoreHost.str_format_kb_size_w(bytes) is .Some(u) { return (S_OK, move u) }
+                return (S_OK, str_to_wide_units(format_kb_size_str(bytes)))
+            }
+            if PropsysCoreHost.str_format_byte_size_w(bytes) is .Some(u) { return (S_OK, move u) }
+            return (S_OK, str_to_wide_units(format_byte_size_str(bytes)))
+        }
+        .Duration(prec) => {
+            let (hr, nv) = propvar_convert_number(mut s, value_va, 64u32, false)
+            if hr < 0i32 { return (hr, Vec.new()) }
+            return (S_OK, str_to_wide_units(format_duration(nv.mag, prec)))
+        }
+        .BoolYesNo | .BoolOnOff | .BoolTrueFalse => {
+            let (hr, b) = pv_to_boolean_val(mut s, value_va)
+            if hr < 0i32 { return (hr, Vec.new()) }
+            let label = match mode {
+                .BoolYesNo => if b != 0i32 { "Yes" } else { "No" }
+                .BoolOnOff => if b != 0i32 { "On" } else { "Off" }
+                _ => if b != 0i32 { "True" } else { "False" }
+            }
+            return (S_OK, str_to_wide_units(label))
+        }
+        .DateTime(ds, ts) => return format_date_text(mut s, value_va, apply_date_flags(flags, ds, ts))
+        .Month => return format_month_text(mut s, value_va, false)
+        .YearMonth => return format_month_text(mut s, value_va, true)
+        .General | .File | .Year => {}
+        _ => return format_number_text(mut s, value_va, mode)
+    }
+    if has_desc && desc.canonical_name == "System.FileAttributes" {
+        let (hr, nv) = propvar_convert_number(mut s, value_va, 32u32, false)
+        if hr < 0i32 { return (hr, Vec.new()) }
+        let attrs = nv.mag.to_u32()
+        let out: Vec<u16> = Vec.new()
+        let spec: [(u32, u16); 7] = [
+            (1u32, 82u16), (4u32, 83u16), (0x20u32, 65u16), (0x800u32, 67u16)
+            (0x4000u32, 69u16), (0x1000u32, 79u16), (0x2000u32, 73u16)
+        ]
+        for i in 0u64..7u64 {
+            if (attrs & spec[i].0) != 0u32 { out.push(spec[i].1) }
+        }
+        return (S_OK, move out)
+    }
+    if rules_opt is .Some(rules) {
+        let (dhr, txt_opt) = prop_enum_display(mut s, rules, value_va)
+        if dhr < 0i32 { return (dhr, Vec.new()) }
+        if txt_opt is .Some(t) { return (S_OK, str_to_wide_units(t)) }
+    }
+    if vt == VT_FILETIME || vt == VT_DATE {
+        return format_date_text(mut s, value_va, flags)
+    }
+    let ptr_va = alloc_temp(mut s, 8u64)
+    if ptr_va == 0u64 { return (E_OUTOFMEMORY, Vec.new()) }
+    let shr = pv_to_string_alloc(mut s, value_va, ptr_va)
+    let raw_va = guest_rd_u64(ptr_va) ?? 0u64
+    free_temp(mut s, ptr_va)
+    if shr < 0i32 { return (shr, Vec.new()) }
+    if raw_va == 0u64 { return (S_OK, Vec.new()) }
+    let text = read_wide_z_units(raw_va)
+    PropsysCoreHost.task_mem_free(raw_va)
+    if ((flags & PDFF_FILENAME) != 0i32 || (mode is .File)) && is_string_vt(vt) {
+        text = trim_extension(move text)
+    }
+    (S_OK, move text)
+}
+
+priv fn count_ones_i32(v: i32) -> u32 {
+    let x = v.cast_unsigned()
+    let c = 0u32
+    while x != 0u32 {
+        c += x & 1u32
+        x >>= 1
+    }
+    c
+}
+
+priv fn display_format_alloc(
+    mut s: PropsysCoreState,
+    move desc_opt: Option<PropDesc>,
+    value_va: u64,
+    flags: i32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    let time_mask = PDFF_SHORTTIME | PDFF_LONGTIME | PDFF_HIDETIME
+    let date_mask = PDFF_SHORTDATE | PDFF_LONGDATE | PDFF_HIDEDATE
+    if value_va == 0u64
+        || (flags & (-1i32 ^ 0x3FF7i32)) != 0i32
+        || count_ones_i32(flags & time_mask) > 1u32
+        || count_ones_i32(flags & date_mask) > 1u32
+        || ((flags & PDFF_READONLY) != 0i32 && (flags & PDFF_USEEDITINVITATION) == 0i32)
+    {
+        return E_INVALIDARG
+    }
+    let has_desc = desc_opt.is_some()
+    let desc = match move desc_opt {
+        .Some(d) => move d
+        .None => PropDesc { canonical_name: "", fmtid: port_bytes.Guid.nil(), pid: 0u32, vt: VT_EMPTY, meta: .None }
+    }
+    let (thr, raw_text) = display_as_text(mut s, has_desc, clone_prop_desc(desc), value_va, flags)
+    let hr = if pv_vt(value_va) == VT_EMPTY { S_FALSE } else { S_OK }
+    let text: Vec<u16> = if (flags & PDFF_USEEDITINVITATION) != 0i32
+        && (thr == DISP_E_TYPEMISMATCH || thr == E_INVALIDARG || thr == HRESULT_ARITHMETIC_OVERFLOW || (thr >= 0i32 && raw_text.len() == 0u64))
+    {
+        hr = S_OK
+        if (flags & PDFF_READONLY) != 0i32 {
+            str_to_wide_units("Unknown")
+        } else {
+            let inv: Option<str> = if has_desc {
+                match desc.meta { .Some(m) => clone_opt_str(m.invitation), .None => .None }
+            } else { .None }
+            match inv {
+                .Some(iv) => str_to_wide_units(iv)
+                .None => return E_NOTIMPL
+            }
+        }
+    } else if thr < 0i32 {
+        return thr
+    } else {
+        move raw_text
+    }
+    if text.len() > 0u64 {
+        if (flags & PDFF_NOAUTOREADINGORDER) == 0i32 {
+            text = apply_reading_order(move text)
+        }
+        if (flags & PDFF_PREFIXNAME) != 0i32 && has_desc && (prop_desc_view_flags(desc) & 0x200u32) == 0u32 {
+            if prop_column_label(desc) is .Some(lbl) {
+                let prefixed: Vec<u16> = Vec.with_capacity(lbl.len() + 2u64 + text.len())
+                push_units_from_str(mut prefixed, lbl)
+                push_units_from_str(mut prefixed, ": ")
+                for i in 0u64..text.len() { prefixed.push(text[i]) }
+                text = move prefixed
+            }
+        }
+    }
+    let mem = alloc_cotask_wide_units(text.view_of())
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(out_va, mem)
+    hr
+}

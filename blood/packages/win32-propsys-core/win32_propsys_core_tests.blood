@@ -1,0 +1,1291 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Contract, registration, lifecycle, fail-closed `.Unavailable`, unaligned
+/// memory, XMM `f64`, time conversion, and scalar/`PROPVARIANT`/`VARIANT`
+/// unit tests (plus shared `TestHost` harness) for `win32_propsys_core` (0x5D).
+namespace win32_propsys_core
+
+// ---------------------------------------------------------------------------
+// Shared guest-memory & TestHost harness
+// ---------------------------------------------------------------------------
+
+priv const MOCK_CB_STREAM_BASE: u64 = 0x0000_0000_4D00_0000u64
+priv const MOCK_CB_STREAM_END: u64 = 0x0000_0000_4D00_0010u64
+priv const MOCK_CB_ITEM_BASE: u64 = 0x0000_0000_4D00_0100u64
+priv const MOCK_CB_ITEM_END: u64 = 0x0000_0000_4D00_0110u64
+priv const MOCK_CB_HANDLER_BASE: u64 = 0x0000_0000_4D00_0200u64
+priv const MOCK_CB_HANDLER_END: u64 = 0x0000_0000_4D00_0210u64
+priv const MOCK_CB_OBJ_BASE: u64 = 0x0000_0000_4D00_0300u64
+priv const MOCK_CB_OBJ_END: u64 = 0x0000_0000_4D00_0310u64
+priv const MOCK_CB_CREATE_BASE: u64 = 0x0000_0000_4D00_0400u64
+priv const MOCK_CB_CREATE_END: u64 = 0x0000_0000_4D00_0410u64
+
+priv const IID_MOCK_ISTREAM: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_000Cu32
+    data2: 0x0000u16
+    data3: 0x0000u16
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+
+priv struct MockStream {
+    pub data: Vec<u8>
+    pub pos: u64
+    pub refs: u32
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct MockSafeArray {
+    pub vt: u16 = 0u16
+    pub dims: u32 = 0u32
+    pub elemsize: u32 = 0u32
+    pub count: u64 = 0u64
+    pub data_va: u64 = 0u64
+    pub destroyed: bool = false
+}
+
+priv struct TestHostData {
+    pub heap_base: u64
+    pub heap_len: u64
+    pub heap_cur: u64
+    pub stream_vtbl: u64
+    pub item_vtbl: u64
+    pub handler_vtbl: u64
+    pub obj_vtbl: u64
+    pub create_vtbl: u64
+    pub deny_va: u64
+    pub has_apt: bool
+    pub apt_id: u64
+    pub clear_count: u64
+    pub release_count: u64
+    pub proxy_calls: u64
+    pub ord400_calls: u64
+    pub adapter_calls: u64
+    pub multiplex_calls: u64
+    pub pss_calls: u64
+    pub handler_init_path: str
+    pub item_path: str
+    pub fake_handler_va: u64
+    pub fake_adapter_va: u64
+    pub fake_ord400_va: u64
+    pub fake_pss_store_va: u64
+    pub streams: Map<u64, MockStream>
+    pub arrays: Map<u64, MockSafeArray>
+    pub reg_sz: Map<str, str>
+    pub files: Map<str, Vec<u8>>
+    pub resources: Map<u32, str>
+    pub called_ids: Set<u32>
+}
+
+priv fn th_data_new(heap_base: u64, heap_len: u64) -> TestHostData {
+    TestHostData {
+        heap_base
+        heap_len
+        heap_cur: 0u64
+        stream_vtbl: 0u64
+        item_vtbl: 0u64
+        handler_vtbl: 0u64
+        obj_vtbl: 0u64
+        create_vtbl: 0u64
+        deny_va: 0u64
+        has_apt: true
+        apt_id: 1u64
+        clear_count: 0u64
+        release_count: 0u64
+        proxy_calls: 0u64
+        ord400_calls: 0u64
+        adapter_calls: 0u64
+        multiplex_calls: 0u64
+        pss_calls: 0u64
+        handler_init_path: ""
+        item_path: "C:\\docs\\sample.txt"
+        fake_handler_va: 0u64
+        fake_adapter_va: 0u64
+        fake_ord400_va: 0u64
+        fake_pss_store_va: 0u64
+        streams: Map.new()
+        arrays: Map.new()
+        reg_sz: Map.new()
+        files: Map.new()
+        resources: Map.new()
+        called_ids: Set.new()
+    }
+}
+
+priv fn th_bump(mut d: TestHostData, bytes: u64, align: u64) -> u64 {
+    let eff = if align < 8u64 { 8u64 } else { align }
+    let need = if bytes == 0u64 { 8u64 } else { bytes }
+    let rem = d.heap_cur % eff
+    let off = if rem == 0u64 { d.heap_cur } else { d.heap_cur + (eff - rem) }
+    if off > d.heap_len || need > d.heap_len - off { return 0u64 }
+    d.heap_cur = off + need
+    d.heap_base + off
+}
+
+priv linear struct TestHostHandle {
+    pub inner: std.sync.Shared<std.sync.Mutex<TestHostData>>
+}
+
+priv fn th_new(heap_base: u64, heap_len: u64) -> TestHostHandle {
+    TestHostHandle { inner: std.sync.Shared.new_mutex(th_data_new(heap_base, heap_len)) }
+}
+
+priv fn th_share(h: TestHostHandle) -> TestHostHandle {
+    TestHostHandle { inner: std.sync.Shared.share(h.inner) }
+}
+
+priv fn th_drop(move h: TestHostHandle) {
+    let TestHostHandle { inner } = h
+    std.sync.Shared.release_mutex(move inner)
+}
+
+priv fn t_vm_alloc(bytes: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    let eff = if ps == 0u64 { 4096u64 } else { ps }
+    let len = align_up64(bytes, eff) ?? eff
+    let base = port_guest_mem.GuestMemSys.vm_alloc(0u64, len, port_guest_mem.PROT_RW, 0i32)
+    assert base != 0u64
+    port_guest_mem.GuestMemSys.zero(base, len)
+    (base, len)
+}
+
+priv fn t_vm_free(base: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if base != 0u64 && len != 0u64 {
+        let _ = port_guest_mem.GuestMemSys.vm_free(base, len)
+    }
+}
+
+priv fn t_put_w(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let u = str_to_wide_units(text)
+    for i in 0u64..u.len() {
+        let _ = guest_wr_u16(va + i * 2u64, u[i])
+    }
+    let _ = guest_wr_u16(va + u.len() * 2u64, 0u16)
+}
+
+priv fn t_put_a(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.of_str(text)
+    for i in 0u64..b.len() {
+        let _ = guest_wr_u8(va + i, b[i])
+    }
+    let _ = guest_wr_u8(va + b.len(), 0u8)
+}
+
+priv fn t_get_w(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return "" }
+    read_wide_z_str_lossy(va)
+}
+
+priv fn t_wstr_bytes_z(text: str) -> Vec<u8> {
+    let u = str_to_wide_units(text)
+    let b = std.bytes.Bytes.with_capacity((u.len() + 1u64) * 2u64)
+    for i in 0u64..u.len() { b.push_u16_le(u[i]) }
+    b.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn th_alloc(h: TestHostHandle, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = std.sync.Shared.with_mutex(h.inner) { mut d => th_bump(mut d, bytes, 8u64) }
+    if p != 0u64 && bytes > 0u64 { let _ = guest_zero(p, bytes) }
+    p
+}
+
+priv fn th_alloc_wstr(h: TestHostHandle, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let u = str_to_wide_units(text)
+    let p = th_alloc(h, (u.len() + 1u64) * 2u64)
+    if p != 0u64 { t_put_w(p, text) }
+    p
+}
+
+priv fn th_alloc_bstr(h: TestHostHandle, src_va: u64, cch: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let nbytes = cch.to_u64() * 2u64
+    let raw = th_alloc(h, 4u64 + nbytes + 2u64)
+    if raw == 0u64 { return 0u64 }
+    let _ = guest_wr_u32(raw, nbytes.to_u32())
+    if src_va != 0u64 && nbytes > 0u64 {
+        if guest_read_bytes(src_va, nbytes) is .Some(bs) {
+            let _ = guest_write_bytes(raw + 4u64, bs.view_of())
+        }
+    }
+    let _ = guest_wr_u16(raw + 4u64 + nbytes, 0u16)
+    raw + 4u64
+}
+
+priv fn th_alloc_bstr_str(h: TestHostHandle, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let u = str_to_wide_units(text)
+    let nbytes = u.len() * 2u64
+    let raw = th_alloc(h, 4u64 + nbytes + 2u64)
+    if raw == 0u64 { return 0u64 }
+    let _ = guest_wr_u32(raw, nbytes.to_u32())
+    t_put_w(raw + 4u64, text)
+    raw + 4u64
+}
+
+priv fn th_init_vtables(h: TestHostHandle) needs { port_guest_mem.GuestMemSys } {
+    let sv = th_alloc(h, 16u64 * 8u64)
+    let iv = th_alloc(h, 16u64 * 8u64)
+    let hv = th_alloc(h, 16u64 * 8u64)
+    let ov = th_alloc(h, 16u64 * 8u64)
+    let cv = th_alloc(h, 16u64 * 8u64)
+    for i in 0u64..16u64 {
+        let _ = guest_wr_u64(sv + i * 8u64, MOCK_CB_STREAM_BASE + i)
+        let _ = guest_wr_u64(iv + i * 8u64, MOCK_CB_ITEM_BASE + i)
+        let _ = guest_wr_u64(hv + i * 8u64, MOCK_CB_HANDLER_BASE + i)
+        let _ = guest_wr_u64(ov + i * 8u64, MOCK_CB_OBJ_BASE + i)
+        let _ = guest_wr_u64(cv + i * 8u64, MOCK_CB_CREATE_BASE + i)
+    }
+    let h_obj = th_alloc(h, 8u64)
+    let _ = guest_wr_u64(h_obj, hv)
+    let a_obj = th_alloc(h, 8u64)
+    let _ = guest_wr_u64(a_obj, ov)
+    let o_obj = th_alloc(h, 8u64)
+    let _ = guest_wr_u64(o_obj, ov)
+    let p_obj = th_alloc(h, 8u64)
+    let _ = guest_wr_u64(p_obj, ov)
+    std.sync.Shared.with_mutex(h.inner) { mut d =>
+        d.stream_vtbl = sv
+        d.item_vtbl = iv
+        d.handler_vtbl = hv
+        d.obj_vtbl = ov
+        d.create_vtbl = cv
+        d.fake_handler_va = h_obj
+        d.fake_adapter_va = a_obj
+        d.fake_ord400_va = o_obj
+        d.fake_pss_store_va = p_obj
+    }
+}
+
+priv fn th_make_stream(h: TestHostHandle, init_bytes: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vtbl = std.sync.Shared.with_mutex(h.inner) { d => d.stream_vtbl }
+    let obj = th_alloc(h, 8u64)
+    if obj == 0u64 { return 0u64 }
+    let _ = guest_wr_u64(obj, vtbl)
+    let vec: Vec<u8> = Vec.with_capacity(init_bytes.len())
+    for i in 0u64..init_bytes.len() { vec.push(init_bytes[i]) }
+    std.sync.Shared.with_mutex(h.inner) { mut d =>
+        d.streams.insert(obj, MockStream { data: move vec, pos: 0u64, refs: 1u32 })
+    }
+    obj
+}
+
+priv fn th_pv_copy_deep(h: TestHostHandle, dst_va: u64, src_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if dst_va == 0u64 || src_va == 0u64 { return E_POINTER }
+    let raw = read_raw_pv(src_va)
+    write_raw_pv(dst_va, raw)
+    let vt = raw_pv_vt(raw)
+    if vt == VT_LPWSTR {
+        let p = guest_rd_u64(src_va + 8u64) ?? 0u64
+        if p != 0u64 {
+            let dup = th_alloc_wstr(h, t_get_w(p))
+            if dup == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(dst_va + 8u64, dup)
+        }
+    } else if vt == VT_BSTR {
+        let p = guest_rd_u64(src_va + 8u64) ?? 0u64
+        if p != 0u64 {
+            let nb = guest_rd_u32(p - 4u64) ?? 0u32
+            let dup = th_alloc_bstr(h, p, nb / 2u32)
+            if dup == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(dst_va + 8u64, dup)
+        }
+    } else if vt == (VT_VECTOR | VT_LPWSTR) {
+        let cnt = (guest_rd_u32(src_va + 8u64) ?? 0u32).to_u64()
+        let ptrs = guest_rd_u64(src_va + 16u64) ?? 0u64
+        let arr = th_alloc(h, std.num.max(cnt, 1u64) * 8u64)
+        for i in 0u64..cnt {
+            let sp = guest_rd_u64(ptrs + i * 8u64) ?? 0u64
+            let _ = guest_wr_u64(arr + i * 8u64, if sp == 0u64 { 0u64 } else { th_alloc_wstr(h, t_get_w(sp)) })
+        }
+        let _ = guest_wr_u64(dst_va + 16u64, arr)
+    } else if vt == VT_CLSID {
+        let p = guest_rd_u64(src_va + 8u64) ?? 0u64
+        if p != 0u64 {
+            if read_guid(p) is .Some(g) {
+                let dup = th_alloc(h, 16u64)
+                write_guid(dup, g)
+                let _ = guest_wr_u64(dst_va + 8u64, dup)
+            }
+        }
+    } else if vt == VT_BLOB || vt == (VT_VECTOR | VT_UI1) {
+        let n = (guest_rd_u32(src_va + 8u64) ?? 0u32).to_u64()
+        let p = guest_rd_u64(src_va + 16u64) ?? 0u64
+        let dup = th_alloc(h, std.num.max(n, 1u64))
+        if n > 0u64 && p != 0u64 {
+            if guest_read_bytes(p, n) is .Some(bs) { let _ = guest_write_bytes(dup, bs.view_of()) }
+        }
+        let _ = guest_wr_u64(dst_va + 16u64, dup)
+    }
+    S_OK
+}
+
+priv fn th_var_change_type(h: TestHostHandle, dst: u64, src: u64, vt: u16) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || src == 0u64 { return E_INVALIDARG }
+    let svt = pv_vt(src)
+    let raw = read_raw_pv(src)
+    if svt == vt { return th_pv_copy_deep(h, dst, src) }
+    pv_init(dst)
+    if vt == VT_BSTR {
+        if svt == VT_I4 {
+            let v = (guest_rd_u32(src + 8u64) ?? 0u32).cast_signed().to_i64()
+            pv_set_vt(dst, VT_BSTR)
+            let _ = guest_wr_u64(dst + 8u64, th_alloc_bstr_str(h, std.text.show(v)))
+            return S_OK
+        }
+        if svt == VT_UI4 {
+            let v = (guest_rd_u32(src + 8u64) ?? 0u32).to_u64()
+            pv_set_vt(dst, VT_BSTR)
+            let _ = guest_wr_u64(dst + 8u64, th_alloc_bstr_str(h, std.text.show(v)))
+            return S_OK
+        }
+        if svt == VT_EMPTY {
+            pv_set_vt(dst, VT_BSTR)
+            let _ = guest_wr_u64(dst + 8u64, th_alloc_bstr_str(h, ""))
+            return S_OK
+        }
+        if svt == VT_LPWSTR {
+            let p = guest_rd_u64(src + 8u64) ?? 0u64
+            pv_set_vt(dst, VT_BSTR)
+            let _ = guest_wr_u64(dst + 8u64, th_alloc_bstr_str(h, t_get_w(p)))
+            return S_OK
+        }
+    }
+    if svt == VT_BSTR || svt == VT_LPWSTR {
+        let p = guest_rd_u64(src + 8u64) ?? 0u64
+        let txt = t_get_w(p)
+        if vt == VT_I4 || vt == VT_I2 || vt == VT_I8 || vt == VT_UI2 || vt == VT_UI4 || vt == VT_UI8 {
+            let (phr, sm, _) = parse_int_str(txt)
+            if phr < 0i32 { return DISP_E_TYPEMISMATCH }
+            pv_set_vt(dst, vt)
+            if sm.neg {
+                let _ = guest_wr_u64(dst + 8u64, sm_to_i64(sm).cast_unsigned())
+            } else {
+                let _ = guest_wr_u64(dst + 8u64, sm.mag)
+            }
+            return S_OK
+        }
+        if vt == VT_R8 {
+            if (try std.num.parse_f64(txt)) is .Ok(f) {
+                pv_set_vt(dst, VT_R8)
+                let _ = guest_wr_u64(dst + 8u64, std.f64.to_bits(f))
+                return S_OK
+            }
+            return DISP_E_TYPEMISMATCH
+        }
+    }
+    if svt == VT_I4 || svt == VT_UI4 || svt == VT_I2 || svt == VT_UI2 || svt == VT_I8 || svt == VT_UI8 {
+        let v_i64: i64 = match svt {
+            VT_I2 => u16_to_i16(guest_rd_u16(src + 8u64) ?? 0u16).to_i64()
+            VT_UI2 => (guest_rd_u16(src + 8u64) ?? 0u16).to_i64()
+            VT_I4 => (guest_rd_u32(src + 8u64) ?? 0u32).cast_signed().to_i64()
+            VT_UI4 => (guest_rd_u32(src + 8u64) ?? 0u32).to_i64()
+            _ => (guest_rd_u64(src + 8u64) ?? 0u64).cast_signed()
+        }
+        if vt == VT_I2 || vt == VT_UI2 || vt == VT_I4 || vt == VT_UI4 || vt == VT_I8 || vt == VT_UI8 {
+            pv_set_vt(dst, vt)
+            let _ = guest_wr_u64(dst + 8u64, v_i64.cast_unsigned())
+            return S_OK
+        }
+        if vt == VT_R8 || vt == VT_DATE {
+            pv_set_vt(dst, vt)
+            let _ = guest_wr_u64(dst + 8u64, std.f64.to_bits(v_i64.to_f64()))
+            return S_OK
+        }
+    }
+    if svt == VT_R8 && (vt == VT_I4 || vt == VT_I8) {
+        let f = std.f64.from_bits(guest_rd_u64(src + 8u64) ?? 0u64)
+        pv_set_vt(dst, vt)
+        let _ = guest_wr_u64(dst + 8u64, f.to_i64().cast_unsigned())
+        return S_OK
+    }
+    let _ = raw
+    DISP_E_TYPEMISMATCH
+}
+
+priv fn th_sa_elemsize(vt: u16) -> u32 {
+    match vt {
+        VT_I1 | VT_UI1 => 1u32
+        VT_I2 | VT_UI2 | VT_BOOL => 2u32
+        VT_I4 | VT_UI4 | VT_R4 | VT_ERROR | VT_INT | VT_UINT => 4u32
+        VT_I8 | VT_UI8 | VT_R8 | VT_CY | VT_DATE | VT_BSTR | VT_UNKNOWN | VT_DISPATCH => 8u32
+        VT_DECIMAL => 16u32
+        VT_VARIANT => 24u32
+        _ => 0u32
+    }
+}
+
+priv fn th_call_stream(h: TestHostHandle, slot: u64, obj: u64, a1: u64, a2: u64, a3: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if slot == 0u64 {
+        if a2 == 0u64 { return .Some(E_POINTER.cast_unsigned().to_u64()) }
+        let .Some(iid) = read_guid(a1) else { return .Some(E_POINTER.cast_unsigned().to_u64()) }
+        if iid == IID_IUNKNOWN || iid == IID_MOCK_ISTREAM {
+            let _ = guest_wr_u64(a2, obj)
+            return .Some(S_OK.cast_unsigned().to_u64())
+        }
+        let _ = guest_wr_u64(a2, 0u64)
+        return .Some(E_NOINTERFACE.cast_unsigned().to_u64())
+    }
+    if slot == 1u64 { return .Some(2u64) }
+    if slot == 2u64 {
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.release_count += 1u64 }
+        return .Some(0u64)
+    }
+    if slot == 3u64 {
+        // IStream::Read(pv, cb, pcbRead)
+        let cb = low_u32(a2).to_u64()
+        let chunk = std.sync.Shared.with_mutex(h.inner) { mut d =>
+            let out: Vec<u8> = Vec.new()
+            if d.streams.remove(obj) is .Some(st) {
+                let avail = if st.pos < st.data.len() { st.data.len() - st.pos } else { 0u64 }
+                let take = if cb < avail { cb } else { avail }
+                for i in 0u64..take { out.push(st.data[st.pos + i]) }
+                st.pos += take
+                d.streams.insert(obj, move st)
+            }
+            out
+        }
+        if chunk.len() > 0u64 { let _ = guest_write_bytes(a1, chunk.view_of()) }
+        if a3 != 0u64 { let _ = guest_wr_u32(a3, chunk.len().to_u32()) }
+        let hr = if chunk.len() == cb { S_OK } else { S_FALSE }
+        return .Some(hr.cast_unsigned().to_u64())
+    }
+    if slot == 4u64 {
+        // IStream::Write(pv, cb, pcbWritten)
+        let cb = low_u32(a2).to_u64()
+        let .Some(bytes) = guest_read_bytes(a1, cb) else { return .Some(STG_E_WRITEFAULT.cast_unsigned().to_u64()) }
+        std.sync.Shared.with_mutex(h.inner) { mut d =>
+            if d.streams.remove(obj) is .Some(st) {
+                for i in 0u64..bytes.len() {
+                    let idx = st.pos + i
+                    if idx < st.data.len() { st.data[idx] = bytes[i] } else { st.data.push(bytes[i]) }
+                }
+                st.pos += bytes.len()
+                d.streams.insert(obj, move st)
+            }
+        }
+        if a3 != 0u64 { let _ = guest_wr_u32(a3, cb.to_u32()) }
+        return .Some(S_OK.cast_unsigned().to_u64())
+    }
+    if slot == 5u64 {
+        // IStream::Seek(dlibMove, dwOrigin, plibNewPosition)
+        let mv = a1.cast_signed()
+        let orig = low_u32(a2)
+        let npos = std.sync.Shared.with_mutex(h.inner) { mut d =>
+            let p = 0u64
+            if d.streams.remove(obj) is .Some(st) {
+                let base_i: i64 = match orig {
+                    0u32 => 0i64
+                    1u32 => st.pos.cast_signed()
+                    _ => st.data.len().cast_signed()
+                }
+                let next_i = base_i + mv
+                st.pos = if next_i < 0i64 { 0u64 } else { next_i.cast_unsigned() }
+                p = st.pos
+                d.streams.insert(obj, move st)
+            }
+            p
+        }
+        if a3 != 0u64 { let _ = guest_wr_u64(a3, npos) }
+        return .Some(S_OK.cast_unsigned().to_u64())
+    }
+    if slot == 12u64 {
+        // IStream::Stat(pstatstg, grfStatFlag) -> cbSize at offset 16
+        let sz = std.sync.Shared.with_mutex(h.inner) { d =>
+            if d.streams.get_view(obj) is .Some(st) { st.data.len() } else { 0u64 }
+        }
+        let _ = guest_zero(a1, 80u64)
+        let _ = guest_wr_u64(a1 + 16u64, sz)
+        return .Some(S_OK.cast_unsigned().to_u64())
+    }
+    .Some(E_NOTIMPL.cast_unsigned().to_u64())
+}
+
+priv fn th_reg_key(hkey: u64, subkey: [u16], has_vn: bool, vn: [u16]) -> str {
+    let sk = to_ascii_lowercase(wide_units_to_str_lossy(subkey))
+    let v = if has_vn { to_ascii_lowercase(wide_units_to_str_lossy(vn)) } else { "" }
+    "${hkey}|${sk}|${v}"
+}
+
+priv layer TestHost(move h: TestHostHandle): PropsysCoreHost needs { port_guest_mem.GuestMemSys } {
+    defer th_drop(move h)
+
+    fn check_guest_range(addr: u64, len: u64, _write: bool) -> Option<bool> {
+        let deny = std.sync.Shared.with_mutex(h.inner) { d => d.deny_va }
+        if deny != 0u64 && addr == deny { return .Some(false) }
+        if addr == 0u64 || checked_add64(addr, len).is_none() { return .Some(false) }
+        .Some(true)
+    }
+
+    fn is_valid_callback(target: u64) -> bool {
+        (target >= MOCK_CB_STREAM_BASE && target < MOCK_CB_STREAM_END)
+            || (target >= MOCK_CB_ITEM_BASE && target < MOCK_CB_ITEM_END)
+            || (target >= MOCK_CB_HANDLER_BASE && target < MOCK_CB_HANDLER_END)
+            || (target >= MOCK_CB_OBJ_BASE && target < MOCK_CB_OBJ_END)
+            || (target >= MOCK_CB_CREATE_BASE && target < MOCK_CB_CREATE_END)
+    }
+
+    fn call_guest(target: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5: u64, _a6: u64, _a7: u64) -> Option<u64> {
+        if target >= MOCK_CB_STREAM_BASE && target < MOCK_CB_STREAM_END {
+            return th_call_stream(h, target - MOCK_CB_STREAM_BASE, a0, a1, a2, a3)
+        }
+        if target >= MOCK_CB_ITEM_BASE && target < MOCK_CB_ITEM_END {
+            let slot = target - MOCK_CB_ITEM_BASE
+            if slot == 0u64 {
+                if read_guid(a1) == .Some(IID_ISHELLITEM) || read_guid(a1) == .Some(IID_IUNKNOWN) {
+                    let _ = guest_wr_u64(a2, a0)
+                    return .Some(0u64)
+                }
+                let _ = guest_wr_u64(a2, 0u64)
+                return .Some(E_NOINTERFACE.cast_unsigned().to_u64())
+            }
+            if slot == 1u64 { return .Some(2u64) }
+            if slot == 2u64 { return .Some(0u64) }
+            if slot == 5u64 {
+                let p = std.sync.Shared.with_mutex(h.inner) { d => d.item_path.clone() }
+                let _ = guest_wr_u64(a2, th_alloc_wstr(h, p))
+                return .Some(0u64)
+            }
+            return .Some(E_NOTIMPL.cast_unsigned().to_u64())
+        }
+        if target >= MOCK_CB_HANDLER_BASE && target < MOCK_CB_HANDLER_END {
+            let slot = target - MOCK_CB_HANDLER_BASE
+            if slot == 0u64 {
+                if read_guid(a1) == .Some(IID_IINITIALIZEWITHFILE) || read_guid(a1) == .Some(IID_IPROPERTYSTORE) || read_guid(a1) == .Some(IID_IUNKNOWN) {
+                    let _ = guest_wr_u64(a2, a0)
+                    return .Some(0u64)
+                }
+                let _ = guest_wr_u64(a2, 0u64)
+                return .Some(E_NOINTERFACE.cast_unsigned().to_u64())
+            }
+            if slot == 1u64 { return .Some(2u64) }
+            if slot == 2u64 {
+                std.sync.Shared.with_mutex(h.inner) { mut d => d.release_count += 1u64 }
+                return .Some(0u64)
+            }
+            if slot == 3u64 {
+                let path = t_get_w(a1)
+                std.sync.Shared.with_mutex(h.inner) { mut d => d.handler_init_path = move path }
+                return .Some(0u64)
+            }
+            return .Some(E_NOTIMPL.cast_unsigned().to_u64())
+        }
+        if target >= MOCK_CB_OBJ_BASE && target < MOCK_CB_OBJ_END {
+            let slot = target - MOCK_CB_OBJ_BASE
+            if slot == 0u64 {
+                if read_guid(a1) == .Some(IID_IPROPERTYSETSTORAGE) || read_guid(a1) == .Some(IID_IPROPERTYSTORE) || read_guid(a1) == .Some(IID_IUNKNOWN) {
+                    let _ = guest_wr_u64(a2, a0)
+                    return .Some(0u64)
+                }
+                let _ = guest_wr_u64(a2, 0u64)
+                return .Some(E_NOINTERFACE.cast_unsigned().to_u64())
+            }
+            if slot == 1u64 { return .Some(2u64) }
+            if slot == 2u64 {
+                std.sync.Shared.with_mutex(h.inner) { mut d => d.release_count += 1u64 }
+                return .Some(0u64)
+            }
+            return .Some(E_NOTIMPL.cast_unsigned().to_u64())
+        }
+        if target >= MOCK_CB_CREATE_BASE && target < MOCK_CB_CREATE_END {
+            let slot = target - MOCK_CB_CREATE_BASE
+            if slot == 0u64 {
+                let _ = guest_wr_u64(a2, a0)
+                return .Some(0u64)
+            }
+            if slot == 3u64 {
+                let hv = std.sync.Shared.with_mutex(h.inner) { d => d.fake_handler_va }
+                if a4 != 0u64 { let _ = guest_wr_u64(a4, hv) }
+                return .Some(0u64)
+            }
+            return .Some(0u64)
+        }
+        .None
+    }
+
+    fn task_mem_alloc(bytes: u64) -> u64 { th_alloc(h, bytes) }
+    fn task_mem_free(_ptr: u64) {}
+    fn bstr_alloc_len(src_va: u64, cch: u32) -> u64 { th_alloc_bstr(h, src_va, cch) }
+    fn bstr_byte_len(bstr_va: u64) -> u32 {
+        if bstr_va == 0u64 { 0u32 } else { guest_rd_u32(bstr_va - 4u64) ?? 0u32 }
+    }
+
+    fn prop_variant_clear(pv_va: u64) -> i32 {
+        if pv_va == 0u64 { return E_INVALIDARG }
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.clear_count += 1u64 }
+        pv_init(pv_va)
+        S_OK
+    }
+    fn prop_variant_copy(dst_va: u64, src_va: u64) -> i32 { th_pv_copy_deep(h, dst_va, src_va) }
+    fn variant_clear(var_va: u64) -> i32 {
+        if var_va == 0u64 { return E_INVALIDARG }
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.clear_count += 1u64 }
+        pv_init(var_va)
+        S_OK
+    }
+    fn variant_copy(dst_va: u64, src_va: u64) -> i32 { th_pv_copy_deep(h, dst_va, src_va) }
+    fn variant_copy_ind(dst_va: u64, src_va: u64) -> i32 {
+        if dst_va == 0u64 || src_va == 0u64 { return E_INVALIDARG }
+        let vt = pv_vt(src_va)
+        if (vt & VT_BYREF) != 0u16 {
+            let base_vt = vt & (0xFFFFu16 ^ VT_BYREF)
+            let p = guest_rd_u64(src_va + 8u64) ?? 0u64
+            if p == 0u64 { return E_INVALIDARG }
+            pv_init(dst_va)
+            pv_set_vt(dst_va, base_vt)
+            if base_vt == VT_I4 { let _ = guest_wr_u32(dst_va + 8u64, guest_rd_u32(p) ?? 0u32); return S_OK }
+            return DISP_E_BADVARTYPE
+        }
+        th_pv_copy_deep(h, dst_va, src_va)
+    }
+    fn variant_change_type_ex(dst_va: u64, src_va: u64, _lcid: u32, _flags: u16, vt: u16) -> i32 {
+        th_var_change_type(h, dst_va, src_va, vt)
+    }
+    fn var_cmp(left_va: u64, right_va: u64, _lcid: u32, _flags: u32) -> i32 {
+        let la = pv_vt(left_va)
+        let lb = pv_vt(right_va)
+        if la == VT_I4 && lb == VT_I4 {
+            let a = (guest_rd_u32(left_va + 8u64) ?? 0u32).cast_signed()
+            let b = (guest_rd_u32(right_va + 8u64) ?? 0u32).cast_signed()
+            return if a < b { 0i32 } else if a > b { 2i32 } else { 1i32 }
+        }
+        if la == VT_BSTR && lb == VT_BSTR {
+            let a = t_get_w(guest_rd_u64(left_va + 8u64) ?? 0u64)
+            let b = t_get_w(guest_rd_u64(right_va + 8u64) ?? 0u64)
+            return if a < b { 0i32 } else if a > b { 2i32 } else { 1i32 }
+        }
+        if la == VT_EMPTY && lb == VT_EMPTY { return 1i32 }
+        DISP_E_TYPEMISMATCH
+    }
+    fn var_r8_from_str(str_va: u64, _lcid: u32, _flags: u32) -> HostHrF64 {
+        let txt = t_get_w(str_va)
+        match try std.num.parse_f64(txt) {
+            .Ok(v) => HostHrF64 { hr: S_OK, value: v }
+            .Err(_) => HostHrF64 { hr: DISP_E_TYPEMISMATCH, value: 0.0f64 }
+        }
+    }
+    fn var_bool_from_str(str_va: u64, _lcid: u32, _flags: u32) -> HostHrI16 {
+        let txt = to_ascii_lowercase(t_get_w(str_va))
+        if txt == "true" { HostHrI16 { hr: S_OK, value: VARIANT_TRUE } }
+        else if txt == "false" { HostHrI16 { hr: S_OK, value: VARIANT_FALSE } }
+        else { HostHrI16 { hr: DISP_E_TYPEMISMATCH, value: 0i16 } }
+    }
+
+    fn safearray_create(vt: u16, dims: u32, bounds_va: u64) -> u64 {
+        let es = th_sa_elemsize(vt)
+        if es == 0u32 || dims == 0u32 { return 0u64 }
+        let hdr = th_alloc(h, 24u64 + dims.to_u64() * 8u64)
+        if hdr == 0u64 { return 0u64 }
+        let cnt = 1u64
+        for i in 0u64..dims.to_u64() {
+            let c = guest_rd_u32(bounds_va + i * 8u64) ?? 0u32
+            let lb = guest_rd_u32(bounds_va + i * 8u64 + 4u64) ?? 0u32
+            let _ = guest_wr_u32(hdr + 24u64 + i * 8u64, c)
+            let _ = guest_wr_u32(hdr + 28u64 + i * 8u64, lb)
+            cnt *= c.to_u64()
+        }
+        let data = th_alloc(h, std.num.max(cnt * es.to_u64(), 8u64))
+        let _ = guest_wr_u16(hdr, dims.to_u16())
+        let _ = guest_wr_u32(hdr + 4u64, es)
+        let _ = guest_wr_u64(hdr + 16u64, data)
+        std.sync.Shared.with_mutex(h.inner) { mut d =>
+            d.arrays.insert(hdr, MockSafeArray { vt, dims, elemsize: es, count: cnt, data_va: data, destroyed: false })
+        }
+        hdr
+    }
+    fn safearray_create_vector(vt: u16, lbound: i32, count: u32) -> u64 {
+        let es = th_sa_elemsize(vt)
+        if es == 0u32 { return 0u64 }
+        let hdr = th_alloc(h, 32u64)
+        let data = th_alloc(h, std.num.max(count.to_u64() * es.to_u64(), 8u64))
+        let _ = guest_wr_u16(hdr, 1u16)
+        let _ = guest_wr_u32(hdr + 4u64, es)
+        let _ = guest_wr_u64(hdr + 16u64, data)
+        let _ = guest_wr_u32(hdr + 24u64, count)
+        let _ = guest_wr_u32(hdr + 28u64, lbound.cast_unsigned())
+        std.sync.Shared.with_mutex(h.inner) { mut d =>
+            d.arrays.insert(hdr, MockSafeArray { vt, dims: 1u32, elemsize: es, count: count.to_u64(), data_va: data, destroyed: false })
+        }
+        hdr
+    }
+    fn safearray_destroy(psa_va: u64) -> i32 {
+        std.sync.Shared.with_mutex(h.inner) { mut d =>
+            if d.arrays.remove(psa_va) is .Some(a) {
+                let upd = a
+                upd.destroyed = true
+                d.arrays.insert(psa_va, upd)
+                S_OK
+            } else {
+                E_INVALIDARG
+            }
+        }
+    }
+    fn safearray_access_data(psa_va: u64) -> HostHrPtr {
+        std.sync.Shared.with_mutex(h.inner) { d =>
+            match d.arrays.lookup(psa_va) {
+                .Some(a) => HostHrPtr { hr: S_OK, ptr: a.data_va }
+                .None => HostHrPtr { hr: E_INVALIDARG, ptr: 0u64 }
+            }
+        }
+    }
+    fn safearray_unaccess_data(_psa_va: u64) -> i32 { S_OK }
+    fn safearray_get_dim(psa_va: u64) -> u32 {
+        std.sync.Shared.with_mutex(h.inner) { d => if d.arrays.lookup(psa_va) is .Some(a) { a.dims } else { 0u32 } }
+    }
+    fn safearray_get_elemsize(psa_va: u64) -> u32 {
+        std.sync.Shared.with_mutex(h.inner) { d => if d.arrays.lookup(psa_va) is .Some(a) { a.elemsize } else { 0u32 } }
+    }
+    fn safearray_get_vartype(psa_va: u64) -> HostHrU16 {
+        std.sync.Shared.with_mutex(h.inner) { d =>
+            match d.arrays.lookup(psa_va) {
+                .Some(a) => HostHrU16 { hr: S_OK, value: a.vt }
+                .None => HostHrU16 { hr: E_INVALIDARG, value: 0u16 }
+            }
+        }
+    }
+
+    fn current_apartment_id() -> Option<HostApartmentId> {
+        std.sync.Shared.with_mutex(h.inner) { d =>
+            if d.has_apt { Option.Some(HostApartmentId { kind: .Sta, id: d.apt_id }) } else { Option.None }
+        }
+    }
+    fn co_create_free_threaded_marshaler(_outer_va: u64) -> HostHrPtr {
+        let ov = std.sync.Shared.with_mutex(h.inner) { d => d.obj_vtbl }
+        let p = th_alloc(h, 8u64)
+        let _ = guest_wr_u64(p, ov)
+        HostHrPtr { hr: S_OK, ptr: p }
+    }
+    fn co_create_instance_inproc(_clsid_va: u64, _riid_va: u64) -> HostHrPtr {
+        let hv = std.sync.Shared.with_mutex(h.inner) { d => d.fake_handler_va }
+        if hv == 0u64 { HostHrPtr { hr: CLASS_E_CLASSNOTAVAILABLE, ptr: 0u64 } }
+        else { HostHrPtr { hr: S_OK, ptr: hv } }
+    }
+    fn create_stream_on_hglobal(_delete_on_release: bool) -> HostHrPtr {
+        let empty: [u8; 0] = []
+        let st = th_make_stream(h, empty)
+        HostHrPtr { hr: if st != 0u64 { S_OK } else { E_OUTOFMEMORY }, ptr: st }
+    }
+    fn ole_save_to_stream(_persist_va: u64, _stream_va: u64) -> i32 { E_NOTIMPL }
+    fn ole_load_from_stream(_stream_va: u64, _riid_va: u64) -> HostHrPtr { HostHrPtr { hr: E_NOTIMPL, ptr: 0u64 } }
+
+    fn ps_proxy_class_object(_rclsid_va: u64, _riid_va: u64, ppv_va: u64) -> i32 {
+        let p = std.sync.Shared.with_mutex(h.inner) { mut d => d.proxy_calls += 1u64; d.fake_adapter_va }
+        if ppv_va != 0u64 { let _ = guest_wr_u64(ppv_va, p) }
+        S_OK
+    }
+    fn ps_create_adapter_from_property_store(_store_va: u64, _riid_va: u64, ppv_va: u64) -> i32 {
+        let p = std.sync.Shared.with_mutex(h.inner) { mut d => d.adapter_calls += 1u64; d.fake_adapter_va }
+        if ppv_va != 0u64 { let _ = guest_wr_u64(ppv_va, p) }
+        S_OK
+    }
+    fn ps_create_multiplex_property_store(_objects_va: u64, _count: u32, _riid_va: u64, ppv_va: u64) -> i32 {
+        let p = std.sync.Shared.with_mutex(h.inner) { mut d => d.multiplex_calls += 1u64; d.fake_adapter_va }
+        if ppv_va != 0u64 { let _ = guest_wr_u64(ppv_va, p) }
+        S_OK
+    }
+    fn ps_create_property_store_from_property_set_storage(_sets_va: u64, _mode: u32, _riid_va: u64, ppv_va: u64) -> i32 {
+        let p = std.sync.Shared.with_mutex(h.inner) { mut d => d.pss_calls += 1u64; d.fake_pss_store_va }
+        if ppv_va != 0u64 { let _ = guest_wr_u64(ppv_va, p) }
+        S_OK
+    }
+    fn ps_create_property_provider_ord400(_delegate_va: u64, _riid_va: u64, ppv_va: u64) -> i32 {
+        let p = std.sync.Shared.with_mutex(h.inner) { mut d => d.ord400_calls += 1u64; d.fake_ord400_va }
+        if ppv_va != 0u64 { let _ = guest_wr_u64(ppv_va, p) }
+        S_OK
+    }
+    fn prop_variant_to_variant(pv_va: u64, var_va: u64) -> i32 {
+        if pv_va == 0u64 || var_va == 0u64 { return E_INVALIDARG }
+        let vt = pv_vt(pv_va)
+        pv_init(var_va)
+        if vt == VT_LPWSTR {
+            let p = guest_rd_u64(pv_va + 8u64) ?? 0u64
+            pv_set_vt(var_va, VT_BSTR)
+            let _ = guest_wr_u64(var_va + 8u64, th_alloc_bstr_str(h, t_get_w(p)))
+            return S_OK
+        }
+        th_pv_copy_deep(h, var_va, pv_va)
+    }
+
+    fn decode_ansi(bytes: [u8]) -> Option<Vec<u16>> {
+        let out: Vec<u16> = Vec.with_capacity(bytes.len())
+        for i in 0u64..bytes.len() { out.push(bytes[i].to_u16()) }
+        .Some(move out)
+    }
+    fn encode_ansi(units: [u16]) -> Option<Vec<u8>> {
+        let out: Vec<u8> = Vec.with_capacity(units.len())
+        for i in 0u64..units.len() { out.push((units[i] & 0xFFu16).to_u8()) }
+        .Some(move out)
+    }
+    fn get_user_default_lcid() -> u32 { 0x0409u32 }
+    fn get_locale_info_w(_lcid: u32, lctype: u32) -> Option<Vec<u16>> {
+        if lctype == 0x70u32 { return .Some(str_to_wide_units("0")) }
+        .None
+    }
+    fn get_string_type_bidi(_units: [u16]) -> Option<Vec<u16>> { .None }
+    fn get_date_format_w(_lcid: u32, _flags: u32, st: SystemTime) -> Option<Vec<u16>> {
+        .Some(str_to_wide_units("${st.year}-${st.month}-${st.day}"))
+    }
+    fn get_time_format_w(_lcid: u32, _flags: u32, st: SystemTime) -> Option<Vec<u16>> {
+        .Some(str_to_wide_units("${st.hour}:${st.minute}"))
+    }
+    fn str_cmp_w(_a: [u16], _b: [u16], _mode: u32) -> Option<i32> { .None }
+    fn fold_upper_u16(_ch: u16) -> Option<u16> { .None }
+    fn fold_lower_u16(_ch: u16) -> Option<u16> { .None }
+
+    fn filetime_to_local_filetime(utc_ticks: u64) -> Option<u64> { .Some(utc_ticks) }
+    fn systemtime_to_tz_local(utc: SystemTime) -> Option<SystemTime> { .Some(utc) }
+    fn get_local_time() -> Option<SystemTime> {
+        .Some(SystemTime { year: 2020u16, month: 1u16, day_of_week: 3u16, day: 1u16, hour: 0u16, minute: 0u16, second: 0u16, milliseconds: 0u16 })
+    }
+
+    fn reg_get_value_w(hkey: u64, subkey: [u16], has_vn: bool, vn: [u16], _flags: u32) -> HostRegValue {
+        let k = th_reg_key(hkey, subkey, has_vn, vn)
+        let val_opt = std.sync.Shared.with_mutex(h.inner) { d => d.reg_sz.lookup(k) }
+        match val_opt {
+            .Some(s) => HostRegValue { error: ERROR_SUCCESS, reg_type: REG_SZ, data: t_wstr_bytes_z(s) }
+            .None => HostRegValue { error: 2u32, reg_type: 0u32, data: [] }
+        }
+    }
+    fn sh_get_settings_show_extensions() -> Option<bool> { .Some(true) }
+    fn sh_load_indirect_string(_src: [u16]) -> HostHrWide { HostHrWide { hr: E_NOTIMPL, units: [] } }
+    fn sh_create_mem_stream(data_va: u64, len: u32) -> u64 {
+        let n = len.to_u64()
+        if n == 0u64 || data_va == 0u64 {
+            let empty: [u8; 0] = []
+            return th_make_stream(h, empty)
+        }
+        match guest_read_bytes(data_va, n) {
+            .Some(bs) => th_make_stream(h, bs.view_of())
+            .None => 0u64
+        }
+    }
+    fn sh_create_stream_on_file_w(_path_va: u64, _mode: u32) -> HostHrPtr { HostHrPtr { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn sh_format_date_time_w(_ft_va: u64, _flags_va: u64, buf_va: u64, cch: u32) -> Option<i32> {
+        let txt = "2020-01-01"
+        write_truncated_wide(txt, buf_va, cch)
+        let n = std.num.min(txt.len(), cch.to_u64() - 1u64) + 1u64
+        .Some(n.to_i32())
+    }
+    fn str_ret_to_str_w(strret_va: u64, _pidl_va: u64, out_va: u64) -> i32 {
+        if strret_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
+        let kind = guest_rd_u32(strret_va) ?? 99u32
+        if kind == 2u32 {
+            // STRRET_CSTR
+            let s = read_ansi_z_bytes(strret_va + 4u64)
+            let txt = (try std.text.from_utf8_slice(s.view_of())).ok() ?? ""
+            let _ = guest_wr_u64(out_va, th_alloc_wstr(h, txt))
+            return S_OK
+        }
+        E_NOTIMPL
+    }
+    fn str_ret_to_bstr(strret_va: u64, _pidl_va: u64, out_va: u64) -> i32 {
+        if strret_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
+        let kind = guest_rd_u32(strret_va) ?? 99u32
+        if kind == 2u32 {
+            let s = read_ansi_z_bytes(strret_va + 4u64)
+            let txt = (try std.text.from_utf8_slice(s.view_of())).ok() ?? ""
+            let _ = guest_wr_u64(out_va, th_alloc_bstr_str(h, txt))
+            return S_OK
+        }
+        E_NOTIMPL
+    }
+    fn str_format_byte_size_w(_bytes: i64) -> Option<Vec<u16>> { .None }
+    fn str_format_kb_size_w(_bytes: i64) -> Option<Vec<u16>> { .None }
+    fn load_string_w(_hinst: u64, id: u32) -> Option<Vec<u16>> {
+        let r = std.sync.Shared.with_mutex(h.inner) { d => d.resources.lookup(id) }
+        match r {
+            .Some(s) => .Some(str_to_wide_units(s))
+            .None => .Some([])
+        }
+    }
+    fn expand_environment_strings_w(src: [u16]) -> Option<Vec<u16>> { .Some(clone_units(src)) }
+    fn get_full_path_name_w(src: [u16]) -> Option<Vec<u16>> { .Some(clone_units(src)) }
+    fn read_guest_file(path: [u16], _max_bytes: u64) -> HostFileResult {
+        let k = to_ascii_lowercase(wide_units_to_str_lossy(path))
+        std.sync.Shared.with_mutex(h.inner) { d =>
+            match d.files.get_view(k) {
+                .Some(bs) => {
+                    let out: Vec<u8> = Vec.with_capacity(bs.len())
+                    for i in 0u64..bs.len() { out.push(bs[i]) }
+                    HostFileResult { hr: S_OK, data: move out }
+                }
+                .None => HostFileResult { hr: HRESULT_ERROR_FILE_NOT_FOUND, data: [] }
+            }
+        }
+    }
+}
+
+priv fn t_call(mut st: PropsysCoreState, name: str, a0: u64, a1: u64, a2: u64, a3: u64) -> DispatchResult needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let .Some(id) = export_id_by_name(name) else { assert false; return DispatchResult.default() }
+    let .Some(va) = export_token(id) else { assert false; return DispatchResult.default() }
+    let .Some(r) = dispatch_va_with_host(mut st, va, Win64Args.from_regs(a0, a1, a2, a3, 0u64)) else {
+        assert false
+        return DispatchResult.default()
+    }
+    r
+}
+
+priv fn t_call_stk(mut st: PropsysCoreState, name: str, a0: u64, a1: u64, a2: u64, a3: u64, stk: u64) -> DispatchResult needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let .Some(id) = export_id_by_name(name) else { assert false; return DispatchResult.default() }
+    let .Some(va) = export_token(id) else { assert false; return DispatchResult.default() }
+    let .Some(r) = dispatch_va_with_host(mut st, va, Win64Args.from_regs(a0, a1, a2, a3, stk)) else {
+        assert false
+        return DispatchResult.default()
+    }
+    r
+}
+
+priv fn t_call_ord(mut st: PropsysCoreState, ord: u16, a0: u64, a1: u64, a2: u64, a3: u64, stk: u64) -> DispatchResult needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let .Some(id) = export_id_by_ordinal(ord) else { assert false; return DispatchResult.default() }
+    let .Some(va) = export_token(id) else { assert false; return DispatchResult.default() }
+    let .Some(r) = dispatch_va_with_host(mut st, va, Win64Args.from_regs(a0, a1, a2, a3, stk)) else {
+        assert false
+        return DispatchResult.default()
+    }
+    r
+}
+
+priv fn t_call_xmm(mut st: PropsysCoreState, name: str, a0: u64, a1: u64, xmm0: u64, xmm1: u64) -> DispatchResult needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let .Some(id) = export_id_by_name(name) else { assert false; return DispatchResult.default() }
+    let .Some(va) = export_token(id) else { assert false; return DispatchResult.default() }
+    let .Some(r) = dispatch_va_xmm_with_host(mut st, va, Win64Args.from_regs(a0, a1, 0u64, 0u64, 0u64), Win64XmmArgs.new(xmm0, xmm1, 0u64, 0u64)) else {
+        assert false
+        return DispatchResult.default()
+    }
+    r
+}
+
+priv fn t_com(mut st: PropsysCoreState, obj: u64, slot: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let .Some(r) = com_call_raw(mut st, obj, slot, a1, a2, a3, a4, 0u64, 0u64) else { assert false; return 0u64 }
+    r
+}
+
+// ---------------------------------------------------------------------------
+// 1. Registration, ordinals, band bounds, lifecycle & .Unavailable
+// ---------------------------------------------------------------------------
+
+test "propsys_core registration contract and band bounds" {
+    assert DISPATCH_BASE == 0xFFFF_4000_5D00_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert LOCAL_NAMED_COUNT == 92u64
+    assert ORDINAL_COUNT == 18u64
+    assert EXPORT_COUNT == 110u64
+    assert DISPATCH_END == 0xFFFF_4000_5D00_06E0u64
+    assert DISPATCH_END < VTHUNK_BASE
+    assert VTHUNK_COUNT == 140u64
+    assert VTHUNK_END < BAND_LIMIT
+    assert data_exports().is_empty()
+    assert ordinal_exports().len() == 18u64
+
+    // Check XMM markers (7, 55, 73 only).
+    let xmm_cnt = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        assert export_name_by_id(id).is_some()
+        if is_xmm_export_id(id) { xmm_cnt += 1u64 }
+        if i < LOCAL_NAMED_COUNT {
+            assert !is_ordinal_only(id)
+            assert ordinal_for_id(id).is_none()
+            let nm = export_name_by_id(id).unwrap_or("")
+            assert export_id_by_name(nm) == .Some(id)
+        } else {
+            assert is_ordinal_only(id)
+            let ord = ordinal_for_id(id).unwrap_or(0u16)
+            assert ord != 0u16
+            assert export_id_by_ordinal(ord) == .Some(id)
+            let nm = export_name_by_id(id).unwrap_or("")
+            assert export_id_by_name(nm).is_none()
+        }
+    }
+    assert xmm_cnt == 3u64
+    assert export_id_by_name("#402").is_none()
+    assert export_id_by_name("#422").is_none()
+    assert export_id_by_ordinal(400u16).is_none()
+    assert export_id_by_ordinal(415u16).is_none()
+    assert export_id_by_ordinal(416u16).is_none()
+    assert export_id_by_ordinal(3u16).is_none()
+    assert export_name_by_id(110u32).is_none()
+    assert export_token(110u32).is_none()
+    assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+    assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+    assert !is_dispatch_va(DISPATCH_END)
+    assert is_dispatch_va(DISPATCH_BASE)
+    assert is_vthunk_va(VTHUNK_BASE)
+    assert !is_vthunk_va(VTHUNK_END)
+    assert is_any_token(DISPATCH_BASE + 16u64)
+    assert is_any_token(VTHUNK_BASE + 16u64)
+
+    // RegisterError validation.
+    let reg_err = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg_err, 0u64, 16u64)) == .Err(.NullBase)
+    assert (try register_exports_at(mut reg_err, DISPATCH_BASE, 0u64)) == .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg_err, 0xFFFF_FFFF_FFFF_FFE0u64, 16u64)) == .Err(.AddressOverflow)
+
+    // Fresh registration yields 110; second call is idempotent (0).
+    let reg = win32_abi_core.DllRegistry.new()
+    assert register_exports(mut reg) == 110u64
+    assert register_exports(mut reg) == 0u64
+    assert reg.resolve_name(PROPSYS_DLL, "DllCanUnloadNow")? == .FnPtr(DISPATCH_BASE + 32u64)
+    assert reg.resolve_ordinal(PROPSYS_DLL, 409u16)? == .FnPtr(DISPATCH_BASE + 99u64 * 16u64)
+    assert reg.resolve_ordinal(PROPSYS_DLL, 422u16)? == .FnPtr(DISPATCH_BASE + 109u64 * 16u64)
+    assert !reg.contains_direct(PROPSYS_DLL, .Name("#402"))
+
+    // Preserve existing 0-hop FnPtr/DataPtr; upgrade WineStub.
+    let reg2 = win32_abi_core.DllRegistry.new()
+    let existing_fn = 0xFFFF_4000_0100_0040u64
+    let existing_data = 0xFFFF_4000_0100_0080u64
+    reg2.register_export(PROPSYS_DLL, .Name("DllCanUnloadNow"), .FnPtr(existing_fn))
+    reg2.register_export(PROPSYS_DLL, .Ordinal(421u16), .DataPtr(existing_data))
+    reg2.register_export(PROPSYS_DLL, .Name("VariantCompare"), .WineStub { module: PROPSYS_DLL, key: .Name("VariantCompare"), syscall: false })
+    reg2.register_export(PROPSYS_DLL, .Ordinal(422u16), .WineStub { module: PROPSYS_DLL, key: .Ordinal(422u16), syscall: false })
+    assert register_exports(mut reg2) == 108u64
+    assert reg2.resolve_name(PROPSYS_DLL, "DllCanUnloadNow")? == .FnPtr(existing_fn)
+    assert reg2.resolve_ordinal(PROPSYS_DLL, 421u16)? == .DataPtr(existing_data)
+    assert reg2.resolve_name(PROPSYS_DLL, "VariantCompare")? == .FnPtr(DISPATCH_BASE + 68u64 * 16u64)
+    assert reg2.resolve_ordinal(PROPSYS_DLL, 422u16)? == .FnPtr(DISPATCH_BASE + 109u64 * 16u64)
+}
+
+test "propsys_core lifecycle and fail-closed unavailable host" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (mem, mem_len) = t_vm_alloc(16_384u64)
+        defer t_vm_free(mem, mem_len)
+        let st = new()
+        assert !st.is_destroyed()
+        assert st.arena_mapped_bytes() == 0u64
+
+        // DllCanUnloadNow returns S_FALSE under .Unavailable.
+        let r0 = dispatch_va(mut st, DISPATCH_BASE + 2u64 * 16u64, Win64Args.default())
+        assert r0 is .Some(res) && low_i32(res.rax) == S_FALSE
+
+        // InitPropVariantFromCLSID -> E_OUTOFMEMORY without task_mem_alloc.
+        write_guid(mem, IID_IUNKNOWN)
+        let r_clsid = dispatch_va(mut st, DISPATCH_BASE + 6u64 * 16u64, Win64Args.from_regs(mem, mem + 64u64, 0u64, 0u64, 0u64))
+        assert r_clsid is .Some(res) && low_i32(res.rax) == E_OUTOFMEMORY
+
+        // PSCreatePropertyChangeArray -> CO_E_NOTINITIALIZED without apartment.
+        let stk = mem + 4096u64
+        write_guid(mem + 128u64, IID_IPROPERTYCHANGEARRAY)
+        let _ = guest_wr_u64(stk, mem + 128u64)
+        let _ = guest_wr_u64(stk + 8u64, mem + 160u64)
+        let r_ca = dispatch_va(mut st, DISPATCH_BASE + 26u64 * 16u64, Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, stk))
+        assert r_ca is .Some(res) && low_i32(res.rax) == CO_E_NOTINITIALIZED
+
+        // #417 -> E_NOTIMPL without #400 delegate hook.
+        let _ = guest_wr_u64(stk + 16u64, mem + 128u64)
+        let _ = guest_wr_u64(stk + 24u64, mem + 160u64)
+        let r_417 = dispatch_va(mut st, DISPATCH_BASE + 105u64 * 16u64, Win64Args.from_regs(mem, 1u64, 0u64, 0u64, stk))
+        assert r_417 is .Some(res) && low_i32(res.rax) == E_NOTIMPL
+
+        // InitPropVariantFromResource -> E_NOTIMPL without load_string_w.
+        let r_res = dispatch_va(mut st, DISPATCH_BASE + 15u64 * 16u64, Win64Args.from_regs(1u64, 1u64, mem + 64u64, 0u64, 0u64))
+        assert r_res is .Some(res) && low_i32(res.rax) == E_NOTIMPL
+
+        // DllGetClassObject(CLSID_PSFactoryBuffer) -> E_NOTIMPL.
+        write_guid(mem + 200u64, CLSID_PS_FACTORY_BUFFER)
+        write_guid(mem + 216u64, IID_ICLASSFACTORY)
+        let r_px = dispatch_va(mut st, DISPATCH_BASE + 3u64 * 16u64, Win64Args.from_regs(mem + 200u64, mem + 216u64, mem + 240u64, 0u64, 0u64))
+        assert r_px is .Some(res) && low_i32(res.rax) == E_NOTIMPL
+
+        // PSLookupPropertyHandlerCLSID -> HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED) (0x80070032).
+        t_put_w(mem + 300u64, "C:\\a.txt")
+        let r_lk = dispatch_va(mut st, DISPATCH_BASE + 43u64 * 16u64, Win64Args.from_regs(mem + 300u64, mem + 350u64, 0u64, 0u64, 0u64))
+        assert r_lk is .Some(res) && res.rax == 0x8007_0032u64
+
+        // PSGetItemPropertyHandler -> CO_E_NOTINITIALIZED.
+        let r_ih = dispatch_va(mut st, DISPATCH_BASE + 33u64 * 16u64, Win64Args.from_regs(mem, 0u64, mem + 128u64, mem + 160u64, 0u64))
+        assert r_ih is .Some(res) && low_i32(res.rax) == CO_E_NOTINITIALIZED
+
+        // Idempotent destroy; post-destroy dispatch returns .None.
+        st.destroy()
+        assert st.is_destroyed()
+        assert st.arena_mapped_bytes() == 0u64
+        st.destroy()
+        assert dispatch_va(mut st, DISPATCH_BASE, Win64Args.default()).is_none()
+        assert dispatch_va_xmm(mut st, DISPATCH_BASE + 7u64 * 16u64, Win64Args.default(), Win64XmmArgs.default()).is_none()
+        assert dispatch_va(mut st, VTHUNK_BASE, Win64Args.default()).is_none()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Time conversion, XMM f64, unaligned (+1) buffers & scalar exports
+// ---------------------------------------------------------------------------
+
+test "propsys_core scalars xmm unaligned and time conversion" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (mem, mem_len) = t_vm_alloc(65_536u64)
+        defer t_vm_free(mem, mem_len)
+        let (heap, heap_len) = t_vm_alloc(262_144u64)
+        defer t_vm_free(heap, heap_len)
+        let mh = th_new(heap, heap_len)
+        th_init_vtables(mh)
+        std.sync.Shared.with_mutex(mh.inner) { mut d =>
+            d.resources.insert(42u32, "HelloRes")
+        }
+        let mref = th_share(mh)
+        defer th_drop(move mh)
+        provide { TestHost(move mref) } {
+            let st = new()
+            defer st.destroy_with_host()
+
+            // Deliberately unaligned (+1) PROPVARIANT and output addresses.
+            let pv = mem + 1u64
+            let pv2 = mem + 65u64
+            let out = mem + 201u64
+            let g_in = mem + 301u64
+            let g_out = mem + 333u64
+            let sample_g = port_bytes.Guid {
+                data1: 0x1234_5678u32
+                data2: 0x9ABCu16
+                data3: 0xDEF0u16
+                data4: [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8]
+            }
+            write_guid(g_in, sample_g)
+
+            // XMM: InitPropVariantFromDouble, PropVariantToDouble, PropVariantToDoubleWithDefault, VariantToDoubleWithDefault.
+            let bits = std.f64.to_bits(-3.25f64)
+            let def_bits = std.f64.to_bits(9.5f64)
+            assert low_i32(t_call_xmm(mut st, "InitPropVariantFromDouble", 0u64, pv, bits, 0u64).rax) == S_OK
+            assert pv_vt(pv) == VT_R8
+            assert low_i32(t_call(mut st, "PropVariantToDouble", pv, out, 0u64, 0u64).rax) == S_OK
+            assert guest_rd_u64(out) == .Some(bits)
+            let rd = t_call_xmm(mut st, "PropVariantToDoubleWithDefault", pv, 0u64, 0u64, def_bits)
+            assert rd.returns_xmm0 && rd.xmm0 == bits
+            let rvd = t_call_xmm(mut st, "VariantToDoubleWithDefault", pv, 0u64, 0u64, def_bits)
+            assert rvd.returns_xmm0 && rvd.xmm0 == bits
+            pv_init(pv2)
+            assert t_call_xmm(mut st, "PropVariantToDoubleWithDefault", pv2, 0u64, 0u64, def_bits).xmm0 == def_bits
+            assert t_call_xmm(mut st, "VariantToDoubleWithDefault", pv2, 0u64, 0u64, def_bits).xmm0 == def_bits
+
+            // Integers & booleans.
+            assert low_i32(t_call(mut st, "InitPropVariantFromBoolean", 1u64, pv, 0u64, 0u64).rax) == S_OK
+            assert t_call(mut st, "PropVariantToBooleanWithDefault", pv, 0u64, 0u64, 0u64).rax == 1u64
+            assert low_i32(t_call(mut st, "VariantToBoolean", pv, out, 0u64, 0u64).rax) == S_OK
+            assert guest_rd_u32(out) == .Some(1u32)
+            assert t_call(mut st, "VariantToBooleanWithDefault", pv2, 1u64, 0u64, 0u64).rax == 1u64
+
+            assert low_i32(t_call(mut st, "InitPropVariantFromInt16", 0xFFFDu64, pv, 0u64, 0u64).rax) == S_OK // -3
+            assert low_i32(t_call(mut st, "PropVariantToInt16", pv, out, 0u64, 0u64).rax) == S_OK
+            assert u16_to_i16(guest_rd_u16(out) ?? 0u16) == -3i16
+            assert low_i16(t_call(mut st, "PropVariantToInt16WithDefault", pv, 7u64, 0u64, 0u64).rax) == -3i16
+            assert low_i32(t_call(mut st, "VariantToInt16", pv, out, 0u64, 0u64).rax) == S_OK
+            assert low_i16(t_call(mut st, "VariantToInt16WithDefault", pv2, 0xFFFEu64, 0u64, 0u64).rax) == -2i16
+
+            assert low_i32(t_call(mut st, "InitPropVariantFromUInt16", 512u64, pv, 0u64, 0u64).rax) == S_OK
+            assert low_i32(t_call(mut st, "PropVariantToUInt16", pv, out, 0u64, 0u64).rax) == S_OK
+            assert guest_rd_u16(out) == .Some(512u16)
+            assert low_u16(t_call(mut st, "PropVariantToUInt16WithDefault", pv, 1u64, 0u64, 0u64).rax) == 512u16
+            assert low_i32(t_call(mut st, "VariantToUInt16", pv, out, 0u64, 0u64).rax) == S_OK
+            assert low_u16(t_call(mut st, "VariantToUInt16WithDefault", pv2, 9u64, 0u64, 0u64).rax) == 9u16
+
+            assert low_i32(t_call(mut st, "InitPropVariantFromInt32", (-42i32).cast_unsigned().to_u64(), pv, 0u64, 0u64).rax) == S_OK
+            assert low_i32(t_call(mut st, "PropVariantToInt32WithDefault", pv, 0u64, 0u64, 0u64).rax) == -42i32
+            assert low_i32(t_call(mut st, "VariantToInt32", pv, out, 0u64, 0u64).rax) == S_OK
+            assert low_i32(t_call(mut st, "VariantToInt32WithDefault", pv2, 11u64, 0u64, 0u64).rax) == 11i32
+
+            assert low_u32(t_call(mut st, "PropVariantToUInt32WithDefault", pv2, 77u64, 0u64, 0u64).rax) == 77u32
+            assert low_i32(t_call(mut st, "InitPropVariantFromInt64", (-999_999_999_999i64).cast_unsigned(), pv, 0u64, 0u64).rax) == S_OK
+            assert t_call(mut st, "PropVariantToInt64WithDefault", pv, 0u64, 0u64, 0u64).rax.cast_signed() == -999_999_999_999i64
+            assert low_i32(t_call(mut st, "VariantToInt64", pv, out, 0u64, 0u64).rax) == S_OK
+            assert t_call(mut st, "VariantToInt64WithDefault", pv2, 5u64, 0u64, 0u64).rax == 5u64
+
+            assert low_i32(t_call(mut st, "InitPropVariantFromUInt64", 123_456_789_012u64, pv, 0u64, 0u64).rax) == S_OK
+            assert t_call(mut st, "PropVariantToUInt64WithDefault", pv, 0u64, 0u64, 0u64).rax == 123_456_789_012u64
+            assert low_i32(t_call(mut st, "VariantToUInt64", pv, out, 0u64, 0u64).rax) == S_OK
+            assert t_call(mut st, "VariantToUInt64WithDefault", pv2, 8u64, 0u64, 0u64).rax == 8u64
+            pv_init(pv)
+            pv_set_vt(pv, VT_UI4)
+            let _ = guest_wr_u32(pv + 8u64, 123u32)
+            assert low_i32(t_call(mut st, "VariantToUInt32", pv, out, 0u64, 0u64).rax) == S_OK
+            assert guest_rd_u32(out) == .Some(123u32)
+            assert low_u32(t_call(mut st, "VariantToUInt32WithDefault", pv, 0u64, 0u64, 0u64).rax) == 123u32
+            assert low_i32(t_call(mut st, "VariantToDouble", pv, out, 0u64, 0u64).rax) == S_OK
+
+            // GUID & Buffer exports (unaligned +1).
+            assert low_i32(t_call(mut st, "InitPropVariantFromCLSID", g_in, pv, 0u64, 0u64).rax) == S_OK
+            assert low_i32(t_call(mut st, "PropVariantToGUID", pv, g_out, 0u64, 0u64).rax) == S_OK
+            assert read_guid(g_out) == .Some(sample_g)
+            assert low_i32(t_call(mut st, "InitPropVariantFromGUID", g_in, pv, 0u64, 0u64).rax) == S_OK
+            assert low_i32(t_call(mut st, "InitPropVariantFromGUIDAsBuffer", g_in, pv, 0u64, 0u64).rax) == S_OK
+            assert low_i32(t_call(mut st, "PropVariantToBuffer", pv, g_out, 16u64, 0u64).rax) == S_OK
+            assert read_guid(g_out) == .Some(sample_g)
+            assert low_i32(t_call(mut st, "InitPropVariantFromBuffer", g_in, 4u64, pv, 0u64).rax) == S_OK
+            assert low_i32(t_call(mut st, "InitVariantFromBuffer", g_in, 4u64, pv, 0u64).rax) == S_OK
+            assert low_i32(t_call(mut st, "InitPropVariantFromGUIDAsString", g_in, pv, 0u64, 0u64).rax) == S_OK
+            assert t_get_w(guest_rd_u64(pv + 8u64) ?? 0u64) == "{12345678-9ABC-DEF0-1122-334455667788}"
+            assert low_i32(t_call(mut st, "InitVariantFromGUIDAsString", g_in, pv, 0u64, 0u64).rax) == S_OK
+            assert low_i32(t_call(mut st, "VariantToGUID", pv, g_out, 0u64, 0u64).rax) == S_OK
+            assert read_guid(g_out) == .Some(sample_g)
+
+            // StringWithDefault: null BSTR returns empty_wstr_va (not default).
+            let def_s = mem + 500u64
+            t_put_w(def_s, "fallback")
+            pv_init(pv)
+            pv_set_vt(pv, VT_BSTR)
+            let p_empty = t_call(mut st, "PropVariantToStringWithDefault", pv, def_s, 0u64, 0u64).rax
+            assert p_empty != 0u64 && p_empty != def_s && t_get_w(p_empty) == ""
+            let vp_empty = t_call(mut st, "VariantToStringWithDefault", pv, def_s, 0u64, 0u64).rax
+            assert vp_empty == p_empty
+            assert t_call(mut st, "PropVariantToStringWithDefault", pv2, def_s, 0u64, 0u64).rax == def_s
+
+            // String vector, BSTR, VariantToString*, Resource, StrRet, ChangeType, Compare.
+            let s1 = mem + 600u64
+            let s2 = mem + 640u64
+            let sarr = mem + 700u64
+            t_put_w(s1, "alpha")
+            t_put_w(s2, "beta")
+            let _ = guest_wr_u64(sarr, s1)
+            let _ = guest_wr_u64(sarr + 8u64, s2)
+            assert low_i32(t_call(mut st, "InitPropVariantFromStringVector", sarr, 2u64, pv, 0u64).rax) == S_OK
+            assert pv_vt(pv) == (VT_VECTOR | VT_LPWSTR)
+            assert low_i32(t_call(mut st, "PropVariantToBSTR", pv, out, 0u64, 0u64).rax) == S_OK
+            assert t_get_w(guest_rd_u64(out) ?? 0u64) == "alpha; beta"
+
+            assert low_i32(t_call(mut st, "InitPropVariantFromResource", 1u64, 42u64, pv, 0u64).rax) == S_OK
+            assert t_get_w(guest_rd_u64(pv + 8u64) ?? 0u64) == "HelloRes"
+            assert low_i32(t_call(mut st, "InitVariantFromResource", 1u64, 42u64, pv, 0u64).rax) == S_OK
+            assert low_i32(t_call(mut st, "VariantToString", pv, mem + 800u64, 32u64, 0u64).rax) == S_OK
+            assert t_get_w(mem + 800u64) == "HelloRes"
+            assert low_i32(t_call(mut st, "VariantToStringAlloc", pv, out, 0u64, 0u64).rax) == S_OK
+            assert t_get_w(guest_rd_u64(out) ?? 0u64) == "HelloRes"
+
+            let sr = mem + 901u64 // unaligned STRRET
+            let _ = guest_wr_u32(sr, 2u32) // STRRET_CSTR
+            t_put_a(sr + 4u64, "retstr")
+            assert low_i32(t_call(mut st, "InitPropVariantFromStrRet", sr, 0u64, pv, 0u64).rax) == S_OK
+            assert t_get_w(guest_rd_u64(pv + 8u64) ?? 0u64) == "retstr"
+            assert low_i32(t_call(mut st, "PropVariantToStrRet", pv, mem + 1200u64, 0u64, 0u64).rax) == S_OK
+            assert low_i32(t_call(mut st, "InitVariantFromStrRet", sr, 0u64, pv, 0u64).rax) == S_OK
+            assert low_i32(t_call(mut st, "VariantToStrRet", pv, mem + 1500u64, 0u64, 0u64).rax) == S_OK
+
+            t_put_w(s1, "123")
+            pv_init(pv)
+            pv_set_vt(pv, VT_LPWSTR)
+            let _ = guest_wr_u64(pv + 8u64, s1)
+            assert low_i32(t_call(mut st, "PropVariantChangeType", pv2, pv, 0u64, VT_I4.to_u64()).rax) == S_OK
+            assert pv_vt(pv2) == VT_I4 && guest_rd_u32(pv2 + 8u64) == .Some(123u32)
+            assert low_i32(t_call(mut st, "InitPropVariantFromInt32", 200u64, pv, 0u64, 0u64).rax) == S_OK
+            assert low_i32(t_call(mut st, "PropVariantCompare", pv2, pv, 0u64, 0u64).rax) < 0i32
+            assert low_i32(t_call(mut st, "PropVariantCompareEx", pv, pv2, 0u64, 0u64).rax) > 0i32
+            assert low_i32(t_call(mut st, "VariantCompare", pv2, pv, 0u64, 0u64).rax) < 0i32
+
+            // ClearPropVariantArray & ClearVariantArray.
+            let _ = t_call(mut st, "ClearPropVariantArray", pv, 1u64, 0u64, 0u64)
+            let _ = t_call(mut st, "ClearVariantArray", pv2, 1u64, 0u64, 0u64)
+            assert pv_vt(pv) == VT_EMPTY && pv_vt(pv2) == VT_EMPTY
+
+            // Time conversion parity: 2020-01-01 + 1.9999999s.
+            let ft_va = mem + 1801u64
+            let ft_val = 132_223_104_000_000_000u64 + 19_999_999u64
+            let _ = guest_wr_u64(ft_va, ft_val)
+            assert low_i32(t_call(mut st, "InitPropVariantFromFileTime", ft_va, pv, 0u64, 0u64).rax) == S_OK
+            assert low_i32(t_call(mut st, "PropVariantToFileTime", pv, 0u64, out, 0u64).rax) == S_OK
+            assert guest_rd_u64(out) == .Some(ft_val)
+            assert low_i32(t_call(mut st, "InitVariantFromFileTime", ft_va, pv, 0u64, 0u64).rax) == S_OK
+            let got_d = std.f64.from_bits(guest_rd_u64(pv + 8u64) ?? 0u64)
+            let exp_d = 43_831.0f64 + 1.0f64 / 86_400.0f64
+            assert std.f64.abs(got_d - exp_d) < 1e-12f64
+            assert low_i32(t_call(mut st, "VariantToDosDateTime", pv, out, out + 2u64, 0u64).rax) == S_OK
+            assert guest_rd_u16(out) == .Some(((40u16 << 9) | (1u16 << 5) | 1u16))
+            assert low_i32(t_call(mut st, "VariantToFileTime", pv, 0u64, out, 0u64).rax) == S_OK
+            assert guest_rd_u64(out) == .Some(132_223_104_010_000_000u64)
+            let _ = guest_wr_u64(ft_va, std.u64.MAX)
+            assert low_i32(t_call(mut st, "InitVariantFromFileTime", ft_va, pv, 0u64, 0u64).rax) == E_INVALIDARG
+        }
+    }
+}

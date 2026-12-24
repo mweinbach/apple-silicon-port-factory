@@ -1,0 +1,434 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/propsys.rs, propsys/coercion.rs, and
+// crates/win32-rt/src/misc/oleaut32.rs (OLE DATE / FILETIME / SYSTEMTIME).
+// Wine 12.0-rc2 dlls/propsys/propvar.c, Copyright 2008 James Hawkins for
+// CodeWeavers; dlls/oleaut32/, Copyright 1997-2000 Marcus Meissner.
+
+/// Pure Gregorian calendar, `FILETIME` / `SYSTEMTIME` / `DATE` / DOS-time
+/// conversions and 65-bit signed-magnitude integer arithmetic for
+/// `win32_propsys_core`.
+namespace win32_propsys_core
+
+priv const OLE_EPOCH_CIVIL_DAYS: i64 = -25_569i64 // 1899-12-30 relative to 1970-01-01
+priv const FT_EPOCH_CIVIL_DAYS: i64 = -134_774i64 // 1601-01-01 relative to 1970-01-01
+priv const OLE_MIN_DAY: i64 = -657_434i64 // 0100-01-01
+priv const OLE_MAX_DAY: i64 = 2_958_465i64 // 9999-12-31
+pub const TICKS_PER_DAY: u64 = 864_000_000_000u64
+priv const TICKS_PER_SEC: u64 = 10_000_000u64
+priv const TICKS_PER_MS: u64 = 10_000u64
+
+// ---------------------------------------------------------------------------
+// 65-bit signed-magnitude integer (covers [i64::MIN, u64::MAX] without loss)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct SignedMag {
+    pub neg: bool = false
+    pub mag: u64 = 0u64
+}
+
+pub fn sm_from_u64(v: u64) -> SignedMag {
+    SignedMag { neg: false, mag: v }
+}
+
+pub fn sm_from_i64(v: i64) -> SignedMag {
+    if v >= 0i64 {
+        SignedMag { neg: false, mag: v.cast_unsigned() }
+    } else {
+        SignedMag { neg: true, mag: wrap_sub64(0u64, v.cast_unsigned()) }
+    }
+}
+
+pub fn sm_cmp(a: SignedMag, b: SignedMag) -> i32 {
+    let an = a.neg && a.mag != 0u64
+    let bn = b.neg && b.mag != 0u64
+    if an && !bn { return -1i32 }
+    if !an && bn { return 1i32 }
+    if a.mag == b.mag { return 0i32 }
+    if an {
+        if a.mag > b.mag { -1i32 } else { 1i32 }
+    } else {
+        if a.mag < b.mag { -1i32 } else { 1i32 }
+    }
+}
+
+pub fn sm_eq(a: SignedMag, b: SignedMag) -> bool {
+    sm_cmp(a, b) == 0i32
+}
+
+pub fn sm_is_neg(a: SignedMag) -> bool {
+    a.neg && a.mag != 0u64
+}
+
+pub fn sm_is_zero(a: SignedMag) -> bool {
+    a.mag == 0u64
+}
+
+@overflow(wrap)
+pub fn sm_to_i64(a: SignedMag) -> i64 {
+    if a.neg && a.mag != 0u64 {
+        (0u64 - a.mag).cast_signed()
+    } else {
+        a.mag.cast_signed()
+    }
+}
+
+pub fn sm_to_f64(a: SignedMag) -> f64 {
+    let v = a.mag.to_f64()
+    if a.neg && a.mag != 0u64 { -v } else { v }
+}
+
+pub fn sm_to_string(a: SignedMag) -> str {
+    if a.neg && a.mag != 0u64 {
+        let s = "-"
+        s.push(std.text.show(a.mag))
+        s
+    } else {
+        std.text.show(a.mag)
+    }
+}
+
+@overflow(wrap)
+priv fn wrap_sub64(a: u64, b: u64) -> u64 { a - b }
+
+/// Parse decimal or `0x`/`0X` hex integer string into `SignedMag` (`[i64::MIN, u64::MAX]`).
+/// Returns `(hr, val, had_minus_prefix)`.
+priv fn parse_int_str(s: str) -> (i32, SignedMag, bool) {
+    let t = s.trim()
+    if t.is_empty() { return (DISP_E_TYPEMISMATCH, SignedMag.default(), false) }
+    let neg = false
+    let start = 0u64
+    let b0 = t.byte(0u64)
+    if b0 == 45u8 {
+        neg = true
+        start = 1u64
+    } else if b0 == 43u8 {
+        start = 1u64
+    }
+    let rest_len = t.len() - start
+    if rest_len == 0u64 { return (DISP_E_TYPEMISMATCH, SignedMag.default(), neg) }
+    let base = 10u64
+    if rest_len >= 2u64 && t.byte(start) == 48u8 && (t.byte(start + 1u64) == 120u8 || t.byte(start + 1u64) == 88u8) {
+        base = 16u64
+        start += 2u64
+    }
+    if start >= t.len() { return (DISP_E_TYPEMISMATCH, SignedMag.default(), neg) }
+    // Validate all digits before reporting overflow (matches Rust parse_int_str).
+    for i in start..t.len() {
+        let c = t.byte(i)
+        let ok = if base == 16u64 {
+            (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8) || (c >= 65u8 && c <= 70u8)
+        } else {
+            c >= 48u8 && c <= 57u8
+        }
+        if !ok { return (DISP_E_TYPEMISMATCH, SignedMag.default(), neg) }
+    }
+    let acc = 0u64
+    for i in start..t.len() {
+        let c = t.byte(i)
+        let d = if c >= 48u8 && c <= 57u8 {
+            (c - 48u8).to_u64()
+        } else if c >= 97u8 && c <= 102u8 {
+            (c - 97u8 + 10u8).to_u64()
+        } else {
+            (c - 65u8 + 10u8).to_u64()
+        }
+        let .Some(m) = checked_mul64(acc, base) else { return (HRESULT_ARITHMETIC_OVERFLOW, SignedMag.default(), neg) }
+        let .Some(n) = checked_add64(m, d) else { return (HRESULT_ARITHMETIC_OVERFLOW, SignedMag.default(), neg) }
+        acc = n
+    }
+    if neg && acc > 0x8000_0000_0000_0000u64 {
+        return (HRESULT_ARITHMETIC_OVERFLOW, SignedMag.default(), neg)
+    }
+    (S_OK, SignedMag { neg: neg && acc != 0u64, mag: acc }, neg)
+}
+
+/// Convert `f64` (truncated toward zero) into `SignedMag` in `[-2^63, 2^64 - 1]`.
+priv fn f64_to_signed_mag(d: f64) -> Option<SignedMag> {
+    if !std.f64.is_finite(d) { return .None }
+    if d < -9_223_372_036_854_775_808.0f64 || d >= 18_446_744_073_709_551_616.0f64 {
+        return .None
+    }
+    if d < 0.0f64 {
+        let mag_f = std.f64.floor(-d)
+        let mag = if mag_f >= 9_223_372_036_854_775_808.0f64 {
+            0x8000_0000_0000_0000u64
+        } else {
+            mag_f.to_u64()
+        }
+        .Some(SignedMag { neg: mag != 0u64, mag })
+    } else {
+        let mag = std.f64.floor(d).to_u64()
+        .Some(SignedMag { neg: false, mag })
+    }
+}
+
+priv fn sm_check_range(v: SignedMag, dest_bits: u32, dest_signed: bool) -> bool {
+    if dest_signed {
+        if dest_bits == 65u32 {
+            // [-2^63, 2^64 - 1]
+            if sm_is_neg(v) { v.mag <= 0x8000_0000_0000_0000u64 } else { true }
+        } else {
+            let lim = 1u64 << (dest_bits - 1u32)
+            if sm_is_neg(v) { v.mag <= lim } else { v.mag < lim }
+        }
+    } else {
+        if sm_is_neg(v) { return false }
+        if dest_bits == 64u32 { true } else { v.mag < (1u64 << dest_bits) }
+    }
+}
+
+priv fn f64_trunc(x: f64) -> f64 {
+    if x >= 0.0f64 { std.f64.floor(x) } else { -std.f64.floor(-x) }
+}
+
+priv fn f64_fract(x: f64) -> f64 {
+    x - f64_trunc(x)
+}
+
+// ---------------------------------------------------------------------------
+// Gregorian calendar & FILETIME / SYSTEMTIME / OLE DATE / DOS date-time
+// ---------------------------------------------------------------------------
+
+priv fn div_euclid_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0i64 { q - 1i64 } else { q }
+}
+
+priv fn rem_euclid_i64(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0i64 { r + b } else { r }
+}
+
+priv fn is_leap_year(year: i64) -> bool {
+    (year % 4i64 == 0i64 && year % 100i64 != 0i64) || year % 400i64 == 0i64
+}
+
+priv fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1u32 | 3u32 | 5u32 | 7u32 | 8u32 | 10u32 | 12u32 => 31u32
+        4u32 | 6u32 | 9u32 | 11u32 => 30u32
+        2u32 => if is_leap_year(year) { 29u32 } else { 28u32 }
+        _ => 0u32
+    }
+}
+
+priv fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - (if month <= 2u32 { 1i64 } else { 0i64 })
+    let era = div_euclid_i64(y, 400i64)
+    let yoe = (y - era * 400i64).to_u64()
+    let m = month.to_u64()
+    let d = day.to_u64()
+    let doy = (153u64 * (if m > 2u64 { m - 3u64 } else { m + 9u64 }) + 2u64) / 5u64 + d - 1u64
+    let doe = yoe * 365u64 + yoe / 4u64 - yoe / 100u64 + doy
+    era * 146_097i64 + doe.to_i64() - 719_468i64
+}
+
+priv fn civil_from_days(z_in: i64) -> (i64, u32, u32) {
+    let z = z_in + 719_468i64
+    let era = div_euclid_i64(z, 146_097i64)
+    let doe = (z - era * 146_097i64).to_u64()
+    let yoe = (doe - doe / 1460u64 + doe / 36_524u64 - doe / 146_096u64) / 365u64
+    let y = yoe.to_i64() + era * 400i64
+    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp = (5u64 * doy + 2u64) / 153u64
+    let d = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let m = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    let yf = y + (if m <= 2u64 { 1i64 } else { 0i64 })
+    (yf, m.to_u32(), d.to_u32())
+}
+
+/// Convert UTC `FILETIME` (100 ns ticks since 1601-01-01) to `SystemTime`.
+/// Rejects values with bit 63 set (`> i64::MAX`, matching Windows `FileTimeToSystemTime`).
+priv fn filetime_to_systemtime(ticks: u64) -> Option<SystemTime> {
+    if ticks >= 0x8000_0000_0000_0000u64 { return .None }
+    let days = (ticks / TICKS_PER_DAY).to_i64()
+    let rem = ticks % TICKS_PER_DAY
+    let civil = days + FT_EPOCH_CIVIL_DAYS
+    let (year, month, day) = civil_from_days(civil)
+    if year < 1601i64 || year > 30827i64 { return .None }
+    let dow = rem_euclid_i64(civil + 4i64, 7i64).to_u16()
+    let total_secs = rem / TICKS_PER_SEC
+    let ms = ((rem % TICKS_PER_SEC) / TICKS_PER_MS).to_u16()
+    .Some(SystemTime {
+        year: year.to_u16()
+        month: month.to_u16()
+        day_of_week: dow
+        day: day.to_u16()
+        hour: (total_secs / 3600u64).to_u16()
+        minute: ((total_secs % 3600u64) / 60u64).to_u16()
+        second: (total_secs % 60u64).to_u16()
+        milliseconds: ms
+    })
+}
+
+priv fn systemtime_to_filetime(st: SystemTime) -> Option<u64> {
+    let year = st.year.to_i64()
+    let month = st.month.to_u32()
+    let day = st.day.to_u32()
+    if year < 1601i64 || year > 30827i64 { return .None }
+    if month < 1u32 || month > 12u32 { return .None }
+    let md = days_in_month(year, month)
+    if day < 1u32 || day > md { return .None }
+    if st.hour >= 24u16 || st.minute >= 60u16 || st.second >= 60u16 || st.milliseconds >= 1000u16 {
+        return .None
+    }
+    let days = (days_from_civil(year, month, day) - FT_EPOCH_CIVIL_DAYS).to_u64()
+    let secs = st.hour.to_u64() * 3600u64 + st.minute.to_u64() * 60u64 + st.second.to_u64()
+    let .Some(dt) = checked_mul64(days, TICKS_PER_DAY) else { return .None }
+    let .Some(st_t) = checked_add64(dt, secs * TICKS_PER_SEC) else { return .None }
+    let .Some(total) = checked_add64(st_t, st.milliseconds.to_u64() * TICKS_PER_MS) else { return .None }
+    if total >= 0x8000_0000_0000_0000u64 { return .None }
+    .Some(total)
+}
+
+/// Match `oleaut32::variant_time_to_system_time_impl` exactly (drops milliseconds).
+priv fn variant_time_to_systemtime(vt: f64) -> Option<SystemTime> {
+    if !std.f64.is_finite(vt) { return .None }
+    if vt <= (OLE_MIN_DAY - 1i64).to_f64() || vt >= (OLE_MAX_DAY + 1i64).to_f64() { return .None }
+    let day_offset = f64_trunc(vt).to_i64()
+    if day_offset < OLE_MIN_DAY || day_offset > OLE_MAX_DAY { return .None }
+    let frac = std.f64.abs(f64_fract(vt))
+    let total_ms = std.f64.floor(frac * 86_400_000.0f64 + 0.5f64).to_i64()
+    let total_secs = total_ms / 1000i64
+    if total_secs >= 86_400i64 {
+        total_secs -= 86_400i64
+        day_offset += 1i64
+        if day_offset > OLE_MAX_DAY { return .None }
+    }
+    let civil = day_offset + OLE_EPOCH_CIVIL_DAYS
+    let (year, month, day) = civil_from_days(civil)
+    let dow = rem_euclid_i64(civil + 4i64, 7i64).to_u16()
+    .Some(SystemTime {
+        year: year.to_u16()
+        month: month.to_u16()
+        day_of_week: dow
+        day: day.to_u16()
+        hour: (total_secs / 3600i64).to_u16()
+        minute: ((total_secs % 3600i64) / 60i64).to_u16()
+        second: (total_secs % 60i64).to_u16()
+        milliseconds: 0u16
+    })
+}
+
+/// Match `oleaut32::SystemTimeToVariantTime` exactly (whole-second precision).
+priv fn systemtime_to_variant_time(st: SystemTime) -> Option<f64> {
+    let raw_year = st.year.to_i64()
+    let month = st.month.to_u32()
+    let day = st.day.to_u32()
+    if raw_year > 9999i64 || month < 1u32 || month > 12u32 || st.hour >= 24u16 || st.minute >= 60u16 || st.second >= 60u16 {
+        return .None
+    }
+    let year = if raw_year <= 49i64 {
+        2000i64 + raw_year
+    } else if raw_year < 100i64 {
+        1900i64 + raw_year
+    } else {
+        raw_year
+    }
+    if day > days_in_month(year, month) { return .None }
+    let civil = if day == 0u32 {
+        days_from_civil(year, month, 1u32) - 1i64
+    } else {
+        days_from_civil(year, month, day)
+    }
+    let day_offset = civil - OLE_EPOCH_CIVIL_DAYS
+    if day_offset < OLE_MIN_DAY || day_offset > OLE_MAX_DAY { return .None }
+    let secs = st.hour.to_u32() * 3600u32 + st.minute.to_u32() * 60u32 + st.second.to_u32()
+    let frac = secs.to_f64() / 86_400.0f64
+    let vt = if day_offset >= 0i64 {
+        day_offset.to_f64() + frac
+    } else {
+        day_offset.to_f64() - frac
+    }
+    .Some(vt)
+}
+
+priv fn variant_time_to_dos_datetime(vt: f64) -> Option<(u16, u16)> {
+    let .Some(st) = variant_time_to_systemtime(vt) else { return .None }
+    if st.year < 1980u16 || st.year > 2099u16 { return .None }
+    let date = ((st.year - 1980u16) << 9) | (st.month << 5) | st.day
+    let time = (st.hour << 11) | (st.minute << 5) | (st.second >> 1)
+    .Some((date, time))
+}
+
+/// Preserves milliseconds on top of `variant_time_to_systemtime` (per `coercion.rs`).
+priv fn date_to_civil(value: f64) -> Option<SystemTime> {
+    let .Some(st) = variant_time_to_systemtime(value) else { return .None }
+    let ms = (std.f64.round(std.f64.abs(f64_fract(value)) * 86_400_000.0f64).to_u64() % 1000u64).to_u16()
+    st.milliseconds = ms
+    .Some(st)
+}
+
+priv fn civil_to_date(st: SystemTime) -> Option<f64> {
+    if st.year < 100u16 || st.day == 0u16 || st.milliseconds >= 1000u16 { return .None }
+    let .Some(date) = systemtime_to_variant_time(st) else { return .None }
+    let fraction = st.milliseconds.to_f64() / 86_400_000.0f64
+    .Some(if date < 0.0f64 { date - fraction } else { date + fraction })
+}
+
+priv fn parse_dec_u16_part(s: [u16], start: u64, n: u64) -> Option<u16> {
+    let v = 0u16
+    for i in 0u64..n {
+        let ch = s[start + i]
+        if ch < 48u16 || ch > 57u16 { return .None }
+        v = v * 10u16 + (ch - 48u16)
+    }
+    .Some(v)
+}
+
+/// Parse `"YYYY/MM/DD:HH:MM:SS.fff"` (23 UTF-16 code units).
+priv fn parse_canonical_date(s: [u16]) -> Option<SystemTime> {
+    if s.len() != 23u64 { return .None }
+    if s[4] != 47u16 || s[7] != 47u16 || s[10] != 58u16 || s[13] != 58u16 || s[16] != 58u16 || s[19] != 46u16 {
+        return .None
+    }
+    .Some(SystemTime {
+        year: parse_dec_u16_part(s, 0u64, 4u64)?
+        month: parse_dec_u16_part(s, 5u64, 2u64)?
+        day_of_week: 0u16
+        day: parse_dec_u16_part(s, 8u64, 2u64)?
+        hour: parse_dec_u16_part(s, 11u64, 2u64)?
+        minute: parse_dec_u16_part(s, 14u64, 2u64)?
+        second: parse_dec_u16_part(s, 17u64, 2u64)?
+        milliseconds: parse_dec_u16_part(s, 20u64, 3u64)?
+    })
+}
+
+priv fn format_canonical_date(st: SystemTime) -> str {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    push_pad_u64(mut b, st.year.to_u64(), 4u64)
+    b.push_byte(47u8)
+    push_pad_u64(mut b, st.month.to_u64(), 2u64)
+    b.push_byte(47u8)
+    push_pad_u64(mut b, st.day.to_u64(), 2u64)
+    b.push_byte(58u8)
+    push_pad_u64(mut b, st.hour.to_u64(), 2u64)
+    b.push_byte(58u8)
+    push_pad_u64(mut b, st.minute.to_u64(), 2u64)
+    b.push_byte(58u8)
+    push_pad_u64(mut b, st.second.to_u64(), 2u64)
+    b.push_byte(46u8)
+    push_pad_u64(mut b, st.milliseconds.to_u64(), 3u64)
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn filetime_out(utc: u64, flags: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    match flags {
+        0i32 => {
+            let _ = guest_wr_u64(out_va, utc)
+            S_OK
+        }
+        1i32 => {
+            match PropsysCoreHost.filetime_to_local_filetime(utc) {
+                .Some(local) => {
+                    let _ = guest_wr_u64(out_va, local)
+                    S_OK
+                }
+                .None => E_INVALIDARG
+            }
+        }
+        _ => E_INVALIDARG
+    }
+}

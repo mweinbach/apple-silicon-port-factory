@@ -1,0 +1,731 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/propsys/serialization.rs and
+// crates/win32-rt/src/misc/propsys/serialization/array.rs (strictly internal
+// helpers for `storage.blood` and `changes_handlers.blood`; zero `0x5E`
+// `StgSerializePropVariant` / `StgDeserializePropVariant` exports registered).
+// MS-OLEPS §§2.14.3-2.15; cross-checked against Wine 12.0-rc2
+// dlls/ole32/stg_prop.c (Copyright 1999 Francis Beaudet, Sylvain St-Germain,
+// Thuy Nguyen, 2005-2006 Mike McCormack, 2005 Juan Lang) and include/oaidl.idl
+// (Copyright 2002 Ove Kaaven).
+
+/// Internal `SERIALIZEDPROPERTYVALUE` encoder (`PvPacket`) and decoder
+/// (`PvReader`) for `InMemoryPropertyStore` persistence and `IPropertyChange`
+/// value equality.
+namespace win32_propsys_core
+
+priv const SER_MAX_NESTING: u8 = 16u8
+priv const SER_MAX_DIMS: u64 = 31u64
+priv const SER_INVALID_DATA: i32 = HRESULT_ERROR_INVALID_DATA
+
+priv fn ser_size(count: u64, stride: u64) -> Option<u64> {
+    let .Some(n) = checked_mul64(count, stride) else { return .None }
+    if n > 0xFFFF_FFFFu64 { return .None }
+    .Some(n)
+}
+
+priv fn ser_width(t: u16) -> Option<u64> {
+    match t {
+        VT_I1 | VT_UI1 => .Some(1u64)
+        VT_I2 | VT_UI2 | VT_BOOL => .Some(2u64)
+        VT_I4 | VT_UI4 | VT_R4 | VT_ERROR | VT_INT | VT_UINT => .Some(4u64)
+        VT_I8 | VT_UI8 | VT_R8 | VT_CY | VT_DATE | VT_FILETIME => .Some(8u64)
+        VT_CLSID => .Some(16u64)
+        _ => .None
+    }
+}
+
+priv fn ser_array_stride(t: u16) -> Option<u64> {
+    match t {
+        VT_BSTR => .Some(8u64)
+        VT_DECIMAL => .Some(16u64)
+        VT_VARIANT => .Some(24u64)
+        _ => if t == VT_CLSID { .None } else { ser_width(t) }
+    }
+}
+
+priv fn ser_check_type(vt: u16) -> i32 {
+    if vt == VT_EMPTY || vt == VT_NULL || vt == VT_DECIMAL || vt == VT_INT || vt == VT_UINT || vt == VT_BLOB || vt == VT_BLOB_OBJECT {
+        return S_OK
+    }
+    if vt == VT_VARIANT || vt == VT_VOID { return DISP_E_BADVARTYPE }
+    let mask = 0xFFFFu16 ^ VT_TYPEMASK
+    if (vt & mask) == VT_ARRAY {
+        return if ser_array_stride(vt & VT_TYPEMASK).is_some() { S_OK } else { DISP_E_BADVARTYPE }
+    }
+    if (vt & (0xFFFFu16 ^ (VT_VECTOR | VT_TYPEMASK))) != 0u16 {
+        return DISP_E_BADVARTYPE
+    }
+    let t = vt & VT_TYPEMASK
+    if t == VT_INT || t == VT_UINT { return DISP_E_BADVARTYPE }
+    if t == VT_LPWSTR || t == VT_BSTR || t == VT_LPSTR || t == VT_VARIANT || t == VT_CF { return S_OK }
+    if (vt & VT_VECTOR) == 0u16 && ((t >= 66u16 && t <= 69u16) || t == 73u16) {
+        return E_NOTIMPL
+    }
+    if ser_width(t).is_some() { S_OK } else { DISP_E_BADVARTYPE }
+}
+
+priv fn ser_check_fixed(t: u16, bytes: [u8]) -> i32 {
+    if t == VT_DECIMAL {
+        let i = 0u64
+        while i + 16u64 <= bytes.len() {
+            if bytes[i] != 0u8 || bytes[i + 1u64] != 0u8 || bytes[i + 2u64] > 28u8 || (bytes[i + 3u64] != 0u8 && bytes[i + 3u64] != 128u8) {
+                return SER_INVALID_DATA
+            }
+            i += 16u64
+        }
+    } else if t == VT_BOOL {
+        let i = 0u64
+        while i + 2u64 <= bytes.len() {
+            let a = bytes[i]
+            let b = bytes[i + 1u64]
+            if !((a == 0u8 && b == 0u8) || (a == 255u8 && b == 255u8)) {
+                return SER_INVALID_DATA
+            }
+            i += 2u64
+        }
+    }
+    S_OK
+}
+
+priv fn ser_dimension(count: u64, elements: u32, lower: i32) -> (i32, u64) {
+    if elements > 0u32 && lower.to_i64() + elements.to_i64() - 1i64 > 2_147_483_647i64 {
+        return (SER_INVALID_DATA, 0u64)
+    }
+    let .Some(n) = ser_size(count, elements.to_u64()) else { return (HRESULT_ARITHMETIC_OVERFLOW, 0u64) }
+    (S_OK, n)
+}
+
+priv fn ser_automation_type(vt: u16) -> bool {
+    vt != VT_VARIANT
+        && (vt & (0xFFFFu16 ^ VT_TYPEMASK)) != VT_VECTOR
+        && (vt & VT_TYPEMASK) != VT_CLSID
+        && validate_variant_type(vt) == S_OK
+}
+
+// ---------------------------------------------------------------------------
+// PvPacket (encoder)
+// ---------------------------------------------------------------------------
+
+priv struct PvPacket {
+    pub buf: std.bytes.Bytes
+}
+
+priv fn PvPacket.new() -> PvPacket {
+    PvPacket { buf: std.bytes.Bytes.new() }
+}
+
+priv fn PvPacket.len(p: PvPacket) -> u64 { p.buf.len() }
+
+priv fn PvPacket.put(mut p: PvPacket, data: [u8]) -> i32 {
+    if data.len() > 0xFFFF_FFFFu64 - p.buf.len() { return HRESULT_ARITHMETIC_OVERFLOW }
+    p.buf.push_bytes(data)
+    S_OK
+}
+
+priv fn PvPacket.dword(mut p: PvPacket, n: u32) -> i32 {
+    if 4u64 > 0xFFFF_FFFFu64 - p.buf.len() { return HRESULT_ARITHMETIC_OVERFLOW }
+    p.buf.push_u32_le(n)
+    S_OK
+}
+
+priv fn PvPacket.patch_dword(mut p: PvPacket, start: u64, n: u32) {
+    let sl = p.buf.slice_mut(start, start + 4u64)
+    sl[0] = (n & 0xFFu32).to_u8()
+    sl[1] = ((n >> 8) & 0xFFu32).to_u8()
+    sl[2] = ((n >> 16) & 0xFFu32).to_u8()
+    sl[3] = ((n >> 24) & 0xFFu32).to_u8()
+}
+
+priv fn PvPacket.padding(mut p: PvPacket, len: u64) -> i32 {
+    let rem = (4u64 - (len % 4u64)) % 4u64
+    for _i in 0u64..rem {
+        if 1u64 > 0xFFFF_FFFFu64 - p.buf.len() { return HRESULT_ARITHMETIC_OVERFLOW }
+        p.buf.push_byte(0u8)
+    }
+    S_OK
+}
+
+priv fn PvPacket.raw_guest(mut p: PvPacket, at: u64, len: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return S_OK }
+    if at == 0u64 { return E_INVALIDARG }
+    if len > 0xFFFF_FFFFu64 - p.buf.len() { return HRESULT_ARITHMETIC_OVERFLOW }
+    let .Some(bytes) = guest_read_bytes(at, len) else { return E_INVALIDARG }
+    p.put(bytes.view_of())
+}
+
+priv fn PvPacket.string_guest(mut p: PvPacket, t: u16, s_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if s_va == 0u64 { return p.dword(0u32) }
+    if t == VT_LPSTR {
+        let raw = read_ansi_z_bytes(s_va)
+        let .Ok(utf8) = (try std.text.from_utf8_slice(raw.view_of())) else { return E_INVALIDARG }
+        let wide = str_to_wide_units(utf8)
+        let .Some(bytes) = ser_size(wide.len() + 1u64, 2u64) else { return HRESULT_ARITHMETIC_OVERFLOW }
+        let hr = p.dword(bytes.to_u32())
+        if hr < 0i32 { return hr }
+        if bytes > 0xFFFF_FFFFu64 - p.buf.len() { return HRESULT_ARITHMETIC_OVERFLOW }
+        for i in 0u64..wide.len() { p.buf.push_u16_le(wide[i]) }
+        p.buf.push_u16_le(0u16)
+        return p.padding(bytes)
+    }
+    let units: u64 = if t == VT_BSTR {
+        let nb = PropsysCoreHost.bstr_byte_len(s_va)
+        if (nb % 2u32) != 0u32 { return E_INVALIDARG }
+        (nb / 2u32).to_u64()
+    } else {
+        wcslen_guest(s_va)
+    }
+    let .Some(bytes) = ser_size(units + 1u64, 2u64) else { return HRESULT_ARITHMETIC_OVERFLOW }
+    let header = if t == VT_LPWSTR { (units + 1u64).to_u32() } else { bytes.to_u32() }
+    let hr = p.dword(header)
+    if hr < 0i32 { return hr }
+    let rhr = p.raw_guest(s_va, bytes - 2u64)
+    if rhr < 0i32 { return rhr }
+    let zhr = p.put([0u8, 0u8])
+    if zhr < 0i32 { return zhr }
+    p.padding(bytes)
+}
+
+priv fn PvPacket.clipboard_guest(mut p: PvPacket, clip_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if clip_va == 0u64 { return E_INVALIDARG }
+    let sz = guest_rd_u32(clip_va) ?? 0u32
+    if sz < 4u32 { return E_INVALIDARG }
+    let n = (sz - 4u32).to_u64()
+    let hr = p.raw_guest(clip_va, 8u64)
+    if hr < 0i32 { return hr }
+    let data = guest_rd_u64(clip_va + 8u64) ?? 0u64
+    let rhr = p.raw_guest(data, n)
+    if rhr < 0i32 { return rhr }
+    p.padding(n)
+}
+
+priv fn PvPacket.array_items_guest(mut p: PvPacket, t: u16, data_va: u64, bytes: u64, depth: u8) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if data_va == 0u64 { return E_INVALIDARG }
+    if t == VT_BSTR {
+        let i = 0u64
+        while i < bytes {
+            let hr = p.string_guest(VT_BSTR, guest_rd_u64(data_va + i) ?? 0u64)
+            if hr < 0i32 { return hr }
+            i += 8u64
+        }
+        return S_OK
+    }
+    if t == VT_VARIANT {
+        let i = 0u64
+        while i < bytes {
+            if !ser_automation_type(pv_vt(data_va + i)) { return DISP_E_BADVARTYPE }
+            let hr = p.value_guest(data_va + i, depth + 1u8)
+            if hr < 0i32 { return hr }
+            i += 24u64
+        }
+        return S_OK
+    }
+    let start = p.buf.len()
+    let hr = p.raw_guest(data_va, bytes)
+    if hr < 0i32 { return hr }
+    let chr = ser_check_fixed(t, p.buf.view_of()[start..p.buf.len()])
+    if chr < 0i32 { return chr }
+    p.padding(bytes)
+}
+
+priv fn PvPacket.array_guest(mut p: PvPacket, t: u16, psa_va: u64, depth: u8) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let .Some(w) = ser_array_stride(t) else { return DISP_E_BADVARTYPE }
+    if psa_va == 0u64 || PropsysCoreHost.safearray_get_elemsize(psa_va).to_u64() != w { return E_INVALIDARG }
+    let actual = PropsysCoreHost.safearray_get_vartype(psa_va)
+    if actual.hr == S_OK && actual.value != t { return E_INVALIDARG }
+    let dims = PropsysCoreHost.safearray_get_dim(psa_va).to_u64()
+    if dims < 1u64 || dims > SER_MAX_DIMS { return E_INVALIDARG }
+    let hr = p.dword(t.to_u32())
+    if hr < 0i32 { return hr }
+    hr = p.dword(dims.to_u32())
+    if hr < 0i32 { return hr }
+    let count = 1u64
+    for i in 0u64..dims {
+        let bound = psa_va + 24u64 + 8u64 * i
+        let elems = guest_rd_u32(bound) ?? 0u32
+        let lower_u = guest_rd_u32(bound + 4u64) ?? 0u32
+        let (dhr, next_c) = ser_dimension(count, elems, lower_u.cast_signed())
+        if dhr < 0i32 { return dhr }
+        count = next_c
+        let h1 = p.dword(elems)
+        if h1 < 0i32 { return h1 }
+        let h2 = p.dword(lower_u)
+        if h2 < 0i32 { return h2 }
+    }
+    let .Some(bytes) = ser_size(count, w) else { return HRESULT_ARITHMETIC_OVERFLOW }
+    if bytes == 0u64 { return S_OK }
+    let acc = PropsysCoreHost.safearray_access_data(psa_va)
+    if acc.hr < 0i32 { return acc.hr }
+    let r = p.array_items_guest(t, acc.ptr, bytes, depth)
+    let u = PropsysCoreHost.safearray_unaccess_data(psa_va)
+    if r < 0i32 { r } else { u }
+}
+
+priv fn PvPacket.value_guest(mut p: PvPacket, pv_va: u64, depth: u8) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if depth > SER_MAX_NESTING || pv_va == 0u64 { return E_INVALIDARG }
+    let vt = pv_vt(pv_va)
+    let thr = ser_check_type(vt)
+    if thr < 0i32 { return thr }
+    let hr = p.dword(vt.to_u32())
+    if hr < 0i32 { return hr }
+    let val_va = pv_va + 8u64
+    if vt == VT_EMPTY || vt == VT_NULL { return S_OK }
+    if vt == VT_DECIMAL {
+        let scale = guest_rd_u8(pv_va + 2u64) ?? 0u8
+        let sign = guest_rd_u8(pv_va + 3u64) ?? 0u8
+        if scale > 28u8 || (sign != 0u8 && sign != 128u8) { return E_INVALIDARG }
+        let h1 = p.put([0u8, 0u8])
+        if h1 < 0i32 { return h1 }
+        return p.raw_guest(pv_va + 2u64, 14u64)
+    }
+    if vt == VT_BLOB || vt == VT_BLOB_OBJECT {
+        let len = guest_rd_u32(val_va) ?? 0u32
+        let h1 = p.dword(len)
+        if h1 < 0i32 { return h1 }
+        let h2 = p.raw_guest(guest_rd_u64(pv_va + 16u64) ?? 0u64, len.to_u64())
+        if h2 < 0i32 { return h2 }
+        return p.padding(len.to_u64())
+    }
+    let t = vt & VT_TYPEMASK
+    if (vt & VT_ARRAY) != 0u16 {
+        return p.array_guest(t, guest_rd_u64(val_va) ?? 0u64, depth)
+    }
+    let count = 1u64
+    let data = val_va
+    if (vt & VT_VECTOR) != 0u16 {
+        let len = guest_rd_u32(val_va) ?? 0u32
+        let h1 = p.dword(len)
+        if h1 < 0i32 { return h1 }
+        count = len.to_u64()
+        data = guest_rd_u64(pv_va + 16u64) ?? 0u64
+    } else if t == VT_CLSID || t == VT_CF {
+        data = guest_rd_u64(val_va) ?? 0u64
+    }
+    if count == 0u64 { return S_OK }
+    if data == 0u64 { return E_INVALIDARG }
+    if t == VT_CF {
+        if ser_size(count, 16u64).is_none() { return HRESULT_ARITHMETIC_OVERFLOW }
+        for i in 0u64..count {
+            let chr = p.clipboard_guest(data + i * 16u64)
+            if chr < 0i32 { return chr }
+        }
+        return S_OK
+    }
+    if t == VT_LPWSTR || t == VT_BSTR || t == VT_LPSTR {
+        if ser_size(count, 8u64).is_none() { return HRESULT_ARITHMETIC_OVERFLOW }
+        for i in 0u64..count {
+            let shr = p.string_guest(t, guest_rd_u64(data + i * 8u64) ?? 0u64)
+            if shr < 0i32 { return shr }
+        }
+        return S_OK
+    }
+    if t == VT_VARIANT {
+        if ser_size(count, 24u64).is_none() { return HRESULT_ARITHMETIC_OVERFLOW }
+        for i in 0u64..count {
+            let vhr = p.value_guest(data + i * 24u64, depth + 1u8)
+            if vhr < 0i32 { return vhr }
+        }
+        return S_OK
+    }
+    let .Some(w) = ser_width(t) else { return DISP_E_BADVARTYPE }
+    let .Some(len) = ser_size(count, w) else { return HRESULT_ARITHMETIC_OVERFLOW }
+    let start = p.buf.len()
+    let rhr = p.raw_guest(data, len)
+    if rhr < 0i32 { return rhr }
+    let fhr = ser_check_fixed(t, p.buf.view_of()[start..p.buf.len()])
+    if fhr < 0i32 { return fhr }
+    p.padding(len)
+}
+
+// ---------------------------------------------------------------------------
+// PvReader (decoder)
+// ---------------------------------------------------------------------------
+
+priv fn ser_alloc_cotask(n: u64) -> (i32, u64) needs { PropsysCoreHost } {
+    if n == 0u64 { return (S_OK, 0u64) }
+    let p = PropsysCoreHost.task_mem_alloc(n)
+    if p == 0u64 { (E_OUTOFMEMORY, 0u64) } else { (S_OK, p) }
+}
+
+priv fn ser_dup_cotask(bytes: [u8]) -> (i32, u64) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let (hr, p) = ser_alloc_cotask(bytes.len())
+    if hr < 0i32 { return (hr, 0u64) }
+    if bytes.len() > 0u64 {
+        let _ = guest_write_bytes(p, bytes)
+    }
+    (S_OK, p)
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct ByteSpan {
+    pub pos: u64 = 0u64
+    pub end: u64 = 0u64
+}
+
+priv fn ByteSpan.rem(sp: ByteSpan) -> u64 { sp.end - sp.pos }
+
+priv fn ByteSpan.take(mut sp: ByteSpan, n: u64) -> Option<(u64, u64)> {
+    if n > sp.rem() { return .None }
+    let a = sp.pos
+    sp.pos += n
+    .Some((a, sp.pos))
+}
+
+priv fn ByteSpan.dword(mut sp: ByteSpan, data: [u8]) -> Option<u32> {
+    let .Some((a, _)) = sp.take(4u64) else { return .None }
+    .Some(rd_le_u32(data, a))
+}
+
+priv fn ByteSpan.padded(mut sp: ByteSpan, data: [u8], len: u64) -> Option<(u64, u64)> {
+    let .Some((a, b)) = sp.take(len) else { return .None }
+    let pad = (4u64 - (len % 4u64)) % 4u64
+    let .Some((pa, pb)) = sp.take(pad) else { return .None }
+    for i in pa..pb {
+        if data[i] != 0u8 { return .None }
+    }
+    .Some((a, b))
+}
+
+priv fn ser_read_string(
+    mut s: PropsysCoreState,
+    data: [u8],
+    mut sp: ByteSpan,
+    t: u16,
+) -> (i32, ByteSpan, u64) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let .Some(n_u32) = sp.dword(data) else { return (SER_INVALID_DATA, sp, 0u64) }
+    if n_u32 == 0u32 { return (S_OK, sp, 0u64) }
+    let n = n_u32.to_u64()
+    let len = if t == VT_LPWSTR {
+        let .Some(l) = ser_size(n, 2u64) else { return (HRESULT_ARITHMETIC_OVERFLOW, sp, 0u64) }
+        l
+    } else {
+        n
+    }
+    let .Some((a, b)) = sp.padded(data, len) else { return (SER_INVALID_DATA, sp, 0u64) }
+    if (len % 2u64) != 0u64 || len < 2u64 || data[b - 2u64] != 0u8 || data[b - 1u64] != 0u8 {
+        return (SER_INVALID_DATA, sp, 0u64)
+    }
+    if t == VT_BSTR {
+        let units_n = len / 2u64 - 1u64
+        let units: Vec<u16> = Vec.with_capacity(units_n)
+        for i in 0u64..units_n { units.push(rd_le_u16(data, a + i * 2u64)) }
+        let bstr = alloc_bstr_from_units(mut s, units.view_of())
+        if bstr == 0u64 { return (E_OUTOFMEMORY, sp, 0u64) }
+        return (S_OK, sp, bstr)
+    }
+    if t == VT_LPSTR {
+        let .Ok(utf8) = (try win32_rt_base.utf16le_to_utf8(data[a..b])) else { return (SER_INVALID_DATA, sp, 0u64) }
+        let vb = std.bytes.of_str(utf8)
+        let (dhr, p) = ser_dup_cotask(vb.view_of())
+        return (dhr, sp, p)
+    }
+    let (dhr, p) = ser_dup_cotask(data[a..b])
+    (dhr, sp, p)
+}
+
+priv fn ser_read_array_items(
+    mut s: PropsysCoreState,
+    data: [u8],
+    mut sp: ByteSpan,
+    t: u16,
+    out_data_va: u64,
+    bytes: u64,
+    depth: u8,
+) -> (i32, ByteSpan) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if bytes == 0u64 { return (S_OK, sp) }
+    if out_data_va == 0u64 { return (E_OUTOFMEMORY, sp) }
+    if t == VT_BSTR {
+        let i = 0u64
+        while i < bytes {
+            let (hr, nsp, bstr) = ser_read_string(mut s, data, mut sp, VT_BSTR)
+            sp = nsp
+            if hr < 0i32 { return (hr, sp) }
+            let _ = guest_wr_u64(out_data_va + i, bstr)
+            i += 8u64
+        }
+        return (S_OK, sp)
+    }
+    if t == VT_VARIANT {
+        let i = 0u64
+        while i < bytes {
+            let (hr, nsp, raw) = ser_read_value(mut s, data, mut sp, depth + 1u8)
+            sp = nsp
+            if hr < 0i32 { return (hr, sp) }
+            if !ser_automation_type(raw_pv_vt(raw)) {
+                clear_raw_pv(mut s, raw)
+                return (SER_INVALID_DATA, sp)
+            }
+            write_raw_pv(out_data_va + i, raw)
+            i += 24u64
+        }
+        return (S_OK, sp)
+    }
+    let .Some((a, b)) = sp.padded(data, bytes) else { return (SER_INVALID_DATA, sp) }
+    let chr = ser_check_fixed(t, data[a..b])
+    if chr < 0i32 { return (chr, sp) }
+    let _ = guest_write_bytes(out_data_va, data[a..b])
+    (S_OK, sp)
+}
+
+priv fn ser_read_array(
+    mut s: PropsysCoreState,
+    data: [u8],
+    mut sp: ByteSpan,
+    t: u16,
+    out_pv_va: u64,
+    depth: u8,
+) -> (i32, ByteSpan) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let .Some(hdr_t) = sp.dword(data) else { return (SER_INVALID_DATA, sp) }
+    if hdr_t != t.to_u32() { return (SER_INVALID_DATA, sp) }
+    let .Some(dims_u32) = sp.dword(data) else { return (SER_INVALID_DATA, sp) }
+    let dims = dims_u32.to_u64()
+    if dims < 1u64 || dims > SER_MAX_DIMS { return (SER_INVALID_DATA, sp) }
+    let bounds_tmp = alloc_temp(mut s, dims * 8u64)
+    if bounds_tmp == 0u64 { return (E_OUTOFMEMORY, sp) }
+    let count = 1u64
+    for i in 0u64..dims {
+        let .Some(elems) = sp.dword(data) else {
+            free_temp(mut s, bounds_tmp)
+            return (SER_INVALID_DATA, sp)
+        }
+        let .Some(lower_u) = sp.dword(data) else {
+            free_temp(mut s, bounds_tmp)
+            return (SER_INVALID_DATA, sp)
+        }
+        let (dhr, next_c) = ser_dimension(count, elems, lower_u.cast_signed())
+        if dhr < 0i32 {
+            free_temp(mut s, bounds_tmp)
+            return (dhr, sp)
+        }
+        count = next_c
+        let rev = dims - 1u64 - i
+        let _ = guest_wr_u32(bounds_tmp + rev * 8u64, elems)
+        let _ = guest_wr_u32(bounds_tmp + rev * 8u64 + 4u64, lower_u)
+    }
+    let .Some(w) = ser_array_stride(t) else {
+        free_temp(mut s, bounds_tmp)
+        return (DISP_E_BADVARTYPE, sp)
+    }
+    let .Some(bytes) = ser_size(count, w) else {
+        free_temp(mut s, bounds_tmp)
+        return (HRESULT_ARITHMETIC_OVERFLOW, sp)
+    }
+    let min_unit = if t == VT_VARIANT || t == VT_BSTR { 4u64 } else { w }
+    let .Some(minimum) = ser_size(count, min_unit) else {
+        free_temp(mut s, bounds_tmp)
+        return (HRESULT_ARITHMETIC_OVERFLOW, sp)
+    }
+    if minimum > sp.rem() {
+        free_temp(mut s, bounds_tmp)
+        return (SER_INVALID_DATA, sp)
+    }
+    let psa = PropsysCoreHost.safearray_create(t, dims_u32, bounds_tmp)
+    free_temp(mut s, bounds_tmp)
+    if psa == 0u64 { return (E_OUTOFMEMORY, sp) }
+    let acc = PropsysCoreHost.safearray_access_data(psa)
+    let hr = acc.hr
+    if hr >= 0i32 {
+        let (ihr, nsp) = ser_read_array_items(mut s, data, mut sp, t, acc.ptr, bytes, depth)
+        sp = nsp
+        hr = ihr
+        let uhr = PropsysCoreHost.safearray_unaccess_data(psa)
+        if hr >= 0i32 && uhr < 0i32 { hr = uhr }
+    }
+    if hr < 0i32 {
+        let _ = PropsysCoreHost.safearray_destroy(psa)
+        return (hr, sp)
+    }
+    let _ = guest_wr_u64(out_pv_va + 8u64, psa)
+    pv_set_vt(out_pv_va, VT_ARRAY | t)
+    (S_OK, sp)
+}
+
+priv fn ser_read_value(
+    mut s: PropsysCoreState,
+    data: [u8],
+    mut sp: ByteSpan,
+    depth: u8,
+) -> (i32, ByteSpan, RawPv) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let empty = RawPv.empty()
+    if depth > SER_MAX_NESTING { return (SER_INVALID_DATA, sp, empty) }
+    let .Some(vt_u32) = sp.dword(data) else { return (SER_INVALID_DATA, sp, empty) }
+    if vt_u32 > 0xFFFFu32 { return (SER_INVALID_DATA, sp, empty) }
+    let vt = vt_u32.to_u16()
+    let thr = ser_check_type(vt)
+    if thr < 0i32 { return (thr, sp, empty) }
+    let out = alloc_temp(mut s, PROPVARIANT_SIZE)
+    if out == 0u64 { return (E_OUTOFMEMORY, sp, empty) }
+    pv_set_vt(out, vt)
+    let val_va = out + 8u64
+    let ptr_va = out + 16u64
+    let hr = S_OK
+    if vt == VT_EMPTY || vt == VT_NULL {
+        hr = S_OK
+    } else if vt == VT_DECIMAL {
+        let .Some((a, b)) = sp.take(16u64) else {
+            free_temp(mut s, out)
+            return (SER_INVALID_DATA, sp, empty)
+        }
+        if data[a] != 0u8 || data[a + 1u64] != 0u8 || data[a + 2u64] > 28u8 || (data[a + 3u64] != 0u8 && data[a + 3u64] != 128u8) {
+            free_temp(mut s, out)
+            return (SER_INVALID_DATA, sp, empty)
+        }
+        let _ = guest_write_bytes(out + 2u64, data[a + 2u64..b])
+    } else if vt == VT_BLOB || vt == VT_BLOB_OBJECT {
+        let .Some(n) = sp.dword(data) else {
+            free_temp(mut s, out)
+            return (SER_INVALID_DATA, sp, empty)
+        }
+        let .Some((a, b)) = sp.padded(data, n.to_u64()) else {
+            free_temp(mut s, out)
+            return (SER_INVALID_DATA, sp, empty)
+        }
+        let (dhr, p) = ser_dup_cotask(data[a..b])
+        if dhr < 0i32 {
+            hr = dhr
+        } else {
+            let _ = guest_wr_u64(ptr_va, p)
+            let _ = guest_wr_u32(val_va, n)
+        }
+    } else if vt == VT_CLSID {
+        let .Some((a, b)) = sp.take(16u64) else {
+            free_temp(mut s, out)
+            return (SER_INVALID_DATA, sp, empty)
+        }
+        let (dhr, p) = ser_dup_cotask(data[a..b])
+        if dhr < 0i32 { hr = dhr } else { let _ = guest_wr_u64(val_va, p) }
+    } else {
+        let t = vt & VT_TYPEMASK
+        if (vt & VT_ARRAY) != 0u16 {
+            let (ahr, nsp) = ser_read_array(mut s, data, mut sp, t, out, depth)
+            sp = nsp
+            hr = ahr
+        } else {
+            let vector = (vt & VT_VECTOR) != 0u16
+            let count = 1u64
+            if vector {
+                let .Some(c) = sp.dword(data) else {
+                    free_temp(mut s, out)
+                    return (SER_INVALID_DATA, sp, empty)
+                }
+                count = c.to_u64()
+            }
+            if t == VT_CF {
+                if count > sp.rem() / 8u64 {
+                    hr = SER_INVALID_DATA
+                } else {
+                    let .Some(bytes) = ser_size(count, 16u64) else {
+                        free_temp(mut s, out)
+                        return (HRESULT_ARITHMETIC_OVERFLOW, sp, empty)
+                    }
+                    let (ahr, clips) = ser_alloc_cotask(bytes)
+                    if ahr < 0i32 {
+                        hr = ahr
+                    } else {
+                        if bytes != 0u64 { let _ = guest_zero(clips, bytes) }
+                        if vector { let _ = guest_wr_u64(ptr_va, clips) } else { let _ = guest_wr_u64(val_va, clips) }
+                        for i in 0u64..count {
+                            let .Some(n) = sp.dword(data) else { hr = SER_INVALID_DATA; break }
+                            if n < 4u32 { hr = SER_INVALID_DATA; break }
+                            let .Some(fmt) = sp.dword(data) else { hr = SER_INVALID_DATA; break }
+                            let .Some((pa, pb)) = sp.padded(data, (n - 4u32).to_u64()) else { hr = SER_INVALID_DATA; break }
+                            let (dhr, payload) = ser_dup_cotask(data[pa..pb])
+                            if dhr < 0i32 { hr = dhr; break }
+                            let clip = clips + i * 16u64
+                            let _ = guest_wr_u32(clip, n)
+                            let _ = guest_wr_u32(clip + 4u64, fmt)
+                            let _ = guest_wr_u64(clip + 8u64, payload)
+                            if vector { let _ = guest_wr_u32(val_va, (i + 1u64).to_u32()) }
+                        }
+                    }
+                }
+            } else if t == VT_LPWSTR || t == VT_LPSTR || t == VT_BSTR || t == VT_VARIANT {
+                if count > sp.rem() / 4u64 {
+                    hr = SER_INVALID_DATA
+                } else {
+                    let stride = if t == VT_VARIANT { 24u64 } else { 8u64 }
+                    let dst_base = val_va
+                    if vector {
+                        let .Some(bytes) = ser_size(count, stride) else {
+                            free_temp(mut s, out)
+                            return (HRESULT_ARITHMETIC_OVERFLOW, sp, empty)
+                        }
+                        let (ahr, p) = ser_alloc_cotask(bytes)
+                        if ahr < 0i32 { hr = ahr } else { let _ = guest_wr_u64(ptr_va, p); dst_base = p }
+                    }
+                    if hr >= 0i32 {
+                        for i in 0u64..count {
+                            let dst = dst_base + i * stride
+                            if t == VT_VARIANT {
+                                let (vhr, nsp, raw) = ser_read_value(mut s, data, mut sp, depth + 1u8)
+                                sp = nsp
+                                if vhr < 0i32 { hr = vhr; break }
+                                write_raw_pv(dst, raw)
+                            } else {
+                                let (shr, nsp, sp_va) = ser_read_string(mut s, data, mut sp, t)
+                                sp = nsp
+                                if shr < 0i32 { hr = shr; break }
+                                let _ = guest_wr_u64(dst, sp_va)
+                            }
+                            if vector { let _ = guest_wr_u32(val_va, (i + 1u64).to_u32()) }
+                        }
+                    }
+                }
+            } else {
+                let .Some(w) = ser_width(t) else {
+                    free_temp(mut s, out)
+                    return (DISP_E_BADVARTYPE, sp, empty)
+                }
+                let .Some(bytes) = ser_size(count, w) else {
+                    free_temp(mut s, out)
+                    return (HRESULT_ARITHMETIC_OVERFLOW, sp, empty)
+                }
+                let .Some((a, b)) = sp.padded(data, bytes) else {
+                    free_temp(mut s, out)
+                    return (SER_INVALID_DATA, sp, empty)
+                }
+                let fhr = ser_check_fixed(t, data[a..b])
+                if fhr < 0i32 {
+                    hr = fhr
+                } else if vector {
+                    let (dhr, p) = ser_dup_cotask(data[a..b])
+                    if dhr < 0i32 {
+                        hr = dhr
+                    } else {
+                        let _ = guest_wr_u64(ptr_va, p)
+                        let _ = guest_wr_u32(val_va, count.to_u32())
+                    }
+                } else {
+                    let _ = guest_write_bytes(val_va, data[a..b])
+                }
+            }
+        }
+    }
+    if hr < 0i32 {
+        let _ = PropsysCoreHost.prop_variant_clear(out)
+        free_temp(mut s, out)
+        return (hr, sp, empty)
+    }
+    let raw = read_raw_pv(out)
+    free_temp(mut s, out)
+    (S_OK, sp, raw)
+}
+
+priv fn pkt_new() -> PvPacket { PvPacket.new() }
+priv fn pkt_len(p: PvPacket) -> u64 { p.len() }
+priv fn pkt_put(mut p: PvPacket, data: [u8]) -> i32 { p.put(data) }
+priv fn pkt_dword(mut p: PvPacket, n: u32) -> i32 { p.dword(n) }
+priv fn pkt_patch_dword(mut p: PvPacket, start: u64, n: u32) { p.patch_dword(start, n) }
+priv fn pkt_value_guest(mut p: PvPacket, pv_va: u64, depth: u8) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } { p.value_guest(pv_va, depth) }
+priv fn pkt_clipboard_guest(mut p: PvPacket, clip_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } { p.clipboard_guest(clip_va) }
+priv fn span_rem(sp: ByteSpan) -> u64 { sp.rem() }
+priv fn span_take(mut sp: ByteSpan, n: u64) -> Option<(u64, u64)> { sp.take(n) }
+priv fn span_dword(mut sp: ByteSpan, data: [u8]) -> Option<u32> { sp.dword(data) }
+
+priv fn ser_publish(pkt: PvPacket, out_va: u64, len_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let view = pkt.buf.view_of()
+    let (hr, p) = ser_dup_cotask(view)
+    if hr < 0i32 { return hr }
+    let _ = guest_wr_u64(out_va, p)
+    let _ = guest_wr_u32(len_va, view.len().to_u32())
+    S_OK
+}

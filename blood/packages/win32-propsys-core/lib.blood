@@ -1,0 +1,951 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Core state (`PropsysCoreState`), dispatch band constants (slot `0x5D`),
+/// Win64 integer/XMM ABI argument envelopes, dispatch result types, HRESULT /
+/// VARTYPE / flag constants, internal COM vtable thunk IDs, and owned arena /
+/// lazy `GuestHeap` management for `win32_propsys_core`.
+///
+/// Zero new TLS or process-global slots; zero top-byte handle tag constants
+/// (all internal COM object tables use dense `u32` IDs keyed by guest VA).
+namespace win32_propsys_core
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const PROPSYS_DLL: str = "propsys.dll"
+
+/// Reserved 16 MiB synthetic dispatch band for slice `0x5D`.
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_5D00_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Number of named `propsys.dll` exports (`0..92`).
+pub const LOCAL_NAMED_COUNT: u64 = 92u64
+/// Number of ordinal-only `propsys.dll` exports (`92..110`).
+pub const ORDINAL_COUNT: u64 = 18u64
+/// Total locally dispatched `FnPtr` export slots (`92 + 18 = 110`).
+pub const EXPORT_COUNT: u64 = 110u64
+/// Exclusive upper bound of the default exported-function dispatch band.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+/// Number of `.DataPtr` exports (`0` for `propsys.dll`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Number of `.Forward` exports (`0` for `propsys.dll`).
+pub const FORWARD_COUNT: u64 = 0u64
+
+/// Base VA for internal COM vtable method thunks (strictly inside `[DISPATCH_BASE, BAND_LIMIT)`).
+pub const VTHUNK_BASE: u64 = 0xFFFF_4000_5D10_0000u64
+/// Total internal COM vtable method thunk slots (`0..140`).
+pub const VTHUNK_COUNT: u64 = 140u64
+/// Exclusive upper bound of the internal COM vtable thunk sub-band.
+pub const VTHUNK_END: u64 = VTHUNK_BASE + (VTHUNK_COUNT * DISPATCH_STRIDE)
+/// Exclusive upper limit of the 16 MiB `0x5D` dispatch band.
+pub const BAND_LIMIT: u64 = 0xFFFF_4000_5E00_0000u64
+
+// ---------------------------------------------------------------------------
+// Win64 ABI argument envelopes & dispatch result
+// ---------------------------------------------------------------------------
+
+/// Offset from `RSP` to the 5th Win64 argument at `InterpStop.HostCall`.
+pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20u64
+/// Offset from `RSP` to the 5th Win64 argument on raw callee entry.
+pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28u64
+
+/// Win64 integer/pointer argument reader (`rcx`, `rdx`, `r8`, `r9`, stack args).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    /// Guest VA of argument index 4 (first stack slot past the 32-byte shadow space).
+    pub stack_args_va: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+priv fn u8_to_i8(v: u8) -> i8 {
+    if v >= 128u8 { (v.to_i32() - 256i32).to_i8() } else { v.to_i8() }
+}
+priv fn i8_to_u8(v: i8) -> u8 { (v.to_i32().cast_unsigned() & 0xFFu32).to_u8() }
+priv fn u16_to_i16(v: u16) -> i16 {
+    if v >= 32768u16 { (v.to_i32() - 65536i32).to_i16() } else { v.to_i16() }
+}
+priv fn i16_to_u16(v: i16) -> u16 { (v.to_i32().cast_unsigned() & 0xFFFFu32).to_u16() }
+
+pub fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+pub fn low_i32(v: u64) -> i32 { low_u32(v).cast_signed() }
+pub fn low_u16(v: u64) -> u16 { (v & 0xFFFFu64).to_u16() }
+pub fn low_i16(v: u64) -> i16 { u16_to_i16(low_u16(v)) }
+pub fn low_u8(v: u64) -> u8 { (v & 0xFFu64).to_u8() }
+
+/// Win64 scalar XMM register argument bits (`xmm0`..`xmm3`, low 64 bits).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64XmmArgs {
+    pub xmm0: u64 = 0u64
+    pub xmm1: u64 = 0u64
+    pub xmm2: u64 = 0u64
+    pub xmm3: u64 = 0u64
+}
+
+pub fn Win64XmmArgs.new(xmm0: u64, xmm1: u64, xmm2: u64, xmm3: u64) -> Win64XmmArgs {
+    Win64XmmArgs { xmm0, xmm1, xmm2, xmm3 }
+}
+
+/// Dispatch result returned by `win32_propsys_core` dispatch functions.
+@derive(Copy, Default, Eq, Show)
+pub struct DispatchResult {
+    pub rax: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub returns_xmm0: bool = false
+}
+
+pub fn res_hr(hr: i32) -> DispatchResult {
+    DispatchResult { rax: hr.cast_unsigned().to_u64(), xmm0: 0u64, returns_xmm0: false }
+}
+
+pub fn res_u32(v: u32) -> DispatchResult {
+    DispatchResult { rax: v.to_u64(), xmm0: 0u64, returns_xmm0: false }
+}
+
+pub fn res_i32(v: i32) -> DispatchResult {
+    DispatchResult { rax: v.cast_unsigned().to_u64(), xmm0: 0u64, returns_xmm0: false }
+}
+
+pub fn res_u16(v: u16) -> DispatchResult {
+    DispatchResult { rax: v.to_u64(), xmm0: 0u64, returns_xmm0: false }
+}
+
+pub fn res_i16(v: i16) -> DispatchResult {
+    DispatchResult { rax: i16_to_u16(v).to_u64(), xmm0: 0u64, returns_xmm0: false }
+}
+
+pub fn res_u64(v: u64) -> DispatchResult {
+    DispatchResult { rax: v, xmm0: 0u64, returns_xmm0: false }
+}
+
+pub fn res_f64_bits(bits: u64) -> DispatchResult {
+    DispatchResult { rax: 0u64, xmm0: bits, returns_xmm0: true }
+}
+
+/// Descriptor for `.DataPtr` exports (always empty for `win32_propsys_core`).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub name: str
+    pub va: u64
+}
+
+/// Descriptor for a fixed PE32+ ordinal export owned by `win32_propsys_core`.
+@derive(Eq, Show)
+pub struct OrdinalExport {
+    pub ordinal: u16
+    pub slot_id: u32
+    pub name: str
+    pub ordinal_only: bool
+}
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+// ---------------------------------------------------------------------------
+// HRESULT, Win32, VARTYPE, and Property System constants
+// ---------------------------------------------------------------------------
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const INPLACE_S_TRUNCATED: i32 = 0x0004_01A0
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_UNEXPECTED: i32 = win32_abi_core.E_UNEXPECTED
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const CLASS_E_NOAGGREGATION: i32 = win32_abi_core.CLASS_E_NOAGGREGATION
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+pub const CO_E_NOTINITIALIZED: i32 = win32_abi_core.CO_E_NOTINITIALIZED
+pub const CO_E_CLASSSTRING: i32 = -0x7FFB_FE0D // 0x800401F3
+
+pub const E_NOT_SUFFICIENT_BUFFER: i32 = -0x7FF8_FF86 // 0x8007007A
+pub const STRSAFE_E_INSUFFICIENT_BUFFER: i32 = -0x7FF8_FF86 // 0x8007007A
+pub const HRESULT_ARITHMETIC_OVERFLOW: i32 = -0x7FF8_FDEA // 0x80070216
+pub const HRESULT_ERROR_FILE_NOT_FOUND: i32 = -0x7FF8_FFFE // 0x80070002
+pub const HRESULT_ERROR_INVALID_DATA: i32 = -0x7FF8_FFF3 // 0x8007000D
+pub const HRESULT_ERROR_NO_DATA: i32 = -0x7FF8_FF18 // 0x800700E8
+pub const HRESULT_ERROR_FILE_TOO_LARGE: i32 = -0x7FF8_FF21 // 0x800700DF
+pub const HRESULT_ERROR_RETRY: i32 = -0x7FF8_FB2B // 0x800704D5
+pub const DISP_E_TYPEMISMATCH: i32 = -0x7FFD_FFFB // 0x80020005
+pub const DISP_E_BADVARTYPE: i32 = -0x7FFD_FFF8 // 0x80020008
+pub const DISP_E_BADINDEX: i32 = -0x7FFD_FFF5 // 0x8002000B
+pub const TYPE_E_BUFFERTOOSMALL: i32 = -0x7FFD_7FEA // 0x80028016
+pub const TYPE_E_ELEMENTNOTFOUND: i32 = -0x7FFD_7FD5 // 0x8002802B
+pub const TYPE_E_TYPEMISMATCH: i32 = -0x7FFD_7360 // 0x80028CA0
+pub const STG_E_ACCESSDENIED: i32 = -0x7FFC_FFFB // 0x80030005
+pub const STG_E_WRITEFAULT: i32 = -0x7FFC_FFE3 // 0x8003001D
+pub const STG_E_READFAULT: i32 = -0x7FFC_FFE2 // 0x8003001E
+pub const RPC_E_WRONG_THREAD: i32 = -0x7FFE_FEF2 // 0x8001010E
+
+pub const ERROR_SUCCESS: u32 = 0u32
+pub const ERROR_NOT_SUPPORTED: u32 = 50u32
+pub const REG_SZ: u32 = 1u32
+pub const RRF_RT_REG_SZ: u32 = 2u32
+pub const RRF_RT_ANY: u32 = 0xFFFFu32
+pub const HKEY_CLASSES_ROOT: u64 = 0x8000_0000u64
+pub const HKEY_LOCAL_MACHINE: u64 = 0x8000_0002u64
+pub const LOCALE_USER_DEFAULT: u32 = 0x0400u32
+
+pub const TRUE_BOOL: i32 = 1i32
+pub const FALSE_BOOL: i32 = 0i32
+pub const VARIANT_TRUE: i16 = -1i16
+pub const VARIANT_FALSE: i16 = 0i16
+
+pub const GUIDSTRING_MAX: u64 = 39u64
+pub const GUID_STR_LEN: u64 = 38u64
+pub const PROPVARIANT_SIZE: u64 = 24u64
+pub const PROPERTYKEY_SIZE: u64 = 20u64
+
+pub const VT_EMPTY: u16 = 0u16
+pub const VT_NULL: u16 = 1u16
+pub const VT_I2: u16 = 2u16
+pub const VT_I4: u16 = 3u16
+pub const VT_R4: u16 = 4u16
+pub const VT_R8: u16 = 5u16
+pub const VT_CY: u16 = 6u16
+pub const VT_DATE: u16 = 7u16
+pub const VT_BSTR: u16 = 8u16
+pub const VT_DISPATCH: u16 = 9u16
+pub const VT_ERROR: u16 = 10u16
+pub const VT_BOOL: u16 = 11u16
+pub const VT_VARIANT: u16 = 12u16
+pub const VT_UNKNOWN: u16 = 13u16
+pub const VT_DECIMAL: u16 = 14u16
+pub const VT_I1: u16 = 16u16
+pub const VT_UI1: u16 = 17u16
+pub const VT_UI2: u16 = 18u16
+pub const VT_UI4: u16 = 19u16
+pub const VT_I8: u16 = 20u16
+pub const VT_UI8: u16 = 21u16
+pub const VT_INT: u16 = 22u16
+pub const VT_UINT: u16 = 23u16
+pub const VT_VOID: u16 = 24u16
+pub const VT_LPSTR: u16 = 30u16
+pub const VT_LPWSTR: u16 = 31u16
+pub const VT_RECORD: u16 = 36u16
+pub const VT_FILETIME: u16 = 64u16
+pub const VT_BLOB: u16 = 65u16
+pub const VT_STREAM: u16 = 66u16
+pub const VT_BLOB_OBJECT: u16 = 70u16
+pub const VT_CF: u16 = 71u16
+pub const VT_CLSID: u16 = 72u16
+pub const VT_BSTR_BLOB: u16 = 0x0FFFu16
+pub const VT_VECTOR: u16 = 0x1000u16
+pub const VT_ARRAY: u16 = 0x2000u16
+pub const VT_BYREF: u16 = 0x4000u16
+pub const VT_RESERVED: u16 = 0x8000u16
+pub const VT_TYPEMASK: u16 = 0x0FFFu16
+
+pub const PVCF_TREATEMPTYASGREATERTHAN: i32 = 0x0000_0001
+pub const PVCF_USESTRCMP: i32 = 0x0000_0004
+pub const PVCF_USESTRCMPI: i32 = 0x0000_0008
+pub const PVCF_USESTRCMPIC: i32 = 0x0000_0010
+
+pub const PDTF_MULTIPLEVALUES: u32 = 0x0001u32
+pub const PDTF_ISINNATE: u32 = 0x0002u32
+pub const PDTF_ISTREEPROPERTY: u32 = 0x0020u32
+pub const PDTF_INCLUDEINFULLTEXTQUERY: u32 = 0x0040u32
+pub const PDTF_ISVIEWABLE: u32 = 0x0080u32
+pub const PDTF_ISQUERYABLE: u32 = 0x0100u32
+pub const PDTF_ISSYSTEMPROPERTY: u32 = 0x8000_0000u32
+
+pub const PSC_NORMAL: u32 = 0u32
+pub const PSC_DIRTY: u32 = 2u32
+
+pub const PKA_SET: i32 = 0i32
+pub const PKA_APPEND: i32 = 1i32
+pub const PKA_DELETE: i32 = 2i32
+
+// ---------------------------------------------------------------------------
+// Internal COM vtable thunk slot IDs (0..140)
+// ---------------------------------------------------------------------------
+
+// IPropertyStore / IPropertyStoreCache (12 slots: 0..12)
+pub const VT_STORE_QI: u32 = 0u32
+pub const VT_STORE_ADDREF: u32 = 1u32
+pub const VT_STORE_RELEASE: u32 = 2u32
+pub const VT_STORE_GET_COUNT: u32 = 3u32
+pub const VT_STORE_GET_AT: u32 = 4u32
+pub const VT_STORE_GET_VALUE: u32 = 5u32
+pub const VT_STORE_SET_VALUE: u32 = 6u32
+pub const VT_STORE_COMMIT: u32 = 7u32
+pub const VT_STORE_GET_STATE: u32 = 8u32
+pub const VT_STORE_GET_VALUE_AND_STATE: u32 = 9u32
+pub const VT_STORE_SET_STATE: u32 = 10u32
+pub const VT_STORE_SET_VALUE_AND_STATE: u32 = 11u32
+
+// INamedPropertyStore (7 slots: 12..19)
+pub const VT_NAMED_QI: u32 = 12u32
+pub const VT_NAMED_ADDREF: u32 = 13u32
+pub const VT_NAMED_RELEASE: u32 = 14u32
+pub const VT_NAMED_GET_VALUE: u32 = 15u32
+pub const VT_NAMED_SET_VALUE: u32 = 16u32
+pub const VT_NAMED_GET_COUNT: u32 = 17u32
+pub const VT_NAMED_GET_AT: u32 = 18u32
+
+// IPropertyStoreCapabilities (4 slots: 19..23)
+pub const VT_CAPS_QI: u32 = 19u32
+pub const VT_CAPS_ADDREF: u32 = 20u32
+pub const VT_CAPS_RELEASE: u32 = 21u32
+pub const VT_CAPS_IS_WRITABLE: u32 = 22u32
+
+// IPersistSerializedPropStorage[2] (8 slots: 23..31)
+pub const VT_PERSIST_QI: u32 = 23u32
+pub const VT_PERSIST_ADDREF: u32 = 24u32
+pub const VT_PERSIST_RELEASE: u32 = 25u32
+pub const VT_PERSIST_SET_FLAGS: u32 = 26u32
+pub const VT_PERSIST_SET_STORAGE: u32 = 27u32
+pub const VT_PERSIST_GET_STORAGE: u32 = 28u32
+pub const VT_PERSIST_GET_STORAGE_SIZE: u32 = 29u32
+pub const VT_PERSIST_GET_STORAGE_BUF: u32 = 30u32
+
+// IPersistStream (8 slots: 31..39)
+pub const VT_PSTM_QI: u32 = 31u32
+pub const VT_PSTM_ADDREF: u32 = 32u32
+pub const VT_PSTM_RELEASE: u32 = 33u32
+pub const VT_PSTM_GET_CLASS_ID: u32 = 34u32
+pub const VT_PSTM_IS_DIRTY: u32 = 35u32
+pub const VT_PSTM_LOAD: u32 = 36u32
+pub const VT_PSTM_SAVE: u32 = 37u32
+pub const VT_PSTM_GET_SIZE_MAX: u32 = 38u32
+
+// IPropertyBag (5 slots: 39..44)
+pub const VT_BAG_QI: u32 = 39u32
+pub const VT_BAG_ADDREF: u32 = 40u32
+pub const VT_BAG_RELEASE: u32 = 41u32
+pub const VT_BAG_READ: u32 = 42u32
+pub const VT_BAG_WRITE: u32 = 43u32
+
+// IPropertyDescription + IPropertyDescriptionSearchInfo (28 slots: 44..72)
+pub const VT_DESC_QI: u32 = 44u32
+pub const VT_DESC_ADDREF: u32 = 45u32
+pub const VT_DESC_RELEASE: u32 = 46u32
+pub const VT_DESC_GET_KEY: u32 = 47u32
+pub const VT_DESC_GET_CANONICAL_NAME: u32 = 48u32
+pub const VT_DESC_GET_TYPE: u32 = 49u32
+pub const VT_DESC_GET_DISPLAY_NAME: u32 = 50u32
+pub const VT_DESC_GET_EDIT_INVITATION: u32 = 51u32
+pub const VT_DESC_GET_TYPE_FLAGS: u32 = 52u32
+pub const VT_DESC_GET_VIEW_FLAGS: u32 = 53u32
+pub const VT_DESC_GET_COLUMN_WIDTH: u32 = 54u32
+pub const VT_DESC_GET_DISPLAY_TYPE: u32 = 55u32
+pub const VT_DESC_GET_COLUMN_STATE: u32 = 56u32
+pub const VT_DESC_GET_GROUPING_RANGE: u32 = 57u32
+pub const VT_DESC_GET_RELATIVE_TYPE: u32 = 58u32
+pub const VT_DESC_GET_RELATIVE_DESC: u32 = 59u32
+pub const VT_DESC_GET_SORT_DESC: u32 = 60u32
+pub const VT_DESC_GET_SORT_LABEL: u32 = 61u32
+pub const VT_DESC_GET_AGGREGATION: u32 = 62u32
+pub const VT_DESC_GET_CONDITION: u32 = 63u32
+pub const VT_DESC_GET_ENUM_TYPES: u32 = 64u32
+pub const VT_DESC_COERCE: u32 = 65u32
+pub const VT_DESC_FORMAT_FOR_DISPLAY: u32 = 66u32
+pub const VT_DESC_IS_CANONICAL: u32 = 67u32
+pub const VT_DESC_SEARCH_INFO: u32 = 68u32
+pub const VT_DESC_COLUMN_INDEX: u32 = 69u32
+pub const VT_DESC_PROJECTION_STRING: u32 = 70u32
+pub const VT_DESC_MAX_SIZE: u32 = 71u32
+// Extensions reusing 44..68 (4 slots: 72..76)
+pub const VT_DESC_IMAGE_FOR_VALUE: u32 = 72u32
+pub const VT_DESC_SORT_BY_ALIAS: u32 = 73u32
+pub const VT_DESC_ADDITIONAL_ALIASES: u32 = 74u32
+pub const VT_DESC_RELATED_PROPERTY: u32 = 75u32
+
+// IPropertySystem (12 slots: 76..88)
+pub const VT_SYS_QI: u32 = 76u32
+pub const VT_SYS_ADDREF: u32 = 77u32
+pub const VT_SYS_RELEASE: u32 = 78u32
+pub const VT_SYS_GET_DESC: u32 = 79u32
+pub const VT_SYS_GET_DESC_BY_NAME: u32 = 80u32
+pub const VT_SYS_GET_LIST: u32 = 81u32
+pub const VT_SYS_ENUMERATE: u32 = 82u32
+pub const VT_SYS_FORMAT_DISPLAY: u32 = 83u32
+pub const VT_SYS_FORMAT_DISPLAY_ALLOC: u32 = 84u32
+pub const VT_SYS_REGISTER_SCHEMA: u32 = 85u32
+pub const VT_SYS_UNREGISTER_SCHEMA: u32 = 86u32
+pub const VT_SYS_REFRESH_SCHEMA: u32 = 87u32
+
+// IPropertyDescriptionList (5 slots: 88..93)
+pub const VT_LIST_QI: u32 = 88u32
+pub const VT_LIST_ADDREF: u32 = 89u32
+pub const VT_LIST_RELEASE: u32 = 90u32
+pub const VT_LIST_GET_COUNT: u32 = 91u32
+pub const VT_LIST_GET_AT: u32 = 92u32
+
+// IPropertyEnumTypeList (7 slots: 93..100)
+pub const VT_ELIST_QI: u32 = 93u32
+pub const VT_ELIST_ADDREF: u32 = 94u32
+pub const VT_ELIST_RELEASE: u32 = 95u32
+pub const VT_ELIST_GET_COUNT: u32 = 96u32
+pub const VT_ELIST_GET_AT: u32 = 97u32
+pub const VT_ELIST_GET_COND_AT: u32 = 98u32
+pub const VT_ELIST_FIND: u32 = 99u32
+
+// IPropertyEnumType / IPropertyEnumType2 (9 slots: 100..109)
+pub const VT_ETYPE_QI: u32 = 100u32
+pub const VT_ETYPE_ADDREF: u32 = 101u32
+pub const VT_ETYPE_RELEASE: u32 = 102u32
+pub const VT_ETYPE_GET_TYPE: u32 = 103u32
+pub const VT_ETYPE_GET_VALUE: u32 = 104u32
+pub const VT_ETYPE_GET_RANGE_MIN: u32 = 105u32
+pub const VT_ETYPE_GET_RANGE_SET: u32 = 106u32
+pub const VT_ETYPE_GET_DISPLAY_TEXT: u32 = 107u32
+pub const VT_ETYPE_GET_IMAGE_RES: u32 = 108u32
+
+// IPropertyChange (6 slots: 109..115)
+pub const VT_CHG_QI: u32 = 109u32
+pub const VT_CHG_ADDREF: u32 = 110u32
+pub const VT_CHG_RELEASE: u32 = 111u32
+pub const VT_CHG_SET_KEY: u32 = 112u32
+pub const VT_CHG_GET_KEY: u32 = 113u32
+pub const VT_CHG_APPLY: u32 = 114u32
+
+// IPropertyChangeArray (10 slots: 115..125)
+pub const VT_CARR_QI: u32 = 115u32
+pub const VT_CARR_ADDREF: u32 = 116u32
+pub const VT_CARR_RELEASE: u32 = 117u32
+pub const VT_CARR_GET_COUNT: u32 = 118u32
+pub const VT_CARR_GET_AT: u32 = 119u32
+pub const VT_CARR_INSERT_AT: u32 = 120u32
+pub const VT_CARR_APPEND: u32 = 121u32
+pub const VT_CARR_REPLACE: u32 = 122u32
+pub const VT_CARR_REMOVE_AT: u32 = 123u32
+pub const VT_CARR_IS_KEY_IN_ARRAY: u32 = 124u32
+
+// IPropertyKeyStore (10 slots: 125..135)
+pub const VT_PKS_QI: u32 = 125u32
+pub const VT_PKS_ADDREF: u32 = 126u32
+pub const VT_PKS_RELEASE: u32 = 127u32
+pub const VT_PKS_GET_KEY_COUNT: u32 = 128u32
+pub const VT_PKS_GET_KEY_AT: u32 = 129u32
+pub const VT_PKS_APPEND_KEY: u32 = 130u32
+pub const VT_PKS_DELETE_KEY: u32 = 131u32
+pub const VT_PKS_IS_KEY_IN_STORE: u32 = 132u32
+pub const VT_PKS_REMOVE_KEY: u32 = 133u32
+pub const VT_PKS_SET_KEYS: u32 = 134u32
+
+// IClassFactory (5 slots: 135..140)
+pub const VT_CF_QI: u32 = 135u32
+pub const VT_CF_ADDREF: u32 = 136u32
+pub const VT_CF_RELEASE: u32 = 137u32
+pub const VT_CF_CREATE_INSTANCE: u32 = 138u32
+pub const VT_CF_LOCK_SERVER: u32 = 139u32
+
+/// Return the synthetic VA for internal COM vtable thunk `id` (`0..VTHUNK_COUNT`).
+pub fn vthunk_va(id: u32) -> u64 {
+    VTHUNK_BASE + id.to_u64() * DISPATCH_STRIDE
+}
+
+// ---------------------------------------------------------------------------
+// Core data types shared across modules
+// ---------------------------------------------------------------------------
+
+/// 20-byte Win32 `PROPERTYKEY` (`fmtid` + `pid`).
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct PropertyKey {
+    pub fmtid: port_bytes.Guid = port_bytes.Guid { data1: 0u32, data2: 0u16, data3: 0u16, data4: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8] }
+    pub pid: u32 = 0u32
+}
+
+/// Raw 24-byte Win64 `PROPVARIANT` snapshot (explicitly cleared via `clear_raw_pv`).
+@derive(Copy, Eq, Show)
+pub struct RawPv {
+    pub bytes: [u8; 24]
+}
+
+pub fn RawPv.empty() -> RawPv {
+    RawPv {
+        bytes: [
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+        ]
+    }
+}
+
+/// Stored numeric property entry in `MemoryPropertyStore`.
+@derive(Copy, Eq, Show)
+pub struct StoredNumProp {
+    pub key: PropertyKey
+    pub val: RawPv
+    pub state: u32
+}
+
+/// Stored named property entry in `MemoryPropertyStore`.
+@derive(Eq, Show)
+pub struct StoredNamedProp {
+    pub name: Vec<u16>
+    pub val: RawPv
+    pub state: u32
+}
+
+/// Owned `InMemoryPropertyStore` COM object state (6 interface vtable slots at `base + 0..40`).
+pub struct StoreRecord {
+    pub base_va: u64
+    pub refs: u32
+    pub readonly: bool
+    pub dirty_new_values: bool
+    pub dirty: bool
+    pub revision: u64
+    pub entries: Vec<StoredNumProp>
+    pub named: Vec<StoredNamedProp>
+    pub marshaler_va: u64
+}
+
+/// Owned `IPropertyDescription` (and extension tear-off) COM object record.
+pub struct DescRecord {
+    pub va: u64
+    pub refs: u32
+    pub desc: PropDesc
+    pub view_flags: u32
+    /// `0` if this is the primary `IPropertyDescription`; otherwise the primary's guest VA.
+    pub primary_va: u64
+    pub vtbl_kind: u8 // 0=base/search, 1=image, 2=alias, 3=related
+}
+
+/// Owned `IPropertySystem` COM object record.
+@derive(Copy, Eq, Show)
+pub struct SysRecord {
+    pub va: u64
+    pub refs: u32
+}
+
+/// Owned `IPropertyDescriptionList` COM object record.
+pub struct DescListRecord {
+    pub va: u64
+    pub refs: u32
+    pub items: Vec<(PropDesc, u32)>
+}
+
+/// Owned `IPropertyEnumTypeList` COM object record.
+pub struct EnumListRecord {
+    pub va: u64
+    pub refs: u32
+    pub rules: PropEnum
+}
+
+/// Owned `IPropertyEnumType` / `IPropertyEnumType2` COM object record.
+pub struct EnumItemRecord {
+    pub va: u64
+    pub refs: u32
+    pub vt: u16
+    pub entry: EnumEntry
+}
+
+/// Owned `IPropertyChange` COM object record.
+@derive(Copy, Eq, Show)
+pub struct ChangeRecord {
+    pub va: u64
+    pub refs: u32
+    pub key: PropertyKey
+    pub operation: i32
+    pub value: RawPv
+}
+
+/// Owned `IPropertyChangeArray` COM object record.
+pub struct ChangeArrayRecord {
+    pub va: u64
+    pub refs: u32
+    pub apartment: HostApartmentId
+    pub items: Vec<u64>
+    pub revision: u64
+}
+
+/// Owned `IPropertyKeyStore` COM object record.
+pub struct KeyStoreRecord {
+    pub va: u64
+    pub refs: u32
+    pub keys: Vec<PropertyKey>
+    pub marshaler_va: u64
+}
+
+/// Owned `IClassFactory` COM object record.
+@derive(Copy, Eq, Show)
+pub struct FactoryRecord {
+    pub va: u64
+    pub refs: u32
+    pub is_store: bool
+}
+
+// ---------------------------------------------------------------------------
+// Owned bump arena (for immutable COM vtables + empty static UTF-16 NUL)
+// ---------------------------------------------------------------------------
+
+priv const GUEST_PAGE_SIZE: u64 = 0x1000u64
+priv const ARENA_SLAB_BYTES: u64 = 8u64 * 1024u64
+
+pub struct PropsysArena {
+    pub slabs: Vec<(u64, u64)>
+    pub cursor: u64
+    pub mapped_bytes: u64
+}
+
+priv fn PropsysArena.new() -> PropsysArena {
+    PropsysArena { slabs: Vec.new(), cursor: 0u64, mapped_bytes: 0u64 }
+}
+
+priv fn PropsysArena.alloc(
+    mut a: PropsysArena,
+    bytes: u64,
+    align: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let eff_align = if align < 8u64 { 8u64 } else { align }
+    let need = if bytes == 0u64 { 8u64 } else { bytes }
+    let n = a.slabs.len()
+    if n > 0u64 {
+        let slab = a.slabs[n - 1u64]
+        if align_up64(a.cursor, eff_align) is .Some(off) {
+            if checked_add64(off, need) is .Some(end) && end <= slab.1 {
+                a.cursor = end
+                return .Some(slab.0 + off)
+            }
+        }
+    }
+    let ps = port_guest_mem.page_size()
+    let eff_ps = if ps == 0u64 { GUEST_PAGE_SIZE } else { ps }
+    let .Some(padded) = checked_add64(need, eff_align) else { return .None }
+    let want = std.num.max(ARENA_SLAB_BYTES, padded)
+    let .Some(len) = align_up64(want, eff_ps) else { return .None }
+    let base = port_guest_mem.GuestMemSys.vm_alloc(0u64, len, port_guest_mem.PROT_RW, 0i32)
+    if base == 0u64 { return .None }
+    port_guest_mem.GuestMemSys.zero(base, len)
+    a.slabs.push((base, len))
+    a.cursor = need
+    a.mapped_bytes += len
+    .Some(base)
+}
+
+priv fn PropsysArena.destroy(mut a: PropsysArena) needs { port_guest_mem.GuestMemSys } {
+    for slab in a.slabs {
+        if slab.0 != 0u64 && slab.1 != 0u64 {
+            let _ = port_guest_mem.GuestMemSys.vm_free(slab.0, slab.1)
+        }
+    }
+    a.slabs.clear()
+    a.cursor = 0u64
+    a.mapped_bytes = 0u64
+}
+
+/// Cached RW guest addresses of our immutable COM vtables (`0` = unallocated).
+@derive(Default, Eq, Show)
+pub struct VtableBank {
+    pub store: u64 = 0u64
+    pub named: u64 = 0u64
+    pub caps: u64 = 0u64
+    pub persist: u64 = 0u64
+    pub pstm: u64 = 0u64
+    pub bag: u64 = 0u64
+    pub desc_base: u64 = 0u64
+    pub desc_image: u64 = 0u64
+    pub desc_alias: u64 = 0u64
+    pub desc_related: u64 = 0u64
+    pub prop_sys: u64 = 0u64
+    pub desc_list: u64 = 0u64
+    pub enum_list: u64 = 0u64
+    pub enum_type: u64 = 0u64
+    pub change: u64 = 0u64
+    pub change_arr: u64 = 0u64
+    pub key_store: u64 = 0u64
+    pub factory: u64 = 0u64
+}
+
+/// Owned, global-free runtime state for `win32_propsys_core`.
+/// Call `.destroy()` (or `.destroy_with_host()`) on teardown (idempotent).
+pub struct PropsysCoreState {
+    pub arena: PropsysArena
+    pub heap: Option<win32_rt_base.GuestHeap>
+    pub vtables: VtableBank
+    pub destroyed: bool
+    pub next_obj_id: u32
+    /// Lazily allocated 2-byte NUL UTF-16 string in `arena` (for `*ToStringWithDefault`).
+    pub empty_wstr_va: u64
+    /// Registered `.propdesc` schema files (keyed by lowercased path, sorted order maintained).
+    pub schema_generation: u64
+    pub schema_files: Vec<SchemaFile>
+
+    // Owned COM objects (keyed by dense u32 ID, indexed by guest VA)
+    pub stores: Map<u32, StoreRecord>
+    pub store_by_va: Map<u64, u32>
+    pub descs: Map<u32, DescRecord>
+    pub desc_by_va: Map<u64, u32>
+    pub systems: Map<u32, SysRecord>
+    pub sys_by_va: Map<u64, u32>
+    pub desc_lists: Map<u32, DescListRecord>
+    pub desc_list_by_va: Map<u64, u32>
+    pub enum_lists: Map<u32, EnumListRecord>
+    pub enum_list_by_va: Map<u64, u32>
+    pub enum_items: Map<u32, EnumItemRecord>
+    pub enum_item_by_va: Map<u64, u32>
+    pub changes: Map<u32, ChangeRecord>
+    pub change_by_va: Map<u64, u32>
+    pub change_arrays: Map<u32, ChangeArrayRecord>
+    pub change_array_by_va: Map<u64, u32>
+    pub key_stores: Map<u32, KeyStoreRecord>
+    pub key_store_by_va: Map<u64, u32>
+    pub factories: Map<u32, FactoryRecord>
+    pub factory_by_va: Map<u64, u32>
+}
+
+/// Construct a fresh, lazily initialized `PropsysCoreState` (infallible, zero VM mapped until used).
+pub fn PropsysCoreState.new() -> PropsysCoreState {
+    PropsysCoreState {
+        arena: PropsysArena.new()
+        heap: .None
+        vtables: VtableBank.default()
+        destroyed: false
+        next_obj_id: 1u32
+        empty_wstr_va: 0u64
+        schema_generation: 0u64
+        schema_files: Vec.new()
+        stores: Map.new()
+        store_by_va: Map.new()
+        descs: Map.new()
+        desc_by_va: Map.new()
+        systems: Map.new()
+        sys_by_va: Map.new()
+        desc_lists: Map.new()
+        desc_list_by_va: Map.new()
+        enum_lists: Map.new()
+        enum_list_by_va: Map.new()
+        enum_items: Map.new()
+        enum_item_by_va: Map.new()
+        changes: Map.new()
+        change_by_va: Map.new()
+        change_arrays: Map.new()
+        change_array_by_va: Map.new()
+        key_stores: Map.new()
+        key_store_by_va: Map.new()
+        factories: Map.new()
+        factory_by_va: Map.new()
+    }
+}
+
+/// Package-level constructor matching the uniform `win32-*` contract.
+pub fn new() -> PropsysCoreState {
+    PropsysCoreState.new()
+}
+
+pub fn PropsysCoreState.is_destroyed(s: PropsysCoreState) -> bool { s.destroyed }
+
+pub fn PropsysCoreState.arena_mapped_bytes(s: PropsysCoreState) -> u64 { s.arena.mapped_bytes }
+
+priv fn copy_u32_keys(xs: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i]) }
+    out
+}
+
+/// Release all held `PROPVARIANT` payloads / marshalers via `PropsysCoreHost`,
+/// then destroy mapped guest slabs and clear all object maps. Idempotent.
+pub fn PropsysCoreState.destroy_with_host(mut s: PropsysCoreState) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if s.destroyed { return }
+    let old_stores = std.mem.replace(mut s.stores, Map.new())
+    let old_changes = std.mem.replace(mut s.changes, Map.new())
+    let old_arrays = std.mem.replace(mut s.change_arrays, Map.new())
+    let old_ks = std.mem.replace(mut s.key_stores, Map.new())
+    let need_tmp = old_stores.len() > 0u64 || old_changes.len() > 0u64
+    let tmp = if need_tmp { alloc_temp(mut s, PROPVARIANT_SIZE) } else { 0u64 }
+    let store_keys = copy_u32_keys(old_stores.keys_view())
+    for k in store_keys {
+        if old_stores.remove(k) is .Some(rec) {
+            if tmp != 0u64 {
+                for e in rec.entries {
+                    clear_raw_pv_with_tmp(tmp, e.val)
+                }
+                for e in rec.named {
+                    clear_raw_pv_with_tmp(tmp, e.val)
+                }
+            }
+            if rec.marshaler_va != 0u64 {
+                let m = read_raw_vtbl_slot(rec.marshaler_va, 2u64)
+                if m != 0u64 && !is_vthunk_va(m) && PropsysCoreHost.is_valid_callback(m) {
+                    let _ = PropsysCoreHost.call_guest(m, rec.marshaler_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+                }
+            }
+        }
+    }
+    let chg_keys = copy_u32_keys(old_changes.keys_view())
+    for k in chg_keys {
+        if old_changes.remove(k) is .Some(rec) {
+            if tmp != 0u64 {
+                clear_raw_pv_with_tmp(tmp, rec.value)
+            }
+        }
+    }
+    if tmp != 0u64 {
+        free_temp(mut s, tmp)
+    }
+    let ks_keys = copy_u32_keys(old_ks.keys_view())
+    for k in ks_keys {
+        if old_ks.remove(k) is .Some(rec) {
+            if rec.marshaler_va != 0u64 {
+                let m = read_raw_vtbl_slot(rec.marshaler_va, 2u64)
+                if m != 0u64 && !is_vthunk_va(m) && PropsysCoreHost.is_valid_callback(m) {
+                    let _ = PropsysCoreHost.call_guest(m, rec.marshaler_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+                }
+            }
+        }
+    }
+    let arr_keys = copy_u32_keys(old_arrays.keys_view())
+    for k in arr_keys {
+        if old_arrays.remove(k) is .Some(rec) {
+            for item_va in rec.items {
+                if !s.change_by_va.contains(item_va) {
+                    let m = read_raw_vtbl_slot(item_va, 2u64)
+                    if m != 0u64 && !is_vthunk_va(m) && PropsysCoreHost.is_valid_callback(m) {
+                        let _ = PropsysCoreHost.call_guest(m, item_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+                    }
+                }
+            }
+        }
+    }
+    s.destroyed = true
+    s.vtables = VtableBank.default()
+    s.empty_wstr_va = 0u64
+    s.schema_files = Vec.new()
+    s.store_by_va = Map.new()
+    s.descs = Map.new()
+    s.desc_by_va = Map.new()
+    s.systems = Map.new()
+    s.sys_by_va = Map.new()
+    s.desc_lists = Map.new()
+    s.desc_list_by_va = Map.new()
+    s.enum_lists = Map.new()
+    s.enum_list_by_va = Map.new()
+    s.enum_items = Map.new()
+    s.enum_item_by_va = Map.new()
+    s.change_by_va = Map.new()
+    s.change_array_by_va = Map.new()
+    s.key_store_by_va = Map.new()
+    s.factories = Map.new()
+    s.factory_by_va = Map.new()
+    if std.mem.take(mut s.heap) is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+    s.arena.destroy()
+}
+
+/// Release all mapped guest memory and clear tracked maps (fail-closed host). Idempotent.
+pub fn PropsysCoreState.destroy(mut s: PropsysCoreState) needs { port_guest_mem.GuestMemSys } {
+    provide { PropsysCoreHost.Unavailable } {
+        s.destroy_with_host()
+    }
+}
+
+/// Return the global `.DataPtr` exports owned by `win32_propsys_core` (always empty).
+pub fn data_exports() -> Vec<DataExport> {
+    Vec.new()
+}
+
+@overflow(wrap)
+priv fn alloc_obj_id(mut s: PropsysCoreState) -> u32 {
+    let id = if s.next_obj_id == 0u32 { 1u32 } else { s.next_obj_id }
+    let next = id + 1u32
+    s.next_obj_id = if next == 0u32 { 1u32 } else { next }
+    id
+}
+
+priv fn ensure_empty_wstr_va(mut s: PropsysCoreState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s.empty_wstr_va != 0u64 { return s.empty_wstr_va }
+    if s.destroyed { return 0u64 }
+    let .Some(va) = s.arena.alloc(8u64, 8u64) else { return 0u64 }
+    let _ = guest_wr_u16(va, 0u16)
+    s.empty_wstr_va = va
+    va
+}
+
+priv fn alloc_vtable(mut s: PropsysCoreState, slots: [u32]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let bytes = slots.len() * 8u64
+    let .Some(va) = s.arena.alloc(bytes, 8u64) else { return 0u64 }
+    for i in 0u64..slots.len() {
+        let _ = guest_wr_u64(va + i * 8u64, vthunk_va(slots[i]))
+    }
+    va
+}
+
+priv fn ensure_heap_alloc(mut s: PropsysCoreState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s.destroyed { return 0u64 }
+    if s.heap.is_none() {
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { return 0u64 }
+        s.heap = .Some(move h)
+    }
+    let need = if bytes == 0u64 { 8u64 } else { bytes }
+    let va = if std.mem.take(mut s.heap) is .Some(h) {
+        let p = (try h.alloc(0u32, need)).ok() ?? 0u64
+        s.heap = .Some(move h)
+        p
+    } else {
+        0u64
+    }
+    if va != 0u64 {
+        let _ = guest_zero(va, need)
+    }
+    va
+}
+
+priv fn alloc_guest_obj(mut s: PropsysCoreState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    ensure_heap_alloc(mut s, bytes)
+}
+
+priv fn free_guest_obj(mut s: PropsysCoreState, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 || s.destroyed { return }
+    if std.mem.take(mut s.heap) is .Some(h) {
+        let _ = (try h.free(va)).is_ok()
+        s.heap = .Some(move h)
+    }
+}
+
+priv fn alloc_temp(mut s: PropsysCoreState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    ensure_heap_alloc(mut s, bytes)
+}
+
+priv fn free_temp(mut s: PropsysCoreState, va: u64) needs { port_guest_mem.GuestMemSys } {
+    free_guest_obj(mut s, va)
+}
+
+priv fn read_raw_vtbl_slot(obj_va: u64, slot: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if obj_va == 0u64 { return 0u64 }
+    let .Some(vtbl) = guest_rd_u64(obj_va) else { return 0u64 }
+    if vtbl == 0u64 { return 0u64 }
+    let .Some(off) = checked_mul64(slot, 8u64) else { return 0u64 }
+    let .Some(entry) = checked_add64(vtbl, off) else { return 0u64 }
+    guest_rd_u64(entry) ?? 0u64
+}

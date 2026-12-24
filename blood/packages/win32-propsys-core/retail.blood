@@ -1,0 +1,688 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/propsys/retail.rs (ordinal-only
+// exports #402-#408, #411-#414, #418, #420-#422; #409/#410 live in storage.blood
+// and #417 lives in changes_handlers.blood).
+// Wine 12.0-rc2 dlls/propsys/propsys.spec and include/propsys.idl (Copyright
+// 2009 Maarten Lankhorst); ABI verified against retail x64 propsys.dll.
+
+/// Retail ordinal-only exports `#402`–`#408`, `#411`–`#414`, `#418`,
+/// `#420`–`#422`, `IPropertyKeyStore`, and `StrFormat{Byte,KB}SizeW` helpers.
+namespace win32_propsys_core
+
+priv const RETAIL_MAX_BLOB_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const RETAIL_MAX_WCHARS: u64 = 65_536u64
+priv const RETAIL_MAX_KEY_STORE: u64 = 65_536u64
+priv const RETAIL_KIND_EXT_MAX_CCH: u64 = 260u64
+priv const FAT_EPOCH_SENTINEL: u64 = 0x01A8_E79F_E1D5_8000u64
+priv const STGM_READWRITE_BIT: u32 = 0x0000_0002u32
+priv const KINDMAP_SUBKEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\KindMap"
+
+priv fn format_grouped_i64(n: i64) -> str {
+    let neg = n < 0i64
+    let mag: u64 = if neg { wrap_sub64(0u64, n.cast_unsigned()) } else { n.cast_unsigned() }
+    let digits = std.text.show(mag)
+    let out = std.bytes.Bytes.with_capacity(digits.len() + digits.len() / 3u64 + 1u64)
+    if neg { out.push_byte(45u8) }
+    for i in 0u64..digits.len() {
+        if i != 0u64 && ((digits.len() - i) % 3u64) == 0u64 { out.push_byte(44u8) }
+        out.push_byte(digits.byte(i))
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn format_byte_size_str(qdw: i64) -> str {
+    if qdw < 1024i64 {
+        let low = (qdw.cast_unsigned() & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        let s = std.text.show(low.to_i64())
+        s.push(" bytes")
+        return s
+    }
+    let units: [str; 7] = ["bytes", "KB", "MB", "GB", "TB", "PB", "EB"]
+    let v = qdw.cast_unsigned()
+    let unit = 1u64
+    while v >= 0xFA000u64 && unit < 6u64 {
+        v >>= 10
+        unit += 1u64
+    }
+    let whole = (v >> 10).to_i64()
+    let rem = (v - (whole.cast_unsigned() << 10)).to_u32()
+    let whole_str = format_grouped_i64(whole)
+    let u = units[unit]
+    if whole_str.len() == 1u64 {
+        let frac = (((rem * 1000u32) >> 10) / 10u32).to_u64()
+        let b = std.bytes.Bytes.new()
+        b.push_str(whole_str)
+        b.push_byte(46u8)
+        push_pad_u64(mut b, frac, 2u64)
+        b.push_byte(32u8)
+        b.push_str(u)
+        return (try b.to_str()).ok() ?? ""
+    }
+    if whole_str.len() == 2u64 {
+        let frac = (((rem * 1000u32) >> 10) / 100u32).to_u64()
+        let b = std.bytes.Bytes.new()
+        b.push_str(whole_str)
+        b.push_byte(46u8)
+        b.push_u64(frac)
+        b.push_byte(32u8)
+        b.push_str(u)
+        return (try b.to_str()).ok() ?? ""
+    }
+    let s = whole_str
+    s.push(" ")
+    s.push(u)
+    s
+}
+
+priv fn format_kb_size_str(qdw: i64) -> str {
+    // Overflow-safe `(i128(qdw) + 1023) / 1024` matching retail.rs (truncates toward 0).
+    let kb: i64 = if qdw >= 0i64 {
+        let q = qdw / 1024i64
+        let r = qdw % 1024i64
+        if r > 0i64 { q + 1i64 } else { q }
+    } else {
+        (qdw + 1023i64) / 1024i64
+    }
+    let s = format_grouped_i64(kb)
+    s.push(" KB")
+    s
+}
+
+// #402: InitPropVariantFromDateVector
+priv fn ord402_init_pv_from_date_vector(prgn_va: u64, c_elems: u32, pv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if !mem_writable(pv_va, 24u64) { return E_POINTER }
+    pv_init(pv_va)
+    let .Some(bytes) = checked_mul64(c_elems.to_u64(), 8u64) else { return HRESULT_ARITHMETIC_OVERFLOW }
+    if bytes > RETAIL_MAX_BLOB_BYTES { return E_OUTOFMEMORY }
+    if prgn_va != 0u64 && bytes != 0u64 && !mem_readable(prgn_va, bytes) { return E_POINTER }
+    let alloc_len = if bytes == 0u64 { 1u64 } else { bytes }
+    let mem = PropsysCoreHost.task_mem_alloc(alloc_len)
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    if prgn_va == 0u64 {
+        let _ = guest_zero(mem, bytes)
+    } else if bytes != 0u64 {
+        let _ = guest_copy(mem, prgn_va, bytes)
+    }
+    pv_set_vt(pv_va, VT_VECTOR | VT_DATE)
+    let _ = guest_wr_u32(pv_va + 8u64, c_elems)
+    let _ = guest_wr_u64(pv_va + 16u64, mem)
+    S_OK
+}
+
+// #403: '/'-delimited keyword path canonicalizer
+priv fn ord403_canon_keyword_path(in_va: u64, out_va: u64, count_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if !mem_writable(out_va, 8u64) { return E_POINTER }
+    write_null_out(out_va)
+    if count_va != 0u64 && !mem_writable(count_va, 4u64) { return E_POINTER }
+    let out: Vec<u16> = Vec.new()
+    let count = 0u32
+    if in_va != 0u64 {
+        let (hr, units) = read_bounded_wide(in_va, RETAIL_MAX_WCHARS)
+        if hr < 0i32 { return hr }
+        let pos = 0u64
+        let n = units.len()
+        while pos < n {
+            while pos < n && (units[pos] == 47u16 || is_wspace_u16(units[pos])) { pos += 1u64 }
+            if pos >= n { break }
+            let start = pos
+            while pos < n && units[pos] != 47u16 { pos += 1u64 }
+            let end = pos
+            while end > start && is_wspace_u16(units[end - 1u64]) { end -= 1u64 }
+            if end > start {
+                if count != 0u32 { out.push(47u16) }
+                for k in start..end { out.push(units[k]) }
+                count += 1u32
+            }
+        }
+    }
+    let mem = alloc_cotask_wide_units(out.view_of())
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(out_va, mem)
+    if count_va != 0u64 { let _ = guest_wr_u32(count_va, count) }
+    S_OK
+}
+
+// #404: PropVariantToSystemTime
+priv fn ord404_pv_to_systemtime(pv_va: u64, pstf_out: i32, pst_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if !mem_writable(pst_va, 16u64) { return E_POINTER }
+    if !mem_readable(pv_va, 24u64) { return E_INVALIDARG }
+    let vt = pv_vt(pv_va)
+    let utc = SystemTime.default()
+    if vt == VT_FILETIME {
+        let ticks = guest_rd_u64(pv_va + 8u64) ?? 0u64
+        let .Some(st) = filetime_to_systemtime(ticks) else {
+            write_systemtime(pst_va, SystemTime.default())
+            return E_INVALIDARG
+        }
+        utc = st
+    } else if vt == VT_DATE {
+        let d = guest_rd_f64(pv_va + 8u64) ?? 0.0f64
+        let .Some(st) = variant_time_to_systemtime(d) else {
+            write_systemtime(pst_va, SystemTime.default())
+            return E_FAIL
+        }
+        utc = st
+    } else if vt == VT_BSTR || vt == VT_LPSTR || vt == VT_LPWSTR {
+        let addr = guest_rd_u64(pv_va + 8u64) ?? 0u64
+        let units: Vec<u16> = if vt == VT_LPSTR {
+            let (bhr, raw) = read_bounded_ansi(addr, RETAIL_MAX_WCHARS)
+            if bhr < 0i32 { return E_INVALIDARG }
+            match PropsysCoreHost.decode_ansi(raw.view_of()) {
+                .Some(u) => move u
+                .None => return E_INVALIDARG
+            }
+        } else {
+            let (bhr, u) = read_bounded_wide(addr, RETAIL_MAX_WCHARS)
+            if bhr < 0i32 { return E_INVALIDARG }
+            move u
+        }
+        let .Some(parsed) = parse_canonical_date(units.view_of()) else { return TYPE_E_TYPEMISMATCH }
+        let .Some(ticks) = systemtime_to_filetime(parsed) else { return TYPE_E_TYPEMISMATCH }
+        let .Some(st) = filetime_to_systemtime(ticks) else {
+            write_systemtime(pst_va, SystemTime.default())
+            return E_INVALIDARG
+        }
+        utc = st
+    } else {
+        return E_INVALIDARG
+    }
+    if pstf_out == 1i32 {
+        match PropsysCoreHost.systemtime_to_tz_local(utc) {
+            .Some(local) => write_systemtime(pst_va, local)
+            .None => {
+                write_systemtime(pst_va, SystemTime.default())
+                return E_FAIL
+            }
+        }
+    } else {
+        write_systemtime(pst_va, utc)
+    }
+    S_OK
+}
+
+// #406: PSApplyPropertyChange
+priv fn ord406_apply_property_change(
+    mut s: PropsysCoreState,
+    store_va: u64,
+    change_va: u64,
+    old_out_va: u64,
+    new_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if !mem_writable(old_out_va, 24u64) || !mem_writable(new_out_va, 24u64) { return E_POINTER }
+    if abs_diff_u64(old_out_va, new_out_va) < 24u64 { return E_INVALIDARG }
+    pv_init(old_out_va)
+    pv_init(new_out_va)
+    if !com_has_slot(store_va, 5u64) || !com_has_slot(change_va, 4u64) { return E_POINTER }
+    let scratch = alloc_temp(mut s, 72u64) // old(0..24), new(24..48), key(48..68)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    let old_va = scratch
+    let new_va = scratch + 24u64
+    let key_va = scratch + 48u64
+    let hr = com_call_hr(mut s, change_va, 4u64, key_va, 0u64, 0u64, 0u64)
+    if hr >= 0i32 {
+        hr = if com_has_slot(store_va, 5u64) {
+            com_call_hr(mut s, store_va, 5u64, key_va, old_va, 0u64, 0u64)
+        } else { E_POINTER }
+    }
+    if hr >= 0i32 {
+        hr = if com_has_slot(change_va, 5u64) {
+            com_call_hr(mut s, change_va, 5u64, old_va, new_va, 0u64, 0u64)
+        } else { E_POINTER }
+    }
+    if hr >= 0i32 {
+        if pv_compare_ex(mut s, old_va, new_va, 0i32, PVCF_USESTRCMP) == 0i32 {
+            hr = S_FALSE
+        } else if com_has_slot(store_va, 6u64) {
+            hr = com_call_hr(mut s, store_va, 6u64, key_va, new_va, 0u64, 0u64)
+        } else {
+            hr = E_POINTER
+        }
+    }
+    if hr >= 0i32 && mem_writable(old_out_va, 24u64) && mem_writable(new_out_va, 24u64) {
+        let _ = guest_copy(old_out_va, old_va, 24u64)
+        let _ = guest_copy(new_out_va, new_va, 24u64)
+    } else {
+        let _ = PropsysCoreHost.prop_variant_clear(old_va)
+        let _ = PropsysCoreHost.prop_variant_clear(new_va)
+        if hr >= 0i32 { hr = E_POINTER }
+    }
+    free_temp(mut s, scratch)
+    hr
+}
+
+// #405: PSApplyPropertyChangeArray
+priv fn ord405_apply_property_change_array(mut s: PropsysCoreState, arr_va: u64, store_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if !com_has_slot(arr_va, 3u64) || !mem_readable(store_va, 8u64) { return E_POINTER }
+    let scratch = alloc_temp(mut s, 80u64) // count(0..4), iid(8..24), pchg(24..32), old(32..56), new(56..80)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    let hr = com_call_hr(mut s, arr_va, 3u64, scratch, 0u64, 0u64, 0u64)
+    if hr != S_OK { free_temp(mut s, scratch); return hr }
+    let count = (guest_rd_u32(scratch) ?? 0u32).to_u64()
+    if count > RETAIL_MAX_KEY_STORE { free_temp(mut s, scratch); return E_OUTOFMEMORY }
+    write_guid(scratch + 8u64, IID_IPROPERTYCHANGE)
+    for i in 0u64..count {
+        if !com_has_slot(arr_va, 4u64) { hr = E_POINTER; break }
+        let _ = guest_wr_u64(scratch + 24u64, 0u64)
+        hr = com_call_hr(mut s, arr_va, 4u64, i, scratch + 8u64, scratch + 24u64, 0u64)
+        if hr < 0i32 { break }
+        let pchg = guest_rd_u64(scratch + 24u64) ?? 0u64
+        if !com_has_slot(pchg, 2u64) { hr = E_NOINTERFACE; break }
+        let old_va = scratch + 32u64
+        let new_va = scratch + 56u64
+        hr = ord406_apply_property_change(mut s, store_va, pchg, old_va, new_va)
+        if hr >= 0i32 {
+            let _ = PropsysCoreHost.prop_variant_clear(old_va)
+            let _ = PropsysCoreHost.prop_variant_clear(new_va)
+            if hr == S_FALSE { hr = S_OK }
+        }
+        com_release(mut s, pchg)
+        if hr != S_OK { break }
+    }
+    free_temp(mut s, scratch)
+    hr
+}
+
+// #407: PSCreateMemoryPropertyStoreFromSerializedStorage
+priv fn ord407_create_store_from_serialized(
+    mut s: PropsysCoreState,
+    psps_va: u64,
+    cb: u32,
+    flags: u32,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if !mem_writable(ppv_va, 8u64) { return E_POINTER }
+    write_null_out(ppv_va)
+    if !mem_readable(riid_va, 16u64) { return E_INVALIDARG }
+    if cb != 0u32 {
+        if psps_va == 0u64 { return E_INVALIDARG }
+        if !mem_readable(psps_va, cb.to_u64()) { return E_POINTER }
+    }
+    let tmp = alloc_temp(mut s, 24u64) // iid_persist(0..16), out(16..24)
+    if tmp == 0u64 { return E_OUTOFMEMORY }
+    write_guid(tmp, IID_IPERSISTSERIALIZEDPROPSTORAGE)
+    let hr = create_memory_property_store(mut s, tmp, tmp + 16u64)
+    let persist_va = guest_rd_u64(tmp + 16u64) ?? 0u64
+    free_temp(mut s, tmp)
+    if hr < 0i32 { return hr }
+    hr = persist_set_storage(mut s, persist_va, psps_va, cb)
+    if hr >= 0i32 { hr = persist_set_flags(mut s, persist_va, flags) }
+    if hr >= 0i32 { hr = store_qi(mut s, persist_va, riid_va, ppv_va) }
+    let _ = store_release(mut s, persist_va)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// #408: PSCreatePropertyKeyStore + IPropertyKeyStore
+// ---------------------------------------------------------------------------
+
+priv fn ensure_pks_vtable(mut s: PropsysCoreState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s.vtables.key_store != 0u64 { return s.vtables.key_store }
+    let v = alloc_vtable(mut s, [
+        VT_PKS_QI, VT_PKS_ADDREF, VT_PKS_RELEASE,
+        VT_PKS_GET_KEY_COUNT, VT_PKS_GET_KEY_AT, VT_PKS_APPEND_KEY,
+        VT_PKS_DELETE_KEY, VT_PKS_IS_KEY_IN_STORE, VT_PKS_REMOVE_KEY, VT_PKS_SET_KEYS,
+    ])
+    s.vtables.key_store = v
+    v
+}
+
+priv fn pks_id_for_va(s: PropsysCoreState, va: u64) -> Option<u32> {
+    s.key_store_by_va.lookup(va)
+}
+
+priv fn pks_add_ref(mut s: PropsysCoreState, this_va: u64) -> u32 {
+    let .Some(id) = pks_id_for_va(s, this_va) else { return 0u32 }
+    let .Some(rec) = s.key_stores.remove(id) else { return 0u32 }
+    rec.refs += 1u32
+    let r = rec.refs
+    s.key_stores.insert(id, move rec)
+    r
+}
+
+priv fn pks_release(mut s: PropsysCoreState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let .Some(id) = pks_id_for_va(s, this_va) else { return 0u32 }
+    let .Some(rec) = s.key_stores.remove(id) else { return 0u32 }
+    if rec.refs > 1u32 {
+        rec.refs -= 1u32
+        let r = rec.refs
+        s.key_stores.insert(id, move rec)
+        return r
+    }
+    let _ = s.key_store_by_va.remove(rec.va)
+    let m = rec.marshaler_va
+    let va = rec.va
+    if m != 0u64 { com_release(mut s, m) }
+    free_guest_obj(mut s, va)
+    0u32
+}
+
+priv fn pks_qi(mut s: PropsysCoreState, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if !mem_writable(ppv_va, 8u64) { return E_POINTER }
+    write_null_out(ppv_va)
+    if !mem_readable(riid_va, 16u64) { return E_INVALIDARG }
+    let .Some(iid) = read_guid(riid_va) else { return E_INVALIDARG }
+    if iid == IID_IUNKNOWN || iid == IID_IPROPERTYKEYSTORE || iid == IID_IPROPERTYKEYSTOREINIT {
+        let _ = pks_add_ref(mut s, this_va)
+        let _ = guest_wr_u64(ppv_va, this_va)
+        return S_OK
+    }
+    if iid == IID_IMARSHAL {
+        let .Some(id) = pks_id_for_va(s, this_va) else { return E_INVALIDARG }
+        let m = match s.key_stores.get_view(id) { .Some(r) => r.marshaler_va, .None => return E_INVALIDARG }
+        if m == 0u64 {
+            let ftm = PropsysCoreHost.co_create_free_threaded_marshaler(this_va)
+            if ftm.hr < 0i32 { return ftm.hr }
+            if ftm.ptr == 0u64 { return E_NOINTERFACE }
+            if s.key_stores.remove(id) is .Some(r2) {
+                if r2.marshaler_va == 0u64 { r2.marshaler_va = ftm.ptr; m = ftm.ptr } else { m = r2.marshaler_va }
+                s.key_stores.insert(id, move r2)
+                if m != ftm.ptr { com_release(mut s, ftm.ptr) }
+            } else {
+                com_release(mut s, ftm.ptr)
+                return E_NOINTERFACE
+            }
+        }
+        return com_qi_va(mut s, m, riid_va, ppv_va)
+    }
+    E_NOINTERFACE
+}
+
+priv fn pks_get_key_count(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if !mem_writable(out_va, 4u64) { return E_POINTER }
+    let .Some(id) = pks_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.key_stores.get_view(id) else { return E_INVALIDARG }
+    let _ = guest_wr_i32(out_va, rec.keys.len().to_i32())
+    S_OK
+}
+
+priv fn pks_get_key_at(s: PropsysCoreState, this_va: u64, idx: i32, pkey_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if !mem_writable(pkey_va, 20u64) { return E_POINTER }
+    if idx < 0i32 { return E_FAIL }
+    let .Some(id) = pks_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.key_stores.get_view(id) else { return E_INVALIDARG }
+    let i = idx.to_u64()
+    if i >= rec.keys.len() { return E_FAIL }
+    write_pkey(pkey_va, rec.keys[i])
+    S_OK
+}
+
+priv fn pks_append_key(mut s: PropsysCoreState, this_va: u64, pkey_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if !mem_readable(pkey_va, 20u64) { return E_INVALIDARG }
+    let .Some(pk) = read_pkey(pkey_va) else { return E_INVALIDARG }
+    let .Some(id) = pks_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.key_stores.remove(id) else { return E_INVALIDARG }
+    if rec.keys.len() >= RETAIL_MAX_KEY_STORE { s.key_stores.insert(id, move rec); return E_OUTOFMEMORY }
+    rec.keys.push(pk)
+    s.key_stores.insert(id, move rec)
+    S_OK
+}
+
+priv fn pks_delete_key(mut s: PropsysCoreState, this_va: u64, idx: i32) -> i32 {
+    if idx < 0i32 { return E_INVALIDARG }
+    let .Some(id) = pks_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.key_stores.remove(id) else { return E_INVALIDARG }
+    let i = idx.to_u64()
+    if i >= rec.keys.len() { s.key_stores.insert(id, move rec); return E_INVALIDARG }
+    let k = i
+    while k + 1u64 < rec.keys.len() { rec.keys[k] = rec.keys[k + 1u64]; k += 1u64 }
+    let _ = (try rec.keys.pop()).is_ok()
+    s.key_stores.insert(id, move rec)
+    S_OK
+}
+
+priv fn pks_is_key_in_store(s: PropsysCoreState, this_va: u64, pkey_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if !mem_readable(pkey_va, 20u64) { return E_INVALIDARG }
+    let .Some(pk) = read_pkey(pkey_va) else { return E_INVALIDARG }
+    let .Some(id) = pks_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.key_stores.get_view(id) else { return E_INVALIDARG }
+    for i in 0u64..rec.keys.len() {
+        if rec.keys[i] == pk { return S_OK }
+    }
+    S_FALSE
+}
+
+priv fn pks_remove_key(mut s: PropsysCoreState, this_va: u64, pkey_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if !mem_readable(pkey_va, 20u64) { return E_INVALIDARG }
+    let .Some(pk) = read_pkey(pkey_va) else { return E_INVALIDARG }
+    let .Some(id) = pks_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.key_stores.remove(id) else { return E_INVALIDARG }
+    for i in 0u64..rec.keys.len() {
+        if rec.keys[i] == pk {
+            let k = i
+            while k + 1u64 < rec.keys.len() { rec.keys[k] = rec.keys[k + 1u64]; k += 1u64 }
+            let _ = (try rec.keys.pop()).is_ok()
+            break
+        }
+    }
+    s.key_stores.insert(id, move rec)
+    S_OK
+}
+
+priv fn pks_set_keys(mut s: PropsysCoreState, this_va: u64, rgkeys_va: u64, c_keys: i32) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let next: Vec<PropertyKey> = Vec.new()
+    if c_keys > 0i32 {
+        let count = c_keys.to_u64()
+        if count > RETAIL_MAX_KEY_STORE { return E_OUTOFMEMORY }
+        let .Some(bytes) = checked_mul64(count, 20u64) else { return HRESULT_ARITHMETIC_OVERFLOW }
+        if rgkeys_va == 0u64 { return E_INVALIDARG }
+        if !mem_readable(rgkeys_va, bytes) { return E_POINTER }
+        for i in 0u64..count {
+            let .Some(pk) = read_pkey(rgkeys_va + i * 20u64) else { return E_INVALIDARG }
+            next.push(pk)
+        }
+    }
+    let .Some(id) = pks_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.key_stores.remove(id) else { return E_INVALIDARG }
+    rec.keys = move next
+    s.key_stores.insert(id, move rec)
+    S_OK
+}
+
+priv fn ord408_create_property_key_store(
+    mut s: PropsysCoreState,
+    rgkeys_va: u64,
+    c_keys: u32,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if !mem_writable(ppv_va, 8u64) { return E_POINTER }
+    write_null_out(ppv_va)
+    if !mem_readable(riid_va, 16u64) { return E_INVALIDARG }
+    let vt = ensure_pks_vtable(mut s)
+    if vt == 0u64 { return E_OUTOFMEMORY }
+    let va = alloc_guest_obj(mut s, 8u64)
+    if va == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(va, vt)
+    let id = alloc_obj_id(mut s)
+    s.key_stores.insert(id, KeyStoreRecord { va, refs: 1u32, keys: Vec.new(), marshaler_va: 0u64 })
+    s.key_store_by_va.insert(va, id)
+    let hr = pks_set_keys(mut s, va, rgkeys_va, c_keys.cast_signed())
+    if hr >= 0i32 { hr = pks_qi(mut s, va, riid_va, ppv_va) }
+    let _ = pks_release(mut s, va)
+    hr
+}
+
+// #411: InitPropVariantFromStream
+priv fn ord411_init_pv_from_stream(mut s: PropsysCoreState, pstm_va: u64, pv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if !mem_writable(pv_va, 24u64) { return E_INVALIDARG }
+    pv_init(pv_va)
+    if !com_has_slot(pstm_va, 12u64) { return E_INVALIDARG }
+    let scratch = alloc_temp(mut s, 88u64) // statstg(0..80), cb_read(80..84)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    let hr = com_call_hr(mut s, pstm_va, 12u64, scratch, 1u64, 0u64, 0u64) // STATFLAG_NONAME
+    if hr < 0i32 { free_temp(mut s, scratch); return hr }
+    let cb_u64 = guest_rd_u64(scratch + 16u64) ?? 0u64
+    if cb_u64 > RETAIL_MAX_BLOB_BYTES { free_temp(mut s, scratch); return E_OUTOFMEMORY }
+    if !com_has_slot(pstm_va, 3u64) { free_temp(mut s, scratch); return E_INVALIDARG }
+    let alloc_len = if cb_u64 == 0u64 { 1u64 } else { cb_u64 }
+    let buf = PropsysCoreHost.task_mem_alloc(alloc_len)
+    if buf == 0u64 { free_temp(mut s, scratch); return E_OUTOFMEMORY }
+    let rhr = com_call_hr(mut s, pstm_va, 3u64, buf, cb_u64, scratch + 80u64, 0u64)
+    let cb_read = (guest_rd_u32(scratch + 80u64) ?? 0u32).to_u64()
+    free_temp(mut s, scratch)
+    if !mem_writable(pv_va, 24u64) { PropsysCoreHost.task_mem_free(buf); return E_POINTER }
+    pv_init(pv_va)
+    if rhr >= 0i32 && cb_read == cb_u64 {
+        pv_set_vt(pv_va, VT_BLOB)
+        let _ = guest_wr_u32(pv_va + 8u64, cb_u64.to_u32())
+        let _ = guest_wr_u64(pv_va + 16u64, buf)
+        return S_OK
+    }
+    PropsysCoreHost.task_mem_free(buf)
+    if rhr < 0i32 { rhr } else { E_UNEXPECTED }
+}
+
+// #412: PropVariantToStreamObjectAsBlob
+priv fn ord412_pv_to_stream_as_blob(mut s: PropsysCoreState, pv_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if !mem_writable(ppv_va, 8u64) { return E_POINTER }
+    write_null_out(ppv_va)
+    if !mem_readable(pv_va, 24u64) || !mem_readable(riid_va, 16u64) { return E_INVALIDARG }
+    if pv_vt(pv_va) != VT_BLOB { return E_NOTIMPL }
+    let cb = guest_rd_u32(pv_va + 8u64) ?? 0u32
+    let data = guest_rd_u64(pv_va + 16u64) ?? 0u64
+    if data == 0u64 || cb == 0u32 { return E_INVALIDARG }
+    if cb.to_u64() > RETAIL_MAX_BLOB_BYTES { return E_OUTOFMEMORY }
+    if !mem_readable(data, cb.to_u64()) { return E_POINTER }
+    let stream = PropsysCoreHost.sh_create_mem_stream(data, cb)
+    if stream == 0u64 { return E_OUTOFMEMORY }
+    let hr = com_qi_va(mut s, stream, riid_va, ppv_va)
+    com_release(mut s, stream)
+    hr
+}
+
+// #413: PSCreateAdapterFromObject
+priv fn ord413_create_adapter_from_object(
+    mut s: PropsysCoreState,
+    punk_va: u64,
+    grf_mode: u32,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if !mem_writable(ppv_va, 8u64) { return E_POINTER }
+    write_null_out(ppv_va)
+    if !com_has_slot(punk_va, 0u64) { return E_POINTER }
+    if !mem_readable(riid_va, 16u64) { return E_INVALIDARG }
+    let tmp = alloc_temp(mut s, 24u64)
+    if tmp == 0u64 { return E_OUTOFMEMORY }
+    write_guid(tmp, IID_IPROPERTYSTORE)
+    let hr = ps_create_property_store_from_object(mut s, punk_va, grf_mode, tmp, tmp + 16u64)
+    let store_va = guest_rd_u64(tmp + 16u64) ?? 0u64
+    free_temp(mut s, tmp)
+    if hr < 0i32 { return hr }
+    let ahr = PropsysCoreHost.ps_create_adapter_from_property_store(store_va, riid_va, ppv_va)
+    com_release(mut s, store_va)
+    ahr
+}
+
+// #414: PSCreateAdapterFromObjectArray
+priv fn ord414_create_adapter_from_object_array(
+    mut s: PropsysCoreState,
+    prgpunk_va: u64,
+    c_objects: u32,
+    grf_mode: u32,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if !mem_writable(ppv_va, 8u64) { return E_POINTER }
+    write_null_out(ppv_va)
+    if c_objects == 0u32 { return E_FAIL }
+    if c_objects.to_u64() > RETAIL_MAX_KEY_STORE { return E_OUTOFMEMORY }
+    if !mem_readable(riid_va, 16u64) { return E_INVALIDARG }
+    let .Some(bytes) = checked_mul64(c_objects.to_u64(), 8u64) else { return E_INVALIDARG }
+    if !mem_readable(prgpunk_va, bytes) { return E_POINTER }
+    let tmp = alloc_temp(mut s, 24u64)
+    if tmp == 0u64 { return E_OUTOFMEMORY }
+    write_guid(tmp, IID_IPROPERTYSTORE)
+    let hr = if c_objects == 1u32 {
+        let punk0 = guest_rd_u64(prgpunk_va) ?? 0u64
+        ps_create_property_store_from_object(mut s, punk0, grf_mode, tmp, tmp + 16u64)
+    } else if (grf_mode & STGM_READWRITE_BIT) != 0u32 {
+        STG_E_ACCESSDENIED
+    } else {
+        let arr_tmp = alloc_temp(mut s, bytes)
+        if arr_tmp == 0u64 {
+            E_OUTOFMEMORY
+        } else {
+            let valid = for i in 0u64..c_objects.to_u64() {
+                let obj = guest_rd_u64(prgpunk_va + i * 8u64) ?? 0u64
+                if !com_has_slot(obj, 0u64) { break false }
+                let _ = guest_wr_u64(arr_tmp + i * 8u64, obj)
+            } else {
+                true
+            }
+            let mhr = if valid {
+                PropsysCoreHost.ps_create_multiplex_property_store(arr_tmp, c_objects, tmp, tmp + 16u64)
+            } else {
+                E_POINTER
+            }
+            free_temp(mut s, arr_tmp)
+            mhr
+        }
+    }
+    let store_va = guest_rd_u64(tmp + 16u64) ?? 0u64
+    free_temp(mut s, tmp)
+    if hr < 0i32 { return hr }
+    let ahr = PropsysCoreHost.ps_create_adapter_from_property_store(store_va, riid_va, ppv_va)
+    com_release(mut s, store_va)
+    ahr
+}
+
+// #418: PSGetKindForExtension
+priv fn ord418_get_kind_for_extension(ext_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if !mem_writable(out_va, 8u64) { return E_POINTER }
+    write_null_out(out_va)
+    let (hr, units) = read_bounded_wide(ext_va, RETAIL_KIND_EXT_MAX_CCH - 1u64)
+    if hr < 0i32 { return hr }
+    if units.len() == 0u64 { return TYPE_E_ELEMENTNOTFOUND }
+    let lower_ext: Vec<u16> = Vec.with_capacity(units.len())
+    for i in 0u64..units.len() { lower_ext.push(wlower_u16(units[i])) }
+    let subkey = str_to_wide_units(KINDMAP_SUBKEY)
+    let r = PropsysCoreHost.reg_get_value_w(HKEY_LOCAL_MACHINE, subkey.view_of(), true, lower_ext.view_of(), RRF_RT_REG_SZ)
+    if r.error != ERROR_SUCCESS || (r.reg_type != 0u32 && r.reg_type != REG_SZ) || r.data.len() < 2u64 || (r.data.len() & 1u64) != 0u64 {
+        return HRESULT_ERROR_NO_DATA
+    }
+    let max_u = r.data.len() / 2u64
+    let cap_u = if max_u > RETAIL_KIND_EXT_MAX_CCH { RETAIL_KIND_EXT_MAX_CCH } else { max_u }
+    let lowered: Vec<u16> = Vec.new()
+    for i in 0u64..cap_u {
+        let ch = rd_le_u16(r.data.view_of(), i * 2u64)
+        if ch == 0u16 { break }
+        lowered.push(wlower_u16(ch))
+    }
+    if lowered.len() == 0u64 { return HRESULT_ERROR_NO_DATA }
+    let mem = alloc_cotask_wide_units(lowered.view_of())
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(out_va, mem)
+    S_OK
+}
+
+// #420: SHFormatDateTimeW
+priv fn ord420_sh_format_datetime_w(pft_va: u64, flags_va: u64, buf_va: u64, cch: u32) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if !mem_readable(pft_va, 8u64) { return 0i32 }
+    let .Some(out_bytes) = checked_mul64(cch.to_u64(), 2u64) else { return 0i32 }
+    if cch == 0u32 || !mem_writable(buf_va, out_bytes) { return 0i32 }
+    if flags_va != 0u64 && (!mem_readable(flags_va, 4u64) || !mem_writable(flags_va, 4u64)) { return 0i32 }
+    let _ = guest_wr_u16(buf_va, 0u16)
+    let ticks = guest_rd_u64(pft_va) ?? 0u64
+    if ticks == 0u64 || ticks == FAT_EPOCH_SENTINEL { return 0i32 }
+    PropsysCoreHost.sh_format_date_time_w(pft_va, flags_va, buf_va, cch) ?? 0i32
+}
+
+// #421: StrFormatByteSizeW
+priv fn ord421_str_format_byte_size_w(qdw: i64, buf_va: u64, cch: u32) -> u64 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if buf_va == 0u64 || cch == 0u32 { return buf_va }
+    let .Some(out_bytes) = checked_mul64(cch.to_u64(), 2u64) else { return 0u64 }
+    if !mem_writable(buf_va, out_bytes) { return 0u64 }
+    write_truncated_wide(format_byte_size_str(qdw), buf_va, cch)
+    buf_va
+}
+
+// #422: StrFormatKBSizeW
+priv fn ord422_str_format_kb_size_w(qdw: i64, buf_va: u64, cch: u32) -> u64 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if buf_va == 0u64 || cch == 0u32 { return buf_va }
+    let .Some(out_bytes) = checked_mul64(cch.to_u64(), 2u64) else { return 0u64 }
+    if !mem_writable(buf_va, out_bytes) { return 0u64 }
+    write_truncated_wide(format_kb_size_str(qdw), buf_va, cch)
+    buf_va
+}

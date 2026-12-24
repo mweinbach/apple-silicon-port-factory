@@ -1,0 +1,725 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/propsys/changes.rs,
+// propsys/handlers.rs, and propsys/ord315.rs.
+// Wine 12.0-rc2 include/propsys.idl (Copyright 2009 Maarten Lankhorst),
+// include/shobjidl.idl, and dlls/propsys/propsys.spec (417 stub @).
+
+/// `IPropertyChange` / `IPropertyChangeArray` (`PSCreateSimplePropertyChange`,
+/// `PSCreatePropertyChangeArray`), property handler lookups/openers
+/// (`PSLookupPropertyHandlerCLSID`, `PSGetItemPropertyHandler`,
+/// `PSGetItemPropertyHandlerWithCreateObject`), and ordinal `#417`
+/// (`PSCreateItemStoresFromDelegate`).
+namespace win32_propsys_core
+
+priv const HANDLER_ROOT: str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\PropertySystem\\PropertyHandlers"
+priv const SIGDN_FILESYSPATH: u32 = 0x8005_8000u32
+priv const ORD417_DIRECT_MASK: u32 = 0x0000_1507u32
+priv const ORD417_EXCLUDE_BIT: u32 = 0x4000_0000u32
+
+// ---------------------------------------------------------------------------
+// IPropertyChange & IPropertyChangeArray (changes.rs)
+// ---------------------------------------------------------------------------
+
+priv fn ensure_change_vtable(mut s: PropsysCoreState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s.vtables.change != 0u64 { return s.vtables.change }
+    let v = alloc_vtable(mut s, [VT_CHG_QI, VT_CHG_ADDREF, VT_CHG_RELEASE, VT_CHG_SET_KEY, VT_CHG_GET_KEY, VT_CHG_APPLY])
+    s.vtables.change = v
+    v
+}
+
+priv fn ensure_change_arr_vtable(mut s: PropsysCoreState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s.vtables.change_arr != 0u64 { return s.vtables.change_arr }
+    let v = alloc_vtable(mut s, [
+        VT_CARR_QI, VT_CARR_ADDREF, VT_CARR_RELEASE,
+        VT_CARR_GET_COUNT, VT_CARR_GET_AT, VT_CARR_INSERT_AT,
+        VT_CARR_APPEND, VT_CARR_REPLACE, VT_CARR_REMOVE_AT, VT_CARR_IS_KEY_IN_ARRAY,
+    ])
+    s.vtables.change_arr = v
+    v
+}
+
+priv fn change_id_for_va(s: PropsysCoreState, va: u64) -> Option<u32> {
+    s.change_by_va.lookup(va)
+}
+
+priv fn change_add_ref(mut s: PropsysCoreState, this_va: u64) -> u32 {
+    let .Some(id) = change_id_for_va(s, this_va) else { return 0u32 }
+    let .Some(rec) = s.changes.remove(id) else { return 0u32 }
+    rec.refs += 1u32
+    let r = rec.refs
+    s.changes.insert(id, rec)
+    r
+}
+
+priv fn change_release(mut s: PropsysCoreState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let .Some(id) = change_id_for_va(s, this_va) else { return 0u32 }
+    let .Some(rec) = s.changes.remove(id) else { return 0u32 }
+    if rec.refs > 1u32 {
+        rec.refs -= 1u32
+        let r = rec.refs
+        s.changes.insert(id, rec)
+        return r
+    }
+    let _ = s.change_by_va.remove(rec.va)
+    clear_raw_pv(mut s, rec.value)
+    free_guest_obj(mut s, rec.va)
+    0u32
+}
+
+priv fn change_qi(mut s: PropsysCoreState, this_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    let .Some(iid) = read_guid(riid_va) else { return E_INVALIDARG }
+    if iid == IID_IUNKNOWN || iid == IID_IPROPERTYCHANGE || iid == IID_IOBJECTWITHPROPERTYKEY {
+        let _ = change_add_ref(mut s, this_va)
+        let _ = guest_wr_u64(out_va, this_va)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn change_set_key(mut s: PropsysCoreState, this_va: u64, key_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(pk) = read_pkey(key_va) else { return E_POINTER }
+    let .Some(id) = change_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.changes.remove(id) else { return E_INVALIDARG }
+    rec.key = pk
+    s.changes.insert(id, rec)
+    S_OK
+}
+
+priv fn change_get_key(s: PropsysCoreState, this_va: u64, key_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if key_va == 0u64 { return E_POINTER }
+    let .Some(id) = change_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.changes.get_view(id) else { return E_INVALIDARG }
+    write_pkey(key_va, rec.key)
+    S_OK
+}
+
+priv fn change_elements_span(pv_va: u64, base: u16, width: u64) -> (i32, u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let vt = pv_vt(pv_va)
+    let count = 0u32
+    let ptr = 0u64
+    if vt == VT_EMPTY {
+        return (S_OK, 0u64, 0u64)
+    } else if vt == (base | VT_VECTOR) {
+        count = guest_rd_u32(pv_va + 8u64) ?? 0u32
+        ptr = guest_rd_u64(pv_va + 16u64) ?? 0u64
+    } else if base == VT_VARIANT {
+        if vt == VT_VARIANT || (vt & (VT_BYREF | VT_VECTOR | VT_RESERVED)) != 0u16 {
+            return (DISP_E_TYPEMISMATCH, 0u64, 0u64)
+        }
+        count = 1u32
+        ptr = pv_va
+    } else if vt == base {
+        count = 1u32
+        ptr = if base == VT_CLSID || base == VT_CF { guest_rd_u64(pv_va + 8u64) ?? 0u64 } else { pv_va + 8u64 }
+    } else {
+        return (DISP_E_TYPEMISMATCH, 0u64, 0u64)
+    }
+    if count == 0u32 { return (S_OK, 0u64, 0u64) }
+    if ptr == 0u64 { return (E_INVALIDARG, 0u64, 0u64) }
+    let .Some(bytes) = checked_mul32(count, width.to_u32()) else { return (HRESULT_ARITHMETIC_OVERFLOW, 0u64, 0u64) }
+    (S_OK, ptr, bytes.to_u64())
+}
+
+priv fn change_comparable_key(t: u16, entry_va: u64, width: u64) -> (i32, str) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if t == VT_VARIANT || t == VT_CF {
+        let pkt = pkt_new()
+        let hr = if t == VT_VARIANT { pkt_value_guest(mut pkt, entry_va, 0u8) } else { pkt_clipboard_guest(mut pkt, entry_va) }
+        if hr < 0i32 { return (hr, "") }
+        return (S_OK, bytes_key_str(pkt.buf.view_of()))
+    }
+    if t == VT_BSTR_BLOB {
+        let n = (guest_rd_u32(entry_va) ?? 0u32).to_u64()
+        if n == 0u64 { return (S_OK, "") }
+        let p = guest_rd_u64(entry_va + 8u64) ?? 0u64
+        if p == 0u64 { return (E_INVALIDARG, "") }
+        let .Some(bs) = guest_read_bytes(p, n) else { return (E_INVALIDARG, "") }
+        return (S_OK, bytes_key_str(bs.view_of()))
+    }
+    if t == VT_LPWSTR || t == VT_LPSTR || t == VT_BSTR {
+        let p = guest_rd_u64(entry_va) ?? 0u64
+        if p == 0u64 { return (S_OK, "") }
+        let nb: u64 = if t == VT_BSTR {
+            PropsysCoreHost.bstr_byte_len(p).to_u64()
+        } else if t == VT_LPWSTR {
+            wcslen_guest(p) * 2u64
+        } else {
+            read_ansi_z_bytes(p).len()
+        }
+        let .Some(bs) = guest_read_bytes(p, nb) else { return (E_INVALIDARG, "") }
+        return (S_OK, bytes_key_str(bs.view_of()))
+    }
+    let .Some(bs) = guest_read_bytes(entry_va, width) else { return (E_INVALIDARG, "") }
+    (S_OK, bytes_key_str(bs.view_of()))
+}
+
+priv fn change_apply_multi(
+    mut s: PropsysCoreState,
+    rec: ChangeRecord,
+    input_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let op_va = alloc_temp(mut s, PROPVARIANT_SIZE)
+    if op_va == 0u64 { return E_OUTOFMEMORY }
+    write_raw_pv(op_va, rec.value)
+    let lhs = pv_vt(input_va)
+    let rhs = pv_vt(op_va)
+    let base: u16 = match find_prop_by_key(s, rec.key) {
+        .Some(d) => {
+            if (d.vt & VT_VECTOR) == 0u16 { free_temp(mut s, op_va); return DISP_E_TYPEMISMATCH }
+            d.vt & VT_TYPEMASK
+        }
+        .None => {
+            if (lhs & VT_VECTOR) != 0u16 || (lhs == VT_EMPTY && (rhs & VT_VECTOR) != 0u16) {
+                (if lhs == VT_EMPTY { rhs } else { lhs }) & VT_TYPEMASK
+            } else {
+                free_temp(mut s, op_va)
+                return DISP_E_TYPEMISMATCH
+            }
+        }
+    }
+    let width: u64 = match base {
+        VT_UI1 | VT_I1 => 1u64
+        VT_I2 | VT_UI2 | VT_BOOL => 2u64
+        VT_I4 | VT_UI4 | VT_R4 | VT_ERROR => 4u64
+        VT_I8 | VT_UI8 | VT_R8 | VT_FILETIME | VT_DATE | VT_CY | VT_LPSTR | VT_LPWSTR | VT_BSTR => 8u64
+        VT_CLSID | VT_CF | VT_BSTR_BLOB => 16u64
+        VT_VARIANT => 24u64
+        _ => { free_temp(mut s, op_va); return DISP_E_BADVARTYPE }
+    }
+    let (h_old, old_ptr, old_len) = change_elements_span(input_va, base, width)
+    if h_old < 0i32 { free_temp(mut s, op_va); return h_old }
+    let (h_del, del_ptr, del_len) = change_elements_span(op_va, base, width)
+    if h_del < 0i32 { free_temp(mut s, op_va); return h_del }
+    let total_bytes = old_len + (if rec.operation == PKA_APPEND { del_len } else { 0u64 })
+    if total_bytes > 0xFFFF_FFFFu64 { free_temp(mut s, op_va); return HRESULT_ARITHMETIC_OVERFLOW }
+    let combined = std.bytes.Bytes.new()
+    if rec.operation == PKA_APPEND {
+        if old_len > 0u64 {
+            let .Some(ob) = guest_read_bytes(old_ptr, old_len) else { free_temp(mut s, op_va); return E_INVALIDARG }
+            combined.push_bytes(ob.view_of())
+        }
+        if del_len > 0u64 {
+            let .Some(db) = guest_read_bytes(del_ptr, del_len) else { free_temp(mut s, op_va); return E_INVALIDARG }
+            combined.push_bytes(db.view_of())
+        }
+    } else {
+        let remove: Set<str> = Set.new()
+        let di = 0u64
+        while di < del_len {
+            let (khr, k) = change_comparable_key(base, del_ptr + di, width)
+            if khr < 0i32 { free_temp(mut s, op_va); return khr }
+            let _ = remove.insert(move k)
+            di += width
+        }
+        let oi = 0u64
+        while oi < old_len {
+            let (khr, k) = change_comparable_key(base, old_ptr + oi, width)
+            if khr < 0i32 { free_temp(mut s, op_va); return khr }
+            if !remove.contains(k) {
+                let .Some(eb) = guest_read_bytes(old_ptr + oi, width) else { free_temp(mut s, op_va); return E_INVALIDARG }
+                combined.push_bytes(eb.view_of())
+            }
+            oi += width
+        }
+    }
+    let view = combined.view_of()
+    if view.len() == 0u64 {
+        free_temp(mut s, op_va)
+        return S_OK
+    }
+    let arr_va = alloc_temp(mut s, view.len())
+    let borrowed_va = alloc_temp(mut s, PROPVARIANT_SIZE)
+    if arr_va == 0u64 || borrowed_va == 0u64 {
+        free_temp(mut s, arr_va)
+        free_temp(mut s, borrowed_va)
+        free_temp(mut s, op_va)
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_write_bytes(arr_va, view)
+    pv_set_vt(borrowed_va, base | VT_VECTOR)
+    let _ = guest_wr_u32(borrowed_va + 8u64, (view.len() / width).to_u32())
+    let _ = guest_wr_u64(borrowed_va + 16u64, arr_va)
+    let hr = PropsysCoreHost.prop_variant_copy(out_va, borrowed_va)
+    free_temp(mut s, arr_va)
+    free_temp(mut s, borrowed_va)
+    free_temp(mut s, op_va)
+    hr
+}
+
+priv fn change_apply(mut s: PropsysCoreState, this_va: u64, input_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if input_va == 0u64 || out_va == 0u64 { return E_POINTER }
+    if input_va == out_va { return E_INVALIDARG }
+    pv_init(out_va)
+    let .Some(id) = change_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.changes.lookup(id) else { return E_INVALIDARG }
+    if rec.operation == PKA_SET {
+        return copy_from_raw_pv(mut s, out_va, rec.value)
+    }
+    change_apply_multi(mut s, rec, input_va, out_va)
+}
+
+priv fn make_change_obj(mut s: PropsysCoreState, flags: i32, key_va: u64, value_va: u64) -> (i32, u64) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if flags != PKA_SET && flags != PKA_APPEND && flags != PKA_DELETE { return (E_INVALIDARG, 0u64) }
+    let .Some(pk) = read_pkey(key_va) else { return (E_POINTER, 0u64) }
+    if value_va == 0u64 { return (E_POINTER, 0u64) }
+    if (pv_vt(value_va) & VT_BYREF) != 0u16 { return (E_INVALIDARG, 0u64) }
+    let (chr, raw) = copy_to_raw_pv(mut s, value_va)
+    if chr < 0i32 { return (chr, 0u64) }
+    let vt = ensure_change_vtable(mut s)
+    if vt == 0u64 { clear_raw_pv(mut s, raw); return (E_OUTOFMEMORY, 0u64) }
+    let va = alloc_guest_obj(mut s, 8u64)
+    if va == 0u64 { clear_raw_pv(mut s, raw); return (E_OUTOFMEMORY, 0u64) }
+    let _ = guest_wr_u64(va, vt)
+    let id = alloc_obj_id(mut s)
+    s.changes.insert(id, ChangeRecord { va, refs: 1u32, key: pk, operation: flags, value: raw })
+    s.change_by_va.insert(va, id)
+    (S_OK, va)
+}
+
+priv fn ps_create_simple_property_change(
+    mut s: PropsysCoreState,
+    flags: i32,
+    key_va: u64,
+    value_va: u64,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    let (hr, va) = make_change_obj(mut s, flags, key_va, value_va)
+    if hr < 0i32 { return hr }
+    let qhr = change_qi(mut s, va, riid_va, out_va)
+    let _ = change_release(mut s, va)
+    qhr
+}
+
+priv fn carr_id_for_va(s: PropsysCoreState, va: u64) -> Option<u32> {
+    s.change_array_by_va.lookup(va)
+}
+
+priv fn carr_check_apt(apt: HostApartmentId) -> i32 needs { PropsysCoreHost } {
+    let .Some(cur) = PropsysCoreHost.current_apartment_id() else { return CO_E_NOTINITIALIZED }
+    if cur == apt { S_OK } else { RPC_E_WRONG_THREAD }
+}
+
+priv fn carr_add_ref(mut s: PropsysCoreState, this_va: u64) -> u32 {
+    let .Some(id) = carr_id_for_va(s, this_va) else { return 0u32 }
+    let .Some(rec) = s.change_arrays.remove(id) else { return 0u32 }
+    rec.refs += 1u32
+    let r = rec.refs
+    s.change_arrays.insert(id, move rec)
+    r
+}
+
+priv fn carr_release(mut s: PropsysCoreState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let .Some(id) = carr_id_for_va(s, this_va) else { return 0u32 }
+    let .Some(rec) = s.change_arrays.remove(id) else { return 0u32 }
+    if rec.refs > 1u32 {
+        rec.refs -= 1u32
+        let r = rec.refs
+        s.change_arrays.insert(id, move rec)
+        return r
+    }
+    let _ = s.change_array_by_va.remove(rec.va)
+    let items = move rec.items
+    free_guest_obj(mut s, rec.va)
+    for item_va in items { com_release(mut s, item_va) }
+    0u32
+}
+
+priv fn carr_qi(mut s: PropsysCoreState, this_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    let .Some(iid) = read_guid(riid_va) else { return E_INVALIDARG }
+    if iid == IID_IUNKNOWN || iid == IID_IPROPERTYCHANGEARRAY {
+        let _ = carr_add_ref(mut s, this_va)
+        let _ = guest_wr_u64(out_va, this_va)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn carr_get_count(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if out_va == 0u64 { return E_POINTER }
+    let .Some(id) = carr_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.change_arrays.get_view(id) else { return E_INVALIDARG }
+    let chr = carr_check_apt(rec.apartment)
+    if chr < 0i32 { return chr }
+    let _ = guest_wr_u32(out_va, rec.items.len().to_u32())
+    S_OK
+}
+
+priv fn carr_get_at(mut s: PropsysCoreState, this_va: u64, idx: u32, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    write_null_out(out_va)
+    if out_va == 0u64 || riid_va == 0u64 { return E_POINTER }
+    let .Some(id) = carr_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let (apt, item_va) = match s.change_arrays.get_view(id) {
+        .Some(rec) => {
+            let i = idx.to_u64()
+            (rec.apartment, if i < rec.items.len() { rec.items[i] } else { 0u64 })
+        }
+        .None => return E_INVALIDARG
+    }
+    let chr = carr_check_apt(apt)
+    if chr < 0i32 { return chr }
+    if item_va == 0u64 { return E_INVALIDARG }
+    com_qi_va(mut s, item_va, riid_va, out_va)
+}
+
+priv fn carr_query_key(mut s: PropsysCoreState, change_va: u64) -> (i32, PropertyKey) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let tmp = alloc_temp(mut s, PROPERTYKEY_SIZE)
+    if tmp == 0u64 { return (E_OUTOFMEMORY, PropertyKey.default()) }
+    let hr = com_call_hr(mut s, change_va, 4u64, tmp, 0u64, 0u64, 0u64)
+    let pk = read_pkey(tmp) ?? PropertyKey.default()
+    free_temp(mut s, tmp)
+    (hr, pk)
+}
+
+priv fn carr_insert(mut s: PropsysCoreState, this_va: u64, has_idx: bool, idx: u32, item_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let .Some(id) = carr_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let apt = match s.change_arrays.get_view(id) {
+        .Some(rec) => rec.apartment
+        .None => return E_INVALIDARG
+    }
+    let chr = carr_check_apt(apt)
+    if chr < 0i32 { return chr }
+    if item_va == 0u64 || !com_add_ref(mut s, item_va) { return E_POINTER }
+    let .Some(rec) = s.change_arrays.remove(id) else { com_release(mut s, item_va); return E_INVALIDARG }
+    let pos = if has_idx { idx.to_u64() } else { rec.items.len() }
+    if pos > rec.items.len() {
+        s.change_arrays.insert(id, move rec)
+        com_release(mut s, item_va)
+        return E_INVALIDARG
+    }
+    if rec.items.len() >= 0xFFFF_FFFFu64 {
+        s.change_arrays.insert(id, move rec)
+        com_release(mut s, item_va)
+        return E_OUTOFMEMORY
+    }
+    rec.items.push(item_va)
+    let k = rec.items.len() - 1u64
+    while k > pos { rec.items[k] = rec.items[k - 1u64]; k -= 1u64 }
+    rec.items[pos] = item_va
+    rec.revision = wrap_inc64(rec.revision)
+    s.change_arrays.insert(id, move rec)
+    S_OK
+}
+
+priv fn carr_replace(mut s: PropsysCoreState, this_va: u64, item_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let .Some(id) = carr_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let apt = match s.change_arrays.get_view(id) {
+        .Some(rec) => rec.apartment
+        .None => return E_INVALIDARG
+    }
+    let chr = carr_check_apt(apt)
+    if chr < 0i32 { return chr }
+    if item_va == 0u64 || !com_add_ref(mut s, item_va) { return E_POINTER }
+    let (khr, target) = carr_query_key(mut s, item_va)
+    if khr < 0i32 { com_release(mut s, item_va); return khr }
+    let snap: Vec<u64> = Vec.new()
+    let rev = 0u64
+    if s.change_arrays.get_view(id) is .Some(rec) {
+        rev = rec.revision
+        for i in 0u64..rec.items.len() { snap.push(rec.items[i]) }
+    } else {
+        com_release(mut s, item_va)
+        return E_INVALIDARG
+    }
+    let found_idx: Option<u64> = .None
+    for i in 0u64..snap.len() {
+        let (ekh, ek) = carr_query_key(mut s, snap[i])
+        if ekh < 0i32 { com_release(mut s, item_va); return ekh }
+        if ek == target { found_idx = .Some(i); break }
+    }
+    let .Some(rec) = s.change_arrays.remove(id) else { com_release(mut s, item_va); return HRESULT_ERROR_RETRY }
+    if rec.revision != rev || rec.items.len() != snap.len() {
+        s.change_arrays.insert(id, move rec)
+        com_release(mut s, item_va)
+        return HRESULT_ERROR_RETRY
+    }
+    let old_va = 0u64
+    if found_idx is .Some(fi) {
+        old_va = rec.items[fi]
+        rec.items[fi] = item_va
+    } else {
+        if rec.items.len() >= 0xFFFF_FFFFu64 {
+            s.change_arrays.insert(id, move rec)
+            com_release(mut s, item_va)
+            return E_OUTOFMEMORY
+        }
+        rec.items.push(item_va)
+    }
+    rec.revision = wrap_inc64(rec.revision)
+    s.change_arrays.insert(id, move rec)
+    if old_va != 0u64 { com_release(mut s, old_va) }
+    S_OK
+}
+
+priv fn carr_remove_at(mut s: PropsysCoreState, this_va: u64, idx: u32) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let .Some(id) = carr_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.change_arrays.remove(id) else { return E_INVALIDARG }
+    let chr = carr_check_apt(rec.apartment)
+    if chr < 0i32 { s.change_arrays.insert(id, move rec); return chr }
+    let i = idx.to_u64()
+    if i >= rec.items.len() { s.change_arrays.insert(id, move rec); return E_INVALIDARG }
+    let old_va = rec.items[i]
+    let k = i
+    while k + 1u64 < rec.items.len() { rec.items[k] = rec.items[k + 1u64]; k += 1u64 }
+    let _ = (try rec.items.pop()).is_ok()
+    rec.revision = wrap_inc64(rec.revision)
+    s.change_arrays.insert(id, move rec)
+    com_release(mut s, old_va)
+    S_OK
+}
+
+priv fn carr_is_key_in_array(mut s: PropsysCoreState, this_va: u64, key_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let .Some(id) = carr_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let snap: Vec<u64> = Vec.new()
+    let apt = match s.change_arrays.get_view(id) {
+        .Some(rec) => {
+            for i in 0u64..rec.items.len() { snap.push(rec.items[i]) }
+            rec.apartment
+        }
+        .None => return E_INVALIDARG
+    }
+    let chr = carr_check_apt(apt)
+    if chr < 0i32 { return chr }
+    let .Some(pk) = read_pkey(key_va) else { return E_POINTER }
+    for i in 0u64..snap.len() {
+        let (ekh, ek) = carr_query_key(mut s, snap[i])
+        if ekh < 0i32 { return ekh }
+        if ek == pk { return S_OK }
+    }
+    S_FALSE
+}
+
+priv fn ps_create_property_change_array(
+    mut s: PropsysCoreState,
+    keys_va: u64,
+    flags_va: u64,
+    values_va: u64,
+    n: u32,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    if n != 0u32 && (keys_va == 0u64 || flags_va == 0u64 || values_va == 0u64) { return E_INVALIDARG }
+    if checked_mul32(n, 24u32).is_none() { return HRESULT_ARITHMETIC_OVERFLOW }
+    let .Some(apt) = PropsysCoreHost.current_apartment_id() else { return CO_E_NOTINITIALIZED }
+    let items: Vec<u64> = Vec.with_capacity(n.to_u64())
+    for i in 0u64..n.to_u64() {
+        let fl = (guest_rd_u32(flags_va + i * 4u64) ?? 0u32).cast_signed()
+        let (hr, cva) = make_change_obj(mut s, fl, keys_va + i * 20u64, values_va + i * 24u64)
+        if hr < 0i32 {
+            for x in items { com_release(mut s, x) }
+            return hr
+        }
+        items.push(cva)
+    }
+    let vt = ensure_change_arr_vtable(mut s)
+    if vt == 0u64 {
+        for x in items { com_release(mut s, x) }
+        return E_OUTOFMEMORY
+    }
+    let va = alloc_guest_obj(mut s, 8u64)
+    if va == 0u64 {
+        for x in items { com_release(mut s, x) }
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(va, vt)
+    let id = alloc_obj_id(mut s)
+    s.change_arrays.insert(id, ChangeArrayRecord { va, refs: 1u32, apartment: apt, items: move items, revision: 0u64 })
+    s.change_array_by_va.insert(va, id)
+    let hr = carr_qi(mut s, va, riid_va, out_va)
+    let _ = carr_release(mut s, va)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// Property handlers (handlers.rs)
+// ---------------------------------------------------------------------------
+
+priv fn lookup_handler_registration(path: str) -> (i32, port_bytes.Guid) needs { PropsysCoreHost } {
+    let nil = port_bytes.Guid.nil()
+    let absolute = path.len() >= 3u64
+        && ((path.byte(0u64) >= 65u8 && path.byte(0u64) <= 90u8) || (path.byte(0u64) >= 97u8 && path.byte(0u64) <= 122u8))
+        && path.byte(1u64) == 58u8
+        && (path.byte(2u64) == 47u8 || path.byte(2u64) == 92u8)
+    if !absolute && !path.starts_with("\\\\") && !path.starts_with("//") {
+        return (E_INVALIDARG, nil)
+    }
+    let leaf_start = 0u64
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == 92u8 || path.byte(i) == 47u8 { leaf_start = i + 1u64; break }
+    }
+    let leaf = path[leaf_start..path.len()]
+    let dot_opt: Option<u64> = .None
+    let j = leaf.len()
+    while j > 0u64 {
+        j -= 1u64
+        if leaf.byte(j) == 46u8 { dot_opt = .Some(j); break }
+    }
+    let .Some(dot) = dot_opt else { return (HRESULT_ERROR_FILE_NOT_FOUND, nil) }
+    if dot + 1u64 == leaf.len() { return (HRESULT_ERROR_FILE_NOT_FOUND, nil) }
+    let ext = leaf[dot..leaf.len()]
+    for k in 0u64..ext.len() {
+        if ext.byte(k) == 58u8 || ext.byte(k) == 0u8 { return (HRESULT_ERROR_FILE_NOT_FOUND, nil) }
+    }
+    let subkey = HANDLER_ROOT.clone()
+    subkey.push("\\")
+    subkey.push(ext)
+    let sub_u = str_to_wide_units(subkey)
+    let empty_u: [u16; 0] = []
+    let r = PropsysCoreHost.reg_get_value_w(HKEY_LOCAL_MACHINE, sub_u.view_of(), false, empty_u, RRF_RT_REG_SZ)
+    if r.error != ERROR_SUCCESS {
+        return (hresult_from_win32(r.error), nil)
+    }
+    if r.data.len() != GUIDSTRING_MAX * 2u64 { return (CO_E_CLASSSTRING, nil) }
+    let units: Vec<u16> = Vec.with_capacity(GUIDSTRING_MAX)
+    for k in 0u64..GUIDSTRING_MAX { units.push(rd_le_u16(r.data.view_of(), k * 2u64)) }
+    if units[GUID_STR_LEN] != 0u16 { return (CO_E_CLASSSTRING, nil) }
+    match parse_braced_guid_u16(units.view_of()[0u64..GUID_STR_LEN]) {
+        .Some(g) => (S_OK, g)
+        .None => (CO_E_CLASSSTRING, nil)
+    }
+}
+
+priv fn ps_lookup_property_handler_clsid(path_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if out_va == 0u64 { return E_POINTER }
+    write_guid(out_va, port_bytes.Guid.nil())
+    if path_va == 0u64 { return E_POINTER }
+    let (hr, g) = lookup_handler_registration(read_wide_z_str_lossy(path_va))
+    if hr >= 0i32 { write_guid(out_va, g) }
+    hr
+}
+
+priv fn activate_handler(mut s: PropsysCoreState, clsid: port_bytes.Guid, creator_va: u64) -> HostHrPtr needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let scratch = alloc_temp(mut s, 40u64) // clsid(0..16), iid_unk(16..32), out(32..40)
+    if scratch == 0u64 { return HostHrPtr { hr: E_OUTOFMEMORY, ptr: 0u64 } }
+    write_guid(scratch, clsid)
+    write_guid(scratch + 16u64, IID_IUNKNOWN)
+    let _ = guest_wr_u64(scratch + 32u64, 0u64)
+    let res = if creator_va == 0u64 {
+        PropsysCoreHost.co_create_instance_inproc(scratch, scratch + 16u64)
+    } else {
+        let qf = com_qi_guid(mut s, creator_va, IID_ICREATEOBJECT)
+        if qf.hr < 0i32 || qf.ptr == 0u64 {
+            HostHrPtr { hr: if qf.hr < 0i32 { qf.hr } else { E_NOINTERFACE }, ptr: 0u64 }
+        } else {
+            let hr = com_call_hr(mut s, qf.ptr, 3u64, scratch, 0u64, scratch + 16u64, scratch + 32u64)
+            com_release(mut s, qf.ptr)
+            HostHrPtr { hr, ptr: guest_rd_u64(scratch + 32u64) ?? 0u64 }
+        }
+    }
+    free_temp(mut s, scratch)
+    if res.hr < 0i32 { return res }
+    if res.ptr == 0u64 { return HostHrPtr { hr: E_FAIL, ptr: 0u64 } }
+    res
+}
+
+priv fn init_handler(mut s: PropsysCoreState, handler_va: u64, item_va: u64, path_va: u64, mode: u32) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let qs = com_qi_guid(mut s, handler_va, IID_IINITIALIZEWITHSTREAM)
+    if qs.hr >= 0i32 && qs.ptr != 0u64 {
+        let share = if mode == 2u32 { 0x20u32 } else { 0x40u32 }
+        let stm = PropsysCoreHost.sh_create_stream_on_file_w(path_va, mode | share)
+        if stm.hr < 0i32 || stm.ptr == 0u64 {
+            com_release(mut s, qs.ptr)
+            return if stm.hr < 0i32 { stm.hr } else { E_FAIL }
+        }
+        let hr = com_call_hr(mut s, qs.ptr, 3u64, stm.ptr, mode.to_u64(), 0u64, 0u64)
+        com_release(mut s, stm.ptr)
+        com_release(mut s, qs.ptr)
+        return hr
+    }
+    if qs.hr != E_NOINTERFACE { return qs.hr }
+    let qi = com_qi_guid(mut s, handler_va, IID_IINITIALIZEWITHITEM)
+    if qi.hr >= 0i32 && qi.ptr != 0u64 {
+        let hr = com_call_hr(mut s, qi.ptr, 3u64, item_va, mode.to_u64(), 0u64, 0u64)
+        com_release(mut s, qi.ptr)
+        return hr
+    }
+    if qi.hr != E_NOINTERFACE { return qi.hr }
+    let qf = com_qi_guid(mut s, handler_va, IID_IINITIALIZEWITHFILE)
+    if qf.hr < 0i32 || qf.ptr == 0u64 { return if qf.hr < 0i32 { qf.hr } else { E_NOINTERFACE } }
+    let hr = com_call_hr(mut s, qf.ptr, 3u64, path_va, mode.to_u64(), 0u64, 0u64)
+    com_release(mut s, qf.ptr)
+    hr
+}
+
+priv fn ps_get_item_property_handler_impl(
+    mut s: PropsysCoreState,
+    item_va: u64,
+    writable: i32,
+    creator_va: u64,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    write_null_out(out_va)
+    if item_va == 0u64 || riid_va == 0u64 || out_va == 0u64 { return E_POINTER }
+    if PropsysCoreHost.current_apartment_id().is_none() { return CO_E_NOTINITIALIZED }
+    let q2 = com_qi_guid(mut s, item_va, IID_ISHELLITEM2)
+    if q2.hr >= 0i32 && q2.ptr != 0u64 {
+        let flags = if writable != FALSE_BOOL { 3u64 } else { 1u64 }
+        let hr = if creator_va == 0u64 {
+            com_call_hr(mut s, q2.ptr, 8u64, flags, riid_va, out_va, 0u64)
+        } else {
+            com_call_hr(mut s, q2.ptr, 9u64, flags, creator_va, riid_va, out_va)
+        }
+        com_release(mut s, q2.ptr)
+        if hr >= 0i32 && (guest_rd_u64(out_va) ?? 0u64) == 0u64 { return E_FAIL }
+        return hr
+    }
+    if q2.hr != E_NOINTERFACE { return q2.hr }
+    let qs = com_qi_guid(mut s, item_va, IID_ISHELLITEM)
+    if qs.hr < 0i32 || qs.ptr == 0u64 { return if qs.hr < 0i32 { qs.hr } else { E_NOINTERFACE } }
+    let path_ptr_va = alloc_temp(mut s, 8u64)
+    if path_ptr_va == 0u64 { com_release(mut s, qs.ptr); return E_OUTOFMEMORY }
+    let ghr = com_call_hr(mut s, qs.ptr, 5u64, SIGDN_FILESYSPATH.to_u64(), path_ptr_va, 0u64, 0u64)
+    let p_va = guest_rd_u64(path_ptr_va) ?? 0u64
+    free_temp(mut s, path_ptr_va)
+    if ghr < 0i32 { com_release(mut s, qs.ptr); return ghr }
+    if p_va == 0u64 { com_release(mut s, qs.ptr); return E_FAIL }
+    let name = read_wide_z_str_lossy(p_va)
+    PropsysCoreHost.task_mem_free(p_va)
+    let (rhr, clsid) = lookup_handler_registration(name)
+    if rhr < 0i32 { com_release(mut s, qs.ptr); return rhr }
+    let act = activate_handler(mut s, clsid, creator_va)
+    if act.hr < 0i32 { com_release(mut s, qs.ptr); return act.hr }
+    let path_tmp = alloc_temp_wide_units(mut s, str_to_wide_units(name).view_of())
+    if path_tmp == 0u64 {
+        com_release(mut s, act.ptr)
+        com_release(mut s, qs.ptr)
+        return E_OUTOFMEMORY
+    }
+    let mode = if writable != FALSE_BOOL { 2u32 } else { 0u32 }
+    let ihr = init_handler(mut s, act.ptr, qs.ptr, path_tmp, mode)
+    free_temp(mut s, path_tmp)
+    let hr = if ihr < 0i32 { ihr } else { com_qi_va(mut s, act.ptr, riid_va, out_va) }
+    com_release(mut s, act.ptr)
+    com_release(mut s, qs.ptr)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// #417: PSCreateItemStoresFromDelegate (ord315.rs)
+// ---------------------------------------------------------------------------
+
+priv fn propsys_ordinal_417(
+    punk_delegate: u64,
+    gps_flags: u32,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if !mem_writable(ppv_va, 8u64) { return E_POINTER }
+    write_null_out(ppv_va)
+    if (gps_flags & ORD417_DIRECT_MASK) == 0u32 || (gps_flags & ORD417_EXCLUDE_BIT) != 0u32 {
+        return E_NOTIMPL
+    }
+    if punk_delegate == 0u64 { return E_UNEXPECTED }
+    PropsysCoreHost.ps_create_property_provider_ord400(punk_delegate, riid_va, ppv_va)
+}

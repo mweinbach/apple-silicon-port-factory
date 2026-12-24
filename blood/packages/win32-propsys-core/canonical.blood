@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/propsys/canonical.rs.
+// Microsoft Learn PSCoerceToCanonicalValue and IPropertyDescription::
+// CoerceToCanonicalValue. Types and COM slots from Wine 12.0-rc2
+// include/propsys.idl, Copyright 2009 Maarten Lankhorst.
+
+/// Canonical value checking and coercion (`PSCoerceToCanonicalValue`,
+/// `IPropertyDescription::CoerceToCanonicalValue`,
+/// `IPropertyDescription::IsValueCanonical`).
+namespace win32_propsys_core
+
+priv const CANON_STRINGS: u16 = VT_VECTOR | VT_LPWSTR
+
+@derive(Copy, Eq, Show)
+priv enum CanonChange {
+    Keep
+    Clear
+    Replace(RawPv)
+}
+
+priv fn canon_trim_spaces(units: [u16]) -> Vec<u16> {
+    let a = 0u64
+    let b = units.len()
+    while a < b && units[a] == 32u16 { a += 1u64 }
+    while a < b && units[b - 1u64] == 32u16 { b -= 1u64 }
+    let out: Vec<u16> = Vec.with_capacity(b - a)
+    for i in a..b { out.push(units[i]) }
+    out
+}
+
+priv fn canon_normalize(units: [u16], tree: bool) -> Vec<u16> {
+    if !tree { return canon_trim_spaces(units) }
+    let out: Vec<u16> = Vec.new()
+    let start = 0u64
+    let n = units.len()
+    for i in 0u64..=n {
+        if i == n || units[i] == 47u16 {
+            let a = start
+            let b = i
+            while a < b && units[a] == 32u16 { a += 1u64 }
+            while a < b && units[b - 1u64] == 32u16 { b -= 1u64 }
+            if a < b {
+                if out.len() > 0u64 { out.push(47u16) }
+                for k in a..b { out.push(units[k]) }
+            }
+            start = i + 1u64
+        }
+    }
+    out
+}
+
+priv fn canon_is_absent(value_va: u64) -> (i32, bool) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let vt = pv_vt(value_va)
+    if vt == VT_EMPTY || vt == VT_NULL { return (S_OK, true) }
+    if vt == VT_FILETIME {
+        let ticks = guest_rd_u64(value_va + 8u64) ?? 0u64
+        return (S_OK, ticks < TICKS_PER_DAY)
+    }
+    if vt == VT_LPSTR {
+        let p = guest_rd_u64(value_va + 8u64) ?? 0u64
+        if p == 0u64 { return (S_OK, true) }
+        let (hr, units) = decode_ansi_guest(p)
+        if hr < 0i32 { return (hr, false) }
+        let t = canon_trim_spaces(units.view_of())
+        return (S_OK, t.len() == 0u64)
+    }
+    if vt == VT_LPWSTR || vt == VT_BSTR {
+        let p = guest_rd_u64(value_va + 8u64) ?? 0u64
+        if p == 0u64 { return (S_OK, true) }
+        let units = read_wide_z_units(p)
+        let t = canon_trim_spaces(units.view_of())
+        return (S_OK, t.len() == 0u64)
+    }
+    (S_OK, false)
+}
+
+priv fn canon_has_descendant(all: [Vec<u16>], field: [u16]) -> bool {
+    let flen = field.len()
+    for i in 0u64..all.len() {
+        let cand = all[i]
+        if cand.len() > flen && cand[flen] == 47u16 {
+            let match_pfx = for k in 0u64..flen {
+                if cand[k] != field[k] { break false }
+            } else {
+                true
+            }
+            if match_pfx { return true }
+        }
+    }
+    false
+}
+
+priv fn canon_string_vector(
+    mut s: PropsysCoreState,
+    value_va: u64,
+    tree: bool,
+    has_rules: bool,
+    rules: PropEnum,
+) -> (i32, CanonChange) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let count = coll_element_count(value_va, true)
+    let data_va = guest_rd_u64(value_va + 16u64) ?? 0u64
+    if count > 0xFFFF_FFFFu32 / 8u32 { return (HRESULT_ARITHMETIC_OVERFLOW, .Keep) }
+    if count != 0u32 && data_va == 0u64 { return (E_INVALIDARG, .Keep) }
+    let seen: Set<str> = Set.new()
+    let fields: Vec<Vec<u16>> = Vec.new()
+    let changed = false
+    for i in 0u64..count.to_u64() {
+        let text_va = guest_rd_u64(data_va + i * 8u64) ?? 0u64
+        if text_va == 0u64 { continue }
+        let orig = read_wide_z_units(text_va)
+        let norm = canon_normalize(orig.view_of(), tree)
+        if !units_eq(orig.view_of(), norm.view_of()) { changed = true }
+        if norm.len() > 0u64 {
+            let key = units_key_str(norm.view_of())
+            if seen.insert(move key) {
+                fields.push(move norm)
+            }
+        }
+    }
+    if tree && fields.len() > 1u64 {
+        let snap: Vec<Vec<u16>> = Vec.with_capacity(fields.len())
+        for i in 0u64..fields.len() { snap.push(clone_units(fields[i].view_of())) }
+        let kept: Vec<Vec<u16>> = Vec.new()
+        for f in fields {
+            if !canon_has_descendant(snap.view_of(), f.view_of()) {
+                kept.push(clone_units(f.view_of()))
+            }
+        }
+        fields = move kept
+    }
+    if has_rules {
+        let kept: Vec<Vec<u16>> = Vec.new()
+        for f in fields {
+            if prop_enum_find_text(rules, f.view_of()).is_some() {
+                kept.push(clone_units(f.view_of()))
+            }
+        }
+        fields = move kept
+    }
+    if fields.len() == 0u64 { return (S_OK, .Clear) }
+    if !changed && fields.len() == count.to_u64() { return (S_OK, .Keep) }
+    let tmp = alloc_temp(mut s, PROPVARIANT_SIZE)
+    if tmp == 0u64 { return (E_OUTOFMEMORY, .Keep) }
+    let hr = init_propvar_from_string_vec_owned(fields.view_of(), tmp)
+    let raw = if hr >= 0i32 { read_raw_pv(tmp) } else { RawPv.empty() }
+    free_temp(mut s, tmp)
+    if hr < 0i32 { (hr, .Keep) } else { (S_OK, .Replace(raw)) }
+}
+
+priv fn canon_numeric_vector(
+    mut s: PropsysCoreState,
+    value_va: u64,
+    rules: PropEnum,
+) -> (i32, CanonChange) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let rvt = rules.vt
+    let ok_vt = rvt == VT_UI1 || rvt == VT_I2 || rvt == VT_UI2 || rvt == VT_BOOL
+        || rvt == VT_I4 || rvt == VT_UI4 || rvt == VT_I8 || rvt == VT_UI8 || rvt == VT_R8
+    if !ok_vt || pv_vt(value_va) != (VT_VECTOR | rvt) {
+        return (E_INVALIDARG, .Keep)
+    }
+    let .Some(w) = coll_width(rvt) else { return (E_INVALIDARG, .Keep) }
+    let count = coll_element_count(value_va, true)
+    let buf = std.bytes.Bytes.new()
+    let elem_tmp = alloc_temp(mut s, PROPVARIANT_SIZE)
+    if elem_tmp == 0u64 { return (E_OUTOFMEMORY, .Keep) }
+    for i in 0u64..count.to_u64() {
+        let ehr = coll_init_propvar_vector_elem(mut s, value_va, i.to_u32(), elem_tmp)
+        if ehr < 0i32 { free_temp(mut s, elem_tmp); return (ehr, .Keep) }
+        let (fhr, found) = prop_enum_find(mut s, rules, elem_tmp)
+        if fhr < 0i32 { free_temp(mut s, elem_tmp); return (fhr, .Keep) }
+        if found.is_some() {
+            for k in 0u64..w {
+                buf.push_byte(guest_rd_u8(elem_tmp + 8u64 + k) ?? 0u8)
+            }
+        }
+    }
+    free_temp(mut s, elem_tmp)
+    let view = buf.view_of()
+    if view.len() == 0u64 { return (S_OK, .Clear) }
+    let kept = view.len() / w
+    if kept == count.to_u64() { return (S_OK, .Keep) }
+    let data = PropsysCoreHost.task_mem_alloc(view.len())
+    if data == 0u64 { return (E_OUTOFMEMORY, .Keep) }
+    let _ = guest_write_bytes(data, view)
+    let out_tmp = alloc_temp(mut s, PROPVARIANT_SIZE)
+    if out_tmp == 0u64 {
+        PropsysCoreHost.task_mem_free(data)
+        return (E_OUTOFMEMORY, .Keep)
+    }
+    pv_set_vt(out_tmp, VT_VECTOR | rvt)
+    let _ = guest_wr_u32(out_tmp + 8u64, kept.to_u32())
+    let _ = guest_wr_u64(out_tmp + 16u64, data)
+    let raw = read_raw_pv(out_tmp)
+    free_temp(mut s, out_tmp)
+    (S_OK, .Replace(raw))
+}
+
+priv fn canon_normalized(mut s: PropsysCoreState, desc: PropDesc, value_va: u64) -> (i32, CanonChange) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let tree = (prop_type_flags(desc) & PDTF_ISTREEPROPERTY) != 0u32
+    let rules_opt = prop_desc_enumeration(desc)
+    let has_rules = rules_opt.is_some()
+    let rules = match move rules_opt {
+        .Some(r) => move r
+        .None => PropEnum { vt: VT_EMPTY, entries: Vec.new(), default_text: .None, use_value: true }
+    }
+    let vt = pv_vt(value_va)
+    if vt == VT_EMPTY { return (S_OK, .Keep) }
+    if vt == VT_LPWSTR {
+        let p = guest_rd_u64(value_va + 8u64) ?? 0u64
+        let raw = read_wide_z_units(p)
+        let norm = canon_normalize(raw.view_of(), tree)
+        if norm.len() == 0u64 || (has_rules && prop_enum_find_text(rules, norm.view_of()).is_none()) {
+            return (S_OK, .Clear)
+        }
+        if units_eq(raw.view_of(), norm.view_of()) { return (S_OK, .Keep) }
+        let str_va = alloc_cotask_wide_units(norm.view_of())
+        if str_va == 0u64 { return (E_OUTOFMEMORY, .Keep) }
+        let tmp = alloc_temp(mut s, PROPVARIANT_SIZE)
+        if tmp == 0u64 {
+            PropsysCoreHost.task_mem_free(str_va)
+            return (E_OUTOFMEMORY, .Keep)
+        }
+        pv_set_vt(tmp, VT_LPWSTR)
+        let _ = guest_wr_u64(tmp + 8u64, str_va)
+        let rpv = read_raw_pv(tmp)
+        free_temp(mut s, tmp)
+        return (S_OK, .Replace(rpv))
+    }
+    if vt == CANON_STRINGS {
+        return canon_string_vector(mut s, value_va, tree, has_rules, rules)
+    }
+    if has_rules {
+        if (vt & VT_VECTOR) != 0u16 {
+            return canon_numeric_vector(mut s, value_va, rules)
+        }
+        let (fhr, found) = prop_enum_find(mut s, rules, value_va)
+        if fhr < 0i32 { return (fhr, .Keep) }
+        if found.is_none() { return (S_OK, .Clear) }
+    }
+    (S_OK, .Keep)
+}
+
+priv fn canon_plan(mut s: PropsysCoreState, desc: PropDesc, source_va: u64) -> (i32, CanonChange) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let vt = pv_vt(source_va)
+    if vt == VT_EMPTY { return (S_OK, .Keep) }
+    let (ahr, abs) = canon_is_absent(source_va)
+    if ahr < 0i32 { return (ahr, .Keep) }
+    if abs { return (S_OK, .Clear) }
+    if vt == desc.vt || prop_desc_accepts_any(desc) {
+        return canon_normalized(mut s, desc, source_va)
+    }
+    let conv_va = alloc_temp(mut s, PROPVARIANT_SIZE)
+    if conv_va == 0u64 { return (E_OUTOFMEMORY, .Keep) }
+    let hr = if desc.vt == CANON_STRINGS && is_string_vt(vt) {
+        let p = guest_rd_u64(source_va + 8u64) ?? 0u64
+        if vt == VT_LPSTR {
+            let (dhr, wide) = decode_ansi_guest(p)
+            if dhr < 0i32 { dhr } else { coll_init_string_as_vector_units(wide.view_of(), conv_va) }
+        } else {
+            let wide = read_wide_z_units(p)
+            coll_init_string_as_vector_units(wide.view_of(), conv_va)
+        }
+    } else {
+        pv_change_type(mut s, conv_va, source_va, 0i32, desc.vt)
+    }
+    if hr < 0i32 {
+        free_temp(mut s, conv_va)
+        let mapped = if hr == DISP_E_TYPEMISMATCH { TYPE_E_TYPEMISMATCH } else { hr }
+        return (mapped, .Keep)
+    }
+    let (a2hr, abs2) = canon_is_absent(conv_va)
+    if a2hr < 0i32 {
+        let _ = PropsysCoreHost.prop_variant_clear(conv_va)
+        free_temp(mut s, conv_va)
+        return (a2hr, .Keep)
+    }
+    if abs2 {
+        let _ = PropsysCoreHost.prop_variant_clear(conv_va)
+        free_temp(mut s, conv_va)
+        return (S_OK, .Clear)
+    }
+    let (nhr, nch) = canon_normalized(mut s, desc, conv_va)
+    if nhr < 0i32 {
+        let _ = PropsysCoreHost.prop_variant_clear(conv_va)
+        free_temp(mut s, conv_va)
+        return (nhr, .Keep)
+    }
+    match nch {
+        .Keep => {
+            let raw = read_raw_pv(conv_va)
+            free_temp(mut s, conv_va)
+            (S_OK, .Replace(raw))
+        }
+        other => {
+            let _ = PropsysCoreHost.prop_variant_clear(conv_va)
+            free_temp(mut s, conv_va)
+            (S_OK, other)
+        }
+    }
+}
+
+priv fn canonical_check(mut s: PropsysCoreState, desc: PropDesc, value_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if value_va == 0u64 { return E_INVALIDARG }
+    let vt = pv_vt(value_va)
+    if vt != VT_EMPTY && vt != desc.vt && !prop_desc_accepts_any(desc) {
+        return S_FALSE
+    }
+    let (hr, ch) = canon_plan(mut s, desc, value_va)
+    if hr < 0i32 { return hr }
+    if ch is .Replace(raw) {
+        clear_raw_pv(mut s, raw)
+        return S_FALSE
+    }
+    if ch is .Keep { S_OK } else { S_FALSE }
+}
+
+priv fn canonical_coerce(
+    mut s: PropsysCoreState,
+    desc_hr: i32,
+    desc_opt: Option<PropDesc>,
+    value_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if value_va == 0u64 { return E_INVALIDARG }
+    let (rhr, ch) = match desc_opt {
+        .Some(d) => canon_plan(mut s, d, value_va)
+        .None => (desc_hr, CanonChange.Keep)
+    }
+    if rhr >= 0i32 && (ch is .Keep) { return S_OK }
+    let chr = PropsysCoreHost.prop_variant_clear(value_va)
+    if chr < 0i32 {
+        if ch is .Replace(raw) { clear_raw_pv(mut s, raw) }
+        return chr
+    }
+    if rhr < 0i32 { return rhr }
+    if ch is .Replace(raw) {
+        write_raw_pv(value_va, raw)
+    }
+    S_OK
+}
+
+priv fn ps_coerce_to_canonical_value(mut s: PropsysCoreState, key_va: u64, pv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    match read_pkey(key_va) {
+        .None => canonical_coerce(mut s, E_POINTER, .None, pv_va)
+        .Some(pk) => match find_prop_by_key(s, pk) {
+            .Some(d) => canonical_coerce(mut s, S_OK, .Some(move d), pv_va)
+            .None => canonical_coerce(mut s, TYPE_E_ELEMENTNOTFOUND, .None, pv_va)
+        }
+    }
+}

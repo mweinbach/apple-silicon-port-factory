@@ -1,0 +1,854 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/propsys.rs (`IPropertyDescription`,
+// `IPropertySystem`, `PSGet*`), propsys/properties.rs,
+// propsys/properties/ranges.rs, and propsys/properties/related.rs.
+// COM layouts from Wine 12.0-rc2 include/propsys.idl (Copyright 2009 Maarten
+// Lankhorst) and dlls/propsys/propsys_main.c (Copyright 1997, 2002 Alexandre
+// Julliard, 2008 James Hawkins for CodeWeavers).
+
+/// `IPropertyDescription` (plus `SearchInfo`, `2`, `AliasInfo`,
+/// `RelatedPropertyInfo`), `IPropertySystem`, `IPropertyDescriptionList`,
+/// `IPropertyEnumTypeList`, `IPropertyEnumType[2]`, and the `PSGet*` /
+/// `PSSetPropertyValue` / `PSFormat*` / `PSEnumeratePropertyDescriptions` APIs.
+namespace win32_propsys_core
+
+priv fn ensure_desc_vtables(mut s: PropsysCoreState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if s.vtables.desc_base != 0u64 { return true }
+    let v_base = alloc_vtable(mut s, [
+        VT_DESC_QI, VT_DESC_ADDREF, VT_DESC_RELEASE,
+        VT_DESC_GET_KEY, VT_DESC_GET_CANONICAL_NAME, VT_DESC_GET_TYPE,
+        VT_DESC_GET_DISPLAY_NAME, VT_DESC_GET_EDIT_INVITATION, VT_DESC_GET_TYPE_FLAGS,
+        VT_DESC_GET_VIEW_FLAGS, VT_DESC_GET_COLUMN_WIDTH, VT_DESC_GET_DISPLAY_TYPE,
+        VT_DESC_GET_COLUMN_STATE, VT_DESC_GET_GROUPING_RANGE, VT_DESC_GET_RELATIVE_TYPE,
+        VT_DESC_GET_RELATIVE_DESC, VT_DESC_GET_SORT_DESC, VT_DESC_GET_SORT_LABEL,
+        VT_DESC_GET_AGGREGATION, VT_DESC_GET_CONDITION, VT_DESC_GET_ENUM_TYPES,
+        VT_DESC_COERCE, VT_DESC_FORMAT_FOR_DISPLAY, VT_DESC_IS_CANONICAL,
+        VT_DESC_SEARCH_INFO, VT_DESC_COLUMN_INDEX, VT_DESC_PROJECTION_STRING, VT_DESC_MAX_SIZE,
+    ])
+    let v_img = alloc_vtable(mut s, [
+        VT_DESC_QI, VT_DESC_ADDREF, VT_DESC_RELEASE,
+        VT_DESC_GET_KEY, VT_DESC_GET_CANONICAL_NAME, VT_DESC_GET_TYPE,
+        VT_DESC_GET_DISPLAY_NAME, VT_DESC_GET_EDIT_INVITATION, VT_DESC_GET_TYPE_FLAGS,
+        VT_DESC_GET_VIEW_FLAGS, VT_DESC_GET_COLUMN_WIDTH, VT_DESC_GET_DISPLAY_TYPE,
+        VT_DESC_GET_COLUMN_STATE, VT_DESC_GET_GROUPING_RANGE, VT_DESC_GET_RELATIVE_TYPE,
+        VT_DESC_GET_RELATIVE_DESC, VT_DESC_GET_SORT_DESC, VT_DESC_GET_SORT_LABEL,
+        VT_DESC_GET_AGGREGATION, VT_DESC_GET_CONDITION, VT_DESC_GET_ENUM_TYPES,
+        VT_DESC_COERCE, VT_DESC_FORMAT_FOR_DISPLAY, VT_DESC_IS_CANONICAL,
+        VT_DESC_IMAGE_FOR_VALUE,
+    ])
+    let v_alias = alloc_vtable(mut s, [
+        VT_DESC_QI, VT_DESC_ADDREF, VT_DESC_RELEASE,
+        VT_DESC_GET_KEY, VT_DESC_GET_CANONICAL_NAME, VT_DESC_GET_TYPE,
+        VT_DESC_GET_DISPLAY_NAME, VT_DESC_GET_EDIT_INVITATION, VT_DESC_GET_TYPE_FLAGS,
+        VT_DESC_GET_VIEW_FLAGS, VT_DESC_GET_COLUMN_WIDTH, VT_DESC_GET_DISPLAY_TYPE,
+        VT_DESC_GET_COLUMN_STATE, VT_DESC_GET_GROUPING_RANGE, VT_DESC_GET_RELATIVE_TYPE,
+        VT_DESC_GET_RELATIVE_DESC, VT_DESC_GET_SORT_DESC, VT_DESC_GET_SORT_LABEL,
+        VT_DESC_GET_AGGREGATION, VT_DESC_GET_CONDITION, VT_DESC_GET_ENUM_TYPES,
+        VT_DESC_COERCE, VT_DESC_FORMAT_FOR_DISPLAY, VT_DESC_IS_CANONICAL,
+        VT_DESC_SORT_BY_ALIAS, VT_DESC_ADDITIONAL_ALIASES,
+    ])
+    let v_rel = alloc_vtable(mut s, [
+        VT_DESC_QI, VT_DESC_ADDREF, VT_DESC_RELEASE,
+        VT_DESC_GET_KEY, VT_DESC_GET_CANONICAL_NAME, VT_DESC_GET_TYPE,
+        VT_DESC_GET_DISPLAY_NAME, VT_DESC_GET_EDIT_INVITATION, VT_DESC_GET_TYPE_FLAGS,
+        VT_DESC_GET_VIEW_FLAGS, VT_DESC_GET_COLUMN_WIDTH, VT_DESC_GET_DISPLAY_TYPE,
+        VT_DESC_GET_COLUMN_STATE, VT_DESC_GET_GROUPING_RANGE, VT_DESC_GET_RELATIVE_TYPE,
+        VT_DESC_GET_RELATIVE_DESC, VT_DESC_GET_SORT_DESC, VT_DESC_GET_SORT_LABEL,
+        VT_DESC_GET_AGGREGATION, VT_DESC_GET_CONDITION, VT_DESC_GET_ENUM_TYPES,
+        VT_DESC_COERCE, VT_DESC_FORMAT_FOR_DISPLAY, VT_DESC_IS_CANONICAL,
+        VT_DESC_RELATED_PROPERTY,
+    ])
+    if v_base == 0u64 || v_img == 0u64 || v_alias == 0u64 || v_rel == 0u64 { return false }
+    s.vtables.desc_base = v_base
+    s.vtables.desc_image = v_img
+    s.vtables.desc_alias = v_alias
+    s.vtables.desc_related = v_rel
+    true
+}
+
+priv fn ensure_sys_vtable(mut s: PropsysCoreState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s.vtables.prop_sys != 0u64 { return s.vtables.prop_sys }
+    let v = alloc_vtable(mut s, [
+        VT_SYS_QI, VT_SYS_ADDREF, VT_SYS_RELEASE,
+        VT_SYS_GET_DESC, VT_SYS_GET_DESC_BY_NAME, VT_SYS_GET_LIST,
+        VT_SYS_ENUMERATE, VT_SYS_FORMAT_DISPLAY, VT_SYS_FORMAT_DISPLAY_ALLOC,
+        VT_SYS_REGISTER_SCHEMA, VT_SYS_UNREGISTER_SCHEMA, VT_SYS_REFRESH_SCHEMA,
+    ])
+    s.vtables.prop_sys = v
+    v
+}
+
+priv fn ensure_list_vtable(mut s: PropsysCoreState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s.vtables.desc_list != 0u64 { return s.vtables.desc_list }
+    let v = alloc_vtable(mut s, [VT_LIST_QI, VT_LIST_ADDREF, VT_LIST_RELEASE, VT_LIST_GET_COUNT, VT_LIST_GET_AT])
+    s.vtables.desc_list = v
+    v
+}
+
+priv fn ensure_elist_vtable(mut s: PropsysCoreState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s.vtables.enum_list != 0u64 { return s.vtables.enum_list }
+    let v = alloc_vtable(mut s, [
+        VT_ELIST_QI, VT_ELIST_ADDREF, VT_ELIST_RELEASE,
+        VT_ELIST_GET_COUNT, VT_ELIST_GET_AT, VT_ELIST_GET_COND_AT, VT_ELIST_FIND,
+    ])
+    s.vtables.enum_list = v
+    v
+}
+
+priv fn ensure_etype_vtable(mut s: PropsysCoreState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s.vtables.enum_type != 0u64 { return s.vtables.enum_type }
+    let v = alloc_vtable(mut s, [
+        VT_ETYPE_QI, VT_ETYPE_ADDREF, VT_ETYPE_RELEASE,
+        VT_ETYPE_GET_TYPE, VT_ETYPE_GET_VALUE, VT_ETYPE_GET_RANGE_MIN,
+        VT_ETYPE_GET_RANGE_SET, VT_ETYPE_GET_DISPLAY_TEXT, VT_ETYPE_GET_IMAGE_RES,
+    ])
+    s.vtables.enum_type = v
+    v
+}
+
+// ---------------------------------------------------------------------------
+// IPropertyDescription + extensions
+// ---------------------------------------------------------------------------
+
+priv fn desc_id_for_va(s: PropsysCoreState, va: u64) -> Option<u32> {
+    s.desc_by_va.lookup(va)
+}
+
+priv fn desc_snapshot(s: PropsysCoreState, this_va: u64) -> Option<(PropDesc, u32)> {
+    let .Some(id) = desc_id_for_va(s, this_va) else { return .None }
+    let .Some(rec) = s.descs.get_view(id) else { return .None }
+    .Some((clone_prop_desc(rec.desc), rec.view_flags))
+}
+
+priv fn desc_add_ref(mut s: PropsysCoreState, this_va: u64) -> u32 {
+    let .Some(id) = desc_id_for_va(s, this_va) else { return 0u32 }
+    let .Some(rec) = s.descs.remove(id) else { return 0u32 }
+    rec.refs += 1u32
+    let r = rec.refs
+    s.descs.insert(id, move rec)
+    r
+}
+
+priv fn desc_release(mut s: PropsysCoreState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = desc_id_for_va(s, this_va) else { return 0u32 }
+    let .Some(rec) = s.descs.remove(id) else { return 0u32 }
+    if rec.refs > 1u32 {
+        rec.refs -= 1u32
+        let r = rec.refs
+        s.descs.insert(id, move rec)
+        return r
+    }
+    let _ = s.desc_by_va.remove(rec.va)
+    let primary = rec.primary_va
+    free_guest_obj(mut s, rec.va)
+    if primary != 0u64 {
+        let _ = desc_release(mut s, primary)
+    }
+    0u32
+}
+
+priv fn desc_qi(mut s: PropsysCoreState, this_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    if this_va == 0u64 { return E_INVALIDARG }
+    let .Some(iid) = read_guid(riid_va) else { return E_POINTER }
+    let .Some(id) = desc_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let (primary, cur_kind, desc_copy, vf) = match s.descs.get_view(id) {
+        .Some(rec) => (if rec.primary_va == 0u64 { this_va } else { rec.primary_va }, rec.vtbl_kind, clone_prop_desc(rec.desc), rec.view_flags)
+        .None => return E_INVALIDARG
+    }
+    let ext_kind: u8 = if iid == IID_IPROPERTYDESCRIPTION2 { 1u8 }
+        else if iid == IID_IPROPERTYDESCRIPTIONALIASINFO { 2u8 }
+        else if iid == IID_IPROPERTYDESCRIPTIONRELATED { 3u8 }
+        else { 0u8 }
+    if ext_kind == 0u8 {
+        if iid == IID_IUNKNOWN || iid == IID_IPROPERTYDESCRIPTION || iid == IID_IPROPERTYDESCRIPTIONSEARCHINFO {
+            let _ = desc_add_ref(mut s, primary)
+            let _ = guest_wr_u64(out_va, primary)
+            return S_OK
+        }
+        return E_NOINTERFACE
+    }
+    if cur_kind == ext_kind {
+        let _ = desc_add_ref(mut s, this_va)
+        let _ = guest_wr_u64(out_va, this_va)
+        return S_OK
+    }
+    if !ensure_desc_vtables(mut s) { return E_OUTOFMEMORY }
+    let vt = match ext_kind {
+        1u8 => s.vtables.desc_image
+        2u8 => s.vtables.desc_alias
+        _ => s.vtables.desc_related
+    }
+    let va = alloc_guest_obj(mut s, 8u64)
+    if va == 0u64 { return E_OUTOFMEMORY }
+    let _ = desc_add_ref(mut s, primary)
+    let _ = guest_wr_u64(va, vt)
+    let nid = alloc_obj_id(mut s)
+    s.descs.insert(nid, DescRecord { va, refs: 1u32, desc: move desc_copy, view_flags: vf, primary_va: primary, vtbl_kind: ext_kind })
+    s.desc_by_va.insert(va, nid)
+    let _ = guest_wr_u64(out_va, va)
+    S_OK
+}
+
+priv fn create_propdesc_with_flags(
+    mut s: PropsysCoreState,
+    move desc: PropDesc,
+    view_flags: u32,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_desc_vtables(mut s) { return E_OUTOFMEMORY }
+    let va = alloc_guest_obj(mut s, 8u64)
+    if va == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(va, s.vtables.desc_base)
+    let id = alloc_obj_id(mut s)
+    s.descs.insert(id, DescRecord { va, refs: 1u32, desc: move desc, view_flags, primary_va: 0u64, vtbl_kind: 0u8 })
+    s.desc_by_va.insert(va, id)
+    let hr = desc_qi(mut s, va, riid_va, ppv_va)
+    let _ = desc_release(mut s, va)
+    hr
+}
+
+priv fn create_propdesc(mut s: PropsysCoreState, move desc: PropDesc, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let vf = prop_desc_view_flags(desc)
+    create_propdesc_with_flags(mut s, move desc, vf, riid_va, ppv_va)
+}
+
+priv fn desc_get_key(s: PropsysCoreState, this_va: u64, pkey_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pkey_va == 0u64 { return E_POINTER }
+    let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
+    write_pkey(pkey_va, PropertyKey { fmtid: d.fmtid, pid: d.pid })
+    S_OK
+}
+
+priv fn desc_get_canonical_name(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if out_va == 0u64 { return E_POINTER }
+    let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
+    let mem = alloc_cotask_wide(d.canonical_name)
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(out_va, mem)
+    S_OK
+}
+
+priv fn desc_get_type(s: PropsysCoreState, this_va: u64, vt_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if vt_va == 0u64 { return E_POINTER }
+    let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
+    let _ = guest_wr_u16(vt_va, d.vt)
+    S_OK
+}
+
+priv fn desc_get_type_flags(s: PropsysCoreState, this_va: u64, mask: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
+    let _ = guest_wr_u32(out_va, mask & prop_type_flags(d))
+    S_OK
+}
+
+priv fn desc_get_view_flags(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    let .Some((_, vf)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
+    let _ = guest_wr_u32(out_va, vf)
+    S_OK
+}
+
+priv fn desc_coerce(mut s: PropsysCoreState, this_va: u64, pv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
+    canonical_coerce(mut s, S_OK, .Some(move d), pv_va)
+}
+
+priv fn desc_format_for_display(mut s: PropsysCoreState, this_va: u64, pv_va: u64, flags_in: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let .Some((d, vf)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
+    let flags = if (vf & 0x0200u32) != 0u32 { flags_in & (-1i32 ^ 1i32) } else { flags_in }
+    display_format_alloc(mut s, .Some(move d), pv_va, flags, out_va)
+}
+
+priv fn desc_is_canonical(mut s: PropsysCoreState, this_va: u64, pv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
+    canonical_check(mut s, d, pv_va)
+}
+
+priv fn desc_image_for_value(mut s: PropsysCoreState, this_va: u64, val_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    if val_va == 0u64 { return E_INVALIDARG }
+    let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
+    let .Some(rules) = prop_desc_enumeration(d) else { return TYPE_E_ELEMENTNOTFOUND }
+    let (hr, idx_opt) = prop_enum_find(mut s, rules, val_va)
+    if hr < 0i32 { return hr }
+    let .Some(idx) = idx_opt else { return TYPE_E_ELEMENTNOTFOUND }
+    let .Some(img) = rules.entries[idx].image else { return TYPE_E_ELEMENTNOTFOUND }
+    let mem = alloc_cotask_wide(img)
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(out_va, mem)
+    S_OK
+}
+
+priv fn desc_by_opt_name(mut s: PropsysCoreState, move name_opt: Option<str>, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(out_va)
+    if out_va == 0u64 || riid_va == 0u64 { return E_POINTER }
+    let .Some(nm) = name_opt else { return TYPE_E_ELEMENTNOTFOUND }
+    let .Some(d) = find_prop_by_name(s, nm) else { return TYPE_E_ELEMENTNOTFOUND }
+    create_propdesc(mut s, move d, riid_va, out_va)
+}
+
+priv fn desc_sort_by_alias(mut s: PropsysCoreState, this_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
+    let nm: Option<str> = match d.meta {
+        .Some(m) => clone_opt_str(m.sort_alias)
+        .None => .None
+    }
+    desc_by_opt_name(mut s, move nm, riid_va, out_va)
+}
+
+priv fn desc_additional_aliases(mut s: PropsysCoreState, this_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(out_va)
+    if out_va == 0u64 || riid_va == 0u64 { return E_POINTER }
+    let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
+    let text_opt: Option<str> = match d.meta {
+        .Some(m) => clone_opt_str(m.extra_aliases)
+        .None => .None
+    }
+    let .Some(text) = text_opt else { return TYPE_E_ELEMENTNOTFOUND }
+    ps_get_desc_list_from_str(mut s, text, riid_va, out_va)
+}
+
+priv fn desc_related_property(mut s: PropsysCoreState, this_va: u64, rel_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if rel_va == 0u64 { write_null_out(out_va); return E_POINTER }
+    let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
+    let key = to_ascii_lowercase(read_wide_z_str_lossy(rel_va))
+    let target: Option<str> = match d.meta {
+        .Some(m) => {
+            let r: Option<str> = .None
+            for i in 0u64..m.related.len() {
+                if m.related[i].0 == key { r = .Some(m.related[i].1.clone()); break }
+            }
+            move r
+        }
+        .None => .None
+    }
+    desc_by_opt_name(mut s, move target, riid_va, out_va)
+}
+
+// ---------------------------------------------------------------------------
+// IPropertyEnumTypeList & IPropertyEnumType[2]
+// ---------------------------------------------------------------------------
+
+priv fn elist_id_for_va(s: PropsysCoreState, va: u64) -> Option<u32> {
+    s.enum_list_by_va.lookup(va)
+}
+
+priv fn elist_add_ref(mut s: PropsysCoreState, this_va: u64) -> u32 {
+    let .Some(id) = elist_id_for_va(s, this_va) else { return 0u32 }
+    let .Some(rec) = s.enum_lists.remove(id) else { return 0u32 }
+    rec.refs += 1u32
+    let r = rec.refs
+    s.enum_lists.insert(id, move rec)
+    r
+}
+
+priv fn elist_release(mut s: PropsysCoreState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = elist_id_for_va(s, this_va) else { return 0u32 }
+    let .Some(rec) = s.enum_lists.remove(id) else { return 0u32 }
+    if rec.refs > 1u32 {
+        rec.refs -= 1u32
+        let r = rec.refs
+        s.enum_lists.insert(id, move rec)
+        return r
+    }
+    let _ = s.enum_list_by_va.remove(rec.va)
+    free_guest_obj(mut s, rec.va)
+    0u32
+}
+
+priv fn elist_qi(mut s: PropsysCoreState, this_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    let .Some(iid) = read_guid(riid_va) else { return E_INVALIDARG }
+    if iid == IID_IUNKNOWN || iid == IID_IPROPERTYENUMTYPELIST {
+        let _ = elist_add_ref(mut s, this_va)
+        let _ = guest_wr_u64(out_va, this_va)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn elist_get_count(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    let .Some(id) = elist_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.enum_lists.get_view(id) else { return E_INVALIDARG }
+    let _ = guest_wr_u32(out_va, rec.rules.entries.len().to_u32())
+    S_OK
+}
+
+priv fn elist_get_at(mut s: PropsysCoreState, this_va: u64, idx: u32, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    let .Some(id) = elist_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let (vt, entry) = match s.enum_lists.get_view(id) {
+        .Some(rec) => {
+            let i = idx.to_u64()
+            if i >= rec.rules.entries.len() { return E_INVALIDARG }
+            (rec.rules.vt, clone_enum_entry(rec.rules.entries[i]))
+        }
+        .None => return E_INVALIDARG
+    }
+    let vtbl = ensure_etype_vtable(mut s)
+    if vtbl == 0u64 { return E_OUTOFMEMORY }
+    let va = alloc_guest_obj(mut s, 8u64)
+    if va == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(va, vtbl)
+    let nid = alloc_obj_id(mut s)
+    s.enum_items.insert(nid, EnumItemRecord { va, refs: 1u32, vt, entry: move entry })
+    s.enum_item_by_va.insert(va, nid)
+    let hr = etype_qi(mut s, va, riid_va, out_va)
+    let _ = etype_release(mut s, va)
+    hr
+}
+
+priv fn elist_find(mut s: PropsysCoreState, this_va: u64, cmp_va: u64, idx_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if idx_va == 0u64 { return E_POINTER }
+    let _ = guest_wr_u32(idx_va, 0xFFFF_FFFFu32)
+    let .Some(id) = elist_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let rules = match s.enum_lists.get_view(id) {
+        .Some(rec) => clone_prop_enum(rec.rules)
+        .None => return E_INVALIDARG
+    }
+    let (hr, found) = prop_enum_find(mut s, rules, cmp_va)
+    if hr < 0i32 { return hr }
+    let .Some(i) = found else { return TYPE_E_ELEMENTNOTFOUND }
+    let _ = guest_wr_u32(idx_va, i.to_u32())
+    S_OK
+}
+
+priv fn desc_get_enum_types(mut s: PropsysCoreState, this_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
+    let .Some(rules) = prop_desc_enumeration(d) else { return TYPE_E_ELEMENTNOTFOUND }
+    let vtbl = ensure_elist_vtable(mut s)
+    if vtbl == 0u64 { return E_OUTOFMEMORY }
+    let va = alloc_guest_obj(mut s, 8u64)
+    if va == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(va, vtbl)
+    let nid = alloc_obj_id(mut s)
+    s.enum_lists.insert(nid, EnumListRecord { va, refs: 1u32, rules: move rules })
+    s.enum_list_by_va.insert(va, nid)
+    let hr = elist_qi(mut s, va, riid_va, out_va)
+    let _ = elist_release(mut s, va)
+    hr
+}
+
+priv fn etype_id_for_va(s: PropsysCoreState, va: u64) -> Option<u32> {
+    s.enum_item_by_va.lookup(va)
+}
+
+priv fn etype_add_ref(mut s: PropsysCoreState, this_va: u64) -> u32 {
+    let .Some(id) = etype_id_for_va(s, this_va) else { return 0u32 }
+    let .Some(rec) = s.enum_items.remove(id) else { return 0u32 }
+    rec.refs += 1u32
+    let r = rec.refs
+    s.enum_items.insert(id, move rec)
+    r
+}
+
+priv fn etype_release(mut s: PropsysCoreState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = etype_id_for_va(s, this_va) else { return 0u32 }
+    let .Some(rec) = s.enum_items.remove(id) else { return 0u32 }
+    if rec.refs > 1u32 {
+        rec.refs -= 1u32
+        let r = rec.refs
+        s.enum_items.insert(id, move rec)
+        return r
+    }
+    let _ = s.enum_item_by_va.remove(rec.va)
+    free_guest_obj(mut s, rec.va)
+    0u32
+}
+
+priv fn etype_qi(mut s: PropsysCoreState, this_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    let .Some(iid) = read_guid(riid_va) else { return E_INVALIDARG }
+    if iid == IID_IUNKNOWN || iid == IID_IPROPERTYENUMTYPE || iid == IID_IPROPERTYENUMTYPE2 {
+        let _ = etype_add_ref(mut s, this_va)
+        let _ = guest_wr_u64(out_va, this_va)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn etype_get_type(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    let .Some(id) = etype_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.enum_items.get_view(id) else { return E_INVALIDARG }
+    let k: u32 = match rec.entry.rule {
+        .Discrete(_) => 0u32 // PET_DISCRETEVALUE
+        .Range { .. } => 1u32 // PET_RANGEDVALUE
+        .EndRange(_) => 3u32 // PET_ENDRANGE
+    }
+    let _ = guest_wr_u32(out_va, k)
+    S_OK
+}
+
+priv fn etype_publish_scalar(s: PropsysCoreState, this_va: u64, which: u8, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if out_va == 0u64 { return E_POINTER }
+    pv_init(out_va)
+    let .Some(id) = etype_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.enum_items.get_view(id) else { return E_INVALIDARG }
+    let sc_opt: Option<EnumScalar> = match which {
+        0u8 => match rec.entry.rule { .Discrete(v) | .EndRange(v) => .Some(clone_enum_scalar(v)), _ => .None }
+        1u8 => match rec.entry.rule { .Range { min, .. } | .EndRange(min) => .Some(clone_enum_scalar(min)), _ => .None }
+        _ => match rec.entry.rule { .Range { set: .Some(sv), .. } => .Some(clone_enum_scalar(sv)), _ => .None }
+    }
+    let .Some(sc) = sc_opt else { return TYPE_E_ELEMENTNOTFOUND }
+    enum_scalar_publish(sc, rec.vt, out_va)
+}
+
+priv fn etype_publish_text(s: PropsysCoreState, this_va: u64, is_image: bool, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if out_va == 0u64 { return E_POINTER }
+    let .Some(id) = etype_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.enum_items.get_view(id) else { return E_INVALIDARG }
+    let txt_opt = if is_image { clone_opt_str(rec.entry.image) } else { clone_opt_str(rec.entry.text) }
+    let .Some(txt) = txt_opt else {
+        write_null_out(out_va)
+        return TYPE_E_ELEMENTNOTFOUND
+    }
+    let mem = alloc_cotask_wide(txt)
+    let _ = guest_wr_u64(out_va, mem)
+    if mem == 0u64 { E_OUTOFMEMORY } else { S_OK }
+}
+
+// ---------------------------------------------------------------------------
+// IPropertyDescriptionList & IPropertySystem
+// ---------------------------------------------------------------------------
+
+priv fn dlist_id_for_va(s: PropsysCoreState, va: u64) -> Option<u32> {
+    s.desc_list_by_va.lookup(va)
+}
+
+priv fn dlist_add_ref(mut s: PropsysCoreState, this_va: u64) -> u32 {
+    let .Some(id) = dlist_id_for_va(s, this_va) else { return 0u32 }
+    let .Some(rec) = s.desc_lists.remove(id) else { return 0u32 }
+    rec.refs += 1u32
+    let r = rec.refs
+    s.desc_lists.insert(id, move rec)
+    r
+}
+
+priv fn dlist_release(mut s: PropsysCoreState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = dlist_id_for_va(s, this_va) else { return 0u32 }
+    let .Some(rec) = s.desc_lists.remove(id) else { return 0u32 }
+    if rec.refs > 1u32 {
+        rec.refs -= 1u32
+        let r = rec.refs
+        s.desc_lists.insert(id, move rec)
+        return r
+    }
+    let _ = s.desc_list_by_va.remove(rec.va)
+    free_guest_obj(mut s, rec.va)
+    0u32
+}
+
+priv fn dlist_qi(mut s: PropsysCoreState, this_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    let .Some(iid) = read_guid(riid_va) else { return E_INVALIDARG }
+    if iid == IID_IUNKNOWN || iid == IID_IPROPERTYDESCRIPTIONLIST {
+        let _ = dlist_add_ref(mut s, this_va)
+        let _ = guest_wr_u64(out_va, this_va)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn dlist_get_count(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    let .Some(id) = dlist_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.desc_lists.get_view(id) else { return E_INVALIDARG }
+    let _ = guest_wr_u32(out_va, rec.items.len().to_u32())
+    S_OK
+}
+
+priv fn dlist_get_at(mut s: PropsysCoreState, this_va: u64, idx: u32, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    let .Some(id) = dlist_id_for_va(s, this_va) else { return E_INVALIDARG }
+    let (d, vf) = match s.desc_lists.get_view(id) {
+        .Some(rec) => {
+            let i = idx.to_u64()
+            if i >= rec.items.len() { return E_INVALIDARG }
+            (clone_prop_desc(rec.items[i].0), rec.items[i].1)
+        }
+        .None => return E_INVALIDARG
+    }
+    create_propdesc_with_flags(mut s, move d, vf, riid_va, out_va)
+}
+
+priv fn create_desc_list(mut s: PropsysCoreState, move items: Vec<(PropDesc, u32)>, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let vtbl = ensure_list_vtable(mut s)
+    if vtbl == 0u64 { return E_OUTOFMEMORY }
+    let va = alloc_guest_obj(mut s, 8u64)
+    if va == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(va, vtbl)
+    let id = alloc_obj_id(mut s)
+    s.desc_lists.insert(id, DescListRecord { va, refs: 1u32, items: move items })
+    s.desc_list_by_va.insert(va, id)
+    let hr = dlist_qi(mut s, va, riid_va, out_va)
+    let _ = dlist_release(mut s, va)
+    hr
+}
+
+priv fn sys_id_for_va(s: PropsysCoreState, va: u64) -> Option<u32> {
+    s.sys_by_va.lookup(va)
+}
+
+priv fn sys_add_ref(mut s: PropsysCoreState, this_va: u64) -> u32 {
+    let .Some(id) = sys_id_for_va(s, this_va) else { return 0u32 }
+    let .Some(rec) = s.systems.remove(id) else { return 0u32 }
+    rec.refs += 1u32
+    let r = rec.refs
+    s.systems.insert(id, rec)
+    r
+}
+
+priv fn sys_release(mut s: PropsysCoreState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = sys_id_for_va(s, this_va) else { return 0u32 }
+    let .Some(rec) = s.systems.remove(id) else { return 0u32 }
+    if rec.refs > 1u32 {
+        rec.refs -= 1u32
+        let r = rec.refs
+        s.systems.insert(id, rec)
+        return r
+    }
+    let _ = s.sys_by_va.remove(rec.va)
+    free_guest_obj(mut s, rec.va)
+    0u32
+}
+
+priv fn sys_qi(mut s: PropsysCoreState, this_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    let .Some(iid) = read_guid(riid_va) else { return E_INVALIDARG }
+    if iid == IID_IUNKNOWN || iid == IID_IPROPERTYSYSTEM {
+        let _ = sys_add_ref(mut s, this_va)
+        let _ = guest_wr_u64(out_va, this_va)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn create_property_system(mut s: PropsysCoreState, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let vtbl = ensure_sys_vtable(mut s)
+    if vtbl == 0u64 { return E_OUTOFMEMORY }
+    let va = alloc_guest_obj(mut s, 8u64)
+    if va == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(va, vtbl)
+    let id = alloc_obj_id(mut s)
+    s.systems.insert(id, SysRecord { va, refs: 1u32 })
+    s.sys_by_va.insert(va, id)
+    let hr = sys_qi(mut s, va, riid_va, ppv_va)
+    let _ = sys_release(mut s, va)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// Exported PS* entry points
+// ---------------------------------------------------------------------------
+
+priv fn ps_get_property_description(mut s: PropsysCoreState, pkey_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_INVALIDARG }
+    write_null_out(ppv_va)
+    let .Some(pk) = read_pkey(pkey_va) else { return E_INVALIDARG }
+    let .Some(desc) = find_prop_by_key(s, pk) else { return TYPE_E_ELEMENTNOTFOUND }
+    create_propdesc(mut s, move desc, riid_va, ppv_va)
+}
+
+priv fn ps_get_property_description_by_name(mut s: PropsysCoreState, name_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_INVALIDARG }
+    write_null_out(ppv_va)
+    if name_va == 0u64 { return E_INVALIDARG }
+    let name = read_wide_z_str_lossy(name_va)
+    let .Some(desc) = find_prop_by_name(s, name) else { return TYPE_E_ELEMENTNOTFOUND }
+    create_propdesc(mut s, move desc, riid_va, ppv_va)
+}
+
+priv fn ps_get_name_from_property_key(s: PropsysCoreState, pkey_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if pkey_va == 0u64 || out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    let .Some(pk) = read_pkey(pkey_va) else { return E_INVALIDARG }
+    let .Some(desc) = find_prop_by_key(s, pk) else { return TYPE_E_ELEMENTNOTFOUND }
+    let mem = alloc_cotask_wide(desc.canonical_name)
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(out_va, mem)
+    S_OK
+}
+
+priv fn parse_entry_flags(entry: str) -> (i32, str, u32) {
+    let vf = 0u32
+    let pos = 0u64
+    let n = entry.len()
+    while pos < n {
+        let b = entry.byte(pos)
+        if b == 124u8 { vf |= 0x0001u32 } // '|'
+        else if b == 47u8 { vf |= 0x0002u32 } // '/'
+        else if b == 94u8 { vf |= 0x0004u32 } // '^'
+        else if b == 35u8 { vf |= 0x0008u32 } // '#'
+        else if b == 45u8 { vf |= 0x0010u32 } // '-'
+        else if b == 42u8 { vf |= 0x0020u32 } // '*'
+        else if b == 48u8 { vf |= 0x01C0u32 } // '0'
+        else if b == 49u8 { vf |= 0x0180u32 } // '1'
+        else if b == 50u8 { vf |= 0x0100u32 } // '2'
+        else if b == 126u8 { vf |= 0x0200u32 } // '~'
+        else if b == 63u8 || b == 60u8 || b == 38u8 { return (E_NOTIMPL, "", 0u32) }
+        else { break }
+        pos += 1u64
+    }
+    let end = n
+    if end > pos && entry.byte(end - 1u64) == 93u8 { end -= 1u64 } // ']'
+    (S_OK, entry[pos..end].trim(), vf)
+}
+
+priv fn ps_get_desc_list_from_str(mut s: PropsysCoreState, text: str, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !starts_with_ignore_ascii_case(text, "prop:") { return E_INVALIDARG }
+    let sub = text[5u64..text.len()].clone()
+    let parts = sub.split(";")
+    let items: Vec<(PropDesc, u32)> = Vec.new()
+    for i in 0u64..parts.len() {
+        let e = parts[i].trim()
+        if e.is_empty() { continue }
+        let (hr, nm, vf) = parse_entry_flags(e)
+        if hr < 0i32 { return hr }
+        let .Some(d) = find_prop_by_name(s, nm) else { return TYPE_E_ELEMENTNOTFOUND }
+        let combined_vf = vf | prop_desc_view_flags(d)
+        items.push((move d, combined_vf))
+    }
+    create_desc_list(mut s, move items, riid_va, out_va)
+}
+
+priv fn ps_get_property_description_list_from_string(
+    mut s: PropsysCoreState,
+    proplist_va: u64,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(out_va)
+    if out_va == 0u64 || proplist_va == 0u64 || riid_va == 0u64 { return E_INVALIDARG }
+    let text = read_wide_z_str_lossy(proplist_va)
+    ps_get_desc_list_from_str(mut s, text, riid_va, out_va)
+}
+
+priv fn ps_enumerate_property_descriptions(
+    mut s: PropsysCoreState,
+    filter: i32,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(out_va)
+    if out_va == 0u64 || riid_va == 0u64 || filter < 0i32 || filter > 6i32 { return E_INVALIDARG }
+    let all = all_descriptions(s)
+    let items: Vec<(PropDesc, u32)> = Vec.new()
+    for d in all {
+        let flags = prop_type_flags(d)
+        let keep = match filter {
+            0i32 => true
+            1i32 => (flags & PDTF_ISSYSTEMPROPERTY) != 0u32
+            2i32 => (flags & PDTF_ISSYSTEMPROPERTY) == 0u32
+            3i32 => (flags & PDTF_ISVIEWABLE) != 0u32
+            4i32 => (flags & (PDTF_ISVIEWABLE | PDTF_ISQUERYABLE)) == (PDTF_ISVIEWABLE | PDTF_ISQUERYABLE)
+            5i32 => (flags & PDTF_INCLUDEINFULLTEXTQUERY) != 0u32
+            6i32 => (meta_search_flags(d) & 2u32) != 0u32
+            _ => false
+        }
+        if keep {
+            let vf = prop_desc_view_flags(d)
+            items.push((clone_prop_desc(d), vf))
+        }
+    }
+    create_desc_list(mut s, move items, riid_va, out_va)
+}
+
+priv fn ps_store_value_helper(
+    mut s: PropsysCoreState,
+    store_va: u64,
+    desc_va: u64,
+    slot: u64,
+    value_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if store_va == 0u64 || desc_va == 0u64 || value_va == 0u64 { return E_POINTER }
+    let key_va = alloc_temp(mut s, PROPERTYKEY_SIZE)
+    if key_va == 0u64 { return E_OUTOFMEMORY }
+    let hr = com_call_hr(mut s, desc_va, 3u64, key_va, 0u64, 0u64, 0u64)
+    let out_hr = if hr < 0i32 { hr } else { com_call_hr(mut s, store_va, slot, key_va, value_va, 0u64, 0u64) }
+    free_temp(mut s, key_va)
+    out_hr
+}
+
+priv fn ps_get_property_value(mut s: PropsysCoreState, store_va: u64, desc_va: u64, value_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    pv_init(value_va)
+    ps_store_value_helper(mut s, store_va, desc_va, 5u64, value_va)
+}
+
+priv fn ps_set_property_value(mut s: PropsysCoreState, store_va: u64, desc_va: u64, value_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    ps_store_value_helper(mut s, store_va, desc_va, 6u64, value_va)
+}
+
+priv fn ps_format_property_value(
+    mut s: PropsysCoreState,
+    store_va: u64,
+    desc_va: u64,
+    flags: i32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    let val_va = alloc_temp(mut s, PROPVARIANT_SIZE)
+    if val_va == 0u64 { return E_OUTOFMEMORY }
+    let hr = ps_get_property_value(mut s, store_va, desc_va, val_va)
+    if hr >= 0i32 {
+        hr = com_call_hr(mut s, desc_va, 22u64, val_va, flags.cast_unsigned().to_u64(), out_va, 0u64)
+    }
+    let _ = PropsysCoreHost.prop_variant_clear(val_va)
+    free_temp(mut s, val_va)
+    hr
+}
+
+priv fn ps_format_for_display_alloc(
+    mut s: PropsysCoreState,
+    key_va: u64,
+    value_va: u64,
+    flags: i32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    let .Some(pk) = read_pkey(key_va) else {
+        write_null_out(out_va)
+        return E_POINTER
+    }
+    let d_opt = find_prop_by_key(s, pk)
+    display_format_alloc(mut s, move d_opt, value_va, flags, out_va)
+}
+
+priv fn ps_format_for_display(
+    mut s: PropsysCoreState,
+    key_va: u64,
+    value_va: u64,
+    flags: i32,
+    out_va: u64,
+    cap: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    if out_va == 0u64 || cap == 0u32 { return E_INVALIDARG }
+    let _ = guest_wr_u16(out_va, 0u16)
+    let ptr_va = alloc_temp(mut s, 8u64)
+    if ptr_va == 0u64 { return E_OUTOFMEMORY }
+    let hr = ps_format_for_display_alloc(mut s, key_va, value_va, flags, ptr_va)
+    let text_va = guest_rd_u64(ptr_va) ?? 0u64
+    free_temp(mut s, ptr_va)
+    if hr < 0i32 { return hr }
+    let length = wcslen_guest(text_va)
+    let limit = (cap - 1u32).to_u64()
+    let copied = if length < limit { length } else { limit }
+    if copied > 0u64 { let _ = guest_copy(out_va, text_va, copied * 2u64) }
+    let _ = guest_wr_u16(out_va + copied * 2u64, 0u16)
+    if text_va != 0u64 { PropsysCoreHost.task_mem_free(text_va) }
+    if copied != length { STRSAFE_E_INSUFFICIENT_BUFFER } else { hr }
+}

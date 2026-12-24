@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Decoupled host hook service (`PropsysCoreHost`) and DTOs for
+/// `win32_propsys_core`. Defaults to `PropsysCoreHost.Unavailable` (strictly
+/// fail-closed; never fakes success).
+namespace win32_propsys_core
+
+/// COM apartment concurrency kind (mirrors `win32_ole32_core.HostApartmentKind`).
+@derive(Copy, Eq, Hash, Show)
+pub enum HostApartmentKind {
+    Sta
+    Mta
+}
+
+/// Unique identifier for the calling thread's active COM apartment.
+@derive(Copy, Eq, Hash, Show)
+pub struct HostApartmentId {
+    pub kind: HostApartmentKind
+    pub id: u64
+}
+
+/// Paired `(HRESULT, guest_ptr)` returned by host COM/OLE/SAFEARRAY calls.
+@derive(Copy, Default, Eq, Show)
+pub struct HostHrPtr {
+    pub hr: i32 = 0i32
+    pub ptr: u64 = 0u64
+}
+
+/// Paired `(HRESULT, u16)` returned by host VARTYPE queries.
+@derive(Copy, Default, Eq, Show)
+pub struct HostHrU16 {
+    pub hr: i32 = 0i32
+    pub value: u16 = 0u16
+}
+
+/// Paired `(HRESULT, i16)` returned by host `VarBoolFromStr`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostHrI16 {
+    pub hr: i32 = 0i32
+    pub value: i16 = 0i16
+}
+
+/// Paired `(HRESULT, f64)` returned by host `VarR8FromStr`.
+@derive(Copy, Default, Show)
+pub struct HostHrF64 {
+    pub hr: i32 = 0i32
+    pub value: f64 = 0.0f64
+}
+
+/// Paired `(HRESULT, utf16_units)` (without trailing NUL).
+@derive(Eq, Show)
+pub struct HostHrWide {
+    pub hr: i32
+    pub units: Vec<u16>
+}
+
+/// Result of querying a guest Windows registry value (`RegGetValueW` semantics).
+/// `error == 0` indicates `ERROR_SUCCESS`. `reg_type` is the Win32 `REG_*` code.
+/// `data` contains the raw value bytes (for `REG_SZ`, includes trailing UTF-16 NUL if stored).
+@derive(Eq, Show)
+pub struct HostRegValue {
+    pub error: u32
+    pub reg_type: u32
+    pub data: Vec<u8>
+}
+
+/// Result of reading a guest file bounded by `max_bytes`.
+@derive(Eq, Show)
+pub struct HostFileResult {
+    pub hr: i32
+    pub data: Vec<u8>
+}
+
+/// String comparison mode selector for `PropsysCoreHost.str_cmp_w`.
+pub const STRCMP_LOGICAL: u32 = 0u32
+pub const STRCMP_W: u32 = 1u32
+pub const STRCMP_CW: u32 = 2u32
+pub const STRCMP_IW: u32 = 3u32
+pub const STRCMP_ICW: u32 = 4u32
+
+/// Win32 `SYSTEMTIME` value (16 bytes, 8 `u16` fields).
+@derive(Copy, Default, Eq, Show)
+pub struct SystemTime {
+    pub year: u16 = 0u16
+    pub month: u16 = 0u16
+    pub day_of_week: u16 = 0u16
+    pub day: u16 = 0u16
+    pub hour: u16 = 0u16
+    pub minute: u16 = 0u16
+    pub second: u16 = 0u16
+    pub milliseconds: u16 = 0u16
+}
+
+/// External runtime service contract required by `win32_propsys_core`.
+pub service PropsysCoreHost default PropsysCoreHost.Unavailable {
+    // -----------------------------------------------------------------------
+    // Guest memory probing & COM callback invocation
+    // -----------------------------------------------------------------------
+
+    /// Return `.Some(true)` if `[addr, addr + len)` is mapped and accessible
+    /// (`write == true` requires writable), `.Some(false)` if inaccessible, or
+    /// `.None` if no page-table probe is wired (callers still check non-null
+    /// and address wraparound).
+    fn check_guest_range(addr: u64, len: u64, write: bool) -> Option<bool>
+
+    /// Return `true` iff `target` is a valid executable guest or host callback VA.
+    fn is_valid_callback(target: u64) -> bool
+
+    /// Invoke an external Win64 COM method or callback at `target` with up to 8
+    /// integer/pointer arguments (`a0..a7`), returning `RAX` or `.None` on failure.
+    fn call_guest(
+        target: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+    ) -> Option<u64>
+
+    // -----------------------------------------------------------------------
+    // COM task allocator & BSTR (`ole32` / `oleaut32`)
+    // -----------------------------------------------------------------------
+
+    fn task_mem_alloc(bytes: u64) -> u64
+    fn task_mem_free(ptr: u64)
+    fn bstr_alloc_len(src_va: u64, cch: u32) -> u64
+    fn bstr_byte_len(bstr_va: u64) -> u32
+
+    // -----------------------------------------------------------------------
+    // PROPVARIANT / VARIANT / SAFEARRAY (`ole32` / `oleaut32`)
+    // -----------------------------------------------------------------------
+
+    fn prop_variant_clear(pv_va: u64) -> i32
+    fn prop_variant_copy(dst_va: u64, src_va: u64) -> i32
+    fn variant_clear(var_va: u64) -> i32
+    fn variant_copy(dst_va: u64, src_va: u64) -> i32
+    fn variant_copy_ind(dst_va: u64, src_va: u64) -> i32
+    fn variant_change_type_ex(dst_va: u64, src_va: u64, lcid: u32, flags: u16, vt: u16) -> i32
+    fn var_cmp(left_va: u64, right_va: u64, lcid: u32, flags: u32) -> i32
+    fn var_r8_from_str(str_va: u64, lcid: u32, flags: u32) -> HostHrF64
+    fn var_bool_from_str(str_va: u64, lcid: u32, flags: u32) -> HostHrI16
+
+    fn safearray_create(vt: u16, dims: u32, bounds_va: u64) -> u64
+    fn safearray_create_vector(vt: u16, lbound: i32, count: u32) -> u64
+    fn safearray_destroy(psa_va: u64) -> i32
+    fn safearray_access_data(psa_va: u64) -> HostHrPtr
+    fn safearray_unaccess_data(psa_va: u64) -> i32
+    fn safearray_get_dim(psa_va: u64) -> u32
+    fn safearray_get_elemsize(psa_va: u64) -> u32
+    fn safearray_get_vartype(psa_va: u64) -> HostHrU16
+
+    // -----------------------------------------------------------------------
+    // COM apartment, FTM, activation & OLE stream persistence
+    // -----------------------------------------------------------------------
+
+    fn current_apartment_id() -> Option<HostApartmentId>
+    fn co_create_free_threaded_marshaler(outer_va: u64) -> HostHrPtr
+    fn co_create_instance_inproc(clsid_va: u64, riid_va: u64) -> HostHrPtr
+    fn create_stream_on_hglobal(delete_on_release: bool) -> HostHrPtr
+    fn ole_save_to_stream(persist_va: u64, stream_va: u64) -> i32
+    fn ole_load_from_stream(stream_va: u64, riid_va: u64) -> HostHrPtr
+
+    // -----------------------------------------------------------------------
+    // Cross-slice `propsys.dll` (`win32_propsys_b`, slot `0x5E`) hooks
+    // -----------------------------------------------------------------------
+
+    /// `proxy::class_object(rclsid, riid, ppv)` for `CLSID_PSFactoryBuffer`.
+    fn ps_proxy_class_object(rclsid_va: u64, riid_va: u64, ppv_va: u64) -> i32
+    /// `PSCreateAdapterFromPropertyStore(store, riid, ppv)`.
+    fn ps_create_adapter_from_property_store(store_va: u64, riid_va: u64, ppv_va: u64) -> i32
+    /// `PSCreateMultiplexPropertyStore(objects, count, riid, ppv)`.
+    fn ps_create_multiplex_property_store(objects_va: u64, count: u32, riid_va: u64, ppv_va: u64) -> i32
+    /// `PSCreatePropertyStoreFromPropertySetStorage(sets, mode, riid, ppv)`.
+    fn ps_create_property_store_from_property_set_storage(sets_va: u64, mode: u32, riid_va: u64, ppv_va: u64) -> i32
+    /// `#400` `PSCreatePropertyProvider(delegate, riid, ppv)` (called by `#417`).
+    fn ps_create_property_provider_ord400(delegate_va: u64, riid_va: u64, ppv_va: u64) -> i32
+    /// `PropVariantToVariant(pv, var)` (used by `IPropertyBag::Read` and vector->SAFEARRAY coercion).
+    fn prop_variant_to_variant(pv_va: u64, var_va: u64) -> i32
+
+    // -----------------------------------------------------------------------
+    // NLS / codepage / locale / string comparison (`kernel32` / `shlwapi`)
+    // -----------------------------------------------------------------------
+
+    /// `MultiByteToWideChar(CP_ACP, ...)` including trailing NUL -> `.Some(units_without_nul)`.
+    fn decode_ansi(bytes: [u8]) -> Option<Vec<u16>>
+    /// `WideCharToMultiByte(CP_ACP, ...)` -> `.Some(bytes_without_nul)`.
+    fn encode_ansi(units: [u16]) -> Option<Vec<u8>>
+    fn get_user_default_lcid() -> u32
+    /// `GetLocaleInfoW` -> `.Some(units_without_nul)`.
+    fn get_locale_info_w(lcid: u32, lctype: u32) -> Option<Vec<u16>>
+    /// `GetStringTypeW(CT_CTYPE2, ...)` bidirectional character classes.
+    fn get_string_type_bidi(units: [u16]) -> Option<Vec<u16>>
+    /// `GetDateFormatW` -> `.Some(units_without_nul)`.
+    fn get_date_format_w(lcid: u32, flags: u32, st: SystemTime) -> Option<Vec<u16>>
+    /// `GetTimeFormatW` -> `.Some(units_without_nul)`.
+    fn get_time_format_w(lcid: u32, flags: u32, st: SystemTime) -> Option<Vec<u16>>
+    /// Optional `StrCmp{Logical,W,CW,IW,ICW}` override (`.None` uses pure-Blood fallback).
+    fn str_cmp_w(a: [u16], b: [u16], mode: u32) -> Option<i32>
+    /// Optional 1-to-1 UTF-16 uppercase fold (for `ch >= 0x80`).
+    fn fold_upper_u16(ch: u16) -> Option<u16>
+    /// Optional 1-to-1 UTF-16 lowercase fold (for `ch >= 0x80`).
+    fn fold_lower_u16(ch: u16) -> Option<u16>
+
+    // -----------------------------------------------------------------------
+    // Time zone (`kernel32`)
+    // -----------------------------------------------------------------------
+
+    fn filetime_to_local_filetime(utc_ticks: u64) -> Option<u64>
+    fn systemtime_to_tz_local(utc: SystemTime) -> Option<SystemTime>
+    fn get_local_time() -> Option<SystemTime>
+
+    // -----------------------------------------------------------------------
+    // Registry, shell, resources & filesystem
+    // -----------------------------------------------------------------------
+
+    /// Guest-only `RegGetValueW` lookup (`hkey` is `HKEY_CLASSES_ROOT` or `HKEY_LOCAL_MACHINE`).
+    /// `subkey` and `value_name` are UTF-16 code units without trailing NUL.
+    fn reg_get_value_w(hkey: u64, subkey: [u16], has_value_name: bool, value_name: [u16], flags: u32) -> HostRegValue
+    /// `SHGetSettings(SSF_SHOWEXTENSIONS)` -> `.Some(show)` or `.None` if unavailable (defaults `true`).
+    fn sh_get_settings_show_extensions() -> Option<bool>
+    /// `SHLoadIndirectString` (for `@dll,-id` labels in `.propdesc` schemas).
+    fn sh_load_indirect_string(src: [u16]) -> HostHrWide
+    /// `SHCreateMemStream(data, len)` -> `IStream*` VA or `0`.
+    fn sh_create_mem_stream(data_va: u64, len: u32) -> u64
+    /// `SHCreateStreamOnFileW(path, mode)` -> `HostHrPtr`.
+    fn sh_create_stream_on_file_w(path_va: u64, mode: u32) -> HostHrPtr
+    /// `SHFormatDateTimeW(pft, pdwFlags, pszBuf, cchBuf)`.
+    fn sh_format_date_time_w(ft_va: u64, flags_va: u64, buf_va: u64, cch: u32) -> Option<i32>
+    /// `StrRetToStrW(pstr, pidl, ppsz)`.
+    fn str_ret_to_str_w(strret_va: u64, pidl_va: u64, out_va: u64) -> i32
+    /// `StrRetToBSTR(pstr, pidl, pbstr)`.
+    fn str_ret_to_bstr(strret_va: u64, pidl_va: u64, out_va: u64) -> i32
+    /// Optional `shlwapi!StrFormatByteSizeW` override (`.None` uses local `#421` formatter).
+    fn str_format_byte_size_w(bytes: i64) -> Option<Vec<u16>>
+    /// Optional `shlwapi!StrFormatKBSizeW` override (`.None` uses local `#422` formatter).
+    fn str_format_kb_size_w(bytes: i64) -> Option<Vec<u16>>
+    /// `user32!LoadStringW` returning `.Some(units)` (empty vec if resource missing),
+    /// or `.None` if no resource host is wired.
+    fn load_string_w(hinst: u64, id: u32) -> Option<Vec<u16>>
+    /// `ExpandEnvironmentStringsW` returning `.Some(units_without_nul)`.
+    fn expand_environment_strings_w(src: [u16]) -> Option<Vec<u16>>
+    /// `GetFullPathNameW` returning `.Some(units_without_nul)`.
+    fn get_full_path_name_w(src: [u16]) -> Option<Vec<u16>>
+    /// Read a full local guest file up to `max_bytes`.
+    fn read_guest_file(path: [u16], max_bytes: u64) -> HostFileResult
+}
+
+/// Strictly fail-closed default `PropsysCoreHost` implementation.
+pub layer PropsysCoreHost.Unavailable: PropsysCoreHost {
+    fn check_guest_range(_addr: u64, _len: u64, _write: bool) -> Option<bool> { .None }
+    fn is_valid_callback(_target: u64) -> bool { false }
+    fn call_guest(_t: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64, _a7: u64) -> Option<u64> {
+        .None
+    }
+
+    fn task_mem_alloc(_bytes: u64) -> u64 { 0u64 }
+    fn task_mem_free(_ptr: u64) {}
+    fn bstr_alloc_len(_src_va: u64, _cch: u32) -> u64 { 0u64 }
+    fn bstr_byte_len(_bstr_va: u64) -> u32 { 0u32 }
+
+    fn prop_variant_clear(_pv_va: u64) -> i32 { E_NOTIMPL }
+    fn prop_variant_copy(_dst_va: u64, _src_va: u64) -> i32 { E_NOTIMPL }
+    fn variant_clear(_var_va: u64) -> i32 { E_NOTIMPL }
+    fn variant_copy(_dst_va: u64, _src_va: u64) -> i32 { E_NOTIMPL }
+    fn variant_copy_ind(_dst_va: u64, _src_va: u64) -> i32 { E_NOTIMPL }
+    fn variant_change_type_ex(_dst_va: u64, _src_va: u64, _lcid: u32, _flags: u16, _vt: u16) -> i32 { E_NOTIMPL }
+    fn var_cmp(_left_va: u64, _right_va: u64, _lcid: u32, _flags: u32) -> i32 { E_NOTIMPL }
+    fn var_r8_from_str(_str_va: u64, _lcid: u32, _flags: u32) -> HostHrF64 {
+        HostHrF64 { hr: E_NOTIMPL, value: 0.0f64 }
+    }
+    fn var_bool_from_str(_str_va: u64, _lcid: u32, _flags: u32) -> HostHrI16 {
+        HostHrI16 { hr: E_NOTIMPL, value: 0i16 }
+    }
+
+    fn safearray_create(_vt: u16, _dims: u32, _bounds_va: u64) -> u64 { 0u64 }
+    fn safearray_create_vector(_vt: u16, _lbound: i32, _count: u32) -> u64 { 0u64 }
+    fn safearray_destroy(_psa_va: u64) -> i32 { E_NOTIMPL }
+    fn safearray_access_data(_psa_va: u64) -> HostHrPtr { HostHrPtr { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn safearray_unaccess_data(_psa_va: u64) -> i32 { E_NOTIMPL }
+    fn safearray_get_dim(_psa_va: u64) -> u32 { 0u32 }
+    fn safearray_get_elemsize(_psa_va: u64) -> u32 { 0u32 }
+    fn safearray_get_vartype(_psa_va: u64) -> HostHrU16 { HostHrU16 { hr: E_NOTIMPL, value: 0u16 } }
+
+    fn current_apartment_id() -> Option<HostApartmentId> { .None }
+    fn co_create_free_threaded_marshaler(_outer_va: u64) -> HostHrPtr { HostHrPtr { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn co_create_instance_inproc(_clsid_va: u64, _riid_va: u64) -> HostHrPtr { HostHrPtr { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn create_stream_on_hglobal(_delete_on_release: bool) -> HostHrPtr { HostHrPtr { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn ole_save_to_stream(_persist_va: u64, _stream_va: u64) -> i32 { E_NOTIMPL }
+    fn ole_load_from_stream(_stream_va: u64, _riid_va: u64) -> HostHrPtr { HostHrPtr { hr: E_NOTIMPL, ptr: 0u64 } }
+
+    fn ps_proxy_class_object(_rclsid_va: u64, _riid_va: u64, _ppv_va: u64) -> i32 { E_NOTIMPL }
+    fn ps_create_adapter_from_property_store(_store_va: u64, _riid_va: u64, _ppv_va: u64) -> i32 { E_NOTIMPL }
+    fn ps_create_multiplex_property_store(_objects_va: u64, _count: u32, _riid_va: u64, _ppv_va: u64) -> i32 { E_NOTIMPL }
+    fn ps_create_property_store_from_property_set_storage(_sets_va: u64, _mode: u32, _riid_va: u64, _ppv_va: u64) -> i32 { E_NOTIMPL }
+    fn ps_create_property_provider_ord400(_delegate_va: u64, _riid_va: u64, _ppv_va: u64) -> i32 { E_NOTIMPL }
+    fn prop_variant_to_variant(_pv_va: u64, _var_va: u64) -> i32 { E_NOTIMPL }
+
+    fn decode_ansi(_bytes: [u8]) -> Option<Vec<u16>> { .None }
+    fn encode_ansi(_units: [u16]) -> Option<Vec<u8>> { .None }
+    fn get_user_default_lcid() -> u32 { 0u32 }
+    fn get_locale_info_w(_lcid: u32, _lctype: u32) -> Option<Vec<u16>> { .None }
+    fn get_string_type_bidi(_units: [u16]) -> Option<Vec<u16>> { .None }
+    fn get_date_format_w(_lcid: u32, _flags: u32, _st: SystemTime) -> Option<Vec<u16>> { .None }
+    fn get_time_format_w(_lcid: u32, _flags: u32, _st: SystemTime) -> Option<Vec<u16>> { .None }
+    fn str_cmp_w(_a: [u16], _b: [u16], _mode: u32) -> Option<i32> { .None }
+    fn fold_upper_u16(_ch: u16) -> Option<u16> { .None }
+    fn fold_lower_u16(_ch: u16) -> Option<u16> { .None }
+
+    fn filetime_to_local_filetime(_utc_ticks: u64) -> Option<u64> { .None }
+    fn systemtime_to_tz_local(_utc: SystemTime) -> Option<SystemTime> { .None }
+    fn get_local_time() -> Option<SystemTime> { .None }
+
+    fn reg_get_value_w(_hkey: u64, _subkey: [u16], _has_vn: bool, _vn: [u16], _flags: u32) -> HostRegValue {
+        HostRegValue { error: ERROR_NOT_SUPPORTED, reg_type: 0u32, data: [] }
+    }
+    fn sh_get_settings_show_extensions() -> Option<bool> { .None }
+    fn sh_load_indirect_string(_src: [u16]) -> HostHrWide { HostHrWide { hr: E_NOTIMPL, units: [] } }
+    fn sh_create_mem_stream(_data_va: u64, _len: u32) -> u64 { 0u64 }
+    fn sh_create_stream_on_file_w(_path_va: u64, _mode: u32) -> HostHrPtr { HostHrPtr { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn sh_format_date_time_w(_ft_va: u64, _flags_va: u64, _buf_va: u64, _cch: u32) -> Option<i32> { .None }
+    fn str_ret_to_str_w(_strret_va: u64, _pidl_va: u64, _out_va: u64) -> i32 { E_NOTIMPL }
+    fn str_ret_to_bstr(_strret_va: u64, _pidl_va: u64, _out_va: u64) -> i32 { E_NOTIMPL }
+    fn str_format_byte_size_w(_bytes: i64) -> Option<Vec<u16>> { .None }
+    fn str_format_kb_size_w(_bytes: i64) -> Option<Vec<u16>> { .None }
+    fn load_string_w(_hinst: u64, _id: u32) -> Option<Vec<u16>> { .None }
+    fn expand_environment_strings_w(_src: [u16]) -> Option<Vec<u16>> { .None }
+    fn get_full_path_name_w(_src: [u16]) -> Option<Vec<u16>> { .None }
+    fn read_guest_file(_path: [u16], _max_bytes: u64) -> HostFileResult {
+        HostFileResult { hr: E_NOTIMPL, data: [] }
+    }
+}
