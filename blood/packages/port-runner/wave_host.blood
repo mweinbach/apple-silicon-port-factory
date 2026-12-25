@@ -1,0 +1,528 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// `RunnerGuestIo` (4 KiB subpage-safe `win32_rt_base.GuestIo` layer) and the
+/// `@c_fn("aspf_runner_wave_host")` synchronous `WaveHost` v2 callback entry
+/// point for the 19 Stage 3 domain staticlib shards.
+///
+/// Each active guest thread stores an opaque `std.hot` handle to a
+/// `WaveHostCtx` containing cloned refcounted handles (`RunnerHandle`,
+/// `CrtHeap`, `ShardTableHandle`, optional `Sink<ExtCallReq>`,
+/// `ThreadLocalHandle`, optional `JitExecState`). On entry to
+/// `aspf_runner_wave_host`, the context is briefly leased, cloned, and
+/// IMMEDIATELY restored via `std.hot.box_restore` before dispatching any op so
+/// nested re-entrant `CALL_GUEST` / `DISPATCH_DLL_EXPORT` callbacks can re-lease
+/// the same handle without hitting `.Busy`.
+namespace port_runner
+
+priv const WAVE_HOST_CTX_CLONE_TRIES: u64 = 4096u64
+priv const WAVE_HOST_WAIT_NS: u64 = 50_000u64
+priv const WAVE_GUEST_PAGE_SIZE: u64 = 0x1000u64
+priv const WAVE_GUEST_PAGE_MASK: u64 = 0xFFFF_FFFF_FFFF_F000u64
+priv const WAVE_GUEST_MIN_ADDR: u64 = 0x10000u64
+
+// ---------------------------------------------------------------------------
+// 4 KiB subpage-safe host guest-memory helpers & `RunnerGuestIo` layer
+// ---------------------------------------------------------------------------
+
+/// Probe `[addr, addr + len)` for read (`!write`) or write (`write`) access,
+/// consulting `nt.vm` whenever the global subpage flag is set.
+/// Fails closed (`false`) if `SLOT_NT` is already owned by the calling thread.
+priv fn runner_subpage_probe(
+    h: RunnerHandle,
+    addr: u64,
+    len: u64,
+    write: bool,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !port_guest_mem.has_subpage_flag() {
+        return win32_rt_base.direct_probe_span(addr, len, write)
+    }
+    if len == 0u64 {
+        return true
+    }
+    if addr < WAVE_GUEST_MIN_ADDR {
+        return false
+    }
+    let .Ok(last) = try std.u64.checked_add(addr, len - 1u64) else {
+        return false
+    }
+    let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+        return false
+    }
+    let ok = if nt.vm.denied_byte(addr, len, write).is_some() {
+        false
+    } else {
+        let cur = addr
+        let all_ok = true
+        loop {
+            if nt.vm.host_prot_at(cur).is_none() {
+                if !win32_rt_base.direct_probe_span(cur, 1u64, write) {
+                    all_ok = false
+                    break
+                }
+            }
+            if cur >= last {
+                break
+            }
+            let page_base = cur & WAVE_GUEST_PAGE_MASK
+            let .Ok(next) = try std.u64.checked_add(page_base, WAVE_GUEST_PAGE_SIZE) else {
+                all_ok = false
+                break
+            }
+            cur = if next > last { last } else { next }
+        }
+        all_ok
+    }
+    put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+    ok
+}
+
+/// Read `dst.len()` bytes from guest `addr` safely across 4 KiB subpages.
+priv fn runner_subpage_read(
+    h: RunnerHandle,
+    addr: u64,
+    mut dst: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !port_guest_mem.has_subpage_flag() {
+        return win32_rt_base.direct_read_into(addr, mut dst)
+    }
+    if dst.is_empty() {
+        return true
+    }
+    let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+        return false
+    }
+    let ok = nt.vm.read_guest_safe(addr, mut dst)
+    put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+    ok
+}
+
+/// Write `src` bytes to guest `addr` atomically across 4 KiB subpages.
+priv fn runner_subpage_write(
+    h: RunnerHandle,
+    addr: u64,
+    src: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !port_guest_mem.has_subpage_flag() {
+        return win32_rt_base.direct_write_from(addr, src)
+    }
+    if src.is_empty() {
+        return true
+    }
+    let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+        return false
+    }
+    let ok = nt.vm.write_guest_safe(addr, src)
+    put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+    ok
+}
+
+/// Read a NUL-terminated 1-byte or UTF-16LE string safely across 4 KiB subpages.
+priv fn runner_subpage_read_cstr_z(
+    h: RunnerHandle,
+    addr: u64,
+    unit_bytes: u64,
+    max_units: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if !port_guest_mem.has_subpage_flag() {
+        return win32_rt_base.direct_read_cstr_z(addr, unit_bytes, max_units)
+    }
+    let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+        return .None
+    }
+    let out = nt.vm.read_guest_terminated_safe(addr, unit_bytes, max_units)
+    put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+    move out
+}
+
+/// 4 KiB subpage-aware `win32_rt_base.GuestIo` layer for direct `port-runner`
+/// Win32 packages (`win32-com-shell`, `win32-ucrt-sys`).
+priv layer RunnerGuestIo(
+    move h_mu: std.sync.Mutex<RunnerHandle>,
+): win32_rt_base.GuestIo needs { port_guest_mem.GuestMemSys } {
+    defer close_runner_handle_mutex(move h_mu)
+
+    fn probe(addr: u64, len: u64, write: bool) -> bool {
+        if !port_guest_mem.has_subpage_flag() {
+            return win32_rt_base.direct_probe_span(addr, len, write)
+        }
+        let h = h_mu.with { inner => share_runner_handle(inner) }
+        defer close_runner_handle(move h)
+        runner_subpage_probe(h, addr, len, write)
+    }
+
+    fn read_into(addr: u64, mut dst: [u8]) -> bool {
+        if !port_guest_mem.has_subpage_flag() {
+            return win32_rt_base.direct_read_into(addr, mut dst)
+        }
+        let h = h_mu.with { inner => share_runner_handle(inner) }
+        defer close_runner_handle(move h)
+        runner_subpage_read(h, addr, mut dst)
+    }
+
+    fn write_from(addr: u64, src: [u8]) -> bool {
+        if !port_guest_mem.has_subpage_flag() {
+            return win32_rt_base.direct_write_from(addr, src)
+        }
+        let h = h_mu.with { inner => share_runner_handle(inner) }
+        defer close_runner_handle(move h)
+        runner_subpage_write(h, addr, src)
+    }
+
+    fn read_cstr_z(addr: u64, unit_bytes: u64, max_units: u64) -> Option<Vec<u8>> {
+        if !port_guest_mem.has_subpage_flag() {
+            return win32_rt_base.direct_read_cstr_z(addr, unit_bytes, max_units)
+        }
+        let h = h_mu.with { inner => share_runner_handle(inner) }
+        defer close_runner_handle(move h)
+        runner_subpage_read_cstr_z(h, addr, unit_bytes, max_units)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-thread `WaveHostCtx` boxed in `std.hot`
+// ---------------------------------------------------------------------------
+
+priv linear struct WaveHostCtx {
+    h: RunnerHandle
+    crt_heap: win32_crt.CrtHeap
+    shards: ShardTableHandle
+    ext_tx: Vec<std.sync.Sink<ExtCallReq>>
+    tl: ThreadLocalHandle
+    jit: Vec<x86_jit_exec.JitExecState>
+    aot_only: bool
+}
+
+priv fn make_wave_host_ctx(
+    move h: RunnerHandle,
+    move crt_heap: win32_crt.CrtHeap,
+    move shards: ShardTableHandle,
+    move ext_tx: Vec<std.sync.Sink<ExtCallReq>>,
+    move tl: ThreadLocalHandle,
+    move jit: Vec<x86_jit_exec.JitExecState>,
+    aot_only: bool,
+) -> WaveHostCtx {
+    WaveHostCtx {
+        h: move h
+        crt_heap: move crt_heap
+        shards: move shards
+        ext_tx: move ext_tx
+        tl: move tl
+        jit: move jit
+        aot_only
+    }
+}
+
+priv fn single_ext_sink_vec(tx: std.sync.Sink<ExtCallReq>) -> Vec<std.sync.Sink<ExtCallReq>> {
+    let v: Vec<std.sync.Sink<ExtCallReq>> = Vec.new_linear()
+    v.push_linear(std.sync.Sink.share(tx))
+    move v
+}
+
+priv fn empty_ext_sink_vec() -> Vec<std.sync.Sink<ExtCallReq>> {
+    Vec.new_linear()
+}
+
+priv fn single_jit_state_vec(st: x86_jit_exec.JitExecState) -> Vec<x86_jit_exec.JitExecState> {
+    let v: Vec<x86_jit_exec.JitExecState> = Vec.new_linear()
+    v.push_linear(st.share())
+    move v
+}
+
+priv fn empty_jit_state_vec() -> Vec<x86_jit_exec.JitExecState> {
+    Vec.new_linear()
+}
+
+priv fn clone_wave_host_ctx(ctx: WaveHostCtx) -> WaveHostCtx {
+    let ev: Vec<std.sync.Sink<ExtCallReq>> = if !ctx.ext_tx.is_empty() {
+        single_ext_sink_vec(ctx.ext_tx[0])
+    } else {
+        empty_ext_sink_vec()
+    }
+    let jv: Vec<x86_jit_exec.JitExecState> = if !ctx.jit.is_empty() {
+        single_jit_state_vec(ctx.jit[0])
+    } else {
+        empty_jit_state_vec()
+    }
+    WaveHostCtx {
+        h: share_runner_handle(ctx.h)
+        crt_heap: ctx.crt_heap.share()
+        shards: share_shard_table(ctx.shards)
+        ext_tx: move ev
+        tl: share_thread_local(ctx.tl)
+        jit: move jv
+        aot_only: ctx.aot_only
+    }
+}
+
+priv fn close_wave_host_ctx(move ctx: WaveHostCtx) needs { port_guest_mem.GuestMemSys } {
+    let WaveHostCtx { h, crt_heap, shards, ext_tx, tl, jit, aot_only: _ } = ctx
+    jit.drain_with { move j => j.destroy() }
+    ext_tx.drain_with { move s => std.sync.Sink.release(move s) }
+    close_thread_local_handle(move tl)
+    close_w2_shard_handle(move shards)
+    crt_heap.destroy()
+    close_runner_handle(move h)
+}
+
+priv fn wave_host_ctx_create(move ctx: WaveHostCtx) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match std.hot.try_box_new_shared<WaveHostCtx>(move ctx) {
+        .Ok(h) => h
+        .Err(returned) => {
+            close_wave_host_ctx(move returned)
+            0u64
+        }
+    }
+}
+
+priv fn wave_host_wait_brief() {
+    let wf = std.sync.WaitFlag.new()
+    let _ = wf.wait_timeout(WAVE_HOST_WAIT_NS)
+    std.sync.WaitFlag.close(move wf)
+}
+
+priv fn wave_host_ctx_clone(ctx_h: u64) -> Option<WaveHostCtx> {
+    if ctx_h == 0u64 { return .None }
+    let key = std.hot.box_key<WaveHostCtx>()
+    let tries: u64 = 0u64
+    while tries < WAVE_HOST_CTX_CLONE_TRIES {
+        match std.hot.try_box_lease<WaveHostCtx>(ctx_h, key) {
+            .Claimed { value } => {
+                let (lease, ctx) = value
+                let cloned = clone_wave_host_ctx(ctx)
+                std.hot.box_restore<WaveHostCtx>(move lease, move ctx)
+                return .Some(move cloned)
+            }
+            .Invalid => return .None
+            .Busy => {
+                if tries >= 64u64 {
+                    wave_host_wait_brief()
+                }
+                tries += 1u64
+            }
+        }
+    }
+    .None
+}
+
+priv fn wave_host_ctx_destroy(ctx_h: u64) needs { port_guest_mem.GuestMemSys } {
+    if ctx_h == 0u64 { return }
+    let tries: u64 = 0u64
+    while tries < WAVE_HOST_CTX_CLONE_TRIES {
+        if std.hot.try_box_into_inner<WaveHostCtx>(ctx_h) is .Some(ctx) {
+            close_wave_host_ctx(move ctx)
+            return
+        }
+        wave_host_wait_brief()
+        tries += 1u64
+    }
+}
+
+/// Output sink writing into a shared `OutputCapture` and raising `has_output`
+/// so `flush_shard_table_output` skips locking on quiet shard calls.
+priv layer WaveCaptureOutputSink(
+    move shards_mu: std.sync.Mutex<ShardTableHandle>,
+): OutputSink {
+    defer close_shard_table_mutex(move shards_mu)
+
+    fn write_stdout(bytes: [u8]) {
+        shards_mu.with { s => shard_table_push_stdout(s, bytes) }
+    }
+
+    fn write_stderr(bytes: [u8]) {
+        shards_mu.with { s => shard_table_push_stderr(s, bytes) }
+    }
+}
+
+/// Run `body` with full `RunnerBaseLayers` reconstructed from `ctx` (used for
+/// `CALL_GUEST`, `CALL_GUEST_COM_SLOT`, `DISPATCH_DLL_EXPORT`, and
+/// `RAISE_EXCEPTION`).
+priv fn run_with_wave_base_layers(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    if !ctx.ext_tx.is_empty() {
+        provide {
+            RunnerRuntimeClock,
+            RunnerStdioSink,
+            RunnerExternalHandleHook(share_runner_handle(ctx.h)),
+            RunnerModuleInfoHooks(share_runner_handle(ctx.h)),
+            win32_crt.CrtAllocator.SharedHeap(ctx.crt_heap.share()),
+            RunnerCrtStdio,
+            RunnerEventSignaler(share_runner_handle(ctx.h)),
+            RunnerComRegistry(share_runner_handle(ctx.h)),
+            RunnerChainHooks(share_runner_handle(ctx.h)),
+            RunnerThreadLocalLive(share_thread_local(ctx.tl)),
+            W2DispatchLive(share_shard_table(ctx.shards)),
+            ExtDispatchLive(std.sync.Sink.share(ctx.ext_tx[0])),
+        } {
+            run_with_wave_jit_layer(ctx, req, mut rep)
+        }
+    } else {
+        provide {
+            RunnerRuntimeClock,
+            RunnerStdioSink,
+            RunnerExternalHandleHook(share_runner_handle(ctx.h)),
+            RunnerModuleInfoHooks(share_runner_handle(ctx.h)),
+            win32_crt.CrtAllocator.SharedHeap(ctx.crt_heap.share()),
+            RunnerCrtStdio,
+            RunnerEventSignaler(share_runner_handle(ctx.h)),
+            RunnerComRegistry(share_runner_handle(ctx.h)),
+            RunnerChainHooks(share_runner_handle(ctx.h)),
+            RunnerThreadLocalLive(share_thread_local(ctx.tl)),
+            W2DispatchLive(share_shard_table(ctx.shards)),
+            ExtDispatchEmpty,
+        } {
+            run_with_wave_jit_layer(ctx, req, mut rep)
+        }
+    }
+}
+
+priv fn run_with_wave_jit_layer(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs {
+    RunnerHostServices,
+    win32_abi_core.RuntimeClock,
+    win32_kernel32.StdioSink,
+    win32_kernel32.ExternalHandleHook,
+    win32_kernel32.ModuleInfoHooks,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    win32_ws2.EventSignaler,
+    win32_com_shell.ComRegistry,
+    x86_eh.ChainHooks,
+    RunnerThreadLocal,
+    W2Dispatch,
+    ExtDispatch,
+} {
+    if !ctx.jit.is_empty() {
+        let js = ctx.jit[0].share()
+        let jo = ctx.jit[0].share()
+        provide {
+            x86_jit_exec.JitRunnerLiveTrapped(move js),
+            RunnerJitObsLive(move jo, ctx.aot_only),
+        } {
+            dispatch_wave_host_op_with_layers(ctx.h, req, mut rep)
+        }
+    } else {
+        provide {
+            x86_exec.JitRunner.Disabled,
+            RunnerJitObsNone,
+        } {
+            dispatch_wave_host_op_with_layers(ctx.h, req, mut rep)
+        }
+    }
+}
+
+priv fn wave_host_entry_inner(
+    ctx_h: u64,
+    op: u32,
+    req_ptr: u64,
+    rep_ptr: u64,
+) -> i32 needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    port_guest_mem.GuestMemSys,
+    port_signals.SignalSyms,
+    x86_jit_exec.JitExecSyms,
+    x86_eh.EhCallbackSyms,
+    port_wave_abi.WaveHostSys,
+    RunnerSyms,
+    WaveShardFfi,
+    win32_ws2.Ws2Sys,
+    win32_bcrypt.BcryptAppleFfi,
+    win32_crypt32.Crypt32AppleFfi,
+    win32_net.NetAppleFfi,
+    win32_steam.SteamBridgeSys,
+    win32_audio.CoreAudioSys,
+    port_zlib.Zlib,
+    port_metal4.Metal4Ffi,
+    win32_window.WindowAppkitFfi,
+    win32_input.InputMacosFfi,
+    bink2_vt.VideoToolbox,
+} {
+    if req_ptr == 0u64 || rep_ptr == 0u64 {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    let .Some(req) = port_wave_abi.read_host_req(req_ptr) else {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    if req.abi_ver != 0u16 && req.abi_ver.to_u32() != port_wave_abi.WAVE_ABI_VERSION {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    if req.op == 0u32 {
+        req.op = op
+    }
+    let .Some(ctx) = wave_host_ctx_clone(ctx_h) else {
+        return port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+    defer close_wave_host_ctx(move ctx)
+
+    // Mirror inbound TLS slots `0..3` from `req` into the calling host thread.
+    let prev_t0 = port_guest_mem.GuestMemSys.tls_get(win32_rt_base.TLS_SLOT_TEB)
+    let prev_t1 = port_guest_mem.GuestMemSys.tls_get(win32_rt_base.TLS_SLOT_CUR_CPU)
+    let prev_t2 = port_guest_mem.GuestMemSys.tls_get(win32_rt_base.TLS_SLOT_CALL_CTX)
+    if req.tls0 != 0u64 { port_guest_mem.GuestMemSys.tls_set(win32_rt_base.TLS_SLOT_TEB, req.tls0) }
+    if req.tls1 != 0u64 { port_guest_mem.GuestMemSys.tls_set(win32_rt_base.TLS_SLOT_CUR_CPU, req.tls1) }
+    if req.tls2 != 0u64 { port_guest_mem.GuestMemSys.tls_set(win32_rt_base.TLS_SLOT_CALL_CTX, req.tls2) }
+    win32_rt_base.tls_set_last_error((req.tls3 & 0xFFFF_FFFFu64).to_u32())
+
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let out_shards = share_shard_table(ctx.shards)
+    let rc = provide { WaveCaptureOutputSink(std.sync.Mutex.new(move out_shards)) } {
+        dispatch_wave_host_op(ctx, req, mut rep)
+    }
+
+    // Mirror updated TLS slots `0..3` back into `rep` (and restore host `0..2`).
+    rep.tls0 = port_guest_mem.GuestMemSys.tls_get(win32_rt_base.TLS_SLOT_TEB)
+    rep.tls1 = port_guest_mem.GuestMemSys.tls_get(win32_rt_base.TLS_SLOT_CUR_CPU)
+    rep.tls2 = port_guest_mem.GuestMemSys.tls_get(win32_rt_base.TLS_SLOT_CALL_CTX)
+    rep.tls3 = port_guest_mem.GuestMemSys.tls_get(win32_rt_base.TLS_SLOT_LAST_ERROR)
+    rep.win32_err = (rep.tls3 & 0xFFFF_FFFFu64).to_u32()
+    port_guest_mem.GuestMemSys.tls_set(win32_rt_base.TLS_SLOT_TEB, prev_t0)
+    port_guest_mem.GuestMemSys.tls_set(win32_rt_base.TLS_SLOT_CUR_CPU, prev_t1)
+    port_guest_mem.GuestMemSys.tls_set(win32_rt_base.TLS_SLOT_CALL_CTX, prev_t2)
+
+    if !port_wave_abi.write_host_rep(rep_ptr, rep) {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    rc
+}
+
+/// Exported synchronous `WaveHost` v2 callback installed into every shard via
+/// `<pfx>_set_host`. Anchored by `RunnerSyms.wave_host()`.
+@c_fn("aspf_runner_wave_host")
+priv fn runner_wave_host_callback(
+    ctx_h: u64,
+    op: u32,
+    req_ptr: u64,
+    rep_ptr: u64,
+) -> i32 {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+    } {
+        wave_host_entry_inner(ctx_h, op, req_ptr, rep_ptr)
+    }
+}

@@ -1,0 +1,543 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unified `extern service` and raw 19-way C-ABI dispatch wrappers for the 19
+/// Stage 3 domain staticlib shards declared in `blood/data/win32_shards.json`.
+///
+/// Grouping all 19 prefixed shard surfaces into a single `WaveShardFfi` service
+/// keeps `RunnerHostServices` and `provide` rows compact across `port-runner`.
+namespace port_runner
+
+/// Total number of Stage 3 domain staticlib shards (`0..18`).
+priv const WSHARD_COUNT: u8 = 19u8
+
+priv const WSHARD_KERNEL: u8 = 0u8 // win32-shard-kernel
+priv const WSHARD_NTDLL: u8 = 1u8 // win32-shard-ntdll
+priv const WSHARD_USER32: u8 = 2u8 // win32-shard-user32
+priv const WSHARD_WIN32U: u8 = 3u8 // win32-shard-win32u
+priv const WSHARD_GDID2D: u8 = 4u8 // win32-shard-gdi-d2d
+priv const WSHARD_SHELL: u8 = 5u8 // win32-shard-shell
+priv const WSHARD_OLE: u8 = 6u8 // win32-shard-ole
+priv const WSHARD_COMBASE: u8 = 7u8 // win32-shard-combase
+priv const WSHARD_WINSTOR: u8 = 8u8 // win32-shard-winstor
+priv const WSHARD_MF: u8 = 9u8 // win32-shard-mf
+priv const WSHARD_CODECS: u8 = 10u8 // win32-shard-codecs
+priv const WSHARD_AUDIO: u8 = 11u8 // win32-shard-audio
+priv const WSHARD_GFX: u8 = 12u8 // win32-shard-gfx
+priv const WSHARD_NET: u8 = 13u8 // win32-shard-net
+priv const WSHARD_NETRAS: u8 = 14u8 // win32-shard-netras
+priv const WSHARD_DOTNET: u8 = 15u8 // win32-shard-dotnet
+priv const WSHARD_DATA: u8 = 16u8 // win32-shard-data
+priv const WSHARD_DIAG: u8 = 17u8 // win32-shard-diag
+priv const WSHARD_SYSADMIN: u8 = 18u8 // win32-shard-sysadmin
+
+/// Single C-ABI import surface covering all 19 domain staticlib shards (v2 ABI).
+pub shareable extern service WaveShardFfi {
+    fn wkernel_thread_enter() -> i32 = "wkernel_thread_enter"
+    fn wkernel_thread_leave() = "wkernel_thread_leave"
+    fn wkernel_last_trap_code() -> i32 = "wkernel_last_trap_code"
+    fn wkernel_probe_bounds(mut out_begin: u64, mut out_end: u64) = "wkernel_probe_bounds"
+    fn wkernel_set_host(fn_ptr: u64, subpage_flag_ptr: u64, atomic_stripes_ptr: u64) = "wkernel_set_host"
+    fn wkernel_create() -> u64 = "wkernel_create"
+    fn wkernel_export_count(h: u64) -> u32 = "wkernel_export_count"
+    fn wkernel_get_export(h: u64, idx: u32, mut out_rec: port_wave_abi.WaveExportRec, @ptr mut str_buf: [u8], str_cap: u32) -> i32 = "wkernel_get_export"
+    fn wkernel_contains_va(h: u64, va: u64) -> u32 = "wkernel_contains_va"
+    fn wkernel_dispatch(h: u64, req: port_wave_abi.WaveCallReq, mut reply: port_wave_abi.WaveCallReply) -> i32 = "wkernel_dispatch"
+    fn wkernel_destroy(h: u64) = "wkernel_destroy"
+    fn wntdll_thread_enter() -> i32 = "wntdll_thread_enter"
+    fn wntdll_thread_leave() = "wntdll_thread_leave"
+    fn wntdll_last_trap_code() -> i32 = "wntdll_last_trap_code"
+    fn wntdll_probe_bounds(mut out_begin: u64, mut out_end: u64) = "wntdll_probe_bounds"
+    fn wntdll_set_host(fn_ptr: u64, subpage_flag_ptr: u64, atomic_stripes_ptr: u64) = "wntdll_set_host"
+    fn wntdll_create() -> u64 = "wntdll_create"
+    fn wntdll_export_count(h: u64) -> u32 = "wntdll_export_count"
+    fn wntdll_get_export(h: u64, idx: u32, mut out_rec: port_wave_abi.WaveExportRec, @ptr mut str_buf: [u8], str_cap: u32) -> i32 = "wntdll_get_export"
+    fn wntdll_contains_va(h: u64, va: u64) -> u32 = "wntdll_contains_va"
+    fn wntdll_dispatch(h: u64, req: port_wave_abi.WaveCallReq, mut reply: port_wave_abi.WaveCallReply) -> i32 = "wntdll_dispatch"
+    fn wntdll_destroy(h: u64) = "wntdll_destroy"
+    fn wuser32_thread_enter() -> i32 = "wuser32_thread_enter"
+    fn wuser32_thread_leave() = "wuser32_thread_leave"
+    fn wuser32_last_trap_code() -> i32 = "wuser32_last_trap_code"
+    fn wuser32_probe_bounds(mut out_begin: u64, mut out_end: u64) = "wuser32_probe_bounds"
+    fn wuser32_set_host(fn_ptr: u64, subpage_flag_ptr: u64, atomic_stripes_ptr: u64) = "wuser32_set_host"
+    fn wuser32_create() -> u64 = "wuser32_create"
+    fn wuser32_export_count(h: u64) -> u32 = "wuser32_export_count"
+    fn wuser32_get_export(h: u64, idx: u32, mut out_rec: port_wave_abi.WaveExportRec, @ptr mut str_buf: [u8], str_cap: u32) -> i32 = "wuser32_get_export"
+    fn wuser32_contains_va(h: u64, va: u64) -> u32 = "wuser32_contains_va"
+    fn wuser32_dispatch(h: u64, req: port_wave_abi.WaveCallReq, mut reply: port_wave_abi.WaveCallReply) -> i32 = "wuser32_dispatch"
+    fn wuser32_destroy(h: u64) = "wuser32_destroy"
+    fn wwin32u_thread_enter() -> i32 = "wwin32u_thread_enter"
+    fn wwin32u_thread_leave() = "wwin32u_thread_leave"
+    fn wwin32u_last_trap_code() -> i32 = "wwin32u_last_trap_code"
+    fn wwin32u_probe_bounds(mut out_begin: u64, mut out_end: u64) = "wwin32u_probe_bounds"
+    fn wwin32u_set_host(fn_ptr: u64, subpage_flag_ptr: u64, atomic_stripes_ptr: u64) = "wwin32u_set_host"
+    fn wwin32u_create() -> u64 = "wwin32u_create"
+    fn wwin32u_export_count(h: u64) -> u32 = "wwin32u_export_count"
+    fn wwin32u_get_export(h: u64, idx: u32, mut out_rec: port_wave_abi.WaveExportRec, @ptr mut str_buf: [u8], str_cap: u32) -> i32 = "wwin32u_get_export"
+    fn wwin32u_contains_va(h: u64, va: u64) -> u32 = "wwin32u_contains_va"
+    fn wwin32u_dispatch(h: u64, req: port_wave_abi.WaveCallReq, mut reply: port_wave_abi.WaveCallReply) -> i32 = "wwin32u_dispatch"
+    fn wwin32u_destroy(h: u64) = "wwin32u_destroy"
+    fn wgdid2d_thread_enter() -> i32 = "wgdid2d_thread_enter"
+    fn wgdid2d_thread_leave() = "wgdid2d_thread_leave"
+    fn wgdid2d_last_trap_code() -> i32 = "wgdid2d_last_trap_code"
+    fn wgdid2d_probe_bounds(mut out_begin: u64, mut out_end: u64) = "wgdid2d_probe_bounds"
+    fn wgdid2d_set_host(fn_ptr: u64, subpage_flag_ptr: u64, atomic_stripes_ptr: u64) = "wgdid2d_set_host"
+    fn wgdid2d_create() -> u64 = "wgdid2d_create"
+    fn wgdid2d_export_count(h: u64) -> u32 = "wgdid2d_export_count"
+    fn wgdid2d_get_export(h: u64, idx: u32, mut out_rec: port_wave_abi.WaveExportRec, @ptr mut str_buf: [u8], str_cap: u32) -> i32 = "wgdid2d_get_export"
+    fn wgdid2d_contains_va(h: u64, va: u64) -> u32 = "wgdid2d_contains_va"
+    fn wgdid2d_dispatch(h: u64, req: port_wave_abi.WaveCallReq, mut reply: port_wave_abi.WaveCallReply) -> i32 = "wgdid2d_dispatch"
+    fn wgdid2d_destroy(h: u64) = "wgdid2d_destroy"
+    fn wshell_thread_enter() -> i32 = "wshell_thread_enter"
+    fn wshell_thread_leave() = "wshell_thread_leave"
+    fn wshell_last_trap_code() -> i32 = "wshell_last_trap_code"
+    fn wshell_probe_bounds(mut out_begin: u64, mut out_end: u64) = "wshell_probe_bounds"
+    fn wshell_set_host(fn_ptr: u64, subpage_flag_ptr: u64, atomic_stripes_ptr: u64) = "wshell_set_host"
+    fn wshell_create() -> u64 = "wshell_create"
+    fn wshell_export_count(h: u64) -> u32 = "wshell_export_count"
+    fn wshell_get_export(h: u64, idx: u32, mut out_rec: port_wave_abi.WaveExportRec, @ptr mut str_buf: [u8], str_cap: u32) -> i32 = "wshell_get_export"
+    fn wshell_contains_va(h: u64, va: u64) -> u32 = "wshell_contains_va"
+    fn wshell_dispatch(h: u64, req: port_wave_abi.WaveCallReq, mut reply: port_wave_abi.WaveCallReply) -> i32 = "wshell_dispatch"
+    fn wshell_destroy(h: u64) = "wshell_destroy"
+    fn wole_thread_enter() -> i32 = "wole_thread_enter"
+    fn wole_thread_leave() = "wole_thread_leave"
+    fn wole_last_trap_code() -> i32 = "wole_last_trap_code"
+    fn wole_probe_bounds(mut out_begin: u64, mut out_end: u64) = "wole_probe_bounds"
+    fn wole_set_host(fn_ptr: u64, subpage_flag_ptr: u64, atomic_stripes_ptr: u64) = "wole_set_host"
+    fn wole_create() -> u64 = "wole_create"
+    fn wole_export_count(h: u64) -> u32 = "wole_export_count"
+    fn wole_get_export(h: u64, idx: u32, mut out_rec: port_wave_abi.WaveExportRec, @ptr mut str_buf: [u8], str_cap: u32) -> i32 = "wole_get_export"
+    fn wole_contains_va(h: u64, va: u64) -> u32 = "wole_contains_va"
+    fn wole_dispatch(h: u64, req: port_wave_abi.WaveCallReq, mut reply: port_wave_abi.WaveCallReply) -> i32 = "wole_dispatch"
+    fn wole_destroy(h: u64) = "wole_destroy"
+    fn wcombase_thread_enter() -> i32 = "wcombase_thread_enter"
+    fn wcombase_thread_leave() = "wcombase_thread_leave"
+    fn wcombase_last_trap_code() -> i32 = "wcombase_last_trap_code"
+    fn wcombase_probe_bounds(mut out_begin: u64, mut out_end: u64) = "wcombase_probe_bounds"
+    fn wcombase_set_host(fn_ptr: u64, subpage_flag_ptr: u64, atomic_stripes_ptr: u64) = "wcombase_set_host"
+    fn wcombase_create() -> u64 = "wcombase_create"
+    fn wcombase_export_count(h: u64) -> u32 = "wcombase_export_count"
+    fn wcombase_get_export(h: u64, idx: u32, mut out_rec: port_wave_abi.WaveExportRec, @ptr mut str_buf: [u8], str_cap: u32) -> i32 = "wcombase_get_export"
+    fn wcombase_contains_va(h: u64, va: u64) -> u32 = "wcombase_contains_va"
+    fn wcombase_dispatch(h: u64, req: port_wave_abi.WaveCallReq, mut reply: port_wave_abi.WaveCallReply) -> i32 = "wcombase_dispatch"
+    fn wcombase_destroy(h: u64) = "wcombase_destroy"
+    fn wwinstor_thread_enter() -> i32 = "wwinstor_thread_enter"
+    fn wwinstor_thread_leave() = "wwinstor_thread_leave"
+    fn wwinstor_last_trap_code() -> i32 = "wwinstor_last_trap_code"
+    fn wwinstor_probe_bounds(mut out_begin: u64, mut out_end: u64) = "wwinstor_probe_bounds"
+    fn wwinstor_set_host(fn_ptr: u64, subpage_flag_ptr: u64, atomic_stripes_ptr: u64) = "wwinstor_set_host"
+    fn wwinstor_create() -> u64 = "wwinstor_create"
+    fn wwinstor_export_count(h: u64) -> u32 = "wwinstor_export_count"
+    fn wwinstor_get_export(h: u64, idx: u32, mut out_rec: port_wave_abi.WaveExportRec, @ptr mut str_buf: [u8], str_cap: u32) -> i32 = "wwinstor_get_export"
+    fn wwinstor_contains_va(h: u64, va: u64) -> u32 = "wwinstor_contains_va"
+    fn wwinstor_dispatch(h: u64, req: port_wave_abi.WaveCallReq, mut reply: port_wave_abi.WaveCallReply) -> i32 = "wwinstor_dispatch"
+    fn wwinstor_destroy(h: u64) = "wwinstor_destroy"
+    fn wmf_thread_enter() -> i32 = "wmf_thread_enter"
+    fn wmf_thread_leave() = "wmf_thread_leave"
+    fn wmf_last_trap_code() -> i32 = "wmf_last_trap_code"
+    fn wmf_probe_bounds(mut out_begin: u64, mut out_end: u64) = "wmf_probe_bounds"
+    fn wmf_set_host(fn_ptr: u64, subpage_flag_ptr: u64, atomic_stripes_ptr: u64) = "wmf_set_host"
+    fn wmf_create() -> u64 = "wmf_create"
+    fn wmf_export_count(h: u64) -> u32 = "wmf_export_count"
+    fn wmf_get_export(h: u64, idx: u32, mut out_rec: port_wave_abi.WaveExportRec, @ptr mut str_buf: [u8], str_cap: u32) -> i32 = "wmf_get_export"
+    fn wmf_contains_va(h: u64, va: u64) -> u32 = "wmf_contains_va"
+    fn wmf_dispatch(h: u64, req: port_wave_abi.WaveCallReq, mut reply: port_wave_abi.WaveCallReply) -> i32 = "wmf_dispatch"
+    fn wmf_destroy(h: u64) = "wmf_destroy"
+    fn wcodecs_thread_enter() -> i32 = "wcodecs_thread_enter"
+    fn wcodecs_thread_leave() = "wcodecs_thread_leave"
+    fn wcodecs_last_trap_code() -> i32 = "wcodecs_last_trap_code"
+    fn wcodecs_probe_bounds(mut out_begin: u64, mut out_end: u64) = "wcodecs_probe_bounds"
+    fn wcodecs_set_host(fn_ptr: u64, subpage_flag_ptr: u64, atomic_stripes_ptr: u64) = "wcodecs_set_host"
+    fn wcodecs_create() -> u64 = "wcodecs_create"
+    fn wcodecs_export_count(h: u64) -> u32 = "wcodecs_export_count"
+    fn wcodecs_get_export(h: u64, idx: u32, mut out_rec: port_wave_abi.WaveExportRec, @ptr mut str_buf: [u8], str_cap: u32) -> i32 = "wcodecs_get_export"
+    fn wcodecs_contains_va(h: u64, va: u64) -> u32 = "wcodecs_contains_va"
+    fn wcodecs_dispatch(h: u64, req: port_wave_abi.WaveCallReq, mut reply: port_wave_abi.WaveCallReply) -> i32 = "wcodecs_dispatch"
+    fn wcodecs_destroy(h: u64) = "wcodecs_destroy"
+    fn waudio_thread_enter() -> i32 = "waudio_thread_enter"
+    fn waudio_thread_leave() = "waudio_thread_leave"
+    fn waudio_last_trap_code() -> i32 = "waudio_last_trap_code"
+    fn waudio_probe_bounds(mut out_begin: u64, mut out_end: u64) = "waudio_probe_bounds"
+    fn waudio_set_host(fn_ptr: u64, subpage_flag_ptr: u64, atomic_stripes_ptr: u64) = "waudio_set_host"
+    fn waudio_create() -> u64 = "waudio_create"
+    fn waudio_export_count(h: u64) -> u32 = "waudio_export_count"
+    fn waudio_get_export(h: u64, idx: u32, mut out_rec: port_wave_abi.WaveExportRec, @ptr mut str_buf: [u8], str_cap: u32) -> i32 = "waudio_get_export"
+    fn waudio_contains_va(h: u64, va: u64) -> u32 = "waudio_contains_va"
+    fn waudio_dispatch(h: u64, req: port_wave_abi.WaveCallReq, mut reply: port_wave_abi.WaveCallReply) -> i32 = "waudio_dispatch"
+    fn waudio_destroy(h: u64) = "waudio_destroy"
+    fn wgfx_thread_enter() -> i32 = "wgfx_thread_enter"
+    fn wgfx_thread_leave() = "wgfx_thread_leave"
+    fn wgfx_last_trap_code() -> i32 = "wgfx_last_trap_code"
+    fn wgfx_probe_bounds(mut out_begin: u64, mut out_end: u64) = "wgfx_probe_bounds"
+    fn wgfx_set_host(fn_ptr: u64, subpage_flag_ptr: u64, atomic_stripes_ptr: u64) = "wgfx_set_host"
+    fn wgfx_create() -> u64 = "wgfx_create"
+    fn wgfx_export_count(h: u64) -> u32 = "wgfx_export_count"
+    fn wgfx_get_export(h: u64, idx: u32, mut out_rec: port_wave_abi.WaveExportRec, @ptr mut str_buf: [u8], str_cap: u32) -> i32 = "wgfx_get_export"
+    fn wgfx_contains_va(h: u64, va: u64) -> u32 = "wgfx_contains_va"
+    fn wgfx_dispatch(h: u64, req: port_wave_abi.WaveCallReq, mut reply: port_wave_abi.WaveCallReply) -> i32 = "wgfx_dispatch"
+    fn wgfx_destroy(h: u64) = "wgfx_destroy"
+    fn wnet_thread_enter() -> i32 = "wnet_thread_enter"
+    fn wnet_thread_leave() = "wnet_thread_leave"
+    fn wnet_last_trap_code() -> i32 = "wnet_last_trap_code"
+    fn wnet_probe_bounds(mut out_begin: u64, mut out_end: u64) = "wnet_probe_bounds"
+    fn wnet_set_host(fn_ptr: u64, subpage_flag_ptr: u64, atomic_stripes_ptr: u64) = "wnet_set_host"
+    fn wnet_create() -> u64 = "wnet_create"
+    fn wnet_export_count(h: u64) -> u32 = "wnet_export_count"
+    fn wnet_get_export(h: u64, idx: u32, mut out_rec: port_wave_abi.WaveExportRec, @ptr mut str_buf: [u8], str_cap: u32) -> i32 = "wnet_get_export"
+    fn wnet_contains_va(h: u64, va: u64) -> u32 = "wnet_contains_va"
+    fn wnet_dispatch(h: u64, req: port_wave_abi.WaveCallReq, mut reply: port_wave_abi.WaveCallReply) -> i32 = "wnet_dispatch"
+    fn wnet_destroy(h: u64) = "wnet_destroy"
+    fn wnetras_thread_enter() -> i32 = "wnetras_thread_enter"
+    fn wnetras_thread_leave() = "wnetras_thread_leave"
+    fn wnetras_last_trap_code() -> i32 = "wnetras_last_trap_code"
+    fn wnetras_probe_bounds(mut out_begin: u64, mut out_end: u64) = "wnetras_probe_bounds"
+    fn wnetras_set_host(fn_ptr: u64, subpage_flag_ptr: u64, atomic_stripes_ptr: u64) = "wnetras_set_host"
+    fn wnetras_create() -> u64 = "wnetras_create"
+    fn wnetras_export_count(h: u64) -> u32 = "wnetras_export_count"
+    fn wnetras_get_export(h: u64, idx: u32, mut out_rec: port_wave_abi.WaveExportRec, @ptr mut str_buf: [u8], str_cap: u32) -> i32 = "wnetras_get_export"
+    fn wnetras_contains_va(h: u64, va: u64) -> u32 = "wnetras_contains_va"
+    fn wnetras_dispatch(h: u64, req: port_wave_abi.WaveCallReq, mut reply: port_wave_abi.WaveCallReply) -> i32 = "wnetras_dispatch"
+    fn wnetras_destroy(h: u64) = "wnetras_destroy"
+    fn wdotnet_thread_enter() -> i32 = "wdotnet_thread_enter"
+    fn wdotnet_thread_leave() = "wdotnet_thread_leave"
+    fn wdotnet_last_trap_code() -> i32 = "wdotnet_last_trap_code"
+    fn wdotnet_probe_bounds(mut out_begin: u64, mut out_end: u64) = "wdotnet_probe_bounds"
+    fn wdotnet_set_host(fn_ptr: u64, subpage_flag_ptr: u64, atomic_stripes_ptr: u64) = "wdotnet_set_host"
+    fn wdotnet_create() -> u64 = "wdotnet_create"
+    fn wdotnet_export_count(h: u64) -> u32 = "wdotnet_export_count"
+    fn wdotnet_get_export(h: u64, idx: u32, mut out_rec: port_wave_abi.WaveExportRec, @ptr mut str_buf: [u8], str_cap: u32) -> i32 = "wdotnet_get_export"
+    fn wdotnet_contains_va(h: u64, va: u64) -> u32 = "wdotnet_contains_va"
+    fn wdotnet_dispatch(h: u64, req: port_wave_abi.WaveCallReq, mut reply: port_wave_abi.WaveCallReply) -> i32 = "wdotnet_dispatch"
+    fn wdotnet_destroy(h: u64) = "wdotnet_destroy"
+    fn wdata_thread_enter() -> i32 = "wdata_thread_enter"
+    fn wdata_thread_leave() = "wdata_thread_leave"
+    fn wdata_last_trap_code() -> i32 = "wdata_last_trap_code"
+    fn wdata_probe_bounds(mut out_begin: u64, mut out_end: u64) = "wdata_probe_bounds"
+    fn wdata_set_host(fn_ptr: u64, subpage_flag_ptr: u64, atomic_stripes_ptr: u64) = "wdata_set_host"
+    fn wdata_create() -> u64 = "wdata_create"
+    fn wdata_export_count(h: u64) -> u32 = "wdata_export_count"
+    fn wdata_get_export(h: u64, idx: u32, mut out_rec: port_wave_abi.WaveExportRec, @ptr mut str_buf: [u8], str_cap: u32) -> i32 = "wdata_get_export"
+    fn wdata_contains_va(h: u64, va: u64) -> u32 = "wdata_contains_va"
+    fn wdata_dispatch(h: u64, req: port_wave_abi.WaveCallReq, mut reply: port_wave_abi.WaveCallReply) -> i32 = "wdata_dispatch"
+    fn wdata_destroy(h: u64) = "wdata_destroy"
+    fn wdiag_thread_enter() -> i32 = "wdiag_thread_enter"
+    fn wdiag_thread_leave() = "wdiag_thread_leave"
+    fn wdiag_last_trap_code() -> i32 = "wdiag_last_trap_code"
+    fn wdiag_probe_bounds(mut out_begin: u64, mut out_end: u64) = "wdiag_probe_bounds"
+    fn wdiag_set_host(fn_ptr: u64, subpage_flag_ptr: u64, atomic_stripes_ptr: u64) = "wdiag_set_host"
+    fn wdiag_create() -> u64 = "wdiag_create"
+    fn wdiag_export_count(h: u64) -> u32 = "wdiag_export_count"
+    fn wdiag_get_export(h: u64, idx: u32, mut out_rec: port_wave_abi.WaveExportRec, @ptr mut str_buf: [u8], str_cap: u32) -> i32 = "wdiag_get_export"
+    fn wdiag_contains_va(h: u64, va: u64) -> u32 = "wdiag_contains_va"
+    fn wdiag_dispatch(h: u64, req: port_wave_abi.WaveCallReq, mut reply: port_wave_abi.WaveCallReply) -> i32 = "wdiag_dispatch"
+    fn wdiag_destroy(h: u64) = "wdiag_destroy"
+    fn wsysadmin_thread_enter() -> i32 = "wsysadmin_thread_enter"
+    fn wsysadmin_thread_leave() = "wsysadmin_thread_leave"
+    fn wsysadmin_last_trap_code() -> i32 = "wsysadmin_last_trap_code"
+    fn wsysadmin_probe_bounds(mut out_begin: u64, mut out_end: u64) = "wsysadmin_probe_bounds"
+    fn wsysadmin_set_host(fn_ptr: u64, subpage_flag_ptr: u64, atomic_stripes_ptr: u64) = "wsysadmin_set_host"
+    fn wsysadmin_create() -> u64 = "wsysadmin_create"
+    fn wsysadmin_export_count(h: u64) -> u32 = "wsysadmin_export_count"
+    fn wsysadmin_get_export(h: u64, idx: u32, mut out_rec: port_wave_abi.WaveExportRec, @ptr mut str_buf: [u8], str_cap: u32) -> i32 = "wsysadmin_get_export"
+    fn wsysadmin_contains_va(h: u64, va: u64) -> u32 = "wsysadmin_contains_va"
+    fn wsysadmin_dispatch(h: u64, req: port_wave_abi.WaveCallReq, mut reply: port_wave_abi.WaveCallReply) -> i32 = "wsysadmin_dispatch"
+    fn wsysadmin_destroy(h: u64) = "wsysadmin_destroy"
+}
+
+priv fn w45_shard_name(sid: u8) -> str {
+    match sid {
+        0u8 => "wkernel"
+        1u8 => "wntdll"
+        2u8 => "wuser32"
+        3u8 => "wwin32u"
+        4u8 => "wgdid2d"
+        5u8 => "wshell"
+        6u8 => "wole"
+        7u8 => "wcombase"
+        8u8 => "wwinstor"
+        9u8 => "wmf"
+        10u8 => "wcodecs"
+        11u8 => "waudio"
+        12u8 => "wgfx"
+        13u8 => "wnet"
+        14u8 => "wnetras"
+        15u8 => "wdotnet"
+        16u8 => "wdata"
+        17u8 => "wdiag"
+        18u8 => "wsysadmin"
+        _ => "wshard?"
+    }
+}
+
+priv fn w45_thread_enter_raw(sid: u8) -> i32 needs { WaveShardFfi } {
+    match sid {
+        0u8 => WaveShardFfi.wkernel_thread_enter()
+        1u8 => WaveShardFfi.wntdll_thread_enter()
+        2u8 => WaveShardFfi.wuser32_thread_enter()
+        3u8 => WaveShardFfi.wwin32u_thread_enter()
+        4u8 => WaveShardFfi.wgdid2d_thread_enter()
+        5u8 => WaveShardFfi.wshell_thread_enter()
+        6u8 => WaveShardFfi.wole_thread_enter()
+        7u8 => WaveShardFfi.wcombase_thread_enter()
+        8u8 => WaveShardFfi.wwinstor_thread_enter()
+        9u8 => WaveShardFfi.wmf_thread_enter()
+        10u8 => WaveShardFfi.wcodecs_thread_enter()
+        11u8 => WaveShardFfi.waudio_thread_enter()
+        12u8 => WaveShardFfi.wgfx_thread_enter()
+        13u8 => WaveShardFfi.wnet_thread_enter()
+        14u8 => WaveShardFfi.wnetras_thread_enter()
+        15u8 => WaveShardFfi.wdotnet_thread_enter()
+        16u8 => WaveShardFfi.wdata_thread_enter()
+        17u8 => WaveShardFfi.wdiag_thread_enter()
+        18u8 => WaveShardFfi.wsysadmin_thread_enter()
+        _ => -1i32
+    }
+}
+
+priv fn w45_thread_leave_raw(sid: u8) needs { WaveShardFfi } {
+    match sid {
+        0u8 => WaveShardFfi.wkernel_thread_leave()
+        1u8 => WaveShardFfi.wntdll_thread_leave()
+        2u8 => WaveShardFfi.wuser32_thread_leave()
+        3u8 => WaveShardFfi.wwin32u_thread_leave()
+        4u8 => WaveShardFfi.wgdid2d_thread_leave()
+        5u8 => WaveShardFfi.wshell_thread_leave()
+        6u8 => WaveShardFfi.wole_thread_leave()
+        7u8 => WaveShardFfi.wcombase_thread_leave()
+        8u8 => WaveShardFfi.wwinstor_thread_leave()
+        9u8 => WaveShardFfi.wmf_thread_leave()
+        10u8 => WaveShardFfi.wcodecs_thread_leave()
+        11u8 => WaveShardFfi.waudio_thread_leave()
+        12u8 => WaveShardFfi.wgfx_thread_leave()
+        13u8 => WaveShardFfi.wnet_thread_leave()
+        14u8 => WaveShardFfi.wnetras_thread_leave()
+        15u8 => WaveShardFfi.wdotnet_thread_leave()
+        16u8 => WaveShardFfi.wdata_thread_leave()
+        17u8 => WaveShardFfi.wdiag_thread_leave()
+        18u8 => WaveShardFfi.wsysadmin_thread_leave()
+        _ => {}
+    }
+}
+
+priv fn w45_last_trap_code_raw(sid: u8) -> i32 needs { WaveShardFfi } {
+    match sid {
+        0u8 => WaveShardFfi.wkernel_last_trap_code()
+        1u8 => WaveShardFfi.wntdll_last_trap_code()
+        2u8 => WaveShardFfi.wuser32_last_trap_code()
+        3u8 => WaveShardFfi.wwin32u_last_trap_code()
+        4u8 => WaveShardFfi.wgdid2d_last_trap_code()
+        5u8 => WaveShardFfi.wshell_last_trap_code()
+        6u8 => WaveShardFfi.wole_last_trap_code()
+        7u8 => WaveShardFfi.wcombase_last_trap_code()
+        8u8 => WaveShardFfi.wwinstor_last_trap_code()
+        9u8 => WaveShardFfi.wmf_last_trap_code()
+        10u8 => WaveShardFfi.wcodecs_last_trap_code()
+        11u8 => WaveShardFfi.waudio_last_trap_code()
+        12u8 => WaveShardFfi.wgfx_last_trap_code()
+        13u8 => WaveShardFfi.wnet_last_trap_code()
+        14u8 => WaveShardFfi.wnetras_last_trap_code()
+        15u8 => WaveShardFfi.wdotnet_last_trap_code()
+        16u8 => WaveShardFfi.wdata_last_trap_code()
+        17u8 => WaveShardFfi.wdiag_last_trap_code()
+        18u8 => WaveShardFfi.wsysadmin_last_trap_code()
+        _ => -1i32
+    }
+}
+
+priv fn w45_probe_bounds_raw(sid: u8, mut b: u64, mut e: u64) needs { WaveShardFfi } {
+    match sid {
+        0u8 => WaveShardFfi.wkernel_probe_bounds(mut b, mut e)
+        1u8 => WaveShardFfi.wntdll_probe_bounds(mut b, mut e)
+        2u8 => WaveShardFfi.wuser32_probe_bounds(mut b, mut e)
+        3u8 => WaveShardFfi.wwin32u_probe_bounds(mut b, mut e)
+        4u8 => WaveShardFfi.wgdid2d_probe_bounds(mut b, mut e)
+        5u8 => WaveShardFfi.wshell_probe_bounds(mut b, mut e)
+        6u8 => WaveShardFfi.wole_probe_bounds(mut b, mut e)
+        7u8 => WaveShardFfi.wcombase_probe_bounds(mut b, mut e)
+        8u8 => WaveShardFfi.wwinstor_probe_bounds(mut b, mut e)
+        9u8 => WaveShardFfi.wmf_probe_bounds(mut b, mut e)
+        10u8 => WaveShardFfi.wcodecs_probe_bounds(mut b, mut e)
+        11u8 => WaveShardFfi.waudio_probe_bounds(mut b, mut e)
+        12u8 => WaveShardFfi.wgfx_probe_bounds(mut b, mut e)
+        13u8 => WaveShardFfi.wnet_probe_bounds(mut b, mut e)
+        14u8 => WaveShardFfi.wnetras_probe_bounds(mut b, mut e)
+        15u8 => WaveShardFfi.wdotnet_probe_bounds(mut b, mut e)
+        16u8 => WaveShardFfi.wdata_probe_bounds(mut b, mut e)
+        17u8 => WaveShardFfi.wdiag_probe_bounds(mut b, mut e)
+        18u8 => WaveShardFfi.wsysadmin_probe_bounds(mut b, mut e)
+        _ => {}
+    }
+}
+
+priv fn w45_set_host_raw(sid: u8, cb: u64, sf: u64, st: u64) needs { WaveShardFfi } {
+    match sid {
+        0u8 => WaveShardFfi.wkernel_set_host(cb, sf, st)
+        1u8 => WaveShardFfi.wntdll_set_host(cb, sf, st)
+        2u8 => WaveShardFfi.wuser32_set_host(cb, sf, st)
+        3u8 => WaveShardFfi.wwin32u_set_host(cb, sf, st)
+        4u8 => WaveShardFfi.wgdid2d_set_host(cb, sf, st)
+        5u8 => WaveShardFfi.wshell_set_host(cb, sf, st)
+        6u8 => WaveShardFfi.wole_set_host(cb, sf, st)
+        7u8 => WaveShardFfi.wcombase_set_host(cb, sf, st)
+        8u8 => WaveShardFfi.wwinstor_set_host(cb, sf, st)
+        9u8 => WaveShardFfi.wmf_set_host(cb, sf, st)
+        10u8 => WaveShardFfi.wcodecs_set_host(cb, sf, st)
+        11u8 => WaveShardFfi.waudio_set_host(cb, sf, st)
+        12u8 => WaveShardFfi.wgfx_set_host(cb, sf, st)
+        13u8 => WaveShardFfi.wnet_set_host(cb, sf, st)
+        14u8 => WaveShardFfi.wnetras_set_host(cb, sf, st)
+        15u8 => WaveShardFfi.wdotnet_set_host(cb, sf, st)
+        16u8 => WaveShardFfi.wdata_set_host(cb, sf, st)
+        17u8 => WaveShardFfi.wdiag_set_host(cb, sf, st)
+        18u8 => WaveShardFfi.wsysadmin_set_host(cb, sf, st)
+        _ => {}
+    }
+}
+
+priv fn w45_create_in_session(sid: u8) -> u64 needs { WaveShardFfi } {
+    match sid {
+        0u8 => WaveShardFfi.wkernel_create()
+        1u8 => WaveShardFfi.wntdll_create()
+        2u8 => WaveShardFfi.wuser32_create()
+        3u8 => WaveShardFfi.wwin32u_create()
+        4u8 => WaveShardFfi.wgdid2d_create()
+        5u8 => WaveShardFfi.wshell_create()
+        6u8 => WaveShardFfi.wole_create()
+        7u8 => WaveShardFfi.wcombase_create()
+        8u8 => WaveShardFfi.wwinstor_create()
+        9u8 => WaveShardFfi.wmf_create()
+        10u8 => WaveShardFfi.wcodecs_create()
+        11u8 => WaveShardFfi.waudio_create()
+        12u8 => WaveShardFfi.wgfx_create()
+        13u8 => WaveShardFfi.wnet_create()
+        14u8 => WaveShardFfi.wnetras_create()
+        15u8 => WaveShardFfi.wdotnet_create()
+        16u8 => WaveShardFfi.wdata_create()
+        17u8 => WaveShardFfi.wdiag_create()
+        18u8 => WaveShardFfi.wsysadmin_create()
+        _ => 0u64
+    }
+}
+
+priv fn w45_export_count_in_session(sid: u8, h: u64) -> u32 needs { WaveShardFfi } {
+    match sid {
+        0u8 => WaveShardFfi.wkernel_export_count(h)
+        1u8 => WaveShardFfi.wntdll_export_count(h)
+        2u8 => WaveShardFfi.wuser32_export_count(h)
+        3u8 => WaveShardFfi.wwin32u_export_count(h)
+        4u8 => WaveShardFfi.wgdid2d_export_count(h)
+        5u8 => WaveShardFfi.wshell_export_count(h)
+        6u8 => WaveShardFfi.wole_export_count(h)
+        7u8 => WaveShardFfi.wcombase_export_count(h)
+        8u8 => WaveShardFfi.wwinstor_export_count(h)
+        9u8 => WaveShardFfi.wmf_export_count(h)
+        10u8 => WaveShardFfi.wcodecs_export_count(h)
+        11u8 => WaveShardFfi.waudio_export_count(h)
+        12u8 => WaveShardFfi.wgfx_export_count(h)
+        13u8 => WaveShardFfi.wnet_export_count(h)
+        14u8 => WaveShardFfi.wnetras_export_count(h)
+        15u8 => WaveShardFfi.wdotnet_export_count(h)
+        16u8 => WaveShardFfi.wdata_export_count(h)
+        17u8 => WaveShardFfi.wdiag_export_count(h)
+        18u8 => WaveShardFfi.wsysadmin_export_count(h)
+        _ => 0u32
+    }
+}
+
+priv fn w45_get_export_in_session(sid: u8, h: u64, idx: u32, mut rec: port_wave_abi.WaveExportRec, mut str_buf: [u8], cap: u32) -> i32 needs { WaveShardFfi } {
+    match sid {
+        0u8 => WaveShardFfi.wkernel_get_export(h, idx, mut rec, mut str_buf, cap)
+        1u8 => WaveShardFfi.wntdll_get_export(h, idx, mut rec, mut str_buf, cap)
+        2u8 => WaveShardFfi.wuser32_get_export(h, idx, mut rec, mut str_buf, cap)
+        3u8 => WaveShardFfi.wwin32u_get_export(h, idx, mut rec, mut str_buf, cap)
+        4u8 => WaveShardFfi.wgdid2d_get_export(h, idx, mut rec, mut str_buf, cap)
+        5u8 => WaveShardFfi.wshell_get_export(h, idx, mut rec, mut str_buf, cap)
+        6u8 => WaveShardFfi.wole_get_export(h, idx, mut rec, mut str_buf, cap)
+        7u8 => WaveShardFfi.wcombase_get_export(h, idx, mut rec, mut str_buf, cap)
+        8u8 => WaveShardFfi.wwinstor_get_export(h, idx, mut rec, mut str_buf, cap)
+        9u8 => WaveShardFfi.wmf_get_export(h, idx, mut rec, mut str_buf, cap)
+        10u8 => WaveShardFfi.wcodecs_get_export(h, idx, mut rec, mut str_buf, cap)
+        11u8 => WaveShardFfi.waudio_get_export(h, idx, mut rec, mut str_buf, cap)
+        12u8 => WaveShardFfi.wgfx_get_export(h, idx, mut rec, mut str_buf, cap)
+        13u8 => WaveShardFfi.wnet_get_export(h, idx, mut rec, mut str_buf, cap)
+        14u8 => WaveShardFfi.wnetras_get_export(h, idx, mut rec, mut str_buf, cap)
+        15u8 => WaveShardFfi.wdotnet_get_export(h, idx, mut rec, mut str_buf, cap)
+        16u8 => WaveShardFfi.wdata_get_export(h, idx, mut rec, mut str_buf, cap)
+        17u8 => WaveShardFfi.wdiag_get_export(h, idx, mut rec, mut str_buf, cap)
+        18u8 => WaveShardFfi.wsysadmin_get_export(h, idx, mut rec, mut str_buf, cap)
+        _ => -1i32
+    }
+}
+
+priv fn w45_contains_va_in_session(sid: u8, h: u64, va: u64) -> u32 needs { WaveShardFfi } {
+    match sid {
+        0u8 => WaveShardFfi.wkernel_contains_va(h, va)
+        1u8 => WaveShardFfi.wntdll_contains_va(h, va)
+        2u8 => WaveShardFfi.wuser32_contains_va(h, va)
+        3u8 => WaveShardFfi.wwin32u_contains_va(h, va)
+        4u8 => WaveShardFfi.wgdid2d_contains_va(h, va)
+        5u8 => WaveShardFfi.wshell_contains_va(h, va)
+        6u8 => WaveShardFfi.wole_contains_va(h, va)
+        7u8 => WaveShardFfi.wcombase_contains_va(h, va)
+        8u8 => WaveShardFfi.wwinstor_contains_va(h, va)
+        9u8 => WaveShardFfi.wmf_contains_va(h, va)
+        10u8 => WaveShardFfi.wcodecs_contains_va(h, va)
+        11u8 => WaveShardFfi.waudio_contains_va(h, va)
+        12u8 => WaveShardFfi.wgfx_contains_va(h, va)
+        13u8 => WaveShardFfi.wnet_contains_va(h, va)
+        14u8 => WaveShardFfi.wnetras_contains_va(h, va)
+        15u8 => WaveShardFfi.wdotnet_contains_va(h, va)
+        16u8 => WaveShardFfi.wdata_contains_va(h, va)
+        17u8 => WaveShardFfi.wdiag_contains_va(h, va)
+        18u8 => WaveShardFfi.wsysadmin_contains_va(h, va)
+        _ => 0u32
+    }
+}
+
+priv fn w45_dispatch_in_session(sid: u8, h: u64, req: port_wave_abi.WaveCallReq, mut reply: port_wave_abi.WaveCallReply) -> i32 needs { WaveShardFfi } {
+    match sid {
+        0u8 => WaveShardFfi.wkernel_dispatch(h, req, mut reply)
+        1u8 => WaveShardFfi.wntdll_dispatch(h, req, mut reply)
+        2u8 => WaveShardFfi.wuser32_dispatch(h, req, mut reply)
+        3u8 => WaveShardFfi.wwin32u_dispatch(h, req, mut reply)
+        4u8 => WaveShardFfi.wgdid2d_dispatch(h, req, mut reply)
+        5u8 => WaveShardFfi.wshell_dispatch(h, req, mut reply)
+        6u8 => WaveShardFfi.wole_dispatch(h, req, mut reply)
+        7u8 => WaveShardFfi.wcombase_dispatch(h, req, mut reply)
+        8u8 => WaveShardFfi.wwinstor_dispatch(h, req, mut reply)
+        9u8 => WaveShardFfi.wmf_dispatch(h, req, mut reply)
+        10u8 => WaveShardFfi.wcodecs_dispatch(h, req, mut reply)
+        11u8 => WaveShardFfi.waudio_dispatch(h, req, mut reply)
+        12u8 => WaveShardFfi.wgfx_dispatch(h, req, mut reply)
+        13u8 => WaveShardFfi.wnet_dispatch(h, req, mut reply)
+        14u8 => WaveShardFfi.wnetras_dispatch(h, req, mut reply)
+        15u8 => WaveShardFfi.wdotnet_dispatch(h, req, mut reply)
+        16u8 => WaveShardFfi.wdata_dispatch(h, req, mut reply)
+        17u8 => WaveShardFfi.wdiag_dispatch(h, req, mut reply)
+        18u8 => WaveShardFfi.wsysadmin_dispatch(h, req, mut reply)
+        _ => -1i32
+    }
+}
+
+priv fn w45_destroy_in_session(sid: u8, h: u64) needs { WaveShardFfi } {
+    match sid {
+        0u8 => WaveShardFfi.wkernel_destroy(h)
+        1u8 => WaveShardFfi.wntdll_destroy(h)
+        2u8 => WaveShardFfi.wuser32_destroy(h)
+        3u8 => WaveShardFfi.wwin32u_destroy(h)
+        4u8 => WaveShardFfi.wgdid2d_destroy(h)
+        5u8 => WaveShardFfi.wshell_destroy(h)
+        6u8 => WaveShardFfi.wole_destroy(h)
+        7u8 => WaveShardFfi.wcombase_destroy(h)
+        8u8 => WaveShardFfi.wwinstor_destroy(h)
+        9u8 => WaveShardFfi.wmf_destroy(h)
+        10u8 => WaveShardFfi.wcodecs_destroy(h)
+        11u8 => WaveShardFfi.waudio_destroy(h)
+        12u8 => WaveShardFfi.wgfx_destroy(h)
+        13u8 => WaveShardFfi.wnet_destroy(h)
+        14u8 => WaveShardFfi.wnetras_destroy(h)
+        15u8 => WaveShardFfi.wdotnet_destroy(h)
+        16u8 => WaveShardFfi.wdata_destroy(h)
+        17u8 => WaveShardFfi.wdiag_destroy(h)
+        18u8 => WaveShardFfi.wsysadmin_destroy(h)
+        _ => {}
+    }
+}

@@ -514,6 +514,8 @@ def render_register_blood(shard: dict) -> str:
             lines.append(_render_reg_call(p, ev))
             if p.get("post_reg") == "initialize_ndr_exports":
                 lines.append(f"    let _ = {p['mod']}.initialize_ndr_exports(mut e.{p['short']}[0], reg)")
+            for rfn in p.get("post_reg_replacements", []):
+                lines.append(f"    let _ = {p['mod']}.{rfn}(mut reg, {p['mod']}.DISPATCH_BASE, {p['mod']}.DISPATCH_STRIDE)")
         lines.extend(["    true", "}", ""])
 
         ae_mut = "mut " if ann_needs_mem else ""
@@ -591,6 +593,8 @@ def render_register_blood(shard: dict) -> str:
         lines.append("priv fn register_all(mut reg: win32_abi_core.DllRegistry) -> bool {")
         for p in pkgs:
             lines.append(_render_reg_call(p, None))
+            for rfn in p.get("post_reg_replacements", []):
+                lines.append(f"    let _ = {p['mod']}.{rfn}(mut reg, {p['mod']}.DISPATCH_BASE, {p['mod']}.DISPATCH_STRIDE)")
         lines.extend(
             [
                 "    true",
@@ -717,13 +721,15 @@ def render_dispatch_blood(shard: dict) -> str:
         pexc = p.get("pending_exc")
         nk = p["new_kind"]
         sc = slot_const(p)
+        gio = bool(p.get("needs_guest_io", False))
+        body_needs = f"port_guest_mem.GuestMemSys, {mod}.{host}" + (", win32_rt_base.GuestIo" if gio else "")
 
         lines.extend(
             [
                 f"priv fn dispatch_body_{sh}(",
                 f"    mut st: {mod}.{st},",
                 "    req: port_wave_abi.WaveCallReq,",
-                f") -> port_wave_abi.WaveCallReply needs {{ port_guest_mem.GuestMemSys, {mod}.{host} }} {{",
+                f") -> port_wave_abi.WaveCallReply needs {{ {body_needs} }} {{",
             ]
         )
         if pexc in ("rpcrt4_core", "rpcrt4_b"):
@@ -963,14 +969,19 @@ def render_dispatch_blood(shard: dict) -> str:
         lines.extend(["}", ""])
 
         # Slot claim/lazy-init/release wrapper
+        pkg_needs = [
+            "    port_guest_mem.GuestMemSys,",
+            "    port_wave_abi.WaveHostSys,",
+        ]
+        if gio:
+            pkg_needs.append("    win32_rt_base.GuestIo,")
         lines.extend(
             [
                 f"priv fn dispatch_pkg_{sh}(",
                 "    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,",
                 "    req: port_wave_abi.WaveCallReq,",
                 ") -> DispatchSlotOutcome needs {",
-                "    port_guest_mem.GuestMemSys,",
-                "    port_wave_abi.WaveHostSys,",
+                *pkg_needs,
                 "} {",
                 "    sh.with { tbl =>",
                 f"        match tbl.claim<Vec<{mod}.{st}>>({sc}, 0u64) {{",
@@ -1037,14 +1048,20 @@ def render_dispatch_blood(shard: dict) -> str:
             ]
         )
 
+    any_guest_io = any(p.get("needs_guest_io", False) for p in pkgs)
+    slot_needs = [
+        "    port_guest_mem.GuestMemSys,",
+        "    port_wave_abi.WaveHostSys,",
+    ]
+    if any_guest_io:
+        slot_needs.append("    win32_rt_base.GuestIo,")
     lines.extend(
         [
             "priv fn dispatch_by_slot(",
             "    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,",
             "    req: port_wave_abi.WaveCallReq,",
             ") -> DispatchSlotOutcome needs {",
-            "    port_guest_mem.GuestMemSys,",
-            "    port_wave_abi.WaveHostSys,",
+            *slot_needs,
             "} {",
             "    match slot_of(req.va) {",
         ]
@@ -1080,6 +1097,12 @@ def render_host_bridge_stub(shard: dict) -> str:
         mod = p["mod"]
         st = p["state_type"]
         host = p["host_service"]
+        br_needs = [
+            "    port_guest_mem.GuestMemSys,",
+            "    port_wave_abi.WaveHostSys,",
+        ]
+        if p.get("needs_guest_io", False):
+            br_needs.append("    win32_rt_base.GuestIo,")
         lines.extend(
             [
                 f"priv fn bridge_{sh}(",
@@ -1087,8 +1110,7 @@ def render_host_bridge_stub(shard: dict) -> str:
                 f"    mut st: {mod}.{st},",
                 "    req: port_wave_abi.WaveCallReq,",
                 ") -> port_wave_abi.WaveCallReply needs {",
-                "    port_guest_mem.GuestMemSys,",
-                "    port_wave_abi.WaveHostSys,",
+                *br_needs,
                 "} {",
                 f"    provide {{ {mod}.{host}.Unavailable }} {{",
                 f"        dispatch_body_{sh}(mut st, req)",

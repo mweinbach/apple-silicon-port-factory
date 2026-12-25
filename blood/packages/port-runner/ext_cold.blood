@@ -354,7 +354,7 @@ priv fn release_ext_sink(move s: std.sync.Sink<ExtCallReq>) {
     std.sync.Sink.release(move s)
 }
 
-priv service ExtDispatch default ExtDispatch.Empty {
+priv service ExtDispatch default ExtDispatchEmpty {
     fn call_ext_cold(
         target: DispatchTarget,
         rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
@@ -365,7 +365,7 @@ priv service ExtDispatch default ExtDispatch.Empty {
     fn free_crypt_extra(va: u64) -> bool
 }
 
-priv layer ExtDispatch.Empty: ExtDispatch {
+priv layer ExtDispatchEmpty: ExtDispatch {
     fn call_ext_cold(
         _target: DispatchTarget,
         _rcx: u64, _rdx: u64, _r8: u64, _r9: u64, _rsp: u64,
@@ -453,14 +453,30 @@ priv fn run_ext_server(
     move h: RunnerHandle,
     move ext: ExtHandle,
     move crt_heap: win32_crt.CrtHeap,
-    move w2_tx: std.sync.Sink<W2CallReq>,
+    move shards: ShardTableHandle,
     rx: std.sync.Channel<ExtCallReq>,
 ) needs { RunnerHostServices } {
     defer close_runner_handle(move h)
     defer close_ext_handle(move ext)
     defer crt_heap.destroy()
-    defer std.sync.Sink.release(move w2_tx)
+    defer close_w2_shard_handle(move shards)
     let (main_teb, main_sl, main_sb) = with_meta(h) { mut m => (m.teb_va, m.stack_limit, m.stack_base) }
+    let tl = new_thread_local_state(main_teb, main_sl, main_sb, true, next_call_count_shard(h))
+    defer close_thread_local_handle(move tl)
+    let wave_ctx_h = wave_host_ctx_create(make_wave_host_ctx(
+        share_runner_handle(h),
+        crt_heap.share(),
+        share_shard_table(shards),
+        empty_ext_sink_vec(),
+        share_thread_local(tl),
+        empty_jit_state_vec(),
+        false,
+    ))
+    thread_local_set_wave_ctx(tl, wave_ctx_h)
+    defer {
+        thread_local_set_wave_ctx(tl, 0u64)
+        wave_host_ctx_destroy(wave_ctx_h)
+    }
     provide {
         RunnerRuntimeClock,
         RunnerStdioSink,
@@ -473,9 +489,9 @@ priv fn run_ext_server(
         RunnerChainHooks(share_runner_handle(h)),
         x86_exec.JitRunner.Disabled,
         RunnerJitObsNone,
-        RunnerThreadLocalLive(new_thread_local_state(main_teb, main_sl, main_sb, true, next_call_count_shard(h))),
-        W2DispatchLive(std.sync.Sink.share(w2_tx)),
-        ExtDispatch.Empty,
+        RunnerThreadLocalLive(share_thread_local(tl)),
+        W2DispatchLive(share_shard_table(shards)),
+        ExtDispatchEmpty,
     } {
         loop {
             let req = match (try rx.recv()) {

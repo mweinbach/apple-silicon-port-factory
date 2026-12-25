@@ -105,9 +105,11 @@ pub layer RunnerFastExitNone: RunnerFastExit {
 }
 
 /// Anchors the internal `@c_fn("aspf_runner_burst")` trampoline passed to
-/// `port_signals.with_fault_trap`. Zero external C symbols or C sources.
+/// `port_signals.with_fault_trap` and `@c_fn("aspf_runner_wave_host")` installed
+/// into the 19 domain staticlib shards. Zero external C symbols or C sources.
 pub shareable extern service RunnerSyms {
     @c_symbol("aspf_runner_burst") fn burst() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_runner_wave_host") fn wave_host() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> i32>
 }
 
 /// Acyclic base host services required throughout `port-runner` execution.
@@ -116,11 +118,9 @@ pub bundle RunnerHostServices = {
     port_signals.SignalSyms,
     x86_jit_exec.JitExecSyms,
     x86_eh.EhCallbackSyms,
+    port_wave_abi.WaveHostSys,
     RunnerSyms,
-    Wave4Ffi,
-    Wave5aFfi,
-    Wave5bFfi,
-    Wave5cFfi,
+    WaveShardFfi,
     std.sys.Fs,
     std.sys.Clock,
     std.tasks.Tasks,
@@ -194,7 +194,7 @@ priv layer RunnerJitObsLive(move st: x86_jit_exec.JitExecState, aot_only: bool):
     }
 }
 
-priv linear struct ThreadLocalState {
+priv struct ThreadLocalState {
     teb_va: u64
     stack_limit: u64
     stack_base: u64
@@ -204,8 +204,13 @@ priv linear struct ThreadLocalState {
     has_jit: std.sync.Atomic<u32>
     teb_tls_reg: std.sync.Atomic<u64>
     thunk_gen: std.sync.Atomic<u64>
+    wave_ctx: std.sync.Atomic<u64>
     jit_slot: std.sync.Mutex<Vec<RunnerJitSlot>>
     thunk_cache: std.sync.Mutex<Map<u64, u64>>
+}
+
+priv linear struct ThreadLocalHandle {
+    inner: std.sync.Shared<ThreadLocalState>
 }
 
 priv fn new_thread_local_state(
@@ -214,8 +219,8 @@ priv fn new_thread_local_state(
     stack_base: u64,
     is_worker: bool,
     call_shard: u64,
-) -> ThreadLocalState {
-    ThreadLocalState {
+) -> ThreadLocalHandle {
+    let st = ThreadLocalState {
         teb_va
         stack_limit
         stack_base
@@ -225,19 +230,85 @@ priv fn new_thread_local_state(
         has_jit: std.sync.Atomic.new(0u32)
         teb_tls_reg: std.sync.Atomic.new(0u64)
         thunk_gen: std.sync.Atomic.new(0u64)
+        wave_ctx: std.sync.Atomic.new(0u64)
         jit_slot: std.sync.Mutex.new([])
         thunk_cache: std.sync.Mutex.new(Map.new())
     }
+    ThreadLocalHandle { inner: std.sync.Shared.new(move st) }
 }
 
 priv fn close_thread_local_state(move st: ThreadLocalState) {
     let ThreadLocalState {
         teb_va: _, stack_limit: _, stack_base: _, is_worker: _, call_shard: _,
-        active_rsp: _, has_jit: _, teb_tls_reg: _, thunk_gen: _,
+        active_rsp: _, has_jit: _, teb_tls_reg: _, thunk_gen: _, wave_ctx: _,
         jit_slot, thunk_cache,
     } = st
     let _ = std.sync.Mutex.into_inner(move thunk_cache)
     let _ = std.sync.Mutex.into_inner(move jit_slot)
+}
+
+priv fn share_thread_local(h: ThreadLocalHandle) -> ThreadLocalHandle {
+    ThreadLocalHandle { inner: std.sync.Shared.share(h.inner) }
+}
+
+priv fn close_thread_local_handle(move h: ThreadLocalHandle) {
+    let ThreadLocalHandle { inner } = h
+    std.sync.Shared.release_with(move inner) { move st => close_thread_local_state(move st) }
+}
+
+priv fn thread_local_frame(h: ThreadLocalHandle) -> ThreadFrame {
+    std.sync.Shared.with(h.inner) { st =>
+        ThreadFrame {
+            teb_va: st.teb_va
+            stack_limit: st.stack_limit
+            stack_base: st.stack_base
+            active_rsp: st.active_rsp.load(.Relaxed)
+            is_worker: st.is_worker
+        }
+    }
+}
+
+priv fn thread_local_set_wave_ctx(h: ThreadLocalHandle, ctx_h: u64) {
+    std.sync.Shared.with(h.inner) { st => st.wave_ctx.store(ctx_h, .Release) }
+}
+
+priv fn thread_local_get_wave_ctx(h: ThreadLocalHandle) -> u64 {
+    std.sync.Shared.with(h.inner) { st => st.wave_ctx.load(.Acquire) }
+}
+
+priv fn thread_local_take_jit(s: ThreadLocalState) -> Vec<RunnerJitSlot> {
+    let v: Vec<RunnerJitSlot> = s.jit_slot.with { mut slot =>
+        if slot.is_empty() { [] } else { std.mem.replace(mut slot, []) }
+    }
+    if !v.is_empty() {
+        s.has_jit.store(0u32, .Relaxed)
+    }
+    move v
+}
+
+priv fn thread_local_store_jit(s: ThreadLocalState, move slot: Vec<RunnerJitSlot>) {
+    let p = move slot
+    s.jit_slot.with { mut dst =>
+        dst = std.mem.replace(mut p, [])
+    }
+    s.has_jit.store(1u32, .Relaxed)
+}
+
+priv fn thread_local_lookup_thunk(s: ThreadLocalState, va: u64, gen: u64) -> u64 {
+    if s.thunk_gen.load(.Relaxed) != gen {
+        return 0u64
+    }
+    s.thunk_cache.with { mut m => m.lookup(va) ?? 0u64 }
+}
+
+priv fn thread_local_cache_thunk(s: ThreadLocalState, va: u64, resolved: u64, gen: u64) {
+    s.thunk_cache.with { mut m =>
+        if s.thunk_gen.load(.Relaxed) != gen {
+            m.clear()
+            s.thunk_gen.store(gen, .Relaxed)
+        }
+        m.insert(va, resolved)
+    }
 }
 
 /// Thread-scoped active frame, `RunnerJitSlot`, and IAT thunk cache so hot bursts
@@ -253,6 +324,7 @@ priv service RunnerThreadLocal default RunnerThreadLocalNone {
     fn get_teb_tls_registered() -> u64
     fn lookup_thunk(va: u64, gen: u64) -> u64
     fn cache_thunk(va: u64, resolved: u64, gen: u64)
+    fn get_wave_ctx() -> u64
 }
 
 priv layer RunnerThreadLocalNone: RunnerThreadLocal {
@@ -266,77 +338,60 @@ priv layer RunnerThreadLocalNone: RunnerThreadLocal {
     fn get_teb_tls_registered() -> u64 { 0u64 }
     fn lookup_thunk(_va: u64, _gen: u64) -> u64 { 0u64 }
     fn cache_thunk(_va: u64, _resolved: u64, _gen: u64) {}
+    fn get_wave_ctx() -> u64 { 0u64 }
 }
 
-priv layer RunnerThreadLocalLive(move st: ThreadLocalState): RunnerThreadLocal {
-    defer close_thread_local_state(move st)
+priv layer RunnerThreadLocalLive(move st: ThreadLocalHandle): RunnerThreadLocal {
+    defer close_thread_local_handle(move st)
 
     fn get_frame() -> Option<ThreadFrame> {
-        .Some(ThreadFrame {
-            teb_va: st.teb_va
-            stack_limit: st.stack_limit
-            stack_base: st.stack_base
-            active_rsp: st.active_rsp.load(.Relaxed)
-            is_worker: st.is_worker
-        })
+        .Some(thread_local_frame(st))
     }
 
     fn set_active_rsp(rsp: u64) -> bool {
-        st.active_rsp.store(rsp, .Relaxed)
+        std.sync.Shared.with(st.inner) { s => s.active_rsp.store(rsp, .Relaxed) }
         true
     }
 
     fn call_shard() -> u64 {
-        st.call_shard
+        std.sync.Shared.with(st.inner) { s => s.call_shard }
     }
 
     fn has_jit() -> Option<bool> {
-        .Some(st.has_jit.load(.Relaxed) != 0u32)
+        .Some(std.sync.Shared.with(st.inner) { s => s.has_jit.load(.Relaxed) != 0u32 })
     }
 
     fn take_jit() -> Option<Vec<RunnerJitSlot>> {
-        let got: Vec<RunnerJitSlot> = st.jit_slot.with { mut slot =>
-            if slot.is_empty() { [] } else { std.mem.replace(mut slot, []) }
-        }
-        if !got.is_empty() {
-            st.has_jit.store(0u32, .Relaxed)
-        }
-        .Some(move got)
+        .Some(std.sync.Shared.with(st.inner) { s => thread_local_take_jit(s) })
     }
 
     fn put_jit(move slot: Vec<RunnerJitSlot>) -> Vec<RunnerJitSlot> {
         let pending = move slot
-        st.jit_slot.with { mut dst =>
-            dst = std.mem.replace(mut pending, [])
+        std.sync.Shared.with(st.inner) { s =>
+            thread_local_store_jit(s, std.mem.replace(mut pending, []))
         }
-        st.has_jit.store(1u32, .Relaxed)
         []
     }
 
     fn set_teb_tls_registered(teb: u64) -> bool {
-        st.teb_tls_reg.store(teb, .Relaxed)
+        std.sync.Shared.with(st.inner) { s => s.teb_tls_reg.store(teb, .Relaxed) }
         true
     }
 
     fn get_teb_tls_registered() -> u64 {
-        st.teb_tls_reg.load(.Relaxed)
+        std.sync.Shared.with(st.inner) { s => s.teb_tls_reg.load(.Relaxed) }
     }
 
     fn lookup_thunk(va: u64, gen: u64) -> u64 {
-        if st.thunk_gen.load(.Relaxed) != gen {
-            return 0u64
-        }
-        st.thunk_cache.with { mut m => m.lookup(va) ?? 0u64 }
+        std.sync.Shared.with(st.inner) { s => thread_local_lookup_thunk(s, va, gen) }
     }
 
     fn cache_thunk(va: u64, resolved: u64, gen: u64) {
-        st.thunk_cache.with { mut m =>
-            if st.thunk_gen.load(.Relaxed) != gen {
-                m.clear()
-                st.thunk_gen.store(gen, .Relaxed)
-            }
-            m.insert(va, resolved)
-        }
+        std.sync.Shared.with(st.inner) { s => thread_local_cache_thunk(s, va, resolved, gen) }
+    }
+
+    fn get_wave_ctx() -> u64 {
+        thread_local_get_wave_ctx(st)
     }
 }
 
@@ -6384,7 +6439,9 @@ priv fn dispatch_host_call(
                 let .Some(cs) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_COM, ri_h.com) } else {
                     return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant com-shell" })
                 }
-                let hr = win32_com_shell.co_register_class_object(mut cs, rcx, rdx, u32_lo(r8), u32_lo(r9), lpdw)
+                let hr = provide { RunnerGuestIo(std.sync.Mutex.new(share_runner_handle(h))) } {
+                    win32_com_shell.co_register_class_object_with_io(mut cs, rcx, rdx, u32_lo(r8), u32_lo(r9), lpdw)
+                }
                 put_slot_with(h, SLOT_COM, move cs) { ri_h, sg_h => put_slot_staged(ri_h.com, sg_h) }
                 if hr == win32_abi_core.S_OK && rdx != 0u64 {
                     let _ = call_guest_com_method(h, rdx, 1u64, 0u64, 0u64, 0u64).is_ok()
@@ -6510,7 +6567,9 @@ priv fn dispatch_host_call(
                     let .Some(cs) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_COM, ri_h.com) } else {
                         return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant com-shell" })
                     }
-                    let outcome = win32_com_shell.dispatch_com_shell_by_id(mut cs, id, cs_args)
+                    let outcome = provide { RunnerGuestIo(std.sync.Mutex.new(share_runner_handle(h))) } {
+                        win32_com_shell.dispatch_com_shell_by_id_with_io(mut cs, id, cs_args)
+                    }
                     put_slot_with(h, SLOT_COM, move cs) { ri_h, sg_h => put_slot_staged(ri_h.com, sg_h) }
                     match outcome {
                         .Return(v) => .Continue { rax: v.to_u64() }
@@ -9868,7 +9927,7 @@ priv fn run_main_guest_body(
     handle: RunnerHandle,
     ext: ExtHandle,
     crt_heap: win32_crt.CrtHeap,
-    w2_tx: std.sync.Sink<W2CallReq>,
+    shards: ShardTableHandle,
     ext_tx: std.sync.Sink<ExtCallReq>,
     jit_enabled: bool,
     aot_only: bool,
@@ -9879,6 +9938,8 @@ priv fn run_main_guest_body(
     verbose: bool,
 ) -> (u8, str) needs { RunnerHostServices } {
     let main_stack_limit = with_meta(handle) { mut m => m.stack_limit }
+    let tl = new_thread_local_state(teb_va, main_stack_limit, stack_base, false, next_call_count_shard(handle))
+    defer close_thread_local_handle(move tl)
     provide {
         RunnerRuntimeClock,
         RunnerStdioSink,
@@ -9889,8 +9950,8 @@ priv fn run_main_guest_body(
         RunnerEventSignaler(handle.share()),
         RunnerComRegistry(handle.share()),
         RunnerChainHooks(handle.share()),
-        RunnerThreadLocalLive(new_thread_local_state(teb_va, main_stack_limit, stack_base, false, next_call_count_shard(handle))),
-        W2DispatchLive(std.sync.Sink.share(w2_tx)),
+        RunnerThreadLocalLive(share_thread_local(tl)),
+        W2DispatchLive(share_shard_table(shards)),
         ExtDispatchLive(std.sync.Sink.share(ext_tx)),
     } {
         if jit_enabled || aot_only {
@@ -9911,6 +9972,20 @@ priv fn run_main_guest_body(
             defer jit_obs.release()
             defer jit_obs.restore_host_fpcr()
             let jit_obs_arg = jit_obs.share()
+            let wave_ctx_h = wave_host_ctx_create(make_wave_host_ctx(
+                handle.share(),
+                crt_heap.share(),
+                share_shard_table(shards),
+                single_ext_sink_vec(ext_tx),
+                share_thread_local(tl),
+                single_jit_state_vec(jit_obs),
+                aot_only,
+            ))
+            thread_local_set_wave_ctx(tl, wave_ctx_h)
+            defer {
+                thread_local_set_wave_ctx(tl, 0u64)
+                wave_host_ctx_destroy(wave_ctx_h)
+            }
             provide {
                 x86_jit_exec.JitRunnerLiveTrapped(move jit_state),
                 RunnerJitObsLive(move jit_obs_arg, aot_only),
@@ -9941,6 +10016,20 @@ priv fn run_main_guest_body(
                 }
             }
         } else {
+            let wave_ctx_h = wave_host_ctx_create(make_wave_host_ctx(
+                handle.share(),
+                crt_heap.share(),
+                share_shard_table(shards),
+                single_ext_sink_vec(ext_tx),
+                share_thread_local(tl),
+                empty_jit_state_vec(),
+                false,
+            ))
+            thread_local_set_wave_ctx(tl, wave_ctx_h)
+            defer {
+                thread_local_set_wave_ctx(tl, 0u64)
+                wave_host_ctx_destroy(wave_ctx_h)
+            }
             provide { x86_exec.JitRunner.Disabled, RunnerJitObsNone } {
                 execute_mapped_guest(handle, ext, teb_va, stack_base, entry_va)
             }
@@ -10699,13 +10788,12 @@ priv fn run_config_inner(
         eff_cpus,
     )
     defer destroy_w1_init_bundle(mut w1_bundle)
-    let w2_bundle = create_and_register_w2(pa_range, mut mapper.registry)
+    let w2_bundle = empty_w2_init_bundle()
     defer destroy_w2_init_bundle(mut w2_bundle)
-    register_w3_exports(mut mapper.registry)
     init_and_register_w_direct(pa_range, mut mapper.registry, mut w2_bundle)
     if !init_and_register_w45(pa_range, mut mapper.registry, mut w2_bundle) {
         let _ = (try mapper.unload_all()).is_ok()
-        emit_stderr_line("error: failed to initialize W4-W5 wave shards")
+        emit_stderr_line("error: failed to initialize domain staticlib shards")
         return RunOutput.with_code(EXIT_ERROR, "wave shard init error")
     }
     let (forwards_rows, wine_rows, tsv_builtin_dlls) = load_registry_tsv_tables(mut mapper.registry, env.repo_root, verbose)
@@ -10746,10 +10834,9 @@ priv fn run_config_inner(
         fmode_va, byte_reverse_va, crt_data.view_of(), msvcp_data.view_of(), sdk_version_va, msvcp_opt.is_some(),
     )
     append_w1_mapper_exports(mut builtin_lists, mapper.registry, w1_bundle.data_entries.view_of(), pa_range)
-    append_w2_mapper_exports(mut builtin_lists, mapper.registry, w2_bundle.data_entries.view_of(), pa_range)
-    append_w3_mapper_exports(mut builtin_lists, mapper.registry, pa_range)
     append_w_direct_mapper_exports(mut builtin_lists, mapper.registry, w2_bundle.direct_data_entries.view_of(), pa_range)
-    append_w45_mapper_exports(mut builtin_lists, mapper.registry, w2_bundle.wave4, w2_bundle.wave5a, w2_bundle.wave5b, w2_bundle.wave5c, pa_range)
+    append_w45_mapper_exports(mut builtin_lists, mapper.registry, w2_bundle.shard_exports.view_of(), pa_range)
+    w2_bundle.shard_exports.clear()
     flush_builtin_export_lists(mut mapper, mut builtin_lists)
     let kuser_va = mapper.kuser_shared_data_va()
     let kuser_is_direct = mapper.kuser_is_direct()
@@ -11105,8 +11192,6 @@ priv fn run_config_inner(
         close_ext_handle(move ext_handle)
         handle.close()
     }
-    let w2_init_mu = std.sync.Mutex.new(std.mem.replace(mut w2_bundle, empty_w2_init_bundle()))
-    defer close_w2_init_mutex(move w2_init_mu)
     sync_mapper_artifacts(handle)
     let diag_st = make_diag_state(
         cfg,
@@ -11221,14 +11306,17 @@ priv fn run_config_inner(
     defer close_ext_handle_mutex(move spawner_ext_mu)
     let spawner_ch_mu = std.sync.Mutex.new(shared_crt_heap.share())
     defer close_crt_heap_mutex(move spawner_ch_mu)
-    let w2_ch: std.sync.Channel<W2CallReq> = std.sync.Channel.new(0u64)
-    let w2_tx = w2_ch.sink()
-    defer {
-        std.sync.Sink.close(w2_tx)
-        std.sync.Sink.release(move w2_tx)
+    let .Some(shard_table) = create_shard_table_from_bundle(mut w2_bundle) else {
+        close_and_drop_spawn_ch(move spawn_ch)
+        emit_stderr_line("error: shard handle table initialization failed")
+        return RunOutput.with_code(EXIT_ERROR, "shard table error")
     }
-    let spawner_w2_mu = std.sync.Mutex.new(std.sync.Sink.share(w2_tx))
-    defer close_w2_sink_mutex(move spawner_w2_mu)
+    defer {
+        destroy_all_shard_table(shard_table)
+        close_w2_shard_handle(move shard_table)
+    }
+    let spawner_shards_mu = std.sync.Mutex.new(share_shard_table(shard_table))
+    defer close_shard_table_mutex(move spawner_shards_mu)
     let ext_ch: std.sync.Channel<ExtCallReq> = std.sync.Channel.new(0u64)
     let ext_tx = ext_ch.sink()
     defer {
@@ -11244,24 +11332,20 @@ priv fn run_config_inner(
     let guest_done = std.sync.Shared.new_mutex(false)
     defer std.sync.Shared.release_mutex(move guest_done)
     let run_res = scope {
-            let w2_task = fork {
-                let srv_w2_init = w2_init_mu.with { mut inner => std.mem.replace(mut inner, empty_w2_init_bundle()) }
-                run_w2_server(move srv_w2_init, w2_ch)
-            }
             let ext_task = fork {
                 let eh = spawner_h_mu.with { inner => share_runner_handle(inner) }
                 let eext = spawner_ext_mu.with { inner => share_ext_handle(inner) }
                 let ech = spawner_ch_mu.with { inner => inner.share() }
-                let ew2 = spawner_w2_mu.with { inner => std.sync.Sink.share(inner) }
-                run_ext_server(move eh, move eext, move ech, move ew2, ext_ch)
+                let esh = spawner_shards_mu.with { inner => share_shard_table(inner) }
+                run_ext_server(move eh, move eext, move ech, move esh, ext_ch)
             }
             let spawner_task = fork {
                 let sh = spawner_h_mu.with { inner => share_runner_handle(inner) }
                 let sext = spawner_ext_mu.with { inner => share_ext_handle(inner) }
                 let sch = spawner_ch_mu.with { inner => inner.share() }
-                let sw2 = spawner_w2_mu.with { inner => std.sync.Sink.share(inner) }
+                let ssh = spawner_shards_mu.with { inner => share_shard_table(inner) }
                 let sext_tx = spawner_ext_tx_mu.with { inner => std.sync.Sink.share(inner) }
-                run_thread_spawner(move sh, move sext, move sch, move sw2, move sext_tx, spawn_ch)
+                run_thread_spawner(move sh, move sext, move sch, move ssh, move sext_tx, spawn_ch)
             }
             let main_res = if use_win_pump {
                 let guest_task = fork {
@@ -11272,8 +11356,8 @@ priv fn run_config_inner(
                     defer close_ext_handle(move gext)
                     let gch = spawner_ch_mu.with { inner => inner.share() }
                     defer gch.destroy()
-                    let gw2 = spawner_w2_mu.with { inner => std.sync.Sink.share(inner) }
-                    defer std.sync.Sink.release(move gw2)
+                    let gsh = spawner_shards_mu.with { inner => share_shard_table(inner) }
+                    defer close_w2_shard_handle(move gsh)
                     let gext_tx = spawner_ext_tx_mu.with { inner => std.sync.Sink.share(inner) }
                     defer std.sync.Sink.release(move gext_tx)
                     let _ = (try port_signals.install_altstack(0u64)).is_ok()
@@ -11285,7 +11369,7 @@ priv fn run_config_inner(
                         win32_rt_base.tls_set_teb(g_prev_teb)
                         win32_rt_base.tls_set_last_error(g_prev_err)
                     }
-                    run_main_guest_body(gh, gext, gch, gw2, gext_tx, jit_enabled, aot_only, aot_enabled, teb_va, stack_base, entry_va, verbose)
+                    run_main_guest_body(gh, gext, gch, gsh, gext_tx, jit_enabled, aot_only, aot_enabled, teb_va, stack_base, entry_va, verbose)
                 }
                 let in_rc = win32_input.macos_input_start()
                 if in_rc == 0i32 {
@@ -11314,7 +11398,7 @@ priv fn run_config_inner(
                 with_meta(handle) { mut m => m.win_pump_active = false }
                 std.tasks.Task.join_ok(move guest_task)
             } else {
-                run_main_guest_body(handle, ext_handle, shared_crt_heap, w2_tx, ext_tx, jit_enabled, aot_only, aot_enabled, teb_va, stack_base, entry_va, verbose)
+                run_main_guest_body(handle, ext_handle, shared_crt_heap, shard_table, ext_tx, jit_enabled, aot_only, aot_enabled, teb_va, stack_base, entry_va, verbose)
             }
             mark_process_exiting(handle)
             wake_fence_watcher(handle)
@@ -11334,13 +11418,10 @@ priv fn run_config_inner(
             std.tasks.Task.join_ok(move spawner_task)
             std.sync.Sink.close(ext_tx)
             std.tasks.Task.join_ok(move ext_task)
-            std.sync.Sink.close(w2_tx)
-            std.tasks.Task.join_ok(move w2_task)
             main_res
     }
     close_and_drop_spawn_ch(move spawn_ch)
     close_and_drop_ext_ch(move ext_ch)
-    close_and_drop_w2_ch(move w2_ch)
     final_code = run_res.0
     final_reason = run_res.1
     if final_code == EXIT_TIMEOUT {

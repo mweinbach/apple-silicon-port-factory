@@ -1,0 +1,552 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit and integration tests for `RunnerGuestIo`, `WaveHost` v2 Tier-0 MVP
+/// (`aspf_runner_wave_host`), `depth_enter`/`depth_leave` nesting, inline
+/// `ntdll!__chkstk` routing, the 40 T3 overlap replacements, XInput & `ws2_32`
+/// ordinal hookups, and full `db/win32_apis.tsv` `impl` catalog coverage.
+namespace port_runner
+
+priv fn wave_test_call_op(
+    op: u32,
+    subop: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> (i32, port_wave_abi.WaveHostRep) needs {
+    port_wave_abi.WaveHostSys,
+    port_guest_mem.GuestMemSys,
+} {
+    let req = port_wave_abi.WaveHostReq.for_op(op)
+    req.subop = subop
+    req.a0 = a0
+    req.a1 = a1
+    req.a2 = a2
+    req.a3 = a3
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = port_wave_abi.host_call(mut req, mut rep)
+    (rc, rep)
+}
+
+test "RunnerGuestIo and WaveGuestIo enforce 4 KiB subpage boundaries" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("port-runner-gio-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, false, RunLimits.new(.None, .None, 0u64))?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        let crt_heap = win32_crt.CrtHeap.new()?
+        defer crt_heap.destroy()
+        let empty_b = empty_w2_init_bundle()
+        defer destroy_w2_init_bundle(mut empty_b)
+        let .Some(shards) = create_shard_table_from_bundle(mut empty_b) else {
+            assert false
+            return
+        }
+        defer {
+            destroy_all_shard_table(shards)
+            close_w2_shard_handle(move shards)
+        }
+        let tl = new_thread_local_state(0x1_0000u64, 0x2_0000u64, 0x3_0000u64, false, 0u64)
+        defer close_thread_local_handle(move tl)
+        let ctx_h = wave_host_ctx_create(make_wave_host_ctx(
+            share_runner_handle(h),
+            crt_heap.share(),
+            share_shard_table(shards),
+            empty_ext_sink_vec(),
+            share_thread_local(tl),
+            empty_jit_state_vec(),
+            false,
+        ))
+        assert ctx_h != 0u64
+        defer wave_host_ctx_destroy(ctx_h)
+
+        port_wave_abi.host_set_cb_cfn(.Some(RunnerSyms.wave_host()))
+        port_wave_abi.host_set_subpage_flag_ptr(port_guest_mem.subpage_flag_ptr())
+        let prev_ctx = port_wave_abi.host_swap_ctx(ctx_h)
+        defer {
+            let _ = port_wave_abi.host_swap_ctx(prev_ctx)
+            port_wave_abi.host_set_subpage_flag_ptr(0u64)
+            port_wave_abi.host_set_cb_cfn(.None)
+        }
+
+        // Allocate a 16 KiB RW region via WaveHost VM_ALLOC, then mark the second 4 KiB PAGE_NOACCESS.
+        let (rc_a, rep_a) = wave_test_call_op(port_wave_abi.WAVE_OP_VM_ALLOC, 0u64, 0u64, 16384u64, 0x3000u64, 0x04u64)
+        assert rc_a == port_wave_abi.WAVE_HOST_OK && rep_a.r0 != 0u64
+        let base = rep_a.r0
+        defer {
+            let _ = wave_test_call_op(port_wave_abi.WAVE_OP_VM_FREE, 0u64, base, 0u64, 0x8000u64, 0u64)
+        }
+        // Write "hi\0" ending right at offset 4095 (just before the 4096 boundary) and "A\0" UTF-16LE at 0.
+        port_guest_mem.wr_u8(base + 4093u64, 104u8)?
+        port_guest_mem.wr_u8(base + 4094u64, 105u8)?
+        port_guest_mem.wr_u8(base + 4095u64, 0u8)?
+        port_guest_mem.wr_u16(base, 65u16)?
+        port_guest_mem.wr_u16(base + 2u64, 0u16)?
+
+        let (rc_p, rep_p) = wave_test_call_op(port_wave_abi.WAVE_OP_VM_PROTECT, 0u64, base + 4096u64, 4096u64, 0x01u64, 0u64)
+        assert rc_p == port_wave_abi.WAVE_HOST_OK && rep_p.r0 == 1u64 && rep_p.r1 == 0x04u64
+        assert port_guest_mem.has_subpage_flag()
+        assert port_wave_abi.host_has_subpage_flag()
+
+        provide { RunnerGuestIo(std.sync.Mutex.new(share_runner_handle(h))) } {
+            assert win32_rt_base.GuestIo.probe(base, 4096u64, false)
+            assert win32_rt_base.GuestIo.probe(base, 4096u64, true)
+            assert !win32_rt_base.GuestIo.probe(base + 4096u64, 1u64, false)
+            assert !win32_rt_base.GuestIo.probe(base + 4095u64, 2u64, false)
+            let ok3: [u8; 3] = [0u8; 3]
+            assert win32_rt_base.GuestIo.read_into(base + 4093u64, mut ok3)
+            assert ok3[0] == 104u8 && ok3[1] == 105u8 && ok3[2] == 0u8
+            let bad2: [u8; 2] = [0u8; 2]
+            assert !win32_rt_base.GuestIo.read_into(base + 4095u64, mut bad2)
+            assert !win32_rt_base.GuestIo.write_from(base + 4096u64, [0x5Au8])
+            assert win32_rt_base.GuestIo.write_from(base + 16u64, [0x11u8, 0x22u8])
+            let s1 = win32_rt_base.GuestIo.read_cstr_z(base + 4093u64, 1u64, 64u64)
+            assert s1 == .Some([104u8, 105u8])
+            let s2 = win32_rt_base.GuestIo.read_cstr_z(base, 2u64, 16u64)
+            assert s2 == .Some([65u8, 0u8])
+        }
+
+        provide { port_wave_abi.WaveGuestIo } {
+            assert win32_rt_base.GuestIo.probe(base, 4096u64, false)
+            assert !win32_rt_base.GuestIo.probe(base + 4096u64, 1u64, false)
+            assert !win32_rt_base.GuestIo.probe(base + 4095u64, 2u64, false)
+            let ok3: [u8; 3] = [0u8; 3]
+            assert win32_rt_base.GuestIo.read_into(base + 4093u64, mut ok3)
+            assert ok3[0] == 104u8 && ok3[1] == 105u8 && ok3[2] == 0u8
+            let bad2: [u8; 2] = [0u8; 2]
+            assert !win32_rt_base.GuestIo.read_into(base + 4095u64, mut bad2)
+            assert !win32_rt_base.GuestIo.write_from(base + 4096u64, [0x77u8])
+            assert win32_rt_base.GuestIo.read_cstr_z(base + 4093u64, 1u64, 64u64) == .Some([104u8, 105u8])
+        }
+    }
+}
+
+test "WaveHost v2 Tier-0 MVP ops, nested clone, tls3 sync, and unsupported -6" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("port-runner-wh-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, false, RunLimits.new(.None, .None, 0u64))?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        with_mapper(h) { mut slot =>
+            if std.mem.take(mut slot) is .Some(m) {
+                m.registry.register_export("demo.dll", .Name("Foo"), .FnPtr(0xFFFF_4000_0300_0010u64))
+                slot = .Some(move m)
+            }
+        }
+        let crt_heap = win32_crt.CrtHeap.new()?
+        defer crt_heap.destroy()
+        let empty_b = empty_w2_init_bundle()
+        defer destroy_w2_init_bundle(mut empty_b)
+        let .Some(shards) = create_shard_table_from_bundle(mut empty_b) else {
+            assert false
+            return
+        }
+        defer {
+            destroy_all_shard_table(shards)
+            close_w2_shard_handle(move shards)
+        }
+        let tl = new_thread_local_state(0x1_0000u64, 0x2_0000u64, 0x3_0000u64, false, 0u64)
+        defer close_thread_local_handle(move tl)
+        let ctx_h = wave_host_ctx_create(make_wave_host_ctx(
+            share_runner_handle(h),
+            crt_heap.share(),
+            share_shard_table(shards),
+            empty_ext_sink_vec(),
+            share_thread_local(tl),
+            empty_jit_state_vec(),
+            false,
+        ))
+        assert ctx_h != 0u64
+        defer wave_host_ctx_destroy(ctx_h)
+
+        // Two overlapping clones succeed immediately (box_restore runs before returning).
+        let .Some(c1) = wave_host_ctx_clone(ctx_h) else {
+            assert false
+            return
+        }
+        defer close_wave_host_ctx(move c1)
+        let .Some(c2) = wave_host_ctx_clone(ctx_h) else {
+            assert false
+            return
+        }
+        defer close_wave_host_ctx(move c2)
+
+        let prev_err = win32_rt_base.tls_get_last_error()
+        let prev_teb = win32_rt_base.tls_get_teb()
+        let teb_page = port_guest_mem.vm_alloc(0u64, host_page_bytes(), port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(teb_page, host_page_bytes())).is_ok() }
+        win32_rt_base.tls_set_teb(teb_page)
+        win32_rt_base.tls_set_last_error(0u32)
+        defer {
+            win32_rt_base.tls_set_teb(prev_teb)
+            win32_rt_base.tls_set_last_error(prev_err)
+        }
+
+        port_wave_abi.host_set_cb_cfn(.Some(RunnerSyms.wave_host()))
+        let prev_ctx = port_wave_abi.host_swap_ctx(ctx_h)
+        defer {
+            let _ = port_wave_abi.host_swap_ctx(prev_ctx)
+            port_wave_abi.host_set_cb_cfn(.None)
+        }
+
+        // Meta / diag.
+        let (rc_ping, rep_ping) = wave_test_call_op(port_wave_abi.WAVE_OP_PING_CAPS, 0u64, 0u64, 0u64, 0u64, 0u64)
+        assert rc_ping == port_wave_abi.WAVE_HOST_OK && rep_ping.r0 == port_wave_abi.WAVE_ABI_VERSION.to_u64() && (rep_ping.r1 & 1u64) != 0u64
+        let (rc_ver, rep_ver) = wave_test_call_op(port_wave_abi.WAVE_OP_GET_ABI_VERSION, 0u64, 0u64, 0u64, 0u64, 0u64)
+        assert rc_ver == port_wave_abi.WAVE_HOST_OK && rep_ver.r0 == 2u64
+        let (rc_dbg, rep_dbg) = wave_test_call_op(port_wave_abi.WAVE_OP_IS_DEBUGGER_PRESENT, 0u64, 0u64, 0u64, 0u64, 0u64)
+        assert rc_dbg == port_wave_abi.WAVE_HOST_OK && rep_dbg.r0 == 0u64
+
+        // VM alloc / query / exec / protect / atomics / free.
+        let (rc_va, rep_va) = wave_test_call_op(port_wave_abi.WAVE_OP_VM_ALLOC, 0u64, 0u64, 16384u64, 0x3000u64, 0x04u64)
+        assert rc_va == port_wave_abi.WAVE_HOST_OK && rep_va.r0 != 0u64
+        let base = rep_va.r0
+        let (rc_q, rep_q) = wave_test_call_op(port_wave_abi.WAVE_OP_MEM_QUERY_REGION, 0u64, base, 0u64, 0u64, 0u64)
+        assert rc_q == port_wave_abi.WAVE_HOST_OK && rep_q.r0 == base && rep_q.r1 >= 16384u64
+        let (rc_x0, rep_x0) = wave_test_call_op(port_wave_abi.WAVE_OP_MEM_IS_EXECUTABLE, 0u64, base, 0u64, 0u64, 0u64)
+        assert rc_x0 == port_wave_abi.WAVE_HOST_OK && rep_x0.r0 == 0u64
+        let (rc_vp, rep_vp) = wave_test_call_op(port_wave_abi.WAVE_OP_VM_PROTECT, 0u64, base, 16384u64, 0x20u64, 0u64)
+        assert rc_vp == port_wave_abi.WAVE_HOST_OK && rep_vp.r0 == 1u64 && rep_vp.r1 == 0x04u64
+        let (rc_x1, rep_x1) = wave_test_call_op(port_wave_abi.WAVE_OP_MEM_IS_EXECUTABLE, 0u64, base, 0u64, 0u64, 0u64)
+        assert rc_x1 == port_wave_abi.WAVE_HOST_OK && rep_x1.r0 == 1u64
+        let _ = wave_test_call_op(port_wave_abi.WAVE_OP_VM_PROTECT, 0u64, base, 16384u64, 0x04u64, 0u64)
+
+        let areq = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_MEM_ATOMIC_SLOW)
+        areq.flags = 8u16 | (4u16 << 8u16)
+        areq.subop = 1u64
+        areq.a0 = base + 3u64
+        areq.a1 = 10u64
+        let arep = port_wave_abi.WaveHostRep.zero()
+        assert port_wave_abi.host_call(mut areq, mut arep) == port_wave_abi.WAVE_HOST_OK
+        areq.subop = 3u64
+        areq.a1 = 5u64
+        areq.a2 = 1u64
+        assert port_wave_abi.host_call(mut areq, mut arep) == port_wave_abi.WAVE_HOST_OK && arep.r0 == 10u64
+        areq.subop = 4u64
+        areq.a1 = 15u64
+        areq.a2 = 99u64
+        assert port_wave_abi.host_call(mut areq, mut arep) == port_wave_abi.WAVE_HOST_OK && arep.r0 == 1u64 && arep.r1 == 15u64
+        areq.subop = 0u64
+        assert port_wave_abi.host_call(mut areq, mut arep) == port_wave_abi.WAVE_HOST_OK && arep.r0 == 99u64
+        let (rc_vf, rep_vf) = wave_test_call_op(port_wave_abi.WAVE_OP_VM_FREE, 0u64, base, 0u64, 0x8000u64, 0u64)
+        assert rc_vf == port_wave_abi.WAVE_HOST_OK && rep_vf.r0 == 1u64
+
+        // Heap / CoTaskMem / GlobalAlloc.
+        let (rc_ph, rep_ph) = wave_test_call_op(port_wave_abi.WAVE_OP_HEAP_VALIDATE, 1u64, 0u64, 0u64, 0u64, 0u64)
+        assert rc_ph == port_wave_abi.WAVE_HOST_OK && rep_ph.r0 != 0u64
+        let (rc_ha, rep_ha) = wave_test_call_op(port_wave_abi.WAVE_OP_HEAP_ALLOC, 0u64, 0u64, 0u64, 64u64, 0u64)
+        assert rc_ha == port_wave_abi.WAVE_HOST_OK && rep_ha.r0 != 0u64
+        let (rc_hs, rep_hs) = wave_test_call_op(port_wave_abi.WAVE_OP_HEAP_SIZE, 0u64, 0u64, 0u64, rep_ha.r0, 0u64)
+        assert rc_hs == port_wave_abi.WAVE_HOST_OK && rep_hs.r0 >= 64u64
+        let (rc_hr, rep_hr) = wave_test_call_op(port_wave_abi.WAVE_OP_HEAP_REALLOC, 0u64, 0u64, 0u64, rep_ha.r0, 128u64)
+        assert rc_hr == port_wave_abi.WAVE_HOST_OK && rep_hr.r0 != 0u64
+        let (rc_hf, rep_hf) = wave_test_call_op(port_wave_abi.WAVE_OP_HEAP_FREE, 0u64, 0u64, 0u64, rep_hr.r0, 0u64)
+        assert rc_hf == port_wave_abi.WAVE_HOST_OK && rep_hf.r0 != 0u64
+
+        let (rc_ca, rep_ca) = wave_test_call_op(port_wave_abi.WAVE_OP_COTASKMEM_ALLOC, 0u64, 32u64, 0u64, 0u64, 0u64)
+        assert rc_ca == port_wave_abi.WAVE_HOST_OK && rep_ca.r0 != 0u64
+        let (rc_cr, rep_cr) = wave_test_call_op(port_wave_abi.WAVE_OP_COTASKMEM_REALLOC, 0u64, rep_ca.r0, 96u64, 0u64, 0u64)
+        assert rc_cr == port_wave_abi.WAVE_HOST_OK && rep_cr.r0 != 0u64
+        let (rc_cf, _) = wave_test_call_op(port_wave_abi.WAVE_OP_COTASKMEM_FREE, 0u64, rep_cr.r0, 0u64, 0u64, 0u64)
+        assert rc_cf == port_wave_abi.WAVE_HOST_OK
+
+        let (rc_ga, rep_ga) = wave_test_call_op(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_ALLOC, 0u64, 0x0002u64, 48u64, 0u64, 0u64)
+        assert rc_ga == port_wave_abi.WAVE_HOST_OK && rep_ga.r0 != 0u64
+        let (rc_gl, rep_gl) = wave_test_call_op(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_LOCK, 0u64, rep_ga.r0, 0u64, 0u64, 0u64)
+        assert rc_gl == port_wave_abi.WAVE_HOST_OK && rep_gl.r0 != 0u64
+        let (rc_gu, _) = wave_test_call_op(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_LOCK, 1u64, rep_ga.r0, 0u64, 0u64, 0u64)
+        assert rc_gu == port_wave_abi.WAVE_HOST_OK
+        let (rc_gf, rep_gf) = wave_test_call_op(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_FREE, 0u64, rep_ga.r0, 0u64, 0u64, 0u64)
+        assert rc_gf == port_wave_abi.WAVE_HOST_OK && rep_gf.r0 == 0u64
+
+        // Callback query, pointer encoding, resolve, PID/TID, clocks, LastError, unsupported op.
+        let (rc_cb0, rep_cb0) = wave_test_call_op(port_wave_abi.WAVE_OP_IS_VALID_CALLBACK, 0u64, 0u64, 0u64, 0u64, 0u64)
+        assert rc_cb0 == port_wave_abi.WAVE_HOST_OK && rep_cb0.r0 == 0u64
+        let (rc_enc, rep_enc) = wave_test_call_op(port_wave_abi.WAVE_OP_ENCODE_DECODE_POINTER, 0u64, 0x1234_5678u64, 0u64, 0u64, 0u64)
+        assert rc_enc == port_wave_abi.WAVE_HOST_OK && rep_enc.r0 != 0x1234_5678u64
+        let (rc_dec, rep_dec) = wave_test_call_op(port_wave_abi.WAVE_OP_ENCODE_DECODE_POINTER, 1u64, rep_enc.r0, 0u64, 0u64, 0u64)
+        assert rc_dec == port_wave_abi.WAVE_HOST_OK && rep_dec.r0 == 0x1234_5678u64
+
+        let (rc_sb, rep_sb) = wave_test_call_op(port_wave_abi.WAVE_OP_GET_STACK_BOUNDS, 0u64, 0u64, 0u64, 0u64, 0u64)
+        assert rc_sb == port_wave_abi.WAVE_HOST_OK && rep_sb.r0 == 0x2_0000u64 && rep_sb.r1 == 0x3_0000u64
+        let (rc_ci, rep_ci) = wave_test_call_op(port_wave_abi.WAVE_OP_CAN_INVOKE_GUEST, 0u64, 0u64, 0u64, 0u64, 0u64)
+        assert rc_ci == port_wave_abi.WAVE_HOST_OK && rep_ci.r0 == 1u64
+        let (rc_pt, rep_pt) = wave_test_call_op(port_wave_abi.WAVE_OP_GET_PID_TID, 0u64, 0u64, 0u64, 0u64, 0u64)
+        assert rc_pt == port_wave_abi.WAVE_HOST_OK && rep_pt.r3 == 1u64
+
+        let key_bytes: [u8; 12] = [100u8, 101u8, 109u8, 111u8, 46u8, 100u8, 108u8, 108u8, 0u8, 70u8, 111u8, 111u8]
+        let rreq = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_RESOLVE_DLL_EXPORT)
+        let rrep = port_wave_abi.WaveHostRep.zero()
+        let empty_out: [u8; 0] = []
+        assert port_wave_abi.host_call_bufs(mut rreq, mut rrep, key_bytes, mut empty_out) == port_wave_abi.WAVE_HOST_OK
+        assert rrep.r0 == 0xFFFF_4000_0300_0010u64 && rrep.r1 == 1u64
+
+        let (rc_m, rep_m) = wave_test_call_op(port_wave_abi.WAVE_OP_CLOCK_MONO_NS, 0u64, 0u64, 0u64, 0u64, 0u64)
+        assert rc_m == port_wave_abi.WAVE_HOST_OK && rep_m.r0 > 0u64
+        let (rc_u, rep_u) = wave_test_call_op(port_wave_abi.WAVE_OP_CLOCK_UTC_FILETIME, 0u64, 0u64, 0u64, 0u64, 0u64)
+        assert rc_u == port_wave_abi.WAVE_HOST_OK && rep_u.r0 > 0u64
+        let (rc_qp, rep_qp) = wave_test_call_op(port_wave_abi.WAVE_OP_CLOCK_QPC_QPF, 0u64, 0u64, 0u64, 0u64, 0u64)
+        assert rc_qp == port_wave_abi.WAVE_HOST_OK && rep_qp.r0 > 0u64 && rep_qp.r1 > 0u64
+
+        let (rc_ls, rep_ls) = wave_test_call_op(port_wave_abi.WAVE_OP_LAST_ERROR_GET_SET, 1u64, 0x456u64, 0u64, 0u64, 0u64)
+        assert rc_ls == port_wave_abi.WAVE_HOST_OK && rep_ls.r0 == 0x456u64 && rep_ls.tls3 == 0x456u64
+        assert win32_rt_base.tls_get_last_error() == 0x456u32
+        assert port_guest_mem.rd_u32(teb_page + win32_abi_core.TEB_LAST_ERROR)? == 0x456u32
+        let (rc_lg, rep_lg) = wave_test_call_op(port_wave_abi.WAVE_OP_LAST_ERROR_GET_SET, 0u64, 0u64, 0u64, 0u64, 0u64)
+        assert rc_lg == port_wave_abi.WAVE_HOST_OK && rep_lg.r0 == 0x456u64
+
+        let (rc_unsup, _) = wave_test_call_op(port_wave_abi.WAVE_OP_BSTR_ALLOC, 0u64, 0u64, 0u64, 0u64, 0u64)
+        assert rc_unsup == port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    }
+}
+
+test "depth_enter/depth_leave nesting and inline ntdll!__chkstk routing" {
+    provide { port_wave_abi.WaveHostSys } {
+        assert port_wave_abi.depth_enter(5u32)
+        assert !port_wave_abi.depth_enter(5u32)
+        assert !port_wave_abi.depth_leave(5u32)
+        assert port_wave_abi.depth_leave(5u32)
+    }
+    assert W45_CHKSTK_VA == 0xFFFF_4000_1C00_0DF0u64
+    assert resolve_dispatch_va(W45_CHKSTK_VA) == .Some(.WShard(WSHARD_NTDLL, W45_CHKSTK_VA))
+}
+
+test "40 T3 overlap replacements, XInput/ws2_32 ordinals, and win32_apis.tsv impl coverage" {
+    provide {
+        std.sys.Host,
+        port_guest_mem.GuestMemSys,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        win32_bcrypt.BcryptAppleFfi,
+        port_zlib.Zlib,
+        WaveShardFfi,
+        OutputSink.Discard,
+    } {
+        let mcfg = port_mapper.MapperConfig.default()
+        mcfg.preload_core_builtins = false
+        mcfg.strict_builtin_data_rva = true
+        let mapper = port_mapper.ImageMapper.new(move mcfg, port_manifest.dll_map.DllRoutingTable.new(), win32_abi_core.DllRegistry.new())?
+        defer { let _ = (try mapper.unload_all()).is_ok() }
+        let pa_range = mapper.placement_arena_range()
+        let crt_init = create_crt_state_above_arena(pa_range, ["t.exe"], [])?
+        let fmode_va = crt_init.fmode_va()
+        let crt_data = win32_crt.crt_data_exports(crt_init)
+        for lde in win32_crt.crt_legacy_data_exports(crt_init) {
+            crt_data.push(lde.clone())
+        }
+        let crt_opt: Option<win32_crt.CrtState> = .Some(move crt_init)
+        defer {
+            if std.mem.take(mut crt_opt) is .Some(cs) { cs.destroy() }
+        }
+        let sdk_pg = create_sdk_version_page_above_arena(pa_range)
+        defer sdk_pg.free()
+        let msvcp = win32_msvcp.MsvcpState.default_new()?
+        defer msvcp.destroy()
+        let msvcp_data = win32_msvcp.msvcp_data_exports(msvcp)
+        let _ = register_builtin_bands_full(mut mapper.registry, fmode_va, msvcp.byte_reverse_table(), crt_data.view_of(), sdk_pg.va())?
+        let _ = win32_msvcp.register_msvcp_all_exports(mut mapper.registry, mut msvcp)
+        let w1 = create_and_register_w1(pa_range, mut mapper.registry, mut crt_opt, crt_data.view_of(), msvcp_data.view_of(), 0u64, 4u32)
+        defer destroy_w1_init_bundle(mut w1)
+        let w2 = empty_w2_init_bundle()
+        defer destroy_w2_init_bundle(mut w2)
+        init_and_register_w_direct(pa_range, mut mapper.registry, mut w2)
+        assert init_and_register_w45(pa_range, mut mapper.registry, mut w2)
+        let _ = load_registry_tsv_tables(mut mapper.registry, .None, false)
+
+        // 40 T3 overlap replacements route into the 5 domain shards (not pre-W2 stub bands).
+        for pair in [
+            ("wer.dll", "WerReportCreate")
+            ("winspool.drv", "GetDefaultPrinterA")
+            ("mpr.dll", "WNetGetConnectionA")
+            ("msxml6.dll", "DllGetClassObject")
+            ("avifil32.dll", "AVIFileInit")
+        ] {
+            let .FnPtr(va) = mapper.registry.resolve_name(pair.0, pair.1)? else {
+                assert false
+                return
+            }
+            assert (va & W2_PREFIX_MASK) == W2_PREFIX_VAL
+            assert resolve_dispatch_va(va) is .Some(.WShard(_, _))
+        }
+
+        // XInput UAP ordinals (#2=XInputEnable, #7=XInputGetState, no #100) and ws2_32!getsockopt #1142.
+        assert mapper.registry.resolve_ordinal("xinputuap.dll", 2u16)? == mapper.registry.resolve_name("xinputuap.dll", "XInputEnable")?
+        assert mapper.registry.resolve_ordinal("xinputuap.dll", 7u16)? == mapper.registry.resolve_name("xinputuap.dll", "XInputGetState")?
+        assert (try mapper.registry.resolve_ordinal("xinputuap.dll", 100u16)).is_err()
+        let gs = mapper.registry.resolve_name("ws2_32.dll", "getsockopt")?
+        assert mapper.registry.resolve_ordinal("ws2_32.dll", 7u16)? == gs
+        assert mapper.registry.resolve_ordinal("ws2_32.dll", 1142u16)? == gs
+
+        // Full db/win32_apis.tsv `real` + `partial` coverage (61,737 / 61,737, 4,402 / 4,402 named fixed ordinals).
+        let tsv = std.sys.Fs.read_text("../db/win32_apis.tsv")?
+        let impl_total: u64 = 0u64
+        let impl_missing: u64 = 0u64
+        let impl_dangling: u64 = 0u64
+        let ord_total: u64 = 0u64
+        let ord_missing: u64 = 0u64
+        let ord_distinct_va: u64 = 0u64
+        let first_line = true
+        for line in tsv.lines() {
+            if first_line {
+                first_line = false
+                continue
+            }
+            if line.is_empty() { continue }
+            let cols = line.split("\t")
+            if cols.len() < 5u64 { continue }
+            let kind = cols[4]
+            if kind != "real" && kind != "partial" { continue }
+            let dll = cols[0]
+            let sym = cols[1]
+            let ord_s = cols[2]
+            impl_total += 1u64
+            let has_ord = !ord_s.is_empty() && ord_s != "-" && ord_s != "0"
+            let is_ord_only_sym = sym.is_empty() || sym.starts_with("#")
+            if has_ord && !is_ord_only_sym {
+                ord_total += 1u64
+            }
+            // Strictly ordinal-only exports in profapi/wmp/xpsprint (23 rows) have
+            // descriptive labels in the TSV but are intentionally exported by ordinal only.
+            let strictly_ord_dll = dll == "profapi.dll" || dll == "wmp.dll" || dll == "xpsprint.dll"
+            if is_ord_only_sym || (strictly_ord_dll && has_ord && (try mapper.registry.resolve_name(dll, sym)).is_err()) {
+                let ord_opt: Option<u64> = try std.num.parse_u64(ord_s)
+                let .Some(ord_u) = ord_opt else {
+                    impl_missing += 1u64
+                    continue
+                }
+                match (try mapper.registry.resolve_ordinal(dll, ord_u.to_u16())) {
+                    .Ok(.FnPtr(_)) | .Ok(.DataPtr(_)) => {}
+                    .Ok(_) => impl_dangling += 1u64
+                    .Err(_) => {
+                        impl_missing += 1u64
+                        if has_ord && !is_ord_only_sym { ord_missing += 1u64 }
+                    }
+                }
+            } else {
+                let name_res = match (try mapper.registry.resolve_name(dll, sym)) {
+                    .Ok(r) => {
+                        if !(r is .FnPtr(_) || r is .DataPtr(_)) { impl_dangling += 1u64 }
+                        r
+                    }
+                    .Err(_) => {
+                        impl_missing += 1u64
+                        if has_ord { ord_missing += 1u64 }
+                        continue
+                    }
+                }
+                if has_ord {
+                    let ord_opt: Option<u64> = try std.num.parse_u64(ord_s)
+                    let .Some(ord_u) = ord_opt else {
+                        ord_missing += 1u64
+                        continue
+                    }
+                    match (try mapper.registry.resolve_ordinal(dll, ord_u.to_u16())) {
+                        .Ok(ord_res) => {
+                            if !(ord_res is .FnPtr(_) || ord_res is .DataPtr(_)) { impl_dangling += 1u64 }
+                            if ord_res != name_res { ord_distinct_va += 1u64 }
+                        }
+                        .Err(_) => ord_missing += 1u64
+                    }
+                }
+            }
+        }
+        assert impl_total == 61_737u64
+        assert impl_missing == 0u64
+        assert impl_dangling == 0u64
+        assert ord_total == 4_402u64
+        assert ord_missing == 0u64
+        // 4 documented distinct-VA ordinals (comctl32#414 v5 sentinel, win32u#2521, xinput1_{3,4}#100).
+        assert ord_distinct_va == 4u64
+
+        // Verify zero duplicate ordinals and zero `#`-prefixed names across all synthesized PE EATs.
+        let lists = build_builtin_export_lists(fmode_va, msvcp.byte_reverse_table(), crt_data.view_of(), msvcp_data.view_of(), sdk_pg.va(), true)
+        append_w1_mapper_exports(mut lists, mapper.registry, w1.data_entries.view_of(), pa_range)
+        append_w_direct_mapper_exports(mut lists, mapper.registry, w2.direct_data_entries.view_of(), pa_range)
+        append_w45_mapper_exports(mut lists, mapper.registry, w2.shard_exports.view_of(), pa_range)
+        let dup_ords: u64 = 0u64
+        let hash_names: u64 = 0u64
+        let uap_has_2 = false
+        let uap_has_7 = false
+        let uap_has_100 = false
+        let ws2_has_1142 = false
+        lists.for_each { dll, exps =>
+            let seen: Set<u16> = Set.new()
+            for e in exps {
+                if e.name is .Some(nm) && nm.starts_with("#") {
+                    hash_names += 1u64
+                }
+                for ord in e.ordinals {
+                    if !seen.insert(ord) {
+                        dup_ords += 1u64
+                    }
+                    if dll == "xinputuap.dll" {
+                        if ord == 2u16 { uap_has_2 = true }
+                        if ord == 7u16 { uap_has_7 = true }
+                        if ord == 100u16 { uap_has_100 = true }
+                    } else if dll == "ws2_32.dll" && ord == 1142u16 {
+                        ws2_has_1142 = true
+                    }
+                }
+            }
+        }
+        assert dup_ords == 0u64
+        assert hash_names == 0u64
+        assert uap_has_2 && uap_has_7 && !uap_has_100
+        assert ws2_has_1142
+    }
+}

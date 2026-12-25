@@ -2921,14 +2921,14 @@ priv fn run_worker_task(
     move h: RunnerHandle,
     move ext: ExtHandle,
     move crt_heap: win32_crt.CrtHeap,
-    move w2_tx: std.sync.Sink<W2CallReq>,
+    move shards: ShardTableHandle,
     move ext_tx: std.sync.Sink<ExtCallReq>,
     msg: SpawnMsg,
 ) needs { RunnerHostServices } {
     defer close_runner_handle(move h)
     defer close_ext_handle(move ext)
     defer crt_heap.destroy()
-    defer std.sync.Sink.release(move w2_tx)
+    defer close_w2_shard_handle(move shards)
     defer std.sync.Sink.release(move ext_tx)
     if msg is .FenceWatcher {
         run_fence_watcher(h, ext)
@@ -3030,6 +3030,8 @@ priv fn run_worker_task(
         )
     }
     let (use_lse2, aot_enabled, pin_ymm_hi) = with_meta(h) { mut m => (m.jit_lse2, m.aot_enabled, m.pin_ymm_hi) }
+    let tl = new_thread_local_state(teb_va, stack_limit, stack_base, true, next_call_count_shard(h))
+    defer close_thread_local_handle(move tl)
     provide {
         RunnerRuntimeClock,
         RunnerStdioSink,
@@ -3040,8 +3042,8 @@ priv fn run_worker_task(
         RunnerEventSignaler(share_runner_handle(h)),
         RunnerComRegistry(share_runner_handle(h)),
         RunnerChainHooks(share_runner_handle(h)),
-        RunnerThreadLocalLive(new_thread_local_state(teb_va, stack_limit, stack_base, true, next_call_count_shard(h))),
-        W2DispatchLive(std.sync.Sink.share(w2_tx)),
+        RunnerThreadLocalLive(share_thread_local(tl)),
+        W2DispatchLive(share_shard_table(shards)),
         ExtDispatchLive(std.sync.Sink.share(ext_tx)),
     } {
         if jit_enabled || aot_only {
@@ -3066,6 +3068,20 @@ priv fn run_worker_task(
             defer w_obs.restore_host_fpcr()
             let w_obs_arg = w_obs.share()
             let fallback_interp = provide { x86_jit_exec.JitRunnerLiveTrapped(move w_jit), RunnerJitObsLive(move w_obs_arg, aot_only) } {
+                let wave_ctx_h = wave_host_ctx_create(make_wave_host_ctx(
+                    share_runner_handle(h),
+                    crt_heap.share(),
+                    share_shard_table(shards),
+                    single_ext_sink_vec(ext_tx),
+                    share_thread_local(tl),
+                    single_jit_state_vec(w_obs),
+                    aot_only,
+                ))
+                thread_local_set_wave_ctx(tl, wave_ctx_h)
+                defer {
+                    thread_local_set_wave_ctx(tl, 0u64)
+                    wave_host_ctx_destroy(wave_ctx_h)
+                }
                 match (try make_runner_jit_engine(h, teb_va, decode_cap)) {
                     .Ok(eng) => {
                         put_jit_engine(h, move eng, move ft_cfg)
@@ -3086,11 +3102,39 @@ priv fn run_worker_task(
                 }
             }
             if fallback_interp {
+                let fb_ctx_h = wave_host_ctx_create(make_wave_host_ctx(
+                    share_runner_handle(h),
+                    crt_heap.share(),
+                    share_shard_table(shards),
+                    single_ext_sink_vec(ext_tx),
+                    share_thread_local(tl),
+                    empty_jit_state_vec(),
+                    false,
+                ))
+                thread_local_set_wave_ctx(tl, fb_ctx_h)
+                defer {
+                    thread_local_set_wave_ctx(tl, 0u64)
+                    wave_host_ctx_destroy(fb_ctx_h)
+                }
                 provide { x86_exec.JitRunner.Disabled, RunnerJitObsNone } {
                     run_worker_body(h, ext, msg, stack_base, teb_va)
                 }
             }
         } else {
+            let wave_ctx_h = wave_host_ctx_create(make_wave_host_ctx(
+                share_runner_handle(h),
+                crt_heap.share(),
+                share_shard_table(shards),
+                single_ext_sink_vec(ext_tx),
+                share_thread_local(tl),
+                empty_jit_state_vec(),
+                false,
+            ))
+            thread_local_set_wave_ctx(tl, wave_ctx_h)
+            defer {
+                thread_local_set_wave_ctx(tl, 0u64)
+                wave_host_ctx_destroy(wave_ctx_h)
+            }
             provide { x86_exec.JitRunner.Disabled, RunnerJitObsNone } {
                 run_worker_body(h, ext, msg, stack_base, teb_va)
             }
@@ -3277,7 +3321,7 @@ priv fn run_thread_spawner(
     move h: RunnerHandle,
     move ext: ExtHandle,
     move crt_heap: win32_crt.CrtHeap,
-    move w2_tx: std.sync.Sink<W2CallReq>,
+    move shards: ShardTableHandle,
     move ext_tx: std.sync.Sink<ExtCallReq>,
     rx: std.sync.Channel<SpawnMsg>,
 ) needs { RunnerHostServices, std.tasks.Tasks } {
@@ -3287,8 +3331,8 @@ priv fn run_thread_spawner(
     defer close_ext_handle_mutex(move ext_mu)
     let ch_mu = std.sync.Mutex.new(move crt_heap)
     defer close_crt_heap_mutex(move ch_mu)
-    let w2_mu = std.sync.Mutex.new(move w2_tx)
-    defer close_w2_sink_mutex(move w2_mu)
+    let shards_mu = std.sync.Mutex.new(move shards)
+    defer close_shard_table_mutex(move shards_mu)
     let ext_tx_mu = std.sync.Mutex.new(move ext_tx)
     defer close_ext_sink_mutex(move ext_tx_mu)
     let work_ch: std.sync.Channel<SpawnMsg> = std.sync.Channel.new(0u64)
@@ -3307,13 +3351,13 @@ priv fn run_thread_spawner(
                 let wh = h_mu.with { inner => share_runner_handle(inner) }
                 let wext = ext_mu.with { inner => share_ext_handle(inner) }
                 let wch = ch_mu.with { inner => inner.share() }
-                let ww2 = w2_mu.with { inner => std.sync.Sink.share(inner) }
+                let wsh = shards_mu.with { inner => share_shard_table(inner) }
                 let wext_tx = ext_tx_mu.with { inner => std.sync.Sink.share(inner) }
                 if (try work_ch.recv()) is .Ok(wmsg) {
-                    run_worker_task(move wh, move wext, move wch, move ww2, move wext_tx, wmsg)
+                    run_worker_task(move wh, move wext, move wch, move wsh, move wext_tx, wmsg)
                 } else {
                     std.sync.Sink.release(move wext_tx)
-                    std.sync.Sink.release(move ww2)
+                    close_w2_shard_handle(move wsh)
                     wch.destroy()
                     close_ext_handle(move wext)
                     close_runner_handle(move wh)

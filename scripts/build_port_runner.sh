@@ -1,13 +1,9 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT OR Apache-2.0
-# Build Win32 staticlib shards into blood/packages/port-runner/prebuilt/ (or a
-# custom output directory when --shards-only is used), then build (or test)
-# port-runner.
-#
-# Default mode stays compatible with the legacy 4 Stage-2 shards (wave4, wave5a,
-# wave5b, wave5c). Pass --domain-shards (or --dll-profile / --shards-spec) to
-# build the 19 Stage-3 domain shards declared in blood/data/win32_shards.json,
-# emitting minimal C stub archives for omitted domain shards.
+# Build the 19 Stage-3 Win32 domain staticlib shards declared in
+# blood/data/win32_shards.json into blood/packages/port-runner/prebuilt/ (or a
+# custom output directory when --shards-only is used), emitting minimal C stub
+# archives for omitted domain shards, then build (or test) port-runner.
 set -euo pipefail
 
 BLOOD="${BLOOD:-blood}"
@@ -25,7 +21,7 @@ SELF_PROFILE=0
 SHARDS_ONLY=0
 RUN_TEST=0
 DB_DIR=""
-DOMAIN_SHARDS=0
+DOMAIN_SHARDS=1
 DLL_PROFILE=""
 SHARDS_SPEC=""
 SHARD_OPT="s"
@@ -42,23 +38,21 @@ usage() {
     cat <<'EOF'
 Usage: scripts/build_port_runner.sh [OPTIONS] [-- EXTRA_BLOOD_ARGS...]
 
-By default, builds win32-wave4, win32-wave5a, win32-wave5b, and win32-wave5c
-sequentially into blood/packages/port-runner/prebuilt/, removes stale
-libwave*.dylib files, and then builds (or tests) port-runner.
-
-With --domain-shards (implied by --dll-profile or --shards-spec), builds the
-selected Stage-3 domain shards from blood/data/win32_shards.json and emits
-minimal C stub archives for all omitted domain shards.
+By default, builds all 19 Stage-3 domain shards declared in
+blood/data/win32_shards.json into blood/packages/port-runner/prebuilt/
+(emitting minimal C stub archives for any omitted domain shards when
+--dll-profile or --shards-spec is supplied), removes stale .dylib files, and
+then builds (or tests) port-runner.
 
 Options:
   --dev                        Build in dev profile (default)
   --release                    Build in release profile
-  --opt N                      Optimization level for port-runner / legacy shards (0, 1, 2, 3, s, z)
+  --opt N                      Optimization level for port-runner (0, 1, 2, 3, s, z)
   --lto MODE                   LTO mode for port-runner (off, thin, full)
   -o, --out PATH               Output path for port-runner binary (or shard dir with --shards-only)
   --shards-only                Build only the staticlib shards and exit
   --shards-out DIR             Output directory for shard .a archives (default: port-runner/prebuilt)
-  --domain-shards              Build the 19 Stage-3 domain shards instead of the 4 legacy wave shards
+  --domain-shards              Build the 19 Stage-3 domain shards (default; kept for compatibility)
   --dll-profile MODE           Select domain shards: universal | minimal | shards:<csv>
   --shards-spec JSON           Select domain shards from a JSON file ({"shards":[...]} or [...])
   --shards-manifest JSON       Override blood/data/win32_shards.json
@@ -444,6 +438,9 @@ for s in shards:
 PY
 )"
 
+    # Remove any legacy Stage-2 archives or dylibs so stale artifacts never linger.
+    rm -f "$SHARDS_OUT_DIR"/libwave4.* "$SHARDS_OUT_DIR"/libwave5a.* "$SHARDS_OUT_DIR"/libwave5b.* "$SHARDS_OUT_DIR"/libwave5c.*
+
     BUILD_SPECS=()
     STUB_PFXS=()
     while IFS= read -r line; do
@@ -586,37 +583,8 @@ PY
         done
     fi
 else
-    # Legacy 4 Stage-2 staticlib wave shards (sequential to avoid store lock contention).
-    rm -f "$SHARDS_OUT_DIR"/libwave*.dylib
-    SHARDS=(
-        "win32-wave4:wave4"
-        "win32-wave5a:wave5a"
-        "win32-wave5b:wave5b"
-        "win32-wave5c:wave5c"
-    )
-    for spec in "${SHARDS[@]}"; do
-        pkg="${spec%%:*}"
-        pfx="${spec#*:}"
-        out_a="$SHARDS_OUT_DIR/lib${pfx}.a"
-        cmd=("$BLOOD")
-        if [ "${#GLOBAL_FLAGS[@]}" -gt 0 ]; then
-            cmd+=("${GLOBAL_FLAGS[@]}")
-        fi
-        cmd+=(build "packages/${pkg}" --emit staticlib --rt-prefix "$pfx" "$PROFILE")
-        if [ -n "$OPT_LEVEL" ]; then
-            cmd+=(--opt "$OPT_LEVEL")
-        fi
-        if [ "$TARGET" = "ios-arm64" ]; then
-            cmd+=(--target ios-arm64)
-        fi
-        cmd+=(-o "$out_a")
-        echo "[build_port_runner] building ${pkg} (${pfx}, ${PROFILE#--}) -> ${out_a}" >&2
-        t0="$(now_ms)"
-        "${cmd[@]}"
-        t1="$(now_ms)"
-        bytes="$(wc -c < "$out_a" | tr -d '[:space:]')"
-        echo "[build_port_runner] built lib${pfx}.a (${bytes} bytes) in $(fmt_elapsed "$((t1 - t0))")" >&2
-    done
+    echo "error: legacy 4-shard mode has been removed; use the default 19 domain shards (--dll-profile / --shards-spec)" >&2
+    exit 2
 fi
 
 if [ "$SHARDS_ONLY" -eq 1 ]; then

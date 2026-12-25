@@ -1,9 +1,140 @@
-/// Synthetic PE export-address-table (EAT) publishing for the 6 direct-linked
-/// bcrypt/zlib Wave W4/W5 packages (`0x6B..0x6C`, `0x9E`, `0xA1..0xA3`),
-/// preserving existing concrete exports and fixed ordinals, resolving
-/// forwarders against `DllRegistry`, and guarding `DataPtr` RVAs against
-/// `PlacementArena`.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Synthetic PE export-address-table (EAT) staging helpers and publishing for
+/// the 8 direct-linked W2-W5 packages (`0x15`, `0x70`, `0x6B..0x6C`, `0x9E`,
+/// `0xA1..0xA3`), preserving existing concrete exports and fixed ordinals,
+/// resolving forwarders against `DllRegistry`, and guarding `DataPtr` RVAs
+/// against `PlacementArena`.
 namespace port_runner
+
+priv fn merge_dll_batch_dedup_ords(
+    mut lists: Map<str, Vec<port_builtin_pe.ImageExport>>,
+    mut batch: Map<str, Vec<port_builtin_pe.ImageExport>>,
+) {
+    let keys: Vec<str> = []
+    for k in batch.keys_view() { keys.push(k.clone()) }
+    for canon in keys {
+        let .Some(items) = batch.remove(canon) else { continue }
+        let cur: Vec<port_builtin_pe.ImageExport> = match lists.remove(canon) {
+            .Some(v) => move v
+            .None => []
+        }
+        let idx = build_dll_name_index(cur.view_of())
+        let seen_ords: Set<u16> = Set.new()
+        for existing in cur {
+            for ord in existing.ordinals {
+                let _ = seen_ords.insert(ord)
+            }
+        }
+        for exp in move items {
+            let kept_ords: Vec<u16> = []
+            for ord in exp.ordinals {
+                if ord != 0u16 && !seen_ords.contains(ord) {
+                    kept_ords.push(ord)
+                }
+            }
+            if exp.name is .Some(n) {
+                if idx.contains_str(n) {
+                    // Existing named entry wins; preserve any genuinely new alias ordinals as ordinal-only.
+                    if !kept_ords.is_empty() {
+                        for ord in kept_ords {
+                            let _ = seen_ords.insert(ord)
+                            cur.push(port_builtin_pe.ImageExport {
+                                name: .None
+                                ordinals: [ord]
+                                kind: exp.kind.clone()
+                            })
+                        }
+                    }
+                    continue
+                }
+                for ord in kept_ords {
+                    let _ = seen_ords.insert(ord)
+                }
+                let pos = cur.len()
+                cur.push(port_builtin_pe.ImageExport {
+                    name: .Some(n.clone())
+                    ordinals: move kept_ords
+                    kind: exp.kind
+                })
+                idx.insert(n.clone(), pos)
+            } else if !kept_ords.is_empty() {
+                for ord in kept_ords {
+                    let _ = seen_ords.insert(ord)
+                }
+                cur.push(port_builtin_pe.ImageExport {
+                    name: .None
+                    ordinals: move kept_ords
+                    kind: exp.kind
+                })
+            }
+        }
+        lists.insert(canon.clone(), move cur)
+    }
+}
+
+priv fn stage_code_entry(
+    mut batch: Map<str, Vec<port_builtin_pe.ImageExport>>,
+    dll: str,
+    name_opt: Option<str>,
+    ord_opt: Option<u16>,
+    va: u64,
+) {
+    match (name_opt, ord_opt) {
+        (.Some(name), .Some(ord)) => {
+            if ord != 0u16 {
+                stage_batch_export(mut batch, dll, port_builtin_pe.ImageExport.code_with_ordinals(.Some(name.clone()), [ord], va))
+            } else {
+                stage_batch_export(mut batch, dll, port_builtin_pe.ImageExport.code(name, va))
+            }
+        }
+        (.Some(name), .None) => stage_batch_export(mut batch, dll, port_builtin_pe.ImageExport.code(name, va))
+        (.None, .Some(ord)) => {
+            if ord != 0u16 {
+                stage_batch_export(mut batch, dll, port_builtin_pe.ImageExport.ordinal_code(ord, va))
+            }
+        }
+        (.None, .None) => {}
+    }
+}
+
+priv fn stage_forward_entry(
+    mut batch: Map<str, Vec<port_builtin_pe.ImageExport>>,
+    reg: win32_abi_core.DllRegistry,
+    pa_range: Option<(u64, u64)>,
+    dll: str,
+    name_opt: Option<str>,
+    ord_opt: Option<u16>,
+    target_dll: str,
+    move target_key: win32_abi_core.ExportKey,
+) {
+    let ords: Vec<u16> = []
+    if ord_opt is .Some(o) && o != 0u16 {
+        ords.push(o)
+    }
+    if name_opt.is_none() && ords.is_empty() {
+        return
+    }
+    let resolved: Option<port_builtin_pe.ExportKind> = match (try reg.resolve(target_dll, target_key)) {
+        .Ok(.FnPtr(va)) => .Some(port_builtin_pe.ExportKind.Code { target: va })
+        .Ok(.DataPtr(va)) => {
+            if data_va_fits_placement_arena(pa_range, va, 8u64) {
+                .Some(port_builtin_pe.ExportKind.Data { target: va })
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+    let kind = match resolved {
+        .Some(k) => move k
+        .None => port_builtin_pe.ExportKind.Forwarder(port_builtin_pe.format_forwarder(target_dll, target_key))
+    }
+    stage_batch_export(mut batch, dll, port_builtin_pe.ImageExport {
+        name: name_opt.clone()
+        ordinals: move ords
+        kind: move kind
+    })
+}
 
 priv fn crypto_sec_3_fwd_ordinal(fi: u32) -> Option<u16> {
     for i in 0u64..win32_t3_crypto_sec_3.FWD_ORDINAL_COUNT {
@@ -23,14 +154,51 @@ priv fn append_w_direct_mapper_exports(
     let s = BAND_STRIDE
     let fn_batch: Map<str, Vec<port_builtin_pe.ImageExport>> = Map.new()
 
-    // 0x6C win32_bcrypt_sspi_ext (106 concrete across bcrypt/secur32/sspicli)
+    // 0x15 win32_crypt32_c
+    for i in 0u64..win32_crypt32_c.EXPORT_COUNT {
+        stage_code_entry(
+            mut fn_batch,
+            win32_crypt32_c.DLL_CRYPT32,
+            .Some(win32_crypt32_c.EXPORT_NAMES[i].clone()),
+            .None,
+            win32_crypt32_c.DISPATCH_BASE + i * s,
+        )
+    }
+    // 0x70 win32_crt_residual_ext (7 DLLs + mfc140u fixed ordinals)
+    for i in 0u64..win32_crt_residual_ext.EXPORT_COUNT {
+        let mask = win32_crt_residual_ext.export_dll_mask_by_id(i)
+        let nm = win32_crt_residual_ext.EXPORT_NAMES[i]
+        let va = win32_crt_residual_ext.DISPATCH_BASE + i * s
+        if (mask & win32_crt_residual_ext.DLL_BIT_VCRUNTIME140) != 0u8 {
+            stage_code_entry(mut fn_batch, win32_crt_residual_ext.DLL_VCRUNTIME140, .Some(nm.clone()), .None, va)
+        }
+        if (mask & win32_crt_residual_ext.DLL_BIT_UCRTBASE) != 0u8 {
+            stage_code_entry(mut fn_batch, win32_crt_residual_ext.DLL_UCRTBASE, .Some(nm.clone()), .None, va)
+        }
+        if (mask & win32_crt_residual_ext.DLL_BIT_MFC140U) != 0u8 {
+            stage_code_entry(mut fn_batch, win32_crt_residual_ext.DLL_MFC140U, .Some(nm.clone()), win32_crt_residual_ext.ordinal_for_id(i), va)
+        }
+        if (mask & win32_crt_residual_ext.DLL_BIT_MSVCM80) != 0u8 {
+            stage_code_entry(mut fn_batch, win32_crt_residual_ext.DLL_MSVCM80, .Some(nm.clone()), .None, va)
+        }
+        if (mask & win32_crt_residual_ext.DLL_BIT_MSVCM90) != 0u8 {
+            stage_code_entry(mut fn_batch, win32_crt_residual_ext.DLL_MSVCM90, .Some(nm.clone()), .None, va)
+        }
+        if (mask & win32_crt_residual_ext.DLL_BIT_MSVCIRT) != 0u8 {
+            stage_code_entry(mut fn_batch, win32_crt_residual_ext.DLL_MSVCIRT, .Some(nm.clone()), .None, va)
+        }
+        if (mask & win32_crt_residual_ext.DLL_BIT_VCCORLIB140) != 0u8 {
+            stage_code_entry(mut fn_batch, win32_crt_residual_ext.DLL_VCCORLIB140, .Some(nm.clone()), .None, va)
+        }
+    }
+    // 0x6C win32_bcrypt_sspi_ext (bcrypt/secur32/sspicli)
     for i in 0u64..win32_bcrypt_sspi_ext.EXPORT_COUNT {
         let id = i.to_u32()
         if win32_bcrypt_sspi_ext.export_dll_by_id(id) is .Some(dll) {
             stage_code_entry(mut fn_batch, dll, win32_bcrypt_sspi_ext.export_name_by_id(id), .None, win32_bcrypt_sspi_ext.DISPATCH_BASE + i * s)
         }
     }
-    // 0x6B win32_ncrypt_ext (76 concrete on ncrypt.dll)
+    // 0x6B win32_ncrypt_ext
     for i in 0u64..win32_ncrypt_ext.EXPORT_COUNT {
         stage_code_entry(
             mut fn_batch,
@@ -40,7 +208,7 @@ priv fn append_w_direct_mapper_exports(
             win32_ncrypt_ext.DISPATCH_BASE + i * s,
         )
     }
-    // 0x9E win32_t3_middleware_1 (116 concrete across 8 DLLs; 14 cabinet.dll ordinals)
+    // 0x9E win32_t3_middleware_1
     for i in 0u64..win32_t3_middleware_1.EXPORT_COUNT {
         let id = i.to_u32()
         if win32_t3_middleware_1.export_dll_by_id(id) is .Some(dll) {
@@ -53,7 +221,7 @@ priv fn append_w_direct_mapper_exports(
             )
         }
     }
-    // 0xA1 win32_t3_crypto_sec_1 (224 concrete across 11 DLLs; 55 fixed ordinals)
+    // 0xA1 win32_t3_crypto_sec_1
     for i in 0u64..win32_t3_crypto_sec_1.EXPORT_COUNT {
         let e = win32_t3_crypto_sec_1.EXPORT_ENTRIES[i]
         stage_code_entry(
@@ -64,7 +232,7 @@ priv fn append_w_direct_mapper_exports(
             win32_t3_crypto_sec_1.DISPATCH_BASE + i * s,
         )
     }
-    // 0xA2 win32_t3_crypto_sec_2 (349 concrete across 14 DLLs; 7 fixed ordinals)
+    // 0xA2 win32_t3_crypto_sec_2
     for i in 0u64..win32_t3_crypto_sec_2.EXPORT_COUNT {
         let e = win32_t3_crypto_sec_2.EXPORT_ENTRIES[i]
         stage_code_entry(
@@ -75,7 +243,7 @@ priv fn append_w_direct_mapper_exports(
             win32_t3_crypto_sec_2.DISPATCH_BASE + i * s,
         )
     }
-    // 0xA3 win32_t3_crypto_sec_3 (465 concrete across 15 DLLs; 39 fn fixed ordinals)
+    // 0xA3 win32_t3_crypto_sec_3
     for i in 0u64..win32_t3_crypto_sec_3.EXPORT_COUNT {
         let e = win32_t3_crypto_sec_3.EXPORT_ENTRIES[i]
         stage_code_entry(
@@ -87,7 +255,13 @@ priv fn append_w_direct_mapper_exports(
         )
     }
 
-    // Forwarders across 0x6C (54), 0x6B (55), 0xA2 (57), and 0xA3 (66, incl. 20 softpub ordinals).
+    // Forwarders across 0x70, 0x6C, 0x6B, 0xA2, and 0xA3.
+    for line in win32_crt_residual_ext.FORWARD_DATA.lines() {
+        let parts = line.split("|")
+        if parts.len() == 4u64 {
+            stage_forward_entry(mut fn_batch, reg, pa_range, parts[0u64], .Some(parts[1u64].clone()), .None, parts[2u64], .Name(parts[3u64].clone()))
+        }
+    }
     for i in 0u64..win32_bcrypt_sspi_ext.FORWARD_COUNT {
         let nm = win32_bcrypt_sspi_ext.SSPICLI_FORWARD_NAMES[i]
         stage_forward_entry(
@@ -142,7 +316,7 @@ priv fn append_w_direct_mapper_exports(
     }
     merge_dll_batch_dedup_ords(mut lists, mut fn_batch)
 
-    // Eager DataPtr exports (0xA2: 3 winscard.dll PCI globals; 0xA3: 1 aclui.dll IID).
+    // Eager DataPtr exports (0x70: 54 msvcirt; 0xA2: 3 winscard; 0xA3: 1 aclui IID).
     let data_batch: Map<str, Vec<port_builtin_pe.ImageExport>> = Map.new()
     for d in data_entries {
         if d.va != 0u64 && data_va_fits_placement_arena(pa_range, d.va, d.size) {

@@ -204,9 +204,9 @@ priv fn dispatch_pkg_kernel32_f(
 priv fn dispatch_body_kernelbase_ext(
     mut st: win32_kernelbase_ext.KernelbaseExtState,
     req: port_wave_abi.WaveCallReq,
-) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys, win32_kernelbase_ext.KernelbaseExtHost } {
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys, win32_kernelbase_ext.KernelbaseExtHost, win32_rt_base.GuestIo } {
     let a = win32_kernelbase_ext.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
-    reply_opt_u64(win32_kernelbase_ext.dispatch_token_with_host(mut st, req.va, a))
+    reply_opt_u64(win32_kernelbase_ext.dispatch_token_with_host_io(mut st, req.va, a))
 }
 
 priv fn dispatch_pkg_kernelbase_ext(
@@ -215,6 +215,7 @@ priv fn dispatch_pkg_kernelbase_ext(
 ) -> DispatchSlotOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     sh.with { tbl =>
         match tbl.claim<Vec<win32_kernelbase_ext.KernelbaseExtState>>(SLOT_KERNELBASE_EXT, 0u64) {
@@ -236,6 +237,7 @@ priv fn dispatch_by_slot(
 ) -> DispatchSlotOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     match slot_of(req.va) {
         0x20u64 => dispatch_pkg_kernel32_core(sh, req)

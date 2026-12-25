@@ -105,8 +105,6 @@ pub enum DispatchTarget {
     MsvcpFacets(u64)
     MsvcpLegacy(u64)
     MsvcpTables(u64)
-    W2(u64)
-    W3(u64)
     WDirect(u64)
     WShard(u8, u64)
     RunnerSynth(u32)
@@ -1125,9 +1123,11 @@ priv fn build_builtin_export_lists(
         let id = i.to_u32()
         if win32_ws2.export_entry(id) is .Some(e) && !e.is_extension_only {
             let va = ws2_slot_va(id)
-            match e.ordinal {
-                .Some(ord) => append_builtin_export(mut lists, "ws2_32.dll", port_builtin_pe.ImageExport.code_with_ordinals(.Some(e.name), [ord], va))
-                .None => append_builtin_export(mut lists, "ws2_32.dll", port_builtin_pe.ImageExport.code(e.name, va))
+            let ords = win32_ws2.export_ordinals_for_id(id)
+            if !ords.is_empty() {
+                append_builtin_export(mut lists, "ws2_32.dll", port_builtin_pe.ImageExport.code_with_ordinals(.Some(e.name), move ords, va))
+            } else {
+                append_builtin_export(mut lists, "ws2_32.dll", port_builtin_pe.ImageExport.code(e.name, va))
             }
         }
     }

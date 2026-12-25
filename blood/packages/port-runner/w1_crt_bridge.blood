@@ -227,7 +227,9 @@ priv fn dispatch_w1_ucrt_sys(
             let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
                 return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant ucrt-sys!__FrameUnwindFilter while CrtState busy" })
             }
-            let should_term = win32_ucrt_sys.ucrt_frame_unwind_filter_should_terminate(mut crt, rcx)
+            let should_term = provide { RunnerGuestIo(std.sync.Mutex.new(share_runner_handle(h))) } {
+                win32_ucrt_sys.ucrt_frame_unwind_filter_should_terminate_with_io(mut crt, rcx)
+            }
             put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
             if should_term {
                 return run_ucrt_terminate(h)
@@ -269,8 +271,9 @@ priv fn dispatch_w1_ucrt_sys(
     let res = provide {
         RunnerGuestDispatch(h),
         RunnerUcrtSysHost(new_w1_mxcsr_ctx(share_runner_handle(h), mx.share())),
+        RunnerGuestIo(std.sync.Mutex.new(share_runner_handle(h))),
     } {
-        win32_ucrt_sys.dispatch_va(mut st, mut crt, va, args, xmm)
+        win32_ucrt_sys.dispatch_va_with_io(mut st, mut crt, va, args, xmm)
     }
     let (new_mx, mx_dirty) = std.sync.Shared.with_mutex(mx) { s => (s.0, s.1) }
     std.sync.Shared.release_mutex(move mx)

@@ -547,6 +547,16 @@ priv fn OutputCapture.push_stderr(c: OutputCapture, bytes: [u8]) {
     }
 }
 
+/// Snapshot and clear captured stdout and stderr buffers.
+priv fn OutputCapture.take_and_clear(c: OutputCapture) -> (Vec<u8>, Vec<u8>) {
+    std.sync.Shared.with_mutex(c.inner) { mut st =>
+        (
+            std.mem.replace(mut st.stdout, Vec.new()),
+            std.mem.replace(mut st.stderr, Vec.new()),
+        )
+    }
+}
+
 /// Snapshot captured stdout and stderr as lossy UTF-8 strings.
 priv fn OutputCapture.snapshot(c: OutputCapture) -> (str, str) {
     std.sync.Shared.with_mutex(c.inner) { mut st =>
@@ -566,6 +576,22 @@ priv fn OutputCapture.close(move c: OutputCapture) {
 priv fn close_output_capture_mutex(move m: std.sync.Mutex<OutputCapture>) {
     let cap = std.sync.Mutex.into_inner(move m)
     cap.close()
+}
+
+priv fn new_output_capture() -> OutputCapture {
+    OutputCapture.new()
+}
+
+priv fn output_capture_push_stdout(c: OutputCapture, bytes: [u8]) {
+    c.push_stdout(bytes)
+}
+
+priv fn output_capture_push_stderr(c: OutputCapture, bytes: [u8]) {
+    c.push_stderr(bytes)
+}
+
+priv fn output_capture_take_and_clear(c: OutputCapture) -> (Vec<u8>, Vec<u8>) {
+    c.take_and_clear()
 }
 
 /// `OutputSink` layer writing stdout and stderr into an `OutputCapture`.
@@ -724,11 +750,9 @@ priv fn run_args(
     port_signals.SignalSyms,
     x86_jit_exec.JitExecSyms,
     x86_eh.EhCallbackSyms,
+    port_wave_abi.WaveHostSys,
     RunnerSyms,
-    Wave4Ffi,
-    Wave5aFfi,
-    Wave5bFfi,
-    Wave5cFfi,
+    WaveShardFfi,
     std.sys.Fs,
     std.sys.Clock,
     std.tasks.Tasks,
