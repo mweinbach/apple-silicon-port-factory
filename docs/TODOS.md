@@ -377,11 +377,38 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
       `db/win32_apis.tsv` `impl` coverage (dangling forwards `8,274 → 776` at `69be15b72`), and
       **`37 / 1,651`** `wine_guest_corpus` PASS with `0` `SIGSEGV`, `0` `SIGBUS`, `0` timeouts,
       `msvcp_strtransfer` PASS, and `65/65` (`114/114`) non-Wine PASS at `134cc2259`.
-- [ ] Expand Win32 coverage against the remaining `wine_guest_corpus` (`37 / 1,651` PASS at
-      `134cc2259`; `1,172` `err=127` missing exports, `172` `err=0`, `146` `err=182`, `92`
-      `err=126`, `5` `exit 125` incl. `4` `ucrt_fh4*` FH4 continuation-index drops, `5` `exit 126`;
-      `blood/packages/win32-*` permits `LGPL-2.1-or-later` Wine-derived ports with SPDX + upstream
-      copyright/origin headers alongside clean-room `MIT OR Apache-2.0` files).
+- [x] Complete the Wave W2–W5 100% Win32 `impl` coverage campaign, Stage 2 `staticlib` wave
+      sharding, and crash-hardening (`342a0f3d9`, **`296`** Blood packages: `216` `win32-*` = `2`
+      base + `118` direct leaf + `92` sharded leaf via `win32-wave{4,5a,5b,5c}`, plus
+      `port-wave-abi`; `scripts/build_port_runner.sh`): **`61,737 / 61,737` (`100.00%`)** live
+      entry-point coverage vs. `db/win32_apis.tsv` `impl` across **`625 / 625`** DLLs (`626`
+      canonical DLLs / `69,237` entries; `61,714` named [`58,107 / 58,130` `real`, `3,607 / 3,607`
+      `partial`] + `23` strictly ordinal-only `-noname` exports in `profapi.dll` `17`
+      `@101..@117`, `wmp.dll` `4` `@3000,@3002..@3004`, `xpsprint.dll` `2` `@3,@5`),
+      **`4,402 / 4,402` (`100.00%`)** fixed ordinals on named `impl` (`5,322 / 5,322` all `impl`
+      with ordinal), **`965 / 965`** `WineStub` rows preserved (`693` `stub` + `272` `syscall`,
+      `0` unresolved), **`0`** dangling forwards on `impl` and `versioned_forwards.tsv`
+      (`7,916 / 7,916`), `HASH_NAMES` `eat=0, reg=0`, `619` literal (`613` canonical)
+      `BUILTIN_DLL_NAMES`, `130` `port-builtin-pe/ordinal_limits.blood` entries, `ExtHandle`
+      cold-state decoupling, `ASPF_EXTRA_PROBE_RANGES = 16`, `SetUnhandledExceptionFilter` +
+      Rust-parity `posix_exit_code`, and `KUSER_SHARED_DATA` (`0x7FFE_0000..0x7FFE_1000`)
+      shadow-page read emulation. Verified at `342a0f3d9`: `65/65` (`114/114` runs) non-Wine PASS,
+      **`138 / 1,651`** `wine_guest_corpus` PASS with **`0` `SIGSEGV`, `0` `SIGBUS`, `0` `SIGABRT`,
+      `0` `SIGILL`, `0` `SIGTRAP`, `0` `exit 125`, `0` `exit 126`, `0` timeouts** (`1,490` `exit 1`
+      + `23` unhandled SEH `posix_exit_code`s), and 15s headless Alan Wake 2 smoke (`693` presents,
+      `pso_ok=915 / pso_err=0`, `stubs=0`, `crashes=0`, `AlanWake2.exe` `1088/1088` imports,
+      `unresolved_count=197` uncalled `mfc140u.dll` ordinals, max RSS `4.94 GiB`).
+- [ ] Bridge `*Host` services for W2–W5 Win32 packages beyond `.Unavailable` (and close remaining
+      optional behavioral parity gaps) to raise the `wine_guest_corpus` pass rate from
+      `138 / 1,651` at `342a0f3d9` (`1,513` fail: `1,490` `exit 1` + `23` unhandled SEH
+      `posix_exit_code`s under `*Host.Unavailable`; `0` signals/timeouts/`exit 125`/`exit 126`).
+- [ ] Implement optional `W3b` (`0x3D..0x42`) behavioral parity.
+- [ ] Add 4 KiB subpage-aware `VmTable` probe hooks for 16 KiB Apple Silicon pages.
+- [ ] Resolve the `ucrt_cpp_names` L243 follow-up.
+- [ ] Resolve the `4` unchanged `sspicli.dll -> secur32.dll` `failing` forwards in
+      `wine12_exports.tsv` (`3,616 / 3,620`).
+- [ ] Track/resolve the workspace-wide `blood test --list` hang on Blood `0.0.21` (currently run
+      `blood test` per package/file).
 - [ ] Link a single-binary static `libport_runner.a` (macOS/`ios/PortHost`) once `blood`
       `--emit staticlib` and `ld_flags` support `-l`/`-framework` passthrough, removing the
       `Contents/Frameworks/libaot_*.dylib` workaround.
