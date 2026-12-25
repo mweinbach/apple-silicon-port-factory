@@ -71,12 +71,35 @@ pub struct SocketInfo {
     pub protocol: i32
 }
 
+@derive(Copy, Eq, Show)
+priv enum PendingOpKind {
+    RecvMsg
+    AcceptEx
+    AcceptExRecv
+    ConnectEx
+    TransmitFile
+}
+
+@derive(Copy, Eq, Show)
+priv struct CompletedOpResult {
+    internal: u64
+    internal_high: u64
+    wsa_err: u32
+    wsa_flags: u32
+}
+
 priv struct PendingRecvMsg {
+    kind: PendingOpKind
     op_handle: u64
     sock: u64
+    secondary_sock: u64
     ov_va: u64
     h_event: u64
     signal_slot: u64
+    suppress_iocp: bool
+    iocp_bound: bool
+    iocp_handle: u64
+    iocp_key: u64
     msg_va: u64
     fromlen_va: u64
     flags_out_va: u64
@@ -84,6 +107,10 @@ priv struct PendingRecvMsg {
     name_cap: u32
     ctrl_va: u64
     ctrl_cap: u32
+    out_buf_va: u64
+    recv_data_len: u32
+    local_addr_len: u32
+    remote_addr_len: u32
     want_ctrl: bool
     is_dgram: bool
     buffers: Vec<WsaBuf>
@@ -94,6 +121,7 @@ priv struct PendingRecvMsg {
 priv struct EventSelectEntry {
     h_event: u64
     mask: u32
+    signal_slot: u64
 }
 
 /// Instance-scoped Winsock2 runtime state (startup refcount, open sockets,
@@ -117,6 +145,10 @@ pub struct Ws2State {
     priv event_selects: Map<u64, EventSelectEntry>
     priv dup_sockets: Map<u32, SocketInfo>
     priv next_dup_token: u32
+    priv iocp_assoc: Map<u64, (u64, u64)>
+    priv completion_modes: Map<u64, u8>
+    priv completed_results: Map<u64, CompletedOpResult>
+    priv reactor_handle: u64
 }
 
 /// Construct a fresh, uninitialized `Ws2State` with zeroed extension thunks.
@@ -139,6 +171,10 @@ pub fn Ws2State.new() -> Ws2State {
         event_selects: Map.new()
         dup_sockets: Map.new()
         next_dup_token: 1
+        iocp_assoc: Map.new()
+        completion_modes: Map.new()
+        completed_results: Map.new()
+        reactor_handle: 0u64
     }
 }
 
@@ -238,17 +274,6 @@ priv fn resolve_event_slot(st: Ws2State, h_event: u64) -> u64 needs { EventSigna
         return slot_va
     }
     EventSignaler.event_state_slot(h_event)
-}
-
-priv fn signal_overlapped_sync_st(
-    st: Ws2State,
-    overlapped_va: u64,
-    internal_high: u64,
-) needs { port_guest_mem.GuestMemSys, EventSignaler } {
-    if overlapped_va == 0 { return }
-    write_overlapped_status(overlapped_va, OV_STATUS_SUCCESS, internal_high)
-    let h_event = port_guest_mem.GuestMemSys.rd_u64(overlapped_va + OVERLAPPED_OFF_EVENT)
-    signal_wsa_or_host_event(st, h_event)
 }
 
 priv fn map_win_in_flags(win_flags: u32, allow_peek: bool) -> Option<u32> {
@@ -469,6 +494,7 @@ priv fn cancel_all_ops(mut st: Ws2State, suppress_signal: i32) needs { Ws2Sys } 
 }
 
 priv fn close_all_sockets(mut st: Ws2State) needs { Ws2Sys } {
+    destroy_reactor(mut st)
     let handles: Vec<u64> = Vec.with_capacity(st.sockets.len() + st.dup_sockets.len())
     for info in st.sockets.values_view() {
         handles.push(info.handle)
@@ -479,6 +505,9 @@ priv fn close_all_sockets(mut st: Ws2State) needs { Ws2Sys } {
     st.sockets.clear()
     st.dup_sockets.clear()
     st.event_selects.clear()
+    st.iocp_assoc.clear()
+    st.completion_modes.clear()
+    st.completed_results.clear()
     let err: i32 = 0
     for h in handles {
         let _ = Ws2Sys.close(h, mut err)
@@ -598,23 +627,22 @@ pub fn Ws2State.socket(
     handle
 }
 
-/// `closesocket` — closes `sock`, waking, canceling, and joining any pending
-/// overlapped `WSARecvMsg` operations on that socket.
-pub fn Ws2State.closesocket(
+priv fn closesocket_impl(
     mut st: Ws2State,
     sock: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler, Ws2IocpHook } {
     if require_socket(st, sock).is_none() {
         return SOCKET_ERROR
     }
     let _ = st.sockets.remove(sock)
     let _ = st.event_selects.remove(sock)
+    remove_reactor_watch(st, sock)
     let err: i32 = 0
     let rc = Ws2Sys.close(sock, mut err)
 
     let i: u64 = 0
     while i < st.pending_ops.len() {
-        if st.pending_ops[i].sock == sock {
+        if st.pending_ops[i].sock == sock || st.pending_ops[i].secondary_sock == sock {
             let removed = try { st.pending_ops.swap_remove(i)? } catch { NotFound => break }
             let _ = Ws2Sys.async_cancel_and_free(removed.op_handle, 0)
             if removed.ov_va != 0 {
@@ -626,15 +654,32 @@ pub fn Ws2State.closesocket(
             if removed.signal_slot == 0 && removed.h_event != 0 {
                 signal_wsa_or_host_event(st, removed.h_event)
             }
+            post_iocp_if_enabled(
+                st, removed.sock, removed.iocp_bound, removed.iocp_handle, removed.iocp_key,
+                removed.suppress_iocp, OV_STATUS_CANCELLED, 0u32, removed.ov_va, false,
+            )
         } else {
             i += 1
         }
     }
+    let _ = st.iocp_assoc.remove(sock)
+    let _ = st.completion_modes.remove(sock)
 
     if rc < 0 {
         return fail_errno(err)
     }
     0
+}
+
+/// `closesocket` — closes `sock`, waking, canceling, and joining any pending
+/// overlapped operations on that socket.
+pub fn Ws2State.closesocket(
+    mut st: Ws2State,
+    sock: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler } {
+    provide { Ws2IocpHook.Noop } {
+        closesocket_impl(mut st, sock)
+    }
 }
 
 /// `bind` — translates Win64 `SOCKADDR_IN`/`SOCKADDR_IN6` (`AF_INET6` `23 -> 30`).
@@ -752,6 +797,22 @@ pub fn Ws2State.setsockopt(
     if require_socket(st, sock).is_none() {
         return SOCKET_ERROR
     }
+    if level == SOL_SOCKET && optname == SO_UPDATE_ACCEPT_CONTEXT {
+        if optval_va == 0 || optlen < 8 {
+            return fail_wsa(WSAEFAULT)
+        }
+        let listener = port_guest_mem.GuestMemSys.rd_u64(optval_va)
+        if !st.sockets.contains(listener) {
+            return fail_wsa(WSAENOTSOCK)
+        }
+        return 0
+    }
+    if level == SOL_SOCKET && optname == SO_UPDATE_CONNECT_CONTEXT {
+        if optval_va != 0 && optlen < 0 {
+            return fail_wsa(WSAEFAULT)
+        }
+        return 0
+    }
     if optval_va == 0 || optlen <= 0 {
         return fail_wsa(WSAEFAULT)
     }
@@ -824,6 +885,26 @@ pub fn Ws2State.wsa_ioctl(
     overlapped_va: u64,
     completion_routine_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler } {
+    provide { Ws2IocpHook.Noop } {
+        wsa_ioctl_impl(
+            st, sock, io_control_code, in_buf_va, in_buf_len,
+            out_buf_va, out_buf_len, bytes_returned_va, overlapped_va, completion_routine_va,
+        )
+    }
+}
+
+priv fn wsa_ioctl_impl(
+    st: Ws2State,
+    sock: u64,
+    io_control_code: u32,
+    in_buf_va: u64,
+    in_buf_len: u32,
+    out_buf_va: u64,
+    out_buf_len: u32,
+    bytes_returned_va: u64,
+    overlapped_va: u64,
+    completion_routine_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler, Ws2IocpHook } {
     let .Some(info) = require_socket(st, sock) else {
         return SOCKET_ERROR
     }
@@ -845,7 +926,7 @@ pub fn Ws2State.wsa_ioctl(
         if bytes_returned_va != 0 {
             port_guest_mem.GuestMemSys.wr_u32(bytes_returned_va, 0u32)
         }
-        signal_overlapped_sync_st(st, overlapped_va, 0)
+        complete_overlapped_st(st, sock, overlapped_va, OV_STATUS_SUCCESS, 0u32, true)
         return 0
     }
     if io_control_code == FIONREAD || io_control_code == SIOCATMARK {
@@ -862,7 +943,7 @@ pub fn Ws2State.wsa_ioctl(
         if bytes_returned_va != 0 {
             port_guest_mem.GuestMemSys.wr_u32(bytes_returned_va, 4u32)
         }
-        signal_overlapped_sync_st(st, overlapped_va, 4)
+        complete_overlapped_st(st, sock, overlapped_va, OV_STATUS_SUCCESS, 4u32, true)
         return 0
     }
     if io_control_code == SIO_GET_EXTENSION_FUNCTION_POINTER {
@@ -878,7 +959,7 @@ pub fn Ws2State.wsa_ioctl(
         if bytes_returned_va != 0 {
             port_guest_mem.GuestMemSys.wr_u32(bytes_returned_va, 8u32)
         }
-        signal_overlapped_sync_st(st, overlapped_va, 8)
+        complete_overlapped_st(st, sock, overlapped_va, OV_STATUS_SUCCESS, 8u32, true)
         return 0
     }
     if io_control_code == SIO_KEEPALIVE_VALS {
@@ -893,7 +974,7 @@ pub fn Ws2State.wsa_ioctl(
         if bytes_returned_va != 0 {
             port_guest_mem.GuestMemSys.wr_u32(bytes_returned_va, 0u32)
         }
-        signal_overlapped_sync_st(st, overlapped_va, 0)
+        complete_overlapped_st(st, sock, overlapped_va, OV_STATUS_SUCCESS, 0u32, true)
         return 0
     }
     if io_control_code == SIO_UDP_CONNRESET || io_control_code == SIO_UDP_NETRESET {
@@ -913,7 +994,7 @@ pub fn Ws2State.wsa_ioctl(
         if bytes_returned_va != 0 {
             port_guest_mem.GuestMemSys.wr_u32(bytes_returned_va, 0u32)
         }
-        signal_overlapped_sync_st(st, overlapped_va, 0)
+        complete_overlapped_st(st, sock, overlapped_va, OV_STATUS_SUCCESS, 0u32, true)
         return 0
     }
     if io_control_code == SIO_ADDRESS_LIST_QUERY {
@@ -990,7 +1071,7 @@ pub fn Ws2State.wsa_ioctl(
         if bytes_returned_va != 0 {
             port_guest_mem.GuestMemSys.wr_u32(bytes_returned_va, required.to_u32())
         }
-        signal_overlapped_sync_st(st, overlapped_va, required)
+        complete_overlapped_st(st, sock, overlapped_va, OV_STATUS_SUCCESS, required.to_u32(), true)
         return 0
     }
     if io_control_code == SIO_ROUTING_INTERFACE_QUERY {
@@ -1023,7 +1104,7 @@ pub fn Ws2State.wsa_ioctl(
         if bytes_returned_va != 0 {
             port_guest_mem.GuestMemSys.wr_u32(bytes_returned_va, win_len)
         }
-        signal_overlapped_sync_st(st, overlapped_va, win_len.to_u64())
+        complete_overlapped_st(st, sock, overlapped_va, OV_STATUS_SUCCESS, win_len, true)
         return 0
     }
     if io_control_code == SIO_GET_QOS {
@@ -1043,6 +1124,20 @@ pub fn Ws2State.wsa_send_msg(
     overlapped_va: u64,
     completion_routine_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler } {
+    provide { Ws2IocpHook.Noop } {
+        wsa_send_msg_impl(st, sock, msg_va, flags, bytes_sent_va, overlapped_va, completion_routine_va)
+    }
+}
+
+priv fn wsa_send_msg_impl(
+    st: Ws2State,
+    sock: u64,
+    msg_va: u64,
+    flags: u32,
+    bytes_sent_va: u64,
+    overlapped_va: u64,
+    completion_routine_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler, Ws2IocpHook } {
     let .Some(info) = require_socket(st, sock) else { return SOCKET_ERROR }
     if completion_routine_va != 0 {
         return fail_wsa(WSAEOPNOTSUPP)
@@ -1113,7 +1208,7 @@ pub fn Ws2State.wsa_send_msg(
     if bytes_sent_va != 0 {
         port_guest_mem.GuestMemSys.wr_u32(bytes_sent_va, sent)
     }
-    signal_overlapped_sync_st(st, overlapped_va, sent.to_u64())
+    complete_overlapped_st(st, sock, overlapped_va, OV_STATUS_SUCCESS, sent, true)
     0
 }
 
@@ -1127,6 +1222,19 @@ pub fn Ws2State.wsa_recv_msg(
     overlapped_va: u64,
     completion_routine_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler } {
+    provide { Ws2IocpHook.Noop } {
+        wsa_recv_msg_impl(mut st, sock, msg_va, bytes_recvd_va, overlapped_va, completion_routine_va)
+    }
+}
+
+priv fn wsa_recv_msg_impl(
+    mut st: Ws2State,
+    sock: u64,
+    msg_va: u64,
+    bytes_recvd_va: u64,
+    overlapped_va: u64,
+    completion_routine_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler, Ws2IocpHook } {
     let .Some(info) = require_socket(st, sock) else { return SOCKET_ERROR }
     if completion_routine_va != 0 {
         return fail_wsa(WSAEOPNOTSUPP)
@@ -1209,22 +1317,26 @@ pub fn Ws2State.wsa_recv_msg(
         if bytes_recvd_va != 0 {
             port_guest_mem.GuestMemSys.wr_u32(bytes_recvd_va, copied)
         }
+        if overlapped_va != 0 {
+            let _ = st.completed_results.remove(overlapped_va)
+        }
+        refresh_reactor_watch(st, sock)
         if truncated {
             if overlapped_va != 0 {
-                write_overlapped_status(overlapped_va, OV_STATUS_BUFFER_OVERFLOW, copied.to_u64())
-                let h_ev = port_guest_mem.GuestMemSys.rd_u64(overlapped_va + OVERLAPPED_OFF_EVENT)
-                signal_wsa_or_host_event(st, h_ev)
+                complete_overlapped_st(st, sock, overlapped_va, OV_STATUS_BUFFER_OVERFLOW, copied, true)
             }
             return fail_wsa(WSAEMSGSIZE)
         }
-        signal_overlapped_sync_st(st, overlapped_va, copied.to_u64())
+        complete_overlapped_st(st, sock, overlapped_va, OV_STATUS_SUCCESS, copied, true)
         return 0
     }
 
     if overlapped_va != 0 && Ws2Sys.errno_is_wouldblock(err) != 0 {
-        let h_event = port_guest_mem.GuestMemSys.rd_u64(overlapped_va + OVERLAPPED_OFF_EVENT)
+        let _ = st.completed_results.remove(overlapped_va)
+        let (h_event, suppress_iocp) = split_overlapped_event(overlapped_va)
         let signal_slot = resolve_event_slot(st, h_event)
         let aligned_slot = if signal_slot != 0 && (signal_slot & 3) == 0 { signal_slot } else { 0 }
+        let (iocp_bound, iocp_handle, iocp_key) = capture_iocp_assoc(st, sock)
         write_overlapped_status(overlapped_va, OV_STATUS_PENDING, 0)
         let start_err: i32 = 0
         let op_handle = Ws2Sys.async_recvmsg_start(
@@ -1235,11 +1347,17 @@ pub fn Ws2State.wsa_recv_msg(
             return fail_errno(start_err)
         }
         st.pending_ops.push(PendingRecvMsg {
+            kind: .RecvMsg
             op_handle
             sock
+            secondary_sock: 0u64
             ov_va: overlapped_va
             h_event
             signal_slot: aligned_slot
+            suppress_iocp
+            iocp_bound
+            iocp_handle
+            iocp_key
             msg_va
             fromlen_va: 0
             flags_out_va: 0
@@ -1247,6 +1365,10 @@ pub fn Ws2State.wsa_recv_msg(
             name_cap: msg.namelen.cast_unsigned()
             ctrl_va: msg.control.buf
             ctrl_cap: msg.control.len
+            out_buf_va: 0u64
+            recv_data_len: 0u32
+            local_addr_len: 0u32
+            remote_addr_len: 0u32
             want_ctrl
             is_dgram
             buffers: move buffers
@@ -1259,8 +1381,8 @@ pub fn Ws2State.wsa_recv_msg(
 }
 
 /// `WSAGetOverlappedResult` — returns `1` (`TRUE`) on completion, `0` (`FALSE`) on
-/// pending (`WSA_IO_INCOMPLETE`) or error. Copies staged payload, peer address, and
-/// control messages into guest memory via `port_guest_mem` and frees the async op.
+/// pending (`WSA_IO_INCOMPLETE`) or error. Copies staged results into guest
+/// memory via `port_guest_mem` and frees the async op.
 pub fn Ws2State.wsa_get_overlapped_result(
     mut st: Ws2State,
     sock: u64,
@@ -1269,139 +1391,37 @@ pub fn Ws2State.wsa_get_overlapped_result(
     wait: bool,
     flags_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler } {
-    if require_socket(st, sock).is_none() {
-        return win32_abi_core.FALSE
+    provide { Ws2IocpHook.Noop } {
+        st.wsa_get_overlapped_result_with_iocp(sock, overlapped_va, bytes_transferred_va, wait, flags_va)
     }
-    if overlapped_va == 0 || bytes_transferred_va == 0 || flags_va == 0 {
-        wsa_set_last_error(WSAEFAULT)
-        return win32_abi_core.FALSE
-    }
-    let found: Option<u64> = .None
-    for i in 0u64..st.pending_ops.len() {
-        if st.pending_ops[i].sock == sock && st.pending_ops[i].ov_va == overlapped_va {
-            found = .Some(i)
-            break
-        }
-    }
-    if found is .Some(idx) {
-        let cap = st.pending_ops[idx].total_data_cap
-        let op_handle = st.pending_ops[idx].op_handle
-        let data_buf: Vec<u8> = []
-        data_buf.resize_u8(if cap > 0 { cap.to_u64() } else { 1 }, 0)
-        let name_buf: [u8; 28] = [0; 28]
-        let ctrl_buf: Vec<u8> = []
-        ctrl_buf.resize_u8(SHIM_MAX_CTRL_CAP.to_u64(), 0)
-        let out_data_len: u32 = 0
-        let out_name_len: u32 = 0
-        let out_ctrl_len: u32 = 0
-        let out_flags: u32 = 0
-        let out_errno: i32 = 0
-        let timeout_ms: i32 = if wait { -1 } else { 0 }
-        let wrc = Ws2Sys.async_wait(
-            op_handle, timeout_ms,
-            mut data_buf.view_of_mut(), cap, mut out_data_len,
-            mut name_buf, SHIM_MAX_NAME_CAP, mut out_name_len,
-            mut ctrl_buf.view_of_mut(), SHIM_MAX_CTRL_CAP, mut out_ctrl_len,
-            mut out_flags, mut out_errno,
-        )
-        if wrc == 0 {
-            wsa_set_last_error(WSA_IO_INCOMPLETE)
-            return win32_abi_core.FALSE
-        }
-        let op = try { st.pending_ops.swap_remove(idx)? } catch {
-            NotFound => {
-                wsa_set_last_error(WSAEINVAL)
-                return win32_abi_core.FALSE
-            }
-        }
-        let _ = Ws2Sys.async_cancel_and_free(op.op_handle, 0)
-        if wrc < 0 {
-            wsa_set_last_error(WSA_OPERATION_ABORTED)
-            return win32_abi_core.FALSE
-        }
-        if out_errno != 0 {
-            let status = if Ws2Sys.errno_is_canceled(out_errno) != 0 {
-                OV_STATUS_CANCELLED
-            } else {
-                OV_STATUS_UNSUCCESSFUL
-            }
-            write_overlapped_status(overlapped_va, status, 0)
-            port_guest_mem.GuestMemSys.wr_u32(bytes_transferred_va, 0)
-            port_guest_mem.GuestMemSys.wr_u32(flags_va, 0)
-            if op.signal_slot == 0 && op.h_event != 0 {
-                signal_wsa_or_host_event(st, op.h_event)
-            }
-            wsa_set_last_error(Ws2Sys.errno_to_wsa(out_errno))
-            return win32_abi_core.FALSE
-        }
-        let (copied, win_flags, truncated) = apply_recvmsg_result(
-            op.msg_va, op.fromlen_va, op.flags_out_va, op.is_dgram, op.buffers.view_of(),
-            op.name_va, op.name_cap,
-            op.ctrl_va, op.ctrl_cap, op.want_ctrl,
-            data_buf.view_of(), out_data_len,
-            name_buf, out_name_len,
-            ctrl_buf.view_of(), out_ctrl_len,
-            out_flags,
-        )
-        let status = if truncated { OV_STATUS_BUFFER_OVERFLOW } else { OV_STATUS_SUCCESS }
-        write_overlapped_status(overlapped_va, status, copied.to_u64())
-        port_guest_mem.GuestMemSys.wr_u32(bytes_transferred_va, copied)
-        port_guest_mem.GuestMemSys.wr_u32(flags_va, win_flags)
-        if op.signal_slot == 0 && op.h_event != 0 {
-            signal_wsa_or_host_event(st, op.h_event)
-        }
-        if truncated {
-            wsa_set_last_error(WSAEMSGSIZE)
-            return win32_abi_core.FALSE
-        }
-        return win32_abi_core.TRUE
-    }
-
-    let ov = Overlapped.read_guest(overlapped_va)
-    if ov.internal == OV_STATUS_PENDING {
-        wsa_set_last_error(WSA_IO_INCOMPLETE)
-        return win32_abi_core.FALSE
-    }
-    if ov.internal == OV_STATUS_SUCCESS {
-        port_guest_mem.GuestMemSys.wr_u32(bytes_transferred_va, (ov.internal_high & 0xFFFF_FFFF).to_u32())
-        port_guest_mem.GuestMemSys.wr_u32(flags_va, 0)
-        return win32_abi_core.TRUE
-    }
-    if ov.internal == OV_STATUS_CANCELLED {
-        wsa_set_last_error(WSA_OPERATION_ABORTED)
-        return win32_abi_core.FALSE
-    }
-    if ov.internal == OV_STATUS_BUFFER_OVERFLOW {
-        port_guest_mem.GuestMemSys.wr_u32(bytes_transferred_va, (ov.internal_high & 0xFFFF_FFFF).to_u32())
-        wsa_set_last_error(WSAEMSGSIZE)
-        return win32_abi_core.FALSE
-    }
-    wsa_set_last_error(WSAEINVAL)
-    win32_abi_core.FALSE
 }
 
 // ---------------------------------------------------------------------------
-// Honest unsupported extension handlers (4 of the 6 `WSAID_*` GUIDs)
+// Legacy zero-argument compatibility wrappers (use `wsa_*` or `dispatch_ws2*`)
 // ---------------------------------------------------------------------------
 
-/// `AcceptEx` (honest `WSAEOPNOTSUPP`, returns `FALSE`).
+/// Legacy zero-argument `AcceptEx` wrapper preserved for ABI compatibility;
+/// use `Ws2State.wsa_accept_ex` or `dispatch_ws2*` for full `AcceptEx`.
 pub fn Ws2State.accept_ex(_st: Ws2State) -> i32 needs { port_guest_mem.GuestMemSys } {
     wsa_set_last_error(WSAEOPNOTSUPP)
     win32_abi_core.FALSE
 }
 
-/// `ConnectEx` (honest `WSAEOPNOTSUPP`, returns `FALSE`).
+/// Legacy zero-argument `ConnectEx` wrapper preserved for ABI compatibility;
+/// use `Ws2State.wsa_connect_ex` or `dispatch_ws2*` for full `ConnectEx`.
 pub fn Ws2State.connect_ex(_st: Ws2State) -> i32 needs { port_guest_mem.GuestMemSys } {
     wsa_set_last_error(WSAEOPNOTSUPP)
     win32_abi_core.FALSE
 }
 
-/// `GetAcceptExSockaddrs` (honest `WSAEOPNOTSUPP`).
+/// Legacy zero-argument `GetAcceptExSockaddrs` wrapper preserved for ABI compatibility;
+/// use `Ws2State.wsa_get_accept_ex_sockaddrs` or `dispatch_ws2*` for full decode.
 pub fn Ws2State.get_accept_ex_sockaddrs(_st: Ws2State) needs { port_guest_mem.GuestMemSys } {
     wsa_set_last_error(WSAEOPNOTSUPP)
 }
 
-/// `TransmitFile` (honest `WSAEOPNOTSUPP`, returns `FALSE`).
+/// Legacy zero-argument `TransmitFile` wrapper preserved for ABI compatibility;
+/// use `Ws2State.wsa_transmit_file` or `dispatch_ws2*` for full `TransmitFile`.
 pub fn Ws2State.transmit_file(_st: Ws2State) -> i32 needs { port_guest_mem.GuestMemSys } {
     wsa_set_last_error(WSAEOPNOTSUPP)
     win32_abi_core.FALSE

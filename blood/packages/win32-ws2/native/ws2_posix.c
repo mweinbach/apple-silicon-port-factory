@@ -3,7 +3,7 @@
 #define _DARWIN_C_SOURCE 1
 #endif
 
-#include "ws2_posix.h"
+#include "ws2_internal.h"
 
 #include <errno.h>
 #include <stddef.h>
@@ -17,6 +17,10 @@ static void ws2_set_err(int32_t *out_errno, int32_t err) {
     if (out_errno != NULL) {
         *out_errno = err;
     }
+}
+
+void aspf_ws2_int_set_err(int32_t *out_errno, int32_t err) {
+    ws2_set_err(out_errno, err);
 }
 
 uint32_t aspf_ws2_errno_to_wsa(int32_t err) {
@@ -187,10 +191,10 @@ int32_t aspf_ws2_errno_is_canceled(int32_t err) {
 #include <time.h>
 #include <unistd.h>
 
-#define WS2_FREE_END UINT32_MAX
-#define WS2_MAX_SLOTS 0x3FFFFFFEu
-#define WS2_MAX_GEN   0x7FFFFFFEu
-#define WS2_TAG_OP    (1ULL << 63)
+#define WS2_FREE_END ASPF_WS2_FREE_END
+#define WS2_MAX_SLOTS ASPF_WS2_MAX_SLOTS
+#define WS2_MAX_GEN   ASPF_WS2_MAX_GEN
+#define WS2_TAG_OP    ASPF_WS2_TAG_OP
 
 /* Bit layout of win32-rt-base/sync.blood's 4-byte `Event` state word:
  * bit 0 = EVENT_SIGNALED_BIT (0x0000_0001), bit 1 = EVENT_AUTO_PULSE_BIT (0x0000_0002),
@@ -219,62 +223,13 @@ static void ws2_event_reset_slot(_Atomic uint32_t *slot) {
         slot, ~(WS2_EVENT_BIT_SIGNALED | WS2_EVENT_BIT_AUTO_PULSE), memory_order_acq_rel);
 }
 
-typedef struct {
-    void *ptr;
-    uint32_t gen;
-    uint32_t next_free;
-} ws2_slot_t;
+void aspf_ws2_int_event_signal_slot(_Atomic uint32_t *slot) {
+    ws2_event_signal_slot(slot);
+}
 
-typedef struct {
-    ws2_slot_t *slots;
-    size_t cap;
-    uint32_t free_head;
-    uint64_t tag;
-} ws2_tbl_t;
-
-typedef struct {
-    pthread_mutex_t mu;
-    uint32_t refs;          /* protected by g_tbl_mu */
-    uint8_t closed;         /* protected by mu */
-    uint8_t nonblocking;    /* protected by mu */
-    uint8_t listening;      /* protected by mu */
-    uint8_t connecting;     /* protected by mu */
-    uint8_t udp_connreset;  /* protected by mu; default 1 (TRUE) */
-    uint8_t udp_netreset;   /* protected by mu; default 1 (TRUE) */
-    int32_t rcv_timeout_ms; /* protected by mu; 0 = infinite */
-    int32_t snd_timeout_ms; /* protected by mu; 0 = infinite */
-    int fd;
-    int wake_r;
-    int wake_w;
-    int socktype;
-} ws2_sock_t;
-
-typedef struct {
-    pthread_mutex_t mu;
-    pthread_cond_t cv;
-    pthread_t tid;
-    uint32_t refs;   /* protected by g_tbl_mu */
-    uint8_t started;
-    uint8_t done;
-    uint8_t canceled;
-    uint8_t suppress_signal;
-    ws2_sock_t *sock;
-    int wake_r;
-    int wake_w;
-    uint32_t req_flags;
-    int32_t want_ctrl;
-    uint64_t signal_slot_va;
-    uint8_t *data;
-    uint32_t data_cap;
-    uint32_t data_len;
-    uint8_t name[ASPF_WS2_MAX_NAME_CAP];
-    uint32_t name_cap;
-    uint32_t name_len;
-    uint8_t ctrl[ASPF_WS2_MAX_CTRL_CAP];
-    uint32_t ctrl_len;
-    uint32_t out_flags;
-    int32_t out_errno;
-} ws2_op_t;
+void aspf_ws2_int_event_reset_slot(_Atomic uint32_t *slot) {
+    ws2_event_reset_slot(slot);
+}
 
 /*
  * Generational handle tables encode `tag | (gen << 32) | ((idx + 1) << 2)` with
@@ -434,6 +389,7 @@ static void ws2_op_unref(ws2_op_t *op) {
     pthread_mutex_unlock(&g_tbl_mu);
     if (rem == 0u) {
         ws2_sock_unref(op->sock);
+        ws2_sock_unref(op->secondary_sock);
         if (op->wake_r >= 0) {
             (void)close(op->wake_r);
         }
@@ -485,6 +441,42 @@ static void ws2_wake_fd(int wfd) {
     do {
         wr = write(wfd, &byte, 1u);
     } while (wr < 0 && errno == EINTR);
+}
+
+ws2_sock_t *aspf_ws2_int_sock_acquire(uint64_t handle) { return ws2_sock_acquire(handle); }
+ws2_sock_t *aspf_ws2_int_sock_detach(uint64_t handle) { return (ws2_sock_t *)ws2_tbl_detach(&g_sock_tbl, handle); }
+void aspf_ws2_int_sock_unref(ws2_sock_t *sock) { ws2_sock_unref(sock); }
+int aspf_ws2_int_sock_is_closed(ws2_sock_t *sock) { return ws2_sock_is_closed(sock); }
+void aspf_ws2_int_op_unref(ws2_op_t *op) { ws2_op_unref(op); }
+int aspf_ws2_int_fd_setup(int fd) { return ws2_fd_setup(fd); }
+int aspf_ws2_int_make_pipe(int *out_r, int *out_w) { return ws2_make_pipe(out_r, out_w); }
+void aspf_ws2_int_wake_fd(int wfd) { ws2_wake_fd(wfd); }
+
+ws2_op_t *aspf_ws2_int_op_alloc(void) {
+    ws2_op_t *op = (ws2_op_t *)calloc(1u, sizeof(*op));
+    if (op == NULL) {
+        return NULL;
+    }
+    op->wake_r = -1;
+    op->wake_w = -1;
+    op->refs = 1u;
+    if (pthread_mutex_init(&op->mu, NULL) != 0) {
+        free(op);
+        return NULL;
+    }
+    if (pthread_cond_init(&op->cv, NULL) != 0) {
+        (void)pthread_mutex_destroy(&op->mu);
+        free(op);
+        return NULL;
+    }
+    return op;
+}
+
+uint64_t aspf_ws2_int_op_insert(ws2_op_t *op) {
+    pthread_mutex_lock(&g_tbl_mu);
+    uint64_t h = ws2_tbl_insert_locked(&g_op_tbl, op);
+    pthread_mutex_unlock(&g_tbl_mu);
+    return h;
 }
 
 static int ws2_read_sockaddr(const uint8_t *src, uint32_t src_len, struct sockaddr_storage *out_ss, socklen_t *out_len) {
@@ -780,7 +772,9 @@ static int32_t ws2_recv_once(
     return 0;
 }
 
-static uint64_t ws2_sock_register_fd(int fd, int host_type, uint8_t nonblocking, int32_t *out_errno) {
+static uint64_t ws2_sock_register_fd(
+    int fd, int host_af, int host_type, int host_proto, uint8_t nonblocking, int32_t *out_errno
+) {
     int one = 1;
     if (ws2_fd_setup(fd) != 0 || setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) != 0) {
         ws2_set_err(out_errno, (int32_t)errno);
@@ -796,7 +790,9 @@ static uint64_t ws2_sock_register_fd(int fd, int host_type, uint8_t nonblocking,
     sock->fd = fd;
     sock->wake_r = -1;
     sock->wake_w = -1;
+    sock->af = host_af;
     sock->socktype = host_type;
+    sock->proto = host_proto;
     sock->nonblocking = nonblocking;
     sock->udp_connreset = 1u;
     sock->udp_netreset = 1u;
@@ -911,7 +907,7 @@ uint64_t aspf_ws2_socket(int32_t af, int32_t type, int32_t proto, int32_t *out_e
         ws2_set_err(out_errno, (int32_t)errno);
         return 0u;
     }
-    return ws2_sock_register_fd(fd, host_type, 0u, out_errno);
+    return ws2_sock_register_fd(fd, host_af, host_type, host_proto, 0u, out_errno);
 }
 
 int32_t aspf_ws2_close(uint64_t sock_handle, int32_t *out_errno) {
@@ -946,6 +942,9 @@ int32_t aspf_ws2_bind(uint64_t sock_handle, const uint8_t *addr, uint32_t addr_l
     } else if (bind(sock->fd, (const struct sockaddr *)&ss, sl) != 0) {
         ws2_set_err(out_errno, (int32_t)errno);
     } else {
+        pthread_mutex_lock(&sock->mu);
+        sock->bound = 1u;
+        pthread_mutex_unlock(&sock->mu);
         ret = 0;
     }
     ws2_sock_unref(sock);
@@ -1075,6 +1074,9 @@ int32_t aspf_ws2_getsockopt(
             uint32_t wsa_err = aspf_ws2_errno_to_wsa((int32_t)so_err);
             memcpy(aligned_buf, &wsa_err, sizeof(wsa_err));
             pthread_mutex_lock(&sock->mu);
+            if (sock->connecting != 0u && so_err == 0) {
+                sock->connected = 1u;
+            }
             sock->connecting = 0u;
             pthread_mutex_unlock(&sock->mu);
         }
@@ -1726,12 +1728,24 @@ uint64_t aspf_ws2_accept(
             return 0u;
         }
     }
+    pthread_mutex_lock(&sock->mu);
+    int saf = sock->af;
     int stype = sock->socktype;
+    int sproto = sock->proto;
+    pthread_mutex_unlock(&sock->mu);
     ws2_sock_unref(sock);
 
-    uint64_t nh = ws2_sock_register_fd(cfd, stype, inherit_nb, out_errno);
+    uint64_t nh = ws2_sock_register_fd(cfd, saf, stype, sproto, inherit_nb, out_errno);
     if (nh == 0u) {
         return 0u;
+    }
+    ws2_sock_t *ns = ws2_sock_acquire(nh);
+    if (ns != NULL) {
+        pthread_mutex_lock(&ns->mu);
+        ns->bound = 1u;
+        ns->connected = 1u;
+        pthread_mutex_unlock(&ns->mu);
+        ws2_sock_unref(ns);
     }
     if (inout_len != NULL) {
         uint32_t cap = *inout_len;
@@ -1769,6 +1783,7 @@ int32_t aspf_ws2_connect(
     if (rc == 0) {
         pthread_mutex_lock(&sock->mu);
         sock->connecting = 0u;
+        sock->connected = 1u;
         pthread_mutex_unlock(&sock->mu);
         ws2_sock_unref(sock);
         return 0;
@@ -1803,6 +1818,11 @@ int32_t aspf_ws2_connect(
         socklen_t el = (socklen_t)sizeof(so_err);
         if (getsockopt(sock->fd, SOL_SOCKET, SO_ERROR, &so_err, &el) != 0) {
             so_err = errno;
+        }
+        if (so_err == 0) {
+            pthread_mutex_lock(&sock->mu);
+            sock->connected = 1u;
+            pthread_mutex_unlock(&sock->mu);
         }
         ws2_sock_unref(sock);
         if (so_err != 0) {
@@ -2184,8 +2204,12 @@ uint64_t aspf_ws2_dup(uint64_t sock_handle, int32_t *out_errno) {
     uint8_t nb = sock->nonblocking;
     uint8_t ucr = sock->udp_connreset;
     uint8_t unr = sock->udp_netreset;
-    pthread_mutex_unlock(&sock->mu);
+    uint8_t sb = sock->bound;
+    uint8_t sc = sock->connected;
+    int saf = sock->af;
     int stype = sock->socktype;
+    int sproto = sock->proto;
+    pthread_mutex_unlock(&sock->mu);
     int dfd = dup(sock->fd);
     int saved = errno;
     ws2_sock_unref(sock);
@@ -2193,13 +2217,15 @@ uint64_t aspf_ws2_dup(uint64_t sock_handle, int32_t *out_errno) {
         ws2_set_err(out_errno, (int32_t)saved);
         return 0u;
     }
-    uint64_t nh = ws2_sock_register_fd(dfd, stype, nb, out_errno);
+    uint64_t nh = ws2_sock_register_fd(dfd, saf, stype, sproto, nb, out_errno);
     if (nh != 0u) {
         ws2_sock_t *ns = ws2_sock_acquire(nh);
         if (ns != NULL) {
             pthread_mutex_lock(&ns->mu);
             ns->udp_connreset = ucr;
             ns->udp_netreset = unr;
+            ns->bound = sb;
+            ns->connected = sc;
             pthread_mutex_unlock(&ns->mu);
             ws2_sock_unref(ns);
         }

@@ -319,6 +319,62 @@ int32_t aspf_ws2_getservbyport(
 /* Sleeps for ms milliseconds (used only for polling in multi-event wait). */
 void aspf_ws2_sleep_ms(uint32_t ms);
 
+/* Winsock2 WSAEventSelect event bits shared with the Apple kqueue reactor. */
+enum {
+    ASPF_WS2_FD_READ    = 0x0001u,
+    ASPF_WS2_FD_WRITE   = 0x0002u,
+    ASPF_WS2_FD_OOB     = 0x0004u,
+    ASPF_WS2_FD_ACCEPT  = 0x0008u,
+    ASPF_WS2_FD_CONNECT = 0x0010u,
+    ASPF_WS2_FD_CLOSE   = 0x0020u
+};
+
+/* TransmitFile post-transfer socket disposition flags. */
+enum {
+    ASPF_WS2_TF_DISCONNECT   = 0x0001u,
+    ASPF_WS2_TF_REUSE_SOCKET = 0x0002u
+};
+
+/* Returns 1 iff sock has been successfully bound or accepted, 0 otherwise. */
+int32_t aspf_ws2_is_bound(uint64_t sock);
+
+/* Moves accepted_sock's native fd onto s_accept via dup2, marks s_accept bound
+ * and connected, inherits listener non-blocking mode, and consumes accepted_sock. */
+int32_t aspf_ws2_adopt_accepted(
+    uint64_t s_listen, uint64_t s_accept, uint64_t accepted_sock, int32_t *out_errno
+);
+
+/* Applies TF_DISCONNECT / TF_REUSE_SOCKET to sock while keeping its handle. */
+int32_t aspf_ws2_apply_transmit_flags(uint64_t sock, uint32_t flags, int32_t *out_errno);
+
+/* Pure-C async AcceptEx worker (polls listen socket, adopts accepted fd into
+ * s_accept, stages local sockaddr in ctrl and peer sockaddr in name, and
+ * optionally receives up to recv_cap initial payload bytes into data). */
+uint64_t aspf_ws2_async_accept_start(
+    uint64_t s_listen, uint64_t s_accept, uint32_t recv_cap,
+    uint64_t signal_slot_va, int32_t *out_errno
+);
+
+/* Pure-C async ConnectEx / TransmitFile worker (optionally waits for pending
+ * connect completion via POLLOUT + SO_ERROR, sends data[0..data_len], records
+ * sent_so_far + sent in out_data_len, and applies optional tf_flags). */
+uint64_t aspf_ws2_async_connect_send_start(
+    uint64_t sock, int32_t already_connected,
+    const uint8_t *data, uint32_t data_len, uint32_t sent_so_far,
+    uint32_t tf_flags, uint64_t signal_slot_va, int32_t *out_errno
+);
+
+/* Apple kqueue background reactor for WSAEventSelect (EVFILT_USER wake). */
+uint64_t aspf_ws2_reactor_create(int32_t *out_errno);
+int32_t aspf_ws2_reactor_set(
+    uint64_t reactor, uint64_t sock, uint32_t fd_mask,
+    uint64_t signal_slot_va, int32_t *out_errno
+);
+int32_t aspf_ws2_reactor_remove(uint64_t reactor, uint64_t sock);
+void aspf_ws2_reactor_refresh(uint64_t reactor, uint64_t sock);
+void aspf_ws2_reactor_destroy(uint64_t reactor);
+uint32_t aspf_ws2_reactor_active_count(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -24,6 +24,10 @@ pub const ALL_SLOT_COUNT: u64 = 114
 pub const ALL_DIRECT_EXPORT_COUNT: u64 = 109
 /// Total ordinal rows in `export_ordinals()` (`1..=23`, `51..=57`, `101..=116`, `151`, `500`, `1142`).
 pub const STANDARD_ORDINAL_COUNT: u64 = 49
+/// Dense catalog slot ID of `ws2_32.dll!getsockopt`.
+pub const SLOT_ID_GETSOCKOPT: u32 = 8u32
+/// Secondary `ws2_32.dll` fixed ordinal alias for `getsockopt` (alongside `#7`).
+pub const GETSOCKOPT_ALIAS_ORDINAL: u16 = 1142u16
 
 /// All dispatchable `win32_ws2` entry points (17 direct exports + 5 extension-only
 /// entry points; `WsaSendMsg` is exposed both directly and via `WSAID_WSASENDMSG`).
@@ -188,13 +192,14 @@ priv fn ret_i32(v: i32) -> u64 {
     v.to_i64().cast_unsigned()
 }
 
-/// Dispatch one `Ws2Export` with positional Win64 arguments (`RCX, RDX, R8, R9, stack...`).
+/// Dispatch one `Ws2Export` with positional Win64 arguments (`RCX, RDX, R8, R9, stack...`)
+/// and active `Ws2IocpHook` + `Ws2FileReadHook` layers.
 /// Returns the Win64 `RAX` value (`i32` sign-extended, `u16`/`u32` zero-extended, `SOCKET` full 64-bit).
-pub fn dispatch_ws2(
+pub fn dispatch_ws2_with_hooks(
     mut st: Ws2State,
     export: Ws2Export,
     args: [u64],
-) -> u64 needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler, Ws2IocpHook, Ws2FileReadHook } {
     match export {
         .WsaStartup => ret_i32(st.wsa_startup((arg_u64(args, 0) & 0xFFFF).to_u16(), arg_u64(args, 1)))
         .WsaCleanup => ret_i32(st.wsa_cleanup())
@@ -204,7 +209,7 @@ pub fn dispatch_ws2(
             0
         }
         .Socket => st.socket(arg_i32(args, 0), arg_i32(args, 1), arg_i32(args, 2))
-        .CloseSocket => ret_i32(st.closesocket(arg_u64(args, 0)))
+        .CloseSocket => ret_i32(st.closesocket_with_iocp(arg_u64(args, 0)))
         .Bind => ret_i32(st.bind(arg_u64(args, 0), arg_u64(args, 1), arg_i32(args, 2)))
         .GetSockName => ret_i32(st.getsockname(arg_u64(args, 0), arg_u64(args, 1), arg_u64(args, 2)))
         .GetSockOpt => ret_i32(st.getsockopt(
@@ -217,7 +222,7 @@ pub fn dispatch_ws2(
         .Htons => htons((arg_u64(args, 0) & 0xFFFF).to_u16()).to_u64()
         .Ntohl => ntohl(arg_u32(args, 0)).to_u64()
         .Ntohs => ntohs((arg_u64(args, 0) & 0xFFFF).to_u16()).to_u64()
-        .WsaIoctl => ret_i32(st.wsa_ioctl(
+        .WsaIoctl => ret_i32(st.wsa_ioctl_with_iocp(
             arg_u64(args, 0),
             arg_u32(args, 1),
             arg_u64(args, 2),
@@ -228,7 +233,7 @@ pub fn dispatch_ws2(
             arg_u64(args, 7),
             arg_u64(args, 8),
         ))
-        .WsaSendMsg => ret_i32(st.wsa_send_msg(
+        .WsaSendMsg => ret_i32(st.wsa_send_msg_with_iocp(
             arg_u64(args, 0),
             arg_u64(args, 1),
             arg_u32(args, 2),
@@ -236,27 +241,73 @@ pub fn dispatch_ws2(
             arg_u64(args, 4),
             arg_u64(args, 5),
         ))
-        .WsaGetOverlappedResult => ret_i32(st.wsa_get_overlapped_result(
+        .WsaGetOverlappedResult => ret_i32(st.wsa_get_overlapped_result_with_iocp(
             arg_u64(args, 0),
             arg_u64(args, 1),
             arg_u64(args, 2),
             arg_u32(args, 3) != 0u32,
             arg_u64(args, 4),
         ))
-        .WsaRecvMsg => ret_i32(st.wsa_recv_msg(
+        .WsaRecvMsg => ret_i32(st.wsa_recv_msg_with_iocp(
             arg_u64(args, 0),
             arg_u64(args, 1),
             arg_u64(args, 2),
             arg_u64(args, 3),
             arg_u64(args, 4),
         ))
-        .AcceptEx => ret_i32(st.accept_ex())
-        .ConnectEx => ret_i32(st.connect_ex())
+        .AcceptEx => ret_i32(st.wsa_accept_ex(
+            arg_u64(args, 0),
+            arg_u64(args, 1),
+            arg_u64(args, 2),
+            arg_u32(args, 3),
+            arg_u32(args, 4),
+            arg_u32(args, 5),
+            arg_u64(args, 6),
+            arg_u64(args, 7),
+        ))
+        .ConnectEx => ret_i32(st.wsa_connect_ex(
+            arg_u64(args, 0),
+            arg_u64(args, 1),
+            arg_i32(args, 2),
+            arg_u64(args, 3),
+            arg_u32(args, 4),
+            arg_u64(args, 5),
+            arg_u64(args, 6),
+        ))
         .GetAcceptExSockaddrs => {
-            st.get_accept_ex_sockaddrs()
+            st.wsa_get_accept_ex_sockaddrs(
+                arg_u64(args, 0),
+                arg_u32(args, 1),
+                arg_u32(args, 2),
+                arg_u32(args, 3),
+                arg_u64(args, 4),
+                arg_u64(args, 5),
+                arg_u64(args, 6),
+                arg_u64(args, 7),
+            )
             0
         }
-        .TransmitFile => ret_i32(st.transmit_file())
+        .TransmitFile => ret_i32(st.wsa_transmit_file(
+            arg_u64(args, 0),
+            arg_u64(args, 1),
+            arg_u32(args, 2),
+            arg_u32(args, 3),
+            arg_u64(args, 4),
+            arg_u64(args, 5),
+            arg_u32(args, 6),
+        ))
+    }
+}
+
+/// Dispatch one `Ws2Export` with positional Win64 arguments (`RCX, RDX, R8, R9, stack...`)
+/// under default `Ws2IocpHook.Noop` and `Ws2FileReadHook.Unavailable`.
+pub fn dispatch_ws2(
+    mut st: Ws2State,
+    export: Ws2Export,
+    args: [u64],
+) -> u64 needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler } {
+    provide { Ws2IocpHook.Noop, Ws2FileReadHook.Unavailable } {
+        dispatch_ws2_with_hooks(mut st, export, args)
     }
 }
 
@@ -508,7 +559,22 @@ pub fn export_ordinals() -> Vec<Ws2OrdinalEntry> {
     out
 }
 
-/// Register all 95 direct `ws2_32.dll` exports by name and all 49 ordinals via
+/// Return all fixed `ws2_32.dll` ordinals (primary plus any alias) for catalog
+/// slot `id` in ascending order (`[7, 1142]` for `getsockopt` slot `8`).
+pub fn export_ordinals_for_id(id: u32) -> Vec<u16> {
+    let out: Vec<u16> = []
+    if export_entry(id) is .Some(e) && !e.is_extension_only {
+        if e.ordinal is .Some(ord) {
+            out.push(ord)
+        }
+        if id == SLOT_ID_GETSOCKOPT {
+            out.push(GETSOCKOPT_ALIAS_ORDINAL)
+        }
+    }
+    out
+}
+
+/// Register all direct `ws2_32.dll` exports by name and all 49 ordinals via
 /// `resolve_va(id)`, returning the `ExtensionThunks` table for the 6 `WSAID_*`
 /// extensions.
 pub fn register_all_exports(
@@ -521,15 +587,12 @@ pub fn register_all_exports(
             let va = resolve_va(id)
             if va != 0 {
                 reg.register_export(DLL_NAME, .Name(e.name.clone()), .FnPtr(va))
-                if e.ordinal is .Some(ord) {
+                let ords = export_ordinals_for_id(id)
+                for ord in ords {
                     reg.register_export(DLL_NAME, .Ordinal(ord), .FnPtr(va))
                 }
             }
         }
-    }
-    let gso_va = resolve_va(8u32)
-    if gso_va != 0 {
-        reg.register_export(DLL_NAME, .Ordinal(1142u16), .FnPtr(gso_va))
     }
     ExtensionThunks {
         wsa_recv_msg: resolve_va(17u32)
@@ -550,14 +613,15 @@ pub fn register_all_exports_at(
     register_all_exports(mut reg) { id => base_va + id.to_u64() * stride }
 }
 
-/// Dispatch one entry in the full catalog by dense slot `id` (`0..ALL_SLOT_COUNT`).
-pub fn dispatch_ws2_by_id(
+/// Dispatch one entry in the full catalog by dense slot `id` (`0..ALL_SLOT_COUNT`)
+/// with active `Ws2IocpHook` and `Ws2FileReadHook` layers.
+pub fn dispatch_ws2_by_id_with_hooks(
     mut st: Ws2State,
     id: u32,
     args: [u64],
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler, Ws2IocpHook, Ws2FileReadHook } {
     if legacy_export_from_id(id) is .Some(exp) {
-        return .Some(dispatch_ws2(mut st, exp, args))
+        return .Some(dispatch_ws2_with_hooks(mut st, exp, args))
     }
     let rax: u64 = match id {
         22u32 => st.accept(arg_u64(args, 0), arg_u64(args, 1), arg_u64(args, 2))
@@ -610,24 +674,24 @@ pub fn dispatch_ws2_by_id(
             arg_i32(args, 0), arg_i32(args, 1), arg_i32(args, 2),
             arg_u64(args, 3), arg_u32(args, 4), arg_u32(args, 5),
         )
-        58u32 => ret_i32(st.wsa_send(
+        58u32 => ret_i32(st.wsa_send_with_iocp(
             arg_u64(args, 0), arg_u64(args, 1), arg_u32(args, 2), arg_u64(args, 3),
             arg_u32(args, 4), arg_u64(args, 5), arg_u64(args, 6),
         ))
-        59u32 => ret_i32(st.wsa_recv(
+        59u32 => ret_i32(st.wsa_recv_with_iocp(
             arg_u64(args, 0), arg_u64(args, 1), arg_u32(args, 2), arg_u64(args, 3),
             arg_u64(args, 4), arg_u64(args, 5), arg_u64(args, 6),
         ))
-        60u32 => ret_i32(st.wsa_send_to(
+        60u32 => ret_i32(st.wsa_send_to_with_iocp(
             arg_u64(args, 0), arg_u64(args, 1), arg_u32(args, 2), arg_u64(args, 3),
             arg_u32(args, 4), arg_u64(args, 5), arg_i32(args, 6), arg_u64(args, 7), arg_u64(args, 8),
         ))
-        61u32 => ret_i32(st.wsa_recv_from(
+        61u32 => ret_i32(st.wsa_recv_from_with_iocp(
             arg_u64(args, 0), arg_u64(args, 1), arg_u32(args, 2), arg_u64(args, 3),
             arg_u64(args, 4), arg_u64(args, 5), arg_u64(args, 6), arg_u64(args, 7), arg_u64(args, 8),
         ))
         62u32 => st.wsa_create_event()
-        63u32 => ret_i32(st.wsa_close_event(arg_u64(args, 0)))
+        63u32 => ret_i32(st.wsa_close_event_with_sys(arg_u64(args, 0)))
         64u32 => ret_i32(st.wsa_set_event(arg_u64(args, 0)))
         65u32 => ret_i32(st.wsa_reset_event(arg_u64(args, 0)))
         66u32 => {
@@ -738,6 +802,28 @@ pub fn dispatch_ws2_by_id(
     .Some(rax)
 }
 
+/// Dispatch one entry in the full catalog by dense slot `id` (`0..ALL_SLOT_COUNT`)
+/// under default `Ws2IocpHook.Noop` and `Ws2FileReadHook.Unavailable`.
+pub fn dispatch_ws2_by_id(
+    mut st: Ws2State,
+    id: u32,
+    args: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler } {
+    provide { Ws2IocpHook.Noop, Ws2FileReadHook.Unavailable } {
+        dispatch_ws2_by_id_with_hooks(mut st, id, args)
+    }
+}
+
+/// Dispatch by exact `ws2_32.dll` ordinal with active hooks, returning `.None` if unknown.
+pub fn dispatch_ws2_by_ordinal_with_hooks(
+    mut st: Ws2State,
+    ord: u16,
+    args: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler, Ws2IocpHook, Ws2FileReadHook } {
+    let .Some(id) = lookup_ordinal(ord) else { return .None }
+    dispatch_ws2_by_id_with_hooks(mut st, id, args)
+}
+
 /// Dispatch by exact `ws2_32.dll` ordinal, returning `.None` if unknown.
 pub fn dispatch_ws2_by_ordinal(
     mut st: Ws2State,
@@ -748,7 +834,17 @@ pub fn dispatch_ws2_by_ordinal(
     dispatch_ws2_by_id(mut st, id, args)
 }
 
-/// Dispatch by exact Win32 export name across the full 100-slot catalog, returning `.None` if unknown.
+/// Dispatch by exact Win32 export name with active hooks, returning `.None` if unknown.
+pub fn dispatch_ws2_by_name_with_hooks(
+    mut st: Ws2State,
+    name: str,
+    args: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler, Ws2IocpHook, Ws2FileReadHook } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_ws2_by_id_with_hooks(mut st, id, args)
+}
+
+/// Dispatch by exact Win32 export name across the full catalog, returning `.None` if unknown.
 pub fn dispatch_ws2_by_name(
     mut st: Ws2State,
     name: str,

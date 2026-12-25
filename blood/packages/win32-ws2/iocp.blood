@@ -1,0 +1,288 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+/// Clean-room additive IOCP completion hook, optional `TransmitFile` file-read
+/// hook, and Apple `kqueue` event-select reactor helpers for `win32_ws2`.
+///
+/// All hooks declare fail-closed/no-op defaults and are wired via additive
+/// `*_with_iocp` / `*_with_hooks` entry points so existing `pub` signatures
+/// and callers remain strictly backward-compatible.
+namespace win32_ws2
+
+priv const VALID_COMPLETION_MODES_MASK: u8 = FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE
+priv const MAX_COMPLETED_RESULTS: u64 = 4096u64
+
+/// Additive IOCP completion sink decoupled from `win32_kernel32`.
+///
+/// Invoked on a Blood thread (never from a background C worker thread) whenever
+/// an overlapped socket operation completes synchronously or asynchronously on
+/// an associated socket, unless suppressed by `OVERLAPPED.hEvent & 1 != 0` or
+/// `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` on synchronous success.
+pub service Ws2IocpHook default Ws2IocpHook.Noop {
+    fn post_completion(iocp_handle: u64, bytes: u32, key: u64, overlapped_va: u64)
+}
+
+/// Default no-op `Ws2IocpHook` layer for standalone callers and legacy wrappers.
+pub layer Ws2IocpHook.Noop: Ws2IocpHook {
+    fn post_completion(_iocp_handle: u64, _bytes: u32, _key: u64, _overlapped_va: u64) {}
+}
+
+/// Optional host file-read callback used by `wsa_transmit_file` when `h_file`
+/// is neither `0` nor `INVALID_HANDLE_VALUE`.
+///
+/// Return `.Some(.Ok(bytes))` (empty `Vec` denotes EOF), `.Some(.Err(win32_err))`
+/// on file error (for example `ERROR_INVALID_HANDLE`), or `.None` when no file
+/// backend is wired (causing `TransmitFile` to fail with `WSAEOPNOTSUPP`).
+pub service Ws2FileReadHook default Ws2FileReadHook.Unavailable {
+    fn read_file_chunk(
+        h_file: u64,
+        offset: u64,
+        use_offset: bool,
+        max_bytes: u32,
+    ) -> Option<Result<Vec<u8>, u32>>
+}
+
+/// Default fail-closed `Ws2FileReadHook` layer (declines all file handles).
+pub layer Ws2FileReadHook.Unavailable: Ws2FileReadHook {
+    fn read_file_chunk(
+        _h_file: u64,
+        _offset: u64,
+        _use_offset: bool,
+        _max_bytes: u32,
+    ) -> Option<Result<Vec<u8>, u32>> {
+        .None
+    }
+}
+
+/// True iff `sock` is a currently open socket handle owned by `st`.
+pub fn Ws2State.is_socket_handle(st: Ws2State, sock: u64) -> bool {
+    st.is_initialized() && sock != 0 && sock != INVALID_SOCKET && st.sockets.contains(sock)
+}
+
+/// Associate an open socket `sock` with `iocp_handle` and completion `key`.
+/// Returns `false` if `sock` is not live, `iocp_handle == 0`, or `sock` is
+/// already associated with a completion port (matching Windows semantics).
+pub fn Ws2State.associate_iocp(
+    mut st: Ws2State,
+    sock: u64,
+    iocp_handle: u64,
+    key: u64,
+) -> bool {
+    if !st.is_socket_handle(sock) || iocp_handle == 0u64 {
+        return false
+    }
+    if st.iocp_assoc.contains(sock) {
+        return false
+    }
+    st.iocp_assoc.insert(sock, (iocp_handle, key))
+    true
+}
+
+/// Return the `(iocp_handle, completion_key)` associated with `sock`, if any.
+pub fn Ws2State.iocp_association(st: Ws2State, sock: u64) -> Option<(u64, u64)> {
+    if !st.is_socket_handle(sock) {
+        return .None
+    }
+    st.iocp_assoc.get_cloned(sock)
+}
+
+/// Remove every socket association targeting `iocp_handle` (called when a
+/// completion port handle is closed).
+pub fn Ws2State.remove_iocp_associations_for(mut st: Ws2State, iocp_handle: u64) {
+    let drop_keys: Vec<u64> = []
+    for k in st.iocp_assoc.keys_view() {
+        if st.iocp_assoc.get_cloned(k) is .Some(pair) && pair.0 == iocp_handle {
+            drop_keys.push(k)
+        }
+    }
+    for k in drop_keys {
+        let _ = st.iocp_assoc.remove(k)
+    }
+}
+
+/// Configure `SetFileCompletionNotificationModes` flags (`FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`
+/// and/or `FILE_SKIP_SET_EVENT_ON_HANDLE`) for an open socket `sock`.
+/// Returns `false` if `sock` is invalid or `modes` contains unsupported bits.
+pub fn Ws2State.set_file_completion_modes(
+    mut st: Ws2State,
+    sock: u64,
+    modes: u8,
+) -> bool {
+    if !st.is_socket_handle(sock) {
+        return false
+    }
+    if (modes & (0xFFu8 ^ VALID_COMPLETION_MODES_MASK)) != 0u8 {
+        return false
+    }
+    st.completion_modes.insert(sock, modes)
+    true
+}
+
+/// Return the configured completion notification mode bitmask for `sock` (`0` if unset).
+pub fn Ws2State.file_completion_modes(st: Ws2State, sock: u64) -> u8 {
+    st.completion_modes.get_cloned(sock) ?? 0u8
+}
+
+/// True iff `st` currently owns a running background `kqueue` event-select reactor.
+pub fn Ws2State.has_active_reactor(st: Ws2State) -> bool {
+    st.reactor_handle != 0u64
+}
+
+/// Total number of live `kqueue` reactor worker threads currently running across
+/// all `Ws2State` instances in this process (for leak verification in tests).
+pub fn active_reactor_thread_count() -> u32 needs { Ws2Sys } {
+    Ws2Sys.reactor_active_count()
+}
+
+// ---------------------------------------------------------------------------
+// Internal IOCP and overlapped-completion helpers
+// ---------------------------------------------------------------------------
+
+priv fn split_overlapped_event(
+    overlapped_va: u64,
+) -> (u64, bool) needs { port_guest_mem.GuestMemSys } {
+    let raw = port_guest_mem.GuestMemSys.rd_u64(overlapped_va + OVERLAPPED_OFF_EVENT)
+    let suppress_iocp = (raw & 1u64) != 0u64
+    let h_event = raw & (std.u64.MAX ^ 1u64)
+    (h_event, suppress_iocp)
+}
+
+priv fn capture_iocp_assoc(st: Ws2State, sock: u64) -> (bool, u64, u64) {
+    if st.iocp_assoc.get_cloned(sock) is .Some(pair) {
+        return (true, pair.0, pair.1)
+    }
+    (false, 0u64, 0u64)
+}
+
+priv fn post_iocp_if_enabled(
+    st: Ws2State,
+    sock: u64,
+    iocp_bound: bool,
+    iocp_handle: u64,
+    iocp_key: u64,
+    suppress_iocp: bool,
+    nt_status: u64,
+    bytes: u32,
+    overlapped_va: u64,
+    synchronous: bool,
+) needs { Ws2IocpHook } {
+    if overlapped_va == 0u64 || suppress_iocp {
+        return
+    }
+    let bound = iocp_bound
+    let port = iocp_handle
+    let key = iocp_key
+    if !bound {
+        if st.iocp_assoc.get_cloned(sock) is .Some(pair) {
+            bound = true
+            port = pair.0
+            key = pair.1
+        }
+    }
+    if !bound || port == 0u64 {
+        return
+    }
+    if synchronous && nt_status == OV_STATUS_SUCCESS {
+        let modes = st.completion_modes.get_cloned(sock) ?? 0u8
+        if (modes & FILE_SKIP_COMPLETION_PORT_ON_SUCCESS) != 0u8 {
+            return
+        }
+    }
+    Ws2IocpHook.post_completion(port, bytes, key, overlapped_va)
+}
+
+/// Record status into `OVERLAPPED`, signal `OVERLAPPED.hEvent & ~1` when set,
+/// and post to any associated IOCP unless suppressed by `hEvent & 1` or
+/// `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`.
+priv fn complete_overlapped_st(
+    st: Ws2State,
+    sock: u64,
+    overlapped_va: u64,
+    nt_status: u64,
+    bytes: u32,
+    synchronous: bool,
+) needs { port_guest_mem.GuestMemSys, EventSignaler, Ws2IocpHook } {
+    if overlapped_va == 0u64 {
+        return
+    }
+    let (h_event, suppress_iocp) = split_overlapped_event(overlapped_va)
+    write_overlapped_status(overlapped_va, nt_status, bytes.to_u64())
+    if h_event != 0u64 {
+        signal_wsa_or_host_event(st, h_event)
+    }
+    // Note: `FILE_SKIP_SET_EVENT_ON_HANDLE` is tracked in `st.completion_modes`;
+    // `win32_ws2` does not synthesize an implicit per-socket waitable event and
+    // explicit `OVERLAPPED.hEvent` signaling is unaffected by that flag.
+    let (bound, port, key) = capture_iocp_assoc(st, sock)
+    post_iocp_if_enabled(
+        st, sock, bound, port, key, suppress_iocp, nt_status, bytes, overlapped_va, synchronous,
+    )
+}
+
+priv fn has_pending_overlapped(st: Ws2State, overlapped_va: u64) -> bool {
+    if overlapped_va == 0u64 {
+        return false
+    }
+    for p in st.pending_ops.view_of() {
+        if p.ov_va == overlapped_va {
+            return true
+        }
+    }
+    false
+}
+
+priv fn record_completed_result(
+    mut st: Ws2State,
+    ov_va: u64,
+    internal: u64,
+    internal_high: u64,
+    wsa_err: u32,
+    wsa_flags: u32,
+) {
+    if ov_va == 0u64 || (wsa_err == 0u32 && wsa_flags == 0u32) {
+        return
+    }
+    if st.completed_results.len() >= MAX_COMPLETED_RESULTS {
+        st.completed_results.clear()
+    }
+    st.completed_results.insert(ov_va, CompletedOpResult {
+        internal
+        internal_high
+        wsa_err
+        wsa_flags
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Internal kqueue reactor lifecycle helpers
+// ---------------------------------------------------------------------------
+
+priv fn ensure_reactor(mut st: Ws2State) -> u64 needs { Ws2Sys } {
+    if st.reactor_handle != 0u64 {
+        return st.reactor_handle
+    }
+    let err: i32 = 0
+    let rh = Ws2Sys.reactor_create(mut err)
+    if rh != 0u64 {
+        st.reactor_handle = rh
+    }
+    rh
+}
+
+priv fn destroy_reactor(mut st: Ws2State) needs { Ws2Sys } {
+    if st.reactor_handle != 0u64 {
+        let rh = st.reactor_handle
+        st.reactor_handle = 0u64
+        Ws2Sys.reactor_destroy(rh)
+    }
+}
+
+priv fn remove_reactor_watch(st: Ws2State, sock: u64) needs { Ws2Sys } {
+    if st.reactor_handle != 0u64 {
+        let _ = Ws2Sys.reactor_remove(st.reactor_handle, sock)
+    }
+}
+
+priv fn refresh_reactor_watch(st: Ws2State, sock: u64) needs { Ws2Sys } {
+    if st.reactor_handle != 0u64 && st.event_selects.contains(sock) {
+        Ws2Sys.reactor_refresh(st.reactor_handle, sock)
+    }
+}
