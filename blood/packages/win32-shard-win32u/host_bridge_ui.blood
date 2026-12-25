@@ -1,0 +1,1388 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// User32, monitor, display, DWM, input, IMM, and GDI32 `WaveHost` v2 helpers
+/// (including WMF/EMF playback `wb_gdi_call`) for `win32_shard_win32u`.
+namespace win32_shard_win32u
+
+// ---------------------------------------------------------------------------
+// User32 / Monitor / Display / DWM helpers
+// ---------------------------------------------------------------------------
+
+priv fn wb_desktop_hwnd() -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let h = wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 4u64, []) ?? 0u64
+    if h != 0u64 { h } else { WB_DEFAULT_DESKTOP }
+}
+
+priv fn wb_is_interactive() -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    (wb_fwd(port_wave_abi.WAVE_OP_USER32_DESKTOP_SESSION, 0u64, []) ?? 0u64) != 0u64
+}
+
+priv fn wb_is_window(hwnd: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hwnd == 0u64 { return false }
+    (wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 3u64, [hwnd]) ?? 0u64) != 0u64
+}
+
+priv fn wb_window_rect(hwnd: u64) -> Option<WbRect> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hwnd == 0u64 { return .None }
+    let va = wb_alloc(16u64)
+    if va == 0u64 { return .None }
+    let ok = (wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 0u64, [hwnd, va]) ?? 0u64) != 0u64
+    let rc = wb_rd_rect(va)
+    wb_free(va, 16u64)
+    if ok { .Some(rc) } else { .None }
+}
+
+priv fn wb_client_rect(hwnd: u64) -> Option<WbRect> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hwnd == 0u64 { return .None }
+    let va = wb_alloc(16u64)
+    if va == 0u64 { return .None }
+    let ok = (wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 1u64, [hwnd, va]) ?? 0u64) != 0u64
+    let rc = wb_rd_rect(va)
+    wb_free(va, 16u64)
+    if ok { .Some(rc) } else { .None }
+}
+
+priv fn wb_pt_xform(subop: u64, hwnd: u64, x: i32, y: i32) -> Option<(i32, i32)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hwnd == 0u64 { return .None }
+    let va = wb_alloc(8u64)
+    if va == 0u64 { return .None }
+    port_guest_mem.GuestMemSys.wr_u32(va, x.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(va + 4u64, y.cast_unsigned())
+    let ok = (wb_fwd(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, subop, [hwnd, va]) ?? 0u64) != 0u64
+    let ox = port_guest_mem.GuestMemSys.rd_u32(va).cast_signed()
+    let oy = port_guest_mem.GuestMemSys.rd_u32(va + 4u64).cast_signed()
+    wb_free(va, 8u64)
+    if ok { .Some((ox, oy)) } else { .None }
+}
+
+priv fn wb_window_tid_pid(hwnd: u64) -> Option<(u32, u32)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hwnd == 0u64 { return .None }
+    let va = wb_alloc(8u64)
+    if va == 0u64 { return .None }
+    let tid = wb_u32(wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 2u64, [hwnd, va]) ?? 0u64)
+    let pid = port_guest_mem.GuestMemSys.rd_u32(va)
+    wb_free(va, 8u64)
+    if tid != 0u32 { .Some((tid, pid)) } else { .None }
+}
+
+priv fn wb_invalidate_rect(hwnd: u64, rc_opt: Option<WbRect>, erase: bool) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hwnd == 0u64 { return false }
+    let va = if rc_opt is .Some(rc) {
+        let p = wb_alloc(16u64)
+        if p == 0u64 { return false }
+        wb_wr_rect(p, rc)
+        p
+    } else {
+        0u64
+    }
+    let e = if erase { 1u64 } else { 0u64 }
+    let ok = (wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 12u64, [hwnd, va, e]) ?? 0u64)
+        != 0u64
+    wb_free(va, 16u64)
+    ok
+}
+
+priv fn wb_sys_metric(idx: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    wb_i32(wb_fwd(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 0u64, [wb_i32_u64(idx)]) ?? 0u64)
+}
+
+priv fn wb_primary_rect() -> WbRect needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let w = wb_sys_metric(0i32)
+    let h = wb_sys_metric(1i32)
+    WbRect {
+        l: 0i32
+        t: 0i32
+        r: if w > 0i32 { w } else { 1280i32 }
+        b: if h > 0i32 { h } else { 720i32 }
+    }
+}
+
+priv fn wb_virtual_screen() -> WbRect needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let x = wb_sys_metric(76i32)
+    let y = wb_sys_metric(77i32)
+    let w = wb_sys_metric(78i32)
+    let h = wb_sys_metric(79i32)
+    if w > 0i32 && h > 0i32 {
+        WbRect { l: x, t: y, r: x + w, b: y + h }
+    } else {
+        wb_primary_rect()
+    }
+}
+
+priv fn wb_display_dpi() -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let hdc = wb_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 0u64, [0u64]) ?? 0u64
+    if hdc != 0u64 {
+        let d = wb_i32(wb_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 4u64, [hdc, 88u64]) ?? 0u64)
+        let _ = wb_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 1u64, [0u64, hdc])
+        if d > 0i32 { return d.cast_unsigned() }
+    }
+    let sd = wb_u32(wb_call("user32.dll", "GetDpiForSystem", []) ?? 0u64)
+    if sd != 0u32 { sd } else { 96u32 }
+}
+
+priv fn wb_display_metrics() -> WbDispMetrics needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let m = WbDispMetrics {}
+    let hdc = wb_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 0u64, [0u64]) ?? 0u64
+    if hdc != 0u64 {
+        let w = wb_i32(wb_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 4u64, [hdc, 8u64]) ?? 0u64)
+        let h = wb_i32(wb_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 4u64, [hdc, 10u64]) ?? 0u64)
+        let wm = wb_i32(wb_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 4u64, [hdc, 4u64]) ?? 0u64)
+        let hm = wb_i32(wb_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 4u64, [hdc, 6u64]) ?? 0u64)
+        let d = wb_i32(wb_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 4u64, [hdc, 88u64]) ?? 0u64)
+        let hz = wb_i32(wb_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 4u64, [hdc, 116u64]) ?? 0u64)
+        let _ = wb_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 1u64, [0u64, hdc])
+        if w > 0i32 { m.w = w }
+        if h > 0i32 { m.h = h }
+        if wm > 0i32 { m.w_mm = wm }
+        if hm > 0i32 { m.h_mm = hm }
+        if d > 0i32 { m.dpi = d }
+        if hz > 0i32 { m.hz = hz }
+    } else {
+        let pr = wb_primary_rect()
+        m.w = pr.r - pr.l
+        m.h = pr.b - pr.t
+    }
+    m
+}
+
+priv fn wb_mon_from_rect(rc: WbRect, flags: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let va = wb_alloc(16u64)
+    if va == 0u64 { return 0u64 }
+    wb_wr_rect(va, rc)
+    let hm = wb_fwd(port_wave_abi.WAVE_OP_USER32_MONITOR_DPI, 2u64, [va, flags.to_u64()]) ?? 0u64
+    wb_free(va, 16u64)
+    hm
+}
+
+priv fn wb_mon_info(hmon: u64) -> Option<WbMonInfo> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hmon == 0u64 { return .None }
+    let va = wb_alloc(104u64)
+    if va == 0u64 { return .None }
+    port_guest_mem.GuestMemSys.wr_u32(va, 104u32)
+    let ok = (wb_fwd(port_wave_abi.WAVE_OP_USER32_MONITOR_DPI, 4u64, [hmon, va]) ?? 0u64) != 0u64
+    if !ok {
+        port_guest_mem.GuestMemSys.wr_u32(va, 40u32)
+        ok = (wb_fwd(port_wave_abi.WAVE_OP_USER32_MONITOR_DPI, 4u64, [hmon, va]) ?? 0u64) != 0u64
+    }
+    if !ok {
+        wb_free(va, 104u64)
+        return .None
+    }
+    let rc = wb_rd_rect(va + 4u64)
+    let work = wb_rd_rect(va + 20u64)
+    let fl = port_guest_mem.GuestMemSys.rd_u32(va + 36u64)
+    let u16s = wb_read_u16z(va + 40u64, 32u64)
+    let name = wb_read_wstr_lossy(va + 40u64, 32u64) ?? "\\\\.\\DISPLAY1"
+    wb_free(va, 104u64)
+    .Some(WbMonInfo {
+        rc
+        work
+        primary: (fl & 1u32) != 0u32
+        name: if name.is_empty() { "\\\\.\\DISPLAY1" } else { name }
+        name_u16: move u16s
+    })
+}
+
+priv fn wb_mon_dpi(hmon: u64) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hmon == 0u64 { return .None }
+    let va = wb_alloc(8u64)
+    if va == 0u64 { return .None }
+    let hr = wb_i32(wb_call(
+        "shcore.dll", "GetDpiForMonitor",
+        [hmon, 0u64, va, va + 4u64],
+    ) ?? 0x8000_4005u64)
+    let dx = port_guest_mem.GuestMemSys.rd_u32(va)
+    wb_free(va, 8u64)
+    if hr >= 0i32 && dx > 0u32 { .Some(dx) } else { .None }
+}
+
+priv fn wb_primary_hmonitor() -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    wb_fwd(port_wave_abi.WAVE_OP_USER32_MONITOR_DPI, 3u64, [0u64, 1u64]) ?? 0u64
+}
+
+priv fn wb_primary_work_area() -> WbRect needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let va = wb_alloc(16u64)
+    if va != 0u64 {
+        let ok = (wb_fwd(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 2u64, [48u64, 0u64, va, 0u64])
+            ?? 0u64) != 0u64
+        let rc = wb_rd_rect(va)
+        wb_free(va, 16u64)
+        if ok { return rc }
+    }
+    wb_primary_rect()
+}
+
+priv fn wb_work_area_for_win(hwnd: u64) -> WbRect needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let hm = wb_fwd(port_wave_abi.WAVE_OP_USER32_MONITOR_DPI, 1u64, [hwnd, 2u64]) ?? 0u64
+    if wb_mon_info(hm) is .Some(mi) {
+        return mi.work
+    }
+    wb_primary_work_area()
+}
+
+priv fn wb_window_dpi(hwnd: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hwnd == 0u64 { return 0u32 }
+    wb_u32(wb_fwd(port_wave_abi.WAVE_OP_USER32_MONITOR_DPI, 6u64, [hwnd]) ?? 0u64)
+}
+
+priv fn wb_same_desktop(tid_a: u32, tid_b: u32) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if tid_a == 0u32 || tid_b == 0u32 { return false }
+    if tid_a == tid_b { return true }
+    let da = wb_call("user32.dll", "GetThreadDesktop", [tid_a.to_u64()]) ?? 0u64
+    let db = wb_call("user32.dll", "GetThreadDesktop", [tid_b.to_u64()]) ?? 0u64
+    da != 0u64 && da == db
+}
+
+priv fn wb_window_snap(hwnd: u64) -> Option<WbWinSnap> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if !wb_is_window(hwnd) { return .None }
+    let sc = wb_alloc(384u64)
+    if sc == 0u64 { return .None }
+    let tid = wb_u32(wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 2u64, [hwnd, sc]) ?? 0u64)
+    let pid = port_guest_mem.GuestMemSys.rd_u32(sc)
+    let style = wb_u32(wb_fwd(
+        port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 3u64, [hwnd, wb_i32_u64(-16i32)],
+    ) ?? 0u64)
+    let exstyle = wb_u32(wb_fwd(
+        port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 3u64, [hwnd, wb_i32_u64(-20i32)],
+    ) ?? 0u64)
+    let parent = wb_call("user32.dll", "GetParent", [hwnd]) ?? 0u64
+    let owner = wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 11u64, [hwnd, 4u64]) ?? 0u64
+    let cstyle = wb_u32(wb_call("user32.dll", "GetClassLongPtrW", [hwnd, wb_i32_u64(-26i32)]) ?? 0u64)
+    let _ = wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 0u64, [hwnd, sc + 8u64])
+    let _ = wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 1u64, [hwnd, sc + 24u64])
+    port_guest_mem.GuestMemSys.wr_u32(sc + 40u64, 44u32)
+    let has_pl = (wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 14u64, [hwnd, sc + 40u64])
+        ?? 0u64) != 0u64
+    let rect = wb_rd_rect(sc + 8u64)
+    let client = wb_rd_rect(sc + 24u64)
+    let normal = if has_pl { wb_rd_rect(sc + 68u64) } else { rect }
+    let tlen = wb_u32(wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 9u64, [hwnd]) ?? 0u64).to_u64()
+    let cn_len = wb_u32(wb_call("user32.dll", "GetClassNameW", [hwnd, sc + 96u64, 128u64]) ?? 0u64)
+    let cname = if cn_len > 0u32 { wb_read_wstr_lossy(sc + 96u64, 128u64) ?? "" } else { "" }
+    wb_free(sc, 384u64)
+    let desk = wb_desktop_hwnd()
+    let iconic = (wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 10u64, [hwnd]) ?? 0u64) != 0u64
+    let msg_only = parent == 0xFFFF_FFFF_FFFF_FFFDu64
+    .Some(WbWinSnap {
+        hwnd
+        tid
+        pid
+        parent
+        owner
+        style
+        exstyle
+        class_style: cstyle
+        visible: (style & 0x1000_0000u32) != 0u32
+        enabled: (style & 0x0800_0000u32) == 0u32
+        minimized: iconic || (style & 0x2000_0000u32) != 0u32
+        maximized: (style & 0x0100_0000u32) != 0u32
+        topmost: (exstyle & 0x0000_0008u32) != 0u32
+        message_only: msg_only
+        top_level: !msg_only && (parent == 0u64 || parent == desk)
+        rect
+        client
+        normal
+        text_len: tlen
+        class_name: cname
+    })
+}
+
+priv fn wb_set_style_bit(hwnd: u64, is_ex: bool, bit: u32, set: bool) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if !wb_is_window(hwnd) { return false }
+    let idx = wb_i32_u64(if is_ex { -20i32 } else { -16i32 })
+    let cur = wb_u32(wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 3u64, [hwnd, idx]) ?? 0u64)
+    let next = if set { cur | bit } else { cur & (0xFFFF_FFFFu32 ^ bit) }
+    wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 3u64, [hwnd, idx, next.to_u64()]).is_some()
+}
+
+priv fn wb_dwm_enabled() -> Option<bool> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let va = wb_alloc(8u64)
+    if va == 0u64 { return .None }
+    let hr_opt = wb_call("dwmapi.dll", "DwmIsCompositionEnabled", [va])
+    let v = port_guest_mem.GuestMemSys.rd_u32(va)
+    wb_free(va, 8u64)
+    let .Some(hr) = hr_opt else { return .None }
+    if wb_i32(hr) >= 0i32 { .Some(v != 0u32) } else { .None }
+}
+
+priv fn wb_dwm_attr_u32(hwnd: u64, attr: u32) -> Result<u32, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let va = wb_alloc(8u64)
+    if va == 0u64 { return .Err(WB_E_FAIL) }
+    let hr = wb_u32(wb_call(
+        "dwmapi.dll", "DwmGetWindowAttribute",
+        [hwnd, attr.to_u64(), va, 4u64],
+    ) ?? WB_E_FAIL.to_u64())
+    let v = port_guest_mem.GuestMemSys.rd_u32(va)
+    wb_free(va, 8u64)
+    if hr.cast_signed() >= 0i32 { .Ok(v) } else { .Err(hr) }
+}
+
+priv fn wb_get_gui_thread_info(tid: u32) -> Option<(u64, u64, u64)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let va = wb_alloc(72u64)
+    if va == 0u64 { return .None }
+    port_guest_mem.GuestMemSys.wr_u32(va, 72u32)
+    let ok = (wb_fwd(
+        port_wave_abi.WAVE_OP_USER32_DESKTOP_SESSION, 3u64, [tid.to_u64(), va],
+    ) ?? 0u64) != 0u64
+    if !ok {
+        wb_free(va, 72u64)
+        return .None
+    }
+    let active = port_guest_mem.GuestMemSys.rd_u64(va + 8u64)
+    let focus = port_guest_mem.GuestMemSys.rd_u64(va + 16u64)
+    let capture = port_guest_mem.GuestMemSys.rd_u64(va + 24u64)
+    wb_free(va, 72u64)
+    .Some((active, focus, capture))
+}
+
+priv fn wb_kbd_layout_list() -> Vec<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let n = wb_u32(wb_call("user32.dll", "GetKeyboardLayoutList", [0u64, 0u64]) ?? 0u64).to_u64()
+    if n == 0u64 || n > 128u64 { return [] }
+    let va = wb_alloc(n * 8u64)
+    if va == 0u64 { return [] }
+    let got = wb_u32(wb_call("user32.dll", "GetKeyboardLayoutList", [n, va]) ?? 0u64).to_u64()
+    let out: Vec<u64> = []
+    let lim = if got < n { got } else { n }
+    for i in 0u64..lim {
+        out.push(port_guest_mem.GuestMemSys.rd_u64(va + i * 8u64))
+    }
+    wb_free(va, n * 8u64)
+    move out
+}
+
+priv fn wb_cursor_pos() -> (i32, i32) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let va = wb_alloc(8u64)
+    if va == 0u64 { return (0i32, 0i32) }
+    let _ = wb_fwd(port_wave_abi.WAVE_OP_USER32_INPUT_KBD, 10u64, [va])
+    let x = port_guest_mem.GuestMemSys.rd_u32(va).cast_signed()
+    let y = port_guest_mem.GuestMemSys.rd_u32(va + 4u64).cast_signed()
+    wb_free(va, 8u64)
+    (x, y)
+}
+
+priv fn wb_last_input_time() -> Option<u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let va = wb_alloc(8u64)
+    if va == 0u64 { return .None }
+    port_guest_mem.GuestMemSys.wr_u32(va, 8u32)
+    let ok = (wb_call("user32.dll", "GetLastInputInfo", [va]) ?? 0u64) != 0u64
+    let t = port_guest_mem.GuestMemSys.rd_u32(va + 4u64)
+    wb_free(va, 8u64)
+    if ok { .Some(t) } else { .None }
+}
+
+priv fn wb_clip_cursor(has_rect: bool, rc: WbRect) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if !has_rect {
+        return wb_i32(wb_fwd(port_wave_abi.WAVE_OP_USER32_INPUT_KBD, 12u64, [0u64]) ?? 0u64)
+    }
+    let va = wb_alloc(16u64)
+    if va == 0u64 { return 0i32 }
+    wb_wr_rect(va, rc)
+    let r = wb_i32(wb_fwd(port_wave_abi.WAVE_OP_USER32_INPUT_KBD, 12u64, [va]) ?? 0u64)
+    wb_free(va, 16u64)
+    r
+}
+
+priv fn wb_send_msg_timeout(
+    ansi: bool, hwnd: u64, msg: u32, wp: u64, lp: i64, flags: u32, timeout: u32,
+) -> (i32, u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let va = wb_alloc(8u64)
+    if va == 0u64 { return (0i32, 0u64) }
+    let sym = if ansi { "SendMessageTimeoutA" } else { "SendMessageTimeoutW" }
+    let ok = wb_i32(wb_call(
+        "user32.dll", sym,
+        [hwnd, msg.to_u64(), wp, wb_i64_u64(lp), flags.to_u64(), timeout.to_u64(), va],
+    ) ?? 0u64)
+    let res = port_guest_mem.GuestMemSys.rd_u64(va)
+    wb_free(va, 8u64)
+    (ok, res)
+}
+
+priv fn wb_peek_msg_w(
+    hwnd: u64, min_m: u32, max_m: u32, remove: bool,
+) -> Option<(u64, u32, u64, i64, u32, i32, i32)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let va = wb_alloc(48u64)
+    if va == 0u64 { return .None }
+    let fl = if remove { 1u64 } else { 0u64 }
+    let ok = (wb_fwd(
+        port_wave_abi.WAVE_OP_USER32_MSG_PUMP, 0u64,
+        [va, hwnd, min_m.to_u64(), max_m.to_u64(), fl],
+    ) ?? 0u64) != 0u64
+    if !ok {
+        wb_free(va, 48u64)
+        return .None
+    }
+    let mw = port_guest_mem.GuestMemSys.rd_u64(va)
+    let mm = port_guest_mem.GuestMemSys.rd_u32(va + 8u64)
+    let wp = port_guest_mem.GuestMemSys.rd_u64(va + 16u64)
+    let lp = port_guest_mem.GuestMemSys.rd_u64(va + 24u64).cast_signed()
+    let tm = port_guest_mem.GuestMemSys.rd_u32(va + 32u64)
+    let px = port_guest_mem.GuestMemSys.rd_u32(va + 36u64).cast_signed()
+    let py = port_guest_mem.GuestMemSys.rd_u32(va + 40u64).cast_signed()
+    wb_free(va, 48u64)
+    .Some((mw, mm, wp, lp, tm, px, py))
+}
+
+priv fn wb_inject_mouse(dx: i32, dy: i32, data: u32, flags: u32, time: u32, extra: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    // Win64 INPUT struct is 40 bytes: type=0 at +0, MOUSEINPUT at +8
+    let va = wb_alloc(40u64)
+    if va == 0u64 { return false }
+    port_guest_mem.GuestMemSys.wr_u32(va, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(va + 8u64, dx.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(va + 12u64, dy.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(va + 16u64, data)
+    port_guest_mem.GuestMemSys.wr_u32(va + 20u64, flags)
+    port_guest_mem.GuestMemSys.wr_u32(va + 24u64, time)
+    port_guest_mem.GuestMemSys.wr_u64(va + 32u64, extra)
+    let sent = wb_u32(wb_fwd(port_wave_abi.WAVE_OP_USER32_INPUT_KBD, 18u64, [1u64, va, 40u64]) ?? 0u64)
+    wb_free(va, 40u64)
+    sent == 1u32
+}
+
+priv fn wb_inject_kbd(vk: u16, scan: u16, flags: u32, time: u32, extra: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let va = wb_alloc(40u64)
+    if va == 0u64 { return false }
+    port_guest_mem.GuestMemSys.wr_u32(va, 1u32)
+    port_guest_mem.GuestMemSys.wr_u16(va + 8u64, vk)
+    port_guest_mem.GuestMemSys.wr_u16(va + 10u64, scan)
+    port_guest_mem.GuestMemSys.wr_u32(va + 12u64, flags)
+    port_guest_mem.GuestMemSys.wr_u32(va + 16u64, time)
+    port_guest_mem.GuestMemSys.wr_u64(va + 24u64, extra)
+    let sent = wb_u32(wb_fwd(port_wave_abi.WAVE_OP_USER32_INPUT_KBD, 18u64, [1u64, va, 40u64]) ?? 0u64)
+    wb_free(va, 40u64)
+    sent == 1u32
+}
+
+priv fn wb_create_win_ex_w(req: win32_win32u_f.CreateWindowReq) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let cls = if req.class_atom != 0u16 { req.class_atom.to_u64() } else { req.class_ptr }
+    let ts = wb_stage_u16z(req.title_units.view_of())
+    let title = if ts.0 != 0u64 { ts.0 } else { req.name_ptr }
+    let hw = wb_fwd(
+        port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 0u64,
+        [
+            req.exstyle.to_u64(), cls, title, req.style.to_u64(),
+            wb_i32_u64(req.x), wb_i32_u64(req.y), wb_i32_u64(req.w), wb_i32_u64(req.h),
+            req.parent, req.menu, req.instance, req.param,
+        ],
+    ) ?? 0u64
+    wb_free(ts.0, ts.1)
+    hw
+}
+
+priv fn wb_register_class_w(
+    name: str, style: u32, wndproc: u64, cls_extra: i32, wnd_extra: i32,
+    instance: u64, icon: u64, icon_sm: u64, cursor: u64, background: u64, menu_name: u64,
+) -> u16 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let ns = wb_stage_wstr(name)
+    let wc = wb_alloc(80u64)
+    if ns.0 == 0u64 || wc == 0u64 {
+        wb_free(ns.0, ns.1)
+        wb_free(wc, 80u64)
+        return 0u16
+    }
+    port_guest_mem.GuestMemSys.wr_u32(wc + 0u64, 80u32)
+    port_guest_mem.GuestMemSys.wr_u32(wc + 4u64, style)
+    port_guest_mem.GuestMemSys.wr_u64(wc + 8u64, wndproc)
+    port_guest_mem.GuestMemSys.wr_u32(wc + 16u64, cls_extra.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(wc + 20u64, wnd_extra.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u64(wc + 24u64, instance)
+    port_guest_mem.GuestMemSys.wr_u64(wc + 32u64, icon)
+    port_guest_mem.GuestMemSys.wr_u64(wc + 40u64, cursor)
+    port_guest_mem.GuestMemSys.wr_u64(wc + 48u64, background)
+    port_guest_mem.GuestMemSys.wr_u64(wc + 56u64, menu_name)
+    port_guest_mem.GuestMemSys.wr_u64(wc + 64u64, ns.0)
+    port_guest_mem.GuestMemSys.wr_u64(wc + 72u64, icon_sm)
+    let atom = wb_u32(wb_fwd(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 0u64, [wc]) ?? 0u64)
+    wb_free(wc, 80u64)
+    wb_free(ns.0, ns.1)
+    (atom & 0xFFFFu32).to_u16()
+}
+
+priv fn wb_cursor_icon_info(h: u64) -> Option<(i32, u32, u32, u64, u64)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let va = wb_alloc(32u64)
+    if va == 0u64 { return .None }
+    let ok = (wb_call("user32.dll", "GetIconInfo", [h, va]) ?? 0u64) != 0u64
+    let fi = port_guest_mem.GuestMemSys.rd_u32(va).cast_signed()
+    let hx = port_guest_mem.GuestMemSys.rd_u32(va + 4u64)
+    let hy = port_guest_mem.GuestMemSys.rd_u32(va + 8u64)
+    let hm = port_guest_mem.GuestMemSys.rd_u64(va + 16u64)
+    let hc = port_guest_mem.GuestMemSys.rd_u64(va + 24u64)
+    wb_free(va, 32u64)
+    if ok { .Some((fi, hx, hy, hm, hc)) } else { .None }
+}
+
+priv fn wb_load_kbd_layout(klid: [u16], flags: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let ks = wb_stage_u16z(klid)
+    if ks.0 == 0u64 { return 0u64 }
+    let hkl = wb_call("user32.dll", "LoadKeyboardLayoutW", [ks.0, flags.to_u64()]) ?? 0u64
+    wb_free(ks.0, ks.1)
+    hkl
+}
+
+priv fn wb_open_close_desktop(desktop: str) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let ds = wb_stage_wstr(desktop)
+    if ds.0 == 0u64 { return WB_ST_NO_MEMORY }
+    let h = wb_call("user32.dll", "OpenDesktopW", [ds.0, 0u64, 0u64, 0x0001u64]) ?? 0u64
+    wb_free(ds.0, ds.1)
+    if h == 0u64 { return WB_ST_ACCESS_DENIED }
+    let _ = wb_call("user32.dll", "CloseDesktop", [h])
+    0i32
+}
+
+priv fn wb_ptr_device_rects(device: u64) -> Option<(WbRect, WbRect)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let va = wb_alloc(32u64)
+    if va == 0u64 { return .None }
+    let ok = (wb_call("user32.dll", "GetPointerDeviceRects", [device, va, va + 16u64]) ?? 0u64)
+        != 0u64
+    let r0 = wb_rd_rect(va)
+    let r1 = wb_rd_rect(va + 16u64)
+    wb_free(va, 32u64)
+    if ok { .Some((r0, r1)) } else { .None }
+}
+
+priv fn wb_ptr_info(pid: u32) -> Option<(u32, u64, u32)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let va = wb_alloc(96u64)
+    if va == 0u64 { return .None }
+    let ok = (wb_call("user32.dll", "GetPointerInfo", [pid.to_u64(), va]) ?? 0u64) != 0u64
+    let kind = port_guest_mem.GuestMemSys.rd_u32(va)
+    let src = port_guest_mem.GuestMemSys.rd_u64(va + 16u64)
+    let hist = port_guest_mem.GuestMemSys.rd_u32(va + 88u64)
+    wb_free(va, 96u64)
+    if ok { .Some((kind, src, if hist == 0u32 { 1u32 } else { hist })) } else { .None }
+}
+
+priv fn wb_dpi_pt_xform(sym: str, hwnd: u64, x: i32, y: i32) -> Option<(i32, i32)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let va = wb_alloc(8u64)
+    if va == 0u64 { return .None }
+    port_guest_mem.GuestMemSys.wr_u32(va, x.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(va + 4u64, y.cast_unsigned())
+    let ok = (wb_call("user32.dll", sym, [hwnd, va]) ?? 0u64) != 0u64
+    let ox = port_guest_mem.GuestMemSys.rd_u32(va).cast_signed()
+    let oy = port_guest_mem.GuestMemSys.rd_u32(va + 4u64).cast_signed()
+    wb_free(va, 8u64)
+    if ok { .Some((ox, oy)) } else { .None }
+}
+
+priv fn wb_proc_dpi_awareness() -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let va = wb_alloc(8u64)
+    if va == 0u64 { return 0i32 }
+    let hr = wb_i32(wb_call("shcore.dll", "GetProcessDpiAwareness", [0u64, va]) ?? 0x8000_4005u64)
+    let aw = port_guest_mem.GuestMemSys.rd_u32(va).cast_signed()
+    wb_free(va, 8u64)
+    if hr >= 0i32 { aw } else { 0i32 }
+}
+
+priv fn wb_auto_rot_prefs() -> Option<u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let va = wb_alloc(8u64)
+    if va == 0u64 { return .None }
+    let ok = (wb_call("user32.dll", "GetDisplayAutoRotationPreferences", [va]) ?? 0u64) != 0u64
+    let v = port_guest_mem.GuestMemSys.rd_u32(va)
+    wb_free(va, 8u64)
+    if ok { .Some(v) } else { .None }
+}
+
+priv fn wb_imm_set_open_conv(himc: u64, open: bool, conv: u32) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let o1 = (wb_call("imm32.dll", "ImmSetOpenStatus", [himc, if open { 1u64 } else { 0u64 }]) ?? 0u64)
+        != 0u64
+    let o2 = (wb_call("imm32.dll", "ImmSetConversionStatus", [himc, conv.to_u64(), 0u64]) ?? 0u64)
+        != 0u64
+    o1 && o2
+}
+
+priv fn wb_set_win_text_u16(hwnd: u64, units: [u16]) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let ts = wb_stage_u16z(units)
+    if ts.0 == 0u64 { return }
+    let _ = wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 5u64, [hwnd, ts.0])
+    wb_free(ts.0, ts.1)
+}
+
+// ---------------------------------------------------------------------------
+// GDI32 external object queries (`win32-user-gdi-advapi`) & helpers
+// ---------------------------------------------------------------------------
+
+priv fn wb_uga_obj_type(h: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if h == 0u64 { return 0u32 }
+    if win32_gdi32_a.stock_index(h) is .Some(idx) {
+        return win32_gdi32_a.stock_object_type(idx)
+    }
+    let top = h >> 56u32
+    if top == WB_TOP_HDC {
+        let tech = wb_i32(wb_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 4u64, [h, 2u64]) ?? 0u64)
+        if tech == 0i32 { return 0u32 }
+        let hwnd = wb_call("user32.dll", "WindowFromDC", [h]) ?? 0u64
+        return if hwnd != 0u64 { 3u32 } else { 10u32 }
+    }
+    if top == WB_TOP_HBITMAP || top == WB_TOP_HBRUSH || top == WB_TOP_HPEN {
+        let sz = wb_i32(wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 3u64, [h, 0u64, 0u64]) ?? 0u64)
+        if sz <= 0i32 { return 0u32 }
+        if top == WB_TOP_HBITMAP { return 7u32 }
+        if top == WB_TOP_HBRUSH { return 2u32 }
+        return 1u32
+    }
+    0u32
+}
+
+priv fn wb_uga_bitmap_info(hbm: u64) -> Option<win32_gdi32_a.ExternalBitmapInfo> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hbm == 0u64 || (hbm >> 56u32) != WB_TOP_HBITMAP { return .None }
+    let va = wb_alloc(104u64)
+    if va == 0u64 { return .None }
+    let got = wb_i32(wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 3u64, [hbm, 104u64, va]) ?? 0u64)
+    if got < 32i32 {
+        wb_free(va, 104u64)
+        return .None
+    }
+    let w = port_guest_mem.GuestMemSys.rd_u32(va + 4u64).to_u64()
+    let h = port_guest_mem.GuestMemSys.rd_u32(va + 8u64).to_u64()
+    let stride = port_guest_mem.GuestMemSys.rd_u32(va + 12u64).to_u64()
+    let bpp = port_guest_mem.GuestMemSys.rd_u16(va + 18u64)
+    let bits_va = port_guest_mem.GuestMemSys.rd_u64(va + 24u64)
+    let is_dib = got >= 104i32 && bits_va != 0u64
+    let top_down = if is_dib {
+        port_guest_mem.GuestMemSys.rd_u32(va + 40u64).cast_signed() < 0i32
+    } else {
+        true
+    }
+    wb_free(va, 104u64)
+    let blen = (try std.u64.checked_mul(stride, h)).ok() ?? 0u64
+    .Some(win32_gdi32_a.ExternalBitmapInfo {
+        width: w
+        height: h
+        bpp
+        stride
+        byte_len: blen
+        top_down
+        is_dib
+        guest_bits_va: bits_va
+    })
+}
+
+priv fn wb_uga_bitmap_read(hbm: u64) -> Option<Vec<u8>> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some(info) = wb_uga_bitmap_info(hbm) else { return .None }
+    if info.byte_len == 0u64 || info.byte_len > WB_MAX_IO_BUF { return .None }
+    if info.guest_bits_va != 0u64 {
+        return wb_read_bytes(info.guest_bits_va, info.byte_len)
+    }
+    let va = wb_alloc(info.byte_len)
+    if va == 0u64 { return .None }
+    let got = wb_u32(wb_fwd(
+        port_wave_abi.WAVE_OP_GDI32_BITMAP_OP, 3u64, [hbm, info.byte_len, va],
+    ) ?? 0u64).to_u64()
+    let out: Option<Vec<u8>> = if got > 0u64 && got <= info.byte_len { wb_read_bytes(va, got) } else { .None }
+    wb_free(va, info.byte_len)
+    move out
+}
+
+priv fn wb_uga_bitmap_write(hbm: u64, bits: [u8]) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some(info) = wb_uga_bitmap_info(hbm) else { return false }
+    if info.guest_bits_va == 0u64 || bits.len() > info.byte_len { return false }
+    (try port_guest_mem.write_from(info.guest_bits_va, bits)).is_ok()
+}
+
+priv fn wb_uga_brush_info(hbr: u64) -> Option<win32_gdi32_a.HostBrushInfo> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hbr == 0u64 || (hbr >> 56u32) != WB_TOP_HBRUSH { return .None }
+    let va = wb_alloc(16u64)
+    if va == 0u64 { return .None }
+    let got = wb_i32(wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 3u64, [hbr, 16u64, va]) ?? 0u64)
+    let st = port_guest_mem.GuestMemSys.rd_u32(va)
+    let col = port_guest_mem.GuestMemSys.rd_u32(va + 4u64)
+    let hatch = port_guest_mem.GuestMemSys.rd_u64(va + 8u64)
+    wb_free(va, 16u64)
+    if got >= 16i32 { .Some(win32_gdi32_a.HostBrushInfo { style: st, color: col, hatch }) } else { .None }
+}
+
+priv fn wb_uga_pen_info(hpen: u64) -> Option<win32_gdi32_a.HostPenInfo> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hpen == 0u64 || (hpen >> 56u32) != WB_TOP_HPEN { return .None }
+    let va = wb_alloc(16u64)
+    if va == 0u64 { return .None }
+    let got = wb_i32(wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 3u64, [hpen, 16u64, va]) ?? 0u64)
+    let st = port_guest_mem.GuestMemSys.rd_u32(va)
+    let w = port_guest_mem.GuestMemSys.rd_u32(va + 4u64).cast_signed()
+    let col = port_guest_mem.GuestMemSys.rd_u32(va + 12u64)
+    wb_free(va, 16u64)
+    if got >= 16i32 { .Some(win32_gdi32_a.HostPenInfo { style: st, width: w, color: col }) } else { .None }
+}
+
+priv fn wb_gdi_text_metrics_w(hdc: u64) -> Option<WbTextMetric> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let va = wb_alloc(64u64)
+    if va == 0u64 { return .None }
+    let ok = (wb_call("gdi32.dll", "GetTextMetricsW", [hdc, va]) ?? 0u64) != 0u64
+    if !ok {
+        wb_free(va, 64u64)
+        return .None
+    }
+    let tm = WbTextMetric {
+        height: port_guest_mem.GuestMemSys.rd_u32(va + 0u64).cast_signed()
+        ascent: port_guest_mem.GuestMemSys.rd_u32(va + 4u64).cast_signed()
+        descent: port_guest_mem.GuestMemSys.rd_u32(va + 8u64).cast_signed()
+        internal_leading: port_guest_mem.GuestMemSys.rd_u32(va + 12u64).cast_signed()
+        external_leading: port_guest_mem.GuestMemSys.rd_u32(va + 16u64).cast_signed()
+        ave_char_width: port_guest_mem.GuestMemSys.rd_u32(va + 20u64).cast_signed()
+        max_char_width: port_guest_mem.GuestMemSys.rd_u32(va + 24u64).cast_signed()
+        weight: port_guest_mem.GuestMemSys.rd_u32(va + 28u64).cast_signed()
+        overhang: port_guest_mem.GuestMemSys.rd_u32(va + 32u64).cast_signed()
+        digitized_aspect_x: port_guest_mem.GuestMemSys.rd_u32(va + 36u64).cast_signed()
+        digitized_aspect_y: port_guest_mem.GuestMemSys.rd_u32(va + 40u64).cast_signed()
+        first_char: port_guest_mem.GuestMemSys.rd_u16(va + 44u64)
+        last_char: port_guest_mem.GuestMemSys.rd_u16(va + 46u64)
+        default_char: port_guest_mem.GuestMemSys.rd_u16(va + 48u64)
+        break_char: port_guest_mem.GuestMemSys.rd_u16(va + 50u64)
+        italic: port_guest_mem.GuestMemSys.rd_u8(va + 52u64)
+        underlined: port_guest_mem.GuestMemSys.rd_u8(va + 53u64)
+        struck_out: port_guest_mem.GuestMemSys.rd_u8(va + 54u64)
+        pitch_and_family: port_guest_mem.GuestMemSys.rd_u8(va + 55u64)
+        charset: port_guest_mem.GuestMemSys.rd_u8(va + 56u64)
+    }
+    wb_free(va, 64u64)
+    .Some(tm)
+}
+
+priv fn wb_fill_rect(hdc: u64, l: i32, t: i32, r: i32, b: i32, brush: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let va = wb_alloc(16u64)
+    if va == 0u64 { return 0i32 }
+    wb_wr_rect(va, WbRect { l, t, r, b })
+    let rc = wb_i32(wb_fwd(port_wave_abi.WAVE_OP_GDI32_BLT_OP, 5u64, [hdc, va, brush]) ?? 0u64)
+    wb_free(va, 16u64)
+    rc
+}
+
+priv fn wb_get_clip_box(hdc: u64) -> Option<(i32, WbRect)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let va = wb_alloc(16u64)
+    if va == 0u64 { return .None }
+    let ty = wb_i32(wb_call("gdi32.dll", "GetClipBox", [hdc, va]) ?? 0u64)
+    let rc = wb_rd_rect(va)
+    wb_free(va, 16u64)
+    if ty != 0i32 { .Some((ty, rc)) } else { .None }
+}
+
+priv fn wb_set_brush_org(hdc: u64, x: i32, y: i32) -> Option<(i32, i32)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let va = wb_alloc(8u64)
+    if va == 0u64 { return .None }
+    let ok = (wb_call("gdi32.dll", "SetBrushOrgEx", [hdc, wb_i32_u64(x), wb_i32_u64(y), va]) ?? 0u64)
+        != 0u64
+    let ox = port_guest_mem.GuestMemSys.rd_u32(va).cast_signed()
+    let oy = port_guest_mem.GuestMemSys.rd_u32(va + 4u64).cast_signed()
+    wb_free(va, 8u64)
+    if ok { .Some((ox, oy)) } else { .None }
+}
+
+priv fn wb_gdi_create_bitmap(w: i32, h: i32, planes: u32, bpp: u32, bits: [u8]) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let bs = if bits.is_empty() { (0u64, 0u64) } else { wb_stage_bytes(bits) }
+    let hbm = wb_fwd(
+        port_wave_abi.WAVE_OP_GDI32_BITMAP_OP, 0u64,
+        [wb_i32_u64(w), wb_i32_u64(h), planes.to_u64(), bpp.to_u64(), bs.0],
+    ) ?? 0u64
+    wb_free(bs.0, bs.1)
+    hbm
+}
+
+priv fn wb_gdi_blit_bgra(
+    hdc: u64, x: i32, y: i32, w: i32, h: i32, bgra: [u8], rop: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if w <= 0i32 || h <= 0i32 { return 0i32 }
+    let bmi = wb_alloc(40u64)
+    let bs = wb_stage_bytes(bgra)
+    if bmi == 0u64 || bs.0 == 0u64 {
+        wb_free(bmi, 40u64)
+        wb_free(bs.0, bs.1)
+        return 0i32
+    }
+    port_guest_mem.GuestMemSys.wr_u32(bmi + 0u64, 40u32)
+    port_guest_mem.GuestMemSys.wr_u32(bmi + 4u64, w.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(bmi + 8u64, (0i32 - h).cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u16(bmi + 12u64, 1u16)
+    port_guest_mem.GuestMemSys.wr_u16(bmi + 14u64, 32u16)
+    let rc = wb_i32(wb_fwd(
+        port_wave_abi.WAVE_OP_GDI32_BLT_OP, 1u64,
+        [
+            hdc, wb_i32_u64(x), wb_i32_u64(y), wb_i32_u64(w), wb_i32_u64(h),
+            0u64, 0u64, wb_i32_u64(w), wb_i32_u64(h), bs.0, bmi, 0u64, rop.to_u64(),
+        ],
+    ) ?? 0u64)
+    wb_free(bmi, 40u64)
+    wb_free(bs.0, bs.1)
+    if rc > 0i32 { 1i32 } else { 0i32 }
+}
+
+priv fn wb_gdi_text_extent_u16(hdc: u64, units: [u16]) -> Option<(i32, i32)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let ts = wb_stage_u16z(units)
+    let sz = wb_alloc(8u64)
+    if ts.0 == 0u64 || sz == 0u64 {
+        wb_free(ts.0, ts.1)
+        wb_free(sz, 8u64)
+        return .None
+    }
+    let ok = (wb_fwd(
+        port_wave_abi.WAVE_OP_GDI32_FONT_TEXT, 2u64, [hdc, ts.0, units.len(), sz],
+    ) ?? 0u64) != 0u64
+    let cx = port_guest_mem.GuestMemSys.rd_u32(sz).cast_signed()
+    let cy = port_guest_mem.GuestMemSys.rd_u32(sz + 4u64).cast_signed()
+    wb_free(sz, 8u64)
+    wb_free(ts.0, ts.1)
+    if ok { .Some((cx, cy)) } else { .None }
+}
+
+priv fn wb_gdi_char_width(hdc: u64, ch: u32) -> Option<i32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let va = wb_alloc(8u64)
+    if va == 0u64 { return .None }
+    let ok = (wb_call(
+        "gdi32.dll", "GetCharWidth32W", [hdc, ch.to_u64(), ch.to_u64(), va],
+    ) ?? 0u64) != 0u64
+    let w = port_guest_mem.GuestMemSys.rd_u32(va).cast_signed()
+    wb_free(va, 8u64)
+    if ok { .Some(w) } else { .None }
+}
+
+priv fn wb_gdi_icm_profile(hdc: u64) -> Option<str> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let va = wb_alloc(528u64)
+    if va == 0u64 { return .None }
+    port_guest_mem.GuestMemSys.wr_u32(va, 260u32)
+    let ok = (wb_call("gdi32.dll", "GetICMProfileW", [hdc, va, va + 8u64]) ?? 0u64) != 0u64
+    let res: Option<str> = if ok { wb_read_wstr_lossy(va + 8u64, 260u64) } else { .None }
+    wb_free(va, 528u64)
+    move res
+}
+
+priv fn wb_gdi_add_font_mem(bytes: [u8]) -> (u64, u32) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let bs = wb_stage_bytes(bytes)
+    let cnt = wb_alloc(8u64)
+    if bs.0 == 0u64 || cnt == 0u64 {
+        wb_free(bs.0, bs.1)
+        wb_free(cnt, 8u64)
+        return (0u64, 0u32)
+    }
+    let h = wb_call(
+        "gdi32.dll", "AddFontMemResourceEx", [bs.0, bytes.len(), 0u64, cnt],
+    ) ?? 0u64
+    let n = port_guest_mem.GuestMemSys.rd_u32(cnt)
+    wb_free(cnt, 8u64)
+    wb_free(bs.0, bs.1)
+    (h, n)
+}
+
+priv fn wb_gdi_add_font_file(win_path: str, flags: u32, remove: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let ps = wb_stage_wstr(win_path)
+    if ps.0 == 0u64 { return 0i32 }
+    let sym = if remove { "RemoveFontResourceExW" } else { "AddFontResourceExW" }
+    let r = wb_i32(wb_call("gdi32.dll", sym, [ps.0, flags.to_u64(), 0u64]) ?? 0u64)
+    wb_free(ps.0, ps.1)
+    r
+}
+
+priv fn wb_gdi_ext_create_pen(
+    style: u32, width: u32, brush_style: u32, color: u32,
+    hatch: u64, count: u32, dashes_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let lb = wb_alloc(16u64)
+    if lb == 0u64 { return 0u64 }
+    port_guest_mem.GuestMemSys.wr_u32(lb, brush_style)
+    port_guest_mem.GuestMemSys.wr_u32(lb + 4u64, color)
+    port_guest_mem.GuestMemSys.wr_u64(lb + 8u64, hatch)
+    let h = wb_call(
+        "gdi32.dll", "ExtCreatePen",
+        [style.to_u64(), width.to_u64(), lb, count.to_u64(), dashes_va],
+    ) ?? 0u64
+    wb_free(lb, 16u64)
+    h
+}
+
+priv fn wb_gdi_pat_blt_brush(
+    hdc: u64, brush: u64, x: i32, y: i32, w: i32, h: i32, rop: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let prev = if brush != 0u64 {
+        wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 0u64, [hdc, brush]) ?? 0u64
+    } else {
+        0u64
+    }
+    let rc = wb_i32(wb_fwd(
+        port_wave_abi.WAVE_OP_GDI32_BLT_OP, 3u64,
+        [hdc, wb_i32_u64(x), wb_i32_u64(y), wb_i32_u64(w), wb_i32_u64(h), rop.to_u64()],
+    ) ?? 0u64)
+    if prev != 0u64 {
+        let _ = wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 0u64, [hdc, prev])
+    }
+    rc
+}
+
+priv fn wb_translate_charset_acp(acp: u32) -> Option<(u32, u32, u32)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let va = wb_alloc(32u64)
+    if va == 0u64 { return .None }
+    // TCI_SRCCODEPAGE = 2
+    let ok = (wb_call("gdi32.dll", "TranslateCharsetInfo", [acp.to_u64(), va, 2u64]) ?? 0u64)
+        != 0u64
+    let cs = port_guest_mem.GuestMemSys.rd_u32(va)
+    let fs0 = port_guest_mem.GuestMemSys.rd_u32(va + 24u64)
+    let fs1 = port_guest_mem.GuestMemSys.rd_u32(va + 28u64)
+    wb_free(va, 32u64)
+    if ok { .Some((cs, fs0, fs1)) } else { .None }
+}
+
+priv fn wb_gdi_call_stage1(sym: str, data: [u8]) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let s = wb_stage_bytes(data)
+    if s.0 == 0u64 { return .None }
+    let r = wb_call("gdi32.dll", sym, [s.0])
+    wb_free(s.0, s.1)
+    r
+}
+
+priv fn wb_gdi_poly1(sym: str, hdc: u64, pts: [u8], count: i64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let p = wb_stage_bytes(pts)
+    if p.0 == 0u64 { return .None }
+    let r = wb_call("gdi32.dll", sym, [hdc, p.0, wb_i64_i32_u64(count)])
+    wb_free(p.0, p.1)
+    r
+}
+
+priv fn wb_gdi_poly2(sym: str, hdc: u64, pts: [u8], cnts: [u8], pieces: i64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let p = wb_stage_bytes(pts)
+    let c = wb_stage_bytes(cnts)
+    if p.0 == 0u64 || c.0 == 0u64 {
+        wb_free(p.0, p.1)
+        wb_free(c.0, c.1)
+        return .None
+    }
+    let r = wb_call("gdi32.dll", sym, [hdc, p.0, c.0, wb_i64_i32_u64(pieces)])
+    wb_free(p.0, p.1)
+    wb_free(c.0, c.1)
+    r
+}
+
+priv fn wb_gdi_call_xform(
+    hdc: u64, op: u32, xf: win32_gdi32_b.XForm, mode: u32,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let va = wb_alloc(24u64)
+    if va == 0u64 { return .None }
+    port_guest_mem.GuestMemSys.wr_u32(va + 0u64, xf.m11.to_bits())
+    port_guest_mem.GuestMemSys.wr_u32(va + 4u64, xf.m12.to_bits())
+    port_guest_mem.GuestMemSys.wr_u32(va + 8u64, xf.m21.to_bits())
+    port_guest_mem.GuestMemSys.wr_u32(va + 12u64, xf.m22.to_bits())
+    port_guest_mem.GuestMemSys.wr_u32(va + 16u64, xf.dx.to_bits())
+    port_guest_mem.GuestMemSys.wr_u32(va + 20u64, xf.dy.to_bits())
+    let r = if op == win32_gdi32_b.GDI_OP_SET_WORLD_TRANSFORM {
+        wb_call("gdi32.dll", "SetWorldTransform", [hdc, va])
+    } else if op == win32_gdi32_b.GDI_OP_MODIFY_WORLD_TRANSFORM {
+        wb_call("gdi32.dll", "ModifyWorldTransform", [hdc, va, mode.to_u64()])
+    } else {
+        .None
+    }
+    wb_free(va, 24u64)
+    r
+}
+
+priv fn wb_gdi_call(
+    hdc: u64, op: u32, a: win32_gdi32_b.GdiCallArgs, ba: [u8], bb: [u8],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let i0 = wb_i64_i32_u64(a.a0)
+    let i1 = wb_i64_i32_u64(a.a1)
+    let i2 = wb_i64_i32_u64(a.a2)
+    let i3 = wb_i64_i32_u64(a.a3)
+    let i4 = wb_i64_i32_u64(a.a4)
+    let i5 = wb_i64_i32_u64(a.a5)
+    let i6 = wb_i64_i32_u64(a.a6)
+    let i7 = wb_i64_i32_u64(a.a7)
+    match op {
+        1u32 => wb_call("gdi32.dll", "SetBkColor", [hdc, a.u0])
+        2u32 => wb_call("gdi32.dll", "SetBkMode", [hdc, i0])
+        3u32 => wb_call("gdi32.dll", "SetMapMode", [hdc, i0])
+        4u32 => wb_call("gdi32.dll", "SetROP2", [hdc, i0])
+        5u32 => wb_call("gdi32.dll", "SetRelAbs", [hdc, i0])
+        6u32 => wb_call("gdi32.dll", "SetPolyFillMode", [hdc, i0])
+        7u32 => wb_call("gdi32.dll", "SetStretchBltMode", [hdc, i0])
+        8u32 => wb_call("gdi32.dll", "SetTextColor", [hdc, a.u0])
+        9u32 => wb_call("gdi32.dll", "SetWindowOrgEx", [hdc, i0, i1, 0u64])
+        10u32 => wb_call("gdi32.dll", "SetWindowExtEx", [hdc, i0, i1, 0u64])
+        11u32 => wb_call("gdi32.dll", "SetViewportOrgEx", [hdc, i0, i1, 0u64])
+        12u32 => wb_call("gdi32.dll", "SetViewportExtEx", [hdc, i0, i1, 0u64])
+        13u32 => wb_call("gdi32.dll", "OffsetWindowOrgEx", [hdc, i0, i1, 0u64])
+        14u32 => wb_call("gdi32.dll", "ScaleWindowExtEx", [hdc, i0, i1, i2, i3, 0u64])
+        15u32 => wb_call("gdi32.dll", "OffsetViewportOrgEx", [hdc, i0, i1, 0u64])
+        16u32 => wb_call("gdi32.dll", "ScaleViewportExtEx", [hdc, i0, i1, i2, i3, 0u64])
+        17u32 => wb_call("gdi32.dll", "LineTo", [hdc, i0, i1])
+        18u32 => wb_call("gdi32.dll", "MoveToEx", [hdc, i0, i1, 0u64])
+        19u32 => wb_call("gdi32.dll", "ExcludeClipRect", [hdc, i0, i1, i2, i3])
+        20u32 => wb_call("gdi32.dll", "IntersectClipRect", [hdc, i0, i1, i2, i3])
+        21u32 => wb_call("gdi32.dll", "Arc", [hdc, i0, i1, i2, i3, i4, i5, i6, i7])
+        22u32 => wb_call("gdi32.dll", "Ellipse", [hdc, i0, i1, i2, i3])
+        23u32 => wb_call("gdi32.dll", "FloodFill", [hdc, i0, i1, a.u0])
+        24u32 => wb_call("gdi32.dll", "Rectangle", [hdc, i0, i1, i2, i3])
+        25u32 => wb_call("gdi32.dll", "RoundRect", [hdc, i0, i1, i2, i3, i4, i5])
+        26u32 => wb_fwd(port_wave_abi.WAVE_OP_GDI32_BLT_OP, 3u64, [hdc, i0, i1, i2, i3, a.u0])
+        27u32 => wb_call("gdi32.dll", "SetPixel", [hdc, i0, i1, a.u0])
+        28u32 => wb_call("gdi32.dll", "OffsetClipRgn", [hdc, i0, i1])
+        29u32 => wb_call("gdi32.dll", "FillRgn", [hdc, a.u0, a.u1])
+        30u32 => wb_call("gdi32.dll", "FrameRgn", [hdc, a.u0, a.u1, i0, i1])
+        31u32 => wb_call("gdi32.dll", "InvertRgn", [hdc, a.u0])
+        32u32 => wb_call("gdi32.dll", "PaintRgn", [hdc, a.u0])
+        33u32 => wb_call("gdi32.dll", "SetTextAlign", [hdc, a.u0])
+        34u32 => wb_call("gdi32.dll", "Chord", [hdc, i0, i1, i2, i3, i4, i5, i6, i7])
+        35u32 => wb_call("gdi32.dll", "Pie", [hdc, i0, i1, i2, i3, i4, i5, i6, i7])
+        36u32 => wb_call("gdi32.dll", "SetMapperFlags", [hdc, a.u0])
+        37u32 => wb_call("gdi32.dll", "SelectPalette", [hdc, a.u0, i0])
+        38u32 => wb_call("gdi32.dll", "RealizePalette", [hdc])
+        39u32 => wb_call("gdi32.dll", "ExtFloodFill", [hdc, i0, i1, a.u0, a.u1])
+        40u32 => wb_gdi_call_stage1("CreatePalette", ba)
+        41u32 => wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 6u64, [i0, i1, a.u0])
+        42u32 => wb_gdi_call_stage1("CreatePenIndirect", ba)
+        43u32 => {
+            let s = wb_stage_bytes(ba)
+            if s.0 == 0u64 { return .None }
+            let r = wb_fwd(port_wave_abi.WAVE_OP_GDI32_FONT_TEXT, 1u64, [s.0])
+            wb_free(s.0, s.1)
+            r
+        }
+        44u32 => wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 7u64, [a.u0])
+        45u32 => wb_call("gdi32.dll", "CreateHatchBrush", [i0, a.u0])
+        46u32 => wb_gdi_call_stage1("CreateBrushIndirect", ba)
+        47u32 => {
+            let s = wb_stage_bytes(ba)
+            if s.0 == 0u64 { return .None }
+            let r = wb_call("gdi32.dll", "CreateDIBPatternBrushPt", [s.0, a.u0])
+            wb_free(s.0, s.1)
+            r
+        }
+        48u32 => {
+            let lb = wb_stage_bytes(ba)
+            let st = if bb.is_empty() { (0u64, 0u64) } else { wb_stage_bytes(bb) }
+            if lb.0 == 0u64 {
+                wb_free(st.0, st.1)
+                return .None
+            }
+            let r = wb_call("gdi32.dll", "ExtCreatePen", [a.u0, a.u1, lb.0, a.u2, st.0])
+            wb_free(lb.0, lb.1)
+            wb_free(st.0, st.1)
+            r
+        }
+        49u32 => {
+            let s = wb_stage_bytes(ba)
+            if s.0 == 0u64 { return .None }
+            let r = wb_call("gdi32.dll", "SetPaletteEntries", [a.u0, a.u1, a.u2, s.0])
+            wb_free(s.0, s.1)
+            r
+        }
+        50u32 => wb_call("gdi32.dll", "ResizePalette", [a.u0, a.u1])
+        51u32 => wb_call("gdi32.dll", "SetBrushOrgEx", [hdc, i0, i1, 0u64])
+        52u32 => {
+            let s = wb_stage_bytes(ba)
+            if s.0 == 0u64 { return .None }
+            let r = wb_call("gdi32.dll", "SetColorAdjustment", [hdc, s.0])
+            wb_free(s.0, s.1)
+            r
+        }
+        53u32 => wb_call("gdi32.dll", "SetMetaRgn", [hdc])
+        54u32 => wb_call("gdi32.dll", "SetGraphicsMode", [hdc, i0])
+        55u32 => wb_call("gdi32.dll", "SetLayout", [hdc, a.u0])
+        58u32 => wb_call("gdi32.dll", "SetArcDirection", [hdc, i0])
+        59u32 => {
+            let bits = a.u0 & 0xFFFF_FFFFu64
+            wb_call_xmm1("gdi32.dll", "SetMiterLimit", [hdc, bits, 0u64], bits)
+        }
+        60u32 => wb_call("gdi32.dll", "AngleArc", [hdc, i0, i1, a.u0, a.u1, a.u2])
+        61u32 => wb_call("gdi32.dll", "ArcTo", [hdc, i0, i1, i2, i3, i4, i5, i6, i7])
+        62u32 => wb_gdi_poly1("Polygon", hdc, ba, a.a0)
+        63u32 => wb_gdi_poly1("Polyline", hdc, ba, a.a0)
+        64u32 => wb_gdi_poly2("PolyPolygon", hdc, ba, bb, a.a1)
+        65u32 => wb_gdi_poly2("PolyPolyline", hdc, ba, bb, a.a1)
+        66u32 => wb_gdi_poly1("PolyBezier", hdc, ba, a.a0)
+        67u32 => wb_gdi_poly1("PolyBezierTo", hdc, ba, a.a0)
+        68u32 => wb_gdi_poly1("PolylineTo", hdc, ba, a.a0)
+        69u32 => {
+            let s = wb_stage_bytes(ba)
+            if s.0 == 0u64 { return .None }
+            let r = wb_call("gdi32.dll", "TextOutA", [hdc, i0, i1, s.0, i2])
+            wb_free(s.0, s.1)
+            r
+        }
+        70u32 | 71u32 => {
+            let inf = wb_stage_bytes(ba)
+            let bts = wb_stage_bytes(bb)
+            if inf.0 == 0u64 || bts.0 == 0u64 {
+                wb_free(inf.0, inf.1)
+                wb_free(bts.0, bts.1)
+                return .None
+            }
+            let r = if op == 70u32 {
+                wb_fwd(
+                    port_wave_abi.WAVE_OP_GDI32_BLT_OP, 2u64,
+                    [hdc, i0, i1, i2, i3, i4, i5, i6, i7, bts.0, inf.0, a.u0],
+                )
+            } else {
+                wb_fwd(
+                    port_wave_abi.WAVE_OP_GDI32_BLT_OP, 1u64,
+                    [hdc, i0, i1, i2, i3, i4, i5, i6, i7, bts.0, inf.0, a.u0, a.u1],
+                )
+            }
+            wb_free(inf.0, inf.1)
+            wb_free(bts.0, bts.1)
+            r
+        }
+        76u32 => {
+            let vs = wb_stage_bytes(ba)
+            let ms = wb_stage_bytes(bb)
+            if vs.0 == 0u64 || ms.0 == 0u64 {
+                wb_free(vs.0, vs.1)
+                wb_free(ms.0, ms.1)
+                return .None
+            }
+            let r = wb_call("gdi32.dll", "GdiGradientFill", [hdc, vs.0, a.u0, ms.0, a.u1, a.u2])
+            wb_free(vs.0, vs.1)
+            wb_free(ms.0, ms.1)
+            r
+        }
+        _ => .None
+    }
+}
+
+priv fn wb_gdi_call_dib_blt(
+    hdc: u64, op: u32, x: i32, y: i32, w: i32, h: i32,
+    sx: i32, sy: i32, sw: i32, sh: i32, rop: u32, usage: u32,
+    info: [u8], bits: [u8],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if op == 72u32 || op == 73u32 {
+        let inf = wb_stage_bytes(info)
+        let bts = wb_stage_bytes(bits)
+        if inf.0 == 0u64 || bts.0 == 0u64 {
+            wb_free(inf.0, inf.1)
+            wb_free(bts.0, bts.1)
+            return .None
+        }
+        let r = wb_fwd(
+            port_wave_abi.WAVE_OP_GDI32_BLT_OP, 1u64,
+            [
+                hdc, wb_i32_u64(x), wb_i32_u64(y), wb_i32_u64(w), wb_i32_u64(h),
+                wb_i32_u64(sx), wb_i32_u64(sy), wb_i32_u64(sw), wb_i32_u64(sh),
+                bts.0, inf.0, usage.to_u64(), rop.to_u64(),
+            ],
+        )
+        wb_free(inf.0, inf.1)
+        wb_free(bts.0, bts.1)
+        return r
+    }
+    let inf = wb_stage_bytes(info)
+    let out_p = wb_alloc(8u64)
+    if inf.0 == 0u64 || out_p == 0u64 {
+        wb_free(inf.0, inf.1)
+        wb_free(out_p, 8u64)
+        return .None
+    }
+    let mem_dc = wb_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 2u64, [hdc]) ?? 0u64
+    let hbm = if mem_dc != 0u64 {
+        wb_fwd(
+            port_wave_abi.WAVE_OP_GDI32_BITMAP_OP, 2u64,
+            [mem_dc, inf.0, usage.to_u64(), out_p, 0u64, 0u64],
+        ) ?? 0u64
+    } else {
+        0u64
+    }
+    let dst_bits = port_guest_mem.GuestMemSys.rd_u64(out_p)
+    wb_free(inf.0, inf.1)
+    wb_free(out_p, 8u64)
+    if hbm == 0u64 || dst_bits == 0u64 {
+        if hbm != 0u64 { let _ = wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 1u64, [hbm]) }
+        if mem_dc != 0u64 { let _ = wb_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 3u64, [mem_dc]) }
+        return .None
+    }
+    let _ = (try port_guest_mem.write_from(dst_bits, bits)).is_ok()
+    let prev = wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 0u64, [mem_dc, hbm]) ?? 0u64
+    let sym = if op == 74u32 { "GdiAlphaBlend" } else { "GdiTransparentBlt" }
+    let r = wb_call(
+        "gdi32.dll", sym,
+        [
+            hdc, wb_i32_u64(x), wb_i32_u64(y), wb_i32_u64(w), wb_i32_u64(h),
+            mem_dc, wb_i32_u64(sx), wb_i32_u64(sy), wb_i32_u64(sw), wb_i32_u64(sh),
+            rop.to_u64(),
+        ],
+    )
+    if prev != 0u64 { let _ = wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 0u64, [mem_dc, prev]) }
+    let _ = wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 1u64, [hbm])
+    let _ = wb_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 3u64, [mem_dc])
+    r
+}

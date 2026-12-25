@@ -1,0 +1,374 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveHost` v2 layers for `win32-gdi32-a` (`WaveGdi32AHost`, 64 methods)
+/// and `win32-gdi32-b` (`WaveGdi32BHost`, 105 methods).
+namespace win32_shard_win32u
+
+priv layer WaveGdi32AHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_gdi32_a.Gdi32AHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    defer port_wave_abi.shared_table_release(move sh)
+
+    fn probe_guest_buffer(va: u64, bytes: u64, write: bool) -> bool { wb_probe(va, bytes, write) } // live
+    fn is_valid_callback(fn_va: u64) -> bool { wb_is_valid_cb(fn_va) } // live
+    fn call_guest_callback(fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> Option<u64> {
+        wb_call_guest(fn_va, [a0, a1, a2, a3])
+    } // live
+    fn current_process_id() -> u32 { wb_pid(4u32) } // live
+
+    fn external_object_type(handle: u64) -> u32 { sib_any_gdi_obj_type(sh, handle, false, true) } // live
+    fn external_dc_current_object(hdc: u64, obj_type: u32) -> u64 {
+        wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 5u64, [hdc, obj_type.to_u64()]) ?? 0u64
+    } // live
+    fn external_dc_hwnd(hdc: u64) -> u64 { wb_call("user32.dll", "WindowFromDC", [hdc]) ?? 0u64 } // live
+    fn external_dc_is_outer(hdc: u64) -> bool {
+        let ty = wb_uga_obj_type(hdc)
+        ty == 3u32 || ty == 10u32
+    } // live
+    fn external_bitmap_info(hbm: u64) -> Option<win32_gdi32_a.ExternalBitmapInfo> { wb_uga_bitmap_info(hbm) } // live
+    fn external_bitmap_read(hbm: u64) -> Option<Vec<u8>> { wb_uga_bitmap_read(hbm) } // live
+    fn external_bitmap_write(hbm: u64, bits: [u8]) -> bool { wb_uga_bitmap_write(hbm, bits) } // live
+    fn external_brush_info(hbr: u64) -> Option<win32_gdi32_a.HostBrushInfo> { wb_uga_brush_info(hbr) } // live
+    fn external_pen_info(hpen: u64) -> Option<win32_gdi32_a.HostPenInfo> { wb_uga_pen_info(hpen) } // live
+    fn external_font_info(_hfont: u64) -> Option<win32_gdi32_a.HostFontInfo> { .None } // fallback
+    fn forget_dc_pixel_format(_hdc: u64) {} // fallback
+
+    fn display_metrics(source: Option<u32>) -> win32_gdi32_a.HostDisplayMetrics {
+        if source is .Some(s) && s != 0u32 {
+            return win32_gdi32_a.HostDisplayMetrics { exists: false }
+        }
+        let m = wb_display_metrics()
+        win32_gdi32_a.HostDisplayMetrics {
+            origin_x: m.ox
+            origin_y: m.oy
+            width: m.w
+            height: m.h
+            width_mm: m.w_mm
+            height_mm: m.h_mm
+            dpi: m.dpi
+            refresh_hz: m.hz
+        }
+    } // live
+    fn display_source_by_name(name: Option<str>) -> Option<u32> {
+        match name {
+            .None => .Some(0u32)
+            .Some(n) => if n == "\\\\.\\DISPLAY1" || n == "DISPLAY" { .Some(0u32) } else { .None }
+        }
+    } // fallback
+    fn display_topology_digest() -> u64 { 1u64 } // fallback
+    fn window_rect(hwnd: u64) -> Option<win32_gdi32_a.GdiRect> {
+        let .Some(r) = wb_window_rect(hwnd) else { return .None }
+        .Some(win32_gdi32_a.GdiRect { left: r.l, top: r.t, right: r.r, bottom: r.b })
+    } // live
+    fn client_rect(hwnd: u64) -> Option<win32_gdi32_a.GdiRect> {
+        let .Some(r) = wb_client_rect(hwnd) else { return .None }
+        .Some(win32_gdi32_a.GdiRect { left: r.l, top: r.t, right: r.r, bottom: r.b })
+    } // live
+    fn client_origin_screen(hwnd: u64) -> Option<win32_gdi32_a.GdiPoint> {
+        let .Some(p) = wb_pt_xform(5u64, hwnd, 0i32, 0i32) else { return .None }
+        .Some(win32_gdi32_a.GdiPoint { x: p.0, y: p.1 })
+    } // live
+    fn window_shape_rects(_hwnd: u64) -> Option<Vec<win32_gdi32_a.GdiRect>> { .None } // fallback
+    fn window_from_dc(hdc: u64) -> u64 { wb_call("user32.dll", "WindowFromDC", [hdc]) ?? 0u64 } // live
+    fn invalidate_rect(hwnd: u64, rect: Option<win32_gdi32_a.GdiRect>, erase: bool) -> bool {
+        let r_opt: Option<WbRect> = if rect is .Some(r) {
+            .Some(WbRect { l: r.left, t: r.top, r: r.right, b: r.bottom })
+        } else {
+            .None
+        }
+        wb_invalidate_rect(hwnd, r_opt, erase)
+    } // live
+    fn window_display_source(hwnd: u64) -> Option<u32> {
+        let hm = wb_fwd(port_wave_abi.WAVE_OP_USER32_MONITOR_DPI, 1u64, [hwnd, 0u64]) ?? 0u64
+        if hm != 0u64 { .Some(0u32) } else { .None }
+    } // live
+
+    fn global_lock_info(hmem: u64) -> Option<(u64, u64)> {
+        if hmem == 0u64 { return .None }
+        let sz = wb_global_size(hmem)
+        let p = wb_global_lock(hmem)
+        if p != 0u64 { .Some((p, sz)) } else { .None }
+    } // live
+    fn global_unlock(hmem: u64) { wb_global_unlock(hmem) } // live
+
+    fn create_printer_dc(_d: str, _dev: str, _out: str, _dm: u64, _w: bool, _info: bool) -> u64 { 0u64 } // fallback
+    fn font_get_metrics_w(_hdc: u64, _hfont: u64, _out_tmw_va: u64) -> i32 { -1i32 } // fallback
+    fn font_get_text_extent(
+        hdc: u64, _hfont: u64, text_va: u64, count: i32, wide: bool, out_size_va: u64,
+    ) -> i32 {
+        if !wide { return -1i32 }
+        let .Some(r) = wb_fwd(
+            port_wave_abi.WAVE_OP_GDI32_FONT_TEXT, 2u64,
+            [hdc, text_va, wb_i32_u64(count), out_size_va],
+        ) else { return -1i32 }
+        if wb_i32(r) != 0i32 { 1i32 } else { 0i32 }
+    } // live
+    fn font_text_out(_hdc: u64, _x: i32, _y: i32, _t: u64, _c: i32, _w: bool) -> i32 { -1i32 } // fallback
+    fn font_add_mem_resource(_fv: u64, _sz: u32, _res: u64, _nf: u64) -> u64 { 0u64 } // fallback
+    fn font_remove_mem_resource(_handle: u64) -> bool { false } // fallback
+    fn font_set_eudc_enabled(enable: bool) -> bool { sib_gdi_b_eudc_set(sh, enable) } // live
+    fn font_release(_hfont: u64) {} // fallback
+
+    fn path_is_recording(hdc: u64) -> bool { sib_gdi_b_path_rec(sh, hdc) } // live
+    fn path_move_to(hdc: u64, x: i32, y: i32) { sib_gdi_b_path_move(sh, hdc, x, y) } // live
+    fn path_record_box(_hdc: u64, _r: win32_gdi32_a.GdiRect, _hc: bool, _cw: i32, _ch: i32) -> bool { false } // fallback
+    fn path_record_arc(
+        _hdc: u64, _r: win32_gdi32_a.GdiRect, _s: win32_gdi32_a.GdiPoint,
+        _e: win32_gdi32_a.GdiPoint, _cw: bool, _k: u8,
+    ) -> bool { false } // fallback
+    fn path_record_figures(_hdc: u64, _p: [i32], _c: [u32], _cl: bool, _fc: bool, _bz: bool) -> bool { false } // fallback
+    fn path_stroke_region(
+        _hdc: u64, _w: i32, _st: u32, _ml: f32, _d: [f64],
+        _p: [i32], _c: [u32], _cl: [u8], _clip: win32_gdi32_a.GdiRect,
+    ) -> Option<Vec<win32_gdi32_a.GdiRect>> { .None } // fallback
+
+    fn meta_kind(hdc: u64) -> u32 { sib_gdi_b_meta_kind(sh, hdc) } // live
+    fn meta_record_attr(_hdc: u64, _tag: u32, _words: [u32]) -> bool { false } // fallback
+    fn meta_start_page(_hdc: u64) -> bool { false } // fallback
+    fn meta_select_palette(_hdc: u64, _hpal: u64, _entries: [u32]) -> bool { false } // fallback
+    fn meta_select_dc_color(_hdc: u64, _stock_idx: u32, _color: u32) -> bool { false } // fallback
+    fn meta_record_clip(_hdc: u64, _rects: [win32_gdi32_a.GdiRect], _mode: i32) -> bool { false } // fallback
+    fn meta_record_words(
+        _hdc: u64, _tag: u32, _w: [u32], _b: win32_gdi32_a.GdiRect, _sb: bool,
+    ) -> bool { false } // fallback
+    fn meta_record_shape(_hdc: u64, _tag: u32, _coords: [i32]) -> bool { false } // fallback
+    fn meta_record_figures(_hdc: u64, _p: [i32], _c: [u32], _cl: bool, _fc: bool, _bz: bool) -> bool { false } // fallback
+    fn meta_record_gradient(_hdc: u64, _v: [u8], _m: [u8], _pc: u32, _mode: u32) -> bool { false } // fallback
+    fn meta_record_pat_blt(_hdc: u64, _x: i32, _y: i32, _w: i32, _h: i32, _rop: u32) -> bool { false } // fallback
+    fn meta_record_bitmap(
+        _hd: u64, _hs: u64, _k: u32, _dx: i32, _dy: i32, _dw: i32, _dh: i32,
+        _sx: i32, _sy: i32, _sw: i32, _sh: i32, _rk: u32,
+    ) -> bool { false } // fallback
+
+    fn icm_enabled(hdc: u64) -> bool { sib_gdi_b_icm_enabled(sh, hdc) } // live
+    fn icm_translate_color(_hdc: u64, color: u32) -> u32 { color } // fallback
+    fn icm_correct_palette(
+        _hdc: u64, _hpal: u64, _entries: [u32], _first: u32, _count: u32,
+    ) -> Option<Vec<u32>> { .None } // fallback
+
+    fn adapter_population_digest() -> (u64, u64) { (0u64, 0u64) } // fallback
+    fn display_change_digest() -> u64 { 1u64 } // fallback
+    fn monitor_set_digest() -> u64 { 1u64 } // fallback
+    fn dwm_composition_enabled() -> bool { wb_dwm_enabled() ?? false } // live
+    fn dwm_ensure_composed_event(name: str, initial_signaled: bool) -> i32 {
+        wb_dwm_ensure_event(name, initial_signaled)
+    } // live
+    fn dwm_signal_composed_event(name: str) { wb_dwm_signal_event(name) } // live
+    fn kmt_gamma_for_source(_source: u32) -> Option<Vec<u16>> { .None } // fallback
+    fn d3dkmt_open_adapter_from_gdi_display_name(_desc_va: u64) -> i32 {
+        win32_gdi32_a.NTSTATUS_UNSUCCESSFUL
+    } // fallback
+}
+
+priv layer WaveGdi32BHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_gdi32_b.Gdi32BHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    defer port_wave_abi.shared_table_release(move sh)
+
+    fn get_object_type(h: u64) -> u32 { sib_any_gdi_obj_type(sh, h, true, false) } // live
+    fn is_stock_object(h: u64) -> bool { win32_gdi32_a.stock_index(h).is_some() } // live
+    fn stock_index(h: u64) -> Option<u32> { win32_gdi32_a.stock_index(h) } // live
+    fn get_stock_object(idx: i32) -> u64 {
+        wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 2u64, [wb_i32_u64(idx)]) ?? 0u64
+    } // live
+    fn dc_snapshot(hdc: u64) -> Option<win32_gdi32_b.DcSnapshot> { sib_gdi_a_dc_snapshot(sh, hdc) } // live
+    fn dc_resolve_font(hdc: u64) -> Option<win32_gdi32_b.FontData> { sib_gdi_a_dc_font(sh, hdc) } // live
+    fn font_data_by_handle(hfont: u64) -> Option<win32_gdi32_b.FontData> { sib_gdi_a_font_data(sh, hfont) } // live
+    fn dc_set_current_pos(hdc: u64, x: i32, y: i32) -> bool { sib_gdi_a_set_pos(sh, hdc, x, y) } // live
+    fn dc_set_char_extra(_hdc: u64, _extra: i32) -> Option<i32> { .None } // fallback
+    fn dc_set_text_justification(_hdc: u64, _be: i32, _br: i32) -> bool { false } // fallback
+    fn dc_pen_info(hdc: u64) -> Option<win32_gdi32_b.PenInfo> { sib_gdi_a_pen_info(sh, hdc) } // live
+    fn dc_object_serialize(h: u64) -> Option<win32_gdi32_b.HostGdiObj> { sib_gdi_a_serialize_obj(sh, h) } // live
+    fn get_device_caps(hdc: u64, index: i32) -> i32 {
+        wb_i32(wb_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 4u64, [hdc, wb_i32_u64(index)]) ?? 0u64)
+    } // live
+    fn get_text_metrics_w(hdc: u64) -> Option<win32_gdi32_b.TextMetricW> {
+        let .Some(t) = wb_gdi_text_metrics_w(hdc) else { return .None }
+        .Some(win32_gdi32_b.TextMetricW {
+            height: t.height, ascent: t.ascent, descent: t.descent,
+            internal_leading: t.internal_leading, external_leading: t.external_leading,
+            ave_char_width: t.ave_char_width, max_char_width: t.max_char_width,
+            weight: t.weight, overhang: t.overhang,
+            digitized_aspect_x: t.digitized_aspect_x, digitized_aspect_y: t.digitized_aspect_y,
+            first_char: t.first_char, last_char: t.last_char,
+            default_char: t.default_char, break_char: t.break_char,
+            italic: t.italic, underlined: t.underlined, struck_out: t.struck_out,
+            pitch_and_family: t.pitch_and_family, charset: t.charset,
+        })
+    } // live
+    fn get_current_object(hdc: u64, obj_type: u32) -> u64 {
+        let r = sib_gdi_a_cur_obj(sh, hdc, obj_type)
+        if r != 0u64 { r } else {
+            wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 5u64, [hdc, obj_type.to_u64()]) ?? 0u64
+        }
+    } // live
+    fn save_dc(hdc: u64) -> i32 { wb_i32(wb_call("gdi32.dll", "SaveDC", [hdc]) ?? 0u64) } // live
+    fn restore_dc(hdc: u64, level: i32) -> bool {
+        (wb_call("gdi32.dll", "RestoreDC", [hdc, wb_i32_u64(level)]) ?? 0u64) != 0u64
+    } // live
+    fn select_object(hdc: u64, h: u64) -> u64 {
+        wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 0u64, [hdc, h]) ?? 0u64
+    } // live
+    fn delete_object(h: u64) -> bool {
+        (wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 1u64, [h]) ?? 0u64) != 0u64
+    } // live
+    fn create_font_indirect_w(lf92: [u8]) -> u64 {
+        wb_gdi_call_stage1("CreateFontIndirectW", lf92) ?? 0u64
+    } // live
+    fn font_set_design(_hfont: u64, _design: [i32]) -> bool { false } // fallback
+    fn create_rect_rgn(l: i32, t: i32, r: i32, b: i32) -> u64 {
+        wb_call("gdi32.dll", "CreateRectRgn", [wb_i32_u64(l), wb_i32_u64(t), wb_i32_u64(r), wb_i32_u64(b)]) ?? 0u64
+    } // live
+    fn get_clip_rgn(hdc: u64, hrgn: u64) -> i32 {
+        wb_i32(wb_call("gdi32.dll", "GetClipRgn", [hdc, hrgn]) ?? 0xFFFF_FFFFu64)
+    } // live
+    fn ext_select_clip_rgn(hdc: u64, hrgn: u64, mode: i32) -> i32 {
+        wb_i32(wb_call("gdi32.dll", "ExtSelectClipRgn", [hdc, hrgn, wb_i32_u64(mode)]) ?? 0u64)
+    } // live
+    fn ext_create_region(data: [u8]) -> u64 {
+        let s = wb_stage_bytes(data)
+        if s.0 == 0u64 { return 0u64 }
+        let h = wb_call("gdi32.dll", "ExtCreateRegion", [0u64, data.len(), s.0]) ?? 0u64
+        wb_free(s.0, s.1)
+        h
+    } // live
+    fn create_region_from_rects(rects: [win32_gdi32_b.GdiRect]) -> u64 { sib_gdi_a_create_rgn(sh, rects) } // live
+    fn create_region_from_contours(_c: [Vec<win32_gdi32_b.GdiPoint>], _w: bool) -> u64 { 0u64 } // fallback
+    fn render_path(_hdc: u64, _c: [Vec<win32_gdi32_b.GdiPoint>], _cl: [bool], _f: bool, _s: bool) -> bool { false } // fallback
+    fn stroke_expand_path(
+        _c: [Vec<win32_gdi32_b.GdiPoint>], _cl: [bool], _wb: u64, _cap: i32, _j: i32, _mb: u64,
+    ) -> Option<Vec<win32_gdi32_b.PathSeg>> { .None } // fallback
+    fn dc_opaque_fill_rect(hdc: u64, l: i32, t: i32, r: i32, b: i32, colorref: u32) -> bool {
+        let br = wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 7u64, [colorref.to_u64()]) ?? 0u64
+        if br == 0u64 { return false }
+        let ok = wb_fill_rect(hdc, l, t, r, b, br) != 0i32
+        let _ = wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 1u64, [br])
+        ok
+    } // live
+    fn dc_reset_printer_mode(_hdc: u64, _dm: [u8], _ud: bool) -> Result<(), u32> { .Err(WB_ERR_NOT_SUPPORTED) } // fallback
+    fn gdi_call(
+        hdc: u64, op: u32, args: win32_gdi32_b.GdiCallArgs, bytes_a: [u8], bytes_b: [u8],
+    ) -> Option<u64> { wb_gdi_call(hdc, op, args, bytes_a, bytes_b) } // live
+    fn gdi_call_xform(hdc: u64, op: u32, xf: win32_gdi32_b.XForm, mode: u32) -> Option<u64> {
+        wb_gdi_call_xform(hdc, op, xf, mode)
+    } // live
+    fn gdi_call_dib_blt(
+        hdc: u64, op: u32, x: i32, y: i32, w: i32, h: i32,
+        sx: i32, sy: i32, sw: i32, sh_px: i32, rop: u32, usage: u32,
+        _bg: u32, _xf: win32_gdi32_b.XForm, info: [u8], bits: [u8],
+    ) -> Option<u64> { wb_gdi_call_dib_blt(hdc, op, x, y, w, h, sx, sy, sw, sh_px, rop, usage, info, bits) } // live
+
+    fn valid_callback(addr: u64) -> bool { wb_is_valid_cb(addr) } // live
+    fn call_guest5(addr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
+        wb_call_guest(addr, [a0, a1, a2, a3, a4]) ?? 0u64
+    } // live
+
+    fn fs_read_file(p: str, max_bytes: u64) -> Result<win32_gdi32_b.HostFileBytes, u32> {
+        match wb_vfs_read_file(p, max_bytes) {
+            .Ok((bytes, write_time)) => .Ok(win32_gdi32_b.HostFileBytes { bytes: move bytes, write_time })
+            .Err(e) => .Err(e)
+        }
+    } // live
+    fn fs_write_file(p: str, bytes: [u8], create_new: bool) -> u32 { wb_vfs_write_file(p, bytes, create_new) } // live
+    fn fs_file_exists(p: str) -> bool { wb_vfs_exists(p) } // live
+    fn fs_to_absolute(p: str) -> str { wb_vfs_str(port_wave_abi.WAVE_OP_VFS_RESOLVE_PATH, 1u64, p) ?? p.clone() } // live
+    fn fs_is_valid_vfs_path(p: str) -> bool {
+        wb_vfs_str(port_wave_abi.WAVE_OP_VFS_RESOLVE_PATH, 0u64, p).is_some()
+    } // live
+    fn fs_is_device_name(_p: str) -> bool { false } // fallback
+    fn fs_is_unc_path(p: str) -> bool { p.starts_with("\\\\") || p.starts_with("//") } // fallback
+    fn windows_dir() -> str { wb_special_dir(0u64, "C:\\Windows") } // live
+    fn system_dir() -> str { wb_special_dir(2u64, "C:\\Windows\\System32") } // live
+
+    fn heap_alloc_zeroed(size: u64) -> u64 { wb_heap_alloc_zero(size) } // live
+    fn global_alloc_zeroed(flags: u32, size: u64) -> u64 { wb_global_alloc(flags | 0x40u32, size) } // live
+    fn global_free(h: u64) { wb_global_free(h) } // live
+    fn global_size(h: u64) -> u64 { wb_global_size(h) } // live
+    fn global_lock(h: u64) -> u64 { wb_global_lock(h) } // live
+    fn global_unlock(h: u64) { wb_global_unlock(h) } // live
+
+    fn get_acp() -> u32 { wb_u32(wb_fwd(port_wave_abi.WAVE_OP_LOCALE_CODEPAGE, 0u64, []) ?? 65001u64) } // live
+    fn get_oemcp() -> u32 { wb_u32(wb_fwd(port_wave_abi.WAVE_OP_LOCALE_CODEPAGE, 1u64, []) ?? 437u64) } // live
+    fn is_dbcs_lead_byte(cp: u32, b: u8) -> bool {
+        (wb_call("kernel32.dll", "IsDBCSLeadByteEx", [cp.to_u64(), b.to_u64()]) ?? 0u64) != 0u64
+    } // live
+    fn mb_to_wide(cp: u32, bytes: [u8], strict: bool) -> Option<Vec<u16>> { wb_mb_to_wide(cp, bytes, strict) } // live
+    fn wide_to_mb(cp: u32, units: [u16]) -> Option<(Vec<u8>, bool)> { wb_wide_to_mb(cp, units) } // live
+    fn display_dpi() -> i32 { wb_display_dpi().cast_signed() } // live
+
+    fn wmf_to_emf(_wb: [u8], _dw: i32, _dh: i32, _mw: i32, _mh: i32, _m: i32, _x: i32, _y: i32) -> Result<Vec<u8>, u32> {
+        .Err(WB_ERR_NOT_SUPPORTED)
+    } // fallback
+
+    fn spool_has_drivers() -> bool { false } // fallback
+    fn spool_open_printer(name: str, datatype: str, devmode_w: [u8], access: u32) -> Option<u64> {
+        wb_spool_open(name, datatype, devmode_w, access)
+    } // live
+    fn spool_open_job_source(_dn: str, _ep: str) -> Result<u64, u32> { .Err(WB_ERR_NOT_SUPPORTED) } // fallback
+    fn spool_close_printer(h: u64) { let _ = wb_call("winspool.drv", "ClosePrinter", [h]) } // live
+    fn spool_start_doc(h: u64, title: str, datatype: str) -> u32 { wb_spool_start_doc(h, title, datatype) } // live
+    fn spool_start_page(h: u64) -> bool { (wb_call("winspool.drv", "StartPagePrinter", [h]) ?? 0u64) != 0u64 } // live
+    fn spool_write(h: u64, bytes: [u8]) -> bool { wb_spool_write(h, bytes) } // live
+    fn spool_read(h: u64, len: u32) -> Option<Vec<u8>> { wb_spool_read(h, len) } // live
+    fn spool_seek(h: u64, delta: i64) -> Option<i64> { wb_spool_seek(h, delta) } // live
+    fn spool_end_page(h: u64) -> bool { (wb_call("winspool.drv", "EndPagePrinter", [h]) ?? 0u64) != 0u64 } // live
+    fn spool_end_doc(h: u64, _abort: bool) -> bool { (wb_call("winspool.drv", "EndDocPrinter", [h]) ?? 0u64) != 0u64 } // live
+    fn spool_queue_matches_driver(_qn: str, _dn: str) -> bool { false } // fallback
+    fn spool_wait_message(ms: u32) {
+        let _ = wb_fwd(port_wave_abi.WAVE_OP_USER32_MSG_PUMP, 7u64, [0u64, 0u64, ms.to_u64(), 0x1CFFu64, 0u64])
+    } // live
+
+    fn icm_load_profile(p: str) -> Option<Vec<u8>> {
+        match wb_vfs_read_file(p, WB_MAX_IO_BUF) {
+            .Ok((bytes, _)) => .Some(move bytes)
+            .Err(_) => .None
+        }
+    } // live
+    fn icm_standard_srgb_profile() -> Option<str> { wb_mscms_srgb_profile() } // live
+    fn icm_mapper_create(_h17: [u32], _prof: [u8]) -> Option<u64> { .None } // fallback
+    fn icm_mapper_between(_s: [u8], _d: [u8]) -> Option<u64> { .None } // fallback
+    fn icm_mapper_release(_id: u64) {} // fallback
+    fn icm_mapper_in_gamut(_id: u64, _c: u32) -> bool { false } // fallback
+    fn icm_device_has_profile(_dev: str) -> bool { false } // fallback
+    fn icm_register_cmm(_cmm: u32, _dll: str) -> bool { false } // fallback
+    fn icm_unregister_cmm(_cmm: u32) -> bool { false } // fallback
+    fn icm_update_legacy(_prof: str, _cmd: u32) -> bool { false } // fallback
+
+    fn has_truetype_rasterizer() -> bool { false } // fallback
+    fn font_parse_resource(_b: [u8]) -> Option<win32_gdi32_b.HostFontResource> { .None } // fallback
+    fn font_release_resource(_ht: u64) {} // fallback
+    fn font_open_resource_face(_ht: u64, _i: u64, _sz: u64) -> Option<u64> { .None } // fallback
+    fn font_open_face(_f: win32_gdi32_b.FontData) -> Option<u64> { .None } // fallback
+    fn font_close_face(_f: u64) {} // fallback
+    fn font_face_info(_f: u64) -> Option<win32_gdi32_b.HostFaceInfo> { .None } // fallback
+    fn font_face_table(_f: u64, _t: u32) -> Option<Vec<u8>> { .None } // fallback
+    fn font_face_coverage(_f: u64) -> Option<Vec<u8>> { .None } // fallback
+    fn font_face_glyphs(_f: u64, _u: [u16]) -> Option<Vec<u16>> { .None } // fallback
+    fn font_face_metrics(_f: u64, _g: [u16]) -> Option<Vec<win32_gdi32_b.HostGlyphMetric>> { .None } // fallback
+    fn font_face_file(_f: u64, _c: bool) -> Option<win32_gdi32_b.HostFontFileInfo> { .None } // fallback
+    fn font_file_read_at(_id: u64, _o: u64, _l: u64) -> Option<Vec<u8>> { .None } // fallback
+    fn font_file_close(_id: u64) {} // fallback
+    fn font_face_glyph_path(_f: u64, _g: u16, _x: win32_gdi32_b.Affine2D) -> Option<Vec<win32_gdi32_b.PathSeg>> { .None } // fallback
+    fn font_face_render_glyph_gray(
+        _f: u64, _g: u16, _x: win32_gdi32_b.Affine2D, _w: u32, _h: u32, _tx: u64, _ty: u64, _aa: bool,
+    ) -> Option<Vec<u8>> { .None } // fallback
+    fn font_enum_system_faces(_r: str) -> Option<Vec<win32_gdi32_b.HostSystemFace>> { .None } // fallback
+    fn font_rasterize_text(
+        _hdc: u64, _f: win32_gdi32_b.FontData, _r: [win32_gdi32_b.PositionedRun],
+        _g: [win32_gdi32_b.PositionedGlyph], _cl: i32, _ct: i32, _cr: i32, _cb: i32, _col: u32,
+    ) -> bool { false } // fallback
+
+    fn icu_bidi_visual_order(_u: [u16], _rtl: bool) -> Option<Vec<win32_gdi32_b.BidiItem>> { .None } // fallback
+    fn icu_char_direction(_ch: u16) -> i32 { 0i32 } // fallback
+    fn icu_char_mirror(ch: u16) -> u16 { ch } // fallback
+    fn usp10_arabic_shape(_u: [u16], _i: u64, ch: u16, _lb: bool, _la: bool) -> u16 { ch } // fallback
+    fn usp10_placement_layout(
+        _hdc: u64, _h: i32, _u: [u16], _g: [u16], _lm: Option<u16>, _gp: bool,
+    ) -> Option<win32_gdi32_b.PlacementLayout> { .None } // fallback
+    fn usp10_is_zero_width(_ch: u16) -> bool { false } // fallback
+}

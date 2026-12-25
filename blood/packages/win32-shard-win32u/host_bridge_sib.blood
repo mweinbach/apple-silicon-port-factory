@@ -1,0 +1,1158 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Deadlock-safe in-shard sibling-slot helpers for `win32_shard_win32u`.
+///
+/// Every claim uses a bounded timeout (`WB_SIB_TIMEOUT_NS = 2 ms`) and returns
+/// immediately on `.Reentrant` (same-thread re-entrancy), preventing both
+/// self-deadlock and cross-thread AB-BA deadlock across the 8 independent
+/// `ShardPkgTable` slots.
+namespace win32_shard_win32u
+
+priv const WB_SIB_TIMEOUT_NS: u64 = 2_000_000u64
+
+priv fn sib_gdi_a_conv_font(f: win32_gdi32_a.FontData) -> win32_gdi32_b.FontData {
+    win32_gdi32_b.FontData {
+        height: f.height, width: f.width, escapement: f.escapement, orientation: f.orientation,
+        weight: f.weight, italic: f.italic, underline: f.underline, strike_out: f.strike_out,
+        charset: f.charset, out_precision: f.out_precision, clip_precision: f.clip_precision,
+        quality: f.quality, pitch_and_family: f.pitch_and_family, face: f.face.clone(),
+    }
+}
+
+priv fn sib_conv_xf_ab(x: win32_gdi32_a.XForm) -> win32_gdi32_b.XForm {
+    win32_gdi32_b.XForm { m11: x.m11, m12: x.m12, m21: x.m21, m22: x.m22, dx: x.dx, dy: x.dy }
+}
+
+priv fn sib_gdi_a_obj_type_raw(s: win32_gdi32_a.Gdi32AState, h: u64) -> u32 {
+    if h == 0u64 || s.destroyed { return 0u32 }
+    if win32_gdi32_a.stock_index(h) is .Some(idx) {
+        return win32_gdi32_a.stock_object_type(idx)
+    }
+    if s.dcs.get_view(h) is .Some(dc) {
+        return if dc.window == 0u64 && dc.external_is_mem { 10u32 } else { 3u32 }
+    }
+    if s.pens.get_view(h) is .Some(p) { return if p.extended.is_some() { 11u32 } else { 1u32 } }
+    if s.brushes.contains(h) { return 2u32 }
+    if s.palettes.contains(h) { return 5u32 }
+    if s.fonts.contains(h) { return 6u32 }
+    if s.bitmaps.contains(h) { return 7u32 }
+    if s.regions.contains(h) { return 8u32 }
+    0u32
+}
+
+priv fn sib_gdi_a_obj_type(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, h: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+} {
+    if h == 0u64 { return 0u32 }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let ty = if !value.is_empty() { sib_gdi_a_obj_type_raw(value[0], h) } else { 0u32 }
+                tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                ty
+            }
+            .Invalid | .Reentrant | .Contended => 0u32
+        }
+    }
+}
+
+priv fn sib_gdi_b_obj_type(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, h: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+} {
+    if h == 0u64 { return 0u32 }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let ty = if !value.is_empty() { value[0].object_type_of(h) } else { 0u32 }
+                tbl.release<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, move lease, move value)
+                ty
+            }
+            .Invalid | .Reentrant | .Contended => 0u32
+        }
+    }
+}
+
+priv fn sib_any_gdi_obj_type(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    h: u64,
+    include_a: bool,
+    include_b: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if h == 0u64 { return 0u32 }
+    if win32_gdi32_a.stock_index(h) is .Some(idx) {
+        return win32_gdi32_a.stock_object_type(idx)
+    }
+    if include_a {
+        let ta = sib_gdi_a_obj_type(sh, h)
+        if ta != 0u32 { return ta }
+    }
+    if include_b {
+        let tb = sib_gdi_b_obj_type(sh, h)
+        if tb != 0u32 { return tb }
+    }
+    wb_uga_obj_type(h)
+}
+
+priv fn sib_gdi_a_dc_snapshot(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hdc: u64,
+) -> Option<win32_gdi32_b.DcSnapshot> needs { port_guest_mem.GuestMemSys } {
+    if hdc == 0u64 { return .None }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let res: Option<win32_gdi32_b.DcSnapshot> = if !value.is_empty() && !value[0].destroyed {
+                    if value[0].dcs.get_view(hdc) is .Some(dc) {
+                        let st = dc.state
+                        let (bw, bh) = if value[0].bitmaps.get_view(st.bitmap) is .Some(bm) {
+                            (bm.width.to_i32(), bm.height.to_i32())
+                        } else {
+                            (0i32, 0i32)
+                        }
+                        let (has_clip, clip_ext) = if st.combined_clip is .Some(cr) {
+                            (true, win32_gdi32_b.GdiRect { left: cr.extents.left, top: cr.extents.top, right: cr.extents.right, bottom: cr.extents.bottom })
+                        } else if st.clip_rgn is .Some(cr2) {
+                            (true, win32_gdi32_b.GdiRect { left: cr2.extents.left, top: cr2.extents.top, right: cr2.extents.right, bottom: cr2.extents.bottom })
+                        } else {
+                            (false, win32_gdi32_b.GdiRect {})
+                        }
+                        .Some(win32_gdi32_b.DcSnapshot {
+                            is_info_dc: dc.info_dc
+                            graphics_mode: st.graphics_mode, map_mode: st.map_mode,
+                            poly_fill: st.poly_fill, rop2: st.rop2,
+                            stretch_blt_mode: st.stretch_blt_mode, bk_mode: st.bk_mode,
+                            bk_color: st.bk_color, text_color: st.text_color,
+                            text_align: st.text_align, arc_direction: st.arc_direction,
+                            layout: st.layout, layout_width: st.layout_width,
+                            mapper_flags: st.mapper_flags,
+                            cur_x: st.current_pos.x, cur_y: st.current_pos.y,
+                            wnd_org_x: st.wnd_org_x, wnd_org_y: st.wnd_org_y,
+                            wnd_ext_x: st.wnd_ext_x, wnd_ext_y: st.wnd_ext_y,
+                            vport_org_x: st.vport_org_x, vport_org_y: st.vport_org_y,
+                            vport_ext_x: st.vport_ext_x, vport_ext_y: st.vport_ext_y,
+                            w2v: sib_conv_xf_ab(st.world_to_vport),
+                            v2w: sib_conv_xf_ab(st.vport_to_world),
+                            v2w_valid: st.vport_to_world_valid,
+                            world: sib_conv_xf_ab(st.world_xform),
+                            miter_limit: st.miter_limit,
+                            font_handle: st.font, pen_handle: st.pen,
+                            brush_handle: st.brush, palette_handle: st.palette,
+                            bitmap_handle: st.bitmap, bitmap_valid_write: bw > 0i32 && bh > 0i32,
+                            bitmap_w: bw, bitmap_h: bh,
+                            has_clip, clip_extents: clip_ext,
+                            saved_depth: dc.saved.len().to_u32(),
+                            lifetime_gen: hdc,
+                        })
+                    } else { .None }
+                } else { .None }
+                tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                move res
+            }
+            .Invalid | .Reentrant | .Contended => .None
+        }
+    }
+}
+
+priv fn sib_gdi_a_font_data(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hfont: u64,
+) -> Option<win32_gdi32_b.FontData> needs { port_guest_mem.GuestMemSys } {
+    if win32_gdi32_a.stock_index(hfont) is .Some(idx) {
+        if win32_gdi32_a.stock_font(idx) is .Some(sf) { return .Some(sib_gdi_a_conv_font(sf)) }
+    }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let res: Option<win32_gdi32_b.FontData> = if !value.is_empty() && value[0].fonts.get_view(hfont) is .Some(f) {
+                    .Some(sib_gdi_a_conv_font(f))
+                } else { .None }
+                tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                move res
+            }
+            .Invalid | .Reentrant | .Contended => .None
+        }
+    }
+}
+
+priv fn sib_gdi_a_dc_font(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hdc: u64,
+) -> Option<win32_gdi32_b.FontData> needs { port_guest_mem.GuestMemSys } {
+    let hf = sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = if !value.is_empty() { win32_gdi32_a.get_current_internal_object(value[0], hdc, 6u32) } else { 0u64 }
+                tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => 0u64
+        }
+    }
+    if hf == 0u64 { .None } else { sib_gdi_a_font_data(sh, hf) }
+}
+
+priv fn sib_gdi_a_pen_info(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hdc: u64,
+) -> Option<win32_gdi32_b.PenInfo> needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let res: Option<win32_gdi32_b.PenInfo> = if !value.is_empty() && value[0].dcs.get_view(hdc) is .Some(dc) {
+                    let hp = dc.state.pen
+                    if value[0].pens.get_view(hp) is .Some(p) {
+                        let ext = p.extended.is_some()
+                        .Some(win32_gdi32_b.PenInfo { extended: ext, geometric: (p.style & 0x000F_0000u32) == 0x0001_0000u32, style: p.style, width: p.width })
+                    } else if win32_gdi32_a.stock_index(hp) is .Some(idx) {
+                        if win32_gdi32_a.stock_pen(idx) is .Some(sp) {
+                            .Some(win32_gdi32_b.PenInfo { extended: false, geometric: false, style: sp.style, width: sp.width })
+                        } else { .None }
+                    } else { .None }
+                } else { .None }
+                tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                move res
+            }
+            .Invalid | .Reentrant | .Contended => .None
+        }
+    }
+}
+
+priv fn sib_gdi_a_serialize_obj(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    h: u64,
+) -> Option<win32_gdi32_b.HostGdiObj> needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let res: Option<win32_gdi32_b.HostGdiObj> = if !value.is_empty() {
+                    if value[0].brushes.get_view(h) is .Some(b) {
+                        .Some(.Brush { style: b.style, color: b.color, hatch: wb_u32(b.hatch) })
+                    } else if value[0].fonts.get_view(h) is .Some(f) {
+                        .Some(.Font { logfont_w: win32_gdi32_b.serialize_logfont_w(sib_gdi_a_conv_font(f)) })
+                    } else if value[0].pens.get_view(h) is .Some(p) {
+                        let b = std.bytes.Bytes.with_capacity(16u64)
+                        b.push_u32_le(p.style)
+                        b.push_u32_le(p.width.cast_unsigned())
+                        b.push_u32_le(0u32)
+                        b.push_u32_le(p.color)
+                        .Some(.Pen { bytes: std.bytes.Bytes.into_vec(move b) })
+                    } else { .None }
+                } else { .None }
+                tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                move res
+            }
+            .Invalid | .Reentrant | .Contended => .None
+        }
+    }
+}
+
+priv fn sib_gdi_a_set_pos(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, hdc: u64, x: i32, y: i32) -> bool needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let ok = if !value.is_empty() && value[0].dcs.contains(hdc) {
+                    win32_gdi32_a.set_dc_current_pos(mut value[0], hdc, win32_gdi32_a.GdiPoint { x, y })
+                    true
+                } else { false }
+                tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                ok
+            }
+            .Invalid | .Reentrant | .Contended => false
+        }
+    }
+}
+
+priv fn sib_gdi_a_cur_obj(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, hdc: u64, kind: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = if !value.is_empty() { win32_gdi32_a.get_current_internal_object(value[0], hdc, kind) } else { 0u64 }
+                tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => 0u64
+        }
+    }
+}
+
+priv fn sib_gdi_a_create_rgn(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, rects: [win32_gdi32_b.GdiRect]) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let h = if !value.is_empty() {
+                    let out: Vec<win32_gdi32_a.GdiRect> = Vec.with_capacity(rects.len())
+                    let ext = win32_gdi32_a.GdiRect {}
+                    for i in 0u64..rects.len() {
+                        let r = rects[i]
+                        if i == 0u64 {
+                            ext = win32_gdi32_a.GdiRect { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
+                        } else {
+                            if r.left < ext.left { ext.left = r.left }
+                            if r.top < ext.top { ext.top = r.top }
+                            if r.right > ext.right { ext.right = r.right }
+                            if r.bottom > ext.bottom { ext.bottom = r.bottom }
+                        }
+                        out.push(win32_gdi32_a.GdiRect { left: r.left, top: r.top, right: r.right, bottom: r.bottom })
+                    }
+                    win32_gdi32_a.alloc_region(mut value[0], win32_gdi32_a.RegionData { rects: move out, extents: ext })
+                } else { 0u64 }
+                tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                h
+            }
+            .Invalid | .Reentrant | .Contended => 0u64
+        }
+    }
+}
+
+priv fn sib_gdi_a_dc_hwnd(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, hdc: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = if !value.is_empty() && value[0].dcs.get_view(hdc) is .Some(dc) { dc.window } else { 0u64 }
+                tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => 0u64
+        }
+    }
+}
+
+priv fn sib_gdi_a_dc_for_bmp(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, hbm: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+} {
+    if hbm == 0u64 { return 0u64 }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let found: u64 = 0u64
+                if !value.is_empty() {
+                    for k in value[0].dcs.keys_view() {
+                        if value[0].dcs.get_view(k) is .Some(dc) && dc.state.bitmap == hbm {
+                            found = k
+                            break
+                        }
+                    }
+                }
+                tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                found
+            }
+            .Invalid | .Reentrant | .Contended => 0u64
+        }
+    }
+}
+
+priv fn sib_gdi_a_dc_source(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, hdc: u64) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = if !value.is_empty() && value[0].dcs.get_view(hdc) is .Some(dc) { dc.display_source } else { .None }
+                tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => .None
+        }
+    }
+}
+
+priv fn sib_gdi_a_dc_layout_w(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, hdc: u64) -> Option<i32> needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = if !value.is_empty() && value[0].dcs.get_view(hdc) is .Some(dc) { .Some(dc.state.layout_width) } else { .None }
+                tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => .None
+        }
+    }
+}
+
+priv fn sib_gdi_a_bmp_meta(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, hbm: u64) -> Option<(i32, i32, u16, u16)> needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = if !value.is_empty() && value[0].bitmaps.get_view(hbm) is .Some(bm) {
+                    .Some((bm.width.to_i32(), bm.height.to_i32(), bm.planes, bm.bpp))
+                } else { .None }
+                tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => .None
+        }
+    }
+}
+
+priv fn sib_gdi_a_bmp_cs(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, hbm: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = if !value.is_empty() { value[0].bitmap_color_spaces.lookup(hbm) } else { .None }
+                tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => .None
+        }
+    }
+}
+
+priv fn sib_gdi_a_set_sys_obj(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, h: u64, is_sys: bool) needs {
+    port_guest_mem.GuestMemSys,
+} {
+    if h == 0u64 { return }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                if !value.is_empty() {
+                    if is_sys { let _ = value[0].system_objects.insert(h) } else { let _ = value[0].system_objects.remove(h) }
+                }
+                tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+            }
+            .Invalid | .Reentrant | .Contended => {}
+        }
+    }
+}
+
+priv fn sib_gdi_a_make_info_dc(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, hdc: u64, is_info: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let rc = if !value.is_empty() {
+                    if value[0].dcs.remove(hdc) is .Some(dc) {
+                        dc.info_dc = is_info
+                        value[0].dcs.insert(hdc, move dc)
+                        1i32
+                    } else { 0i32 }
+                } else { 0i32 }
+                tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                rc
+            }
+            .Invalid | .Reentrant | .Contended => 0i32
+        }
+    }
+}
+
+priv fn sib_gdi_a_gamma(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, hdc: u64) -> Option<(Vec<u16>, Option<Vec<u16>>)> needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r: Option<(Vec<u16>, Option<Vec<u16>>)> = if !value.is_empty() && value[0].dcs.get_view(hdc) is .Some(dc) {
+                    let g = if dc.gamma_ramp is .Some(gv) { gv.clone() } else { [] }
+                    let pg: Option<Vec<u16>> = if dc.private_gamma_ramp is .Some(pv) { .Some(pv.clone()) } else { .None }
+                    .Some((move g, move pg))
+                } else { .None }
+                tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                move r
+            }
+            .Invalid | .Reentrant | .Contended => .None
+        }
+    }
+}
+
+priv fn sib_gdi_a_set_priv_gamma(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, hdc: u64, has_r: bool, ramp: [u16]) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let rc = if !value.is_empty() {
+                    if value[0].dcs.remove(hdc) is .Some(dc) {
+                        dc.private_gamma_ramp = if has_r { .Some(wb_clone_u16s(ramp)) } else { .None }
+                        value[0].dcs.insert(hdc, move dc)
+                        1i32
+                    } else { 0i32 }
+                } else { 0i32 }
+                tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                rc
+            }
+            .Invalid | .Reentrant | .Contended => 0i32
+        }
+    }
+}
+
+priv fn sib_gdi_a_set_calib_gamma(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, tid: u32, has_r: bool, ramp: [u16]) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                if !value.is_empty() {
+                    if has_r {
+                        value[0].display_gamma.insert(tid, wb_clone_u16s(ramp))
+                    } else {
+                        let _ = value[0].display_gamma.remove(tid)
+                    }
+                }
+                tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                0u32
+            }
+            .Invalid | .Reentrant | .Contended => WB_ERR_NOT_SUPPORTED
+        }
+    }
+}
+
+priv fn sib_gdi_a_snap_rgn(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, hrgn: u64) -> Option<win32_win32u_b.RegionData> needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let res: Option<win32_win32u_b.RegionData> = if !value.is_empty() && value[0].regions.get_view(hrgn) is .Some(ro) {
+                    let rs: Vec<win32_win32u_b.Rect> = Vec.with_capacity(ro.data.rects.len())
+                    for i in 0u64..ro.data.rects.len() {
+                        let r = ro.data.rects[i]
+                        rs.push(win32_win32u_b.Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom })
+                    }
+                    let e = ro.data.extents
+                    .Some(win32_win32u_b.RegionData {
+                        extents: win32_win32u_b.Rect { left: e.left, top: e.top, right: e.right, bottom: e.bottom }
+                        rects: move rs
+                    })
+                } else { .None }
+                tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                move res
+            }
+            .Invalid | .Reentrant | .Contended => .None
+        }
+    }
+}
+
+priv fn sib_gdi_b_meta_kind(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, hdc: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let k = if !value.is_empty() {
+                    match win32_gdi32_b.lookup_recorder_kind(value[0], hdc) {
+                        .Some(4u32) => 4u32
+                        .Some(12u32) | .Some(3u32) => 12u32
+                        _ => 0u32
+                    }
+                } else { 0u32 }
+                tbl.release<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, move lease, move value)
+                k
+            }
+            .Invalid | .Reentrant | .Contended => 0u32
+        }
+    }
+}
+
+priv fn sib_gdi_b_path_rec(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, hdc: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = !value.is_empty() && win32_gdi32_b.dc_is_recording_path(value[0], hdc)
+                tbl.release<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => false
+        }
+    }
+}
+
+priv fn sib_gdi_b_path_move(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, hdc: u64, x: i32, y: i32) needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                if !value.is_empty() {
+                    value[0].path_move_to(hdc, win32_gdi32_b.XForm.identity(), win32_gdi32_b.GdiPoint { x, y })
+                }
+                tbl.release<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, move lease, move value)
+            }
+            .Invalid | .Reentrant | .Contended => {}
+        }
+    }
+}
+
+priv fn sib_gdi_b_eudc_set(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, enable: bool) -> bool needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                if value.is_empty() { value.push(win32_gdi32_b.Gdi32BState.new()) }
+                value[0].eudc_enabled = enable
+                tbl.release<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, move lease, move value)
+                true
+            }
+            .Invalid | .Reentrant | .Contended => false
+        }
+    }
+}
+
+priv fn sib_gdi_b_eudc_get(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>) -> bool needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = !value.is_empty() && value[0].eudc_enabled
+                tbl.release<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => false
+        }
+    }
+}
+
+priv fn sib_gdi_b_font_cookie(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = if !value.is_empty() { value[0].font_table_cookie } else { 0u64 }
+                tbl.release<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => 0u64
+        }
+    }
+}
+
+priv fn sib_gdi_b_set_font_enum(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, ul_type: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                if value.is_empty() { value.push(win32_gdi32_b.Gdi32BState.new()) }
+                let prev = value[0].font_enum_filter
+                value[0].font_enum_filter = ul_type
+                tbl.release<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, move lease, move value)
+                prev
+            }
+            .Invalid | .Reentrant | .Contended => 0xFFFF_FFFFu32
+        }
+    }
+}
+
+priv fn sib_gdi_b_reg_fonts(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>) -> Vec<(bool, str)> needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let out: Vec<(bool, str)> = []
+                if !value.is_empty() {
+                    for i in 0u64..value[0].font_res_order.len() {
+                        let tok = value[0].font_res_order[i]
+                        if value[0].font_resources.get_view(tok) is .Some(fr) {
+                            out.push((fr.path.is_empty(), fr.path.clone()))
+                        }
+                    }
+                }
+                tbl.release<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, move lease, move value)
+                move out
+            }
+            .Invalid | .Reentrant | .Contended => []
+        }
+    }
+}
+
+priv fn sib_gdi_b_icm_enabled(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, hdc: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = !value.is_empty() && value[0].dc_icm.contains(hdc)
+                tbl.release<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `win32u` cross-slice sibling helpers (`core`, `b`, `c`, `d`, `e`, `f`)
+// ---------------------------------------------------------------------------
+
+priv fn sib_core_has_luid(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, luid: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_core.Win32uCoreState>>(SLOT_WIN32U_CORE, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = !value.is_empty() && win32_win32u_core.adapter_has_open_luid(value[0], luid)
+                tbl.release<Vec<win32_win32u_core.Win32uCoreState>>(SLOT_WIN32U_CORE, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => false
+        }
+    }
+}
+
+priv fn sib_core_cross_retire(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, channel: u32) needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_core.Win32uCoreState>>(SLOT_WIN32U_CORE, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                if !value.is_empty() { win32_win32u_core.cross_retire_channel(mut value[0], channel) }
+                tbl.release<Vec<win32_win32u_core.Win32uCoreState>>(SLOT_WIN32U_CORE, move lease, move value)
+            }
+            .Invalid | .Reentrant | .Contended => {}
+        }
+    }
+}
+
+priv fn sib_b_vblank_disc(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>) needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                if !value.is_empty() { win32_win32u_b.vblank_disconnect(mut value[0]) }
+                tbl.release<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, move lease, move value)
+            }
+            .Invalid | .Reentrant | .Contended => {}
+        }
+    }
+}
+
+priv fn sib_b_dupl_sw_cursor(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, enabled: bool) needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                if !value.is_empty() { win32_win32u_b.dupl_set_software_cursor(mut value[0], enabled) }
+                tbl.release<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, move lease, move value)
+            }
+            .Invalid | .Reentrant | .Contended => {}
+        }
+    }
+}
+
+priv fn sib_b_kmt_va_free(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, luid: u64, base: u64, end: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = if !value.is_empty() { win32_win32u_b.kmt_va_free_range(mut value[0], luid, base, end) } else { WB_ST_NOT_IMPLEMENTED }
+                tbl.release<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => WB_ST_NOT_IMPLEMENTED
+        }
+    }
+}
+
+priv fn sib_c_icon_step(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, h: u64, step: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_c.Win32uCState>>(SLOT_WIN32U_C, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = if !value.is_empty() { win32_win32u_c.icons_icon_step(value[0], h, step) ?? 0u64 } else { 0u64 }
+                tbl.release<Vec<win32_win32u_c.Win32uCState>>(SLOT_WIN32U_C, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => 0u64
+        }
+    }
+}
+
+priv fn sib_c_icon_is_anim(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, h: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_c.Win32uCState>>(SLOT_WIN32U_C, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = !value.is_empty() && win32_win32u_c.icons_is_animation_frame(value[0], h)
+                tbl.release<Vec<win32_win32u_c.Win32uCState>>(SLOT_WIN32U_C, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => false
+        }
+    }
+}
+
+priv fn sib_c_km_retain(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, tok: u32) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_c.Win32uCState>>(SLOT_WIN32U_C, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                if value.is_empty() { value.push(win32_win32u_c.Win32uCState.new()) }
+                let r = match win32_win32u_c.km_nt_share_retain(mut value[0], tok) {
+                    .Ok(id) => .Ok(id.to_u64())
+                    .Err(e) => .Err(e)
+                }
+                tbl.release<Vec<win32_win32u_c.Win32uCState>>(SLOT_WIN32U_C, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => .Err(WB_ST_INVALID_PARAM)
+        }
+    }
+}
+
+priv fn sib_c_km_drop(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, id: u64, abandon: bool) needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_c.Win32uCState>>(SLOT_WIN32U_C, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                if !value.is_empty() {
+                    let s32 = wb_u32(id)
+                    if abandon { win32_win32u_c.km_nt_share_abandon(mut value[0], s32) }
+                    else { win32_win32u_c.km_nt_share_drop(mut value[0], s32) }
+                }
+                tbl.release<Vec<win32_win32u_c.Win32uCState>>(SLOT_WIN32U_C, move lease, move value)
+            }
+            .Invalid | .Reentrant | .Contended => {}
+        }
+    }
+}
+
+priv fn sib_d_delegate_active(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, hwnd: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = !value.is_empty() && win32_win32u_d.delegate_has_active_entry(value[0], hwnd, hwnd)
+                tbl.release<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => false
+        }
+    }
+}
+
+priv fn sib_d_shared_claim(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, obj_id: u64, writer: bool) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = if !value.is_empty() {
+                    if writer {
+                        if win32_win32u_d.shared_try_claim_writer(mut value[0], obj_id) { .Some(0u32) } else { .None }
+                    } else {
+                        win32_win32u_d.shared_try_claim_reader(mut value[0], obj_id)
+                    }
+                } else { .None }
+                tbl.release<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => .None
+        }
+    }
+}
+
+priv fn sib_d_shared_rel_lease(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, obj_id: u64, writer: bool, rollback: bool, prev: u32) needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                if !value.is_empty() {
+                    if writer { win32_win32u_d.shared_release_writer(mut value[0], obj_id) }
+                    else if rollback { win32_win32u_d.shared_rollback_reader(mut value[0], obj_id, prev) }
+                    else { win32_win32u_d.shared_release_reader(mut value[0], obj_id) }
+                }
+                tbl.release<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, move lease, move value)
+            }
+            .Invalid | .Reentrant | .Contended => {}
+        }
+    }
+}
+
+priv fn sib_d_shared_dec_ref(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, obj_id: u64) needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                if !value.is_empty() { win32_win32u_d.shared_dec_extra_ref(mut value[0], obj_id) }
+                tbl.release<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, move lease, move value)
+            }
+            .Invalid | .Reentrant | .Contended => {}
+        }
+    }
+}
+
+priv fn sib_e_iam_snap(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, tid: u32) -> (bool, bool, u64, u64, u64, bool) needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_e.Win32uEState>>(SLOT_WIN32U_E, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = if !value.is_empty() {
+                    let s = value[0]
+                    (
+                        win32_win32u_e.iam_is_granted(s, tid),
+                        win32_win32u_e.iam_is_owner(s, tid),
+                        win32_win32u_e.iam_desktop_gen(s),
+                        win32_win32u_e.iam_callout_hwnd(s),
+                        win32_win32u_e.iam_callout_generation(s),
+                        win32_win32u_e.iam_has_callout(s),
+                    )
+                } else { (false, false, 0u64, 0u64, 0u64, false) }
+                tbl.release<Vec<win32_win32u_e.Win32uEState>>(SLOT_WIN32U_E, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => (false, false, 0u64, 0u64, 0u64, false)
+        }
+    }
+}
+
+priv fn sib_e_iam_same_track(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    tid: u32, dg: u64, hwnd: u64, cg: u64, beh: u32,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_e.Win32uEState>>(SLOT_WIN32U_E, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = !value.is_empty() && win32_win32u_e.iam_same_track_callout_active(value[0], tid, dg, hwnd, cg, beh)
+                tbl.release<Vec<win32_win32u_e.Win32uEState>>(SLOT_WIN32U_E, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => false
+        }
+    }
+}
+
+priv fn sib_e_iam_dock_valid(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, tid: u32, dg: u64, cg: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_e.Win32uEState>>(SLOT_WIN32U_E, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = !value.is_empty() && win32_win32u_e.iam_custom_dock_grant_valid(value[0], tid, dg, cg)
+                tbl.release<Vec<win32_win32u_e.Win32uEState>>(SLOT_WIN32U_E, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => false
+        }
+    }
+}
+
+priv fn sib_e_iam_sizing(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, tid: u32) -> Option<(u64, u64, bool)> needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_e.Win32uEState>>(SLOT_WIN32U_E, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = if !value.is_empty() { win32_win32u_e.iam_sizing_callout(value[0], tid) } else { .None }
+                tbl.release<Vec<win32_win32u_e.Win32uEState>>(SLOT_WIN32U_E, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => .None
+        }
+    }
+}
+
+priv fn sib_e_flip_retired(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, id: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_e.Win32uEState>>(SLOT_WIN32U_E, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = if !value.is_empty() { win32_win32u_e.flip_pending_retired(value[0], id) } else { true }
+                tbl.release<Vec<win32_win32u_e.Win32uEState>>(SLOT_WIN32U_E, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => true
+        }
+    }
+}
+
+priv fn sib_e_ptp_live(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, dev: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_e.Win32uEState>>(SLOT_WIN32U_E, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = !value.is_empty() && win32_win32u_e.live_ptp_device(value[0], dev).is_some()
+                tbl.release<Vec<win32_win32u_e.Win32uEState>>(SLOT_WIN32U_E, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => false
+        }
+    }
+}
+
+priv fn sib_f_imm_enabled(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>) -> bool needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_f.Win32uFState>>(SLOT_WIN32U_F, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = !value.is_empty() && win32_win32u_f.is_imm_enabled(value[0])
+                tbl.release<Vec<win32_win32u_f.Win32uFState>>(SLOT_WIN32U_F, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => false
+        }
+    }
+}
+
+priv fn sib_f_sw_cursor(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>) -> bool needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_f.Win32uFState>>(SLOT_WIN32U_F, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = !value.is_empty() && win32_win32u_f.software_cursor_enabled(value[0])
+                tbl.release<Vec<win32_win32u_f.Win32uFState>>(SLOT_WIN32U_F, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => false
+        }
+    }
+}
+
+priv fn sib_f_dconn_peer(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_f.Win32uFState>>(SLOT_WIN32U_F, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = if !value.is_empty() { win32_win32u_f.connected_peer_id(value[0]) } else { .None }
+                tbl.release<Vec<win32_win32u_f.Win32uFState>>(SLOT_WIN32U_F, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => .None
+        }
+    }
+}
+
+priv fn sib_f_ch_frame(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, ch: u32, bid: u32, confirmed: bool) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_f.Win32uFState>>(SLOT_WIN32U_F, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = if !value.is_empty() {
+                    if confirmed { win32_win32u_f.confirmed_batch_frame(value[0], ch, bid) }
+                    else { win32_win32u_f.channel_frame_id(value[0], ch, bid) }
+                } else { .None }
+                tbl.release<Vec<win32_win32u_f.Win32uFState>>(SLOT_WIN32U_F, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => .None
+        }
+    }
+}
+
+priv fn sib_f_has_visual(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, ch: u32, vis: u32) -> bool needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_f.Win32uFState>>(SLOT_WIN32U_F, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = !value.is_empty() && win32_win32u_f.has_channel_visual(value[0], ch, vis)
+                tbl.release<Vec<win32_win32u_f.Win32uFState>>(SLOT_WIN32U_F, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => false
+        }
+    }
+}
+
+priv fn sib_f_deq_deleted(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, ch: u32, max_c: u32) -> Vec<u64> needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_f.Win32uFState>>(SLOT_WIN32U_F, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = if !value.is_empty() { win32_win32u_f.dequeue_deleted_resources(mut value[0], ch, max_c.to_u64()) } else { [] }
+                tbl.release<Vec<win32_win32u_f.Win32uFState>>(SLOT_WIN32U_F, move lease, move value)
+                move r
+            }
+            .Invalid | .Reentrant | .Contended => []
+        }
+    }
+}
+
+priv fn sib_f_restore_deleted(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, ch: u32, tags: [u64]) needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_f.Win32uFState>>(SLOT_WIN32U_F, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                if !value.is_empty() { win32_win32u_f.restore_deleted_resources_front(mut value[0], ch, tags) }
+                tbl.release<Vec<win32_win32u_f.Win32uFState>>(SLOT_WIN32U_F, move lease, move value)
+            }
+            .Invalid | .Reentrant | .Contended => {}
+        }
+    }
+}
+
+priv fn sib_gdi_a_get_xform(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, hdc: u64, mode: u32,
+) -> Option<win32_win32u_b.XForm> needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r: Option<win32_win32u_b.XForm> = if !value.is_empty() && value[0].dcs.get_view(hdc) is .Some(dc) {
+                    let xf: Option<win32_gdi32_a.XForm> = if mode == 0x204u32 {
+                        .Some(dc.state.world_to_vport)
+                    } else if mode == 0x402u32 && dc.state.vport_to_world_valid {
+                        .Some(dc.state.vport_to_world)
+                    } else {
+                        .None
+                    }
+                    if xf is .Some(m) {
+                        .Some(win32_win32u_b.XForm {
+                            m11_bits: m.m11.to_bits()
+                            m12_bits: m.m12.to_bits()
+                            m21_bits: m.m21.to_bits()
+                            m22_bits: m.m22.to_bits()
+                            dx_bits: m.dx.to_bits()
+                            dy_bits: m.dy.to_bits()
+                        })
+                    } else {
+                        .None
+                    }
+                } else { .None }
+                tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => .None
+        }
+    }
+}
+
+priv fn sib_gdi_a_font_face_cs(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, hdc: u64,
+) -> Option<(str, u8)> needs { port_guest_mem.GuestMemSys } {
+    if sib_gdi_a_dc_font(sh, hdc) is .Some(f) {
+        .Some((f.face.clone(), f.charset))
+    } else {
+        .None
+    }
+}
+
+priv fn sib_f_has_handle(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, h: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_f.Win32uFState>>(SLOT_WIN32U_F, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = !value.is_empty() && win32_win32u_f.is_owned_handle(value[0], h)
+                tbl.release<Vec<win32_win32u_f.Win32uFState>>(SLOT_WIN32U_F, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => false
+        }
+    }
+}

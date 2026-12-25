@@ -1,0 +1,631 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveHost` v2 layers for `win32-win32u-core` (`WaveWin32uCoreHost`,
+/// 109 methods) and `win32-win32u-b` (`WaveWin32uBHost`, 128 methods).
+namespace win32_shard_win32u
+
+priv fn wb_arg(args: [u64], idx: u64) -> u64 {
+    if idx < args.len() { args[idx] } else { 0u64 }
+}
+
+priv fn wb_call_ext(dll: win32_win32u_core.ExtDll, sym: str, args: [u64]) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    match dll {
+        .User32 => wb_call("user32.dll", sym, args)
+        .Gdi32 => wb_call("gdi32.dll", sym, args)
+        .Imm32 => wb_call("imm32.dll", sym, args)
+        .Kernel32 => wb_call("kernel32.dll", sym, args)
+        .Imm32Internal => {
+            if sym == "window_input_context" {
+                wb_call("imm32.dll", "ImmGetContext", [wb_arg(args, 0u64)])
+            } else {
+                .None
+            }
+        }
+        .Gdi32Internal => {
+            if sym == "set_miter_limit_bits" {
+                let bits = wb_arg(args, 1u64) & 0xFFFF_FFFFu64
+                wb_call_xmm1("gdi32.dll", "SetMiterLimit", [wb_arg(args, 0u64), bits, wb_arg(args, 2u64)], bits)
+            } else if sym == "create_dib_brush" {
+                wb_call("gdi32.dll", "CreateDIBPatternBrushPt", [wb_arg(args, 0u64), wb_arg(args, 1u64)])
+            } else {
+                .None
+            }
+        }
+        .User32Internal => {
+            match sym {
+                "set_thread_dpi_context" => wb_call("user32.dll", "SetThreadDpiAwarenessContext", [wb_arg(args, 0u64)])
+                "get_async_keyboard_state" => wb_fwd(port_wave_abi.WAVE_OP_USER32_INPUT_KBD, 1u64, [wb_arg(args, 0u64)])
+                "set_parent" => wb_call("user32.dll", "SetParent", [wb_arg(args, 0u64), wb_arg(args, 1u64)])
+                "existing_system_menu" => wb_call("user32.dll", "GetSystemMenu", [wb_arg(args, 0u64), 0u64])
+                "nt_get_scroll_info" => wb_call("user32.dll", "GetScrollInfo", [wb_arg(args, 0u64), wb_arg(args, 1u64), wb_arg(args, 2u64)])
+                "nt_get_process_default_layout" => wb_call("user32.dll", "GetProcessDefaultLayout", [wb_arg(args, 0u64)])
+                "wait_for_input_idle" => wb_call("user32.dll", "WaitForInputIdle", [wb_arg(args, 0u64), wb_arg(args, 1u64)])
+                "get_long" => {
+                    let sub = if wb_arg(args, 2u64) == 4u64 { 4u64 } else { 3u64 }
+                    wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, sub, [wb_arg(args, 0u64), wb_arg(args, 1u64)])
+                }
+                "set_long" => {
+                    let sub = if wb_arg(args, 3u64) == 4u64 { 4u64 } else { 3u64 }
+                    wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, sub, [wb_arg(args, 0u64), wb_arg(args, 1u64), wb_arg(args, 2u64)])
+                }
+                "nt_display_config_get_device_info" => {
+                    let .Some(r) = wb_fwd(port_wave_abi.WAVE_OP_USER32_MONITOR_DPI, 9u64, [wb_arg(args, 0u64)]) else {
+                        return .None
+                    }
+                    .Some(wb_win32_to_ntstatus(wb_u32(r)).cast_unsigned().to_u64())
+                }
+                _ => .None
+            }
+        }
+    }
+}
+
+priv fn wb_conv_core_snap(s: WbWinSnap) -> win32_win32u_core.WindowInfoSnap {
+    win32_win32u_core.WindowInfoSnap {
+        hwnd: s.hwnd
+        identity: s.hwnd
+        tid: s.tid
+        style: s.style
+        exstyle: s.exstyle
+        parent: s.parent
+        rect: win32_win32u_core.Rect { left: s.rect.l, top: s.rect.t, right: s.rect.r, bottom: s.rect.b }
+        message_only: s.message_only
+        text_len: s.text_len
+        is_top_level: s.top_level
+    }
+}
+
+priv layer WaveWin32uCoreHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_win32u_core.Win32uCoreHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    defer port_wave_abi.shared_table_release(move sh)
+
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wb_probe(addr, len, write) } // live
+    fn is_io_accessible(addr: u64, len: u64, write: bool) -> bool { wb_probe(addr, len, write) } // live
+    fn heap_size(ptr: u64) -> Option<u64> { wb_heap_size(ptr) } // live
+    fn monotonic_ms() -> u64 { wb_mono_ms() } // live
+    fn macos_active() -> bool { false } // fallback
+    fn single_surface_mode() -> bool { false } // fallback
+
+    fn call_ext(dll: win32_win32u_core.ExtDll, symbol: str, args: [u64]) -> Option<u64> {
+        wb_call_ext(dll, symbol, args)
+    } // live
+
+    fn current_pid() -> u32 { wb_pid(0u32) } // live
+    fn current_tid() -> u32 { wb_tid(0u32) } // live
+    fn current_session_id() -> u32 { wb_session_id() } // live
+    fn is_debugger_present() -> bool { wb_is_debugger() } // live
+    fn is_self_process(handle: u64) -> bool { wb_is_self_process(handle) } // live
+    fn is_child_process_handle(_handle: u64) -> bool { false } // fallback
+    fn job_allows_session_handle(_handle: u64) -> bool { true } // fallback
+    fn is_live_process_thread(tid: u32) -> bool { wb_thread_exists(tid) } // live
+    fn ntstatus_to_win32(status: i32) -> u32 { wb_ntstatus_to_dos(status) } // live
+    fn set_last_status(status: u32) { wb_set_last_status(status) } // live
+    fn global_get_atom_name(atom: u16) -> Option<str> { wb_global_atom_name(atom) } // live
+    fn capture_effective_user_sid() -> Result<Vec<u8>, i32> { wb_default_user_sid() } // live
+    fn module_file_name_w(hmodule: u64) -> Option<str> { wb_module_path(hmodule) } // live
+    fn locale_default_acp(lang_id: u16) -> u32 { wb_locale_default_acp(lang_id) } // live
+    fn translate_charset_info_acp(acp: u32) -> Option<(u32, u32, u32)> { wb_translate_charset_acp(acp) } // live
+
+    fn kmt_parse_object_attributes(attrs_va: u64) -> Result<win32_win32u_core.KmtObjectAttrs, i32> {
+        match wb_parse_obj_attrs(attrs_va) {
+            .Ok((flags, name)) => .Ok(win32_win32u_core.KmtObjectAttrs { flags, name: move name })
+            .Err(e) => .Err(e)
+        }
+    } // live
+    fn nt_lookup_object(handle: u64) -> win32_win32u_core.NtObjectKind {
+        if handle == WB_CUR_PROC {
+            return .Process { granted_access: 0x001F_FFFFu32, is_self: true }
+        }
+        match wb_handle_kind(handle) {
+            .None => .Missing
+            .Some(2u64) => .Event
+            .Some(7u64) => .Process { granted_access: 0x001F_FFFFu32, is_self: wb_is_self_process(handle) }
+            .Some(_) => .Other
+        }
+    } // live
+    fn nt_insert_handle(_kind: win32_win32u_core.NtObjectKind, _flags: u32) -> Option<u64> { .None } // fallback
+    fn nt_close_handle(handle: u64) { let _ = wb_close_handle(handle) } // live
+    fn nt_lookup_named_object(_name: str) -> win32_win32u_core.NtObjectKind { .Missing } // fallback
+    fn nt_insert_named_object(_name: str, _kind: win32_win32u_core.NtObjectKind) -> Result<(), i32> {
+        .Err(WB_ST_NOT_IMPLEMENTED)
+    } // fallback
+    fn nt_unregister_named_object(_name: str, _object_id: u64) {} // fallback
+    fn event_set(handle: u64) { let _ = wb_fwd(port_wave_abi.WAVE_OP_EVENT_OP, 0u64, [handle]) } // live
+    fn event_reset(handle: u64) { let _ = wb_fwd(port_wave_abi.WAVE_OP_EVENT_OP, 1u64, [handle]) } // live
+
+    fn advapi_trace_mixed_dpi() {} // fallback
+    fn advapi_guest_developer_mode() -> bool { false } // fallback
+    fn reg_read_hkcu_string(subkey: str, value_name: Option<str>) -> Option<str> {
+        wb_reg_read_hkcu_str(subkey, value_name)
+    } // live
+    fn profile_read_string(section: str, key: str) -> Option<str> { wb_profile_read_str(section, key) } // live
+    fn audio_has_output_devices() -> bool {
+        wb_u32(wb_fwd(port_wave_abi.WAVE_OP_AUDIO_MMDEV_OP, 5u64, []) ?? 0u64) > 0u32
+    } // live
+    fn winmm_play_sound_async_file(p: str) -> bool { wb_play_sound_async(p) } // live
+
+    fn desktop_hwnd() -> u64 { wb_desktop_hwnd() } // live
+    fn on_interactive_station() -> bool { wb_is_interactive() } // live
+    fn same_desktop(tid_a: u32, tid_b: u32) -> bool { wb_same_desktop(tid_a, tid_b) } // live
+    fn window_exists(hwnd: u64) -> bool { wb_is_window(hwnd) } // live
+    fn window_snap(hwnd: u64) -> Option<win32_win32u_core.WindowInfoSnap> {
+        let .Some(s) = wb_window_snap(hwnd) else { return .None }
+        .Some(wb_conv_core_snap(s))
+    } // live
+    fn window_properties(_hwnd: u64) -> Option<Vec<win32_win32u_core.WindowPropEntry>> { .None } // fallback
+    fn window_client_origin_screen(hwnd: u64) -> Option<win32_win32u_core.Point> {
+        let .Some(p) = wb_pt_xform(5u64, hwnd, 0i32, 0i32) else { return .None }
+        .Some(win32_win32u_core.Point { x: p.0, y: p.1 })
+    } // live
+    fn window_client_size(hwnd: u64) -> Option<(i32, i32)> {
+        let .Some(r) = wb_client_rect(hwnd) else { return .None }
+        .Some((r.r - r.l, r.b - r.t))
+    } // live
+    fn window_map_rect_dpi(
+        _hwnd: u64, _rect: win32_win32u_core.Rect, _hd: bool, _dpi: u32,
+    ) -> Option<win32_win32u_core.Rect> { .None } // fallback
+    fn window_phys_to_logical_dpi(
+        hwnd: u64, pt: win32_win32u_core.Point,
+    ) -> Option<win32_win32u_core.Point> {
+        let .Some(p) = wb_dpi_pt_xform("PhysicalToLogicalPointForPerMonitorDPI", hwnd, pt.x, pt.y) else {
+            return .None
+        }
+        .Some(win32_win32u_core.Point { x: p.0, y: p.1 })
+    } // live
+    fn shell_window() -> Option<win32_win32u_core.WindowInfoSnap> {
+        let h = wb_call("user32.dll", "GetShellWindow", []) ?? 0u64
+        if h == 0u64 { return .None }
+        let .Some(s) = wb_window_snap(h) else { return .None }
+        .Some(wb_conv_core_snap(s))
+    } // live
+    fn foreground_window() -> u64 {
+        wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 17u64, []) ?? 0u64
+    } // live
+    fn queue_notify_dispatch(_tid: u32) {} // fallback
+    fn queue_id_if_owned(_tid: u32) -> Option<u64> { .None } // fallback
+    fn post_message(hwnd: u64, msg: u32, wp: u64, lp: i64) -> bool {
+        (wb_fwd(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 2u64, [hwnd, msg.to_u64(), wp, wb_i64_u64(lp)]) ?? 0u64) != 0u64
+    } // live
+    fn dispatch_win_event(event: u32, hwnd: u64, id_object: i32, id_child: i32) {
+        let _ = wb_call("user32.dll", "NotifyWinEvent", [event.to_u64(), hwnd, wb_i32_u64(id_object), wb_i32_u64(id_child)])
+    } // live
+    fn trigger_sound_sentry() {} // fallback
+    fn allow_foreground_activation() {
+        let _ = wb_call("user32.dll", "AllowSetForegroundWindow", [0xFFFF_FFFFu64])
+    } // live
+    fn clipboard_metadata(_format: u32) -> Result<(bool, bool), u32> { .Err(1418u32) } // fallback
+    fn cursor_raw_state() -> (u64, bool) {
+        (wb_call("user32.dll", "GetCursor", []) ?? 0u64, true)
+    } // live
+    fn cursor_load_system(idc: u16) -> u64 {
+        wb_call("user32.dll", "LoadCursorW", [0u64, idc.to_u64()]) ?? 0u64
+    } // live
+    fn keyboard_layout_active() -> u64 {
+        wb_call("user32.dll", "GetKeyboardLayout", [0u64]) ?? 0u64
+    } // live
+    fn keyboard_layout_list() -> Vec<u64> { wb_kbd_layout_list() } // live
+    fn is_touch_or_pen_source(_device: u64) -> bool { false } // fallback
+    fn virtual_screen() -> win32_win32u_core.Rect {
+        let r = wb_virtual_screen()
+        win32_win32u_core.Rect { left: r.l, top: r.t, right: r.r, bottom: r.b }
+    } // live
+    fn class_name_by_atom(atom: u16) -> Option<str> { wb_global_atom_name(atom) } // live
+
+    fn gdi_client_entry(_index: u32) -> Option<Vec<u8>> { .None } // fallback
+    fn gdi_display_state_counters() -> (u32, u32, u32) { (0u32, 0u32, 0u32) } // fallback
+    fn gdi_display_dc_source(hdc: u64) -> Option<u32> { sib_gdi_a_dc_source(sh, hdc) } // live
+    fn gdi_dc_window_handle(hdc: u64) -> u64 {
+        let h = sib_gdi_a_dc_hwnd(sh, hdc)
+        if h != 0u64 { h } else { wb_call("user32.dll", "WindowFromDC", [hdc]) ?? 0u64 }
+    } // live
+    fn gdi_dib_transfer_range(
+        _iv: u64, _u: u32, _mi: u32, _mb: u32, _hs: bool, _sc: u32,
+    ) -> bool { false } // fallback
+    fn monitor_primary_rect() -> win32_win32u_core.Rect {
+        let r = wb_primary_rect()
+        win32_win32u_core.Rect { left: r.l, top: r.t, right: r.r, bottom: r.b }
+    } // live
+    fn monitor_dpi_for_window(hwnd: u64) -> u32 { wb_window_dpi(hwnd) } // live
+    fn monitor_dpi_scaled_for_window(hwnd: u64) -> u32 { wb_window_dpi(hwnd) } // live
+    fn monitor_dpi_for_monitor(hmon: u64) -> Option<u32> { wb_mon_dpi(hmon) } // live
+    fn monitor_display_source(name: str) -> Option<u32> {
+        if name == "\\\\.\\DISPLAY1" || name == "DISPLAY" { .Some(0u32) } else { .None }
+    } // fallback
+    fn monitor_window_display_source(hwnd: u64) -> Option<u32> {
+        let hm = wb_fwd(port_wave_abi.WAVE_OP_USER32_MONITOR_DPI, 1u64, [hwnd, 0u64]) ?? 0u64
+        if hm != 0u64 { .Some(0u32) } else { .None }
+    } // live
+    fn monitor_list(_database: bool) -> Vec<win32_win32u_core.MonitorInfo> { [] } // fallback
+    fn monitor_ccd_adapter_luid() -> u64 { 0u64 } // fallback
+    fn monitor_ccd_device_info_u32(_it: u32, _l: u64, _tid: u32) -> Option<u32> { .None } // fallback
+    fn dxgi_adapter_identity() -> Option<win32_win32u_core.AdapterIdentity> { .None } // fallback
+    fn dxgi_monitor_exclusively_owned(_monitor_id: u32) -> bool { false } // fallback
+    fn setupapi_primary_display_adapter() -> Option<win32_win32u_core.DisplayAdapterDesc> { .None } // fallback
+    fn dwm_composition_enabled() -> Option<bool> { wb_dwm_enabled() } // live
+    fn dwm_is_live_window(hwnd: u64) -> Option<win32_win32u_core.WindowInfoSnap> {
+        let .Some(s) = wb_window_snap(hwnd) else { return .None }
+        .Some(wb_conv_core_snap(s))
+    } // live
+    fn dwm_composition_attr(hwnd: u64, attr: u32) -> u32 { wb_dwm_attr_u32(hwnd, attr).ok() ?? 0u32 } // live
+    fn dwm_get_accent(_hwnd: u64) -> (u32, u32, u32, u32) { (0u32, 0u32, 0u32, 0u32) } // fallback
+    fn dwm_set_tab_target(_hwnd: u64, _target: u32) -> Result<(), u32> { .Err(WB_ERR_NOT_SUPPORTED) } // fallback
+
+    fn classes_unregister(_nv: u64, _inst: u64, _mv: u64) -> i32 { 0i32 } // fallback
+    fn classes_proc_for_window(hwnd: u64, ansi: bool) -> Option<u64> {
+        let sub = if ansi { 5u64 } else { 3u64 }
+        let p = wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, sub, [hwnd, wb_i32_u64(-4i32)]) ?? 0u64
+        if p != 0u64 { .Some(p) } else { .None }
+    } // live
+    fn icons_get_info(_icon: u64, _iv: u64, _mv: u64, _rv: u64) -> i32 { 0i32 } // fallback
+    fn icons_reserve(_is_icon: bool) -> u64 { 0u64 } // fallback
+    fn sibling_nt_gdi_init() -> i32 { wb_i32(wb_call("win32u.dll", "NtGdiInit", []) ?? 0u64) } // live
+    fn composition_channel_batch_id(_channel: u32) -> Option<u32> { .None } // fallback
+    fn focus301_video_overlay_active(_hwnd: u64) -> bool { false } // fallback
+    fn delegate316_is_window_delegated(hwnd: u64) -> bool { sib_d_delegate_active(sh, hwnd) } // live
+    fn ptp298_is_live_device(device: u64) -> bool { sib_e_ptp_live(sh, device) } // live
+    fn interaction333_dispatch_promoted_dial_rotation(_mode: u32, _delta: i32) {} // fallback
+    fn dial_is_ext_device_live(_eh: u64, _lid: u64) -> bool { false } // fallback
+
+    fn kmt_dupl_can_close_adapter(_hl: bool, _ll: u64) -> i32 { 0i32 } // fallback
+    fn kmt_device_luid(_device: u32) -> Result<u64, i32> { .Err(WB_ST_INVALID_PARAM) } // fallback
+    fn kmt_validate_shared_surface(_device: u32, _sh: u64) -> i32 { WB_ST_INVALID_HANDLE } // fallback
+    fn kmt_get_shared_resource_adapter_luid(_pv: u64) -> i32 { WB_ST_NOT_IMPLEMENTED } // fallback
+    fn kmt_va_reserve(
+        _hl: bool, _al: u64, _pq: u32, _b: u64, _min: u64, _max: u64, _sz: u64, _dz: bool, _dp: u64,
+    ) -> Result<(u64, u64), i32> { .Err(WB_ST_NOT_IMPLEMENTED) } // fallback
+    fn kmt_va_map(
+        _pq: u32, _b: u64, _min: u64, _max: u64, _ha: u32, _op: u64, _sp: u64, _pr: u64, _dp: u64,
+    ) -> Result<(u64, u64), i32> { .Err(WB_ST_NOT_IMPLEMENTED) } // fallback
+    fn kmt_va_free(luid: u64, base: u64, end: u64) -> i32 { sib_b_kmt_va_free(sh, luid, base, end) } // live
+    fn kmt_va_update(
+        _d: u32, _c: u32, _f: u32, _fv: u64, _dnw: bool, _ops: [win32_win32u_core.KmtVaOp],
+    ) -> i32 { WB_ST_NOT_IMPLEMENTED } // fallback
+    fn kmt_update_alloc_property(
+        _pq: u32, _ha: u32, _ss: u32, _ps: u32, _fl: u32, _m: u32,
+    ) -> Result<u64, i32> { .Err(WB_ST_NOT_IMPLEMENTED) } // fallback
+    fn kmt_flush_heap_transitions(_luid: u64) {} // fallback
+    fn kmt_trim_process_commitment(_requested: u64) -> u64 { 0u64 } // fallback
+    fn kmt_submit_command(
+        _cmd: u64, _cl: u32, _fl: u32, _pt: u64, _ps: u32, _ctx: [u32], _pr: [u32],
+    ) -> i32 { WB_ST_NOT_IMPLEMENTED } // fallback
+    fn kmt_submit_command_to_hw_queue(
+        _hq: u32, _pi: u64, _cb: u64, _cl: u32, _ps: u32, _pr: [u32],
+    ) -> i32 { WB_ST_NOT_IMPLEMENTED } // fallback
+}
+
+// ---------------------------------------------------------------------------
+// `WaveWin32uBHost` (`win32-win32u-b`, slot 3, 128 methods)
+// ---------------------------------------------------------------------------
+
+priv fn wb_call_gdi(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    op: win32_win32u_b.GdiOp, a0: u64, a1: u64, a2: u64, _a3: u64, _a4: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    match op {
+        .GetObjectType => sib_any_gdi_obj_type(sh, a0, true, true).to_u64()
+        .GetDeviceCaps => wb_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 4u64, [a0, a1]) ?? 0u64
+        .DcWindowHandle => {
+            let h = sib_gdi_a_dc_hwnd(sh, a0)
+            if h != 0u64 { h } else { wb_call("user32.dll", "WindowFromDC", [a0]) ?? 0u64 }
+        }
+        .DcForBitmap => sib_gdi_a_dc_for_bmp(sh, a0)
+        .CreateFontIndirectW => wb_call("gdi32.dll", "CreateFontIndirectW", [a0]) ?? 0u64
+        .SetSystemObject => {
+            sib_gdi_a_set_sys_obj(sh, a0, a1 != 0u64)
+            1u64
+        }
+        .CreateSolidBrush => wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 7u64, [a0]) ?? 0u64
+        .DeleteObject => wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 1u64, [a0]) ?? 0u64
+        .CreateDxBitmap | .BeginDxRendering | .EndDxRendering => {
+            let _ = a2
+            0u64
+        }
+    }
+}
+
+priv fn wb_call_user(
+    op: win32_win32u_b.UserOp, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    match op {
+        .SetDisplayConfig => wb_call("user32.dll", "SetDisplayConfig", [a0, a1, a2, a3, a4]) ?? WB_ERR_NOT_SUPPORTED.to_u64()
+        .NtDisplayConfigSetDeviceInfo => {
+            let fb = WB_ST_NOT_SUPPORTED.cast_unsigned().to_u64()
+            let .Some(r) = wb_call("user32.dll", "DisplayConfigSetDeviceInfo", [a0]) else { return fb }
+            wb_win32_to_ntstatus(wb_u32(r)).cast_unsigned().to_u64()
+        }
+        .GetAltTabInfoA => wb_call("user32.dll", "GetAltTabInfoA", [a0, a1, a2, a3, a4]) ?? 0u64
+        .GetAltTabInfoW => wb_call("user32.dll", "GetAltTabInfoW", [a0, a1, a2, a3, a4]) ?? 0u64
+        .IsTouchWindow => wb_call("user32.dll", "IsTouchWindow", [a0, a1]) ?? 0u64
+        .RegisterTasklist => wb_call("user32.dll", "RegisterTasklist", [a0]) ?? 0u64
+        .GetWindowDpiAwarenessContext => wb_call("user32.dll", "GetWindowDpiAwarenessContext", [a0]) ?? 0u64
+        .GetThreadDpiAwarenessContext => wb_call("user32.dll", "GetThreadDpiAwarenessContext", []) ?? 0u64
+        .IsValidDpiAwarenessContext => wb_call("user32.dll", "IsValidDpiAwarenessContext", [a0]) ?? 0u64
+        .GetAwarenessFromDpiAwarenessContext => wb_call("user32.dll", "GetAwarenessFromDpiAwarenessContext", [a0]) ?? 0xFFFF_FFFFu64
+        .GetDpiFromDpiAwarenessContext => wb_call("user32.dll", "GetDpiFromDpiAwarenessContext", [a0]) ?? 0u64
+        .LogicalToPhysicalDpiPointForWindow => wb_call("user32.dll", "LogicalToPhysicalPointForPerMonitorDPI", [a0, a1]) ?? 0u64
+        .PhysicalToLogicalDpiPointForWindow => wb_call("user32.dll", "PhysicalToLogicalPointForPerMonitorDPI", [a0, a1]) ?? 0u64
+        .SetWindowRgn => wb_call("user32.dll", "SetWindowRgn", [a0, a1, a2]) ?? 0u64
+        .RedrawWindow => wb_call("user32.dll", "RedrawWindow", [a0, a1, a2, a3]) ?? 0u64
+        .GetForegroundWindow => wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 17u64, []) ?? 0u64
+        .SetActiveWindow => wb_call("user32.dll", "SetActiveWindow", [a0]) ?? 0u64
+        .SetForegroundWindow => wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 8u64, [a0]) ?? 0u64
+        .BringWindowToTop => wb_call("user32.dll", "BringWindowToTop", [a0]) ?? 0u64
+        .IsIconic => wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 10u64, [a0]) ?? 0u64
+        .ShowWindow => wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 0u64, [a0, a1]) ?? 0u64
+        .SetPropW => wb_call("user32.dll", "SetPropW", [a0, a1, a2]) ?? 0u64
+        .GetMenu => wb_call("user32.dll", "GetMenu", [a0]) ?? 0u64
+        .DrawMenuBarTemp => wb_call("user32.dll", "DrawMenuBarTemp", [a0, a1, a2, a3, a4]) ?? 0u64
+        .GetSystemMenu => wb_call("user32.dll", "GetSystemMenu", [a0, a1]) ?? 0u64
+        .DeleteMenu => wb_call("user32.dll", "DeleteMenu", [a0, a1, a2]) ?? 0u64
+        .GetAncestor => wb_call("user32.dll", "GetAncestor", [a0, a1]) ?? 0u64
+        .SendInput => wb_fwd(port_wave_abi.WAVE_OP_USER32_INPUT_KBD, 18u64, [a0, a1, a2]) ?? 0u64
+        .InjectSyntheticPointerInput => wb_call("user32.dll", "InjectSyntheticPointerInput", [a0, a1, a2]) ?? 0u64
+        .DestroySyntheticPointerDevice => wb_call("user32.dll", "DestroySyntheticPointerDevice", [a0]) ?? 0u64
+        .RegisterTouchWindow => wb_call("user32.dll", "RegisterTouchWindow", [a0, a1]) ?? 0u64
+        .UnregisterTouchWindow => wb_call("user32.dll", "UnregisterTouchWindow", [a0]) ?? 0u64
+        .GetSystemMetrics => wb_fwd(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 0u64, [a0]) ?? 0u64
+        .SetWindowsHookA => wb_call("user32.dll", "SetWindowsHookA", [a0, a1]) ?? 0u64
+        .SetWindowsHookW => wb_call("user32.dll", "SetWindowsHookW", [a0, a1]) ?? 0u64
+        .MsgWaitForMultipleObjectsEx => wb_fwd(port_wave_abi.WAVE_OP_USER32_MSG_PUMP, 7u64, [a0, a1, a2, a3, a4]) ?? win32_abi_core.WAIT_FAILED.to_u64()
+        .ShutdownBlockReasonCreate => wb_call("user32.dll", "ShutdownBlockReasonCreate", [a0, a1]) ?? 0u64
+        .ShutdownBlockReasonDestroy => wb_call("user32.dll", "ShutdownBlockReasonDestroy", [a0]) ?? 0u64
+        .GetThreadDesktop => wb_call("user32.dll", "GetThreadDesktop", [a0]) ?? 0u64
+        .GetUserObjectInformationW => wb_fwd(port_wave_abi.WAVE_OP_USER32_DESKTOP_SESSION, 2u64, [a0, a1, a2, a3, a4]) ?? 0u64
+        .OpenDesktopW => wb_call("user32.dll", "OpenDesktopW", [a0, a1, a2, a3]) ?? 0u64
+        .QuerySendMessage => wb_call("user32.dll", "QuerySendMessage", [a0]) ?? 0u64
+        .GetShellWindow => wb_call("user32.dll", "GetShellWindow", []) ?? 0u64
+        .GetDesktopWindow => wb_desktop_hwnd()
+        .GetFocus => wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 15u64, []) ?? 0u64
+        .GetDC => wb_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 0u64, [a0]) ?? 0u64
+        .ReleaseDC => wb_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 1u64, [a0, a1]) ?? 0u64
+        .FillRect => wb_fwd(port_wave_abi.WAVE_OP_GDI32_BLT_OP, 5u64, [a0, a1, a2]) ?? 0u64
+        .MonitorFromWindow => wb_fwd(port_wave_abi.WAVE_OP_USER32_MONITOR_DPI, 1u64, [a0, a1]) ?? 0u64
+        .CreateInputContext => wb_call("imm32.dll", "ImmCreateContext", []) ?? 0u64
+        .DestroyInputContext => wb_call("imm32.dll", "ImmDestroyContext", [a0]) ?? 0u64
+        .WindowInputContext => wb_call("imm32.dll", "ImmGetContext", [a0]) ?? 0u64
+        .ImmNotifyIME => wb_call("imm32.dll", "ImmNotifyIME", [a0, a1, a2, a3]) ?? 0u64
+        .ImmGetDefaultIMEWnd => wb_call("imm32.dll", "ImmGetDefaultIMEWnd", [a0]) ?? 0u64
+        _ => {
+            let _ = a5
+            0u64
+        }
+    }
+}
+
+priv layer WaveWin32uBHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_win32u_b.Win32uBHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    defer port_wave_abi.shared_table_release(move sh)
+
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wb_probe(addr, len, write) } // live
+    fn heap_size(ptr: u64) -> Option<u64> { wb_heap_size(ptr) } // live
+    fn on_current_stack(addr: u64, len: u64) -> bool { wb_on_current_stack(addr, len) } // live
+    fn borrow_heap_reservation(_addr: u64, _len: u64) -> Option<(u64, u64)> { .None } // fallback
+    fn reservation_writable(_b: u64, _g: u64, _o: u64, _l: u64) -> bool { false } // fallback
+
+    fn current_pid() -> u32 { wb_pid(0u32) } // live
+    fn current_tid() -> u32 { wb_tid(0u32) } // live
+    fn thread_exists(tid: u32) -> bool { wb_thread_exists(tid) } // live
+    fn has_message_queue(_tid: u32) -> bool { false } // fallback
+    fn is_self_process_handle(h: u64) -> bool { wb_is_self_process(h) } // live
+    fn is_child_process_handle(_h: u64) -> bool { false } // fallback
+    fn open_process(access: u32, inherit: i32, pid: u32) -> u64 {
+        wb_fwd(port_wave_abi.WAVE_OP_PROCESS_OP, 0u64, [access.to_u64(), wb_i32_u64(inherit), pid.to_u64()]) ?? 0u64
+    } // live
+    fn close_handle(h: u64) -> i32 { if wb_close_handle(h) { 1i32 } else { 0i32 } } // live
+    fn tick_ms() -> u32 { wb_u32(wb_mono_ms()) } // live
+    fn monotonic_ns() -> u64 { wb_mono_ns() } // live
+    fn interrupt_time_100ns() -> u64 { wb_mono_ns() / 100u64 } // live
+    fn yield_now() { let _ = wb_fwd(port_wave_abi.WAVE_OP_THREAD_OP, 6u64, []) } // live
+
+    fn allocate_luid() -> Option<u64> { wb_allocate_luid() } // live
+    fn nt_insert_object(_k: win32_win32u_b.NtObjKind, _id: u64, _acc: u32, _g: bool, _f: u32) -> u64 { 0u64 } // fallback
+    fn nt_lookup_object(h: u64) -> Option<win32_win32u_b.NtObjRef> {
+        let .Some(k) = wb_handle_kind(h) else { return .None }
+        if k == 2u64 {
+            .Some(win32_win32u_b.NtObjRef { kind: .Event, obj_id: wb_event_oid(h) ?? h, access: 0x001F_0003u32 })
+        } else {
+            .Some(win32_win32u_b.NtObjRef { kind: .Other, obj_id: h, access: 0x001F_0003u32 })
+        }
+    } // live
+    fn nt_close_handle(h: u64) -> i32 {
+        let fb = WB_ST_INVALID_HANDLE.cast_unsigned().to_u64()
+        wb_i32(wb_fwd(port_wave_abi.WAVE_OP_HANDLE_CLOSE, 1u64, [h]) ?? fb)
+    } // live
+    fn nt_find_named(_name: str, _ci: bool) -> Option<win32_win32u_b.NtNamedRef> { .None } // fallback
+    fn nt_register_named(_name: str, _k: win32_win32u_b.NtObjKind, _id: u64) -> bool { false } // fallback
+    fn nt_unregister_named(_name: str, _k: win32_win32u_b.NtObjKind, _id: u64) {} // fallback
+    fn nt_validate_base_root(_root: u64) -> i32 { WB_ST_INVALID_HANDLE } // fallback
+    fn event_create(manual_reset: bool, initial: bool) -> Option<u64> {
+        let .Some(p) = wb_event_create_pair(manual_reset, initial) else { return .None }
+        .Some(p.1)
+    } // live
+    fn event_set(event_id: u64) { wb_event_set_by_oid(event_id) } // live
+    fn event_reset(event_id: u64) { wb_event_reset_by_oid(event_id) } // live
+    fn event_release(event_id: u64) {
+        if wb_shared_lookup(WB_SHK_EVENT_OBJ, event_id) is .Some(p) { let _ = wb_close_handle(p.0) }
+    } // live
+    fn event_insert_handle(event_id: u64, access: u32) -> u64 { wb_event_dup_by_oid(event_id, access) } // live
+    fn event_from_handle(h: u64) -> Option<u64> { wb_event_oid(h) } // live
+    fn capability_check(_name: str) -> bool { false } // fallback
+    fn lpc_validate_full_port(_h: u64) -> i32 { WB_ST_INVALID_HANDLE } // fallback
+    fn dconn_is_connected() -> bool { sib_f_dconn_peer(sh).is_some() } // live
+    fn dconn_session_gen() -> Option<u64> { sib_f_dconn_peer(sh) } // live
+    fn share_resolve_material(_h: u64) -> Result<u64, i32> { .Err(WB_ST_INVALID_HANDLE) } // fallback
+    fn share_release_material(_obj_id: u64) {} // fallback
+    fn share_open_material_reader(_obj_id: u64) -> u64 { 0u64 } // fallback
+
+    fn km_retain(token: u32) -> Result<u64, i32> { sib_c_km_retain(sh, token) } // live
+    fn km_release(share_id: u64) { sib_c_km_drop(sh, share_id, false) } // live
+    fn km_abandon(share_id: u64) { sib_c_km_drop(sh, share_id, true) } // live
+    fn km_open(_sid: u64, _ov: u64, _l: u64) -> Result<u32, i32> { .Err(WB_ST_INVALID_PARAM) } // fallback
+    fn km_open_local(_sid: u64) -> Result<u64, i32> { .Err(WB_ST_INVALID_PARAM) } // fallback
+    fn km_close_local(_lid: u64) {} // fallback
+    fn km_acquire(_lid: u64, _k: u64, _t: u32) -> i32 { WB_ST_INVALID_PARAM } // fallback
+    fn km_release_key(_lid: u64, _k: u64) -> i32 { WB_ST_INVALID_PARAM } // fallback
+    fn flip_mark_pending(_th: u64, _l: u64) -> Result<u64, i32> { .Err(WB_ST_INVALID_HANDLE) } // fallback
+    fn flip_is_retired(flip_id: u64) -> bool { sib_e_flip_retired(sh, flip_id) } // live
+    fn flip_complete(_flip_id: u64) {} // fallback
+
+    fn dxgi_adapter_luid() -> u64 { 0u64 } // fallback
+    fn adapter_has_open_luid(luid: u64) -> bool { sib_core_has_luid(sh, luid) } // live
+    fn adapter_current_luid(_ha: u32) -> Result<u64, i32> { .Err(WB_ST_INVALID_PARAM) } // fallback
+    fn dxgi_update_kmt_owners(_d: u32, _u: [(u32, u32)]) -> i32 { WB_ST_NOT_SUPPORTED } // fallback
+    fn dxgi_kmt_exclusive_owner(_m: u32, _d: u32) -> bool { false } // fallback
+    fn dxgi_vidpn_owner_type(_m: u32) -> u32 { 0u32 } // fallback
+    fn dxgi_vram_budget() -> (u64, u64) { (0u64, 0u64) } // fallback
+    fn dxgi_video_memory_reservation() -> u64 { 0u64 } // fallback
+    fn dxgi_change_video_memory_reservation(_n: u32, _s: u32, _r: u64) -> bool { false } // fallback
+    fn dxgi_wait_vblank(_m: u32, _hz: u32) {} // fallback
+    fn dxgi_supports_sample_count(_s: u32) -> Option<bool> { .None } // fallback
+    fn wnf_set_stereo(_e: bool) {} // fallback
+    fn monitors() -> Vec<win32_win32u_b.MonitorInfo> { [] } // fallback
+    fn guest_monitors(_ii: bool) -> Vec<win32_win32u_b.MonitorInfo> { [] } // fallback
+    fn single_surface_mode() -> bool { false } // fallback
+    fn monitor_effective_modes(_m: u32, _ss: bool) -> Vec<win32_win32u_b.DisplayMode> { [] } // fallback
+    fn primary_display_adapter() -> win32_win32u_b.AdapterInfo {
+        win32_win32u_b.AdapterInfo { vendor_id: 0u32, device_id: 0u32, subsys_id: 0u32, interface_path: "" }
+    } // fallback
+    fn d3d11_duplication_target(_h: u64) -> Option<win32_win32u_b.DuplSurfaceInfo> { .None } // fallback
+    fn d3d11_is_shared_resource_handle(_h: u64) -> bool { false } // fallback
+    fn d3d11_release_surface(_cid: u64) {} // fallback
+    fn d3d11_upload_duplication_bgra(_cid: u64, _b: [u8]) -> i32 { WB_ST_NOT_SUPPORTED } // fallback
+    fn dwm_is_composition_enabled() -> bool { wb_dwm_enabled() ?? false } // live
+    fn cap_check_desktop_capture_rights() -> i32 { WB_ST_ACCESS_DENIED } // fallback
+    fn cap_composite_guest_desktop_bgra(_l: i32, _t: i32, _w: u32, _h: u32, _sw: bool) -> Option<Vec<u8>> { .None } // fallback
+    fn duplication_cursor() -> Option<win32_win32u_b.CursorImage> { .None } // fallback
+    fn vblank_ensure_worker() -> bool { false } // fallback
+    fn kmt_wait_device_idle(_d: u32) -> i32 { WB_ST_NOT_SUPPORTED } // fallback
+    fn kmt_wait_sync_cpu(_w: u64) -> i32 { WB_ST_NOT_SUPPORTED } // fallback
+    fn kmt_notify_sync_cpu(_w: u64, _st: i32) {} // fallback
+    fn dxva2_destroy_physical_monitor(hmon: u64) -> i32 {
+        wb_i32(wb_call("dxva2.dll", "DestroyPhysicalMonitor", [hmon]) ?? 0u64)
+    } // live
+    fn dxva2_save_current_monitor_settings(hmon: u64) -> i32 {
+        wb_i32(wb_call("dxva2.dll", "SaveCurrentSettings", [hmon]) ?? 0u64)
+    } // live
+
+    fn call_gdi(op: win32_win32u_b.GdiOp, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
+        wb_call_gdi(sh, op, a0, a1, a2, a3, a4)
+    } // live
+    fn gdi_angle_arc(hdc: u64, x: i32, y: i32, radius: u32, start_bits: u32, sweep_bits: u32) -> i32 {
+        wb_i32(wb_call("gdi32.dll", "AngleArc", [hdc, wb_i32_u64(x), wb_i32_u64(y), radius.to_u64(), start_bits.to_u64(), sweep_bits.to_u64()]) ?? 0u64)
+    } // live
+    fn gdi_arc(
+        kind: u32, hdc: u64, l: i32, t: i32, r: i32, b: i32, sx: i32, sy: i32, ex: i32, ey: i32,
+    ) -> i32 {
+        let sym = match kind {
+            0u32 => "Arc"
+            1u32 => "ArcTo"
+            2u32 => "Chord"
+            3u32 => "Pie"
+            _ => return 0i32
+        }
+        wb_i32(wb_call("gdi32.dll", sym, [hdc, wb_i32_u64(l), wb_i32_u64(t), wb_i32_u64(r), wb_i32_u64(b), wb_i32_u64(sx), wb_i32_u64(sy), wb_i32_u64(ex), wb_i32_u64(ey)]) ?? 0u64)
+    } // live
+    fn gdi_mask_blt(
+        hdc: u64, x: i32, y: i32, w: i32, h: i32,
+        src: u64, sx: i32, sy: i32, mask: u64, mx: i32, my: i32, rop4: u32,
+    ) -> i32 {
+        wb_i32(wb_call("gdi32.dll", "MaskBlt", [hdc, wb_i32_u64(x), wb_i32_u64(y), wb_i32_u64(w), wb_i32_u64(h), src, wb_i32_u64(sx), wb_i32_u64(sy), mask, wb_i32_u64(mx), wb_i32_u64(my), rop4.to_u64()]) ?? 0u64)
+    } // live
+    fn gdi_plg_blt(
+        hdc: u64, pts_va: u64, src: u64, sx: i32, sy: i32, w: i32, h: i32,
+        mask: u64, mx: i32, my: i32,
+    ) -> i32 {
+        wb_i32(wb_call("gdi32.dll", "PlgBlt", [hdc, pts_va, src, wb_i32_u64(sx), wb_i32_u64(sy), wb_i32_u64(w), wb_i32_u64(h), mask, wb_i32_u64(mx), wb_i32_u64(my)]) ?? 0u64)
+    } // live
+    fn gdi_ext_create_pen(
+        style: u32, width: u32, brush_style: u32, color: u32,
+        _ch: u64, hatch: u64, count: u32, dashes_va: u64, _ds: u32,
+    ) -> u64 { wb_gdi_ext_create_pen(style, width, brush_style, color, hatch, count, dashes_va) } // live
+    fn gdi_snapshot_region(hrgn: u64) -> Option<win32_win32u_b.RegionData> { sib_gdi_a_snap_rgn(sh, hrgn) } // live
+    fn gdi_replace_region(_hrgn: u64, _rgn: win32_win32u_b.RegionData) -> i32 { 0i32 } // fallback
+    fn gdi_set_private_gamma_ramp(hdc: u64, has_ramp: bool, ramp: [u16]) -> i32 {
+        sib_gdi_a_set_priv_gamma(sh, hdc, has_ramp, ramp)
+    } // live
+    fn gdi_gamma_ramps(hdc: u64) -> Option<(Vec<u16>, Option<Vec<u16>>)> { sib_gdi_a_gamma(sh, hdc) } // live
+    fn gdi_set_display_calibration_gamma(target_id: u32, has_ramp: bool, ramp: [u16]) -> u32 {
+        sib_gdi_a_set_calib_gamma(sh, target_id, has_ramp, ramp)
+    } // live
+    fn gdi_get_transform(hdc: u64, mode: u32) -> Option<win32_win32u_b.XForm> { sib_gdi_a_get_xform(sh, hdc, mode) } // live
+    fn gdi_display_dc_source(hdc: u64) -> Option<u32> { sib_gdi_a_dc_source(sh, hdc) } // live
+    fn gdi_create_dx_bitmap(_hdc: u64, _w: u32, _h: u32, _bid: u64) -> u64 { 0u64 } // fallback
+
+    fn call_user(op: win32_win32u_b.UserOp, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
+        wb_call_user(op, a0, a1, a2, a3, a4, a5)
+    } // live
+    fn user_set_window_pos(hwnd: u64, after: u64, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32 {
+        wb_i32(wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 1u64, [hwnd, after, wb_i32_u64(x), wb_i32_u64(y), wb_i32_u64(cx), wb_i32_u64(cy), flags.to_u64()]) ?? 0u64)
+    } // live
+    fn window_snap(hwnd: u64) -> Option<win32_win32u_b.WindowSnap> {
+        let .Some(s) = wb_window_snap(hwnd) else { return .None }
+        .Some(win32_win32u_b.WindowSnap {
+            hwnd: s.hwnd, generation: s.hwnd, tid: s.tid, owner: s.owner, parent: s.parent,
+            style: s.style, message_only: s.message_only, destroying: false,
+            minimized: s.minimized, native: false, topmost: s.topmost, visible: s.visible,
+            rect: win32_win32u_b.Rect { left: s.rect.l, top: s.rect.t, right: s.rect.r, bottom: s.rect.b },
+            client: win32_win32u_b.Rect { left: s.client.l, top: s.client.t, right: s.client.r, bottom: s.client.b },
+            class_name: s.class_name,
+        })
+    } // live
+    fn window_exists(hwnd: u64) -> bool { wb_is_window(hwnd) } // live
+    fn window_rect_screen(hwnd: u64) -> Option<win32_win32u_b.Rect> {
+        let .Some(r) = wb_window_rect(hwnd) else { return .None }
+        .Some(win32_win32u_b.Rect { left: r.l, top: r.t, right: r.r, bottom: r.b })
+    } // live
+    fn window_from_point(x: i32, y: i32) -> u64 {
+        wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 19u64, [wb_pack_pt(x, y)]) ?? 0u64
+    } // live
+    fn window_set_visible(hwnd: u64, visible: bool) {
+        let _ = wb_set_style_bit(hwnd, false, 0x1000_0000u32, visible)
+    } // live
+    fn window_set_owner(_hwnd: u64, _owner: u64) {} // fallback
+    fn window_invalidate_frame(hwnd: u64) {
+        let _ = wb_call("user32.dll", "RedrawWindow", [hwnd, 0u64, 0u64, 0x0401u64])
+    } // live
+    fn window_dpi() -> u32 { wb_display_dpi() } // live
+    fn input_desktop_id() -> Option<u64> { .None } // fallback
+    fn on_interactive_station() -> bool { wb_is_interactive() } // live
+    fn monitor_bounds(hmon: u64) -> Option<win32_win32u_b.Rect> {
+        let .Some(m) = wb_mon_info(hmon) else { return .None }
+        .Some(win32_win32u_b.Rect { left: m.rc.l, top: m.rc.t, right: m.rc.r, bottom: m.rc.b })
+    } // live
+    fn monitor_set_work_area(_hmon: u64, _rect: win32_win32u_b.Rect) -> Option<bool> { .None } // fallback
+    fn monitor_dpi_for_window(hwnd: u64) -> u32 {
+        let d = wb_window_dpi(hwnd)
+        if d != 0u32 { d } else { 96u32 }
+    } // live
+    fn monitor_dpi_for_source(_src: u64) -> Option<u32> { .None } // fallback
+    fn monitor_dpi_for_monitor(hmon: u64) -> Option<u32> { wb_mon_dpi(hmon) } // live
+    fn monitor_primary_dpi() -> u32 { wb_display_dpi() } // live
+    fn monitor_hmonitor_for_id(id: u32) -> u64 {
+        if id == 0u32 { wb_primary_hmonitor() } else { 0u64 }
+    } // live
+    fn monitor_interface_name(_target_id: u64) -> str { "" } // fallback
+    fn monitor_virtual_resolution_disabled(_target_id: u64) -> bool { false } // fallback
+    fn input_get_last_input_time() -> Option<u32> { wb_last_input_time() } // live
+    fn input_inject_gesture(_h: u64, _t: u32, _i: [u8], _e: [u8]) -> Result<(), u32> { .Err(WB_ERR_NOT_SUPPORTED) } // fallback
+    fn input_resolve_raw_device(_h: u64) -> Option<win32_win32u_b.RawInputDevice> { .None } // fallback
+    fn input_raw_device_info_w(h: u64, cmd: u32, buf_va: u64, size_va: u64) -> u32 {
+        wb_u32(wb_call("user32.dll", "GetRawInputDeviceInfoW", [h, cmd.to_u64(), buf_va, size_va]) ?? 0xFFFF_FFFFu64)
+    } // live
+    fn input_is_mouse_enabled_override() -> bool { false } // fallback
+    fn imm_is_enabled() -> bool { sib_f_imm_enabled(sh) } // live
+    fn imm_is_cicero_enabled() -> bool { false } // fallback
+    fn imm_replace_context_client(_h: u64, _v: u64) -> Result<(), u32> { .Err(WB_ERR_INVALID_HANDLE) } // fallback
+    fn imm_context_owner(_h: u64) -> Option<u32> { .None } // fallback
+    fn imm_associate_context(_hwnd: u64, _h: u64, _f: u32) -> Option<(u64, u64)> { .None } // fallback
+    fn imm_init_window_context() {} // fallback
+    fn imm_context_handles(_tid: u32) -> Vec<u64> { [] } // fallback
+    fn msctf_apply_focus_event(_hwnd: u64, _received: bool) {} // fallback
+}
