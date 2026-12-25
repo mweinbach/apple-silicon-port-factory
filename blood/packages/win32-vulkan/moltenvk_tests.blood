@@ -94,6 +94,85 @@ test "vulkan backend selector resolution and extension rewriting" {
     assert mvk_slot_allocator_index(133u64) is .None       // vkCmdDraw
 }
 
+priv const TEST_MVK_HINSTANCE: u64 = 0x0000_0001_4000_0000u64
+priv const TEST_MVK_HWND: u64 = 0x0000_0000_000B_0042u64
+
+priv layer TestMvkHwndSurfaceHook: Win32SurfaceHook {
+    fn metal_layer_for_hwnd(hwnd: u64) -> u64 {
+        if hwnd == TEST_MVK_HWND { 0x0000_0000_CAFE_BABEu64 } else { 0u64 }
+    }
+    fn window_extent(hwnd: u64) -> (u32, u32) {
+        if hwnd == TEST_MVK_HWND { (640u32, 480u32) } else { (0u32, 0u32) }
+    }
+}
+
+test "moltenvk vkCreateWin32SurfaceKHR reads hwnd at offset 32 and checks 40-byte range" {
+    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, TestMvkHwndSurfaceHook, MoltenVkSys } {
+        let (base, len) = alloc_scratch(1u64)
+        assert base != 0u64
+        defer free_scratch(base, len)
+        let g = mvk_bump_new(base, len)
+
+        let fake_inst = 0x0000_0000_00AA_0001u64
+        let mvk = MoltenVkState {
+            driver: MoltenVkDriver { raw_handle: 0u64, loaded_path: "synthetic" }
+            caps: MoltenVkInstanceCaps { supports_metal_surface: true }
+            global_procs: Map.new()
+            instances: Map.new()
+            physical_owners: Map.new()
+            devices: Map.new()
+            queue_owners: Map.new()
+            cmd_owners: Map.new()
+        }
+        mvk.instances.insert(fake_inst, MvkInstanceEntry {
+            win32_surface_enabled: true
+            surface_enabled: true
+            surface_caps2_enabled: false
+            create_metal_surface_fn: 0u64
+            create_macos_surface_fn: 0u64
+            destroy_surface_fn: 0u64
+            gdpa_fallback_fn: 0u64
+            procs: Map.new()
+        })
+        let st = VulkanBridgeState.new_at(DISPATCH_BASE)
+        st.backend_kind = .MoltenVk
+        st.mvk = .Some(move mvk)
+        defer {
+            st.mvk = .None
+            st.destroy()
+        }
+
+        let out_surf = mvk_alloc(mut g, 8u64)
+        // Distinct hinstance (+24) and hwnd (+32): hook returns non-zero only for TEST_MVK_HWND,
+        // advancing past the layer check to VK_ERROR_EXTENSION_NOT_PRESENT (since no fn ptr is set).
+        let ci = mvk_alloc(mut g, 40u64)
+        port_guest_mem.GuestMemSys.wr_u32(ci, 1_000_009_000u32) // VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR
+        port_guest_mem.GuestMemSys.wr_u64(ci + 24u64, TEST_MVK_HINSTANCE)
+        port_guest_mem.GuestMemSys.wr_u64(ci + 32u64, TEST_MVK_HWND)
+        port_guest_mem.GuestMemSys.wr_u64(out_surf, 0xDEADu64)
+        let rc_ok_hwnd = dispatch_va_with_mvk(
+            mut st, export_va(20u64), Win64Args.from_host_call(fake_inst, ci, 0u64, out_surf, 0u64),
+        )
+        assert rc_ok_hwnd == .Some(vk_ret(vulkan_types.VK_ERROR_EXTENSION_NOT_PRESENT))
+        assert port_guest_mem.GuestMemSys.rd_u64(out_surf) == 0u64
+
+        // Swapping TEST_MVK_HWND into hinstance (+24) must NOT match (hwnd at +32 is hinstance).
+        port_guest_mem.GuestMemSys.wr_u64(ci + 24u64, TEST_MVK_HWND)
+        port_guest_mem.GuestMemSys.wr_u64(ci + 32u64, TEST_MVK_HINSTANCE)
+        let rc_swapped = dispatch_va_with_mvk(
+            mut st, export_va(20u64), Win64Args.from_host_call(fake_inst, ci, 0u64, out_surf, 0u64),
+        )
+        assert rc_swapped == .Some(vk_ret(vulkan_types.VK_ERROR_INITIALIZATION_FAILED))
+
+        // Range check requires all 40 bytes (not 32): wrapping within [32, 40) must be rejected safely.
+        let wrap_ci = std.u64.MAX - 35u64
+        let rc_wrap = dispatch_va_with_mvk(
+            mut st, export_va(20u64), Win64Args.from_host_call(fake_inst, wrap_ci, 0u64, out_surf, 0u64),
+        )
+        assert rc_wrap == .Some(vk_ret(vulkan_types.VK_ERROR_INITIALIZATION_FAILED))
+    }
+}
+
 test "VulkanBackend.None disables dispatch and invalid MoltenVk path fails honestly" {
     provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook.Headless, MoltenVkSys, std.sys.SystemEnv } {
         let st_none = VulkanBridgeState.new_with_backend(.None)?

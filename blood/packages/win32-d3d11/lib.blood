@@ -523,6 +523,81 @@ pub fn D3d11State.new_with_shared_device_at(
     D3d11State.init_from_device(dispatch_base, dxgi_dispatch_base, move dev, move adapter, true)?
 }
 
+priv fn init_immediate_backend(
+    mut dev: d3d12_resources.D3d12Device,
+    mut rt: d3d12_cmdlist.CmdRuntime,
+) -> (
+    d3d12_cmdlist.QueueId,
+    d3d12_cmdlist.AllocatorId,
+    d3d12_cmdlist.AllocatorId,
+    d3d12_cmdlist.AllocatorId,
+    d3d12_cmdlist.CmdListId,
+    d3d12_resources.FenceId,
+    d3d12_resources.DescHeapId,
+    d3d12_resources.DescHeapId,
+    d3d12_resources.DescHeapId,
+    d3d12_resources.DescHeapId,
+    d3d12_resources.DescHeapId,
+    d3d12_resources.DescHeapId,
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } fails { D3d11Error } {
+    let q_desc = d3d12_types.CommandQueueDesc { list_type: d3d12_cmdlist.CMD_LIST_TYPE_DIRECT }
+    let qid = try { rt.create_command_queue(dev, q_desc, "d3d11-immediate-queue")? } catch { e => fail err_cmd(e) }
+    let a0 = try { rt.create_command_allocator(dev, .Direct)? } catch { e => fail err_cmd(e) }
+    let a1 = try { rt.create_command_allocator(dev, .Direct)? } catch { e => fail err_cmd(e) }
+    let a2 = try { rt.create_command_allocator(dev, .Direct)? } catch { e => fail err_cmd(e) }
+    let cid = try { rt.create_command_list(dev, .Direct, a0, .None)? } catch { e => fail err_cmd(e) }
+    let fid = try { dev.create_fence(0u64, d3d12_resources.FENCE_FLAG_NONE)? } catch { e => fail err_res(e) }
+    let cpu_res_h = try {
+        dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+            heap_type: d3d12_resources.DESC_HEAP_TYPE_CBV_SRV_UAV
+            num_descriptors: CPU_SRV_UAV_CAPACITY
+            flags: d3d12_resources.DESC_HEAP_FLAG_NONE
+            node_mask: 0u32
+        }, "d3d11-cpu-srv-uav")?
+    } catch { e => fail err_res(e) }
+    let cpu_smp_h = try {
+        dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+            heap_type: d3d12_resources.DESC_HEAP_TYPE_SAMPLER
+            num_descriptors: CPU_SAMPLER_CAPACITY
+            flags: d3d12_resources.DESC_HEAP_FLAG_NONE
+            node_mask: 0u32
+        }, "d3d11-cpu-sampler")?
+    } catch { e => fail err_res(e) }
+    let gpu_res_h = try {
+        dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+            heap_type: d3d12_resources.DESC_HEAP_TYPE_CBV_SRV_UAV
+            num_descriptors: GPU_SRV_UAV_CAPACITY
+            flags: d3d12_resources.DESC_HEAP_FLAG_SHADER_VISIBLE
+            node_mask: 0u32
+        }, "d3d11-gpu-srv-uav")?
+    } catch { e => fail err_res(e) }
+    let gpu_smp_h = try {
+        dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+            heap_type: d3d12_resources.DESC_HEAP_TYPE_SAMPLER
+            num_descriptors: GPU_SAMPLER_CAPACITY
+            flags: d3d12_resources.DESC_HEAP_FLAG_SHADER_VISIBLE
+            node_mask: 0u32
+        }, "d3d11-gpu-sampler")?
+    } catch { e => fail err_res(e) }
+    let rtv_h = try {
+        dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+            heap_type: d3d12_resources.DESC_HEAP_TYPE_RTV
+            num_descriptors: RTV_HEAP_CAPACITY
+            flags: d3d12_resources.DESC_HEAP_FLAG_NONE
+            node_mask: 0u32
+        }, "d3d11-rtv-heap")?
+    } catch { e => fail err_res(e) }
+    let dsv_h = try {
+        dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+            heap_type: d3d12_resources.DESC_HEAP_TYPE_DSV
+            num_descriptors: DSV_HEAP_CAPACITY
+            flags: d3d12_resources.DESC_HEAP_FLAG_NONE
+            node_mask: 0u32
+        }, "d3d11-dsv-heap")?
+    } catch { e => fail err_res(e) }
+    (qid, a0, a1, a2, cid, fid, cpu_res_h, cpu_smp_h, gpu_res_h, gpu_smp_h, rtv_h, dsv_h)
+}
+
 priv fn D3d11State.init_from_device(
     dispatch_base: u64,
     dxgi_dispatch_base: u64,
@@ -584,64 +659,7 @@ priv fn D3d11State.init_from_device(
         }
     }
     let rt = d3d12_cmdlist.CmdRuntime.new()
-    let q_desc = d3d12_types.CommandQueueDesc { list_type: d3d12_cmdlist.CMD_LIST_TYPE_DIRECT }
-    let init_res = try {
-        let qid = try { rt.create_command_queue(dev, q_desc, "d3d11-immediate-queue")? } catch { e => fail err_cmd(e) }
-        let a0 = try { rt.create_command_allocator(dev, .Direct)? } catch { e => fail err_cmd(e) }
-        let a1 = try { rt.create_command_allocator(dev, .Direct)? } catch { e => fail err_cmd(e) }
-        let a2 = try { rt.create_command_allocator(dev, .Direct)? } catch { e => fail err_cmd(e) }
-        let cid = try { rt.create_command_list(dev, .Direct, a0, .None)? } catch { e => fail err_cmd(e) }
-        let fid = try { dev.create_fence(0u64, d3d12_resources.FENCE_FLAG_NONE)? } catch { e => fail err_res(e) }
-        let cpu_res_h = try {
-            dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
-                heap_type: d3d12_resources.DESC_HEAP_TYPE_CBV_SRV_UAV
-                num_descriptors: CPU_SRV_UAV_CAPACITY
-                flags: d3d12_resources.DESC_HEAP_FLAG_NONE
-                node_mask: 0u32
-            }, "d3d11-cpu-srv-uav")?
-        } catch { e => fail err_res(e) }
-        let cpu_smp_h = try {
-            dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
-                heap_type: d3d12_resources.DESC_HEAP_TYPE_SAMPLER
-                num_descriptors: CPU_SAMPLER_CAPACITY
-                flags: d3d12_resources.DESC_HEAP_FLAG_NONE
-                node_mask: 0u32
-            }, "d3d11-cpu-sampler")?
-        } catch { e => fail err_res(e) }
-        let gpu_res_h = try {
-            dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
-                heap_type: d3d12_resources.DESC_HEAP_TYPE_CBV_SRV_UAV
-                num_descriptors: GPU_SRV_UAV_CAPACITY
-                flags: d3d12_resources.DESC_HEAP_FLAG_SHADER_VISIBLE
-                node_mask: 0u32
-            }, "d3d11-gpu-srv-uav")?
-        } catch { e => fail err_res(e) }
-        let gpu_smp_h = try {
-            dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
-                heap_type: d3d12_resources.DESC_HEAP_TYPE_SAMPLER
-                num_descriptors: GPU_SAMPLER_CAPACITY
-                flags: d3d12_resources.DESC_HEAP_FLAG_SHADER_VISIBLE
-                node_mask: 0u32
-            }, "d3d11-gpu-sampler")?
-        } catch { e => fail err_res(e) }
-        let rtv_h = try {
-            dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
-                heap_type: d3d12_resources.DESC_HEAP_TYPE_RTV
-                num_descriptors: RTV_HEAP_CAPACITY
-                flags: d3d12_resources.DESC_HEAP_FLAG_NONE
-                node_mask: 0u32
-            }, "d3d11-rtv-heap")?
-        } catch { e => fail err_res(e) }
-        let dsv_h = try {
-            dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
-                heap_type: d3d12_resources.DESC_HEAP_TYPE_DSV
-                num_descriptors: DSV_HEAP_CAPACITY
-                flags: d3d12_resources.DESC_HEAP_FLAG_NONE
-                node_mask: 0u32
-            }, "d3d11-dsv-heap")?
-        } catch { e => fail err_res(e) }
-        (qid, a0, a1, a2, cid, fid, cpu_res_h, cpu_smp_h, gpu_res_h, gpu_smp_h, rtv_h, dsv_h)
-    }
+    let init_res = try init_immediate_backend(mut dev, mut rt)
     let (qid, a0, a1, a2, cid, fid, cpu_res_h, cpu_smp_h, gpu_res_h, gpu_smp_h, rtv_h, dsv_h) = match init_res {
         .Ok(v) => v
         .Err(e) => {
@@ -740,6 +758,96 @@ priv fn D3d11State.init_from_device(
         free_slots: []
         va_to_slot: Map.new()
     }
+}
+
+/// Isolate a newly created logical D3D10/11 device once all prior COM objects
+/// have been released (`st.live_objects == 0`): drop retained in-memory Tier-1
+/// stage entries (preserving cumulative `StageCacheStats` and cache dirs), and
+/// replace a removed/closed backend `D3d12Device` + `CmdRuntime` when no
+/// embedded DXGI objects remain alive.
+priv fn reset_for_new_device(
+    mut st: D3d11State,
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    st.psos.clear_stage_cache_memory()
+    let need_dev_reset = st.dev.device_removed_reason() != S_OK
+        || st.pending_submit_error != S_OK
+        || !st.cmd_open
+    if !need_dev_reset || st.dxgi.live_objects != 0u64 {
+        return S_OK
+    }
+    let new_dev = if st.shared_device {
+        match (try d3d12_resources.D3d12Device.open_shared()) {
+            .Ok(d) => move d
+            .Err(e) => return e.to_hresult()
+        }
+    } else {
+        match (try d3d12_resources.D3d12Device.open()) {
+            .Ok(d) => move d
+            .Err(e) => return e.to_hresult()
+        }
+    }
+    let new_rt = d3d12_cmdlist.CmdRuntime.new()
+    let (qid, a0, a1, a2, cid, fid, cpu_res_h, cpu_smp_h, gpu_res_h, gpu_smp_h, rtv_h, dsv_h) =
+        match (try init_immediate_backend(mut new_dev, mut new_rt)) {
+            .Ok(v) => v
+            .Err(e) => {
+                new_rt.destroy()
+                new_dev.destroy()
+                return e.to_hresult()
+            }
+        }
+    let old_rt = std.mem.replace(mut st.rt, move new_rt)
+    old_rt.destroy()
+    if std.mem.replace(mut st.occ_query_heap, .None) is .Some(qh) { qh.destroy(mut st.dev) }
+    if std.mem.replace(mut st.ts_query_heap, .None) is .Some(qh) { qh.destroy(mut st.dev) }
+    let old_dev = std.mem.replace(mut st.dev, move new_dev)
+    old_dev.destroy()
+    st.ind_draw_sig = .None
+    st.ind_draw_idx_sig = .None
+    st.ind_dispatch_sig = .None
+    st.swapchain_tex_entries = []
+    st.pending_dxgi_events = []
+    st.active_surface_dcs = []
+    st.pending_destroy_dcs = []
+    st.shared_registry = SharedResourceRegistry.new()
+    for i in 0u64..st.km_slots.len() { km_force_abandon(st.km_slots[i]) }
+    st.km_slots = []
+    st.pending_staging = []
+    st.retired_resources = []
+    st.gfx_pso_cache = Map.new()
+    st.cs_pso_cache = Map.new()
+    st.so_pso_cache = Map.new()
+    st.queue_id = qid
+    st.allocators = [a0, a1, a2]
+    st.active_alloc = 0u64
+    st.cmdlist_id = cid
+    st.cmd_open = true
+    st.has_pending_cmds = false
+    st.heaps_bound = false
+    st.fence_id = fid
+    st.fence_value = 0u64
+    st.cpu_srv_uav_heap = cpu_res_h
+    st.cpu_sampler_heap = cpu_smp_h
+    st.gpu_srv_uav_heap = gpu_res_h
+    st.gpu_sampler_heap = gpu_smp_h
+    st.rtv_heap = rtv_h
+    st.dsv_heap = dsv_h
+    st.cpu_srv_uav_pool = SlotPool.new(CPU_SRV_UAV_CAPACITY)
+    st.cpu_sampler_pool = SlotPool.new(CPU_SAMPLER_CAPACITY)
+    st.rtv_pool = SlotPool.new(RTV_HEAP_CAPACITY)
+    st.dsv_pool = SlotPool.new(DSV_HEAP_CAPACITY)
+    st.occ_query_pool = SlotPool.new(OCC_QUERY_HEAP_CAPACITY)
+    st.ts_query_pool = SlotPool.new(TS_QUERY_HEAP_CAPACITY)
+    st.gpu_srv_uav_cursor = 0u32
+    st.gpu_sampler_cursor = 0u32
+    st.srv_uav_ring = GpuDescriptorRing.new(GPU_SRV_UAV_CAPACITY)
+    st.sampler_ring = GpuDescriptorRing.new(GPU_SAMPLER_CAPACITY)
+    st.alloc_fences = [0u64, 0u64, 0u64]
+    st.ctx = ContextBindings.new()
+    st.pending_submit_error = S_OK
+    st.last_error = S_OK
+    st.reset_dirty_cache()
+    S_OK
 }
 
 pub fn D3d11State.active_allocator(st: D3d11State) -> d3d12_cmdlist.AllocatorId {

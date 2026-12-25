@@ -702,3 +702,205 @@ test "d3d11 cb1 empty window, invalid range rejection, deferred GetCB1, b14, and
         assert call_com(mut st, ctx, CTX_GET_DATA, q, mem + 0x420u64, 4u64, rsp) == DXGI_ERROR_DEVICE_REMOVED.to_u64()
     }
 }
+
+priv fn gt11_vs_sv_pos() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let b: Vec<u32> = []
+    gt11_push(mut b, 103u32, [0x0010_20F2u32, 0u32, 1u32])
+    gt11_push(mut b, 54u32, [0x0010_20F2u32, 0u32, 0x0000_4002u32, 0u32, 0u32, 0u32, 0x3F80_0000u32])
+    gt11_push(mut b, 62u32, [])
+    build_test_dxbc(0x0001_0050u32, [], [gt11_row("SV_Position", 1u32, 0u32, 15u8, 0u8)], b.view_of())?
+}
+
+priv fn gt11_cs_noop() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let b: Vec<u32> = []
+    gt11_push(mut b, 155u32, [1u32, 1u32, 1u32]) // dcl_thread_group 1, 1, 1
+    gt11_push(mut b, 62u32, [])
+    build_test_dxbc(0x0005_0050u32, [], [], b.view_of())?
+}
+
+test "d3d11 pso miss removes device and new device resets removed backend and stage cache memory" {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+        let prev_co = d3d12_pipeline.is_cache_only()
+        defer d3d12_pipeline.set_cache_only(prev_co)
+
+        let st = D3d11State.new()?
+        defer st.destroy()
+        let (mem, mem_len) = alloc_scratch(4u64)?
+        defer free_scratch(mem, mem_len)
+        let rsp = mem + 0x2000u64
+        let out_va = mem + 0x100u64
+        let desc_va = mem + 0x180u64
+        let map_va = mem + 0x240u64
+        let bc_va = mem + 0x400u64
+
+        let vs_bc = gt11_vs_sv_pos()?
+        let ps1_bc = gt11_ps_const(1.0f32, 0.0f32, 0.0f32, 1.0f32)?
+        let ps2_bc = gt11_ps_const(0.0f32, 1.0f32, 0.0f32, 1.0f32)?
+        let ps3_bc = gt11_ps_const(0.0f32, 0.0f32, 1.0f32, 1.0f32)?
+        let cs_bc = gt11_cs_noop()?
+
+        // 1. Graphics PSO miss under cache-only defers DXGI_ERROR_DRIVER_INTERNAL_ERROR until Map.
+        d3d12_pipeline.set_cache_only(true)
+        st.psos.enable_stage_cache()
+        let (dev1, ctx1, _) = create_default_dev_ctx(mut st, 0u32, mem, rsp)
+        port_guest_mem.write_from(bc_va, vs_bc.view_of())?
+        write_stack_args(rsp, [out_va])
+        assert call_com(mut st, dev1, DEV_CREATE_VERTEX_SHADER, bc_va, vs_bc.len(), 0u64, rsp) == S_OK.to_u64()
+        let vs1 = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        port_guest_mem.write_from(bc_va, ps1_bc.view_of())?
+        write_stack_args(rsp, [out_va])
+        assert call_com(mut st, dev1, DEV_CREATE_PIXEL_SHADER, bc_va, ps1_bc.len(), 0u64, rsp) == S_OK.to_u64()
+        let ps1 = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert (BufferDesc { byte_width: 16u32, usage: D3D11_USAGE_STAGING, cpu_access_flags: D3D11_CPU_ACCESS_READ }).write_guest(desc_va)
+        assert call_com(mut st, dev1, DEV_CREATE_BUFFER, desc_va, 0u64, out_va, rsp) == S_OK.to_u64()
+        let stg1 = port_guest_mem.GuestMemSys.rd_u64(out_va)
+
+        let _ = call_com(mut st, ctx1, CTX_VS_SET_SHADER, vs1, 0u64, 0u64, rsp)
+        let _ = call_com(mut st, ctx1, CTX_PS_SET_SHADER, ps1, 0u64, 0u64, rsp)
+        let _ = call_com(mut st, ctx1, CTX_IA_SET_PRIMITIVE_TOPOLOGY, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST.to_u64(), 0u64, 0u64, rsp)
+        write_stack_args(rsp, [0u64])
+        let _ = call_com(mut st, ctx1, CTX_DRAW_INSTANCED, 3u64, 1u64, 0u64, rsp)
+        assert call_com(mut st, dev1, DEV_GET_DEVICE_REMOVED_REASON, 0u64, 0u64, 0u64, rsp) == S_OK.to_u64()
+        write_stack_args(rsp, [0u64, map_va])
+        assert call_com(mut st, ctx1, CTX_MAP, stg1, 0u64, D3D11_MAP_READ.to_u64(), rsp) == DXGI_ERROR_DEVICE_REMOVED.to_u64()
+        assert call_com(mut st, dev1, DEV_GET_DEVICE_REMOVED_REASON, 0u64, 0u64, 0u64, rsp) == DXGI_ERROR_DRIVER_INTERNAL_ERROR.to_u64()
+
+        let _ = call_com(mut st, ctx1, CTX_CLEAR_STATE, 0u64, 0u64, 0u64, rsp)
+        assert com_release(mut st, stg1) == 0u32
+        assert com_release(mut st, ps1) == 0u32
+        assert com_release(mut st, vs1) == 0u32
+        assert com_release(mut st, ctx1) == 0u32
+        assert com_release(mut st, dev1) == 0u32
+        assert st.live_objects == 0u64
+
+        // 2. New device recovers removed backend and compute PSO miss also reports DRIVER_INTERNAL_ERROR.
+        let (dev2, ctx2, _) = create_default_dev_ctx(mut st, 0u32, mem, rsp)
+        assert call_com(mut st, dev2, DEV_GET_DEVICE_REMOVED_REASON, 0u64, 0u64, 0u64, rsp) == S_OK.to_u64()
+        port_guest_mem.write_from(bc_va, cs_bc.view_of())?
+        write_stack_args(rsp, [out_va])
+        assert call_com(mut st, dev2, DEV_CREATE_COMPUTE_SHADER, bc_va, cs_bc.len(), 0u64, rsp) == S_OK.to_u64()
+        let cs2 = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert (BufferDesc { byte_width: 16u32, usage: D3D11_USAGE_STAGING, cpu_access_flags: D3D11_CPU_ACCESS_READ }).write_guest(desc_va)
+        assert call_com(mut st, dev2, DEV_CREATE_BUFFER, desc_va, 0u64, out_va, rsp) == S_OK.to_u64()
+        let stg2 = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        let _ = call_com(mut st, ctx2, CTX_CS_SET_SHADER, cs2, 0u64, 0u64, rsp)
+        let _ = call_com(mut st, ctx2, CTX_DISPATCH, 1u64, 1u64, 1u64, rsp)
+        write_stack_args(rsp, [0u64, map_va])
+        assert call_com(mut st, ctx2, CTX_MAP, stg2, 0u64, D3D11_MAP_READ.to_u64(), rsp) == DXGI_ERROR_DEVICE_REMOVED.to_u64()
+        assert call_com(mut st, dev2, DEV_GET_DEVICE_REMOVED_REASON, 0u64, 0u64, 0u64, rsp) == DXGI_ERROR_DRIVER_INTERNAL_ERROR.to_u64()
+
+        let _ = call_com(mut st, ctx2, CTX_CLEAR_STATE, 0u64, 0u64, 0u64, rsp)
+        assert com_release(mut st, stg2) == 0u32
+        assert com_release(mut st, cs2) == 0u32
+        assert com_release(mut st, ctx2) == 0u32
+        assert com_release(mut st, dev2) == 0u32
+        assert st.live_objects == 0u64
+
+        // 3. Within one device, shared VS hits in-memory stage cache; across devices, in-memory stages clear while stats persist.
+        d3d12_pipeline.set_cache_only(false)
+        st.psos.enable_stage_cache()
+        let (dev3, ctx3, _) = create_default_dev_ctx(mut st, 0u32, mem, rsp)
+        assert call_com(mut st, dev3, DEV_GET_DEVICE_REMOVED_REASON, 0u64, 0u64, 0u64, rsp) == S_OK.to_u64()
+        port_guest_mem.write_from(bc_va, vs_bc.view_of())?
+        write_stack_args(rsp, [out_va])
+        assert call_com(mut st, dev3, DEV_CREATE_VERTEX_SHADER, bc_va, vs_bc.len(), 0u64, rsp) == S_OK.to_u64()
+        let vs3 = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        port_guest_mem.write_from(bc_va, ps1_bc.view_of())?
+        write_stack_args(rsp, [out_va])
+        assert call_com(mut st, dev3, DEV_CREATE_PIXEL_SHADER, bc_va, ps1_bc.len(), 0u64, rsp) == S_OK.to_u64()
+        let ps3a = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        port_guest_mem.write_from(bc_va, ps2_bc.view_of())?
+        write_stack_args(rsp, [out_va])
+        assert call_com(mut st, dev3, DEV_CREATE_PIXEL_SHADER, bc_va, ps2_bc.len(), 0u64, rsp) == S_OK.to_u64()
+        let ps3b = port_guest_mem.GuestMemSys.rd_u64(out_va)
+
+        let arr_va = mem + 0x300u64
+        let vp_va = mem + 0x340u64
+        gt11_wr_viewport(vp_va, 0.0f32, 0.0f32, 4.0f32, 4.0f32)
+        assert (Texture2dDesc { width: 4u32, height: 4u32, mip_levels: 1u32, array_size: 1u32, format: FMT_R8G8B8A8_UNORM, usage: D3D11_USAGE_DEFAULT, bind_flags: D3D11_BIND_RENDER_TARGET }).write_guest(desc_va)
+        assert call_com(mut st, dev3, DEV_CREATE_TEXTURE2D, desc_va, 0u64, out_va, rsp) == S_OK.to_u64()
+        let rt3 = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert call_com(mut st, dev3, DEV_CREATE_RTV, rt3, 0u64, out_va, rsp) == S_OK.to_u64()
+        let rtv3 = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        port_guest_mem.GuestMemSys.wr_u64(arr_va, rtv3)
+        let _ = call_com(mut st, ctx3, CTX_OM_SET_RENDER_TARGETS, 1u64, arr_va, 0u64, rsp)
+        let _ = call_com(mut st, ctx3, CTX_RS_SET_VIEWPORTS, 1u64, vp_va, 0u64, rsp)
+        let s_before = st.psos.stage_cache_stats()
+        let _ = call_com(mut st, ctx3, CTX_VS_SET_SHADER, vs3, 0u64, 0u64, rsp)
+        let _ = call_com(mut st, ctx3, CTX_PS_SET_SHADER, ps3a, 0u64, 0u64, rsp)
+        let _ = call_com(mut st, ctx3, CTX_IA_SET_PRIMITIVE_TOPOLOGY, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST.to_u64(), 0u64, 0u64, rsp)
+        write_stack_args(rsp, [0u64])
+        let _ = call_com(mut st, ctx3, CTX_DRAW_INSTANCED, 3u64, 1u64, 0u64, rsp)
+        assert st.pending_submit_error == S_OK
+        assert st.last_error == S_OK
+        let s_after1 = st.psos.stage_cache_stats()
+        assert s_after1.misses == s_before.misses + 2u64
+        let _ = call_com(mut st, ctx3, CTX_PS_SET_SHADER, ps3b, 0u64, 0u64, rsp)
+        write_stack_args(rsp, [0u64])
+        let _ = call_com(mut st, ctx3, CTX_DRAW_INSTANCED, 3u64, 1u64, 0u64, rsp)
+        assert st.pending_submit_error == S_OK
+        assert st.last_error == S_OK
+        let s_after2 = st.psos.stage_cache_stats()
+        assert s_after2.hits == s_after1.hits + 1u64
+        assert s_after2.misses == s_after1.misses + 1u64
+
+        let _ = call_com(mut st, ctx3, CTX_CLEAR_STATE, 0u64, 0u64, 0u64, rsp)
+        assert com_release(mut st, rtv3) == 0u32
+        assert com_release(mut st, rt3) == 0u32
+        assert com_release(mut st, ps3b) == 0u32
+        assert com_release(mut st, ps3a) == 0u32
+        assert com_release(mut st, vs3) == 0u32
+        assert com_release(mut st, ctx3) == 0u32
+        assert com_release(mut st, dev3) == 0u32
+        assert st.live_objects == 0u64
+
+        // New device clears in-memory stages while preserving cumulative hits/misses.
+        let (dev4, ctx4, _) = create_default_dev_ctx(mut st, 0u32, mem, rsp)
+        let s_after_reset = st.psos.stage_cache_stats()
+        assert s_after_reset.hits == s_after2.hits
+        assert s_after_reset.misses == s_after2.misses
+        port_guest_mem.write_from(bc_va, vs_bc.view_of())?
+        write_stack_args(rsp, [out_va])
+        assert call_com(mut st, dev4, DEV_CREATE_VERTEX_SHADER, bc_va, vs_bc.len(), 0u64, rsp) == S_OK.to_u64()
+        let vs4 = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        port_guest_mem.write_from(bc_va, ps3_bc.view_of())?
+        write_stack_args(rsp, [out_va])
+        assert call_com(mut st, dev4, DEV_CREATE_PIXEL_SHADER, bc_va, ps3_bc.len(), 0u64, rsp) == S_OK.to_u64()
+        let ps4 = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert (Texture2dDesc { width: 4u32, height: 4u32, mip_levels: 1u32, array_size: 1u32, format: FMT_R8G8B8A8_UNORM, usage: D3D11_USAGE_DEFAULT, bind_flags: D3D11_BIND_RENDER_TARGET }).write_guest(desc_va)
+        assert call_com(mut st, dev4, DEV_CREATE_TEXTURE2D, desc_va, 0u64, out_va, rsp) == S_OK.to_u64()
+        let rt4 = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert call_com(mut st, dev4, DEV_CREATE_RTV, rt4, 0u64, out_va, rsp) == S_OK.to_u64()
+        let rtv4 = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        port_guest_mem.GuestMemSys.wr_u64(arr_va, rtv4)
+        let _ = call_com(mut st, ctx4, CTX_OM_SET_RENDER_TARGETS, 1u64, arr_va, 0u64, rsp)
+        let _ = call_com(mut st, ctx4, CTX_RS_SET_VIEWPORTS, 1u64, vp_va, 0u64, rsp)
+        let _ = call_com(mut st, ctx4, CTX_VS_SET_SHADER, vs4, 0u64, 0u64, rsp)
+        let _ = call_com(mut st, ctx4, CTX_PS_SET_SHADER, ps4, 0u64, 0u64, rsp)
+        let _ = call_com(mut st, ctx4, CTX_IA_SET_PRIMITIVE_TOPOLOGY, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST.to_u64(), 0u64, 0u64, rsp)
+        write_stack_args(rsp, [0u64])
+        let _ = call_com(mut st, ctx4, CTX_DRAW_INSTANCED, 3u64, 1u64, 0u64, rsp)
+        assert st.pending_submit_error == S_OK
+        assert st.last_error == S_OK
+        let s_after4 = st.psos.stage_cache_stats()
+        assert s_after4.hits == s_after_reset.hits
+        assert s_after4.misses == s_after_reset.misses + 2u64
+
+        // 4. Drawing with a VS missing its required InputLayout semantic skips without removing the device.
+        let vs_req_bc = gt11_vs_pos()?
+        port_guest_mem.write_from(bc_va, vs_req_bc.view_of())?
+        write_stack_args(rsp, [out_va])
+        assert call_com(mut st, dev4, DEV_CREATE_VERTEX_SHADER, bc_va, vs_req_bc.len(), 0u64, rsp) == S_OK.to_u64()
+        let vs_req = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        let _ = call_com(mut st, ctx4, CTX_VS_SET_SHADER, vs_req, 0u64, 0u64, rsp)
+        let _ = call_com(mut st, ctx4, CTX_IA_SET_INPUT_LAYOUT, 0u64, 0u64, 0u64, rsp)
+        write_stack_args(rsp, [0u64])
+        let _ = call_com(mut st, ctx4, CTX_DRAW_INSTANCED, 3u64, 1u64, 0u64, rsp)
+        assert st.pending_submit_error == S_OK
+        assert call_com(mut st, dev4, DEV_GET_DEVICE_REMOVED_REASON, 0u64, 0u64, 0u64, rsp) == S_OK.to_u64()
+        let _ = call_com(mut st, ctx4, CTX_FLUSH, 0u64, 0u64, 0u64, rsp)
+        assert call_com(mut st, dev4, DEV_GET_DEVICE_REMOVED_REASON, 0u64, 0u64, 0u64, rsp) == S_OK.to_u64()
+        let s_after_skip = st.psos.stage_cache_stats()
+        assert s_after_skip.misses == s_after4.misses
+    }
+}

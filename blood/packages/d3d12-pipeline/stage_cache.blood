@@ -175,8 +175,10 @@ pub fn StageCache.len(c: StageCache) -> u64 {
     c.entries.len()
 }
 
-/// Release every retained `MTLLibrary` and coordination handle held by `c` (idempotent).
-pub fn StageCache.close(mut c: StageCache) needs { port_metal4.Metal4Ffi } {
+/// Release all in-memory compiled stage entries held by `c` while preserving
+/// its configured directories, compiler hook, `cache_only` flag, coordination
+/// handle, and cumulative hit/miss/disk counters.
+pub fn StageCache.clear_entries(mut c: StageCache) needs { port_metal4.Metal4Ffi } {
     let keys = c.entries.keys_view()
     let owned: Vec<shader_types.Hash128> = Vec.with_capacity(keys.len())
     for i in 0u64..keys.len() {
@@ -189,6 +191,20 @@ pub fn StageCache.close(mut c: StageCache) needs { port_metal4.Metal4Ffi } {
     }
     c.order.clear()
     c.order_head = 0u64
+}
+
+/// Release all in-memory compiled stage entries in `s`'s Tier-1 `StageCache`
+/// while preserving its Tier-1 directories, configuration, and cumulative stats
+/// (e.g. when a singleton runtime resets between logical device lifetimes).
+pub fn PipelineStore.clear_stage_cache_memory(mut s: PipelineStore) needs { port_metal4.Metal4Ffi } {
+    if !s.destroyed {
+        s.stage_cache.clear_entries()
+    }
+}
+
+/// Release every retained `MTLLibrary` and coordination handle held by `c` (idempotent).
+pub fn StageCache.close(mut c: StageCache) needs { port_metal4.Metal4Ffi } {
+    c.clear_entries()
     if c.coord_box != 0u64 {
         let raw = c.coord_box
         c.coord_box = 0u64
