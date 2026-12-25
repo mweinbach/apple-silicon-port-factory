@@ -71,6 +71,14 @@ int32_t  aspf_darwin_vm_snapshot(aspf_darwin_vm_t *out);
 // Remaining iOS Jetsam headroom in bytes; returns 0 on macOS / unavailable.
 uint64_t aspf_darwin_available_headroom(void);
 void     aspf_darwin_release_malloc_pressure(void);
+
+// Thread-safe global memory-pressure callback invoked on `aspf_darwin_memory_warning`.
+typedef void (*aspf_darwin_memory_warning_cb_t)(uint64_t count, uint64_t available_headroom_bytes, uint64_t ctx);
+// Record a memory-pressure warning, purge libmalloc magazines (debounced when
+// headroom >= 1 GiB within 2 s), invoke any registered callback, and return the new count.
+uint64_t aspf_darwin_memory_warning(void);
+uint64_t aspf_darwin_memory_warning_count(void);
+void     aspf_darwin_set_memory_warning_callback(aspf_darwin_memory_warning_cb_t cb, uint64_t ctx);
 // NSProcessInfoThermalState: 0=Nominal, 1=Fair, 2=Serious, 3=Critical, -1=err.
 int32_t  aspf_darwin_thermal_state(void);
 uint64_t aspf_darwin_physical_memory(void);

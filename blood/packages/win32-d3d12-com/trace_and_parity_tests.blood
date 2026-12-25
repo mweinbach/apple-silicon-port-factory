@@ -574,3 +574,22 @@ test "device configuration 1 slot 7 remove device void and behaviors" {
         assert std.mem.size_of<D3d12Backend>() > 0u64
     }
 }
+
+test "memory warning trim helpers are safe on fresh state and initialized ICB pool" {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys, std.sys.SystemFs } {
+        let st = D3d12ComState.new()?
+        defer st.destroy()
+
+        assert st.trim_for_memory_warning() == 0u64
+        let stats0 = handle_memory_warning(mut st)
+        assert stats0.icb_chunks_freed == 0u64
+        assert !trim_global_caches()
+
+        st.icb_pool = .Some(d3d12_extras.IndirectIcbPool.new())
+        assert st.trim_for_memory_warning() == 0u64
+        assert st.icb_pool_stats().is_some()
+        let stats1 = handle_memory_warning(mut st)
+        assert stats1.icb_chunks_freed == 0u64
+        assert st.icb_pool_stats().is_some()
+    }
+}

@@ -279,3 +279,39 @@ test "cached availability and per-class respondsToSelector cache isolate classes
         assert ok1 && ok2 && ok3 && ok4
     }
 }
+
+extern service TestMemWarnSyms {
+    @c_symbol("aspf_darwin_test_mem_warn_cb") fn cb() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+}
+
+@c_fn("aspf_darwin_test_mem_warn_cb")
+priv fn test_mem_warn_cb(count: u64, _headroom: u64, ctx: u64) needs { Metal4Ffi } {
+    if ctx != 0u64 {
+        Metal4Ffi.atomic_store(ctx, count)
+    }
+}
+
+test "memory_warning increments counter and notifies registered callback" {
+    provide { Metal4Ffi, TestMemWarnSyms } {
+        let slot = AtomicSlot.new(0u64)?
+        defer slot.free()
+        set_memory_warning_callback(.None, 0u64)
+        defer set_memory_warning_callback(.None, 0u64)
+
+        let before = memory_warning_count()
+        let c1 = memory_warning()
+        assert c1 == before + 1u64
+        assert memory_warning_count() == c1
+        assert slot.load() == 0u64
+
+        set_memory_warning_callback(.Some(TestMemWarnSyms.cb()), slot.addr())
+        let c2 = memory_warning()
+        assert c2 == c1 + 1u64
+        assert slot.load() == c2
+
+        set_memory_warning_callback(.None, 0u64)
+        let c3 = memory_warning()
+        assert c3 == c2 + 1u64
+        assert slot.load() == c2
+    }
+}

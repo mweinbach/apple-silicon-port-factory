@@ -818,3 +818,169 @@ test "DisplayChanged event decode, restore/minimize handle checks, and GCMouse d
         assert_ok(try gcmouse_stop())
     }
 }
+
+priv fn drain_all_raw_events() needs { WindowAppkitFfi } {
+    loop {
+        match (try poll_raw_events(WIN_EVENT_RING_CAP)) {
+            .Ok(r) => {
+                if r.events.is_empty() {
+                    break
+                }
+            }
+            .Err(_) => break
+        }
+    }
+}
+
+test "external host surface lifecycle, touch/mouse/wheel/key/text input, and keyboard state" {
+    assert std.mem.size_of<RawHostSurface>() == 64u64
+    assert std.mem.size_of<RawKeyboardState>() == 16u64
+
+    provide { WindowAppkitFfi } {
+        detach_surface()
+        keyboard_state(false, false, 0u32)
+        drain_all_raw_events()
+        defer {
+            detach_surface()
+            keyboard_state(false, false, 0u32)
+            drain_all_raw_events()
+        }
+
+        // Detached state: surface-relative pointer events are dropped cleanly.
+        let init_st = host_surface_state()
+        assert !init_st.attached
+        assert init_st.metal_layer == 0u64
+        assert init_st.handle.is_null()
+        touch_event(WIN_TOUCH_BEGAN, 100.0f32, 100.0f32)
+        mouse_button(1u32, true, 100.0f32, 100.0f32)
+        scroll_wheel(100.0f32, 100.0f32, -120i32, 120i32)
+        let .Ok(empty_poll) = try poll_events(32u32) else { assert false; return }
+        assert empty_poll.events.is_empty()
+
+        // Attach external CAMetalLayer pointer and verify Resize + FocusGained.
+        let fake_layer = 0xDEAD_BEEF_CAFE_0000u64
+        attach_surface(fake_layer, 2532u32, 1170u32, 3.0)
+        let st = host_surface_state()
+        assert st.attached
+        assert st.metal_layer == fake_layer
+        assert st.handle.raw() == WIN_HOST_SURFACE_HANDLE
+        assert st.width_px == 2532u32 && st.height_px == 1170u32
+        assert st.scale_num == 3u32 && st.scale_den == 1u32 && st.dpi == 288u32
+        let .Ok(att_ev) = try poll_events(16u32) else { assert false; return }
+        assert att_ev.events.len() == 2u64
+        assert att_ev.events[0].window.raw() == WIN_HOST_SURFACE_HANDLE
+        assert att_ev.events[0].kind == .Resize { width: 2532u32, height: 1170u32 }
+        assert att_ev.events[1].kind == .FocusGained
+
+        // Identical resize emits nothing; changing size and scale emits Resize + DpiChanged.
+        resize_surface(2532u32, 1170u32, 3.0)
+        let .Ok(noop_rs) = try poll_events(16u32) else { assert false; return }
+        assert noop_rs.events.is_empty()
+        resize_surface(2868u32, 1320u32, 2.0)
+        let .Ok(rs_ev) = try poll_events(16u32) else { assert false; return }
+        assert rs_ev.events.len() == 2u64
+        assert rs_ev.events[0].kind == .Resize { width: 2868u32, height: 1320u32 }
+        assert rs_ev.events[1].kind == .DpiChanged { dpi: 192u32, scale_num: 2u32, scale_den: 1u32 }
+
+        // Aspect-fit letterbox mapping (1280x720 inside 2868x1320): center -> (640, 360), left bar -> x=0.
+        set_host_swapchain_size(1280u32, 720u32)
+        mouse_button(1u32, true, 1434.0f32, 660.0f32)
+        mouse_button(1u32, false, 10.0f32, 660.0f32)
+        let .Ok(mb_ev) = try poll_events(16u32) else { assert false; return }
+        assert mb_ev.events.len() == 4u64
+        assert mb_ev.events[1].kind == .MouseButton {
+            button: .Right
+            down: true
+            x: 640i32
+            y: 360i32
+            flags: WIN_EV_BTN_RIGHT | WIN_EV_FLAG_DOWN
+        }
+        assert mb_ev.events[3].kind == .MouseButton {
+            button: .Right
+            down: false
+            x: 0i32
+            y: 360i32
+            flags: 0u32
+        }
+
+        // Clear swapchain override and verify touch began/moved/ended + raw delta (divided by scale=2).
+        set_host_swapchain_size(0u32, 0u32)
+        touch_event(WIN_TOUCH_BEGAN, 100.0f32, 200.0f32)
+        touch_event(WIN_TOUCH_MOVED, 120.0f32, 210.0f32)
+        touch_event(WIN_TOUCH_ENDED, 120.0f32, 210.0f32)
+        let .Ok(t_ev) = try poll_events(16u32) else { assert false; return }
+        assert t_ev.events.len() == 6u64
+        assert t_ev.events[1].kind == .MouseButton {
+            button: .Left
+            down: true
+            x: 100i32
+            y: 200i32
+            flags: WIN_EV_BTN_LEFT | WIN_EV_FLAG_DOWN
+        }
+        assert t_ev.events[2].kind == .MouseRawDelta { dx: 10i32, dy: 5i32 }
+        assert t_ev.events[3].kind == .MouseMove { x: 120i32, y: 210i32, flags: WIN_EV_BTN_LEFT }
+        assert t_ev.events[5].kind == .MouseButton {
+            button: .Left
+            down: false
+            x: 120i32
+            y: 210i32
+            flags: 0u32
+        }
+
+        // Dual-axis scroll wheel emits separate Y and X events so `event_to_win32` preserves both.
+        scroll_wheel(50.0f32, 60.0f32, -240i32, 120i32)
+        let .Ok(w_ev) = try poll_events(16u32) else { assert false; return }
+        assert w_ev.events.len() == 3u64
+        let .Some(wm_v) = event_to_win32(w_ev.events[1]) else { assert false; return }
+        let .Some(wm_h) = event_to_win32(w_ev.events[2]) else { assert false; return }
+        assert wm_v.msg == WM_MOUSEWHEEL
+        assert wm_h.msg == WM_MOUSEHWHEEL
+
+        // Keyboard event with modifier tracking + char + key up.
+        key_event(0x38u16, true, false, 0u16)
+        key_event(0x00u16, true, true, 0x0041u16)
+        key_event(0x00u16, false, false, 0u16)
+        key_event(0x38u16, false, false, 0u16)
+        let .Ok(k_ev) = try poll_events(16u32) else { assert false; return }
+        assert k_ev.events.len() == 5u64
+        assert k_ev.events[1].kind == .KeyDown { keycode: 0x00u16, modifiers: NS_MOD_SHIFT, repeat: true }
+        assert k_ev.events[2].kind == .Char { code_unit: 0x0041u32, modifiers: NS_MOD_SHIFT, repeat: true }
+        assert k_ev.events[3].kind == .KeyUp { keycode: 0x00u16, modifiers: NS_MOD_SHIFT }
+
+        // Text input: ASCII ('a' -> down+char+up), newline -> '\r', BMP 'é', surrogate pair U+1F600.
+        text_input("a\né\u{1F600}")
+        let .Ok(txt_ev) = try poll_events(32u32) else { assert false; return }
+        assert txt_ev.events.len() == 9u64
+        assert txt_ev.events[0].kind == .KeyDown { keycode: 0x00u16, modifiers: 0u64, repeat: false }
+        assert txt_ev.events[1].kind == .Char { code_unit: 0x0061u32, modifiers: 0u64, repeat: false }
+        assert txt_ev.events[2].kind == .KeyUp { keycode: 0x00u16, modifiers: 0u64 }
+        assert txt_ev.events[4].kind == .Char { code_unit: 0x000Du32, modifiers: 0u64, repeat: false }
+        assert txt_ev.events[6].kind == .Char { code_unit: 0x00E9u32, modifiers: 0u64, repeat: false }
+        assert txt_ev.events[7].kind == .Char { code_unit: 0xD83Du32, modifiers: 0u64, repeat: false }
+        assert txt_ev.events[8].kind == .Char { code_unit: 0xDE00u32, modifiers: 0u64, repeat: false }
+
+        // Keyboard presence state zeroes height when software keyboard is hidden.
+        keyboard_state(true, false, 900u32)
+        assert get_keyboard_state() == KeyboardState {
+            hardware_connected: true
+            software_visible: false
+            software_height_px: 0u32
+        }
+        keyboard_state(false, true, 840u32)
+        assert get_keyboard_state() == KeyboardState {
+            hardware_connected: false
+            software_visible: true
+            software_height_px: 840u32
+        }
+
+        // Detach (and null attach) emit FocusLost once and clear handle/layer.
+        attach_surface(0u64, 100u32, 100u32, 1.0)
+        assert !host_surface_state().attached
+        let .Ok(det_ev) = try poll_events(16u32) else { assert false; return }
+        assert det_ev.events.len() == 1u64
+        assert det_ev.events[0].kind == .FocusLost
+        detach_surface()
+        let .Ok(det2_ev) = try poll_events(16u32) else { assert false; return }
+        assert det2_ev.events.is_empty()
+    }
+}

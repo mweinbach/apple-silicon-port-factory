@@ -8,7 +8,7 @@
  * inside `@try` or `@catch`. Zero `dispatch_sync` calls anywhere.
  */
 
-#include "input_macos.h"
+#include "input_macos_internal.h"
 
 #include <math.h>
 #include <stddef.h>
@@ -233,29 +233,53 @@ static void aspf_in_remove_controller(GCController *ctrl) {
 }
 
 static void aspf_in_refresh_controllers(void) {
+    void *drop_c[ASPF_IN_MAX_GAMEPADS];
+    void *drop_h[ASPF_IN_MAX_GAMEPADS * 4u];
+    memset(drop_c, 0, sizeof(drop_c));
+    memset(drop_h, 0, sizeof(drop_h));
     @autoreleasepool {
         NSArray<GCController *> *list = nil;
         GCController *ctrl = nil;
         @try {
             list = [GCController controllers];
-            if (list != nil) {
-                pthread_mutex_lock(&g_in_mu);
-                if (g_in_started != 0u) {
-                    NSUInteger n = [list count];
+            pthread_mutex_lock(&g_in_mu);
+            if (g_in_started != 0u) {
+                NSUInteger n = (list != nil) ? [list count] : 0u;
+                for (uint32_t s = 0u; s < ASPF_IN_MAX_GAMEPADS; ++s) {
+                    void *cur = g_pad_slots[s].controller_cf;
+                    if (cur == NULL) { continue; }
+                    int alive = 0;
                     for (NSUInteger i = 0u; i < n; ++i) {
-                        ctrl = [list objectAtIndex:i];
-                        if (ctrl != nil) {
-                            aspf_in_assign_controller_locked(ctrl);
-                        }
-                        ctrl = nil;
+                        if ((__bridge void *)[list objectAtIndex:i] == cur) { alive = 1; break; }
+                    }
+                    if (!alive) {
+                        drop_c[s] = cur;
+                        g_pad_slots[s].controller_cf = NULL;
+                        aspf_in_detach_haptic_channel(&g_pad_slots[s].left, &drop_h[s * 4u], &drop_h[s * 4u + 1u]);
+                        aspf_in_detach_haptic_channel(&g_pad_slots[s].right, &drop_h[s * 4u + 2u], &drop_h[s * 4u + 3u]);
                     }
                 }
-                pthread_mutex_unlock(&g_in_mu);
+                for (NSUInteger i = 0u; i < n; ++i) {
+                    ctrl = [list objectAtIndex:i];
+                    if (ctrl != nil) { aspf_in_assign_controller_locked(ctrl); }
+                    ctrl = nil;
+                }
             }
-        } @catch (NSException *ex) {
-            (void)ex;
-        }
+            pthread_mutex_unlock(&g_in_mu);
+        } @catch (NSException *ex) { (void)ex; }
     }
+    for (uint32_t s = 0u; s < ASPF_IN_MAX_GAMEPADS; ++s) {
+        aspf_in_release_haptic_refs(drop_h[s * 4u], drop_h[s * 4u + 1u]);
+        aspf_in_release_haptic_refs(drop_h[s * 4u + 2u], drop_h[s * 4u + 3u]);
+        if (drop_c[s] != NULL) { CFRelease(drop_c[s]); }
+    }
+}
+
+ASPF_IN_INTERNAL void aspf_in_priv_tick_controllers(void) {
+    pthread_mutex_lock(&g_in_mu);
+    uint32_t started = g_in_started;
+    pthread_mutex_unlock(&g_in_mu);
+    if (started != 0u) { aspf_in_refresh_controllers(); }
 }
 
 static int32_t aspf_in_drive_haptic_locality(uint32_t slot, int is_right, uint16_t level_u16) {
@@ -1011,6 +1035,9 @@ int32_t aspf_in_gamepad_snapshot(uint32_t slot, AspfInGamepadSnapshot *out) {
     pthread_mutex_lock(&g_in_mu);
     if (g_in_started == 0u) {
         pthread_mutex_unlock(&g_in_mu);
+        if (slot == 0u && aspf_in_priv_apply_virtual_snapshot(out, 0) != 0) {
+            return ASPF_IN_OK;
+        }
         return ASPF_IN_ERR_NOT_STARTED;
     }
     if (g_pad_slots[slot].controller_cf != NULL) {
@@ -1019,6 +1046,9 @@ int32_t aspf_in_gamepad_snapshot(uint32_t slot, AspfInGamepadSnapshot *out) {
     pthread_mutex_unlock(&g_in_mu);
 
     if (ctrl_ref == NULL) {
+        if (slot == 0u) {
+            (void)aspf_in_priv_apply_virtual_snapshot(out, 0);
+        }
         return ASPF_IN_OK;
     }
 
@@ -1129,6 +1159,9 @@ int32_t aspf_in_gamepad_snapshot(uint32_t slot, AspfInGamepadSnapshot *out) {
             rc = ASPF_IN_ERR_OBJC;
         }
     }
+    if (rc == ASPF_IN_OK && slot == 0u) {
+        (void)aspf_in_priv_apply_virtual_snapshot(out, out->connected != 0u ? 1 : 0);
+    }
     return rc;
 }
 
@@ -1139,7 +1172,13 @@ int32_t aspf_in_gamepad_rumble(uint32_t slot, uint16_t left_u16, uint16_t right_
     int32_t rc_l = aspf_in_drive_haptic_locality(slot, 0, left_u16);
     int32_t rc_r = aspf_in_drive_haptic_locality(slot, 1, right_u16);
     if (rc_l != ASPF_IN_OK && rc_r != ASPF_IN_OK) {
+        if (slot == 0u && aspf_in_priv_forward_slot0_rumble(left_u16, right_u16) != 0) {
+            return ASPF_IN_OK;
+        }
         return rc_l;
+    }
+    if (slot == 0u) {
+        aspf_in_priv_on_physical_slot0_rumble();
     }
     return ASPF_IN_OK;
 }
@@ -1390,6 +1429,8 @@ int32_t aspf_in_hid_set_feature_report(uint32_t idx, const uint8_t *buf, uint32_
 #endif /* TARGET_OS_OSX */
 
 #else /* !__APPLE__ */
+
+ASPF_IN_INTERNAL void aspf_in_priv_tick_controllers(void) {}
 
 uint32_t aspf_in_abi_version(void) { return ASPF_IN_ABI_VERSION; }
 int32_t  aspf_in_start(void) { return ASPF_IN_ERR_UNSUPPORTED; }

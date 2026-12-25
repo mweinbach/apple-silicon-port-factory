@@ -112,6 +112,22 @@ typedef struct AspfInHidDeviceInfo {
     uint8_t  container_id_utf8[ASPF_IN_CONTAINER_CAP];
 } AspfInHidDeviceInfo;
 
+/* Host rumble callback (`left`/`right` motor speeds 0..65535) for slot 0 fallback. */
+typedef void (*AspfInRumbleCallback)(uint16_t left_u16, uint16_t right_u16);
+
+/* Virtual slot-0 touch-overlay gamepad snapshot (20 bytes, align 4, zero padding). */
+typedef struct AspfInVirtualGamepad {
+    uint32_t connected;
+    uint32_t packet;
+    uint16_t buttons;
+    uint8_t  left_trigger;
+    uint8_t  right_trigger;
+    int16_t  thumb_lx;
+    int16_t  thumb_ly;
+    int16_t  thumb_rx;
+    int16_t  thumb_ry;
+} AspfInVirtualGamepad;
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(AspfInGamepadSnapshot) == 156u, "AspfInGamepadSnapshot must be 156 bytes");
 _Static_assert(offsetof(AspfInGamepadSnapshot, buttons) == 4u, "buttons offset");
@@ -128,6 +144,11 @@ _Static_assert(offsetof(AspfInHidDeviceInfo, serial_utf8) == 304u, "serial_utf8 
 _Static_assert(offsetof(AspfInHidDeviceInfo, product_utf8) == 432u, "product_utf8 offset");
 _Static_assert(offsetof(AspfInHidDeviceInfo, manufacturer_utf8) == 560u, "manufacturer_utf8 offset");
 _Static_assert(offsetof(AspfInHidDeviceInfo, container_id_utf8) == 688u, "container_id_utf8 offset");
+
+_Static_assert(sizeof(AspfInVirtualGamepad) == 20u, "AspfInVirtualGamepad must be 20 bytes");
+_Static_assert(offsetof(AspfInVirtualGamepad, packet) == 4u, "packet offset");
+_Static_assert(offsetof(AspfInVirtualGamepad, buttons) == 8u, "buttons offset");
+_Static_assert(offsetof(AspfInVirtualGamepad, thumb_lx) == 12u, "thumb_lx offset");
 #endif
 
 uint32_t aspf_in_abi_version(void);
@@ -136,6 +157,19 @@ int32_t  aspf_in_stop(void);
 
 int32_t  aspf_in_gamepad_snapshot(uint32_t slot, AspfInGamepadSnapshot *out);
 int32_t  aspf_in_gamepad_rumble(uint32_t slot, uint16_t left_u16, uint16_t right_u16);
+
+/* Virtual slot-0 gamepad override, host rumble callback, and periodic poll tick. */
+void     aspf_in_set_virtual_gamepad(int32_t connected, uint16_t buttons,
+                                     uint8_t left_trigger, uint8_t right_trigger,
+                                     int16_t thumb_lx, int16_t thumb_ly,
+                                     int16_t thumb_rx, int16_t thumb_ry);
+int32_t  aspf_in_get_virtual_gamepad(AspfInVirtualGamepad *out);
+void     aspf_in_set_rumble_callback(uint64_t cb_raw);
+void     aspf_in_set_rumble_callback_fn(AspfInRumbleCallback cb);
+int32_t  aspf_in_has_rumble_callback(void);
+int32_t  aspf_in_dispatch_host_rumble(uint16_t left_u16, uint16_t right_u16);
+void     aspf_in_tick(void);
+void     aspf_in_start_for_host_surface(void);
 
 uint32_t aspf_in_hid_device_count(void);
 int32_t  aspf_in_hid_device_info(uint32_t idx, AspfInHidDeviceInfo *out_info);

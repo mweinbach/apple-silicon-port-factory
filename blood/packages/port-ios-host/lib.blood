@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-/// Thin C-ABI `@export` facade matching `ios/PortHost/PortHost-Bridging-Header.h`.
+/// Thin C-ABI `@export` facade matching `ios/PortHost/PortHost-Bridging-Header.h`
+/// (23/23 live `port_ios_*` + `port_static_aot_register_desc` bindings).
 ///
 /// Live bindings:
 /// - `port_ios_abi_version` -> `1`
@@ -7,44 +8,47 @@
 /// - `port_ios_set_active` -> `metal_core.lifecycle.set_active(active)`
 /// - `port_ios_drain_gpu` -> `metal_core.lifecycle.drain()`
 /// - `port_ios_set_audio_active` -> `win32_audio.CoreAudioSys.set_session_active(active)`
-/// - `port_ios_request_exit` -> `metal_core.lifecycle.request_shutdown()`
-/// - `port_ios_start_background` -> detached OS thread invoking `port_runner.run_embedded_args`
+/// - `port_ios_request_exit` -> stores `code`, detaches surface, silences rumble, requests shutdown
+/// - `port_ios_start_background` -> initializes log path and spawns `port_runner.run_embedded_args`
 /// - `port_ios_error` / `port_ios_log_path` -> process-lifetime borrowed C strings
+/// - `port_ios_{attach,resize,detach}_surface` -> `win32_window` host-surface hooks
+/// - `port_ios_{touch_event,mouse_button,scroll_wheel,key_event,text_input,keyboard_state}`
+///   -> `win32_window` host-input ring and keyboard-state hooks
+/// - `port_ios_{gamepad_state,set_rumble_callback,tick}` -> `win32_input` virtual slot-0 & rumble hooks
+/// - `port_ios_memory_warning` -> `metal_core` / `win32_d3d12_com` trim + `port_metal4.memory_warning()`
+/// - `port_ios_register_static_aot` -> adapts legacy v6 arguments into `StaticAotModuleDescV7`
+///   and forwards to `port_static_aot_register_desc`
 ///
-/// Honest no-ops (Blood leaf packages do not yet expose UIKit surface/input,
-/// virtual slot-0 gamepad override, rumble callback, or global memory-warning
-/// hooks, and Blood `port-runner` consumes v7 descriptors registered via
-/// `port_static_aot_register_desc` rather than legacy v6 tables):
-/// - `port_ios_attach_surface`, `port_ios_resize_surface`, `port_ios_detach_surface`
-/// - `port_ios_touch_event`, `port_ios_mouse_button`, `port_ios_scroll_wheel`
-/// - `port_ios_key_event`, `port_ios_text_input`, `port_ios_keyboard_state`
-/// - `port_ios_gamepad_state`, `port_ios_set_rumble_callback`, `port_ios_tick`
-/// - `port_ios_memory_warning`, `port_ios_register_static_aot`
-///
-/// Note on static AOT symbols (`_port_static_aot_register_desc` and
-/// `_port_static_aot_host_xfer`): those are already defined with external
-/// visibility in `port-guest-mem` (`guest_mem.c` / `arm64_trampoline.S`). In
-/// `blood 0.0.21`, `--emit staticlib` localizes non-`@export` C/asm symbols
-/// inside `prelink.o`, and `_port_static_aot_host_xfer` preserves `x0..x7` and
-/// `q0..q7` via tail-branching so it cannot be re-expressed as a normal Blood
-/// `@export` function without colliding or clobbering registers; re-exporting
-/// those two symbols requires `blood 0.0.22+` linker-keep support or an
-/// archive-level symbol globalize step when linking `.aot.o` modules.
+/// Note on `_port_static_aot_register_desc` and `_port_static_aot_host_xfer`:
+/// both are defined in `port-guest-mem` (`guest_mem.c` / `arm64_trampoline.S`)
+/// and globalized from `t` to `T` by `scripts/build_ios_staticlibs.sh` after
+/// `blood build --emit staticlib`.
 namespace port_ios_host
 
 priv const PORT_IOS_ABI_VERSION: u32 = 1u32
 priv const BOOT_THREAD_STACK_BYTES: u64 = 8_388_608u64
 priv const CFG_BUF_CAP: u64 = 4096u64
 
-extern service IosHostShim {
+pub extern service IosHostShim {
     fn try_begin_start() -> i32 = "aspf_ios_try_begin_start"
     fn clear_started() = "aspf_ios_clear_started"
+    fn set_exit_code(code: u32) = "aspf_ios_set_exit_code"
+    fn get_exit_code() -> u32 = "aspf_ios_get_exit_code"
+    fn exit_requested() -> i32 = "aspf_ios_exit_requested"
     fn set_error(@ptr buf: [u8], len: u64) = "aspf_ios_set_error"
     fn get_error() -> std.ffi.Ptr<u8> = "aspf_ios_get_error"
+    fn init_log_path(pack_raw: u64) = "aspf_ios_init_log_path"
     fn get_log_path() -> std.ffi.Ptr<u8> = "aspf_ios_get_log_path"
+    fn read_cstr(cstr_raw: u64, @ptr mut out: [u8], cap: u64) -> i64 = "aspf_ios_read_cstr"
     fn clone_cfg(cfg_raw: u64) -> u64 = "aspf_ios_clone_cfg"
     fn cfg_field(pack_raw: u64, field_idx: u32, @ptr mut out: [u8], cap: u64) -> i64 = "aspf_ios_cfg_field"
     fn free_cfg(pack_raw: u64) = "aspf_ios_free_cfg"
+    fn register_static_aot(
+        module_name_raw: u64,
+        code_base: u64,
+        entries_raw: u64,
+        entry_count: u64,
+    ) -> i32 = "aspf_ios_register_static_aot"
     @c_symbol("port_ios_boot_entry") fn boot_entry() -> std.ffi.CFn<fn(u64) -> ()>
 }
 
@@ -102,6 +106,7 @@ priv fn boot_entry(pack_raw: u64) {
         port_runner.StdioOutputSink,
     } {
         defer IosHostShim.clear_started()
+        IosHostShim.init_log_path(pack_raw)
         let argv: Vec<str> = []
         if read_cfg_opt(pack_raw, 2u32) is .Some(manifest) {
             argv.push("--manifest")
@@ -137,7 +142,18 @@ pub fn port_ios_abi_version() -> u32 {
     PORT_IOS_ABI_VERSION
 }
 
+/// Return the exit code stored by the most recent `port_ios_request_exit` call.
+pub fn requested_exit_code() -> u32 needs { IosHostShim } {
+    IosHostShim.get_exit_code()
+}
+
+/// Return `true` after `port_ios_request_exit` has been called for the active run.
+pub fn is_exit_requested() -> bool needs { IosHostShim } {
+    IosHostShim.exit_requested() != 0i32
+}
+
 /// Start the embedded Blood runner on a detached OS thread.
+/// Populates `port_ios_log_path()` before spawning.
 /// Returns `0` if started, `-1` if already started, or `-2` if spawning failed.
 @export("port_ios_start_background")
 pub fn port_ios_start_background(cfg_raw: u64) -> i32 {
@@ -151,6 +167,7 @@ pub fn port_ios_start_background(cfg_raw: u64) -> i32 {
             record_error("port-ios-host: failed to allocate boot config")
             return -2i32
         }
+        IosHostShim.init_log_path(pack_raw)
         let handle = 0u64
         let rc = port_guest_mem.GuestMemSys.thr_spawn(
             mut handle,
@@ -169,7 +186,7 @@ pub fn port_ios_start_background(cfg_raw: u64) -> i32 {
     }
 }
 
-/// Borrowed boot log path for the lifetime of the process (`NULL` until configured).
+/// Borrowed boot log path for the lifetime of the process (`NULL` until started).
 @export("port_ios_log_path")
 pub fn port_ios_log_path() -> std.ffi.Ptr<u8> {
     provide { IosHostShim } { IosHostShim.get_log_path() }
@@ -209,74 +226,182 @@ pub fn port_ios_set_audio_active(active: bool) {
     }
 }
 
-/// Signal the Metal 4 lifecycle gate to shut down and wake blocked submitters.
+/// Record `code`, detach the host surface, silence host rumble, and signal the
+/// Metal 4 lifecycle gate to shut down and wake blocked submitters.
 @export("port_ios_request_exit")
-pub fn port_ios_request_exit(_code: u32) {
-    provide { port_guest_mem.GuestMemSys } { metal_core.lifecycle.request_shutdown() }
+pub fn port_ios_request_exit(code: u32) {
+    provide {
+        IosHostShim,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        port_guest_mem.GuestMemSys,
+    } {
+        IosHostShim.set_exit_code(code)
+        win32_window.detach_surface()
+        let _ = win32_input.dispatch_host_rumble(0u16, 0u16)
+        metal_core.lifecycle.request_shutdown()
+    }
 }
 
-/// Honest no-op until `win32-window` exposes a UIKit host surface attachment hook.
+/// Bind the host `UIView`'s `CAMetalLayer*` and physical drawable dimensions.
 @export("port_ios_attach_surface")
-pub fn port_ios_attach_surface(_metal_layer: u64, _width_px: u32, _height_px: u32, _scale: f64) {}
+pub fn port_ios_attach_surface(metal_layer: u64, width_px: u32, height_px: u32, scale: f64) {
+    provide { win32_window.WindowAppkitFfi, win32_input.InputMacosFfi } {
+        win32_window.attach_surface(metal_layer, width_px, height_px, scale)
+        if metal_layer != 0u64 {
+            win32_input.start_for_host_surface()
+        }
+    }
+}
 
-/// Honest no-op until `win32-window` exposes a UIKit host surface resize hook.
+/// Notify the runtime of a drawable resize / orientation change in physical pixels.
 @export("port_ios_resize_surface")
-pub fn port_ios_resize_surface(_width_px: u32, _height_px: u32, _scale: f64) {}
+pub fn port_ios_resize_surface(width_px: u32, height_px: u32, scale: f64) {
+    provide { win32_window.WindowAppkitFfi } {
+        win32_window.resize_surface(width_px, height_px, scale)
+    }
+}
 
-/// Honest no-op until `win32-window` exposes a UIKit host surface detach hook.
+/// Detach the host `CAMetalLayer*` and stop any active host phone-haptics rumble.
 @export("port_ios_detach_surface")
-pub fn port_ios_detach_surface() {}
+pub fn port_ios_detach_surface() {
+    provide { win32_window.WindowAppkitFfi, win32_input.InputMacosFfi } {
+        win32_window.detach_surface()
+        let _ = win32_input.dispatch_host_rumble(0u16, 0u16)
+    }
+}
 
-/// Honest no-op until `win32-window` exposes a UIKit touch forwarding hook.
+/// Forward a single-finger touch event (`phase`: 0..3) at physical pixel coordinates.
 @export("port_ios_touch_event")
-pub fn port_ios_touch_event(_phase: u32, _x_px: f32, _y_px: f32) {}
+pub fn port_ios_touch_event(phase: u32, x_px: f32, y_px: f32) {
+    provide { win32_window.WindowAppkitFfi } {
+        win32_window.touch_event(phase, x_px, y_px)
+    }
+}
 
-/// Honest no-op until `win32-window` exposes a UIKit mouse-button forwarding hook.
+/// Forward an explicit mouse button press/release (`0`=left, `1`=right, `2`=middle).
 @export("port_ios_mouse_button")
-pub fn port_ios_mouse_button(_button: u32, _down: bool, _x_px: f32, _y_px: f32) {}
+pub fn port_ios_mouse_button(button: u32, down: bool, x_px: f32, y_px: f32) {
+    provide { win32_window.WindowAppkitFfi } {
+        win32_window.mouse_button(button, down, x_px, y_px)
+    }
+}
 
-/// Honest no-op until `win32-window` exposes a UIKit scroll-wheel forwarding hook.
+/// Forward mouse-wheel scroll deltas (Win32 wheel units: +/-120 per notch).
 @export("port_ios_scroll_wheel")
-pub fn port_ios_scroll_wheel(_x_px: f32, _y_px: f32, _delta_y: i32, _delta_x: i32) {}
+pub fn port_ios_scroll_wheel(x_px: f32, y_px: f32, delta_y: i32, delta_x: i32) {
+    provide { win32_window.WindowAppkitFfi } {
+        win32_window.scroll_wheel(x_px, y_px, delta_y, delta_x)
+    }
+}
 
-/// Honest no-op until `win32-window` exposes a UIKit key-event forwarding hook.
+/// Forward a hardware or software keyboard event (`mac_keycode`, down, repeat, UTF-16 char).
 @export("port_ios_key_event")
-priv fn port_ios_key_event(_mac_keycode: u16, _down: bool, _repeat: bool, _utf16_char: u16) {}
+pub fn port_ios_key_event(mac_keycode: u16, down: bool, repeat: bool, utf16_char: u16) {
+    provide { win32_window.WindowAppkitFfi } {
+        win32_window.key_event(mac_keycode, down, repeat, utf16_char)
+    }
+}
 
-/// Honest no-op until `win32-window` exposes a UIKit text-input forwarding hook.
+/// Forward a NUL-terminated UTF-8 text string entered via the native software keyboard.
 @export("port_ios_text_input")
-pub fn port_ios_text_input(_utf8_text: u64) {}
+pub fn port_ios_text_input(utf8_text: u64) {
+    if utf8_text == 0u64 {
+        return
+    }
+    provide { IosHostShim, win32_window.WindowAppkitFfi } {
+        let buf = Vec.zeroed_u8(CFG_BUF_CAP)
+        let n = IosHostShim.read_cstr(utf8_text, mut buf, CFG_BUF_CAP)
+        if n <= 0i64 {
+            return
+        }
+        if (try std.text.from_utf8_slice(buf[0u64..n.cast_unsigned()])) is .Ok(text) {
+            win32_window.text_input(text)
+        }
+    }
+}
 
-/// Honest no-op until `win32-window` exposes a UIKit keyboard-state hook.
+/// Report native iOS hardware and software keyboard presence and height (physical pixels).
 @export("port_ios_keyboard_state")
-priv fn port_ios_keyboard_state(_hardware_connected: bool, _software_visible: bool, _software_height_px: u32) {}
+pub fn port_ios_keyboard_state(
+    hardware_connected: bool,
+    software_visible: bool,
+    software_height_px: u32,
+) {
+    provide { win32_window.WindowAppkitFfi } {
+        win32_window.keyboard_state(hardware_connected, software_visible, software_height_px)
+    }
+}
 
-/// Honest no-op until `win32-input` exposes a virtual slot-0 gamepad override hook.
+/// Push the virtual touch-overlay gamepad state into `win32_input` slot 0.
 @export("port_ios_gamepad_state")
 pub fn port_ios_gamepad_state(
-    _connected: bool,
-    _buttons: u16,
-    _left_trigger: u8,
-    _right_trigger: u8,
-    _thumb_lx: i16,
-    _thumb_ly: i16,
-    _thumb_rx: i16,
-    _thumb_ry: i16,
-) {}
+    connected: bool,
+    buttons: u16,
+    left_trigger: u8,
+    right_trigger: u8,
+    thumb_lx: i16,
+    thumb_ly: i16,
+    thumb_rx: i16,
+    thumb_ry: i16,
+) {
+    provide { win32_input.InputMacosFfi } {
+        win32_input.gamepad_state(
+            connected,
+            buttons,
+            left_trigger,
+            right_trigger,
+            thumb_lx,
+            thumb_ly,
+            thumb_rx,
+            thumb_ry,
+        )
+    }
+}
 
-/// Honest no-op until `win32-input` exposes a slot-0 rumble callback hook.
+/// Register (or clear with `0`) the C-ABI host phone-haptics rumble callback.
 @export("port_ios_set_rumble_callback")
-pub fn port_ios_set_rumble_callback(_cb: u64) {}
+pub fn port_ios_set_rumble_callback(cb: u64) {
+    provide { win32_input.InputMacosFfi } {
+        win32_input.set_rumble_callback(cb)
+    }
+}
 
-/// Honest no-op until `win32-input` exposes a main-thread GameController poll tick.
+/// Periodic main-thread tick polling `GameController` connects/disconnects (20 Hz cap).
 @export("port_ios_tick")
-pub fn port_ios_tick() {}
+pub fn port_ios_tick() {
+    provide { win32_input.InputMacosFfi } {
+        win32_input.tick()
+    }
+}
 
-/// Honest no-op until `port-metal4` / `win32-d3d12-com` expose a global memory-warning hook.
+/// Handle an iOS low-memory warning: evict cached shader libraries, trim the
+/// upload ring if a device is already initialized, flush any initialized PSO
+/// archive via `win32_d3d12_com`, and signal `port_metal4.memory_warning()`.
 @export("port_ios_memory_warning")
-pub fn port_ios_memory_warning() {}
+pub fn port_ios_memory_warning() {
+    provide { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, std.sys.SystemFs } {
+        let _ = metal_core.pipeline.trim_library_cache()
+        if port_guest_mem.GuestMemSys.global_load(metal_core.SLOT_DEVICE_STATE) == 3u64 {
+            if metal_core.device.device() is .Some(dev) {
+                let _ = metal_core.upload.trim_pool(dev)
+            }
+        }
+        let _ = win32_d3d12_com.trim_global_caches()
+        let _ = port_metal4.memory_warning()
+    }
+}
 
-/// Honest no-op: Blood `port-runner` consumes v7 descriptors registered via
-/// `port_static_aot_register_desc` (`StaticAotModuleDescV7`).
+/// Adapt legacy v6 static AOT registration fields into a process-lifetime
+/// `StaticAotModuleDescV7` (136 bytes) and forward to `port_static_aot_register_desc`.
 @export("port_ios_register_static_aot")
-pub fn port_ios_register_static_aot(_module_name: u64, _code_base: u64, _entries: u64, _entry_count: u64) {}
+pub fn port_ios_register_static_aot(
+    module_name: u64,
+    code_base: u64,
+    entries: u64,
+    entry_count: u64,
+) {
+    provide { IosHostShim } {
+        let _ = IosHostShim.register_static_aot(module_name, code_base, entries, entry_count)
+    }
+}

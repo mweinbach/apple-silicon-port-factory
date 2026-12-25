@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Thread-safe external UIKit / host-surface lifecycle and input forwarding
+/// hooks for `win32_window`.
+///
+/// Matches `ios/PortHost/{MetalSurfaceView,KeyboardBridge}.swift` and
+/// `crates/win32-rt/src/macos/uikit.rs`. Strictly decoupled from Metal: the
+/// attached `CAMetalLayer *` is tracked solely as an opaque unretained `u64`.
+namespace win32_window
+
+/// Snapshot of the currently attached external host surface.
+@derive(Copy, Show)
+pub struct HostSurfaceState {
+    pub handle: WindowHandle
+    pub metal_layer: u64
+    pub raw_width_px: u32
+    pub raw_height_px: u32
+    pub width_px: u32
+    pub height_px: u32
+    pub swapchain_w: u32
+    pub swapchain_h: u32
+    pub scale_num: u32
+    pub scale_den: u32
+    pub dpi: u32
+    pub attached: bool
+    pub scale: f64
+}
+
+/// Convert a `RawHostSurface` snapshot into `HostSurfaceState`.
+pub fn HostSurfaceState.from_raw(raw: RawHostSurface) -> HostSurfaceState {
+    HostSurfaceState {
+        handle: WindowHandle.from_raw(raw.handle)
+        metal_layer: raw.metal_layer
+        raw_width_px: raw.raw_width_px
+        raw_height_px: raw.raw_height_px
+        width_px: raw.width_px
+        height_px: raw.height_px
+        swapchain_w: raw.swapchain_w
+        swapchain_h: raw.swapchain_h
+        scale_num: raw.scale_num
+        scale_den: raw.scale_den
+        dpi: raw.dpi
+        attached: raw.attached != 0u32
+        scale: raw.scale
+    }
+}
+
+/// Native host hardware and software keyboard presence snapshot.
+@derive(Copy, Default, Eq, Show)
+pub struct KeyboardState {
+    pub hardware_connected: bool = false
+    pub software_visible: bool = false
+    pub software_height_px: u32 = 0u32
+}
+
+/// Attach an external unretained `CAMetalLayer *` (as `u64`) and physical pixel
+/// dimensions. Passing `metal_layer == 0` detaches any currently attached surface.
+pub fn attach_surface(
+    metal_layer: u64,
+    width_px: u32,
+    height_px: u32,
+    scale: f64,
+) needs { WindowAppkitFfi } {
+    WindowAppkitFfi.host_attach_surface(metal_layer, width_px, height_px, scale)
+}
+
+/// Update the attached host surface dimensions (physical pixels) and scale.
+pub fn resize_surface(
+    width_px: u32,
+    height_px: u32,
+    scale: f64,
+) needs { WindowAppkitFfi } {
+    WindowAppkitFfi.host_resize_surface(width_px, height_px, scale)
+}
+
+/// Detach the external host surface and emit `FocusLost` when previously attached.
+pub fn detach_surface() needs { WindowAppkitFfi } {
+    WindowAppkitFfi.host_detach_surface()
+}
+
+/// Record the active swapchain backbuffer dimensions (in pixels) for aspect-fit
+/// coordinate mapping of touch/mouse input (`0` clears the override).
+pub fn set_host_swapchain_size(width_px: u32, height_px: u32) needs { WindowAppkitFfi } {
+    WindowAppkitFfi.host_set_swapchain_size(width_px, height_px)
+}
+
+/// Query a snapshot of the external host surface state (thread-safe).
+pub fn host_surface_state() -> HostSurfaceState needs { WindowAppkitFfi } {
+    let raw = RawHostSurface.zero()
+    let _ = WindowAppkitFfi.host_surface_state(mut raw)
+    HostSurfaceState.from_raw(raw)
+}
+
+/// Forward a single-finger touch event (`phase`: `WIN_TOUCH_*`, coordinates in
+/// physical surface pixels) into the native mouse/raw-delta event ring.
+pub fn touch_event(phase: u32, x_px: f32, y_px: f32) needs { WindowAppkitFfi } {
+    WindowAppkitFfi.host_touch_event(phase, x_px, y_px)
+}
+
+/// Forward an explicit mouse button press or release (`0`=left, `1`=right,
+/// `2`=middle) at physical surface coordinates into the native event ring.
+pub fn mouse_button(button: u32, down: bool, x_px: f32, y_px: f32) needs { WindowAppkitFfi } {
+    let flag: i32 = if down { 1i32 } else { 0i32 }
+    WindowAppkitFfi.host_mouse_button(button, flag, x_px, y_px)
+}
+
+/// Forward a mouse-wheel scroll delta (Win32 wheel units: +/-120 per notch)
+/// at physical surface coordinates into the native event ring.
+pub fn scroll_wheel(x_px: f32, y_px: f32, delta_y: i32, delta_x: i32) needs { WindowAppkitFfi } {
+    WindowAppkitFfi.host_scroll_wheel(x_px, y_px, delta_y, delta_x)
+}
+
+/// Forward a hardware or software keyboard event (`mac_keycode`, press state,
+/// auto-repeat, optional UTF-16 code unit) into the native event ring.
+pub fn key_event(
+    mac_keycode: u16,
+    down: bool,
+    repeat: bool,
+    utf16_char: u16,
+) needs { WindowAppkitFfi } {
+    let d: i32 = if down { 1i32 } else { 0i32 }
+    let r: i32 = if repeat { 1i32 } else { 0i32 }
+    WindowAppkitFfi.host_key_event(mac_keycode, d, r, utf16_char)
+}
+
+/// Forward UTF-8 text from the native software keyboard into the native event
+/// ring (normalizing `\n` to `\r`, pairing printable ASCII with `KEY_DOWN`/
+/// `KEY_UP`, and emitting UTF-16 `CHAR` events for non-ASCII scalars).
+pub fn text_input(utf8_text: str) needs { WindowAppkitFfi } {
+    if utf8_text.is_empty() {
+        return
+    }
+    let bytes = std.bytes.of_str(utf8_text)
+    let cap = WIN_MAX_TEXT_INPUT_LEN.to_u64()
+    let n = if bytes.len() <= cap { bytes.len() } else { cap }
+    WindowAppkitFfi.host_text_input(bytes, n.to_u32())
+}
+
+/// Record native host hardware and software keyboard presence and height (in
+/// physical pixels; forced to `0` when `software_visible` is `false`).
+pub fn keyboard_state(
+    hardware_connected: bool,
+    software_visible: bool,
+    software_height_px: u32,
+) needs { WindowAppkitFfi } {
+    let hw: i32 = if hardware_connected { 1i32 } else { 0i32 }
+    let sw: i32 = if software_visible { 1i32 } else { 0i32 }
+    WindowAppkitFfi.host_set_keyboard_state(hw, sw, software_height_px)
+}
+
+/// Snapshot the currently recorded native host keyboard state (thread-safe).
+pub fn get_keyboard_state() -> KeyboardState needs { WindowAppkitFfi } {
+    let raw = RawKeyboardState.zero()
+    let _ = WindowAppkitFfi.host_get_keyboard_state(mut raw)
+    KeyboardState {
+        hardware_connected: raw.hardware_connected != 0u32
+        software_visible: raw.software_visible != 0u32
+        software_height_px: raw.software_height_px
+    }
+}

@@ -24,6 +24,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <time.h>
 
 #if TARGET_OS_OSX
 #include <IOKit/IOKitLib.h>
@@ -539,6 +540,54 @@ uint64_t aspf_darwin_available_headroom(void) {
 
 void aspf_darwin_release_malloc_pressure(void) {
     (void)malloc_zone_pressure_relief(NULL, 0);
+}
+
+static _Atomic uint64_t                g_darwin_mem_warn_count = 0ULL;
+static _Atomic uint64_t                g_darwin_mem_warn_last_soft_ns = 0ULL;
+static pthread_mutex_t                 g_darwin_mem_warn_mu = PTHREAD_MUTEX_INITIALIZER;
+static aspf_darwin_memory_warning_cb_t g_darwin_mem_warn_cb = NULL;
+static uint64_t                        g_darwin_mem_warn_ctx = 0ULL;
+
+uint64_t aspf_darwin_memory_warning(void) {
+    uint64_t count = atomic_fetch_add_explicit(&g_darwin_mem_warn_count, 1ULL, memory_order_acq_rel) + 1ULL;
+    uint64_t avail = aspf_darwin_available_headroom();
+    int should_relieve = 1;
+    if (avail >= (1024ULL << 20)) {
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        uint64_t prev = atomic_load_explicit(&g_darwin_mem_warn_last_soft_ns, memory_order_relaxed);
+        if (prev != 0ULL && now >= prev && (now - prev) < 2000000000ULL) {
+            should_relieve = 0;
+        } else {
+            uint64_t next = (now != 0ULL) ? now : 1ULL;
+            if (!atomic_compare_exchange_strong_explicit(
+                    &g_darwin_mem_warn_last_soft_ns, &prev, next,
+                    memory_order_acq_rel, memory_order_relaxed)) {
+                should_relieve = 0;
+            }
+        }
+    }
+    if (should_relieve) {
+        (void)malloc_zone_pressure_relief(NULL, 0);
+    }
+    pthread_mutex_lock(&g_darwin_mem_warn_mu);
+    aspf_darwin_memory_warning_cb_t cb = g_darwin_mem_warn_cb;
+    uint64_t ctx = g_darwin_mem_warn_ctx;
+    pthread_mutex_unlock(&g_darwin_mem_warn_mu);
+    if (cb != NULL) {
+        cb(count, avail, ctx);
+    }
+    return count;
+}
+
+uint64_t aspf_darwin_memory_warning_count(void) {
+    return atomic_load_explicit(&g_darwin_mem_warn_count, memory_order_acquire);
+}
+
+void aspf_darwin_set_memory_warning_callback(aspf_darwin_memory_warning_cb_t cb, uint64_t ctx) {
+    pthread_mutex_lock(&g_darwin_mem_warn_mu);
+    g_darwin_mem_warn_cb = cb;
+    g_darwin_mem_warn_ctx = ctx;
+    pthread_mutex_unlock(&g_darwin_mem_warn_mu);
 }
 
 int32_t aspf_darwin_thermal_state(void) {

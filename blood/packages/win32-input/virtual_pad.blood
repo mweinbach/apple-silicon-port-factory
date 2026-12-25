@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Thread-safe virtual slot-0 touch-overlay gamepad, host rumble callback, and
+/// periodic `GameController` poll tick hooks for `win32_input`.
+///
+/// Mirrors `ios/PortHost/PhoneHaptics.swift` and
+/// `crates/win32-rt/src/misc/xinput1_4.rs`.
+namespace win32_input
+
+/// Update the virtual slot-0 touch-overlay gamepad state. When disconnected
+/// while a non-zero rumble level was active, dispatches `(0, 0)` to any
+/// registered host rumble callback.
+pub fn gamepad_state(
+    connected: bool,
+    buttons: u16,
+    lt: u8,
+    rt: u8,
+    lx: i16,
+    ly: i16,
+    rx: i16,
+    ry: i16,
+) needs { InputMacosFfi } {
+    let conn: i32 = if connected { 1i32 } else { 0i32 }
+    InputMacosFfi.set_virtual_gamepad(conn, buttons, lt, rt, lx, ly, rx, ry)
+}
+
+/// Read back the current virtual slot-0 gamepad and wrapping packet counter,
+/// returning `.None` when disconnected.
+pub fn virtual_gamepad_state() -> Option<(XInputGamepad, u32)> needs { InputMacosFfi } {
+    let raw = RawVirtualGamepad.zero()
+    if InputMacosFfi.get_virtual_gamepad(mut raw) != IN_OK || raw.connected == 0u32 {
+        return .None
+    }
+    let pad = XInputGamepad {
+        buttons: raw.buttons
+        left_trigger: raw.left_trigger
+        right_trigger: raw.right_trigger
+        thumb_lx: raw.thumb_lx
+        thumb_ly: raw.thumb_ly
+        thumb_rx: raw.thumb_rx
+        thumb_ry: raw.thumb_ry
+    }
+    .Some((pad, raw.packet))
+}
+
+/// Register (or clear with `0`) the C-ABI host rumble callback (`void (*)(u16, u16)`)
+/// invoked for slot-0 rumble when no haptic-capable physical controller owns slot 0.
+/// Clearing an active callback invokes it once with `(0, 0)`.
+pub fn set_rumble_callback(cb: u64) needs { InputMacosFfi } {
+    InputMacosFfi.set_rumble_callback(cb)
+}
+
+/// Typed variant of `set_rumble_callback` for Blood callers and unit tests.
+pub fn set_rumble_callback_fn(
+    cb: Option<std.ffi.CFn<fn(u16, u16) -> ()>>,
+) needs { InputMacosFfi } {
+    InputMacosFfi.set_rumble_callback_fn(cb)
+}
+
+/// Return `true` when a host rumble callback is currently registered.
+pub fn has_rumble_callback() -> bool needs { InputMacosFfi } {
+    InputMacosFfi.has_rumble_callback() != 0i32
+}
+
+/// Dispatch `(left, right)` motor speeds directly to the registered host rumble
+/// callback, returning `true` if a callback was installed.
+pub fn dispatch_host_rumble(left: u16, right: u16) -> bool needs { InputMacosFfi } {
+    InputMacosFfi.dispatch_host_rumble(left, right) != 0i32
+}
+
+/// Periodic host poll tick (rate-limited to 20 Hz) refreshing and pruning
+/// connected `GameController` devices once `macos_input_start()` is active.
+pub fn tick() needs { InputMacosFfi } {
+    InputMacosFfi.tick()
+}
+
+/// Start `GameController` monitoring when attaching an iOS host surface
+/// (no-op on macOS so headless macOS runs do not launch `IOHIDManager`).
+pub fn start_for_host_surface() needs { InputMacosFfi } {
+    InputMacosFfi.start_for_host_surface()
+}

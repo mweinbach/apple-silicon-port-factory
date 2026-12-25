@@ -73,9 +73,19 @@ pub const WIN_BTN_MIDDLE: u8 = 2
 pub const WIN_BTN_X1: u8 = 3
 pub const WIN_BTN_X2: u8 = 4
 
+// Touch event phases (`touch_event`, matching `PORT_IOS_TOUCH_*`).
+pub const WIN_TOUCH_BEGAN: u32 = 0
+pub const WIN_TOUCH_MOVED: u32 = 1
+pub const WIN_TOUCH_ENDED: u32 = 2
+pub const WIN_TOUCH_CANCELLED: u32 = 3
+
+/// Reserved opaque handle assigned to an externally attached UIKit/host surface.
+pub const WIN_HOST_SURFACE_HANDLE: u64 = 0x57FF_FFFF_FFFF_FFFF
+
 // Native bridge limits.
 pub const WIN_MAX_DIM: u32 = 65_535
 pub const WIN_MAX_TITLE_LEN: u32 = 4096
+pub const WIN_MAX_TEXT_INPUT_LEN: u32 = 4096
 pub const WIN_MAX_CLIPBOARD_LEN: u32 = 16_777_216
 pub const WIN_MONITOR_NAME_CAP: u64 = 128
 pub const WIN_EVENT_RING_CAP: u32 = 1024
@@ -231,6 +241,62 @@ pub fn WinMonitorInfo.zero() -> WinMonitorInfo {
     }
 }
 
+/// Raw external host-surface snapshot (`AspfWinHostSurface`, 64 B, align 8, zero padding).
+@repr(C, nopad) @derive(Copy, Show)
+pub struct RawHostSurface {
+    pub handle: u64
+    pub metal_layer: u64
+    pub raw_width_px: u32
+    pub raw_height_px: u32
+    pub width_px: u32
+    pub height_px: u32
+    pub swapchain_w: u32
+    pub swapchain_h: u32
+    pub scale_num: u32
+    pub scale_den: u32
+    pub dpi: u32
+    pub attached: u32
+    pub scale: f64
+}
+
+/// Construct a zeroed `RawHostSurface`.
+pub fn RawHostSurface.zero() -> RawHostSurface {
+    RawHostSurface {
+        handle: 0
+        metal_layer: 0
+        raw_width_px: 0
+        raw_height_px: 0
+        width_px: 0
+        height_px: 0
+        swapchain_w: 0
+        swapchain_h: 0
+        scale_num: 1
+        scale_den: 1
+        dpi: 96
+        attached: 0
+        scale: 1.0
+    }
+}
+
+/// Raw host keyboard-state snapshot (`AspfWinKeyboardState`, 16 B, align 4, zero padding).
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct RawKeyboardState {
+    pub hardware_connected: u32
+    pub software_visible: u32
+    pub software_height_px: u32
+    pub reserved: u32
+}
+
+/// Construct a zeroed `RawKeyboardState`.
+pub fn RawKeyboardState.zero() -> RawKeyboardState {
+    RawKeyboardState {
+        hardware_connected: 0
+        software_visible: 0
+        software_height_px: 0
+        reserved: 0
+    }
+}
+
 /// Flat C-ABI service wrapping `native/window_appkit.m`.
 ///
 /// Marked `shareable` because every symbol is safe to invoke from any thread:
@@ -306,4 +372,35 @@ pub shareable extern service WindowAppkitFfi {
     fn gcmouse_stop() -> i32 = "aspf_win_gcmouse_stop"
     fn gcmouse_count() -> u32 = "aspf_win_gcmouse_count"
     fn gcmouse_is_active() -> i32 = "aspf_win_gcmouse_is_active"
+
+    fn host_attach_surface(
+        metal_layer: u64,
+        width_px: u32,
+        height_px: u32,
+        scale: f64,
+    ) = "aspf_win_host_attach_surface"
+    fn host_resize_surface(
+        width_px: u32,
+        height_px: u32,
+        scale: f64,
+    ) = "aspf_win_host_resize_surface"
+    fn host_detach_surface() = "aspf_win_host_detach_surface"
+    fn host_set_swapchain_size(width_px: u32, height_px: u32) = "aspf_win_host_set_swapchain_size"
+    fn host_surface_state(mut out_state: RawHostSurface) -> i32 = "aspf_win_host_surface_state"
+    fn host_touch_event(phase: u32, x_px: f32, y_px: f32) = "aspf_win_host_touch_event"
+    fn host_mouse_button(button: u32, down: i32, x_px: f32, y_px: f32) = "aspf_win_host_mouse_button"
+    fn host_scroll_wheel(x_px: f32, y_px: f32, delta_y: i32, delta_x: i32) = "aspf_win_host_scroll_wheel"
+    fn host_key_event(
+        mac_keycode: u16,
+        down: i32,
+        repeat: i32,
+        utf16_char: u16,
+    ) = "aspf_win_host_key_event"
+    fn host_text_input(@ptr utf8: [u8], len: u32) = "aspf_win_host_text_input"
+    fn host_set_keyboard_state(
+        hardware_connected: i32,
+        software_visible: i32,
+        software_height_px: u32,
+    ) = "aspf_win_host_set_keyboard_state"
+    fn host_get_keyboard_state(mut out_state: RawKeyboardState) -> i32 = "aspf_win_host_get_keyboard_state"
 }

@@ -436,28 +436,52 @@ int32_t aspf_win_monitor_info(uint32_t idx, AspfWinMonitorInfo *out_info) {
 #else /* __APPLE__ && !TARGET_OS_OSX */
 
 uint32_t aspf_win_abi_version(void) { return ASPF_WIN_ABI_VERSION; }
-int32_t  aspf_win_has_gui_session(void) { return 0; }
+int32_t  aspf_win_has_gui_session(void) { return aspf_win_priv_host_is_attached(); }
 int32_t  aspf_win_is_main_thread(void) { return pthread_main_np() != 0 ? 1 : 0; }
 
 int32_t aspf_win_create(const AspfWinDesc *desc, uint64_t *out_handle) {
-    (void)desc;
     if (out_handle != NULL) { *out_handle = 0ULL; }
+    if (desc == NULL || out_handle == NULL) { return ASPF_WIN_ERR_INVALID; }
+    if (aspf_win_priv_host_is_attached() != 0) {
+        *out_handle = ASPF_WIN_HOST_SURFACE_HANDLE;
+        return ASPF_WIN_OK;
+    }
     return ASPF_WIN_ERR_UNSUPPORTED;
 }
-int32_t aspf_win_destroy(uint64_t handle) { (void)handle; return ASPF_WIN_ERR_UNSUPPORTED; }
+int32_t aspf_win_destroy(uint64_t handle) {
+    if (handle == 0ULL) { return ASPF_WIN_ERR_INVALID; }
+    if (handle == ASPF_WIN_HOST_SURFACE_HANDLE && aspf_win_priv_host_is_attached() != 0) {
+        /* UIKit owns the backing CAMetalLayer lifetime; detach comes from host view teardown. */
+        return ASPF_WIN_OK;
+    }
+    return ASPF_WIN_ERR_NOT_FOUND;
+}
+static int32_t aspf_win_ios_check_handle(uint64_t handle) {
+    if (handle == 0ULL) { return ASPF_WIN_ERR_INVALID; }
+    if (aspf_win_priv_host_is_attached() == 0) { return ASPF_WIN_ERR_UNSUPPORTED; }
+    return (handle == ASPF_WIN_HOST_SURFACE_HANDLE) ? ASPF_WIN_OK : ASPF_WIN_ERR_NOT_FOUND;
+}
 int32_t aspf_win_set_title(uint64_t handle, const uint8_t *title_utf8, uint32_t title_len) {
-    (void)handle; (void)title_utf8; (void)title_len; return ASPF_WIN_ERR_UNSUPPORTED;
+    if ((title_len > 0u && title_utf8 == NULL) || title_len > ASPF_WIN_MAX_TITLE_LEN) {
+        return ASPF_WIN_ERR_INVALID;
+    }
+    return aspf_win_ios_check_handle(handle);
 }
 int32_t aspf_win_set_visible(uint64_t handle, int32_t visible) {
-    (void)handle; (void)visible; return ASPF_WIN_ERR_UNSUPPORTED;
+    (void)visible;
+    return aspf_win_ios_check_handle(handle);
 }
-int32_t aspf_win_restore(uint64_t handle) { (void)handle; return ASPF_WIN_ERR_UNSUPPORTED; }
+int32_t aspf_win_restore(uint64_t handle) { return aspf_win_ios_check_handle(handle); }
 int32_t aspf_win_minimize(uint64_t handle) { (void)handle; return ASPF_WIN_ERR_UNSUPPORTED; }
 int32_t aspf_win_set_size(uint64_t handle, uint32_t width, uint32_t height) {
-    (void)handle; (void)width; (void)height; return ASPF_WIN_ERR_UNSUPPORTED;
+    if (width == 0u || height == 0u || width > ASPF_WIN_MAX_DIM || height > ASPF_WIN_MAX_DIM) {
+        return ASPF_WIN_ERR_INVALID;
+    }
+    return aspf_win_ios_check_handle(handle);
 }
 int32_t aspf_win_set_fullscreen(uint64_t handle, int32_t fullscreen) {
-    (void)handle; (void)fullscreen; return ASPF_WIN_ERR_UNSUPPORTED;
+    (void)fullscreen;
+    return aspf_win_ios_check_handle(handle);
 }
 int32_t aspf_win_set_cursor_lock(uint64_t handle, int32_t locked) {
     (void)handle; (void)locked; return ASPF_WIN_ERR_UNSUPPORTED;
@@ -476,23 +500,34 @@ int32_t aspf_win_clipboard_set_utf8(const uint8_t *buf, uint32_t len) {
 }
 int32_t aspf_win_clipboard_clear(void) { return ASPF_WIN_ERR_UNSUPPORTED; }
 int32_t aspf_win_clipboard_has_text(void) { return 0; }
-uint32_t aspf_win_monitor_count(void) { return 0u; }
+uint32_t aspf_win_monitor_count(void) {
+    return (aspf_win_priv_host_is_attached() != 0) ? 1u : 0u;
+}
 int32_t aspf_win_monitor_info(uint32_t idx, AspfWinMonitorInfo *out_info) {
-    (void)idx;
     if (out_info != NULL) { memset(out_info, 0, sizeof(*out_info)); }
-    return ASPF_WIN_ERR_UNSUPPORTED;
+    if (out_info == NULL) { return ASPF_WIN_ERR_INVALID; }
+    if (aspf_win_priv_host_is_attached() == 0) { return ASPF_WIN_ERR_UNSUPPORTED; }
+    if (idx != 0u) { return ASPF_WIN_ERR_NOT_FOUND; }
+    return aspf_win_priv_host_get_monitor_info(out_info);
 }
 int32_t aspf_win_get_metrics(uint64_t handle, AspfWinMetrics *out_metrics) {
-    (void)handle;
     if (out_metrics != NULL) { memset(out_metrics, 0, sizeof(*out_metrics)); }
-    return ASPF_WIN_ERR_UNSUPPORTED;
+    if (out_metrics == NULL || handle == 0ULL) { return ASPF_WIN_ERR_INVALID; }
+    int32_t rc = aspf_win_ios_check_handle(handle);
+    if (rc != ASPF_WIN_OK) { return rc; }
+    return aspf_win_priv_host_get_metrics(out_metrics);
 }
 int32_t aspf_win_metal_layer(uint64_t handle, uint64_t *out_layer_ptr) {
-    (void)handle;
     if (out_layer_ptr != NULL) { *out_layer_ptr = 0ULL; }
-    return ASPF_WIN_ERR_UNSUPPORTED;
+    if (out_layer_ptr == NULL || handle == 0ULL) { return ASPF_WIN_ERR_INVALID; }
+    int32_t rc = aspf_win_ios_check_handle(handle);
+    if (rc != ASPF_WIN_OK) { return rc; }
+    return aspf_win_priv_host_get_metal_layer(out_layer_ptr);
 }
-int32_t aspf_win_pump_events(uint32_t max_events) { (void)max_events; return ASPF_WIN_ERR_UNSUPPORTED; }
+int32_t aspf_win_pump_events(uint32_t max_events) {
+    (void)max_events;
+    return (aspf_win_priv_host_is_attached() != 0) ? ASPF_WIN_OK : ASPF_WIN_ERR_UNSUPPORTED;
+}
 
 #endif /* TARGET_OS_OSX */
 

@@ -119,6 +119,35 @@ pub fn RawHidDeviceInfo.zero() -> RawHidDeviceInfo {
     }
 }
 
+/// Raw virtual slot-0 gamepad snapshot (`AspfInVirtualGamepad`, 20 B, align 4).
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct RawVirtualGamepad {
+    pub connected: u32
+    pub packet: u32
+    pub buttons: u16
+    pub left_trigger: u8
+    pub right_trigger: u8
+    pub thumb_lx: i16
+    pub thumb_ly: i16
+    pub thumb_rx: i16
+    pub thumb_ry: i16
+}
+
+/// Construct a zeroed `RawVirtualGamepad`.
+pub fn RawVirtualGamepad.zero() -> RawVirtualGamepad {
+    RawVirtualGamepad {
+        connected: 0
+        packet: 0
+        buttons: 0
+        left_trigger: 0
+        right_trigger: 0
+        thumb_lx: 0
+        thumb_ly: 0
+        thumb_rx: 0
+        thumb_ry: 0
+    }
+}
+
 /// Thread-safe C-ABI service wrapping `native/input_macos.m`.
 pub shareable extern service InputMacosFfi {
     fn abi_version() -> u32 = "aspf_in_abi_version"
@@ -127,6 +156,26 @@ pub shareable extern service InputMacosFfi {
 
     fn gamepad_snapshot(slot: u32, mut out: RawGamepadSnapshot) -> i32 = "aspf_in_gamepad_snapshot"
     fn gamepad_rumble(slot: u32, left_u16: u16, right_u16: u16) -> i32 = "aspf_in_gamepad_rumble"
+
+    fn set_virtual_gamepad(
+        connected: i32,
+        buttons: u16,
+        left_trigger: u8,
+        right_trigger: u8,
+        thumb_lx: i16,
+        thumb_ly: i16,
+        thumb_rx: i16,
+        thumb_ry: i16,
+    ) = "aspf_in_set_virtual_gamepad"
+    fn get_virtual_gamepad(mut out: RawVirtualGamepad) -> i32 = "aspf_in_get_virtual_gamepad"
+    fn set_rumble_callback(cb_raw: u64) = "aspf_in_set_rumble_callback"
+    fn set_rumble_callback_fn(
+        cb: Option<std.ffi.CFn<fn(u16, u16) -> ()>>,
+    ) = "aspf_in_set_rumble_callback_fn"
+    fn has_rumble_callback() -> i32 = "aspf_in_has_rumble_callback"
+    fn dispatch_host_rumble(left_u16: u16, right_u16: u16) -> i32 = "aspf_in_dispatch_host_rumble"
+    fn tick() = "aspf_in_tick"
+    fn start_for_host_surface() = "aspf_in_start_for_host_surface"
 
     fn hid_device_count() -> u32 = "aspf_in_hid_device_count"
     fn hid_device_info(idx: u32, mut out_info: RawHidDeviceInfo) -> i32 = "aspf_in_hid_device_info"

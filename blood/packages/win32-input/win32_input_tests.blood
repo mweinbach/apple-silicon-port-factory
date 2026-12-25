@@ -1311,3 +1311,81 @@ test "XInput per-DLL ordinals match xinputuap 1_4 1_3 1_2 1_1 and 9_1_0" {
         assert dispatch_export(mut input, DLL_XINPUT1_1, .Ordinal(5), get_args) == .Some(ERROR_SUCCESS.to_u64())
     }
 }
+
+extern service TestInputCbSyms {
+    @c_symbol("aspf_in_test_rumble_cb") fn rumble_cb() -> std.ffi.CFn<fn(u16, u16) -> ()>
+}
+
+@c_fn("aspf_in_test_rumble_cb")
+priv fn test_rumble_cb(left: u16, right: u16) needs { port_guest_mem.GuestMemSys } {
+    let packed = (left.to_u32() << 16u32) | right.to_u32()
+    set_last_error(packed)
+}
+
+test "virtual slot-0 gamepad override, rumble callback routing, and tick" {
+    assert std.mem.size_of<RawVirtualGamepad>() == 20u64
+
+    provide { InputMacosFfi, port_guest_mem.GuestMemSys, TestInputCbSyms } {
+        let saved_err = get_last_error()
+        gamepad_state(false, 0u16, 0u8, 0u8, 0i16, 0i16, 0i16, 0i16)
+        set_rumble_callback(0u64)
+        defer {
+            gamepad_state(false, 0u16, 0u8, 0u8, 0i16, 0i16, 0i16, 0i16)
+            set_rumble_callback(0u64)
+            set_last_error(saved_err)
+        }
+
+        assert virtual_gamepad_state() is .None
+        assert !has_rumble_callback()
+        assert !dispatch_host_rumble(100u16, 200u16)
+
+        // Connect virtual slot-0 gamepad and verify packet bumping + poll_native_gamepad(0).
+        gamepad_state(true, 0x1001u16, 64u8, 255u8, 10000i16, -10000i16, 5000i16, 20000i16)
+        let .Some((pad1, pkt1)) = virtual_gamepad_state() else { assert false; return }
+        assert pad1.buttons == 0x1001u16
+        assert pad1.left_trigger == 64u8 && pad1.right_trigger == 255u8
+        assert pad1.thumb_lx == 10000i16 && pad1.thumb_ly == -10000i16
+        assert pad1.thumb_rx == 5000i16 && pad1.thumb_ry == 20000i16
+
+        // Identical update keeps packet unchanged; changing a field bumps packet.
+        gamepad_state(true, 0x1001u16, 64u8, 255u8, 10000i16, -10000i16, 5000i16, 20000i16)
+        let .Some((_, pkt_same)) = virtual_gamepad_state() else { assert false; return }
+        assert pkt_same == pkt1
+        gamepad_state(true, 0x2000u16, 12u8, 34u8, 1i16, 2i16, 3i16, 4i16)
+        let .Some((pad2, pkt2)) = virtual_gamepad_state() else { assert false; return }
+        assert pkt2 != pkt1 && pad2.buttons == 0x2000u16
+
+        let .Some(snap0) = poll_native_gamepad(0u32) else { assert false; return }
+        assert snap0.connected && snap0.gamepad.buttons == 0x2000u16
+        assert poll_native_gamepad(1u32) is .None
+
+        // Sync into XInputState picks up virtual slot-0 override.
+        let xi = XInputState.new()
+        sync_macos_gamepads(mut xi)
+        assert xi.is_connected(0u32)
+        assert !xi.is_connected(1u32)
+
+        // Register host rumble callback; slot-0 rumble routes to it, disconnect stops it with (0, 0).
+        set_last_error(0xDEAD_BEEFu32)
+        set_rumble_callback_fn(.Some(TestInputCbSyms.rumble_cb()))
+        assert has_rumble_callback()
+        assert apply_native_rumble(0u32, 0x8000u16, 0x4000u16) == IN_OK
+        assert get_last_error() == 0x8000_4000u32
+
+        gamepad_state(false, 0u16, 0u8, 0u8, 0i16, 0i16, 0i16, 0i16)
+        assert virtual_gamepad_state() is .None
+        assert get_last_error() == 0u32
+
+        // Direct dispatch + clearing callback invokes (0, 0) once and unregisters.
+        assert dispatch_host_rumble(0x1234u16, 0x5678u16)
+        assert get_last_error() == 0x1234_5678u32
+        set_rumble_callback(0u64)
+        assert !has_rumble_callback()
+        assert get_last_error() == 0u32
+
+        // Tick before start and repeated back-to-back ticks stay safe and offline.
+        tick()
+        tick()
+        start_for_host_surface()
+    }
+}

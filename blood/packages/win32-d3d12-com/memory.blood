@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean additive memory-pressure trim helpers for `win32_d3d12_com`.
+///
+/// Strictly decoupled from low-level GPU backend packages: delegates GPU
+/// capabilities solely through `d3d12_resources.GpuSys`, `d3d12_extras`, and
+/// `d3d12_pipeline`, and allocates zero process-global or TLS slots.
+namespace win32_d3d12_com
+
+/// Summary returned by `handle_memory_warning`.
+@derive(Copy, Default, Eq, Show)
+pub struct D3d12MemoryTrimStats {
+    pub icb_chunks_freed: u64 = 0
+    pub pso_archive_flushed: bool = false
+}
+
+/// Release idle free pooled indirect-command-buffer chunks on `st` and reset
+/// the tight-poll fence backoff tracker. Active in-flight chunks are left
+/// untouched; call `reclaim_icb_pool` separately once the GPU is idle.
+/// Returns the number of freed ICB chunks.
+pub fn D3d12ComState.trim_for_memory_warning(
+    mut st: D3d12ComState,
+) -> u64 needs { d3d12_resources.GpuSys } {
+    st.fence_poll.reset_all()
+    if std.mem.replace(mut st.icb_pool, .None) is .Some(pool) {
+        let tmp = move pool
+        let freed = tmp.trim()
+        st.icb_pool = .Some(move tmp)
+        return freed
+    }
+    0u64
+}
+
+/// Flush any initialized global Tier-2 pipeline archive cache without lazily
+/// creating a device or archive. Returns `true` when a dirty archive was flushed.
+pub fn trim_global_caches() -> bool needs {
+    d3d12_resources.GpuSys,
+    port_guest_mem.GuestMemSys,
+    std.sys.Fs,
+} {
+    match (try d3d12_pipeline.flush_pso_archive()) {
+        .Ok(.Some(_)) => true
+        _ => false
+    }
+}
+
+/// Trim instance-local idle caches on `st` and flush any initialized global
+/// Tier-2 pipeline archive cache in response to a host memory warning.
+pub fn handle_memory_warning(
+    mut st: D3d12ComState,
+) -> D3d12MemoryTrimStats needs {
+    d3d12_resources.GpuSys,
+    port_guest_mem.GuestMemSys,
+    std.sys.Fs,
+} {
+    let icb_chunks_freed = st.trim_for_memory_warning()
+    let pso_archive_flushed = trim_global_caches()
+    D3d12MemoryTrimStats { icb_chunks_freed, pso_archive_flushed }
+}

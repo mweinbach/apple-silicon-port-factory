@@ -94,9 +94,23 @@ extern "C" {
 #define ASPF_WIN_BTN_X1               3u
 #define ASPF_WIN_BTN_X2               4u
 
+/* Touch phases (`aspf_win_host_touch_event`, matching `PORT_IOS_TOUCH_*`). */
+#define ASPF_WIN_TOUCH_BEGAN          0u
+#define ASPF_WIN_TOUCH_MOVED          1u
+#define ASPF_WIN_TOUCH_ENDED          2u
+#define ASPF_WIN_TOUCH_CANCELLED      3u
+
+/*
+ * Reserved opaque handle for an externally attached UIKit/host `CAMetalLayer`.
+ * Uses retired generation `0xFFFFFFFF` and slot index `0xFFFFFF` (>= 1024) so it
+ * can never collide with any AppKit `NSWindow` handle, `0`, or `UINT64_MAX`.
+ */
+#define ASPF_WIN_HOST_SURFACE_HANDLE  0x57FFFFFFFFFFFFFFULL
+
 /* Bounds enforced by the native bridge. */
 #define ASPF_WIN_MAX_DIM              65535u
 #define ASPF_WIN_MAX_TITLE_LEN        4096u
+#define ASPF_WIN_MAX_TEXT_INPUT_LEN   4096u
 #define ASPF_WIN_MAX_CLIPBOARD_LEN    (16u * 1024u * 1024u)
 #define ASPF_WIN_MONITOR_NAME_CAP     128u
 #define ASPF_WIN_EVENT_RING_CAP       1024u
@@ -181,6 +195,31 @@ typedef struct AspfWinMonitorInfo {
     uint8_t  name_utf8[ASPF_WIN_MONITOR_NAME_CAP];
 } AspfWinMonitorInfo;
 
+/* External host surface snapshot (64 bytes, align 8, zero implicit padding). */
+typedef struct AspfWinHostSurface {
+    uint64_t handle;
+    uint64_t metal_layer;
+    uint32_t raw_width_px;
+    uint32_t raw_height_px;
+    uint32_t width_px;
+    uint32_t height_px;
+    uint32_t swapchain_w;
+    uint32_t swapchain_h;
+    uint32_t scale_num;
+    uint32_t scale_den;
+    uint32_t dpi;
+    uint32_t attached;
+    double   scale;
+} AspfWinHostSurface;
+
+/* Native host hardware/software keyboard presence (16 bytes, align 4, zero padding). */
+typedef struct AspfWinKeyboardState {
+    uint32_t hardware_connected;
+    uint32_t software_visible;
+    uint32_t software_height_px;
+    uint32_t reserved;
+} AspfWinKeyboardState;
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(AspfWinDesc) == 40u, "AspfWinDesc must be 40 bytes");
 _Static_assert(offsetof(AspfWinDesc, width) == 0u, "AspfWinDesc.width offset");
@@ -221,6 +260,16 @@ _Static_assert(offsetof(AspfWinMonitorInfo, scale_num) == 32u, "AspfWinMonitorIn
 _Static_assert(offsetof(AspfWinMonitorInfo, is_primary) == 44u, "AspfWinMonitorInfo.is_primary offset");
 _Static_assert(offsetof(AspfWinMonitorInfo, name_len) == 48u, "AspfWinMonitorInfo.name_len offset");
 _Static_assert(offsetof(AspfWinMonitorInfo, name_utf8) == 52u, "AspfWinMonitorInfo.name_utf8 offset");
+
+_Static_assert(sizeof(AspfWinHostSurface) == 64u, "AspfWinHostSurface must be 64 bytes");
+_Static_assert(offsetof(AspfWinHostSurface, metal_layer) == 8u, "AspfWinHostSurface.metal_layer offset");
+_Static_assert(offsetof(AspfWinHostSurface, raw_width_px) == 16u, "AspfWinHostSurface.raw_width_px offset");
+_Static_assert(offsetof(AspfWinHostSurface, attached) == 52u, "AspfWinHostSurface.attached offset");
+_Static_assert(offsetof(AspfWinHostSurface, scale) == 56u, "AspfWinHostSurface.scale offset");
+
+_Static_assert(sizeof(AspfWinKeyboardState) == 16u, "AspfWinKeyboardState must be 16 bytes");
+_Static_assert(offsetof(AspfWinKeyboardState, software_visible) == 4u, "software_visible offset");
+_Static_assert(offsetof(AspfWinKeyboardState, software_height_px) == 8u, "software_height_px offset");
 #endif
 
 uint32_t aspf_win_abi_version(void);
@@ -279,6 +328,23 @@ int32_t  aspf_win_gcmouse_start(void);
 int32_t  aspf_win_gcmouse_stop(void);
 uint32_t aspf_win_gcmouse_count(void);
 int32_t  aspf_win_gcmouse_is_active(void);
+
+/* External UIKit / host surface and input hooks (thread-safe on iOS and macOS). */
+void     aspf_win_host_attach_surface(uint64_t metal_layer, uint32_t width_px,
+                                      uint32_t height_px, double scale);
+void     aspf_win_host_resize_surface(uint32_t width_px, uint32_t height_px, double scale);
+void     aspf_win_host_detach_surface(void);
+void     aspf_win_host_set_swapchain_size(uint32_t width_px, uint32_t height_px);
+int32_t  aspf_win_host_surface_state(AspfWinHostSurface *out_state);
+void     aspf_win_host_touch_event(uint32_t phase, float x_px, float y_px);
+void     aspf_win_host_mouse_button(uint32_t button, int32_t down, float x_px, float y_px);
+void     aspf_win_host_scroll_wheel(float x_px, float y_px, int32_t delta_y, int32_t delta_x);
+void     aspf_win_host_key_event(uint16_t mac_keycode, int32_t down, int32_t repeat,
+                                 uint16_t utf16_char);
+void     aspf_win_host_text_input(const uint8_t *utf8, uint32_t len);
+void     aspf_win_host_set_keyboard_state(int32_t hardware_connected, int32_t software_visible,
+                                          uint32_t software_height_px);
+int32_t  aspf_win_host_get_keyboard_state(AspfWinKeyboardState *out_state);
 
 #ifdef __cplusplus
 }

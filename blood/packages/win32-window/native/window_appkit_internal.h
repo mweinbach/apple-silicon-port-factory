@@ -39,4 +39,10 @@ ASPF_WIN_INTERNAL void     aspf_win_priv_gcmouse_set_focused_handle(uint64_t han
 ASPF_WIN_INTERNAL void     aspf_win_priv_gcmouse_set_locked_handle(uint64_t handle, int is_locked);
 ASPF_WIN_INTERNAL int32_t  aspf_win_priv_gcmouse_suppresses_nsevent(uint64_t now_ns);
 
+/* External host-surface query helpers (defined in window_host_surface.m). */
+ASPF_WIN_INTERNAL int32_t  aspf_win_priv_host_is_attached(void);
+ASPF_WIN_INTERNAL int32_t  aspf_win_priv_host_get_metrics(AspfWinMetrics *out_metrics);
+ASPF_WIN_INTERNAL int32_t  aspf_win_priv_host_get_metal_layer(uint64_t *out_layer_ptr);
+ASPF_WIN_INTERNAL int32_t  aspf_win_priv_host_get_monitor_info(AspfWinMonitorInfo *out_info);
+
 #endif /* ASPF_WIN32_WINDOW_APPKIT_INTERNAL_H */
