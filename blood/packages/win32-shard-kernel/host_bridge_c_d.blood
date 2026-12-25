@@ -1,0 +1,1235 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveKernel32CHost` (`0x22`) and `WaveKernel32DHost` (`0x23`) layers
+/// backed by `WaveHost` v2 and bounded in-shard sibling-slot sharing.
+namespace win32_shard_kernel
+
+// ---------------------------------------------------------------------------
+// 3. `WaveKernel32CHost` (`win32-kernel32-c`, slot `0x22`)
+// ---------------------------------------------------------------------------
+
+priv layer WaveKernel32CHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_kernel32_c.Kernel32CHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    defer port_wave_abi.shared_table_release(move sh)
+
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wb_probe_subpage(addr, len, write) }
+    fn local_alloc(bytes: u64, zero: bool) -> u64 { wb_local_alloc(if zero { 0x40u32 } else { 0u32 }, bytes) }
+    fn local_free(ptr: u64) -> bool { wb_local_free(ptr) }
+    fn virtual_alloc(addr: u64, size: u64, alloc_type: u32, protect: u32) -> u64 {
+        wb_vm_alloc(addr, size, alloc_type, protect)
+    }
+    fn virtual_free(addr: u64, size: u64, free_type: u32) -> bool { wb_vm_free(addr, size, free_type) }
+    fn current_thread_id() -> u32 { wb_pid_tid().1 }
+
+    fn get_local_time() -> Option<win32_kernel32_c.SystemTime> {
+        let .Some(sc) = wb_alloc_scratch(32u64) else { return .None }
+        defer wb_free_scratch(sc)
+        let a: [u64; 1] = [sc.0]
+        if wb_dispatch_u64("kernel32.dll", "GetLocalTime", a).is_none() { return .None }
+        .Some(win32_kernel32_c.SystemTime {
+            year: port_guest_mem.GuestMemSys.rd_u16(sc.0 + 0u64)
+            month: port_guest_mem.GuestMemSys.rd_u16(sc.0 + 2u64)
+            day_of_week: port_guest_mem.GuestMemSys.rd_u16(sc.0 + 4u64)
+            day: port_guest_mem.GuestMemSys.rd_u16(sc.0 + 6u64)
+            hour: port_guest_mem.GuestMemSys.rd_u16(sc.0 + 8u64)
+            minute: port_guest_mem.GuestMemSys.rd_u16(sc.0 + 10u64)
+            second: port_guest_mem.GuestMemSys.rd_u16(sc.0 + 12u64)
+            milliseconds: port_guest_mem.GuestMemSys.rd_u16(sc.0 + 14u64)
+        })
+    }
+
+    fn computer_name() -> Option<str> { wb_computer_name() }
+    fn valid_callback(addr: u64) -> bool { wb_is_valid_callback(addr) }
+
+    fn call_guest5(fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> Option<u64> {
+        let a: [u64; 5] = [a0, a1, a2, a3, a4]
+        wb_call_guest(fn_va, a)
+    }
+
+    fn is_live_file_handle(handle: u64) -> bool { wb_handle_kind(handle) == 1u64 }
+
+    fn query_file_stamp(handle: u64) -> Result<win32_kernel32_c.FileStamp, i32> {
+        let .Some(sc) = wb_alloc_scratch(32u64) else { return .Err(WB_STATUS_NO_MEMORY) }
+        defer wb_free_scratch(sc)
+        let ta: [u64; 4] = [handle, 0u64, 0u64, sc.0]
+        let (ok_t, err_t) = wb_call_fwd_bool(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 7u64, ta, WB_ERR_INVALID_HANDLE)
+        if !ok_t { return .Err(wb_win32_to_nt_err(err_t)) }
+        let sz = match wb_file_size(handle) {
+            .Ok(v) => v
+            .Err(e) => return .Err(wb_win32_to_nt_err(e))
+        }
+        .Ok(win32_kernel32_c.FileStamp {
+            last_write_time: port_guest_mem.GuestMemSys.rd_u64(sc.0)
+            file_size: sz
+        })
+    }
+
+    fn close_handle(handle: u64) -> bool { wb_close_handle(handle) }
+
+    fn appcompat_epoch() -> u64 {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_kernel32_core.Kernel32CoreState>>(SLOT_KERNEL32_CORE, WB_SIBLING_WAIT_NS) {
+                .Claimed { lease, value } => {
+                    let ep = if value.is_empty() { 0u64 } else { value[0].appcompat_epoch }
+                    tbl.release<Vec<win32_kernel32_core.Kernel32CoreState>>(SLOT_KERNEL32_CORE, move lease, move value)
+                    ep
+                }
+                .Reentrant | .Contended | .Invalid => 0u64
+            }
+        }
+    }
+
+    fn flush_appcompat_epoch() -> u64 {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_kernel32_core.Kernel32CoreState>>(SLOT_KERNEL32_CORE, WB_SIBLING_WAIT_NS) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_kernel32_core.Kernel32CoreState.new()) }
+                    value[0].appcompat_epoch += 1u64
+                    let ep = value[0].appcompat_epoch
+                    tbl.release<Vec<win32_kernel32_core.Kernel32CoreState>>(SLOT_KERNEL32_CORE, move lease, move value)
+                    ep
+                }
+                .Reentrant | .Contended | .Invalid => 0u64
+            }
+        }
+    }
+
+    fn is_temp_dir_bypass(dos_path: str) -> bool {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_kernel32_d.Kernel32DState>>(SLOT_KERNEL32_D, WB_SIBLING_WAIT_NS) {
+                .Claimed { lease, value } => {
+                    let ok = if value.is_empty() { false } else { win32_kernel32_d.is_temp_dir_bypass(value[0], dos_path) }
+                    tbl.release<Vec<win32_kernel32_d.Kernel32DState>>(SLOT_KERNEL32_D, move lease, move value)
+                    ok
+                }
+                .Reentrant | .Contended | .Invalid => false
+            }
+        }
+    }
+
+    fn sdb_has_perm_layer(_path: str) -> bool { false }
+
+    fn has_custom_sdb_exclusion(dos_path: str) -> bool {
+        provide { WaveKernel32DHost(sh.share()) } {
+            win32_kernel32_d.has_custom_sdb_exclusion(dos_path)
+        }
+    }
+
+    fn reg_has_layer_value(hive: u64, subkey: str, value_name: str) -> bool {
+        let .Ok(hk) = wb_reg_open_w(hive, subkey, WB_KEY_READ) else { return false }
+        defer { let _ = wb_reg_close(hk) }
+        wb_reg_query_raw_w(hk, value_name).is_ok()
+    }
+
+    fn reg_get_sz(hive: u64, subkey: str, value_name: str) -> Option<str> {
+        wb_reg_get_sz(hive, subkey, value_name)
+    }
+
+    fn reg_set_sz(hive: u64, subkey: str, value_name: str, value: str) -> u32 {
+        let units = win32_rt_base.utf8_to_utf16_units(value)
+        wb_reg_set_sz_units(hive, subkey, value_name, units.view_of())
+    }
+
+    fn bump_nls_cache_update_count() {}
+    fn console_vdm_dirs_get() -> Option<Vec<u8>> { .None }
+    fn console_vdm_dirs_set(_data: [u8]) -> u32 { WB_ERR_INVALID_PARAMETER }
+    fn console_vdm_dirs_clear_if_attached() {}
+
+    fn default_locale(user: bool) -> u32 {
+        let .Some(sc) = wb_alloc_scratch(16u64) else { return 0x0409u32 }
+        defer wb_free_scratch(sc)
+        let a: [u64; 2] = [if user { 1u64 } else { 0u64 }, sc.0]
+        if wb_dispatch_nt("ntdll.dll", "NtQueryDefaultLocale", a, WB_STATUS_NOT_SUPPORTED) == WB_STATUS_SUCCESS {
+            return port_guest_mem.GuestMemSys.rd_u32(sc.0)
+        }
+        if user {
+            let empty: [u64; 0] = []
+            if wb_dispatch_u64("kernel32.dll", "GetUserDefaultLCID", empty) is .Some(v) && v != 0u64 {
+                return wb_u32_lo(v)
+            }
+        }
+        0x0409u32
+    }
+
+    fn default_ui_language() -> u16 {
+        let .Some(sc) = wb_alloc_scratch(16u64) else { return 0x0409u16 }
+        defer wb_free_scratch(sc)
+        let a: [u64; 1] = [sc.0]
+        if wb_dispatch_nt("ntdll.dll", "NtQueryDefaultUILanguage", a, WB_STATUS_NOT_SUPPORTED) == WB_STATUS_SUCCESS {
+            let lang = port_guest_mem.GuestMemSys.rd_u16(sc.0)
+            if lang != 0u16 { return lang }
+        }
+        0x0409u16
+    }
+
+    fn rtl_get_preferred_ui_languages(scope: u32, flags: u32, num_va: u64, buf_va: u64, size_va: u64) -> i32 {
+        let sym = match scope {
+            0u32 => "RtlGetUserPreferredUILanguages"
+            1u32 => "RtlGetSystemPreferredUILanguages"
+            2u32 => "RtlGetThreadPreferredUILanguages"
+            3u32 => "RtlGetProcessPreferredUILanguages"
+            _ => return WB_STATUS_INVALID_PARAMETER
+        }
+        let a: [u64; 4] = [flags.to_u64(), num_va, buf_va, size_va]
+        wb_dispatch_nt("ntdll.dll", sym, a, WB_STATUS_NOT_SUPPORTED)
+    }
+
+    fn rtl_set_preferred_ui_languages(scope: u32, flags: u32, buf_va: u64, num_va: u64) -> i32 {
+        let sym = match scope {
+            2u32 => "RtlSetThreadPreferredUILanguages"
+            3u32 => "RtlSetProcessPreferredUILanguages"
+            _ => return WB_STATUS_NOT_SUPPORTED
+        }
+        let a: [u64; 3] = [flags.to_u64(), buf_va, num_va]
+        wb_dispatch_nt("ntdll.dll", sym, a, WB_STATUS_NOT_SUPPORTED)
+    }
+
+    fn rtl_nt_status_to_dos_error(status: i32) -> u32 {
+        match wb_ntstatus_to_dos(status, false) {
+            .Some(d) => d
+            .None => provide { win32_kernel32_c.Kernel32CHost.Unavailable } {
+                win32_kernel32_c.Kernel32CHost.rtl_nt_status_to_dos_error(status)
+            }
+        }
+    }
+
+    fn bind_io_completion_callback(_handle: u64, _callback: u64, _flags: u32) -> u32 { WB_ERR_NOT_SUPPORTED }
+
+    fn pipe_endpoint_role(handle: u64) -> win32_kernel32_c.PipeEndpointRole {
+        if wb_handle_kind(handle) == 0u64 { .InvalidHandle } else { .NotSupported }
+    }
+
+    fn process_id_to_session_id(pid: u32) -> Result<u32, u32> {
+        let .Some(sc) = wb_alloc_scratch(16u64) else { return .Err(WB_ERR_NOT_ENOUGH_MEMORY) }
+        defer wb_free_scratch(sc)
+        let a: [u64; 2] = [pid.to_u64(), sc.0]
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = wb_dispatch("kernel32.dll", "ProcessIdToSessionId", a, mut rep)
+        if rc != port_wave_abi.WAVE_HOST_OK { return .Err(WB_ERR_NOT_SUPPORTED) }
+        if rep.r0 == 0u64 { return .Err(wb_last_err_or(WB_ERR_INVALID_PARAMETER)) }
+        .Ok(port_guest_mem.GuestMemSys.rd_u32(sc.0))
+    }
+
+    fn pipe_connect_client(_norm_name: str, orig_name: str, access: u32) -> Result<u64, u32> {
+        match wb_open_file_w(orig_name, access, 0u32, 0u64, 3u32, 0u32, 0u64) {
+            .Ok((h, _)) => .Ok(h)
+            .Err(e) => .Err(e)
+        }
+    }
+
+    fn pipe_wait_named(name_w_va: u64, timeout: u32) -> Result<(), u32> {
+        let a: [u64; 2] = [name_w_va, timeout.to_u64()]
+        let (ok, err) = wb_call_fwd_bool(port_wave_abi.WAVE_OP_VFS_DEVICE_IO, 8u64, a, WB_ERR_NOT_SUPPORTED)
+        if ok { .Ok(()) } else { .Err(err) }
+    }
+
+    fn pipe_set_read_mode_message(pipe: u64) -> Result<(), u32> {
+        let .Some(sc) = wb_alloc_scratch(16u64) else { return .Err(WB_ERR_NOT_ENOUGH_MEMORY) }
+        defer wb_free_scratch(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 2u32) // PIPE_READMODE_MESSAGE
+        let a: [u64; 4] = [pipe, sc.0, 0u64, 0u64]
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = wb_dispatch("kernel32.dll", "SetNamedPipeHandleState", a, mut rep)
+        if rc != port_wave_abi.WAVE_HOST_OK { return .Err(WB_ERR_NOT_SUPPORTED) }
+        if rep.r0 == 0u64 { .Err(wb_last_err_or(WB_ERR_INVALID_HANDLE)) } else { .Ok(()) }
+    }
+
+    fn pipe_transact(pipe: u64, in_va: u64, in_size: u32, out_va: u64, out_size: u32, count_va: u64) -> Result<(), u32> {
+        let a: [u64; 7] = [pipe, in_va, in_size.to_u64(), out_va, out_size.to_u64(), count_va, 0u64]
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = wb_dispatch("kernel32.dll", "TransactNamedPipe", a, mut rep)
+        if rc != port_wave_abi.WAVE_HOST_OK { return .Err(WB_ERR_NOT_SUPPORTED) }
+        if rep.r0 == 0u64 { .Err(wb_last_err_or(WB_ERR_NOT_SUPPORTED)) } else { .Ok(()) }
+    }
+
+    // No `libicucore` opcodes exist in the frozen 184-opcode `WaveHost` v2 spec.
+    fn icu_available() -> bool { false }
+    fn icu_char_category(_cp: u32) -> Option<i8> { .None }
+    fn icu_char_info(_unit: u16) -> Option<win32_kernel32_c.IcuCharInfo> { .None }
+    fn icu_char_name(_cp: u32) -> Option<str> { .None }
+    fn icu_nfd_decompose_unit(_unit: u16) -> Option<Vec<u16>> { .None }
+    fn icu_compose_pair(_a: u16, _b: u16) -> Option<i32> { .None }
+    fn icu_case_fold(_icu_locale: str, _src: [u16]) -> Option<Vec<u16>> { .None }
+    fn icu_strip_diacritics(_icu_locale: str, _src: [u16], _linguistic_only: bool) -> Option<Vec<u16>> { .None }
+    fn icu_transliterate(_id: str, _src: [u16]) -> Option<Vec<u16>> { .None }
+    fn icu_collator_version() -> Option<u32> { .None }
+    fn icu_collator_has_actual_keyword(_icu_id: str) -> bool { false }
+    fn icu_strcoll(_icu_locale: str, _lhs: [u16], _rhs: [u16], _flags: u32) -> Option<i32> { .None }
+    fn icu_search(_icu_locale: str, _needle: [u16], _haystack: [u16], _flags: u32, _reverse: bool, _overlap: bool) -> Option<Vec<(i32, i32)>> { .None }
+    fn icu_locale_for_lcid(_lcid: u32) -> Option<str> { .None }
+    fn icu_to_language_tag(_icu_id: str) -> Option<str> { .None }
+    fn icu_for_language_tag(_tag: str) -> Option<(str, u32)> { .None }
+    fn icu_available_locales() -> Vec<(str, str)> { [] }
+    fn icu_locale_parts(_icu_id: str) -> Option<(str, str, str)> { .None }
+    fn icu_display_name(_icu_id: str, _in_locale: str) -> Option<str> { .None }
+    fn icu_display_language(_icu_id: str, _in_locale: str) -> Option<str> { .None }
+    fn icu_display_country(_icu_id: str, _in_locale: str) -> Option<str> { .None }
+    fn icu_iso3_language(_icu_id: str) -> Option<str> { .None }
+    fn icu_iso3_country(_icu_id: str) -> Option<str> { .None }
+    fn icu_measurement_is_us(_icu_id: str) -> Option<bool> { .None }
+    fn icu_is_rtl(_icu_id: str) -> Option<bool> { .None }
+    fn icu_num_symbol(_icu_id: str, _style: i32, _sym: i32) -> Option<str> { .None }
+    fn icu_num_attr(_icu_id: str, _style: i32, _attr: i32) -> Option<i32> { .None }
+    fn icu_num_pattern(_icu_id: str, _style: i32) -> Option<str> { .None }
+    fn icu_date_pattern(_date_icu_id: str, _tstyle: i32, _dstyle: i32) -> Option<str> { .None }
+    fn icu_best_date_pattern(_date_icu_id: str, _skeleton: str) -> Option<str> { .None }
+    fn icu_date_symbol(_date_icu_id: str, _sym_type: i32, _idx: i32) -> Option<str> { .None }
+    fn icu_cal_attr(_icu_id: str, _attr: i32) -> Option<i32> { .None }
+    fn icu_currency_name(_icu_id: str, _in_locale: str) -> Option<str> { .None }
+    fn icu_ucnv_max_char_size(_cp_name: str) -> Option<u32> { .None }
+    fn icu_ucnv_load_sbcs(_cp_name: str) -> Option<Vec<u16>> { .None }
+    fn icu_ucnv_to_u16_single(_cp_name: str, _bytes: [u8]) -> Option<u16> { .None }
+}
+
+// ---------------------------------------------------------------------------
+// 4. `WaveKernel32DHost` (`win32-kernel32-d`, slot `0x23`)
+// ---------------------------------------------------------------------------
+
+priv fn wb_nt_query_buf(
+    op: u32,
+    subop: u64,
+    handle: u64,
+    has_handle: bool,
+    class: u32,
+    in_data: [u8],
+    init_len: u32,
+) -> win32_kernel32_d.NtQueryResult needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let cap = std.num.max(std.num.max(init_len.to_u64(), in_data.len()), 64u64)
+    let tries: u32 = 0u32
+    while tries < 2u32 {
+        let .Some(sc) = wb_alloc_scratch(cap + 16u64) else {
+            return win32_kernel32_d.NtQueryResult { status: WB_STATUS_NO_MEMORY, data: [], returned_len: 0u32 }
+        }
+        defer wb_free_scratch(sc)
+        if !in_data.is_empty() && (try port_guest_mem.write_from(sc.0, in_data)).is_err() {
+            return win32_kernel32_d.NtQueryResult { status: WB_STATUS_ACCESS_VIOLATION, data: [], returned_len: 0u32 }
+        }
+        let ret_va = sc.0 + cap
+        port_guest_mem.GuestMemSys.wr_u32(ret_va, 0u32)
+        let st = if has_handle {
+            let a: [u64; 5] = [handle, class.to_u64(), sc.0, cap, ret_va]
+            match wb_call_fwd_u64(op, subop, a) {
+                .Some(v) => wb_i32_lo(v)
+                .None => WB_STATUS_NOT_IMPLEMENTED
+            }
+        } else {
+            let a: [u64; 4] = [class.to_u64(), sc.0, cap, ret_va]
+            match wb_call_fwd_u64(op, subop, a) {
+                .Some(v) => wb_i32_lo(v)
+                .None => WB_STATUS_NOT_IMPLEMENTED
+            }
+        }
+        let ret_len = port_guest_mem.GuestMemSys.rd_u32(ret_va)
+        if !has_handle && (st == WB_STATUS_INFO_LENGTH_MISMATCH || st == WB_STATUS_BUFFER_TOO_SMALL) {
+            let need = ret_len.to_u64()
+            if need > cap && need <= WB_MAX_SAFE_IO {
+                cap = need
+                tries += 1u32
+                continue
+            }
+        }
+        let copy_n = if st == WB_STATUS_SUCCESS {
+            let used = if ret_len > 0u32 { std.num.min(ret_len.to_u64(), cap) } else { cap }
+            used
+        } else {
+            0u64
+        }
+        return win32_kernel32_d.NtQueryResult {
+            status: st
+            data: wb_read_scratch_bytes(sc.0, copy_n)
+            returned_len: if st == WB_STATUS_SUCCESS && ret_len == 0u32 { copy_n.to_u32() } else { ret_len }
+        }
+    }
+    win32_kernel32_d.NtQueryResult { status: WB_STATUS_BUFFER_TOO_SMALL, data: [], returned_len: 0u32 }
+}
+
+priv fn wb_create_sync_obj(
+    op: u32,
+    inherit: bool,
+    name: Option<str>,
+    has_counts: bool,
+    initial: i32,
+    max_count: i32,
+    flags: u32,
+    access: u32,
+) -> Result<(u64, u32), u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(sc) = wb_alloc_scratch(8256u64) else { return .Err(WB_ERR_NOT_ENOUGH_MEMORY) }
+    defer wb_free_scratch(sc)
+    let sa_va = if inherit { wb_stage_sec_attr(sc.0, true); sc.0 } else { 0u64 }
+    let name_va = match name {
+        .Some(nm) => {
+            if wb_stage_utf16z(sc.0 + 32u64, 8192u64, nm).is_none() { return .Err(WB_ERR_INVALID_PARAMETER) }
+            sc.0 + 32u64
+        }
+        .None => 0u64
+    }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = if has_counts {
+        let a: [u64; 6] = [
+            sa_va, initial.cast_unsigned().to_u64(), max_count.cast_unsigned().to_u64(),
+            name_va, flags.to_u64(), access.to_u64(),
+        ]
+        wb_call_fwd(op, 0u64, a, mut rep)
+    } else {
+        let a: [u64; 4] = [sa_va, name_va, flags.to_u64(), access.to_u64()]
+        wb_call_fwd(op, 0u64, a, mut rep)
+    }
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(WB_ERR_CALL_NOT_IMPLEMENTED) }
+    if rep.r0 == 0u64 { return .Err(wb_last_err_or(WB_ERR_INVALID_PARAMETER)) }
+    .Ok((rep.r0, if rep.win32_err == WB_ERR_ALREADY_EXISTS { WB_ERR_ALREADY_EXISTS } else { WB_ERR_SUCCESS }))
+}
+
+priv fn wb_mb_wc(cp: u32, bytes: [u8]) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if bytes.is_empty() { return .Some([]) }
+    let max_u16 = bytes.len() * 2u64 + 4u64
+    let .Some(sc) = wb_alloc_scratch(bytes.len() + max_u16 * 2u64) else { return .None }
+    defer wb_free_scratch(sc)
+    if (try port_guest_mem.write_from(sc.0, bytes)).is_err() { return .None }
+    let dst_va = sc.0 + bytes.len()
+    let a: [u64; 6] = [cp.to_u64(), 0u64, sc.0, bytes.len(), dst_va, max_u16]
+    let n = wb_call_fwd_u64(port_wave_abi.WAVE_OP_LOCALE_CONVERT, 0u64, a) ?? 0u64
+    if n == 0u64 || n > max_u16 { return .None }
+    let out: Vec<u16> = Vec.with_capacity(n)
+    for i in 0u64..n { out.push(port_guest_mem.GuestMemSys.rd_u16(dst_va + i * 2u64)) }
+    .Some(move out)
+}
+
+priv fn wb_wc_mb(cp: u32, units: [u16]) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if units.is_empty() { return .Some([]) }
+    let src_bytes = units.len() * 2u64
+    let max_out = units.len() * 4u64 + 4u64
+    let .Some(sc) = wb_alloc_scratch(src_bytes + max_out + 8u64) else { return .None }
+    defer wb_free_scratch(sc)
+    if wb_stage_units_z(sc.0, src_bytes + 4u64, units).is_none() { return .None }
+    let dst_va = sc.0 + src_bytes + 4u64
+    let a: [u64; 8] = [cp.to_u64(), 0u64, sc.0, units.len(), dst_va, max_out, 0u64, 0u64]
+    let n = wb_call_fwd_u64(port_wave_abi.WAVE_OP_LOCALE_CONVERT, 1u64, a) ?? 0u64
+    if n == 0u64 || n > max_out { return .None }
+    .Some(wb_read_scratch_bytes(dst_va, n))
+}
+
+priv layer WaveKernel32DHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_kernel32_d.Kernel32DHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    defer port_wave_abi.shared_table_release(move sh)
+
+    fn check_memory(addr: u64, len: u64, write: bool) -> Option<bool> {
+        .Some(wb_probe_subpage(addr, len, write))
+    }
+
+    fn read_process_memory(process: u64, base_va: u64, buf_va: u64, size: u64, read_va: u64) -> i32 {
+        let pc = wb_check_process_handle(process)
+        if pc != WB_ERR_SUCCESS {
+            win32_rt_base.tls_set_last_error(pc)
+            return 0i32
+        }
+        if size == 0u64 {
+            if read_va != 0u64 && wb_probe_subpage(read_va, 8u64, true) {
+                port_guest_mem.GuestMemSys.wr_u64(read_va, 0u64)
+            }
+            return 1i32
+        }
+        let .Some(bytes) = wb_safe_read_subpage(base_va, size) else {
+            win32_rt_base.tls_set_last_error(WB_ERR_NOACCESS)
+            return 0i32
+        }
+        if !wb_probe_subpage(buf_va, size, true) || (try port_guest_mem.write_from(buf_va, bytes.view_of())).is_err() {
+            win32_rt_base.tls_set_last_error(WB_ERR_NOACCESS)
+            return 0i32
+        }
+        if read_va != 0u64 && wb_probe_subpage(read_va, 8u64, true) {
+            port_guest_mem.GuestMemSys.wr_u64(read_va, size)
+        }
+        1i32
+    }
+
+    fn read_current_image_slice(base_va: u64, offset: u64, len: u64) -> Option<Vec<u8>> {
+        let .Ok(addr) = try std.u64.checked_add(base_va, offset) else { return .None }
+        wb_safe_read_subpage(addr, len)
+    }
+
+    fn process_heap_alloc(size: u64, zero: bool) -> u64 { wb_heap_alloc(size, zero) }
+    fn process_heap_free(ptr: u64) { let _ = wb_heap_free(ptr) }
+    fn sha256(data: [u8]) -> Option<Vec<u8>> { wb_sha256(data) }
+    fn now_filetime() -> u64 { wb_utc_filetime() }
+    fn monotonic_ns() -> u64 { wb_mono_ns() }
+    fn physical_memory_bytes() -> u64 { wb_sys_summary().1 }
+    fn valid_callback(addr: u64) -> Option<bool> { .Some(wb_is_valid_callback(addr)) }
+
+    fn call_guest3(fp: u64, a0: u64, a1: u64, a2: u64) -> Option<u64> {
+        let a: [u64; 3] = [a0, a1, a2]
+        wb_call_guest(fp, a)
+    }
+
+    fn guest_caller_rip() -> Option<u64> { .None }
+    fn current_pid() -> u32 { wb_pid_tid().0 }
+    fn current_tid() -> u32 { wb_pid_tid().1 }
+    fn num_cpus() -> u32 { std.num.max(wb_sys_summary().0, 1u32) }
+    fn is_self_process(handle: u64) -> bool { wb_is_self_process(handle) }
+    fn is_child_process(handle: u64) -> bool { wb_is_child_process(handle) }
+
+    fn classify_process_handle(handle: u64) -> win32_kernel32_d.ProcessHandleKind {
+        let (kind, pid) = wb_probe_process_handle(handle)
+        match kind {
+            1u32 => .SelfProcess
+            2u32 => .ChildProcess(pid)
+            3u32 => .AccessDenied
+            _ => .Invalid
+        }
+    }
+
+    fn child_process_image(_handle: u64) -> Option<str> { .None }
+    fn find_child_pid_exists(_pid: u32) -> bool { false }
+
+    fn guest_process_ids() -> Option<Vec<u32>> {
+        let sa: [u64; 2] = [2u64, 0u64]
+        let snap = wb_call_fwd_u64(port_wave_abi.WAVE_OP_PROCESS_OP, 8u64, sa) ?? WB_INVALID_HANDLE
+        if snap == WB_INVALID_HANDLE || snap == 0u64 { return .Some([wb_pid_tid().0]) }
+        defer { let _ = wb_close_handle(snap) }
+        let .Some(sc) = wb_alloc_scratch(1024u64) else { return .None }
+        defer wb_free_scratch(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 568u32)
+        let out: Vec<u32> = []
+        let fa: [u64; 2] = [snap, sc.0]
+        if (wb_call_fwd_u64(port_wave_abi.WAVE_OP_PROCESS_OP, 11u64, fa) ?? 0u64) != 0u64 {
+            let guard: u64 = 0u64
+            while guard < 1024u64 {
+                out.push(port_guest_mem.GuestMemSys.rd_u32(sc.0 + 8u64))
+                guard += 1u64
+                if (wb_call_fwd_u64(port_wave_abi.WAVE_OP_PROCESS_OP, 12u64, fa) ?? 0u64) == 0u64 { break }
+            }
+        }
+        .Some(move out)
+    }
+
+    fn live_thread_ids() -> Option<Vec<u32>> {
+        let sa: [u64; 2] = [4u64, 0u64]
+        let snap = wb_call_fwd_u64(port_wave_abi.WAVE_OP_PROCESS_OP, 8u64, sa) ?? WB_INVALID_HANDLE
+        if snap == WB_INVALID_HANDLE || snap == 0u64 { return .None }
+        defer { let _ = wb_close_handle(snap) }
+        let .Some(sc) = wb_alloc_scratch(64u64) else { return .None }
+        defer wb_free_scratch(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 28u32)
+        let out: Vec<u32> = []
+        let fa: [u64; 2] = [snap, sc.0]
+        if (wb_call_fwd_u64(port_wave_abi.WAVE_OP_PROCESS_OP, 15u64, fa) ?? 0u64) != 0u64 {
+            let guard: u64 = 0u64
+            while guard < 4096u64 {
+                out.push(port_guest_mem.GuestMemSys.rd_u32(sc.0 + 8u64))
+                guard += 1u64
+                if (wb_call_fwd_u64(port_wave_abi.WAVE_OP_PROCESS_OP, 16u64, fa) ?? 0u64) == 0u64 { break }
+            }
+        }
+        .Some(move out)
+    }
+
+    fn live_handle_count() -> Option<u32> { .None }
+    fn process_exe_path() -> Option<str> { wb_exe_path() }
+
+    fn main_image_info() -> Option<win32_kernel32_d.MainImageInfo> {
+        match wb_get_module_by_name("") {
+            .Some((base_va, image_size, _)) => .Some(win32_kernel32_d.MainImageInfo { base_va, image_size })
+            .None => .None
+        }
+    }
+
+    fn process_priority_class() -> u32 {
+        let a: [u64; 1] = [WB_CURRENT_PROCESS]
+        let v = wb_u32_lo(wb_call_fwd_u64(port_wave_abi.WAVE_OP_PROCESS_OP, 9u64, a) ?? 0u64)
+        if v == 0u32 { 0x20u32 } else { v }
+    }
+
+    fn process_affinity_mask() -> u64 {
+        let .Some(sc) = wb_alloc_scratch(32u64) else { return 1u64 }
+        defer wb_free_scratch(sc)
+        let a: [u64; 3] = [WB_CURRENT_PROCESS, sc.0, sc.0 + 8u64]
+        if (wb_dispatch_u64("kernel32.dll", "GetProcessAffinityMask", a) ?? 0u64) != 0u64 {
+            let m = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+            if m != 0u64 { return m }
+        }
+        1u64
+    }
+
+    fn open_process(access: u32, inherit: bool, pid: u32) -> win32_kernel32_d.HandleResult {
+        let a: [u64; 3] = [access.to_u64(), if inherit { 1u64 } else { 0u64 }, pid.to_u64()]
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = wb_call_fwd(port_wave_abi.WAVE_OP_PROCESS_OP, 0u64, a, mut rep)
+        if rc != port_wave_abi.WAVE_HOST_OK { return .Err(WB_ERR_ACCESS_DENIED) }
+        if rep.r0 == 0u64 { .Err(wb_last_err_or(WB_ERR_ACCESS_DENIED)) } else { .Ok(rep.r0) }
+    }
+
+    fn close_host_handle(handle: u64) -> bool { wb_close_handle(handle) }
+    fn alloc_opaque_handle(_kind: u32) -> Option<u64> { .None }
+
+    fn handle_device_kind(handle: u64) -> win32_kernel32_d.HandleDeviceKind {
+        let saved = win32_rt_base.tls_get_last_error()
+        defer win32_rt_base.tls_set_last_error(saved)
+        win32_rt_base.tls_set_last_error(0u32)
+        let a: [u64; 1] = [handle]
+        let ft = wb_u32_lo(wb_call_fwd_u64(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 12u64, a) ?? 0u64)
+        match ft {
+            1u32 => .RegularFile
+            2u32 | 3u32 => .DeviceOrConsole
+            _ => if win32_rt_base.tls_get_last_error() == 0u32 && handle != 0u64 { .DeviceOrConsole } else { .Invalid }
+        }
+    }
+
+    fn are_file_apis_ansi() -> bool {
+        let empty: [u64; 0] = []
+        match wb_dispatch_u64("kernel32.dll", "AreFileApisANSI", empty) {
+            .Some(v) => v != 0u64
+            .None => true
+        }
+    }
+
+    fn get_error_mode() -> u32 {
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_ERROR_MODE_GET_SET)
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK { wb_u32_lo(rep.r0) } else { 0u32 }
+    }
+
+    fn encode_pointer(ptr: u64) -> Option<u64> {
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_ENCODE_DECODE_POINTER)
+        req.subop = 0u64
+        req.a0 = ptr
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK { .Some(rep.r0) } else { .None }
+    }
+
+    fn decode_pointer(ptr: u64) -> Option<u64> {
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_ENCODE_DECODE_POINTER)
+        req.subop = 1u64
+        req.a0 = ptr
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK { .Some(rep.r0) } else { .None }
+    }
+
+    // `dispatch_body_kernel32_d` propagates `DispatchOutcome.Exit` via `WaveCallReply`.
+    fn exit_process(_code: u32) {}
+    fn fail_fast_exit(_code: u32) {}
+    fn exit_thread(_code: u32) {}
+
+    fn env_get(name: str) -> Option<str> { wb_get_env_tristate(name) ?? .None }
+
+    fn set_current_env(vars: Vec<win32_kernel32_d.EnvPair>) -> Result<(), u32> {
+        let empty_in: [u8; 0] = []
+        let empty_out: [u8; 0] = []
+        if wb_call_bytes_out(port_wave_abi.WAVE_OP_ENV_GET, 7u64, 0u64, empty_in, 4096u64, 262_144u64) is .Ok(dump) {
+            let start: u64 = 0u64
+            let i: u64 = 0u64
+            while i < dump.len() {
+                if dump[i] == 0u8 {
+                    if i == start { break }
+                    let eq = start
+                    while eq < i && dump[eq] != 61u8 { eq += 1u64 }
+                    if eq > start {
+                        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_ENV_SET)
+                        req.subop = 2u64
+                        req.flags = 1u16
+                        let rep = port_wave_abi.WaveHostRep.zero()
+                        let _ = port_wave_abi.host_call_bufs(mut req, mut rep, dump.view_of()[start..eq], mut empty_out)
+                    }
+                    start = i + 1u64
+                }
+                i += 1u64
+            }
+        }
+        for pair in vars {
+            let b = std.bytes.Bytes.with_capacity(pair.name.len() + pair.value.len() + 1u64)
+            b.push_str(pair.name)
+            b.push_byte(0u8)
+            b.push_str(pair.value)
+            let raw = std.bytes.Bytes.into_vec(move b)
+            let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_ENV_SET)
+            req.subop = 2u64
+            let rep = port_wave_abi.WaveHostRep.zero()
+            let rc = port_wave_abi.host_call_bufs(mut req, mut rep, raw.view_of(), mut empty_out)
+            if rc != port_wave_abi.WAVE_HOST_OK {
+                return .Err(WB_ERR_CALL_NOT_IMPLEMENTED)
+            }
+        }
+        .Ok(())
+    }
+
+    fn expand_env_w(src_va: u64, _src_units: u64, dst_va: u64, dst_units: u64) -> Option<Result<u32, u32>> {
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_ENV_EXPAND)
+        req.subop = 0u64
+        req.a0 = src_va
+        req.a1 = dst_va
+        req.a2 = dst_units
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if port_wave_abi.host_call(mut req, mut rep) != port_wave_abi.WAVE_HOST_OK { return .None }
+        if rep.r0 == 0u64 { .Some(.Err(wb_last_err_or(WB_ERR_INVALID_PARAMETER))) } else { .Some(.Ok(wb_u32_lo(rep.r0))) }
+    }
+
+    fn nt_query_info_process(process: u64, class: u32, expected_len: u32) -> win32_kernel32_d.NtQueryResult {
+        let empty: [u8; 0] = []
+        wb_nt_query_buf(port_wave_abi.WAVE_OP_PROCESS_OP, 6u64, process, true, class, empty, expected_len)
+    }
+
+    fn nt_query_system_info(class: u32, initial_size: u32) -> win32_kernel32_d.NtQueryResult {
+        let empty: [u8; 0] = []
+        wb_nt_query_buf(port_wave_abi.WAVE_OP_SYS_INFO, 4u64, 0u64, false, class, empty, initial_size)
+    }
+
+    fn nt_query_info_thread(thread: u64, class: u32, in_data: [u8], out_len: u32) -> win32_kernel32_d.NtQueryResult {
+        wb_nt_query_buf(port_wave_abi.WAVE_OP_THREAD_OP, 12u64, thread, true, class, in_data, out_len)
+    }
+
+    fn nt_query_virtual_memory(process: u64, class: u32, info_va: u64, len: u64) -> i32 {
+        let a: [u64; 6] = [process, 0u64, class.to_u64(), info_va, len, 0u64]
+        wb_dispatch_nt("ntdll.dll", "NtQueryVirtualMemory", a, WB_STATUS_NOT_IMPLEMENTED)
+    }
+
+    fn nt_get_thread_error_mode() -> u32 {
+        let empty: [u64; 0] = []
+        wb_u32_lo(wb_dispatch_u64("ntdll.dll", "RtlGetThreadErrorMode", empty) ?? 0u64)
+    }
+
+    fn nt_set_debug_kill_on_exit(kill: u32) -> i32 {
+        let empty: [u64; 0] = []
+        let dbg = wb_dispatch_u64("ntdll.dll", "DbgUiGetThreadDebugObject", empty) ?? 0u64
+        if dbg == 0u64 { return WB_STATUS_INVALID_HANDLE }
+        let .Some(sc) = wb_alloc_scratch(16u64) else { return WB_STATUS_NO_MEMORY }
+        defer wb_free_scratch(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, kill)
+        let a: [u64; 5] = [dbg, 1u64, sc.0, 4u64, 0u64]
+        wb_dispatch_nt("ntdll.dll", "NtSetInformationDebugObject", a, WB_STATUS_NOT_IMPLEMENTED)
+    }
+
+    fn nt_dbg_issue_remote_breakin(process: u64) -> i32 {
+        let a: [u64; 1] = [process]
+        wb_dispatch_nt("ntdll.dll", "DbgUiIssueRemoteBreakin", a, WB_STATUS_INVALID_HANDLE)
+    }
+
+    fn nt_dbg_continue(pid: u32, tid: u32, status: i32) -> i32 {
+        let .Some(sc) = wb_alloc_scratch(32u64) else { return WB_STATUS_NO_MEMORY }
+        defer wb_free_scratch(sc)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0, pid.to_u64())
+        port_guest_mem.GuestMemSys.wr_u64(sc.0 + 8u64, tid.to_u64())
+        let a: [u64; 2] = [sc.0, status.cast_unsigned().to_u64()]
+        wb_dispatch_nt("ntdll.dll", "DbgUiContinue", a, WB_STATUS_INVALID_HANDLE)
+    }
+
+    fn nt_dbg_wait_state_change(timeout_ms: u32, infinite: bool) -> win32_kernel32_d.DebugWaitResult {
+        let .Some(sc) = wb_alloc_scratch(256u64) else {
+            return win32_kernel32_d.DebugWaitResult { status: WB_STATUS_NO_MEMORY, state_bytes: [] }
+        }
+        defer wb_free_scratch(sc)
+        let to_va = if infinite {
+            0u64
+        } else {
+            let neg = -(timeout_ms.to_i64() * 10_000i64)
+            port_guest_mem.GuestMemSys.wr_u64(sc.0 + 192u64, neg.cast_unsigned())
+            sc.0 + 192u64
+        }
+        let a: [u64; 2] = [sc.0, to_va]
+        let st = wb_dispatch_nt("ntdll.dll", "DbgUiWaitStateChange", a, WB_STATUS_INVALID_HANDLE)
+        let bytes = if st == WB_STATUS_SUCCESS { wb_read_scratch_bytes(sc.0, 184u64) } else { [] }
+        win32_kernel32_d.DebugWaitResult { status: st, state_bytes: move bytes }
+    }
+
+    fn nt_dbg_convert_state_change(state_bytes: [u8], event_va: u64) -> i32 {
+        let .Some(sc) = wb_alloc_scratch(std.num.max(state_bytes.len(), 184u64)) else {
+            return WB_STATUS_NO_MEMORY
+        }
+        defer wb_free_scratch(sc)
+        if !state_bytes.is_empty() && (try port_guest_mem.write_from(sc.0, state_bytes)).is_err() {
+            return WB_STATUS_ACCESS_VIOLATION
+        }
+        let a: [u64; 2] = [sc.0, event_va]
+        wb_dispatch_nt("ntdll.dll", "DbgUiConvertStateChangeStructure", a, WB_STATUS_NOT_IMPLEMENTED)
+    }
+
+    fn resolve_thread_tid(handle: u64) -> Result<u32, u32> { wb_thread_id_from_handle(handle) }
+    fn is_thread_handle(handle: u64) -> bool { handle == WB_CURRENT_THREAD || wb_handle_kind(handle) == 6u64 }
+    fn get_thread_description(_handle: u64) -> Result<str, u32> { .Err(WB_ERR_INVALID_HANDLE) }
+
+    fn nt_set_context_thread(handle: u64, ctx_va: u64) -> i32 {
+        let a: [u64; 2] = [handle, ctx_va]
+        wb_dispatch_nt("ntdll.dll", "NtSetContextThread", a, WB_STATUS_NOT_IMPLEMENTED)
+    }
+
+    fn rtl_wow64_get_thread_context(handle: u64, ctx_va: u64) -> i32 {
+        let a: [u64; 2] = [handle, ctx_va]
+        wb_dispatch_nt("ntdll.dll", "RtlWow64GetThreadContext", a, WB_STATUS_INVALID_PARAMETER)
+    }
+
+    fn rtl_wow64_set_thread_context(handle: u64, ctx_va: u64) -> i32 {
+        let a: [u64; 2] = [handle, ctx_va]
+        wb_dispatch_nt("ntdll.dll", "RtlWow64SetThreadContext", a, WB_STATUS_INVALID_PARAMETER)
+    }
+
+    fn rtl_wow64_enable_fs_redirection(enable: u8) -> i32 {
+        let a: [u64; 1] = [enable.to_u64()]
+        wb_dispatch_nt("ntdll.dll", "RtlWow64EnableFsRedirection", a, WB_STATUS_NOT_IMPLEMENTED)
+    }
+
+    fn rtl_wow64_enable_fs_redirection_ex(_disable: u32, _prev_va: u64) -> i32 { WB_STATUS_NOT_IMPLEMENTED }
+
+    fn rtl_wow64_get_process_machines(handle: u64) -> Result<(u16, u16), i32> {
+        let .Some(sc) = wb_alloc_scratch(16u64) else { return .Err(WB_STATUS_NO_MEMORY) }
+        defer wb_free_scratch(sc)
+        let a: [u64; 3] = [handle, sc.0, sc.0 + 4u64]
+        let st = wb_dispatch_nt("ntdll.dll", "RtlWow64GetProcessMachines", a, WB_STATUS_NOT_IMPLEMENTED)
+        if st != WB_STATUS_SUCCESS { return .Err(st) }
+        .Ok((port_guest_mem.GuestMemSys.rd_u16(sc.0), port_guest_mem.GuestMemSys.rd_u16(sc.0 + 4u64)))
+    }
+
+    fn get_machine_type_attributes(machine: u16) -> Result<u32, i32> {
+        let .Some(sc) = wb_alloc_scratch(16u64) else { return .Err(win32_abi_core.E_NOTIMPL) }
+        defer wb_free_scratch(sc)
+        let a: [u64; 2] = [machine.to_u64(), sc.0]
+        let hr = wb_dispatch_nt("kernel32.dll", "GetMachineTypeAttributes", a, win32_abi_core.E_NOTIMPL)
+        if hr < 0i32 { return .Err(hr) }
+        .Ok(port_guest_mem.GuestMemSys.rd_u32(sc.0))
+    }
+
+    fn on_thread_ideal_processor(_tid: u32, _processor: u8) {}
+
+    fn spawn_thread(
+        sec_inherit: bool, stack: u64, start_va: u64, param_va: u64, flags: u32,
+    ) -> win32_kernel32_d.SpawnThreadResult {
+        let .Some(sc) = wb_alloc_scratch(64u64) else {
+            return win32_kernel32_d.SpawnThreadResult { handle: 0u64, tid: 0u32, error: WB_ERR_NOT_ENOUGH_MEMORY }
+        }
+        defer wb_free_scratch(sc)
+        let sa_va = if sec_inherit { wb_stage_sec_attr(sc.0, true); sc.0 } else { 0u64 }
+        let tid_va = sc.0 + 32u64
+        let a: [u64; 6] = [sa_va, stack, start_va, param_va, flags.to_u64(), tid_va]
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = wb_call_fwd(port_wave_abi.WAVE_OP_THREAD_SPAWN, 0u64, a, mut rep)
+        if rc != port_wave_abi.WAVE_HOST_OK {
+            return win32_kernel32_d.SpawnThreadResult { handle: 0u64, tid: 0u32, error: WB_ERR_NOT_SUPPORTED }
+        }
+        if rep.r0 == 0u64 {
+            return win32_kernel32_d.SpawnThreadResult { handle: 0u64, tid: 0u32, error: wb_last_err_or(WB_ERR_ACCESS_DENIED) }
+        }
+        win32_kernel32_d.SpawnThreadResult { handle: rep.r0, tid: port_guest_mem.GuestMemSys.rd_u32(tid_va), error: 0u32 }
+    }
+
+    fn queue_user_apc(fn_va: u64, thread: u64, data: u64) -> Result<(), u32> {
+        let a: [u64; 3] = [fn_va, thread, data]
+        let (ok, err) = wb_call_fwd_bool(port_wave_abi.WAVE_OP_QUEUE_USER_APC, 0u64, a, WB_ERR_NOT_SUPPORTED)
+        if ok { .Ok(()) } else { .Err(err) }
+    }
+
+    fn tls_alloc() -> Option<u32> {
+        let empty: [u64; 0] = []
+        match wb_call_fwd_u64(port_wave_abi.WAVE_OP_THREAD_TLS_FLS, 0u64, empty) {
+            .Some(v) => .Some(wb_u32_lo(v))
+            .None => .None
+        }
+    }
+
+    fn tls_free(idx: u32) -> Result<(), u32> {
+        let a: [u64; 1] = [idx.to_u64()]
+        let (ok, err) = wb_call_fwd_bool(port_wave_abi.WAVE_OP_THREAD_TLS_FLS, 1u64, a, WB_ERR_CALL_NOT_IMPLEMENTED)
+        if ok { .Ok(()) } else { .Err(err) }
+    }
+
+    fn fls_get_value2(idx: u32) -> u64 {
+        let saved = win32_rt_base.tls_get_last_error()
+        defer win32_rt_base.tls_set_last_error(saved)
+        let a: [u64; 1] = [idx.to_u64()]
+        wb_call_fwd_u64(port_wave_abi.WAVE_OP_THREAD_TLS_FLS, 6u64, a) ?? 0u64
+    }
+
+    fn create_mutex_ex(inherit: bool, name: Option<str>, flags: u32, access: u32) -> Result<(u64, u32), u32> {
+        wb_create_sync_obj(port_wave_abi.WAVE_OP_MUTEX_CREATE_OPEN, inherit, name, false, 0i32, 0i32, flags, access)
+    }
+
+    fn create_semaphore_ex(inherit: bool, initial: i32, max_count: i32, name: Option<str>, flags: u32, access: u32) -> Result<(u64, u32), u32> {
+        wb_create_sync_obj(port_wave_abi.WAVE_OP_SEMAPHORE_OP, inherit, name, true, initial, max_count, flags, access)
+    }
+
+    fn create_waitable_timer_ex(inherit: bool, name: Option<str>, flags: u32, access: u32) -> Result<(u64, u32), u32> {
+        wb_create_sync_obj(port_wave_abi.WAVE_OP_TIMER_OP, inherit, name, false, 0i32, 0i32, flags, access)
+    }
+
+    fn open_sync_object(kind: u32, access: u32, inherit: bool, name: str) -> win32_kernel32_d.HandleResult {
+        if kind == win32_kernel32_d.SYNC_KIND_EVENT || kind == win32_kernel32_d.SYNC_KIND_SEMAPHORE {
+            let .Some(sc) = wb_alloc_scratch(8192u64) else { return .Err(WB_ERR_NOT_ENOUGH_MEMORY) }
+            defer wb_free_scratch(sc)
+            if wb_stage_utf16z(sc.0, 8192u64, name).is_none() { return .Err(WB_ERR_INVALID_PARAMETER) }
+            let a: [u64; 3] = [access.to_u64(), if inherit { 1u64 } else { 0u64 }, sc.0]
+            let op = if kind == win32_kernel32_d.SYNC_KIND_EVENT {
+                port_wave_abi.WAVE_OP_EVENT_CREATE_OPEN
+            } else {
+                port_wave_abi.WAVE_OP_SEMAPHORE_OP
+            }
+            let subop = if kind == win32_kernel32_d.SYNC_KIND_EVENT { 4u64 } else { 3u64 }
+            let rep = port_wave_abi.WaveHostRep.zero()
+            let rc = wb_call_fwd(op, subop, a, mut rep)
+            if rc != port_wave_abi.WAVE_HOST_OK { return .Err(WB_ERR_CALL_NOT_IMPLEMENTED) }
+            return if rep.r0 == 0u64 { .Err(wb_last_err_or(WB_ERR_FILE_NOT_FOUND)) } else { .Ok(rep.r0) }
+        }
+        // `OpenMutexW` and `OpenWaitableTimerW` live in `win32-kernel32-d` itself,
+        // so forward through `ntdll!NtOpenMutant` / `NtOpenTimer` to avoid self-reentrancy.
+        let sym = if kind == win32_kernel32_d.SYNC_KIND_MUTEX {
+            "NtOpenMutant"
+        } else if kind == win32_kernel32_d.SYNC_KIND_TIMER {
+            "NtOpenTimer"
+        } else {
+            return .Err(WB_ERR_INVALID_PARAMETER)
+        }
+        let .Some(sc) = wb_alloc_scratch(8320u64) else { return .Err(WB_ERR_NOT_ENOUGH_MEMORY) }
+        defer wb_free_scratch(sc)
+        if !wb_stage_object_attr(sc.0 + 16u64, sc.0 + 64u64, sc.0 + 80u64, 8192u64, 0u64, name, inherit) {
+            return .Err(WB_ERR_INVALID_PARAMETER)
+        }
+        let a: [u64; 3] = [sc.0, access.to_u64(), sc.0 + 16u64]
+        let st = wb_dispatch_nt("ntdll.dll", sym, a, WB_STATUS_NOT_IMPLEMENTED)
+        if st != WB_STATUS_SUCCESS {
+            return .Err(wb_ntstatus_to_dos(st, true) ?? WB_ERR_FILE_NOT_FOUND)
+        }
+        .Ok(port_guest_mem.GuestMemSys.rd_u64(sc.0))
+    }
+
+    fn set_waitable_timer(handle: u64, due_time: i64, period: i32, routine_va: u64, arg_va: u64) -> Result<(), u32> {
+        let .Some(sc) = wb_alloc_scratch(16u64) else { return .Err(WB_ERR_NOT_ENOUGH_MEMORY) }
+        defer wb_free_scratch(sc)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0, due_time.cast_unsigned())
+        let a: [u64; 6] = [handle, sc.0, period.cast_unsigned().to_u64(), routine_va, arg_va, 0u64]
+        let (ok, err) = wb_call_fwd_bool(port_wave_abi.WAVE_OP_TIMER_OP, 2u64, a, WB_ERR_INVALID_HANDLE)
+        if ok { .Ok(()) } else { .Err(err) }
+    }
+
+    fn create_manual_event() -> win32_kernel32_d.HandleResult {
+        let a: [u64; 4] = [0u64, 1u64, 0u64, 0u64]
+        let h = wb_call_fwd_u64(port_wave_abi.WAVE_OP_EVENT_CREATE_OPEN, 2u64, a) ?? 0u64
+        if h == 0u64 { .Err(wb_last_err_or(WB_ERR_NOT_SUPPORTED)) } else { .Ok(h) }
+    }
+
+    fn is_event_live(handle: u64) -> bool { wb_handle_kind(handle) == 2u64 }
+    fn reset_event(handle: u64) { let _ = wb_reset_event(handle) }
+
+    fn wait_single_event(handle: u64, timeout_ms: u32) -> win32_kernel32_d.WaitOutcome {
+        let r = wb_wait_single(handle, timeout_ms)
+        if r == 0u32 { .Signaled }
+        else if r == WB_WAIT_TIMEOUT { .Timeout }
+        else { .Failed(wb_last_err_or(WB_ERR_INVALID_HANDLE)) }
+    }
+
+    fn open_job_object(_access: u32, _inherit: bool, _name: str) -> win32_kernel32_d.HandleResult {
+        .Err(WB_ERR_FILE_NOT_FOUND)
+    }
+    fn is_process_in_job(_pid: u32, _job: u64) -> Result<bool, u32> { .Err(WB_ERR_CALL_NOT_IMPLEMENTED) }
+    fn terminate_job_object(_job: u64, _exit_code: u32) -> Result<bool, u32> { .Err(WB_ERR_INVALID_HANDLE) }
+
+    fn toolhelp_next_heap(_snapshot: u64, _first: bool) -> Result<u64, u32> { .Err(WB_ERR_INVALID_HANDLE) }
+    fn is_shadow_heap_on() -> bool { false }
+    fn process_heap_handle() -> u64 { wb_process_heap() }
+    fn heap_walk_checked(_heap: u64, _previous: u64) -> win32_kernel32_d.HeapBlockStep {
+        win32_kernel32_d.HeapBlockStep { status: WB_STATUS_INVALID_HANDLE, address: 0u64, size: 0u64 }
+    }
+    fn visit_working_set() -> Result<Vec<win32_kernel32_d.WorkingSetPage>, i32> { .Err(WB_STATUS_NOT_IMPLEMENTED) }
+    fn trim_guest_private_pages(_target_bytes: u64) -> Result<(), u32> { .Err(WB_ERR_NOT_SUPPORTED) }
+    fn snapshot_guest_region_count() -> Option<u32> { .None }
+
+    fn get_token_dword(token: u64, class: u32) -> Result<u32, u32> {
+        let .Some(sc) = wb_alloc_scratch(32u64) else { return .Err(WB_ERR_NOT_ENOUGH_MEMORY) }
+        defer wb_free_scratch(sc)
+        let a: [u64; 5] = [token, class.to_u64(), sc.0, 4u64, sc.0 + 8u64]
+        let (ok, err) = wb_call_fwd_bool(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 0u64, a, WB_ERR_INVALID_HANDLE)
+        if !ok { return .Err(err) }
+        .Ok(port_guest_mem.GuestMemSys.rd_u32(sc.0))
+    }
+
+    fn has_privilege(luid: u32) -> Result<bool, u32> { wb_has_privilege(luid) }
+
+    // Leave WER overrides `.None` so `Kernel32DState`'s authoritative local WER registry runs.
+    fn wer_get_flags(_process: u64) -> Option<Result<u32, i32>> { .None }
+    fn wer_set_flags(_flags: u32) -> Option<i32> { .None }
+    fn wer_register_file(_path: str, _kind: u32, _flags: u32) -> Option<i32> { .None }
+    fn wer_unregister_file(_path: str) -> Option<i32> { .None }
+    fn wer_register_memory_block(_addr: u64, _size: u32) -> Option<i32> { .None }
+    fn wer_unregister_memory_block(_addr: u64) -> Option<i32> { .None }
+    fn wer_register_exception_module(_dll: str, _ctx: u64) -> Option<i32> { .None }
+    fn wer_unregister_exception_module(_dll: str, _ctx: u64) -> Option<i32> { .None }
+
+    fn create_process_w(a0: u64, c: u64, pa: u64, ta: u64, inh: i32, f: u32, e: u64, cw: u64, si: u64, pi: u64) -> i32 {
+        let a: [u64; 10] = [a0, c, pa, ta, inh.cast_unsigned().to_u64(), f.to_u64(), e, cw, si, pi]
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if wb_dispatch("kernel32.dll", "CreateProcessW", a, mut rep) == port_wave_abi.WAVE_HOST_OK {
+            return wb_i32_lo(rep.r0)
+        }
+        win32_rt_base.tls_set_last_error(WB_ERR_NOT_SUPPORTED)
+        0i32
+    }
+
+    fn create_process_a(a0: u64, c: u64, pa: u64, ta: u64, inh: i32, f: u32, e: u64, cw: u64, si: u64, pi: u64) -> i32 {
+        let a: [u64; 10] = [a0, c, pa, ta, inh.cast_unsigned().to_u64(), f.to_u64(), e, cw, si, pi]
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if wb_dispatch("kernel32.dll", "CreateProcessA", a, mut rep) == port_wave_abi.WAVE_HOST_OK {
+            return wb_i32_lo(rep.r0)
+        }
+        win32_rt_base.tls_set_last_error(WB_ERR_NOT_SUPPORTED)
+        0i32
+    }
+
+    fn search_path_a(name: str, ext: Option<str>) -> Result<str, u32> {
+        let .Some(sc) = wb_alloc_scratch(16_384u64) else { return .Err(WB_ERR_NOT_ENOUGH_MEMORY) }
+        defer wb_free_scratch(sc)
+        if wb_stage_utf16z(sc.0, 4096u64, name).is_none() { return .Err(WB_ERR_INVALID_PARAMETER) }
+        let ext_va = match ext {
+            .Some(e) => {
+                if wb_stage_utf16z(sc.0 + 4096u64, 4096u64, e).is_none() { return .Err(WB_ERR_INVALID_PARAMETER) }
+                sc.0 + 4096u64
+            }
+            .None => 0u64
+        }
+        let out_va = sc.0 + 8192u64
+        let a: [u64; 6] = [0u64, sc.0, ext_va, 4096u64, out_va, 0u64]
+        let n = wb_call_fwd_u64(port_wave_abi.WAVE_OP_LOADER_DLL_DIR, 6u64, a) ?? 0u64
+        if n == 0u64 || n >= 4096u64 { return .Err(wb_last_err_or(WB_ERR_FILE_NOT_FOUND)) }
+        .Ok(wb_read_wstr_lossy(out_va, n + 1u64))
+    }
+
+    fn module_exists(hmodule: u64) -> bool {
+        wb_get_module_by_addr(hmodule) is .Some((base, _, _)) && base == hmodule
+    }
+
+    fn load_string_w(hmodule: u64, id: u32) -> Option<str> {
+        let .Some(sc) = wb_alloc_scratch(8192u64) else { return .None }
+        defer wb_free_scratch(sc)
+        let a: [u64; 4] = [hmodule, id.to_u64(), sc.0, 4096u64]
+        let n = wb_dispatch_u64("user32.dll", "LoadStringW", a) ?? 0u64
+        if n == 0u64 || n >= 4096u64 { return .None }
+        port_guest_mem.GuestMemSys.wr_u16(sc.0 + n * 2u64, 0u16)
+        .Some(wb_read_wstr_lossy(sc.0, n + 1u64))
+    }
+
+    fn play_beep(_hz: u32, _ms: u32) -> Result<(), u32> { .Err(WB_ERR_NOT_SUPPORTED) }
+
+    fn processor_times_100ns() -> Option<Vec<win32_kernel32_d.ProcessorTimes>> {
+        let empty: [u8; 0] = []
+        let cpus = std.num.max(wb_sys_summary().0, 1u32)
+        let res = wb_nt_query_buf(port_wave_abi.WAVE_OP_SYS_INFO, 4u64, 0u64, false, 8u32, empty, cpus * 48u32)
+        if res.status != WB_STATUS_SUCCESS || res.data.len() < 48u64 { return .None }
+        let count = res.data.len() / 48u64
+        let out: Vec<win32_kernel32_d.ProcessorTimes> = Vec.with_capacity(count)
+        let raw = res.data.view_of()
+        for i in 0u64..count {
+            let off = i * 48u64
+            out.push(win32_kernel32_d.ProcessorTimes {
+                idle: std.bytes.load_u64_le(raw, off)
+                kernel: std.bytes.load_u64_le(raw, off + 8u64)
+                user: std.bytes.load_u64_le(raw, off + 16u64)
+            })
+        }
+        .Some(move out)
+    }
+
+    fn on_search_path_mode_changed(_safe_mode: bool) {
+        let empty: [u64; 0] = []
+        let _ = wb_dispatch_u64("kernelbase.dll", "BaseInvalidateDllSearchPathCache", empty)
+    }
+
+    fn windows_directory() -> Option<str> { wb_special_dir_w(0u64) }
+
+    fn reg_get_hklm_binary(subkey: str, value_name: str, max_bytes: u64) -> Option<Vec<u8>> {
+        let .Ok(hk) = wb_reg_open_w(WB_HKEY_LOCAL_MACHINE, subkey, WB_KEY_READ) else { return .None }
+        defer { let _ = wb_reg_close(hk) }
+        let .Ok((_, data)) = wb_reg_query_raw_w(hk, value_name) else { return .None }
+        if data.len() > max_bytes { return .None }
+        .Some(move data)
+    }
+
+    fn reg_set_hklm_binary(subkey: str, value_name: str, data: [u8]) -> bool {
+        let .Ok(hk) = wb_reg_create_w(WB_HKEY_LOCAL_MACHINE, subkey, WB_KEY_WRITE) else { return false }
+        defer { let _ = wb_reg_close(hk) }
+        wb_reg_set_raw_w(hk, value_name, 3u32, data) == WB_ERR_SUCCESS
+    }
+
+    fn reg_hklm_has_any_value(subkey: str) -> bool {
+        let .Ok(hk) = wb_reg_open_w(WB_HKEY_LOCAL_MACHINE, subkey, WB_KEY_READ) else { return false }
+        defer { let _ = wb_reg_close(hk) }
+        let .Some(sc) = wb_alloc_scratch(16u64) else { return false }
+        defer wb_free_scratch(sc)
+        let a: [u64; 12] = [hk, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, sc.0, 0u64, 0u64, 0u64, 0u64]
+        if (wb_call_fwd_u64(port_wave_abi.WAVE_OP_REG_QUERY_INFO_FLUSH, 0u64, a) ?? 1u64) != 0u64 {
+            return false
+        }
+        port_guest_mem.GuestMemSys.rd_u32(sc.0) > 0u32
+    }
+
+    fn appcompat_snapshot() -> Vec<win32_kernel32_d.AppcompatEntry> {
+        provide { WaveKernel32CHost(sh.share()) } {
+            sh.with { tbl =>
+                match tbl.claim<Vec<win32_kernel32_c.Kernel32CState>>(SLOT_KERNEL32_C, WB_SIBLING_WAIT_NS) {
+                    .Claimed { lease, value } => {
+                        let raw: Vec<(str, Option<(u64, u64)>)> = if value.is_empty() {
+                            []
+                        } else {
+                            win32_kernel32_c.snapshot_live_appcompat_entries(mut value[0])
+                        }
+                        tbl.release<Vec<win32_kernel32_c.Kernel32CState>>(SLOT_KERNEL32_C, move lease, move value)
+                        let out: Vec<win32_kernel32_d.AppcompatEntry> = Vec.with_capacity(raw.len())
+                        for item in raw {
+                            let (hs, mt, sz) = match item.1 {
+                                .Some((m, s)) => (true, m, s)
+                                .None => (false, 0u64, 0u64)
+                            }
+                            out.push(win32_kernel32_d.AppcompatEntry { path: item.0.clone(), has_stamp: hs, mtime: mt, size: sz })
+                        }
+                        move out
+                    }
+                    .Reentrant | .Contended | .Invalid => []
+                }
+            }
+        }
+    }
+
+    fn appcompat_restore(entries: Vec<win32_kernel32_d.AppcompatEntry>) {
+        let conv: Vec<(str, Option<(u64, u64)>)> = Vec.with_capacity(entries.len())
+        for e in entries {
+            let st: Option<(u64, u64)> = if e.has_stamp { .Some((e.mtime, e.size)) } else { .None }
+            conv.push((e.path.clone(), st))
+        }
+        provide { WaveKernel32CHost(sh.share()) } {
+            sh.with { tbl =>
+                match tbl.claim<Vec<win32_kernel32_c.Kernel32CState>>(SLOT_KERNEL32_C, WB_SIBLING_WAIT_NS) {
+                    .Claimed { lease, value } => {
+                        if value.is_empty() { value.push(win32_kernel32_c.Kernel32CState.new()) }
+                        win32_kernel32_c.restore_persisted_appcompat_entries(mut value[0], conv.view_of())
+                        tbl.release<Vec<win32_kernel32_c.Kernel32CState>>(SLOT_KERNEL32_C, move lease, move value)
+                    }
+                    .Reentrant | .Contended | .Invalid => {}
+                }
+            }
+        }
+    }
+
+    fn configured_drives_mask() -> u32 { wb_configured_drives_mask() }
+    fn is_protected_alias_target(_dos_path: str) -> Result<bool, u32> { .Err(WB_ERR_PATH_NOT_FOUND) }
+    fn has_configured_mount_under(_upper_prefix: str) -> bool { false }
+
+    fn check_mount_dir_empty(dos_path: str) -> win32_kernel32_d.MountDirStatus {
+        match wb_check_dir_empty(dos_path) {
+            .Ok(()) => .OkEmptyDir
+            .Err(e) => .Err(e)
+        }
+    }
+
+    fn nt_device_to_win32(nt_path: str) -> Option<str> { wb_nt_device_to_win32(nt_path) }
+
+    fn notify_folder_mount(dir: str, volume: str, adding: bool) {
+        let .Some(sc) = wb_alloc_scratch(16_384u64) else { return }
+        defer wb_free_scratch(sc)
+        if wb_stage_utf16z(sc.0, 8192u64, dir).is_none()
+            || wb_stage_utf16z(sc.0 + 8192u64, 8192u64, volume).is_none()
+        {
+            return
+        }
+        let a: [u64; 3] = [sc.0, sc.0 + 8192u64, if adding { 1u64 } else { 0u64 }]
+        let _ = wb_dispatch_u64("kernelbase.dll", "NotifyMountMgr", a)
+    }
+
+    fn read_binary_header_prefix(win_path: str, max_bytes: u64) -> win32_kernel32_d.BinaryReadResult {
+        let fh = match wb_open_file_w(win_path, WB_GENERIC_READ, WB_FILE_SHARE_ALL, 0u64, 3u32, 0u32, 0u64) {
+            .Ok((h, _)) => h
+            .Err(e) => return .Err(e)
+        }
+        defer { let _ = wb_close_handle(fh) }
+        let file_size = match wb_file_size(fh) {
+            .Ok(s) => s
+            .Err(e) => return .Err(e)
+        }
+        let want = std.num.min(file_size, max_bytes)
+        match wb_file_read_at_vec(fh, 0u64, want) {
+            .Ok(bytes) => .Ok { file_size, bytes: move bytes }
+            .Err(e) => .Err(e)
+        }
+    }
+
+    fn read_binary_slice_at(win_path: str, offset: u64, len: u64) -> Result<Vec<u8>, u32> {
+        let fh = match wb_open_file_w(win_path, WB_GENERIC_READ, WB_FILE_SHARE_ALL, 0u64, 3u32, 0u32, 0u64) {
+            .Ok((h, _)) => h
+            .Err(e) => return .Err(e)
+        }
+        defer { let _ = wb_close_handle(fh) }
+        wb_file_read_at_vec(fh, offset, len)
+    }
+
+    fn copy_file_ex_w(src_units: [u16], dst_units: [u16], progress_va: u64, data_va: u64, cancel_va: u64, flags: u32) -> Result<(), u32> {
+        let .Some(sc) = wb_alloc_scratch(16_384u64) else { return .Err(WB_ERR_NOT_ENOUGH_MEMORY) }
+        defer wb_free_scratch(sc)
+        if wb_stage_units_z(sc.0, 8192u64, src_units).is_none()
+            || wb_stage_units_z(sc.0 + 8192u64, 8192u64, dst_units).is_none()
+        {
+            return .Err(WB_ERR_INVALID_PARAMETER)
+        }
+        let a: [u64; 6] = [sc.0, sc.0 + 8192u64, progress_va, data_va, cancel_va, flags.to_u64()]
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = wb_dispatch("kernel32.dll", "CopyFileExW", a, mut rep)
+        if rc != port_wave_abi.WAVE_HOST_OK { return .Err(WB_ERR_NOT_SUPPORTED) }
+        if rep.r0 == 0u64 { .Err(wb_last_err_or(WB_ERR_ACCESS_DENIED)) } else { .Ok(()) }
+    }
+
+    fn create_hard_link(new_path: str, existing_path: str, sec_va: u64) -> Result<(), u32> {
+        let .Some(sc) = wb_alloc_scratch(16_384u64) else { return .Err(WB_ERR_NOT_ENOUGH_MEMORY) }
+        defer wb_free_scratch(sc)
+        if wb_stage_utf16z(sc.0, 8192u64, new_path).is_none()
+            || wb_stage_utf16z(sc.0 + 8192u64, 8192u64, existing_path).is_none()
+        {
+            return .Err(WB_ERR_INVALID_PARAMETER)
+        }
+        let a: [u64; 3] = [sc.0, sc.0 + 8192u64, sec_va]
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = wb_dispatch("kernel32.dll", "CreateHardLinkW", a, mut rep)
+        if rc != port_wave_abi.WAVE_HOST_OK { return .Err(WB_ERR_NOT_SUPPORTED) }
+        if rep.r0 == 0u64 { .Err(wb_last_err_or(WB_ERR_ACCESS_DENIED)) } else { .Ok(()) }
+    }
+
+    fn create_symbolic_link(link_path: str, target_path: str, flags: u32) -> Result<(), u32> {
+        let .Some(sc) = wb_alloc_scratch(16_384u64) else { return .Err(WB_ERR_NOT_ENOUGH_MEMORY) }
+        defer wb_free_scratch(sc)
+        if wb_stage_utf16z(sc.0, 8192u64, link_path).is_none()
+            || wb_stage_utf16z(sc.0 + 8192u64, 8192u64, target_path).is_none()
+        {
+            return .Err(WB_ERR_INVALID_PARAMETER)
+        }
+        let a: [u64; 3] = [sc.0, sc.0 + 8192u64, flags.to_u64()]
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = wb_dispatch("kernel32.dll", "CreateSymbolicLinkW", a, mut rep)
+        if rc != port_wave_abi.WAVE_HOST_OK { return .Err(WB_ERR_NOT_SUPPORTED) }
+        if wb_u32_lo(rep.r0) == 0u32 { .Err(wb_last_err_or(WB_ERR_ACCESS_DENIED)) } else { .Ok(()) }
+    }
+
+    fn stat_guest_file(win_path: str) -> Result<win32_kernel32_d.GuestFileMeta, u32> {
+        let .Some(sc) = wb_alloc_scratch(8256u64) else { return .Err(WB_ERR_NOT_ENOUGH_MEMORY) }
+        defer wb_free_scratch(sc)
+        if wb_stage_utf16z(sc.0 + 64u64, 8192u64, win_path).is_none() { return .Err(WB_ERR_INVALID_PARAMETER) }
+        let a: [u64; 3] = [sc.0 + 64u64, 0u64, sc.0]
+        let (ok, err) = wb_call_fwd_bool(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 4u64, a, WB_ERR_FILE_NOT_FOUND)
+        if !ok { return .Err(err) }
+        let attrs = port_guest_mem.GuestMemSys.rd_u32(sc.0)
+        let hi = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 28u64).to_u64()
+        let lo = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 32u64).to_u64()
+        let is_dir = (attrs & WB_FILE_ATTR_DIRECTORY) != 0u32
+        .Ok(win32_kernel32_d.GuestFileMeta { is_file: !is_dir, is_dir, size: (hi << 32u64) | lo })
+    }
+
+    fn open_file_by_id(_h: u64, _id: u64, _ac: u32, _sh: u32, _in: bool, _fl: u32) -> win32_kernel32_d.OpenFileResult {
+        .Err(WB_ERR_INVALID_HANDLE)
+    }
+    fn find_file_link_names(_win_path: str) -> win32_kernel32_d.LinkListResult { .Err(WB_ERR_NOT_SUPPORTED) }
+
+    fn upcase_wide_to_oem(units: [u16]) -> Option<Vec<u8>> {
+        let up: Vec<u16> = Vec.with_capacity(units.len())
+        for u in units {
+            up.push(if u >= 97u16 && u <= 122u16 { u - 32u16 } else { u })
+        }
+        wb_wc_mb(1u32, up.view_of())
+    }
+
+    fn wide_to_ansi_cp(units: [u16]) -> Option<Vec<u8>> { wb_wc_mb(0u32, units) }
+    fn ansi_to_wide_cp(bytes: [u8]) -> Option<Vec<u16>> { wb_mb_wc(0u32, bytes) }
+}
