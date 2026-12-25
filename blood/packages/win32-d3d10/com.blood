@@ -1,0 +1,1075 @@
+/// Clean-room MIT/Apache-2.0 Direct3D 10 / 10.1 guest-visible COM object table,
+/// exact Windows x64 vtable layout, W^X-strict arenas, `IUnknown`, weak-binding
+/// detachment on final `Release`, `ID3D10DeviceChild`, and DXGI tear-off/proxy
+/// lifetime management.
+///
+/// Exact Windows x64 vtable slot counts (`<d3d10.h>`, `<d3d10_1.h>`, `<dxgi*.h>`):
+/// - `ID3D10Device`: 98 (`0..=97`)
+/// - `ID3D10Device1`: 101 (`0..=100`; adds `CreateShaderResourceView1`, `CreateBlendState1`, `GetFeatureLevel`)
+/// - `ID3D10Buffer` / `Texture1D` / `Texture2D` / `Texture3D`: 13 (`0..=12`)
+/// - `ID3D10ShaderResourceView` / `RenderTargetView` / `DepthStencilView`: 9 (`0..=8`)
+/// - `ID3D10ShaderResourceView1`: 10 (`0..=9`)
+/// - `ID3D10InputLayout` / `VertexShader` / `PixelShader` / `GeometryShader`: 7 (`0..=6`)
+/// - `ID3D10BlendState` / `DepthStencilState` / `RasterizerState` / `SamplerState`: 8 (`0..=7`)
+/// - `ID3D10BlendState1`: 9 (`0..=8`)
+/// - `ID3D10Query` / `Predicate` / `Counter`: 12 (`0..=11`)
+/// - `ID3D10Multithread`: 7 (`0..=6`)
+/// - `IDXGIDevice1` / `IDXGIResource1` / `IDXGISurface2`: 14 (`0..=13`)
+/// - `IDXGISwapChain4`: 41 (`0..=40`)
+namespace win32_d3d10
+
+// ---------------------------------------------------------------------------
+// Vtable slot counts and contiguous method-ID layout
+// ---------------------------------------------------------------------------
+
+pub const DEVICE_VTABLE_SLOTS: u64 = 98
+pub const DEVICE1_VTABLE_SLOTS: u64 = 101
+pub const RESOURCE_VTABLE_SLOTS: u64 = 13
+pub const VIEW_VTABLE_SLOTS: u64 = 9
+pub const SRV1_VTABLE_SLOTS: u64 = 10
+pub const SHADER_VTABLE_SLOTS: u64 = 7
+pub const STATE_VTABLE_SLOTS: u64 = 8
+pub const BLEND1_VTABLE_SLOTS: u64 = 9
+pub const ASYNC_VTABLE_SLOTS: u64 = 12
+pub const MULTITHREAD_VTABLE_SLOTS: u64 = 7
+pub const DXGI_DEVICE_VTABLE_SLOTS: u64 = 14
+pub const DXGI_RESOURCE_VTABLE_SLOTS: u64 = 14
+pub const DXGI_SURFACE_VTABLE_SLOTS: u64 = 14
+pub const DXGI_SWAPCHAIN_VTABLE_SLOTS: u64 = 41
+
+/// First token index for D3D10 COM interfaces (leaving `0..35` exports and
+/// `0x100..0x105` `ID3D10Blob` tokens unchanged for backward compatibility).
+pub const COM_DEVICE_BASE_INDEX: u64 = 0x110
+pub const COM_DEVICE1_BASE_INDEX: u64 = COM_DEVICE_BASE_INDEX + DEVICE_VTABLE_SLOTS
+pub const COM_BUFFER_BASE_INDEX: u64 = COM_DEVICE1_BASE_INDEX + DEVICE1_VTABLE_SLOTS
+pub const COM_TEX1D_BASE_INDEX: u64 = COM_BUFFER_BASE_INDEX + RESOURCE_VTABLE_SLOTS
+pub const COM_TEX2D_BASE_INDEX: u64 = COM_TEX1D_BASE_INDEX + RESOURCE_VTABLE_SLOTS
+pub const COM_TEX3D_BASE_INDEX: u64 = COM_TEX2D_BASE_INDEX + RESOURCE_VTABLE_SLOTS
+pub const COM_SRV_BASE_INDEX: u64 = COM_TEX3D_BASE_INDEX + RESOURCE_VTABLE_SLOTS
+pub const COM_SRV1_BASE_INDEX: u64 = COM_SRV_BASE_INDEX + VIEW_VTABLE_SLOTS
+pub const COM_RTV_BASE_INDEX: u64 = COM_SRV1_BASE_INDEX + SRV1_VTABLE_SLOTS
+pub const COM_DSV_BASE_INDEX: u64 = COM_RTV_BASE_INDEX + VIEW_VTABLE_SLOTS
+pub const COM_IL_BASE_INDEX: u64 = COM_DSV_BASE_INDEX + VIEW_VTABLE_SLOTS
+pub const COM_VS_BASE_INDEX: u64 = COM_IL_BASE_INDEX + SHADER_VTABLE_SLOTS
+pub const COM_PS_BASE_INDEX: u64 = COM_VS_BASE_INDEX + SHADER_VTABLE_SLOTS
+pub const COM_GS_BASE_INDEX: u64 = COM_PS_BASE_INDEX + SHADER_VTABLE_SLOTS
+pub const COM_BLEND_BASE_INDEX: u64 = COM_GS_BASE_INDEX + SHADER_VTABLE_SLOTS
+pub const COM_BLEND1_BASE_INDEX: u64 = COM_BLEND_BASE_INDEX + STATE_VTABLE_SLOTS
+pub const COM_DSS_BASE_INDEX: u64 = COM_BLEND1_BASE_INDEX + BLEND1_VTABLE_SLOTS
+pub const COM_RAST_BASE_INDEX: u64 = COM_DSS_BASE_INDEX + STATE_VTABLE_SLOTS
+pub const COM_SAMPLER_BASE_INDEX: u64 = COM_RAST_BASE_INDEX + STATE_VTABLE_SLOTS
+pub const COM_QUERY_BASE_INDEX: u64 = COM_SAMPLER_BASE_INDEX + STATE_VTABLE_SLOTS
+pub const COM_PREDICATE_BASE_INDEX: u64 = COM_QUERY_BASE_INDEX + ASYNC_VTABLE_SLOTS
+pub const COM_COUNTER_BASE_INDEX: u64 = COM_PREDICATE_BASE_INDEX + ASYNC_VTABLE_SLOTS
+pub const COM_MULTITHREAD_BASE_INDEX: u64 = COM_COUNTER_BASE_INDEX + ASYNC_VTABLE_SLOTS
+pub const COM_DXGI_DEV_BASE_INDEX: u64 = COM_MULTITHREAD_BASE_INDEX + MULTITHREAD_VTABLE_SLOTS
+pub const COM_DXGI_RES_BASE_INDEX: u64 = COM_DXGI_DEV_BASE_INDEX + DXGI_DEVICE_VTABLE_SLOTS
+pub const COM_DXGI_SURF_BASE_INDEX: u64 = COM_DXGI_RES_BASE_INDEX + DXGI_RESOURCE_VTABLE_SLOTS
+pub const COM_DXGI_SC_BASE_INDEX: u64 = COM_DXGI_SURF_BASE_INDEX + DXGI_SURFACE_VTABLE_SLOTS
+pub const COM_RUNTIME_END_INDEX: u64 = COM_DXGI_SC_BASE_INDEX + DXGI_SWAPCHAIN_VTABLE_SLOTS
+
+/// Byte offset inside `static_page_va` where D3D10 runtime vtables begin.
+priv const VTABLE_OFF_RUNTIME: u64 = 0x100
+priv const RUNTIME_TOTAL_SLOTS: u64 = COM_RUNTIME_END_INDEX - COM_DEVICE_BASE_INDEX
+/// `0x100 + 483 * 8 = 0x1018` bytes; allocate at least 8 KiB before page align.
+priv const STATIC_PAGE_MIN_BYTES_V2: u64 = 0x2000
+
+/// Direct3D 10 / 10.1 COM object classes managed by `D3d10State`.
+@derive(Copy, Eq, Hash, Show)
+pub enum ComKind {
+    Device
+    Device1
+    Buffer
+    Texture1D
+    Texture2D
+    Texture3D
+    Srv
+    Srv1
+    Rtv
+    Dsv
+    InputLayout
+    VertexShader
+    PixelShader
+    GeometryShader
+    BlendState
+    BlendState1
+    DepthStencilState
+    RasterizerState
+    SamplerState
+    Query
+    Predicate
+    Counter
+    Multithread
+    DxgiDevice
+    DxgiResource
+    DxgiSurface
+    DxgiSwapChain
+}
+
+pub fn ComKind.vtable_slots(kind: ComKind) -> u64 {
+    match kind {
+        .Device => DEVICE_VTABLE_SLOTS
+        .Device1 => DEVICE1_VTABLE_SLOTS
+        .Buffer | .Texture1D | .Texture2D | .Texture3D => RESOURCE_VTABLE_SLOTS
+        .Srv | .Rtv | .Dsv => VIEW_VTABLE_SLOTS
+        .Srv1 => SRV1_VTABLE_SLOTS
+        .InputLayout | .VertexShader | .PixelShader | .GeometryShader => SHADER_VTABLE_SLOTS
+        .BlendState | .DepthStencilState | .RasterizerState | .SamplerState => STATE_VTABLE_SLOTS
+        .BlendState1 => BLEND1_VTABLE_SLOTS
+        .Query | .Predicate | .Counter => ASYNC_VTABLE_SLOTS
+        .Multithread => MULTITHREAD_VTABLE_SLOTS
+        .DxgiDevice => DXGI_DEVICE_VTABLE_SLOTS
+        .DxgiResource => DXGI_RESOURCE_VTABLE_SLOTS
+        .DxgiSurface => DXGI_SURFACE_VTABLE_SLOTS
+        .DxgiSwapChain => DXGI_SWAPCHAIN_VTABLE_SLOTS
+    }
+}
+
+pub fn ComKind.base_index(kind: ComKind) -> u64 {
+    match kind {
+        .Device => COM_DEVICE_BASE_INDEX
+        .Device1 => COM_DEVICE1_BASE_INDEX
+        .Buffer => COM_BUFFER_BASE_INDEX
+        .Texture1D => COM_TEX1D_BASE_INDEX
+        .Texture2D => COM_TEX2D_BASE_INDEX
+        .Texture3D => COM_TEX3D_BASE_INDEX
+        .Srv => COM_SRV_BASE_INDEX
+        .Srv1 => COM_SRV1_BASE_INDEX
+        .Rtv => COM_RTV_BASE_INDEX
+        .Dsv => COM_DSV_BASE_INDEX
+        .InputLayout => COM_IL_BASE_INDEX
+        .VertexShader => COM_VS_BASE_INDEX
+        .PixelShader => COM_PS_BASE_INDEX
+        .GeometryShader => COM_GS_BASE_INDEX
+        .BlendState => COM_BLEND_BASE_INDEX
+        .BlendState1 => COM_BLEND1_BASE_INDEX
+        .DepthStencilState => COM_DSS_BASE_INDEX
+        .RasterizerState => COM_RAST_BASE_INDEX
+        .SamplerState => COM_SAMPLER_BASE_INDEX
+        .Query => COM_QUERY_BASE_INDEX
+        .Predicate => COM_PREDICATE_BASE_INDEX
+        .Counter => COM_COUNTER_BASE_INDEX
+        .Multithread => COM_MULTITHREAD_BASE_INDEX
+        .DxgiDevice => COM_DXGI_DEV_BASE_INDEX
+        .DxgiResource => COM_DXGI_RES_BASE_INDEX
+        .DxgiSurface => COM_DXGI_SURF_BASE_INDEX
+        .DxgiSwapChain => COM_DXGI_SC_BASE_INDEX
+    }
+}
+
+pub fn ComKind.is_device(kind: ComKind) -> bool {
+    kind is .Device | .Device1
+}
+
+pub fn ComKind.is_resource(kind: ComKind) -> bool {
+    kind is .Buffer | .Texture1D | .Texture2D | .Texture3D
+}
+
+/// Compute the synthetic COM vtable dispatch token for `(base, stride, kind, slot)`.
+pub fn com_method_token(base: u64, stride: u64, kind: ComKind, slot: u64) -> Option<u64> {
+    if base == 0u64 || stride == 0u64 || slot >= kind.vtable_slots() {
+        return .None
+    }
+    let .Some(off) = checked_mul64(kind.base_index() + slot, stride) else { return .None }
+    checked_add64(base, off)
+}
+
+/// Decode a synthetic dispatch VA relative to `(base, stride)` into `(ComKind, slot)`.
+pub fn decode_com_method_va(base: u64, stride: u64, va: u64) -> Option<(ComKind, u64)> {
+    if base == 0u64 || stride == 0u64 || va < base {
+        return .None
+    }
+    let delta = va - base
+    if (delta % stride) != 0u64 {
+        return .None
+    }
+    let idx = delta / stride
+    if idx < COM_DEVICE_BASE_INDEX || idx >= COM_RUNTIME_END_INDEX {
+        return .None
+    }
+    if idx < COM_DEVICE1_BASE_INDEX { return .Some((.Device, idx - COM_DEVICE_BASE_INDEX)) }
+    if idx < COM_BUFFER_BASE_INDEX { return .Some((.Device1, idx - COM_DEVICE1_BASE_INDEX)) }
+    if idx < COM_TEX1D_BASE_INDEX { return .Some((.Buffer, idx - COM_BUFFER_BASE_INDEX)) }
+    if idx < COM_TEX2D_BASE_INDEX { return .Some((.Texture1D, idx - COM_TEX1D_BASE_INDEX)) }
+    if idx < COM_TEX3D_BASE_INDEX { return .Some((.Texture2D, idx - COM_TEX2D_BASE_INDEX)) }
+    if idx < COM_SRV_BASE_INDEX { return .Some((.Texture3D, idx - COM_TEX3D_BASE_INDEX)) }
+    if idx < COM_SRV1_BASE_INDEX { return .Some((.Srv, idx - COM_SRV_BASE_INDEX)) }
+    if idx < COM_RTV_BASE_INDEX { return .Some((.Srv1, idx - COM_SRV1_BASE_INDEX)) }
+    if idx < COM_DSV_BASE_INDEX { return .Some((.Rtv, idx - COM_RTV_BASE_INDEX)) }
+    if idx < COM_IL_BASE_INDEX { return .Some((.Dsv, idx - COM_DSV_BASE_INDEX)) }
+    if idx < COM_VS_BASE_INDEX { return .Some((.InputLayout, idx - COM_IL_BASE_INDEX)) }
+    if idx < COM_PS_BASE_INDEX { return .Some((.VertexShader, idx - COM_VS_BASE_INDEX)) }
+    if idx < COM_GS_BASE_INDEX { return .Some((.PixelShader, idx - COM_PS_BASE_INDEX)) }
+    if idx < COM_BLEND_BASE_INDEX { return .Some((.GeometryShader, idx - COM_GS_BASE_INDEX)) }
+    if idx < COM_BLEND1_BASE_INDEX { return .Some((.BlendState, idx - COM_BLEND_BASE_INDEX)) }
+    if idx < COM_DSS_BASE_INDEX { return .Some((.BlendState1, idx - COM_BLEND1_BASE_INDEX)) }
+    if idx < COM_RAST_BASE_INDEX { return .Some((.DepthStencilState, idx - COM_DSS_BASE_INDEX)) }
+    if idx < COM_SAMPLER_BASE_INDEX { return .Some((.RasterizerState, idx - COM_RAST_BASE_INDEX)) }
+    if idx < COM_QUERY_BASE_INDEX { return .Some((.SamplerState, idx - COM_SAMPLER_BASE_INDEX)) }
+    if idx < COM_PREDICATE_BASE_INDEX { return .Some((.Query, idx - COM_QUERY_BASE_INDEX)) }
+    if idx < COM_COUNTER_BASE_INDEX { return .Some((.Predicate, idx - COM_PREDICATE_BASE_INDEX)) }
+    if idx < COM_MULTITHREAD_BASE_INDEX { return .Some((.Counter, idx - COM_COUNTER_BASE_INDEX)) }
+    if idx < COM_DXGI_DEV_BASE_INDEX { return .Some((.Multithread, idx - COM_MULTITHREAD_BASE_INDEX)) }
+    if idx < COM_DXGI_RES_BASE_INDEX { return .Some((.DxgiDevice, idx - COM_DXGI_DEV_BASE_INDEX)) }
+    if idx < COM_DXGI_SURF_BASE_INDEX { return .Some((.DxgiResource, idx - COM_DXGI_RES_BASE_INDEX)) }
+    if idx < COM_DXGI_SC_BASE_INDEX { return .Some((.DxgiSurface, idx - COM_DXGI_SURF_BASE_INDEX)) }
+    .Some((.DxgiSwapChain, idx - COM_DXGI_SC_BASE_INDEX))
+}
+
+/// Populate all D3D10 runtime vtables inside `page_va` before sealing `PROT_READ`.
+priv fn populate_runtime_vtables(
+    page_va: u64,
+    dispatch_base: u64,
+    dispatch_stride: u64,
+) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    for rel in 0u64..RUNTIME_TOTAL_SLOTS {
+        let token = dispatch_base + (COM_DEVICE_BASE_INDEX + rel) * dispatch_stride
+        port_guest_mem.wr_u64(page_va + VTABLE_OFF_RUNTIME + rel * 8u64, token)?
+    }
+}
+
+priv fn runtime_vtable_va(state: D3d10State, kind: ComKind) -> u64 {
+    if state.destroyed || state.static_page_va == 0u64 {
+        return 0u64
+    }
+    let rel = kind.base_index() - COM_DEVICE_BASE_INDEX
+    state.static_page_va + VTABLE_OFF_RUNTIME + rel * 8u64
+}
+
+// ---------------------------------------------------------------------------
+// Arena allocator (non-recycling `PROT_RW` 16-byte COM object headers)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct ComArena {
+    base: u64
+    len: u64
+    used: u64
+}
+
+priv fn ensure_scratch(mut state: D3d10State) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return .None
+    }
+    if state.scratch_va != 0u64 {
+        return .Some(state.scratch_va)
+    }
+    let raw_ps = port_guest_mem.page_size()
+    let page_sz = if raw_ps == 0u64 { 4096u64 } else { raw_ps }
+    let len = std.num.max(page_sz, 4096u64)
+    let .Ok(va) = try port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false) else {
+        return .None
+    }
+    port_guest_mem.GuestMemSys.zero(va, len)
+    state.scratch_va = va
+    state.scratch_len = len
+    .Some(va)
+}
+
+priv fn alloc_com_header(mut state: D3d10State) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return .None
+    }
+    let n = state.com_arenas.len()
+    if n > 0u64 {
+        let last = state.com_arenas[n - 1u64]
+        if last.used + COM_HEADER_SIZE <= last.len {
+            let va = last.base + last.used
+            state.com_arenas[n - 1u64].used = last.used + COM_HEADER_SIZE
+            return .Some(va)
+        }
+    }
+    let raw_ps = port_guest_mem.page_size()
+    let page_sz = if raw_ps == 0u64 { 4096u64 } else { raw_ps }
+    let .Ok(base) = try port_guest_mem.vm_alloc(0u64, page_sz, port_guest_mem.PROT_RW, false) else {
+        return .None
+    }
+    port_guest_mem.GuestMemSys.zero(base, page_sz)
+    state.com_arenas.push(ComArena { base, len: page_sz, used: COM_HEADER_SIZE })
+    .Some(base)
+}
+
+// ---------------------------------------------------------------------------
+// Generational COM table and payloads
+// ---------------------------------------------------------------------------
+
+priv struct D3d10DeviceData {
+    d11_dev_va: u64
+    d11_ctx_va: u64
+    feature_level: u32
+    creation_flags: u32
+    is_d3d10_1: bool
+    text_filter_w: u32
+    text_filter_h: u32
+    multithread_protected: bool
+    bindings: D3d10Bindings
+}
+
+@derive(Copy)
+priv struct ChildData {
+    device_va: u64
+    d11_va: u64
+    owner_res_va: u64
+    subresource: u32
+}
+
+priv enum ComPayload {
+    Device(D3d10DeviceData)
+    Child(ChildData)
+}
+
+priv struct ComEntry {
+    kind: ComKind
+    guest_va: u64
+    refcount: u32
+    payload: ComPayload
+}
+
+priv struct ComSlot {
+    generation: u32
+    entry: Option<ComEntry>
+}
+
+@derive(Copy, Eq)
+priv struct ComId {
+    slot: u32
+    generation: u32
+}
+
+priv fn encode_com_cookie(slot: u32, gen: u32) -> u64 {
+    (gen.to_u64() << 32) | (0x02u64 << 24) | (slot.to_u64() & 0x00FF_FFFFu64)
+}
+
+priv fn alloc_com_object(
+    mut state: D3d10State,
+    kind: ComKind,
+    move payload: ComPayload,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let vtbl_va = runtime_vtable_va(state, kind)
+    if vtbl_va == 0u64 {
+        return .None
+    }
+    let .Some(guest_va) = alloc_com_header(mut state) else {
+        return .None
+    }
+    let (slot_idx, gen): (u32, u32) = if state.com_free.try_pop() is .Some(reused) {
+        let i = reused.to_u64()
+        let g = state.com_slots[i].generation
+        state.com_slots[i].entry = .Some(ComEntry { kind, guest_va, refcount: 1u32, payload: move payload })
+        (reused, g)
+    } else {
+        let len = state.com_slots.len()
+        if len >= MAX_COM_SLOTS {
+            return .None
+        }
+        let ni = len.to_u32()
+        state.com_slots.push(ComSlot {
+            generation: 1u32
+            entry: .Some(ComEntry { kind, guest_va, refcount: 1u32, payload: move payload })
+        })
+        (ni, 1u32)
+    }
+    let cookie = encode_com_cookie(slot_idx, gen)
+    port_guest_mem.GuestMemSys.wr_u64(guest_va, vtbl_va)
+    port_guest_mem.GuestMemSys.wr_u64(guest_va + 8u64, cookie)
+    state.com_by_va.insert(guest_va, slot_idx)
+    state.live_com += 1u64
+    .Some(guest_va)
+}
+
+priv fn alloc_child(
+    mut state: D3d10State,
+    kind: ComKind,
+    device_va: u64,
+    d11_va: u64,
+    owner_res_va: u64,
+    subresource: u32,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    alloc_com_object(mut state, kind, .Child(ChildData { device_va, d11_va, owner_res_va, subresource }))
+}
+
+priv fn resolve_com_id(state: D3d10State, this_va: u64) -> Option<ComId> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || this_va == 0u64 {
+        return .None
+    }
+    let .Some(slot_idx) = state.com_by_va.lookup(this_va) else { return .None }
+    let i = slot_idx.to_u64()
+    if i >= state.com_slots.len() {
+        return .None
+    }
+    let gen = state.com_slots[i].generation
+    if gen == 0u32 {
+        return .None
+    }
+    match state.com_slots[i].entry {
+        .Some(e) => {
+            if e.guest_va != this_va {
+                return .None
+            }
+            if port_guest_mem.GuestMemSys.rd_u64(this_va + 8u64) != encode_com_cookie(slot_idx, gen) {
+                return .None
+            }
+            .Some(ComId { slot: slot_idx, generation: gen })
+        }
+        .None => .None
+    }
+}
+
+priv fn com_take(mut state: D3d10State, id: ComId) -> Option<ComEntry> {
+    if id.generation == 0u32 {
+        return .None
+    }
+    let i = id.slot.to_u64()
+    if i >= state.com_slots.len() || state.com_slots[i].generation != id.generation {
+        return .None
+    }
+    let empty: Option<ComEntry> = .None
+    std.mem.replace(mut state.com_slots[i].entry, move empty)
+}
+
+priv fn com_put(mut state: D3d10State, id: ComId, move entry: ComEntry) {
+    let i = id.slot.to_u64()
+    if i < state.com_slots.len() {
+        state.com_slots[i].entry = .Some(move entry)
+    }
+}
+
+priv fn resolve_com_kind(state: D3d10State, this_va: u64) -> Option<ComKind> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = resolve_com_id(state, this_va) else { return .None }
+    match state.com_slots[id.slot.to_u64()].entry {
+        .Some(e) => .Some(e.kind)
+        .None => .None
+    }
+}
+
+priv fn resolve_child(state: D3d10State, this_va: u64) -> Option<(ComKind, ChildData)> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = resolve_com_id(state, this_va) else { return .None }
+    match state.com_slots[id.slot.to_u64()].entry {
+        .Some(e) => if e.payload is .Child(cd) { .Some((e.kind, cd)) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn resolve_device_pair(state: D3d10State, dev_va: u64) -> Option<(u64, u64, u32, bool)> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = resolve_com_id(state, dev_va) else { return .None }
+    match state.com_slots[id.slot.to_u64()].entry {
+        .Some(e) => if e.payload is .Device(dd) {
+            .Some((dd.d11_dev_va, dd.d11_ctx_va, dd.feature_level, dd.is_d3d10_1))
+        } else { .None }
+        .None => .None
+    }
+}
+
+priv fn com_add_ref_inner(mut state: D3d10State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = resolve_com_id(state, this_va) else { return 0u32 }
+    let .Some(entry) = com_take(mut state, id) else { return 0u32 }
+    let next = if entry.refcount < std.u32.MAX { entry.refcount + 1u32 } else { std.u32.MAX }
+    entry.refcount = next
+    com_put(mut state, id, move entry)
+    next
+}
+
+// ---------------------------------------------------------------------------
+// Weak-binding detachment when a D3D10 object drops to refcount 0
+// ---------------------------------------------------------------------------
+
+priv fn sync_clear_d11_stage_cbs(
+    mut d11: win32_d3d11.D3d11State, d11_ctx: u64, stage: u32, scr_null: u64, slots: [u32],
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    for i in 0u64..slots.len() {
+        win32_d3d11.ctx_set_cbs(mut d11, d11_ctx, stage, slots[i], 1u32, scr_null)
+    }
+}
+
+priv fn sync_clear_d11_stage_srvs(
+    mut d11: win32_d3d11.D3d11State, d11_ctx: u64, stage: u32, scr_null: u64, slots: [u32],
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    for i in 0u64..slots.len() {
+        win32_d3d11.ctx_set_srvs(mut d11, d11_ctx, stage, slots[i], 1u32, scr_null)
+    }
+}
+
+priv fn sync_clear_d11_stage_samplers(
+    mut d11: win32_d3d11.D3d11State, d11_ctx: u64, stage: u32, scr_null: u64, slots: [u32],
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    for i in 0u64..slots.len() {
+        win32_d3d11.ctx_set_samplers(mut d11, d11_ctx, stage, slots[i], 1u32, scr_null)
+    }
+}
+
+priv fn unbind_dead_object_from_device(
+    mut state: D3d10State,
+    mut d11: win32_d3d11.D3d11State,
+    dev_va: u64,
+    dead_va: u64,
+    kind: ComKind,
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if dev_va == 0u64 || dead_va == 0u64 {
+        return
+    }
+    let .Some(scr) = ensure_scratch(mut state) else { return }
+    let .Some(did) = resolve_com_id(state, dev_va) else { return }
+    let .Some(entry) = com_take(mut state, did) else { return }
+    let dd = match move entry.payload {
+        .Device(d) => move d
+        other => {
+            entry.payload = move other
+            com_put(mut state, did, move entry)
+            return
+        }
+    }
+    let d11_ctx = dd.d11_ctx_va
+    let null_ptr_va = scr + SCR_PTR_ARRAY
+    port_guest_mem.GuestMemSys.wr_u64(null_ptr_va, 0u64)
+
+    let clr_vs = false
+    let clr_ps = false
+    let clr_gs = false
+    let clr_il = false
+    let clr_ib = false
+    let clr_blend = false
+    let clr_dss = false
+    let clr_rs = false
+    let clr_pred = false
+    let clr_rtvs = false
+    let vs_cbs: Vec<u32> = []
+    let ps_cbs: Vec<u32> = []
+    let gs_cbs: Vec<u32> = []
+    let vs_srvs: Vec<u32> = []
+    let ps_srvs: Vec<u32> = []
+    let gs_srvs: Vec<u32> = []
+    let vs_smp: Vec<u32> = []
+    let ps_smp: Vec<u32> = []
+    let gs_smp: Vec<u32> = []
+    let ia_vbs: Vec<u32> = []
+    let kept_rtvs: Vec<u64> = []
+    let kept_dsv: u64 = 0u64
+    let blend_mask: u32 = dd.bindings.om_sample_mask
+    let blend_f: [u32; 4] = dd.bindings.om_blend_factor
+    let stencil_ref: u32 = dd.bindings.om_stencil_ref
+
+    match kind {
+        .VertexShader => if dd.bindings.vs == dead_va { dd.bindings.vs = 0u64; clr_vs = true }
+        .PixelShader => if dd.bindings.ps == dead_va { dd.bindings.ps = 0u64; clr_ps = true }
+        .GeometryShader => if dd.bindings.gs == dead_va { dd.bindings.gs = 0u64; clr_gs = true }
+        .InputLayout => if dd.bindings.ia_il == dead_va { dd.bindings.ia_il = 0u64; clr_il = true }
+        .BlendState | .BlendState1 => if dd.bindings.om_blend == dead_va { dd.bindings.om_blend = 0u64; clr_blend = true }
+        .DepthStencilState => if dd.bindings.om_dss == dead_va { dd.bindings.om_dss = 0u64; clr_dss = true }
+        .RasterizerState => if dd.bindings.rs_state == dead_va { dd.bindings.rs_state = 0u64; clr_rs = true }
+        .Predicate | .Query => if dd.bindings.predicate == dead_va {
+            dd.bindings.predicate = 0u64
+            dd.bindings.predicate_value = 0u32
+            clr_pred = true
+        }
+        .Buffer => {
+            vs_cbs = clear_matching_slots(mut dd.bindings.vs_cbs, dead_va)
+            ps_cbs = clear_matching_slots(mut dd.bindings.ps_cbs, dead_va)
+            gs_cbs = clear_matching_slots(mut dd.bindings.gs_cbs, dead_va)
+            ia_vbs = clear_matching_slots(mut dd.bindings.ia_vbs, dead_va)
+            if dd.bindings.ia_ib == dead_va { dd.bindings.ia_ib = 0u64; clr_ib = true }
+        }
+        .Srv | .Srv1 => {
+            vs_srvs = clear_matching_slots(mut dd.bindings.vs_srvs, dead_va)
+            ps_srvs = clear_matching_slots(mut dd.bindings.ps_srvs, dead_va)
+            gs_srvs = clear_matching_slots(mut dd.bindings.gs_srvs, dead_va)
+        }
+        .SamplerState => {
+            vs_smp = clear_matching_slots(mut dd.bindings.vs_samplers, dead_va)
+            ps_smp = clear_matching_slots(mut dd.bindings.ps_samplers, dead_va)
+            gs_smp = clear_matching_slots(mut dd.bindings.gs_samplers, dead_va)
+        }
+        .Rtv | .Dsv => {
+            let hit = clear_matching_slots(mut dd.bindings.om_rtvs, dead_va)
+            if !hit.is_empty() || dd.bindings.om_dsv == dead_va {
+                if dd.bindings.om_dsv == dead_va { dd.bindings.om_dsv = 0u64 }
+                clr_rtvs = true
+                for i in 0u64..D3D10_RTV_SLOT_COUNT { kept_rtvs.push(dd.bindings.om_rtvs[i]) }
+                kept_dsv = dd.bindings.om_dsv
+            }
+        }
+        _ => {}
+    }
+    entry.payload = .Device(move dd)
+    com_put(mut state, did, move entry)
+
+    if d11.destroyed || d11_ctx == 0u64 {
+        return
+    }
+    if clr_vs { win32_d3d11.ctx_set_shader(mut d11, d11_ctx, 0u32, 0u64, 0u32) }
+    if clr_ps { win32_d3d11.ctx_set_shader(mut d11, d11_ctx, 1u32, 0u64, 0u32) }
+    if clr_gs { win32_d3d11.ctx_set_shader(mut d11, d11_ctx, 3u32, 0u64, 0u32) }
+    if clr_il { win32_d3d11.ctx_ia_set_input_layout(mut d11, d11_ctx, 0u64) }
+    if clr_ib { win32_d3d11.ctx_ia_set_index_buffer(mut d11, d11_ctx, 0u64, 0u32, 0u32) }
+    if clr_blend {
+        for i in 0u64..4u64 { port_guest_mem.GuestMemSys.wr_u32(scr + SCR_DESC + i * 4u64, blend_f[i]) }
+        win32_d3d11.ctx_om_set_blend_state(mut d11, d11_ctx, 0u64, scr + SCR_DESC, blend_mask)
+    }
+    if clr_dss { win32_d3d11.ctx_om_set_depth_stencil_state(mut d11, d11_ctx, 0u64, stencil_ref) }
+    if clr_rs { win32_d3d11.ctx_rs_set_state(mut d11, d11_ctx, 0u64) }
+    if clr_pred { win32_d3d11.ctx_set_predication(mut d11, d11_ctx, 0u64, 0u32) }
+    sync_clear_d11_stage_cbs(mut d11, d11_ctx, 0u32, null_ptr_va, vs_cbs.view_of())
+    sync_clear_d11_stage_cbs(mut d11, d11_ctx, 1u32, null_ptr_va, ps_cbs.view_of())
+    sync_clear_d11_stage_cbs(mut d11, d11_ctx, 3u32, null_ptr_va, gs_cbs.view_of())
+    sync_clear_d11_stage_srvs(mut d11, d11_ctx, 0u32, null_ptr_va, vs_srvs.view_of())
+    sync_clear_d11_stage_srvs(mut d11, d11_ctx, 1u32, null_ptr_va, ps_srvs.view_of())
+    sync_clear_d11_stage_srvs(mut d11, d11_ctx, 3u32, null_ptr_va, gs_srvs.view_of())
+    sync_clear_d11_stage_samplers(mut d11, d11_ctx, 0u32, null_ptr_va, vs_smp.view_of())
+    sync_clear_d11_stage_samplers(mut d11, d11_ctx, 1u32, null_ptr_va, ps_smp.view_of())
+    sync_clear_d11_stage_samplers(mut d11, d11_ctx, 3u32, null_ptr_va, gs_smp.view_of())
+    for i in 0u64..ia_vbs.len() {
+        let s = ia_vbs[i]
+        if s.to_u64() < win32_d3d11.D3D11_IA_VB_SLOT_COUNT {
+            port_guest_mem.GuestMemSys.wr_u64(scr + SCR_PTR_ARRAY, 0u64)
+            port_guest_mem.GuestMemSys.wr_u32(scr + SCR_OUT0, 0u32)
+            win32_d3d11.ctx_ia_set_vertex_buffers(mut d11, d11_ctx, s, 1u32, scr + SCR_PTR_ARRAY, scr + SCR_OUT0, scr + SCR_OUT0)
+        }
+    }
+    if clr_rtvs {
+        for i in 0u64..D3D10_RTV_SLOT_COUNT {
+            let rv = kept_rtvs[i]
+            let d11_rv: u64 = if rv != 0u64 {
+                if resolve_child(state, rv) is .Some((_, cd)) { cd.d11_va } else { 0u64 }
+            } else { 0u64 }
+            port_guest_mem.GuestMemSys.wr_u64(scr + SCR_PTR_ARRAY + i * 8u64, d11_rv)
+        }
+        let d11_dv: u64 = if kept_dsv != 0u64 {
+            if resolve_child(state, kept_dsv) is .Some((_, cd)) { cd.d11_va } else { 0u64 }
+        } else { 0u64 }
+        win32_d3d11.ctx_om_set_render_targets(mut d11, d11_ctx, D3D10_RTV_SLOT_COUNT.to_u32(), scr + SCR_PTR_ARRAY, d11_dv)
+    }
+}
+
+priv fn remove_com_slot_on_zero(mut state: D3d10State, id: ComId) -> Option<ComEntry> needs { port_guest_mem.GuestMemSys } {
+    let i = id.slot.to_u64()
+    let empty: Option<ComEntry> = .None
+    let .Some(entry) = std.mem.replace(mut state.com_slots[i].entry, move empty) else { return .None }
+    let _ = state.com_by_va.remove(entry.guest_va)
+    port_guest_mem.GuestMemSys.wr_u64(entry.guest_va, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(entry.guest_va + 8u64, 0u64)
+    let gen = state.com_slots[i].generation
+    if gen > 0u32 && gen < std.u32.MAX {
+        state.com_slots[i].generation = gen + 1u32
+        state.com_free.push(id.slot)
+    } else {
+        state.com_slots[i].generation = 0u32
+    }
+    if state.live_com > 0u64 {
+        state.live_com -= 1u64
+    }
+    .Some(move entry)
+}
+
+priv fn release_d11_swapchain(
+    mut d11: win32_d3d11.D3d11State,
+    d11_sc_va: u64,
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if d11.destroyed || d11_sc_va == 0u64 {
+        return
+    }
+    let rel_va = d11.dxgi.dispatch_base + (win32_dxgi.METHOD_SWAPCHAIN_BASE + win32_dxgi.SC_RELEASE) * win32_dxgi.DISPATCH_STRIDE
+    let a = win32_d3d11.Win64Args.from_host_call(d11_sc_va, 0u64, 0u64, 0u64, 0u64)
+    let _ = win32_d3d11.dispatch_dxgi_va(mut d11, rel_va, a)
+}
+
+priv fn finalize_com_entry(
+    mut state: D3d10State,
+    mut d11: win32_d3d11.D3d11State,
+    move entry: ComEntry,
+    mut queue: Vec<u64>,
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let kind = entry.kind
+    let dead_va = entry.guest_va
+    match move entry.payload {
+        .Device(dd) => {
+            if !d11.destroyed {
+                if dd.d11_ctx_va != 0u64 {
+                    win32_d3d11.ctx_clear_state(mut d11, dd.d11_ctx_va)
+                    let _ = win32_d3d11.com_release(mut d11, dd.d11_ctx_va)
+                }
+                if dd.d11_dev_va != 0u64 {
+                    let _ = win32_d3d11.com_release(mut d11, dd.d11_dev_va)
+                }
+            }
+        }
+        .Child(cd) => {
+            if kind is .Multithread | .DxgiDevice | .DxgiSwapChain {
+                if kind == .DxgiSwapChain {
+                    release_d11_swapchain(mut d11, cd.d11_va)
+                } else if !d11.destroyed && cd.d11_va != 0u64 {
+                    let _ = win32_d3d11.com_release(mut d11, cd.d11_va)
+                }
+                if cd.device_va != 0u64 {
+                    queue.push(cd.device_va)
+                }
+                return
+            }
+            if kind is .DxgiResource | .DxgiSurface {
+                if !d11.destroyed && cd.d11_va != 0u64 {
+                    let _ = win32_d3d11.com_release(mut d11, cd.d11_va)
+                }
+                if cd.owner_res_va != 0u64 {
+                    queue.push(cd.owner_res_va)
+                }
+                return
+            }
+            unbind_dead_object_from_device(mut state, mut d11, cd.device_va, dead_va, kind)
+            if kind == .Texture2D && cd.d11_va != 0u64 {
+                if state.d11_backbuf_to_d10.lookup(cd.d11_va) is .Some(mapped) && mapped == dead_va {
+                    let _ = state.d11_backbuf_to_d10.remove(cd.d11_va)
+                }
+            }
+            if !d11.destroyed && cd.d11_va != 0u64 {
+                let _ = win32_d3d11.com_release(mut d11, cd.d11_va)
+            }
+            if cd.owner_res_va != 0u64 {
+                queue.push(cd.owner_res_va)
+            }
+        }
+    }
+}
+
+priv fn com_release_inner(
+    mut state: D3d10State,
+    mut d11: win32_d3d11.D3d11State,
+    this_va: u64,
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let .Some(id) = resolve_com_id(state, this_va) else { return 0u32 }
+    let .Some(entry) = com_take(mut state, id) else { return 0u32 }
+    if entry.refcount > 1u32 {
+        let next = entry.refcount - 1u32
+        entry.refcount = next
+        com_put(mut state, id, move entry)
+        return next
+    }
+    com_put(mut state, id, move entry)
+    let .Some(dead) = remove_com_slot_on_zero(mut state, id) else { return 0u32 }
+    let queue: Vec<u64> = []
+    finalize_com_entry(mut state, mut d11, move dead, mut queue)
+    let cursor: u64 = 0u64
+    while cursor < queue.len() {
+        let target = queue[cursor]
+        cursor += 1u64
+        let .Some(tid) = resolve_com_id(state, target) else { continue }
+        let .Some(te) = com_take(mut state, tid) else { continue }
+        if te.refcount > 1u32 {
+            te.refcount -= 1u32
+            com_put(mut state, tid, move te)
+        } else {
+            com_put(mut state, tid, move te)
+            if remove_com_slot_on_zero(mut state, tid) is .Some(tdead) {
+                finalize_com_entry(mut state, mut d11, move tdead, mut queue)
+            }
+        }
+    }
+    0u32
+}
+
+// ---------------------------------------------------------------------------
+// `IUnknown::QueryInterface` (including DXGI tear-offs and `ID3D10Multithread`)
+// ---------------------------------------------------------------------------
+
+priv fn same_ptr_iid_ok(kind: ComKind, iid: port_bytes.Guid) -> bool {
+    if iid == IID_IUnknown {
+        return true
+    }
+    match kind {
+        .Device => iid == iid_id3d10_device()
+        .Device1 => iid == iid_id3d10_device() || iid == iid_id3d10_device1()
+        .Buffer => iid == iid_id3d10_device_child() || iid == iid_id3d10_resource() || iid == iid_id3d10_buffer()
+        .Texture1D => iid == iid_id3d10_device_child() || iid == iid_id3d10_resource() || iid == iid_id3d10_texture1d()
+        .Texture2D => iid == iid_id3d10_device_child() || iid == iid_id3d10_resource() || iid == iid_id3d10_texture2d()
+        .Texture3D => iid == iid_id3d10_device_child() || iid == iid_id3d10_resource() || iid == iid_id3d10_texture3d()
+        .Srv => iid == iid_id3d10_device_child() || iid == iid_id3d10_view() || iid == iid_id3d10_srv()
+        .Srv1 => iid == iid_id3d10_device_child() || iid == iid_id3d10_view() || iid == iid_id3d10_srv() || iid == iid_id3d10_srv1()
+        .Rtv => iid == iid_id3d10_device_child() || iid == iid_id3d10_view() || iid == iid_id3d10_rtv()
+        .Dsv => iid == iid_id3d10_device_child() || iid == iid_id3d10_view() || iid == iid_id3d10_dsv()
+        .InputLayout => iid == iid_id3d10_device_child() || iid == iid_id3d10_input_layout()
+        .VertexShader => iid == iid_id3d10_device_child() || iid == iid_id3d10_vertex_shader()
+        .PixelShader => iid == iid_id3d10_device_child() || iid == iid_id3d10_pixel_shader()
+        .GeometryShader => iid == iid_id3d10_device_child() || iid == iid_id3d10_geometry_shader()
+        .BlendState => iid == iid_id3d10_device_child() || iid == iid_id3d10_blend_state()
+        .BlendState1 => iid == iid_id3d10_device_child() || iid == iid_id3d10_blend_state() || iid == iid_id3d10_blend_state1()
+        .DepthStencilState => iid == iid_id3d10_device_child() || iid == iid_id3d10_depth_stencil_state()
+        .RasterizerState => iid == iid_id3d10_device_child() || iid == iid_id3d10_rasterizer_state()
+        .SamplerState => iid == iid_id3d10_device_child() || iid == iid_id3d10_sampler_state()
+        .Query => iid == iid_id3d10_device_child() || iid == iid_id3d10_asynchronous() || iid == iid_id3d10_query()
+        .Predicate => iid == iid_id3d10_device_child() || iid == iid_id3d10_asynchronous() || iid == iid_id3d10_query() || iid == iid_id3d10_predicate()
+        .Counter => iid == iid_id3d10_device_child() || iid == iid_id3d10_asynchronous() || iid == iid_id3d10_counter()
+        .Multithread => iid == iid_id3d10_multithread()
+        .DxgiDevice => iid == iid_idxgi_object() || iid == iid_idxgi_device() || iid == iid_idxgi_device1()
+        .DxgiResource => iid == iid_idxgi_object() || iid == iid_idxgi_device_sub_object() || iid == iid_idxgi_resource() || iid == iid_idxgi_resource1()
+        .DxgiSurface => iid == iid_idxgi_object() || iid == iid_idxgi_device_sub_object() || iid == iid_idxgi_surface() || iid == iid_idxgi_surface1() || iid == iid_idxgi_surface2()
+        .DxgiSwapChain => iid == iid_idxgi_object() || iid == iid_idxgi_device_sub_object()
+            || iid == iid_idxgi_swap_chain() || iid == iid_idxgi_swap_chain1()
+            || iid == iid_idxgi_swap_chain2() || iid == iid_idxgi_swap_chain3() || iid == iid_idxgi_swap_chain4()
+    }
+}
+
+priv fn qi_d11_guid(
+    mut state: D3d10State,
+    mut d11: win32_d3d11.D3d11State,
+    d11_va: u64,
+    guid: win32_dxgi.Guid,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(scr) = ensure_scratch(mut state) else { return .Err(E_OUTOFMEMORY) }
+    let _ = guid.write_guest(scr + SCR_GUID)
+    port_guest_mem.GuestMemSys.wr_u64(scr + SCR_OUT3, 0u64)
+    let hr = win32_d3d11.com_query_interface(mut d11, d11_va, scr + SCR_GUID, scr + SCR_OUT3)
+    if hr != win32_d3d11.S_OK {
+        return .Err(hr_from_u32(hr))
+    }
+    .Ok(port_guest_mem.GuestMemSys.rd_u64(scr + SCR_OUT3))
+}
+
+priv fn com_qi_device(
+    mut state: D3d10State,
+    mut d11: win32_d3d11.D3d11State,
+    dev_va: u64,
+    kind: ComKind,
+    d11_dev_va: u64,
+    iid: port_bytes.Guid,
+    ppv_va: u64,
+) -> i32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if same_ptr_iid_ok(kind, iid) {
+        let _ = com_add_ref_inner(mut state, dev_va)
+        let _ = guest_wr_u64(ppv_va, dev_va)
+        return S_OK
+    }
+    if iid == iid_id3d10_multithread() {
+        let .Some(va) = alloc_child(mut state, .Multithread, dev_va, 0u64, 0u64, 0u32) else {
+            return E_OUTOFMEMORY
+        }
+        let _ = com_add_ref_inner(mut state, dev_va)
+        let _ = guest_wr_u64(ppv_va, va)
+        return S_OK
+    }
+    if iid == iid_idxgi_object() || iid == iid_idxgi_device() || iid == iid_idxgi_device1() {
+        let d11_tear = match qi_d11_guid(mut state, mut d11, d11_dev_va, win32_dxgi.iid_idxgi_device1()) {
+            .Ok(v) => v
+            .Err(hr) => return hr
+        }
+        let .Some(va) = alloc_child(mut state, .DxgiDevice, dev_va, d11_tear, 0u64, 0u32) else {
+            let _ = win32_d3d11.com_release(mut d11, d11_tear)
+            return E_OUTOFMEMORY
+        }
+        let _ = com_add_ref_inner(mut state, dev_va)
+        let _ = guest_wr_u64(ppv_va, va)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn com_qi_resource(
+    mut state: D3d10State,
+    mut d11: win32_d3d11.D3d11State,
+    res_va: u64,
+    kind: ComKind,
+    cd: ChildData,
+    iid: port_bytes.Guid,
+    ppv_va: u64,
+) -> i32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if same_ptr_iid_ok(kind, iid) {
+        let _ = com_add_ref_inner(mut state, res_va)
+        let _ = guest_wr_u64(ppv_va, res_va)
+        return S_OK
+    }
+    if iid == iid_idxgi_object() || iid == iid_idxgi_device_sub_object() || iid == iid_idxgi_resource() || iid == iid_idxgi_resource1() {
+        let d11_tear = match qi_d11_guid(mut state, mut d11, cd.d11_va, win32_dxgi.iid_idxgi_resource1()) {
+            .Ok(v) => v
+            .Err(hr) => return hr
+        }
+        let .Some(va) = alloc_child(mut state, .DxgiResource, cd.device_va, d11_tear, res_va, 0u32) else {
+            let _ = win32_d3d11.com_release(mut d11, d11_tear)
+            return E_OUTOFMEMORY
+        }
+        let _ = com_add_ref_inner(mut state, res_va)
+        let _ = guest_wr_u64(ppv_va, va)
+        return S_OK
+    }
+    if kind == .Texture2D && (iid == iid_idxgi_surface() || iid == iid_idxgi_surface1() || iid == iid_idxgi_surface2()) {
+        let d11_tear = match qi_d11_guid(mut state, mut d11, cd.d11_va, win32_dxgi.iid_idxgi_surface2()) {
+            .Ok(v) => v
+            .Err(hr) => return hr
+        }
+        let .Some(va) = alloc_child(mut state, .DxgiSurface, cd.device_va, d11_tear, res_va, 0u32) else {
+            let _ = win32_d3d11.com_release(mut d11, d11_tear)
+            return E_OUTOFMEMORY
+        }
+        let _ = com_add_ref_inner(mut state, res_va)
+        let _ = guest_wr_u64(ppv_va, va)
+        return S_OK
+    }
+    if iid == iid_idxgi_keyed_mutex() {
+        return match qi_d11_guid(mut state, mut d11, cd.d11_va, win32_dxgi.iid_idxgi_keyed_mutex()) {
+            .Ok(va) => {
+                let _ = guest_wr_u64(ppv_va, va)
+                S_OK
+            }
+            .Err(hr) => hr
+        }
+    }
+    E_NOINTERFACE
+}
+
+priv fn com_query_interface_inner(
+    mut state: D3d10State,
+    mut d11: win32_d3d11.D3d11State,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if !init_req_out_ptr(ppv_va) {
+        return E_POINTER
+    }
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_INVALIDARG }
+    let .Some(kind) = resolve_com_kind(state, this_va) else { return E_INVALIDARG }
+    if kind.is_device() {
+        let .Some((d11_dev, _, _, _)) = resolve_device_pair(state, this_va) else { return E_INVALIDARG }
+        return com_qi_device(mut state, mut d11, this_va, kind, d11_dev, iid, ppv_va)
+    }
+    let .Some((_, cd)) = resolve_child(state, this_va) else { return E_INVALIDARG }
+    if kind.is_resource() {
+        return com_qi_resource(mut state, mut d11, this_va, kind, cd, iid, ppv_va)
+    }
+    if kind is .Multithread | .DxgiDevice {
+        if iid != IID_IUnknown && same_ptr_iid_ok(kind, iid) {
+            let _ = com_add_ref_inner(mut state, this_va)
+            let _ = guest_wr_u64(ppv_va, this_va)
+            return S_OK
+        }
+        return com_query_interface_inner(mut state, mut d11, cd.device_va, riid_va, ppv_va)
+    }
+    if kind is .DxgiResource | .DxgiSurface {
+        if iid != IID_IUnknown && same_ptr_iid_ok(kind, iid) {
+            let _ = com_add_ref_inner(mut state, this_va)
+            let _ = guest_wr_u64(ppv_va, this_va)
+            return S_OK
+        }
+        return com_query_interface_inner(mut state, mut d11, cd.owner_res_va, riid_va, ppv_va)
+    }
+    if same_ptr_iid_ok(kind, iid) {
+        let _ = com_add_ref_inner(mut state, this_va)
+        let _ = guest_wr_u64(ppv_va, this_va)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+// ---------------------------------------------------------------------------
+// Shared `IUnknown` / `ID3D10DeviceChild` and back-buffer wrapping helpers
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_iunknown_slot(
+    mut state: D3d10State,
+    mut d11: win32_d3d11.D3d11State,
+    slot: u64,
+    args: win32_d3d11.Win64Args,
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    match slot {
+        0u64 => hresult_to_rax(com_query_interface_inner(mut state, mut d11, args.rcx, args.rdx, args.r8))
+        1u64 => com_add_ref_inner(mut state, args.rcx).to_u64()
+        2u64 => com_release_inner(mut state, mut d11, args.rcx).to_u64()
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_device_child_slot(
+    mut state: D3d10State,
+    mut d11: win32_d3d11.D3d11State,
+    slot: u64,
+    args: win32_d3d11.Win64Args,
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if slot < 3u64 {
+        return dispatch_iunknown_slot(mut state, mut d11, slot, args)
+    }
+    let .Some((_, cd)) = resolve_child(state, args.rcx) else {
+        if slot == 3u64 { zero_opt_out_ptr(args.rdx); return 0u64 }
+        return hresult_to_rax(E_INVALIDARG)
+    }
+    match slot {
+        3u64 => {
+            if init_req_out_ptr(args.rdx) && cd.device_va != 0u64 && resolve_com_id(state, cd.device_va).is_some() {
+                let _ = com_add_ref_inner(mut state, cd.device_va)
+                let _ = guest_wr_u64(args.rdx, cd.device_va)
+            }
+            0u64
+        }
+        4u64 => hresult_to_rax(hr_from_u32(win32_d3d11.com_get_private_data(mut d11, cd.d11_va, args.rdx, args.r8, args.r9)))
+        5u64 => hresult_to_rax(hr_from_u32(win32_d3d11.com_set_private_data(mut d11, cd.d11_va, args.rdx, low_u32(args.r8), args.r9)))
+        6u64 => hresult_to_rax(hr_from_u32(win32_d3d11.com_set_private_data_interface(mut d11, cd.d11_va, args.rdx, args.r8)))
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+/// Reuse or allocate the `ID3D10Texture2D` wrapper for a D3D11 swapchain back buffer.
+/// Takes ownership of one reference on `d11_tex_va` (releasing duplicates on hit/error).
+priv fn wrap_d11_backbuffer_tex2d(
+    mut state: D3d10State,
+    mut d11: win32_d3d11.D3d11State,
+    device_va: u64,
+    d11_tex_va: u64,
+) -> Result<u64, i32> needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if state.d11_backbuf_to_d10.lookup(d11_tex_va) is .Some(existing_va) {
+        if resolve_com_id(state, existing_va).is_some() {
+            let _ = com_add_ref_inner(mut state, existing_va)
+            let _ = win32_d3d11.com_release(mut d11, d11_tex_va)
+            return .Ok(existing_va)
+        }
+        let _ = state.d11_backbuf_to_d10.remove(d11_tex_va)
+    }
+    let .Some(tex_va) = alloc_child(mut state, .Texture2D, device_va, d11_tex_va, 0u64, 0u32) else {
+        let _ = win32_d3d11.com_release(mut d11, d11_tex_va)
+        return .Err(E_OUTOFMEMORY)
+    }
+    state.d11_backbuf_to_d10.insert(d11_tex_va, tex_va)
+    .Ok(tex_va)
+}
+
+/// Release every live backing D3D11 object referenced by `state`, then tear down `state`.
+priv fn release_all_com_with_d3d11(
+    mut state: D3d10State,
+    mut d11: win32_d3d11.D3d11State,
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let children: Vec<u64> = []
+    let swapchains: Vec<u64> = []
+    let devices: Vec<(u64, u64)> = []
+    for slot in mut state.com_slots {
+        let empty: Option<ComEntry> = .None
+        if std.mem.replace(mut slot.entry, move empty) is .Some(e) {
+            port_guest_mem.GuestMemSys.wr_u64(e.guest_va, 0u64)
+            port_guest_mem.GuestMemSys.wr_u64(e.guest_va + 8u64, 0u64)
+            match move e.payload {
+                .Device(dd) => devices.push((dd.d11_ctx_va, dd.d11_dev_va))
+                .Child(cd) => {
+                    if e.kind == .DxgiSwapChain {
+                        if cd.d11_va != 0u64 { swapchains.push(cd.d11_va) }
+                    } else if cd.d11_va != 0u64 {
+                        children.push(cd.d11_va)
+                    }
+                }
+            }
+        }
+    }
+    if !d11.destroyed {
+        for i in 0u64..devices.len() {
+            let (cva, _) = devices[i]
+            if cva != 0u64 { win32_d3d11.ctx_clear_state(mut d11, cva) }
+        }
+        for i in 0u64..children.len() {
+            let _ = win32_d3d11.com_release(mut d11, children[i])
+        }
+        for i in 0u64..swapchains.len() {
+            release_d11_swapchain(mut d11, swapchains[i])
+        }
+        for i in 0u64..devices.len() {
+            let (cva, dva) = devices[i]
+            if cva != 0u64 { let _ = win32_d3d11.com_release(mut d11, cva) }
+            if dva != 0u64 { let _ = win32_d3d11.com_release(mut d11, dva) }
+        }
+    }
+    state.com_by_va.clear()
+    state.com_slots.clear()
+    state.com_free.clear()
+    state.d11_backbuf_to_d10.clear()
+    state.live_com = 0u64
+}

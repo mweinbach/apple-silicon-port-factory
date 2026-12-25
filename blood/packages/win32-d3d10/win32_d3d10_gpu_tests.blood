@@ -1,0 +1,867 @@
+/// Clean-room MIT/Apache-2.0 unit and live GPU integration tests for
+/// `win32_d3d10` backed by `win32_d3d11` (`dispatch_va_with_d3d11` /
+/// `dispatch_va_with_d3d11_surface` / `D3d10D3d11Bridge`).
+namespace win32_d3d10
+
+priv const FMT_R32G32B32A32_FLOAT: u32 = 2
+priv const FMT_R8G8B8A8_UNORM: u32 = 28
+priv const FMT_D32_FLOAT: u32 = 40
+priv const FMT_R16_UINT: u32 = 57
+priv const TOPO_TRIANGLELIST: u32 = 4
+priv const TOPO_TRIANGLESTRIP: u32 = 5
+
+priv fn alloc_pages(count: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let ps = std.num.max(port_guest_mem.page_size(), 4096u64)
+    let len = ps * count
+    let va = port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false)?
+    port_guest_mem.GuestMemSys.zero(va, len)
+    (va, len)
+}
+
+priv fn free_pages(va: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.vm_free(va, len)).is_ok()
+}
+
+priv fn put_stack(rsp: u64, vals: [u64]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..vals.len() {
+        port_guest_mem.GuestMemSys.wr_u64(rsp + WIN64_HOST_CALL_STACK_OFFSET + i * 8u64, vals[i])
+    }
+}
+
+priv fn put_guid(va: u64, g: port_bytes.Guid) needs { port_guest_mem.GuestMemSys } {
+    let raw = g.to_le_bytes()
+    port_guest_mem.GuestMemSys.write_from(va, raw, 16u64)
+}
+
+priv fn vtbl_slot(obj_va: u64, slot: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vt = port_guest_mem.GuestMemSys.rd_u64(obj_va)
+    port_guest_mem.GuestMemSys.rd_u64(vt + slot * 8u64)
+}
+
+priv fn call_d10(
+    mut d10: D3d10State, mut d11: win32_d3d11.D3d11State,
+    obj_va: u64, slot: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let fn_va = vtbl_slot(obj_va, slot)
+    let a = Win64Args.from_host_call(obj_va, rdx, r8, r9, rsp)
+    dispatch_va_with_d3d11(mut d10, mut d11, fn_va, a) ?? 0xDEAD_BEEFu64
+}
+
+priv fn call_d10_xmm(
+    mut d10: D3d10State, mut d11: win32_d3d11.D3d11State,
+    obj_va: u64, slot: u64, rdx: u64, r8: u64, r9: u64, rsp: u64, xmm3: u32,
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let fn_va = vtbl_slot(obj_va, slot)
+    let a = win32_d3d11.Win64Args.from_host_call_xmm(obj_va, rdx, r8, r9, rsp, 0u32, 0u32, 0u32, xmm3)
+    provide { win32_dxgi.DxgiSurfaceHook.Headless } {
+        dispatch_va_with_d3d11_surface(mut d10, mut d11, fn_va, a) ?? 0xDEAD_BEEFu64
+    }
+}
+
+priv fn call_exp_d11(
+    mut d10: D3d10State, mut d11: win32_d3d11.D3d11State,
+    name: str, rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else { return 0xDEAD_BEEFu64 }
+    let .Some(va) = export_token(id) else { return 0xDEAD_BEEFu64 }
+    dispatch_va_with_d3d11(mut d10, mut d11, va, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)) ?? 0xDEAD_BEEFu64
+}
+
+priv fn hr32(v: u64) -> i32 {
+    (v & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+priv fn create_dev10(
+    mut d10: D3d10State, mut d11: win32_d3d11.D3d11State, flags: u32, out_va: u64, rsp: u64,
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    put_stack(rsp, [D3D10_SDK_VERSION.to_u64(), out_va])
+    let r = call_exp_d11(mut d10, mut d11, "D3D10CreateDevice", 0u64, D3D10_DRIVER_TYPE_HARDWARE.to_u64(), 0u64, flags.to_u64(), rsp)
+    assert hr32(r) == S_OK
+    let dev = port_guest_mem.GuestMemSys.rd_u64(out_va)
+    assert dev != 0u64
+    dev
+}
+
+priv fn words_to_vec(ws: [u32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(ws.len() * 4u64)
+    for i in 0u64..ws.len() { b.push_u32_le(ws[i]) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_sig1(name: str, sys_val: u32, mask_rw: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(1u32)
+    b.push_u32_le(8u32)
+    b.push_u32_le(32u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(sys_val)
+    b.push_u32_le(3u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(mask_rw)
+    b.push_str(name)
+    b.push_byte(0u8)
+    while (b.len() % 4u64) != 0u64 { b.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_sig2(n0: str, n1: str) -> Vec<u8> {
+    let raw0: [u8] = n0
+    let off0: u32 = 56u32
+    let off1: u32 = off0 + raw0.len().to_u32() + 1u32
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(2u32)
+    b.push_u32_le(8u32)
+    b.push_u32_le(off0); b.push_u32_le(0u32); b.push_u32_le(0u32); b.push_u32_le(3u32); b.push_u32_le(0u32); b.push_u32_le(0x0F0Fu32)
+    b.push_u32_le(off1); b.push_u32_le(0u32); b.push_u32_le(0u32); b.push_u32_le(3u32); b.push_u32_le(1u32); b.push_u32_le(0x0F0Fu32)
+    b.push_str(n0); b.push_byte(0u8)
+    b.push_str(n1); b.push_byte(0u8)
+    while (b.len() % 4u64) != 0u64 { b.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn build_sm4_vs(minor: u32, instanced: bool) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let model = 0x40u32 | minor
+    let shdr = if instanced {
+        words_to_vec([
+            0x0001_0000u32 | model, 20u32,
+            0x0300_005Fu32, 0x0010_10F2u32, 0u32,
+            0x0300_005Fu32, 0x0010_10F2u32, 1u32,
+            0x0400_0067u32, 0x0010_20F2u32, 0u32, 1u32,
+            0x0700_0000u32, 0x0010_20F2u32, 0u32, 0x0010_1E46u32, 0u32, 0x0010_1E46u32, 1u32,
+            0x0100_003Eu32,
+        ])
+    } else {
+        words_to_vec([
+            0x0001_0000u32 | model, 15u32,
+            0x0300_005Fu32, 0x0010_10F2u32, 0u32,
+            0x0400_0067u32, 0x0010_20F2u32, 0u32, 1u32,
+            0x0500_0036u32, 0x0010_20F2u32, 0u32, 0x0010_1E46u32, 0u32,
+            0x0100_003Eu32,
+        ])
+    }
+    let isgn = if instanced { make_sig2("POSITION", "OFFSET") } else { make_sig1("POSITION", 0u32, 0x0F0Fu32) }
+    let osgn = make_sig1("SV_Position", 1u32, 0x000Fu32)
+    let cb = dxbc_core.ContainerBuilder.new()
+    cb.push(dxbc_core.FOURCC_ISGN, isgn.view_of())?
+    cb.push(dxbc_core.FOURCC_OSGN, osgn.view_of())?
+    cb.push(dxbc_core.FOURCC_SHDR, shdr.view_of())?
+    cb.finish()?
+}
+
+priv fn build_sm4_ps(minor: u32) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let model = 0x40u32 | minor
+    let shdr = words_to_vec([
+        model, 16u32,
+        0x0400_0059u32, 0x0020_8E46u32, 0u32, 1u32,
+        0x0300_0065u32, 0x0010_20F2u32, 0u32,
+        0x0600_0036u32, 0x0010_20F2u32, 0u32, 0x0020_8E46u32, 0u32, 0u32,
+        0x0100_003Eu32,
+    ])
+    let isgn = words_to_vec([0u32, 8u32])
+    let osgn = make_sig1("SV_Target", 0u32, 0x000Fu32)
+    let cb = dxbc_core.ContainerBuilder.new()
+    cb.push(dxbc_core.FOURCC_ISGN, isgn.view_of())?
+    cb.push(dxbc_core.FOURCC_OSGN, osgn.view_of())?
+    cb.push(dxbc_core.FOURCC_SHDR, shdr.view_of())?
+    cb.finish()?
+}
+
+priv fn wr_buf_desc(va: u64, bw: u32, usage: u32, bind: u32, cpu: u32, misc: u32) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(va, bw)
+    port_guest_mem.GuestMemSys.wr_u32(va + 4u64, usage)
+    port_guest_mem.GuestMemSys.wr_u32(va + 8u64, bind)
+    port_guest_mem.GuestMemSys.wr_u32(va + 12u64, cpu)
+    port_guest_mem.GuestMemSys.wr_u32(va + 16u64, misc)
+}
+
+priv fn wr_tex2d_desc(
+    va: u64, w: u32, h: u32, mips: u32, arr: u32, fmt: u32, usage: u32, bind: u32, cpu: u32, misc: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(va, w)
+    port_guest_mem.GuestMemSys.wr_u32(va + 4u64, h)
+    port_guest_mem.GuestMemSys.wr_u32(va + 8u64, mips)
+    port_guest_mem.GuestMemSys.wr_u32(va + 12u64, arr)
+    port_guest_mem.GuestMemSys.wr_u32(va + 16u64, fmt)
+    port_guest_mem.GuestMemSys.wr_u32(va + 20u64, 1u32)
+    port_guest_mem.GuestMemSys.wr_u32(va + 24u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(va + 28u64, usage)
+    port_guest_mem.GuestMemSys.wr_u32(va + 32u64, bind)
+    port_guest_mem.GuestMemSys.wr_u32(va + 36u64, cpu)
+    port_guest_mem.GuestMemSys.wr_u32(va + 40u64, misc)
+}
+
+priv fn wr_f32x4(va: u64, x: f32, y: f32, z: f32, w: f32) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_f32(va, x)
+    port_guest_mem.GuestMemSys.wr_f32(va + 4u64, y)
+    port_guest_mem.GuestMemSys.wr_f32(va + 8u64, z)
+    port_guest_mem.GuestMemSys.wr_f32(va + 12u64, w)
+}
+
+test "win32_d3d10 runtime vtable tokens, band bounds, and flag mappings" {
+    assert DEVICE_VTABLE_SLOTS == 98u64
+    assert DEVICE1_VTABLE_SLOTS == 101u64
+    assert RESOURCE_VTABLE_SLOTS == 13u64
+    assert DISPATCH_END <= DISPATCH_BASE + 0x0100_0000u64
+    assert DISPATCH_END < win32_d3d11.DISPATCH_BASE
+
+    let seen: Set<u64> = Set.new()
+    for idx in COM_DEVICE_BASE_INDEX..COM_RUNTIME_END_INDEX {
+        let va = DISPATCH_BASE + idx * DISPATCH_STRIDE
+        assert is_dispatch_va(va)
+        assert !is_dispatch_va(va + 8u64)
+        assert decode_com_method_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        assert seen.insert(va)
+    }
+    assert !is_dispatch_va(DISPATCH_END)
+    assert decode_com_method_va(DISPATCH_BASE, DISPATCH_STRIDE, DISPATCH_END).is_none()
+
+    assert map_driver_type_10_to_11(D3D10_DRIVER_TYPE_HARDWARE) == .Some(win32_d3d11.D3D_DRIVER_TYPE_HARDWARE)
+    assert map_driver_type_10_to_11(D3D10_DRIVER_TYPE_WARP) == .Some(win32_d3d11.D3D_DRIVER_TYPE_WARP)
+    assert map_driver_type_10_to_11(4u32).is_none()
+
+    let m10 = D3D10_RESOURCE_MISC_GENERATE_MIPS | D3D10_RESOURCE_MISC_SHARED_KEYEDMUTEX | D3D10_RESOURCE_MISC_GDI_COMPATIBLE
+    let .Some(m11) = map_misc_flags_10_to_11(m10) else { assert false; return }
+    assert m11 == (win32_d3d11.D3D11_RESOURCE_MISC_GENERATE_MIPS
+        | win32_d3d11.D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX
+        | win32_d3d11.D3D11_RESOURCE_MISC_GDI_COMPATIBLE)
+    assert map_misc_flags_11_to_10(m11) == m10
+    assert map_misc_flags_10_to_11(0x8000u32).is_none()
+
+    assert d3d10_dxgi_register_layers(0u64, 0u32) == S_OK
+    assert d3d10_dxgi_register_layers(0u64, 1u32) == E_INVALIDARG
+    assert d3d10_dxgi_register_layers(0x1000u64, 1u32) == E_NOTIMPL
+}
+
+test "win32_d3d10 live gpu device creation, queries, buffer/texture map, and honest E_NOTIMPL" {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+        let d11 = win32_d3d11.D3d11State.new()?
+        defer d11.destroy()
+        let d10 = D3d10State.new()?
+        defer d10.destroy_with_d3d11(mut d11)
+
+        let (mem, mem_len) = alloc_pages(4u64)?
+        defer free_pages(mem, mem_len)
+        let rsp = mem + 0x2000u64
+        let out = mem + 0x10u64
+
+        // SDK version validation and NULL ppDevice probe -> S_FALSE.
+        put_stack(rsp, [99u64, out])
+        assert hr32(call_exp_d11(mut d10, mut d11, "D3D10CreateDevice", 0u64, 0u64, 0u64, 0u64, rsp)) == E_INVALIDARG
+        put_stack(rsp, [D3D10_SDK_VERSION.to_u64(), 0u64])
+        assert hr32(call_exp_d11(mut d10, mut d11, "D3D10CreateDevice", 0u64, 0u64, 0u64, 0u64, rsp)) == S_FALSE
+
+        // D3D10CreateDevice (10.0) & metadata getters.
+        let dev = create_dev10(mut d10, mut d11, D3D10_CREATE_DEVICE_SINGLETHREADED, out, rsp)
+        assert d10.owns_d3d10_object(dev)
+        assert d10.unwrap_d3d11_device(dev).is_some()
+        assert call_d10(mut d10, mut d11, dev, DEV10_GET_CREATION_FLAGS, 0u64, 0u64, 0u64, rsp) == D3D10_CREATE_DEVICE_SINGLETHREADED.to_u64()
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_GET_DEVICE_REMOVED_REASON, 0u64, 0u64, 0u64, rsp)) == S_OK
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_SET_EXCEPTION_MODE, 0x3u64, 0u64, 0u64, rsp)) == S_OK
+        assert call_d10(mut d10, mut d11, dev, DEV10_GET_EXCEPTION_MODE, 0u64, 0u64, 0u64, rsp) == 0x3u64
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_SET_TEXT_FILTER_SIZE, 3u64, 5u64, 0u64, rsp)
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_GET_TEXT_FILTER_SIZE, out + 0x20u64, out + 0x24u64, 0u64, rsp)
+        assert port_guest_mem.GuestMemSys.rd_u32(out + 0x20u64) == 3u32
+        assert port_guest_mem.GuestMemSys.rd_u32(out + 0x24u64) == 5u32
+
+        // CheckFormatSupport / CheckMultisampleQualityLevels / CheckCounterInfo / CheckCounter.
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_CHECK_FORMAT_SUPPORT, FMT_R8G8B8A8_UNORM.to_u64(), out + 0x30u64, 0u64, rsp)) == S_OK
+        assert port_guest_mem.GuestMemSys.rd_u32(out + 0x30u64) != 0u32
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_CHECK_MULTISAMPLE_QUALITY_LEVELS, FMT_R8G8B8A8_UNORM.to_u64(), 1u64, out + 0x34u64, rsp)) == S_OK
+        assert port_guest_mem.GuestMemSys.rd_u32(out + 0x34u64) >= 1u32
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_CHECK_COUNTER_INFO, out + 0x40u64, 0u64, 0u64, rsp)
+        port_guest_mem.GuestMemSys.wr_u64(out + 0x50u64, 0u64)
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_CHECK_COUNTER, out + 0x50u64, 0u64, 0u64, rsp)) == DXGI_ERROR_UNSUPPORTED
+
+        // Honest E_NOTIMPL on CreateGeometryShader, CreateGeometryShaderWithStreamOutput, CreateCounter.
+        port_guest_mem.GuestMemSys.wr_u64(out, 0xCAFEu64)
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_CREATE_GEOMETRY_SHADER, mem + 0x100u64, 64u64, out, rsp)) == E_NOTIMPL
+        assert port_guest_mem.GuestMemSys.rd_u64(out) == 0u64
+        port_guest_mem.GuestMemSys.wr_u64(out, 0xCAFEu64)
+        put_stack(rsp, [1u64, 16u64, out])
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_CREATE_GEOMETRY_SHADER_SO, mem + 0x100u64, 64u64, mem + 0x140u64, rsp)) == E_NOTIMPL
+        assert port_guest_mem.GuestMemSys.rd_u64(out) == 0u64
+        port_guest_mem.GuestMemSys.wr_u64(out, 0xCAFEu64)
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_CREATE_COUNTER, out + 0x50u64, out, 0u64, rsp)) == E_NOTIMPL
+        assert port_guest_mem.GuestMemSys.rd_u64(out) == 0u64
+
+        // Dynamic buffer Map(WRITE_DISCARD)/Unmap -> CopyResource -> Staging buffer Map(READ)/Unmap.
+        let desc = mem + 0x100u64
+        wr_buf_desc(desc, 64u32, D3D10_USAGE_DYNAMIC, D3D10_BIND_VERTEX_BUFFER, D3D10_CPU_ACCESS_WRITE, 0u32)
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_CREATE_BUFFER, desc, 0u64, out, rsp)) == S_OK
+        let dyn_buf = port_guest_mem.GuestMemSys.rd_u64(out)
+        wr_buf_desc(desc, 64u32, D3D10_USAGE_STAGING, 0u32, D3D10_CPU_ACCESS_READ, 0u32)
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_CREATE_BUFFER, desc, 0u64, out, rsp)) == S_OK
+        let stg_buf = port_guest_mem.GuestMemSys.rd_u64(out)
+
+        // ID3D10Buffer::GetDesc writes exactly 20 bytes (guard word at +20 untouched).
+        let got_desc = mem + 0x180u64
+        port_guest_mem.GuestMemSys.wr_u32(got_desc + 20u64, 0xA5A5_5A5Au32)
+        let _ = call_d10(mut d10, mut d11, dyn_buf, 12u64, got_desc, 0u64, 0u64, rsp)
+        assert port_guest_mem.GuestMemSys.rd_u32(got_desc) == 64u32
+        assert port_guest_mem.GuestMemSys.rd_u32(got_desc + 4u64) == D3D10_USAGE_DYNAMIC
+        assert port_guest_mem.GuestMemSys.rd_u32(got_desc + 20u64) == 0xA5A5_5A5Au32
+
+        assert hr32(call_d10(mut d10, mut d11, dyn_buf, 10u64, D3D10_MAP_WRITE_DISCARD.to_u64(), 0u64, out, rsp)) == S_OK
+        let mapped_w = port_guest_mem.GuestMemSys.rd_u64(out)
+        assert mapped_w != 0u64
+        port_guest_mem.GuestMemSys.wr_u32(mapped_w, 0x1122_3344u32)
+        port_guest_mem.GuestMemSys.wr_u32(mapped_w + 60u64, 0x5566_7788u32)
+        let _ = call_d10(mut d10, mut d11, dyn_buf, 11u64, 0u64, 0u64, 0u64, rsp)
+
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_COPY_RESOURCE, stg_buf, dyn_buf, 0u64, rsp)
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_FLUSH, 0u64, 0u64, 0u64, rsp)
+        assert hr32(call_d10(mut d10, mut d11, stg_buf, 10u64, D3D10_MAP_READ.to_u64(), 0u64, out, rsp)) == S_OK
+        let mapped_r = port_guest_mem.GuestMemSys.rd_u64(out)
+        assert port_guest_mem.GuestMemSys.rd_u32(mapped_r) == 0x1122_3344u32
+        assert port_guest_mem.GuestMemSys.rd_u32(mapped_r + 60u64) == 0x5566_7788u32
+        let _ = call_d10(mut d10, mut d11, stg_buf, 11u64, 0u64, 0u64, 0u64, rsp)
+
+        // ID3D10Texture2D + RTV + SRV + DSV (20 B GetDesc) + ClearRTV + ClearDSV (xmm3).
+        wr_tex2d_desc(desc, 4u32, 4u32, 1u32, 1u32, FMT_R8G8B8A8_UNORM, D3D10_USAGE_DEFAULT, D3D10_BIND_RENDER_TARGET | D3D10_BIND_SHADER_RESOURCE, 0u32, 0u32)
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_CREATE_TEXTURE2D, desc, 0u64, out, rsp)) == S_OK
+        let tex = port_guest_mem.GuestMemSys.rd_u64(out)
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_CREATE_RTV, tex, 0u64, out, rsp)) == S_OK
+        let rtv = port_guest_mem.GuestMemSys.rd_u64(out)
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_CREATE_SRV, tex, 0u64, out, rsp)) == S_OK
+        let srv = port_guest_mem.GuestMemSys.rd_u64(out)
+
+        // ID3D10View::GetResource returns D3D10 texture and increments refcount.
+        let _ = call_d10(mut d10, mut d11, rtv, 7u64, out, 0u64, 0u64, rsp)
+        assert port_guest_mem.GuestMemSys.rd_u64(out) == tex
+        let _ = call_d10(mut d10, mut d11, tex, 2u64, 0u64, 0u64, 0u64, rsp)
+
+        let color_va = mem + 0x200u64
+        wr_f32x4(color_va, 1.0f32, 0.0f32, 1.0f32, 1.0f32)
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_CLEAR_RENDER_TARGET_VIEW, rtv, color_va, 0u64, rsp)
+        wr_tex2d_desc(desc, 4u32, 4u32, 1u32, 1u32, FMT_R8G8B8A8_UNORM, D3D10_USAGE_STAGING, 0u32, D3D10_CPU_ACCESS_READ, 0u32)
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_CREATE_TEXTURE2D, desc, 0u64, out, rsp)) == S_OK
+        let stg_tex = port_guest_mem.GuestMemSys.rd_u64(out)
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_COPY_RESOURCE, stg_tex, tex, 0u64, rsp)
+        let map2d = mem + 0x220u64
+        put_stack(rsp, [map2d])
+        assert hr32(call_d10(mut d10, mut d11, stg_tex, 10u64, 0u64, D3D10_MAP_READ.to_u64(), 0u64, rsp)) == S_OK
+        let px_ptr = port_guest_mem.GuestMemSys.rd_u64(map2d)
+        let pitch = port_guest_mem.GuestMemSys.rd_u32(map2d + 8u64)
+        assert px_ptr != 0u64 && pitch >= 16u32
+        assert port_guest_mem.GuestMemSys.rd_u32(px_ptr) == 0xFFFF_00FFu32
+        let _ = call_d10(mut d10, mut d11, stg_tex, 11u64, 0u64, 0u64, 0u64, rsp)
+
+        // DSV 20-byte desc translation & ClearDepthStencilView with xmm3.
+        wr_tex2d_desc(desc, 4u32, 4u32, 1u32, 1u32, FMT_D32_FLOAT, D3D10_USAGE_DEFAULT, D3D10_BIND_DEPTH_STENCIL, 0u32, 0u32)
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_CREATE_TEXTURE2D, desc, 0u64, out, rsp)) == S_OK
+        let ds_tex = port_guest_mem.GuestMemSys.rd_u64(out)
+        let dsv_d = mem + 0x240u64
+        port_guest_mem.GuestMemSys.wr_u32(dsv_d, FMT_D32_FLOAT)
+        port_guest_mem.GuestMemSys.wr_u32(dsv_d + 4u64, 3u32) // TEXTURE2D
+        port_guest_mem.GuestMemSys.wr_u32(dsv_d + 8u64, 0u32)
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_CREATE_DSV, ds_tex, dsv_d, out, rsp)) == S_OK
+        let dsv = port_guest_mem.GuestMemSys.rd_u64(out)
+        port_guest_mem.GuestMemSys.wr_u32(got_desc + 20u64, 0x5A5A_A5A5u32)
+        let _ = call_d10(mut d10, mut d11, dsv, 8u64, got_desc, 0u64, 0u64, rsp)
+        assert port_guest_mem.GuestMemSys.rd_u32(got_desc) == FMT_D32_FLOAT
+        assert port_guest_mem.GuestMemSys.rd_u32(got_desc + 20u64) == 0x5A5A_A5A5u32
+        put_stack(rsp, [0u64])
+        let _ = call_d10_xmm(mut d10, mut d11, dev, DEV10_CLEAR_DEPTH_STENCIL_VIEW, dsv, 1u64, 0u64, rsp, 0x3F80_0000u32)
+
+        // Integer D3D10_VIEWPORT roundtrip.
+        let vp_va = mem + 0x280u64
+        port_guest_mem.GuestMemSys.wr_u32(vp_va, (-2i32).cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(vp_va + 4u64, 3u32)
+        port_guest_mem.GuestMemSys.wr_u32(vp_va + 8u64, 16u32)
+        port_guest_mem.GuestMemSys.wr_u32(vp_va + 12u64, 8u32)
+        port_guest_mem.GuestMemSys.wr_f32(vp_va + 16u64, 0.0f32)
+        port_guest_mem.GuestMemSys.wr_f32(vp_va + 20u64, 1.0f32)
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_RS_SET_VIEWPORTS, 1u64, vp_va, 0u64, rsp)
+        port_guest_mem.GuestMemSys.wr_u32(out, 1u32)
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_RS_GET_VIEWPORTS, out, vp_va + 0x40u64, 0u64, rsp)
+        assert port_guest_mem.GuestMemSys.rd_u32(vp_va + 0x40u64).cast_signed() == -2i32
+        assert port_guest_mem.GuestMemSys.rd_u32(vp_va + 0x48u64) == 16u32
+
+        // Query (EVENT) Begin/End/GetData + Predicate.
+        let qd = mem + 0x300u64
+        port_guest_mem.GuestMemSys.wr_u32(qd, 0u32) // EVENT
+        port_guest_mem.GuestMemSys.wr_u32(qd + 4u64, 0u32)
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_CREATE_QUERY, qd, out, 0u64, rsp)) == S_OK
+        let q = port_guest_mem.GuestMemSys.rd_u64(out)
+        let _ = call_d10(mut d10, mut d11, q, 8u64, 0u64, 0u64, 0u64, rsp) // End
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_FLUSH, 0u64, 0u64, 0u64, rsp)
+        assert call_d10(mut d10, mut d11, q, 10u64, 0u64, 0u64, 0u64, rsp) == 4u64
+        let qhr = hr32(call_d10(mut d10, mut d11, q, 9u64, out + 0x10u64, 4u64, 0u64, rsp))
+        assert qhr == S_OK || qhr == S_FALSE
+
+        // Release all and verify zero leaked COM objects in both d10 and d11.
+        for obj in [q, dsv, ds_tex, stg_tex, srv, rtv, tex, stg_buf, dyn_buf] {
+            let _ = call_d10(mut d10, mut d11, obj, 2u64, 0u64, 0u64, 0u64, rsp)
+        }
+        assert call_d10(mut d10, mut d11, dev, 2u64, 0u64, 0u64, 0u64, rsp) == 0u64
+        assert d10.live_com_count() == 0u64
+        assert d11.live_objects == 0u64
+    }
+}
+
+test "win32_d3d10 live gpu SM4 Draw, DrawIndexed, DrawInstanced readback and weak-binding release" {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+        let d11 = win32_d3d11.D3d11State.new()?
+        defer d11.destroy()
+        let d10 = D3d10State.new()?
+        defer d10.destroy_with_d3d11(mut d11)
+
+        let (mem, mem_len) = alloc_pages(4u64)?
+        defer free_pages(mem, mem_len)
+        let rsp = mem + 0x3000u64
+        let out = mem + 0x10u64
+        let dev = create_dev10(mut d10, mut d11, 0u32, out, rsp)
+
+        let vs0 = build_sm4_vs(0u32, false)?
+        let vs1 = build_sm4_vs(1u32, false)?
+        let vsi = build_sm4_vs(0u32, true)?
+        let ps0 = build_sm4_ps(0u32)?
+        let bc_va = mem + 0x1000u64
+
+        // SM 4.1 rejected on 10.0 device; NULL out-ptr -> S_FALSE; wrong stage -> E_INVALIDARG.
+        port_guest_mem.GuestMemSys.write_from(bc_va, vs1.view_of(), vs1.len())
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_CREATE_VERTEX_SHADER, bc_va, vs1.len(), 0u64, rsp)) == E_INVALIDARG
+        port_guest_mem.GuestMemSys.write_from(bc_va, vs0.view_of(), vs0.len())
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_CREATE_VERTEX_SHADER, bc_va, vs0.len(), 0u64, rsp)) == S_FALSE
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_CREATE_PIXEL_SHADER, bc_va, vs0.len(), out, rsp)) == E_INVALIDARG
+
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_CREATE_VERTEX_SHADER, bc_va, vs0.len(), out, rsp)) == S_OK
+        let vs = port_guest_mem.GuestMemSys.rd_u64(out)
+
+        // Input layout validation (missing POSITION -> E_INVALIDARG).
+        let sem_pos = mem + 0x100u64
+        let sem_off = mem + 0x120u64
+        let sem_bad = mem + 0x140u64
+        write_cstr(sem_pos, "POSITION")
+        write_cstr(sem_off, "OFFSET")
+        write_cstr(sem_bad, "TEXCOORD")
+        let ie = mem + 0x180u64
+        port_guest_mem.GuestMemSys.wr_u64(ie, sem_bad)
+        port_guest_mem.GuestMemSys.wr_u32(ie + 12u64, FMT_R32G32B32A32_FLOAT)
+        put_stack(rsp, [vs0.len(), 0u64])
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_CREATE_INPUT_LAYOUT, ie, 1u64, bc_va, rsp)) == E_INVALIDARG
+
+        port_guest_mem.GuestMemSys.wr_u64(ie, sem_pos)
+        put_stack(rsp, [vs0.len(), out])
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_CREATE_INPUT_LAYOUT, ie, 1u64, bc_va, rsp)) == S_OK
+        let il = port_guest_mem.GuestMemSys.rd_u64(out)
+
+        port_guest_mem.GuestMemSys.write_from(bc_va, ps0.view_of(), ps0.len())
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_CREATE_PIXEL_SHADER, bc_va, ps0.len(), out, rsp)) == S_OK
+        let ps = port_guest_mem.GuestMemSys.rd_u64(out)
+
+        // 16x4 RGBA8 target + staging (4 stripes of width 4), cleared to magenta (alpha 0xFF).
+        let desc = mem + 0x200u64
+        wr_tex2d_desc(desc, 16u32, 4u32, 1u32, 1u32, FMT_R8G8B8A8_UNORM, D3D10_USAGE_DEFAULT, D3D10_BIND_RENDER_TARGET, 0u32, 0u32)
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_CREATE_TEXTURE2D, desc, 0u64, out, rsp)) == S_OK
+        let rt = port_guest_mem.GuestMemSys.rd_u64(out)
+        wr_tex2d_desc(desc, 16u32, 4u32, 1u32, 1u32, FMT_R8G8B8A8_UNORM, D3D10_USAGE_STAGING, 0u32, D3D10_CPU_ACCESS_READ, 0u32)
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_CREATE_TEXTURE2D, desc, 0u64, out, rsp)) == S_OK
+        let stg = port_guest_mem.GuestMemSys.rd_u64(out)
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_CREATE_RTV, rt, 0u64, out, rsp)) == S_OK
+        let rtv = port_guest_mem.GuestMemSys.rd_u64(out)
+
+        let arr = mem + 0x280u64
+        port_guest_mem.GuestMemSys.wr_u64(arr, rtv)
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_OM_SET_RENDER_TARGETS, 1u64, arr, 0u64, rsp)
+        let col = mem + 0x2A0u64
+        wr_f32x4(col, 1.0f32, 0.0f32, 1.0f32, 1.0f32)
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_CLEAR_RENDER_TARGET_VIEW, rtv, col, 0u64, rsp)
+
+        // D3D10_BLEND_DESC (68 B) with RenderTargetWriteMask[0] = 7 (preserves alpha 0xFF).
+        let bd = mem + 0x300u64
+        port_guest_mem.GuestMemSys.zero(bd, 68u64)
+        port_guest_mem.GuestMemSys.wr_u32(bd + 36u64, 2u32) // ONE
+        port_guest_mem.GuestMemSys.wr_u32(bd + 40u64, 1u32) // ZERO
+        port_guest_mem.GuestMemSys.wr_u32(bd + 44u64, 1u32) // ADD
+        port_guest_mem.GuestMemSys.wr_u32(bd + 48u64, 2u32) // ONE
+        port_guest_mem.GuestMemSys.wr_u32(bd + 52u64, 1u32) // ZERO
+        port_guest_mem.GuestMemSys.wr_u32(bd + 56u64, 1u32) // ADD
+        port_guest_mem.GuestMemSys.wr_u8(bd + 60u64, 7u8)
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_CREATE_BLEND_STATE, bd, out, 0u64, rsp)) == S_OK
+        let bs = port_guest_mem.GuestMemSys.rd_u64(out)
+        // Verify BlendState::GetDesc (68 B) preserves mask without clobbering guard word at +68.
+        let bd_out = mem + 0x740u64
+        port_guest_mem.GuestMemSys.wr_u32(bd_out + 68u64, 0xC3C3_3C3Cu32)
+        let _ = call_d10(mut d10, mut d11, bs, 7u64, bd_out, 0u64, 0u64, rsp)
+        assert port_guest_mem.GuestMemSys.rd_u8(bd_out + 60u64) == 7u8
+        assert port_guest_mem.GuestMemSys.rd_u32(bd_out + 68u64) == 0xC3C3_3C3Cu32
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_OM_SET_BLEND_STATE, bs, 0u64, 0xFFFF_FFFFu64, rsp)
+
+        // Rasterizer: SOLID (3), CULL_NONE (1), DepthClipEnable = 1.
+        let rd = mem + 0x380u64
+        port_guest_mem.GuestMemSys.zero(rd, 40u64)
+        port_guest_mem.GuestMemSys.wr_u32(rd, 3u32)
+        port_guest_mem.GuestMemSys.wr_u32(rd + 4u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(rd + 24u64, 1u32)
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_CREATE_RASTERIZER_STATE, rd, out, 0u64, rsp)) == S_OK
+        let rs = port_guest_mem.GuestMemSys.rd_u64(out)
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_RS_SET_STATE, rs, 0u64, 0u64, rsp)
+
+        // VB (fullscreen triangle) + IB + CB.
+        let verts = mem + 0x400u64
+        wr_f32x4(verts, -1.0f32, 1.0f32, 0.0f32, 1.0f32)
+        wr_f32x4(verts + 16u64, 3.0f32, 1.0f32, 0.0f32, 1.0f32)
+        wr_f32x4(verts + 32u64, -1.0f32, -3.0f32, 0.0f32, 1.0f32)
+        let init = mem + 0x480u64
+        port_guest_mem.GuestMemSys.wr_u64(init, verts)
+        wr_buf_desc(desc, 48u32, D3D10_USAGE_IMMUTABLE, D3D10_BIND_VERTEX_BUFFER, 0u32, 0u32)
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_CREATE_BUFFER, desc, init, out, rsp)) == S_OK
+        let vb = port_guest_mem.GuestMemSys.rd_u64(out)
+
+        let idxs = mem + 0x4A0u64
+        port_guest_mem.GuestMemSys.wr_u16(idxs, 0u16)
+        port_guest_mem.GuestMemSys.wr_u16(idxs + 2u64, 1u16)
+        port_guest_mem.GuestMemSys.wr_u16(idxs + 4u64, 2u16)
+        port_guest_mem.GuestMemSys.wr_u64(init, idxs)
+        wr_buf_desc(desc, 6u32, D3D10_USAGE_IMMUTABLE, D3D10_BIND_INDEX_BUFFER, 0u32, 0u32)
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_CREATE_BUFFER, desc, init, out, rsp)) == S_OK
+        let ib = port_guest_mem.GuestMemSys.rd_u64(out)
+
+        wr_buf_desc(desc, 16u32, D3D10_USAGE_DEFAULT, D3D10_BIND_CONSTANT_BUFFER, 0u32, 0u32)
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_CREATE_BUFFER, desc, 0u64, out, rsp)) == S_OK
+        let cb = port_guest_mem.GuestMemSys.rd_u64(out)
+
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_IA_SET_INPUT_LAYOUT, il, 0u64, 0u64, rsp)
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_IA_SET_PRIMITIVE_TOPOLOGY, TOPO_TRIANGLELIST.to_u64(), 0u64, 0u64, rsp)
+        port_guest_mem.GuestMemSys.wr_u64(arr, vb)
+        port_guest_mem.GuestMemSys.wr_u32(arr + 8u64, 16u32)
+        port_guest_mem.GuestMemSys.wr_u32(arr + 12u64, 0u32)
+        put_stack(rsp, [arr + 8u64, arr + 12u64])
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_IA_SET_VERTEX_BUFFERS, 0u64, 1u64, arr, rsp)
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_IA_SET_INDEX_BUFFER, ib, FMT_R16_UINT.to_u64(), 0u64, rsp)
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_VS_SET_SHADER, vs, 0u64, 0u64, rsp)
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_PS_SET_SHADER, ps, 0u64, 0u64, rsp)
+        port_guest_mem.GuestMemSys.wr_u64(arr, cb)
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_PS_SET_CONSTANT_BUFFERS, 0u64, 1u64, arr, rsp)
+
+        // Left half [0..4): red (alpha 0 from PS, kept 0xFF by blend write mask 7) via Draw(3, 0).
+        let vp = mem + 0x500u64
+        port_guest_mem.GuestMemSys.wr_u32(vp, 0u32); port_guest_mem.GuestMemSys.wr_u32(vp + 4u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(vp + 8u64, 4u32); port_guest_mem.GuestMemSys.wr_u32(vp + 12u64, 4u32)
+        port_guest_mem.GuestMemSys.wr_f32(vp + 16u64, 0.0f32); port_guest_mem.GuestMemSys.wr_f32(vp + 20u64, 1.0f32)
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_RS_SET_VIEWPORTS, 1u64, vp, 0u64, rsp)
+        wr_f32x4(col, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+        put_stack(rsp, [col, 0u64, 0u64])
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_UPDATE_SUBRESOURCE, cb, 0u64, 0u64, rsp)
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_DRAW, 3u64, 0u64, 0u64, rsp)
+
+        // Stripe 1 [4..8): blue via DrawIndexed(3, 0, 0).
+        port_guest_mem.GuestMemSys.wr_u32(vp, 4u32)
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_RS_SET_VIEWPORTS, 1u64, vp, 0u64, rsp)
+        wr_f32x4(col, 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+        put_stack(rsp, [col, 0u64, 0u64])
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_UPDATE_SUBRESOURCE, cb, 0u64, 0u64, rsp)
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_DRAW_INDEXED, 3u64, 0u64, 0u64, rsp)
+
+        // Stripe 3 [12..16): yellow via DrawIndexedInstanced(3, 1, 0, 0, 0).
+        port_guest_mem.GuestMemSys.wr_u32(vp, 12u32)
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_RS_SET_VIEWPORTS, 1u64, vp, 0u64, rsp)
+        wr_f32x4(col, 1.0f32, 1.0f32, 0.0f32, 0.0f32)
+        put_stack(rsp, [col, 0u64, 0u64])
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_UPDATE_SUBRESOURCE, cb, 0u64, 0u64, rsp)
+        put_stack(rsp, [0u64, 0u64])
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_DRAW_INDEXED_INSTANCED, 3u64, 1u64, 0u64, rsp)
+
+        // Stripe 2 [8..12): green via DrawInstanced(4, 2, 0, 0) with 2 half-quad instances.
+        port_guest_mem.GuestMemSys.write_from(bc_va, vsi.view_of(), vsi.len())
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_CREATE_VERTEX_SHADER, bc_va, vsi.len(), out, rsp)) == S_OK
+        let vs_inst = port_guest_mem.GuestMemSys.rd_u64(out)
+        let ie2 = mem + 0x540u64
+        port_guest_mem.GuestMemSys.zero(ie2, 64u64)
+        port_guest_mem.GuestMemSys.wr_u64(ie2, sem_pos); port_guest_mem.GuestMemSys.wr_u32(ie2 + 12u64, FMT_R32G32B32A32_FLOAT)
+        port_guest_mem.GuestMemSys.wr_u64(ie2 + 32u64, sem_off); port_guest_mem.GuestMemSys.wr_u32(ie2 + 44u64, FMT_R32G32B32A32_FLOAT)
+        port_guest_mem.GuestMemSys.wr_u32(ie2 + 48u64, 1u32) // slot 1
+        port_guest_mem.GuestMemSys.wr_u32(ie2 + 56u64, 1u32) // PER_INSTANCE_DATA
+        port_guest_mem.GuestMemSys.wr_u32(ie2 + 60u64, 1u32) // step rate 1
+        put_stack(rsp, [vsi.len(), out])
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_CREATE_INPUT_LAYOUT, ie2, 2u64, bc_va, rsp)) == S_OK
+        let il_inst = port_guest_mem.GuestMemSys.rd_u64(out)
+
+        let qverts = mem + 0x600u64
+        wr_f32x4(qverts, -1.0f32, 1.0f32, 0.0f32, 1.0f32)
+        wr_f32x4(qverts + 16u64, 0.0f32, 1.0f32, 0.0f32, 1.0f32)
+        wr_f32x4(qverts + 32u64, -1.0f32, -1.0f32, 0.0f32, 1.0f32)
+        wr_f32x4(qverts + 48u64, 0.0f32, -1.0f32, 0.0f32, 1.0f32)
+        port_guest_mem.GuestMemSys.wr_u64(init, qverts)
+        wr_buf_desc(desc, 64u32, D3D10_USAGE_IMMUTABLE, D3D10_BIND_VERTEX_BUFFER, 0u32, 0u32)
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_CREATE_BUFFER, desc, init, out, rsp)) == S_OK
+        let qvb = port_guest_mem.GuestMemSys.rd_u64(out)
+
+        let offs = mem + 0x680u64
+        wr_f32x4(offs, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        wr_f32x4(offs + 16u64, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+        port_guest_mem.GuestMemSys.wr_u64(init, offs)
+        wr_buf_desc(desc, 32u32, D3D10_USAGE_IMMUTABLE, D3D10_BIND_VERTEX_BUFFER, 0u32, 0u32)
+        assert hr32(call_d10(mut d10, mut d11, dev, DEV10_CREATE_BUFFER, desc, init, out, rsp)) == S_OK
+        let ivb = port_guest_mem.GuestMemSys.rd_u64(out)
+
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_IA_SET_INPUT_LAYOUT, il_inst, 0u64, 0u64, rsp)
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_VS_SET_SHADER, vs_inst, 0u64, 0u64, rsp)
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_IA_SET_PRIMITIVE_TOPOLOGY, TOPO_TRIANGLESTRIP.to_u64(), 0u64, 0u64, rsp)
+        port_guest_mem.GuestMemSys.wr_u64(arr, qvb)
+        port_guest_mem.GuestMemSys.wr_u64(arr + 8u64, ivb)
+        port_guest_mem.GuestMemSys.wr_u32(arr + 16u64, 16u32); port_guest_mem.GuestMemSys.wr_u32(arr + 20u64, 16u32)
+        port_guest_mem.GuestMemSys.wr_u32(arr + 24u64, 0u32); port_guest_mem.GuestMemSys.wr_u32(arr + 28u64, 0u32)
+        put_stack(rsp, [arr + 16u64, arr + 24u64])
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_IA_SET_VERTEX_BUFFERS, 0u64, 2u64, arr, rsp)
+        port_guest_mem.GuestMemSys.wr_u32(vp, 8u32)
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_RS_SET_VIEWPORTS, 1u64, vp, 0u64, rsp)
+        wr_f32x4(col, 0.0f32, 1.0f32, 0.0f32, 0.0f32)
+        put_stack(rsp, [col, 0u64, 0u64])
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_UPDATE_SUBRESOURCE, cb, 0u64, 0u64, rsp)
+        put_stack(rsp, [0u64])
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_DRAW_INSTANCED, 4u64, 2u64, 0u64, rsp)
+
+        // Weak-binding release: releasing VS unbinds it immediately.
+        assert call_d10(mut d10, mut d11, vs_inst, 2u64, 0u64, 0u64, 0u64, rsp) == 0u64
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_VS_GET_SHADER, out, 0u64, 0u64, rsp)
+        assert port_guest_mem.GuestMemSys.rd_u64(out) == 0u64
+        wr_f32x4(col, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        put_stack(rsp, [col, 0u64, 0u64])
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_UPDATE_SUBRESOURCE, cb, 0u64, 0u64, rsp)
+        put_stack(rsp, [0u64])
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_DRAW_INSTANCED, 4u64, 2u64, 0u64, rsp)
+
+        let _ = call_d10(mut d10, mut d11, dev, DEV10_COPY_RESOURCE, stg, rt, 0u64, rsp)
+        let map2d = mem + 0x700u64
+        put_stack(rsp, [map2d])
+        assert hr32(call_d10(mut d10, mut d11, stg, 10u64, 0u64, D3D10_MAP_READ.to_u64(), 0u64, rsp)) == S_OK
+        let px = port_guest_mem.GuestMemSys.rd_u64(map2d)
+        let pitch = port_guest_mem.GuestMemSys.rd_u32(map2d + 8u64).to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u32(px + pitch + 4u64) == 0xFF00_00FFu32 // red Draw, alpha FF
+        assert port_guest_mem.GuestMemSys.rd_u32(px + pitch + 20u64) == 0xFFFF_0000u32 // blue DrawIndexed
+        assert port_guest_mem.GuestMemSys.rd_u32(px + pitch + 32u64) == 0xFF00_FF00u32 // green DrawInstanced 0
+        assert port_guest_mem.GuestMemSys.rd_u32(px + pitch + 44u64) == 0xFF00_FF00u32 // green DrawInstanced 1
+        assert port_guest_mem.GuestMemSys.rd_u32(px + pitch + 52u64) == 0xFF00_FFFFu32 // yellow DrawIndexedInstanced
+        let _ = call_d10(mut d10, mut d11, stg, 11u64, 0u64, 0u64, 0u64, rsp)
+
+        d10.destroy_with_d3d11(mut d11)
+        assert d10.live_com_count() == 0u64
+        assert d11.live_objects == 0u64
+    }
+}
+
+test "win32_d3d10 live gpu swapchain, D3D10.1, Core/DXGI create, and QI IDXGIDevice/IDXGISurface" {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+        let d11 = win32_d3d11.D3d11State.new()?
+        defer d11.destroy()
+        let d10 = D3d10State.new()?
+        defer d10.destroy_with_d3d11(mut d11)
+
+        let (mem, mem_len) = alloc_pages(4u64)?
+        defer free_pages(mem, mem_len)
+        let rsp = mem + 0x2000u64
+        let out_sc = mem + 0x10u64
+        let out_dev = mem + 0x18u64
+        let out = mem + 0x20u64
+        let iid_va = mem + 0x40u64
+
+        // DXGI_SWAP_CHAIN_DESC (72 B).
+        let sd = mem + 0x100u64
+        port_guest_mem.GuestMemSys.zero(sd, 72u64)
+        port_guest_mem.GuestMemSys.wr_u32(sd, 8u32) // Width
+        port_guest_mem.GuestMemSys.wr_u32(sd + 4u64, 6u32) // Height
+        port_guest_mem.GuestMemSys.wr_u32(sd + 16u64, FMT_R8G8B8A8_UNORM)
+        port_guest_mem.GuestMemSys.wr_u32(sd + 28u64, 1u32) // SampleDesc.Count
+        port_guest_mem.GuestMemSys.wr_u32(sd + 36u64, 0x20u32) // DXGI_USAGE_RENDER_TARGET_OUTPUT
+        port_guest_mem.GuestMemSys.wr_u32(sd + 40u64, 2u32) // BufferCount
+        port_guest_mem.GuestMemSys.wr_u32(sd + 56u64, 1u32) // Windowed = TRUE
+
+        put_stack(rsp, [D3D_FEATURE_LEVEL_10_1.to_u64(), D3D10_1_SDK_VERSION.to_u64(), sd, out_sc, out_dev])
+        let hr = call_exp_d11(mut d10, mut d11, "D3D10CreateDeviceAndSwapChain1", 0u64, D3D10_DRIVER_TYPE_HARDWARE.to_u64(), 0u64, 0u64, rsp)
+        assert hr32(hr) == S_OK
+        let sc = port_guest_mem.GuestMemSys.rd_u64(out_sc)
+        let dev1 = port_guest_mem.GuestMemSys.rd_u64(out_dev)
+        assert sc != 0u64 && dev1 != 0u64
+        assert call_d10(mut d10, mut d11, dev1, DEV10_1_GET_FEATURE_LEVEL, 0u64, 0u64, 0u64, rsp) == D3D_FEATURE_LEVEL_10_1.to_u64()
+
+        // QI -> ID3D10Device1 succeeds on 10.1; QI -> IDXGIDevice works & round-trips back to dev1.
+        put_guid(iid_va, iid_id3d10_device1())
+        assert hr32(call_d10(mut d10, mut d11, dev1, 0u64, iid_va, out, 0u64, rsp)) == S_OK
+        assert port_guest_mem.GuestMemSys.rd_u64(out) == dev1
+        let _ = call_d10(mut d10, mut d11, dev1, 2u64, 0u64, 0u64, 0u64, rsp)
+
+        put_guid(iid_va, iid_idxgi_device())
+        assert hr32(call_d10(mut d10, mut d11, dev1, 0u64, iid_va, out, 0u64, rsp)) == S_OK
+        let dxgi_dev = port_guest_mem.GuestMemSys.rd_u64(out)
+        assert dxgi_dev != 0u64
+        assert hr32(call_d10(mut d10, mut d11, dxgi_dev, 12u64, 2u64, 0u64, 0u64, rsp)) == S_OK // SetMaximumFrameLatency
+        assert hr32(call_d10(mut d10, mut d11, dxgi_dev, 13u64, out + 8u64, 0u64, 0u64, rsp)) == S_OK
+        assert port_guest_mem.GuestMemSys.rd_u32(out + 8u64) == 2u32
+        put_guid(iid_va, IID_IUnknown)
+        assert hr32(call_d10(mut d10, mut d11, dxgi_dev, 0u64, iid_va, out, 0u64, rsp)) == S_OK
+        assert port_guest_mem.GuestMemSys.rd_u64(out) == dev1
+        let _ = call_d10(mut d10, mut d11, dev1, 2u64, 0u64, 0u64, 0u64, rsp)
+        put_guid(iid_va, iid_id3d10_device())
+        assert hr32(call_d10(mut d10, mut d11, dxgi_dev, 0u64, iid_va, out, 0u64, rsp)) == S_OK
+        assert port_guest_mem.GuestMemSys.rd_u64(out) == dev1
+        let _ = call_d10(mut d10, mut d11, dev1, 2u64, 0u64, 0u64, 0u64, rsp)
+        let _ = call_d10(mut d10, mut d11, dxgi_dev, 2u64, 0u64, 0u64, 0u64, rsp)
+
+        // SwapChain::GetDevice(IID_ID3D10Device) -> dev1.
+        put_guid(iid_va, iid_id3d10_device())
+        assert hr32(call_d10(mut d10, mut d11, sc, win32_dxgi.SC_GET_DEVICE, iid_va, out, 0u64, rsp)) == S_OK
+        assert port_guest_mem.GuestMemSys.rd_u64(out) == dev1
+        let _ = call_d10(mut d10, mut d11, dev1, 2u64, 0u64, 0u64, 0u64, rsp)
+
+        // SwapChain::GetBuffer(0, IID_ID3D10Texture2D) + repeat identity + reject D3D11 IID.
+        put_guid(iid_va, port_bytes.Guid.from_le_bytes(win32_dxgi.iid_id3d11_texture2d().to_le_bytes()))
+        assert hr32(call_d10(mut d10, mut d11, sc, win32_dxgi.SC_GET_BUFFER, 0u64, iid_va, out, rsp)) == E_NOINTERFACE
+        put_guid(iid_va, iid_id3d10_texture2d())
+        assert hr32(call_d10(mut d10, mut d11, sc, win32_dxgi.SC_GET_BUFFER, 0u64, iid_va, out, rsp)) == S_OK
+        let bb = port_guest_mem.GuestMemSys.rd_u64(out)
+        assert hr32(call_d10(mut d10, mut d11, sc, win32_dxgi.SC_GET_BUFFER, 0u64, iid_va, out, rsp)) == S_OK
+        assert port_guest_mem.GuestMemSys.rd_u64(out) == bb
+        let _ = call_d10(mut d10, mut d11, bb, 2u64, 0u64, 0u64, 0u64, rsp)
+
+        // QI back buffer -> IDXGISurface + GetDesc + GetDevice + QI back.
+        put_guid(iid_va, iid_idxgi_surface())
+        assert hr32(call_d10(mut d10, mut d11, bb, 0u64, iid_va, out, 0u64, rsp)) == S_OK
+        let surf = port_guest_mem.GuestMemSys.rd_u64(out)
+        assert hr32(call_d10(mut d10, mut d11, surf, 8u64, mem + 0x200u64, 0u64, 0u64, rsp)) == S_OK
+        assert port_guest_mem.GuestMemSys.rd_u32(mem + 0x200u64) == 8u32
+        assert port_guest_mem.GuestMemSys.rd_u32(mem + 0x204u64) == 6u32
+        put_guid(iid_va, iid_id3d10_texture2d())
+        assert hr32(call_d10(mut d10, mut d11, surf, 0u64, iid_va, out, 0u64, rsp)) == S_OK
+        assert port_guest_mem.GuestMemSys.rd_u64(out) == bb
+        let _ = call_d10(mut d10, mut d11, bb, 2u64, 0u64, 0u64, 0u64, rsp)
+        let _ = call_d10(mut d10, mut d11, surf, 2u64, 0u64, 0u64, 0u64, rsp)
+        assert call_d10(mut d10, mut d11, bb, 2u64, 0u64, 0u64, 0u64, rsp) == 0u64
+
+        // Present -> ResizeBuffers -> GetBuffer sees new dimensions.
+        assert hr32(call_d10(mut d10, mut d11, sc, win32_dxgi.SC_PRESENT, 0u64, 0u64, 0u64, rsp)) == S_OK
+        put_stack(rsp, [0u64, 0u64])
+        assert hr32(call_d10(mut d10, mut d11, sc, win32_dxgi.SC_RESIZE_BUFFERS, 2u64, 12u64, 9u64, rsp)) == S_OK
+        put_guid(iid_va, iid_id3d10_texture2d())
+        assert hr32(call_d10(mut d10, mut d11, sc, win32_dxgi.SC_GET_BUFFER, 0u64, iid_va, out, rsp)) == S_OK
+        let bb2 = port_guest_mem.GuestMemSys.rd_u64(out)
+        let _ = call_d10(mut d10, mut d11, bb2, 12u64, mem + 0x240u64, 0u64, 0u64, rsp)
+        assert port_guest_mem.GuestMemSys.rd_u32(mem + 0x240u64) == 12u32
+        assert port_guest_mem.GuestMemSys.rd_u32(mem + 0x244u64) == 9u32
+        assert call_d10(mut d10, mut d11, bb2, 2u64, 0u64, 0u64, 0u64, rsp) == 0u64
+
+        // D3D10.1 BlendState1 (GetDesc1 + GetDesc), SRV1 (GetDesc1), SM 4.1 VS, IDXGIResource, ID3D10Multithread.
+        let bd1 = mem + 0x400u64
+        port_guest_mem.GuestMemSys.zero(bd1, 264u64)
+        port_guest_mem.GuestMemSys.wr_u32(bd1 + 4u64, 1u32) // IndependentBlendEnable
+        port_guest_mem.GuestMemSys.wr_u32(bd1 + 8u64, 1u32) // RT0 BlendEnable
+        port_guest_mem.GuestMemSys.wr_u32(bd1 + 12u64, 2u32) // ONE
+        port_guest_mem.GuestMemSys.wr_u32(bd1 + 16u64, 1u32) // ZERO
+        port_guest_mem.GuestMemSys.wr_u32(bd1 + 20u64, 1u32) // ADD
+        port_guest_mem.GuestMemSys.wr_u32(bd1 + 24u64, 2u32)
+        port_guest_mem.GuestMemSys.wr_u32(bd1 + 28u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(bd1 + 32u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u8(bd1 + 36u64, 7u8)
+        assert hr32(call_d10(mut d10, mut d11, dev1, DEV10_1_CREATE_BLEND_STATE1, bd1, out, 0u64, rsp)) == S_OK
+        let bs1 = port_guest_mem.GuestMemSys.rd_u64(out)
+        let _ = call_d10(mut d10, mut d11, bs1, 7u64, mem + 0x580u64, 0u64, 0u64, rsp)
+        assert port_guest_mem.GuestMemSys.rd_u8(mem + 0x580u64 + 60u64) == 7u8
+        let _ = call_d10(mut d10, mut d11, bs1, 8u64, mem + 0x600u64, 0u64, 0u64, rsp)
+        assert port_guest_mem.GuestMemSys.rd_u32(mem + 0x600u64 + 4u64) == 1u32
+        assert call_d10(mut d10, mut d11, bs1, 2u64, 0u64, 0u64, 0u64, rsp) == 0u64
+
+        let vs1 = build_sm4_vs(1u32, false)?
+        port_guest_mem.GuestMemSys.write_from(mem + 0x800u64, vs1.view_of(), vs1.len())
+        assert hr32(call_d10(mut d10, mut d11, dev1, DEV10_CREATE_VERTEX_SHADER, mem + 0x800u64, vs1.len(), out, rsp)) == S_OK
+        let vs1_va = port_guest_mem.GuestMemSys.rd_u64(out)
+        assert call_d10(mut d10, mut d11, vs1_va, 2u64, 0u64, 0u64, 0u64, rsp) == 0u64
+
+        put_guid(iid_va, iid_id3d10_multithread())
+        assert hr32(call_d10(mut d10, mut d11, dev1, 0u64, iid_va, out, 0u64, rsp)) == S_OK
+        let mt = port_guest_mem.GuestMemSys.rd_u64(out)
+        assert call_d10(mut d10, mut d11, mt, 6u64, 0u64, 0u64, 0u64, rsp) == 1u64
+        assert call_d10(mut d10, mut d11, mt, 5u64, 0u64, 0u64, 0u64, rsp) == 1u64
+        assert call_d10(mut d10, mut d11, mt, 6u64, 0u64, 0u64, 0u64, rsp) == 0u64
+        assert call_d10(mut d10, mut d11, mt, 2u64, 0u64, 0u64, 0u64, rsp) == 0u64
+
+        wr_tex2d_desc(mem + 0x340u64, 4u32, 4u32, 1u32, 1u32, FMT_R8G8B8A8_UNORM, D3D10_USAGE_DEFAULT, D3D10_BIND_SHADER_RESOURCE, 0u32, 0u32)
+        assert hr32(call_d10(mut d10, mut d11, dev1, DEV10_CREATE_TEXTURE2D, mem + 0x340u64, 0u64, out, rsp)) == S_OK
+        let t_sr = port_guest_mem.GuestMemSys.rd_u64(out)
+        assert hr32(call_d10(mut d10, mut d11, dev1, DEV10_1_CREATE_SRV1, t_sr, 0u64, out, rsp)) == S_OK
+        let srv1 = port_guest_mem.GuestMemSys.rd_u64(out)
+        let _ = call_d10(mut d10, mut d11, srv1, 9u64, mem + 0x380u64, 0u64, 0u64, rsp)
+        assert port_guest_mem.GuestMemSys.rd_u32(mem + 0x380u64) == FMT_R8G8B8A8_UNORM
+        put_guid(iid_va, iid_idxgi_resource())
+        assert hr32(call_d10(mut d10, mut d11, t_sr, 0u64, iid_va, out, 0u64, rsp)) == S_OK
+        let xres = port_guest_mem.GuestMemSys.rd_u64(out)
+        put_guid(iid_va, iid_id3d10_device())
+        assert hr32(call_d10(mut d10, mut d11, xres, 7u64, iid_va, out, 0u64, rsp)) == S_OK
+        assert port_guest_mem.GuestMemSys.rd_u64(out) == dev1
+        let _ = call_d10(mut d10, mut d11, dev1, 2u64, 0u64, 0u64, 0u64, rsp)
+        assert call_d10(mut d10, mut d11, xres, 2u64, 0u64, 0u64, 0u64, rsp) == 0u64
+        assert call_d10(mut d10, mut d11, srv1, 2u64, 0u64, 0u64, 0u64, rsp) == 0u64
+        assert call_d10(mut d10, mut d11, t_sr, 2u64, 0u64, 0u64, 0u64, rsp) == 0u64
+
+        // Texture1D & Texture3D staging Map/Unmap + Predicate + SetPredication + SamplerState + DSS.
+        let t1d = mem + 0x340u64
+        port_guest_mem.GuestMemSys.wr_u32(t1d, 8u32); port_guest_mem.GuestMemSys.wr_u32(t1d + 4u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(t1d + 8u64, 1u32); port_guest_mem.GuestMemSys.wr_u32(t1d + 12u64, FMT_R8G8B8A8_UNORM)
+        port_guest_mem.GuestMemSys.wr_u32(t1d + 16u64, D3D10_USAGE_STAGING); port_guest_mem.GuestMemSys.wr_u32(t1d + 20u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(t1d + 24u64, D3D10_CPU_ACCESS_READ); port_guest_mem.GuestMemSys.wr_u32(t1d + 28u64, 0u32)
+        assert hr32(call_d10(mut d10, mut d11, dev1, DEV10_CREATE_TEXTURE1D, t1d, 0u64, out, rsp)) == S_OK
+        let tex1 = port_guest_mem.GuestMemSys.rd_u64(out)
+        put_stack(rsp, [out + 8u64])
+        assert hr32(call_d10(mut d10, mut d11, tex1, 10u64, 0u64, D3D10_MAP_READ.to_u64(), 0u64, rsp)) == S_OK
+        assert port_guest_mem.GuestMemSys.rd_u64(out + 8u64) != 0u64
+        let _ = call_d10(mut d10, mut d11, tex1, 11u64, 0u64, 0u64, 0u64, rsp)
+        assert call_d10(mut d10, mut d11, tex1, 2u64, 0u64, 0u64, 0u64, rsp) == 0u64
+
+        let t3d = mem + 0x340u64
+        port_guest_mem.GuestMemSys.wr_u32(t3d, 2u32); port_guest_mem.GuestMemSys.wr_u32(t3d + 4u64, 2u32)
+        port_guest_mem.GuestMemSys.wr_u32(t3d + 8u64, 2u32); port_guest_mem.GuestMemSys.wr_u32(t3d + 12u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(t3d + 16u64, FMT_R8G8B8A8_UNORM); port_guest_mem.GuestMemSys.wr_u32(t3d + 20u64, D3D10_USAGE_STAGING)
+        port_guest_mem.GuestMemSys.wr_u32(t3d + 24u64, 0u32); port_guest_mem.GuestMemSys.wr_u32(t3d + 28u64, D3D10_CPU_ACCESS_READ)
+        port_guest_mem.GuestMemSys.wr_u32(t3d + 32u64, 0u32)
+        assert hr32(call_d10(mut d10, mut d11, dev1, DEV10_CREATE_TEXTURE3D, t3d, 0u64, out, rsp)) == S_OK
+        let tex3 = port_guest_mem.GuestMemSys.rd_u64(out)
+        put_stack(rsp, [mem + 0x380u64])
+        assert hr32(call_d10(mut d10, mut d11, tex3, 10u64, 0u64, D3D10_MAP_READ.to_u64(), 0u64, rsp)) == S_OK
+        assert port_guest_mem.GuestMemSys.rd_u64(mem + 0x380u64) != 0u64
+        assert port_guest_mem.GuestMemSys.rd_u32(mem + 0x388u64) >= 8u32
+        assert port_guest_mem.GuestMemSys.rd_u32(mem + 0x38Cu64) >= 16u32
+        let _ = call_d10(mut d10, mut d11, tex3, 11u64, 0u64, 0u64, 0u64, rsp)
+        assert call_d10(mut d10, mut d11, tex3, 2u64, 0u64, 0u64, 0u64, rsp) == 0u64
+
+        // D3D10Predicate + SetPredication/GetPredication.
+        port_guest_mem.GuestMemSys.wr_u32(mem + 0x340u64, 5u32) // OCCLUSION_PREDICATE
+        port_guest_mem.GuestMemSys.wr_u32(mem + 0x344u64, 0u32)
+        assert hr32(call_d10(mut d10, mut d11, dev1, DEV10_CREATE_PREDICATE, mem + 0x340u64, out, 0u64, rsp)) == S_OK
+        let pred = port_guest_mem.GuestMemSys.rd_u64(out)
+        let _ = call_d10(mut d10, mut d11, dev1, DEV10_SET_PREDICATION, pred, 1u64, 0u64, rsp)
+        let _ = call_d10(mut d10, mut d11, dev1, DEV10_GET_PREDICATION, out, out + 8u64, 0u64, rsp)
+        assert port_guest_mem.GuestMemSys.rd_u64(out) == pred
+        assert port_guest_mem.GuestMemSys.rd_u32(out + 8u64) == 1u32
+        let _ = call_d10(mut d10, mut d11, pred, 2u64, 0u64, 0u64, 0u64, rsp)
+        assert call_d10(mut d10, mut d11, pred, 2u64, 0u64, 0u64, 0u64, rsp) == 0u64
+
+        // D3D10CoreCreateDevice & d3d10_dxgi_create_device & D3D10D3d11Bridge.
+        put_stack(rsp, [out])
+        let bridge = D3d10D3d11Bridge.default()
+        let .Some(core_id) = export_id_by_name("D3D10CoreCreateDevice") else { assert false; return }
+        let .Some(core_va) = export_token(core_id) else { assert false; return }
+        let core_r = bridge.dispatch(mut d10, mut d11, core_va, Win64Args.from_host_call(0u64, 0u64, 0u64, D3D_FEATURE_LEVEL_10_0.to_u64(), rsp)) ?? 1u64
+        assert hr32(core_r) == S_OK
+        let core_dev = port_guest_mem.GuestMemSys.rd_u64(out)
+        put_guid(iid_va, iid_id3d10_device1())
+        assert hr32(call_d10(mut d10, mut d11, core_dev, 0u64, iid_va, out, 0u64, rsp)) == E_NOINTERFACE
+        assert call_d10(mut d10, mut d11, core_dev, 2u64, 0u64, 0u64, 0u64, rsp) == 0u64
+
+        port_guest_mem.GuestMemSys.wr_u32(mem + 0x300u64, D3D_FEATURE_LEVEL_10_1)
+        assert d3d10_dxgi_create_device(mut d10, mut d11, 0u64, 0u64, 0u64, 0u32, mem + 0x300u64, 1u32, out) == S_OK
+        let dx_dev = port_guest_mem.GuestMemSys.rd_u64(out)
+        assert call_d10(mut d10, mut d11, dx_dev, 2u64, 0u64, 0u64, 0u64, rsp) == 0u64
+
+        // D3D10CreateDeviceAndSwapChain (10.0) with ppDevice == NULL retains device via swapchain.
+        put_stack(rsp, [D3D10_SDK_VERSION.to_u64(), sd, out, 0u64])
+        assert hr32(call_exp_d11(mut d10, mut d11, "D3D10CreateDeviceAndSwapChain", 0u64, D3D10_DRIVER_TYPE_HARDWARE.to_u64(), 0u64, 0u64, rsp)) == S_OK
+        let sc10 = port_guest_mem.GuestMemSys.rd_u64(out)
+        assert sc10 != 0u64
+        assert call_d10(mut d10, mut d11, sc10, 2u64, 0u64, 0u64, 0u64, rsp) == 0u64
+
+        assert call_d10(mut d10, mut d11, sc, 2u64, 0u64, 0u64, 0u64, rsp) == 0u64
+        assert call_d10(mut d10, mut d11, dev1, 2u64, 0u64, 0u64, 0u64, rsp) == 0u64
+        assert d10.live_com_count() == 0u64
+        assert d11.live_objects == 0u64
+    }
+}

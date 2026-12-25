@@ -35,8 +35,8 @@ pub const COM_BLOB_BASE_INDEX: u64 = 0x100
 /// Exact `<d3dcommon.h>` vtable slot count for `ID3D10Blob : IUnknown`.
 pub const BLOB_VTABLE_SLOTS: u64 = 5
 /// Exclusive upper bound token index across all exports and COM method slots.
-pub const COM_DISPATCH_END_INDEX: u64 = COM_BLOB_BASE_INDEX + BLOB_VTABLE_SLOTS
-/// Exclusive upper bound of the default synthetic dispatch band (`0xFFFF_4431_3000_1050`).
+pub const COM_DISPATCH_END_INDEX: u64 = COM_RUNTIME_END_INDEX
+/// Exclusive upper bound of the default synthetic dispatch band.
 pub const DISPATCH_END: u64 = DISPATCH_BASE + (COM_DISPATCH_END_INDEX * DISPATCH_STRIDE)
 
 /// `D3D10_SDK_VERSION` (`29`) returned by `D3D10GetVersion`.
@@ -57,7 +57,6 @@ priv const VTABLE_OFF_BLOB: u64 = 0x000
 priv const PROFILE_OFF_VS: u64 = 0x040
 priv const PROFILE_OFF_GS: u64 = 0x050
 priv const PROFILE_OFF_PS: u64 = 0x060
-priv const STATIC_PAGE_MIN_BYTES: u64 = 0x100
 priv const MAX_COM_SLOTS: u64 = 0x00FF_FFFF
 
 /// `ID3D10Blob` vtable slot indices (`<d3dcommon.h>`).
@@ -237,6 +236,14 @@ pub struct D3d10State {
     priv free_blobs: Vec<u32>
     priv objects: Map<u64, BlobRef>
     priv live_blobs: u64
+    priv scratch_va: u64
+    priv scratch_len: u64
+    priv com_arenas: Vec<ComArena>
+    priv com_slots: Vec<ComSlot>
+    priv com_free: Vec<u32>
+    priv com_by_va: Map<u64, u32>
+    priv live_com: u64
+    priv d11_backbuf_to_d10: Map<u64, u64>
     priv destroyed: bool
 }
 
@@ -267,7 +274,7 @@ pub fn D3d10State.with_dispatch_base(
     let raw_ps = port_guest_mem.page_size()
     let page_sz = if raw_ps == 0u64 { 4096u64 } else { raw_ps }
     let page_len = try {
-        port_bytes.align_up_u64(STATIC_PAGE_MIN_BYTES, page_sz)?
+        port_bytes.align_up_u64(STATIC_PAGE_MIN_BYTES_V2, page_sz)?
     } catch {
         _ => fail .DispatchOverflow
     }
@@ -282,6 +289,7 @@ pub fn D3d10State.with_dispatch_base(
             let token = dispatch_base + (COM_BLOB_BASE_INDEX + slot) * dispatch_stride
             port_guest_mem.wr_u64(page_va + VTABLE_OFF_BLOB + slot * 8u64, token)?
         }
+        populate_runtime_vtables(page_va, dispatch_base, dispatch_stride)?
     }
     if init_res is .Err(e) {
         let _ = (try port_guest_mem.vm_free(page_va, page_len)).is_ok()
@@ -313,6 +321,14 @@ pub fn D3d10State.with_dispatch_base(
         free_blobs: Vec.new()
         objects: Map.new()
         live_blobs: 0u64
+        scratch_va: 0u64
+        scratch_len: 0u64
+        com_arenas: Vec.new()
+        com_slots: Vec.new()
+        com_free: Vec.new()
+        com_by_va: Map.new()
+        live_com: 0u64
+        d11_backbuf_to_d10: Map.new()
         destroyed: false
     }
 }
@@ -347,12 +363,98 @@ pub fn D3d10State.is_destroyed(state: D3d10State) -> bool {
     state.destroyed
 }
 
-/// Unmap the static page and owned `GuestHeap` and drop all live blobs. Idempotent.
+/// Return the number of currently live D3D10/10.1 runtime COM objects (excluding blobs).
+pub fn D3d10State.live_com_count(state: D3d10State) -> u64 {
+    state.live_com
+}
+
+/// Return the current reference count of a live D3D10 runtime COM object (`0` if invalid/released).
+pub fn D3d10State.com_ref_count(state: D3d10State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = resolve_com_id(state, this_va) else { return 0u32 }
+    match state.com_slots[id.slot.to_u64()].entry {
+        .Some(e) => e.refcount
+        .None => 0u32
+    }
+}
+
+/// Return the sealed guest vtable VA for `kind` (`0` after `destroy()`).
+pub fn D3d10State.com_vtable_va(state: D3d10State, kind: ComKind) -> u64 {
+    runtime_vtable_va(state, kind)
+}
+
+/// Return `true` iff `obj_va` is a live D3D10 runtime COM object or `ID3D10Blob`.
+pub fn D3d10State.owns_d3d10_object(state: D3d10State, obj_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    resolve_com_id(state, obj_va).is_some() || resolve_blob(state, obj_va).is_some()
+}
+
+/// Return the backing `ID3D11Device` VA for a live `ID3D10Device` / `ID3D10Device1`
+/// (or its `IDXGIDevice` tear-off).
+pub fn D3d10State.unwrap_d3d11_device(state: D3d10State, d10_va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if resolve_device_pair(state, d10_va) is .Some((d11_dev, _, _, _)) {
+        return .Some(d11_dev)
+    }
+    if resolve_child(state, d10_va) is .Some((.DxgiDevice, cd)) {
+        if resolve_device_pair(state, cd.device_va) is .Some((d11_dev, _, _, _)) {
+            return .Some(d11_dev)
+        }
+    }
+    .None
+}
+
+/// Return the backing `win32_d3d11` embedded `IDXGISwapChain` VA for a live D3D10 swapchain proxy.
+pub fn D3d10State.unwrap_d3d11_swapchain(state: D3d10State, d10_sc_va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if resolve_child(state, d10_sc_va) is .Some((.DxgiSwapChain, cd)) && cd.d11_va != 0u64 {
+        return .Some(cd.d11_va)
+    }
+    .None
+}
+
+/// Attach an unretained host surface layer to a D3D10-created swapchain proxy.
+pub fn D3d10State.attach_swapchain_layer(
+    state: D3d10State,
+    mut d11: win32_d3d11.D3d11State,
+    d10_sc_va: u64,
+    layer_raw: u64,
+) -> bool needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let .Some(d11_sc_va) = state.unwrap_d3d11_swapchain(d10_sc_va) else { return false }
+    d11.attach_swapchain_layer(d11_sc_va, layer_raw)
+}
+
+/// Release all live backing D3D11 objects via `d11`, then destroy `state`. Idempotent.
+pub fn D3d10State.destroy_with_d3d11(
+    mut state: D3d10State,
+    mut d11: win32_d3d11.D3d11State,
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    release_all_com_with_d3d11(mut state, mut d11)
+    state.destroy()
+}
+
+/// Unmap the static page, scratch/COM arena pages, and owned `GuestHeap`. Idempotent.
 pub fn D3d10State.destroy(mut state: D3d10State) needs { port_guest_mem.GuestMemSys } {
     if state.destroyed {
         return
     }
     state.destroyed = true
+    state.com_by_va.clear()
+    state.com_slots.clear()
+    state.com_free.clear()
+    state.d11_backbuf_to_d10.clear()
+    state.live_com = 0u64
+    let arenas = std.mem.replace(mut state.com_arenas, Vec.new())
+    for i in 0u64..arenas.len() {
+        let a = arenas[i]
+        if a.base != 0u64 && a.len != 0u64 {
+            let _ = (try port_guest_mem.vm_free(a.base, a.len)).is_ok()
+        }
+    }
+    if state.scratch_va != 0u64 && state.scratch_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(state.scratch_va, state.scratch_len)).is_ok()
+    }
+    state.scratch_va = 0u64
+    state.scratch_len = 0u64
     state.objects.clear()
     state.blobs.clear()
     state.free_blobs.clear()
