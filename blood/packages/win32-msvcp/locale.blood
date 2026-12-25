@@ -155,10 +155,17 @@ priv fn locinfo_getctype(state: MsvcpState, out_va: u64) -> u64 needs { port_gue
     out_va
 }
 
-priv fn locinfo_getcvt(out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn locinfo_getcvt(out_va: u64, ver: u8) -> u64 needs { port_guest_mem.GuestMemSys } {
     if out_va == 0 { return 0 }
+    if ver < 110u8 {
+        // VC6-VC10 `_Cvtvec` is `{ unsigned long _Hand; unsigned int _Page; }` (8 bytes).
+        let _ = guest_zero(out_va, 8)
+        return out_va
+    }
+    // VC11+ `_Cvtvec` is 44 bytes: `{ _Page, _Mbcurmax, _Isclocale, _Isleadbyte[32] }`.
     let _ = guest_zero(out_va, 44)
     let _ = guest_write_u32(out_va + 4, 1u32) // _Mbcurmax = 1
+    let _ = guest_write_u32(out_va + 8, 1u32) // _Isclocale = 1
     out_va
 }
 
@@ -175,17 +182,199 @@ priv fn locinfo_gettnames(out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys
 }
 
 // ---------------------------------------------------------------------------
-// `std::locale` (8 bytes: `{ _Ptr: _Locimp* }`), `id`, `facet`, `_Locimp`
+// `std::locale` (8 B VC6-12: `{ _Ptr }`; 16 B VC14+: `{ _Unused, _Ptr }`),
+// `id`, `facet`, and `_Locimp`
 // ---------------------------------------------------------------------------
 
-priv fn locale_ctor_default(state: MsvcpState, this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv const LOCIMP_SIZE: u64 = 64
+priv const LOCIMP_OFF_FACETVEC: u64 = 16
+priv const LOCIMP_OFF_FACETCOUNT: u64 = 24
+priv const LOCIMP_OFF_XPARENT: u64 = 36
+priv const LOCIMP_OFF_NAME: u64 = 40
+priv const MAX_LOCIMP_FACETS: u64 = 65_536
+
+priv fn locale_imp_off(ver: u8) -> u64 {
+    if ver >= 140u8 { 8u64 } else { 0u64 }
+}
+
+priv fn locale_size(ver: u8) -> u64 {
+    if ver >= 140u8 { 16u64 } else { 8u64 }
+}
+
+priv fn classic_locale_for_ver(state: MsvcpState, ver: u8) -> u64 {
+    if ver >= 140u8 { state.meta.classic_locale_vc14 } else { state.meta.classic_locale }
+}
+
+priv fn is_classic_locale_va(state: MsvcpState, va: u64) -> bool {
+    va == state.meta.classic_locale || va == state.meta.classic_locale_vc14
+}
+
+priv fn vt_facet_for_ver(state: MsvcpState, ver: u8) -> u64 {
+    if ver < 110u8 { state.meta.vt_facet_legacy } else { state.meta.vt_facet }
+}
+
+priv fn locale_read_imp(state: MsvcpState, loc_va: u64, ver: u8) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if loc_va == 0 { return state.meta.classic_locimp }
+    guest_read_u64(loc_va + locale_imp_off(ver)) ?? state.meta.classic_locimp
+}
+
+priv fn locale_write_imp(loc_va: u64, imp_va: u64, ver: u8) needs { port_guest_mem.GuestMemSys } {
+    if loc_va == 0 { return }
+    if ver >= 140u8 {
+        let _ = guest_write_u64(loc_va, 0u64)
+        let _ = guest_write_u64(loc_va + 8, imp_va)
+    } else {
+        let _ = guest_write_u64(loc_va, imp_va)
+    }
+}
+
+priv fn facet_incref_raw(
+    mut state: MsvcpState,
+    facet_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if facet_va == 0 { return }
+    let vt = guest_read_u64(facet_va) ?? 0
+    if vt == 0 { return }
+    let inc_fn = guest_read_u64(vt + 8) ?? 0
+    if inc_fn != 0 {
+        let _ = invoke_guest_or_thunk(mut state, inc_fn, facet_va, 0, 0, 0)
+    }
+}
+
+priv fn facet_decref_raw(
+    mut state: MsvcpState,
+    facet_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if facet_va == 0 { return }
+    let vt = guest_read_u64(facet_va) ?? 0
+    if vt == 0 { return }
+    let dec_fn = guest_read_u64(vt + 16) ?? 0
+    if dec_fn == 0 { return }
+    let last = invoke_guest_or_thunk(mut state, dec_fn, facet_va, 0, 0, 0) ?? 0
+    if last != 0 {
+        let lvt = guest_read_u64(last) ?? 0
+        let del_fn = if lvt != 0 { guest_read_u64(lvt) ?? 0 } else { 0 }
+        if del_fn != 0 {
+            let _ = invoke_guest_or_thunk(mut state, del_fn, last, 1, 0, 0)
+        }
+    }
+}
+
+priv fn facet_vt_incref(this_va: u64, wide64: bool) needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0 { return }
+    if wide64 {
+        let cur = guest_read_u64(this_va + 8) ?? 0u64
+        let _ = guest_write_u64(this_va + 8, std.u64.wrapping_add(cur, 1u64))
+    } else {
+        let cur = guest_read_u32(this_va + 8) ?? 0u32
+        let _ = guest_write_u32(this_va + 8, std.u32.wrapping_add(cur, 1u32))
+    }
+}
+
+priv fn facet_vt_decref(state: MsvcpState, this_va: u64, wide64: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0 || this_va == state.meta.classic_locimp {
+        if this_va == state.meta.classic_locimp {
+            let cur = guest_read_u32(this_va + 8) ?? 1u32
+            if cur > 1u32 {
+                let _ = guest_write_u32(this_va + 8, cur - 1u32)
+            }
+        }
+        return 0
+    }
+    if wide64 {
+        let cur = guest_read_u64(this_va + 8) ?? 0u64
+        if cur == 0u64 { return 0 }
+        let next = cur - 1u64
+        let _ = guest_write_u64(this_va + 8, next)
+        if next == 0u64 { this_va } else { 0 }
+    } else {
+        let cur = guest_read_u32(this_va + 8) ?? 0u32
+        if cur == 0u32 { return 0 }
+        let next = cur - 1u32
+        let _ = guest_write_u32(this_va + 8, next)
+        if next == 0u32 { this_va } else { 0 }
+    }
+}
+
+priv fn facet_vt_dtor(
+    mut state: MsvcpState,
+    this_va: u64,
+    flags: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if this_va == 0 { return 0 }
+    if state.owned_locimps.remove(this_va) {
+        let fvec = guest_read_u64(this_va + LOCIMP_OFF_FACETVEC) ?? 0
+        let fcnt_raw = guest_read_u64(this_va + LOCIMP_OFF_FACETCOUNT) ?? 0
+        let fcnt = if fcnt_raw > MAX_LOCIMP_FACETS { MAX_LOCIMP_FACETS } else { fcnt_raw }
+        if fvec != 0 {
+            for i in 0u64..fcnt {
+                let f = guest_read_u64(fvec + i * 8) ?? 0
+                if f != 0 && f != this_va {
+                    facet_decref_raw(mut state, f)
+                }
+            }
+            host_free(mut state, fvec)
+            let _ = guest_write_u64(this_va + LOCIMP_OFF_FACETVEC, 0)
+            let _ = guest_write_u64(this_va + LOCIMP_OFF_FACETCOUNT, 0)
+        }
+        let name_ptr = guest_read_u64(this_va + LOCIMP_OFF_NAME) ?? 0
+        if name_ptr != 0 && name_ptr != state.meta.str_empty && name_ptr != state.meta.str_c_locale {
+            host_free(mut state, name_ptr)
+            let _ = guest_write_u64(this_va + LOCIMP_OFF_NAME, 0)
+        }
+        if (flags & 1u64) != 0u64 {
+            host_free(mut state, this_va)
+        }
+    }
+    this_va
+}
+
+priv fn locale_widen_space(
+    mut state: MsvcpState,
+    imp_va: u64,
+    elem_kind: u8,
+) -> u16 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if imp_va == 0 || imp_va == state.meta.classic_locimp {
+        return 0x20u16
+    }
+    let id_va = match elem_kind {
+        0 => state.meta.id_ctype_d
+        1 => state.meta.id_ctype_g
+        _ => state.meta.id_ctype_w
+    }
+    if id_va == 0 { return 0x20u16 }
+    let fid = guest_read_u64(id_va) ?? 0
+    if fid == 0 { return 0x20u16 }
+    let fvec = guest_read_u64(imp_va + LOCIMP_OFF_FACETVEC) ?? 0
+    let fcnt = guest_read_u64(imp_va + LOCIMP_OFF_FACETCOUNT) ?? 0
+    if fvec == 0 || fid >= fcnt { return 0x20u16 }
+    let facet = guest_read_u64(fvec + fid * 8) ?? 0
+    if facet == 0 { return 0x20u16 }
+    let fvt = guest_read_u64(facet) ?? 0
+    if fvt == 0 { return 0x20u16 }
+    // `ctype<char>::do_widen(char)` is slot 8; `ctype<short/wchar_t>::do_widen(char)` is slot 12.
+    let slot: u64 = if elem_kind == 0 { 8u64 } else { 12u64 }
+    let widen_fn = guest_read_u64(fvt + slot * 8) ?? 0
+    if widen_fn == 0 { return 0x20u16 }
+    let .Some(res) = invoke_guest_or_thunk(mut state, widen_fn, facet, 0x20u64, 0, 0) else {
+        return 0x20u16
+    }
+    if elem_kind == 0 { (res & 0xFFu64).to_u16() } else { (res & 0xFFFFu64).to_u16() }
+}
+
+priv fn locale_ctor_default(
+    mut state: MsvcpState,
+    this_va: u64,
+    ver: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
     if this_va != 0 {
         let ptr = if state.meta.global_locimp != 0 {
             state.meta.global_locimp
         } else {
             state.meta.classic_locimp
         }
-        let _ = guest_write_u64(this_va, ptr)
+        facet_incref_raw(mut state, ptr)
+        locale_write_imp(this_va, ptr, ver)
     }
     this_va
 }
@@ -200,27 +389,55 @@ priv fn locale_ctor_named(
         return throw_bad_locale_name(mut state, ver)
     }
     if this_va != 0 {
-        let _ = guest_write_u64(this_va, state.meta.classic_locimp)
+        facet_incref_raw(mut state, state.meta.classic_locimp)
+        locale_write_imp(this_va, state.meta.classic_locimp, ver)
     }
     .Return(this_va)
 }
 
-priv fn locale_ctor_copy(state: MsvcpState, this_va: u64, other_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn locale_ctor_copy(
+    mut state: MsvcpState,
+    this_va: u64,
+    other_va: u64,
+    ver: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
     if this_va != 0 {
-        let ptr = if other_va != 0 {
-            guest_read_u64(other_va) ?? state.meta.classic_locimp
-        } else {
-            state.meta.classic_locimp
-        }
-        let _ = guest_write_u64(this_va, ptr)
+        let ptr = locale_read_imp(state, other_va, ver)
+        facet_incref_raw(mut state, ptr)
+        locale_write_imp(this_va, ptr, ver)
     }
     this_va
 }
 
-priv fn locale_empty(state: MsvcpState, out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
-    if out_va != 0 {
-        let _ = guest_write_u64(out_va, state.meta.classic_locimp)
+priv fn locale_dtor(
+    mut state: MsvcpState,
+    this_va: u64,
+    ver: u8,
+) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if this_va == 0 { return }
+    let imp = guest_read_u64(this_va + locale_imp_off(ver)) ?? 0
+    if imp != 0 {
+        facet_decref_raw(mut state, imp)
     }
+}
+
+priv fn locale_empty(
+    mut state: MsvcpState,
+    out_va: u64,
+    ver: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if out_va == 0 { return 0 }
+    let imp = if host_alloc(mut state, LOCIMP_SIZE, true) is .Some(mem) {
+        let _ = guest_write_u64(mem + 0, vt_facet_for_ver(state, ver))
+        let _ = guest_write_u64(mem + 8, 1u64)
+        let _ = guest_write_u8(mem + LOCIMP_OFF_XPARENT, 1u8)
+        let _ = guest_write_u64(mem + LOCIMP_OFF_NAME, state.meta.str_empty)
+        let _ = state.owned_locimps.insert(mem)
+        mem
+    } else {
+        state.meta.classic_locimp
+    }
+    locale_write_imp(out_va, imp, ver)
     out_va
 }
 
@@ -228,20 +445,28 @@ priv fn locale_global(
     mut state: MsvcpState,
     out_va: u64,
     new_loc_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+    ver: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
     let prev = if state.meta.global_locimp != 0 {
         state.meta.global_locimp
     } else {
         state.meta.classic_locimp
     }
-    if new_loc_va != 0 {
-        let next = guest_read_u64(new_loc_va) ?? prev
-        if next != 0 {
-            state.meta.global_locimp = next
+    let next = if new_loc_va != 0 { locale_read_imp(state, new_loc_va, ver) } else { 0 }
+    if next != 0 && next != prev {
+        facet_incref_raw(mut state, next)
+        state.meta.global_locimp = next
+        if out_va != 0 {
+            if prev == state.meta.classic_locimp {
+                facet_incref_raw(mut state, prev)
+            }
+            locale_write_imp(out_va, prev, ver)
+        } else {
+            facet_decref_raw(mut state, prev)
         }
-    }
-    if out_va != 0 {
-        let _ = guest_write_u64(out_va, prev)
+    } else if out_va != 0 {
+        facet_incref_raw(mut state, prev)
+        locale_write_imp(out_va, prev, ver)
     }
     out_va
 }
@@ -293,8 +518,9 @@ priv fn facet_ctor_named(
     }
     if this_va != 0 {
         let _ = guest_zero(this_va, obj_size)
-        let _ = guest_write_u64(this_va + 0, state.meta.vt_facet)
-        let _ = guest_write_u64(this_va + 8, refs)
+        let _ = guest_write_u64(this_va + 0, vt_facet_for_ver(state, ver))
+        let stored = if ver >= 110u8 { refs & 0xFFFF_FFFFu64 } else { refs }
+        let _ = guest_write_u64(this_va + 8, stored)
     }
     .Return(this_va)
 }
@@ -303,10 +529,12 @@ priv fn facet_ctor_refs(
     state: MsvcpState,
     this_va: u64,
     refs: u64,
+    ver: u8,
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
     if this_va != 0 {
-        let _ = guest_write_u64(this_va + 0, state.meta.vt_facet)
-        let _ = guest_write_u64(this_va + 8, refs)
+        let _ = guest_write_u64(this_va + 0, vt_facet_for_ver(state, ver))
+        let stored = if ver >= 110u8 { refs & 0xFFFF_FFFFu64 } else { refs }
+        let _ = guest_write_u64(this_va + 8, stored)
     }
     this_va
 }

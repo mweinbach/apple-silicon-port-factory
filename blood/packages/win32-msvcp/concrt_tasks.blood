@@ -36,10 +36,12 @@ pub layer TaskSpawnHook.Inline: TaskSpawnHook needs { MsvcpHostHooks } {
 // ---------------------------------------------------------------------------
 
 priv const STRUCTURED_COLL_SIZE: u64 = 56
+priv const STRUCTURED_COLL_SIZE_VC100: u64 = 48
 priv const UNSTRUCTURED_COLL_SIZE: u64 = 232
 priv const STRUCTURED_INIT_FLAGS: u32 = 0x1FFF_FFFFu32
 priv const UNSTRUCTURED_INIT_FLAGS: u32 = 0x0FFF_FFFFu32
 priv const COLL_INIT_FINISHED: u32 = 0x8000_0000u32
+priv const COLL_EXC_CANCELED_BIT: u64 = 2u64
 priv const TASK_STATUS_COMPLETED: u64 = 1u64
 priv const TASK_STATUS_CANCELED: u64 = 2u64
 
@@ -99,22 +101,56 @@ priv fn coll_ensure_context(mut state: MsvcpState) -> u64 {
     state.meta.ctx_obj
 }
 
+priv fn coll_progress_off(ver: u8, unstructured: bool) -> u64 {
+    if !unstructured && ver == 100u8 { 16u64 } else { 24u64 }
+}
+
+priv fn coll_has_token(ver: u8, unstructured: bool) -> bool {
+    unstructured || ver >= 110u8
+}
+
+priv fn coll_token_is_canceled(this_va: u64, ver: u8, unstructured: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !coll_has_token(ver, unstructured) { return false }
+    let raw = guest_read_u64(this_va + 16) ?? 0
+    let tok = raw & (std.u64.MAX ^ 1u64)
+    if tok == 0 || tok == 2 { return false }
+    (guest_read_u32(tok + 16) ?? 0u32) != 0u32
+}
+
 priv fn coll_ctor(
     mut state: MsvcpState,
     this_va: u64,
     token_va: u64,
     unstructured: bool,
+    ver: u8,
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
     if this_va == 0 { return 0 }
-    let sz = if unstructured { UNSTRUCTURED_COLL_SIZE } else { STRUCTURED_COLL_SIZE }
+    let sz = if unstructured {
+        UNSTRUCTURED_COLL_SIZE
+    } else if ver == 100u8 {
+        STRUCTURED_COLL_SIZE_VC100
+    } else {
+        STRUCTURED_COLL_SIZE
+    }
     let flags = if unstructured { UNSTRUCTURED_INIT_FLAGS } else { STRUCTURED_INIT_FLAGS }
+    let poff = coll_progress_off(ver, unstructured)
     let _ = guest_zero(this_va, sz)
     let _ = guest_write_u32(this_va + 8, flags)
-    let _ = guest_write_u64(this_va + 16, token_va)
+    if coll_has_token(ver, unstructured) {
+        let stored_tok = if !unstructured && token_va != 0 && token_va != 2 && (token_va & 1u64) == 0u64 {
+            if guest_read_u32(token_va + 8) is .Some(refs) {
+                let _ = guest_write_u32(token_va + 8, std.u32.wrapping_add(refs, 1u32))
+            }
+            token_va | 1u64
+        } else {
+            token_va
+        }
+        let _ = guest_write_u64(this_va + 16, stored_tok)
+    }
     let ctx = coll_ensure_context(mut state)
-    let _ = guest_write_u64(this_va + 24, ctx)
-    let _ = guest_write_i32(this_va + 32, 0)
-    let _ = guest_write_u32(this_va + 36, COLL_INIT_FINISHED)
+    let _ = guest_write_u64(this_va + poff, ctx)
+    let _ = guest_write_i32(this_va + poff + 8, 0)
+    let _ = guest_write_u32(this_va + poff + 12, COLL_INIT_FINISHED)
     if unstructured {
         let _ = guest_write_u64(this_va + 168, this_va)
     }
@@ -131,6 +167,7 @@ priv fn coll_schedule(
     this_va: u64,
     chore_va: u64,
     unstructured: bool,
+    ver: u8,
 ) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
     if this_va == 0 || chore_va == 0 { return .Return(0) }
     let owner = guest_read_u64(chore_va + 16) ?? 0
@@ -145,10 +182,15 @@ priv fn coll_schedule(
             0,
         )
     }
+    let poff = coll_progress_off(ver, unstructured)
+    if (guest_read_u64(this_va + poff) ?? 0) == 0 {
+        let ctx = coll_ensure_context(mut state)
+        let _ = guest_write_u64(this_va + poff, ctx)
+    }
     let _ = guest_write_u64(chore_va + 16, this_va)
     let _ = guest_write_u64(chore_va + 24, thunk_vtable_token(TVT_CHORE_WRAPPER))
-    let cur_count = guest_read_i32(this_va + 32) ?? 0
-    let _ = guest_write_i32(this_va + 32, cur_count + 1)
+    let cur_count = guest_read_i32(this_va + poff + 8) ?? 0
+    let _ = guest_write_i32(this_va + poff + 8, cur_count + 1)
     let entry = match state.concrt.task_collections.remove(this_va) {
         .Some(e) => move e
         .None => TaskCollectionEntry { chores: Vec.new(), canceling: false, unstructured }
@@ -158,11 +200,31 @@ priv fn coll_schedule(
     .Return(0)
 }
 
+priv fn coll_finish_async_chore(
+    mut state: MsvcpState,
+    this_va: u64,
+    chore_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if (guest_read_u8(chore_va + 32) ?? 0u8) != 0u8 {
+        let vt = guest_read_u64(chore_va) ?? 0
+        let del_fn = if vt != 0 { guest_read_u64(vt) ?? 0 } else { 0 }
+        if del_fn != 0 {
+            let _ = invoke_guest_or_thunk(mut state, del_fn, chore_va, 1u64, 0, 0)
+        }
+    }
+    let notify = guest_read_u64(this_va + 216) ?? 0
+    let outer = guest_read_u64(this_va + 224) ?? 0
+    if notify != 0 && outer != 0 {
+        let _ = invoke_guest_or_thunk(mut state, notify, outer, 0, 0, 0)
+    }
+}
+
 priv fn coll_run_and_wait(
     mut state: MsvcpState,
     this_va: u64,
     inline_chore: u64,
     unstructured: bool,
+    ver: u8,
 ) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, TaskSpawnHook } {
     if this_va == 0 { return .Return(TASK_STATUS_COMPLETED) }
     if inline_chore != 0 {
@@ -179,17 +241,30 @@ priv fn coll_run_and_wait(
             )
         }
     }
+    let poff = coll_progress_off(ver, unstructured)
+    if (guest_read_u64(this_va + poff) ?? 0) == 0 {
+        let ctx = coll_ensure_context(mut state)
+        let _ = guest_write_u64(this_va + poff, ctx)
+    }
     let entry = match state.concrt.task_collections.remove(this_va) {
         .Some(e) => move e
         .None => TaskCollectionEntry { chores: Vec.new(), canceling: false, unstructured }
     }
+    let exc_word = guest_read_u64(this_va + poff + 16) ?? 0
     let was_canceling = entry.canceling
-    if inline_chore != 0 && !was_canceling {
-        let _ = guest_write_u64(inline_chore + 16, this_va)
+        || (exc_word & COLL_EXC_CANCELED_BIT) != 0u64
+        || coll_token_is_canceled(this_va, ver, unstructured)
+    if inline_chore != 0 {
         let _ = guest_write_u64(inline_chore + 24, thunk_vtable_token(TVT_CHORE_WRAPPER))
-        let proc_va = guest_read_u64(inline_chore + 8) ?? 0
-        let _ = TaskSpawnHook.run_chore(inline_chore, proc_va)
+        if !was_canceling {
+            let _ = guest_write_u64(inline_chore + 16, this_va)
+            let proc_va = guest_read_u64(inline_chore + 8) ?? 0
+            let _ = TaskSpawnHook.run_chore(inline_chore, proc_va)
+        }
         let _ = guest_write_u64(inline_chore + 16, 0)
+        if unstructured {
+            coll_finish_async_chore(mut state, this_va, inline_chore)
+        }
     }
     for i in 0u64..entry.chores.len() {
         let c = entry.chores[i]
@@ -199,12 +274,20 @@ priv fn coll_run_and_wait(
                 let _ = TaskSpawnHook.run_chore(c, proc_va)
             }
             let _ = guest_write_u64(c + 16, 0)
+            if unstructured {
+                coll_finish_async_chore(mut state, this_va, c)
+            }
         }
     }
     let flags = if unstructured { UNSTRUCTURED_INIT_FLAGS } else { STRUCTURED_INIT_FLAGS }
     let _ = guest_write_u32(this_va + 8, flags)
-    let _ = guest_write_i32(this_va + 32, 0)
-    let _ = guest_write_u32(this_va + 36, COLL_INIT_FINISHED)
+    let _ = guest_write_i32(this_va + poff + 8, 0)
+    let _ = guest_write_u32(this_va + poff + 12, 0u32)
+    if unstructured {
+        let _ = guest_write_u64(this_va + poff + 16, exc_word & (std.u64.MAX ^ COLL_EXC_CANCELED_BIT))
+    } else if was_canceling {
+        let _ = guest_write_u64(this_va + poff + 16, exc_word | COLL_EXC_CANCELED_BIT)
+    }
     state.concrt.task_collections.insert(this_va, TaskCollectionEntry {
         chores: Vec.new()
         canceling: false
@@ -213,7 +296,12 @@ priv fn coll_run_and_wait(
     .Return(if was_canceling { TASK_STATUS_CANCELED } else { TASK_STATUS_COMPLETED })
 }
 
-priv fn coll_cancel(mut state: MsvcpState, this_va: u64, unstructured: bool) {
+priv fn coll_cancel(
+    mut state: MsvcpState,
+    this_va: u64,
+    unstructured: bool,
+    ver: u8,
+) needs { port_guest_mem.GuestMemSys } {
     if this_va == 0 { return }
     let entry = match state.concrt.task_collections.remove(this_va) {
         .Some(e) => move e
@@ -221,22 +309,39 @@ priv fn coll_cancel(mut state: MsvcpState, this_va: u64, unstructured: bool) {
     }
     entry.canceling = true
     state.concrt.task_collections.insert(this_va, move entry)
+    if !unstructured {
+        let poff = coll_progress_off(ver, unstructured)
+        let exc_word = guest_read_u64(this_va + poff + 16) ?? 0
+        let _ = guest_write_u64(this_va + poff + 16, exc_word | COLL_EXC_CANCELED_BIT)
+    }
 }
 
-priv fn coll_is_canceling(state: MsvcpState, this_va: u64) -> bool {
+priv fn coll_is_canceling(
+    state: MsvcpState,
+    this_va: u64,
+    unstructured: bool,
+    ver: u8,
+) -> bool needs { port_guest_mem.GuestMemSys } {
     if this_va == 0 { return false }
-    match state.concrt.task_collections.get_view(this_va) {
-        .Some(e) => e.canceling
-        .None => false
+    if state.concrt.task_collections.get_view(this_va) is .Some(e) && e.canceling {
+        return true
     }
+    let poff = coll_progress_off(ver, unstructured)
+    if ((guest_read_u64(this_va + poff + 16) ?? 0) & COLL_EXC_CANCELED_BIT) != 0u64 {
+        return true
+    }
+    coll_token_is_canceled(this_va, ver, unstructured)
 }
 
 priv fn coll_dtor(
     mut state: MsvcpState,
     this_va: u64,
+    unstructured: bool,
+    ver: u8,
 ) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
     if this_va == 0 { return .Return(0) }
-    let count = guest_read_i32(this_va + 32) ?? 0
+    let poff = coll_progress_off(ver, unstructured)
+    let count = guest_read_i32(this_va + poff + 8) ?? 0
     let pending = count > 0
     if state.concrt.task_collections.remove(this_va) is .Some(entry) {
         if !entry.chores.is_empty() {
@@ -249,7 +354,7 @@ priv fn coll_dtor(
             }
         }
     }
-    let _ = guest_write_i32(this_va + 32, 0)
+    let _ = guest_write_i32(this_va + poff + 8, 0)
     if pending {
         if MsvcpHostHooks.uncaught_exceptions() > 0 {
             return .Return(0)
@@ -638,6 +743,37 @@ priv fn cvector_throw(
         return throw_ex_str(mut state, EX_STD_RANGE_ERROR, "std::range_error", "Index is inside segment which failed to be allocated", true, 0, 0)
     }
     .Return(0)
+}
+
+priv fn popcount_u64(x: u64) -> u32 {
+    let v = x
+    let n: u32 = 0
+    while v != 0u64 {
+        v = v & (v - 1u64)
+        n += 1u32
+    }
+    n
+}
+
+priv fn effective_concrt_cpus(state: MsvcpState) -> u32 {
+    if state.concrt.affinity_mask != 0u64 {
+        let bits = popcount_u64(state.concrt.affinity_mask)
+        if bits > 0u32 { return bits }
+    }
+    state.config.num_cpus
+}
+
+/// Return the active Concurrency Runtime processor count, reflecting any prior
+/// `Concurrency::set_task_execution_resources` call (`0` mask falls back to
+/// `MsvcpConfig.num_cpus`).
+pub fn MsvcpState.effective_processor_count(state: MsvcpState) -> u32 {
+    effective_concrt_cpus(state)
+}
+
+/// Return the last affinity mask installed via `set_task_execution_resources`
+/// (`0` if unset).
+pub fn MsvcpState.execution_affinity_mask(state: MsvcpState) -> u64 {
+    state.concrt.affinity_mask
 }
 
 // ---------------------------------------------------------------------------

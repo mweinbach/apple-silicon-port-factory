@@ -204,12 +204,19 @@ test "mutex plain and recursive semantics on unaligned guest buffers" {
             mtx_destroy_in_situ(mut st, rec_va)
             assert st.mutex_count() == 0
 
-            // Timedlock with past deadline on held plain mutex returns THRD_TIMEDOUT.
+            // Timedlock: expired deadline `{1, 0}` returns THRD_TIMEDOUT without acquiring;
+            // `{0, 0}` performs a single non-blocking try-acquire (MSVC STL `mtx_do_lock`).
             let past_va = page + 257
             port_guest_mem.GuestMemSys.wr_u64(past_va, 1u64)
             port_guest_mem.GuestMemSys.wr_u32(past_va + 8, 0u32)
+            let zero_va = page + 273
+            port_guest_mem.GuestMemSys.wr_u64(zero_va, 0u64)
+            port_guest_mem.GuestMemSys.wr_u32(zero_va + 8, 0u32)
             mtx_init_in_situ(mut st, rec_va, MTX_TIMED)
-            assert mtx_timedlock(mut st, rec_va, past_va) == THRD_SUCCESS
+            assert mtx_timedlock(mut st, rec_va, past_va) == THRD_TIMEDOUT
+            assert mtx_current_owns(st, rec_va) == 0
+            assert mtx_timedlock(mut st, rec_va, zero_va) == THRD_SUCCESS
+            assert mtx_timedlock(mut st, rec_va, zero_va) == THRD_TIMEDOUT
             assert mtx_timedlock(mut st, rec_va, past_va) == THRD_TIMEDOUT
             assert mtx_unlock(mut st, rec_va) == THRD_SUCCESS
             mtx_destroy_in_situ(mut st, rec_va)

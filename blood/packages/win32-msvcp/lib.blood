@@ -491,6 +491,7 @@ pub struct MsvcpState {
     priv sync_with_stdio_flag: bool
     priv legacy_specs: Vec<MsvcpLegacySpec>
     priv host_heap_ptrs: Set<u64>
+    priv owned_locimps: Set<u64>
 }
 
 priv fn init_heap_mutex(
@@ -621,6 +622,7 @@ pub fn MsvcpState.new(
         sync_with_stdio_flag: true
         legacy_specs: Vec.new()
         host_heap_ptrs: Set.new()
+        owned_locimps: Set.new()
     }
 }
 
@@ -652,6 +654,7 @@ pub fn MsvcpState.destroy(mut state: MsvcpState) needs { port_guest_mem.GuestMem
     state.std_stream_refs.clear()
     state.legacy_specs.clear()
     state.host_heap_ptrs.clear()
+    state.owned_locimps.clear()
     let zero_mtx = win32_rt_base.Mutex { addr: 0 }
     state.lockit_slots = [zero_mtx, zero_mtx, zero_mtx, zero_mtx]
     state.shared_ptr_lock = zero_mtx
@@ -795,13 +798,24 @@ priv fn state_alloc_mutex(
 }
 
 priv fn current_tid() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va != 0 {
+        if checked_add64(teb_va, win32_abi_core.TEB_CLIENT_ID_THREAD) is .Some(tid_va) {
+            if guest_read_u64(tid_va) is .Some(teb_tid) && teb_tid != 0 && teb_tid != std.u64.MAX {
+                return teb_tid
+            }
+        }
+    }
     let tid = port_guest_mem.thr_self_id()
     if tid == 0 || tid == std.u64.MAX { 1 } else { tid }
 }
 
 priv fn current_tid_u32() -> u32 needs { port_guest_mem.GuestMemSys } {
-    let lo = (current_tid() & LOW_U32_MASK).to_u32()
-    if lo == 0 { 1 } else { lo }
+    let raw = current_tid()
+    let lo = (raw & LOW_U32_MASK).to_u32()
+    if lo != 0 { return lo }
+    let hi = ((raw >> 32) & LOW_U32_MASK).to_u32()
+    if hi != 0 { hi } else { 1 }
 }
 
 priv fn guest_read_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {

@@ -604,20 +604,45 @@ pub fn mtx_lock(
 }
 
 /// `_Mtx_timedlock(_Mtx_t mtx, const xtime* xt) -> int`.
+///
+/// Follows the MSVC STL `mtx_do_lock` contract:
+/// - `xt == NULL` behaves as an unbounded lock (`mtx_lock`).
+/// - `xt == {0, 0}` performs a single non-blocking try-acquire, returning
+///   `THRD_TIMEDOUT` when already owned (including non-recursive self-reentry).
+/// - Otherwise checks expiration before acquiring: a deadline `<= now` returns
+///   `THRD_TIMEDOUT` without acquiring, and non-recursive self-reentry returns
+///   `THRD_TIMEDOUT` rather than self-deadlocking.
 pub fn mtx_timedlock(
     mut state: MsvcpState,
     mtx_va: u64,
     xt_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    if xt_va == 0 {
+        return mtx_lock(mut state, mtx_va)
+    }
     let .Some(entry) = mtx_ensure(mut state, mtx_va) else { return THRD_ERROR }
     let .Some((sec, nsec)) = read_xtime(xt_va) else { return THRD_ERROR }
     let tid = current_tid()
     let rec = mtx_is_recursive(entry.mtx_type)
     let lock_owner = (try entry.lock.owner_tid()).ok() ?? 0
-    if ((entry.owner_tid == tid && entry.count > 0) || lock_owner == tid) && !rec {
-        let target_hns = xtime_to_hns(sec, nsec)
-        let now_hns = xtime_get_ticks(state)
-        return if target_hns <= now_hns { THRD_TIMEDOUT } else { THRD_ERROR }
+    let self_owned = (entry.owner_tid == tid && entry.count > 0) || lock_owner == tid
+    if self_owned && !rec {
+        return THRD_TIMEDOUT
+    }
+    if sec == 0 && nsec == 0 {
+        return match entry.lock.try_acquire_as(tid) {
+            .Object0(_) | .Abandoned(_) => {
+                mtx_record_acquired(mut state, entry, tid)
+                THRD_SUCCESS
+            }
+            .Timeout => THRD_TIMEDOUT
+            .Failed => THRD_ERROR
+        }
+    }
+    let target_hns = xtime_to_hns(sec, nsec)
+    let now_hns = xtime_get_ticks(state)
+    if target_hns <= now_hns {
+        return THRD_TIMEDOUT
     }
     match entry.lock.try_acquire_as(tid) {
         .Object0(_) | .Abandoned(_) => {
@@ -626,11 +651,6 @@ pub fn mtx_timedlock(
         }
         .Failed => return THRD_ERROR
         .Timeout => {}
-    }
-    let target_hns = xtime_to_hns(sec, nsec)
-    let now_hns = xtime_get_ticks(state)
-    if target_hns <= now_hns {
-        return THRD_TIMEDOUT
     }
     let rem_hns = std.i64.saturating_sub(target_hns, now_hns).cast_unsigned()
     let (dl, freq) = make_deadline_hns(rem_hns)

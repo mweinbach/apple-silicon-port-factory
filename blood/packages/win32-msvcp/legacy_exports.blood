@@ -559,7 +559,7 @@ priv fn dispatch_msvcp_op(
         // ios_base
         OP_IOS_CTOR => .Return(ios_base_ctor(state, args.rcx))
         OP_IOS_INIT => {
-            ios_base_init(state, args.rcx, ver)
+            ios_base_init(mut state, args.rcx, ver)
             .Return(0)
         }
         OP_IOS_DTOR => {
@@ -594,7 +594,7 @@ priv fn dispatch_msvcp_op(
             .Return(0)
         }
         OP_IOS_IMBUE => .Return(ios_imbue(mut state, args.rcx, args.rdx, args.r8, ver))
-        OP_IOS_GETLOC => .Return(ios_getloc(state, args.rcx, args.rdx, ver))
+        OP_IOS_GETLOC => .Return(ios_getloc(mut state, args.rcx, args.rdx, ver))
         OP_IOS_ADDSTD => {
             ios_base_addstd(mut state, args.rcx, ver)
             .Return(0)
@@ -635,11 +635,11 @@ priv fn dispatch_msvcp_op(
         OP_IOS_INIT_DTOR => .Return(0)
         // basic_ios
         OP_BIOS_CTOR0 => {
-            basic_ios_init(state, args.rcx, 0, false, ver)
+            basic_ios_init(mut state, args.rcx, 0, false, aux, false, ver)
             .Return(args.rcx)
         }
         OP_BIOS_CTOR_SB => {
-            basic_ios_init(state, args.rcx, args.rdx, false, ver)
+            basic_ios_init(mut state, args.rcx, args.rdx, false, aux, true, ver)
             .Return(args.rcx)
         }
         OP_BIOS_DTOR => {
@@ -647,7 +647,7 @@ priv fn dispatch_msvcp_op(
             .Return(0)
         }
         OP_BIOS_INIT => {
-            basic_ios_init(state, args.rcx, args.rdx, args.u8(2) != 0u8, ver)
+            basic_ios_init(mut state, args.rcx, args.rdx, args.u8(2) != 0u8, aux, true, ver)
             .Return(0)
         }
         OP_BIOS_RDBUF_GET => .Return(basic_ios_rdbuf(args.rcx))
@@ -680,37 +680,37 @@ priv fn dispatch_msvcp_op(
         // basic_streambuf
         OP_SB_CTOR => .Return(sb_ctor(state, args.rcx, aux, ver))
         OP_SB_DTOR => {
-            sb_dtor(mut state, args.rcx)
+            sb_dtor(mut state, args.rcx, ver)
             .Return(0)
         }
         OP_SB_INIT0 => {
-            sb_init_ptrs(args.rcx)
+            sb_init_ptrs(args.rcx, ver)
             .Return(0)
         }
         OP_SB_SETG => {
-            sb_setg(args.rcx, args.rdx, args.r8, args.r9, es)
+            sb_setg(args.rcx, args.rdx, args.r8, args.r9, es, ver)
             .Return(0)
         }
         OP_SB_SETP2 => {
-            sb_setp3(args.rcx, args.rdx, args.rdx, args.r8, es)
+            sb_setp3(args.rcx, args.rdx, args.rdx, args.r8, es, ver)
             .Return(0)
         }
         OP_SB_SETP3 => {
-            sb_setp3(args.rcx, args.rdx, args.r8, args.r9, es)
+            sb_setp3(args.rcx, args.rdx, args.r8, args.r9, es, ver)
             .Return(0)
         }
-        OP_SB_GPTR => .Return(sb_gptr(args.rcx))
-        OP_SB_EGPTR => .Return(sb_egptr(args.rcx, es))
-        OP_SB_EBACK => .Return(sb_eback(args.rcx))
-        OP_SB_PPTR => .Return(sb_pptr(args.rcx))
-        OP_SB_EPPTR => .Return(sb_epptr(args.rcx, es))
-        OP_SB_PBASE => .Return(sb_pbase(args.rcx))
+        OP_SB_GPTR => .Return(sb_gptr(args.rcx, ver))
+        OP_SB_EGPTR => .Return(sb_egptr(args.rcx, es, ver))
+        OP_SB_EBACK => .Return(sb_eback(args.rcx, ver))
+        OP_SB_PPTR => .Return(sb_pptr(args.rcx, ver))
+        OP_SB_EPPTR => .Return(sb_epptr(args.rcx, es, ver))
+        OP_SB_PBASE => .Return(sb_pbase(args.rcx, ver))
         OP_SB_GBUMP => {
-            sb_gbump(args.rcx, args.i32(1), es)
+            sb_gbump(args.rcx, args.i32(1), es, ver)
             .Return(0)
         }
         OP_SB_PBUMP => {
-            sb_pbump(args.rcx, args.i32(1), es)
+            sb_pbump(args.rcx, args.i32(1), es, ver)
             .Return(0)
         }
         OP_SB_SGETC => .Return(sb_sgetc(mut state, args.rcx, es))
@@ -727,10 +727,10 @@ priv fn dispatch_msvcp_op(
         }
         OP_SB_SPUTBACKC => .Return(sb_sputbackc(mut state, args.rcx, args.rdx, es))
         OP_SB_SUNGETC => {
-            let eb = sb_eback(args.rcx)
-            let gp = sb_gptr(args.rcx)
+            let eb = sb_eback(args.rcx, ver)
+            let gp = sb_gptr(args.rcx, ver)
             if gp != 0 && eb < gp {
-                sb_gbump(args.rcx, -1, es)
+                sb_gbump(args.rcx, -1, es, ver)
                 .Return(sb_sgetc(mut state, args.rcx, es))
             } else {
                 .Return(sb_dispatch_vslot(mut state, args.rcx, SB_SLOT_PBACKFAIL, sb_eof(es), 0, 0, 0) ?? sb_eof(es))
@@ -745,8 +745,9 @@ priv fn dispatch_msvcp_op(
         OP_SB_PUBSYNC => .Return(sb_dispatch_vslot(mut state, args.rcx, SB_SLOT_SYNC, 0, 0, 0, 0) ?? 0)
         OP_SB_IN_AVAIL => .Return(sb_in_avail(mut state, args.rcx).cast_unsigned())
         OP_SB_GETLOC => {
-            let ploc = if args.rcx != 0 { guest_read_u64(args.rcx + SB_OFF_PLOCALE) ?? 0 } else { 0 }
-            .Return(locale_ctor_copy(state, args.rdx, if ploc != 0 { ploc } else { state.meta.classic_locale }))
+            let ploc = if args.rcx != 0 { guest_read_u64(args.rcx + SB_OFF_PLOCALE + sb_cells_shift(ver)) ?? 0 } else { 0 }
+            let src = if ploc != 0 { ploc } else { classic_locale_for_ver(state, ver) }
+            .Return(locale_ctor_copy(mut state, args.rdx, src, ver))
         }
         OP_SB_PUBSETBUF => .Return(sb_dispatch_vslot(mut state, args.rcx, SB_SLOT_SETBUF, args.rdx, args.r8, 0, 0) ?? args.rcx)
         OP_SB_NOOP => .Return(0)
@@ -771,7 +772,7 @@ priv fn dispatch_msvcp_op(
             .Return(0)
         }
         OP_STRSB_STR => .Return(strsb_str(args.rcx, ver))
-        OP_STRSB_PCOUNT => .Return(strsb_pcount(args.rcx).cast_unsigned())
+        OP_STRSB_PCOUNT => .Return(strsb_pcount(args.rcx, ver).cast_unsigned())
         OP_STRSB_PBACKFAIL => .Return(strsb_pbackfail(args.rcx, args.rdx, ver))
         OP_STRSB_OVERFLOW => .Return(strsb_overflow(mut state, args.rcx, args.rdx, ver))
         OP_STRSB_UNDERFLOW => .Return(strsb_underflow(args.rcx, ver))
@@ -781,16 +782,16 @@ priv fn dispatch_msvcp_op(
             strsb_tidy(mut state, args.rcx, ver)
             .Return(0)
         }
-        OP_OSTRSTREAM_CTOR => .Return(strstream_ctor(state, args.rcx, args.rdx, args.r8.cast_signed(), args.i32(3), args.i32(4), false))
-        OP_STRSTREAM_CTOR => .Return(strstream_ctor(state, args.rcx, args.rdx, args.r8.cast_signed(), args.i32(3), args.i32(4), true))
+        OP_OSTRSTREAM_CTOR => .Return(strstream_ctor(mut state, args.rcx, args.rdx, args.r8.cast_signed(), args.i32(3), args.i32(4), false))
+        OP_STRSTREAM_CTOR => .Return(strstream_ctor(mut state, args.rcx, args.rdx, args.r8.cast_signed(), args.i32(3), args.i32(4), true))
         OP_STRSTREAM_DTOR => {
             strstream_dtor(mut state, args.rcx)
             .Return(0)
         }
         // basic_ostream
-        OP_OS_CTOR4 => .Return(ostream_ctor(mut state, args.rcx, args.rdx, args.u8(2) != 0u8, args.i32(3), ver))
-        OP_OS_CTOR5 => .Return(ostream_ctor(mut state, args.rcx, args.rdx, args.u8(2) != 0u8, args.i32(4), ver))
-        OP_OS_CTOR_UNINIT => .Return(ostream_ctor(mut state, args.rcx, 0, args.u8(2) != 0u8, args.i32(3), ver))
+        OP_OS_CTOR4 => .Return(ostream_ctor(mut state, args.rcx, args.rdx, args.u8(2) != 0u8, args.i32(3), aux, ver))
+        OP_OS_CTOR5 => .Return(ostream_ctor(mut state, args.rcx, args.rdx, args.u8(2) != 0u8, args.i32(4), aux, ver))
+        OP_OS_CTOR_UNINIT => .Return(ostream_ctor(mut state, args.rcx, 0, args.u8(2) != 0u8, args.i32(3), aux, ver))
         OP_OS_DTOR => .Return(0)
         OP_OS_VBASE_DTOR => {
             ostream_vbase_dtor(mut state, args.rcx, ver)
@@ -875,9 +876,9 @@ priv fn dispatch_msvcp_op(
         OP_OS_INS_CPX_F32 => ostream_insert_complex(mut state, args.rcx, args.rdx, true, es, ver)
         OP_OS_INS_CPX_F64 => ostream_insert_complex(mut state, args.rcx, args.rdx, false, es, ver)
         // basic_istream
-        OP_IS_CTOR4 => .Return(istream_ctor(mut state, args.rcx, args.rdx, args.u8(2) != 0u8, args.i32(3), ver))
-        OP_IS_CTOR5 => .Return(istream_ctor(mut state, args.rcx, args.rdx, args.u8(2) != 0u8, args.i32(4), ver))
-        OP_IS_CTOR_UNINIT => .Return(istream_ctor(mut state, args.rcx, 0, false, args.i32(2), ver))
+        OP_IS_CTOR4 => .Return(istream_ctor(mut state, args.rcx, args.rdx, args.u8(2) != 0u8, args.i32(3), aux, ver))
+        OP_IS_CTOR5 => .Return(istream_ctor(mut state, args.rcx, args.rdx, args.u8(2) != 0u8, args.i32(4), aux, ver))
+        OP_IS_CTOR_UNINIT => .Return(istream_ctor(mut state, args.rcx, 0, false, args.i32(2), aux, ver))
         OP_IS_DTOR => .Return(0)
         OP_IS_VBASE_DTOR => {
             istream_vbase_dtor(mut state, args.rcx, ver)
@@ -1052,18 +1053,21 @@ priv fn dispatch_msvcp_op(
         OP_LOCINFO_GETTRUE => .Return(state.meta.str_true)
         OP_LOCINFO_GETLCONV => .Return(state.meta.lconv_va)
         OP_LOCINFO_GETCTYPE => .Return(locinfo_getctype(state, args.rdx))
-        OP_LOCINFO_GETCVT => .Return(locinfo_getcvt(args.rdx))
+        OP_LOCINFO_GETCVT => .Return(locinfo_getcvt(args.rdx, ver))
         OP_LOCINFO_GETCOLL => .Return(locinfo_getcoll(args.rdx))
         OP_LOCINFO_GETTNAMES => .Return(locinfo_gettnames(args.rdx))
         OP_LOCINFO_GETDATEORDER => ret_i32(1)
-        OP_LOC_CTOR0 => .Return(locale_ctor_default(state, args.rcx))
+        OP_LOC_CTOR0 => .Return(locale_ctor_default(mut state, args.rcx, ver))
         OP_LOC_CTOR_NAMED => locale_ctor_named(mut state, args.rcx, args.rdx, ver)
-        OP_LOC_CTOR_COPY => .Return(locale_ctor_copy(state, args.rcx, args.rdx))
+        OP_LOC_CTOR_COPY => .Return(locale_ctor_copy(mut state, args.rcx, args.rdx, ver))
         OP_LOC_CTOR_REPLACE => locale_ctor_named(mut state, args.rcx, args.r8, ver)
-        OP_LOC_DTOR => .Return(0)
-        OP_LOC_CLASSIC => .Return(state.meta.classic_locale)
-        OP_LOC_EMPTY => .Return(locale_empty(state, args.rcx))
-        OP_LOC_GLOBAL => .Return(locale_global(mut state, args.rcx, args.rdx))
+        OP_LOC_DTOR => {
+            locale_dtor(mut state, args.rcx, ver)
+            .Return(0)
+        }
+        OP_LOC_CLASSIC => .Return(classic_locale_for_ver(state, ver))
+        OP_LOC_EMPTY => .Return(locale_empty(mut state, args.rcx, ver))
+        OP_LOC_GLOBAL => .Return(locale_global(mut state, args.rcx, args.rdx, ver))
         OP_LOC_NAME => .Return(locale_name_sret(mut state, args.rdx, ver))
         OP_LOC_GETGLOBAL => .Return(state.meta.global_locimp)
         OP_LOC_SETGLOBAL => {
@@ -1075,8 +1079,8 @@ priv fn dispatch_msvcp_op(
         OP_LOC_ID_CTOR => .Return(locale_id_ctor(args.rcx, args.rdx))
         OP_LOC_ID_CTOR0 => .Return(locale_id_ctor(args.rcx, 0))
         OP_LOC_ID_SIZE => .Return(locale_id_to_size(mut state, args.rcx))
-        OP_FACET_CTOR => .Return(facet_ctor_refs(state, args.rcx, args.rdx))
-        OP_FACET_CTOR0 => .Return(facet_ctor_refs(state, args.rcx, 0))
+        OP_FACET_CTOR => .Return(facet_ctor_refs(state, args.rcx, args.rdx, ver))
+        OP_FACET_CTOR0 => .Return(facet_ctor_refs(state, args.rcx, 0, ver))
         OP_FACET_DTOR => .Return(0)
         OP_FACET_COLLATE_CTOR => facet_ctor_named(mut state, args.rcx, args.rdx, args.r8, 24, ver)
         OP_FACET_NUMPUNCT_CTOR => facet_ctor_named(mut state, args.rcx, args.rdx, args.r8, 48, ver)
@@ -1147,22 +1151,22 @@ priv fn dispatch_msvcp_op(
             .Return(0)
         }
         // concrt140
-        OP_STC_CTOR => .Return(coll_ctor(mut state, args.rcx, args.rdx, false))
-        OP_STC_DTOR | OP_TC_DTOR => coll_dtor(mut state, args.rcx)
-        OP_STC_SCHED => coll_schedule(mut state, args.rcx, args.rdx, false)
-        OP_STC_RUN_WAIT => coll_run_and_wait(mut state, args.rcx, args.rdx, false)
+        OP_STC_CTOR => .Return(coll_ctor(mut state, args.rcx, args.rdx, false, ver))
+        OP_STC_DTOR | OP_TC_DTOR => coll_dtor(mut state, args.rcx, op == OP_TC_DTOR, ver)
+        OP_STC_SCHED => coll_schedule(mut state, args.rcx, args.rdx, false, ver)
+        OP_STC_RUN_WAIT => coll_run_and_wait(mut state, args.rcx, args.rdx, false, ver)
         OP_STC_CANCEL => {
-            coll_cancel(mut state, args.rcx, false)
+            coll_cancel(mut state, args.rcx, false, ver)
             .Return(0)
         }
-        OP_STC_IS_CANCELING | OP_TC_IS_CANCELING => ret_bool(coll_is_canceling(state, args.rcx))
+        OP_STC_IS_CANCELING | OP_TC_IS_CANCELING => ret_bool(coll_is_canceling(state, args.rcx, op == OP_TC_IS_CANCELING, ver))
         OP_STC_NOOP => .Return(0)
-        OP_TC_CTOR0 => .Return(coll_ctor(mut state, args.rcx, 0, true))
-        OP_TC_CTOR1 => .Return(coll_ctor(mut state, args.rcx, args.rdx, true))
-        OP_TC_SCHED => coll_schedule(mut state, args.rcx, args.rdx, true)
-        OP_TC_RUN_WAIT => coll_run_and_wait(mut state, args.rcx, args.rdx, true)
+        OP_TC_CTOR0 => .Return(coll_ctor(mut state, args.rcx, 0, true, ver))
+        OP_TC_CTOR1 => .Return(coll_ctor(mut state, args.rcx, args.rdx, true, ver))
+        OP_TC_SCHED => coll_schedule(mut state, args.rcx, args.rdx, true, ver)
+        OP_TC_RUN_WAIT => coll_run_and_wait(mut state, args.rcx, args.rdx, true, ver)
         OP_TC_CANCEL => {
-            coll_cancel(mut state, args.rcx, true)
+            coll_cancel(mut state, args.rcx, true, ver)
             .Return(0)
         }
         OP_POL_CTOR0 => .Return(policy_ctor(mut state, args.rcx))
@@ -1826,7 +1830,10 @@ pub fn dispatch_msvcp_any_frame(
         return .Some(move out)
     }
     if export_id_from_token(token) is .Some(id) {
+        let prev_ver = state.active_ver
+        state.active_ver = 140u8
         let out = dispatch_msvcp_by_id_full(mut state, id, token, args, mut frame)
+        state.active_ver = prev_ver
         if out is .Return(v) { frame.gpr[0] = v }
         return .Some(move out)
     }
@@ -1904,18 +1911,18 @@ priv fn try_dispatch_stateless_op(
             if rcx != 0u64 { let _ = guest_write_u64(rcx + IOS_OFF_TIE, rdx) }
             .Some(old)
         }
-        OP_SB_GPTR => .Some(sb_gptr(rcx))
-        OP_SB_EGPTR => .Some(sb_egptr(rcx, es))
-        OP_SB_EBACK => .Some(sb_eback(rcx))
-        OP_SB_PPTR => .Some(sb_pptr(rcx))
-        OP_SB_EPPTR => .Some(sb_epptr(rcx, es))
-        OP_SB_PBASE => .Some(sb_pbase(rcx))
+        OP_SB_GPTR => .Some(sb_gptr(rcx, ver))
+        OP_SB_EGPTR => .Some(sb_egptr(rcx, es, ver))
+        OP_SB_EBACK => .Some(sb_eback(rcx, ver))
+        OP_SB_PPTR => .Some(sb_pptr(rcx, ver))
+        OP_SB_EPPTR => .Some(sb_epptr(rcx, es, ver))
+        OP_SB_PBASE => .Some(sb_pbase(rcx, ver))
         OP_STRSB_FREEZE => {
             strsb_freeze(rcx, (rdx & 0xFFu64) != 0u64, ver)
             .Some(0u64)
         }
         OP_STRSB_STR => .Some(strsb_str(rcx, ver))
-        OP_STRSB_PCOUNT => .Some(strsb_pcount(rcx).cast_unsigned())
+        OP_STRSB_PCOUNT => .Some(strsb_pcount(rcx, ver).cast_unsigned())
         OP_STRSB_PBACKFAIL => .Some(strsb_pbackfail(rcx, rdx, ver))
         OP_STRSB_UNDERFLOW => .Some(strsb_underflow(rcx, ver))
         OP_IS_GCOUNT => .Some((guest_read_i64(rcx + 8u64) ?? 0).cast_unsigned())

@@ -61,6 +61,9 @@ pub const TVT_SCHED_ATTACH: u32 = 87
 pub const TVT_SCHED_NOOP: u32 = 88
 pub const TVT_CHORE_WRAPPER: u32 = 89
 priv const TVT_STRINGBUF_VC60_DTOR: u32 = 90
+priv const TVT_FACET_LEGACY_DTOR: u32 = 91
+priv const TVT_FACET_LEGACY_INCREF: u32 = 92
+priv const TVT_FACET_LEGACY_DECREF: u32 = 93
 
 /// Exception object ABI layout kinds.
 priv const EX_LAYOUT_MODERN: u8 = 0
@@ -175,12 +178,18 @@ priv struct MsvcpMeta {
     vt_sb_d: u64
     vt_sb_g: u64
     vt_sb_w: u64
+    vt_sb_d_vc60: u64
+    vt_sb_g_vc60: u64
+    vt_sb_d_vc80: u64
+    vt_sb_g_vc80: u64
+    vt_sb_w_vc80: u64
     vt_strsb: u64
     vt_strsb_vc60: u64
     vt_stringbuf: u64
     vt_stringbuf_vc60: u64
     vt_ios_base: u64
     vt_facet: u64
+    vt_facet_legacy: u64
     vt_context: u64
     vt_scheduler: u64
     // vbtables (`[0i32, ios_offset as i32]`)
@@ -192,7 +201,11 @@ priv struct MsvcpMeta {
     // Standard singletons
     classic_locimp: u64
     classic_locale: u64
+    classic_locale_vc14: u64
     global_locimp: u64
+    id_ctype_d: u64
+    id_ctype_g: u64
+    id_ctype_w: u64
     sched_obj: u64
     ctx_obj: u64
     // Standard streams (`cout`/`cin`/`cerr`/`clog` narrow + wide `G` + wide `_W`)
@@ -241,12 +254,18 @@ priv fn msvcp_meta_empty() -> MsvcpMeta {
         vt_sb_d: 0
         vt_sb_g: 0
         vt_sb_w: 0
+        vt_sb_d_vc60: 0
+        vt_sb_g_vc60: 0
+        vt_sb_d_vc80: 0
+        vt_sb_g_vc80: 0
+        vt_sb_w_vc80: 0
         vt_strsb: 0
         vt_strsb_vc60: 0
         vt_stringbuf: 0
         vt_stringbuf_vc60: 0
         vt_ios_base: 0
         vt_facet: 0
+        vt_facet_legacy: 0
         vt_context: 0
         vt_scheduler: 0
         vb_off_8: 0
@@ -256,7 +275,11 @@ priv fn msvcp_meta_empty() -> MsvcpMeta {
         vb_off_176: 0
         classic_locimp: 0
         classic_locale: 0
+        classic_locale_vc14: 0
         global_locimp: 0
+        id_ctype_d: 0
+        id_ctype_g: 0
+        id_ctype_w: 0
         sched_obj: 0
         ctx_obj: 0
         cout_va: 0
@@ -574,6 +597,41 @@ priv fn slab_vtable_range(
     .Some(va)
 }
 
+/// VC6 `basic_streambuf` vtable (13 active slots; omits `_Lock`/`_Unlock`),
+/// padded to 15 qwords (120 B) so fixed-size `??_7strstreambuf` spans stay in bounds.
+priv fn slab_sb_vtable_vc60(
+    mut b: SlabBump,
+    base_idx: u32,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let va = b.alloc(15u64 * 8, 8)?
+    port_guest_mem.GuestMemSys.wr_u64(va, thunk_vtable_token(base_idx))
+    for log_s in 3u32..15u32 {
+        let phys = (log_s - 2u32).to_u64()
+        port_guest_mem.GuestMemSys.wr_u64(va + phys * 8, thunk_vtable_token(base_idx + log_s))
+    }
+    .Some(va)
+}
+
+/// VC8/VC9 `basic_streambuf` vtable (14 active slots; omits `_Lock`/`_Unlock`
+/// and places `_Xsgetn_s` at slot 7), padded to 15 qwords (120 B).
+priv fn slab_sb_vtable_vc80(
+    mut b: SlabBump,
+    base_idx: u32,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let va = b.alloc(15u64 * 8, 8)?
+    port_guest_mem.GuestMemSys.wr_u64(va, thunk_vtable_token(base_idx))
+    for log_s in 3u32..9u32 {
+        let phys = (log_s - 2u32).to_u64()
+        port_guest_mem.GuestMemSys.wr_u64(va + phys * 8, thunk_vtable_token(base_idx + log_s))
+    }
+    port_guest_mem.GuestMemSys.wr_u64(va + 7u64 * 8, thunk_vtable_token(base_idx + 8u32))
+    for log_s in 9u32..15u32 {
+        let phys = (log_s - 1u32).to_u64()
+        port_guest_mem.GuestMemSys.wr_u64(va + phys * 8, thunk_vtable_token(base_idx + log_s))
+    }
+    .Some(va)
+}
+
 priv fn slab_errcat(
     mut b: SlabBump,
     name_thunk: u32,
@@ -674,14 +732,20 @@ priv fn init_msvcp_meta(base: u64) -> Option<MsvcpMeta> needs { port_guest_mem.G
     m.vt_sb_d = slab_vtable_range(mut b, TVT_SB_D_BASE, 15)?
     m.vt_sb_g = slab_vtable_range(mut b, TVT_SB_G_BASE, 15)?
     m.vt_sb_w = slab_vtable_range(mut b, TVT_SB_W_BASE, 15)?
-    m.vt_strsb = slab_vtable_range(mut b, TVT_STRSB_BASE, 15)?
-    m.vt_strsb_vc60 = slab_vtable_range(mut b, TVT_STRSB_BASE, 15)?
-    m.vt_stringbuf = slab_vtable_range(mut b, TVT_STRINGBUF_BASE, 15)?
-    let vt_sb60 = slab_vtable_range(mut b, TVT_STRINGBUF_BASE, 15)?
+    m.vt_sb_d_vc60 = slab_sb_vtable_vc60(mut b, TVT_SB_D_BASE)?
+    m.vt_sb_g_vc60 = slab_sb_vtable_vc60(mut b, TVT_SB_G_BASE)?
+    m.vt_sb_d_vc80 = slab_sb_vtable_vc80(mut b, TVT_SB_D_BASE)?
+    m.vt_sb_g_vc80 = slab_sb_vtable_vc80(mut b, TVT_SB_G_BASE)?
+    m.vt_sb_w_vc80 = slab_sb_vtable_vc80(mut b, TVT_SB_W_BASE)?
+    m.vt_strsb = slab_sb_vtable_vc80(mut b, TVT_STRSB_BASE)?
+    m.vt_strsb_vc60 = slab_sb_vtable_vc60(mut b, TVT_STRSB_BASE)?
+    m.vt_stringbuf = slab_sb_vtable_vc80(mut b, TVT_STRINGBUF_BASE)?
+    let vt_sb60 = slab_sb_vtable_vc60(mut b, TVT_STRINGBUF_BASE)?
     port_guest_mem.GuestMemSys.wr_u64(vt_sb60, thunk_vtable_token(TVT_STRINGBUF_VC60_DTOR))
     m.vt_stringbuf_vc60 = vt_sb60
     m.vt_ios_base = slab_vtable_range(mut b, TVT_IOS_BASE_DTOR, 1)?
     m.vt_facet = slab_vtable_range(mut b, TVT_FACET_DTOR, 3)?
+    m.vt_facet_legacy = slab_vtable_range(mut b, TVT_FACET_LEGACY_DTOR, 3)?
 
     let vt_ctx = b.alloc(8 * 8, 8)?
     for i in 0u64..8u64 {
@@ -716,6 +780,11 @@ priv fn init_msvcp_meta(base: u64) -> Option<MsvcpMeta> needs { port_guest_mem.G
     let loc = b.alloc(16, 8)?
     port_guest_mem.GuestMemSys.wr_u64(loc, locimp)
     m.classic_locale = loc
+
+    let loc14 = b.alloc(16, 8)?
+    port_guest_mem.GuestMemSys.wr_u64(loc14, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(loc14 + 8, locimp)
+    m.classic_locale_vc14 = loc14
 
     let sched = b.alloc(16, 8)?
     port_guest_mem.GuestMemSys.wr_u64(sched, m.vt_scheduler)
@@ -789,7 +858,7 @@ priv fn init_msvcp_meta(base: u64) -> Option<MsvcpMeta> needs { port_guest_mem.G
         port_guest_mem.GuestMemSys.wr_u64(ios, m.vt_ios_base)
         port_guest_mem.GuestMemSys.wr_u32(ios + 0x18, 0x0201u32)
         port_guest_mem.GuestMemSys.wr_u64(ios + 0x20, 6u64)
-        port_guest_mem.GuestMemSys.wr_u64(ios + 0x40, m.classic_locale)
+        port_guest_mem.GuestMemSys.wr_u64(ios + 0x40, m.classic_locale_vc14)
         port_guest_mem.GuestMemSys.wr_u16(ios + 0x58, 0x20u16)
     }
     let istreams = [m.cin_va, m.wcin_g_va, m.wcin_w_va]
@@ -800,7 +869,7 @@ priv fn init_msvcp_meta(base: u64) -> Option<MsvcpMeta> needs { port_guest_mem.G
         port_guest_mem.GuestMemSys.wr_u64(ios, m.vt_ios_base)
         port_guest_mem.GuestMemSys.wr_u32(ios + 0x18, 0x0201u32)
         port_guest_mem.GuestMemSys.wr_u64(ios + 0x20, 6u64)
-        port_guest_mem.GuestMemSys.wr_u64(ios + 0x40, m.classic_locale)
+        port_guest_mem.GuestMemSys.wr_u64(ios + 0x40, m.classic_locale_vc14)
         port_guest_mem.GuestMemSys.wr_u16(ios + 0x58, 0x20u16)
     }
 
@@ -872,6 +941,9 @@ priv fn init_msvcp_meta(base: u64) -> Option<MsvcpMeta> needs { port_guest_mem.G
     for i in 0u64..locale_id_names.len() {
         let slot = b.alloc(16, 16)?
         port_guest_mem.GuestMemSys.wr_u64(slot, i + 1)
+        if i == 6u64 { m.id_ctype_d = slot }
+        if i == 7u64 { m.id_ctype_g = slot }
+        if i == 8u64 { m.id_ctype_w = slot }
         de.push(MsvcpDataExport { dll: MSVCP140_DLL, name: locale_id_names[i].clone(), va: slot, size: 8 })
         de.push(MsvcpDataExport { dll: MSVCP_WIN_DLL, name: locale_id_names[i].clone(), va: slot, size: 8 })
     }
@@ -1185,19 +1257,54 @@ priv fn dispatch_fixed_vthunk(
     r9: u64,
     stack_arg0: u64,
 ) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
-    if tid < TVT_STRSB_BASE {
-        let elem_size: u64 = if tid < TVT_SB_G_BASE { 1 } else { 2 }
-        let slot = tid % 15
-        return sb_vcall_default(mut state, rcx, elem_size, slot, rdx, r8, r9, stack_arg0)
-    }
-    if tid < TVT_STRINGBUF_BASE {
-        let slot = tid - TVT_STRSB_BASE
-        let ver: u8 = if rcx != 0 && (guest_read_u64(rcx) ?? 0u64) == state.meta.vt_strsb_vc60 { 60u8 } else { 80u8 }
-        return strsb_vcall(mut state, rcx, slot, rdx, r8, r9, stack_arg0, ver)
-    }
     if tid < TVT_ERRCAT_DTOR {
+        let vt = if rcx != 0 { guest_read_u64(rcx) ?? 0u64 } else { 0u64 }
+        let prev_ver = state.active_ver
+        if tid < TVT_STRSB_BASE {
+            let elem_size: u64 = if tid < TVT_SB_G_BASE { 1 } else { 2 }
+            let slot = tid % 15
+            let ver: u8 = if vt == state.meta.vt_sb_d_vc60 || vt == state.meta.vt_sb_g_vc60 {
+                60u8
+            } else if vt == state.meta.vt_sb_d_vc80 || vt == state.meta.vt_sb_g_vc80 || vt == state.meta.vt_sb_w_vc80 {
+                80u8
+            } else {
+                prev_ver
+            }
+            state.active_ver = ver
+            let out = sb_vcall_default(mut state, rcx, elem_size, slot, rdx, r8, r9, stack_arg0, ver)
+            state.active_ver = prev_ver
+            return move out
+        }
+        if tid < TVT_STRINGBUF_BASE {
+            let slot = tid - TVT_STRSB_BASE
+            let ver: u8 = if vt == state.meta.vt_strsb_vc60 {
+                60u8
+            } else if vt == state.meta.vt_strsb {
+                80u8
+            } else if prev_ver == 60u8 {
+                60u8
+            } else {
+                80u8
+            }
+            state.active_ver = ver
+            let out = strsb_vcall(mut state, rcx, slot, rdx, r8, r9, stack_arg0, ver)
+            state.active_ver = prev_ver
+            return move out
+        }
         let slot = tid - TVT_STRINGBUF_BASE
-        return stringbuf_vcall(mut state, rcx, slot, rdx, r8, r9, stack_arg0, 80u8)
+        let ver: u8 = if vt == state.meta.vt_stringbuf_vc60 {
+            60u8
+        } else if vt == state.meta.vt_stringbuf {
+            80u8
+        } else if prev_ver == 60u8 {
+            60u8
+        } else {
+            80u8
+        }
+        state.active_ver = ver
+        let out = stringbuf_vcall(mut state, rcx, slot, rdx, r8, r9, stack_arg0, ver)
+        state.active_ver = prev_ver
+        return move out
     }
     match tid {
         TVT_ERRCAT_DTOR => .Return(rcx)
@@ -1209,9 +1316,17 @@ priv fn dispatch_fixed_vthunk(
             ios_base_dtor(mut state, rcx, 140u8)
             .Return(rcx)
         }
-        TVT_FACET_DTOR => .Return(rcx)
-        TVT_FACET_INCREF => .Return(0)
-        TVT_FACET_DECREF => .Return(0)
+        TVT_FACET_DTOR | TVT_FACET_LEGACY_DTOR => .Return(facet_vt_dtor(mut state, rcx, rdx))
+        TVT_FACET_INCREF => {
+            facet_vt_incref(rcx, false)
+            .Return(0)
+        }
+        TVT_FACET_DECREF => .Return(facet_vt_decref(state, rcx, false))
+        TVT_FACET_LEGACY_INCREF => {
+            facet_vt_incref(rcx, true)
+            .Return(0)
+        }
+        TVT_FACET_LEGACY_DECREF => .Return(facet_vt_decref(state, rcx, true))
         TVT_CTX_NOOP | TVT_SCHED_NOOP => .Return(0)
         TVT_CTX_UNBLOCK => {
             if rcx == state.meta.ctx_obj || rcx == 0 {

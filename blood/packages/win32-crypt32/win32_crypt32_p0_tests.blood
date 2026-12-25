@@ -819,6 +819,14 @@ test "authenticode winverifytrust rsa ecdsa tamper state hfile and register opti
         assert win_verify_trust(mut state, 0u64, action_va, wvt_va) == 0i32
         let h_state = guest_read_u64(wvt_va + 0x38) ?? 0u64
         assert (h_state & HANDLE_TAG_MASK) == HWVTSTATE_TAG
+        // HWVTSTATE_TAG must stay disjoint from sibling crypt32 tags and HWND ('W' = 0x57).
+        assert HWVTSTATE_TAG == 0x7600_0000_0000_0000
+        assert (HWVTSTATE_TAG & HANDLE_PAYLOAD_MASK) == 0u64
+        assert HWVTSTATE_TAG != 0x5700_0000_0000_0000
+        assert HWVTSTATE_TAG != HCERTSTORE_TAG
+        assert HWVTSTATE_TAG != HCERTCHAIN_TAG
+        assert HWVTSTATE_TAG != HCRYPTMSG_TAG
+        assert HWVTSTATE_TAG != HCERTENGINE_TAG
         assert state.live_wvt_state_count() == 1u64
         assert guest_write_u32(wvt_va + 0x30, WTD_STATEACTION_CLOSE)
         assert win_verify_trust(mut state, 0u64, action_va, wvt_va) == 0i32

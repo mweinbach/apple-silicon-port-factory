@@ -1,0 +1,610 @@
+/// Behavioral unit tests for `win32_msvcp` runtime fixes:
+/// - `_Thrd_current` / `_Thrd_id` reading `TEB.ClientId.UniqueThread`
+/// - `_Locinfo::_Getcvt` versioned output size (8 B VC6-10 vs 44 B VC11+)
+/// - `_Mtx_timedlock` MSVC STL `mtx_do_lock` deadline-before-acquire semantics
+/// - `std::locale` VC14 16 B layout, `locale::empty()`, facet refcounting &
+///   deleting dtor, `ios_base::imbue` / `locale::global`, and `basic_ios::init`
+///   `ctype<D/G/_W>::do_widen(' ')`
+/// - `Concurrency::GetProcessorCount` / `GetNumberOfVirtualProcessors` affinity
+/// - `_StructuredTaskCollection` VC100 48 B / VC110+ token layout and
+///   unstructured `_TaskCollection` async-chore cleanup & notify
+/// - `basic_streambuf` VC80/90/100 `+8` `_Mylock` shift (including stateless
+///   dispatch) and VC60/VC80/VC90 copied-vtable slot translation
+namespace win32_msvcp
+
+priv const BEH_FN_FACET_DTOR: u64 = 0x2000u64
+priv const BEH_FN_WIDEN_D: u64 = 0x2010u64
+priv const BEH_FN_WIDEN_W: u64 = 0x2020u64
+priv const BEH_FN_CHORE_DEL: u64 = 0x2030u64
+priv const BEH_FN_NOTIFY: u64 = 0x2040u64
+priv const BEH_FN_SEEKOFF: u64 = 0x2050u64
+priv const BEH_FN_CHORE_RUN: u64 = 0x2060u64
+
+/// Guest control-block layout on `ctrl`:
+/// `[0] = facet_dtor_count`, `[8] = last_facet_self`, `[16] = last_facet_flags`,
+/// `[24] = last_facet_refs`, `[32] = widen_d_calls`, `[40] = widen_g_calls`,
+/// `[48] = widen_w_calls`, `[56] = chore_del_calls`, `[64] = chore_del_flags`,
+/// `[72] = notify_calls`, `[80] = last_notify_outer`, `[88] = seekoff_calls`,
+/// `[96] = last_seekoff_way`, `[104] = chore_run_calls`.
+priv layer BehHostHooks(ctrl: u64): MsvcpHostHooks needs { port_guest_mem.GuestMemSys } {
+    fn heap_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn current_exception_record() -> u64 { 0u64 }
+    fn uncaught_exceptions() -> u32 { 0u32 }
+    fn resolve_image_base(_va: u64) -> u64 { 0u64 }
+    fn call_guest(fn_va: u64, rcx: u64, rdx: u64, r8: u64, r9: u64) -> u64 fails { CallbackError } {
+        if fn_va == BEH_FN_FACET_DTOR {
+            let n = (guest_read_u64(ctrl + 0) ?? 0u64) + 1u64
+            let _ = guest_write_u64(ctrl + 0, n)
+            let _ = guest_write_u64(ctrl + 8, rcx)
+            let _ = guest_write_u64(ctrl + 16, rdx)
+            let refs = (guest_read_u32(rcx + 8) ?? 0xFFFFu32).to_u64()
+            let _ = guest_write_u64(ctrl + 24, refs)
+            return rcx
+        }
+        if fn_va == BEH_FN_WIDEN_D {
+            if rdx == 0x20u64 {
+                let n = (guest_read_u64(ctrl + 32) ?? 0u64) + 1u64
+                let _ = guest_write_u64(ctrl + 32, n)
+                return 0x23u64
+            }
+            return 0u64
+        }
+        if fn_va == BEH_FN_WIDEN_W {
+            let kind = guest_read_u32(rcx + 12) ?? 0u32
+            if rdx == 0x20u64 && (kind == 1u32 || kind == 2u32) {
+                let off: u64 = if kind == 1u32 { 40u64 } else { 48u64 }
+                let n = (guest_read_u64(ctrl + off) ?? 0u64) + 1u64
+                let _ = guest_write_u64(ctrl + off, n)
+                return 0x2000u64 + kind.to_u64()
+            }
+            return 0u64
+        }
+        if fn_va == BEH_FN_CHORE_DEL {
+            let n = (guest_read_u64(ctrl + 56) ?? 0u64) + 1u64
+            let _ = guest_write_u64(ctrl + 56, n)
+            let _ = guest_write_u64(ctrl + 64, rdx)
+            return rcx
+        }
+        if fn_va == BEH_FN_NOTIFY {
+            let n = (guest_read_u64(ctrl + 72) ?? 0u64) + 1u64
+            let _ = guest_write_u64(ctrl + 72, n)
+            let _ = guest_write_u64(ctrl + 80, rcx)
+            return 0u64
+        }
+        if fn_va == BEH_FN_SEEKOFF {
+            let n = (guest_read_u64(ctrl + 88) ?? 0u64) + 1u64
+            let _ = guest_write_u64(ctrl + 88, n)
+            let _ = guest_write_u64(ctrl + 96, r9)
+            if rdx != 0u64 {
+                let _ = guest_write_u64(rdx, r8)
+            }
+            return rdx
+        }
+        if fn_va == BEH_FN_CHORE_RUN {
+            let n = (guest_read_u64(ctrl + 104) ?? 0u64) + 1u64
+            let _ = guest_write_u64(ctrl + 104, n)
+            return 0u64
+        }
+        fail .Unavailable
+    }
+}
+
+priv fn beh_release_locale(
+    mut st: MsvcpState,
+    loc_va: u64,
+    ver: u8,
+) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    let imp = locale_read_imp(st, loc_va, ver)
+    if imp == 0u64 { return }
+    let vt = guest_read_u64(imp) ?? 0u64
+    if vt == 0u64 { return }
+    let dec = guest_read_u64(vt + 16u64) ?? 0u64
+    let last = invoke_guest_or_thunk(mut st, dec, imp, 0, 0, 0) ?? 0u64
+    if last != 0u64 {
+        let lvt = guest_read_u64(last) ?? 0u64
+        let del = guest_read_u64(lvt) ?? 0u64
+        let _ = invoke_guest_or_thunk(mut st, del, last, 1u64, 0, 0)
+    }
+    locale_write_imp(loc_va, 0u64, ver)
+}
+
+test "thrd_id and thrd_current prefer TEB ClientId UniqueThread" {
+    provide { port_guest_mem.GuestMemSys } {
+        let page = alloc_test_page()
+        defer free_test_page(page)
+        let prev_teb = win32_rt_base.tls_get_teb()
+        defer win32_rt_base.tls_set_teb(prev_teb)
+
+        let teb = page + 16u64
+        let out = page + 257u64
+        let _ = guest_write_u64(teb + win32_abi_core.TEB_CLIENT_ID_THREAD, 0x1234_5678u64)
+        win32_rt_base.tls_set_teb(teb)
+        assert thrd_id() == 0x1234_5678u32
+        assert thrd_current(out) == out
+        assert (guest_read_u64(out) ?? 0u64) == win32_abi_core.CURRENT_THREAD_HANDLE
+        assert (guest_read_u32(out + 8u64) ?? 0u32) == 0x1234_5678u32
+        assert (guest_read_u32(out + 12u64) ?? 1u32) == 0u32
+
+        // High-32 fallback when low 32 bits are zero.
+        let _ = guest_write_u64(teb + win32_abi_core.TEB_CLIENT_ID_THREAD, 0x0000_0005_0000_0000u64)
+        assert thrd_id() == 5u32
+
+        // Zero TEB falls back to non-zero host thread id.
+        win32_rt_base.tls_set_teb(0u64)
+        assert thrd_id() != 0u32
+    }
+}
+
+test "locinfo _Getcvt writes 8 bytes before VC11 and 44 bytes with _Isclocale=1 on VC11+" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+        MsvcpCallbackRunner.Unavailable,
+        MsvcpHostHooks.Unavailable,
+        ThreadSpawnHook.Unsupported,
+        TaskSpawnHook.Inline,
+    } {
+        let page = alloc_test_page()
+        defer free_test_page(page)
+        let .Some(st) = (try MsvcpState.default_new()).ok() else {
+            assert false
+            return
+        }
+        defer st.destroy()
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = register_msvcp_all_exports(mut reg, mut st)
+
+        let sym = "?_Getcvt@_Locinfo@std@@QEBA?AU_Cvtvec@@XZ"
+        let li = page + 16u64
+        let out = page + 129u64
+
+        let old_dlls: [str; 2] = ["msvcp60.dll", "msvcp100.dll"]
+        for i in 0u64..2u64 {
+            let _ = (try port_guest_mem.fill(out - 1u64, 0xCCu8, 64u64)).is_ok()
+            assert call_reg_fn(mut st, reg, old_dlls[i], sym, li, out, 0, 0, 0, 0).0 == .Return(out)
+            assert (guest_read_u8(out - 1u64) ?? 0u8) == 0xCCu8
+            assert (guest_read_u64(out) ?? 1u64) == 0u64
+            assert (guest_read_u8(out + 8u64) ?? 0u8) == 0xCCu8
+        }
+
+        let new_dlls: [str; 2] = ["msvcp110.dll", "msvcp140.dll"]
+        for i in 0u64..2u64 {
+            let _ = (try port_guest_mem.fill(out - 1u64, 0xCCu8, 64u64)).is_ok()
+            assert call_reg_fn(mut st, reg, new_dlls[i], sym, li, out, 0, 0, 0, 0).0 == .Return(out)
+            assert (guest_read_u8(out - 1u64) ?? 0u8) == 0xCCu8
+            assert (guest_read_u32(out + 0u64) ?? 1u32) == 0u32
+            assert (guest_read_u32(out + 4u64) ?? 0u32) == 1u32
+            assert (guest_read_u32(out + 8u64) ?? 0u32) == 1u32
+            assert (guest_read_u8(out + 43u64) ?? 1u8) == 0u8
+            assert (guest_read_u8(out + 44u64) ?? 0u8) == 0xCCu8
+        }
+    }
+}
+
+test "mtx_timedlock matches MSVC STL mtx_do_lock deadline contract" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Fixed(0, .Some(win32_abi_core.EPOCH_DIFF_100NS + 500_000_000)),
+    } {
+        let page = alloc_test_page()
+        defer free_test_page(page)
+        let .Some(st) = (try MsvcpState.default_new()).ok() else {
+            assert false
+            return
+        }
+        defer st.destroy()
+
+        let mtx = page + 1u64
+        let rmtx = page + 129u64
+        let xt_past = page + 257u64
+        let xt_zero = page + 281u64
+        let xt_far = page + 305u64
+        let _ = guest_write_u64(xt_past, 1u64)
+        let _ = guest_write_u32(xt_past + 8u64, 0u32)
+        let _ = guest_write_u64(xt_zero, 0u64)
+        let _ = guest_write_u32(xt_zero + 8u64, 0u32)
+        let _ = guest_write_u64(xt_far, 0x7FFF_FFFF_FFFF_FFFFu64)
+        let _ = guest_write_u32(xt_far + 8u64, 0u32)
+
+        mtx_init_in_situ(mut st, mtx, MTX_TIMED)
+        assert mtx_timedlock(mut st, mtx, xt_past) == THRD_TIMEDOUT
+        assert mtx_current_owns(st, mtx) == 0
+        assert mtx_timedlock(mut st, mtx, xt_zero) == THRD_SUCCESS
+        assert mtx_current_owns(st, mtx) == 1
+        assert mtx_timedlock(mut st, mtx, xt_zero) == THRD_TIMEDOUT
+        assert mtx_timedlock(mut st, mtx, xt_far) == THRD_TIMEDOUT
+        assert mtx_unlock(mut st, mtx) == THRD_SUCCESS
+        mtx_destroy_in_situ(mut st, mtx)
+
+        mtx_init_in_situ(mut st, rmtx, MTX_TIMED | MTX_RECURSIVE)
+        assert mtx_timedlock(mut st, rmtx, 0u64) == THRD_SUCCESS
+        assert mtx_timedlock(mut st, rmtx, 0u64) == THRD_SUCCESS
+        assert (guest_read_u32(rmtx + MTX_OFF_COUNT) ?? 0u32) == 2u32
+        assert mtx_unlock(mut st, rmtx) == THRD_SUCCESS
+        assert mtx_unlock(mut st, rmtx) == THRD_SUCCESS
+        mtx_destroy_in_situ(mut st, rmtx)
+    }
+}
+
+test "locale VC14 layout facet lifetime imbue global and basic_ios ctype widen" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ctrl = alloc_test_page()
+        let page = alloc_test_page()
+        defer free_test_page(ctrl)
+        defer free_test_page(page)
+        provide {
+            std.sys.Clock.Fixed,
+            win32_abi_core.RuntimeClock.Zero,
+            MsvcpCallbackRunner.Unavailable,
+            BehHostHooks(ctrl),
+            ThreadSpawnHook.Unsupported,
+            TaskSpawnHook.Inline,
+        } {
+            let .Some(st) = (try MsvcpState.default_new()).ok() else {
+                assert false
+                return
+            }
+            defer st.destroy()
+            let reg = win32_abi_core.DllRegistry.new()
+            let _ = register_msvcp_all_exports(mut reg, mut st)
+
+            let dll = "msvcp140.dll"
+            let empty_sym = "?empty@locale@std@@SA?AV12@XZ"
+            let classic_sym = "?classic@locale@std@@SAAEBV12@XZ"
+            let global_sym = "?global@locale@std@@SA?AV12@AEBV12@@Z"
+            let fctor_sym = "??0facet@locale@std@@IEAA@_K@Z"
+            let imbue_sym = "?imbue@ios_base@std@@QEAA?AVlocale@2@AEBV32@@Z"
+            let getloc_sym = "?getloc@ios_base@std@@QEBA?AVlocale@2@XZ"
+
+            let (c14_out, _) = call_reg_fn(mut st, reg, dll, classic_sym, 0, 0, 0, 0, 0, 0)
+            let .Return(c14_va) = c14_out else {
+                assert false
+                return
+            }
+            assert (guest_read_u64(c14_va) ?? 1u64) == 0u64
+            let c14_imp = guest_read_u64(c14_va + 8u64) ?? 0u64
+            assert c14_imp != 0u64
+
+            let (c90_out, _) = call_reg_fn(mut st, reg, "msvcp90.dll", classic_sym, 0, 0, 0, 0, 0, 0)
+            let .Return(c90_va) = c90_out else {
+                assert false
+                return
+            }
+            assert (guest_read_u64(c90_va) ?? 0u64) == c14_imp
+
+            // Distinct fresh `_Locimp` instances stored at `+8` on VC14.
+            let loc1 = page + 16u64
+            let loc2 = page + 40u64
+            assert call_reg_fn(mut st, reg, dll, empty_sym, loc1, 0, 0, 0, 0, 0).0 == .Return(loc1)
+            assert call_reg_fn(mut st, reg, dll, empty_sym, loc2, 0, 0, 0, 0, 0).0 == .Return(loc2)
+            assert (guest_read_u64(loc1) ?? 1u64) == 0u64
+            let imp1 = guest_read_u64(loc1 + 8u64) ?? 0u64
+            let imp2 = guest_read_u64(loc2 + 8u64) ?? 0u64
+            assert imp1 != 0u64 && imp2 != 0u64 && imp1 != imp2 && imp1 != c14_imp
+            beh_release_locale(mut st, loc2, 140u8)
+
+            // Facet 32-bit refcount masking on VC14 + custom deleting dtor at slot 0.
+            let fac_d = page + 100u64
+            let fac_g = page + 180u64
+            let fac_w = page + 260u64
+            let vt_d = page + 400u64
+            let vt_g = page + 560u64
+            let vt_w = page + 720u64
+            let fvec = page + 960u64
+            let facs: [u64; 3] = [fac_d, fac_g, fac_w]
+            let vts: [u64; 3] = [vt_d, vt_g, vt_w]
+            for i in 0u64..3u64 {
+                let init_refs = if i == 0u64 { 0xABCD_0000_0000_0000u64 } else { 1u64 }
+                assert call_reg_fn(mut st, reg, dll, fctor_sym, facs[i], init_refs, 0, 0, 0, 0).0 == .Return(facs[i])
+                assert (guest_read_u64(facs[i] + 8u64) ?? 99u64) == (init_refs & 0xFFFF_FFFFu64)
+                let orig_fvt = guest_read_u64(facs[i]) ?? 0u64
+                let _ = guest_copy_bytes(vts[i], orig_fvt, 24u64)
+                let _ = guest_write_u32(facs[i] + 12u64, i.to_u32())
+                if i == 0u64 {
+                    let _ = guest_write_u64(vts[i] + 0u64, BEH_FN_FACET_DTOR)
+                    let _ = guest_write_u64(vts[i] + 8u64 * 8u64, BEH_FN_WIDEN_D)
+                } else {
+                    let _ = guest_write_u64(vts[i] + 12u64 * 8u64, BEH_FN_WIDEN_W)
+                }
+                let _ = guest_write_u64(facs[i], vts[i])
+                let inc_fn = guest_read_u64(vts[i] + 8u64) ?? 0u64
+                let _ = invoke_guest_or_thunk(mut st, inc_fn, facs[i], 0, 0, 0)
+                let expected: u32 = if i == 0u64 { 1u32 } else { 2u32 }
+                assert (guest_read_u32(facs[i] + 8u64) ?? 0u32) == expected
+                assert (guest_read_u32(facs[i] + 12u64) ?? 99u32) == i.to_u32()
+            }
+            // Install into `imp1`'s `_Facetvec` at `ctype<D/G/_W>::id` (indices 7, 8, 9).
+            let _ = guest_write_u64(fvec + 7u64 * 8u64, fac_d)
+            let _ = guest_write_u64(fvec + 8u64 * 8u64, fac_g)
+            let _ = guest_write_u64(fvec + 9u64 * 8u64, fac_w)
+            let _ = guest_write_u64(imp1 + LOCIMP_OFF_FACETVEC, fvec)
+            let _ = guest_write_u64(imp1 + LOCIMP_OFF_FACETCOUNT, 16u64)
+
+            // Install as global locale and verify `basic_ios::ctor0` vs `init` widen(' ').
+            let orig_loc = page + 1200u64
+            let rest_loc = page + 1224u64
+            assert call_reg_fn(mut st, reg, dll, global_sym, orig_loc, loc1, 0, 0, 0, 0).0 == .Return(orig_loc)
+            assert (guest_read_u64(orig_loc + 8u64) ?? 0u64) == c14_imp
+            assert (guest_read_u32(imp1 + 8u64) ?? 0u32) == 2u32
+
+            let ctor_syms: [str; 3] = [
+                r#"??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ"#
+                r#"??0?$basic_ios@GU?$char_traits@G@std@@@std@@IEAA@XZ"#
+                r#"??0?$basic_ios@_WU?$char_traits@_W@std@@@std@@IEAA@XZ"#
+            ]
+            let init_syms: [str; 3] = [
+                r#"?init@?$basic_ios@DU?$char_traits@D@std@@@std@@IEAAXPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@_N@Z"#
+                r#"?init@?$basic_ios@GU?$char_traits@G@std@@@std@@IEAAXPEAV?$basic_streambuf@GU?$char_traits@G@std@@@2@_N@Z"#
+                r#"?init@?$basic_ios@_WU?$char_traits@_W@std@@@std@@IEAAXPEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@2@_N@Z"#
+            ]
+            let dtor_syms: [str; 3] = [
+                r#"??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ"#
+                r#"??1?$basic_ios@GU?$char_traits@G@std@@@std@@UEAA@XZ"#
+                r#"??1?$basic_ios@_WU?$char_traits@_W@std@@@std@@UEAA@XZ"#
+            ]
+            let fill_syms: [str; 3] = [
+                r#"?fill@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBADXZ"#
+                r#"?fill@?$basic_ios@GU?$char_traits@G@std@@@std@@QEBAGXZ"#
+                r#"?fill@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEBA_WXZ"#
+            ]
+            let expected_fills: [u64; 3] = [0x23u64, 0x2001u64, 0x2002u64]
+            let ios = page + 1401u64
+            for i in 0u64..3u64 {
+                assert call_reg_fn(mut st, reg, dll, ctor_syms[i], ios, 0, 0, 0, 0, 0).0 == .Return(ios)
+                // Default ctor does not capture global locale or call `do_widen`.
+                assert (guest_read_u32(imp1 + 8u64) ?? 0u32) == 2u32
+                assert call_reg_fn(mut st, reg, dll, init_syms[i], ios, 0, 0, 0, 0, 0).0 == .Return(0)
+                assert (guest_read_u32(imp1 + 8u64) ?? 0u32) == 3u32
+                assert call_reg_fn(mut st, reg, dll, fill_syms[i], ios, 0, 0, 0, 0, 0).0 == .Return(expected_fills[i])
+                assert call_reg_fn(mut st, reg, dll, dtor_syms[i], ios, 0, 0, 0, 0, 0).0 == .Return(0)
+                assert (guest_read_u32(imp1 + 8u64) ?? 0u32) == 2u32
+            }
+            assert (guest_read_u64(ctrl + 32u64) ?? 0u64) == 1u64
+            assert (guest_read_u64(ctrl + 40u64) ?? 0u64) == 1u64
+            assert (guest_read_u64(ctrl + 48u64) ?? 0u64) == 1u64
+
+            // `ios_base::imbue` + `getloc` refcount balance.
+            let old_loc = page + 1248u64
+            let tmp_loc = page + 1272u64
+            assert call_reg_fn(mut st, reg, dll, "??0ios_base@std@@IEAA@XZ", ios, 0, 0, 0, 0, 0).0 == .Return(ios)
+            assert call_reg_fn(mut st, reg, dll, global_sym, rest_loc, orig_loc, 0, 0, 0, 0).0 == .Return(rest_loc)
+            assert (guest_read_u64(rest_loc + 8u64) ?? 0u64) == imp1
+            assert (guest_read_u32(imp1 + 8u64) ?? 0u32) == 2u32
+            assert call_reg_fn(mut st, reg, dll, "?_Init@ios_base@std@@IEAAXXZ", ios, 0, 0, 0, 0, 0).0 == .Return(0)
+            assert call_reg_fn(mut st, reg, dll, imbue_sym, ios, old_loc, loc1, 0, 0, 0).0 == .Return(old_loc)
+            assert (guest_read_u32(imp1 + 8u64) ?? 0u32) == 3u32
+            assert call_reg_fn(mut st, reg, dll, getloc_sym, ios, tmp_loc, 0, 0, 0, 0).0 == .Return(tmp_loc)
+            assert (guest_read_u32(imp1 + 8u64) ?? 0u32) == 4u32
+            beh_release_locale(mut st, tmp_loc, 140u8)
+            beh_release_locale(mut st, old_loc, 140u8)
+            beh_release_locale(mut st, rest_loc, 140u8)
+            beh_release_locale(mut st, loc1, 140u8)
+            assert (guest_read_u32(imp1 + 8u64) ?? 0u32) == 1u32
+            assert (guest_read_u64(ctrl + 0u64) ?? 0u64) == 0u64
+
+            // Final release via `ios_base::~ios_base` destroys `imp1` and `fac_d`.
+            assert call_reg_fn(mut st, reg, dll, "??1ios_base@std@@UEAA@XZ", ios, 0, 0, 0, 0, 0).0 == .Return(0)
+            assert (guest_read_u64(ctrl + 0u64) ?? 0u64) == 1u64
+            assert (guest_read_u64(ctrl + 8u64) ?? 0u64) == fac_d
+            assert (guest_read_u64(ctrl + 16u64) ?? 0u64) == 1u64
+            assert (guest_read_u64(ctrl + 24u64) ?? 99u64) == 0u64
+            assert (guest_read_u32(fac_g + 8u64) ?? 0u32) == 1u32
+            assert (guest_read_u32(fac_w + 8u64) ?? 0u32) == 1u32
+            beh_release_locale(mut st, orig_loc, 140u8)
+        }
+    }
+}
+
+test "concrt processor counts honor set_task_execution_resources" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+        MsvcpCallbackRunner.Unavailable,
+        MsvcpHostHooks.Unavailable,
+        ThreadSpawnHook.Unsupported,
+        TaskSpawnHook.Inline,
+    } {
+        let page = alloc_test_page()
+        defer free_test_page(page)
+        let .Some(st) = (try MsvcpState.new(MsvcpConfig { num_cpus: 12, utc_offset_ticks: 0 })).ok() else {
+            assert false
+            return
+        }
+        defer st.destroy()
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = register_msvcp_all_exports(mut reg, mut st)
+
+        let dll = "concrt140.dll"
+        let get_pc = "?GetProcessorCount@Concurrency@@YAIXZ"
+        let get_vp = "?GetNumberOfVirtualProcessors@CurrentScheduler@Concurrency@@SAIXZ"
+        let get_vp_det = "?_GetNumberOfVirtualProcessors@_CurrentScheduler@details@Concurrency@@SAIXZ"
+        let set_mask = "?set_task_execution_resources@Concurrency@@YAX_K@Z"
+        let set_grp = "?set_task_execution_resources@Concurrency@@YAXGPEAU_GROUP_AFFINITY@@@Z"
+
+        assert st.execution_affinity_mask() == 0u64
+        assert st.effective_processor_count() == 12u32
+        assert call_reg_fn(mut st, reg, dll, get_pc, 0, 0, 0, 0, 0, 0).0 == .Return(12u64)
+
+        assert call_reg_fn(mut st, reg, dll, set_mask, 0x15u64, 0, 0, 0, 0, 0).0 == .Return(0)
+        assert st.execution_affinity_mask() == 0x15u64
+        assert st.effective_processor_count() == 3u32
+        assert call_reg_fn(mut st, reg, dll, get_pc, 0, 0, 0, 0, 0, 0).0 == .Return(3u64)
+        assert call_reg_fn(mut st, reg, dll, get_vp, 0, 0, 0, 0, 0, 0).0 == .Return(3u64)
+        assert call_reg_fn(mut st, reg, dll, get_vp_det, 0, 0, 0, 0, 0, 0).0 == .Return(3u64)
+
+        let grp = page + 16u64
+        let _ = guest_write_u64(grp + 0u64, 0x0Fu64)
+        let _ = guest_write_u16(grp + 8u64, 0u16)
+        assert call_reg_fn(mut st, reg, dll, set_grp, 1u64, grp, 0, 0, 0, 0).0 == .Return(0)
+        assert st.effective_processor_count() == 4u32
+        assert call_reg_fn(mut st, reg, dll, get_pc, 0, 0, 0, 0, 0, 0).0 == .Return(4u64)
+    }
+}
+
+test "task collections VC100 layout VC110 token cancel and async cleanup" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ctrl = alloc_test_page()
+        let page = alloc_test_page()
+        defer free_test_page(ctrl)
+        defer free_test_page(page)
+        provide {
+            std.sys.Clock.Fixed,
+            win32_abi_core.RuntimeClock.Zero,
+            MsvcpCallbackRunner.Unavailable,
+            BehHostHooks(ctrl),
+            ThreadSpawnHook.Unsupported,
+            TaskSpawnHook.Inline,
+        } {
+            let .Some(st) = (try MsvcpState.default_new()).ok() else {
+                assert false
+                return
+            }
+            defer st.destroy()
+            let reg = win32_abi_core.DllRegistry.new()
+            let _ = register_msvcp_all_exports(mut reg, mut st)
+
+            // VC100 `_StructuredTaskCollection` is 48 B (`progress` at +16, guard at +48).
+            let stc100 = page + 16u64
+            let _ = (try port_guest_mem.zero(stc100, 56u64)).is_ok()
+            let guard: u64 = 0xCAFE_BABE_1234_5678u64
+            let _ = guest_write_u64(stc100 + 48u64, guard)
+            let _ = guest_write_u32(stc100 + 28u64, COLL_INIT_FINISHED)
+            let _ = guest_write_u64(stc100 + 32u64, 2u64) // pre-set canceled bit
+            let ch1 = page + 160u64
+            let _ = guest_write_u64(ch1 + 8u64, BEH_FN_CHORE_RUN)
+            let sched_sym = "?_Schedule@_StructuredTaskCollection@details@Concurrency@@QEAAXPEAV_UnrealizedChore@23@@Z"
+            let rw_sym = "?_RunAndWait@_StructuredTaskCollection@details@Concurrency@@QEAA?AW4_TaskCollectionStatus@23@PEAV_UnrealizedChore@23@@Z"
+            assert call_reg_fn(mut st, reg, "msvcr100.dll", sched_sym, stc100, ch1, 0, 0, 0, 0).0 == .Return(0)
+            assert (guest_read_u64(stc100 + 16u64) ?? 0u64) != 0u64
+            assert (guest_read_u64(stc100 + 48u64) ?? 0u64) == guard
+            assert call_reg_fn(mut st, reg, "msvcr100.dll", rw_sym, stc100, 0, 0, 0, 0, 0).0 == .Return(2u64)
+            assert (guest_read_u32(stc100 + 28u64) ?? 1u32) == 0u32
+            assert ((guest_read_u64(stc100 + 32u64) ?? 0u64) & 2u64) == 2u64
+            assert (guest_read_u64(stc100 + 48u64) ?? 0u64) == guard
+            assert (guest_read_u64(ctrl + 104u64) ?? 0u64) == 0u64
+
+            // VC110+ `_StructuredTaskCollection(token)` sets `token | 1` and increments `token->refs`.
+            let tok = page + 256u64
+            let stc110 = page + 320u64
+            let _ = guest_write_u32(tok + 8u64, 1u32)
+            let _ = guest_write_u32(tok + 16u64, 0u32)
+            let stc_ctor = "??0_StructuredTaskCollection@details@Concurrency@@QEAA@PEAV_CancellationTokenState@12@@Z"
+            let stc_isc = "?_IsCanceling@_StructuredTaskCollection@details@Concurrency@@QEAA_NXZ"
+            assert call_reg_fn(mut st, reg, "concrt140.dll", stc_ctor, stc110, tok, 0, 0, 0, 0).0 == .Return(stc110)
+            assert (guest_read_u64(stc110 + 16u64) ?? 0u64) == (tok | 1u64)
+            assert (guest_read_u32(tok + 8u64) ?? 0u32) == 2u32
+            assert call_reg_fn(mut st, reg, "concrt140.dll", stc_isc, stc110, 0, 0, 0, 0, 0).0 == .Return(0u64)
+            let _ = guest_write_u32(tok + 16u64, 2u32)
+            assert call_reg_fn(mut st, reg, "concrt140.dll", stc_isc, stc110, 0, 0, 0, 0, 0).0 == .Return(1u64)
+            assert call_reg_fn(mut st, reg, "concrt140.dll", rw_sym, stc110, 0, 0, 0, 0, 0).0 == .Return(2u64)
+
+            // Unstructured `_TaskCollection`: stamps wrapper, deletes owned chore, calls notify, resets cancel.
+            let tc = page + 512u64
+            let outer = page + 900u64
+            let ch_vt = page + 960u64
+            let ch2 = page + 1024u64
+            let _ = guest_write_u64(ch_vt, BEH_FN_CHORE_DEL)
+            let _ = guest_write_u64(ch2 + 0u64, ch_vt)
+            let _ = guest_write_u64(ch2 + 8u64, BEH_FN_CHORE_RUN)
+            let _ = guest_write_u8(ch2 + 32u64, 1u8) // runtime_owner = true
+            let tc_ctor = "??0_TaskCollection@details@Concurrency@@QEAA@XZ"
+            let tc_cancel = "?_Cancel@_TaskCollection@details@Concurrency@@QEAAXXZ"
+            let tc_rw = "?_RunAndWait@_TaskCollection@details@Concurrency@@QEAA?AW4_TaskCollectionStatus@23@PEAV_UnrealizedChore@23@@Z"
+            let tc_isc = "?_IsCanceling@_TaskCollection@details@Concurrency@@QEAA_NXZ"
+            assert call_reg_fn(mut st, reg, "concrt140.dll", tc_ctor, tc, 0, 0, 0, 0, 0).0 == .Return(tc)
+            let _ = guest_write_u64(tc + 216u64, BEH_FN_NOTIFY)
+            let _ = guest_write_u64(tc + 224u64, outer)
+            let _ = guest_write_u64(tc + 40u64, 2u64)
+            assert call_reg_fn(mut st, reg, "concrt140.dll", tc_cancel, tc, 0, 0, 0, 0, 0).0 == .Return(0)
+            assert call_reg_fn(mut st, reg, "concrt140.dll", tc_rw, tc, ch2, 0, 0, 0, 0).0 == .Return(2u64)
+            assert (guest_read_u64(ch2 + 24u64) ?? 0u64) == thunk_vtable_token(TVT_CHORE_WRAPPER)
+            assert (guest_read_u32(tc + 36u64) ?? 1u32) == 0u32
+            assert (guest_read_u64(ctrl + 56u64) ?? 0u64) == 1u64
+            assert (guest_read_u64(ctrl + 64u64) ?? 0u64) == 1u64
+            assert (guest_read_u64(ctrl + 72u64) ?? 0u64) == 1u64
+            assert (guest_read_u64(ctrl + 80u64) ?? 0u64) == outer
+            assert call_reg_fn(mut st, reg, "concrt140.dll", tc_isc, tc, 0, 0, 0, 0, 0).0 == .Return(0u64)
+        }
+    }
+}
+
+test "basic_streambuf VC80-100 lock shift and copied legacy vtable slot translation" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ctrl = alloc_test_page()
+        let page = alloc_test_page()
+        defer free_test_page(ctrl)
+        defer free_test_page(page)
+        provide {
+            std.sys.Clock.Fixed,
+            win32_abi_core.RuntimeClock.Zero,
+            MsvcpCallbackRunner.Unavailable,
+            BehHostHooks(ctrl),
+            ThreadSpawnHook.Unsupported,
+            TaskSpawnHook.Inline,
+        } {
+            let .Some(st) = (try MsvcpState.default_new()).ok() else {
+                assert false
+                return
+            }
+            defer st.destroy()
+            let reg = win32_abi_core.DllRegistry.new()
+            let _ = register_msvcp_all_exports(mut reg, mut st)
+
+            let sb_ty = r#"?$basic_streambuf@DU?$char_traits@D@std@@@std@@"#
+            let ctor_sym = "??0${sb_ty}IEAA@XZ"
+            let setp_sym = "?setp@${sb_ty}IEAAXPEAD0@Z"
+            let pptr_sym = "?pptr@${sb_ty}IEBAPEADXZ"
+            let pbump_sym = "?pbump@${sb_ty}IEAAXH@Z"
+
+            let dlls: [str; 6] = ["msvcp60.dll", "msvcp80.dll", "msvcp90.dll", "msvcp100.dll", "msvcp110.dll", "msvcp140.dll"]
+            let shifts: [u64; 6] = [0u64, 8u64, 8u64, 8u64, 0u64, 0u64]
+            let buf = page + 512u64
+            let sb = page + 17u64
+            for i in 0u64..6u64 {
+                let d = dlls[i]
+                let sh = shifts[i]
+                let _ = (try port_guest_mem.zero(sb, 120u64)).is_ok()
+                assert call_reg_fn(mut st, reg, d, ctor_sym, sb, 0, 0, 0, 0, 0).0 == .Return(sb)
+                assert call_reg_fn(mut st, reg, d, setp_sym, sb, buf, buf + 16u64, 0, 0, 0).0 == .Return(0)
+                assert (guest_read_u64(sb + SB_OFF_PNEXT + sh) ?? 0u64) == buf
+                assert (guest_read_i32(sb + SB_OFF_PCOUNT + sh) ?? 0) == 16
+                assert call_reg_fn(mut st, reg, d, pbump_sym, sb, 3, 0, 0, 0, 0).0 == .Return(0)
+                assert call_reg_fn(mut st, reg, d, pptr_sym, sb, 0, 0, 0, 0, 0).0 == .Return(buf + 3u64)
+                let .Ok(.FnPtr(pptr_tok)) = (try reg.resolve_name(d, pptr_sym)) else {
+                    assert false
+                    return
+                }
+                assert try_dispatch_msvcp_stateless(pptr_tok, sb, 0, 0) == .Some(buf + 3u64)
+            }
+
+            // Copied VC60/VC80/VC90 vtables retain built-in slot 0 thunk; `pubseekoff`
+            // must still translate to slot 8 (VC60, 13-5) or slot 9 (VC80/90, 14-5).
+            let leg_dlls: [str; 3] = ["msvcp60.dll", "msvcp80.dll", "msvcp90.dll"]
+            let seek_slots: [u64; 3] = [8u64, 9u64, 9u64]
+            let seek_syms: [str; 3] = [
+                "?pubseekoff@${sb_ty}QEAA?AV?$$fpos@H@2@_JW4seekdir@ios_base@2@H@Z"
+                "?pubseekoff@${sb_ty}QEAA?AV?$$fpos@H@2@_JHH@Z"
+                "?pubseekoff@${sb_ty}QEAA?AV?$$fpos@H@2@_JHH@Z"
+            ]
+            let custom_vt = page + 1024u64
+            let fpos_out = page + 1280u64
+            for i in 0u64..3u64 {
+                assert call_reg_fn(mut st, reg, leg_dlls[i], ctor_sym, sb, 0, 0, 0, 0, 0).0 == .Return(sb)
+                let orig_vt = guest_read_u64(sb) ?? 0u64
+                assert thunk_vtable_id_from_token(guest_read_u64(orig_vt) ?? 0u64).is_some()
+                let _ = guest_copy_bytes(custom_vt, orig_vt, 15u64 * 8u64)
+                let _ = guest_write_u64(custom_vt + seek_slots[i] * 8u64, BEH_FN_SEEKOFF)
+                let _ = guest_write_u64(sb, custom_vt)
+                let before = guest_read_u64(ctrl + 88u64) ?? 0u64
+                assert call_reg_fn(mut st, reg, leg_dlls[i], seek_syms[i], sb, fpos_out, 42u64, 1u64, 0, 0).0 == .Return(fpos_out)
+                assert (guest_read_u64(ctrl + 88u64) ?? 0u64) == before + 1u64
+                assert (guest_read_u64(fpos_out) ?? 0u64) == 42u64
+                assert (guest_read_u64(ctrl + 96u64) ?? 0u64) == 1u64
+            }
+        }
+    }
+}

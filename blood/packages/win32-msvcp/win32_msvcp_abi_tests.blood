@@ -1184,6 +1184,7 @@ test "legacy basic_stringbuf preserves VC60 136B and VC80/90 128B layout canarie
             let dtor_sym = "??1${sb_ty}UEAA@XZ"
             let init_sym = "?_Init@${sb_ty}IEAAXPEBD_KH@Z"
             let dlls: [str; 3] = ["msvcp60.dll", "msvcp80.dll", "msvcp90.dll"]
+            let vers: [u8; 3] = [60u8, 80u8, 90u8]
             let extents: [u64; 3] = [136u64, 128u64, 128u64]
             let state_offs: [u64; 3] = [0x7Cu64, 0x78u64, 0x78u64]
             let sentinel: u64 = 0xDEAD_BEEF_CAFE_BABEu64
@@ -1197,6 +1198,7 @@ test "legacy basic_stringbuf preserves VC60 136B and VC80/90 128B layout canarie
 
             for di in 0u64..3u64 {
                 let dll = dlls[di]
+                let ver = vers[di]
                 let ext = extents[di]
                 let soff = state_offs[di]
                 let raw = page + 64
@@ -1217,8 +1219,8 @@ test "legacy basic_stringbuf preserves VC60 136B and VC80/90 128B layout canarie
                 let a0 = port_guest_mem.GuestMemSys.rd_u64(ctrl + 8)
                 let f0 = port_guest_mem.GuestMemSys.rd_u64(ctrl + 16)
                 assert call_reg_fn(mut st, reg, dll, init_sym, sb, src, 5, 0, 0, 0).0 == .Return(0)
-                let buf1 = sb_eback(sb)
-                assert buf1 != 0u64 && sb_pbase(sb) == buf1
+                let buf1 = sb_eback(sb, ver)
+                assert buf1 != 0u64 && sb_pbase(sb, ver) == buf1
                 assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 8) == a0 + 1u64
                 assert (guest_read_u64(sb + 0x70u64) ?? 0u64) == buf1 + 5u64
                 assert (guest_read_i32(sb + soff) ?? 0) == SBUF_ALLOCATED
@@ -1231,12 +1233,12 @@ test "legacy basic_stringbuf preserves VC60 136B and VC80/90 128B layout canarie
                     return
                 }
                 assert pe.code == 0xE06D_7363u32
-                assert sb_eback(sb) == buf1
+                assert sb_eback(sb, ver) == buf1
                 assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 16) == f0
 
                 // Re-init from a slice aliasing the current buffer frees `buf1` after copying.
                 assert call_reg_fn(mut st, reg, dll, init_sym, sb, buf1 + 1u64, 3, 0, 0, 0).0 == .Return(0)
-                let buf2 = sb_eback(sb)
+                let buf2 = sb_eback(sb, ver)
                 assert buf2 != 0u64 && buf2 != buf1
                 assert port_guest_mem.GuestMemSys.rd_u8(buf2 + 0) == 'e'
                 assert port_guest_mem.GuestMemSys.rd_u8(buf2 + 1) == 'l'
@@ -1248,7 +1250,7 @@ test "legacy basic_stringbuf preserves VC60 136B and VC80/90 128B layout canarie
                 assert call_reg_fn(mut st, reg, dll, dtor_sym, sb, 0, 0, 0, 0, 0).0 == .Return(0)
                 assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 16) == f0 + 2u64
                 assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 24) == buf2
-                assert sb_eback(sb) == 0u64 && sb_pbase(sb) == 0u64
+                assert sb_eback(sb, ver) == 0u64 && sb_pbase(sb, ver) == 0u64
                 assert (guest_read_u64(sb + 0x70u64) ?? 1u64) == 0u64
                 assert (guest_read_i32(sb + soff) ?? -1) == 0
                 assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 32) == 0u64
@@ -1257,7 +1259,7 @@ test "legacy basic_stringbuf preserves VC60 136B and VC80/90 128B layout canarie
                 // Virtual deleting dtor slot 0 (non-deleting flag = 0) uses the per-version state offset.
                 assert call_reg_fn(mut st, reg, dll, ctor_sym, sb, 3, 0, 0, 0, 0).0 == .Return(sb)
                 assert call_reg_fn(mut st, reg, dll, init_sym, sb, src, 4, 0, 0, 0).0 == .Return(0)
-                let buf3 = sb_eback(sb)
+                let buf3 = sb_eback(sb, ver)
                 assert buf3 != 0u64
                 let slot0 = guest_read_u64(vts[di]) ?? 0u64
                 frame.gpr[0] = sb
