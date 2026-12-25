@@ -1,0 +1,318 @@
+/// Unit tests for P1 clean-room `win32_user_gdi_advapi` additions:
+/// - CCD `GetDisplayConfigBufferSizes`, `QueryDisplayConfig` (standard, database,
+///   and `QDC_VIRTUAL_MODE_AWARE`), `DisplayConfigGetDeviceInfo` (source, target,
+///   adapter, preferred mode, base type, virtual res, advanced color 1/2, SDR white
+///   level, specialization, DPI scale), and `DisplayConfigSetDeviceInfo`
+/// - `KeyLayoutHook` (`ToUnicode`, `ToUnicodeEx`, `ToAscii`, `TranslateMessage`)
+///   with mock dead-key, `preserve_state`, and non-US Unicode output + `.UsFallback`
+/// - Pre-registered standard Windows system window classes (by name & `#32770` atom,
+///   protected from `UnregisterClassW`)
+/// - `create_external_surface_dc` / `destroy_external_surface_dc` with padded stride
+namespace win32_user_gdi_advapi
+
+priv layer MockDeadKeyLayout: KeyLayoutHook {
+    fn translate_vk(
+        vk: u32,
+        _scancode: u32,
+        keys: [u8; 256],
+        preserve_state: bool,
+        dead_state: u32,
+    ) -> KeyLayoutResult {
+        // VK_OEM_7 (0xDE) acts as a dead acute accent (state 1).
+        if vk == 0xDEu32 {
+            let next = if preserve_state { dead_state } else { 1u32 }
+            return .DeadKey { units: [0x00B4u16], dead_state: next }
+        }
+        // 'E' (0x45) combines with dead acute -> 'é' (U+00E9) or 'É' (U+00C9);
+        // with AltGr (VK_RMENU 0xA5) -> '€' (U+20AC).
+        if vk == 0x45u32 {
+            let altgr = (keys[0xA5] & 0x80u8) != 0u8
+            let shift = (keys[0x10] & 0x80u8) != 0u8
+            if altgr && dead_state == 0u32 {
+                return .Chars { units: [0x20ACu16], dead_state: 0u32 }
+            }
+            if dead_state == 1u32 {
+                let ch = if shift { 0x00C9u16 } else { 0x00E9u16 }
+                let next = if preserve_state { dead_state } else { 0u32 }
+                return .Chars { units: [ch], dead_state: next }
+            }
+        }
+        // 'Q' (0x51) mapped to non-US Cyrillic/multi-unit pair "äö" (U+00E4, U+00F6).
+        if vk == 0x51u32 {
+            return .Chars { units: [0x00E4u16, 0x00F6u16], dead_state: 0u32 }
+        }
+        // 'Z' (0x5A) -> explicit empty result (no fallback).
+        if vk == 0x5Au32 {
+            return .None { dead_state: 0u32 }
+        }
+        .Unavailable
+    }
+}
+
+priv fn read_wstr_p1(va: u64, max_units: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    (try win32_rt_base.read_wstr_u16(va, max_units)).ok() ?? ""
+}
+
+test "CCD GetDisplayConfigBufferSizes QueryDisplayConfig and DisplayConfigGetDeviceInfo" {
+    provide { port_guest_mem.GuestMemSys, GuestWndProc.Zero } {
+        let saved_err = get_last_error()
+        let page = port_guest_mem.vm_alloc(0, 16384u64, port_guest_mem.PROT_RW, false)?
+        defer {
+            let _ = (try port_guest_mem.vm_free(page, 16384u64)).is_ok()
+            set_last_error(saved_err)
+        }
+
+        let st = UserGdiAdvapiState.with_display(DisplayMetrics.new(2560u32, 1440u32, 144u32, 120u32, 32u32, 1u32))
+        st.set_ccd_adapter_luid(0x0000_0001_0000_063Au64)
+        let np_va = page + 1u64
+        let nm_va = page + 9u64
+        let topo_va = page + 17u64
+        let paths_va = page + 65u64
+        let modes_va = page + 513u64
+        let rsp = page + 4096u64
+
+        // Invalid flags / null pointers return ERROR_INVALID_PARAMETER (87).
+        assert get_display_config_buffer_sizes(st, 0u32, np_va, nm_va) == ERROR_INVALID_PARAMETER
+        assert guest_read_u32(np_va) == .Some(0u32)
+        assert get_display_config_buffer_sizes(st, QDC_ONLY_ACTIVE_PATHS, 0u64, nm_va) == ERROR_INVALID_PARAMETER
+        assert get_display_config_buffer_sizes(st, QDC_ALL_PATHS | QDC_ONLY_ACTIVE_PATHS, np_va, nm_va) == ERROR_INVALID_PARAMETER
+
+        // Default single synthesized monitor: 1 path, 2 modes (3 with virtual mode).
+        assert get_display_config_buffer_sizes(st, QDC_ONLY_ACTIVE_PATHS, np_va, nm_va) == ERROR_SUCCESS
+        assert guest_read_u32(np_va) == .Some(1u32)
+        assert guest_read_u32(nm_va) == .Some(2u32)
+        assert get_display_config_buffer_sizes(st, QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE, np_va, nm_va) == ERROR_SUCCESS
+        assert guest_read_u32(np_va) == .Some(1u32)
+        assert guest_read_u32(nm_va) == .Some(3u32)
+
+        // Two host monitors -> 2 paths, 4 modes (6 with virtual mode), EXTEND topology.
+        st.set_monitors([
+            MonitorDesc {
+                handle: 0u64
+                frame: Rect { left: 0, top: 0, right: 2560, bottom: 1440 }
+                work: Rect { left: 0, top: 0, right: 2560, bottom: 1400 }
+                dpi: 144u32
+                is_primary: true
+                device_name: "\\\\.\\DISPLAY1"
+            },
+            MonitorDesc {
+                handle: 0u64
+                frame: Rect { left: 2560, top: 0, right: 4480, bottom: 1080 }
+                work: Rect { left: 2560, top: 0, right: 4480, bottom: 1040 }
+                dpi: 96u32
+                is_primary: false
+                device_name: "\\\\.\\DISPLAY2"
+            },
+        ])
+        assert get_display_config_buffer_sizes(st, QDC_DATABASE_CURRENT, np_va, nm_va) == ERROR_SUCCESS
+        assert guest_read_u32(np_va) == .Some(2u32)
+        assert guest_read_u32(nm_va) == .Some(4u32)
+
+        // Topology pointer must be non-null iff QDC_DATABASE_CURRENT.
+        assert query_display_config(st, QDC_DATABASE_CURRENT, np_va, paths_va, nm_va, modes_va, 0u64) == ERROR_INVALID_PARAMETER
+        assert query_display_config(st, QDC_ONLY_ACTIVE_PATHS, np_va, paths_va, nm_va, modes_va, topo_va) == ERROR_INVALID_PARAMETER
+
+        // Short mode buffer returns ERROR_INSUFFICIENT_BUFFER without mutating counts.
+        let _ = guest_write_u32(np_va, 2u32)
+        let _ = guest_write_u32(nm_va, 3u32)
+        assert query_display_config(st, QDC_DATABASE_CURRENT, np_va, paths_va, nm_va, modes_va, topo_va) == ERROR_INSUFFICIENT_BUFFER
+        assert guest_read_u32(nm_va) == .Some(3u32)
+
+        // Successful database query via dispatch (unaligned buffers, 72 B path, 64 B mode).
+        let _ = guest_write_u32(np_va, 4u32)
+        let _ = guest_write_u32(nm_va, 8u32)
+        assert write_win64_stack_arg(rsp, 0u64, modes_va)
+        assert write_win64_stack_arg(rsp, 1u64, topo_va)
+        assert dispatch_export(
+            mut st, DLL_USER32, "QueryDisplayConfig",
+            Win64Args.from_regs(QDC_DATABASE_CURRENT.to_u64(), np_va, paths_va, nm_va, rsp),
+        ) == .Some(0u64)
+        assert guest_read_u32(np_va) == .Some(2u32)
+        assert guest_read_u32(nm_va) == .Some(4u32)
+        assert guest_read_u32(topo_va) == .Some(DISPLAYCONFIG_TOPOLOGY_EXTEND)
+
+        // Verify path[1] at offset 72 and source mode[2] at offset 128.
+        let p1 = paths_va + DISPLAYCONFIG_PATH_INFO_SIZE
+        assert guest_read_u64(p1 + 0u64) == .Some(0x0000_0001_0000_063Au64)
+        assert guest_read_u32(p1 + 8u64) == .Some(1u32)
+        assert guest_read_u32(p1 + 12u64) == .Some(2u32) // src mode index
+        assert guest_read_u32(p1 + 32u64) == .Some(3u32) // tgt mode index
+        assert guest_read_u32(p1 + 48u64) == .Some(120u32)
+        assert guest_read_u32(p1 + 68u64) == .Some(DISPLAYCONFIG_PATH_ACTIVE)
+
+        let sm1 = modes_va + 2u64 * DISPLAYCONFIG_MODE_INFO_SIZE
+        assert guest_read_u32(sm1 + 0u64) == .Some(DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+        assert guest_read_u32(sm1 + 16u64) == .Some(1920u32)
+        assert guest_read_u32(sm1 + 20u64) == .Some(1080u32)
+        assert guest_read_u32(sm1 + 28u64) == .Some(2560u32) // left
+
+        // Virtual-mode aware: 2 paths, 6 modes (desktop image at index 2 and 5).
+        let _ = guest_write_u32(np_va, 2u32)
+        let _ = guest_write_u32(nm_va, 6u32)
+        assert query_display_config(
+            st, QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE,
+            np_va, paths_va, nm_va, modes_va, 0u64,
+        ) == ERROR_SUCCESS
+        assert guest_read_u32(paths_va + 12u64) == .Some(DISPLAYCONFIG_PATH_CLONE_GROUP_INVALID)
+        assert guest_read_u32(paths_va + 32u64) == .Some((1u32 << 16u32) | 2u32)
+        assert guest_read_u32(modes_va + 2u64 * DISPLAYCONFIG_MODE_INFO_SIZE) == .Some(DISPLAYCONFIG_MODE_INFO_TYPE_DESKTOP_IMAGE)
+
+        // DisplayConfigGetDeviceInfo: source, target, adapter, preferred, SDR white level.
+        let pkt = page + 2049u64
+        let _ = guest_write_u32(pkt + 0u64, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME)
+        let _ = guest_write_u32(pkt + 4u64, 83u32)
+        let _ = guest_write_u64(pkt + 8u64, 0x0000_0001_0000_063Au64)
+        let _ = guest_write_u32(pkt + 16u64, 1u32)
+        assert display_config_get_device_info(st, pkt) == ERROR_INSUFFICIENT_BUFFER
+        let _ = guest_write_u32(pkt + 4u64, 84u32)
+        assert display_config_get_device_info(st, pkt) == ERROR_SUCCESS
+        assert read_wstr_p1(pkt + 20u64, 32u64) == "\\\\.\\DISPLAY2"
+
+        // Wrong adapter LUID / out-of-range id -> ERROR_GEN_FAILURE (31).
+        let _ = guest_write_u64(pkt + 8u64, 0xDEADu64)
+        assert display_config_get_device_info(st, pkt) == 31u32
+        let _ = guest_write_u64(pkt + 8u64, 0u64)
+        let _ = guest_write_u32(pkt + 16u64, 9u32)
+        assert display_config_get_device_info(st, pkt) == 31u32
+
+        // Target name (420 B).
+        let _ = guest_write_u32(pkt + 0u64, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME)
+        let _ = guest_write_u32(pkt + 4u64, 420u32)
+        let _ = guest_write_u32(pkt + 16u64, 0u32)
+        assert display_config_get_device_info(st, pkt) == ERROR_SUCCESS
+        assert read_wstr_p1(pkt + 36u64, 64u64) == "Display 1"
+        assert read_wstr_p1(pkt + 164u64, 128u64).starts_with("\\\\?\\DISPLAY#")
+
+        // Adapter name (276 B).
+        let _ = guest_write_u32(pkt + 0u64, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME)
+        let _ = guest_write_u32(pkt + 4u64, 276u32)
+        assert display_config_get_device_info(st, pkt) == ERROR_SUCCESS
+        assert read_wstr_p1(pkt + 20u64, 128u64).starts_with("\\\\?\\PCI#")
+
+        // Preferred mode (80 B).
+        let _ = guest_write_u32(pkt + 0u64, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE)
+        let _ = guest_write_u32(pkt + 4u64, 80u32)
+        let _ = guest_write_u32(pkt + 16u64, 0u32)
+        assert display_config_get_device_info(st, pkt) == ERROR_SUCCESS
+        assert guest_read_u32(pkt + 20u64) == .Some(2560u32)
+        assert guest_read_u32(pkt + 24u64) == .Some(1440u32)
+        assert guest_read_u32(pkt + 48u64) == .Some(120u32)
+
+        // SDR white level (24 B -> 1000).
+        let _ = guest_write_u32(pkt + 0u64, DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL)
+        let _ = guest_write_u32(pkt + 4u64, 24u32)
+        assert display_config_get_device_info(st, pkt) == ERROR_SUCCESS
+        assert guest_read_u32(pkt + 20u64) == .Some(1000u32)
+
+        // DisplayConfigSetDeviceInfo stays honest ERROR_NOT_SUPPORTED (after header validation).
+        assert display_config_set_device_info(0u64) == ERROR_INVALID_PARAMETER
+        assert dispatch_export(mut st, DLL_USER32, "DisplayConfigSetDeviceInfo", Win64Args.from_regs(pkt, 0, 0, 0, 0))
+            == .Some(ERROR_NOT_SUPPORTED_U32.to_u64())
+    }
+}
+
+test "KeyLayoutHook handles dead keys preserve_state non-US output and US fallback" {
+    provide { port_guest_mem.GuestMemSys, GuestWndProc.Zero, MockDeadKeyLayout } {
+        let page = port_guest_mem.vm_alloc(0, 4096u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, 4096u64)).is_ok() }
+
+        let st = UserGdiAdvapiState.new()
+        let ks = page + 1u64
+        let out = page + 301u64
+        let rsp = page + 1024u64
+        port_guest_mem.zero(ks, 256u64)?
+
+        // Dead key with preserve_state does not mutate accumulator.
+        assert to_unicode_ex(mut st, 0xDEu32, 0u32, ks, out, 4i32, TO_UNICODE_PRESERVE_STATE, 0u64) == -1i32
+        assert guest_read_u16(out) == .Some(0x00B4u16)
+        assert st.dead_key_state() == 0u32
+
+        // Dead key without preserve_state sets accumulator, then Shift+'E' emits 'É' and clears it.
+        assert to_unicode_ex(mut st, 0xDEu32, 0u32, ks, out, 4i32, 0u32, 0u64) == -1i32
+        assert st.dead_key_state() == 1u32
+        port_guest_mem.wr_u8(ks + 0x10u64, 0x80u8)? // VK_SHIFT
+        assert to_unicode_ex(mut st, 0x45u32, 0u32, ks, out, 4i32, 0u32, 0u64) == 1i32
+        assert guest_read_u16(out) == .Some(0x00C9u16)
+        assert guest_read_u16(out + 2u64) == .Some(0u16)
+        assert st.dead_key_state() == 0u32
+
+        // AltGr+'E' -> '€' (U+20AC); 'Q' -> 2-unit "äö"; 'Z' -> explicit 0 (no fallback).
+        port_guest_mem.zero(ks, 256u64)?
+        port_guest_mem.wr_u8(ks + 0xA5u64, 0x80u8)? // VK_RMENU
+        assert write_win64_stack_arg(rsp, 0u64, 8u64)
+        assert write_win64_stack_arg(rsp, 1u64, 0u64)
+        assert dispatch_export_with_hooks(
+            mut st, DLL_USER32, "ToUnicode",
+            Win64Args.from_regs(0x45u64, 0u64, ks, out, rsp),
+        ) == .Some(1u64)
+        assert guest_read_u16(out) == .Some(0x20ACu16)
+
+        port_guest_mem.zero(ks, 256u64)?
+        assert to_unicode_ex(mut st, 0x51u32, 0u32, ks, out, 4i32, 0u32, 0u64) == 2i32
+        assert guest_read_u16(out) == .Some(0x00E4u16)
+        assert guest_read_u16(out + 2u64) == .Some(0x00F6u16)
+        assert guest_read_u16(out + 4u64) == .Some(0u16)
+        assert to_unicode_ex(mut st, 0x5Au32, 0u32, ks, out, 4i32, 0u32, 0u64) == 0i32
+
+        // Key-up scancode returns 0 without mutating state.
+        assert to_unicode_ex(mut st, 0xDEu32, 0x8028u32, ks, out, 4i32, 0u32, 0u64) == 0i32
+        assert st.dead_key_state() == 0u32
+
+        // Unhandled VK ('A') falls back to vk_to_unicode_us -> 'a'.
+        assert to_unicode_ex(mut st, 0x41u32, 0u32, ks, out, 4i32, 0u32, 0u64) == 1i32
+        assert guest_read_u16(out) == .Some(0x0061u16)
+
+        // Default `dispatch_export` (without hooks) uses UsFallback so 'Q' -> 'q'.
+        assert dispatch_export(
+            mut st, DLL_USER32, "ToUnicode",
+            Win64Args.from_regs(0x51u64, 0u64, ks, out, rsp),
+        ) == .Some(1u64)
+        assert guest_read_u16(out) == .Some(0x0071u16)
+    }
+}
+
+test "builtin system window classes and external surface DC with padded stride" {
+    provide { port_guest_mem.GuestMemSys, GuestWndProc.Zero } {
+        let saved_err = get_last_error()
+        let page = port_guest_mem.vm_alloc(0, 8192u64, port_guest_mem.PROT_RW, false)?
+        defer {
+            let _ = (try port_guest_mem.vm_free(page, 8192u64)).is_ok()
+            set_last_error(saved_err)
+        }
+
+        let st = UserGdiAdvapiState.new()
+        let names = ["BUTTON", "EDIT", "STATIC", "LISTBOX", "COMBOBOX", "SCROLLBAR", "MDICLIENT", "#32770", "ComboLBox", "Message"]
+        for nm in names {
+            let _ = win32_rt_base.write_wstr_u16(page, 64u64, nm)?
+            let hw = create_window_ex_w(mut st.user32, CreateWindowExArgs { class_name: page, parent: HWND_MESSAGE })
+            assert hw != 0u64
+            assert destroy_window(mut st.user32, hw) == WIN32_TRUE
+            assert unregister_class_w(mut st.user32, page, 0u64) == WIN32_FALSE
+            assert get_last_error() == ERROR_CLASS_DOES_NOT_EXIST
+        }
+        // Predefined dialog atom MAKEINTATOM(32770) resolves directly.
+        let dlg = create_window_ex_w(mut st.user32, CreateWindowExArgs { class_name: ATOM_DIALOG.to_u64() })
+        assert dlg != 0u64
+        assert destroy_window(mut st.user32, dlg) == WIN32_TRUE
+
+        // External surface DC (2x2 BGRA8 with 256-byte padded stride, unaligned VA).
+        let surf_va = page + 257u64
+        port_guest_mem.zero(surf_va, 512u64)?
+        assert st.create_external_surface_dc(2u32, 2u32, 4u32, surf_va, 512u64) == (0u64, 0u64) // stride < w*4
+        let (hdc, hbmp) = st.create_external_surface_dc(2u32, 2u32, 256u32, surf_va, 512u64)
+        assert hdc != 0u64 && hbmp != 0u64
+        let brush = create_solid_brush(mut st.gdi32, 0x0011_2233u32) // COLORREF BGR: R=33, G=22, B=11
+        assert fill_rect_gdi(mut st.gdi32, hdc, Rect { left: 1, top: 1, right: 2, bottom: 2 }, brush) == WIN32_TRUE
+        // Pixel (1, 1) sits at offset 256 + 4 = 260 in BGRA order: [0x11, 0x22, 0x33, 0xFF].
+        assert port_guest_mem.rd_u8(surf_va + 260u64)? == 0x11u8
+        assert port_guest_mem.rd_u8(surf_va + 261u64)? == 0x22u8
+        assert port_guest_mem.rd_u8(surf_va + 262u64)? == 0x33u8
+        assert port_guest_mem.rd_u8(surf_va + 263u64)? == 0xFFu8
+        assert port_guest_mem.rd_u8(surf_va + 0u64)? == 0u8
+        st.destroy_external_surface_dc(hdc, hbmp)
+        // Caller-owned backing buffer remains mapped and intact after destroy.
+        assert port_guest_mem.rd_u8(surf_va + 260u64)? == 0x11u8
+        assert delete_object(mut st.gdi32, brush) == WIN32_TRUE
+        st.destroy()
+    }
+}

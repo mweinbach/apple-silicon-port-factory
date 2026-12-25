@@ -1,0 +1,108 @@
+/// Clean-room MIT/Apache-2.0 externally backed GDI surface DC helpers for
+/// `win32_user_gdi_advapi` (supporting `IDXGISurface1::{GetDC, ReleaseDC}` and
+/// D3D11/DXGI staging buffers via `win32_d3d11.D3d11GdiHook`).
+///
+/// External surfaces live in `Gdi32State.external_surfaces` (strictly disjoint
+/// from `dib_mappings`), so neither `DeleteObject` nor `Gdi32State.destroy`
+/// ever calls `port_guest_mem.vm_free` on caller-owned memory.
+namespace win32_user_gdi_advapi
+
+priv fn resolve_bitmap_backing(state: Gdi32State, hbm: u64) -> (u64, u64, u64, bool) {
+    if state.external_surfaces.get_cloned(hbm) is .Some((va, len, stride)) {
+        return (va, len, stride, true)
+    }
+    if state.dib_mappings.get_cloned(hbm) is .Some((va, len)) {
+        return (va, len, 0u64, state.dib_top_down.contains(hbm))
+    }
+    (0u64, 0u64, 0u64, true)
+}
+
+/// Create a memory `HDC` with an initially selected top-down 32-bpp BGRA
+/// `HBITMAP` backed directly by caller-owned memory `[bits_va, bits_va + byte_len)`
+/// with row pitch `stride` bytes.
+///
+/// Returns `(hdc, hbmp)`, or `(0, 0)` on invalid dimensions/stride/span or
+/// handle exhaustion. The caller owns the backing memory until calling
+/// `destroy_external_surface_dc(mut state, hdc, hbmp)`.
+pub fn create_external_surface_dc(
+    mut state: Gdi32State,
+    width: u32,
+    height: u32,
+    stride: u32,
+    bits_va: u64,
+    byte_len: u64,
+) -> (u64, u64) {
+    if width == 0u32
+        || height == 0u32
+        || width > MAX_COMPAT_BITMAP_DIM
+        || height > MAX_COMPAT_BITMAP_DIM
+    {
+        return (0u64, 0u64)
+    }
+    let min_row = width.to_u64() * 4u64
+    let stride64 = stride.to_u64()
+    if stride64 < min_row {
+        return (0u64, 0u64)
+    }
+    let .Ok(prefix_bytes) = (try port_bytes.checked_mul_u64((height - 1u32).to_u64(), stride64)) else {
+        return (0u64, 0u64)
+    }
+    let .Ok(required) = (try port_bytes.checked_add_u64(prefix_bytes, min_row)) else {
+        return (0u64, 0u64)
+    }
+    if byte_len < required || bits_va == 0u64 || !checked_va_span(bits_va, byte_len) {
+        return (0u64, 0u64)
+    }
+    let hbm = insert_bitmap(mut state, BitmapObj { width, height, bpp: 32u16, bits: [] })
+    if hbm == 0u64 {
+        return (0u64, 0u64)
+    }
+    let hdc = create_compatible_dc(mut state, 0u64)
+    if hdc == 0u64 {
+        let _ = delete_object(mut state, hbm)
+        return (0u64, 0u64)
+    }
+    state.external_surfaces.insert(hbm, (bits_va, byte_len, stride64))
+    let sel = DcSelection {
+        bitmap: hbm
+        pen: HGDIOBJ_DEFAULT_PEN
+        brush: HGDIOBJ_DEFAULT_BRUSH
+        font: HGDIOBJ_DEFAULT_FONT
+        hwnd: 0u64
+    }
+    state.dc_sel.insert(hdc, sel)
+    (hdc, hbm)
+}
+
+/// Destroy a `(hdc, hbmp)` pair created by `create_external_surface_dc` without
+/// freeing the caller-owned backing memory.
+pub fn destroy_external_surface_dc(mut state: Gdi32State, hdc: u64, hbmp: u64) {
+    if hdc != 0u64 {
+        let _ = delete_dc(mut state, hdc)
+    }
+    if hbmp != 0u64 {
+        let _ = state.external_surfaces.remove(hbmp)
+        let _ = delete_object(mut state, hbmp)
+    }
+}
+
+/// Convenience wrapper forwarding to `create_external_surface_dc`.
+pub fn UserGdiAdvapiState.create_external_surface_dc(
+    mut state: UserGdiAdvapiState,
+    width: u32,
+    height: u32,
+    stride: u32,
+    bits_va: u64,
+    byte_len: u64,
+) -> (u64, u64) {
+    create_external_surface_dc(mut state.gdi32, width, height, stride, bits_va, byte_len)
+}
+
+/// Convenience wrapper forwarding to `destroy_external_surface_dc`.
+pub fn UserGdiAdvapiState.destroy_external_surface_dc(
+    mut state: UserGdiAdvapiState,
+    hdc: u64,
+    hbmp: u64,
+) {
+    destroy_external_surface_dc(mut state.gdi32, hdc, hbmp)
+}

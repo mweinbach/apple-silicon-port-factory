@@ -1,0 +1,455 @@
+/// Unit tests for P1 clean-room `win32_kernel32` additions:
+/// - `IocpExternalHandleHook`, `create_io_completion_port_with_hook`,
+///   `Kernel32State.post_iocp_completion`, `set_file_completion_notification_modes`,
+///   and `disassociate_iocp_handle`
+/// - Multi-mount `QueryDosDevice{A,W}` (`NULL` listing, `C:`, `D:`, `E:`,
+///   `sync_vfs_mounts`, `set_dos_device`, `remove_dos_device`, exact errors)
+/// - Opt-in `ProcessSpawnHook` (default `.Denied` vs mock `.Ok` / `.Err`,
+///   ANSI & Unicode env blocks, `cwd`, `PROCESS_INFORMATION`, closable handles)
+namespace win32_kernel32
+
+priv const MOCK_SOCK_1: u64 = 0x5300_0000_0000_0104
+priv const MOCK_SOCK_2: u64 = 0x5300_0000_0000_0204
+priv const MOCK_SOCK_FAIL: u64 = 0x5300_0000_0000_0304
+
+priv struct MockIocpLog {
+    assoc: Vec<(u64, u64, u64)>
+    modes: Vec<(u64, u8)>
+}
+
+priv layer MockIocpHook(
+    move log: std.sync.Shared<std.sync.Mutex<MockIocpLog>>,
+): IocpExternalHandleHook {
+    fn is_external_handle(handle: u64) -> bool {
+        handle == MOCK_SOCK_1 || handle == MOCK_SOCK_2 || handle == MOCK_SOCK_FAIL
+    }
+
+    fn associate_external(handle: u64, iocp_handle: u64, key: u64) -> u32 {
+        if handle == MOCK_SOCK_FAIL {
+            return ERROR_ACCESS_DENIED
+        }
+        log.with_mutex { mut l => l.assoc.push((handle, iocp_handle, key)) }
+        ERROR_SUCCESS
+    }
+
+    fn set_completion_modes(handle: u64, flags: u8) -> u32 {
+        if handle == MOCK_SOCK_FAIL {
+            return ERROR_NOT_SUPPORTED
+        }
+        log.with_mutex { mut l => l.modes.push((handle, flags)) }
+        ERROR_SUCCESS
+    }
+}
+
+priv struct MockSpawnState {
+    calls: Vec<ProcessSpawnRequest>
+    fail_code: u32
+    next_pid: u32
+}
+
+priv fn clone_spawn_req(req: ProcessSpawnRequest) -> ProcessSpawnRequest {
+    let cwd: Option<str> = match req.cwd {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    let env_block: Option<Vec<(str, str)>> = match req.env_block {
+        .Some(entries) => {
+            let copied: Vec<(str, str)> = Vec.with_capacity(entries.len())
+            for e in entries {
+                copied.push((e.0.clone(), e.1.clone()))
+            }
+            .Some(move copied)
+        }
+        .None => .None
+    }
+    ProcessSpawnRequest {
+        exe_win: req.exe_win.clone()
+        cmdline: req.cmdline.clone()
+        cwd: move cwd
+        flags: req.flags
+        inherit_handles: req.inherit_handles
+        env_block: move env_block
+    }
+}
+
+priv layer MockSpawnHook(
+    move st: std.sync.Shared<std.sync.Mutex<MockSpawnState>>,
+): ProcessSpawnHook {
+    fn spawn(req: ProcessSpawnRequest) -> Result<ChildProcessInfo, Win32Err> {
+        st.with_mutex { mut s =>
+            s.calls.push(clone_spawn_req(req))
+            if s.fail_code != 0u32 {
+                return .Err(Win32Err { code: s.fail_code })
+            }
+            let pid = s.next_pid
+            s.next_pid += 4u32
+            .Ok(ChildProcessInfo { pid, tid: pid + 1u32, host_handle_id: 0x9000u64 + pid.to_u64() })
+        }
+    }
+}
+
+priv fn read_multi_sz_a(va: u64, total_units: u32) -> Vec<str> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<str> = Vec.new()
+    let cur: Vec<u8> = Vec.new()
+    for i in 0u64..total_units.to_u64() {
+        let b = guest_read_u8(va + i) ?? 0u8
+        if b == 0u8 {
+            if cur.is_empty() {
+                break
+            }
+            let .Ok(s) = (try std.text.from_utf8(cur)) else { break }
+            out.push(move s)
+            cur = Vec.new()
+        } else {
+            cur.push(b)
+        }
+    }
+    out
+}
+
+priv fn read_multi_sz_w(va: u64, total_units: u32) -> Vec<str> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<str> = Vec.new()
+    let cur: Vec<u8> = Vec.new()
+    for i in 0u64..total_units.to_u64() {
+        let u = guest_read_u16(va + i * 2u64) ?? 0u16
+        if u == 0u16 {
+            if cur.is_empty() {
+                break
+            }
+            let .Ok(s) = (try win32_rt_base.utf16le_to_utf8(cur.view_of())) else { break }
+            out.push(move s)
+            cur = Vec.new()
+        } else {
+            cur.push((u & 0xFFu16).to_u8())
+            cur.push(((u >> 8u16) & 0xFFu16).to_u8())
+        }
+    }
+    out
+}
+
+priv fn write_win64_stack_arg_p1(rsp: u64, slot: u64, val: u64) needs { port_guest_mem.GuestMemSys } {
+    assert guest_write_u64(rsp + win32_ntdll.WIN64_HOST_CALL_STACK_ARGS_OFFSET + slot * 8u64, val)
+}
+
+test "CreateIoCompletionPort accepts external handles via IocpExternalHandleHook and posts packets" {
+    let log = std.sync.Shared.new(std.sync.Mutex.new(MockIocpLog { assoc: [], modes: [] }))
+    defer { std.sync.Shared.release_mutex(move log) }
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Fs.Empty,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+        win32_ntdll.LoaderHooks.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        x86_eh.ChainHooks.Default,
+        Kernel32HooksDefault,
+        MockIocpHook(log.share()),
+        ProcessSpawnHook.Denied,
+    } {
+        let tls = save_tls()
+        let state = make_p5b_k32()
+        let nt = win32_ntdll.NtdllState.new(win32_ntdll.NtdllConfig.with_drive_c("/vfs"))?
+        let (buf, buf_len) = alloc_test_buf(8192)
+        defer {
+            let _ = guest_vm_free(buf, buf_len)
+            state.destroy()
+            nt.destroy()
+            restore_tls(tls)
+        }
+
+        // Default `create_io_completion_port` still rejects external handles.
+        assert create_io_completion_port(mut state, nt, MOCK_SOCK_1, 0, 0xAAu64, 1u32) == 0
+        assert get_last_error() == ERROR_INVALID_HANDLE
+
+        // Unknown handle rejected even with hook enabled.
+        assert create_io_completion_port_with_hook(mut state, nt, 0x5300_0000_0000_9994u64, 0, 1u64, 1u32) == 0
+        assert get_last_error() == ERROR_INVALID_HANDLE
+
+        // Hook error during new-port creation rolls back cleanly.
+        assert create_io_completion_port_with_hook(mut state, nt, MOCK_SOCK_FAIL, 0, 1u64, 1u32) == 0
+        assert get_last_error() == ERROR_ACCESS_DENIED
+
+        // Create port directly for external socket 1 via `dispatch_kernel32_with_hooks`.
+        let .Return64(port) = dispatch_kernel32_with_hooks(
+            mut state, mut nt, "CreateIoCompletionPort",
+            win32_ntdll.Win64Args.from_host_call(MOCK_SOCK_1, 0, 0x1111u64, 2u64, 0),
+        ) else { assert false; return }
+        assert port != 0
+
+        // Duplicate association rejected with ERROR_INVALID_PARAMETER.
+        assert create_io_completion_port_with_hook(mut state, nt, MOCK_SOCK_1, port, 0x2222u64, 0u32) == 0
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+
+        // Associate second socket with existing port; failing socket leaves port intact.
+        assert create_io_completion_port_with_hook(mut state, nt, MOCK_SOCK_FAIL, port, 0x3333u64, 0u32) == 0
+        assert get_last_error() == ERROR_ACCESS_DENIED
+        assert create_io_completion_port_with_hook(mut state, nt, MOCK_SOCK_2, port, 0x4444u64, 0u32) == port
+
+        // Post completion without clobbering LastError; dequeue via GetQueuedCompletionStatus.
+        set_last_error(0x1234u32)
+        assert state.post_iocp_completion(port, 512u32, 0x1111u64, 0xCAFE_0001u64)
+        assert !state.post_iocp_completion(0u64, 1u32, 2u64, 3u64)
+        assert get_last_error() == 0x1234u32
+
+        let bytes_va = buf + 1
+        let key_va = buf + 17
+        let ov_va = buf + 33
+        assert get_queued_completion_status(state, port, bytes_va, key_va, ov_va, 0u32) == 1
+        assert guest_read_u32(bytes_va) == .Some(512u32)
+        assert guest_read_u64(key_va) == .Some(0x1111u64)
+        assert guest_read_u64(ov_va) == .Some(0xCAFE_0001u64)
+
+        // SetFileCompletionNotificationModes validates flags and forwards to hook.
+        assert set_file_completion_notification_modes(mut state, nt, MOCK_SOCK_1, 0x04u8) == 0
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        assert set_file_completion_notification_modes(mut state, nt, MOCK_SOCK_FAIL, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS) == 0
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+        assert set_file_completion_notification_modes(
+            mut state, nt, MOCK_SOCK_1,
+            FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE,
+        ) == 1
+        assert state.file_completion_modes(MOCK_SOCK_1) == 0x03u8
+
+        // FILE_SKIP_COMPLETION_PORT_ON_SUCCESS suppresses sync pipe IOCP notification.
+        let hr_va = buf + 64
+        let hw_va = buf + 72
+        assert create_pipe(mut state, hr_va, hw_va, 0, 1024u32) == 1
+        let hr = guest_read_u64(hr_va) ?? 0u64
+        let hw = guest_read_u64(hw_va) ?? 0u64
+        assert create_io_completion_port_with_hook(mut state, nt, hw, port, 0x7777u64, 0u32) == port
+        assert set_file_completion_notification_modes(mut state, nt, hw, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS) == 1
+        let data_va = buf + 128
+        let written_va = buf + 136
+        let pipe_ov_va = buf + 160
+        let _ = (try port_guest_mem.zero(pipe_ov_va, 32u64)).is_ok()
+        let _ = guest_write_u32(data_va, 0x4142_4344u32)
+        assert write_file(mut state, mut nt, hw, data_va, 4u32, written_va, pipe_ov_va) == 1
+        assert get_queued_completion_status(state, port, bytes_va, key_va, ov_va, 0u32) == 0
+        assert get_last_error() == WAIT_TIMEOUT
+
+        // Disassociate lets socket handle be re-associated cleanly and clears modes.
+        state.disassociate_iocp_handle(MOCK_SOCK_1)
+        assert state.file_completion_modes(MOCK_SOCK_1) == 0u8
+        assert create_io_completion_port_with_hook(mut state, nt, MOCK_SOCK_1, port, 0x9999u64, 0u32) == port
+
+        log.with_mutex { l =>
+            assert l.assoc.len() == 3
+            assert l.assoc[0] == (MOCK_SOCK_1, port, 0x1111u64)
+            assert l.assoc[1] == (MOCK_SOCK_2, port, 0x4444u64)
+            assert l.assoc[2] == (MOCK_SOCK_1, port, 0x9999u64)
+            assert l.modes.len() == 1
+            assert l.modes[0] == (MOCK_SOCK_1, 0x03u8)
+        }
+
+        assert close_k32_handle(mut state, hr) == 1
+        assert close_k32_handle(mut state, hw) == 1
+        assert close_k32_handle(mut state, port) == 1
+        assert !state.post_iocp_completion(port, 1u32, 0u64, 0u64)
+    }
+}
+
+test "multi-mount QueryDosDevice A/W honors VFS mounts, set/remove, NULL listing, and errors" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Fs.Empty,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+        win32_ntdll.LoaderHooks.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        x86_eh.ChainHooks.Default,
+        Kernel32HooksDefault,
+    } {
+        let tls = save_tls()
+        let state = make_p5b_k32()
+        let nt_cfg = win32_ntdll.NtdllConfig.with_drive_c("/vfs")
+        nt_cfg.vfs.game_dir = .Some("/game") // C:\Game shares C:
+        let nt = win32_ntdll.NtdllState.new(move nt_cfg)?
+        nt.vfs.mount_drive('d', "/data_d")?
+        nt.vfs.mount_drive('Z', "/data_z")?
+        let (buf, buf_len) = alloc_test_buf(8192)
+        defer {
+            let _ = guest_vm_free(buf, buf_len)
+            state.destroy()
+            nt.destroy()
+            restore_tls(tls)
+        }
+
+        let name_a = buf + 1
+        let name_w = buf + 65
+        let out_va = buf + 257 // unaligned
+
+        // VFS mounts reflected directly through dispatch even before `sync_vfs_mounts`.
+        write_cstr(name_a, "d:")
+        assert dispatch_kernel32(
+            mut state, mut nt, "QueryDosDeviceA",
+            win32_ntdll.Win64Args.from_host_call(name_a, out_va, 64, 0, 0),
+        ) == .Return64(25)
+        assert win32_rt_base.read_cstr_u8(out_va, 64)? == "\\Device\\HarddiskVolume2"
+
+        write_wstr(name_w, "Z:")
+        assert dispatch_kernel32(
+            mut state, mut nt, "QueryDosDeviceW",
+            win32_ntdll.Win64Args.from_host_call(name_w, out_va, 64, 0, 0),
+        ) == .Return64(25)
+        assert win32_rt_base.read_wstr_u16(out_va, 64)? == "\\Device\\HarddiskVolume3"
+
+        // Explicit `set_dos_device` (e.g. DefineDosDevice) and `sync_vfs_mounts` preservation.
+        state.set_dos_device("MyDev", "\\??\\C:\\Custom")
+        state.sync_vfs_mounts(nt.vfs)
+        assert state.dos_device_target("C:") == .Some("\\Device\\HarddiskVolume1")
+        assert state.dos_device_target("D:") == .Some("\\Device\\HarddiskVolume2")
+        assert state.dos_device_target("mydev") == .Some("\\??\\C:\\Custom")
+
+        write_cstr(name_a, "MYDEV")
+        assert query_dos_device_a_with_state(state, nt, name_a, out_va, 14u32) == 0
+        assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+        assert query_dos_device_a_with_state(state, nt, name_a, out_va, 15u32) == 15u32
+        assert read_multi_sz_a(out_va, 15u32) == ["\\??\\C:\\Custom"]
+
+        // NULL lists all sorted devices separated by NUL with double-NUL terminator.
+        // Keys sorted ASCII: "C:" (3) + "D:" (3) + "MyDev" (6) + "Z:" (3) + final NUL (1) = 16.
+        assert query_dos_device_a_with_state(state, nt, 0, out_va, 15u32) == 0
+        assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+        let got_a = query_dos_device_a_with_state(state, nt, 0, out_va, 64u32)
+        assert got_a == 16u32
+        assert read_multi_sz_a(out_va, got_a) == ["C:", "D:", "MyDev", "Z:"]
+        assert (guest_read_u8(out_va + 14u64) ?? 1u8) == 0u8
+        assert (guest_read_u8(out_va + 15u64) ?? 1u8) == 0u8
+
+        let got_w = query_dos_device_w_with_state(state, nt, 0, out_va, 16u32)
+        assert got_w == 16u32
+        assert read_multi_sz_w(out_va, got_w) == ["C:", "D:", "MyDev", "Z:"]
+        assert (guest_read_u16(out_va + 28u64) ?? 1u16) == 0u16
+        assert (guest_read_u16(out_va + 30u64) ?? 1u16) == 0u16
+
+        // Remove custom device and unknown lookup returns ERROR_FILE_NOT_FOUND.
+        assert state.remove_dos_device("mydev")
+        assert !state.remove_dos_device("NO_SUCH")
+        write_wstr(name_w, "MyDev")
+        assert query_dos_device_w_with_state(state, nt, name_w, out_va, 64u32) == 0
+        assert get_last_error() == ERROR_FILE_NOT_FOUND
+
+        // Re-syncing against a VFS without D:/Z: drops previously synced drives only.
+        state.set_dos_device("Keep", "\\??\\C:\\Keep")
+        let nt2 = win32_ntdll.NtdllState.new(win32_ntdll.NtdllConfig.with_drive_c("/vfs"))?
+        defer { nt2.destroy() }
+        state.sync_vfs_mounts(nt2.vfs)
+        assert state.dos_device_target("D:").is_none()
+        assert state.dos_device_target("keep") == .Some("\\??\\C:\\Keep")
+    }
+}
+
+test "CreateProcessW defaults to Denied and delegates to ProcessSpawnHook when provided" {
+    let shared = std.sync.Shared.new(std.sync.Mutex.new(MockSpawnState {
+        calls: []
+        fail_code: 0u32
+        next_pid: 5000u32
+    }))
+    defer { std.sync.Shared.release_mutex(move shared) }
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Fs.Empty,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+        win32_ntdll.LoaderHooks.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        x86_eh.ChainHooks.Default,
+        Kernel32HooksDefault,
+        IocpExternalHandleHook.None,
+        MockSpawnHook(shared.share()),
+    } {
+        let tls = save_tls()
+        let state = make_p5b_k32()
+        let nt = win32_ntdll.NtdllState.new(win32_ntdll.NtdllConfig.with_drive_c("/vfs"))?
+        let (buf, buf_len) = alloc_test_buf(8192)
+        defer {
+            let _ = guest_vm_free(buf, buf_len)
+            state.destroy()
+            nt.destroy()
+            restore_tls(tls)
+        }
+
+        let app_va = buf + 1
+        let cmd_va = buf + 129
+        let cwd_va = buf + 385
+        let env_va = buf + 513
+        let si_va = buf + 768
+        let pi_va = buf + 1025 // unaligned
+        let rsp = buf + 2048
+
+        write_wstr(app_va, "C:\\Game\\helper.exe")
+        write_wstr(cmd_va, "\"C:\\Game\\helper.exe\" --mode=test")
+        write_wstr(cwd_va, "C:\\Game")
+        let _ = guest_write_u32(si_va, 104u32)
+
+        // Write UTF-16LE environment block: "=C:=C:\Game\0FOO=BAR\0\0".
+        let env_bytes = std.bytes.Bytes.new()
+        env_bytes.push_bytes(win32_rt_base.utf8_to_utf16le_z("=C:=C:\\Game").view_of())
+        env_bytes.push_bytes(win32_rt_base.utf8_to_utf16le_z("FOO=BAR").view_of())
+        env_bytes.push_u16_le(0u16)
+        assert guest_write_bytes(env_va, env_bytes.view_of())
+
+        // Default `dispatch_kernel32` (without hooks) stays fail-closed ERROR_NOT_SUPPORTED.
+        write_win64_stack_arg_p1(rsp, 0u64, 1u64) // inherit_handles
+        write_win64_stack_arg_p1(rsp, 1u64, (CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED).to_u64())
+        write_win64_stack_arg_p1(rsp, 2u64, env_va)
+        write_win64_stack_arg_p1(rsp, 3u64, cwd_va)
+        write_win64_stack_arg_p1(rsp, 4u64, si_va)
+        write_win64_stack_arg_p1(rsp, 5u64, pi_va)
+        assert dispatch_kernel32(
+            mut state, mut nt, "CreateProcessW",
+            win32_ntdll.Win64Args.from_host_call(app_va, cmd_va, 0, 0, rsp),
+        ) == .Return64(0)
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+
+        // Hooked dispatch succeeds and populates PROCESS_INFORMATION with closable handles.
+        assert dispatch_kernel32_with_hooks(
+            mut state, mut nt, "CreateProcessW",
+            win32_ntdll.Win64Args.from_host_call(app_va, cmd_va, 0, 0, rsp),
+        ) == .Return64(1)
+        let h_proc = guest_read_u64(pi_va + 0u64) ?? 0u64
+        let h_thr = guest_read_u64(pi_va + 8u64) ?? 0u64
+        assert h_proc != 0 && h_thr != 0 && h_proc != h_thr
+        assert is_k32_owned_handle(h_proc) && is_k32_owned_handle(h_thr)
+        assert guest_read_u32(pi_va + 16u64) == .Some(5000u32)
+        assert guest_read_u32(pi_va + 20u64) == .Some(5001u32)
+        assert state.child_process_info(h_proc) == .Some(ChildProcessInfo {
+            pid: 5000u32, tid: 5001u32, host_handle_id: 0x9000u64 + 5000u64
+        })
+        assert close_k32_handle(mut state, h_proc) == 1
+        assert close_k32_handle(mut state, h_thr) == 1
+        assert state.child_process_info(h_proc).is_none()
+
+        // ANSI path with NULL lpApplicationName and ANSI env block.
+        let cmd_a_va = buf + 1200
+        let env_a_va = buf + 1400
+        write_cstr(cmd_a_va, "\"C:\\Program Files\\tool.exe\" -v")
+        let env_a = std.bytes.Bytes.new()
+        env_a.push_str("KEY=VAL")
+        env_a.push_byte(0u8)
+        env_a.push_byte(0u8)
+        assert guest_write_bytes(env_a_va, env_a.view_of())
+        assert create_process_ex_a(mut state, 0, cmd_a_va, 0, 0, 0u32, 0u32, env_a_va, 0, si_va, pi_va) == 1
+        assert close_k32_handle(mut state, guest_read_u64(pi_va) ?? 0u64) == 1
+        assert close_k32_handle(mut state, guest_read_u64(pi_va + 8u64) ?? 0u64) == 1
+
+        // Hook error propagates Win32Err and leaves PROCESS_INFORMATION zeroed.
+        shared.with_mutex { mut s => s.fail_code = ERROR_ACCESS_DENIED }
+        let _ = guest_write_u64(pi_va, 0xBEEFu64)
+        assert create_process_ex_w(mut state, app_va, 0, 0, 0, 0u32, 0u32, 0, 0, si_va, pi_va) == 0
+        assert get_last_error() == ERROR_ACCESS_DENIED
+        assert guest_read_u64(pi_va) == .Some(0u64)
+
+        shared.with_mutex { s =>
+            assert s.calls.len() == 3
+            assert s.calls[0].exe_win == "C:\\Game\\helper.exe"
+            assert s.calls[0].cmdline == "\"C:\\Game\\helper.exe\" --mode=test"
+            assert s.calls[0].cwd == .Some("C:\\Game")
+            assert s.calls[0].inherit_handles
+            assert s.calls[0].flags == (CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED)
+            assert s.calls[0].env_block == .Some([("=C:", "C:\\Game"), ("FOO", "BAR")])
+            assert s.calls[1].exe_win == "C:\\Program Files\\tool.exe"
+            assert s.calls[1].env_block == .Some([("KEY", "VAL")])
+        }
+    }
+}

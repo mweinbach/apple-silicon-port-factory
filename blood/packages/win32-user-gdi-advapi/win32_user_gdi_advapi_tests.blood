@@ -290,6 +290,8 @@ test "user32 class registration duplicates atoms and active window guard" {
         assert get_last_error() == ERROR_INVALID_PARAMETER
 
         // Valid registration returns unique atom >= 0xC000.
+        let base_classes = u.class_count()
+        assert base_classes == BUILTIN_SYSTEM_CLASS_COUNT
         write_wndclass_guest(wc_va, WndClassW {
             lpfn_wnd_proc: TEST_WNDPROC_VA
             lpsz_class_name: name1_va
@@ -315,7 +317,7 @@ test "user32 class registration duplicates atoms and active window guard" {
         })
         let a2 = register_class_w(mut u, wc_va)
         assert a2 >= ATOM_BASE && a2 != a1
-        assert u.class_count() == 2
+        assert u.class_count() == base_classes + 2
 
         // Missing class on CreateWindowExW -> 1407; missing on UnregisterClassW -> 1411.
         assert create_window_ex_w(mut u, CreateWindowExArgs { class_name: 0 }) == 0
@@ -373,7 +375,7 @@ test "user32 class registration duplicates atoms and active window guard" {
         // Unregister a1 by atom, a2 by uppercased/exact string, then re-register a1.
         assert unregister_class_w(mut u, a1.to_u64(), 0) == WIN32_TRUE
         assert unregister_class_w(mut u, name2_va, 0) == WIN32_TRUE
-        assert u.class_count() == 0
+        assert u.class_count() == base_classes
 
         write_wndclass_guest(wc_va, WndClassW {
             lpfn_wnd_proc: TEST_WNDPROC_VA
@@ -958,7 +960,8 @@ test "unaligned plus one buffers and win64 dispatch with registry" {
             assert dispatch_export(mut st, "gdi32.dll", "PostThreadMessageW", Win64Args.default()).is_none()
             assert dispatch_export(mut st, "user32.dll", "PostThreadMessageW", Win64Args.from_regs(0, 0x0401, 0, 0, 0)) == .Some(0)
             assert dispatch_export(mut st, "user32.dll", "PostThreadMessageW", Win64Args.from_regs(7, 0x0401, 0x11, 0x22, 0)) == .Some(1)
-            assert dispatch_export(mut st, "user32.dll", "GetDisplayConfigBufferSizes", Win64Args.from_regs(0, kind_va, len_va, 0, 0)) == .Some(50)
+            assert dispatch_export(mut st, "user32.dll", "GetDisplayConfigBufferSizes", Win64Args.from_regs(0, kind_va, len_va, 0, 0)) == .Some(ERROR_INVALID_PARAMETER.to_u64())
+            assert dispatch_export(mut st, "user32.dll", "GetDisplayConfigBufferSizes", Win64Args.from_regs(QDC_ONLY_ACTIVE_PATHS.to_u64(), kind_va, len_va, 0, 0)) == .Some(0)
             assert dispatch_export(mut st, "advapi32.dll", "CredReadW", Win64Args.default()) == .Some(0)
             assert dispatch_export(mut st, "user32.dll", "DialogBoxParamW", Win64Args.default()) == .Some(std.u64.MAX)
             let gui_va = page + 0x400u64

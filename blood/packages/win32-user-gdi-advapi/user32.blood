@@ -73,6 +73,19 @@ pub const DEFAULT_MOUSE_HOVER_WIDTH_PX: u32 = 4
 
 /// First string/class atom allocated by `RegisterClassW` (`MAXINTATOM`).
 pub const ATOM_BASE: u16 = 0xC000
+/// Predefined integer atoms for standard Windows system window classes.
+pub const ATOM_MENU: u16 = 32768
+pub const ATOM_DIALOG: u16 = 32770
+pub const ATOM_SWITCHER: u16 = 32771
+/// Standard Win32 window class style flags (`CS_*`).
+pub const CS_VREDRAW: u32 = 0x0001
+pub const CS_HREDRAW: u32 = 0x0002
+pub const CS_DBLCLKS: u32 = 0x0008
+pub const CS_PARENTDC: u32 = 0x0080
+pub const CS_SAVEBITS: u32 = 0x0800
+pub const CS_GLOBALCLASS: u32 = 0x4000
+/// Number of standard system window classes pre-registered in `User32State.new()`.
+pub const BUILTIN_SYSTEM_CLASS_COUNT: u64 = 13
 /// Number of distinct `u16` string/class atoms in `0xC000..=0xFFFF`.
 pub const ATOM_CAPACITY: u32 = 0x4000
 /// Maximum Win32 `WNDCLASSW.lpszClassName` length in UTF-16 code units (excluding NUL).
@@ -292,6 +305,7 @@ pub struct WindowClassRecord {
     pub h_cursor: u64
     pub hbr_background: u64
     pub window_count: u64
+    pub is_system: bool = false
 }
 
 /// Metadata for one live headless Win32 window.
@@ -325,9 +339,60 @@ pub struct User32State {
     priv queues: Map<u64, Vec<Msg>>
 }
 
-/// Create an empty `User32State`.
+priv fn register_builtin_system_class(
+    mut state: User32State,
+    atom_override: Option<u16>,
+    name: str,
+    style: u32,
+    cb_wnd_extra: u32,
+    hbr_background: u64,
+) {
+    let atom = match atom_override {
+        .Some(a) => a
+        .None => match alloc_class_atom(mut state) {
+            .Some(a) => a
+            .None => return
+        }
+    }
+    let lower_name = ascii_lower(name)
+    let rec = WindowClassRecord {
+        atom
+        name: name.clone()
+        lower_name: lower_name.clone()
+        style: style | CS_GLOBALCLASS
+        wndproc_va: 0u64
+        cb_cls_extra: 0u32
+        cb_wnd_extra
+        h_instance: 0u64
+        h_icon: 0u64
+        h_cursor: 0u64
+        hbr_background
+        window_count: 0u64
+        is_system: true
+    }
+    state.atoms_by_lower_name.insert(move lower_name, atom)
+    state.classes_by_atom.insert(atom, move rec)
+}
+
+priv fn register_builtin_system_classes(mut state: User32State) {
+    register_builtin_system_class(mut state, .Some(ATOM_MENU), "#32768", CS_DBLCLKS | CS_SAVEBITS, 0u32, 0u64)
+    register_builtin_system_class(mut state, .Some(ATOM_DIALOG), "#32770", CS_DBLCLKS | CS_SAVEBITS, 30u32, 0u64)
+    register_builtin_system_class(mut state, .Some(ATOM_SWITCHER), "#32771", CS_SAVEBITS | CS_HREDRAW | CS_VREDRAW, 0u32, 0u64)
+    register_builtin_system_class(mut state, .None, "Button", CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW | CS_PARENTDC, 8u32, 0u64)
+    register_builtin_system_class(mut state, .None, "Edit", CS_DBLCLKS | CS_PARENTDC, 0u32, 0u64)
+    register_builtin_system_class(mut state, .None, "Static", CS_DBLCLKS | CS_PARENTDC, 0u32, 0u64)
+    register_builtin_system_class(mut state, .None, "ListBox", CS_DBLCLKS | CS_PARENTDC, 0u32, 0u64)
+    register_builtin_system_class(mut state, .None, "ComboBox", CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW | CS_PARENTDC, 0u32, 0u64)
+    register_builtin_system_class(mut state, .None, "ScrollBar", CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW | CS_PARENTDC, 0u32, 0u64)
+    register_builtin_system_class(mut state, .None, "ComboLBox", CS_DBLCLKS | CS_SAVEBITS, 8u32, 0u64)
+    register_builtin_system_class(mut state, .None, "MDIClient", 0u32, 16u32, 13u64)
+    register_builtin_system_class(mut state, .None, "Message", 0u32, 0u32, 0u64)
+    register_builtin_system_class(mut state, .None, "IME", 0u32, 16u32, 0u64)
+}
+
+/// Create a `User32State` pre-populated with standard Windows system window classes.
 pub fn User32State.new() -> User32State {
-    User32State {
+    let state = User32State {
         next_atom_offset: 0u32
         classes_by_atom: Map.new()
         atoms_by_lower_name: Map.new()
@@ -335,6 +400,8 @@ pub fn User32State.new() -> User32State {
         live_hwnds: Vec.new()
         queues: Map.new()
     }
+    register_builtin_system_classes(mut state)
+    state
 }
 
 /// Return `true` iff `h` carries the syntactic `HWND_HANDLE_TAG` bit pattern.
@@ -756,12 +823,16 @@ pub fn unregister_class_w(
             return WIN32_FALSE
         }
     }
-    let has_windows = match state.classes_by_atom.get_view(atom) {
-        .Some(rec) => rec.window_count > 0
+    let (is_sys, has_windows) = match state.classes_by_atom.get_view(atom) {
+        .Some(rec) => (rec.is_system, rec.window_count > 0)
         .None => {
             set_last_error(ERROR_CLASS_DOES_NOT_EXIST)
             return WIN32_FALSE
         }
+    }
+    if is_sys {
+        set_last_error(ERROR_CLASS_DOES_NOT_EXIST)
+        return WIN32_FALSE
     }
     if has_windows {
         set_last_error(ERROR_CLASS_HAS_WINDOWS)

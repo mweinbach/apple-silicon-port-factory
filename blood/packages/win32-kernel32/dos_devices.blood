@@ -1,0 +1,368 @@
+/// Clean-room MIT/Apache-2.0 multi-mount DOS device mapping table and
+/// `QueryDosDevice{A,W}` implementation for `win32_kernel32`.
+///
+/// Maps `C:` to `\Device\HarddiskVolume1` and additional mounted drive letters
+/// (in ascending ASCII order) to `\Device\HarddiskVolume2`, `3`, ..., while
+/// honoring explicit entries registered via `Kernel32State.set_dos_device`
+/// (e.g. `DefineDosDevice`) and removals via `Kernel32State.remove_dos_device`.
+/// Based strictly on public Microsoft Learn Win32 `QueryDosDevice` contracts.
+namespace win32_kernel32
+
+priv const DOS_DEVICE_C_NAME: str = "C:"
+priv const DOS_DEVICE_C_TARGET: str = "\\Device\\HarddiskVolume1"
+priv const DOS_VOLUME_PREFIX: str = "\\Device\\HarddiskVolume"
+
+priv fn dos_ascii_upper_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+priv fn dos_is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn dos_ascii_upper(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        out.push_byte(dos_ascii_upper_byte(s.byte(i)))
+    }
+    match (try std.bytes.Bytes.into_str(move out)) {
+        .Ok(u) => u
+        .Err(_) => s.clone()
+    }
+}
+
+priv fn dos_drive_name(letter: u8) -> str {
+    let up = dos_ascii_upper_byte(letter)
+    let out = std.bytes.Bytes.with_capacity(2u64)
+    out.push_byte(up)
+    out.push_byte(':')
+    match (try std.bytes.Bytes.into_str(move out)) {
+        .Ok(s) => s
+        .Err(_) => DOS_DEVICE_C_NAME.clone()
+    }
+}
+
+priv fn dos_volume_target(index: u64) -> str {
+    let s = DOS_VOLUME_PREFIX.clone()
+    std.text.push_u64(mut s, index)
+    s
+}
+
+priv fn dos_display_name(raw: str) -> str {
+    if raw.len() == 2u64 && dos_is_ascii_alpha(raw.byte(0u64)) && raw.byte(1u64) == ':' {
+        dos_drive_name(raw.byte(0u64))
+    } else {
+        raw.clone()
+    }
+}
+
+priv fn dos_str_lt(a: str, b: str) -> bool {
+    let na = a.len()
+    let nb = b.len()
+    let lim = if na < nb { na } else { nb }
+    for i in 0u64..lim {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba != bb {
+            return ba < bb
+        }
+    }
+    na < nb
+}
+
+priv fn dos_sort_strings(mut xs: Vec<str>) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && dos_str_lt(xs[j], xs[j - 1u64]) {
+            let prev = xs[j - 1u64].clone()
+            let cur = xs[j].clone()
+            xs[j - 1u64] = move cur
+            xs[j] = move prev
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Extract distinct uppercased drive letters mounted in `vfs`, returning
+/// `(drive_name, nt_volume_target)` pairs with `C:` assigned volume `1` and all
+/// other mounted drive letters assigned `2, 3, ...` in ascending alphabetical order.
+priv fn collect_vfs_drive_targets(vfs: win32_rt_base.Vfs) -> Vec<(str, str)> {
+    let seen: [bool; 26] = [false; 26]
+    let any = false
+    for m in vfs.mounts() {
+        if m.key_upper.len() >= 2u64
+            && dos_is_ascii_alpha(m.key_upper.byte(0u64))
+            && m.key_upper.byte(1u64) == ':'
+        {
+            let idx = (dos_ascii_upper_byte(m.key_upper.byte(0u64)) - 'A').to_u64()
+            if idx < 26u64 {
+                seen[idx] = true
+                any = true
+            }
+        }
+    }
+    let c_idx: u64 = 2u64
+    if !any {
+        seen[c_idx] = true
+    }
+    let out: Vec<(str, str)> = Vec.new()
+    if seen[c_idx] {
+        out.push((DOS_DEVICE_C_NAME.clone(), DOS_DEVICE_C_TARGET.clone()))
+    }
+    let next_vol: u64 = 2u64
+    for i in 0u64..26u64 {
+        if i != c_idx && seen[i] {
+            let letter: u8 = 65u8 + i.to_u8()
+            out.push((dos_drive_name(letter), dos_volume_target(next_vol)))
+            next_vol += 1u64
+        }
+    }
+    out
+}
+
+/// Register or replace a DOS device mapping (e.g. from `DefineDosDevice`).
+/// Lookup is ASCII case-insensitive; invalid empty names or names ending with
+/// `'\\'` are ignored.
+pub fn Kernel32State.set_dos_device(mut state: Kernel32State, name: str, target: str) {
+    if name.is_empty() || name.ends_with("\\") {
+        return
+    }
+    let key = dos_ascii_upper(name)
+    let disp = dos_display_name(name)
+    let _ = state.dos_removed.remove(key)
+    let _ = state.dos_vfs_drives.remove(key)
+    state.dos_device_display.insert(key.clone(), move disp)
+    state.dos_devices.insert(move key, target.clone())
+}
+
+/// Remove a DOS device mapping by ASCII case-insensitive `name`. Returns `true`
+/// if an explicit, synced, or default `C:` entry was removed.
+pub fn Kernel32State.remove_dos_device(mut state: Kernel32State, name: str) -> bool {
+    if name.is_empty() || name.ends_with("\\") {
+        return false
+    }
+    let key = dos_ascii_upper(name)
+    let existed = state.dos_devices.remove(key).is_some()
+    let _ = state.dos_device_display.remove(key)
+    let was_vfs = state.dos_vfs_drives.remove(key)
+    let was_default_c = key == DOS_DEVICE_C_NAME && !state.dos_removed.contains(key)
+    let _ = state.dos_removed.insert(move key)
+    existed || was_vfs || was_default_c
+}
+
+/// Synchronize mounted drive letters from `vfs` into `state`'s DOS device table
+/// (`C:` -> `\Device\HarddiskVolume1`, extra mounts -> `HarddiskVolume2`, ...).
+/// Preserves custom entries added via `set_dos_device` and drops previously
+/// synced drive entries that are no longer mounted.
+pub fn Kernel32State.sync_vfs_mounts(mut state: Kernel32State, vfs: win32_rt_base.Vfs) {
+    let old_keys = state.dos_vfs_drives.items_view()
+    let to_drop: Vec<str> = Vec.with_capacity(old_keys.len())
+    for k in old_keys {
+        to_drop.push(k.clone())
+    }
+    for k in to_drop {
+        let _ = state.dos_vfs_drives.remove(k)
+        let _ = state.dos_devices.remove(k)
+        let _ = state.dos_device_display.remove(k)
+    }
+    let pairs = collect_vfs_drive_targets(vfs)
+    for pair in pairs {
+        let key = pair.0.clone()
+        let target = pair.1.clone()
+        if state.dos_removed.contains(key) {
+            continue
+        }
+        // Keep any explicit `set_dos_device` override on the same drive letter.
+        if state.dos_devices.contains_str(key) {
+            continue
+        }
+        let _ = state.dos_vfs_drives.insert(key.clone())
+        state.dos_device_display.insert(key.clone(), key.clone())
+        state.dos_devices.insert(move key, move target)
+    }
+}
+
+/// Look up an explicit or synced DOS device target by ASCII case-insensitive `name`.
+pub fn Kernel32State.dos_device_target(state: Kernel32State, name: str) -> Option<str> {
+    if name.is_empty() || name.ends_with("\\") {
+        return .None
+    }
+    let key = dos_ascii_upper(name)
+    state.dos_devices.get_cloned_str(key)
+}
+
+priv fn build_effective_dos_devices(
+    state: Kernel32State,
+    vfs: win32_rt_base.Vfs,
+) -> (Map<str, str>, Map<str, str>) {
+    let targets: Map<str, str> = Map.new()
+    let displays: Map<str, str> = Map.new()
+    for pair in collect_vfs_drive_targets(vfs) {
+        let key = pair.0.clone()
+        if state.dos_removed.contains(key) {
+            continue
+        }
+        displays.insert(key.clone(), key.clone())
+        targets.insert(move key, pair.1.clone())
+    }
+    for k in state.dos_devices.keys() {
+        if state.dos_devices.get_cloned_str(k) is .Some(val) {
+            let disp = state.dos_device_display.get_cloned_str(k) ?? k.clone()
+            displays.insert(k.clone(), move disp)
+            targets.insert(k.clone(), move val)
+        }
+    }
+    (move targets, move displays)
+}
+
+priv fn write_dos_multi_sz(
+    entries: [str],
+    lp_target_path: u64,
+    ucch_max: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    // Each string ends with a NUL unit, plus one final trailing NUL terminator.
+    let required: u64 = 1u64
+    for entry in entries {
+        let n_units = if wide { win32_rt_base.utf16_code_unit_len(entry) } else { entry.len() }
+        let .Some(r1) = checked_add64(required, n_units) else {
+            set_last_error_raw(ERROR_INSUFFICIENT_BUFFER)
+            return 0u32
+        }
+        let .Some(r2) = checked_add64(r1, 1u64) else {
+            set_last_error_raw(ERROR_INSUFFICIENT_BUFFER)
+            return 0u32
+        }
+        required = r2
+    }
+    if required > std.u32.MAX_U64 || ucch_max.to_u64() < required {
+        set_last_error_raw(ERROR_INSUFFICIENT_BUFFER)
+        return 0u32
+    }
+    if lp_target_path == 0u64 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let out = if wide {
+        let b = std.bytes.Bytes.with_capacity(required * 2u64)
+        for entry in entries {
+            let enc = win32_rt_base.utf8_to_utf16le_z(entry)
+            b.push_bytes(enc.view_of())
+        }
+        b.push_u16_le(0u16)
+        move b
+    } else {
+        let b = std.bytes.Bytes.with_capacity(required)
+        for entry in entries {
+            b.push_str(entry)
+            b.push_byte(0u8)
+        }
+        b.push_byte(0u8)
+        move b
+    }
+    if !guest_write_bytes(lp_target_path, out.view_of()) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0u32
+    }
+    required.to_u32()
+}
+
+priv fn read_dos_device_query_name(
+    lp_device_name: u64,
+    wide: bool,
+) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    let name = if wide {
+        let .Some(s) = read_guest_wstr(lp_device_name, ERROR_INVALID_PARAMETER) else { return .None }
+        s
+    } else {
+        let .Some(s) = read_guest_cstr(lp_device_name, ERROR_INVALID_PARAMETER) else { return .None }
+        s
+    }
+    if name.is_empty() {
+        set_last_error_raw(ERROR_FILE_NOT_FOUND)
+        return .None
+    }
+    if name.ends_with("\\") {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return .None
+    }
+    .Some(name)
+}
+
+priv fn query_dos_device_default(
+    lp_device_name: u64,
+    lp_target_path: u64,
+    ucch_max: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if lp_device_name == 0u64 {
+        let entries: Vec<str> = [DOS_DEVICE_C_NAME.clone()]
+        return write_dos_multi_sz(entries.view_of(), lp_target_path, ucch_max, wide)
+    }
+    let .Some(name) = read_dos_device_query_name(lp_device_name, wide) else { return 0u32 }
+    if !win32_rt_base.ascii_eq_ignore_case(name, DOS_DEVICE_C_NAME) {
+        set_last_error_raw(ERROR_FILE_NOT_FOUND)
+        return 0u32
+    }
+    let entries: Vec<str> = [DOS_DEVICE_C_TARGET.clone()]
+    write_dos_multi_sz(entries.view_of(), lp_target_path, ucch_max, wide)
+}
+
+priv fn query_dos_device_state_impl(
+    state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    lp_device_name: u64,
+    lp_target_path: u64,
+    ucch_max: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let (targets, displays) = build_effective_dos_devices(state, nt.vfs)
+    if lp_device_name == 0u64 {
+        let sorted_keys = targets.keys()
+        dos_sort_strings(mut sorted_keys)
+        let names: Vec<str> = Vec.with_capacity(sorted_keys.len())
+        for k in sorted_keys {
+            let disp = displays.get_cloned_str(k) ?? k.clone()
+            names.push(move disp)
+        }
+        return write_dos_multi_sz(names.view_of(), lp_target_path, ucch_max, wide)
+    }
+    let .Some(name) = read_dos_device_query_name(lp_device_name, wide) else { return 0u32 }
+    let key = dos_ascii_upper(name)
+    let .Some(target) = targets.get_cloned_str(key) else {
+        set_last_error_raw(ERROR_FILE_NOT_FOUND)
+        return 0u32
+    }
+    let entries: Vec<str> = [move target]
+    write_dos_multi_sz(entries.view_of(), lp_target_path, ucch_max, wide)
+}
+
+/// Multi-mount `QueryDosDeviceA(lpDeviceName, lpTargetPath, ucchMax)` honoring
+/// `nt.vfs` mounted drive letters plus `Kernel32State.{set,remove}_dos_device`
+/// and `sync_vfs_mounts`.
+pub fn query_dos_device_a_with_state(
+    state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    lp_device_name: u64,
+    lp_target_path: u64,
+    ucch_max: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    query_dos_device_state_impl(state, nt, lp_device_name, lp_target_path, ucch_max, false)
+}
+
+/// Multi-mount `QueryDosDeviceW(lpDeviceName, lpTargetPath, ucchMax)` honoring
+/// `nt.vfs` mounted drive letters plus `Kernel32State.{set,remove}_dos_device`
+/// and `sync_vfs_mounts`.
+pub fn query_dos_device_w_with_state(
+    state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    lp_device_name: u64,
+    lp_target_path: u64,
+    ucch_max: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    query_dos_device_state_impl(state, nt, lp_device_name, lp_target_path, ucch_max, true)
+}

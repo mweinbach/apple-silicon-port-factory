@@ -144,6 +144,7 @@ pub struct Gdi32State {
     priv hwnd_backbuf: Map<u64, u64>
     priv bitmaps: win32_rt_base.HandleTable<BitmapObj>
     priv dib_mappings: Map<u64, (u64, u64)>
+    priv external_surfaces: Map<u64, (u64, u64, u64)>
     priv dib_top_down: Set<u64>
     priv pens: win32_rt_base.HandleTable<PenObj>
     priv brushes: win32_rt_base.HandleTable<BrushObj>
@@ -159,6 +160,7 @@ pub fn Gdi32State.new() -> Gdi32State {
         hwnd_backbuf: Map.new()
         bitmaps: win32_rt_base.HandleTable.new()
         dib_mappings: Map.new()
+        external_surfaces: Map.new()
         dib_top_down: Set.new()
         pens: win32_rt_base.HandleTable.new()
         brushes: win32_rt_base.HandleTable.new()
@@ -178,6 +180,7 @@ pub fn Gdi32State.destroy(mut state: Gdi32State) needs { port_guest_mem.GuestMem
             let _ = (try port_guest_mem.vm_free(va, len)).is_ok()
         }
     }
+    state.external_surfaces.clear()
 }
 
 /// Return `true` iff `h` carries the syntactic `HDC_HANDLE_TAG` bit pattern.
@@ -426,6 +429,7 @@ pub fn delete_object(mut state: Gdi32State, ho: u64) -> i32 {
         return match (try state.bitmaps.close(raw)) {
             .Ok(_) => {
                 let _ = state.dib_top_down.remove(ho)
+                let _ = state.external_surfaces.remove(ho)
                 WIN32_TRUE
             }
             .Err(_) => WIN32_FALSE
@@ -902,11 +906,8 @@ pub fn get_object_gdi(
             .None => .None
         }
         let .Some((w, ht, bpp)) = meta else { return 0i32 }
-        let dib_va: u64 = match state.dib_mappings.lookup(h) {
-            .Some((va, _)) => va
-            .None => 0u64
-        }
-        let stride = if dib_va != 0u64 { row_stride_32(w, bpp) } else { row_stride_16(w, bpp) }
+        let (dib_va, _, ext_stride, is_top_down) = resolve_bitmap_backing(state, h)
+        let stride = if ext_stride != 0u64 { ext_stride } else if dib_va != 0u64 { row_stride_32(w, bpp) } else { row_stride_16(w, bpp) }
         let want_ds = dib_va != 0u64 && cb >= 104i32
         let need: u64 = if want_ds { 104u64 } else { 32u64 }
         if pv_va == 0u64 {
@@ -924,7 +925,7 @@ pub fn get_object_gdi(
         let _ = guest_write_u16(pv_va + 18u64, bpp)
         let _ = guest_write_u64(pv_va + 24u64, dib_va)
         if want_ds {
-            let signed_h = if state.dib_top_down.contains(h) { (0i32 - ht.cast_signed()).cast_unsigned() } else { ht }
+            let signed_h = if is_top_down { (0i32 - ht.cast_signed()).cast_unsigned() } else { ht }
             let _ = guest_write_u32(pv_va + 32u64, 40u32) // dsBmih.biSize
             let _ = guest_write_u32(pv_va + 36u64, w)
             let _ = guest_write_u32(pv_va + 40u64, signed_h)
@@ -986,6 +987,7 @@ priv struct SurfaceDesc {
     top_down: bool
     dib_va: u64
     dib_len: u64
+    stride_bytes: u64
 }
 
 priv fn resolve_dc_surface(state: Gdi32State, hdc: u64) -> Option<SurfaceDesc> {
@@ -999,9 +1001,8 @@ priv fn resolve_bitmap_surface(state: Gdi32State, hbm: u64) -> Option<SurfaceDes
     let .Some(raw) = untag_handle(hbm, HBITMAP_HANDLE_TAG) else { return .None }
     let .Some(bmp) = state.bitmaps.get(raw) else { return .None }
     if bmp.width == 0u32 || bmp.height == 0u32 { return .None }
-    let (dib_va, dib_len) = state.dib_mappings.get_cloned(hbm) ?? (0u64, 0u64)
-    let top_down = if dib_va != 0u64 { state.dib_top_down.contains(hbm) } else { true }
-    .Some(SurfaceDesc { hbm, raw, width: bmp.width, height: bmp.height, bpp: bmp.bpp, top_down, dib_va, dib_len })
+    let (dib_va, dib_len, stride_bytes, top_down) = resolve_bitmap_backing(state, hbm)
+    .Some(SurfaceDesc { hbm, raw, width: bmp.width, height: bmp.height, bpp: bmp.bpp, top_down, dib_va, dib_len, stride_bytes })
 }
 
 priv fn read_surface_row_bgra(
@@ -1015,7 +1016,7 @@ priv fn read_surface_row_bgra(
     }
     let src_y = if surf.top_down { y.to_u64() } else { (surf.height - 1u32 - y).to_u64() }
     let bpp_b = (surf.bpp / 8u16).to_u64()
-    let stride = if surf.dib_va != 0u64 { row_stride_32(surf.width, surf.bpp) } else { row_stride_16(surf.width, surf.bpp) }
+    let stride = if surf.stride_bytes != 0u64 { surf.stride_bytes } else if surf.dib_va != 0u64 { row_stride_32(surf.width, surf.bpp) } else { row_stride_16(surf.width, surf.bpp) }
     let row_raw: Vec<u8> = Vec.with_capacity(w * bpp_b)
     for _ in 0u64..(w * bpp_b) { row_raw.push(0u8) }
     if surf.dib_va != 0u64 {
@@ -1057,7 +1058,7 @@ priv fn write_surface_row_span_bgra(
     }
     let dst_y = if surf.top_down { y.to_u64() } else { (surf.height - 1u32 - y).to_u64() }
     let bpp_b = (surf.bpp / 8u16).to_u64()
-    let stride = if surf.dib_va != 0u64 { row_stride_32(surf.width, surf.bpp) } else { row_stride_16(surf.width, surf.bpp) }
+    let stride = if surf.stride_bytes != 0u64 { surf.stride_bytes } else if surf.dib_va != 0u64 { row_stride_32(surf.width, surf.bpp) } else { row_stride_16(surf.width, surf.bpp) }
     let off = dst_y * stride + x0.to_u64() * bpp_b
     let packed: Vec<u8> = Vec.with_capacity(count * bpp_b)
     if surf.bpp == 32u16 {

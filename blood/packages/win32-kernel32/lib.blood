@@ -355,6 +355,19 @@ pub bundle Kernel32HooksDefault = {
     ModuleInfoHooks.Unavailable,
 }
 
+/// Additive optional hook services for IOCP external handles and opt-in child
+/// process spawning (kept separate from `Kernel32Hooks` for backward compatibility).
+pub bundle Kernel32ExtHooks = {
+    IocpExternalHandleHook,
+    ProcessSpawnHook,
+}
+
+/// Combined default fail-closed layers matching `Kernel32ExtHooks`.
+pub bundle Kernel32ExtHooksDefault = {
+    IocpExternalHandleHook.None,
+    ProcessSpawnHook.Denied,
+}
+
 // ---------------------------------------------------------------------------
 // Call outcomes
 // ---------------------------------------------------------------------------
@@ -640,8 +653,18 @@ pub struct Kernel32State {
     priv pipes: Map<u64, PipeChannel>
     /// Live refcounted IOCP ring VAs keyed by `iocp_id`.
     priv iocp_rings: Map<u64, u64>
-    /// File/pipe handle -> `(iocp_id, completion_key)` associations.
+    /// File/pipe/external handle -> `(iocp_id, completion_key)` associations.
     priv iocp_assoc: Map<u64, (u64, u64)>
+    /// Per-handle `SetFileCompletionNotificationModes` flags (`FILE_SKIP_*`).
+    priv file_completion_modes: Map<u64, u8>
+    /// DOS device mappings (`UPPER_NAME -> NT target`) from `sync_vfs_mounts` / `set_dos_device`.
+    priv dos_devices: Map<str, str>
+    /// Preserved display casing for `dos_devices` keys (`UPPER_NAME -> display`).
+    priv dos_device_display: Map<str, str>
+    /// Uppercased drive keys currently managed by `sync_vfs_mounts`.
+    priv dos_vfs_drives: Set<str>
+    /// Uppercased DOS device keys explicitly removed via `remove_dos_device`.
+    priv dos_removed: Set<str>
     /// Named job object handles (`name -> tagged handle`).
     priv named_jobs: Map<str, u64>
     /// Live job objects keyed by `job_id`.
@@ -744,6 +767,11 @@ pub fn Kernel32State.new(move config: Kernel32Config) -> Kernel32State {
         pipes: Map.new()
         iocp_rings: Map.new()
         iocp_assoc: Map.new()
+        file_completion_modes: Map.new()
+        dos_devices: Map.new()
+        dos_device_display: Map.new()
+        dos_vfs_drives: Set.new()
+        dos_removed: Set.new()
         named_jobs: Map.new()
         jobs: Map.new()
         snapshots: Map.new()
@@ -901,6 +929,10 @@ pub fn Kernel32State.destroy(
     state.global_handles = win32_rt_base.HandleTable.new()
     state.find_handles = win32_rt_base.HandleTable.new()
     destroy_k32_ext_handles(mut state)
+    state.dos_devices.clear()
+    state.dos_device_display.clear()
+    state.dos_vfs_drives.clear()
+    state.dos_removed.clear()
     destroy_fibers(mut state)
     state.snapshot_modules.clear()
     state.snapshot_threads.clear()

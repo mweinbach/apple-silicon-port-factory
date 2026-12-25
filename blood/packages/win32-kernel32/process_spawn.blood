@@ -1,0 +1,441 @@
+/// Clean-room MIT/Apache-2.0 opt-in `CreateProcess{A,W}` spawn hook for
+/// `win32_kernel32` (keeps `caps: []` — zero `.Process` authority inside this
+/// package).
+///
+/// The default `ProcessSpawnHook.Denied` layer returns `ERROR_NOT_SUPPORTED`
+/// after pointer and string validation, matching headless/sandboxed behavior.
+/// Embedding runners may provide a policy-gated layer implementing sanitized
+/// self-re-exec (clearing host env and passing guest state via `PORT_CHILD_*`).
+namespace win32_kernel32
+
+/// `CreateProcess` creation flag: `lpEnvironment` is a UTF-16LE block.
+pub const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400
+/// `CreateProcess` creation flag: `lpStartupInfo` is `STARTUPINFOEX`.
+pub const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000
+
+priv const MAX_ENV_BLOCK_UNITS: u64 = 65_536
+priv const MAX_ENV_BLOCK_ENTRIES: u64 = 4_096
+
+/// Validated guest `CreateProcess{A,W}` parameters passed to `ProcessSpawnHook`.
+@derive(Eq, Show)
+pub struct ProcessSpawnRequest {
+    pub exe_win: str
+    pub cmdline: str
+    pub cwd: Option<str>
+    pub flags: u32
+    pub inherit_handles: bool
+    pub env_block: Option<Vec<(str, str)>>
+}
+
+/// Child process/thread identity returned by `ProcessSpawnHook.spawn`.
+@derive(Copy, Eq, Show)
+pub struct ChildProcessInfo {
+    pub pid: u32
+    pub tid: u32
+    pub host_handle_id: u64
+}
+
+/// Win32 error code wrapper returned by `ProcessSpawnHook.spawn`.
+@derive(Copy, Eq, Show)
+pub struct Win32Err {
+    pub code: u32
+}
+
+/// Opt-in host process-spawn hook invoked by `CreateProcess{A,W}` after all
+/// pointer, `STARTUPINFO`, string, and environment-block validations succeed.
+pub shareable service ProcessSpawnHook default ProcessSpawnHook.Denied {
+    fn spawn(req: ProcessSpawnRequest) -> Result<ChildProcessInfo, Win32Err>
+}
+
+/// Default fail-closed `ProcessSpawnHook` denying every spawn with
+/// `ERROR_NOT_SUPPORTED` (`50`).
+pub layer ProcessSpawnHook.Denied: ProcessSpawnHook {
+    fn spawn(_req: ProcessSpawnRequest) -> Result<ChildProcessInfo, Win32Err> {
+        .Err(Win32Err { code: ERROR_NOT_SUPPORTED })
+    }
+}
+
+/// Return the `ChildProcessInfo` backing a spawned child-process handle, or `.None`.
+pub fn Kernel32State.child_process_info(state: Kernel32State, h: u64) -> Option<ChildProcessInfo> {
+    let .Some(raw) = untag_k32_ext_handle(h) else { return .None }
+    match state.k32_handles.get(raw) {
+        .Some(.ChildProcess(info)) => .Some(info)
+        _ => .None
+    }
+}
+
+/// Return the `ChildProcessInfo` backing a spawned child-thread handle, or `.None`.
+pub fn Kernel32State.child_thread_info(state: Kernel32State, h: u64) -> Option<ChildProcessInfo> {
+    let .Some(raw) = untag_k32_ext_handle(h) else { return .None }
+    match state.k32_handles.get(raw) {
+        .Some(.ChildThread(info)) => .Some(info)
+        _ => .None
+    }
+}
+
+priv fn split_env_entry(entry: str) -> Option<(str, str)> {
+    if entry.is_empty() {
+        return .None
+    }
+    // Preserve leading `'='` (Windows per-drive current directory entries such as `=C:=...`).
+    let start: u64 = if entry.byte(0u64) == '=' { 1u64 } else { 0u64 }
+    let n = entry.len()
+    let eq = start
+    while eq < n && entry.byte(eq) != '=' {
+        eq += 1u64
+    }
+    if eq >= n || eq == 0u64 {
+        return .None
+    }
+    .Some((entry[0u64..eq].clone(), entry[(eq + 1u64)..n].clone()))
+}
+
+priv fn read_guest_env_block(
+    env_va: u64,
+    unicode: bool,
+) -> Option<Vec<(str, str)>> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<(str, str)> = Vec.new()
+    let cur = env_va
+    let consumed: u64 = 0u64
+    let step: u64 = if unicode { 2u64 } else { 1u64 }
+    while consumed < MAX_ENV_BLOCK_UNITS {
+        let entry = if unicode {
+            let .Some(u0) = guest_read_u16(cur) else {
+                set_last_error_raw(ERROR_NOACCESS)
+                return .None
+            }
+            if u0 == 0u16 {
+                return .Some(move out)
+            }
+            let raw: Vec<u8> = Vec.new()
+            while consumed < MAX_ENV_BLOCK_UNITS {
+                let .Some(u) = guest_read_u16(cur) else {
+                    set_last_error_raw(ERROR_NOACCESS)
+                    return .None
+                }
+                let .Some(next) = checked_add64(cur, step) else {
+                    set_last_error_raw(ERROR_NOACCESS)
+                    return .None
+                }
+                cur = next
+                consumed += 1u64
+                if u == 0u16 {
+                    break
+                }
+                raw.push((u & 0xFFu16).to_u8())
+                raw.push(((u >> 8u16) & 0xFFu16).to_u8())
+            }
+            match (try win32_rt_base.utf16le_to_utf8(raw.view_of())) {
+                .Ok(s) => s
+                .Err(e) => {
+                    set_last_error_raw(e.win32_code())
+                    return .None
+                }
+            }
+        } else {
+            let .Some(b0) = guest_read_u8(cur) else {
+                set_last_error_raw(ERROR_NOACCESS)
+                return .None
+            }
+            if b0 == 0u8 {
+                return .Some(move out)
+            }
+            let raw: Vec<u8> = Vec.new()
+            while consumed < MAX_ENV_BLOCK_UNITS {
+                let .Some(b) = guest_read_u8(cur) else {
+                    set_last_error_raw(ERROR_NOACCESS)
+                    return .None
+                }
+                let .Some(next) = checked_add64(cur, step) else {
+                    set_last_error_raw(ERROR_NOACCESS)
+                    return .None
+                }
+                cur = next
+                consumed += 1u64
+                if b == 0u8 {
+                    break
+                }
+                raw.push(b)
+            }
+            match (try std.text.from_utf8(raw)) {
+                .Ok(s) => s
+                .Err(_) => {
+                    set_last_error_raw(ERROR_INVALID_PARAMETER)
+                    return .None
+                }
+            }
+        }
+        if out.len() >= MAX_ENV_BLOCK_ENTRIES {
+            set_last_error_raw(ERROR_INVALID_PARAMETER)
+            return .None
+        }
+        if split_env_entry(entry) is .Some(pair) {
+            out.push(move pair)
+        }
+    }
+    set_last_error_raw(ERROR_INVALID_PARAMETER)
+    .None
+}
+
+priv fn first_cmdline_token(cmdline: str) -> str {
+    let n = cmdline.len()
+    let i: u64 = 0u64
+    while i < n && (cmdline.byte(i) == ' ' || cmdline.byte(i) == '\t') {
+        i += 1u64
+    }
+    if i >= n {
+        return ""
+    }
+    if cmdline.byte(i) == '"' {
+        let start = i + 1u64
+        let end = start
+        while end < n && cmdline.byte(end) != '"' {
+            end += 1u64
+        }
+        return cmdline[start..end].clone()
+    }
+    let start = i
+    let end = start
+    while end < n && cmdline.byte(end) != ' ' && cmdline.byte(end) != '\t' {
+        end += 1u64
+    }
+    cmdline[start..end].clone()
+}
+
+priv fn quote_if_whitespace(exe: str) -> str {
+    let has_ws = for i in 0u64..exe.len() {
+        let b = exe.byte(i)
+        if b == ' ' || b == '\t' {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_ws {
+        return exe.clone()
+    }
+    "\"$exe\""
+}
+
+priv fn parse_create_process_request(
+    app_name_va: u64,
+    cmd_line_va: u64,
+    inherit_handles: u32,
+    creation_flags: u32,
+    env_va: u64,
+    cwd_va: u64,
+    startup_info_va: u64,
+    proc_info_va: u64,
+    wide: bool,
+) -> Option<ProcessSpawnRequest> needs { port_guest_mem.GuestMemSys } {
+    if proc_info_va != 0u64 && checked_add64(proc_info_va, PROCESS_INFORMATION_SIZE).is_some() {
+        let _ = (try port_guest_mem.zero(proc_info_va, PROCESS_INFORMATION_SIZE)).is_ok()
+    }
+    if (app_name_va == 0u64 && cmd_line_va == 0u64) || startup_info_va == 0u64 || proc_info_va == 0u64 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return .None
+    }
+    if checked_add64(proc_info_va, PROCESS_INFORMATION_SIZE).is_none() {
+        set_last_error_raw(ERROR_NOACCESS)
+        return .None
+    }
+    let .Some(cb) = guest_read_u32(startup_info_va) else {
+        set_last_error_raw(ERROR_NOACCESS)
+        return .None
+    }
+    if cb < STARTUPINFOA_SIZE {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return .None
+    }
+    let app_name: str = ""
+    let has_app = false
+    if app_name_va != 0u64 {
+        let s_opt = if wide {
+            read_guest_wstr(app_name_va, ERROR_INVALID_PARAMETER)
+        } else {
+            read_guest_cstr(app_name_va, ERROR_INVALID_PARAMETER)
+        }
+        let .Some(s) = s_opt else { return .None }
+        if s.is_empty() {
+            set_last_error_raw(ERROR_PATH_NOT_FOUND)
+            return .None
+        }
+        app_name = move s
+        has_app = true
+    }
+    let cmd_raw: str = ""
+    let has_cmd = false
+    if cmd_line_va != 0u64 {
+        let s_opt = if wide {
+            read_guest_wstr(cmd_line_va, ERROR_INVALID_PARAMETER)
+        } else {
+            read_guest_cstr(cmd_line_va, ERROR_INVALID_PARAMETER)
+        }
+        let .Some(s) = s_opt else { return .None }
+        if !s.is_empty() {
+            cmd_raw = move s
+            has_cmd = true
+        }
+    }
+    if !has_app && !has_cmd {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return .None
+    }
+    let cwd: Option<str> = if cwd_va != 0u64 {
+        let s_opt = if wide {
+            read_guest_wstr(cwd_va, ERROR_INVALID_PARAMETER)
+        } else {
+            read_guest_cstr(cwd_va, ERROR_INVALID_PARAMETER)
+        }
+        let .Some(s) = s_opt else { return .None }
+        if s.is_empty() { .None } else { .Some(move s) }
+    } else {
+        .None
+    }
+    let env_block: Option<Vec<(str, str)>> = if env_va != 0u64 {
+        let unicode_env = (creation_flags & CREATE_UNICODE_ENVIRONMENT) != 0u32
+        let .Some(entries) = read_guest_env_block(env_va, unicode_env) else { return .None }
+        .Some(move entries)
+    } else {
+        .None
+    }
+    let exe_win = if has_app { app_name.clone() } else { first_cmdline_token(cmd_raw) }
+    let cmdline = if has_cmd { move cmd_raw } else { quote_if_whitespace(app_name) }
+    .Some(ProcessSpawnRequest {
+        exe_win: move exe_win
+        cmdline: move cmdline
+        cwd: move cwd
+        flags: creation_flags
+        inherit_handles: inherit_handles != 0u32
+        env_block: move env_block
+    })
+}
+
+priv fn create_process_ex_common(
+    mut state: Kernel32State,
+    app_name_va: u64,
+    cmd_line_va: u64,
+    proc_attrs_va: u64,
+    thread_attrs_va: u64,
+    inherit_handles: u32,
+    creation_flags: u32,
+    env_va: u64,
+    cwd_va: u64,
+    startup_info_va: u64,
+    proc_info_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, ProcessSpawnHook } {
+    let .Some(req) = parse_create_process_request(
+        app_name_va,
+        cmd_line_va,
+        inherit_handles,
+        creation_flags,
+        env_va,
+        cwd_va,
+        startup_info_va,
+        proc_info_va,
+        wide,
+    ) else { return 0u32 }
+    if state.destroyed {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    let info = match ProcessSpawnHook.spawn(req) {
+        .Ok(ci) => ci
+        .Err(err) => {
+            set_last_error_raw(if err.code == 0u32 { ERROR_GEN_FAILURE } else { err.code })
+            return 0u32
+        }
+    }
+    let proc_flags = if security_attrs_inherit(proc_attrs_va) { win32_rt_base.HANDLE_FLAG_INHERIT } else { 0u32 }
+    let thr_flags = if security_attrs_inherit(thread_attrs_va) { win32_rt_base.HANDLE_FLAG_INHERIT } else { 0u32 }
+    let raw_proc = match (try state.k32_handles.insert_with_flags(.Process, proc_flags, .ChildProcess(info))) {
+        .Ok(r) => r
+        .Err(e) => {
+            set_last_error_raw(e.win32_code())
+            return 0u32
+        }
+    }
+    let raw_thr = match (try state.k32_handles.insert_with_flags(.Thread, thr_flags, .ChildThread(info))) {
+        .Ok(r) => r
+        .Err(e) => {
+            let _ = (try state.k32_handles.close(raw_proc)).is_ok()
+            set_last_error_raw(e.win32_code())
+            return 0u32
+        }
+    }
+    let h_proc = tag_k32_ext_handle(raw_proc)
+    let h_thr = tag_k32_ext_handle(raw_thr)
+    let out: [u8; 24] = [0u8; 24]
+    std.bytes.store_u64_le_slice(mut out, 0u64, h_proc)
+    std.bytes.store_u64_le_slice(mut out, 8u64, h_thr)
+    std.bytes.store_u32_le_slice(mut out, 16u64, info.pid)
+    std.bytes.store_u32_le_slice(mut out, 20u64, info.tid)
+    if !guest_write_bytes(proc_info_va, out) {
+        let _ = (try state.k32_handles.close(raw_proc)).is_ok()
+        let _ = (try state.k32_handles.close(raw_thr)).is_ok()
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0u32
+    }
+    1u32
+}
+
+/// Full 10-argument `CreateProcessA` routed through `ProcessSpawnHook`.
+pub fn create_process_ex_a(
+    mut state: Kernel32State,
+    app_name_va: u64,
+    cmd_line_va: u64,
+    proc_attrs_va: u64,
+    thread_attrs_va: u64,
+    inherit_handles: u32,
+    creation_flags: u32,
+    env_va: u64,
+    cwd_va: u64,
+    startup_info_va: u64,
+    proc_info_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ProcessSpawnHook } {
+    create_process_ex_common(
+        mut state,
+        app_name_va,
+        cmd_line_va,
+        proc_attrs_va,
+        thread_attrs_va,
+        inherit_handles,
+        creation_flags,
+        env_va,
+        cwd_va,
+        startup_info_va,
+        proc_info_va,
+        false,
+    )
+}
+
+/// Full 10-argument `CreateProcessW` routed through `ProcessSpawnHook`.
+pub fn create_process_ex_w(
+    mut state: Kernel32State,
+    app_name_va: u64,
+    cmd_line_va: u64,
+    proc_attrs_va: u64,
+    thread_attrs_va: u64,
+    inherit_handles: u32,
+    creation_flags: u32,
+    env_va: u64,
+    cwd_va: u64,
+    startup_info_va: u64,
+    proc_info_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ProcessSpawnHook } {
+    create_process_ex_common(
+        mut state,
+        app_name_va,
+        cmd_line_va,
+        proc_attrs_va,
+        thread_attrs_va,
+        inherit_handles,
+        creation_flags,
+        env_va,
+        cwd_va,
+        startup_info_va,
+        proc_info_va,
+        true,
+    )
+}

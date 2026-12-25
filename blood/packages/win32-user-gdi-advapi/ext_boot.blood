@@ -320,6 +320,8 @@ pub struct UgaBootExt {
     priv next_clipboard_atom: u32
     priv creds: Map<str, StoredCredential>
     priv cred_allocs: Map<u64, u64>
+    priv ccd_adapter_luid: u64
+    priv dead_key_state: u32
 }
 
 pub fn UgaBootExt.new() -> UgaBootExt {
@@ -362,6 +364,8 @@ pub fn UgaBootExt.new() -> UgaBootExt {
         next_clipboard_atom: ATOM_BASE.to_u32()
         creds: Map.new()
         cred_allocs: Map.new()
+        ccd_adapter_luid: 0u64
+        dead_key_state: 0u32
     }
 }
 
@@ -596,7 +600,7 @@ priv fn dispatch_boot_export(
     mut state: UserGdiAdvapiState,
     symbol: str,
     args: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, GuestWndProc } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, GuestWndProc, KeyLayoutHook } {
     match symbol {
         "ShowCursor" => {
             if low_u32(args.rcx) != 0u32 {
@@ -858,9 +862,9 @@ priv fn dispatch_boot_export(
         "MapVirtualKeyA" | "MapVirtualKeyW" | "MapVirtualKeyExA" | "MapVirtualKeyExW" => {
             .Some(map_virtual_key_impl(low_u32(args.rcx), low_u32(args.rdx)))
         }
-        "ToUnicode" => .Some(to_unicode_impl(args))
-        "ToAscii" => .Some(to_ascii_impl(args))
-        "TranslateMessage" => .Some(translate_message_impl(mut state, args.rcx))
+        "ToUnicode" => .Some(to_unicode_with_hook(mut state, args))
+        "ToAscii" => .Some(to_ascii_with_hook(mut state, args))
+        "TranslateMessage" => .Some(translate_message_with_hook(mut state, args.rcx))
         "GetRawInputData" => .Some(get_raw_input_data_impl(state.ext, args))
         "GetRegisteredRawInputDevices" => {
             .Some(get_registered_raw_input_devices_impl(state.ext, args.rcx, args.rdx, low_u32(args.r8)))
@@ -1215,14 +1219,14 @@ priv fn dispatch_boot_export(
             set_last_error(ERROR_CALL_NOT_IMPLEMENTED_U32)
             .Some(std.u64.MAX)
         }
-        "GetDisplayConfigBufferSizes" => {
-            if args.rdx != 0u64 { let _ = guest_write_u32(args.rdx, 0u32) }
-            if args.r8 != 0u64 { let _ = guest_write_u32(args.r8, 0u32) }
-            .Some(ERROR_NOT_SUPPORTED_U32.to_u64())
-        }
-        "QueryDisplayConfig" | "DisplayConfigGetDeviceInfo" | "DisplayConfigSetDeviceInfo" => {
-            .Some(ERROR_NOT_SUPPORTED_U32.to_u64())
-        }
+        "GetDisplayConfigBufferSizes" => .Some(get_display_config_buffer_sizes(
+            state, low_u32(args.rcx), args.rdx, args.r8,
+        ).to_u64())
+        "QueryDisplayConfig" => .Some(query_display_config(
+            state, low_u32(args.rcx), args.rdx, args.r8, args.r9, args.arg_u64(4), args.arg_u64(5),
+        ).to_u64())
+        "DisplayConfigGetDeviceInfo" => .Some(display_config_get_device_info(state, args.rcx).to_u64())
+        "DisplayConfigSetDeviceInfo" => .Some(display_config_set_device_info(args.rcx).to_u64())
         "CredReadW" => .Some(i32_to_rax(cred_read_w(mut state.ext, args.rcx, low_u32(args.rdx), low_u32(args.r8), args.r9)))
         "CredDeleteW" => .Some(i32_to_rax(cred_delete_w(mut state.ext, args.rcx, low_u32(args.rdx), low_u32(args.r8))))
         "CredWriteW" => .Some(i32_to_rax(cred_write_w(mut state.ext, args.rcx, low_u32(args.rdx))))
@@ -1372,7 +1376,7 @@ priv fn dispatch_boot_export_for_dll(
     dll: str,
     symbol: str,
     args: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, GuestWndProc } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, GuestWndProc, KeyLayoutHook } {
     for i in 0u64..BOOT_EXPORT_COUNT {
         if boot_export_spec(i) is .Some((edll, esym)) && edll == dll && esym == symbol {
             return dispatch_boot_export(mut state, symbol, args)

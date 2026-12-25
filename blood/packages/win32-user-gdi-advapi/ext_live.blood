@@ -637,75 +637,8 @@ priv fn vk_to_unicode_us(vk: u32, keys: [u8; 256]) -> Option<u16> {
     }
 }
 
-priv fn to_unicode_impl(args: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
-    let vk = low_u32(args.rcx)
-    let key_state_va = args.r8
-    let out_va = args.r9
-    let cch = args.arg_i32(4)
-    if key_state_va == 0u64 || !checked_va_span(key_state_va, 256u64) {
-        return 0u64
-    }
-    let keys: [u8; 256] = [0u8; 256]
-    if !guest_read_exact(key_state_va, mut keys) {
-        return 0u64
-    }
-    let .Some(ch) = vk_to_unicode_us(vk, keys) else { return 0u64 }
-    if out_va != 0u64 && cch > 0i32 {
-        if !guest_write_u16(out_va, ch) {
-            return 0u64
-        }
-        if cch >= 2i32 {
-            let _ = guest_write_u16(out_va + 2u64, 0u16)
-        }
-    }
-    1u64
-}
-
-priv fn to_ascii_impl(args: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
-    let vk = low_u32(args.rcx)
-    let key_state_va = args.r8
-    let lp_char = args.r9
-    if key_state_va == 0u64 || !checked_va_span(key_state_va, 256u64) {
-        return 0u64
-    }
-    let keys: [u8; 256] = [0u8; 256]
-    if !guest_read_exact(key_state_va, mut keys) {
-        return 0u64
-    }
-    let .Some(ch) = vk_to_unicode_us(vk, keys) else { return 0u64 }
-    let ansi = unicode_to_cp1252_byte(ch.to_u32()).to_u16()
-    if lp_char != 0u64 {
-        let _ = guest_write_u16(lp_char, ansi)
-    }
-    1u64
-}
-
-priv fn translate_message_impl(
-    mut state: UserGdiAdvapiState,
-    msg_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
-    if msg_va == 0u64 || !checked_va_span(msg_va, MSG_SIZE) {
-        return 0u64
-    }
-    let raw: [u8; 48] = [0u8; 48]
-    if !guest_read_exact(msg_va, mut raw) {
-        return 0u64
-    }
-    let .Ok(msg) = try Msg.read_le(raw, 0u64) else { return 0u64 }
-    let is_down = msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN
-    let is_up = msg.message == WM_KEYUP || msg.message == WM_SYSKEYUP
-    if !is_down && !is_up {
-        return 0u64
-    }
-    if is_down {
-        let vk = low_u32(msg.wparam)
-        if vk_to_unicode_us(vk, state.ext.key_state) is .Some(ch) {
-            let out_msg = if msg.message == WM_SYSKEYDOWN { WM_SYSCHAR } else { WM_CHAR }
-            let _ = post_message_w(mut state.user32, msg.hwnd, out_msg, ch.to_u64(), msg.lparam)
-        }
-    }
-    1u64
-}
+// `ToUnicode`, `ToUnicodeEx`, `ToAscii`, and `TranslateMessage` live in
+// `key_layout.blood` (routed through `KeyLayoutHook` with `vk_to_unicode_us` fallback).
 
 // ---------------------------------------------------------------------------
 // Raw mouse input (`WM_INPUT`, `RAWINPUTDEVICE`, `GetRawInputData`)

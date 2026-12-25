@@ -1,0 +1,277 @@
+/// Clean-room MIT/Apache-2.0 keyboard-layout translation hook (`KeyLayoutHook`)
+/// for `ToUnicode`, `ToUnicodeEx`, `ToAscii`, and `TranslateMessage` in
+/// `win32_user_gdi_advapi`.
+///
+/// Mirrors `win32_window.translate_vk_to_unicode` (up to 16 UTF-16 code units,
+/// dead-key state, and `wFlags` bit 2 preserve-state semantics) without taking
+/// a dependency on AppKit, Carbon, or `win32_window`. When `KeyLayoutHook` is
+/// `.UsFallback` (or returns `.Unavailable`), translation falls back to the
+/// static US-QWERTY `vk_to_unicode_us` helper.
+namespace win32_user_gdi_advapi
+
+/// `ToUnicode` / `ToUnicodeEx` `wFlags` bit 2: do not mutate dead-key state.
+pub const TO_UNICODE_PRESERVE_STATE: u32 = 0x0004
+/// Maximum UTF-16 code units retained per translated keystroke.
+pub const KEY_LAYOUT_MAX_UNITS: u64 = 16
+
+/// Outcome returned by `KeyLayoutHook.translate_vk`, matching
+/// `win32_window.KeyTranslateOutcome` alongside the updated `dead_state`.
+@derive(Eq, Show)
+pub enum KeyLayoutResult {
+    /// One or more UTF-16 code units produced.
+    Chars { pub units: Vec<u16>, pub dead_state: u32 }
+    /// A dead key was entered; `units` holds spacing glyph(s) (Win32 returns `-1`).
+    DeadKey { pub units: Vec<u16>, pub dead_state: u32 }
+    /// The keystroke produced no character in the active layout (Win32 returns `0`).
+    None { pub dead_state: u32 }
+    /// Native layout is unavailable; caller falls back to `vk_to_unicode_us`.
+    Unavailable
+}
+
+/// Optional host keyboard-layout hook (e.g. macOS `'uchr'` / `UCKeyTranslate`
+/// via `win32_window.translate_vk_to_unicode`).
+pub shareable service KeyLayoutHook default KeyLayoutHook.UsFallback {
+    fn translate_vk(
+        vk: u32,
+        scancode: u32,
+        key_state: [u8; 256],
+        preserve_state: bool,
+        dead_state: u32,
+    ) -> KeyLayoutResult
+}
+
+/// Default `KeyLayoutHook` reporting `.Unavailable` so callers use `vk_to_unicode_us`.
+pub layer KeyLayoutHook.UsFallback: KeyLayoutHook {
+    fn translate_vk(
+        _vk: u32,
+        _scancode: u32,
+        _key_state: [u8; 256],
+        _preserve_state: bool,
+        _dead_state: u32,
+    ) -> KeyLayoutResult {
+        .Unavailable
+    }
+}
+
+/// Return the current dead-key accumulator stored in `state`.
+pub fn UserGdiAdvapiState.dead_key_state(state: UserGdiAdvapiState) -> u32 {
+    state.ext.dead_key_state
+}
+
+/// Clear the dead-key accumulator stored in `state` (e.g. on focus/layout change).
+pub fn UserGdiAdvapiState.reset_dead_key_state(mut state: UserGdiAdvapiState) {
+    state.ext.dead_key_state = 0u32
+}
+
+priv fn write_utf16_units_buf(
+    out_va: u64,
+    cch: i32,
+    units: [u16],
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 || cch <= 0i32 || units.is_empty() {
+        return 0i32
+    }
+    let cap = cch.cast_unsigned().to_u64()
+    let capped_units = if units.len() < KEY_LAYOUT_MAX_UNITS { units.len() } else { KEY_LAYOUT_MAX_UNITS }
+    let n = if capped_units < cap { capped_units } else { cap }
+    for i in 0u64..n {
+        if !guest_write_u16(out_va + i * 2u64, units[i]) {
+            return 0i32
+        }
+    }
+    if cap > n {
+        let _ = guest_write_u16(out_va + n * 2u64, 0u16)
+    }
+    clamp_u32_to_i32(low_u32(n))
+}
+
+/// Win32 `ToUnicodeEx(wVirtKey, wScanCode, lpKeyState, pwszBuff, cchBuff, wFlags, dwhkl)`
+/// routed through `KeyLayoutHook` with `vk_to_unicode_us` fallback.
+///
+/// Returns the count of UTF-16 code units written (`> 0`), `-1` for a dead key,
+/// or `0` when no translation is produced (or the output buffer cannot be written).
+pub fn to_unicode_ex(
+    mut state: UserGdiAdvapiState,
+    vk: u32,
+    scancode: u32,
+    key_state_va: u64,
+    out_va: u64,
+    cch: i32,
+    w_flags: u32,
+    _hkl: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, KeyLayoutHook } {
+    if key_state_va == 0u64 || !checked_va_span(key_state_va, 256u64) {
+        return 0i32
+    }
+    if (scancode & 0x8000u32) != 0u32 {
+        return 0i32
+    }
+    let keys: [u8; 256] = [0u8; 256]
+    if !guest_read_exact(key_state_va, mut keys) {
+        return 0i32
+    }
+    let preserve_state = (w_flags & TO_UNICODE_PRESERVE_STATE) != 0u32
+    match KeyLayoutHook.translate_vk(vk, scancode, keys, preserve_state, state.ext.dead_key_state) {
+        .Chars { units, dead_state } => {
+            if !preserve_state {
+                state.ext.dead_key_state = dead_state
+            }
+            if units.is_empty() {
+                return 0i32
+            }
+            write_utf16_units_buf(out_va, cch, units.view_of())
+        }
+        .DeadKey { units, dead_state } => {
+            if !preserve_state {
+                state.ext.dead_key_state = dead_state
+            }
+            let _ = write_utf16_units_buf(out_va, cch, units.view_of())
+            -1i32
+        }
+        .None { dead_state } => {
+            if !preserve_state {
+                state.ext.dead_key_state = dead_state
+            }
+            0i32
+        }
+        .Unavailable => {
+            let .Some(ch) = vk_to_unicode_us(vk, keys) else { return 0i32 }
+            if out_va != 0u64 && cch > 0i32 {
+                if !guest_write_u16(out_va, ch) {
+                    return 0i32
+                }
+                if cch >= 2i32 {
+                    let _ = guest_write_u16(out_va + 2u64, 0u16)
+                }
+                return 1i32
+            }
+            0i32
+        }
+    }
+}
+
+priv fn to_unicode_with_hook(
+    mut state: UserGdiAdvapiState,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, KeyLayoutHook } {
+    i32_to_rax(to_unicode_ex(
+        mut state,
+        low_u32(args.rcx),
+        low_u32(args.rdx),
+        args.r8,
+        args.r9,
+        args.arg_i32(4),
+        args.arg_u32(5),
+        0u64,
+    ))
+}
+
+priv fn to_ascii_with_hook(
+    mut state: UserGdiAdvapiState,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, KeyLayoutHook } {
+    let vk = low_u32(args.rcx)
+    let scancode = low_u32(args.rdx)
+    let key_state_va = args.r8
+    let lp_char = args.r9
+    let w_flags = args.arg_u32(4)
+    if key_state_va == 0u64 || !checked_va_span(key_state_va, 256u64) {
+        return 0u64
+    }
+    if (scancode & 0x8000u32) != 0u32 {
+        return 0u64
+    }
+    let keys: [u8; 256] = [0u8; 256]
+    if !guest_read_exact(key_state_va, mut keys) {
+        return 0u64
+    }
+    let preserve_state = (w_flags & TO_UNICODE_PRESERVE_STATE) != 0u32
+    match KeyLayoutHook.translate_vk(vk, scancode, keys, preserve_state, state.ext.dead_key_state) {
+        .Chars { units, dead_state } => {
+            if !preserve_state {
+                state.ext.dead_key_state = dead_state
+            }
+            if units.is_empty() { return 0u64 }
+            let n = if units.len() >= 2u64 { 2u64 } else { 1u64 }
+            let b0 = unicode_to_cp1252_byte(units[0].to_u32()).to_u16()
+            let b1 = if n == 2u64 { unicode_to_cp1252_byte(units[1].to_u32()).to_u16() } else { 0u16 }
+            if lp_char != 0u64 {
+                let _ = guest_write_u16(lp_char, b0 | (b1 << 8u16))
+            }
+            n
+        }
+        .DeadKey { units, dead_state } => {
+            if !preserve_state {
+                state.ext.dead_key_state = dead_state
+            }
+            if lp_char != 0u64 && !units.is_empty() {
+                let _ = guest_write_u16(lp_char, unicode_to_cp1252_byte(units[0].to_u32()).to_u16())
+            }
+            i32_to_rax(-1i32)
+        }
+        .None { dead_state } => {
+            if !preserve_state {
+                state.ext.dead_key_state = dead_state
+            }
+            0u64
+        }
+        .Unavailable => {
+            let .Some(ch) = vk_to_unicode_us(vk, keys) else { return 0u64 }
+            let ansi = unicode_to_cp1252_byte(ch.to_u32()).to_u16()
+            if lp_char != 0u64 {
+                let _ = guest_write_u16(lp_char, ansi)
+            }
+            1u64
+        }
+    }
+}
+
+priv fn translate_message_with_hook(
+    mut state: UserGdiAdvapiState,
+    msg_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, KeyLayoutHook } {
+    if msg_va == 0u64 || !checked_va_span(msg_va, MSG_SIZE) {
+        return 0u64
+    }
+    let raw: [u8; 48] = [0u8; 48]
+    if !guest_read_exact(msg_va, mut raw) {
+        return 0u64
+    }
+    let .Ok(msg) = try Msg.read_le(raw, 0u64) else { return 0u64 }
+    let is_down = msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN
+    let is_up = msg.message == WM_KEYUP || msg.message == WM_SYSKEYUP
+    if !is_down && !is_up {
+        return 0u64
+    }
+    if is_down {
+        let vk = low_u32(msg.wparam)
+        let scancode = low_u32((msg.lparam >> 16u64) & 0xFFu64)
+        let is_sys = msg.message == WM_SYSKEYDOWN
+        match KeyLayoutHook.translate_vk(vk, scancode, state.ext.key_state, false, state.ext.dead_key_state) {
+            .Chars { units, dead_state } => {
+                state.ext.dead_key_state = dead_state
+                let out_msg = if is_sys { WM_SYSCHAR } else { WM_CHAR }
+                for ch in units {
+                    let _ = post_message_w(mut state.user32, msg.hwnd, out_msg, ch.to_u64(), msg.lparam)
+                }
+            }
+            .DeadKey { units, dead_state } => {
+                state.ext.dead_key_state = dead_state
+                let out_msg = if is_sys { WM_SYSDEADCHAR } else { WM_DEADCHAR }
+                for ch in units {
+                    let _ = post_message_w(mut state.user32, msg.hwnd, out_msg, ch.to_u64(), msg.lparam)
+                }
+            }
+            .None { dead_state } => {
+                state.ext.dead_key_state = dead_state
+            }
+            .Unavailable => {
+                if vk_to_unicode_us(vk, state.ext.key_state) is .Some(ch) {
+                    let out_msg = if is_sys { WM_SYSCHAR } else { WM_CHAR }
+                    let _ = post_message_w(mut state.user32, msg.hwnd, out_msg, ch.to_u64(), msg.lparam)
+                }
+            }
+        }
+    }
+    1u64
+}

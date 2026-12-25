@@ -1,0 +1,476 @@
+/// Clean-room MIT/Apache-2.0 Connecting and Configuring Displays (CCD) query
+/// APIs for `win32_user_gdi_advapi`:
+/// - `GetDisplayConfigBufferSizes`
+/// - `QueryDisplayConfig`
+/// - `DisplayConfigGetDeviceInfo`
+/// - `DisplayConfigSetDeviceInfo` (validates header, returns honest `ERROR_NOT_SUPPORTED`)
+///
+/// Backed by the existing `get_monitors` snapshot (which reflects `set_monitors`
+/// populated by the host window bridge, or synthesizes one primary display from
+/// `UserGdiAdvapiState.display`). Based strictly on public Microsoft Learn
+/// Win32 CCD (`wingdi.h` / `winuser.h`) specifications and unaligned-safe guest
+/// memory access via `port_guest_mem`.
+namespace win32_user_gdi_advapi
+
+/// Fallback display adapter LUID reported when no DXGI adapter LUID is supplied.
+pub const DEFAULT_CCD_ADAPTER_LUID: u64 = 0x0000_0000_0000_063A
+
+/// Byte sizes of Win32 CCD wire structures.
+pub const DISPLAYCONFIG_PATH_INFO_SIZE: u64 = 72
+pub const DISPLAYCONFIG_MODE_INFO_SIZE: u64 = 64
+pub const DISPLAYCONFIG_DEVICE_INFO_HEADER_SIZE: u64 = 20
+
+/// `GetDisplayConfigBufferSizes` / `QueryDisplayConfig` flags (`QDC_*`).
+pub const QDC_ALL_PATHS: u32 = 0x0000_0001
+pub const QDC_ONLY_ACTIVE_PATHS: u32 = 0x0000_0002
+pub const QDC_DATABASE_CURRENT: u32 = 0x0000_0004
+pub const QDC_VIRTUAL_MODE_AWARE: u32 = 0x0000_0010
+
+/// `DISPLAYCONFIG_PATH_INFO.flags` bits and sentinel constants.
+pub const DISPLAYCONFIG_PATH_ACTIVE: u32 = 0x0000_0001
+pub const DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE: u32 = 0x0000_0008
+pub const DISPLAYCONFIG_PATH_CLONE_GROUP_INVALID: u32 = 0x0000_FFFF
+
+/// `DISPLAYCONFIG_MODE_INFO.infoType` discriminants.
+pub const DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE: u32 = 1
+pub const DISPLAYCONFIG_MODE_INFO_TYPE_TARGET: u32 = 2
+pub const DISPLAYCONFIG_MODE_INFO_TYPE_DESKTOP_IMAGE: u32 = 3
+
+/// `DISPLAYCONFIG_TOPOLOGY_ID` values.
+pub const DISPLAYCONFIG_TOPOLOGY_INTERNAL: u32 = 0x0000_0001
+pub const DISPLAYCONFIG_TOPOLOGY_EXTEND: u32 = 0x0000_0004
+
+/// `DISPLAYCONFIG_DEVICE_INFO_TYPE` request codes.
+pub const DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME: u32 = 1
+pub const DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME: u32 = 2
+pub const DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE: u32 = 3
+pub const DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME: u32 = 4
+pub const DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_BASE_TYPE: u32 = 6
+pub const DISPLAYCONFIG_DEVICE_INFO_GET_SUPPORT_VIRTUAL_RESOLUTION: u32 = 7
+pub const DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO: u32 = 9
+pub const DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL: u32 = 11
+pub const DISPLAYCONFIG_DEVICE_INFO_GET_MONITOR_SPECIALIZATION: u32 = 12
+pub const DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2: u32 = 15
+pub const DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE: u32 = 0xFFFF_FFFD
+
+priv const DISPLAYCONFIG_SOURCE_IN_USE: u32 = 1
+priv const DISPLAYCONFIG_TARGET_IN_USE: u32 = 1
+priv const DISPLAYCONFIG_OUTPUT_TECH_DP_EXTERNAL: u32 = 10
+priv const DISPLAYCONFIG_OUTPUT_TECH_INTERNAL: u32 = 0x8000_0000
+priv const DISPLAYCONFIG_ROTATION_IDENTITY: u32 = 1
+priv const DISPLAYCONFIG_SCALING_IDENTITY: u32 = 1
+priv const DISPLAYCONFIG_SCANLINE_PROGRESSIVE: u32 = 1
+priv const DISPLAYCONFIG_PIXELFORMAT_32BPP: u32 = 4
+priv const D3DKMDT_VSS_OTHER: u32 = 255
+priv const ERROR_GEN_FAILURE_U32: u32 = 31
+
+priv const CCD_ADAPTER_DEVICE_PATH: str =
+    "\\\\?\\PCI#VEN_106B&DEV_0001&SUBSYS_00000000&REV_00#3&11583659&0&00#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}"
+
+/// Override the 64-bit display adapter LUID advertised by CCD queries (pass `0`
+/// to revert to `DEFAULT_CCD_ADAPTER_LUID`).
+pub fn UserGdiAdvapiState.set_ccd_adapter_luid(mut state: UserGdiAdvapiState, luid: u64) {
+    state.ext.ccd_adapter_luid = luid
+}
+
+/// Return the effective 64-bit display adapter LUID advertised by CCD queries.
+pub fn UserGdiAdvapiState.ccd_adapter_luid(state: UserGdiAdvapiState) -> u64 {
+    if state.ext.ccd_adapter_luid != 0u64 {
+        state.ext.ccd_adapter_luid
+    } else {
+        DEFAULT_CCD_ADAPTER_LUID
+    }
+}
+
+priv fn ccd_monitor_dims(m: MonitorDesc) -> (u32, u32) {
+    let rw = m.frame.right.to_i64() - m.frame.left.to_i64()
+    let rh = m.frame.bottom.to_i64() - m.frame.top.to_i64()
+    let w = if rw < 1i64 { 1u32 } else if rw > 0x7FFF_FFFFi64 { 0x7FFF_FFFFu32 } else { rw.to_u32() }
+    let h = if rh < 1i64 { 1u32 } else if rh > 0x7FFF_FFFFi64 { 0x7FFF_FFFFu32 } else { rh.to_u32() }
+    (w, h)
+}
+
+priv fn ccd_counts(flags: u32, monitor_count: u64) -> Option<(u32, u32)> {
+    let base = flags & (std.u32.MAX ^ QDC_VIRTUAL_MODE_AWARE)
+    if base != QDC_ALL_PATHS && base != QDC_ONLY_ACTIVE_PATHS && base != QDC_DATABASE_CURRENT {
+        return .None
+    }
+    if monitor_count > std.u32.MAX_U64 {
+        return .None
+    }
+    let n = monitor_count.to_u32()
+    let virtual_mode = (flags & QDC_VIRTUAL_MODE_AWARE) != 0u32
+    let per_path: u64 = if virtual_mode { 3u64 } else { 2u64 }
+    let modes64 = monitor_count * per_path
+    if modes64 > std.u32.MAX_U64 {
+        return .None
+    }
+    if virtual_mode && modes64 > 0xFFFFu64 {
+        return .None
+    }
+    .Some((n, modes64.to_u32()))
+}
+
+priv fn ccd_write_wide_fixed(
+    dst_va: u64,
+    cap_units: u64,
+    text: str,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if cap_units == 0u64 {
+        return true
+    }
+    let byte_cap = cap_units * 2u64
+    if !checked_va_span(dst_va, byte_cap) {
+        return false
+    }
+    if (try port_guest_mem.zero(dst_va, byte_cap)).is_err() {
+        return false
+    }
+    let units = win32_rt_base.utf8_to_utf16_units(text)
+    let max_copy = cap_units - 1u64
+    let n = if units.len() < max_copy { units.len() } else { max_copy }
+    for i in 0u64..n {
+        if !guest_write_u16(dst_va + i * 2u64, units[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ccd_monitor_device_path(id: u32) -> str {
+    let s: str = "\\\\?\\DISPLAY#APF0001#4&1a2b3c4d&0&UID"
+    std.text.push_u64(mut s, id.to_u64())
+    s.push("#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}")
+    s
+}
+
+priv fn ccd_monitor_friendly_name(m: MonitorDesc, id: u32) -> str {
+    if !m.device_name.is_empty() && !m.device_name.starts_with("\\\\.\\") {
+        return m.device_name.clone()
+    }
+    let s: str = "Display "
+    std.text.push_u64(mut s, id.to_u64() + 1u64)
+    s
+}
+
+priv fn ccd_write_video_signal_info(
+    mut buf: [u8],
+    off: u64,
+    w: u32,
+    h: u32,
+    hz: u32,
+    include_total: bool,
+) {
+    let pixel_rate = w.to_u64() * h.to_u64() * hz.to_u64()
+    let hsync = std.u32.saturating_mul(h, hz)
+    std.bytes.store_u64_le_slice(mut buf, off + 0u64, pixel_rate)
+    std.bytes.store_u32_le_slice(mut buf, off + 8u64, hsync)
+    std.bytes.store_u32_le_slice(mut buf, off + 12u64, 1u32)
+    std.bytes.store_u32_le_slice(mut buf, off + 16u64, hz)
+    std.bytes.store_u32_le_slice(mut buf, off + 20u64, 1u32)
+    std.bytes.store_u32_le_slice(mut buf, off + 24u64, w)
+    std.bytes.store_u32_le_slice(mut buf, off + 28u64, h)
+    if include_total {
+        std.bytes.store_u32_le_slice(mut buf, off + 32u64, w)
+        std.bytes.store_u32_le_slice(mut buf, off + 36u64, h)
+    }
+    std.bytes.store_u32_le_slice(mut buf, off + 40u64, D3DKMDT_VSS_OTHER)
+    std.bytes.store_u32_le_slice(mut buf, off + 44u64, DISPLAYCONFIG_SCANLINE_PROGRESSIVE)
+}
+
+/// Win32 `GetDisplayConfigBufferSizes(flags, numPathArrayElements, numModeInfoArrayElements)`.
+pub fn get_display_config_buffer_sizes(
+    state: UserGdiAdvapiState,
+    flags: u32,
+    num_paths_va: u64,
+    num_modes_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(num_paths_va, 4u64) || !checked_va_span(num_modes_va, 4u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !guest_write_u32(num_paths_va, 0u32) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let mons = get_monitors(state)
+    let .Some((n, modes)) = ccd_counts(flags, mons.len()) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !guest_write_u32(num_paths_va, n) || !guest_write_u32(num_modes_va, modes) {
+        return ERROR_INVALID_PARAMETER
+    }
+    ERROR_SUCCESS
+}
+
+/// Win32 `QueryDisplayConfig(flags, numPathArrayElements, pathArray, numModeInfoArrayElements, modeInfoArray, currentTopologyId)`.
+pub fn query_display_config(
+    state: UserGdiAdvapiState,
+    flags: u32,
+    num_paths_va: u64,
+    paths_va: u64,
+    num_modes_va: u64,
+    modes_va: u64,
+    topo_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let database = (flags & QDC_DATABASE_CURRENT) != 0u32
+    let virtual_mode = (flags & QDC_VIRTUAL_MODE_AWARE) != 0u32
+    if !checked_va_span(num_paths_va, 4u64)
+        || !checked_va_span(num_modes_va, 4u64)
+        || paths_va == 0u64
+        || modes_va == 0u64
+        || (database == (topo_va == 0u64))
+        || (database && !checked_va_span(topo_va, 4u64))
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let cap_p = guest_read_u32(num_paths_va) ?? 0u32
+    let cap_m = guest_read_u32(num_modes_va) ?? 0u32
+    if cap_p == 0u32 || cap_m == 0u32 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let mons = get_monitors(state)
+    let .Some((n, mode_count)) = ccd_counts(flags, mons.len()) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    if cap_p < n || cap_m < mode_count {
+        return ERROR_INSUFFICIENT_BUFFER
+    }
+    let .Ok(path_bytes) = (try port_bytes.checked_mul_u64(n.to_u64(), DISPLAYCONFIG_PATH_INFO_SIZE)) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Ok(mode_bytes) = (try port_bytes.checked_mul_u64(mode_count.to_u64(), DISPLAYCONFIG_MODE_INFO_SIZE)) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !checked_va_span(paths_va, path_bytes) || !checked_va_span(modes_va, mode_bytes) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let luid = state.ccd_adapter_luid()
+    let hz = if state.display.refresh_hz == 0u32 { DEFAULT_DISPLAY_REFRESH_HZ } else { state.display.refresh_hz }
+    let stride_modes: u32 = if virtual_mode { 3u32 } else { 2u32 }
+    for i in 0u64..mons.len() {
+        let m = mons[i]
+        let idx = i.to_u32()
+        let (w, h) = ccd_monitor_dims(m)
+        let src_mode_idx = idx * stride_modes
+        let tgt_mode_idx = src_mode_idx + 1u32
+        let desktop_mode_idx = tgt_mode_idx + 1u32
+        let (src_index_field, tgt_index_field, path_flags) = if virtual_mode {
+            (
+                (src_mode_idx << 16u32) | DISPLAYCONFIG_PATH_CLONE_GROUP_INVALID,
+                (tgt_mode_idx << 16u32) | desktop_mode_idx,
+                DISPLAYCONFIG_PATH_ACTIVE | DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE,
+            )
+        } else {
+            (src_mode_idx, tgt_mode_idx, DISPLAYCONFIG_PATH_ACTIVE)
+        }
+
+        // DISPLAYCONFIG_PATH_INFO (72 bytes)
+        let pi: [u8; 72] = [0u8; 72]
+        std.bytes.store_u64_le_slice(mut pi, 0u64, luid)
+        std.bytes.store_u32_le_slice(mut pi, 8u64, idx)
+        std.bytes.store_u32_le_slice(mut pi, 12u64, src_index_field)
+        std.bytes.store_u32_le_slice(mut pi, 16u64, DISPLAYCONFIG_SOURCE_IN_USE)
+        std.bytes.store_u64_le_slice(mut pi, 20u64, luid)
+        std.bytes.store_u32_le_slice(mut pi, 28u64, idx)
+        std.bytes.store_u32_le_slice(mut pi, 32u64, tgt_index_field)
+        std.bytes.store_u32_le_slice(mut pi, 36u64, DISPLAYCONFIG_OUTPUT_TECH_DP_EXTERNAL)
+        std.bytes.store_u32_le_slice(mut pi, 40u64, DISPLAYCONFIG_ROTATION_IDENTITY)
+        std.bytes.store_u32_le_slice(mut pi, 44u64, DISPLAYCONFIG_SCALING_IDENTITY)
+        std.bytes.store_u32_le_slice(mut pi, 48u64, hz)
+        std.bytes.store_u32_le_slice(mut pi, 52u64, 1u32)
+        std.bytes.store_u32_le_slice(mut pi, 56u64, DISPLAYCONFIG_SCANLINE_PROGRESSIVE)
+        std.bytes.store_u32_le_slice(mut pi, 60u64, 1u32) // targetAvailable = TRUE
+        std.bytes.store_u32_le_slice(mut pi, 64u64, DISPLAYCONFIG_TARGET_IN_USE)
+        std.bytes.store_u32_le_slice(mut pi, 68u64, path_flags)
+        if !guest_write_exact(paths_va + i * DISPLAYCONFIG_PATH_INFO_SIZE, pi) {
+            return ERROR_NOACCESS
+        }
+
+        // DISPLAYCONFIG_MODE_INFO (SOURCE, 64 bytes)
+        let sm: [u8; 64] = [0u8; 64]
+        std.bytes.store_u32_le_slice(mut sm, 0u64, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+        std.bytes.store_u32_le_slice(mut sm, 4u64, idx)
+        std.bytes.store_u64_le_slice(mut sm, 8u64, luid)
+        std.bytes.store_u32_le_slice(mut sm, 16u64, w)
+        std.bytes.store_u32_le_slice(mut sm, 20u64, h)
+        std.bytes.store_u32_le_slice(mut sm, 24u64, DISPLAYCONFIG_PIXELFORMAT_32BPP)
+        std.bytes.store_u32_le_slice(mut sm, 28u64, m.frame.left.cast_unsigned())
+        std.bytes.store_u32_le_slice(mut sm, 32u64, m.frame.top.cast_unsigned())
+        if !guest_write_exact(modes_va + src_mode_idx.to_u64() * DISPLAYCONFIG_MODE_INFO_SIZE, sm) {
+            return ERROR_NOACCESS
+        }
+
+        // DISPLAYCONFIG_MODE_INFO (TARGET, 64 bytes)
+        let tm: [u8; 64] = [0u8; 64]
+        std.bytes.store_u32_le_slice(mut tm, 0u64, DISPLAYCONFIG_MODE_INFO_TYPE_TARGET)
+        std.bytes.store_u32_le_slice(mut tm, 4u64, idx)
+        std.bytes.store_u64_le_slice(mut tm, 8u64, luid)
+        ccd_write_video_signal_info(mut tm, 16u64, w, h, hz, !database)
+        if !guest_write_exact(modes_va + tgt_mode_idx.to_u64() * DISPLAYCONFIG_MODE_INFO_SIZE, tm) {
+            return ERROR_NOACCESS
+        }
+
+        if virtual_mode {
+            // DISPLAYCONFIG_MODE_INFO (DESKTOP_IMAGE, 64 bytes)
+            let dm: [u8; 64] = [0u8; 64]
+            std.bytes.store_u32_le_slice(mut dm, 0u64, DISPLAYCONFIG_MODE_INFO_TYPE_DESKTOP_IMAGE)
+            std.bytes.store_u32_le_slice(mut dm, 4u64, idx)
+            std.bytes.store_u64_le_slice(mut dm, 8u64, luid)
+            std.bytes.store_u32_le_slice(mut dm, 16u64, w)
+            std.bytes.store_u32_le_slice(mut dm, 20u64, h)
+            std.bytes.store_u32_le_slice(mut dm, 32u64, w)
+            std.bytes.store_u32_le_slice(mut dm, 36u64, h)
+            std.bytes.store_u32_le_slice(mut dm, 48u64, w)
+            std.bytes.store_u32_le_slice(mut dm, 52u64, h)
+            if !guest_write_exact(modes_va + desktop_mode_idx.to_u64() * DISPLAYCONFIG_MODE_INFO_SIZE, dm) {
+                return ERROR_NOACCESS
+            }
+        }
+    }
+    let _ = guest_write_u32(num_paths_va, n)
+    let _ = guest_write_u32(num_modes_va, mode_count)
+    if topo_va != 0u64 {
+        let topo = if n > 1u32 { DISPLAYCONFIG_TOPOLOGY_EXTEND } else { DISPLAYCONFIG_TOPOLOGY_INTERNAL }
+        let _ = guest_write_u32(topo_va, topo)
+    }
+    ERROR_SUCCESS
+}
+
+priv fn ccd_get_device_info_required_size(req_type: u32) -> Option<u64> {
+    match req_type {
+        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME => .Some(84u64)
+        DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME => .Some(420u64)
+        DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE => .Some(80u64)
+        DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME => .Some(276u64)
+        DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_BASE_TYPE => .Some(24u64)
+        DISPLAYCONFIG_DEVICE_INFO_GET_SUPPORT_VIRTUAL_RESOLUTION => .Some(24u64)
+        DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL => .Some(24u64)
+        DISPLAYCONFIG_DEVICE_INFO_GET_MONITOR_SPECIALIZATION => .Some(24u64)
+        DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO => .Some(32u64)
+        DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE => .Some(32u64)
+        DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2 => .Some(36u64)
+        _ => .None
+    }
+}
+
+/// Win32 `DisplayConfigGetDeviceInfo(requestPacket)`.
+pub fn display_config_get_device_info(
+    state: UserGdiAdvapiState,
+    pkt_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(pkt_va, 8u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(req_type) = guest_read_u32(pkt_va + 0u64) else { return ERROR_INVALID_PARAMETER }
+    let .Some(req_size) = guest_read_u32(pkt_va + 4u64) else { return ERROR_INVALID_PARAMETER }
+    if req_size.to_u64() < DISPLAYCONFIG_DEVICE_INFO_HEADER_SIZE {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(required) = ccd_get_device_info_required_size(req_type) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    if req_size.to_u64() < required {
+        return ERROR_INSUFFICIENT_BUFFER
+    }
+    if !checked_va_span(pkt_va, required) {
+        return ERROR_NOACCESS
+    }
+    let .Some(luid) = guest_read_u64(pkt_va + 8u64) else { return ERROR_NOACCESS }
+    let .Some(id) = guest_read_u32(pkt_va + 16u64) else { return ERROR_NOACCESS }
+    if luid != 0u64 && luid != state.ccd_adapter_luid() {
+        return ERROR_GEN_FAILURE_U32
+    }
+    let mons = get_monitors(state)
+    if req_type != DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME && id.to_u64() >= mons.len() {
+        return ERROR_GEN_FAILURE_U32
+    }
+    let hz = if state.display.refresh_hz == 0u32 { DEFAULT_DISPLAY_REFRESH_HZ } else { state.display.refresh_hz }
+    match req_type {
+        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME => {
+            let m = mons[id.to_u64()]
+            let dev = if !m.device_name.is_empty() { m.device_name.clone() } else { default_monitor_name(id.to_u64()) }
+            if !ccd_write_wide_fixed(pkt_va + 20u64, 32u64, dev) { return ERROR_NOACCESS }
+            ERROR_SUCCESS
+        }
+        DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME => {
+            let m = mons[id.to_u64()]
+            let _ = guest_write_u32(pkt_va + 20u64, 0u32) // flags
+            let _ = guest_write_u32(pkt_va + 24u64, DISPLAYCONFIG_OUTPUT_TECH_DP_EXTERNAL)
+            let _ = guest_write_u32(pkt_va + 28u64, 0u32) // EDID manufacture/product IDs unknown
+            let _ = guest_write_u32(pkt_va + 32u64, id)
+            let friendly = ccd_monitor_friendly_name(m, id)
+            if !ccd_write_wide_fixed(pkt_va + 36u64, 64u64, friendly) { return ERROR_NOACCESS }
+            if !ccd_write_wide_fixed(pkt_va + 164u64, 128u64, ccd_monitor_device_path(id)) { return ERROR_NOACCESS }
+            ERROR_SUCCESS
+        }
+        DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE => {
+            let m = mons[id.to_u64()]
+            let (w, h) = ccd_monitor_dims(m)
+            let body: [u8; 60] = [0u8; 60]
+            std.bytes.store_u32_le_slice(mut body, 0u64, w)
+            std.bytes.store_u32_le_slice(mut body, 4u64, h)
+            // 4-byte alignment pad at body[8..12] before 8-byte-aligned targetMode (pkt + 32).
+            ccd_write_video_signal_info(mut body, 12u64, w, h, hz, true)
+            if !guest_write_exact(pkt_va + 20u64, body) { return ERROR_NOACCESS }
+            ERROR_SUCCESS
+        }
+        DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME => {
+            if !ccd_write_wide_fixed(pkt_va + 20u64, 128u64, CCD_ADAPTER_DEVICE_PATH) { return ERROR_NOACCESS }
+            ERROR_SUCCESS
+        }
+        DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_BASE_TYPE => {
+            let m = mons[id.to_u64()]
+            let tech = if m.device_name.contains("Built-in") || m.device_name.contains("Retina") {
+                DISPLAYCONFIG_OUTPUT_TECH_INTERNAL
+            } else {
+                DISPLAYCONFIG_OUTPUT_TECH_DP_EXTERNAL
+            }
+            let _ = guest_write_u32(pkt_va + 20u64, tech)
+            ERROR_SUCCESS
+        }
+        DISPLAYCONFIG_DEVICE_INFO_GET_SUPPORT_VIRTUAL_RESOLUTION => {
+            let _ = guest_write_u32(pkt_va + 20u64, 0u32)
+            ERROR_SUCCESS
+        }
+        DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO => {
+            let _ = guest_write_u32(pkt_va + 20u64, 0u32)
+            let _ = guest_write_u32(pkt_va + 24u64, 0u32) // RGB
+            let _ = guest_write_u32(pkt_va + 28u64, 8u32) // 8 bpc
+            ERROR_SUCCESS
+        }
+        DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL => {
+            let _ = guest_write_u32(pkt_va + 20u64, 1000u32) // 80 nits standard SDR white
+            ERROR_SUCCESS
+        }
+        DISPLAYCONFIG_DEVICE_INFO_GET_MONITOR_SPECIALIZATION => {
+            let _ = guest_write_u32(pkt_va + 20u64, 0u32)
+            ERROR_SUCCESS
+        }
+        DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2 => {
+            let _ = guest_write_u32(pkt_va + 20u64, 0u32)
+            let _ = guest_write_u32(pkt_va + 24u64, 0u32)
+            let _ = guest_write_u32(pkt_va + 28u64, 8u32)
+            let _ = guest_write_u32(pkt_va + 32u64, 0u32)
+            ERROR_SUCCESS
+        }
+        DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE => {
+            let _ = guest_write_u32(pkt_va + 20u64, 0u32)
+            let _ = guest_write_u32(pkt_va + 24u64, 0u32)
+            let _ = guest_write_u32(pkt_va + 28u64, 0u32)
+            ERROR_SUCCESS
+        }
+        _ => ERROR_INVALID_PARAMETER
+    }
+}
+
+/// Win32 `DisplayConfigSetDeviceInfo(setPacket)` — validates the packet header
+/// and returns honest `ERROR_NOT_SUPPORTED` (`50`).
+pub fn display_config_set_device_info(pkt_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(pkt_va, DISPLAYCONFIG_DEVICE_INFO_HEADER_SIZE) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(req_size) = guest_read_u32(pkt_va + 4u64) else { return ERROR_INVALID_PARAMETER }
+    if req_size.to_u64() < DISPLAYCONFIG_DEVICE_INFO_HEADER_SIZE {
+        return ERROR_INVALID_PARAMETER
+    }
+    ERROR_NOT_SUPPORTED_U32
+}

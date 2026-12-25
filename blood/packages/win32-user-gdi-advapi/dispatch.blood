@@ -443,12 +443,25 @@ pub fn dispatch_advapi32(
     }
 }
 
-/// Dispatch an export by dense ID (`0..EXPORT_COUNT`) against `UserGdiAdvapiState`.
+/// Dispatch an export by dense ID (`0..EXPORT_COUNT`) against `UserGdiAdvapiState`
+/// using the default `KeyLayoutHook.UsFallback`.
 pub fn dispatch_by_id(
     mut state: UserGdiAdvapiState,
     id: u32,
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, GuestWndProc } {
+    provide { KeyLayoutHook.UsFallback } {
+        dispatch_by_id_with_hooks(mut state, id, args)
+    }
+}
+
+/// Dispatch an export by dense ID (`0..EXPORT_COUNT`) against `UserGdiAdvapiState`
+/// with caller-supplied `GuestWndProc` and `KeyLayoutHook`.
+pub fn dispatch_by_id_with_hooks(
+    mut state: UserGdiAdvapiState,
+    id: u32,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, GuestWndProc, KeyLayoutHook } {
     if id == EXPORT_CREATE_ICON_FROM_RESOURCE_EX {
         return .Some(create_icon_from_resource_ex(
             mut state.gdi32,
@@ -499,14 +512,28 @@ priv fn monitor_system_metric(state: UserGdiAdvapiState, idx: i32) -> Option<u64
     .None
 }
 
-/// Dispatch an export by `(dll, symbol)` against `UserGdiAdvapiState`.
-/// Accepts DLL names case-insensitively with or without a `.dll` suffix.
+/// Dispatch an export by `(dll, symbol)` against `UserGdiAdvapiState` using the
+/// default `KeyLayoutHook.UsFallback`. Accepts DLL names case-insensitively with
+/// or without a `.dll` suffix.
 pub fn dispatch_export(
     mut state: UserGdiAdvapiState,
     dll: str,
     symbol: str,
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, GuestWndProc } {
+    provide { KeyLayoutHook.UsFallback } {
+        dispatch_export_with_hooks(mut state, dll, symbol, args)
+    }
+}
+
+/// Dispatch an export by `(dll, symbol)` against `UserGdiAdvapiState` with
+/// caller-supplied `GuestWndProc` and `KeyLayoutHook`.
+pub fn dispatch_export_with_hooks(
+    mut state: UserGdiAdvapiState,
+    dll: str,
+    symbol: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, GuestWndProc, KeyLayoutHook } {
     let norm = ascii_lower(dll)
     if norm == "user32" || norm == DLL_USER32 {
         if symbol == "GetSystemMetrics" {
@@ -528,7 +555,8 @@ pub fn dispatch_export(
     .None
 }
 
-/// Dispatch an export by registered address `va` relative to `(base_va, stride)`.
+/// Dispatch an export by registered address `va` relative to `(base_va, stride)`
+/// using the default `KeyLayoutHook.UsFallback`.
 pub fn dispatch_va(
     mut state: UserGdiAdvapiState,
     base_va: u64,
@@ -538,4 +566,17 @@ pub fn dispatch_va(
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, GuestWndProc } {
     let .Some(id) = export_id_from_va(base_va, stride, va) else { return .None }
     dispatch_by_id(mut state, id, args)
+}
+
+/// Dispatch an export by registered address `va` relative to `(base_va, stride)`
+/// with caller-supplied `GuestWndProc` and `KeyLayoutHook`.
+pub fn dispatch_va_with_hooks(
+    mut state: UserGdiAdvapiState,
+    base_va: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, GuestWndProc, KeyLayoutHook } {
+    let .Some(id) = export_id_from_va(base_va, stride, va) else { return .None }
+    dispatch_by_id_with_hooks(mut state, id, args)
 }

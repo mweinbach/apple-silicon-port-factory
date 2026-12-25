@@ -130,52 +130,15 @@ priv fn create_process_common(
     proc_info_va: u64,
     wide: bool,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
-    if proc_info_va != 0 && checked_add64(proc_info_va, PROCESS_INFORMATION_SIZE).is_some() {
-        let _ = (try port_guest_mem.zero(proc_info_va, PROCESS_INFORMATION_SIZE)).is_ok()
-    }
-    if (app_name_va == 0 && cmd_line_va == 0) || startup_info_va == 0 || proc_info_va == 0 {
-        set_last_error_raw(ERROR_INVALID_PARAMETER)
-        return 0
-    }
-    let .Some(cb) = guest_read_u32(startup_info_va) else {
-        set_last_error_raw(ERROR_NOACCESS)
-        return 0
-    }
-    if cb < STARTUPINFOA_SIZE {
-        set_last_error_raw(ERROR_INVALID_PARAMETER)
-        return 0
-    }
-    let has_text = false
-    if app_name_va != 0 {
-        let s_opt = if wide {
-            read_guest_wstr(app_name_va, ERROR_INVALID_PARAMETER)
-        } else {
-            read_guest_cstr(app_name_va, ERROR_INVALID_PARAMETER)
-        }
-        let .Some(s) = s_opt else { return 0 }
-        if s.is_empty() {
-            set_last_error_raw(ERROR_PATH_NOT_FOUND)
-            return 0
-        }
-        has_text = true
-    }
-    if cmd_line_va != 0 {
-        let s_opt = if wide {
-            read_guest_wstr(cmd_line_va, ERROR_INVALID_PARAMETER)
-        } else {
-            read_guest_cstr(cmd_line_va, ERROR_INVALID_PARAMETER)
-        }
-        let .Some(s) = s_opt else { return 0 }
-        if !s.is_empty() {
-            has_text = true
+    let .Some(req) = parse_create_process_request(
+        app_name_va, cmd_line_va, 0u32, 0u32, 0u64, 0u64, startup_info_va, proc_info_va, wide,
+    ) else { return 0 }
+    provide { ProcessSpawnHook.Denied } {
+        match ProcessSpawnHook.spawn(req) {
+            .Ok(_) => set_last_error_raw(ERROR_NOT_SUPPORTED)
+            .Err(err) => set_last_error_raw(if err.code == 0u32 { ERROR_NOT_SUPPORTED } else { err.code })
         }
     }
-    if !has_text {
-        set_last_error_raw(ERROR_INVALID_PARAMETER)
-        return 0
-    }
-    // Honest rejection: never spawn arbitrary host binaries blindly or fake success.
-    set_last_error_raw(ERROR_NOT_SUPPORTED)
     0
 }
 

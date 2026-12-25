@@ -26,6 +26,27 @@ pub const PIPE_READMODE_BYTE: u32 = 0x0000_0000
 pub const PIPE_READMODE_MESSAGE: u32 = 0x0000_0002
 pub const PIPE_TYPE_BYTE: u32 = 0x0000_0000
 
+/// `SetFileCompletionNotificationModes`: omit IOCP packet on synchronous completion.
+pub const FILE_SKIP_COMPLETION_PORT_ON_SUCCESS: u8 = 0x01
+/// `SetFileCompletionNotificationModes`: do not signal the file handle event on completion.
+pub const FILE_SKIP_SET_EVENT_ON_HANDLE: u8 = 0x02
+
+/// Hook allowing embedding runners to associate external handles (such as
+/// `win32_ws2` sockets) with `kernel32` I/O completion ports without coupling
+/// `win32_kernel32` to `win32_ws2`.
+pub shareable service IocpExternalHandleHook default IocpExternalHandleHook.None {
+    fn is_external_handle(handle: u64) -> bool
+    fn associate_external(handle: u64, iocp_handle: u64, key: u64) -> u32
+    fn set_completion_modes(handle: u64, flags: u8) -> u32
+}
+
+/// Default `IocpExternalHandleHook` declining every external handle.
+pub layer IocpExternalHandleHook.None: IocpExternalHandleHook {
+    fn is_external_handle(_handle: u64) -> bool { false }
+    fn associate_external(_handle: u64, _iocp_handle: u64, _key: u64) -> u32 { ERROR_INVALID_HANDLE }
+    fn set_completion_modes(_handle: u64, _flags: u8) -> u32 { ERROR_INVALID_HANDLE }
+}
+
 priv const STATUS_PIPE_BROKEN: i32 = -0x3FFF_FEB5 // 0xC000_014B
 
 // `IocpRing` guest-memory header layout (64 bytes, 8-byte aligned, followed by
@@ -70,6 +91,8 @@ priv enum K32ExtObj {
     Iocp(u64)
     Snapshot(u64)
     Job(u64)
+    ChildProcess(ChildProcessInfo)
+    ChildThread(ChildProcessInfo)
 }
 
 @derive(Copy, Eq, Show)
@@ -155,6 +178,7 @@ priv fn finalize_k32_ext_obj(
                 }
             }
             let _ = state.iocp_assoc.remove(h)
+            let _ = state.file_completion_modes.remove(h)
         }
         .Iocp(iocp_id) => {
             if state.iocp_rings.remove(iocp_id) is .Some(ring_va) {
@@ -174,6 +198,7 @@ priv fn finalize_k32_ext_obj(
         .Snapshot(snap_id) => {
             let _ = state.snapshots.remove(snap_id)
         }
+        .ChildProcess(_) | .ChildThread(_) => {}
     }
 }
 
@@ -328,6 +353,7 @@ priv fn destroy_k32_ext_handles(mut state: Kernel32State) needs { port_guest_mem
     }
     state.iocp_rings.clear()
     state.iocp_assoc.clear()
+    state.file_completion_modes.clear()
     state.pipes.clear()
     state.named_jobs.clear()
     state.jobs.clear()
@@ -962,20 +988,86 @@ priv fn iocp_notify_handle_completion(
     lp_overlapped: u64,
 ) needs { port_guest_mem.GuestMemSys } {
     if state.iocp_assoc.is_empty() { return }
+    let modes = state.file_completion_modes.lookup(h_file) ?? 0u8
+    if (modes & FILE_SKIP_COMPLETION_PORT_ON_SUCCESS) != 0u8 { return }
     let .Some(pair) = state.iocp_assoc.get_cloned(h_file) else { return }
     let .Some(ring_va) = state.iocp_rings.get_cloned(pair.0) else { return }
     let _ = iocp_ring_push(ring_va, bytes, pair.1, lp_overlapped)
 }
 
-/// `CreateIoCompletionPort(FileHandle, ExistingCompletionPort, CompletionKey, NumberOfConcurrentThreads)`.
-pub fn create_io_completion_port(
+/// Post a completion packet to `iocp_handle` without modifying thread `LastError`.
+/// Returns `true` if queued, or `false` if `iocp_handle` is invalid, closed, or full.
+pub fn Kernel32State.post_iocp_completion(
+    state: Kernel32State,
+    iocp_handle: u64,
+    bytes: u32,
+    key: u64,
+    overlapped_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(ring_va) = iocp_acquire_ring(state, iocp_handle) else { return false }
+    defer { iocp_release_ring(ring_va) }
+    iocp_ring_push(ring_va, bytes, key, overlapped_va)
+}
+
+/// Remove any IOCP association and completion-mode entry for a closed file or
+/// external handle (such as a socket closed via `closesocket`).
+pub fn Kernel32State.disassociate_iocp_handle(mut state: Kernel32State, handle: u64) {
+    let _ = state.iocp_assoc.remove(handle)
+    let _ = state.file_completion_modes.remove(handle)
+}
+
+/// Return the stored `FILE_SKIP_*` completion-notification mode bits for `handle`.
+pub fn Kernel32State.file_completion_modes(state: Kernel32State, handle: u64) -> u8 {
+    state.file_completion_modes.lookup(handle) ?? 0u8
+}
+
+/// `SetFileCompletionNotificationModes(FileHandle, Flags)` for files, pipes,
+/// and external handles accepted by `IocpExternalHandleHook`.
+pub fn set_file_completion_notification_modes(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    file_handle: u64,
+    flags: u8,
+) -> u32 needs { port_guest_mem.GuestMemSys, IocpExternalHandleHook } {
+    let valid_mask = FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE
+    if state.destroyed {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    if (flags & (0xFFu8 ^ valid_mask)) != 0u8 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if file_handle == 0 || file_handle == INVALID_HANDLE_VALUE {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    if nt.handles.is_live(file_handle) || is_pipe_handle(state, file_handle) {
+        state.file_completion_modes.insert(file_handle, flags)
+        return 1
+    }
+    if IocpExternalHandleHook.is_external_handle(file_handle) {
+        let err = IocpExternalHandleHook.set_completion_modes(file_handle, flags)
+        if err != ERROR_SUCCESS {
+            set_last_error_raw(err)
+            return 0
+        }
+        state.file_completion_modes.insert(file_handle, flags)
+        return 1
+    }
+    set_last_error_raw(ERROR_INVALID_HANDLE)
+    0
+}
+
+/// `CreateIoCompletionPort` accepting `IocpExternalHandleHook` handles (e.g. sockets).
+pub fn create_io_completion_port_with_hook(
     mut state: Kernel32State,
     nt: win32_ntdll.NtdllState,
     file_handle: u64,
     existing_port: u64,
     completion_key: u64,
     _concurrent_threads: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, IocpExternalHandleHook } {
     if state.destroyed {
         set_last_error_raw(ERROR_INVALID_HANDLE)
         return 0
@@ -985,15 +1077,19 @@ pub fn create_io_completion_port(
         set_last_error_raw(ERROR_INVALID_PARAMETER)
         return 0
     }
+    let is_ext_file = false
     if !is_invalid_file {
         if file_handle == 0 {
             set_last_error_raw(ERROR_INVALID_HANDLE)
             return 0
         }
-        let valid_file = nt.handles.is_live(file_handle) || is_pipe_handle(state, file_handle)
-        if !valid_file {
-            set_last_error_raw(ERROR_INVALID_HANDLE)
-            return 0
+        let is_local = nt.handles.is_live(file_handle) || is_pipe_handle(state, file_handle)
+        if !is_local {
+            if !IocpExternalHandleHook.is_external_handle(file_handle) {
+                set_last_error_raw(ERROR_INVALID_HANDLE)
+                return 0
+            }
+            is_ext_file = true
         }
         if state.iocp_assoc.contains(file_handle) {
             set_last_error_raw(ERROR_INVALID_PARAMETER)
@@ -1016,6 +1112,13 @@ pub fn create_io_completion_port(
             set_last_error_raw(ERROR_INVALID_HANDLE)
             return 0
         }
+        if is_ext_file {
+            let err = IocpExternalHandleHook.associate_external(file_handle, existing_port, completion_key)
+            if err != ERROR_SUCCESS {
+                set_last_error_raw(err)
+                return 0
+            }
+        }
         state.iocp_assoc.insert(file_handle, (iocp_id, completion_key))
         return existing_port
     }
@@ -1032,11 +1135,37 @@ pub fn create_io_completion_port(
             return 0
         }
     }
+    let port_handle = tag_k32_ext_handle(raw)
+    if !is_invalid_file && is_ext_file {
+        let err = IocpExternalHandleHook.associate_external(file_handle, port_handle, completion_key)
+        if err != ERROR_SUCCESS {
+            let _ = (try state.k32_handles.close(raw)).is_ok()
+            iocp_ring_close(ring_va)
+            set_last_error_raw(err)
+            return 0
+        }
+    }
     state.iocp_rings.insert(iocp_id, ring_va)
     if !is_invalid_file {
         state.iocp_assoc.insert(file_handle, (iocp_id, completion_key))
     }
-    tag_k32_ext_handle(raw)
+    port_handle
+}
+
+/// `CreateIoCompletionPort(FileHandle, ExistingCompletionPort, CompletionKey, NumberOfConcurrentThreads)`.
+pub fn create_io_completion_port(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    file_handle: u64,
+    existing_port: u64,
+    completion_key: u64,
+    concurrent_threads: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    provide { IocpExternalHandleHook.None } {
+        create_io_completion_port_with_hook(
+            mut state, nt, file_handle, existing_port, completion_key, concurrent_threads,
+        )
+    }
 }
 
 /// Post a completion packet directly to an acquired `IocpRing` VA without locking `Kernel32State`.

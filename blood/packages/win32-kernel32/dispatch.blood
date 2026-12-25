@@ -1002,7 +1002,9 @@ priv fn reti32(v: i32) -> K32CallOutcome {
     .Return64(v.cast_unsigned().to_u64())
 }
 
-/// Dispatch a `kernel32`/`kernelbase` export by numeric ID (`0..KERNEL32_EXPORT_COUNT`).
+/// Dispatch a `kernel32`/`kernelbase` export by numeric ID (`0..KERNEL32_EXPORT_COUNT`)
+/// using default fail-closed `Kernel32ExtHooksDefault` (`IocpExternalHandleHook.None`
+/// and `ProcessSpawnHook.Denied`).
 pub fn dispatch_kernel32_by_id(
     mut state: Kernel32State,
     mut nt: win32_ntdll.NtdllState,
@@ -1017,6 +1019,29 @@ pub fn dispatch_kernel32_by_id(
     x86_eh.GuestDispatch,
     x86_eh.ChainHooks,
     Kernel32Hooks,
+} {
+    provide { Kernel32ExtHooksDefault } {
+        dispatch_kernel32_by_id_with_hooks(mut state, mut nt, id, args)
+    }
+}
+
+/// Dispatch a `kernel32`/`kernelbase` export by numeric ID (`0..KERNEL32_EXPORT_COUNT`)
+/// with caller-supplied `Kernel32ExtHooks` (`IocpExternalHandleHook`, `ProcessSpawnHook`).
+pub fn dispatch_kernel32_by_id_with_hooks(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    id: u32,
+    args: win32_ntdll.Win64Args,
+) -> K32CallOutcome needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Fs,
+    std.sys.Clock,
+    win32_abi_core.RuntimeClock,
+    win32_ntdll.LoaderHooks,
+    x86_eh.GuestDispatch,
+    x86_eh.ChainHooks,
+    Kernel32Hooks,
+    Kernel32ExtHooks,
 } {
     match id {
         EXP_VIRTUAL_ALLOC => .Return64(virtual_alloc(
@@ -1051,7 +1076,11 @@ pub fn dispatch_kernel32_by_id(
             if is_k32_owned_handle(h) {
                 ret32(close_k32_handle(mut state, h))
             } else {
-                ret32(close_handle(mut nt, h))
+                let ok = close_handle(mut nt, h)
+                if ok != 0 {
+                    state.disassociate_iocp_handle(h)
+                }
+                ret32(ok)
             }
         }
         EXP_DUPLICATE_HANDLE => {
@@ -1786,8 +1815,8 @@ pub fn dispatch_kernel32_by_id(
         EXP_CANCEL_IO => ret32(cancel_io(args.arg(0)))
         EXP_CANCEL_IO_EX => ret32(cancel_io_ex(args.arg(0), args.arg(1)))
         EXP_IS_API_SET_IMPLEMENTED => ret32(is_api_set_implemented(args.arg(0)))
-        EXP_QUERY_DOS_DEVICE_A => ret32(query_dos_device_a(args.arg(0), args.arg(1), args.u32(2)))
-        EXP_QUERY_DOS_DEVICE_W => ret32(query_dos_device_w(args.arg(0), args.arg(1), args.u32(2)))
+        EXP_QUERY_DOS_DEVICE_A => ret32(query_dos_device_a_with_state(state, nt, args.arg(0), args.arg(1), args.u32(2)))
+        EXP_QUERY_DOS_DEVICE_W => ret32(query_dos_device_w_with_state(state, nt, args.arg(0), args.arg(1), args.u32(2)))
         EXP_VIRTUAL_PROTECT_EX => ret32(virtual_protect_ex(
             mut state, mut nt, args.arg(0), args.arg(1), args.arg(2), args.u32(3), args.arg(4),
         ))
@@ -1812,8 +1841,14 @@ pub fn dispatch_kernel32_by_id(
             state, args.arg(0), args.arg(1), args.arg(2), args.arg(3), args.arg(4), args.arg(5), args.u32(6),
         ))
         EXP_CONNECT_NAMED_PIPE | EXP_DISCONNECT_NAMED_PIPE => ret32(named_pipe_conn_unimpl(args.arg(0)))
-        EXP_CREATE_PROCESS_A => ret32(create_process_a(args.arg(0), args.arg(1), args.arg(8), args.arg(9)))
-        EXP_CREATE_PROCESS_W => ret32(create_process_w(args.arg(0), args.arg(1), args.arg(8), args.arg(9)))
+        EXP_CREATE_PROCESS_A => ret32(create_process_ex_a(
+            mut state, args.arg(0), args.arg(1), args.arg(2), args.arg(3), args.u32(4),
+            args.u32(5), args.arg(6), args.arg(7), args.arg(8), args.arg(9),
+        ))
+        EXP_CREATE_PROCESS_W => ret32(create_process_ex_w(
+            mut state, args.arg(0), args.arg(1), args.arg(2), args.arg(3), args.u32(4),
+            args.u32(5), args.arg(6), args.arg(7), args.arg(8), args.arg(9),
+        ))
         EXP_GET_PROCESS_MEMORY_INFO | EXP_K32_GET_PROCESS_MEMORY_INFO => ret32(get_process_memory_info(
             mut state, nt, args.arg(0), args.arg(1), args.u32(2),
         ))
@@ -1871,7 +1906,7 @@ pub fn dispatch_kernel32_by_id(
         EXP_REMOVE_VECTORED_CONTINUE_HANDLER => ret32(remove_vectored_continue_handler(
             mut state, args.arg(0),
         ))
-        EXP_CREATE_IO_COMPLETION_PORT => .Return64(create_io_completion_port(
+        EXP_CREATE_IO_COMPLETION_PORT => .Return64(create_io_completion_port_with_hook(
             mut state, nt, args.arg(0), args.arg(1), args.arg(2), args.u32(3),
         ))
         EXP_GET_QUEUED_COMPLETION_STATUS => ret32(get_queued_completion_status(
@@ -2000,4 +2035,26 @@ pub fn dispatch_kernel32(
 } {
     let .Some(id) = export_id_by_name(name) else { return .Unimplemented }
     dispatch_kernel32_by_id(mut state, mut nt, id, args)
+}
+
+/// Dispatch a `kernel32`/`kernelbase` export by symbol name with caller-supplied
+/// `Kernel32ExtHooks`.
+pub fn dispatch_kernel32_with_hooks(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    name: str,
+    args: win32_ntdll.Win64Args,
+) -> K32CallOutcome needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Fs,
+    std.sys.Clock,
+    win32_abi_core.RuntimeClock,
+    win32_ntdll.LoaderHooks,
+    x86_eh.GuestDispatch,
+    x86_eh.ChainHooks,
+    Kernel32Hooks,
+    Kernel32ExtHooks,
+} {
+    let .Some(id) = export_id_by_name(name) else { return .Unimplemented }
+    dispatch_kernel32_by_id_with_hooks(mut state, mut nt, id, args)
 }
