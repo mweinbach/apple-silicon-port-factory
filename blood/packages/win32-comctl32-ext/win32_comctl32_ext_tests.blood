@@ -152,7 +152,7 @@ test "registration counts, fixed ordinals, forwards, zero shell-misc overlap, an
         assert reg.resolve_ordinal(DLL_COMCTL32, sm_ords[i])? != .FnPtr(sentinel + 100u64 + i)
     }
 
-    // Infallible post_reg_replacements wrapper registers 18 named + 12 ordinal overrides (deferring #414).
+    // Infallible post_reg_replacements wrapper registers all 18 named + 13 ordinal overrides (incl. #414).
     let bad_post = win32_abi_core.DllRegistry.new()
     assert register_v5_overrides_post(mut bad_post, 0u64, 16u64) == 0u64
     assert register_v5_overrides_post(mut bad_post, DISPATCH_BASE, 0u64) == 0u64
@@ -161,10 +161,12 @@ test "registration counts, fixed ordinals, forwards, zero shell-misc overlap, an
     let post_reg = win32_abi_core.DllRegistry.new()
     post_reg.register_export(DLL_COMCTL32, .Ordinal(414u16), .FnPtr(sentinel + 414u64))
     register_exports(mut post_reg)
-    assert register_v5_overrides_post(mut post_reg, DISPATCH_BASE, DISPATCH_STRIDE) == 30u64
+    assert register_v5_overrides_post(mut post_reg, DISPATCH_BASE, DISPATCH_STRIDE) == 31u64
     assert post_reg.resolve_name(DLL_COMCTL32, "DllGetVersion")? == .FnPtr(v5_ver)
-    assert post_reg.resolve_ordinal(DLL_COMCTL32, 414u16)? == .FnPtr(sentinel + 414u64)
+    assert post_reg.resolve_ordinal(DLL_COMCTL32, 414u16)? == .FnPtr(mi_va)
     assert post_reg.resolve_name(DLL_COMCTL32, "MirrorIcon")? == .FnPtr(mi_va)
+    assert post_reg.resolve_ordinal(DLL_COMCTL32_V6, 414u16)? == .FnPtr(mi_va)
+    assert post_reg.resolve_name(DLL_COMCTL32_V6, "MirrorIcon")? == .FnPtr(mi_va)
 }
 
 test "v5 vs v6 version/MUI/class, alloc, Str*, and unaligned dispatch" {
@@ -805,5 +807,139 @@ test "Toolbar, UpDown, PropertySheet, .Unavailable fail-closed, and destroy idem
         assert dispatch_va(mut st_u, tb_tok2, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
         st_u.destroy()
         st_u.destroy()
+    }
+}
+
+test "MirrorIcon pointer checks, null handles, aliasing, rollback, and ordinal 414 routing" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, plen) = alloc_test_page()?
+        defer { let _ = (try port_guest_mem.vm_free(page, plen)).is_ok() }
+        let sh = std.sync.Shared.new_mutex(mock_state_new())
+        let sh_host = sh.share()
+        defer std.sync.Shared.release_mutex(move sh)
+        provide { MockHost(move sh_host) } {
+            let st = Comctl32ExtState.new()
+            defer st.destroy()
+            let bad_h = 0xFFFF_FFFF_FFFF_FFFFu64
+            let zero_ret_h = 0x3A00_0000_0000_0090u64
+            let inplace_h = 0x3A00_0000_0000_00A0u64
+            let bad_ptr = 0x7777_0000u64
+            std.sync.Shared.with_mutex(sh) { mut m =>
+                let _ = m.bad_mirror_icons.insert(bad_h)
+                let _ = m.mirror_zero_icons.insert(zero_ret_h)
+                let _ = m.mirror_inplace_icons.insert(inplace_h)
+                let _ = m.bad_addrs.insert(bad_ptr)
+            }
+
+            // Odd-aligned slots flanked by 0x5A guard bytes.
+            let s1 = page + 0x11u64
+            let s2 = page + 0x31u64
+            wr_u8(s1 - 1u64, 0x5Au8)
+            wr_u8(s1 + 8u64, 0x5Au8)
+            wr_u8(s2 - 1u64, 0x5Au8)
+            wr_u8(s2 + 8u64, 0x5Au8)
+
+            // NULL/NULL and *phicon == NULL combinations fail with ERROR_INVALID_PARAMETER.
+            wr_u64(s1, 0u64)
+            wr_u64(s2, 0u64)
+            set_last_error(0u32)
+            assert mirror_icon(0u64, 0u64) == WIN32_FALSE && get_last_error() == ERROR_INVALID_PARAMETER
+            assert mirror_icon(s1, 0u64) == WIN32_FALSE && get_last_error() == ERROR_INVALID_PARAMETER
+            assert mirror_icon(0u64, s2) == WIN32_FALSE && get_last_error() == ERROR_INVALID_PARAMETER
+            assert mirror_icon(s1, s2) == WIN32_FALSE && get_last_error() == ERROR_INVALID_PARAMETER
+
+            // Partially overlapping non-equal pointers fail without calling host.
+            wr_u64(s1, 0x3A00_0000_0000_0010u64)
+            assert mirror_icon(s1, s1 + 1u64) == WIN32_FALSE && get_last_error() == ERROR_INVALID_PARAMETER
+            assert mirror_icon(s1 + 7u64, s1) == WIN32_FALSE && get_last_error() == ERROR_INVALID_PARAMETER
+            assert rd_u64(s1) == 0x3A00_0000_0000_0010u64
+
+            // Inaccessible / low / wrap-around pointers fail with ERROR_NOACCESS.
+            assert mirror_icon(std.u64.MAX, 0u64) == WIN32_FALSE && get_last_error() == ERROR_NOACCESS
+            assert mirror_icon(0x100u64, 0u64) == WIN32_FALSE && get_last_error() == ERROR_NOACCESS
+            assert mirror_icon(bad_ptr, 0u64) == WIN32_FALSE && get_last_error() == ERROR_NOACCESS
+            assert mirror_icon(s2, bad_ptr) == WIN32_FALSE && get_last_error() == ERROR_NOACCESS
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.mirror_calls.is_empty() && m.destroyed_icons.is_empty() }
+
+            // Single valid small, single valid large, and one NULL handle slot.
+            let h1 = 0x3A00_0000_0000_0010u64
+            let h2 = 0x3A00_0000_0000_0020u64
+            wr_u64(s1, h1)
+            wr_u64(s2, 0u64)
+            assert mirror_icon(s1, 0u64) == WIN32_TRUE
+            assert rd_u64(s1) == h1 + 1u64
+            assert rd_u8(s1 - 1u64) == 0x5Au8 && rd_u8(s1 + 8u64) == 0x5Au8
+            assert mirror_icon(s1, s2) == WIN32_TRUE
+            assert rd_u64(s1) == h1 + 2u64 && rd_u64(s2) == 0u64
+            wr_u64(s2, h2)
+            assert mirror_icon(0u64, s2) == WIN32_TRUE
+            assert rd_u64(s2) == h2 + 1u64
+            wr_u64(s1, 0u64)
+            assert mirror_icon(s1, s2) == WIN32_TRUE
+            assert rd_u64(s1) == 0u64 && rd_u64(s2) == h2 + 2u64
+
+            // Both valid distinct handles mirror and destroy both originals once.
+            std.sync.Shared.with_mutex(sh) { mut m => m.mirror_calls.clear(); m.destroyed_icons.clear() }
+            wr_u64(s1, h1)
+            wr_u64(s2, h2)
+            assert mirror_icon(s1, s2) == WIN32_TRUE
+            assert rd_u64(s1) == h1 + 1u64 && rd_u64(s2) == h2 + 1u64
+            assert std.sync.Shared.with_mutex(sh) { mut m =>
+                m.mirror_calls.len() == 2u64 && m.destroyed_icons.len() == 2u64
+            }
+
+            // Pointer alias (s1, s1) mirrors once and destroys original once.
+            std.sync.Shared.with_mutex(sh) { mut m => m.mirror_calls.clear(); m.destroyed_icons.clear() }
+            wr_u64(s1, h1)
+            assert mirror_icon(s1, s1) == WIN32_TRUE && rd_u64(s1) == h1 + 1u64
+            assert std.sync.Shared.with_mutex(sh) { mut m =>
+                m.mirror_calls.len() == 1u64 && m.destroyed_icons.len() == 1u64 && m.destroyed_icons[0] == h1
+            }
+
+            // Handle alias (s1 != s2, *s1 == *s2) mirrors once, writes both, destroys once.
+            std.sync.Shared.with_mutex(sh) { mut m => m.mirror_calls.clear(); m.destroyed_icons.clear() }
+            wr_u64(s1, h1)
+            wr_u64(s2, h1)
+            assert mirror_icon(s1, s2) == WIN32_TRUE
+            assert rd_u64(s1) == h1 + 1u64 && rd_u64(s2) == h1 + 1u64
+            assert std.sync.Shared.with_mutex(sh) { mut m =>
+                m.mirror_calls.len() == 1u64 && m.destroyed_icons.len() == 1u64 && m.destroyed_icons[0] == h1
+            }
+
+            // Atomic rollback when second fails (or returns 0): slots preserved, temp destroyed.
+            std.sync.Shared.with_mutex(sh) { mut m => m.mirror_calls.clear(); m.destroyed_icons.clear() }
+            wr_u64(s1, h1)
+            wr_u64(s2, bad_h)
+            assert mirror_icon(s1, s2) == WIN32_FALSE && get_last_error() == ERROR_INVALID_HANDLE
+            assert rd_u64(s1) == h1 && rd_u64(s2) == bad_h
+            assert std.sync.Shared.with_mutex(sh) { mut m =>
+                m.destroyed_icons.len() == 1u64 && m.destroyed_icons[0] == h1 + 1u64
+            }
+            std.sync.Shared.with_mutex(sh) { mut m => m.destroyed_icons.clear() }
+            wr_u64(s2, zero_ret_h)
+            assert mirror_icon(s1, s2) == WIN32_FALSE && get_last_error() == ERROR_INVALID_HANDLE
+            assert rd_u64(s1) == h1 && rd_u64(s2) == zero_ret_h
+            assert std.sync.Shared.with_mutex(sh) { mut m =>
+                m.destroyed_icons.len() == 1u64 && m.destroyed_icons[0] == h1 + 1u64
+            }
+            assert mirror_icon(s2, s1) == WIN32_FALSE && get_last_error() == ERROR_INVALID_HANDLE
+            assert rd_u64(s1) == h1 && rd_u64(s2) == zero_ret_h
+
+            // In-place mirror result does not destroy the live handle.
+            std.sync.Shared.with_mutex(sh) { mut m => m.destroyed_icons.clear() }
+            wr_u64(s1, inplace_h)
+            assert mirror_icon(s1, 0u64) == WIN32_TRUE && rd_u64(s1) == inplace_h
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.destroyed_icons.is_empty() }
+
+            // Ordinal #414 dispatch after register_v5_overrides_post routes to slot 132.
+            let reg = win32_abi_core.DllRegistry.new()
+            register_exports(mut reg)
+            assert register_v5_overrides_post(mut reg, DISPATCH_BASE, DISPATCH_STRIDE) == 31u64
+            let .Ok(.FnPtr(va414)) = try reg.resolve_ordinal(DLL_COMCTL32, 414u16) else { assert false; return }
+            assert reg.resolve_name(DLL_COMCTL32, "MirrorIcon")? == .FnPtr(va414)
+            wr_u64(s1, h1)
+            assert dispatch_va_with_host(mut st, va414, Win64Args.from_host_call(s1, 0u64, 0u64, 0u64, 0u64)) == .Some(1u64)
+            assert rd_u64(s1) == h1 + 1u64
+        }
     }
 }

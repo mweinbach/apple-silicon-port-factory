@@ -906,11 +906,13 @@ pub fn mirror_icon(
     if small_va != 0u64 && large_va != 0u64 && small_va != large_va
         && abs_diff_u64(small_va, large_va) < 8u64
     {
+        set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
     }
     let old_small = 0u64
     if small_va != 0u64 {
         if !can_read_guest(small_va, 8u64) || !can_write_guest(small_va, 8u64) {
+            set_last_error(ERROR_NOACCESS)
             return WIN32_FALSE
         }
         old_small = rd_u64(small_va)
@@ -918,26 +920,35 @@ pub fn mirror_icon(
     let old_large = 0u64
     if large_va != 0u64 {
         if !can_read_guest(large_va, 8u64) || !can_write_guest(large_va, 8u64) {
+            set_last_error(ERROR_NOACCESS)
             return WIN32_FALSE
         }
         old_large = rd_u64(large_va)
     }
+    if old_small == 0u64 && old_large == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
     let new_small = 0u64
-    if small_va != 0u64 && old_small != 0u64 {
-        let .Some(m) = Comctl32ExtHost.mirror_icon(old_small) else {
+    if old_small != 0u64 {
+        let m = Comctl32ExtHost.mirror_icon(old_small) ?? 0u64
+        if m == 0u64 {
+            set_last_error(ERROR_INVALID_HANDLE)
             return WIN32_FALSE
         }
         new_small = m
     }
     let new_large = 0u64
-    if large_va != 0u64 && old_large != 0u64 {
-        if small_va == large_va {
+    if old_large != 0u64 {
+        if small_va == large_va || old_large == old_small {
             new_large = new_small
         } else {
-            let .Some(m) = Comctl32ExtHost.mirror_icon(old_large) else {
-                if new_small != 0u64 {
+            let m = Comctl32ExtHost.mirror_icon(old_large) ?? 0u64
+            if m == 0u64 {
+                if new_small != 0u64 && new_small != old_small {
                     let _ = Comctl32ExtHost.destroy_icon(new_small)
                 }
+                set_last_error(ERROR_INVALID_HANDLE)
                 return WIN32_FALSE
             }
             new_large = m
@@ -945,10 +956,14 @@ pub fn mirror_icon(
     }
     if small_va != 0u64 && old_small != 0u64 {
         wr_u64(small_va, new_small)
-        let _ = Comctl32ExtHost.destroy_icon(old_small)
     }
     if large_va != 0u64 && large_va != small_va && old_large != 0u64 {
         wr_u64(large_va, new_large)
+    }
+    if old_small != 0u64 && new_small != old_small {
+        let _ = Comctl32ExtHost.destroy_icon(old_small)
+    }
+    if old_large != 0u64 && old_large != old_small && new_large != old_large {
         let _ = Comctl32ExtHost.destroy_icon(old_large)
     }
     WIN32_TRUE

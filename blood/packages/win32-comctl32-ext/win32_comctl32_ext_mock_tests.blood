@@ -118,6 +118,11 @@ priv struct MockHostState {
     res_size: u64
     cursor_x: i32
     cursor_y: i32
+    bad_mirror_icons: Set<u64>
+    mirror_zero_icons: Set<u64>
+    mirror_inplace_icons: Set<u64>
+    mirror_calls: Vec<u64>
+    destroyed_icons: Vec<u64>
 }
 
 priv fn mock_state_new() -> MockHostState {
@@ -161,6 +166,11 @@ priv fn mock_state_new() -> MockHostState {
         res_size: 0u64
         cursor_x: 10
         cursor_y: 10
+        bad_mirror_icons: Set.new()
+        mirror_zero_icons: Set.new()
+        mirror_inplace_icons: Set.new()
+        mirror_calls: []
+        destroyed_icons: []
     }
 }
 
@@ -658,13 +668,23 @@ priv layer MockHost(move sh: std.sync.Shared<std.sync.Mutex<MockHostState>>): Co
         }
     }
     fn destroy_icon(hicon: u64) -> bool {
-        std.sync.Shared.with_mutex(sh) { mut m => m.icons.remove(hicon).is_some() }
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            m.destroyed_icons.push(hicon)
+            m.icons.remove(hicon).is_some()
+        }
     }
     fn destroy_cursor(hcur: u64) -> bool {
         std.sync.Shared.with_mutex(sh) { mut m => m.icons.remove(hcur).is_some() }
     }
     fn mirror_icon(hicon: u64) -> Option<u64> {
-        if hicon == 0u64 { .None } else { .Some(hicon + 1u64) }
+        if hicon == 0u64 { return .None }
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            m.mirror_calls.push(hicon)
+            if m.bad_mirror_icons.contains(hicon) { return .None }
+            if m.mirror_zero_icons.contains(hicon) { return .Some(0u64) }
+            if m.mirror_inplace_icons.contains(hicon) { return .Some(hicon) }
+            .Some(hicon + 1u64)
+        }
     }
     fn get_module_handle_w(_name: str) -> u64 { 0x1_0000_0000u64 }
     fn get_dc(_hwnd: u64) -> u64 {

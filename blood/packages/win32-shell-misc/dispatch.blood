@@ -37,8 +37,14 @@ pub const DISPATCH_END: u64 = DISPATCH_BASE + (TOTAL_EXPORT_COUNT * DISPATCH_STR
 
 /// Base address for internal COM vtable dispatch tokens (`ThreadRef` & `MemStream`).
 pub const DISPATCH_COM_BASE: u64 = DISPATCH_BASE + 0x1000
-/// Exclusive upper bound of internal COM vtable dispatch tokens.
-pub const DISPATCH_COM_END: u64 = DISPATCH_COM_BASE + (COM_METHOD_COUNT * DISPATCH_STRIDE)
+/// Number of reserved unexported internal host-dispatch slots after the COM vtable range.
+pub const INTERNAL_SLOT_COUNT: u64 = 1
+/// Default synthetic VA for internal `ShellHostHook.mirror_icon(hicon)` dispatch
+/// (returns the mirrored `HICON` without destroying `hicon`, or `0` on failure;
+/// never registered in `DllRegistry` or any synthetic PE EAT).
+pub const INTERNAL_MIRROR_ICON_VA: u64 = DISPATCH_COM_BASE + (COM_METHOD_COUNT * DISPATCH_STRIDE)
+/// Exclusive upper bound of internal COM vtable dispatch tokens and reserved internal host-dispatch slots.
+pub const DISPATCH_COM_END: u64 = DISPATCH_COM_BASE + ((COM_METHOD_COUNT + INTERNAL_SLOT_COUNT) * DISPATCH_STRIDE)
 
 // Notable Windows PE ordinals.
 pub const ORD_INIT_COMMON_CONTROLS: u16 = 17
@@ -875,6 +881,10 @@ pub fn dispatch_shell_misc_va(
 } {
     if export_id_from_va(base, stride, va) is .Some(id) {
         return dispatch_shell_misc_id(mut state, id, a)
+    }
+    if va == INTERNAL_MIRROR_ICON_VA {
+        if a.rcx == 0 { return .Some(0) }
+        return .Some(ShellHostHook.mirror_icon(a.rcx) ?? 0)
     }
     if va >= DISPATCH_COM_BASE && va < DISPATCH_COM_END {
         let delta = va - DISPATCH_COM_BASE

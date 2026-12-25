@@ -78,3 +78,47 @@ test "GetBestInterfaceEx validates non-zero IPv6 sin6_scope_id without clobberin
         assert guest_read_u32(best_va) == .Some(7u32)
     }
 }
+
+test "internal mirror_icon slot stays unexported and mirror_icon handles null/overlap/alias" {
+    assert INTERNAL_MIRROR_ICON_VA == 0xFFFF_5348_4D00_1110u64
+    assert DISPATCH_COM_END == INTERNAL_MIRROR_ICON_VA + DISPATCH_STRIDE
+    assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, INTERNAL_MIRROR_ICON_VA).is_none()
+    let reg = win32_abi_core.DllRegistry.new()
+    assert register_exports(mut reg)
+    assert reg.resolve_ordinal(DLL_COMCTL32, ORD_MIRROR_ICON)? == .FnPtr(export_token(EXP_MIRROR_ICON))
+
+    provide {
+        port_guest_mem.GuestMemSys,
+        ProcessQueryHook.ConfigFallback,
+        SubclassCallback.Zero,
+        GuestCallHook.Unavailable,
+        ShellHostHook.Unavailable,
+    } {
+        let (base, len) = alloc_test_region(PAGE_MIN)
+        defer free_test_region(base, len)
+        let st = ShellMiscState.default_state()
+        defer st.destroy()
+        let z = Win64Args {}
+        assert dispatch_shell_misc(mut st, INTERNAL_MIRROR_ICON_VA, z) == .Some(0)
+        assert dispatch_shell_misc(mut st, INTERNAL_MIRROR_ICON_VA, Win64Args.from_host_call(0x1004, 0, 0, 0, 0)) == .Some(0)
+        assert dispatch_shell_misc(mut st, DISPATCH_COM_END, z).is_none()
+
+        provide { TestShellHostLayer } {
+            assert dispatch_shell_misc(mut st, INTERNAL_MIRROR_ICON_VA, Win64Args.from_host_call(0x1004, 0, 0, 0, 0)) == .Some(0x1084)
+            assert dispatch_shell_misc(mut st, INTERNAL_MIRROR_ICON_VA, Win64Args.from_host_call(TEST_BAD_ICON, 0, 0, 0, 0)) == .Some(0)
+            let s1 = base + 0x41
+            let s2 = base + 0x51
+            assert guest_write_u64(s1, 0) && guest_write_u64(s2, 0)
+            assert mirror_icon(0, 0) == WIN32_FALSE
+            assert mirror_icon(s1, 0) == WIN32_FALSE
+            assert mirror_icon(s1, s2) == WIN32_FALSE
+            assert guest_write_u64(s1, 0x1004)
+            assert mirror_icon(s1, s1 + 1) == WIN32_FALSE
+            assert mirror_icon(0x100, 0) == WIN32_FALSE
+            assert mirror_icon(s1, s1) == WIN32_TRUE && guest_read_u64(s1) == .Some(0x1084)
+            assert guest_write_u64(s2, 0x1084)
+            assert mirror_icon(s1, s2) == WIN32_TRUE
+            assert guest_read_u64(s1) == .Some(0x1004) && guest_read_u64(s2) == .Some(0x1004)
+        }
+    }
+}

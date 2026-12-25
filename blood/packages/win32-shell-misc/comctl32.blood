@@ -589,15 +589,31 @@ pub fn dpa_sort(
 // ---------------------------------------------------------------------------
 
 /// `MirrorIcon(HICON *phiconSmall, HICON *phiconLarge) -> BOOL` (ordinal `414`).
-/// Delegates pixel/mask mirroring to `ShellHostHook` and commits both pointers
-/// atomically (if mirroring the second icon fails, the first mirrored copy is
-/// destroyed and neither caller slot is modified).
+/// Fallback used only when `wuser32` (`win32_comctl32_ext`) is omitted (e.g.
+/// minimal profile). Delegates pixel/mask mirroring to `ShellHostHook` and
+/// commits both pointers atomically (if mirroring the second icon fails, the
+/// first mirrored copy is destroyed and neither caller slot is modified).
 pub fn mirror_icon(
     phicon_small_va: u64,
     phicon_large_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, ShellHostHook } {
+    if phicon_small_va != 0 && phicon_large_va != 0 && phicon_small_va != phicon_large_va {
+        let diff = if phicon_small_va > phicon_large_va {
+            phicon_small_va - phicon_large_va
+        } else {
+            phicon_large_va - phicon_small_va
+        }
+        if diff < 8 {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+    }
     let old_small: u64 = 0
     if phicon_small_va != 0 {
+        if phicon_small_va <= 0xFFFF {
+            set_last_error(ERROR_NOACCESS)
+            return WIN32_FALSE
+        }
         let .Some(v) = guest_read_u64(phicon_small_va) else {
             set_last_error(ERROR_NOACCESS)
             return WIN32_FALSE
@@ -606,37 +622,55 @@ pub fn mirror_icon(
     }
     let old_large: u64 = 0
     if phicon_large_va != 0 {
+        if phicon_large_va <= 0xFFFF {
+            set_last_error(ERROR_NOACCESS)
+            return WIN32_FALSE
+        }
         let .Some(v) = guest_read_u64(phicon_large_va) else {
             set_last_error(ERROR_NOACCESS)
             return WIN32_FALSE
         }
         old_large = v
     }
+    if old_small == 0 && old_large == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
     let new_small: u64 = 0
-    if phicon_small_va != 0 && old_small != 0 {
-        let .Some(m) = ShellHostHook.mirror_icon(old_small) else {
+    if old_small != 0 {
+        let m = ShellHostHook.mirror_icon(old_small) ?? 0
+        if m == 0 {
             set_last_error(ERROR_INVALID_HANDLE)
             return WIN32_FALSE
         }
         new_small = m
     }
     let new_large: u64 = 0
-    if phicon_large_va != 0 && old_large != 0 {
-        let .Some(m) = ShellHostHook.mirror_icon(old_large) else {
-            if new_small != 0 {
-                ShellHostHook.destroy_icon(new_small)
+    if old_large != 0 {
+        if phicon_small_va == phicon_large_va || old_large == old_small {
+            new_large = new_small
+        } else {
+            let m = ShellHostHook.mirror_icon(old_large) ?? 0
+            if m == 0 {
+                if new_small != 0 && new_small != old_small {
+                    ShellHostHook.destroy_icon(new_small)
+                }
+                set_last_error(ERROR_INVALID_HANDLE)
+                return WIN32_FALSE
             }
-            set_last_error(ERROR_INVALID_HANDLE)
-            return WIN32_FALSE
+            new_large = m
         }
-        new_large = m
     }
     if phicon_small_va != 0 && old_small != 0 {
         let _ = guest_write_u64(phicon_small_va, new_small)
+    }
+    if phicon_large_va != 0 && phicon_large_va != phicon_small_va && old_large != 0 {
+        let _ = guest_write_u64(phicon_large_va, new_large)
+    }
+    if old_small != 0 && new_small != old_small {
         ShellHostHook.destroy_icon(old_small)
     }
-    if phicon_large_va != 0 && old_large != 0 {
-        let _ = guest_write_u64(phicon_large_va, new_large)
+    if old_large != 0 && old_large != old_small && new_large != old_large {
         ShellHostHook.destroy_icon(old_large)
     }
     WIN32_TRUE
