@@ -1,0 +1,554 @@
+/// Intra-module branch patching, `±4 GiB` PIC far-link islands, and pinned bank-0
+/// table emission helpers for relocatable ARM64 static AOT Mach-O objects (`.aot.o`).
+///
+/// Mirrors `x86_aot_cache/loader.blood`'s branch validation (`is_cond_branch_word`,
+/// `is_cond_site` protection, `TBZ`/`TBNZ` `imm14` re-targeting, and unresolved-link
+/// fallback restoration) while encoding far-link islands as 16-byte position-independent
+/// stubs (`adrp x16, page; add x16, x16, #lo12; br x16; nop`) that require zero Mach-O
+/// relocations because `(__TEXT, __saot_code)` is aligned to `4096` bytes (`2^12`).
+namespace factory_bundle
+
+/// Byte stride of one 16-byte-aligned PIC far-link island
+/// (`adrp x16, page; add x16, x16, #lo12; br x16; nop`).
+priv const STATIC_FAR_ISLAND_BYTES: u64 = 16u64
+/// Signed byte reach magnitude of ARM64 `B`/`BL` (`[-128 MiB, +128 MiB)`).
+priv const STATIC_BRANCH_LIMIT: i64 = 128i64 << 20
+/// Signed word reach magnitude of ARM64 `B.cond`/`CBZ`/`CBNZ` (`[-1 MiB, +1 MiB)`).
+priv const STATIC_COND_IMM19_LIMIT: i64 = 1i64 << 18
+/// Signed word reach magnitude of ARM64 `TBZ`/`TBNZ` (`[-32 KiB, +32 KiB)`).
+priv const STATIC_TBZ_IMM14_LIMIT: i64 = 1i64 << 13
+/// Maximum fixed-point iterations when sizing per-bank trailing far-link slabs.
+priv const STATIC_FAR_LAYOUT_MAX_ITERS: u64 = 64u64
+/// `add x16, x16, #0` (64-bit immediate, shift `0`).
+priv const ARM64_ADD_X16_X16_IMM0: u32 = 0x9100_0210u32
+
+priv struct StaticFarSlabPlan {
+    lo_off: u64
+    len: u64
+    used: u64
+    islands: Map<u64, u64>
+}
+
+@derive(Copy)
+priv struct StaticPlannedFarIsland {
+    off: u64
+    target_rt_off: u64
+}
+
+priv struct StaticBankLayout {
+    bank_flat_offs: Vec<u32>
+    bank_ends: Vec<u64>
+    bank_rt_offs: Vec<u64>
+    bank_shifts: Vec<u64>
+    far_plans: Vec<StaticFarSlabPlan>
+    total_code_len: u64
+}
+
+@derive(Copy)
+priv struct StaticFarLinkCand {
+    src_bi: u64
+    site_flat: u32
+    dst_bi: u64
+    target_flat: u32
+}
+
+@derive(Copy, Default, Eq)
+priv struct StaticLinkCounts {
+    linked_direct: u64 = 0u64
+    linked_cond: u64 = 0u64
+    far_islands_emitted: u64 = 0u64
+}
+
+/// Return `true` iff `word` is an ARM64 `B.cond`, `CBZ`, `CBNZ`, `TBZ`, or `TBNZ`
+/// (matching `x86_aot_cache/loader.blood`'s `is_cond_branch_word`).
+priv fn is_cond_branch_word(word: u32) -> bool {
+    (word & 0xFF00_0010u32) == 0x5400_0000u32
+        || (word & 0x7E00_0000u32) == 0x3400_0000u32
+        || (word & 0x7E00_0000u32) == 0x3600_0000u32
+}
+
+/// Return `true` iff `word` is an ARM64 unconditional `B` or `BL`.
+priv fn is_uncond_branch_word(word: u32) -> bool {
+    (word & 0x7C00_0000u32) == 0x1400_0000u32
+}
+
+/// Re-encode an ARM64 `B.cond`/`CBZ`/`CBNZ` (`imm19`, `±1 MiB`) or `TBZ`/`TBNZ`
+/// (`imm14`, bits `18:5`, `±32 KiB`) with signed word offset `delta_words`.
+/// Returns `.None` if `old` is not a conditional branch or `delta_words` overflows.
+priv fn try_patch_cond_branch(old: u32, delta_words: i64) -> Option<u32> {
+    if (old & 0xFF00_0010u32) == 0x5400_0000u32 || (old & 0x7E00_0000u32) == 0x3400_0000u32 {
+        if delta_words < -STATIC_COND_IMM19_LIMIT || delta_words >= STATIC_COND_IMM19_LIMIT {
+            return .None
+        }
+        let imm19 = signed_delta_to_u32(delta_words) & 0x7_FFFFu32
+        .Some((old & 0xFF00_001Fu32) | (imm19 << 5u32))
+    } else if (old & 0x7E00_0000u32) == 0x3600_0000u32 {
+        if delta_words < -STATIC_TBZ_IMM14_LIMIT || delta_words >= STATIC_TBZ_IMM14_LIMIT {
+            return .None
+        }
+        let imm14 = signed_delta_to_u32(delta_words) & 0x3FFFu32
+        .Some((old & 0xFFF8_001Fu32) | (imm14 << 5u32))
+    } else {
+        .None
+    }
+}
+
+/// Encode an ARM64 `B` (for `NOP` or `B`) or `BL` (preserving bit `31` of `old`) for a
+/// 4-byte-aligned signed byte displacement in `[-128 MiB, +128 MiB)`.
+priv fn try_encode_uncond_branch(old: u32, delta_bytes: i64) -> Option<u32> {
+    if (delta_bytes & 3i64) != 0i64 || delta_bytes < -STATIC_BRANCH_LIMIT || delta_bytes >= STATIC_BRANCH_LIMIT {
+        return .None
+    }
+    let link_bit = if old == aot_format.ARM64_NOP { 0u32 } else { old & 0x8000_0000u32 }
+    let imm26 = signed_delta_to_u32(delta_bytes / 4i64) & 0x03FF_FFFFu32
+    .Some(0x1400_0000u32 | link_bit | imm26)
+}
+
+/// Encode `adrp x16, #delta_pages` between two 4-byte-aligned offsets inside a
+/// 4096-byte-aligned `(__TEXT, __saot_code)` section (`[-4 GiB, +4 GiB - 4 KiB]`).
+/// Returns `.None` if `delta_pages` exceeds the signed 21-bit immediate range.
+@overflow(wrap)
+priv fn encode_adrp_x16_checked(isl_off: u64, target_off: u64) -> Option<u32> {
+    if (isl_off & 3u64) != 0u64 || (target_off & 3u64) != 0u64 {
+        return .None
+    }
+    let isl_page = (isl_off >> 12u64).to_i64()
+    let tgt_page = (target_off >> 12u64).to_i64()
+    let delta_pages = tgt_page - isl_page
+    let min_p = -(1i64 << 20)
+    let max_p = (1i64 << 20) - 1i64
+    if delta_pages < min_p || delta_pages > max_p {
+        return .None
+    }
+    let imm = delta_pages.cast_unsigned().to_u32()
+    let immlo = imm & 3u32
+    let immhi = (imm >> 2u32) & 0x0007_FFFFu32
+    .Some(ARM64_ADRP_X16 | (immlo << 29u32) | (immhi << 5u32))
+}
+
+/// Encode `add x16, x16, #(target_off & 0xFFF)` (exact under any 4096-byte-aligned base).
+priv fn encode_add_x16_lo12(target_off: u64) -> u32 {
+    let lo12 = (target_off & 0xFFFu64).to_u32()
+    ARM64_ADD_X16_X16_IMM0 | (lo12 << 10u32)
+}
+
+priv fn static_rt_off_u64(img: aot_format.Image, bank_shifts: [u64], flat_off: u32) -> u64 {
+    if bank_shifts.is_empty() {
+        flat_off.to_u64()
+    } else {
+        let bi = img.bank_index_of(flat_off)
+        flat_off.to_u64() + bank_shifts[bi]
+    }
+}
+
+priv fn static_rt_off_u32(
+    img: aot_format.Image,
+    bank_shifts: [u64],
+    flat_off: u32,
+    ctx: str,
+) -> u32 fails { BundleError } {
+    push_u32_checked(static_rt_off_u64(img, bank_shifts, flat_off), ctx)?
+}
+
+priv fn read_flat_code_word(img: aot_format.Image, flat_off: u32) -> u32 fails { BundleError } {
+    let off = flat_off.to_u64()
+    if off < aot_format.AOT_STUBS_BYTES || (off & 3u64) != 0u64 {
+        fail BundleError.InvalidAot { message: "invalid code word offset $flat_off" }
+    }
+    let idx = (off - aot_format.AOT_STUBS_BYTES) / 4u64
+    if idx >= img.code.len() {
+        fail BundleError.InvalidAot { message: "out-of-bounds code word offset $flat_off" }
+    }
+    img.code[idx]
+}
+
+priv fn build_static_bank_layout_for_slabs(
+    img: aot_format.Image,
+    slab_bytes: [u64],
+) -> StaticBankLayout fails { BundleError } {
+    let bank_count = img.bank_count()
+    let banks = img.stub_banks_view()
+    let bank_flat_offs: Vec<u32> = Vec.with_capacity(bank_count)
+    let bank_ends: Vec<u64> = Vec.with_capacity(bank_count)
+    let bank_rt_offs: Vec<u64> = Vec.with_capacity(bank_count)
+    let bank_shifts: Vec<u64> = Vec.with_capacity(bank_count)
+    let far_plans: Vec<StaticFarSlabPlan> = Vec.with_capacity(bank_count)
+    let cursor: u64 = 0u64
+    let u32_max = std.u32.MAX.to_u64()
+    for bi in 0u64..bank_count {
+        let bo = if banks.is_empty() { 0u32 } else { banks[bi] }
+        let bo64 = bo.to_u64()
+        let b_end = img.bank_end(bi)
+        let bank_len = b_end - bo64
+        if bi > 0u64 {
+            cursor = aot_align(cursor, STATIC_FAR_ISLAND_BYTES, "bank align")?
+        }
+        let rt_off = cursor
+        let shift = rt_off - bo64
+        bank_flat_offs.push(bo)
+        bank_ends.push(b_end)
+        bank_rt_offs.push(rt_off)
+        bank_shifts.push(shift)
+        let after_bank = aot_add(rt_off, bank_len, "bank end")?
+        let req = slab_bytes[bi]
+        let far_lo = if req > 0u64 {
+            aot_align(after_bank, STATIC_FAR_ISLAND_BYTES, "far slab")?
+        } else {
+            after_bank
+        }
+        let far_len: u64 = if req > 0u64
+            && far_lo >= rt_off
+            && far_lo - rt_off <= aot_format.AOT_BANK_MAX_REACH
+            && far_lo <= u32_max
+        {
+            let bank_rem = aot_format.AOT_BANK_MAX_REACH - (far_lo - rt_off)
+            let u32_rem = u32_max - far_lo
+            let cap = std.num.min(bank_rem, u32_rem)
+            let aligned_cap = cap - (cap % STATIC_FAR_ISLAND_BYTES)
+            std.num.min(req, aligned_cap)
+        } else {
+            0u64
+        }
+        far_plans.push(StaticFarSlabPlan { lo_off: far_lo, len: far_len, used: 0u64, islands: Map.new() })
+        cursor = if far_len > 0u64 {
+            aot_add(far_lo, far_len, "far slab end")?
+        } else {
+            after_bank
+        }
+    }
+    let _ = push_u32_checked(cursor, "static AOT code_len")?
+    StaticBankLayout {
+        bank_flat_offs: move bank_flat_offs
+        bank_ends: move bank_ends
+        bank_rt_offs: move bank_rt_offs
+        bank_shifts: move bank_shifts
+        far_plans: move far_plans
+        total_code_len: cursor
+    }
+}
+
+/// Size each bank's trailing 16-byte-aligned PIC far-link slab via a monotone fixed-point
+/// scan. When no link crosses `±128 MiB` (and `force_far_links == false`), all slabs stay
+/// `0` bytes and every bank keeps its exact flat `.aot` offset.
+priv fn plan_static_bank_layout(
+    img: aot_format.Image,
+    eligible_blocks: [u64],
+    live_targets_flat: Map<u64, (u32, u32)>,
+    skip_hook_vas: [u64],
+    force_far_links: bool,
+) -> StaticBankLayout fails { BundleError } {
+    let bank_count = img.bank_count()
+    let slab_bytes: Vec<u64> = Vec.filled(bank_count, 0u64)
+    if bank_count <= 1u64 && !force_far_links {
+        return build_static_bank_layout_for_slabs(img, slab_bytes.view_of())?
+    }
+    let cands: Vec<StaticFarLinkCand> = []
+    for b_idx in eligible_blocks {
+        let b = img.blocks[b_idx]
+        let links = try { img.links_of(b)? } catch { e => fail map_aot_err(e) }
+        for l in links {
+            let .Some((target_flat, target_guest)) = live_targets_flat.lookup(l.target) else { continue }
+            if !skip_hook_vas.is_empty()
+                && aot_format.range_hits_sorted_va(skip_hook_vas, l.target, target_guest)
+            {
+                continue
+            }
+            let orig = read_flat_code_word(img, l.site_off)?
+            if is_cond_branch_word(orig) {
+                continue
+            }
+            let src_bi = img.bank_index_of(l.site_off)
+            let dst_bi = img.bank_index_of(target_flat)
+            if src_bi != dst_bi || force_far_links {
+                cands.push(StaticFarLinkCand { src_bi, site_flat: l.site_off, dst_bi, target_flat })
+            }
+        }
+    }
+    if cands.is_empty() {
+        return build_static_bank_layout_for_slabs(img, slab_bytes.view_of())?
+    }
+    let far_sets: Vec<Set<u32>> = Vec.with_capacity(bank_count)
+    for _ in 0u64..bank_count {
+        far_sets.push(Set.new())
+    }
+    let layout = build_static_bank_layout_for_slabs(img, slab_bytes.view_of())?
+    for _ in 0u64..STATIC_FAR_LAYOUT_MAX_ITERS {
+        let shifts = layout.bank_shifts.view_of()
+        for c in cands {
+            let site_rt = c.site_flat.to_u64() + shifts[c.src_bi]
+            let tgt_rt = c.target_flat.to_u64() + shifts[c.dst_bi]
+            let delta = tgt_rt.to_i64() - site_rt.to_i64()
+            if force_far_links || delta < -STATIC_BRANCH_LIMIT || delta >= STATIC_BRANCH_LIMIT {
+                let _ = far_sets[c.src_bi].insert(c.target_flat)
+            }
+        }
+        let next_slabs: Vec<u64> = Vec.with_capacity(bank_count)
+        for bi in 0u64..bank_count {
+            let need = aot_mul(far_sets[bi].len(), STATIC_FAR_ISLAND_BYTES, "far slab size")?
+            next_slabs.push(std.num.max(slab_bytes[bi], need))
+        }
+        let next_layout = build_static_bank_layout_for_slabs(img, next_slabs.view_of())?
+        let changed = false
+        for bi in 0u64..bank_count {
+            let granted = next_layout.far_plans[bi].len
+            if granted > layout.far_plans[bi].len {
+                changed = true
+            }
+            slab_bytes[bi] = granted
+        }
+        layout = move next_layout
+        if !changed {
+            break
+        }
+    }
+    layout
+}
+
+priv fn alloc_static_far_island(
+    mut far_plans: Vec<StaticFarSlabPlan>,
+    bank_idx: u64,
+    target_rt_off: u64,
+    mut islands: Vec<StaticPlannedFarIsland>,
+) -> Option<u64> {
+    if bank_idx >= far_plans.len() {
+        return .None
+    }
+    if far_plans[bank_idx].islands.lookup(target_rt_off) is .Some(existing) {
+        return .Some(existing)
+    }
+    let used = far_plans[bank_idx].used
+    let len = far_plans[bank_idx].len
+    if len < STATIC_FAR_ISLAND_BYTES || used > len - STATIC_FAR_ISLAND_BYTES {
+        return .None
+    }
+    let isl_off = far_plans[bank_idx].lo_off + used
+    if encode_adrp_x16_checked(isl_off, target_rt_off).is_none() {
+        return .None
+    }
+    far_plans[bank_idx].used = used + STATIC_FAR_ISLAND_BYTES
+    far_plans[bank_idx].islands.insert(target_rt_off, isl_off)
+    islands.push(StaticPlannedFarIsland { off: isl_off, target_rt_off })
+    .Some(isl_off)
+}
+
+/// Restore an unresolved/skipped `LinkEnt` slot to its safe fallback/NOP target
+/// (matching `x86_aot_cache/loader.blood`): leaves `NOP` and conditional branch sites
+/// untouched, and re-targets `B`/`BL` to `fb_rt` when `fb_rt != site_rt` (preserving
+/// link bit `31`).
+priv fn patch_unresolved_fallback(mut code_buf: Vec<u32>, site_rt: u64, fb_rt: u64, old: u32) {
+    if old == aot_format.ARM64_NOP || is_cond_branch_word(old) || !is_uncond_branch_word(old) {
+        return
+    }
+    if fb_rt == site_rt {
+        return
+    }
+    let fb_delta = fb_rt.to_i64() - site_rt.to_i64()
+    if try_encode_uncond_branch(old, fb_delta) is .Some(fb_word) {
+        code_buf[site_rt / 4u64] = fb_word
+    }
+}
+
+priv fn try_retarget_cond_off(
+    img: aot_format.Image,
+    bank_shifts: [u64],
+    cond_flat: u32,
+    dest_rt: u64,
+    mut code_buf: Vec<u32>,
+) -> bool {
+    if cond_flat == aot_format.NO_COND_OFF {
+        return false
+    }
+    let cond_rt = static_rt_off_u64(img, bank_shifts, cond_flat)
+    let cond_delta_words = (dest_rt.to_i64() - cond_rt.to_i64()) / 4i64
+    let cw = cond_rt / 4u64
+    if try_patch_cond_branch(code_buf[cw], cond_delta_words) is .Some(pw) {
+        code_buf[cw] = pw
+        true
+    } else {
+        false
+    }
+}
+
+/// Validate static dispatch assumptions, patch eligible intra-module direct/conditional
+/// links (emitting deduplicated 16-byte PIC far-link islands when `|delta| >= 128 MiB` or
+/// `force_far_links` is set), and restore unresolved `B`/`BL` slots to `fallback_off`.
+priv fn patch_static_links_and_islands(
+    module_name: str,
+    img: aot_format.Image,
+    eligible_blocks: [u64],
+    live_targets_rt: Map<u64, (u32, u32)>,
+    host_entries: Set<u64>,
+    mut extra_routes: Map<u64, bool>,
+    mut layout: StaticBankLayout,
+    mut code_buf: Vec<u32>,
+    skip_hook_vas: [u64],
+    force_far_links: bool,
+) -> StaticLinkCounts fails { BundleError } {
+    let counts = StaticLinkCounts {}
+    let islands: Vec<StaticPlannedFarIsland> = []
+    let shifts = layout.bank_shifts.clone()
+
+    for b_idx in eligible_blocks {
+        let b = img.blocks[b_idx]
+        let assumes = try { img.assume_of(b)? } catch { e => fail map_aot_err(e) }
+        for pair in assumes {
+            let ip = pair.0
+            let host = pair.1
+            if live_targets_rt.contains(ip) {
+                if host {
+                    fail BundleError.InvalidAot { message: "$module_name: inconsistent static dispatch assumption at $ip" }
+                }
+            } else if host_entries.contains(ip) {
+                if !host {
+                    fail BundleError.InvalidAot { message: "$module_name: inconsistent static dispatch assumption at $ip" }
+                }
+            } else {
+                match extra_routes.lookup(ip) {
+                    .Some(prev) if prev != host => {
+                        fail BundleError.InvalidAot { message: "$module_name: inconsistent static dispatch assumption at $ip" }
+                    }
+                    .Some(_) => {}
+                    .None => extra_routes.insert(ip, host)
+                }
+            }
+        }
+
+        let links = try { img.links_of(b)? } catch { e => fail map_aot_err(e) }
+        for l in links {
+            let site_rt = static_rt_off_u64(img, shifts.view_of(), l.site_off)
+            let fb_rt = static_rt_off_u64(img, shifts.view_of(), l.fallback_off)
+            let site_w = site_rt / 4u64
+            let old = code_buf[site_w]
+            let is_nop = old == aot_format.ARM64_NOP
+            let is_uncond = is_uncond_branch_word(old)
+            let is_cond_site = is_cond_branch_word(old)
+            if !is_nop && !is_uncond && !is_cond_site {
+                fail BundleError.InvalidAot {
+                    message: "$module_name: unexpected ARM64 word $old at link site ${l.site_off}"
+                }
+            }
+            let .Some((target_off, target_guest)) = live_targets_rt.lookup(l.target) else {
+                patch_unresolved_fallback(mut code_buf, site_rt, fb_rt, old)
+                continue
+            }
+            if !skip_hook_vas.is_empty()
+                && aot_format.range_hits_sorted_va(skip_hook_vas, l.target, target_guest)
+            {
+                patch_unresolved_fallback(mut code_buf, site_rt, fb_rt, old)
+                continue
+            }
+            let target_rt = target_off.to_u64()
+            let delta = target_rt.to_i64() - site_rt.to_i64()
+            if is_cond_site {
+                // Never overwrite a conditional branch at `site_off` with an unconditional `B`.
+                if try_patch_cond_branch(old, delta / 4i64) is .Some(pw) {
+                    code_buf[site_w] = pw
+                    counts.linked_direct += 1u64
+                    counts.linked_cond += 1u64
+                }
+                continue
+            }
+            if !force_far_links && delta >= -STATIC_BRANCH_LIMIT && delta < STATIC_BRANCH_LIMIT {
+                if target_rt == site_rt + 4u64
+                    && (is_nop || (old & 0xFC00_0000u32) == 0x1400_0000u32)
+                {
+                    code_buf[site_w] = aot_format.ARM64_NOP
+                } else if try_encode_uncond_branch(old, delta) is .Some(br) {
+                    code_buf[site_w] = br
+                } else {
+                    patch_unresolved_fallback(mut code_buf, site_rt, fb_rt, old)
+                    continue
+                }
+                counts.linked_direct += 1u64
+                if try_retarget_cond_off(img, shifts.view_of(), l.cond_off, target_rt, mut code_buf) {
+                    counts.linked_cond += 1u64
+                }
+                continue
+            }
+            let src_bi = img.bank_index_of(l.site_off)
+            if alloc_static_far_island(mut layout.far_plans, src_bi, target_rt, mut islands) is .Some(isl_rt) {
+                let isl_delta = isl_rt.to_i64() - site_rt.to_i64()
+                if try_encode_uncond_branch(old, isl_delta) is .Some(isl_br) {
+                    code_buf[site_w] = isl_br
+                    counts.linked_direct += 1u64
+                    if try_retarget_cond_off(img, shifts.view_of(), l.cond_off, isl_rt, mut code_buf) {
+                        counts.linked_cond += 1u64
+                    }
+                    continue
+                }
+            }
+            patch_unresolved_fallback(mut code_buf, site_rt, fb_rt, old)
+        }
+    }
+
+    for fi in islands {
+        let .Some(adrp_w) = encode_adrp_x16_checked(fi.off, fi.target_rt_off) else {
+            fail BundleError.Overflow { context: "$module_name: far-link island ADRP exceeds +-4 GiB" }
+        }
+        let iw = fi.off / 4u64
+        code_buf[iw] = adrp_w
+        code_buf[iw + 1u64] = encode_add_x16_lo12(fi.target_rt_off)
+        code_buf[iw + 2u64] = ARM64_BR_X16
+        code_buf[iw + 3u64] = aot_format.ARM64_NOP
+    }
+    counts.far_islands_emitted = islands.len()
+    counts
+}
+
+/// Stamp bank 0's PIC 30-entry `APFT` fast-thunk table at `STATIC_FAST_THUNK_BANK_OFF`
+/// (`1024`) and additive `ExtPinnedStubBank` at `EXT_STUB_BANK_OFF` (`3456..4080`),
+/// verifying zero overlap with the primary `PinnedStubBank` and the `4080` `host_xfer`
+/// veneer slot (matching `x86_aot_cache/loader.blood`).
+priv fn stamp_pinned_bank0_tables(
+    module_name: str,
+    auto_stub_words_len: u64,
+    auto_stub_offs: x86_jit.StubBankOffsets,
+    veneer_bank_word: u64,
+    bank_w: u64,
+    mut code_buf: Vec<u32>,
+) fails { BundleError } {
+    let ft_off_w = (x86_jit.STATIC_FAST_THUNK_BANK_OFF / 4u32).to_u64()
+    let ext_off_b = x86_jit.EXT_STUB_BANK_OFF.to_u64()
+    let ext_end_b = x86_jit.EXT_STUB_BANK_END_OFF.to_u64()
+    if (ext_off_b & 3u64) != 0u64 || (ext_end_b & 3u64) != 0u64 || ext_off_b > ext_end_b {
+        fail BundleError.InvalidAot {
+            message: "$module_name: invalid ExtPinnedStubBank bounds [$ext_off_b..$ext_end_b)"
+        }
+    }
+    let ext_off_w = ext_off_b / 4u64
+    let ext_end_w = ext_end_b / 4u64
+    let pinned_bank = x86_jit.PinnedStubBank.from_offsets(aot_format.BUILD_VBASE, auto_stub_offs)
+    // TODO(cpu_feats): switch to `x86_jit.emit_static_fast_thunk_table_words_with_feats`
+    // once `p0-x86-jit-stub` lands (keeps `fa7af2ea2` `cpu_feats = 0` compatibility).
+    let ft_words = x86_jit.emit_static_fast_thunk_table_words(pinned_bank)
+    if ft_words.is_empty()
+        || auto_stub_words_len > ft_off_w
+        || ft_off_w + ft_words.len() > ext_off_w
+    {
+        fail BundleError.InvalidAot {
+            message: "$module_name: static fast-thunk table (${ft_words.len()} words) overflows bank 0 [${x86_jit.STATIC_FAST_THUNK_BANK_OFF}..$ext_off_b)"
+        }
+    }
+    for wi in 0u64..ft_words.len() {
+        code_buf[bank_w + ft_off_w + wi] = ft_words[wi]
+    }
+    let ext_img = try {
+        x86_jit.emit_ext_pinned_stub_bank_words(aot_format.BUILD_VBASE + ext_off_b)?
+    } catch {
+        e => fail BundleError.InvalidAot {
+            message: "$module_name: failed to emit ExtPinnedStubBank: ${x86_jit.JitError.to_string(e)}"
+        }
+    }
+    if ext_img.words.is_empty()
+        || auto_stub_words_len > ext_off_w
+        || ext_off_w + ext_img.words.len() > ext_end_w
+        || ext_end_w > veneer_bank_word
+    {
+        fail BundleError.InvalidAot {
+            message: "$module_name: ExtPinnedStubBank (${ext_img.words.len()} words) overflows bank 0 [$ext_off_b..$ext_end_b)"
+        }
+    }
+    for wi in 0u64..ext_img.words.len() {
+        code_buf[bank_w + ext_off_w + wi] = ext_img.words[wi]
+    }
+}

@@ -189,6 +189,17 @@ pub struct PrewarmOptions {
     /// `FEAT_LSE2` (e.g. from `load_runtime_lse2`). When `jit.lse2_tso` is `true`, blocks
     /// at these RVAs are compiled with `lse2_tso = false` (safe inline alignment checks).
     pub extra_lse2_strict_rvas: Vec<u64> = []
+    /// Inclusive lower bound of an optional module-relative read-only range
+    /// `[ro_base, ro_end)` (e.g. `.rdata` RVAs, added to `base_va` when passed to
+    /// `x86_jit.JitOptions.{ro_base, ro_end}`). Disabled when `ro_base >= ro_end`
+    /// (default `(0, 0)`). Folded into `AotKey.codegen_hash` and `AotKey.knobs`
+    /// (`KNOB_BIT_RO_PLAIN`) whenever enabled.
+    pub ro_base: u64 = 0u64
+    /// Exclusive upper bound of the optional module-relative read-only range (RVA).
+    pub ro_end: u64 = 0u64
+    /// Optional raw bytes backing `[ro_base, ro_end)` (`ro_bytes.len() == ro_end - ro_base`)
+    /// for immutable `ldr_lit` / `mov_imm` folding in `x86_jit`. Defaults to empty (disabled).
+    pub ro_bytes: Vec<u8> = []
 }
 
 /// Resolve the effective `flags_dead_at_call` flag for `opts`: honors
@@ -242,6 +253,9 @@ pub fn PrewarmOptions.default() -> PrewarmOptions {
         split_hot_cold_override: .None
         extra_callback_rvas: []
         extra_lse2_strict_rvas: []
+        ro_base: 0u64
+        ro_end: 0u64
+        ro_bytes: []
     }
 }
 
@@ -386,7 +400,7 @@ priv fn find_pdata_range(pdata: [PdataRange], rva: u64) -> Option<PdataRange> {
     if rva32 < pr.end_rva { .Some(pr) } else { .None }
 }
 
-priv fn validate_prewarm_opts(opts: PrewarmOptions) fails { AotCacheError } {
+priv fn validate_prewarm_opts(opts: PrewarmOptions, eff_jit: x86_jit.JitOptions) fails { AotCacheError } {
     if opts.jit.max_insns == 0u32 || opts.jit.max_words == 0u64 {
         fail .InvalidOptions { reason: "jit max_insns and max_words must be positive" }
     }
@@ -395,6 +409,11 @@ priv fn validate_prewarm_opts(opts: PrewarmOptions) fails { AotCacheError } {
     }
     if opts.max_host_code_bytes > aot_format.MAX_CODE {
         fail .InvalidOptions { reason: "max_host_code_bytes exceeds aot_format.MAX_CODE" }
+    }
+    if !opts.ro_bytes.is_empty() {
+        if eff_jit.ro_base >= eff_jit.ro_end || opts.ro_bytes.len() != eff_jit.ro_end - eff_jit.ro_base {
+            fail .InvalidOptions { reason: "ro_bytes length must match active [ro_base, ro_end) span" }
+        }
     }
     let max_stub_words = aot_format.AOT_STUBS_BYTES / aot_format.CODE_WORD_BYTES
     for i in 0u64..aot_format.STUB_COUNT {
@@ -1410,6 +1429,11 @@ priv fn can_relocate_split(
             } else if !in_hot && tgt_b < main_b {
                 if !fits_adr_imm21(imm_b - delta_b) { return false }
             }
+        } else if in_hot && (w & 0x3B00_0000u32) == 0x1800_0000u32 {
+            // Never split a PC-relative `ldr` literal away from its tail literal pool.
+            let imm = sign_extend_u32((w >> 5u32) & 0x0007_FFFFu32, 19u32)
+            let tgt = ii + imm
+            if tgt >= main_i && tgt < wlen_i { return false }
         }
     }
     true
@@ -2475,10 +2499,36 @@ priv fn add_region_opt_stats(mut dst: aot_format.OptStats, src: x86_jit.RegionSt
     dst.branches += src.branches_folded.to_u64()
 }
 
+priv fn compile_block_with_opt_ro(
+    insns: [x86_ir.DecodedInsn],
+    jit: x86_jit.JitOptions,
+    exit_live: u8,
+    stub_opts: x86_jit.StubCompileOptions,
+    ro_bytes: [u8],
+) -> x86_jit.CompileStubOutcome fails { x86_jit.JitError } {
+    // `x86_jit` currently exposes `ro_bytes` folding only on `compile_block_outcome_with_ro`
+    // (which omits `StubCompileOptions` and `opt_region`). Once `x86_jit` adds a stub-aware
+    // `ro_bytes` entry point, thread it here so pinned/stubs/opt blocks also fold `ldr_lit`.
+    if ro_bytes_folding_active(jit, ro_bytes.len()) {
+        match move x86_jit.compile_block_outcome_with_ro(insns, jit, exit_live, ro_bytes)? {
+            .Bailout { at_rip, reason } => .Bailout { at_rip, reason }
+            .Compiled(blk) => .Compiled(x86_jit.CompiledStubBlock {
+                block: move blk
+                stub_sites: []
+                is_guarded_indirect_call: false
+                bail_kinds: []
+            })
+        }
+    } else {
+        x86_jit.compile_block_outcome_with_stubs(insns, jit, exit_live, stub_opts)?
+    }
+}
+
 priv fn compile_one_item(
     data: [u8],
     spans: [CodeSpan],
     ro_spans: [CodeSpan],
+    ro_bytes: [u8],
     pdata: [PdataRange],
     cfg: CompileConfig,
     skip_hook_vas: [u64],
@@ -2642,7 +2692,7 @@ priv fn compile_one_item(
         refine_region_side_exit_liveness(data, spans, pdata, cfg, cur_root, skip_hook_vas, mut reg)
         try x86_jit.compile_region_outcome_with_stats(reg, blk_jit, stub_opts)
     } else {
-        match move (try x86_jit.compile_block_outcome_with_stubs(insns.view_of(), blk_jit, exit_live, stub_opts)) {
+        match move (try compile_block_with_opt_ro(insns.view_of(), blk_jit, exit_live, stub_opts, ro_bytes)) {
             .Err(e) => .Err(e)
             .Ok(.Bailout { at_rip, reason }) => .Ok(.Bailout { at_rip, reason })
             .Ok(.Compiled(sb)) => {
@@ -2781,6 +2831,7 @@ priv fn compile_batch(
     data: [u8],
     spans: [CodeSpan],
     ro_spans: [CodeSpan],
+    ro_bytes: [u8],
     pdata: [PdataRange],
     cfg: CompileConfig,
     skip_hook_vas: [u64],
@@ -2793,7 +2844,7 @@ priv fn compile_batch(
     let out: Vec<BatchOutcome> = Vec.with_capacity(hi - lo)
     let i = lo
     while i < hi {
-        out.push(compile_one_item(data, spans, ro_spans, pdata, cfg, skip_hook_vas, lse2_strict_rvas, wave_items[i], wave_hints))
+        out.push(compile_one_item(data, spans, ro_spans, ro_bytes, pdata, cfg, skip_hook_vas, lse2_strict_rvas, wave_items[i], wave_hints))
         i += 1u64
     }
     out
@@ -2803,6 +2854,7 @@ priv fn compile_wave_seq(
     data: [u8],
     spans: [CodeSpan],
     ro_spans: [CodeSpan],
+    ro_bytes: [u8],
     pdata: [PdataRange],
     cfg: CompileConfig,
     skip_hook_vas: [u64],
@@ -2816,7 +2868,7 @@ priv fn compile_wave_seq(
     for bi in 0u64..n_batches {
         let lo = bi * PARALLEL_BATCH_BLOCKS
         let hi = std.num.min(lo + PARALLEL_BATCH_BLOCKS, total)
-        batches.push(compile_batch(data, spans, ro_spans, pdata, cfg, skip_hook_vas, lse2_strict_rvas, wave_items, wave_hints, lo, hi))
+        batches.push(compile_batch(data, spans, ro_spans, ro_bytes, pdata, cfg, skip_hook_vas, lse2_strict_rvas, wave_items, wave_hints, lo, hi))
     }
     batches
 }
@@ -2825,6 +2877,7 @@ priv fn compile_wave_par(
     data: [u8],
     spans: [CodeSpan],
     ro_spans: [CodeSpan],
+    ro_bytes: [u8],
     pdata: [PdataRange],
     cfg: CompileConfig,
     skip_hook_vas: [u64],
@@ -2835,13 +2888,13 @@ priv fn compile_wave_par(
 ) -> Vec<Vec<BatchOutcome>> needs { std.tasks.Tasks } {
     let total = wave_items.len()
     if workers <= 1u32 || total < PARALLEL_MIN_BLOCKS {
-        return compile_wave_seq(data, spans, ro_spans, pdata, cfg, skip_hook_vas, lse2_strict_rvas, wave_items, wave_hints)
+        return compile_wave_seq(data, spans, ro_spans, ro_bytes, pdata, cfg, skip_hook_vas, lse2_strict_rvas, wave_items, wave_hints)
     }
     let n_batches = (total + PARALLEL_BATCH_BLOCKS - 1u64) / PARALLEL_BATCH_BLOCKS
     std.tasks.for_n_bounded(n_batches, workers.to_u64()) { bi =>
         let lo = bi * PARALLEL_BATCH_BLOCKS
         let hi = std.num.min(lo + PARALLEL_BATCH_BLOCKS, total)
-        compile_batch(data, spans, ro_spans, pdata, cfg, skip_hook_vas, lse2_strict_rvas, wave_items, wave_hints, lo, hi)
+        compile_batch(data, spans, ro_spans, ro_bytes, pdata, cfg, skip_hook_vas, lse2_strict_rvas, wave_items, wave_hints, lo, hi)
     }
 }
 
@@ -3145,6 +3198,7 @@ priv fn recompile_block_for_verify(
     skip_hook_vas: [u64],
     va: u64,
     stub_opts: x86_jit.StubCompileOptions,
+    ro_bytes: [u8],
 ) -> Option<(x86_jit.CompiledBlock, Vec<x86_jit.StubPatchSite>)> {
     let .Some(rva) = va_to_exec_rva(spans, cfg.base_va, va) else {
         return .None
@@ -3222,7 +3276,7 @@ priv fn recompile_block_for_verify(
             _ => .None
         }
     } else {
-        match move (try x86_jit.compile_block_outcome_with_stubs(insns.view_of(), eff_cfg.jit, exit_live, stub_opts)) {
+        match move (try compile_block_with_opt_ro(insns.view_of(), eff_cfg.jit, exit_live, stub_opts, ro_bytes)) {
             .Ok(.Compiled(sb)) => .Some((move sb.block, move sb.stub_sites))
             _ => .None
         }
@@ -3249,15 +3303,22 @@ priv fn build_pe_pdata(pe: pe_image.Pe) -> Vec<PdataRange> {
     pdata
 }
 
-priv fn apply_prewarm_key_flags(key: aot_format.AotKey, opts: PrewarmOptions) -> aot_format.AotKey {
+priv fn apply_prewarm_key_flags(
+    key: aot_format.AotKey,
+    eff_jit: x86_jit.JitOptions,
+    opts: PrewarmOptions,
+) -> aot_format.AotKey {
     let knobs = mix_flags_dead_knobs(
         key.knobs,
-        opts.jit,
+        eff_jit,
         opts.effective_flags_dead_at_call(),
         opts.flags_dead_at_ret,
     )
-    knobs = mix_split_hot_cold_knobs(knobs, opts.jit, opts.effective_split_hot_cold())
-    if opts.jit.lse2_tso && opts.lse2_digest.is_none() && !opts.extra_lse2_strict_rvas.is_empty() {
+    knobs = mix_split_hot_cold_knobs(knobs, eff_jit, opts.effective_split_hot_cold())
+    if ro_bytes_folding_active(eff_jit, opts.ro_bytes.len()) {
+        knobs = mix_ro_bytes_knobs(knobs, opts.ro_bytes.view_of())
+    }
+    if eff_jit.lse2_tso && opts.lse2_digest.is_none() && !opts.extra_lse2_strict_rvas.is_empty() {
         let d = digest_lse2_rvas(opts.extra_lse2_strict_rvas.view_of())
         if d != 0u64 {
             knobs = aot_format.mix_lse2_digest(knobs, d)
@@ -3286,17 +3347,27 @@ priv fn apply_pe_win64_cfg(mut cfg: CompileConfig, ret_override: Option<bool>) {
 }
 
 priv fn make_compile_config(opts: PrewarmOptions, base_va: u64, pref_base: u64, img_size: u64) -> CompileConfig {
+    make_compile_config_with_jit(opts, opts.jit, base_va, pref_base, img_size)
+}
+
+priv fn make_compile_config_with_jit(
+    opts: PrewarmOptions,
+    eff_jit: x86_jit.JitOptions,
+    base_va: u64,
+    pref_base: u64,
+    img_size: u64,
+) -> CompileConfig {
     let eff_ret = match opts.flags_dead_at_ret_override {
         .Some(v) => v
         .None => opts.flags_dead_at_ret
     }
     CompileConfig {
-        jit: opts.jit
+        jit: eff_jit
         max_block_bytes: opts.max_block_bytes
         leaf_limit: opts.max_closure_depth
         intra_limit: std.num.max(opts.max_closure_depth, opts.max_intra_pdata_depth)
         continue_after_bailout: opts.continue_after_bailout
-        use_direct_stubs: opts.jit.use_stubs
+        use_direct_stubs: eff_jit.use_stubs
         guard_indirect_calls: opts.guard_indirect_calls
         flags_dead_at_call: opts.effective_flags_dead_at_call()
         flags_dead_at_ret: eff_ret
@@ -3322,6 +3393,7 @@ priv fn sort_skip_hook_vas(vas: [u64]) -> Vec<u64> {
 priv fn prewarm_spans_seq(
     name: str,
     key: aot_format.AotKey,
+    eff_jit: x86_jit.JitOptions,
     data: [u8],
     base_va: u64,
     pref_base: u64,
@@ -3336,20 +3408,21 @@ priv fn prewarm_spans_seq(
     is_pe: bool = false,
 ) -> PrewarmResult fails { AotCacheError } {
     validate_name_component(name)?
-    validate_prewarm_opts(opts)?
+    validate_prewarm_opts(opts, eff_jit)?
     let state = init_prewarm_state(mut seeds, pdata_functions, pdata_chained)
-    let cfg = make_compile_config(opts, base_va, pref_base, img_size)
+    let cfg = make_compile_config_with_jit(opts, eff_jit, base_va, pref_base, img_size)
     if is_pe {
         apply_pe_win64_cfg(mut cfg, opts.flags_dead_at_ret_override)
     }
     let skip_sorted = sort_skip_hook_vas(opts.skip_hook_vas.view_of())
     let lse2_strict_sorted = sort_dedup_u64(opts.extra_lse2_strict_rvas.view_of())
+    let ro_view = opts.ro_bytes.view_of()
     while true {
         let (wave_items, wave_hints) = take_next_wave(mut state, opts.max_blocks)
         if wave_items.is_empty() {
             break
         }
-        let batches = compile_wave_seq(data, spans, ro_spans, pdata, cfg, skip_sorted.view_of(), lse2_strict_sorted.view_of(), wave_items.view_of(), wave_hints.view_of())
+        let batches = compile_wave_seq(data, spans, ro_spans, ro_view, pdata, cfg, skip_sorted.view_of(), lse2_strict_sorted.view_of(), wave_items.view_of(), wave_hints.view_of())
         if apply_wave_batches(mut state, move batches, opts.max_blocks, opts.max_host_code_bytes, opts.max_skipped_records) {
             break
         }
@@ -3360,6 +3433,7 @@ priv fn prewarm_spans_seq(
 priv fn prewarm_spans_par(
     name: str,
     key: aot_format.AotKey,
+    eff_jit: x86_jit.JitOptions,
     data: [u8],
     base_va: u64,
     pref_base: u64,
@@ -3374,21 +3448,22 @@ priv fn prewarm_spans_par(
     is_pe: bool = false,
 ) -> PrewarmResult needs { std.tasks.Tasks } fails { AotCacheError } {
     validate_name_component(name)?
-    validate_prewarm_opts(opts)?
+    validate_prewarm_opts(opts, eff_jit)?
     let workers = clamp_prewarm_threads(opts.threads)
     let state = init_prewarm_state(mut seeds, pdata_functions, pdata_chained)
-    let cfg = make_compile_config(opts, base_va, pref_base, img_size)
+    let cfg = make_compile_config_with_jit(opts, eff_jit, base_va, pref_base, img_size)
     if is_pe {
         apply_pe_win64_cfg(mut cfg, opts.flags_dead_at_ret_override)
     }
     let skip_sorted = sort_skip_hook_vas(opts.skip_hook_vas.view_of())
     let lse2_strict_sorted = sort_dedup_u64(opts.extra_lse2_strict_rvas.view_of())
+    let ro_view = opts.ro_bytes.view_of()
     while true {
         let (wave_items, wave_hints) = take_next_wave(mut state, opts.max_blocks)
         if wave_items.is_empty() {
             break
         }
-        let batches = compile_wave_par(data, spans, ro_spans, pdata, cfg, skip_sorted.view_of(), lse2_strict_sorted.view_of(), wave_items.view_of(), wave_hints.view_of(), workers)
+        let batches = compile_wave_par(data, spans, ro_spans, ro_view, pdata, cfg, skip_sorted.view_of(), lse2_strict_sorted.view_of(), wave_items.view_of(), wave_hints.view_of(), workers)
         if apply_wave_batches(mut state, move batches, opts.max_blocks, opts.max_host_code_bytes, opts.max_skipped_records) {
             break
         }
@@ -3436,7 +3511,8 @@ pub fn prewarm_code(
     roots: [u64],
     opts: PrewarmOptions,
 ) -> PrewarmResult fails { AotCacheError } {
-    let key = apply_prewarm_key_flags(module_key_for_code(code, base_va, opts.jit, opts.version_salt), opts)
+    let eff_jit = jit_opts_with_ro_rva(opts.jit, base_va, opts.ro_base, opts.ro_end)?
+    let key = apply_prewarm_key_flags(module_key_for_code(code, base_va, eff_jit, opts.version_salt), eff_jit, opts)
     let spans: Vec<CodeSpan> = []
     if !code.is_empty() {
         let len = std.num.min(code.len(), std.u32.MAX.to_u64() + 1u64)
@@ -3444,7 +3520,7 @@ pub fn prewarm_code(
     }
     let seeds = prepare_code_seeds(code, base_va, roots, spans.view_of(), opts)
     let empty_pdata: [PdataRange; 0] = []
-    prewarm_spans_seq(name, key, code, base_va, base_va, code.len(), spans.view_of(), spans.view_of(), empty_pdata, mut seeds, 0u64, 0u64, opts)?
+    prewarm_spans_seq(name, key, eff_jit, code, base_va, base_va, code.len(), spans.view_of(), spans.view_of(), empty_pdata, mut seeds, 0u64, 0u64, opts)?
 }
 
 /// Parallel variant of `prewarm_code` over `std.tasks.Tasks`. Compiles deterministic
@@ -3458,7 +3534,8 @@ pub fn prewarm_code_parallel(
     roots: [u64],
     opts: PrewarmOptions,
 ) -> PrewarmResult needs { std.tasks.Tasks } fails { AotCacheError } {
-    let key = apply_prewarm_key_flags(module_key_for_code(code, base_va, opts.jit, opts.version_salt), opts)
+    let eff_jit = jit_opts_with_ro_rva(opts.jit, base_va, opts.ro_base, opts.ro_end)?
+    let key = apply_prewarm_key_flags(module_key_for_code(code, base_va, eff_jit, opts.version_salt), eff_jit, opts)
     let spans: Vec<CodeSpan> = []
     if !code.is_empty() {
         let len = std.num.min(code.len(), std.u32.MAX.to_u64() + 1u64)
@@ -3466,7 +3543,7 @@ pub fn prewarm_code_parallel(
     }
     let seeds = prepare_code_seeds(code, base_va, roots, spans.view_of(), opts)
     let empty_pdata: [PdataRange; 0] = []
-    prewarm_spans_par(name, key, code, base_va, base_va, code.len(), spans.view_of(), spans.view_of(), empty_pdata, mut seeds, 0u64, 0u64, opts)?
+    prewarm_spans_par(name, key, eff_jit, code, base_va, base_va, code.len(), spans.view_of(), spans.view_of(), empty_pdata, mut seeds, 0u64, 0u64, opts)?
 }
 
 priv fn build_pe_ro_spans(pe: pe_image.Pe) -> Vec<CodeSpan> {
@@ -4056,6 +4133,7 @@ priv struct PreparedPe {
     base_va: u64
     pref_base: u64
     img_size: u64
+    eff_jit: x86_jit.JitOptions
     key: aot_format.AotKey
     spans: Vec<CodeSpan>
     ro_spans: Vec<CodeSpan>
@@ -4074,8 +4152,10 @@ priv fn prepare_pe(
     let base_va = mapped_base ?? pe.headers.image_base
     let pref_base = pe.headers.image_base
     let img_size = pe_img_limit(pe)
+    let eff_jit = jit_opts_with_ro_rva(opts.jit, base_va, opts.ro_base, opts.ro_end)?
     let key = apply_prewarm_key_flags(
-        module_key_for_pe(pe, mapped_base, opts.jit, opts.hash_mode, opts.version_salt, opts.lse2_digest),
+        module_key_for_pe(pe, mapped_base, eff_jit, opts.hash_mode, opts.version_salt, opts.lse2_digest),
+        eff_jit,
         opts,
     )
     if default_flags_dead_at_call(opts.jit) && opts.flags_dead_at_ret_override == .Some(false) && !opts.flags_dead_at_ret {
@@ -4158,6 +4238,7 @@ priv fn prepare_pe(
         base_va
         pref_base
         img_size
+        eff_jit
         key
         spans: move spans
         ro_spans: move ro_spans
@@ -4187,6 +4268,7 @@ pub fn prewarm_pe(
     prewarm_spans_seq(
         name,
         prep.key,
+        prep.eff_jit,
         pe.data(),
         prep.base_va,
         prep.pref_base,
@@ -4215,6 +4297,7 @@ pub fn prewarm_pe_parallel(
     prewarm_spans_par(
         name,
         prep.key,
+        prep.eff_jit,
         pe.data(),
         prep.base_va,
         prep.pref_base,

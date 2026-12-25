@@ -113,6 +113,7 @@ priv const JIT_KNOB_DOMAIN: u64 = 0x4A49_544B_4E4F_4231u64      // "JITKNOB1"
 priv const FLAGS_DEAD_CALL_KNOB_TAG: u64 = 0x464C_4147_4341_4C4Cu64 // "FLAGCALL"
 priv const FLAGS_DEAD_RET_KNOB_TAG: u64 = 0x464C_4147_5245_5431u64  // "FLAGRET1"
 priv const SPLIT_HOT_COLD_KNOB_TAG: u64 = 0x5350_4C49_5448_4331u64  // "SPLITHC1"
+priv const RO_BYTES_KNOB_DOMAIN: u64 = 0x524F_4259_5445_5331u64     // "ROBYTES1"
 priv const TARGET_ABI_TAG: [u8; 22] = b"x86_64->aarch64-darwin"
 
 /// Typed, recoverable failure returned across `store`, `prewarm`, and `loader`.
@@ -370,6 +371,58 @@ pub fn runner_aot_jit_opts_with_flags(flags: RunnerAotFlags) -> x86_jit.JitOptio
     opts.lse2_tso = flags.lse2_tso
     opts.opt_region = flags.opt_region
     opts
+}
+
+/// Apply an optional module-relative read-only range `[ro_base, ro_end)` (e.g. `.rdata`
+/// RVAs) onto `jit_opts` anchored at guest `base_va`. Returns `jit_opts` unchanged when
+/// `ro_base >= ro_end` (preserving any caller-supplied `jit_opts.{ro_base, ro_end}`).
+pub fn jit_opts_with_ro_rva(
+    jit_opts: x86_jit.JitOptions,
+    base_va: u64,
+    ro_base: u64,
+    ro_end: u64,
+) -> x86_jit.JitOptions fails { AotCacheError } {
+    if ro_base >= ro_end {
+        return jit_opts
+    }
+    let out = jit_opts
+    out.ro_base = checked_add_u64_err(base_va, ro_base)?
+    out.ro_end = checked_add_u64_err(base_va, ro_end)?
+    out
+}
+
+/// Return `true` iff `prewarm` / `verify_pending` will invoke
+/// `x86_jit.compile_block_outcome_with_ro` for immutable `ldr_lit` / `mov_imm` folding.
+/// `x86_jit` currently exposes `ro_bytes` only on the non-stub, non-pinned, non-region
+/// `compile_block_outcome_with_ro` entry point; `jit_opts.{ro_base, ro_end}` TSO elision
+/// and loop-invariant RO hoisting still apply across all modes (including pinned/stubs/opt).
+pub fn ro_bytes_folding_active(jit_opts: x86_jit.JitOptions, ro_bytes_len: u64) -> bool {
+    ro_bytes_len > 0u64
+        && jit_opts.ro_base < jit_opts.ro_end
+        && ro_bytes_len == jit_opts.ro_end - jit_opts.ro_base
+        && !jit_opts.use_stubs
+        && !jit_opts.pin_regs
+        && !jit_opts.opt_region
+}
+
+/// Compute a deterministic 64-bit domain-separated digest of `ro_bytes` (`0` when empty).
+pub fn digest_ro_bytes(ro_bytes: [u8]) -> u64 {
+    if ro_bytes.is_empty() {
+        return 0u64
+    }
+    let h = aot_format.H128.new(RO_BYTES_KNOB_DOMAIN)
+    h.word(ro_bytes.len())
+    h.bytes(ro_bytes)
+    h.finish()[0]
+}
+
+/// Mix `digest_ro_bytes(ro_bytes)` into `knobs` digest bits `[63:39]` when non-empty.
+pub fn mix_ro_bytes_knobs(knobs: u64, ro_bytes: [u8]) -> u64 {
+    if ro_bytes.is_empty() {
+        knobs
+    } else {
+        aot_format.mix_knob_digest(knobs, digest_ro_bytes(ro_bytes))
+    }
 }
 
 /// Normalize a Windows module filename for cache filenames and lookup keys (ASCII lowercase),

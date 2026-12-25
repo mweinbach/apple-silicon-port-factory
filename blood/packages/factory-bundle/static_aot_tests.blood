@@ -1,0 +1,390 @@
+/// Unit tests for static AOT alignment (`4096 B`), `ExtPinnedStubBank` placement,
+/// `TBZ`/`TBNZ` `cond_off` patching, `is_cond_site` protection, unresolved-link fallback
+/// restoration, and `±4 GiB` PIC far-link islands.
+namespace factory_bundle
+
+@overflow(wrap)
+priv fn saot_sign_extend(val: u32, bits: u32) -> i64 {
+    let mask = (1u64 << bits) - 1u64
+    let v = val.to_u64() & mask
+    let sign = 1u64 << (bits - 1u32)
+    if (v & sign) != 0u64 {
+        v.to_i64() - (1u64 << bits).to_i64()
+    } else {
+        v.to_i64()
+    }
+}
+
+@overflow(wrap)
+priv fn decode_b_target(pc: u64, word: u32) -> u64 {
+    let imm26 = saot_sign_extend(word & 0x03FF_FFFFu32, 26u32)
+    (pc.cast_signed() + imm26 * 4i64).cast_unsigned()
+}
+
+@overflow(wrap)
+priv fn eval_pic_far_island(aslr_base: u64, isl_off: u64, w0: u32, w1: u32, w2: u32, w3: u32) -> u64 {
+    assert (w0 & 0x9F00_001Fu32) == 0x9000_0010u32
+    assert (w1 & 0xFFC0_03FFu32) == 0x9100_0210u32
+    assert w2 == 0xD61F_0200u32
+    assert w3 == aot_format.ARM64_NOP
+    let imm21 = saot_sign_extend((((w0 >> 5u32) & 0x0007_FFFFu32) << 2u32) | ((w0 >> 29u32) & 3u32), 21u32)
+    let pc = aslr_base + isl_off
+    let page = (pc & (std.u64.MAX ^ 0xFFFu64)).cast_signed()
+    let hi = (page + (imm21 << 12i64)).cast_unsigned()
+    let lo12 = ((w1 >> 10u32) & 0xFFFu32).to_u64()
+    hi + lo12
+}
+
+priv fn make_pinned_stubs_for_test() -> (x86_jit.StubBankImage, aot_format.AotStubOffs) fails { x86_jit.JitError } {
+    let sb = x86_jit.emit_pinned_stub_bank_words(aot_format.BUILD_VBASE)?
+    let stubs = aot_format.AotStubOffs.absent()
+    stubs.offsets[aot_format.STUB_ENTER] = sb.offs.enter
+    stubs.offsets[aot_format.STUB_EXIT] = sb.offs.exit
+    stubs.offsets[aot_format.STUB_LOOKUP_RIP] = sb.offs.lookup_rip
+    stubs.offsets[aot_format.STUB_LOOKUP_JMP] = sb.offs.lookup_rip
+    stubs.offsets[aot_format.STUB_LOOKUP_CALL] = sb.offs.lookup_call
+    stubs.offsets[aot_format.STUB_RAS_MISS] = sb.offs.ret_ras
+    stubs.offsets[aot_format.STUB_RELOAD_XMM] = sb.offs.reload_xmm
+    stubs.offsets[aot_format.STUB_CLEAR_YMM_HI] = sb.offs.clear_ymm_hi
+    (move sb, stubs)
+}
+
+test "static aot aligns __saot_code to 4096 B and stamps ExtPinnedStubBank in bank 0" {
+    let base: u64 = 0x1_4000_0000u64
+    let (sb, stubs) = make_pinned_stubs_for_test()?
+    let ext_ref = x86_jit.emit_ext_pinned_stub_bank_words(0u64)?
+    let ext_off = x86_jit.EXT_STUB_BANK_OFF.to_u64()
+    let ext_end = x86_jit.EXT_STUB_BANK_END_OFF.to_u64()
+    assert ext_off == 3456u64 && ext_end == 4080u64
+    assert !ext_ref.words.is_empty() && ext_off + ext_ref.words.len() * 4u64 <= ext_end
+
+    let img = aot_format.Image.new()
+    img.stubs = stubs
+    img.code = [0xD65F_03C0u32]
+    let bank1_off = img.start_new_bank(0u64)?
+    img.code.push(0xD65F_03C0u32)
+    let b1_off = (bank1_off + aot_format.AOT_STUBS_BYTES).to_u32()
+    img.blocks = [
+        aot_format.BlockEnt { ip: base + 0x100, code_off: 4096u32, cold_off: 4100u32, words: 1u32, main: 1u32, guest: 1u32, insn_count: 1u16 },
+        aot_format.BlockEnt { ip: base + 0x200, code_off: b1_off, cold_off: b1_off + 4u32, words: 1u32, main: 1u32, guest: 1u32, insn_count: 1u16 },
+    ]
+    img.code_words_len = img.code.len()
+
+    let pinned_knobs = (1u64 << aot_format.KNOB_BIT_XMM_PIN)
+        | (1u64 << aot_format.KNOB_BIT_RAS)
+        | (1u64 << aot_format.KNOB_BIT_AOT_PROBE)
+    let key = aot_format.AotKey.new([0x1234_5678u64, 0x9ABC_DEF0u64], base, 0x4000u64, 0x5555u64, pinned_knobs)
+    let (obj, rep) = emit_static_aot_object("align_ext.dll", key, img, StaticAotEmitOptions { platform: .MacOs })?
+    assert rep.far_islands_emitted == 0u64
+    let info = inspect_macho(obj.view_of())?
+    let s2 = info.sections[1]
+    assert s2.segname == "__TEXT" && s2.sectname == "__saot_code"
+    assert s2.align == 12u32
+    assert (s2.addr & 4095u64) == 0u64
+    assert (s2.offset.to_u64() & 4095u64) == 0u64
+
+    let code_off = s2.offset.to_u64()
+    // APFT header reports all 30 fast thunks and stays strictly before `EXT_STUB_BANK_OFF` (3456).
+    let ft_off = x86_jit.STATIC_FAST_THUNK_BANK_OFF.to_u64()
+    let ft_words = x86_jit.emit_static_fast_thunk_table_words(
+        x86_jit.PinnedStubBank.from_offsets(aot_format.BUILD_VBASE, sb.offs),
+    )
+    assert ft_off + ft_words.len() * 4u64 <= ext_off
+    assert port_bytes.read_u32_le(obj.view_of(), code_off + ft_off)? == x86_jit.STATIC_FAST_THUNK_MAGIC
+    assert port_bytes.read_u32_le(obj.view_of(), code_off + ft_off + 4u64)? == 30u32
+
+    // Every word of `ExtPinnedStubBank` matches `emit_ext_pinned_stub_bank_words(0)` (including
+    // `words[0]`, `words[1]`, and `enter_ymm` probed by `probe_ext_stub_bank_rw`).
+    for wi in 0u64..ext_ref.words.len() {
+        assert port_bytes.read_u32_le(obj.view_of(), code_off + ext_off + wi * 4u64)? == ext_ref.words[wi]
+    }
+    let ey_idx = ext_ref.offs.enter_ymm.to_u64()
+    assert port_bytes.read_u32_le(obj.view_of(), code_off + ext_off + ey_idx * 4u64)? == ext_ref.words[ey_idx]
+    // Bank 1 keeps `+3456` untouched (`ARM64_NOP`), and host_xfer veneer at `+4080` is intact.
+    assert port_bytes.read_u32_le(obj.view_of(), code_off + bank1_off + ext_off)? == aot_format.ARM64_NOP
+    assert port_bytes.read_u32_le(obj.view_of(), code_off + STATIC_AOT_HOST_XFER_VENEER_BANK_OFF.to_u64())? == 0x9000_0010u32
+
+    // Unpinned and explicit `stub_banks_code` overrides do not stamp `ExtPinnedStubBank`.
+    let ukey = aot_format.AotKey.new([0x1234_5678u64, 0x9ABC_DEF0u64], base, 0x4000u64, 0x5555u64, 0u64)
+    let (uobj, _) = emit_static_aot_object("unpin_ext.dll", ukey, img, StaticAotEmitOptions { platform: .MacOs })?
+    let uinfo = inspect_macho(uobj.view_of())?
+    assert uinfo.sections[1].align == 12u32
+    assert (uinfo.sections[1].offset.to_u64() & 4095u64) == 0u64
+    assert port_bytes.read_u32_le(uobj.view_of(), uinfo.sections[1].offset.to_u64() + ext_off)? == aot_format.ARM64_NOP
+
+    let (sobj, _) = emit_static_aot_object("override_ext.dll", key, img, StaticAotEmitOptions {
+        platform: .MacOs
+        stub_banks_code: [sb.words.clone()]
+    })?
+    let sinfo = inspect_macho(sobj.view_of())?
+    assert port_bytes.read_u32_le(sobj.view_of(), sinfo.sections[1].offset.to_u64() + ext_off)? == aot_format.ARM64_NOP
+}
+
+test "static aot patches TBZ and TBNZ cond_off within 32 KiB and skips out-of-range" {
+    // Pure boundary checks on `try_patch_cond_branch` (`imm14` in `[-8192, +8191]`).
+    let tbz_base: u32 = 0xB628_0005u32  // tbz x5, #37, #0 (b5=1, op=0, b40=5, Rt=5)
+    let tbnz_base: u32 = 0x37F8_001Eu32 // tbnz w30, #31, #0 (b5=0, op=1, b40=31, Rt=30)
+    assert try_patch_cond_branch(tbz_base, 8191i64) == .Some(tbz_base | (0x1FFFu32 << 5u32))
+    assert try_patch_cond_branch(tbz_base, -8192i64) == .Some(tbz_base | (0x2000u32 << 5u32))
+    assert try_patch_cond_branch(tbz_base, 8192i64).is_none()
+    assert try_patch_cond_branch(tbz_base, -8193i64).is_none()
+    assert try_patch_cond_branch(tbnz_base, -1i64) == .Some(tbnz_base | (0x3FFFu32 << 5u32))
+    assert try_patch_cond_branch(tbnz_base, 8192i64).is_none()
+
+    // Full emit test: in-range forward TBZ, in-range backward TBNZ, and out-of-range (+8192 w) TBZ.
+    let base: u64 = 0x1_4000_0000u64
+    let stub = aot_format.AOT_STUBS_BYTES.to_u32()
+    let far_w: u64 = 8200u64
+    let img = aot_format.Image.new()
+    img.code = Vec.filled(far_w + 4u64, aot_format.ARM64_NOP)
+    // Block 0 @ w=0: tbz (cond_off), nop (site_off -> block 1 @ w=10), tbz (cond_off -> block 2 @ w=8200), nop (site_off)
+    img.code[0u64] = tbz_base
+    img.code[1u64] = aot_format.ARM64_NOP
+    img.code[2u64] = tbz_base | (1u32 << 5u32) // original +1 preserved when out of range
+    img.code[3u64] = aot_format.ARM64_NOP
+    // Block 1 @ w=10: tbnz (cond_off -> block 0 @ w=0), nop (site_off -> block 0 @ w=0)
+    img.code[10u64] = tbnz_base
+    img.code[11u64] = aot_format.ARM64_NOP
+    // Block 2 @ w=8200: ret (delta from w=2 is +8198 > 8191)
+    img.code[far_w] = 0xD65F_03C0u32
+
+    img.blocks = [
+        aot_format.BlockEnt { ip: base + 0x10, code_off: stub, cold_off: stub + 16u32, words: 4u32, main: 4u32, guest: 4u32, insn_count: 1u16, link_lo: 0u32, link_n: 2u32 },
+        aot_format.BlockEnt { ip: base + 0x20, code_off: stub + 40u32, cold_off: stub + 48u32, words: 2u32, main: 2u32, guest: 2u32, insn_count: 1u16, link_lo: 2u32, link_n: 1u32 },
+        aot_format.BlockEnt { ip: base + 0x30, code_off: stub + (far_w * 4u64).to_u32(), cold_off: stub + ((far_w + 1u64) * 4u64).to_u32(), words: 1u32, main: 1u32, guest: 1u32, insn_count: 1u16 },
+    ]
+    img.links = [
+        aot_format.LinkEnt { site_off: stub + 4u32, fallback_off: stub + 8u32, cond_off: stub, target: base + 0x20 },
+        aot_format.LinkEnt { site_off: stub + 12u32, fallback_off: stub + 16u32, cond_off: stub + 8u32, target: base + 0x30 },
+        aot_format.LinkEnt { site_off: stub + 44u32, fallback_off: stub + 48u32, cond_off: stub + 40u32, target: base + 0x10 },
+    ]
+    img.code_words_len = img.code.len()
+    let key = aot_format.AotKey.new([1u64, 2u64], base, 0x1000u64, 3u64, 0u64)
+    let (obj, rep) = emit_static_aot_object("tbz.dll", key, img, StaticAotEmitOptions {
+        platform: .MacOs
+        chain_entry_offset: 0u32
+    })?
+    assert rep.linked_direct == 3u64
+    assert rep.linked_cond == 2u64
+    let info = inspect_macho(obj.view_of())?
+    let co = info.sections[1].offset.to_u64() + stub.to_u64()
+    assert port_bytes.read_u32_le(obj.view_of(), co)? == (tbz_base | (10u32 << 5u32))
+    assert port_bytes.read_u32_le(obj.view_of(), co + 8u64)? == (tbz_base | (1u32 << 5u32))
+    assert port_bytes.read_u32_le(obj.view_of(), co + 40u64)? == (tbnz_base | ((0x3FFFu32 & std.u32.wrapping_sub(0u32, 10u32)) << 5u32))
+}
+
+test "static aot guards is_cond_site and restores unresolved B and BL fallbacks" {
+    let base: u64 = 0x1_4000_0000u64
+    let stub = aot_format.AOT_STUBS_BYTES.to_u32()
+    let far_w: u64 = 8200u64
+    let tbz_w: u32 = 0x3608_0023u32 // tbz w3, #1, +1
+    let beq_w: u32 = 0x5400_0020u32 // b.eq +1
+    let img = aot_format.Image.new()
+    img.code = Vec.filled(far_w + 4u64, aot_format.ARM64_NOP)
+    // w=0: in-range cond site (b.eq -> w=8)
+    // w=1: out-of-range cond site (tbz -> w=8200, MUST stay tbz_w, not `b`)
+    // w=2: unresolved stale `b +100` with fallback w=3 -> restored to `b +1`
+    // w=3: unresolved stale `bl +100` with fallback w=4 -> restored to `bl +1`
+    // w=4: unresolved `nop` -> stays `nop`
+    // w=5: hooked stale `b +50` with fallback w=6 -> restored to `b +1`
+    img.code[0u64] = beq_w
+    img.code[1u64] = tbz_w
+    img.code[2u64] = 0x1400_0064u32
+    img.code[3u64] = 0x9400_0064u32
+    img.code[4u64] = aot_format.ARM64_NOP
+    img.code[5u64] = 0x1400_0032u32
+    img.code[6u64] = 0xD65F_03C0u32
+    img.code[8u64] = 0xD65F_03C0u32
+    img.code[9u64] = 0xD65F_03C0u32
+    img.code[far_w] = 0xD65F_03C0u32
+
+    img.blocks = [
+        aot_format.BlockEnt { ip: base + 0x10, code_off: stub, cold_off: stub + 28u32, words: 7u32, main: 7u32, guest: 7u32, insn_count: 1u16, link_lo: 0u32, link_n: 6u32 },
+        aot_format.BlockEnt { ip: base + 0x20, code_off: stub + 32u32, cold_off: stub + 36u32, words: 1u32, main: 1u32, guest: 1u32, insn_count: 1u16 },
+        aot_format.BlockEnt { ip: base + 0x30, code_off: stub + 36u32, cold_off: stub + 40u32, words: 1u32, main: 1u32, guest: 4u32, insn_count: 1u16 },
+        aot_format.BlockEnt { ip: base + 0x40, code_off: stub + (far_w * 4u64).to_u32(), cold_off: stub + ((far_w + 1u64) * 4u64).to_u32(), words: 1u32, main: 1u32, guest: 1u32, insn_count: 1u16 },
+    ]
+    img.links = [
+        aot_format.LinkEnt { site_off: stub, fallback_off: stub + 4u32, cond_off: aot_format.NO_COND_OFF, target: base + 0x20 },
+        aot_format.LinkEnt { site_off: stub + 4u32, fallback_off: stub + 8u32, cond_off: aot_format.NO_COND_OFF, target: base + 0x40 },
+        aot_format.LinkEnt { site_off: stub + 8u32, fallback_off: stub + 12u32, cond_off: aot_format.NO_COND_OFF, target: base + 0x9999 },
+        aot_format.LinkEnt { site_off: stub + 12u32, fallback_off: stub + 16u32, cond_off: aot_format.NO_COND_OFF, target: base + 0x9999 },
+        aot_format.LinkEnt { site_off: stub + 16u32, fallback_off: stub + 20u32, cond_off: aot_format.NO_COND_OFF, target: base + 0x9999 },
+        aot_format.LinkEnt { site_off: stub + 20u32, fallback_off: stub + 24u32, cond_off: aot_format.NO_COND_OFF, target: base + 0x30 },
+    ]
+    img.code_words_len = img.code.len()
+    let key = aot_format.AotKey.new([4u64, 5u64], base, 0x1000u64, 6u64, 0u64)
+    let (obj, rep) = emit_static_aot_object("guard_fb.dll", key, img, StaticAotEmitOptions {
+        platform: .MacOs
+        chain_entry_offset: 0u32
+        skip_hook_vas: [base + 0x31u64]
+    })?
+    assert rep.linked_direct == 1u64
+    assert rep.linked_cond == 1u64
+    let info = inspect_macho(obj.view_of())?
+    let co = info.sections[1].offset.to_u64() + stub.to_u64()
+    assert port_bytes.read_u32_le(obj.view_of(), co)? == (0x5400_0000u32 | (8u32 << 5u32))
+    assert port_bytes.read_u32_le(obj.view_of(), co + 4u64)? == tbz_w
+    assert port_bytes.read_u32_le(obj.view_of(), co + 8u64)? == 0x1400_0001u32
+    assert port_bytes.read_u32_le(obj.view_of(), co + 12u64)? == 0x9400_0001u32
+    assert port_bytes.read_u32_le(obj.view_of(), co + 16u64)? == aot_format.ARM64_NOP
+    assert port_bytes.read_u32_le(obj.view_of(), co + 20u64)? == 0x1400_0001u32
+}
+
+test "static aot emits deduplicated PIC far-link islands and shifts bank 1 and relocs" {
+    // Check `encode_adrp_x16_checked` range edges (`[-4 GiB, +4 GiB - 4 KiB]`).
+    assert encode_adrp_x16_checked(0x1000u64, 0xFFFF_F000u64).is_some()
+    assert encode_adrp_x16_checked(0x0u64, 1u64 << 32).is_none()
+    assert encode_adrp_x16_checked(1u64 << 32, 0x0u64).is_some()
+    assert encode_adrp_x16_checked((1u64 << 32) + 0x1000u64, 0x0u64).is_none()
+
+    let base: u64 = 0x1_4000_0000u64
+    let (sb, stubs) = make_pinned_stubs_for_test()?
+    let stub = aot_format.AOT_STUBS_BYTES.to_u32()
+    let img = aot_format.Image.new()
+    img.stubs = stubs
+    // Bank 0: block 0 @ 4096 (4 words): b.eq +0, nop (link -> b1), bl +0 (link -> b1, shares island!), ret
+    img.code = [0x5400_0000u32, aot_format.ARM64_NOP, 0x9400_0000u32, 0xD65F_03C0u32]
+    let bank1_flat = img.start_new_bank(0u64)?
+    let b1_flat = (bank1_flat + aot_format.AOT_STUBS_BYTES).to_u32()
+    // Bank 1: block 1 @ b1_flat (4 words): nop (link -> b0), adrp+ldr GOT pair, ret
+    img.code.push(aot_format.ARM64_NOP)
+    img.code.push(0x9000_0000u32)
+    img.code.push(0xF940_0000u32)
+    img.code.push(0xD65F_03C0u32)
+    img.blocks = [
+        aot_format.BlockEnt { ip: base + 0x10, code_off: stub, cold_off: stub + 16u32, words: 4u32, main: 4u32, guest: 4u32, insn_count: 1u16, link_lo: 0u32, link_n: 2u32 },
+        aot_format.BlockEnt { ip: base + 0x20, code_off: b1_flat, cold_off: b1_flat + 16u32, words: 4u32, main: 4u32, guest: 4u32, insn_count: 1u16, link_lo: 2u32, link_n: 1u32, reloc_lo: 0u32, reloc_n: 1u32 },
+    ]
+    img.links = [
+        aot_format.LinkEnt { site_off: stub + 4u32, fallback_off: stub + 8u32, cond_off: stub, target: base + 0x20 },
+        aot_format.LinkEnt { site_off: stub + 8u32, fallback_off: stub + 12u32, cond_off: aot_format.NO_COND_OFF, target: base + 0x20 },
+        aot_format.LinkEnt { site_off: b1_flat, fallback_off: b1_flat + 4u32, cond_off: aot_format.NO_COND_OFF, target: base + 0x10 },
+    ]
+    img.relocs = [
+        aot_format.RelocEnt { slot_off: b1_flat + 4u32, kind: aot_format.RELOC_QPC_STATE | aot_format.RELOC_GOT_FLAG, bail: false, va: 0u64, src: 0u64 },
+    ]
+    img.code_words_len = img.code.len()
+
+    let knobs = (1u64 << aot_format.KNOB_BIT_XMM_PIN)
+        | (1u64 << aot_format.KNOB_BIT_RAS)
+        | (1u64 << aot_format.KNOB_BIT_AOT_PROBE)
+        | (1u64 << aot_format.KNOB_BIT_LSE2_TRAP)
+    let key = aot_format.AotKey.new([0xAAu64, 0xBBu64], base, 0x4000u64, 0xCCu64, knobs)
+    let (obj, rep) = emit_static_aot_object("far_pic.dll", key, img, StaticAotEmitOptions {
+        platform: .MacOs
+        force_far_links: true
+    })?
+    assert rep.linked_direct == 3u64
+    assert rep.linked_cond == 1u64
+    assert rep.far_islands_emitted == 2u64
+
+    let info = inspect_macho(obj.view_of())?
+    let co = info.sections[1].offset.to_u64()
+    let bank1_rt = bank1_flat + 16u64
+    let b1_rt = b1_flat.to_u64() + 16u64
+    // Both sites in bank 0 jump to the single deduplicated island (BL preserves bit 31).
+    let br0 = port_bytes.read_u32_le(obj.view_of(), co + stub.to_u64() + 4u64)?
+    let br1 = port_bytes.read_u32_le(obj.view_of(), co + stub.to_u64() + 8u64)?
+    assert (br0 & 0xFC00_0000u32) == 0x1400_0000u32
+    assert (br1 & 0xFC00_0000u32) == 0x9400_0000u32
+    let isl0 = decode_b_target(stub.to_u64() + 4u64, br0)
+    assert isl0 == decode_b_target(stub.to_u64() + 8u64, br1)
+    assert isl0 == bank1_flat
+    let i0_w0 = port_bytes.read_u32_le(obj.view_of(), co + isl0)?
+    let i0_w1 = port_bytes.read_u32_le(obj.view_of(), co + isl0 + 4u64)?
+    let i0_w2 = port_bytes.read_u32_le(obj.view_of(), co + isl0 + 8u64)?
+    let i0_w3 = port_bytes.read_u32_le(obj.view_of(), co + isl0 + 12u64)?
+    for aslr_base in [0x1_0000_0000u64, 0x7_F123_4000u64] {
+        assert eval_pic_far_island(aslr_base, isl0, i0_w0, i0_w1, i0_w2, i0_w3) == aslr_base + b1_rt
+    }
+
+    // Bank 1 stub bank, entry `code_offset`, GOT relocation, and backward far island all shifted by +16.
+    assert port_bytes.read_u32_le(obj.view_of(), co + bank1_rt)? == sb.words[0u64]
+    let ent_off = info.sections[2].offset.to_u64()
+    assert port_bytes.read_u32_le(obj.view_of(), ent_off + STATIC_AOT_ENTRY_BYTES + 4u64)? == b1_rt.to_u32()
+    let br_back = port_bytes.read_u32_le(obj.view_of(), co + b1_rt)?
+    let isl1 = decode_b_target(b1_rt, br_back)
+    let i1_w0 = port_bytes.read_u32_le(obj.view_of(), co + isl1)?
+    let i1_w1 = port_bytes.read_u32_le(obj.view_of(), co + isl1 + 4u64)?
+    let i1_w2 = port_bytes.read_u32_le(obj.view_of(), co + isl1 + 8u64)?
+    let i1_w3 = port_bytes.read_u32_le(obj.view_of(), co + isl1 + 12u64)?
+    for aslr_base in [0x1_0000_0000u64, 0x7_F123_4000u64] {
+        assert eval_pic_far_island(aslr_base, isl1, i1_w0, i1_w1, i1_w2, i1_w3) == aslr_base + stub.to_u64()
+    }
+
+    let s2_relocs = read_section_relocs(obj.view_of(), info.sections[1])?
+    let saw_shifted_got = false
+    for r in s2_relocs {
+        assert r.rtype != ARM64_RELOC_BRANCH26
+        assert r.address.to_u64() != isl0 && r.address.to_u64() != isl1
+        if r.rtype == ARM64_RELOC_PAGE21 && r.address.to_u64() == b1_rt + 4u64 {
+            saw_shifted_got = true
+        }
+    }
+    assert saw_shifted_got
+
+    // Verify `lse2_tail` records shifted `bank1_rt` and omits intra-section far-link islands from `adrp_offs`.
+    let desc_off = info.sections[3].offset.to_u64()
+    let hdr = read_static_aot_desc(obj.view_of()[desc_off..(desc_off + STATIC_AOT_DESC_SIZE)])?
+    let tail_off = ent_off + hdr.lse2_tail_off.to_u64()
+    assert port_bytes.read_u32_le(obj.view_of(), tail_off)? == 2u32
+    let adrp_cnt = port_bytes.read_u32_le(obj.view_of(), tail_off + 4u64)?.to_u64()
+    assert adrp_cnt == 3u64 // 2 host_xfer veneers + 1 GOT pair (NOT isl0/isl1)
+    assert port_bytes.read_u32_le(obj.view_of(), tail_off + 12u64)? == STATIC_AOT_LSE2_TAIL_MAGIC
+    assert port_bytes.read_u32_le(obj.view_of(), tail_off + 20u64)? == bank1_rt.to_u32()
+}
+
+test "static aot emits PIC far-link islands across real > 128 MiB cross-bank delta" {
+    let base: u64 = 0x1_4000_0000u64
+    let stub = aot_format.AOT_STUBS_BYTES
+    let bank0_code_words = (aot_format.AOT_BANK_SPAN - stub) / 4u64 // 112 MiB - 4 KiB
+    let bank1_code_words: u64 = (20u64 << 20) / 4u64 // 20 MiB -> total 132 MiB > 128 MiB
+    let img = aot_format.Image.new()
+    let bank1_flat = aot_format.AOT_BANK_SPAN
+    let total_words = bank0_code_words + (stub / 4u64) + bank1_code_words
+    img.code = Vec.filled(total_words, aot_format.ARM64_NOP)
+    img.stub_banks = [0u32, bank1_flat.to_u32()]
+    let b1_target_flat = (bank1_flat + stub + (18u64 << 20) + 0x124u64).to_u32()
+    // Forward delta ~ 130 MiB > 128 MiB; backward delta ~ -130 MiB < -128 MiB.
+    img.blocks = [
+        aot_format.BlockEnt { ip: base + 0x10, code_off: stub.to_u32(), cold_off: (stub + 8u64).to_u32(), words: 2u32, main: 2u32, guest: 2u32, insn_count: 1u16, link_lo: 0u32, link_n: 1u32 },
+        aot_format.BlockEnt { ip: base + 0x20, code_off: b1_target_flat, cold_off: b1_target_flat + 8u32, words: 2u32, main: 2u32, guest: 2u32, insn_count: 1u16, link_lo: 1u32, link_n: 1u32 },
+    ]
+    img.links = [
+        aot_format.LinkEnt { site_off: stub.to_u32(), fallback_off: (stub + 4u64).to_u32(), cond_off: aot_format.NO_COND_OFF, target: base + 0x20 },
+        aot_format.LinkEnt { site_off: b1_target_flat, fallback_off: b1_target_flat + 4u32, cond_off: aot_format.NO_COND_OFF, target: base + 0x10 },
+    ]
+    img.code_words_len = img.code.len()
+    let key = aot_format.AotKey.new([0x10u64, 0x20u64], base, 0x1000u64, 0x30u64, 0u64)
+    let (obj, rep) = emit_static_aot_object("huge.exe", key, img, StaticAotEmitOptions {
+        platform: .MacOs
+        chain_entry_offset: 0u32
+    })?
+    assert rep.linked_direct == 2u64
+    assert rep.far_islands_emitted == 2u64
+    let info = inspect_macho(obj.view_of())?
+    let co = info.sections[1].offset.to_u64()
+    let b1_target_rt = b1_target_flat.to_u64() + 16u64
+    let br_fwd = port_bytes.read_u32_le(obj.view_of(), co + stub)?
+    let isl_fwd = decode_b_target(stub, br_fwd)
+    assert isl_fwd == bank1_flat
+    assert eval_pic_far_island(
+        0x2_4000_0000u64,
+        isl_fwd,
+        port_bytes.read_u32_le(obj.view_of(), co + isl_fwd)?,
+        port_bytes.read_u32_le(obj.view_of(), co + isl_fwd + 4u64)?,
+        port_bytes.read_u32_le(obj.view_of(), co + isl_fwd + 8u64)?,
+        port_bytes.read_u32_le(obj.view_of(), co + isl_fwd + 12u64)?,
+    ) == 0x2_4000_0000u64 + b1_target_rt
+    let br_bwd = port_bytes.read_u32_le(obj.view_of(), co + b1_target_rt)?
+    let isl_bwd = decode_b_target(b1_target_rt, br_bwd)
+    assert eval_pic_far_island(
+        0x2_4000_0000u64,
+        isl_bwd,
+        port_bytes.read_u32_le(obj.view_of(), co + isl_bwd)?,
+        port_bytes.read_u32_le(obj.view_of(), co + isl_bwd + 4u64)?,
+        port_bytes.read_u32_le(obj.view_of(), co + isl_bwd + 8u64)?,
+        port_bytes.read_u32_le(obj.view_of(), co + isl_bwd + 12u64)?,
+    ) == 0x2_4000_0000u64 + stub
+}

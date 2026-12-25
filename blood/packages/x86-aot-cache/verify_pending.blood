@@ -26,6 +26,38 @@ pub fn should_sample_verify(block_count: u64, idx: u64, seed: u64) -> bool {
     ((x ^ (x >> 33u64)) % 100u64) < VERIFY_SAMPLE_PCT
 }
 
+@overflow(wrap)
+priv fn mix_verify_seed(x_in: u64) -> u64 {
+    let x = x_in ^ 0x9E37_79B9_7F4A_7C15u64
+    x = (x ^ (x >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    x = (x ^ (x >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    let out = x ^ (x >> 31u64)
+    if out == 0u64 { 1u64 } else { out }
+}
+
+/// Derive a non-zero time-based sampling seed for `VerifyPendingOptions.sample_seed`
+/// from `std.sys.Clock.wall()` mixed with `tag` (callers may log the returned seed for
+/// deterministic replay).
+pub fn time_verify_sample_seed(tag: u64) -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns.cast_unsigned()
+    mix_verify_seed(ns ^ tag.rotate_left(17u64))
+}
+
+/// Resolve the effective verification sampling seed: preserves any non-zero
+/// `explicit_seed`, returns `0` when `randomize == false`, and derives a non-zero seed
+/// from `std.sys.Fs.temp_seed(leaf)` when `randomize == true` (no `Clock` effect needed).
+pub fn resolve_verify_sample_seed(
+    path: str,
+    explicit_seed: u64,
+    randomize: bool,
+) -> u64 needs { std.sys.Fs } {
+    if explicit_seed != 0u64 || !randomize {
+        return explicit_seed
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed(leaf_name_of(path))
+    mix_verify_seed(pid.to_u64() ^ nonce.rotate_left(27u64))
+}
+
 priv fn feed_checksum_chunk(mut h: aot_format.H128, view: [u8], take: u64) {
     let full = take & (std.u64.MAX ^ 7u64)
     let i: u64 = 0u64
@@ -74,6 +106,9 @@ pub struct VerifyPendingOptions {
     /// Deterministic sampling seed passed to `should_sample_verify`. If `0` and
     /// `LoaderOptions.sample_seed != 0`, `LoaderOptions.sample_seed` is used instead.
     pub sample_seed: u64 = 0u64
+    /// When `true` and both `sample_seed` and `LoaderOptions.sample_seed` are `0`,
+    /// derive a non-zero seed via `resolve_verify_sample_seed` (`std.sys.Fs.temp_seed`).
+    pub randomize_seed: bool = false
     /// Verify sampled blocks even when `FLAG_VERIFY_PENDING` is already clear.
     pub force_verify: bool = false
     /// Clear `FLAG_VERIFY_PENDING` atomically after a clean verification pass when the
@@ -104,6 +139,12 @@ pub struct VerifyPendingOptions {
     /// Optional module-relative RVAs compiled with `lse2_tso = false` (matching
     /// `PrewarmOptions.extra_lse2_strict_rvas`).
     pub lse2_strict_rvas: Vec<u64> = []
+    /// Optional module-relative read-only RVA lower bound matching `PrewarmOptions.ro_base`.
+    pub ro_base: u64 = 0u64
+    /// Optional module-relative read-only RVA upper bound matching `PrewarmOptions.ro_end`.
+    pub ro_end: u64 = 0u64
+    /// Optional raw bytes backing `[ro_base, ro_end)` matching `PrewarmOptions.ro_bytes`.
+    pub ro_bytes: Vec<u8> = []
 }
 
 priv fn effective_verify_dead_call(vopts: VerifyPendingOptions, jit_opts: x86_jit.JitOptions) -> bool {
@@ -149,7 +190,14 @@ priv fn verify_decoded_mapped_blocks(
             reason: "guest_code is required to verify FLAG_VERIFY_PENDING blocks (or set read_guest_from_mem)"
         }
     }
-    let jit_opts = vopts.jit ?? jit_opts_from_knobs(decoded.key.knobs)
+    let base_jit = vopts.jit ?? jit_opts_from_knobs(decoded.key.knobs)
+    let jit_opts = jit_opts_with_ro_rva(base_jit, guest_base_va, vopts.ro_base, vopts.ro_end)?
+    if !vopts.ro_bytes.is_empty() {
+        if jit_opts.ro_base >= jit_opts.ro_end || vopts.ro_bytes.len() != jit_opts.ro_end - jit_opts.ro_base {
+            fail .InvalidOptions { reason: "VerifyPendingOptions.ro_bytes length must match active [ro_base, ro_end) span" }
+        }
+    }
+    let ro_view = vopts.ro_bytes.view_of()
     let dead_call = effective_verify_dead_call(vopts, jit_opts)
     let stub_offs_opt: Option<x86_jit.StubBankOffsets> = if jit_opts.pin_regs {
         let sb_img = try { x86_jit.emit_pinned_stub_bank_words(aot_format.BUILD_VBASE)? } catch { e => fail .Jit(e) }
@@ -218,7 +266,7 @@ priv fn verify_decoded_mapped_blocks(
             }
         }
         let recomp_opt: Option<(x86_jit.CompiledBlock, Vec<x86_jit.StubPatchSite>)> = if !guest_code.is_empty() {
-            recompile_block_for_verify(guest_code, spans.view_of(), pdata.view_of(), blk_cfg, skip_hook_vas, b.ip, stub_opts)
+            recompile_block_for_verify(guest_code, spans.view_of(), pdata.view_of(), blk_cfg, skip_hook_vas, b.ip, stub_opts, ro_view)
         } else {
             let glen = b.guest.to_u64()
             if glen == 0u64 {
@@ -232,7 +280,7 @@ priv fn verify_decoded_mapped_blocks(
                 mcfg.base_va = b.ip
                 mcfg.pref_base = b.ip
                 mcfg.img_size = glen
-                recompile_block_for_verify(mem_buf.view_of(), mspans, empty_pdata, mcfg, skip_hook_vas, b.ip, stub_opts)
+                recompile_block_for_verify(mem_buf.view_of(), mspans, empty_pdata, mcfg, skip_hook_vas, b.ip, stub_opts, ro_view)
             }
         }
         let .Some((exp_blk, exp_sites)) = move recomp_opt else {
@@ -399,7 +447,8 @@ priv fn load_and_verify_mapped_file(
     let pending = (decoded.flags & aot_format.FLAG_VERIFY_PENDING) != 0u32
     let verified: u64 = 0u64
     if pending || vopts.force_verify {
-        let seed = if vopts.sample_seed != 0u64 { vopts.sample_seed } else { opts.sample_seed }
+        let raw_seed = if vopts.sample_seed != 0u64 { vopts.sample_seed } else { opts.sample_seed }
+        let seed = resolve_verify_sample_seed(path, raw_seed, vopts.randomize_seed)
         let skip_sorted = sort_skip_hook_vas(opts.skip_hook_vas.view_of())
         let eff_base = if guest_base_va != 0u64 { guest_base_va } else { decoded.key.image_base }
         verified = verify_decoded_mapped_blocks(
@@ -526,4 +575,200 @@ pub fn clear_verify_pending_in_place(
         }
     }
     true
+}
+
+/// Summary returned by `verify_aot_shifted_base_reload`.
+@derive(Copy, Eq, Show)
+pub struct ShiftedBaseVerifyReport {
+    pub first_region_base: u64
+    pub second_region_base: u64
+    pub blocks_verified: u64
+    pub blocks_compared: u64
+    pub far_islands_checked: u64
+    pub mismatches: u64
+}
+
+priv fn flat_off_in_inline_reloc(relocs: [aot_format.RelocEnt], flat_off: u32) -> bool {
+    for r in relocs {
+        if (r.kind & aot_format.RELOC_GOT_FLAG) == 0u8
+            && (flat_off == r.slot_off || flat_off == std.u32.wrapping_add(r.slot_off, 4u32))
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn clone_loader_opts_for_verify(opts: LoaderOptions) -> LoaderOptions {
+    LoaderOptions {
+        chain_entry_offset: opts.chain_entry_offset
+        chain_entry_offset_override: opts.chain_entry_offset_override
+        require_all_stubs: opts.require_all_stubs
+        stub_direct_branch_only: opts.stub_direct_branch_only
+        strict_link_range: opts.strict_link_range
+        strict_cond_range: opts.strict_cond_range
+        skip_hook_vas: opts.skip_hook_vas.clone()
+        force_far_links: opts.force_far_links
+        verify_sample: opts.verify_sample
+        sample_seed: opts.sample_seed
+    }
+}
+
+priv fn clone_verify_opts_forced(vopts: VerifyPendingOptions) -> VerifyPendingOptions {
+    VerifyPendingOptions {
+        sample_seed: vopts.sample_seed
+        randomize_seed: vopts.randomize_seed
+        force_verify: true
+        clear_if_clean: false
+        max_file_bytes: vopts.max_file_bytes
+        read_guest_from_mem: vopts.read_guest_from_mem
+        is_mapped_pe: vopts.is_mapped_pe
+        jit: vopts.jit
+        flags_dead_at_call: vopts.flags_dead_at_call
+        flags_dead_at_call_override: vopts.flags_dead_at_call_override
+        flags_dead_at_ret: vopts.flags_dead_at_ret
+        guard_indirect_calls: vopts.guard_indirect_calls
+        max_block_bytes: vopts.max_block_bytes
+        lse2_strict_rvas: vopts.lse2_strict_rvas.clone()
+        ro_base: vopts.ro_base
+        ro_end: vopts.ro_end
+        ro_bytes: vopts.ro_bytes.clone()
+    }
+}
+
+/// Verify that the `.aot` file at `path` reloads cleanly at a distinct host executable
+/// base address (`second_region_base != first_region_base`) with `0` mismatches by
+/// holding the first verified `LoadedAot` live while mapping the second (forcing
+/// `JitArena` onto a separate VM range). Runs `load_file_zero_copy_verified` on both
+/// mappings with `force_verify = true` and `clear_if_clean = false`, verifies matching
+/// relative offsets and block words (excluding inline `RELOC_*` 8-byte literal slots so
+/// `bindings_a` and `bindings_b` may differ), and confirms every far-branch island's
+/// `.quad target` shifted by `second_region_base - first_region_base`.
+@overflow(wrap)
+pub fn verify_aot_shifted_base_reload(
+    path: str,
+    guest_code: [u8],
+    guest_base_va: u64,
+    bindings_a: StubBindings,
+    bindings_b: StubBindings,
+    opts: LoaderOptions,
+    vopts: VerifyPendingOptions,
+) -> ShiftedBaseVerifyReport needs { std.sys.Fs, port_guest_mem.GuestMemSys } fails { AotCacheError } {
+    validate_cache_dir(path)?
+    let mapped = map_regular_nofollow(path, vopts.max_file_bytes)?
+    defer unmap_quiet(mapped)
+    let decoded = decode_mapped_image(mapped.addr, mapped.len)?
+    let img = decoded.image
+
+    let vo_a = clone_verify_opts_forced(vopts)
+    let vo_b = clone_verify_opts_forced(vopts)
+    let lo_a = clone_loader_opts_for_verify(opts)
+    let lo_b = clone_loader_opts_for_verify(opts)
+
+    let l1 = load_file_zero_copy_verified(path, guest_code, guest_base_va, bindings_a, lo_a, vo_a)?
+    defer { let _ = try l1.destroy() }
+    let l2 = load_file_zero_copy_verified(path, guest_code, guest_base_va, bindings_b, lo_b, vo_b)?
+    defer { let _ = try l2.destroy() }
+
+    let b1 = l1.region_base()
+    let b2 = l2.region_base()
+    let sz1 = l1.region_size()
+    if b1 == b2 {
+        fail .VerifyMismatch { path: path.clone(), rip: decoded.key.image_base, reason: "shifted reload reused identical region_base" }
+    }
+    if sz1 != l2.region_size() {
+        fail .VerifyMismatch { path: path.clone(), rip: decoded.key.image_base, reason: "shifted reload changed region_size" }
+    }
+    let st1 = l1.stats()
+    let st2 = l2.stats()
+    if st1.blocks_loaded != st2.blocks_loaded
+        || st1.links_patched != st2.links_patched
+        || st1.relocs_patched != st2.relocs_patched
+        || st1.far_islands_emitted != st2.far_islands_emitted
+    {
+        fail .VerifyMismatch { path: path.clone(), rip: decoded.key.image_base, reason: "shifted reload stats diverged" }
+    }
+    let nb = img.blocks.len()
+    let seen_islands: Set<u64> = Set.new()
+    for bi in 0u64..nb {
+        let blk = img.blocks[bi]
+        let .Some(lb1) = l1.block_at(bi) else {
+            fail .VerifyMismatch { path: path.clone(), rip: blk.ip, reason: "missing block in first load" }
+        }
+        let .Some(lb2) = l2.block_at(bi) else {
+            fail .VerifyMismatch { path: path.clone(), rip: blk.ip, reason: "missing block in second load" }
+        }
+        if lb1.guest_rip != lb2.guest_rip
+            || lb1.host_bytes != lb2.host_bytes
+            || lb1.cold_bytes != lb2.cold_bytes
+            || (lb1.host_addr - b1) != (lb2.host_addr - b2)
+            || (lb1.cold_bytes > 0u32 && (lb1.cold_addr - b1) != (lb2.cold_addr - b2))
+        {
+            fail .VerifyMismatch { path: path.clone(), rip: blk.ip, reason: "shifted reload block layout mismatch" }
+        }
+        let relocs = try { img.relocs_of(blk)? } catch { e => fail .Format(e) }
+        let hot_w = (lb1.host_bytes / 4u32).to_u64()
+        for wi in 0u64..hot_w {
+            let foff = blk.code_off + (wi * 4u64).to_u32()
+            if !relocs.is_empty() && flat_off_in_inline_reloc(relocs, foff) {
+                continue
+            }
+            let w1 = port_guest_mem.GuestMemSys.rd_u32(lb1.host_addr + wi * 4u64)
+            let w2 = port_guest_mem.GuestMemSys.rd_u32(lb2.host_addr + wi * 4u64)
+            if w1 != w2 {
+                fail .VerifyMismatch { path: path.clone(), rip: blk.ip, reason: "shifted reload hot word $wi mismatch" }
+            }
+        }
+        let cold_w = (lb1.cold_bytes / 4u32).to_u64()
+        for ci in 0u64..cold_w {
+            let foff = blk.cold_off + (ci * 4u64).to_u32()
+            if !relocs.is_empty() && flat_off_in_inline_reloc(relocs, foff) {
+                continue
+            }
+            let w1 = port_guest_mem.GuestMemSys.rd_u32(lb1.cold_addr + ci * 4u64)
+            let w2 = port_guest_mem.GuestMemSys.rd_u32(lb2.cold_addr + ci * 4u64)
+            if w1 != w2 {
+                fail .VerifyMismatch { path: path.clone(), rip: blk.ip, reason: "shifted reload cold word $ci mismatch" }
+            }
+        }
+        if st1.far_islands_emitted > 0u64 && blk.link_n > 0u32 {
+            let links = try { img.links_of(blk)? } catch { e => fail .Format(e) }
+            for lk in links {
+                let is_hot = lk.site_off >= blk.code_off && lk.site_off < blk.code_off + lb1.host_bytes
+                let s1 = if is_hot {
+                    lb1.host_addr + (lk.site_off - blk.code_off).to_u64()
+                } else {
+                    lb1.cold_addr + (lk.site_off - blk.cold_off).to_u64()
+                }
+                let sw = port_guest_mem.GuestMemSys.rd_u32(s1)
+                if (sw & 0x7C00_0000u32) == 0x1400_0000u32 {
+                    let imm = sign_extend_u32(sw & 0x03FF_FFFFu32, 26u32)
+                    let t1 = (s1.cast_signed() + imm * 4i64).cast_unsigned()
+                    if t1 >= b1 && t1 + 16u64 <= b1 + sz1 {
+                        let rel_t = t1 - b1
+                        let t2 = b2 + rel_t
+                        if port_guest_mem.GuestMemSys.rd_u32(t1) == ARM64_LDR_X16_LIT_P8
+                            && port_guest_mem.GuestMemSys.rd_u32(t1 + 4u64) == ARM64_BR_X16
+                            && !seen_islands.contains(rel_t)
+                        {
+                            let q1 = port_guest_mem.GuestMemSys.rd_u64(t1 + 8u64)
+                            let q2 = port_guest_mem.GuestMemSys.rd_u64(t2 + 8u64)
+                            if q1 < b1 || q1 >= b1 + sz1 || q2 < b2 || q2 >= b2 + sz1 || (q1 - b1) != (q2 - b2) {
+                                fail .VerifyMismatch { path: path.clone(), rip: blk.ip, reason: "shifted reload far-island target mismatch" }
+                            }
+                            let _ = seen_islands.insert(rel_t)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ShiftedBaseVerifyReport {
+        first_region_base: b1
+        second_region_base: b2
+        blocks_verified: st2.blocks_verified
+        blocks_compared: nb
+        far_islands_checked: seen_islands.len()
+        mismatches: 0u64
+    }
 }

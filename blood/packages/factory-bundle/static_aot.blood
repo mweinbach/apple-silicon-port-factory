@@ -56,8 +56,9 @@ pub const STATIC_AOT_MOD_HAS_ENTRY_INSNS: u32 = 1u32 << 5
 /// Module was compiled with the Phase 1D register-pinned GPR/XMM ABI (`chain_entry_offset = 0`,
 /// entered via `code_base + enter_off` `PinnedStubBank.enter`).
 pub const STATIC_AOT_MOD_IS_PINNED: u32 = 1u32 << 6
-/// Bank 0 embeds the position-independent 19-entry fast-thunk table at byte offset
-/// `x86_jit.STATIC_FAST_THUNK_BANK_OFF` (`1024`), ending strictly before `4080`.
+/// Bank 0 embeds the position-independent 30-entry fast-thunk table (`APFT`) at byte offset
+/// `x86_jit.STATIC_FAST_THUNK_BANK_OFF` (`1024`), ending strictly before
+/// `x86_jit.EXT_STUB_BANK_OFF` (`3456`, where `ExtPinnedStubBank` sits in `3456..4080`).
 pub const STATIC_AOT_MOD_HAS_FAST_THUNKS: u32 = 1u32 << 7
 /// 16-byte-aligned byte offset inside each 4096-byte stub bank where the auto-emitted
 /// 3-word `x16` GOT veneer (`adrp x16, @GOTPAGE; ldr x16, [x16, @GOTPAGEOFF]; br x16`)
@@ -82,8 +83,8 @@ priv const HIGH_MACOS_EXE_MIN_IMAGE_BYTES: u32 = 32u32 * 1024u32 * 1024u32
 priv const LOW_WINDOWS_EXE_BASE_LIMIT: u64 = 0x1_8000_0000u64
 priv const IMAGE_FILE_LARGE_ADDRESS_AWARE: u16 = 0x0020u16
 
-priv const STATIC_AOT_CODE_ALIGN: u64 = 128
-priv const STATIC_AOT_CODE_ALIGN_LOG2: u32 = 7u32
+priv const STATIC_AOT_CODE_ALIGN: u64 = 4096
+priv const STATIC_AOT_CODE_ALIGN_LOG2: u32 = 12u32
 priv const VM_PROT_RWX: u32 = 7u32
 priv const N_UNDF_EXT: u8 = 0x01u8
 priv const N_SECT_LOCAL: u8 = 0x0Eu8
@@ -128,6 +129,10 @@ pub struct StaticAotEmitOptions {
     /// Ascending-sorted guest hook VAs; an intra-module direct branch targeting block `t`
     /// is left pointing at its fallback exit stub if any VA lies in `[t.ip, t.ip + t.guest)`.
     pub skip_hook_vas: Vec<u64> = []
+    /// Diagnostic/testing switch forcing every reachable direct `LinkEnt` (`NOP`/`B`/`BL`)
+    /// through a 16-byte PIC far-link island (`adrp x16; add x16, x16, #lo12; br x16; nop`)
+    /// appended to its owning bank's tail (matching `LoaderOptions.force_far_links`).
+    pub force_far_links: bool = false
 }
 
 /// Decoded `StaticAotModuleDesc` v7 descriptor (136 bytes).
@@ -162,7 +167,7 @@ pub fn StaticAotDescHeader.is_pinned(h: StaticAotDescHeader) -> bool {
     (h.flags & STATIC_AOT_MOD_IS_PINNED) != 0u32
 }
 
-/// Return `true` iff this static AOT module embeds the 19-entry PIC fast-thunk table
+/// Return `true` iff this static AOT module embeds the 30-entry PIC fast-thunk table
 /// in bank 0 (`STATIC_AOT_MOD_HAS_FAST_THUNKS`).
 pub fn StaticAotDescHeader.has_fast_thunks(h: StaticAotDescHeader) -> bool {
     (h.flags & STATIC_AOT_MOD_HAS_FAST_THUNKS) != 0u32
@@ -255,6 +260,7 @@ pub struct StaticAotReport {
     pub skipped_reloc_blocks: u64
     pub linked_direct: u64
     pub linked_cond: u64
+    pub far_islands_emitted: u64 = 0u64
     pub got_count: u64
     pub host_xfer_veneer_count: u64 = 0u64
     pub text_bytes: u64
@@ -480,87 +486,48 @@ pub fn emit_static_aot_object(
             message: "$module_name: emitted stub bank (${auto_stub_words.len()} words) overlaps host_xfer veneer slot"
         }
     }
-    let code_words = aot_add(stubs_words, img.code.len(), "code_words")?
-    let code_len = aot_mul(code_words, 4, "code_len")?
-    let code_len_u32 = push_u32_checked(code_len, "code_len")?
+    let flat_code_words = aot_add(stubs_words, img.code.len(), "code_words")?
+    let flat_code_len = aot_mul(flat_code_words, 4, "code_len")?
+    let _ = push_u32_checked(flat_code_len, "code_len")?
 
-    // 1. Assemble contiguous stub banks + hot/cold ARM64 machine code.
-    let code_buf: Vec<u32> = Vec.with_capacity(code_words)
-    for _ in 0..stubs_words {
-        code_buf.push(aot_format.ARM64_NOP)
-    }
-    for w in img.code {
-        code_buf.push(w)
-    }
-    let banks = img.stub_banks_view()
     let bank_count = img.bank_count()
-    let has_static_fast_thunks = false
-    for bi in 0..bank_count {
-        let bank_off = if banks.is_empty() { 0u32 } else { banks[bi] }
-        let bank_w = (bank_off.to_u64()) / 4
-        if bi < opts.stub_banks_code.len() {
-            let supplied = opts.stub_banks_code[bi]
-            if supplied.len() > stubs_words {
-                fail BundleError.InvalidAot {
-                    message: "$module_name: supplied stub bank $bi exceeds $stubs_words words"
-                }
-            }
-            for wi in 0..supplied.len() {
-                code_buf[bank_w + wi] = supplied[wi]
-            }
-        } else if !auto_stub_words.is_empty() {
-            for wi in 0..auto_stub_words.len() {
-                code_buf[bank_w + wi] = auto_stub_words[wi]
-            }
-            if is_pinned && bi == 0u64 && bank_off == 0u32 {
-                let ft_off_w = (x86_jit.STATIC_FAST_THUNK_BANK_OFF / 4u32).to_u64()
-                let ft_end_w = (x86_jit.STATIC_FAST_THUNK_END_OFF / 4u32).to_u64()
-                let pinned_bank = x86_jit.PinnedStubBank.from_offsets(aot_format.BUILD_VBASE, auto_stub_offs)
-                let ft_words = x86_jit.emit_static_fast_thunk_table_words(pinned_bank)
-                if ft_words.is_empty()
-                    || auto_stub_words.len() > ft_off_w
-                    || ft_off_w + ft_words.len() > ft_end_w
-                    || ft_end_w > veneer_bank_word
-                {
-                    fail BundleError.InvalidAot {
-                        message: "$module_name: static fast-thunk table (${ft_words.len()} words) overflows bank 0 [${x86_jit.STATIC_FAST_THUNK_BANK_OFF}..${x86_jit.STATIC_FAST_THUNK_END_OFF})"
-                    }
-                }
-                for wi in 0..ft_words.len() {
-                    code_buf[bank_w + ft_off_w + wi] = ft_words[wi]
-                }
-                has_static_fast_thunks = true
+    for bi in 0u64..std.num.min(bank_count, opts.stub_banks_code.len()) {
+        if opts.stub_banks_code[bi].len() > stubs_words {
+            fail BundleError.InvalidAot {
+                message: "$module_name: supplied stub bank $bi exceeds $stubs_words words"
             }
         }
     }
-
-    // Validate caller-supplied host_xfer relocation offsets.
-    let all_veneers: Vec<u32> = Vec.with_capacity(opts.host_xfer_veneers.len())
     for vo in opts.host_xfer_veneers {
         let off = vo.to_u64()
-        if (off & 3) != 0 || aot_add(off, 8, "veneer")? > code_len {
+        if (off & 3) != 0 || aot_add(off, 8, "veneer")? > flat_code_len {
             fail BundleError.InvalidAot { message: "$module_name: invalid host_xfer veneer offset $vo" }
         }
-        all_veneers.push(vo)
+        let b_end = img.bank_end(img.bank_index_of(vo))
+        if off + 8u64 > b_end {
+            fail BundleError.InvalidAot { message: "$module_name: host_xfer veneer offset $vo crosses stub-bank boundary" }
+        }
     }
     for bo in opts.host_xfer_branches {
         let off = bo.to_u64()
-        if (off & 3) != 0 || aot_add(off, 4, "branch26")? > code_len {
+        if (off & 3) != 0 || aot_add(off, 4, "branch26")? > flat_code_len {
             fail BundleError.InvalidAot { message: "$module_name: invalid host_xfer branch offset $bo" }
         }
     }
 
-    // 2. Collect blocks eligible for read-only signed __TEXT (skipping legacy literal-pool relocs).
+    // 1. Collect blocks eligible for read-only signed __TEXT (skipping legacy literal-pool relocs).
     let total_blocks = img.blocks.len()
     let skipped_reloc_blocks: u64 = 0
-    // Maps target guest IP -> `(target_code_off, guest_bytes)` for non-host-callable blocks.
-    let live_targets: Map<u64, (u32, u32)> = Map.new()
+    let eligible_blocks: Vec<u64> = Vec.with_capacity(total_blocks)
+    // Maps target guest IP -> `(flat_target_code_off, guest_bytes)` for non-host-callable blocks.
+    let live_targets_flat: Map<u64, (u32, u32)> = Map.new()
     let entries: Vec<StaticAotEntry> = Vec.with_capacity(total_blocks)
     let got_map: Map<GotKey, u64> = Map.new()
     let got_entries: Vec<GotKey> = []
-    let got_reloc_sites: Vec<(u32, u64)> = []
+    let got_reloc_sites_flat: Vec<(u32, u64)> = []
 
-    for b in img.blocks {
+    for b_idx in 0u64..total_blocks {
+        let b = img.blocks[b_idx]
         let relocs = try { img.relocs_of(b)? } catch { e => fail map_aot_err(e) }
         let has_legacy = for r in relocs {
             if (r.kind & aot_format.RELOC_GOT_FLAG) == 0u8 {
@@ -580,11 +547,11 @@ pub fn emit_static_aot_object(
         }
         for r in relocs {
             let off = r.slot_off.to_u64()
-            if (off & 3) != 0 || aot_add(off, 8, "got reloc")? > code_len {
+            if (off & 3) != 0 || aot_add(off, 8, "got reloc")? > flat_code_len || off < aot_format.AOT_STUBS_BYTES {
                 fail BundleError.InvalidAot { message: "$module_name: out-of-bounds static GOT reloc at $off" }
             }
-            let w0 = code_buf[off / 4]
-            let w1 = code_buf[off / 4 + 1]
+            let w0 = read_flat_code_word(img, r.slot_off)?
+            let w1 = read_flat_code_word(img, r.slot_off + 4u32)?
             if (w0 & 0x9F00_0000u32) != 0x9000_0000u32 || (w1 & 0xFFC0_0000u32) != 0xF940_0000u32 {
                 fail BundleError.InvalidAot {
                     message: "$module_name: static GOT reloc at $off does not target an adrp+ldr pair"
@@ -605,8 +572,9 @@ pub fn emit_static_aot_object(
                     idx
                 }
             }
-            got_reloc_sites.push((r.slot_off, gi))
+            got_reloc_sites_flat.push((r.slot_off, gi))
         }
+        eligible_blocks.push(b_idx)
         let entry_flags: u32 = if b.host_entry { STATIC_AOT_FLAG_HOST_CALLABLE } else { 0u32 }
         if b.guest > 0u32 && b.guest <= STATIC_AOT_ENTRY_GUEST_BYTES_MASK {
             entry_flags |= b.guest << STATIC_AOT_ENTRY_GUEST_BYTES_SHIFT
@@ -622,13 +590,88 @@ pub fn emit_static_aot_object(
             } else {
                 b.code_off
             }
-            live_targets.insert(b.ip, (target_off, b.guest))
+            live_targets_flat.insert(b.ip, (target_off, b.guest))
         }
     }
 
     if entries.is_empty() {
         fail BundleError.InvalidAot {
             message: "$module_name: all $total_blocks block(s) require runtime literal relocations; re-prewarm for static GOT emission"
+        }
+    }
+
+    // 2. Plan per-bank trailing PIC far-link slabs (`|delta| >= 128 MiB`) and assemble code_buf.
+    let layout = plan_static_bank_layout(
+        img,
+        eligible_blocks.view_of(),
+        live_targets_flat,
+        opts.skip_hook_vas.view_of(),
+        opts.force_far_links,
+    )?
+    let code_len = layout.total_code_len
+    let code_len_u32 = push_u32_checked(code_len, "code_len")?
+    let code_buf: Vec<u32> = Vec.filled(code_len / 4u64, aot_format.ARM64_NOP)
+    for bi in 0u64..bank_count {
+        let bo64 = layout.bank_flat_offs[bi].to_u64()
+        let b_end = layout.bank_ends[bi]
+        let bank_code_start = bo64 + aot_format.AOT_STUBS_BYTES
+        let n_words = (b_end - bank_code_start) / 4u64
+        let src_start = bo64 / 4u64
+        let dst_start = (layout.bank_rt_offs[bi] + aot_format.AOT_STUBS_BYTES) / 4u64
+        for wi in 0u64..n_words {
+            code_buf[dst_start + wi] = img.code[src_start + wi]
+        }
+    }
+
+    let has_static_fast_thunks = false
+    for bi in 0u64..bank_count {
+        let bank_rt_off = layout.bank_rt_offs[bi]
+        let bank_w = bank_rt_off / 4u64
+        if bi < opts.stub_banks_code.len() {
+            let supplied = opts.stub_banks_code[bi]
+            for wi in 0u64..supplied.len() {
+                code_buf[bank_w + wi] = supplied[wi]
+            }
+        } else if !auto_stub_words.is_empty() {
+            for wi in 0u64..auto_stub_words.len() {
+                code_buf[bank_w + wi] = auto_stub_words[wi]
+            }
+            if is_pinned && bi == 0u64 && bank_rt_off == 0u64 {
+                stamp_pinned_bank0_tables(
+                    module_name,
+                    auto_stub_words.len(),
+                    auto_stub_offs,
+                    veneer_bank_word,
+                    bank_w,
+                    mut code_buf,
+                )?
+                has_static_fast_thunks = true
+            }
+        }
+    }
+
+    // Shift flat offsets into the laid-out `code_buf` (no-op when all far slabs are empty).
+    let shifts = layout.bank_shifts.view_of()
+    let all_veneers: Vec<u32> = Vec.with_capacity(opts.host_xfer_veneers.len())
+    for vo in opts.host_xfer_veneers {
+        all_veneers.push(static_rt_off_u32(img, shifts, vo, "veneer")?)
+    }
+    let shifted_host_xfer_branches: Vec<u32> = Vec.with_capacity(opts.host_xfer_branches.len())
+    for bo in opts.host_xfer_branches {
+        shifted_host_xfer_branches.push(static_rt_off_u32(img, shifts, bo, "branch26")?)
+    }
+    let got_reloc_sites: Vec<(u32, u64)> = Vec.with_capacity(got_reloc_sites_flat.len())
+    for pair in got_reloc_sites_flat {
+        got_reloc_sites.push((static_rt_off_u32(img, shifts, pair.0, "got reloc")?, pair.1))
+    }
+    for ei in 0u64..entries.len() {
+        entries[ei].code_offset = static_rt_off_u32(img, shifts, entries[ei].code_offset, "entry code_offset")?
+    }
+    let live_targets_rt: Map<u64, (u32, u32)> = Map.with_capacity(live_targets_flat.len())
+    for ip in live_targets_flat.keys_view() {
+        if live_targets_flat.lookup(ip) is .Some((tflat, tguest)) {
+            let trt = static_rt_off_u32(img, shifts, tflat, "link target")?
+            live_targets_rt.insert(ip, (trt, tguest))
         }
     }
 
@@ -640,9 +683,9 @@ pub fn emit_static_aot_object(
     let has_got = !got_entries.is_empty()
     if all_veneers.is_empty() && (is_pinned || has_got || opts.emit_host_xfer_veneer) {
         for bi in 0..bank_count {
-            let bank_off = if banks.is_empty() { 0u32 } else { banks[bi] }
+            let bank_rt_off = layout.bank_rt_offs[bi]
             let vo = push_u32_checked(
-                aot_add(bank_off.to_u64(), STATIC_AOT_HOST_XFER_VENEER_BANK_OFF.to_u64(), "veneer")?,
+                aot_add(bank_rt_off, STATIC_AOT_HOST_XFER_VENEER_BANK_OFF.to_u64(), "veneer")?,
                 "veneer",
             )?
             let vw = (vo.to_u64()) / 4
@@ -688,84 +731,19 @@ pub fn emit_static_aot_object(
     }
     let extra_routes: Map<u64, bool> = Map.new()
 
-    // 3. Offline intra-module direct link & conditional-branch resolution.
-    let linked_direct: u64 = 0
-    let linked_cond: u64 = 0
-    for b in img.blocks {
-        let relocs = try { img.relocs_of(b)? } catch { e => fail map_aot_err(e) }
-        let skip = std.u64.wrapping_sub(b.ip, key.image_base) > std.u32.MAX.to_u64()
-        if !skip {
-            for r in relocs {
-                if (r.kind & aot_format.RELOC_GOT_FLAG) == 0u8 {
-                    skip = true
-                    break
-                }
-            }
-        }
-        if skip { continue }
-
-        let assumes = try { img.assume_of(b)? } catch { e => fail map_aot_err(e) }
-        for pair in assumes {
-            let ip = pair.0
-            let host = pair.1
-            if live_targets.contains(ip) {
-                if host {
-                    fail BundleError.InvalidAot { message: "$module_name: inconsistent static dispatch assumption at $ip" }
-                }
-            } else if host_entries.contains(ip) {
-                if !host {
-                    fail BundleError.InvalidAot { message: "$module_name: inconsistent static dispatch assumption at $ip" }
-                }
-            } else {
-                match extra_routes.lookup(ip) {
-                    .Some(prev) if prev != host => {
-                        fail BundleError.InvalidAot { message: "$module_name: inconsistent static dispatch assumption at $ip" }
-                    }
-                    .Some(_) => {}
-                    .None => extra_routes.insert(ip, host)
-                }
-            }
-        }
-
-        let links = try { img.links_of(b)? } catch { e => fail map_aot_err(e) }
-        for l in links {
-            let .Some((target_off, target_guest)) = live_targets.lookup(l.target) else { continue }
-            if !opts.skip_hook_vas.is_empty()
-                && aot_format.range_hits_sorted_va(opts.skip_hook_vas.view_of(), l.target, target_guest)
-            {
-                continue
-            }
-            let delta = target_off.to_u64().to_i64() - l.site_off.to_u64().to_i64()
-            let limit = 128i64 << 20
-            if delta < -limit || delta >= limit { continue }
-            let site_w = l.site_off.to_u64() / 4
-            let old = code_buf[site_w]
-            if target_off == std.u32.wrapping_add(l.site_off, 4u32)
-                && (old == aot_format.ARM64_NOP || (old & 0xFC00_0000u32) == 0x1400_0000u32)
-            {
-                code_buf[site_w] = aot_format.ARM64_NOP
-            } else {
-                let link_bit = if old == aot_format.ARM64_NOP { 0u32 } else { old & 0x8000_0000u32 }
-                let imm26 = signed_delta_to_u32(delta / 4i64) & 0x03FF_FFFFu32
-                code_buf[site_w] = 0x1400_0000u32 | link_bit | imm26
-            }
-            linked_direct += 1
-
-            if l.cond_off != aot_format.NO_COND_OFF {
-                let cond_delta_words = (target_off.to_u64().to_i64() - l.cond_off.to_u64().to_i64()) / 4i64
-                let clim = 1i64 << 18
-                if cond_delta_words >= -clim && cond_delta_words < clim {
-                    let cw = l.cond_off.to_u64() / 4
-                    let old_c = code_buf[cw]
-                    if (old_c & 0xFF00_0010u32) == 0x5400_0000u32 || (old_c & 0x7E00_0000u32) == 0x3400_0000u32 {
-                        let imm19 = signed_delta_to_u32(cond_delta_words) & 0x7_FFFFu32
-                        code_buf[cw] = (old_c & 0xFF00_001Fu32) | (imm19 << 5)
-                        linked_cond += 1
-                    }
-                }
-            }
-        }
-    }
+    // 3. Offline intra-module direct link, far-link island, & conditional-branch resolution.
+    let link_counts = patch_static_links_and_islands(
+        module_name,
+        img,
+        eligible_blocks.view_of(),
+        live_targets_rt,
+        host_entries,
+        mut extra_routes,
+        mut layout,
+        mut code_buf,
+        opts.skip_hook_vas.view_of(),
+        opts.force_far_links,
+    )?
 
     // 4. Section 1: `(__TEXT, __text)` — 32-byte constructor thunk.
     let sec1 = std.bytes.Bytes.with_capacity(32)
@@ -828,7 +806,7 @@ pub fn emit_static_aot_object(
             let slab = aot_format.AOT_STATIC_LSE2_SLAB
             let all_nop = true
             for bi in 1..bank_count {
-                let bo = banks[bi].to_u64()
+                let bo = layout.bank_rt_offs[bi]
                 let s = (bo + aot_format.AOT_STUBS_BYTES) / 4
                 let e = std.u64.saturating_add(s, slab / 4)
                 if e > code_buf.len() {
@@ -847,6 +825,8 @@ pub fn emit_static_aot_object(
         } else {
             0u32
         }
+        // Note: intra-section PIC far-link islands (`adrp; add; br x16`) stay valid under
+        // contiguous 4096-byte-aligned `clone_static_to_jit` and are NOT listed in `adrp_offs`.
         let adrp_offs: Vec<u32> = []
         for vo in all_veneers {
             adrp_offs.push(vo)
@@ -871,7 +851,7 @@ pub fn emit_static_aot_object(
         port_bytes.append_u32_le(mut sec3, inline_slab)
         port_bytes.append_u32_le(mut sec3, STATIC_AOT_LSE2_TAIL_MAGIC)
         for bi in 0..bank_count {
-            let bo = if banks.is_empty() { 0u32 } else { banks[bi] }
+            let bo = push_u32_checked(layout.bank_rt_offs[bi], "lse2 bank_off")?
             port_bytes.append_u32_le(mut sec3, bo)
         }
         for site in adrp_offs {
@@ -1047,7 +1027,7 @@ pub fn emit_static_aot_object(
             s2_relocs.push(EmitReloc { address: vo, sym_idx: hx, pcrel: true, length: 2u32, is_extern: true, rtype: ARM64_RELOC_GOT_LOAD_PAGE21 })
             s2_relocs.push(EmitReloc { address: vo + 4u32, sym_idx: hx, pcrel: false, length: 2u32, is_extern: true, rtype: ARM64_RELOC_GOT_LOAD_PAGEOFF12 })
         }
-        for bo in opts.host_xfer_branches {
+        for bo in shifted_host_xfer_branches {
             s2_relocs.push(EmitReloc { address: bo, sym_idx: hx, pcrel: true, length: 2u32, is_extern: true, rtype: ARM64_RELOC_BRANCH26 })
         }
     }
@@ -1213,8 +1193,9 @@ pub fn emit_static_aot_object(
         total_blocks
         emitted_blocks
         skipped_reloc_blocks
-        linked_direct
-        linked_cond
+        linked_direct: link_counts.linked_direct
+        linked_cond: link_counts.linked_cond
+        far_islands_emitted: link_counts.far_islands_emitted
         got_count: got_entries.len()
         host_xfer_veneer_count: all_veneers.len()
         text_bytes: s2_size
