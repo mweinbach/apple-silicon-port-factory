@@ -1,0 +1,668 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveShdocvwExtHost` (`0x7D`, 165 methods) bridging `win32_shdocvw_ext`
+/// over `WaveHost` v2 and sibling `SLOT_SHDOCVW_CORE` (`0x7C`).
+namespace win32_shard_shell
+
+priv fn wb_sdve_rect(r: (i32, i32, i32, i32)) -> win32_shdocvw_ext.Rect {
+    win32_shdocvw_ext.Rect { left: r.0, top: r.1, right: r.2, bottom: r.3 }
+}
+
+priv fn wb_sdve_core_lock(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, lock: bool) needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_shdocvw_core.ShdocvwCoreState>>(SLOT_SHDOCVW_CORE, 0u64) {
+            .Claimed { lease, value } => {
+                if value.is_empty() { value.push(win32_shdocvw_core.ShdocvwCoreState.new()) }
+                if lock { win32_shdocvw_core.lock_module(mut value[0]) }
+                else { win32_shdocvw_core.unlock_module(mut value[0]) }
+                tbl.release<Vec<win32_shdocvw_core.ShdocvwCoreState>>(SLOT_SHDOCVW_CORE, move lease, move value)
+            }
+            .Reentrant | .Contended | .Invalid => {}
+        }
+    }
+}
+
+priv layer WaveShdocvwExtHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_shdocvw_ext.ShdocvwExtHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_shdocvw_core.ShdocvwCoreHost,
+} {
+    defer port_wave_abi.shared_table_release(move sh)
+
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wb_is_accessible(addr, len, write) }
+    fn heap_block_info(ptr: u64) -> Option<win32_shdocvw_ext.HeapBlockSnap> {
+        let .Some(size) = wb_heap_size(ptr) else { return .None }
+        .Some(win32_shdocvw_ext.HeapBlockSnap { size, token: 0u64 })
+    }
+    fn is_valid_callback(fn_va: u64) -> bool { wb_is_valid_cb(fn_va) }
+    fn call_guest9(
+        fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64, a8: u64,
+    ) -> Option<u64> {
+        let a: [u64; 9] = [a0, a1, a2, a3, a4, a5, a6, a7, a8]
+        wb_call_guest(fn_va, a)
+    }
+
+    fn lock_module() { wb_sdve_core_lock(sh, true) }
+    fn unlock_module() { wb_sdve_core_lock(sh, false) }
+    fn which_platform() -> u32 {
+        let empty: [u64; 0] = []
+        match wb_ord("shdocvw.dll", 104u16, empty) { .Some(r) => wb_u32(r.r0), .None => 2u32 }
+    }
+    fn sh_restricted2_w(restriction: u32, url_va: u64, reserved: u32) -> u32 {
+        wb_u32(wb_exp4("shdocvw.dll", "SHRestricted2W", 0u64, restriction.to_u64(), url_va, reserved.to_u64(), 0u64))
+    }
+    fn cdde_auto_navigate(url_va: u64, phwnd_va: u64, flags: u32) -> i32 {
+        let a: [u64; 3] = [url_va, phwnd_va, flags.to_u64()]
+        match wb_ord("shdocvw.dll", 162u16, a) { .Some(r) => wb_i32(r.r0), .None => WB_E_NOTIMPL }
+    }
+    fn assoc_is_ie_default_browser() -> bool {
+        win32_shdocvw_core.is_ie_default_browser_with_host()
+    }
+    fn assoc_install_browser_associations() -> i32 {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_shdocvw_core.ShdocvwCoreState>>(SLOT_SHDOCVW_CORE, 0u64) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_shdocvw_core.ShdocvwCoreState.new()) }
+                    let ok = win32_shdocvw_core.install_browser_associations_with_host(mut value[0])
+                    tbl.release<Vec<win32_shdocvw_core.ShdocvwCoreState>>(SLOT_SHDOCVW_CORE, move lease, move value)
+                    if ok { WB_S_OK } else { WB_E_FAIL }
+                }
+                .Reentrant | .Contended | .Invalid => WB_E_NOTIMPL
+            }
+        }
+    }
+
+    fn current_pid() -> u32 { wb_pid_tid().0 }
+    fn current_tid() -> u32 { wb_pid_tid().1 }
+    fn get_tick_count() -> u32 { wb_tick_count() }
+    fn get_double_click_time() -> u32 { wb_u32(wb_exp0("user32.dll", "GetDoubleClickTime", 500u64)) }
+    fn get_system_default_lcid() -> u32 { wb_u32(wb_exp0("kernel32.dll", "GetSystemDefaultLCID", 0x0409u64)) }
+    fn is_interactive_gui() -> bool { wb_is_interactive() }
+    fn has_modal_driver() -> bool { false }
+    fn get_module_handle_w(name_va: u64) -> u64 { wb_fwd1(port_wave_abi.WAVE_OP_LOADER_GET_MODULE, 2u64, name_va, 0u64) }
+    fn lookup_loaded_module(name: str) -> Option<u64> {
+        match wb_module_by_name(name) { .Some((b, _)) => .Some(b), .None => .None }
+    }
+    fn load_library_ex_a(name: str) -> u64 { wb_load_library_ex_w(name, 0u32) }
+    fn free_library(hmod: u64) { let _ = wb_free_library(hmod) }
+    fn has_dialog_resource(hmod: u64, res_id: u16) -> bool {
+        wb_fwd3(port_wave_abi.WAVE_OP_LOADER_RESOURCE_OP, 2u64, hmod, res_id.to_u64(), 5u64, 0u64) != 0u64
+    }
+    fn load_string_w(hmod: u64, res_id: u32, max_cch: u64) -> Option<Vec<u16>> { wb_load_string_w(hmod, res_id, max_cch) }
+    fn load_shdoclc_string(res_id: u32, max_cch: u64) -> Option<str> {
+        let h = wb_load_library_ex_w("shdoclc.dll", 0x02u32)
+        if h == 0u64 { return .None }
+        defer { let _ = wb_free_library(h) }
+        let .Some(u) = wb_load_string_w(h, res_id, max_cch) else { return .None }
+        .Some(wb_units_to_str(u.view_of()))
+    }
+    fn get_current_directory_w() -> Option<Vec<u16>> {
+        let .Some(s) = wb_get_cwd() else { return .None }
+        .Some(win32_rt_base.utf8_to_utf16_units(s))
+    }
+    fn get_windows_directory_w() -> Option<str> { wb_get_special_dir_w(0u64) }
+    fn get_file_attributes_w(path_units: [u16]) -> u32 { wb_get_file_attrs_w(wb_units_to_str(path_units)) }
+    fn read_guest_inf_file(win_path: str, max_bytes: u64) -> Result<Vec<u8>, u32> {
+        let (err, _, data) = wb_read_file_all_prefix(win_path, max_bytes, true)
+        if err == 0u32 { .Ok(move data) } else { .Err(err) }
+    }
+    fn signal_named_event(name: str) {
+        let .Some(sc) = wb_alloc_wstr_z(name) else { return }
+        defer wb_scratch_free(sc)
+        let h = wb_fwd3(port_wave_abi.WAVE_OP_EVENT_CREATE_OPEN, 4u64, 0x0002u64, 0u64, sc.va, 0u64)
+        if h != 0u64 {
+            let _ = wb_fwd1(port_wave_abi.WAVE_OP_EVENT_OP, 0u64, h, 0u64)
+            wb_close_handle_keep_err(h)
+        }
+    }
+    fn local_alloc_lptr(size: u64) -> u64 { wb_lg_alloc(0x40u32, size) ?? 0u64 }
+    fn global_alloc_gptr(size: u64) -> u64 { wb_lg_alloc(0x40u32, size) ?? 0u64 }
+    fn global_free(hglobal: u64) { let _ = wb_lg_free(hglobal) }
+    fn mb_to_wide(codepage: u32, flags: u32, bytes: [u8]) -> Option<Vec<u16>> {
+        let (st, u) = wb_mb_to_wide(codepage, flags, bytes)
+        if st == 0u32 { .Some(move u) } else { .None }
+    }
+    fn wide_to_mb(codepage: u32, units: [u16]) -> Option<(Vec<u8>, bool)> {
+        let (st, used, b) = wb_wide_to_mb(codepage, 0u32, units)
+        if st == 0u32 { .Some((move b, used)) } else { .None }
+    }
+
+    fn find_registered_class_object(clsid: win32_shdocvw_ext.Guid16, ctx: u32) -> Option<u64> {
+        let .Some(sc) = wb_scratch_alloc(40u64) else { return .None }
+        defer wb_scratch_free(sc)
+        wb_stage_guid16(sc.va, clsid.bytes)
+        let iid_cf: [u8; 16] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8]
+        wb_stage_guid16(sc.va + 16u64, iid_cf)
+        let a: [u64; 5] = [sc.va, ctx.to_u64(), 0u64, sc.va + 16u64, sc.va + 32u64]
+        if wb_i32(wb_fwd_r0(port_wave_abi.WAVE_OP_CO_GET_CLASS_OBJECT, 0u64, a, WB_E_FAIL.cast_unsigned().to_u64())) >= 0i32 {
+            let p = port_guest_mem.GuestMemSys.rd_u64(sc.va + 32u64)
+            if p != 0u64 { .Some(p) } else { .None }
+        } else { .None }
+    }
+    fn co_create_instance(clsid: win32_shdocvw_ext.Guid16, outer: u64, ctx: u32, iid: win32_shdocvw_ext.Guid16) -> Result<u64, i32> {
+        let (hr, p) = wb_co_create_bytes(clsid.bytes, outer, ctx, iid.bytes)
+        if hr >= 0i32 { .Ok(p) } else { .Err(hr) }
+    }
+    fn co_register_class_object(clsid: win32_shdocvw_ext.Guid16, unk: u64, ctx: u32, flags: u32) -> Result<u32, i32> {
+        let .Some(sc) = wb_scratch_alloc(20u64) else { return .Err(WB_E_OUTOFMEMORY) }
+        defer wb_scratch_free(sc)
+        wb_stage_guid16(sc.va, clsid.bytes)
+        let a: [u64; 5] = [sc.va, unk, ctx.to_u64(), flags.to_u64(), sc.va + 16u64]
+        let hr = wb_i32(wb_fwd_r0(port_wave_abi.WAVE_OP_CO_CLASS_REG, 0u64, a, WB_E_NOTIMPL.cast_unsigned().to_u64()))
+        if hr >= 0i32 { .Ok(port_guest_mem.GuestMemSys.rd_u32(sc.va + 16u64)) } else { .Err(hr) }
+    }
+    fn co_revoke_class_object(cookie: u32) -> i32 {
+        wb_i32(wb_fwd1(port_wave_abi.WAVE_OP_CO_CLASS_REG, 1u64, cookie.to_u64(), WB_E_NOTIMPL.cast_unsigned().to_u64()))
+    }
+    fn clsid_from_string(units_z: [u16]) -> Result<win32_shdocvw_ext.Guid16, i32> {
+        let .Some(sc) = wb_scratch_alloc(16u64 + (units_z.len() + 1u64) * 2u64) else { return .Err(WB_E_OUTOFMEMORY) }
+        defer wb_scratch_free(sc)
+        wb_stage_wunits_z(sc.va + 16u64, units_z)
+        let hr = wb_i32(wb_exp2("ole32.dll", "CLSIDFromString", sc.va + 16u64, sc.va, WB_E_INVALIDARG.cast_unsigned().to_u64()))
+        if hr >= 0i32 { .Ok(win32_shdocvw_ext.Guid16 { bytes: wb_read_guid16(sc.va) }) } else { .Err(hr) }
+    }
+    fn sys_alloc_string(units_z_va: u64) -> u64 { wb_fwd1(port_wave_abi.WAVE_OP_BSTR_ALLOC, 0u64, units_z_va, 0u64) }
+    fn sys_free_string(bstr: u64) { let _ = wb_bstr_free(bstr) }
+    fn variant_clear(var_va: u64) { let _ = wb_fwd1(port_wave_abi.WAVE_OP_VARIANT_OP, 1u64, var_va, 0u64) }
+    fn init_variant_from_buffer(pidl_va: u64, bytes: u32, var_va: u64) -> i32 {
+        wb_i32(wb_exp3("propsys.dll", "InitVariantFromBuffer", pidl_va, bytes.to_u64(), var_va, WB_E_NOTIMPL.cast_unsigned().to_u64()))
+    }
+    fn co_internet_query_uses_network(url_z_va: u64) -> Result<u32, i32> {
+        let .Some(sc) = wb_scratch_alloc(8u64) else { return .Err(WB_E_OUTOFMEMORY) }
+        defer wb_scratch_free(sc)
+        let a: [u64; 7] = [url_z_va, 19u64, 0u64, sc.va, 4u64, sc.va + 4u64, 0u64]
+        let hr = wb_i32(wb_exp_r0("urlmon.dll", "CoInternetQueryInfo", a, WB_E_NOTIMPL.cast_unsigned().to_u64()))
+        if hr >= 0i32 { .Ok(port_guest_mem.GuestMemSys.rd_u32(sc.va)) } else { .Err(hr) }
+    }
+
+    fn il_get_size(pidl_va: u64) -> u32 { wb_u32(wb_exp1("shell32.dll", "ILGetSize", pidl_va, 0u64)) }
+    fn il_is_equal(a_va: u64, b_va: u64) -> i32 { wb_i32(wb_exp2("shell32.dll", "ILIsEqual", a_va, b_va, 0u64)) }
+    fn il_free(pidl_va: u64) { let _ = wb_exp1("shell32.dll", "ILFree", pidl_va, 0u64) }
+    fn sh_bind_to_parent(pidl_va: u64, iid: win32_shdocvw_ext.Guid16) -> Result<(u64, u64), i32> {
+        let (hr, f, c) = wb_sh_bind_to_parent(pidl_va, iid.bytes)
+        if hr >= 0i32 { .Ok((f, c)) } else { .Err(hr) }
+    }
+    fn sh_bind_to_object(psf_va: u64, pidl_va: u64, pbc_va: u64, iid: win32_shdocvw_ext.Guid16) -> Result<u64, i32> {
+        let .Some(sc) = wb_scratch_alloc(24u64) else { return .Err(WB_E_OUTOFMEMORY) }
+        defer wb_scratch_free(sc)
+        wb_stage_guid16(sc.va, iid.bytes)
+        let a: [u64; 5] = [psf_va, pidl_va, pbc_va, sc.va, sc.va + 16u64]
+        let hr = wb_i32(wb_exp_r0("shell32.dll", "SHBindToObject", a, WB_E_NOTIMPL.cast_unsigned().to_u64()))
+        if hr >= 0i32 { .Ok(port_guest_mem.GuestMemSys.rd_u64(sc.va + 16u64)) } else { .Err(hr) }
+    }
+    fn sh_get_desktop_folder() -> Result<u64, i32> {
+        let .Some(sc) = wb_scratch_alloc(8u64) else { return .Err(WB_E_OUTOFMEMORY) }
+        defer wb_scratch_free(sc)
+        let hr = wb_i32(wb_exp1("shell32.dll", "SHGetDesktopFolder", sc.va, WB_E_NOTIMPL.cast_unsigned().to_u64()))
+        if hr >= 0i32 { .Ok(port_guest_mem.GuestMemSys.rd_u64(sc.va)) } else { .Err(hr) }
+    }
+    fn sh_get_malloc() -> Result<u64, i32> {
+        let .Some(sc) = wb_scratch_alloc(8u64) else { return .Err(WB_E_OUTOFMEMORY) }
+        defer wb_scratch_free(sc)
+        let hr = wb_i32(wb_exp1("shell32.dll", "SHGetMalloc", sc.va, WB_E_NOTIMPL.cast_unsigned().to_u64()))
+        if hr >= 0i32 { .Ok(port_guest_mem.GuestMemSys.rd_u64(sc.va)) } else { .Err(hr) }
+    }
+    fn sh_do_drag_drop(hwnd: u64, pdtobj: u64, allowed: u32, initial_effect: u32) -> (i32, u32) {
+        let .Some(sc) = wb_scratch_alloc(4u64) else { return (WB_E_OUTOFMEMORY, 0u32) }
+        defer wb_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.va, initial_effect)
+        let a: [u64; 5] = [hwnd, pdtobj, 0u64, allowed.to_u64(), sc.va]
+        let hr = wb_i32(wb_exp_r0("shell32.dll", "SHDoDragDrop", a, WB_E_NOTIMPL.cast_unsigned().to_u64()))
+        (hr, port_guest_mem.GuestMemSys.rd_u32(sc.va))
+    }
+    fn sh_parse_display_name(path_z_va: u64, sfgao_in: u32) -> Result<(u64, u32), i32> {
+        let .Some(sc) = wb_scratch_alloc(12u64) else { return .Err(WB_E_OUTOFMEMORY) }
+        defer wb_scratch_free(sc)
+        let a: [u64; 5] = [path_z_va, 0u64, sc.va, sfgao_in.to_u64(), sc.va + 8u64]
+        let hr = wb_i32(wb_exp_r0("shell32.dll", "SHParseDisplayName", a, WB_E_NOTIMPL.cast_unsigned().to_u64()))
+        if hr >= 0i32 { .Ok((port_guest_mem.GuestMemSys.rd_u64(sc.va), port_guest_mem.GuestMemSys.rd_u32(sc.va + 8u64))) } else { .Err(hr) }
+    }
+    fn sh_get_path_from_id_list_w(pidl_va: u64) -> Option<Vec<u16>> {
+        let .Some(sc) = wb_scratch_alloc(1024u64) else { return .None }
+        defer wb_scratch_free(sc)
+        if wb_exp2("shell32.dll", "SHGetPathFromIDListW", pidl_va, sc.va, 0u64) != 0u64 {
+            .Some(wb_read_wunits_z(sc.va, 512u64))
+        } else { .None }
+    }
+    fn sh_get_file_info_icon(name: str, attrs: u32, flags: u32) -> u64 {
+        let (ok, hicon, _) = wb_sh_get_file_info_w(name, attrs, flags)
+        if ok { hicon } else { 0u64 }
+    }
+    fn sh_restricted(rest: u32) -> u32 { wb_u32(wb_exp1("shell32.dll", "SHRestricted", rest.to_u64(), 0u64)) }
+    fn sh_get_sep_process_setting() -> bool {
+        let .Some(sc) = wb_scratch_alloc(32u64) else { return false }
+        defer wb_scratch_free(sc)
+        let _ = wb_exp3("shell32.dll", "SHGetSetSettings", sc.va, 0x0008_0000u64, 0u64, 0u64)
+        (port_guest_mem.GuestMemSys.rd_u32(sc.va) & (1u32 << 15u32)) != 0u32
+    }
+    fn read_cabinet_state_flags() -> u32 {
+        let .Some(sc) = wb_scratch_alloc(16u64) else { return 0u32 }
+        defer wb_scratch_free(sc)
+        if wb_exp2("shell32.dll", "ReadCabinetState", sc.va, 12u64, 0u64) != 0u64 {
+            port_guest_mem.GuestMemSys.rd_u32(sc.va + 4u64)
+        } else { 0u32 }
+    }
+    fn path_create_from_url_w(url_z_va: u64) -> Result<Vec<u16>, i32> {
+        let .Some(sc) = wb_scratch_alloc(8u64 + 2048u64) else { return .Err(WB_E_OUTOFMEMORY) }
+        defer wb_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.va, 1024u32)
+        let hr = wb_i32(wb_exp4("shlwapi.dll", "PathCreateFromUrlW", url_z_va, sc.va + 8u64, sc.va, 0u64, WB_E_NOTIMPL.cast_unsigned().to_u64()))
+        if hr >= 0i32 { .Ok(wb_read_wunits_z(sc.va + 8u64, 1024u64)) } else { .Err(hr) }
+    }
+    fn path_find_extension_offset(units: [u16]) -> u64 {
+        let .Some(sc) = wb_alloc_wunits_z(units) else { return units.len() }
+        defer wb_scratch_free(sc)
+        let p = wb_exp1("shlwapi.dll", "PathFindExtensionW", sc.va, 0u64)
+        if p >= sc.va { std.num.min((p - sc.va) / 2u64, units.len()) } else { units.len() }
+    }
+    fn path_is_url_w(units: [u16]) -> bool {
+        let .Some(sc) = wb_alloc_wunits_z(units) else { return false }
+        defer wb_scratch_free(sc)
+        wb_exp1("shlwapi.dll", "PathIsURLW", sc.va, 0u64) != 0u64
+    }
+    fn path_is_content_type_w(path_units: [u16], content_type: str) -> bool {
+        let rc = wb_wbytes_z(content_type)
+        let o1 = wb_align8((path_units.len() + 1u64) * 2u64)
+        let .Some(sc) = wb_scratch_alloc(o1 + rc.len()) else { return false }
+        defer wb_scratch_free(sc)
+        wb_stage_wunits_z(sc.va, path_units)
+        let _ = wb_stage_bytes(sc.va + o1, rc.view_of())
+        wb_exp2("shlwapi.dll", "PathIsContentTypeW", sc.va, sc.va + o1, 0u64) != 0u64
+    }
+    fn path_combine_w(dir_units: [u16], file_units: [u16]) -> Option<Vec<u16>> {
+        let o1 = wb_align8((dir_units.len() + 1u64) * 2u64)
+        let o2 = wb_align8(o1 + (file_units.len() + 1u64) * 2u64)
+        let .Some(sc) = wb_scratch_alloc(o2 + 1024u64) else { return .None }
+        defer wb_scratch_free(sc)
+        wb_stage_wunits_z(sc.va, dir_units)
+        wb_stage_wunits_z(sc.va + o1, file_units)
+        if wb_exp3("shlwapi.dll", "PathCombineW", sc.va + o2, sc.va, sc.va + o1, 0u64) != 0u64 {
+            .Some(wb_read_wunits_z(sc.va + o2, 512u64))
+        } else { .None }
+    }
+    fn path_qualify(units: [u16]) -> Vec<u16> {
+        let .Some(sc) = wb_scratch_alloc(std.num.max((units.len() + 1u64) * 2u64, 1024u64)) else { return wb_copy_u16(units) }
+        defer wb_scratch_free(sc)
+        wb_stage_wunits_z(sc.va, units)
+        let _ = wb_exp1("shell32.dll", "PathQualify", sc.va, 0u64)
+        wb_read_wunits_z(sc.va, 512u64)
+    }
+    fn str_ret_to_buf_w(strret_va: u64, child_va: u64, dst_va: u64, cch_dst: u32) -> i32 {
+        wb_i32(wb_exp4("shlwapi.dll", "StrRetToBufW", strret_va, child_va, dst_va, cch_dst.to_u64(), WB_E_NOTIMPL.cast_unsigned().to_u64()))
+    }
+    fn assoc_is_dangerous(ext_or_path_units: [u16]) -> bool {
+        let .Some(sc) = wb_alloc_wunits_z(ext_or_path_units) else { return false }
+        defer wb_scratch_free(sc)
+        wb_exp1("shlwapi.dll", "AssocIsDangerous", sc.va, 0u64) != 0u64
+    }
+    fn assoc_query_friendly_doc_name(ext_units: [u16], max_cch: u64) -> Option<Vec<u16>> {
+        let cap = std.num.clamp(if max_cch == 0u64 { 256u64 } else { max_cch }, 16u64, 4096u64)
+        let o1 = wb_align8((ext_units.len() + 1u64) * 2u64)
+        let .Some(sc) = wb_scratch_alloc(o1 + 8u64 + cap * 2u64) else { return .None }
+        defer wb_scratch_free(sc)
+        wb_stage_wunits_z(sc.va, ext_units)
+        port_guest_mem.GuestMemSys.wr_u32(sc.va + o1, cap.to_u32())
+        let a: [u64; 6] = [0u64, 3u64, sc.va, 0u64, sc.va + o1 + 8u64, sc.va + o1]
+        if wb_i32(wb_exp_r0("shlwapi.dll", "AssocQueryStringW", a, WB_E_FAIL.cast_unsigned().to_u64())) >= 0i32 {
+            .Some(wb_read_wunits_z(sc.va + o1 + 8u64, cap))
+        } else { .None }
+    }
+    fn assoc_get_perceived_type(ext_units: [u16]) -> Result<i32, i32> {
+        let .Some(sc) = wb_scratch_alloc(16u64 + (ext_units.len() + 1u64) * 2u64) else { return .Err(WB_E_OUTOFMEMORY) }
+        defer wb_scratch_free(sc)
+        wb_stage_wunits_z(sc.va + 16u64, ext_units)
+        let hr = wb_i32(wb_exp4("shlwapi.dll", "AssocGetPerceivedType", sc.va + 16u64, sc.va, sc.va + 4u64, 0u64, WB_E_NOTIMPL.cast_unsigned().to_u64()))
+        if hr >= 0i32 { .Ok(port_guest_mem.GuestMemSys.rd_u32(sc.va).cast_signed()) } else { .Err(hr) }
+    }
+    fn assoc_effective_protocol(_scheme: str) -> Option<str> { .None }
+    fn url_canonicalize_w(units: [u16]) -> Result<Vec<u16>, i32> {
+        let o1 = wb_align8((units.len() + 1u64) * 2u64)
+        let .Some(sc) = wb_scratch_alloc(o1 + 8u64 + 4096u64) else { return .Err(WB_E_OUTOFMEMORY) }
+        defer wb_scratch_free(sc)
+        wb_stage_wunits_z(sc.va, units)
+        port_guest_mem.GuestMemSys.wr_u32(sc.va + o1, 2048u32)
+        let hr = wb_i32(wb_exp4("shlwapi.dll", "UrlCanonicalizeW", sc.va, sc.va + o1 + 8u64, sc.va + o1, 0u64, WB_E_NOTIMPL.cast_unsigned().to_u64()))
+        if hr >= 0i32 { .Ok(wb_read_wunits_z(sc.va + o1 + 8u64, 2048u64)) } else { .Err(hr) }
+    }
+    fn url_apply_scheme_w(units: [u16], flags: u32) -> (i32, Vec<u16>) {
+        let o1 = wb_align8((units.len() + 1u64) * 2u64)
+        let .Some(sc) = wb_scratch_alloc(o1 + 8u64 + 4096u64) else { return (WB_S_FALSE, []) }
+        defer wb_scratch_free(sc)
+        wb_stage_wunits_z(sc.va, units)
+        port_guest_mem.GuestMemSys.wr_u32(sc.va + o1, 2048u32)
+        let hr = wb_i32(wb_exp4("shlwapi.dll", "UrlApplySchemeW", sc.va, sc.va + o1 + 8u64, sc.va + o1, flags.to_u64(), WB_S_FALSE.cast_unsigned().to_u64()))
+        if hr == 0i32 { (hr, wb_read_wunits_z(sc.va + o1 + 8u64, 2048u64)) } else { (hr, []) }
+    }
+    fn url_fixup_w(units: [u16]) -> (i32, Vec<u16>) {
+        let o1 = wb_align8((units.len() + 1u64) * 2u64)
+        let .Some(sc) = wb_scratch_alloc(o1 + 4096u64) else { return (WB_S_FALSE, []) }
+        defer wb_scratch_free(sc)
+        wb_stage_wunits_z(sc.va, units)
+        let hr = wb_i32(wb_exp3("shlwapi.dll", "UrlFixupW", sc.va, sc.va + o1, 2048u64, WB_S_FALSE.cast_unsigned().to_u64()))
+        if hr == 0i32 { (hr, wb_read_wunits_z(sc.va + o1, 2048u64)) } else { (hr, []) }
+    }
+    fn url_create_from_path_w(units: [u16]) -> Result<Vec<u16>, i32> {
+        let o1 = wb_align8((units.len() + 1u64) * 2u64)
+        let .Some(sc) = wb_scratch_alloc(o1 + 8u64 + 4096u64) else { return .Err(WB_E_OUTOFMEMORY) }
+        defer wb_scratch_free(sc)
+        wb_stage_wunits_z(sc.va, units)
+        port_guest_mem.GuestMemSys.wr_u32(sc.va + o1, 2048u32)
+        let hr = wb_i32(wb_exp4("shlwapi.dll", "UrlCreateFromPathW", sc.va, sc.va + o1 + 8u64, sc.va + o1, 0u64, WB_E_NOTIMPL.cast_unsigned().to_u64()))
+        if hr >= 0i32 { .Ok(wb_read_wunits_z(sc.va + o1 + 8u64, 2048u64)) } else { .Err(hr) }
+    }
+    fn parse_url_scheme_w(units: [u16]) -> i32 {
+        let .Some(sc) = wb_scratch_alloc(48u64 + (units.len() + 1u64) * 2u64) else { return -1i32 }
+        defer wb_scratch_free(sc)
+        wb_stage_wunits_z(sc.va + 48u64, units)
+        port_guest_mem.GuestMemSys.wr_u32(sc.va, 48u32)
+        if wb_i32(wb_exp2("shlwapi.dll", "ParseURLW", sc.va + 48u64, sc.va, WB_E_FAIL.cast_unsigned().to_u64())) >= 0i32 {
+            port_guest_mem.GuestMemSys.rd_u32(sc.va + 40u64).cast_signed()
+        } else { -1i32 }
+    }
+    fn connect_to_connection_point(sink_va: u64, diid: win32_shdocvw_ext.Guid16, connect: bool, cpc_va: u64, cookie: u32) -> (i32, u32) {
+        let .Some(sc) = wb_scratch_alloc(20u64) else { return (WB_E_OUTOFMEMORY, cookie) }
+        defer wb_scratch_free(sc)
+        wb_stage_guid16(sc.va, diid.bytes)
+        port_guest_mem.GuestMemSys.wr_u32(sc.va + 16u64, cookie)
+        let a: [u64; 6] = [sink_va, sc.va, wb_bool_u64(connect), cpc_va, sc.va + 16u64, 0u64]
+        let hr = wb_i32(wb_exp_r0("shlwapi.dll", "ConnectToConnectionPoint", a, WB_E_NOTIMPL.cast_unsigned().to_u64()))
+        (hr, port_guest_mem.GuestMemSys.rd_u32(sc.va + 16u64))
+    }
+    fn sh_get_cur_color_res() -> u32 {
+        let empty: [u64; 0] = []
+        match wb_ord("shlwapi.dll", 193u16, empty) { .Some(r) => wb_u32(r.r0), .None => 0u32 }
+    }
+    fn sh_set_default_dialog_font(hdlg: u64, id: i32) {
+        let a: [u64; 2] = [hdlg, wb_i32_u64(id)]
+        let _ = wb_ord("shlwapi.dll", 220u16, a)
+    }
+    fn sh_remove_default_dialog_font(hdlg: u64) {
+        let a: [u64; 1] = [hdlg]
+        let _ = wb_ord("shlwapi.dll", 221u16, a)
+    }
+    fn sh_html_help_on_demand_w(hdlg: u64, file: str, cmd: u32, topic: str) {
+        let rf = wb_wbytes_z(file)
+        let rt = wb_wbytes_z(topic)
+        let o1 = wb_align8(rf.len())
+        let .Some(sc) = wb_scratch_alloc(o1 + rt.len()) else { return }
+        defer wb_scratch_free(sc)
+        let _ = wb_stage_bytes(sc.va, rf.view_of())
+        let _ = wb_stage_bytes(sc.va + o1, rt.view_of())
+        let a: [u64; 5] = [hdlg, sc.va, cmd.to_u64(), if topic.is_empty() { 0u64 } else { sc.va + o1 }, 0u64]
+        let _ = wb_ord("shlwapi.dll", 414u16, a)
+    }
+    fn sh_reg_open_us_key_w(subkey: str, sam: u32) -> Option<u64> {
+        let raw = wb_wbytes_z(subkey)
+        let .Some(sc) = wb_scratch_alloc(8u64 + raw.len()) else { return .None }
+        defer wb_scratch_free(sc)
+        let _ = wb_stage_bytes(sc.va + 8u64, raw.view_of())
+        let a: [u64; 5] = [sc.va + 8u64, sam.to_u64(), 0u64, sc.va, 0u64]
+        if wb_u32(wb_exp_r0("shlwapi.dll", "SHRegOpenUSKeyW", a, WB_ERR_FILE_NOT_FOUND.to_u64())) == 0u32 {
+            .Some(port_guest_mem.GuestMemSys.rd_u64(sc.va))
+        } else { .None }
+    }
+    fn sh_reg_enum_us_value_name(us_key: u64, index: u32) -> Option<Vec<u16>> {
+        let .Some(sc) = wb_scratch_alloc(16u64 + 1024u64) else { return .None }
+        defer wb_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.va, 512u32)
+        let a: [u64; 8] = [us_key, index.to_u64(), sc.va + 16u64, sc.va, 0u64, 0u64, 0u64, 0u64]
+        if wb_u32(wb_exp_r0("shlwapi.dll", "SHRegEnumUSValueW", a, WB_ERR_NO_MORE_ITEMS.to_u64())) == 0u32 {
+            let cch = std.num.min(port_guest_mem.GuestMemSys.rd_u32(sc.va).to_u64(), 511u64)
+            .Some(wb_read_wunits(sc.va + 16u64, cch))
+        } else { .None }
+    }
+    fn sh_reg_close_us_key(us_key: u64) { let _ = wb_exp1("shlwapi.dll", "SHRegCloseUSKey", us_key, 0u64) }
+    fn is_os(feature: u32) -> bool { wb_exp1("shlwapi.dll", "IsOS", feature.to_u64(), 0u64) != 0u64 }
+    fn dpa_get_ptr(hdpa: u64, index: i64) -> u64 { wb_exp2("comctl32.dll", "DPA_GetPtr", hdpa, index.cast_unsigned(), 0u64) }
+    fn dpa_destroy(hdpa: u64) -> i32 { wb_i32(wb_exp1("comctl32.dll", "DPA_Destroy", hdpa, 0u64)) }
+
+    fn reg_get_dword_w(root: u64, subkey: str, value: str) -> Option<u32> {
+        let (st, ty, data) = wb_reg_query_raw(root, subkey, .Some(value.clone()), 4u64)
+        if st == 0u32 && ty == 4u32 && data.len() >= 4u64 { .Some(std.bytes.load_u32_le(data.view_of(), 0u64)) } else { .None }
+    }
+    fn reg_create_key_ex_w(root: u64, subkey: str, sam: u32) -> Result<u64, u32> {
+        let (st, hk) = wb_reg_create_w(root, subkey, sam, 0u32)
+        if st == 0u32 { .Ok(hk) } else { .Err(st) }
+    }
+    fn reg_open_key_ex_w(root: u64, subkey: str, sam: u32) -> Result<u64, u32> {
+        let (st, hk) = wb_reg_open_w(root, .Some(subkey.clone()), sam)
+        if st == 0u32 { .Ok(hk) } else { .Err(st) }
+    }
+    fn reg_close_key(hkey: u64) { let _ = wb_reg_close(hkey) }
+    fn reg_query_value_ex_w(hkey: u64, value_name: Option<str>) -> win32_shdocvw_ext.RegQueryResult {
+        let (status, reg_type, data) = wb_reg_query_w(hkey, value_name, 0u64)
+        win32_shdocvw_ext.RegQueryResult { status, reg_type, data: move data }
+    }
+    fn reg_set_value_ex_w(hkey: u64, value_name: Option<str>, reg_type: u32, data: [u8]) -> u32 {
+        wb_reg_set_value_w(hkey, value_name, reg_type, data)
+    }
+    fn reg_delete_value_w(hkey: u64, value_name: str) -> u32 { wb_reg_del_value_w(hkey, .Some(value_name.clone())) }
+    fn reg_delete_tree_w(root: u64, subkey: str) -> u32 { wb_reg_del_key_w(root, .Some(subkey.clone()), true) }
+
+    fn register_clipboard_format_w(name: str) -> u32 { wb_reg_clip_fmt_w(name) }
+    fn register_class_w(wc: win32_shdocvw_ext.WndClassInfo) -> u16 {
+        let raw = wb_wbytes_z(wc.class_name)
+        let .Some(sc) = wb_scratch_alloc(72u64 + raw.len()) else { return 0u16 }
+        defer wb_scratch_free(sc)
+        let _ = wb_stage_bytes(sc.va + 72u64, raw.view_of())
+        port_guest_mem.GuestMemSys.wr_u32(sc.va + 0u64, wc.style)
+        port_guest_mem.GuestMemSys.wr_u64(sc.va + 8u64, wc.wndproc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.va + 16u64, wc.cls_extra.cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(sc.va + 20u64, wc.wnd_extra.cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u64(sc.va + 24u64, wc.instance)
+        port_guest_mem.GuestMemSys.wr_u64(sc.va + 32u64, wc.icon)
+        port_guest_mem.GuestMemSys.wr_u64(sc.va + 40u64, wc.cursor)
+        port_guest_mem.GuestMemSys.wr_u64(sc.va + 48u64, wc.background)
+        port_guest_mem.GuestMemSys.wr_u64(sc.va + 64u64, sc.va + 72u64)
+        wb_u16(wb_fwd1(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 2u64, sc.va, 0u64))
+    }
+    fn get_class_info_w(hinst: u64, class_name: str) -> Option<win32_shdocvw_ext.WndClassInfo> {
+        let raw = wb_wbytes_z(class_name)
+        let .Some(sc) = wb_scratch_alloc(72u64 + raw.len()) else { return .None }
+        defer wb_scratch_free(sc)
+        let _ = wb_stage_bytes(sc.va + 72u64, raw.view_of())
+        if wb_exp3("user32.dll", "GetClassInfoW", hinst, sc.va + 72u64, sc.va, 0u64) == 0u64 { return .None }
+        .Some(win32_shdocvw_ext.WndClassInfo {
+            style: port_guest_mem.GuestMemSys.rd_u32(sc.va + 0u64)
+            wndproc: port_guest_mem.GuestMemSys.rd_u64(sc.va + 8u64)
+            cls_extra: port_guest_mem.GuestMemSys.rd_u32(sc.va + 16u64).cast_signed()
+            wnd_extra: port_guest_mem.GuestMemSys.rd_u32(sc.va + 20u64).cast_signed()
+            instance: port_guest_mem.GuestMemSys.rd_u64(sc.va + 24u64)
+            icon: port_guest_mem.GuestMemSys.rd_u64(sc.va + 32u64)
+            cursor: port_guest_mem.GuestMemSys.rd_u64(sc.va + 40u64)
+            background: port_guest_mem.GuestMemSys.rd_u64(sc.va + 48u64)
+            class_name: class_name.clone()
+        })
+    }
+    fn find_class_identity_by_name(class_name: str) -> Option<u64> {
+        let raw = wb_wbytes_z(class_name)
+        let .Some(sc) = wb_scratch_alloc(80u64 + raw.len()) else { return .None }
+        defer wb_scratch_free(sc)
+        let _ = wb_stage_bytes(sc.va + 80u64, raw.view_of())
+        port_guest_mem.GuestMemSys.wr_u32(sc.va, 80u32)
+        let atom = wb_u16(wb_exp3("user32.dll", "GetClassInfoExW", 0u64, sc.va + 80u64, sc.va, 0u64))
+        if atom != 0u16 { .Some(atom.to_u64()) } else { .None }
+    }
+    fn find_class_identity_by_atom(atom: u16) -> Option<u64> {
+        let .Some(sc) = wb_scratch_alloc(80u64) else { return .None }
+        defer wb_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.va, 80u32)
+        if wb_exp3("user32.dll", "GetClassInfoExW", 0u64, atom.to_u64(), sc.va, 0u64) != 0u64 { .Some(atom.to_u64()) } else { .None }
+    }
+    fn load_cursor_w(hinst: u64, res_id: u64) -> u64 { wb_exp2("user32.dll", "LoadCursorW", hinst, res_id, 0u64) }
+    fn load_icon_w(hinst: u64, res_id: u16) -> u64 { wb_exp2("user32.dll", "LoadIconW", hinst, res_id.to_u64(), 0u64) }
+    fn load_image_bitmap_w(hinst: u64, res_id: u16) -> u64 {
+        let a: [u64; 6] = [hinst, res_id.to_u64(), 0u64, 0u64, 0u64, 0u64]
+        wb_exp_r0("user32.dll", "LoadImageW", a, 0u64)
+    }
+    fn destroy_icon(hicon: u64) { let _ = wb_exp1("user32.dll", "DestroyIcon", hicon, 0u64) }
+    fn def_window_proc_w(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 { wb_fwd4(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 5u64, hwnd, msg.to_u64(), wp, lp, 0u64) }
+    fn create_window_ex_w(args: win32_shdocvw_ext.CreateWindowArgs) -> u64 {
+        wb_create_win_ex_w(
+            args.ex_style, args.class_name, args.title, args.style,
+            args.x, args.y, args.width, args.height,
+            args.parent, args.menu_or_id, args.instance, args.param,
+        )
+    }
+    fn destroy_window(hwnd: u64) -> i32 { wb_i32(wb_fwd1(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 2u64, hwnd, 0u64)) }
+    fn is_window(hwnd: u64) -> bool { wb_is_window(hwnd) }
+    fn is_window_enabled(hwnd: u64) -> bool { wb_exp1("user32.dll", "IsWindowEnabled", hwnd, 0u64) != 0u64 }
+    fn is_window_visible(hwnd: u64) -> bool { wb_exp1("user32.dll", "IsWindowVisible", hwnd, 0u64) != 0u64 }
+    fn is_iconic(hwnd: u64) -> bool { wb_fwd1(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 10u64, hwnd, 0u64) != 0u64 }
+    fn window_snap(hwnd: u64) -> Option<win32_shdocvw_ext.WindowSnap> {
+        if !wb_is_window(hwnd) { return .None }
+        let cls = wb_get_class_name_w(hwnd)
+        let is_btn = std.text.eq_ignore_ascii_case(cls, "Button")
+        let is_stc = std.text.eq_ignore_ascii_case(cls, "Static")
+        .Some(win32_shdocvw_ext.WindowSnap {
+            hwnd, identity: hwnd, tid: wb_get_wtpid(hwnd).0
+            parent: wb_exp1("user32.dll", "GetParent", hwnd, 0u64)
+            id: wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 3u64, hwnd, 0xFFFF_FFF4u64, 0u64)
+            style: wb_u32(wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 4u64, hwnd, 0xFFFF_FFF0u64, 0u64))
+            wndproc: wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 3u64, hwnd, 0xFFFF_FFFCu64, 0u64)
+            is_system_class: is_btn || is_stc
+            class_name: move cls
+            visible: wb_exp1("user32.dll", "IsWindowVisible", hwnd, 0u64) != 0u64
+            enabled: wb_exp1("user32.dll", "IsWindowEnabled", hwnd, 0u64) != 0u64
+            wndproc_is_button: is_btn, wndproc_is_static: is_stc
+        })
+    }
+    fn get_desktop_window() -> u64 { wb_fwd0(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 4u64, 0u64) }
+    fn get_shell_window() -> u64 { wb_exp0("user32.dll", "GetShellWindow", 0u64) }
+    fn get_foreground_window() -> u64 { wb_fwd0(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 17u64, 0u64) }
+    fn set_foreground_window(hwnd: u64) -> i32 { wb_i32(wb_fwd1(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 8u64, hwnd, 0u64)) }
+    fn get_parent(hwnd: u64) -> u64 { wb_exp1("user32.dll", "GetParent", hwnd, 0u64) }
+    fn find_window_ex_w(parent: u64, after: u64, class_name: str) -> u64 { wb_find_window_ex_w(parent, after, class_name) }
+    fn get_window_thread_process_id(hwnd: u64) -> (u32, u32) { wb_get_wtpid(hwnd) }
+    fn get_window_long_w(hwnd: u64, idx: i32) -> i32 { wb_i32(wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 4u64, hwnd, wb_i32_u64(idx), 0u64)) }
+    fn set_window_long_w(hwnd: u64, idx: i32, val: i32) -> i32 { wb_i32(wb_fwd3(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 4u64, hwnd, wb_i32_u64(idx), wb_i32_u64(val), 0u64)) }
+    fn get_window_long_ptr_w(hwnd: u64, idx: i32) -> i64 { wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 3u64, hwnd, wb_i32_u64(idx), 0u64).cast_signed() }
+    fn set_window_long_ptr_w(hwnd: u64, idx: i32, val: i64) -> i64 { wb_fwd3(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 3u64, hwnd, wb_i32_u64(idx), val.cast_unsigned(), 0u64).cast_signed() }
+    fn get_window_rect(hwnd: u64) -> Option<win32_shdocvw_ext.Rect> {
+        match wb_get_rect(hwnd, false) { .Some(r) => .Some(wb_sdve_rect(r)), .None => .None }
+    }
+    fn get_client_rect(hwnd: u64) -> Option<win32_shdocvw_ext.Rect> {
+        match wb_get_rect(hwnd, true) { .Some(r) => .Some(wb_sdve_rect(r)), .None => .None }
+    }
+    fn map_window_points_from_screen(to_hwnd: u64, p0: win32_shdocvw_ext.Point, p1: win32_shdocvw_ext.Point) -> (win32_shdocvw_ext.Point, win32_shdocvw_ext.Point) {
+        let .Some(sc) = wb_scratch_alloc(16u64) else { return (p0, p1) }
+        defer wb_scratch_free(sc)
+        wb_stage_rect(sc.va, p0.x, p0.y, p1.x, p1.y)
+        let _ = wb_fwd2(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 6u64, to_hwnd, sc.va, 0u64)
+        let _ = wb_fwd2(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 6u64, to_hwnd, sc.va + 8u64, 0u64)
+        let r = wb_read_rect(sc.va)
+        (win32_shdocvw_ext.Point { x: r.0, y: r.1 }, win32_shdocvw_ext.Point { x: r.2, y: r.3 })
+    }
+    fn set_window_pos(hwnd: u64, after: u64, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32 {
+        let a: [u64; 7] = [hwnd, after, wb_i32_u64(x), wb_i32_u64(y), wb_i32_u64(cx), wb_i32_u64(cy), flags.to_u64()]
+        wb_i32(wb_fwd_r0(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 1u64, a, 0u64))
+    }
+    fn show_window(hwnd: u64, cmd: i32) -> i32 { wb_i32(wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 0u64, hwnd, wb_i32_u64(cmd), 0u64)) }
+    fn update_window(hwnd: u64) -> i32 { wb_i32(wb_exp1("user32.dll", "UpdateWindow", hwnd, 0u64)) }
+    fn enable_window(hwnd: u64, enable: bool) -> i32 { wb_i32(wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 11u64, hwnd, wb_bool_u64(enable), 0u64)) }
+    fn set_window_text_w(hwnd: u64, units_z: [u16]) -> i32 {
+        let .Some(sc) = wb_alloc_wunits_z(units_z) else { return 0i32 }
+        defer wb_scratch_free(sc)
+        wb_i32(wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 5u64, hwnd, sc.va, 0u64))
+    }
+    fn set_focus(hwnd: u64) -> u64 { wb_fwd1(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 7u64, hwnd, 0u64) }
+    fn get_system_metrics(idx: i32) -> i32 { wb_i32(wb_fwd1(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 0u64, wb_i32_u64(idx), 0u64)) }
+    fn get_async_key_state(vkey: i32) -> u16 { wb_u16(wb_fwd1(port_wave_abi.WAVE_OP_USER32_INPUT_KBD, 1u64, wb_i32_u64(vkey), 0u64)) }
+    fn send_message_w(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 { wb_fwd4(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 0u64, hwnd, msg.to_u64(), wp, lp, 0u64) }
+    fn send_message_timeout_a(hwnd: u64, msg: u32, wp: u64, lp: u64, flags: u32, timeout_ms: u32) -> Option<u64> {
+        wb_send_msg_timeout_a(hwnd, msg, wp, lp, flags, timeout_ms)
+    }
+    fn post_message_w(hwnd: u64, msg: u32, wp: u64, lp: u64) -> i32 { wb_i32(wb_fwd4(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 2u64, hwnd, msg.to_u64(), wp, lp, 0u64)) }
+    fn set_timer(hwnd: u64, id: u64, elapse_ms: u32) -> u64 { wb_fwd4(port_wave_abi.WAVE_OP_USER32_TIMER_HOOK, 0u64, hwnd, id, elapse_ms.to_u64(), 0u64, 0u64) }
+    fn kill_timer(hwnd: u64, id: u64) -> i32 { wb_i32(wb_fwd2(port_wave_abi.WAVE_OP_USER32_TIMER_HOOK, 1u64, hwnd, id, 0u64)) }
+    fn get_dlg_item(hdlg: u64, id: i32) -> u64 { wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 13u64, hdlg, wb_i32_u64(id), 0u64) }
+    fn set_dlg_item_text_w(hdlg: u64, id: i32, units_z: [u16]) -> i32 {
+        let .Some(sc) = wb_alloc_wunits_z(units_z) else { return 0i32 }
+        defer wb_scratch_free(sc)
+        wb_i32(wb_fwd3(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 13u64, hdlg, wb_i32_u64(id), sc.va, 0u64))
+    }
+    fn check_dlg_button(hdlg: u64, id: i32, check: u32) { let _ = wb_exp3("user32.dll", "CheckDlgButton", hdlg, wb_i32_u64(id), check.to_u64(), 0u64) }
+    fn is_dlg_button_checked(hdlg: u64, id: i32) -> u32 { wb_u32(wb_exp2("user32.dll", "IsDlgButtonChecked", hdlg, wb_i32_u64(id), 0u64)) }
+    fn send_dlg_item_message_w(hdlg: u64, id: i32, msg: u32, wp: u64, lp: u64) -> u64 {
+        let a: [u64; 5] = [hdlg, wb_i32_u64(id), msg.to_u64(), wp, lp]
+        wb_exp_r0("user32.dll", "SendDlgItemMessageW", a, 0u64)
+    }
+    fn end_dialog(hdlg: u64, result: i64) -> i32 { wb_i32(wb_exp2("user32.dll", "EndDialog", hdlg, result.cast_unsigned(), 0u64)) }
+    fn dialog_box_param_w(hinst: u64, res_id: u16, owner: u64, dlgproc_va: u64, param: i64) -> i64 {
+        let a: [u64; 5] = [hinst, res_id.to_u64(), owner, dlgproc_va, param.cast_unsigned()]
+        wb_exp_r0("user32.dll", "DialogBoxParamW", a, 0xFFFF_FFFF_FFFF_FFFFu64).cast_signed()
+    }
+    fn dialog_box_indirect_param_w(template_bytes: [u8], owner: u64, dlgproc_va: u64, param: i64) -> i64 {
+        wb_dlg_indirect_bytes(template_bytes, owner, dlgproc_va, param.cast_unsigned())
+    }
+    fn present_modal_dialog(owner: u64, title: str, body: str, flags: u32) -> i32 { wb_message_box_w(owner, body, title, flags) }
+    fn get_dc(hwnd: u64) -> u64 { wb_fwd1(port_wave_abi.WAVE_OP_GDI32_DC_OP, 0u64, hwnd, 0u64) }
+    fn release_dc(hwnd: u64, hdc: u64) { let _ = wb_fwd2(port_wave_abi.WAVE_OP_GDI32_DC_OP, 1u64, hwnd, hdc, 0u64) }
+    fn create_compatible_dc(hdc: u64) -> u64 { wb_fwd1(port_wave_abi.WAVE_OP_GDI32_DC_OP, 2u64, hdc, 0u64) }
+    fn delete_dc(hdc: u64) -> i32 { wb_i32(wb_fwd1(port_wave_abi.WAVE_OP_GDI32_DC_OP, 3u64, hdc, 0u64)) }
+    fn select_object(hdc: u64, obj: u64) -> u64 { wb_fwd2(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 0u64, hdc, obj, 0u64) }
+    fn delete_object(obj: u64) -> i32 { wb_i32(wb_fwd1(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 1u64, obj, 0u64)) }
+    fn get_object_bytes(obj: u64, cap: u64) -> Option<Vec<u8>> {
+        if cap == 0u64 || cap > 65536u64 { return .None }
+        let .Some(sc) = wb_scratch_alloc(cap) else { return .None }
+        defer wb_scratch_free(sc)
+        let n = wb_i32(wb_fwd3(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 3u64, obj, cap, sc.va, 0u64))
+        if n > 0i32 { .Some(wb_read_bytes(sc.va, std.num.min(n.cast_unsigned().to_u64(), cap))) } else { .None }
+    }
+    fn bit_blt(dst: u64, dx: i32, dy: i32, w: i32, h: i32, src: u64, sx: i32, sy: i32, rop: u32) -> i32 {
+        let a: [u64; 9] = [dst, wb_i32_u64(dx), wb_i32_u64(dy), wb_i32_u64(w), wb_i32_u64(h), src, wb_i32_u64(sx), wb_i32_u64(sy), rop.to_u64()]
+        wb_i32(wb_fwd_r0(port_wave_abi.WAVE_OP_GDI32_BLT_OP, 0u64, a, 0u64))
+    }
+    fn create_font_indirect_w(logfont_bytes: [u8]) -> u64 {
+        if logfont_bytes.is_empty() { return 0u64 }
+        let .Some(sc) = wb_scratch_alloc(logfont_bytes.len()) else { return 0u64 }
+        defer wb_scratch_free(sc)
+        let _ = wb_stage_bytes(sc.va, logfont_bytes)
+        wb_exp1("gdi32.dll", "CreateFontIndirectW", sc.va, 0u64)
+    }
+    fn get_text_extent_cx_w(hdc: u64, units: [u16]) -> Option<i32> {
+        let .Some(sc) = wb_scratch_alloc(8u64 + (units.len() + 1u64) * 2u64) else { return .None }
+        defer wb_scratch_free(sc)
+        wb_stage_wunits_z(sc.va + 8u64, units)
+        if wb_fwd4(port_wave_abi.WAVE_OP_GDI32_FONT_TEXT, 2u64, hdc, sc.va + 8u64, units.len(), sc.va, 0u64) != 0u64 {
+            .Some(port_guest_mem.GuestMemSys.rd_u32(sc.va).cast_signed())
+        } else { .None }
+    }
+    fn dde_initialize_service(callback_va: u64, flags: u32) -> Option<u32> {
+        let .Some(sc) = wb_scratch_alloc(4u64) else { return .None }
+        defer wb_scratch_free(sc)
+        let a: [u64; 4] = [sc.va, callback_va, flags.to_u64(), 0u64]
+        match wb_exp("user32.dll", "DdeInitializeW", a) {
+            .Some(r) => if wb_u32(r.r0) == 0u32 { .Some(port_guest_mem.GuestMemSys.rd_u32(sc.va)) } else { .None }
+            .None => .None
+        }
+    }
+    fn dde_uninitialize(id_inst: u32) -> i32 { wb_i32(wb_exp1("user32.dll", "DdeUninitialize", id_inst.to_u64(), 0u64)) }
+    fn dde_create_string_handle_w(id_inst: u32, text: str) -> u64 {
+        let .Some(sc) = wb_alloc_wstr_z(text) else { return 0u64 }
+        defer wb_scratch_free(sc)
+        wb_exp3("user32.dll", "DdeCreateStringHandleW", id_inst.to_u64(), sc.va, 1200u64, 0u64)
+    }
+    fn dde_free_string_handle(id_inst: u32, hsz: u64) -> i32 { wb_i32(wb_exp2("user32.dll", "DdeFreeStringHandle", id_inst.to_u64(), hsz, 0u64)) }
+    fn dde_name_service(id_inst: u32, hsz_svc: u64, cmd: u32) -> u64 { wb_exp4("user32.dll", "DdeNameService", id_inst.to_u64(), hsz_svc, 0u64, cmd.to_u64(), 0u64) }
+    fn dde_query_string_w(id_inst: u32, hsz: u64, max_cch: u64) -> Option<str> {
+        let cap = std.num.clamp(if max_cch == 0u64 { 256u64 } else { max_cch }, 16u64, 4096u64)
+        let .Some(sc) = wb_scratch_alloc(cap * 2u64) else { return .None }
+        defer wb_scratch_free(sc)
+        let a: [u64; 5] = [id_inst.to_u64(), hsz, sc.va, cap, 1200u64]
+        let n = wb_u32(wb_exp_r0("user32.dll", "DdeQueryStringW", a, 0u64)).to_u64()
+        if n > 0u64 { .Some(wb_read_wstr_z(sc.va, std.num.min(n + 1u64, cap))) } else { .None }
+    }
+    fn dde_create_data_handle(id_inst: u32, data: [u8], hsz_item: u64, fmt: u32) -> u64 {
+        let .Some(sc) = wb_scratch_alloc(std.num.max(data.len(), 1u64)) else { return 0u64 }
+        defer wb_scratch_free(sc)
+        if !data.is_empty() { let _ = wb_stage_bytes(sc.va, data) }
+        let a: [u64; 7] = [id_inst.to_u64(), if data.is_empty() { 0u64 } else { sc.va }, data.len(), 0u64, hsz_item, fmt.to_u64(), 0u64]
+        wb_exp_r0("user32.dll", "DdeCreateDataHandle", a, 0u64)
+    }
+    fn dde_free_data_handle(hdata: u64) -> i32 { wb_i32(wb_exp1("user32.dll", "DdeFreeDataHandle", hdata, 0u64)) }
+}

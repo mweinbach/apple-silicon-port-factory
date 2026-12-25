@@ -1,0 +1,486 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveApphelpExtHost` (`0x84`, 45 methods) and `WaveUrlmonHlinkHost`
+/// (`0x8A`, 58 methods) bridging `win32_apphelp_ext` and `win32_urlmon_hlink_ext`
+/// over `WaveHost` v2.
+namespace win32_shard_shell
+
+priv fn wb_path_prefix_ci(full: str, base: str) -> bool {
+    let f = full.replace("/", "\\")
+    let b = base.replace("/", "\\")
+    let bn = b.len()
+    while bn > 0u64 && b.byte(bn - 1u64) == 92u8 { bn -= 1u64 }
+    if bn == 0u64 || f.len() < bn { return false }
+    let fb = std.bytes.of_str(f)
+    let bb = std.bytes.of_str(b)
+    for i in 0u64..bn {
+        if wb_s32c_ascii_upper(fb[i]) != wb_s32c_ascii_upper(bb[i]) { return false }
+    }
+    f.len() == bn || fb[bn] == 92u8
+}
+
+priv fn wb_parent_win_dir(p: str) -> Option<str> {
+    let s = p.replace("/", "\\")
+    let b = std.bytes.of_str(s)
+    let n = b.len()
+    while n > 0u64 && b[n - 1u64] == 92u8 { n -= 1u64 }
+    let sep = n
+    while sep > 0u64 && b[sep - 1u64] != 92u8 { sep -= 1u64 }
+    if sep <= 1u64 { return .None }
+    let end = if sep == 3u64 && b[1] == 58u8 { 3u64 } else { sep - 1u64 }
+    .Some(std.text.from_utf8_lossy(b.view_of()[0u64..end]))
+}
+
+priv layer WaveApphelpExtHost: win32_apphelp_ext.ApphelpExtHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wb_is_accessible(addr, len, write) }
+    fn proc_heap_alloc(size: u64, zero: bool) -> Option<u64> {
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_HEAP_ALLOC)
+        req.a1 = if zero { 0x08u64 } else { 0u64 }
+        req.a2 = size
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK { .Some(rep.r0) } else { .None }
+    }
+    fn proc_heap_free(va: u64) -> Option<bool> {
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_HEAP_FREE)
+        req.a2 = va
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK { .Some(rep.r0 != 0u64) } else { .None }
+    }
+    fn valid_callback(fn_va: u64) -> bool { wb_is_valid_cb(fn_va) }
+    fn call_guest8(
+        fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64,
+    ) -> Option<u64> {
+        let a: [u64; 8] = [a0, a1, a2, a3, a4, a5, a6, a7]
+        wb_call_guest(fn_va, a)
+    }
+    fn get_env(name: str) -> Option<str> { wb_get_env(name) }
+    fn expand_env_strings(input: str) -> Option<str> { wb_expand_env(input) }
+    fn system_windows_dir() -> Option<str> { wb_get_special_dir_w(0u64) }
+    fn system_dir() -> str { wb_get_special_dir_w(2u64) ?? r"C:\Windows\System32" }
+    fn temp_dir() -> Option<str> { wb_get_special_dir_w(4u64) }
+    fn cwd() -> str { wb_get_cwd() ?? "" }
+    fn user_default_ui_lang() -> u16 { wb_u16(wb_exp0("kernel32.dll", "GetUserDefaultUILanguage", 0x0409u64)) }
+    fn current_pid() -> u32 { wb_pid_tid().0 }
+    fn peb_va() -> u64 {
+        let teb = port_guest_mem.GuestMemSys.tls_get(win32_rt_base.TLS_SLOT_TEB)
+        if teb < 0x10000u64 { return 0u64 }
+        wb_read_u64_safe(teb + 0x60u64) ?? 0u64
+    }
+    fn get_session_id() -> Option<u32> {
+        let pid = wb_pid_tid().0
+        if pid == 0u32 { return .None }
+        let .Some(sc) = wb_scratch_alloc(4u64) else { return .None }
+        defer wb_scratch_free(sc)
+        if wb_exp2("kernel32.dll", "ProcessIdToSessionId", pid.to_u64(), sc.va, 0u64) != 0u64 {
+            .Some(port_guest_mem.GuestMemSys.rd_u32(sc.va))
+        } else { .None }
+    }
+    fn system_time_filetime() -> u64 { wb_utc_filetime() }
+    fn debug_print(_component_id: u32, _level: u32, text: str) -> bool {
+        let raw = std.bytes.of_str(text)
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_DEBUG_OUTPUT)
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let empty: [u8; 0] = []
+        port_wave_abi.host_call_bufs(mut req, mut rep, raw.view_of(), mut empty) == port_wave_abi.WAVE_HOST_OK
+    }
+    fn base_dump_appcompat_cache() -> bool { wb_exp0("kernel32.dll", "BaseDumpAppcompatCache", 0u64) != 0u64 }
+    fn base_flush_appcompat_cache() -> bool { wb_exp0("kernel32.dll", "BaseFlushAppcompatCache", 0u64) != 0u64 }
+    fn appcompat_cache_remove(_canonical_win: str, _file_handle: u64) -> bool { false }
+    fn resolve_guest_path(raw: str, must_exist: bool) -> Result<win32_apphelp_ext.HostResolvedPath, u32> {
+        let abs = wb_get_full_path_w(raw) ?? raw.replace("/", "\\")
+        let (rerr, ropt) = wb_vfs_resolve(abs, 0u64)
+        if ropt.is_none() { return .Err(rerr) }
+        let attrs = wb_get_file_attrs_w(abs)
+        let exists = attrs != WB_INVALID_FILE_ATTRIBUTES
+        if must_exist && !exists { return .Err(WB_ERR_FILE_NOT_FOUND) }
+        let is_dir = exists && (attrs & 0x10u32) != 0u32
+        let parent_is_dir = match wb_parent_win_dir(abs) {
+            .Some(pd) => {
+                let pa = wb_get_file_attrs_w(pd)
+                pa != WB_INVALID_FILE_ATTRIBUTES && (pa & 0x10u32) != 0u32
+            }
+            .None => false
+        }
+        .Ok(win32_apphelp_ext.HostResolvedPath { abs_win: move abs, exists, is_file: exists && !is_dir, is_dir, parent_is_dir })
+    }
+    fn normalize_guest_path(raw: str) -> str { wb_vfs_resolve(raw, 1u64).1 ?? raw.replace("/", "\\") }
+    fn is_protected_write_path(abs_win: str) -> bool {
+        let .Some(wd) = wb_get_special_dir_w(0u64) else { return true }
+        wb_path_prefix_ci(abs_win, wd)
+    }
+    fn is_under_temp_dir(abs_win: str) -> Result<bool, u32> {
+        let .Some(td) = wb_get_special_dir_w(4u64) else { return .Err(WB_ERR_ACCESS_DENIED) }
+        let full = wb_get_full_path_w(abs_win) ?? abs_win
+        let tf = wb_get_full_path_w(td) ?? td
+        .Ok(wb_path_prefix_ci(full, tf))
+    }
+    fn read_guest_file_prefix(abs_win: str, limit: u64, complete: bool) -> Result<win32_apphelp_ext.HostFileData, u32> {
+        let (err, total_size, bytes) = wb_read_file_all_prefix(abs_win, limit, complete)
+        if err == 0u32 { .Ok(win32_apphelp_ext.HostFileData { total_size, bytes: move bytes }) } else { .Err(err) }
+    }
+    fn read_guest_file_at(abs_win: str, offset: u64, len: u64) -> Option<Vec<u8>> {
+        if len == 0u64 { return .Some([]) }
+        let (_, h) = wb_create_file_w(abs_win, 0x8000_0000u32, 7u32, 3u32, 0x80u32)
+        if h == WB_INVALID_HANDLE_VALUE { return .None }
+        defer wb_close_handle_keep_err(h)
+        if offset > 0u64 && wb_set_file_ptr(h, offset.cast_signed(), 0u32).is_none() { return .None }
+        let (err, data) = wb_read_file(h, std.num.min(len, WB_MAX_REG_BUF).to_u32())
+        if err == 0u32 { .Some(move data) } else { .None }
+    }
+    fn read_file_handle_prefix(file_handle: u64, limit: u64) -> Option<win32_apphelp_ext.HostFileData> {
+        let .Some(total_size) = wb_get_file_size(file_handle) else { return .None }
+        let _ = wb_set_file_ptr(file_handle, 0i64, 0u32)
+        let (err, bytes) = wb_read_file(file_handle, std.num.min(total_size, limit).to_u32())
+        if err == 0u32 { .Some(win32_apphelp_ext.HostFileData { total_size, bytes: move bytes }) } else { .None }
+    }
+    fn write_guest_file(abs_win: str, data: [u8], mode: u32) -> Result<bool, u32> {
+        let disp: u32 = match mode {
+            1u32 => 1u32 // CREATE_NEW
+            2u32 => 2u32 // CREATE_ALWAYS
+            3u32 => 4u32 // OPEN_ALWAYS (append)
+            _ => return .Err(WB_ERR_INVALID_PARAMETER)
+        }
+        let (err, h) = wb_create_file_w(abs_win, 0x4000_0000u32, 0u32, disp, 0x80u32)
+        if h == WB_INVALID_HANDLE_VALUE { return .Err(if err == 0u32 { WB_ERR_ACCESS_DENIED } else { err }) }
+        defer wb_close_handle_keep_err(h)
+        if mode == 3u32 { let _ = wb_set_file_ptr(h, 0i64, 2u32) }
+        let (we, _) = wb_write_file(h, data)
+        if we == 0u32 { .Ok(true) } else { .Err(we) }
+    }
+    fn list_guest_dir(abs_win: str) -> Result<Vec<win32_apphelp_ext.HostDirEntry>, u32> {
+        let (err, entries) = wb_list_dir_entries(abs_win)
+        if err != 0u32 { return .Err(err) }
+        let out: Vec<win32_apphelp_ext.HostDirEntry> = []
+        for e in entries {
+            if (e.1 & 0x400u32) == 0u32 {
+                let is_dir = (e.1 & 0x10u32) != 0u32
+                out.push(win32_apphelp_ext.HostDirEntry { name: e.0.clone(), is_file: !is_dir, is_dir })
+            }
+        }
+        .Ok(move out)
+    }
+    fn verify_and_open_exe_handle(_canonical_win: str, _caller_handle: u64) -> Option<win32_apphelp_ext.HostVerifiedHandle> { .None }
+    fn close_handle(handle: u64) -> bool { wb_close_handle(handle) }
+    fn stage_sdb_create(_abs_win: str) -> Result<u64, u32> { .Err(WB_ERR_ACCESS_DENIED) }
+    fn stage_sdb_publish(_stage_id: u64, _data: [u8]) -> Result<bool, u32> { .Err(WB_ERR_INVALID_HANDLE) }
+    fn stage_sdb_discard(_stage_id: u64) {}
+    fn load_version_blob(abs_win: str) -> Option<Vec<u8>> { wb_load_version_blob(abs_win) }
+    fn load_library_datafile(abs_win: str) -> Result<u64, u32> {
+        let h = wb_load_library_ex_w(abs_win, 0x02u32)
+        if h != 0u64 { .Ok(h) } else {
+            let e = wb_last_err()
+            .Err(if e == 0u32 { WB_ERR_MOD_NOT_FOUND } else { e })
+        }
+    }
+    fn free_library(hmodule: u64) -> bool { wb_free_library(hmodule) }
+    fn find_rt_string_block(hmodule: u64, block_id: u16) -> Option<win32_apphelp_ext.HostResourceSpan> {
+        let .Some((va, sz)) = wb_find_resource_span(hmodule, block_id.to_u64(), 6u64) else { return .None }
+        .Some(win32_apphelp_ext.HostResourceSpan { va, size: sz.to_u64() })
+    }
+    fn launch_pcaui(_expected_exe: str, _cmdline: str) -> bool { false }
+    fn reg_key_exists(root: u64, subkey: str) -> bool {
+        let (st, hk) = wb_reg_open_w(root, .Some(subkey.clone()), 0x20019u32)
+        if st == 0u32 {
+            let _ = wb_reg_close(hk)
+            true
+        } else {
+            false
+        }
+    }
+    fn reg_create_key(root: u64, subkey: str) -> u32 {
+        let (st, hk) = wb_reg_create_w(root, subkey, 0x20006u32, 0u32)
+        if st == 0u32 { let _ = wb_reg_close(hk) }
+        st
+    }
+    fn reg_query_value(root: u64, subkey: str, value_name: str) -> Result<win32_apphelp_ext.HostRegValue, u32> {
+        let (st, reg_type, data) = wb_reg_query_raw(root, subkey, .Some(value_name.clone()), 0u64)
+        if st == 0u32 { .Ok(win32_apphelp_ext.HostRegValue { reg_type, data: move data }) } else { .Err(st) }
+    }
+    fn reg_set_value(root: u64, subkey: str, value_name: str, ty: u32, data: [u8]) -> u32 {
+        wb_reg_set_key_value_w(root, .Some(subkey.clone()), .Some(value_name.clone()), ty, data)
+    }
+    fn reg_delete_key(root: u64, subkey: str) -> u32 { wb_reg_del_key_w(root, .Some(subkey.clone()), false) }
+    fn reg_enum_values(root: u64, subkey: str) -> Result<Vec<win32_apphelp_ext.HostRegEnumValue>, u32> {
+        let (st, hk) = wb_reg_open_w(root, .Some(subkey.clone()), 0x20019u32)
+        if st != 0u32 { return .Err(st) }
+        defer { let _ = wb_reg_close(hk) }
+        let out: Vec<win32_apphelp_ext.HostRegEnumValue> = []
+        let idx: u32 = 0u32
+        while idx < 4096u32 {
+            let (est, u, reg_type, data) = wb_reg_enum_value_w(hk, idx)
+            if est == WB_ERR_NO_MORE_ITEMS { break }
+            if est != 0u32 { return .Err(est) }
+            out.push(win32_apphelp_ext.HostRegEnumValue { name: wb_units_to_str(u.view_of()), reg_type, data: move data })
+            idx += 1u32
+        }
+        .Ok(move out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `WaveUrlmonHlinkHost` (`win32-urlmon-hlink-ext`, slot `0x8A`, 58 methods)
+// ---------------------------------------------------------------------------
+
+priv fn wb_url_idn(sym: str, host: str) -> Option<str> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let raw = wb_wbytes_z(host)
+    let o1 = wb_align8(raw.len())
+    let .Some(sc) = wb_scratch_alloc(o1 + 1024u64) else { return .None }
+    defer wb_scratch_free(sc)
+    let _ = wb_stage_bytes(sc.va, raw.view_of())
+    let a: [u64; 5] = [0u64, sc.va, (raw.len() / 2u64) - 1u64, sc.va + o1, 512u64]
+    let n = wb_i32(wb_exp_r0("normaliz.dll", sym, a, 0u64))
+    let n2 = if n > 0i32 { n } else { wb_i32(wb_exp_r0("kernel32.dll", sym, a, 0u64)) }
+    if n2 > 0i32 && n2 <= 512i32 {
+        .Some(wb_units_to_str(wb_read_wunits(sc.va + o1, n2.cast_unsigned().to_u64()).view_of()))
+    } else { .None }
+}
+
+priv fn wb_dns_resolve_ipv4(host: str) -> Option<str> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let raw = std.bytes.of_str(host)
+    if raw.is_empty() || raw.len() > 255u64 { return .None }
+    let .Some(sc) = wb_scratch_alloc(64u64 + raw.len() + 1u64) else { return .None }
+    defer wb_scratch_free(sc)
+    let _ = wb_stage_bytes_z(sc.va + 64u64, raw.view_of())
+    port_guest_mem.GuestMemSys.wr_u32(sc.va + 12u64, 2u32) // hints.ai_family = AF_INET
+    let rc = wb_i32(wb_fwd4(port_wave_abi.WAVE_OP_DNS_RESOLVE, 0u64, sc.va + 64u64, 0u64, sc.va + 8u64, sc.va, WB_E_FAIL.cast_unsigned().to_u64()))
+    if rc != 0i32 { return .None }
+    let res = port_guest_mem.GuestMemSys.rd_u64(sc.va)
+    if res == 0u64 { return .None }
+    defer { let _ = wb_fwd1(port_wave_abi.WAVE_OP_DNS_RESOLVE, 2u64, res, 0u64) }
+    let cur = res
+    let guard: u64 = 0u64
+    while cur != 0u64 && guard < 32u64 {
+        let fam = port_guest_mem.GuestMemSys.rd_u32(cur + 4u64)
+        let alen = port_guest_mem.GuestMemSys.rd_u64(cur + 16u64)
+        let aptr = port_guest_mem.GuestMemSys.rd_u64(cur + 32u64)
+        if fam == 2u32 && alen >= 8u64 && aptr != 0u64 {
+            let b0 = port_guest_mem.GuestMemSys.rd_u8(aptr + 4u64).to_u64()
+            let b1 = port_guest_mem.GuestMemSys.rd_u8(aptr + 5u64).to_u64()
+            let b2 = port_guest_mem.GuestMemSys.rd_u8(aptr + 6u64).to_u64()
+            let b3 = port_guest_mem.GuestMemSys.rd_u8(aptr + 7u64).to_u64()
+            return .Some("$b0.$b1.$b2.$b3")
+        }
+        cur = port_guest_mem.GuestMemSys.rd_u64(cur + 40u64)
+        guard += 1u64
+    }
+    .None
+}
+
+priv layer WaveUrlmonHlinkHost: win32_urlmon_hlink_ext.UrlmonHlinkHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wb_is_accessible(addr, len, write) }
+    fn is_valid_com_method(addr: u64) -> bool { wb_is_valid_cb(addr) }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> { wb_call_guest(fn_va, args) }
+    fn lookup_browser_override(_ordinal: u16) -> Option<u64> { .None }
+
+    fn co_task_mem_alloc(bytes: u64) -> u64 { wb_cotask_alloc(bytes) ?? 0u64 }
+    fn co_task_mem_free(ptr: u64) -> bool { wb_cotask_free(ptr) }
+    fn local_alloc(flags: u32, bytes: u64) -> u64 { wb_lg_alloc(flags, bytes) ?? 0u64 }
+    fn global_alloc(flags: u32, bytes: u64) -> u64 { wb_lg_alloc(flags, bytes) ?? 0u64 }
+    fn global_free(handle: u64) -> bool { wb_lg_free(handle) == 0u64 }
+    fn global_size(handle: u64) -> u64 { wb_exp1("kernel32.dll", "GlobalSize", handle, 0u64) }
+    fn global_lock(handle: u64) -> u64 { wb_lg_lock(handle) }
+    fn global_unlock(handle: u64) -> bool { wb_lg_unlock(handle) }
+    fn sys_alloc_string_len(units: [u16]) -> u64 { wb_bstr_alloc_units(units) }
+    fn sys_free_string(bstr: u64) -> bool { wb_bstr_free(bstr) }
+    fn sys_string_len(bstr: u64) -> Option<u32> { wb_bstr_len(bstr, false) }
+
+    fn reg_open_key_w(root: u64, subkey: str, access: u32) -> u64 fails { win32_urlmon_hlink_ext.Win32Error } {
+        let (st, hk) = wb_reg_open_w(root, .Some(subkey.clone()), access)
+        if st != 0u32 { fail .Code(st) }
+        hk
+    }
+    fn reg_create_key_w(root: u64, subkey: str, access: u32) -> u64 fails { win32_urlmon_hlink_ext.Win32Error } {
+        let (st, hk) = wb_reg_create_w(root, subkey, access, 0u32)
+        if st != 0u32 { fail .Code(st) }
+        hk
+    }
+    fn reg_close_key(hkey: u64) -> u32 { wb_reg_close(hkey) }
+    fn reg_get_value_w(root: u64, subkey: str, name: str, flags: u32) -> win32_urlmon_hlink_ext.RegValue fails { win32_urlmon_hlink_ext.Win32Error } {
+        let (st, ty, data) = wb_reg_get_value_w(root, .Some(subkey.clone()), .Some(name.clone()), flags)
+        if st != 0u32 { fail .Code(st) }
+        win32_urlmon_hlink_ext.RegValue { ty, data: move data }
+    }
+    fn reg_set_value_w(hkey: u64, name: str, ty: u32, data: [u8]) -> u32 { wb_reg_set_value_w(hkey, .Some(name.clone()), ty, data) }
+    fn reg_enum_key_w(hkey: u64, index: u32) -> str fails { win32_urlmon_hlink_ext.Win32Error } {
+        let (st, u) = wb_reg_enum_key_w(hkey, index)
+        if st != 0u32 { fail .Code(st) }
+        wb_units_to_str(u.view_of())
+    }
+    fn reg_enum_value_name_w(hkey: u64, index: u32) -> str fails { win32_urlmon_hlink_ext.Win32Error } {
+        let (st, u, _, _) = wb_reg_enum_value_w(hkey, index)
+        if st != 0u32 { fail .Code(st) }
+        wb_units_to_str(u.view_of())
+    }
+    fn sh_reg_get_us_dword_w(subkey: str, name: str, ignore_hkcu: bool, default_val: u32) -> u32 fails { win32_urlmon_hlink_ext.Win32Error } {
+        let rs = wb_wbytes_z(subkey)
+        let rn = wb_wbytes_z(name)
+        let o1 = wb_align8(16u64 + rs.len())
+        let .Some(sc) = wb_scratch_alloc(o1 + rn.len()) else { fail .Code(WB_ERR_NOT_ENOUGH_MEMORY) }
+        defer wb_scratch_free(sc)
+        let _ = wb_stage_bytes(sc.va + 16u64, rs.view_of())
+        let _ = wb_stage_bytes(sc.va + o1, rn.view_of())
+        port_guest_mem.GuestMemSys.wr_u32(sc.va + 0u64, 4u32) // pdwType
+        port_guest_mem.GuestMemSys.wr_u32(sc.va + 4u64, 4u32) // pcbData
+        port_guest_mem.GuestMemSys.wr_u32(sc.va + 12u64, default_val)
+        let a: [u64; 8] = [sc.va + 16u64, sc.va + o1, sc.va, sc.va + 8u64, sc.va + 4u64, wb_bool_u64(ignore_hkcu), sc.va + 12u64, 4u64]
+        let st = wb_u32(wb_exp_r0("shlwapi.dll", "SHRegGetUSValueW", a, WB_ERR_NOT_SUPPORTED.to_u64()))
+        if st != 0u32 { fail .Code(st) }
+        port_guest_mem.GuestMemSys.rd_u32(sc.va + 8u64)
+    }
+
+    fn read_file_text_a(raw_path: str) -> Option<str> {
+        let (err, _, data) = wb_read_file_all_prefix(raw_path, WB_MAX_REG_BUF, true)
+        if err == 0u32 { .Some(std.text.from_utf8_lossy(data.view_of())) } else { .None }
+    }
+    fn create_file_w(path: str, access: u32, share: u32, disposition: u32, flags_and_attrs: u32) -> u64 fails { win32_urlmon_hlink_ext.Win32Error } {
+        let (err, h) = wb_create_file_w(path, access, share, disposition, flags_and_attrs)
+        if h == WB_INVALID_HANDLE_VALUE { fail .Code(if err == 0u32 { WB_ERR_NOT_SUPPORTED } else { err }) }
+        h
+    }
+    fn get_file_size(handle: u64) -> u64 fails { win32_urlmon_hlink_ext.Win32Error } {
+        match wb_get_file_size(handle) { .Some(sz) => sz, .None => fail .Code(WB_ERR_INVALID_HANDLE) }
+    }
+    fn read_file(handle: u64, count: u32) -> Vec<u8> fails { win32_urlmon_hlink_ext.Win32Error } {
+        let (err, data) = wb_read_file(handle, count)
+        if err != 0u32 { fail .Code(err) }
+        move data
+    }
+    fn close_handle(handle: u64) -> bool { wb_close_handle(handle) }
+    fn sh_create_stream_on_file_w(path: str, mode: u32) -> u64 fails { win32_urlmon_hlink_ext.HrError } {
+        let (hr, p) = wb_sh_create_stream_file_w(path, mode)
+        if hr < 0i32 { fail .Hr(hr) }
+        p
+    }
+    fn get_long_path_name_w(short_path: str) -> str fails { win32_urlmon_hlink_ext.Win32Error } {
+        match wb_path_xform_w("kernel32.dll", "GetLongPathNameW", short_path) {
+            .Some(s) => s
+            .None => fail .Code(wb_last_err())
+        }
+    }
+    fn get_long_path_name_a(short_path: [u8]) -> Vec<u8> fails { win32_urlmon_hlink_ext.Win32Error } {
+        let off = wb_align8(short_path.len() + 1u64)
+        let .Some(sc) = wb_scratch_alloc(off + 1024u64) else { fail .Code(WB_ERR_NOT_ENOUGH_MEMORY) }
+        defer wb_scratch_free(sc)
+        let _ = wb_stage_bytes_z(sc.va, short_path)
+        let n = wb_exp3("kernel32.dll", "GetLongPathNameA", sc.va, sc.va + off, 1024u64, 0u64)
+        if n > 0u64 && n < 1024u64 { wb_read_bytes(sc.va + off, n) } else { fail .Code(wb_last_err()) }
+    }
+    fn get_logical_drives() -> u32 { wb_u32(wb_exp0("kernel32.dll", "GetLogicalDrives", 0u64)) }
+    fn get_drive_type_w(drive_letter: u8) -> u32 {
+        let b = std.bytes.Bytes.with_capacity(3u64)
+        b.push_byte(wb_s32c_ascii_upper(drive_letter))
+        b.push_str(":\\")
+        match (try b.to_str()).ok() { .Some(r) => wb_get_drive_type_w(r), .None => 1u32 }
+    }
+    fn module_exe_name() -> Option<str> { wb_module_path(0u64) }
+    fn has_builtin_dll(name: str) -> Option<str> {
+        let .Some((base, _)) = wb_module_by_name(name) else { return .None }
+        .Some(wb_module_path(base) ?? name)
+    }
+    fn system_dir() -> str { wb_get_special_dir_w(2u64) ?? r"C:\Windows\system32" }
+
+    fn find_registered_class_object(clsid: win32_urlmon_hlink_ext.Guid, clsctx: u32) -> Option<u64> {
+        let .Some(sc) = wb_scratch_alloc(40u64) else { return .None }
+        defer wb_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u64(sc.va, clsid.lo)
+        port_guest_mem.GuestMemSys.wr_u64(sc.va + 8u64, clsid.hi)
+        port_guest_mem.GuestMemSys.wr_u64(sc.va + 16u64, 1u64)
+        port_guest_mem.GuestMemSys.wr_u64(sc.va + 24u64, 0x4600_0000_0000_00C0u64)
+        let a: [u64; 5] = [sc.va, clsctx.to_u64(), 0u64, sc.va + 16u64, sc.va + 32u64]
+        if wb_i32(wb_fwd_r0(port_wave_abi.WAVE_OP_CO_GET_CLASS_OBJECT, 0u64, a, WB_E_FAIL.cast_unsigned().to_u64())) >= 0i32 {
+            let p = port_guest_mem.GuestMemSys.rd_u64(sc.va + 32u64)
+            if p != 0u64 { .Some(p) } else { .None }
+        } else { .None }
+    }
+    fn get_running_object_table() -> u64 fails { win32_urlmon_hlink_ext.HrError } {
+        let .Some(sc) = wb_scratch_alloc(8u64) else { fail .Hr(WB_E_OUTOFMEMORY) }
+        defer wb_scratch_free(sc)
+        let hr = wb_i32(wb_exp2("ole32.dll", "GetRunningObjectTable", 0u64, sc.va, WB_E_NOTIMPL.cast_unsigned().to_u64()))
+        if hr < 0i32 { fail .Hr(hr) }
+        port_guest_mem.GuestMemSys.rd_u64(sc.va)
+    }
+    fn mk_parse_display_name(ctx_va: u64, display_name: str) -> (u32, u64) fails { win32_urlmon_hlink_ext.HrError } {
+        let raw = wb_wbytes_z(display_name)
+        let .Some(sc) = wb_scratch_alloc(16u64 + raw.len()) else { fail .Hr(WB_E_OUTOFMEMORY) }
+        defer wb_scratch_free(sc)
+        let _ = wb_stage_bytes(sc.va + 16u64, raw.view_of())
+        let hr = wb_i32(wb_exp4("ole32.dll", "MkParseDisplayName", ctx_va, sc.va + 16u64, sc.va, sc.va + 8u64, WB_E_NOTIMPL.cast_unsigned().to_u64()))
+        if hr < 0i32 { fail .Hr(hr) }
+        (port_guest_mem.GuestMemSys.rd_u32(sc.va), port_guest_mem.GuestMemSys.rd_u64(sc.va + 8u64))
+    }
+    fn clsid_from_string(text: str) -> Option<win32_urlmon_hlink_ext.Guid> {
+        let raw = wb_wbytes_z(text)
+        let .Some(sc) = wb_scratch_alloc(16u64 + raw.len()) else { return .None }
+        defer wb_scratch_free(sc)
+        let _ = wb_stage_bytes(sc.va + 16u64, raw.view_of())
+        if wb_i32(wb_exp2("ole32.dll", "CLSIDFromString", sc.va + 16u64, sc.va, WB_E_INVALIDARG.cast_unsigned().to_u64())) >= 0i32 {
+            .Some(win32_urlmon_hlink_ext.Guid {
+                lo: port_guest_mem.GuestMemSys.rd_u64(sc.va)
+                hi: port_guest_mem.GuestMemSys.rd_u64(sc.va + 8u64)
+            })
+        } else { .None }
+    }
+    fn release_stg_medium(medium_va: u64) -> bool {
+        let a: [u64; 1] = [medium_va]
+        wb_exp("ole32.dll", "ReleaseStgMedium", a).is_some()
+    }
+    fn cabinet_extract(session_va: u64, cab_name_va: u64) -> i32 {
+        wb_i32(wb_exp2("cabinet.dll", "Extract", session_va, cab_name_va, (-0x7FF8_FF81i32).cast_unsigned().to_u64()))
+    }
+    fn sh_is_global_offline() -> bool { wb_exp0("shdocvw.dll", "SHIsGlobalOffline", 0u64) != 0u64 }
+    fn get_thread_locale() -> u32 { wb_u32(wb_exp0("kernel32.dll", "GetThreadLocale", 0x0409u64)) }
+    fn global_find_atom_w(name: str) -> u16 {
+        let .Some(sc) = wb_alloc_wstr_z(name) else { return 0u16 }
+        defer wb_scratch_free(sc)
+        wb_u16(wb_exp1("kernel32.dll", "GlobalFindAtomW", sc.va, 0u64))
+    }
+    fn register_clipboard_format_w(name: str) -> u32 { wb_reg_clip_fmt_w(name) }
+
+    fn resolve_cp(cp: u32) -> u32 { wb_resolve_cp(cp) }
+    fn valid_cp(cp: u32) -> bool {
+        let .Some(sc) = wb_scratch_alloc(32u64) else { return false }
+        defer wb_scratch_free(sc)
+        wb_fwd2(port_wave_abi.WAVE_OP_LOCALE_CODEPAGE, 2u64, cp.to_u64(), sc.va, 0u64) != 0u64
+    }
+    fn decode_cp_to_utf16(cp: u32, bytes: [u8]) -> Vec<u16> fails { win32_urlmon_hlink_ext.Win32Error } {
+        let (st, out) = wb_mb_to_wide(cp, 0u32, bytes)
+        if st != 0u32 { fail .Code(st) }
+        move out
+    }
+    fn wide_to_mb(cp: u32, units: [u16]) -> Vec<u8> fails { win32_urlmon_hlink_ext.Win32Error } {
+        let (st, _, out) = wb_wide_to_mb(cp, 0u32, units)
+        if st != 0u32 { fail .Code(st) }
+        move out
+    }
+    fn idn_to_ascii(host: str) -> Option<str> { wb_url_idn("IdnToAscii", host) }
+    fn idn_to_unicode(host: str) -> Option<str> { wb_url_idn("IdnToUnicode", host) }
+
+    fn dns_resolve_ipv4(host: str) -> Option<str> { wb_dns_resolve_ipv4(host) }
+    fn my_ip_address() -> Option<str> {
+        let .Some(sc) = wb_scratch_alloc(256u64) else { return .None }
+        defer wb_scratch_free(sc)
+        if wb_i32(wb_fwd2(port_wave_abi.WAVE_OP_DNS_RESOLVE, 6u64, sc.va, 256u64, WB_E_FAIL.cast_unsigned().to_u64())) != 0i32 {
+            return .None
+        }
+        let name = std.text.from_utf8_lossy(wb_read_cstr_z(sc.va, 256u64).view_of())
+        if name.is_empty() { return .None }
+        wb_dns_resolve_ipv4(name)
+    }
+    fn wpad_env_url() -> Option<str> { wb_get_env("PORT_WPAD_URL") }
+    fn wpad_dns_exists() -> bool { wb_dns_resolve_ipv4("wpad").is_some() }
+
+    fn get_custom_user_agent() -> Option<str> { .None }
+    fn set_custom_user_agent(_ua: str) {}
+}
