@@ -1,0 +1,251 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Execution-time DXR `DispatchRays` GPU fault status tracking.
+///
+/// Mirrors the Rust `d3d12-metal` native `DispatchRays` fault bitmask contract
+/// (`crates/d3d12-metal/src/rt/native/status.rs`): SBT shader-identifier,
+/// table-kind, null-raygen, and local-root-length errors are detected on the
+/// GPU during `pf_rt_resolve_sbt` (rather than synchronously rejected at record
+/// time) and latched into a resident `MTLResourceStorageModeShared` `u32` slot
+/// so `ExecuteCommandLists` can remove the device with
+/// `DXGI_ERROR_DRIVER_INTERNAL_ERROR` before subsequent queue signals complete.
+namespace d3d12_extras
+
+/// Number of `u32` fault-status slots per 16 KiB shared Metal buffer chunk.
+priv const RT_FAULT_SLOTS_PER_CHUNK: u32 = 4096u32
+priv const RT_FAULT_CHUNK_BYTES: u64 = 16384u64
+
+/// Fault bitmask matching `crates/d3d12-metal/src/rt/native/status.rs`.
+pub const RT_FAULT_SHADER_TABLE_BOUNDS: u32 = 1u32 << 0
+pub const RT_FAULT_SHADER_IDENTIFIER: u32 = 1u32 << 1
+pub const RT_FAULT_SHORT_LOCAL_ROOT: u32 = 1u32 << 2
+pub const RT_FAULT_SHORT_PAYLOAD: u32 = 1u32 << 3
+pub const RT_FAULT_TRACE_RECURSION: u32 = 1u32 << 4
+pub const RT_FAULT_RAY_FLAGS: u32 = 1u32 << 5
+pub const RT_FAULT_HIT_ATTRIBUTES: u32 = 1u32 << 6
+pub const RT_FAULT_DESCRIPTOR: u32 = 1u32 << 7
+pub const RT_FAULT_PRIVATE_STORAGE: u32 = 1u32 << 8
+pub const RT_FAULT_MISSING_ADMISSION: u32 = 1u32 << 9
+
+/// Opaque 1-based handle to a `u32` fault-status slot (`0` = null/untracked).
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct RtFaultSlot {
+    pub raw: u32 = 0u32
+}
+
+pub fn RtFaultSlot.null() -> RtFaultSlot {
+    RtFaultSlot { raw: 0u32 }
+}
+
+pub fn RtFaultSlot.is_null(s: RtFaultSlot) -> bool {
+    s.raw == 0u32
+}
+
+priv fn push_hex_u32_lower(mut out: str, v: u32) {
+    out.push("0x")
+    if v == 0u32 {
+        out.push("0")
+        return
+    }
+    let digits = "0123456789abcdef"
+    let started = false
+    for shift_i in 0u32..8u32 {
+        let shift = (7u32 - shift_i) * 4u32
+        let nib = ((v >> shift) & 0xFu32).to_u64()
+        if nib != 0u64 || started {
+            started = true
+            out.push(digits[nib..nib + 1u64])
+        }
+    }
+}
+
+priv fn push_fault_label(mut out: str, mut first: bool, bits: u32, mask: u32, label: str) {
+    if (bits & mask) != 0u32 {
+        if !first {
+            out.push(", ")
+        }
+        first = false
+        out.push(label)
+    }
+}
+
+/// Format a non-zero `RT_FAULT_*` bitmask using the exact Rust diagnostic text
+/// (`"native DispatchRays GPU fault 0x2 (shader identifier or table kind)"`).
+pub fn format_rt_fault_bits(bits: u32) -> str {
+    let out = "native DispatchRays GPU fault "
+    push_hex_u32_lower(mut out, bits)
+    let first = true
+    let detail = ""
+    push_fault_label(mut detail, mut first, bits, RT_FAULT_SHADER_TABLE_BOUNDS, "shader table bounds")
+    push_fault_label(mut detail, mut first, bits, RT_FAULT_SHADER_IDENTIFIER, "shader identifier or table kind")
+    push_fault_label(mut detail, mut first, bits, RT_FAULT_SHORT_LOCAL_ROOT, "short local root")
+    push_fault_label(mut detail, mut first, bits, RT_FAULT_SHORT_PAYLOAD, "short payload")
+    push_fault_label(mut detail, mut first, bits, RT_FAULT_TRACE_RECURSION, "trace recursion limit")
+    push_fault_label(mut detail, mut first, bits, RT_FAULT_RAY_FLAGS, "ray flags")
+    push_fault_label(mut detail, mut first, bits, RT_FAULT_HIT_ATTRIBUTES, "hit attributes")
+    push_fault_label(mut detail, mut first, bits, RT_FAULT_DESCRIPTOR, "descriptor encoding or backing")
+    push_fault_label(mut detail, mut first, bits, RT_FAULT_PRIVATE_STORAGE, "private storage bounds")
+    push_fault_label(mut detail, mut first, bits, RT_FAULT_MISSING_ADMISSION, "missing queue admission")
+    if !detail.is_empty() {
+        out.push(" (")
+        out.push(detail)
+        out.push(")")
+    }
+    out
+}
+
+/// Instance-owned pool of resident `MTLResourceStorageModeShared` `u32` slots
+/// for collecting `DispatchRays` GPU fault bitmasks (zero global or TLS slots).
+pub struct RtFaultTracker {
+    priv chunks: Vec<port_metal4.Buffer>
+    priv next_slot: u32
+    priv free_slots: Vec<u32>
+    priv in_use: Set<u32>
+}
+
+pub fn RtFaultTracker.new() -> RtFaultTracker {
+    RtFaultTracker {
+        chunks: []
+        next_slot: 0u32
+        free_slots: []
+        in_use: Set.new()
+    }
+}
+
+/// Number of currently checked-out fault-status slots.
+pub fn RtFaultTracker.active_count(t: RtFaultTracker) -> u64 {
+    t.in_use.len()
+}
+
+/// Allocate and zero a single resident `u32` fault-status slot on `dev`.
+pub fn RtFaultTracker.alloc_slot(
+    mut t: RtFaultTracker,
+    dev: d3d12_resources.D3d12Device,
+) -> RtFaultSlot needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    let idx: u32 = match (try t.free_slots.pop()) {
+        .Ok(reused) => reused
+        .Err(_) => {
+            if t.next_slot == std.u32.MAX {
+                fail .OutOfMemory { message: "DXR fault-status slot pool exhausted" }
+            }
+            let chunk_i = (t.next_slot / RT_FAULT_SLOTS_PER_CHUNK).to_u64()
+            if chunk_i >= t.chunks.len() {
+                let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+                let buf = try {
+                    port_metal4.Buffer.new(
+                        mtl, RT_FAULT_CHUNK_BYTES, port_metal4.RESOURCE_STORAGE_SHARED, "pf-rt-fault-status",
+                    )?
+                } catch { e => fail err_from_metal(e) }
+                if (try dev.add_resident(buf.handle())) is .Err(e) {
+                    port_metal4.release(buf.handle())
+                    fail err_from_resource(e)
+                }
+                if (try dev.commit_residency()) is .Err(e) {
+                    let _ = (try dev.remove_resident(buf.handle())).is_ok()
+                    port_metal4.release(buf.handle())
+                    fail err_from_resource(e)
+                }
+                t.chunks.push(buf)
+            }
+            let fresh = t.next_slot
+            t.next_slot += 1u32
+            fresh
+        }
+    }
+    let chunk_i = (idx / RT_FAULT_SLOTS_PER_CHUNK).to_u64()
+    let off = (idx % RT_FAULT_SLOTS_PER_CHUNK).to_u64() * 4u64
+    let zeros: [u8; 4] = [0u8; 4]
+    if (try t.chunks[chunk_i].write(off, zeros)) is .Err(e) {
+        t.free_slots.push(idx)
+        fail err_from_metal(e)
+    }
+    let _ = t.in_use.insert(idx)
+    RtFaultSlot { raw: idx + 1u32 }
+}
+
+fn RtFaultTracker.slot_va_and_handle(
+    t: RtFaultTracker,
+    slot: RtFaultSlot,
+) -> (u64, port_metal4.MtlHandle) needs { port_metal4.Metal4Ffi } {
+    if slot.raw == 0u32 {
+        return (0u64, port_metal4.MtlHandle.null())
+    }
+    let idx = slot.raw - 1u32
+    let chunk_i = (idx / RT_FAULT_SLOTS_PER_CHUNK).to_u64()
+    if chunk_i >= t.chunks.len() {
+        return (0u64, port_metal4.MtlHandle.null())
+    }
+    let off = (idx % RT_FAULT_SLOTS_PER_CHUNK).to_u64() * 4u64
+    let buf = t.chunks[chunk_i]
+    (buf.gpu_address() + off, buf.handle())
+}
+
+/// Read the `u32` fault bitmask for `slot` (caller must ensure all GPU commands
+/// referencing `slot` have completed) and return `slot` to the free list.
+pub fn RtFaultTracker.read_and_free(
+    mut t: RtFaultTracker,
+    slot: RtFaultSlot,
+) -> u32 needs { port_metal4.Metal4Ffi } {
+    if slot.raw == 0u32 {
+        return 0u32
+    }
+    let idx = slot.raw - 1u32
+    if !t.in_use.remove(idx) {
+        return 0u32
+    }
+    let chunk_i = (idx / RT_FAULT_SLOTS_PER_CHUNK).to_u64()
+    let bits: u32 = if chunk_i < t.chunks.len() {
+        let off = (idx % RT_FAULT_SLOTS_PER_CHUNK).to_u64() * 4u64
+        let raw: [u8; 4] = [0u8; 4]
+        match (try t.chunks[chunk_i].read(off, mut raw)) {
+            .Ok(_) => std.bytes.load_u32_le(raw, 0u64)
+            .Err(_) => 0u32
+        }
+    } else {
+        0u32
+    }
+    t.free_slots.push(idx)
+    bits
+}
+
+/// Return an unsubmitted (or completed) `slot` to the free list without reading.
+pub fn RtFaultTracker.free_slot(mut t: RtFaultTracker, slot: RtFaultSlot) {
+    if slot.raw == 0u32 {
+        return
+    }
+    let idx = slot.raw - 1u32
+    if t.in_use.remove(idx) {
+        t.free_slots.push(idx)
+    }
+}
+
+/// Unregister chunks from `dev` (when still alive) and release Metal handles.
+pub fn RtFaultTracker.destroy(
+    mut t: RtFaultTracker,
+    dev: d3d12_resources.D3d12Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if !dev.is_destroyed() {
+        for i in 0u64..t.chunks.len() {
+            let h = t.chunks[i].handle()
+            if !h.is_null() {
+                let _ = (try dev.remove_resident(h)).is_ok()
+            }
+        }
+        let _ = (try dev.commit_residency()).is_ok()
+    }
+    t.destroy_no_dev()
+}
+
+/// Release all Metal buffer handles without touching a `D3d12Device`.
+pub fn RtFaultTracker.destroy_no_dev(
+    mut t: RtFaultTracker,
+) needs { port_metal4.Metal4Ffi } {
+    while (try t.chunks.pop()) is .Ok(buf) {
+        let h = buf.handle()
+        if !h.is_null() {
+            port_metal4.release(h)
+        }
+    }
+    t.next_slot = 0u32
+    t.free_slots = []
+    t.in_use = Set.new()
+}

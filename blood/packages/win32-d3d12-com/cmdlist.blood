@@ -54,6 +54,19 @@ priv fn update_cmdlist_data(mut st: D3d12ComState, h: ComHandle, data: CmdListDa
     com_put_entry(mut st, h, move entry)
 }
 
+priv fn set_cmdlist_rt_fault_slot(mut st: D3d12ComState, h: ComHandle, slot: d3d12_extras.RtFaultSlot) {
+    let .Some(entry) = com_take_entry(mut st, h) else { return }
+    let next = match move entry.payload {
+        .CmdList(cl) => {
+            cl.rt_fault_slot = slot
+            ComPayload.CmdList(cl)
+        }
+        other => move other
+    }
+    entry.payload = move next
+    com_put_entry(mut st, h, move entry)
+}
+
 priv fn is_non_fatal_hr(hr: u32) -> bool {
     hr == E_NOTIMPL || hr == DXGI_ERROR_UNSUPPORTED
 }
@@ -337,6 +350,9 @@ pub fn cmdlist_reset(
     alloc_va: u64,
     pso_va: u64,
 ) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if !st.pending_rt_faults.is_empty() {
+        poll_pending_rt_faults(mut st)
+    }
     let .Some((h, cl)) = lookup_cmdlist(st, this_va) else { return E_INVALIDARG }
     let .Some(alloc_id) = resolve_allocator_id(st, alloc_va) else { return E_INVALIDARG }
     let .Some(pso_id) = resolve_pso_id(st, pso_va) else { return E_INVALIDARG }
@@ -346,6 +362,9 @@ pub fn cmdlist_reset(
     }) else { return DXGI_ERROR_DEVICE_REMOVED }
     match move res {
         .Ok(_) => {
+            if !cl.rt_fault_slot.is_null() {
+                st.rt_faults.free_slot(cl.rt_fault_slot)
+            }
             update_cmdlist_data(mut st, h, CmdListData {
                 id: cl.id
                 list_type: cl.list_type
@@ -353,6 +372,7 @@ pub fn cmdlist_reset(
                 deferred_error: S_OK
                 failed: false
                 is_open: true
+                rt_fault_slot: d3d12_extras.RtFaultSlot.null()
             })
             if st.trace_enabled {
                 trace_emit_call(mut st, .Reset { list: this_va, allocator: alloc_va, pso: pso_va })

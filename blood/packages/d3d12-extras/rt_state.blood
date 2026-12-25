@@ -1,7 +1,7 @@
 /// DXR 1.0/1.1 `StateObject` DXIL library lowering (`dxil_parse -> dxil_bind ->
 /// dxil_emit -> dxil_ray`), Metal 4 static-linked pipeline + VFT/IFT compilation,
-/// and `DispatchRays` Shader Binding Table (SBT) parsing/resolution (both CPU-
-/// accessible `UPLOAD` SBTs and GPU-resident `DEFAULT`-heap SBTs).
+/// and GPU-side `DispatchRays` Shader Binding Table (SBT) resolution for both
+/// `UPLOAD` and `DEFAULT` heaps (matching Rust's execution-time fault contract).
 namespace d3d12_extras
 
 /// Byte size of `PfShaderRecord` in `dxil_ray` (`RAY_TRACE_BODY_MSL`).
@@ -29,19 +29,6 @@ fn RtShaderIdKey.from_bytes(b: [u8; 32]) -> RtShaderIdKey {
         w2: std.bytes.load_u64_le(b, 16u64)
         w3: std.bytes.load_u64_le(b, 24u64)
     }
-}
-
-fn RtShaderIdKey.from_slice(b: [u8], off: u64) -> RtShaderIdKey {
-    RtShaderIdKey {
-        w0: std.bytes.load_u64_le(b, off)
-        w1: std.bytes.load_u64_le(b, off + 8u64)
-        w2: std.bytes.load_u64_le(b, off + 16u64)
-        w3: std.bytes.load_u64_le(b, off + 24u64)
-    }
-}
-
-fn RtShaderIdKey.is_zero(k: RtShaderIdKey) -> bool {
-    (k.w0 | k.w1 | k.w2 | k.w3) == 0u64
 }
 
 /// Source provenance for a single shader export inside a `StateObject`.
@@ -141,7 +128,6 @@ struct RtLinkedTables {
     cs_vft_id: u64
     ift_id: u64
     kernels: RtKernelCache
-    id_to_entry: Map<RtShaderIdKey, RtResolvedIdEntry>
     id_table_bytes: Vec<u8>
     id_table_count: u32
     last_destroy_error: Option<str>
@@ -178,7 +164,6 @@ fn RtLinkedTables.empty() -> RtLinkedTables {
         cs_vft_id: 0u64
         ift_id: 0u64
         kernels: RtKernelCache.empty()
-        id_to_entry: Map.new()
         id_table_bytes: []
         id_table_count: 0u32
         last_destroy_error: .None
@@ -597,8 +582,7 @@ priv fn find_lowered_export(
 priv fn build_shader_id_lookup(
     exports: [ShaderExportEntry],
     prog: LoweredRtProgram,
-) -> Result<(Map<RtShaderIdKey, RtResolvedIdEntry>, Vec<u8>, u32), str> {
-    let map: Map<RtShaderIdKey, RtResolvedIdEntry> = Map.new()
+) -> Result<(Vec<u8>, u32), str> {
     let buf = std.bytes.Bytes.with_capacity(exports.len() * RT_SBT_ID_ENTRY_SIZE)
     let count: u32 = 0u32
     for i in 0u64..exports.len() {
@@ -616,7 +600,6 @@ priv fn build_shader_id_lookup(
                 fn2: RT_NULL_FN_INDEX
                 req_local_bytes: lbytes
             }
-            map.insert(key, entry)
             buf.push_u64_le(key.w0)
             buf.push_u64_le(key.w1)
             buf.push_u64_le(key.w2)
@@ -668,7 +651,6 @@ priv fn build_shader_id_lookup(
                 fn2: is_slot
                 req_local_bytes: req_local
             }
-            map.insert(key, entry)
             buf.push_u64_le(key.w0)
             buf.push_u64_le(key.w1)
             buf.push_u64_le(key.w2)
@@ -680,7 +662,7 @@ priv fn build_shader_id_lookup(
             count += 1u32
         }
     }
-    .Ok((move map, std.bytes.Bytes.into_vec(move buf), count))
+    .Ok((std.bytes.Bytes.into_vec(move buf), count))
 }
 
 /// Compile `so.lowered` into a live Metal 4 static-linked `ComputePipeline` +
@@ -703,8 +685,8 @@ fn rt_compile_state_object_impl(
         exports: prog_ref.exports.clone()
         stage_counts: prog_ref.stage_counts
     }
-    let (id_map, id_bytes, id_count) = match build_shader_id_lookup(so.exports.view_of(), prog) {
-        .Ok(triple) => triple
+    let (id_bytes, id_count) = match build_shader_id_lookup(so.exports.view_of(), prog) {
+        .Ok(pair) => pair
         .Err(msg) => {
             so.compile_error = .Some(msg)
             return false
@@ -830,7 +812,6 @@ fn rt_compile_state_object_impl(
     link.kernels.ensure(mtl)?
     try { dev.commit_residency()? } catch { e => fail err_from_resource(e) }
 
-    link.id_to_entry = move id_map
     link.id_table_bytes = move id_bytes
     link.id_table_count = id_count
     so.attach_compiled_pipeline(CompiledRtPipeline {
@@ -868,6 +849,7 @@ priv fn resolve_sbt_range(
     expect_kind: u32,
     is_hit_group: bool,
     allow_null_id: bool,
+    status_va: u64,
     mut id_table_va: u64,
     mut pending_gpu: Vec<PendingGpuSbtResolve>,
     mut keep: Vec<port_metal4.MtlHandle>,
@@ -892,87 +874,18 @@ priv fn resolve_sbt_range(
     }
     let hit = hits[0]
     let off = start_va - hit.start
-    let (width, is_cpu) = try {
+    let width = try {
         let r = dev.get_resource(hit.resource)?
         if r.mtl_buffer() is .Some(b) { keep.push(b.handle()) }
-        (r.desc().width, r.is_cpu_accessible())
+        r.desc().width
     } catch { e => fail err_from_resource(e) }
     let _ = checked_range_u64(off, size_bytes, width, label)?
 
+    // Resolve 32-byte shader IDs on the GPU for both `UPLOAD` and `DEFAULT`
+    // heaps so record contents updated between `DispatchRays` and submit (or by
+    // prior GPU commands) are honored and damaged identifiers/kinds/strides
+    // latch `status_va` at execution time instead of failing `Close()`.
     let count = count_u64.to_u32()
-    let local_bytes_u32 = if rec_stride > RT_SHADER_IDENTIFIER_SIZE {
-        (rec_stride - RT_SHADER_IDENTIFIER_SIZE).to_u32()
-    } else {
-        0u32
-    }
-    if is_cpu {
-        let raw = make_zero_vec(size_bytes)
-        try { dev.read_buffer(hit.resource, off, mut raw)? } catch { e => fail err_from_resource(e) }
-        let out_stride = if is_hit_group { RT_PF_HIT_GROUP_RECORD_SIZE } else { RT_PF_SHADER_RECORD_SIZE }
-        let out = std.bytes.Bytes.with_capacity(count_u64 * out_stride)
-        for i in 0u64..count_u64 {
-            let rec_off = i * rec_stride
-            let rec_va = start_va + rec_off
-            let local_va = if local_bytes_u32 > 0u32 { rec_va + RT_SHADER_IDENTIFIER_SIZE } else { 0u64 }
-            let key = RtShaderIdKey.from_slice(raw.view_of(), rec_off)
-            if key.is_zero() {
-                if !allow_null_id {
-                    fail .InvalidArg { message: "$label SBT record $i has a null shader identifier" }
-                }
-                if is_hit_group {
-                    out.push_u32_le(RT_NULL_FN_INDEX)
-                    out.push_u32_le(RT_NULL_FN_INDEX)
-                    out.push_u32_le(RT_NULL_FN_INDEX)
-                    out.push_u32_le(0u32)
-                    out.push_u64_le(0u64)
-                    out.push_u32_le(0u32)
-                    out.push_u32_le(0u32)
-                } else {
-                    out.push_u32_le(RT_NULL_FN_INDEX)
-                    out.push_u32_le(0u32)
-                    out.push_u32_le(0u32)
-                    out.push_u32_le(0u32)
-                    out.push_u64_le(0u64)
-                }
-                continue
-            }
-            let .Some(ent) = link.id_to_entry.lookup(key) else {
-                fail .InvalidArg { message: "$label SBT record $i contains an unknown shader identifier" }
-            }
-            if ent.kind != expect_kind {
-                fail .InvalidArg {
-                    message: "$label SBT record $i shader identifier kind (${ent.kind}) does not match expected kind ($expect_kind)"
-                }
-            }
-            if local_bytes_u32 < ent.req_local_bytes {
-                fail .InvalidArg {
-                    message: "$label SBT record $i local root data ($local_bytes_u32 B) < required (${ent.req_local_bytes} B)"
-                }
-            }
-            if is_hit_group {
-                out.push_u32_le(ent.fn0)
-                out.push_u32_le(ent.fn1)
-                out.push_u32_le(ent.fn2)
-                out.push_u32_le(0u32)
-                out.push_u64_le(local_va)
-                out.push_u32_le(local_bytes_u32)
-                out.push_u32_le(0u32)
-            } else {
-                out.push_u32_le(ent.fn0)
-                out.push_u32_le(0u32)
-                out.push_u32_le(local_bytes_u32)
-                out.push_u32_le(0u32)
-                out.push_u64_le(local_va)
-            }
-        }
-        let staged = std.bytes.Bytes.into_vec(move out)
-        let va = try { rt.stage_upload_bytes(dev, cmd_id, staged.view_of(), 16u64)? } catch {
-            e => fail err_from_cmd(e)
-        }
-        return (va, count)
-    }
-
-    // Non-CPU-accessible (`DEFAULT`-heap) SBT: resolve 32-byte shader IDs on the GPU.
     if id_table_va == 0u64 && !link.id_table_bytes.is_empty() {
         id_table_va = try { rt.stage_upload_bytes(dev, cmd_id, link.id_table_bytes.view_of(), 16u64)? } catch {
             e => fail err_from_cmd(e)
@@ -983,16 +896,18 @@ priv fn resolve_sbt_range(
     let dst_va = try { rt.stage_upload_bytes(dev, cmd_id, out_zeros.view_of(), 16u64)? } catch {
         e => fail err_from_cmd(e)
     }
-    let pbuf: [u8; 48] = [0u8; 48]
+    let flags: u32 = (if is_hit_group { 1u32 } else { 0u32 }) | (if allow_null_id { 2u32 } else { 0u32 })
+    let pbuf: [u8; 56] = [0u8; 56]
     std.bytes.store_u64_le_slice(mut pbuf, 0u64, start_va)
     std.bytes.store_u64_le_slice(mut pbuf, 8u64, dst_va)
     std.bytes.store_u64_le_slice(mut pbuf, 16u64, id_table_va)
-    std.bytes.store_u32_le_slice(mut pbuf, 24u64, count)
-    std.bytes.store_u32_le_slice(mut pbuf, 28u64, if stride_bytes == 0u64 { 0u32 } else { stride_bytes.to_u32() })
-    std.bytes.store_u32_le_slice(mut pbuf, 32u64, rec_stride.to_u32())
-    std.bytes.store_u32_le_slice(mut pbuf, 36u64, link.id_table_count)
-    std.bytes.store_u32_le_slice(mut pbuf, 40u64, expect_kind)
-    std.bytes.store_u32_le_slice(mut pbuf, 44u64, if is_hit_group { 1u32 } else { 0u32 })
+    std.bytes.store_u64_le_slice(mut pbuf, 24u64, status_va)
+    std.bytes.store_u32_le_slice(mut pbuf, 32u64, count)
+    std.bytes.store_u32_le_slice(mut pbuf, 36u64, if stride_bytes == 0u64 { 0u32 } else { stride_bytes.to_u32() })
+    std.bytes.store_u32_le_slice(mut pbuf, 40u64, rec_stride.to_u32())
+    std.bytes.store_u32_le_slice(mut pbuf, 44u64, link.id_table_count)
+    std.bytes.store_u32_le_slice(mut pbuf, 48u64, expect_kind)
+    std.bytes.store_u32_le_slice(mut pbuf, 52u64, flags)
     let pva = try { rt.stage_upload_bytes(dev, cmd_id, pbuf, 16u64)? } catch {
         e => fail err_from_cmd(e)
     }
@@ -1044,6 +959,8 @@ fn rt_dispatch_rays_linked(
     link: RtLinkedTables,
     desc: DispatchRaysDesc,
     accel: port_metal4.AccelerationStructure,
+    status_va: u64,
+    status_handle: port_metal4.MtlHandle,
 ) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
     let keep: Vec<port_metal4.MtlHandle> = [cp.pso.handle()]
     if !link.rg_vft.is_null() { keep.push(link.rg_vft.handle()) }
@@ -1054,6 +971,7 @@ fn rt_dispatch_rays_linked(
     if !link.cs_vft.is_null() { keep.push(link.cs_vft.handle()) }
     if !link.ift.is_null() { keep.push(link.ift.handle()) }
     if !accel.is_null() { keep.push(accel.handle()) }
+    if !status_handle.is_null() { keep.push(status_handle) }
     link.kernels.push_keep(mut keep)
 
     let id_table_va: u64 = 0u64
@@ -1061,25 +979,25 @@ fn rt_dispatch_rays_linked(
     let (rg_va, rg_cnt) = resolve_sbt_range(
         mut rt, dev, cmd_id, link, "ray_generation",
         desc.ray_generation.start_address, desc.ray_generation.size_in_bytes, 0u64,
-        RT_SHADER_KIND_RAYGEN, false, false, mut id_table_va, mut pending_gpu, mut keep,
+        RT_SHADER_KIND_RAYGEN, false, false, status_va, mut id_table_va, mut pending_gpu, mut keep,
     )?
     let (ms_va, ms_cnt) = resolve_sbt_range(
         mut rt, dev, cmd_id, link, "miss_shader_table",
         desc.miss_shader_table.start_address, desc.miss_shader_table.size_in_bytes,
         desc.miss_shader_table.stride_in_bytes,
-        RT_SHADER_KIND_MISS, false, true, mut id_table_va, mut pending_gpu, mut keep,
+        RT_SHADER_KIND_MISS, false, true, status_va, mut id_table_va, mut pending_gpu, mut keep,
     )?
     let (hg_va, hg_cnt) = resolve_sbt_range(
         mut rt, dev, cmd_id, link, "hit_group_table",
         desc.hit_group_table.start_address, desc.hit_group_table.size_in_bytes,
         desc.hit_group_table.stride_in_bytes,
-        RT_SHADER_KIND_HIT_GROUP, true, true, mut id_table_va, mut pending_gpu, mut keep,
+        RT_SHADER_KIND_HIT_GROUP, true, true, status_va, mut id_table_va, mut pending_gpu, mut keep,
     )?
     let (cs_va, cs_cnt) = resolve_sbt_range(
         mut rt, dev, cmd_id, link, "callable_shader_table",
         desc.callable_shader_table.start_address, desc.callable_shader_table.size_in_bytes,
         desc.callable_shader_table.stride_in_bytes,
-        RT_SHADER_KIND_CALLABLE, false, true, mut id_table_va, mut pending_gpu, mut keep,
+        RT_SHADER_KIND_CALLABLE, false, true, status_va, mut id_table_va, mut pending_gpu, mut keep,
     )?
 
     let sbt_buf: [u8; 152] = [0u8; 152]
@@ -1108,6 +1026,16 @@ fn rt_dispatch_rays_linked(
     let staged_sbt_va = try { rt.stage_upload_bytes(dev, cmd_id, sbt_buf, 256u64)? } catch {
         e => fail err_from_cmd(e)
     }
+    let guard_params_va: u64 = if status_va != 0u64 && rg_va != 0u64 && rg_cnt > 0u32 {
+        let gbuf: [u8; 16] = [0u8; 16]
+        std.bytes.store_u64_le_slice(mut gbuf, 0u64, rg_va)
+        std.bytes.store_u64_le_slice(mut gbuf, 8u64, status_va)
+        try { rt.stage_upload_bytes(dev, cmd_id, gbuf, 16u64)? } catch {
+            e => fail err_from_cmd(e)
+        }
+    } else {
+        0u64
+    }
     if !pending_gpu.is_empty() {
         let ce = try { rt.begin_ext_compute_encoder(dev, cmd_id)? } catch { e => fail err_from_cmd(e) }
         for i in 0u64..pending_gpu.len() {
@@ -1119,6 +1047,14 @@ fn rt_dispatch_rays_linked(
         port_metal4.encoder_barrier_after_encoder_stages(
             ce.handle(), port_metal4.STAGE_DISPATCH, port_metal4.STAGE_DISPATCH, port_metal4.VISIBILITY_DEVICE,
         )
+        if guard_params_va != 0u64 {
+            dispatch_rt_kernel_on_enc(
+                ce, link.kernels.arg_table, link.kernels.guard_sbt_pso, guard_params_va, 1u32,
+            )
+            port_metal4.encoder_barrier_after_encoder_stages(
+                ce.handle(), port_metal4.STAGE_DISPATCH, port_metal4.STAGE_DISPATCH, port_metal4.VISIBILITY_DEVICE,
+            )
+        }
         try { rt.finish_ext_compute_encoder(cmd_id, keep.view_of())? } catch { e => fail err_from_cmd(e) }
     }
 

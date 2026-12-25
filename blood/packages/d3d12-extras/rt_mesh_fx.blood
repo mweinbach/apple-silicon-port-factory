@@ -3962,7 +3962,9 @@ pub fn dispatch_rays_state_object(
         }
     }
     if so.rt_link is .Some(link) {
-        rt_dispatch_rays_linked(mut rt, dev, cmd_id, so, cp, link, desc, accel)?
+        rt_dispatch_rays_linked(
+            mut rt, dev, cmd_id, so, cp, link, desc, accel, 0u64, port_metal4.MtlHandle.null(),
+        )?
         return
     }
     let dr = port_metal4.DispatchRaysDesc {
@@ -4005,4 +4007,49 @@ pub fn dispatch_rays_state_object_with_registry(
         reg.get_mtl(tlas_va) ?? port_metal4.AccelerationStructure.null()
     }
     dispatch_rays_state_object(mut rt, dev, cmd_id, so, desc, accel)?
+}
+
+/// Same as `dispatch_rays_state_object_with_registry`, attaching or reusing a
+/// GPU fault-status `RtFaultSlot` in `faults` so execution-time SBT identifier,
+/// table-kind, null-raygen, and short-local-root faults can be collected after
+/// submission without rejecting `Close()` at record time.
+pub fn dispatch_rays_state_object_tracked(
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    so: StateObject,
+    desc: DispatchRaysDesc,
+    reg: RtAccelRegistry,
+    tlas_va: u64,
+    mut faults: RtFaultTracker,
+    slot: RtFaultSlot,
+) -> RtFaultSlot needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    desc.validate()?
+    if desc.width == 0u32 || desc.height == 0u32 || desc.depth == 0u32 {
+        return slot
+    }
+    let accel = if tlas_va == 0u64 {
+        port_metal4.AccelerationStructure.null()
+    } else {
+        reg.get_mtl(tlas_va) ?? port_metal4.AccelerationStructure.null()
+    }
+    if so.compiled is .Some(cp) && so.rt_link is .Some(link) {
+        let allocated_here = slot.is_null()
+        let use_slot = if allocated_here { faults.alloc_slot(dev)? } else { slot }
+        let (status_va, status_handle) = faults.slot_va_and_handle(use_slot)
+        let res = try rt_dispatch_rays_linked(
+            mut rt, dev, cmd_id, so, cp, link, desc, accel, status_va, status_handle,
+        )
+        match res {
+            .Ok(_) => return use_slot
+            .Err(e) => {
+                if allocated_here {
+                    faults.free_slot(use_slot)
+                }
+                fail e
+            }
+        }
+    }
+    dispatch_rays_state_object(mut rt, dev, cmd_id, so, desc, accel)?
+    slot
 }

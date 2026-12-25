@@ -1172,16 +1172,19 @@ priv fn cmdlist_dispatch_rays(
     }
     let .Some(sentry) = com_take_entry(mut st, sh) else { return 0 }
     let reg = std.mem.replace(mut st.rt_accels, d3d12_extras.RtAccelRegistry.new())
-    let res_opt: Option<Result<(), d3d12_extras.ExtrasError>> = with_backend_mut(mut st.backend, { mut be =>
+    let faults = std.mem.replace(mut st.rt_faults, d3d12_extras.RtFaultTracker.new())
+    let prev_slot = cl.rt_fault_slot
+    let res_opt: Option<Result<d3d12_extras.RtFaultSlot, d3d12_extras.ExtrasError>> = with_backend_mut(mut st.backend, { mut be =>
         let tlas_va = resolve_tlas_va_for_dispatch_rays(be, cl.id, reg)
         match sentry.payload {
-            .StateObject(sd) => try d3d12_extras.dispatch_rays_state_object_with_registry(
-                mut be.cmd, be.dev, cl.id, sd.so, desc, reg, tlas_va,
+            .StateObject(sd) => try d3d12_extras.dispatch_rays_state_object_tracked(
+                mut be.cmd, be.dev, cl.id, sd.so, desc, reg, tlas_va, mut faults, prev_slot,
             )
             _ => Result.Err(d3d12_extras.ExtrasError.InvalidCall { message: "active pipeline state 1 is not a StateObject" })
         }
     })
     st.rt_accels = move reg
+    st.rt_faults = move faults
     let .Some(res) = res_opt else {
         com_put_entry(mut st, sh, move sentry)
         return 0
@@ -1190,7 +1193,15 @@ priv fn cmdlist_dispatch_rays(
     if st.trace_enabled {
         trace_emit_dispatch_rays(mut st, this_va, desc_va, desc.width, desc.height, desc.depth)
     }
-    finish_void_extras(mut st, h, res)
+    match res {
+        .Ok(next_slot) => {
+            if next_slot != prev_slot {
+                set_cmdlist_rt_fault_slot(mut st, h, next_slot)
+            }
+            0
+        }
+        .Err(e) => finish_void_extras(mut st, h, .Err(e))
+    }
 }
 
 /// `ID3D12GraphicsCommandList6::DispatchMesh` (slot 79).

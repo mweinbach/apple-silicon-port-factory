@@ -75,12 +75,17 @@ struct PfResolveSbtParams {
     ulong src_va;
     ulong dst_va;
     ulong id_table_va;
+    ulong status_va;
     uint count;
     uint stride;
     uint record_size;
     uint num_ids;
     uint expect_kind;
-    uint is_hit_group;
+    uint flags;
+};
+struct PfGuardSbtParams {
+    ulong raygen_dst_va;
+    ulong status_va;
 };
 struct PfOutShaderRecord {
     uint function_index;
@@ -106,11 +111,16 @@ static_assert(sizeof(PfConvertParams) == 56, "PfConvertParams ABI");
 static_assert(sizeof(PfWriteParams) == 80, "PfWriteParams ABI");
 static_assert(sizeof(PfCopyParams) == 24, "PfCopyParams ABI");
 static_assert(sizeof(PfSbtIdEntry) == 48, "PfSbtIdEntry ABI");
-static_assert(sizeof(PfResolveSbtParams) == 48, "PfResolveSbtParams ABI");
+static_assert(sizeof(PfResolveSbtParams) == 56, "PfResolveSbtParams ABI");
+static_assert(sizeof(PfGuardSbtParams) == 16, "PfGuardSbtParams ABI");
 static_assert(sizeof(PfOutShaderRecord) == 24, "PfOutShaderRecord ABI");
 static_assert(sizeof(PfOutHitGroupRecord) == 32, "PfOutHitGroupRecord ABI");
 
 constant uint PF_NULL_FN = 0xFFFFFFFFu;
+constant uint PF_RT_FAULT_SHADER_ID = 0x2u;
+constant uint PF_RT_FAULT_SHORT_LOCAL_ROOT = 0x4u;
+constant uint PF_SBT_FLAG_HIT_GROUP = 0x1u;
+constant uint PF_SBT_FLAG_ALLOW_NULL = 0x2u;
 
 kernel void pf_rt_instances(
     constant PfConvertParams& p [[buffer(0)]],
@@ -181,38 +191,76 @@ kernel void pf_rt_resolve_sbt(
     uint fn1 = PF_NULL_FN;
     uint fn2 = PF_NULL_FN;
     uint local_bytes = p.record_size > 32u ? (p.record_size - 32u) : 0u;
-    if ((w0 | w1 | w2 | w3) != 0ul && p.id_table_va != 0ul) {
-        const device PfSbtIdEntry* tbl = reinterpret_cast<const device PfSbtIdEntry*>(p.id_table_va);
-        for (uint k = 0u; k < p.num_ids; ++k) {
-            uint kind = tbl[k].kind_req & 0xFFu;
-            uint req = tbl[k].kind_req >> 8;
-            if (kind == p.expect_kind && local_bytes >= req
-                && tbl[k].id0 == w0 && tbl[k].id1 == w1
-                && tbl[k].id2 == w2 && tbl[k].id3 == w3) {
-                fn0 = tbl[k].fn0;
-                fn1 = tbl[k].fn1;
-                fn2 = tbl[k].fn2;
-                break;
+    bool is_hit_group = (p.flags & PF_SBT_FLAG_HIT_GROUP) != 0u;
+    bool allow_null = (p.flags & PF_SBT_FLAG_ALLOW_NULL) != 0u;
+    uint fault = 0u;
+    if ((w0 | w1 | w2 | w3) == 0ul) {
+        if (!allow_null) {
+            fault = PF_RT_FAULT_SHADER_ID;
+        }
+    } else {
+        bool matched = false;
+        if (p.id_table_va != 0ul) {
+            const device PfSbtIdEntry* tbl = reinterpret_cast<const device PfSbtIdEntry*>(p.id_table_va);
+            for (uint k = 0u; k < p.num_ids; ++k) {
+                if (tbl[k].id0 == w0 && tbl[k].id1 == w1
+                    && tbl[k].id2 == w2 && tbl[k].id3 == w3) {
+                    uint kind = tbl[k].kind_req & 0xFFu;
+                    uint req = tbl[k].kind_req >> 8;
+                    if (kind != p.expect_kind) {
+                        fault = PF_RT_FAULT_SHADER_ID;
+                    } else if (local_bytes < req) {
+                        fault = PF_RT_FAULT_SHORT_LOCAL_ROOT;
+                    } else {
+                        fn0 = tbl[k].fn0;
+                        fn1 = tbl[k].fn1;
+                        fn2 = tbl[k].fn2;
+                    }
+                    matched = true;
+                    break;
+                }
             }
         }
+        if (!matched) {
+            fault = PF_RT_FAULT_SHADER_ID;
+        }
     }
-    ulong local_va = local_bytes > 0u ? (rec_va + 32ul) : 0ul;
-    if (p.is_hit_group != 0u) {
+    if (fault != 0u && p.status_va != 0ul) {
+        atomic_fetch_or_explicit(
+            reinterpret_cast<device atomic_uint*>(p.status_va),
+            fault,
+            memory_order_relaxed);
+    }
+    bool has_fn = (fn0 != PF_NULL_FN) || (fn1 != PF_NULL_FN) || (fn2 != PF_NULL_FN);
+    ulong local_va = (has_fn && local_bytes > 0u) ? (rec_va + 32ul) : 0ul;
+    uint out_local_bytes = has_fn ? local_bytes : 0u;
+    if (is_hit_group) {
         device PfOutHitGroupRecord& out = reinterpret_cast<device PfOutHitGroupRecord*>(p.dst_va)[i];
         out.closest_hit_index = fn0;
         out.any_hit_index = fn1;
         out.intersection_index = fn2;
         out.flags = 0u;
         out.local_root_data = local_va;
-        out.local_root_bytes = local_bytes;
+        out.local_root_bytes = out_local_bytes;
         out.reserved = 0u;
     } else {
         device PfOutShaderRecord& out = reinterpret_cast<device PfOutShaderRecord*>(p.dst_va)[i];
         out.function_index = fn0;
         out.flags = 0u;
-        out.local_root_bytes = local_bytes;
+        out.local_root_bytes = out_local_bytes;
         out.reserved = 0u;
         out.local_root_data = local_va;
+    }
+}
+
+kernel void pf_rt_guard_sbt(constant PfGuardSbtParams& p [[buffer(0)]]) {
+    if (p.status_va != 0ul && p.raygen_dst_va != 0ul) {
+        uint bits = atomic_load_explicit(
+            reinterpret_cast<device atomic_uint*>(p.status_va),
+            memory_order_relaxed);
+        if (bits != 0u) {
+            reinterpret_cast<device PfOutShaderRecord*>(p.raygen_dst_va)[0].function_index = PF_NULL_FN;
+        }
     }
 }
 "#
@@ -225,6 +273,7 @@ struct RtKernelCache {
     write_pso: port_metal4.ComputePipeline
     copy_pso: port_metal4.ComputePipeline
     resolve_sbt_pso: port_metal4.ComputePipeline
+    guard_sbt_pso: port_metal4.ComputePipeline
     arg_table: port_metal4.ArgumentTable
 }
 
@@ -235,6 +284,7 @@ fn RtKernelCache.empty() -> RtKernelCache {
         write_pso: port_metal4.ComputePipeline.null()
         copy_pso: port_metal4.ComputePipeline.null()
         resolve_sbt_pso: port_metal4.ComputePipeline.null()
+        guard_sbt_pso: port_metal4.ComputePipeline.null()
         arg_table: port_metal4.ArgumentTable.null()
     }
 }
@@ -288,6 +338,13 @@ fn RtKernelCache.ensure(
         )?
     } catch { e => fail err_from_metal(e) }
     errdefer port_metal4.release(rs_pso.handle())
+    let gs_pso = try {
+        port_metal4.ComputePipeline.new_v2(
+            comp, port_metal4.Archive.null(), port_metal4.PipelineSerializer.null(),
+            lib, "pf_rt_guard_sbt", opts, "pf-rt-guard-sbt",
+        )?
+    } catch { e => fail err_from_metal(e) }
+    errdefer port_metal4.release(gs_pso.handle())
     let tbl = try { port_metal4.ArgumentTable.new(mtl, 1u32, 0u32, 0u32, true)? } catch {
         e => fail err_from_metal(e)
     }
@@ -296,11 +353,13 @@ fn RtKernelCache.ensure(
     k.write_pso = wr_pso
     k.copy_pso = cp_pso
     k.resolve_sbt_pso = rs_pso
+    k.guard_sbt_pso = gs_pso
     k.arg_table = tbl
 }
 
 fn RtKernelCache.destroy(mut k: RtKernelCache) needs { port_metal4.Metal4Ffi } {
     if !k.arg_table.is_null() { port_metal4.release(k.arg_table.handle()) }
+    if !k.guard_sbt_pso.is_null() { port_metal4.release(k.guard_sbt_pso.handle()) }
     if !k.resolve_sbt_pso.is_null() { port_metal4.release(k.resolve_sbt_pso.handle()) }
     if !k.copy_pso.is_null() { port_metal4.release(k.copy_pso.handle()) }
     if !k.write_pso.is_null() { port_metal4.release(k.write_pso.handle()) }
@@ -315,6 +374,7 @@ fn RtKernelCache.push_keep(k: RtKernelCache, mut keep: Vec<port_metal4.MtlHandle
     if !k.write_pso.is_null() { keep.push(k.write_pso.handle()) }
     if !k.copy_pso.is_null() { keep.push(k.copy_pso.handle()) }
     if !k.resolve_sbt_pso.is_null() { keep.push(k.resolve_sbt_pso.handle()) }
+    if !k.guard_sbt_pso.is_null() { keep.push(k.guard_sbt_pso.handle()) }
 }
 
 priv fn dispatch_rt_kernel_on_enc(

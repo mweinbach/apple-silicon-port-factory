@@ -60,6 +60,11 @@ pub fn queue_execute_command_lists(
     if n > MAX_CMDLIST_BATCH || guest_array_ok(lists_va, n, 8).is_none() {
         return
     }
+    if !st.pending_rt_faults.is_empty() {
+        poll_pending_rt_faults(mut st)
+    }
+    let slot_handles: Vec<ComHandle> = []
+    let batch_slots: Vec<d3d12_extras.RtFaultSlot> = []
     if n <= 16 {
         let small: [d3d12_cmdlist.CmdListId; 16] = [d3d12_cmdlist.CmdListId.null(); 16]
         for i in 0u64..n {
@@ -78,6 +83,10 @@ pub fn queue_execute_command_lists(
                 return
             }
             small[i] = cl.id
+            if !cl.rt_fault_slot.is_null() {
+                slot_handles.push(h)
+                batch_slots.push(cl.rt_fault_slot)
+            }
         }
         if st.trace_enabled {
             trace_emit_execute_command_lists(mut st, this_va, lists_va, n)
@@ -86,7 +95,12 @@ pub fn queue_execute_command_lists(
             let res = try be.cmd.execute_command_lists(mut be.dev, q.id, small[0u64..n])
             res
         }) else { return }
-        record_cmd_void(mut st, res)
+        match res {
+            .Ok(_) => if !batch_slots.is_empty() {
+                on_execute_command_lists_ok(mut st, q.id, slot_handles.view_of(), move batch_slots)
+            }
+            .Err(e) => record_cmd_void(mut st, .Err(e))
+        }
         return
     }
     let ids: Vec<d3d12_cmdlist.CmdListId> = Vec.with_capacity(n)
@@ -106,6 +120,10 @@ pub fn queue_execute_command_lists(
             return
         }
         ids.push(cl.id)
+        if !cl.rt_fault_slot.is_null() {
+            slot_handles.push(h)
+            batch_slots.push(cl.rt_fault_slot)
+        }
     }
     if st.trace_enabled {
         trace_emit_execute_command_lists(mut st, this_va, lists_va, n)
@@ -114,7 +132,12 @@ pub fn queue_execute_command_lists(
         let res = try be.cmd.execute_command_lists(mut be.dev, q.id, ids.view_of())
         res
     }) else { return }
-    record_cmd_void(mut st, res)
+    match res {
+        .Ok(_) => if !batch_slots.is_empty() {
+            on_execute_command_lists_ok(mut st, q.id, slot_handles.view_of(), move batch_slots)
+        }
+        .Err(e) => record_cmd_void(mut st, .Err(e))
+    }
 }
 
 /// `ID3D12CommandQueue::Signal` (slot 14).
@@ -126,6 +149,9 @@ pub fn queue_signal(
 ) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(q) = lookup_queue(st, this_va) else { return E_INVALIDARG }
     let .Some(f) = lookup_fence(st, fence_va) else { return E_INVALIDARG }
+    if !st.pending_rt_faults.is_empty() {
+        poll_pending_rt_faults_for_queue(mut st, q.id)
+    }
     let .Some(hr) = with_backend_mut(mut st.backend, { mut be =>
         let hr = match (try be.cmd.queue_signal(be.dev, q.id, f.id, value)) {
             .Ok(_) => S_OK
@@ -151,6 +177,9 @@ pub fn queue_wait(
 ) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(q) = lookup_queue(st, this_va) else { return E_INVALIDARG }
     let .Some(f) = lookup_fence(st, fence_va) else { return E_INVALIDARG }
+    if !st.pending_rt_faults.is_empty() {
+        poll_pending_rt_faults_for_queue(mut st, q.id)
+    }
     let .Some(hr) = with_backend_mut(mut st.backend, { mut be =>
         let hr = match (try be.cmd.queue_wait(be.dev, q.id, f.id, value)) {
             .Ok(_) => S_OK
@@ -158,6 +187,9 @@ pub fn queue_wait(
         }
         hr
     }) else { return DXGI_ERROR_DEVICE_REMOVED }
+    if hr == S_OK {
+        record_queue_ext_wait(mut st, q.id, f.id, value)
+    }
     if st.trace_enabled && hr == S_OK {
         trace_emit_call(mut st, .QueueWait { queue: this_va, fence: fence_va, value })
     }
@@ -276,6 +308,9 @@ pub fn allocator_reset(
     mut st: D3d12ComState,
     this_va: u64,
 ) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if !st.pending_rt_faults.is_empty() {
+        poll_pending_rt_faults(mut st)
+    }
     let .Some(aid) = resolve_allocator_id(st, this_va) else { return E_INVALIDARG }
     let .Some(hr) = with_backend_mut(mut st.backend, { mut be =>
         let hr = match (try be.cmd.reset_command_allocator(be.dev, aid)) {
@@ -965,6 +1000,9 @@ pub fn prepare_fence_poll(
     mut st: D3d12ComState,
     this_va: u64,
 ) -> PreparedFencePoll needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if !st.pending_rt_faults.is_empty() {
+        poll_pending_rt_faults(mut st)
+    }
     let .Some(f) = lookup_fence(st, this_va) else {
         return PreparedFencePoll { value: std.u64.MAX, action: .None, pause_ns: 0u64 }
     }
@@ -1048,6 +1086,9 @@ pub fn fence_set_event_on_completion(
     event_handle: u64,
 ) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     st.fence_poll.reset(this_va)
+    if !st.pending_rt_faults.is_empty() {
+        poll_pending_rt_faults(mut st)
+    }
     let .Some(f) = lookup_fence(st, this_va) else { return E_INVALIDARG }
     if event_handle != 0 {
         return E_NOTIMPL
@@ -1069,6 +1110,9 @@ pub fn fence_signal(
     value: u64,
 ) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     st.fence_poll.reset(this_va)
+    if !st.pending_rt_faults.is_empty() {
+        poll_pending_rt_faults(mut st)
+    }
     let .Some(f) = lookup_fence(st, this_va) else { return E_INVALIDARG }
     let .Some(hr) = with_backend_mut(mut st.backend, { mut be =>
         let hr = match (try be.dev.fence_signal_cpu(f.id, value)) {
@@ -1077,6 +1121,9 @@ pub fn fence_signal(
         }
         hr
     }) else { return DXGI_ERROR_DEVICE_REMOVED }
+    if hr == S_OK && !st.pending_rt_faults.is_empty() {
+        poll_pending_rt_faults_wait_unblocked(mut st)
+    }
     if st.trace_enabled && hr == S_OK {
         trace_emit_call(mut st, .FenceSignal { fence: this_va, value })
     }

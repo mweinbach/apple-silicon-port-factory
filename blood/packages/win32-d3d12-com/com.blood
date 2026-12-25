@@ -447,6 +447,8 @@ pub struct CmdListData {
     /// Set to `true` when `Close` fails due to a COM-layer deferred error.
     pub failed: bool
     pub is_open: bool
+    /// Active execution-time DXR fault-status slot for this open/unsubmitted recording.
+    pub rt_fault_slot: d3d12_extras.RtFaultSlot = d3d12_extras.RtFaultSlot.null()
 }
 
 @derive(Copy, Eq)
@@ -725,6 +727,12 @@ pub struct D3d12ComState {
     pub dxr_enabled: bool = false
     pub next_state_object_id: u64
     pub rt_accels: d3d12_extras.RtAccelRegistry
+    /// Instance-owned execution-time DXR fault-status slot pool.
+    pub rt_faults: d3d12_extras.RtFaultTracker = d3d12_extras.RtFaultTracker.new()
+    /// First diagnostic string latched when device removal is triggered.
+    pub removal_diagnostic_msg: str = ""
+    pending_rt_faults: Vec<PendingRtFault> = []
+    queue_ext_waits: Vec<QueueExtWait> = []
     /// Lazily initialized pooled indirect command buffer allocator for GPU `ExecuteIndirect`.
     pub icb_pool: Option<d3d12_extras.IndirectIcbPool> = .None
     /// Pending root-signature guest VAs between `device_prepare_*_pso` and
@@ -1025,6 +1033,10 @@ pub fn D3d12ComState.new_at(
         dxr_enabled: false
         next_state_object_id: 1u64
         rt_accels: d3d12_extras.RtAccelRegistry.new()
+        rt_faults: d3d12_extras.RtFaultTracker.new()
+        removal_diagnostic_msg: ""
+        pending_rt_faults: []
+        queue_ext_waits: []
         icb_pool: .None
         pending_pso_rs: Map.new()
         fence_poll: FencePollState.new()
@@ -1181,8 +1193,21 @@ priv fn maybe_destroy_owned_backend(mut st: D3d12ComState) needs { d3d12_resourc
             let tmp = move pool
             tmp.destroy()
         }
+        st.pending_rt_faults = []
+        st.queue_ext_waits = []
+        st.removal_diagnostic_msg = ""
         st.rt_accels.destroy(be.dev)
+        st.rt_faults.destroy(be.dev)
         destroy_backend(move be)
+    }
+}
+
+/// Return the first diagnostic message recorded when the active device was removed.
+pub fn D3d12ComState.removal_diagnostic(st: D3d12ComState) -> Option<str> {
+    if st.removal_diagnostic_msg.is_empty() {
+        .None
+    } else {
+        .Some(st.removal_diagnostic_msg.clone())
     }
 }
 
@@ -1574,9 +1599,17 @@ priv fn com_finalize_payload(
             }
         }
         .Queue(q) => {
+            let was_blocked = if st.pending_rt_faults.is_empty() && st.queue_ext_waits.is_empty() {
+                false
+            } else {
+                queue_has_unsatisfied_wait(mut st, q.id)
+            }
             let _ = with_backend_mut(mut st.backend, { mut be =>
                 ignore_cmd_cleanup(try be.cmd.destroy_command_queue(q.id))
             })
+            if !st.pending_rt_faults.is_empty() || !st.queue_ext_waits.is_empty() {
+                finalize_queue_rt_faults(mut st, q.id, was_blocked)
+            }
         }
         .Allocator(a) => {
             let _ = with_backend_mut(mut st.backend, { mut be =>
@@ -1584,6 +1617,9 @@ priv fn com_finalize_payload(
             })
         }
         .CmdList(cl) => {
+            if !cl.rt_fault_slot.is_null() {
+                st.rt_faults.free_slot(cl.rt_fault_slot)
+            }
             let _ = with_backend_mut(mut st.backend, { mut be =>
                 ignore_cmd_cleanup(try be.cmd.destroy_command_list(cl.id))
             })
@@ -2129,6 +2165,9 @@ pub fn D3d12ComState.destroy(
     st.pending_pso_rs = Map.new()
     st.fence_poll.reset_all()
     st.layers.clear()
+    st.pending_rt_faults = []
+    st.queue_ext_waits = []
+    st.removal_diagnostic_msg = ""
 
     let taken_slots = std.mem.replace(mut st.slots, [])
     let be_opt = take_backend(mut st)
@@ -2140,6 +2179,7 @@ pub fn D3d12ComState.destroy(
             tmp.destroy()
         }
         st.rt_accels.destroy(be.dev)
+        st.rt_faults.destroy(be.dev)
         for slot in mut taken_slots {
             if std.mem.replace(mut slot.entry, .None) is .Some(entry) {
                 match move entry.payload {
@@ -2159,6 +2199,7 @@ pub fn D3d12ComState.destroy(
             let tmp = move pool
             tmp.destroy()
         }
+        st.rt_faults.destroy_no_dev()
         for slot in move taken_slots {
             if slot.entry is .Some(entry) {
                 match move entry.payload {

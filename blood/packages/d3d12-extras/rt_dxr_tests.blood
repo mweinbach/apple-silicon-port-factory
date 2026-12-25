@@ -12,7 +12,7 @@
 /// - inline `RayQuery` (`rayquery.cs.dxil`) hit/miss test via root SRV and descriptor table,
 /// - `StateObject` compilation/linking (`dispatch_rays.lib.dxil`, `add_to_state_object_live`)
 ///   + `DispatchRays` SBT resolution (`UPLOAD` and `DEFAULT` heaps, local root constants,
-///   any-hit `IgnoreHit`, miss index selection, and eager CPU SBT error rejection),
+///   any-hit `IgnoreHit`, miss index selection, and execution-time GPU SBT fault detection),
 /// - `procedural.lib.dxil` and `native_ray.dxil` compilation probes, plus `ray_paq.dxil`
 ///   honest rejection.
 namespace d3d12_extras
@@ -932,33 +932,6 @@ priv fn run_dxr_dispatch_rays_test() needs { std.sys.Fs, port_metal4.Metal4Ffi, 
         depth: 1u32
     }, reg, tlas_va)?
 
-    // Eager CPU SBT validation errors (does not poison an already-recorded command list).
-    let bad_sbt = make_zero_vec(256u64)
-    let bv = bad_sbt.items.slice_mut(0u64, 256u64)
-    bv[0] = 0x99u8 // unknown ID @0
-    dxr_write_id(mut bv, 64u64, id_ms0) // wrong stage (miss in raygen) @64
-    dxr_write_id(mut bv, 128u64, id_hg1) // HG_Local with only 32B stride (needs 8B local root) @128
-    // @192 is all-zero null ID
-    let (_, bad_va) = dxr_upload_buf(mut dev, bad_sbt.view_of(), "dr-sbt-bad")?
-    let (_, cmd_bad) = dxr_new_cmd(mut rt, dev)?
-    assert (try dispatch_rays_state_object_with_registry(mut rt, dev, cmd_bad, so, DispatchRaysDesc {
-        ray_generation: ShaderRecordRange { start_address: bad_va, size_in_bytes: 32u64 }
-        width: 1u32, height: 1u32, depth: 1u32
-    }, reg, tlas_va)) is .Err(.InvalidArg { .. })
-    assert (try dispatch_rays_state_object_with_registry(mut rt, dev, cmd_bad, so, DispatchRaysDesc {
-        ray_generation: ShaderRecordRange { start_address: bad_va + 64u64, size_in_bytes: 32u64 }
-        width: 1u32, height: 1u32, depth: 1u32
-    }, reg, tlas_va)) is .Err(.InvalidArg { .. })
-    assert (try dispatch_rays_state_object_with_registry(mut rt, dev, cmd_bad, so, DispatchRaysDesc {
-        ray_generation: ShaderRecordRange { start_address: sbt_up_va, size_in_bytes: 32u64 }
-        hit_group_table: ShaderTableRange { start_address: bad_va + 128u64, size_in_bytes: 32u64, stride_in_bytes: 32u64 }
-        width: 1u32, height: 1u32, depth: 1u32
-    }, reg, tlas_va)) is .Err(.InvalidArg { .. })
-    assert (try dispatch_rays_state_object_with_registry(mut rt, dev, cmd_bad, so, DispatchRaysDesc {
-        ray_generation: ShaderRecordRange { start_address: bad_va + 192u64, size_in_bytes: 32u64 }
-        width: 1u32, height: 1u32, depth: 1u32
-    }, reg, tlas_va)) is .Err(.InvalidArg { .. })
-
     try {
         rt.copy_buffer_region(dev, cmd, rb, 0u64, out_up_id, 0u64, 256u64)?
         rt.copy_buffer_region(dev, cmd, rb, 256u64, out_def_id, 0u64, 256u64)?
@@ -982,6 +955,116 @@ priv fn run_dxr_dispatch_rays_test() needs { std.sys.Fs, port_metal4.Metal4Ffi, 
     }
     // missIndex = 1 -> MissAlt
     assert w[128u64] == 0u32 && w[129u64] == 0xDEAD_0002u32 && w[135u64] == 0x2222u32
+
+    // Bad SBT contents (unknown ID, wrong stage, short local root, null raygen ID)
+    // succeed at record time (matching D3D12/Rust) and latch GPU fault bits in
+    // `RtFaultTracker` upon submission.
+    let bad_sbt = make_zero_vec(256u64)
+    let bv = bad_sbt.items.slice_mut(0u64, 256u64)
+    bv[0] = 0x99u8 // unknown ID @0
+    dxr_write_id(mut bv, 64u64, id_ms0) // wrong stage (miss in raygen) @64
+    dxr_write_id(mut bv, 128u64, id_hg1) // HG_Local with only 32B stride (needs 8B local root) @128
+    // @192 is all-zero null ID
+    let (bad_src_id, bad_va) = dxr_upload_buf(mut dev, bad_sbt.view_of(), "dr-sbt-bad")?
+    let (bad_def_id, bad_def_va) = dxr_default_buf(mut dev, 256u64, d3d12_types.RESOURCE_FLAG_NONE, d3d12_resources.STATE_COPY_DEST, "dr-sbt-bad-def")?
+    let (mut_up_id, mut_up_va) = dxr_upload_buf(mut dev, sbt.view_of(), "dr-sbt-mut-up")?
+    let faults = RtFaultTracker.new()
+    defer faults.destroy(dev)
+
+    // Unknown ID, wrong stage, short local root, null raygen ID, and valid null-miss SBT.
+    for ci in 0u64..5u64 {
+        let (bdesc, want_bits) = if ci == 0u64 {
+            (DispatchRaysDesc {
+                ray_generation: ShaderRecordRange { start_address: bad_va, size_in_bytes: 32u64 }
+                width: 1u32, height: 1u32, depth: 1u32
+            }, RT_FAULT_SHADER_IDENTIFIER)
+        } else if ci == 1u64 {
+            (DispatchRaysDesc {
+                ray_generation: ShaderRecordRange { start_address: bad_va + 64u64, size_in_bytes: 32u64 }
+                width: 1u32, height: 1u32, depth: 1u32
+            }, RT_FAULT_SHADER_IDENTIFIER)
+        } else if ci == 2u64 {
+            (DispatchRaysDesc {
+                ray_generation: ShaderRecordRange { start_address: sbt_up_va, size_in_bytes: 32u64 }
+                hit_group_table: ShaderTableRange { start_address: bad_va + 128u64, size_in_bytes: 32u64, stride_in_bytes: 32u64 }
+                width: 1u32, height: 1u32, depth: 1u32
+            }, RT_FAULT_SHORT_LOCAL_ROOT)
+        } else if ci == 3u64 {
+            (DispatchRaysDesc {
+                ray_generation: ShaderRecordRange { start_address: bad_va + 192u64, size_in_bytes: 32u64 }
+                width: 1u32, height: 1u32, depth: 1u32
+            }, RT_FAULT_SHADER_IDENTIFIER)
+        } else {
+            (DispatchRaysDesc {
+                ray_generation: ShaderRecordRange { start_address: sbt_up_va, size_in_bytes: 32u64 }
+                miss_shader_table: ShaderTableRange { start_address: bad_va + 192u64, size_in_bytes: 32u64, stride_in_bytes: 32u64 }
+                width: 1u32, height: 1u32, depth: 1u32
+            }, 0u32)
+        }
+        let (_, cmd_case) = dxr_new_cmd(mut rt, dev)?
+        try {
+            rt.set_compute_root_signature(psos, cmd_case, rs_id)?
+            rt.set_compute_root_srv(cmd_case, 0u32, tlas_va)?
+            rt.set_compute_root_srv(cmd_case, 2u32, rays_va)?
+            rt.set_compute_root_uav(cmd_case, 1u32, out_up_va)?
+            rt.set_compute_root_32bit_constants(cmd_case, 3u32, [0u32, 0xFFu32, 0u32, 1u32], 0u32)?
+        } catch { e => fail err_from_cmd(e) }
+        let slot = dispatch_rays_state_object_tracked(
+            mut rt, dev, cmd_case, so, bdesc, reg, tlas_va, mut faults, RtFaultSlot.null(),
+        )?
+        assert !slot.is_null()
+        dxr_submit_sync(mut rt, mut dev, q, cmd_case)?
+        assert faults.read_and_free(slot) == want_bits
+    }
+
+    // Structural errors (unaligned start address) still fail at record time.
+    let (_, cmd_struct) = dxr_new_cmd(mut rt, dev)?
+    assert (try dispatch_rays_state_object_tracked(mut rt, dev, cmd_struct, so, DispatchRaysDesc {
+        ray_generation: ShaderRecordRange { start_address: bad_va + 32u64, size_in_bytes: 32u64 }
+        width: 1u32, height: 1u32, depth: 1u32
+    }, reg, tlas_va, mut faults, RtFaultSlot.null())) is .Err(.InvalidArg { .. })
+    assert faults.active_count() == 0u64
+
+    // DEFAULT-heap bad SBT written by GPU copy also latches RT_FAULT_SHADER_IDENTIFIER on submit.
+    let (_, cmd_def_bad) = dxr_new_cmd(mut rt, dev)?
+    try {
+        rt.copy_buffer_region(dev, cmd_def_bad, bad_def_id, 0u64, bad_src_id, 0u64, 256u64)?
+        rt.set_compute_root_signature(psos, cmd_def_bad, rs_id)?
+        rt.set_compute_root_srv(cmd_def_bad, 0u32, tlas_va)?
+        rt.set_compute_root_srv(cmd_def_bad, 2u32, rays_va)?
+        rt.set_compute_root_uav(cmd_def_bad, 1u32, out_def_va)?
+        rt.set_compute_root_32bit_constants(cmd_def_bad, 3u32, [0u32, 0xFFu32, 0u32, 1u32], 0u32)?
+    } catch { e => fail err_from_cmd(e) }
+    let def_slot = dispatch_rays_state_object_tracked(mut rt, dev, cmd_def_bad, so, DispatchRaysDesc {
+        ray_generation: ShaderRecordRange { start_address: sbt_up_va, size_in_bytes: 32u64 }
+        miss_shader_table: ShaderTableRange { start_address: bad_def_va, size_in_bytes: 32u64, stride_in_bytes: 32u64 }
+        width: 1u32, height: 1u32, depth: 1u32
+    }, reg, tlas_va, mut faults, RtFaultSlot.null())?
+    dxr_submit_sync(mut rt, mut dev, q, cmd_def_bad)?
+    assert faults.read_and_free(def_slot) == RT_FAULT_SHADER_IDENTIFIER
+
+    // UPLOAD-heap SBT mutated from valid -> corrupt AFTER recording and BEFORE submit is caught.
+    let (_, cmd_mut) = dxr_new_cmd(mut rt, dev)?
+    try {
+        rt.set_compute_root_signature(psos, cmd_mut, rs_id)?
+        rt.set_compute_root_srv(cmd_mut, 0u32, tlas_va)?
+        rt.set_compute_root_srv(cmd_mut, 2u32, rays_va)?
+        rt.set_compute_root_uav(cmd_mut, 1u32, out_up_va)?
+        rt.set_compute_root_32bit_constants(cmd_mut, 3u32, [0u32, 0xFFu32, 0u32, 1u32], 0u32)?
+    } catch { e => fail err_from_cmd(e) }
+    let mut_slot = dispatch_rays_state_object_tracked(mut rt, dev, cmd_mut, so, DispatchRaysDesc {
+        ray_generation: ShaderRecordRange { start_address: mut_up_va, size_in_bytes: 32u64 }
+        miss_shader_table: ShaderTableRange { start_address: mut_up_va + 64u64, size_in_bytes: 64u64, stride_in_bytes: 32u64 }
+        width: 1u32, height: 1u32, depth: 1u32
+    }, reg, tlas_va, mut faults, RtFaultSlot.null())?
+    let flipped: [u8; 1] = [sbt[64u64 + 24u64] ^ 1u8]
+    try { dev.write_buffer(mut_up_id, 64u64 + 24u64, flipped)? } catch { e => fail err_from_resource(e) }
+    dxr_submit_sync(mut rt, mut dev, q, cmd_mut)?
+    assert faults.read_and_free(mut_slot) == RT_FAULT_SHADER_IDENTIFIER
+    assert faults.active_count() == 0u64
+
+    assert format_rt_fault_bits(RT_FAULT_SHADER_IDENTIFIER) == "native DispatchRays GPU fault 0x2 (shader identifier or table kind)"
+    assert format_rt_fault_bits(RT_FAULT_SHORT_LOCAL_ROOT) == "native DispatchRays GPU fault 0x4 (short local root)"
 }
 
 // ---------------------------------------------------------------------------

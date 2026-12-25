@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Execution-time DXR `DispatchRays` GPU fault collection at the D3D12 COM layer.
+///
+/// Layered strictly over `d3d12_extras`, `d3d12_cmdlist`, `d3d12_resources`, and
+/// `port_guest_mem` (no direct backend graphics API imports).
+///
+/// When a submitted command-list batch contains tracked `DispatchRays` calls on
+/// a queue with no unsatisfied external `ID3D12CommandQueue::Wait`, we wait for
+/// that queue submission to finish, read back the GPU-latched `RtFaultSlot`
+/// bitmask(s), and mark the device removed with
+/// `DXGI_ERROR_DRIVER_INTERNAL_ERROR` (retiring every live fence to `u64.MAX`)
+/// before subsequent `ID3D12CommandQueue::Signal` calls can report completion.
+/// When an unsatisfied external `Queue::Wait` is pending on that queue, we
+/// defer retirement into `D3d12ComState.pending_rt_faults` so submission never
+/// deadlocks waiting on a fence not yet signaled by the guest.
+namespace win32_d3d12_com
+
+/// Pending external `ID3D12CommandQueue::Wait` recorded on `queue_id`.
+@derive(Copy, Eq)
+priv struct QueueExtWait {
+    queue_id: d3d12_cmdlist.QueueId
+    fence_id: d3d12_resources.FenceId
+    value: u64
+}
+
+/// Submitted DXR fault-status slots deferred while `queue_id` had an
+/// unsatisfied external `Queue::Wait`.
+priv struct PendingRtFault {
+    queue_id: d3d12_cmdlist.QueueId
+    ticket: u64
+    slots: Vec<d3d12_extras.RtFaultSlot>
+}
+
+priv fn remove_device_with_reason(
+    mut st: D3d12ComState,
+    reason: u32,
+    move msg: str,
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let applied = with_backend_mut(mut st.backend, { mut be =>
+        if be.dev.device_removed_reason() == S_OK {
+            be.dev.mark_device_removed(reason)
+            true
+        } else {
+            false
+        }
+    }) ?? false
+    if applied {
+        st.removal_diagnostic_msg = msg.clone()
+        st.last_void_error = reason
+        st.last_error_msg = move msg
+        st.void_error_count += 1
+    }
+}
+
+priv fn record_queue_ext_wait(
+    mut st: D3d12ComState,
+    queue_id: d3d12_cmdlist.QueueId,
+    fence_id: d3d12_resources.FenceId,
+    value: u64,
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let completed = read_fence_completed(st, fence_id)
+    if completed >= value {
+        return
+    }
+    st.queue_ext_waits.push(QueueExtWait { queue_id, fence_id, value })
+}
+
+priv fn queue_has_unsatisfied_wait(
+    mut st: D3d12ComState,
+    queue_id: d3d12_cmdlist.QueueId,
+) -> bool needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if st.queue_ext_waits.is_empty() {
+        return false
+    }
+    let waits = std.mem.replace(mut st.queue_ext_waits, [])
+    let keep: Vec<QueueExtWait> = []
+    let blocked = false
+    for i in 0u64..waits.len() {
+        let w = waits[i]
+        let cur = read_fence_completed(st, w.fence_id)
+        if cur < w.value {
+            if w.queue_id == queue_id {
+                blocked = true
+            }
+            keep.push(w)
+        }
+    }
+    st.queue_ext_waits = move keep
+    blocked
+}
+
+priv fn retire_rt_fault_slots(
+    mut st: D3d12ComState,
+    slots: [d3d12_extras.RtFaultSlot],
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let bits: u32 = 0u32
+    for i in 0u64..slots.len() {
+        bits |= st.rt_faults.read_and_free(slots[i])
+    }
+    if bits != 0u32 {
+        let msg = d3d12_extras.format_rt_fault_bits(bits)
+        remove_device_with_reason(mut st, DXGI_ERROR_DRIVER_INTERNAL_ERROR, move msg)
+    }
+}
+
+priv fn retire_all_pending_for_queue(
+    mut st: D3d12ComState,
+    queue_id: d3d12_cmdlist.QueueId,
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if st.pending_rt_faults.is_empty() {
+        return
+    }
+    let pending = std.mem.replace(mut st.pending_rt_faults, [])
+    let keep: Vec<PendingRtFault> = []
+    let done: Vec<d3d12_extras.RtFaultSlot> = []
+    for item in move pending {
+        if item.queue_id == queue_id {
+            for i in 0u64..item.slots.len() {
+                done.push(item.slots[i])
+            }
+        } else {
+            keep.push(move item)
+        }
+    }
+    st.pending_rt_faults = move keep
+    if !done.is_empty() {
+        retire_rt_fault_slots(mut st, done.view_of())
+    }
+}
+
+priv fn on_execute_command_lists_ok(
+    mut st: D3d12ComState,
+    queue_id: d3d12_cmdlist.QueueId,
+    slot_handles: [ComHandle],
+    move batch_slots: Vec<d3d12_extras.RtFaultSlot>,
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    for i in 0u64..slot_handles.len() {
+        set_cmdlist_rt_fault_slot(mut st, slot_handles[i], d3d12_extras.RtFaultSlot.null())
+    }
+    if !st.pending_rt_faults.is_empty() {
+        poll_pending_rt_faults(mut st)
+    }
+    if !queue_has_unsatisfied_wait(mut st, queue_id) {
+        let _ = with_backend_mut(mut st.backend, { mut be =>
+            let _ = (try be.cmd.queue_wait_idle(be.dev, queue_id)).is_ok()
+        })
+        retire_all_pending_for_queue(mut st, queue_id)
+        retire_rt_fault_slots(mut st, batch_slots.view_of())
+        return
+    }
+    let ticket_opt: Option<u64> = with_backend_mut(mut st.backend, { mut be =>
+        let r: Option<u64> = match (try be.cmd.queue_info(queue_id)) {
+            .Ok(qi) => Option.Some(qi.next_ticket)
+            .Err(_) => Option.None
+        }
+        r
+    }) ?? .None
+    if ticket_opt is .Some(ticket) {
+        st.pending_rt_faults.push(PendingRtFault { queue_id, ticket, slots: move batch_slots })
+    }
+}
+
+priv fn poll_pending_rt_faults(
+    mut st: D3d12ComState,
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if st.pending_rt_faults.is_empty() {
+        return
+    }
+    let pending = std.mem.replace(mut st.pending_rt_faults, [])
+    let keep: Vec<PendingRtFault> = []
+    let done: Vec<d3d12_extras.RtFaultSlot> = []
+    for item in move pending {
+        let completed_opt: Option<u64> = with_backend_mut(mut st.backend, { mut be =>
+            let r: Option<u64> = match (try be.cmd.queue_info(item.queue_id)) {
+                .Ok(qi) => Option.Some(qi.completed_ticket)
+                .Err(_) => Option.None
+            }
+            r
+        }) ?? .None
+        match completed_opt {
+            .Some(done_ticket) if done_ticket >= item.ticket => {
+                for i in 0u64..item.slots.len() {
+                    done.push(item.slots[i])
+                }
+            }
+            .Some(_) => keep.push(move item)
+            .None => {}
+        }
+    }
+    st.pending_rt_faults = move keep
+    if !done.is_empty() {
+        retire_rt_fault_slots(mut st, done.view_of())
+    }
+}
+
+priv fn poll_pending_rt_faults_for_queue(
+    mut st: D3d12ComState,
+    queue_id: d3d12_cmdlist.QueueId,
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    poll_pending_rt_faults(mut st)
+    if st.pending_rt_faults.is_empty() {
+        return
+    }
+    let has_for_q = for i in 0u64..st.pending_rt_faults.len() {
+        if st.pending_rt_faults[i].queue_id == queue_id {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_for_q && !queue_has_unsatisfied_wait(mut st, queue_id) {
+        let _ = with_backend_mut(mut st.backend, { mut be =>
+            let _ = (try be.cmd.queue_wait_idle(be.dev, queue_id)).is_ok()
+        })
+        retire_all_pending_for_queue(mut st, queue_id)
+    }
+}
+
+priv fn poll_pending_rt_faults_wait_unblocked(
+    mut st: D3d12ComState,
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    poll_pending_rt_faults(mut st)
+    if st.pending_rt_faults.is_empty() {
+        return
+    }
+    let queues: Vec<d3d12_cmdlist.QueueId> = []
+    for i in 0u64..st.pending_rt_faults.len() {
+        let qid = st.pending_rt_faults[i].queue_id
+        let seen = for j in 0u64..queues.len() {
+            if queues[j] == qid {
+                break true
+            }
+        } else {
+            false
+        }
+        if !seen {
+            queues.push(qid)
+        }
+    }
+    for i in 0u64..queues.len() {
+        let qid = queues[i]
+        if !queue_has_unsatisfied_wait(mut st, qid) {
+            let _ = with_backend_mut(mut st.backend, { mut be =>
+                let _ = (try be.cmd.queue_wait_idle(be.dev, qid)).is_ok()
+            })
+            retire_all_pending_for_queue(mut st, qid)
+        }
+    }
+}
+
+priv fn finalize_queue_rt_faults(
+    mut st: D3d12ComState,
+    queue_id: d3d12_cmdlist.QueueId,
+    was_blocked: bool,
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if !st.queue_ext_waits.is_empty() {
+        let waits = std.mem.replace(mut st.queue_ext_waits, [])
+        let keep_w: Vec<QueueExtWait> = []
+        for i in 0u64..waits.len() {
+            if waits[i].queue_id != queue_id {
+                keep_w.push(waits[i])
+            }
+        }
+        st.queue_ext_waits = move keep_w
+    }
+    if st.pending_rt_faults.is_empty() {
+        return
+    }
+    let pending = std.mem.replace(mut st.pending_rt_faults, [])
+    let keep_p: Vec<PendingRtFault> = []
+    let done: Vec<d3d12_extras.RtFaultSlot> = []
+    for item in move pending {
+        if item.queue_id == queue_id {
+            if !was_blocked {
+                for i in 0u64..item.slots.len() {
+                    done.push(item.slots[i])
+                }
+            }
+        } else {
+            keep_p.push(move item)
+        }
+    }
+    st.pending_rt_faults = move keep_p
+    if !done.is_empty() {
+        retire_rt_fault_slots(mut st, done.view_of())
+    }
+}
