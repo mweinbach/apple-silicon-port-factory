@@ -557,7 +557,7 @@ pub fn AudioState.poll_events(mut state: AudioState) -> Vec<AudioEvent> needs { 
 pub fn AudioState.client_capture_next_packet_size(
     state: AudioState,
     handle: u64,
-) -> u32 fails { win32_abi_core.HResult } {
+) -> u32 needs { CoreAudioSys } fails { win32_abi_core.HResult } {
     let .Some(idx) = resolve_client_idx(state, handle) else { fail hr_err(win32_abi_core.E_HANDLE) }
     state.clients[idx].capture_next_packet_size()?
 }
@@ -566,7 +566,7 @@ pub fn AudioState.client_capture_next_packet_size(
 pub fn AudioState.client_capture_get_buffer(
     mut state: AudioState,
     handle: u64,
-) -> CapturePacket needs { port_guest_mem.GuestMemSys } fails { win32_abi_core.HResult } {
+) -> CapturePacket needs { CoreAudioSys, port_guest_mem.GuestMemSys } fails { win32_abi_core.HResult } {
     let .Some(idx) = resolve_client_idx(state, handle) else { fail hr_err(win32_abi_core.E_HANDLE) }
     state.clients[idx].capture_get_buffer()?
 }
@@ -677,7 +677,7 @@ pub fn AudioState.pump_headless(state: AudioState, frames: u32) -> bool needs { 
     let any_running = false
     for i in 0u64..state.clients.len() {
         let c = state.clients[i]
-        if c.is_headless() && (c.state() is .Running) {
+        if c.is_headless() && !c.is_capture() && (c.state() is .Running) {
             any_running = true
             let ch = c.client_format().channels.to_u64()
             let need = frames.to_u64() * if ch == 0u64 { 2u64 } else { ch }

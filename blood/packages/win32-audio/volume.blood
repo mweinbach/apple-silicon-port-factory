@@ -1,0 +1,331 @@
+/// Clean-room MIT/Apache-2.0 WASAPI `IChannelAudioVolume` and
+/// `IAudioEndpointVolume` (21 COM vtable slots) implementations.
+namespace win32_audio
+
+// ---------------------------------------------------------------------------
+// IChannelAudioVolume
+// ---------------------------------------------------------------------------
+
+pub fn ChannelAudioVolume.supports_interface(iid: port_bytes.Guid) -> bool {
+    iid == IID_IUnknown || iid == IID_IChannelAudioVolume
+}
+
+pub fn ChannelAudioVolume.get_channel_count(c: AudioClient) -> u32 fails { win32_abi_core.HResult } {
+    check_initialized_ready(c)?
+    c.channel_volumes.len().to_u32()
+}
+
+pub fn ChannelAudioVolume.set_channel_volume(
+    mut c: AudioClient,
+    index: u32,
+    level: f32,
+    _event_context: port_bytes.Guid,
+) -> i32 needs { CoreAudioSys } {
+    if (try check_initialized_ready(c)) is .Err(hr) { return hr.raw }
+    if index.to_u64() >= c.channel_volumes.len() { return win32_abi_core.E_INVALIDARG }
+    if !std.f32.is_finite(level) || level < 0.0f32 || level > 1.0f32 { return win32_abi_core.E_INVALIDARG }
+    let clean = if level == 0.0f32 { 0.0f32 } else { level }
+    if !c.is_capture && c.client_format.channels == c.mix_format.channels {
+        if (try c.stream.set_channel_volume(index, clean)) is .Err(e) {
+            return e.to_hresult()
+        }
+    }
+    c.channel_volumes[index.to_u64()] = clean
+    win32_abi_core.S_OK
+}
+
+pub fn ChannelAudioVolume.get_channel_volume(
+    c: AudioClient,
+    index: u32,
+) -> f32 fails { win32_abi_core.HResult } {
+    check_initialized_ready(c)?
+    if index.to_u64() >= c.channel_volumes.len() {
+        fail hr_err(win32_abi_core.E_INVALIDARG)
+    }
+    c.channel_volumes[index.to_u64()]
+}
+
+pub fn ChannelAudioVolume.set_all_volumes(
+    mut c: AudioClient,
+    volumes: [f32],
+    _event_context: port_bytes.Guid,
+) -> i32 needs { CoreAudioSys } {
+    if (try check_initialized_ready(c)) is .Err(hr) { return hr.raw }
+    if volumes.len() != c.channel_volumes.len() { return win32_abi_core.E_INVALIDARG }
+    for i in 0u64..volumes.len() {
+        let v = volumes[i]
+        if !std.f32.is_finite(v) || v < 0.0f32 || v > 1.0f32 {
+            return win32_abi_core.E_INVALIDARG
+        }
+    }
+    for i in 0u64..volumes.len() {
+        let clean = if volumes[i] == 0.0f32 { 0.0f32 } else { volumes[i] }
+        if !c.is_capture && c.client_format.channels == c.mix_format.channels {
+            if (try c.stream.set_channel_volume(i.to_u32(), clean)) is .Err(e) {
+                return e.to_hresult()
+            }
+        }
+        c.channel_volumes[i] = clean
+    }
+    win32_abi_core.S_OK
+}
+
+pub fn ChannelAudioVolume.get_all_volumes(
+    c: AudioClient,
+    mut out: [f32],
+) -> i32 {
+    if (try check_initialized_ready(c)) is .Err(hr) { return hr.raw }
+    if out.len() != c.channel_volumes.len() { return win32_abi_core.E_INVALIDARG }
+    for i in 0u64..c.channel_volumes.len() {
+        out[i] = c.channel_volumes[i]
+    }
+    win32_abi_core.S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IAudioEndpointVolume (21 COM slots: 3 IUnknown + 18 methods)
+// ---------------------------------------------------------------------------
+
+pub const IAUDIO_ENDPOINT_VOLUME_VTBL_SLOTS: u64 = 21
+pub const ENDPOINT_VOLUME_MIN_DB: f32 = -65.25f32
+pub const ENDPOINT_VOLUME_MAX_DB: f32 = 0.0f32
+pub const ENDPOINT_VOLUME_INC_DB: f32 = 1.0f32
+pub const ENDPOINT_VOLUME_STEP_COUNT: u32 = 64u32
+
+pub const ENDPOINT_HARDWARE_SUPPORT_VOLUME: u32 = 0x1
+pub const ENDPOINT_HARDWARE_SUPPORT_MUTE: u32 = 0x2
+pub const ENDPOINT_HARDWARE_SUPPORT_METER: u32 = 0x4
+
+/// Owned per-endpoint `IAudioEndpointVolume` state backing all 18 COM methods
+/// beyond `IUnknown` (slots `3..=20`, total 21 vtable slots).
+pub struct AudioEndpointVolume {
+    pub endpoint_id: str
+    pub min_db: f32
+    pub max_db: f32
+    pub inc_db: f32
+    pub step_count: u32
+    priv master_scalar: f32
+    priv channel_scalars: Vec<f32>
+    priv muted: bool
+    priv callbacks: Vec<u64>
+    pub last_event_context: port_bytes.Guid
+    pub change_seq: u64
+}
+
+pub fn AudioEndpointVolume.new(endpoint_id: str, channels: u32) -> AudioEndpointVolume {
+    let ch = if channels == 0u32 { DEFAULT_CHANNELS } else { channels }
+    AudioEndpointVolume {
+        endpoint_id: endpoint_id.clone()
+        min_db: ENDPOINT_VOLUME_MIN_DB
+        max_db: ENDPOINT_VOLUME_MAX_DB
+        inc_db: ENDPOINT_VOLUME_INC_DB
+        step_count: ENDPOINT_VOLUME_STEP_COUNT
+        master_scalar: 1.0f32
+        channel_scalars: Vec.filled(ch.to_u64(), 1.0f32)
+        muted: false
+        callbacks: Vec.new()
+        last_event_context: port_bytes.Guid.nil()
+        change_seq: 0u64
+    }
+}
+
+pub fn AudioEndpointVolume.supports_interface(iid: port_bytes.Guid) -> bool {
+    iid == IID_IUnknown || iid == IID_IAudioEndpointVolume
+}
+
+priv fn ep_scalar_to_db(ev: AudioEndpointVolume, scalar: f32) -> f32 {
+    let s = std.f32.clamp(scalar, 0.0f32, 1.0f32)
+    ev.min_db + (ev.max_db - ev.min_db) * s
+}
+
+priv fn ep_db_to_scalar(ev: AudioEndpointVolume, db: f32) -> f32 {
+    let span = ev.max_db - ev.min_db
+    if span <= 0.0f32 { return 1.0f32 }
+    std.f32.clamp((db - ev.min_db) / span, 0.0f32, 1.0f32)
+}
+
+/// Slot 3: `RegisterControlChangeNotify`.
+pub fn AudioEndpointVolume.register_control_change_notify(mut ev: AudioEndpointVolume, cb_va: u64) -> i32 {
+    if cb_va == 0u64 { return win32_abi_core.E_POINTER }
+    if !ev.callbacks.contains(cb_va) {
+        ev.callbacks.push(cb_va)
+    }
+    win32_abi_core.S_OK
+}
+
+/// Slot 4: `UnregisterControlChangeNotify`.
+pub fn AudioEndpointVolume.unregister_control_change_notify(mut ev: AudioEndpointVolume, cb_va: u64) -> i32 {
+    if cb_va == 0u64 { return win32_abi_core.E_POINTER }
+    let kept: Vec<u64> = Vec.with_capacity(ev.callbacks.len())
+    let removed = false
+    for i in 0u64..ev.callbacks.len() {
+        if ev.callbacks[i] == cb_va {
+            removed = true
+        } else {
+            kept.push(ev.callbacks[i])
+        }
+    }
+    ev.callbacks = move kept
+    if removed { win32_abi_core.S_OK } else { win32_abi_core.E_INVALIDARG }
+}
+
+/// Borrow registered `IAudioEndpointVolumeCallback*` guest pointers.
+pub fn AudioEndpointVolume.callbacks(ev: AudioEndpointVolume) -> [u64] from { ev } {
+    ev.callbacks.view_of()
+}
+
+/// Slot 5: `GetChannelCount`.
+pub fn AudioEndpointVolume.get_channel_count(ev: AudioEndpointVolume) -> u32 {
+    ev.channel_scalars.len().to_u32()
+}
+
+/// Slot 6: `SetMasterVolumeLevel(fLevelDB, pguidEventContext)`.
+pub fn AudioEndpointVolume.set_master_volume_level(
+    mut ev: AudioEndpointVolume,
+    level_db: f32,
+    ctx: port_bytes.Guid,
+) -> i32 {
+    if !std.f32.is_finite(level_db) || level_db < ev.min_db || level_db > ev.max_db {
+        return win32_abi_core.E_INVALIDARG
+    }
+    ev.master_scalar = ep_db_to_scalar(ev, level_db)
+    ev.last_event_context = ctx
+    ev.change_seq += 1u64
+    win32_abi_core.S_OK
+}
+
+/// Slot 7: `SetMasterVolumeLevelScalar(fLevel, pguidEventContext)`.
+pub fn AudioEndpointVolume.set_master_volume_level_scalar(
+    mut ev: AudioEndpointVolume,
+    level: f32,
+    ctx: port_bytes.Guid,
+) -> i32 {
+    if !std.f32.is_finite(level) || level < 0.0f32 || level > 1.0f32 {
+        return win32_abi_core.E_INVALIDARG
+    }
+    ev.master_scalar = if level == 0.0f32 { 0.0f32 } else { level }
+    ev.last_event_context = ctx
+    ev.change_seq += 1u64
+    win32_abi_core.S_OK
+}
+
+/// Slot 8: `GetMasterVolumeLevel`.
+pub fn AudioEndpointVolume.get_master_volume_level(ev: AudioEndpointVolume) -> f32 {
+    ep_scalar_to_db(ev, ev.master_scalar)
+}
+
+/// Slot 9: `GetMasterVolumeLevelScalar`.
+pub fn AudioEndpointVolume.get_master_volume_level_scalar(ev: AudioEndpointVolume) -> f32 {
+    ev.master_scalar
+}
+
+/// Slot 10: `SetChannelVolumeLevel`.
+pub fn AudioEndpointVolume.set_channel_volume_level(
+    mut ev: AudioEndpointVolume,
+    channel: u32,
+    level_db: f32,
+    ctx: port_bytes.Guid,
+) -> i32 {
+    if channel.to_u64() >= ev.channel_scalars.len() { return win32_abi_core.E_INVALIDARG }
+    if !std.f32.is_finite(level_db) || level_db < ev.min_db || level_db > ev.max_db {
+        return win32_abi_core.E_INVALIDARG
+    }
+    ev.channel_scalars[channel.to_u64()] = ep_db_to_scalar(ev, level_db)
+    ev.last_event_context = ctx
+    ev.change_seq += 1u64
+    win32_abi_core.S_OK
+}
+
+/// Slot 11: `SetChannelVolumeLevelScalar`.
+pub fn AudioEndpointVolume.set_channel_volume_level_scalar(
+    mut ev: AudioEndpointVolume,
+    channel: u32,
+    level: f32,
+    ctx: port_bytes.Guid,
+) -> i32 {
+    if channel.to_u64() >= ev.channel_scalars.len() { return win32_abi_core.E_INVALIDARG }
+    if !std.f32.is_finite(level) || level < 0.0f32 || level > 1.0f32 {
+        return win32_abi_core.E_INVALIDARG
+    }
+    ev.channel_scalars[channel.to_u64()] = if level == 0.0f32 { 0.0f32 } else { level }
+    ev.last_event_context = ctx
+    ev.change_seq += 1u64
+    win32_abi_core.S_OK
+}
+
+/// Slot 12: `GetChannelVolumeLevel`.
+pub fn AudioEndpointVolume.get_channel_volume_level(
+    ev: AudioEndpointVolume,
+    channel: u32,
+) -> f32 fails { win32_abi_core.HResult } {
+    if channel.to_u64() >= ev.channel_scalars.len() {
+        fail hr_err(win32_abi_core.E_INVALIDARG)
+    }
+    ep_scalar_to_db(ev, ev.channel_scalars[channel.to_u64()])
+}
+
+/// Slot 13: `GetChannelVolumeLevelScalar`.
+pub fn AudioEndpointVolume.get_channel_volume_level_scalar(
+    ev: AudioEndpointVolume,
+    channel: u32,
+) -> f32 fails { win32_abi_core.HResult } {
+    if channel.to_u64() >= ev.channel_scalars.len() {
+        fail hr_err(win32_abi_core.E_INVALIDARG)
+    }
+    ev.channel_scalars[channel.to_u64()]
+}
+
+/// Slot 14: `SetMute`.
+pub fn AudioEndpointVolume.set_mute(mut ev: AudioEndpointVolume, mute: bool, ctx: port_bytes.Guid) -> i32 {
+    ev.muted = mute
+    ev.last_event_context = ctx
+    ev.change_seq += 1u64
+    win32_abi_core.S_OK
+}
+
+/// Slot 15: `GetMute`.
+pub fn AudioEndpointVolume.get_mute(ev: AudioEndpointVolume) -> bool {
+    ev.muted
+}
+
+/// Slot 16: `GetVolumeStepInfo` returning `(current_step, step_count)`.
+pub fn AudioEndpointVolume.get_volume_step_info(ev: AudioEndpointVolume) -> (u32, u32) {
+    if ev.step_count <= 1u32 {
+        return (0u32, 1u32)
+    }
+    let max_idx = (ev.step_count - 1u32).to_f32()
+    let step = std.f32.round(ev.master_scalar * max_idx).to_u32()
+    (std.num.min(step, ev.step_count - 1u32), ev.step_count)
+}
+
+/// Slot 17: `VolumeStepUp`.
+pub fn AudioEndpointVolume.volume_step_up(mut ev: AudioEndpointVolume, ctx: port_bytes.Guid) -> i32 {
+    if ev.step_count <= 1u32 { return win32_abi_core.S_OK }
+    let (cur, total) = ev.get_volume_step_info()
+    let next = if cur + 1u32 >= total { total - 1u32 } else { cur + 1u32 }
+    ev.master_scalar = next.to_f32() / (total - 1u32).to_f32()
+    ev.last_event_context = ctx
+    ev.change_seq += 1u64
+    win32_abi_core.S_OK
+}
+
+/// Slot 18: `VolumeStepDown`.
+pub fn AudioEndpointVolume.volume_step_down(mut ev: AudioEndpointVolume, ctx: port_bytes.Guid) -> i32 {
+    if ev.step_count <= 1u32 { return win32_abi_core.S_OK }
+    let (cur, total) = ev.get_volume_step_info()
+    let next = if cur == 0u32 { 0u32 } else { cur - 1u32 }
+    ev.master_scalar = next.to_f32() / (total - 1u32).to_f32()
+    ev.last_event_context = ctx
+    ev.change_seq += 1u64
+    win32_abi_core.S_OK
+}
+
+/// Slot 19: `QueryHardwareSupport`.
+pub fn AudioEndpointVolume.query_hardware_support(_ev: AudioEndpointVolume) -> u32 {
+    ENDPOINT_HARDWARE_SUPPORT_VOLUME | ENDPOINT_HARDWARE_SUPPORT_MUTE
+}
+
+/// Slot 20: `GetVolumeRange` returning `(min_db, max_db, increment_db)`.
+pub fn AudioEndpointVolume.get_volume_range(ev: AudioEndpointVolume) -> (f32, f32, f32) {
+    (ev.min_db, ev.max_db, ev.inc_db)
+}

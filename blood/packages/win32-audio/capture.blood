@@ -1,0 +1,540 @@
+/// Clean-room MIT/Apache-2.0 WASAPI `IAudioCaptureClient` and `CaptureRing`
+/// supporting both live CoreAudio `eCapture` streams (`aspf_ca_stream_read_f32`)
+/// and deterministic headless / in-process render-loopback `push_capture_f32`.
+///
+/// Only non-headless, non-loopback `eCapture` initialization opens a CoreAudio
+/// input AudioUnit (`HALOutput` on macOS, `RemoteIO` on iOS). Headless capture,
+/// render-loopback, and device enumeration never touch capture hardware.
+namespace win32_audio
+
+priv const CAPTURE_IO_MAX_CHUNK_FRAMES: u32 = 4096u32
+
+/// Fixed-capacity power-of-two interleaved `f32` ring buffer backing
+/// `IAudioCaptureClient` (including in-process render loopback). Zero heap
+/// allocations on push/pop after construction.
+pub struct CaptureRing {
+    priv buf: Vec<f32>
+    priv channels: u32
+    priv cap_frames: u32
+    priv mask: u64
+    priv read_pos: u64
+    priv write_pos: u64
+    priv discontinuity: bool
+}
+
+priv fn next_pow2_u32(v: u32) -> u32 {
+    if v <= 1u32 { return 1u32 }
+    let p: u32 = 1u32
+    while p < v && p < 0x4000_0000u32 {
+        p <<= 1u32
+    }
+    p
+}
+
+pub fn CaptureRing.empty() -> CaptureRing {
+    CaptureRing {
+        buf: Vec.new()
+        channels: 0u32
+        cap_frames: 0u32
+        mask: 0u64
+        read_pos: 0u64
+        write_pos: 0u64
+        discontinuity: false
+    }
+}
+
+pub fn CaptureRing.new(min_frames: u32, channels: u32) -> CaptureRing {
+    let ch = if channels == 0u32 { 1u32 } else { channels }
+    let cap = next_pow2_u32(if min_frames < 64u32 { 64u32 } else { min_frames })
+    CaptureRing {
+        buf: Vec.filled(cap.to_u64() * ch.to_u64(), 0.0f32)
+        channels: ch
+        cap_frames: cap
+        mask: (cap - 1u32).to_u64()
+        read_pos: 0u64
+        write_pos: 0u64
+        discontinuity: false
+    }
+}
+
+pub fn CaptureRing.capacity_frames(r: CaptureRing) -> u32 { r.cap_frames }
+
+pub fn CaptureRing.available_frames(r: CaptureRing) -> u32 {
+    let diff = r.write_pos - r.read_pos
+    if diff > r.cap_frames.to_u64() { r.cap_frames } else { diff.to_u32() }
+}
+
+priv fn CaptureRing.free_frames(r: CaptureRing) -> u32 {
+    let avail = r.available_frames()
+    if avail >= r.cap_frames { 0u32 } else { r.cap_frames - avail }
+}
+
+priv fn CaptureRing.mark_discontinuity(mut r: CaptureRing) {
+    r.discontinuity = true
+}
+
+pub fn CaptureRing.clear(mut r: CaptureRing) {
+    r.read_pos = 0u64
+    r.write_pos = 0u64
+    r.discontinuity = false
+}
+
+/// Push up to `frames` interleaved `f32` frames; drops oldest unread frames on overflow
+/// and records `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY`.
+pub fn CaptureRing.push_f32(mut r: CaptureRing, src: [f32], frames: u32) -> u32 {
+    if r.cap_frames == 0u32 || r.channels == 0u32 || frames == 0u32 {
+        return 0u32
+    }
+    let ch = r.channels.to_u64()
+    let avail_src = (src.len() / ch).to_u32()
+    let n = std.num.min(frames, avail_src).to_u64()
+    let cap = r.cap_frames.to_u64()
+    let used = r.write_pos - r.read_pos
+    if used + n > cap {
+        let drop_n = (used + n) - cap
+        r.read_pos += drop_n
+        r.discontinuity = true
+    }
+    for f in 0u64..n {
+        let slot = ((r.write_pos + f) & r.mask) * ch
+        let sb = f * ch
+        for c in 0u64..ch {
+            r.buf[slot + c] = sanitize_f32(src[sb + c])
+        }
+    }
+    r.write_pos += n
+    n.to_u32()
+}
+
+pub fn CaptureRing.push_silence(mut r: CaptureRing, frames: u32) -> u32 {
+    if r.cap_frames == 0u32 || r.channels == 0u32 || frames == 0u32 {
+        return 0u32
+    }
+    let ch = r.channels.to_u64()
+    let n = frames.to_u64()
+    let cap = r.cap_frames.to_u64()
+    let used = r.write_pos - r.read_pos
+    if used + n > cap {
+        r.read_pos += (used + n) - cap
+        r.discontinuity = true
+    }
+    for f in 0u64..n {
+        let slot = ((r.write_pos + f) & r.mask) * ch
+        for c in 0u64..ch {
+            r.buf[slot + c] = 0.0f32
+        }
+    }
+    r.write_pos += n
+    n.to_u32()
+}
+
+/// Peek up to `max_frames` interleaved `f32` frames into `dst` without advancing `read_pos`.
+pub fn CaptureRing.peek_f32(r: CaptureRing, mut dst: [f32], max_frames: u32) -> (u32, bool) {
+    if r.cap_frames == 0u32 || r.channels == 0u32 || max_frames == 0u32 {
+        return (0u32, r.discontinuity)
+    }
+    let ch = r.channels.to_u64()
+    let avail = r.available_frames()
+    let dst_cap = (dst.len() / ch).to_u32()
+    let n = std.num.min(avail, std.num.min(max_frames, dst_cap)).to_u64()
+    for f in 0u64..n {
+        let slot = ((r.read_pos + f) & r.mask) * ch
+        let db = f * ch
+        for c in 0u64..ch {
+            dst[db + c] = r.buf[slot + c]
+        }
+    }
+    (n.to_u32(), r.discontinuity)
+}
+
+pub fn CaptureRing.consume(mut r: CaptureRing, frames: u32) {
+    let avail = r.available_frames()
+    let n = std.num.min(frames, avail).to_u64()
+    r.read_pos += n
+    if n > 0u64 {
+        r.discontinuity = false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IAudioCaptureClient (live CoreAudio capture, headless, & render loopback)
+// ---------------------------------------------------------------------------
+
+priv fn has_capture_stream(c: AudioClient) -> bool {
+    c.is_capture && !c.is_loopback && c.stream.is_open()
+}
+
+priv fn initialize_capture_client(
+    mut c: AudioClient,
+    share_mode: u32,
+    stream_flags: u32,
+    eff_hns: i64,
+    req_frames: u32,
+    fmt: WaveFormat,
+    session_guid: port_bytes.Guid,
+    want_loopback: bool,
+    needs_conv: bool,
+    quality: ResampleQuality,
+) -> i32 needs { CoreAudioSys, port_guest_mem.GuestMemSys } {
+    let open_ca_cap = !want_loopback && (!c.headless || c.use_headless_ca_capture)
+    let cap_frames = next_pow2_u32(std.num.max(req_frames, 256u32))
+    let max_mix_in: u64 = if needs_conv {
+        std.num.max(next_pow2_u32(std.num.max(c.mix_format.rate / 10u32, 256u32)), 4096u32).to_u64()
+    } else {
+        0u64
+    }
+    let stream = empty_stream(c.headless)
+    let io_chunk: u32 = 0u32
+    let io_buf: Vec<f32> = Vec.new()
+    if open_ca_cap {
+        let s_rate = if needs_conv { c.mix_format.rate } else { fmt.rate }
+        let s_ch = if needs_conv { c.mix_format.channels } else { fmt.channels }
+        let s_req = if needs_conv {
+            let mix_req = try {
+                frames_for_hns(eff_hns, c.mix_format.rate)?
+            } catch {
+                e => return e.to_hresult()
+            }
+            std.num.max(mix_req, 256u32)
+        } else {
+            std.num.max(req_frames, 256u32)
+        }
+        stream = try {
+            CaStream.create_capture_for_device(
+                c.coreaudio_device_id,
+                s_rate,
+                s_ch.to_u32(),
+                s_req,
+                c.headless,
+            )?
+        } catch {
+            e => return e.to_hresult()
+        }
+        if !needs_conv {
+            cap_frames = stream.capacity_frames
+        }
+        let base_chunk = std.num.min(stream.capacity_frames, CAPTURE_IO_MAX_CHUNK_FRAMES)
+        io_chunk = if needs_conv && max_mix_in < base_chunk.to_u64() {
+            max_mix_in.to_u32()
+        } else {
+            base_chunk
+        }
+        io_buf = Vec.filled(io_chunk.to_u64() * s_ch.to_u64(), 0.0f32)
+    }
+
+    let raw_staging = try {
+        std.u64.checked_mul(cap_frames.to_u64(), fmt.block_align.to_u64())?
+    } catch {
+        std.Overflow { .. } => {
+            if stream.is_open() { stream.destroy() }
+            return AUDCLNT_E_BUFFER_SIZE_ERROR
+        }
+    }
+    let staging_bytes = try {
+        align_up_page(raw_staging, port_guest_mem.page_size())?
+    } catch {
+        hr => {
+            if stream.is_open() { stream.destroy() }
+            return hr.raw
+        }
+    }
+    let staging_va = port_guest_mem.GuestMemSys.vm_alloc(0, staging_bytes, port_guest_mem.PROT_RW, 0)
+    if staging_va == 0 {
+        if stream.is_open() { stream.destroy() }
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+
+    let conv_opt: Option<AutoConvertPipeline> = .None
+    let conv_buf: Vec<f32> = Vec.new()
+    if needs_conv {
+        let pipe = AutoConvertPipeline.new(
+            c.mix_format.rate,
+            c.mix_format.channels,
+            fmt.rate,
+            fmt.channels,
+            max_mix_in,
+            quality,
+        )
+        let max_out = pipe.resampler.max_output_frames(max_mix_in)
+        conv_buf = Vec.filled(max_out * fmt.channels.to_u64(), 0.0f32)
+        conv_opt = .Some(move pipe)
+    }
+    c.stream = stream
+    c.is_loopback = want_loopback
+    c.is_capture = true
+    c.capture_stream_expected = open_ca_cap
+    c.capture_io_f32 = move io_buf
+    c.capture_io_chunk = io_chunk
+    c.capture_seen_drops = 0u64
+    c.auto_convert = needs_conv
+    c.converter = move conv_opt
+    c.conv_out_f32 = move conv_buf
+    c.capture_ring = CaptureRing.new(cap_frames, fmt.channels.to_u32())
+    c.capture_scratch_f32 = Vec.filled(cap_frames.to_u64() * fmt.channels.to_u64(), 0.0f32)
+    c.scratch_bytes = Vec.filled(raw_staging, 0u8)
+    c.channel_volumes = Vec.filled(fmt.channels.to_u64(), 1.0f32)
+    c.staging_va = staging_va
+    c.staging_bytes = staging_bytes
+    c.client_format = fmt
+    c.share_mode = share_mode
+    c.stream_flags = stream_flags
+    c.buffer_frames = cap_frames
+    c.latency_hns = c.default_period_hns
+    c.session_guid = session_guid
+    c.pending_active = false
+    c.pending_frames = 0
+    c.capture_pending_active = false
+    c.capture_pending_frames = 0u32
+    c.capture_frames_read = 0u64
+    c.event_slot_va = 0
+    c.event_handle_set = false
+    c.state = .Initialized
+    win32_abi_core.S_OK
+}
+
+priv fn capture_available_frames(c: AudioClient) -> u32 needs { CoreAudioSys } fails { win32_abi_core.HResult } {
+    let local = c.capture_ring.available_frames().to_u64()
+    let extra: u64 = if has_capture_stream(c) {
+        let pad = try { c.stream.padding()? } catch { e => fail hr_err(e.to_hresult()) }
+        if c.auto_convert && c.mix_format.rate != 0u32 && c.client_format.rate != c.mix_format.rate {
+            (pad.to_u64() * c.client_format.rate.to_u64()) / c.mix_format.rate.to_u64()
+        } else {
+            pad.to_u64()
+        }
+    } else {
+        0u64
+    }
+    let total = local + extra
+    let cap = c.buffer_frames.to_u64()
+    if total > cap { cap.to_u32() } else { total.to_u32() }
+}
+
+priv fn ingest_capture_f32(mut c: AudioClient, src: [f32], frames: u32) -> u32 {
+    if c.auto_convert {
+        let cc = c.client_format.channels.to_u64()
+        let max_out = if cc == 0u64 { 0u64 } else { c.conv_out_f32.len() / cc }
+        let produced: u64 = 0u64
+        if std.mem.replace(mut c.converter, .None) is .Some(pipe) {
+            produced = pipe.process(src, frames.to_u64(), mut c.conv_out_f32.view_of_mut(), max_out)
+            c.converter = .Some(move pipe)
+        }
+        if produced == 0u64 { 0u32 } else { c.capture_ring.push_f32(c.conv_out_f32.view_of(), produced.to_u32()) }
+    } else {
+        c.capture_ring.push_f32(src, frames)
+    }
+}
+
+priv fn ingest_capture_f32_from_io(mut c: AudioClient, frames: u32) -> u32 {
+    let io = std.mem.replace(mut c.capture_io_f32, Vec.new())
+    let pushed = ingest_capture_f32(mut c, io.view_of(), frames)
+    c.capture_io_f32 = move io
+    pushed
+}
+
+priv fn sync_capture_discontinuity(mut c: AudioClient) needs { CoreAudioSys } fails { win32_abi_core.HResult } {
+    let stats = try { c.stream.capture_stats()? } catch { e => fail hr_err(e.to_hresult()) }
+    if stats.frames_dropped > c.capture_seen_drops {
+        c.capture_seen_drops = stats.frames_dropped
+        c.capture_ring.mark_discontinuity()
+    }
+}
+
+/// Drain frames queued in the C11 capture SPSC ring into `c.capture_ring` via
+/// `aspf_ca_stream_read_f32`, propagating ring-overflow drops as discontinuity.
+/// Bounded to the snapshot padding so a continuously running RT mic callback
+/// cannot starve `IAudioCaptureClient::GetBuffer`.
+priv fn drain_live_capture(mut c: AudioClient) needs { CoreAudioSys } fails { win32_abi_core.HResult } {
+    if !has_capture_stream(c) || c.capture_pending_active || c.capture_io_chunk == 0u32 {
+        return
+    }
+    sync_capture_discontinuity(mut c)?
+    let rem = try { c.stream.padding()? } catch { e => fail hr_err(e.to_hresult()) }
+    while rem > 0u32 {
+        let free = c.capture_ring.free_frames()
+        if free == 0u32 {
+            break
+        }
+        let max_for_free: u32 = if c.auto_convert && c.client_format.rate != 0u32 && c.mix_format.rate != c.client_format.rate {
+            let est = (free.to_u64() * c.mix_format.rate.to_u64()) / c.client_format.rate.to_u64()
+            if est == 0u64 {
+                if c.capture_ring.available_frames() == 0u32 { 1u32 } else { break }
+            } else if est > std.u32.MAX.to_u64() {
+                std.u32.MAX
+            } else {
+                est.to_u32()
+            }
+        } else {
+            free
+        }
+        let want = std.num.min(rem, std.num.min(c.capture_io_chunk, max_for_free))
+        if want == 0u32 {
+            break
+        }
+        let got = try {
+            c.stream.read_f32(mut c.capture_io_f32.view_of_mut(), want)?
+        } catch {
+            e => fail hr_err(e.to_hresult())
+        }
+        if got == 0u32 {
+            break
+        }
+        let _ = ingest_capture_f32_from_io(mut c, got)
+        rem = if got >= rem { 0u32 } else { rem - got }
+    }
+    sync_capture_discontinuity(mut c)?
+}
+
+/// `IAudioCaptureClient` interface query check.
+pub fn AudioCaptureClient.supports_interface(iid: port_bytes.Guid) -> bool {
+    iid == IID_IUnknown || iid == IID_IAudioCaptureClient
+}
+
+/// Push interleaved `f32` frames (in `mix_format` when `auto_convert` is active,
+/// otherwise in `client_format`) into a capture/loopback client's ring buffer.
+/// Signals `event_slot_va` if `EVENTCALLBACK` is configured and frames were queued.
+pub fn AudioClient.push_capture_f32(
+    mut c: AudioClient,
+    src: [f32],
+    frames: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !c.is_capture || c.invalidated || (c.state is .Uninitialized) || (c.state is .Closed) || frames == 0u32 {
+        return 0u32
+    }
+    let pushed = ingest_capture_f32(mut c, src, frames)
+    if pushed > 0u32 && c.event_handle_set && c.event_slot_va != 0u64 && (c.state is .Running) {
+        let _ = (try port_guest_mem.wr_u32(c.event_slot_va, 1u32)).is_ok()
+    }
+    pushed
+}
+
+/// Push `frames` frames of silence into a capture/loopback client's ring buffer.
+pub fn AudioClient.push_capture_silence(
+    mut c: AudioClient,
+    frames: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !c.is_capture || c.invalidated || (c.state is .Uninitialized) || (c.state is .Closed) || frames == 0u32 {
+        return 0u32
+    }
+    let scaled = if c.auto_convert && c.mix_format.rate != 0u32 && c.client_format.rate != c.mix_format.rate {
+        let n = (frames.to_u64() * c.client_format.rate.to_u64()) / c.mix_format.rate.to_u64()
+        if n == 0u64 { 1u32 } else { n.to_u32() }
+    } else {
+        frames
+    }
+    let pushed = c.capture_ring.push_silence(scaled)
+    if pushed > 0u32 && c.event_handle_set && c.event_slot_va != 0u64 && (c.state is .Running) {
+        let _ = (try port_guest_mem.wr_u32(c.event_slot_va, 1u32)).is_ok()
+    }
+    pushed
+}
+
+/// `IAudioCaptureClient::GetNextPacketSize`.
+pub fn AudioClient.capture_next_packet_size(c: AudioClient) -> u32 needs { CoreAudioSys } fails { win32_abi_core.HResult } {
+    check_initialized_ready(c)?
+    if !c.is_capture {
+        fail hr_err(AUDCLNT_E_WRONG_ENDPOINT_TYPE)
+    }
+    capture_available_frames(c)?
+}
+
+/// `IAudioCaptureClient::GetBuffer`.
+/// For live `eCapture` streams, drains pending frames from the CoreAudio C11 SPSC
+/// ring via `aspf_ca_stream_read_f32` first. Returns `CapturePacket` with
+/// `hresult == AUDCLNT_S_BUFFER_EMPTY` when empty.
+pub fn AudioClient.capture_get_buffer(
+    mut c: AudioClient,
+) -> CapturePacket needs { CoreAudioSys, port_guest_mem.GuestMemSys } fails { win32_abi_core.HResult } {
+    check_initialized_ready(c)?
+    if !c.is_capture {
+        fail hr_err(AUDCLNT_E_WRONG_ENDPOINT_TYPE)
+    }
+    if c.capture_pending_active {
+        fail hr_err(AUDCLNT_E_OUT_OF_ORDER)
+    }
+    drain_live_capture(mut c)?
+    let qpc = monotonic_hns()
+    let avail = c.capture_ring.available_frames()
+    if avail == 0u32 {
+        return CapturePacket {
+            hresult: AUDCLNT_S_BUFFER_EMPTY
+            data_va: 0u64
+            frames: 0u32
+            flags: 0u32
+            device_position: c.capture_frames_read
+            qpc_position_hns: qpc
+        }
+    }
+    let max_f = std.num.min(avail, c.buffer_frames)
+    let (got, disc) = c.capture_ring.peek_f32(mut c.capture_scratch_f32.view_of_mut(), max_f)
+    if got == 0u32 {
+        return CapturePacket {
+            hresult: AUDCLNT_S_BUFFER_EMPTY
+            data_va: 0u64
+            frames: 0u32
+            flags: 0u32
+            device_position: c.capture_frames_read
+            qpc_position_hns: qpc
+        }
+    }
+    let samples = got.to_u64() * c.client_format.channels.to_u64()
+    let byte_len = got.to_u64() * c.client_format.block_align.to_u64()
+    if byte_len > c.staging_bytes || c.staging_va == 0u64 {
+        fail hr_err(AUDCLNT_E_BUFFER_SIZE_ERROR)
+    }
+    let all_zero = for i in 0u64..samples {
+        if c.capture_scratch_f32[i] != 0.0f32 {
+            break false
+        }
+    } else {
+        true
+    }
+    if (try convert_f32_to_samples(
+        c.client_format.sample,
+        c.capture_scratch_f32.view_of(),
+        samples,
+        mut c.scratch_bytes.view_of_mut(),
+    )) is .Err(e) {
+        fail hr_err(e.to_hresult())
+    }
+    if (try port_guest_mem.write_from(c.staging_va, c.scratch_bytes[0u64..byte_len])) is .Err(_) {
+        fail hr_err(win32_abi_core.E_FAIL)
+    }
+    let flags: u32 = (if disc { AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY } else { 0u32 })
+        | (if all_zero { AUDCLNT_BUFFERFLAGS_SILENT } else { 0u32 })
+    c.capture_pending_active = true
+    c.capture_pending_frames = got
+    CapturePacket {
+        hresult: win32_abi_core.S_OK
+        data_va: c.staging_va
+        frames: got
+        flags
+        device_position: c.capture_frames_read
+        qpc_position_hns: qpc
+    }
+}
+
+/// `IAudioCaptureClient::ReleaseBuffer(NumFramesRead)`.
+pub fn AudioClient.capture_release_buffer(mut c: AudioClient, num_frames_read: u32) -> i32 {
+    if (try check_initialized_ready(c)) is .Err(hr) {
+        c.capture_pending_active = false
+        c.capture_pending_frames = 0u32
+        return hr.raw
+    }
+    if !c.is_capture {
+        return AUDCLNT_E_WRONG_ENDPOINT_TYPE
+    }
+    if !c.capture_pending_active {
+        if num_frames_read == 0u32 { return win32_abi_core.S_OK }
+        return AUDCLNT_E_OUT_OF_ORDER
+    }
+    if num_frames_read != 0u32 && num_frames_read != c.capture_pending_frames {
+        return AUDCLNT_E_INVALID_SIZE
+    }
+    c.capture_pending_active = false
+    c.capture_pending_frames = 0u32
+    if num_frames_read > 0u32 {
+        c.capture_ring.consume(num_frames_read)
+        c.capture_frames_read += num_frames_read.to_u64()
+    }
+    win32_abi_core.S_OK
+}

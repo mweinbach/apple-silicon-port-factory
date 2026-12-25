@@ -1,0 +1,501 @@
+/// Clean-room MIT/Apache-2.0 WASAPI endpoint descriptors and
+/// `IMMDeviceEnumerator` (`AudioDevice`, `AudioDeviceEnumerator`).
+///
+/// All host enumeration uses strictly read-only CoreAudio HAL property queries
+/// (never opens or starts an input AudioUnit; zero TCC microphone prompt).
+namespace win32_audio
+
+priv const MAX_ENDPOINT_ID_UNITS: u64 = 512
+
+// Clean-room deterministic namespace seeds for stable Windows endpoint GUIDs.
+priv const ENDPOINT_SEED_A: u64 = 0x4153_5046_4155_4449 // "ASPFAUDI"
+priv const ENDPOINT_SEED_B: u64 = 0x4F45_4E44_504F_494E // "OENDPOIN"
+
+priv fn derive_endpoint_guid(key: str) -> port_bytes.Guid {
+    let raw = std.bytes.of_str(key)
+    let a = std.hash.fnv1a_from(ENDPOINT_SEED_A, raw.view_of())
+    let b = std.hash.fnv1a_from(ENDPOINT_SEED_B, raw.view_of())
+    let d1 = (a & 0xFFFF_FFFFu64).to_u32()
+    let d2 = ((a >> 32) & 0xFFFFu64).to_u16()
+    let d3 = (((a >> 48) & 0x0FFFu64).to_u16()) | 0x5000u16 // RFC 4122 version 5 shape
+    let d4: [u8; 8] = [
+        (((b & 0xFFu64).to_u8()) & 0x3Fu8) | 0x80u8, // RFC 4122 variant
+        ((b >> 8) & 0xFFu64).to_u8(),
+        ((b >> 16) & 0xFFu64).to_u8(),
+        ((b >> 24) & 0xFFu64).to_u8(),
+        ((b >> 32) & 0xFFu64).to_u8(),
+        ((b >> 40) & 0xFFu64).to_u8(),
+        ((b >> 48) & 0xFFu64).to_u8(),
+        ((b >> 56) & 0xFFu64).to_u8(),
+    ]
+    port_bytes.Guid { data1: d1, data2: d2, data3: d3, data4: d4 }
+}
+
+priv fn format_endpoint_id(flow: u32, guid: port_bytes.Guid) -> str {
+    let prefix = if flow == DATA_FLOW_CAPTURE { "{0.0.1.00000000}.{" } else { "{0.0.0.00000000}.{" }
+    let s: str = ""
+    s.push(prefix)
+    s.push(guid.to_string())
+    s.push("}")
+    s
+}
+
+/// Snapshot metadata for a single WASAPI audio endpoint (`IMMDevice`).
+@derive(Eq, Show)
+pub struct AudioDevice {
+    pub id: str
+    pub guid: port_bytes.Guid
+    pub name: str
+    pub flow: u32
+    pub state: u32
+    pub sample_rate: u32
+    pub channels: u32
+    pub mix_format: WaveFormat
+    pub is_default: bool = false
+    pub coreaudio_id: u32 = 0
+    pub uid: str = ""
+}
+
+/// Build an `AudioDevice` descriptor from host `DeviceInfo`.
+pub fn AudioDevice.from_info(info: DeviceInfo, flow: u32, uid_key: str) -> AudioDevice {
+    let guid = derive_endpoint_guid(uid_key)
+    let id = format_endpoint_id(flow, guid)
+    let safe_ch = if info.channels < MIN_CHANNELS || info.channels > MAX_CHANNELS {
+        DEFAULT_CHANNELS
+    } else {
+        info.channels
+    }
+    let safe_sr = if info.sample_rate < MIN_SAMPLE_RATE || info.sample_rate > MAX_SAMPLE_RATE {
+        DEFAULT_SAMPLE_RATE
+    } else {
+        info.sample_rate
+    }
+    let mix = WaveFormat.float_mix(safe_sr, safe_ch.to_u16(), default_channel_mask(safe_ch.to_u16()))
+    AudioDevice {
+        id
+        guid
+        name: info.name.clone()
+        flow
+        state: DEVICE_STATE_ACTIVE
+        sample_rate: safe_sr
+        channels: safe_ch
+        mix_format: mix
+        is_default: true
+        coreaudio_id: 0
+        uid: uid_key.clone()
+    }
+}
+
+/// Build an `AudioDevice` descriptor from an enumerated CoreAudio `HostDeviceInfo`.
+pub fn AudioDevice.from_host_info(info: HostDeviceInfo, flow: u32) -> AudioDevice {
+    let uid_key = if info.uid.is_empty() {
+        "coreaudio-${info.device_id}"
+    } else {
+        info.uid.clone()
+    }
+    let base = AudioDevice.from_info(
+        DeviceInfo { sample_rate: info.sample_rate, channels: info.channels, name: info.name.clone() },
+        flow,
+        uid_key,
+    )
+    let is_def = if flow == DATA_FLOW_CAPTURE { info.is_default_input } else { info.is_default_output }
+    AudioDevice {
+        id: base.id
+        guid: base.guid
+        name: base.name
+        flow: base.flow
+        state: base.state
+        sample_rate: base.sample_rate
+        channels: base.channels
+        mix_format: base.mix_format
+        is_default: is_def
+        coreaudio_id: info.device_id
+        uid: uid_key
+    }
+}
+
+/// Clone an `AudioDevice`.
+pub fn AudioDevice.dup(d: AudioDevice) -> AudioDevice {
+    AudioDevice {
+        id: d.id.clone()
+        guid: d.guid
+        name: d.name.clone()
+        flow: d.flow
+        state: d.state
+        sample_rate: d.sample_rate
+        channels: d.channels
+        mix_format: d.mix_format
+        is_default: d.is_default
+        coreaudio_id: d.coreaudio_id
+        uid: d.uid.clone()
+    }
+}
+
+/// `IMMDevice::GetId` helper writing a NUL-terminated UTF-16LE endpoint ID into guest memory.
+pub fn AudioDevice.write_id_guest(
+    d: AudioDevice,
+    dst_va: u64,
+    cap_units: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if dst_va == 0 { return win32_abi_core.E_POINTER }
+    try {
+        let _ = win32_rt_base.write_wstr_u16(dst_va, cap_units, d.id)?
+        win32_abi_core.S_OK
+    } catch {
+        win32_rt_base.StringError.InsufficientBuffer { .. } => win32_abi_core.E_INVALIDARG
+        err => win32_abi_core.hresult_from_win32(err.win32_code())
+    }
+}
+
+/// `IMMDevice` interface query check.
+pub fn AudioDevice.supports_interface(iid: port_bytes.Guid) -> bool {
+    iid == IID_IUnknown || iid == IID_IMMDevice || iid == IID_IMMEndpoint
+}
+
+// ---------------------------------------------------------------------------
+// AudioDeviceEnumerator (`IMMDeviceEnumerator`)
+// ---------------------------------------------------------------------------
+
+/// Owned endpoint enumerator holding cached render and capture endpoint descriptors.
+pub struct AudioDeviceEnumerator {
+    priv default_render: AudioDevice
+    priv devices: Vec<AudioDevice>
+    priv default_render_idx: u64
+    priv default_capture_idx: Option<u64>
+}
+
+priv fn opt_or_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match a {
+        .Some(v) => .Some(v)
+        .None => b
+    }
+}
+
+priv fn populate_enumerator_from_host(mut e: AudioDeviceEnumerator) needs { CoreAudioSys } {
+    let host_devs = enumerate_devices()
+    let list: Vec<AudioDevice> = Vec.new()
+    let def_r: Option<u64> = .None
+    let first_r: Option<u64> = .None
+    let def_c: Option<u64> = .None
+    let first_c: Option<u64> = .None
+    for i in 0u64..host_devs.len() {
+        let hd = host_devs[i]
+        if hd.is_output {
+            let idx = list.len()
+            let dev = AudioDevice.from_host_info(hd, DATA_FLOW_RENDER)
+            if first_r is .None { first_r = .Some(idx) }
+            if dev.is_default { def_r = .Some(idx) }
+            list.push(move dev)
+        }
+        if hd.is_input {
+            let idx = list.len()
+            let cap_hd = if hd.is_output {
+                match device_input_info(hd.device_id) {
+                    .Some((in_sr, in_ch)) => HostDeviceInfo {
+                        device_id: hd.device_id
+                        uid: hd.uid.clone()
+                        name: hd.name.clone()
+                        is_output: hd.is_output
+                        is_input: hd.is_input
+                        is_default: hd.is_default
+                        is_default_output: hd.is_default_output
+                        is_default_input: hd.is_default_input
+                        sample_rate: in_sr
+                        channels: in_ch
+                    }
+                    .None => HostDeviceInfo {
+                        device_id: hd.device_id
+                        uid: hd.uid.clone()
+                        name: hd.name.clone()
+                        is_output: hd.is_output
+                        is_input: hd.is_input
+                        is_default: hd.is_default
+                        is_default_output: hd.is_default_output
+                        is_default_input: hd.is_default_input
+                        sample_rate: hd.sample_rate
+                        channels: hd.channels
+                    }
+                }
+            } else {
+                HostDeviceInfo {
+                    device_id: hd.device_id
+                    uid: hd.uid.clone()
+                    name: hd.name.clone()
+                    is_output: hd.is_output
+                    is_input: hd.is_input
+                    is_default: hd.is_default
+                    is_default_output: hd.is_default_output
+                    is_default_input: hd.is_default_input
+                    sample_rate: hd.sample_rate
+                    channels: hd.channels
+                }
+            }
+            let dev = AudioDevice.from_host_info(cap_hd, DATA_FLOW_CAPTURE)
+            if first_c is .None { first_c = .Some(idx) }
+            if dev.is_default { def_c = .Some(idx) }
+            list.push(move dev)
+        }
+    }
+    let chosen_r = opt_or_u64(def_r, first_r)
+    let r_idx: u64 = match chosen_r {
+        .Some(idx) => idx
+        .None => {
+            let info = default_device_info()
+            let fallback = AudioDevice.from_info(info, DATA_FLOW_RENDER, "default-render-output")
+            let idx = list.len()
+            list.push(move fallback)
+            idx
+        }
+    }
+    let chosen_c = opt_or_u64(def_c, first_c)
+    for i in 0u64..list.len() {
+        if list[i].flow == DATA_FLOW_RENDER {
+            list[i].is_default = i == r_idx
+        } else if list[i].flow == DATA_FLOW_CAPTURE {
+            list[i].is_default = chosen_c is .Some(ci) && ci == i
+        }
+    }
+    e.default_render = list[r_idx].dup()
+    e.default_render_idx = r_idx
+    e.default_capture_idx = chosen_c
+    e.devices = move list
+}
+
+/// Construct an enumerator populated from read-only CoreAudio HAL device queries
+/// (render + read-only capture metadata; zero microphone stream is opened).
+pub fn AudioDeviceEnumerator.new_from_host() -> AudioDeviceEnumerator needs { CoreAudioSys } {
+    let e = AudioDeviceEnumerator.new_default()
+    populate_enumerator_from_host(mut e)
+    e
+}
+
+/// Construct a deterministic enumerator with the standard 48 kHz stereo default device.
+pub fn AudioDeviceEnumerator.new_default() -> AudioDeviceEnumerator {
+    AudioDeviceEnumerator.new_headless(DEFAULT_SAMPLE_RATE, DEFAULT_CHANNELS, DEFAULT_DEVICE_NAME)
+}
+
+/// Construct a deterministic render-only enumerator for headless tests without touching CoreAudio.
+pub fn AudioDeviceEnumerator.new_headless(
+    sample_rate: u32,
+    channels: u32,
+    name: str,
+) -> AudioDeviceEnumerator {
+    let info = DeviceInfo { sample_rate, channels, name: name.clone() }
+    let render = AudioDevice.from_info(info, DATA_FLOW_RENDER, "default-render-output")
+    let list: Vec<AudioDevice> = Vec.new()
+    list.push(render.dup())
+    AudioDeviceEnumerator {
+        default_render: move render
+        devices: move list
+        default_render_idx: 0u64
+        default_capture_idx: .None
+    }
+}
+
+/// Construct a deterministic headless enumerator with both a default render and capture endpoint.
+pub fn AudioDeviceEnumerator.new_headless_with_capture(
+    render_rate: u32,
+    render_channels: u32,
+    render_name: str,
+    capture_rate: u32,
+    capture_channels: u32,
+    capture_name: str,
+) -> AudioDeviceEnumerator {
+    let e = AudioDeviceEnumerator.new_headless(render_rate, render_channels, render_name)
+    let cap_info = DeviceInfo { sample_rate: capture_rate, channels: capture_channels, name: capture_name.clone() }
+    let cap = AudioDevice.from_info(cap_info, DATA_FLOW_CAPTURE, "default-capture-input")
+    let _ = e.add_device(cap)
+    e
+}
+
+/// Total number of endpoints currently tracked (all flows and states).
+pub fn AudioDeviceEnumerator.device_count(e: AudioDeviceEnumerator) -> u64 {
+    e.devices.len()
+}
+
+/// Append a device endpoint (updating default indices if it is the first of its flow
+/// or explicitly marked `is_default`). Returns the inserted index.
+pub fn AudioDeviceEnumerator.add_device(mut e: AudioDeviceEnumerator, dev: AudioDevice) -> u64 {
+    let idx = e.devices.len()
+    let flow = dev.flow
+    let want_def = dev.is_default
+    e.devices.push(dev.dup())
+    if flow == DATA_FLOW_RENDER && (want_def || e.default_render_idx >= e.devices.len()) {
+        for i in 0u64..e.devices.len() {
+            if e.devices[i].flow == DATA_FLOW_RENDER {
+                e.devices[i].is_default = i == idx
+            }
+        }
+        e.default_render_idx = idx
+        e.default_render = e.devices[idx].dup()
+    } else if flow == DATA_FLOW_CAPTURE && (want_def || (e.default_capture_idx is .None)) {
+        for i in 0u64..e.devices.len() {
+            if e.devices[i].flow == DATA_FLOW_CAPTURE {
+                e.devices[i].is_default = i == idx
+            }
+        }
+        e.default_capture_idx = .Some(idx)
+    }
+    idx
+}
+
+/// Remove an endpoint by ASCII case-insensitive ID. Returns `true` if removed.
+pub fn AudioDeviceEnumerator.remove_device_by_id(mut e: AudioDeviceEnumerator, id: str) -> bool {
+    let found: Option<u64> = .None
+    for i in 0u64..e.devices.len() {
+        if std.text.eq_ignore_ascii_case(e.devices[i].id, id) {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(rm_idx) = found else { return false }
+    let kept: Vec<AudioDevice> = Vec.with_capacity(e.devices.len())
+    let new_r: Option<u64> = .None
+    let first_r: Option<u64> = .None
+    let new_c: Option<u64> = .None
+    let first_c: Option<u64> = .None
+    for i in 0u64..e.devices.len() {
+        if i == rm_idx { continue }
+        let d = e.devices[i].dup()
+        let ni = kept.len()
+        if d.flow == DATA_FLOW_RENDER {
+            if first_r is .None { first_r = .Some(ni) }
+            if d.is_default { new_r = .Some(ni) }
+        } else if d.flow == DATA_FLOW_CAPTURE {
+            if first_c is .None { first_c = .Some(ni) }
+            if d.is_default { new_c = .Some(ni) }
+        }
+        kept.push(move d)
+    }
+    e.devices = move kept
+    if opt_or_u64(new_r, first_r) is .Some(ri) {
+        e.default_render_idx = ri
+        e.devices[ri].is_default = true
+        e.default_render = e.devices[ri].dup()
+    } else {
+        e.default_render_idx = std.u64.MAX
+    }
+    e.default_capture_idx = opt_or_u64(new_c, first_c)
+    if e.default_capture_idx is .Some(ci) {
+        e.devices[ci].is_default = true
+    }
+    true
+}
+
+/// Set the default endpoint for `flow` (`DATA_FLOW_RENDER` or `DATA_FLOW_CAPTURE`).
+pub fn AudioDeviceEnumerator.set_default_endpoint(
+    mut e: AudioDeviceEnumerator,
+    flow: u32,
+    id: str,
+) -> bool {
+    let target: Option<u64> = .None
+    for i in 0u64..e.devices.len() {
+        if e.devices[i].flow == flow && std.text.eq_ignore_ascii_case(e.devices[i].id, id) {
+            target = .Some(i)
+            break
+        }
+    }
+    let .Some(ti) = target else { return false }
+    for i in 0u64..e.devices.len() {
+        if e.devices[i].flow == flow {
+            e.devices[i].is_default = i == ti
+        }
+    }
+    if flow == DATA_FLOW_RENDER {
+        e.default_render_idx = ti
+        e.default_render = e.devices[ti].dup()
+        true
+    } else if flow == DATA_FLOW_CAPTURE {
+        e.default_capture_idx = .Some(ti)
+        true
+    } else {
+        false
+    }
+}
+
+/// Refresh cached endpoints from read-only CoreAudio HAL device queries.
+pub fn AudioDeviceEnumerator.refresh(mut e: AudioDeviceEnumerator) needs { CoreAudioSys } {
+    populate_enumerator_from_host(mut e)
+}
+
+/// `IMMDeviceEnumerator` interface query check.
+pub fn AudioDeviceEnumerator.supports_interface(iid: port_bytes.Guid) -> bool {
+    iid == IID_IUnknown || iid == IID_IMMDeviceEnumerator
+}
+
+/// `IMMDeviceEnumerator::GetDefaultAudioEndpoint(dataFlow, role)`.
+pub fn AudioDeviceEnumerator.get_default_audio_endpoint(
+    e: AudioDeviceEnumerator,
+    data_flow: u32,
+    role: u32,
+) -> AudioDevice fails { win32_abi_core.HResult } {
+    if data_flow != DATA_FLOW_RENDER && data_flow != DATA_FLOW_CAPTURE {
+        fail hr_err(win32_abi_core.E_INVALIDARG)
+    }
+    if role > ROLE_COMMUNICATIONS {
+        fail hr_err(win32_abi_core.E_INVALIDARG)
+    }
+    if data_flow == DATA_FLOW_CAPTURE {
+        let .Some(ci) = e.default_capture_idx else { fail hr_err(E_NOTFOUND) }
+        if ci >= e.devices.len() || e.devices[ci].state != DEVICE_STATE_ACTIVE {
+            fail hr_err(E_NOTFOUND)
+        }
+        return e.devices[ci].dup()
+    }
+    if e.default_render_idx >= e.devices.len() || e.devices[e.default_render_idx].state != DEVICE_STATE_ACTIVE {
+        fail hr_err(E_NOTFOUND)
+    }
+    e.devices[e.default_render_idx].dup()
+}
+
+/// `IMMDeviceEnumerator::EnumAudioEndpoints(dataFlow, dwStateMask)`.
+pub fn AudioDeviceEnumerator.enum_audio_endpoints(
+    e: AudioDeviceEnumerator,
+    data_flow: u32,
+    state_mask: u32,
+) -> Vec<AudioDevice> fails { win32_abi_core.HResult } {
+    if data_flow > DATA_FLOW_ALL {
+        fail hr_err(win32_abi_core.E_INVALIDARG)
+    }
+    if (state_mask & (std.u32.MAX ^ DEVICE_STATEMASK_ALL)) != 0 {
+        fail hr_err(win32_abi_core.E_INVALIDARG)
+    }
+    let out: Vec<AudioDevice> = Vec.new()
+    for i in 0u64..e.devices.len() {
+        let d = e.devices[i]
+        let flow_ok = data_flow == DATA_FLOW_ALL || d.flow == data_flow
+        if flow_ok && (state_mask & d.state) != 0u32 {
+            out.push(d.dup())
+        }
+    }
+    out
+}
+
+/// `IMMDeviceEnumerator::GetDevice(pwstrId)` (case-insensitive ASCII lookup).
+pub fn AudioDeviceEnumerator.get_device(
+    e: AudioDeviceEnumerator,
+    id: str,
+) -> AudioDevice fails { win32_abi_core.HResult } {
+    for i in 0u64..e.devices.len() {
+        if std.text.eq_ignore_ascii_case(id, e.devices[i].id) {
+            return e.devices[i].dup()
+        }
+    }
+    fail hr_err(E_NOTFOUND)
+}
+
+/// `IMMDeviceEnumerator::GetDevice` reading a NUL-terminated UTF-16LE ID from guest VA.
+pub fn AudioDeviceEnumerator.get_device_guest(
+    e: AudioDeviceEnumerator,
+    id_va: u64,
+) -> AudioDevice needs { port_guest_mem.GuestMemSys } fails { win32_abi_core.HResult } {
+    if id_va == 0 {
+        fail hr_err(win32_abi_core.E_POINTER)
+    }
+    let id = try {
+        win32_rt_base.read_wstr_u16(id_va, MAX_ENDPOINT_ID_UNITS)?
+    } catch {
+        _ => fail hr_err(E_NOTFOUND)
+    }
+    e.get_device(id)?
+}

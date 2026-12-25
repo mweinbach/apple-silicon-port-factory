@@ -167,6 +167,15 @@ pub struct StreamPosition {
     pub underruns: u64
 }
 
+/// Atomic capture counter snapshot from the C11 CoreAudio shim.
+@derive(Copy, Eq, Show)
+pub struct CaptureStats {
+    /// Cumulative captured frames published into the SPSC ring since open or last `reset`.
+    pub frames_captured: u64
+    /// Cumulative captured frames dropped due to SPSC ring overflow or render-slice errors.
+    pub frames_dropped: u64
+}
+
 /// Atomic gain and mute snapshot from the C11 CoreAudio shim.
 @derive(Copy, Show)
 pub struct StreamVolume {
@@ -243,6 +252,12 @@ pub shareable extern service CoreAudioSys {
         mut out_channels: u32,
     ) -> i32 = "aspf_ca_device_info"
 
+    fn device_input_info(
+        device_id: u32,
+        mut out_sample_rate: u32,
+        mut out_channels: u32,
+    ) -> i32 = "aspf_ca_device_input_info"
+
     fn stream_open(
         sample_rate: u32,
         channels: u32,
@@ -259,6 +274,43 @@ pub shareable extern service CoreAudioSys {
         headless: u32,
         mut out_err: i32,
     ) -> u64 = "aspf_ca_stream_open_device"
+
+    fn stream_open_capture(
+        sample_rate: u32,
+        channels: u32,
+        capacity_frames: u32,
+        headless: u32,
+        mut out_err: i32,
+    ) -> u64 = "aspf_ca_stream_open_capture"
+
+    fn stream_open_capture_device(
+        device_id: u32,
+        sample_rate: u32,
+        channels: u32,
+        capacity_frames: u32,
+        headless: u32,
+        mut out_err: i32,
+    ) -> u64 = "aspf_ca_stream_open_capture_device"
+
+    fn stream_read_f32(
+        handle: u64,
+        @ptr mut out_interleaved: [f32],
+        frames: u32,
+        mut out_read: u32,
+    ) -> i32 = "aspf_ca_stream_read_f32"
+
+    fn stream_push_capture_headless_f32(
+        handle: u64,
+        @ptr interleaved: [f32],
+        frames: u32,
+        mut out_written: u32,
+    ) -> i32 = "aspf_ca_stream_push_capture_headless_f32"
+
+    fn stream_get_capture_stats(
+        handle: u64,
+        mut out_frames_captured: u64,
+        mut out_frames_dropped: u64,
+    ) -> i32 = "aspf_ca_stream_get_capture_stats"
 
     fn hotplug_enable(enable: u32) -> i32 = "aspf_ca_hotplug_enable"
     fn poll_event(
@@ -338,6 +390,7 @@ pub struct CaStream {
     pub channels: u32
     pub capacity_frames: u32
     pub headless: bool
+    pub is_capture: bool = false
 }
 
 /// Package-internal empty (closed) `CaStream` placeholder (`raw == 0`).
@@ -554,6 +607,111 @@ pub fn CaStream.create_for_device(
         fail map_ca_error(cap_rc)
     }
     CaStream { raw, sample_rate, channels, capacity_frames: cap, headless }
+}
+
+/// Open a CoreAudio capture stream on the system default input device (or a
+/// deterministic `headless` capture ring with zero microphone access).
+/// `capacity_frames` is rounded up to a power of two by the C11 shim.
+pub fn CaStream.create_capture(
+    sample_rate: u32,
+    channels: u32,
+    capacity_frames: u32,
+    headless: bool,
+) -> CaStream needs { CoreAudioSys } fails { CaError } {
+    CaStream.create_capture_for_device(0u32, sample_rate, channels, capacity_frames, headless)?
+}
+
+/// Open a CoreAudio capture stream bound to a specific CoreAudio `device_id`
+/// (`0` selects the system default input device). When `headless` is `true`,
+/// only the lock-free SPSC ring is allocated (zero TCC microphone prompt).
+pub fn CaStream.create_capture_for_device(
+    device_id: u32,
+    sample_rate: u32,
+    channels: u32,
+    capacity_frames: u32,
+    headless: bool,
+) -> CaStream needs { CoreAudioSys } fails { CaError } {
+    if sample_rate < MIN_SAMPLE_RATE || sample_rate > MAX_SAMPLE_RATE
+        || channels < MIN_CHANNELS || channels > MAX_CHANNELS
+        || capacity_frames == 0
+    {
+        fail .InvalidArgument
+    }
+    let err: i32 = CA_OK
+    let raw = CoreAudioSys.stream_open_capture_device(
+        device_id,
+        sample_rate,
+        channels,
+        capacity_frames,
+        if headless { 1u32 } else { 0u32 },
+        mut err,
+    )
+    if raw == 0 {
+        fail map_ca_error(err)
+    }
+    let cap: u32 = 0
+    let cap_rc = CoreAudioSys.stream_get_capacity(raw, mut cap)
+    if cap_rc != CA_OK || cap == 0 {
+        CoreAudioSys.stream_destroy(raw)
+        fail map_ca_error(cap_rc)
+    }
+    CaStream { raw, sample_rate, channels, capacity_frames: cap, headless, is_capture: true }
+}
+
+/// Drain up to `frames` interleaved `f32` frames from a capture stream's lock-free
+/// SPSC ring. Returns the exact frame count read; any trailing frames on underflow
+/// are zero-filled by the C11 shim.
+pub fn CaStream.read_f32(
+    s: CaStream,
+    mut out_interleaved: [f32],
+    frames: u32,
+) -> u32 needs { CoreAudioSys } fails { CaError } {
+    if s.raw == 0 { fail .StreamClosed }
+    if frames == 0 { return 0 }
+    let needed = checked_sample_count(frames, s.channels)?
+    if out_interleaved.len() < needed { fail .BufferTooSmall }
+    let got: u32 = 0
+    check_ca_rc(CoreAudioSys.stream_read_f32(s.raw, mut out_interleaved, frames, mut got))?
+    got
+}
+
+/// Deterministically push up to `frames` interleaved `f32` frames into a started
+/// `headless` capture stream (exercising the RT push, overflow counter, and atomic
+/// `event_slot_va` signal path). Returns the exact frame count written.
+pub fn CaStream.push_capture_headless_f32(
+    s: CaStream,
+    interleaved: [f32],
+    frames: u32,
+) -> u32 needs { CoreAudioSys } fails { CaError } {
+    if s.raw == 0 { fail .StreamClosed }
+    if frames == 0 { return 0 }
+    let needed = checked_sample_count(frames, s.channels)?
+    if interleaved.len() < needed { fail .BufferTooSmall }
+    let written: u32 = 0
+    check_ca_rc(CoreAudioSys.stream_push_capture_headless_f32(s.raw, interleaved, frames, mut written))?
+    written
+}
+
+/// Snapshot cumulative captured and overflow-dropped frame counts for a capture stream.
+pub fn CaStream.capture_stats(s: CaStream) -> CaptureStats needs { CoreAudioSys } fails { CaError } {
+    if s.raw == 0 { fail .StreamClosed }
+    let captured: u64 = 0
+    let dropped: u64 = 0
+    check_ca_rc(CoreAudioSys.stream_get_capture_stats(s.raw, mut captured, mut dropped))?
+    CaptureStats { frames_captured: captured, frames_dropped: dropped }
+}
+
+/// Query read-only input-scope `(sample_rate, channels)` for `device_id` (`0` = default input).
+/// Never opens capture hardware (zero TCC microphone prompt).
+pub fn device_input_info(device_id: u32) -> Option<(u32, u32)> needs { CoreAudioSys } {
+    let sr: u32 = DEFAULT_SAMPLE_RATE
+    let ch: u32 = 0u32
+    let rc = CoreAudioSys.device_input_info(device_id, mut sr, mut ch)
+    if rc != CA_OK || ch < MIN_CHANNELS || ch > MAX_CHANNELS {
+        return .None
+    }
+    let safe_sr = if sr < MIN_SAMPLE_RATE || sr > MAX_SAMPLE_RATE { DEFAULT_SAMPLE_RATE } else { sr }
+    .Some((safe_sr, ch))
 }
 
 /// Set linear per-channel gain (clamped to `[0.0, 1.0]`, rejects `NaN`).

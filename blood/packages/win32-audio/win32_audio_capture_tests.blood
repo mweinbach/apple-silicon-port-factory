@@ -1,0 +1,359 @@
+/// Clean-room MIT/Apache-2.0 strictly headless deterministic capture tests for
+/// `win32_audio`. No live input AudioUnit is ever opened or started here, so
+/// zero TCC microphone permission prompts can fire under CI or headless runs.
+namespace win32_audio
+
+priv fn make_capture_device(rate: u32, ch: u32, uid: str) -> AudioDevice {
+    AudioDevice.from_info(
+        DeviceInfo { sample_rate: rate, channels: ch, name: "Headless Mic" },
+        DATA_FLOW_CAPTURE,
+        uid,
+    )
+}
+
+test "capture stream lifecycle validation direction guards and stale handles" {
+    provide { CoreAudioSys } {
+        // Invalid parameter rejection.
+        assert (try CaStream.create_capture(0u32, 2u32, 64u32, true)) is .Err(.InvalidArgument)
+        assert (try CaStream.create_capture(999_999u32, 2u32, 64u32, true)) is .Err(.InvalidArgument)
+        assert (try CaStream.create_capture(48_000u32, 0u32, 64u32, true)) is .Err(.InvalidArgument)
+        assert (try CaStream.create_capture(48_000u32, 33u32, 64u32, true)) is .Err(.InvalidArgument)
+        assert (try CaStream.create_capture(48_000u32, 2u32, 0u32, true)) is .Err(.InvalidArgument)
+        assert (try CaStream.create_capture(48_000u32, 2u32, MAX_RING_FRAMES + 1u32, true)) is .Err(.Overflow)
+
+        // Open headless capture stream; capacity rounds up to power of two.
+        let .Ok(cs) = (try CaStream.create_capture(48_000u32, 2u32, 300u32, true)) else {
+            assert false
+            return
+        }
+        assert cs.is_open() && cs.is_capture && cs.headless
+        assert cs.sample_rate == 48_000u32 && cs.channels == 2u32
+        assert cs.capacity_frames == 512u32
+        let raw_h = cs.raw_handle()
+        assert raw_h != 0u64
+        assert (try cs.padding()) == .Ok(0u32)
+        assert (try cs.available()) == .Ok(512u32)
+        assert (try cs.capture_stats()) == .Ok(CaptureStats { frames_captured: 0u64, frames_dropped: 0u64 })
+
+        let frame2: [f32; 4] = [0.25f32, -0.25f32, 0.5f32, -0.5f32]
+        let out2: [f32; 4] = [0.0f32; 4]
+
+        // Headless capture push requires start(); render APIs reject capture streams.
+        assert (try cs.push_capture_headless_f32(frame2, 2u32)) is .Err(.NotStarted)
+        assert (try cs.write_f32(frame2, 2u32)) is .Err(.InvalidState)
+        assert (try cs.write_silence(2u32)) is .Err(.InvalidState)
+        assert (try cs.pull_headless_f32(mut out2, 2u32)) is .Err(.InvalidState)
+
+        // Start, double-start guard, reset-while-started guard.
+        assert (try cs.start()) is .Ok(())
+        assert (try cs.start()) is .Err(.NotStopped)
+        assert (try cs.reset()) is .Err(.NotStopped)
+
+        assert (try cs.push_capture_headless_f32(frame2, 2u32)) == .Ok(2u32)
+        assert (try cs.padding()) == .Ok(2u32)
+
+        // Stop is idempotent and preserves queued frames until drained or reset.
+        assert (try cs.stop()) is .Ok(())
+        assert (try cs.stop()) is .Ok(())
+        assert (try cs.push_capture_headless_f32(frame2, 2u32)) is .Err(.NotStarted)
+        assert (try cs.read_f32(mut out2, 1u32)) == .Ok(1u32)
+        assert approx_eq(out2[0], 0.25f32, 1e-6f32) && approx_eq(out2[1], -0.25f32, 1e-6f32)
+        assert (try cs.padding()) == .Ok(1u32)
+
+        // Reset clears remaining frames and cumulative stats.
+        assert (try cs.reset()) is .Ok(())
+        assert (try cs.padding()) == .Ok(0u32)
+        assert (try cs.capture_stats()) == .Ok(CaptureStats { frames_captured: 0u64, frames_dropped: 0u64 })
+        assert (try cs.position()) == .Ok(StreamPosition { frames_played: 0u64, underruns: 0u64 })
+
+        // Render streams reject capture APIs.
+        let .Ok(rs) = (try CaStream.create(48_000u32, 2u32, 64u32, true)) else {
+            assert false
+            return
+        }
+        assert !rs.is_capture
+        assert (try rs.read_f32(mut out2, 1u32)) is .Err(.InvalidState)
+        assert (try rs.push_capture_headless_f32(frame2, 1u32)) is .Err(.InvalidState)
+        assert (try rs.capture_stats()) is .Err(.InvalidState)
+        rs.destroy()
+
+        // Null pointer rejection on direct C ABI and stale generational handle after destroy.
+        let dummy_read: u32 = 0u32
+        let empty_f32: [f32; 1] = [0.0f32]
+        assert CoreAudioSys.stream_read_f32(raw_h, mut empty_f32, 0u32, mut dummy_read) == CA_OK
+        assert dummy_read == 0u32
+
+        cs.destroy()
+        assert !cs.is_open()
+        cs.destroy() // idempotent
+        assert (try cs.read_f32(mut out2, 1u32)) is .Err(.StreamClosed)
+        assert (try cs.capture_stats()) is .Err(.StreamClosed)
+        assert CoreAudioSys.stream_read_f32(raw_h, mut empty_f32, 0u32, mut dummy_read) == CA_ERR_INVALID_HANDLE
+        let fc: u64 = 0u64
+        let fd: u64 = 0u64
+        assert CoreAudioSys.stream_get_capture_stats(raw_h, mut fc, mut fd) == CA_ERR_INVALID_HANDLE
+    }
+}
+
+test "capture spsc ring wrap overflow underflow and buffer bounds" {
+    provide { CoreAudioSys } {
+        // Headless create_capture_for_device ignores device_id (zero hardware access).
+        let .Ok(cs) = (try CaStream.create_capture_for_device(0xFFFF_FFFEu32, 48_000u32, 2u32, 3u32, true)) else {
+            assert false
+            return
+        }
+        assert cs.capacity_frames == 4u32
+        assert (try cs.start()) is .Ok(())
+
+        // Zero-frame operations and undersized slices.
+        let tiny: [f32; 2] = [1.0f32, 2.0f32]
+        assert (try cs.push_capture_headless_f32(tiny, 0u32)) == .Ok(0u32)
+        assert (try cs.push_capture_headless_f32(tiny, 2u32)) is .Err(.BufferTooSmall)
+        assert (try cs.read_f32(mut tiny, 0u32)) == .Ok(0u32)
+        assert (try cs.read_f32(mut tiny, 2u32)) is .Err(.BufferTooSmall)
+
+        // Write 3 frames into cap-4 ring, read 2, then wrap-write 3 to fill exactly.
+        let a: [f32; 6] = [0.1f32, 0.2f32, 0.3f32, 0.4f32, 0.5f32, 0.6f32]
+        assert (try cs.push_capture_headless_f32(a, 3u32)) == .Ok(3u32)
+        let r2: [f32; 4] = [9.0f32; 4]
+        assert (try cs.read_f32(mut r2, 2u32)) == .Ok(2u32)
+        assert approx_eq(r2[0], 0.1f32, 1e-6f32) && approx_eq(r2[3], 0.4f32, 1e-6f32)
+
+        let b: [f32; 8] = [0.7f32, 0.8f32, -0.1f32, -0.2f32, -0.3f32, -0.4f32, 0.9f32, 0.9f32]
+        // Only 3 free frames remain -> 3 written, 1 dropped.
+        assert (try cs.push_capture_headless_f32(b, 4u32)) == .Ok(3u32)
+        assert (try cs.padding()) == .Ok(4u32)
+        assert (try cs.available()) == .Ok(0u32)
+
+        // Pushing while completely full drops all frames without overwriting unread slots.
+        assert (try cs.push_capture_headless_f32(a, 3u32)) == .Ok(0u32)
+        let .Ok(st) = (try cs.capture_stats()) else { assert false; return }
+        assert st.frames_captured == 6u64 && st.frames_dropped == 4u64
+        let .Ok(pos) = (try cs.position()) else { assert false; return }
+        assert pos.frames_played == 6u64 && pos.underruns == 4u64
+
+        // Underflow read: request 6 frames when 4 queued -> returns 4, tail zero-filled.
+        let r6: [f32; 12] = [7.0f32; 12]
+        assert (try cs.read_f32(mut r6, 6u32)) == .Ok(4u32)
+        assert approx_eq(r6[0], 0.5f32, 1e-6f32) && approx_eq(r6[1], 0.6f32, 1e-6f32)
+        assert approx_eq(r6[2], 0.7f32, 1e-6f32) && approx_eq(r6[3], 0.8f32, 1e-6f32)
+        assert approx_eq(r6[4], -0.1f32, 1e-6f32) && approx_eq(r6[5], -0.2f32, 1e-6f32)
+        assert approx_eq(r6[6], -0.3f32, 1e-6f32) && approx_eq(r6[7], -0.4f32, 1e-6f32)
+        assert r6[8] == 0.0f32 && r6[9] == 0.0f32 && r6[10] == 0.0f32 && r6[11] == 0.0f32
+        assert (try cs.padding()) == .Ok(0u32)
+
+        // Reading from an empty ring returns 0 and zeroes output.
+        let r1: [f32; 2] = [5.0f32, -5.0f32]
+        assert (try cs.read_f32(mut r1, 1u32)) == .Ok(0u32)
+        assert r1[0] == 0.0f32 && r1[1] == 0.0f32
+
+        cs.destroy()
+    }
+}
+
+test "capture stream atomic event slot preserves waiter and pulse gen bits" {
+    provide { CoreAudioSys, port_guest_mem.GuestMemSys } {
+        let (page, sz) = alloc_page()
+        let slot_va = page + 16u64 // 4-byte aligned
+        let .Ok(cs) = (try CaStream.create_capture(48_000u32, 1u32, 2u32, true)) else {
+            free_page(page, sz)
+            assert false
+            return
+        }
+        assert (try cs.set_event_slot(slot_va + 1u64)) is .Err(.InvalidArgument)
+        assert (try cs.set_event_slot(slot_va)) is .Ok(())
+        assert (try cs.start()) is .Ok(())
+
+        // Seed WAITERS (0x0010), PULSE_GEN (0x0005 << 16), and AUTO_PULSE (0x0002).
+        let seed: u32 = 0x0005_0012u32
+        assert (try port_guest_mem.wr_u32(slot_va, seed)) is .Ok(())
+        let samples: [f32; 2] = [0.25f32, 0.5f32]
+        assert (try cs.push_capture_headless_f32(samples, 0u32)) == .Ok(0u32)
+        assert (try port_guest_mem.rd_u32(slot_va)) == .Ok(seed)
+
+        // Push 2 frames -> bit 0 set, AUTO_PULSE cleared, upper bits preserved.
+        assert (try cs.push_capture_headless_f32(samples, 2u32)) == .Ok(2u32)
+        assert (try port_guest_mem.rd_u32(slot_va)) == .Ok(0x0005_0011u32)
+
+        // Ring is now full; pushing 2 more drops all and does not re-signal.
+        assert (try port_guest_mem.wr_u32(slot_va, 0x0005_0010u32)) is .Ok(())
+        assert (try cs.push_capture_headless_f32(samples, 2u32)) == .Ok(0u32)
+        assert (try port_guest_mem.rd_u32(slot_va)) == .Ok(0x0005_0010u32)
+
+        cs.destroy()
+        free_page(page, sz)
+    }
+}
+
+test "headless capture client push compatibility and error paths" {
+    provide { CoreAudioSys, port_guest_mem.GuestMemSys } {
+        let nil = port_bytes.Guid.nil()
+        let (page, sz) = alloc_page()
+        let ev_va = page + 8u64
+        assert (try port_guest_mem.wr_u32(ev_va, 0u32)) is .Ok(())
+
+        // Read-only host enumeration & input info probe never open input AudioUnits.
+        let _ = enumerate_devices()
+        let _ = device_input_info(0u32)
+        assert device_input_info(0xFFFF_FFFEu32) is .None
+        let _ = AudioDeviceEnumerator.new_from_host()
+
+        let st = AudioState.new_headless()
+        let cap_dev = make_capture_device(48_000u32, 2u32, "hl-mic-1")
+        let _ = st.enumerator.add_device(cap_dev)
+        let hc = must_ok_u64(try st.create_client(cap_dev))
+        let mix = WaveFormat.float_mix(48_000u32, 2u16, default_channel_mask(2u16))
+        assert st.client_initialize(hc, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 100_000, 0, mix, nil)
+            == win32_abi_core.S_OK
+        // Pure headless eCapture opens no underlying CaStream.
+        assert match st.get_client(hc) { .Some(c) => c.stream_handle() == 0u64 && c.is_capture(), .None => false }
+        assert st.client_start(hc) == AUDCLNT_E_EVENTHANDLE_NOT_SET
+        assert st.client_set_event_handle(hc, ev_va) == win32_abi_core.S_OK
+        assert st.client_start(hc) == win32_abi_core.S_OK
+
+        // Push 2 frames and verify pump_headless skips capture clients.
+        let blk: [f32; 4] = [0.25f32, -0.5f32, 0.75f32, -0.25f32]
+        assert st.client_push_capture_f32(hc, blk, 2u32) == 2u32
+        assert (try port_guest_mem.rd_u32(ev_va)) == .Ok(1u32)
+        assert !st.pump_headless(4u32)
+        assert must_ok_u32(try st.client_capture_next_packet_size(hc)) == 2u32
+
+        // GetBuffer + ReleaseBuffer(0) preserves packet; double GetBuffer fails OUT_OF_ORDER.
+        let .Ok(p1) = (try st.client_capture_get_buffer(hc)) else { assert false; return }
+        assert p1.hresult == win32_abi_core.S_OK && p1.frames == 2u32 && p1.flags == 0u32
+        assert p1.device_position == 0u64
+        must_err_hr(try st.client_capture_get_buffer(hc), AUDCLNT_E_OUT_OF_ORDER)
+        assert st.client_capture_release_buffer(hc, 1u32) == AUDCLNT_E_INVALID_SIZE
+        assert st.client_capture_release_buffer(hc, 0u32) == win32_abi_core.S_OK
+
+        let .Ok(p2) = (try st.client_capture_get_buffer(hc)) else { assert false; return }
+        assert p2.hresult == win32_abi_core.S_OK && p2.frames == 2u32
+        assert approx_eq((try port_guest_mem.rd_f32(p2.data_va)).ok() ?? 0.0f32, 0.25f32, 1e-6f32)
+        assert approx_eq((try port_guest_mem.rd_f32(p2.data_va + 4u64)).ok() ?? 0.0f32, -0.5f32, 1e-6f32)
+        assert st.client_capture_release_buffer(hc, 2u32) == win32_abi_core.S_OK
+        assert st.client_capture_release_buffer(hc, 0u32) == win32_abi_core.S_OK
+        assert st.client_capture_release_buffer(hc, 1u32) == AUDCLNT_E_OUT_OF_ORDER
+
+        // Silence packet carries AUDCLNT_BUFFERFLAGS_SILENT.
+        let zblk: [f32; 4] = [0.0f32; 4]
+        assert st.client_push_capture_f32(hc, zblk, 2u32) == 2u32
+        let .Ok(ps) = (try st.client_capture_get_buffer(hc)) else { assert false; return }
+        assert ps.hresult == win32_abi_core.S_OK && (ps.flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0u32
+        assert ps.device_position == 2u64
+        assert st.client_capture_release_buffer(hc, 2u32) == win32_abi_core.S_OK
+
+        // Wrong-endpoint-type guards on render vs capture.
+        must_err_hr(try st.client_get_buffer(hc, 1u32), AUDCLNT_E_WRONG_ENDPOINT_TYPE)
+        assert st.client_release_buffer(hc, 0u32, 0u32) == AUDCLNT_E_WRONG_ENDPOINT_TYPE
+        let hr_ren = must_ok_u64(try st.create_default_render_client())
+        assert st.client_initialize(hr_ren, AUDCLNT_SHAREMODE_SHARED, 0u32, 100_000, 0, mix, nil) == win32_abi_core.S_OK
+        must_err_hr(try st.client_capture_next_packet_size(hr_ren), AUDCLNT_E_WRONG_ENDPOINT_TYPE)
+        must_err_hr(try st.client_capture_get_buffer(hr_ren), AUDCLNT_E_WRONG_ENDPOINT_TYPE)
+        assert st.client_capture_release_buffer(hr_ren, 0u32) == AUDCLNT_E_WRONG_ENDPOINT_TYPE
+
+        st.destroy()
+        free_page(page, sz)
+    }
+}
+
+test "audio client stream-backed capture drain discontinuity pcm16 and autoconvert" {
+    provide { CoreAudioSys, port_guest_mem.GuestMemSys } {
+        let nil = port_bytes.Guid.nil()
+        let (page, sz) = alloc_page()
+        let ev_va = page + 32u64
+        let cap_dev = make_capture_device(48_000u32, 2u32, "ca-cap-f32")
+
+        // 1. PCM16 client format over F32 C11 capture stream + EVENTCALLBACK + discontinuity.
+        let c = new_capture_stream_headless(cap_dev)
+        let pcm16 = make_wfx_fmt(.I16, 48_000u32, 2u16, false)
+        assert c.initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 30_000, 0, pcm16, nil)
+            == win32_abi_core.S_OK
+        let sh = c.stream_handle()
+        assert sh != 0u64 && c.is_capture()
+        let buf_cap = must_ok_u32(try c.get_buffer_size())
+        assert buf_cap == 256u32
+
+        let scratch_pull: [f32; 2] = [0.0f32; 2]
+        must_err_hr(try c.pull_headless_f32(mut scratch_pull, 1u32), AUDCLNT_E_WRONG_ENDPOINT_TYPE)
+
+        assert (try port_guest_mem.wr_u32(ev_va, 0x0002_0008u32)) is .Ok(())
+        assert c.set_event_handle(ev_va) == win32_abi_core.S_OK
+        assert c.start() == win32_abi_core.S_OK
+
+        // Inject 2 stereo frames directly into the C11 capture ring (simulating RT callback).
+        let nan_f32 = std.f32.from_bits(0x7FC0_0000u32)
+        let in_f32: [f32; 4] = [0.5f32, -1.0f32, 0.0f32, nan_f32]
+        let wr: u32 = 0u32
+        assert CoreAudioSys.stream_push_capture_headless_f32(sh, in_f32, 2u32, mut wr) == CA_OK
+        assert wr == 2u32
+        assert (try port_guest_mem.rd_u32(ev_va)) == .Ok(0x0002_0009u32)
+
+        // Padding and GetNextPacketSize reflect unread C11 ring frames before GetBuffer.
+        assert must_ok_u32(try c.get_current_padding()) == 2u32
+        assert must_ok_u32(try c.capture_next_packet_size()) == 2u32
+
+        let .Ok(pkt) = (try c.capture_get_buffer()) else { assert false; return }
+        assert pkt.hresult == win32_abi_core.S_OK && pkt.frames == 2u32 && pkt.flags == 0u32
+        let s0 = (try port_guest_mem.rd_u16(pkt.data_va)).ok() ?? 0u16
+        let s1 = (try port_guest_mem.rd_u16(pkt.data_va + 2u64)).ok() ?? 0u16
+        let s3 = (try port_guest_mem.rd_u16(pkt.data_va + 6u64)).ok() ?? 0u16
+        assert s0 >= 0x3FFCu16 && s0 <= 0x4000u16
+        assert s1 == 0x8000u16
+        assert s3 == 0u16 // NaN sanitized to 0.0
+        assert c.capture_release_buffer(2u32) == win32_abi_core.S_OK
+
+        // Overflow C11 capture ring (cap 256) by pushing 300 frames -> 44 dropped -> discontinuity.
+        let big: Vec<f32> = Vec.filled(300u64 * 2u64, 0.25f32)
+        assert CoreAudioSys.stream_push_capture_headless_f32(sh, big.view_of(), 300u32, mut wr) == CA_OK
+        assert wr == 256u32
+        let .Ok(dpkt) = (try c.capture_get_buffer()) else { assert false; return }
+        assert dpkt.hresult == win32_abi_core.S_OK && dpkt.frames == 256u32
+        assert (dpkt.flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0u32
+        let .Ok(cp) = (try AudioClock.get_position(c)) else { assert false; return }
+        assert cp.underruns == 44u64
+        assert c.capture_release_buffer(256u32) == win32_abi_core.S_OK
+
+        // Next clean packet clears discontinuity flag.
+        assert CoreAudioSys.stream_push_capture_headless_f32(sh, in_f32, 1u32, mut wr) == CA_OK
+        assert wr == 1u32
+        let .Ok(cpkt) = (try c.capture_get_buffer()) else { assert false; return }
+        assert cpkt.hresult == win32_abi_core.S_OK && cpkt.frames == 1u32
+        assert (cpkt.flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) == 0u32
+        assert c.capture_release_buffer(1u32) == win32_abi_core.S_OK
+
+        // Stop -> drain queued frame -> Reset clears ring & drop counter -> invalidate.
+        assert CoreAudioSys.stream_push_capture_headless_f32(sh, in_f32, 1u32, mut wr) == CA_OK
+        assert c.stop() == win32_abi_core.S_OK
+        assert must_ok_u32(try c.capture_next_packet_size()) == 1u32
+        assert c.reset() == win32_abi_core.S_OK
+        assert must_ok_u32(try c.capture_next_packet_size()) == 0u32
+        let .Ok(cp_rst) = (try AudioClock.get_position(c)) else { assert false; return }
+        assert cp_rst.frames_played == 0u64 && cp_rst.underruns == 0u64
+
+        c.invalidate()
+        must_err_hr(try c.capture_next_packet_size(), AUDCLNT_E_DEVICE_INVALIDATED)
+        must_err_hr(try c.capture_get_buffer(), AUDCLNT_E_DEVICE_INVALIDATED)
+        assert c.capture_release_buffer(0u32) == AUDCLNT_E_DEVICE_INVALIDATED
+        c.close()
+
+        // 2. AUTOCONVERTPCM capture (48 kHz stereo C11 stream -> 24 kHz mono F32 client).
+        let ca = new_capture_stream_headless(cap_dev)
+        let mono24 = WaveFormat.float_mix(24_000u32, 1u16, KSAUDIO_SPEAKER_MONO)
+        let aflags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+        assert ca.initialize(AUDCLNT_SHAREMODE_SHARED, aflags, 100_000, 0, mono24, nil) == win32_abi_core.S_OK
+        assert ca.start() == win32_abi_core.S_OK
+        let sha = ca.stream_handle()
+        let st_dc: Vec<f32> = Vec.filled(64u64 * 2u64, 0.5f32)
+        assert CoreAudioSys.stream_push_capture_headless_f32(sha, st_dc.view_of(), 64u32, mut wr) == CA_OK
+        assert wr == 64u32
+        assert must_ok_u32(try ca.capture_next_packet_size()) == 32u32
+        let .Ok(apkt) = (try ca.capture_get_buffer()) else { assert false; return }
+        assert apkt.hresult == win32_abi_core.S_OK && apkt.frames >= 30u32 && apkt.frames <= 34u32
+        let mid = (try port_guest_mem.rd_f32(apkt.data_va + 40u64)).ok() ?? 0.0f32
+        assert approx_eq(mid, 0.5f32, 1e-2f32)
+        assert ca.capture_release_buffer(apkt.frames) == win32_abi_core.S_OK
+        ca.close()
+
+        free_page(page, sz)
+    }
+}

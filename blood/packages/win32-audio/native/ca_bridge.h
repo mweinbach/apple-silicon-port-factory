@@ -115,6 +115,13 @@ int32_t aspf_ca_device_info(
     uint32_t *out_sample_rate,
     uint32_t *out_channels);
 
+/* Query input-scope (sample_rate, channels) for a specific device_id (0 = default input).
+ * Strictly read-only HAL query on macOS; never opens capture hardware (zero TCC mic prompt). */
+int32_t aspf_ca_device_input_info(
+    uint32_t device_id,
+    uint32_t *out_sample_rate,
+    uint32_t *out_channels);
+
 /* Enable or disable global CoreAudio hotplug property listeners (idempotent). */
 int32_t aspf_ca_hotplug_enable(uint32_t enable);
 
@@ -163,6 +170,46 @@ uint64_t aspf_ca_stream_open_device(
     uint32_t capacity_frames,
     uint32_t headless,
     int32_t *out_err);
+
+/* Open a capture stream on the default input device (AUHAL on macOS, RemoteIO on iOS).
+ * When headless != 0, allocates only the lock-free SPSC ring (zero TCC mic prompt). */
+uint64_t aspf_ca_stream_open_capture(
+    uint32_t sample_rate,
+    uint32_t channels,
+    uint32_t capacity_frames,
+    uint32_t headless,
+    int32_t *out_err);
+
+/* Open a capture stream bound to a specific CoreAudio device_id (0 = default input).
+ * When headless != 0, allocates only the lock-free SPSC ring (zero TCC mic prompt). */
+uint64_t aspf_ca_stream_open_capture_device(
+    uint32_t device_id,
+    uint32_t sample_rate,
+    uint32_t channels,
+    uint32_t capacity_frames,
+    uint32_t headless,
+    int32_t *out_err);
+
+/* Drain up to `frames` interleaved float32 frames from a capture stream's lock-free SPSC ring.
+ * Writes the actual frame count read to *out_read and zero-fills any trailing underflow frames. */
+int32_t aspf_ca_stream_read_f32(
+    uint64_t handle,
+    float *out_interleaved,
+    uint32_t frames,
+    uint32_t *out_read);
+
+/* Deterministic push for started headless capture streams (exercises the RT push/overflow/event path). */
+int32_t aspf_ca_stream_push_capture_headless_f32(
+    uint64_t handle,
+    const float *interleaved,
+    uint32_t frames,
+    uint32_t *out_written);
+
+/* Snapshot cumulative captured and ring-overflow-dropped frame counts for a capture stream. */
+int32_t aspf_ca_stream_get_capture_stats(
+    uint64_t handle,
+    uint64_t *out_frames_captured,
+    uint64_t *out_frames_dropped);
 
 int32_t aspf_ca_stream_set_event_slot(uint64_t handle, uint64_t slot_va);
 int32_t aspf_ca_stream_start(uint64_t handle);
