@@ -984,3 +984,30 @@ test "rsa 2048 import public blob and verify pkcs1 and pss signatures" {
         free_guest_page(page)
     }
 }
+
+test "bcrypt primitive type property for aes sha256 rsa rng" {
+    provide { port_guest_mem.GuestMemSys, BcryptAppleFfi } {
+        let page = alloc_guest_page()
+        let st = BcryptState.new()
+        let prop_va = page + 0x10
+        let _ = write_guest_wstr(prop_va, "PrimitiveType")
+        let alg_va = page + 0x80
+        let h_va = page + 0x100
+        let out_va = page + 0x120
+        let res_va = page + 0x140
+        let cases: [(str, u32); 4] = [("AES", 1u32), ("SHA256", 2u32), ("RSA", 3u32), ("RNG", 6u32)]
+        for i in 0u64..4u64 {
+            let (name, want) = cases[i]
+            let _ = write_guest_wstr(alg_va, name)
+            assert bcrypt_open_algorithm_provider(mut st, h_va, alg_va, 0, 0) == STATUS_SUCCESS
+            let h = port_guest_mem.GuestMemSys.rd_u64(h_va)
+            assert bcrypt_get_property(st, h, prop_va, out_va + 1, 4, res_va, 0) == STATUS_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u32(res_va) == 4u32
+            assert port_guest_mem.GuestMemSys.rd_u32(out_va + 1) == want
+            assert bcrypt_close_algorithm_provider(mut st, h, 0) == STATUS_SUCCESS
+        }
+        assert st.live_count() == 0
+        st.destroy()
+        free_guest_page(page)
+    }
+}

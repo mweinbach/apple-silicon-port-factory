@@ -1,0 +1,849 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room MIT/Apache-2.0 ASN.1/DER codecs for standard RFC 5280 CRL
+/// distribution-point extensions (`X509_CRL_DIST_POINTS`,
+/// `X509_ISSUING_DIST_POINT`) and Microsoft Authenticode PE structures
+/// (`SPC_SP_AGENCY_INFO`, `SPC_MINIMAL_CRITERIA`, `SPC_FINANCIAL_CRITERIA`,
+/// `SPC_INDIRECT_DATA_CONTENT`, `SPC_PE_IMAGE_DATA`, `SPC_SP_OPUS_INFO`,
+/// `SPC_STATEMENT_TYPE`, `SPC_LINK`, `SPC_SIGINFO`), plus `X509_INTEGER`,
+/// `X509_ENUMERATED`, and `X509_KEY_USAGE` encoding.
+///
+/// Implemented directly from ITU-T X.690 DER, RFC 5280 §4.2.1.13 / §5.2.5,
+/// and the Microsoft Authenticode Portable Executable Signature Format
+/// specification. All guest memory reads use unaligned-safe `port_guest_mem`.
+namespace win32_crypt32
+
+priv const X509_INTEGER: u64 = 27
+priv const X509_ENUMERATED: u64 = 29
+priv const X509_CRL_DIST_POINTS: u64 = 35
+priv const X509_ISSUING_DIST_POINT: u64 = 54
+priv const SPC_SP_AGENCY_INFO_STRUCT: u64 = 2000
+priv const SPC_MINIMAL_CRITERIA_STRUCT: u64 = 2001
+priv const SPC_FINANCIAL_CRITERIA_STRUCT: u64 = 2002
+priv const SPC_INDIRECT_DATA_CONTENT_STRUCT: u64 = 2003
+priv const SPC_PE_IMAGE_DATA_STRUCT: u64 = 2004
+priv const SPC_SP_OPUS_INFO_STRUCT: u64 = 2005
+priv const SPC_STATEMENT_TYPE_STRUCT: u64 = 2006
+priv const SPC_LINK_STRUCT: u64 = 2007
+priv const SPC_SIGINFO_STRUCT: u64 = 2130
+
+priv const CRL_DIST_POINT_FULL_NAME: u32 = 1
+
+@derive(Copy)
+priv struct EncodeErr {
+    code: u32
+    has_offset: bool
+    offset: u32
+}
+
+priv fn enc_err(code: u32) -> EncodeErr {
+    EncodeErr { code, has_offset: false, offset: 0u32 }
+}
+
+priv fn enc_ia5_err(entry_idx: u64, char_idx: u64) -> EncodeErr {
+    let hi = (entry_idx & 0xFFFFu64).to_u32() << 16u32
+    let lo = (char_idx & 0xFFFFu64).to_u32()
+    EncodeErr { code: CRYPT_E_INVALID_IA5_STRING, has_offset: true, offset: hi | lo }
+}
+
+priv fn resolve_extra_struct_oid(s: str) -> Option<u64> {
+    if s == "2.5.29.28" { return .Some(X509_ISSUING_DIST_POINT) }
+    if s == "2.5.29.31" { return .Some(X509_CRL_DIST_POINTS) }
+    if s == "1.3.6.1.4.1.311.2.1.4" { return .Some(SPC_INDIRECT_DATA_CONTENT_STRUCT) }
+    if s == "1.3.6.1.4.1.311.2.1.10" { return .Some(SPC_SP_AGENCY_INFO_STRUCT) }
+    if s == "1.3.6.1.4.1.311.2.1.11" { return .Some(SPC_STATEMENT_TYPE_STRUCT) }
+    if s == "1.3.6.1.4.1.311.2.1.12" { return .Some(SPC_SP_OPUS_INFO_STRUCT) }
+    if s == "1.3.6.1.4.1.311.2.1.15" { return .Some(SPC_PE_IMAGE_DATA_STRUCT) }
+    if s == "1.3.6.1.4.1.311.2.1.25" || s == "1.3.6.1.4.1.311.2.1.28" { return .Some(SPC_LINK_STRUCT) }
+    if s == "1.3.6.1.4.1.311.2.1.26" { return .Some(SPC_MINIMAL_CRITERIA_STRUCT) }
+    if s == "1.3.6.1.4.1.311.2.1.27" { return .Some(SPC_FINANCIAL_CRITERIA_STRUCT) }
+    if s == "1.3.6.1.4.1.311.2.1.30" { return .Some(SPC_SIGINFO_STRUCT) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Low-level DER & guest UTF-16 helpers
+// ---------------------------------------------------------------------------
+
+priv fn der_encode_u32_uint(v: u32) -> Vec<u8> {
+    let raw: [u8; 4] = [
+        ((v >> 24) & 0xFFu32).to_u8(),
+        ((v >> 16) & 0xFFu32).to_u8(),
+        ((v >> 8) & 0xFFu32).to_u8(),
+        (v & 0xFFu32).to_u8(),
+    ]
+    let nz: u64 = 0
+    while nz < 3 && raw[nz] == 0u8 { nz += 1 }
+    let body = std.bytes.Bytes.new()
+    if (raw[nz] & 0x80u8) != 0u8 { body.push_byte(0u8) }
+    for i in nz..4u64 { body.push_byte(raw[i]) }
+    der_wrap(TAG_INTEGER, body.view_of())
+}
+
+priv fn der_decode_u32_uint(data: [u8], tlv: DerTlv) -> Option<u32> {
+    if tlv.tag != TAG_INTEGER || tlv.val_end <= tlv.val_start { return .None }
+    let s = tlv.val_start
+    let e = tlv.val_end
+    if e - s > 5u64 || (data[s] & 0x80u8) != 0u8 { return .None }
+    if e - s == 5u64 && data[s] != 0u8 { return .None }
+    let v: u32 = 0u32
+    for i in s..e {
+        v = (v << 8u32) | data[i].to_u32()
+    }
+    .Some(v)
+}
+
+priv fn der_decode_bool(data: [u8], tlv: DerTlv) -> Option<u32> {
+    if tlv.tag != TAG_BOOLEAN || tlv.val_end - tlv.val_start != 1u64 { return .None }
+    .Some(if data[tlv.val_start] != 0u8 { 1u32 } else { 0u32 })
+}
+
+priv fn read_guest_u16_units(va: u64, max_units: u64) -> Result<Vec<u16>, EncodeErr>
+    needs { port_guest_mem.GuestMemSys }
+{
+    if va == 0 { return .Err(enc_err(ERROR_INVALID_PARAMETER)) }
+    let out: Vec<u16> = Vec.new()
+    for i in 0u64..max_units {
+        let .Ok(addr) = (try port_bytes.checked_add_u64(va, i * 2u64)) else { return .Err(enc_err(ERROR_NOACCESS)) }
+        let pair: [u8; 2] = [0u8; 2]
+        if !guest_read_exact(addr, mut pair) { return .Err(enc_err(ERROR_NOACCESS)) }
+        let u = std.bytes.load_u16_le(pair, 0)
+        if u == 0u16 { return .Ok(move out) }
+        out.push(u)
+    }
+    .Err(enc_err(ERROR_INVALID_PARAMETER))
+}
+
+priv fn encode_ia5_wstr_tagged(tag: u8, va: u64, entry_idx: u64) -> Result<Vec<u8>, EncodeErr>
+    needs { port_guest_mem.GuestMemSys }
+{
+    let units = read_guest_u16_units(va, 16_384u64)?
+    let raw = std.bytes.Bytes.with_capacity(units.len())
+    for i in 0u64..units.len() {
+        let u = units[i]
+        if u > 0x7Fu16 {
+            return .Err(enc_ia5_err(entry_idx, i))
+        }
+        raw.push_byte(u.to_u8())
+    }
+    .Ok(der_wrap(tag, raw.view_of()))
+}
+
+priv fn encode_spc_bmp_string(va: u64) -> Result<Vec<u8>, EncodeErr>
+    needs { port_guest_mem.GuestMemSys }
+{
+    let units = read_guest_u16_units(va, 16_384u64)?
+    let bmp = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+    for i in 0u64..units.len() {
+        let u = units[i]
+        bmp.push_byte(((u >> 8u16) & 0xFFu16).to_u8())
+        bmp.push_byte((u & 0xFFu16).to_u8())
+    }
+    .Ok(der_wrap(0x80u8, bmp.view_of()))
+}
+
+priv fn read_bit_blob_encode(bb_va: u64, tag: u8) -> Result<Option<Vec<u8>>, EncodeErr>
+    needs { port_guest_mem.GuestMemSys }
+{
+    let hdr: [u8; 24] = [0u8; 24]
+    if !guest_read_exact(bb_va, mut hdr) { return .Err(enc_err(ERROR_NOACCESS)) }
+    let cb = std.bytes.load_u32_le(hdr, 0).to_u64()
+    let pb = std.bytes.load_u64_le(hdr, 8)
+    let unused = std.bytes.load_u32_le(hdr, 16)
+    if unused > 7u32 { return .Err(enc_err(ERROR_INVALID_PARAMETER)) }
+    if cb == 0 || pb == 0 {
+        return .Ok(.None)
+    }
+    if cb > C32_MAX_CMS_LEN { return .Err(enc_err(ERROR_INVALID_PARAMETER)) }
+    let raw = Vec.zeroed_u8(cb)
+    if !guest_read_exact(pb, mut raw.view_of_mut()) { return .Err(enc_err(ERROR_NOACCESS)) }
+    let body = std.bytes.Bytes.with_capacity(1u64 + cb)
+    body.push_byte(unused.to_u8())
+    body.push_bytes(raw.view_of())
+    .Ok(.Some(der_wrap(tag, body.view_of())))
+}
+
+priv fn encode_bit_blob_always(bb_va: u64) -> Result<Vec<u8>, EncodeErr>
+    needs { port_guest_mem.GuestMemSys }
+{
+    match read_bit_blob_encode(bb_va, TAG_BIT_STRING)? {
+        .Some(v) => .Ok(move v)
+        .None => {
+            let z: [u8; 1] = [0u8]
+            .Ok(der_wrap(TAG_BIT_STRING, z))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 5280 GeneralNames / DistributionPoint / IssuingDistributionPoint
+// ---------------------------------------------------------------------------
+
+priv fn encode_general_names_body(info_va: u64) -> Result<Vec<u8>, EncodeErr>
+    needs { port_guest_mem.GuestMemSys }
+{
+    let hdr: [u8; 16] = [0u8; 16]
+    if !guest_read_exact(info_va, mut hdr) { return .Err(enc_err(ERROR_NOACCESS)) }
+    let cnt = std.bytes.load_u32_le(hdr, 0).to_u64()
+    let arr_va = std.bytes.load_u64_le(hdr, 8)
+    if cnt > 256u64 || (cnt > 0u64 && arr_va == 0) {
+        return .Err(enc_err(ERROR_INVALID_PARAMETER))
+    }
+    let body = std.bytes.Bytes.new()
+    for i in 0u64..cnt {
+        let slot: [u8; 24] = [0u8; 24]
+        if !guest_read_exact(arr_va + i * 24u64, mut slot) { return .Err(enc_err(ERROR_NOACCESS)) }
+        let choice = std.bytes.load_u32_le(slot, 0)
+        match choice {
+            CERT_ALT_NAME_RFC822_NAME | CERT_ALT_NAME_DNS_NAME | CERT_ALT_NAME_URL => {
+                let tag: u8 = if choice == CERT_ALT_NAME_RFC822_NAME { 0x81u8 } else if choice == CERT_ALT_NAME_DNS_NAME { 0x82u8 } else { 0x86u8 }
+                let tlv = encode_ia5_wstr_tagged(tag, std.bytes.load_u64_le(slot, 8), i)?
+                body.push_bytes(tlv.view_of())
+            }
+            CERT_ALT_NAME_DIRECTORY_NAME => {
+                let .Some(dn) = read_guest_data_blob(arr_va + i * 24u64 + 8u64, C32_MAX_CMS_LEN) else {
+                    return .Err(enc_err(ERROR_INVALID_PARAMETER))
+                }
+                let tlv = der_wrap(0xA4u8, dn.view_of())
+                body.push_bytes(tlv.view_of())
+            }
+            CERT_ALT_NAME_IP_ADDRESS => {
+                let .Some(ip) = read_guest_data_blob(arr_va + i * 24u64 + 8u64, 64u64) else {
+                    return .Err(enc_err(ERROR_INVALID_PARAMETER))
+                }
+                let tlv = der_wrap(0x87u8, ip.view_of())
+                body.push_bytes(tlv.view_of())
+            }
+            _ => return .Err(enc_err(ERROR_NOT_SUPPORTED))
+        }
+    }
+    .Ok(std.bytes.Bytes.into_vec(move body))
+}
+
+priv fn encode_dist_point_name(dpn_va: u64) -> Result<Option<Vec<u8>>, EncodeErr>
+    needs { port_guest_mem.GuestMemSys }
+{
+    let .Some(choice) = guest_read_u32(dpn_va) else { return .Err(enc_err(ERROR_NOACCESS)) }
+    if choice == 0u32 { return .Ok(.None) }
+    if choice != CRL_DIST_POINT_FULL_NAME { return .Err(enc_err(ERROR_NOT_SUPPORTED)) }
+    let gns = encode_general_names_body(dpn_va + 8u64)?
+    let full = der_wrap(0xA0u8, gns.view_of())
+    .Ok(.Some(der_wrap(0xA0u8, full.view_of())))
+}
+
+priv fn parse_general_names_slice(data: [u8], start: u64, end: u64) -> Option<Vec<ParsedSanEntry>> {
+    let wrapped = der_wrap(TAG_SEQUENCE, data[start..end])
+    parse_san_extension(wrapped.view_of())
+}
+
+priv fn spc_fp_align8(mut p: FlatPacker) {
+    let rem = p.buf.len() % 8u64
+    if rem != 0u64 {
+        for _ in 0u64..(8u64 - rem) { p.buf.push_byte(0u8) }
+    }
+}
+
+priv fn spc_fp_push_wstr_at(mut p: FlatPacker, s: str) -> u64 {
+    let off = p.buf.len()
+    let enc = win32_rt_base.utf8_to_utf16le_z(s)
+    p.buf.push_bytes(enc.view_of())
+    off
+}
+
+priv fn pack_alt_name_info_at(mut p: FlatPacker, field_off: u64, entries: [ParsedSanEntry], base: u64) {
+    let n = entries.len()
+    fp_write_u32(mut p, field_off, n.to_u32())
+    if n == 0u64 {
+        fp_write_u64(mut p, field_off + 8u64, 0u64)
+        return
+    }
+    spc_fp_align8(mut p)
+    let arr_off = p.buf.len()
+    for _ in 0u64..(n * 24u64) { p.buf.push_byte(0u8) }
+    fp_write_u64(mut p, field_off + 8u64, ptr_reloc_or_zero(base, arr_off))
+    for i in 0u64..n {
+        let e = entries[i]
+        let slot = arr_off + i * 24u64
+        fp_write_u32(mut p, slot, e.choice)
+        match e.choice {
+            CERT_ALT_NAME_RFC822_NAME | CERT_ALT_NAME_DNS_NAME | CERT_ALT_NAME_URL => {
+                let s = decode_asn1_string(TAG_IA5_STRING, e.raw.view_of())
+                let woff = spc_fp_push_wstr_at(mut p, s)
+                fp_write_u64(mut p, slot + 8u64, ptr_reloc_or_zero(base, woff))
+            }
+            CERT_ALT_NAME_DIRECTORY_NAME | CERT_ALT_NAME_IP_ADDRESS => {
+                let boff = fp_push_bytes_at(mut p, e.raw.view_of())
+                fp_write_u32(mut p, slot + 8u64, e.raw.len().to_u32())
+                fp_write_u64(mut p, slot + 16u64, ptr_reloc_or_zero(base, boff))
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn pack_bit_blob_at(
+    mut p: FlatPacker,
+    field_off: u64,
+    der: [u8],
+    tlv: DerTlv,
+    base: u64,
+    src_va: u64,
+    nocopy: bool,
+) -> bool {
+    if tlv.val_end <= tlv.val_start { return false }
+    let unused = der[tlv.val_start].to_u32()
+    if unused > 7u32 { return false }
+    let bs = tlv.val_start + 1u64
+    let be = tlv.val_end
+    let blen = be - bs
+    fp_write_u32(mut p, field_off, blen.to_u32())
+    if blen == 0u64 {
+        fp_write_u64(mut p, field_off + 8u64, 0u64)
+    } else if nocopy && src_va != 0u64 {
+        fp_write_u64(mut p, field_off + 8u64, src_va + bs)
+    } else {
+        let off = fp_push_bytes_at(mut p, der[bs..be])
+        fp_write_u64(mut p, field_off + 8u64, ptr_reloc_or_zero(base, off))
+    }
+    fp_write_u32(mut p, field_off + 16u64, unused)
+    true
+}
+
+priv fn decode_issuing_dist_point(der: [u8], base: u64, src_va: u64, nocopy: bool) -> Result<Vec<u8>, u32> {
+    let .Some(seq) = der_read_tlv(der, 0, der.len()) else { return .Err(CRYPT_E_ASN1_BADTAG) }
+    if seq.tag != TAG_SEQUENCE || seq.val_end != der.len() { return .Err(CRYPT_E_ASN1_BADTAG) }
+    let p = flat_packer_with_header(64u64)
+    let cur = seq.val_start
+    while cur < seq.val_end {
+        let .Some(f) = der_read_tlv(der, cur, seq.val_end) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+        cur = f.val_end
+        match f.tag {
+            0xA0u8 => {
+                let .Some(inner) = der_read_tlv(der, f.val_start, f.val_end) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+                if inner.tag != 0xA0u8 || inner.val_end != f.val_end { return .Err(CRYPT_E_ASN1_BADTAG) }
+                let .Some(entries) = parse_general_names_slice(der, inner.val_start, inner.val_end) else {
+                    return .Err(CRYPT_E_ASN1_CORRUPT)
+                }
+                fp_write_u32(mut p, 0x00u64, CRL_DIST_POINT_FULL_NAME)
+                pack_alt_name_info_at(mut p, 0x08u64, entries.view_of(), base)
+            }
+            0x81u8 => {
+                if f.val_end - f.val_start != 1u64 { return .Err(CRYPT_E_ASN1_CORRUPT) }
+                fp_write_u32(mut p, 0x18u64, if der[f.val_start] != 0u8 { 1u32 } else { 0u32 })
+            }
+            0x82u8 => {
+                if f.val_end - f.val_start != 1u64 { return .Err(CRYPT_E_ASN1_CORRUPT) }
+                fp_write_u32(mut p, 0x1Cu64, if der[f.val_start] != 0u8 { 1u32 } else { 0u32 })
+            }
+            0x83u8 => {
+                if !pack_bit_blob_at(mut p, 0x20u64, der, f, base, src_va, nocopy) {
+                    return .Err(CRYPT_E_ASN1_CORRUPT)
+                }
+            }
+            0x84u8 => {
+                if f.val_end - f.val_start != 1u64 { return .Err(CRYPT_E_ASN1_CORRUPT) }
+                fp_write_u32(mut p, 0x38u64, if der[f.val_start] != 0u8 { 1u32 } else { 0u32 })
+            }
+            0x85u8 => {}
+            _ => return .Err(CRYPT_E_ASN1_BADTAG)
+        }
+    }
+    .Ok(std.bytes.Bytes.into_vec(move p.buf))
+}
+
+priv fn decode_crl_dist_points(der: [u8], base: u64, src_va: u64, nocopy: bool) -> Result<Vec<u8>, u32> {
+    let .Some(seq) = der_read_tlv(der, 0, der.len()) else { return .Err(CRYPT_E_ASN1_BADTAG) }
+    if seq.tag != TAG_SEQUENCE || seq.val_end != der.len() { return .Err(CRYPT_E_ASN1_BADTAG) }
+    let items: Vec<DerTlv> = Vec.new()
+    let cur = seq.val_start
+    while cur < seq.val_end && items.len() < 256u64 {
+        let .Some(it) = der_read_tlv(der, cur, seq.val_end) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+        if it.tag != TAG_SEQUENCE { return .Err(CRYPT_E_ASN1_BADTAG) }
+        items.push(it)
+        cur = it.val_end
+    }
+    let p = flat_packer_with_header(16u64)
+    let n = items.len()
+    fp_write_u32(mut p, 0u64, n.to_u32())
+    if n > 0u64 {
+        let arr_off = p.buf.len()
+        for _ in 0u64..(n * 64u64) { p.buf.push_byte(0u8) }
+        fp_write_u64(mut p, 8u64, ptr_reloc_or_zero(base, arr_off))
+        for i in 0u64..n {
+            let dp = items[i]
+            let slot = arr_off + i * 64u64
+            let dc = dp.val_start
+            while dc < dp.val_end {
+                let .Some(f) = der_read_tlv(der, dc, dp.val_end) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+                dc = f.val_end
+                match f.tag {
+                    0xA0u8 => {
+                        let .Some(inner) = der_read_tlv(der, f.val_start, f.val_end) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+                        if inner.tag != 0xA0u8 || inner.val_end != f.val_end { return .Err(CRYPT_E_ASN1_BADTAG) }
+                        let .Some(entries) = parse_general_names_slice(der, inner.val_start, inner.val_end) else {
+                            return .Err(CRYPT_E_ASN1_CORRUPT)
+                        }
+                        fp_write_u32(mut p, slot, CRL_DIST_POINT_FULL_NAME)
+                        pack_alt_name_info_at(mut p, slot + 8u64, entries.view_of(), base)
+                    }
+                    0x81u8 => {
+                        if !pack_bit_blob_at(mut p, slot + 24u64, der, f, base, src_va, nocopy) {
+                            return .Err(CRYPT_E_ASN1_CORRUPT)
+                        }
+                    }
+                    0xA2u8 => {
+                        let .Some(entries) = parse_general_names_slice(der, f.val_start, f.val_end) else {
+                            return .Err(CRYPT_E_ASN1_CORRUPT)
+                        }
+                        pack_alt_name_info_at(mut p, slot + 48u64, entries.view_of(), base)
+                    }
+                    _ => return .Err(CRYPT_E_ASN1_BADTAG)
+                }
+            }
+        }
+    }
+    .Ok(std.bytes.Bytes.into_vec(move p.buf))
+}
+
+// ---------------------------------------------------------------------------
+// Authenticode SPC encode & decode (Microsoft PE Signature Format spec)
+// ---------------------------------------------------------------------------
+
+priv fn push_aligned_zero_block(mut p: FlatPacker, size: u64) -> u64 {
+    spc_fp_align8(mut p)
+    let off = p.buf.len()
+    for _ in 0u64..size { p.buf.push_byte(0u8) }
+    off
+}
+
+priv fn pack_bmp_or_ia5_spc_string(mut p: FlatPacker, der: [u8], start: u64, end: u64) -> Result<u64, u32> {
+    let .Some(t) = der_read_tlv(der, start, end) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    if t.val_end != end { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    spc_fp_align8(mut p)
+    let off = p.buf.len()
+    if t.tag == 0x80u8 {
+        let blen = t.val_end - t.val_start
+        if (blen % 2u64) != 0u64 { return .Err(CRYPT_E_ASN1_CORRUPT) }
+        let i: u64 = 0
+        while i < blen {
+            let hi = der[t.val_start + i]
+            let lo = der[t.val_start + i + 1u64]
+            p.buf.push_byte(lo)
+            p.buf.push_byte(hi)
+            i += 2u64
+        }
+        p.buf.push_u16_le(0u16)
+        spc_fp_align8(mut p)
+        return .Ok(off)
+    }
+    if t.tag == 0x81u8 {
+        for i in t.val_start..t.val_end {
+            p.buf.push_u16_le(der[i].to_u16())
+        }
+        p.buf.push_u16_le(0u16)
+        spc_fp_align8(mut p)
+        return .Ok(off)
+    }
+    .Err(CRYPT_E_ASN1_BADTAG)
+}
+
+priv fn pack_spc_blob(mut p: FlatPacker, field_off: u64, der: [u8], s: u64, e: u64, base: u64, src_va: u64, nocopy: bool) {
+    let len = e - s
+    fp_write_u32(mut p, field_off, len.to_u32())
+    if len == 0u64 {
+        fp_write_u64(mut p, field_off + 8u64, 0u64)
+    } else if nocopy && src_va != 0u64 {
+        fp_write_u64(mut p, field_off + 8u64, src_va + s)
+    } else {
+        spc_fp_align8(mut p)
+        let off = fp_push_bytes_at(mut p, der[s..e])
+        spc_fp_align8(mut p)
+        fp_write_u64(mut p, field_off + 8u64, ptr_reloc_or_zero(base, off))
+    }
+}
+
+priv fn decode_spc_link_at(
+    mut p: FlatPacker,
+    slot: u64,
+    der: [u8],
+    tlv: DerTlv,
+    base: u64,
+    src_va: u64,
+    nocopy: bool,
+) -> Result<(), u32> {
+    match tlv.tag {
+        0x80u8 => {
+            fp_write_u32(mut p, slot, 1u32)
+            spc_fp_align8(mut p)
+            let off = p.buf.len()
+            for i in tlv.val_start..tlv.val_end { p.buf.push_u16_le(der[i].to_u16()) }
+            p.buf.push_u16_le(0u16)
+            spc_fp_align8(mut p)
+            fp_write_u64(mut p, slot + 8u64, ptr_reloc_or_zero(base, off))
+            .Ok(())
+        }
+        0xA1u8 => {
+            let .Some(cid) = der_read_tlv(der, tlv.val_start, tlv.val_end) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+            if cid.tag != TAG_OCTET_STRING || cid.val_end - cid.val_start != 16u64 { return .Err(CRYPT_E_ASN1_CORRUPT) }
+            let .Some(sd) = der_read_tlv(der, cid.val_end, tlv.val_end) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+            if sd.tag != TAG_OCTET_STRING || sd.val_end != tlv.val_end { return .Err(CRYPT_E_ASN1_CORRUPT) }
+            fp_write_u32(mut p, slot, 2u32)
+            let dst = p.buf.slice_mut(slot + 8u64, slot + 24u64)
+            for i in 0u64..16u64 { dst[i] = der[cid.val_start + i] }
+            pack_spc_blob(mut p, slot + 24u64, der, sd.val_start, sd.val_end, base, src_va, nocopy)
+            .Ok(())
+        }
+        0xA2u8 => {
+            fp_write_u32(mut p, slot, 3u32)
+            let off = pack_bmp_or_ia5_spc_string(mut p, der, tlv.val_start, tlv.val_end)?
+            fp_write_u64(mut p, slot + 8u64, ptr_reloc_or_zero(base, off))
+            .Ok(())
+        }
+        _ => .Err(CRYPT_E_ASN1_CORRUPT)
+    }
+}
+
+priv fn decode_spc_link_explicit_ptr(
+    mut p: FlatPacker,
+    ptr_off: u64,
+    der: [u8],
+    outer: DerTlv,
+    base: u64,
+    src_va: u64,
+    nocopy: bool,
+) -> Result<(), u32> {
+    let .Some(inner) = der_read_tlv(der, outer.val_start, outer.val_end) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    if inner.val_end != outer.val_end { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    let slot = push_aligned_zero_block(mut p, 40u64)
+    fp_write_u64(mut p, ptr_off, ptr_reloc_or_zero(base, slot))
+    decode_spc_link_at(mut p, slot, der, inner, base, src_va, nocopy)
+}
+
+priv fn decode_spc_agency_info(der: [u8], base: u64, src_va: u64, nocopy: bool) -> Result<Vec<u8>, u32> {
+    let .Some(seq) = der_read_tlv(der, 0, der.len()) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    if seq.tag != TAG_SEQUENCE || seq.val_end != der.len() { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    let p = flat_packer_with_header(32u64)
+    let cur = seq.val_start
+    while cur < seq.val_end {
+        let .Some(f) = der_read_tlv(der, cur, seq.val_end) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+        cur = f.val_end
+        match f.tag {
+            0xA0u8 => decode_spc_link_explicit_ptr(mut p, 0x00u64, der, f, base, src_va, nocopy)?
+            0xA1u8 => {
+                let off = pack_bmp_or_ia5_spc_string(mut p, der, f.val_start, f.val_end)?
+                fp_write_u64(mut p, 0x08u64, ptr_reloc_or_zero(base, off))
+            }
+            0xA2u8 => {
+                let img = push_aligned_zero_block(mut p, 72u64)
+                fp_write_u64(mut p, 0x10u64, ptr_reloc_or_zero(base, img))
+                let ic = f.val_start
+                while ic < f.val_end {
+                    let .Some(imf) = der_read_tlv(der, ic, f.val_end) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+                    ic = imf.val_end
+                    match imf.tag {
+                        0xA0u8 => decode_spc_link_explicit_ptr(mut p, img, der, imf, base, src_va, nocopy)?
+                        0x81u8 => pack_spc_blob(mut p, img + 0x08u64, der, imf.val_start, imf.val_end, base, src_va, nocopy)
+                        0x82u8 => pack_spc_blob(mut p, img + 0x18u64, der, imf.val_start, imf.val_end, base, src_va, nocopy)
+                        0x83u8 => pack_spc_blob(mut p, img + 0x28u64, der, imf.val_start, imf.val_end, base, src_va, nocopy)
+                        0x84u8 => pack_spc_blob(mut p, img + 0x38u64, der, imf.val_start, imf.val_end, base, src_va, nocopy)
+                        _ => return .Err(CRYPT_E_ASN1_CORRUPT)
+                    }
+                }
+            }
+            0xA3u8 => decode_spc_link_explicit_ptr(mut p, 0x18u64, der, f, base, src_va, nocopy)?
+            _ => return .Err(CRYPT_E_ASN1_CORRUPT)
+        }
+    }
+    spc_fp_align8(mut p)
+    .Ok(std.bytes.Bytes.into_vec(move p.buf))
+}
+
+priv fn decode_spc_siginfo(der: [u8]) -> Result<Vec<u8>, u32> {
+    let .Some(seq) = der_read_tlv(der, 0, der.len()) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    if seq.tag != TAG_SEQUENCE || seq.val_end != der.len() { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    let .Some(ver_t) = der_read_tlv(der, seq.val_start, seq.val_end) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    let .Some(ver) = der_decode_u32_uint(der, ver_t) else { return .Err(CRYPT_E_BAD_ENCODE) }
+    let .Some(guid_t) = der_read_tlv(der, ver_t.val_end, seq.val_end) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    if guid_t.tag != TAG_OCTET_STRING || guid_t.val_end - guid_t.val_start != 16u64 {
+        return .Err(CRYPT_E_BAD_ENCODE)
+    }
+    let out = std.bytes.Bytes.with_capacity(40u64)
+    out.push_u32_le(ver)
+    out.push_bytes(der[guid_t.val_start..guid_t.val_end])
+    let cur = guid_t.val_end
+    for _ in 0u64..5u64 {
+        let .Some(rt) = der_read_tlv(der, cur, seq.val_end) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+        let .Some(rv) = der_decode_u32_uint(der, rt) else { return .Err(CRYPT_E_BAD_ENCODE) }
+        out.push_u32_le(rv)
+        cur = rt.val_end
+    }
+    if cur != seq.val_end { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn decode_extra_struct_for_base(
+    kind: u64,
+    der: [u8],
+    base: u64,
+    src_va: u64,
+    nocopy: bool,
+) -> Result<Vec<u8>, u32> {
+    match kind {
+        X509_INTEGER | X509_ENUMERATED => {
+            let .Some(t) = der_read_tlv(der, 0, der.len()) else { return .Err(CRYPT_E_ASN1_BADTAG) }
+            let want = if kind == X509_INTEGER { TAG_INTEGER } else { 0x0Au8 }
+            if t.tag != want || t.val_end <= t.val_start || t.val_end - t.val_start > 5u64 {
+                return .Err(CRYPT_E_ASN1_BADTAG)
+            }
+            let neg = (der[t.val_start] & 0x80u8) != 0u8
+            let acc: u32 = if neg { 0xFFFF_FFFFu32 } else { 0u32 }
+            for i in t.val_start..t.val_end { acc = (acc << 8u32) | der[i].to_u32() }
+            let b = std.bytes.Bytes.with_capacity(4u64)
+            b.push_u32_le(acc)
+            .Ok(std.bytes.Bytes.into_vec(move b))
+        }
+        X509_ISSUING_DIST_POINT => decode_issuing_dist_point(der, base, src_va, nocopy)
+        X509_CRL_DIST_POINTS => decode_crl_dist_points(der, base, src_va, nocopy)
+        SPC_MINIMAL_CRITERIA_STRUCT => {
+            let .Some(t) = der_read_tlv(der, 0, der.len()) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+            if t.val_end != der.len() { return .Err(CRYPT_E_ASN1_CORRUPT) }
+            let .Some(v) = der_decode_bool(der, t) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+            let b = std.bytes.Bytes.with_capacity(4u64)
+            b.push_u32_le(v)
+            .Ok(std.bytes.Bytes.into_vec(move b))
+        }
+        SPC_FINANCIAL_CRITERIA_STRUCT => {
+            let .Some(seq) = der_read_tlv(der, 0, der.len()) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+            if seq.tag != TAG_SEQUENCE || seq.val_end != der.len() { return .Err(CRYPT_E_ASN1_CORRUPT) }
+            let .Some(t0) = der_read_tlv(der, seq.val_start, seq.val_end) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+            let .Some(t1) = der_read_tlv(der, t0.val_end, seq.val_end) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+            if t1.val_end != seq.val_end { return .Err(CRYPT_E_ASN1_CORRUPT) }
+            let .Some(b0) = der_decode_bool(der, t0) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+            let .Some(b1) = der_decode_bool(der, t1) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+            let b = std.bytes.Bytes.with_capacity(8u64)
+            b.push_u32_le(b0)
+            b.push_u32_le(b1)
+            .Ok(std.bytes.Bytes.into_vec(move b))
+        }
+        SPC_SP_AGENCY_INFO_STRUCT => decode_spc_agency_info(der, base, src_va, nocopy)
+        SPC_SIGINFO_STRUCT => decode_spc_siginfo(der)
+        SPC_LINK_STRUCT => {
+            let .Some(t) = der_read_tlv(der, 0, der.len()) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+            if t.val_end != der.len() { return .Err(CRYPT_E_ASN1_CORRUPT) }
+            let p = flat_packer_with_header(40u64)
+            decode_spc_link_at(mut p, 0u64, der, t, base, src_va, nocopy)?
+            spc_fp_align8(mut p)
+            .Ok(std.bytes.Bytes.into_vec(move p.buf))
+        }
+        SPC_STATEMENT_TYPE_STRUCT => {
+            let .Some(oids) = parse_oid_sequence(der) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+            .Ok(pack_ctl_usage(oids.view_of(), base))
+        }
+        _ => .Err(ERROR_NOT_SUPPORTED)
+    }
+}
+
+priv fn encode_spc_link_guest(va: u64) -> Result<Vec<u8>, EncodeErr> needs { port_guest_mem.GuestMemSys } {
+    let hdr: [u8; 40] = [0u8; 40]
+    if !guest_read_exact(va, mut hdr) { return .Err(enc_err(ERROR_NOACCESS)) }
+    let choice = std.bytes.load_u32_le(hdr, 0)
+    match choice {
+        1u32 => encode_ia5_wstr_tagged(0x80u8, std.bytes.load_u64_le(hdr, 8), 0u64)
+        2u32 => {
+            let .Some(sd) = read_guest_data_blob(va + 24u64, C32_MAX_CMS_LEN) else {
+                return .Err(enc_err(ERROR_INVALID_PARAMETER))
+            }
+            let body = std.bytes.Bytes.new()
+            let ct = der_wrap(TAG_OCTET_STRING, hdr[8..24])
+            let st = der_wrap(TAG_OCTET_STRING, sd.view_of())
+            body.push_bytes(ct.view_of())
+            body.push_bytes(st.view_of())
+            .Ok(der_wrap(0xA1u8, body.view_of()))
+        }
+        3u32 => {
+            let s = encode_spc_bmp_string(std.bytes.load_u64_le(hdr, 8))?
+            .Ok(der_wrap(0xA2u8, s.view_of()))
+        }
+        _ => .Err(enc_err(ERROR_INVALID_PARAMETER))
+    }
+}
+
+priv fn encode_alg_pair_guest(va: u64) -> Result<Vec<u8>, EncodeErr> needs { port_guest_mem.GuestMemSys } {
+    let .Some(oid_va) = guest_read_u64(va) else { return .Err(enc_err(ERROR_NOACCESS)) }
+    let oid = match (try win32_rt_base.read_cstr_u8(oid_va, 256)) {
+        .Ok(v) => v
+        .Err(_) => return .Err(enc_err(ERROR_INVALID_PARAMETER))
+    }
+    let .Some(ob) = der_encode_oid_body(oid) else { return .Err(enc_err(CRYPT_E_BAD_ENCODE)) }
+    let .Some(params) = read_guest_data_blob(va + 8u64, C32_MAX_CMS_LEN) else {
+        return .Err(enc_err(ERROR_INVALID_PARAMETER))
+    }
+    let body = std.bytes.Bytes.new()
+    let ot = der_wrap(TAG_OID, ob.view_of())
+    body.push_bytes(ot.view_of())
+    body.push_bytes(params.view_of())
+    .Ok(der_wrap(TAG_SEQUENCE, body.view_of()))
+}
+
+priv fn encode_extra_struct(kind: u64, info_va: u64) -> Result<Vec<u8>, EncodeErr>
+    needs { port_guest_mem.GuestMemSys }
+{
+    match kind {
+        X509_BITS | X509_KEY_USAGE => encode_bit_blob_always(info_va)
+        X509_INTEGER | X509_ENUMERATED => {
+            let .Some(v) = guest_read_u32(info_va) else { return .Err(enc_err(ERROR_NOACCESS)) }
+            let der = der_encode_u32_uint(v)
+            if kind == X509_ENUMERATED { der[0] = 0x0Au8 }
+            .Ok(move der)
+        }
+        X509_ISSUING_DIST_POINT => {
+            let hdr: [u8; 64] = [0u8; 64]
+            if !guest_read_exact(info_va, mut hdr) { return .Err(enc_err(ERROR_NOACCESS)) }
+            let body = std.bytes.Bytes.new()
+            if encode_dist_point_name(info_va)? is .Some(dpn) { body.push_bytes(dpn.view_of()) }
+            if std.bytes.load_u32_le(hdr, 0x18u64) != 0u32 { body.push_bytes([0x81u8, 1u8, 0xFFu8]) }
+            if std.bytes.load_u32_le(hdr, 0x1Cu64) != 0u32 { body.push_bytes([0x82u8, 1u8, 0xFFu8]) }
+            if read_bit_blob_encode(info_va + 0x20u64, 0x83u8)? is .Some(rb) { body.push_bytes(rb.view_of()) }
+            if std.bytes.load_u32_le(hdr, 0x38u64) != 0u32 { body.push_bytes([0x84u8, 1u8, 0xFFu8]) }
+            .Ok(der_wrap(TAG_SEQUENCE, body.view_of()))
+        }
+        X509_CRL_DIST_POINTS => {
+            let hdr: [u8; 16] = [0u8; 16]
+            if !guest_read_exact(info_va, mut hdr) { return .Err(enc_err(ERROR_NOACCESS)) }
+            let cnt = std.bytes.load_u32_le(hdr, 0).to_u64()
+            let arr_va = std.bytes.load_u64_le(hdr, 8)
+            if cnt > 256u64 || (cnt > 0u64 && arr_va == 0) { return .Err(enc_err(ERROR_INVALID_PARAMETER)) }
+            let seq = std.bytes.Bytes.new()
+            for i in 0u64..cnt {
+                let slot = arr_va + i * 64u64
+                let dp = std.bytes.Bytes.new()
+                if encode_dist_point_name(slot)? is .Some(dpn) { dp.push_bytes(dpn.view_of()) }
+                if read_bit_blob_encode(slot + 24u64, 0x81u8)? is .Some(rb) { dp.push_bytes(rb.view_of()) }
+                let iss_cnt = guest_read_u32(slot + 48u64) ?? 0u32
+                if iss_cnt > 0u32 {
+                    let gns = encode_general_names_body(slot + 48u64)?
+                    let it = der_wrap(0xA2u8, gns.view_of())
+                    dp.push_bytes(it.view_of())
+                }
+                let dpt = der_wrap(TAG_SEQUENCE, dp.view_of())
+                seq.push_bytes(dpt.view_of())
+            }
+            .Ok(der_wrap(TAG_SEQUENCE, seq.view_of()))
+        }
+        SPC_MINIMAL_CRITERIA_STRUCT => {
+            let .Some(v) = guest_read_u32(info_va) else { return .Err(enc_err(ERROR_NOACCESS)) }
+            .Ok(der_wrap(TAG_BOOLEAN, [if v != 0u32 { 0xFFu8 } else { 0u8 }]))
+        }
+        SPC_FINANCIAL_CRITERIA_STRUCT => {
+            let pair: [u8; 8] = [0u8; 8]
+            if !guest_read_exact(info_va, mut pair) { return .Err(enc_err(ERROR_NOACCESS)) }
+            let b0: u8 = if std.bytes.load_u32_le(pair, 0) != 0u32 { 0xFFu8 } else { 0u8 }
+            let b1: u8 = if std.bytes.load_u32_le(pair, 4) != 0u32 { 0xFFu8 } else { 0u8 }
+            .Ok(der_wrap(TAG_SEQUENCE, [TAG_BOOLEAN, 1u8, b0, TAG_BOOLEAN, 1u8, b1]))
+        }
+        SPC_INDIRECT_DATA_CONTENT_STRUCT => {
+            let d = encode_alg_pair_guest(info_va)?
+            let a = encode_alg_pair_guest(info_va + 24u64)?
+            let .Some(dig) = read_guest_data_blob(info_va + 48u64, C32_MAX_CMS_LEN) else {
+                return .Err(enc_err(ERROR_INVALID_PARAMETER))
+            }
+            let di = std.bytes.Bytes.new()
+            di.push_bytes(a.view_of())
+            let dt = der_wrap(TAG_OCTET_STRING, dig.view_of())
+            di.push_bytes(dt.view_of())
+            let di_seq = der_wrap(TAG_SEQUENCE, di.view_of())
+            let body = std.bytes.Bytes.new()
+            body.push_bytes(d.view_of())
+            body.push_bytes(di_seq.view_of())
+            .Ok(der_wrap(TAG_SEQUENCE, body.view_of()))
+        }
+        SPC_SP_AGENCY_INFO_STRUCT => {
+            let hdr: [u8; 32] = [0u8; 32]
+            if !guest_read_exact(info_va, mut hdr) { return .Err(enc_err(ERROR_NOACCESS)) }
+            let body = std.bytes.Bytes.new()
+            let pol = std.bytes.load_u64_le(hdr, 0x00u64)
+            if pol != 0u64 {
+                let lt = encode_spc_link_guest(pol)?
+                body.push_bytes(der_wrap(0xA0u8, lt.view_of()).view_of())
+            }
+            let disp = std.bytes.load_u64_le(hdr, 0x08u64)
+            if disp != 0u64 {
+                let st = encode_spc_bmp_string(disp)?
+                body.push_bytes(der_wrap(0xA1u8, st.view_of()).view_of())
+            }
+            let img = std.bytes.load_u64_le(hdr, 0x10u64)
+            if img != 0u64 {
+                let ib = std.bytes.Bytes.new()
+                let il = guest_read_u64(img) ?? 0u64
+                if il != 0u64 {
+                    let lt = encode_spc_link_guest(il)?
+                    ib.push_bytes(der_wrap(0xA0u8, lt.view_of()).view_of())
+                }
+                let tags: [u8; 4] = [0x81u8, 0x82u8, 0x83u8, 0x84u8]
+                for i in 0u64..4u64 {
+                    let .Some(bv) = read_guest_data_blob(img + 8u64 + i * 16u64, C32_MAX_CMS_LEN) else {
+                        return .Err(enc_err(ERROR_INVALID_PARAMETER))
+                    }
+                    if !bv.is_empty() { ib.push_bytes(der_wrap(tags[i], bv.view_of()).view_of()) }
+                }
+                body.push_bytes(der_wrap(0xA2u8, ib.view_of()).view_of())
+            }
+            let ll = std.bytes.load_u64_le(hdr, 0x18u64)
+            if ll != 0u64 {
+                let lt = encode_spc_link_guest(ll)?
+                body.push_bytes(der_wrap(0xA3u8, lt.view_of()).view_of())
+            }
+            .Ok(der_wrap(TAG_SEQUENCE, body.view_of()))
+        }
+        SPC_SP_OPUS_INFO_STRUCT => {
+            let hdr: [u8; 24] = [0u8; 24]
+            if !guest_read_exact(info_va, mut hdr) { return .Err(enc_err(ERROR_NOACCESS)) }
+            let body = std.bytes.Bytes.new()
+            let prog = std.bytes.load_u64_le(hdr, 0)
+            if prog != 0u64 { body.push_bytes(der_wrap(0xA0u8, encode_spc_bmp_string(prog)?.view_of()).view_of()) }
+            let more = std.bytes.load_u64_le(hdr, 8)
+            if more != 0u64 { body.push_bytes(der_wrap(0xA1u8, encode_spc_link_guest(more)?.view_of()).view_of()) }
+            let pub_va = std.bytes.load_u64_le(hdr, 16)
+            if pub_va != 0u64 { body.push_bytes(der_wrap(0xA2u8, encode_spc_link_guest(pub_va)?.view_of()).view_of()) }
+            .Ok(der_wrap(TAG_SEQUENCE, body.view_of()))
+        }
+        SPC_LINK_STRUCT => encode_spc_link_guest(info_va)
+        SPC_PE_IMAGE_DATA_STRUCT => {
+            let bits = encode_bit_blob_always(info_va)?
+            let body = std.bytes.Bytes.new()
+            body.push_bytes(bits.view_of())
+            let fv = guest_read_u64(info_va + 24u64) ?? 0u64
+            if fv != 0u64 { body.push_bytes(der_wrap(0xA0u8, encode_spc_link_guest(fv)?.view_of()).view_of()) }
+            .Ok(der_wrap(TAG_SEQUENCE, body.view_of()))
+        }
+        SPC_SIGINFO_STRUCT => {
+            let hdr: [u8; 40] = [0u8; 40]
+            if !guest_read_exact(info_va, mut hdr) { return .Err(enc_err(ERROR_NOACCESS)) }
+            let body = std.bytes.Bytes.new()
+            body.push_bytes(der_encode_u32_uint(std.bytes.load_u32_le(hdr, 0)).view_of())
+            body.push_bytes(der_wrap(TAG_OCTET_STRING, hdr[4..20]).view_of())
+            for i in 0u64..5u64 {
+                body.push_bytes(der_encode_u32_uint(std.bytes.load_u32_le(hdr, 20u64 + i * 4u64)).view_of())
+            }
+            .Ok(der_wrap(TAG_SEQUENCE, body.view_of()))
+        }
+        SPC_STATEMENT_TYPE_STRUCT => {
+            let hdr: [u8; 16] = [0u8; 16]
+            if !guest_read_exact(info_va, mut hdr) { return .Err(enc_err(ERROR_NOACCESS)) }
+            let cnt = std.bytes.load_u32_le(hdr, 0).to_u64()
+            let arr_va = std.bytes.load_u64_le(hdr, 8)
+            if cnt > 256u64 || (cnt > 0u64 && arr_va == 0) { return .Err(enc_err(ERROR_INVALID_PARAMETER)) }
+            let body = std.bytes.Bytes.new()
+            for i in 0u64..cnt {
+                let .Some(sv) = guest_read_u64(arr_va + i * 8u64) else { return .Err(enc_err(ERROR_NOACCESS)) }
+                let oid = match (try win32_rt_base.read_cstr_u8(sv, 256)) {
+                    .Ok(v) => v
+                    .Err(_) => return .Err(enc_err(ERROR_INVALID_PARAMETER))
+                }
+                let .Some(ob) = der_encode_oid_body(oid) else { return .Err(enc_err(CRYPT_E_BAD_ENCODE)) }
+                body.push_bytes(der_wrap(TAG_OID, ob.view_of()).view_of())
+            }
+            .Ok(der_wrap(TAG_SEQUENCE, body.view_of()))
+        }
+        _ => .Err(enc_err(ERROR_NOT_SUPPORTED))
+    }
+}

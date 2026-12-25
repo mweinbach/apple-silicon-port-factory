@@ -273,10 +273,10 @@ priv fn resolve_struct_type(lpsz_struct_type: u64) -> Option<u64> needs { port_g
     if s == OID_ENHANCED_KEY_USAGE { return .Some(X509_ENHANCED_KEY_USAGE) }
     if s == OID_KEY_USAGE { return .Some(X509_KEY_USAGE) }
     if s == OID_SUBJECT_KEY_IDENTIFIER { return .Some(X509_OCTET_STRING) }
-    .None
+    resolve_extra_struct_oid(s)
 }
 
-priv fn decode_struct_for_base(kind: u64, der: [u8], base: u64) -> Result<Vec<u8>, u32> {
+priv fn decode_struct_for_base(kind: u64, der: [u8], base: u64, src_va: u64, nocopy: bool) -> Result<Vec<u8>, u32> {
     match kind {
         X509_OCTET_STRING => {
             let .Some(tlv) = der_read_tlv(der, 0, der.len()) else { return .Err(CRYPT_E_ASN1_BADTAG) }
@@ -341,7 +341,7 @@ priv fn decode_struct_for_base(kind: u64, der: [u8], base: u64) -> Result<Vec<u8
             let .Some(si) = parse_signer_info_tlv(der, 0, der.len()) else { return .Err(CRYPT_E_ASN1_BADTAG) }
             .Ok(pack_cmsg_signer_info(si, base))
         }
-        _ => .Err(ERROR_NOT_SUPPORTED)
+        _ => decode_extra_struct_for_base(kind, der, base, src_va, nocopy)
     }
 }
 
@@ -385,6 +385,7 @@ pub fn crypt_decode_object_ex(
         set_last_error(ERROR_NOACCESS)
         return WIN32_FALSE
     }
+    let nocopy = (dw_flags & CRYPT_DECODE_NOCOPY_FLAG) != 0u32
     let alloc_mode = (dw_flags & CRYPT_DECODE_ALLOC_FLAG) != 0u32
     if alloc_mode {
         if pv_struct_info == 0 || !checked_va_span(pv_struct_info, 8) {
@@ -392,7 +393,7 @@ pub fn crypt_decode_object_ex(
             return WIN32_FALSE
         }
         let _ = guest_write_u64(pv_struct_info, 0u64)
-        let sized = match decode_struct_for_base(kind, der.view_of(), 0) {
+        let sized = match decode_struct_for_base(kind, der.view_of(), 0, pb_encoded, nocopy) {
             .Ok(v) => v
             .Err(code) => {
                 set_last_error(code)
@@ -403,7 +404,7 @@ pub fn crypt_decode_object_ex(
         let .Some(va) = heap_alloc_bytes(mut state, std.num.max(need, 1u64)) else {
             return WIN32_FALSE
         }
-        let packed = match decode_struct_for_base(kind, der.view_of(), va) {
+        let packed = match decode_struct_for_base(kind, der.view_of(), va, pb_encoded, nocopy) {
             .Ok(v) => v
             .Err(code) => {
                 heap_free_bytes(mut state, va)
@@ -421,7 +422,7 @@ pub fn crypt_decode_object_ex(
         let _ = guest_write_u32(pcb_struct_info, packed.len().to_u32())
         return WIN32_TRUE
     }
-    let packed = match decode_struct_for_base(kind, der.view_of(), pv_struct_info) {
+    let packed = match decode_struct_for_base(kind, der.view_of(), pv_struct_info, pb_encoded, nocopy) {
         .Ok(v) => v
         .Err(code) => {
             set_last_error(code)
@@ -609,9 +610,15 @@ pub fn crypt_encode_object_ex(
             }
             der_wrap(TAG_SEQUENCE, body.view_of())
         }
-        _ => {
-            set_last_error(ERROR_NOT_SUPPORTED)
-            return WIN32_FALSE
+        _ => match encode_extra_struct(kind, pv_struct_info) {
+            .Ok(v) => move v
+            .Err(e) => {
+                if e.has_offset {
+                    let _ = guest_write_u32(pcb_encoded, e.offset)
+                }
+                set_last_error(e.code)
+                return WIN32_FALSE
+            }
         }
     }
     if (dw_flags & CRYPT_ENCODE_ALLOC_FLAG) != 0u32 {

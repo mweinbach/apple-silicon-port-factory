@@ -1209,10 +1209,56 @@ priv fn open_store_with_ders(
     .Some(h_store)
 }
 
+priv const CERT_QUERY_CONTENT_FLAG_PFX: u32 = 1u32 << 12
+priv const CERT_QUERY_CONTENT_FLAG_PFX_AND_LOAD: u32 = 1u32 << 14
+priv const CRYPT_DECODE_NOCOPY_FLAG: u32 = 0x0000_0001
+priv const ERROR_INVALID_NAME: u32 = 123
+priv const CRYPT_E_INVALID_IA5_STRING: u32 = 0x8009_2022
+priv const CRYPT_E_ASN1_CORRUPT: u32 = 0x8009_3103
+
+priv fn spans_overlap_nz(a: u64, alen: u64, b: u64, blen: u64) -> bool {
+    if a == 0 || b == 0 || alen == 0 || blen == 0 { return false }
+    let .Ok(ae) = (try port_bytes.checked_add_u64(a, alen)) else { return true }
+    let .Ok(be) = (try port_bytes.checked_add_u64(b, blen)) else { return true }
+    a < be && b < ae
+}
+
+priv fn has_parent_dir_segment(win_path: str) -> bool {
+    let n = win_path.len()
+    let i: u64 = 0
+    while i < n {
+        let b = win_path.byte(i)
+        if b == '\\' || b == '/' {
+            i += 1
+            continue
+        }
+        let seg_start = i
+        while i < n && win_path.byte(i) != '\\' && win_path.byte(i) != '/' {
+            i += 1
+        }
+        if i - seg_start == 2u64 && win_path.byte(seg_start) == '.' && win_path.byte(seg_start + 1u64) == '.' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_pfx_v3_der(der: [u8]) -> bool {
+    let .Some(outer) = der_read_tlv(der, 0, der.len()) else { return false }
+    if outer.tag != TAG_SEQUENCE || outer.val_end != der.len() { return false }
+    let .Some(ver) = der_read_tlv(der, outer.val_start, outer.val_end) else { return false }
+    if ver.tag != TAG_INTEGER || ver.val_end - ver.val_start != 1u64 || der[ver.val_start] != 3u8 {
+        return false
+    }
+    let .Some(auth_safe) = der_read_tlv(der, ver.val_end, outer.val_end) else { return false }
+    auth_safe.tag == TAG_SEQUENCE
+}
+
 /// Win32 `CryptQueryObject`. Supports `CERT_QUERY_OBJECT_BLOB` and
 /// `CERT_QUERY_OBJECT_FILE` (resolved via `Crypt32State`'s `Vfs`) across DER
-/// and PEM X.509 certificates, DER/PEM PKCS#7/CMS `SignedData`, and
-/// PE32+-embedded Authenticode PKCS#7 signatures.
+/// and PEM X.509 certificates, DER/PEM PKCS#7/CMS `SignedData`, structural
+/// PKCS#12/PFX v3 headers (`CERT_QUERY_CONTENT_PFX`), and PE32+-embedded
+/// Authenticode PKCS#7 signatures.
 pub fn crypt_query_object(
     mut state: Crypt32State,
     dw_object_type: u32,
@@ -1231,9 +1277,31 @@ pub fn crypt_query_object(
         set_last_error(ERROR_INVALID_HANDLE)
         return WIN32_FALSE
     }
-    if ph_cert_store != 0 && checked_va_span(ph_cert_store, 8) { let _ = guest_write_u64(ph_cert_store, 0u64) }
-    if ph_msg != 0 && checked_va_span(ph_msg, 8) { let _ = guest_write_u64(ph_msg, 0u64) }
-    if ppv_context != 0 && checked_va_span(ppv_context, 8) { let _ = guest_write_u64(ppv_context, 0u64) }
+    let out_spans: [(u64, u64); 6] = [
+        (pdw_encoding, 4u64),
+        (pdw_content_type, 4u64),
+        (pdw_format_type, 4u64),
+        (ph_cert_store, 8u64),
+        (ph_msg, 8u64),
+        (ppv_context, 8u64),
+    ]
+    for i in 0u64..6u64 {
+        let (a, al) = out_spans[i]
+        if a != 0 && !checked_va_span(a, al) {
+            set_last_error(E_INVALIDARG.cast_unsigned())
+            return WIN32_FALSE
+        }
+        for j in (i + 1u64)..6u64 {
+            let (b, bl) = out_spans[j]
+            if spans_overlap_nz(a, al, b, bl) {
+                set_last_error(E_INVALIDARG.cast_unsigned())
+                return WIN32_FALSE
+            }
+        }
+    }
+    if ph_cert_store != 0 { let _ = guest_write_u64(ph_cert_store, 0u64) }
+    if ph_msg != 0 { let _ = guest_write_u64(ph_msg, 0u64) }
+    if ppv_context != 0 { let _ = guest_write_u64(ppv_context, 0u64) }
     if dw_flags != 0u32 || pv_object == 0 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
@@ -1254,6 +1322,10 @@ pub fn crypt_query_object(
             }
             if win_path.is_empty() {
                 set_last_error(ERROR_INVALID_PARAMETER)
+                return WIN32_FALSE
+            }
+            if has_parent_dir_segment(win_path) {
+                set_last_error(ERROR_INVALID_NAME)
                 return WIN32_FALSE
             }
             let .Some(vfs) = state.vfs_view() else {
@@ -1385,6 +1457,21 @@ pub fn crypt_query_object(
         return WIN32_TRUE
     }
 
+    // 5. Structural PKCS#12 / PFX v3 header (without loading private keys).
+    if is_pfx_v3_der(der_bytes.view_of()) {
+        if (dw_expected_content_type_flags & CERT_QUERY_CONTENT_FLAG_PFX) != 0u32 {
+            if pdw_encoding != 0 { let _ = guest_write_u32(pdw_encoding, X509_ASN_ENCODING) }
+            if pdw_content_type != 0 { let _ = guest_write_u32(pdw_content_type, CERT_QUERY_CONTENT_PFX) }
+            if pdw_format_type != 0 { let _ = guest_write_u32(pdw_format_type, fmt_type) }
+            return WIN32_TRUE
+        }
+        if (dw_expected_content_type_flags & CERT_QUERY_CONTENT_FLAG_PFX_AND_LOAD) != 0u32 {
+            set_last_error(ERROR_NOT_SUPPORTED)
+            return WIN32_FALSE
+        }
+    }
+
+    if pdw_format_type != 0 { let _ = guest_write_u32(pdw_format_type, fmt_type) }
     set_last_error(CRYPT_E_NO_MATCH)
     WIN32_FALSE
 }

@@ -1004,3 +1004,51 @@ test "mock host: store enum, provider, registry, TLS, DPAPI, hashing, context, c
         }
     }
 }
+
+test "crypt encode object spc structs fallback" {
+    provide { port_guest_mem.GuestMemSys, Crypt32CoreHost.Unavailable } {
+        let st = Crypt32CoreState.new()
+        let id_enc = export_id_by_name("CryptEncodeObject") ?? 99u32
+        let out = scratch_alloc(mut st, 256u64, true)
+        let sz = scratch_alloc(mut st, 4u64, true)
+
+        // SPC_MINIMAL_CRITERIA_STRUCT via OID string (false -> 01 01 00).
+        let oid_min = scratch_alloc_cstr(mut st, "1.3.6.1.4.1.311.2.1.26")
+        let bval = scratch_alloc(mut st, 4u64, true)
+        wr_u32(sz, 256u32)
+        let sp0 = make_stack(mut st, [sz])
+        assert dispatch_by_id_with_host(mut st, id_enc, Win64Args { rcx: X509_ASN_ENCODING.to_u64(), rdx: oid_min, r8: bval, r9: out, rsp: sp0 }) == .Some(1u64)
+        assert rd_u32(sz) == 3u32 && rd_u8(out) == 0x01u8 && rd_u8(out + 1u64) == 0x01u8 && rd_u8(out + 2u64) == 0x00u8
+
+        // SPC_INDIRECT_DATA_CONTENT_STRUCT (2003) with SHA-1 DigestInfo SEQUENCE wrapper -> 62 bytes.
+        let ind = scratch_alloc(mut st, 64u64, true)
+        let oid_pe = scratch_alloc_cstr(mut st, "1.3.6.1.4.1.311.2.1.15")
+        let img = scratch_alloc_bytes(mut st, [0x30u8, 9u8, 3u8, 1u8, 0u8, 0xA0u8, 4u8, 0xA2u8, 2u8, 0x80u8, 0u8])
+        let oid_sha1 = scratch_alloc_cstr(mut st, "1.3.14.3.2.26")
+        let nul_p = scratch_alloc_bytes(mut st, [0x05u8, 0x00u8])
+        let dig = scratch_alloc_bytes(mut st, [0x11u8; 20])
+        wr_u64(ind, oid_pe)
+        wr_u32(ind + 8u64, 11u32)
+        wr_u64(ind + 16u64, img)
+        wr_u64(ind + 24u64, oid_sha1)
+        wr_u32(ind + 32u64, 2u32)
+        wr_u64(ind + 40u64, nul_p)
+        wr_u32(ind + 48u64, 20u32)
+        wr_u64(ind + 56u64, dig)
+        wr_u32(sz, 256u32)
+        let sp1 = make_stack(mut st, [sz])
+        assert dispatch_by_id_with_host(mut st, id_enc, Win64Args { rcx: X509_ASN_ENCODING.to_u64(), rdx: 2003u64, r8: ind, r9: out, rsp: sp1 }) == .Some(1u64)
+        assert rd_u32(sz) == 62u32 && rd_u8(out) == 0x30u8 && rd_u8(out + 1u64) == 60u8 && rd_u8(out + 27u64) == 0x30u8
+
+        // SPC_SIGINFO_STRUCT (2130): 128 encodes as signed DER INTEGER 02 02 00 80.
+        let sig = scratch_alloc(mut st, 40u64, true)
+        wr_u32(sig, 1u32)
+        wr_u32(sig + 36u64, 128u32)
+        wr_u32(sz, 256u32)
+        let sp2 = make_stack(mut st, [sz])
+        assert dispatch_by_id_with_host(mut st, id_enc, Win64Args { rcx: X509_ASN_ENCODING.to_u64(), rdx: 2130u64, r8: sig, r9: out, rsp: sp2 }) == .Some(1u64)
+        assert rd_u32(sz) == 39u32 && rd_u8(out + 35u64) == 2u8 && rd_u8(out + 36u64) == 2u8 && rd_u8(out + 37u64) == 0u8 && rd_u8(out + 38u64) == 0x80u8
+
+        st.destroy()
+    }
+}

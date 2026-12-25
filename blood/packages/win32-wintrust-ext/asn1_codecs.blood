@@ -838,7 +838,9 @@ priv fn decode_object_builtin_or_host(
     cap: u32,
 ) -> HostU32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
     let h = WintrustExtHost.crypt_decode_object(encoding, struct_type_va, encoded, flags, out_va, cap)
-    if !h.unavailable { return h }
+    let should_fallback = h.unavailable
+        || (!h.ok && (h.err == ERROR_NOT_SUPPORTED || h.err == ERROR_FILE_NOT_FOUND))
+    if !should_fallback { return h }
     let .Some(codec) = lookup_builtin_wvt_codec(struct_type_va) else { return h }
     let eff_cap = if out_va == 0u64 { 0u64 } else { cap.to_u64() }
     match try asn1_decode_buf(codec, encoded, guest_src, flags, out_va, eff_cap) {

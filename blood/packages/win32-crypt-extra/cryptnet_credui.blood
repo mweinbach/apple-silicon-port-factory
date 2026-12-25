@@ -167,38 +167,126 @@ pub fn i_cryptnet_is_connected() -> i32 {
     WIN32_FALSE
 }
 
+priv fn is_supported_url_scheme(scheme: [u8]) -> (bool, bool) {
+    let n = scheme.len()
+    if n < 3u64 || n > 5u64 {
+        return (false, false)
+    }
+    let lo: [u8; 5] = [0u8; 5]
+    for i in 0u64..n {
+        let b = scheme[i]
+        lo[i] = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+    }
+    if n == 3u64 && lo[0] == 102u8 && lo[1] == 116u8 && lo[2] == 112u8 { // ftp
+        return (true, false)
+    }
+    if n == 4u64 {
+        if lo[0] == 104u8 && lo[1] == 116u8 && lo[2] == 116u8 && lo[3] == 112u8 { return (true, false) } // http
+        if lo[0] == 102u8 && lo[1] == 105u8 && lo[2] == 108u8 && lo[3] == 101u8 { return (true, true) }  // file
+        if lo[0] == 108u8 && lo[1] == 100u8 && lo[2] == 97u8 && lo[3] == 112u8 { return (true, false) }  // ldap
+    }
+    if n == 5u64 {
+        if lo[0] == 104u8 && lo[1] == 116u8 && lo[2] == 116u8 && lo[3] == 112u8 && lo[4] == 115u8 { return (true, false) } // https
+        if lo[0] == 108u8 && lo[1] == 100u8 && lo[2] == 97u8 && lo[3] == 112u8 && lo[4] == 115u8 { return (true, false) } // ldaps
+    }
+    (false, false)
+}
+
+priv fn read_guest_wstr_probed(
+    va: u64,
+    max_units: u64,
+) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if va < 0x10000u64 {
+        return .None
+    }
+    let raw = std.bytes.Bytes.new()
+    for i in 0u64..max_units {
+        let .Ok(addr) = (try port_bytes.checked_add_u64(va, i * 2u64)) else { return .None }
+        let .Ok(addr1) = (try port_bytes.checked_add_u64(addr, 1u64)) else { return .None }
+        let .Ok(b0) = (try port_guest_mem.probe_ld8(addr)) else { return .None }
+        let .Ok(b1) = (try port_guest_mem.probe_ld8(addr1)) else { return .None }
+        if b0 == 0u8 && b1 == 0u8 {
+            return (try win32_rt_base.utf16le_to_utf8(raw.view_of())).ok()
+        }
+        raw.push_byte(b0)
+        raw.push_byte(b1)
+    }
+    .None
+}
+
+priv fn probe_guest_span_readable(va: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if va < 0x10000u64 || !checked_va_span(va, len) { return false }
+    let end = va + len
+    let cur = va
+    while cur < end {
+        if (try port_guest_mem.probe_ld8(cur)).is_err() { return false }
+        let step = end - cur
+        if step <= 4096u64 { break }
+        cur += 4096u64
+    }
+    (try port_guest_mem.probe_ld8(end - 1u64)).is_ok()
+}
+
 /// `I_CryptNetGetHostNameFromUrl(pwszUrl, cchHostName, pwszHostName) -> BOOL`.
 ///
 /// Extracts the authority host component from a `scheme://[user@]host[:port]/...`
-/// wide URL without performing any network or DNS lookup.
+/// wide URL without performing any network or DNS lookup. Preserves `LastError`
+/// on success; mirrors Windows `UrlGetPartW(..., cchHostName - 1, URL_PART_HOSTNAME)`
+/// sizing (`cchHostName == 1` -> `E_INVALIDARG`, insufficient buffer -> `E_POINTER`,
+/// unsupported/missing scheme -> `E_FAIL`).
 pub fn i_cryptnet_get_host_name_from_url(
     pwsz_url: u64,
     cch_host: u32,
     pwsz_host: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    let .Some(url) = read_guest_str(pwsz_url, true, MAX_GUEST_STR_CHARS) else {
+    if pwsz_url < 0x10000u64 || pwsz_host < 0x10000u64 || cch_host == 0u32 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
     }
-    if pwsz_host == 0 || cch_host == 0u32 {
+    let out_bytes = cch_host.to_u64() * 2u64
+    if !probe_guest_span_readable(pwsz_host, out_bytes) {
         set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(url) = read_guest_wstr_probed(pwsz_url, MAX_GUEST_STR_CHARS) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if !guest_write_u16(pwsz_host, 0u16) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if cch_host == 1u32 {
+        set_last_error(E_INVALIDARG.cast_unsigned())
         return WIN32_FALSE
     }
     let bytes = std.bytes.of_str(url)
     let n = bytes.len()
+    let start: u64 = 0
+    while start < n && bytes[start] == 32u8 {
+        start += 1
+    }
+    let scheme_colon: u64 = start
     let scheme_end: u64 = 0
     let found_scheme = false
-    if n >= 4 {
-        for i in 0u64..(n - 2) {
+    if n >= start + 4u64 {
+        for i in start..(n - 2u64) {
             if bytes[i] == 58u8 && bytes[i + 1] == 47u8 && bytes[i + 2] == 47u8 { // "://"
+                scheme_colon = i
                 scheme_end = i + 3
                 found_scheme = true
                 break
             }
         }
     }
-    if !found_scheme || scheme_end >= n {
-        set_last_error(ERROR_INVALID_PARAMETER)
+    if !found_scheme {
+        set_last_error(0x8000_4005u32) // E_FAIL
+        return WIN32_FALSE
+    }
+    let (scheme_ok, is_file) = is_supported_url_scheme(bytes.view_range(start, scheme_colon))
+    if !scheme_ok {
+        set_last_error(0x8000_4005u32) // E_FAIL
         return WIN32_FALSE
     }
     let auth_end = scheme_end
@@ -211,39 +299,47 @@ pub fn i_cryptnet_get_host_name_from_url(
             host_start = i + 1
         }
     }
-    if host_start >= auth_end {
-        set_last_error(ERROR_INVALID_PARAMETER)
-        return WIN32_FALSE
-    }
     let host_end = auth_end
-    if bytes[host_start] == 91u8 { // '[' IPv6 literal
-        let close = host_start + 1
-        while close < auth_end && bytes[close] != 93u8 {
-            close += 1
-        }
-        if close >= auth_end {
-            set_last_error(ERROR_INVALID_PARAMETER)
-            return WIN32_FALSE
-        }
-        host_end = close + 1
-    } else {
-        for i in host_start..auth_end {
-            if bytes[i] == 58u8 { // ':'
-                host_end = i
-                break
+    if host_start < auth_end {
+        if bytes[host_start] == 91u8 { // '[' IPv6 literal
+            let close = host_start + 1
+            while close < auth_end && bytes[close] != 93u8 {
+                close += 1
+            }
+            if close >= auth_end {
+                set_last_error(0x8000_4005u32) // E_FAIL
+                return WIN32_FALSE
+            }
+            host_end = close + 1
+        } else {
+            for i in host_start..auth_end {
+                if bytes[i] == 58u8 { // ':'
+                    host_end = i
+                    break
+                }
             }
         }
     }
     if host_end <= host_start {
-        set_last_error(ERROR_INVALID_PARAMETER)
+        if is_file {
+            return WIN32_TRUE
+        }
+        set_last_error(0x8000_4005u32) // E_FAIL
         return WIN32_FALSE
     }
     let .Ok(host) = (try std.text.from_utf8_slice(bytes.view_range(host_start, host_end))) else {
-        set_last_error(ERROR_INVALID_PARAMETER)
+        set_last_error(0x8000_4005u32) // E_FAIL
+        return WIN32_FALSE
+    }
+    let host_units = win32_rt_base.utf16_code_unit_len(host)
+    if host_units + 2u64 > cch_host.to_u64() {
+        let _ = guest_write_u16(pwsz_host, 0u16)
+        set_last_error(E_POINTER.cast_unsigned())
         return WIN32_FALSE
     }
     if (try win32_rt_base.write_wstr_u16(pwsz_host, cch_host.to_u64(), host)).is_err() {
-        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        let _ = guest_write_u16(pwsz_host, 0u16)
+        set_last_error(E_POINTER.cast_unsigned())
         return WIN32_FALSE
     }
     WIN32_TRUE

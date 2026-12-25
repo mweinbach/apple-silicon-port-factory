@@ -656,6 +656,65 @@ priv fn str_vec_contains(xs: [str], want: str) -> bool {
     false
 }
 
+priv fn cert_get_eku_oids_or_crypt32(
+    cert: u64,
+    flags: u32,
+) -> HostEkuResult needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
+    let direct = WintrustExtHost.cert_get_eku_oids(cert, flags)
+    if direct.kind >= 0i32 || direct.err != ERROR_NOT_SUPPORTED {
+        return direct
+    }
+    let .Some(fn_va) = WintrustExtHost.resolve_builtin_va("crypt32.dll", "CertGetEnhancedKeyUsage") else {
+        return direct
+    }
+    if fn_va == 0u64 { return direct }
+    let .Some(cb_va) = WintrustExtHost.local_alloc(0x40u32, 4u64) else {
+        return HostEkuResult { kind: -1i32, err: ERROR_NOT_ENOUGH_MEMORY, oids: [] }
+    }
+    let ok1 = WintrustExtHost.call_guest8(fn_va, cert, flags.to_u64(), 0u64, cb_va, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+    let le1 = win32_rt_base.tls_get_last_error()
+    if (ok1 & 0xFFFF_FFFFu64) == 0u64 && le1 != ERROR_MORE_DATA {
+        let _ = WintrustExtHost.local_free(cb_va)
+        return HostEkuResult { kind: -1i32, err: le1, oids: [] }
+    }
+    let need = rd_u32(cb_va).to_u64()
+    if need < 16u64 || need > 65536u64 {
+        let _ = WintrustExtHost.local_free(cb_va)
+        return HostEkuResult { kind: -1i32, err: ERROR_INVALID_DATA, oids: [] }
+    }
+    let .Some(buf_va) = WintrustExtHost.local_alloc(0x40u32, need) else {
+        let _ = WintrustExtHost.local_free(cb_va)
+        return HostEkuResult { kind: -1i32, err: ERROR_NOT_ENOUGH_MEMORY, oids: [] }
+    }
+    let ok2 = WintrustExtHost.call_guest8(fn_va, cert, flags.to_u64(), buf_va, cb_va, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+    let le2 = win32_rt_base.tls_get_last_error()
+    let _ = WintrustExtHost.local_free(cb_va)
+    if (ok2 & 0xFFFF_FFFFu64) == 0u64 {
+        let _ = WintrustExtHost.local_free(buf_va)
+        return HostEkuResult { kind: -1i32, err: le2, oids: [] }
+    }
+    let cnt = rd_u32(buf_va).to_u64()
+    let arr_va = rd_u64(buf_va + 8u64)
+    if cnt == 0u64 && le2 == 0x8009_2004u32 { // CRYPT_E_NOT_FOUND
+        let _ = WintrustExtHost.local_free(buf_va)
+        return HostEkuResult { kind: 0i32, err: 0u32, oids: [] }
+    }
+    let oids: Vec<str> = []
+    if cnt > 0u64 && arr_va != 0u64 && cnt <= 256u64 {
+        for i in 0u64..cnt {
+            if (try g_read_u64(arr_va, i * 8u64)) is .Ok(p) {
+                if p != 0u64 {
+                    if (try g_ascii(p, 128u64)) is .Ok(s) {
+                        oids.push(move s)
+                    }
+                }
+            }
+        }
+    }
+    let _ = WintrustExtHost.local_free(buf_va)
+    HostEkuResult { kind: 1i32, err: 0u32, oids: move oids }
+}
+
 priv fn op_wt_helper_check_cert_usage(
     a: Win64Args,
 ) -> i32 needs { port_guest_mem.GuestMemSys, WintrustExtHost } {
@@ -668,14 +727,14 @@ priv fn op_wt_helper_check_cert_usage(
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
     if target_oid.is_empty() { return fail_bool(ERROR_INVALID_PARAMETER) }
-    let ext = WintrustExtHost.cert_get_eku_oids(cert, CERT_FIND_EXT_ONLY_EKU)
+    let ext = cert_get_eku_oids_or_crypt32(cert, CERT_FIND_EXT_ONLY_EKU)
     if ext.kind < 0i32 {
         return fail_bool(if ext.err != 0u32 { ext.err } else { ERROR_INVALID_PARAMETER })
     }
     if ext.kind > 0i32 && !str_vec_contains(ext.oids.view_of(), target_oid) {
         return fail_bool(CERT_E_WRONG_USAGE_U32)
     }
-    let prop = WintrustExtHost.cert_get_eku_oids(cert, CERT_FIND_PROP_ONLY_EKU)
+    let prop = cert_get_eku_oids_or_crypt32(cert, CERT_FIND_PROP_ONLY_EKU)
     if prop.kind < 0i32 {
         return fail_bool(if prop.err != 0u32 { prop.err } else { ERROR_INVALID_PARAMETER })
     }

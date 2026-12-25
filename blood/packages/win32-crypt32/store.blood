@@ -75,8 +75,18 @@ priv struct CertRecord {
     seq_id: u64
 }
 
+priv struct SavedSystemCert {
+    encoding_type: u32
+    der: Vec<u8>
+    subject: str
+    serial: Vec<u8>
+    digests: CertDigests
+    props: Map<u32, Vec<u8>>
+}
+
 priv struct StoreRecord {
     name: str
+    bucket_key: str
     is_system: bool
     readonly: bool
     certs: Vec<u64>
@@ -110,7 +120,7 @@ pub fn UserIdentity.default_identity() -> UserIdentity {
         domain: "WORKGROUP"
         username: "user"
         display_name: "user"
-        user_principal: "user@WORKGROUP"
+        user_principal: ""
     }
 }
 
@@ -121,6 +131,7 @@ pub fn UserIdentity.default_identity() -> UserIdentity {
 /// guest-visible `CERT_CONTEXT` structs and DER buffers.
 pub struct Crypt32State {
     priv stores: win32_rt_base.HandleTable<StoreRecord>
+    priv system_stores: Map<str, Vec<SavedSystemCert>>
     priv chains: Map<u64, ChainRecord>
     priv msgs: win32_rt_base.HandleTable<MsgRecord>
     priv engines: win32_rt_base.HandleTable<ChainEngineRecord>
@@ -144,6 +155,7 @@ pub struct Crypt32State {
 pub fn Crypt32State.new() -> Crypt32State {
     Crypt32State {
         stores: win32_rt_base.HandleTable.new()
+        system_stores: Map.new()
         chains: Map.new()
         msgs: win32_rt_base.HandleTable.new()
         engines: win32_rt_base.HandleTable.new()
@@ -315,6 +327,7 @@ pub fn Crypt32State.destroy(mut state: Crypt32State) needs { port_guest_mem.Gues
     }
     state.certs = Map.new()
     state.stores = win32_rt_base.HandleTable.new()
+    state.system_stores = Map.new()
     state.chains = Map.new()
     state.msgs = win32_rt_base.HandleTable.new()
     state.engines = win32_rt_base.HandleTable.new()
@@ -625,6 +638,8 @@ priv fn add_validated_cert_to_store(
         set_last_error(ERROR_INVALID_HANDLE)
         return WIN32_FALSE
     }
+    let is_sys = store_view.is_system
+    let bkey = store_view.bucket_key.clone()
     if store_view.readonly {
         set_last_error(win32_abi_core.ERROR_ACCESS_DENIED)
         return WIN32_FALSE
@@ -683,6 +698,18 @@ priv fn add_validated_cert_to_store(
         }
     }
 
+    let saved_entry: Option<SavedSystemCert> = if is_sys && !bkey.is_empty() {
+        .Some(SavedSystemCert {
+            encoding_type
+            der: clone_u8_slice(der)
+            subject: subject.clone()
+            serial: clone_u8_slice(serial)
+            digests: clone_cert_digests(digests)
+            props: clone_props_map(eff_props)
+        })
+    } else {
+        .None
+    }
     let seq = state.next_seq
     state.next_seq += 1
     let init_refs: u64 = if pp_cert_context != 0 { 2 } else { 1 }
@@ -702,6 +729,10 @@ priv fn add_validated_cert_to_store(
         return WIN32_FALSE
     }
     let _ = store_push_ctx(mut state, inner, ctx_va)
+    if saved_entry is .Some(entry) {
+        let replace = disposition != CERT_STORE_ADD_ALWAYS
+        persist_system_store_add(mut state, bkey, move entry, replace)
+    }
     if pp_cert_context != 0 {
         let _ = guest_write_u64(pp_cert_context, ctx_va)
     }
@@ -712,8 +743,165 @@ priv fn add_validated_cert_to_store(
 // Certificate store & context APIs (`crypt32.dll`)
 // ---------------------------------------------------------------------------
 
-/// Win32 `CertOpenStore`. Supports `CERT_STORE_PROV_MEMORY` and
-/// `CERT_STORE_PROV_SYSTEM_{A,W}` (isolated in-memory stores; does not access
+priv const CERT_STORE_PROV_PKCS7: u64 = 5
+priv const CERT_STORE_PROV_COLLECTION: u64 = 11
+priv const CERT_STORE_PROV_SYSTEM_REGISTRY_A: u64 = 12
+priv const CERT_STORE_PROV_SYSTEM_REGISTRY_W: u64 = 13
+priv const CERT_STORE_PROV_PHYSICAL_W: u64 = 14
+priv const CERT_STORE_PROV_PHYSICAL_A: u64 = 15
+priv const CERT_SYSTEM_STORE_LOCATION_MASK: u32 = 0x00FF_0000
+
+priv fn ascii_upper_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b })
+    }
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? s.clone()
+}
+
+priv fn system_store_bucket_key(location: u32, name: str) -> str {
+    let up = ascii_upper_str(name)
+    let out = std.bytes.Bytes.with_capacity(up.len() + 12)
+    out.push_u64(location.to_u64())
+    out.push_byte(':')
+    out.push_str(up)
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? up
+}
+
+priv fn resolve_store_provider(raw: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if raw <= 0xFFFFu64 {
+        return .Some(raw)
+    }
+    let s = match (try win32_rt_base.read_cstr_u8(raw, 256)) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    if s == "Memory" { return .Some(CERT_STORE_PROV_MEMORY) }
+    if s == "PKCS7" { return .Some(CERT_STORE_PROV_PKCS7) }
+    if s == "System" || s == "SystemW" { return .Some(CERT_STORE_PROV_SYSTEM_W) }
+    if s == "SystemA" { return .Some(CERT_STORE_PROV_SYSTEM_A) }
+    if s == "Collection" { return .Some(CERT_STORE_PROV_COLLECTION) }
+    if s == "SystemRegistry" || s == "SystemRegistryW" { return .Some(CERT_STORE_PROV_SYSTEM_REGISTRY_W) }
+    if s == "SystemRegistryA" { return .Some(CERT_STORE_PROV_SYSTEM_REGISTRY_A) }
+    if s == "Physical" || s == "PhysicalW" { return .Some(CERT_STORE_PROV_PHYSICAL_W) }
+    if s == "PhysicalA" { return .Some(CERT_STORE_PROV_PHYSICAL_A) }
+    .None
+}
+
+priv fn parse_physical_store_spec(spec: str) -> Option<str> {
+    let slash = spec.len()
+    for i in 0u64..spec.len() {
+        if spec.byte(i) == '\\' {
+            slash = i
+            break
+        }
+    }
+    if slash == 0 || slash + 1u64 >= spec.len() {
+        return .None
+    }
+    let sys_b = std.bytes.Bytes.with_capacity(slash)
+    for i in 0u64..slash { sys_b.push_byte(spec.byte(i)) }
+    let phys_b = std.bytes.Bytes.with_capacity(spec.len() - slash - 1u64)
+    for i in (slash + 1u64)..spec.len() { phys_b.push_byte(spec.byte(i)) }
+    let .Ok(sys_name) = (try std.bytes.Bytes.into_str(move sys_b)) else { return .None }
+    let .Ok(phys_name) = (try std.bytes.Bytes.into_str(move phys_b)) else { return .None }
+    if ascii_upper_str(phys_name) != ".DEFAULT" {
+        return .None
+    }
+    .Some(move sys_name)
+}
+
+priv fn clone_cert_digests(d: CertDigests) -> CertDigests {
+    CertDigests {
+        sha1: clone_u8_slice(d.sha1.view_of())
+        md5: clone_u8_slice(d.md5.view_of())
+        sha256: clone_u8_slice(d.sha256.view_of())
+        pubkey_md5: clone_u8_slice(d.pubkey_md5.view_of())
+    }
+}
+
+priv fn clone_saved_cert(item: SavedSystemCert) -> SavedSystemCert {
+    SavedSystemCert {
+        encoding_type: item.encoding_type
+        der: clone_u8_slice(item.der.view_of())
+        subject: item.subject.clone()
+        serial: clone_u8_slice(item.serial.view_of())
+        digests: clone_cert_digests(item.digests)
+        props: clone_props_map(item.props)
+    }
+}
+
+priv fn clone_saved_certs(items: [SavedSystemCert]) -> Vec<SavedSystemCert> {
+    let out: Vec<SavedSystemCert> = Vec.with_capacity(items.len())
+    for item in items {
+        out.push(clone_saved_cert(item))
+    }
+    out
+}
+
+priv fn saved_cert_from_raw_der(der: [u8]) -> SavedSystemCert {
+    let subj = ""
+    let ser: Vec<u8> = Vec.new()
+    if parse_x509_tbs(der) is .Some(parsed) {
+        let attrs = parse_x500_name(parsed.subject_der.view_of()) ?? Vec.new()
+        subj = format_x500_name(attrs.view_of(), 3u32)
+        let n = parsed.serial_le.len()
+        ser = Vec.with_capacity(n)
+        for i in 0u64..n {
+            ser.push(parsed.serial_le[n - 1u64 - i])
+        }
+    }
+    SavedSystemCert {
+        encoding_type: X509_ASN_ENCODING
+        der: clone_u8_slice(der)
+        subject: subj
+        serial: ser
+        digests: CertDigests { sha1: Vec.new(), md5: Vec.new(), sha256: Vec.new(), pubkey_md5: Vec.new() }
+        props: Map.new()
+    }
+}
+
+priv fn persist_system_store_add(
+    mut state: Crypt32State,
+    bucket: str,
+    move entry: SavedSystemCert,
+    replace: bool,
+) {
+    let existing = state.system_stores.remove(bucket) ?? Vec.new()
+    if replace {
+        let kept: Vec<SavedSystemCert> = Vec.with_capacity(existing.len() + 1u64)
+        for item in existing.view_of() {
+            if !slices_equal(item.der.view_of(), entry.der.view_of()) {
+                kept.push(clone_saved_cert(item))
+            }
+        }
+        kept.push(move entry)
+        state.system_stores.insert(bucket.clone(), move kept)
+    } else {
+        existing.push(move entry)
+        state.system_stores.insert(bucket.clone(), move existing)
+    }
+}
+
+priv fn persist_system_store_remove(mut state: Crypt32State, bucket: str, der: [u8]) {
+    let .Some(existing) = state.system_stores.remove(bucket) else { return }
+    let kept: Vec<SavedSystemCert> = Vec.with_capacity(existing.len())
+    let dropped = false
+    for item in existing.view_of() {
+        if !dropped && slices_equal(item.der.view_of(), der) {
+            dropped = true
+        } else {
+            kept.push(clone_saved_cert(item))
+        }
+    }
+    state.system_stores.insert(bucket.clone(), move kept)
+}
+
+/// Win32 `CertOpenStore`. Supports `CERT_STORE_PROV_MEMORY`,
+/// `CERT_STORE_PROV_SYSTEM_{A,W}`, `CERT_STORE_PROV_SYSTEM_REGISTRY_{A,W}`,
+/// `CERT_STORE_PROV_PHYSICAL_{A,W}` (`.Default`), `CERT_STORE_PROV_COLLECTION`,
+/// and `CERT_STORE_PROV_PKCS7` (isolated in-memory stores; does not access
 /// the host macOS Keychain silently).
 pub fn cert_open_store(
     mut state: Crypt32State,
@@ -729,15 +917,34 @@ pub fn cert_open_store(
         set_last_error(ERROR_INVALID_HANDLE)
         return 0
     }
+    let .Some(prov) = resolve_store_provider(lpsz_store_provider) else {
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return 0
+    }
     let readonly = (dw_flags & CERT_STORE_READONLY_FLAG) != 0u32
-    let record = match lpsz_store_provider {
-        CERT_STORE_PROV_MEMORY => StoreRecord {
+    let loc = dw_flags & CERT_SYSTEM_STORE_LOCATION_MASK
+    let eff_loc = if loc == 0u32 { CERT_SYSTEM_STORE_CURRENT_USER } else { loc }
+    let seed_certs: Vec<SavedSystemCert> = Vec.new()
+    let record = match prov {
+        CERT_STORE_PROV_MEMORY | CERT_STORE_PROV_COLLECTION => StoreRecord {
             name: ""
+            bucket_key: ""
             is_system: false
             readonly
             certs: Vec.new()
         }
-        CERT_STORE_PROV_SYSTEM_A => {
+        CERT_STORE_PROV_PKCS7 => {
+            let .Some(blob) = read_guest_data_blob(pv_para, C32_MAX_CMS_LEN) else { return 0 }
+            let .Some(msg) = parse_cms_content_info(blob.view_of()) else {
+                set_last_error(CRYPT_E_ASN1_BADTAG)
+                return 0
+            }
+            for der in msg.certs.view_of() {
+                seed_certs.push(saved_cert_from_raw_der(der.view_of()))
+            }
+            StoreRecord { name: "", bucket_key: "", is_system: false, readonly, certs: Vec.new() }
+        }
+        CERT_STORE_PROV_SYSTEM_A | CERT_STORE_PROV_SYSTEM_REGISTRY_A => {
             let name = match (try win32_rt_base.read_cstr_u8(pv_para, 1024)) {
                 .Ok(s) => s
                 .Err(e) => {
@@ -749,9 +956,13 @@ pub fn cert_open_store(
                 set_last_error(ERROR_INVALID_PARAMETER)
                 return 0
             }
-            StoreRecord { name, is_system: true, readonly, certs: Vec.new() }
+            let bkey = system_store_bucket_key(eff_loc, name)
+            if state.system_stores.get_view(bkey) is .Some(saved) {
+                seed_certs = clone_saved_certs(saved.view_of())
+            }
+            StoreRecord { name, bucket_key: bkey, is_system: true, readonly, certs: Vec.new() }
         }
-        CERT_STORE_PROV_SYSTEM_W => {
+        CERT_STORE_PROV_SYSTEM_W | CERT_STORE_PROV_SYSTEM_REGISTRY_W => {
             let name = match (try win32_rt_base.read_wstr_u16(pv_para, 1024)) {
                 .Ok(s) => s
                 .Err(e) => {
@@ -763,20 +974,66 @@ pub fn cert_open_store(
                 set_last_error(ERROR_INVALID_PARAMETER)
                 return 0
             }
-            StoreRecord { name, is_system: true, readonly, certs: Vec.new() }
+            let bkey = system_store_bucket_key(eff_loc, name)
+            if state.system_stores.get_view(bkey) is .Some(saved) {
+                seed_certs = clone_saved_certs(saved.view_of())
+            }
+            StoreRecord { name, bucket_key: bkey, is_system: true, readonly, certs: Vec.new() }
+        }
+        CERT_STORE_PROV_PHYSICAL_A | CERT_STORE_PROV_PHYSICAL_W => {
+            let spec = if prov == CERT_STORE_PROV_PHYSICAL_W {
+                match (try win32_rt_base.read_wstr_u16(pv_para, 1024)) {
+                    .Ok(s) => s
+                    .Err(e) => {
+                        set_last_error(e.win32_code())
+                        return 0
+                    }
+                }
+            } else {
+                match (try win32_rt_base.read_cstr_u8(pv_para, 1024)) {
+                    .Ok(s) => s
+                    .Err(e) => {
+                        set_last_error(e.win32_code())
+                        return 0
+                    }
+                }
+            }
+            let .Some(sys_name) = parse_physical_store_spec(spec) else {
+                set_last_error(ERROR_NOT_SUPPORTED)
+                return 0
+            }
+            let bkey = system_store_bucket_key(eff_loc, sys_name)
+            if state.system_stores.get_view(bkey) is .Some(saved) {
+                seed_certs = clone_saved_certs(saved.view_of())
+            }
+            StoreRecord { name: sys_name, bucket_key: bkey, is_system: true, readonly, certs: Vec.new() }
         }
         _ => {
             set_last_error(ERROR_NOT_SUPPORTED)
             return 0
         }
     }
-    match (try state.stores.insert(.Other, move record)) {
+    let handle = match (try state.stores.insert(.Other, move record)) {
         .Ok(raw) => tag_handle(HCERTSTORE_TAG, raw)
         .Err(e) => {
             set_last_error(e.win32_code())
-            0
+            return 0
         }
     }
+    if !seed_certs.is_empty() {
+        let .Some(inner) = untag_handle(handle, HCERTSTORE_TAG) else { return handle }
+        for item in seed_certs.view_of() {
+            let seq = state.next_seq
+            state.next_seq += 1
+            if alloc_cert_context_record(
+                mut state, item.encoding_type, item.der.view_of(), item.subject,
+                item.serial.view_of(), item.digests, item.props, 1, handle, true, seq,
+            ) is .Some(ctx_va) {
+                let _ = store_push_ctx(mut state, inner, ctx_va)
+            }
+        }
+    }
+    handle
 }
 
 /// Win32 `CertOpenSystemStoreA`.
@@ -1063,11 +1320,19 @@ pub fn cert_delete_certificate_from_store(
     }
     let was_in_store = rec.in_store
     let store_handle = rec.store_handle
+    let der_copy = if was_in_store { clone_u8_slice(rec.der.view_of()) } else { Vec.new() }
     rec.in_store = false
     state.certs.insert(p_cert_context, move rec)
     if was_in_store {
+        let bkey = ""
         if untag_handle(store_handle, HCERTSTORE_TAG) is .Some(inner) {
+            if state.stores.get(inner) is .Some(sv) {
+                if sv.is_system { bkey = sv.bucket_key.clone() }
+            }
             let _ = store_remove_ctx(mut state, inner, p_cert_context)
+        }
+        if !bkey.is_empty() {
+            persist_system_store_remove(mut state, bkey, der_copy.view_of())
         }
         // Drop store's own reference.
         let _ = release_cert_ref(mut state, p_cert_context)

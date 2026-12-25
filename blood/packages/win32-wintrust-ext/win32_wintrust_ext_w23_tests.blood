@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit tests covering `win32_wintrust_ext` leaf fallbacks: lowercase
+// `system32` catalog path, `decode_object_builtin_or_host` `ERROR_NOT_SUPPORTED`
+// fallback, `WTHelperGetKnownUsages` & `WTHelperCheckCertUsage` `crypt32.dll`
+// fallbacks, and `host_read_exact_at` file-pointer restoration.
+// Derived from Wine 12.0-rc2 dlls/wintrust/tests/ and crates/win32-rt/src/misc/wintrust/.
+// Copyright 2001 Rein Klazes, 2004-2010 Juan Lang, and the Wine project authors.
+namespace win32_wintrust_ext
+
+priv const W23_FN_FIND_OID: u64 = 0x7300_0001u64
+priv const W23_FN_SET_FP: u64 = 0x7300_0002u64
+priv const W23_FN_GET_EKU: u64 = 0x7300_0003u64
+
+@derive(Copy)
+priv struct W23MockState {
+    file_pos: u64
+    seek_calls: u32
+    oid_entry_va: u64
+    eku_oid_va: u64
+    scratch_base: u64
+    scratch_off: u64
+}
+
+priv layer W23MockWtHost(
+    move sh: std.sync.Shared<std.sync.Mutex<W23MockState>>,
+): WintrustExtHost needs { port_guest_mem.GuestMemSys } {
+    fn is_readable(addr: u64, len: u64) -> bool { probe_guest_span(addr, len, false) }
+    fn is_writable(addr: u64, len: u64) -> bool { probe_guest_span(addr, len, true) }
+    fn heap_alloc_size(_addr: u64) -> Option<u64> { .None }
+    fn is_valid_callback(_va: u64) -> bool { false }
+    fn call_guest8(fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64, _a4: u64, _a5: u64, _a6: u64, _a7: u64) -> Option<u64> {
+        let _ = a0
+        if fn_va == W23_FN_FIND_OID {
+            let s = (try win32_rt_base.read_cstr_u8(a1, 64u64)).ok() ?? ""
+            if s == "1.3.6.1.5.5.7.3.3" && a2 == 7u64 {
+                return .Some(std.sync.Shared.with_mutex(sh) { m => m.oid_entry_va })
+            }
+            return .Some(0u64)
+        }
+        if fn_va == W23_FN_SET_FP && a3 == 1u64 {
+            return .Some(std.sync.Shared.with_mutex(sh) { m => m.file_pos })
+        }
+        if fn_va == W23_FN_GET_EKU {
+            if a1 == CERT_FIND_PROP_ONLY_EKU.to_u64() {
+                wr_u32(a3, 16u32)
+                if a2 != 0u64 {
+                    wr_u32(a2, 0u32)
+                    wr_u64(a2 + 8u64, 0u64)
+                }
+                win32_rt_base.tls_set_last_error(0x8009_2004u32)
+                return .Some(1u64)
+            }
+            let oid_va = std.sync.Shared.with_mutex(sh) { m => m.eku_oid_va }
+            wr_u32(a3, 24u32)
+            if a2 != 0u64 {
+                wr_u32(a2, 1u32)
+                wr_u64(a2 + 8u64, a2 + 16u64)
+                wr_u64(a2 + 16u64, oid_va)
+            }
+            win32_rt_base.tls_set_last_error(0u32)
+            return .Some(1u64)
+        }
+        .None
+    }
+    fn resolve_builtin_va(dll: str, name: str) -> Option<u64> {
+        if dll == "crypt32.dll" && name == "CryptFindOIDInfo" { return .Some(W23_FN_FIND_OID) }
+        if dll == "kernel32.dll" && name == "SetFilePointer" { return .Some(W23_FN_SET_FP) }
+        if dll == "crypt32.dll" && name == "CertGetEnhancedKeyUsage" { return .Some(W23_FN_GET_EKU) }
+        .None
+    }
+    fn local_alloc(_flags: u32, size: u64) -> Option<u64> {
+        .Some(std.sync.Shared.with_mutex(sh) { mut m =>
+            let va = m.scratch_base + m.scratch_off
+            m.scratch_off += (size + 7u64) & (std.u64.MAX ^ 7u64)
+            va
+        })
+    }
+    fn local_free(_ptr: u64) -> bool { true }
+    fn now_filetime() -> u64 { 0u64 }
+    fn random_bytes(_len: u32) -> Option<Vec<u8>> { .None }
+    fn process_id() -> u32 { 1u32 }
+    fn hash_bytes(_alg: u32, _data: [u8]) -> Option<Vec<u8>> { .None }
+    fn rsa_verify_pkcs1(_a: u32, _m: [u8], _e: [u8], _d: [u8], _s: [u8]) -> Option<bool> { .None }
+    fn verify_cert_signed_by_der(_s: [u8], _i: [u8]) -> Option<bool> { .None }
+    fn verify_cmsg_signer_info_signature(_s: u64, _c: [u8]) -> Option<bool> { .None }
+    fn reg_open_or_create(_r: u64, _k: str, _c: bool) -> HostU64 { HostU64.fail(ERROR_NOT_SUPPORTED) }
+    fn reg_close(_h: u64) {}
+    fn reg_set_value(_h: u64, _n: str, _t: u32, _d: [u8]) -> HostStatus { HostStatus.fail(ERROR_NOT_SUPPORTED) }
+    fn reg_query_value(_h: u64, _n: str) -> HostRegValue { HostRegValue.fail(ERROR_NOT_SUPPORTED) }
+    fn reg_delete_key(_r: u64, _k: str) -> HostStatus { HostStatus.fail(ERROR_NOT_SUPPORTED) }
+    fn system_dir() -> str { "C:\\Windows\\System32" }
+    fn path_absolute(_p: str) -> Option<str> { .None }
+    fn is_dos_device_name(_p: str) -> bool { false }
+    fn dir_ensure_no_symlink(_p: str, _c: bool) -> HostStatus { HostStatus.fail(ERROR_NOT_SUPPORTED) }
+    fn file_open(_p: str, _a: u32, _d: u32, _f: u32) -> HostU64 { HostU64.fail(ERROR_NOT_SUPPORTED) }
+    fn file_close(_h: u64) {}
+    fn file_info(_h: u64) -> HostFileInfo { HostFileInfo.fail(ERROR_NOT_SUPPORTED) }
+    fn file_read_at(_h: u64, offset: u64, len: u64) -> HostBytes {
+        std.sync.Shared.with_mutex(sh) { mut m => m.file_pos = offset + len }
+        HostBytes.success([0x4Du8, 0x5Au8])
+    }
+    fn file_read_seq(_h: u64, _m: u64) -> HostBytes { HostBytes.fail(ERROR_NOT_SUPPORTED) }
+    fn file_write(_h: u64, _d: [u8]) -> HostU32 { HostU32.fail(ERROR_NOT_SUPPORTED) }
+    fn file_flush(_h: u64) -> HostStatus { HostStatus.fail(ERROR_NOT_SUPPORTED) }
+    fn file_seek(_h: u64, offset: i64, method: u32) -> HostStatus {
+        if method == 0u32 && offset >= 0i64 {
+            std.sync.Shared.with_mutex(sh) { mut m =>
+                m.file_pos = offset.cast_unsigned()
+                m.seek_calls += 1u32
+            }
+            HostStatus.success()
+        } else {
+            HostStatus.fail(ERROR_INVALID_PARAMETER)
+        }
+    }
+    fn file_get_attributes(_p: str) -> Option<u32> { .None }
+    fn file_set_attributes(_p: str, _a: u32) -> HostStatus { HostStatus.fail(ERROR_NOT_SUPPORTED) }
+    fn file_delete(_p: str) -> HostStatus { HostStatus.fail(ERROR_NOT_SUPPORTED) }
+    fn file_move(_s: str, _d: str, _r: bool) -> HostStatus { HostStatus.fail(ERROR_NOT_SUPPORTED) }
+    fn file_list_cat_files(_d: str) -> HostStrings { HostStrings.fail(ERROR_NOT_SUPPORTED) }
+    fn image_get_cert_header(_h: u64, _i: u32) -> HostBytes { HostBytes.fail(ERROR_NOT_SUPPORTED) }
+    fn image_get_cert_data(_h: u64, _i: u32) -> HostBytes { HostBytes.fail(ERROR_NOT_SUPPORTED) }
+    fn image_add_cert(_h: u64, _c: [u8]) -> HostU32 { HostU32.fail(ERROR_NOT_SUPPORTED) }
+    fn image_remove_cert(_h: u64, _i: u32) -> HostStatus { HostStatus.fail(ERROR_NOT_SUPPORTED) }
+    fn cert_create_context(_e: u32, _d: [u8]) -> u64 { 0u64 }
+    fn cert_duplicate_context(_c: u64) -> u64 { 0u64 }
+    fn cert_free_context(_c: u64) {}
+    fn cert_open_store_mem() -> u64 { 0u64 }
+    fn cert_open_store_system(_hp: u64, _f: u32, _n: str) -> u64 { 0u64 }
+    fn cert_duplicate_store(_s: u64) -> u64 { 0u64 }
+    fn cert_close_store(_s: u64) {}
+    fn cert_store_is_valid(_s: u64) -> bool { false }
+    fn cert_add_encoded_to_store(_s: u64, _e: u32, _d: [u8], _dp: u32) -> bool { false }
+    fn cert_copy_store_certs_with_props(_s: u64, _d: u64) {}
+    fn cert_enum_in_store(_s: u64, _p: u64) -> u64 { 0u64 }
+    fn cert_find_by_sha1(_s: u64, _e: u32, _h: [u8]) -> u64 { 0u64 }
+    fn cert_get_subject_from_store(_s: u64, _e: u32, _i: [u8], _sr: [u8]) -> u64 { 0u64 }
+    fn cert_get_issuer_from_store(_s: u64, _c: u64, _p: u64, _f: u32) -> HostIssuerResult { HostIssuerResult { ctx: 0u64, out_flags: 0u32 } }
+    fn cert_get_property(_c: u64, _p: u32, _o: u64, _cap: u32) -> HostU32 { HostU32.fail(ERROR_NOT_SUPPORTED) }
+    fn cert_get_eku_oids(_c: u64, _f: u32) -> HostEkuResult { HostEkuResult.fail(ERROR_NOT_SUPPORTED) }
+    fn cert_get_chain(_e: u64, _c: u64, _ht: bool, _t: u64, _x: u64, _p: u64, _f: u32) -> u64 { 0u64 }
+    fn cert_duplicate_chain(_c: u64) -> u64 { 0u64 }
+    fn cert_free_chain(_c: u64) {}
+    fn cert_verify_chain_policy(_p: u64, _c: u64, _f: u32, _e: u64) -> HostU32 { HostU32.fail(ERROR_NOT_SUPPORTED) }
+    fn crypt_msg_open_decode_signed(_e: u32) -> u64 { 0u64 }
+    fn crypt_msg_update_final(_h: u64, _d: [u8]) -> bool { false }
+    fn crypt_msg_get_signer_count(_h: u64) -> Option<u32> { .None }
+    fn crypt_msg_get_signer_info(_h: u64, _o: u64, _c: u32) -> HostU32 { HostU32.fail(ERROR_NOT_SUPPORTED) }
+    fn crypt_msg_duplicate(_h: u64) -> u64 { 0u64 }
+    fn crypt_msg_close(_h: u64) {}
+    fn crypt_decode_object(_e: u32, _st: u64, _enc: [u8], _f: u32, _o: u64, _c: u32) -> HostU32 { HostU32.fail(ERROR_NOT_SUPPORTED) }
+    fn crypt_known_usage_oids() -> Vec<u64> { [] }
+    fn cryptui_dlg_cert_mgr(_d: u64) -> i32 { 0i32 }
+}
+
+priv fn w23_wt_cstr(va: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.of_str(s)
+    write_bytes_slice(va, b.view_of())
+    port_guest_mem.GuestMemSys.wr_u8(va + b.len(), 0u8)
+    va
+}
+
+test "w23 wintrust system32 normalization and host fallbacks" {
+    provide { port_guest_mem.GuestMemSys } {
+        let page = port_guest_mem.GuestMemSys.vm_alloc(0, 16_384, port_guest_mem.PROT_RW, 0)
+        assert page != 0u64
+        let oid_entry = page + 0x100u64
+        let eku_ok = w23_wt_cstr(page + 0x200u64, "1.3.6.1.5.5.7.3.1")
+        let eku_bad = w23_wt_cstr(page + 0x240u64, "1.3.6.1.5.5.7.3.3")
+        let cert_ctx = page + 0x300u64
+        let scratch = page + 0x400u64
+        let ms = std.sync.Shared.new_mutex(W23MockState {
+            file_pos: 17u64, seek_calls: 0u32, oid_entry_va: oid_entry,
+            eku_oid_va: eku_ok, scratch_base: scratch, scratch_off: 0u64,
+        })
+        provide { W23MockWtHost(ms.share()) } {
+            let st = WintrustExtState.new()
+            let dir = admin_directory_for([0u8; 16])
+            assert dir.starts_with("C:\\Windows\\system32\\catroot\\")
+
+            // decode_object_builtin_or_host falls back when host returns ERROR_NOT_SUPPORTED.
+            let min_der: [u8; 3] = [0x01u8, 0x01u8, 0xFFu8]
+            let out = page + 0x600u64
+            let dec = decode_object_builtin_or_host(X509_ASN_ENCODING, 2001u64, min_der, 0u64, 0u32, out, 16u32)
+            assert dec.ok && dec.val == 4u32 && rd_u32(out) == 1u32
+
+            // host_read_exact_at saves and restores file position when host advances cursor.
+            let got = (try host_read_exact_at(1u64, 0u64, 2u64)).ok() ?? []
+            assert got.len() == 2u64 && got[0] == 0x4Du8 && got[1] == 0x5Au8
+            let (pos_after, seeks) = std.sync.Shared.with_mutex(ms) { m => (m.file_pos, m.seek_calls) }
+            assert pos_after == 17u64 && seeks == 1u32
+
+            // WTHelperGetKnownUsages falls back to CryptFindOIDInfo.
+            let slot = page + 0x640u64
+            assert op_wt_helper_get_known_usages(mut st, Win64Args.from_host_call(1u64, slot, 0u64, 0u64, 0u64)) == WIN32_TRUE
+            let arr = rd_u64(slot)
+            assert arr != 0u64 && rd_u64(arr) == oid_entry && rd_u64(arr + 8u64) == 0u64
+            assert op_wt_helper_get_known_usages(mut st, Win64Args.from_host_call(2u64, slot, 0u64, 0u64, 0u64)) == WIN32_TRUE
+
+            // WTHelperCheckCertUsage falls back to CertGetEnhancedKeyUsage.
+            assert op_wt_helper_check_cert_usage(Win64Args.from_host_call(cert_ctx, eku_ok, 0u64, 0u64, 0u64)) == WIN32_TRUE
+            assert op_wt_helper_check_cert_usage(Win64Args.from_host_call(cert_ctx, eku_bad, 0u64, 0u64, 0u64)) == WIN32_FALSE
+            assert win32_rt_base.tls_get_last_error() == CERT_E_WRONG_USAGE_U32
+
+            st.destroy()
+        }
+        std.sync.Shared.release_mutex(move ms)
+        assert port_guest_mem.GuestMemSys.vm_free(page, 16_384) == 0
+    }
+}

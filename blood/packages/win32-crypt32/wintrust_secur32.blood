@@ -330,6 +330,13 @@ pub fn win_verify_trust_ex(
 // `secur32.dll` (and `sspicli.dll` forward targets)
 // ---------------------------------------------------------------------------
 
+priv fn is_valid_extended_name_format(fmt: i32) -> bool {
+    match fmt {
+        1 | 2 | 3 | 6 | 7 | 8 | 9 | 10 | 12 | 13 | 14 => true
+        _ => false
+    }
+}
+
 priv fn format_user_name(id: UserIdentity, name_format: i32) -> Option<str> {
     match name_format {
         NAME_SAM_COMPATIBLE => {
@@ -339,8 +346,8 @@ priv fn format_user_name(id: UserIdentity, name_format: i32) -> Option<str> {
             out.push_str(id.username)
             (try std.bytes.Bytes.into_str(move out)).ok()
         }
-        NAME_DISPLAY => .Some(id.display_name.clone())
-        NAME_USER_PRINCIPAL => .Some(id.user_principal.clone())
+        NAME_DISPLAY => if id.display_name.is_empty() { .None } else { .Some(id.display_name.clone()) }
+        NAME_USER_PRINCIPAL => if id.user_principal.is_empty() { .None } else { .Some(id.user_principal.clone()) }
         _ => .None
     }
 }
@@ -356,7 +363,7 @@ priv fn get_user_name_ex_impl(
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u8
     }
-    if name_format == NAME_UNKNOWN {
+    if name_format == NAME_UNKNOWN || !is_valid_extended_name_format(name_format) {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u8
     }

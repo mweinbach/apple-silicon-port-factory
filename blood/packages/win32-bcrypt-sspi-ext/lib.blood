@@ -718,7 +718,14 @@ pub fn free_local_mem(
         return if local_heap_free(mut st, ptr) { 0u64 } else { ptr }
     }
     if BcryptSspiExtHost.local_free(ptr) is .Some(ok) {
-        return if ok { 0u64 } else { ptr }
+        if !ok {
+            let err = win32_rt_base.tls_get_last_error()
+            if err == 0u32 || err == 487u32 {
+                win32_rt_base.tls_set_last_error(6u32)
+            }
+            return ptr
+        }
+        return 0u64
     }
     ptr
 }

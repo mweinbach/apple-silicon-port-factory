@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Authenticode SPC / Catalog DER encoders for `CryptEncodeObject` when
+// `Crypt32CoreHost.oid_encode` is unavailable. Based on Microsoft Authenticode
+// PE specification and Wine 12.0-rc2 include/{wintrust,mscat,wincrypt}.h
+// (LGPL-2.1-or-later). Copyright 2004-2008 Juan Lang, 2006 Juan Lang for
+// CodeWeavers, and the Wine project authors.
+namespace win32_crypt32_core
+
+priv const SPC_SP_AGENCY_INFO_STRUCT: u64 = 2000u64
+priv const SPC_MINIMAL_CRITERIA_STRUCT: u64 = 2001u64
+priv const SPC_FINANCIAL_CRITERIA_STRUCT: u64 = 2002u64
+priv const SPC_INDIRECT_DATA_CONTENT_STRUCT: u64 = 2003u64
+priv const SPC_PE_IMAGE_DATA_STRUCT: u64 = 2004u64
+priv const SPC_SP_OPUS_INFO_STRUCT: u64 = 2005u64
+priv const SPC_STATEMENT_TYPE_STRUCT: u64 = 2006u64
+priv const SPC_LINK_STRUCT: u64 = 2007u64
+priv const SPC_SIGINFO_STRUCT: u64 = 2130u64
+
+priv const CRYPT_E_INVALID_IA5_STRING_CORE: u32 = 0x8009_2022u32
+
+priv fn resolve_extra_encode_oid(s: str) -> u64 {
+    if s == "1.3.6.1.4.1.311.2.1.4" { return SPC_INDIRECT_DATA_CONTENT_STRUCT }
+    if s == "1.3.6.1.4.1.311.2.1.10" { return SPC_SP_AGENCY_INFO_STRUCT }
+    if s == "1.3.6.1.4.1.311.2.1.11" { return SPC_STATEMENT_TYPE_STRUCT }
+    if s == "1.3.6.1.4.1.311.2.1.12" { return SPC_SP_OPUS_INFO_STRUCT }
+    if s == "1.3.6.1.4.1.311.2.1.15" { return SPC_PE_IMAGE_DATA_STRUCT }
+    if s == "1.3.6.1.4.1.311.2.1.25" || s == "1.3.6.1.4.1.311.2.1.28" { return SPC_LINK_STRUCT }
+    if s == "1.3.6.1.4.1.311.2.1.26" { return SPC_MINIMAL_CRITERIA_STRUCT }
+    if s == "1.3.6.1.4.1.311.2.1.27" { return SPC_FINANCIAL_CRITERIA_STRUCT }
+    if s == "1.3.6.1.4.1.311.2.1.30" { return SPC_SIGINFO_STRUCT }
+    0u64
+}
+
+priv fn read_wstr_units_core(va: u64, max_units: u64) -> Result<Vec<u16>, u32>
+    needs { port_guest_mem.GuestMemSys, Crypt32CoreHost }
+{
+    if va == 0u64 { return .Err(ERROR_INVALID_DATA) }
+    let out: Vec<u16> = []
+    for i in 0u64..max_units {
+        let .Some(addr) = checked_add64(va, i * 2u64) else { return .Err(ERROR_INVALID_DATA) }
+        if !can_read_guest(addr, 2u64) { return .Err(ERROR_INVALID_DATA) }
+        let u = rd_u16(addr)
+        if u == 0u16 { return .Ok(move out) }
+        out.push(u)
+    }
+    .Err(ERROR_INVALID_DATA)
+}
+
+priv fn encode_spc_ia5_wstr_core(tag: u8, va: u64) -> Result<Vec<u8>, u32>
+    needs { port_guest_mem.GuestMemSys, Crypt32CoreHost }
+{
+    let units = read_wstr_units_core(va, 16384u64)?
+    let raw = Vec.with_capacity<u8>(units.len())
+    for i in 0u64..units.len() {
+        if units[i] > 0x7Fu16 { return .Err(CRYPT_E_INVALID_IA5_STRING_CORE) }
+        raw.push(units[i].to_u8())
+    }
+    .Ok(encode_der_tlv(tag, raw.view_of()))
+}
+
+priv fn encode_spc_string_core(va: u64) -> Result<Vec<u8>, u32>
+    needs { port_guest_mem.GuestMemSys, Crypt32CoreHost }
+{
+    let units = read_wstr_units_core(va, 16384u64)?
+    let bmp = Vec.with_capacity<u8>(units.len() * 2u64)
+    for i in 0u64..units.len() {
+        let u = units[i]
+        bmp.push(((u >> 8) & 0xFFu16).to_u8())
+        bmp.push((u & 0xFFu16).to_u8())
+    }
+    .Ok(encode_der_tlv(0x80u8, bmp.view_of()))
+}
+
+priv fn encode_spc_link_core(va: u64) -> Result<Vec<u8>, u32>
+    needs { port_guest_mem.GuestMemSys, Crypt32CoreHost }
+{
+    if !can_read_guest(va, 40u64) { return .Err(ERROR_INVALID_DATA) }
+    let choice = rd_u32(va)
+    match choice {
+        1u32 => encode_spc_ia5_wstr_core(0x80u8, rd_u64(va + 8u64))
+        2u32 => {
+            let class_id = read_guest_bytes(va + 8u64, 16u64)
+            let .Some(sdata) = read_blob_bytes(va + 24u64) else { return .Err(ERROR_INVALID_DATA) }
+            let inner = encode_der_tlv(0x04u8, class_id.view_of())
+            let sd_tlv = encode_der_tlv(0x04u8, sdata.view_of())
+            push_all(mut inner, sd_tlv.view_of())
+            .Ok(encode_der_tlv(0xA1u8, inner.view_of()))
+        }
+        3u32 => {
+            let s = encode_spc_string_core(rd_u64(va + 8u64))?
+            .Ok(encode_der_tlv(0xA2u8, s.view_of()))
+        }
+        _ => .Err(ERROR_INVALID_DATA)
+    }
+}
+
+priv fn encode_spc_image_core(va: u64) -> Result<Vec<u8>, u32>
+    needs { port_guest_mem.GuestMemSys, Crypt32CoreHost }
+{
+    if !can_read_guest(va, 72u64) { return .Err(ERROR_INVALID_DATA) }
+    let inner: Vec<u8> = []
+    let link_va = rd_u64(va)
+    if link_va != 0u64 {
+        let lt = encode_spc_link_core(link_va)?
+        let wrap = encode_der_tlv(0xA0u8, lt.view_of())
+        push_all(mut inner, wrap.view_of())
+    }
+    let tags: [u8; 4] = [0x81u8, 0x82u8, 0x83u8, 0x84u8]
+    for i in 0u64..4u64 {
+        let off = 8u64 + i * 16u64
+        let .Some(b) = read_blob_bytes(va + off) else { return .Err(ERROR_INVALID_DATA) }
+        if !b.is_empty() {
+            let t = encode_der_tlv(tags[i], b.view_of())
+            push_all(mut inner, t.view_of())
+        }
+    }
+    .Ok(encode_der_tlv(0xA2u8, inner.view_of()))
+}
+
+priv fn encode_spc_der_u32(v: u32) -> Vec<u8> {
+    encode_der_u32(v)
+}
+
+priv fn encode_spc_or_crl_object(
+    stype: u64,
+    info_va: u64,
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Crypt32CoreHost } {
+    match stype {
+        SPC_MINIMAL_CRITERIA_STRUCT => {
+            if !can_read_guest(info_va, 4u64) { return .Err(ERROR_INVALID_DATA) }
+            let bv: [u8; 1] = [if rd_u32(info_va) != 0u32 { 0xFFu8 } else { 0u8 }]
+            .Ok(encode_der_tlv(0x01u8, bv))
+        }
+        SPC_FINANCIAL_CRITERIA_STRUCT => {
+            if !can_read_guest(info_va, 8u64) { return .Err(ERROR_INVALID_DATA) }
+            let b0: [u8; 1] = [if rd_u32(info_va) != 0u32 { 0xFFu8 } else { 0u8 }]
+            let b1: [u8; 1] = [if rd_u32(info_va + 4u64) != 0u32 { 0xFFu8 } else { 0u8 }]
+            let inner = encode_der_tlv(0x01u8, b0)
+            let t1 = encode_der_tlv(0x01u8, b1)
+            push_all(mut inner, t1.view_of())
+            .Ok(encode_der_tlv(0x30u8, inner.view_of()))
+        }
+        SPC_INDIRECT_DATA_CONTENT_STRUCT => {
+            if !can_read_guest(info_va, 64u64) { return .Err(ERROR_INVALID_DATA) }
+            let .Some(data_seq) = encode_alg_id(info_va) else { return .Err(ERROR_INVALID_DATA) }
+            let .Some(alg_seq) = encode_alg_id(info_va + 24u64) else { return .Err(ERROR_INVALID_DATA) }
+            let .Some(digest) = read_blob_bytes(info_va + 48u64) else { return .Err(ERROR_INVALID_DATA) }
+            let di_inner = Vec.with_capacity<u8>(alg_seq.len() + digest.len() + 4u64)
+            push_all(mut di_inner, alg_seq.view_of())
+            let dt = encode_der_tlv(0x04u8, digest.view_of())
+            push_all(mut di_inner, dt.view_of())
+            let di_seq = encode_der_tlv(0x30u8, di_inner.view_of())
+            let inner = Vec.with_capacity<u8>(data_seq.len() + di_seq.len())
+            push_all(mut inner, data_seq.view_of())
+            push_all(mut inner, di_seq.view_of())
+            .Ok(encode_der_tlv(0x30u8, inner.view_of()))
+        }
+        SPC_SP_AGENCY_INFO_STRUCT => {
+            if !can_read_guest(info_va, 32u64) { return .Err(ERROR_INVALID_DATA) }
+            let inner: Vec<u8> = []
+            let pol_va = rd_u64(info_va)
+            if pol_va != 0u64 {
+                let lt = encode_spc_link_core(pol_va)?
+                let wrap = encode_der_tlv(0xA0u8, lt.view_of())
+                push_all(mut inner, wrap.view_of())
+            }
+            let disp_va = rd_u64(info_va + 8u64)
+            if disp_va != 0u64 {
+                let st = encode_spc_string_core(disp_va)?
+                let wrap = encode_der_tlv(0xA1u8, st.view_of())
+                push_all(mut inner, wrap.view_of())
+            }
+            let img_va = rd_u64(info_va + 16u64)
+            if img_va != 0u64 {
+                let it = encode_spc_image_core(img_va)?
+                push_all(mut inner, it.view_of())
+            }
+            let llink_va = rd_u64(info_va + 24u64)
+            if llink_va != 0u64 {
+                let lt = encode_spc_link_core(llink_va)?
+                let wrap = encode_der_tlv(0xA3u8, lt.view_of())
+                push_all(mut inner, wrap.view_of())
+            }
+            .Ok(encode_der_tlv(0x30u8, inner.view_of()))
+        }
+        SPC_SP_OPUS_INFO_STRUCT => {
+            if !can_read_guest(info_va, 24u64) { return .Err(ERROR_INVALID_DATA) }
+            let inner: Vec<u8> = []
+            let prog_va = rd_u64(info_va)
+            if prog_va != 0u64 {
+                let st = encode_spc_string_core(prog_va)?
+                let wrap = encode_der_tlv(0xA0u8, st.view_of())
+                push_all(mut inner, wrap.view_of())
+            }
+            let more_va = rd_u64(info_va + 8u64)
+            if more_va != 0u64 {
+                let lt = encode_spc_link_core(more_va)?
+                let wrap = encode_der_tlv(0xA1u8, lt.view_of())
+                push_all(mut inner, wrap.view_of())
+            }
+            let pub_va = rd_u64(info_va + 16u64)
+            if pub_va != 0u64 {
+                let lt = encode_spc_link_core(pub_va)?
+                let wrap = encode_der_tlv(0xA2u8, lt.view_of())
+                push_all(mut inner, wrap.view_of())
+            }
+            .Ok(encode_der_tlv(0x30u8, inner.view_of()))
+        }
+        SPC_STATEMENT_TYPE_STRUCT => encode_x509_object(X509_ENHANCED_KEY_USAGE, info_va)
+        SPC_LINK_STRUCT => encode_spc_link_core(info_va)
+        SPC_PE_IMAGE_DATA_STRUCT => {
+            if !can_read_guest(info_va, 32u64) { return .Err(ERROR_INVALID_DATA) }
+            let .Some(bits) = encode_bit_blob(info_va) else { return .Err(ERROR_INVALID_DATA) }
+            let inner = move bits
+            let f_va = rd_u64(info_va + 24u64)
+            if f_va != 0u64 {
+                let lt = encode_spc_link_core(f_va)?
+                let wrap = encode_der_tlv(0xA0u8, lt.view_of())
+                push_all(mut inner, wrap.view_of())
+            }
+            .Ok(encode_der_tlv(0x30u8, inner.view_of()))
+        }
+        SPC_SIGINFO_STRUCT => {
+            if !can_read_guest(info_va, 40u64) { return .Err(ERROR_INVALID_DATA) }
+            let inner = encode_spc_der_u32(rd_u32(info_va))
+            let guid = read_guest_bytes(info_va + 4u64, 16u64)
+            let gt = encode_der_tlv(0x04u8, guid.view_of())
+            push_all(mut inner, gt.view_of())
+            for i in 0u64..5u64 {
+                let rt = encode_spc_der_u32(rd_u32(info_va + 20u64 + i * 4u64))
+                push_all(mut inner, rt.view_of())
+            }
+            .Ok(encode_der_tlv(0x30u8, inner.view_of()))
+        }
+        _ => .Err(ERROR_FILE_NOT_FOUND)
+    }
+}

@@ -783,6 +783,28 @@ test "schannel cryptnet credui honest errors cert cracking and dispatch" {
             assert i_cryptnet_get_host_name_from_url(url_va, 64u32, host_va) == WIN32_TRUE
             assert (try win32_rt_base.read_wstr_u16(host_va, 64)).ok() == .Some("example.invalid")
             assert dispatch_name(mut st, "cryptnet.dll", "I_CryptNetGetHostNameFromUrl", Win64Args.from_regs(url_va, 64u64, host_va, 0, 0)) == .Some(1u64)
+            let file_u = page + 1701
+            write_wide(file_u, "file:///C:/local.crl")
+            assert i_cryptnet_get_host_name_from_url(file_u, 2u32, host_va) == WIN32_TRUE
+            assert (try win32_rt_base.read_wstr_u16(host_va, 2)).ok() == .Some("")
+            assert i_cryptnet_get_host_name_from_url(url_va, 1u32, host_va) == WIN32_FALSE
+            assert get_last_error() == E_INVALIDARG.cast_unsigned()
+            let short_u = page + 1761
+            write_wide(short_u, "  https://ab.cd/x")
+            assert i_cryptnet_get_host_name_from_url(short_u, 6u32, host_va) == WIN32_FALSE
+            assert get_last_error() == E_POINTER.cast_unsigned()
+            assert i_cryptnet_get_host_name_from_url(short_u, 7u32, host_va) == WIN32_TRUE
+            assert (try win32_rt_base.read_wstr_u16(host_va, 7)).ok() == .Some("ab.cd")
+            assert i_cryptnet_get_host_name_from_url(short_u, 0u32, host_va) == WIN32_FALSE
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            let bad_u = page + 1821
+            write_wide(bad_u, "mailto:a@b.invalid")
+            assert i_cryptnet_get_host_name_from_url(bad_u, 32u32, host_va) == WIN32_FALSE
+            assert get_last_error() == 0x8000_4005u32
+            assert i_cryptnet_get_host_name_from_url(0x1000u64, 16u32, host_va) == WIN32_FALSE
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            assert i_cryptnet_get_host_name_from_url(short_u, 16u32, 0x1000u64) == WIN32_FALSE
+            assert get_last_error() == ERROR_INVALID_PARAMETER
             assert dispatch_name(mut st, "cryptnet.dll", "CryptVerifyRevocation", Win64Args {}) == .Some(0u64)
             assert get_last_error() == CRYPT_E_NO_REVOCATION_CHECK
 
@@ -1136,8 +1158,10 @@ test "secur32 and sspicli sspi exports have zero collisions with win32_crypt32" 
             assert dispatch_name(mut st, SSPICLI_DLL, "InitializeSecurityContextW", Win64Args {}) == .Some(status_to_rax(SEC_E_INVALID_HANDLE))
             assert dispatch_name(mut st, SSPICLI_DLL, "AcquireCredentialsHandleW", Win64Args {}) == .Some(status_to_rax(SEC_E_SECPKG_NOT_FOUND))
             assert dispatch_name(mut st, SECUR32_DLL, "QueryContextAttributesW", Win64Args {}) == .Some(status_to_rax(SEC_E_INVALID_HANDLE))
-            assert dispatch_name(mut st, SECUR32_DLL, "MakeSignature", Win64Args {}) == .Some(status_to_rax(SEC_E_UNSUPPORTED_FUNCTION))
-            assert dispatch_name(mut st, SECUR32_DLL, "VerifySignature", Win64Args {}) == .Some(status_to_rax(SEC_E_UNSUPPORTED_FUNCTION))
+            assert dispatch_name(mut st, SECUR32_DLL, "MakeSignature", Win64Args {}) == .Some(status_to_rax(SEC_E_INVALID_HANDLE))
+            assert dispatch_name(mut st, SECUR32_DLL, "MakeSignature", Win64Args.from_regs(bogus_h, 0, 0, 0, 0)) == .Some(status_to_rax(SEC_E_INVALID_HANDLE))
+            assert dispatch_name(mut st, SECUR32_DLL, "VerifySignature", Win64Args {}) == .Some(status_to_rax(SEC_E_INVALID_HANDLE))
+            assert dispatch_name(mut st, SECUR32_DLL, "VerifySignature", Win64Args.from_regs(bogus_h, 0, 0, 0, 0)) == .Some(status_to_rax(SEC_E_INVALID_HANDLE))
         }
     }
 }
@@ -1169,6 +1193,7 @@ test "schannel tls clienthello stream sizes errors and lifecycle" {
             assert dispatch_name(mut st, SECUR32_DLL, "QuerySecurityPackageInfoA", Win64Args.from_regs(pkg_a_va, pp_info, 0, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
             let info_va = guest_read_u64(pp_info) ?? 0u64
             assert info_va != 0u64
+            assert SCHANNEL_MAX_TOKEN == 16_384u32
             assert guest_read_u32(info_va + 8) == .Some(SCHANNEL_MAX_TOKEN)
             assert dispatch_name(mut st, SECUR32_DLL, "FreeContextBuffer", Win64Args.from_regs(info_va, 0, 0, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
             assert dispatch_name(mut st, SECUR32_DLL, "QuerySecurityPackageInfoW", Win64Args.from_regs(bad_pkg_va, pp_info, 0, 0, 0)) == .Some(status_to_rax(SEC_E_SECPKG_NOT_FOUND))

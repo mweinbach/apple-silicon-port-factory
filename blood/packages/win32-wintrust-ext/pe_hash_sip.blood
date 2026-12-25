@@ -34,9 +34,21 @@ priv fn sip_subject_guid(kind: SipSubjectKind) -> [u8; 16] {
     }
 }
 
+priv fn host_query_file_pos(handle: u64) -> Option<u64> needs { WintrustExtHost } {
+    let sfp = WintrustExtHost.resolve_builtin_va("kernel32.dll", "SetFilePointer")?
+    if sfp == 0u64 { return .None }
+    let pos = WintrustExtHost.call_guest8(sfp, handle, 0u64, 0u64, 1u64, 0u64, 0u64, 0u64, 0u64)?
+    let pos32 = pos & 0xFFFF_FFFFu64
+    if pos32 == 0xFFFF_FFFFu64 { .None } else { .Some(pos32) }
+}
+
 priv fn host_read_exact_at(handle: u64, offset: u64, len: u64) -> Vec<u8> needs { WintrustExtHost } fails { WtErr } {
     if len == 0u64 { return [] }
+    let saved_pos = host_query_file_pos(handle)
     let res = WintrustExtHost.file_read_at(handle, offset, len)
+    if saved_pos is .Some(pos) {
+        let _ = WintrustExtHost.file_seek(handle, pos.cast_signed(), 0u32)
+    }
     if !res.ok { fail wt_err(if res.err != 0u32 { res.err } else { ERROR_INVALID_FUNCTION }) }
     if res.data.len() != len { fail wt_err(ERROR_HANDLE_EOF) }
     move res.data

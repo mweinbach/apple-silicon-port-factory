@@ -925,6 +925,18 @@ pub fn schannel_detached_signature_unsupported() -> i32 {
     SEC_E_UNSUPPORTED_FUNCTION
 }
 
+/// Validate `phContext` before rejecting detached Schannel signatures so NULL
+/// or unknown handles return `SEC_E_INVALID_HANDLE` per SSPI contract.
+priv fn schannel_detached_signature(
+    state: CryptExtraState,
+    ph_context: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(inner) = read_sec_handle_inner(ph_context, HSSPI_CTX_TAG, SCH_CTX_UPPER_MAGIC) else {
+        return SEC_E_INVALID_HANDLE
+    }
+    if state.sspi_ctxs.is_live(inner) { SEC_E_UNSUPPORTED_FUNCTION } else { SEC_E_INVALID_HANDLE }
+}
+
 /// Store caller-provided `SECPKG_ATTR_APP_DATA` bytes on a live context (for
 /// host-side `SetContextAttributes` bridges).
 pub fn schannel_set_context_app_data(
