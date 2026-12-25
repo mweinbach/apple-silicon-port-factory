@@ -701,7 +701,7 @@ test "schannel cryptnet credui honest errors cert cracking and dispatch" {
             let cnt_va = page + 17
             let pkg_va = page + 33
             assert dispatch_va(mut st, enum_fn, Win64Args.from_regs(cnt_va, pkg_va, 0, 0, 0)) == .Some(0u64)
-            assert guest_read_u32(cnt_va) == .Some(1u32)
+            assert guest_read_u32(cnt_va) == .Some(2u32)
             let pkg_info_va = guest_read_u64(pkg_va) ?? 0u64
             assert pkg_info_va != 0u64
             assert schannel_free_context_buffer(mut st, pkg_info_va) == SEC_E_OK
@@ -1180,22 +1180,27 @@ test "schannel tls clienthello stream sizes errors and lifecycle" {
             let exp_va = page + 0x548
             let rsp = page + 0x600
 
-            // TLS 1.3-only credential is rejected honestly (SecureTransport caps at TLS 1.2).
+            // Unsupported SSL 3.0-only credential (0x20) is rejected honestly.
             let zeros80: [u8; 80] = [0u8; 80]
             assert guest_write_exact(auth_va, zeros80)
             assert guest_write_u32(auth_va + 0x00, SCHANNEL_CRED_VERSION)
-            assert guest_write_u32(auth_va + 0x38, SP_PROT_TLS1_3_CLIENT)
+            assert guest_write_u32(auth_va + 0x38, 0x0000_0020u32)
             write_stack_args(rsp, [auth_va, 0u64, 0u64, cred_va, exp_va])
             assert dispatch_name(mut st, SECUR32_DLL, "AcquireCredentialsHandleW", Win64Args.from_regs(0, pkg_w_va, SECPKG_CRED_OUTBOUND.to_u64(), 0, rsp)) == .Some(status_to_rax(SEC_E_ALGORITHM_MISMATCH))
 
-            // TLS 1.2 | TLS 1.3 outbound credential succeeds and negotiates TLS 1.2.
+            // TLS 1.3-only outbound credential succeeds (Network.framework supports TLS 1.0-1.3).
+            assert guest_write_u32(auth_va + 0x38, SP_PROT_TLS1_3_CLIENT)
+            assert dispatch_name(mut st, SECUR32_DLL, "AcquireCredentialsHandleW", Win64Args.from_regs(0, pkg_w_va, SECPKG_CRED_OUTBOUND.to_u64(), 0, rsp)) == .Some(status_to_rax(SEC_E_OK))
+            assert dispatch_name(mut st, SECUR32_DLL, "FreeCredentialsHandle", Win64Args.from_regs(cred_va, 0, 0, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+
+            // TLS 1.2 | TLS 1.3 outbound credential succeeds and reports both bits.
             assert guest_write_u32(auth_va + 0x38, SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT)
             assert guest_write_u32(auth_va + 0x48, SCH_CRED_MANUAL_CRED_VALIDATION)
             assert dispatch_name(mut st, SECUR32_DLL, "AcquireCredentialsHandleW", Win64Args.from_regs(0, pkg_w_va, SECPKG_CRED_OUTBOUND.to_u64(), 0, rsp)) == .Some(status_to_rax(SEC_E_OK))
             assert st.live_sspi_cred_count() == 1
             let prot_out = page + 0x560
             assert dispatch_name(mut st, SECUR32_DLL, "QueryCredentialsAttributesW", Win64Args.from_regs(cred_va, SECPKG_ATTR_SUPPORTED_PROTOCOLS.to_u64(), prot_out, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
-            assert guest_read_u32(prot_out) == .Some(SP_PROT_TLS1_2_CLIENT)
+            assert guest_read_u32(prot_out) == .Some(SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT)
 
             // InitializeSecurityContextW emits a real TLS ClientHello (0x16 0x03 ... 0x01) with SEC_I_CONTINUE_NEEDED.
             let out_desc = page + 0x700

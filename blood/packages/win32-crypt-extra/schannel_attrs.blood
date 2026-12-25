@@ -1,0 +1,1344 @@
+/// Clean-room MIT/Apache-2.0 Schannel SSPI package info, context/credential
+/// attribute queries (`QueryContextAttributes{A,W}`,
+/// `QueryCredentialsAttributes{A,W}`), RFC 5929 endpoint channel bindings, and
+/// TLS 1.0–1.3 cipher-suite metadata.
+///
+/// Split from `schannel.blood` so every module in `win32_crypt_extra` stays
+/// well below 1,500 LOC. All guest memory reads and writes flow through
+/// unaligned-safe `port_guest_mem` helpers; all digest and X.509 operations
+/// delegate to `win32_crypt32` (Apple `CommonCrypto` / `Security.framework`).
+namespace win32_crypt_extra
+
+// `SecPkgInfo` capability flags (`sspi.h`).
+priv const SECPKG_FLAG_INTEGRITY: u32 = 0x0000_0001
+priv const SECPKG_FLAG_PRIVACY: u32 = 0x0000_0002
+priv const SECPKG_FLAG_CONNECTION: u32 = 0x0000_0010
+priv const SECPKG_FLAG_MULTI_REQUIRED: u32 = 0x0000_0020
+priv const SECPKG_FLAG_EXTENDED_ERROR: u32 = 0x0000_0080
+priv const SECPKG_FLAG_IMPERSONATION: u32 = 0x0000_0100
+priv const SECPKG_FLAG_ACCEPT_WIN32_NAME: u32 = 0x0000_0200
+priv const SECPKG_FLAG_STREAM: u32 = 0x0000_0400
+priv const SECPKG_FLAG_MUTUAL_AUTH: u32 = 0x0001_0000
+
+/// Combined `SecPkgInfo.fCapabilities` advertised by Schannel (`0x0001_07B3`).
+pub const SCHANNEL_PKG_CAPS: u32 = SECPKG_FLAG_MUTUAL_AUTH
+    | SECPKG_FLAG_INTEGRITY
+    | SECPKG_FLAG_PRIVACY
+    | SECPKG_FLAG_CONNECTION
+    | SECPKG_FLAG_MULTI_REQUIRED
+    | SECPKG_FLAG_EXTENDED_ERROR
+    | SECPKG_FLAG_IMPERSONATION
+    | SECPKG_FLAG_ACCEPT_WIN32_NAME
+    | SECPKG_FLAG_STREAM
+
+priv const SCHANNEL_PKG_RPCID: u16 = 14
+priv const SCHANNEL_UNISP_NAME: str = "Microsoft Unified Security Protocol Provider"
+priv const SCHANNEL_SHORT_NAME: str = "Schannel"
+priv const SCHANNEL_SHORT_COMMENT: str = "Schannel Security Package"
+
+// `ALG_ID` constants (`wincrypt.h`) for `ConnectionInfo`, `KeyInfo`, and `SupportedAlgs`.
+priv const SCH_ALG_3DES: u32 = 0x6603
+priv const SCH_ALG_AES_128: u32 = 0x660E
+priv const SCH_ALG_AES_256: u32 = 0x6610
+priv const SCH_ALG_SHA1: u32 = 0x8004
+priv const SCH_ALG_SHA_256: u32 = 0x800C
+priv const SCH_ALG_SHA_384: u32 = 0x800D
+priv const SCH_ALG_RSA_SIGN: u32 = 0x2400
+priv const SCH_ALG_ECDSA: u32 = 0x2203
+priv const SCH_ALG_RSA_KEYX: u32 = 0xA400
+priv const SCH_ALG_DH_EPHEM: u32 = 0xAA02
+priv const SCH_ALG_ECDH_EPHEM: u32 = 0xAE06
+
+priv const SUPPORTED_SCHANNEL_ALGS: [u32; 7] = [
+    SCH_ALG_AES_128,
+    SCH_ALG_AES_256,
+    SCH_ALG_SHA_256,
+    SCH_ALG_SHA_384,
+    SCH_ALG_ECDH_EPHEM,
+    SCH_ALG_RSA_SIGN,
+    SCH_ALG_ECDSA,
+]
+
+// `SecPkgContext_ApplicationProtocol` negotiation status/extension values (`sspi.h`).
+priv const ALPN_NEGO_STATUS_SUCCESS: u32 = 1
+priv const ALPN_NEGO_EXT_ALPN: u32 = 2
+
+// `SecPkgContext_NegotiationInfo.NegotiationState` (`sspi.h`).
+priv const SECPKG_NEGOTIATION_COMPLETE: u32 = 0
+priv const SECPKG_NEGOTIATION_IN_PROGRESS: u32 = 2
+
+// `SecPkgContext_CipherInfo` layout (`schannel.h`, 680 bytes on Win64).
+pub const SECPKGCONTEXT_CIPHERINFO_V1: u32 = 1
+priv const CIPHER_INFO_SIZE: u64 = 680
+
+// ---------------------------------------------------------------------------
+// SSPI buffer & string allocation helpers (freed via `FreeContextBuffer`)
+// ---------------------------------------------------------------------------
+
+priv fn alloc_sspi_bytes(
+    mut state: CryptExtraState,
+    bytes: [u8],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(va) = heap_alloc_zeroed(mut state, bytes.len()) else { return .None }
+    if !bytes.is_empty() && !guest_write_exact(va, bytes) {
+        let _ = heap_free_raw(mut state, va)
+        return .None
+    }
+    let _ = state.sspi_ptrs.insert(va)
+    .Some(va)
+}
+
+priv fn encode_sspi_string(text: str, wide: bool) -> Vec<u8> {
+    if wide {
+        win32_rt_base.utf8_to_utf16le_z(text)
+    } else {
+        let b = std.bytes.Bytes.with_capacity(text.len() + 1)
+        b.push_str(text)
+        b.push_byte(0u8)
+        std.bytes.Bytes.into_vec(move b)
+    }
+}
+
+priv fn alloc_sspi_string(
+    mut state: CryptExtraState,
+    text: str,
+    wide: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let enc = encode_sspi_string(text, wide)
+    alloc_sspi_bytes(mut state, enc.view_of())
+}
+
+/// Allocate one or both `SecPkgInfo{A,W}` entries and their inline NUL-terminated
+/// strings inside a single `FreeContextBuffer`-owned allocation.
+priv fn alloc_sec_pkg_info_entries(
+    mut state: CryptExtraState,
+    entries: [(str, str)],
+    wide: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let count = entries.len()
+    let hdr_bytes = count * 32u64
+    let encoded_names: Vec<Vec<u8>> = Vec.with_capacity(count)
+    let encoded_comments: Vec<Vec<u8>> = Vec.with_capacity(count)
+    let total = hdr_bytes
+    for i in 0u64..count {
+        let (name, comment) = entries[i]
+        let nb = encode_sspi_string(name, wide)
+        let cb = encode_sspi_string(comment, wide)
+        total += nb.len() + cb.len()
+        encoded_names.push(move nb)
+        encoded_comments.push(move cb)
+    }
+    let .Some(va) = heap_alloc_zeroed(mut state, total) else { return .None }
+    let buf = std.bytes.Bytes.with_capacity(total)
+    let str_cursor = hdr_bytes
+    for i in 0u64..count {
+        let n_off = str_cursor
+        let n_len = encoded_names[i].len()
+        let c_off = n_off + n_len
+        let c_len = encoded_comments[i].len()
+        str_cursor = c_off + c_len
+        buf.push_u32_le(SCHANNEL_PKG_CAPS)
+        buf.push_u16_le(SSPI_INTERFACE_VERSION.to_u16())
+        buf.push_u16_le(SCHANNEL_PKG_RPCID)
+        buf.push_u32_le(SCHANNEL_MAX_TOKEN)
+        buf.push_u32_le(0u32)
+        buf.push_u64_le(va + n_off)
+        buf.push_u64_le(va + c_off)
+    }
+    for i in 0u64..count {
+        buf.push_bytes(encoded_names[i].view_of())
+        buf.push_bytes(encoded_comments[i].view_of())
+    }
+    if !guest_write_exact(va, buf.view_of()) {
+        let _ = heap_free_raw(mut state, va)
+        return .None
+    }
+    let _ = state.sspi_ptrs.insert(va)
+    .Some(va)
+}
+
+priv fn alloc_sec_pkg_info_all(
+    mut state: CryptExtraState,
+    wide: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let entries: [(str, str); 2] = [
+        (SCHANNEL_UNISP_NAME, SCHANNEL_UNISP_NAME),
+        (SCHANNEL_SHORT_NAME, SCHANNEL_SHORT_COMMENT),
+    ]
+    alloc_sec_pkg_info_entries(mut state, entries, wide)
+}
+
+priv fn alloc_sec_pkg_info_single(
+    mut state: CryptExtraState,
+    unified: bool,
+    wide: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let entry: [(str, str); 1] = if unified {
+        [(SCHANNEL_UNISP_NAME, SCHANNEL_UNISP_NAME)]
+    } else {
+        [(SCHANNEL_SHORT_NAME, SCHANNEL_SHORT_COMMENT)]
+    }
+    alloc_sec_pkg_info_entries(mut state, entry, wide)
+}
+
+// ---------------------------------------------------------------------------
+// Cipher suite & protocol metadata (TLS 1.0–1.3)
+// ---------------------------------------------------------------------------
+
+priv struct CipherSuiteMeta {
+    suite_name: str
+    cipher_name: str
+    ai_cipher: u32
+    cipher_bits: u32
+    block_bytes: u32
+    hash_name: str
+    ai_hash: u32
+    hash_bits: u32
+    exch_name: str
+    ai_exch: u32
+    exch_bits: u32
+    cert_name: str
+}
+
+priv fn lookup_cipher_suite_meta(suite: u32) -> CipherSuiteMeta {
+    match suite {
+        0x1301u32 => CipherSuiteMeta {
+            suite_name: "TLS_AES_128_GCM_SHA256"
+            cipher_name: "AES", ai_cipher: SCH_ALG_AES_128, cipher_bits: 128, block_bytes: 16
+            hash_name: "SHA256", ai_hash: SCH_ALG_SHA_256, hash_bits: 256
+            exch_name: "ECDHE", ai_exch: SCH_ALG_ECDH_EPHEM, exch_bits: 256, cert_name: "RSA"
+        }
+        0x1302u32 => CipherSuiteMeta {
+            suite_name: "TLS_AES_256_GCM_SHA384"
+            cipher_name: "AES", ai_cipher: SCH_ALG_AES_256, cipher_bits: 256, block_bytes: 16
+            hash_name: "SHA384", ai_hash: SCH_ALG_SHA_384, hash_bits: 384
+            exch_name: "ECDHE", ai_exch: SCH_ALG_ECDH_EPHEM, exch_bits: 256, cert_name: "RSA"
+        }
+        0x1303u32 => CipherSuiteMeta {
+            suite_name: "TLS_CHACHA20_POLY1305_SHA256"
+            cipher_name: "CHACHA20", ai_cipher: SCH_ALG_AES_256, cipher_bits: 256, block_bytes: 1
+            hash_name: "SHA256", ai_hash: SCH_ALG_SHA_256, hash_bits: 256
+            exch_name: "ECDHE", ai_exch: SCH_ALG_ECDH_EPHEM, exch_bits: 256, cert_name: "RSA"
+        }
+        0xC02Bu32 => CipherSuiteMeta {
+            suite_name: "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"
+            cipher_name: "AES", ai_cipher: SCH_ALG_AES_128, cipher_bits: 128, block_bytes: 16
+            hash_name: "SHA256", ai_hash: SCH_ALG_SHA_256, hash_bits: 256
+            exch_name: "ECDHE", ai_exch: SCH_ALG_ECDH_EPHEM, exch_bits: 256, cert_name: "ECDSA"
+        }
+        0xC02Cu32 => CipherSuiteMeta {
+            suite_name: "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"
+            cipher_name: "AES", ai_cipher: SCH_ALG_AES_256, cipher_bits: 256, block_bytes: 16
+            hash_name: "SHA384", ai_hash: SCH_ALG_SHA_384, hash_bits: 384
+            exch_name: "ECDHE", ai_exch: SCH_ALG_ECDH_EPHEM, exch_bits: 384, cert_name: "ECDSA"
+        }
+        0xC02Fu32 => CipherSuiteMeta {
+            suite_name: "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
+            cipher_name: "AES", ai_cipher: SCH_ALG_AES_128, cipher_bits: 128, block_bytes: 16
+            hash_name: "SHA256", ai_hash: SCH_ALG_SHA_256, hash_bits: 256
+            exch_name: "ECDHE", ai_exch: SCH_ALG_ECDH_EPHEM, exch_bits: 256, cert_name: "RSA"
+        }
+        0xC030u32 => CipherSuiteMeta {
+            suite_name: "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"
+            cipher_name: "AES", ai_cipher: SCH_ALG_AES_256, cipher_bits: 256, block_bytes: 16
+            hash_name: "SHA384", ai_hash: SCH_ALG_SHA_384, hash_bits: 384
+            exch_name: "ECDHE", ai_exch: SCH_ALG_ECDH_EPHEM, exch_bits: 384, cert_name: "RSA"
+        }
+        0xCCA8u32 => CipherSuiteMeta {
+            suite_name: "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"
+            cipher_name: "CHACHA20", ai_cipher: SCH_ALG_AES_256, cipher_bits: 256, block_bytes: 1
+            hash_name: "SHA256", ai_hash: SCH_ALG_SHA_256, hash_bits: 256
+            exch_name: "ECDHE", ai_exch: SCH_ALG_ECDH_EPHEM, exch_bits: 256, cert_name: "RSA"
+        }
+        0xCCA9u32 => CipherSuiteMeta {
+            suite_name: "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256"
+            cipher_name: "CHACHA20", ai_cipher: SCH_ALG_AES_256, cipher_bits: 256, block_bytes: 1
+            hash_name: "SHA256", ai_hash: SCH_ALG_SHA_256, hash_bits: 256
+            exch_name: "ECDHE", ai_exch: SCH_ALG_ECDH_EPHEM, exch_bits: 256, cert_name: "ECDSA"
+        }
+        0xC023u32 => CipherSuiteMeta {
+            suite_name: "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256"
+            cipher_name: "AES", ai_cipher: SCH_ALG_AES_128, cipher_bits: 128, block_bytes: 16
+            hash_name: "SHA256", ai_hash: SCH_ALG_SHA_256, hash_bits: 256
+            exch_name: "ECDHE", ai_exch: SCH_ALG_ECDH_EPHEM, exch_bits: 256, cert_name: "ECDSA"
+        }
+        0xC027u32 => CipherSuiteMeta {
+            suite_name: "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256"
+            cipher_name: "AES", ai_cipher: SCH_ALG_AES_128, cipher_bits: 128, block_bytes: 16
+            hash_name: "SHA256", ai_hash: SCH_ALG_SHA_256, hash_bits: 256
+            exch_name: "ECDHE", ai_exch: SCH_ALG_ECDH_EPHEM, exch_bits: 256, cert_name: "RSA"
+        }
+        0xC024u32 => CipherSuiteMeta {
+            suite_name: "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384"
+            cipher_name: "AES", ai_cipher: SCH_ALG_AES_256, cipher_bits: 256, block_bytes: 16
+            hash_name: "SHA384", ai_hash: SCH_ALG_SHA_384, hash_bits: 384
+            exch_name: "ECDHE", ai_exch: SCH_ALG_ECDH_EPHEM, exch_bits: 384, cert_name: "ECDSA"
+        }
+        0xC028u32 => CipherSuiteMeta {
+            suite_name: "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384"
+            cipher_name: "AES", ai_cipher: SCH_ALG_AES_256, cipher_bits: 256, block_bytes: 16
+            hash_name: "SHA384", ai_hash: SCH_ALG_SHA_384, hash_bits: 384
+            exch_name: "ECDHE", ai_exch: SCH_ALG_ECDH_EPHEM, exch_bits: 384, cert_name: "RSA"
+        }
+        0xC009u32 | 0xC013u32 => CipherSuiteMeta {
+            suite_name: if suite == 0xC009u32 { "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA" } else { "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA" }
+            cipher_name: "AES", ai_cipher: SCH_ALG_AES_128, cipher_bits: 128, block_bytes: 16
+            hash_name: "SHA1", ai_hash: SCH_ALG_SHA1, hash_bits: 160
+            exch_name: "ECDHE", ai_exch: SCH_ALG_ECDH_EPHEM, exch_bits: 256
+            cert_name: if suite == 0xC009u32 { "ECDSA" } else { "RSA" }
+        }
+        0xC00Au32 | 0xC014u32 => CipherSuiteMeta {
+            suite_name: if suite == 0xC00Au32 { "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA" } else { "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA" }
+            cipher_name: "AES", ai_cipher: SCH_ALG_AES_256, cipher_bits: 256, block_bytes: 16
+            hash_name: "SHA1", ai_hash: SCH_ALG_SHA1, hash_bits: 160
+            exch_name: "ECDHE", ai_exch: SCH_ALG_ECDH_EPHEM, exch_bits: 256
+            cert_name: if suite == 0xC00Au32 { "ECDSA" } else { "RSA" }
+        }
+        0x009Eu32 | 0x0067u32 => CipherSuiteMeta {
+            suite_name: if suite == 0x009Eu32 { "TLS_DHE_RSA_WITH_AES_128_GCM_SHA256" } else { "TLS_DHE_RSA_WITH_AES_128_CBC_SHA256" }
+            cipher_name: "AES", ai_cipher: SCH_ALG_AES_128, cipher_bits: 128, block_bytes: 16
+            hash_name: "SHA256", ai_hash: SCH_ALG_SHA_256, hash_bits: 256
+            exch_name: "DHE", ai_exch: SCH_ALG_DH_EPHEM, exch_bits: 2048, cert_name: "RSA"
+        }
+        0x009Fu32 => CipherSuiteMeta {
+            suite_name: "TLS_DHE_RSA_WITH_AES_256_GCM_SHA384"
+            cipher_name: "AES", ai_cipher: SCH_ALG_AES_256, cipher_bits: 256, block_bytes: 16
+            hash_name: "SHA384", ai_hash: SCH_ALG_SHA_384, hash_bits: 384
+            exch_name: "DHE", ai_exch: SCH_ALG_DH_EPHEM, exch_bits: 2048, cert_name: "RSA"
+        }
+        0x006Bu32 => CipherSuiteMeta {
+            suite_name: "TLS_DHE_RSA_WITH_AES_256_CBC_SHA256"
+            cipher_name: "AES", ai_cipher: SCH_ALG_AES_256, cipher_bits: 256, block_bytes: 16
+            hash_name: "SHA256", ai_hash: SCH_ALG_SHA_256, hash_bits: 256
+            exch_name: "DHE", ai_exch: SCH_ALG_DH_EPHEM, exch_bits: 2048, cert_name: "RSA"
+        }
+        0x009Cu32 | 0x003Cu32 => CipherSuiteMeta {
+            suite_name: if suite == 0x009Cu32 { "TLS_RSA_WITH_AES_128_GCM_SHA256" } else { "TLS_RSA_WITH_AES_128_CBC_SHA256" }
+            cipher_name: "AES", ai_cipher: SCH_ALG_AES_128, cipher_bits: 128, block_bytes: 16
+            hash_name: "SHA256", ai_hash: SCH_ALG_SHA_256, hash_bits: 256
+            exch_name: "RSA", ai_exch: SCH_ALG_RSA_KEYX, exch_bits: 2048, cert_name: "RSA"
+        }
+        0x009Du32 => CipherSuiteMeta {
+            suite_name: "TLS_RSA_WITH_AES_256_GCM_SHA384"
+            cipher_name: "AES", ai_cipher: SCH_ALG_AES_256, cipher_bits: 256, block_bytes: 16
+            hash_name: "SHA384", ai_hash: SCH_ALG_SHA_384, hash_bits: 384
+            exch_name: "RSA", ai_exch: SCH_ALG_RSA_KEYX, exch_bits: 2048, cert_name: "RSA"
+        }
+        0x003Du32 => CipherSuiteMeta {
+            suite_name: "TLS_RSA_WITH_AES_256_CBC_SHA256"
+            cipher_name: "AES", ai_cipher: SCH_ALG_AES_256, cipher_bits: 256, block_bytes: 16
+            hash_name: "SHA256", ai_hash: SCH_ALG_SHA_256, hash_bits: 256
+            exch_name: "RSA", ai_exch: SCH_ALG_RSA_KEYX, exch_bits: 2048, cert_name: "RSA"
+        }
+        0x002Fu32 => CipherSuiteMeta {
+            suite_name: "TLS_RSA_WITH_AES_128_CBC_SHA"
+            cipher_name: "AES", ai_cipher: SCH_ALG_AES_128, cipher_bits: 128, block_bytes: 16
+            hash_name: "SHA1", ai_hash: SCH_ALG_SHA1, hash_bits: 160
+            exch_name: "RSA", ai_exch: SCH_ALG_RSA_KEYX, exch_bits: 2048, cert_name: "RSA"
+        }
+        0x0035u32 => CipherSuiteMeta {
+            suite_name: "TLS_RSA_WITH_AES_256_CBC_SHA"
+            cipher_name: "AES", ai_cipher: SCH_ALG_AES_256, cipher_bits: 256, block_bytes: 16
+            hash_name: "SHA1", ai_hash: SCH_ALG_SHA1, hash_bits: 160
+            exch_name: "RSA", ai_exch: SCH_ALG_RSA_KEYX, exch_bits: 2048, cert_name: "RSA"
+        }
+        0x000Au32 => CipherSuiteMeta {
+            suite_name: "TLS_RSA_WITH_3DES_EDE_CBC_SHA"
+            cipher_name: "3DES", ai_cipher: SCH_ALG_3DES, cipher_bits: 168, block_bytes: 8
+            hash_name: "SHA1", ai_hash: SCH_ALG_SHA1, hash_bits: 160
+            exch_name: "RSA", ai_exch: SCH_ALG_RSA_KEYX, exch_bits: 2048, cert_name: "RSA"
+        }
+        _ => CipherSuiteMeta {
+            suite_name: "", cipher_name: "", ai_cipher: 0, cipher_bits: 0, block_bytes: 0
+            hash_name: "", ai_hash: 0, hash_bits: 0
+            exch_name: "", ai_exch: 0, exch_bits: 0, cert_name: ""
+        }
+    }
+}
+
+priv fn wire_proto_to_sp_prot(proto: u32, is_server: bool) -> u32 {
+    if is_server {
+        match proto {
+            0x0301u32 => SP_PROT_TLS1_0_SERVER
+            0x0302u32 => SP_PROT_TLS1_1_SERVER
+            0x0303u32 => SP_PROT_TLS1_2_SERVER
+            0x0304u32 => SP_PROT_TLS1_3_SERVER
+            _ => 0u32
+        }
+    } else {
+        match proto {
+            0x0301u32 => SP_PROT_TLS1_0_CLIENT
+            0x0302u32 => SP_PROT_TLS1_1_CLIENT
+            0x0303u32 => SP_PROT_TLS1_2_CLIENT
+            0x0304u32 => SP_PROT_TLS1_3_CLIENT
+            _ => 0u32
+        }
+    }
+}
+
+priv fn write_wide_fixed_64(mut dst: [u8], off: u64, text: str) {
+    for i in 0u64..128u64 {
+        dst[off + i] = 0u8
+    }
+    if text.is_empty() {
+        return
+    }
+    let enc = std.bytes.Bytes.new()
+    port_bytes.encode_utf16_le_into(text, mut enc)
+    let raw = enc.view_of()
+    let cap: u64 = 126
+    let n = if raw.len() < cap { raw.len() } else { cap }
+    let even_n = n - (n % 2u64)
+    for i in 0u64..even_n {
+        dst[off + i] = raw[i]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Peer certificate, X.509 lifespan/issuer, root store, and RFC 5929 helpers
+// ---------------------------------------------------------------------------
+
+priv fn copy_peer_cert_der(native_h: u64, index: u32) -> Option<Vec<u8>> needs { win32_crypt32.Crypt32AppleFfi } {
+    if native_h == 0 {
+        return .None
+    }
+    let der = Vec.zeroed_u8(4096)
+    let der_len: u32 = 0
+    let crc = win32_crypt32.Crypt32AppleFfi.tls_copy_peer_cert(
+        native_h,
+        index,
+        mut der.view_of_mut(),
+        4096u32,
+        mut der_len,
+    )
+    if crc == win32_crypt32.C32_ERR_BUFFER_TOO_SMALL
+        && der_len > 0u32
+        && der_len.to_u64() <= win32_crypt32.C32_MAX_DER_LEN
+    {
+        der = Vec.zeroed_u8(der_len.to_u64())
+        crc = win32_crypt32.Crypt32AppleFfi.tls_copy_peer_cert(
+            native_h,
+            index,
+            mut der.view_of_mut(),
+            der_len,
+            mut der_len,
+        )
+    }
+    if crc != win32_crypt32.C32_OK || der_len == 0u32 {
+        return .None
+    }
+    .Some(der.slice(0, der_len.to_u64()))
+}
+
+priv fn copy_all_peer_certs_der(native_h: u64) -> Vec<Vec<u8>> needs { win32_crypt32.Crypt32AppleFfi } {
+    let out: Vec<Vec<u8>> = Vec.new()
+    for i in 0u64..win32_crypt32.C32_MAX_CHAIN {
+        let .Some(der) = copy_peer_cert_der(native_h, i.to_u32()) else { break }
+        out.push(move der)
+    }
+    out
+}
+
+priv fn install_remote_peer_cert_context(
+    mut crypt32: win32_crypt32.Crypt32State,
+    der: [u8],
+    p_buffer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_crypt32.Crypt32AppleFfi } {
+    let cert_ctx = win32_crypt32.cert_create_certificate_context_from_der(
+        mut crypt32,
+        win32_crypt32.X509_ASN_ENCODING,
+        der,
+    )
+    if cert_ctx == 0 {
+        return SEC_E_INSUFFICIENT_MEMORY
+    }
+    if !guest_write_u64(p_buffer, cert_ctx) {
+        let _ = win32_crypt32.cert_free_certificate_context(mut crypt32, cert_ctx)
+        return SEC_E_INTERNAL_ERROR
+    }
+    SEC_E_OK
+}
+
+priv fn read_cert_lifespan_filetime(
+    mut crypt32: win32_crypt32.Crypt32State,
+    der: [u8],
+) -> (u64, u64) needs { port_guest_mem.GuestMemSys, win32_crypt32.Crypt32AppleFfi } {
+    let cert_ctx = win32_crypt32.cert_create_certificate_context_from_der(
+        mut crypt32,
+        win32_crypt32.X509_ASN_ENCODING,
+        der,
+    )
+    if cert_ctx == 0 {
+        return (0u64, SCH_EXPIRY_NEVER)
+    }
+    let start: u64 = 0
+    let expiry: u64 = SCH_EXPIRY_NEVER
+    if guest_read_u64(cert_ctx + 0x18) is .Some(p_info) && p_info != 0 {
+        if guest_read_u64(p_info + 0x40) is .Some(nb) {
+            start = nb
+        }
+        if guest_read_u64(p_info + 0x48) is .Some(na) && na != 0 {
+            expiry = na
+        }
+    }
+    let _ = win32_crypt32.cert_free_certificate_context(mut crypt32, cert_ctx)
+    (start, expiry)
+}
+
+priv fn alloc_cert_issuer_dn(
+    mut state: CryptExtraState,
+    mut crypt32: win32_crypt32.Crypt32State,
+    der: [u8],
+    wide: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_crypt32.Crypt32AppleFfi } {
+    let cert_ctx = win32_crypt32.cert_create_certificate_context_from_der(
+        mut crypt32,
+        win32_crypt32.X509_ASN_ENCODING,
+        der,
+    )
+    if cert_ctx == 0 {
+        return .None
+    }
+    let result: Option<u64> = .None
+    if guest_read_u64(cert_ctx + 0x18) is .Some(p_info) && p_info != 0 {
+        let issuer_blob = p_info + 0x30
+        let units = if wide {
+            win32_crypt32.cert_name_to_str_w(
+                win32_crypt32.X509_ASN_ENCODING,
+                issuer_blob,
+                win32_crypt32.CERT_X500_NAME_STR,
+                0u64,
+                0u32,
+            )
+        } else {
+            win32_crypt32.cert_name_to_str_a(
+                win32_crypt32.X509_ASN_ENCODING,
+                issuer_blob,
+                win32_crypt32.CERT_X500_NAME_STR,
+                0u64,
+                0u32,
+            )
+        }
+        if units > 1u32 && units.to_u64() <= MAX_GUEST_STR_CHARS {
+            let byte_len = units.to_u64() * (if wide { 2u64 } else { 1u64 })
+            if heap_alloc_zeroed(mut state, byte_len) is .Some(va) {
+                let wrote = if wide {
+                    win32_crypt32.cert_name_to_str_w(
+                        win32_crypt32.X509_ASN_ENCODING,
+                        issuer_blob,
+                        win32_crypt32.CERT_X500_NAME_STR,
+                        va,
+                        units,
+                    )
+                } else {
+                    win32_crypt32.cert_name_to_str_a(
+                        win32_crypt32.X509_ASN_ENCODING,
+                        issuer_blob,
+                        win32_crypt32.CERT_X500_NAME_STR,
+                        va,
+                        units,
+                    )
+                }
+                if wrote > 1u32 {
+                    let _ = state.sspi_ptrs.insert(va)
+                    result = .Some(va)
+                } else {
+                    let _ = heap_free_raw(mut state, va)
+                }
+            }
+        }
+    }
+    let _ = win32_crypt32.cert_free_certificate_context(mut crypt32, cert_ctx)
+    result
+}
+
+priv fn open_root_store_for_attr(
+    mut state: CryptExtraState,
+    mut crypt32: win32_crypt32.Crypt32State,
+    has_root_store: bool,
+    anchors_der: [Vec<u8>],
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_crypt32.Crypt32AppleFfi } {
+    if !has_root_store {
+        let root_name: [u8; 5] = [0x52u8, 0x4Fu8, 0x4Fu8, 0x54u8, 0x00u8] // "ROOT\0"
+        let .Some(name_va) = heap_alloc_zeroed(mut state, 5) else { return 0u64 }
+        let ok = guest_write_exact(name_va, root_name)
+        let store = if ok {
+            win32_crypt32.cert_open_system_store_a(mut crypt32, 0u64, name_va)
+        } else {
+            0u64
+        }
+        let _ = heap_free_raw(mut state, name_va)
+        return store
+    }
+    let store = win32_crypt32.cert_open_store(
+        mut crypt32,
+        win32_crypt32.CERT_STORE_PROV_MEMORY,
+        win32_crypt32.X509_ASN_ENCODING,
+        0u64,
+        0u32,
+        0u64,
+    )
+    if store == 0 {
+        return 0u64
+    }
+    for i in 0u64..anchors_der.len() {
+        let der = anchors_der[i].view_of()
+        if der.is_empty() || der.len() > win32_crypt32.C32_MAX_DER_LEN {
+            continue
+        }
+        let .Some(tmp_va) = heap_alloc_zeroed(mut state, der.len()) else {
+            let _ = win32_crypt32.cert_close_store(mut crypt32, store, 0u32)
+            return 0u64
+        }
+        if guest_write_exact(tmp_va, der) {
+            let _ = win32_crypt32.cert_add_encoded_certificate_to_store(
+                mut crypt32,
+                store,
+                win32_crypt32.X509_ASN_ENCODING,
+                tmp_va,
+                der.len().to_u32(),
+                win32_crypt32.CERT_STORE_ADD_ALWAYS,
+                0u64,
+            )
+        }
+        let _ = heap_free_raw(mut state, tmp_va)
+    }
+    store
+}
+
+/// Minimal DER TLV step returning `(tag, val_start, val_end, next_pos)`.
+priv fn sch_der_tlv(buf: [u8], pos: u64, end: u64) -> Option<(u8, u64, u64, u64)> {
+    if pos + 2u64 > end {
+        return .None
+    }
+    let tag = buf[pos]
+    let b1 = buf[pos + 1u64]
+    let len: u64 = 0
+    let hdr: u64 = 2
+    if b1 < 0x80u8 {
+        len = b1.to_u64()
+    } else {
+        let n = (b1 & 0x7Fu8).to_u64()
+        if n == 0u64 || n > 4u64 || pos + 2u64 + n > end {
+            return .None
+        }
+        for i in 0u64..n {
+            len = (len << 8u64) | buf[pos + 2u64 + i].to_u64()
+        }
+        hdr = 2u64 + n
+    }
+    let .Ok(val_start) = (try port_bytes.checked_add_u64(pos, hdr)) else { return .None }
+    let .Ok(val_end) = (try port_bytes.checked_add_u64(val_start, len)) else { return .None }
+    if val_end > end {
+        return .None
+    }
+    .Some((tag, val_start, val_end, val_end))
+}
+
+priv fn rfc5929_endpoint_binding_alg(cert_der: [u8]) -> u32 {
+    let n = cert_der.len()
+    let .Some((t0, c_s, c_e, _)) = sch_der_tlv(cert_der, 0, n) else { return win32_crypt32.C32_HASH_SHA256 }
+    if t0 != 0x30u8 { return win32_crypt32.C32_HASH_SHA256 }
+    let .Some((_, _, _, after_tbs)) = sch_der_tlv(cert_der, c_s, c_e) else { return win32_crypt32.C32_HASH_SHA256 }
+    let .Some((t_alg, a_s, a_e, _)) = sch_der_tlv(cert_der, after_tbs, c_e) else { return win32_crypt32.C32_HASH_SHA256 }
+    if t_alg != 0x30u8 { return win32_crypt32.C32_HASH_SHA256 }
+    let .Some((t_oid, o_s, o_e, p_pos)) = sch_der_tlv(cert_der, a_s, a_e) else { return win32_crypt32.C32_HASH_SHA256 }
+    if t_oid != 0x06u8 { return win32_crypt32.C32_HASH_SHA256 }
+    let oid = cert_der[o_s..o_e]
+    let sha384_rsa: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0C]
+    let sha512_rsa: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0D]
+    let sha384_ec: [u8; 8] = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03]
+    let sha512_ec: [u8; 8] = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x04]
+    let rsassa_pss: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0A]
+    if slices_eq_u8(oid, sha384_rsa) || slices_eq_u8(oid, sha384_ec) {
+        return win32_crypt32.C32_HASH_SHA384
+    }
+    if slices_eq_u8(oid, sha512_rsa) || slices_eq_u8(oid, sha512_ec) {
+        return win32_crypt32.C32_HASH_SHA512
+    }
+    if slices_eq_u8(oid, rsassa_pss) {
+        if sch_der_tlv(cert_der, p_pos, a_e) is .Some((0x30u8, ps, pe, _)) {
+            if sch_der_tlv(cert_der, ps, pe) is .Some((0xA0u8, cs, ce, _)) {
+                if sch_der_tlv(cert_der, cs, ce) is .Some((0x30u8, hs, he, _)) {
+                    if sch_der_tlv(cert_der, hs, he) is .Some((0x06u8, hos, hoe, _)) {
+                        let hoid = cert_der[hos..hoe]
+                        let oid_sha384: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02]
+                        let oid_sha512: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03]
+                        if slices_eq_u8(hoid, oid_sha384) { return win32_crypt32.C32_HASH_SHA384 }
+                        if slices_eq_u8(hoid, oid_sha512) { return win32_crypt32.C32_HASH_SHA512 }
+                    }
+                }
+            }
+        }
+    }
+    win32_crypt32.C32_HASH_SHA256
+}
+
+priv fn write_supported_algs_attr(
+    mut state: CryptExtraState,
+    p_buffer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.Bytes.with_capacity(SUPPORTED_SCHANNEL_ALGS.len() * 4u64)
+    for i in 0u64..SUPPORTED_SCHANNEL_ALGS.len() {
+        raw.push_u32_le(SUPPORTED_SCHANNEL_ALGS[i])
+    }
+    let .Some(arr_va) = alloc_sspi_bytes(mut state, raw.view_of()) else {
+        return SEC_E_INSUFFICIENT_MEMORY
+    }
+    let out: [u8; 16] = [0u8; 16]
+    std.bytes.store_u32_le_slice(mut out, 0x00, SUPPORTED_SCHANNEL_ALGS.len().to_u32())
+    std.bytes.store_u64_le_slice(mut out, 0x08, arr_va)
+    if !guest_write_exact(p_buffer, out) {
+        let _ = schannel_free_context_buffer(mut state, arr_va)
+        return SEC_E_INTERNAL_ERROR
+    }
+    SEC_E_OK
+}
+
+// ---------------------------------------------------------------------------
+// Context attribute queries (`QueryContextAttributes{A,W}`)
+// ---------------------------------------------------------------------------
+
+priv struct CtxSnapshot {
+    native_handle: u64
+    established: bool
+    is_server: bool
+    target_name: str
+    context_attr: u32
+    enabled_protocols: u32
+    has_root_store: bool
+    anchors_der: Vec<Vec<u8>>
+    local_cert_der: Vec<u8>
+    session_app_data: Vec<u8>
+    tls12_session_id: Vec<u8>
+}
+
+priv fn snapshot_schannel_ctx(
+    state: CryptExtraState,
+    ph_context: u64,
+) -> Option<CtxSnapshot> needs { port_guest_mem.GuestMemSys } {
+    let .Some(inner) = read_sec_handle_inner(ph_context, HSSPI_CTX_TAG, SCH_CTX_UPPER_MAGIC) else {
+        return .None
+    }
+    let .Some(c) = state.sspi_ctxs.get(inner) else {
+        return .None
+    }
+    .Some(CtxSnapshot {
+        native_handle: c.native_handle
+        established: c.established
+        is_server: c.is_server
+        target_name: c.target_name.clone()
+        context_attr: c.context_attr
+        enabled_protocols: c.enabled_protocols
+        has_root_store: c.has_root_store
+        anchors_der: clone_vec_vec_u8(c.anchors_der.view_of())
+        local_cert_der: c.local_cert_der.clone()
+        session_app_data: c.session_app_data.clone()
+        tls12_session_id: c.tls12_session_id.clone()
+    })
+}
+
+priv fn query_negotiated_info(native_h: u64, established: bool) -> Option<(u32, u32)> needs { win32_crypt32.Crypt32AppleFfi } {
+    if !established || native_h == 0 {
+        return .None
+    }
+    let proto: u32 = 0
+    let suite: u32 = 0
+    let ready: u32 = 0
+    let irc = win32_crypt32.Crypt32AppleFfi.tls_get_info(native_h, mut proto, mut suite, mut ready)
+    if irc != win32_crypt32.C32_TLS_OK || ready == 0u32 {
+        return .None
+    }
+    .Some((proto, suite))
+}
+
+priv fn query_context_attr_fixed_or_crypt32(
+    snap: CtxSnapshot,
+    mut crypt32: win32_crypt32.Crypt32State,
+    ul_attribute: u32,
+    p_buffer: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, win32_crypt32.Crypt32AppleFfi } {
+    match ul_attribute {
+        SECPKG_ATTR_SIZES => {
+            let b: [u8; 16] = [0u8; 16]
+            std.bytes.store_u32_le_slice(mut b, 0x00, SCHANNEL_MAX_TOKEN)
+            std.bytes.store_u32_le_slice(mut b, 0x04, 0u32)
+            std.bytes.store_u32_le_slice(mut b, 0x08, SCHANNEL_STREAM_BLOCK_SIZE)
+            std.bytes.store_u32_le_slice(mut b, 0x0C, SCHANNEL_STREAM_TRAILER)
+            .Some(if guest_write_exact(p_buffer, b) { SEC_E_OK } else { SEC_E_INTERNAL_ERROR })
+        }
+        SECPKG_ATTR_STREAM_SIZES => {
+            let b: [u8; 20] = [0u8; 20]
+            std.bytes.store_u32_le_slice(mut b, 0x00, SCHANNEL_STREAM_HEADER)
+            std.bytes.store_u32_le_slice(mut b, 0x04, SCHANNEL_STREAM_TRAILER)
+            std.bytes.store_u32_le_slice(mut b, 0x08, SCHANNEL_STREAM_MAX_MESSAGE)
+            std.bytes.store_u32_le_slice(mut b, 0x0C, SCHANNEL_STREAM_BUFFERS)
+            std.bytes.store_u32_le_slice(mut b, 0x10, SCHANNEL_STREAM_BLOCK_SIZE)
+            .Some(if guest_write_exact(p_buffer, b) { SEC_E_OK } else { SEC_E_INTERNAL_ERROR })
+        }
+        SECPKG_ATTR_FLAGS => {
+            .Some(if guest_write_u32(p_buffer, snap.context_attr) { SEC_E_OK } else { SEC_E_INTERNAL_ERROR })
+        }
+        SECPKG_ATTR_CIPHER_STRENGTHS => {
+            let ok = guest_write_u32(p_buffer, 128u32) && guest_write_u32(p_buffer + 4, 256u32)
+            .Some(if ok { SEC_E_OK } else { SEC_E_INTERNAL_ERROR })
+        }
+        SECPKG_ATTR_SUPPORTED_PROTOCOLS => {
+            let prot = if snap.enabled_protocols != 0u32 {
+                snap.enabled_protocols
+            } else if snap.is_server {
+                SP_PROT_TLS1_2_SERVER | SP_PROT_TLS1_3_SERVER
+            } else {
+                SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT
+            }
+            .Some(if guest_write_u32(p_buffer, prot) { SEC_E_OK } else { SEC_E_INTERNAL_ERROR })
+        }
+        SECPKG_ATTR_ISSUER_LIST_EX => {
+            let b: [u8; 16] = [0u8; 16]
+            .Some(if guest_write_exact(p_buffer, b) { SEC_E_OK } else { SEC_E_INTERNAL_ERROR })
+        }
+        SECPKG_ATTR_APPLICATION_PROTOCOL => {
+            let out: [u8; 264] = [0u8; 264]
+            if snap.established && snap.native_handle != 0 {
+                let abuf: [u8; 255] = [0u8; 255]
+                let alen: u32 = 0
+                let arc = win32_crypt32.Crypt32AppleFfi.tls_get_alpn(
+                    snap.native_handle,
+                    mut abuf,
+                    255u32,
+                    mut alen,
+                )
+                if arc == win32_crypt32.C32_OK && alen > 0u32 {
+                    let n = if alen.to_u64() < 255u64 { alen.to_u64() } else { 255u64 }
+                    std.bytes.store_u32_le_slice(mut out, 0x00, ALPN_NEGO_STATUS_SUCCESS)
+                    std.bytes.store_u32_le_slice(mut out, 0x04, ALPN_NEGO_EXT_ALPN)
+                    out[0x08] = n.to_u8()
+                    for i in 0u64..n {
+                        out[0x09 + i] = abuf[i]
+                    }
+                }
+            }
+            .Some(if guest_write_exact(p_buffer, out) { SEC_E_OK } else { SEC_E_INTERNAL_ERROR })
+        }
+        SECPKG_ATTR_LIFESPAN => {
+            let cert_opt: Option<Vec<u8>> = if snap.established {
+                copy_peer_cert_der(snap.native_handle, 0u32)
+            } else {
+                .None
+            }
+            let (start, expiry) = match cert_opt {
+                .Some(der) => read_cert_lifespan_filetime(mut crypt32, der.view_of())
+                .None => if !snap.local_cert_der.is_empty() {
+                    read_cert_lifespan_filetime(mut crypt32, snap.local_cert_der.view_of())
+                } else {
+                    (0u64, SCH_EXPIRY_NEVER)
+                }
+            }
+            let b: [u8; 16] = [0u8; 16]
+            std.bytes.store_u64_le_slice(mut b, 0x00, start)
+            std.bytes.store_u64_le_slice(mut b, 0x08, expiry)
+            .Some(if guest_write_exact(p_buffer, b) { SEC_E_OK } else { SEC_E_INTERNAL_ERROR })
+        }
+        SECPKG_ATTR_CONNECTION_INFO => {
+            let .Some((proto, suite)) = query_negotiated_info(snap.native_handle, snap.established) else {
+                return .Some(SEC_E_OUT_OF_SEQUENCE)
+            }
+            let dw_proto = wire_proto_to_sp_prot(proto, snap.is_server)
+            let m = lookup_cipher_suite_meta(suite)
+            let b: [u8; 28] = [0u8; 28]
+            std.bytes.store_u32_le_slice(mut b, 0x00, dw_proto)
+            std.bytes.store_u32_le_slice(mut b, 0x04, m.ai_cipher)
+            std.bytes.store_u32_le_slice(mut b, 0x08, m.cipher_bits)
+            std.bytes.store_u32_le_slice(mut b, 0x0C, m.ai_hash)
+            std.bytes.store_u32_le_slice(mut b, 0x10, m.hash_bits)
+            std.bytes.store_u32_le_slice(mut b, 0x14, m.ai_exch)
+            std.bytes.store_u32_le_slice(mut b, 0x18, m.exch_bits)
+            .Some(if guest_write_exact(p_buffer, b) { SEC_E_OK } else { SEC_E_INTERNAL_ERROR })
+        }
+        SECPKG_ATTR_CIPHER_INFO => {
+            let .Some((proto, suite)) = query_negotiated_info(snap.native_handle, snap.established) else {
+                return .Some(SEC_E_OUT_OF_SEQUENCE)
+            }
+            let dw_proto = wire_proto_to_sp_prot(proto, snap.is_server)
+            let m = lookup_cipher_suite_meta(suite)
+            let b = Vec.zeroed_u8(CIPHER_INFO_SIZE)
+            let sl = b.view_of_mut()
+            std.bytes.store_u32_le_slice(mut sl, 0x000, SECPKGCONTEXT_CIPHERINFO_V1)
+            std.bytes.store_u32_le_slice(mut sl, 0x004, dw_proto)
+            std.bytes.store_u32_le_slice(mut sl, 0x008, suite)
+            std.bytes.store_u32_le_slice(mut sl, 0x00C, suite)
+            write_wide_fixed_64(mut sl, 0x010, m.suite_name)
+            write_wide_fixed_64(mut sl, 0x090, m.cipher_name)
+            std.bytes.store_u32_le_slice(mut sl, 0x110, m.cipher_bits)
+            std.bytes.store_u32_le_slice(mut sl, 0x114, m.block_bytes)
+            write_wide_fixed_64(mut sl, 0x118, m.hash_name)
+            std.bytes.store_u32_le_slice(mut sl, 0x198, m.hash_bits)
+            write_wide_fixed_64(mut sl, 0x19C, m.exch_name)
+            std.bytes.store_u32_le_slice(mut sl, 0x21C, m.exch_bits)
+            std.bytes.store_u32_le_slice(mut sl, 0x220, m.exch_bits)
+            write_wide_fixed_64(mut sl, 0x224, m.cert_name)
+            std.bytes.store_u32_le_slice(mut sl, 0x2A4, 0u32)
+            .Some(if guest_write_exact(p_buffer, b.view_of()) { SEC_E_OK } else { SEC_E_INTERNAL_ERROR })
+        }
+        SECPKG_ATTR_SESSION_INFO => {
+            let .Some((proto, _)) = query_negotiated_info(snap.native_handle, snap.established) else {
+                return .Some(SEC_E_OUT_OF_SEQUENCE)
+            }
+            let b: [u8; 40] = [0u8; 40]
+            // Each `tls_create_ex` uses a fresh isolated `nw_connection`, so `dwFlags` is 0.
+            std.bytes.store_u32_le_slice(mut b, 0x00, 0u32)
+            let sid_len: u64 = if proto >= 0x0301u32 && proto <= 0x0303u32 && !snap.tls12_session_id.is_empty() {
+                if snap.tls12_session_id.len() < 32u64 { snap.tls12_session_id.len() } else { 32u64 }
+            } else {
+                0u64
+            }
+            std.bytes.store_u32_le_slice(mut b, 0x04, sid_len.to_u32())
+            for i in 0u64..sid_len {
+                b[0x08 + i] = snap.tls12_session_id[i]
+            }
+            .Some(if guest_write_exact(p_buffer, b) { SEC_E_OK } else { SEC_E_INTERNAL_ERROR })
+        }
+        SECPKG_ATTR_REMOTE_CERT_CONTEXT | SECPKG_ATTR_REMOTE_CERT_CHAIN => {
+            // Both `0x53` and `0x67` return a leaf `PCCERT_CONTEXT` in `crypt32`
+            // (freed via `CertFreeCertificateContext`). `win32_crypt32` does not
+            // auto-close an ephemeral backing store on `CertFreeCertificateContext`,
+            // so callers inspecting intermediate DER certs can query `0x5F`
+            // (`SECPKG_ATTR_REMOTE_CERTIFICATES`).
+            if !snap.established {
+                return .Some(SEC_E_NO_CREDENTIALS)
+            }
+            let .Some(der) = copy_peer_cert_der(snap.native_handle, 0u32) else {
+                return .Some(SEC_E_NO_CREDENTIALS)
+            }
+            .Some(install_remote_peer_cert_context(mut crypt32, der.view_of(), p_buffer))
+        }
+        SECPKG_ATTR_LOCAL_CERT_CONTEXT => {
+            if snap.local_cert_der.is_empty() {
+                return .Some(SEC_E_NO_CREDENTIALS)
+            }
+            .Some(install_remote_peer_cert_context(mut crypt32, snap.local_cert_der.view_of(), p_buffer))
+        }
+        SECPKG_ATTR_UNIQUE_BINDINGS | SECPKG_ATTR_EAP_KEY_BLOCK => {
+            // `tls-unique` (RFC 5929 s3) requires raw TLS 1.2 Finished bytes (not
+            // exposed by `nw_protocol_tls`) and is undefined in TLS 1.3.
+            // `EAP_KEY_BLOCK` (RFC 5216 / RFC 9190) requires TLS exporter keying
+            // material, which `win32_crypt32.Crypt32AppleFfi` does not expose.
+            .Some(SEC_E_UNSUPPORTED_FUNCTION)
+        }
+        _ => .None
+    }
+}
+
+/// Full `QueryContextAttributes{A,W}` supporting ANSI and UTF-16LE string
+/// outputs (`wide`), `FreeContextBuffer`-owned allocations in `state`, and
+/// certificate/store allocations inside caller-owned `crypt32`.
+pub fn schannel_query_context_attributes_ex(
+    mut state: CryptExtraState,
+    mut crypt32: win32_crypt32.Crypt32State,
+    ph_context: u64,
+    ul_attribute: u32,
+    p_buffer: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_crypt32.Crypt32AppleFfi } {
+    let .Some(snap) = snapshot_schannel_ctx(state, ph_context) else {
+        return SEC_E_INVALID_HANDLE
+    }
+    if p_buffer == 0 {
+        return SEC_E_INVALID_TOKEN
+    }
+    if query_context_attr_fixed_or_crypt32(snap, mut crypt32, ul_attribute, p_buffer) is .Some(rc) {
+        return rc
+    }
+    match ul_attribute {
+        SECPKG_ATTR_NAMES => {
+            let name = if !snap.target_name.is_empty() { snap.target_name.clone() } else { "Schannel" }
+            let .Some(va) = alloc_sspi_string(mut state, name, wide) else { return SEC_E_INSUFFICIENT_MEMORY }
+            if guest_write_u64(p_buffer, va) { SEC_E_OK } else {
+                let _ = schannel_free_context_buffer(mut state, va)
+                SEC_E_INTERNAL_ERROR
+            }
+        }
+        SECPKG_ATTR_CLIENT_SPECIFIED_TARGET => {
+            let .Some(va) = alloc_sspi_string(mut state, snap.target_name, wide) else {
+                return SEC_E_INSUFFICIENT_MEMORY
+            }
+            if guest_write_u64(p_buffer, va) { SEC_E_OK } else {
+                let _ = schannel_free_context_buffer(mut state, va)
+                SEC_E_INTERNAL_ERROR
+            }
+        }
+        SECPKG_ATTR_AUTHORITY => {
+            let dn_opt: Option<u64> = if snap.established {
+                match copy_peer_cert_der(snap.native_handle, 0u32) {
+                    .Some(der) => alloc_cert_issuer_dn(mut state, mut crypt32, der.view_of(), wide)
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+            let va = match dn_opt {
+                .Some(v) => v
+                .None => {
+                    let .Some(fb) = alloc_sspi_string(mut state, "Schannel", wide) else {
+                        return SEC_E_INSUFFICIENT_MEMORY
+                    }
+                    fb
+                }
+            }
+            if guest_write_u64(p_buffer, va) { SEC_E_OK } else {
+                let _ = schannel_free_context_buffer(mut state, va)
+                SEC_E_INTERNAL_ERROR
+            }
+        }
+        SECPKG_ATTR_KEY_INFO => {
+            let .Some((_, suite)) = query_negotiated_info(snap.native_handle, snap.established) else {
+                return SEC_E_OUT_OF_SEQUENCE
+            }
+            let m = lookup_cipher_suite_meta(suite)
+            let .Some(sig_va) = alloc_sspi_string(mut state, m.hash_name, wide) else {
+                return SEC_E_INSUFFICIENT_MEMORY
+            }
+            let .Some(enc_va) = alloc_sspi_string(mut state, m.cipher_name, wide) else {
+                let _ = schannel_free_context_buffer(mut state, sig_va)
+                return SEC_E_INSUFFICIENT_MEMORY
+            }
+            let b: [u8; 32] = [0u8; 32]
+            std.bytes.store_u64_le_slice(mut b, 0x00, sig_va)
+            std.bytes.store_u64_le_slice(mut b, 0x08, enc_va)
+            std.bytes.store_u32_le_slice(mut b, 0x10, m.cipher_bits)
+            std.bytes.store_u32_le_slice(mut b, 0x14, m.ai_hash)
+            std.bytes.store_u32_le_slice(mut b, 0x18, m.ai_cipher)
+            if !guest_write_exact(p_buffer, b) {
+                let _ = schannel_free_context_buffer(mut state, sig_va)
+                let _ = schannel_free_context_buffer(mut state, enc_va)
+                return SEC_E_INTERNAL_ERROR
+            }
+            SEC_E_OK
+        }
+        SECPKG_ATTR_PROTO_INFO => {
+            let .Some((proto, _)) = query_negotiated_info(snap.native_handle, snap.established) else {
+                return SEC_E_OUT_OF_SEQUENCE
+            }
+            let (pname, minor): (str, u32) = match proto {
+                0x0301u32 => ("TLS 1.0", 1u32)
+                0x0302u32 => ("TLS 1.1", 2u32)
+                0x0303u32 => ("TLS 1.2", 3u32)
+                0x0304u32 => ("TLS 1.3", 4u32)
+                _ => return SEC_E_INTERNAL_ERROR
+            }
+            let .Some(s_va) = alloc_sspi_string(mut state, pname, wide) else {
+                return SEC_E_INSUFFICIENT_MEMORY
+            }
+            let b: [u8; 16] = [0u8; 16]
+            std.bytes.store_u64_le_slice(mut b, 0x00, s_va)
+            std.bytes.store_u32_le_slice(mut b, 0x08, 3u32)
+            std.bytes.store_u32_le_slice(mut b, 0x0C, minor)
+            if !guest_write_exact(p_buffer, b) {
+                let _ = schannel_free_context_buffer(mut state, s_va)
+                return SEC_E_INTERNAL_ERROR
+            }
+            SEC_E_OK
+        }
+        SECPKG_ATTR_PACKAGE_INFO => {
+            let .Some(pkg_va) = alloc_sec_pkg_info_single(mut state, false, wide) else {
+                return SEC_E_INSUFFICIENT_MEMORY
+            }
+            if guest_write_u64(p_buffer, pkg_va) { SEC_E_OK } else {
+                let _ = schannel_free_context_buffer(mut state, pkg_va)
+                SEC_E_INTERNAL_ERROR
+            }
+        }
+        SECPKG_ATTR_NEGOTIATION_INFO => {
+            let .Some(pkg_va) = alloc_sec_pkg_info_single(mut state, false, wide) else {
+                return SEC_E_INSUFFICIENT_MEMORY
+            }
+            let b: [u8; 16] = [0u8; 16]
+            std.bytes.store_u64_le_slice(mut b, 0x00, pkg_va)
+            let st_code = if snap.established { SECPKG_NEGOTIATION_COMPLETE } else { SECPKG_NEGOTIATION_IN_PROGRESS }
+            std.bytes.store_u32_le_slice(mut b, 0x08, st_code)
+            if !guest_write_exact(p_buffer, b) {
+                let _ = schannel_free_context_buffer(mut state, pkg_va)
+                return SEC_E_INTERNAL_ERROR
+            }
+            SEC_E_OK
+        }
+        SECPKG_ATTR_ROOT_STORE => {
+            let store = open_root_store_for_attr(
+                mut state,
+                mut crypt32,
+                snap.has_root_store,
+                snap.anchors_der.view_of(),
+            )
+            if store == 0 {
+                return SEC_E_INTERNAL_ERROR
+            }
+            if !guest_write_u64(p_buffer, store) {
+                let _ = win32_crypt32.cert_close_store(mut crypt32, store, 0u32)
+                return SEC_E_INTERNAL_ERROR
+            }
+            SEC_E_OK
+        }
+        SECPKG_ATTR_SUPPORTED_ALGS => write_supported_algs_attr(mut state, p_buffer)
+        SECPKG_ATTR_APP_DATA => {
+            let len = snap.session_app_data.len()
+            let data_va: u64 = if len == 0 {
+                0u64
+            } else {
+                let .Some(va) = alloc_sspi_bytes(mut state, snap.session_app_data.view_of()) else {
+                    return SEC_E_INSUFFICIENT_MEMORY
+                }
+                va
+            }
+            let b: [u8; 16] = [0u8; 16]
+            std.bytes.store_u32_le_slice(mut b, 0x00, 0u32)
+            std.bytes.store_u32_le_slice(mut b, 0x04, len.to_u32())
+            std.bytes.store_u64_le_slice(mut b, 0x08, data_va)
+            if !guest_write_exact(p_buffer, b) {
+                if data_va != 0 { let _ = schannel_free_context_buffer(mut state, data_va) }
+                return SEC_E_INTERNAL_ERROR
+            }
+            SEC_E_OK
+        }
+        SECPKG_ATTR_REMOTE_CERTIFICATES => {
+            if !snap.established {
+                return SEC_E_NO_CREDENTIALS
+            }
+            let certs = copy_all_peer_certs_der(snap.native_handle)
+            if certs.is_empty() {
+                return SEC_E_NO_CREDENTIALS
+            }
+            let total: u64 = 0
+            for i in 0u64..certs.len() {
+                total += 4u64 + certs[i].len()
+            }
+            let packed = std.bytes.Bytes.with_capacity(total)
+            for i in 0u64..certs.len() {
+                packed.push_u32_le(certs[i].len().to_u32())
+                packed.push_bytes(certs[i].view_of())
+            }
+            let .Some(mem_va) = alloc_sspi_bytes(mut state, packed.view_of()) else {
+                return SEC_E_INSUFFICIENT_MEMORY
+            }
+            let b: [u8; 16] = [0u8; 16]
+            std.bytes.store_u32_le_slice(mut b, 0x00, certs.len().to_u32())
+            std.bytes.store_u32_le_slice(mut b, 0x04, total.to_u32())
+            std.bytes.store_u64_le_slice(mut b, 0x08, mem_va)
+            if !guest_write_exact(p_buffer, b) {
+                let _ = schannel_free_context_buffer(mut state, mem_va)
+                return SEC_E_INTERNAL_ERROR
+            }
+            SEC_E_OK
+        }
+        SECPKG_ATTR_ENDPOINT_BINDINGS => {
+            let cert_opt: Option<Vec<u8>> = if snap.is_server {
+                if !snap.local_cert_der.is_empty() { .Some(snap.local_cert_der.clone()) } else { .None }
+            } else if snap.established {
+                copy_peer_cert_der(snap.native_handle, 0u32)
+            } else {
+                .None
+            }
+            let .Some(cert_der) = cert_opt else { return SEC_E_NO_CREDENTIALS }
+            let alg = rfc5929_endpoint_binding_alg(cert_der.view_of())
+            let digest = match (try win32_crypt32.compute_digest(alg, cert_der.view_of())) {
+                .Ok(d) => move d
+                .Err(_) => return SEC_E_INTERNAL_ERROR
+            }
+            let prefix = "tls-server-end-point:"
+            let app_len = prefix.len() + digest.len()
+            let total = 32u64 + app_len
+            let raw = std.bytes.Bytes.with_capacity(total)
+            for _ in 0u64..24u64 {
+                raw.push_byte(0u8)
+            }
+            raw.push_u32_le(app_len.to_u32())
+            raw.push_u32_le(32u32)
+            raw.push_str(prefix)
+            raw.push_bytes(digest.view_of())
+            let .Some(mem_va) = alloc_sspi_bytes(mut state, raw.view_of()) else {
+                return SEC_E_INSUFFICIENT_MEMORY
+            }
+            let b: [u8; 16] = [0u8; 16]
+            std.bytes.store_u32_le_slice(mut b, 0x00, total.to_u32())
+            std.bytes.store_u64_le_slice(mut b, 0x08, mem_va)
+            if !guest_write_exact(p_buffer, b) {
+                let _ = schannel_free_context_buffer(mut state, mem_va)
+                return SEC_E_INTERNAL_ERROR
+            }
+            SEC_E_OK
+        }
+        _ => SEC_E_UNSUPPORTED_FUNCTION
+    }
+}
+
+/// Internal helper running `schannel_query_context_attributes_ex` against the
+/// embedded `state.crypt32` without aliasing `mut state`.
+priv fn schannel_query_context_attributes_local(
+    mut state: CryptExtraState,
+    ph_context: u64,
+    ul_attribute: u32,
+    p_buffer: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_crypt32.Crypt32AppleFfi } {
+    let c32 = std.mem.replace(mut state.crypt32, win32_crypt32.Crypt32State.new())
+    let rc = schannel_query_context_attributes_ex(mut state, mut c32, ph_context, ul_attribute, p_buffer, wide)
+    state.crypt32 = move c32
+    rc
+}
+
+/// Backwards-compatible `QueryContextAttributes` (ANSI string encoding)
+/// allocating certificate/store records inside `state.crypt32`.
+pub fn schannel_query_context_attributes(
+    mut state: CryptExtraState,
+    ph_context: u64,
+    ul_attribute: u32,
+    p_buffer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_crypt32.Crypt32AppleFfi } {
+    schannel_query_context_attributes_local(mut state, ph_context, ul_attribute, p_buffer, false)
+}
+
+/// Backwards-compatible shared-`Crypt32State` variant preserving the immutable
+/// `state` borrow. Supports all fixed-size and `crypt32`-allocated attributes;
+/// use `schannel_query_context_attributes_ex` for `FreeContextBuffer`-allocating
+/// attributes and explicit ANSI/wide selection.
+pub fn schannel_query_context_attributes_with_crypt32(
+    state: CryptExtraState,
+    mut crypt32: win32_crypt32.Crypt32State,
+    ph_context: u64,
+    ul_attribute: u32,
+    p_buffer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_crypt32.Crypt32AppleFfi } {
+    let .Some(snap) = snapshot_schannel_ctx(state, ph_context) else {
+        return SEC_E_INVALID_HANDLE
+    }
+    if p_buffer == 0 {
+        return SEC_E_INVALID_TOKEN
+    }
+    match query_context_attr_fixed_or_crypt32(snap, mut crypt32, ul_attribute, p_buffer) {
+        .Some(rc) => rc
+        .None => SEC_E_UNSUPPORTED_FUNCTION
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Credential attribute queries (`QueryCredentialsAttributes{A,W}`)
+// ---------------------------------------------------------------------------
+
+priv fn cred_supported_protocols_mask(cred: SchannelCredEntry) -> u32 {
+    let prot: u32 = 0
+    if (cred.cred_use & SECPKG_CRED_OUTBOUND) != 0u32 {
+        prot |= cred.enabled_protocols
+    }
+    if (cred.cred_use & SECPKG_CRED_INBOUND) != 0u32 {
+        prot |= cred.server_enabled_protocols
+    }
+    prot
+}
+
+/// Full `QueryCredentialsAttributes{A,W}` supporting `NAMES` (`1`),
+/// `ROOT_STORE` (`0x55`), `SUPPORTED_ALGS` (`0x56`), `CIPHER_STRENGTHS` (`0x57`),
+/// and `SUPPORTED_PROTOCOLS` (`0x58`).
+pub fn schannel_query_credentials_attributes_ex(
+    mut state: CryptExtraState,
+    mut crypt32: win32_crypt32.Crypt32State,
+    ph_credential: u64,
+    ul_attribute: u32,
+    p_buffer: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_crypt32.Crypt32AppleFfi } {
+    let .Some(inner) = read_sec_handle_inner(ph_credential, HSSPI_CRED_TAG, SCH_CRED_UPPER_MAGIC) else {
+        return SEC_E_INVALID_HANDLE
+    }
+    let (principal, prot_mask, has_root_store, anchors_der) = match state.sspi_creds.get(inner) {
+        .Some(cred) => (
+            cred.principal.clone(),
+            cred_supported_protocols_mask(cred),
+            cred.has_root_store,
+            clone_vec_vec_u8(cred.anchors_der.view_of()),
+        )
+        .None => return SEC_E_INVALID_HANDLE
+    }
+    if p_buffer == 0 {
+        return SEC_E_INVALID_TOKEN
+    }
+    match ul_attribute {
+        SECPKG_CRED_ATTR_NAMES => {
+            let .Some(va) = alloc_sspi_string(mut state, principal, wide) else {
+                return SEC_E_INSUFFICIENT_MEMORY
+            }
+            if guest_write_u64(p_buffer, va) { SEC_E_OK } else {
+                let _ = schannel_free_context_buffer(mut state, va)
+                SEC_E_INTERNAL_ERROR
+            }
+        }
+        SECPKG_ATTR_SUPPORTED_ALGS => write_supported_algs_attr(mut state, p_buffer)
+        SECPKG_ATTR_ROOT_STORE => {
+            let store = open_root_store_for_attr(mut state, mut crypt32, has_root_store, anchors_der.view_of())
+            if store == 0 {
+                return SEC_E_INTERNAL_ERROR
+            }
+            if !guest_write_u64(p_buffer, store) {
+                let _ = win32_crypt32.cert_close_store(mut crypt32, store, 0u32)
+                return SEC_E_INTERNAL_ERROR
+            }
+            SEC_E_OK
+        }
+        SECPKG_ATTR_SUPPORTED_PROTOCOLS => {
+            if guest_write_u32(p_buffer, prot_mask) { SEC_E_OK } else { SEC_E_INTERNAL_ERROR }
+        }
+        SECPKG_ATTR_CIPHER_STRENGTHS => {
+            if guest_write_u32(p_buffer, 128u32) && guest_write_u32(p_buffer + 4, 256u32) {
+                SEC_E_OK
+            } else {
+                SEC_E_INTERNAL_ERROR
+            }
+        }
+        _ => SEC_E_UNSUPPORTED_FUNCTION
+    }
+}
+
+priv fn schannel_query_credentials_attributes_local(
+    mut state: CryptExtraState,
+    ph_credential: u64,
+    ul_attribute: u32,
+    p_buffer: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_crypt32.Crypt32AppleFfi } {
+    let c32 = std.mem.replace(mut state.crypt32, win32_crypt32.Crypt32State.new())
+    let rc = schannel_query_credentials_attributes_ex(mut state, mut c32, ph_credential, ul_attribute, p_buffer, wide)
+    state.crypt32 = move c32
+    rc
+}
+
+/// Backwards-compatible immutable `QueryCredentialsAttributes` supporting
+/// `SUPPORTED_PROTOCOLS` and `CIPHER_STRENGTHS`. Use
+/// `schannel_query_credentials_attributes_ex` for `NAMES`, `SUPPORTED_ALGS`,
+/// `ROOT_STORE`, and explicit ANSI/wide selection.
+pub fn schannel_query_credentials_attributes(
+    state: CryptExtraState,
+    ph_credential: u64,
+    ul_attribute: u32,
+    p_buffer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(inner) = read_sec_handle_inner(ph_credential, HSSPI_CRED_TAG, SCH_CRED_UPPER_MAGIC) else {
+        return SEC_E_INVALID_HANDLE
+    }
+    let .Some(cred) = state.sspi_creds.get(inner) else {
+        return SEC_E_INVALID_HANDLE
+    }
+    if p_buffer == 0 {
+        return SEC_E_INVALID_TOKEN
+    }
+    match ul_attribute {
+        SECPKG_ATTR_SUPPORTED_PROTOCOLS => {
+            if guest_write_u32(p_buffer, cred_supported_protocols_mask(cred)) { SEC_E_OK } else { SEC_E_INTERNAL_ERROR }
+        }
+        SECPKG_ATTR_CIPHER_STRENGTHS => {
+            if guest_write_u32(p_buffer, 128u32) && guest_write_u32(p_buffer + 4, 256u32) {
+                SEC_E_OK
+            } else {
+                SEC_E_INTERNAL_ERROR
+            }
+        }
+        _ => SEC_E_UNSUPPORTED_FUNCTION
+    }
+}

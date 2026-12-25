@@ -606,20 +606,23 @@ priv fn dispatch_schannel(
     match idx {
         132 => init_security_interface_a(mut state)
         133 => init_security_interface_w(mut state)
-        134 => status_to_rax(schannel_acquire_credentials_handle_ex(mut state, args.rdx, low_u32(args.r8), args.arg(4), args.arg(7), args.arg(8), false))
-        135 => status_to_rax(schannel_acquire_credentials_handle_ex(mut state, args.rdx, low_u32(args.r8), args.arg(4), args.arg(7), args.arg(8), true))
+        134 => status_to_rax(schannel_acquire_credentials_handle_local(mut state, args.rcx, args.rdx, low_u32(args.r8), args.arg(4), args.arg(7), args.arg(8), false))
+        135 => status_to_rax(schannel_acquire_credentials_handle_local(mut state, args.rcx, args.rdx, low_u32(args.r8), args.arg(4), args.arg(7), args.arg(8), true))
         136 => status_to_rax(schannel_free_credentials_handle_ex(mut state, args.rcx))
         137 => status_to_rax(schannel_initialize_security_context_ex(mut state, args.rcx, args.rdx, args.r8, low_u32(args.r9), args.arg(6), args.arg(8), args.arg(9), args.arg(10), args.arg(11), false))
         138 => status_to_rax(schannel_initialize_security_context_ex(mut state, args.rcx, args.rdx, args.r8, low_u32(args.r9), args.arg(6), args.arg(8), args.arg(9), args.arg(10), args.arg(11), true))
-        139 => status_to_rax(schannel_accept_security_context(args.arg(5)))
+        139 => status_to_rax(schannel_accept_security_context_ex(mut state, args.rcx, args.rdx, args.r8, low_u32(args.r9), args.arg(5), args.arg(6), args.arg(7), args.arg(8)))
         140 => status_to_rax(schannel_delete_security_context_ex(mut state, args.rcx))
-        141 | 142 => status_to_rax(schannel_query_context_attributes(mut state, args.rcx, low_u32(args.rdx), args.r8))
-        143 | 144 => status_to_rax(schannel_query_credentials_attributes(state, args.rcx, low_u32(args.rdx), args.r8))
+        141 => status_to_rax(schannel_query_context_attributes_local(mut state, args.rcx, low_u32(args.rdx), args.r8, false))
+        142 => status_to_rax(schannel_query_context_attributes_local(mut state, args.rcx, low_u32(args.rdx), args.r8, true))
+        143 => status_to_rax(schannel_query_credentials_attributes_local(mut state, args.rcx, low_u32(args.rdx), args.r8, false))
+        144 => status_to_rax(schannel_query_credentials_attributes_local(mut state, args.rcx, low_u32(args.rdx), args.r8, true))
         145 | 147 => status_to_rax(schannel_encrypt_message(state, args.rcx, low_u32(args.rdx), args.r8))
         146 | 148 => status_to_rax(schannel_decrypt_message(state, args.rcx, args.rdx, args.r9))
         149 => status_to_rax(schannel_apply_control_token(mut state, args.rcx, args.rdx))
         150 => status_to_rax(schannel_complete_auth_token(state, args.rcx))
-        151 | 152 | 153 | 154 => status_to_rax(SEC_E_UNSUPPORTED_FUNCTION)
+        151 | 152 => status_to_rax(schannel_impersonate_or_revert(state, args.rcx))
+        153 | 154 => status_to_rax(schannel_detached_signature_unsupported())
         155 => status_to_rax(schannel_free_context_buffer(mut state, args.rcx))
         156 => status_to_rax(schannel_enumerate_security_packages_ex(mut state, args.rcx, args.rdx, false))
         157 => status_to_rax(schannel_enumerate_security_packages_ex(mut state, args.rcx, args.rdx, true))
@@ -647,15 +650,17 @@ priv fn dispatch_sspi_slot(
 ) -> u64 needs { port_guest_mem.GuestMemSys, win32_crypt32.Crypt32AppleFfi } {
     match slot {
         0 => status_to_rax(schannel_enumerate_security_packages_ex(mut state, args.rcx, args.rdx, wide))
-        1 => status_to_rax(schannel_query_credentials_attributes(state, args.rcx, low_u32(args.rdx), args.r8))
-        2 => status_to_rax(schannel_acquire_credentials_handle_ex(mut state, args.rdx, low_u32(args.r8), args.arg(4), args.arg(7), args.arg(8), wide))
+        1 => status_to_rax(schannel_query_credentials_attributes_local(mut state, args.rcx, low_u32(args.rdx), args.r8, wide))
+        2 => status_to_rax(schannel_acquire_credentials_handle_local(mut state, args.rcx, args.rdx, low_u32(args.r8), args.arg(4), args.arg(7), args.arg(8), wide))
         3 => status_to_rax(schannel_free_credentials_handle_ex(mut state, args.rcx))
         5 => status_to_rax(schannel_initialize_security_context_ex(mut state, args.rcx, args.rdx, args.r8, low_u32(args.r9), args.arg(6), args.arg(8), args.arg(9), args.arg(10), args.arg(11), wide))
-        6 => status_to_rax(schannel_accept_security_context(args.arg(5)))
+        6 => status_to_rax(schannel_accept_security_context_ex(mut state, args.rcx, args.rdx, args.r8, low_u32(args.r9), args.arg(5), args.arg(6), args.arg(7), args.arg(8)))
         7 => status_to_rax(schannel_complete_auth_token(state, args.rcx))
         8 => status_to_rax(schannel_delete_security_context_ex(mut state, args.rcx))
         9 => status_to_rax(schannel_apply_control_token(mut state, args.rcx, args.rdx))
-        10 => status_to_rax(schannel_query_context_attributes(mut state, args.rcx, low_u32(args.rdx), args.r8))
+        10 => status_to_rax(schannel_query_context_attributes_local(mut state, args.rcx, low_u32(args.rdx), args.r8, wide))
+        11 | 12 => status_to_rax(schannel_impersonate_or_revert(state, args.rcx))
+        13 | 14 => status_to_rax(schannel_detached_signature_unsupported())
         15 => status_to_rax(schannel_free_context_buffer(mut state, args.rcx))
         16 => status_to_rax(schannel_query_security_package_info_ex(mut state, args.rcx, args.rdx, wide))
         24 => status_to_rax(schannel_encrypt_message(state, args.rcx, low_u32(args.rdx), args.r8))
@@ -769,38 +774,88 @@ pub fn dispatch_name(
     dispatch_va(mut state, va, args)
 }
 
-/// Return `true` iff `va` maps to `QueryContextAttributes{A,W}` (either the
-/// direct export slot `141`/`142` or `SecurityFunctionTable{A,W}` slot `10`),
-/// the only entrypoints that allocate into a shared `win32_crypt32.Crypt32State`.
+/// Return `true` iff `va` maps to an SSPI entrypoint that reads or allocates
+/// inside a shared `win32_crypt32.Crypt32State`:
+/// - `AcquireCredentialsHandle{A,W}` (exports `134`/`135`, table slot `2`)
+/// - `QueryContextAttributes{A,W}` (exports `141`/`142`, table slot `10`)
+/// - `QueryCredentialsAttributes{A,W}` (exports `143`/`144`, table slot `1`)
 pub fn va_needs_crypt32(va: u64) -> bool {
     if va < DISPATCH_BASE || va >= DISPATCH_END {
         return false
     }
     if decode_slot(va, DISPATCH_BASE, TOTAL_EXPORT_COUNT) is .Some(idx) {
-        return idx == 141u64 || idx == 142u64
+        return idx == 134u64 || idx == 135u64
+            || idx == 141u64 || idx == 142u64
+            || idx == 143u64 || idx == 144u64
     }
     if decode_slot(va, SSPI_TABLE_A_BASE, SSPI_TABLE_SLOT_COUNT.to_u64()) is .Some(s) {
-        return s == 10u64
+        return s == 1u64 || s == 2u64 || s == 10u64
     }
     if decode_slot(va, SSPI_TABLE_W_BASE, SSPI_TABLE_SLOT_COUNT.to_u64()) is .Some(s) {
-        return s == 10u64
+        return s == 1u64 || s == 2u64 || s == 10u64
     }
     false
 }
 
-/// Dispatch `va` like `dispatch_va`, routing Schannel `QueryContextAttributes{A,W}`
-/// `SECPKG_ATTR_REMOTE_CERT_CONTEXT` allocations into the caller-owned `crypt32`
-/// state instead of `state.crypt32`.
+priv fn dispatch_sspi_slot_with_crypt32(
+    mut state: CryptExtraState,
+    mut crypt32: win32_crypt32.Crypt32State,
+    wide: bool,
+    slot: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_crypt32.Crypt32AppleFfi } {
+    match slot {
+        1u64 => .Some(status_to_rax(schannel_query_credentials_attributes_ex(
+            mut state, mut crypt32, args.rcx, low_u32(args.rdx), args.r8, wide,
+        )))
+        2u64 => .Some(status_to_rax(schannel_acquire_credentials_handle_with_crypt32(
+            mut state, mut crypt32, args.rcx, args.rdx, low_u32(args.r8), args.arg(4), args.arg(7), args.arg(8), wide,
+        )))
+        10u64 => .Some(status_to_rax(schannel_query_context_attributes_ex(
+            mut state, mut crypt32, args.rcx, low_u32(args.rdx), args.r8, wide,
+        )))
+        _ => .None
+    }
+}
+
+/// Dispatch `va` like `dispatch_va`, routing Schannel certificate/store
+/// operations (`AcquireCredentialsHandle{A,W}`, `QueryContextAttributes{A,W}`,
+/// `QueryCredentialsAttributes{A,W}`) into the caller-owned `crypt32` state
+/// instead of `state.crypt32`.
 pub fn dispatch_va_with_crypt32(
     mut state: CryptExtraState,
     mut crypt32: win32_crypt32.Crypt32State,
     va: u64,
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, win32_crypt32.Crypt32AppleFfi, DpapiKeyHook } {
-    if va_needs_crypt32(va) {
-        return .Some(status_to_rax(schannel_query_context_attributes_with_crypt32(
-            state, mut crypt32, args.rcx, low_u32(args.rdx), args.r8,
-        )))
+    if va >= DISPATCH_BASE && va < DISPATCH_END {
+        if decode_slot(va, DISPATCH_BASE, TOTAL_EXPORT_COUNT) is .Some(idx) {
+            if idx == 134u64 || idx == 135u64 {
+                return .Some(status_to_rax(schannel_acquire_credentials_handle_with_crypt32(
+                    mut state, mut crypt32, args.rcx, args.rdx, low_u32(args.r8), args.arg(4), args.arg(7), args.arg(8), idx == 135u64,
+                )))
+            }
+            if idx == 141u64 || idx == 142u64 {
+                return .Some(status_to_rax(schannel_query_context_attributes_ex(
+                    mut state, mut crypt32, args.rcx, low_u32(args.rdx), args.r8, idx == 142u64,
+                )))
+            }
+            if idx == 143u64 || idx == 144u64 {
+                return .Some(status_to_rax(schannel_query_credentials_attributes_ex(
+                    mut state, mut crypt32, args.rcx, low_u32(args.rdx), args.r8, idx == 144u64,
+                )))
+            }
+        }
+        if decode_slot(va, SSPI_TABLE_A_BASE, SSPI_TABLE_SLOT_COUNT.to_u64()) is .Some(s) {
+            if dispatch_sspi_slot_with_crypt32(mut state, mut crypt32, false, s, args) is .Some(r) {
+                return .Some(r)
+            }
+        }
+        if decode_slot(va, SSPI_TABLE_W_BASE, SSPI_TABLE_SLOT_COUNT.to_u64()) is .Some(s) {
+            if dispatch_sspi_slot_with_crypt32(mut state, mut crypt32, true, s, args) is .Some(r) {
+                return .Some(r)
+            }
+        }
     }
     dispatch_va(mut state, va, args)
 }

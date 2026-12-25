@@ -141,6 +141,8 @@ pub const SEC_E_OK: i32 = win32_crypt32.SEC_E_OK
 pub const SEC_I_CONTINUE_NEEDED: i32 = 0x0009_0312
 /// `SEC_I_CONTEXT_EXPIRED` (`0x0009_0317`).
 pub const SEC_I_CONTEXT_EXPIRED: i32 = 0x0009_0317
+/// `SEC_I_RENEGOTIATE` (`0x0009_0321`).
+pub const SEC_I_RENEGOTIATE: i32 = 0x0009_0321
 /// `SEC_E_INSUFFICIENT_MEMORY` (`0x8009_0300`).
 pub const SEC_E_INSUFFICIENT_MEMORY: i32 = -0x7FF6_FD00
 /// `SEC_E_INVALID_HANDLE` (`0x8009_0301`).
@@ -153,6 +155,8 @@ pub const SEC_E_INTERNAL_ERROR: i32 = -0x7FF6_FCFC
 pub const SEC_E_SECPKG_NOT_FOUND: i32 = win32_crypt32.SEC_E_SECPKG_NOT_FOUND
 /// `SEC_E_INVALID_TOKEN` (`0x8009_0308`).
 pub const SEC_E_INVALID_TOKEN: i32 = win32_crypt32.SEC_E_INVALID_TOKEN
+/// `SEC_E_NO_IMPERSONATION` (`0x8009_030B`).
+pub const SEC_E_NO_IMPERSONATION: i32 = -0x7FF6_FCF5
 /// `SEC_E_UNKNOWN_CREDENTIALS` (`0x8009_030D`).
 pub const SEC_E_UNKNOWN_CREDENTIALS: i32 = -0x7FF6_FCF3
 /// `SEC_E_NO_CREDENTIALS` (`0x8009_030E`).
@@ -167,6 +171,8 @@ pub const SEC_E_BUFFER_TOO_SMALL: i32 = -0x7FF6_FCDF
 pub const SEC_E_WRONG_PRINCIPAL: i32 = -0x7FF6_FCDE
 /// `SEC_E_UNTRUSTED_ROOT` (`0x8009_0325`).
 pub const SEC_E_UNTRUSTED_ROOT: i32 = -0x7FF6_FCDB
+/// `SEC_E_ILLEGAL_MESSAGE` (`0x8009_0326`).
+pub const SEC_E_ILLEGAL_MESSAGE: i32 = -0x7FF6_FCDA
 /// `SEC_E_CERT_EXPIRED` (`0x8009_0328`).
 pub const SEC_E_CERT_EXPIRED: i32 = -0x7FF6_FCD8
 /// `SEC_E_DECRYPT_FAILURE` (`0x8009_0330`).
@@ -280,20 +286,51 @@ priv struct SslCertRecord {
     subj_va: u64
 }
 
-@derive(Copy, Eq)
+priv struct SchannelTlsParamRule {
+    alpn_ids: Vec<Vec<u8>>
+    disabled_protocols: u32
+}
+
+priv struct CertIdentityEntry {
+    cert_der: Vec<u8>
+    pfx: Vec<u8>
+    pass_utf8: Vec<u8>
+}
+
 priv struct SchannelCredEntry {
+    principal: str
+    cred_use: u32
+    flags: u32
     min_ver: u32
     max_ver: u32
     enabled_protocols: u32
+    server_min_ver: u32
+    server_max_ver: u32
+    server_enabled_protocols: u32
     manual_verify: bool
+    has_root_store: bool
+    anchors_der: Vec<Vec<u8>>
+    local_cert_der: Vec<u8>
+    identity_pfx: Vec<u8>
+    identity_pass: Vec<u8>
+    tls_param_rules: Vec<SchannelTlsParamRule>
 }
 
-@derive(Copy, Eq)
 priv struct SchannelCtxEntry {
     native_handle: u64
     manual_verify: bool
     established: bool
     shutdown_requested: bool
+    is_server: bool = false
+    target_name: str = ""
+    context_attr: u32 = 0
+    enabled_protocols: u32 = 0
+    has_root_store: bool = false
+    anchors_der: Vec<Vec<u8>> = Vec.new()
+    local_cert_der: Vec<u8> = Vec.new()
+    session_app_data: Vec<u8> = Vec.new()
+    tls12_session_id: Vec<u8> = Vec.new()
+    server_hello_parsed: bool = false
 }
 
 @derive(Copy, Eq)
@@ -341,6 +378,8 @@ pub struct CryptExtraState {
     priv sspi_ptrs: Set<u64>
     priv ssl_certs: Map<u64, SslCertRecord>
     priv sspi_creds: win32_rt_base.HandleTable<SchannelCredEntry>
+    priv live_sspi_creds: Set<u64>
+    priv cert_identities: Vec<CertIdentityEntry>
     priv sspi_ctxs: win32_rt_base.HandleTable<SchannelCtxEntry>
     priv live_sspi_ctxs: Set<u64>
     priv sspi_table_page_va: u64
@@ -378,6 +417,8 @@ priv fn new_crypt_extra_state(uses_external_crypt32: bool) -> CryptExtraState {
         sspi_ptrs: Set.new()
         ssl_certs: Map.new()
         sspi_creds: win32_rt_base.HandleTable.new()
+        live_sspi_creds: Set.new()
+        cert_identities: Vec.new()
         sspi_ctxs: win32_rt_base.HandleTable.new()
         live_sspi_ctxs: Set.new()
         sspi_table_page_va: 0
@@ -453,10 +494,79 @@ pub fn CryptExtraState.live_tls_context_count(state: CryptExtraState) -> u64 {
     state.live_sspi_ctxs.len()
 }
 
+/// Register an in-memory PKCS#12/PFX identity keyed by its exact leaf X.509 DER
+/// certificate bytes so `AcquireCredentialsHandle` (`SECPKG_CRED_INBOUND` or
+/// outbound mTLS `cCreds > 0`) can supply `identity_pfx` to
+/// `win32_crypt32.Crypt32AppleFfi.tls_create_ex`. Replaces any existing entry
+/// for `cert_der`. All registered bytes are wiped via `win32_bcrypt.secure_zero`
+/// on unregister or `CryptExtraState.destroy()`.
+pub fn CryptExtraState.register_cert_identity_pfx(
+    mut state: CryptExtraState,
+    cert_der: [u8],
+    pfx: [u8],
+    pass_utf8: [u8],
+) -> bool {
+    if state.destroyed || cert_der.is_empty() || pfx.is_empty() {
+        return false
+    }
+    if cert_der.len() > win32_crypt32.C32_MAX_DER_LEN
+        || pfx.len() > win32_crypt32.C32_MAX_CMS_LEN
+        || pass_utf8.len() > 65_536u64
+    {
+        return false
+    }
+    let updated: Vec<CertIdentityEntry> = Vec.with_capacity(state.cert_identities.len() + 1)
+    let prev = std.mem.replace(mut state.cert_identities, Vec.new())
+    while (try prev.pop()) is .Ok(e) {
+        if slices_eq_u8(e.cert_der.view_of(), cert_der) {
+            zero_vec_u8(mut e.pfx)
+            zero_vec_u8(mut e.pass_utf8)
+        } else {
+            updated.push(move e)
+        }
+    }
+    updated.push(CertIdentityEntry {
+        cert_der: clone_slice(cert_der)
+        pfx: clone_slice(pfx)
+        pass_utf8: clone_slice(pass_utf8)
+    })
+    state.cert_identities = move updated
+    true
+}
+
+/// Remove and securely wipe a previously registered PKCS#12/PFX identity for
+/// `cert_der`. Returns `true` if an entry was removed.
+pub fn CryptExtraState.unregister_cert_identity_pfx(
+    mut state: CryptExtraState,
+    cert_der: [u8],
+) -> bool needs { win32_bcrypt.BcryptAppleFfi } {
+    if state.cert_identities.is_empty() {
+        return false
+    }
+    let removed = false
+    let kept: Vec<CertIdentityEntry> = Vec.with_capacity(state.cert_identities.len())
+    let prev = std.mem.replace(mut state.cert_identities, Vec.new())
+    while (try prev.pop()) is .Ok(e) {
+        if !removed && slices_eq_u8(e.cert_der.view_of(), cert_der) {
+            if !e.pfx.is_empty() {
+                win32_bcrypt.secure_zero(mut e.pfx.view_of_mut())
+            }
+            if !e.pass_utf8.is_empty() {
+                win32_bcrypt.secure_zero(mut e.pass_utf8.view_of_mut())
+            }
+            removed = true
+        } else {
+            kept.push(move e)
+        }
+    }
+    state.cert_identities = move kept
+    removed
+}
+
 /// Destroy all live native Schannel TLS handles via `Crypt32AppleFfi`, then
 /// invoke `destroy()`. Prefer this over `destroy()` when `Crypt32AppleFfi` is
-/// in scope so unclosed `SSLContextRef`s are released immediately rather than
-/// at process exit.
+/// in scope so unclosed TLS contexts are released immediately rather than at
+/// process exit.
 pub fn CryptExtraState.destroy_with_tls(
     mut state: CryptExtraState,
 ) needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, win32_crypt32.Crypt32AppleFfi } {
@@ -476,7 +586,6 @@ pub fn CryptExtraState.destroy_with_tls(
         }
     }
     state.sspi_ctxs = win32_rt_base.HandleTable.new()
-    state.sspi_creds = win32_rt_base.HandleTable.new()
     state.destroy()
 }
 
@@ -565,6 +674,32 @@ pub fn CryptExtraState.destroy(
     if old_heap is .Some(h) {
         let _ = (try h.destroy()).is_ok()
     }
+    let cred_ids: Vec<u64> = Vec.new()
+    for h in state.live_sspi_creds.items_view() {
+        cred_ids.push(h)
+    }
+    state.live_sspi_creds = Set.new()
+    for h in cred_ids {
+        if (try state.sspi_creds.close(h)) is .Ok(.Destroyed { value, .. }) {
+            let entry = move value
+            if !entry.identity_pfx.is_empty() {
+                win32_bcrypt.secure_zero(mut entry.identity_pfx.view_of_mut())
+            }
+            if !entry.identity_pass.is_empty() {
+                win32_bcrypt.secure_zero(mut entry.identity_pass.view_of_mut())
+            }
+        }
+    }
+    let idents = std.mem.replace(mut state.cert_identities, Vec.new())
+    while (try idents.pop()) is .Ok(e) {
+        if !e.pfx.is_empty() {
+            win32_bcrypt.secure_zero(mut e.pfx.view_of_mut())
+        }
+        if !e.pass_utf8.is_empty() {
+            win32_bcrypt.secure_zero(mut e.pass_utf8.view_of_mut())
+        }
+    }
+
     state.local_ptrs = Set.new()
     state.asn1_ptrs = Set.new()
     state.sspi_ptrs = Set.new()
@@ -968,6 +1103,36 @@ priv fn clone_slice(src: [u8]) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(src.len())
     out.push_bytes(src)
     std.bytes.Bytes.into_vec(move out)
+}
+
+/// Deep-clone a slice of byte vectors.
+priv fn clone_vec_vec_u8(src: [Vec<u8>]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.with_capacity(src.len())
+    for item in src {
+        out.push(clone_slice(item.view_of()))
+    }
+    out
+}
+
+/// Byte-wise equality comparison for non-secret byte slices (e.g. X.509 DER).
+priv fn slices_eq_u8(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Zero every byte of `v` in place (used when `BcryptAppleFfi` is not in scope).
+priv fn zero_vec_u8(mut v: Vec<u8>) {
+    let sl = v.view_of_mut()
+    for elem in mut sl {
+        elem = 0u8
+    }
 }
 
 /// Compute one-shot HMAC-SHA256 using an existing reusable HMAC-SHA256 native

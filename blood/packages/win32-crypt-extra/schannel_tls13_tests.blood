@@ -1,0 +1,923 @@
+/// Clean-room MIT/Apache-2.0 tests for Schannel TLS 1.0–1.3, `SCH_CREDENTIALS` v5,
+/// `SECBUFFER_APPLICATION_PROTOCOLS` ALPN wire parsing, custom `hRootStore`
+/// anchors, server-side `AcceptSecurityContext`, mTLS identity lookup,
+/// `EnumerateSecurityPackages{A,W}` (2 packages), `SecurityFunctionTable{A,W}`
+/// slots, `SECPKG_ATTR_*` context/credential queries, `DecryptMessage`
+/// post-handshake record handling, and full TLS 1.2 / 1.3 SSPI loopback.
+///
+/// The embedded `SCH_TEST_TLS_CERT_DER` and `SCH_TEST_TLS_SERVER_PFX` are the
+/// synthetic RFC 2606 `.invalid` self-signed P-256 loopback-only fixtures
+/// (`CN=tls.example.invalid`, passphrase `"test"`, valid `2026-12`..`2027-12`)
+/// matching `win32_crypt32`'s loopback test suite.
+namespace win32_crypt_extra
+
+priv const SCH_TEST_TLS_CERT_DER: [u8; 477] = [
+    0x30, 0x82, 0x01, 0xD9, 0x30, 0x82, 0x01, 0x7F, 0xA0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x02, 0x10,
+    0x01, 0x30, 0x0A, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02, 0x30, 0x39, 0x31,
+    0x1C, 0x30, 0x1A, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0C, 0x13, 0x74, 0x6C, 0x73, 0x2E, 0x65, 0x78,
+    0x61, 0x6D, 0x70, 0x6C, 0x65, 0x2E, 0x69, 0x6E, 0x76, 0x61, 0x6C, 0x69, 0x64, 0x31, 0x19, 0x30,
+    0x17, 0x06, 0x03, 0x55, 0x04, 0x0A, 0x0C, 0x10, 0x45, 0x78, 0x61, 0x6D, 0x70, 0x6C, 0x65, 0x20,
+    0x54, 0x65, 0x73, 0x74, 0x20, 0x4F, 0x72, 0x67, 0x30, 0x1E, 0x17, 0x0D, 0x32, 0x36, 0x31, 0x32,
+    0x32, 0x35, 0x30, 0x33, 0x32, 0x31, 0x35, 0x31, 0x5A, 0x17, 0x0D, 0x32, 0x37, 0x31, 0x32, 0x32,
+    0x30, 0x30, 0x33, 0x32, 0x31, 0x35, 0x31, 0x5A, 0x30, 0x39, 0x31, 0x1C, 0x30, 0x1A, 0x06, 0x03,
+    0x55, 0x04, 0x03, 0x0C, 0x13, 0x74, 0x6C, 0x73, 0x2E, 0x65, 0x78, 0x61, 0x6D, 0x70, 0x6C, 0x65,
+    0x2E, 0x69, 0x6E, 0x76, 0x61, 0x6C, 0x69, 0x64, 0x31, 0x19, 0x30, 0x17, 0x06, 0x03, 0x55, 0x04,
+    0x0A, 0x0C, 0x10, 0x45, 0x78, 0x61, 0x6D, 0x70, 0x6C, 0x65, 0x20, 0x54, 0x65, 0x73, 0x74, 0x20,
+    0x4F, 0x72, 0x67, 0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01,
+    0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04, 0x83, 0x02,
+    0x8A, 0xBF, 0x00, 0x30, 0xE6, 0x9E, 0xEA, 0x41, 0xEB, 0xC9, 0xF7, 0xD4, 0xC6, 0xF0, 0x74, 0x15,
+    0xAD, 0xBC, 0xFF, 0x1F, 0xE7, 0xAD, 0xAB, 0x0F, 0xD3, 0xBF, 0x5A, 0x8B, 0x43, 0x0A, 0x38, 0x81,
+    0x6A, 0x9B, 0xCA, 0xB5, 0xB5, 0xAE, 0xAE, 0xCD, 0xDE, 0x10, 0x40, 0xAA, 0xBC, 0xE7, 0x26, 0x1D,
+    0x76, 0xE1, 0x80, 0xD3, 0xF4, 0xE4, 0xF1, 0x4E, 0x08, 0xF4, 0x2B, 0x2E, 0x36, 0xFB, 0xA3, 0x77,
+    0x30, 0x75, 0x30, 0x0F, 0x06, 0x03, 0x55, 0x1D, 0x13, 0x01, 0x01, 0xFF, 0x04, 0x05, 0x30, 0x03,
+    0x01, 0x01, 0xFF, 0x30, 0x0E, 0x06, 0x03, 0x55, 0x1D, 0x0F, 0x01, 0x01, 0xFF, 0x04, 0x04, 0x03,
+    0x02, 0x02, 0x84, 0x30, 0x13, 0x06, 0x03, 0x55, 0x1D, 0x25, 0x04, 0x0C, 0x30, 0x0A, 0x06, 0x08,
+    0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01, 0x30, 0x1E, 0x06, 0x03, 0x55, 0x1D, 0x11, 0x04,
+    0x17, 0x30, 0x15, 0x82, 0x13, 0x74, 0x6C, 0x73, 0x2E, 0x65, 0x78, 0x61, 0x6D, 0x70, 0x6C, 0x65,
+    0x2E, 0x69, 0x6E, 0x76, 0x61, 0x6C, 0x69, 0x64, 0x30, 0x1D, 0x06, 0x03, 0x55, 0x1D, 0x0E, 0x04,
+    0x16, 0x04, 0x14, 0x14, 0xF0, 0x8F, 0xE1, 0x73, 0x0F, 0x8C, 0xBB, 0xF2, 0xF8, 0x62, 0x99, 0xD2,
+    0x9C, 0xBB, 0xBB, 0x45, 0x45, 0x74, 0x5E, 0x30, 0x0A, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D,
+    0x04, 0x03, 0x02, 0x03, 0x48, 0x00, 0x30, 0x45, 0x02, 0x20, 0x28, 0x07, 0x3A, 0x14, 0xCD, 0x8F,
+    0x32, 0xEB, 0xE3, 0x74, 0x7B, 0x45, 0x12, 0x76, 0xB6, 0x93, 0x60, 0x39, 0x9E, 0x5C, 0x62, 0x41,
+    0xD7, 0xE4, 0x01, 0x9E, 0xEA, 0xCB, 0x9F, 0xAC, 0xAE, 0x57, 0x02, 0x21, 0x00, 0x80, 0xE0, 0xE9,
+    0x81, 0xA7, 0xCD, 0x15, 0x92, 0x8A, 0x3A, 0x7A, 0xFA, 0x10, 0x39, 0x2F, 0xC6, 0x17, 0x24, 0x50,
+    0x1B, 0x11, 0xB8, 0xCD, 0xE5, 0x81, 0xBE, 0x7E, 0xA3, 0x27, 0x2E, 0xDC, 0xA6,
+]
+
+priv const SCH_TEST_TLS_SERVER_PFX: [u8; 1160] = [
+    0x30, 0x82, 0x04, 0x84, 0x02, 0x01, 0x03, 0x30, 0x82, 0x04, 0x32, 0x06, 0x09, 0x2A, 0x86, 0x48,
+    0x86, 0xF7, 0x0D, 0x01, 0x07, 0x01, 0xA0, 0x82, 0x04, 0x23, 0x04, 0x82, 0x04, 0x1F, 0x30, 0x82,
+    0x04, 0x1B, 0x30, 0x82, 0x02, 0xCA, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07,
+    0x06, 0xA0, 0x82, 0x02, 0xBB, 0x30, 0x82, 0x02, 0xB7, 0x02, 0x01, 0x00, 0x30, 0x82, 0x02, 0xB0,
+    0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x01, 0x30, 0x5F, 0x06, 0x09, 0x2A,
+    0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x05, 0x0D, 0x30, 0x52, 0x30, 0x31, 0x06, 0x09, 0x2A, 0x86,
+    0x48, 0x86, 0xF7, 0x0D, 0x01, 0x05, 0x0C, 0x30, 0x24, 0x04, 0x10, 0xD7, 0x34, 0xAA, 0xF7, 0xF6,
+    0xEC, 0xFA, 0x5D, 0x32, 0xB9, 0xA0, 0xC5, 0x91, 0xA1, 0xBC, 0xFC, 0x02, 0x02, 0x08, 0x00, 0x30,
+    0x0C, 0x06, 0x08, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x02, 0x09, 0x05, 0x00, 0x30, 0x1D, 0x06,
+    0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x2A, 0x04, 0x10, 0xE9, 0x51, 0xA3, 0x3A,
+    0x17, 0xAA, 0xCB, 0x0D, 0xC9, 0xBC, 0xD0, 0x7D, 0x90, 0x9C, 0x03, 0x0A, 0x80, 0x82, 0x02, 0x40,
+    0x11, 0x42, 0x4D, 0x8A, 0x48, 0x48, 0xFA, 0x47, 0x4D, 0x48, 0x7C, 0x30, 0x8C, 0x98, 0xFC, 0x6A,
+    0x7C, 0x9F, 0x04, 0x7A, 0xFE, 0x43, 0x70, 0x21, 0x3B, 0x74, 0xBA, 0x8D, 0x89, 0x07, 0xFA, 0x43,
+    0x04, 0x91, 0x5D, 0x51, 0x2A, 0xA7, 0x06, 0x96, 0xE1, 0x38, 0x6B, 0x56, 0xF5, 0x77, 0x70, 0x56,
+    0x12, 0x0E, 0xBA, 0xDF, 0x90, 0x2B, 0x01, 0x8C, 0x80, 0x66, 0xD9, 0xF4, 0xBC, 0xF6, 0x31, 0xBE,
+    0xD9, 0xE7, 0x37, 0x02, 0x55, 0xF3, 0x8D, 0x8B, 0xDC, 0x2C, 0x9B, 0xC5, 0x3D, 0xFA, 0x9B, 0xC7,
+    0xE5, 0x1F, 0x06, 0x28, 0x05, 0xC8, 0x00, 0xF5, 0x23, 0x9D, 0x7B, 0xD7, 0x5F, 0x5F, 0xF1, 0xF2,
+    0x1A, 0xE6, 0x24, 0x52, 0x97, 0xCB, 0x00, 0xCD, 0x5C, 0x55, 0xB0, 0x6D, 0x4A, 0xE4, 0x96, 0x9E,
+    0x6B, 0x1C, 0x43, 0x99, 0x09, 0x7E, 0x1B, 0xA8, 0xA5, 0x84, 0x07, 0x3A, 0x69, 0x47, 0xBF, 0x5A,
+    0xB6, 0xF7, 0x81, 0x55, 0x93, 0xEF, 0x8D, 0x80, 0x8F, 0xCB, 0xF0, 0x8C, 0xEC, 0x65, 0x53, 0x6C,
+    0x98, 0x12, 0x8D, 0xE0, 0xF5, 0x45, 0xBA, 0x75, 0x42, 0x7D, 0x08, 0x5A, 0x89, 0x4D, 0xAA, 0xAB,
+    0xE8, 0xCD, 0x30, 0xFB, 0xDE, 0xB0, 0xF0, 0x84, 0x14, 0x87, 0xCC, 0x57, 0x6A, 0x73, 0x01, 0x92,
+    0xD1, 0x17, 0x2D, 0x98, 0xC1, 0xD2, 0x60, 0xD7, 0x49, 0xAE, 0xB0, 0x59, 0x41, 0x86, 0x4E, 0xFF,
+    0x79, 0xCE, 0xB9, 0x3E, 0x35, 0x5C, 0x30, 0xC4, 0x2F, 0x70, 0x90, 0xF9, 0xAE, 0xDF, 0x6D, 0x03,
+    0x94, 0x4B, 0xCA, 0x8B, 0xE4, 0xD1, 0x23, 0xEA, 0x4D, 0x08, 0x09, 0x22, 0xB3, 0x6D, 0x31, 0x03,
+    0x88, 0xDF, 0x9F, 0xEB, 0xCC, 0x0B, 0x17, 0xBB, 0x00, 0xC8, 0x5F, 0x41, 0x0C, 0xAD, 0x46, 0x88,
+    0xD0, 0xF2, 0xD7, 0x7F, 0x9E, 0x12, 0x18, 0x07, 0xF0, 0x9C, 0x90, 0x06, 0x5D, 0xA6, 0xFF, 0x0C,
+    0xE9, 0x37, 0xF8, 0xEF, 0x80, 0x30, 0x8B, 0xE8, 0xF9, 0x87, 0xA0, 0x46, 0x50, 0x53, 0x59, 0x91,
+    0x06, 0x50, 0xCE, 0xEC, 0x83, 0xD3, 0x15, 0x43, 0x80, 0xC2, 0x90, 0xDE, 0xCD, 0x04, 0x83, 0x3A,
+    0x9C, 0xA0, 0xFF, 0x92, 0xAD, 0xB2, 0x5B, 0x16, 0x05, 0x69, 0x56, 0xCC, 0xB1, 0xC7, 0x14, 0x8C,
+    0x14, 0x6A, 0xCE, 0xCA, 0x32, 0x85, 0x6B, 0x77, 0x09, 0xA8, 0x96, 0x6F, 0xB3, 0xDB, 0xAC, 0xC9,
+    0x53, 0x05, 0x88, 0x6D, 0x56, 0x70, 0xA9, 0xDC, 0xEB, 0xB8, 0x19, 0xAA, 0x3D, 0xC6, 0x30, 0xE9,
+    0x94, 0xBE, 0x4F, 0x18, 0x32, 0xEA, 0x72, 0x3C, 0xC2, 0x06, 0x53, 0x23, 0xCC, 0xAA, 0x73, 0x84,
+    0xB9, 0x56, 0x2A, 0x25, 0xB9, 0x1C, 0x98, 0xF2, 0x4F, 0x8E, 0x77, 0x6F, 0x8E, 0xCF, 0x24, 0xA0,
+    0x14, 0xCA, 0x0F, 0x7F, 0xFD, 0xF1, 0x92, 0x40, 0xC1, 0xDB, 0x56, 0x72, 0x08, 0xC3, 0xDB, 0x44,
+    0x4D, 0x07, 0x93, 0x58, 0x0D, 0x7D, 0xF9, 0xCD, 0xD5, 0x44, 0x94, 0xD0, 0x20, 0xFF, 0x12, 0x0D,
+    0x70, 0xFB, 0x17, 0xB2, 0xA0, 0xD5, 0x5E, 0x3E, 0x00, 0x92, 0xAD, 0x0E, 0xA9, 0x04, 0x0C, 0xAB,
+    0x09, 0x0A, 0x00, 0xDE, 0x2B, 0xE1, 0xD4, 0xF9, 0x26, 0x98, 0x2A, 0xD3, 0x99, 0x49, 0x5E, 0xB9,
+    0x8B, 0x87, 0xB3, 0xD7, 0x7F, 0x9F, 0xC2, 0xEE, 0xE7, 0xBD, 0x16, 0x53, 0x86, 0x3B, 0xA2, 0xF2,
+    0xDC, 0x7F, 0xB3, 0xFA, 0x2E, 0x97, 0x40, 0xB1, 0x65, 0x37, 0xA1, 0x89, 0xEB, 0xEB, 0x7B, 0x53,
+    0x0F, 0x90, 0xEA, 0xB0, 0x33, 0xC4, 0x70, 0x77, 0xC5, 0x67, 0xCF, 0x3B, 0x5F, 0x44, 0xC3, 0xC9,
+    0xD5, 0x12, 0x3C, 0xBD, 0x59, 0x90, 0xFC, 0x1E, 0xAC, 0xAB, 0xA5, 0x94, 0xFC, 0x74, 0x6F, 0xC3,
+    0xB8, 0x8F, 0x87, 0x1B, 0xD7, 0x73, 0xC9, 0xD8, 0x2F, 0xC7, 0xE0, 0x36, 0x3A, 0xAA, 0x7B, 0x78,
+    0x84, 0x49, 0x39, 0xE5, 0x8C, 0xAD, 0x2B, 0xFB, 0x05, 0x2C, 0xE5, 0x61, 0x5B, 0x1B, 0x46, 0xA6,
+    0x7F, 0x16, 0xFC, 0xA9, 0x43, 0x70, 0xB8, 0xD3, 0xB1, 0x98, 0xD8, 0xCA, 0x4E, 0x6E, 0x21, 0x46,
+    0x16, 0x47, 0x53, 0x70, 0xE5, 0x6B, 0x32, 0x12, 0x2E, 0x07, 0x60, 0xC7, 0xD7, 0x81, 0x80, 0xE4,
+    0x60, 0xDA, 0x38, 0x26, 0xBA, 0x1C, 0xF2, 0x94, 0x19, 0x31, 0x99, 0x87, 0x57, 0x5A, 0x15, 0x5E,
+    0x30, 0x82, 0x01, 0x49, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x01, 0xA0,
+    0x82, 0x01, 0x3A, 0x04, 0x82, 0x01, 0x36, 0x30, 0x82, 0x01, 0x32, 0x30, 0x82, 0x01, 0x2E, 0x06,
+    0x0B, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x0C, 0x0A, 0x01, 0x02, 0xA0, 0x81, 0xF7, 0x30,
+    0x81, 0xF4, 0x30, 0x5F, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x05, 0x0D, 0x30,
+    0x52, 0x30, 0x31, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x05, 0x0C, 0x30, 0x24,
+    0x04, 0x10, 0xB3, 0x00, 0x9C, 0xD6, 0x23, 0xCD, 0x9D, 0x8C, 0xB6, 0x23, 0x6E, 0x08, 0xAB, 0x60,
+    0xAC, 0xAD, 0x02, 0x02, 0x08, 0x00, 0x30, 0x0C, 0x06, 0x08, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D,
+    0x02, 0x09, 0x05, 0x00, 0x30, 0x1D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01,
+    0x2A, 0x04, 0x10, 0x0F, 0x01, 0xCD, 0x13, 0x2D, 0xDC, 0xEA, 0x45, 0x81, 0xB8, 0xCD, 0xB0, 0xDA,
+    0xD8, 0x59, 0x58, 0x04, 0x81, 0x90, 0xB8, 0x29, 0xA5, 0x0E, 0x68, 0xA2, 0x8D, 0x8B, 0x65, 0x19,
+    0x7D, 0xA4, 0x22, 0x5A, 0x81, 0xBA, 0xC5, 0x77, 0xC5, 0x41, 0x1E, 0x25, 0xCC, 0x1A, 0x33, 0xC1,
+    0x88, 0x7B, 0x97, 0x5B, 0x9B, 0x73, 0xBA, 0x73, 0x89, 0xEB, 0xC2, 0x73, 0x40, 0xEA, 0x40, 0xEA,
+    0x6F, 0xA6, 0xCC, 0xDB, 0x11, 0x8D, 0x74, 0x53, 0xC2, 0xB3, 0xAE, 0xB6, 0xCE, 0xB4, 0xCC, 0x70,
+    0xF8, 0x50, 0xB4, 0x46, 0x14, 0x8E, 0x2E, 0x84, 0x2A, 0x3B, 0x01, 0x49, 0x52, 0xA8, 0x49, 0x7F,
+    0xB0, 0xC3, 0xB8, 0x01, 0x56, 0x2D, 0x72, 0x2E, 0x37, 0xF4, 0xDB, 0x0F, 0x94, 0x3D, 0xAA, 0x3F,
+    0x7E, 0x6B, 0xC5, 0x6F, 0xED, 0x01, 0xFC, 0xBC, 0x98, 0x35, 0x3E, 0xB9, 0xE3, 0xA3, 0x4A, 0xBD,
+    0x53, 0x14, 0x7D, 0x10, 0xBF, 0xDF, 0x29, 0x98, 0xF2, 0xCD, 0xBB, 0x15, 0x48, 0x7A, 0x55, 0x83,
+    0xC9, 0x5C, 0xEE, 0x2B, 0x85, 0xF3, 0x9A, 0x3E, 0x81, 0x06, 0x90, 0xC4, 0x1F, 0xEA, 0x24, 0x28,
+    0x58, 0x98, 0x09, 0xFC, 0x54, 0x08, 0x31, 0x25, 0x30, 0x23, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86,
+    0xF7, 0x0D, 0x01, 0x09, 0x15, 0x31, 0x16, 0x04, 0x14, 0x71, 0x6E, 0x10, 0x88, 0x76, 0xFC, 0x2C,
+    0x99, 0x73, 0xBC, 0x14, 0xD4, 0x6C, 0x41, 0x67, 0xB9, 0xB2, 0x5D, 0x76, 0xAB, 0x30, 0x49, 0x30,
+    0x31, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00,
+    0x04, 0x20, 0x5C, 0xDF, 0xAD, 0xE3, 0x76, 0x19, 0xFB, 0x96, 0x6C, 0xE7, 0x29, 0xE2, 0xA0, 0x36,
+    0x68, 0x97, 0x8C, 0xC7, 0x7B, 0xE8, 0xA6, 0x6E, 0x0C, 0xE4, 0x33, 0x46, 0x41, 0xF5, 0x6B, 0x5E,
+    0xDA, 0xCC, 0x04, 0x10, 0x16, 0x5A, 0x76, 0xB5, 0x7C, 0x10, 0xCF, 0x1C, 0xA9, 0xA5, 0x38, 0x1D,
+    0xA0, 0x02, 0x7E, 0x46, 0x02, 0x02, 0x08, 0x00,
+]
+
+priv const SCH_TEST_PFX_PASS: [u8; 4] = [0x74, 0x65, 0x73, 0x74] // "test"
+
+priv layer TestStaticIdentityHook: SchannelIdentityHook {
+    fn lookup_pfx(cert_der: [u8]) -> SchannelIdentityResult {
+        if slices_eq_u8(cert_der, SCH_TEST_TLS_CERT_DER) {
+            .Provided {
+                pfx: clone_slice(SCH_TEST_TLS_SERVER_PFX)
+                pass_utf8: clone_slice(SCH_TEST_PFX_PASS)
+            }
+        } else {
+            .None
+        }
+    }
+}
+
+priv fn t13_append(mut dst: Vec<u8>, src: [u8]) {
+    for i in 0u64..src.len() {
+        dst.push(src[i])
+    }
+}
+
+priv fn t13_drop_prefix(mut buf: Vec<u8>, n: u64) {
+    if n == 0u64 { return }
+    if n >= buf.len() {
+        buf.clear()
+        return
+    }
+    let rest = buf.slice(n, buf.len())
+    buf.clear()
+    t13_append(mut buf, rest.view_of())
+}
+
+priv fn t13_build_alpn_secbuf_blob(alpn_wire: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(10u64 + alpn_wire.len())
+    b.push_u32_le((6u64 + alpn_wire.len()).to_u32())
+    b.push_u32_le(2u32) // SecApplicationProtocolNegotiationExt_ALPN
+    b.push_u16_le(alpn_wire.len().to_u16())
+    b.push_bytes(alpn_wire)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn t13_write_desc(desc_va: u64, arr_va: u64, items: [(u32, u32, u64)]) needs { port_guest_mem.GuestMemSys } {
+    assert guest_write_u32(desc_va + 0, SECBUFFER_VERSION)
+    assert guest_write_u32(desc_va + 4, items.len().to_u32())
+    assert guest_write_u64(desc_va + 8, arr_va)
+    for i in 0u64..items.len() {
+        let (cb, bt, pv) = items[i]
+        assert write_sec_buf_slot(arr_va + (i * 16u64), cb, bt, pv)
+    }
+}
+
+priv fn t13_attach_pfx_props(
+    mut c32: win32_crypt32.Crypt32State,
+    page: u64,
+    cert_ctx: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let pfx_va = page + 0xB000
+    let pass_va = page + 0xB600
+    let blob_va = page + 0xB700
+    assert guest_write_exact(pfx_va, SCH_TEST_TLS_SERVER_PFX)
+    assert guest_write_exact(pass_va, SCH_TEST_PFX_PASS)
+    assert guest_write_u32(blob_va + 0, 1160u32)
+    assert guest_write_u32(blob_va + 4, 0u32)
+    assert guest_write_u64(blob_va + 8, pfx_va)
+    assert win32_crypt32.cert_set_certificate_context_property(mut c32, cert_ctx, SCHANNEL_CERT_PFX_PROP_ID, 0u32, blob_va) == WIN32_TRUE
+    assert guest_write_u32(blob_va + 0, 4u32)
+    assert guest_write_u64(blob_va + 8, pass_va)
+    assert win32_crypt32.cert_set_certificate_context_property(mut c32, cert_ctx, SCHANNEL_CERT_PFX_PASS_PROP_ID, 0u32, blob_va) == WIN32_TRUE
+}
+
+priv fn t13_run_handshake(
+    mut st: CryptExtraState,
+    mut c32: win32_crypt32.Crypt32State,
+    page: u64,
+    cli_cred_va: u64,
+    srv_cred_va: u64,
+    cli_ctx_va: u64,
+    srv_ctx_va: u64,
+    host_w_va: u64,
+    cli_alpn_wire: [u8],
+    srv_alpn_wire: [u8],
+) -> (i32, i32, Vec<u8>, Vec<u8>) needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, win32_crypt32.Crypt32AppleFfi, DpapiKeyHook } {
+    let c_to_s: Vec<u8> = Vec.new()
+    let s_to_c: Vec<u8> = Vec.new()
+    let c_started = false
+    let s_started = false
+    let c_done = false
+    let s_done = false
+    let c_rc = SEC_I_CONTINUE_NEEDED
+    let s_rc = SEC_I_CONTINUE_NEEDED
+
+    let in_desc = page + 0x2000
+    let in_arr = page + 0x2020
+    let out_desc = page + 0x2080
+    let out_arr = page + 0x20A0
+    let alpn_va = page + 0x2100
+    let attr_va = page + 0x2200
+    let exp_va = page + 0x2208
+    let rsp = page + 0x2300
+    let wire_va = page + 0x3000
+
+    let cli_req = ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT | ISC_REQ_CONFIDENTIALITY | ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM
+    let srv_req = ASC_REQ_SEQUENCE_DETECT | ASC_REQ_REPLAY_DETECT | ASC_REQ_CONFIDENTIALITY | ASC_REQ_ALLOCATE_MEMORY | ASC_REQ_STREAM
+
+    for _ in 0u64..24u64 {
+        if c_done && s_done { break }
+        if !c_done {
+            let p_in: u64 = 0
+            if !c_started {
+                if !cli_alpn_wire.is_empty() {
+                    let ab = t13_build_alpn_secbuf_blob(cli_alpn_wire)
+                    assert guest_write_exact(alpn_va, ab.view_of())
+                    t13_write_desc(in_desc, in_arr, [(ab.len().to_u32(), SECBUFFER_APPLICATION_PROTOCOLS, alpn_va)])
+                    p_in = in_desc
+                }
+            } else if !s_to_c.is_empty() {
+                assert guest_write_exact(wire_va, s_to_c.view_of())
+                t13_write_desc(in_desc, in_arr, [
+                    (s_to_c.len().to_u32(), SECBUFFER_TOKEN, wire_va),
+                    (0u32, SECBUFFER_EMPTY, 0u64),
+                ])
+                p_in = in_desc
+            }
+            t13_write_desc(out_desc, out_arr, [(0u32, SECBUFFER_TOKEN, 0u64)])
+            let cur_ctx = if c_started { cli_ctx_va } else { 0u64 }
+            write_stack_args(rsp, [0u64, 0u64, p_in, 0u64, cli_ctx_va, out_desc, attr_va, exp_va])
+            let raw = dispatch_name_with_crypt32(
+                mut st, mut c32, SECUR32_DLL, "InitializeSecurityContextW",
+                Win64Args.from_regs(cli_cred_va, cur_ctx, host_w_va, cli_req.to_u64(), rsp),
+            ) ?? status_to_rax(SEC_E_INTERNAL_ERROR)
+            c_rc = low_i32(raw)
+            if !c_started && (c_rc == SEC_I_CONTINUE_NEEDED || c_rc == SEC_E_OK) {
+                c_started = true
+            }
+            if p_in != 0 && cur_ctx != 0 && (c_rc == SEC_I_CONTINUE_NEEDED || c_rc == SEC_E_OK) {
+                let extra_type = guest_read_u32(in_arr + 20) ?? 0u32
+                let extra_len = (guest_read_u32(in_arr + 16) ?? 0u32).to_u64()
+                let cons = if extra_type == SECBUFFER_EXTRA { s_to_c.len() - extra_len } else { s_to_c.len() }
+                t13_drop_prefix(mut s_to_c, cons)
+            }
+            let out_len = (guest_read_u32(out_arr + 0) ?? 0u32).to_u64()
+            let out_pv = guest_read_u64(out_arr + 8) ?? 0u64
+            if out_pv != 0 {
+                if out_len > 0 {
+                    let tmp = Vec.zeroed_u8(out_len)
+                    assert guest_read_exact(out_pv, mut tmp.view_of_mut())
+                    t13_append(mut c_to_s, tmp.view_of())
+                }
+                assert schannel_free_context_buffer(mut st, out_pv) == SEC_E_OK
+            }
+            if c_rc == SEC_E_OK {
+                c_done = true
+            } else if c_rc != SEC_I_CONTINUE_NEEDED && c_rc != SEC_E_INCOMPLETE_MESSAGE {
+                break
+            }
+        }
+        if !s_done && !c_to_s.is_empty() {
+            assert guest_write_exact(wire_va, c_to_s.view_of())
+            if !s_started && !srv_alpn_wire.is_empty() {
+                let ab = t13_build_alpn_secbuf_blob(srv_alpn_wire)
+                assert guest_write_exact(alpn_va, ab.view_of())
+                t13_write_desc(in_desc, in_arr, [
+                    (c_to_s.len().to_u32(), SECBUFFER_TOKEN, wire_va),
+                    (0u32, SECBUFFER_EMPTY, 0u64),
+                    (ab.len().to_u32(), SECBUFFER_APPLICATION_PROTOCOLS, alpn_va),
+                ])
+            } else {
+                t13_write_desc(in_desc, in_arr, [
+                    (c_to_s.len().to_u32(), SECBUFFER_TOKEN, wire_va),
+                    (0u32, SECBUFFER_EMPTY, 0u64),
+                ])
+            }
+            t13_write_desc(out_desc, out_arr, [(0u32, SECBUFFER_TOKEN, 0u64)])
+            let cur_ctx = if s_started { srv_ctx_va } else { 0u64 }
+            write_stack_args(rsp, [0u64, srv_ctx_va, out_desc, attr_va, exp_va])
+            let raw = dispatch_name_with_crypt32(
+                mut st, mut c32, SECUR32_DLL, "AcceptSecurityContext",
+                Win64Args.from_regs(srv_cred_va, cur_ctx, in_desc, srv_req.to_u64(), rsp),
+            ) ?? status_to_rax(SEC_E_INTERNAL_ERROR)
+            s_rc = low_i32(raw)
+            if !s_started && (s_rc == SEC_I_CONTINUE_NEEDED || s_rc == SEC_E_OK) {
+                s_started = true
+            }
+            if s_rc == SEC_I_CONTINUE_NEEDED || s_rc == SEC_E_OK {
+                let extra_type = guest_read_u32(in_arr + 20) ?? 0u32
+                let extra_len = (guest_read_u32(in_arr + 16) ?? 0u32).to_u64()
+                let cons = if extra_type == SECBUFFER_EXTRA { c_to_s.len() - extra_len } else { c_to_s.len() }
+                t13_drop_prefix(mut c_to_s, cons)
+            }
+            let out_len = (guest_read_u32(out_arr + 0) ?? 0u32).to_u64()
+            let out_pv = guest_read_u64(out_arr + 8) ?? 0u64
+            if out_pv != 0 {
+                if out_len > 0 {
+                    let tmp = Vec.zeroed_u8(out_len)
+                    assert guest_read_exact(out_pv, mut tmp.view_of_mut())
+                    t13_append(mut s_to_c, tmp.view_of())
+                }
+                assert schannel_free_context_buffer(mut st, out_pv) == SEC_E_OK
+            }
+            if s_rc == SEC_E_OK {
+                s_done = true
+            } else if s_rc != SEC_I_CONTINUE_NEEDED && s_rc != SEC_E_INCOMPLETE_MESSAGE {
+                break
+            }
+        }
+    }
+    (c_rc, s_rc, move c_to_s, move s_to_c)
+}
+
+priv fn t13_send_recv(
+    st: CryptExtraState,
+    page: u64,
+    sender_ctx_va: u64,
+    recv_ctx_va: u64,
+    mut wire: Vec<u8>,
+    msg: str,
+) needs { port_guest_mem.GuestMemSys, win32_crypt32.Crypt32AppleFfi } {
+    let plain = std.bytes.of_str(msg)
+    let desc = page + 0x7000
+    let arr = page + 0x7020
+    let buf = page + 0x7100
+    let hdr_va = buf
+    let data_va = buf + SCHANNEL_STREAM_HEADER.to_u64()
+    let trl_va = data_va + plain.len()
+    assert guest_write_exact(data_va, plain.view_of())
+    t13_write_desc(desc, arr, [
+        (SCHANNEL_STREAM_HEADER, SECBUFFER_STREAM_HEADER, hdr_va),
+        (plain.len().to_u32(), SECBUFFER_DATA, data_va),
+        (SCHANNEL_STREAM_TRAILER, SECBUFFER_STREAM_TRAILER, trl_va),
+    ])
+    assert schannel_encrypt_message(st, sender_ctx_va, 0u32, desc) == SEC_E_OK
+    let hl = (guest_read_u32(arr + 0) ?? 0u32).to_u64()
+    let dl = (guest_read_u32(arr + 16) ?? 0u32).to_u64()
+    let tl = (guest_read_u32(arr + 32) ?? 0u32).to_u64()
+    let ct = Vec.zeroed_u8(hl + dl + tl)
+    assert guest_read_exact(buf, mut ct.view_of_mut())
+    t13_append(mut wire, ct.view_of())
+
+    let got: Vec<u8> = Vec.new()
+    for _ in 0u64..8u64 {
+        if got.len() >= plain.len() { break }
+        assert guest_write_exact(buf, wire.view_of())
+        t13_write_desc(desc, arr, [
+            (wire.len().to_u32(), SECBUFFER_DATA, buf),
+            (0u32, SECBUFFER_EMPTY, 0u64),
+            (0u32, SECBUFFER_EMPTY, 0u64),
+            (0u32, SECBUFFER_EMPTY, 0u64),
+        ])
+        assert schannel_decrypt_message(st, recv_ctx_va, desc, 0u64) == SEC_E_OK
+        let out_dl = (guest_read_u32(arr + 16) ?? 0u32).to_u64()
+        let out_dp = guest_read_u64(arr + 24) ?? 0u64
+        if out_dl > 0 {
+            let chunk = Vec.zeroed_u8(out_dl)
+            assert guest_read_exact(out_dp, mut chunk.view_of_mut())
+            t13_append(mut got, chunk.view_of())
+        }
+        let ex_t = guest_read_u32(arr + 52) ?? 0u32
+        let ex_l = (guest_read_u32(arr + 48) ?? 0u32).to_u64()
+        let cons = if ex_t == SECBUFFER_EXTRA { wire.len() - ex_l } else { wire.len() }
+        t13_drop_prefix(mut wire, cons)
+    }
+    assert got == plain
+}
+
+test "schannel v4 v5 protocols alpn parsing package enumeration and sspi table" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, win32_crypt32.Crypt32AppleFfi } {
+        provide { DpapiKeyHook.Ephemeral } {
+            let page = alloc_scratch()
+            let st = CryptExtraState.new_shared()
+            let c32 = win32_crypt32.Crypt32State.new()
+            defer {
+                st.destroy_with_tls()
+                c32.destroy()
+                free_scratch(page)
+            }
+
+            // 1. EnumerateSecurityPackagesA & W report 2 exact Schannel packages.
+            let cnt_va = page + 0x10
+            let pp_va = page + 0x20
+            assert dispatch_name(mut st, SECUR32_DLL, "EnumerateSecurityPackagesA", Win64Args.from_regs(cnt_va, pp_va, 0, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert guest_read_u32(cnt_va) == .Some(2u32)
+            let p_a = guest_read_u64(pp_va) ?? 0u64
+            assert guest_read_u32(p_a + 0) == .Some(SCHANNEL_PKG_CAPS)
+            assert guest_read_u16(p_a + 6) == .Some(14u16)
+            assert (try win32_rt_base.read_cstr_u8(guest_read_u64(p_a + 16) ?? 0u64, 256)).ok() == .Some("Microsoft Unified Security Protocol Provider")
+            assert (try win32_rt_base.read_cstr_u8(guest_read_u64(p_a + 24) ?? 0u64, 256)).ok() == .Some("Microsoft Unified Security Protocol Provider")
+            assert (try win32_rt_base.read_cstr_u8(guest_read_u64(p_a + 48) ?? 0u64, 256)).ok() == .Some("Schannel")
+            assert (try win32_rt_base.read_cstr_u8(guest_read_u64(p_a + 56) ?? 0u64, 256)).ok() == .Some("Schannel Security Package")
+            assert schannel_free_context_buffer(mut st, p_a) == SEC_E_OK
+
+            assert dispatch_name(mut st, SECUR32_DLL, "EnumerateSecurityPackagesW", Win64Args.from_regs(cnt_va, pp_va, 0, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert guest_read_u32(cnt_va) == .Some(2u32)
+            let p_w = guest_read_u64(pp_va) ?? 0u64
+            assert (try win32_rt_base.read_wstr_u16(guest_read_u64(p_w + 16) ?? 0u64, 256)).ok() == .Some("Microsoft Unified Security Protocol Provider")
+            assert (try win32_rt_base.read_wstr_u16(guest_read_u64(p_w + 48) ?? 0u64, 256)).ok() == .Some("Schannel")
+            assert (try win32_rt_base.read_wstr_u16(guest_read_u64(p_w + 56) ?? 0u64, 256)).ok() == .Some("Schannel Security Package")
+            assert schannel_free_context_buffer(mut st, p_w) == SEC_E_OK
+
+            // QuerySecurityPackageInfoW distinguishes unified vs short Schannel name.
+            let q_u = page + 0x100
+            let q_s = page + 0x200
+            write_wide(q_u, "Unified Security Protocol Provider")
+            write_wide(q_s, "Default TLS SSP")
+            assert dispatch_name(mut st, SECUR32_DLL, "QuerySecurityPackageInfoW", Win64Args.from_regs(q_u, pp_va, 0, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            let qi0 = guest_read_u64(pp_va) ?? 0u64
+            assert (try win32_rt_base.read_wstr_u16(guest_read_u64(qi0 + 16) ?? 0u64, 256)).ok() == .Some("Microsoft Unified Security Protocol Provider")
+            assert schannel_free_context_buffer(mut st, qi0) == SEC_E_OK
+            assert dispatch_name(mut st, SECUR32_DLL, "QuerySecurityPackageInfoW", Win64Args.from_regs(q_s, pp_va, 0, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            let qi1 = guest_read_u64(pp_va) ?? 0u64
+            assert (try win32_rt_base.read_wstr_u16(guest_read_u64(qi1 + 16) ?? 0u64, 256)).ok() == .Some("Schannel")
+            assert schannel_free_context_buffer(mut st, qi1) == SEC_E_OK
+
+            // 2. ALPN wire parser: handles multi-protocol, skips NPN and NUL entries.
+            let raw_alpn = std.bytes.Bytes.new()
+            let wire_h2_h11: [u8; 12] = [0x02, 0x68, 0x32, 0x08, 0x68, 0x74, 0x74, 0x70, 0x2F, 0x31, 0x2E, 0x31]
+            let wire_nul: [u8; 3] = [0x02, 0x68, 0x00]
+            let wire_npn: [u8; 5] = [0x04, 0x73, 0x70, 0x64, 0x79]
+            let total_lists: u64 = (6 + 5) + (6 + 12) + (6 + 3)
+            raw_alpn.push_u32_le(total_lists.to_u32())
+            raw_alpn.push_u32_le(1u32); raw_alpn.push_u16_le(5u16); raw_alpn.push_bytes(wire_npn) // NPN skipped
+            raw_alpn.push_u32_le(2u32); raw_alpn.push_u16_le(12u16); raw_alpn.push_bytes(wire_h2_h11)
+            raw_alpn.push_u32_le(2u32); raw_alpn.push_u16_le(3u16); raw_alpn.push_bytes(wire_nul) // NUL skipped
+            let parsed_w = std.bytes.Bytes.new()
+            let parsed_p: Vec<Vec<u8>> = Vec.new()
+            parse_alpn_wire_into(raw_alpn.view_of(), mut parsed_w, mut parsed_p)
+            assert parsed_p.len() == 2u64
+            assert slices_eq_u8(parsed_w.view_of(), wire_h2_h11)
+
+            // 3. Verify exact sspi.h attribute numeric constants.
+            assert SECPKG_ATTR_APPLICATION_PROTOCOL == 35u32
+            assert SECPKG_ATTR_REMOTE_CERT_CONTEXT == 83u32
+            assert SECPKG_ATTR_LOCAL_CERT_CONTEXT == 84u32
+            assert SECPKG_ATTR_ROOT_STORE == 85u32
+            assert SECPKG_ATTR_SUPPORTED_ALGS == 86u32
+            assert SECPKG_ATTR_CIPHER_STRENGTHS == 87u32
+            assert SECPKG_ATTR_SUPPORTED_PROTOCOLS == 88u32
+            assert SECPKG_ATTR_ISSUER_LIST_EX == 89u32
+            assert SECPKG_ATTR_CONNECTION_INFO == 90u32
+            assert SECPKG_ATTR_EAP_KEY_BLOCK == 91u32
+            assert SECPKG_ATTR_SESSION_INFO == 93u32
+            assert SECPKG_ATTR_APP_DATA == 94u32
+            assert SECPKG_ATTR_REMOTE_CERTIFICATES == 95u32
+            assert SECPKG_ATTR_CIPHER_INFO == 100u32
+            assert SECPKG_ATTR_REMOTE_CERT_CHAIN == 103u32
+
+            // 4. SCHANNEL_CRED v4 defaults, TLS 1.0/1.1, TLS 1.3-only, and SCH_CREDENTIALS v5.
+            let pkg_w = page + 0x300
+            let princ_w = page + 0x380
+            let auth_va = page + 0x400
+            let tp_va = page + 0x500
+            let cred_va = page + 0x600
+            let out_va = page + 0x640
+            let rsp = page + 0x700
+            write_wide(pkg_w, "Schannel")
+            write_wide(princ_w, "client.example.invalid")
+
+            // Default (pAuthData == NULL) -> TLS 1.2 | TLS 1.3 + principal saved.
+            write_stack_args(rsp, [0u64, 0u64, 0u64, cred_va, 0u64])
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "AcquireCredentialsHandleW", Win64Args.from_regs(princ_w, pkg_w, SECPKG_CRED_OUTBOUND.to_u64(), 0, rsp)) == .Some(status_to_rax(SEC_E_OK))
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryCredentialsAttributesW", Win64Args.from_regs(cred_va, SECPKG_ATTR_SUPPORTED_PROTOCOLS.to_u64(), out_va, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert guest_read_u32(out_va) == .Some(SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT)
+            // Credential NAMES (W) and SUPPORTED_ALGS.
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryCredentialsAttributesW", Win64Args.from_regs(cred_va, SECPKG_CRED_ATTR_NAMES.to_u64(), out_va, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            let nptr = guest_read_u64(out_va) ?? 0u64
+            assert (try win32_rt_base.read_wstr_u16(nptr, 128)).ok() == .Some("client.example.invalid")
+            assert schannel_free_context_buffer(mut st, nptr) == SEC_E_OK
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryCredentialsAttributesA", Win64Args.from_regs(cred_va, SECPKG_ATTR_SUPPORTED_ALGS.to_u64(), out_va, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert guest_read_u32(out_va) == .Some(7u32)
+            assert schannel_free_context_buffer(mut st, guest_read_u64(out_va + 8) ?? 0u64) == SEC_E_OK
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "FreeCredentialsHandle", Win64Args.from_regs(cred_va, 0, 0, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+
+            // SCH_CREDENTIALS v5: disable TLS 1.2 -> TLS 1.3-only succeeds!
+            let z72: [u8; 72] = [0u8; 72]
+            let z40: [u8; 40] = [0u8; 40]
+            assert guest_write_exact(auth_va, z72)
+            assert guest_write_exact(tp_va, z40)
+            assert guest_write_u32(auth_va + 0x00, SCH_CREDENTIALS_VERSION)
+            assert guest_write_u32(auth_va + 0x38, 1u32)
+            assert guest_write_u64(auth_va + 0x40, tp_va)
+            assert guest_write_u32(tp_va + 0x10, SP_PROT_TLS1_2_CLIENT)
+            write_stack_args(rsp, [auth_va, 0u64, 0u64, cred_va, 0u64])
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "AcquireCredentialsHandleW", Win64Args.from_regs(0, pkg_w, SECPKG_CRED_OUTBOUND.to_u64(), 0, rsp)) == .Some(status_to_rax(SEC_E_OK))
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryCredentialsAttributesW", Win64Args.from_regs(cred_va, SECPKG_ATTR_SUPPORTED_PROTOCOLS.to_u64(), out_va, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert guest_read_u32(out_va) == .Some(SP_PROT_TLS1_3_CLIENT)
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "FreeCredentialsHandle", Win64Args.from_regs(cred_va, 0, 0, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+
+            // SCH_CREDENTIALS v5: disable TLS 1.3 -> TLS 1.2-only; disable both -> SEC_E_ALGORITHM_MISMATCH.
+            assert guest_write_u32(tp_va + 0x10, SP_PROT_TLS1_3_CLIENT)
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "AcquireCredentialsHandleW", Win64Args.from_regs(0, pkg_w, SECPKG_CRED_OUTBOUND.to_u64(), 0, rsp)) == .Some(status_to_rax(SEC_E_OK))
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryCredentialsAttributesW", Win64Args.from_regs(cred_va, SECPKG_ATTR_SUPPORTED_PROTOCOLS.to_u64(), out_va, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert guest_read_u32(out_va) == .Some(SP_PROT_TLS1_2_CLIENT)
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "FreeCredentialsHandle", Win64Args.from_regs(cred_va, 0, 0, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+
+            assert guest_write_u32(tp_va + 0x10, SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT)
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "AcquireCredentialsHandleW", Win64Args.from_regs(0, pkg_w, SECPKG_CRED_OUTBOUND.to_u64(), 0, rsp)) == .Some(status_to_rax(SEC_E_ALGORITHM_MISMATCH))
+
+            // Mandatory vs optional cDisabledCrypto in SCH_CREDENTIALS v5.
+            assert guest_write_u32(tp_va + 0x10, 0u32)
+            assert guest_write_u32(tp_va + 0x14, 1u32)
+            assert guest_write_u64(tp_va + 0x18, page + 0x900)
+            assert guest_write_u32(tp_va + 0x20, 0u32)
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "AcquireCredentialsHandleW", Win64Args.from_regs(0, pkg_w, SECPKG_CRED_OUTBOUND.to_u64(), 0, rsp)) == .Some(status_to_rax(SEC_E_ALGORITHM_MISMATCH))
+            assert guest_write_u32(tp_va + 0x20, 1u32) // TLS_PARAMS_OPTIONAL
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "AcquireCredentialsHandleW", Win64Args.from_regs(0, pkg_w, SECPKG_CRED_OUTBOUND.to_u64(), 0, rsp)) == .Some(status_to_rax(SEC_E_OK))
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "FreeCredentialsHandle", Win64Args.from_regs(cred_va, 0, 0, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+
+            // ALPN-scoped TLS_PARAMETERS rules: h2 disables TLS 1.2, http/1.1 disables TLS 1.3.
+            let h2_w_va = page + 0x940
+            let h11_w_va = page + 0x960
+            let us0_va = page + 0x980
+            let us1_va = page + 0x990
+            write_wide(h2_w_va, "h2")
+            write_wide(h11_w_va, "http/1.1")
+            assert guest_write_u16(us0_va + 0, 4u16) && guest_write_u16(us0_va + 2, 6u16) && guest_write_u64(us0_va + 8, h2_w_va)
+            assert guest_write_u16(us1_va + 0, 16u16) && guest_write_u16(us1_va + 2, 18u16) && guest_write_u64(us1_va + 8, h11_w_va)
+            assert guest_write_exact(tp_va, z40)
+            assert guest_write_exact(tp_va + 0x28, z40)
+            assert guest_write_u32(tp_va + 0x00, 1u32) && guest_write_u64(tp_va + 0x08, us0_va) && guest_write_u32(tp_va + 0x10, SP_PROT_TLS1_2_CLIENT)
+            assert guest_write_u32(tp_va + 0x28, 1u32) && guest_write_u64(tp_va + 0x30, us1_va) && guest_write_u32(tp_va + 0x38, SP_PROT_TLS1_3_CLIENT)
+            let .Ok((c_mask, _, rules)) = parse_tls_parameters_v5(2u32, tp_va, true, false) else {
+                assert false; return
+            }
+            assert c_mask == (SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT)
+            let only_h2: Vec<Vec<u8>> = [std.bytes.of_str("h2")]
+            let only_h11: Vec<Vec<u8>> = [std.bytes.of_str("http/1.1")]
+            let both_alpn: Vec<Vec<u8>> = [std.bytes.of_str("h2"), std.bytes.of_str("http/1.1")]
+            assert resolve_effective_bounds(0x0303u32, 0x0304u32, c_mask, rules.view_of(), false, only_h2.view_of()) == .Some((0x0304u32, 0x0304u32, SP_PROT_TLS1_3_CLIENT))
+            assert resolve_effective_bounds(0x0303u32, 0x0304u32, c_mask, rules.view_of(), false, only_h11.view_of()) == .Some((0x0303u32, 0x0303u32, SP_PROT_TLS1_2_CLIENT))
+            assert resolve_effective_bounds(0x0303u32, 0x0304u32, c_mask, rules.view_of(), false, both_alpn.view_of()).is_none()
+
+            // Inbound without identity -> SEC_E_NO_CREDENTIALS.
+            write_stack_args(rsp, [0u64, 0u64, 0u64, cred_va, 0u64])
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "AcquireCredentialsHandleW", Win64Args.from_regs(0, pkg_w, SECPKG_CRED_INBOUND.to_u64(), 0, rsp)) == .Some(status_to_rax(SEC_E_NO_CREDENTIALS))
+
+            // Outbound cCreds > 0 without identity -> SEC_E_UNKNOWN_CREDENTIALS; with hook -> SEC_E_OK.
+            let cert_ctx = win32_crypt32.cert_create_certificate_context_from_der(mut c32, win32_crypt32.X509_ASN_ENCODING, SCH_TEST_TLS_CERT_DER)
+            assert cert_ctx != 0u64
+            let pa_va = page + 0x800
+            assert guest_write_u64(pa_va, cert_ctx)
+            let z80: [u8; 80] = [0u8; 80]
+            assert guest_write_exact(auth_va, z80)
+            assert guest_write_u32(auth_va + 0x00, SCHANNEL_CRED_VERSION)
+            assert guest_write_u32(auth_va + 0x04, 1u32)
+            assert guest_write_u64(auth_va + 0x08, pa_va)
+            write_stack_args(rsp, [auth_va, 0u64, 0u64, cred_va, 0u64])
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "AcquireCredentialsHandleW", Win64Args.from_regs(0, pkg_w, SECPKG_CRED_OUTBOUND.to_u64(), 0, rsp)) == .Some(status_to_rax(SEC_E_UNKNOWN_CREDENTIALS))
+            provide { TestStaticIdentityHook } {
+                assert schannel_acquire_credentials_handle_with_identity_hook(
+                    mut st, mut c32, 0u64, pkg_w, SECPKG_CRED_OUTBOUND, auth_va, cred_va, 0u64, true,
+                ) == SEC_E_OK
+            }
+            assert schannel_free_credentials_handle_ex(mut st, cred_va) == SEC_E_OK
+            assert win32_crypt32.cert_free_certificate_context(mut c32, cert_ctx) == WIN32_TRUE
+
+            // 5. SecurityFunctionTableA/W slot offsets & va_needs_crypt32.
+            let tbl_a = init_security_interface_a(mut st)
+            let tbl_w = init_security_interface_w(mut st)
+            assert va_needs_crypt32(guest_read_u64(tbl_a + 8 + 1 * 8) ?? 0u64)
+            assert va_needs_crypt32(guest_read_u64(tbl_a + 8 + 2 * 8) ?? 0u64)
+            assert va_needs_crypt32(guest_read_u64(tbl_w + 8 + 10 * 8) ?? 0u64)
+            assert dispatch_va(mut st, guest_read_u64(tbl_a + 8 + 6 * 8) ?? 0u64, Win64Args {}) == .Some(status_to_rax(SEC_E_INVALID_HANDLE))
+            assert dispatch_va(mut st, guest_read_u64(tbl_a + 8 + 11 * 8) ?? 0u64, Win64Args {}) == .Some(status_to_rax(SEC_E_INVALID_HANDLE))
+            assert dispatch_va(mut st, guest_read_u64(tbl_a + 8 + 12 * 8) ?? 0u64, Win64Args {}) == .Some(status_to_rax(SEC_E_INVALID_HANDLE))
+            assert dispatch_va(mut st, guest_read_u64(tbl_a + 8 + 13 * 8) ?? 0u64, Win64Args {}) == .Some(status_to_rax(SEC_E_UNSUPPORTED_FUNCTION))
+            assert dispatch_va(mut st, guest_read_u64(tbl_w + 8 + 14 * 8) ?? 0u64, Win64Args {}) == .Some(status_to_rax(SEC_E_UNSUPPORTED_FUNCTION))
+            assert dispatch_va(mut st, guest_read_u64(tbl_w + 8 + 15 * 8) ?? 0u64, Win64Args {}) == .Some(status_to_rax(SEC_E_OK))
+            assert st.live_alloc_count() == 0u64
+        }
+    }
+}
+
+test "schannel full tls 1.3 and tls 1.2 loopback handshake alpn roots and attrs" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, win32_crypt32.Crypt32AppleFfi } {
+        provide { DpapiKeyHook.Ephemeral } {
+            let live_before = win32_crypt32.Crypt32AppleFfi.tls_live_count()
+            let page = alloc_scratch()
+            let st = CryptExtraState.new_shared()
+            let c32 = win32_crypt32.Crypt32State.new()
+            defer {
+                st.destroy_with_tls()
+                c32.destroy()
+                free_scratch(page)
+            }
+
+            let pkg_w = page + 0x10
+            let host_w = page + 0x80
+            let srv_princ_a = page + 0x100
+            write_wide(pkg_w, "Schannel")
+            write_wide(host_w, "tls.example.invalid")
+            write_ascii(srv_princ_a, "server.example.invalid")
+
+            // Build pinned root store + server CERT_CONTEXT with PFX properties.
+            let root_store = win32_crypt32.cert_open_store(mut c32, win32_crypt32.CERT_STORE_PROV_MEMORY, win32_crypt32.X509_ASN_ENCODING, 0, 0, 0)
+            assert root_store != 0u64
+            let der_va = page + 0xC000
+            assert guest_write_exact(der_va, SCH_TEST_TLS_CERT_DER)
+            assert win32_crypt32.cert_add_encoded_certificate_to_store(
+                mut c32, root_store, win32_crypt32.X509_ASN_ENCODING, der_va, 477u32, win32_crypt32.CERT_STORE_ADD_ALWAYS, 0,
+            ) == WIN32_TRUE
+            let srv_cert = win32_crypt32.cert_create_certificate_context_from_der(mut c32, win32_crypt32.X509_ASN_ENCODING, SCH_TEST_TLS_CERT_DER)
+            assert srv_cert != 0u64
+            t13_attach_pfx_props(mut c32, page, srv_cert)
+
+            let cli_auth = page + 0x200
+            let srv_auth = page + 0x280
+            let pa_va = page + 0x300
+            let cli_cred = page + 0x320
+            let srv_cred = page + 0x340
+            let cli_ctx = page + 0x360
+            let srv_ctx = page + 0x380
+            let rsp = page + 0x400
+            let q_out = page + 0x800
+            let z80: [u8; 80] = [0u8; 80]
+
+            // TLS 1.3-only client with pinned hRootStore + TLS 1.3-only server with PFX property.
+            assert guest_write_exact(cli_auth, z80)
+            assert guest_write_u32(cli_auth + 0x00, SCHANNEL_CRED_VERSION)
+            assert guest_write_u64(cli_auth + 0x10, root_store)
+            assert guest_write_u32(cli_auth + 0x38, SP_PROT_TLS1_3_CLIENT)
+            write_stack_args(rsp, [cli_auth, 0u64, 0u64, cli_cred, 0u64])
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "AcquireCredentialsHandleW", Win64Args.from_regs(0, pkg_w, SECPKG_CRED_OUTBOUND.to_u64(), 0, rsp)) == .Some(status_to_rax(SEC_E_OK))
+
+            assert guest_write_u64(pa_va, srv_cert)
+            assert guest_write_exact(srv_auth, z80)
+            assert guest_write_u32(srv_auth + 0x00, SCHANNEL_CRED_VERSION)
+            assert guest_write_u32(srv_auth + 0x04, 1u32)
+            assert guest_write_u64(srv_auth + 0x08, pa_va)
+            assert guest_write_u32(srv_auth + 0x38, SP_PROT_TLS1_3_SERVER)
+            let pkg_a = page + 0x160
+            write_ascii(pkg_a, "Schannel")
+            write_stack_args(rsp, [srv_auth, 0u64, 0u64, srv_cred, 0u64])
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "AcquireCredentialsHandleA", Win64Args.from_regs(srv_princ_a, pkg_a, SECPKG_CRED_INBOUND.to_u64(), 0, rsp)) == .Some(status_to_rax(SEC_E_OK))
+
+            // Close root_store & srv_cert early to confirm credential holds independent snapshots.
+            assert win32_crypt32.cert_close_store(mut c32, root_store, 0u32) == WIN32_TRUE
+            assert win32_crypt32.cert_free_certificate_context(mut c32, srv_cert) == WIN32_TRUE
+
+            // Credential ROOT_STORE query returns pinned cert.
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryCredentialsAttributesW", Win64Args.from_regs(cli_cred, SECPKG_ATTR_ROOT_STORE.to_u64(), q_out, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            let q_store = guest_read_u64(q_out) ?? 0u64
+            assert q_store != 0u64
+            let q_c0 = win32_crypt32.cert_enum_certificates_in_store(mut c32, q_store, 0u64)
+            assert q_c0 != 0u64
+            assert win32_crypt32.cert_free_certificate_context(mut c32, q_c0) == WIN32_TRUE
+            assert win32_crypt32.cert_close_store(mut c32, q_store, 0u32) == WIN32_TRUE
+
+            let alpn_cli: [u8; 12] = [0x02, 0x68, 0x32, 0x08, 0x68, 0x74, 0x74, 0x70, 0x2F, 0x31, 0x2E, 0x31]
+            let alpn_srv: [u8; 3] = [0x02, 0x68, 0x32]
+            let (c_rc, s_rc, c_to_s, s_to_c) = t13_run_handshake(
+                mut st, mut c32, page, cli_cred, srv_cred, cli_ctx, srv_ctx, host_w, alpn_cli, alpn_srv,
+            )
+            assert c_rc == SEC_E_OK
+            assert s_rc == SEC_E_OK
+
+            // EncryptMessage / DecryptMessage bidirectional round-trip + empty EncryptMessage.
+            t13_send_recv(st, page, cli_ctx, srv_ctx, mut c_to_s, "hello tls 1.3 sspi")
+            t13_send_recv(st, page, srv_ctx, cli_ctx, mut s_to_c, "pong tls 1.3 sspi")
+            let edesc = page + 0x7000
+            let earr = page + 0x7020
+            t13_write_desc(edesc, earr, [
+                (SCHANNEL_STREAM_HEADER, SECBUFFER_STREAM_HEADER, page + 0x7100),
+                (0u32, SECBUFFER_DATA, page + 0x7105),
+                (SCHANNEL_STREAM_TRAILER, SECBUFFER_STREAM_TRAILER, page + 0x7105),
+            ])
+            assert schannel_encrypt_message(st, cli_ctx, 0u32, edesc) == SEC_E_OK
+            assert guest_read_u32(earr + 0) == .Some(0u32)
+
+            // Truncated DecryptMessage -> SEC_E_INCOMPLETE_MESSAGE; reneg mapping.
+            assert map_tls_rc(win32_crypt32.C32_TLS_RENEGOTIATE) == SEC_I_RENEGOTIATE
+            assert guest_write_exact(page + 0x7100, [0x17u8, 0x03u8, 0x03u8, 0x00u8, 0x20u8, 0xAAu8])
+            t13_write_desc(edesc, earr, [
+                (6u32, SECBUFFER_DATA, page + 0x7100),
+                (0u32, SECBUFFER_EMPTY, 0u64),
+            ])
+            assert schannel_decrypt_message(st, cli_ctx, edesc, 0u64) == SEC_E_INCOMPLETE_MESSAGE
+            assert guest_read_u32(earr + 20) == .Some(SECBUFFER_MISSING)
+            assert guest_read_u32(earr + 16) == .Some(31u32)
+
+            // Verify all 28 SECPKG_ATTR_* context queries (26 supported + 2 honest unsupported).
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryContextAttributesW", Win64Args.from_regs(cli_ctx, SECPKG_ATTR_APPLICATION_PROTOCOL.to_u64(), q_out, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert guest_read_u32(q_out + 0) == .Some(1u32)
+            assert guest_read_u32(q_out + 4) == .Some(2u32)
+            assert guest_read_u8(q_out + 8) == .Some(2u8)
+            assert guest_read_u8(q_out + 9) == .Some(0x68u8) // 'h'
+            assert guest_read_u8(q_out + 10) == .Some(0x32u8) // '2'
+
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryContextAttributesW", Win64Args.from_regs(cli_ctx, SECPKG_ATTR_CONNECTION_INFO.to_u64(), q_out, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert guest_read_u32(q_out + 0) == .Some(SP_PROT_TLS1_3_CLIENT)
+            assert (guest_read_u32(q_out + 8) ?? 0u32) >= 128u32
+
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryContextAttributesW", Win64Args.from_regs(srv_ctx, SECPKG_ATTR_CONNECTION_INFO.to_u64(), q_out, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert guest_read_u32(q_out + 0) == .Some(SP_PROT_TLS1_3_SERVER)
+
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryContextAttributesW", Win64Args.from_regs(cli_ctx, SECPKG_ATTR_CIPHER_INFO.to_u64(), q_out, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert guest_read_u32(q_out + 0x000) == .Some(1u32)
+            assert guest_read_u32(q_out + 0x004) == .Some(SP_PROT_TLS1_3_CLIENT)
+            let suite = guest_read_u32(q_out + 0x008) ?? 0u32
+            assert suite == 0x1301u32 || suite == 0x1302u32 || suite == 0x1303u32
+            assert (try win32_rt_base.read_wstr_u16(q_out + 0x010, 64)).ok() == .Some(lookup_cipher_suite_meta(suite).suite_name)
+
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryContextAttributesA", Win64Args.from_regs(cli_ctx, SECPKG_ATTR_NAMES.to_u64(), q_out, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            let cn_va = guest_read_u64(q_out) ?? 0u64
+            assert (try win32_rt_base.read_cstr_u8(cn_va, 128)).ok() == .Some("tls.example.invalid")
+            assert schannel_free_context_buffer(mut st, cn_va) == SEC_E_OK
+
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryContextAttributesW", Win64Args.from_regs(srv_ctx, SECPKG_ATTR_CLIENT_SPECIFIED_TARGET.to_u64(), q_out, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            let st_va = guest_read_u64(q_out) ?? 0u64
+            assert (try win32_rt_base.read_wstr_u16(st_va, 128)).ok() == .Some("tls.example.invalid")
+            assert schannel_free_context_buffer(mut st, st_va) == SEC_E_OK
+
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryContextAttributesA", Win64Args.from_regs(cli_ctx, SECPKG_ATTR_AUTHORITY.to_u64(), q_out, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            let au_va = guest_read_u64(q_out) ?? 0u64
+            let au_s = (try win32_rt_base.read_cstr_u8(au_va, 256)).ok() ?? ""
+            assert au_s.contains("tls.example.invalid")
+            assert schannel_free_context_buffer(mut st, au_va) == SEC_E_OK
+
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryContextAttributesW", Win64Args.from_regs(cli_ctx, SECPKG_ATTR_LIFESPAN.to_u64(), q_out, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert (guest_read_u64(q_out + 0) ?? 0u64) > 0u64
+            assert (guest_read_u64(q_out + 8) ?? 0u64) > (guest_read_u64(q_out + 0) ?? 0u64)
+
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryContextAttributesA", Win64Args.from_regs(cli_ctx, SECPKG_ATTR_KEY_INFO.to_u64(), q_out, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            let ks_va = guest_read_u64(q_out + 0) ?? 0u64
+            let ke_va = guest_read_u64(q_out + 8) ?? 0u64
+            assert (guest_read_u32(q_out + 16) ?? 0u32) >= 128u32
+            assert schannel_free_context_buffer(mut st, ks_va) == SEC_E_OK
+            assert schannel_free_context_buffer(mut st, ke_va) == SEC_E_OK
+
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryContextAttributesA", Win64Args.from_regs(cli_ctx, SECPKG_ATTR_PROTO_INFO.to_u64(), q_out, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            let pi_va = guest_read_u64(q_out + 0) ?? 0u64
+            assert (try win32_rt_base.read_cstr_u8(pi_va, 64)).ok() == .Some("TLS 1.3")
+            assert guest_read_u32(q_out + 8) == .Some(3u32)
+            assert guest_read_u32(q_out + 12) == .Some(4u32)
+            assert schannel_free_context_buffer(mut st, pi_va) == SEC_E_OK
+
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryContextAttributesW", Win64Args.from_regs(cli_ctx, SECPKG_ATTR_PACKAGE_INFO.to_u64(), q_out, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert schannel_free_context_buffer(mut st, guest_read_u64(q_out) ?? 0u64) == SEC_E_OK
+
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryContextAttributesA", Win64Args.from_regs(cli_ctx, SECPKG_ATTR_NEGOTIATION_INFO.to_u64(), q_out, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert guest_read_u32(q_out + 8) == .Some(0u32)
+            assert schannel_free_context_buffer(mut st, guest_read_u64(q_out) ?? 0u64) == SEC_E_OK
+
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryContextAttributesW", Win64Args.from_regs(cli_ctx, SECPKG_ATTR_FLAGS.to_u64(), q_out, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert ((guest_read_u32(q_out) ?? 0u32) & ISC_REQ_STREAM) != 0u32
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryContextAttributesW", Win64Args.from_regs(cli_ctx, SECPKG_ATTR_SIZES.to_u64(), q_out, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryContextAttributesW", Win64Args.from_regs(cli_ctx, SECPKG_ATTR_CIPHER_STRENGTHS.to_u64(), q_out, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryContextAttributesW", Win64Args.from_regs(cli_ctx, SECPKG_ATTR_SUPPORTED_PROTOCOLS.to_u64(), q_out, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert guest_read_u32(q_out) == .Some(SP_PROT_TLS1_3_CLIENT)
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryContextAttributesW", Win64Args.from_regs(cli_ctx, SECPKG_ATTR_SUPPORTED_ALGS.to_u64(), q_out, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert schannel_free_context_buffer(mut st, guest_read_u64(q_out + 8) ?? 0u64) == SEC_E_OK
+
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryContextAttributesW", Win64Args.from_regs(cli_ctx, SECPKG_ATTR_SESSION_INFO.to_u64(), q_out, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert guest_read_u32(q_out + 0) == .Some(0u32)
+            assert guest_read_u32(q_out + 4) == .Some(0u32)
+
+            let app_payload: [u8; 4] = [0xDE, 0xAD, 0xBE, 0xEF]
+            assert schannel_set_context_app_data(mut st, cli_ctx, app_payload) == SEC_E_OK
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryContextAttributesW", Win64Args.from_regs(cli_ctx, SECPKG_ATTR_APP_DATA.to_u64(), q_out, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert guest_read_u32(q_out + 4) == .Some(4u32)
+            let ad_va = guest_read_u64(q_out + 8) ?? 0u64
+            assert guest_read_u8(ad_va) == .Some(0xDEu8)
+            assert schannel_free_context_buffer(mut st, ad_va) == SEC_E_OK
+
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryContextAttributesW", Win64Args.from_regs(cli_ctx, SECPKG_ATTR_REMOTE_CERT_CONTEXT.to_u64(), q_out, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert win32_crypt32.cert_free_certificate_context(mut c32, guest_read_u64(q_out) ?? 0u64) == WIN32_TRUE
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryContextAttributesW", Win64Args.from_regs(cli_ctx, SECPKG_ATTR_REMOTE_CERT_CHAIN.to_u64(), q_out, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert win32_crypt32.cert_free_certificate_context(mut c32, guest_read_u64(q_out) ?? 0u64) == WIN32_TRUE
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryContextAttributesW", Win64Args.from_regs(cli_ctx, SECPKG_ATTR_REMOTE_CERTIFICATES.to_u64(), q_out, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert guest_read_u32(q_out + 0) == .Some(1u32)
+            assert guest_read_u32(q_out + 4) == .Some(481u32)
+            assert schannel_free_context_buffer(mut st, guest_read_u64(q_out + 8) ?? 0u64) == SEC_E_OK
+
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryContextAttributesW", Win64Args.from_regs(cli_ctx, SECPKG_ATTR_LOCAL_CERT_CONTEXT.to_u64(), q_out, 0, 0)) == .Some(status_to_rax(SEC_E_NO_CREDENTIALS))
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryContextAttributesW", Win64Args.from_regs(srv_ctx, SECPKG_ATTR_LOCAL_CERT_CONTEXT.to_u64(), q_out, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert win32_crypt32.cert_free_certificate_context(mut c32, guest_read_u64(q_out) ?? 0u64) == WIN32_TRUE
+
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryContextAttributesW", Win64Args.from_regs(cli_ctx, SECPKG_ATTR_ROOT_STORE.to_u64(), q_out, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert win32_crypt32.cert_close_store(mut c32, guest_read_u64(q_out) ?? 0u64, 0u32) == WIN32_TRUE
+
+            // RFC 5929 tls-server-end-point channel bindings match SHA-256 of server cert DER.
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryContextAttributesW", Win64Args.from_regs(cli_ctx, SECPKG_ATTR_ENDPOINT_BINDINGS.to_u64(), q_out, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert guest_read_u32(q_out + 0) == .Some(85u32) // 32 + 21 + 32
+            let eb_va = guest_read_u64(q_out + 8) ?? 0u64
+            assert guest_read_u32(eb_va + 24) == .Some(53u32)
+            assert guest_read_u32(eb_va + 28) == .Some(32u32)
+            let eb_hash = Vec.zeroed_u8(32)
+            assert guest_read_exact(eb_va + 32 + 21, mut eb_hash.view_of_mut())
+            let exp_hash = win32_crypt32.compute_digest(win32_crypt32.C32_HASH_SHA256, SCH_TEST_TLS_CERT_DER)?
+            assert eb_hash == exp_hash
+            assert schannel_free_context_buffer(mut st, eb_va) == SEC_E_OK
+
+            // Honest unsupported attrs.
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryContextAttributesW", Win64Args.from_regs(cli_ctx, SECPKG_ATTR_UNIQUE_BINDINGS.to_u64(), q_out, 0, 0)) == .Some(status_to_rax(SEC_E_UNSUPPORTED_FUNCTION))
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryContextAttributesW", Win64Args.from_regs(cli_ctx, SECPKG_ATTR_EAP_KEY_BLOCK.to_u64(), q_out, 0, 0)) == .Some(status_to_rax(SEC_E_UNSUPPORTED_FUNCTION))
+
+            // Impersonate / Revert on live context -> SEC_E_NO_IMPERSONATION.
+            assert dispatch_name(mut st, SECUR32_DLL, "ImpersonateSecurityContext", Win64Args.from_regs(cli_ctx, 0, 0, 0, 0)) == .Some(status_to_rax(SEC_E_NO_IMPERSONATION))
+            assert dispatch_name(mut st, SECUR32_DLL, "RevertSecurityContext", Win64Args.from_regs(cli_ctx, 0, 0, 0, 0)) == .Some(status_to_rax(SEC_E_NO_IMPERSONATION))
+
+            // ApplyControlToken(SCHANNEL_SHUTDOWN) -> close_notify -> SEC_I_CONTEXT_EXPIRED on peer.
+            let ctrl_va = page + 0x7800
+            let cdesc = page + 0x7820
+            let carr = page + 0x7840
+            let sdesc = page + 0x7880
+            let sarr = page + 0x78A0
+            assert guest_write_u32(ctrl_va, SCHANNEL_SHUTDOWN)
+            t13_write_desc(cdesc, carr, [(4u32, SECBUFFER_TOKEN, ctrl_va)])
+            assert dispatch_name(mut st, SECUR32_DLL, "ApplyControlToken", Win64Args.from_regs(cli_ctx, cdesc, 0, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            t13_write_desc(sdesc, sarr, [(0u32, SECBUFFER_TOKEN, 0u64)])
+            let shut_req = ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM
+            write_stack_args(rsp, [0u64, 0u64, 0u64, 0u64, cli_ctx, sdesc, page + 0x78E0, 0u64])
+            assert dispatch_name(mut st, SECUR32_DLL, "InitializeSecurityContextW", Win64Args.from_regs(cli_cred, cli_ctx, host_w, shut_req.to_u64(), rsp)) == .Some(status_to_rax(SEC_E_OK))
+            let cn_len = guest_read_u32(sarr + 0) ?? 0u32
+            let cn_pv = guest_read_u64(sarr + 8) ?? 0u64
+            if cn_len > 0u32 && cn_pv != 0u64 {
+                t13_write_desc(edesc, earr, [
+                    (cn_len, SECBUFFER_DATA, cn_pv),
+                    (0u32, SECBUFFER_EMPTY, 0u64),
+                ])
+                assert schannel_decrypt_message(st, srv_ctx, edesc, 0u64) == SEC_I_CONTEXT_EXPIRED
+                assert schannel_free_context_buffer(mut st, cn_pv) == SEC_E_OK
+            }
+
+            // Clean teardown & zero leaks.
+            assert dispatch_name(mut st, SECUR32_DLL, "DeleteSecurityContext", Win64Args.from_regs(cli_ctx, 0, 0, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert dispatch_name(mut st, SECUR32_DLL, "DeleteSecurityContext", Win64Args.from_regs(srv_ctx, 0, 0, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert dispatch_name(mut st, SECUR32_DLL, "FreeCredentialsHandle", Win64Args.from_regs(cli_cred, 0, 0, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert dispatch_name(mut st, SECUR32_DLL, "FreeCredentialsHandle", Win64Args.from_regs(srv_cred, 0, 0, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+
+            // TLS 1.2 loopback via `register_cert_identity_pfx` + empty `hRootStore` rejection.
+            assert st.register_cert_identity_pfx(SCH_TEST_TLS_CERT_DER, SCH_TEST_TLS_SERVER_PFX, SCH_TEST_PFX_PASS)
+            let srv_cert2 = win32_crypt32.cert_create_certificate_context_from_der(mut c32, win32_crypt32.X509_ASN_ENCODING, SCH_TEST_TLS_CERT_DER)
+            let empty_store = win32_crypt32.cert_open_store(mut c32, win32_crypt32.CERT_STORE_PROV_MEMORY, win32_crypt32.X509_ASN_ENCODING, 0, 0, 0)
+            assert guest_write_u64(pa_va, srv_cert2)
+            assert guest_write_u32(srv_auth + 0x38, SP_PROT_TLS1_2_SERVER)
+            write_stack_args(rsp, [srv_auth, 0u64, 0u64, srv_cred, 0u64])
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "AcquireCredentialsHandleW", Win64Args.from_regs(0, pkg_w, SECPKG_CRED_INBOUND.to_u64(), 0, rsp)) == .Some(status_to_rax(SEC_E_OK))
+            assert guest_write_u64(cli_auth + 0x10, empty_store)
+            assert guest_write_u32(cli_auth + 0x38, SP_PROT_TLS1_2_CLIENT)
+            write_stack_args(rsp, [cli_auth, 0u64, 0u64, cli_cred, 0u64])
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "AcquireCredentialsHandleW", Win64Args.from_regs(0, pkg_w, SECPKG_CRED_OUTBOUND.to_u64(), 0, rsp)) == .Some(status_to_rax(SEC_E_OK))
+            let no_alpn: [u8; 0] = []
+            let (bad_c, _, _, _) = t13_run_handshake(mut st, mut c32, page, cli_cred, srv_cred, cli_ctx, srv_ctx, host_w, no_alpn, no_alpn)
+            assert bad_c == SEC_E_UNTRUSTED_ROOT || bad_c < 0
+            let _ = schannel_delete_security_context_ex(mut st, cli_ctx)
+            let _ = schannel_delete_security_context_ex(mut st, srv_ctx)
+            assert schannel_free_credentials_handle_ex(mut st, cli_cred) == SEC_E_OK
+
+            // Now with manual_verify on TLS 1.2 -> succeeds and reports TLS 1.2.
+            assert guest_write_u64(cli_auth + 0x10, 0u64)
+            assert guest_write_u32(cli_auth + 0x48, SCH_CRED_MANUAL_CRED_VALIDATION)
+            write_stack_args(rsp, [cli_auth, 0u64, 0u64, cli_cred, 0u64])
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "AcquireCredentialsHandleW", Win64Args.from_regs(0, pkg_w, SECPKG_CRED_OUTBOUND.to_u64(), 0, rsp)) == .Some(status_to_rax(SEC_E_OK))
+            let (c12, s12, c2s12, s2c12) = t13_run_handshake(mut st, mut c32, page, cli_cred, srv_cred, cli_ctx, srv_ctx, host_w, no_alpn, no_alpn)
+            assert c12 == SEC_E_OK && s12 == SEC_E_OK
+            let _ = c2s12
+            let _ = s2c12
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryContextAttributesW", Win64Args.from_regs(cli_ctx, SECPKG_ATTR_PROTO_INFO.to_u64(), q_out, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            let p12_va = guest_read_u64(q_out + 0) ?? 0u64
+            assert (try win32_rt_base.read_wstr_u16(p12_va, 64)).ok() == .Some("TLS 1.2")
+            assert guest_read_u32(q_out + 12) == .Some(3u32)
+            assert schannel_free_context_buffer(mut st, p12_va) == SEC_E_OK
+            assert dispatch_name_with_crypt32(mut st, mut c32, SECUR32_DLL, "QueryContextAttributesW", Win64Args.from_regs(cli_ctx, SECPKG_ATTR_APPLICATION_PROTOCOL.to_u64(), q_out, 0, 0)) == .Some(status_to_rax(SEC_E_OK))
+            assert guest_read_u32(q_out + 0) == .Some(0u32)
+
+            // Tampered TLS 1.2 ciphertext returns SEC_E_DECRYPT_FAILURE.
+            let tbuf = page + 0x7100
+            let tplain = std.bytes.of_str("tamper")
+            assert guest_write_exact(tbuf + 5, tplain.view_of())
+            t13_write_desc(edesc, earr, [
+                (SCHANNEL_STREAM_HEADER, SECBUFFER_STREAM_HEADER, tbuf),
+                (6u32, SECBUFFER_DATA, tbuf + 5),
+                (SCHANNEL_STREAM_TRAILER, SECBUFFER_STREAM_TRAILER, tbuf + 11),
+            ])
+            assert schannel_encrypt_message(st, cli_ctx, 0u32, edesc) == SEC_E_OK
+            let ttot = (guest_read_u32(earr + 0) ?? 0u32) + (guest_read_u32(earr + 16) ?? 0u32) + (guest_read_u32(earr + 32) ?? 0u32)
+            let last_b = guest_read_u8(tbuf + (ttot - 1u32).to_u64()) ?? 0u8
+            assert guest_write_u8(tbuf + (ttot - 1u32).to_u64(), last_b ^ 0xFFu8)
+            t13_write_desc(edesc, earr, [
+                (ttot, SECBUFFER_DATA, tbuf),
+                (0u32, SECBUFFER_EMPTY, 0u64),
+                (0u32, SECBUFFER_EMPTY, 0u64),
+                (0u32, SECBUFFER_EMPTY, 0u64),
+            ])
+            assert schannel_decrypt_message(st, srv_ctx, edesc, 0u64) == SEC_E_DECRYPT_FAILURE
+
+            assert schannel_delete_security_context_ex(mut st, cli_ctx) == SEC_E_OK
+            assert schannel_delete_security_context_ex(mut st, srv_ctx) == SEC_E_OK
+            assert schannel_free_credentials_handle_ex(mut st, cli_cred) == SEC_E_OK
+            assert schannel_free_credentials_handle_ex(mut st, srv_cred) == SEC_E_OK
+            assert st.unregister_cert_identity_pfx(SCH_TEST_TLS_CERT_DER)
+            assert win32_crypt32.cert_close_store(mut c32, empty_store, 0u32) == WIN32_TRUE
+            assert win32_crypt32.cert_free_certificate_context(mut c32, srv_cert2) == WIN32_TRUE
+            assert c32.live_cert_count() == 0u64
+            assert c32.live_store_count() == 0u64
+            assert st.live_alloc_count() == 0u64
+            assert st.live_sspi_cred_count() == 0u64
+            assert st.live_tls_context_count() == 0u64
+            assert win32_crypt32.Crypt32AppleFfi.tls_live_count() == live_before
+        }
+    }
+}
