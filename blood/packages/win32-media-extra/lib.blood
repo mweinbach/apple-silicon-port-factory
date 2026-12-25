@@ -170,6 +170,7 @@ pub struct MediaExtraState {
     priv script_props_va: u64
     priv strong_name_error: i32
     priv cor_exit_code: Option<i32>
+    priv clr_runtime_bound: bool
 }
 
 /// Create a fresh `MediaExtraState` (pure; guest mappings are allocated lazily).
@@ -190,6 +191,7 @@ pub fn MediaExtraState.new() -> MediaExtraState {
         script_props_va: 0u64
         strong_name_error: CORSEC_E_CRYPTO
         cor_exit_code: .None
+        clr_runtime_bound: false
     }
 }
 
@@ -226,6 +228,16 @@ pub fn MediaExtraState.last_cor_exit_code(state: MediaExtraState) -> Option<i32>
     state.cor_exit_code
 }
 
+/// Record whether a CLR runtime is currently bound/started in the current process.
+pub fn MediaExtraState.set_clr_runtime_bound(mut state: MediaExtraState, bound: bool) {
+    state.clr_runtime_bound = bound
+}
+
+/// Return `true` iff a CLR runtime is currently recorded as bound/started.
+pub fn MediaExtraState.is_clr_runtime_bound(state: MediaExtraState) -> bool {
+    state.clr_runtime_bound
+}
+
 /// Unmap the lazy `GuestHeap`, invalidate all `'7'`-tagged handles, and clear
 /// all tracked allocations. Idempotent.
 pub fn MediaExtraState.destroy(mut state: MediaExtraState) needs { port_guest_mem.GuestMemSys } {
@@ -240,6 +252,7 @@ pub fn MediaExtraState.destroy(mut state: MediaExtraState) needs { port_guest_me
     state.script_props_va = 0u64
     state.strong_name_error = CORSEC_E_CRYPTO
     state.cor_exit_code = .None
+    state.clr_runtime_bound = false
     let prev = std.mem.replace(mut state.heap, .None)
     if move prev is .Some(h) {
         let _ = (try h.destroy()).is_ok()

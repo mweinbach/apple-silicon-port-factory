@@ -617,17 +617,38 @@ pub fn get_requested_runtime_version(
     write_clr_wstr(p_version, cch_buffer, p_dw_length, CLR_VERSION_STRING)
 }
 
-/// `mscoree.dll!GetVersionFromProcess`.
-pub fn get_version_from_process(
+priv const CURRENT_PROCESS_PSEUDO_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+/// `mscoree.dll!GetVersionFromProcess` (state-backed).
+/// Returns `E_INVALIDARG` when `h_process` is null or not the current-process
+/// pseudo-handle, when `(p_version == NULL) != (cch_buffer == 0)`, or when no
+/// CLR runtime is bound/started in `state`.
+pub fn get_version_from_process_with_state(
+    state: MediaExtraState,
     h_process: u64,
     p_version: u64,
     cch_buffer: u32,
     p_dw_length: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    if h_process == 0u64 {
-        return E_HANDLE
+    if h_process == 0u64 || (p_version == 0u64) != (cch_buffer == 0u32) {
+        return E_INVALIDARG
+    }
+    if state.destroyed || h_process != CURRENT_PROCESS_PSEUDO_HANDLE || !state.clr_runtime_bound {
+        return E_INVALIDARG
     }
     write_clr_wstr(p_version, cch_buffer, p_dw_length, CLR_VERSION_STRING)
+}
+
+/// `mscoree.dll!GetVersionFromProcess` (stateless).
+/// Without a bound `MediaExtraState` runtime, honestly returns `E_INVALIDARG`.
+pub fn get_version_from_process(
+    h_process: u64,
+    p_version: u64,
+    cch_buffer: u32,
+    _p_dw_length: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let _ = (h_process, p_version, cch_buffer)
+    E_INVALIDARG
 }
 
 /// `mscoree.dll!CorBindToRuntimeEx` -> `CLR_E_SHIM_RUNTIMELOAD`.

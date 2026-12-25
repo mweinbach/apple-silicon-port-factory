@@ -14,6 +14,23 @@ namespace win32_ucrt_io
 priv const TMP_MAX_S: u32 = 0x7FFF_FFFFu32
 priv const BASE36_CHARS: str = "0123456789abcdefghijklmnopqrstuvwxyz"
 
+/// Prefer `TEB.ClientId.UniqueProcess` (`0x40`) so temp names agree with
+/// `kernel32!GetCurrentProcessId()`, falling back to `UcrtIoHost.process_id()`.
+priv fn current_pid() -> u32 needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    let teb = win32_rt_base.tls_get_teb()
+    if teb != 0u64 {
+        if checked_add64(teb, win32_abi_core.TEB_CLIENT_ID_PROCESS) is .Some(slot) {
+            if rd_u64(slot) is .Some(raw_pid) {
+                let lo = (raw_pid & 0xFFFF_FFFFu64).to_u32()
+                if lo != 0u32 {
+                    return lo
+                }
+            }
+        }
+    }
+    UcrtIoHost.process_id()
+}
+
 priv fn reject_temp(
     mut crt: win32_crt.CrtState, secure: bool,
 ) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
@@ -53,7 +70,7 @@ priv fn make_temp(
         }
         k += 1u64
     }
-    let pid = UcrtIoHost.process_id()
+    let pid = current_pid()
     let i: u64 = 5u64
     while i >= 1u64 {
         wr_unit(tail, i, wide, '0' + (pid % 10u32).to_u8())
@@ -191,7 +208,7 @@ priv fn tmpnam_write(
     let prefixes: [str; 4] = ["s", "u", "v", "x"]
     let stem = dir
     stem.push(prefixes[idx])
-    push_radix_str(mut stem, UcrtIoHost.process_id(), 36u32)
+    push_radix_str(mut stem, current_pid(), 36u32)
     stem.push(".")
     let cur = state.tmpnam_counters[idx]
     let (res, next_c) = probe_unused_name(mut crt, stem, mut cur, 36u32, capacity, wide)

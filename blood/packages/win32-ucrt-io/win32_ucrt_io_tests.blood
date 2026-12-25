@@ -1232,3 +1232,56 @@ test "win32_ucrt_io scanf lookahead conio and temp" {
         }
     }
 }
+
+test "win32_ucrt_io temp uses TEB.ClientId.UniqueProcess when set" {
+    provide { port_guest_mem.GuestMemSys } {
+        let prev_teb = win32_rt_base.tls_get_teb()
+        defer win32_rt_base.tls_set_teb(prev_teb)
+        provide { win32_crt.CrtAllocator.GuestHeap, win32_crt.CrtStdio.Buffered, win32_crt.CrtCallbackRunner.Unavailable, x86_eh.GuestDispatch.Unavailable } {
+        let mh = MockHost.new()
+        let mh_ref = mh.share()
+        defer mh.close()
+        provide { MockIoHost(move mh_ref) } {
+            let st = UcrtIoState.new()?
+            defer st.destroy()
+            let crt = win32_crt.CrtState.default_state()?
+            defer crt.destroy()
+            let mem = test_alloc(4096u64)
+            defer test_free(mem, 4096u64)
+
+            let teb = mem + 1u64
+            port_guest_mem.GuestMemSys.zero(teb, 128u64)
+            // 0x1000 = 4096 = "35s" in base 36, overriding MockIoHost.process_id() (42).
+            port_guest_mem.GuestMemSys.wr_u64(teb + win32_abi_core.TEB_CLIENT_ID_PROCESS, 0x1000u64)
+            win32_rt_base.tls_set_teb(teb)
+
+            // tmpnam_s (narrow) and collision skip.
+            let tbuf = mem + 257u64
+            assert ucrt_tmpnam_s(mut st, mut crt, tbuf, L_TMPNAM, false) == 0
+            assert get_cstr(tbuf) == "C:\\Temp\\u35s.0"
+            mh.add_attr("C:\\Temp\\u35s.1", 0x20u32)
+            assert ucrt_tmpnam_s(mut st, mut crt, tbuf, L_TMPNAM, false) == 0
+            assert get_cstr(tbuf) == "C:\\Temp\\u35s.2"
+
+            // _wtmpnam_s (wide, unaligned +1) and ERANGE.
+            let wbuf = mem + 513u64
+            assert ucrt_tmpnam_s(mut st, mut crt, wbuf, 4u64, true) == win32_crt.ERANGE
+            assert ucrt_tmpnam_s(mut st, mut crt, wbuf, L_TMPNAM, true) == 0
+            assert (try win32_rt_base.read_wstr_u16(wbuf, L_TMPNAM)).ok() == .Some("C:\\Temp\\x35s.0")
+
+            // _mktemp_s uses 5-digit decimal TEB PID (04096).
+            let pat = mem + 1025u64
+            put_cstr(pat, "C:\\Temp\\pXXXXXX")
+            mh.add_attr("C:\\Temp\\pa04096", 0x20u32)
+            assert ucrt_mktemp_s(mut crt, pat, 32u64, false) == 0
+            assert get_cstr(pat) == "C:\\Temp\\pb04096"
+
+            // Null TEB falls back to UcrtIoHost.process_id() (42).
+            win32_rt_base.tls_set_teb(0u64)
+            put_cstr(pat, "C:\\Temp\\qXXXXXX")
+            assert ucrt_mktemp_s(mut crt, pat, 32u64, false) == 0
+            assert get_cstr(pat) == "C:\\Temp\\qa00042"
+        }
+        }
+    }
+}

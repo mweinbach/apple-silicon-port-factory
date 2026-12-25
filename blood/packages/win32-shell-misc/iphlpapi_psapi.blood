@@ -47,6 +47,7 @@ pub const IP_DAD_STATE_PREFERRED: u32 = 4
 
 pub const MIB_IPADDR_PRIMARY: u16 = 0x0001
 pub const BROADCAST_NODETYPE: u32 = 1
+pub const HYBRID_NODETYPE: u32 = 8
 
 /// Exact Win64 `sizeof(IP_ADAPTER_ADDRESSES_LH)` (`0x1C0`).
 pub const IP_ADAPTER_ADDRESSES_SIZE: u64 = 448
@@ -610,9 +611,26 @@ pub fn get_best_interface_ex(
         pick_best_v4_interface(state.config.adapters.view_of(), (addr & 0xFFu32).to_u8())
     } else if fam == AF_INET6 {
         if !checked_va_span(dest_addr_va, SOCKADDR_IN6_SIZE) { return ERROR_INVALID_PARAMETER }
-        let v6: [u8; 16] = [0u8; 16]
-        if !guest_read_exact(dest_addr_va + 8, mut v6) { return ERROR_INVALID_PARAMETER }
-        pick_best_v6_interface(state.config.adapters.view_of(), v6)
+        let .Some(scope_id) = guest_read_u32(dest_addr_va + 24) else { return ERROR_INVALID_PARAMETER }
+        if scope_id != 0u32 {
+            let adapters = state.config.adapters.view_of()
+            let matched: Option<u32> = .None
+            for i in 0..adapters.len() {
+                let a = adapters[i]
+                if a.has_ipv6 && a.if_index == scope_id {
+                    matched = .Some(a.if_index)
+                    break
+                }
+            }
+            if matched.is_none() {
+                return ERROR_INVALID_PARAMETER
+            }
+            matched
+        } else {
+            let v6: [u8; 16] = [0u8; 16]
+            if !guest_read_exact(dest_addr_va + 8, mut v6) { return ERROR_INVALID_PARAMETER }
+            pick_best_v6_interface(state.config.adapters.view_of(), v6)
+        }
     } else {
         return ERROR_INVALID_PARAMETER
     }
@@ -641,16 +659,21 @@ pub fn get_network_params(
         let _ = guest_write_u32(out_buf_len_va, low_u32(FIXED_INFO_SIZE))
         return ERROR_BUFFER_OVERFLOW
     }
+    if !checked_va_span(fixed_info_va, FIXED_INFO_SIZE) {
+        return ERROR_INVALID_PARAMETER
+    }
     let buf: [u8; 600] = [0u8; 600]
     let _ = write_fixed_cstr(mut buf, 0, 132, state.config.computer_name)
     let _ = write_fixed_cstr(mut buf, 132, 132, "")
+    put_u64(mut buf, 264, fixed_info_va + 272)
     let _ = write_fixed_cstr(mut buf, 280, 16, "127.0.0.1")
     let _ = write_fixed_cstr(mut buf, 296, 16, "255.0.0.0")
-    put_u32(mut buf, 320, BROADCAST_NODETYPE)
+    put_u32(mut buf, 320, HYBRID_NODETYPE)
     put_u32(mut buf, 592, 0u32) // EnableDns
     if !guest_write_exact(fixed_info_va, buf) {
         return ERROR_INVALID_PARAMETER
     }
+    let _ = guest_write_u32(out_buf_len_va, low_u32(FIXED_INFO_SIZE))
     ERROR_SUCCESS
 }
 

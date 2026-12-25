@@ -1,0 +1,366 @@
+/// Clean-room MIT/Apache-2.0 behavioral regression tests for `win32_net`:
+/// - `WinHttpCrackUrl` Latin-1 decode-before-split (`ICU_DECODE`, `ICU_REJECT_USERPWD`).
+/// - `InternetCreateUrlA` counted-field early-NUL sizing and visible-only copy.
+/// - `InternetCreateUrlW` byte-count short-buffer sizing.
+/// - `InternetCrackUrl` copy-mode `file:///` Windows path conversion, gopher port `0`,
+///   and omitted `extra_info` merge.
+/// - Per-thread `InternetGetLastResponseInfo{A,W}` code-only vs text entries.
+/// - `InternetCheckConnection{A,W}` `ERROR_NOT_CONNECTED` and `InternetConnect{A,W}`
+///   honest `ERROR_NOT_SUPPORTED` for FTP/Gopher.
+/// - `WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET` (`114`) and `WINHTTP_QUERY_UPGRADE` (`64`).
+///
+/// Reuses `alloc_scratch`, `put_a`, `put_w`, `get_a`, `get_w`, and `last_err`
+/// from `win32_net_tests.blood` in the same namespace. Zero real network I/O.
+namespace win32_net
+
+test "WinHttpCrackUrl decodes Latin-1 escapes before splitting delimiters" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok((base, len)) = (try alloc_scratch()) else { assert false; return }
+        defer { let _ = (try port_guest_mem.vm_free(base, len)).is_ok() }
+
+        let url_va = base + 1
+        let comp_va = base + 0x201
+        let host_va = base + 0x401
+        let path_va = base + 0x501
+        let extra_va = base + 0x601
+
+        port_guest_mem.GuestMemSys.zero(comp_va, URL_COMPONENTS_SIZE)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_STRUCT_SIZE, URL_COMPONENTS_SIZE.to_u32())
+        port_guest_mem.GuestMemSys.wr_u64(comp_va + URL_COMP_OFF_HOST, host_va)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_HOST_LEN, 32)
+        port_guest_mem.GuestMemSys.wr_u64(comp_va + URL_COMP_OFF_PATH, path_va)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_PATH_LEN, 64)
+        port_guest_mem.GuestMemSys.wr_u64(comp_va + URL_COMP_OFF_EXTRA, extra_va)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_EXTRA_LEN, 32)
+
+        // `%40` decodes to `@` and triggers `ICU_REJECT_USERPWD` without touching `host`.
+        port_guest_mem.GuestMemSys.wr_u16(host_va, 0xA5A5u16)
+        put_w(url_va, "https://name%40host.invalid/p")
+        assert winhttp_crack_url(url_va, 0, ICU_REJECT_USERPWD | ICU_DECODE, comp_va) == BOOL_FALSE
+        assert last_err() == ERROR_WINHTTP_INVALID_URL
+        assert port_guest_mem.GuestMemSys.rd_u16(host_va) == 0xA5A5u16
+
+        // Empty userinfo `@` is also rejected under `ICU_REJECT_USERPWD`.
+        put_w(url_va, "https://%40host.invalid/p")
+        assert winhttp_crack_url(url_va, 0, ICU_REJECT_USERPWD | ICU_DECODE, comp_va) == BOOL_FALSE
+        assert last_err() == ERROR_WINHTTP_INVALID_URL
+
+        // `%68` -> `h`, `%C3%A9` -> U+00C3 U+00A9 (two WCHARs), `%3F` -> `?` starts extra_info.
+        put_w(url_va, "HTTPS://%68ost.invalid/%C3%A9%3Fq=1")
+        assert winhttp_crack_url(url_va, 0, ICU_DECODE, comp_va) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(comp_va + URL_COMP_OFF_NSCHEME) == INTERNET_SCHEME_HTTPS.cast_unsigned()
+        assert port_guest_mem.GuestMemSys.rd_u16(comp_va + URL_COMP_OFF_NPORT) == 443u16
+        assert (try get_w(host_va)).ok() == .Some("host.invalid")
+        assert port_guest_mem.GuestMemSys.rd_u32(comp_va + URL_COMP_OFF_HOST_LEN) == 12u32
+        assert port_guest_mem.GuestMemSys.rd_u32(comp_va + URL_COMP_OFF_PATH_LEN) == 3u32
+        assert port_guest_mem.GuestMemSys.rd_u16(path_va) == 0x002Fu16
+        assert port_guest_mem.GuestMemSys.rd_u16(path_va + 2) == 0x00C3u16
+        assert port_guest_mem.GuestMemSys.rd_u16(path_va + 4) == 0x00A9u16
+        assert port_guest_mem.GuestMemSys.rd_u16(path_va + 6) == 0u16
+        assert (try get_w(extra_va)).ok() == .Some("?q=1")
+        assert port_guest_mem.GuestMemSys.rd_u32(comp_va + URL_COMP_OFF_EXTRA_LEN) == 4u32
+
+        // Round-trip back through WinHttpCreateUrl.
+        let out_va = base + 0x801
+        let cnt_va = base + 0xA01
+        port_guest_mem.GuestMemSys.wr_u32(cnt_va, 0u32)
+        assert winhttp_create_url(comp_va, 0, 0, cnt_va) == BOOL_FALSE
+        assert last_err() == ERROR_INSUFFICIENT_BUFFER
+        let needed = port_guest_mem.GuestMemSys.rd_u32(cnt_va)
+        assert needed == 28u32
+        assert winhttp_create_url(comp_va, 0, out_va, cnt_va) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(cnt_va) == 27u32
+        assert (try get_w(out_va)).ok() == .Some("https://host.invalid/\u{00C3}\u{00A9}?q=1")
+    }
+}
+
+test "InternetCreateUrlA early-NUL counted sizing and InternetCrackUrl file/gopher/extra rules" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok((base, len)) = (try alloc_scratch()) else { assert false; return }
+        defer { let _ = (try port_guest_mem.vm_free(base, len)).is_ok() }
+
+        let counted_va = base + 1
+        let comp_va = base + 0x101
+        let empty_va = base + 0x201
+        let out_va = base + 0x301
+        let sz_va = base + 0x401
+        let link = "FtP://guest:tag@archive.invalid:2121/a?x#end"
+        let link_len = link.len().to_u32() // 44
+        put_a(counted_va, "FtP://guest:tag@archive.invalid:2121/a?x#endignore")
+        put_a(empty_va, "")
+
+        port_guest_mem.GuestMemSys.zero(comp_va, URL_COMPONENTS_SIZE)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_STRUCT_SIZE, URL_COMPONENTS_SIZE.to_u32())
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_SCHEME_LEN, 1)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_HOST_LEN, 1)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_USER_LEN, 1)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_PASSWORD_LEN, 1)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_PATH_LEN, 1)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_EXTRA_LEN, 1)
+        assert internet_crack_url_a(counted_va, link_len, 0, comp_va) == BOOL_TRUE
+
+        port_guest_mem.GuestMemSys.wr_u32(sz_va, 80u32)
+        assert internet_create_url_a(comp_va, 0, out_va, sz_va) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(sz_va) == link_len
+        assert (try get_a(out_va)).ok() == .Some(link)
+
+        // Replace password pointer with empty NUL string while keeping dwPasswordLength = 3.
+        port_guest_mem.GuestMemSys.wr_u64(comp_va + URL_COMP_OFF_PASSWORD, empty_va)
+        port_guest_mem.GuestMemSys.fill(out_va, '#', 80)
+        assert internet_create_url_a(comp_va, 0, out_va, sz_va) == BOOL_FALSE
+        assert last_err() == ERROR_INSUFFICIENT_BUFFER
+        assert port_guest_mem.GuestMemSys.rd_u32(sz_va) == link_len + 1u32
+        assert port_guest_mem.GuestMemSys.rd_u8(out_va) == '#'
+        assert port_guest_mem.GuestMemSys.rd_u8(out_va + link_len.to_u64()) == '#'
+
+        assert internet_create_url_a(comp_va, 0, out_va, sz_va) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(sz_va) == link_len
+        assert (try get_a(out_va)).ok() == .Some("FtP://guest:")
+        assert port_guest_mem.GuestMemSys.rd_u8(out_va + 13) == '#'
+
+        // Also replace username with empty NUL string while keeping dwUserNameLength = 5.
+        port_guest_mem.GuestMemSys.wr_u64(comp_va + URL_COMP_OFF_USER, empty_va)
+        port_guest_mem.GuestMemSys.wr_u32(sz_va, 80u32)
+        port_guest_mem.GuestMemSys.fill(out_va, '#', 80)
+        assert internet_create_url_a(comp_va, 0, out_va, sz_va) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(sz_va) == link_len
+        assert (try get_a(out_va)).ok() == .Some("FtP://")
+        assert port_guest_mem.GuestMemSys.rd_u8(out_va + 7) == '#'
+
+        // file:/// pointer mode keeps raw slice; copy mode converts to Windows path.
+        let file_va = base + 0x501
+        put_w(file_va, "file:///C:/A%20B/..#id")
+        port_guest_mem.GuestMemSys.zero(comp_va, URL_COMPONENTS_SIZE)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_STRUCT_SIZE, URL_COMPONENTS_SIZE.to_u32())
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_HOST_LEN, 1)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_PATH_LEN, 1)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_EXTRA_LEN, 1)
+        assert internet_crack_url_w(file_va, 0, 0, comp_va) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(comp_va + URL_COMP_OFF_NSCHEME) == WININET_SCHEME_FILE.cast_unsigned()
+        assert port_guest_mem.GuestMemSys.rd_u64(comp_va + URL_COMP_OFF_HOST) == 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(comp_va + URL_COMP_OFF_PATH) == file_va + 7 * 2
+        assert port_guest_mem.GuestMemSys.rd_u32(comp_va + URL_COMP_OFF_PATH_LEN) == 12u32
+        assert port_guest_mem.GuestMemSys.rd_u64(comp_va + URL_COMP_OFF_EXTRA) == file_va + 19 * 2
+        assert port_guest_mem.GuestMemSys.rd_u32(comp_va + URL_COMP_OFF_EXTRA_LEN) == 3u32
+
+        let wp_va = base + 0x701
+        let we_va = base + 0x801
+        port_guest_mem.GuestMemSys.wr_u64(comp_va + URL_COMP_OFF_PATH, wp_va)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_PATH_LEN, 64)
+        port_guest_mem.GuestMemSys.wr_u64(comp_va + URL_COMP_OFF_EXTRA, we_va)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_EXTRA_LEN, 8)
+        assert internet_crack_url_w(file_va, 0, 0, comp_va) == BOOL_TRUE
+        assert (try get_w(wp_va)).ok() == .Some("C:\\A B\\..\\")
+        assert port_guest_mem.GuestMemSys.rd_u32(comp_va + URL_COMP_OFF_PATH_LEN) == 10u32
+        assert (try get_w(we_va)).ok() == .Some("#id")
+
+        // Gopher default port is 0 in WinINet InternetCrackUrl.
+        let gopher_va = base + 0x901
+        put_a(gopher_va, "gopher://list.invalid/item")
+        port_guest_mem.GuestMemSys.zero(comp_va, URL_COMPONENTS_SIZE)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_STRUCT_SIZE, URL_COMPONENTS_SIZE.to_u32())
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_HOST_LEN, 1)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_PATH_LEN, 1)
+        assert internet_crack_url_a(gopher_va, 0, 0, comp_va) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(comp_va + URL_COMP_OFF_NSCHEME) == WININET_SCHEME_GOPHER.cast_unsigned()
+        assert port_guest_mem.GuestMemSys.rd_u16(comp_va + URL_COMP_OFF_NPORT) == 0u16
+
+        // Omitted extra_info is merged into path.
+        let ftp_va = base + 0x981
+        put_a(ftp_va, "ftp://host.invalid/a%20b?x")
+        port_guest_mem.GuestMemSys.zero(comp_va, URL_COMPONENTS_SIZE)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_STRUCT_SIZE, URL_COMPONENTS_SIZE.to_u32())
+        port_guest_mem.GuestMemSys.wr_u64(comp_va + URL_COMP_OFF_PATH, out_va)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_PATH_LEN, 6)
+        port_guest_mem.GuestMemSys.fill(out_va, '#', 16)
+        assert internet_crack_url_a(ftp_va, 0, ICU_DECODE, comp_va) == BOOL_FALSE
+        assert last_err() == ERROR_INSUFFICIENT_BUFFER && port_guest_mem.GuestMemSys.rd_u8(out_va) == '#'
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_PATH_LEN, 7)
+        assert internet_crack_url_a(ftp_va, 0, ICU_DECODE, comp_va) == BOOL_TRUE
+        assert (try get_a(out_va)).ok() == .Some("/a b?x")
+        assert port_guest_mem.GuestMemSys.rd_u16(comp_va + URL_COMP_OFF_NPORT) == 21u16
+    }
+}
+
+test "InternetCreateUrlW byte sizing and per-thread InternetGetLastResponseInfo semantics" {
+    provide { port_guest_mem.GuestMemSys, HttpTransport.Offline, DnsResolver.Offline } {
+        let prev_teb = win32_rt_base.tls_get_teb()
+        defer win32_rt_base.tls_set_teb(prev_teb)
+        let .Ok((base, len)) = (try alloc_scratch()) else { assert false; return }
+        defer { let _ = (try port_guest_mem.vm_free(base, len)).is_ok() }
+
+        let teb = base + 0x10
+        port_guest_mem.GuestMemSys.zero(teb, 128)
+        port_guest_mem.GuestMemSys.wr_u64(teb + win32_abi_core.TEB_CLIENT_ID_THREAD, 101u64)
+        win32_rt_base.tls_set_teb(teb)
+
+        let state = NetState.new()
+        defer state.destroy()
+
+        let comp_va = base + 0x101
+        let host_va = base + 0x201
+        let sz_va = base + 0x281
+        let err_va = base + 0x291
+        let txt_va = base + 0x2A0
+        let wtxt_va = base + 0x2B0
+        let out_va = base + 0x301
+        put_w(host_va, "test.invalid")
+        port_guest_mem.GuestMemSys.zero(comp_va, URL_COMPONENTS_SIZE)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_STRUCT_SIZE, URL_COMPONENTS_SIZE.to_u32())
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_NSCHEME, WININET_SCHEME_HTTP.cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u64(comp_va + URL_COMP_OFF_HOST, host_va)
+
+        // Short buffer returns byte count `(19 + 1) * 2 = 40` and updates thread response slot.
+        port_guest_mem.GuestMemSys.wr_u32(sz_va, 0u32)
+        assert dispatch_net(mut state, "InternetCreateUrlW", comp_va, 0, 0, sz_va, 0) == .Some(0u64)
+        assert last_err() == ERROR_INSUFFICIENT_BUFFER
+        assert port_guest_mem.GuestMemSys.rd_u32(sz_va) == 40u32
+
+        // Success returns WCHAR count excluding NUL (`19`).
+        assert dispatch_net(mut state, "InternetCreateUrlW", comp_va, 0, out_va, sz_va, 0) == .Some(1u64)
+        assert port_guest_mem.GuestMemSys.rd_u32(sz_va) == 19u32
+        assert (try get_w(out_va)).ok() == .Some("http://test.invalid")
+
+        // Narrow read with code-only slot clears byte 0, sets size = 0, preserves trailing bytes.
+        port_guest_mem.GuestMemSys.wr_u8(txt_va, 1u8)
+        port_guest_mem.GuestMemSys.wr_u8(txt_va + 1, 2u8)
+        port_guest_mem.GuestMemSys.wr_u32(sz_va, 4u32)
+        port_guest_mem.GuestMemSys.wr_u32(err_va, 98u32)
+        assert internet_get_last_response_info_a(state, err_va, txt_va, sz_va) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(err_va) == ERROR_INSUFFICIENT_BUFFER
+        assert port_guest_mem.GuestMemSys.rd_u32(sz_va) == 0u32
+        assert port_guest_mem.GuestMemSys.rd_u8(txt_va) == 0u8
+        assert port_guest_mem.GuestMemSys.rd_u8(txt_va + 1) == 2u8
+
+        // Another thread sees an unpopulated slot `(0, 0)`.
+        port_guest_mem.GuestMemSys.wr_u64(teb + win32_abi_core.TEB_CLIENT_ID_THREAD, 202u64)
+        port_guest_mem.GuestMemSys.wr_u32(err_va, 77u32)
+        port_guest_mem.GuestMemSys.wr_u32(sz_va, 77u32)
+        assert internet_get_last_response_info_a(state, err_va, 0, sz_va) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(err_va) == 0u32
+        assert port_guest_mem.GuestMemSys.rd_u32(sz_va) == 0u32
+        port_guest_mem.GuestMemSys.wr_u64(teb + win32_abi_core.TEB_CLIENT_ID_THREAD, 101u64)
+
+        // Wide NULL-buffer probe on code-only slot returns ERROR_INSUFFICIENT_BUFFER, size = 0, keeps `*err`.
+        state.set_thread_response_info(ERROR_INVALID_PARAMETER, .None)
+        port_guest_mem.GuestMemSys.wr_u32(err_va, 123u32)
+        port_guest_mem.GuestMemSys.wr_u32(sz_va, 9u32)
+        assert internet_get_last_response_info_w(state, err_va, 0, sz_va) == BOOL_FALSE
+        assert last_err() == ERROR_INSUFFICIENT_BUFFER
+        assert port_guest_mem.GuestMemSys.rd_u32(sz_va) == 0u32
+        assert port_guest_mem.GuestMemSys.rd_u32(err_va) == 123u32
+
+        // Wide non-NULL empty code-only read writes NUL at unaligned +1 and returns size = 1.
+        port_guest_mem.GuestMemSys.wr_u8(wtxt_va, 1u8)
+        port_guest_mem.GuestMemSys.wr_u8(wtxt_va + 1, 2u8)
+        port_guest_mem.GuestMemSys.wr_u8(wtxt_va + 2, 3u8)
+        port_guest_mem.GuestMemSys.wr_u8(wtxt_va + 3, 4u8)
+        port_guest_mem.GuestMemSys.wr_u32(sz_va, 1u32)
+        assert internet_get_last_response_info_w(state, err_va, wtxt_va + 1, sz_va) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(err_va) == ERROR_INVALID_PARAMETER
+        assert port_guest_mem.GuestMemSys.rd_u32(sz_va) == 1u32
+        assert port_guest_mem.GuestMemSys.rd_u8(wtxt_va) == 1u8
+        assert port_guest_mem.GuestMemSys.rd_u8(wtxt_va + 1) == 0u8
+        assert port_guest_mem.GuestMemSys.rd_u8(wtxt_va + 2) == 0u8
+        assert port_guest_mem.GuestMemSys.rd_u8(wtxt_va + 3) == 4u8
+
+        // InternetOpenA clears slot to 0; InternetReadFile(NULL) sets ERROR_INVALID_HANDLE;
+        // invalid InternetGetLastResponseInfoA arguments leave slot intact.
+        let sess = internet_open_a(mut state, 0, INTERNET_OPEN_TYPE_DIRECT, 0, 0, 0)
+        assert sess != 0u64
+        assert internet_get_last_response_info_a(state, err_va, txt_va, sz_va) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(err_va) == 0u32 && port_guest_mem.GuestMemSys.rd_u32(sz_va) == 0u32
+        assert internet_read_file(mut state, 0, txt_va, 1, sz_va) == BOOL_FALSE
+        assert last_err() == ERROR_INVALID_HANDLE
+        assert internet_get_last_response_info_a(state, 0, txt_va, sz_va) == BOOL_FALSE
+        assert internet_get_last_response_info_a(state, err_va, txt_va, 0) == BOOL_FALSE
+        port_guest_mem.GuestMemSys.wr_u32(sz_va, 4u32)
+        assert internet_get_last_response_info_a(state, err_va, txt_va, sz_va) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(err_va) == ERROR_INVALID_HANDLE
+        assert internet_close_handle(mut state, sess) == BOOL_TRUE
+    }
+}
+
+test "InternetCheckConnection, FTP/Gopher rejection, and WinHTTP WebSocket upgrade staging" {
+    provide { port_guest_mem.GuestMemSys, HttpTransport.Offline, DnsResolver.Offline } {
+        let .Ok((base, len)) = (try alloc_scratch()) else { assert false; return }
+        defer { let _ = (try port_guest_mem.vm_free(base, len)).is_ok() }
+
+        let state = NetState.new()
+        defer state.destroy()
+
+        let url_w = base + 1
+        let host_a = base + 0x101
+        let host_w = base + 0x141
+        let path_w = base + 0x181
+        let val_w = base + 0x201
+        let len_va = base + 0x301
+        put_w(url_w, "https://offline.invalid/")
+        put_a(host_a, "127.0.0.1")
+        put_w(host_w, "127.0.0.1")
+        put_w(path_w, "/ws")
+
+        // Offline/failed InternetCheckConnection returns ERROR_NOT_CONNECTED (2250).
+        assert internet_check_connection_w(state, url_w, FLAG_ICC_FORCE_CONNECTION, 0) == BOOL_FALSE
+        assert last_err() == ERROR_NOT_CONNECTED
+        assert internet_check_connection_a(state, 0, FLAG_ICC_FORCE_CONNECTION, 0) == BOOL_FALSE
+        assert last_err() == ERROR_NOT_CONNECTED
+        state.set_connected(false, 0)
+        assert internet_check_connection_a(state, 0, 0, 0) == BOOL_FALSE
+        assert last_err() == ERROR_NOT_CONNECTED
+        state.set_connected(true, INTERNET_CONNECTION_LAN)
+
+        // FTP and Gopher honestly return ERROR_NOT_SUPPORTED.
+        let inet = internet_open_a(mut state, 0, INTERNET_OPEN_TYPE_DIRECT, 0, 0, 0)
+        assert inet != 0u64
+        assert internet_connect_a(mut state, inet, host_a, 0, 0, 0, INTERNET_SERVICE_FTP, 0, 0) == 0u64
+        assert last_err() == ERROR_NOT_SUPPORTED
+        assert internet_connect_w(mut state, inet, host_w, 0, 0, 0, INTERNET_SERVICE_GOPHER, 0, 0) == 0u64
+        assert last_err() == ERROR_NOT_SUPPORTED
+        assert internet_close_handle(mut state, inet) == BOOL_TRUE
+
+        // WinHTTP WebSocket upgrade staging.
+        let sess = winhttp_open(mut state, 0, WINHTTP_ACCESS_TYPE_NO_PROXY, 0, 0, 0)
+        let conn = winhttp_connect(mut state, sess, host_w, 80, 0)
+        let req = winhttp_open_request(mut state, conn, 0, path_w, 0, 0, 0, 0)
+        assert sess != 0u64 && conn != 0u64 && req != 0u64
+        assert winhttp_set_option(mut state, conn, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, 0, 0) == BOOL_FALSE
+        assert last_err() == ERROR_WINHTTP_INCORRECT_HANDLE_TYPE
+        assert winhttp_set_option(mut state, req, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, 0, 4) == BOOL_FALSE
+        assert last_err() == ERROR_INVALID_PARAMETER
+        assert winhttp_set_option(mut state, req, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, 0, 0) == BOOL_TRUE
+        assert winhttp_send_request(mut state, req, 0, 0, 0, 0, 1, 0) == BOOL_FALSE
+        assert last_err() == ERROR_INVALID_PARAMETER
+        assert winhttp_send_request(mut state, req, 0, 0, 0, 0, 0, 0) == BOOL_TRUE
+        // Re-sending or writing body fails honestly with ERROR_WINHTTP_INCORRECT_HANDLE_STATE.
+        assert winhttp_send_request(mut state, req, 0, 0, 0, 0, 0, 0) == BOOL_FALSE
+        assert last_err() == ERROR_WINHTTP_INCORRECT_HANDLE_STATE
+        assert winhttp_write_data(mut state, req, host_a, 1, len_va) == BOOL_FALSE
+        assert last_err() == ERROR_WINHTTP_INCORRECT_HANDLE_STATE
+        // ReceiveResponse reports honest ERROR_NOT_SUPPORTED (no raw RFC 6455 stream transport).
+        assert winhttp_receive_response(mut state, req, 0) == BOOL_FALSE
+        assert last_err() == ERROR_NOT_SUPPORTED
+        // Querying WINHTTP_QUERY_UPGRADE request header returns "websocket" (18 bytes UTF-16LE).
+        port_guest_mem.GuestMemSys.zero(val_w, 64)
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 64u32)
+        assert winhttp_query_headers(state, req, WINHTTP_QUERY_UPGRADE | WINHTTP_QUERY_FLAG_REQUEST_HEADERS, 0, val_w, len_va, 0) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(len_va) == 18u32
+        assert (try get_w(val_w)).ok() == .Some("websocket")
+        assert winhttp_close_handle(mut state, req) == BOOL_TRUE
+        assert winhttp_close_handle(mut state, conn) == BOOL_TRUE
+        assert winhttp_close_handle(mut state, sess) == BOOL_TRUE
+
+        // Non-loopback and TLS WebSocket upgrade requests return ERROR_NOT_SUPPORTED.
+        let remote_w = base + 0x401
+        put_w(remote_w, "example.invalid")
+        let s2 = winhttp_open(mut state, 0, WINHTTP_ACCESS_TYPE_NO_PROXY, 0, 0, 0)
+        let c2 = winhttp_connect(mut state, s2, remote_w, 80, 0)
+        let r2 = winhttp_open_request(mut state, c2, 0, path_w, 0, 0, 0, 0)
+        assert winhttp_set_option(mut state, r2, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, 0, 0) == BOOL_FALSE
+        assert last_err() == ERROR_NOT_SUPPORTED
+        let c3 = winhttp_connect(mut state, s2, host_w, 443, 0)
+        let r3 = winhttp_open_request(mut state, c3, 0, path_w, 0, 0, 0, WINHTTP_FLAG_SECURE)
+        assert winhttp_set_option(mut state, r3, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, 0, 0) == BOOL_FALSE
+        assert last_err() == ERROR_NOT_SUPPORTED
+    }
+}

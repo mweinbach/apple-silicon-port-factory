@@ -219,6 +219,70 @@ pub fn crt_flsbuf(ch: i32, stream: u64) -> i32 needs { CrtdllHostHook } {
     CrtdllHostHook.flsbuf(ch, stream) ?? EOF
 }
 
+priv const IOBUF_SIZE: u64 = 48u64
+priv const IOBUF_OFF_PTR: u64 = 0u64
+priv const IOBUF_OFF_CNT: u64 = 8u64
+priv const IOBUF_OFF_BASE: u64 = 16u64
+priv const IOBUF_OFF_FLAG: u64 = 24u64
+priv const IOBUF_OFF_CHARBUF: u64 = 32u64
+priv const IOBUF_OFF_BUFSIZ: u64 = 36u64
+priv const IOBUF_IONBF: u32 = 0x04u32
+
+priv fn sync_legacy_iobuf(stream: u64, fill_byte: Option<u8>) needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(stream, IOBUF_SIZE) {
+        return
+    }
+    guest_wr_u32(stream + IOBUF_OFF_CNT, 0u32)
+    let flag = guest_rd_u32(stream + IOBUF_OFF_FLAG) ?? 0u32
+    if (flag & IOBUF_IONBF) != 0u32 {
+        let local = stream + IOBUF_OFF_CHARBUF
+        guest_wr_u64(stream + IOBUF_OFF_BASE, local)
+        guest_wr_u32(stream + IOBUF_OFF_BUFSIZ, 2u32)
+        if fill_byte is .Some(b) {
+            guest_wr_u8(local, b)
+            guest_wr_u64(stream + IOBUF_OFF_PTR, local + 1u64)
+        } else {
+            guest_wr_u64(stream + IOBUF_OFF_PTR, local)
+        }
+    }
+}
+
+priv fn crt_filbuf_sync(stream: u64) -> i32 needs { port_guest_mem.GuestMemSys, CrtdllHostHook } {
+    if stream == 0u64 {
+        CrtdllHostHook.set_errno(EINVAL)
+        return EOF
+    }
+    let .Some(v) = CrtdllHostHook.filbuf(stream) else {
+        CrtdllHostHook.set_errno(EINVAL)
+        return EOF
+    }
+    if v >= 0i32 {
+        let b = (v.cast_unsigned() & 0xFFu32).to_u8()
+        sync_legacy_iobuf(stream, .Some(b))
+        b.to_u32().cast_signed()
+    } else {
+        sync_legacy_iobuf(stream, .None)
+        EOF
+    }
+}
+
+priv fn crt_flsbuf_sync(ch: i32, stream: u64) -> i32 needs { port_guest_mem.GuestMemSys, CrtdllHostHook } {
+    if stream == 0u64 {
+        CrtdllHostHook.set_errno(EINVAL)
+        return EOF
+    }
+    let .Some(v) = CrtdllHostHook.flsbuf(ch, stream) else {
+        CrtdllHostHook.set_errno(EINVAL)
+        return EOF
+    }
+    sync_legacy_iobuf(stream, .None)
+    if v >= 0i32 {
+        (v.cast_unsigned() & 0xFFu32).cast_signed()
+    } else {
+        EOF
+    }
+}
+
 pub fn crt_matherr() -> i32 {
     0i32
 }

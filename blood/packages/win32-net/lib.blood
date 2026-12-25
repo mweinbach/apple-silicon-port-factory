@@ -89,6 +89,7 @@ pub const ERROR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUF
 pub const ERROR_INVALID_NAME: u32 = win32_abi_core.ERROR_INVALID_NAME
 pub const ERROR_NO_UNICODE_TRANSLATION: u32 = win32_abi_core.ERROR_NO_UNICODE_TRANSLATION
 pub const ERROR_TIMEOUT: u32 = win32_abi_core.ERROR_TIMEOUT
+pub const ERROR_NOT_CONNECTED: u32 = 2250
 
 // ---------------------------------------------------------------------------
 // WinHTTP error codes (`winhttp.h`, `12000..=12190`)
@@ -490,6 +491,8 @@ priv struct NetObject {
     referrer: str
     flags: u32
     secure: bool
+    is_async: bool
+    upgrade_websocket: bool
     timeouts: HttpTimeouts
     redirect_policy: u32
     disable_redirects: bool
@@ -532,6 +535,8 @@ priv fn blank_net_object(family: NetFamily, kind: NetHandleKind, parent: u64) ->
         referrer: ""
         flags: 0
         secure: false
+        is_async: false
+        upgrade_websocket: false
         timeouts: HttpTimeouts.default_timeouts()
         redirect_policy: WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP
         disable_redirects: false
@@ -554,6 +559,14 @@ priv fn blank_net_object(family: NetFamily, kind: NetHandleKind, parent: u64) ->
     }
 }
 
+@derive(Eq, Show)
+priv struct LastResponseEntry {
+    code: u32
+    text: str
+    has_text: bool
+    seq: u64
+}
+
 /// Owned, global-free networking state backing `winhttp.dll`, `wininet.dll`,
 /// and `dnsapi.dll` for one guest instance.
 ///
@@ -571,6 +584,10 @@ pub struct NetState {
     pub connected_flags: u32
     priv last_response_error: u32
     priv last_response_text: str
+    priv has_default_response: bool
+    priv default_response_seq: u64
+    priv response_seq: u64
+    priv thread_responses: Map<u64, LastResponseEntry>
     /// Holds 0 or 1 lazily created `GuestHeap` instances for DNS record lists.
     priv dns_heap: Vec<win32_rt_base.GuestHeap>
     /// Live base VAs allocated on `dns_heap` by `DnsQuery_{A,W,UTF8}`.
@@ -587,6 +604,10 @@ pub fn NetState.new() -> NetState {
         connected_flags: INTERNET_CONNECTION_LAN
         last_response_error: 0
         last_response_text: ""
+        has_default_response: false
+        default_response_seq: 0
+        response_seq: 0
+        thread_responses: Map.new()
         dns_heap: Vec.new()
         dns_lists: Set.new()
         destroyed: false
@@ -601,8 +622,29 @@ pub fn NetState.set_connected(mut state: NetState, connected: bool, flags: u32) 
 
 /// Record extended server response information returned by `InternetGetLastResponseInfo{A,W}`.
 pub fn NetState.set_last_response_info(mut state: NetState, error_code: u32, text: str) {
+    state.response_seq += 1u64
     state.last_response_error = error_code
     state.last_response_text = text.clone()
+    state.has_default_response = true
+    state.default_response_seq = state.response_seq
+}
+
+/// Record per-thread WinINet response info (code-only when `text` is `.None`,
+/// or extended server reply text when `text` is `.Some`) without allocating any
+/// new `port_guest_mem` TLS slot.
+pub fn NetState.set_thread_response_info(
+    mut state: NetState,
+    error_code: u32,
+    text: Option<str>,
+) needs { port_guest_mem.GuestMemSys } {
+    let tid = net_current_tid()
+    state.response_seq += 1u64
+    let seq = state.response_seq
+    let entry = match text {
+        .Some(s) => LastResponseEntry { code: error_code, text: s.clone(), has_text: true, seq }
+        .None => LastResponseEntry { code: error_code, text: "", has_text: false, seq }
+    }
+    state.thread_responses.insert(tid, move entry)
 }
 
 /// Return the number of currently open `HINTERNET` handles.
@@ -646,6 +688,10 @@ pub fn NetState.destroy(mut state: NetState) needs { port_guest_mem.GuestMemSys 
     state.dns_lists.clear()
     state.last_response_error = 0
     state.last_response_text = ""
+    state.has_default_response = false
+    state.default_response_seq = 0
+    state.response_seq = 0
+    state.thread_responses.clear()
     if state.dns_heap.try_pop() is .Some(heap) {
         let _ = (try heap.destroy()).is_ok()
     }
@@ -716,6 +762,46 @@ priv fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
     win32_rt_base.tls_set_last_error(code)
 }
 
+priv fn net_current_tid() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let teb = win32_rt_base.tls_get_teb()
+    if teb != 0u64 {
+        if checked_add64(teb, win32_abi_core.TEB_CLIENT_ID_THREAD) is .Some(slot) {
+            if guest_rd_u64(slot) is .Some(teb_tid) {
+                let lo = teb_tid & LOW_U32_MASK
+                if lo != 0u64 && lo != LOW_U32_MASK {
+                    return lo
+                }
+            }
+        }
+    }
+    let tid = port_guest_mem.thr_self_id()
+    if tid == 0u64 || tid == std.u64.MAX { 1u64 } else { tid }
+}
+
+priv fn resolve_thread_response(state: NetState) -> Option<LastResponseEntry> needs { port_guest_mem.GuestMemSys } {
+    let tid = net_current_tid()
+    let thread_entry = match state.thread_responses.get_view(tid) {
+        .Some(e) => .Some(LastResponseEntry { code: e.code, text: e.text.clone(), has_text: e.has_text, seq: e.seq })
+        .None => .None
+    }
+    if state.has_default_response {
+        if thread_entry is .Some(te) && te.seq > state.default_response_seq {
+            return .Some(move te)
+        }
+        return .Some(LastResponseEntry {
+            code: state.last_response_error
+            text: state.last_response_text.clone()
+            has_text: true
+            seq: state.default_response_seq
+        })
+    }
+    thread_entry
+}
+
+priv fn record_last_error_response(mut state: NetState) needs { port_guest_mem.GuestMemSys } {
+    state.set_thread_response_info(win32_rt_base.tls_get_last_error(), .None)
+}
+
 priv fn fail_bool(code: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
     set_last_error(code)
     BOOL_FALSE
@@ -761,6 +847,12 @@ priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSy
 priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
     if !valid_guest_span(addr, 8) { return .None }
     .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+priv fn guest_wr_u8(addr: u64, val: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !valid_guest_span(addr, 1) { return false }
+    port_guest_mem.GuestMemSys.wr_u8(addr, val)
+    true
 }
 
 priv fn guest_wr_u16(addr: u64, val: u16) -> bool needs { port_guest_mem.GuestMemSys } {

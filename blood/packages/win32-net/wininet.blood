@@ -122,7 +122,10 @@ priv fn internet_open_impl(
     obj.proxy_bypass = proxy_bypass
     obj.flags = flags
     match alloc_hinternet(mut state, move obj) {
-        .Ok(h) => h
+        .Ok(h) => {
+            state.set_thread_response_info(0u32, .None)
+            h
+        }
         .Err(c) => fail_handle(c)
     }
 }
@@ -146,10 +149,10 @@ priv fn internet_connect_impl(
     if server_va == 0 {
         return fail_handle(ERROR_INVALID_PARAMETER)
     }
-    if service_type != INTERNET_SERVICE_HTTP
-        && service_type != INTERNET_SERVICE_FTP
-        && service_type != INTERNET_SERVICE_GOPHER
-    {
+    if service_type == INTERNET_SERVICE_FTP || service_type == INTERNET_SERVICE_GOPHER {
+        return fail_handle(ERROR_NOT_SUPPORTED)
+    }
+    if service_type != INTERNET_SERVICE_HTTP {
         return fail_handle(ERROR_INVALID_PARAMETER)
     }
     let server_name = match read_guest_zstr(server_va, wide, MAX_SHORT_STR_CHARS) {
@@ -215,7 +218,7 @@ priv fn internet_open_url_impl(
         .Ok(s) => s
         .Err(c) => return fail_handle(c)
     }
-    let (parts, _) = match (try crack_url_internal(url_str, 0, true)) {
+    let (parts, _) = match (try crack_url_internal(url_str, 0, true, false)) {
         .Ok(v) => v
         .Err(e) => return fail_handle(e.win32_code())
     }
@@ -387,21 +390,24 @@ priv fn internet_check_connection_impl(
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
     if !state.connected {
-        return fail_bool(ERROR_INTERNET_CANNOT_CONNECT)
+        return fail_bool(ERROR_NOT_CONNECTED)
     }
     if url_va == 0 {
-        return BOOL_TRUE
+        if flags == 0 {
+            return BOOL_TRUE
+        }
+        return fail_bool(ERROR_NOT_CONNECTED)
     }
     let url_str = match read_guest_zstr(url_va, wide, MAX_URL_CHARS) {
         .Ok(s) => s
-        .Err(c) => return fail_bool(c)
+        .Err(_) => return fail_bool(ERROR_INVALID_PARAMETER)
     }
-    let (parts, _) = match (try crack_url_internal(url_str, 0, true)) {
+    let (parts, _) = match (try crack_url_internal(url_str, 0, true, false)) {
         .Ok(v) => v
-        .Err(e) => return fail_bool(e.win32_code())
+        .Err(_) => return fail_bool(ERROR_NOT_CONNECTED)
     }
     if parts.scheme != INTERNET_SCHEME_HTTP && parts.scheme != INTERNET_SCHEME_HTTPS {
-        return fail_bool(ERROR_INTERNET_UNRECOGNIZED_SCHEME)
+        return fail_bool(ERROR_NOT_CONNECTED)
     }
     let probe = HttpRequest {
         method: "HEAD"
@@ -417,8 +423,22 @@ priv fn internet_check_connection_impl(
     }
     match (try HttpTransport.send(probe)) {
         .Ok(_) => BOOL_TRUE
-        .Err(e) => fail_bool(e.wininet_code())
+        .Err(_) => fail_bool(ERROR_NOT_CONNECTED)
     }
+}
+
+priv fn internet_check_connection_tracked(
+    mut state: NetState,
+    url_va: u64,
+    flags: u32,
+    reserved: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, HttpTransport } {
+    let ok = internet_check_connection_impl(state, url_va, flags, reserved, wide)
+    if ok == BOOL_FALSE && win32_rt_base.tls_get_last_error() == ERROR_NOT_CONNECTED {
+        state.set_thread_response_info(ERROR_NOT_CONNECTED, .None)
+    }
+    ok
 }
 
 priv fn internet_set_option_impl(
@@ -607,13 +627,41 @@ priv fn internet_get_last_response_info_impl(
     if out_error_va == 0 || len_va == 0 {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
-    if !guest_wr_u32(out_error_va, state.last_response_error) {
+    let .Some(entry) = resolve_thread_response(state) else {
+        if !guest_wr_u32(out_error_va, 0u32) || !guest_wr_u32(len_va, 0u32) {
+            return fail_bool(ERROR_INVALID_PARAMETER)
+        }
+        return BOOL_TRUE
+    }
+    if entry.has_text {
+        if !guest_wr_u32(out_error_va, entry.code) {
+            return fail_bool(ERROR_INVALID_PARAMETER)
+        }
+        return match write_guest_str_chars(buf_va, len_va, entry.text, wide) {
+            .Ok(_) => BOOL_TRUE
+            .Err(c) => fail_bool(c)
+        }
+    }
+    if buf_va == 0 {
+        let _ = guest_wr_u32(len_va, 0u32)
+        return fail_bool(ERROR_INSUFFICIENT_BUFFER)
+    }
+    let .Some(cap) = guest_rd_u32(len_va) else {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
-    match write_guest_str_chars(buf_va, len_va, state.last_response_text, wide) {
-        .Ok(_) => BOOL_TRUE
-        .Err(c) => fail_bool(c)
+    if !guest_wr_u32(out_error_va, entry.code) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
     }
+    if cap != 0u32 {
+        if wide {
+            let _ = guest_wr_u16(buf_va, 0u16)
+            let _ = guest_wr_u32(len_va, 1u32)
+        } else {
+            let _ = guest_wr_u8(buf_va, 0u8)
+            let _ = guest_wr_u32(len_va, 0u32)
+        }
+    }
+    BOOL_TRUE
 }
 
 // ---------------------------------------------------------------------------
@@ -882,7 +930,11 @@ pub fn internet_read_file(
     to_read: u32,
     out_read_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
-    read_data_shared(mut state, h_file, .WinInet, buf_va, to_read, out_read_va)
+    let ok = read_data_shared(mut state, h_file, .WinInet, buf_va, to_read, out_read_va)
+    if ok == BOOL_FALSE {
+        record_last_error_response(mut state)
+    }
+    ok
 }
 
 pub fn internet_write_file(

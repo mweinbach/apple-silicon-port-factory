@@ -879,6 +879,17 @@ priv fn concrt_alloc(
 }
 
 priv fn current_tid() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let teb = win32_rt_base.tls_get_teb()
+    if teb != 0u64 {
+        if checked_add64(teb, win32_abi_core.TEB_CLIENT_ID_THREAD) is .Some(slot) {
+            if guest_rd_u64(slot) is .Some(teb_tid) {
+                let lo = low_u32(teb_tid)
+                if lo != 0u32 && lo != std.u32.MAX {
+                    return teb_tid
+                }
+            }
+        }
+    }
     let tid = port_guest_mem.thr_self_id()
     if tid == 0u64 || tid == std.u64.MAX { 1u64 } else { tid }
 }

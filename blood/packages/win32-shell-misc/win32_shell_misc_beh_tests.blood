@@ -1,0 +1,80 @@
+/// Clean-room MIT/Apache-2.0 behavioral regression tests for `iphlpapi.dll`
+/// exports in `win32_shell_misc` (`GetNetworkParams` and `GetBestInterfaceEx`
+/// IPv6 scope-ID validation).
+///
+/// Reuses `alloc_test_region`, `free_test_region`, and `make_synthetic_eth`
+/// from `win32_shell_misc_tests.blood` in the same namespace.
+namespace win32_shell_misc
+
+test "GetNetworkParams writes CurrentDnsServer, HYBRID_NODETYPE, and output length" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_test_region(PAGE_MIN)
+        defer free_test_region(base, len)
+        let st = ShellMiscState.new(ShellMiscConfig.default_config())
+        defer st.destroy()
+
+        assert get_network_params(st, 0, 0) == ERROR_INVALID_PARAMETER
+        let sz_va = base + 0x11
+        assert guest_write_u32(sz_va, 0u32)
+        assert get_network_params(st, 0, sz_va) == ERROR_BUFFER_OVERFLOW
+        assert guest_read_u32(sz_va) == .Some(600u32)
+
+        // Wrap-around VA fails honestly without faulting.
+        assert guest_write_u32(sz_va, 600u32)
+        assert get_network_params(st, std.u64.MAX - 16u64, sz_va) == ERROR_INVALID_PARAMETER
+
+        // Oversized caller capacity is updated to exact `FIXED_INFO_SIZE` on success.
+        let np_va = base + 0x101
+        assert guest_write_u32(sz_va, 1024u32)
+        assert get_network_params(st, np_va, sz_va) == ERROR_SUCCESS
+        assert guest_read_u32(sz_va) == .Some(600u32)
+        assert guest_read_u64(np_va + 264) == .Some(np_va + 272)
+        assert guest_read_u32(np_va + 320) == .Some(HYBRID_NODETYPE)
+        assert guest_read_u32(np_va + 320) == .Some(8u32)
+        assert rd_u8_raw(np_va - 1) == SENTINEL
+        assert rd_u8_raw(np_va + 600) == SENTINEL
+    }
+}
+
+test "GetBestInterfaceEx validates non-zero IPv6 sin6_scope_id without clobbering output" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_test_region(PAGE_MIN)
+        defer free_test_region(base, len)
+        let cfg = ShellMiscConfig.default_config()
+        let eth = make_synthetic_eth()
+        eth.has_ipv6 = true
+        cfg.adapters.push(eth)
+        let v4_only = make_synthetic_eth()
+        v4_only.if_index = 9u32
+        v4_only.has_ipv6 = false
+        cfg.adapters.push(v4_only)
+        let st = ShellMiscState.new(move cfg)
+        defer st.destroy()
+
+        let sa6_va = base + 0x81
+        let best_va = base + 0xC1
+        assert guest_zero(sa6_va, SOCKADDR_IN6_SIZE)
+        assert guest_write_u16(sa6_va, AF_INET6.to_u16())
+        wr_u8_raw(sa6_va + 23, 1u8) // ::1
+        assert guest_write_u32(best_va, 0x5555u32)
+
+        // Zero scope_id resolves loopback `::1` -> index 1.
+        assert get_best_interface_ex(st, sa6_va, best_va) == ERROR_SUCCESS
+        assert guest_read_u32(best_va) == .Some(1u32)
+
+        // Matching non-zero scope_id selects that IPv6-capable adapter.
+        assert guest_write_u32(sa6_va + 24, 7u32)
+        assert get_best_interface_ex(st, sa6_va, best_va) == ERROR_SUCCESS
+        assert guest_read_u32(best_va) == .Some(7u32)
+
+        // Unknown scope_id returns ERROR_INVALID_PARAMETER and preserves `*best_idx_va`.
+        assert guest_write_u32(sa6_va + 24, 0xFFFF_FFFFu32)
+        assert get_best_interface_ex(st, sa6_va, best_va) == ERROR_INVALID_PARAMETER
+        assert guest_read_u32(best_va) == .Some(7u32)
+
+        // Scope_id referencing an IPv4-only adapter is also rejected.
+        assert guest_write_u32(sa6_va + 24, 9u32)
+        assert get_best_interface_ex(st, sa6_va, best_va) == ERROR_INVALID_PARAMETER
+        assert guest_read_u32(best_va) == .Some(7u32)
+    }
+}

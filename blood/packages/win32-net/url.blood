@@ -213,6 +213,7 @@ priv struct CrackedSpans {
     extra: ByteSpan
     port: u16
     has_explicit_port: bool
+    has_userinfo: bool
 }
 
 priv fn is_ascii_alpha(b: u8) -> bool {
@@ -261,6 +262,33 @@ priv fn percent_decode(s: str) -> str fails { UrlError } {
         i += 1
     }
     try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => fail .InvalidUrl }
+}
+
+/// Percent-decode `%XX` hex escapes by widening each byte directly to Unicode
+/// scalar `U+00XX` (UTF-8 encoded), preserving existing UTF-8 bytes verbatim.
+priv fn percent_decode_latin1(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '%' && i + 2 < n {
+            if hex_val(s.byte(i + 1)) is .Some(hi) && hex_val(s.byte(i + 2)) is .Some(lo) {
+                let val = (hi << 4) | lo
+                if val < 0x80u8 {
+                    out.push_byte(val)
+                } else {
+                    out.push_byte(0xC0u8 | (val >> 6))
+                    out.push_byte(0x80u8 | (val & 0x3Fu8))
+                }
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? s.clone()
 }
 
 priv fn should_escape_url_byte(b: u8, spaces_only: bool) -> bool {
@@ -335,6 +363,10 @@ priv fn parse_port_span(s: str, start: u64, end: u64) -> u16 fails { UrlError } 
 }
 
 priv fn parse_url_spans(url: str) -> CrackedSpans fails { UrlError } {
+    parse_url_spans_mode(url, false)?
+}
+
+priv fn parse_url_spans_mode(url: str, is_wininet: bool) -> CrackedSpans fails { UrlError } {
     let n = url.len()
     if n == 0 || n > MAX_URL_CHARS {
         fail .InvalidUrl
@@ -350,6 +382,7 @@ priv fn parse_url_spans(url: str) -> CrackedSpans fails { UrlError } {
         fail .InvalidUrl
     }
     let scheme_span = make_span(0, colon)
+    let is_file = is_wininet && eq_ascii_ci(str_sub(url, 0, colon), "file")
     let after_colon = colon + 1
     let has_authority = after_colon + 1 < n
         && url.byte(after_colon) == '/'
@@ -360,6 +393,7 @@ priv fn parse_url_spans(url: str) -> CrackedSpans fails { UrlError } {
     let host_span = empty_span()
     let port: u16 = 0
     let has_explicit_port = false
+    let has_userinfo = false
     let pos = after_colon
 
     if has_authority {
@@ -384,6 +418,7 @@ priv fn parse_url_spans(url: str) -> CrackedSpans fails { UrlError } {
         }
         let hostport_start = auth_start
         if at_pos < auth_end {
+            has_userinfo = true
             let ui_colon = at_pos
             for i in auth_start..at_pos {
                 if url.byte(i) == ':' {
@@ -400,7 +435,22 @@ priv fn parse_url_spans(url: str) -> CrackedSpans fails { UrlError } {
             hostport_start = at_pos + 1
         }
 
-        if hostport_start < auth_end {
+        let file_drive_as_path = false
+        if is_file && !has_userinfo && hostport_start < auth_end {
+            let cpos = auth_end
+            for i in hostport_start..auth_end {
+                if url.byte(i) == ':' {
+                    cpos = i
+                    break
+                }
+            }
+            if cpos - hostport_start <= 1u64 {
+                file_drive_as_path = true
+                pos = hostport_start
+            }
+        }
+
+        if !file_drive_as_path && hostport_start < auth_end {
             if url.byte(hostport_start) == '[' {
                 // IP-literal (e.g. `[::1]` or `[2001:db8::1]`), retaining brackets per RFC 3986 / WinHTTP.
                 let close: u64 = auth_end
@@ -473,6 +523,7 @@ priv fn parse_url_spans(url: str) -> CrackedSpans fails { UrlError } {
         extra: extra_span
         port
         has_explicit_port
+        has_userinfo
     }
 }
 
@@ -480,14 +531,20 @@ priv fn crack_url_internal(
     url: str,
     flags: u32,
     is_wininet: bool,
+    decode_before_split: bool,
 ) -> (UrlParts, CrackedSpans) fails { UrlError } {
     let want_escape = (flags & ICU_ESCAPE) != 0
     let want_decode = (flags & ICU_DECODE) != 0
     if want_escape && want_decode {
         fail .InvalidParameter
     }
-    let spans = parse_url_spans(url)?
-    let scheme_name = str_sub(url, spans.scheme.start, spans.scheme.end)
+    let work_url = if decode_before_split && want_decode {
+        percent_decode_latin1(url)
+    } else {
+        url.clone()
+    }
+    let spans = parse_url_spans_mode(work_url, is_wininet)?
+    let scheme_name = str_sub(work_url, spans.scheme.start, spans.scheme.end)
     let scheme = scheme_from_name(scheme_name)
     let is_file = eq_ascii_ci(scheme_name, "file")
 
@@ -499,28 +556,30 @@ priv fn crack_url_internal(
         fail .UnrecognizedScheme
     }
 
-    let has_authority = spans.scheme.end + 2 < url.len()
-        && url.byte(spans.scheme.end + 1) == '/'
-        && url.byte(spans.scheme.end + 2) == '/'
+    let has_authority = spans.scheme.end + 2 < work_url.len()
+        && work_url.byte(spans.scheme.end + 1) == '/'
+        && work_url.byte(spans.scheme.end + 2) == '/'
     if !is_file && (!has_authority || !spans.host.present) {
         fail .InvalidUrl
     }
 
-    let host = str_sub(url, spans.host.start, spans.host.end)
-    let user = str_sub(url, spans.user.start, spans.user.end)
-    let password = str_sub(url, spans.password.start, spans.password.end)
-    let path = str_sub(url, spans.path.start, spans.path.end)
-    let extra_info = str_sub(url, spans.extra.start, spans.extra.end)
+    let host = str_sub(work_url, spans.host.start, spans.host.end)
+    let user = str_sub(work_url, spans.user.start, spans.user.end)
+    let password = str_sub(work_url, spans.password.start, spans.password.end)
+    let path = str_sub(work_url, spans.path.start, spans.path.end)
+    let extra_info = str_sub(work_url, spans.extra.start, spans.extra.end)
 
-    if (flags & ICU_REJECT_USERPWD) != 0 && (!user.is_empty() || !password.is_empty()) {
+    if (flags & ICU_REJECT_USERPWD) != 0 && (spans.has_userinfo || !user.is_empty() || !password.is_empty()) {
         fail .InvalidUrl
     }
 
-    if want_decode {
+    if want_decode && !decode_before_split {
         user = percent_decode(user)?
         password = percent_decode(password)?
         host = percent_decode(host)?
-        path = percent_decode(path)?
+        if !(is_wininet && is_file) {
+            path = percent_decode(path)?
+        }
         extra_info = percent_decode(extra_info)?
     } else if want_escape {
         let enc_pct = (flags & ICU_ENCODE_PERCENT) != 0
@@ -531,6 +590,8 @@ priv fn crack_url_internal(
 
     let port = if spans.has_explicit_port {
         spans.port
+    } else if is_wininet && eq_ascii_ci(scheme_name, "gopher") {
+        0u16
     } else {
         default_port_for_name(scheme_name)
     }
@@ -552,7 +613,7 @@ priv fn crack_url_internal(
 /// Supports `ICU_ESCAPE`, `ICU_DECODE`, `ICU_REJECT_USERPWD`, IPv6 literals
 /// such as `[::1]:8443`, userinfo, and multibyte UTF-8 paths/queries.
 pub fn crack_url(url: str, flags: u32) -> UrlParts fails { UrlError } {
-    let (parts, _) = crack_url_internal(url, flags, false)?
+    let (parts, _) = crack_url_internal(url, flags, false, false)?
     parts
 }
 
@@ -817,9 +878,32 @@ priv fn crack_url_guest(
         .Ok(s) => s
         .Err(c) => return fail_bool(c)
     }
-    let (parts, spans) = match (try crack_url_internal(url_str, flags, is_wininet)) {
+    let (parts, spans) = match (try crack_url_internal(url_str, flags, is_wininet, !is_wininet)) {
         .Ok(v) => v
         .Err(e) => return fail_bool(e.win32_code())
+    }
+
+    let eff_path = parts.path.clone()
+    let eff_path_span = spans.path
+    if is_wininet && wininet_scheme_from_name(parts.scheme_name) == WININET_SCHEME_FILE && f_path.ptr_va != 0 {
+        let raw_path = str_sub(url_str, spans.path.start, spans.path.end)
+        match (try file_url_to_windows_path(raw_path, (flags & ICU_DECODE) != 0, wide)) {
+            .Ok(conv) => eff_path = conv
+            .Err(e) => return fail_bool(e.win32_code())
+        }
+    }
+    let extra_requested = f_extra.ptr_va != 0 || f_extra.len_chars != 0
+    if !extra_requested {
+        if !parts.extra_info.is_empty() {
+            eff_path.push(parts.extra_info)
+        }
+        if spans.extra.present {
+            eff_path_span = if spans.path.present {
+                make_span(spans.path.start, spans.extra.end)
+            } else {
+                spans.extra
+            }
+        }
     }
 
     // Validate every requested copy-buffer capacity before writing pointers/payloads.
@@ -840,7 +924,7 @@ priv fn crack_url_guest(
         .Ok(ok) => if !ok { fits = false }
         .Err(c) => return fail_bool(c)
     }
-    match check_crack_field_cap(comp_va, f_path, parts.path, wide) {
+    match check_crack_field_cap(comp_va, f_path, eff_path, wide) {
         .Ok(ok) => if !ok { fits = false }
         .Err(c) => return fail_bool(c)
     }
@@ -864,7 +948,7 @@ priv fn crack_url_guest(
     if write_crack_field(comp_va, url_va, url_str, f_pass, parts.password, spans.password, wide) is .Err(c) {
         return fail_bool(c)
     }
-    if write_crack_field(comp_va, url_va, url_str, f_path, parts.path, spans.path, wide) is .Err(c) {
+    if write_crack_field(comp_va, url_va, url_str, f_path, eff_path, eff_path_span, wide) is .Err(c) {
         return fail_bool(c)
     }
     if write_crack_field(comp_va, url_va, url_str, f_extra, parts.extra_info, spans.extra, wide) is .Err(c) {
@@ -899,6 +983,12 @@ priv fn create_url_guest(
     wide: bool,
     is_wininet: bool,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if is_wininet {
+        return match create_url_wininet_raw(comp_va, flags, out_va, out_len_va, wide) {
+            .Ok(_) => BOOL_TRUE
+            .Err((code, _)) => fail_bool(code)
+        }
+    }
     if comp_va == 0 || out_len_va == 0 || !valid_guest_span(comp_va, URL_COMPONENTS_SIZE) {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }

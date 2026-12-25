@@ -977,3 +977,44 @@ test "exceptions publish RTTI, what(), error code, and trace/diagnostics" {
         }
     }
 }
+
+test "current_tid prefers TEB.ClientId.UniqueThread and falls back when TEB is null or zero" {
+    provide { port_guest_mem.GuestMemSys } {
+        let prev_teb = win32_rt_base.tls_get_teb()
+        defer win32_rt_base.tls_set_teb(prev_teb)
+        let .Ok((sc, sclen)) = try make_scratch() else {
+            assert false
+            return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(sc, sclen)).is_ok() }
+        let .Ok(st) = try ConcrtState.new() else {
+            assert false
+            return
+        }
+        defer st.destroy()
+        let teb = scratch_bump(sc, 256u64) + 1u64
+        port_guest_mem.GuestMemSys.zero(teb, 128u64)
+        let rl = scratch_bump(sc, 16u64) + 1u64
+        provide { TestConcrtHost(sc) } {
+            win32_rt_base.tls_set_teb(teb)
+            port_guest_mem.GuestMemSys.wr_u64(teb + win32_abi_core.TEB_CLIENT_ID_THREAD, 0x1357u64)
+            assert call_export(mut st, "??0_ReentrantLock@details@Concurrency@@QEAA@XZ", rl, 0u64, 0u64, 0u64) == .Return(rl)
+            assert call_export(mut st, "?_TryAcquire@_ReentrantLock@details@Concurrency@@QEAA_NXZ", rl, 0u64, 0u64, 0u64) == .Return(1u64)
+            let _ = call_export(mut st, "?_Acquire@_ReentrantLock@details@Concurrency@@QEAAXXZ", rl, 0u64, 0u64, 0u64)
+            assert port_guest_mem.GuestMemSys.rd_u32(rl) == 2u32
+            assert port_guest_mem.GuestMemSys.rd_u32(rl + 4u64) == 0x1357u32
+            // A different TEB TID sees the lock as held.
+            port_guest_mem.GuestMemSys.wr_u64(teb + win32_abi_core.TEB_CLIENT_ID_THREAD, 0x2468u64)
+            assert call_export(mut st, "?_TryAcquire@_ReentrantLock@details@Concurrency@@QEAA_NXZ", rl, 0u64, 0u64, 0u64) == .Return(0u64)
+            port_guest_mem.GuestMemSys.wr_u64(teb + win32_abi_core.TEB_CLIENT_ID_THREAD, 0x1357u64)
+            let _ = call_export(mut st, "?_Release@_ReentrantLock@details@Concurrency@@QEAAXXZ", rl, 0u64, 0u64, 0u64)
+            let _ = call_export(mut st, "?_Release@_ReentrantLock@details@Concurrency@@QEAAXXZ", rl, 0u64, 0u64, 0u64)
+            // Zero TEB TID or null TEB falls back to host thread id (never 0 or MAX).
+            port_guest_mem.GuestMemSys.wr_u64(teb + win32_abi_core.TEB_CLIENT_ID_THREAD, 0u64)
+            let fb_zero = current_tid_u32()
+            win32_rt_base.tls_set_teb(0u64)
+            let fb_null = current_tid_u32()
+            assert fb_zero == fb_null && fb_null != 0u32 && fb_null != std.u32.MAX
+        }
+    }
+}

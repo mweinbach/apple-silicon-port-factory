@@ -866,8 +866,26 @@ test "wintypes RoParseTypeName and misc dll honest shims" {
         assert get_cor_system_directory(vbuf, 128u32, vlen) == S_OK
         assert rd_wstr_z(vbuf) == CLR_SYSTEM_DIRECTORY
         assert get_requested_runtime_version(0u64, vbuf, 32u32, vlen) == S_OK
-        assert get_version_from_process(0u64, vbuf, 32u32, vlen) == E_HANDLE
-        assert get_version_from_process(1u64, vbuf, 32u32, vlen) == S_OK
+        assert get_version_from_process(0u64, vbuf, 32u32, vlen) == E_INVALIDARG
+        assert get_version_from_process(0xFFFF_FFFF_FFFF_FFFFu64, vbuf, 32u32, vlen) == E_INVALIDARG
+        let cur_proc = 0xFFFF_FFFF_FFFF_FFFFu64
+        assert !st.is_clr_runtime_bound()
+        assert get_version_from_process_with_state(st, cur_proc, vbuf, 32u32, vlen) == E_INVALIDARG
+        st.set_clr_runtime_bound(true)
+        assert st.is_clr_runtime_bound()
+        assert get_version_from_process_with_state(st, 0u64, vbuf, 32u32, vlen) == E_INVALIDARG
+        assert get_version_from_process_with_state(st, 1u64, vbuf, 32u32, vlen) == E_INVALIDARG
+        assert get_version_from_process_with_state(st, cur_proc, 0u64, 32u32, vlen) == E_INVALIDARG
+        assert get_version_from_process_with_state(st, cur_proc, vbuf, 0u32, vlen) == E_INVALIDARG
+        assert get_version_from_process_with_state(st, cur_proc, vbuf, 32u32, 0u64) == E_POINTER
+        assert get_version_from_process_with_state(st, cur_proc, 0u64, 0u32, vlen) == STRSAFE_E_INSUFFICIENT_BUFFER
+        assert rd_u32(vlen) == 11u32
+        assert get_version_from_process_with_state(st, cur_proc, vbuf, 32u32, vlen) == S_OK
+        assert rd_wstr_z(vbuf) == "v4.0.30319" && rd_u32(vlen) == 11u32
+        let .Some(gvp_va) = export_va("GetVersionFromProcess") else { assert false; return }
+        assert dispatch_va(mut st, gvp_va, Win64Args.from_regs(cur_proc, vbuf, 32u64, vlen, 0u64)) == .Some(0u64)
+        st.set_clr_runtime_bound(false)
+        assert dispatch_va(mut st, gvp_va, Win64Args.from_regs(cur_proc, vbuf, 32u64, vlen, 0u64)) == .Some(E_INVALIDARG.cast_unsigned().to_u64())
 
         assert guest_write_u64(pp, 0x7777u64)
         assert cor_bind_to_runtime_ex(0u64, 0u64, 0u32, 0u64, 0u64, pp) == CLR_E_SHIM_RUNTIMELOAD && rd_u64(pp) == 0u64

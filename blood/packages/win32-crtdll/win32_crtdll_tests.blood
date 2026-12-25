@@ -408,3 +408,68 @@ test "win32_crtdll float formatting, _cabs, _nextafter, and legacy wrappers" {
         assert crt_strspnp(s_va, cs_va) == 0u64
     }
 }
+
+test "dispatched _flsbuf and _filbuf sync legacy 48-byte _iobuf header and validate null" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = CrtdllState.new()?
+        defer st.destroy()
+        let (page, len) = alloc_page()?
+        defer { let _ = (try port_guest_mem.vm_free(page, len)).is_ok() }
+
+        let log = std.sync.Shared.new_mutex(HookLog {
+            last_errno: 0i32
+            last_alloc: 0u64
+            last_free: 0u64
+            heap_status: HEAP_OK
+            io_word: 0u32
+        })
+        let log_ref = log.share()
+        defer release_hook_log(move log)
+        provide { MockCrtHook(move log_ref) } {
+            let xmm = Win64XmmArgs {}
+            // Null stream returns EOF and sets EINVAL.
+            assert dispatch_by_id_xmm_with_hook(mut st, 29u32, Win64Args.from_host_call(0x1ffu64, 0u64, 0u64, 0u64, 0u64), xmm) == .Some(DispatchResult { rax: 0xFFFF_FFFFu64, xmm0: 0u64, returns_xmm0: false })
+            assert std.sync.Shared.with_mutex(log) { mut l => l.last_errno } == EINVAL
+            std.sync.Shared.with_mutex(log) { mut l => l.last_errno = 0i32 }
+            assert dispatch_by_id_xmm_with_hook(mut st, 28u32, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64), xmm) == .Some(DispatchResult { rax: 0xFFFF_FFFFu64, xmm0: 0u64, returns_xmm0: false })
+            assert std.sync.Shared.with_mutex(log) { mut l => l.last_errno } == EINVAL
+
+            // Buffered (flag == 0): _flsbuf clears cnt and masks return byte, leaves base/bufsiz alone.
+            let fp_buf = page + 0x101u64
+            port_guest_mem.GuestMemSys.zero(fp_buf, 48u64)
+            port_guest_mem.GuestMemSys.wr_u32(fp_buf + 8u64, 1234u32)
+            port_guest_mem.GuestMemSys.wr_u32(fp_buf + 36u64, 4096u32)
+            assert dispatch_by_id_xmm_with_hook(mut st, 29u32, Win64Args.from_host_call(0x1ffu64, fp_buf, 0u64, 0u64, 0u64), xmm) == .Some(DispatchResult { rax: 255u64, xmm0: 0u64, returns_xmm0: false })
+            assert port_guest_mem.GuestMemSys.rd_u32(fp_buf + 8u64) == 0u32
+            assert port_guest_mem.GuestMemSys.rd_u64(fp_buf + 16u64) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u32(fp_buf + 36u64) == 4096u32
+
+            // Unbuffered (_IONBF = 0x04): points base/ptr at &charbuf with bufsiz == 2.
+            let fp_unbuf = page + 0x201u64
+            port_guest_mem.GuestMemSys.zero(fp_unbuf, 48u64)
+            port_guest_mem.GuestMemSys.wr_u32(fp_unbuf + 8u64, 0xFFFF_FFFFu32)
+            port_guest_mem.GuestMemSys.wr_u32(fp_unbuf + 24u64, 0x04u32)
+            assert dispatch_by_id_xmm_with_hook(mut st, 29u32, Win64Args.from_host_call(0x141u64, fp_unbuf, 0u64, 0u64, 0u64), xmm) == .Some(DispatchResult { rax: 0x41u64, xmm0: 0u64, returns_xmm0: false })
+            assert port_guest_mem.GuestMemSys.rd_u32(fp_unbuf + 8u64) == 0u32
+            assert port_guest_mem.GuestMemSys.rd_u64(fp_unbuf + 16u64) == fp_unbuf + 32u64
+            assert port_guest_mem.GuestMemSys.rd_u64(fp_unbuf) == fp_unbuf + 32u64
+            assert port_guest_mem.GuestMemSys.rd_u32(fp_unbuf + 36u64) == 2u32
+
+            // _filbuf populates inline charbuf and advances ptr to &charbuf + 1 under _IONBF.
+            port_guest_mem.GuestMemSys.wr_u32(fp_unbuf + 8u64, 7u32)
+            assert dispatch_by_id_xmm_with_hook(mut st, 28u32, Win64Args.from_host_call(fp_unbuf, 0u64, 0u64, 0u64, 0u64), xmm) == .Some(DispatchResult { rax: 90u64, xmm0: 0u64, returns_xmm0: false })
+            assert port_guest_mem.GuestMemSys.rd_u32(fp_unbuf + 8u64) == 0u32
+            assert port_guest_mem.GuestMemSys.rd_u8(fp_unbuf + 32u64) == 90u8
+            assert port_guest_mem.GuestMemSys.rd_u64(fp_unbuf) == fp_unbuf + 33u64
+            assert port_guest_mem.GuestMemSys.rd_u64(fp_unbuf + 16u64) == fp_unbuf + 32u64
+        }
+
+        // Unwired CrtdllHostHook returns EOF without modifying the header.
+        provide { CrtdllHostHook.Unavailable } {
+            let fp_off = page + 0x301u64
+            port_guest_mem.GuestMemSys.wr_u32(fp_off + 8u64, 55u32)
+            assert dispatch_by_id_xmm_with_hook(mut st, 29u32, Win64Args.from_host_call(0x41u64, fp_off, 0u64, 0u64, 0u64), Win64XmmArgs {}) == .Some(DispatchResult { rax: 0xFFFF_FFFFu64, xmm0: 0u64, returns_xmm0: false })
+            assert port_guest_mem.GuestMemSys.rd_u32(fp_off + 8u64) == 55u32
+        }
+    }
+}

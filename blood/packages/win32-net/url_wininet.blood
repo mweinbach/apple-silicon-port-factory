@@ -1,0 +1,424 @@
+/// Clean-room MIT/Apache-2.0 WinINet URL helpers (`InternetCrackUrl` `file://`
+/// copy-mode Windows path formatting and `InternetCreateUrl{A,W}` counted-field
+/// and byte-unit short-buffer sizing per Microsoft Learn).
+///
+/// Split from `url.blood` to keep every source module well below 1,500 LOC.
+namespace win32_net
+
+priv fn has_nul_escape(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0
+    while i + 2 < n {
+        if s.byte(i) == '%' && s.byte(i + 1) == '0' && s.byte(i + 2) == '0' {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn replace_slash_with_backslash(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b == '/' { '\\' } else { b })
+    }
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? s.clone()
+}
+
+/// Convert the raw path portion of a `file:` URL into a Windows path for
+/// `InternetCrackUrl{A,W}` copy-into-buffer mode (pointer-into-source mode
+/// keeps the raw slice unchanged).
+priv fn file_url_to_windows_path(raw: str, decode: bool, wide: bool) -> str fails { UrlError } {
+    let body = if raw.starts_with("/") {
+        if has_nul_escape(raw) {
+            fail .InvalidUrl
+        }
+        let body_in = if raw.len() >= 3u64
+            && is_ascii_alpha(raw.byte(1))
+            && (raw.byte(2) == ':' || raw.byte(2) == '|')
+        {
+            let rest = str_sub(raw, 3u64, raw.len())
+            let buf = std.bytes.Bytes.with_capacity(2u64 + rest.len())
+            buf.push_byte(raw.byte(1))
+            buf.push_byte(':')
+            buf.push_str(rest)
+            (try std.bytes.Bytes.into_str(move buf)).ok() ?? str_sub(raw, 1u64, raw.len())
+        } else {
+            raw.clone()
+        }
+        let unesc = if wide {
+            percent_decode(body_in)?
+        } else {
+            percent_decode_latin1(body_in)
+        }
+        replace_slash_with_backslash(unesc)
+    } else if decode {
+        let unesc = if wide {
+            percent_decode(raw)?
+        } else {
+            percent_decode_latin1(raw)
+        }
+        replace_slash_with_backslash(unesc)
+    } else {
+        replace_slash_with_backslash(raw)
+    }
+    if body.ends_with("\\.") || body.ends_with("\\..") {
+        body.push("\\")
+    }
+    body
+}
+
+priv fn read_wininet_comp_bytes(
+    f: CompField,
+    wide: bool,
+    mut omitted: u64,
+) -> Result<(Option<Vec<u8>>, u64), u32> needs { port_guest_mem.GuestMemSys } {
+    if f.ptr_va == 0 {
+        return .Ok((.None, omitted))
+    }
+    let bound: u64 = if f.len_chars == 0 { MAX_URL_CHARS } else { f.len_chars.to_u64() }
+    if bound > MAX_URL_CHARS {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if wide {
+        let text = if f.len_chars == 0 {
+            match read_guest_zstr(f.ptr_va, true, MAX_URL_CHARS) {
+                .Ok(s) => s
+                .Err(_) => return .Err(ERROR_INVALID_PARAMETER)
+            }
+        } else {
+            match read_guest_counted_str(f.ptr_va, bound, true, MAX_URL_CHARS) {
+                .Ok(s) => s
+                .Err(_) => return .Err(ERROR_INVALID_PARAMETER)
+            }
+        }
+        return .Ok((.Some(std.bytes.of_str(text)), omitted))
+    }
+    if !valid_guest_span(f.ptr_va, if f.len_chars == 0 { 1u64 } else { bound }) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let out: Vec<u8> = Vec.new()
+    let hit_nul = for i in 0u64..bound {
+        let .Some(addr) = checked_add64(f.ptr_va, i) else {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+        let b = port_guest_mem.GuestMemSys.rd_u8(addr)
+        if b == 0u8 {
+            break true
+        }
+        out.push(b)
+    } else {
+        false
+    }
+    if f.len_chars == 0 && !hit_nul {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let next_omitted = omitted
+    if f.len_chars != 0 && out.len() < bound {
+        // Counted narrow fields include a single NUL marker and retain the
+        // remaining declared length for sizing without reading past NUL.
+        out.push(0u8)
+        next_omitted += bound - out.len()
+    }
+    .Ok((.Some(move out), next_omitted))
+}
+
+priv fn push_vec_bytes(mut dst: std.bytes.Bytes, src: Vec<u8>) {
+    if !src.is_empty() {
+        dst.push_bytes(src.view_of())
+    }
+}
+
+priv fn strip_trailing_nul_len(src: Vec<u8>) -> u64 {
+    let n = src.len()
+    if n > 0u64 && src[n - 1u64] == 0u8 { n - 1u64 } else { n }
+}
+
+priv fn bytes_eq_ascii_ci(src: Vec<u8>, len: u64, lit: str) -> bool {
+    if len != lit.len() {
+        return false
+    }
+    for i in 0u64..len {
+        let a = src[i]
+        let la = if a >= 'A' && a <= 'Z' { a + 32u8 } else { a }
+        let b = lit.byte(i)
+        let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+priv fn vec_contains_byte(src: Vec<u8>, needle: u8) -> bool {
+    for i in 0u64..src.len() {
+        if src[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_escaped_bytes(mut dst: std.bytes.Bytes, src: Vec<u8>, spaces_only: bool, enc_pct: bool) {
+    let vis_len = strip_trailing_nul_len(src)
+    for i in 0u64..vis_len {
+        let b = src[i]
+        if (b == '%' && enc_pct) || should_escape_url_byte(b, spaces_only) {
+            dst.push_byte('%')
+            dst.push_byte(hex_upper_digit(b >> 4))
+            dst.push_byte(hex_upper_digit(b & 0x0Fu8))
+        } else {
+            dst.push_byte(b)
+        }
+    }
+    if vis_len < src.len() {
+        dst.push_byte(0u8)
+    }
+}
+
+/// Core implementation of `InternetCreateUrlA` and `InternetCreateUrlW`.
+/// Returns `.Err((win32_code, record_response))` so the dispatcher records
+/// post-validation failures into the thread's `InternetGetLastResponseInfo` slot.
+priv fn create_url_wininet_raw(
+    comp_va: u64,
+    flags: u32,
+    out_va: u64,
+    out_len_va: u64,
+    wide: bool,
+) -> Result<(), (u32, bool)> needs { port_guest_mem.GuestMemSys } {
+    if comp_va == 0 || out_len_va == 0 || !valid_guest_span(comp_va, URL_COMPONENTS_SIZE) {
+        return .Err((ERROR_INVALID_PARAMETER, false))
+    }
+    let .Some(struct_size) = guest_rd_u32(comp_va + URL_COMP_OFF_STRUCT_SIZE) else {
+        return .Err((ERROR_INVALID_PARAMETER, false))
+    }
+    if struct_size.to_u64() != URL_COMPONENTS_SIZE {
+        return .Err((ERROR_INVALID_PARAMETER, false))
+    }
+    let .Some(f_scheme) = read_comp_field(comp_va, URL_COMP_OFF_SCHEME, URL_COMP_OFF_SCHEME_LEN) else {
+        return .Err((ERROR_INVALID_PARAMETER, false))
+    }
+    let .Some(f_host) = read_comp_field(comp_va, URL_COMP_OFF_HOST, URL_COMP_OFF_HOST_LEN) else {
+        return .Err((ERROR_INVALID_PARAMETER, false))
+    }
+    let .Some(f_user) = read_comp_field(comp_va, URL_COMP_OFF_USER, URL_COMP_OFF_USER_LEN) else {
+        return .Err((ERROR_INVALID_PARAMETER, false))
+    }
+    let .Some(f_pass) = read_comp_field(comp_va, URL_COMP_OFF_PASSWORD, URL_COMP_OFF_PASSWORD_LEN) else {
+        return .Err((ERROR_INVALID_PARAMETER, false))
+    }
+    let .Some(f_path) = read_comp_field(comp_va, URL_COMP_OFF_PATH, URL_COMP_OFF_PATH_LEN) else {
+        return .Err((ERROR_INVALID_PARAMETER, false))
+    }
+    let .Some(f_extra) = read_comp_field(comp_va, URL_COMP_OFF_EXTRA, URL_COMP_OFF_EXTRA_LEN) else {
+        return .Err((ERROR_INVALID_PARAMETER, false))
+    }
+    let .Some(raw_scheme) = guest_rd_u32(comp_va + URL_COMP_OFF_NSCHEME) else {
+        return .Err((ERROR_INVALID_PARAMETER, false))
+    }
+    let .Some(port) = guest_rd_u16(comp_va + URL_COMP_OFF_NPORT) else {
+        return .Err((ERROR_INVALID_PARAMETER, false))
+    }
+    if f_user.ptr_va == 0 && f_pass.ptr_va != 0 {
+        return .Err((ERROR_INVALID_PARAMETER, true))
+    }
+    let want_escape = (flags & ICU_ESCAPE) != 0
+    let want_decode = (flags & ICU_DECODE) != 0
+    if want_escape && want_decode {
+        return .Err((ERROR_INVALID_PARAMETER, true))
+    }
+
+    let omitted: u64 = 0
+    let (scheme_opt, om1) = match read_wininet_comp_bytes(f_scheme, wide, mut omitted) {
+        .Ok(v) => v
+        .Err(c) => return .Err((c, true))
+    }
+    omitted = om1
+    let scheme_bytes = match move scheme_opt {
+        .Some(v) => move v
+        .None => match name_from_scheme(raw_scheme.cast_signed(), true) {
+            .Some(s) => std.bytes.of_str(s)
+            .None => return .Err((ERROR_INVALID_PARAMETER, true))
+        }
+    }
+    let (host_opt, om2) = match read_wininet_comp_bytes(f_host, wide, mut omitted) {
+        .Ok(v) => v
+        .Err(c) => return .Err((c, true))
+    }
+    omitted = om2
+    let (user_opt, om3) = match read_wininet_comp_bytes(f_user, wide, mut omitted) {
+        .Ok(v) => v
+        .Err(c) => return .Err((c, true))
+    }
+    omitted = om3
+    let (pass_opt, om4) = match read_wininet_comp_bytes(f_pass, wide, mut omitted) {
+        .Ok(v) => v
+        .Err(c) => return .Err((c, true))
+    }
+    omitted = om4
+    let (path_opt, om5) = match read_wininet_comp_bytes(f_path, wide, mut omitted) {
+        .Ok(v) => v
+        .Err(c) => return .Err((c, true))
+    }
+    omitted = om5
+    let (extra_opt, om6) = match read_wininet_comp_bytes(f_extra, wide, mut omitted) {
+        .Ok(v) => v
+        .Err(c) => return .Err((c, true))
+    }
+    omitted = om6
+
+    if (flags & ICU_REJECT_USERPWD) != 0 && (user_opt.is_some() || pass_opt.is_some()) {
+        return .Err((ERROR_INTERNET_INVALID_URL, true))
+    }
+
+    let scheme_vis = strip_trailing_nul_len(scheme_bytes)
+    let def_port: u16 = if bytes_eq_ascii_ci(scheme_bytes, scheme_vis, "ftp") {
+        INTERNET_DEFAULT_FTP_PORT
+    } else if bytes_eq_ascii_ci(scheme_bytes, scheme_vis, "gopher") {
+        INTERNET_DEFAULT_GOPHER_PORT
+    } else if bytes_eq_ascii_ci(scheme_bytes, scheme_vis, "http") {
+        INTERNET_DEFAULT_HTTP_PORT
+    } else if bytes_eq_ascii_ci(scheme_bytes, scheme_vis, "https") {
+        INTERNET_DEFAULT_HTTPS_PORT
+    } else {
+        0u16
+    }
+    let is_file = bytes_eq_ascii_ci(scheme_bytes, scheme_vis, "file")
+
+    let url = std.bytes.Bytes.with_capacity(64)
+    push_vec_bytes(mut url, scheme_bytes)
+    if def_port != 0u16 || is_file || host_opt.is_some() {
+        url.push_str("://")
+    } else {
+        url.push_byte(':')
+    }
+    if user_opt is .Some(u) {
+        push_vec_bytes(mut url, u)
+        if pass_opt is .Some(p) {
+            url.push_byte(':')
+            push_vec_bytes(mut url, p)
+        }
+        url.push_byte('@')
+    }
+    if host_opt is .Some(h) {
+        let already_bracketed = h.len() >= 2u64 && h[0] == '[' && h[h.len() - 1u64] == ']'
+        if !already_bracketed && vec_contains_byte(h, ':') {
+            url.push_byte('[')
+            push_vec_bytes(mut url, h)
+            url.push_byte(']')
+        } else {
+            push_vec_bytes(mut url, h)
+        }
+        if port != 0u16 && port != def_port {
+            url.push_byte(':')
+            url.push_u64(port.to_u64())
+        }
+        if path_opt is .Some(p) && (p.is_empty() || p[0] != '/') {
+            url.push_byte('/')
+        }
+    }
+    let spaces_only = (flags & ICU_ENCODE_SPACES_ONLY) != 0
+    let enc_pct = (flags & ICU_ENCODE_PERCENT) != 0
+    if path_opt is .Some(p) {
+        if want_escape {
+            push_escaped_bytes(mut url, p, spaces_only, enc_pct)
+        } else {
+            push_vec_bytes(mut url, p)
+        }
+    }
+    if extra_opt is .Some(e) {
+        if want_escape {
+            push_escaped_bytes(mut url, e, spaces_only, enc_pct)
+        } else {
+            push_vec_bytes(mut url, e)
+        }
+    }
+
+    let .Some(cap_u32) = guest_rd_u32(out_len_va) else {
+        return .Err((ERROR_INVALID_PARAMETER, false))
+    }
+    let url_vec = std.bytes.Bytes.into_vec(move url)
+    if wide {
+        let text = match (try std.text.from_utf8_slice(url_vec.view_of())) {
+            .Ok(s) => s
+            .Err(_) => return .Err((ERROR_INVALID_PARAMETER, true))
+        }
+        let chars = win32_rt_base.utf16_code_unit_len(text)
+        let .Some(req_chars) = checked_add64(chars, 1u64) else {
+            return .Err((ERROR_NOT_ENOUGH_MEMORY, true))
+        }
+        let .Some(req_bytes) = checked_mul64(req_chars, 2u64) else {
+            return .Err((ERROR_NOT_ENOUGH_MEMORY, true))
+        }
+        if req_bytes > std.u32.MAX.to_u64() {
+            return .Err((ERROR_NOT_ENOUGH_MEMORY, true))
+        }
+        if out_va == 0 || cap_u32.to_u64() <= chars {
+            // WinINet reports required *bytes* (including NUL) on a short buffer even for W.
+            let _ = guest_wr_u32(out_len_va, req_bytes.to_u32())
+            return .Err((ERROR_INSUFFICIENT_BUFFER, true))
+        }
+        let encoded_z = win32_rt_base.utf8_to_utf16le_z(text)
+        if !guest_write_slice(out_va, encoded_z.view_of()) {
+            return .Err((ERROR_INVALID_PARAMETER, true))
+        }
+        let _ = guest_wr_u32(out_len_va, chars.to_u32())
+        return .Ok(())
+    }
+
+    let .Some(chars) = checked_add64(url_vec.len(), omitted) else {
+        return .Err((ERROR_NOT_ENOUGH_MEMORY, true))
+    }
+    let .Some(req_bytes) = checked_add64(chars, 1u64) else {
+        return .Err((ERROR_NOT_ENOUGH_MEMORY, true))
+    }
+    if req_bytes > std.u32.MAX.to_u64() {
+        return .Err((ERROR_NOT_ENOUGH_MEMORY, true))
+    }
+    if out_va == 0 || cap_u32.to_u64() <= chars {
+        let _ = guest_wr_u32(out_len_va, req_bytes.to_u32())
+        return .Err((ERROR_INSUFFICIENT_BUFFER, true))
+    }
+    let visible = url_vec.len()
+    for i in 0u64..url_vec.len() {
+        if url_vec[i] == 0u8 {
+            visible = i
+            break
+        }
+    }
+    let .Some(write_len) = checked_add64(visible, 1u64) else {
+        return .Err((ERROR_NOT_ENOUGH_MEMORY, true))
+    }
+    if !valid_guest_span(out_va, write_len) {
+        return .Err((ERROR_INVALID_PARAMETER, true))
+    }
+    if visible > 0u64 {
+        let prefix = url_vec.slice(0u64, visible)
+        if !guest_write_slice(out_va, prefix.view_of()) {
+            return .Err((ERROR_INVALID_PARAMETER, true))
+        }
+    }
+    let _ = guest_wr_u8(out_va + visible, 0u8)
+    let _ = guest_wr_u32(out_len_va, chars.to_u32())
+    .Ok(())
+}
+
+priv fn internet_create_url_tracked(
+    mut state: NetState,
+    comp_va: u64,
+    flags: u32,
+    out_va: u64,
+    out_len_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    match create_url_wininet_raw(comp_va, flags, out_va, out_len_va, wide) {
+        .Ok(_) => BOOL_TRUE
+        .Err((code, record)) => {
+            if record {
+                state.set_thread_response_info(code, .None)
+            }
+            fail_bool(code)
+        }
+    }
+}

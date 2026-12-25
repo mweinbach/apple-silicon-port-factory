@@ -1,0 +1,478 @@
+/// Clean-room MIT/Apache-2.0 `winhttp.dll` option, status-callback, proxy,
+/// and RFC 6455 WebSocket upgrade-staging helpers (split from `winhttp.blood`
+/// to keep every source module strictly `<= 1,500` LOC).
+namespace win32_net
+
+priv fn parse_ipv4_first_octet(host: str) -> Option<u8> {
+    let n = host.len()
+    if n < 7u64 || n > 15u64 {
+        return .None
+    }
+    let parts: u64 = 0
+    let first: u8 = 0
+    let acc: u32 = 0
+    let digits: u64 = 0
+    for i in 0u64..n {
+        let b = host.byte(i)
+        if b == '.' {
+            if digits == 0u64 || parts >= 3u64 {
+                return .None
+            }
+            if parts == 0u64 {
+                first = acc.to_u8()
+            }
+            parts += 1u64
+            acc = 0u32
+            digits = 0u64
+        } else if is_ascii_digit(b) {
+            if digits >= 3u64 {
+                return .None
+            }
+            acc = acc * 10u32 + (b - '0').to_u32()
+            if acc > 255u32 {
+                return .None
+            }
+            digits += 1u64
+        } else {
+            return .None
+        }
+    }
+    if parts != 3u64 || digits == 0u64 {
+        return .None
+    }
+    .Some(first)
+}
+
+/// Return `true` iff `host` denotes a loopback address (`localhost`, `127/8`,
+/// `::1`, or IPv4-mapped `::ffff:127/8`, optionally bracketed).
+priv fn is_loopback_host(host: str) -> bool {
+    if eq_ascii_ci(host, "localhost") {
+        return true
+    }
+    let inner = if host.len() >= 2u64
+        && host.byte(0u64) == '['
+        && host.byte(host.len() - 1u64) == ']'
+    {
+        str_sub(host, 1u64, host.len() - 1u64)
+    } else {
+        host.clone()
+    }
+    if inner == "::1" || inner == "0:0:0:0:0:0:0:1" {
+        return true
+    }
+    if parse_ipv4_first_octet(inner) is .Some(a) && a == 127u8 {
+        return true
+    }
+    if inner.len() > 7u64 && eq_ascii_ci(str_sub(inner, 0u64, 7u64), "::ffff:") {
+        let mapped = str_sub(inner, 7u64, inner.len())
+        if parse_ipv4_first_octet(mapped) is .Some(a) && a == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_ws_reserved_header(name: str) -> bool {
+    eq_ascii_ci(name, "Host")
+        || eq_ascii_ci(name, "Connection")
+        || eq_ascii_ci(name, "Upgrade")
+        || eq_ascii_ci(name, "Transfer-Encoding")
+        || eq_ascii_ci(name, "Content-Length")
+        || eq_ascii_ci(name, "Authorization")
+        || eq_ascii_ci(name, "Cookie")
+        || eq_ascii_ci(name, "Cookie2")
+        || eq_ascii_ci(name, "Proxy-Authorization")
+        || eq_ascii_ci(name, "Sec-WebSocket-Key")
+        || eq_ascii_ci(name, "Sec-WebSocket-Version")
+        || eq_ascii_ci(name, "Sec-WebSocket-Extensions")
+        || eq_ascii_ci(name, "Sec-WebSocket-Accept")
+}
+
+/// Validate request path and headers for `WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET`
+/// and append the RFC 6455 upgrade request headers without issuing any I/O.
+priv fn ws_prepare_upgrade_headers(
+    path_and_query: str,
+    headers: Vec<HttpHeader>,
+) -> Result<Vec<HttpHeader>, u32> {
+    for i in 0u64..path_and_query.len() {
+        let b = path_and_query.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+    }
+    for i in 0u64..headers.len() {
+        if headers.get_view(i) is .Some(h) {
+            if h.name.is_empty() || is_ws_reserved_header(h.name) {
+                return .Err(ERROR_WINHTTP_INVALID_HEADER)
+            }
+            for j in 0u64..h.name.len() {
+                let b = h.name.byte(j)
+                if b <= 0x20u8 || b >= 0x7Fu8 || b == ':' {
+                    return .Err(ERROR_WINHTTP_INVALID_HEADER)
+                }
+            }
+            for j in 0u64..h.value.len() {
+                let b = h.value.byte(j)
+                if b == '\r' || b == '\n' || b == 0u8 {
+                    return .Err(ERROR_WINHTTP_INVALID_HEADER)
+                }
+            }
+        }
+    }
+    let out = clone_headers(headers)
+    out.push(HttpHeader.new("Connection", "Upgrade"))
+    out.push(HttpHeader.new("Upgrade", "websocket"))
+    out.push(HttpHeader.new("Sec-WebSocket-Version", "13"))
+    .Ok(move out)
+}
+
+/// `WinHttpSetOption(hInternet, dwOption, lpBuffer, dwBufferLength)`.
+/// Per Microsoft Learn, `dwBufferLength` is in `WCHAR` code units for string
+/// options (`USER_AGENT`, `USERNAME`, `PASSWORD`) and in bytes for all others.
+pub fn winhttp_set_option(
+    mut state: NetState,
+    handle: u64,
+    option: u32,
+    buf_va: u64,
+    buf_len: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if handle == 0 {
+        return fail_bool(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE)
+    }
+    let raw = match resolve_handle(state, handle, .WinHttp, .None) {
+        .Ok(r) => r
+        .Err(c) => return fail_bool(c)
+    }
+    match option {
+        WINHTTP_OPTION_HANDLE_TYPE | WINHTTP_OPTION_URL | WINHTTP_OPTION_CALLBACK => {
+            fail_bool(ERROR_WINHTTP_OPTION_NOT_SETTABLE)
+        }
+        WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET => {
+            let .Some(res) = state.handles.get_mut(raw, { (mut obj: NetObject) -> Result<(), u32> =>
+                if obj.kind != .Request {
+                    return .Err(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE)
+                }
+                if buf_va != 0 || buf_len != 0 || obj.method != "GET" || obj.version != "HTTP/1.1" {
+                    return .Err(ERROR_INVALID_PARAMETER)
+                }
+                if obj.phase != .Created {
+                    return .Err(ERROR_WINHTTP_INCORRECT_HANDLE_STATE)
+                }
+                if obj.is_async || obj.secure || !is_loopback_host(obj.server_name) {
+                    return .Err(ERROR_NOT_SUPPORTED)
+                }
+                obj.upgrade_websocket = true
+                .Ok(())
+            }) else {
+                return fail_bool(ERROR_INVALID_HANDLE)
+            }
+            match res {
+                .Ok(_) => BOOL_TRUE
+                .Err(c) => fail_bool(c)
+            }
+        }
+        WINHTTP_OPTION_RESOLVE_TIMEOUT
+        | WINHTTP_OPTION_CONNECT_TIMEOUT
+        | WINHTTP_OPTION_SEND_TIMEOUT
+        | WINHTTP_OPTION_RECEIVE_TIMEOUT
+        | WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT => {
+            let val = match read_dword_option_arg(buf_va, buf_len) {
+                .Ok(v) => v
+                .Err(c) => return fail_bool(c)
+            }
+            let _ = state.handles.get_mut(raw, { (mut obj: NetObject) -> () =>
+                if option == WINHTTP_OPTION_RESOLVE_TIMEOUT {
+                    obj.timeouts.resolve_ms = val
+                } else if option == WINHTTP_OPTION_CONNECT_TIMEOUT {
+                    obj.timeouts.connect_ms = val
+                } else if option == WINHTTP_OPTION_SEND_TIMEOUT {
+                    obj.timeouts.send_ms = val
+                } else {
+                    obj.timeouts.receive_ms = val
+                }
+            })
+            BOOL_TRUE
+        }
+        WINHTTP_OPTION_SECURITY_FLAGS => {
+            let val = match read_dword_option_arg(buf_va, buf_len) {
+                .Ok(v) => v
+                .Err(c) => return fail_bool(c)
+            }
+            let _ = state.handles.get_mut(raw, { (mut obj: NetObject) -> () =>
+                obj.security_flags = val
+            })
+            BOOL_TRUE
+        }
+        WINHTTP_OPTION_REDIRECT_POLICY => {
+            let val = match read_dword_option_arg(buf_va, buf_len) {
+                .Ok(v) => v
+                .Err(c) => return fail_bool(c)
+            }
+            if val != WINHTTP_OPTION_REDIRECT_POLICY_NEVER
+                && val != WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP
+                && val != WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS
+            {
+                return fail_bool(ERROR_INVALID_PARAMETER)
+            }
+            let _ = state.handles.get_mut(raw, { (mut obj: NetObject) -> () =>
+                obj.redirect_policy = val
+                obj.disable_redirects = val == WINHTTP_OPTION_REDIRECT_POLICY_NEVER
+            })
+            BOOL_TRUE
+        }
+        WINHTTP_OPTION_DISABLE_FEATURE => {
+            let val = match read_dword_option_arg(buf_va, buf_len) {
+                .Ok(v) => v
+                .Err(c) => return fail_bool(c)
+            }
+            let .Some(res) = state.handles.get_mut(raw, { (mut obj: NetObject) -> Result<(), u32> =>
+                if obj.kind != .Request {
+                    return .Err(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE)
+                }
+                if (val & WINHTTP_DISABLE_REDIRECTS) != 0 {
+                    obj.disable_redirects = true
+                    obj.redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER
+                }
+                .Ok(())
+            }) else {
+                return fail_bool(ERROR_INVALID_HANDLE)
+            }
+            match res {
+                .Ok(_) => BOOL_TRUE
+                .Err(c) => fail_bool(c)
+            }
+        }
+        WINHTTP_OPTION_CONTEXT_VALUE => {
+            let val = match read_qword_option_arg(buf_va, buf_len) {
+                .Ok(v) => v
+                .Err(c) => return fail_bool(c)
+            }
+            let _ = state.handles.get_mut(raw, { (mut obj: NetObject) -> () =>
+                obj.context_value = val
+            })
+            BOOL_TRUE
+        }
+        WINHTTP_OPTION_USER_AGENT | WINHTTP_OPTION_USERNAME | WINHTTP_OPTION_PASSWORD => {
+            if buf_va == 0 && buf_len > 0 {
+                return fail_bool(ERROR_INVALID_PARAMETER)
+            }
+            let text = if buf_len == 0 {
+                ""
+            } else {
+                match read_guest_counted_str(buf_va, buf_len.to_u64(), true, MAX_SHORT_STR_CHARS) {
+                    .Ok(s) => s
+                    .Err(c) => return fail_bool(c)
+                }
+            }
+            let .Some(res) = state.handles.get_mut(raw, { (mut obj: NetObject) -> Result<(), u32> =>
+                if option == WINHTTP_OPTION_USER_AGENT {
+                    if obj.kind != .Session {
+                        return .Err(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE)
+                    }
+                    obj.user_agent = text.clone()
+                } else if option == WINHTTP_OPTION_USERNAME {
+                    if obj.kind != .Request {
+                        return .Err(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE)
+                    }
+                    obj.user_name = text.clone()
+                } else {
+                    if obj.kind != .Request {
+                        return .Err(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE)
+                    }
+                    obj.password = text.clone()
+                }
+                .Ok(())
+            }) else {
+                return fail_bool(ERROR_INVALID_HANDLE)
+            }
+            match res {
+                .Ok(_) => BOOL_TRUE
+                .Err(c) => fail_bool(c)
+            }
+        }
+        WINHTTP_OPTION_CONNECT_RETRIES | WINHTTP_OPTION_SECURE_PROTOCOLS => {
+            match read_dword_option_arg(buf_va, buf_len) {
+                .Ok(_) => BOOL_TRUE
+                .Err(c) => fail_bool(c)
+            }
+        }
+        _ => fail_bool(ERROR_WINHTTP_INVALID_OPTION)
+    }
+}
+
+/// `WinHttpQueryOption(hInternet, dwOption, lpBuffer, lpdwBufferLength)`.
+/// `lpdwBufferLength` is always in bytes per Microsoft Learn.
+pub fn winhttp_query_option(
+    state: NetState,
+    handle: u64,
+    option: u32,
+    buf_va: u64,
+    len_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if len_va == 0 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if handle == 0 {
+        if option == WINHTTP_OPTION_PROXY {
+            let .Some(cap) = guest_rd_u32(len_va) else { return fail_bool(ERROR_INVALID_PARAMETER) }
+            if buf_va == 0 && cap > 0 { return fail_bool(ERROR_INVALID_PARAMETER) }
+            if buf_va == 0 || cap.to_u64() < WINHTTP_PROXY_INFO_SIZE {
+                let _ = guest_wr_u32(len_va, WINHTTP_PROXY_INFO_SIZE.to_u32())
+                return fail_bool(ERROR_INSUFFICIENT_BUFFER)
+            }
+            if !guest_zero(buf_va, WINHTTP_PROXY_INFO_SIZE) {
+                return fail_bool(ERROR_INVALID_PARAMETER)
+            }
+            let _ = guest_wr_u32(buf_va, WINHTTP_ACCESS_TYPE_NO_PROXY)
+            let _ = guest_wr_u32(len_va, WINHTTP_PROXY_INFO_SIZE.to_u32())
+            return BOOL_TRUE
+        }
+        return fail_bool(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE)
+    }
+    let raw = match resolve_handle(state, handle, .WinHttp, .None) {
+        .Ok(r) => r
+        .Err(c) => return fail_bool(c)
+    }
+    let .Some(obj) = state.handles.get(raw) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    let res: Result<(), u32> = match option {
+        WINHTTP_OPTION_CALLBACK => write_guest_qword_opt(buf_va, len_va, obj.status_callback_va)
+        WINHTTP_OPTION_RESOLVE_TIMEOUT => write_guest_dword_opt(buf_va, len_va, obj.timeouts.resolve_ms)
+        WINHTTP_OPTION_CONNECT_TIMEOUT => write_guest_dword_opt(buf_va, len_va, obj.timeouts.connect_ms)
+        WINHTTP_OPTION_SEND_TIMEOUT => write_guest_dword_opt(buf_va, len_va, obj.timeouts.send_ms)
+        WINHTTP_OPTION_RECEIVE_TIMEOUT | WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT => {
+            write_guest_dword_opt(buf_va, len_va, obj.timeouts.receive_ms)
+        }
+        WINHTTP_OPTION_HANDLE_TYPE => {
+            let ht = match obj.kind {
+                .Session => WINHTTP_HANDLE_TYPE_SESSION
+                .Connection => WINHTTP_HANDLE_TYPE_CONNECT
+                .Request => WINHTTP_HANDLE_TYPE_REQUEST
+            }
+            write_guest_dword_opt(buf_va, len_va, ht)
+        }
+        WINHTTP_OPTION_SECURITY_FLAGS => write_guest_dword_opt(buf_va, len_va, obj.security_flags)
+        WINHTTP_OPTION_REDIRECT_POLICY => write_guest_dword_opt(buf_va, len_va, obj.redirect_policy)
+        WINHTTP_OPTION_CONTEXT_VALUE => write_guest_qword_opt(buf_va, len_va, obj.context_value)
+        WINHTTP_OPTION_USER_AGENT => write_guest_str_bytes(buf_va, len_va, obj.user_agent, true)
+        WINHTTP_OPTION_URL => {
+            if obj.kind != .Request {
+                .Err(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE)
+            } else {
+                let url = if !obj.final_url.is_empty() {
+                    obj.final_url.clone()
+                } else {
+                    format_request_url(
+                        obj.secure,
+                        obj.server_name,
+                        obj.server_port,
+                        "",
+                        "",
+                        obj.path_and_query,
+                        false,
+                    )
+                }
+                write_guest_str_bytes(buf_va, len_va, url, true)
+            }
+        }
+        WINHTTP_OPTION_USERNAME => {
+            if obj.kind != .Request {
+                .Err(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE)
+            } else {
+                write_guest_str_bytes(buf_va, len_va, obj.user_name, true)
+            }
+        }
+        WINHTTP_OPTION_PASSWORD => {
+            if obj.kind != .Request {
+                .Err(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE)
+            } else {
+                write_guest_str_bytes(buf_va, len_va, obj.password, true)
+            }
+        }
+        _ => .Err(ERROR_WINHTTP_INVALID_OPTION)
+    }
+    match res {
+        .Ok(_) => BOOL_TRUE
+        .Err(c) => fail_bool(c)
+    }
+}
+
+/// `WinHttpSetStatusCallback(hInternet, lpfnInternetCallback, dwNotificationFlags, dwReserved)`.
+/// Stores the guest callback VA without invoking it and returns the previous VA
+/// (or `WINHTTP_INVALID_STATUS_CALLBACK` = `-1` on failure).
+pub fn winhttp_set_status_callback(
+    mut state: NetState,
+    handle: u64,
+    callback_va: u64,
+    notification_flags: u32,
+    reserved: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if reserved != 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WINHTTP_INVALID_STATUS_CALLBACK
+    }
+    let raw = match resolve_handle(state, handle, .WinHttp, .None) {
+        .Ok(r) => r
+        .Err(c) => {
+            set_last_error(c)
+            return WINHTTP_INVALID_STATUS_CALLBACK
+        }
+    }
+    match state.handles.get_mut(raw, { (mut obj: NetObject) -> u64 =>
+        let prev = obj.status_callback_va
+        obj.status_callback_va = callback_va
+        obj.status_callback_flags = notification_flags
+        prev
+    }) {
+        .Some(prev) => prev
+        .None => {
+            set_last_error(ERROR_INVALID_HANDLE)
+            WINHTTP_INVALID_STATUS_CALLBACK
+        }
+    }
+}
+
+/// `WinHttpGetIEProxyConfigForCurrentUser(pProxyConfig)` — zeroes all 32 bytes
+/// (direct connection, NULL strings, zero guest heap allocation / leak).
+pub fn winhttp_get_ie_proxy_config_for_current_user(
+    proxy_config_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if proxy_config_va == 0 || !guest_zero(proxy_config_va, WINHTTP_IE_PROXY_CONFIG_SIZE) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    BOOL_TRUE
+}
+
+/// `WinHttpGetDefaultProxyConfiguration(pProxyInfo)` — reports direct
+/// (`WINHTTP_ACCESS_TYPE_NO_PROXY`) with NULL string pointers (zero leak).
+pub fn winhttp_get_default_proxy_configuration(
+    proxy_info_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if proxy_info_va == 0 || !guest_zero(proxy_info_va, WINHTTP_PROXY_INFO_SIZE) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let _ = guest_wr_u32(proxy_info_va, WINHTTP_ACCESS_TYPE_NO_PROXY)
+    BOOL_TRUE
+}
+
+/// `WinHttpGetProxyForUrl(hSession, lpcwszUrl, pAutoProxyOptions, pProxyInfo)`.
+/// Zeroes `pProxyInfo` and fails honestly with `ERROR_WINHTTP_AUTODETECTION_FAILED`.
+pub fn winhttp_get_proxy_for_url(
+    state: NetState,
+    h_session: u64,
+    url_va: u64,
+    auto_proxy_va: u64,
+    proxy_info_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if resolve_handle(state, h_session, .WinHttp, .Some(.Session)) is .Err(c) {
+        return fail_bool(c)
+    }
+    if url_va == 0 || auto_proxy_va == 0 || proxy_info_va == 0 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if !guest_zero(proxy_info_va, WINHTTP_PROXY_INFO_SIZE) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    fail_bool(ERROR_WINHTTP_AUTODETECTION_FAILED)
+}
