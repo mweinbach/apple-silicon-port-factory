@@ -1,0 +1,782 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveHost` v2 layers for `win32-t3-mf-codecs-{1,2,3,4}`
+/// (slots `0x93`, `0x94`, `0x95`, `0x96`).
+namespace win32_shard_codecs
+
+// ---------------------------------------------------------------------------
+// 1. `WaveMfCodecs1Host` (`win32-t3-mf-codecs-1`, slot `0x93`)
+// ---------------------------------------------------------------------------
+
+priv fn wc_mf1_ptr(res: Option<(i32, u64)>) -> win32_t3_mf_codecs_1.HostI32PtrResult {
+    match res {
+        .Some((hr, ptr)) => .Handled { hr, ptr }
+        .None => .Unavailable
+    }
+}
+
+priv layer WaveMfCodecs1Host: win32_t3_mf_codecs_1.MfCodecs1Host needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wc_probe(addr, len, write) }
+    fn is_callable(fn_va: u64) -> bool {
+        let (ok, valid) = wc_is_valid_callback(fn_va)
+        ok && valid
+    }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> { wc_call_guest(fn_va, args) }
+    fn call_guest_xmm2(fn_va: u64, args: [u64], xmm2: u64) -> Option<u64> {
+        wc_call_guest_xmm2(fn_va, args, 4u32, xmm2)
+    }
+
+    fn co_task_mem_alloc(bytes: u64, zeroed: bool) -> win32_t3_mf_codecs_1.HostPtrResult {
+        let .Some(ptr) = wc_cotask_alloc(bytes) else { return .Unavailable }
+        if zeroed && ptr != 0u64 && bytes > 0u64 {
+            let _ = wc_zero_guest(ptr, bytes)
+        }
+        .Handled(ptr)
+    }
+    fn co_task_mem_free(ptr: u64) -> bool { wc_cotask_free(ptr) }
+    fn sys_alloc_string_units(units: [u16]) -> win32_t3_mf_codecs_1.HostPtrResult {
+        match wc_sys_alloc_string_units(units) {
+            .Some(ptr) => .Handled(ptr)
+            .None => .Unavailable
+        }
+    }
+
+    fn ps_create_memory_property_store(riid: port_bytes.Guid) -> win32_t3_mf_codecs_1.HostI32PtrResult {
+        let .Some(sc) = wc_scratch_alloc(32u64) else { return .Unavailable }
+        defer wc_scratch_free(sc)
+        wc_write_guid(sc.0, riid)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0 + 16u64, 0u64)
+        let a: [u64; 2] = [sc.0, sc.0 + 16u64]
+        let (rc, rep) = wc_dispatch_export("propsys.dll", "PSCreateMemoryPropertyStore", a)
+        if rc != port_wave_abi.WAVE_HOST_OK { return .Unavailable }
+        .Handled { hr: wc_hr(rep.r0), ptr: port_guest_mem.GuestMemSys.rd_u64(sc.0 + 16u64) }
+    }
+    fn new_guid() -> Option<port_bytes.Guid> { wc_co_create_guid() }
+
+    fn mf_create_attributes(initial_size: u32) -> win32_t3_mf_codecs_1.HostI32PtrResult {
+        wc_mf1_ptr(wc_mf_create_u32(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 2u64, initial_size))
+    }
+    fn mf_create_media_type() -> win32_t3_mf_codecs_1.HostI32PtrResult {
+        wc_mf1_ptr(wc_mf_create_0(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 3u64))
+    }
+    fn mf_create_event_queue() -> win32_t3_mf_codecs_1.HostI32PtrResult {
+        wc_mf1_ptr(wc_mf_create_event_queue())
+    }
+    fn mf_create_memory_buffer(max_len: u32) -> win32_t3_mf_codecs_1.HostI32PtrResult {
+        wc_mf1_ptr(wc_mf_create_u32(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 4u64, max_len))
+    }
+    fn mf_create_sample() -> win32_t3_mf_codecs_1.HostI32PtrResult {
+        wc_mf1_ptr(wc_mf_create_0(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 5u64))
+    }
+    fn mf_create_stream_descriptor(
+        stream_id: u32,
+        media_type_va: u64,
+    ) -> win32_t3_mf_codecs_1.HostI32PtrResult {
+        let .Some(sc) = wc_scratch_alloc(16u64) else { return .Unavailable }
+        defer wc_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0, media_type_va)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0 + 8u64, 0u64)
+        let a: [u64; 4] = [stream_id.to_u64(), 1u64, sc.0, sc.0 + 8u64]
+        let (rc, rep) = wc_dispatch_export("mfplat.dll", "MFCreateStreamDescriptor", a)
+        if rc != port_wave_abi.WAVE_HOST_OK { return .Unavailable }
+        .Handled { hr: wc_hr(rep.r0), ptr: port_guest_mem.GuestMemSys.rd_u64(sc.0 + 8u64) }
+    }
+    fn mf_create_presentation_descriptor(
+        stream_descs: [u64],
+    ) -> win32_t3_mf_codecs_1.HostI32PtrResult {
+        let n = stream_descs.len()
+        let .Some(sc) = wc_scratch_alloc(n * 8u64 + 8u64) else { return .Unavailable }
+        defer wc_scratch_free(sc)
+        for i in 0u64..n {
+            port_guest_mem.GuestMemSys.wr_u64(sc.0 + i * 8u64, stream_descs[i])
+        }
+        let out_va = sc.0 + n * 8u64
+        port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+        let arr_va = if n == 0u64 { 0u64 } else { sc.0 }
+        let a: [u64; 3] = [n, arr_va, out_va]
+        let (rc, rep) = wc_dispatch_export("mfplat.dll", "MFCreatePresentationDescriptor", a)
+        if rc != port_wave_abi.WAVE_HOST_OK { return .Unavailable }
+        .Handled { hr: wc_hr(rep.r0), ptr: port_guest_mem.GuestMemSys.rd_u64(out_va) }
+    }
+    fn mf_create_async_result(
+        obj_va: u64,
+        cb_va: u64,
+        state_va: u64,
+    ) -> win32_t3_mf_codecs_1.HostI32PtrResult {
+        wc_mf1_ptr(wc_mf_create_async_result(obj_va, cb_va, state_va))
+    }
+    fn mf_put_work_item_ex(queue_id: u32, result_va: u64) -> win32_t3_mf_codecs_1.HostI32Result {
+        if wc_read_com_slot(result_va, 1u32) is .Some(addref) && wc_is_self_slot(addref, 0x93u64) {
+            return .Unavailable
+        }
+        let a: [u64; 2] = [queue_id.to_u64(), result_va]
+        let (rc, rep) = wc_dispatch_export("mfplat.dll", "MFPutWorkItemEx", a)
+        if rc == port_wave_abi.WAVE_HOST_OK { .Handled(wc_hr(rep.r0)) } else { .Unavailable }
+    }
+    fn mf_calculate_image_size(
+        subtype: port_bytes.Guid,
+        width: u32,
+        height: u32,
+    ) -> win32_t3_mf_codecs_1.HostI32U32Result {
+        match wc_mf_calc_image_size(subtype, width, height) {
+            .Some((hr, value)) => .Handled { hr, value }
+            .None => .Unavailable
+        }
+    }
+    fn mf_init_media_type_from_wfx(mt_va: u64, wfx: [u8]) -> win32_t3_mf_codecs_1.HostI32Result {
+        match wc_mf_init_wfx(mt_va, wfx) {
+            .Some(hr) => .Handled(hr)
+            .None => .Unavailable
+        }
+    }
+    fn mf_create_wfx_from_media_type(mt_va: u64, flags: u32) -> Result<Vec<u8>, i32> {
+        wc_mf_create_wfx(mt_va, flags) ?? .Err(WC_E_NOTIMPL)
+    }
+    fn mf_init_am_media_type_from_media_type(
+        mt_va: u64,
+        format_type: port_bytes.Guid,
+        am_out_va: u64,
+    ) -> win32_t3_mf_codecs_1.HostI32Result {
+        let .Some(sc) = wc_scratch_alloc(16u64) else { return .Unavailable }
+        defer wc_scratch_free(sc)
+        wc_write_guid(sc.0, format_type)
+        let a: [u64; 3] = [mt_va, sc.0, am_out_va]
+        let (rc, rep) = wc_dispatch_export("mfplat.dll", "MFInitAMMediaTypeFromMFMediaType", a)
+        if rc == port_wave_abi.WAVE_HOST_OK { .Handled(wc_hr(rep.r0)) } else { .Unavailable }
+    }
+    fn mf_init_media_type_from_vih(mt_va: u64, vih: [u8]) -> win32_t3_mf_codecs_1.HostI32Result {
+        match wc_mf_init_vih(mt_va, vih) {
+            .Some(hr) => .Handled(hr)
+            .None => .Unavailable
+        }
+    }
+
+    // Internal cross-crate source/sink & native VideoToolbox decoder hooks (no WaveHost op)
+    fn mf_create_payload_byte_stream(
+        _parent_va: u64,
+        _spans: [win32_t3_mf_codecs_1.PayloadSpan],
+    ) -> win32_t3_mf_codecs_1.HostI32PtrResult { .Unavailable }
+    fn mf_open_indexed_stream(
+        _stream_va: u64,
+        _mime: str,
+        _length: u64,
+        _tracks: [win32_t3_mf_codecs_1.AsfIndexedTrack],
+    ) -> win32_t3_mf_codecs_1.HostI32PtrResult { .Unavailable }
+    fn mf_open_mp4_stream(_stream_va: u64) -> win32_t3_mf_codecs_1.HostI32PtrResult { .Unavailable }
+    fn mp4_sink_open(
+        _stream_va: u64,
+        _mode: win32_t3_mf_codecs_1.Mp4Mode,
+        _type_vas: [u64],
+    ) -> win32_t3_mf_codecs_1.HostI32U32Result { .Unavailable }
+    fn mp4_sink_started(_sink_id: u32) -> bool { false }
+    fn mp4_sink_sample(
+        _sink_id: u32,
+        _index: u64,
+        _sample_va: u64,
+        _bytes: [u8],
+    ) -> win32_t3_mf_codecs_1.HostI32U64Result { .Unavailable }
+    fn mp4_sink_finalize(_sink_id: u32) -> win32_t3_mf_codecs_1.HostI32Result { .Unavailable }
+    fn mp4_sink_close(_sink_id: u32) {}
+    fn h264_decoder_open() -> Option<u32> { .None }
+    fn h264_decoder_configure(
+        _handle: u32,
+        _sps: [u8],
+        _pps: [u8],
+    ) -> win32_t3_mf_codecs_1.HostI32Result { .Unavailable }
+    fn h264_decoder_decode_avcc(
+        _handle: u32,
+        _avcc_au: [u8],
+        _timestamp: Option<i64>,
+        _duration: Option<i64>,
+    ) -> win32_t3_mf_codecs_1.HostH264DecodeResult { .Unavailable }
+    fn h264_decoder_drain(_handle: u32) -> Vec<win32_t3_mf_codecs_1.HostH264Frame> { [] }
+    fn h264_decoder_flush(_handle: u32) {}
+    fn h264_decoder_close(_handle: u32) {}
+}
+
+// ---------------------------------------------------------------------------
+// 2. `WaveMfCodecs2Host` (`win32-t3-mf-codecs-2`, slot `0x94`)
+// ---------------------------------------------------------------------------
+
+priv fn wc_mf2_ptr(res: Option<(i32, u64)>) -> win32_t3_mf_codecs_2.HostI32PtrResult {
+    match res {
+        .Some((hr, ptr)) => .Handled { hr, ptr }
+        .None => .Unavailable
+    }
+}
+
+priv layer WaveMfCodecs2Host: win32_t3_mf_codecs_2.MfCodecs2Host needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wc_probe(addr, len, write) }
+    fn is_callable(fn_va: u64) -> bool {
+        let (ok, valid) = wc_is_valid_callback(fn_va)
+        ok && valid
+    }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> { wc_call_guest(fn_va, args) }
+    fn co_task_mem_alloc(bytes: u64) -> win32_t3_mf_codecs_2.HostPtrResult {
+        match wc_cotask_alloc(bytes) {
+            .Some(ptr) => .Handled(ptr)
+            .None => .Unavailable
+        }
+    }
+    fn co_task_mem_free(ptr: u64) -> bool { wc_cotask_free(ptr) }
+
+    fn mf_create_attributes(initial_size: u32) -> win32_t3_mf_codecs_2.HostI32PtrResult {
+        wc_mf2_ptr(wc_mf_create_u32(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 2u64, initial_size))
+    }
+    fn mf_create_media_type() -> win32_t3_mf_codecs_2.HostI32PtrResult {
+        wc_mf2_ptr(wc_mf_create_0(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 3u64))
+    }
+    fn mf_create_memory_buffer(max_len: u32) -> win32_t3_mf_codecs_2.HostI32PtrResult {
+        wc_mf2_ptr(wc_mf_create_u32(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 4u64, max_len))
+    }
+    fn mf_create_sample() -> win32_t3_mf_codecs_2.HostI32PtrResult {
+        wc_mf2_ptr(wc_mf_create_0(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 5u64))
+    }
+    fn mf_create_event_queue() -> win32_t3_mf_codecs_2.HostI32PtrResult {
+        wc_mf2_ptr(wc_mf_create_event_queue())
+    }
+    fn mf_create_wfx_from_media_type(mt_va: u64, flags: u32) -> win32_t3_mf_codecs_2.HostBytesResult {
+        match wc_mf_create_wfx(mt_va, flags) {
+            .Some(.Ok(bytes)) => .Ok(move bytes)
+            .Some(.Err(hr)) => .Err(hr)
+            .None => .Unavailable
+        }
+    }
+    fn mf_init_media_type_from_wfx(mt_va: u64, wfx: [u8]) -> win32_t3_mf_codecs_2.HostI32Result {
+        match wc_mf_init_wfx(mt_va, wfx) {
+            .Some(hr) => .Handled(hr)
+            .None => .Unavailable
+        }
+    }
+    fn mf_init_media_type_from_vih(mt_va: u64, vih: [u8]) -> win32_t3_mf_codecs_2.HostI32Result {
+        match wc_mf_init_vih(mt_va, vih) {
+            .Some(hr) => .Handled(hr)
+            .None => .Unavailable
+        }
+    }
+    fn mf_put_work_item_ex(queue_id: u32, async_result_va: u64) -> win32_t3_mf_codecs_2.HostI32Result {
+        // `MFPutWorkItemEx` calls `AddRef` on `async_result_va`, which would re-enter slot
+        // `0x94` (and double-AddRef the transferred ref) for a `0x94`-owned `IMFAsyncResult`.
+        if wc_read_com_slot(async_result_va, 1u32) is .Some(addref) && wc_is_self_slot(addref, 0x94u64) {
+            return .Unavailable
+        }
+        let a: [u64; 2] = [queue_id.to_u64(), async_result_va]
+        let (rc, rep) = wc_dispatch_export("mfplat.dll", "MFPutWorkItemEx", a)
+        if rc == port_wave_abi.WAVE_HOST_OK { .Handled(wc_hr(rep.r0)) } else { .Unavailable }
+    }
+
+    fn mfasfsrcsnk_get_class_object(
+        clsid: port_bytes.Guid,
+        riid: port_bytes.Guid,
+    ) -> win32_t3_mf_codecs_2.HostI32PtrResult {
+        match wc_dll_get_class_object("mfasfsrcsnk.dll", wc_guid_to_bytes(clsid), wc_guid_to_bytes(riid)) {
+            .Some(.Ok(ptr)) => .Handled { hr: 0i32, ptr }
+            .Some(.Err(hr)) => .Handled { hr, ptr: 0u64 }
+            .None => .Unavailable
+        }
+    }
+    fn mfmp4srcsnk_get_class_object(
+        clsid: port_bytes.Guid,
+        riid: port_bytes.Guid,
+    ) -> win32_t3_mf_codecs_2.HostI32PtrResult {
+        match wc_dll_get_class_object("mfmp4srcsnk.dll", wc_guid_to_bytes(clsid), wc_guid_to_bytes(riid)) {
+            .Some(.Ok(ptr)) => .Handled { hr: 0i32, ptr }
+            .Some(.Err(hr)) => .Handled { hr, ptr: 0u64 }
+            .None => .Unavailable
+        }
+    }
+    fn create_byte_stream_handler(
+        _kind: win32_t3_mf_codecs_2.HandlerKind,
+        _riid: port_bytes.Guid,
+    ) -> win32_t3_mf_codecs_2.HostI32PtrResult { .Unavailable }
+    fn open_audio_stream(_stream_va: u64, _is_mp3: bool) -> win32_t3_mf_codecs_2.HostI32PtrResult {
+        .Unavailable
+    }
+    fn inspect_avi(_data: [u8]) -> win32_t3_mf_codecs_2.HostAviResult { .Unavailable }
+    fn open_indexed_stream(
+        _stream_va: u64,
+        _mime: str,
+        _length: u64,
+        _streams: [win32_t3_mf_codecs_2.HostIndexedStream],
+    ) -> win32_t3_mf_codecs_2.HostI32PtrResult { .Unavailable }
+
+    fn fs_is_file(win_path: str) -> win32_t3_mf_codecs_2.HostBoolResult {
+        match wc_vfs_get_attrs(win_path) {
+            .Some(.Ok(attrs)) => .Handled((attrs & WC_ATTR_DIR) == 0u32)
+            .Some(.Err(_)) => .Handled(false)
+            .None => .Unavailable
+        }
+    }
+    fn fs_read_file(win_path: str) -> win32_t3_mf_codecs_2.HostBytesResult {
+        let h = match wc_vfs_open_w(win_path, WC_GENERIC_READ, WC_FILE_SHARE_ALL, WC_OPEN_EXISTING, WC_ATTR_NORMAL) {
+            .Ok(v) => v
+            .Err(err) => {
+                if err == WC_ERR_NOT_SUPPORTED { return .Unavailable }
+                return .Err(wc_hresult_from_win32(err))
+            }
+        }
+        defer { let _ = wc_close_handle(h) }
+        match wc_vfs_read(h, WC_MAX_FILE_IO) {
+            .Ok(bytes) => .Ok(move bytes)
+            .Err(err) => {
+                if err == WC_ERR_NOT_SUPPORTED { .Unavailable } else { .Err(wc_hresult_from_win32(err)) }
+            }
+        }
+    }
+    fn new_guid() -> Option<port_bytes.Guid> { wc_co_create_guid() }
+}
+
+// ---------------------------------------------------------------------------
+// 3. `WaveMfCodecs3Host` (`win32-t3-mf-codecs-3`, slot `0x95`)
+// ---------------------------------------------------------------------------
+
+priv layer WaveMfCodecs3Host: win32_t3_mf_codecs_3.MfCodecs3Host needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wc_probe(addr, len, write) }
+    fn is_valid_com_slot(obj_va: u64, slot: u32) -> bool {
+        let .Some(fn_va) = wc_read_com_slot(obj_va, slot) else { return false }
+        let (ok, valid) = wc_is_valid_callback(fn_va)
+        ok && valid
+    }
+    fn call_com(
+        obj_va: u64,
+        slot: u32,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+    ) -> Option<u64> {
+        let extra: [u64; 6] = [a0, a1, a2, a3, a4, a5]
+        wc_call_com_no_self(0x95u64, obj_va, slot, extra, 0u32, 0u64)
+    }
+    fn call_com_xmm2(obj_va: u64, slot: u32, a0: u64, a1: u64, xmm2_bits: u64) -> Option<u64> {
+        let extra: [u64; 2] = [a0, a1]
+        wc_call_com_no_self(0x95u64, obj_va, slot, extra, 4u32, xmm2_bits)
+    }
+
+    fn co_task_mem_alloc(bytes: u64) -> u64 { wc_cotask_alloc(bytes) ?? 0u64 }
+    fn co_task_mem_free(ptr: u64) { let _ = wc_cotask_free(ptr) }
+    fn sys_alloc_string(text: str) -> u64 { wc_sys_alloc_string(text) ?? 0u64 }
+    fn sys_free_string(bstr: u64) { let _ = wc_sys_free_string(bstr) }
+
+    fn mf_create_attributes(initial_size: u32) -> (i32, u64) {
+        wc_mf_create_u32(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 2u64, initial_size) ?? (WC_E_NOTIMPL, 0u64)
+    }
+    fn mf_create_media_type() -> (i32, u64) {
+        wc_mf_create_0(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 3u64) ?? (WC_E_NOTIMPL, 0u64)
+    }
+    fn mf_create_video_media_type_from_subtype(subtype: port_bytes.Guid) -> (i32, u64) {
+        let .Some(sc) = wc_scratch_alloc(32u64) else { return (WC_E_OUTOFMEMORY, 0u64) }
+        defer wc_scratch_free(sc)
+        wc_write_guid(sc.0, subtype)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0 + 16u64, 0u64)
+        let a: [u64; 2] = [sc.0, sc.0 + 16u64]
+        let (rc, rep) = wc_dispatch_export("mfplat.dll", "MFCreateVideoMediaTypeFromSubtype", a)
+        if rc != port_wave_abi.WAVE_HOST_OK { return (WC_E_NOTIMPL, 0u64) }
+        (wc_hr(rep.r0), port_guest_mem.GuestMemSys.rd_u64(sc.0 + 16u64))
+    }
+    fn mf_create_video_media_type_from_vih2(
+        header_va: u64,
+        size: u32,
+        flags: u64,
+        subtype_va: u64,
+        out_va: u64,
+    ) -> i32 {
+        let a: [u64; 5] = [header_va, size.to_u64(), flags, subtype_va, out_va]
+        let (rc, rep) = wc_dispatch_export_no_self(0x95u64, "mfplat.dll", "MFCreateVideoMediaTypeFromVideoInfoHeader2", a)
+        if rc == port_wave_abi.WAVE_HOST_OK { wc_hr(rep.r0) } else { WC_E_NOTIMPL }
+    }
+    fn mf_create_sample() -> (i32, u64) {
+        wc_mf_create_0(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 5u64) ?? (WC_E_NOTIMPL, 0u64)
+    }
+    fn mf_create_memory_buffer(max_len: u32) -> (i32, u64) {
+        wc_mf_create_u32(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 4u64, max_len) ?? (WC_E_NOTIMPL, 0u64)
+    }
+    fn mf_create_dxgi_surface_buffer(
+        riid: port_bytes.Guid,
+        surface_va: u64,
+        subresource: u32,
+        bottom_up: bool,
+    ) -> (i32, u64) {
+        let .Some(sc) = wc_scratch_alloc(32u64) else { return (WC_E_OUTOFMEMORY, 0u64) }
+        defer wc_scratch_free(sc)
+        wc_write_guid(sc.0, riid)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0 + 16u64, 0u64)
+        let a: [u64; 5] = [sc.0, surface_va, subresource.to_u64(), if bottom_up { 1u64 } else { 0u64 }, sc.0 + 16u64]
+        let (rc, rep) = wc_dispatch_export("mfplat.dll", "MFCreateDXGISurfaceBuffer", a)
+        if rc != port_wave_abi.WAVE_HOST_OK { return (WC_E_NOTIMPL, 0u64) }
+        (wc_hr(rep.r0), port_guest_mem.GuestMemSys.rd_u64(sc.0 + 16u64))
+    }
+    fn mf_create_dx_surface_buffer(
+        riid: port_bytes.Guid,
+        surface_va: u64,
+        bottom_up: bool,
+    ) -> (i32, u64) {
+        let .Some(sc) = wc_scratch_alloc(32u64) else { return (WC_E_OUTOFMEMORY, 0u64) }
+        defer wc_scratch_free(sc)
+        wc_write_guid(sc.0, riid)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0 + 16u64, 0u64)
+        let a: [u64; 4] = [sc.0, surface_va, if bottom_up { 1u64 } else { 0u64 }, sc.0 + 16u64]
+        let (rc, rep) = wc_dispatch_export("mfplat.dll", "MFCreateDXSurfaceBuffer", a)
+        if rc != port_wave_abi.WAVE_HOST_OK { return (WC_E_NOTIMPL, 0u64) }
+        (wc_hr(rep.r0), port_guest_mem.GuestMemSys.rd_u64(sc.0 + 16u64))
+    }
+    fn mf_create_dxgi_device_manager() -> (i32, u32, u64) {
+        let .Some(sc) = wc_scratch_alloc(16u64) else { return (WC_E_OUTOFMEMORY, 0u32, 0u64) }
+        defer wc_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0 + 8u64, 0u64)
+        let a: [u64; 2] = [sc.0, sc.0 + 8u64]
+        let (rc, rep) = wc_dispatch_export("mfplat.dll", "MFCreateDXGIDeviceManager", a)
+        if rc != port_wave_abi.WAVE_HOST_OK { return (WC_E_NOTIMPL, 0u32, 0u64) }
+        (wc_hr(rep.r0), port_guest_mem.GuestMemSys.rd_u32(sc.0), port_guest_mem.GuestMemSys.rd_u64(sc.0 + 8u64))
+    }
+    fn mf_create_async_result(punk_obj: u64, p_callback: u64, punk_state: u64) -> (i32, u64) {
+        wc_mf_create_async_result(punk_obj, p_callback, punk_state) ?? (WC_E_NOTIMPL, 0u64)
+    }
+    fn mf_invoke_callback(p_async_result: u64) -> i32 {
+        let a: [u64; 1] = [p_async_result]
+        let (rc, rep) = wc_dispatch_export("mfplat.dll", "MFInvokeCallback", a)
+        if rc == port_wave_abi.WAVE_HOST_OK { wc_hr(rep.r0) } else { WC_E_NOTIMPL }
+    }
+    fn mf_create_video_sample_allocator(riid_va: u64, out_va: u64) -> i32 {
+        let a: [u64; 2] = [riid_va, out_va]
+        let (rc, rep) = wc_dispatch_export_no_self(0x95u64, "mfplat.dll", "MFCreateVideoSampleAllocator", a)
+        if rc == port_wave_abi.WAVE_HOST_OK { wc_hr(rep.r0) } else { WC_E_NOTIMPL }
+    }
+    fn mfplat_recycle_sample_lease(_lease_id: u64, _sample_va: u64) -> bool { false }
+    fn mf_get_stride_for_bih(fourcc: u32, width: u32) -> (i32, i32) {
+        let .Some(sc) = wc_scratch_alloc(16u64) else { return (WC_E_OUTOFMEMORY, 0i32) }
+        defer wc_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
+        let a: [u64; 3] = [fourcc.to_u64(), width.to_u64(), sc.0]
+        let (rc, rep) = wc_dispatch_export("mfplat.dll", "MFGetStrideForBitmapInfoHeader", a)
+        if rc != port_wave_abi.WAVE_HOST_OK { return (WC_E_NOTIMPL, 0i32) }
+        (wc_hr(rep.r0), port_guest_mem.GuestMemSys.rd_u32(sc.0).cast_signed())
+    }
+    fn mf_get_plane_size(fourcc: u32, width: u32, height: u32) -> (i32, u32) {
+        let .Some(sc) = wc_scratch_alloc(16u64) else { return (WC_E_OUTOFMEMORY, 0u32) }
+        defer wc_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
+        let a: [u64; 4] = [fourcc.to_u64(), width.to_u64(), height.to_u64(), sc.0]
+        let (rc, rep) = wc_dispatch_export("mfplat.dll", "MFGetPlaneSize", a)
+        if rc != port_wave_abi.WAVE_HOST_OK { return (WC_E_NOTIMPL, 0u32) }
+        (wc_hr(rep.r0), port_guest_mem.GuestMemSys.rd_u32(sc.0))
+    }
+    fn mf_calculate_image_size(subtype: port_bytes.Guid, width: u32, height: u32) -> (i32, u32) {
+        wc_mf_calc_image_size(subtype, width, height) ?? (WC_E_NOTIMPL, 0u32)
+    }
+    fn mf_copy_image(
+        dst_va: u64,
+        dst_stride: i32,
+        src_va: u64,
+        src_stride: i32,
+        width_bytes: u32,
+        lines: u32,
+    ) -> i32 {
+        let a: [u64; 6] = [
+            dst_va,
+            dst_stride.cast_unsigned().to_u64(),
+            src_va,
+            src_stride.cast_unsigned().to_u64(),
+            width_bytes.to_u64(),
+            lines.to_u64(),
+        ]
+        let (rc, rep) = wc_dispatch_export("mfplat.dll", "MFCopyImage", a)
+        if rc == port_wave_abi.WAVE_HOST_OK { wc_hr(rep.r0) } else { WC_E_NOTIMPL }
+    }
+    fn mf_init_media_type_from_wfx(mt_va: u64, wfx: [u8]) -> i32 {
+        wc_mf_init_wfx(mt_va, wfx) ?? WC_E_NOTIMPL
+    }
+    fn mf_create_wfx_from_media_type(mt_va: u64) -> Result<Vec<u8>, i32> {
+        wc_mf_create_wfx(mt_va, 0u32) ?? .Err(WC_E_NOTIMPL)
+    }
+
+    fn dmo_register_resampler(name: str, clsid: port_bytes.Guid, category: port_bytes.Guid) -> i32 {
+        let enc = win32_rt_base.utf8_to_utf16le_z(name)
+        let .Some(sc) = wc_scratch_alloc(32u64 + enc.len()) else { return WC_E_OUTOFMEMORY }
+        defer wc_scratch_free(sc)
+        wc_write_guid(sc.0, clsid)
+        wc_write_guid(sc.0 + 16u64, category)
+        let name_va = sc.0 + 32u64
+        if !wc_stage_bytes(name_va, enc.view_of()) { return WC_E_POINTER }
+        let a: [u64; 8] = [name_va, sc.0, sc.0 + 16u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        let (rc, rep) = wc_dispatch_export("msdmo.dll", "DMORegister", a)
+        if rc == port_wave_abi.WAVE_HOST_OK { wc_hr(rep.r0) } else { WC_E_NOTIMPL }
+    }
+    fn dmo_unregister_resampler(clsid: port_bytes.Guid, category: port_bytes.Guid) -> i32 {
+        let .Some(sc) = wc_scratch_alloc(32u64) else { return WC_E_OUTOFMEMORY }
+        defer wc_scratch_free(sc)
+        wc_write_guid(sc.0, clsid)
+        wc_write_guid(sc.0 + 16u64, category)
+        let a: [u64; 2] = [sc.0, sc.0 + 16u64]
+        let (rc, rep) = wc_dispatch_export("msdmo.dll", "DMOUnregister", a)
+        if rc == port_wave_abi.WAVE_HOST_OK { wc_hr(rep.r0) } else { WC_E_NOTIMPL }
+    }
+
+    fn read_win_file(win_path: str) -> Option<Vec<u8>> { wc_vfs_read_all(win_path) }
+
+    fn wmvcore_create_wine_sync_reader(outer_va: u64, out_va: u64) -> i32 {
+        if outer_va != 0u64 { return WC_CLASS_E_NOAGGREGATION }
+        let a: [u64; 3] = [0u64, 1u64, out_va]
+        let (rc, rep) = wc_dispatch_export("wmvcore.dll", "WMCreateSyncReader", a)
+        if rc == port_wave_abi.WAVE_HOST_OK { wc_hr(rep.r0) } else { WC_E_NOTIMPL }
+    }
+    fn wmadmod_create_wine_decoder(outer_va: u64, iid: port_bytes.Guid, out_va: u64) -> i32 {
+        let clsid = wc_guid_to_bytes(win32_t3_mf_codecs_4.CLSID_CWMA_DEC_MEDIA_OBJECT)
+        wc_dll_create_instance(0x95u64, "wmadmod.dll", clsid, outer_va, wc_guid_to_bytes(iid), out_va) ?? WC_E_NOTIMPL
+    }
+    fn iv50_decoder_open(_width: u32, _height: u32) -> Result<u64, i32> { .Err(WC_E_FAIL) }
+    fn iv50_decoder_submit(
+        _handle: u64,
+        _packet: [u8],
+        _has_pts: bool,
+        _pts: i64,
+    ) -> Result<Option<(u32, u32)>, i32> { .Err(WC_E_FAIL) }
+    fn iv50_decoder_render(
+        _handle: u64,
+        _width: u32,
+        _height: u32,
+        _av_format: i32,
+        _subtype: port_bytes.Guid,
+        _stride: i32,
+        _row_bytes: u32,
+        _total_bytes: u32,
+    ) -> Result<Vec<u8>, i32> { .Err(WC_E_FAIL) }
+    fn iv50_decoder_consume(_handle: u64) {}
+    fn iv50_decoder_close(_handle: u64) {}
+}
+
+// ---------------------------------------------------------------------------
+// 4. `WaveMfCodecs4Host` (`win32-t3-mf-codecs-4`, slot `0x96`)
+// ---------------------------------------------------------------------------
+
+priv fn wc_dxva2_display_for_monitor(
+    hmonitor: u64,
+) -> Option<win32_t3_mf_codecs_4.DisplayInfo> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hmonitor == 0u64 { return .None }
+    let .Some(sc) = wc_scratch_alloc(512u64) else { return .None }
+    defer wc_scratch_free(sc)
+    let mi_va = sc.0
+    let dm_va = sc.0 + 128u64
+    let _ = wc_zero_guest(mi_va, 104u64)
+    port_guest_mem.GuestMemSys.wr_u32(mi_va, 104u32)
+    let ma: [u64; 2] = [hmonitor, mi_va]
+    let (mrc, mrep) = wc_op(port_wave_abi.WAVE_OP_USER32_MONITOR_DPI, 4u64, ma)
+    if mrc != port_wave_abi.WAVE_HOST_OK || mrep.r0 == 0u64 { return .None }
+    let top = port_guest_mem.GuestMemSys.rd_u32(mi_va + 8u64).cast_signed()
+    let bottom = port_guest_mem.GuestMemSys.rd_u32(mi_va + 16u64).cast_signed()
+    let dev_va = mi_va + 40u64
+    let name = wc_read_wstr(dev_va, 32u64) ?? ""
+    let height_px: u32 = if bottom > top { (bottom - top).cast_unsigned() } else { 0u32 }
+    let refresh_hz: u32 = 0u32
+    let _ = wc_zero_guest(dm_va, 220u64)
+    port_guest_mem.GuestMemSys.wr_u16(dm_va + 68u64, 220u16)
+    let ea: [u64; 3] = [dev_va, 0xFFFF_FFFFu64, dm_va]
+    let (erc, erep) = wc_dispatch_export("user32.dll", "EnumDisplaySettingsW", ea)
+    if erc == port_wave_abi.WAVE_HOST_OK && erep.r0 != 0u64 {
+        let dm_h = port_guest_mem.GuestMemSys.rd_u32(dm_va + 176u64)
+        let dm_hz = port_guest_mem.GuestMemSys.rd_u32(dm_va + 184u64)
+        if dm_h != 0u32 { height_px = dm_h }
+        if dm_hz != 0u32 { refresh_hz = dm_hz }
+    }
+    let id = wc_lo32(hmonitor)
+    .Some(win32_t3_mf_codecs_4.DisplayInfo {
+        display_id: if id == 0u32 { 1u32 } else { id }
+        name: if name.is_empty() { "\\\\.\\DISPLAY1" } else { move name }
+        refresh_hz
+        height_px
+    })
+}
+
+priv fn wc_mf4_res(res: Option<(i32, u64)>) -> Result<u64, i32> {
+    match res {
+        .Some((hr, ptr)) if hr >= 0i32 => .Ok(ptr)
+        .Some((hr, _)) => .Err(hr)
+        .None => .Err(WC_E_NOTIMPL)
+    }
+}
+
+priv layer WaveMfCodecs4Host: win32_t3_mf_codecs_4.MfCodecs4Host needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wc_probe(addr, len, write) }
+    fn valid_callback(fn_va: u64) -> bool {
+        let (ok, valid) = wc_is_valid_callback(fn_va)
+        ok && valid
+    }
+    fn call_guest8(fn_va: u64, args: [u64]) -> Option<u64> { wc_call_guest(fn_va, args) }
+    fn co_task_mem_alloc(bytes: u64) -> win32_t3_mf_codecs_4.HostPtrResult {
+        match wc_cotask_alloc(bytes) {
+            .Some(ptr) => .Handled(ptr)
+            .None => .Unavailable
+        }
+    }
+    fn co_task_mem_free(ptr: u64) -> bool { wc_cotask_free(ptr) }
+    fn crt_heap_alloc(bytes: u64) -> win32_t3_mf_codecs_4.HostPtrResult {
+        let a: [u64; 1] = [bytes]
+        let (rc, rep) = wc_dispatch_export("ucrtbase.dll", "malloc", a)
+        if rc == port_wave_abi.WAVE_HOST_OK { .Handled(rep.r0) } else { .Unavailable }
+    }
+    fn crt_heap_free(ptr: u64) -> bool {
+        let a: [u64; 1] = [ptr]
+        wc_dispatch_export("ucrtbase.dll", "free", a).0 == port_wave_abi.WAVE_HOST_OK
+    }
+
+    fn mf_create_media_type() -> Result<u64, i32> {
+        wc_mf4_res(wc_mf_create_0(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 3u64))
+    }
+    fn mf_create_attributes(initial_size: u32) -> Result<u64, i32> {
+        wc_mf4_res(wc_mf_create_u32(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 2u64, initial_size))
+    }
+    fn mf_create_sample() -> Result<u64, i32> {
+        wc_mf4_res(wc_mf_create_0(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 5u64))
+    }
+    fn mf_create_memory_buffer(max_len: u32) -> Result<u64, i32> {
+        wc_mf4_res(wc_mf_create_u32(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 4u64, max_len))
+    }
+    fn mf_create_async_result(obj_va: u64, cb_va: u64, state_va: u64) -> Result<u64, i32> {
+        wc_mf4_res(wc_mf_create_async_result(obj_va, cb_va, state_va))
+    }
+    fn mf_invoke_callback(result_va: u64) -> i32 {
+        let a: [u64; 1] = [result_va]
+        let (rc, rep) = wc_dispatch_export("mfplat.dll", "MFInvokeCallback", a)
+        if rc == port_wave_abi.WAVE_HOST_OK { wc_hr(rep.r0) } else { WC_E_NOTIMPL }
+    }
+
+    fn dxva2_lookup_display(hmonitor: u64) -> Option<win32_t3_mf_codecs_4.DisplayInfo> {
+        wc_dxva2_display_for_monitor(hmonitor)
+    }
+    fn dxva2_primary_display() -> Option<win32_t3_mf_codecs_4.DisplayInfo> {
+        let a: [u64; 2] = [0u64, 1u64]
+        let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_USER32_MONITOR_DPI, 3u64, a)
+        if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 { return .None }
+        wc_dxva2_display_for_monitor(rep.r0)
+    }
+    fn dxva2_lock_wait_yield() -> bool {
+        let empty: [u64; 0] = []
+        wc_op(port_wave_abi.WAVE_OP_THREAD_OP, 6u64, empty).0 == port_wave_abi.WAVE_HOST_OK
+    }
+
+    // Honest fail-closed fallbacks matching `MfCodecs4Host.Unavailable` (no WaveHost op)
+    fn rtwq_read_queue_assignment() -> bool { false }
+    fn rtwq_refresh_platform_record(_generation: u64, _startup_count: u32, _mf_sockets: bool) {}
+    fn rtwq_retire_io_port(_generation: u64) {}
+    fn rtwq_retire_system_queues() {}
+    fn rtwq_allocate_work_queue(_queue_type: u32) -> Result<u32, i32> { .Err(WC_E_NOTIMPL) }
+    fn rtwq_allocate_serial_target(_norm_target: u32) -> Result<u32, i32> { .Err(WC_E_NOTIMPL) }
+    fn rtwq_lock_work_queue(_queue_id: u32) -> i32 { WC_E_NOTIMPL }
+    fn rtwq_unlock_work_queue(_queue_id: u32) -> i32 { WC_E_NOTIMPL }
+    fn rtwq_put_work_item(_queue_id: u32, _priority: i32, _result_va: u64, _generation: u64) -> i32 {
+        WC_E_NOTIMPL
+    }
+    fn rtwq_validate_wait_target(_result_va: u64) -> i32 { 0i32 }
+    fn rtwq_start_wait(
+        _key: u64,
+        _events: [u64],
+        _priority: i32,
+        _result_va: u64,
+        _generation: u64,
+    ) -> i32 { WC_E_NOTIMPL }
+    fn rtwq_cancel_wait(_key: u64) -> i32 { win32_t3_mf_codecs_4.MF_E_NOT_FOUND }
+    fn rtwq_schedule_work_item(_result_va: u64, _timeout_ms: i64) -> Result<u64, i32> {
+        .Err(WC_E_NOTIMPL)
+    }
+    fn rtwq_cancel_scheduled_item(_key: u64) -> i32 { win32_t3_mf_codecs_4.MF_E_NOT_FOUND }
+    fn rtwq_start_periodic(_key: u32, _callback_va: u64, _context_va: u64, _period_ms: u64) -> i32 {
+        WC_E_NOTIMPL
+    }
+    fn rtwq_stop_periodic(_key: u32) {}
+    fn rtwq_queue_mmcss_control(_queue_id: u32, _result_va: u64, _generation: u64) -> i32 {
+        WC_E_NOTIMPL
+    }
+    fn rtwq_bind_io_join(_cookie: u64, _queue_id: u32, _h_file: u64, _generation: u64) -> i32 {
+        WC_E_NOTIMPL
+    }
+    fn rtwq_unbind_io_join(_cookie: u64) {}
+
+    fn media_has_decoder(_codec_id: i32) -> bool { false }
+    fn media_decoder_open(
+        _codec_id: i32,
+        _threads: u32,
+        _extradata: [u8],
+        _hint_ch: u16,
+        _hint_sr: u32,
+    ) -> Result<u64, str> { .Err("media decoder backend unavailable") }
+    fn media_decoder_close(_handle: u64) {}
+    fn media_decode_packet(
+        _handle: u64,
+        _data: [u8],
+        _alpha: [u8],
+        _timestamp_ms: u32,
+        _is_drain: bool,
+    ) -> Result<Vec<win32_t3_mf_codecs_4.DecodedMediaFrame>, str> {
+        .Err("media decoder backend unavailable")
+    }
+    fn media_has_demuxer() -> bool { false }
+    fn media_demux_buffer(
+        _container_kind: u32,
+        _buf: [u8],
+        _moov_buf: [u8],
+        _moov_offset: u64,
+        _has_moov_offset: bool,
+        _skip_packets: u64,
+    ) -> Result<win32_t3_mf_codecs_4.DemuxResult, str> { .Err("media demuxer backend unavailable") }
+
+    fn decode_mp3_packet(
+        _packet: [u8],
+        _channels: u16,
+        _sample_rate: u32,
+        _format_tag: u16,
+        _bits_per_sample: u16,
+    ) -> Option<Vec<u8>> { .None }
+    fn wma_decoder_available() -> bool { false }
+    fn wma_decoder_open(
+        _format_tag: u16,
+        _channels: u16,
+        _sample_rate: u32,
+        _avg_bytes_per_sec: u32,
+        _block_align: u16,
+        _bits_per_sample: u16,
+        _extra_data: [u8],
+        _out_format_tag: u16,
+        _out_bits: u16,
+    ) -> Result<u64, i32> { .Err(WC_E_FAIL) }
+    fn wma_decoder_decode(
+        _handle: u64,
+        _has_packet: bool,
+        _packet: [u8],
+        _has_time: bool,
+        _time_hns: i64,
+    ) -> Result<Option<win32_t3_mf_codecs_4.WmaDecodedBlock>, i32> { .Err(WC_E_FAIL) }
+    fn wma_decoder_close(_handle: u64) {}
+    fn winedmo_av_available() -> bool { false }
+    fn winedmo_av_supports(_mime: str) -> bool { false }
+    fn winedmo_av_open(
+        _stream_va: u64,
+        _stream_size: u64,
+        _url_units: [u16],
+    ) -> Result<win32_t3_mf_codecs_4.WinedmoOpenInfo, i32> {
+        .Err(win32_t3_mf_codecs_4.STATUS_NOT_SUPPORTED)
+    }
+    fn winedmo_av_read(_handle: u64) -> Result<win32_t3_mf_codecs_4.WinedmoPacketInfo, i32> {
+        .Err(win32_t3_mf_codecs_4.STATUS_NOT_SUPPORTED)
+    }
+    fn winedmo_av_seek(_handle: u64, _time_hns: i64) -> i32 {
+        win32_t3_mf_codecs_4.STATUS_NOT_SUPPORTED
+    }
+    fn winedmo_av_close(_handle: u64) {}
+}

@@ -1,0 +1,652 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveHost` v2 layers for `win32-t3-dshow-vfw-{1,2}`
+/// (slots `0x97`, `0x98`), including in-shard sibling bridging (`0x98 -> 0x97`).
+namespace win32_shard_codecs
+
+// ---------------------------------------------------------------------------
+// 1. `WaveDshowVfw1Host` (`win32-t3-dshow-vfw-1`, slot `0x97`)
+// ---------------------------------------------------------------------------
+
+priv fn wc_create_window_ex_w(
+    ex_style: u32,
+    class_name: str,
+    title: Option<str>,
+    style: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    parent: u64,
+    menu_or_id: u64,
+    hinstance: u64,
+    param: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let c_enc = win32_rt_base.utf8_to_utf16le_z(class_name)
+    let t_enc: Vec<u8> = match title {
+        .Some(t) => win32_rt_base.utf8_to_utf16le_z(t)
+        .None => []
+    }
+    let has_title = !t_enc.is_empty()
+    let .Some(sc) = wc_scratch_alloc(c_enc.len() + t_enc.len()) else { return 0u64 }
+    defer wc_scratch_free(sc)
+    let cls_va = sc.0
+    let ttl_va = if has_title { sc.0 + c_enc.len() } else { 0u64 }
+    if !wc_stage_bytes(cls_va, c_enc.view_of()) { return 0u64 }
+    if has_title && !wc_stage_bytes(ttl_va, t_enc.view_of()) { return 0u64 }
+    let a: [u64; 12] = [
+        ex_style.to_u64(),
+        cls_va,
+        ttl_va,
+        style.to_u64(),
+        x.cast_unsigned().to_u64(),
+        y.cast_unsigned().to_u64(),
+        w.cast_unsigned().to_u64(),
+        h.cast_unsigned().to_u64(),
+        parent,
+        menu_or_id,
+        hinstance,
+        param,
+    ]
+    let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 0u64, a)
+    if rc == port_wave_abi.WAVE_HOST_OK { rep.r0 } else { 0u64 }
+}
+
+priv layer WaveDshowVfw1Host: win32_t3_dshow_vfw_1.DshowVfw1Host needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn probe_memory(addr: u64, len: u64, write: bool) -> Option<bool> {
+        .Some(wc_probe(addr, len, write))
+    }
+    fn is_code_ptr(addr: u64) -> Option<bool> {
+        let (ok, valid) = wc_is_valid_callback(addr)
+        if ok { .Some(valid) } else { .None }
+    }
+    fn call_guest8(
+        fn_va: u64,
+        a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64,
+    ) -> Option<u64> {
+        let a: [u64; 8] = [a0, a1, a2, a3, a4, a5, a6, a7]
+        wc_call_guest(fn_va, a)
+    }
+
+    fn task_alloc(bytes: u64) -> Option<u64> { wc_cotask_alloc(bytes) }
+    fn task_free(ptr: u64) -> bool { wc_cotask_free(ptr) }
+    fn sys_alloc_string(text: str) -> Option<u64> { wc_sys_alloc_string(text) }
+    fn sys_free_string(bstr: u64) -> bool { wc_sys_free_string(bstr) }
+
+    fn create_event(manual_reset: bool, initial_state: bool) -> u64 {
+        let a: [u64; 4] = [
+            0u64,
+            if manual_reset { 1u64 } else { 0u64 },
+            if initial_state { 1u64 } else { 0u64 },
+            0u64,
+        ]
+        let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_EVENT_CREATE_OPEN, 2u64, a)
+        if rc == port_wave_abi.WAVE_HOST_OK { rep.r0 } else { 0u64 }
+    }
+    fn set_event(handle: u64) -> bool {
+        let a: [u64; 1] = [handle]
+        let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_EVENT_OP, 0u64, a)
+        rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+    }
+    fn reset_event(handle: u64) -> bool {
+        let a: [u64; 1] = [handle]
+        let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_EVENT_OP, 1u64, a)
+        rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+    }
+    fn release_semaphore(handle: u64, count: i32) -> bool {
+        let a: [u64; 3] = [handle, count.cast_unsigned().to_u64(), 0u64]
+        let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_SEMAPHORE_OP, 4u64, a)
+        rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+    }
+    fn wait_for_single_object(handle: u64, timeout_ms: u32) -> u32 {
+        let a: [u64; 2] = [handle, timeout_ms.to_u64()]
+        let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_HANDLE_WAIT_SINGLE, 1u64, a)
+        if rc == port_wave_abi.WAVE_HOST_OK { wc_lo32(rep.r0) } else { win32_t3_dshow_vfw_1.WAIT_FAILED }
+    }
+    fn close_handle(handle: u64) -> bool { wc_close_handle(handle) }
+
+    fn monotonic_100ns() -> Option<i64> {
+        let ns = wc_mono_ns()?
+        .Some((ns / 100u64).cast_signed())
+    }
+    fn schedule_advise(_cookie: u64, _handle: u64, _due_time_100ns: i64, _period_100ns: i64) -> bool {
+        false
+    }
+    fn cancel_advise(_cookie: u64) {}
+
+    fn file_exists(win_path: str) -> bool {
+        wc_vfs_get_attrs(win_path) is .Some(.Ok(_))
+    }
+    fn file_is_regular(win_path: str) -> bool {
+        if wc_vfs_get_attrs(win_path) is .Some(.Ok(attrs)) {
+            (attrs & WC_ATTR_DIR) == 0u32
+        } else {
+            false
+        }
+    }
+    fn file_size(win_path: str) -> Option<u64> {
+        let .Ok(h) = wc_vfs_open_w(win_path, WC_GENERIC_READ, WC_FILE_SHARE_ALL, WC_OPEN_EXISTING, WC_ATTR_NORMAL) else {
+            return .None
+        }
+        defer { let _ = wc_close_handle(h) }
+        wc_vfs_file_size(h)
+    }
+    fn file_read_at(win_path: str, offset: u64, max_len: u64) -> Option<Vec<u8>> {
+        let .Ok(h) = wc_vfs_open_w(win_path, WC_GENERIC_READ, WC_FILE_SHARE_ALL, WC_OPEN_EXISTING, WC_ATTR_NORMAL) else {
+            return .None
+        }
+        defer { let _ = wc_close_handle(h) }
+        if offset > 0u64 && wc_vfs_seek(h, offset.cast_signed()).is_err() { return .None }
+        wc_vfs_read(h, max_len).ok()
+    }
+    fn file_write_all(win_path: str, data: [u8]) -> bool {
+        let .Ok(h) = wc_vfs_open_w(win_path, WC_GENERIC_WRITE, 0u32, WC_CREATE_ALWAYS, WC_ATTR_NORMAL) else {
+            return false
+        }
+        defer { let _ = wc_close_handle(h) }
+        wc_vfs_write_all(h, data)
+    }
+
+    fn register_capture_class(class_name: str, wndproc_va: u64, bg_brush: u64) -> bool {
+        let enc = win32_rt_base.utf8_to_utf16le_z(class_name)
+        let .Some(sc) = wc_scratch_alloc(80u64 + enc.len()) else { return false }
+        defer wc_scratch_free(sc)
+        let wc_va = sc.0
+        let cls_va = sc.0 + 80u64
+        if !wc_stage_bytes(cls_va, enc.view_of()) { return false }
+        let _ = wc_zero_guest(wc_va, 80u64)
+        port_guest_mem.GuestMemSys.wr_u32(wc_va, 80u32)
+        port_guest_mem.GuestMemSys.wr_u64(wc_va + 8u64, wndproc_va)
+        port_guest_mem.GuestMemSys.wr_u64(wc_va + 48u64, bg_brush)
+        port_guest_mem.GuestMemSys.wr_u64(wc_va + 64u64, cls_va)
+        let a: [u64; 1] = [wc_va]
+        let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 0u64, a)
+        rc == port_wave_abi.WAVE_HOST_OK && wc_lo16(rep.r0) != 0u16
+    }
+    fn create_window_ex_w(
+        class_name: str,
+        title: Option<str>,
+        style: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        parent: u64,
+        menu_or_id: u64,
+    ) -> u64 {
+        wc_create_window_ex_w(0u32, class_name, title, style, x, y, width, height, parent, menu_or_id, 0u64, 0u64)
+    }
+    fn def_window_proc_w(hwnd: u64, msg: u32, wparam: u64, lparam: u64) -> u64 {
+        let a: [u64; 4] = [hwnd, msg.to_u64(), wparam, lparam]
+        let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 5u64, a)
+        if rc == port_wave_abi.WAVE_HOST_OK { rep.r0 } else { 0u64 }
+    }
+
+    fn ndr_dll_get_class_object(
+        clsid_va: u64,
+        iid_va: u64,
+        out_va: u64,
+        proxy_file_list_va: u64,
+        proxy_clsid_va: u64,
+        factory_va: u64,
+    ) -> i32 {
+        let a: [u64; 6] = [clsid_va, iid_va, out_va, proxy_file_list_va, proxy_clsid_va, factory_va]
+        let (rc, rep) = wc_dispatch_export("rpcrt4.dll", "NdrDllGetClassObject", a)
+        if rc == port_wave_abi.WAVE_HOST_OK { wc_hr(rep.r0) } else { WC_E_NOTIMPL }
+    }
+
+    fn ic_locate(fcc_type: u32, fcc_handler: u32, lpbi_in: u64, lpbi_out: u64, flags: u16) -> u64 {
+        let a: [u64; 5] = [fcc_type.to_u64(), fcc_handler.to_u64(), lpbi_in, lpbi_out, flags.to_u64()]
+        let (rc, rep) = wc_dispatch_export("msvfw32.dll", "ICLocate", a)
+        if rc == port_wave_abi.WAVE_HOST_OK { rep.r0 } else { 0u64 }
+    }
+    fn ic_send_message(hic: u64, msg: u32, dw1: u64, dw2: u64) -> i64 {
+        let a: [u64; 4] = [hic, msg.to_u64(), dw1, dw2]
+        let (rc, rep) = wc_dispatch_export("msvfw32.dll", "ICSendMessage", a)
+        if rc == port_wave_abi.WAVE_HOST_OK { rep.r0.cast_signed() } else { -1i64 }
+    }
+    fn ic_close(hic: u64) -> i64 {
+        let a: [u64; 1] = [hic]
+        let (rc, rep) = wc_dispatch_export("msvfw32.dll", "ICClose", a)
+        if rc == port_wave_abi.WAVE_HOST_OK { rep.r0.cast_signed() } else { 0i64 }
+    }
+    fn co_create_external(
+        clsid: port_bytes.Guid,
+        iid: port_bytes.Guid,
+    ) -> win32_t3_dshow_vfw_1.HostPtrResult {
+        match wc_co_create_instance(wc_guid_to_bytes(clsid), 0u64, 5u32, wc_guid_to_bytes(iid)) {
+            .Some(.Ok(ptr)) => win32_t3_dshow_vfw_1.HostPtrResult { hr: 0i32, ptr }
+            .Some(.Err(hr)) => win32_t3_dshow_vfw_1.HostPtrResult { hr, ptr: 0u64 }
+            .None => win32_t3_dshow_vfw_1.HostPtrResult {
+                hr: win32_t3_dshow_vfw_1.CLASS_E_CLASSNOTAVAILABLE
+                ptr: 0u64
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `WaveDshowVfw2Host` (`win32-t3-dshow-vfw-2`, slot `0x98`)
+// ---------------------------------------------------------------------------
+
+priv const WC_SIBLING_CLAIM_TIMEOUT_NS: u64 = 50_000_000u64
+
+priv fn wc_create_std_filter_in_vfw1(
+    mut st: win32_t3_dshow_vfw_1.DshowVfw1State,
+    clsid: port_bytes.Guid,
+    name: str,
+    specs: [(str, u32)],
+    misc_flags: u32,
+    iid: port_bytes.Guid,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    provide { WaveDshowVfw1Host } {
+        win32_t3_dshow_vfw_1.create_standard_filter_public(
+            mut st, clsid, name, specs, misc_flags, iid, out_va,
+        )
+    }
+}
+
+priv fn wc_ft_to_stamp(ft: u64, length: u64) -> win32_t3_dshow_vfw_2.FileStamp {
+    if ft < WC_FT_UNIX_EPOCH {
+        return win32_t3_dshow_vfw_2.FileStamp { length, mtime_sec: 0i64, mtime_nsec: 0u32 }
+    }
+    let d = ft - WC_FT_UNIX_EPOCH
+    win32_t3_dshow_vfw_2.FileStamp {
+        length
+        mtime_sec: (d / 10_000_000u64).cast_signed()
+        mtime_nsec: ((d % 10_000_000u64) * 100u64).to_u32()
+    }
+}
+
+priv layer WaveDshowVfw2Host(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_t3_dshow_vfw_2.DshowVfw2Host needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wc_probe(addr, len, write) }
+    fn string_page_prefix(addr: u64, max_len: u64) -> u64 {
+        if max_len == 0u64 || addr < WC_MIN_USER_VA || addr >= WC_MAX_USER_VA { return 0u64 }
+        let page_end = (addr & 0xFFFF_FFFF_FFFF_F000u64) + 0x1000u64
+        let limit = if page_end > WC_MAX_USER_VA { WC_MAX_USER_VA } else { page_end }
+        let take = std.num.min(max_len, limit - addr)
+        if wc_probe(addr, take, false) { take } else { 0u64 }
+    }
+    fn call_guest8(
+        fn_va: u64,
+        a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64,
+    ) -> Option<u64> {
+        let a: [u64; 8] = [a0, a1, a2, a3, a4, a5, a6, a7]
+        wc_call_guest(fn_va, a)
+    }
+    fn current_tid() -> u32 {
+        let empty: [u64; 0] = []
+        let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_GET_PID_TID, 0u64, empty)
+        if rc == port_wave_abi.WAVE_HOST_OK { wc_lo32(rep.r1) } else { 1u32 }
+    }
+    fn monotonic_ms() -> u64 {
+        match wc_mono_ns() {
+            .Some(ns) => ns / 1_000_000u64
+            .None => 0u64
+        }
+    }
+
+    fn ole_initialize() -> i32 {
+        let a: [u64; 1] = [0u64]
+        let (rc, rep) = wc_dispatch_export("ole32.dll", "OleInitialize", a)
+        if rc == port_wave_abi.WAVE_HOST_OK { return wc_hr(rep.r0) }
+        let (rc2, rep2) = wc_op(port_wave_abi.WAVE_OP_CO_APARTMENT_OP, 1u64, a)
+        if rc2 == port_wave_abi.WAVE_HOST_OK { wc_hr(rep2.r0) } else { WC_E_NOTIMPL }
+    }
+    fn ole_uninitialize() {
+        let empty: [u64; 0] = []
+        if wc_dispatch_export("ole32.dll", "OleUninitialize", empty).0 != port_wave_abi.WAVE_HOST_OK {
+            let _ = wc_op(port_wave_abi.WAVE_OP_CO_APARTMENT_OP, 2u64, empty)
+        }
+    }
+    fn co_create_instance(
+        clsid: win32_t3_dshow_vfw_2.Guid16,
+        outer: u64,
+        clsctx: u32,
+        iid: win32_t3_dshow_vfw_2.Guid16,
+    ) -> Result<u64, i32> {
+        wc_co_create_instance(clsid.bytes, outer, clsctx, iid.bytes) ?? .Err(WC_REGDB_E_CLASSNOTREG)
+    }
+    fn co_task_mem_alloc(size: u64) -> u64 { wc_cotask_alloc(size) ?? 0u64 }
+    fn co_task_mem_free(ptr: u64) { let _ = wc_cotask_free(ptr) }
+
+    fn quartz_create_instance(
+        clsid: win32_t3_dshow_vfw_2.Guid16,
+        iid: win32_t3_dshow_vfw_2.Guid16,
+    ) -> Result<u64, i32> {
+        let .Some(sc) = wc_scratch_alloc(16u64) else { return .Err(WC_E_OUTOFMEMORY) }
+        defer wc_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+        let .Some(hr) = wc_dll_create_instance(0x98u64, "quartz.dll", clsid.bytes, 0u64, iid.bytes, sc.0) else {
+            return .Err(WC_E_FAIL)
+        }
+        if hr >= 0i32 { .Ok(port_guest_mem.GuestMemSys.rd_u64(sc.0)) } else { .Err(hr) }
+    }
+    fn quartz_create_enum_pins(pins: Vec<u64>) -> u64 {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_t3_dshow_vfw_1.DshowVfw1State>>(SLOT_T3_DSHOW_VFW_1, WC_SIBLING_CLAIM_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_t3_dshow_vfw_1.DshowVfw1State.new()) }
+                    let res = win32_t3_dshow_vfw_1.create_enum_pins_public(mut value[0], pins.view_of())
+                    tbl.release<Vec<win32_t3_dshow_vfw_1.DshowVfw1State>>(SLOT_T3_DSHOW_VFW_1, move lease, move value)
+                    res
+                }
+                .Reentrant | .Contended | .Invalid => 0u64
+            }
+        }
+    }
+    fn quartz_create_pin(owner_filter: u64, name: str, dir: u32) -> u64 {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_t3_dshow_vfw_1.DshowVfw1State>>(SLOT_T3_DSHOW_VFW_1, WC_SIBLING_CLAIM_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_t3_dshow_vfw_1.DshowVfw1State.new()) }
+                    let empty_mt: Vec<win32_t3_dshow_vfw_1.OwnedMediaType> = []
+                    let res = win32_t3_dshow_vfw_1.create_pin_public(mut value[0], owner_filter, name, dir, empty_mt.view_of())
+                    tbl.release<Vec<win32_t3_dshow_vfw_1.DshowVfw1State>>(SLOT_T3_DSHOW_VFW_1, move lease, move value)
+                    res
+                }
+                .Reentrant | .Contended | .Invalid => 0u64
+            }
+        }
+    }
+    fn quartz_detach_pin_owner(pin: u64) {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_t3_dshow_vfw_1.DshowVfw1State>>(SLOT_T3_DSHOW_VFW_1, WC_SIBLING_CLAIM_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    if !value.is_empty() {
+                        win32_t3_dshow_vfw_1.detach_pin_owner(mut value[0], pin)
+                    }
+                    tbl.release<Vec<win32_t3_dshow_vfw_1.DshowVfw1State>>(SLOT_T3_DSHOW_VFW_1, move lease, move value)
+                }
+                .Reentrant | .Contended | .Invalid => {}
+            }
+        }
+    }
+    fn quartz_create_standard_filter(
+        clsid: win32_t3_dshow_vfw_2.Guid16,
+        name: str,
+        pins: Vec<win32_t3_dshow_vfw_2.PinSpec>,
+        misc_flags: u32,
+        iid: win32_t3_dshow_vfw_2.Guid16,
+    ) -> Result<u64, i32> {
+        let .Some(sc) = wc_scratch_alloc(16u64) else { return .Err(WC_E_OUTOFMEMORY) }
+        defer wc_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+        let specs: Vec<(str, u32)> = Vec.with_capacity(pins.len())
+        for i in 0u64..pins.len() {
+            specs.push((pins[i].name.clone(), pins[i].dir))
+        }
+        let g_clsid = wc_guid_from_bytes(clsid.bytes)
+        let g_iid = wc_guid_from_bytes(iid.bytes)
+        let hr = sh.with { tbl =>
+            match tbl.claim<Vec<win32_t3_dshow_vfw_1.DshowVfw1State>>(SLOT_T3_DSHOW_VFW_1, WC_SIBLING_CLAIM_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_t3_dshow_vfw_1.DshowVfw1State.new()) }
+                    let r = wc_create_std_filter_in_vfw1(
+                        mut value[0], g_clsid, name, specs.view_of(), misc_flags, g_iid, sc.0,
+                    )
+                    tbl.release<Vec<win32_t3_dshow_vfw_1.DshowVfw1State>>(SLOT_T3_DSHOW_VFW_1, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => WC_E_NOTIMPL
+            }
+        }
+        if hr >= 0i32 { .Ok(port_guest_mem.GuestMemSys.rd_u64(sc.0)) } else { .Err(hr) }
+    }
+
+    fn global_alloc(flags: u32, size: u64) -> u64 {
+        let a: [u64; 2] = [flags.to_u64(), size]
+        let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_ALLOC, 0u64, a)
+        if rc == port_wave_abi.WAVE_HOST_OK { rep.r0 } else { 0u64 }
+    }
+    fn global_lock(hmem: u64) -> u64 {
+        let a: [u64; 1] = [hmem]
+        let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_LOCK, 0u64, a)
+        if rc == port_wave_abi.WAVE_HOST_OK { rep.r0 } else { 0u64 }
+    }
+    fn global_unlock(hmem: u64) -> bool {
+        let a: [u64; 1] = [hmem]
+        let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_LOCK, 1u64, a)
+        rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+    }
+    fn global_size(hmem: u64) -> u64 {
+        let a: [u64; 1] = [hmem]
+        let (rc, rep) = wc_dispatch_export("kernel32.dll", "GlobalSize", a)
+        if rc == port_wave_abi.WAVE_HOST_OK { rep.r0 } else { 0u64 }
+    }
+    fn global_free(hmem: u64) -> u64 {
+        let a: [u64; 1] = [hmem]
+        let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_FREE, 0u64, a)
+        if rc == port_wave_abi.WAVE_HOST_OK { rep.r0 } else { hmem }
+    }
+    fn heap_size(ptr: u64) -> Option<u64> {
+        if ptr == 0u64 { return .None }
+        let a: [u64; 3] = [0u64, 0u64, ptr]
+        let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_HEAP_SIZE, 0u64, a)
+        if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != std.u64.MAX { .Some(rep.r0) } else { .None }
+    }
+    fn heap_free(ptr: u64) -> bool {
+        if ptr == 0u64 { return true }
+        let a: [u64; 3] = [0u64, 0u64, ptr]
+        let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_HEAP_FREE, 0u64, a)
+        rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+    }
+
+    fn vfs_open(win_path: str, access: u32, share: u32, create: bool) -> Result<u64, i32> {
+        let disp = if create { WC_CREATE_ALWAYS } else { WC_OPEN_EXISTING }
+        match wc_vfs_open_w(win_path, access, share, disp, WC_ATTR_NORMAL) {
+            .Ok(h) => .Ok(h)
+            .Err(_) => .Err(win32_t3_dshow_vfw_2.AVIERR_FILEOPEN)
+        }
+    }
+    fn vfs_stat(fd: u64) -> Option<win32_t3_dshow_vfw_2.FileStamp> {
+        let .Some(sc) = wc_scratch_alloc(64u64) else { return .None }
+        defer wc_scratch_free(sc)
+        let a: [u64; 2] = [fd, sc.0]
+        let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 11u64, a)
+        if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 { return .None }
+        let mtime = port_guest_mem.GuestMemSys.rd_u64(sc.0 + 20u64)
+        let sz_hi = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 32u64).to_u64()
+        let sz_lo = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 36u64).to_u64()
+        .Some(wc_ft_to_stamp(mtime, (sz_hi << 32u32) | sz_lo))
+    }
+    fn vfs_read_at(fd: u64, offset: u64, len: u64) -> Option<Vec<u8>> {
+        if wc_vfs_seek(fd, offset.cast_signed()).is_err() { return .None }
+        wc_vfs_read(fd, len).ok()
+    }
+    fn vfs_write_all(fd: u64, bytes: Vec<u8>) -> bool {
+        if wc_vfs_seek(fd, 0i64).is_err() { return false }
+        wc_vfs_write_all(fd, bytes.view_of())
+    }
+    fn vfs_set_len(fd: u64, len: u64) -> bool {
+        if wc_vfs_seek(fd, len.cast_signed()).is_err() { return false }
+        wc_vfs_set_eof(fd) == 0u32
+    }
+    fn vfs_close(fd: u64) { let _ = wc_close_handle(fd) }
+    fn vfs_read_file_head(win_path: str, max_bytes: u64) -> Option<win32_t3_dshow_vfw_2.FileHead> {
+        let .Ok(h) = wc_vfs_open_w(win_path, WC_GENERIC_READ, WC_FILE_SHARE_ALL, WC_OPEN_EXISTING, WC_ATTR_NORMAL) else {
+            return .None
+        }
+        defer { let _ = wc_close_handle(h) }
+        let total_len = wc_vfs_file_size(h)?
+        let take = std.num.min(total_len, max_bytes)
+        let .Ok(data) = wc_vfs_read(h, take) else { return .None }
+        .Some(win32_t3_dshow_vfw_2.FileHead { data: move data, total_len })
+    }
+    fn vfs_alloc_cap_file(win_path: str, size: u64) -> i32 {
+        let h = match wc_vfs_open_w(win_path, WC_GENERIC_WRITE, 0u32, WC_CREATE_ALWAYS, WC_ATTR_NORMAL) {
+            .Ok(v) => v
+            .Err(err) => return wc_hresult_from_win32(err)
+        }
+        defer { let _ = wc_close_handle(h) }
+        if wc_vfs_seek(h, size.cast_signed()) is .Err(err) { return wc_hresult_from_win32(err) }
+        wc_hresult_from_win32(wc_vfs_set_eof(h))
+    }
+    fn vfs_copy_file(old_win_path: str, new_win_path: str) -> i32 {
+        wc_hresult_from_win32(wc_vfs_copy_w(old_win_path, new_win_path))
+    }
+
+    fn open_clipboard(hwnd: u64) -> bool {
+        let a: [u64; 1] = [hwnd]
+        let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_USER32_CLIPBOARD, 0u64, a)
+        rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+    }
+    fn close_clipboard() -> bool {
+        let empty: [u64; 0] = []
+        let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_USER32_CLIPBOARD, 1u64, empty)
+        rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+    }
+    fn empty_clipboard() -> bool {
+        let empty: [u64; 0] = []
+        let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_USER32_CLIPBOARD, 2u64, empty)
+        rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+    }
+    fn get_clipboard_data(format: u32) -> u64 {
+        let a: [u64; 1] = [format.to_u64()]
+        let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_USER32_CLIPBOARD, 3u64, a)
+        if rc == port_wave_abi.WAVE_HOST_OK { rep.r0 } else { 0u64 }
+    }
+    fn set_clipboard_data(format: u32, handle: u64) -> u64 {
+        let a: [u64; 2] = [format.to_u64(), handle]
+        let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_USER32_CLIPBOARD, 4u64, a)
+        if rc == port_wave_abi.WAVE_HOST_OK { rep.r0 } else { 0u64 }
+    }
+
+    fn gdi_create_compatible_dc(hdc: u64) -> u64 {
+        let a: [u64; 1] = [hdc]
+        let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_GDI32_DC_OP, 2u64, a)
+        if rc == port_wave_abi.WAVE_HOST_OK { rep.r0 } else { 0u64 }
+    }
+    fn gdi_create_dib_section(
+        hdc: u64,
+        bmi_va: u64,
+        usage: u32,
+    ) -> win32_t3_dshow_vfw_2.DibSectionResult {
+        let .Some(sc) = wc_scratch_alloc(16u64) else {
+            return win32_t3_dshow_vfw_2.DibSectionResult {}
+        }
+        defer wc_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+        let a: [u64; 6] = [hdc, bmi_va, usage.to_u64(), sc.0, 0u64, 0u64]
+        let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_GDI32_BITMAP_OP, 2u64, a)
+        if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 {
+            return win32_t3_dshow_vfw_2.DibSectionResult {}
+        }
+        win32_t3_dshow_vfw_2.DibSectionResult {
+            hbitmap: rep.r0
+            bits_va: port_guest_mem.GuestMemSys.rd_u64(sc.0)
+        }
+    }
+    fn gdi_select_object(hdc: u64, hobj: u64) -> u64 {
+        let a: [u64; 2] = [hdc, hobj]
+        let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 0u64, a)
+        if rc == port_wave_abi.WAVE_HOST_OK { rep.r0 } else { 0u64 }
+    }
+    fn gdi_delete_dc(hdc: u64) -> bool {
+        let a: [u64; 1] = [hdc]
+        let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_GDI32_DC_OP, 3u64, a)
+        rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+    }
+    fn gdi_delete_object(hobj: u64) -> bool {
+        let a: [u64; 1] = [hobj]
+        let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 1u64, a)
+        rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+    }
+    fn gdi_create_palette(logpal_va: u64) -> u64 {
+        let a: [u64; 1] = [logpal_va]
+        let (rc, rep) = wc_dispatch_export("gdi32.dll", "CreatePalette", a)
+        if rc == port_wave_abi.WAVE_HOST_OK { rep.r0 } else { 0u64 }
+    }
+    fn gdi_stretch_blt(
+        dst_dc: u64, xd: i32, yd: i32, wd: i32, hd: i32,
+        src_dc: u64, xs: i32, ys: i32, ws: i32, hs: i32, rop: u32,
+    ) -> bool {
+        let a: [u64; 11] = [
+            dst_dc,
+            xd.cast_unsigned().to_u64(),
+            yd.cast_unsigned().to_u64(),
+            wd.cast_unsigned().to_u64(),
+            hd.cast_unsigned().to_u64(),
+            src_dc,
+            xs.cast_unsigned().to_u64(),
+            ys.cast_unsigned().to_u64(),
+            ws.cast_unsigned().to_u64(),
+            hs.cast_unsigned().to_u64(),
+            rop.to_u64(),
+        ]
+        let (rc, rep) = wc_dispatch_export("gdi32.dll", "StretchBlt", a)
+        rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+    }
+    fn user_register_class_w(
+        style: u32,
+        wndproc: u64,
+        cls_extra: i32,
+        wnd_extra: i32,
+        background: u64,
+        class_name: str,
+    ) -> u16 {
+        let enc = win32_rt_base.utf8_to_utf16le_z(class_name)
+        let .Some(sc) = wc_scratch_alloc(72u64 + enc.len()) else { return 0u16 }
+        defer wc_scratch_free(sc)
+        let wc_va = sc.0
+        let cls_va = sc.0 + 72u64
+        if !wc_stage_bytes(cls_va, enc.view_of()) { return 0u16 }
+        let _ = wc_zero_guest(wc_va, 72u64)
+        port_guest_mem.GuestMemSys.wr_u32(wc_va, style)
+        port_guest_mem.GuestMemSys.wr_u64(wc_va + 8u64, wndproc)
+        port_guest_mem.GuestMemSys.wr_u32(wc_va + 16u64, cls_extra.cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(wc_va + 20u64, wnd_extra.cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u64(wc_va + 48u64, background)
+        port_guest_mem.GuestMemSys.wr_u64(wc_va + 64u64, cls_va)
+        let a: [u64; 1] = [wc_va]
+        let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 2u64, a)
+        if rc == port_wave_abi.WAVE_HOST_OK { wc_lo16(rep.r0) } else { 0u16 }
+    }
+    fn user_create_window_ex_w(
+        ex_style: u32,
+        class_name: str,
+        title: str,
+        style: u32,
+        x: i32, y: i32, w: i32, h: i32,
+        parent: u64,
+        hinstance: u64,
+        param: u64,
+    ) -> u64 {
+        wc_create_window_ex_w(ex_style, class_name, .Some(title.clone()), style, x, y, w, h, parent, 0u64, hinstance, param)
+    }
+    fn user_def_window_proc_w(hwnd: u64, msg: u32, wparam: u64, lparam: i64) -> i64 {
+        let a: [u64; 4] = [hwnd, msg.to_u64(), wparam, lparam.cast_unsigned()]
+        let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 5u64, a)
+        if rc == port_wave_abi.WAVE_HOST_OK { rep.r0.cast_signed() } else { 0i64 }
+    }
+    fn comdlg_get_open_file_name_a(lpofn: u64) -> i32 {
+        let a: [u64; 1] = [lpofn]
+        let (rc, rep) = wc_dispatch_export("comdlg32.dll", "GetOpenFileNameA", a)
+        if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 { 1i32 } else { 0i32 }
+    }
+    fn comdlg_get_open_file_name_w(lpofn: u64) -> i32 {
+        let a: [u64; 1] = [lpofn]
+        let (rc, rep) = wc_dispatch_export("comdlg32.dll", "GetOpenFileNameW", a)
+        if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 { 1i32 } else { 0i32 }
+    }
+    fn comdlg_get_save_file_name_a(lpofn: u64) -> i32 {
+        let a: [u64; 1] = [lpofn]
+        let (rc, rep) = wc_dispatch_export("comdlg32.dll", "GetSaveFileNameA", a)
+        if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 { 1i32 } else { 0i32 }
+    }
+    fn comdlg_get_save_file_name_w(lpofn: u64) -> i32 {
+        let a: [u64; 1] = [lpofn]
+        let (rc, rep) = wc_dispatch_export("comdlg32.dll", "GetSaveFileNameW", a)
+        if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 { 1i32 } else { 0i32 }
+    }
+}
