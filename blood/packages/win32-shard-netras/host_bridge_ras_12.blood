@@ -1,0 +1,310 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveHost` v2 bridge layers for `win32-t3-net-ras-1` (`0xA4`) and
+/// `win32-t3-net-ras-2` (`0xA5`).
+namespace win32_shard_netras
+
+// ---------------------------------------------------------------------------
+// 5. `WaveNetRas1Host` (`win32-t3-net-ras-1`, slot `0xA4`)
+// ---------------------------------------------------------------------------
+
+priv layer WaveNetRas1Host: win32_t3_net_ras_1.NetRas1Host needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wb_probe(addr, len, write) }
+    fn same_allocation_generation(_a: u64, _b: u64) -> bool { true }
+    fn is_valid_callback(addr: u64) -> bool { wb_is_valid_cb(addr) }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> { wb_call_raw_va(fn_va, args) }
+    fn now_filetime() -> u64 { wb_now_filetime() ?? 0u64 }
+    fn current_pid() -> u32 { match wb_pid_tid() { .Some((p, _)) => p, .None => 0u32 } }
+    fn current_thread_id() -> u32 { match wb_pid_tid() { .Some((_, t)) => t, .None => 0u32 } }
+
+    fn heap_alloc(flags: u32, size: u64) -> Option<u64> { wb_heap_alloc(0u64, flags, size) }
+    fn heap_realloc(flags: u32, ptr: u64, size: u64) -> Option<u64> { wb_heap_realloc(0u64, flags, ptr, size) }
+    fn heap_free(flags: u32, ptr: u64) -> Option<bool> { wb_heap_free(0u64, flags, ptr) }
+    fn heap_size(flags: u32, ptr: u64) -> Option<u64> { wb_heap_size_flags(0u64, flags, ptr) }
+    fn co_task_mem_alloc(size: u64) -> Option<u64> { wb_cotask_alloc(size) }
+
+    fn random_bytes(count: u64) -> Option<Vec<u8>> {
+        if count == 0u64 { return .Some([]) }
+        let a: [u64; 1] = [count]
+        let empty: [u8; 0] = []
+        let (_, raw) = wb_op_buf(port_wave_abi.WAVE_OP_RANDOM_BYTES, 0u64, a, empty, count, 16u64 * 1024u64 * 1024u64)?
+        if raw.len() == count { .Some(move raw) } else { .None }
+    }
+
+    fn sha1(data: [u8]) -> Option<[u8; 20]> {
+        let a: [u64; 1] = [2u64] // SHIM_HASH_SHA1
+        let (_, raw) = wb_op_buf(port_wave_abi.WAVE_OP_BCRYPT_HASH_OP, 0u64, a, data, 20u64, 20u64)?
+        if raw.len() != 20u64 { return .None }
+        let out: [u8; 20] = [0u8; 20]
+        for i in 0u64..20u64 { out[i] = raw[i] }
+        .Some(out)
+    }
+
+    fn enumerate_interfaces(_with_stats: bool) -> Result<Vec<win32_t3_net_ras_1.HostInterface>, u32> {
+        .Err(WB_ERR_NOT_SUPPORTED)
+    }
+    fn sysctl_query(_mib: [i32], _limit: u64) -> Result<Vec<u8>, u32> { .Err(WB_ERR_NOT_SUPPORTED) }
+    fn read_tcp_endpoints(_table: u32) -> Result<Vec<win32_t3_net_ras_1.TransportEndpoint>, u32> {
+        .Err(WB_ERR_NOT_SUPPORTED)
+    }
+    fn read_udp_endpoints() -> Result<Vec<win32_t3_net_ras_1.TransportEndpoint>, u32> {
+        .Err(WB_ERR_NOT_SUPPORTED)
+    }
+    fn endpoint_counts(_tcp: bool) -> Result<(u32, u32), u32> { .Err(WB_ERR_NOT_SUPPORTED) }
+    fn tcp_abort_loopback(_local: [u8; 28], _remote: [u8; 28]) -> u32 { WB_ERR_NOT_SUPPORTED }
+
+    fn ipv4_default_ttl() -> Option<u8> { .None }
+    fn set_ipv4_default_ttl_local(_ttl: u8) -> u32 { WB_ERR_NOT_SUPPORTED }
+    fn set_interface_status_local(_luid: u64, _up: bool) -> u32 { WB_ERR_NOT_SUPPORTED }
+    fn apply_guest_route_v4(_route: win32_t3_net_ras_1.HostRouteV4, _op: u32) -> u32 { WB_ERR_NOT_SUPPORTED }
+    fn apply_guest_neighbour_v4(
+        _luid: u64,
+        _ip: [u8; 4],
+        _physical: [u8],
+        _permanent: bool,
+        _op: u32,
+    ) -> u32 { WB_ERR_NOT_SUPPORTED }
+    fn overlay_ipv4_routes(_routes: [win32_t3_net_ras_1.HostRouteV4]) -> Option<Vec<win32_t3_net_ras_1.HostRouteV4>> {
+        .None
+    }
+    fn guest_neighbours_v4() -> Vec<win32_t3_net_ras_1.GuestNeighbour> { [] }
+
+    fn machine_security_snapshot(subkeys: [str]) -> Option<win32_t3_net_ras_1.RegSecuritySnapshot> {
+        for i in 0u64..subkeys.len() {
+            if wb_reg_open(WB_HKLM, subkeys[i], WB_KEY_READ) is .Ok(hk) {
+                let q = wb_reg_query(hk, .Some("Security"))
+                wb_reg_close(hk)
+                if q is .Ok((ty, data)) && ty == 3u32 && !data.is_empty() {
+                    return .Some(win32_t3_net_ras_1.RegSecuritySnapshot {
+                        path: subkeys[i].clone(), descriptor: move data,
+                    })
+                }
+            }
+        }
+        .None
+    }
+
+    fn access_check(_sd_bytes: [u8], _desired: u32, _generic_mapping: [u32; 4]) -> Option<u32> { .None }
+    fn token_user_sid() -> Option<Vec<u8>> { wb_default_user_sid() }
+    fn can_write_net() -> bool { wb_is_admin() }
+
+    fn event_validate_modify(event_h: u64) -> u32 {
+        match wb_handle_kind(event_h) {
+            .Some(k) => if k == 2u64 { 0u32 } else { WB_ERR_INVALID_HANDLE }
+            .None => WB_ERR_INVALID_HANDLE
+        }
+    }
+    fn event_reset(event_h: u64) { wb_event_reset(event_h) }
+    fn open_nsi_async_device() -> Result<u64, u32> { .Err(WB_ERR_NOT_SUPPORTED) }
+    fn publish_io_completion(
+        _device_h: u64,
+        _event_h: u64,
+        _ov_for_port: u64,
+        _ntstatus: u64,
+        _bytes_transferred: u64,
+    ) -> bool { false }
+    fn wait_sync_change(_ticket: u64) -> u32 { WB_ERR_NOT_SUPPORTED }
+
+    fn vfs_read_file(win_path: str) -> Result<Vec<u8>, u32> { wb_file_read_all(win_path, 0u64) }
+    fn vfs_write_file(win_path: str, data: [u8]) -> u32 { wb_file_write_all(win_path, data, 2u32) }
+    fn vfs_copy_file(src_win: str, dst_win: str) -> Result<u64, u32> {
+        let e = wb_file_two_path(7u64, src_win, dst_win, 0u64)
+        if e != 0u32 { return .Err(e) }
+        .Ok(wb_file_size(dst_win) ?? 0u64)
+    }
+    fn vfs_rename_or_copy(src_win: str, dst_win: str) -> u32 {
+        wb_file_two_path(6u64, src_win, dst_win, 3u64) // MOVEFILE_REPLACE_EXISTING | COPY_ALLOWED
+    }
+    fn vfs_remove_file(win_path: str) -> u32 { wb_file_delete(win_path) }
+    fn vfs_stage_path(local_win: str, pid: u32, seq: u32) -> Option<str> {
+        if local_win.is_empty() { return .None }
+        .Some("$local_win.tmp.$pid.$seq")
+    }
+
+    fn reg_create_key(hkey: u64, subkey: str, access: u32) -> Result<u64, u32> { wb_reg_create(hkey, subkey, access) }
+    fn reg_open_key(hkey: u64, subkey: str, access: u32) -> Result<u64, u32> { wb_reg_open(hkey, subkey, access) }
+    fn reg_close_key(hkey: u64) { wb_reg_close(hkey) }
+    fn reg_query_value(hkey: u64, name: Option<str>) -> Result<(u32, Vec<u8>), u32> { wb_reg_query(hkey, name) }
+    fn reg_set_value(hkey: u64, name: Option<str>, val_type: u32, data: [u8]) -> u32 {
+        wb_reg_set(hkey, name, val_type, data)
+    }
+    fn reg_delete_value(hkey: u64, name: str) -> u32 { wb_reg_delete_value(hkey, name) }
+    fn reg_delete_tree(hkey: u64, subkey: str) -> u32 { wb_reg_delete_tree(hkey, subkey) }
+    fn reg_enum_value(hkey: u64, index: u32) -> Result<(str, u32, Vec<u8>), u32> { wb_reg_enum_one(hkey, index) }
+
+    fn http_download_to_file(
+        url: str,
+        dst_stage_path: str,
+        custom_headers: Option<str>,
+    ) -> win32_t3_net_ras_1.HttpDownloadResult {
+        let on_a: [u64; 0] = []
+        let .Some(on_r) = wb_op(port_wave_abi.WAVE_OP_NET_PROXY_ONLINE, 0u64, on_a) else { return .Unavailable }
+        if on_r.r0 == 0u64 { return .Unavailable }
+        let hdrs = custom_headers ?? ""
+        let b = std.bytes.Bytes.new()
+        b.push_u32_le(3u32)
+        b.push_str("GET")
+        b.push_u32_le(url.len().to_u32())
+        b.push_str(url)
+        b.push_u32_le(hdrs.len().to_u32())
+        b.push_str(hdrs)
+        let payload = std.bytes.Bytes.into_vec(move b)
+        let req_a: [u64; 4] = [30_000u64, 16u64 * 1024u64 * 1024u64, 1u64, 0u64]
+        let .Some((r, _)) = wb_op_buf(port_wave_abi.WAVE_OP_HTTP_REQUEST, 0u64, req_a, payload.view_of(), 0u64, 0u64) else {
+            return .Failed(WB_E_FAIL)
+        }
+        let resp_id = r.r0
+        defer { let fa: [u64; 1] = [resp_id]; let _ = wb_op(port_wave_abi.WAVE_OP_HTTP_REQUEST, 2u64, fa) }
+        let status = wb_u32(r.r1)
+        if status < 200u32 || status >= 300u32 { return .HttpStatus(status) }
+        let ulen = r.r2 & 0xFFFF_FFFFu64
+        let hlen = r.r2 >> 32u32
+        let blen = r.r3
+        let tot = 8u64 + ulen + hlen + blen
+        let cp_a: [u64; 4] = [resp_id, ulen, hlen, blen]
+        let empty: [u8; 0] = []
+        let .Some((_, packed)) = wb_op_buf(port_wave_abi.WAVE_OP_HTTP_REQUEST, 1u64, cp_a, empty, tot, 18u64 * 1024u64 * 1024u64) else {
+            return .Failed(WB_E_FAIL)
+        }
+        let off = 8u64 + ulen + hlen
+        if off + blen > packed.len() { return .Failed(WB_E_FAIL) }
+        let we = wb_file_write_all(dst_stage_path, packed.view_of()[off..off + blen], 2u32)
+        if we != 0u32 { .Failed(wb_hr_win32(we)) } else { .Ok(blen) }
+    }
+
+    fn net_share_enum_l2(server_va: u64) -> Result<Vec<(str, u32)>, u32> {
+        let (rows, _, _) = wb_net_share_enum2(server_va, 0u32)?
+        let out: Vec<(str, u32)> = Vec.with_capacity(rows.len())
+        for row in move rows { out.push((row.netname, row.share_type)) }
+        .Ok(move out)
+    }
+
+    fn net_server_validate_l100(server_va: u64) -> u32 {
+        let .Some(sc) = wb_scratch_alloc(16u64) else { return WB_ERR_NOT_ENOUGH_MEMORY }
+        defer wb_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+        let a: [u64; 3] = [server_va, 100u64, sc.0]
+        let .Some(st_u) = wb_call_export("netapi32.dll", "NetServerGetInfo", a) else { return WB_ERR_NOT_SUPPORTED }
+        let p = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+        if p != 0u64 { let _ = wb_net_buf_free(p) }
+        wb_u32(st_u)
+    }
+
+    fn net_api_buffer_allocate(bytes: u32) -> Result<u64, u32> { wb_net_buf_alloc(bytes.to_u64()) }
+}
+
+// ---------------------------------------------------------------------------
+// 6. `WaveNetRas2Host` (`win32-t3-net-ras-2`, slot `0xA5`)
+// ---------------------------------------------------------------------------
+
+priv layer WaveNetRas2Host: win32_t3_net_ras_2.NetRas2Host needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wb_probe(addr, len, write) }
+    fn is_valid_callback(addr: u64) -> bool { wb_is_valid_cb(addr) }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> { wb_call_raw_va(fn_va, args) }
+    fn heap_alloc(bytes: u64, zero: bool) -> u64 { wb_heap_alloc(0u64, if zero { 8u32 } else { 0u32 }, bytes) ?? 0u64 }
+    fn heap_realloc(ptr: u64, bytes: u64, zero: bool) -> u64 {
+        wb_heap_realloc(0u64, if zero { 8u32 } else { 0u32 }, ptr, bytes) ?? 0u64
+    }
+    fn heap_free(ptr: u64) -> bool { wb_heap_free(0u64, 0u32, ptr) ?? false }
+    fn current_thread_id() -> u32 { match wb_pid_tid() { .Some((_, t)) => t, .None => 0u32 } }
+    fn unix_time_secs() -> Option<i64> {
+        let ft = wb_now_filetime()?
+        .Some(if ft >= WB_EPOCH_100NS { ((ft - WB_EPOCH_100NS) / 10_000_000u64).cast_signed() } else { 0i64 })
+    }
+
+    fn ipv6_interfaces() -> Vec<win32_t3_net_ras_2.Ipv6InterfaceInfo> { [] }
+    fn resolv_v6() -> win32_t3_net_ras_2.ResolvV6Info { win32_t3_net_ras_2.ResolvV6Info {} }
+    fn loopback_link_stats() -> Result<Option<win32_t3_net_ras_2.LoopbackLinkStats>, u32> { .Ok(.None) }
+
+    fn ws_ioctl(
+        sock: u64,
+        control: u32,
+        in_va: u64,
+        in_len: u32,
+        out_va: u64,
+        out_len: u32,
+        overlapped_va: u64,
+        completion_va: u64,
+    ) -> win32_t3_net_ras_2.WsIoctlResult {
+        let .Some(sc) = wb_scratch_alloc(16u64) else {
+            return win32_t3_net_ras_2.WsIoctlResult { rc: -1i32, bytes_returned: 0u32 }
+        }
+        defer wb_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
+        let a: [u64; 9] = [
+            sock, control.to_u64(), in_va, in_len.to_u64(), out_va, out_len.to_u64(), sc.0, overlapped_va, completion_va,
+        ]
+        match wb_call_export("ws2_32.dll", "WSAIoctl", a) {
+            .Some(rc_u) => win32_t3_net_ras_2.WsIoctlResult {
+                rc: wb_i32(rc_u), bytes_returned: port_guest_mem.GuestMemSys.rd_u32(sc.0),
+            }
+            .None => win32_t3_net_ras_2.WsIoctlResult { rc: -1i32, bytes_returned: 0u32 }
+        }
+    }
+
+    fn ws_socket_peer_token(_sock: u64, _peer_va: u64, _peer_len: u32) -> i32 { -1i32 }
+    fn ws_get_last_error() -> i32 {
+        let a: [u64; 0] = []
+        if wb_op(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 9u64, a) is .Some(r) { wb_i32(r.r0) } else { 10045i32 }
+    }
+    fn ws_set_last_error(code: i32) {
+        let a: [u64; 1] = [code.cast_unsigned().to_u64()]
+        let _ = wb_op(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 10u64, a)
+    }
+
+    fn create_event(manual_reset: bool, initial_state: bool) -> u64 { wb_event_create(manual_reset, initial_state, .None) }
+    fn check_event_modify(handle: u64) -> Result<(), u32> {
+        if wb_handle_kind(handle) == .Some(2u64) { .Ok(()) } else { .Err(WB_ERR_INVALID_HANDLE) }
+    }
+    fn set_event(handle: u64) -> bool { wb_event_set(handle) }
+    fn close_handle(handle: u64) -> bool { wb_close_handle(handle) }
+    fn get_env(name: str) -> Option<str> { wb_get_env(name) }
+    fn expand_env(template: str) -> Option<str> { wb_expand_env(template) }
+    fn system_message(code: u32) -> Option<str> { wb_format_message(code) }
+    fn computer_name() -> str { wb_computer_name() ?? "WIN64PORT" }
+    fn user_name() -> str { wb_user_name() ?? "user" }
+    fn has_mpr_dialog_resource(_res_id: u16) -> bool { false }
+
+    fn is_window(hwnd: u64) -> bool { wb_is_window(hwnd) }
+    fn validate_owner(hwnd: u64) -> Result<u64, u32> {
+        if hwnd == 0u64 { return .Ok(0u64) }
+        if !wb_is_window(hwnd) { return .Err(WB_ERR_INVALID_HANDLE) }
+        let cur = match wb_pid_tid() { .Some((_, t)) => t, .None => 0u32 }
+        let .Some(tid) = wb_window_tid(hwnd) else { return .Err(WB_ERR_INVALID_HANDLE) }
+        if cur != 0u32 && tid != cur { return .Err(1408u32) }
+        .Ok(hwnd)
+    }
+    fn is_interactive() -> bool { wb_is_interactive() }
+    fn has_modal_driver() -> bool { false }
+    fn broadcast_device_change(_drive_index: u32, _remove: bool, _luid: u64) -> bool { false }
+    fn show_warning_dialog(owner: u64, title: str, text: str) -> u32 {
+        if !wb_is_interactive() { return 1459u32 }
+        let .Some(sc) = wb_scratch_alloc((title.len() + text.len()) * 2u64 + 32u64) else { return WB_ERR_NOT_ENOUGH_MEMORY }
+        defer wb_scratch_free(sc)
+        let .Some(n1) = wb_stage_wstr(sc.0, sc.1, text) else { return WB_ERR_INVALID_PARAMETER }
+        if wb_stage_wstr(sc.0 + n1, sc.1 - n1, title).is_none() { return WB_ERR_INVALID_PARAMETER }
+        let a: [u64; 4] = [owner, sc.0, sc.0 + n1, 0x30u64] // MB_ICONWARNING | MB_OK
+        if wb_op(port_wave_abi.WAVE_OP_USER32_TIMER_HOOK, 2u64, a).is_some() { 0u32 } else { 1459u32 }
+    }
+    fn run_connect_dialog(_o: u64, _t: [u8], _d: [str], _r: str, _ro: bool) -> win32_t3_net_ras_2.ModalDialogResult {
+        .Error(1459u32)
+    }
+    fn run_disconnect_dialog(_o: u64, _t: [u8], _r: [str]) -> win32_t3_net_ras_2.ModalDialogResult { .Error(1459u32) }
+    fn run_property_dialog(_o: u64, _t: [u8], _r: [str]) -> win32_t3_net_ras_2.ModalDialogResult { .Error(1459u32) }
+    fn run_reconnect_dialog(_o: u64, _t: [u8], _p: u64, _ev: u64) -> win32_t3_net_ras_2.ReconnectDialogResult {
+        .Error(1459u32)
+    }
+    fn end_reconnect_dialog(hwnd: u64, result: i64) -> bool {
+        let a: [u64; 2] = [hwnd, result.cast_unsigned()]
+        (wb_call_export("user32.dll", "EndDialog", a) ?? 0u64) != 0u64
+    }
+    fn post_reconnect_update(hwnd: u64, msg: u32, text_va: u64) -> bool {
+        let a: [u64; 4] = [hwnd, msg.to_u64(), 0u64, text_va]
+        if wb_op(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 2u64, a) is .Some(r) { r.r0 != 0u64 } else { false }
+    }
+}

@@ -1,0 +1,433 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveHost` v2 bridge layers for `win32-t3-net-ras-3` (`0xA6`),
+/// `win32-t3-net-ras-4` (`0xA7`, subpage-safe via `win32_rt_base.GuestIo`),
+/// and `win32-t3-net-ras-5` (`0xA8`).
+namespace win32_shard_netras
+
+priv fn r3_pcap_open(win_path: str, access: u32, disp: u32, seek_end: bool) -> win32_t3_net_ras_3.PcapFileOpenResult needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    match wb_file_open(win_path, access, 7u32, disp, 0x80u32) {
+        .Ok(fh) => {
+            if seek_end && wb_file_seek(fh, 0i64, 2u32).is_none() {
+                let _ = wb_close_handle(fh)
+                return .Failed("seek failed")
+            }
+            .Opened(fh)
+        }
+        .Err(e) => if e == WB_ERR_NOT_SUPPORTED { .Unavailable } else { .Failed("error $e") }
+    }
+}
+
+priv fn r3_share_to_503(move r: WbShare2) -> win32_t3_net_ras_3.Share503Record {
+    win32_t3_net_ras_3.Share503Record {
+        netname: move r.netname
+        share_type: r.share_type
+        remark: move r.remark
+        permissions: r.permissions
+        max_uses: r.max_uses
+        current_uses: r.current_uses
+        path: if r.path.is_empty() { .None } else { .Some(move r.path) }
+        passwd: .None
+        servername: .None
+    }
+}
+
+priv fn r3_share_mut(sym: str, rec: win32_t3_net_ras_3.Share503Record, with_name_arg: bool) -> win32_t3_net_ras_3.ShareMutResult needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let path_s = rec.path ?? ""
+    let need = 128u64 + (rec.netname.len() + rec.remark.len() + path_s.len()) * 2u64
+    let .Some(sc) = wb_scratch_alloc(need) else {
+        return win32_t3_net_ras_3.ShareMutResult { status: WB_ERR_NOT_ENOUGH_MEMORY, parm_err: 0u32 }
+    }
+    defer wb_scratch_free(sc)
+    let st_va = sc.0
+    let pe_va = sc.0 + 64u64
+    let cur = sc.0 + 80u64
+    let .Some(n1) = wb_stage_wstr(cur, sc.1 - (cur - sc.0), rec.netname) else {
+        return win32_t3_net_ras_3.ShareMutResult { status: WB_ERR_INVALID_PARAMETER, parm_err: 0u32 }
+    }
+    let nn_va = cur
+    cur += n1
+    let .Some(n2) = wb_stage_wstr(cur, sc.1 - (cur - sc.0), rec.remark) else {
+        return win32_t3_net_ras_3.ShareMutResult { status: WB_ERR_INVALID_PARAMETER, parm_err: 0u32 }
+    }
+    let rem_va = cur
+    cur += n2
+    let p_va: u64 = if path_s.is_empty() { 0u64 } else {
+        let .Some(_) = wb_stage_wstr(cur, sc.1 - (cur - sc.0), path_s) else {
+            return win32_t3_net_ras_3.ShareMutResult { status: WB_ERR_INVALID_PARAMETER, parm_err: 0u32 }
+        }
+        cur
+    }
+    port_guest_mem.GuestMemSys.wr_u64(st_va + 0u64, nn_va)
+    port_guest_mem.GuestMemSys.wr_u32(st_va + 8u64, rec.share_type)
+    port_guest_mem.GuestMemSys.wr_u32(st_va + 12u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u64(st_va + 16u64, rem_va)
+    port_guest_mem.GuestMemSys.wr_u32(st_va + 24u64, rec.permissions)
+    port_guest_mem.GuestMemSys.wr_u32(st_va + 28u64, rec.max_uses)
+    port_guest_mem.GuestMemSys.wr_u32(st_va + 32u64, rec.current_uses)
+    port_guest_mem.GuestMemSys.wr_u32(st_va + 36u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u64(st_va + 40u64, p_va)
+    port_guest_mem.GuestMemSys.wr_u64(st_va + 48u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u32(pe_va, 0u32)
+    let res = if with_name_arg {
+        let a: [u64; 5] = [0u64, nn_va, 2u64, st_va, pe_va]
+        wb_call_export("netapi32.dll", sym, a)
+    } else {
+        let a: [u64; 4] = [0u64, 2u64, st_va, pe_va]
+        wb_call_export("netapi32.dll", sym, a)
+    }
+    match res {
+        .Some(v) => win32_t3_net_ras_3.ShareMutResult { status: wb_u32(v), parm_err: port_guest_mem.GuestMemSys.rd_u32(pe_va) }
+        .None => win32_t3_net_ras_3.ShareMutResult { status: WB_ERR_NOT_SUPPORTED, parm_err: 0u32 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. `WaveNetRas3Host` (`win32-t3-net-ras-3`, slot `0xA6`)
+// ---------------------------------------------------------------------------
+
+priv layer WaveNetRas3Host: win32_t3_net_ras_3.NetRas3Host needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wb_probe(addr, len, write) }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> { wb_call_raw_va(fn_va, args) }
+    fn heap_alloc(bytes: u64, zero: bool) -> u64 { wb_heap_alloc(0u64, if zero { 8u32 } else { 0u32 }, bytes) ?? 0u64 }
+    fn heap_free(ptr: u64) -> bool { wb_heap_free(0u64, 0u32, ptr) ?? false }
+    fn local_alloc(bytes: u64) -> u64 { wb_local_alloc(0u32, bytes) ?? 0u64 }
+    fn local_free(ptr: u64) -> bool { wb_local_free(ptr) }
+    fn net_buf_alloc(bytes: u64) -> u64 { wb_net_buf_alloc(bytes).ok() ?? 0u64 }
+    fn net_buf_free(ptr: u64) -> bool { wb_net_buf_free(ptr) }
+    fn snmp_alloc(bytes: u64) -> u64 {
+        let a: [u64; 1] = [bytes]
+        wb_call_export("snmpapi.dll", "SnmpUtilMemAlloc", a) ?? 0u64
+    }
+    fn snmp_free(ptr: u64) -> bool {
+        let a: [u64; 1] = [ptr]
+        wb_call_export("snmpapi.dll", "SnmpUtilMemFree", a).is_some()
+    }
+    fn sys_alloc_string(text: str) -> u64 { wb_bstr_alloc(text) ?? 0u64 }
+    fn sys_free_string(bstr: u64) -> bool { wb_bstr_free(bstr) }
+
+    fn now_filetime() -> u64 { wb_now_filetime() ?? 0u64 }
+    fn snmp_uptime_ticks() -> Option<u32> {
+        let (now, boot) = wb_mono_ns()?
+        .Some(wb_u32(if now >= boot { (now - boot) / 10_000_000u64 } else { now / 10_000_000u64 }))
+    }
+    fn computer_name() -> Option<str> { wb_computer_name() }
+    fn list_network_interfaces() -> Option<Vec<win32_t3_net_ras_3.NetIfaceInfo>> { .None }
+
+    fn curl_is_offline() -> bool {
+        let a: [u64; 0] = []
+        if wb_op(port_wave_abi.WAVE_OP_NET_PROXY_ONLINE, 0u64, a) is .Some(r) { r.r0 == 0u64 } else { true }
+    }
+    fn curl_version_caps() -> Option<win32_t3_net_ras_3.CurlVersionCaps> { .None }
+    fn curl_execute_sync(_req: win32_t3_net_ras_3.CurlTransferReq) -> Option<win32_t3_net_ras_3.CurlSyncResult> { .None }
+    fn curl_async_start(_req: win32_t3_net_ras_3.CurlTransferReq) -> Option<u64> { .None }
+    fn curl_async_poll(_transfer_id: u64) -> Option<win32_t3_net_ras_3.CurlPollResult> { .None }
+    fn curl_async_cancel(_transfer_id: u64) {}
+    fn curl_async_wait(_transfer_ids: [u64], _timeout_ms: i32) -> bool { false }
+
+    fn validate_and_measure_sd(_sd_va: u64) -> win32_t3_net_ras_3.SdValidateResult { .Unavailable }
+
+    fn share_enum(resume: u32) -> win32_t3_net_ras_3.ShareEnumResult {
+        match wb_net_share_enum2(0u64, resume) {
+            .Ok((rows, total, next_r)) => {
+                let out: Vec<win32_t3_net_ras_3.Share503Record> = Vec.with_capacity(rows.len())
+                for r in move rows { out.push(r3_share_to_503(move r)) }
+                win32_t3_net_ras_3.ShareEnumResult { status: 0u32, rows: move out, total_entries: total, next_resume: next_r }
+            }
+            .Err(st) => win32_t3_net_ras_3.ShareEnumResult { status: st, rows: [], total_entries: 0u32, next_resume: 0u32 }
+        }
+    }
+
+    fn share_get_info(netname: str) -> win32_t3_net_ras_3.ShareGetResult {
+        let .Some(sc) = wb_scratch_alloc(netname.len() * 2u64 + 32u64) else {
+            return win32_t3_net_ras_3.ShareGetResult { status: WB_ERR_NOT_ENOUGH_MEMORY, row: .None }
+        }
+        defer wb_scratch_free(sc)
+        if wb_stage_wstr(sc.0 + 8u64, sc.1 - 8u64, netname).is_none() {
+            return win32_t3_net_ras_3.ShareGetResult { status: WB_ERR_INVALID_PARAMETER, row: .None }
+        }
+        port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+        let a: [u64; 4] = [0u64, sc.0 + 8u64, 2u64, sc.0]
+        let .Some(st_u) = wb_call_export("netapi32.dll", "NetShareGetInfo", a) else {
+            return win32_t3_net_ras_3.ShareGetResult { status: WB_ERR_NOT_SUPPORTED, row: .None }
+        }
+        let st = wb_u32(st_u)
+        let p = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+        defer { if p != 0u64 { let _ = wb_net_buf_free(p) } }
+        if st != 0u32 || p == 0u64 { return win32_t3_net_ras_3.ShareGetResult { status: st, row: .None } }
+        let row = WbShare2 {
+            netname: wb_read_wstr(port_guest_mem.GuestMemSys.rd_u64(p + 0u64), 512u64)
+            share_type: port_guest_mem.GuestMemSys.rd_u32(p + 8u64)
+            remark: wb_read_wstr(port_guest_mem.GuestMemSys.rd_u64(p + 16u64), 1024u64)
+            permissions: port_guest_mem.GuestMemSys.rd_u32(p + 24u64)
+            max_uses: port_guest_mem.GuestMemSys.rd_u32(p + 28u64)
+            current_uses: port_guest_mem.GuestMemSys.rd_u32(p + 32u64)
+            path: wb_read_wstr(port_guest_mem.GuestMemSys.rd_u64(p + 40u64), 1024u64)
+        }
+        win32_t3_net_ras_3.ShareGetResult { status: 0u32, row: .Some(r3_share_to_503(move row)) }
+    }
+
+    fn share_add(rec: win32_t3_net_ras_3.Share503Record) -> win32_t3_net_ras_3.ShareMutResult {
+        r3_share_mut("NetShareAdd", rec, false)
+    }
+    fn share_set_info(rec: win32_t3_net_ras_3.Share503Record) -> win32_t3_net_ras_3.ShareMutResult {
+        r3_share_mut("NetShareSetInfo", rec, true)
+    }
+    fn share_del_ex(netname: str) -> u32 {
+        let .Some(sc) = wb_scratch_alloc(netname.len() * 2u64 + 16u64) else { return WB_ERR_NOT_ENOUGH_MEMORY }
+        defer wb_scratch_free(sc)
+        if wb_stage_wstr(sc.0, sc.1, netname).is_none() { return WB_ERR_INVALID_PARAMETER }
+        let a: [u64; 3] = [0u64, sc.0, 0u64]
+        if wb_call_export("netapi32.dll", "NetShareDel", a) is .Some(v) { wb_u32(v) } else { WB_ERR_NOT_SUPPORTED }
+    }
+    fn server_stats_query() -> win32_t3_net_ras_3.ServerStatsResult { .Unavailable }
+
+    fn wlan_enum_interfaces() -> Option<Vec<win32_t3_net_ras_3.WlanIfaceDesc>> { .None }
+    fn wlan_eval_sddl(_sddl: str) -> win32_t3_net_ras_3.SddlCheckResult { .Unavailable }
+    fn hmac_sha256_empty_key(data: [u8]) -> Option<[u8; 32]> {
+        let b = std.bytes.Bytes.with_capacity(4u64 + data.len())
+        b.push_u32_le(0u32)
+        b.push_bytes(data)
+        let payload = std.bytes.Bytes.into_vec(move b)
+        let a: [u64; 1] = [3u64] // SHIM_HASH_SHA256
+        let (_, raw) = wb_op_buf(port_wave_abi.WAVE_OP_BCRYPT_HMAC_OP, 0u64, a, payload.view_of(), 32u64, 32u64)?
+        if raw.len() != 32u64 { return .None }
+        let out: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 { out[i] = raw[i] }
+        .Some(out)
+    }
+
+    fn pcap_compile_bpf(_lt: i32, _snap: i32, _expr: str, _opt: i32, _mask: u32) -> win32_t3_net_ras_3.PcapCompileResult {
+        .Unavailable
+    }
+    fn pcap_live_open(_iface: str, _snap: i32, _promisc: i32, _to_ms: i32) -> win32_t3_net_ras_3.PcapLiveOpenResult {
+        .Unavailable
+    }
+    fn pcap_live_close(_host_id: u64) {}
+    fn pcap_live_breakloop(_host_id: u64) {}
+    fn pcap_live_setfilter(_host_id: u64, _insns: [win32_t3_net_ras_3.BpfInsn]) -> i32 { -1i32 }
+    fn pcap_live_read(_host_id: u64) -> win32_t3_net_ras_3.PcapLiveReadResult { .Unavailable }
+    fn pcap_live_send(_host_id: u64, _data: [u8]) -> i32 { -1i32 }
+    fn pcap_live_setnonblock(_host_id: u64, _nonblock: i32) -> i32 { -1i32 }
+    fn pcap_live_getnonblock(_host_id: u64) -> i32 { -1i32 }
+
+    fn pcap_file_open_read(win_path: str) -> win32_t3_net_ras_3.PcapFileOpenResult {
+        r3_pcap_open(win_path, 0x8000_0000u32, 3u32, false)
+    }
+    fn pcap_file_open_create(win_path: str) -> win32_t3_net_ras_3.PcapFileOpenResult {
+        r3_pcap_open(win_path, 0x4000_0000u32, 2u32, false)
+    }
+    fn pcap_file_open_append(win_path: str) -> win32_t3_net_ras_3.PcapFileOpenResult {
+        r3_pcap_open(win_path, 0x4000_0000u32, 4u32, true)
+    }
+    fn pcap_file_exists(win_path: str) -> bool { wb_file_attrs(win_path) != WB_INVALID_ATTRS }
+    fn pcap_file_read_exact(file_id: u64, len: u64) -> win32_t3_net_ras_3.PcapFileReadResult {
+        if len == 0u64 { return .Bytes([]) }
+        match wb_file_read_handle(file_id, len) {
+            .Ok(b) => if b.len() == len { .Bytes(move b) } else { .Eof }
+            .Err(e) => if e == WB_ERR_NOT_SUPPORTED { .Unavailable } else { .Error("error $e") }
+        }
+    }
+    fn pcap_file_write_all(file_id: u64, data: [u8]) -> bool { wb_file_write_handle(file_id, data) == 0u32 }
+    fn pcap_file_flush(file_id: u64) -> bool {
+        let a: [u64; 1] = [file_id]
+        if wb_op(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 9u64, a) is .Some(r) { r.r0 != 0u64 } else { false }
+    }
+    fn pcap_file_tell(file_id: u64) -> i64 {
+        match wb_file_seek(file_id, 0i64, 1u32) { .Some(p) => p.cast_signed(), .None => -1i64 }
+    }
+    fn pcap_file_close(file_id: u64) { let _ = wb_close_handle(file_id) }
+}
+
+// ---------------------------------------------------------------------------
+// 8. `WaveNetRas4Host` (`win32-t3-net-ras-4`, slot `0xA7`)
+// ---------------------------------------------------------------------------
+
+priv layer WaveNetRas4Host: win32_t3_net_ras_4.NetRas4Host needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
+} {
+    fn inaccessible_at(addr: u64, len: u64, write: bool) -> Option<Option<u64>> {
+        if len == 0u64 { return .Some(.None) }
+        if addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return .Some(.Some(addr)) }
+        let .Ok(last) = (try std.u64.checked_add(addr, len - 1u64)) else { return .Some(.Some(addr)) }
+        if last >= 0xFFFF_0000_0000_0000u64 { return .Some(.Some(addr)) }
+        if win32_rt_base.GuestIo.probe(addr, len, write) { .Some(.None) } else { .Some(.Some(addr)) }
+    }
+
+    fn process_heap_alloc(zero: bool, bytes: u64) -> Option<u64> {
+        wb_heap_alloc(0u64, if zero { 8u32 } else { 0u32 }, bytes)
+    }
+    fn process_heap_realloc(ptr: u64, bytes: u64) -> Option<u64> { wb_heap_realloc(0u64, 0u32, ptr, bytes) }
+    fn process_heap_free(ptr: u64) -> bool { wb_heap_free(0u64, 0u32, ptr) ?? false }
+    fn co_task_mem_alloc(bytes: u64) -> Option<u64> { wb_cotask_alloc(bytes) }
+    fn co_task_mem_free(ptr: u64) -> bool { wb_cotask_free(ptr) }
+
+    fn monotonic_ms() -> Option<u64> {
+        let (now, boot) = wb_mono_ns()?
+        .Some(if now >= boot { (now - boot) / 1_000_000u64 } else { now / 1_000_000u64 })
+    }
+    fn system_time_utc() -> Option<win32_t3_net_ras_4.HostSystemTime> {
+        let s = wb_system_time()?
+        .Some(win32_t3_net_ras_4.HostSystemTime {
+            year: s[0], month: s[1], day_of_week: s[2], day: s[3], hour: s[4], minute: s[5], second: s[6],
+        })
+    }
+
+    fn read_guest_etc_text(win_path: str) -> Option<str> {
+        let raw = wb_file_read_all(win_path, 262_144u64).ok()?
+        .Some(std.text.from_utf8_lossy(raw.view_of()))
+    }
+
+    fn netapi_local_shares() -> Option<Vec<win32_t3_net_ras_4.HostShareInfo>> {
+        let (rows, _, _) = wb_net_share_enum2(0u64, 0u32).ok()?
+        let out: Vec<win32_t3_net_ras_4.HostShareInfo> = Vec.with_capacity(rows.len())
+        for r in move rows {
+            out.push(win32_t3_net_ras_4.HostShareInfo {
+                netname: r.netname, share_type: r.share_type, remark: r.remark, path: r.path,
+            })
+        }
+        .Some(move out)
+    }
+    fn netapi_computer_name() -> Option<str> { wb_computer_name() }
+
+    fn http_listener_bind(_k: str, _s: str, _p: u16) -> Option<u32> { .None }
+    fn http_listener_unbind(_k: str) {}
+    fn http_queue_wait_request(_q: u64) -> win32_t3_net_ras_4.HostHttpPoll { .Unavailable }
+    fn http_tcp_write(_c: u64, _d: [u8], _cl: bool) -> Option<u32> { .None }
+    fn http_tcp_close(_c: u64) {}
+    fn http_wait_for_demand_start(_q: u64, _o: u64) -> Option<u32> { .None }
+
+    fn event_verify_modify(event_handle: u64) -> Option<bool> {
+        let a: [u64; 1] = [event_handle]
+        let r = wb_op(port_wave_abi.WAVE_OP_HANDLE_QUERY_INFO, 2u64, a)?
+        .Some(r.r0 != 0u64 && r.r1 == 2u64)
+    }
+    fn event_set(event_handle: u64) -> bool { wb_event_set(event_handle) }
+
+    fn file_read_at(file_handle: u64, offset: u64, max_len: u64) -> Option<win32_t3_net_ras_4.HostFileReadResult> {
+        let cap = std.num.min(max_len, 16u64 * 1024u64 * 1024u64)
+        let _ = wb_file_seek(file_handle, offset.cast_signed(), 0u32)
+        match wb_file_read_handle(file_handle, cap) {
+            .Ok(data) => .Some(win32_t3_net_ras_4.HostFileReadResult { status: 0u32, data: move data })
+            .Err(e) => if e == WB_ERR_NOT_SUPPORTED { .None } else {
+                .Some(win32_t3_net_ras_4.HostFileReadResult { status: e, data: [] })
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. `WaveNetRas5Host` (`win32-t3-net-ras-5`, slot `0xA8`)
+// ---------------------------------------------------------------------------
+
+priv layer WaveNetRas5Host: win32_t3_net_ras_5.NetRas5Host needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn heap_alloc(size: u64, zero: bool) -> u64 { wb_heap_alloc(0u64, if zero { 8u32 } else { 0u32 }, size) ?? 0u64 }
+    fn heap_free(ptr: u64) { let _ = wb_heap_free(0u64, 0u32, ptr) }
+    fn local_alloc(size: u64, zero: bool) -> u64 { wb_local_alloc(if zero { 0x40u32 } else { 0u32 }, size) ?? 0u64 }
+    fn local_free(ptr: u64) { let _ = wb_local_free(ptr) }
+    fn net_api_buffer_alloc(size: u64) -> Option<u64> { wb_net_buf_alloc(size).ok() }
+    fn net_api_buffer_free(ptr: u64) { let _ = wb_net_buf_free(ptr) }
+    fn snmp_mem_alloc(size: u32) -> u64 {
+        let a: [u64; 1] = [size.to_u64()]
+        wb_call_export("snmpapi.dll", "SnmpUtilMemAlloc", a) ?? 0u64
+    }
+    fn guest_memory_accessible(addr: u64, len: u64, write: bool) -> Option<bool> { .Some(wb_probe(addr, len, write)) }
+
+    fn create_event(manual_reset: bool, initial_state: bool, name: Option<str>) -> u64 {
+        wb_event_create(manual_reset, initial_state, name)
+    }
+    fn open_event(access: u32, name: str) -> u64 { wb_event_open(access, name) }
+    fn create_named_server_event(_name: str) -> Option<win32_t3_net_ras_5.ServerEventPair> { .None }
+    fn release_server_event(_server_id: u64) {}
+    fn signal_server_event(_server_id: u64) {}
+    fn set_event(handle: u64) -> bool { wb_event_set(handle) }
+    fn handle_is_valid(handle: u64) -> bool { wb_handle_kind(handle).is_some() }
+    fn close_handle(handle: u64) -> bool { wb_close_handle(handle) }
+    fn wait_for_single_object(handle: u64, timeout_ms: u32) -> u32 { wb_wait_single(handle, timeout_ms) }
+    fn valid_callback(fn_va: u64) -> bool { wb_is_valid_cb(fn_va) }
+    fn queue_user_work(fn_va: u64, ctx: u64) -> bool {
+        let a: [u64; 3] = [fn_va, ctx, 0u64]
+        if wb_op(port_wave_abi.WAVE_OP_TP_SUBMIT_WORK, 4u64, a) is .Some(r) { r.r0 != 0u64 } else { false }
+    }
+    fn bind_io_completion_callback(file_handle: u64, completion_proc: u64) -> bool {
+        let a: [u64; 3] = [file_handle, completion_proc, 0u64]
+        (wb_call_export("kernel32.dll", "BindIoCompletionCallback", a) ?? 0u64) != 0u64
+    }
+    fn rtutils_notify_waiter() {}
+    fn call_guest4(fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> Option<u64> {
+        let a: [u64; 4] = [a0, a1, a2, a3]
+        wb_call_raw_va(fn_va, a)
+    }
+
+    fn reg_open_hklm(subkey: str, sam: u32) -> win32_t3_net_ras_5.RegOpenResult {
+        match wb_reg_open(WB_HKLM, subkey, sam) {
+            .Ok(h) => win32_t3_net_ras_5.RegOpenResult { status: 0u32, handle: h }
+            .Err(st) => win32_t3_net_ras_5.RegOpenResult { status: st, handle: 0u64 }
+        }
+    }
+    fn reg_open_subkey(parent: u64, subkey: str, sam: u32) -> win32_t3_net_ras_5.RegOpenResult {
+        match wb_reg_open(parent, subkey, sam) {
+            .Ok(h) => win32_t3_net_ras_5.RegOpenResult { status: 0u32, handle: h }
+            .Err(st) => win32_t3_net_ras_5.RegOpenResult { status: st, handle: 0u64 }
+        }
+    }
+    fn reg_close_key(hkey: u64) { wb_reg_close(hkey) }
+    fn reg_query_value(hkey: u64, name: str) -> win32_t3_net_ras_5.RegValueResult {
+        match wb_reg_query(hkey, if name.is_empty() { .None } else { .Some(name.clone()) }) {
+            .Ok((ty, data)) => win32_t3_net_ras_5.RegValueResult { status: 0u32, reg_type: ty, data: move data }
+            .Err(st) => win32_t3_net_ras_5.RegValueResult { status: st, reg_type: 0u32, data: [] }
+        }
+    }
+    fn reg_set_value(hkey: u64, name: str, reg_type: u32, data: [u8]) -> u32 {
+        wb_reg_set(hkey, if name.is_empty() { .None } else { .Some(name.clone()) }, reg_type, data)
+    }
+    fn reg_delete_value(hkey: u64, name: str) -> u32 { wb_reg_delete_value(hkey, name) }
+    fn reg_enum_subkeys(hkey: u64, max_count: u64) -> Vec<str> { wb_reg_enum_subkeys(hkey, max_count) }
+
+    fn computer_name() -> str { wb_computer_name() ?? "" }
+    fn current_username() -> str { wb_user_name() ?? "user" }
+    fn now_unix_nanos() -> u64 {
+        match wb_now_filetime() {
+            .Some(ft) => if ft >= WB_EPOCH_100NS { (ft - WB_EPOCH_100NS) * 100u64 } else { 0u64 }
+            .None => 0u64
+        }
+    }
+    fn is_guest_authenticated() -> bool { wb_default_user_sid().is_some() }
+    fn is_guest_dhcp_admin() -> bool { wb_is_admin() }
+    fn net_can_write() -> bool { wb_is_admin() }
+    fn net_set_workgroup(_name: str) -> bool { false }
+    fn net_ds_get_dc_name(_server: Option<str>, _domain: str) -> u32 { 1355u32 } // ERROR_NO_SUCH_DOMAIN
+    fn nt_product_type() -> Option<u32> { .None }
+    fn scm_workstation_run_secs() -> Option<u32> { .None }
+    fn scm_register_ctrl_handler(_name: str, _handler_va: u64, _context: u64) -> u64 { 0u64 }
+    fn scm_set_service_status(_h: u64, _t: u32, _s: u32, _c: u32, _e: u32) {}
+    fn host_adapters() -> Vec<win32_t3_net_ras_5.HostAdapterInfo> { [] }
+    fn host_default_gateways_v4(_if_index: u32) -> Vec<[u8; 4]> { [] }
+    fn resolv_conf_text() -> Option<str> { .None }
+
+    fn ws2_setsockopt(socket: u64, level: i32, optname: i32, optval: [u8]) -> i32 {
+        let .Some(sc) = wb_scratch_alloc(std.num.max(optval.len(), 16u64)) else { return -1i32 }
+        defer wb_scratch_free(sc)
+        if !optval.is_empty() && (try port_guest_mem.write_from(sc.0, optval)).is_err() { return -1i32 }
+        let a: [u64; 5] = [
+            socket, level.cast_unsigned().to_u64(), optname.cast_unsigned().to_u64(),
+            if optval.is_empty() { 0u64 } else { sc.0 }, optval.len(),
+        ]
+        if wb_op(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 6u64, a) is .Some(r) { wb_i32(r.r0) } else { -1i32 }
+    }
+
+    fn mpr_mappings(_local_filter: Option<str>) -> Vec<win32_t3_net_ras_5.MprMapping> { [] }
+    fn mpr_alias_disk(_drive: str, _remote: str, _user: Option<str>, _provider: str) -> u32 { WB_ERR_NOT_SUPPORTED }
+    fn mpr_remove_if_remote(_key: str, _force: u32, _expected_remote: Option<str>) -> u32 { 2250u32 }
+}
