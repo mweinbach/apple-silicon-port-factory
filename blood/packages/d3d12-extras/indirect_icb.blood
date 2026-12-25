@@ -1,0 +1,1162 @@
+/// Native `port_metal4` indirect encoder helpers, owned `IndirectCommandBuffer`
+/// wrapper, pooled GPU ICB allocator (`IndirectIcbPool`), and single-dispatch
+/// GPU-encoded multi-argument `ExecuteIndirect` (`execute_indirect_gpu_icb`,
+/// `execute_indirect_with_icb`, and raw-encoder `DispatchMesh` helpers).
+///
+/// Why `IcbBindingSnapshot` is explicit today: `d3d12_cmdlist.CmdRuntime` keeps
+/// `cmdlists` private and does not yet expose the active PSO ID, bound
+/// `RootBindingState` / `SlotPlan`, descriptor-heap VAs, vertex buffer views, or
+/// a `begin_ext_mesh_render_encoder` helper, and `d3d12_pipeline` does not yet
+/// persist `support_icb: bool` on compiled `GraphicsPipeline` / `ComputePipeline`
+/// / `MeshPipeline` structs (defaulting `support_icb = false`). Callers with a
+/// binding snapshot and `pipeline_supports_icb == true` execute through the live
+/// pooled GPU ICB path below; otherwise multi-arg `DEFAULT`-heap calls fail
+/// honestly with `ExtrasError.UnsupportedBridge(...)`.
+namespace d3d12_extras
+
+/// Missing `d3d12_cmdlist` snapshot helper needed for implicit multi-arg ICB in `execute_indirect`.
+pub const BRIDGE_CMDLIST_INDIRECT_BINDINGS: str = "d3d12_cmdlist::CmdRuntime.snapshot_indirect_bindings"
+/// Missing `d3d12_cmdlist` ext render encoder helper needed for `DEFAULT`-heap `DispatchMesh` indirect.
+pub const BRIDGE_CMDLIST_DRAW_MESH_INDIRECT: str = "d3d12_cmdlist::CmdRuntime.begin_ext_mesh_render_encoder"
+/// Missing or disabled `support_icb` pipeline flag required for Metal ICB execution.
+pub const BRIDGE_PSO_SUPPORT_ICB: str = "d3d12_pipeline::Pipeline.support_icb"
+
+// ---------------------------------------------------------------------------
+// Pooled `MTLIndirectCommandBuffer` + scratch allocator (`IndirectIcbPool`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+priv struct IcbBucketKey {
+    kind: IcbPoolKind
+    inherit_buffers: bool
+    dynamic_stride: bool
+    max_vb_binds: u32
+    max_fb_binds: u32
+}
+
+priv struct PooledIcb {
+    icb: IndirectCommandBuffer
+    key: IcbBucketKey
+    cap: u32
+    off: u32
+    epoch: u64
+}
+
+@derive(Copy, Eq)
+priv struct PooledScratch {
+    buf: port_metal4.Buffer
+    gpu_va: u64
+    cap: u64
+    off: u64
+    shared: bool
+    epoch: u64
+}
+
+/// Snapshot of `IndirectIcbPool` usage and reuse counters (56 bytes, `Copy`).
+@derive(Copy, Eq, Hash, Show)
+pub struct IcbPoolStats {
+    pub active_chunks: u64 = 0u64
+    pub free_chunks: u64 = 0u64
+    pub total_icb_allocs: u64 = 0u64
+    pub total_icb_reuses: u64 = 0u64
+    pub scratch_buffers: u64 = 0u64
+    pub total_dispatches: u64 = 0u64
+    pub total_chunks_executed: u64 = 0u64
+}
+
+/// Owned, lock-free pool of `MTLIndirectCommandBuffer`s, private/shared scratch
+/// buffers, an isolated `MTLResidencySet`, and lazily compiled MSL 4.0 GPU ICB
+/// encode compute pipelines. Call `.reclaim_all()` (or `.reclaim_through(epoch)`)
+/// once GPU submissions complete, and `.destroy()` idempotently before exit.
+pub struct IndirectIcbPool {
+    priv mtl_dev: port_metal4.Device
+    priv kernels: IcbKernelCache
+    priv residency: port_metal4.ResidencySet
+    priv residency_dirty: bool
+    priv active_icbs: Vec<PooledIcb>
+    priv free_icbs: Vec<PooledIcb>
+    priv active_scratch: Vec<PooledScratch>
+    priv free_scratch: Vec<PooledScratch>
+    priv max_chunk_commands: u32
+    priv current_epoch: u64
+    priv stats: IcbPoolStats
+    priv destroyed: bool
+}
+
+/// Create an empty `IndirectIcbPool` with `ICB_DEFAULT_CHUNK_COMMANDS` chunking.
+pub fn IndirectIcbPool.new() -> IndirectIcbPool {
+    IndirectIcbPool.with_max_chunk_commands(ICB_DEFAULT_CHUNK_COMMANDS)
+}
+
+/// Create an empty `IndirectIcbPool` with a custom per-chunk command cap
+/// (clamped to `[1, ICB_SINGLE_DISPATCH_MAX_COMMANDS]`).
+pub fn IndirectIcbPool.with_max_chunk_commands(limit: u32) -> IndirectIcbPool {
+    let clamped = if limit == 0u32 {
+        ICB_DEFAULT_CHUNK_COMMANDS
+    } else {
+        std.num.min(limit, ICB_SINGLE_DISPATCH_MAX_COMMANDS)
+    }
+    IndirectIcbPool {
+        mtl_dev: port_metal4.Device.null()
+        kernels: IcbKernelCache.empty()
+        residency: port_metal4.ResidencySet.null()
+        residency_dirty: false
+        active_icbs: []
+        free_icbs: []
+        active_scratch: []
+        free_scratch: []
+        max_chunk_commands: clamped
+        current_epoch: 0u64
+        stats: IcbPoolStats {}
+        destroyed: false
+    }
+}
+
+pub fn IndirectIcbPool.set_max_chunk_commands(mut pool: IndirectIcbPool, limit: u32) {
+    pool.max_chunk_commands = if limit == 0u32 {
+        ICB_DEFAULT_CHUNK_COMMANDS
+    } else {
+        std.num.min(limit, ICB_SINGLE_DISPATCH_MAX_COMMANDS)
+    }
+}
+
+pub fn IndirectIcbPool.max_chunk_commands(pool: IndirectIcbPool) -> u32 { pool.max_chunk_commands }
+pub fn IndirectIcbPool.set_epoch(mut pool: IndirectIcbPool, epoch: u64) { pool.current_epoch = epoch }
+pub fn IndirectIcbPool.stats(pool: IndirectIcbPool) -> IcbPoolStats { pool.stats }
+pub fn IndirectIcbPool.is_destroyed(pool: IndirectIcbPool) -> bool { pool.destroyed }
+pub fn IndirectIcbPool.residency_set(pool: IndirectIcbPool) -> port_metal4.ResidencySet { pool.residency }
+
+priv fn IndirectIcbPool.sync_counts(mut pool: IndirectIcbPool) {
+    pool.stats.active_chunks = pool.active_icbs.len()
+    pool.stats.free_chunks = pool.free_icbs.len()
+    pool.stats.scratch_buffers = pool.active_scratch.len() + pool.free_scratch.len()
+}
+
+/// Move all active ICB and scratch chunks back to the free pool (call only after
+/// all GPU command buffers referencing earlier allocations have completed).
+pub fn IndirectIcbPool.reclaim_all(mut pool: IndirectIcbPool) {
+    while (try pool.active_icbs.pop()) is .Ok(c) {
+        c.off = 0u32
+        pool.free_icbs.push(move c)
+    }
+    while (try pool.active_scratch.pop()) is .Ok(s) {
+        let reset_s = s
+        reset_s.off = 0u64
+        pool.free_scratch.push(reset_s)
+    }
+    pool.sync_counts()
+}
+
+/// Reclaim active ICB and scratch chunks whose tagged epoch is `<= completed_epoch`.
+pub fn IndirectIcbPool.reclaim_through(mut pool: IndirectIcbPool, completed_epoch: u64) {
+    let empty_icbs: Vec<PooledIcb> = []
+    let prev_icbs = std.mem.replace(mut pool.active_icbs, move empty_icbs)
+    let keep_icbs: Vec<PooledIcb> = []
+    while (try prev_icbs.pop()) is .Ok(c) {
+        if c.epoch <= completed_epoch {
+            c.off = 0u32
+            pool.free_icbs.push(move c)
+        } else {
+            keep_icbs.push(move c)
+        }
+    }
+    pool.active_icbs = keep_icbs
+
+    let empty_sc: Vec<PooledScratch> = []
+    let prev_sc = std.mem.replace(mut pool.active_scratch, move empty_sc)
+    let keep_sc: Vec<PooledScratch> = []
+    while (try prev_sc.pop()) is .Ok(s) {
+        if s.epoch <= completed_epoch {
+            let reset_s = s
+            reset_s.off = 0u64
+            pool.free_scratch.push(reset_s)
+        } else {
+            keep_sc.push(s)
+        }
+    }
+    pool.active_scratch = keep_sc
+    pool.sync_counts()
+}
+
+/// Release all idle free ICB and scratch chunks (call when GPU is idle),
+/// returning the number of freed ICB chunks.
+pub fn IndirectIcbPool.trim(mut pool: IndirectIcbPool) -> u64 needs { port_metal4.Metal4Ffi } {
+    let freed: u64 = 0u64
+    while (try pool.free_icbs.pop()) is .Ok(c) {
+        if !pool.residency.is_null() && !c.icb.handle().is_null() {
+            pool.residency.remove(c.icb.handle())
+            pool.residency_dirty = true
+        }
+        c.icb.release()
+        freed += 1u64
+    }
+    while (try pool.free_scratch.pop()) is .Ok(s) {
+        if !pool.residency.is_null() && !s.buf.is_null() {
+            pool.residency.remove(s.buf.handle())
+            pool.residency_dirty = true
+        }
+        port_metal4.release(s.buf.handle())
+    }
+    if pool.residency_dirty && !pool.residency.is_null() {
+        pool.residency.commit()
+        pool.residency_dirty = false
+    }
+    pool.sync_counts()
+    freed
+}
+
+/// Idempotently release all pooled ICBs, scratch buffers, kernels, and the pool's
+/// residency set (leaving the committed residency set unmutated so any ARC-retained
+/// in-flight command buffer remains valid).
+pub fn IndirectIcbPool.destroy(mut pool: IndirectIcbPool) needs { port_metal4.Metal4Ffi } {
+    if pool.destroyed { return }
+    pool.destroyed = true
+    while (try pool.active_icbs.pop()) is .Ok(c) { c.icb.release() }
+    while (try pool.free_icbs.pop()) is .Ok(c) { c.icb.release() }
+    while (try pool.active_scratch.pop()) is .Ok(s) { port_metal4.release(s.buf.handle()) }
+    while (try pool.free_scratch.pop()) is .Ok(s) { port_metal4.release(s.buf.handle()) }
+    pool.kernels.destroy()
+    if !pool.residency.is_null() {
+        port_metal4.release(pool.residency.handle())
+        pool.residency = port_metal4.ResidencySet.null()
+    }
+    pool.residency_dirty = false
+    pool.mtl_dev = port_metal4.Device.null()
+    pool.sync_counts()
+}
+
+priv fn IndirectIcbPool.ensure_ready(
+    mut pool: IndirectIcbPool,
+    mtl: port_metal4.Device,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if pool.destroyed {
+        fail .InvalidCall { message: "IndirectIcbPool has been destroyed" }
+    }
+    if mtl.is_null() {
+        fail .InvalidArg { message: "Metal device handle is null" }
+    }
+    if pool.mtl_dev.is_null() {
+        pool.mtl_dev = mtl
+    } else if pool.mtl_dev.handle().bits() != mtl.handle().bits() {
+        fail .InvalidCall { message: "IndirectIcbPool cannot be shared across different Metal devices" }
+    }
+    if pool.residency.is_null() {
+        pool.residency = try { port_metal4.ResidencySet.new(mtl, 16u32, "d3d12-icb-pool-residency")? } catch {
+            e => fail err_from_metal(e)
+        }
+    }
+    pool.kernels.ensure(mtl)?
+}
+
+priv fn make_icb_desc(key: IcbBucketKey) -> port_metal4.IndirectCommandBufferDesc {
+    let base_flags = port_metal4.ICB_FLAG_INHERIT_PIPELINE_STATE
+        | port_metal4.ICB_FLAG_INHERIT_DEPTH_STENCIL
+        | port_metal4.ICB_FLAG_INHERIT_DEPTH_BIAS
+        | port_metal4.ICB_FLAG_INHERIT_DEPTH_CLIP
+        | port_metal4.ICB_FLAG_INHERIT_CULL_MODE
+        | port_metal4.ICB_FLAG_INHERIT_FRONT_WINDING
+        | port_metal4.ICB_FLAG_INHERIT_TRIANGLE_FILL
+    let flags = if key.inherit_buffers {
+        base_flags | port_metal4.ICB_FLAG_INHERIT_BUFFERS
+    } else {
+        base_flags
+    }
+    match key.kind {
+        .Draw => {
+            let dflags = if !key.inherit_buffers && key.dynamic_stride && key.max_vb_binds > 6u32 {
+                flags | port_metal4.ICB_FLAG_SUPPORT_DYNAMIC_ATTR_STRIDE
+            } else {
+                flags
+            }
+            let d = port_metal4.IndirectCommandBufferDesc.defaults(
+                port_metal4.ICB_CMD_DRAW | port_metal4.ICB_CMD_DRAW_INDEXED,
+            )
+            d.flags = dflags
+            d.max_vertex_buf_binds = if key.inherit_buffers { 0u32 } else { key.max_vb_binds }
+            d.max_fragment_buf_binds = if key.inherit_buffers { 0u32 } else { key.max_fb_binds }
+            d
+        }
+        .Compute => {
+            let d = port_metal4.IndirectCommandBufferDesc.defaults(port_metal4.ICB_CMD_CONCURRENT_DISPATCH)
+            d.flags = flags
+            d.max_kernel_buf_binds = if key.inherit_buffers { 0u32 } else { 3u32 }
+            d
+        }
+        .Mesh => {
+            let d = port_metal4.IndirectCommandBufferDesc.defaults(port_metal4.ICB_CMD_DRAW_MESH_THREADGROUPS)
+            d.flags = flags
+            d.max_object_buf_binds = if key.inherit_buffers { 0u32 } else { 3u32 }
+            d.max_mesh_buf_binds = if key.inherit_buffers { 0u32 } else { 3u32 }
+            d.max_fragment_buf_binds = if key.inherit_buffers { 0u32 } else { key.max_fb_binds }
+            d
+        }
+    }
+}
+
+priv fn icb_key_compatible(have: IcbBucketKey, need: IcbBucketKey) -> bool {
+    have.kind == need.kind
+        && have.inherit_buffers == need.inherit_buffers
+        && have.dynamic_stride == need.dynamic_stride
+        && have.max_vb_binds >= need.max_vb_binds
+        && have.max_fb_binds >= need.max_fb_binds
+}
+
+priv fn IndirectIcbPool.alloc_icb_slice(
+    mut pool: IndirectIcbPool,
+    mtl: port_metal4.Device,
+    key: IcbBucketKey,
+    need: u32,
+) -> (u64, u32, port_metal4.IndirectCommandBuffer, u64) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    // 1. Sub-allocate from the tightest active chunk matching `key` and remaining space.
+    let best_active: Option<u64> = .None
+    for i in 0u64..pool.active_icbs.len() {
+        let c = pool.active_icbs[i]
+        let rem = c.cap - c.off
+        if icb_key_compatible(c.key, key) && rem >= need {
+            match best_active {
+                .None => best_active = .Some(i)
+                .Some(bi) => {
+                    let bc = pool.active_icbs[bi]
+                    let brem = bc.cap - bc.off
+                    if c.key.max_vb_binds < bc.key.max_vb_binds
+                        || (c.key.max_vb_binds == bc.key.max_vb_binds && rem < brem)
+                    {
+                        best_active = .Some(i)
+                    }
+                }
+            }
+        }
+    }
+    if best_active is .Some(idx) {
+        let loc = pool.active_icbs[idx].off
+        pool.active_icbs[idx].off += need
+        pool.active_icbs[idx].epoch = pool.current_epoch
+        let raw = pool.active_icbs[idx].icb.mtl()
+        let rid = pool.active_icbs[idx].icb.gpu_resource_id()
+        pool.stats.total_icb_reuses += 1u64
+        return (idx, loc, raw, rid)
+    }
+
+    // 2. Reuse the tightest idle chunk from `free_icbs`.
+    let best_free: Option<u64> = .None
+    for i in 0u64..pool.free_icbs.len() {
+        let c = pool.free_icbs[i]
+        if icb_key_compatible(c.key, key) && c.cap >= need {
+            match best_free {
+                .None => best_free = .Some(i)
+                .Some(bi) => {
+                    let bc = pool.free_icbs[bi]
+                    if c.key.max_vb_binds < bc.key.max_vb_binds
+                        || (c.key.max_vb_binds == bc.key.max_vb_binds && c.cap < bc.cap)
+                    {
+                        best_free = .Some(i)
+                    }
+                }
+            }
+        }
+    }
+    if best_free is .Some(fidx) {
+        let last = pool.free_icbs.len() - 1u64
+        let chosen = if fidx == last {
+            try { pool.free_icbs.pop()? } catch { _ => fail .Failed { message: "ICB free list pop failed" } }
+        } else {
+            let tail = try { pool.free_icbs.pop()? } catch { _ => fail .Failed { message: "ICB free list pop failed" } }
+            std.mem.replace(mut pool.free_icbs[fidx], move tail)
+        }
+        chosen.off = need
+        chosen.epoch = pool.current_epoch
+        let raw = chosen.icb.mtl()
+        let rid = chosen.icb.gpu_resource_id()
+        let idx = pool.active_icbs.len()
+        pool.active_icbs.push(move chosen)
+        pool.stats.total_icb_reuses += 1u64
+        pool.sync_counts()
+        return (idx, 0u32, raw, rid)
+    }
+
+    // 3. Allocate a fresh private untracked ICB via `IndirectCommandBuffer.create_on_mtl_device`.
+    let cap = icb_round_chunk_capacity(need, pool.max_chunk_commands)
+    let desc = make_icb_desc(key)
+    let opts = port_metal4.RESOURCE_STORAGE_PRIVATE | port_metal4.RESOURCE_HAZARD_UNTRACKED
+    let lbl = match key.kind {
+        .Draw => "d3d12-icb-draw"
+        .Compute => "d3d12-icb-compute"
+        .Mesh => "d3d12-icb-mesh"
+    }
+    let icb = IndirectCommandBuffer.create_on_mtl_device(mtl, desc, cap, opts, lbl)?
+    let raw = icb.mtl()
+    let rid = icb.gpu_resource_id()
+    pool.residency.add(icb.handle())
+    pool.residency_dirty = true
+    let idx = pool.active_icbs.len()
+    pool.active_icbs.push(PooledIcb { icb: move icb, key, cap, off: need, epoch: pool.current_epoch })
+    pool.stats.total_icb_allocs += 1u64
+    pool.sync_counts()
+    (idx, 0u32, raw, rid)
+}
+
+priv fn IndirectIcbPool.alloc_scratch_buf(
+    mut pool: IndirectIcbPool,
+    mtl: port_metal4.Device,
+    need_bytes: u64,
+    align_req: u64,
+    shared: bool,
+) -> (port_metal4.Buffer, u64, u64) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let align = std.num.max(align_req, 16u64)
+    let need = std.num.max(need_bytes, 16u64)
+    for i in 0u64..pool.active_scratch.len() {
+        if pool.active_scratch[i].shared != shared { continue }
+        let off = align_up_u64(pool.active_scratch[i].off, align, "ICB scratch offset")?
+        let end_res = try port_bytes.checked_add_u64(off, need)
+        if end_res is .Ok(end) && end <= pool.active_scratch[i].cap {
+            pool.active_scratch[i].off = end
+            pool.active_scratch[i].epoch = pool.current_epoch
+            let va = checked_add_u64(pool.active_scratch[i].gpu_va, off, "ICB scratch VA")?
+            return (pool.active_scratch[i].buf, off, va)
+        }
+    }
+    let best_free: Option<u64> = .None
+    for i in 0u64..pool.free_scratch.len() {
+        let s = pool.free_scratch[i]
+        if s.shared == shared && s.cap >= need {
+            match best_free {
+                .None => best_free = .Some(i)
+                .Some(bi) => if s.cap < pool.free_scratch[bi].cap { best_free = .Some(i) }
+            }
+        }
+    }
+    if best_free is .Some(fidx) {
+        let last = pool.free_scratch.len() - 1u64
+        let chosen = if fidx == last {
+            try { pool.free_scratch.pop()? } catch { _ => fail .Failed { message: "ICB scratch pop failed" } }
+        } else {
+            let tail = try { pool.free_scratch.pop()? } catch { _ => fail .Failed { message: "ICB scratch pop failed" } }
+            std.mem.replace(mut pool.free_scratch[fidx], move tail)
+        }
+        chosen.off = need
+        chosen.epoch = pool.current_epoch
+        let buf = chosen.buf
+        let va = chosen.gpu_va
+        pool.active_scratch.push(move chosen)
+        pool.sync_counts()
+        return (buf, 0u64, va)
+    }
+    let cap = align_up_u64(std.num.max(need, 4096u64), 4096u64, "ICB scratch capacity")?
+    let storage = if shared { port_metal4.RESOURCE_STORAGE_SHARED } else { port_metal4.RESOURCE_STORAGE_PRIVATE }
+    let opts = storage | port_metal4.RESOURCE_HAZARD_UNTRACKED
+    let lbl = if shared { "d3d12-icb-shared-scratch" } else { "d3d12-icb-private-scratch" }
+    let buf = try { port_metal4.Buffer.new(mtl, cap, opts, lbl)? } catch { e => fail err_from_metal(e) }
+    let va = buf.gpu_address()
+    pool.residency.add(buf.handle())
+    pool.residency_dirty = true
+    pool.active_scratch.push(PooledScratch { buf, gpu_va: va, cap: buf.length(), off: need, shared, epoch: pool.current_epoch })
+    pool.sync_counts()
+    (buf, 0u64, va)
+}
+
+priv fn IndirectIcbPool.stage_shared_bytes(
+    mut pool: IndirectIcbPool,
+    mtl: port_metal4.Device,
+    bytes: [u8],
+    align: u64,
+) -> (port_metal4.MtlHandle, u64) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let (buf, off, va) = pool.alloc_scratch_buf(mtl, bytes.len(), align, true)?
+    if !bytes.is_empty() {
+        try { buf.write(off, bytes)? } catch { e => fail err_from_metal(e) }
+    }
+    (buf.handle(), va)
+}
+
+priv fn IndirectIcbPool.commit_and_attach_residency(
+    mut pool: IndirectIcbPool,
+    cb: port_metal4.CommandBuffer,
+) needs { port_metal4.Metal4Ffi } {
+    if pool.residency_dirty && !pool.residency.is_null() {
+        pool.residency.commit()
+        pool.residency_dirty = false
+    }
+    if !pool.residency.is_null() && !cb.is_null() {
+        cb.use_residency(pool.residency)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Binding snapshot for GPU ICB encoding
+// ---------------------------------------------------------------------------
+
+/// Bound pipeline, root-argument, descriptor-heap, and IA state required by the
+/// GPU ICB encode kernel when `d3d12_cmdlist` has not yet exposed a built-in
+/// state-snapshot accessor.
+pub struct IcbBindingSnapshot {
+    /// Must be `true` (bound PSO compiled with `support_icb = true`) for ICB execution.
+    pub pipeline_supports_icb: bool = false
+    /// Active root signature's `SlotPlan` (required when `sig.modifies_root_args`).
+    pub slot_plan: Option<d3d12_pipeline.SlotPlan> = .None
+    /// Base top-level argument buffer bytes copied before applying per-command patches.
+    pub root_args: Vec<u8> = []
+    /// Optional already-uploaded TLAB GPU VA used when `sig` has no root patches.
+    pub root_args_gpu_va: u64 = 0u64
+    /// Bound CBV/SRV/UAV shader-visible descriptor heap GPU VA (slot 0), or `0`.
+    pub cbv_srv_uav_heap_va: u64 = 0u64
+    /// Bound sampler shader-visible descriptor heap GPU VA (slot 1), or `0`.
+    pub sampler_heap_va: u64 = 0u64
+    /// Optional IA uniforms GPU VA (slot 5), or `0`.
+    pub ia_uniforms_va: u64 = 0u64
+    /// When `true`, graphics/mesh ICB binds slots 0..5 to the fragment stage too.
+    pub has_fragment_shader: bool = true
+    /// When `true`, draw ICB copies per-command draw arguments to slot 4 (32 B stride).
+    pub has_draw_params: bool = false
+    /// When `true`, draw ICB passes dynamic attribute stride to `set_vertex_buffer`.
+    pub dynamic_vertex_stride: bool = false
+    /// Metal `MTLPrimitiveType` raw value (e.g. `port_metal4.PRIMITIVE_TRIANGLE`).
+    pub primitive_type: u32 = port_metal4.PRIMITIVE_TRIANGLE
+    /// Bitmask of active IA vertex buffer slots (combined with `vertex_buffers` and `sig` VBVs).
+    pub vertex_slots_mask: u32 = 0u32
+    /// Bound IA vertex buffers indexed by slot (`0..16`).
+    pub vertex_buffers: Vec<d3d12_cmdlist.VertexBufferView> = []
+    /// Bound IA index buffer (required for `DrawIndexed` unless `sig` supplies `IndexBufferView`).
+    pub index_buffer: Option<d3d12_cmdlist.IndexBufferView> = .None
+    /// Compute threadgroup size (`[0, 0, 0]` to query `begin_ext_compute_dispatch`).
+    pub threadgroup_size: [u32; 3] = [0u32, 0u32, 0u32]
+    /// Mesh pipeline amplification (object) stage flag and threadgroup sizes.
+    pub has_amplification: bool = false
+    pub object_threads: [u32; 3] = [1u32, 1u32, 1u32]
+    pub mesh_threads: [u32; 3] = [1u32, 1u32, 1u32]
+    /// Optional `SetPredication` 64-bit buffer GPU VA (`0` = none) and predicate op.
+    pub predication_va: u64 = 0u64
+    pub predication_op: u32 = d3d12_cmdlist.PREDICATION_OP_EQUAL_ZERO
+}
+
+priv fn clone_opt_slot_plan(slot_plan: Option<d3d12_pipeline.SlotPlan>) -> Option<d3d12_pipeline.SlotPlan> {
+    match slot_plan {
+        .Some(p) => .Some(p.clone())
+        .None => .None
+    }
+}
+
+priv fn copy_root_bytes(root_args: [u8]) -> Vec<u8> {
+    let ra: Vec<u8> = Vec.with_capacity(root_args.len())
+    for i in 0u64..root_args.len() { ra.push(root_args[i]) }
+    ra
+}
+
+/// Construct a compute `IcbBindingSnapshot` from an optional `SlotPlan` and base root bytes.
+pub fn IcbBindingSnapshot.for_compute(
+    pipeline_supports_icb: bool,
+    threadgroup_size: [u32; 3],
+    slot_plan: Option<d3d12_pipeline.SlotPlan>,
+    root_args: [u8],
+) -> IcbBindingSnapshot {
+    IcbBindingSnapshot {
+        pipeline_supports_icb
+        slot_plan: clone_opt_slot_plan(slot_plan)
+        root_args: copy_root_bytes(root_args)
+        threadgroup_size
+        has_fragment_shader: false
+    }
+}
+
+/// Construct a graphics `IcbBindingSnapshot` (defaults `has_fragment_shader = true`).
+pub fn IcbBindingSnapshot.for_graphics(
+    pipeline_supports_icb: bool,
+    primitive_type: u32,
+    slot_plan: Option<d3d12_pipeline.SlotPlan>,
+    root_args: [u8],
+) -> IcbBindingSnapshot {
+    IcbBindingSnapshot {
+        pipeline_supports_icb
+        slot_plan: clone_opt_slot_plan(slot_plan)
+        root_args: copy_root_bytes(root_args)
+        primitive_type
+        has_fragment_shader: true
+    }
+}
+
+/// Construct a mesh `IcbBindingSnapshot` (`object_threads = .None` disables the
+/// amplification stage; defaults `has_fragment_shader = true`).
+pub fn IcbBindingSnapshot.for_mesh(
+    pipeline_supports_icb: bool,
+    object_threads: Option<[u32; 3]>,
+    mesh_threads: [u32; 3],
+    slot_plan: Option<d3d12_pipeline.SlotPlan>,
+    root_args: [u8],
+) -> IcbBindingSnapshot {
+    let (has_amp, obj_tg) = match object_threads {
+        .Some(tg) => (true, tg)
+        .None => (false, [1u32, 1u32, 1u32])
+    }
+    IcbBindingSnapshot {
+        pipeline_supports_icb
+        slot_plan: clone_opt_slot_plan(slot_plan)
+        root_args: copy_root_bytes(root_args)
+        has_fragment_shader: true
+        has_amplification: has_amp
+        object_threads: obj_tg
+        mesh_threads
+    }
+}
+
+/// Handle returned by `encode_indirect_mesh_icb_on_compute_encoder` for direct execution.
+@derive(Copy, Eq)
+pub struct EncodedIcbRange {
+    pub icb: port_metal4.IndirectCommandBuffer
+    pub range_gpu_va: u64
+    pub location: u32
+    pub max_count: u32
+}
+
+priv fn pad_tlab_bytes(src: [u8], min_size: u32) -> (Vec<u8>, u32) fails { ExtrasError } {
+    let raw_len = std.num.max(src.len(), min_size.to_u64())
+    let padded_u64 = align_up_u64(raw_len, 4u64, "ICB TLAB size")?
+    if padded_u64 > std.u32.MAX.to_u64() {
+        fail .Overflow { message: "ICB TLAB size ($padded_u64) exceeds u32" }
+    }
+    let out = make_zero_vec(padded_u64)
+    if !src.is_empty() {
+        let _ = std.slice.copy_bytes(mut out[0u64..src.len()], src)
+    }
+    (out, padded_u64.to_u32())
+}
+
+priv fn resolve_tlab_plan(
+    sig: CommandSignature,
+    binding: IcbBindingSnapshot,
+) -> (Vec<IcbPatch>, Vec<u8>, u32, u32) fails { ExtrasError } {
+    if !sig.modifies_root_args {
+        if binding.root_args.is_empty() {
+            return ([], [], 0u32, 0u32)
+        }
+        let (padded, sz) = pad_tlab_bytes(binding.root_args.view_of(), 0u32)?
+        let stride = icb_tlab_stride(sz)?
+        return ([], padded, sz, stride)
+    }
+    let .Some(plan) = binding.slot_plan else {
+        fail .InvalidArg {
+            message: "GPU ICB execution requires IcbBindingSnapshot.slot_plan when CommandSignature modifies root arguments"
+        }
+    }
+    let min_sz = plan.top_level_buffer_bytes
+    let (padded, sz) = pad_tlab_bytes(binding.root_args.view_of(), min_sz)?
+    let patches = icb_build_root_patches(sig, plan, sz)?
+    let stride = icb_tlab_stride(sz)?
+    (patches, padded, sz, stride)
+}
+
+priv fn resolve_indirect_buffers_for_icb(
+    dev: d3d12_resources.D3d12Device,
+    sig: CommandSignature,
+    max_command_count: u32,
+    argument_buffer: d3d12_resources.ResourceId,
+    argument_buffer_offset: u64,
+    count_buffer: Option<IndirectCountBuffer>,
+) -> (u64, port_metal4.MtlHandle, u64, port_metal4.MtlHandle, u32) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if (argument_buffer_offset % INDIRECT_ARG_ALIGNMENT) != 0u64 {
+        fail .InvalidArg { message: "ExecuteIndirect argument_buffer_offset ($argument_buffer_offset) must be 4-byte aligned" }
+    }
+    let (arg_width, arg_base_va, arg_handle) = try {
+        let r = dev.get_resource(argument_buffer)?
+        let .Some(b) = r.mtl_buffer() else {
+            fail d3d12_resources.D3d12Error.InvalidArg { message: "ExecuteIndirect argument_buffer must be a buffer" }
+        }
+        (r.desc().width, r.gpu_virtual_address(), b.handle())
+    } catch { e => fail err_from_resource(e) }
+    if argument_buffer_offset > arg_width {
+        fail .OutOfBounds { message: "ExecuteIndirect argument_buffer_offset ($argument_buffer_offset) exceeds buffer size ($arg_width)" }
+    }
+
+    let eff_max = max_command_count
+    let cnt_va: u64 = 0u64
+    let cnt_handle = port_metal4.MtlHandle.null()
+    if count_buffer is .Some(cb) {
+        if (cb.byte_offset % INDIRECT_ARG_ALIGNMENT) != 0u64 {
+            fail .InvalidArg { message: "ExecuteIndirect count_buffer offset (${cb.byte_offset}) must be 4-byte aligned" }
+        }
+        let (cw, ccpu, cbase, ch) = try {
+            let r = dev.get_resource(cb.resource)?
+            let .Some(b) = r.mtl_buffer() else {
+                fail d3d12_resources.D3d12Error.InvalidArg { message: "ExecuteIndirect count_buffer must be a buffer" }
+            }
+            (r.desc().width, r.is_cpu_accessible(), r.gpu_virtual_address(), b.handle())
+        } catch { e => fail err_from_resource(e) }
+        let _ = checked_range_u64(cb.byte_offset, 4u64, cw, "ExecuteIndirect count_buffer")?
+        if max_command_count > 0u32 {
+            if ccpu {
+                let raw_b: [u8; 4] = [0u8; 4]
+                try { dev.read_buffer(cb.resource, cb.byte_offset, mut raw_b)? } catch {
+                    e => fail err_from_resource(e)
+                }
+                eff_max = std.num.min(std.bytes.load_u32_le(raw_b, 0u64), max_command_count)
+            } else {
+                cnt_va = checked_add_u64(cbase, cb.byte_offset, "ExecuteIndirect count VA")?
+                cnt_handle = ch
+            }
+        }
+    }
+    let span = checked_mul_u64(eff_max.to_u64(), sig.byte_stride.to_u64(), "ExecuteIndirect argument span")?
+    let _ = checked_range_u64(argument_buffer_offset, span, arg_width, "ExecuteIndirect argument_buffer")?
+    let args_va = checked_add_u64(arg_base_va, argument_buffer_offset, "ExecuteIndirect arg VA")?
+    (args_va, arg_handle, cnt_va, cnt_handle, eff_max)
+}
+
+priv fn push_non_null_handle(mut keep: Vec<port_metal4.MtlHandle>, h: port_metal4.MtlHandle) {
+    if !h.is_null() { keep.push(h) }
+}
+
+priv fn build_vb_arrays(
+    binding: IcbBindingSnapshot,
+    vbo_mask: u32,
+) -> (u32, [u64; 16], [u32; 16]) {
+    let vas: [u64; 16] = [0u64; 16]
+    let strides: [u32; 16] = [0u32; 16]
+    let mask = (binding.vertex_slots_mask | vbo_mask) & 0xFFFFu32
+    let n = std.num.min(binding.vertex_buffers.len(), 16u64)
+    for i in 0u64..n {
+        let vb = binding.vertex_buffers[i]
+        if vb.buffer_location != 0u64 && vb.size_in_bytes > 0u32 {
+            vas[i] = vb.buffer_location
+            strides[i] = vb.stride_in_bytes
+            mask |= 1u32 << i.to_u32()
+        }
+    }
+    (mask, vas, strides)
+}
+
+/// Encode and execute `ExecuteIndirect` (`Draw`, `DrawIndexed`, or `Dispatch`)
+/// via a pooled `MTLIndirectCommandBuffer` in one compute encode dispatch and
+/// one `execute_commands_indirect_{render,compute}` per chunk (chunked cleanly
+/// at `pool.max_chunk_commands()` and bounded by `65535 * 64` and `maxBufferLength`).
+pub fn execute_indirect_gpu_icb(
+    mut pool: IndirectIcbPool,
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    psos: d3d12_pipeline.PipelineStore,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    sig: CommandSignature,
+    max_command_count: u32,
+    argument_buffer: d3d12_resources.ResourceId,
+    argument_buffer_offset: u64,
+    count_buffer: Option<IndirectCountBuffer>,
+    binding: IcbBindingSnapshot,
+) -> IndirectExecutionReport needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    check_terminal_and_cmdlist(rt, cmd_id, sig.terminal)?
+    if sig.terminal == .DispatchMesh {
+        fail .UnsupportedBridge(BRIDGE_CMDLIST_DRAW_MESH_INDIRECT)
+    }
+    let (args_va, arg_handle, cnt_va, cnt_handle, eff_max) = resolve_indirect_buffers_for_icb(
+        dev, sig, max_command_count, argument_buffer, argument_buffer_offset, count_buffer,
+    )?
+    if eff_max == 0u32 {
+        return IndirectExecutionReport {
+            commands_requested: 0u32
+            commands_executed: 0u32
+            commands_skipped_empty: 0u32
+            terminal: sig.terminal
+            used_native_indirect: true
+        }
+    }
+    if !binding.pipeline_supports_icb {
+        fail .UnsupportedBridge(BRIDGE_PSO_SUPPORT_ICB)
+    }
+    let inherit_bufs = !icb_signature_requires_buffer_binds(sig)
+    let sv = try { dev.shader_validation()? } catch { e => fail err_from_resource(e) }
+    if sv && !inherit_bufs {
+        fail .Unsupported {
+            message: "Metal Shader Validation requires inheritBuffers = true on MTLIndirectCommandBuffer"
+        }
+    }
+    let (patches, tlab_padded, tlab_size, tlab_stride) = resolve_tlab_plan(sig, binding)?
+    let has_patches = !patches.is_empty()
+    let (vbo_mask, vbos) = icb_collect_vb_overrides(sig)?
+    let ib_override = icb_find_ib_override(sig)
+    let (static_ib_va, static_ib_fmt): (u64, u32) = match binding.index_buffer {
+        .Some(ib) if ib.buffer_location != 0u64 && ib.size_in_bytes > 0u32 => (ib.buffer_location, ib.format)
+        _ => (0u64, 0u32)
+    }
+    if sig.terminal == .DrawIndexed && ib_override.is_none() && static_ib_va == 0u64 {
+        fail .InvalidCall {
+            message: "GPU ICB DrawIndexed requires either an IndexBufferView argument or IcbBindingSnapshot.index_buffer"
+        }
+    }
+    if static_ib_va != 0u64 && d3d12_types.index_format(static_ib_fmt).is_none() {
+        fail .InvalidArg { message: "invalid IcbBindingSnapshot.index_buffer format $static_ib_fmt" }
+    }
+
+    let is_compute = sig.terminal == .Dispatch
+    let tg = binding.threadgroup_size
+    if is_compute && (tg[0] == 0u32 || tg[1] == 0u32 || tg[2] == 0u32) {
+        let peek = try { rt.begin_ext_compute_dispatch(dev, psos, cmd_id)? } catch { e => fail err_from_cmd(e) }
+        let .Some(pd) = peek else {
+            return IndirectExecutionReport {
+                commands_requested: eff_max
+                commands_executed: 0u32
+                commands_skipped_empty: eff_max
+                terminal: .Dispatch
+                used_native_indirect: true
+            }
+        }
+        tg = pd.threadgroup_size
+        try { rt.finish_ext_compute_encoder(cmd_id, [])? } catch { e => fail err_from_cmd(e) }
+    }
+
+    let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    let max_buf_len = try { dev.max_buffer_length()? } catch { e => fail err_from_resource(e) }
+    let use_draw_params = !is_compute && !inherit_bufs && binding.has_draw_params
+    let chunk_limit = icb_effective_chunk_limit(
+        pool.max_chunk_commands,
+        if has_patches { tlab_stride } else { 0u32 },
+        if use_draw_params { ICB_DRAW_ARGS_OUT_STRIDE } else { 0u32 },
+        max_buf_len,
+    )?
+    let num_chunks = icb_chunk_count(eff_max, chunk_limit)
+    let first_need = std.num.min(eff_max, chunk_limit)
+
+    let (vb_mask, vb_vas, vb_strides) = build_vb_arrays(binding, vbo_mask)
+    let key = if is_compute {
+        IcbBucketKey { kind: .Compute, inherit_buffers: inherit_bufs, dynamic_stride: false, max_vb_binds: 0u32, max_fb_binds: 0u32 }
+    } else {
+        let fb_binds: u32 = if !binding.has_fragment_shader {
+            0u32
+        } else if use_draw_params || binding.ia_uniforms_va != 0u64 {
+            6u32
+        } else {
+            3u32
+        }
+        IcbBucketKey {
+            kind: .Draw
+            inherit_buffers: inherit_bufs
+            dynamic_stride: !inherit_bufs && binding.dynamic_vertex_stride && vb_mask != 0u32
+            max_vb_binds: if inherit_bufs { 0u32 } else { icb_required_vb_binds(vb_mask) }
+            max_fb_binds: if inherit_bufs { 0u32 } else { fb_binds }
+        }
+    }
+
+    pool.ensure_ready(mtl)?
+    let (icb_idx, loc, icb_raw, icb_rid) = pool.alloc_icb_slice(mtl, key, first_need)?
+    let icb_handle = icb_raw.handle()
+
+    // Stage immutable base TLAB bytes (if patching or if no pre-uploaded VA was supplied).
+    let tlab_in_va: u64 = 0u64
+    let tlab_static_va: u64 = binding.root_args_gpu_va
+    if !inherit_bufs && !tlab_padded.is_empty() && (has_patches || tlab_static_va == 0u64) {
+        let staged_va = try { rt.stage_upload_bytes(dev, cmd_id, tlab_padded.view_of(), 16u64)? } catch {
+            e => fail err_from_cmd(e)
+        }
+        if has_patches { tlab_in_va = staged_va } else { tlab_static_va = staged_va }
+    }
+
+    // Allocate private GPU scratch for per-command patched TLABs and optional draw args.
+    let tlab_out_va: u64 = 0u64
+    let tlab_out_handle = port_metal4.MtlHandle.null()
+    if !inherit_bufs && has_patches {
+        let bytes = checked_mul_u64(first_need.to_u64(), tlab_stride.to_u64(), "ICB TLAB scratch bytes")?
+        let (tb, _, tva) = pool.alloc_scratch_buf(mtl, bytes, 64u64, false)?
+        tlab_out_va = tva
+        tlab_out_handle = tb.handle()
+    }
+    let args_out_va: u64 = 0u64
+    let args_out_handle = port_metal4.MtlHandle.null()
+    if use_draw_params {
+        let bytes = checked_mul_u64(first_need.to_u64(), ICB_DRAW_ARGS_OUT_STRIDE.to_u64(), "ICB draw-args scratch bytes")?
+        let (ab, _, ava) = pool.alloc_scratch_buf(mtl, bytes, 32u64, false)?
+        args_out_va = ava
+        args_out_handle = ab.handle()
+    }
+
+    let cb = try { rt.raw_command_buffer(cmd_id)? } catch { e => fail err_from_cmd(e) }
+    pool.commit_and_attach_residency(cb)
+
+    let encode_flags: u32 = 0u32
+    if use_draw_params { encode_flags |= ICB_FLAG_BIT_DRAW_PARAMS }
+    if binding.has_fragment_shader { encode_flags |= ICB_FLAG_BIT_HAS_PS }
+    if inherit_bufs { encode_flags |= ICB_FLAG_BIT_INHERIT_BUFFERS }
+    if key.dynamic_stride { encode_flags |= ICB_FLAG_BIT_DYNAMIC_STRIDE }
+
+    let encode_pso = if is_compute { pool.kernels.dispatch_pso } else { pool.kernels.draw_pso }
+    let encode_tbl = pool.kernels.arg_table
+    let keep: Vec<port_metal4.MtlHandle> = []
+    push_non_null_handle(mut keep, pool.residency.handle())
+    push_non_null_handle(mut keep, icb_handle)
+    push_non_null_handle(mut keep, tlab_out_handle)
+    push_non_null_handle(mut keep, args_out_handle)
+    push_non_null_handle(mut keep, encode_pso.handle())
+    push_non_null_handle(mut keep, encode_tbl.handle())
+    push_non_null_handle(mut keep, arg_handle)
+    push_non_null_handle(mut keep, cnt_handle)
+
+    let zero_range: [u8; 8] = [0u8; 8]
+    let skipped_all = false
+    for ci in 0u32..num_chunks {
+        let .Some(span) = icb_chunk_at(eff_max, chunk_limit, ci) else { break }
+        let range_va = try { rt.stage_upload_bytes(dev, cmd_id, zero_range, 16u64)? } catch {
+            e => fail err_from_cmd(e)
+        }
+        let params_bytes = if is_compute {
+            pack_icb_dispatch_params(
+                IcbDispatchEncodeArgs {
+                    icb_rid, args_va, count_va: cnt_va,
+                    tlab_out_va, tlab_in_va, pred_va: binding.predication_va, range_out_va: range_va,
+                    heap_va: binding.cbv_srv_uav_heap_va, sampler_heap_va: binding.sampler_heap_va,
+                    tlab_static_va, stride: sig.byte_stride, max_count: eff_max,
+                    cmd_base: span.cmd_base, chunk_count: span.count,
+                    work_offset: sig.terminal_offset, location: loc,
+                    tlab_size, tlab_stride, pred_op: binding.predication_op,
+                    tg, flags: encode_flags,
+                },
+                patches.view_of(),
+            )
+        } else {
+            pack_icb_draw_params(
+                IcbDrawEncodeArgs {
+                    icb_rid, args_va, count_va: cnt_va, args_out_va,
+                    tlab_out_va, tlab_in_va, pred_va: binding.predication_va, range_out_va: range_va,
+                    heap_va: binding.cbv_srv_uav_heap_va, sampler_heap_va: binding.sampler_heap_va,
+                    tlab_static_va, ia_uniforms_va: binding.ia_uniforms_va,
+                    ib_va: static_ib_va, vb_vas, vb_strides,
+                    stride: sig.byte_stride, max_count: eff_max,
+                    cmd_base: span.cmd_base, chunk_count: span.count,
+                    work_offset: sig.terminal_offset, location: loc,
+                    tlab_size, tlab_stride, pred_op: binding.predication_op,
+                    ib_offset: ib_override ?? ICB_NONE_U32, ib_format: static_ib_fmt,
+                    indexed: sig.terminal == .DrawIndexed, prim: binding.primitive_type,
+                    vb_mask, flags: encode_flags,
+                },
+                vbos.view_of(),
+                patches.view_of(),
+            )
+        }
+        let params_va = try { rt.stage_upload_bytes(dev, cmd_id, params_bytes.view_of(), 16u64)? } catch {
+            e => fail err_from_cmd(e)
+        }
+
+        // 1. Encode `span.count` commands into the pooled ICB in a single compute dispatch.
+        let ce = try { rt.begin_ext_compute_encoder(dev, cmd_id)? } catch { e => fail err_from_cmd(e) }
+        dispatch_icb_encode_kernel(ce, encode_tbl, encode_pso, params_va, span.count)
+        port_metal4.encoder_barrier_after_encoder_stages(
+            ce.handle(),
+            port_metal4.STAGE_DISPATCH,
+            d3d12_cmdlist.STAGE_MASK_COMPUTE,
+            port_metal4.VISIBILITY_DEVICE,
+        )
+        try { rt.finish_ext_compute_encoder(cmd_id, keep.view_of())? } catch { e => fail err_from_cmd(e) }
+
+        // 2. Execute the encoded range via `execute_commands_indirect_{render,compute}`.
+        if is_compute {
+            let prep_opt = try { rt.begin_ext_compute_dispatch(dev, psos, cmd_id)? } catch {
+                e => fail err_from_cmd(e)
+            }
+            let .Some(pd) = prep_opt else {
+                skipped_all = true
+                break
+            }
+            let exec_res = try pool.active_icbs[icb_idx].icb.execute_commands_indirect_compute(pd.encoder, range_va)
+            if exec_res is .Ok(_) && ci + 1u32 < num_chunks {
+                port_metal4.encoder_barrier_after_encoder_stages(
+                    pd.encoder.handle(),
+                    port_metal4.STAGE_DISPATCH,
+                    d3d12_cmdlist.STAGE_MASK_COMPUTE,
+                    port_metal4.VISIBILITY_DEVICE,
+                )
+            }
+            try { rt.finish_ext_compute_encoder(cmd_id, keep.view_of())? } catch { e => fail err_from_cmd(e) }
+            match exec_res { .Ok(_) => {}, .Err(e) => fail e }
+        } else {
+            let prep_opt = try { rt.begin_ext_render_encoder(dev, psos, cmd_id)? } catch {
+                e => fail err_from_cmd(e)
+            }
+            let .Some(pd) = prep_opt else {
+                skipped_all = true
+                break
+            }
+            let exec_res = try pool.active_icbs[icb_idx].icb.execute_commands_indirect_render(pd.encoder, range_va)
+            try { rt.finish_ext_render_encoder(cmd_id, keep.view_of(), true)? } catch { e => fail err_from_cmd(e) }
+            match exec_res { .Ok(_) => {}, .Err(e) => fail e }
+        }
+        pool.stats.total_chunks_executed += 1u64
+    }
+    pool.stats.total_dispatches += 1u64
+
+    if skipped_all {
+        IndirectExecutionReport {
+            commands_requested: eff_max
+            commands_executed: 0u32
+            commands_skipped_empty: eff_max
+            terminal: sig.terminal
+            used_native_indirect: true
+        }
+    } else {
+        IndirectExecutionReport {
+            commands_requested: eff_max
+            commands_executed: eff_max
+            commands_skipped_empty: 0u32
+            terminal: sig.terminal
+            used_native_indirect: true
+        }
+    }
+}
+
+/// Unified `ExecuteIndirect` supporting CPU-accessible expansion, pooled GPU ICB
+/// encoding for `DEFAULT`-heap / GPU-count multi-arg commands when
+/// `binding.pipeline_supports_icb == true`, safe native-indirect fallback for
+/// single-arg pipelines compiled without `support_icb`, and honest
+/// `ExtrasError.UnsupportedBridge(...)` otherwise.
+pub fn execute_indirect_with_icb(
+    mut pool: IndirectIcbPool,
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    psos: d3d12_pipeline.PipelineStore,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    sig: CommandSignature,
+    max_command_count: u32,
+    argument_buffer: d3d12_resources.ResourceId,
+    argument_buffer_offset: u64,
+    count_buffer: Option<IndirectCountBuffer>,
+    binding: IcbBindingSnapshot,
+) -> IndirectExecutionReport needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    check_terminal_and_cmdlist(rt, cmd_id, sig.terminal)?
+    let arg_cpu = try {
+        let r = dev.get_resource(argument_buffer)?
+        if r.mtl_buffer().is_none() {
+            fail d3d12_resources.D3d12Error.InvalidArg { message: "ExecuteIndirect argument_buffer must be a buffer" }
+        }
+        r.is_cpu_accessible()
+    } catch { e => fail err_from_resource(e) }
+    let cnt_cpu = match count_buffer {
+        .None => true
+        .Some(cb) => try {
+            let r = dev.get_resource(cb.resource)?
+            if r.mtl_buffer().is_none() {
+                fail d3d12_resources.D3d12Error.InvalidArg { message: "ExecuteIndirect count_buffer must be a buffer" }
+            }
+            r.is_cpu_accessible()
+        } catch { e => fail err_from_resource(e) }
+    }
+    if arg_cpu && cnt_cpu {
+        return execute_indirect(
+            mut rt, dev, psos, cmd_id, sig, max_command_count,
+            argument_buffer, argument_buffer_offset, count_buffer,
+        )?
+    }
+    if sig.terminal == .DispatchMesh {
+        fail .UnsupportedBridge(BRIDGE_CMDLIST_DRAW_MESH_INDIRECT)
+    }
+    let inherit_bufs = !icb_signature_requires_buffer_binds(sig)
+    let sv = try { dev.shader_validation()? } catch { e => fail err_from_resource(e) }
+    if binding.pipeline_supports_icb && (!sv || inherit_bufs) {
+        return execute_indirect_gpu_icb(
+            mut pool, mut rt, dev, psos, cmd_id, sig, max_command_count,
+            argument_buffer, argument_buffer_offset, count_buffer, binding,
+        )?
+    }
+    if !sig.modifies_root_args && sig.arguments.len() == 1u64 {
+        return execute_indirect(
+            mut rt, dev, psos, cmd_id, sig, max_command_count,
+            argument_buffer, argument_buffer_offset, count_buffer,
+        )?
+    }
+    if !binding.pipeline_supports_icb {
+        fail .UnsupportedBridge(BRIDGE_PSO_SUPPORT_ICB)
+    }
+    fail .Unsupported {
+        message: "Metal Shader Validation requires inheritBuffers = true on MTLIndirectCommandBuffer"
+    }
+}
+
+/// Encode up to one chunk of `DispatchMesh` indirect commands into a pooled
+/// `ICB_CMD_DRAW_MESH_THREADGROUPS` ICB on a caller-provided raw `ComputeEncoder`
+/// (and attach `pool.residency_set()` to `cb`). Execute the returned range on a
+/// `RenderEncoder` via `enc.execute_commands_indirect(r.icb, r.range_gpu_va)`
+/// after a compute-to-render barrier.
+pub fn encode_indirect_mesh_icb_on_compute_encoder(
+    mut pool: IndirectIcbPool,
+    dev: d3d12_resources.D3d12Device,
+    cb: port_metal4.CommandBuffer,
+    ce: port_metal4.ComputeEncoder,
+    sig: CommandSignature,
+    max_command_count: u32,
+    argument_buffer: d3d12_resources.ResourceId,
+    argument_buffer_offset: u64,
+    count_buffer: Option<IndirectCountBuffer>,
+    binding: IcbBindingSnapshot,
+) -> Option<EncodedIcbRange> needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if sig.terminal != .DispatchMesh {
+        fail .InvalidArg { message: "encode_indirect_mesh_icb_on_compute_encoder requires a DispatchMesh CommandSignature" }
+    }
+    if ce.is_null() {
+        fail .InvalidArg { message: "ComputeEncoder handle is null" }
+    }
+    let (args_va, _, cnt_va, _, eff_max) = resolve_indirect_buffers_for_icb(
+        dev, sig, max_command_count, argument_buffer, argument_buffer_offset, count_buffer,
+    )?
+    if eff_max == 0u32 { return .None }
+    if !binding.pipeline_supports_icb {
+        fail .UnsupportedBridge(BRIDGE_PSO_SUPPORT_ICB)
+    }
+    let inherit_bufs = !icb_signature_requires_buffer_binds(sig)
+    let sv = try { dev.shader_validation()? } catch { e => fail err_from_resource(e) }
+    if sv && !inherit_bufs {
+        fail .Unsupported {
+            message: "Metal Shader Validation requires inheritBuffers = true on MTLIndirectCommandBuffer"
+        }
+    }
+    let (patches, tlab_padded, tlab_size, tlab_stride) = resolve_tlab_plan(sig, binding)?
+    let has_patches = !patches.is_empty()
+    let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    let max_buf_len = try { dev.max_buffer_length()? } catch { e => fail err_from_resource(e) }
+    let chunk_limit = icb_effective_chunk_limit(
+        pool.max_chunk_commands,
+        if has_patches { tlab_stride } else { 0u32 },
+        0u32,
+        max_buf_len,
+    )?
+    if eff_max > chunk_limit {
+        fail .Unsupported {
+            message: "encode_indirect_mesh_icb_on_compute_encoder count ($eff_max) exceeds single-chunk limit ($chunk_limit)"
+        }
+    }
+    let key = IcbBucketKey {
+        kind: .Mesh
+        inherit_buffers: inherit_bufs
+        dynamic_stride: false
+        max_vb_binds: 0u32
+        max_fb_binds: if inherit_bufs || !binding.has_fragment_shader { 0u32 } else { 3u32 }
+    }
+    pool.ensure_ready(mtl)?
+    let (_, loc, icb_raw, icb_rid) = pool.alloc_icb_slice(mtl, key, eff_max)?
+    let tlab_in_va: u64 = 0u64
+    let tlab_static_va: u64 = binding.root_args_gpu_va
+    if !inherit_bufs && !tlab_padded.is_empty() && (has_patches || tlab_static_va == 0u64) {
+        let (_, sva) = pool.stage_shared_bytes(mtl, tlab_padded.view_of(), 16u64)?
+        if has_patches { tlab_in_va = sva } else { tlab_static_va = sva }
+    }
+    let tlab_out_va: u64 = 0u64
+    if !inherit_bufs && has_patches {
+        let bytes = checked_mul_u64(eff_max.to_u64(), tlab_stride.to_u64(), "ICB mesh TLAB scratch bytes")?
+        let (_, _, tva) = pool.alloc_scratch_buf(mtl, bytes, 64u64, false)?
+        tlab_out_va = tva
+    }
+    let zero_range: [u8; 8] = [0u8; 8]
+    let (_, range_va) = pool.stage_shared_bytes(mtl, zero_range, 16u64)?
+    let flags: u32 = 0u32
+    if binding.has_fragment_shader { flags |= ICB_FLAG_BIT_HAS_PS }
+    if inherit_bufs { flags |= ICB_FLAG_BIT_INHERIT_BUFFERS }
+    if binding.has_amplification { flags |= ICB_FLAG_BIT_HAS_OBJECT }
+    let params_bytes = pack_icb_mesh_params(
+        IcbMeshEncodeArgs {
+            icb_rid, args_va, count_va: cnt_va,
+            tlab_out_va, tlab_in_va, pred_va: binding.predication_va, range_out_va: range_va,
+            heap_va: binding.cbv_srv_uav_heap_va, sampler_heap_va: binding.sampler_heap_va,
+            tlab_static_va, stride: sig.byte_stride, max_count: eff_max,
+            cmd_base: 0u32, chunk_count: eff_max,
+            work_offset: sig.terminal_offset, location: loc,
+            tlab_size, tlab_stride, pred_op: binding.predication_op,
+            obj_tg: binding.object_threads, mesh_tg: binding.mesh_threads, flags,
+        },
+        patches.view_of(),
+    )
+    let (_, params_va) = pool.stage_shared_bytes(mtl, params_bytes.view_of(), 16u64)?
+    pool.commit_and_attach_residency(cb)
+    dispatch_icb_encode_kernel(ce, pool.kernels.arg_table, pool.kernels.mesh_pso, params_va, eff_max)
+    pool.stats.total_dispatches += 1u64
+    pool.stats.total_chunks_executed += 1u64
+    .Some(EncodedIcbRange { icb: icb_raw, range_gpu_va: range_va, location: loc, max_count: eff_max })
+}

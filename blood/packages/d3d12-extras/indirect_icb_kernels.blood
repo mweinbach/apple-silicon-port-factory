@@ -1,0 +1,1016 @@
+/// Clean-room MSL 4.0 GPU compute encode kernels and pure ABI/chunking planners
+/// for `MTLIndirectCommandBuffer`-backed `ExecuteIndirect` (`Draw`,
+/// `DrawIndexed`, `Dispatch`, and `DispatchMesh`).
+///
+/// Mirrors the D3D12 top-level argument buffer layout (`d3d12_pipeline.SlotPlan`)
+/// and Metal 4 bind points (`0` = CBV/SRV/UAV heap, `1` = sampler heap, `2` =
+/// top-level argument buffer, `4` = optional draw arguments copy, `5` = optional
+/// IA uniforms, `6 + slot` = vertex buffers). All multi-word reads from guest
+/// indirect argument buffers use 32-bit aligned loads because D3D12 guarantees
+/// only 4-byte alignment for `byte_stride` and `argument_buffer_offset`.
+namespace d3d12_extras
+
+/// Maximum D3D12 input-assembler vertex buffer slots handled by ICB encoding.
+pub const ICB_MAX_VB_SLOTS: u32 = d3d12_cmdlist.MAX_IA_VERTEX_SLOTS
+/// Maximum per-command root-argument patch ops (covers the full 64-DWORD D3D12 root signature).
+pub const ICB_MAX_PATCHES: u32 = 64u32
+/// Threads per threadgroup for GPU ICB command encoding kernels.
+pub const ICB_ENCODE_THREADGROUP_SIZE: u32 = 64u32
+/// Maximum commands encoded in a single 1D Metal compute dispatch (`65535 * 64`).
+pub const ICB_SINGLE_DISPATCH_MAX_COMMANDS: u32 =
+    d3d12_cmdlist.MAX_DISPATCH_GROUPS_PER_DIM * ICB_ENCODE_THREADGROUP_SIZE
+/// Default per-chunk command cap for chunked GPU ICB encoding (256 threadgroups).
+pub const ICB_DEFAULT_CHUNK_COMMANDS: u32 = 16_384u32
+/// Minimum capacity when allocating a fresh pooled `MTLIndirectCommandBuffer`.
+pub const ICB_MIN_CHUNK_CAPACITY: u32 = 64u32
+/// Alignment (bytes) between per-command patched top-level argument buffers.
+pub const ICB_TLAB_STRIDE_ALIGN: u32 = 64u32
+/// Stride (bytes) between per-command draw-argument copies bound at buffer 4.
+pub const ICB_DRAW_ARGS_OUT_STRIDE: u32 = 32u32
+/// Byte size of `MTLIndirectCommandBufferExecutionRange` (`{ uint32 location; uint32 length; }`).
+pub const ICB_EXEC_RANGE_BYTES: u64 = 8u64
+
+/// Patch kind: copy `dwords` 32-bit words from `cmd + src` to `tlab + dst`.
+pub const ICB_PATCH_KIND_COPY: u32 = 0u32
+/// Patch kind: write global command index `cmd_base + local_i` to `tlab + dst`.
+pub const ICB_PATCH_KIND_INCREMENTING: u32 = 1u32
+
+/// `PfIcb*Params.flags` bit: copy draw arguments to `args_out` and bind buffer 4.
+pub const ICB_FLAG_BIT_DRAW_PARAMS: u32 = 1u32 << 0
+/// `PfIcb*Params.flags` bit: bind buffers 0..5 on the fragment stage as well.
+pub const ICB_FLAG_BIT_HAS_PS: u32 = 1u32 << 1
+/// `PfIcb*Params.flags` bit: ICB uses `inheritBuffers = true` (skip per-command buffer binds).
+pub const ICB_FLAG_BIT_INHERIT_BUFFERS: u32 = 1u32 << 2
+/// `PfIcb*Params.flags` bit: pass dynamic vertex-buffer stride to `set_vertex_buffer`.
+pub const ICB_FLAG_BIT_DYNAMIC_STRIDE: u32 = 1u32 << 3
+/// `PfIcb*Params.flags` bit: mesh pipeline includes an amplification (object) stage.
+pub const ICB_FLAG_BIT_HAS_OBJECT: u32 = 1u32 << 4
+
+/// Sentinel value indicating "no index buffer override in command signature".
+pub const ICB_NONE_U32: u32 = 0xFFFF_FFFFu32
+/// `DXGI_FORMAT_R32_UINT`.
+pub const ICB_DXGI_FORMAT_R32_UINT: u32 = 42u32
+/// `DXGI_FORMAT_R16_UINT`.
+pub const ICB_DXGI_FORMAT_R16_UINT: u32 = 57u32
+
+const ICB_DRAW_PARAMS_BYTES: u64 = 1520u64
+const ICB_DISPATCH_PARAMS_BYTES: u64 = 1160u64
+const ICB_MESH_PARAMS_BYTES: u64 = 1176u64
+
+/// Command-buffer pool bucket matching `MTLIndirectCommandType`.
+@derive(Copy, Eq, Hash, Show)
+pub enum IcbPoolKind {
+    Draw
+    Compute
+    Mesh
+}
+
+/// One GPU root-argument patch entry matching MSL `PfIcbPatch` (16 bytes).
+@repr(C, nopad)
+@derive(Copy, Eq, Hash, Show)
+pub struct IcbPatch {
+    pub src: u32 = 0u32
+    pub dst: u32 = 0u32
+    pub dwords: u32 = 0u32
+    pub kind: u32 = 0u32
+}
+
+/// One chunk `[cmd_base, cmd_base + count)` of a chunked `ExecuteIndirect` call.
+@derive(Copy, Eq, Hash, Show)
+pub struct IcbChunkSpan {
+    pub cmd_base: u32
+    pub count: u32
+}
+
+/// Compute the 64-byte-aligned stride between per-command patched TLAB copies.
+pub fn icb_tlab_stride(tlab_size: u32) -> u32 fails { ExtrasError } {
+    let base = std.num.max(tlab_size, 8u32).to_u64()
+    let aligned = align_up_u64(base, ICB_TLAB_STRIDE_ALIGN.to_u64(), "ICB TLAB stride")?
+    if aligned > std.u32.MAX.to_u64() {
+        fail .Overflow { message: "ICB TLAB stride ($aligned) exceeds u32" }
+    }
+    aligned.to_u32()
+}
+
+/// Select the compact vertex-buffer bind tier (`6`, `14`, or `22`) covering
+/// all set bits in `vb_mask` (up to `ICB_MAX_VB_SLOTS = 16`).
+pub fn icb_required_vb_binds(vb_mask: u32) -> u32 {
+    let masked = vb_mask & 0xFFFFu32
+    if masked == 0u32 { return 6u32 }
+    if (masked & 0xFF00u32) == 0u32 { return 14u32 }
+    6u32 + ICB_MAX_VB_SLOTS
+}
+
+/// Return the number of chunks needed to cover `max_command_count` with `chunk_limit`.
+pub fn icb_chunk_count(max_command_count: u32, chunk_limit: u32) -> u32 {
+    if max_command_count == 0u32 || chunk_limit == 0u32 { return 0u32 }
+    let lim = std.num.min(chunk_limit, ICB_SINGLE_DISPATCH_MAX_COMMANDS).to_u64()
+    let total = max_command_count.to_u64()
+    (((total - 1u64) / lim) + 1u64).to_u32()
+}
+
+/// Return chunk `chunk_index` of `max_command_count` using `chunk_limit`, or `.None`.
+pub fn icb_chunk_at(max_command_count: u32, chunk_limit: u32, chunk_index: u32) -> Option<IcbChunkSpan> {
+    if max_command_count == 0u32 || chunk_limit == 0u32 { return .None }
+    let lim = std.num.min(chunk_limit, ICB_SINGLE_DISPATCH_MAX_COMMANDS).to_u64()
+    let total = max_command_count.to_u64()
+    let base = chunk_index.to_u64() * lim
+    if base >= total { return .None }
+    let rem = total - base
+    let cnt = std.num.min(rem, lim)
+    .Some(IcbChunkSpan { cmd_base: base.to_u32(), count: cnt.to_u32() })
+}
+
+/// Clamp `requested_limit` to `[1, ICB_SINGLE_DISPATCH_MAX_COMMANDS]` and to
+/// what fits in `max_buffer_len` for per-command TLAB / draw-argument scratch
+/// (`0` disables the corresponding per-command scratch bound).
+pub fn icb_effective_chunk_limit(
+    requested_limit: u32,
+    per_cmd_tlab_stride: u32,
+    per_cmd_args_stride: u32,
+    max_buffer_len: u64,
+) -> u32 fails { ExtrasError } {
+    let lim: u64 = if requested_limit == 0u32 {
+        ICB_DEFAULT_CHUNK_COMMANDS.to_u64()
+    } else {
+        std.num.min(requested_limit, ICB_SINGLE_DISPATCH_MAX_COMMANDS).to_u64()
+    }
+    if max_buffer_len > 0u64 {
+        if per_cmd_tlab_stride > 0u32 {
+            let max_by_tlab = max_buffer_len / per_cmd_tlab_stride.to_u64()
+            if max_by_tlab == 0u64 {
+                fail .OutOfMemory {
+                    message: "ICB TLAB stride ($per_cmd_tlab_stride) exceeds device maxBufferLength ($max_buffer_len)"
+                }
+            }
+            if max_by_tlab < lim { lim = max_by_tlab }
+        }
+        if per_cmd_args_stride > 0u32 {
+            let max_by_da = max_buffer_len / per_cmd_args_stride.to_u64()
+            if max_by_da == 0u64 {
+                fail .OutOfMemory {
+                    message: "ICB draw-args stride ($per_cmd_args_stride) exceeds device maxBufferLength ($max_buffer_len)"
+                }
+            }
+            if max_by_da < lim { lim = max_by_da }
+        }
+    }
+    std.num.max(lim, 1u64).to_u32()
+}
+
+/// Round `need` up to a power-of-two capacity at least `ICB_MIN_CHUNK_CAPACITY`,
+/// never exceeding `max(need, cap_ceil)` or `ICB_SINGLE_DISPATCH_MAX_COMMANDS`.
+pub fn icb_round_chunk_capacity(need: u32, cap_ceil: u32) -> u32 {
+    if need == 0u32 { return 0u32 }
+    let hard_ceil = std.num.min(
+        std.num.max(need, cap_ceil),
+        ICB_SINGLE_DISPATCH_MAX_COMMANDS,
+    )
+    let cap: u64 = ICB_MIN_CHUNK_CAPACITY.to_u64()
+    let target = need.to_u64()
+    while cap < target {
+        cap = cap * 2u64
+    }
+    if cap > hard_ceil.to_u64() { hard_ceil } else { cap.to_u32() }
+}
+
+/// Compile `sig`'s root-argument overrides into validated `IcbPatch` records
+/// targeting `plan`'s top-level argument buffer offsets (within `tlab_size` bytes).
+pub fn icb_build_root_patches(
+    sig: CommandSignature,
+    plan: d3d12_pipeline.SlotPlan,
+    tlab_size: u32,
+) -> Vec<IcbPatch> fails { ExtrasError } {
+    let patches: Vec<IcbPatch> = []
+    for i in 0u64..sig.arguments.len() {
+        let a = sig.arguments[i]
+        match a.kind {
+            .Constant { root_parameter_index, dest_offset_in_32bit_values, num_32bit_values } => {
+                let idx = root_parameter_index.to_u64()
+                if idx >= plan.params.len() {
+                    fail .OutOfBounds {
+                        message: "indirect Constant root parameter $root_parameter_index out of range (${plan.params.len()})"
+                    }
+                }
+                let p = plan.params[idx]
+                let .Constants { num_32bit_values: cap, .. } = p.kind else {
+                    fail .InvalidArg {
+                        message: "indirect Constant root parameter $root_parameter_index is not 32-bit constants in SlotPlan"
+                    }
+                }
+                let end_dw = checked_add_u32(dest_offset_in_32bit_values, num_32bit_values, "ICB constant range")?
+                if end_dw > cap {
+                    fail .OutOfBounds {
+                        message: "indirect Constant [$dest_offset_in_32bit_values, $end_dw) exceeds root parameter $root_parameter_index ($cap dwords)"
+                    }
+                }
+                let dst = checked_add_u32(
+                    p.top_level_offset,
+                    checked_mul_u32(dest_offset_in_32bit_values, 4u32, "ICB constant offset")?,
+                    "ICB constant dst offset",
+                )?
+                let bytes = checked_mul_u32(num_32bit_values, 4u32, "ICB constant bytes")?
+                let dst_end = checked_add_u32(dst, bytes, "ICB constant dst end")?
+                if dst_end > tlab_size {
+                    fail .OutOfBounds {
+                        message: "indirect Constant patch [$dst, $dst_end) exceeds TLAB size ($tlab_size)"
+                    }
+                }
+                patches.push(IcbPatch { src: a.byte_offset, dst, dwords: num_32bit_values, kind: ICB_PATCH_KIND_COPY })
+            }
+            .IncrementingConstant { root_parameter_index, dest_offset_in_32bit_values } => {
+                let idx = root_parameter_index.to_u64()
+                if idx >= plan.params.len() {
+                    fail .OutOfBounds {
+                        message: "indirect IncrementingConstant root parameter $root_parameter_index out of range (${plan.params.len()})"
+                    }
+                }
+                let p = plan.params[idx]
+                let .Constants { num_32bit_values: cap, .. } = p.kind else {
+                    fail .InvalidArg {
+                        message: "indirect IncrementingConstant root parameter $root_parameter_index is not 32-bit constants in SlotPlan"
+                    }
+                }
+                if dest_offset_in_32bit_values >= cap {
+                    fail .OutOfBounds {
+                        message: "indirect IncrementingConstant offset $dest_offset_in_32bit_values exceeds root parameter $root_parameter_index ($cap dwords)"
+                    }
+                }
+                let dst = checked_add_u32(
+                    p.top_level_offset,
+                    checked_mul_u32(dest_offset_in_32bit_values, 4u32, "ICB inc-const offset")?,
+                    "ICB inc-const dst offset",
+                )?
+                let dst_end = checked_add_u32(dst, 4u32, "ICB inc-const dst end")?
+                if dst_end > tlab_size {
+                    fail .OutOfBounds {
+                        message: "indirect IncrementingConstant patch [$dst, $dst_end) exceeds TLAB size ($tlab_size)"
+                    }
+                }
+                patches.push(IcbPatch { src: 0u32, dst, dwords: 1u32, kind: ICB_PATCH_KIND_INCREMENTING })
+            }
+            .ConstantBufferView { root_parameter_index } => {
+                patches.push(make_root_desc_patch(plan, root_parameter_index, .Cbv, a.byte_offset, tlab_size)?)
+            }
+            .ShaderResourceView { root_parameter_index } => {
+                patches.push(make_root_desc_patch(plan, root_parameter_index, .Srv, a.byte_offset, tlab_size)?)
+            }
+            .UnorderedAccessView { root_parameter_index } => {
+                patches.push(make_root_desc_patch(plan, root_parameter_index, .Uav, a.byte_offset, tlab_size)?)
+            }
+            _ => {}
+        }
+    }
+    if patches.len() > ICB_MAX_PATCHES.to_u64() {
+        fail .Unsupported {
+            message: "indirect command signature has ${patches.len()} root patches (max $ICB_MAX_PATCHES)"
+        }
+    }
+    patches
+}
+
+priv fn make_root_desc_patch(
+    plan: d3d12_pipeline.SlotPlan,
+    param_index: u32,
+    expected: dxbc_core.RootDescriptorKind,
+    src_offset: u32,
+    tlab_size: u32,
+) -> IcbPatch fails { ExtrasError } {
+    let idx = param_index.to_u64()
+    if idx >= plan.params.len() {
+        fail .OutOfBounds {
+            message: "indirect root descriptor parameter $param_index out of range (${plan.params.len()})"
+        }
+    }
+    let p = plan.params[idx]
+    match p.kind {
+        .RootDescriptor { kind, .. } if kind == expected => {}
+        _ => fail .InvalidArg {
+            message: "indirect root descriptor parameter $param_index kind mismatch in SlotPlan"
+        }
+    }
+    let dst = p.top_level_offset
+    let dst_end = checked_add_u32(dst, 8u32, "ICB root descriptor dst end")?
+    if dst_end > tlab_size {
+        fail .OutOfBounds {
+            message: "indirect root descriptor patch [$dst, $dst_end) exceeds TLAB size ($tlab_size)"
+        }
+    }
+    IcbPatch { src: src_offset, dst, dwords: 2u32, kind: ICB_PATCH_KIND_COPY }
+}
+
+/// Collect `(slot_bitmask, [(slot, byte_offset)])` for all VBV overrides in `sig`.
+pub fn icb_collect_vb_overrides(sig: CommandSignature) -> (u32, Vec<(u32, u32)>) fails { ExtrasError } {
+    let mask: u32 = 0u32
+    let out: Vec<(u32, u32)> = []
+    for i in 0u64..sig.arguments.len() {
+        let a = sig.arguments[i]
+        if a.kind is .VertexBufferView { slot } {
+            if slot >= ICB_MAX_VB_SLOTS {
+                fail .OutOfBounds { message: "indirect VBV slot $slot >= $ICB_MAX_VB_SLOTS" }
+            }
+            mask |= 1u32 << slot
+            out.push((slot, a.byte_offset))
+        }
+    }
+    (mask, out)
+}
+
+/// Return the inline byte offset of `IndexBufferView` in `sig`, if any.
+pub fn icb_find_ib_override(sig: CommandSignature) -> Option<u32> {
+    for i in 0u64..sig.arguments.len() {
+        if sig.arguments[i].kind is .IndexBufferView {
+            return .Some(sig.arguments[i].byte_offset)
+        }
+    }
+    .None
+}
+
+/// Return `true` iff `sig` modifies root arguments or vertex buffer views
+/// (requiring `inheritBuffers = false` on the target `MTLIndirectCommandBuffer`).
+pub fn icb_signature_requires_buffer_binds(sig: CommandSignature) -> bool {
+    if sig.modifies_root_args { return true }
+    for i in 0u64..sig.arguments.len() {
+        if sig.arguments[i].kind is .VertexBufferView { .. } { return true }
+    }
+    false
+}
+
+/// Clean-room MSL 4.0 GPU compute kernels encoding D3D12 indirect argument
+/// buffers into `MTLIndirectCommandBuffer`s (`Draw`, `DrawIndexed`, `Dispatch`,
+/// and `DispatchMesh`).
+const ICB_ENCODE_KERNELS_MSL: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+#define PF_ICB_VB 16
+#define PF_ICB_PATCHES 64
+
+struct PfIcbPatch {
+    uint src;
+    uint dst;
+    uint dwords;
+    uint kind;
+};
+
+struct PfIcbDrawParams {
+    command_buffer icb;
+    ulong args;
+    ulong count;
+    ulong args_out;
+    ulong tlab_out;
+    ulong tlab_in;
+    ulong pred;
+    ulong range_out;
+    ulong heap;
+    ulong sampler_heap;
+    ulong tlab_static;
+    ulong ia_uniforms;
+    ulong ib;
+    ulong vb[PF_ICB_VB];
+    uint vb_stride[PF_ICB_VB];
+    uint stride;
+    uint max_count;
+    uint cmd_base;
+    uint chunk_count;
+    uint work_offset;
+    uint location;
+    uint tlab_size;
+    uint tlab_stride;
+    uint npatch;
+    uint pred_op;
+    uint ib_offset;
+    uint ib_format;
+    uint indexed;
+    uint prim;
+    uint vb_mask;
+    uint nvbo;
+    uint flags;
+    uint pad0;
+    uint vbo_slot[PF_ICB_VB];
+    uint vbo_off[PF_ICB_VB];
+    PfIcbPatch patches[PF_ICB_PATCHES];
+};
+
+struct PfIcbDispatchParams {
+    command_buffer icb;
+    ulong args;
+    ulong count;
+    ulong tlab_out;
+    ulong tlab_in;
+    ulong pred;
+    ulong range_out;
+    ulong heap;
+    ulong sampler_heap;
+    ulong tlab_static;
+    uint stride;
+    uint max_count;
+    uint cmd_base;
+    uint chunk_count;
+    uint work_offset;
+    uint location;
+    uint tlab_size;
+    uint tlab_stride;
+    uint npatch;
+    uint pred_op;
+    uint tg_x;
+    uint tg_y;
+    uint tg_z;
+    uint flags;
+    PfIcbPatch patches[PF_ICB_PATCHES];
+};
+
+struct PfIcbMeshParams {
+    command_buffer icb;
+    ulong args;
+    ulong count;
+    ulong tlab_out;
+    ulong tlab_in;
+    ulong pred;
+    ulong range_out;
+    ulong heap;
+    ulong sampler_heap;
+    ulong tlab_static;
+    uint stride;
+    uint max_count;
+    uint cmd_base;
+    uint chunk_count;
+    uint work_offset;
+    uint location;
+    uint tlab_size;
+    uint tlab_stride;
+    uint npatch;
+    uint pred_op;
+    uint obj_x;
+    uint obj_y;
+    uint obj_z;
+    uint mesh_x;
+    uint mesh_y;
+    uint mesh_z;
+    uint flags;
+    uint pad0;
+    PfIcbPatch patches[PF_ICB_PATCHES];
+};
+
+static_assert(sizeof(PfIcbPatch) == 16, "PfIcbPatch ABI");
+static_assert(sizeof(PfIcbDrawParams) == 1520, "PfIcbDrawParams ABI");
+static_assert(sizeof(PfIcbDispatchParams) == 1160, "PfIcbDispatchParams ABI");
+static_assert(sizeof(PfIcbMeshParams) == 1176, "PfIcbMeshParams ABI");
+
+template <typename T>
+static inline device T* pf_ptr(ulong va) {
+    return reinterpret_cast<device T*>(va);
+}
+
+static inline uint pf_rd32(device const uchar* p, uint off) {
+    return *reinterpret_cast<device const uint*>(p + off);
+}
+
+static inline ulong pf_rd64(device const uchar* p, uint off) {
+    return ulong(pf_rd32(p, off)) | (ulong(pf_rd32(p, off + 4u)) << 32);
+}
+
+static inline uint pf_chunk_active(
+    ulong count_va,
+    uint max_count,
+    uint cmd_base,
+    uint chunk_count,
+    ulong pred_va,
+    uint pred_op
+) {
+    uint total = count_va != 0ul ? min(pf_rd32(pf_ptr<const uchar>(count_va), 0u), max_count) : max_count;
+    if (pred_va != 0ul) {
+        ulong pv = pf_rd64(pf_ptr<const uchar>(pred_va), 0u);
+        if ((pred_op == 0u && pv == 0ul) || (pred_op != 0u && pv != 0ul)) {
+            return 0u;
+        }
+    }
+    if (total <= cmd_base) return 0u;
+    return min(total - cmd_base, chunk_count);
+}
+
+static inline ulong pf_patch_tlab(
+    ulong tlab_out,
+    ulong tlab_in,
+    ulong tlab_static,
+    uint tlab_size,
+    uint tlab_stride,
+    uint npatch,
+    constant PfIcbPatch* patches,
+    device const uchar* cmd,
+    uint local_i,
+    uint cmd_idx
+) {
+    if (tlab_out == 0ul) return tlab_static;
+    ulong dst_va = tlab_out + ulong(local_i) * ulong(tlab_stride);
+    device uchar* dst = pf_ptr<uchar>(dst_va);
+    device const uchar* src = pf_ptr<const uchar>(tlab_in);
+    uint b16 = tlab_size & ~15u;
+    for (uint b = 0u; b < b16; b += 16u) {
+        *reinterpret_cast<device uint4*>(dst + b) = *reinterpret_cast<device const uint4*>(src + b);
+    }
+    for (uint b = b16; b < tlab_size; b += 4u) {
+        *reinterpret_cast<device uint*>(dst + b) = *reinterpret_cast<device const uint*>(src + b);
+    }
+    for (uint k = 0u; k < npatch; ++k) {
+        PfIcbPatch q = patches[k];
+        for (uint w = 0u; w < q.dwords; ++w) {
+            uint val = (q.kind == 1u) ? cmd_idx : pf_rd32(cmd, q.src + 4u * w);
+            *reinterpret_cast<device uint*>(dst + q.dst + 4u * w) = val;
+        }
+    }
+    return dst_va;
+}
+
+static inline void pf_bind_gfx(thread render_command& rc, ulong va, uint index, bool has_ps) {
+    if (va != 0ul) {
+        rc.set_vertex_buffer(pf_ptr<uchar>(va), index);
+        if (has_ps) {
+            rc.set_fragment_buffer(pf_ptr<uchar>(va), index);
+        }
+    }
+}
+
+static inline void pf_bind_mesh(thread render_command& rc, ulong va, uint index, bool has_obj, bool has_ps) {
+    if (va != 0ul) {
+        if (has_obj) rc.set_object_buffer(pf_ptr<uchar>(va), index);
+        rc.set_mesh_buffer(pf_ptr<uchar>(va), index);
+        if (has_ps) rc.set_fragment_buffer(pf_ptr<uchar>(va), index);
+    }
+}
+
+kernel void pf_ei_encode_draw(
+    constant PfIcbDrawParams& p [[buffer(0)]],
+    uint i [[thread_position_in_grid]]
+) {
+    uint n = pf_chunk_active(p.count, p.max_count, p.cmd_base, p.chunk_count, p.pred, p.pred_op);
+    if (i == 0u && p.range_out != 0ul) {
+        device uint* r = pf_ptr<uint>(p.range_out);
+        r[0] = p.location;
+        r[1] = n;
+    }
+    if (i >= n) return;
+
+    uint cmd_idx = p.cmd_base + i;
+    device const uchar* cmd = pf_ptr<const uchar>(p.args) + ulong(cmd_idx) * ulong(p.stride);
+    uint w0 = pf_rd32(cmd, p.work_offset);
+    uint w1 = pf_rd32(cmd, p.work_offset + 4u);
+
+    render_command rc(p.icb, p.location + i);
+    rc.reset();
+    if (w0 == 0u || w1 == 0u) return;
+
+    ulong ib = p.ib;
+    uint fmt = p.ib_format;
+    if (p.indexed != 0u) {
+        if (p.ib_offset != 0xFFFFFFFFu) {
+            ib = pf_rd64(cmd, p.ib_offset);
+            if (pf_rd32(cmd, p.ib_offset + 8u) == 0u) ib = 0ul;
+            fmt = pf_rd32(cmd, p.ib_offset + 12u);
+        }
+        if (ib == 0ul || (fmt != 42u && fmt != 57u)) return;
+    }
+
+    uint w2 = pf_rd32(cmd, p.work_offset + 8u);
+    uint w3 = pf_rd32(cmd, p.work_offset + 12u);
+    uint w4 = p.indexed != 0u ? pf_rd32(cmd, p.work_offset + 16u) : 0u;
+
+    bool inherit_bufs = (p.flags & 4u) != 0u;
+    if (!inherit_bufs) {
+        bool has_ps = (p.flags & 2u) != 0u;
+        bool dyn_stride = (p.flags & 8u) != 0u;
+        ulong tl = pf_patch_tlab(
+            p.tlab_out, p.tlab_in, p.tlab_static, p.tlab_size, p.tlab_stride,
+            p.npatch, p.patches, cmd, i, cmd_idx
+        );
+        pf_bind_gfx(rc, p.heap, 0u, has_ps);
+        pf_bind_gfx(rc, p.sampler_heap, 1u, has_ps);
+        pf_bind_gfx(rc, tl, 2u, has_ps);
+        if ((p.flags & 1u) != 0u && p.args_out != 0ul) {
+            ulong da_va = p.args_out + ulong(i) * 32ul;
+            *pf_ptr<uint4>(da_va) = uint4(w0, w1, w2, w3);
+            *pf_ptr<uint>(da_va + 16ul) = w4;
+            pf_bind_gfx(rc, da_va, 4u, has_ps);
+        }
+        pf_bind_gfx(rc, p.ia_uniforms, 5u, has_ps);
+
+        uint mask = p.vb_mask & 0xFFFFu;
+        while (mask != 0u) {
+            uint s = ctz(mask);
+            mask &= mask - 1u;
+            ulong va = p.vb[s];
+            uint st = p.vb_stride[s];
+            for (uint k = 0u; k < p.nvbo; ++k) {
+                if (p.vbo_slot[k] == s) {
+                    uint off = p.vbo_off[k];
+                    ulong ova = pf_rd64(cmd, off);
+                    uint osz = pf_rd32(cmd, off + 8u);
+                    st = pf_rd32(cmd, off + 12u);
+                    va = osz != 0u ? ova : 0ul;
+                }
+            }
+            if (va != 0ul) {
+                if (dyn_stride) {
+                    rc.set_vertex_buffer(pf_ptr<uchar>(va), size_t(st), 6u + s);
+                } else {
+                    rc.set_vertex_buffer(pf_ptr<uchar>(va), 6u + s);
+                }
+            }
+        }
+    }
+
+    primitive_type prim = static_cast<primitive_type>(p.prim);
+    if (p.indexed == 0u) {
+        rc.draw_primitives(prim, w2, w0, w1, w3);
+        return;
+    }
+    if (fmt == 42u) {
+        rc.draw_indexed_primitives(prim, w0, pf_ptr<const uint>(ib) + w2, w1, int(w3), w4);
+    } else {
+        rc.draw_indexed_primitives(prim, w0, pf_ptr<const ushort>(ib) + w2, w1, int(w3), w4);
+    }
+}
+
+kernel void pf_ei_encode_dispatch(
+    constant PfIcbDispatchParams& p [[buffer(0)]],
+    uint i [[thread_position_in_grid]]
+) {
+    uint n = pf_chunk_active(p.count, p.max_count, p.cmd_base, p.chunk_count, p.pred, p.pred_op);
+    if (i == 0u && p.range_out != 0ul) {
+        device uint* r = pf_ptr<uint>(p.range_out);
+        r[0] = p.location;
+        r[1] = n;
+    }
+    if (i >= n) return;
+
+    uint cmd_idx = p.cmd_base + i;
+    device const uchar* cmd = pf_ptr<const uchar>(p.args) + ulong(cmd_idx) * ulong(p.stride);
+    uint gx = pf_rd32(cmd, p.work_offset);
+    uint gy = pf_rd32(cmd, p.work_offset + 4u);
+    uint gz = pf_rd32(cmd, p.work_offset + 8u);
+
+    compute_command cc(p.icb, p.location + i);
+    cc.reset();
+    if (gx == 0u || gy == 0u || gz == 0u) return;
+
+    bool inherit_bufs = (p.flags & 4u) != 0u;
+    if (!inherit_bufs) {
+        ulong tl = pf_patch_tlab(
+            p.tlab_out, p.tlab_in, p.tlab_static, p.tlab_size, p.tlab_stride,
+            p.npatch, p.patches, cmd, i, cmd_idx
+        );
+        if (p.heap != 0ul) cc.set_kernel_buffer(pf_ptr<uchar>(p.heap), 0u);
+        if (p.sampler_heap != 0ul) cc.set_kernel_buffer(pf_ptr<uchar>(p.sampler_heap), 1u);
+        if (tl != 0ul) cc.set_kernel_buffer(pf_ptr<uchar>(tl), 2u);
+    }
+    cc.concurrent_dispatch_threadgroups(uint3(gx, gy, gz), uint3(p.tg_x, p.tg_y, p.tg_z));
+}
+
+kernel void pf_ei_encode_mesh(
+    constant PfIcbMeshParams& p [[buffer(0)]],
+    uint i [[thread_position_in_grid]]
+) {
+    uint n = pf_chunk_active(p.count, p.max_count, p.cmd_base, p.chunk_count, p.pred, p.pred_op);
+    if (i == 0u && p.range_out != 0ul) {
+        device uint* r = pf_ptr<uint>(p.range_out);
+        r[0] = p.location;
+        r[1] = n;
+    }
+    if (i >= n) return;
+
+    uint cmd_idx = p.cmd_base + i;
+    device const uchar* cmd = pf_ptr<const uchar>(p.args) + ulong(cmd_idx) * ulong(p.stride);
+    uint gx = pf_rd32(cmd, p.work_offset);
+    uint gy = pf_rd32(cmd, p.work_offset + 4u);
+    uint gz = pf_rd32(cmd, p.work_offset + 8u);
+
+    render_command rc(p.icb, p.location + i);
+    rc.reset();
+    if (gx == 0u || gy == 0u || gz == 0u) return;
+
+    bool inherit_bufs = (p.flags & 4u) != 0u;
+    bool has_obj = (p.flags & 16u) != 0u;
+    if (!inherit_bufs) {
+        bool has_ps = (p.flags & 2u) != 0u;
+        ulong tl = pf_patch_tlab(
+            p.tlab_out, p.tlab_in, p.tlab_static, p.tlab_size, p.tlab_stride,
+            p.npatch, p.patches, cmd, i, cmd_idx
+        );
+        pf_bind_mesh(rc, p.heap, 0u, has_obj, has_ps);
+        pf_bind_mesh(rc, p.sampler_heap, 1u, has_obj, has_ps);
+        pf_bind_mesh(rc, tl, 2u, has_obj, has_ps);
+    }
+    uint3 obj_tg = has_obj ? uint3(p.obj_x, p.obj_y, p.obj_z) : uint3(1u, 1u, 1u);
+    rc.draw_mesh_threadgroups(uint3(gx, gy, gz), obj_tg, uint3(p.mesh_x, p.mesh_y, p.mesh_z));
+}
+
+#undef PF_ICB_VB
+#undef PF_ICB_PATCHES
+"#
+
+/// Lazily compiled Metal 4 compute pipelines for GPU ICB command encoding.
+@derive(Copy, Eq)
+struct IcbKernelCache {
+    lib: port_metal4.Library
+    draw_pso: port_metal4.ComputePipeline
+    dispatch_pso: port_metal4.ComputePipeline
+    mesh_pso: port_metal4.ComputePipeline
+    arg_table: port_metal4.ArgumentTable
+}
+
+fn IcbKernelCache.empty() -> IcbKernelCache {
+    IcbKernelCache {
+        lib: port_metal4.Library.null()
+        draw_pso: port_metal4.ComputePipeline.null()
+        dispatch_pso: port_metal4.ComputePipeline.null()
+        mesh_pso: port_metal4.ComputePipeline.null()
+        arg_table: port_metal4.ArgumentTable.null()
+    }
+}
+
+fn IcbKernelCache.is_ready(k: IcbKernelCache) -> bool {
+    !k.draw_pso.is_null() && !k.dispatch_pso.is_null() && !k.mesh_pso.is_null() && !k.arg_table.is_null()
+}
+
+fn IcbKernelCache.ensure(
+    mut k: IcbKernelCache,
+    mtl: port_metal4.Device,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if k.is_ready() { return }
+    let comp = try { port_metal4.Compiler.new(mtl)? } catch { e => fail err_from_metal(e) }
+    defer port_metal4.release(comp.handle())
+    let lang = if port_metal4.runtime_supports_msl41() {
+        port_metal4.LANG_VERSION_4_1
+    } else {
+        port_metal4.LANG_VERSION_4_0
+    }
+    let lib = try {
+        port_metal4.Library.from_source(mtl, ICB_ENCODE_KERNELS_MSL, lang, port_metal4.MATH_MODE_SAFE, false)?
+    } catch { e => fail err_from_metal(e) }
+    errdefer port_metal4.release(lib.handle())
+    let opts = port_metal4.ComputePipelineOpts.defaults()
+    let draw_pso = try {
+        port_metal4.ComputePipeline.new_v2(
+            comp, port_metal4.Archive.null(), port_metal4.PipelineSerializer.null(),
+            lib, "pf_ei_encode_draw", opts, "pf-ei-encode-draw",
+        )?
+    } catch { e => fail err_from_metal(e) }
+    errdefer port_metal4.release(draw_pso.handle())
+    let dispatch_pso = try {
+        port_metal4.ComputePipeline.new_v2(
+            comp, port_metal4.Archive.null(), port_metal4.PipelineSerializer.null(),
+            lib, "pf_ei_encode_dispatch", opts, "pf-ei-encode-dispatch",
+        )?
+    } catch { e => fail err_from_metal(e) }
+    errdefer port_metal4.release(dispatch_pso.handle())
+    let mesh_pso = try {
+        port_metal4.ComputePipeline.new_v2(
+            comp, port_metal4.Archive.null(), port_metal4.PipelineSerializer.null(),
+            lib, "pf_ei_encode_mesh", opts, "pf-ei-encode-mesh",
+        )?
+    } catch { e => fail err_from_metal(e) }
+    errdefer port_metal4.release(mesh_pso.handle())
+    let tbl = try { port_metal4.ArgumentTable.new(mtl, 1u32, 0u32, 0u32, true)? } catch {
+        e => fail err_from_metal(e)
+    }
+    k.lib = lib
+    k.draw_pso = draw_pso
+    k.dispatch_pso = dispatch_pso
+    k.mesh_pso = mesh_pso
+    k.arg_table = tbl
+}
+
+fn IcbKernelCache.destroy(mut k: IcbKernelCache) needs { port_metal4.Metal4Ffi } {
+    if !k.arg_table.is_null() { port_metal4.release(k.arg_table.handle()) }
+    if !k.mesh_pso.is_null() { port_metal4.release(k.mesh_pso.handle()) }
+    if !k.dispatch_pso.is_null() { port_metal4.release(k.dispatch_pso.handle()) }
+    if !k.draw_pso.is_null() { port_metal4.release(k.draw_pso.handle()) }
+    if !k.lib.is_null() { port_metal4.release(k.lib.handle()) }
+    k = IcbKernelCache.empty()
+}
+
+fn store_icb_patches(mut dst: [u8], base_off: u64, patches: [IcbPatch]) {
+    for i in 0u64..patches.len() {
+        let p = patches[i]
+        let at = base_off + i * 16u64
+        std.bytes.store_u32_le_slice(mut dst, at, p.src)
+        std.bytes.store_u32_le_slice(mut dst, at + 4u64, p.dst)
+        std.bytes.store_u32_le_slice(mut dst, at + 8u64, p.dwords)
+        std.bytes.store_u32_le_slice(mut dst, at + 12u64, p.kind)
+    }
+}
+
+struct IcbDrawEncodeArgs {
+    icb_rid: u64
+    args_va: u64
+    count_va: u64
+    args_out_va: u64
+    tlab_out_va: u64
+    tlab_in_va: u64
+    pred_va: u64
+    range_out_va: u64
+    heap_va: u64
+    sampler_heap_va: u64
+    tlab_static_va: u64
+    ia_uniforms_va: u64
+    ib_va: u64
+    vb_vas: [u64; 16]
+    vb_strides: [u32; 16]
+    stride: u32
+    max_count: u32
+    cmd_base: u32
+    chunk_count: u32
+    work_offset: u32
+    location: u32
+    tlab_size: u32
+    tlab_stride: u32
+    pred_op: u32
+    ib_offset: u32
+    ib_format: u32
+    indexed: bool
+    prim: u32
+    vb_mask: u32
+    flags: u32
+}
+
+fn pack_icb_draw_params(
+    a: IcbDrawEncodeArgs,
+    vbos: [(u32, u32)],
+    patches: [IcbPatch],
+) -> Vec<u8> {
+    let buf = make_zero_vec(ICB_DRAW_PARAMS_BYTES)
+    std.bytes.store_u64_le_slice(mut buf, 0u64, a.icb_rid)
+    std.bytes.store_u64_le_slice(mut buf, 8u64, a.args_va)
+    std.bytes.store_u64_le_slice(mut buf, 16u64, a.count_va)
+    std.bytes.store_u64_le_slice(mut buf, 24u64, a.args_out_va)
+    std.bytes.store_u64_le_slice(mut buf, 32u64, a.tlab_out_va)
+    std.bytes.store_u64_le_slice(mut buf, 40u64, a.tlab_in_va)
+    std.bytes.store_u64_le_slice(mut buf, 48u64, a.pred_va)
+    std.bytes.store_u64_le_slice(mut buf, 56u64, a.range_out_va)
+    std.bytes.store_u64_le_slice(mut buf, 64u64, a.heap_va)
+    std.bytes.store_u64_le_slice(mut buf, 72u64, a.sampler_heap_va)
+    std.bytes.store_u64_le_slice(mut buf, 80u64, a.tlab_static_va)
+    std.bytes.store_u64_le_slice(mut buf, 88u64, a.ia_uniforms_va)
+    std.bytes.store_u64_le_slice(mut buf, 96u64, a.ib_va)
+    for s in 0u64..16u64 {
+        std.bytes.store_u64_le_slice(mut buf, 104u64 + s * 8u64, a.vb_vas[s])
+        std.bytes.store_u32_le_slice(mut buf, 232u64 + s * 4u64, a.vb_strides[s])
+    }
+    std.bytes.store_u32_le_slice(mut buf, 296u64, a.stride)
+    std.bytes.store_u32_le_slice(mut buf, 300u64, a.max_count)
+    std.bytes.store_u32_le_slice(mut buf, 304u64, a.cmd_base)
+    std.bytes.store_u32_le_slice(mut buf, 308u64, a.chunk_count)
+    std.bytes.store_u32_le_slice(mut buf, 312u64, a.work_offset)
+    std.bytes.store_u32_le_slice(mut buf, 316u64, a.location)
+    std.bytes.store_u32_le_slice(mut buf, 320u64, a.tlab_size)
+    std.bytes.store_u32_le_slice(mut buf, 324u64, a.tlab_stride)
+    std.bytes.store_u32_le_slice(mut buf, 328u64, patches.len().to_u32())
+    std.bytes.store_u32_le_slice(mut buf, 332u64, a.pred_op)
+    std.bytes.store_u32_le_slice(mut buf, 336u64, a.ib_offset)
+    std.bytes.store_u32_le_slice(mut buf, 340u64, a.ib_format)
+    std.bytes.store_u32_le_slice(mut buf, 344u64, if a.indexed { 1u32 } else { 0u32 })
+    std.bytes.store_u32_le_slice(mut buf, 348u64, a.prim)
+    std.bytes.store_u32_le_slice(mut buf, 352u64, a.vb_mask)
+    std.bytes.store_u32_le_slice(mut buf, 356u64, vbos.len().to_u32())
+    std.bytes.store_u32_le_slice(mut buf, 360u64, a.flags)
+    for k in 0u64..vbos.len() {
+        let (slot, off) = vbos[k]
+        std.bytes.store_u32_le_slice(mut buf, 368u64 + k * 4u64, slot)
+        std.bytes.store_u32_le_slice(mut buf, 432u64 + k * 4u64, off)
+    }
+    store_icb_patches(mut buf, 496u64, patches)
+    buf
+}
+
+struct IcbDispatchEncodeArgs {
+    icb_rid: u64
+    args_va: u64
+    count_va: u64
+    tlab_out_va: u64
+    tlab_in_va: u64
+    pred_va: u64
+    range_out_va: u64
+    heap_va: u64
+    sampler_heap_va: u64
+    tlab_static_va: u64
+    stride: u32
+    max_count: u32
+    cmd_base: u32
+    chunk_count: u32
+    work_offset: u32
+    location: u32
+    tlab_size: u32
+    tlab_stride: u32
+    pred_op: u32
+    tg: [u32; 3]
+    flags: u32
+}
+
+fn pack_icb_dispatch_params(
+    a: IcbDispatchEncodeArgs,
+    patches: [IcbPatch],
+) -> Vec<u8> {
+    let buf = make_zero_vec(ICB_DISPATCH_PARAMS_BYTES)
+    std.bytes.store_u64_le_slice(mut buf, 0u64, a.icb_rid)
+    std.bytes.store_u64_le_slice(mut buf, 8u64, a.args_va)
+    std.bytes.store_u64_le_slice(mut buf, 16u64, a.count_va)
+    std.bytes.store_u64_le_slice(mut buf, 24u64, a.tlab_out_va)
+    std.bytes.store_u64_le_slice(mut buf, 32u64, a.tlab_in_va)
+    std.bytes.store_u64_le_slice(mut buf, 40u64, a.pred_va)
+    std.bytes.store_u64_le_slice(mut buf, 48u64, a.range_out_va)
+    std.bytes.store_u64_le_slice(mut buf, 56u64, a.heap_va)
+    std.bytes.store_u64_le_slice(mut buf, 64u64, a.sampler_heap_va)
+    std.bytes.store_u64_le_slice(mut buf, 72u64, a.tlab_static_va)
+    std.bytes.store_u32_le_slice(mut buf, 80u64, a.stride)
+    std.bytes.store_u32_le_slice(mut buf, 84u64, a.max_count)
+    std.bytes.store_u32_le_slice(mut buf, 88u64, a.cmd_base)
+    std.bytes.store_u32_le_slice(mut buf, 92u64, a.chunk_count)
+    std.bytes.store_u32_le_slice(mut buf, 96u64, a.work_offset)
+    std.bytes.store_u32_le_slice(mut buf, 100u64, a.location)
+    std.bytes.store_u32_le_slice(mut buf, 104u64, a.tlab_size)
+    std.bytes.store_u32_le_slice(mut buf, 108u64, a.tlab_stride)
+    std.bytes.store_u32_le_slice(mut buf, 112u64, patches.len().to_u32())
+    std.bytes.store_u32_le_slice(mut buf, 116u64, a.pred_op)
+    std.bytes.store_u32_le_slice(mut buf, 120u64, a.tg[0])
+    std.bytes.store_u32_le_slice(mut buf, 124u64, a.tg[1])
+    std.bytes.store_u32_le_slice(mut buf, 128u64, a.tg[2])
+    std.bytes.store_u32_le_slice(mut buf, 132u64, a.flags)
+    store_icb_patches(mut buf, 136u64, patches)
+    buf
+}
+
+struct IcbMeshEncodeArgs {
+    icb_rid: u64
+    args_va: u64
+    count_va: u64
+    tlab_out_va: u64
+    tlab_in_va: u64
+    pred_va: u64
+    range_out_va: u64
+    heap_va: u64
+    sampler_heap_va: u64
+    tlab_static_va: u64
+    stride: u32
+    max_count: u32
+    cmd_base: u32
+    chunk_count: u32
+    work_offset: u32
+    location: u32
+    tlab_size: u32
+    tlab_stride: u32
+    pred_op: u32
+    obj_tg: [u32; 3]
+    mesh_tg: [u32; 3]
+    flags: u32
+}
+
+fn pack_icb_mesh_params(
+    a: IcbMeshEncodeArgs,
+    patches: [IcbPatch],
+) -> Vec<u8> {
+    let buf = make_zero_vec(ICB_MESH_PARAMS_BYTES)
+    std.bytes.store_u64_le_slice(mut buf, 0u64, a.icb_rid)
+    std.bytes.store_u64_le_slice(mut buf, 8u64, a.args_va)
+    std.bytes.store_u64_le_slice(mut buf, 16u64, a.count_va)
+    std.bytes.store_u64_le_slice(mut buf, 24u64, a.tlab_out_va)
+    std.bytes.store_u64_le_slice(mut buf, 32u64, a.tlab_in_va)
+    std.bytes.store_u64_le_slice(mut buf, 40u64, a.pred_va)
+    std.bytes.store_u64_le_slice(mut buf, 48u64, a.range_out_va)
+    std.bytes.store_u64_le_slice(mut buf, 56u64, a.heap_va)
+    std.bytes.store_u64_le_slice(mut buf, 64u64, a.sampler_heap_va)
+    std.bytes.store_u64_le_slice(mut buf, 72u64, a.tlab_static_va)
+    std.bytes.store_u32_le_slice(mut buf, 80u64, a.stride)
+    std.bytes.store_u32_le_slice(mut buf, 84u64, a.max_count)
+    std.bytes.store_u32_le_slice(mut buf, 88u64, a.cmd_base)
+    std.bytes.store_u32_le_slice(mut buf, 92u64, a.chunk_count)
+    std.bytes.store_u32_le_slice(mut buf, 96u64, a.work_offset)
+    std.bytes.store_u32_le_slice(mut buf, 100u64, a.location)
+    std.bytes.store_u32_le_slice(mut buf, 104u64, a.tlab_size)
+    std.bytes.store_u32_le_slice(mut buf, 108u64, a.tlab_stride)
+    std.bytes.store_u32_le_slice(mut buf, 112u64, patches.len().to_u32())
+    std.bytes.store_u32_le_slice(mut buf, 116u64, a.pred_op)
+    std.bytes.store_u32_le_slice(mut buf, 120u64, a.obj_tg[0])
+    std.bytes.store_u32_le_slice(mut buf, 124u64, a.obj_tg[1])
+    std.bytes.store_u32_le_slice(mut buf, 128u64, a.obj_tg[2])
+    std.bytes.store_u32_le_slice(mut buf, 132u64, a.mesh_tg[0])
+    std.bytes.store_u32_le_slice(mut buf, 136u64, a.mesh_tg[1])
+    std.bytes.store_u32_le_slice(mut buf, 140u64, a.mesh_tg[2])
+    std.bytes.store_u32_le_slice(mut buf, 144u64, a.flags)
+    store_icb_patches(mut buf, 152u64, patches)
+    buf
+}
+
+fn dispatch_icb_encode_kernel(
+    ce: port_metal4.ComputeEncoder,
+    tbl: port_metal4.ArgumentTable,
+    pso: port_metal4.ComputePipeline,
+    params_va: u64,
+    chunk_count: u32,
+) needs { port_metal4.Metal4Ffi } {
+    let n = std.num.max(chunk_count, 1u32).to_u64()
+    let groups = ((n - 1u64) / ICB_ENCODE_THREADGROUP_SIZE.to_u64() + 1u64).to_u32()
+    tbl.set_address(params_va, 0u32)
+    ce.set_pso(pso)
+    ce.set_arg_table(tbl)
+    ce.dispatch_threadgroups(groups, 1u32, 1u32, ICB_ENCODE_THREADGROUP_SIZE, 1u32, 1u32)
+}

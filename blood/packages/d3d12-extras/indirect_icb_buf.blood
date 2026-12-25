@@ -1,0 +1,543 @@
+/// Native `port_metal4` v3/v4 indirect encoder wrappers and owned
+/// `IndirectCommandBuffer` wrapper (split from `indirect.blood` and
+/// `indirect_icb.blood` to keep every module compact and readable).
+namespace d3d12_extras
+
+// ---------------------------------------------------------------------------
+// Native indirect / ICB capability probes & `port_metal4` v3/v4 wrappers
+// ---------------------------------------------------------------------------
+
+/// `true`: `port_metal4` v3 exposes native `draw_*_indirect` and `dispatch_threadgroups_indirect`.
+pub fn supports_native_indirect() -> bool { true }
+
+/// `true`: `port_metal4` v3 exposes `MTLIndirectCommandBuffer` and execute/reset helpers.
+pub fn supports_indirect_command_buffers() -> bool { true }
+
+/// Legacy device-less stub kept for signature/effect compatibility.
+/// Use `IndirectCommandBuffer.create` (or `create_on_mtl_device`) for live creation.
+pub fn create_indirect_command_buffer(max_command_count: u32) fails { ExtrasError } {
+    if max_command_count == 0u32 {
+        fail .InvalidArg { message: "indirect command buffer max_command_count must be non-zero" }
+    }
+    fail .InvalidCall {
+        message: "create_indirect_command_buffer requires a device and Metal4Ffi; call IndirectCommandBuffer.create instead"
+    }
+}
+
+/// Issue a live native `drawPrimitivesWithIndirectBuffer` on `enc`.
+pub fn draw_primitives_indirect(
+    enc: port_metal4.RenderEncoder,
+    prim_type: u32,
+    indirect_gpu_addr: u64,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if enc.is_null() {
+        fail .InvalidArg { message: "RenderEncoder handle is null" }
+    }
+    if indirect_gpu_addr == 0u64 || (indirect_gpu_addr % INDIRECT_ARG_ALIGNMENT) != 0u64 {
+        fail .InvalidArg { message: "indirect_gpu_addr must be non-zero and 4-byte aligned" }
+    }
+    try { enc.draw_primitives_indirect(prim_type, indirect_gpu_addr)? } catch { e => fail err_from_metal(e) }
+}
+
+/// Issue a live native `drawIndexedPrimitivesWithIndirectBuffer` on `enc`.
+pub fn draw_indexed_primitives_indirect(
+    enc: port_metal4.RenderEncoder,
+    prim_type: u32,
+    index_type: u32,
+    index_gpu_addr: u64,
+    index_len: u64,
+    indirect_gpu_addr: u64,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if enc.is_null() {
+        fail .InvalidArg { message: "RenderEncoder handle is null" }
+    }
+    if indirect_gpu_addr == 0u64 || (indirect_gpu_addr % INDIRECT_ARG_ALIGNMENT) != 0u64 {
+        fail .InvalidArg { message: "indirect_gpu_addr must be non-zero and 4-byte aligned" }
+    }
+    try {
+        enc.draw_indexed_primitives_indirect(
+            prim_type, index_type, index_gpu_addr, index_len, indirect_gpu_addr,
+        )?
+    } catch { e => fail err_from_metal(e) }
+}
+
+/// Issue a live native `dispatchThreadgroupsWithIndirectBuffer` on `enc`.
+pub fn dispatch_threadgroups_indirect(
+    enc: port_metal4.ComputeEncoder,
+    indirect_gpu_addr: u64,
+    tx: u32,
+    ty: u32,
+    tz: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if enc.is_null() {
+        fail .InvalidArg { message: "ComputeEncoder handle is null" }
+    }
+    if indirect_gpu_addr == 0u64 || (indirect_gpu_addr % INDIRECT_ARG_ALIGNMENT) != 0u64 {
+        fail .InvalidArg { message: "indirect_gpu_addr must be non-zero and 4-byte aligned" }
+    }
+    if tx == 0u32 || ty == 0u32 || tz == 0u32 {
+        fail .InvalidArg { message: "dispatch_threadgroups_indirect threadgroup dimensions must be non-zero" }
+    }
+    try { enc.dispatch_threadgroups_indirect(indirect_gpu_addr, tx, ty, tz)? } catch { e => fail err_from_metal(e) }
+}
+
+/// Issue a live `port_metal4` v4 `dispatchThreadsWithIndirectBuffer` on `enc`.
+pub fn dispatch_threads_indirect(
+    enc: port_metal4.ComputeEncoder,
+    indirect_gpu_addr: u64,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if enc.is_null() {
+        fail .InvalidArg { message: "ComputeEncoder handle is null" }
+    }
+    if indirect_gpu_addr == 0u64 || (indirect_gpu_addr % INDIRECT_ARG_ALIGNMENT) != 0u64 {
+        fail .InvalidArg { message: "indirect_gpu_addr must be non-zero and 4-byte aligned" }
+    }
+    try { enc.dispatch_threads_indirect(indirect_gpu_addr)? } catch { e => fail err_from_metal(e) }
+}
+
+priv fn resolve_native_indirect_va(
+    dev: d3d12_resources.D3d12Device,
+    sig: CommandSignature,
+    expected: IndirectTerminal,
+    max_command_count: u32,
+    argument_buffer: d3d12_resources.ResourceId,
+    argument_buffer_offset: u64,
+) -> u64 fails { ExtrasError } {
+    if sig.terminal != expected {
+        fail .InvalidArg { message: "CommandSignature terminal does not match indirect encoder helper" }
+    }
+    if sig.modifies_root_args || sig.arguments.len() != 1u64 {
+        fail .InvalidArg { message: "direct native indirect draw/dispatch requires a single-argument signature without root/IA changes" }
+    }
+    if (argument_buffer_offset % INDIRECT_ARG_ALIGNMENT) != 0u64 {
+        fail .InvalidArg { message: "argument_buffer_offset ($argument_buffer_offset) must be 4-byte aligned" }
+    }
+    let (width, base_va) = try {
+        let r = dev.get_resource(argument_buffer)?
+        if r.mtl_buffer().is_none() {
+            fail d3d12_resources.D3d12Error.InvalidArg { message: "argument_buffer must be a buffer" }
+        }
+        (r.desc().width, r.gpu_virtual_address())
+    } catch { e => fail err_from_resource(e) }
+    let span = checked_mul_u64(max_command_count.to_u64(), sig.byte_stride.to_u64(), "native indirect argument span")?
+    let _ = checked_range_u64(argument_buffer_offset, span, width, "native indirect argument_buffer")?
+    let start_va = checked_add_u64(base_va, argument_buffer_offset, "native indirect base VA")?
+    checked_add_u64(start_va, sig.terminal_offset.to_u64(), "native indirect terminal VA")?
+}
+
+/// Execute `max_command_count` native GPU-indirect `Draw` commands from any
+/// (including `DEFAULT`-heap private) D3D12 buffer onto `enc`.
+pub fn execute_draw_indirect_on_render_encoder(
+    dev: d3d12_resources.D3d12Device,
+    enc: port_metal4.RenderEncoder,
+    prim_type: u32,
+    sig: CommandSignature,
+    max_command_count: u32,
+    argument_buffer: d3d12_resources.ResourceId,
+    argument_buffer_offset: u64,
+) -> IndirectExecutionReport needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let base_va = resolve_native_indirect_va(
+        dev, sig, .Draw, max_command_count, argument_buffer, argument_buffer_offset,
+    )?
+    for i in 0u32..max_command_count {
+        let va = checked_add_u64(base_va, i.to_u64() * sig.byte_stride.to_u64(), "draw indirect entry VA")?
+        draw_primitives_indirect(enc, prim_type, va)?
+    }
+    IndirectExecutionReport {
+        commands_requested: max_command_count
+        commands_executed: max_command_count
+        commands_skipped_empty: 0u32
+        terminal: .Draw
+        used_native_indirect: true
+    }
+}
+
+/// Execute `max_command_count` native GPU-indirect `DrawIndexed` commands from
+/// any (including `DEFAULT`-heap private) D3D12 buffer onto `enc`.
+pub fn execute_draw_indexed_indirect_on_render_encoder(
+    dev: d3d12_resources.D3d12Device,
+    enc: port_metal4.RenderEncoder,
+    prim_type: u32,
+    index_type: u32,
+    index_gpu_addr: u64,
+    index_len: u64,
+    sig: CommandSignature,
+    max_command_count: u32,
+    argument_buffer: d3d12_resources.ResourceId,
+    argument_buffer_offset: u64,
+) -> IndirectExecutionReport needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let base_va = resolve_native_indirect_va(
+        dev, sig, .DrawIndexed, max_command_count, argument_buffer, argument_buffer_offset,
+    )?
+    for i in 0u32..max_command_count {
+        let va = checked_add_u64(base_va, i.to_u64() * sig.byte_stride.to_u64(), "draw indexed indirect entry VA")?
+        draw_indexed_primitives_indirect(enc, prim_type, index_type, index_gpu_addr, index_len, va)?
+    }
+    IndirectExecutionReport {
+        commands_requested: max_command_count
+        commands_executed: max_command_count
+        commands_skipped_empty: 0u32
+        terminal: .DrawIndexed
+        used_native_indirect: true
+    }
+}
+
+/// Execute `max_command_count` native GPU-indirect `Dispatch` commands from any
+/// (including `DEFAULT`-heap private) D3D12 buffer onto `enc`.
+pub fn execute_dispatch_indirect_on_compute_encoder(
+    dev: d3d12_resources.D3d12Device,
+    enc: port_metal4.ComputeEncoder,
+    sig: CommandSignature,
+    max_command_count: u32,
+    argument_buffer: d3d12_resources.ResourceId,
+    argument_buffer_offset: u64,
+    threadgroup_size: [u32; 3],
+) -> IndirectExecutionReport needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let base_va = resolve_native_indirect_va(
+        dev, sig, .Dispatch, max_command_count, argument_buffer, argument_buffer_offset,
+    )?
+    for i in 0u32..max_command_count {
+        let va = checked_add_u64(base_va, i.to_u64() * sig.byte_stride.to_u64(), "dispatch indirect entry VA")?
+        dispatch_threadgroups_indirect(enc, va, threadgroup_size[0], threadgroup_size[1], threadgroup_size[2])?
+    }
+    IndirectExecutionReport {
+        commands_requested: max_command_count
+        commands_executed: max_command_count
+        commands_skipped_empty: 0u32
+        terminal: .Dispatch
+        used_native_indirect: true
+    }
+}
+
+/// Execute `max_command_count` native GPU-indirect `DispatchMesh` commands from
+/// any (including `DEFAULT`-heap private) D3D12 buffer onto `enc` via
+/// `RenderEncoder.draw_mesh_threadgroups_indirect`.
+pub fn execute_dispatch_mesh_indirect_on_render_encoder(
+    dev: d3d12_resources.D3d12Device,
+    enc: port_metal4.RenderEncoder,
+    sig: CommandSignature,
+    max_command_count: u32,
+    argument_buffer: d3d12_resources.ResourceId,
+    argument_buffer_offset: u64,
+    object_tg: port_metal4.Size3,
+    mesh_tg: port_metal4.Size3,
+) -> IndirectExecutionReport needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let base_va = resolve_native_indirect_va(
+        dev, sig, .DispatchMesh, max_command_count, argument_buffer, argument_buffer_offset,
+    )?
+    for i in 0u32..max_command_count {
+        let va = checked_add_u64(base_va, i.to_u64() * sig.byte_stride.to_u64(), "dispatch mesh indirect entry VA")?
+        draw_mesh_threadgroups_indirect(enc, va, object_tg, mesh_tg)?
+    }
+    IndirectExecutionReport {
+        commands_requested: max_command_count
+        commands_executed: max_command_count
+        commands_skipped_empty: 0u32
+        terminal: .DispatchMesh
+        used_native_indirect: true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owned `MTLIndirectCommandBuffer` wrapper
+// ---------------------------------------------------------------------------
+
+/// Owned `MTLIndirectCommandBuffer` wrapper (non-`Copy`). Call `.destroy(dev)`
+/// (if created via `create`) or `.release()` (if created via `create_on_mtl_device`)
+/// idempotently to avoid handle leaks.
+pub struct IndirectCommandBuffer {
+    priv mtl: port_metal4.IndirectCommandBuffer
+    priv max_command_count: u32
+    priv resident_on_device: bool
+    priv last_destroy_error: Option<str>
+    priv destroyed: bool
+}
+
+/// Allocate an `IndirectCommandBuffer` on `dev` and stage it into `dev`'s residency set.
+pub fn IndirectCommandBuffer.create(
+    dev: d3d12_resources.D3d12Device,
+    desc: port_metal4.IndirectCommandBufferDesc,
+    max_command_count: u32,
+    resource_options: u32,
+    label: str,
+) -> IndirectCommandBuffer needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    if max_command_count == 0u32 {
+        fail .InvalidArg { message: "indirect command buffer max_command_count must be non-zero" }
+    }
+    let mtl_dev = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    let lbl = non_empty_label(label, "d3d12-icb")
+    let raw = try {
+        port_metal4.IndirectCommandBuffer.new(mtl_dev, desc, max_command_count, resource_options, lbl)?
+    } catch { e => fail err_from_metal(e) }
+    if (try dev.add_resident(raw.handle())) is .Err(e) {
+        port_metal4.release(raw.handle())
+        fail err_from_resource(e)
+    }
+    IndirectCommandBuffer {
+        mtl: raw
+        max_command_count
+        resident_on_device: true
+        last_destroy_error: .None
+        destroyed: false
+    }
+}
+
+/// Allocate an `IndirectCommandBuffer` directly on a `port_metal4.Device`
+/// (caller manages residency explicitly).
+pub fn IndirectCommandBuffer.create_on_mtl_device(
+    dev: port_metal4.Device,
+    desc: port_metal4.IndirectCommandBufferDesc,
+    max_command_count: u32,
+    resource_options: u32,
+    label: str,
+) -> IndirectCommandBuffer needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if dev.is_null() {
+        fail .InvalidArg { message: "Device handle is null" }
+    }
+    if max_command_count == 0u32 {
+        fail .InvalidArg { message: "indirect command buffer max_command_count must be non-zero" }
+    }
+    let lbl = non_empty_label(label, "d3d12-icb")
+    let raw = try {
+        port_metal4.IndirectCommandBuffer.new(dev, desc, max_command_count, resource_options, lbl)?
+    } catch { e => fail err_from_metal(e) }
+    IndirectCommandBuffer {
+        mtl: raw
+        max_command_count
+        resident_on_device: false
+        last_destroy_error: .None
+        destroyed: false
+    }
+}
+
+priv fn IndirectCommandBuffer.require_alive(icb: IndirectCommandBuffer) fails { ExtrasError } {
+    if icb.destroyed || icb.mtl.is_null() {
+        fail .InvalidCall { message: "IndirectCommandBuffer has been destroyed" }
+    }
+}
+
+pub fn IndirectCommandBuffer.mtl(icb: IndirectCommandBuffer) -> port_metal4.IndirectCommandBuffer { icb.mtl }
+pub fn IndirectCommandBuffer.handle(icb: IndirectCommandBuffer) -> port_metal4.MtlHandle { icb.mtl.handle() }
+pub fn IndirectCommandBuffer.max_command_count(icb: IndirectCommandBuffer) -> u32 { icb.max_command_count }
+pub fn IndirectCommandBuffer.is_destroyed(icb: IndirectCommandBuffer) -> bool { icb.destroyed }
+pub fn IndirectCommandBuffer.last_destroy_error(icb: IndirectCommandBuffer) -> Option<str> {
+    match icb.last_destroy_error {
+        .Some(msg) => .Some(msg.clone())
+        .None => .None
+    }
+}
+
+pub fn IndirectCommandBuffer.size(icb: IndirectCommandBuffer) -> u64 needs { port_metal4.Metal4Ffi } {
+    if icb.destroyed || icb.mtl.is_null() { return 0u64 }
+    icb.mtl.size()
+}
+
+pub fn IndirectCommandBuffer.gpu_resource_id(icb: IndirectCommandBuffer) -> u64 needs { port_metal4.Metal4Ffi } {
+    if icb.destroyed || icb.mtl.is_null() { return 0u64 }
+    icb.mtl.gpu_resource_id()
+}
+
+/// CPU-side reset of `[start, start + count)` on a CPU-accessible ICB.
+pub fn IndirectCommandBuffer.reset_with_range(
+    icb: IndirectCommandBuffer,
+    start: u32,
+    count: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    icb.require_alive()?
+    let end = checked_add_u32(start, count, "ICB reset range")?
+    if end > icb.max_command_count {
+        fail .OutOfBounds { message: "ICB reset range [$start, $end) exceeds size ${icb.max_command_count}" }
+    }
+    try { icb.mtl.reset_with_range(start, count)? } catch { e => fail err_from_metal(e) }
+}
+
+/// GPU-side reset of `[start, start + count)` on any ICB via `ComputeEncoder.reset_commands_in_buffer`.
+pub fn IndirectCommandBuffer.reset_on_compute_encoder(
+    icb: IndirectCommandBuffer,
+    enc: port_metal4.ComputeEncoder,
+    start: u32,
+    count: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    icb.require_alive()?
+    if enc.is_null() {
+        fail .InvalidArg { message: "ComputeEncoder handle is null" }
+    }
+    try { enc.reset_commands_in_buffer(icb.mtl, start, count)? } catch { e => fail err_from_metal(e) }
+}
+
+/// Execute `[start, start + count)` on `enc` via `RenderEncoder.execute_commands_in_buffer`.
+pub fn IndirectCommandBuffer.execute_on_render_encoder(
+    icb: IndirectCommandBuffer,
+    enc: port_metal4.RenderEncoder,
+    start: u32,
+    count: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    icb.require_alive()?
+    if enc.is_null() {
+        fail .InvalidArg { message: "RenderEncoder handle is null" }
+    }
+    try { enc.execute_commands_in_buffer(icb.mtl, start, count)? } catch { e => fail err_from_metal(e) }
+}
+
+/// Execute `[start, start + count)` on `enc` via `ComputeEncoder.execute_commands_in_buffer`.
+pub fn IndirectCommandBuffer.execute_on_compute_encoder(
+    icb: IndirectCommandBuffer,
+    enc: port_metal4.ComputeEncoder,
+    start: u32,
+    count: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    icb.require_alive()?
+    if enc.is_null() {
+        fail .InvalidArg { message: "ComputeEncoder handle is null" }
+    }
+    try { enc.execute_commands_in_buffer(icb.mtl, start, count)? } catch { e => fail err_from_metal(e) }
+}
+
+/// Execute commands in `icb` whose `(location, length)` range resides in a
+/// GPU buffer at `indirect_range_gpu_addr` (4-byte aligned, 8 bytes) on `enc`.
+pub fn IndirectCommandBuffer.execute_commands_indirect_render(
+    icb: IndirectCommandBuffer,
+    enc: port_metal4.RenderEncoder,
+    indirect_range_gpu_addr: u64,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    icb.require_alive()?
+    if enc.is_null() {
+        fail .InvalidArg { message: "RenderEncoder handle is null" }
+    }
+    if indirect_range_gpu_addr == 0u64 || (indirect_range_gpu_addr % INDIRECT_ARG_ALIGNMENT) != 0u64 {
+        fail .InvalidArg { message: "indirect_range_gpu_addr must be non-zero and 4-byte aligned" }
+    }
+    try { enc.execute_commands_indirect(icb.mtl, indirect_range_gpu_addr)? } catch { e => fail err_from_metal(e) }
+}
+
+/// Execute commands in `icb` whose `(location, length)` range resides in a
+/// GPU buffer at `indirect_range_gpu_addr` (4-byte aligned, 8 bytes) on `enc`.
+pub fn IndirectCommandBuffer.execute_commands_indirect_compute(
+    icb: IndirectCommandBuffer,
+    enc: port_metal4.ComputeEncoder,
+    indirect_range_gpu_addr: u64,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    icb.require_alive()?
+    if enc.is_null() {
+        fail .InvalidArg { message: "ComputeEncoder handle is null" }
+    }
+    if indirect_range_gpu_addr == 0u64 || (indirect_range_gpu_addr % INDIRECT_ARG_ALIGNMENT) != 0u64 {
+        fail .InvalidArg { message: "indirect_range_gpu_addr must be non-zero and 4-byte aligned" }
+    }
+    try { enc.execute_commands_indirect(icb.mtl, indirect_range_gpu_addr)? } catch { e => fail err_from_metal(e) }
+}
+
+/// Execute a graphics ICB with a GPU-resident `(location, length)` range directly onto `cmd_id`.
+pub fn IndirectCommandBuffer.execute_commands_indirect_on_cmdlist_render(
+    icb: IndirectCommandBuffer,
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    psos: d3d12_pipeline.PipelineStore,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    indirect_range_gpu_addr: u64,
+    keep: [port_metal4.MtlHandle],
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    icb.require_alive()?
+    try {
+        rt.execute_indirect_with_count_buffer(dev, psos, cmd_id, icb.mtl, indirect_range_gpu_addr, false, keep)?
+    } catch { e => fail err_from_cmd(e) }
+}
+
+/// Execute a compute ICB with a GPU-resident `(location, length)` range directly onto `cmd_id`.
+pub fn IndirectCommandBuffer.execute_commands_indirect_on_cmdlist_compute(
+    icb: IndirectCommandBuffer,
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    psos: d3d12_pipeline.PipelineStore,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    indirect_range_gpu_addr: u64,
+    keep: [port_metal4.MtlHandle],
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    icb.require_alive()?
+    try {
+        rt.execute_indirect_with_count_buffer(dev, psos, cmd_id, icb.mtl, indirect_range_gpu_addr, true, keep)?
+    } catch { e => fail err_from_cmd(e) }
+}
+
+/// GPU-side reset of `[start, start + count)` directly onto `cmd_id`.
+pub fn IndirectCommandBuffer.reset_on_cmdlist(
+    icb: IndirectCommandBuffer,
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    start: u32,
+    count: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    icb.require_alive()?
+    let ce = try { rt.begin_ext_compute_encoder(dev, cmd_id)? } catch { e => fail err_from_cmd(e) }
+    icb.reset_on_compute_encoder(ce, start, count)?
+    try { rt.finish_ext_compute_encoder(cmd_id, [icb.mtl.handle()])? } catch { e => fail err_from_cmd(e) }
+}
+
+/// Execute `[start, start + count)` of a graphics ICB directly onto `cmd_id`.
+pub fn IndirectCommandBuffer.execute_on_cmdlist_render(
+    icb: IndirectCommandBuffer,
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    psos: d3d12_pipeline.PipelineStore,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    start: u32,
+    count: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    icb.require_alive()?
+    let prep_opt = try { rt.begin_ext_render_encoder(dev, psos, cmd_id)? } catch { e => fail err_from_cmd(e) }
+    let .Some(pd) = prep_opt else { return }
+    icb.execute_on_render_encoder(pd.encoder, start, count)?
+    try { rt.finish_ext_render_encoder(cmd_id, [icb.mtl.handle()], true)? } catch { e => fail err_from_cmd(e) }
+}
+
+/// Execute `[start, start + count)` of a compute ICB directly onto `cmd_id`.
+pub fn IndirectCommandBuffer.execute_on_cmdlist_compute(
+    icb: IndirectCommandBuffer,
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    psos: d3d12_pipeline.PipelineStore,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    start: u32,
+    count: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    icb.require_alive()?
+    let prep_opt = try { rt.begin_ext_compute_dispatch(dev, psos, cmd_id)? } catch { e => fail err_from_cmd(e) }
+    let .Some(pd) = prep_opt else { return }
+    icb.execute_on_compute_encoder(pd.encoder, start, count)?
+    try { rt.finish_ext_compute_encoder(cmd_id, [icb.mtl.handle()])? } catch { e => fail err_from_cmd(e) }
+}
+
+/// Remove residency (if registered) and release the underlying ICB handle (idempotent).
+pub fn IndirectCommandBuffer.destroy(
+    mut icb: IndirectCommandBuffer,
+    dev: d3d12_resources.D3d12Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if icb.destroyed { return }
+    icb.destroyed = true
+    if !icb.mtl.is_null() {
+        if icb.resident_on_device && !dev.is_destroyed() {
+            match (try dev.remove_resident(icb.mtl.handle())) {
+                .Ok(_) => {}
+                .Err(e) => { icb.last_destroy_error = .Some(e.message()) }
+            }
+        }
+        port_metal4.release(icb.mtl.handle())
+        icb.mtl = port_metal4.IndirectCommandBuffer.null()
+    }
+    icb.resident_on_device = false
+}
+
+/// Release the underlying ICB handle without touching a `D3d12Device` residency set (idempotent).
+pub fn IndirectCommandBuffer.release(
+    mut icb: IndirectCommandBuffer,
+) needs { port_metal4.Metal4Ffi } {
+    if icb.destroyed { return }
+    icb.destroyed = true
+    if !icb.mtl.is_null() {
+        port_metal4.release(icb.mtl.handle())
+        icb.mtl = port_metal4.IndirectCommandBuffer.null()
+    }
+    icb.resident_on_device = false
+}
+
