@@ -992,6 +992,17 @@ pub fn flush_file_buffers(
     if f.is_dir || f.raw_fd < 0 {
         return 1
     }
+    let can_write = (f.access & (
+        win32_ntdll.GENERIC_WRITE
+            | win32_ntdll.GENERIC_ALL
+            | win32_ntdll.FILE_WRITE_DATA
+            | win32_ntdll.FILE_APPEND_DATA
+            | win32_ntdll.MAXIMUM_ALLOWED
+    )) != 0u32
+    if !can_write {
+        set_last_error_raw(ERROR_ACCESS_DENIED)
+        return 0
+    }
     let fd = std.os.from_raw(f.raw_fd)
     let res = try std.sys.Fs.sync(fd, .Ordered)
     let _ = std.os.into_raw(move fd)
@@ -1597,6 +1608,10 @@ pub fn get_console_mode(
         set_last_error_raw(ERROR_INVALID_PARAMETER)
         return 0
     }
+    if !state.console_attached {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
     let mode = if is_default_stdin(h_console) {
         state.console_mode_in
     } else if is_default_stdout(h_console) {
@@ -1620,6 +1635,10 @@ pub fn set_console_mode(
     h_console: u64,
     dw_mode: u32,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !state.console_attached {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
     if is_default_stdin(h_console) {
         state.console_mode_in = dw_mode
         1

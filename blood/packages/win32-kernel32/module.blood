@@ -42,14 +42,26 @@ priv fn load_library_str(
         set_last_error_raw(ERROR_MOD_NOT_FOUND)
         return 0
     }
-    try {
+    let base = try {
         win32_ntdll.LoaderHooks.load_dll(.None, dw_flags, name)?
     } catch {
         e => {
             set_last_error_from_nt(e.to_ntstatus())
-            0
+            return 0
         }
     }
+    if base == 0 {
+        return 0
+    }
+    if (base & 3u64) == 0u64 {
+        if (dw_flags & LOAD_LIBRARY_AS_IMAGE_RESOURCE) != 0u32 {
+            return base | 2u64
+        }
+        if (dw_flags & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE)) != 0u32 {
+            return base | 1u64
+        }
+    }
+    base
 }
 
 /// `LoadLibraryExA(lpLibFileName, hFile, dwFlags)`.
@@ -99,17 +111,18 @@ pub fn free_library(
     state: Kernel32State,
     h_lib_module: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, win32_ntdll.LoaderHooks } {
-    if h_lib_module == 0 {
+    let base = h_lib_module & (std.u64.MAX ^ 3u64)
+    if base == 0 {
         set_last_error_raw(ERROR_MOD_NOT_FOUND)
         return 0
     }
-    if state.pinned_modules.contains(h_lib_module) {
+    if state.pinned_modules.contains(h_lib_module) || state.pinned_modules.contains(base) {
         return 1
     }
-    if resolve_main_module_handle(state) == .Some(h_lib_module) {
+    if resolve_main_module_handle(state) == .Some(base) {
         return 1
     }
-    let st = win32_ntdll.ldr_unload_dll(h_lib_module)
+    let st = win32_ntdll.ldr_unload_dll(base)
     if st < 0 {
         set_last_error_from_nt(st)
         return 0
@@ -385,6 +398,10 @@ pub fn get_proc_address(
         set_last_error_raw(ERROR_INVALID_PARAMETER)
         return 0
     }
+    if (h_module & 3u64) != 0u64 {
+        set_last_error_raw(ERROR_PROC_NOT_FOUND)
+        return 0
+    }
     let key: win32_abi_core.ExportKey = if lp_proc_name <= 0xFFFF {
         .Ordinal(lp_proc_name.to_u16())
     } else {
@@ -398,6 +415,10 @@ pub fn get_proc_address(
     try {
         win32_ntdll.LoaderHooks.get_procedure_address(h_module, key, 0)?
     } catch {
+        win32_ntdll.LoaderError.OrdinalNotFound => {
+            set_last_error_raw(ERROR_PROC_NOT_FOUND)
+            0
+        }
         e => {
             set_last_error_from_nt(e.to_ntstatus())
             0

@@ -907,28 +907,22 @@ pub fn move_file_ex_w_cached(
 pub fn set_file_attributes_w(
     nt: win32_ntdll.NtdllState,
     path_va: u64,
-    _attrs: u32,
+    attrs: u32,
 ) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
     let .Some(path) = read_guest_wstr(path_va, ERROR_PATH_NOT_FOUND) else { return 0 }
     let .Some(host) = resolve_ci_imm(nt, path) else { return 0 }
-    match (try std.sys.Fs.stat(host)) {
-        .Ok(_) => 1
-        .Err(e) => { set_last_error_raw(map_io_error(e)); 0 }
-    }
+    set_file_attributes_host(host, attrs)
 }
 
 /// `SetFileAttributesW` using `Vfs.resolve_case_insensitive_cached`.
 pub fn set_file_attributes_w_cached(
     mut nt: win32_ntdll.NtdllState,
     path_va: u64,
-    _attrs: u32,
+    attrs: u32,
 ) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
     let .Some(path) = read_guest_wstr(path_va, ERROR_PATH_NOT_FOUND) else { return 0 }
     let .Some(host) = resolve_ci_cached(mut nt, path) else { return 0 }
-    match (try std.sys.Fs.stat(host)) {
-        .Ok(_) => 1
-        .Err(e) => { set_last_error_raw(map_io_error(e)); 0 }
-    }
+    set_file_attributes_host(host, attrs)
 }
 
 pub fn set_file_time(
@@ -973,7 +967,9 @@ pub fn get_computer_name_w(buf_va: u64, size_inout: u64) -> u32 needs { port_gue
         return 0
     }
     let cap = (guest_read_u32(size_inout) ?? 0u32).to_u64()
-    let utf16 = win32_rt_base.utf8_to_utf16le_z("ASPF")
+    let utf16 = win32_rt_base.utf8_to_utf16le_z(
+        win32_rt_base.AppIdentity.default_identity().computer_name,
+    )
     let units = (utf16.len() / 2) - 1
     if buf_va == 0 || cap < units + 1 {
         let _ = guest_write_u32(size_inout, (units + 1).to_u32())
@@ -1252,16 +1248,35 @@ priv fn rsrc_dir_find_name(rsrc_va: u64, dir_off: u64, want: str) -> Option<(u32
     .None
 }
 
-priv fn rsrc_dir_find_key(rsrc_va: u64, dir_off: u64, key_va: u64, wide: bool) -> Option<(u32, bool)> needs { port_guest_mem.GuestMemSys } {
+priv fn rsrc_dir_find_key(
+    rsrc_va: u64,
+    dir_off: u64,
+    key_va: u64,
+    wide: bool,
+) -> RsrcKeyLookup needs { port_guest_mem.GuestMemSys } {
     if key_va < 0x10000u64 {
-        return rsrc_dir_find_id(rsrc_va, dir_off, key_va.to_u32(), false)
+        return match rsrc_dir_find_id(rsrc_va, dir_off, key_va.to_u32(), false) {
+            .Some(v) => .Found(v)
+            .None => .Missing
+        }
     }
-    let want = if wide {
-        read_guest_wstr(key_va, ERROR_INVALID_PARAMETER)?
+    let want_opt = if wide {
+        read_guest_wstr(key_va, ERROR_INVALID_PARAMETER)
     } else {
-        read_guest_cstr(key_va, ERROR_INVALID_PARAMETER)?
+        read_guest_cstr(key_va, ERROR_INVALID_PARAMETER)
     }
-    rsrc_dir_find_name(rsrc_va, dir_off, want)
+    let .Some(want) = want_opt else { return .Invalid(0u32) }
+    match parse_rsrc_decimal_id(want) {
+        .Id(id) => match rsrc_dir_find_id(rsrc_va, dir_off, id, false) {
+            .Some(v) => .Found(v)
+            .None => .Missing
+        }
+        .Name => match rsrc_dir_find_name(rsrc_va, dir_off, want) {
+            .Some(v) => .Found(v)
+            .None => .Missing
+        }
+        .Invalid => .Invalid(ERROR_INVALID_PARAMETER)
+    }
 }
 
 pub fn find_resource_ex(
@@ -1272,7 +1287,11 @@ pub fn find_resource_ex(
     w_lang: u16,
     wide: bool,
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
-    let base = if h_mod_in == 0u64 { state.config.image_base } else { h_mod_in & (std.u64.MAX ^ 3u64) }
+    let base = if h_mod_in == 0u64 {
+        resolve_main_module_handle(state) ?? 0u64
+    } else {
+        h_mod_in & (std.u64.MAX ^ 3u64)
+    }
     if base == 0u64 || (guest_read_u16(base) ?? 0u16) != 0x5A4Du16 {
         set_last_error_raw(ERROR_RESOURCE_DATA_NOT_FOUND)
         return 0
@@ -1295,15 +1314,15 @@ pub fn find_resource_ex(
         return 0
     }
     let rsrc_va = base + rsrc_rva
-    let .Some((t_off, t_is_dir)) = rsrc_dir_find_key(rsrc_va, 0, lp_type, wide) else {
-        set_last_error_raw(ERROR_RESOURCE_NAME_NOT_FOUND)
-        return 0
-    }
-    if !t_is_dir { set_last_error_raw(ERROR_RESOURCE_NAME_NOT_FOUND); return 0 }
-    let .Some((n_off, n_is_dir)) = rsrc_dir_find_key(rsrc_va, t_off.to_u64(), lp_name, wide) else {
-        set_last_error_raw(ERROR_RESOURCE_NAME_NOT_FOUND)
-        return 0
-    }
+    let .Some((t_off, t_is_dir)) = resolve_rsrc_lookup(
+        rsrc_dir_find_key(rsrc_va, 0, lp_type, wide),
+        ERROR_RESOURCE_TYPE_NOT_FOUND,
+    ) else { return 0 }
+    if !t_is_dir { set_last_error_raw(ERROR_RESOURCE_TYPE_NOT_FOUND); return 0 }
+    let .Some((n_off, n_is_dir)) = resolve_rsrc_lookup(
+        rsrc_dir_find_key(rsrc_va, t_off.to_u64(), lp_name, wide),
+        ERROR_RESOURCE_NAME_NOT_FOUND,
+    ) else { return 0 }
     if !n_is_dir { set_last_error_raw(ERROR_RESOURCE_NAME_NOT_FOUND); return 0 }
     let lang_hit = if w_lang != 0u16 {
         rsrc_dir_find_id(rsrc_va, n_off.to_u64(), w_lang.to_u32(), false)
@@ -1311,10 +1330,10 @@ pub fn find_resource_ex(
         rsrc_dir_find_id(rsrc_va, n_off.to_u64(), 0u32, true)
     }
     let .Some((d_off, d_is_dir)) = lang_hit else {
-        set_last_error_raw(ERROR_RESOURCE_NAME_NOT_FOUND)
+        set_last_error_raw(ERROR_RESOURCE_LANG_NOT_FOUND)
         return 0
     }
-    if d_is_dir { set_last_error_raw(ERROR_RESOURCE_NAME_NOT_FOUND); return 0 }
+    if d_is_dir { set_last_error_raw(ERROR_RESOURCE_LANG_NOT_FOUND); return 0 }
     rsrc_va + d_off.to_u64()
 }
 
@@ -1327,7 +1346,11 @@ pub fn load_resource(
         set_last_error_raw(ERROR_INVALID_HANDLE)
         return 0
     }
-    let base = if h_mod_in == 0u64 { state.config.image_base } else { h_mod_in & (std.u64.MAX ^ 3u64) }
+    let base = if h_mod_in == 0u64 {
+        resolve_main_module_handle(state) ?? 0u64
+    } else {
+        h_mod_in & (std.u64.MAX ^ 3u64)
+    }
     let data_rva = (guest_read_u32(h_res_info) ?? 0u32).to_u64()
     if data_rva == 0 { return 0 }
     base + data_rva

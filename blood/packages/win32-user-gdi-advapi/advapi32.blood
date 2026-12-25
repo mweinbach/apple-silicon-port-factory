@@ -34,8 +34,18 @@ pub const SECURITY_DELEGATION: u32 = 3
 /// `TOKEN_INFORMATION_CLASS` discriminants.
 pub const TOKEN_INFO_USER: u32 = 1
 pub const TOKEN_INFO_GROUPS: u32 = 2
+pub const TOKEN_INFO_PRIVILEGES: u32 = 3
 pub const TOKEN_INFO_TYPE: u32 = 8
 pub const TOKEN_INFO_IMPERSONATION_LEVEL: u32 = 9
+pub const TOKEN_INFO_STATISTICS: u32 = 10
+
+/// `SE_PRIVILEGE_*` attributes and `PRIVILEGE_SET` control flags (`winnt.h`).
+pub const SE_CHANGE_NOTIFY_PRIVILEGE_LUID: u32 = 23
+pub const SE_PRIVILEGE_ENABLED_BY_DEFAULT: u32 = 0x0000_0001
+pub const SE_PRIVILEGE_ENABLED: u32 = 0x0000_0002
+pub const SE_PRIVILEGE_USED_FOR_ACCESS: u32 = 0x8000_0000
+pub const PRIVILEGE_SET_ALL_NECESSARY: u32 = 0x0000_0001
+pub const TOKEN_STATISTICS_SIZE: u64 = 56
 
 /// `SE_GROUP_*` attributes in `SID_AND_ATTRIBUTES.Attributes`.
 pub const SE_GROUP_MANDATORY: u32 = 0x0000_0001
@@ -758,9 +768,11 @@ pub fn duplicate_token(
 /// Supports:
 /// - `TokenUser (1)`: 16-byte `SID_AND_ATTRIBUTES` + inline aligned user SID.
 /// - `TokenGroups (2)`: 8-byte header + `count * 16` entries + inline aligned SIDs.
+/// - `TokenPrivileges (3)`: 4-byte count + `LUID_AND_ATTRIBUTES[N]` (default `SeChangeNotifyPrivilege`).
 /// - `TokenType (8)`: 4-byte `TOKEN_TYPE` (`1` = Primary, `2` = Impersonation).
 /// - `TokenImpersonationLevel (9)`: 4-byte `SECURITY_IMPERSONATION_LEVEL`
 ///   (rejects `Primary` tokens with `ERROR_INVALID_PARAMETER = 87` per Microsoft Learn).
+/// - `TokenStatistics (10)`: 56-byte Win64 `TOKEN_STATISTICS` summary.
 ///
 /// Unsupported information classes return `0` with `ERROR_INVALID_PARAMETER` (87).
 /// Short or null output buffers write the required byte length to `*out_ret_len_va`
@@ -781,11 +793,20 @@ pub fn get_token_information(
         return match info_class {
             TOKEN_INFO_USER => write_token_user(state.default_user, out_buf_va, buf_len, out_ret_len_va)
             TOKEN_INFO_GROUPS => write_token_groups(state.default_groups.view_of(), out_buf_va, buf_len, out_ret_len_va)
+            TOKEN_INFO_PRIVILEGES => write_token_default_privileges(out_buf_va, buf_len, out_ret_len_va)
             TOKEN_INFO_TYPE => write_token_u32_info(TOKEN_PRIMARY, out_buf_va, buf_len, out_ret_len_va)
             TOKEN_INFO_IMPERSONATION_LEVEL => {
                 set_last_error(ERROR_INVALID_PARAMETER)
                 WIN32_FALSE
             }
+            TOKEN_INFO_STATISTICS => write_token_statistics(
+                TOKEN_PRIMARY,
+                SECURITY_ANONYMOUS,
+                state.default_groups.len(),
+                out_buf_va,
+                buf_len,
+                out_ret_len_va,
+            )
             _ => {
                 set_last_error(ERROR_INVALID_PARAMETER)
                 WIN32_FALSE
@@ -807,6 +828,7 @@ pub fn get_token_information(
     match info_class {
         TOKEN_INFO_USER => write_token_user(tok.user, out_buf_va, buf_len, out_ret_len_va)
         TOKEN_INFO_GROUPS => write_token_groups(tok.groups.view_of(), out_buf_va, buf_len, out_ret_len_va)
+        TOKEN_INFO_PRIVILEGES => write_token_default_privileges(out_buf_va, buf_len, out_ret_len_va)
         TOKEN_INFO_TYPE => write_token_u32_info(tok.kind.to_u32(), out_buf_va, buf_len, out_ret_len_va)
         TOKEN_INFO_IMPERSONATION_LEVEL => {
             if tok.kind == .Primary {
@@ -820,6 +842,14 @@ pub fn get_token_information(
                 out_ret_len_va,
             )
         }
+        TOKEN_INFO_STATISTICS => write_token_statistics(
+            tok.kind.to_u32(),
+            tok.impersonation_level.to_u32(),
+            tok.groups.len(),
+            out_buf_va,
+            buf_len,
+            out_ret_len_va,
+        )
         _ => {
             set_last_error(ERROR_INVALID_PARAMETER)
             WIN32_FALSE
@@ -845,6 +875,10 @@ pub fn check_token_membership(
     out_is_member_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
     if !checked_va_span(out_is_member_va, 4) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if !guest_write_u32(out_is_member_va, 0u32) {
         set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
     }

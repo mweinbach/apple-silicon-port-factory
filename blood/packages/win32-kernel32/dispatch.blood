@@ -1242,7 +1242,7 @@ pub fn dispatch_kernel32_by_id_with_hooks(
             set_last_error(args.u32(0))
             .Return64(0)
         }
-        EXP_IS_DEBUGGER_PRESENT => ret32(is_debugger_present())
+        EXP_IS_DEBUGGER_PRESENT => ret32(is_debugger_present_from_peb())
         EXP_OUTPUT_DEBUG_STRING_A => {
             output_debug_string_a(mut state, args.arg(0))
             .Return64(0)
@@ -1723,7 +1723,7 @@ pub fn dispatch_kernel32_by_id_with_hooks(
             }
         }
         EXP_OPEN_PROCESS => {
-            if args.u32(2) == state.config.pid {
+            if args.u32(2) == get_current_process_id(state) {
                 .Return64(CURRENT_PROCESS_HANDLE)
             } else {
                 set_last_error_raw(ERROR_INVALID_PARAMETER)
@@ -1731,7 +1731,9 @@ pub fn dispatch_kernel32_by_id_with_hooks(
             }
         }
         EXP_FLUSH_INSTRUCTION_CACHE => ret32(flush_instruction_cache(mut nt, args.arg(0), args.arg(1), args.arg(2)))
-        EXP_HEAP_SET_INFORMATION | EXP_VIRTUAL_UNLOCK | EXP_SET_CONSOLE_CTRL_HANDLER | EXP_ALLOC_CONSOLE | EXP_FREE_CONSOLE | EXP_SET_CONSOLE_TEXT_ATTRIBUTE | EXP_SET_CONSOLE_TITLE_A => .Return64(1)
+        EXP_ALLOC_CONSOLE => ret32(alloc_console(mut state))
+        EXP_FREE_CONSOLE => ret32(free_console(mut state))
+        EXP_HEAP_SET_INFORMATION | EXP_VIRTUAL_UNLOCK | EXP_SET_CONSOLE_CTRL_HANDLER | EXP_SET_CONSOLE_TEXT_ATTRIBUTE | EXP_SET_CONSOLE_TITLE_A => .Return64(1)
         EXP_HEAP_QUERY_INFORMATION => {
             if args.arg(2) != 0 && args.arg(3) >= 4 { let _ = guest_write_u32(args.arg(2), 0u32) }
             guest_write_opt_u64(args.arg(4), 4u64)

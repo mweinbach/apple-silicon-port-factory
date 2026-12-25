@@ -639,13 +639,19 @@ priv fn write_nonclient_metrics(pv_param: u64, wide: bool) -> i32 needs { port_g
 priv fn system_parameters_info_impl(
     display: DisplayMetrics,
     action: u32,
-    _ui_param: u32,
+    ui_param: u32,
     pv_param: u64,
     _win_ini: u32,
     wide: bool,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if action == SPI_GETNONCLIENTMETRICS {
+        return write_nonclient_metrics(pv_param, wide)
+    }
+    let defaults = SpiSettings.default_settings()
+    if spi_handle_extended(mut defaults, action, ui_param, pv_param, false) is .Some(rc) {
+        return rc
+    }
     match action {
-        SPI_GETNONCLIENTMETRICS => write_nonclient_metrics(pv_param, wide)
         SPI_GETFOCUSBORDERWIDTH => {
             if !guest_write_u32(pv_param, DEFAULT_FOCUS_BORDER_PX.cast_unsigned()) {
                 set_last_error(ERROR_INVALID_PARAMETER)
@@ -1379,13 +1385,16 @@ pub fn get_system_metrics(display: DisplayMetrics, index: i32) -> i32 {
         SM_CYEDGE => DEFAULT_EDGE_PX
         SM_CXFOCUSBORDER => DEFAULT_FOCUS_BORDER_PX
         SM_CYFOCUSBORDER => DEFAULT_FOCUS_BORDER_PX
+        11i32 | 12i32 => 32i32 // SM_CXICON / SM_CYICON
         13i32 | 14i32 => 32i32 // SM_CXCURSOR / SM_CYCURSOR
         19i32 => 1i32 // SM_MOUSEPRESENT
+        49i32 | 50i32 => 16i32 // SM_CXSMICON / SM_CYSMICON
         76i32 | 77i32 => 0i32 // SM_XVIRTUALSCREEN / SM_YVIRTUALSCREEN
         78i32 => clamp_u32_to_i32(display.width) // SM_CXVIRTUALSCREEN
         79i32 => clamp_u32_to_i32(display.height) // SM_CYVIRTUALSCREEN
         80i32 => 1i32 // SM_CMONITORS
         81i32 => 1i32 // SM_SAMEDISPLAYFORMAT
+        82i32 => 1i32 // SM_IMMENABLED
         _ => 0
     }
 }

@@ -1,0 +1,403 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room MIT/Apache-2.0 helpers for `win32_user_gdi_advapi`:
+/// - `SystemParametersInfo{A,W}` mutable settings and queries (`SPI_GET/SETWHEELSCROLLLINES`,
+///   `SPI_GET/SETMOUSESPEED`, `SPI_GET/SETDROPSHADOW`, `SPI_GET/SETLOGICALDPIOVERRIDE`,
+///   `SPI_GET/SETDESKTOPDPISCALING`, `SPI_GETLOGICALDPIOVERRIDESTAT`,
+///   `SPI_GET/SETTOUCHPADPARAMETERS`).
+/// - `GetTokenInformation` `TokenPrivileges` (3) and `TokenStatistics` (10).
+/// - `PrivilegeCheck` against the token's default enabled `SeChangeNotifyPrivilege` (23).
+/// - `RegisterEventSourceW` / `DeregisterEventSource` handle tracking.
+/// - `EventRegister` output/parameter validation.
+///
+/// Strictly follows public Microsoft Learn Win32 specifications (`winuser.h`,
+/// `winnt.h`, `winbase.h`, `evntprov.h`).
+namespace win32_user_gdi_advapi
+
+pub const SPI_GETWHEELSCROLLLINES: u32 = 0x0068
+pub const SPI_SETWHEELSCROLLLINES: u32 = 0x0069
+pub const SPI_GETMOUSESPEED: u32 = 0x0070
+pub const SPI_SETMOUSESPEED: u32 = 0x0071
+pub const SPI_GETLOGICALDPIOVERRIDE: u32 = 0x009E
+pub const SPI_SETLOGICALDPIOVERRIDE: u32 = 0x009F
+pub const SPI_GETDESKTOPDPISCALING: u32 = 0x00A5
+pub const SPI_SETDESKTOPDPISCALING: u32 = 0x00A6
+pub const SPI_GETLOGICALDPIOVERRIDESTAT: u32 = 0x00A7
+pub const SPI_GETTOUCHPADPARAMETERS: u32 = 0x00AE
+pub const SPI_SETTOUCHPADPARAMETERS: u32 = 0x00AF
+pub const SPI_GETDROPSHADOW: u32 = 0x1024
+pub const SPI_SETDROPSHADOW: u32 = 0x1025
+
+priv const TOUCHPAD_PARAMS_V0_SIZE: u32 = 24
+priv const TOUCHPAD_PARAMS_V1_SIZE: u32 = 44
+priv const DEFAULT_WHEEL_SCROLL_LINES: u32 = 3
+priv const DEFAULT_MOUSE_SPEED: u32 = 10
+priv const DEFAULT_AUTH_LUID: u64 = 0x0000_0000_0001_0001
+priv const DEFAULT_TOKEN_ID: u64 = 0x0000_0000_0001_0002
+priv const DEFAULT_MODIFIED_ID: u64 = 0x0000_0000_0001_0003
+priv const TOKEN_PRIVILEGES_DEFAULT_SIZE: u32 = 16
+priv const MAX_PRIVILEGE_SET_COUNT: u32 = 1024
+priv const LUID_AND_ATTRS_SIZE: u64 = 12
+priv const PRIVILEGE_SET_HEADER_SIZE: u64 = 8
+priv const MIN_VALID_USER_VA: u64 = 0x10000u64
+
+/// Process-local `SystemParametersInfo` state carried inside `UgaBootExt`.
+@derive(Copy)
+pub struct SpiSettings {
+    pub wheel_scroll_lines: u32
+    pub mouse_speed: u32
+    pub drop_shadow: bool
+    pub logical_dpi_override: i32
+    pub touchpad_params: [u8; 44]
+}
+
+/// Construct default Windows 96-DPI `SystemParametersInfo` settings.
+pub fn SpiSettings.default_settings() -> SpiSettings {
+    let tp: [u8; 44] = [0u8; 44]
+    std.bytes.store_u32_le_slice(mut tp, 0u64, 1u32)  // versionNumber = 1
+    std.bytes.store_u32_le_slice(mut tp, 20u64, 2u32) // sensitivityLevel = medium
+    std.bytes.store_u32_le_slice(mut tp, 24u64, 10u32) // cursorSpeed = 10
+    SpiSettings {
+        wheel_scroll_lines: DEFAULT_WHEEL_SCROLL_LINES
+        mouse_speed: DEFAULT_MOUSE_SPEED
+        drop_shadow: true
+        logical_dpi_override: 0i32
+        touchpad_params: tp
+    }
+}
+
+priv fn spi_get_touchpad(spi: SpiSettings, ui_param: u32, pv_param: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pv_param == 0u64 || (ui_param != TOUCHPAD_PARAMS_V0_SIZE && ui_param != TOUCHPAD_PARAMS_V1_SIZE) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let sz = ui_param.to_u64()
+    if !win32_rt_base.direct_probe_span(pv_param, sz, true) {
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    let ver = guest_read_u32(pv_param) ?? 0xFFFF_FFFFu32
+    let want_ver: u32 = if ui_param == TOUCHPAD_PARAMS_V1_SIZE { 1u32 } else { 0u32 }
+    if ver != want_ver {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let out = std.bytes.Bytes.with_capacity(sz)
+    out.push_u32_le(ver)
+    for i in 4u64..sz {
+        out.push_byte(spi.touchpad_params[i])
+    }
+    if !guest_write_exact(pv_param, out.view_of()) {
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+priv fn spi_set_touchpad(mut spi: SpiSettings, ui_param: u32, pv_param: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pv_param == 0u64 || (ui_param != TOUCHPAD_PARAMS_V0_SIZE && ui_param != TOUCHPAD_PARAMS_V1_SIZE) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let sz = ui_param.to_u64()
+    if !win32_rt_base.direct_probe_span(pv_param, sz, false) {
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    let ver = guest_read_u32(pv_param) ?? 0xFFFF_FFFFu32
+    let want_ver: u32 = if ui_param == TOUCHPAD_PARAMS_V1_SIZE { 1u32 } else { 0u32 }
+    if ver != want_ver {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let tmp = Vec.zeroed_u8(sz)
+    if !guest_read_exact(pv_param, mut tmp.view_of_mut()) {
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    for i in 4u64..sz {
+        spi.touchpad_params[i] = tmp[i]
+    }
+    WIN32_TRUE
+}
+
+priv fn spi_handle_extended(
+    mut spi: SpiSettings,
+    action: u32,
+    ui_param: u32,
+    pv_param: u64,
+    allow_set: bool,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    match action {
+        SPI_GETWHEELSCROLLLINES => {
+            if !guest_write_u32(pv_param, spi.wheel_scroll_lines) {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return .Some(WIN32_FALSE)
+            }
+            .Some(WIN32_TRUE)
+        }
+        SPI_SETWHEELSCROLLLINES => {
+            if !allow_set { return .None }
+            spi.wheel_scroll_lines = ui_param
+            .Some(WIN32_TRUE)
+        }
+        SPI_GETMOUSESPEED => {
+            if !guest_write_u32(pv_param, spi.mouse_speed) {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return .Some(WIN32_FALSE)
+            }
+            .Some(WIN32_TRUE)
+        }
+        SPI_SETMOUSESPEED => {
+            if !allow_set { return .None }
+            if pv_param < 1u64 || pv_param > 20u64 {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return .Some(WIN32_FALSE)
+            }
+            spi.mouse_speed = low_u32(pv_param)
+            .Some(WIN32_TRUE)
+        }
+        SPI_GETDROPSHADOW => {
+            if pv_param == 0u64 || !win32_rt_base.direct_probe_span(pv_param, 4u64, true) {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return .Some(WIN32_FALSE)
+            }
+            let _ = guest_write_u32(pv_param, if spi.drop_shadow { 1u32 } else { 0u32 })
+            .Some(WIN32_TRUE)
+        }
+        SPI_SETDROPSHADOW => {
+            if !allow_set { return .None }
+            spi.drop_shadow = pv_param != 0u64
+            .Some(WIN32_TRUE)
+        }
+        SPI_GETLOGICALDPIOVERRIDE => {
+            if pv_param == 0u64 {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return .Some(WIN32_FALSE)
+            }
+            if !win32_rt_base.direct_probe_span(pv_param, 4u64, true) {
+                set_last_error(ERROR_NOACCESS)
+                return .Some(WIN32_FALSE)
+            }
+            let _ = guest_write_u32(pv_param, spi.logical_dpi_override.cast_unsigned())
+            .Some(WIN32_TRUE)
+        }
+        SPI_SETLOGICALDPIOVERRIDE | SPI_SETDESKTOPDPISCALING => {
+            if !allow_set { return .None }
+            // Matches `ccd.blood`'s `DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE` range `[0, 0]`.
+            if ui_param.cast_signed() != 0i32 {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return .Some(WIN32_FALSE)
+            }
+            spi.logical_dpi_override = 0i32
+            .Some(WIN32_TRUE)
+        }
+        SPI_GETDESKTOPDPISCALING | SPI_GETLOGICALDPIOVERRIDESTAT => {
+            if ui_param != 12u32 || pv_param == 0u64 {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return .Some(WIN32_FALSE)
+            }
+            if !win32_rt_base.direct_probe_span(pv_param, 12u64, true) {
+                set_last_error(ERROR_NOACCESS)
+                return .Some(WIN32_FALSE)
+            }
+            let buf: [u8; 12] = [0u8; 12]
+            std.bytes.store_u32_le_slice(mut buf, 4u64, spi.logical_dpi_override.cast_unsigned())
+            let _ = guest_write_exact(pv_param, buf)
+            .Some(WIN32_TRUE)
+        }
+        SPI_GETTOUCHPADPARAMETERS => .Some(spi_get_touchpad(spi, ui_param, pv_param))
+        SPI_SETTOUCHPADPARAMETERS => {
+            if !allow_set { return .None }
+            .Some(spi_set_touchpad(mut spi, ui_param, pv_param))
+        }
+        _ => .None
+    }
+}
+
+/// Stateful `SystemParametersInfo{A,W}` backed by `UserGdiAdvapiState`.
+/// Existing `system_parameters_info_{a,w}(display, ...)` remain backward-compatible.
+pub fn system_parameters_info_with_state(
+    mut state: UserGdiAdvapiState,
+    action: u32,
+    ui_param: u32,
+    pv_param: u64,
+    win_ini: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if spi_handle_extended(mut state.ext.spi, action, ui_param, pv_param, true) is .Some(rc) {
+        return rc
+    }
+    if wide {
+        system_parameters_info_w(state.display, action, ui_param, pv_param, win_ini)
+    } else {
+        system_parameters_info_a(state.display, action, ui_param, pv_param, win_ini)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TokenPrivileges, TokenStatistics, PrivilegeCheck, EventLog, EventRegister
+// ---------------------------------------------------------------------------
+
+priv fn write_token_default_privileges(
+    out_buf_va: u64,
+    buf_len: u32,
+    out_ret_len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let needed = TOKEN_PRIVILEGES_DEFAULT_SIZE
+    if !guest_write_u32(out_ret_len_va, needed) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if out_buf_va == 0u64 || buf_len < needed {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    let buf: [u8; 16] = [0u8; 16]
+    std.bytes.store_u32_le_slice(mut buf, 0u64, 1u32)
+    std.bytes.store_u32_le_slice(mut buf, 4u64, SE_CHANGE_NOTIFY_PRIVILEGE_LUID)
+    std.bytes.store_u32_le_slice(mut buf, 8u64, 0u32)
+    std.bytes.store_u32_le_slice(
+        mut buf,
+        12u64,
+        SE_PRIVILEGE_ENABLED_BY_DEFAULT | SE_PRIVILEGE_ENABLED,
+    )
+    if !guest_write_exact(out_buf_va, buf) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+priv fn write_token_statistics(
+    token_type: u32,
+    imp_level: u32,
+    group_count: u64,
+    out_buf_va: u64,
+    buf_len: u32,
+    out_ret_len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let needed = low_u32(TOKEN_STATISTICS_SIZE)
+    if !guest_write_u32(out_ret_len_va, needed) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if out_buf_va == 0u64 || buf_len < needed {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    let buf: [u8; 56] = [0u8; 56]
+    std.bytes.store_u64_le_slice(mut buf, 0u64, DEFAULT_TOKEN_ID)
+    std.bytes.store_u64_le_slice(mut buf, 8u64, DEFAULT_AUTH_LUID)
+    std.bytes.store_u64_le_slice(mut buf, 16u64, 0x7FFF_FFFF_FFFF_FFFFu64)
+    std.bytes.store_u32_le_slice(mut buf, 24u64, token_type)
+    std.bytes.store_u32_le_slice(mut buf, 28u64, imp_level)
+    std.bytes.store_u32_le_slice(mut buf, 32u64, 4096u32)
+    std.bytes.store_u32_le_slice(mut buf, 36u64, 4096u32)
+    std.bytes.store_u32_le_slice(mut buf, 40u64, low_u32(group_count))
+    std.bytes.store_u32_le_slice(mut buf, 44u64, 1u32)
+    std.bytes.store_u64_le_slice(mut buf, 48u64, DEFAULT_MODIFIED_ID)
+    if !guest_write_exact(out_buf_va, buf) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+priv fn privilege_check_impl(
+    adv: Advapi32State,
+    client_token: u64,
+    priv_set_va: u64,
+    pf_result_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(pf_result_va, 4u64) || !checked_va_span(priv_set_va, PRIVILEGE_SET_HEADER_SIZE) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if !adv.is_live_token(client_token) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let .Some(count) = guest_read_u32(priv_set_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(control) = guest_read_u32(priv_set_va + 4u64) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if count > MAX_PRIVILEGE_SET_COUNT {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let total_bytes = PRIVILEGE_SET_HEADER_SIZE + count.to_u64() * LUID_AND_ATTRS_SIZE
+    if !checked_va_span(priv_set_va, total_bytes) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if count == 0u32 {
+        let _ = guest_write_u32(pf_result_va, 1u32)
+        return WIN32_TRUE
+    }
+    let require_all = (control & PRIVILEGE_SET_ALL_NECESSARY) != 0u32
+    let matched: u32 = 0u32
+    for i in 0u64..count.to_u64() {
+        let ent = priv_set_va + PRIVILEGE_SET_HEADER_SIZE + i * LUID_AND_ATTRS_SIZE
+        let lo = guest_read_u32(ent) ?? 0u32
+        let hi = guest_read_u32(ent + 4u64) ?? 0u32
+        let attrs = guest_read_u32(ent + 8u64) ?? 0u32
+        if lo == SE_CHANGE_NOTIFY_PRIVILEGE_LUID && hi == 0u32 {
+            matched += 1u32
+            let _ = guest_write_u32(ent + 8u64, attrs | SE_PRIVILEGE_USED_FOR_ACCESS)
+        } else {
+            let _ = guest_write_u32(ent + 8u64, attrs & (std.u32.MAX ^ SE_PRIVILEGE_USED_FOR_ACCESS))
+        }
+    }
+    let ok = if require_all { matched == count } else { matched > 0u32 }
+    let _ = guest_write_u32(pf_result_va, if ok { 1u32 } else { 0u32 })
+    WIN32_TRUE
+}
+
+priv fn register_event_source_impl(
+    mut ext: UgaBootExt,
+    source_name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if source_name_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let h = alloc_pseudo(mut ext)
+    let _ = ext.event_sources.insert(h)
+    h
+}
+
+priv fn deregister_event_source_impl(
+    mut ext: UgaBootExt,
+    h_event_log: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if ext.event_sources.remove(h_event_log) {
+        1u64
+    } else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        0u64
+    }
+}
+
+priv fn event_register_impl(
+    mut ext: UgaBootExt,
+    provider_id_va: u64,
+    callback_va: u64,
+    reg_handle_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(reg_handle_va, 8u64) {
+        return ERROR_INVALID_PARAMETER.to_u64()
+    }
+    let _ = guest_write_u64(reg_handle_va, 0u64)
+    if !checked_va_span(provider_id_va, 16u64) {
+        return ERROR_INVALID_PARAMETER.to_u64()
+    }
+    if callback_va != 0u64 && callback_va < MIN_VALID_USER_VA {
+        return ERROR_INVALID_PARAMETER.to_u64()
+    }
+    let _ = guest_write_u64(reg_handle_va, alloc_pseudo(mut ext))
+    ERROR_SUCCESS.to_u64()
+}

@@ -322,6 +322,8 @@ pub struct UgaBootExt {
     priv cred_allocs: Map<u64, u64>
     priv ccd_adapter_luid: u64
     priv dead_key_state: u32
+    priv spi: SpiSettings
+    priv event_sources: Set<u64>
 }
 
 pub fn UgaBootExt.new() -> UgaBootExt {
@@ -366,6 +368,8 @@ pub fn UgaBootExt.new() -> UgaBootExt {
         cred_allocs: Map.new()
         ccd_adapter_luid: 0u64
         dead_key_state: 0u32
+        spi: SpiSettings.default_settings()
+        event_sources: Set.new()
     }
 }
 
@@ -1112,11 +1116,7 @@ priv fn dispatch_boot_export(
             .Some(1u64)
         }
         // advapi32.dll
-        "EventRegister" => {
-            if args.r9 == 0u64 { return .Some(ERROR_INVALID_PARAMETER.to_u64()) }
-            port_guest_mem.GuestMemSys.wr_u64(args.r9, alloc_pseudo(mut state.ext))
-            .Some(0u64)
-        }
+        "EventRegister" => .Some(event_register_impl(mut state.ext, args.rcx, args.rdx, args.r9))
         "EventUnregister" | "EventSetInformation" | "EventWriteTransfer" => .Some(0u64)
         "GetUserNameW" => {
             let buf = args.rcx
@@ -1136,13 +1136,14 @@ priv fn dispatch_boot_export(
             let _ = (try port_guest_mem.write_from(buf, enc.view_of())).is_ok()
             .Some(1u64)
         }
-        "AdjustTokenPrivileges" | "DeregisterEventSource" | "ReportEventW" => .Some(1u64)
+        "AdjustTokenPrivileges" | "ReportEventW" => .Some(1u64)
+        "DeregisterEventSource" => .Some(deregister_event_source_impl(mut state.ext, args.rcx))
         "LookupPrivilegeValueA" => {
             if args.r8 == 0u64 || !checked_va_span(args.r8, 8u64) { return .Some(0u64) }
             port_guest_mem.GuestMemSys.wr_u64(args.r8, 1u64)
             .Some(1u64)
         }
-        "RegisterEventSourceW" => .Some(alloc_pseudo(mut state.ext))
+        "RegisterEventSourceW" => .Some(register_event_source_impl(mut state.ext, args.rdx))
         "PostThreadMessageA" | "PostThreadMessageW" => {
             let tid = low_u32(args.rcx).to_u64()
             if tid == 0u64 {
@@ -1334,15 +1335,7 @@ priv fn dispatch_boot_export(
             let _ = guest_write_u32(luid_va + 4u64, low_u32(id >> 32u64))
             .Some(1u64)
         }
-        "PrivilegeCheck" => {
-            let pf_result = args.r8
-            if pf_result == 0u64 || !checked_va_span(pf_result, 4u64) {
-                set_last_error(ERROR_INVALID_PARAMETER)
-                return .Some(0u64)
-            }
-            let _ = guest_write_u32(pf_result, 0u32)
-            .Some(1u64)
-        }
+        "PrivilegeCheck" => .Some(i32_to_rax(privilege_check_impl(state.advapi32, args.rcx, args.rdx, args.r8)))
         "ChangeServiceConfig2W" => {
             set_last_error(ERROR_ACCESS_DENIED)
             .Some(0u64)

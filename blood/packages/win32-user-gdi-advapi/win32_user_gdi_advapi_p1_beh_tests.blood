@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room unit tests for P1 `win32_user_gdi_advapi` behavioral parity fixes:
+/// - `CheckTokenMembership` zeroes `*IsMember` on error paths
+/// - `GetTokenInformation` `TokenPrivileges` (3) and `TokenStatistics` (10)
+/// - `PrivilegeCheck` against `SeChangeNotifyPrivilege` (23) + `SE_PRIVILEGE_USED_FOR_ACCESS`
+/// - `RegisterEventSourceW` / `DeregisterEventSource` handle tracking
+/// - `EventRegister` output zeroing and parameter validation
+/// - `GetSystemMetrics` `SM_CXSMICON`/`SM_CYSMICON` (49/50) and `SM_IMMENABLED` (82)
+/// - `SystemParametersInfo{A,W}` wheel scroll, mouse speed, drop shadow, DPI override, touchpad
+/// - `GetDisplayConfigBufferSizes` with `QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE`
+namespace win32_user_gdi_advapi
+
+test "p1 behavioral CheckTokenMembership GetTokenInformation and PrivilegeCheck" {
+    provide { port_guest_mem.GuestMemSys, GuestWndProc.Zero } {
+        let saved_err = get_last_error()
+        let page = port_guest_mem.vm_alloc(0, 16384u64, port_guest_mem.PROT_RW, false)?
+        let st = UserGdiAdvapiState.new()
+        defer {
+            st.destroy()
+            let _ = (try port_guest_mem.vm_free(page, 16384u64)).is_ok()
+            set_last_error(saved_err)
+        }
+
+        let tok_out = page + 0x10u64
+        let sid_va = page + 0x40u64
+        let member_va = page + 0x80u64
+        assert open_process_token(mut st.advapi32, win32_abi_core.CURRENT_PROCESS_HANDLE, TOKEN_QUERY, tok_out) == WIN32_TRUE
+        let primary = guest_read_u64(tok_out) ?? 0u64
+        assert primary != 0u64
+
+        let world_bytes = Sid.everyone().encode()?
+        assert guest_write_exact(sid_va, world_bytes.view_of())
+
+        // CheckTokenMembership clears *IsMember on failure.
+        let _ = guest_write_u32(member_va, 1u32)
+        assert check_token_membership(st.advapi32, primary, sid_va, member_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_NO_IMPERSONATION_TOKEN
+        assert guest_read_u32(member_va) == .Some(0u32)
+
+        let _ = guest_write_u32(member_va, 1u32)
+        assert check_token_membership(st.advapi32, CURRENT_PROCESS_TOKEN, sid_va, member_va) == WIN32_FALSE
+        assert guest_read_u32(member_va) == .Some(0u32)
+
+        let _ = guest_write_u32(member_va, 1u32)
+        assert check_token_membership(st.advapi32, 0x1234u64, sid_va, member_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_HANDLE
+        assert guest_read_u32(member_va) == .Some(0u32)
+
+        // TokenPrivileges (3): 16 bytes, SeChangeNotifyPrivilege (23) enabled, no LUID 12.
+        let priv_va = page + 0x100u64
+        let ret_va = page + 0x180u64
+        assert get_token_information(st.advapi32, primary, TOKEN_INFO_PRIVILEGES, priv_va, 8u32, ret_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+        assert guest_read_u32(ret_va) == .Some(16u32)
+        assert get_token_information(st.advapi32, primary, TOKEN_INFO_PRIVILEGES, priv_va, 64u32, ret_va) == WIN32_TRUE
+        assert guest_read_u32(ret_va) == .Some(16u32)
+        assert guest_read_u32(priv_va) == .Some(1u32)
+        assert guest_read_u32(priv_va + 4u64) == .Some(SE_CHANGE_NOTIFY_PRIVILEGE_LUID)
+        assert guest_read_u32(priv_va + 8u64) == .Some(0u32)
+        assert guest_read_u32(priv_va + 12u64) == .Some(SE_PRIVILEGE_ENABLED_BY_DEFAULT | SE_PRIVILEGE_ENABLED)
+
+        // TokenStatistics (10): 56 bytes, non-zero AuthenticationId, matching counts.
+        let stats_va = page + 0x200u64
+        assert get_token_information(st.advapi32, CURRENT_PROCESS_TOKEN, TOKEN_INFO_STATISTICS, stats_va, 16u32, ret_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+        assert guest_read_u32(ret_va) == .Some(56u32)
+        assert get_token_information(st.advapi32, primary, TOKEN_INFO_STATISTICS, stats_va, 56u32, ret_va) == WIN32_TRUE
+        assert guest_read_u32(ret_va) == .Some(56u32)
+        assert (guest_read_u64(stats_va + 8u64) ?? 0u64) != 0u64
+        assert guest_read_u32(stats_va + 24u64) == .Some(TOKEN_PRIMARY)
+        assert guest_read_u32(stats_va + 40u64) == .Some(3u32)
+        assert guest_read_u32(stats_va + 44u64) == .Some(1u32)
+
+        // PrivilegeCheck: grants LUID 23 with SE_PRIVILEGE_USED_FOR_ACCESS, denies {23, 1}.
+        let pset_va = page + 0x300u64
+        let pres_va = page + 0x340u64
+        let _ = guest_write_u32(pset_va + 0u64, 1u32)
+        let _ = guest_write_u32(pset_va + 4u64, PRIVILEGE_SET_ALL_NECESSARY)
+        let _ = guest_write_u32(pset_va + 8u64, SE_CHANGE_NOTIFY_PRIVILEGE_LUID)
+        let _ = guest_write_u32(pset_va + 12u64, 0u32)
+        let _ = guest_write_u32(pset_va + 16u64, 0u32)
+        assert dispatch_export(mut st, DLL_ADVAPI32, "PrivilegeCheck", Win64Args.from_regs(primary, pset_va, pres_va, 0, 0)) == .Some(1u64)
+        assert guest_read_u32(pres_va) == .Some(1u32)
+        assert guest_read_u32(pset_va + 16u64) == .Some(SE_PRIVILEGE_USED_FOR_ACCESS)
+
+        let _ = guest_write_u32(pset_va + 12u64, 1u32)
+        assert dispatch_export(mut st, DLL_ADVAPI32, "PrivilegeCheck", Win64Args.from_regs(primary, pset_va, pres_va, 0, 0)) == .Some(1u64)
+        assert guest_read_u32(pres_va) == .Some(0u32)
+        assert guest_read_u32(pset_va + 16u64) == .Some(0u32)
+
+        // RegisterEventSourceW / DeregisterEventSource & EventRegister validation.
+        assert dispatch_export(mut st, DLL_ADVAPI32, "RegisterEventSourceW", Win64Args.from_regs(0, 0, 0, 0, 0)) == .Some(0u64)
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        let ev_h = dispatch_export(mut st, DLL_ADVAPI32, "RegisterEventSourceW", Win64Args.from_regs(0, page + 0x400u64, 0, 0, 0)) ?? 0u64
+        assert ev_h != 0u64
+        assert dispatch_export(mut st, DLL_ADVAPI32, "DeregisterEventSource", Win64Args.from_regs(0xDEADu64, 0, 0, 0, 0)) == .Some(0u64)
+        assert get_last_error() == ERROR_INVALID_HANDLE
+        assert dispatch_export(mut st, DLL_ADVAPI32, "DeregisterEventSource", Win64Args.from_regs(ev_h, 0, 0, 0, 0)) == .Some(1u64)
+        assert dispatch_export(mut st, DLL_ADVAPI32, "DeregisterEventSource", Win64Args.from_regs(ev_h, 0, 0, 0, 0)) == .Some(0u64)
+
+        let reg_va = page + 0x420u64
+        let _ = guest_write_u64(reg_va, 0x1111u64)
+        assert dispatch_export(mut st, DLL_ADVAPI32, "EventRegister", Win64Args.from_regs(0, 0, 0, reg_va, 0)) == .Some(ERROR_INVALID_PARAMETER.to_u64())
+        assert guest_read_u64(reg_va) == .Some(0u64)
+        let _ = guest_write_u64(reg_va, 0x1111u64)
+        assert dispatch_export(mut st, DLL_ADVAPI32, "EventRegister", Win64Args.from_regs(page + 0x440u64, 0x100u64, 0, reg_va, 0)) == .Some(ERROR_INVALID_PARAMETER.to_u64())
+        assert guest_read_u64(reg_va) == .Some(0u64)
+        assert dispatch_export(mut st, DLL_ADVAPI32, "EventRegister", Win64Args.from_regs(page + 0x440u64, 0, 0, reg_va, 0)) == .Some(0u64)
+        assert (guest_read_u64(reg_va) ?? 0u64) != 0u64
+        set_last_error(saved_err)
+    }
+}
+
+test "p1 behavioral GetSystemMetrics SystemParametersInfo and CCD virtual mode" {
+    provide { port_guest_mem.GuestMemSys, GuestWndProc.Zero } {
+        let saved_err = get_last_error()
+        let page = port_guest_mem.vm_alloc(0, 16384u64, port_guest_mem.PROT_RW, false)?
+        let st = UserGdiAdvapiState.new()
+        defer {
+            st.destroy()
+            let _ = (try port_guest_mem.vm_free(page, 16384u64)).is_ok()
+            set_last_error(saved_err)
+        }
+
+        // GetSystemMetrics: SM_CXICON/CYICON, SM_CXSMICON/CYSMICON, SM_IMMENABLED.
+        assert get_system_metrics(st.display, 11i32) == 32i32
+        assert get_system_metrics(st.display, 12i32) == 32i32
+        assert get_system_metrics(st.display, 49i32) == 16i32
+        assert get_system_metrics(st.display, 50i32) == 16i32
+        assert get_system_metrics(st.display, 82i32) == 1i32
+
+        let out_va = page + 0x20u64
+        // Wheel scroll lines & mouse speed defaults and mutations.
+        assert dispatch_by_id(mut st, EXPORT_SYSTEM_PARAMETERS_INFO_W, Win64Args.from_regs(SPI_GETWHEELSCROLLLINES.to_u64(), 0, out_va, 0, 0)) == .Some(1u64)
+        assert guest_read_u32(out_va) == .Some(3u32)
+        assert dispatch_export(mut st, DLL_USER32, "SystemParametersInfoW", Win64Args.from_regs(SPI_SETWHEELSCROLLLINES.to_u64(), 7, 0, 0, 0)) == .Some(1u64)
+        assert dispatch_export(mut st, DLL_USER32, "SystemParametersInfoW", Win64Args.from_regs(SPI_GETWHEELSCROLLLINES.to_u64(), 0, out_va, 0, 0)) == .Some(1u64)
+        assert guest_read_u32(out_va) == .Some(7u32)
+
+        assert dispatch_export(mut st, DLL_USER32, "SystemParametersInfoW", Win64Args.from_regs(SPI_GETMOUSESPEED.to_u64(), 0, out_va, 0, 0)) == .Some(1u64)
+        assert guest_read_u32(out_va) == .Some(10u32)
+        assert dispatch_export(mut st, DLL_USER32, "SystemParametersInfoW", Win64Args.from_regs(SPI_SETMOUSESPEED.to_u64(), 0, 21, 0, 0)) == .Some(0u64)
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        assert dispatch_export(mut st, DLL_USER32, "SystemParametersInfoW", Win64Args.from_regs(SPI_SETMOUSESPEED.to_u64(), 0, 14, 0, 0)) == .Some(1u64)
+        assert dispatch_export(mut st, DLL_USER32, "SystemParametersInfoW", Win64Args.from_regs(SPI_GETMOUSESPEED.to_u64(), 0, out_va, 0, 0)) == .Some(1u64)
+        assert guest_read_u32(out_va) == .Some(14u32)
+
+        // Drop shadow default (TRUE) and toggle.
+        assert dispatch_export(mut st, DLL_USER32, "SystemParametersInfoW", Win64Args.from_regs(SPI_GETDROPSHADOW.to_u64(), 0, out_va, 0, 0)) == .Some(1u64)
+        assert guest_read_u32(out_va) == .Some(1u32)
+        assert dispatch_export(mut st, DLL_USER32, "SystemParametersInfoW", Win64Args.from_regs(SPI_SETDROPSHADOW.to_u64(), 0, 0, 0, 0)) == .Some(1u64)
+        assert dispatch_export(mut st, DLL_USER32, "SystemParametersInfoW", Win64Args.from_regs(SPI_GETDROPSHADOW.to_u64(), 0, out_va, 0, 0)) == .Some(1u64)
+        assert guest_read_u32(out_va) == .Some(0u32)
+
+        // Logical DPI override and desktop scaling validation.
+        assert dispatch_export(mut st, DLL_USER32, "SystemParametersInfoW", Win64Args.from_regs(SPI_GETLOGICALDPIOVERRIDE.to_u64(), 0, 0, 0, 0)) == .Some(0u64)
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        assert dispatch_export(mut st, DLL_USER32, "SystemParametersInfoW", Win64Args.from_regs(SPI_GETLOGICALDPIOVERRIDE.to_u64(), 0, 0x100u64, 0, 0)) == .Some(0u64)
+        assert get_last_error() == ERROR_NOACCESS
+        assert dispatch_export(mut st, DLL_USER32, "SystemParametersInfoW", Win64Args.from_regs(SPI_GETLOGICALDPIOVERRIDE.to_u64(), 0, out_va, 0, 0)) == .Some(1u64)
+        assert guest_read_u32(out_va) == .Some(0u32)
+        assert dispatch_export(mut st, DLL_USER32, "SystemParametersInfoW", Win64Args.from_regs(SPI_GETLOGICALDPIOVERRIDESTAT.to_u64(), 8, out_va, 0, 0)) == .Some(0u64)
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        assert dispatch_export(mut st, DLL_USER32, "SystemParametersInfoW", Win64Args.from_regs(SPI_GETLOGICALDPIOVERRIDESTAT.to_u64(), 12, out_va, 0, 0)) == .Some(1u64)
+        assert dispatch_export(mut st, DLL_USER32, "SystemParametersInfoW", Win64Args.from_regs(SPI_SETLOGICALDPIOVERRIDE.to_u64(), 12, 0, 0, 0)) == .Some(0u64)
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+
+        // Touchpad parameters V1 (44 bytes).
+        let tp_va = page + 0x100u64
+        let _ = guest_write_u32(tp_va, 1u32)
+        assert dispatch_export(mut st, DLL_USER32, "SystemParametersInfoW", Win64Args.from_regs(SPI_GETTOUCHPADPARAMETERS.to_u64(), 44, tp_va, 0, 0)) == .Some(1u64)
+        assert guest_read_u32(tp_va) == .Some(1u32)
+        assert guest_read_u32(tp_va + 20u64) == .Some(2u32)
+        assert guest_read_u32(tp_va + 24u64) == .Some(10u32)
+        let _ = guest_write_u32(tp_va + 24u64, 15u32)
+        assert dispatch_export(mut st, DLL_USER32, "SystemParametersInfoW", Win64Args.from_regs(SPI_SETTOUCHPADPARAMETERS.to_u64(), 44, tp_va, 0, 0)) == .Some(1u64)
+        let _ = guest_write_u32(tp_va + 24u64, 0u32)
+        assert dispatch_export(mut st, DLL_USER32, "SystemParametersInfoW", Win64Args.from_regs(SPI_GETTOUCHPADPARAMETERS.to_u64(), 44, tp_va, 0, 0)) == .Some(1u64)
+        assert guest_read_u32(tp_va + 24u64) == .Some(15u32)
+        let _ = guest_write_u32(tp_va, 9u32)
+        assert dispatch_export(mut st, DLL_USER32, "SystemParametersInfoW", Win64Args.from_regs(SPI_GETTOUCHPADPARAMETERS.to_u64(), 44, tp_va, 0, 0)) == .Some(0u64)
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+
+        // CCD QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE -> (1, 3).
+        let np_va = page + 0x200u64
+        let nm_va = page + 0x204u64
+        let qflags = (QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE).to_u64()
+        assert dispatch_export(mut st, DLL_USER32, "GetDisplayConfigBufferSizes", Win64Args.from_regs(qflags, np_va, nm_va, 0, 0)) == .Some(0u64)
+        assert guest_read_u32(np_va) == .Some(1u32)
+        assert guest_read_u32(nm_va) == .Some(3u32)
+        set_last_error(saved_err)
+    }
+}

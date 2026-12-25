@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room helpers for `win32_kernel32`:
+/// - `SetFileAttributesW` read-only bit toggle via `std.sys.set_file_mode` on native files.
+/// - PE resource decimal `"#<id>"` key parsing and level-specific Win32 error codes.
+/// - Virtual console attachment state (`AllocConsole` / `FreeConsole`).
+namespace win32_kernel32
+
+priv const ERROR_RESOURCE_TYPE_NOT_FOUND: u32 = 1813u32
+priv const ERROR_RESOURCE_LANG_NOT_FOUND: u32 = 1815u32
+
+/// Apply `FILE_ATTRIBUTE_READONLY` on a resolved host file path.
+/// Only toggles POSIX write bits (`0o222`) on native regular files; leaves
+/// directories and in-memory test filesystems untouched.
+priv fn set_file_attributes_host(
+    host: str,
+    attrs: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let meta = match (try std.sys.Fs.stat(host)) {
+        .Ok(m) => m
+        .Err(e) => {
+            set_last_error_raw(map_io_error(e))
+            return 0u32
+        }
+    }
+    let mode_u32 = meta.mode.to_u32()
+    if (meta.kind is .Dir) || mode_u32 == 0u32 {
+        return 1u32
+    }
+    let want_ro = (attrs & win32_ntdll.FILE_ATTRIBUTE_READONLY) != 0u32
+    let cur_mode = mode_u32 & 0o7777u32
+    let new_mode = if want_ro {
+        cur_mode & (0o7777u32 ^ 0o222u32)
+    } else {
+        cur_mode | 0o200u32
+    }
+    if new_mode == cur_mode {
+        return 1u32
+    }
+    let fd = match (try std.sys.Fs.open(host, .Read)) {
+        .Ok(f) => move f
+        .Err(e) => {
+            set_last_error_raw(map_io_error(e))
+            return 0u32
+        }
+    }
+    if std.sys.Fs.native_fd(fd).is_none() {
+        std.sys.Fs.close_quiet(move fd)
+        return 1u32
+    }
+    let res = try std.sys.set_file_mode(fd, new_mode)
+    std.sys.Fs.close_quiet(move fd)
+    match res {
+        .Ok(()) => 1u32
+        .Err(e) => {
+            set_last_error_raw(map_io_error(e))
+            0u32
+        }
+    }
+}
+
+@derive(Copy)
+priv enum ParsedRsrcKey {
+    Id(u32)
+    Name
+    Invalid
+}
+
+@derive(Copy)
+priv enum RsrcKeyLookup {
+    Found((u32, bool))
+    Missing
+    Invalid(u32)
+}
+
+/// Parse a Win32 `FindResource*` string key: `"#<digits>"` (`0..=65535`) maps
+/// to an integer resource identifier; empty `"#"`, non-digits, or overflow are
+/// rejected as `.Invalid`; all other strings are `.Name`.
+priv fn parse_rsrc_decimal_id(s: str) -> ParsedRsrcKey {
+    let raw = std.bytes.of_str(s)
+    if raw.is_empty() || raw[0] != '#' {
+        return .Name
+    }
+    if raw.len() == 1u64 {
+        return .Invalid
+    }
+    let acc: u32 = 0u32
+    for i in 1u64..raw.len() {
+        let b = raw[i]
+        if b < '0' || b > '9' {
+            return .Invalid
+        }
+        acc = acc * 10u32 + (b - '0').to_u32()
+        if acc > 0xFFFFu32 {
+            return .Invalid
+        }
+    }
+    .Id(acc)
+}
+
+priv fn resolve_rsrc_lookup(
+    res: RsrcKeyLookup,
+    missing_err: u32,
+) -> Option<(u32, bool)> needs { port_guest_mem.GuestMemSys } {
+    match res {
+        .Found(v) => .Some(v)
+        .Missing => {
+            set_last_error_raw(missing_err)
+            .None
+        }
+        .Invalid(code) => {
+            if code != 0u32 {
+                set_last_error_raw(code)
+            }
+            .None
+        }
+    }
+}
+
+/// `AllocConsole()`. Attaches a virtual console when none is currently attached,
+/// resetting default console modes; fails with `ERROR_ACCESS_DENIED` if attached.
+pub fn alloc_console(
+    mut state: Kernel32State,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if state.console_attached {
+        set_last_error_raw(ERROR_ACCESS_DENIED)
+        return 0u32
+    }
+    state.console_attached = true
+    state.console_mode_in = DEFAULT_CONSOLE_INPUT_MODE
+    state.console_mode_out = DEFAULT_CONSOLE_OUTPUT_MODE
+    state.console_mode_err = DEFAULT_CONSOLE_OUTPUT_MODE
+    1u32
+}
+
+/// `FreeConsole()`. Detaches the virtual console if attached; fails with
+/// `ERROR_INVALID_PARAMETER` when no console is attached.
+pub fn free_console(
+    mut state: Kernel32State,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !state.console_attached {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    state.console_attached = false
+    1u32
+}

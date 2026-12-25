@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room unit tests for P1 `win32_kernel32` behavioral parity fixes:
+/// - `GetProcAddress` missing ordinal (`ERROR_PROC_NOT_FOUND = 127`) & datafile handles
+/// - `LoadLibraryExW` datafile (`| 1`) / image-resource (`| 2`) tagging & `FreeLibrary`
+/// - `FindResource{A,W,ExA,ExW}` decimal `"#<id>"` lookup & type/name/lang error codes
+/// - `FlushFileBuffers` access check on read-only handles (`ERROR_ACCESS_DENIED`)
+/// - `SetFileAttributesW` `FILE_ATTRIBUTE_READONLY` toggle via `std.sys.set_file_mode`
+/// - `GetComputerNameW` aligned with `AppIdentity.default_identity().computer_name`
+/// - `OpenProcess` matching TEB `ClientId.UniqueProcess` (`get_current_process_id`)
+/// - `IsDebuggerPresent` reading `PEB.BeingDebugged` via `is_debugger_present_from_peb`
+/// - `AllocConsole` / `FreeConsole` gating `GetConsoleMode` / `SetConsoleMode`
+namespace win32_kernel32
+
+priv fn wr_u16_beh(va: u64, v: u16) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_write_u16(va, v)
+}
+
+priv fn wr_u32_beh(va: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_write_u32(va, v)
+}
+
+priv fn build_minimal_rsrc_pe(base: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.zero(base, 0x2000u64)).is_ok()
+    wr_u16_beh(base, 0x5A4Du16)           // MZ
+    wr_u32_beh(base + 0x3Cu64, 0x80u32)   // e_lfanew
+    wr_u32_beh(base + 0x80u64, 0x0000_4550u32) // PE\0\0
+    wr_u16_beh(base + 0x80u64 + 24u64, 0x020Bu16) // PE32+
+    wr_u32_beh(base + 0x80u64 + 152u64, 0x1000u32) // .rsrc RVA
+    wr_u32_beh(base + 0x80u64 + 156u64, 0x0200u32) // .rsrc size
+
+    let r = base + 0x1000u64
+    // Root type dir: 0 named, 1 id (10 -> +0x20)
+    wr_u16_beh(r + 14u64, 1u16)
+    wr_u32_beh(r + 16u64, 10u32)
+    wr_u32_beh(r + 20u64, 0x8000_0020u32)
+    // Name dir @ +0x20: 0 named, 1 id (11 -> +0x40)
+    wr_u16_beh(r + 0x20u64 + 14u64, 1u16)
+    wr_u32_beh(r + 0x20u64 + 16u64, 11u32)
+    wr_u32_beh(r + 0x20u64 + 20u64, 0x8000_0040u32)
+    // Lang dir @ +0x40: 0 named, 2 id (0x409 -> +0x60, 0x411 -> +0x70)
+    wr_u16_beh(r + 0x40u64 + 14u64, 2u16)
+    wr_u32_beh(r + 0x40u64 + 16u64, 0x0409u32)
+    wr_u32_beh(r + 0x40u64 + 20u64, 0x0000_0060u32)
+    wr_u32_beh(r + 0x40u64 + 24u64, 0x0411u32)
+    wr_u32_beh(r + 0x40u64 + 28u64, 0x0000_0070u32)
+    // Data entries @ +0x60 (4 bytes at RVA 0x1100) and +0x70 (3 bytes at RVA 0x1110)
+    wr_u32_beh(r + 0x60u64, 0x1100u32)
+    wr_u32_beh(r + 0x64u64, 4u32)
+    wr_u32_beh(r + 0x70u64, 0x1110u32)
+    wr_u32_beh(r + 0x74u64, 3u32)
+}
+
+priv layer BehLoaderStub: win32_ntdll.LoaderHooks {
+    fn load_dll(_search_path: Option<str>, _flags: u32, module_name: str) -> u64 fails { win32_ntdll.LoaderError } {
+        if module_name == "sample.dll" { return 0x7001_0000 }
+        fail .DllNotFound
+    }
+
+    fn unload_dll(module_handle: u64) fails { win32_ntdll.LoaderError } {
+        if module_handle == 0x7001_0000 { return }
+        fail .DllNotFound
+    }
+
+    fn get_dll_handle(_search_path: Option<str>, module_name: str) -> u64 fails { win32_ntdll.LoaderError } {
+        if module_name == "sample.dll" { return 0x7001_0000 }
+        fail .DllNotFound
+    }
+
+    fn get_procedure_address(
+        module_handle: u64,
+        key: win32_abi_core.ExportKey,
+        _flags: u32,
+    ) -> u64 fails { win32_ntdll.LoaderError } {
+        if module_handle != 0x7001_0000 { fail .InvalidHandle }
+        match key {
+            .Name(n) => if n == "EntryA" { 0x7001_1234 } else { fail .ProcedureNotFound }
+            .Ordinal(o) => if o == 7 { 0x7001_5678 } else { fail .OrdinalNotFound }
+        }
+    }
+}
+
+test "p1 behavioral GetProcAddress ordinal LoadLibraryEx datafile and FindResource" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        BehLoaderStub,
+    } {
+        let tls = save_tls()
+        let (buf, buf_len) = alloc_test_buf(16384u64)
+        let (pe, pe_len) = alloc_test_buf(16384u64)
+        assert buf != 0 && pe != 0
+        let cfg = Kernel32Config.new("app.exe")
+        cfg.image_base = pe
+        let state = Kernel32State.new(move cfg)
+        defer {
+            state.destroy()
+            let _ = guest_vm_free(pe, pe_len)
+            let _ = guest_vm_free(buf, buf_len)
+            restore_tls(tls)
+        }
+
+        // Missing ordinal sets ERROR_PROC_NOT_FOUND (127), not ERROR_INVALID_ORDINAL (182).
+        set_last_error(0u32)
+        assert get_proc_address(0x7001_0000u64, 24u64) == 0u64
+        assert get_last_error() == ERROR_PROC_NOT_FOUND
+        assert get_proc_address(0x7001_0000u64, 7u64) == 0x7001_5678u64
+
+        // LoadLibraryExW datafile/image-resource bit tags, GetProcAddress rejection, FreeLibrary unmask.
+        let mod_w = buf + 0x10u64
+        let sym_a = buf + 0x80u64
+        write_wstr(mod_w, "sample.dll")
+        write_cstr(sym_a, "EntryA")
+        let df = load_library_ex_w(mod_w, 0u64, LOAD_LIBRARY_AS_DATAFILE)
+        assert df == 0x7001_0001u64
+        assert get_proc_address(df, sym_a) == 0u64
+        assert get_last_error() == ERROR_PROC_NOT_FOUND
+        assert free_library(state, df) == 1u32
+        let ir = load_library_ex_w(mod_w, 0u64, LOAD_LIBRARY_AS_IMAGE_RESOURCE)
+        assert ir == 0x7001_0002u64
+        assert free_library(state, ir) == 1u32
+        assert free_library(state, 1u64) == 0u32
+
+        // FindResource decimal "#<id>" parsing and exact type/name/lang error codes.
+        build_minimal_rsrc_pe(pe)
+        let r_en = find_resource_ex(state, 0u64, 10u64, 11u64, 0u16, false)
+        assert r_en == pe + 0x1060u64
+        let w10 = buf + 0x100u64
+        let w11 = buf + 0x120u64
+        let a10 = buf + 0x140u64
+        let a11 = buf + 0x160u64
+        let a12 = buf + 0x180u64
+        let wabs = buf + 0x1A0u64
+        let abad = buf + 0x1C0u64
+        write_wstr(w10, "#10")
+        write_wstr(w11, "#11")
+        write_cstr(a10, "#10")
+        write_cstr(a11, "#11")
+        write_cstr(a12, "#12")
+        write_wstr(wabs, "absent")
+        write_cstr(abad, "#65536")
+        assert find_resource_ex(state, pe, w10, w11, 0u16, true) == r_en
+        assert find_resource_ex(state, pe | 1u64, a10, a11, 0x0411u16, false) == pe + 0x1070u64
+        assert load_resource(state, pe | 1u64, r_en) == pe + 0x1100u64
+        assert sizeof_resource(r_en) == 4u32
+
+        assert find_resource_ex(state, pe, 10u64, 11u64, 0x0407u16, true) == 0u64
+        assert get_last_error() == ERROR_RESOURCE_LANG_NOT_FOUND
+        assert find_resource_ex(state, pe, a12, a11, 0u16, false) == 0u64
+        assert get_last_error() == ERROR_RESOURCE_TYPE_NOT_FOUND
+        assert find_resource_ex(state, pe, w10, wabs, 0u16, true) == 0u64
+        assert get_last_error() == ERROR_RESOURCE_NAME_NOT_FOUND
+        assert find_resource_ex(state, pe, abad, a11, 0u16, false) == 0u64
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+    }
+}
+
+test "p1 behavioral OpenProcess IsDebuggerPresent GetComputerNameW and console mode" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Fs.Empty,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+        win32_ntdll.LoaderHooks.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        x86_eh.ChainHooks.Default,
+        Kernel32HooksDefault,
+    } {
+        let tls = save_tls()
+        let (buf, buf_len) = alloc_test_buf(8192u64)
+        let (teb, teb_len) = alloc_test_buf(win32_abi_core.TEB_SIZE)
+        let (peb, peb_len) = alloc_test_buf(win32_abi_core.PEB_SIZE)
+        assert buf != 0 && teb != 0 && peb != 0
+        let _ = (try port_guest_mem.zero(teb, win32_abi_core.TEB_SIZE)).is_ok()
+        let _ = (try port_guest_mem.zero(peb, win32_abi_core.PEB_SIZE)).is_ok()
+        let _ = guest_write_u64(teb + win32_abi_core.TEB_PEB, peb)
+        let _ = guest_write_u64(teb + win32_abi_core.TEB_CLIENT_ID_PROCESS, 0x1000u64)
+        win32_rt_base.tls_set_teb(teb)
+        let nt = win32_ntdll.NtdllState.with_drive_c("/tmp")?
+        let state = Kernel32State.new(Kernel32Config.new("app.exe"))
+        defer {
+            state.destroy()
+            nt.destroy()
+            let _ = guest_vm_free(peb, peb_len)
+            let _ = guest_vm_free(teb, teb_len)
+            let _ = guest_vm_free(buf, buf_len)
+            restore_tls(tls)
+        }
+
+        // OpenProcess compares against TEB PID (0x1000), not config default (1000).
+        let open_ok = dispatch_kernel32(
+            mut state, mut nt, "OpenProcess",
+            win32_ntdll.Win64Args.from_host_call(0x0200u64, 0u64, 0x1000u64, 0u64, 0u64),
+        )
+        assert open_ok == .Return64(CURRENT_PROCESS_HANDLE)
+        let open_bad = dispatch_kernel32(
+            mut state, mut nt, "OpenProcess",
+            win32_ntdll.Win64Args.from_host_call(0x0200u64, 0u64, 0x9999u64, 0u64, 0u64),
+        )
+        assert open_bad == .Return64(0u64)
+
+        // IsDebuggerPresent tracks PEB.BeingDebugged while pure compat fn stays 0.
+        assert is_debugger_present() == 0u32
+        assert is_debugger_present_from_peb() == 0u32
+        let _ = guest_write_u8(peb + win32_abi_core.PEB_BEING_DEBUGGED, 1u8)
+        assert is_debugger_present_from_peb() == 1u32
+        assert dispatch_kernel32(
+            mut state, mut nt, "IsDebuggerPresent",
+            win32_ntdll.Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64),
+        ) == .Return64(1u64)
+        let _ = guest_write_u8(peb + win32_abi_core.PEB_BEING_DEBUGGED, 0u8)
+        assert is_debugger_present_from_peb() == 0u32
+
+        // GetComputerNameW matches AppIdentity default ("WIN64PORT").
+        let name_va = buf + 0x40u64
+        let sz_va = buf + 0x100u64
+        wr_u32_beh(sz_va, 64u32)
+        assert get_computer_name_w(name_va, sz_va) == 1u32
+        assert win32_rt_base.read_wstr_u16(name_va, 64u64)? == "WIN64PORT"
+        assert (guest_read_u32(sz_va) ?? 0u32) == 9u32
+
+        // GetConsoleMode / SetConsoleMode require AllocConsole, and clear on FreeConsole.
+        let mode_va = buf + 0x120u64
+        let stdin_h = get_std_handle(state, STD_INPUT_HANDLE)
+        assert get_console_mode(state, stdin_h, mode_va) == 0u32
+        assert get_last_error() == ERROR_INVALID_HANDLE
+        assert set_console_mode(mut state, stdin_h, 0u32) == 0u32
+        assert alloc_console(mut state) == 1u32
+        assert alloc_console(mut state) == 0u32 && get_last_error() == ERROR_ACCESS_DENIED
+        assert get_console_mode(state, stdin_h, mode_va) == 1u32
+        assert (guest_read_u32(mode_va) ?? 0u32) == DEFAULT_CONSOLE_INPUT_MODE
+        assert set_console_mode(mut state, stdin_h, 0u32) == 1u32
+        assert get_console_mode(state, stdin_h, mode_va) == 1u32
+        assert (guest_read_u32(mode_va) ?? 99u32) == 0u32
+        assert free_console(mut state) == 1u32
+        assert free_console(mut state) == 0u32 && get_last_error() == ERROR_INVALID_PARAMETER
+        assert get_console_mode(state, stdin_h, mode_va) == 0u32
+    }
+}
+
+test "p1 behavioral FlushFileBuffers read-only and SetFileAttributesW fchmod" {
+    provide { port_guest_mem.GuestMemSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, ExternalHandleHook.None } {
+        let tls = save_tls()
+        let tmp = std.r#test.TempDir.with_prefix("k32-beh-")?
+        defer { tmp.close_quiet() }
+        let nt = win32_ntdll.NtdllState.with_drive_c(tmp.path())?
+        let state = Kernel32State.new(Kernel32Config.new("app.exe"))
+        let (buf, buf_len) = alloc_test_buf(4096u64)
+        assert buf != 0
+        defer {
+            let _ = guest_vm_free(buf, buf_len)
+            state.destroy()
+            nt.destroy()
+            restore_tls(tls)
+        }
+
+        let path_va = buf + 0x10u64
+        write_wstr(path_va, "C:\\probe.txt")
+        let rw = create_file_w(
+            mut state, mut nt, path_va,
+            win32_ntdll.GENERIC_READ | win32_ntdll.GENERIC_WRITE,
+            7u32, 0u64, CREATE_ALWAYS, win32_ntdll.FILE_ATTRIBUTE_NORMAL, 0u64,
+        )
+        assert rw != INVALID_HANDLE_VALUE
+        assert flush_file_buffers(nt, rw) == 1u32
+
+        let ro = create_file_w(
+            mut state, mut nt, path_va,
+            win32_ntdll.GENERIC_READ,
+            7u32, 0u64, OPEN_EXISTING, 0u32, 0u64,
+        )
+        assert ro != INVALID_HANDLE_VALUE
+        assert flush_file_buffers(nt, ro) == 0u32
+        assert get_last_error() == ERROR_ACCESS_DENIED
+        assert close_handle(mut nt, ro) == 1u32
+        assert close_handle(mut nt, rw) == 1u32
+
+        assert set_file_attributes_w(nt, path_va, win32_ntdll.FILE_ATTRIBUTE_READONLY) == 1u32
+        assert (get_file_attributes_w(nt, path_va) & win32_ntdll.FILE_ATTRIBUTE_READONLY) != 0u32
+        assert set_file_attributes_w(nt, path_va, win32_ntdll.FILE_ATTRIBUTE_NORMAL) == 1u32
+        assert (get_file_attributes_w(nt, path_va) & win32_ntdll.FILE_ATTRIBUTE_READONLY) == 0u32
+    }
+}

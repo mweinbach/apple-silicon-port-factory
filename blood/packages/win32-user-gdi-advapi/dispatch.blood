@@ -490,6 +490,16 @@ pub fn dispatch_by_id_with_hooks(
                 return .Some(v)
             }
         }
+        if id == EXPORT_SYSTEM_PARAMETERS_INFO_A || id == EXPORT_SYSTEM_PARAMETERS_INFO_W {
+            return .Some(i32_to_rax(system_parameters_info_with_state(
+                mut state,
+                low_u32(args.rcx),
+                low_u32(args.rdx),
+                args.r8,
+                low_u32(args.r9),
+                id == EXPORT_SYSTEM_PARAMETERS_INFO_W,
+            )))
+        }
         return dispatch_user32(mut state.user32, state.display, entry.symbol, args)
     }
     if entry.dll == DLL_GDI32 {
@@ -540,6 +550,16 @@ pub fn dispatch_export_with_hooks(
             if monitor_system_metric(state, low_u32(args.rcx).cast_signed()) is .Some(v) {
                 return .Some(v)
             }
+        }
+        if symbol == "SystemParametersInfoA" || symbol == "SystemParametersInfoW" {
+            return .Some(i32_to_rax(system_parameters_info_with_state(
+                mut state,
+                low_u32(args.rcx),
+                low_u32(args.rdx),
+                args.r8,
+                low_u32(args.r9),
+                symbol == "SystemParametersInfoW",
+            )))
         }
         if dispatch_user32(mut state.user32, state.display, symbol, args) is .Some(v) { return .Some(v) }
         return dispatch_boot_export_for_dll(mut state, DLL_USER32, symbol, args)

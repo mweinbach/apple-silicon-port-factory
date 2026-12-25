@@ -328,8 +328,28 @@ pub fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
     win32_ntdll.rtl_set_last_win32_error(code)
 }
 
-/// `IsDebuggerPresent()`. Always returns `0`.
+/// `IsDebuggerPresent()` (pure compatibility stub returning `0` when no
+/// `GuestMemSys` is available). Win64 dispatch invokes `is_debugger_present_from_peb`.
 pub fn is_debugger_present() -> u32 { 0 }
+
+/// `IsDebuggerPresent()` inspecting `PEB.BeingDebugged` (`TEB + 0x60` -> `+0x02`).
+/// Returns `0` when no TEB/PEB is active or `BeingDebugged == 0`, else `1`.
+pub fn is_debugger_present_from_peb() -> u32 needs { port_guest_mem.GuestMemSys } {
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va == 0 {
+        return 0
+    }
+    let .Some(peb_va) = guest_read_u64(teb_va + win32_abi_core.TEB_PEB) else {
+        return 0
+    }
+    if peb_va == 0 {
+        return 0
+    }
+    let .Some(flag) = guest_read_u8(peb_va + win32_abi_core.PEB_BEING_DEBUGGED) else {
+        return 0
+    }
+    if flag != 0u8 { 1 } else { 0 }
+}
 
 /// `OutputDebugStringA(lpOutputString)`.
 pub fn output_debug_string_a(
