@@ -1,0 +1,930 @@
+/// Clean-room MIT/Apache-2.0 `ID3DX10DataProcessor` / `ID3DX11DataProcessor`
+/// async shader preprocess and compiler processors (`d3dx10async.h`,
+/// `d3dx11async.h`, 3-slot vtable without `IUnknown`: `Process`,
+/// `CreateDeviceObject`, `Destroy`), in-memory HLSL preprocessing helpers,
+/// minimal FX10 (`fx_4_0` / `fx_4_1`) binary `FX10` chunk emitter wrapped in
+/// a signed DXBC container via `dxbc_core`, and `D3DX10GetDriverLevel` /
+/// `D3DX10CreateDevice*` validation.
+namespace win32_d3dx
+
+priv const MAX_SHADER_MACROS: u64 = 4096
+priv const MAX_SHADER_NAME_BYTES: u64 = 4096
+priv const MAX_SHADER_DEF_BYTES: u64 = 65_536
+priv const MAX_SHADER_SRC_BYTES: u64 = 67_108_864
+priv const D3D_SHADER_MACRO_SIZE: u64 = 16
+
+priv const FX10_TAG_4_0: u32 = 0xFEFF_1001u32
+priv const FX10_TAG_4_1: u32 = 0xFEFF_1011u32
+priv const FX10_INVALID_BIND: u32 = 0xFFFF_FFFFu32
+priv const D3D10_DRIVER_TYPE_MAX: u32 = 4u32
+
+@derive(Copy, Eq)
+priv enum DataProcKind {
+    Preprocess
+    Compile
+}
+
+priv struct DataProcObj {
+    header_va: u64
+    kind: DataProcKind
+    source_name: str
+    defines: Vec<shader_tools.MacroDefine>
+    entrypoint: str
+    profile: str
+    flags1: u32
+    flags2: u32
+    pp_out_va: u64
+    pp_err_va: u64
+    processed_ok: bool
+    is_d3dx11: bool
+}
+
+priv fn spans_overlap(a: u64, b: u64, width: u64) -> bool {
+    if a == 0u64 || b == 0u64 || width == 0u64 { return false }
+    if a <= b { (b - a) < width } else { (a - b) < width }
+}
+
+priv fn write_bytes_blob(
+    mut state: D3dxState,
+    data: [u8],
+    nul_terminate: bool,
+    pp_blob_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_blob_va == 0u64 { return S_OK }
+    if !is_valid_guest_span(pp_blob_va, 8u64) { return E_INVALIDARG }
+    let extra = if nul_terminate { 1u64 } else { 0u64 }
+    let .Some(total) = checked_add64(data.len(), extra) else { return E_OUTOFMEMORY }
+    let .Ok(hdr_va) = create_buffer_object(mut state, total) else { return E_OUTOFMEMORY }
+    let pay_va = buffer_get_pointer(state, hdr_va)
+    if data.len() > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(pay_va, data, data.len())
+    }
+    if nul_terminate {
+        port_guest_mem.GuestMemSys.wr_u8(pay_va + data.len(), 0u8)
+    }
+    let _ = guest_wr_u64(pp_blob_va, hdr_va)
+    S_OK
+}
+
+priv fn write_cstr_blob(
+    mut state: D3dxState,
+    text: str,
+    pp_blob_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(text)
+    write_bytes_blob(mut state, raw.view_of(), true, pp_blob_va)
+}
+
+priv fn read_d3d_macros(defines_va: u64) -> Option<Vec<shader_tools.MacroDefine>> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<shader_tools.MacroDefine> = Vec.new()
+    if defines_va == 0u64 { return .Some(move out) }
+    for i in 0u64..MAX_SHADER_MACROS {
+        let off = checked_mul64(i, D3D_SHADER_MACRO_SIZE)?
+        let entry_va = checked_add64(defines_va, off)?
+        let name_va = guest_rd_u64(entry_va)?
+        let def_va = guest_rd_u64(entry_va + 8u64)?
+        if name_va == 0u64 { return .Some(move out) }
+        let .Ok(name) = try win32_rt_base.read_cstr_u8(name_va, MAX_SHADER_NAME_BYTES) else {
+            return .None
+        }
+        let val: Option<str> = if def_va == 0u64 {
+            .None
+        } else {
+            let .Ok(v) = try win32_rt_base.read_cstr_u8(def_va, MAX_SHADER_DEF_BYTES) else {
+                return .None
+            }
+            .Some(move v)
+        }
+        out.push(shader_tools.MacroDefine { name: move name, value: move val })
+    }
+    .None
+}
+
+priv fn read_opt_shader_str(va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return .Some("") }
+    (try win32_rt_base.read_cstr_u8(va, MAX_SHADER_NAME_BYTES)).ok()
+}
+
+priv fn read_shader_source(src_va: u64, src_len: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys } {
+    if src_len == 0u64 {
+        return if src_va == 0u64 { .Err(E_INVALIDARG) } else { .Ok("") }
+    }
+    if src_va == 0u64 || src_len > MAX_SHADER_SRC_BYTES {
+        return .Err(E_INVALIDARG)
+    }
+    let .Some(raw) = guest_read_vec(src_va, src_len, MAX_SHADER_SRC_BYTES) else {
+        return .Err(E_INVALIDARG)
+    }
+    // Trim a single trailing NUL byte (e.g. `sizeof(string_literal)`).
+    if raw.len() > 0u64 && raw[raw.len() - 1u64] == 0u8 {
+        let _ = raw.try_pop()
+    }
+    let text = try { std.text.from_utf8(raw)? } catch {
+        std.Malformed { .. } => return .Err(E_INVALIDARG)
+    }
+    .Ok(move text)
+}
+
+// ---------------------------------------------------------------------------
+// Clean-room FX10 (`fx_4_0` / `fx_4_1`) source parser & binary encoder
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct FxTokSpan {
+    start: u64
+    end: u64
+    kind: u8
+}
+
+priv const TOK_IDENT: u8 = 1
+priv const TOK_NUM: u8 = 2
+priv const TOK_LBRACE: u8 = 3
+priv const TOK_RBRACE: u8 = 4
+priv const TOK_LPAREN: u8 = 5
+priv const TOK_RPAREN: u8 = 6
+priv const TOK_LBRACK: u8 = 7
+priv const TOK_RBRACK: u8 = 8
+priv const TOK_SEMI: u8 = 9
+priv const TOK_COLON: u8 = 10
+priv const TOK_COMMA: u8 = 11
+priv const TOK_EQ: u8 = 12
+
+priv fn fx_is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn fx_is_ident_cont(b: u8) -> bool {
+    fx_is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn fx_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn fx_lex(src: [u8]) -> Result<Vec<FxTokSpan>, str> {
+    let out: Vec<FxTokSpan> = Vec.new()
+    let i = 0u64
+    let n = src.len()
+    let line_start = true
+    while i < n {
+        let b = src[i]
+        if b == '\n' {
+            line_start = true
+            i += 1u64
+            continue
+        }
+        if fx_is_ws(b) {
+            i += 1u64
+            continue
+        }
+        // Skip preprocessor `#line` / `#pragma` lines emitted by `preprocess_hlsl`.
+        if line_start && b == '#' {
+            while i < n && src[i] != '\n' { i += 1u64 }
+            continue
+        }
+        line_start = false
+        if b == '/' && i + 1u64 < n && src[i + 1u64] == '/' {
+            while i < n && src[i] != '\n' { i += 1u64 }
+            continue
+        }
+        if b == '/' && i + 1u64 < n && src[i + 1u64] == '*' {
+            i += 2u64
+            let closed = false
+            while i + 1u64 < n {
+                if src[i] == '*' && src[i + 1u64] == '/' {
+                    i += 2u64
+                    closed = true
+                    break
+                }
+                i += 1u64
+            }
+            if !closed { return .Err("unterminated block comment in fx source") }
+            continue
+        }
+        if fx_is_ident_start(b) {
+            let s = i
+            i += 1u64
+            while i < n && fx_is_ident_cont(src[i]) { i += 1u64 }
+            out.push(FxTokSpan { start: s, end: i, kind: TOK_IDENT })
+            continue
+        }
+        if (b >= '0' && b <= '9') || b == '-' || b == '+' {
+            let s = i
+            i += 1u64
+            while i < n && (fx_is_ident_cont(src[i]) || src[i] == '.') { i += 1u64 }
+            out.push(FxTokSpan { start: s, end: i, kind: TOK_NUM })
+            continue
+        }
+        let kind: u8 = match b {
+            '{' => TOK_LBRACE
+            '}' => TOK_RBRACE
+            '(' => TOK_LPAREN
+            ')' => TOK_RPAREN
+            '[' => TOK_LBRACK
+            ']' => TOK_RBRACK
+            ';' => TOK_SEMI
+            ':' => TOK_COLON
+            ',' => TOK_COMMA
+            '=' => TOK_EQ
+            _ => return .Err("unexpected character in fx source")
+        }
+        out.push(FxTokSpan { start: i, end: i + 1u64, kind })
+        i += 1u64
+    }
+    .Ok(move out)
+}
+
+@derive(Copy)
+priv struct FxTypeSpec {
+    layout: u32   // 1 = scalar, 2 = vector, 3 = matrix
+    scalar: u32   // 1 = float, 2 = int, 3 = uint, 4 = bool
+    rows: u32
+    cols: u32
+}
+
+priv fn fx_parse_type(name: [u8]) -> Option<FxTypeSpec> {
+    let base_end = name.len()
+    let rows = 1u32
+    let cols = 1u32
+    let layout = 1u32
+    if name.len() >= 4u64 && name[name.len() - 2u64] == 'x' {
+        let r_b = name[name.len() - 3u64]
+        let c_b = name[name.len() - 1u64]
+        if r_b >= '1' && r_b <= '4' && c_b >= '1' && c_b <= '4' {
+            rows = (r_b - '0').to_u32()
+            cols = (c_b - '0').to_u32()
+            layout = 3u32
+            base_end = name.len() - 3u64
+        }
+    } else if name.len() >= 2u64 {
+        let c_b = name[name.len() - 1u64]
+        if c_b >= '1' && c_b <= '4' {
+            cols = (c_b - '0').to_u32()
+            layout = if cols == 1u32 { 1u32 } else { 2u32 }
+            base_end = name.len() - 1u64
+        }
+    }
+    let base = name[0u64..base_end]
+    let scalar: u32 = if bytes_eq_str(base, "float") || bytes_eq_str(base, "half") {
+        1u32
+    } else if bytes_eq_str(base, "int") {
+        2u32
+    } else if bytes_eq_str(base, "uint") || bytes_eq_str(base, "dword") {
+        3u32
+    } else if bytes_eq_str(base, "bool") {
+        4u32
+    } else if bytes_eq_str(name, "matrix") {
+        return .Some(FxTypeSpec { layout: 3u32, scalar: 1u32, rows: 4u32, cols: 4u32 })
+    } else if bytes_eq_str(name, "vector") {
+        return .Some(FxTypeSpec { layout: 2u32, scalar: 1u32, rows: 1u32, cols: 4u32 })
+    } else {
+        return .None
+    }
+    .Some(FxTypeSpec { layout, scalar, rows, cols })
+}
+
+priv struct FxVar {
+    name: Vec<u8>
+    type_name: Vec<u8>
+    semantic: Vec<u8>
+    spec: FxTypeSpec
+    elements: u32
+    offset: u32
+}
+
+priv struct FxCBuffer {
+    name: Vec<u8>
+    is_tbuffer: bool
+    bind_point: u32
+    size: u32
+    vars: Vec<FxVar>
+}
+
+priv struct FxPass {
+    name: Vec<u8>
+}
+
+priv struct FxTechnique {
+    name: Vec<u8>
+    passes: Vec<FxPass>
+}
+
+priv fn slice_to_vec(s: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() { v.push(s[i]) }
+    move v
+}
+
+priv fn fx_parse_u32_decimal(s: [u8]) -> Option<u32> {
+    if s.is_empty() { return .None }
+    let acc = 0u64
+    for i in 0u64..s.len() {
+        let b = s[i]
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10u64 + (b - '0').to_u64()
+        if acc > 0xFFFF_FFFFu64 { return .None }
+    }
+    .Some(acc.to_u32())
+}
+
+priv fn fx_heap_push_cstr(mut heap: std.bytes.Bytes, s: [u8]) -> u32 {
+    if s.is_empty() { return 0u32 }
+    let off = heap.len().to_u32()
+    heap.push_bytes(s)
+    heap.push_byte(0u8)
+    off
+}
+
+priv fn fx_heap_align4(mut heap: std.bytes.Bytes) {
+    while (heap.len() & 3u64) != 0u64 {
+        heap.push_byte(0u8)
+    }
+}
+
+priv fn fx_parse_cbuffer(
+    src: [u8],
+    toks: [FxTokSpan],
+    mut pos: u64,
+    is_tbuffer: bool,
+) -> Result<FxCBuffer, str> {
+    let n = toks.len()
+    if pos >= n || toks[pos].kind != TOK_IDENT { return .Err("expected cbuffer name") }
+    let cb_name = slice_to_vec(src[toks[pos].start..toks[pos].end])
+    pos += 1u64
+    let bind_point = FX10_INVALID_BIND
+    if pos < n && toks[pos].kind == TOK_COLON {
+        pos += 1u64
+        if pos + 3u64 >= n || toks[pos].kind != TOK_IDENT
+            || !bytes_eq_str(src[toks[pos].start..toks[pos].end], "register")
+            || toks[pos + 1u64].kind != TOK_LPAREN
+            || toks[pos + 2u64].kind != TOK_IDENT
+            || toks[pos + 3u64].kind != TOK_RPAREN
+        {
+            return .Err("expected register(bN) semantic on cbuffer")
+        }
+        let reg = src[toks[pos + 2u64].start..toks[pos + 2u64].end]
+        if reg.len() < 2u64 || (reg[0u64] != 'b' && reg[0u64] != 't') {
+            return .Err("invalid cbuffer register binding")
+        }
+        let .Some(slot) = fx_parse_u32_decimal(reg[1u64..reg.len()]) else {
+            return .Err("invalid cbuffer register index")
+        }
+        bind_point = slot
+        pos += 4u64
+    }
+    if pos >= n || toks[pos].kind != TOK_LBRACE { return .Err("expected '{' starting cbuffer") }
+    pos += 1u64
+    let vars: Vec<FxVar> = Vec.new()
+    let cursor = 0u32
+    while pos < n && toks[pos].kind != TOK_RBRACE {
+        if toks[pos].kind == TOK_SEMI {
+            pos += 1u64
+            continue
+        }
+        while pos < n && toks[pos].kind == TOK_IDENT {
+            let kw = src[toks[pos].start..toks[pos].end]
+            if bytes_eq_str(kw, "const") || bytes_eq_str(kw, "uniform")
+                || bytes_eq_str(kw, "row_major") || bytes_eq_str(kw, "column_major")
+            {
+                pos += 1u64
+            } else {
+                break
+            }
+        }
+        if pos >= n || toks[pos].kind != TOK_IDENT { return .Err("expected variable type in cbuffer") }
+        let ty_slice = src[toks[pos].start..toks[pos].end]
+        let .Some(spec) = fx_parse_type(ty_slice) else {
+            return .Err("unsupported variable type in cbuffer")
+        }
+        let type_name = slice_to_vec(ty_slice)
+        pos += 1u64
+        if pos >= n || toks[pos].kind != TOK_IDENT { return .Err("expected variable name in cbuffer") }
+        let v_name = slice_to_vec(src[toks[pos].start..toks[pos].end])
+        pos += 1u64
+        let elements = 0u32
+        if pos < n && toks[pos].kind == TOK_LBRACK {
+            pos += 1u64
+            if pos >= n || toks[pos].kind != TOK_NUM { return .Err("expected array length") }
+            let .Some(cnt) = fx_parse_u32_decimal(src[toks[pos].start..toks[pos].end]) else {
+                return .Err("invalid array length")
+            }
+            pos += 1u64
+            if pos >= n || toks[pos].kind != TOK_RBRACK { return .Err("expected ']'") }
+            pos += 1u64
+            elements = cnt
+        }
+        let semantic: Vec<u8> = Vec.new()
+        if pos < n && toks[pos].kind == TOK_COLON {
+            pos += 1u64
+            if pos >= n || toks[pos].kind != TOK_IDENT { return .Err("expected semantic name") }
+            semantic = slice_to_vec(src[toks[pos].start..toks[pos].end])
+            pos += 1u64
+        }
+        if pos < n && toks[pos].kind == TOK_EQ {
+            pos += 1u64
+            // Skip numeric scalar/brace/ctor default initializer up to ';'.
+            let depth = 0u32
+            while pos < n {
+                let k = toks[pos].kind
+                if k == TOK_LBRACE || k == TOK_LPAREN { depth += 1u32 }
+                else if (k == TOK_RBRACE || k == TOK_RPAREN) && depth > 0u32 { depth -= 1u32 }
+                else if k == TOK_SEMI && depth == 0u32 { break }
+                pos += 1u64
+            }
+        }
+        if pos >= n || toks[pos].kind != TOK_SEMI { return .Err("expected ';' after cbuffer variable") }
+        pos += 1u64
+        let packed = spec.rows * spec.cols * 4u32
+        let rem = cursor & 15u32
+        if rem != 0u32 && (elements > 0u32 || spec.rows > 1u32 || rem + packed > 16u32) {
+            cursor += 16u32 - rem
+        }
+        let v_off = cursor
+        let total = if elements > 0u32 {
+            let stride = ((packed + 15u32) / 16u32) * 16u32
+            (elements - 1u32) * stride + packed
+        } else {
+            packed
+        }
+        cursor += total
+        vars.push(FxVar { name: move v_name, type_name: move type_name, semantic: move semantic, spec, elements, offset: v_off })
+    }
+    if pos >= n || toks[pos].kind != TOK_RBRACE { return .Err("unterminated cbuffer body") }
+    pos += 1u64
+    let aligned_sz = if cursor == 0u32 { 0u32 } else { ((cursor + 15u32) / 16u32) * 16u32 }
+    .Ok(FxCBuffer { name: move cb_name, is_tbuffer, bind_point, size: aligned_sz, vars: move vars })
+}
+
+priv fn fx_parse_technique(src: [u8], toks: [FxTokSpan], mut pos: u64) -> Result<FxTechnique, str> {
+    let n = toks.len()
+    let name: Vec<u8> = Vec.new()
+    if pos < n && toks[pos].kind == TOK_IDENT {
+        name = slice_to_vec(src[toks[pos].start..toks[pos].end])
+        pos += 1u64
+    }
+    if pos >= n || toks[pos].kind != TOK_LBRACE { return .Err("expected '{' starting technique10") }
+    pos += 1u64
+    let passes: Vec<FxPass> = Vec.new()
+    while pos < n && toks[pos].kind != TOK_RBRACE {
+        if toks[pos].kind == TOK_SEMI {
+            pos += 1u64
+            continue
+        }
+        if toks[pos].kind != TOK_IDENT || !bytes_eq_str(src[toks[pos].start..toks[pos].end], "pass") {
+            return .Err("expected 'pass' inside technique10")
+        }
+        pos += 1u64
+        let pname: Vec<u8> = Vec.new()
+        if pos < n && toks[pos].kind == TOK_IDENT {
+            pname = slice_to_vec(src[toks[pos].start..toks[pos].end])
+            pos += 1u64
+        }
+        if pos >= n || toks[pos].kind != TOK_LBRACE { return .Err("expected '{' starting pass") }
+        pos += 1u64
+        let has_stmt = false
+        while pos < n && toks[pos].kind != TOK_RBRACE {
+            if toks[pos].kind == TOK_SEMI {
+                pos += 1u64
+            } else {
+                has_stmt = true
+                break
+            }
+        }
+        if has_stmt { return .Err("unsupported pass state assignments in fx_4_0 compiler") }
+        if pos >= n || toks[pos].kind != TOK_RBRACE { return .Err("unterminated pass block") }
+        pos += 1u64
+        passes.push(FxPass { name: move pname })
+    }
+    if pos >= n || toks[pos].kind != TOK_RBRACE { return .Err("unterminated technique10 block") }
+    pos += 1u64
+    .Ok(FxTechnique { name: move name, passes: move passes })
+}
+
+priv fn compile_fx10_dxbc(source: str, is_4_1: bool) -> Result<Vec<u8>, str> {
+    let raw = std.bytes.of_str(source)
+    let sv = raw.view_of()
+    let toks = match fx_lex(sv) {
+        .Ok(t) => move t
+        .Err(m) => return .Err(move m)
+    }
+    let tv = toks.view_of()
+    let pos = 0u64
+    let n = tv.len()
+    let cbs: Vec<FxCBuffer> = Vec.new()
+    let techs: Vec<FxTechnique> = Vec.new()
+    let total_vars = 0u32
+    while pos < n {
+        if tv[pos].kind == TOK_SEMI {
+            pos += 1u64
+            continue
+        }
+        if tv[pos].kind != TOK_IDENT { return .Err("unexpected token at top level of fx_4_0 source") }
+        let kw = sv[tv[pos].start..tv[pos].end]
+        if bytes_eq_str(kw, "cbuffer") || bytes_eq_str(kw, "tbuffer") {
+            let is_tb = bytes_eq_str(kw, "tbuffer")
+            pos += 1u64
+            let cb = match fx_parse_cbuffer(sv, tv, mut pos, is_tb) {
+                .Ok(c) => move c
+                .Err(m) => return .Err(move m)
+            }
+            total_vars += cb.vars.len().to_u32()
+            cbs.push(move cb)
+        } else if bytes_eq_str(kw, "technique10") {
+            pos += 1u64
+            let tech = match fx_parse_technique(sv, tv, mut pos) {
+                .Ok(t) => move t
+                .Err(m) => return .Err(move m)
+            }
+            techs.push(move tech)
+        } else {
+            return .Err("unsupported top-level fx_4_0 declaration")
+        }
+    }
+    let heap = std.bytes.Bytes.new()
+    heap.push_u32_le(0u32) // offset 0 reserved as NULL/empty string sentinel
+    let body = std.bytes.Bytes.new()
+    for ci in 0u64..cbs.len() {
+        let cb = cbs[ci]
+        let o_name = fx_heap_push_cstr(mut heap, cb.name.view_of())
+        body.push_u32_le(o_name)
+        body.push_u32_le(cb.size)
+        body.push_u32_le(if cb.is_tbuffer { 1u32 } else { 0u32 })
+        body.push_u32_le(cb.vars.len().to_u32())
+        body.push_u32_le(cb.bind_point)
+        body.push_u32_le(0u32) // cAnnotations
+        for vi in 0u64..cb.vars.len() {
+            let v = cb.vars[vi]
+            let vo_name = fx_heap_push_cstr(mut heap, v.name.view_of())
+            let vo_sem = fx_heap_push_cstr(mut heap, v.semantic.view_of())
+            let to_name = fx_heap_push_cstr(mut heap, v.type_name.view_of())
+            fx_heap_align4(mut heap)
+            let vo_type = heap.len().to_u32()
+            let packed = v.spec.rows * v.spec.cols * 4u32
+            let stride = if v.elements > 0u32 { ((packed + 15u32) / 16u32) * 16u32 } else { 0u32 }
+            let total = if v.elements > 0u32 { (v.elements - 1u32) * stride + packed } else { packed }
+            let num_bits = (v.spec.layout & 7u32)
+                | ((v.spec.scalar & 0x1Fu32) << 3u32)
+                | ((v.spec.rows & 7u32) << 8u32)
+                | ((v.spec.cols & 7u32) << 11u32)
+                | (1u32 << 14u32) // column-major default
+            heap.push_u32_le(to_name)
+            heap.push_u32_le(1u32) // EVarType.Numeric
+            heap.push_u32_le(v.elements)
+            heap.push_u32_le(total)
+            heap.push_u32_le(stride)
+            heap.push_u32_le(packed)
+            heap.push_u32_le(num_bits)
+            body.push_u32_le(vo_name)
+            body.push_u32_le(vo_type)
+            body.push_u32_le(vo_sem)
+            body.push_u32_le(v.offset)
+            body.push_u32_le(0u32) // oDefaultValue
+            body.push_u32_le(0u32) // Flags
+            body.push_u32_le(0u32) // cAnnotations
+        }
+    }
+    for ti in 0u64..techs.len() {
+        let t = techs[ti]
+        let to_name = fx_heap_push_cstr(mut heap, t.name.view_of())
+        body.push_u32_le(to_name)
+        body.push_u32_le(t.passes.len().to_u32())
+        body.push_u32_le(0u32) // cAnnotations
+        for pi in 0u64..t.passes.len() {
+            let po_name = fx_heap_push_cstr(mut heap, t.passes[pi].name.view_of())
+            body.push_u32_le(po_name)
+            body.push_u32_le(0u32) // cAssignments
+            body.push_u32_le(0u32) // cAnnotations
+        }
+    }
+    fx_heap_align4(mut heap)
+    let chunk = std.bytes.Bytes.new()
+    chunk.push_u32_le(if is_4_1 { FX10_TAG_4_1 } else { FX10_TAG_4_0 })
+    chunk.push_u32_le(cbs.len().to_u32())
+    chunk.push_u32_le(total_vars)
+    chunk.push_u32_le(0u32) // cObjectVariables
+    chunk.push_u32_le(0u32) // Pool.cCBs
+    chunk.push_u32_le(0u32) // Pool.cNumericVariables
+    chunk.push_u32_le(0u32) // Pool.cObjectVariables
+    chunk.push_u32_le(techs.len().to_u32())
+    chunk.push_u32_le(heap.len().to_u32())
+    for _ in 0u64..10u64 { chunk.push_u32_le(0u32) } // cStrings..cInlineShaders
+    chunk.push_bytes(heap.view_of())
+    chunk.push_bytes(body.view_of())
+    let builder = dxbc_core.ContainerBuilder.new()
+    if (try builder.push(shader_tools.FOURCC_FX10, chunk.view_of())).is_err() {
+        return .Err("failed to encode FX10 DXBC chunk")
+    }
+    match (try builder.finish()) {
+        .Ok(bytes) => .Ok(move bytes)
+        .Err(_) => .Err("failed to finalize FX10 DXBC container")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Async shader processor factories & COM dispatch (`0..=2`)
+// ---------------------------------------------------------------------------
+
+priv fn alloc_data_proc(mut state: D3dxState, move obj: DataProcObj, pp_proc_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return E_FAIL }
+    let vtbl = ext_vtable_va(state, VTABLE_OFF_DATA_PROC)
+    if vtbl == 0u64 { return E_FAIL }
+    let idx = state.ext.data_procs.len().to_u32()
+    let .Some(hdr) = alloc_raw_com_header(mut state, vtbl, encode_header_tag(KIND_DATA_PROC, idx, 1u32)) else {
+        return E_OUTOFMEMORY
+    }
+    if !guest_wr_u64(pp_proc_va, hdr) {
+        poison_and_free_header(mut state, hdr)
+        return E_INVALIDARG
+    }
+    obj.header_va = hdr
+    state.ext.data_procs.push(.Some(move obj))
+    state.ext.ext_objects.insert(hdr, .DataProc(idx))
+    S_OK
+}
+
+priv fn d3dx_create_async_preprocess_processor(
+    mut state: D3dxState,
+    a: Win64Args,
+    is_d3dx11: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let pp_err_va = a.try_arg(4u64) ?? 0u64
+    let .Some(pp_proc_va) = a.try_arg(5u64) else { return E_INVALIDARG }
+    let pp_text_va = a.r9
+    if pp_text_va == 0u64 || pp_proc_va == 0u64
+        || !is_valid_guest_span(pp_text_va, 8u64)
+        || !is_valid_guest_span(pp_proc_va, 8u64)
+        || (pp_err_va != 0u64 && !is_valid_guest_span(pp_err_va, 8u64))
+        || spans_overlap(pp_text_va, pp_proc_va, 8u64)
+        || spans_overlap(pp_text_va, pp_err_va, 8u64)
+        || spans_overlap(pp_err_va, pp_proc_va, 8u64)
+    {
+        return E_INVALIDARG
+    }
+    let .Some(source_name) = read_opt_shader_str(a.rcx) else { return E_INVALIDARG }
+    let .Some(defines) = read_d3d_macros(a.rdx) else { return E_INVALIDARG }
+    let obj = DataProcObj {
+        header_va: 0u64
+        kind: .Preprocess
+        source_name: move source_name
+        defines: move defines
+        entrypoint: ""
+        profile: ""
+        flags1: 0u32
+        flags2: 0u32
+        pp_out_va: pp_text_va
+        pp_err_va
+        processed_ok: false
+        is_d3dx11
+    }
+    alloc_data_proc(mut state, move obj, pp_proc_va)
+}
+
+priv fn d3dx_create_async_compiler_processor(
+    mut state: D3dxState,
+    a: Win64Args,
+    is_d3dx11: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(profile_va) = a.try_arg(4u64) else { return E_INVALIDARG }
+    let .Some(flags1_u) = a.try_arg(5u64) else { return E_INVALIDARG }
+    let .Some(flags2_u) = a.try_arg(6u64) else { return E_INVALIDARG }
+    let .Some(pp_shader_va) = a.try_arg(7u64) else { return E_INVALIDARG }
+    let pp_err_va = a.try_arg(8u64) ?? 0u64
+    let .Some(pp_proc_va) = a.try_arg(9u64) else { return E_INVALIDARG }
+    if profile_va == 0u64 || pp_shader_va == 0u64 || pp_proc_va == 0u64
+        || !is_valid_guest_span(pp_shader_va, 8u64)
+        || !is_valid_guest_span(pp_proc_va, 8u64)
+        || (pp_err_va != 0u64 && !is_valid_guest_span(pp_err_va, 8u64))
+        || spans_overlap(pp_shader_va, pp_proc_va, 8u64)
+        || spans_overlap(pp_shader_va, pp_err_va, 8u64)
+        || spans_overlap(pp_err_va, pp_proc_va, 8u64)
+    {
+        return E_INVALIDARG
+    }
+    let .Some(profile) = read_opt_shader_str(profile_va) else { return E_INVALIDARG }
+    if profile.is_empty() { return E_INVALIDARG }
+    let .Some(source_name) = read_opt_shader_str(a.rcx) else { return E_INVALIDARG }
+    let .Some(defines) = read_d3d_macros(a.rdx) else { return E_INVALIDARG }
+    let .Some(entrypoint) = read_opt_shader_str(a.r9) else { return E_INVALIDARG }
+    let obj = DataProcObj {
+        header_va: 0u64
+        kind: .Compile
+        source_name: move source_name
+        defines: move defines
+        entrypoint: move entrypoint
+        profile: move profile
+        flags1: low_u32(flags1_u)
+        flags2: low_u32(flags2_u)
+        pp_out_va: pp_shader_va
+        pp_err_va
+        processed_ok: false
+        is_d3dx11
+    }
+    alloc_data_proc(mut state, move obj, pp_proc_va)
+}
+
+priv fn take_data_proc(mut state: D3dxState, this_va: u64) -> Option<(u64, DataProcObj)> {
+    let .Some(.DataProc(idx)) = state.ext.ext_objects.lookup(this_va) else { return .None }
+    let i = idx.to_u64()
+    let .Ok(prev) = try state.ext.data_procs.replace(i, .None) else { return .None }
+    match prev {
+        .Some(obj) => .Some((i, move obj))
+        .None => .None
+    }
+}
+
+priv fn run_preprocess_to_blobs(
+    mut state: D3dxState,
+    source: str,
+    source_name: str,
+    defines: [shader_tools.MacroDefine],
+    pp_out_va: u64,
+    pp_err_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_opt_out_ptr(pp_out_va)
+    zero_opt_out_ptr(pp_err_va)
+    match (try shader_tools.preprocess_hlsl(source, source_name, defines)) {
+        .Ok(text) => write_cstr_blob(mut state, text, pp_out_va)
+        .Err(err) => {
+            let _ = write_cstr_blob(mut state, err.message(), pp_err_va)
+            match err {
+                .Unsupported { .. } => E_NOTIMPL
+                _ => E_FAIL
+            }
+        }
+    }
+}
+
+priv fn run_compile_to_blobs(
+    mut state: D3dxState,
+    source: str,
+    obj: DataProcObj,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_opt_out_ptr(obj.pp_out_va)
+    zero_opt_out_ptr(obj.pp_err_va)
+    let preprocessed = match (try shader_tools.preprocess_hlsl(source, obj.source_name, obj.defines.view_of())) {
+        .Ok(text) => move text
+        .Err(err) => {
+            let _ = write_cstr_blob(mut state, err.message(), obj.pp_err_va)
+            return match err {
+                .Unsupported { .. } => E_NOTIMPL
+                _ => E_FAIL
+            }
+        }
+    }
+    if !obj.is_d3dx11 && (obj.profile == "fx_4_0" || obj.profile == "fx_4_1") {
+        let is_4_1 = obj.profile == "fx_4_1"
+        return match compile_fx10_dxbc(preprocessed, is_4_1) {
+            .Ok(bytes) => write_bytes_blob(mut state, bytes.view_of(), false, obj.pp_out_va)
+            .Err(msg) => {
+                let _ = write_cstr_blob(mut state, msg, obj.pp_err_va)
+                E_FAIL
+            }
+        }
+    }
+    if obj.entrypoint.is_empty() {
+        let _ = write_cstr_blob(mut state, "missing shader entry point", obj.pp_err_va)
+        return E_FAIL
+    }
+    match (try hlsl_dxbc.compile(preprocessed, obj.source_name, obj.entrypoint, obj.profile, obj.flags1)) {
+        .Ok(outcome) => {
+            if !outcome.warnings.is_empty() {
+                let _ = write_cstr_blob(mut state, outcome.warnings, obj.pp_err_va)
+            }
+            write_bytes_blob(mut state, outcome.bytecode.view_of(), false, obj.pp_out_va)
+        }
+        .Err(err) => {
+            let _ = write_cstr_blob(mut state, err.message(), obj.pp_err_va)
+            if err.is_unsupported() { E_NOTIMPL } else { E_FAIL }
+        }
+    }
+}
+
+priv fn dispatch_data_proc_slot(
+    mut state: D3dxState,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let .Some((i, obj)) = take_data_proc(mut state, a.rcx) else {
+        return DispatchResult.ok_hr(E_INVALIDARG)
+    }
+    if slot == 2u64 {
+        let _ = state.ext.ext_objects.remove(obj.header_va)
+        poison_and_free_header(mut state, obj.header_va)
+        return DispatchResult.ok_hr(S_OK)
+    }
+    let hr = match slot {
+        0u64 => {
+            obj.processed_ok = false
+            match read_shader_source(a.rdx, a.r8) {
+                .Err(e) => {
+                    zero_opt_out_ptr(obj.pp_out_va)
+                    zero_opt_out_ptr(obj.pp_err_va)
+                    e
+                }
+                .Ok(src) => {
+                    let out_hr = match obj.kind {
+                        .Preprocess => run_preprocess_to_blobs(
+                            mut state, src, obj.source_name, obj.defines.view_of(), obj.pp_out_va, obj.pp_err_va,
+                        )
+                        .Compile => run_compile_to_blobs(mut state, src, obj)
+                    }
+                    if out_hr == S_OK { obj.processed_ok = true }
+                    out_hr
+                }
+            }
+        }
+        1u64 => {
+            zero_opt_out_ptr(a.rdx)
+            if obj.processed_ok { S_OK } else { E_FAIL }
+        }
+        _ => E_NOTIMPL
+    }
+    let _ = (try state.ext.data_procs.replace(i, .Some(move obj))).is_ok()
+    DispatchResult.ok_hr(hr)
+}
+
+/// `D3DX10PreprocessShaderFromMemory` / `D3DX11PreprocessShaderFromMemory`.
+priv fn d3dx10_preprocess_from_memory(
+    mut state: D3dxState,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let include_va = a.try_arg(4u64) ?? 0u64
+    let pump_va = a.try_arg(5u64) ?? 0u64
+    let pp_text_va = a.try_arg(6u64) ?? 0u64
+    let pp_err_va = a.try_arg(7u64) ?? 0u64
+    let p_hr_va = a.try_arg(8u64) ?? 0u64
+    let _ = include_va
+    zero_opt_out_ptr(pp_text_va)
+    zero_opt_out_ptr(pp_err_va)
+    if pump_va != 0u64 {
+        write_opt_hr(p_hr_va, E_NOTIMPL)
+        return E_NOTIMPL
+    }
+    if pp_text_va == 0u64 || !is_valid_guest_span(pp_text_va, 8u64) {
+        write_opt_hr(p_hr_va, E_INVALIDARG)
+        return E_INVALIDARG
+    }
+    let src = match read_shader_source(a.rcx, a.rdx) {
+        .Ok(s) => move s
+        .Err(hr) => {
+            write_opt_hr(p_hr_va, hr)
+            return hr
+        }
+    }
+    let .Some(source_name) = read_opt_shader_str(a.r8) else {
+        write_opt_hr(p_hr_va, E_INVALIDARG)
+        return E_INVALIDARG
+    }
+    let .Some(defines) = read_d3d_macros(a.r9) else {
+        write_opt_hr(p_hr_va, E_INVALIDARG)
+        return E_INVALIDARG
+    }
+    let hr = run_preprocess_to_blobs(mut state, src, source_name, defines.view_of(), pp_text_va, pp_err_va)
+    write_opt_hr(p_hr_va, hr)
+    hr
+}
+
+/// `D3DXPreprocessShader(pSrcData, SrcDataLen, pDefines, pInclude, ppShaderText, ppErrorMsgs)`.
+priv fn d3dx9_preprocess_shader(
+    mut state: D3dxState,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let pp_text_va = a.try_arg(4u64) ?? 0u64
+    let pp_err_va = a.try_arg(5u64) ?? 0u64
+    zero_opt_out_ptr(pp_text_va)
+    zero_opt_out_ptr(pp_err_va)
+    if pp_text_va == 0u64 || !is_valid_guest_span(pp_text_va, 8u64) {
+        return D3DERR_INVALIDCALL
+    }
+    let src = match read_shader_source(a.rcx, low_u32(a.rdx).to_u64()) {
+        .Ok(s) => move s
+        .Err(_) => return D3DERR_INVALIDCALL
+    }
+    let .Some(defines) = read_d3d_macros(a.r8) else { return D3DERR_INVALIDCALL }
+    run_preprocess_to_blobs(mut state, src, "", defines.view_of(), pp_text_va, pp_err_va)
+}
+
+/// `D3DX10CreateDevice(pAdapter, DriverType, Software, Flags, ppDevice) -> HRESULT`.
+priv fn d3dx10_create_device_validate(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let pp_dev = a.try_arg(4u64) ?? 0u64
+    zero_opt_out_ptr(pp_dev)
+    let driver_type = low_u32(a.rdx)
+    if driver_type > D3D10_DRIVER_TYPE_MAX || pp_dev == 0u64 {
+        return E_INVALIDARG
+    }
+    E_NOTIMPL
+}
+
+/// `D3DX10CreateDeviceAndSwapChain(pAdapter, DriverType, Software, Flags, pSwapChainDesc, ppSwapChain, ppDevice)`.
+priv fn d3dx10_create_device_and_swap_chain_validate(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let desc_va = a.try_arg(4u64) ?? 0u64
+    let pp_sc = a.try_arg(5u64) ?? 0u64
+    let pp_dev = a.try_arg(6u64) ?? 0u64
+    zero_opt_out_ptr(pp_sc)
+    zero_opt_out_ptr(pp_dev)
+    let driver_type = low_u32(a.rdx)
+    if driver_type > D3D10_DRIVER_TYPE_MAX || desc_va == 0u64 || pp_sc == 0u64 || pp_dev == 0u64 {
+        return E_INVALIDARG
+    }
+    E_NOTIMPL
+}

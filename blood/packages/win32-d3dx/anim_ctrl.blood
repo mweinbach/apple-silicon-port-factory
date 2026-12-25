@@ -1,0 +1,853 @@
+/// Clean-room MIT/Apache-2.0 `ID3DXAnimationController`
+/// (`D3DXCreateAnimationController`, `d3dx9anim.h`, 42 vtable slots `0..=41`)
+/// and `D3DXFrameRegisterNamedMatrices` for owned controllers.
+///
+/// Supports track descriptors, speed/weight/position/enable/priority-blend
+/// transition events (`LINEAR` and `EASEINEASEOUT`), exact piecewise
+/// integration of track position during `AdvanceTime`, `ResetTime` event
+/// rebasing, `CloneAnimationController`, and SRT/matrix output blending for
+/// owned `ID3DXKeyframedAnimationSet` objects. Invoking caller-supplied guest
+/// `ID3DXAnimationCallbackHandler` callbacks or registering external COM
+/// `ID3DXAnimationSet` objects returns honest `E_NOTIMPL` until the runner
+/// exposes a re-entrant guest callback bridge.
+namespace win32_d3dx
+
+/// `IID_ID3DXAnimationController` (`{AC8948EC-F86D-43E2-96DE-31FC35F96D9E}`).
+pub const IID_ID3DXAnimationController: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xAC89_48EC, data2: 0xF86D, data3: 0x43E2
+    data4: [0x96, 0xDE, 0x31, 0xFC, 0x35, 0xF9, 0x6D, 0x9E]
+}
+
+priv const D3DXPRIORITY_LOW: u32 = 0
+priv const D3DXPRIORITY_HIGH: u32 = 1
+priv const D3DXEVENT_TRACKSPEED: u32 = 0
+priv const D3DXEVENT_TRACKWEIGHT: u32 = 1
+priv const D3DXEVENT_TRACKPOSITION: u32 = 2
+priv const D3DXEVENT_TRACKENABLE: u32 = 3
+priv const D3DXEVENT_PRIORITYBLEND: u32 = 4
+priv const D3DXTRANSITION_LINEAR: u32 = 0
+priv const D3DXTRANSITION_EASEINEASEOUT: u32 = 1
+priv const MAX_CTRL_CAP: u32 = 65_536
+
+priv struct AnimOutput {
+    name: Vec<u8>
+    matrix_va: u64
+    scale_va: u64
+    rot_va: u64
+    trans_va: u64
+}
+
+@derive(Copy)
+priv struct AnimTrack {
+    priority: u32
+    weight: f32
+    speed: f32
+    position: f64
+    enable: bool
+    anim_set_va: u64
+}
+
+@derive(Copy)
+priv struct AnimEvent {
+    handle: u32
+    ev_type: u32
+    track: u32
+    start_time: f64
+    duration: f64
+    transition: u32
+    started: bool
+    from_val: f64
+    target_val: f64
+    target_enable: bool
+}
+
+priv struct AnimCtrlObj {
+    header_va: u64
+    refcount: u32
+    max_outputs: u32
+    max_sets: u32
+    max_tracks: u32
+    max_events: u32
+    time: f64
+    priority_blend: f32
+    next_event_handle: u32
+    outputs: Vec<AnimOutput>
+    anim_sets: Vec<u64>
+    tracks: Vec<AnimTrack>
+    events: Vec<AnimEvent>
+}
+
+priv fn alloc_anim_ctrl(
+    mut state: D3dxState,
+    max_outputs: u32,
+    max_sets: u32,
+    max_tracks: u32,
+    max_events: u32,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return .Err(E_FAIL) }
+    if max_outputs > MAX_CTRL_CAP || max_sets > MAX_CTRL_CAP || max_tracks > MAX_CTRL_CAP || max_events > MAX_CTRL_CAP {
+        return .Err(E_OUTOFMEMORY)
+    }
+    let vtbl = ext_vtable_va(state, VTABLE_OFF_ANIM_CTRL)
+    if vtbl == 0u64 { return .Err(E_FAIL) }
+    let tracks: Vec<AnimTrack> = Vec.with_capacity(max_tracks.to_u64())
+    for _ in 0u32..max_tracks {
+        tracks.push(AnimTrack {
+            priority: D3DXPRIORITY_LOW
+            weight: 1.0f32
+            speed: 1.0f32
+            position: 0.0
+            enable: false
+            anim_set_va: 0u64
+        })
+    }
+    let idx = state.ext.anim_ctrls.len().to_u32()
+    let .Some(hdr) = alloc_raw_com_header(mut state, vtbl, encode_header_tag(KIND_ANIM_CTRL, idx, 1u32)) else {
+        return .Err(E_OUTOFMEMORY)
+    }
+    state.ext.anim_ctrls.push(.Some(AnimCtrlObj {
+        header_va: hdr
+        refcount: 1u32
+        max_outputs
+        max_sets
+        max_tracks
+        max_events
+        time: 0.0
+        priority_blend: 0.0f32
+        next_event_handle: 1u32
+        outputs: Vec.new()
+        anim_sets: Vec.new()
+        tracks: move tracks
+        events: Vec.new()
+    }))
+    state.ext.ext_objects.insert(hdr, .AnimCtrl(idx))
+    .Ok(hdr)
+}
+
+/// `D3DXCreateAnimationController(MaxOutputs, MaxSets, MaxTracks, MaxEvents, ppAnimController)`.
+priv fn d3dx_create_animation_controller(
+    mut state: D3dxState,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(pp_va) = a.try_arg(4u64) else { return D3DERR_INVALIDCALL }
+    if pp_va == 0u64 || !is_valid_guest_span(pp_va, 8u64) { return D3DERR_INVALIDCALL }
+    let mo = low_u32(a.rcx)
+    let ms = low_u32(a.rdx)
+    let mt = low_u32(a.r8)
+    let me = low_u32(a.r9)
+    // D3DX9 returns `S_OK` without modifying `*ppAnimController` when any capacity is `0`.
+    if mo == 0u32 || ms == 0u32 || mt == 0u32 || me == 0u32 {
+        return S_OK
+    }
+    match alloc_anim_ctrl(mut state, mo, ms, mt, me) {
+        .Ok(hdr) => {
+            let _ = guest_wr_u64(pp_va, hdr)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn take_anim_ctrl(mut state: D3dxState, this_va: u64) -> Option<(u64, AnimCtrlObj)> {
+    let .Some(.AnimCtrl(idx)) = state.ext.ext_objects.lookup(this_va) else { return .None }
+    let i = idx.to_u64()
+    let .Ok(prev) = try state.ext.anim_ctrls.replace(i, .None) else { return .None }
+    match prev {
+        .Some(obj) => .Some((i, move obj))
+        .None => .None
+    }
+}
+
+priv fn transition_eval(trans: u32, u: f64) -> f64 {
+    if u <= 0.0 { return 0.0 }
+    if u >= 1.0 { return 1.0 }
+    if trans == D3DXTRANSITION_EASEINEASEOUT {
+        u * u * (3.0 - 2.0 * u)
+    } else {
+        u
+    }
+}
+
+priv fn transition_integral(trans: u32, u0: f64, u1: f64) -> f64 {
+    if trans == D3DXTRANSITION_EASEINEASEOUT {
+        (u1 * u1 * u1 - 0.5 * u1 * u1 * u1 * u1) - (u0 * u0 * u0 - 0.5 * u0 * u0 * u0 * u0)
+    } else {
+        0.5 * (u1 * u1 - u0 * u0)
+    }
+}
+
+priv fn insert_event_sorted(mut events: Vec<AnimEvent>, ev: AnimEvent) {
+    events.push(ev)
+    let j = events.len() - 1u64
+    while j > 0u64 {
+        let prev = events[j - 1u64]
+        if prev.start_time > ev.start_time || (prev.start_time == ev.start_time && prev.handle > ev.handle) {
+            events[j] = prev
+            j -= 1u64
+        } else {
+            break
+        }
+    }
+    events[j] = ev
+}
+
+priv fn ctrl_push_event(
+    mut obj: AnimCtrlObj,
+    ev_type: u32,
+    track: u32,
+    start_time: f64,
+    duration: f64,
+    transition: u32,
+    target_val: f64,
+    target_enable: bool,
+) -> u32 {
+    if obj.events.len() >= obj.max_events.to_u64() { return 0u32 }
+    if !std.f64.is_finite(start_time) || !std.f64.is_finite(duration) || duration < 0.0 || !std.f64.is_finite(target_val) {
+        return 0u32
+    }
+    if transition > D3DXTRANSITION_EASEINEASEOUT { return 0u32 }
+    let handle = obj.next_event_handle
+    if handle == 0u32 { return 0u32 }
+    obj.next_event_handle = handle + 1u32
+    let ev = AnimEvent {
+        handle
+        ev_type
+        track
+        start_time
+        duration
+        transition
+        started: false
+        from_val: 0.0
+        target_val
+        target_enable
+    }
+    insert_event_sorted(mut obj.events, ev)
+    handle
+}
+
+priv fn ctrl_register_output(
+    mut obj: AnimCtrlObj,
+    name_va: u64,
+    matrix_va: u64,
+    scale_va: u64,
+    rot_va: u64,
+    trans_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0u64 { return D3DERR_INVALIDCALL }
+    let .Some(name) = guest_read_raw_cstr(name_va, MAX_PATH_UNITS) else { return D3DERR_INVALIDCALL }
+    for i in 0u64..obj.outputs.len() {
+        if bytes_equal(obj.outputs[i].name.view_of(), name.view_of()) {
+            obj.outputs[i].matrix_va = matrix_va
+            obj.outputs[i].scale_va = scale_va
+            obj.outputs[i].rot_va = rot_va
+            obj.outputs[i].trans_va = trans_va
+            return S_OK
+        }
+    }
+    if obj.outputs.len() >= obj.max_outputs.to_u64() { return E_OUTOFMEMORY }
+    obj.outputs.push(AnimOutput { name: move name, matrix_va, scale_va, rot_va, trans_va })
+    S_OK
+}
+
+/// `D3DXFrameRegisterNamedMatrices(pFrameRoot, pAnimController) -> HRESULT`.
+priv fn d3dx_frame_register_named_matrices(
+    mut state: D3dxState,
+    root_va: u64,
+    ctrl_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if root_va == 0u64 || ctrl_va == 0u64 { return S_OK }
+    let .Some((ci, obj)) = take_anim_ctrl(mut state, ctrl_va) else { return E_NOTIMPL }
+    let stack: Vec<u64> = [root_va]
+    let visited: Set<u64> = Set.new()
+    let hr = S_OK
+    while stack.len() > 0u64 && visited.len() < MAX_FRAME_NODES {
+        let .Ok(cur) = try stack.pop() else { break }
+        if cur == 0u64 || !visited.insert(cur) { continue }
+        if guest_rd_u64(cur + FRAME_OFF_NAME) is .Some(n_va) && n_va != 0u64 {
+            let r = ctrl_register_output(mut obj, n_va, cur + 8u64, 0u64, 0u64, 0u64)
+            if r != S_OK { hr = r; break }
+        }
+        if guest_rd_u64(cur + FRAME_OFF_SIBLING) is .Some(sib) && sib != 0u64 { stack.push(sib) }
+        if guest_rd_u64(cur + FRAME_OFF_FIRST_CHILD) is .Some(ch) && ch != 0u64 { stack.push(ch) }
+    }
+    let _ = (try state.ext.anim_ctrls.replace(ci, .Some(move obj))).is_ok()
+    hr
+}
+
+priv fn ctrl_push_breakpoint(mut pts: Vec<f64>, v: f64, lo: f64, hi: f64) {
+    if v <= lo || v >= hi { return }
+    for i in 0u64..pts.len() {
+        if pts[i] == v { return }
+    }
+    pts.push(v)
+}
+
+priv fn ctrl_sort_f64(mut pts: Vec<f64>) {
+    for i in 1u64..pts.len() {
+        let k = pts[i]
+        let j = i
+        while j > 0u64 && pts[j - 1u64] > k {
+            pts[j] = pts[j - 1u64]
+            j -= 1u64
+        }
+        pts[j] = k
+    }
+}
+
+priv fn ctrl_blend_outputs(state: D3dxState, obj: AnimCtrlObj) needs { port_guest_mem.GuestMemSys } {
+    for oi in 0u64..obj.outputs.len() {
+        let out = obj.outputs[oi]
+        let low_w = 0.0f32
+        let high_w = 0.0f32
+        for ti in 0u64..obj.tracks.len() {
+            let tr = obj.tracks[ti]
+            if !tr.enable || tr.anim_set_va == 0u64 || tr.weight <= 0.0f32 { continue }
+            if keyanim_eval_output(state, tr.anim_set_va, tr.position, out.name.view_of()).is_none() { continue }
+            if tr.priority == D3DXPRIORITY_HIGH { high_w += tr.weight } else { low_w += tr.weight }
+        }
+        if low_w <= 0.0f32 && high_w <= 0.0f32 { continue }
+        let pb = obj.priority_blend
+        let low_scale = if low_w > 0.0f32 && high_w > 0.0f32 { (1.0f32 - pb) / low_w } else if low_w > 0.0f32 { 1.0f32 / low_w } else { 0.0f32 }
+        let high_scale = if low_w > 0.0f32 && high_w > 0.0f32 { pb / high_w } else if high_w > 0.0f32 { 1.0f32 / high_w } else { 0.0f32 }
+        let sx = 0.0f32; let sy = 0.0f32; let sz = 0.0f32
+        let tx = 0.0f32; let ty = 0.0f32; let tz = 0.0f32
+        let rx = 0.0f32; let ry = 0.0f32; let rz = 0.0f32; let rw = 0.0f32
+        let has_q = false
+        for ti in 0u64..obj.tracks.len() {
+            let tr = obj.tracks[ti]
+            if !tr.enable || tr.anim_set_va == 0u64 || tr.weight <= 0.0f32 { continue }
+            let .Some((s, q, t)) = keyanim_eval_output(state, tr.anim_set_va, tr.position, out.name.view_of()) else { continue }
+            let w = tr.weight * (if tr.priority == D3DXPRIORITY_HIGH { high_scale } else { low_scale })
+            sx += w * s.x; sy += w * s.y; sz += w * s.z
+            tx += w * t.x; ty += w * t.y; tz += w * t.z
+            let sign = if has_q && (rx * q.x + ry * q.y + rz * q.z + rw * q.w) < 0.0f32 { -1.0f32 } else { 1.0f32 }
+            rx += w * sign * q.x; ry += w * sign * q.y; rz += w * sign * q.z; rw += w * sign * q.w
+            has_q = true
+        }
+        let fs = Vec3 { x: sx, y: sy, z: sz }
+        let fq = quat_normalize(Vec4 { x: rx, y: ry, z: rz, w: rw })
+        let ft = Vec3 { x: tx, y: ty, z: tz }
+        if out.matrix_va != 0u64 {
+            let m = mat4_mul(mat4_mul(mat4_scaling(fs.x, fs.y, fs.z), mat4_rotation_quat(fq)), mat4_translation(ft.x, ft.y, ft.z))
+            let _ = guest_write_mat4(out.matrix_va, m)
+        }
+        if out.scale_va != 0u64 { let _ = guest_write_vec3(out.scale_va, fs) }
+        if out.rot_va != 0u64 { let _ = guest_write_vec4(out.rot_va, fq) }
+        if out.trans_va != 0u64 { let _ = guest_write_vec3(out.trans_va, ft) }
+    }
+}
+
+priv fn ctrl_advance_time(
+    state: D3dxState,
+    mut obj: AnimCtrlObj,
+    dt: f64,
+    cb_handler_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !std.f64.is_finite(dt) || dt < 0.0 { return D3DERR_INVALIDCALL }
+    let t0 = obj.time
+    let t1 = t0 + dt
+    let sim_tracks: Vec<AnimTrack> = Vec.with_capacity(obj.tracks.len())
+    for ti in 0u64..obj.tracks.len() { sim_tracks.push(obj.tracks[ti]) }
+    let sim_events: Vec<AnimEvent> = Vec.with_capacity(obj.events.len())
+    for ei in 0u64..obj.events.len() { sim_events.push(obj.events[ei]) }
+    let sim_pb = obj.priority_blend
+
+    let pts: Vec<f64> = [t0, t1]
+    for ei in 0u64..sim_events.len() {
+        let ev = sim_events[ei]
+        ctrl_push_breakpoint(mut pts, ev.start_time, t0, t1)
+        ctrl_push_breakpoint(mut pts, ev.start_time + ev.duration, t0, t1)
+    }
+    ctrl_sort_f64(mut pts)
+
+    for si in 0u64..(pts.len() - 1u64) {
+        let a = pts[si]
+        let b = pts[si + 1u64]
+        let seg_dt = b - a
+        for ei in 0u64..sim_events.len() {
+            let ev = sim_events[ei]
+            if ev.start_time <= a && !ev.started {
+                let ti = ev.track.to_u64()
+                if ev.ev_type == D3DXEVENT_TRACKSPEED && ti < sim_tracks.len() {
+                    ev.from_val = sim_tracks[ti].speed.to_f64()
+                    if ev.duration == 0.0 { sim_tracks[ti].speed = ev.target_val.to_f32() }
+                } else if ev.ev_type == D3DXEVENT_TRACKWEIGHT && ti < sim_tracks.len() {
+                    ev.from_val = sim_tracks[ti].weight.to_f64()
+                    if ev.duration == 0.0 { sim_tracks[ti].weight = ev.target_val.to_f32() }
+                } else if ev.ev_type == D3DXEVENT_TRACKPOSITION && ti < sim_tracks.len() {
+                    sim_tracks[ti].position = ev.target_val
+                } else if ev.ev_type == D3DXEVENT_TRACKENABLE && ti < sim_tracks.len() {
+                    sim_tracks[ti].enable = ev.target_enable
+                } else if ev.ev_type == D3DXEVENT_PRIORITYBLEND {
+                    ev.from_val = sim_pb.to_f64()
+                    if ev.duration == 0.0 { sim_pb = ev.target_val.to_f32() }
+                }
+                ev.started = true
+                sim_events[ei] = ev
+            }
+        }
+        for ti in 0u64..sim_tracks.len() {
+            if !sim_tracks[ti].enable { continue }
+            let old_pos = sim_tracks[ti].position
+            let speed_ev_idx = sim_events.len()
+            for ei in 0u64..sim_events.len() {
+                let ev = sim_events[ei]
+                if ev.ev_type == D3DXEVENT_TRACKSPEED && ev.track == ti.to_u32()
+                    && ev.duration > 0.0 && ev.start_time <= a && (ev.start_time + ev.duration) > a
+                {
+                    speed_ev_idx = ei
+                }
+            }
+            let dpos = if speed_ev_idx < sim_events.len() {
+                let ev = sim_events[speed_ev_idx]
+                let u0 = (a - ev.start_time) / ev.duration
+                let u1 = (b - ev.start_time) / ev.duration
+                ev.from_val * seg_dt + (ev.target_val - ev.from_val) * ev.duration * transition_integral(ev.transition, u0, u1)
+            } else {
+                sim_tracks[ti].speed.to_f64() * seg_dt
+            }
+            let new_pos = old_pos + dpos
+            if cb_handler_va != 0u64 && sim_tracks[ti].anim_set_va != 0u64 {
+                if keyanim_has_callback_between(state, sim_tracks[ti].anim_set_va, old_pos, new_pos) {
+                    return E_NOTIMPL
+                }
+            }
+            sim_tracks[ti].position = new_pos
+        }
+        for ei in 0u64..sim_events.len() {
+            let ev = sim_events[ei]
+            if !ev.started || ev.duration <= 0.0 { continue }
+            let u = (b - ev.start_time) / ev.duration
+            let f = transition_eval(ev.transition, u)
+            let val = ev.from_val + (ev.target_val - ev.from_val) * f
+            let ti = ev.track.to_u64()
+            if ev.ev_type == D3DXEVENT_TRACKSPEED && ti < sim_tracks.len() {
+                sim_tracks[ti].speed = val.to_f32()
+            } else if ev.ev_type == D3DXEVENT_TRACKWEIGHT && ti < sim_tracks.len() {
+                sim_tracks[ti].weight = val.to_f32()
+            } else if ev.ev_type == D3DXEVENT_PRIORITYBLEND {
+                sim_pb = val.to_f32()
+            }
+        }
+    }
+    let kept: Vec<AnimEvent> = Vec.with_capacity(sim_events.len())
+    for ei in 0u64..sim_events.len() {
+        if (sim_events[ei].start_time + sim_events[ei].duration) > t1 {
+            kept.push(sim_events[ei])
+        }
+    }
+    obj.time = t1
+    obj.priority_blend = sim_pb
+    obj.tracks = move sim_tracks
+    obj.events = move kept
+    ctrl_blend_outputs(state, obj)
+    S_OK
+}
+
+priv fn dispatch_anim_ctrl_events(mut obj: AnimCtrlObj, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        27u64 | 28u64 => {
+            let track = low_u32(a.rdx)
+            if track.to_u64() >= obj.tracks.len() { return DispatchResult.ok_u64(0u64) }
+            let val = std.f32.from_bits(low_u32(a.xmm2)).to_f64()
+            let start = std.f64.from_bits(a.xmm3)
+            let dur = std.f64.from_bits(a.try_arg(4u64) ?? 0u64)
+            let trans = low_u32(a.try_arg(5u64) ?? 0u64)
+            let ty = if slot == 27u64 { D3DXEVENT_TRACKSPEED } else { D3DXEVENT_TRACKWEIGHT }
+            DispatchResult.ok_u64(ctrl_push_event(mut obj, ty, track, start, dur, trans, val, false).to_u64())
+        }
+        29u64 => {
+            let track = low_u32(a.rdx)
+            if track.to_u64() >= obj.tracks.len() { return DispatchResult.ok_u64(0u64) }
+            let pos = std.f64.from_bits(a.xmm2)
+            let start = std.f64.from_bits(a.xmm3)
+            DispatchResult.ok_u64(ctrl_push_event(mut obj, D3DXEVENT_TRACKPOSITION, track, start, 0.0, 0u32, pos, false).to_u64())
+        }
+        30u64 => {
+            let track = low_u32(a.rdx)
+            if track.to_u64() >= obj.tracks.len() { return DispatchResult.ok_u64(0u64) }
+            let en = low_u32(a.r8) != 0u32
+            let start = std.f64.from_bits(a.xmm3)
+            DispatchResult.ok_u64(ctrl_push_event(mut obj, D3DXEVENT_TRACKENABLE, track, start, 0.0, 0u32, 0.0, en).to_u64())
+        }
+        31u64 => {
+            let val = std.f32.from_bits(low_u32(a.xmm1)).to_f64()
+            let start = std.f64.from_bits(a.xmm2)
+            let dur = std.f64.from_bits(a.xmm3)
+            let trans = low_u32(a.try_arg(4u64) ?? 0u64)
+            DispatchResult.ok_u64(ctrl_push_event(mut obj, D3DXEVENT_PRIORITYBLEND, 0u32, start, dur, trans, val, false).to_u64())
+        }
+        32u64 => {
+            let h = low_u32(a.rdx)
+            for ei in 0u64..obj.events.len() {
+                if obj.events[ei].handle == h {
+                    let _ = (try obj.events.remove(ei)).is_ok()
+                    return DispatchResult.ok_hr(S_OK)
+                }
+            }
+            DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+        }
+        33u64 => {
+            let track = low_u32(a.rdx)
+            if track.to_u64() >= obj.tracks.len() { return DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            let kept: Vec<AnimEvent> = Vec.new()
+            for ei in 0u64..obj.events.len() {
+                if obj.events[ei].ev_type == D3DXEVENT_PRIORITYBLEND || obj.events[ei].track != track {
+                    kept.push(obj.events[ei])
+                }
+            }
+            obj.events = move kept
+            DispatchResult.ok_hr(S_OK)
+        }
+        34u64 => {
+            let kept: Vec<AnimEvent> = Vec.new()
+            for ei in 0u64..obj.events.len() {
+                if obj.events[ei].ev_type != D3DXEVENT_PRIORITYBLEND { kept.push(obj.events[ei]) }
+            }
+            obj.events = move kept
+            DispatchResult.ok_hr(S_OK)
+        }
+        35u64 => {
+            let track = low_u32(a.rdx)
+            let ty = low_u32(a.r8)
+            let found = 0u32
+            for ei in 0u64..obj.events.len() {
+                let ev = obj.events[ei]
+                if ev.ev_type == ty && ev.track == track && ev.start_time <= obj.time && (ev.start_time + ev.duration) > obj.time {
+                    found = ev.handle
+                }
+            }
+            DispatchResult.ok_u64(found.to_u64())
+        }
+        36u64 => {
+            let found = 0u32
+            for ei in 0u64..obj.events.len() {
+                let ev = obj.events[ei]
+                if ev.ev_type == D3DXEVENT_PRIORITYBLEND && ev.start_time <= obj.time && (ev.start_time + ev.duration) > obj.time {
+                    found = ev.handle
+                }
+            }
+            DispatchResult.ok_u64(found.to_u64())
+        }
+        37u64 => {
+            let track = low_u32(a.rdx)
+            let after = low_u32(a.r8)
+            let seen_after = after == 0u32
+            for ei in 0u64..obj.events.len() {
+                let ev = obj.events[ei]
+                if ev.ev_type == D3DXEVENT_PRIORITYBLEND || ev.track != track { continue }
+                if !seen_after {
+                    if ev.handle == after { seen_after = true }
+                    continue
+                }
+                if ev.start_time > obj.time || (after == 0u32 && ev.start_time >= obj.time) {
+                    return DispatchResult.ok_u64(ev.handle.to_u64())
+                }
+            }
+            DispatchResult.ok_u64(0u64)
+        }
+        38u64 => {
+            let after = low_u32(a.rdx)
+            let seen_after = after == 0u32
+            for ei in 0u64..obj.events.len() {
+                let ev = obj.events[ei]
+                if ev.ev_type != D3DXEVENT_PRIORITYBLEND { continue }
+                if !seen_after {
+                    if ev.handle == after { seen_after = true }
+                    continue
+                }
+                if ev.start_time >= obj.time { return DispatchResult.ok_u64(ev.handle.to_u64()) }
+            }
+            DispatchResult.ok_u64(0u64)
+        }
+        39u64 => {
+            let h = low_u32(a.rdx)
+            for ei in 0u64..obj.events.len() {
+                if obj.events[ei].handle == h { return DispatchResult.ok_hr(S_OK) }
+            }
+            DispatchResult.ok_hr(E_FAIL)
+        }
+        40u64 => {
+            let h = low_u32(a.rdx)
+            let desc_va = a.r8
+            if desc_va == 0u64 || !is_valid_guest_span(desc_va, 40u64) { return DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            for ei in 0u64..obj.events.len() {
+                let ev = obj.events[ei]
+                if ev.handle != h { continue }
+                let raw: [u8; 40] = [0u8; 40]
+                std.bytes.store_u32_le_slice(mut raw, 0u64, ev.ev_type)
+                std.bytes.store_u32_le_slice(mut raw, 4u64, ev.track)
+                std.bytes.store_u64_le_slice(mut raw, 8u64, std.f64.to_bits(ev.start_time))
+                std.bytes.store_u64_le_slice(mut raw, 16u64, std.f64.to_bits(ev.duration))
+                std.bytes.store_u32_le_slice(mut raw, 24u64, ev.transition)
+                if ev.ev_type == D3DXEVENT_TRACKPOSITION {
+                    std.bytes.store_u64_le_slice(mut raw, 32u64, std.f64.to_bits(ev.target_val))
+                } else if ev.ev_type == D3DXEVENT_TRACKENABLE {
+                    std.bytes.store_u32_le_slice(mut raw, 32u64, if ev.target_enable { 1u32 } else { 0u32 })
+                } else {
+                    std.bytes.store_u32_le_slice(mut raw, 32u64, std.f32.to_bits(ev.target_val.to_f32()))
+                }
+                port_guest_mem.GuestMemSys.write_from(desc_va, raw, 40u64)
+                return DispatchResult.ok_hr(S_OK)
+            }
+            DispatchResult.ok_hr(E_FAIL)
+        }
+        _ => DispatchResult.ok_hr(E_NOTIMPL)
+    }
+}
+
+priv fn ctrl_clone(mut state: D3dxState, obj: AnimCtrlObj, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let mo = low_u32(a.rdx)
+    let ms = low_u32(a.r8)
+    let mt = low_u32(a.r9)
+    let .Some(me_u) = a.try_arg(4u64) else { return D3DERR_INVALIDCALL }
+    let .Some(pp_va) = a.try_arg(5u64) else { return D3DERR_INVALIDCALL }
+    let me = low_u32(me_u)
+    if pp_va == 0u64 || !is_valid_guest_span(pp_va, 8u64) || mo == 0u32 || ms == 0u32 || mt == 0u32 || me == 0u32 {
+        return D3DERR_INVALIDCALL
+    }
+    let .Ok(hdr) = alloc_anim_ctrl(mut state, mo, ms, mt, me) else { return E_OUTOFMEMORY }
+    let .Some((ci, cloned)) = take_anim_ctrl(mut state, hdr) else { return E_FAIL }
+    cloned.time = obj.time
+    cloned.priority_blend = obj.priority_blend
+    cloned.next_event_handle = obj.next_event_handle
+    let n_out = std.num.min(obj.outputs.len(), mo.to_u64())
+    for oi in 0u64..n_out {
+        let o = obj.outputs[oi]
+        cloned.outputs.push(AnimOutput { name: slice_to_vec(o.name.view_of()), matrix_va: o.matrix_va, scale_va: o.scale_va, rot_va: o.rot_va, trans_va: o.trans_va })
+    }
+    let n_sets = std.num.min(obj.anim_sets.len(), ms.to_u64())
+    for si in 0u64..n_sets {
+        let sv = obj.anim_sets[si]
+        keyanim_add_ref(mut state, sv)
+        cloned.anim_sets.push(sv)
+    }
+    let n_tr = std.num.min(obj.tracks.len(), mt.to_u64())
+    for ti in 0u64..n_tr {
+        let tr = obj.tracks[ti]
+        if tr.anim_set_va != 0u64 { keyanim_add_ref(mut state, tr.anim_set_va) }
+        cloned.tracks[ti] = tr
+    }
+    let n_ev = std.num.min(obj.events.len(), me.to_u64())
+    for ei in 0u64..n_ev { cloned.events.push(obj.events[ei]) }
+    let _ = (try state.ext.anim_ctrls.replace(ci, .Some(move cloned))).is_ok()
+    let _ = guest_wr_u64(pp_va, hdr)
+    S_OK
+}
+
+priv fn dispatch_anim_ctrl_slot(
+    mut state: D3dxState,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let this_va = a.rcx
+    let .Some((i, obj)) = take_anim_ctrl(mut state, this_va) else {
+        return match slot {
+            1u64 | 2u64 | 3u64 | 4u64 | 5u64 | 6u64 | 10u64 | 27u64 | 28u64 | 29u64 | 30u64 | 31u64 | 35u64 | 36u64 | 37u64 | 38u64 => DispatchResult.ok_u64(0u64)
+            15u64 => DispatchResult.ok_f64(0.0)
+            26u64 => DispatchResult.ok_f32(0.0f32)
+            _ => DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+        }
+    }
+    if slot == 2u64 {
+        if obj.refcount > 1u32 {
+            obj.refcount -= 1u32
+            let rem = obj.refcount.to_u64()
+            let _ = (try state.ext.anim_ctrls.replace(i, .Some(move obj))).is_ok()
+            return DispatchResult.ok_u64(rem)
+        }
+        for si in 0u64..obj.anim_sets.len() { keyanim_release(mut state, obj.anim_sets[si]) }
+        for ti in 0u64..obj.tracks.len() {
+            if obj.tracks[ti].anim_set_va != 0u64 { keyanim_release(mut state, obj.tracks[ti].anim_set_va) }
+        }
+        let _ = state.ext.ext_objects.remove(obj.header_va)
+        poison_and_free_header(mut state, obj.header_va)
+        return DispatchResult.ok_u64(0u64)
+    }
+    if slot >= 27u64 && slot <= 40u64 {
+        let res = dispatch_anim_ctrl_events(mut obj, slot, a)
+        let _ = (try state.ext.anim_ctrls.replace(i, .Some(move obj))).is_ok()
+        return res
+    }
+    let res = match slot {
+        0u64 => {
+            if !init_req_out_ptr(a.r8) { DispatchResult.ok_hr(E_POINTER) }
+            else if guest_read_guid(a.rdx) is .Some(iid) {
+                if iid == IID_IUnknown || iid == IID_ID3DXAnimationController {
+                    if guest_wr_u64(a.r8, this_va) {
+                        if obj.refcount < std.u32.MAX { obj.refcount += 1u32 }
+                        DispatchResult.ok_hr(S_OK)
+                    } else { DispatchResult.ok_hr(E_POINTER) }
+                } else { DispatchResult.ok_hr(E_NOINTERFACE) }
+            } else { DispatchResult.ok_hr(E_POINTER) }
+        }
+        1u64 => { if obj.refcount < std.u32.MAX { obj.refcount += 1u32 }; DispatchResult.ok_u64(obj.refcount.to_u64()) }
+        3u64 => DispatchResult.ok_u64(obj.max_outputs.to_u64())
+        4u64 => DispatchResult.ok_u64(obj.max_sets.to_u64())
+        5u64 => DispatchResult.ok_u64(obj.max_tracks.to_u64())
+        6u64 => DispatchResult.ok_u64(obj.max_events.to_u64())
+        7u64 => DispatchResult.ok_hr(ctrl_register_output(mut obj, a.rdx, a.r8, a.r9, a.try_arg(4u64) ?? 0u64, a.try_arg(5u64) ?? 0u64))
+        8u64 => {
+            let sv = a.rdx
+            if sv == 0u64 { DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            else if !keyanim_is_live(state, sv) { DispatchResult.ok_hr(E_NOTIMPL) }
+            else if obj.anim_sets.contains(sv) { DispatchResult.ok_hr(S_OK) }
+            else if obj.anim_sets.len() >= obj.max_sets.to_u64() { DispatchResult.ok_hr(E_OUTOFMEMORY) }
+            else {
+                keyanim_add_ref(mut state, sv)
+                obj.anim_sets.push(sv)
+                DispatchResult.ok_hr(S_OK)
+            }
+        }
+        9u64 => {
+            let sv = a.rdx
+            let hr = D3DERR_INVALIDCALL
+            for si in 0u64..obj.anim_sets.len() {
+                if obj.anim_sets[si] == sv {
+                    let _ = (try obj.anim_sets.remove(si)).is_ok()
+                    keyanim_release(mut state, sv)
+                    hr = S_OK
+                    break
+                }
+            }
+            DispatchResult.ok_hr(hr)
+        }
+        10u64 => DispatchResult.ok_u64(obj.anim_sets.len())
+        11u64 => {
+            let idx = low_u32(a.rdx).to_u64()
+            if idx >= obj.anim_sets.len() || a.r8 == 0u64 { DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            else {
+                let sv = obj.anim_sets[idx]
+                keyanim_add_ref(mut state, sv)
+                let _ = guest_wr_u64(a.r8, sv)
+                DispatchResult.ok_hr(S_OK)
+            }
+        }
+        12u64 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 { DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            else if guest_read_raw_cstr(a.rdx, MAX_PATH_UNITS) is .Some(want) {
+                let hr = D3DERR_INVALIDCALL
+                for si in 0u64..obj.anim_sets.len() {
+                    let sv = obj.anim_sets[si]
+                    if keyanim_matches_name(state, sv, want.view_of()) {
+                        keyanim_add_ref(mut state, sv)
+                        let _ = guest_wr_u64(a.r8, sv)
+                        hr = S_OK
+                        break
+                    }
+                }
+                DispatchResult.ok_hr(hr)
+            } else { DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+        }
+        13u64 => DispatchResult.ok_hr(ctrl_advance_time(state, mut obj, std.f64.from_bits(a.xmm1), a.r8))
+        14u64 => {
+            let shift = obj.time
+            for ev in mut obj.events { ev.start_time -= shift }
+            obj.time = 0.0
+            DispatchResult.ok_hr(S_OK)
+        }
+        15u64 => DispatchResult.ok_f64(obj.time)
+        16u64 => {
+            let ti = low_u32(a.rdx).to_u64()
+            let sv = a.r8
+            if ti >= obj.tracks.len() { DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            else if sv != 0u64 && !keyanim_is_live(state, sv) { DispatchResult.ok_hr(E_NOTIMPL) }
+            else {
+                let prev = obj.tracks[ti].anim_set_va
+                if sv != 0u64 { keyanim_add_ref(mut state, sv) }
+                if prev != 0u64 { keyanim_release(mut state, prev) }
+                obj.tracks[ti].anim_set_va = sv
+                DispatchResult.ok_hr(S_OK)
+            }
+        }
+        17u64 => {
+            let ti = low_u32(a.rdx).to_u64()
+            if ti >= obj.tracks.len() || a.r8 == 0u64 { DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            else {
+                let sv = obj.tracks[ti].anim_set_va
+                if sv != 0u64 { keyanim_add_ref(mut state, sv) }
+                let _ = guest_wr_u64(a.r8, sv)
+                DispatchResult.ok_hr(S_OK)
+            }
+        }
+        18u64 => {
+            let ti = low_u32(a.rdx).to_u64()
+            let p = low_u32(a.r8)
+            if ti >= obj.tracks.len() || p > D3DXPRIORITY_HIGH { DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            else { obj.tracks[ti].priority = p; DispatchResult.ok_hr(S_OK) }
+        }
+        19u64 => {
+            let ti = low_u32(a.rdx).to_u64()
+            let s = std.f32.from_bits(low_u32(a.xmm2))
+            if ti >= obj.tracks.len() || !std.f32.is_finite(s) { DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            else { obj.tracks[ti].speed = s; DispatchResult.ok_hr(S_OK) }
+        }
+        20u64 => {
+            let ti = low_u32(a.rdx).to_u64()
+            let w = std.f32.from_bits(low_u32(a.xmm2))
+            if ti >= obj.tracks.len() || !std.f32.is_finite(w) { DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            else { obj.tracks[ti].weight = w; DispatchResult.ok_hr(S_OK) }
+        }
+        21u64 => {
+            let ti = low_u32(a.rdx).to_u64()
+            let p = std.f64.from_bits(a.xmm2)
+            if ti >= obj.tracks.len() || !std.f64.is_finite(p) { DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            else { obj.tracks[ti].position = p; DispatchResult.ok_hr(S_OK) }
+        }
+        22u64 => {
+            let ti = low_u32(a.rdx).to_u64()
+            if ti >= obj.tracks.len() { DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            else { obj.tracks[ti].enable = low_u32(a.r8) != 0u32; DispatchResult.ok_hr(S_OK) }
+        }
+        23u64 => {
+            let ti = low_u32(a.rdx).to_u64()
+            if ti >= obj.tracks.len() || a.r8 == 0u64 || !is_valid_guest_span(a.r8, 32u64) {
+                DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            } else {
+                let raw: [u8; 32] = [0u8; 32]
+                port_guest_mem.GuestMemSys.read_into(a.r8, mut raw, 32u64)
+                let prio = std.bytes.load_u32_le(raw, 0u64)
+                let weight = std.f32.from_bits(std.bytes.load_u32_le(raw, 4u64))
+                let speed = std.f32.from_bits(std.bytes.load_u32_le(raw, 8u64))
+                let pos = std.f64.from_bits(std.bytes.load_u64_le(raw, 16u64))
+                let en = std.bytes.load_u32_le(raw, 24u64) != 0u32
+                if prio > D3DXPRIORITY_HIGH || !std.f32.is_finite(weight) || !std.f32.is_finite(speed) || !std.f64.is_finite(pos) {
+                    DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+                } else {
+                    obj.tracks[ti].priority = prio
+                    obj.tracks[ti].weight = weight
+                    obj.tracks[ti].speed = speed
+                    obj.tracks[ti].position = pos
+                    obj.tracks[ti].enable = en
+                    DispatchResult.ok_hr(S_OK)
+                }
+            }
+        }
+        24u64 => {
+            let ti = low_u32(a.rdx).to_u64()
+            if ti >= obj.tracks.len() || a.r8 == 0u64 || !is_valid_guest_span(a.r8, 32u64) {
+                DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            } else {
+                let tr = obj.tracks[ti]
+                let raw: [u8; 32] = [0u8; 32]
+                std.bytes.store_u32_le_slice(mut raw, 0u64, tr.priority)
+                std.bytes.store_u32_le_slice(mut raw, 4u64, std.f32.to_bits(tr.weight))
+                std.bytes.store_u32_le_slice(mut raw, 8u64, std.f32.to_bits(tr.speed))
+                std.bytes.store_u64_le_slice(mut raw, 16u64, std.f64.to_bits(tr.position))
+                std.bytes.store_u32_le_slice(mut raw, 24u64, if tr.enable { 1u32 } else { 0u32 })
+                port_guest_mem.GuestMemSys.write_from(a.r8, raw, 32u64)
+                DispatchResult.ok_hr(S_OK)
+            }
+        }
+        25u64 => {
+            let w = std.f32.from_bits(low_u32(a.xmm1))
+            if !std.f32.is_finite(w) || w < 0.0f32 || w > 1.0f32 { DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            else { obj.priority_blend = w; DispatchResult.ok_hr(S_OK) }
+        }
+        26u64 => DispatchResult.ok_f32(obj.priority_blend)
+        41u64 => DispatchResult.ok_hr(ctrl_clone(mut state, obj, a))
+        _ => DispatchResult.ok_hr(E_NOTIMPL)
+    }
+    let _ = (try state.ext.anim_ctrls.replace(i, .Some(move obj))).is_ok()
+    res
+}

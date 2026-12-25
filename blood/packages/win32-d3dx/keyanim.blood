@@ -708,3 +708,72 @@ priv fn dispatch_keyanim_slot(
     let _ = (try state.ext.keyanims.replace(i, .Some(move obj))).is_ok()
     res
 }
+
+priv fn keyanim_is_live(state: D3dxState, va: u64) -> bool {
+    let .Some(.KeyAnim(idx)) = state.ext.ext_objects.lookup(va) else { return false }
+    let i = idx.to_u64()
+    if i >= state.ext.keyanims.len() { return false }
+    match state.ext.keyanims.get_view(i) {
+        .Some(.Some(obj)) => obj.header_va == va
+        _ => false
+    }
+}
+
+priv fn keyanim_add_ref(mut state: D3dxState, va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = dispatch_keyanim_slot(mut state, 1u64, Win64Args.from_host_call(va, 0u64, 0u64, 0u64, 0u64))
+}
+
+priv fn keyanim_release(mut state: D3dxState, va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = dispatch_keyanim_slot(mut state, 2u64, Win64Args.from_host_call(va, 0u64, 0u64, 0u64, 0u64))
+}
+
+priv fn keyanim_matches_name(state: D3dxState, va: u64, want: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(.KeyAnim(idx)) = state.ext.ext_objects.lookup(va) else { return false }
+    let .Some(.Some(obj)) = state.ext.keyanims.get_view(idx.to_u64()) else { return false }
+    if obj.name_va == 0u64 { return want.is_empty() }
+    let .Some(got) = guest_read_raw_cstr(obj.name_va, MAX_PATH_UNITS) else { return false }
+    bytes_equal(got.view_of(), want)
+}
+
+priv fn keyanim_eval_output(
+    state: D3dxState,
+    va: u64,
+    pos: f64,
+    name: [u8],
+) -> Option<(Vec3, Vec4, Vec3)> {
+    let .Some(.KeyAnim(idx)) = state.ext.ext_objects.lookup(va) else { return .None }
+    let .Some(.Some(obj)) = state.ext.keyanims.get_view(idx.to_u64()) else { return .None }
+    for ti in 0u64..obj.tracks.len() {
+        if bytes_equal(obj.tracks[ti].name_bytes.view_of(), name) {
+            let ppos = keyanim_periodic_pos(obj, pos)
+            let tick = (ppos * obj.ticks_per_sec).to_f32()
+            let tr = obj.tracks[ti]
+            let s = eval_vec3_keys(tr.scales.view_of(), tick, Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 })
+            let r = eval_quat_keys(tr.rotations.view_of(), tick)
+            let t = eval_vec3_keys(tr.translations.view_of(), tick, Vec3.default())
+            return .Some((s, r, t))
+        }
+    }
+    .None
+}
+
+priv fn keyanim_has_callback_between(state: D3dxState, va: u64, pos0: f64, pos1: f64) -> bool {
+    let .Some(.KeyAnim(idx)) = state.ext.ext_objects.lookup(va) else { return false }
+    let .Some(.Some(obj)) = state.ext.keyanims.get_view(idx.to_u64()) else { return false }
+    if obj.callbacks.is_empty() || obj.ticks_per_sec <= 0.0 || pos1 < pos0 { return false }
+    let period = keyanim_period(obj)
+    let cbv = obj.callbacks.view_of()
+    for i in 0u64..cbv.len() {
+        let base = cbv[i].time.to_f64() / obj.ticks_per_sec
+        if obj.playback == D3DXPLAY_LOOP && period > 0.0 {
+            let cyc = std.f64.floor((pos0 - base) / period)
+            for d in -1i64..=2i64 {
+                let c = base + (cyc + d.to_f64()) * period
+                if c >= pos0 && c <= pos1 { return true }
+            }
+        } else if base >= pos0 && base <= pos1 {
+            return true
+        }
+    }
+    false
+}

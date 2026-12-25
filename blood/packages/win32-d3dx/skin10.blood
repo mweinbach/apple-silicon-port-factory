@@ -105,18 +105,24 @@ priv fn skin10_remap_vertices(
             map.push(old_v)
         }
     }
+    let old_nv = obj.num_vertices.to_u64()
+    let old_to_new: Vec<Vec<u32>> = Vec.with_capacity(old_nv)
+    for _ in 0u64..old_nv {
+        old_to_new.push(Vec.new())
+    }
+    for nv in 0u64..nc {
+        old_to_new[map[nv].to_u64()].push(nv.to_u32())
+    }
     let nb = obj.bones.len()
     let new_bones: Vec<Skin10Bone> = Vec.with_capacity(nb)
     for b in 0u64..nb {
-        let lookup: Map<u32, f32> = Map.new()
         let old_inf = obj.bones[b].influences.view_of()
-        for k in 0u64..old_inf.len() {
-            lookup.insert(old_inf[k].vertex, old_inf[k].weight)
-        }
         let rebuilt: Vec<Skin10Influence> = Vec.new()
-        for nv in 0u64..nc {
-            if lookup.lookup(map[nv]) is .Some(w) {
-                rebuilt.push(Skin10Influence { vertex: nv.to_u32(), weight: w })
+        for k in 0u64..old_inf.len() {
+            let entry = old_inf[k]
+            let targets = old_to_new[entry.vertex.to_u64()].view_of()
+            for ti in 0u64..targets.len() {
+                rebuilt.push(Skin10Influence { vertex: targets[ti], weight: entry.weight })
             }
         }
         new_bones.push(Skin10Bone { influences: move rebuilt })

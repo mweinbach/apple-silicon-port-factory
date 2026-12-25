@@ -1,0 +1,390 @@
+/// Clean-room MIT/Apache-2.0 D3DX9 vertex-declaration conversion
+/// (`D3DXDeclaratorFromFVF`, `D3DXFVFFromDeclarator`, `D3DXGenerateOutputDecl`)
+/// and patch tessellation sizing (`D3DXRectPatchSize`, `D3DXTriPatchSize`).
+namespace win32_d3dx
+
+priv const D3DFVF_LASTBETA_UBYTE4: u32 = 0x1000
+priv const D3DFVF_LASTBETA_D3DCOLOR: u32 = 0x8000
+
+priv const D3DDECLTYPE_FLOAT1: u8 = 0
+priv const D3DDECLTYPE_FLOAT2: u8 = 1
+priv const D3DDECLTYPE_FLOAT3: u8 = 2
+priv const D3DDECLTYPE_FLOAT4: u8 = 3
+priv const D3DDECLTYPE_D3DCOLOR: u8 = 4
+priv const D3DDECLTYPE_UBYTE4: u8 = 5
+priv const D3DDECLTYPE_UNUSED: u8 = 17
+
+priv const D3DDECLMETHOD_DEFAULT: u8 = 0
+priv const D3DDECLMETHOD_PARTIALU: u8 = 1
+priv const D3DDECLMETHOD_PARTIALV: u8 = 2
+priv const D3DDECLMETHOD_CROSSUV: u8 = 3
+priv const D3DDECLMETHOD_UV: u8 = 4
+priv const D3DDECLMETHOD_LOOKUP: u8 = 5
+priv const D3DDECLMETHOD_LOOKUPPRESAMPLED: u8 = 6
+
+priv const D3DDECLUSAGE_POSITION: u8 = 0
+priv const D3DDECLUSAGE_BLENDWEIGHT: u8 = 1
+priv const D3DDECLUSAGE_BLENDINDICES: u8 = 2
+priv const D3DDECLUSAGE_NORMAL: u8 = 3
+priv const D3DDECLUSAGE_PSIZE: u8 = 4
+priv const D3DDECLUSAGE_TEXCOORD: u8 = 5
+priv const D3DDECLUSAGE_POSITIONT: u8 = 9
+priv const D3DDECLUSAGE_COLOR: u8 = 10
+
+priv const MAX_FVF_DECL_SIZE: u64 = 65
+priv const MAX_PATCH_SEGS: u64 = 1024
+
+@derive(Copy, Eq)
+priv struct VertexElem9 {
+    stream: u16
+    offset: u16
+    ty: u8
+    method: u8
+    usage: u8
+    usage_index: u8
+}
+
+priv fn vertex_elem_end() -> VertexElem9 {
+    VertexElem9 { stream: 0x00FFu16, offset: 0u16, ty: D3DDECLTYPE_UNUSED, method: 0u8, usage: 0u8, usage_index: 0u8 }
+}
+
+priv fn read_decl9(decl_va: u64) -> Option<Vec<VertexElem9>> needs { port_guest_mem.GuestMemSys } {
+    if decl_va == 0u64 { return .None }
+    let out: Vec<VertexElem9> = Vec.new()
+    for i in 0u64..MAX_FVF_DECL_SIZE {
+        let va = checked_add64(decl_va, i * 8u64)?
+        if !is_valid_guest_span(va, 8u64) { return .None }
+        let e = VertexElem9 {
+            stream: port_guest_mem.GuestMemSys.rd_u16(va)
+            offset: port_guest_mem.GuestMemSys.rd_u16(va + 2u64)
+            ty: port_guest_mem.GuestMemSys.rd_u8(va + 4u64)
+            method: port_guest_mem.GuestMemSys.rd_u8(va + 5u64)
+            usage: port_guest_mem.GuestMemSys.rd_u8(va + 6u64)
+            usage_index: port_guest_mem.GuestMemSys.rd_u8(va + 7u64)
+        }
+        if e.stream == 0x00FFu16 {
+            return .Some(move out)
+        }
+        out.push(e)
+    }
+    .None
+}
+
+priv fn write_decl9(decl_va: u64, elems: [VertexElem9]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if decl_va == 0u64 || elems.len() > MAX_D3DDECLLENGTH { return false }
+    let total = (elems.len() + 1u64) * 8u64
+    if !is_valid_guest_span(decl_va, total) { return false }
+    for i in 0u64..elems.len() {
+        let e = elems[i]
+        let va = decl_va + i * 8u64
+        port_guest_mem.GuestMemSys.wr_u16(va, e.stream)
+        port_guest_mem.GuestMemSys.wr_u16(va + 2u64, e.offset)
+        port_guest_mem.GuestMemSys.wr_u8(va + 4u64, e.ty)
+        port_guest_mem.GuestMemSys.wr_u8(va + 5u64, e.method)
+        port_guest_mem.GuestMemSys.wr_u8(va + 6u64, e.usage)
+        port_guest_mem.GuestMemSys.wr_u8(va + 7u64, e.usage_index)
+    }
+    let end = vertex_elem_end()
+    let eva = decl_va + elems.len() * 8u64
+    port_guest_mem.GuestMemSys.wr_u16(eva, end.stream)
+    port_guest_mem.GuestMemSys.wr_u16(eva + 2u64, end.offset)
+    port_guest_mem.GuestMemSys.wr_u8(eva + 4u64, end.ty)
+    port_guest_mem.GuestMemSys.wr_u8(eva + 5u64, end.method)
+    port_guest_mem.GuestMemSys.wr_u8(eva + 6u64, end.usage)
+    port_guest_mem.GuestMemSys.wr_u8(eva + 7u64, end.usage_index)
+    true
+}
+
+priv fn build_decl_from_fvf(fvf: u32) -> Option<Vec<VertexElem9>> {
+    if fvf == 0u32 { return .Some(Vec.new()) }
+    if (fvf & 0x2001u32) != 0u32 { return .None }
+    let has_ubyte4 = (fvf & D3DFVF_LASTBETA_UBYTE4) != 0u32
+    let has_d3dcolor = (fvf & D3DFVF_LASTBETA_D3DCOLOR) != 0u32
+    if has_ubyte4 && has_d3dcolor { return .None }
+    let pos_bits = fvf & D3DFVF_POSITION_MASK
+    let out: Vec<VertexElem9> = Vec.new()
+    let off = 0u16
+    let betas = match pos_bits {
+        0u32 => 0u32
+        D3DFVF_XYZ => {
+            out.push(VertexElem9 { stream: 0u16, offset: off, ty: D3DDECLTYPE_FLOAT3, method: 0u8, usage: D3DDECLUSAGE_POSITION, usage_index: 0u8 })
+            off += 12u16
+            0u32
+        }
+        D3DFVF_XYZRHW => {
+            out.push(VertexElem9 { stream: 0u16, offset: off, ty: D3DDECLTYPE_FLOAT4, method: 0u8, usage: D3DDECLUSAGE_POSITIONT, usage_index: 0u8 })
+            off += 16u16
+            0u32
+        }
+        D3DFVF_XYZW => {
+            out.push(VertexElem9 { stream: 0u16, offset: off, ty: D3DDECLTYPE_FLOAT4, method: 0u8, usage: D3DDECLUSAGE_POSITION, usage_index: 0u8 })
+            off += 16u16
+            0u32
+        }
+        D3DFVF_XYZB1 | D3DFVF_XYZB2 | D3DFVF_XYZB3 | D3DFVF_XYZB4 | D3DFVF_XYZB5 => {
+            out.push(VertexElem9 { stream: 0u16, offset: off, ty: D3DDECLTYPE_FLOAT3, method: 0u8, usage: D3DDECLUSAGE_POSITION, usage_index: 0u8 })
+            off += 12u16
+            ((pos_bits - D3DFVF_XYZB1) >> 1u32) + 1u32
+        }
+        _ => return .None
+    }
+    if betas == 0u32 && (has_ubyte4 || has_d3dcolor) { return .None }
+    if betas > 0u32 {
+        let weight_cnt = if has_ubyte4 || has_d3dcolor { betas - 1u32 } else { betas }
+        if weight_cnt > 4u32 { return .None }
+        if weight_cnt > 0u32 {
+            let wty = (weight_cnt - 1u32).to_u8() // FLOAT1..FLOAT4 == 0..3
+            out.push(VertexElem9 { stream: 0u16, offset: off, ty: wty, method: 0u8, usage: D3DDECLUSAGE_BLENDWEIGHT, usage_index: 0u8 })
+            off += (weight_cnt * 4u32).to_u16()
+        }
+        if has_ubyte4 || has_d3dcolor {
+            let ity = if has_ubyte4 { D3DDECLTYPE_UBYTE4 } else { D3DDECLTYPE_D3DCOLOR }
+            out.push(VertexElem9 { stream: 0u16, offset: off, ty: ity, method: 0u8, usage: D3DDECLUSAGE_BLENDINDICES, usage_index: 0u8 })
+            off += 4u16
+        }
+    }
+    if (fvf & D3DFVF_NORMAL) != 0u32 {
+        out.push(VertexElem9 { stream: 0u16, offset: off, ty: D3DDECLTYPE_FLOAT3, method: 0u8, usage: D3DDECLUSAGE_NORMAL, usage_index: 0u8 })
+        off += 12u16
+    }
+    if (fvf & D3DFVF_PSIZE) != 0u32 {
+        out.push(VertexElem9 { stream: 0u16, offset: off, ty: D3DDECLTYPE_FLOAT1, method: 0u8, usage: D3DDECLUSAGE_PSIZE, usage_index: 0u8 })
+        off += 4u16
+    }
+    if (fvf & D3DFVF_DIFFUSE) != 0u32 {
+        out.push(VertexElem9 { stream: 0u16, offset: off, ty: D3DDECLTYPE_D3DCOLOR, method: 0u8, usage: D3DDECLUSAGE_COLOR, usage_index: 0u8 })
+        off += 4u16
+    }
+    if (fvf & D3DFVF_SPECULAR) != 0u32 {
+        out.push(VertexElem9 { stream: 0u16, offset: off, ty: D3DDECLTYPE_D3DCOLOR, method: 0u8, usage: D3DDECLUSAGE_COLOR, usage_index: 1u8 })
+        off += 4u16
+    }
+    let tex_count = (fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT
+    if tex_count > 8u32 { return .None }
+    for ti in 0u32..tex_count {
+        let fmt = (fvf >> (16u32 + ti * 2u32)) & 0x3u32
+        let (tty, sz) = match fmt {
+            0u32 => (D3DDECLTYPE_FLOAT2, 8u16)
+            1u32 => (D3DDECLTYPE_FLOAT3, 12u16)
+            2u32 => (D3DDECLTYPE_FLOAT4, 16u16)
+            _ => (D3DDECLTYPE_FLOAT1, 4u16)
+        }
+        out.push(VertexElem9 { stream: 0u16, offset: off, ty: tty, method: 0u8, usage: D3DDECLUSAGE_TEXCOORD, usage_index: ti.to_u8() })
+        off += sz
+    }
+    .Some(move out)
+}
+
+priv fn compute_fvf_from_decl(elems: [VertexElem9]) -> Option<u32> {
+    if elems.is_empty() { return .Some(0u32) }
+    let i = 0u64
+    let n = elems.len()
+    let fvf = 0u32
+    let off = 0u16
+    let has_xyz = false
+    if i < n && elems[i].usage == D3DDECLUSAGE_POSITION && elems[i].usage_index == 0u8 {
+        if elems[i].stream != 0u16 || elems[i].method != 0u8 || elems[i].offset != off { return .None }
+        if elems[i].ty == D3DDECLTYPE_FLOAT3 {
+            fvf |= D3DFVF_XYZ
+            off += 12u16
+            has_xyz = true
+        } else if elems[i].ty == D3DDECLTYPE_FLOAT4 {
+            fvf |= D3DFVF_XYZW
+            off += 16u16
+        } else {
+            return .None
+        }
+        i += 1u64
+    } else if i < n && elems[i].usage == D3DDECLUSAGE_POSITIONT && elems[i].usage_index == 0u8 {
+        if elems[i].stream != 0u16 || elems[i].method != 0u8 || elems[i].offset != off || elems[i].ty != D3DDECLTYPE_FLOAT4 {
+            return .None
+        }
+        fvf |= D3DFVF_XYZRHW
+        off += 16u16
+        i += 1u64
+    }
+    let betas = 0u32
+    if i < n && elems[i].usage == D3DDECLUSAGE_BLENDWEIGHT && elems[i].usage_index == 0u8 {
+        if !has_xyz || elems[i].stream != 0u16 || elems[i].method != 0u8 || elems[i].offset != off || elems[i].ty > D3DDECLTYPE_FLOAT4 {
+            return .None
+        }
+        betas = elems[i].ty.to_u32() + 1u32
+        off += (betas * 4u32).to_u16()
+        i += 1u64
+    }
+    if i < n && elems[i].usage == D3DDECLUSAGE_BLENDINDICES && elems[i].usage_index == 0u8 {
+        if !has_xyz || elems[i].stream != 0u16 || elems[i].method != 0u8 || elems[i].offset != off {
+            return .None
+        }
+        if elems[i].ty == D3DDECLTYPE_UBYTE4 {
+            fvf |= D3DFVF_LASTBETA_UBYTE4
+        } else if elems[i].ty == D3DDECLTYPE_D3DCOLOR {
+            fvf |= D3DFVF_LASTBETA_D3DCOLOR
+        } else {
+            return .None
+        }
+        betas += 1u32
+        off += 4u16
+        i += 1u64
+    }
+    if betas > 0u32 {
+        fvf = (fvf & (0xFFFF_FFFFu32 ^ D3DFVF_POSITION_MASK)) | (D3DFVF_XYZB1 + ((betas - 1u32) << 1u32))
+    }
+    if i < n && elems[i].usage == D3DDECLUSAGE_NORMAL && elems[i].usage_index == 0u8 {
+        if elems[i].stream != 0u16 || elems[i].method != 0u8 || elems[i].offset != off || elems[i].ty != D3DDECLTYPE_FLOAT3 {
+            return .None
+        }
+        fvf |= D3DFVF_NORMAL
+        off += 12u16
+        i += 1u64
+    }
+    if i < n && elems[i].usage == D3DDECLUSAGE_PSIZE && elems[i].usage_index == 0u8 {
+        if elems[i].stream != 0u16 || elems[i].method != 0u8 || elems[i].offset != off || elems[i].ty != D3DDECLTYPE_FLOAT1 {
+            return .None
+        }
+        fvf |= D3DFVF_PSIZE
+        off += 4u16
+        i += 1u64
+    }
+    if i < n && elems[i].usage == D3DDECLUSAGE_COLOR && elems[i].usage_index == 0u8 {
+        if elems[i].stream != 0u16 || elems[i].method != 0u8 || elems[i].offset != off || elems[i].ty != D3DDECLTYPE_D3DCOLOR {
+            return .None
+        }
+        fvf |= D3DFVF_DIFFUSE
+        off += 4u16
+        i += 1u64
+    }
+    if i < n && elems[i].usage == D3DDECLUSAGE_COLOR && elems[i].usage_index == 1u8 {
+        if elems[i].stream != 0u16 || elems[i].method != 0u8 || elems[i].offset != off || elems[i].ty != D3DDECLTYPE_D3DCOLOR {
+            return .None
+        }
+        fvf |= D3DFVF_SPECULAR
+        off += 4u16
+        i += 1u64
+    }
+    let tex = 0u32
+    while i < n && elems[i].usage == D3DDECLUSAGE_TEXCOORD {
+        if tex >= 8u32 || elems[i].usage_index != tex.to_u8() || elems[i].stream != 0u16
+            || elems[i].method != 0u8 || elems[i].offset != off
+        {
+            return .None
+        }
+        let (fmt, sz) = match elems[i].ty {
+            D3DDECLTYPE_FLOAT2 => (0u32, 8u16)
+            D3DDECLTYPE_FLOAT3 => (1u32, 12u16)
+            D3DDECLTYPE_FLOAT4 => (2u32, 16u16)
+            D3DDECLTYPE_FLOAT1 => (3u32, 4u16)
+            _ => return .None
+        }
+        fvf |= fmt << (16u32 + tex * 2u32)
+        off += sz
+        tex += 1u32
+        i += 1u64
+    }
+    if i != n { return .None }
+    fvf |= tex << D3DFVF_TEXCOUNT_SHIFT
+    .Some(fvf)
+}
+
+/// `D3DXDeclaratorFromFVF(FVF, pDeclarator) -> HRESULT`.
+priv fn d3dx_declarator_from_fvf(fvf: u32, decl_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if decl_va == 0u64 { return D3DERR_INVALIDCALL }
+    let .Some(elems) = build_decl_from_fvf(fvf) else { return D3DERR_INVALIDCALL }
+    if write_decl9(decl_va, elems.view_of()) { S_OK } else { D3DERR_INVALIDCALL }
+}
+
+/// `D3DXFVFFromDeclarator(pDeclarator, pFVF) -> HRESULT`.
+priv fn d3dx_fvf_from_declarator(decl_va: u64, p_fvf_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if decl_va == 0u64 || p_fvf_va == 0u64 { return D3DERR_INVALIDCALL }
+    let .Some(elems) = read_decl9(decl_va) else { return D3DERR_INVALIDCALL }
+    let .Some(fvf) = compute_fvf_from_decl(elems.view_of()) else { return D3DERR_INVALIDCALL }
+    if guest_wr_u32(p_fvf_va, fvf) { S_OK } else { D3DERR_INVALIDCALL }
+}
+
+/// `D3DXGenerateOutputDecl(pOutput, pInput) -> HRESULT` (aliasing-safe).
+priv fn d3dx_generate_output_decl(out_va: u64, in_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 || in_va == 0u64 { return D3DERR_INVALIDCALL }
+    let .Some(src) = read_decl9(in_va) else { return D3DERR_INVALIDCALL }
+    let dst: Vec<VertexElem9> = Vec.with_capacity(src.len())
+    let off = 0u32
+    for i in 0u64..src.len() {
+        let e = src[i]
+        let out_ty: u8 = match e.method {
+            D3DDECLMETHOD_DEFAULT => {
+                if e.ty == D3DDECLTYPE_UNUSED || decl_type_size(e.ty) == 0u32 {
+                    return D3DERR_INVALIDCALL
+                }
+                e.ty
+            }
+            D3DDECLMETHOD_PARTIALU | D3DDECLMETHOD_PARTIALV | D3DDECLMETHOD_CROSSUV => D3DDECLTYPE_FLOAT3
+            D3DDECLMETHOD_UV => D3DDECLTYPE_FLOAT2
+            D3DDECLMETHOD_LOOKUP | D3DDECLMETHOD_LOOKUPPRESAMPLED => D3DDECLTYPE_FLOAT4
+            _ => return D3DERR_INVALIDCALL
+        }
+        let sz = decl_type_size(out_ty)
+        if off + sz > 0xFFFFu32 { return D3DERR_INVALIDCALL }
+        dst.push(VertexElem9 {
+            stream: 0u16
+            offset: off.to_u16()
+            ty: out_ty
+            method: D3DDECLMETHOD_DEFAULT
+            usage: e.usage
+            usage_index: e.usage_index
+        })
+        off += sz
+    }
+    if write_decl9(out_va, dst.view_of()) { S_OK } else { D3DERR_INVALIDCALL }
+}
+
+priv fn read_patch_seg(va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let f = guest_rd_f32(va)?
+    if !std.f32.is_finite(f) || f < 0.0f32 { return .None }
+    if f <= 1.0f32 { return .Some(1u64) }
+    let c = std.f32.ceil(f)
+    if c > MAX_PATCH_SEGS.to_f32() { return .None }
+    .Some(c.to_u64())
+}
+
+/// `D3DXRectPatchSize(pfNumSegs, pdwNumTriangles, pdwNumVertices) -> HRESULT`.
+priv fn d3dx_rect_patch_size(
+    segs_va: u64,
+    p_tris_va: u64,
+    p_verts_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if segs_va == 0u64 || p_tris_va == 0u64 || p_verts_va == 0u64 { return D3DERR_INVALIDCALL }
+    let .Some(s0) = read_patch_seg(segs_va) else { return D3DERR_INVALIDCALL }
+    let .Some(s1) = read_patch_seg(segs_va + 4u64) else { return D3DERR_INVALIDCALL }
+    let .Some(s2) = read_patch_seg(segs_va + 8u64) else { return D3DERR_INVALIDCALL }
+    let .Some(s3) = read_patch_seg(segs_va + 12u64) else { return D3DERR_INVALIDCALL }
+    let nu = std.num.max(s0, s2)
+    let nv = std.num.max(s1, s3)
+    let boundary = s0 + s1 + s2 + s3
+    let interior = if nu > 1u64 && nv > 1u64 { (nu - 1u64) * (nv - 1u64) } else { 0u64 }
+    let verts = boundary + interior
+    let tris = boundary + 2u64 * interior - 2u64
+    if !guest_wr_u32(p_tris_va, tris.to_u32()) || !guest_wr_u32(p_verts_va, verts.to_u32()) {
+        return D3DERR_INVALIDCALL
+    }
+    S_OK
+}
+
+/// `D3DXTriPatchSize(pfNumSegs, pdwNumTriangles, pdwNumVertices) -> HRESULT`.
+priv fn d3dx_tri_patch_size(
+    segs_va: u64,
+    p_tris_va: u64,
+    p_verts_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if segs_va == 0u64 || p_tris_va == 0u64 || p_verts_va == 0u64 { return D3DERR_INVALIDCALL }
+    let .Some(s0) = read_patch_seg(segs_va) else { return D3DERR_INVALIDCALL }
+    let .Some(s1) = read_patch_seg(segs_va + 4u64) else { return D3DERR_INVALIDCALL }
+    let .Some(s2) = read_patch_seg(segs_va + 8u64) else { return D3DERR_INVALIDCALL }
+    let n = std.num.max(s0, std.num.max(s1, s2))
+    let boundary = s0 + s1 + s2
+    let interior = if n > 2u64 { ((n - 2u64) * (n - 1u64)) / 2u64 } else { 0u64 }
+    let verts = boundary + interior
+    let tris = boundary + 2u64 * interior - 2u64
+    if !guest_wr_u32(p_tris_va, tris.to_u32()) || !guest_wr_u32(p_verts_va, verts.to_u32()) {
+        return D3DERR_INVALIDCALL
+    }
+    S_OK
+}

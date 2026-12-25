@@ -17,6 +17,15 @@ priv const COM_XDATA_BASE_INDEX: u64 = 0x2D0
 priv const XDATA_VTABLE_SLOTS: u64 = 12
 priv const COM_EFFECT_POOL_BASE_INDEX: u64 = 0x2E0
 priv const EFFECT_POOL_VTABLE_SLOTS: u64 = 3
+priv const COM_DATA_PROC_BASE_INDEX: u64 = 0x2F0
+priv const DATA_PROC_VTABLE_SLOTS: u64 = 3
+priv const COM_PRT_BUF_BASE_INDEX: u64 = 0x300
+priv const PRT_BUF_VTABLE_SLOTS: u64 = 19
+priv const COM_SKIN9_BASE_INDEX: u64 = 0x320
+priv const SKIN9_VTABLE_SLOTS: u64 = 27
+priv const COM_ANIM_CTRL_BASE_INDEX: u64 = 0x340
+priv const ANIM_CTRL_VTABLE_SLOTS: u64 = 42
+priv const EXT_COM_DISPATCH_END_INDEX: u64 = COM_ANIM_CTRL_BASE_INDEX + ANIM_CTRL_VTABLE_SLOTS
 
 priv const VTABLE_OFF_SKIN10: u64 = 0x100
 priv const VTABLE_OFF_KEYANIM: u64 = 0x1C0
@@ -24,6 +33,10 @@ priv const VTABLE_OFF_XFILE: u64 = 0x300
 priv const VTABLE_OFF_XENUM: u64 = 0x340
 priv const VTABLE_OFF_XDATA: u64 = 0x380
 priv const VTABLE_OFF_EFFECT_POOL: u64 = 0x3E0
+priv const VTABLE_OFF_DATA_PROC: u64 = 0x400
+priv const VTABLE_OFF_PRT_BUF: u64 = 0x420
+priv const VTABLE_OFF_SKIN9: u64 = 0x4E0
+priv const VTABLE_OFF_ANIM_CTRL: u64 = 0x5C0
 
 priv const KIND_SKIN10: u64 = 3
 priv const KIND_KEYANIM: u64 = 4
@@ -31,6 +44,10 @@ priv const KIND_XFILE: u64 = 5
 priv const KIND_XENUM: u64 = 6
 priv const KIND_XDATA: u64 = 7
 priv const KIND_EFFECT_POOL: u64 = 8
+priv const KIND_DATA_PROC: u64 = 9
+priv const KIND_PRT_BUF: u64 = 10
+priv const KIND_SKIN9: u64 = 11
+priv const KIND_ANIM_CTRL: u64 = 12
 
 @derive(Copy, Eq)
 priv enum ExtObjectRef {
@@ -40,6 +57,10 @@ priv enum ExtObjectRef {
     XEnum(u32)
     XData(u32)
     EffectPool(u32)
+    DataProc(u32)
+    PrtBuf(u32)
+    Skin9(u32)
+    AnimCtrl(u32)
 }
 
 @derive(Copy, Eq)
@@ -50,6 +71,10 @@ priv enum ExtComKind {
     XEnum
     XData
     EffectPool
+    DataProc
+    PrtBuf
+    Skin9
+    AnimCtrl
 }
 
 priv struct D3dxExtState {
@@ -59,6 +84,10 @@ priv struct D3dxExtState {
     xenums: Vec<Option<XEnumObj>>
     xdatas: Vec<Option<XDataObj>>
     effect_pools: Vec<Option<EffectPoolObj>>
+    data_procs: Vec<Option<DataProcObj>>
+    prt_bufs: Vec<Option<PrtBufObj>>
+    skin9s: Vec<Option<Skin9Obj>>
+    anim_ctrls: Vec<Option<AnimCtrlObj>>
     ext_objects: Map<u64, ExtObjectRef>
     target_name_vas: Vec<u64>
 }
@@ -71,6 +100,10 @@ priv fn ext_state_new() -> D3dxExtState {
         xenums: Vec.new()
         xdatas: Vec.new()
         effect_pools: Vec.new()
+        data_procs: Vec.new()
+        prt_bufs: Vec.new()
+        skin9s: Vec.new()
+        anim_ctrls: Vec.new()
         ext_objects: Map.new()
         target_name_vas: Vec.new()
     }
@@ -83,6 +116,10 @@ priv fn ext_state_clear(mut ext: D3dxExtState) {
     ext.xenums.clear()
     ext.xdatas.clear()
     ext.effect_pools.clear()
+    ext.data_procs.clear()
+    ext.prt_bufs.clear()
+    ext.skin9s.clear()
+    ext.anim_ctrls.clear()
     ext.ext_objects.clear()
     ext.target_name_vas.clear()
 }
@@ -98,6 +135,10 @@ priv fn populate_ext_vtables(
     write_raw_vtable_entries(vtable_va + VTABLE_OFF_XENUM, base, stride, COM_XENUM_BASE_INDEX, XENUM_VTABLE_SLOTS)?
     write_raw_vtable_entries(vtable_va + VTABLE_OFF_XDATA, base, stride, COM_XDATA_BASE_INDEX, XDATA_VTABLE_SLOTS)?
     write_raw_vtable_entries(vtable_va + VTABLE_OFF_EFFECT_POOL, base, stride, COM_EFFECT_POOL_BASE_INDEX, EFFECT_POOL_VTABLE_SLOTS)?
+    write_raw_vtable_entries(vtable_va + VTABLE_OFF_DATA_PROC, base, stride, COM_DATA_PROC_BASE_INDEX, DATA_PROC_VTABLE_SLOTS)?
+    write_raw_vtable_entries(vtable_va + VTABLE_OFF_PRT_BUF, base, stride, COM_PRT_BUF_BASE_INDEX, PRT_BUF_VTABLE_SLOTS)?
+    write_raw_vtable_entries(vtable_va + VTABLE_OFF_SKIN9, base, stride, COM_SKIN9_BASE_INDEX, SKIN9_VTABLE_SLOTS)?
+    write_raw_vtable_entries(vtable_va + VTABLE_OFF_ANIM_CTRL, base, stride, COM_ANIM_CTRL_BASE_INDEX, ANIM_CTRL_VTABLE_SLOTS)?
 }
 
 priv fn decode_ext_com_va(base: u64, stride: u64, va: u64) -> Option<(ExtComKind, u64)> {
@@ -123,6 +164,18 @@ priv fn decode_ext_com_va(base: u64, stride: u64, va: u64) -> Option<(ExtComKind
     if idx >= COM_EFFECT_POOL_BASE_INDEX && idx < COM_EFFECT_POOL_BASE_INDEX + EFFECT_POOL_VTABLE_SLOTS {
         return .Some((.EffectPool, idx - COM_EFFECT_POOL_BASE_INDEX))
     }
+    if idx >= COM_DATA_PROC_BASE_INDEX && idx < COM_DATA_PROC_BASE_INDEX + DATA_PROC_VTABLE_SLOTS {
+        return .Some((.DataProc, idx - COM_DATA_PROC_BASE_INDEX))
+    }
+    if idx >= COM_PRT_BUF_BASE_INDEX && idx < COM_PRT_BUF_BASE_INDEX + PRT_BUF_VTABLE_SLOTS {
+        return .Some((.PrtBuf, idx - COM_PRT_BUF_BASE_INDEX))
+    }
+    if idx >= COM_SKIN9_BASE_INDEX && idx < COM_SKIN9_BASE_INDEX + SKIN9_VTABLE_SLOTS {
+        return .Some((.Skin9, idx - COM_SKIN9_BASE_INDEX))
+    }
+    if idx >= COM_ANIM_CTRL_BASE_INDEX && idx < COM_ANIM_CTRL_BASE_INDEX + ANIM_CTRL_VTABLE_SLOTS {
+        return .Some((.AnimCtrl, idx - COM_ANIM_CTRL_BASE_INDEX))
+    }
     .None
 }
 
@@ -139,6 +192,10 @@ priv fn dispatch_ext_com_kind(
         .XEnum => dispatch_xenum_slot(mut state, slot, a)
         .XData => dispatch_xdata_slot(mut state, slot, a)
         .EffectPool => dispatch_effect_pool_slot(mut state, slot, a)
+        .DataProc => dispatch_data_proc_slot(mut state, slot, a)
+        .PrtBuf => dispatch_prt_buf_slot(mut state, slot, a)
+        .Skin9 => dispatch_skin9_slot(mut state, slot, a)
+        .AnimCtrl => dispatch_anim_ctrl_slot(mut state, slot, a)
     }
 }
 
@@ -207,7 +264,44 @@ priv fn dispatch_ext_or_unimplemented(
         "D3DX10CreateSkinInfo" => DispatchResult.ok_hr(d3dx10_create_skin_info(mut state, a.rcx))
         "D3DXCreateKeyframedAnimationSet" => DispatchResult.ok_hr(d3dx_create_keyframed_animation_set(mut state, a))
         "D3DXFileCreate" => DispatchResult.ok_hr(d3dx_file_create(mut state, a.rcx))
+        "D3DX10CreateAsyncShaderPreprocessProcessor" => DispatchResult.ok_hr(d3dx_create_async_preprocess_processor(mut state, a, false))
+        "D3DX11CreateAsyncShaderPreprocessProcessor" => DispatchResult.ok_hr(d3dx_create_async_preprocess_processor(mut state, a, true))
+        "D3DX10CreateAsyncCompilerProcessor" => DispatchResult.ok_hr(d3dx_create_async_compiler_processor(mut state, a, false))
+        "D3DX11CreateAsyncCompilerProcessor" => DispatchResult.ok_hr(d3dx_create_async_compiler_processor(mut state, a, true))
+        "D3DXPreprocessShader" => DispatchResult.ok_hr(d3dx9_preprocess_shader(mut state, a))
+        "D3DX10PreprocessShaderFromMemory" | "D3DX11PreprocessShaderFromMemory" => DispatchResult.ok_hr(d3dx10_preprocess_from_memory(mut state, a))
+        "D3DX10CreateDevice" => DispatchResult.ok_hr(d3dx10_create_device_validate(a))
+        "D3DX10CreateDeviceAndSwapChain" => DispatchResult.ok_hr(d3dx10_create_device_and_swap_chain_validate(a))
+        "D3DXDeclaratorFromFVF" => DispatchResult.ok_hr(d3dx_declarator_from_fvf(low_u32(a.rcx), a.rdx))
+        "D3DXFVFFromDeclarator" => DispatchResult.ok_hr(d3dx_fvf_from_declarator(a.rcx, a.rdx))
+        "D3DXGenerateOutputDecl" => DispatchResult.ok_hr(d3dx_generate_output_decl(a.rcx, a.rdx))
+        "D3DXRectPatchSize" => DispatchResult.ok_hr(d3dx_rect_patch_size(a.rcx, a.rdx, a.r8))
+        "D3DXTriPatchSize" => DispatchResult.ok_hr(d3dx_tri_patch_size(a.rcx, a.rdx, a.r8))
+        "D3DXCreatePRTBuffer" => DispatchResult.ok_hr(d3dx_create_prt_buffer(mut state, low_u32(a.rcx), low_u32(a.rdx), low_u32(a.r8), a.r9))
+        "D3DXCreatePRTBufferTex" => {
+            let .Some(pp) = a.try_arg(4u64) else { return DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            DispatchResult.ok_hr(d3dx_create_prt_buffer_tex(mut state, low_u32(a.rcx), low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9), pp))
+        }
+        "D3DXSHPRTCompSplitMeshSC" => DispatchResult.ok_hr(d3dx_sh_prt_comp_split_mesh_sc(mut state, a))
+        "D3DXCreateSkinInfo" => DispatchResult.ok_hr(d3dx_create_skin_info(mut state, low_u32(a.rcx), a.rdx, low_u32(a.r8), a.r9))
+        "D3DXCreateSkinInfoFVF" => DispatchResult.ok_hr(d3dx_create_skin_info_fvf(mut state, low_u32(a.rcx), low_u32(a.rdx), low_u32(a.r8), a.r9))
+        "D3DXCreateAnimationController" => DispatchResult.ok_hr(d3dx_create_animation_controller(mut state, a))
+        "D3DXFrameRegisterNamedMatrices" => DispatchResult.ok_hr(d3dx_frame_register_named_matrices(mut state, a.rcx, a.rdx))
         _ => dispatch_unimplemented_by_name(name, a)
+    }
+}
+
+priv fn dispatch_ext_export_with_fs(
+    mut state: D3dxState,
+    name: str,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    match name {
+        "D3DXSavePRTBufferToFileA" => .Some(DispatchResult.ok_hr(d3dx_save_prt_buffer_to_file(state, a.rcx, a.rdx, false)))
+        "D3DXSavePRTBufferToFileW" => .Some(DispatchResult.ok_hr(d3dx_save_prt_buffer_to_file(state, a.rcx, a.rdx, true)))
+        "D3DXLoadPRTBufferFromFileA" => .Some(DispatchResult.ok_hr(d3dx_load_prt_buffer_from_file(mut state, a.rcx, a.rdx, false)))
+        "D3DXLoadPRTBufferFromFileW" => .Some(DispatchResult.ok_hr(d3dx_load_prt_buffer_from_file(mut state, a.rcx, a.rdx, true)))
+        _ => .None
     }
 }
 
@@ -219,6 +313,7 @@ priv fn dispatch_legacy_export(
     match name {
         "D3DXGetTargetDescByName" => DispatchResult.ok_hr(d3dx_get_target_desc_by_name(mut state, a.rcx, low_u32(a.rdx), a.r8))
         "D3DXGetTargetDescByVersion" => DispatchResult.ok_hr(d3dx_get_target_desc_by_version(mut state, low_u32(a.rcx), low_u32(a.rdx), a.r8))
+        "D3DX10GetDriverLevel" => DispatchResult.ok_u64(1000u64)
         _ => dispatch_unimplemented_by_name(name, a)
     }
 }
