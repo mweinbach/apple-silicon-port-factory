@@ -313,8 +313,7 @@ test "wave validation rejects unsupported widths stages types and opcodes" {
     let ps67 = WaveConfig.for_shader(.Fragment, [0u32, 0u32, 0u32], 7u8)
     assert_invalid(try lower_wave_op(cs64, .Match { value: "x", ty: .U32 }, mut flags), "waveMatch SM 6.4")
     assert_invalid(try lower_wave_op(cs, .Match { value: "b", ty: .Bool }, mut flags), "waveMatch bool")
-    assert_unsupported(try lower_wave_op(cs, .Match { value: "f", ty: .F32 }, mut flags), "waveMatch f32")
-    assert_unsupported(try lower_wave_op(cs, .Match { value: "h", ty: .F16 }, mut flags), "waveMatch f16")
+    assert_unsupported(try lower_wave_op(cs, .Match { value: "d", ty: .F64 }, mut flags), "waveMatch f64")
     assert_invalid(try lower_wave_op(cs64, .MultiPrefixOp { value: "x", mask_lo: "m0", mask_hi: "m1", ty: .U32, op: .Sum, sign: .Unsigned }, mut flags), "multiPrefix SM 6.4")
     assert_invalid(try lower_wave_op(cs, .MultiPrefixOp { value: "b", mask_lo: "m0", mask_hi: "m1", ty: .Bool, op: .Sum, sign: .Unsigned }, mut flags), "multiPrefix bool")
     assert_invalid(try lower_wave_op(cs, .MultiPrefixOp { value: "f", mask_lo: "m0", mask_hi: "m1", ty: .F32, op: .Sum, sign: .Unsigned }, mut flags), "multiPrefix f32 unsigned")
@@ -334,6 +333,10 @@ test "wave validation rejects unsupported widths stages types and opcodes" {
     let pm_flags = StageInputFlags.none()
     assert lower_wave_op(cs66, .Match { value: "x", ty: .U32 }, mut pm_flags)?.expr
         == "pf_wave_match_u32(as_type<uint>(x), pf_lane_cnt)"
+    assert lower_wave_op(cs66, .Match { value: "f", ty: .F32 }, mut pm_flags)?.expr
+        == "pf_wave_match_f32(float(f), pf_lane_idx, pf_lane_cnt)"
+    assert lower_wave_op(cs66, .Match { value: "h", ty: .F16 }, mut pm_flags)?.expr
+        == "pf_wave_match_f16(half(h), pf_lane_idx, pf_lane_cnt)"
     assert lower_wave_op(cs66, .MultiPrefixOp { value: "x", mask_lo: "m0", mask_hi: "m1", ty: .I32, op: .Xor, sign: .Signed }, mut pm_flags)?.expr
         == "as_type<int>(pf_wave_multi_prefix_u32(as_type<uint>(x), uint(m0), uint(m1), pf_lane_idx, pf_lane_cnt, 3u))"
     assert lower_wave_op(cs66, .MultiPrefixOp { value: "f", mask_lo: "m0", mask_hi: "m1", ty: .F32, op: .Sum, sign: .Signed }, mut pm_flags)?.expr
@@ -344,6 +347,7 @@ test "wave validation rejects unsupported widths stages types and opcodes" {
         == "pf_wave_multi_prefix_bit_count(c, uint(m0), uint(m1), pf_lane_idx)"
     let pm_pre = emit_preamble(pm_flags, true)?
     assert pm_pre.contains("pf_wave_match_u32") && pm_pre.contains("pf_wave_multi_prefix_u32")
+    assert pm_pre.contains("pf_wave_match_f32") && pm_pre.contains("pf_wave_match_f16")
     assert pm_pre.contains("pf_wave_multi_prefix_f32") && pm_pre.contains("pf_wave_multi_prefix_bit_count")
     assert pm_pre.contains("math_mode(safe)")
 

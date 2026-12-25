@@ -454,6 +454,10 @@ pub struct OptHints {
     pub serialized_shared: Set<u64> = Set.new()
     /// `(base, word)` TGSM cells initialized to `0u` at kernel entry for conditional-append publication.
     pub entry_words: Set<(u64, u32)> = Set.new()
+    /// Compute basic-block indices proved strictly group-uniform for Wave64 cross-lane
+    /// collectives by `dxil-opt` convergence analysis (empty by default so emitters stay
+    /// fail-closed unless `dxil-opt` verified uniformity).
+    pub wave64_uniform_blocks: Set<u64> = Set.new()
 }
 
 /// Construct an empty `OptHints` (for unoptimized emission).
@@ -473,6 +477,7 @@ pub fn OptHints.empty() -> OptHints {
         function_constants: false
         serialized_shared: Set.new()
         entry_words: Set.new()
+        wave64_uniform_blocks: Set.new()
     }
 }
 
@@ -492,6 +497,7 @@ pub fn OptHints.is_empty(h: OptHints) -> bool {
         && !h.function_constants
         && h.serialized_shared.is_empty()
         && h.entry_words.is_empty()
+        && h.wave64_uniform_blocks.is_empty()
 }
 
 /// Record a narrowed 4-bit component read mask (`1..=15`, or `0` for dead) for SSA load `id`.
@@ -841,6 +847,26 @@ priv fn is_supported_atomic64_tex_op(
     (op_code == 6u32 || op_code == 7u32) && !dxil_parse.value_has_any_use(shader, rid)
 }
 
+/// Collect Wave64 opcode usage across `shader` for `dxil_wave.plan_wave64`.
+/// When `assume_uniform` is `false`, each collective's block must appear in
+/// `uniform_blocks` (populated by `dxil-opt`) or planning fails closed.
+pub fn collect_wave64_usage(
+    shader: dxil_parse.Shader,
+    uniform_blocks: Set<u64>,
+    assume_uniform: bool,
+) -> dxil_wave.Wave64Usage {
+    let usage = dxil_wave.Wave64Usage.none()
+    for b in 0u64..shader.blocks.len() {
+        let in_uniform = assume_uniform || uniform_blocks.contains(b)
+        for inst in shader.blocks[b].code {
+            if inst.op is .Dx { opcode, callee: _ } && dxil_wave.is_wave_opcode(opcode) {
+                usage.record_opcode(opcode, in_uniform)
+            }
+        }
+    }
+    usage
+}
+
 /// Reject deferred DXIL features (DXR raytracing library ops, SM 6.9 SER/DXR 1.2,
 /// unsupported wave/quad ops or contexts, non-pixel `raster_order`, 64-bit
 /// UAV/shared atomics, work-graph node intrinsics) honestly with `.Unsupported`.
@@ -973,11 +999,22 @@ pub fn check_excluded_features(shader: dxil_parse.Shader) fails { BindError } {
         if shader.wave.size.is_some() && wave_stage != .Compute {
             fail .Unsupported("WaveSize is only supported in compute shaders")
         }
-        let wcfg = dxil_wave.WaveConfig.for_stage(wave_stage)
-        try {
-            dxil_wave.validate_wave_context(shader.wave, wcfg)?
-        } catch {
-            e => fail bind_err_from_wave(e)
+        if wave_stage == .Compute
+            && dxil_wave.wave_group_width_for_size(shader.wave.size) == dxil_wave.WAVE64_GROUP_WIDTH
+        {
+            let w64_usage = collect_wave64_usage(shader, Set.new(), true)
+            let _ = try {
+                dxil_wave.plan_wave64(.Compute, shader.wave, shader.threads, w64_usage, 0u64)?
+            } catch {
+                e => fail bind_err_from_wave(e)
+            }
+        } else {
+            let wcfg = dxil_wave.WaveConfig.for_stage(wave_stage)
+            try {
+                dxil_wave.validate_wave_context(shader.wave, wcfg)?
+            } catch {
+                e => fail bind_err_from_wave(e)
+            }
         }
         if shader.wave.profile is .Some(prof) && (prof.major != 6u8 || prof.minor > 8u8) {
             fail .Unsupported("shader model ${prof.profile()} (supported: SM 6.0-6.8)")
@@ -1136,6 +1173,22 @@ pub fn plan_shader_with_profile(
 
     // Compute AS0 constant tables, AS3 TGSM, private allocas, and pointer origins.
     let memory = compute_memory_layout(shader)?
+    if stage == .Compute
+        && dxil_wave.wave_group_width_for_size(shader.wave.size) == dxil_wave.WAVE64_GROUP_WIDTH
+    {
+        let w64_usage = collect_wave64_usage(shader, Set.new(), true)
+        let _ = try {
+            dxil_wave.plan_wave64(
+                .Compute,
+                shader.wave,
+                shader.threads,
+                w64_usage,
+                memory.shared_aligned_bytes,
+            )?
+        } catch {
+            e => fail bind_err_from_wave(e)
+        }
+    }
     let uav_ordering = analyze_uav_ordering(shader, built.access, built.handles)?
 
     // Complete pixel write dataflow tracking and build `shader_types.StageInfo`.

@@ -33,6 +33,7 @@ priv struct HelperFlags {
     pub need_counter: bool
     pub need_typed_buffer: bool
     pub need_gather_coord: bool
+    pub need_gather_cmp: bool = false
     pub need_ray_query: bool
     pub need_ray_trace: bool
     pub need_spec_flags: bool
@@ -83,6 +84,7 @@ priv fn helper_flags_has_fp(f: HelperFlags) -> bool {
         || f.need_binary64
         || f.need_typed_buffer
         || f.need_gather_coord
+        || f.need_gather_cmp
         || f.need_ray_query
         || f.need_ray_trace
 }
@@ -389,6 +391,46 @@ priv const GATHER_COORD_MSL: str = r#"inline float2 pf_gather_coord(float2 uv, f
 }
 "#
 
+// D3D11.3 s22.4.3 / DXIL textureGatherCmp (74): flush subnormals on both the
+// reference and depth texels before comparing. Normal/Inf/NaN references order
+// identically against subnormal depth texels as against +0.0; when the flushed
+// reference is +0.0 and a fetched depth texel is subnormal, probe the live
+// sampler predicate on that texel (raw OP raw == 0.0 OP 0.0) without requiring
+// out-of-band comparison-function metadata in PFSampler.meta.
+priv const GATHER_CMP_MSL: str = r#"inline float pf_flush_denorm_f32(float x) {
+    uint b = as_type<uint>(x);
+    return ((b & 0x7f800000u) == 0u) ? 0.0f : x;
+}
+inline bool pf_is_denorm_f32(float x) {
+    uint a = as_type<uint>(x) & 0x7fffffffu;
+    return a != 0u && a < 0x00800000u;
+}
+inline float4 pf_gather_cmp_2d(depth2d<float, access::sample> tex, sampler s, float2 uv, float ref) {
+    float r = pf_flush_denorm_f32(ref);
+    float4 res = tex.gather_compare(s, uv, r, int2(0));
+    if (as_type<uint>(r) == 0u) {
+        float4 raw = tex.gather(s, uv, int2(0));
+        if (pf_is_denorm_f32(raw.x)) res.x = tex.gather_compare(s, uv, raw.x, int2(0)).x;
+        if (pf_is_denorm_f32(raw.y)) res.y = tex.gather_compare(s, uv, raw.y, int2(0)).y;
+        if (pf_is_denorm_f32(raw.z)) res.z = tex.gather_compare(s, uv, raw.z, int2(0)).z;
+        if (pf_is_denorm_f32(raw.w)) res.w = tex.gather_compare(s, uv, raw.w, int2(0)).w;
+    }
+    return res;
+}
+inline float4 pf_gather_cmp_2d_array(depth2d_array<float, access::sample> tex, sampler s, float2 uv, uint layer, float ref) {
+    float r = pf_flush_denorm_f32(ref);
+    float4 res = tex.gather_compare(s, uv, layer, r, int2(0));
+    if (as_type<uint>(r) == 0u) {
+        float4 raw = tex.gather(s, uv, layer, int2(0));
+        if (pf_is_denorm_f32(raw.x)) res.x = tex.gather_compare(s, uv, layer, raw.x, int2(0)).x;
+        if (pf_is_denorm_f32(raw.y)) res.y = tex.gather_compare(s, uv, layer, raw.y, int2(0)).y;
+        if (pf_is_denorm_f32(raw.z)) res.z = tex.gather_compare(s, uv, layer, raw.z, int2(0)).z;
+        if (pf_is_denorm_f32(raw.w)) res.w = tex.gather_compare(s, uv, layer, raw.w, int2(0)).w;
+    }
+    return res;
+}
+"#
+
 /// Emit the MSL 4.0 header, ABI struct definitions, and requested helpers into `out`.
 priv fn emit_preamble(
     mut out: std.bytes.Bytes,
@@ -478,6 +520,9 @@ priv fn emit_preamble(
     }
     if flags.need_gather_coord {
         out.push_str(GATHER_COORD_MSL)
+    }
+    if flags.need_gather_cmp {
+        out.push_str(GATHER_CMP_MSL)
     }
     if flags.need_typed_buffer {
         emit_typed_buffer_preamble(mut out)

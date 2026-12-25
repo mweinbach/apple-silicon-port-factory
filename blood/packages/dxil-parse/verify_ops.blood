@@ -1006,6 +1006,48 @@ priv fn texture_verify(
         plan.access[n].read = true
         plan.access[n].sampled = true
         plan.access[sampler].read = true
+    } else if op == 74u32 {
+        let dim = texture_shape(r.kind)?
+        if dim.ms || (dim.axes != 2u64 && !dim.cube) {
+            fail .Invalid("gather requires a 2D or cube texture, optionally arrayed")
+        }
+        if dim.cube {
+            fail .Unsupported("cube comparison gather is unsupported")
+        }
+        if !r.kind.supports_depth() {
+            fail .Unsupported("comparison gather requires a 2D or 2D-array float depth view")
+        }
+        check_signature(
+            ir,
+            name,
+            ty,
+            a,
+            "textureGatherCmp.f32",
+            .Resource(.F32),
+            [h, h, FLOAT, FLOAT, FLOAT, FLOAT, UINT, UINT, UINT, FLOAT],
+        )?
+        let sampler = require_handle(plan, a[1], "unresolved gather sampler")?
+        let smp = plan.access[sampler]
+        if !srv || smp.kind != .Sampler || !smp.comparison {
+            fail .Invalid("comparison gather requires an SRV and comparison sampler")
+        }
+        texture_check_coords(dim, ir, a[2..6])?
+        let ch = ir.uint(a[8])?
+        if ch > 3u32 {
+            fail .Invalid("gather channel")
+        }
+        if ch != 0u32 {
+            fail .Unsupported("comparison gather only supports channel 0 on depth views")
+        }
+        if !(ir.undef(a[6]) && ir.undef(a[7])) {
+            ir.defined(a[6])?
+            ir.defined(a[7])?
+        }
+        ir.defined(a[9])?
+        plan.access[n].read = true
+        plan.access[n].sampled = true
+        plan.access[n].comparison = true
+        plan.access[sampler].read = true
     } else {
         fail .Invalid("unknown texture operation")
     }
@@ -1080,9 +1122,6 @@ priv fn wave_verify(
         let (t, suffix) = wave_overload(ir, inst)?
         if op == 115u32 {
             check_signature(ir, name, ty, a, "waveActiveAllEqual.$suffix", BOOL, [t])?
-            if t == FLOAT || t == MIN_FLOAT {
-                fail .Unsupported("floating wave equality for signed zero and NaN")
-            }
         } else if op == 117u32 {
             check_signature(ir, name, ty, a, "waveReadLaneAt.$suffix", t, [t, UINT])?
         } else {
@@ -1140,9 +1179,6 @@ priv fn wave_verify(
             }
             if op == 165u32 {
                 check_signature(ir, name, ty, a, "waveMatch.$suffix", .Mask, [t])?
-                if t == FLOAT || t == MIN_FLOAT {
-                    fail .Unsupported("floating WaveMatch for signed zero and NaN")
-                }
             } else {
                 check_signature(
                     ir,

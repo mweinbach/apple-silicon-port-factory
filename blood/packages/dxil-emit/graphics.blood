@@ -245,6 +245,22 @@ priv fn emit_compute_stage(
     } catch {
         e => fail EmitError.from_bind(e)
     }
+    if dxil_wave.wave_group_width_for_size(shader.wave.size) == dxil_wave.WAVE64_GROUP_WIDTH {
+        let w64_usage = dxil_bind.collect_wave64_usage(shader, hints.wave64_uniform_blocks, false)
+        let w64_plan = try {
+            dxil_wave.plan_wave64(
+                .Compute,
+                shader.wave,
+                shader.threads,
+                w64_usage,
+                plan.memory.shared_aligned_bytes,
+            )?
+        } catch {
+            e => fail emit_err_from_wave(e)
+        }
+        st.wave64_mode = w64_plan.mode
+        st.wave64_uniform_blocks = hints.wave64_uniform_blocks.clone()
+    }
     let scan = scan_compute_wave_uses(shader)
     let sm_minor: u8 = match shader.wave.profile {
         .Some(prof) => prof.minor
@@ -290,9 +306,32 @@ priv fn emit_compute_stage(
         ""
     }
     for wp in dxil_wave.stage_input_parameters(st.wave_flags) {
-        args.push(wp.clone())
+        if !args.contains(wp) {
+            args.push(wp.clone())
+        }
+    }
+    let w64_scratch: str = if st.wave64_mode == .EmulatedPaired {
+        let _ = try {
+            dxil_wave.check_wave64_tgsm_budget(
+                plan.memory.shared_aligned_bytes,
+                st.wave_flags,
+                shader.threads,
+            )?
+        } catch {
+            e => fail emit_err_from_wave(e)
+        }
+        try {
+            dxil_wave.wave64_scratch_declarations(st.wave_flags, shader.threads)?
+        } catch {
+            e => fail emit_err_from_wave(e)
+        }
+    } else {
+        ""
     }
     out.push_str("kernel void pf_compute_impl(${join_comma(args)}) {\n")
+    if !w64_scratch.is_empty() {
+        out.push_str(w64_scratch)
+    }
     if !entry_ids.is_empty() {
         out.push_str(entry_ids)
     }

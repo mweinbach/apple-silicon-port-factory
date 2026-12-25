@@ -226,7 +226,13 @@ priv fn emit_wave_op(
         .Some(prof) => prof.minor
         .None => 8u8
     }
-    let wcfg = dxil_wave.WaveConfig.for_shader(stage, shader.threads, sm_minor)
+    let wcfg = if stage == .Compute && st.wave64_mode != .Native32 {
+        let is_uniform = st.wave64_mode == .EmulatedPaired
+            && st.wave64_uniform_blocks.contains(st.current_block)
+        dxil_wave.WaveConfig.for_wave64(shader.threads, sm_minor, is_uniform)
+    } else {
+        dxil_wave.WaveConfig.for_shader(stage, shader.threads, sm_minor)
+    }
     let lw = try {
         dxil_wave.lower_wave_op(wcfg, wop, mut st.wave_flags)?
     } catch {

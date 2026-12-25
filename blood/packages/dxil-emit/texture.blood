@@ -640,14 +640,51 @@ priv fn emit_texture_op(
                 "$gc, int2(0)"
             }
         }
-        let ch: str = match shader_uint(shader, a[8])? {
-            0 => "x"
-            1 => "y"
-            2 => "z"
-            3 => "w"
-            _ => fail .Invalid("gather channel out of range")
+        let ch_idx = shader_uint(shader, a[8])?
+        if r.comparison {
+            if ch_idx != 0u32 {
+                fail .Unsupported("comparison depth view only supports red-channel gather")
+            }
+            out.push_str("      v$id = as_type<$vec_ty>(t.tex.gather($smp_slot.state, $args));\n")
+        } else {
+            let ch: str = match ch_idx {
+                0 => "x"
+                1 => "y"
+                2 => "z"
+                3 => "w"
+                _ => fail .Invalid("gather channel out of range")
+            }
+            out.push_str("      v$id = as_type<$vec_ty>(t.tex.gather($smp_slot.state, $args, component::$ch));\n")
         }
-        out.push_str("      v$id = as_type<$vec_ty>(t.tex.gather($smp_slot.state, $args, component::$ch));\n")
+    } else if op == 74u32 {
+        let .Some(id) = inst.result else { fail .Invalid("textureGatherCmp missing result") }
+        if a.len() < 10u64 {
+            fail .Invalid("textureGatherCmp expects 10 operands")
+        }
+        if sh.cube {
+            fail .Unsupported("cube comparison gather is unsupported")
+        }
+        if !r.kind.supports_depth() || sh.axes != 2u64 {
+            fail .Unsupported("comparison gather requires a 2D or 2D-array float depth view")
+        }
+        let ch_idx = shader_uint(shader, a[8])?
+        if ch_idx > 3u32 {
+            fail .Invalid("gather channel out of range")
+        }
+        if ch_idx != 0u32 {
+            fail .Unsupported("comparison gather only supports channel 0 on depth views")
+        }
+        let sidx = lookup_resource_idx(plan, a[1])?
+        let smp_slot = table_expr_for(st, plan.access[sidx], "PFSampler", is_local_resource(st, sidx))?
+        let gc = fmt_gather_coord(shader, inst, mut st)?
+        let ref_val = value_str(shader, a[9])?
+        st.flags.need_gather_cmp = true
+        if sh.array {
+            let layer = fmt_sample_layer(sh, shader, a[2..6], cfg.is_compat(), mut st)?
+            out.push_str("      v$id = pf_gather_cmp_2d_array(t.tex, $smp_slot.state, $gc, $layer, $ref_val);\n")
+        } else {
+            out.push_str("      v$id = pf_gather_cmp_2d(t.tex, $smp_slot.state, $gc, $ref_val);\n")
+        }
     } else {
         fail .Unsupported("texture opcode $op")
     }

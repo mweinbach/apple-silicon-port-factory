@@ -25,6 +25,8 @@ priv const U64_SHADER_FLAG: u64 = 1u64 << 20
 priv const U64_FEATURE: u64 = 1u64 << 15
 
 priv const WAVE_WIDTH: u32 = 32
+priv const WAVE64_WIDTH: u32 = 64
+priv const WAVE64_MAX_THREADS: u64 = 1024u64
 priv const WAVE_SHADER_FLAG: u64 = 1u64 << 19
 priv const WAVE_FEATURE: u64 = 1u64 << 14
 
@@ -501,8 +503,26 @@ priv fn wave_check_module(
         }
     }
     if ir.wave.size is .Some((min_v, max_v)) {
-        if WAVE_WIDTH < min_v || WAVE_WIDTH > max_v {
-            fail .Unsupported("WaveSize $min_v..=$max_v excludes the $WAVE_WIDTH-lane target")
+        let admits_32 = WAVE_WIDTH >= min_v && WAVE_WIDTH <= max_v
+        let is_cs = if ir.wave.profile is .Some(p) { p.kind == .Compute } else { false }
+        let admits_64 = is_cs && WAVE64_WIDTH >= min_v && WAVE64_WIDTH <= max_v
+        if !admits_32 && !admits_64 {
+            fail .Unsupported(
+                "WaveSize $min_v..=$max_v excludes the $WAVE_WIDTH-lane and $WAVE64_WIDTH-lane targets",
+            )
+        }
+        if !admits_32 && admits_64 {
+            let tx = ir.threads[0].to_u64()
+            let ty = ir.threads[1].to_u64()
+            let tz = ir.threads[2].to_u64()
+            let ok_dims = tx > 0u64 && ty > 0u64 && tz > 0u64
+                && tx <= WAVE64_MAX_THREADS && ty <= WAVE64_MAX_THREADS && tz <= WAVE64_MAX_THREADS
+            let total = if ok_dims { tx * ty * tz } else { 0u64 }
+            if !ok_dims || total > WAVE64_MAX_THREADS || (total % WAVE64_WIDTH.to_u64()) != 0u64 {
+                fail .Unsupported(
+                    "WaveSize $min_v..=$max_v requires compute numthreads to be a non-zero multiple of $WAVE64_WIDTH (<= $WAVE64_MAX_THREADS), got [${ir.threads[0]}, ${ir.threads[1]}, ${ir.threads[2]}]",
+                )
+            }
         }
     }
     // IsHelperLane (221) is a pixel query and does not require WaveOps.

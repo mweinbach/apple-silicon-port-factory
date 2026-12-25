@@ -209,3 +209,64 @@ test "convergence accepts read-only non-coherent uav textureLoad and rejects ali
     let (p_vc, _, _) = plan_strict(vc)?
     assert (try check_convergence(vc, p_vc)) is .Err(.Unsupported(_))
 }
+
+priv fn build_wave64_collective_shader(divergent: bool) -> dxil_parse.Shader {
+    let sh = base_compute(64u32, 1u32, 1u32)
+    sh.shader_flags = 1u64 << 19
+    sh.wave = dxil_parse.WaveContext {
+        profile: .Some(dxbc_core.ProgramInfo { kind: .Compute, major: 6u8, minor: 6u8, dxil_version: 0x106u32 })
+        size: .Some((64u32, 64u32))
+        declared: true
+    }
+    let fn_tid = add_fn(mut sh, "dx.op.threadId.i32")
+    let fn_lc = add_fn(mut sh, "dx.op.waveGetLaneCount")
+    let fn_wop = add_fn(mut sh, "dx.op.waveActiveOp.i32")
+    let fn_bar = add_fn(mut sh, "dx.op.barrier")
+    let c0 = add_u32(mut sh, 0u32)
+    let c1 = add_u32(mut sh, 1u32)
+    let c9 = add_u32(mut sh, 9u32)
+    let b0 = add_u8(mut sh, 0u8)
+    let b1 = add_u8(mut sh, 1u8)
+    let tid = add_res(mut sh, dxil_parse.UINT)
+    let lc = add_res(mut sh, dxil_parse.UINT)
+    let cond = add_res(mut sh, dxil_parse.BOOL)
+    let sum = add_res(mut sh, dxil_parse.UINT)
+    let bcond = add_res(mut sh, dxil_parse.BOOL)
+    let lhs = if divergent { tid } else { lc }
+    sh.blocks.push(dxil_parse.Block {
+        code: [
+            mk_inst(0u64, 0u64, .Some(tid), .Dx { opcode: 93u32, callee: fn_tid }, [c0])
+            mk_inst(0u64, 1u64, .Some(lc), .Dx { opcode: 112u32, callee: fn_lc }, [])
+            mk_inst(0u64, 2u64, .Some(cond), .Compare { predicate: 33u32, flags: 0u32 }, [lhs, c1])
+        ]
+        exit: .Branch { cond, yes: 1u64, no: 2u64 }
+    })
+    sh.blocks.push(dxil_parse.Block {
+        code: [
+            mk_inst(1u64, 0u64, .Some(sum), .Dx { opcode: 119u32, callee: fn_wop }, [tid, b0, b1])
+            mk_inst(1u64, 1u64, .Some(bcond), .Compare { predicate: 33u32, flags: 0u32 }, [sum, c0])
+        ]
+        exit: .Branch { cond: bcond, yes: 3u64, no: 2u64 }
+    })
+    sh.blocks.push(dxil_parse.Block { code: [], exit: .Return })
+    sh.blocks.push(dxil_parse.Block {
+        code: [mk_inst(3u64, 0u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9])]
+        exit: .Jump(2u64)
+    })
+    sh
+}
+
+test "convergence proves uniform Wave64 collectives and 64-lane group width and rejects divergent" {
+    let ok = build_wave64_collective_shader(false)
+    let (p_ok, _, _) = plan_strict(ok)?
+    let res = optimize_none(ok, p_ok, .None, p_ok.config)?
+    assert res.hints.wave64_uniform_blocks.contains(1u64)
+
+    let bad = build_wave64_collective_shader(true)
+    let (p_bad, _, _) = plan_strict(bad)?
+    let .Err(.Unsupported(msg)) = try check_convergence(bad, p_bad) else {
+        assert false
+        return
+    }
+    assert msg.contains("Wave64 cross-lane wave op")
+}

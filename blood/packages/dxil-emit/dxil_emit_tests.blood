@@ -846,8 +846,8 @@ test "rejects excluded stages, SM 6.7+, ray, wave, 64-bit atomics, ROV, and resi
     assert (try emit_shader(sh69, p69, dxil_bind.OptHints.empty(), default_config()))
         is .Err(.Unsupported(m)) && m.contains("SM 6.0-6.8")
 
-    // Guarded/removed dead DXIL opcodes (58, 74, 81, 87-89, 138) fail closed with Unsupported.
-    let dead_ops: [u32; 7] = [58u32, 74u32, 81u32, 87u32, 88u32, 89u32, 138u32]
+    // Guarded/removed dead DXIL opcodes (58, 81, 87-89, 138) fail closed with Unsupported.
+    let dead_ops: [u32; 6] = [58u32, 81u32, 87u32, 88u32, 89u32, 138u32]
     for dop in dead_ops {
         let dsh = make_cs(6u8, [1u32, 1u32, 1u32])
         let dfn = push_val(mut dsh, .Other, .Function("dx.op.dead"))
@@ -858,14 +858,11 @@ test "rejects excluded stages, SM 6.7+, ray, wave, 64-bit atomics, ROV, and resi
         }
         let dplan = make_manual_plan(.Compute, dsh, [], Map.new())
         let r = try emit_shader(dsh, dplan, dxil_bind.OptHints.empty(), default_config())
-        if dop == 74u32 {
-            assert r is .Err(.Unsupported(m)) && m.contains("comparison gather")
-        } else {
-            assert r is .Err(.Unsupported(_))
-        }
+        assert r is .Err(.Unsupported(_))
     }
 
-    // WaveSize > 32 and vertex wave ops rejected; supported compute wave flag accepted.
+    // WaveSize(64) compute fast-path accepted on multiple-of-64 threads; non-multiple-of-64,
+    // WaveSize(128), and vertex wave ops rejected.
     let sh_wave_ok = make_cs(6u8, [32u32, 1u32, 1u32])
     sh_wave_ok.shader_flags = dxil_bind.SHADER_FLAG_WAVE_OPS
     sh_wave_ok.wave.declared = true
@@ -877,7 +874,14 @@ test "rejects excluded stages, SM 6.7+, ray, wave, 64-bit atomics, ROV, and resi
     sh_wave64.wave.declared = true
     sh_wave64.wave.size = .Some((64u32, 64u32))
     let pw64 = make_manual_plan(.Compute, sh_wave64, [], Map.new())
-    assert (try emit_shader(sh_wave64, pw64, dxil_bind.OptHints.empty(), default_config())) is .Err(.Unsupported(_))
+    assert (try emit_shader(sh_wave64, pw64, dxil_bind.OptHints.empty(), default_config())).is_ok()
+
+    let sh_wave64_bad = make_cs(6u8, [32u32, 1u32, 1u32])
+    sh_wave64_bad.shader_flags = dxil_bind.SHADER_FLAG_WAVE_OPS
+    sh_wave64_bad.wave.declared = true
+    sh_wave64_bad.wave.size = .Some((64u32, 64u32))
+    let pw64_bad = make_manual_plan(.Compute, sh_wave64_bad, [], Map.new())
+    assert (try emit_shader(sh_wave64_bad, pw64_bad, dxil_bind.OptHints.empty(), default_config())) is .Err(.Unsupported(_))
 
     let sh_wave_vs = dxil_parse.Shader.new()
     sh_wave_vs.entry = "vs_wave"

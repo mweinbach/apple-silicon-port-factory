@@ -21,14 +21,14 @@ namespace dxil_wave
 //   123 quadOp                  -> clamped XOR quad_shuffle (native) or simd_shuffle (full-wave compute remap)
 //   135 waveAllBitCount         -> popcount(pf_wave_ballot_u32(cond, pf_lane_cnt))
 //   136 wavePrefixBitCount      -> popcount(pf_wave_ballot_u32(cond, pf_lane_cnt) & ((1u << pf_lane_idx) - 1u))
-//   165 waveMatch               -> pf_wave_match_u32(x, pf_lane_cnt) (SM 6.5+, i32/u32)
+//   165 waveMatch               -> pf_wave_match_{u32,f32,f16}(...) (SM 6.5+, i32/u32/f32/f16)
 //   166 waveMultiPrefixOp       -> pf_wave_multi_prefix_{u32,f32,f16}(...) (SM 6.5+)
 //   167 waveMultiPrefixBitCount -> pf_wave_multi_prefix_bit_count(cond, lo, hi, pf_lane_idx) (SM 6.5+)
 //   221 isHelperLane            -> simd_is_helper_thread() (PS SM 6.6+, unguarded)
 //   222 quadVote                -> quad_any / pf_quad_any_simd (SM 6.7+, unguarded)
 //
 // Explicitly rejected with `WaveError.Unsupported` / `WaveError.Invalid`:
-//   target lane width > 32, f64 operands, floating WaveMatch (signed zero/NaN),
+//   non-CS/non-multiple-of-64 Wave64, lane widths excluding 32 and 64, f64 operands,
 //   vertex/hull/domain/geometry/RT wave ops, quad ops outside Fragment/Compute,
 //   IsHelperLane outside Fragment or SM < 6.6, partitioned ops on SM < 6.5 or i1,
 //   QuadVote on SM < 6.7, unproved compute quad layouts, and wavePrefixOp Min/Max.
@@ -149,6 +149,42 @@ priv const WAVE_MATCH_MSL: str = r#"inline uint4 pf_wave_match_u32(uint x, uint 
     ulong mine = 0ul;
     while (remaining != 0ul) {
         bool same = x == simd_broadcast(x, ushort(ctz(remaining)));
+        ulong peers = remaining & ulong(simd_vote::vote_t(simd_ballot(same)));
+        if (same) mine = peers;
+        remaining &= ~peers;
+    }
+    return uint4(uint(mine), uint(mine >> 32), 0u, 0u);
+}
+"#
+
+// SM 6.5 floating-point WaveMatch: canonicalizes -0.0 to +0.0 and places each
+// NaN lane in its own singleton partition (own lane bit set, never matching any
+// other NaN lane and never stalling the leader-retire loop). Uses integer bit
+// ops so fast-math inlining cannot drop NaN or signed-zero checks.
+priv const WAVE_MATCH_FP_MSL: str = r#"inline uint4 pf_wave_match_f32(float x, uint lane, uint width) {
+    uint bits = as_type<uint>(x);
+    bool is_nan = (bits & 0x7fffffffu) > 0x7f800000u;
+    uint key = (bits & 0x7fffffffu) == 0u ? 0u : bits;
+    ulong active = ulong(simd_vote::vote_t(simd_active_threads_mask())) & (~0ul >> (64u - width));
+    ulong remaining = active & ulong(simd_vote::vote_t(simd_ballot(!is_nan)));
+    ulong mine = is_nan ? (1ul << (lane & 63u)) : 0ul;
+    while (remaining != 0ul) {
+        bool same = !is_nan && key == simd_broadcast(key, ushort(ctz(remaining)));
+        ulong peers = remaining & ulong(simd_vote::vote_t(simd_ballot(same)));
+        if (same) mine = peers;
+        remaining &= ~peers;
+    }
+    return uint4(uint(mine), uint(mine >> 32), 0u, 0u);
+}
+inline uint4 pf_wave_match_f16(half x, uint lane, uint width) {
+    uint bits = uint(as_type<ushort>(x));
+    bool is_nan = (bits & 0x7fffu) > 0x7c00u;
+    uint key = (bits & 0x7fffu) == 0u ? 0u : bits;
+    ulong active = ulong(simd_vote::vote_t(simd_active_threads_mask())) & (~0ul >> (64u - width));
+    ulong remaining = active & ulong(simd_vote::vote_t(simd_ballot(!is_nan)));
+    ulong mine = is_nan ? (1ul << (lane & 63u)) : 0ul;
+    while (remaining != 0ul) {
+        bool same = !is_nan && key == simd_broadcast(key, ushort(ctz(remaining)));
         ulong peers = remaining & ulong(simd_vote::vote_t(simd_ballot(same)));
         if (same) mine = peers;
         remaining &= ~peers;
@@ -1052,7 +1088,19 @@ pub fn lower_wave_op(
             require_expr(value, "waveMatch value")?
             match ty {
                 .Bool => fail .Invalid("partitioned wave operation on i1")
-                .F16 | .F32 | .F64 => fail .Unsupported("floating WaveMatch for signed zero and NaN")
+                .F64 => fail .Unsupported("waveMatch does not support f64 operands in MSL 4.0")
+                .F16 => {
+                    local.needs_wave_match_fp_helper = true
+                    local.needs_lane_index = true
+                    local.needs_lane_count = true
+                    ("pf_wave_match_f16(half($value), $MSL_LANE_INDEX_PARAM, $MSL_LANE_COUNT_PARAM)", .Uint4)
+                }
+                .F32 => {
+                    local.needs_wave_match_fp_helper = true
+                    local.needs_lane_index = true
+                    local.needs_lane_count = true
+                    ("pf_wave_match_f32(float($value), $MSL_LANE_INDEX_PARAM, $MSL_LANE_COUNT_PARAM)", .Uint4)
+                }
                 .I32 | .U32 => {
                     local.needs_wave_match_helper = true
                     local.needs_lane_count = true

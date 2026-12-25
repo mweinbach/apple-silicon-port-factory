@@ -60,3 +60,132 @@ test "emits non-fetching 64-bit typed texture UMin and UMax and rejects fetching
     assert (try dxil_bind.plan_shader(sh_untag, .Some(rs_u), shader_types.CompileOptions.default()))
         is .Err(.Unsupported(_))
 }
+
+priv fn count_substr(hay: str, needle: str) -> u64 {
+    if needle.is_empty() { return 0u64 }
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos <= hay.len() {
+        let .Ok(idx) = try hay.find_from(needle, pos) else { break }
+        count += 1u64
+        pos = idx + needle.len()
+    }
+    count
+}
+
+priv fn build_wave64_emulated_shader(threads: [u32; 3], shared_words: u32) -> dxil_parse.Shader {
+    let sh = make_cs(6u8, threads)
+    sh.shader_flags = dxil_bind.SHADER_FLAG_WAVE_OPS
+    sh.wave.declared = true
+    sh.wave.size = .Some((64u32, 64u32))
+    let f_gid = push_val(mut sh, .Other, .Function("dx.op.threadIdInGroup.i32"))
+    let f_lc = push_val(mut sh, .Other, .Function("dx.op.waveGetLaneCount"))
+    let f_first = push_val(mut sh, .Other, .Function("dx.op.waveIsFirstLane"))
+    let f_wop = push_val(mut sh, .Other, .Function("dx.op.waveActiveOp.i32"))
+    let u0 = push_val(mut sh, dxil_parse.UINT, .Zero)
+    let b0 = push_val(mut sh, dxil_parse.BYTE, .Bits(0u64))
+    let b1 = push_val(mut sh, dxil_parse.BYTE, .Bits(1u64))
+    let b2 = push_val(mut sh, dxil_parse.BYTE, .Bits(2u64))
+    if shared_words > 0u32 {
+        let g = sh.values.len()
+        let _ = push_val(mut sh, .Pointer { space: 3u32, scalar: .Some(.U32) }, .Address { base: g, bytes: 0u32 })
+        sh.globals.insert(g, dxil_parse.Global { name: "smem", words: shared_words, initial: .None })
+    }
+    let lx = push_val(mut sh, dxil_parse.UINT, .Result)
+    let lc = push_val(mut sh, dxil_parse.UINT, .Result)
+    let is_f = push_val(mut sh, dxil_parse.BOOL, .Result)
+    let wsum = push_val(mut sh, dxil_parse.UINT, .Result)
+    let wmin = push_val(mut sh, dxil_parse.UINT, .Result)
+    sh.blocks = [dxil_parse.Block {
+        code: [
+            inst_of(0, 0, .Some(lx), .Dx { opcode: 95u32, callee: f_gid }, [u0])
+            inst_of(0, 1, .Some(lc), .Dx { opcode: 112u32, callee: f_lc }, [])
+            inst_of(0, 2, .Some(is_f), .Dx { opcode: 110u32, callee: f_first }, [])
+            inst_of(0, 3, .Some(wsum), .Dx { opcode: 119u32, callee: f_wop }, [lx, b0, b1])
+            inst_of(0, 4, .Some(wmin), .Dx { opcode: 119u32, callee: f_wop }, [lx, b2, b1])
+        ]
+        exit: .Return
+    }]
+    sh
+}
+
+test "wave64 emulated compute emits kernel scratch, deduplicates pf_simd, and fails closed" {
+    // Missing uniform_cf proof (`OptHints.empty()`) fails closed even on valid block 0.
+    let sh_unproved = build_wave64_emulated_shader([64u32, 1u32, 1u32], 0u32)
+    assert (try plan_and_emit(sh_unproved, dxil_bind.OptHints.empty())) is .Err(.Unsupported(_))
+
+    // Proved uniform block 0 emits kernel-scope scratch, `64u` lane count, and a single `pf_simd`.
+    let hints = dxil_bind.OptHints.empty()
+    let _ = hints.wave64_uniform_blocks.insert(0u64)
+    let em = plan_and_emit(build_wave64_emulated_shader([64u32, 1u32, 1u32], 16u32), hints)?
+    assert em.msl.contains("threadgroup uint pf_w64_val[2];")
+    assert em.msl.contains("threadgroup uint pf_w64_act[2];")
+    assert !em.msl.contains("pf_w64_shuf")
+    assert em.msl.contains("pf_w64_usum(")
+    assert em.msl.contains("pf_w64_umin(")
+    assert em.msl.contains("pf_w64_is_first_lane(")
+    assert em.msl.contains("= 64u;")
+    assert count_substr(em.msl, "[[simdgroup_index_in_threadgroup]]") == 1u64
+    assert em.msl.contains("uint pf_num_sg [[simdgroups_per_threadgroup]]")
+    assert em.msl.contains("uint pf_lane_cnt [[threads_per_simdgroup]]")
+
+    // Existing TGSM 8192 words (32768 B) + 16 B Wave64 scratch overflows 32768 B -> rejected.
+    let sh_ovf = build_wave64_emulated_shader([64u32, 1u32, 1u32], 8192u32)
+    let hints_ovf = dxil_bind.OptHints.empty()
+    let _ = hints_ovf.wave64_uniform_blocks.insert(0u64)
+    assert (try plan_and_emit(sh_ovf, hints_ovf)) is .Err(.Unsupported(_))
+}
+
+priv fn build_gather_cmp_shader(extra_gather_ch: Option<u32>, cmp_ch: u32) -> dxil_parse.Shader {
+    let sh = make_cs(6u8, [8u32, 1u32, 1u32])
+    let t0 = make_res(.Srv, 0u32, 0u32, 0u32, .Some(0u32), .Texture2d { component: 9u32 }, "t0")
+    let s0 = make_res(.Sampler, 0u32, 0u32, 0u32, .Some(0u32), .Sampler, "s0")
+    let s1 = make_res(.Sampler, 1u32, 0u32, 1u32, .Some(1u32), .Sampler, "s1")
+    s1.comparison_sampler = true
+    sh.resources = [t0, s0, s1]
+    let f_ch = push_val(mut sh, .Other, .Function("dx.op.createHandle"))
+    let f_gc = push_val(mut sh, .Other, .Function("dx.op.textureGatherCmp.f32"))
+    let f_g = push_val(mut sh, .Other, .Function("dx.op.textureGather.f32"))
+    let b0 = push_val(mut sh, dxil_parse.BYTE, .Bits(0u64))
+    let b3 = push_val(mut sh, dxil_parse.BYTE, .Bits(3u64))
+    let u0 = push_val(mut sh, dxil_parse.UINT, .Zero)
+    let u1 = push_val(mut sh, dxil_parse.UINT, .Bits(1u64))
+    let u_cch = push_val(mut sh, dxil_parse.UINT, .Bits(cmp_ch.to_u64()))
+    let uu = push_val(mut sh, dxil_parse.UINT, .Undef)
+    let f0 = push_val(mut sh, dxil_parse.FLOAT, .Zero)
+    let fu = push_val(mut sh, dxil_parse.FLOAT, .Undef)
+    let bf = push_val(mut sh, dxil_parse.BOOL, .Zero)
+    let ht = push_val(mut sh, .Handle, .Result)
+    let hs0 = push_val(mut sh, .Handle, .Result)
+    let hs1 = push_val(mut sh, .Handle, .Result)
+    let rgc = push_val(mut sh, .Resource(.F32), .Result)
+    let code: Vec<dxil_parse.Inst> = [
+        inst_of(0, 0, .Some(ht), .Dx { opcode: 57u32, callee: f_ch }, [b0, u0, u0, bf])
+        inst_of(0, 1, .Some(hs0), .Dx { opcode: 57u32, callee: f_ch }, [b3, u0, u0, bf])
+        inst_of(0, 2, .Some(hs1), .Dx { opcode: 57u32, callee: f_ch }, [b3, u1, u1, bf])
+        inst_of(0, 3, .Some(rgc), .Dx { opcode: 74u32, callee: f_gc }, [ht, hs1, f0, f0, fu, fu, uu, uu, u_cch, f0])
+    ]
+    if extra_gather_ch is .Some(ech) {
+        let u_ech = push_val(mut sh, dxil_parse.UINT, .Bits(ech.to_u64()))
+        let rg = push_val(mut sh, .Resource(.F32), .Result)
+        code.push(inst_of(0, 4, .Some(rg), .Dx { opcode: 73u32, callee: f_g }, [ht, hs0, f0, f0, fu, fu, uu, uu, u_ech]))
+    }
+    sh.blocks = [dxil_parse.Block { code: move code, exit: .Return }]
+    sh
+}
+
+test "textureGatherCmp emits denormal-flushed depth gather and rejects non-red channels" {
+    let em = plan_and_emit(build_gather_cmp_shader(.Some(0u32), 0u32), dxil_bind.OptHints.empty())?
+    assert em.msl.contains("PFTexture<depth2d<float, access::sample>>")
+    assert em.msl.contains("pf_gather_cmp_2d(")
+    assert em.msl.contains("t.tex.gather(")
+    assert !em.msl.contains("component::")
+
+    // Mixing GatherGreen (channel 1) on a comparison depth view stays rejected.
+    assert (try plan_and_emit(build_gather_cmp_shader(.Some(1u32), 0u32), dxil_bind.OptHints.empty()))
+        is .Err(.Unsupported(_))
+
+    // GatherCmpGreen (channel 1) stays rejected.
+    assert (try plan_and_emit(build_gather_cmp_shader(.None, 1u32), dxil_bind.OptHints.empty()))
+        is .Err(.Unsupported(_))
+}

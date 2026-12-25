@@ -1504,11 +1504,11 @@ test "dxil unported stages return unsupported and corrupt containers fail cleanl
         }
 
         // Genuinely unsupported fixtures (DXR library stage, SM 6.7 raw gather,
-        // and floating-point `waveMatch.f32`) remain `Unsupported`.
+        // and divergent group sync `split_sync.dxil`) remain `Unsupported`.
         let unsupported_fixtures = [
             "../crates/dxil-metal/tests/fixtures/ray_paq.dxil"
             "../crates/dxil-metal/src/native_dxil/fixtures/gather_raw.dxil"
-            "../crates/dxil-metal/src/native_dxil/fixtures/match.dxil"
+            "../crates/dxil-metal/src/native_dxil/fixtures/split_sync.dxil"
         ]
         for rel in unsupported_fixtures {
             let data = read_dxil_fixture(rel)?
@@ -1531,6 +1531,13 @@ test "dxil unported stages return unsupported and corrupt containers fail cleanl
                 .Ok(p) => { p.close(); assert false }
             }
         }
+
+        // SM 6.5 floating-point `waveMatch.f32` (`match.dxil`) now compiles cleanly via `pf_wave_match_f32`.
+        let match_bytes = read_dxil_fixture("../crates/dxil-metal/src/native_dxil/fixtures/match.dxil")?
+        let match_pso = ComputePipeline.create(dev, comp, ComputePipelineDesc {
+            shader: .Dxil { bytes: match_bytes }
+        })?
+        match_pso.close()
 
         // SM 6.8 vertex shader (`native_graphics_system.vs.dxil`) now translates cleanly in
         // `native-dxil` (both via `.Dxil` and DXBC-wrapped `.Dxbc`) when paired with a rasterized target.

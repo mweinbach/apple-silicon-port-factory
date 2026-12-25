@@ -212,8 +212,10 @@ test "wave64 rejects non-cs non-multiple-of-64 divergent cf overflow and unsuppo
     u_match.record_opcode(OP_WAVE_MATCH, true)
     assert_unsupported(try plan_wave64(.Compute, ctx_64, [64u32, 1u32, 1u32], u_match, 0u64), "plan w64 match")
 
-    // 32-lane floating WaveMatch gate stays closed (`match.dxil` untouched).
-    assert_unsupported(try lower_wave_op(WaveConfig.for_stage(.Compute), .Match { value: "f", ty: .F32 }, mut flags), "32-lane f32 waveMatch")
+    // 32-lane floating WaveMatch lowers cleanly; Wave64 WaveMatch and f64 stay rejected.
+    let f32_match = lower_wave_op(WaveConfig.for_stage(.Compute), .Match { value: "f", ty: .F32 }, mut flags)?
+    assert f32_match.expr == "pf_wave_match_f32(float(f), pf_lane_idx, pf_lane_cnt)"
+    assert_unsupported(try lower_wave_op(uni_cfg, .Match { value: "f", ty: .F32 }, mut flags), "w64 f32 waveMatch")
 
     // TGSM budget overflow (including saturating addition against `u64::MAX`).
     let u_red = Wave64Usage.none()

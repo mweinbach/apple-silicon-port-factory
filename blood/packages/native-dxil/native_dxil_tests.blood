@@ -401,12 +401,10 @@ test "unsupported stages and features return Error.Unsupported" {
     provide { std.sys.SystemFs } {
         let unsupported_paths = [
             "../crates/dxil-metal/tests/fixtures/ray_paq.dxil"
-            // `match.dxil` exercises `WaveMatch(float)`, rejected for signed zero/NaN matching Rust.
-            "../crates/dxil-metal/src/native_dxil/fixtures/match.dxil"
             "../crates/dxil-metal/src/native_dxil/fixtures/vertex_wave.dxil"
-            "../crates/dxil-metal/src/native_dxil/fixtures/wide.dxil"
             "../crates/dxil-metal/src/native_dxil/fixtures/include_helpers.dxil"
-            "../crates/dxil-metal/src/native_dxil/fixtures/equal.dxil"
+            "../crates/dxil-metal/src/native_dxil/fixtures/split_sync.dxil"
+            "../crates/dxil-metal/src/native_dxil/fixtures/gather_raw.dxil"
         ]
         for path in unsupported_paths {
             let data = std.sys.Fs.read(path)?
@@ -416,13 +414,18 @@ test "unsupported stages and features return Error.Unsupported" {
             assert info.unsupported_reason.is_some()
         }
 
-        // Previously deferred HS, DS, GS adjacency, MS, and ROV fixtures now translate cleanly.
+        // Previously deferred HS, DS, GS adjacency, MS, ROV, Wave64, float WaveAllEqual/WaveMatch,
+        // and GatherCmp fixtures now translate cleanly.
         for unlocked_stage in [
             "../crates/dxil-metal/tests/fixtures/entry_hull_v2.hs.dxil"
             "../crates/dxil-metal/tests/fixtures/tessellation/comparison.ds.dxil"
             "../crates/dxil-metal/tests/fixtures/geometry/Adjacent.dxil"
             "../crates/dxil-metal/src/native_dxil/fixtures/guard_stages.ms.dxil"
             "../crates/dxil-metal/tests/fixtures/standalone_ordered.ps.dxil"
+            "../crates/dxil-metal/src/native_dxil/fixtures/wide.dxil"
+            "../crates/dxil-metal/src/native_dxil/fixtures/equal.dxil"
+            "../crates/dxil-metal/src/native_dxil/fixtures/match.dxil"
+            "../crates/dxil-metal/src/native_dxil/fixtures/gather_depth.dxil"
         ] {
             let udata = std.sys.Fs.read(unlocked_stage)?
             assert inspect(udata)?.supported
@@ -650,17 +653,17 @@ test "sweeps all 392 tracked dxil fixtures end-to-end" {
                 }
             }
         }
-        assert ok_strict == 374u64
-        assert unsup_strict == 18u64
+        assert ok_strict == 378u64
+        assert unsup_strict == 14u64
         assert inv_strict == 0u64
-        assert ok_unopt == 374u64
-        assert unsup_unopt == 18u64
+        assert ok_unopt == 378u64
+        assert unsup_unopt == 14u64
         assert inv_unopt == 0u64
-        assert ok_compat == 374u64
-        assert unsup_compat == 18u64
+        assert ok_compat == 378u64
+        assert unsup_compat == 14u64
         assert inv_compat == 0u64
-        assert inspect_supported == 374u64
-        assert inspect_unsup == 18u64
+        assert inspect_supported == 378u64
+        assert inspect_unsup == 14u64
         assert guard_unobs_ok == 6u64
 
         // All 8 `dxil_opt`-refined undef-PHI shaders (12 edges total) emit cleanly,
@@ -668,13 +671,13 @@ test "sweeps all 392 tracked dxil fixtures end-to-end" {
         assert refined_shaders == 8u64
         assert refined_edges == 12u64
         assert stats_sum.refined_phis == 12u64
-        assert stats_sum.rounds == 495u64
+        assert stats_sum.rounds == 499u64
 
-        // Exact `Unsupported` breakdown (all 18 classified).
+        // Exact `Unsupported` breakdown (all 14 classified).
         assert unsup_stage == 1u64
         assert unsup_gs_adj == 0u64
         assert unsup_gs_stream == 0u64
-        assert unsup_wave == 5u64
+        assert unsup_wave == 2u64
         assert unsup_conv_sync == 1u64
         assert unsup_conv_deriv == 0u64
         assert unsup_unobs_phi == 0u64
@@ -684,7 +687,7 @@ test "sweeps all 392 tracked dxil fixtures end-to-end" {
         assert unsup_rov == 0u64
         assert unsup_f64_bin == 0u64
         assert unsup_inc_rt == 0u64
-        assert unsup_cmp_gather == 1u64
+        assert unsup_cmp_gather == 0u64
         assert unsup_parse_other == 3u64
         assert unsup_unclassified == 0u64
     }
@@ -730,7 +733,7 @@ priv fn run_metal_strict_shard(
             compiled += 1u64
         }
     }?
-    assert ok_idx == 374u64
+    assert ok_idx == 378u64
     assert compiled > 0u64
     failed == 0u64
 }
