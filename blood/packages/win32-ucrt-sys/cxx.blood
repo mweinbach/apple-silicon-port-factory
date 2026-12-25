@@ -303,6 +303,7 @@ pub fn ucrt_cxx_register_exception_object(
     let nparams = rd_u32(rec_va + 0x18u64) ?? 0u32
     let obj = if nparams >= 2u32 { rd_u64(rec_va + 0x28u64) ?? 0u64 } else { 0u64 }
     if ucrt_create_frame_info(mut state, storage_va, obj) == 0u64 { return 0i32 }
+    win32_crt.crt_cxx_track_frame(mut crt, storage_va, obj)
     let cur_exc_slot = win32_crt.crt_current_exception(mut crt)
     let cur_ctx_slot = win32_crt.crt_current_exception_context(mut crt)
     let prev_rec = if cur_exc_slot != 0u64 { rd_u64(cur_exc_slot) ?? 0u64 } else { 0u64 }
@@ -323,6 +324,7 @@ pub fn ucrt_cxx_unregister_exception_object(
     if !span_ok(storage_va, 32u64) { return }
     let prev_rec = rd_u64(storage_va + 16u64) ?? NO_RECORD
     if prev_rec == NO_RECORD || !unlink_frame_node(mut state, storage_va) { return }
+    win32_crt.crt_cxx_untrack_frame(mut crt, storage_va)
     let prev_ctx = rd_u64(storage_va + 24u64) ?? 0u64
     let cur_exc_slot = win32_crt.crt_current_exception(mut crt)
     let cur_ctx_slot = win32_crt.crt_current_exception_context(mut crt)

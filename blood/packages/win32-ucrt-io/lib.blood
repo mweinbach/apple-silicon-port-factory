@@ -339,6 +339,7 @@ pub struct UcrtIoState {
     priv tempnam_next: u32
     // Per-thread implicit guest buffers & slots keyed by `current_tid_u64()`.
     priv cvt_bufs: Map<u64, u64>
+    priv mbcasemap_threads: Map<u64, u64>
     priv tmpnam_narrow_bufs: Map<u64, u64>
     priv tmpnam_wide_bufs: Map<u64, u64>
     priv wcstok_slots: Map<u64, u64>
@@ -396,6 +397,7 @@ pub fn UcrtIoState.new() -> UcrtIoState needs { port_guest_mem.GuestMemSys } fai
         tmpnam_counters: [0u32, 0u32, 0u32, 0u32]
         tempnam_next: 1u32
         cvt_bufs: Map.new()
+        mbcasemap_threads: Map.new()
         tmpnam_narrow_bufs: Map.new()
         tmpnam_wide_bufs: Map.new()
         wcstok_slots: Map.new()
@@ -428,6 +430,7 @@ pub fn UcrtIoState.destroy(mut state: UcrtIoState) needs { port_guest_mem.GuestM
     state.conio_wide_pb.clear()
     state.tmp_dir_cached = .None
     state.cvt_bufs.clear()
+    state.mbcasemap_threads.clear()
     state.tmpnam_narrow_bufs.clear()
     state.tmpnam_wide_bufs.clear()
     state.wcstok_slots.clear()
@@ -463,6 +466,16 @@ priv fn tmp_env_name_va(state: UcrtIoState) -> u64 {
 /// Writable 4 KiB staging buffer inside `state`'s RW page.
 priv fn io_scratch_va(state: UcrtIoState) -> u64 {
     if state.destroyed || state.rw_page_va == 0u64 { 0u64 } else { state.rw_page_va + RW_OFF_SCRATCH }
+}
+
+priv fn get_tls_mbcasemap_buf(mut state: UcrtIoState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    let tid = current_tid_u64()
+    if state.mbcasemap_threads.lookup(tid) is .Some(va) { return va }
+    let .Some(va) = io_arena_alloc(mut state.arena, 256u64, 8u64) else { return 0u64 }
+    init_mbcasemap_table(va)
+    state.mbcasemap_threads.insert(tid, va)
+    va
 }
 
 priv fn get_tls_cvt_buf(mut state: UcrtIoState) -> u64 needs { port_guest_mem.GuestMemSys } {
@@ -573,6 +586,31 @@ priv fn rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
 priv fn rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
     if !span_ok(addr, 8u64) { return .None }
     .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+priv fn resolve_mbcs_cp(locale_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    let cp = UcrtIoHost.mbcs_codepage(locale_va)
+    if cp != 0u32 || locale_va < 0x10000u64 { return cp }
+    let mb_va = rd_u64(locale_va + 8u64) ?? 0u64
+    if mb_va < 0x10000u64 { return 0u32 }
+    rd_u32(mb_va + 4u64) ?? 0u32
+}
+
+priv fn resolve_ctype_cp(locale_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    let cp = UcrtIoHost.ctype_codepage(locale_va)
+    if cp != 0u32 || locale_va < 0x10000u64 { return cp }
+    let li = rd_u64(locale_va) ?? 0u64
+    if li < 0x10000u64 { return 0u32 }
+    let pctype = rd_u64(li) ?? 0u64
+    let max_u = (rd_u32(li + 8u64) ?? 0u32).cast_signed()
+    let lo = (pctype & 0xFFFF_FFFFu64).to_u32()
+    let hi = (pctype >> 32u64).to_u32()
+    if pctype >= 0x10000u64 && (pctype & 1u64) == 0u64 && max_u >= 1i32 && max_u <= 4i32
+        && !(lo >= 1u32 && lo <= 1024u32 && hi <= 65001u32)
+    {
+        return rd_u32(li + 12u64) ?? 0u32
+    }
+    rd_u32(li + 4u64) ?? 0u32
 }
 
 priv fn wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {

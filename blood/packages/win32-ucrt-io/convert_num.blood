@@ -382,6 +382,18 @@ priv fn locale_decimal_units(locale_va: u64) -> Vec<u32> needs { UcrtIoHost } {
     out
 }
 
+priv fn locale_decimal_units_crt(crt: win32_crt.CrtState, locale_va: u64) -> Vec<u32> needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    let dec = UcrtIoHost.numeric_decimal(locale_va)
+    if (dec.is_empty() || dec == ".") && locale_va != 0u64 {
+        if win32_crt.crt_locale_decimal_point_any(crt, locale_va) is .Some(dp) {
+            let out: Vec<u32> = Vec.with_capacity(1)
+            out.push(dp.to_u32())
+            return out
+        }
+    }
+    locale_decimal_units(locale_va)
+}
+
 priv fn read_float_prefix_units(src_va: u64, wide: bool) -> Vec<u32> needs { port_guest_mem.GuestMemSys } {
     let out: Vec<u32> = Vec.with_capacity(64)
     let i: u64 = 0u64
@@ -417,7 +429,7 @@ priv fn parse_double_guest(
         return (0.0, false)
     }
     let units = read_float_prefix_units(src_va, wide)
-    let dec = locale_decimal_units(locale_va)
+    let dec = locale_decimal_units_crt(crt, locale_va)
     let (v, used, range) = scan_float_units(units.view_of(), dec.view_of())
     if end_va != 0u64 {
         let step: u64 = if wide { 2u64 } else { 1u64 }

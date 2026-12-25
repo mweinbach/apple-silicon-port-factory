@@ -99,15 +99,15 @@ priv fn parse_int_common(
     x86_eh.GuestDispatch,
     MsvcrtExtHost,
 } {
-    if end_va != 0u64 {
-        let _ = g_wr_u64(end_va, input_va)
-    }
     if input_va == 0u64 || (base_in != 0 && (base_in < 2 || base_in > 36)) {
         let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
         if dispatch_invalid_param(crt, vc120, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(out) {
             return res_ok(out)
         }
         return if is_64 { res_u64(0u64) } else { res_u32(0u32) }
+    }
+    if end_va != 0u64 {
+        let _ = g_wr_u64(end_va, input_va)
     }
 
     let idx = 0u64
@@ -134,13 +134,9 @@ priv fn parse_int_common(
         if cur == 48u32 {
             let nxt = read_unit(input_va, idx + 1u64, wide) ?? 0u32
             if nxt == 88u32 || nxt == 120u32 {
-                let d2 = read_unit(input_va, idx + 2u64, wide) ?? 0u32
-                if digit_value(d2) >= 0 && digit_value(d2) < 16 {
-                    base = 16
-                    idx += 2u64
-                } else {
-                    base = 8
-                }
+                // Pre-UCRT treats `0x` as hex even with no following digit so `endptr` stays at `input_va`.
+                base = 16
+                idx += 2u64
             } else {
                 base = 8
             }
@@ -207,7 +203,8 @@ priv fn parse_int_common(
     // Unsigned
     if overflow {
         let _ = win32_crt.crt_set_errno(mut crt, win32_crt.ERANGE)
-        return if is_64 { res_u64(std.u64.MAX) } else { res_u32(0xFFFF_FFFFu32) }
+        let out_ov = if neg { 1u64 } else { max_u }
+        return if is_64 { res_u64(out_ov) } else { res_u32(low_u32(out_ov)) }
     }
     let out_u = if neg {
         std.u64.wrapping_sub(0u64, acc) & max_u
@@ -276,6 +273,8 @@ priv fn op_int_fmt(
     let is_64 = (flags & 8u32) != 0u32
     let secure = (flags & 16u32) != 0u32
 
+    let is_ulto = !is_signed && !is_64
+    let is_ui64 = !is_signed && is_64
     let raw_val = a.rcx
     let buf_va = a.rdx
     let cap = if secure { a.r8 } else { std.u64.MAX }
@@ -283,16 +282,20 @@ priv fn op_int_fmt(
 
     if buf_va == 0u64 || cap == 0u64 {
         let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
-        if dispatch_invalid_param(crt, vc, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(out) {
-            return res_ok(out)
+        if !is_ulto {
+            if dispatch_invalid_param(crt, vc, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(out) {
+                return res_ok(out)
+            }
         }
         return if secure { res_i32(win32_crt.EINVAL) } else { res_u64(0u64) }
     }
     if base < 2 || base > 36 {
         write_unit(buf_va, 0u64, wide, 0u8)
         let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
-        if dispatch_invalid_param(crt, vc, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(out) {
-            return res_ok(out)
+        if !is_ulto {
+            if dispatch_invalid_param(crt, vc, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(out) {
+                return res_ok(out)
+            }
         }
         return if secure { res_i32(win32_crt.EINVAL) } else { res_u64(0u64) }
     }
@@ -330,12 +333,28 @@ priv fn op_int_fmt(
             rem_val = rem_val / base_u
         }
     }
-    let need = dlen + (if neg { 1u64 } else { 0u64 }) + 1u64
-    if need > cap {
+    let total_len = dlen + (if neg { 1u64 } else { 0u64 })
+    if neg {
+        digits[dlen] = 45u8
+    }
+    if total_len >= cap {
+        if is_ui64 {
+            let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+            if dispatch_invalid_param(crt, vc, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(out) {
+                return res_ok(out)
+            }
+            return if secure { res_i32(win32_crt.EINVAL) } else { res_u64(0u64) }
+        }
+        let sign_off: u64 = if neg { 1u64 } else { 0u64 }
+        for i in 1u64..cap {
+            write_unit(buf_va, i, wide, digits[i - sign_off])
+        }
         write_unit(buf_va, 0u64, wide, 0u8)
         let _ = win32_crt.crt_set_errno(mut crt, win32_crt.ERANGE)
-        if dispatch_invalid_param(crt, vc, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(out) {
-            return res_ok(out)
+        if !is_ulto {
+            if dispatch_invalid_param(crt, vc, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(out) {
+                return res_ok(out)
+            }
         }
         return if secure { res_i32(win32_crt.ERANGE) } else { res_u64(0u64) }
     }

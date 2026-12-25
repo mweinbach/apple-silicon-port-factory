@@ -634,7 +634,7 @@ priv fn dispatch_crt_beh_time(
     mut state: CrtState,
     id: u32,
     args: Win64Args,
-) -> Option<CrtCallOutcome> needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+) -> Option<CrtCallOutcome> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, x86_eh.GuestDispatch } {
     match id {
         EXP_GMTIME64 => {
             if args.rcx == 0u64 {
@@ -642,7 +642,7 @@ priv fn dispatch_crt_beh_time(
                 crt_invalid_parameter_noinfo(state)
                 return .Some(.Return64(0u64))
             }
-            .Some(.Return64(crt_gmtime64(mut state, args.rcx)))
+            .Some(.Return64(beh_gmtime64_with_io(mut state, args.rcx)))
         }
         EXP_LOCALTIME64 => {
             if args.rcx == 0u64 {
@@ -650,7 +650,7 @@ priv fn dispatch_crt_beh_time(
                 crt_invalid_parameter_noinfo(state)
                 return .Some(.Return64(0u64))
             }
-            .Some(.Return64(crt_localtime64(mut state, args.rcx)))
+            .Some(.Return64(beh_localtime64_with_io(mut state, args.rcx)))
         }
         EXP_GMTIME64_S => {
             let (rc, inv) = beh_gmtime64_s_inner(mut state, args.rcx, args.rdx)
@@ -938,6 +938,7 @@ priv fn dispatch_crt_beh_override(
     args: Win64Args,
 ) -> Option<CrtCallOutcome> needs {
     port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
     CrtAllocator,
     CrtStdio,
     x86_eh.GuestDispatch,

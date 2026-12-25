@@ -78,7 +78,15 @@ priv fn dispatch_range_0(
         8u32 => ok_res(ret_i32(ucrt_isascii(a.i32(0u64)))) // __isascii
         9u32 => ok_res(ret_i32(ucrt_iscsym(a.i32(0u64)))) // __iscsym
         10u32 => ok_res(ret_i32(ucrt_iscsymf(a.i32(0u64)))) // __iscsymf
-        11u32 => ok_res(ret_u64(ucrt_p_mbcasemap(state))) // __p__mbcasemap
+        11u32 => {
+            win32_crt.crt_register_mbcasemap_va(mut crt, state.mbcasemap_va())
+            let va = if win32_crt.crt_is_per_thread_locale(crt) {
+                get_tls_mbcasemap_buf(mut state)
+            } else {
+                state.mbcasemap_va()
+            }
+            ok_res(ret_u64(va))
+        } // __p__mbcasemap
         12u32 => ok_res(ret_u64(ucrt_pwctype_func(state))) // __pwctype_func
         13u32 => ok_res(ret_i32(ucrt_vfprintf_mode(state, mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), false, true, false))) // __stdio_common_vfprintf_p
         14u32 => ok_res(ret_i32(ucrt_vfscanf(mut state, mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), false))) // __stdio_common_vfscanf
@@ -140,7 +148,11 @@ priv fn dispatch_range_0(
         70u32 => ok_res(ret_u64(io_fwrite(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64)))) // _fwrite_nolock
         71u32 => ok_res(ret_u64(ucrt_gcvt(mut crt, xmm.f64(0u64), a.i32(1u64), a.arg(2u64)))) // _gcvt
         72u32 => ok_res(ret_i32(ucrt_gcvt_s(mut crt, a.arg(0u64), a.arg(1u64), xmm.f64(2u64), a.i32(3u64)))) // _gcvt_s
-        73u32 => ok_res(ret_i32(ucrt_get_printf_count_output(state))) // _get_printf_count_output
+        73u32 => {
+            let v = win32_crt.crt_get_printf_count_output(crt)
+            state.printf_count_output = v != 0i32
+            ok_res(ret_i32(v))
+        } // _get_printf_count_output
         74u32 => ok_res(ret_i32(io_fgetc(mut crt, a.arg(0u64)))) // _getc_nolock
         75u32 => ok_res(ret_i32(ucrt_getch_nolock(mut state, mut crt))) // _getch_nolock
         76u32 => ok_res(ret_i32(ucrt_getche(mut state, mut crt))) // _getche
@@ -158,30 +170,30 @@ priv fn dispatch_range_0(
         88u32 => ok_res(ret_i32(ucrt_xtoa_s(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.i32(3u64), true, true, false))) // _i64toa_s
         89u32 => ok_res(ret_u64(ucrt_xtoa(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), true, true, true))) // _i64tow
         90u32 => ok_res(ret_i32(ucrt_xtoa_s(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.i32(3u64), true, true, true))) // _i64tow_s
-        91u32 => ok_res(ret_i32(ucrt_isctype_l(a.i32(0u64), (CT_ALPHA_MASK | CT_DIGIT).to_u32().cast_signed(), a.arg(1u64)))) // _isalnum_l
-        92u32 => ok_res(ret_i32(ucrt_isctype_l(a.i32(0u64), CT_ALPHA_MASK.to_u32().cast_signed(), a.arg(1u64)))) // _isalpha_l
-        93u32 => ok_res(ret_i32(ucrt_isctype_l(a.i32(0u64), CT_CONTROL.to_u32().cast_signed(), a.arg(1u64)))) // _iscntrl_l
-        94u32 => ok_res(ret_i32(ucrt_isctype_l(a.i32(0u64), a.i32(1u64), 0u64))) // _isctype
-        95u32 => ok_res(ret_i32(ucrt_isctype_l(a.i32(0u64), a.i32(1u64), a.arg(2u64)))) // _isctype_l
-        96u32 => ok_res(ret_i32(ucrt_isctype_l(a.i32(0u64), CT_DIGIT.to_u32().cast_signed(), a.arg(1u64)))) // _isdigit_l
-        97u32 => ok_res(ret_i32(ucrt_isctype_l(a.i32(0u64), (CT_ALPHA_MASK | CT_DIGIT | CT_PUNCT).to_u32().cast_signed(), a.arg(1u64)))) // _isgraph_l
-        98u32 => ok_res(ret_i32(ucrt_isctype_l(a.i32(0u64), CT_LOWER.to_u32().cast_signed(), a.arg(1u64)))) // _islower_l
-        99u32 => ok_res(ret_i32(ucrt_ismbb_class(a.u32(0u64), 0u64, MB_ALNUM, K_TEXT))) // _ismbbalnum
-        100u32 => ok_res(ret_i32(ucrt_ismbb_class(a.u32(0u64), a.arg(1u64), MB_ALNUM, K_TEXT))) // _ismbbalnum_l
-        101u32 => ok_res(ret_i32(ucrt_ismbb_class(a.u32(0u64), 0u64, CT_ALPHA_MASK, K_TEXT))) // _ismbbalpha
-        102u32 => ok_res(ret_i32(ucrt_ismbb_class(a.u32(0u64), a.arg(1u64), CT_ALPHA_MASK, K_TEXT))) // _ismbbalpha_l
+        91u32 => ok_res(ret_i32(ucrt_isctype_l_mem(a.i32(0u64), (CT_ALPHA_MASK | CT_DIGIT).to_u32().cast_signed(), a.arg(1u64)))) // _isalnum_l
+        92u32 => ok_res(ret_i32(ucrt_isctype_l_mem(a.i32(0u64), CT_ALPHA_MASK.to_u32().cast_signed(), a.arg(1u64)))) // _isalpha_l
+        93u32 => ok_res(ret_i32(ucrt_isctype_l_mem(a.i32(0u64), CT_CONTROL.to_u32().cast_signed(), a.arg(1u64)))) // _iscntrl_l
+        94u32 => ok_res(ret_i32(ucrt_isctype_l_mem(a.i32(0u64), a.i32(1u64), 0u64))) // _isctype
+        95u32 => ok_res(ret_i32(ucrt_isctype_l_mem(a.i32(0u64), a.i32(1u64), a.arg(2u64)))) // _isctype_l
+        96u32 => ok_res(ret_i32(ucrt_isctype_l_mem(a.i32(0u64), CT_DIGIT.to_u32().cast_signed(), a.arg(1u64)))) // _isdigit_l
+        97u32 => ok_res(ret_i32(ucrt_isctype_l_mem(a.i32(0u64), (CT_ALPHA_MASK | CT_DIGIT | CT_PUNCT).to_u32().cast_signed(), a.arg(1u64)))) // _isgraph_l
+        98u32 => ok_res(ret_i32(ucrt_isctype_l_mem(a.i32(0u64), CT_LOWER.to_u32().cast_signed(), a.arg(1u64)))) // _islower_l
+        99u32 => ok_res(ret_i32(ucrt_ismbb_class_mem(a.u32(0u64), 0u64, MB_ALNUM, K_TEXT))) // _ismbbalnum
+        100u32 => ok_res(ret_i32(ucrt_ismbb_class_mem(a.u32(0u64), a.arg(1u64), MB_ALNUM, K_TEXT))) // _ismbbalnum_l
+        101u32 => ok_res(ret_i32(ucrt_ismbb_class_mem(a.u32(0u64), 0u64, CT_ALPHA_MASK, K_TEXT))) // _ismbbalpha
+        102u32 => ok_res(ret_i32(ucrt_ismbb_class_mem(a.u32(0u64), a.arg(1u64), CT_ALPHA_MASK, K_TEXT))) // _ismbbalpha_l
         103u32 => ok_res(ret_i32(ucrt_ismbbblank_l(a.u32(0u64), 0u64))) // _ismbbblank
         104u32 => ok_res(ret_i32(ucrt_ismbbblank_l(a.u32(0u64), a.arg(1u64)))) // _ismbbblank_l
-        105u32 => ok_res(ret_i32(ucrt_ismbb_class(a.u32(0u64), 0u64, MB_GRAPH, K_TEXT | K_PUNCT))) // _ismbbgraph
-        106u32 => ok_res(ret_i32(ucrt_ismbb_class(a.u32(0u64), a.arg(1u64), MB_GRAPH, K_TEXT | K_PUNCT))) // _ismbbgraph_l
-        107u32 => ok_res(ret_i32(ucrt_ismbb_class(a.u32(0u64), 0u64, 0u16, K_TEXT))) // _ismbbkalnum
-        108u32 => ok_res(ret_i32(ucrt_ismbb_class(a.u32(0u64), a.arg(1u64), 0u16, K_TEXT))) // _ismbbkalnum_l
-        109u32 => ok_res(ret_i32(ucrt_ismbb_class(a.u32(0u64), 0u64, 0u16, K_TEXT | K_PUNCT))) // _ismbbkprint
-        110u32 => ok_res(ret_i32(ucrt_ismbb_class(a.u32(0u64), a.arg(1u64), 0u16, K_TEXT | K_PUNCT))) // _ismbbkprint_l
-        111u32 => ok_res(ret_i32(ucrt_ismbb_class(a.u32(0u64), 0u64, 0u16, K_PUNCT))) // _ismbbkpunct
-        112u32 => ok_res(ret_i32(ucrt_ismbb_class(a.u32(0u64), a.arg(1u64), 0u16, K_PUNCT))) // _ismbbkpunct_l
-        113u32 => ok_res(ret_i32(ucrt_ismbb_class(a.u32(0u64), 0u64, MB_GRAPH | CT_BLANK, K_TEXT | K_PUNCT))) // _ismbbprint
-        114u32 => ok_res(ret_i32(ucrt_ismbb_class(a.u32(0u64), a.arg(1u64), MB_GRAPH | CT_BLANK, K_TEXT | K_PUNCT))) // _ismbbprint_l
+        105u32 => ok_res(ret_i32(ucrt_ismbb_class_mem(a.u32(0u64), 0u64, MB_GRAPH, K_TEXT | K_PUNCT))) // _ismbbgraph
+        106u32 => ok_res(ret_i32(ucrt_ismbb_class_mem(a.u32(0u64), a.arg(1u64), MB_GRAPH, K_TEXT | K_PUNCT))) // _ismbbgraph_l
+        107u32 => ok_res(ret_i32(ucrt_ismbb_class_mem(a.u32(0u64), 0u64, 0u16, K_TEXT))) // _ismbbkalnum
+        108u32 => ok_res(ret_i32(ucrt_ismbb_class_mem(a.u32(0u64), a.arg(1u64), 0u16, K_TEXT))) // _ismbbkalnum_l
+        109u32 => ok_res(ret_i32(ucrt_ismbb_class_mem(a.u32(0u64), 0u64, 0u16, K_TEXT | K_PUNCT))) // _ismbbkprint
+        110u32 => ok_res(ret_i32(ucrt_ismbb_class_mem(a.u32(0u64), a.arg(1u64), 0u16, K_TEXT | K_PUNCT))) // _ismbbkprint_l
+        111u32 => ok_res(ret_i32(ucrt_ismbb_class_mem(a.u32(0u64), 0u64, 0u16, K_PUNCT))) // _ismbbkpunct
+        112u32 => ok_res(ret_i32(ucrt_ismbb_class_mem(a.u32(0u64), a.arg(1u64), 0u16, K_PUNCT))) // _ismbbkpunct_l
+        113u32 => ok_res(ret_i32(ucrt_ismbb_class_mem(a.u32(0u64), 0u64, MB_GRAPH | CT_BLANK, K_TEXT | K_PUNCT))) // _ismbbprint
+        114u32 => ok_res(ret_i32(ucrt_ismbb_class_mem(a.u32(0u64), a.arg(1u64), MB_GRAPH | CT_BLANK, K_TEXT | K_PUNCT))) // _ismbbprint_l
         _ => ok_res(.Unimplemented)
     }
 }
@@ -194,16 +206,16 @@ priv fn dispatch_range_1(
     xmm: win32_crt.Win64XmmArgs,
 ) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, win32_crt.CrtAllocator, win32_crt.CrtCallbackRunner, UcrtIoHost } {
     match id {
-        115u32 => ok_res(ret_i32(ucrt_ismbb_class(a.u32(0u64), 0u64, CT_PUNCT, K_PUNCT))) // _ismbbpunct
-        116u32 => ok_res(ret_i32(ucrt_ismbb_class(a.u32(0u64), a.arg(1u64), CT_PUNCT, K_PUNCT))) // _ismbbpunct_l
+        115u32 => ok_res(ret_i32(ucrt_ismbb_class_mem(a.u32(0u64), 0u64, CT_PUNCT, K_PUNCT))) // _ismbbpunct
+        116u32 => ok_res(ret_i32(ucrt_ismbb_class_mem(a.u32(0u64), a.arg(1u64), CT_PUNCT, K_PUNCT))) // _ismbbpunct_l
         117u32 => ok_res(ret_i32(ucrt_ismbcblank_l(a.u32(0u64), 0u64))) // _ismbcblank
         118u32 => ok_res(ret_i32(ucrt_ismbcblank_l(a.u32(0u64), a.arg(1u64)))) // _ismbcblank_l
-        119u32 => ok_res(ret_i32(ucrt_isctype_l(a.i32(0u64), (CT_ALPHA_MASK | CT_DIGIT | CT_PUNCT | CT_BLANK).to_u32().cast_signed(), a.arg(1u64)))) // _isprint_l
-        120u32 => ok_res(ret_i32(ucrt_isctype_l(a.i32(0u64), CT_PUNCT.to_u32().cast_signed(), a.arg(1u64)))) // _ispunct_l
-        121u32 => ok_res(ret_i32(ucrt_isctype_l(a.i32(0u64), CT_SPACE.to_u32().cast_signed(), a.arg(1u64)))) // _isspace_l
-        122u32 => ok_res(ret_i32(ucrt_isctype_l(a.i32(0u64), CT_UPPER.to_u32().cast_signed(), a.arg(1u64)))) // _isupper_l
+        119u32 => ok_res(ret_i32(ucrt_isctype_l_mem(a.i32(0u64), (CT_ALPHA_MASK | CT_DIGIT | CT_PUNCT | CT_BLANK).to_u32().cast_signed(), a.arg(1u64)))) // _isprint_l
+        120u32 => ok_res(ret_i32(ucrt_isctype_l_mem(a.i32(0u64), CT_PUNCT.to_u32().cast_signed(), a.arg(1u64)))) // _ispunct_l
+        121u32 => ok_res(ret_i32(ucrt_isctype_l_mem(a.i32(0u64), CT_SPACE.to_u32().cast_signed(), a.arg(1u64)))) // _isspace_l
+        122u32 => ok_res(ret_i32(ucrt_isctype_l_mem(a.i32(0u64), CT_UPPER.to_u32().cast_signed(), a.arg(1u64)))) // _isupper_l
         123u32 => ok_res(ret_i32(ucrt_iswctype(a.u16(0u64), a.u16(1u64)))) // _iswctype_l
-        124u32 => ok_res(ret_i32(ucrt_isctype_l(a.i32(0u64), CT_HEX.to_u32().cast_signed(), a.arg(1u64)))) // _isxdigit_l
+        124u32 => ok_res(ret_i32(ucrt_isctype_l_mem(a.i32(0u64), CT_HEX.to_u32().cast_signed(), a.arg(1u64)))) // _isxdigit_l
         125u32 => ok_res(ret_u64(ucrt_xtoa(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), true, false, false))) // _itoa
         126u32 => ok_res(ret_i32(ucrt_xtoa_s(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.i32(3u64), true, false, false))) // _itoa_s
         127u32 => ok_res(ret_u64(ucrt_xtoa(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), true, false, true))) // _itow
@@ -225,10 +237,10 @@ priv fn dispatch_range_1(
         143u32 => ok_res(ret_i32(ucrt_mbccpy_s_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64)))) // _mbccpy_s_l
         144u32 => ok_res(ret_u64(ucrt_mbclen_l(a.arg(0u64), 0u64))) // _mbclen
         145u32 => ok_res(ret_u64(ucrt_mbclen_l(a.arg(0u64), a.arg(1u64)))) // _mbclen_l
-        146u32 => ok_res(.Return(ucrt_mbccase_l(a.u32(0u64), 0u64, false))) // _mbctolower
-        147u32 => ok_res(.Return(ucrt_mbccase_l(a.u32(0u64), a.arg(1u64), false))) // _mbctolower_l
-        148u32 => ok_res(.Return(ucrt_mbccase_l(a.u32(0u64), 0u64, true))) // _mbctoupper
-        149u32 => ok_res(.Return(ucrt_mbccase_l(a.u32(0u64), a.arg(1u64), true))) // _mbctoupper_l
+        146u32 => ok_res(.Return(ucrt_mbccase_l_mem(a.u32(0u64), 0u64, false))) // _mbctolower
+        147u32 => ok_res(.Return(ucrt_mbccase_l_mem(a.u32(0u64), a.arg(1u64), false))) // _mbctolower_l
+        148u32 => ok_res(.Return(ucrt_mbccase_l_mem(a.u32(0u64), 0u64, true))) // _mbctoupper
+        149u32 => ok_res(.Return(ucrt_mbccase_l_mem(a.u32(0u64), a.arg(1u64), true))) // _mbctoupper_l
         150u32 => ok_res(ret_i32(ucrt_mblen_l(a.arg(0u64), a.arg(1u64), a.arg(2u64)))) // _mblen_l
         151u32 => ok_res(ret_i32(ucrt_mbscat_s_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), 0u64))) // _mbscat_s
         152u32 => ok_res(ret_i32(ucrt_mbscat_s_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64)))) // _mbscat_s_l
@@ -365,7 +377,11 @@ priv fn dispatch_range_2(
         271u32 => ok_res(ret_u64(ucrt_rotl64(a.arg(0u64), a.i32(1u64)))) // _rotl64
         272u32 => ok_res(.Return(ucrt_rotr32(a.u32(0u64), a.i32(1u64)))) // _rotr
         273u32 => ok_res(ret_u64(ucrt_rotr64(a.arg(0u64), a.i32(1u64)))) // _rotr64
-        274u32 => ok_res(ret_i32(ucrt_set_printf_count_output(mut state, a.i32(0u64)))) // _set_printf_count_output
+        274u32 => {
+            let en = a.i32(0u64)
+            let _ = ucrt_set_printf_count_output(mut state, en)
+            ok_res(ret_i32(win32_crt.crt_set_printf_count_output(mut crt, en)))
+        } // _set_printf_count_output
         275u32 => ok_res(ret_i32(ucrt_setmaxstdio(mut state, mut crt, a.i32(0u64)))) // _setmaxstdio
         276u32 => ok_res(ret_i32(ucrt_sopen(state, mut crt, a.arg(0u64), a.i32(1u64), a.i32(2u64), a.i32(3u64), false))) // _sopen
         277u32 => ok_res(ret_i32(ucrt_sopen_s(state, mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), a.i32(3u64), a.i32(4u64), false))) // _sopen_s

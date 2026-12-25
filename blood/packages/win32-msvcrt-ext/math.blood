@@ -132,7 +132,13 @@ priv fn pure_logbf(x: f32) -> f32 {
 }
 
 priv fn pure_scalbn(mut crt: win32_crt.CrtState, x: f64, n: i32) -> f64 needs { port_guest_mem.GuestMemSys } {
-    win32_crt.crt_ldexp(mut crt, x, n)
+    let err_va = win32_crt.crt_errno(mut crt)
+    let saved: Option<i32> = if err_va != 0u64 { g_rd_i32(err_va) } else { .None }
+    let r = win32_crt.crt_ldexp(mut crt, x, n)
+    if saved is .Some(prev) {
+        let _ = win32_crt.crt_set_errno(mut crt, prev)
+    }
+    r
 }
 
 priv fn pure_remainder(mut crt: win32_crt.CrtState, x: f64, y: f64) -> f64 needs { port_guest_mem.GuestMemSys } {

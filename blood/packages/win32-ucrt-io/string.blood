@@ -69,6 +69,7 @@ priv fn ctype_cls_cp(c: i32, cp: u32) -> u16 {
     if cp == 65001u32 {
         return if b >= 0xC2u8 && b <= 0xF4u8 { CT_LEADBYTE } else { 0u16 }
     }
+    if cp == 1252u32 { return wctype_latin1(b.to_u16()) }
     if mb_lead_cp(cp, b) { return CT_LEADBYTE }
     0u16
 }
@@ -76,7 +77,21 @@ priv fn ctype_cls_cp(c: i32, cp: u32) -> u16 {
 priv fn wctype_bits(c: u16) -> u16 {
     if c < 256u16 { return wctype_latin1(c) }
     if c == WEOF_U16 { return 0u16 }
+    if c == 0x3000u16 { return CT_SPACE | CT_BLANK }
     if is_unicode_space_u16(c) { return CT_SPACE }
+    if (c >= 0x0391u16 && c <= 0x03A1u16) || (c >= 0x03A3u16 && c <= 0x03ABu16)
+        || (c >= 0x0400u16 && c <= 0x042Fu16)
+    {
+        return CT_ALPHA | CT_UPPER
+    }
+    if (c >= 0x03B1u16 && c <= 0x03CBu16) || (c >= 0x0430u16 && c <= 0x045Fu16) {
+        return CT_ALPHA | CT_LOWER
+    }
+    if (c >= 0x3041u16 && c <= 0x3096u16) || (c >= 0x30A1u16 && c <= 0x30FAu16)
+        || (c >= 0x4E00u16 && c <= 0x9FFFu16) || (c >= 0xAC00u16 && c <= 0xD7A3u16)
+    {
+        return CT_ALPHA
+    }
     0u16
 }
 
@@ -87,6 +102,11 @@ pub fn ucrt_pwctype_func(state: UcrtIoState) -> u64 {
 
 pub fn ucrt_isctype_l(c: i32, mask: i32, locale_va: u64) -> i32 needs { UcrtIoHost } {
     let cp = UcrtIoHost.ctype_codepage(locale_va)
+    (ctype_cls_cp(c, cp) & (mask.cast_unsigned() & 0xFFFFu32).to_u16()).to_u32().cast_signed()
+}
+
+priv fn ucrt_isctype_l_mem(c: i32, mask: i32, locale_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    let cp = resolve_ctype_cp(locale_va)
     (ctype_cls_cp(c, cp) & (mask.cast_unsigned() & 0xFFFFu32).to_u16()).to_u32().cast_signed()
 }
 

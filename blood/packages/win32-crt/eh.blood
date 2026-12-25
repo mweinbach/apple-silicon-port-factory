@@ -1550,6 +1550,45 @@ pub fn crt_cxx_active_exception_depth(state: CrtState) -> u64 needs { port_guest
     }
 }
 
+/// Record an active `_CreateFrameInfo` / `__CxxRegisterExceptionObject` node
+/// for the calling thread so `_IsExceptionObjectToBeDestroyed` tracks `obj_va`.
+pub fn crt_cxx_track_frame(
+    mut state: CrtState,
+    frame_va: u64,
+    obj_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || frame_va == 0u64 { return }
+    let tid = current_tid_u64()
+    let nodes = state.eh_frame_nodes.remove(tid) ?? Vec.new()
+    for i in 0u64..nodes.len() {
+        if nodes[i].0 == frame_va {
+            state.eh_frame_nodes.insert(tid, move nodes)
+            return
+        }
+    }
+    nodes.push((frame_va, obj_va))
+    state.eh_frame_nodes.insert(tid, move nodes)
+}
+
+/// Remove a previously tracked `frame_va` node for the calling thread.
+pub fn crt_cxx_untrack_frame(
+    mut state: CrtState,
+    frame_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || frame_va == 0u64 { return }
+    let tid = current_tid_u64()
+    let .Some(nodes) = state.eh_frame_nodes.remove(tid) else { return }
+    let kept: Vec<(u64, u64)> = Vec.with_capacity(nodes.len())
+    for i in 0u64..nodes.len() {
+        if nodes[i].0 != frame_va {
+            kept.push(nodes[i])
+        }
+    }
+    if !kept.is_empty() {
+        state.eh_frame_nodes.insert(tid, move kept)
+    }
+}
+
 /// MSVC `_IsExceptionObjectToBeDestroyed(const void *obj) -> int`.
 /// Returns `0` while `obj` is still referenced by any active catch frame on the
 /// calling thread, and `1` once no active catch frame holds `obj`.
@@ -1560,7 +1599,15 @@ pub fn crt_is_exception_object_to_be_destroyed(
     if state.destroyed || obj_va == 0u64 {
         return 1
     }
-    let .Some(stack) = state.eh_exc_stacks.get_view(current_tid_u64()) else {
+    let tid = current_tid_u64()
+    if state.eh_frame_nodes.get_view(tid) is .Some(nodes) {
+        for i in 0u64..nodes.len() {
+            if nodes[i].1 == obj_va {
+                return 0
+            }
+        }
+    }
+    let .Some(stack) = state.eh_exc_stacks.get_view(tid) else {
         return 1
     }
     for i in 0u64..stack.len() {

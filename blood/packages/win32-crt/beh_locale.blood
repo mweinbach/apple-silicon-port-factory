@@ -11,8 +11,8 @@ priv const CT_ALPHA_BIT: u16 = 0x0100u16
 priv const CT_LEADBYTE: u16 = 0x8000u16
 
 priv const MBCINFO_BYTES: u64 = 544u64
-priv const MBCINFO_OFF_MBCTYPE: u64 = 27u64
-priv const MBCINFO_OFF_MBCASEMAP: u64 = 284u64
+priv const MBCINFO_OFF_MBCTYPE: u64 = 28u64
+priv const MBCINFO_OFF_MBCASEMAP: u64 = 285u64
 priv const MB_UPPER_BIT: u8 = 0x01u8
 priv const MB_LOWER_BIT: u8 = 0x02u8
 priv const MB_LEAD_BIT: u8 = 0x04u8
@@ -250,13 +250,23 @@ priv fn ensure_mbcinfo_for_spec(
     va
 }
 
-priv fn alloc_locale_handle_for(
+priv fn alloc_locale_handle_with_mbcp(
     mut state: CrtState,
     spec: LocaleSpec,
+    mbcp: u32,
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
     if state.destroyed { return 0u64 }
     let li = ensure_locinfo_for_spec(mut state, spec)
-    let mi = ensure_mbcinfo_for_spec(mut state, spec)
+    let mb_spec = if mbcp == spec.cp {
+        spec
+    } else {
+        LocaleSpec {
+            cp: mbcp
+            max_char: if mbcp == 932u32 || mbcp == 936u32 || mbcp == 949u32 || mbcp == 950u32 { 2i32 } else { 1i32 }
+            lcid: if mbcp == 932u32 { 0x0411u32 } else if mbcp == 1252u32 { 0x0409u32 } else { spec.lcid }
+        }
+    }
+    let mi = ensure_mbcinfo_for_spec(mut state, mb_spec)
     if li == 0u64 || mi == 0u64 { return 0u64 }
     let handle_va: u64 = if state.free_locale_handles.try_pop() is .Some(reused) {
         reused
@@ -268,6 +278,86 @@ priv fn alloc_locale_handle_for(
     let _ = guest_write_u64(handle_va + 8u64, mi)
     let _ = state.locale_handles.insert(handle_va)
     handle_va
+}
+
+priv fn alloc_locale_handle_for(
+    mut state: CrtState,
+    spec: LocaleSpec,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    alloc_locale_handle_with_mbcp(mut state, spec, spec.cp)
+}
+
+priv fn fill_mbcasemap_for_cp(base_va: u64, cp: u32) needs { port_guest_mem.GuestMemSys } {
+    if base_va == 0u64 { return }
+    for i in 0u64..256u64 {
+        let b = i.to_u8()
+        let mapped: u8 = if b >= 'A' && b <= 'Z' {
+            b + 32u8
+        } else if b >= 'a' && b <= 'z' {
+            b - 32u8
+        } else if cp == 1252u32 && b >= 0xC0u8 && b <= 0xDEu8 && b != 0xD7u8 {
+            b + 32u8
+        } else if cp == 1252u32 && b >= 0xE0u8 && b <= 0xFEu8 && b != 0xF7u8 {
+            b - 32u8
+        } else {
+            0u8
+        }
+        let _ = guest_write_u8(base_va + i, mapped)
+    }
+}
+
+/// Return `true` if per-thread locale isolation is enabled on the calling thread.
+pub fn crt_is_per_thread_locale(state: CrtState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return false }
+    let tid = current_tid_u64()
+    let mode = state.tls_thread_locale_modes.get_cloned(tid) ?? state.thread_locale_mode
+    mode == CRT_ENABLE_PER_THREAD_LOCALE
+}
+
+/// Record the active multibyte codepage updated by `_setmbcp` so sibling CRT
+/// packages observe the same codepage and process `_mbcasemap` table.
+pub fn crt_set_mbcp_hint(
+    mut state: CrtState,
+    per_thread: bool,
+    cp: i32,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return }
+    let ucp = if cp < 0i32 { 0u32 } else { cp.cast_unsigned() }
+    if per_thread {
+        state.thread_mbcp.insert(current_tid_u64(), cp)
+    } else {
+        state.active_mbcp = cp
+        state.has_active_mbcp = true
+        if state.mbcasemap_global_va != 0u64 {
+            fill_mbcasemap_for_cp(state.mbcasemap_global_va, ucp)
+        }
+    }
+}
+
+/// Query the multibyte codepage recorded by `crt_set_mbcp_hint`, if any.
+pub fn crt_get_mbcp_hint(
+    state: CrtState,
+    per_thread: bool,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return .None }
+    if per_thread {
+        if state.thread_mbcp.get_cloned(current_tid_u64()) is .Some(v) { return .Some(v) }
+    }
+    if state.has_active_mbcp { .Some(state.active_mbcp) } else { .None }
+}
+
+/// Register the writable 256-byte process `_mbcasemap` buffer so global
+/// `_setmbcp` updates refresh it in place.
+pub fn crt_register_mbcasemap_va(
+    mut state: CrtState,
+    va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || va == 0u64 { return }
+    state.mbcasemap_global_va = va
+    if state.has_active_mbcp {
+        let ucp = if state.active_mbcp < 0i32 { 0u32 } else { state.active_mbcp.cast_unsigned() }
+        fill_mbcasemap_for_cp(va, ucp)
+    }
 }
 
 priv fn record_locale_decimal_point(
@@ -292,6 +382,29 @@ pub fn crt_locale_decimal_point(state: CrtState, locale_va: u64) -> Option<u8> {
     if state.locale_decimal_points.lookup(locale_va) is .Some(dp) { return .Some(dp) }
     if state.locale_handles.contains(locale_va) { return .Some(46u8) }
     if state.c_locale_va != 0u64 && locale_va == state.c_locale_va { return .Some(46u8) }
+    .None
+}
+
+/// Like `crt_locale_decimal_point`, also matching copied/unaligned `_locale_t`
+/// pairs `(locinfo, mbcinfo)` against live handles owned by `state`.
+pub fn crt_locale_decimal_point_any(
+    state: CrtState,
+    locale_va: u64,
+) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if crt_locale_decimal_point(state, locale_va) is .Some(dp) { return .Some(dp) }
+    if state.destroyed || locale_va < 0x10000u64 { return .None }
+    let p0 = guest_read_u64(locale_va) ?? 0u64
+    let p1 = guest_read_u64(locale_va + 8u64) ?? 0u64
+    if p0 < 0x10000u64 { return .None }
+    let keys = state.locale_decimal_points.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let k0 = guest_read_u64(k) ?? 0u64
+        let k1 = guest_read_u64(k + 8u64) ?? 0u64
+        if k0 == p0 && k1 == p1 {
+            return state.locale_decimal_points.lookup(k)
+        }
+    }
     .None
 }
 

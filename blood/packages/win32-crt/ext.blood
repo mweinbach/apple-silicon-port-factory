@@ -1525,21 +1525,33 @@ pub fn crt_gmtime64_s(
     tm_out: u64,
     time_in: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    let (rc, _) = beh_gmtime64_s_inner(mut state, tm_out, time_in)
-    rc
+    provide { win32_rt_base.GuestIo.Direct } {
+        let (rc, _) = beh_gmtime64_s_inner(mut state, tm_out, time_in)
+        rc
+    }
+}
+
+priv fn beh_gmtime64_with_io(
+    mut state: CrtState,
+    time_in: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    if state.destroyed { return 0 }
+    if state.tm_buf_va == 0 {
+        let .Some(va) = arena_alloc(mut state, 36, 8) else { return 0 }
+        state.tm_buf_va = va
+    }
+    let (rc, _) = beh_gmtime64_s_inner(mut state, state.tm_buf_va, time_in)
+    if rc != 0 { return 0 }
+    state.tm_buf_va
 }
 
 pub fn crt_gmtime64(
     mut state: CrtState,
     time_in: u64,
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
-    if state.destroyed { return 0 }
-    if state.tm_buf_va == 0 {
-        let .Some(va) = arena_alloc(mut state, 36, 8) else { return 0 }
-        state.tm_buf_va = va
+    provide { win32_rt_base.GuestIo.Direct } {
+        beh_gmtime64_with_io(mut state, time_in)
     }
-    if crt_gmtime64_s(mut state, state.tm_buf_va, time_in) != 0 { return 0 }
-    state.tm_buf_va
 }
 
 /// C11 / MSVC `asctime(timeptr)` formatting `struct tm` into a reusable RW
@@ -1600,7 +1612,9 @@ pub fn crt_asctime(
 }
 
 pub fn crt_mkgmtime64(tm_va: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
-    beh_mkgmtime64_raw(tm_va)
+    provide { win32_rt_base.GuestIo.Direct } {
+        beh_mkgmtime64_raw(tm_va)
+    }
 }
 
 priv fn push_pad2(mut out: std.bytes.Bytes, v: u32) {

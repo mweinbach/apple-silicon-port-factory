@@ -220,6 +220,7 @@ pub struct CrtState {
     priv sys_errlist_va: u64
     priv eh_tls_slots: Map<u64, u64>
     priv eh_exc_stacks: Map<u64, Vec<ActiveCxxException>>
+    priv eh_frame_nodes: Map<u64, Vec<(u64, u64)>>
     priv eh_catch_bridges: Map<u64, CxxCatchBridge>
     priv eh_owned_exc_objs: Map<u64, u8>
     priv pending_throw_image_bases: Map<u64, u64>
@@ -269,6 +270,11 @@ pub struct CrtState {
     priv active_lc_cp: u32
     priv active_lc_max: i32
     priv active_lc_lcid: u32
+    priv tls_thread_locale_modes: Map<u64, i32>
+    priv active_mbcp: i32
+    priv has_active_mbcp: bool
+    priv thread_mbcp: Map<u64, i32>
+    priv mbcasemap_global_va: u64
     priv destroyed: bool
 }
 
@@ -498,6 +504,7 @@ pub fn CrtState.new(
         sys_errlist_va: 0
         eh_tls_slots: Map.new()
         eh_exc_stacks: Map.new()
+        eh_frame_nodes: Map.new()
         eh_catch_bridges: Map.new()
         eh_owned_exc_objs: Map.new()
         pending_throw_image_bases: Map.new()
@@ -547,6 +554,11 @@ pub fn CrtState.new(
         active_lc_cp: 0u32
         active_lc_max: 1i32
         active_lc_lcid: 0u32
+        tls_thread_locale_modes: Map.new()
+        active_mbcp: 0i32
+        has_active_mbcp: false
+        thread_mbcp: Map.new()
+        mbcasemap_global_va: 0u64
         destroyed: false
     }
 }
@@ -760,6 +772,12 @@ pub fn CrtState.destroy(mut s: CrtState) needs { port_guest_mem.GuestMemSys } {
     s.sys_errlist_va = 0
     s.eh_tls_slots.clear()
     s.eh_exc_stacks.clear()
+    s.eh_frame_nodes.clear()
+    s.tls_thread_locale_modes.clear()
+    s.thread_mbcp.clear()
+    s.active_mbcp = 0i32
+    s.has_active_mbcp = false
+    s.mbcasemap_global_va = 0u64
     s.eh_catch_bridges.clear()
     s.eh_owned_exc_objs.clear()
     s.pending_throw_image_bases.clear()
@@ -1297,10 +1315,11 @@ pub fn crt_configthreadlocale(
     mut state: CrtState,
     flag: i32,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    let prev = state.thread_locale_mode
+    let tid = current_tid_u64()
+    let prev = state.tls_thread_locale_modes.get_cloned(tid) ?? state.thread_locale_mode
     if flag == 0 { return prev }
     if flag == CRT_ENABLE_PER_THREAD_LOCALE || flag == CRT_DISABLE_PER_THREAD_LOCALE {
-        state.thread_locale_mode = flag
+        state.tls_thread_locale_modes.insert(tid, flag)
         return prev
     }
     let _ = crt_set_errno(mut state, EINVAL)
@@ -1571,7 +1590,12 @@ pub fn crt_get_current_locale(
     mut state: CrtState,
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
     let spec = active_locale_spec(state)
-    let h = alloc_locale_handle_for(mut state, spec)
+    let per_thr = crt_is_per_thread_locale(state)
+    let mbcp = match crt_get_mbcp_hint(state, per_thr) {
+        .Some(v) => if v < 0i32 { 0u32 } else { v.cast_unsigned() }
+        .None => spec.cp
+    }
+    let h = alloc_locale_handle_with_mbcp(mut state, spec, mbcp)
     if h != 0u64 {
         record_locale_decimal_point(mut state, h, CRT_LC_ALL, spec)
     }

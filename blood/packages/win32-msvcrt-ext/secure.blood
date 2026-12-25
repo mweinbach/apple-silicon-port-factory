@@ -115,6 +115,14 @@ priv fn op_str_assign_s(
             copy_n = avail
             truncated = true
         } else {
+            let fill = avail + 1u64
+            let tmp: Vec<u16> = Vec.with_capacity(fill)
+            for i in 0u64..fill {
+                tmp.push(sec_rd_u(src, i, wide))
+            }
+            for i in 0u64..fill {
+                sec_wr_u(dst, start + i, wide, tmp[i])
+            }
             sec_write_zero_unit(dst, wide)
             return sec_fail_err(mut crt, vc, win32_crt.ERANGE)
         }
@@ -374,12 +382,13 @@ priv fn op_memicmp(
     x86_eh.GuestDispatch,
     MsvcrtExtHost,
 } {
+    if n == 0u64 { return res_i32(0) }
     if a_va == 0u64 || b_va == 0u64 {
         let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
         if dispatch_invalid_param(crt, vc, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(out) {
             return res_ok(out)
         }
-        return res_i32(0x7FFF) // _NLSCMPERROR
+        return res_i32(std.i32.MAX) // _NLSCMPERROR
     }
     for i in 0u64..n {
         let ca = ascii_lower_byte(g_rd_u8(a_va + i) ?? 0u8).to_i32()
@@ -405,14 +414,14 @@ priv fn op_stricmp(
     let wide = (flags & 2u32) != 0u32
     let counted = (flags & 4u32) != 0u32
     let n = if counted { n_in } else { if wide { std.u64.MAX } else { 0x7FFF_FFFFu64 } }
+    if counted && n == 0u64 { return res_i32(0) }
     if a_va == 0u64 || b_va == 0u64 || (counted && !wide && n_in > 0x7FFF_FFFFu64) {
         let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
         if dispatch_invalid_param(crt, vc, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(out) {
             return res_ok(out)
         }
-        return res_i32(0x7FFF) // _NLSCMPERROR
+        return res_i32(std.i32.MAX) // _NLSCMPERROR
     }
-    if counted && n == 0u64 { return res_i32(0) }
     let i = 0u64
     while i < n {
         let ca = sec_rd_u(a_va, i, wide)

@@ -336,16 +336,49 @@ priv fn locale_time_is_c_with_io(state: UcrtSysState, loc_va: u64) -> Option<boo
     .Some(true)
 }
 
+priv fn guest_locale_mbcp(loc_va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if loc_va < 0x10000u64 { return .None }
+    let mb_va = rd_u64(loc_va + 8u64) ?? 0u64
+    if mb_va < 0x10000u64 { return .None }
+    rd_u32(mb_va + 4u64)
+}
+
+priv fn guest_locale_ctype_cp(loc_va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if loc_va < 0x10000u64 { return .None }
+    let li = rd_u64(loc_va) ?? 0u64
+    if li < 0x10000u64 { return .None }
+    let pctype = rd_u64(li) ?? 0u64
+    let max_u = (rd_u32(li + 8u64) ?? 0u32).cast_signed()
+    let lo = (pctype & 0xFFFF_FFFFu64).to_u32()
+    let hi = (pctype >> 32u64).to_u32()
+    if pctype >= 0x10000u64 && (pctype & 1u64) == 0u64 && max_u >= 1i32 && max_u <= 4i32
+        && !(lo >= 1u32 && lo <= 1024u32 && hi <= 65001u32)
+    {
+        return rd_u32(li + 12u64)
+    }
+    rd_u32(li + 4u64)
+}
+
 priv fn active_ctype_cp(state: UcrtSysState, loc_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
     if loc_va != 0u64 {
         if lookup_snapshot(state, loc_va) is .Some(s) {
             return if s.cats[1].is_c { 0u32 } else { s.cats[1].cp }
         }
-        return 0u32
+        return guest_locale_ctype_cp(loc_va) ?? 0u32
     }
     let tid = current_tid()
     if state.thread_cats.get_view(tid) is .Some(cats) {
         return if cats[1].is_c { 0u32 } else { cats[1].cp }
+    }
+    if state.global_cats[1].is_c { 0u32 } else { state.global_cats[1].cp }
+}
+
+priv fn active_ctype_cp_crt(state: UcrtSysState, crt: win32_crt.CrtState, loc_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if loc_va != 0u64 { return active_ctype_cp(state, loc_va) }
+    if win32_crt.crt_is_per_thread_locale(crt) {
+        if state.thread_cats.get_view(current_tid()) is .Some(cats) {
+            return if cats[1].is_c { 0u32 } else { cats[1].cp }
+        }
     }
     if state.global_cats[1].is_c { 0u32 } else { state.global_cats[1].cp }
 }
@@ -367,13 +400,16 @@ priv fn active_collate(state: UcrtSysState, loc_va: u64) -> (bool, u32, str) nee
     (c.is_c, c.cp, c.bcp47.clone())
 }
 
-pub fn active_mbcp(state: UcrtSysState, _crt: win32_crt.CrtState, loc_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn active_mbcp(state: UcrtSysState, crt: win32_crt.CrtState, loc_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
     if loc_va != 0u64 {
         if lookup_snapshot(state, loc_va) is .Some(s) { return s.mbcs_cp }
-        return 0u32
+        return guest_locale_mbcp(loc_va) ?? 0u32
     }
-    let tid = current_tid()
-    let raw = state.thread_mbcp.get_cloned(tid) ?? state.global_mbcp
+    let raw = if win32_crt.crt_is_per_thread_locale(crt) {
+        state.thread_mbcp.get_cloned(current_tid()) ?? state.global_mbcp
+    } else {
+        state.global_mbcp
+    }
     if raw < 0i32 { 0u32 } else { raw.cast_unsigned() }
 }
 
@@ -631,6 +667,14 @@ pub fn ucrt_mb_cur_max_l_func(
     cp_max_char_size(active_ctype_cp(state, loc_va))
 }
 
+priv fn ucrt_mb_cur_max_l_func_crt(
+    state: UcrtSysState,
+    crt: win32_crt.CrtState,
+    loc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    cp_max_char_size(active_ctype_cp_crt(state, crt, loc_va))
+}
+
 pub fn ucrt_initialize_lconv_unsigned_char(
     mut state: UcrtSysState,
     mut crt: win32_crt.CrtState,
@@ -684,6 +728,14 @@ pub fn ucrt_getmbcp(state: UcrtSysState) -> i32 needs { port_guest_mem.GuestMemS
     state.thread_mbcp.get_cloned(current_tid()) ?? state.global_mbcp
 }
 
+priv fn ucrt_getmbcp_crt(state: UcrtSysState, crt: win32_crt.CrtState) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if win32_crt.crt_is_per_thread_locale(crt) {
+        state.thread_mbcp.get_cloned(current_tid()) ?? state.global_mbcp
+    } else {
+        state.global_mbcp
+    }
+}
+
 pub fn ucrt_setmbcp(
     mut state: UcrtSysState,
     mut crt: win32_crt.CrtState,
@@ -693,7 +745,7 @@ pub fn ucrt_setmbcp(
         MB_CP_SBCS => 0i32
         MB_CP_OEM => 437i32
         MB_CP_ANSI => 65001i32
-        MB_CP_LOCALE => active_ctype_cp(state, 0u64).cast_signed()
+        MB_CP_LOCALE => active_ctype_cp_crt(state, crt, 0u64).cast_signed()
         _ => {
             if cp > 0i32 && is_known_codepage(cp.cast_unsigned()) {
                 cp
@@ -716,6 +768,7 @@ pub fn ucrt_setmbcp(
             fill_mbctype_table(state.mbctype_global_va, resolved.cast_unsigned())
         }
     }
+    win32_crt.crt_set_mbcp_hint(mut crt, per_thr, resolved)
     0i32
 }
 
@@ -724,7 +777,7 @@ pub fn ucrt_p_mbctype(
     mut crt: win32_crt.CrtState,
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
     if state.destroyed { return 0u64 }
-    let cp = ucrt_getmbcp(state)
+    let cp = ucrt_getmbcp_crt(state, crt)
     let ucp = if cp < 0i32 { 0u32 } else { cp.cast_unsigned() }
     if per_thread_locale_enabled(mut crt) {
         let tid = current_tid()
@@ -749,6 +802,11 @@ pub fn ucrt_p_mbctype(
 pub fn ucrt_isleadbyte_l(state: UcrtSysState, c: i32, loc_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
     if c < 0i32 || c > 255i32 { return 0i32 }
     if dbcs_is_lead(active_ctype_cp(state, loc_va), c.cast_unsigned().to_u8()) { 1i32 } else { 0i32 }
+}
+
+priv fn ucrt_isleadbyte_l_crt(state: UcrtSysState, crt: win32_crt.CrtState, c: i32, loc_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if c < 0i32 || c > 255i32 { return 0i32 }
+    if dbcs_is_lead(active_ctype_cp_crt(state, crt, loc_va), c.cast_unsigned().to_u8()) { 1i32 } else { 0i32 }
 }
 
 pub fn ucrt_isblank_l(c: i32) -> i32 {

@@ -1921,11 +1921,17 @@ priv fn istream_read_impl(
     if sb != 0 { let _ = sb_dispatch_vslot(mut state, sb, SB_SLOT_LOCK, 0, 0, 0, 0) }
     if sb == 0 {
         let _ = guest_write_i32(ios + ios_off_state(ver), ios_rdstate(ios, ver) | IOS_FAILBIT)
-    } else if ios_rdstate(ios, ver) == 0 && count > 0 {
-        let got = (sb_dispatch_vslot(mut state, sb, SB_SLOT_XSGETN, dst, count.cast_unsigned(), 0, 0) ?? 0).cast_signed()
-        let _ = guest_write_i64(stream + 8, got)
-        if got < count {
-            let _ = guest_write_i32(ios + ios_off_state(ver), ios_rdstate(ios, ver) | IOS_EOFBIT | IOS_FAILBIT)
+    } else if ios_rdstate(ios, ver) == 0 {
+        let tie = guest_read_u64(ios + IOS_OFF_TIE) ?? 0
+        if tie != 0 && tie != stream {
+            let _ = ostream_flush(mut state, tie, ver)
+        }
+        if count > 0 {
+            let got = (sb_dispatch_vslot(mut state, sb, SB_SLOT_XSGETN, dst, count.cast_unsigned(), 0, 0) ?? 0).cast_signed()
+            let _ = guest_write_i64(stream + 8, got)
+            if got < count {
+                let _ = guest_write_i32(ios + ios_off_state(ver), ios_rdstate(ios, ver) | IOS_EOFBIT | IOS_FAILBIT)
+            }
         }
     }
     if sb != 0 { let _ = sb_dispatch_vslot(mut state, sb, SB_SLOT_UNLOCK, 0, 0, 0, 0) }

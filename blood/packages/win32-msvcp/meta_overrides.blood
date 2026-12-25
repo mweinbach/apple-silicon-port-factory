@@ -343,6 +343,12 @@ priv fn locale_classic_object_for_ver(
 ) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
     if state.overrides.clocptr.lookup(ver) is .Some(slot_va) {
         let imp = locale_ensure_classic_imp(mut state, ver)
+        if imp != 0u64 && state.overrides.global_slot.lookup(ver) is .Some(g_va) {
+            if (guest_read_u64(g_va) ?? 0u64) == 0u64 {
+                facet_incref_ver(mut state, imp, ver)
+                let _ = guest_write_u64(g_va, imp)
+            }
+        }
         if state.overrides.classic_loc.lookup(ver) is .Some(loc_va) {
             if ver >= 140u8 {
                 let _ = guest_write_u64(loc_va, 0u64)

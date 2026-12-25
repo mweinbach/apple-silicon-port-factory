@@ -818,15 +818,25 @@ priv layer TypeInfoSubpageIo(deny_start: u64, deny_end: u64, ro_start: u64, ro_e
     }
 
     fn read_cstr_z(addr: u64, unit_bytes: u64, max_units: u64) -> Option<Vec<u8>> {
-        if unit_bytes != 1u64 || addr < 0x10000u64 || max_units == 0u64 { return .None }
+        if (unit_bytes != 1u64 && unit_bytes != 2u64) || addr < 0x10000u64 || max_units == 0u64 { return .None }
         let out: Vec<u8> = []
         let cur = addr
         for _ in 0u64..max_units {
-            if cur >= deny_start && cur < deny_end { return .None }
-            let .Ok(b) = try port_guest_mem.probe_ld8(cur) else { return .None }
-            if b == 0u8 { return .Some(move out) }
-            out.push(b)
-            let .Some(next) = checked_add64(cur, 1u64) else { return .None }
+            if unit_bytes == 1u64 {
+                if cur >= deny_start && cur < deny_end { return .None }
+                let .Ok(b) = try port_guest_mem.probe_ld8(cur) else { return .None }
+                if b == 0u8 { return .Some(move out) }
+                out.push(b)
+            } else {
+                let .Some(cur1) = checked_add64(cur, 1u64) else { return .None }
+                if (cur >= deny_start && cur < deny_end) || (cur1 >= deny_start && cur1 < deny_end) { return .None }
+                let .Ok(b0) = try port_guest_mem.probe_ld8(cur) else { return .None }
+                let .Ok(b1) = try port_guest_mem.probe_ld8(cur1) else { return .None }
+                if b0 == 0u8 && b1 == 0u8 { return .Some(move out) }
+                out.push(b0)
+                out.push(b1)
+            }
+            let .Some(next) = checked_add64(cur, unit_bytes) else { return .None }
             cur = next
         }
         .None
@@ -916,6 +926,47 @@ test "crt_std_type_info_name probes page boundaries readonly cache and GuestIo" 
             assert crt_std_type_info_name_with_io(sub_desc, slist) == sub_desc + 8u64
             assert crt_std_type_info_name_with_io(sub_ro, slist) == 0u64
             assert crt_std_type_info_name_with_io(sub_ro_cached, 0u64) == sentinel
+        }
+
+        // `dispatch_crt_by_id_xmm_with_io` forwards `GuestIo` to both
+        // `__std_type_info_name` and `wcsftime` across 4 KiB subpage boundaries.
+        let state = CrtState.default_state()?
+        defer state.destroy()
+        let out_rw = rw_page + 0x300u64
+        let out_ro = sub_ro + 0x100u64
+        let fmt_ok = rw_page + 0x400u64
+        let fmt_cross = sub_deny - 4u64
+        let tm_ok = rw_page + 0x440u64
+        let tm_cross = sub_deny - 16u64
+        let _ = guest_write_bytes(fmt_ok, [0x25u8, 0u8, 0x59u8, 0u8, 0u8, 0u8]) // L"%Y"
+        let _ = guest_write_bytes(fmt_cross, [0x25u8, 0u8, 0x59u8, 0u8])
+        for i in 0u64..9u64 {
+            let _ = guest_write_u32(tm_ok + i * 4u64, 0u32)
+        }
+        let _ = guest_write_u32(tm_ok + 12u64, 1u32) // mday = 1
+        let _ = guest_write_u32(tm_ok + 20u64, 126u32) // year = 2026
+        let _ = guest_write_bytes(sub_desc + 8u64, b".HHH")
+        provide {
+            TypeInfoSubpageIo(sub_deny, sub_deny + 0x1000u64, sub_ro, sub_ro + 0x1000u64),
+            CrtAllocator.Unavailable,
+            CrtStdio.Buffered,
+            CrtCallbackRunner.Unavailable,
+            x86_eh.GuestDispatch.Unavailable,
+            x86_eh.ChainHooks.Default,
+        } {
+            let r_ti_bad = dispatch_crt_by_id_xmm_with_io(mut state, EXP_STD_TYPE_INFO_NAME, Win64Args.from_regs(sub_desc, slist, 0, 0, 0), Win64XmmArgs {})
+            assert r_ti_bad.outcome == .Return64(0u64)
+            let _ = guest_write_bytes(sub_desc + 8u64, b".H\0")
+            let r_ti_ok = dispatch_crt_by_id_xmm_with_io(mut state, EXP_STD_TYPE_INFO_NAME, Win64Args.from_regs(sub_desc, slist, 0, 0, 0), Win64XmmArgs {})
+            assert r_ti_ok.outcome == .Return64(sub_desc + 8u64)
+            let r_wf_ok = dispatch_crt_by_id_xmm_with_io(mut state, EXP_WCSFTIME, Win64Args.from_regs(out_rw, 16u64, fmt_ok, tm_ok, 0), Win64XmmArgs {})
+            assert r_wf_ok.outcome == .Return64(4u64)
+            let r_wf_fmt_bad = dispatch_crt_by_id_xmm_with_io(mut state, EXP_WCSFTIME, Win64Args.from_regs(out_rw, 16u64, fmt_cross, tm_ok, 0), Win64XmmArgs {})
+            assert r_wf_fmt_bad.outcome == .Return64(0u64)
+            let r_wf_tm_bad = dispatch_crt_by_id_xmm_with_io(mut state, EXP_WCSFTIME, Win64Args.from_regs(out_rw, 16u64, fmt_ok, tm_cross, 0), Win64XmmArgs {})
+            assert r_wf_tm_bad.outcome == .Return64(0u64)
+            let r_wf_out_ro = dispatch_crt_by_id_xmm_with_io(mut state, EXP_WCSFTIME, Win64Args.from_regs(out_ro, 16u64, fmt_ok, tm_ok, 0), Win64XmmArgs {})
+            assert r_wf_out_ro.outcome == .Return64(0u64)
         }
     }
 }

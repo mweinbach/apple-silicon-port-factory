@@ -1207,6 +1207,27 @@ pub fn dispatch_crt_by_id(
     x86_eh.GuestDispatch,
     x86_eh.ChainHooks,
 } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_crt_by_id_with_io(mut state, id, args)
+    }
+}
+
+/// Dispatch a CRT export by numeric ID (`0..CRT_SYMBOL_COUNT`) using the
+/// caller's active `win32_rt_base.GuestIo` layer for subpage-aware, fault-safe
+/// guest memory reads and writes (calendar/time formatting and `type_info::name`).
+pub fn dispatch_crt_by_id_with_io(
+    mut state: CrtState,
+    id: u32,
+    args: Win64Args,
+) -> CrtCallOutcome needs {
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
+    CrtAllocator,
+    CrtStdio,
+    CrtCallbackRunner,
+    x86_eh.GuestDispatch,
+    x86_eh.ChainHooks,
+} {
     if dispatch_crt_beh_override(mut state, id, args) is .Some(out) {
         return out
     }
@@ -1469,7 +1490,7 @@ pub fn dispatch_crt_by_id(
             .Return(0)
         }
         EXP_STD_TYPE_INFO_HASH => .Return64(crt_std_type_info_hash(args.rcx))
-        EXP_STD_TYPE_INFO_NAME => .Return64(crt_std_type_info_name(args.rcx, args.rdx))
+        EXP_STD_TYPE_INFO_NAME => .Return64(crt_std_type_info_name_with_io(args.rcx, args.rdx))
         EXP_CONTROLFP_S => ret_i32(crt_controlfp_s(mut state, args.rcx, args.u32(1), args.u32(2)))
         EXP_SET_ABORT_BEHAVIOR => .Return(crt_set_abort_behavior(mut state, args.u32(0), args.u32(1)))
         EXP_CRT_AT_QUICK_EXIT | EXP_AT_QUICK_EXIT => ret_i32(crt_at_quick_exit(mut state, args.rcx))
@@ -1729,6 +1750,28 @@ pub fn dispatch_crt_by_id_xmm(
     x86_eh.GuestDispatch,
     x86_eh.ChainHooks,
 } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_crt_by_id_xmm_with_io(mut state, id, args, xmm)
+    }
+}
+
+/// Dispatch a CRT export by numeric ID with Win64 `XMM0..XMM3` register
+/// arguments using the caller's active `win32_rt_base.GuestIo` layer for
+/// 16 KiB host / 4 KiB subpage-safe guest memory reads and writes.
+pub fn dispatch_crt_by_id_xmm_with_io(
+    mut state: CrtState,
+    id: u32,
+    args: Win64Args,
+    xmm: Win64XmmArgs,
+) -> CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
+    CrtAllocator,
+    CrtStdio,
+    CrtCallbackRunner,
+    x86_eh.GuestDispatch,
+    x86_eh.ChainHooks,
+} {
     if dispatch_crt_beh_xmm_override(mut state, id, args) is .Some(res) {
         return res
     }
@@ -1816,7 +1859,7 @@ pub fn dispatch_crt_by_id_xmm(
         EXP_NAN => xmm_result(std.f64.NAN.to_bits())
         EXP_WTOF => xmm_result(crt_wcstod(mut state, args.rcx, 0).to_bits())
         _ => CrtDispatchResult {
-            outcome: dispatch_crt_by_id(mut state, id, args)
+            outcome: dispatch_crt_by_id_with_io(mut state, id, args)
             xmm0: 0
             returns_xmm0: false
         }

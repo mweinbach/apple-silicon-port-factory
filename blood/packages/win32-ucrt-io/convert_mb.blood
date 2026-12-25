@@ -183,7 +183,7 @@ pub fn ucrt_mbtowc_l(
         if dst_va != 0u64 { let _ = wr_u16(dst_va, 0u16) }
         return 0
     }
-    let cp = UcrtIoHost.ctype_codepage(locale_va)
+    let cp = resolve_ctype_cp(locale_va)
     match decode_fragment(cp, s_va, n, 0u32) {
         .Complete { units, used } => {
             if units.len() == 1u64 {
@@ -243,7 +243,7 @@ pub fn ucrt_mblen_l(
     if s_va == 0u64 || n == 0u64 { return 0 }
     let b0 = rd_u8(s_va) ?? 0u8
     if b0 == 0u8 { return 0 }
-    let cp = UcrtIoHost.ctype_codepage(locale_va)
+    let cp = resolve_ctype_cp(locale_va)
     if cp == 65001u32 {
         return match decode_fragment(cp, s_va, n, 0u32) {
             .Complete { units: _, used } => used.to_i32()
@@ -260,7 +260,7 @@ pub fn ucrt_wctomb_l(
     locale_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
     if dst_va == 0u64 { return 0 }
-    let cp = UcrtIoHost.ctype_codepage(locale_va)
+    let cp = resolve_ctype_cp(locale_va)
     match wc_encode_cp(cp, c) {
         .Some(b) => {
             let _ = wr_bytes(dst_va, b.view_of())
@@ -289,7 +289,7 @@ pub fn ucrt_wctomb_s_l(
     if sz > std.i32.MAX.to_u64() {
         return invalid_param(mut crt, win32_crt.EINVAL)
     }
-    let cp = UcrtIoHost.ctype_codepage(locale_va)
+    let cp = resolve_ctype_cp(locale_va)
     let .Some(b) = wc_encode_cp(cp, c) else {
         if dst_va != 0u64 && cp == 0u32 && sz > 0u64 && span_ok(dst_va, sz) {
             port_guest_mem.GuestMemSys.zero(dst_va, sz)
@@ -570,7 +570,7 @@ pub fn ucrt_mbstowcs_l(
         return std.u64.MAX
     }
     if dst_va != 0u64 && n == 0u64 { return 0u64 }
-    let cp = UcrtIoHost.ctype_codepage(locale_va)
+    let cp = resolve_ctype_cp(locale_va)
     let (done, _) = mbsrtowcs_cp(mut crt, dst_va, src_va, n, 0u64, cp)
     done
 }
@@ -587,7 +587,7 @@ pub fn ucrt_wcstombs_l(
         return std.u64.MAX
     }
     if dst_va != 0u64 && n == 0u64 { return 0u64 }
-    let cp = UcrtIoHost.ctype_codepage(locale_va)
+    let cp = resolve_ctype_cp(locale_va)
     let (done, _) = wcsrtombs_cp(mut crt, dst_va, src_va, n, 0u64, cp)
     done
 }
@@ -615,7 +615,7 @@ priv fn secure_mb_conv(
     if src_va == 0u64 || limit > std.i32.MAX.to_u64() {
         return invalid_param(mut crt, win32_crt.EINVAL)
     }
-    let cp = UcrtIoHost.ctype_codepage(locale_va)
+    let cp = resolve_ctype_cp(locale_va)
     let cap = if count == win32_crt.CRT_TRUNCATE {
         if size > 0u64 { size - 1u64 } else { 0u64 }
     } else {
@@ -747,7 +747,7 @@ pub fn ucrt_bsearch_s(
     let lo: u64 = 0u64
     let hi = n
     while lo < hi {
-        let mid = lo + (hi - lo) / 2u64
+        let mid = lo + (hi - lo - 1u64) / 2u64
         let elem = base_va + mid * width
         let .Ok(raw) = (try x86_eh.GuestDispatch.call_guest4(cmp_fn, ctx, key_va, elem, 0u64)) else {
             set_errno(mut crt, win32_crt.ENOSYS)

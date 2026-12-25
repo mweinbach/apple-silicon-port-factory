@@ -31,11 +31,16 @@ priv fn dispatch_band_0(
         0u64 => res_u64(ucrt_cbuild(a.rcx, x.f64(1u64), x.f64(2u64))) // _Cbuild
         1u64 => res_u64(ucrt_cmulcc(a.rcx, a.rdx, a.r8)) // _Cmulcc
         2u64 => res_u64(ucrt_cmulcr(a.rcx, a.rdx, x.f64(2u64))) // _Cmulcr
-        3u64 => res_u64(ucrt_create_frame_info(mut state, a.rcx, a.rdx)) // _CreateFrameInfo
+        3u64 => {
+            let f = ucrt_create_frame_info(mut state, a.rcx, a.rdx)
+            if f != 0u64 { win32_crt.crt_cxx_track_frame(mut crt, a.rcx, a.rdx) }
+            res_u64(f)
+        } // _CreateFrameInfo
         4u64 => res_u64(ucrt_fcbuild(x.f32(0u64), x.f32(1u64))) // _FCbuild
         5u64 => res_u64(ucrt_fcmulcc(a.rcx, a.rdx)) // _FCmulcc
         6u64 => res_u64(ucrt_fcmulcr(a.rcx, x.f32(1u64))) // _FCmulcr
         7u64 => { ucrt_find_and_unlink_frame(mut state, a.rcx)
+            win32_crt.crt_cxx_untrack_frame(mut crt, a.rcx)
             res_u64(0u64) } // _FindAndUnlinkFrame
         8u64 => res_u64(ucrt_get_image_base(state)) // _GetImageBase
         9u64 => res_u64(ucrt_get_throw_image_base(state)) // _GetThrowImageBase
@@ -66,7 +71,7 @@ priv fn dispatch_band_0(
         29u64 => ucrt_nlg_passthrough() // __NLG_Dispatch2
         30u64 => ucrt_nlg_passthrough() // __NLG_Return2
         31u64 => res_i32(ucrt_type_match(state, a.rcx, a.rdx, a.r8)) // __TypeMatch
-        32u64 => res_i32(ucrt_mb_cur_max_l_func(state, a.rcx)) // ___mb_cur_max_l_func
+        32u64 => res_i32(ucrt_mb_cur_max_l_func_crt(state, crt, a.rcx)) // ___mb_cur_max_l_func
         33u64 => res_i32(ucrt_control87_2(mut state, arg_u32(a.rcx), arg_u32(a.rdx), a.r8, a.r9)) // __control87_2
         34u64 => res_u64(ucrt_dcrt_get_wide_env_from_os(mut state, mut crt)) // __dcrt_get_wide_environment_from_os
         35u64 => res_u64(ucrt_dstbias(mut state, mut crt)) // __dstbias
@@ -206,7 +211,7 @@ priv fn dispatch_band_1(
         146u64 => res_u64(ucrt_getdllprocaddr_with_io(a.rcx, a.rdx, arg_i32(a.r8))) // _getdllprocaddr
         147u64 => res_i32(ucrt_getdrive()) // _getdrive
         148u64 => res_u32(ucrt_getdrives()) // _getdrives
-        149u64 => res_i32(ucrt_getmbcp(state)) // _getmbcp
+        149u64 => res_i32(ucrt_getmbcp_crt(state, crt)) // _getmbcp
         150u64 => res_u32(ucrt_getsystime_with_io(mut state, mut crt, a.rcx)) // _getsystime
         151u64 => res_u64(ucrt_calendar32_with_io(mut state, mut crt, a.rcx, false)) // _gmtime32
         152u64 => res_i32(ucrt_calendar32_s_with_io(mut state, mut crt, a.rcx, a.rdx, false)) // _gmtime32_s
@@ -215,7 +220,7 @@ priv fn dispatch_band_1(
         155u64 => res_f64(std.f64.hypot(x.f64(0u64), x.f64(1u64))) // _hypot
         156u64 => res_outcome(ucrt_is_exception_typeof(state, mut crt, a.rcx, a.rdx)) // _is_exception_typeof
         157u64 => res_i32(ucrt_isblank_l(arg_i32(a.rcx))) // _isblank_l
-        158u64 => res_i32(ucrt_isleadbyte_l(state, arg_i32(a.rcx), a.rdx)) // _isleadbyte_l
+        158u64 => res_i32(ucrt_isleadbyte_l_crt(state, crt, arg_i32(a.rcx), a.rdx)) // _isleadbyte_l
         159u64 => res_i32(ucrt_mb_classify(state, crt, 3u8, arg_u32(a.rcx), 0u64)) // _ismbbkana
         160u64 => res_i32(ucrt_mb_classify(state, crt, 3u8, arg_u32(a.rcx), a.rdx)) // _ismbbkana_l
         161u64 => res_i32(ucrt_mb_classify(state, crt, 0u8, arg_u32(a.rcx), 0u64)) // _ismbblead
@@ -620,7 +625,7 @@ priv fn dispatch_band_4(
         495u64 => res_i32(ucrt_ilogb(x.f64(0u64))) // ilogb
         496u64 => res_i32(ucrt_ilogb(x.f64(0u64))) // ilogbl
         497u64 => res_i32(ucrt_is_wctype(arg_u16(a.rcx), arg_u16(a.rdx))) // is_wctype
-        498u64 => res_i32(ucrt_isleadbyte_l(state, arg_i32(a.rcx), 0u64)) // isleadbyte
+        498u64 => res_i32(ucrt_isleadbyte_l_crt(state, crt, arg_i32(a.rcx), 0u64)) // isleadbyte
         499u64 => res_i32(if std.f64.is_nan(x.f64(0u64)) { 1i32 } else { 0i32 }) // isnan
         500u64 => res_f32(ucrt_ldexpf(mut crt, x.f32(0u64), arg_i32(a.rdx))) // ldexpf
         501u64 => res_f64(ucrt_lgamma(mut crt, x.f64(0u64))) // lgamma

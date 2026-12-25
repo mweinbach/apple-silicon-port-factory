@@ -308,10 +308,11 @@ priv fn lookup_env_str(
     .None
 }
 
-priv fn op_env_ptr(st: MsvcrtExtState, flags: u32) -> win32_crt.CrtDispatchResult {
+priv fn op_env_ptr(st: MsvcrtExtState, crt: win32_crt.CrtState, flags: u32) -> win32_crt.CrtDispatchResult {
     if flags == 0u32 { return res_u64(st.initenv_va) }
     if flags == 1u32 { return res_u64(st.winitenv_va) }
-    res_u64(st.wenviron_va)
+    let cw = win32_crt.crt_p_wenviron(crt)
+    res_u64(if cw != 0u64 { cw } else { st.wenviron_va })
 }
 
 priv fn op_env_get_ptr(
@@ -325,7 +326,8 @@ priv fn op_env_get_ptr(
         return res_i32(win32_crt.EINVAL)
     }
     let val = if wide {
-        g_rd_u64(st.wenviron_va) ?? 0u64
+        let cw = win32_crt.crt_p_wenviron(crt)
+        g_rd_u64(if cw != 0u64 { cw } else { st.wenviron_va }) ?? 0u64
     } else {
         g_rd_u64(win32_crt.crt_p_environ(crt)) ?? 0u64
     }
@@ -530,6 +532,56 @@ priv fn op_putenv_s(
     res_i32(0)
 }
 
+priv fn ascii_eq_ci_key(entry: str, key: str) -> bool {
+    let eb: [u8] = entry
+    let kb: [u8] = key
+    if eb.len() <= kb.len() || eb[kb.len()] != 61u8 { return false }
+    for i in 0u64..kb.len() {
+        if ascii_lower_byte(eb[i]) != ascii_lower_byte(kb[i]) { return false }
+    }
+    true
+}
+
+priv fn sync_wenviron_entry(
+    mut st: MsvcrtExtState,
+    crt: win32_crt.CrtState,
+    name: str,
+    full_entry: str,
+    remove: bool,
+) needs { port_guest_mem.GuestMemSys } {
+    let slot_va = win32_crt.crt_p_wenviron(crt)
+    let cur_arr = if slot_va != 0u64 { g_rd_u64(slot_va) ?? 0u64 } else { 0u64 }
+    let ptrs: Vec<u64> = Vec.new()
+    if cur_arr != 0u64 {
+        let i = 0u64
+        while i < 65536u64 {
+            let p = g_rd_u64(cur_arr + i * 8u64) ?? 0u64
+            if p == 0u64 { break }
+            let existing = g_read_wstr_lossy(p, 65536u64) ?? ""
+            if !ascii_eq_ci_key(existing, name) {
+                ptrs.push(p)
+            }
+            i += 1u64
+        }
+    }
+    if !remove {
+        let wbytes = win32_rt_base.utf8_to_utf16le_z(full_entry)
+        let str_va = arena_alloc(mut st, wbytes.len(), 2u64)
+        if str_va == 0u64 { return }
+        let _ = g_write_bytes(str_va, wbytes.view_of())
+        ptrs.push(str_va)
+    }
+    let new_arr = arena_alloc(mut st, (ptrs.len() + 1u64) * 8u64, 8u64)
+    if new_arr == 0u64 { return }
+    for i in 0u64..ptrs.len() {
+        let _ = g_wr_u64(new_arr + i * 8u64, ptrs[i])
+    }
+    let _ = g_wr_u64(new_arr + ptrs.len() * 8u64, 0u64)
+    st.latest_wide_env_va = new_arr
+    if st.wenviron_va != 0u64 { let _ = g_wr_u64(st.wenviron_va, new_arr) }
+    if slot_va != 0u64 { let _ = g_wr_u64(slot_va, new_arr) }
+}
+
 priv fn op_wputenv(
     mut st: MsvcrtExtState,
     mut crt: win32_crt.CrtState,
@@ -557,9 +609,11 @@ priv fn op_wputenv(
     if val.is_empty() {
         let _ = st.env_extra.remove(name)
         let _ = MsvcrtExtHost.unset_env(name)
+        sync_wenviron_entry(mut st, crt, name, "", true)
     } else {
         st.env_extra.insert(name.clone(), val.clone())
         let _ = MsvcrtExtHost.set_env(name, val)
+        sync_wenviron_entry(mut st, crt, name, s, false)
     }
     res_i32(0)
 }
