@@ -41,9 +41,11 @@ pub const XAPOFX1_5_EXPORT_COUNT: u64 = 1
 pub const XAPOFX_CREATE_FX_INDEX: u64 = 53
 pub const GAMEINPUT_EXPORT_COUNT: u64 = 1
 pub const XMLLITE_EXPORT_COUNT: u64 = 6
+pub const MSXML6_FIRST_INDEX: u64 = 61
 pub const MSXML6_EXPORT_COUNT: u64 = 2
 pub const RICHED20_EXPORT_COUNT: u64 = 4
 pub const MSCOREE_EXPORT_COUNT: u64 = 15
+pub const AVIFIL32_FIRST_INDEX: u64 = 82
 pub const AVIFIL32_EXPORT_COUNT: u64 = 11
 
 /// Byte offset from `rsp` to the 5th Win64 argument (`[rsp + 0x20 + k * 8]`).
@@ -196,6 +198,43 @@ pub struct RegisterOptions {
     /// When `true`, skip registering `xapofx1_5.dll!CreateFX` (index `53`) so a
     /// host can bind `xapofx1_5.dll!CreateFX` directly to `win32_xaudio2`.
     pub skip_xapofx: bool = false
+    /// When `true`, skip registering the 2 `msxml6.dll` placeholder exports
+    /// (indices `61..63`) so a dedicated implementation owns them.
+    pub skip_msxml6: bool = false
+    /// When `true`, skip registering the 11 `avifil32.dll` placeholder exports
+    /// (indices `82..93`) so a dedicated implementation owns them.
+    pub skip_avifil32: bool = false
+}
+
+/// Return `true` iff export index `i` is excluded by `options`.
+pub fn is_export_skipped(i: u64, options: RegisterOptions) -> bool {
+    if options.skip_xapofx && i == XAPOFX_CREATE_FX_INDEX {
+        return true
+    }
+    if options.skip_msxml6 && i >= MSXML6_FIRST_INDEX && i < MSXML6_FIRST_INDEX + MSXML6_EXPORT_COUNT {
+        return true
+    }
+    if options.skip_avifil32
+        && i >= AVIFIL32_FIRST_INDEX
+        && i < AVIFIL32_FIRST_INDEX + AVIFIL32_EXPORT_COUNT
+    {
+        return true
+    }
+    false
+}
+
+/// Visit each non-skipped `(dll, name, default_va)` entry honoring `options`.
+pub fn for_each_export_with_options(
+    options: RegisterOptions,
+    visit: (str, str, u64) -> (),
+) {
+    for i in 0u64..EXPORT_COUNT {
+        if is_export_skipped(i, options) {
+            continue
+        }
+        let .Some(dll) = dll_name_for_index(i) else { continue }
+        visit(dll, EXPORT_NAMES[i], DISPATCH_BASE + i * DISPATCH_STRIDE)
+    }
 }
 
 /// Register all exports across the 11 DLLs in `reg` at `DISPATCH_BASE` (stride `16`).
@@ -209,7 +248,7 @@ pub fn register_exports_with_options(
     options: RegisterOptions,
 ) {
     for i in 0u64..EXPORT_COUNT {
-        if options.skip_xapofx && i == XAPOFX_CREATE_FX_INDEX {
+        if is_export_skipped(i, options) {
             continue
         }
         let .Some(dll) = dll_name_for_index(i) else { continue }
@@ -247,7 +286,7 @@ pub fn register_exports_at_with_options(
         std.Overflow { .. } => fail .AddressOverflow
     }
     for i in 0u64..EXPORT_COUNT {
-        if options.skip_xapofx && i == XAPOFX_CREATE_FX_INDEX {
+        if is_export_skipped(i, options) {
             continue
         }
         let .Some(dll) = dll_name_for_index(i) else { continue }

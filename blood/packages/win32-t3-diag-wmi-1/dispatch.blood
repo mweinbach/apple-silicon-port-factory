@@ -142,8 +142,25 @@ priv fn dispatch_com_vtable(
     .Some(wer_upsell_dlg_proc(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9.cast_signed()).cast_unsigned())
 }
 
-/// Dispatch a synthetic VA at `(base, stride)` (or internal COM vtable / dialog-proc band)
-/// with caller-provided `DiagWmi1Host`.
+/// Dispatch an opt-in `wer.dll` replacement slot (`0..WER_REPL_COUNT`).
+pub fn dispatch_wer_replacement_slot(
+    mut state: DiagWmi1State,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if state.destroyed { return .None }
+    .Some(match slot {
+        0u32 => hr_ret(wer_report_create(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9))
+        1u32 => hr_ret(wer_report_set_parameter(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9))
+        2u32 => hr_ret(wer_report_add_dump(mut state, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), a.arg(5u64), low_u32(a.arg(6u64))))
+        3u32 => hr_ret(wer_report_submit(mut state, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9))
+        4u32 => hr_ret(wer_report_close_handle(mut state, a.rcx))
+        _ => return .None
+    })
+}
+
+/// Dispatch a synthetic VA at `(base, stride)` (or internal COM vtable / dialog-proc
+/// or opt-in `wer.dll` replacement band) with caller-provided `DiagWmi1Host`.
 pub fn dispatch_va_at_with_host(
     mut state: DiagWmi1State,
     base: u64,
@@ -157,6 +174,9 @@ pub fn dispatch_va_at_with_host(
     }
     if is_com_vtable_va(va) {
         return dispatch_com_vtable(mut state, (va - COM_VTABLE_BASE) / DISPATCH_STRIDE, args)
+    }
+    if wer_repl_slot_from_va(base, stride, va) is .Some(slot) {
+        return dispatch_wer_replacement_slot(mut state, slot, args)
     }
     .None
 }

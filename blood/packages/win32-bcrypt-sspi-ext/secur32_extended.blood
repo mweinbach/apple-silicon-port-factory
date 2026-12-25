@@ -94,6 +94,36 @@ pub fn op_translate_name(
     0u64
 }
 
+/// `AddSecurityPackage{A,W}` (honest `failing`: builtin Schannel is immutable).
+pub fn op_add_security_package(
+    name_ptr: u64,
+    options_ptr: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    let .Some(name) = read_name_z_pagewise(name_ptr, wide, MAX_SSPI_NAME_UNITS) else {
+        return SEC_E_INVALID_PARAMETER
+    }
+    if name.is_empty() { return SEC_E_INVALID_PARAMETER }
+    if options_ptr != 0u64 {
+        if !guest_readable(options_ptr, 24u64) {
+            return SEC_E_INVALID_PARAMETER
+        }
+        let sz = port_guest_mem.GuestMemSys.rd_u32(options_ptr)
+        let typ = port_guest_mem.GuestMemSys.rd_u32(options_ptr + 4u64)
+        let flags = port_guest_mem.GuestMemSys.rd_u32(options_ptr + 8u64)
+        let sig_size = port_guest_mem.GuestMemSys.rd_u32(options_ptr + 12u64)
+        let sig_ptr = port_guest_mem.GuestMemSys.rd_u64(options_ptr + 16u64)
+        if sz != 24u32
+            || typ > 2u32
+            || (flags & 0xFFFF_FFFEu32) != 0u32
+            || (sig_size != 0u32 && sig_ptr == 0u64)
+        {
+            return SEC_E_INVALID_PARAMETER
+        }
+    }
+    SEC_E_CANNOT_INSTALL
+}
+
 pub fn op_delete_security_package(
     name_ptr: u64,
     wide: bool,
@@ -133,6 +163,21 @@ pub fn op_query_security_context_token(
     }
     if token_ptr == 0u64 { return SEC_E_INVALID_PARAMETER }
     SEC_E_NO_IMPERSONATION
+}
+
+/// `ExportSecurityContext` (honest `failing`: never honors `DELETE_OLD`).
+pub fn op_export_security_context(
+    context: u64,
+    flags: u32,
+    packed: u64,
+) -> i32 needs { BcryptSspiExtHost } {
+    if !BcryptSspiExtHost.sspi_valid_handle(context, false) {
+        return SEC_E_INVALID_HANDLE
+    }
+    if packed == 0u64 || (flags & 0xFFFF_FFF8u32) != 0u32 {
+        return SEC_E_INVALID_PARAMETER
+    }
+    SEC_E_UNSUPPORTED_FUNCTION
 }
 
 pub fn op_import_security_context(

@@ -1167,3 +1167,49 @@ test "dxcore adapter factory list and adapter properties" {
         assert st.live_com_object_count() == 0u32
     }
 }
+
+test "register_exports_with_options skips wer winspool and mpr cleanly" {
+    let reg_all = win32_abi_core.DllRegistry.new()
+    register_exports(mut reg_all)
+    assert reg_all.builtin_count() == EXPORT_COUNT
+
+    let reg_wer = win32_abi_core.DllRegistry.new()
+    register_exports_with_options(mut reg_wer, RegisterOptions { skip_wer: true })
+    assert reg_wer.builtin_count() == EXPORT_COUNT - 5u64
+    assert (try reg_wer.resolve_name(WER_DLL, "WerReportCreate")).is_err()
+    assert (try reg_wer.resolve_name(WER_DLL, "WerReportCloseHandle")).is_err()
+    assert (try reg_wer.resolve_name(MPR_DLL, "WNetGetConnectionA")).is_ok()
+    assert (try reg_wer.resolve_name(WINSPOOL_DLL, "OpenPrinterW")).is_ok()
+
+    let reg_spool = win32_abi_core.DllRegistry.new()
+    register_exports_with_options(mut reg_spool, RegisterOptions { skip_winspool: true })
+    assert reg_spool.builtin_count() == EXPORT_COUNT - 9u64
+    assert (try reg_spool.resolve_name(WINSPOOL_DLL, "GetDefaultPrinterA")).is_err()
+    assert (try reg_spool.resolve_name(WINSPOOL_DLL, "DocumentPropertiesW")).is_err()
+
+    let reg_mpr = win32_abi_core.DllRegistry.new()
+    register_exports_with_options(mut reg_mpr, RegisterOptions { skip_mpr: true })
+    assert reg_mpr.builtin_count() == EXPORT_COUNT - 13u64
+    assert (try reg_mpr.resolve_name(MPR_DLL, "WNetAddConnection2W")).is_err()
+    assert (try reg_mpr.resolve_name(MPR_DLL, "WNetCloseEnum")).is_err()
+
+    let skip_all = RegisterOptions { skip_wer: true, skip_winspool: true, skip_mpr: true }
+    let reg_none = win32_abi_core.DllRegistry.new()
+    register_exports_with_options(mut reg_none, skip_all)
+    assert reg_none.builtin_count() == EXPORT_COUNT - 27u64
+
+    let reg_at = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at_with_options(mut reg_at, 0u64, 16u64, skip_all)) is .Err(.NullBase)
+    assert (try register_exports_at_with_options(mut reg_at, 0x1000u64, 0u64, skip_all)) is .Err(.ZeroStride)
+    assert (try register_exports_at_with_options(mut reg_at, std.u64.MAX - 8u64, 16u64, skip_all)) is .Err(.AddressOverflow)
+    assert reg_at.builtin_count() == 0u64
+    assert (try register_exports_at_with_options(mut reg_at, 0xFFFF_1000_0000_0000u64, 16u64, skip_all)).is_ok()
+    assert reg_at.builtin_count() == EXPORT_COUNT - 27u64
+
+    let visited = 0u64
+    for_each_export_with_options(skip_all) { dll, _name, _va =>
+        assert dll != WER_DLL && dll != WINSPOOL_DLL && dll != MPR_DLL
+        visited += 1u64
+    }
+    assert visited == EXPORT_COUNT - 27u64
+}

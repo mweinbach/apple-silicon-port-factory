@@ -308,6 +308,47 @@ pub fn op_lsa_call_authentication_package(
     STATUS_SUCCESS
 }
 
+/// `LsaLogonUser` (honest `failing`: validates inputs without a logon service).
+pub fn op_lsa_logon_user(
+    st: BcryptSspiExtState,
+    handle: u64,
+    origin_ptr: u64,
+    kind: u32,
+    package: u32,
+    auth_ptr: u64,
+    auth_len: u32,
+    groups_ptr: u64,
+    source_ptr: u64,
+    profile_ptr: u64,
+    profile_len_ptr: u64,
+    logon_ptr: u64,
+    token_ptr: u64,
+    quotas_ptr: u64,
+    substatus_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if !st.lsa_connections.contains(handle) { return STATUS_INVALID_HANDLE }
+    if package != NEGOTIATE_PACKAGE_ID { return STATUS_NO_SUCH_PACKAGE }
+    if read_lsa_ansi_string(origin_ptr).is_err()
+        || kind < 2u32
+        || kind > 13u32
+        || source_ptr == 0u64
+        || auth_ptr == 0u64
+        || auth_len == 0u32
+        || !guest_writable(profile_ptr, 8u64)
+        || !guest_writable(profile_len_ptr, 4u64)
+        || !guest_writable(logon_ptr, 8u64)
+        || !guest_writable(token_ptr, 8u64)
+        || quotas_ptr == 0u64
+        || !guest_writable(substatus_ptr, 4u64)
+    {
+        return STATUS_INVALID_PARAMETER
+    }
+    // An untrusted caller may not submit extra groups. Never inspect
+    // authentication material or create a token without a logon service.
+    if groups_ptr != 0u64 { return STATUS_PRIVILEGE_NOT_HELD }
+    STATUS_NO_LOGON_SERVERS
+}
+
 /// `Lsa{Register,Unregister}PolicyChangeNotification` (delegates to shared
 /// `advapi32` host hook when provided, else tracks per-class event object IDs).
 pub fn op_lsa_policy_change_notify(

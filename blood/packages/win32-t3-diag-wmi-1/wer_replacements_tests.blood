@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wer.rs (slot 0xB0).
+// Copyright (C) 2010 Volodymyr Shcherbyna
+// Copyright 2010 Louis Lenders
+// Copyright 2010 Detlef Riekenberg
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// Tests for the opt-in 5-export `wer.dll` replacement sub-band in `win32_t3_diag_wmi_1`.
+namespace win32_t3_diag_wmi_1
+
+test "register_wer_replacements registers and dispatches 5 wer exports opt-in" {
+    assert WER_REPL_COUNT == 5u64
+    assert WER_REPL_BASE >= COM_VTABLE_END
+    assert WER_REPL_END <= DISPATCH_BAND_END
+    assert is_dispatch_va(WER_REPL_BASE)
+    assert is_dispatch_va(WER_REPL_END - DISPATCH_STRIDE)
+    assert !is_dispatch_va(WER_REPL_BASE + 1u64)
+    assert !is_dispatch_va(WER_REPL_END)
+
+    let reg = win32_abi_core.DllRegistry.new()
+    assert register_wer_replacements(mut reg, 0u64, 16u64) == 0u64
+    assert register_wer_replacements(mut reg, DISPATCH_BASE, 0u64) == 0u64
+    assert register_wer_replacements(mut reg, std.u64.MAX - 8u64, 16u64) == 0u64
+    assert reg.builtin_count() == 0u64
+
+    let base_stats = register_exports(mut reg)
+    assert base_stats.fn_added == EXPORT_COUNT
+    assert (try reg.resolve_name(DLL_WER, "WerReportCreate")).is_err()
+
+    assert register_wer_replacements(mut reg, DISPATCH_BASE, DISPATCH_STRIDE) == 5u64
+    assert reg.builtin_count() == EXPORT_COUNT + 5u64
+    for i in 0u64..WER_REPL_COUNT {
+        let va = WER_REPL_BASE + i * DISPATCH_STRIDE
+        assert (try reg.resolve_name(DLL_WER, WER_REPL_NAMES[i])) == .Ok(.FnPtr(va))
+    }
+
+    provide { port_guest_mem.GuestMemSys } {
+        let st = DiagWmi1State.new()
+        let mem = t_alloc(16384u64)
+        defer t_free(mem, 16384u64)
+
+        let ev = mem + 0x100u64
+        let ev_units = win32_rt_base.utf8_to_utf16le_z("AppCrash")
+        for i in 0u64..ev_units.len() { guest_wr_u8(ev + i, ev_units[i]) }
+        let out_h = mem + 0x200u64
+        let pval = mem + 0x300u64
+        let pval_units = win32_rt_base.utf8_to_utf16le_z("demo.exe")
+        for i in 0u64..pval_units.len() { guest_wr_u8(pval + i, pval_units[i]) }
+        let sub_res = mem + 0x400u64
+        let stk = mem + 0x500u64
+
+        assert dispatch_va(mut st, WER_REPL_BASE + 0u64 * 16u64, Win64Args.from_host_call(ev, 2u64, 0u64, out_h, 0u64)) == .Some(0u64)
+        let hr = guest_rd_u64_raw(out_h)
+        assert hr != 0u64
+        assert dispatch_va(mut st, WER_REPL_BASE + 1u64 * 16u64, Win64Args.from_host_call(hr, 0u64, 0u64, pval, 0u64)) == .Some(0u64)
+        guest_wr_u64(stk + 0x20u64, 0u64)
+        guest_wr_u64(stk + 0x28u64, 0u64)
+        guest_wr_u64(stk + 0x30u64, 0u64)
+        assert dispatch_va(mut st, WER_REPL_BASE + 2u64 * 16u64, Win64Args.from_host_call(hr, 0u64, 0u64, 1u64, stk)) == .Some(0u64)
+        assert dispatch_va(mut st, WER_REPL_BASE + 3u64 * 16u64, Win64Args.from_host_call(hr, 3u64, 0u64, sub_res, 0u64)) == .Some(0u64)
+        assert dispatch_va(mut st, WER_REPL_BASE + 4u64 * 16u64, Win64Args.from_host_call(hr, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+
+        st.destroy()
+        assert dispatch_va(mut st, WER_REPL_BASE, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)).is_none()
+    }
+}

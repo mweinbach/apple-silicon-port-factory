@@ -366,3 +366,117 @@ test "sspicli CredMarshalTargetInfo Seci SPN and EX2 unmarshal" {
         scratch_free(mut sc)
     }
 }
+
+test "secur32 honest failing exports AddSecurityPackage ExportSecurityContext LsaLogonUser" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let reg = win32_abi_core.DllRegistry.new()
+        let stats = register_exports(mut reg)
+        assert stats.fn_added == 110u64 && stats.fwd_added == 58u64
+        let names: [str; 4] = [
+            "AddSecurityPackageA"
+            "AddSecurityPackageW"
+            "ExportSecurityContext"
+            "LsaLogonUser"
+        ]
+        for nm in names {
+            let .Some(id) = export_id_by_name(DLL_SECUR32, nm) else { assert false; return }
+            let .Some(va) = export_token(id) else { assert false; return }
+            assert (try reg.resolve_name(DLL_SECUR32, nm)) == .Ok(.FnPtr(va))
+            assert (try reg.resolve_name(DLL_SSPICLI, nm)) == .Ok(.FnPtr(va))
+        }
+
+        let st = BcryptSspiExtState.new()
+        let sc = scratch_new(4u64)
+        let pkg_a = scratch_cstr(mut sc, "CustomSSP")
+        let pkg_w = scratch_wstr(mut sc, "CustomSSP")
+        let empty_a = scratch_cstr(mut sc, "")
+        let empty_w = scratch_wstr(mut sc, "")
+        let opts = scratch_alloc(mut sc, 24u64, 8u64)
+        let packed = scratch_alloc(mut sc, 16u64, 8u64)
+
+        // AddSecurityPackageA/W validation and SEC_E_CANNOT_INSTALL.
+        assert dispatch_by_name(mut st, DLL_SECUR32, "AddSecurityPackageA", Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == .Some(i32_to_rax(SEC_E_INVALID_PARAMETER))
+        assert dispatch_by_name(mut st, DLL_SECUR32, "AddSecurityPackageA", Win64Args.from_host_call(empty_a, 0u64, 0u64, 0u64, 0u64)) == .Some(i32_to_rax(SEC_E_INVALID_PARAMETER))
+        assert dispatch_by_name(mut st, DLL_SECUR32, "AddSecurityPackageW", Win64Args.from_host_call(empty_w, 0u64, 0u64, 0u64, 0u64)) == .Some(i32_to_rax(SEC_E_INVALID_PARAMETER))
+        assert dispatch_by_name(mut st, DLL_SECUR32, "AddSecurityPackageA", Win64Args.from_host_call(pkg_a, 0u64, 0u64, 0u64, 0u64)) == .Some(i32_to_rax(SEC_E_CANNOT_INSTALL))
+        assert dispatch_by_name(mut st, DLL_SECUR32, "AddSecurityPackageW", Win64Args.from_host_call(pkg_w, 0u64, 0u64, 0u64, 0u64)) == .Some(i32_to_rax(SEC_E_CANNOT_INSTALL))
+
+        port_guest_mem.GuestMemSys.wr_u32(opts, 16u32)
+        assert dispatch_by_name(mut st, DLL_SECUR32, "AddSecurityPackageA", Win64Args.from_host_call(pkg_a, opts, 0u64, 0u64, 0u64)) == .Some(i32_to_rax(SEC_E_INVALID_PARAMETER))
+        port_guest_mem.GuestMemSys.wr_u32(opts, 24u32)
+        port_guest_mem.GuestMemSys.wr_u32(opts + 4u64, 3u32)
+        assert dispatch_by_name(mut st, DLL_SECUR32, "AddSecurityPackageW", Win64Args.from_host_call(pkg_w, opts, 0u64, 0u64, 0u64)) == .Some(i32_to_rax(SEC_E_INVALID_PARAMETER))
+        port_guest_mem.GuestMemSys.wr_u32(opts + 4u64, 2u32)
+        port_guest_mem.GuestMemSys.wr_u32(opts + 8u64, 2u32)
+        assert dispatch_by_name(mut st, DLL_SECUR32, "AddSecurityPackageA", Win64Args.from_host_call(pkg_a, opts, 0u64, 0u64, 0u64)) == .Some(i32_to_rax(SEC_E_INVALID_PARAMETER))
+        port_guest_mem.GuestMemSys.wr_u32(opts + 8u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(opts + 12u64, 4u32)
+        port_guest_mem.GuestMemSys.wr_u64(opts + 16u64, 0u64)
+        assert dispatch_by_name(mut st, DLL_SECUR32, "AddSecurityPackageA", Win64Args.from_host_call(pkg_a, opts, 0u64, 0u64, 0u64)) == .Some(i32_to_rax(SEC_E_INVALID_PARAMETER))
+        port_guest_mem.GuestMemSys.wr_u64(opts + 16u64, packed)
+        assert dispatch_by_name(mut st, DLL_SECUR32, "AddSecurityPackageW", Win64Args.from_host_call(pkg_w, opts, 0u64, 0u64, 0u64)) == .Some(i32_to_rax(SEC_E_CANNOT_INSTALL))
+
+        // ExportSecurityContext under .Unavailable and MockHost.
+        assert dispatch_by_name(mut st, DLL_SECUR32, "ExportSecurityContext", Win64Args.from_host_call(0x2222u64, 0u64, packed, 0u64, 0u64)) == .Some(i32_to_rax(SEC_E_INVALID_HANDLE))
+        let ms = mock_state_new()
+        ms.valid_ctx = 0x2222u64
+        let sh = std.sync.Shared.new_mutex(move ms)
+        provide { MockHost(sh.share()) } {
+            assert dispatch_by_name_with_host(mut st, DLL_SECUR32, "ExportSecurityContext", Win64Args.from_host_call(0x9999u64, 0u64, packed, 0u64, 0u64)) == .Some(i32_to_rax(SEC_E_INVALID_HANDLE))
+            assert dispatch_by_name_with_host(mut st, DLL_SECUR32, "ExportSecurityContext", Win64Args.from_host_call(0x2222u64, 0u64, 0u64, 0u64, 0u64)) == .Some(i32_to_rax(SEC_E_INVALID_PARAMETER))
+            assert dispatch_by_name_with_host(mut st, DLL_SECUR32, "ExportSecurityContext", Win64Args.from_host_call(0x2222u64, 8u64, packed, 0u64, 0u64)) == .Some(i32_to_rax(SEC_E_INVALID_PARAMETER))
+            // Flags 0..=7 (including DELETE_OLD = 4) return SEC_E_UNSUPPORTED_FUNCTION.
+            assert dispatch_by_name_with_host(mut st, DLL_SECUR32, "ExportSecurityContext", Win64Args.from_host_call(0x2222u64, 7u64, packed, 0u64, 0u64)) == .Some(i32_to_rax(SEC_E_UNSUPPORTED_FUNCTION))
+        }
+        std.sync.Shared.release_mutex(move sh)
+
+        // LsaLogonUser 14-arg validation via Win64 stack frame.
+        let h_out = scratch_alloc(mut sc, 8u64, 8u64)
+        assert dispatch_by_name(mut st, DLL_SECUR32, "LsaConnectUntrusted", Win64Args.from_host_call(h_out, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+        let lh = port_guest_mem.GuestMemSys.rd_u64(h_out)
+        let orig_bytes = scratch_cstr(mut sc, "TestOrigin")
+        let origin = scratch_alloc(mut sc, 16u64, 8u64)
+        port_guest_mem.GuestMemSys.wr_u16(origin, 10u16)
+        port_guest_mem.GuestMemSys.wr_u16(origin + 2u64, 10u16)
+        port_guest_mem.GuestMemSys.wr_u64(origin + 8u64, orig_bytes)
+        let auth = scratch_alloc(mut sc, 8u64, 8u64)
+        let groups = scratch_alloc(mut sc, 8u64, 8u64)
+        let source = scratch_alloc(mut sc, 16u64, 8u64)
+        let profile = scratch_alloc(mut sc, 8u64, 8u64)
+        let profile_len = scratch_alloc(mut sc, 4u64, 4u64)
+        let logon = scratch_alloc(mut sc, 8u64, 8u64)
+        let token = scratch_alloc(mut sc, 8u64, 8u64)
+        let quotas = scratch_alloc(mut sc, 16u64, 8u64)
+        let substatus = scratch_alloc(mut sc, 4u64, 4u64)
+        let rsp = scratch_alloc(mut sc, 0x20u64 + 10u64 * 8u64, 8u64)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20u64, auth)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x28u64, 8u64)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x30u64, 0u64)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x38u64, source)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x40u64, profile)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x48u64, profile_len)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x50u64, logon)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x58u64, token)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x60u64, quotas)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x68u64, substatus)
+
+        assert dispatch_by_name(mut st, DLL_SECUR32, "LsaLogonUser", Win64Args.from_host_call(0u64, origin, 2u64, 0u64, rsp)) == .Some(i32_to_rax(STATUS_INVALID_HANDLE))
+        assert dispatch_by_name(mut st, DLL_SECUR32, "LsaLogonUser", Win64Args.from_host_call(lh, origin, 2u64, 1u64, rsp)) == .Some(i32_to_rax(STATUS_NO_SUCH_PACKAGE))
+        assert dispatch_by_name(mut st, DLL_SECUR32, "LsaLogonUser", Win64Args.from_host_call(lh, 0u64, 2u64, 0u64, rsp)) == .Some(i32_to_rax(STATUS_INVALID_PARAMETER))
+        assert dispatch_by_name(mut st, DLL_SECUR32, "LsaLogonUser", Win64Args.from_host_call(lh, origin, 1u64, 0u64, rsp)) == .Some(i32_to_rax(STATUS_INVALID_PARAMETER))
+        assert dispatch_by_name(mut st, DLL_SECUR32, "LsaLogonUser", Win64Args.from_host_call(lh, origin, 14u64, 0u64, rsp)) == .Some(i32_to_rax(STATUS_INVALID_PARAMETER))
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x28u64, 0u64)
+        assert dispatch_by_name(mut st, DLL_SECUR32, "LsaLogonUser", Win64Args.from_host_call(lh, origin, 2u64, 0u64, rsp)) == .Some(i32_to_rax(STATUS_INVALID_PARAMETER))
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x28u64, 8u64)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x60u64, 0u64)
+        assert dispatch_by_name(mut st, DLL_SECUR32, "LsaLogonUser", Win64Args.from_host_call(lh, origin, 2u64, 0u64, rsp)) == .Some(i32_to_rax(STATUS_INVALID_PARAMETER))
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x60u64, quotas)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x30u64, groups)
+        assert dispatch_by_name(mut st, DLL_SECUR32, "LsaLogonUser", Win64Args.from_host_call(lh, origin, 2u64, 0u64, rsp)) == .Some(i32_to_rax(STATUS_PRIVILEGE_NOT_HELD))
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x30u64, 0u64)
+        assert dispatch_by_name(mut st, DLL_SECUR32, "LsaLogonUser", Win64Args.from_host_call(lh, origin, 13u64, 0u64, rsp)) == .Some(i32_to_rax(STATUS_NO_LOGON_SERVERS))
+
+        st.destroy()
+        scratch_free(mut sc)
+    }
+}

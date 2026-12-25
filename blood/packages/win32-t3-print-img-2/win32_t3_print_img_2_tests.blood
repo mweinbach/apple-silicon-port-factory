@@ -1079,3 +1079,41 @@ test "winspool_drv printers, jobs, data, devmode, xcv and notifications" {
         t_free_heap(mut h)
     }
 }
+
+test "register_winspool_replacements registers and dispatches 9 winspool exports opt-in" {
+    t_eq(WINSPOOL_REPL_COUNT, 9u64)
+    assert(WINSPOOL_REPL_BASE >= COM_VTABLE_END && WINSPOOL_REPL_END <= DISPATCH_BAND_END)
+    assert(is_dispatch_va(WINSPOOL_REPL_BASE))
+    assert(is_dispatch_va(WINSPOOL_REPL_END - DISPATCH_STRIDE))
+    assert(!is_dispatch_va(WINSPOOL_REPL_BASE + 1u64))
+    assert(!is_dispatch_va(WINSPOOL_REPL_END))
+
+    let reg = win32_abi_core.DllRegistry.new()
+    t_eq(register_winspool_replacements(mut reg, 0u64, 16u64), 0u64)
+    t_eq(register_winspool_replacements(mut reg, DISPATCH_BASE, 0u64), 0u64)
+    t_eq(register_winspool_replacements(mut reg, std.u64.MAX - 8u64, 16u64), 0u64)
+    t_eq(reg.builtin_count(), 0u64)
+
+    let before = register_exports(mut reg)
+    assert(before == 332u64)
+    t_eq(reg.builtin_count(), 332u64)
+    assert((try reg.resolve_name(DLL_WINSPOOL, "OpenPrinterW")).is_err())
+
+    t_eq(register_winspool_replacements(mut reg, DISPATCH_BASE, DISPATCH_STRIDE), 9u64)
+    t_eq(reg.builtin_count(), 332u64 + 9u64)
+    for i in 0u64..WINSPOOL_REPL_COUNT {
+        let va = WINSPOOL_REPL_BASE + i * DISPATCH_STRIDE
+        assert((try reg.resolve_name(DLL_WINSPOOL, WINSPOOL_REPL_NAMES[i])) == .Ok(.FnPtr(va)))
+    }
+    // Ordinal forwards #201 / #203 now resolve to the T3 GetDefaultPrinter{A,W} VAs.
+    assert((try reg.resolve_ordinal(DLL_WINSPOOL, 201u16)) == .Ok(.FnPtr(WINSPOOL_REPL_BASE)))
+    assert((try reg.resolve_ordinal(DLL_WINSPOOL, 203u16)) == .Ok(.FnPtr(WINSPOOL_REPL_BASE + 16u64)))
+
+    provide { port_guest_mem.GuestMemSys } {
+        let st = PrintImg2State.new()
+        assert(dispatch_va(mut st, WINSPOOL_REPL_BASE + 6u64 * 16u64, Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64))
+        assert(dispatch_va(mut st, WINSPOOL_REPL_BASE + 4u64 * 16u64, Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64))
+        st.destroy()
+        assert(dispatch_va(mut st, WINSPOOL_REPL_BASE, Win64Args.default()).is_none())
+    }
+}

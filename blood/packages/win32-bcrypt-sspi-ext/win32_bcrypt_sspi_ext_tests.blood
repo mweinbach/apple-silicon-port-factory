@@ -378,6 +378,7 @@ test "status code unsigned bit patterns match Windows SDK" {
     assert STATUS_PORT_CONNECTION_REFUSED.cast_unsigned() == 0xC000_0041u32
     assert STATUS_NO_LOGON_SERVERS.cast_unsigned() == 0xC000_005Eu32
     assert STATUS_NO_SUCH_LOGON_SESSION.cast_unsigned() == 0xC000_005Fu32
+    assert STATUS_PRIVILEGE_NOT_HELD.cast_unsigned() == 0xC000_0061u32
     assert STATUS_INSUFFICIENT_RESOURCES.cast_unsigned() == 0xC000_009Au32
     assert STATUS_NOT_SUPPORTED.cast_unsigned() == 0xC000_00BBu32
     assert STATUS_NO_SUCH_PACKAGE.cast_unsigned() == 0xC000_00FEu32
@@ -388,17 +389,18 @@ test "status code unsigned bit patterns match Windows SDK" {
     assert SEC_E_INVALID_HANDLE.cast_unsigned() == 0x8009_0301u32
     assert SEC_E_UNSUPPORTED_FUNCTION.cast_unsigned() == 0x8009_0302u32
     assert SEC_E_SECPKG_NOT_FOUND.cast_unsigned() == 0x8009_0305u32
+    assert SEC_E_CANNOT_INSTALL.cast_unsigned() == 0x8009_0307u32
     assert SEC_E_INVALID_TOKEN.cast_unsigned() == 0x8009_0308u32
     assert SEC_E_NO_IMPERSONATION.cast_unsigned() == 0x8009_030Bu32
     assert SEC_E_BUFFER_TOO_SMALL.cast_unsigned() == 0x8009_0321u32
     assert SEC_E_INVALID_PARAMETER.cast_unsigned() == 0x8009_035Du32
 }
 
-test "register_exports covers 160 entries with zero overlap against win32_bcrypt" {
+test "register_exports covers 168 entries with zero overlap against win32_bcrypt" {
     assert DISPATCH_BASE == 0xFFFF_4000_6C00_0000u64
     assert DISPATCH_STRIDE == 16u64
-    assert EXPORT_COUNT == 106u64
-    assert FORWARD_COUNT == 54u64
+    assert EXPORT_COUNT == 110u64
+    assert FORWARD_COUNT == 58u64
     assert DATA_EXPORT_COUNT == 0u64
     assert DISPATCH_END < SPI_THUNK_BASE
     assert SPI_THUNK_END <= DISPATCH_BAND_LIMIT
@@ -411,8 +413,8 @@ test "register_exports covers 160 entries with zero overlap against win32_bcrypt
     reg.register_export(DLL_BCRYPT, .Name("BCryptEnumContexts"), .WineStub { module: DLL_BCRYPT, key: .Name("BCryptEnumContexts"), syscall: false })
 
     let stats = register_exports(mut reg)
-    assert stats.fn_added == 106u64
-    assert stats.fwd_added == 54u64
+    assert stats.fn_added == 110u64
+    assert stats.fwd_added == 58u64
     assert stats.ord_added == 0u64
     assert stats.skipped_existing == 0u64
 
@@ -420,7 +422,7 @@ test "register_exports covers 160 entries with zero overlap against win32_bcrypt
     let stats2 = register_exports(mut reg)
     assert stats2.fn_added == 0u64
     assert stats2.fwd_added == 0u64
-    assert stats2.skipped_existing == 160u64
+    assert stats2.skipped_existing == 168u64
 
     // Every local slot round-trips through export_dll/name/id/token/VA and resolves to its FnPtr.
     for i in 0u64..EXPORT_COUNT {

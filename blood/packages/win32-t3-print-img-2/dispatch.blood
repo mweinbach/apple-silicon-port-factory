@@ -292,7 +292,29 @@ pub fn dispatch_va(mut state: PrintImg2State, va: u64, args: Win64Args) -> Optio
     }
 }
 
-/// Dispatch at `(base, stride)` or internal COM/callback tokens with active `PrintImg2Host`.
+/// Dispatch an opt-in `winspool.drv` replacement slot (`0..WINSPOOL_REPL_COUNT`).
+pub fn dispatch_winspool_replacement_slot(
+    mut state: PrintImg2State,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    if state.destroyed { return .None }
+    .Some(match slot {
+        0u32 => bool_to_rax(spool_get_default_printer_a(mut state, a.rcx, a.rdx))
+        1u32 => bool_to_rax(spool_get_default_printer_w(mut state, a.rcx, a.rdx))
+        2u32 => bool_to_rax(spool_enum_printers_a(mut state, a.u32(0u64), a.rdx, a.u32(2u64), a.r9, a.u32(4u64), a.arg(5u64), a.arg(6u64)))
+        3u32 => bool_to_rax(spool_enum_printers_w(mut state, a.u32(0u64), a.rdx, a.u32(2u64), a.r9, a.u32(4u64), a.arg(5u64), a.arg(6u64)))
+        4u32 => bool_to_rax(spool_open_printer_a(mut state, a.rcx, a.rdx, a.r8))
+        5u32 => bool_to_rax(spool_open_printer_w(mut state, a.rcx, a.rdx, a.r8))
+        6u32 => bool_to_rax(spool_close_printer_handle(mut state, a.rcx))
+        7u32 => i32_to_rax(spool_document_properties_a(mut state, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.u32(5u64)))
+        8u32 => i32_to_rax(spool_document_properties_w(mut state, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.u32(5u64)))
+        _ => return .None
+    })
+}
+
+/// Dispatch at `(base, stride)` or internal COM/callback / opt-in `winspool.drv`
+/// replacement tokens with active `PrintImg2Host`.
 pub fn dispatch_va_at_with_host(
     mut state: PrintImg2State,
     base: u64,
@@ -306,6 +328,9 @@ pub fn dispatch_va_at_with_host(
     }
     if is_com_vtable_va(va) {
         return dispatch_com_vtable(mut state, (va - COM_VTABLE_BASE) / DISPATCH_STRIDE, args)
+    }
+    if winspool_repl_slot_from_va(base, stride, va) is .Some(slot) {
+        return dispatch_winspool_replacement_slot(mut state, slot, args)
     }
     .None
 }

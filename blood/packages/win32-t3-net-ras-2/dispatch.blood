@@ -48,7 +48,8 @@ pub fn dispatch_by_id(
     }
 }
 
-/// Dispatch a synthetic VA relative to `(base, stride)` under an active `NetRas2Host`.
+/// Dispatch a synthetic VA relative to `(base, stride)` (primary or opt-in
+/// `mpr.dll` replacement sub-band) under an active `NetRas2Host`.
 pub fn dispatch_va_at_with_host(
     mut st: Win32T3NetRas2State,
     base: u64,
@@ -56,8 +57,14 @@ pub fn dispatch_va_at_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas2Host } {
-    let .Some(id) = export_id_from_va_at(base, stride, va) else { return .None }
-    dispatch_by_id_with_host(mut st, id, a)
+    if st.destroyed { return .None }
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut st, id, a)
+    }
+    if mpr_repl_slot_from_va_at(base, stride, va) is .Some(slot) {
+        return dispatch_mpr_replacement_slot(mut st, slot, a)
+    }
+    .None
 }
 
 /// Dispatch a synthetic VA relative to `(base, stride)` under `NetRas2Host.Unavailable`.

@@ -862,3 +862,45 @@ test "scrrun dictionary, path helpers, fail-closed and mock vfs" {
         t_unmap(mem)
     }
 }
+
+test "register_msxml6_replacements registers and dispatches 2 msxml6 exports opt-in" {
+    assert MSXML6_REPL_COUNT == 2u64
+    assert MSXML6_REPL_BASE >= VTABLE_END && MSXML6_REPL_END <= DISPATCH_BAND_LIMIT
+    assert is_dispatch_va(MSXML6_REPL_BASE)
+    assert is_dispatch_va(MSXML6_REPL_BASE + DISPATCH_STRIDE)
+    assert !is_dispatch_va(MSXML6_REPL_BASE + 1u64)
+    assert !is_dispatch_va(MSXML6_REPL_END)
+
+    let reg = win32_abi_core.DllRegistry.new()
+    assert register_msxml6_replacements(mut reg, 0u64, 16u64) == 0u64
+    assert register_msxml6_replacements(mut reg, DISPATCH_BASE, 0u64) == 0u64
+    assert register_msxml6_replacements(mut reg, std.u64.MAX - 8u64, 16u64) == 0u64
+    assert reg.builtin_count() == 0u64
+
+    let _ = register_exports(mut reg)
+    assert reg.builtin_count() == TOTAL_REGISTRY_BINDINGS
+    assert (try reg.resolve_name(DLL_MSXML6, "DllGetClassObject")).is_err()
+    assert (try reg.resolve_name(DLL_MSXML6, "DllCanUnloadNow")).is_err()
+
+    assert register_msxml6_replacements(mut reg, DISPATCH_BASE, DISPATCH_STRIDE) == 2u64
+    assert reg.builtin_count() == TOTAL_REGISTRY_BINDINGS + 2u64
+    assert (try reg.resolve_name(DLL_MSXML6, "DllGetClassObject")) == .Ok(.FnPtr(MSXML6_REPL_BASE))
+    assert (try reg.resolve_name(DLL_MSXML6, "DllCanUnloadNow")) == .Ok(.FnPtr(MSXML6_REPL_BASE + DISPATCH_STRIDE))
+
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_page()
+        let cfg = mem
+        let sc = mem + 0x1000u64
+        let st = WebXml2State.new()
+        assert dispatch_va(mut st, MSXML6_REPL_BASE, t_a(0u64, 0u64, sc, 0u64)) == .Some(i32_to_rax(CLASS_E_CLASSNOTAVAILABLE))
+        assert dispatch_va(mut st, MSXML6_REPL_BASE + DISPATCH_STRIDE, t_a(0u64, 0u64, 0u64, 0u64)) == .Some(i32_to_rax(S_FALSE))
+        provide { MockWebXml2Host(cfg) } {
+            assert dispatch_va_with_host(mut st, MSXML6_REPL_BASE, t_a(0u64, 0u64, sc, 0u64)) == .Some(i32_to_rax(S_OK))
+            assert c_r64(sc, 0u64) == 0xCAFEu64
+            assert dispatch_va_with_host(mut st, MSXML6_REPL_BASE + DISPATCH_STRIDE, t_a(0u64, 0u64, 0u64, 0u64)) == .Some(i32_to_rax(S_OK))
+        }
+        st.destroy()
+        assert dispatch_va(mut st, MSXML6_REPL_BASE, t_a(0u64, 0u64, 0u64, 0u64)).is_none()
+        t_unmap(mem)
+    }
+}

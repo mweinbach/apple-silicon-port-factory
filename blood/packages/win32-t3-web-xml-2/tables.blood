@@ -413,11 +413,31 @@ pub fn dispatch_va_uses_xmm0(va: u64) -> bool {
     }
 }
 
-/// Return `true` iff `va` is any primary export or internal COM/NPAPI token
-/// at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+/// Opt-in replacement export names for the 2 `msxml6.dll` symbols owned by
+/// `win32-media-extra` by default (order matches `win32-media-extra` `61..63`).
+pub const MSXML6_REPL_NAMES: [str; 2] = [
+    "DllGetClassObject"
+    "DllCanUnloadNow"
+]
+
+/// Decode an opt-in `msxml6.dll` replacement slot (`0..MSXML6_REPL_COUNT`)
+/// relative to `(base, stride)`.
+pub fn msxml6_repl_slot_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 { return .None }
+    let .Some(sub_base) = checked_add64(base, MSXML6_REPL_BASE_OFFSET) else { return .None }
+    if va < sub_base { return .None }
+    let delta = va - sub_base
+    if delta % stride != 0u64 { return .None }
+    let idx = delta / stride
+    if idx < MSXML6_REPL_COUNT { .Some(low_u32(idx)) } else { .None }
+}
+
+/// Return `true` iff `va` is any primary export, internal COM/NPAPI, or opt-in
+/// `msxml6.dll` replacement token at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
 pub fn is_dispatch_va(va: u64) -> bool {
     export_id_from_va(va).is_some()
         || vtable_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || msxml6_repl_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
 }
 
 /// Enumerate all `VTABLE_SLOT_COUNT` internal COM vtable and NPAPI dispatch VAs
@@ -528,4 +548,27 @@ pub fn register_exports_at(
 /// Register all 229 primary exports at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
 pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
     (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats.default()
+}
+
+/// Opt-in helper to register the 2 `msxml6.dll` replacement exports
+/// (`DllGetClassObject`, `DllCanUnloadNow`, forwarded to `msxml3` via
+/// `WebXml2Host`) at `base + MSXML6_REPL_BASE_OFFSET + i * stride`.
+/// Not called by `register_exports`. Returns `2` on success, or `0` on invalid
+/// `(base, stride)`.
+pub fn register_msxml6_replacements(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> u64 {
+    if base == 0u64 || stride == 0u64 { return 0u64 }
+    let .Some(sub_base) = checked_add64(base, MSXML6_REPL_BASE_OFFSET) else { return 0u64 }
+    let .Some(span) = checked_mul64(MSXML6_REPL_COUNT - 1u64, stride) else { return 0u64 }
+    if checked_add64(sub_base, span).is_none() { return 0u64 }
+    let count: u64 = 0u64
+    for i in 0u64..MSXML6_REPL_COUNT {
+        let name = MSXML6_REPL_NAMES[i]
+        reg.register_export(DLL_MSXML6, .Name(name.clone()), .FnPtr(sub_base + i * stride))
+        count += 1u64
+    }
+    count
 }

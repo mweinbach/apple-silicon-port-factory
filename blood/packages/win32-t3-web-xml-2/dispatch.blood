@@ -350,8 +350,22 @@ pub fn dispatch_vtable_slot_with_host(
     }
 }
 
-/// Dispatch a primary export or internal COM/NPAPI VA relative to `(base, stride)`
-/// with active `WebXml2Host`.
+/// Dispatch an opt-in `msxml6.dll` replacement slot (`0..MSXML6_REPL_COUNT`).
+pub fn dispatch_msxml6_replacement_slot(
+    st: WebXml2State,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if st.destroyed { return .None }
+    match slot {
+        0u32 => hr_some(msxml_fwd_get_class_object(a.rcx, a.rdx, a.r8))
+        1u32 => hr_some(msxml_fwd_can_unload_now())
+        _ => .None
+    }
+}
+
+/// Dispatch a primary export, internal COM/NPAPI, or opt-in `msxml6.dll`
+/// replacement VA relative to `(base, stride)` with active `WebXml2Host`.
 pub fn dispatch_va_at_with_host(
     mut st: WebXml2State,
     base: u64,
@@ -365,6 +379,9 @@ pub fn dispatch_va_at_with_host(
     }
     if vtable_slot_from_va_at(base, stride, va) is .Some(slot) {
         return dispatch_vtable_slot_with_host(mut st, slot, a)
+    }
+    if msxml6_repl_slot_from_va_at(base, stride, va) is .Some(slot) {
+        return dispatch_msxml6_replacement_slot(st, slot, a)
     }
     .None
 }

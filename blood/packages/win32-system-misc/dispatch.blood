@@ -32,12 +32,15 @@ pub const WER_DLL: str = "wer.dll"
 pub const DXCORE_DLL: str = "dxcore.dll"
 
 pub const NETAPI32_EXPORT_COUNT: u64 = 11
+pub const MPR_FIRST_INDEX: u64 = 11
 pub const MPR_EXPORT_COUNT: u64 = 13
+pub const WINSPOOL_FIRST_INDEX: u64 = 24
 pub const WINSPOOL_EXPORT_COUNT: u64 = 9
 pub const MSIMG32_EXPORT_COUNT: u64 = 4
 pub const COMDLG32_EXPORT_COUNT: u64 = 17
 pub const PROPSYS_EXPORT_COUNT: u64 = 13
 pub const URLMON_EXPORT_COUNT: u64 = 15
+pub const WER_FIRST_INDEX: u64 = 82
 pub const WER_EXPORT_COUNT: u64 = 5
 pub const DXCORE_EXPORT_COUNT: u64 = 1
 
@@ -222,20 +225,83 @@ pub fn is_dispatch_va(va: u64) -> bool {
         || decode_slot(va, VTBL_IDXCORE_ADAPTER_BASE, IDXCORE_ADAPTER_VTABLE_SLOTS.to_u64()).is_some()
 }
 
-/// Register all 82 exports across the 7 DLLs in `reg` at `DISPATCH_BASE` (stride `16`).
-pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+/// Additive registration flags for `register_exports_with_options`.
+/// All flags default to `false` to preserve full backward compatibility.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterOptions {
+    /// When `true`, skip registering the 5 `wer.dll` placeholder exports
+    /// (indices `82..87`) so a dedicated implementation owns them.
+    pub skip_wer: bool = false
+    /// When `true`, skip registering the 9 `winspool.drv` placeholder exports
+    /// (indices `24..33`) so a dedicated implementation owns them.
+    pub skip_winspool: bool = false
+    /// When `true`, skip registering the 13 `mpr.dll` placeholder exports
+    /// (indices `11..24`) so a dedicated implementation owns them.
+    pub skip_mpr: bool = false
+}
+
+/// Return `true` iff export index `i` is excluded by `options`.
+pub fn is_export_skipped(i: u64, options: RegisterOptions) -> bool {
+    if options.skip_mpr && i >= MPR_FIRST_INDEX && i < MPR_FIRST_INDEX + MPR_EXPORT_COUNT {
+        return true
+    }
+    if options.skip_winspool
+        && i >= WINSPOOL_FIRST_INDEX
+        && i < WINSPOOL_FIRST_INDEX + WINSPOOL_EXPORT_COUNT
+    {
+        return true
+    }
+    if options.skip_wer && i >= WER_FIRST_INDEX && i < WER_FIRST_INDEX + WER_EXPORT_COUNT {
+        return true
+    }
+    false
+}
+
+/// Visit each non-skipped `(dll, name, default_va)` entry honoring `options`.
+pub fn for_each_export_with_options(
+    options: RegisterOptions,
+    visit: (str, str, u64) -> (),
+) {
     for i in 0u64..EXPORT_COUNT {
+        if is_export_skipped(i, options) { continue }
+        let .Some(dll) = dll_name_for_index(i) else { continue }
+        visit(dll, EXPORT_NAMES[i], DISPATCH_BASE + i * DISPATCH_STRIDE)
+    }
+}
+
+/// Register all exports across the 9 DLLs in `reg` at `DISPATCH_BASE` (stride `16`).
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    register_exports_with_options(mut reg, RegisterOptions {})
+}
+
+/// Register exports across the 9 DLLs at `DISPATCH_BASE` (stride `16`) honoring `options`.
+pub fn register_exports_with_options(
+    mut reg: win32_abi_core.DllRegistry,
+    options: RegisterOptions,
+) {
+    for i in 0u64..EXPORT_COUNT {
+        if is_export_skipped(i, options) { continue }
         let .Some(dll) = dll_name_for_index(i) else { continue }
         let name = EXPORT_NAMES[i]
         reg.register_export(dll, .Name(name.clone()), .FnPtr(DISPATCH_BASE + i * DISPATCH_STRIDE))
     }
 }
 
-/// Register all 82 exports across the 7 DLLs at `base + i * stride` (validated atomically).
+/// Register all exports across the 9 DLLs at `base + i * stride` (validated atomically).
 pub fn register_exports_at(
     mut reg: win32_abi_core.DllRegistry,
     base: u64,
     stride: u64,
+) fails { RegisterError } {
+    register_exports_at_with_options(mut reg, base, stride, RegisterOptions {})?
+}
+
+/// Register exports at `base + i * stride` (validated atomically) honoring `options`.
+pub fn register_exports_at_with_options(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+    options: RegisterOptions,
 ) fails { RegisterError } {
     if base == 0 { fail .NullBase }
     if stride == 0 { fail .ZeroStride }
@@ -246,6 +312,7 @@ pub fn register_exports_at(
         std.Overflow { .. } => fail .AddressOverflow
     }
     for i in 0u64..EXPORT_COUNT {
+        if is_export_skipped(i, options) { continue }
         let .Some(dll) = dll_name_for_index(i) else { continue }
         let name = EXPORT_NAMES[i]
         reg.register_export(dll, .Name(name.clone()), .FnPtr(base + i * stride))

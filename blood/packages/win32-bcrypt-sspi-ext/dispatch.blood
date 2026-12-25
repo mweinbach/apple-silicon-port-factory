@@ -5,12 +5,13 @@
 // Copyright 2004 Juan Lang, 2009 Henri Verbeet for CodeWeavers,
 // 2016 Hans Leidekker for CodeWeavers, and the Wine project authors.
 
-/// Export catalog (`160` missing `db/win32_apis.tsv` `real`+`partial` entries:
-/// `40` `bcrypt.dll` `.FnPtr`, `59` `secur32.dll` `.FnPtr`, `7` `sspicli.dll`
-/// `.FnPtr`, `54` `sspicli.dll` `.Forward` -> `secur32.dll`; `0` fixed ordinals;
-/// `0` `.DataPtr`; `0` overlap with `win32_bcrypt`, `win32_crypt32`, or
-/// `win32_crypt_extra`), `DllRegistry` registration, VA/token helpers, and
-/// Win64 ABI dispatch for `win32_bcrypt_sspi_ext` (slot `0x6C`).
+/// Export catalog (`168` `db/win32_apis.tsv` entries: `40` `bcrypt.dll` `.FnPtr`,
+/// `63` `secur32.dll` `.FnPtr` [59 `real`+`partial` + 4 honest `failing`:
+/// `AddSecurityPackage{A,W}`, `ExportSecurityContext`, `LsaLogonUser`], `7`
+/// `sspicli.dll` `.FnPtr`, `58` `sspicli.dll` `.Forward` -> `secur32.dll`; `0`
+/// fixed ordinals; `0` `.DataPtr`; `0` overlap with `win32_bcrypt`,
+/// `win32_crypt32`, or `win32_crypt_extra`), `DllRegistry` registration,
+/// VA/token helpers, and Win64 ABI dispatch for `win32_bcrypt_sspi_ext` (slot `0x6C`).
 namespace win32_bcrypt_sspi_ext
 
 /// ASCII-sorted `bcrypt.dll` local `.FnPtr` exports (ids `0..40`).
@@ -59,15 +60,18 @@ pub const BCRYPT_EXPORT_NAMES: [str; 40] = [
     "GetSignatureInterface"
 ]
 
-/// ASCII-sorted `secur32.dll` local `.FnPtr` exports (ids `40..99`).
+/// ASCII-sorted `secur32.dll` local `.FnPtr` exports (ids `40..103`).
 /// Excludes `GetUserNameEx{A,W}` (`win32_crypt32`) and `28` SSPI exports (`win32_crypt_extra`).
-pub const SECUR32_EXPORT_NAMES: [str; 59] = [
+pub const SECUR32_EXPORT_NAMES: [str; 63] = [
     "AddCredentialsA"
     "AddCredentialsW"
+    "AddSecurityPackageA"
+    "AddSecurityPackageW"
     "ChangeAccountPasswordA"
     "ChangeAccountPasswordW"
     "DeleteSecurityPackageA"
     "DeleteSecurityPackageW"
+    "ExportSecurityContext"
     "GetComputerObjectNameA"
     "GetComputerObjectNameW"
     "GetSecurityUserInfo"
@@ -79,6 +83,7 @@ pub const SECUR32_EXPORT_NAMES: [str; 59] = [
     "LsaEnumerateLogonSessions"
     "LsaFreeReturnBuffer"
     "LsaGetLogonSessionData"
+    "LsaLogonUser"
     "LsaLookupAuthenticationPackage"
     "LsaRegisterLogonProcess"
     "LsaRegisterPolicyChangeNotification"
@@ -123,7 +128,7 @@ pub const SECUR32_EXPORT_NAMES: [str; 59] = [
     "TranslateNameW"
 ]
 
-/// ASCII-sorted `sspicli.dll`-only local `.FnPtr` exports (ids `99..106`).
+/// ASCII-sorted `sspicli.dll`-only local `.FnPtr` exports (ids `103..110`).
 pub const SSPICLI_EXPORT_NAMES: [str; 7] = [
     "CredMarshalTargetInfo"
     "CredUnmarshalTargetInfo"
@@ -134,15 +139,18 @@ pub const SSPICLI_EXPORT_NAMES: [str; 7] = [
     "SspiUnmarshalAuthIdentityInternal"
 ]
 
-/// ASCII-sorted `sspicli.dll` `.Forward` -> `secur32.dll` exports (`54`).
+/// ASCII-sorted `sspicli.dll` `.Forward` -> `secur32.dll` exports (`58`).
 /// Matches `db/wine12_exports.tsv`, `win32_crypt32`, and `win32_crypt_extra`.
-pub const SSPICLI_FORWARD_NAMES: [str; 54] = [
+pub const SSPICLI_FORWARD_NAMES: [str; 58] = [
     "AddCredentialsA"
     "AddCredentialsW"
+    "AddSecurityPackageA"
+    "AddSecurityPackageW"
     "ChangeAccountPasswordA"
     "ChangeAccountPasswordW"
     "DeleteSecurityPackageA"
     "DeleteSecurityPackageW"
+    "ExportSecurityContext"
     "GetSecurityUserInfo"
     "ImportSecurityContextA"
     "ImportSecurityContextW"
@@ -152,6 +160,7 @@ pub const SSPICLI_FORWARD_NAMES: [str; 54] = [
     "LsaEnumerateLogonSessions"
     "LsaFreeReturnBuffer"
     "LsaGetLogonSessionData"
+    "LsaLogonUser"
     "LsaLookupAuthenticationPackage"
     "LsaRegisterLogonProcess"
     "LsaRegisterPolicyChangeNotification"
@@ -312,8 +321,8 @@ priv fn has_direct_non_stub(reg: win32_abi_core.DllRegistry, dll: str, name: str
     !(res.target is .WineStub { .. })
 }
 
-/// Validate `(base, stride)` and register all `106` local `.FnPtr` exports
-/// (`40` `bcrypt.dll`, `59` `secur32.dll`, `7` `sspicli.dll`) plus `54`
+/// Validate `(base, stride)` and register all `110` local `.FnPtr` exports
+/// (`40` `bcrypt.dll`, `63` `secur32.dll`, `7` `sspicli.dll`) plus `58`
 /// `sspicli.dll` -> `secur32.dll` `.Forward` entries, preserving existing
 /// direct concrete (or non-stub for forwards) entries while upgrading `.WineStub`.
 pub fn register_exports_at(
@@ -350,14 +359,14 @@ pub fn register_exports_at(
     stats
 }
 
-/// Register all `106` local `.FnPtr` exports and `54` `.Forward` entries at
+/// Register all `110` local `.FnPtr` exports and `58` `.Forward` entries at
 /// default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
 pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
     (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats {}
 }
 
 // ---------------------------------------------------------------------------
-// Per-DLL Win64 ABI dispatch (`<= 59` arms per `match`)
+// Per-DLL Win64 ABI dispatch (`<= 63` arms per `match`)
 // ---------------------------------------------------------------------------
 
 priv fn dispatch_bcrypt_id(
@@ -420,64 +429,68 @@ priv fn dispatch_secur32_id(
     .Some(match id {
         40u32 => i32_to_rax(op_add_credentials(a.rcx, a.r8, low_u32(a.r9), false))
         41u32 => i32_to_rax(op_add_credentials(a.rcx, a.r8, low_u32(a.r9), true))
-        42u32 => i32_to_rax(op_change_account_password(a.rcx, a.arg_u32(6u64), false))
-        43u32 => i32_to_rax(op_change_account_password(a.rcx, a.arg_u32(6u64), true))
-        44u32 => i32_to_rax(op_delete_security_package(a.rcx, false))
-        45u32 => i32_to_rax(op_delete_security_package(a.rcx, true))
-        46u32 | 47u32 => op_get_computer_object_name(low_u32(a.rcx), a.r8)
-        48u32 => i32_to_rax(op_get_security_user_info(mut st, a.rcx, low_u32(a.rdx), a.r8))
-        49u32 => i32_to_rax(op_import_security_context(a.rcx, a.rdx, a.r9, false))
-        50u32 => i32_to_rax(op_import_security_context(a.rcx, a.rdx, a.r9, true))
-        51u32 => i32_to_rax(op_lsa_call_authentication_package(mut st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), a.arg(4u64), a.arg(5u64), a.arg(6u64)))
-        52u32 => i32_to_rax(op_lsa_connect_untrusted(mut st, a.rcx))
-        53u32 => i32_to_rax(op_lsa_deregister_logon_process(mut st, a.rcx))
-        54u32 => i32_to_rax(op_lsa_enumerate_logon_sessions(mut st, a.rcx, a.rdx))
-        55u32 => i32_to_rax(op_lsa_free_return_buffer(mut st, a.rcx))
-        56u32 => i32_to_rax(op_lsa_get_logon_session_data(mut st, a.rcx, a.rdx))
-        57u32 => i32_to_rax(op_lsa_lookup_authentication_package(st, a.rcx, a.rdx, a.r8))
-        58u32 => i32_to_rax(op_lsa_register_logon_process(a.rcx, a.rdx, a.r8))
-        59u32 => i32_to_rax(op_lsa_policy_change_notify(mut st, low_u32(a.rcx), a.rdx, true))
-        60u32 => i32_to_rax(op_lsa_policy_change_notify(mut st, low_u32(a.rcx), a.rdx, false))
-        61u32 => i32_to_rax(op_query_attributes_ex(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), false, false))
-        62u32 => i32_to_rax(op_query_attributes_ex(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), true, false))
-        63u32 => i32_to_rax(op_query_attributes_ex(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), false, true))
-        64u32 => i32_to_rax(op_query_attributes_ex(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), true, true))
-        65u32 => i32_to_rax(op_query_security_context_token(a.rcx, a.rdx))
-        66u32 => i32_to_rax(op_sasl_provider(a.rcx, a.rdx))
-        67u32 => i32_to_rax(op_sasl_enumerate_profiles(mut st, a.rcx, a.rdx, false))
-        68u32 => i32_to_rax(op_sasl_enumerate_profiles(mut st, a.rcx, a.rdx, true))
-        69u32 => i32_to_rax(op_sasl_provider(0u64, a.rcx))
-        70u32 => i32_to_rax(op_sasl_get_profile_package(a.rcx, a.rdx, false))
-        71u32 => i32_to_rax(op_sasl_get_profile_package(a.rcx, a.rdx, true))
-        72u32 | 73u32 => i32_to_rax(op_sasl_identify_package(a.rcx, a.rdx))
-        74u32 | 75u32 => {
+        42u32 => i32_to_rax(op_add_security_package(a.rcx, a.rdx, false))
+        43u32 => i32_to_rax(op_add_security_package(a.rcx, a.rdx, true))
+        44u32 => i32_to_rax(op_change_account_password(a.rcx, a.arg_u32(6u64), false))
+        45u32 => i32_to_rax(op_change_account_password(a.rcx, a.arg_u32(6u64), true))
+        46u32 => i32_to_rax(op_delete_security_package(a.rcx, false))
+        47u32 => i32_to_rax(op_delete_security_package(a.rcx, true))
+        48u32 => i32_to_rax(op_export_security_context(a.rcx, low_u32(a.rdx), a.r8))
+        49u32 | 50u32 => op_get_computer_object_name(low_u32(a.rcx), a.r8)
+        51u32 => i32_to_rax(op_get_security_user_info(mut st, a.rcx, low_u32(a.rdx), a.r8))
+        52u32 => i32_to_rax(op_import_security_context(a.rcx, a.rdx, a.r9, false))
+        53u32 => i32_to_rax(op_import_security_context(a.rcx, a.rdx, a.r9, true))
+        54u32 => i32_to_rax(op_lsa_call_authentication_package(mut st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), a.arg(4u64), a.arg(5u64), a.arg(6u64)))
+        55u32 => i32_to_rax(op_lsa_connect_untrusted(mut st, a.rcx))
+        56u32 => i32_to_rax(op_lsa_deregister_logon_process(mut st, a.rcx))
+        57u32 => i32_to_rax(op_lsa_enumerate_logon_sessions(mut st, a.rcx, a.rdx))
+        58u32 => i32_to_rax(op_lsa_free_return_buffer(mut st, a.rcx))
+        59u32 => i32_to_rax(op_lsa_get_logon_session_data(mut st, a.rcx, a.rdx))
+        60u32 => i32_to_rax(op_lsa_logon_user(st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), a.arg(4u64), a.arg_u32(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64), a.arg(10u64), a.arg(11u64), a.arg(12u64), a.arg(13u64)))
+        61u32 => i32_to_rax(op_lsa_lookup_authentication_package(st, a.rcx, a.rdx, a.r8))
+        62u32 => i32_to_rax(op_lsa_register_logon_process(a.rcx, a.rdx, a.r8))
+        63u32 => i32_to_rax(op_lsa_policy_change_notify(mut st, low_u32(a.rcx), a.rdx, true))
+        64u32 => i32_to_rax(op_lsa_policy_change_notify(mut st, low_u32(a.rcx), a.rdx, false))
+        65u32 => i32_to_rax(op_query_attributes_ex(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), false, false))
+        66u32 => i32_to_rax(op_query_attributes_ex(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), true, false))
+        67u32 => i32_to_rax(op_query_attributes_ex(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), false, true))
+        68u32 => i32_to_rax(op_query_attributes_ex(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), true, true))
+        69u32 => i32_to_rax(op_query_security_context_token(a.rcx, a.rdx))
+        70u32 => i32_to_rax(op_sasl_provider(a.rcx, a.rdx))
+        71u32 => i32_to_rax(op_sasl_enumerate_profiles(mut st, a.rcx, a.rdx, false))
+        72u32 => i32_to_rax(op_sasl_enumerate_profiles(mut st, a.rcx, a.rdx, true))
+        73u32 => i32_to_rax(op_sasl_provider(0u64, a.rcx))
+        74u32 => i32_to_rax(op_sasl_get_profile_package(a.rcx, a.rdx, false))
+        75u32 => i32_to_rax(op_sasl_get_profile_package(a.rcx, a.rdx, true))
+        76u32 | 77u32 => i32_to_rax(op_sasl_identify_package(a.rcx, a.rdx))
+        78u32 | 79u32 => {
             if a.arg_u32(4u64) != 0u32 || a.arg_u32(7u64) != 0u32 {
                 i32_to_rax(SEC_E_INVALID_PARAMETER)
             } else {
                 i32_to_rax(op_sasl_provider(a.rcx, a.rdx))
             }
         }
-        76u32 => i32_to_rax(op_sasl_provider(0u64, a.rcx))
-        77u32 => op_secp_free_memory(mut st, a.rcx)
-        78u32 | 79u32 => i32_to_rax(op_set_context_attributes(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9)))
-        80u32 => i32_to_rax(op_set_credentials_attributes(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), false))
-        81u32 => i32_to_rax(op_set_credentials_attributes(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), true))
-        82u32 => i32_to_rax(op_sspi_compare_auth_identities(a.rcx, a.rdx, a.r8, a.r9))
-        83u32 => i32_to_rax(op_sspi_copy_auth_identity(mut st, a.rcx, a.rdx))
-        84u32 => i32_to_rax(op_sspi_encode_auth_identity_as_strings(mut st, a.rcx, a.rdx, a.r8, a.r9))
-        85u32 => i32_to_rax(op_sspi_encode_strings_as_auth_identity(mut st, a.rcx, a.rdx, a.r8, a.r9))
-        86u32 => i32_to_rax(op_sspi_exclude_package(mut st, a.rcx, a.rdx, a.r8))
-        87u32 => { op_sspi_free_auth_identity(mut st, a.rcx); 0u64 }
-        88u32 => i32_to_rax(op_sspi_get_target_host_name(mut st, a.rcx, a.rdx))
-        89u32 => op_sspi_is_auth_identity_encrypted(a.rcx)
-        90u32 => { op_sspi_local_free(mut st, a.rcx); 0u64 }
-        91u32 => i32_to_rax(op_sspi_marshal_auth_identity(mut st, a.rcx, a.rdx, a.r8))
-        92u32 => i32_to_rax(op_sspi_prepare_for_cred_read(mut st, a.rcx, a.rdx, a.r8, a.r9))
-        93u32 => i32_to_rax(op_sspi_prepare_for_cred_write(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64)))
-        94u32 => i32_to_rax(op_sspi_unmarshal_auth_identity(mut st, low_u32(a.rcx), a.rdx, a.r8))
-        95u32 => i32_to_rax(op_sspi_validate_auth_identity(a.rcx))
-        96u32 => { op_sspi_zero_auth_identity(a.rcx); 0u64 }
-        97u32 | 98u32 => op_translate_name(a.rcx, low_u32(a.rdx), low_u32(a.r8), a.arg(4u64))
+        80u32 => i32_to_rax(op_sasl_provider(0u64, a.rcx))
+        81u32 => op_secp_free_memory(mut st, a.rcx)
+        82u32 | 83u32 => i32_to_rax(op_set_context_attributes(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9)))
+        84u32 => i32_to_rax(op_set_credentials_attributes(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), false))
+        85u32 => i32_to_rax(op_set_credentials_attributes(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), true))
+        86u32 => i32_to_rax(op_sspi_compare_auth_identities(a.rcx, a.rdx, a.r8, a.r9))
+        87u32 => i32_to_rax(op_sspi_copy_auth_identity(mut st, a.rcx, a.rdx))
+        88u32 => i32_to_rax(op_sspi_encode_auth_identity_as_strings(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        89u32 => i32_to_rax(op_sspi_encode_strings_as_auth_identity(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        90u32 => i32_to_rax(op_sspi_exclude_package(mut st, a.rcx, a.rdx, a.r8))
+        91u32 => { op_sspi_free_auth_identity(mut st, a.rcx); 0u64 }
+        92u32 => i32_to_rax(op_sspi_get_target_host_name(mut st, a.rcx, a.rdx))
+        93u32 => op_sspi_is_auth_identity_encrypted(a.rcx)
+        94u32 => { op_sspi_local_free(mut st, a.rcx); 0u64 }
+        95u32 => i32_to_rax(op_sspi_marshal_auth_identity(mut st, a.rcx, a.rdx, a.r8))
+        96u32 => i32_to_rax(op_sspi_prepare_for_cred_read(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        97u32 => i32_to_rax(op_sspi_prepare_for_cred_write(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64)))
+        98u32 => i32_to_rax(op_sspi_unmarshal_auth_identity(mut st, low_u32(a.rcx), a.rdx, a.r8))
+        99u32 => i32_to_rax(op_sspi_validate_auth_identity(a.rcx))
+        100u32 => { op_sspi_zero_auth_identity(a.rcx); 0u64 }
+        101u32 | 102u32 => op_translate_name(a.rcx, low_u32(a.rdx), low_u32(a.r8), a.arg(4u64))
         _ => return .None
     })
 }
@@ -488,13 +501,13 @@ priv fn dispatch_sspicli_id(
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
     .Some(match id {
-        99u32 => i32_to_rax(op_cred_marshal_target_info(mut st, a.rcx, a.rdx, a.r8))
-        100u32 => i32_to_rax(op_cred_unmarshal_target_info(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9))
-        101u32 => i32_to_rax(op_seci_allocate_and_set_call_flags(mut st, low_u32(a.rcx), a.rdx))
-        102u32 => i32_to_rax(op_seci_allocate_and_set_ip_address(mut st, a.rcx, low_u32(a.rdx), a.r8))
-        103u32 => { op_seci_free_call_context(mut st); 0u64 }
-        104u32 => op_sspi_get_computer_name_for_spn(mut st, a.rcx, a.rdx)
-        105u32 => i32_to_rax(op_sspi_unmarshal_auth_identity_internal(mut st, low_u32(a.rcx), a.rdx, a.r8, a.r9))
+        103u32 => i32_to_rax(op_cred_marshal_target_info(mut st, a.rcx, a.rdx, a.r8))
+        104u32 => i32_to_rax(op_cred_unmarshal_target_info(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9))
+        105u32 => i32_to_rax(op_seci_allocate_and_set_call_flags(mut st, low_u32(a.rcx), a.rdx))
+        106u32 => i32_to_rax(op_seci_allocate_and_set_ip_address(mut st, a.rcx, low_u32(a.rdx), a.r8))
+        107u32 => { op_seci_free_call_context(mut st); 0u64 }
+        108u32 => op_sspi_get_computer_name_for_spn(mut st, a.rcx, a.rdx)
+        109u32 => i32_to_rax(op_sspi_unmarshal_auth_identity_internal(mut st, low_u32(a.rcx), a.rdx, a.r8, a.r9))
         _ => return .None
     })
 }

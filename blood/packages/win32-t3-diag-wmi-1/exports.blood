@@ -188,9 +188,34 @@ pub fn is_com_vtable_va(va: u64) -> bool {
     va >= COM_VTABLE_BASE && va < COM_VTABLE_END && ((va - COM_VTABLE_BASE) % DISPATCH_STRIDE) == 0u64
 }
 
-/// True iff `va` is a default-band primary export token or internal vtable token.
+/// Opt-in replacement export names for the 5 `wer.dll` symbols owned by
+/// `win32_system_misc` by default (order matches `win32_system_misc` `82..87`).
+pub const WER_REPL_NAMES: [str; 5] = [
+    "WerReportCreate"
+    "WerReportSetParameter"
+    "WerReportAddDump"
+    "WerReportSubmit"
+    "WerReportCloseHandle"
+]
+
+/// Decode an opt-in `wer.dll` replacement slot (`0..WER_REPL_COUNT`) at `(base, stride)`.
+pub fn wer_repl_slot_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 { return .None }
+    let .Some(sub_base) = checked_add64(base, WER_REPL_BASE_OFFSET) else { return .None }
+    if va < sub_base { return .None }
+    let delta = va - sub_base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= WER_REPL_COUNT { return .None }
+    .Some(low_u32(idx))
+}
+
+/// True iff `va` is a default-band primary export, internal vtable, or opt-in
+/// `wer.dll` replacement token.
 pub fn is_dispatch_va(va: u64) -> bool {
-    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some() || is_com_vtable_va(va)
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || is_com_vtable_va(va)
+        || wer_repl_slot_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
 }
 
 priv fn has_concrete_direct(
@@ -247,4 +272,25 @@ pub fn register_all(
     mut reg: win32_abi_core.DllRegistry,
 ) -> RegisterStats {
     register_exports(mut reg)
+}
+
+/// Opt-in helper to register the 5 stateful `wer.dll` replacement exports at
+/// `base + WER_REPL_BASE_OFFSET + i * stride` (not called by `register_exports`).
+/// Returns `5` on success, or `0` if `(base, stride)` is null, zero, or overflows.
+pub fn register_wer_replacements(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> u64 {
+    if base == 0u64 || stride == 0u64 { return 0u64 }
+    let .Some(sub_base) = checked_add64(base, WER_REPL_BASE_OFFSET) else { return 0u64 }
+    let .Some(span) = checked_mul64(WER_REPL_COUNT - 1u64, stride) else { return 0u64 }
+    if checked_add64(sub_base, span).is_none() { return 0u64 }
+    let count: u64 = 0u64
+    for i in 0u64..WER_REPL_COUNT {
+        let name = WER_REPL_NAMES[i]
+        reg.register_export(DLL_WER, .Name(name.clone()), .FnPtr(sub_base + i * stride))
+        count += 1u64
+    }
+    count
 }

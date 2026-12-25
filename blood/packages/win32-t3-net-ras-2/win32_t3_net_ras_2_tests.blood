@@ -571,3 +571,96 @@ test "mpr core, nps, cache, format, perf, retail, provider, dialogs" {
         }
     }
 }
+
+test "register_mpr_replacements registers and dispatches 13 mpr exports opt-in" {
+    assert MPR_REPL_COUNT == 13u64
+    assert MPR_REPL_BASE >= DISPATCH_END && MPR_REPL_END <= BAND_END
+    assert is_dispatch_va(MPR_REPL_BASE)
+    assert is_dispatch_va(MPR_REPL_END - DISPATCH_STRIDE)
+    assert !is_dispatch_va(MPR_REPL_BASE + 1u64)
+    assert !is_dispatch_va(MPR_REPL_END)
+
+    let reg = win32_abi_core.DllRegistry.new()
+    assert register_mpr_replacements(mut reg, 0u64, 16u64) == 0u64
+    assert register_mpr_replacements(mut reg, DISPATCH_BASE, 0u64) == 0u64
+    assert register_mpr_replacements(mut reg, std.u64.MAX - 8u64, 16u64) == 0u64
+    assert reg.builtin_count() == 0u64
+
+    let _ = register_exports(mut reg)
+    assert reg.builtin_count() == 601u64
+    assert (try reg.resolve_name("mpr.dll", "WNetAddConnection2A")).is_err()
+
+    assert register_mpr_replacements(mut reg, DISPATCH_BASE, DISPATCH_STRIDE) == 13u64
+    assert reg.builtin_count() == 601u64 + 13u64
+    for i in 0u64..MPR_REPL_COUNT {
+        let va = MPR_REPL_BASE + i * DISPATCH_STRIDE
+        assert (try reg.resolve_name("mpr.dll", MPR_REPL_NAMES[i])) == .Ok(.FnPtr(va))
+    }
+    // Ordinal forwards @15 / @16 now resolve to the T3 WNetAddConnection2{A,W} VAs.
+    assert (try reg.resolve_ordinal("mpr.dll", 15u16)) == .Ok(.FnPtr(MPR_REPL_BASE + 9u64 * DISPATCH_STRIDE))
+    assert (try reg.resolve_ordinal("mpr.dll", 16u16)) == .Ok(.FnPtr(MPR_REPL_BASE + 10u64 * DISPATCH_STRIDE))
+
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()?
+        defer st.destroy()
+        provide { MockHost(MockCfg {}) } {
+            // WNetAddConnection2W -> WNetGetConnectionA/W -> WNetGetUserA -> WNetGetUniversalNameA -> WNetOpenEnumW/CloseEnum -> WNetCancelConnection2W
+            let nr = t_alloc(mut st, MPR_NETRESOURCE_SIZE)
+            wr_u32(nr + 4u64, RESOURCETYPE_DISK)
+            wr_u64(nr + 16u64, t_wstr(mut st, "Z:"))
+            wr_u64(nr + 24u64, t_wstr(mut st, r"\\srv\share"))
+            assert dispatch_va_with_host(mut st, MPR_REPL_BASE + 10u64 * 16u64, Win64Args.from_host_call(nr, 0u64, t_wstr(mut st, "alice"), 0u64, 0u64)) == .Some(0u64)
+
+            let buf = t_alloc(mut st, 256u64)
+            let len_p = t_alloc(mut st, 4u64)
+            wr_u32(len_p, 128u32)
+            assert dispatch_va_with_host(mut st, MPR_REPL_BASE + 1u64 * 16u64, Win64Args.from_host_call(t_wstr(mut st, "Z:"), buf, len_p, 0u64, 0u64)) == .Some(0u64)
+            assert read_wide_z(buf, 64u64) == r"\\srv\share"
+
+            wr_u32(len_p, 64u32)
+            assert dispatch_va_with_host(mut st, MPR_REPL_BASE + 4u64 * 16u64, Win64Args.from_host_call(t_astr(mut st, "Z:"), buf, len_p, 0u64, 0u64)) == .Some(0u64)
+            assert read_ansi_z(buf, 64u64) == "alice"
+            wr_u32(len_p, 64u32)
+            assert dispatch_va_with_host(mut st, MPR_REPL_BASE + 5u64 * 16u64, Win64Args.from_host_call(0u64, buf, len_p, 0u64, 0u64)) == .Some(0u64)
+            assert read_wide_z(buf, 64u64) == "tester"
+
+            let ubuf = t_alloc(mut st, 256u64)
+            wr_u32(len_p, 256u32)
+            assert dispatch_va_with_host(mut st, MPR_REPL_BASE + 2u64 * 16u64, Win64Args.from_host_call(t_astr(mut st, r"Z:\dir\f.txt"), 1u64, ubuf, len_p, 0u64)) == .Some(0u64)
+            assert read_ansi_z(rd_u64(ubuf), 64u64) == r"\\srv\share\dir\f.txt"
+
+            let he_p = t_alloc(mut st, 8u64)
+            let stk = t_alloc(mut st, 0x30u64)
+            wr_u64(stk + 0x20u64, he_p)
+            assert dispatch_va_with_host(mut st, MPR_REPL_BASE + 7u64 * 16u64, Win64Args.from_host_call(RESOURCE_CONNECTED.to_u64(), RESOURCETYPE_DISK.to_u64(), 0u64, 0u64, stk)) == .Some(0u64)
+            let he = rd_u64(he_p)
+            assert he != 0u64
+            let cnt_p = t_alloc(mut st, 4u64)
+            wr_u32(cnt_p, 4u32)
+            wr_u32(len_p, 256u32)
+            assert t_call(mut st, "mpr.dll", "WNetEnumResourceW", he, cnt_p, ubuf, len_p) == 0u64
+            assert rd_u32(cnt_p) == 1u32
+            assert dispatch_va_with_host(mut st, MPR_REPL_BASE + 8u64 * 16u64, Win64Args.from_host_call(he, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+            assert dispatch_va_with_host(mut st, MPR_REPL_BASE + 8u64 * 16u64, Win64Args.from_host_call(he, 0u64, 0u64, 0u64, 0u64)) == .Some(WN_BAD_HANDLE.to_u64())
+
+            assert dispatch_va_with_host(mut st, MPR_REPL_BASE + 12u64 * 16u64, Win64Args.from_host_call(t_wstr(mut st, "Z:"), 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+            assert dispatch_va_with_host(mut st, MPR_REPL_BASE + 0u64 * 16u64, Win64Args.from_host_call(t_astr(mut st, "Z:"), buf, len_p, 0u64, 0u64)) == .Some(WN_NOT_CONNECTED.to_u64())
+
+            // Exercise remaining ANSI/wide slots: WNetAddConnection2A, WNetGetUniversalNameW (level 2), WNetOpenEnumA, WNetCancelConnection2A.
+            let nra = t_alloc(mut st, MPR_NETRESOURCE_SIZE)
+            wr_u32(nra + 4u64, RESOURCETYPE_DISK)
+            wr_u64(nra + 16u64, t_astr(mut st, "Y:"))
+            wr_u64(nra + 24u64, t_astr(mut st, r"\\srv\s2"))
+            assert dispatch_va_with_host(mut st, MPR_REPL_BASE + 9u64 * 16u64, Win64Args.from_host_call(nra, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+            wr_u32(len_p, 256u32)
+            assert dispatch_va_with_host(mut st, MPR_REPL_BASE + 3u64 * 16u64, Win64Args.from_host_call(t_wstr(mut st, r"Y:\a"), 2u64, ubuf, len_p, 0u64)) == .Some(0u64)
+            assert read_wide_z(rd_u64(ubuf + 8u64), 64u64) == r"\\srv\s2"
+            assert read_wide_z(rd_u64(ubuf + 16u64), 64u64) == r"\a"
+            assert dispatch_va_with_host(mut st, MPR_REPL_BASE + 6u64 * 16u64, Win64Args.from_host_call(RESOURCE_GLOBALNET.to_u64(), RESOURCETYPE_ANY.to_u64(), 0u64, 0u64, stk)) == .Some(0u64)
+            assert dispatch_va_with_host(mut st, MPR_REPL_BASE + 8u64 * 16u64, Win64Args.from_host_call(rd_u64(he_p), 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+            assert dispatch_va_with_host(mut st, MPR_REPL_BASE + 11u64 * 16u64, Win64Args.from_host_call(t_astr(mut st, "Y:"), 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+        }
+        st.destroy()
+        assert dispatch_va(mut st, MPR_REPL_BASE, Win64Args {}).is_none()
+    }
+}

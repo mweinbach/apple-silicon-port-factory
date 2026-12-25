@@ -148,6 +148,32 @@ test "abi constants, hresult bits, and registry registration" {
     assert (try reg_skip.resolve_name("gameinput.dll", "GameInputCreate"))
         == .Ok(.FnPtr(DISPATCH_BASE + 54u64 * 16u64))
 
+    // `skip_msxml6` (-2) and `skip_avifil32` (-11) default to `false` and filter cleanly.
+    let reg_xml = win32_abi_core.DllRegistry.new()
+    register_exports_with_options(mut reg_xml, RegisterOptions { skip_msxml6: true })
+    assert reg_xml.builtin_count() == EXPORT_COUNT - 2u64
+    assert (try reg_xml.resolve_name(MSXML6_DLL, "DllGetClassObject")).is_err()
+    assert (try reg_xml.resolve_name(MSXML6_DLL, "DllCanUnloadNow")).is_err()
+    assert (try reg_xml.resolve_name(AVIFIL32_DLL, "AVIFileInit")).is_ok()
+
+    let reg_avi = win32_abi_core.DllRegistry.new()
+    register_exports_with_options(mut reg_avi, RegisterOptions { skip_avifil32: true })
+    assert reg_avi.builtin_count() == EXPORT_COUNT - 11u64
+    assert (try reg_avi.resolve_name(AVIFIL32_DLL, "AVIFileInit")).is_err()
+    assert (try reg_avi.resolve_name(AVIFIL32_DLL, "AVIStreamWrite")).is_err()
+    assert (try reg_avi.resolve_name(MSXML6_DLL, "DllGetClassObject")).is_ok()
+
+    let skip_all = RegisterOptions { skip_xapofx: true, skip_msxml6: true, skip_avifil32: true }
+    let reg_all = win32_abi_core.DllRegistry.new()
+    register_exports_with_options(mut reg_all, skip_all)
+    assert reg_all.builtin_count() == EXPORT_COUNT - 14u64
+    let visited = 0u64
+    for_each_export_with_options(skip_all) { dll, _name, _va =>
+        assert dll != XAPOFX1_5_DLL && dll != MSXML6_DLL && dll != AVIFIL32_DLL
+        visited += 1u64
+    }
+    assert visited == EXPORT_COUNT - 14u64
+
     // Built-in PCM driver handle carries tag '7' and is not a kernel handle.
     let st = MediaExtraState.new()
     let drv = st.pcm_driver_id()

@@ -740,9 +740,40 @@ pub fn export_id_from_va(va: u64) -> Option<u32> {
     export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
 }
 
-/// Return `true` iff `va` belongs to `[DISPATCH_BASE, DISPATCH_END)` at stride `DISPATCH_STRIDE`.
+/// Opt-in replacement export names for the 13 `mpr.dll` symbols owned by
+/// `win32-system-misc` by default (order matches `win32-system-misc` `11..24`).
+pub const MPR_REPL_NAMES: [str; 13] = [
+    "WNetGetConnectionA"
+    "WNetGetConnectionW"
+    "WNetGetUniversalNameA"
+    "WNetGetUniversalNameW"
+    "WNetGetUserA"
+    "WNetGetUserW"
+    "WNetOpenEnumA"
+    "WNetOpenEnumW"
+    "WNetCloseEnum"
+    "WNetAddConnection2A"
+    "WNetAddConnection2W"
+    "WNetCancelConnection2A"
+    "WNetCancelConnection2W"
+]
+
+/// Decode an opt-in `mpr.dll` replacement slot (`0..MPR_REPL_COUNT`) relative to `(base, stride)`.
+pub fn mpr_repl_slot_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 { return .None }
+    let .Some(sub_base) = checked_add64(base, MPR_REPL_BASE_OFFSET) else { return .None }
+    if va < sub_base { return .None }
+    let off = va - sub_base
+    if (off % stride) != 0u64 { return .None }
+    let idx = off / stride
+    if idx < MPR_REPL_COUNT { .Some(low_u32(idx)) } else { .None }
+}
+
+/// Return `true` iff `va` belongs to `[DISPATCH_BASE, DISPATCH_END)` or the
+/// opt-in `mpr.dll` replacement sub-band at stride `DISPATCH_STRIDE`.
 pub fn is_dispatch_va(va: u64) -> bool {
     export_id_from_va(va).is_some()
+        || mpr_repl_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
 }
 
 /// Exported data symbols (none in slice `0xA5`).
@@ -907,5 +938,26 @@ pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
         return RegisterStats {}
     }
     st
+}
+
+/// Opt-in helper to register the 13 stateful `mpr.dll` replacement exports at
+/// `base + MPR_REPL_BASE_OFFSET + i * stride` (not called by `register_exports`).
+/// Returns `13` on success, or `0` if `(base, stride)` is null, zero, or overflows.
+pub fn register_mpr_replacements(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> u64 {
+    if base == 0u64 || stride == 0u64 { return 0u64 }
+    let .Some(sub_base) = checked_add64(base, MPR_REPL_BASE_OFFSET) else { return 0u64 }
+    let .Some(span) = checked_mul64(MPR_REPL_COUNT - 1u64, stride) else { return 0u64 }
+    if checked_add64(sub_base, span).is_none() { return 0u64 }
+    let count: u64 = 0u64
+    for i in 0u64..MPR_REPL_COUNT {
+        let name = MPR_REPL_NAMES[i]
+        reg.register_export("mpr.dll", .Name(name.clone()), .FnPtr(sub_base + i * stride))
+        count += 1u64
+    }
+    count
 }
 
