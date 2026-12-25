@@ -2,8 +2,9 @@
 /// dirty-bit state plus compact `Copy` view structs (`<= 64` bytes).
 namespace d3d12_cmdlist
 
-/// Number of input-assembler vertex buffer slots tracked per command list.
-pub const MAX_IA_VERTEX_SLOTS: u32 = 16
+/// Number of input-assembler vertex buffer slots tracked per command list
+/// (`D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT`).
+pub const MAX_IA_VERTEX_SLOTS: u32 = 32
 /// Maximum simultaneous D3D12 viewports.
 pub const MAX_VIEWPORTS: u32 = 16
 /// Maximum simultaneous D3D12 scissor rectangles.
@@ -200,9 +201,9 @@ struct EncoderState {
     cur_upload_cpu_ptr: u64
     cur_upload_gpu_va: u64
     /// Bitmask of IA vertex buffer slots dirtied since the last graphics draw.
-    dirty_vb_mask: u16
+    dirty_vb_mask: u32
     /// Bitmask of IA vertex buffer slots currently holding a non-zero `buffer_location`.
-    nonzero_vb_mask: u16
+    nonzero_vb_mask: u32
     /// Deduplication sets for retained handles and static sampler buffers.
     retained_ids: Set<u64>
     static_sampler_ids: Set<u64>
@@ -254,8 +255,8 @@ fn EncoderState.new() -> EncoderState {
         cur_upload_cap: 0u64
         cur_upload_cpu_ptr: 0u64
         cur_upload_gpu_va: 0u64
-        dirty_vb_mask: 0u16
-        nonzero_vb_mask: 0u16
+        dirty_vb_mask: 0u32
+        nonzero_vb_mask: 0u32
         retained_ids: Set.new()
         static_sampler_ids: Set.new()
         cached_scissors_empty: false
@@ -433,4 +434,38 @@ pub fn same_target_bindings(
         (.Some(x), .Some(y)) => same_target_view(x, y)
         _ => false
     }
+}
+
+/// Snapshot of bound pipeline, root-argument, descriptor-heap, IA, and
+/// predication state on a command list for GPU-encoded `ExecuteIndirect`
+/// (non-`Copy`). Returned by `CmdRuntime.snapshot_indirect_bindings`.
+pub struct IndirectBindingSnapshot {
+    pub active_pso: PsoId = .None
+    pub active_mesh_pso: Option<d3d12_pipeline.MeshPsoId> = .None
+    /// `true` iff the currently active graphics, compute, or mesh PSO was compiled with `support_icb = true`.
+    pub support_icb: bool = false
+    pub graphics_support_icb: bool = false
+    pub compute_support_icb: bool = false
+    pub mesh_support_icb: bool = false
+    pub graphics_slot_plan: Option<d3d12_pipeline.SlotPlan> = .None
+    pub graphics_root_args: Vec<u8> = []
+    pub graphics_root_va: u64 = 0u64
+    pub compute_slot_plan: Option<d3d12_pipeline.SlotPlan> = .None
+    pub compute_root_args: Vec<u8> = []
+    pub compute_root_va: u64 = 0u64
+    pub cbv_srv_uav_heap_va: u64 = 0u64
+    pub sampler_heap_va: u64 = 0u64
+    pub has_fragment_shader: bool = false
+    pub mesh_has_fragment_shader: bool = false
+    pub has_amplification: bool = false
+    pub object_threads: [u32; 3] = [1u32, 1u32, 1u32]
+    pub mesh_threads: [u32; 3] = [1u32, 1u32, 1u32]
+    pub compute_threadgroup_size: [u32; 3] = [0u32, 0u32, 0u32]
+    pub topology: u32 = d3d12_types.TOPO_UNDEFINED
+    pub vertex_slots_mask: u32 = 0u32
+    pub vertex_buffers: Vec<VertexBufferView> = []
+    pub index_buffer: Option<IndexBufferView> = .None
+    pub predication: PredicationState = PredicationState.none()
+    /// GPU virtual address of a non-CPU-accessible `SetPredication` buffer + offset, or `0`.
+    pub predication_va: u64 = 0u64
 }

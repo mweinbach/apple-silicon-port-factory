@@ -248,15 +248,20 @@ priv fn cmdlist_execute_indirect(
         com_put_entry(mut st, sig_h, move sig_entry)
         return 0
     }
+    let pool = match std.mem.replace(mut st.icb_pool, .None) {
+        .Some(p) => move p
+        .None => d3d12_extras.IndirectIcbPool.new()
+    }
     let res: Result<(), d3d12_extras.ExtrasError> = match sig_entry.payload {
-        .CommandSignature(sig) => match (try d3d12_extras.execute_indirect(
-            mut be.cmd, be.dev, be.psos, cl.id, sig, max_count, arg_id, arg_offset, cnt_opt,
+        .CommandSignature(sig) => match (try d3d12_extras.execute_indirect_cmd_with_icb(
+            mut pool, mut be.cmd, be.dev, be.psos, cl.id, sig, max_count, arg_id, arg_offset, cnt_opt,
         )) {
             .Ok(_) => .Ok(())
             .Err(e) => .Err(e)
         }
         _ => .Err(.InvalidArg { message: "object is not an ID3D12CommandSignature" })
     }
+    st.icb_pool = .Some(move pool)
     put_backend(mut st, move be)
     com_put_entry(mut st, sig_h, move sig_entry)
     if st.trace_enabled {
@@ -1048,7 +1053,7 @@ priv fn dispatch_cmdlist_slots(
                 latch_cmdlist_error(mut st, h, E_INVALIDARG)
                 return 0
             }
-            let views: [d3d12_cmdlist.VertexBufferView; 16] = [d3d12_cmdlist.VertexBufferView.empty(); 16]
+            let views: [d3d12_cmdlist.VertexBufferView; 32] = [d3d12_cmdlist.VertexBufferView.empty(); 32]
             if va != 0 {
                 for i in 0u64..n {
                     let .Some(ea) = checked_elem_addr(va, i, BUFFER_VIEW_SIZE) else {

@@ -140,8 +140,6 @@ struct RtLinkedTables {
     is_vft_id: u64
     cs_vft_id: u64
     ift_id: u64
-    sbt_slot_buf: port_metal4.Buffer
-    sbt_slot_va: u64
     kernels: RtKernelCache
     id_to_entry: Map<RtShaderIdKey, RtResolvedIdEntry>
     id_table_bytes: Vec<u8>
@@ -179,8 +177,6 @@ fn RtLinkedTables.empty() -> RtLinkedTables {
         is_vft_id: 0u64
         cs_vft_id: 0u64
         ift_id: 0u64
-        sbt_slot_buf: port_metal4.Buffer.null()
-        sbt_slot_va: 0u64
         kernels: RtKernelCache.empty()
         id_to_entry: Map.new()
         id_table_bytes: []
@@ -201,7 +197,6 @@ fn RtLinkedTables.release_handles(
         remove_resident_if_non_null(dev, l.is_vft.handle(), mut l.last_destroy_error)
         remove_resident_if_non_null(dev, l.cs_vft.handle(), mut l.last_destroy_error)
         remove_resident_if_non_null(dev, l.ift.handle(), mut l.last_destroy_error)
-        remove_resident_if_non_null(dev, l.sbt_slot_buf.handle(), mut l.last_destroy_error)
         match (try dev.commit_residency()) {
             .Ok(_) => {}
             .Err(e) => { l.last_destroy_error = .Some(e.message()) }
@@ -214,7 +209,6 @@ fn RtLinkedTables.release_handles_no_dev(
     mut l: RtLinkedTables,
 ) needs { port_metal4.Metal4Ffi } {
     l.kernels.destroy()
-    if !l.sbt_slot_buf.is_null() { port_metal4.release(l.sbt_slot_buf.handle()) }
     if !l.ift.is_null() { port_metal4.release(l.ift.handle()) }
     if !l.cs_vft.is_null() { port_metal4.release(l.cs_vft.handle()) }
     if !l.is_vft.is_null() { port_metal4.release(l.is_vft.handle()) }
@@ -223,7 +217,6 @@ fn RtLinkedTables.release_handles_no_dev(
     if !l.ms_vft.is_null() { port_metal4.release(l.ms_vft.handle()) }
     if !l.rg_vft.is_null() { port_metal4.release(l.rg_vft.handle()) }
     if !l.lib.is_null() { port_metal4.release(l.lib.handle()) }
-    l.sbt_slot_buf = port_metal4.Buffer.null()
     l.ift = port_metal4.IntersectionFunctionTable.null()
     l.cs_vft = port_metal4.VisibleFunctionTable.null()
     l.is_vft = port_metal4.VisibleFunctionTable.null()
@@ -745,17 +738,13 @@ fn rt_compile_state_object_impl(
     }
     link.lib = lib
 
-    let sbt_slot_buf = try {
-        port_metal4.Buffer.new(mtl, 256u64, port_metal4.RESOURCE_STORAGE_PRIVATE, "pf-rt-sbt-slot")?
-    } catch { e => fail err_from_metal(e) }
-    link.sbt_slot_buf = sbt_slot_buf
-    link.sbt_slot_va = sbt_slot_buf.gpu_address()
-    try { dev.add_resident(sbt_slot_buf.handle())? } catch { e => fail err_from_resource(e) }
-
+    // Leave the function-constant SBT slot VA at 0 so the kernel reads the
+    // per-dispatch staged `PfShaderBindingTable*` bound directly at `buffer(3)`
+    // (avoiding per-`StateObject` serialization across concurrent queues).
     let fc = FunctionConstants.create()?
     defer fc.destroy()
-    fc.set_u32(dxil_ray.PF_RT_SBT_SLOT_LO_FC, (link.sbt_slot_va & 0xFFFF_FFFFu64).to_u32())?
-    fc.set_u32(dxil_ray.PF_RT_SBT_SLOT_HI_FC, (link.sbt_slot_va >> 32).to_u32())?
+    fc.set_u32(dxil_ray.PF_RT_SBT_SLOT_LO_FC, 0u32)?
+    fc.set_u32(dxil_ray.PF_RT_SBT_SLOT_HI_FC, 0u32)?
     let kfd = FunctionDescriptor.specialized(lib, prog.dispatch_entry, "pf_dispatch_rays_live", .Some(fc))?
     defer kfd.destroy()
 
@@ -1053,7 +1042,7 @@ fn rt_dispatch_rays_linked(
     desc: DispatchRaysDesc,
     accel: port_metal4.AccelerationStructure,
 ) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
-    let keep: Vec<port_metal4.MtlHandle> = [cp.pso.handle(), link.sbt_slot_buf.handle()]
+    let keep: Vec<port_metal4.MtlHandle> = [cp.pso.handle()]
     if !link.rg_vft.is_null() { keep.push(link.rg_vft.handle()) }
     if !link.ms_vft.is_null() { keep.push(link.ms_vft.handle()) }
     if !link.ch_vft.is_null() { keep.push(link.ch_vft.handle()) }
@@ -1116,28 +1105,19 @@ fn rt_dispatch_rays_linked(
     let staged_sbt_va = try { rt.stage_upload_bytes(dev, cmd_id, sbt_buf, 256u64)? } catch {
         e => fail err_from_cmd(e)
     }
-    let copy_pva = rt_stage_copy_params(
-        mut rt, dev, cmd_id, link.sbt_slot_va, staged_sbt_va, (RT_PF_SBT_HEADER_SIZE / 4u64).to_u32(),
-    )?
-
-    let ce = try { rt.begin_ext_compute_encoder(dev, cmd_id)? } catch { e => fail err_from_cmd(e) }
-    for i in 0u64..pending_gpu.len() {
-        dispatch_rt_kernel_on_enc(
-            ce, link.kernels.arg_table, link.kernels.resolve_sbt_pso,
-            pending_gpu[i].params_va, pending_gpu[i].count,
+    if !pending_gpu.is_empty() {
+        let ce = try { rt.begin_ext_compute_encoder(dev, cmd_id)? } catch { e => fail err_from_cmd(e) }
+        for i in 0u64..pending_gpu.len() {
+            dispatch_rt_kernel_on_enc(
+                ce, link.kernels.arg_table, link.kernels.resolve_sbt_pso,
+                pending_gpu[i].params_va, pending_gpu[i].count,
+            )
+        }
+        port_metal4.encoder_barrier_after_encoder_stages(
+            ce.handle(), port_metal4.STAGE_DISPATCH, port_metal4.STAGE_DISPATCH, port_metal4.VISIBILITY_DEVICE,
         )
+        try { rt.finish_ext_compute_encoder(cmd_id, keep.view_of())? } catch { e => fail err_from_cmd(e) }
     }
-    port_metal4.encoder_barrier_after_queue_stages(
-        ce.handle(), port_metal4.STAGE_DISPATCH, port_metal4.STAGE_DISPATCH, port_metal4.VISIBILITY_DEVICE,
-    )
-    port_metal4.encoder_barrier_after_encoder_stages(
-        ce.handle(), port_metal4.STAGE_DISPATCH, port_metal4.STAGE_DISPATCH, port_metal4.VISIBILITY_DEVICE,
-    )
-    rt_encode_copy_dwords_on_enc(ce, link.kernels, copy_pva, (RT_PF_SBT_HEADER_SIZE / 4u64).to_u32())
-    port_metal4.encoder_barrier_after_encoder_stages(
-        ce.handle(), port_metal4.STAGE_DISPATCH, port_metal4.STAGE_DISPATCH, port_metal4.VISIBILITY_DEVICE,
-    )
-    try { rt.finish_ext_compute_encoder(cmd_id, keep.view_of())? } catch { e => fail err_from_cmd(e) }
 
     let (tg_x, tg_y, tg_z) = dispatch_rays_tg_size(
         desc.width, desc.height, desc.depth,
@@ -1159,6 +1139,8 @@ fn rt_dispatch_rays_linked(
         _pad: 0u32
     }
     try {
-        rt.dispatch_rays_live(dev, cmd_id, cp.pso, port_metal4.ArgumentTable.null(), dr, keep.view_of())?
+        rt.dispatch_rays_live_with_sbt(
+            dev, cmd_id, cp.pso, port_metal4.ArgumentTable.null(), dr, staged_sbt_va, keep.view_of(),
+        )?
     } catch { e => fail err_from_cmd(e) }
 }

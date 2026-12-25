@@ -324,31 +324,18 @@ priv fn create_mesh_with_cache_and_opts(
         port_metal4.release(mesh_fd.handle())
         if !fs_fd.is_null() { port_metal4.release(fs_fd.handle()) }
     }
-    let archives = cache.retain_archives()
-    defer release_archive_slice(archives.view_of())
-    if probe_mesh_v4_archives(
-        archives.view_of(), obj_fd, mesh_fd, fs_fd, desc.linking, prep.colors.view_of(), prep.opts, base_lbl,
-    ) is .Some(hit) {
-        let built = finalize_mesh(dev, prep, hit, dss_opt, desc)?
-        return (move built, .ArchiveHit, opts_copy, colors_copy)
-    }
-    if metal_core.pipeline.is_archive_only_mode() {
-        release_prepared_mesh_libs(prep)
-        fail .Unavailable { message: "mesh pipeline ${prep.ms_stage.entry} missed loaded MTL4 archives in archive-only mode" }
-    }
-    let pso = match (try port_metal4.MeshRenderPipeline.new_v4(
-        compiler, [], port_metal4.PipelineSerializer.null(),
-        obj_fd, mesh_fd, fs_fd, desc.linking,
+    let (pso, meta) = match (try cache.probe_or_compile_mesh_v4(
+        .Some(prep.key), obj_fd, mesh_fd, fs_fd, desc.linking,
         prep.colors.view_of(), prep.opts, base_lbl,
     )) {
-        .Ok(p) => p
+        .Ok(pair) => pair
         .Err(e) => {
             release_prepared_mesh_libs(prep)
-            fail err_from_metal(e)
+            fail err_from_core(e)
         }
     }
     let built = finalize_mesh(dev, prep, pso, dss_opt, desc)?
-    (move built, .Compiled, opts_copy, colors_copy)
+    (move built, meta.outcome, opts_copy, colors_copy)
 }
 
 /// Compile a `MeshPipeline` backed by `metal_core.pipeline.PipelineCache`
@@ -405,39 +392,18 @@ pub fn MeshPipeline.create_with_disk_cache(
         port_metal4.release(mesh_fd.handle())
         if !fs_fd.is_null() { port_metal4.release(fs_fd.handle()) }
     }
-    let archives = cache.retain_archives()
-    defer release_archive_slice(archives.view_of())
-    let pso = match probe_mesh_v4_archives(
-        archives.view_of(), obj_fd, mesh_fd, fs_fd, desc.linking, prep.colors.view_of(), prep.opts, base_lbl,
-    ) {
-        .Some(hit) => {
-            stats.archive_hit = true
-            hit
-        }
-        .None => {
-            if metal_core.pipeline.is_archive_only_mode() {
-                release_prepared_mesh_libs(prep)
-                fail .Unavailable { message: "mesh pipeline ${prep.ms_stage.entry} missed loaded MTL4 archives in archive-only mode" }
-            }
-            match (try with_stage_compile_gate(stage_cache) {
-                match (try port_metal4.MeshRenderPipeline.new_v4(
-                    compiler, [], port_metal4.PipelineSerializer.null(),
-                    obj_fd, mesh_fd, fs_fd, desc.linking,
-                    prep.colors.view_of(), prep.opts, base_lbl,
-                )) {
-                    .Ok(p) => .Ok(p)
-                    .Err(e) => .Err(err_from_metal(e))
-                }
-            }) {
-                .Ok(p) => p
-                .Err(e) => {
-                    release_prepared_mesh_libs(prep)
-                    fail e
-                }
-            }
+    let (pso, meta) = match (try cache.probe_or_compile_mesh_v4(
+        .Some(pso_key), obj_fd, mesh_fd, fs_fd, desc.linking,
+        prep.colors.view_of(), prep.opts, base_lbl,
+    )) {
+        .Ok(pair) => pair
+        .Err(e) => {
+            release_prepared_mesh_libs(prep)
+            fail err_from_core(e)
         }
     }
-    if !stats.archive_hit {
+    stats.archive_hit = meta.outcome == .ArchiveHit
+    if meta.outcome == .Compiled {
         if (try cache.flush_if_threshold()) is .Err(fe) {
             let _ = fe.message()
         }

@@ -980,3 +980,325 @@ test "d3d12core layered device register size and create" {
         st.layers.dispatch_depth = 0u32
     }
 }
+
+priv fn glue_create_root_sig(
+    mut st: D3d12ComState,
+    dev: u64,
+    blob_va: u64,
+    iid_va: u64,
+    out_va: u64,
+    rsp: u64,
+    desc: dxbc_core.RootSignatureDesc,
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let .Ok(raw) = (try desc.to_rts0()) else { assert false; return 0u64 }
+    let _ = write_guest_bytes(blob_va, raw.view_of())
+    assert iid_id3d12_root_signature().write_guest(iid_va)
+    set_stack_args(rsp, [iid_va, out_va])
+    assert call_vtbl(mut st, dev, 16, 0u64, blob_va, raw.len(), rsp) == S_OK.to_u64()
+    port_guest_mem.GuestMemSys.rd_u64(out_va)
+}
+
+test "dxr state object live subobjects associations tlas_va release and 32 vb slots" {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys, std.sys.SystemFs } {
+        let st = D3d12ComState.new()?
+        defer st.destroy()
+        let (base, len) = alloc_scratch(12u64)?
+        defer free_scratch(base, len)
+        let rsp = base + 0xA000u64
+        let iid_va = base + 0x100u64
+        let out_va = base + 0x120u64
+        let dev = create_test_device(mut st, base, rsp)
+        assert st.icb_pool_stats().is_none()
+
+        // Create queue, allocator, direct command list.
+        let qd_va = base + 0x200u64
+        let _ = zero_guest_range(qd_va, 16u64)
+        assert iid_id3d12_command_queue().write_guest(iid_va)
+        assert call_vtbl(mut st, dev, 8, qd_va, iid_va, out_va, rsp) == S_OK.to_u64()
+        let q = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert iid_id3d12_command_allocator().write_guest(iid_va)
+        assert call_vtbl(mut st, dev, 9, 0u64, iid_va, out_va, rsp) == S_OK.to_u64()
+        let alloc = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert iid_id3d12_graphics_command_list().write_guest(iid_va)
+        set_stack_args(rsp, [0u64, iid_va, out_va])
+        assert call_vtbl(mut st, dev, 12, 0u64, 0u64, alloc, rsp) == S_OK.to_u64()
+        let cl = port_guest_mem.GuestMemSys.rd_u64(out_va)
+
+        // IASetVertexBuffers (slot 44) accepts slots 17 and 31 (and 32-element span).
+        let vbv_va = base + 0x300u64
+        let _ = write_guest_u64(vbv_va, 0x1000u64)
+        let _ = write_guest_u32(vbv_va + 8u64, 64u32)
+        let _ = write_guest_u32(vbv_va + 12u64, 16u32)
+        let _ = call_vtbl(mut st, cl, 44, 17u64, 1u64, vbv_va, rsp)
+        let _ = call_vtbl(mut st, cl, 44, 31u64, 1u64, vbv_va, rsp)
+        let _ = call_vtbl(mut st, cl, 44, 0u64, 32u64, 0u64, rsp)
+
+        let global_rs_desc = dxbc_core.RootSignatureDesc {
+            version: .V1_1, flags: 0u32, static_samplers: []
+            parameters: [
+                dxbc_core.RootParameter {
+                    visibility: d3d12_pipeline.VISIBILITY_ALL
+                    kind: .Descriptor(.Srv, dxbc_core.RootDescriptor { shader_register: 0u32, register_space: 0u32, flags: 0u32 })
+                }
+                dxbc_core.RootParameter {
+                    visibility: d3d12_pipeline.VISIBILITY_ALL
+                    kind: .Descriptor(.Uav, dxbc_core.RootDescriptor { shader_register: 0u32, register_space: 0u32, flags: 0u32 })
+                }
+                dxbc_core.RootParameter {
+                    visibility: d3d12_pipeline.VISIBILITY_ALL
+                    kind: .Descriptor(.Srv, dxbc_core.RootDescriptor { shader_register: 1u32, register_space: 0u32, flags: 0u32 })
+                }
+                dxbc_core.RootParameter {
+                    visibility: d3d12_pipeline.VISIBILITY_ALL
+                    kind: .Constants { shader_register: 0u32, register_space: 0u32, num_32bit_values: 4u32 }
+                }
+            ]
+        }
+        let local_rs_desc = dxbc_core.RootSignatureDesc {
+            version: .V1_1, flags: 0x80u32, static_samplers: []
+            parameters: [
+                dxbc_core.RootParameter {
+                    visibility: d3d12_pipeline.VISIBILITY_ALL
+                    kind: .Constants { shader_register: 0u32, register_space: 1u32, num_32bit_values: 2u32 }
+                }
+            ]
+        }
+        let global_rs_va = glue_create_root_sig(mut st, dev, base + 0x400u64, iid_va, out_va, rsp, global_rs_desc)
+        let local_rs_va = glue_create_root_sig(mut st, dev, base + 0x500u64, iid_va, out_va, rsp, local_rs_desc)
+
+        let .Ok(lib_bytes) = (try std.sys.Fs.read("../crates/d3d12-metal/tests/fixtures/dispatch_rays.lib.dxil")) else {
+            assert false
+            return
+        }
+        let .Some(bc_chunk) = alloc_rw_chunk(lib_bytes.len()) else { assert false; return }
+        defer free_arena_chunk(bc_chunk)
+        let _ = write_guest_bytes(bc_chunk.base, lib_bytes.view_of())
+
+        let sc = base + 0x1000u64
+        let hg_main_w = sc
+        sc = write_guest_wstr_test(sc, "HG_Main")
+        let ch_main_w = sc
+        sc = write_guest_wstr_test(sc, "ClosestHitMain")
+        let hg_loc_w = sc
+        sc = write_guest_wstr_test(sc, "HG_Local")
+        let ch_loc_w = sc
+        sc = write_guest_wstr_test(sc, "ClosestHitLocal")
+        let dxil_sub_w = sc
+        sc = write_guest_wstr_test(sc, "DxilShaderCfg")
+        let hg_extra_w = sc
+        sc = write_guest_wstr_test(sc, "HG_Extra")
+        let rg_w = sc
+        let _ = write_guest_wstr_test(sc, "RayGenMain")
+
+        let lib_d = base + 0x1400u64
+        let _ = zero_guest_range(lib_d, 32u64)
+        let _ = write_guest_u64(lib_d, bc_chunk.base)
+        let _ = write_guest_u64(lib_d + 8u64, lib_bytes.len())
+        let hg0_d = base + 0x1440u64
+        let _ = zero_guest_range(hg0_d, 40u64)
+        let _ = write_guest_u64(hg0_d, hg_main_w)
+        let _ = write_guest_u64(hg0_d + 24u64, ch_main_w)
+        let hg1_d = base + 0x1480u64
+        let _ = zero_guest_range(hg1_d, 40u64)
+        let _ = write_guest_u64(hg1_d, hg_loc_w)
+        let _ = write_guest_u64(hg1_d + 24u64, ch_loc_w)
+        let sc_d = base + 0x14C0u64
+        let _ = write_guest_u32(sc_d, 32u32)
+        let _ = write_guest_u32(sc_d + 4u64, 8u32)
+        let pc_d = base + 0x14D0u64
+        let _ = write_guest_u32(pc_d, 1u32)
+        let cfg_d = base + 0x14E0u64
+        let _ = write_guest_u32(cfg_d, 4u32)
+        let grs_d = base + 0x14F0u64
+        let _ = write_guest_u64(grs_d, global_rs_va)
+        let lrs_d = base + 0x1500u64
+        let _ = write_guest_u64(lrs_d, local_rs_va)
+
+        // 10 subobjects: 0=cfg, 1=lib, 2=hg0, 3=hg1, 4=sc, 5=pc, 6=global_rs, 7=local_rs, 8=assoc7->7, 9=assoc8.
+        let subs = base + 0x1600u64
+        let _ = zero_guest_range(subs, 10u64 * 16u64)
+        let pairs: [(u32, u64); 8] = [
+            (0u32, cfg_d), (5u32, lib_d), (11u32, hg0_d), (11u32, hg1_d),
+            (9u32, sc_d), (10u32, pc_d), (1u32, grs_d), (2u32, lrs_d),
+        ]
+        for i in 0u64..8u64 {
+            let (ty, ptr) = pairs[i]
+            let _ = write_guest_u32(subs + i * 16u64, ty)
+            let _ = write_guest_u64(subs + i * 16u64 + 8u64, ptr)
+        }
+        let a7_exps = base + 0x1520u64
+        let _ = write_guest_u64(a7_exps, ch_loc_w)
+        let a7_d = base + 0x1540u64
+        let _ = write_guest_u64(a7_d, subs + 7u64 * 16u64)
+        let _ = write_guest_u32(a7_d + 8u64, 1u32)
+        let _ = write_guest_u64(a7_d + 16u64, a7_exps)
+        let _ = write_guest_u32(subs + 8u64 * 16u64, 7u32)
+        let _ = write_guest_u64(subs + 8u64 * 16u64 + 8u64, a7_d)
+
+        let a8_d = base + 0x1560u64
+        let _ = write_guest_u64(a8_d, dxil_sub_w)
+        let _ = write_guest_u32(a8_d + 8u64, 1u32)
+        let _ = write_guest_u64(a8_d + 16u64, a7_exps)
+        let _ = write_guest_u32(subs + 9u64 * 16u64, 8u32)
+        let _ = write_guest_u64(subs + 9u64 * 16u64 + 8u64, a8_d)
+
+        let so_desc = base + 0x1700u64
+        let _ = write_guest_u32(so_desc, 3u32)
+        let _ = write_guest_u32(so_desc + 4u64, 10u32)
+        let _ = write_guest_u64(so_desc + 8u64, subs)
+
+        assert iid_id3d12_state_object().write_guest(iid_va)
+        assert call_vtbl(mut st, dev, 62, so_desc, iid_va, out_va, rsp) == S_OK.to_u64()
+        let so_va = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert so_va != 0u64
+        let .Some(so_h) = st.resolve_handle(so_va) else { assert false; return }
+        let (assoc_n, compiled, has_rt) = match st.slots[so_h.index().to_u64()].entry {
+            .Some(e) => match e.payload {
+                .StateObject(sd) => {
+                    let rt_ok = match st.backend {
+                        .Some(be) => (try d3d12_extras.device_supports_raytracing(be.dev)).ok() ?? false
+                        .None => false
+                    }
+                    (sd.so.association_count(), sd.so.has_compiled_pipeline(), rt_ok)
+                }
+                _ => { assert false; (0u64, false, false) }
+            }
+            .None => { assert false; (0u64, false, false) }
+        }
+        assert assoc_n == 2u64
+        if has_rt { assert compiled }
+
+        // AddToStateObject (slot 66) compiles live and preserves RayGenMain identifier.
+        let hg2_d = base + 0x1740u64
+        let _ = zero_guest_range(hg2_d, 40u64)
+        let _ = write_guest_u64(hg2_d, hg_extra_w)
+        let _ = write_guest_u64(hg2_d + 24u64, ch_main_w)
+        let add_sub = base + 0x1780u64
+        let _ = write_guest_u32(add_sub, 11u32)
+        let _ = write_guest_u64(add_sub + 8u64, hg2_d)
+        let add_desc = base + 0x17A0u64
+        let _ = write_guest_u32(add_desc, 3u32)
+        let _ = write_guest_u32(add_desc + 4u64, 1u32)
+        let _ = write_guest_u64(add_desc + 8u64, add_sub)
+        assert iid_id3d12_state_object_properties().write_guest(iid_va)
+        set_stack_args(rsp, [out_va])
+        assert call_vtbl(mut st, dev, 66, add_desc, so_va, iid_va, rsp) == S_OK.to_u64()
+        let so2_props = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert so2_props != 0u64
+        let .Some(so2_h) = st.resolve_handle(so2_props) else { assert false; return }
+        if has_rt {
+            let c2 = match st.slots[so2_h.index().to_u64()].entry {
+                .Some(e) => match e.payload { .StateObject(sd) => sd.so.has_compiled_pipeline(), _ => false }
+                .None => false
+            }
+            assert c2
+        }
+        assert call_vtbl(mut st, so2_props, 3, rg_w, 0u64, 0u64, rsp) != 0u64
+        assert call_vtbl(mut st, so2_props, 3, hg_extra_w, 0u64, 0u64, rsp) != 0u64
+
+        // Build empty TLAS, bind via SetComputeRootShaderResourceView(0, tlas_va), verify resolution.
+        if has_rt {
+            let tlas_buf = create_test_buffer(mut st, dev, base, rsp, 1, 65536u64, 0x0040_0000u32)
+            let scr_buf = create_test_buffer(mut st, dev, base, rsp, 1, 65536u64, 0x8u32)
+            let tlas_va = call_vtbl(mut st, tlas_buf, 11, 0u64, 0u64, 0u64, rsp)
+            let scr_va = call_vtbl(mut st, scr_buf, 11, 0u64, 0u64, 0u64, rsp)
+            let bd = base + 0x1800u64
+            let _ = zero_guest_range(bd, 48u64)
+            let _ = write_guest_u64(bd, tlas_va)
+            let _ = write_guest_u32(bd + 8u64, 0u32) // TOP_LEVEL, 0 instances
+            let _ = write_guest_u64(bd + 40u64, scr_va)
+            let _ = call_vtbl(mut st, cl, 72, bd, 0u64, 0u64, rsp)
+            let _ = call_vtbl(mut st, cl, 29, global_rs_va, 0u64, 0u64, rsp)
+            let _ = call_vtbl(mut st, cl, 39, 0u64, tlas_va, 0u64, rsp)
+            let resolved = match (lookup_cmdlist(st, cl), st.backend) {
+                (.Some((_, cld)), .Some(be)) => resolve_tlas_va_for_dispatch_rays(be, cld.id, st.rt_accels)
+                _ => 0u64
+            }
+            assert resolved == tlas_va && tlas_va != 0u64
+            let _ = call_vtbl(mut st, cl, 75, so_va, 0u64, 0u64, rsp)
+            let dr = base + 0x1900u64
+            let _ = zero_guest_range(dr, 104u64)
+            let _ = write_guest_u64(dr, tlas_va)
+            let _ = write_guest_u64(dr + 8u64, 32u64)
+            let _ = call_vtbl(mut st, cl, 76, dr, 0u64, 0u64, rsp)
+            let _ = call_vtbl(mut st, tlas_buf, 2, 0u64, 0u64, 0u64, rsp)
+            let _ = call_vtbl(mut st, scr_buf, 2, 0u64, 0u64, 0u64, rsp)
+        }
+        assert call_vtbl(mut st, cl, 9, 0u64, 0u64, 0u64, rsp) == S_OK.to_u64()
+
+        // Verify `pso_support_icb` matches `!dev.shader_validation()` on `CreateComputePipelineState`
+        // and multi-arg DEFAULT-heap `ExecuteIndirect` uses `st.icb_pool` cleanly.
+        let .Ok(cs_bytes) = (try make_min_cs_dxbc(1u32)) else { assert false; return }
+        let .Some(cs_chunk) = alloc_rw_chunk(cs_bytes.len()) else { assert false; return }
+        defer free_arena_chunk(cs_chunk)
+        let _ = write_guest_bytes(cs_chunk.base, cs_bytes.view_of())
+        let cdesc_va = base + 0x1A00u64
+        let _ = zero_guest_range(cdesc_va, 56u64)
+        let _ = write_guest_u64(cdesc_va, global_rs_va)
+        let _ = write_guest_u64(cdesc_va + 8u64, cs_chunk.base)
+        let _ = write_guest_u64(cdesc_va + 16u64, cs_bytes.len())
+        assert iid_id3d12_pipeline_state().write_guest(iid_va)
+        assert call_vtbl(mut st, dev, 11, cdesc_va, iid_va, out_va, rsp) == S_OK.to_u64()
+        let cpso_va = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        let want_icb = match st.backend { .Some(be) => pso_support_icb(be.dev), .None => false }
+        let got_icb = if st.resolve_handle(cpso_va) is .Some(ch) && st.slots[ch.index().to_u64()].entry is .Some(ce) {
+            match (ce.payload, st.backend) {
+                (.ComputePso(cp), .Some(be)) => be.psos.compute_pso_supports_icb(cp.id)
+                _ => false
+            }
+        } else { false }
+        assert got_icb == want_icb
+        if want_icb {
+            let ad_va = base + 0x1A80u64
+            let _ = zero_guest_range(ad_va, 32u64)
+            let _ = write_guest_u32(ad_va, d3d12_extras.INDIRECT_ARG_CONSTANT)
+            let _ = write_guest_u32(ad_va + 4u64, 3u32)
+            let _ = write_guest_u32(ad_va + 8u64, 0u32)
+            let _ = write_guest_u32(ad_va + 12u64, 1u32)
+            let _ = write_guest_u32(ad_va + 16u64, d3d12_extras.INDIRECT_ARG_DISPATCH)
+            let sd_va = base + 0x1AC0u64
+            let _ = zero_guest_range(sd_va, 24u64)
+            let _ = write_guest_u32(sd_va, 16u32)
+            let _ = write_guest_u32(sd_va + 4u64, 2u32)
+            let _ = write_guest_u64(sd_va + 8u64, ad_va)
+            assert iid_id3d12_command_signature().write_guest(iid_va)
+            set_stack_args(rsp, [out_va])
+            assert call_vtbl(mut st, dev, 41, sd_va, global_rs_va, iid_va, rsp) == S_OK.to_u64()
+            let csig_va = port_guest_mem.GuestMemSys.rd_u64(out_va)
+            let def_args = create_test_buffer(mut st, dev, base, rsp, 1, 64u64, d3d12_resources.STATE_INDIRECT_ARGUMENT)
+            assert iid_id3d12_graphics_command_list().write_guest(iid_va)
+            set_stack_args(rsp, [0u64, iid_va, out_va])
+            assert call_vtbl(mut st, dev, 12, 0u64, 0u64, alloc, rsp) == S_OK.to_u64()
+            let cl_icb = port_guest_mem.GuestMemSys.rd_u64(out_va)
+            let _ = call_vtbl(mut st, cl_icb, 29, global_rs_va, 0u64, 0u64, rsp)
+            let _ = call_vtbl(mut st, cl_icb, 25, cpso_va, 0u64, 0u64, rsp)
+            set_stack_args(rsp, [0u64, 0u64, 0u64])
+            let _ = call_vtbl(mut st, cl_icb, 59, csig_va, 2u64, def_args, rsp)
+            assert call_vtbl(mut st, cl_icb, 9, 0u64, 0u64, 0u64, rsp) == S_OK.to_u64()
+            let .Some(ist) = st.icb_pool_stats() else { assert false; return }
+            assert ist.total_dispatches == 1u64
+            let _ = call_vtbl(mut st, cl_icb, 2, 0u64, 0u64, 0u64, rsp)
+            let _ = call_vtbl(mut st, def_args, 2, 0u64, 0u64, 0u64, rsp)
+            let _ = call_vtbl(mut st, csig_va, 2, 0u64, 0u64, 0u64, rsp)
+        }
+        let _ = call_vtbl(mut st, cpso_va, 2, 0u64, 0u64, 0u64, rsp)
+
+        // Reject slot 32 on IASetVertexBuffers (latches error on Close).
+        assert iid_id3d12_graphics_command_list().write_guest(iid_va)
+        set_stack_args(rsp, [0u64, iid_va, out_va])
+        assert call_vtbl(mut st, dev, 12, 0u64, 0u64, alloc, rsp) == S_OK.to_u64()
+        let cl_bad = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        let _ = call_vtbl(mut st, cl_bad, 44, 32u64, 1u64, vbv_va, rsp)
+        assert call_vtbl(mut st, cl_bad, 9, 0u64, 0u64, 0u64, rsp) != S_OK.to_u64()
+
+        st.reclaim_icb_pool()
+        let _ = call_vtbl(mut st, so2_props, 2, 0u64, 0u64, 0u64, rsp)
+        let _ = call_vtbl(mut st, so_va, 2, 0u64, 0u64, 0u64, rsp)
+        let _ = call_vtbl(mut st, cl_bad, 2, 0u64, 0u64, 0u64, rsp)
+        let _ = call_vtbl(mut st, cl, 2, 0u64, 0u64, 0u64, rsp)
+        let _ = call_vtbl(mut st, alloc, 2, 0u64, 0u64, 0u64, rsp)
+        let _ = call_vtbl(mut st, q, 2, 0u64, 0u64, 0u64, rsp)
+        let _ = call_vtbl(mut st, global_rs_va, 2, 0u64, 0u64, 0u64, rsp)
+        let _ = call_vtbl(mut st, local_rs_va, 2, 0u64, 0u64, 0u64, rsp)
+    }
+}

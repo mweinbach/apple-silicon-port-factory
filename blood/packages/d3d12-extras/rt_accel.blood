@@ -913,7 +913,12 @@ fn rt_build_as_impl(
             tlas_src_va = instance_descs_va
             tlas_pointers = array_of_pointers
             if instance_count == 0u32 {
-                let idesc = port_metal4.AccelInstanceDesc.indirect(0u64, 0u64, 0u32)
+                // Metal API validation rejects a nil instance descriptor buffer even when instanceCount == 0.
+                let dummy_inst: [u8; 72] = [0u8; 72]
+                let dummy_va = try { rt.stage_upload_bytes(dev, cmd_id, dummy_inst, 16u64)? } catch {
+                    e => fail err_from_cmd(e)
+                }
+                let idesc = port_metal4.AccelInstanceDesc.indirect(dummy_va, RT_METAL_INSTANCE_STRIDE, 0u32)
                 idesc.instance_stride = RT_METAL_INSTANCE_STRIDE
                 idesc.matrix_layout = port_metal4.MATRIX_LAYOUT_ROW_MAJOR
                 inst_opt = .Some(idesc)

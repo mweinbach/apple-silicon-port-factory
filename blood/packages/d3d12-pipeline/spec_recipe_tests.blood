@@ -191,15 +191,18 @@ test "live function constant specialization and caching across compute graphics 
         defer cp_c.close()
         assert dispatch_compute_u32_readback(dev, cp_c.pso)? == 903u32
 
-        // 2. 64-bit ULong mask constant fails honestly if port-metal4 lacks MTLDataTypeULong.
+        // 2. 64-bit Long/ULong mask constants now succeed via port-metal4.
+        assert DATA_TYPE_LONG == 81u32 && DATA_TYPE_LONG == port_metal4.DATA_TYPE_LONG
+        assert DATA_TYPE_ULONG == 85u32 && DATA_TYPE_ULONG == port_metal4.DATA_TYPE_ULONG
         let r_u64 = make_fc_refl(.Compute, "cs", true, [
             shader_types.FunctionConstant { name: TBUF_READ_MASK_FC_NAME, ty: DATA_TYPE_ULONG }
+            shader_types.FunctionConstant { name: TBUF_WRITE_MASK_FC_NAME, ty: DATA_TYPE_LONG }
         ])
-        match (try build_function_constants(r_u64, StageSpecMasks.with_tbuf_masks(1u64, 0u64))) {
-            .Ok(.Some(h)) => port_metal4.release(h.handle())
-            .Ok(.None) => assert false
-            .Err(e) => assert e is .Unsupported { .. }
+        let .Some(h64) = build_function_constants(r_u64, StageSpecMasks.with_tbuf_masks(1u64, 2u64))? else {
+            assert false
+            return
         }
+        port_metal4.release(h64.handle())
 
         // 3. Graphics pipeline specialization (`vs_spec` / `ps_spec` + `specialize_graphics_pso`).
         let gsrc = "#include <metal_stdlib>\nusing namespace metal;\nconstant uint pf_spec_flags [[function_constant(0)]];\nvertex float4 fc_vs(uint vid [[vertex_id]]) { return float4(0, 0, 0, 1); }\nfragment float4 fc_fs() { return float4(float(pf_spec_flags), 0, 0, 1); }\n"
@@ -480,4 +483,159 @@ test "recipe writer records p2m round trip and async mesh prep" {
         assert man_s.clean_tail
         assert man_s.entries.len() == 2u64
     }
+}
+
+test "support_icb retention and pipeline_cache v4 probe_or_compile across compute graphics mesh" {
+    assert DATA_TYPE_LONG == 81u32
+    assert DATA_TYPE_LONG == port_metal4.DATA_TYPE_LONG
+    assert DATA_TYPE_ULONG == 85u32
+    assert DATA_TYPE_ULONG == port_metal4.DATA_TYPE_ULONG
+    assert err_from_core(.ArchiveMiss { message: "miss" }) is .Unavailable { .. }
+
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.SystemFs } {
+        if (try run_support_icb_v4_cache_test()) is .Err(e) {
+            std.r#test.fail_msg(e.message())
+        }
+    }
+}
+
+priv fn run_support_icb_v4_cache_test() needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Fs } fails { PipelineError } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let dev = open_metal_device()?
+        defer port_metal4.release(dev.handle())
+        if !dev.supports_metal4() { return }
+
+        let cfg = pso_manifest.PipelineCacheConfig {
+            dir: .None
+            max_archives: pso_manifest.DEFAULT_MAX_ARCHIVES_MACOS
+            flush_on_drop: false
+        }
+        let cache = try { metal_core.pipeline.PipelineCache.open(dev, cfg)? } catch { e => fail err_from_core(e) }
+        defer metal_core.pipeline.PipelineCache.close(move cache)
+        assert cache.dirty_compile_count() == 0u64
+
+        // Specialized compute (including 64-bit MTLDataTypeLong + MTLDataTypeULong) + support_icb.
+        let csrc = "#include <metal_stdlib>\nusing namespace metal;\nconstant long __port_tbuf_read_mask [[function_constant(0)]];\nconstant ulong __port_tbuf_write_mask [[function_constant(1)]];\nkernel void cs64(device uint *out [[buffer(0)]]) { out[0] = uint(__port_tbuf_read_mask) + uint(__port_tbuf_write_mask); }\n"
+        let crefl = make_fc_refl(.Compute, "cs64", true, [
+            shader_types.FunctionConstant { name: TBUF_READ_MASK_FC_NAME, ty: DATA_TYPE_LONG }
+            shader_types.FunctionConstant { name: TBUF_WRITE_MASK_FC_NAME, ty: DATA_TYPE_ULONG }
+        ])
+        let cdesc = ComputePipelineDesc {
+            shader: .Msl { source: csrc.clone(), entry: "cs64" }
+            threadgroup_size: .Some([1u32, 1u32, 1u32])
+            reflection: .Some(crefl.clone())
+            support_icb: true
+            label: "v4-cs64"
+        }
+        let (cp1, co1) = ComputePipeline.create_with_cache(dev, cache, cdesc)?
+        defer cp1.close()
+        assert co1 == .Compiled && cp1.support_icb
+        assert compute_opts_from_pipeline(cp1).support_icb == port_metal4.ICB_SUPPORT_ENABLED
+        let cp1_cl = cp1.clone_retained()
+        assert cp1_cl.support_icb
+        cp1_cl.close()
+        assert cache.dirty_compile_count() == 1u64
+        let (cp2, co2) = ComputePipeline.create_with_cache(dev, cache, ComputePipelineDesc {
+            shader: .Msl { source: csrc, entry: "cs64" }
+            threadgroup_size: .Some([1u32, 1u32, 1u32])
+            reflection: .Some(crefl)
+            support_icb: true
+            label: "v4-cs64"
+        })?
+        cp2.close()
+        assert co2 == .MemoryHit && cache.dirty_compile_count() == 1u64
+
+        // Specialized graphics + support_icb.
+        let gsrc = "#include <metal_stdlib>\nusing namespace metal;\nconstant uint pf_spec_flags [[function_constant(0)]];\nvertex float4 g_vs(uint vid [[vertex_id]]) { return float4(0, 0, 0, 1); }\nfragment float4 g_fs() { return float4(float(pf_spec_flags), 0, 0, 1); }\n"
+        let grefl = make_fc_refl(.Fragment, "g_fs", true, [
+            shader_types.FunctionConstant { name: PF_SPEC_FLAGS_FC_NAME, ty: port_metal4.DATA_TYPE_UINT }
+        ])
+        let (gp1, go1) = GraphicsPipeline.create_with_cache(dev, cache, .None, GraphicsPipelineDesc {
+            vs: .Msl { source: gsrc.clone(), entry: "g_vs" }
+            ps: .Some(.Msl { source: gsrc.clone(), entry: "g_fs" })
+            ps_reflection: .Some(grefl.clone())
+            rtv_formats: [28u32]
+            support_icb: true
+            label: "v4-gfx"
+        })?
+        defer gp1.close()
+        assert go1 == .Compiled && gp1.support_icb
+        let (gopts, _) = render_opts_from_pipeline(gp1)
+        assert gopts.support_icb == port_metal4.ICB_SUPPORT_ENABLED
+        let gp1_cl = gp1.clone_retained()
+        assert gp1_cl.support_icb
+        gp1_cl.close()
+        assert cache.dirty_compile_count() == 2u64
+        let (gp2, go2) = GraphicsPipeline.create_with_cache(dev, cache, .None, GraphicsPipelineDesc {
+            vs: .Msl { source: gsrc.clone(), entry: "g_vs" }
+            ps: .Some(.Msl { source: gsrc.clone(), entry: "g_fs" })
+            ps_reflection: .Some(grefl)
+            rtv_formats: [28u32]
+            support_icb: true
+            label: "v4-gfx"
+        })?
+        gp2.close()
+        assert go2 == .MemoryHit && cache.dirty_compile_count() == 2u64
+
+        // Mesh v4 + support_icb + default false.
+        let msrc = "#include <metal_stdlib>\nusing namespace metal;\nstruct VOut { float4 pos [[position]]; };\nusing Tri = metal::mesh<VOut, void, 3, 1, metal::topology::triangle>;\n[[mesh]] void v4_ms(Tri m) { m.set_primitive_count(0); }\n"
+        let (mp1, mo1) = MeshPipeline.create_with_cache(dev, cache, .None, MeshPipelineDesc {
+            mesh: .Msl { source: msrc.clone(), entry: "v4_ms" }
+            mesh_threads: [1u32, 1u32, 1u32]
+            support_icb: true
+            label: "v4-mesh"
+        })?
+        defer mp1.close()
+        assert mo1 == .Compiled && mp1.support_icb
+        let (mopts, _) = mesh_opts_from_pipeline(mp1)
+        assert mopts.support_icb == port_metal4.ICB_SUPPORT_ENABLED
+        let mp1_cl = mp1.clone_retained()
+        assert mp1_cl.support_icb
+        mp1_cl.close()
+        assert cache.dirty_compile_count() == 3u64
+        let (mp2, mo2) = MeshPipeline.create_with_cache(dev, cache, .None, MeshPipelineDesc {
+            mesh: .Msl { source: msrc.clone(), entry: "v4_ms" }
+            mesh_threads: [1u32, 1u32, 1u32]
+            support_icb: true
+            label: "v4-mesh"
+        })?
+        mp2.close()
+        assert mo2 == .MemoryHit && cache.dirty_compile_count() == 3u64
+
+        // PipelineStore `*_pso_supports_icb` defaults to false and preserves true.
+        let store = PipelineStore.new(dev)?
+        defer store.destroy()
+        let c_def = store.create_compute_pso(ComputePipelineDesc {
+            shader: .Msl { source: "kernel void k() {}", entry: "k" }
+            threadgroup_size: .Some([1u32, 1u32, 1u32])
+        })?
+        let c_icb = store.create_compute_pso(ComputePipelineDesc {
+            shader: .Msl { source: "kernel void k() {}", entry: "k" }
+            threadgroup_size: .Some([1u32, 1u32, 1u32])
+            support_icb: true
+        })?
+        assert !store.compute_pso_supports_icb(c_def) && store.compute_pso_supports_icb(c_icb)
+        let g_def = store.create_graphics_pso(GraphicsPipelineDesc {
+            vs: .Msl { source: gsrc.clone(), entry: "g_vs" }
+            dsv_format: 40u32
+        })?
+        let g_icb = store.create_graphics_pso(GraphicsPipelineDesc {
+            vs: .Msl { source: gsrc, entry: "g_vs" }
+            dsv_format: 40u32
+            support_icb: true
+        })?
+        assert !store.graphics_pso_supports_icb(g_def) && store.graphics_pso_supports_icb(g_icb)
+        let m_def = store.create_mesh_pso(MeshPipelineDesc {
+            mesh: .Msl { source: msrc.clone(), entry: "v4_ms" }
+            mesh_threads: [1u32, 1u32, 1u32]
+        })?
+        let m_icb = store.create_mesh_pso(MeshPipelineDesc {
+            mesh: .Msl { source: msrc, entry: "v4_ms" }
+            mesh_threads: [1u32, 1u32, 1u32]
+            support_icb: true
+        })?
+        assert !store.mesh_pso_supports_icb(m_def) && store.mesh_pso_supports_icb(m_icb)
+        assert store.release_mesh_pso(m_icb)
+        assert !store.mesh_pso_supports_icb(m_icb)
 }

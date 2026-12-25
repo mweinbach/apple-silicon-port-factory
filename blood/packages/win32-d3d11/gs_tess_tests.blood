@@ -433,3 +433,139 @@ test "d3d11 live gpu gs point expand with cb0 and hs ds quad tessellation" {
         assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0u64
     }
 }
+
+test "d3d11 ia vertex buffer slots 17 and 31 round trip slot 32 rejected and live draw" {
+    assert D3D11_IA_VB_SLOT_COUNT == 32u64
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+        let st = D3d11State.new()?
+        defer st.destroy()
+        let (mem, mem_len) = alloc_scratch(4u64)?
+        defer free_scratch(mem, mem_len)
+        let rsp = mem + 0x2000u64
+        let (dev, ctx, _) = create_default_dev_ctx(mut st, 0u32, mem, rsp)
+        let out_va = mem + 0x100u64
+        let desc_va = mem + 0x180u64
+        let init_va = mem + 0x200u64
+        let data_va = mem + 0x240u64
+        let arr_va = mem + 0x300u64
+        let stride_va = mem + 0x340u64
+        let off_va = mem + 0x360u64
+        let get_b = mem + 0x400u64
+        let get_s = mem + 0x440u64
+        let get_o = mem + 0x460u64
+
+        gt11_wr_f32s(data_va, [-1.0f32, -1.0f32, 0.0f32, 1.0f32, -1.0f32, 3.0f32, 0.0f32, 1.0f32, 3.0f32, -1.0f32, 0.0f32, 1.0f32])
+        assert (BufferDesc { byte_width: 64u32, usage: D3D11_USAGE_DEFAULT, bind_flags: D3D11_BIND_VERTEX_BUFFER }).write_guest(desc_va)
+        assert (SubresourceData { sys_mem: data_va }).write_guest(init_va)
+        assert call_com(mut st, dev, DEV_CREATE_BUFFER, desc_va, init_va, out_va, rsp) == S_OK.to_u64()
+        let vb17 = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert call_com(mut st, dev, DEV_CREATE_BUFFER, desc_va, init_va, out_va, rsp) == S_OK.to_u64()
+        let vb31 = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert vb17 != 0u64 && vb31 != 0u64 && vb17 != vb31
+
+        let ctx_ia_get_vbs: u64 = 79u64
+        // Bind slot 17 (stride 16, offset 0) and slot 31 (stride 32, offset 8).
+        port_guest_mem.GuestMemSys.wr_u64(arr_va, vb17)
+        port_guest_mem.GuestMemSys.wr_u32(stride_va, 16u32)
+        port_guest_mem.GuestMemSys.wr_u32(off_va, 0u32)
+        write_stack_args(rsp, [stride_va, off_va])
+        let _ = call_com(mut st, ctx, CTX_IA_SET_VERTEX_BUFFERS, 17u64, 1u64, arr_va, rsp)
+
+        port_guest_mem.GuestMemSys.wr_u64(arr_va, vb31)
+        port_guest_mem.GuestMemSys.wr_u32(stride_va, 32u32)
+        port_guest_mem.GuestMemSys.wr_u32(off_va, 8u32)
+        write_stack_args(rsp, [stride_va, off_va])
+        let _ = call_com(mut st, ctx, CTX_IA_SET_VERTEX_BUFFERS, 31u64, 1u64, arr_va, rsp)
+
+        // Slot 32 is out of range: ignored without AddRef or overwriting slots.
+        let rc_before = st.ref_count(vb17)
+        port_guest_mem.GuestMemSys.wr_u64(arr_va, vb17)
+        write_stack_args(rsp, [stride_va, off_va])
+        let _ = call_com(mut st, ctx, CTX_IA_SET_VERTEX_BUFFERS, 32u64, 1u64, arr_va, rsp)
+        assert st.ref_count(vb17) == rc_before
+
+        // Read back slot 17.
+        write_stack_args(rsp, [get_s, get_o])
+        let _ = call_com(mut st, ctx, ctx_ia_get_vbs, 17u64, 1u64, get_b, rsp)
+        assert port_guest_mem.GuestMemSys.rd_u64(get_b) == vb17
+        assert port_guest_mem.GuestMemSys.rd_u32(get_s) == 16u32
+        assert port_guest_mem.GuestMemSys.rd_u32(get_o) == 0u32
+        let _ = call_com(mut st, vb17, 2u64, 0u64, 0u64, 0u64, rsp)
+
+        // Read back slots 30, 31, 32 spanning the boundary.
+        port_guest_mem.GuestMemSys.wr_u64(get_b + 16u64, 0xDEADu64)
+        port_guest_mem.GuestMemSys.wr_u32(get_s + 8u64, 99u32)
+        port_guest_mem.GuestMemSys.wr_u32(get_o + 8u64, 77u32)
+        write_stack_args(rsp, [get_s, get_o])
+        let _ = call_com(mut st, ctx, ctx_ia_get_vbs, 30u64, 3u64, get_b, rsp)
+        assert port_guest_mem.GuestMemSys.rd_u64(get_b) == 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(get_b + 8u64) == vb31
+        assert port_guest_mem.GuestMemSys.rd_u32(get_s + 4u64) == 32u32
+        assert port_guest_mem.GuestMemSys.rd_u32(get_o + 4u64) == 8u32
+        assert port_guest_mem.GuestMemSys.rd_u64(get_b + 16u64) == 0u64
+        assert port_guest_mem.GuestMemSys.rd_u32(get_s + 8u64) == 0u32
+        assert port_guest_mem.GuestMemSys.rd_u32(get_o + 8u64) == 0u32
+        let _ = call_com(mut st, vb31, 2u64, 0u64, 0u64, 0u64, rsp)
+
+        // End-to-end live draw reading vertex positions from slot 17 (with slot 31 also bound).
+        let vs_b: Vec<u32> = []
+        gt11_push(mut vs_b, 95u32, [0x0010_10F2u32, 0u32])
+        gt11_push(mut vs_b, 103u32, [0x0010_20F2u32, 0u32, 1u32])
+        gt11_push(mut vs_b, 54u32, [0x0010_20F2u32, 0u32, 0x0010_1E46u32, 0u32])
+        gt11_push(mut vs_b, 62u32, [])
+        let vs_bc = build_test_dxbc(0x0001_0050u32, [gt11_row("POSITION", 0u32, 0u32, 15u8, 15u8)], [gt11_row("SV_Position", 1u32, 0u32, 15u8, 0u8)], vs_b.view_of())?
+        let ps_bc = gt11_ps_const(0.0f32, 1.0f32, 0.0f32, 1.0f32)?
+        let bc_va = mem + 0x500u64
+        port_guest_mem.write_from(bc_va, vs_bc.view_of())?
+        write_stack_args(rsp, [out_va])
+        assert call_com(mut st, dev, DEV_CREATE_VERTEX_SHADER, bc_va, vs_bc.len(), 0u64, rsp) == S_OK.to_u64()
+        let vs = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        let sem_va = mem + 0x120u64
+        write_cstr(sem_va, [80u8, 79u8, 83u8, 73u8, 84u8, 73u8, 79u8, 78u8])
+        let ie_va = mem + 0x140u64
+        assert (InputElementDescRaw {
+            semantic_name_va: sem_va, semantic_index: 0u32, format: FMT_R32G32B32A32_FLOAT,
+            input_slot: 17u32, aligned_byte_offset: 0u32, input_slot_class: 0u32, instance_data_step_rate: 0u32,
+        }).write_guest(ie_va)
+        write_stack_args(rsp, [vs_bc.len(), out_va])
+        assert call_com(mut st, dev, DEV_CREATE_INPUT_LAYOUT, ie_va, 1u64, bc_va, rsp) == S_OK.to_u64()
+        let il = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        port_guest_mem.write_from(bc_va, ps_bc.view_of())?
+        write_stack_args(rsp, [out_va])
+        assert call_com(mut st, dev, DEV_CREATE_PIXEL_SHADER, bc_va, ps_bc.len(), 0u64, rsp) == S_OK.to_u64()
+        let ps = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert (Texture2dDesc { width: 4u32, height: 4u32, mip_levels: 1u32, array_size: 1u32, format: FMT_R8G8B8A8_UNORM, usage: D3D11_USAGE_DEFAULT, bind_flags: D3D11_BIND_RENDER_TARGET }).write_guest(desc_va)
+        assert call_com(mut st, dev, DEV_CREATE_TEXTURE2D, desc_va, 0u64, out_va, rsp) == S_OK.to_u64()
+        let rt = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert call_com(mut st, dev, DEV_CREATE_RTV, rt, 0u64, out_va, rsp) == S_OK.to_u64()
+        let rtv = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert (Texture2dDesc { width: 4u32, height: 4u32, mip_levels: 1u32, array_size: 1u32, format: FMT_R8G8B8A8_UNORM, usage: D3D11_USAGE_STAGING, cpu_access_flags: D3D11_CPU_ACCESS_READ }).write_guest(desc_va)
+        assert call_com(mut st, dev, DEV_CREATE_TEXTURE2D, desc_va, 0u64, out_va, rsp) == S_OK.to_u64()
+        let stg = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        port_guest_mem.GuestMemSys.wr_u64(arr_va, rtv)
+        let _ = call_com(mut st, ctx, CTX_OM_SET_RENDER_TARGETS, 1u64, arr_va, 0u64, rsp)
+        gt11_wr_f32s(data_va, [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        let _ = call_com(mut st, ctx, CTX_CLEAR_RTV, rtv, data_va, 0u64, rsp)
+        let vp_va = mem + 0x4A0u64
+        gt11_wr_viewport(vp_va, 0.0f32, 0.0f32, 4.0f32, 4.0f32)
+        let _ = call_com(mut st, ctx, CTX_RS_SET_VIEWPORTS, 1u64, vp_va, 0u64, rsp)
+        let _ = call_com(mut st, ctx, CTX_IA_SET_INPUT_LAYOUT, il, 0u64, 0u64, rsp)
+        let _ = call_com(mut st, ctx, CTX_IA_SET_PRIMITIVE_TOPOLOGY, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST.to_u64(), 0u64, 0u64, rsp)
+        let _ = call_com(mut st, ctx, CTX_VS_SET_SHADER, vs, 0u64, 0u64, rsp)
+        let _ = call_com(mut st, ctx, CTX_PS_SET_SHADER, ps, 0u64, 0u64, rsp)
+        write_stack_args(rsp, [0u64])
+        let _ = call_com(mut st, ctx, CTX_DRAW_INSTANCED, 3u64, 1u64, 0u64, rsp)
+        let _ = call_com(mut st, ctx, CTX_COPY_RESOURCE, stg, rt, 0u64, rsp)
+        let _ = call_com(mut st, ctx, CTX_FLUSH, 0u64, 0u64, 0u64, rsp)
+        let mapped_va = mem + 0x4C0u64
+        write_stack_args(rsp, [0u64, mapped_va])
+        assert call_com(mut st, ctx, CTX_MAP, stg, 0u64, D3D11_MAP_READ.to_u64(), rsp) == S_OK.to_u64()
+        let .Some(pm) = MappedSubresource.read_guest(mapped_va) else { assert false; return }
+        assert port_guest_mem.GuestMemSys.rd_u8(pm.data) == 0u8
+        assert port_guest_mem.GuestMemSys.rd_u8(pm.data + 1u64) == 255u8
+        assert port_guest_mem.GuestMemSys.rd_u8(pm.data + 2u64) == 0u8
+        assert port_guest_mem.GuestMemSys.rd_u8(pm.data + 3u64) == 255u8
+        let _ = call_com(mut st, ctx, CTX_UNMAP, stg, 0u64, 0u64, rsp)
+        assert st.last_error == S_OK
+    }
+}

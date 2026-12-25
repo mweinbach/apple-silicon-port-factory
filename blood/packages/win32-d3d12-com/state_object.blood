@@ -319,6 +319,23 @@ priv fn read_guest_exports(
     .Some(out)
 }
 
+priv fn lookup_root_sig_desc_from_state(
+    mut st: D3d12ComState,
+    rs_va: u64,
+) -> Result<dxbc_core.RootSignatureDesc, u32> needs { port_guest_mem.GuestMemSys } {
+    if !st.is_live_kind(rs_va, .RootSig) {
+        return .Err(E_INVALIDARG)
+    }
+    let .Some(be) = take_backend(mut st) else { return .Err(DXGI_ERROR_DEVICE_REMOVED) }
+    let res = lookup_root_sig_desc_opt(st, be.psos, rs_va)
+    put_backend(mut st, move be)
+    match move res {
+        .Ok(.Some(d)) => .Ok(move d)
+        .Ok(.None) => .Err(E_INVALIDARG)
+        .Err(hr) => .Err(hr)
+    }
+}
+
 priv fn parse_state_object_desc(
     mut st: D3d12ComState,
     desc_va: u64,
@@ -356,19 +373,28 @@ priv fn parse_state_object_desc(
             1 => {
                 if !guest_range_ok(pdesc, 8) { return .Err(E_INVALIDARG) }
                 let rs_va = port_guest_mem.GuestMemSys.rd_u64(pdesc)
-                if rs_va != 0 && !st.is_live_kind(rs_va, .RootSig) {
-                    return .Err(E_INVALIDARG)
-                }
                 if rs_va != 0 {
+                    let rs_desc = match lookup_root_sig_desc_from_state(mut st, rs_va) {
+                        .Ok(d) => move d
+                        .Err(hr) => return .Err(hr)
+                    }
                     out.has_global_root_sig = true
+                    out.global_root_sig = .Some(move rs_desc)
                 }
             }
             // LOCAL_ROOT_SIGNATURE
             2 => {
                 if !guest_range_ok(pdesc, 8) { return .Err(E_INVALIDARG) }
                 let rs_va = port_guest_mem.GuestMemSys.rd_u64(pdesc)
-                if rs_va != 0 && !st.is_live_kind(rs_va, .RootSig) {
-                    return .Err(E_INVALIDARG)
+                if rs_va != 0 {
+                    let rs_desc = match lookup_root_sig_desc_from_state(mut st, rs_va) {
+                        .Ok(d) => move d
+                        .Err(hr) => return .Err(hr)
+                    }
+                    out.local_root_sigs.push(d3d12_extras.LocalRootSignatureSubobject {
+                        subobject_index: i.to_u32()
+                        root_signature: move rs_desc
+                    })
                 }
             }
             // NODE_MASK
@@ -463,9 +489,7 @@ priv fn parse_state_object_desc(
         }
     }
 
-    // Pass 2: validate export association pointers & strings (types 7 & 8).
-    // Note for G1-1 (DXR): `d3d12_extras.StateObjectDesc` does not yet carry an
-    // `associations` field, so validated associations are not retained here yet.
+    // Pass 2: validate and retain export associations (types 7 & 8).
     for i in 0u64..num_sub {
         let .Some(sa) = checked_elem_addr(subs_va, i, STATE_SUBOBJECT_SIZE) else { return .Err(E_INVALIDARG) }
         let sty = port_guest_mem.GuestMemSys.rd_u32(sa)
@@ -475,24 +499,32 @@ priv fn parse_state_object_desc(
             let target = port_guest_mem.GuestMemSys.rd_u64(pdesc)
             let num_exp = port_guest_mem.GuestMemSys.rd_u32(pdesc + 8).to_u64()
             let exps_va = port_guest_mem.GuestMemSys.rd_u64(pdesc + 16)
-            if sty == 7 {
+            let assoc_target: d3d12_extras.SubobjectAssociationTarget = if sty == 7 {
                 if target < subs_va || target >= subs_end || ((target - subs_va) % STATE_SUBOBJECT_SIZE) != 0 {
                     return .Err(E_INVALIDARG)
                 }
-            } else if target == 0 || read_guest_wstr_opt(target).is_none() {
-                return .Err(E_INVALIDARG)
+                .SubobjectIndex(((target - subs_va) / STATE_SUBOBJECT_SIZE).to_u32())
+            } else {
+                if target == 0 { return .Err(E_INVALIDARG) }
+                let .Some(name) = read_guest_wstr_opt(target) else { return .Err(E_INVALIDARG) }
+                .DxilSubobjectName(name)
             }
             if num_exp > MAX_STATE_EXPORTS { return .Err(E_INVALIDARG) }
             if num_exp > 0 && (exps_va == 0 || guest_array_ok(exps_va, num_exp, 8).is_none()) {
                 return .Err(E_INVALIDARG)
             }
+            let exports: Vec<str> = Vec.with_capacity(num_exp)
             for e in 0u64..num_exp {
                 let .Some(ea) = checked_elem_addr(exps_va, e, 8) else { return .Err(E_INVALIDARG) }
                 let s_va = port_guest_mem.GuestMemSys.rd_u64(ea)
-                if s_va == 0 || read_guest_wstr_opt(s_va).is_none() {
-                    return .Err(E_INVALIDARG)
-                }
+                if s_va == 0 { return .Err(E_INVALIDARG) }
+                let .Some(exp_name) = read_guest_wstr_opt(s_va) else { return .Err(E_INVALIDARG) }
+                exports.push(exp_name)
             }
+            out.associations.push(d3d12_extras.SubobjectAssociation {
+                target: move assoc_target
+                exports: move exports
+            })
         }
     }
     .Ok(move out)
@@ -522,6 +554,19 @@ priv fn materialize_shader_identifiers(
     .Some((chunk, id_map))
 }
 
+fn destroy_state_object_with_state(
+    mut st: D3d12ComState,
+    move so: d3d12_extras.StateObject,
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let tmp = move so
+    if take_backend(mut st) is .Some(be) {
+        tmp.destroy_with_device(be.dev)
+        put_backend(mut st, move be)
+    } else {
+        tmp.destroy()
+    }
+}
+
 priv fn finish_create_state_object(
     mut st: D3d12ComState,
     dev_va: u64,
@@ -531,13 +576,11 @@ priv fn finish_create_state_object(
     pp_va: u64,
 ) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if pp_va == 0 {
-        let tmp = move so
-        tmp.destroy()
+        destroy_state_object_with_state(mut st, move so)
         return S_FALSE
     }
     let .Some((id_chunk, id_va_map)) = materialize_shader_identifiers(so) else {
-        let tmp = move so
-        tmp.destroy()
+        destroy_state_object_with_state(mut st, move so)
         return E_OUTOFMEMORY
     }
     let so_id = st.next_state_object_id
@@ -585,7 +628,10 @@ pub fn device_create_state_object(
         .Ok(d) => move d
         .Err(hr) => return hr
     }
-    let so = match (try d3d12_extras.create_state_object(desc)) {
+    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
+    let so_res = try d3d12_extras.create_state_object_live(be.dev, desc)
+    put_backend(mut st, move be)
+    let so = match move so_res {
         .Ok(s) => move s
         .Err(e) => {
             st.last_error_msg = e.message()
@@ -636,9 +682,13 @@ pub fn device_add_to_state_object(
         .Ok(d) => move d
         .Err(hr) => return hr
     }
-    let .Some(bentry) = com_take_entry(mut st, bh) else { return E_INVALIDARG }
+    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
+    let .Some(bentry) = com_take_entry(mut st, bh) else {
+        put_backend(mut st, move be)
+        return E_INVALIDARG
+    }
     let built: Result<d3d12_extras.StateObject, u32> = match bentry.payload {
-        .StateObject(sd) => match (try d3d12_extras.add_to_state_object(sd.so, additions)) {
+        .StateObject(sd) => match (try d3d12_extras.add_to_state_object_live(be.dev, sd.so, additions)) {
             .Ok(s) => .Ok(move s)
             .Err(e) => {
                 st.last_error_msg = e.message()
@@ -648,6 +698,7 @@ pub fn device_add_to_state_object(
         _ => .Err(E_INVALIDARG)
     }
     com_put_entry(mut st, bh, move bentry)
+    put_backend(mut st, move be)
     let so = match move built {
         .Ok(s) => move s
         .Err(hr) => return hr
@@ -1041,6 +1092,30 @@ priv fn find_state_object_handle_by_id(st: D3d12ComState, so_id: u64) -> Option<
     .None
 }
 
+priv fn resolve_tlas_va_for_dispatch_rays(
+    be: D3d12Backend,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    reg: d3d12_extras.RtAccelRegistry,
+) -> u64 {
+    if reg.len() == 0u64 { return 0u64 }
+    let .Ok(snap) = (try be.cmd.snapshot_indirect_bindings(be.dev, be.psos, cmd_id)) else { return 0u64 }
+    let .Some(plan) = snap.compute_slot_plan else { return 0u64 }
+    let args = snap.compute_root_args.view_of()
+    for i in 0u64..plan.params.len() {
+        let p = plan.params[i]
+        if p.kind is .RootDescriptor { kind: .Srv, .. } {
+            let off = p.top_level_offset.to_u64()
+            if off + 8u64 <= args.len() {
+                let va = std.bytes.load_u64_le(args, off)
+                if va != 0u64 && reg.contains(va) {
+                    return va
+                }
+            }
+        }
+    }
+    0u64
+}
+
 /// `ID3D12GraphicsCommandList4::DispatchRays` (slot 76).
 priv fn cmdlist_dispatch_rays(
     mut st: D3d12ComState,
@@ -1095,9 +1170,10 @@ priv fn cmdlist_dispatch_rays(
         put_backend(mut st, move be)
         return 0
     }
+    let tlas_va = resolve_tlas_va_for_dispatch_rays(be, cl.id, st.rt_accels)
     let res: Result<(), d3d12_extras.ExtrasError> = match sentry.payload {
         .StateObject(sd) => try d3d12_extras.dispatch_rays_state_object_with_registry(
-            mut be.cmd, be.dev, cl.id, sd.so, desc, st.rt_accels, 0u64,
+            mut be.cmd, be.dev, cl.id, sd.so, desc, st.rt_accels, tlas_va,
         )
         _ => .Err(.InvalidCall { message: "active pipeline state 1 is not a StateObject" })
     }

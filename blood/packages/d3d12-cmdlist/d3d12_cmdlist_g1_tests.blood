@@ -783,8 +783,8 @@ fragment float4 ps_vb(VOut in [[stage_in]]) { return in.col; }
         rt.ia_set_vertex_buffers(cmd, 0u32, [vb_pos])?
         rt.ia_set_vertex_buffers(cmd, 2u32, [vb_red])?
         rt.ia_set_vertex_buffers(cmd, 11u32, [vb_red])?
-        assert rt.cmdlists.slots[ci].value.enc.dirty_vb_mask == 0x0805u16
-        assert rt.cmdlists.slots[ci].value.enc.nonzero_vb_mask == 0x0805u16
+        assert rt.cmdlists.slots[ci].value.enc.dirty_vb_mask == 0x0805u32
+        assert rt.cmdlists.slots[ci].value.enc.nonzero_vb_mask == 0x0805u32
 
         rt.om_set_render_targets(dev, cmd, [rtv_c], .None)?
         rt.set_pipeline_state_graphics(cmd, gpso)?
@@ -792,20 +792,20 @@ fragment float4 ps_vb(VOut in [[stage_in]]) { return in.col; }
         rt.rs_set_viewports(cmd, [d3d12_types.Viewport { x: 0.0f32, y: 0.0f32, w: 8.0f32, h: 8.0f32, min_depth: 0.0f32, max_depth: 1.0f32 }])?
         rt.rs_set_scissor_rects(cmd, [d3d12_types.Rect { left: 0, top: 0, right: 8, bottom: 8 }])?
         rt.draw_instanced_direct(dev, psos, cmd, 3u32, 1u32, 0u32, 0u32)?
-        assert rt.cmdlists.slots[ci].value.enc.dirty_vb_mask == 0u16
+        assert rt.cmdlists.slots[ci].value.enc.dirty_vb_mask == 0u32
 
         // Identical re-bind leaves dirty_vb_mask clear; updating slot 2 sets only bit 2.
         rt.ia_set_vertex_buffers(cmd, 2u32, [vb_red])?
-        assert rt.cmdlists.slots[ci].value.enc.dirty_vb_mask == 0u16
+        assert rt.cmdlists.slots[ci].value.enc.dirty_vb_mask == 0u32
         rt.ia_set_vertex_buffers(cmd, 2u32, [vb_grn])?
-        assert rt.cmdlists.slots[ci].value.enc.dirty_vb_mask == 0x0004u16
+        assert rt.cmdlists.slots[ci].value.enc.dirty_vb_mask == 0x0004u32
         rt.rs_set_scissor_rects(cmd, [d3d12_types.Rect { left: 2, top: 2, right: 6, bottom: 6 }])?
         rt.draw_instanced_direct(dev, psos, cmd, 3u32, 1u32, 0u32, 0u32)?
-        assert rt.cmdlists.slots[ci].value.enc.dirty_vb_mask == 0u16
+        assert rt.cmdlists.slots[ci].value.enc.dirty_vb_mask == 0u32
 
         rt.clear_state(dev, cmd, .None)?
-        assert rt.cmdlists.slots[ci].value.enc.dirty_vb_mask == 0u16
-        assert rt.cmdlists.slots[ci].value.enc.nonzero_vb_mask == 0u16
+        assert rt.cmdlists.slots[ci].value.enc.dirty_vb_mask == 0u32
+        assert rt.cmdlists.slots[ci].value.enc.nonzero_vb_mask == 0u32
 
         rt.transition_all_to(mut dev, cmd, rt_tex, d3d12_resources.STATE_COPY_SOURCE)?
         let (rt_rb, rt_p, rt_n) = g1_stage_sub_readback(mut rt, mut dev, cmd, rt_tex, rt_desc, 0u32)?
@@ -892,5 +892,143 @@ fragment float4 ps_vb(VOut in [[stage_in]]) { return in.col; }
         assert g1_read_u32s(dev, rb, 3u64)?[2] == 0x1357_2468u32
         rt2.set_record_replay(false)
         assert !rt2.record_replay()
+    }
+}
+
+test "g1 glue: begin_ext_mesh_render_encoder, snapshot_indirect_bindings, dispatch_rays_live_with_sbt, 32 vb slots" {
+    assert MAX_IA_VERTEX_SLOTS == 32u32
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, psos, rt) = g1_open()?
+        defer { rt.destroy(); psos.destroy(); dev.destroy() }
+        let q = rt.create_command_queue(dev, d3d12_types.CommandQueueDesc { list_type: CMD_LIST_TYPE_DIRECT }, "g1-glue-q")?
+        let alloc = rt.create_command_allocator(dev, .Direct)?
+        let alloc_err = rt.create_command_allocator(dev, .Direct)?
+        let cmd = rt.create_command_list(dev, .Direct, alloc, .None)?
+
+        // begin_ext_mesh_render_encoder fails honestly without a bound mesh PSO.
+        let cmd_err = rt.create_command_list(dev, .Direct, alloc_err, .None)?
+        assert (try rt.begin_ext_mesh_render_encoder(dev, psos, cmd_err)) is .Err(.InvalidCall { .. })
+        rt.destroy_command_list(cmd_err)?
+
+        let rs_desc = dxbc_core.RootSignatureDesc {
+            version: .V1_0
+            flags: 0u32
+            parameters: [
+                dxbc_core.RootParameter {
+                    visibility: d3d12_pipeline.VISIBILITY_ALL
+                    kind: .Constants { shader_register: 0u32, register_space: 0u32, num_32bit_values: 2u32 }
+                }
+                dxbc_core.RootParameter {
+                    visibility: d3d12_pipeline.VISIBILITY_ALL
+                    kind: .Descriptor(.Uav, dxbc_core.RootDescriptor { shader_register: 0u32, register_space: 0u32, flags: 0u32 })
+                }
+            ]
+            static_samplers: []
+        }
+        let rs_id = try { psos.create_root_signature(rs_desc)? } catch { e => fail CmdError.from_pipeline(e) }
+        let csrc = "#include <metal_stdlib>\nusing namespace metal;\nstruct R { uint a; uint b; device uint *out; };\nkernel void sbt_cs(constant R &r [[buffer(2)]], constant uint *sbt [[buffer(3)]]) { r.out[r.a] = sbt[0] ^ sbt[1]; }\n"
+        let cpso = try {
+            psos.create_compute_pso(d3d12_pipeline.ComputePipelineDesc {
+                shader: .Msl { source: csrc, entry: "sbt_cs" }
+                root_signature: .Some(rs_desc.clone())
+                threadgroup_size: .Some([1u32, 1u32, 1u32])
+                support_icb: true
+            })?
+        } catch { e => fail CmdError.from_pipeline(e) }
+        let msrc = "#include <metal_stdlib>\nusing namespace metal;\nstruct VOut { float4 pos [[position]]; };\nusing Tri = metal::mesh<VOut, void, 3, 1, metal::topology::triangle>;\n[[mesh]] void glue_ms(Tri m) { m.set_primitive_count(0); }\nfragment float4 glue_fs() { return float4(1, 0, 0, 1); }\n"
+        let mpso = try {
+            psos.create_mesh_pso(d3d12_pipeline.MeshPipelineDesc {
+                mesh: .Msl { source: msrc.clone(), entry: "glue_ms" }
+                pixel: .Some(.Msl { source: msrc, entry: "glue_fs" })
+                root_signature: .Some(rs_desc)
+                mesh_threads: [2u32, 1u32, 1u32]
+                rtv_formats: [28u32]
+                support_icb: true
+            })?
+        } catch { e => fail CmdError.from_pipeline(e) }
+
+        let rt_desc = d3d12_types.ResourceDesc {
+            dimension: d3d12_types.DIM_TEXTURE2D, width: 4u64, height: 4u32,
+            depth_or_array_size: 1u16, mip_levels: 1u16, format: 28u32,
+            sample_count: 1u32, flags: d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        }
+        let rt_tex = g1_make_tex(mut dev, rt_desc, d3d12_resources.STATE_RENDER_TARGET, "g1-glue-rt")?
+        let rtv_h = try { dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc { heap_type: d3d12_resources.DESC_HEAP_TYPE_RTV, num_descriptors: 1u32 }, "g1-glue-rtvh")? } catch { e => fail CmdError.from_resource(e) }
+        let rtv_c = try { dev.get_desc_heap(rtv_h)?.cpu_handle(0u32)? } catch { e => fail CmdError.from_resource(e) }
+        try { dev.create_rtv(.Some(rt_tex), .None, rtv_c)? } catch { e => fail CmdError.from_resource(e) }
+
+        // 32-slot VB bindings (17 and 31 accepted; 32 rejected on separate list).
+        let vb17 = VertexBufferView { buffer_location: 0x1700u64, size_in_bytes: 64u32, stride_in_bytes: 16u32 }
+        let vb31 = VertexBufferView { buffer_location: 0x3100u64, size_in_bytes: 128u32, stride_in_bytes: 32u32 }
+        rt.ia_set_vertex_buffers(cmd, 17u32, [vb17])?
+        rt.ia_set_vertex_buffers(cmd, 31u32, [vb31])?
+        let cmd_oob = rt.create_command_list(dev, .Direct, alloc_err, .None)?
+        assert (try rt.ia_set_vertex_buffers(cmd_oob, 32u32, [vb17])).is_err()
+        rt.destroy_command_list(cmd_oob)?
+
+        // Snapshot compute bindings while dirty.
+        let (out_buf, out_va) = g1_make_default_buf(mut dev, 16u64, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, d3d12_resources.STATE_UNORDERED_ACCESS, "g1-sbt-out")?
+        let rb = g1_make_readback_buf(mut dev, 16u64, "g1-sbt-rb")?
+        rt.set_compute_root_signature(psos, cmd, rs_id)?
+        rt.set_compute_root_32bit_constants(cmd, 0u32, [0u32, 0x55u32], 0u32)?
+        rt.set_compute_root_uav(cmd, 1u32, out_va)?
+        rt.set_pipeline_state_compute(cmd, cpso)?
+        let snap_cs = rt.snapshot_indirect_bindings(dev, psos, cmd)?
+        assert snap_cs.support_icb && snap_cs.compute_support_icb && !snap_cs.graphics_support_icb
+        assert snap_cs.compute_slot_plan.is_some()
+        assert snap_cs.compute_root_args.len() >= 16u64
+        assert snap_cs.compute_root_va == 0u64 // dirty until uploaded
+        assert snap_cs.compute_threadgroup_size[0] == 1u32
+        assert snap_cs.vertex_buffers.len() == 32u64
+        assert snap_cs.vertex_buffers[17u64] == vb17 && snap_cs.vertex_buffers[31u64] == vb31
+
+        // dispatch_rays_live_with_sbt binds two distinct SBT VAs at buffer(3) back-to-back.
+        let mtl = try { dev.mtl_device()? } catch { e => fail CmdError.from_resource(e) }
+        if mtl.supports_raytracing() {
+            let .Some(mtl_cpso) = psos.get_compute_handle(cpso) else { assert false; return }
+            let (_, sbt1_va) = g1_make_upload_buf(mut dev, [0x11u8, 0u8, 0u8, 0u8, 0x05u8, 0u8, 0u8, 0u8], "g1-sbt1")?
+            let (_, sbt2_va) = g1_make_upload_buf(mut dev, [0xA0u8, 0u8, 0u8, 0u8, 0x0Cu8, 0u8, 0u8, 0u8], "g1-sbt2")?
+            let dr = port_metal4.DispatchRaysDesc {
+                accel: port_metal4.AccelerationStructure.null()
+                vft: port_metal4.VisibleFunctionTable.null()
+                ift: port_metal4.IntersectionFunctionTable.null()
+                accel_index: std.u32.MAX
+                vft_index: std.u32.MAX
+                ift_index: std.u32.MAX
+                width: 1u32, height: 1u32, depth: 1u32
+                tg_x: 1u32, tg_y: 1u32, tg_z: 1u32
+                _pad: 0u32
+            }
+            rt.dispatch_rays_live_with_sbt(dev, cmd, mtl_cpso, port_metal4.ArgumentTable.null(), dr, sbt1_va, [])?
+            rt.set_compute_root_32bit_constant(cmd, 0u32, 1u32, 0u32)?
+            rt.dispatch_rays_live_with_sbt(dev, cmd, mtl_cpso, port_metal4.ArgumentTable.null(), dr, sbt2_va, [])?
+        }
+
+        // Snapshot mesh bindings & open/close `begin_ext_mesh_render_encoder`.
+        rt.om_set_render_targets(dev, cmd, [rtv_c], .None)?
+        rt.set_graphics_root_signature(psos, cmd, rs_id)?
+        rt.set_pipeline_state_mesh(cmd, mpso)?
+        let snap_ms = rt.snapshot_indirect_bindings(dev, psos, cmd)?
+        assert snap_ms.support_icb && snap_ms.mesh_support_icb && snap_ms.mesh_has_fragment_shader
+        assert !snap_ms.has_amplification && snap_ms.mesh_threads[0] == 2u32
+        let .Some((_, obj_tg, mesh_tg, has_amp)) = rt.begin_ext_mesh_render_encoder(dev, psos, cmd)? else {
+            assert false
+            return
+        }
+        assert !has_amp && obj_tg[0] == 1u32 && mesh_tg[0] == 2u32
+        rt.finish_ext_render_encoder(cmd, [], true)?
+        let ci = rt.resolve_cmdlist_index(cmd)?
+        assert rt.cmdlists.slots[ci].value.enc.mesh_pso_dirty
+        assert !rt.cmdlists.slots[ci].value.enc.mesh_arg_table_bound
+
+        rt.transition_all_to(mut dev, cmd, out_buf, d3d12_resources.STATE_COPY_SOURCE)?
+        rt.copy_buffer_region(dev, cmd, rb, 0u64, out_buf, 0u64, 8u64)?
+        g1_exec_wait(mut rt, mut dev, q, cmd)?
+        if mtl.supports_raytracing() {
+            let vals = g1_read_u32s(dev, rb, 2u64)?
+            assert vals[0] == (0x11u32 ^ 0x05u32) && vals[1] == (0xA0u32 ^ 0x0Cu32)
+        }
     }
 }

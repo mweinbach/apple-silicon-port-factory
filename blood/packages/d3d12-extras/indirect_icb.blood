@@ -1,17 +1,14 @@
 /// Native `port_metal4` indirect encoder helpers, owned `IndirectCommandBuffer`
 /// wrapper, pooled GPU ICB allocator (`IndirectIcbPool`), and single-dispatch
 /// GPU-encoded multi-argument `ExecuteIndirect` (`execute_indirect_gpu_icb`,
-/// `execute_indirect_with_icb`, and raw-encoder `DispatchMesh` helpers).
+/// `execute_indirect_with_icb`, `execute_indirect_cmd_with_icb`, and raw-encoder
+/// `DispatchMesh` helpers).
 ///
-/// Why `IcbBindingSnapshot` is explicit today: `d3d12_cmdlist.CmdRuntime` keeps
-/// `cmdlists` private and does not yet expose the active PSO ID, bound
-/// `RootBindingState` / `SlotPlan`, descriptor-heap VAs, vertex buffer views, or
-/// a `begin_ext_mesh_render_encoder` helper, and `d3d12_pipeline` does not yet
-/// persist `support_icb: bool` on compiled `GraphicsPipeline` / `ComputePipeline`
-/// / `MeshPipeline` structs (defaulting `support_icb = false`). Callers with a
-/// binding snapshot and `pipeline_supports_icb == true` execute through the live
-/// pooled GPU ICB path below; otherwise multi-arg `DEFAULT`-heap calls fail
-/// honestly with `ExtrasError.UnsupportedBridge(...)`.
+/// `execute_indirect_cmd_with_icb` captures `IcbBindingSnapshot` automatically
+/// from `d3d12_cmdlist.CmdRuntime.snapshot_indirect_bindings` (reading retained
+/// `support_icb` from `d3d12_pipeline`), while `execute_indirect_with_icb` and
+/// `execute_indirect_gpu_icb` remain available for explicit snapshots. Callers
+/// without an `IndirectIcbPool` continue using `execute_indirect`.
 namespace d3d12_extras
 
 /// Missing `d3d12_cmdlist` snapshot helper needed for implicit multi-arg ICB in `execute_indirect`.
@@ -596,6 +593,61 @@ pub fn IcbBindingSnapshot.for_mesh(
     }
 }
 
+/// Convert a `d3d12_cmdlist.IndirectBindingSnapshot` into an `IcbBindingSnapshot`
+/// for the given indirect `terminal`.
+pub fn IcbBindingSnapshot.from_cmd_snapshot(
+    snap: d3d12_cmdlist.IndirectBindingSnapshot,
+    terminal: IndirectTerminal,
+) -> IcbBindingSnapshot {
+    let prim = match d3d12_types.topology(snap.topology) {
+        .Some(tp) => tp.primitive ?? port_metal4.PRIMITIVE_TRIANGLE
+        .None => port_metal4.PRIMITIVE_TRIANGLE
+    }
+    match terminal {
+        .Dispatch => IcbBindingSnapshot {
+            pipeline_supports_icb: snap.compute_support_icb
+            slot_plan: clone_opt_slot_plan(snap.compute_slot_plan)
+            root_args: copy_root_bytes(snap.compute_root_args.view_of())
+            root_args_gpu_va: snap.compute_root_va
+            cbv_srv_uav_heap_va: snap.cbv_srv_uav_heap_va
+            sampler_heap_va: snap.sampler_heap_va
+            has_fragment_shader: false
+            threadgroup_size: snap.compute_threadgroup_size
+            predication_va: snap.predication_va
+            predication_op: snap.predication.op
+        }
+        .DispatchMesh => IcbBindingSnapshot {
+            pipeline_supports_icb: snap.mesh_support_icb
+            slot_plan: clone_opt_slot_plan(snap.graphics_slot_plan)
+            root_args: copy_root_bytes(snap.graphics_root_args.view_of())
+            root_args_gpu_va: snap.graphics_root_va
+            cbv_srv_uav_heap_va: snap.cbv_srv_uav_heap_va
+            sampler_heap_va: snap.sampler_heap_va
+            has_fragment_shader: snap.mesh_has_fragment_shader
+            has_amplification: snap.has_amplification
+            object_threads: snap.object_threads
+            mesh_threads: snap.mesh_threads
+            predication_va: snap.predication_va
+            predication_op: snap.predication.op
+        }
+        _ => IcbBindingSnapshot {
+            pipeline_supports_icb: snap.graphics_support_icb
+            slot_plan: clone_opt_slot_plan(snap.graphics_slot_plan)
+            root_args: copy_root_bytes(snap.graphics_root_args.view_of())
+            root_args_gpu_va: snap.graphics_root_va
+            cbv_srv_uav_heap_va: snap.cbv_srv_uav_heap_va
+            sampler_heap_va: snap.sampler_heap_va
+            has_fragment_shader: snap.has_fragment_shader
+            primitive_type: prim
+            vertex_slots_mask: snap.vertex_slots_mask
+            vertex_buffers: snap.vertex_buffers.clone()
+            index_buffer: snap.index_buffer
+            predication_va: snap.predication_va
+            predication_op: snap.predication.op
+        }
+    }
+}
+
 /// Handle returned by `encode_indirect_mesh_icb_on_compute_encoder` for direct execution.
 @derive(Copy, Eq)
 pub struct EncodedIcbRange {
@@ -721,10 +773,11 @@ priv fn build_vb_arrays(
     (mask, vas, strides)
 }
 
-/// Encode and execute `ExecuteIndirect` (`Draw`, `DrawIndexed`, or `Dispatch`)
-/// via a pooled `MTLIndirectCommandBuffer` in one compute encode dispatch and
-/// one `execute_commands_indirect_{render,compute}` per chunk (chunked cleanly
-/// at `pool.max_chunk_commands()` and bounded by `65535 * 64` and `maxBufferLength`).
+/// Encode and execute `ExecuteIndirect` (`Draw`, `DrawIndexed`, `Dispatch`, or
+/// `DispatchMesh`) via a pooled `MTLIndirectCommandBuffer` in one compute encode
+/// dispatch and one `execute_commands_indirect_{render,compute}` per chunk
+/// (chunked cleanly at `pool.max_chunk_commands()` and bounded by `65535 * 64`
+/// and `maxBufferLength`).
 pub fn execute_indirect_gpu_icb(
     mut pool: IndirectIcbPool,
     mut rt: d3d12_cmdlist.CmdRuntime,
@@ -739,9 +792,6 @@ pub fn execute_indirect_gpu_icb(
     binding: IcbBindingSnapshot,
 ) -> IndirectExecutionReport needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
     check_terminal_and_cmdlist(rt, cmd_id, sig.terminal)?
-    if sig.terminal == .DispatchMesh {
-        fail .UnsupportedBridge(BRIDGE_CMDLIST_DRAW_MESH_INDIRECT)
-    }
     let (args_va, arg_handle, cnt_va, cnt_handle, eff_max) = resolve_indirect_buffers_for_icb(
         dev, sig, max_command_count, argument_buffer, argument_buffer_offset, count_buffer,
     )?
@@ -782,6 +832,12 @@ pub fn execute_indirect_gpu_icb(
     }
 
     let is_compute = sig.terminal == .Dispatch
+    let is_mesh = sig.terminal == .DispatchMesh
+    if !is_compute && !is_mesh && !inherit_bufs && (binding.vertex_slots_mask >> ICB_MAX_VB_SLOTS) != 0u32 {
+        fail .OutOfBounds {
+            message: "GPU ICB draw requires IA vertex slot >= $ICB_MAX_VB_SLOTS (unsupported by ICB encode kernel)"
+        }
+    }
     let tg = binding.threadgroup_size
     if is_compute && (tg[0] == 0u32 || tg[1] == 0u32 || tg[2] == 0u32) {
         let peek = try { rt.begin_ext_compute_dispatch(dev, psos, cmd_id)? } catch { e => fail err_from_cmd(e) }
@@ -797,10 +853,29 @@ pub fn execute_indirect_gpu_icb(
         tg = pd.threadgroup_size
         try { rt.finish_ext_compute_encoder(cmd_id, [])? } catch { e => fail err_from_cmd(e) }
     }
+    let has_amp = binding.has_amplification
+    let obj_tg = binding.object_threads
+    let mesh_tg = binding.mesh_threads
+    if is_mesh && (mesh_tg[0] == 0u32 || mesh_tg[1] == 0u32 || mesh_tg[2] == 0u32) {
+        let peek = try { rt.begin_ext_mesh_render_encoder(dev, psos, cmd_id)? } catch { e => fail err_from_cmd(e) }
+        let .Some((_, ot, mt, amp)) = peek else {
+            return IndirectExecutionReport {
+                commands_requested: eff_max
+                commands_executed: 0u32
+                commands_skipped_empty: eff_max
+                terminal: .DispatchMesh
+                used_native_indirect: true
+            }
+        }
+        obj_tg = ot
+        mesh_tg = mt
+        has_amp = amp
+        try { rt.finish_ext_render_encoder(cmd_id, [], false)? } catch { e => fail err_from_cmd(e) }
+    }
 
     let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
     let max_buf_len = try { dev.max_buffer_length()? } catch { e => fail err_from_resource(e) }
-    let use_draw_params = !is_compute && !inherit_bufs && binding.has_draw_params
+    let use_draw_params = !is_compute && !is_mesh && !inherit_bufs && binding.has_draw_params
     let chunk_limit = icb_effective_chunk_limit(
         pool.max_chunk_commands,
         if has_patches { tlab_stride } else { 0u32 },
@@ -813,6 +888,14 @@ pub fn execute_indirect_gpu_icb(
     let (vb_mask, vb_vas, vb_strides) = build_vb_arrays(binding, vbo_mask)
     let key = if is_compute {
         IcbBucketKey { kind: .Compute, inherit_buffers: inherit_bufs, dynamic_stride: false, max_vb_binds: 0u32, max_fb_binds: 0u32 }
+    } else if is_mesh {
+        IcbBucketKey {
+            kind: .Mesh
+            inherit_buffers: inherit_bufs
+            dynamic_stride: false
+            max_vb_binds: 0u32
+            max_fb_binds: if inherit_bufs || !binding.has_fragment_shader { 0u32 } else { 3u32 }
+        }
     } else {
         let fb_binds: u32 = if !binding.has_fragment_shader {
             0u32
@@ -870,8 +953,15 @@ pub fn execute_indirect_gpu_icb(
     if binding.has_fragment_shader { encode_flags |= ICB_FLAG_BIT_HAS_PS }
     if inherit_bufs { encode_flags |= ICB_FLAG_BIT_INHERIT_BUFFERS }
     if key.dynamic_stride { encode_flags |= ICB_FLAG_BIT_DYNAMIC_STRIDE }
+    if is_mesh && has_amp { encode_flags |= ICB_FLAG_BIT_HAS_OBJECT }
 
-    let encode_pso = if is_compute { pool.kernels.dispatch_pso } else { pool.kernels.draw_pso }
+    let encode_pso = if is_compute {
+        pool.kernels.dispatch_pso
+    } else if is_mesh {
+        pool.kernels.mesh_pso
+    } else {
+        pool.kernels.draw_pso
+    }
     let encode_tbl = pool.kernels.arg_table
     let keep: Vec<port_metal4.MtlHandle> = []
     push_non_null_handle(mut keep, pool.residency.handle())
@@ -901,6 +991,20 @@ pub fn execute_indirect_gpu_icb(
                     work_offset: sig.terminal_offset, location: loc,
                     tlab_size, tlab_stride, pred_op: binding.predication_op,
                     tg, flags: encode_flags,
+                },
+                patches.view_of(),
+            )
+        } else if is_mesh {
+            pack_icb_mesh_params(
+                IcbMeshEncodeArgs {
+                    icb_rid, args_va, count_va: cnt_va,
+                    tlab_out_va, tlab_in_va, pred_va: binding.predication_va, range_out_va: range_va,
+                    heap_va: binding.cbv_srv_uav_heap_va, sampler_heap_va: binding.sampler_heap_va,
+                    tlab_static_va, stride: sig.byte_stride, max_count: eff_max,
+                    cmd_base: span.cmd_base, chunk_count: span.count,
+                    work_offset: sig.terminal_offset, location: loc,
+                    tlab_size, tlab_stride, pred_op: binding.predication_op,
+                    obj_tg, mesh_tg, flags: encode_flags,
                 },
                 patches.view_of(),
             )
@@ -958,6 +1062,17 @@ pub fn execute_indirect_gpu_icb(
                 )
             }
             try { rt.finish_ext_compute_encoder(cmd_id, keep.view_of())? } catch { e => fail err_from_cmd(e) }
+            match exec_res { .Ok(_) => {}, .Err(e) => fail e }
+        } else if is_mesh {
+            let prep_opt = try { rt.begin_ext_mesh_render_encoder(dev, psos, cmd_id)? } catch {
+                e => fail err_from_cmd(e)
+            }
+            let .Some((re, _, _, _)) = prep_opt else {
+                skipped_all = true
+                break
+            }
+            let exec_res = try pool.active_icbs[icb_idx].icb.execute_commands_indirect_render(re, range_va)
+            try { rt.finish_ext_render_encoder(cmd_id, keep.view_of(), true)? } catch { e => fail err_from_cmd(e) }
             match exec_res { .Ok(_) => {}, .Err(e) => fail e }
         } else {
             let prep_opt = try { rt.begin_ext_render_encoder(dev, psos, cmd_id)? } catch {
@@ -1036,9 +1151,6 @@ pub fn execute_indirect_with_icb(
             argument_buffer, argument_buffer_offset, count_buffer,
         )?
     }
-    if sig.terminal == .DispatchMesh {
-        fail .UnsupportedBridge(BRIDGE_CMDLIST_DRAW_MESH_INDIRECT)
-    }
     let inherit_bufs = !icb_signature_requires_buffer_binds(sig)
     let sv = try { dev.shader_validation()? } catch { e => fail err_from_resource(e) }
     if binding.pipeline_supports_icb && (!sv || inherit_bufs) {
@@ -1059,6 +1171,54 @@ pub fn execute_indirect_with_icb(
     fail .Unsupported {
         message: "Metal Shader Validation requires inheritBuffers = true on MTLIndirectCommandBuffer"
     }
+}
+
+/// Same as `execute_indirect_with_icb`, automatically capturing the command
+/// list's bound pipeline, `support_icb`, root arguments, heaps, IA views, and
+/// predication via `d3d12_cmdlist.CmdRuntime.snapshot_indirect_bindings` (only
+/// when GPU-indirect execution is required).
+pub fn execute_indirect_cmd_with_icb(
+    mut pool: IndirectIcbPool,
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    psos: d3d12_pipeline.PipelineStore,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    sig: CommandSignature,
+    max_command_count: u32,
+    argument_buffer: d3d12_resources.ResourceId,
+    argument_buffer_offset: u64,
+    count_buffer: Option<IndirectCountBuffer>,
+) -> IndirectExecutionReport needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    check_terminal_and_cmdlist(rt, cmd_id, sig.terminal)?
+    let arg_cpu = try {
+        let r = dev.get_resource(argument_buffer)?
+        if r.mtl_buffer().is_none() {
+            fail d3d12_resources.D3d12Error.InvalidArg { message: "ExecuteIndirect argument_buffer must be a buffer" }
+        }
+        r.is_cpu_accessible()
+    } catch { e => fail err_from_resource(e) }
+    let cnt_cpu = match count_buffer {
+        .None => true
+        .Some(cb) => try {
+            let r = dev.get_resource(cb.resource)?
+            if r.mtl_buffer().is_none() {
+                fail d3d12_resources.D3d12Error.InvalidArg { message: "ExecuteIndirect count_buffer must be a buffer" }
+            }
+            r.is_cpu_accessible()
+        } catch { e => fail err_from_resource(e) }
+    }
+    if arg_cpu && cnt_cpu {
+        return execute_indirect(
+            mut rt, dev, psos, cmd_id, sig, max_command_count,
+            argument_buffer, argument_buffer_offset, count_buffer,
+        )?
+    }
+    let snap = try { rt.snapshot_indirect_bindings(dev, psos, cmd_id)? } catch { e => fail err_from_cmd(e) }
+    let binding = IcbBindingSnapshot.from_cmd_snapshot(snap, sig.terminal)
+    execute_indirect_with_icb(
+        mut pool, mut rt, dev, psos, cmd_id, sig, max_command_count,
+        argument_buffer, argument_buffer_offset, count_buffer, binding,
+    )?
 }
 
 /// Encode up to one chunk of `DispatchMesh` indirect commands into a pooled

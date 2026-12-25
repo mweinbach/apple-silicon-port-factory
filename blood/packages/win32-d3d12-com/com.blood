@@ -725,6 +725,8 @@ pub struct D3d12ComState {
     pub dxr_enabled: bool = false
     pub next_state_object_id: u64
     pub rt_accels: d3d12_extras.RtAccelRegistry
+    /// Lazily initialized pooled indirect command buffer allocator for GPU `ExecuteIndirect`.
+    pub icb_pool: Option<d3d12_extras.IndirectIcbPool> = .None
     /// Pending root-signature guest VAs between `device_prepare_*_pso` and
     /// `device_adopt_*_pso` / `finish_prepared_pso` (empty when idle).
     pub pending_pso_rs: Map<PsoPendingKey, u64> = Map.new()
@@ -1020,6 +1022,7 @@ pub fn D3d12ComState.new_at(
         dxr_enabled: false
         next_state_object_id: 1u64
         rt_accels: d3d12_extras.RtAccelRegistry.new()
+        icb_pool: .None
         pending_pso_rs: Map.new()
         fence_poll: FencePollState.new()
         layers: LayerRegistry.new()
@@ -1163,8 +1166,30 @@ priv fn maybe_destroy_owned_backend(mut st: D3d12ComState) needs { d3d12_resourc
         return
     }
     if take_backend(mut st) is .Some(be) {
+        if std.mem.replace(mut st.icb_pool, .None) is .Some(pool) {
+            let tmp = move pool
+            tmp.destroy()
+        }
         st.rt_accels.destroy(be.dev)
         destroy_backend(move be)
+    }
+}
+
+/// Reclaim all active pooled indirect command buffer chunks on `st` once all
+/// submitted GPU work referencing earlier `ExecuteIndirect` calls has completed.
+pub fn D3d12ComState.reclaim_icb_pool(mut st: D3d12ComState) {
+    if std.mem.replace(mut st.icb_pool, .None) is .Some(pool) {
+        let tmp = move pool
+        tmp.reclaim_all()
+        st.icb_pool = .Some(move tmp)
+    }
+}
+
+/// Return current `IndirectIcbPool` statistics if the pool has been initialized.
+pub fn D3d12ComState.icb_pool_stats(st: D3d12ComState) -> Option<d3d12_extras.IcbPoolStats> {
+    match st.icb_pool {
+        .Some(pool) => .Some(pool.stats())
+        .None => .None
     }
 }
 
@@ -1618,7 +1643,7 @@ priv fn com_finalize_payload(
         }
         .StateObject(sd) => {
             let tmp = move sd
-            tmp.so.destroy()
+            destroy_state_object_with_state(mut st, move tmp.so)
             free_arena_chunk(tmp.id_chunk)
         }
         .CommandSignature(_) | .Tools | .DredSettings | .ApplicationIdentity | .DeviceFactory(_) | .SdkConfiguration => {}
@@ -2111,6 +2136,10 @@ pub fn D3d12ComState.destroy(
     if move be_opt is .Some(be) {
         be.cmd.destroy()
         be.psos.destroy()
+        if std.mem.replace(mut st.icb_pool, .None) is .Some(pool) {
+            let tmp = move pool
+            tmp.destroy()
+        }
         st.rt_accels.destroy(be.dev)
         for slot in mut taken_slots {
             if std.mem.replace(mut slot.entry, .None) is .Some(entry) {
@@ -2118,7 +2147,7 @@ pub fn D3d12ComState.destroy(
                     .QueryHeap(qh) => qh.destroy(mut be.dev)
                     .StateObject(sd) => {
                         let tmp = move sd
-                        tmp.so.destroy()
+                        tmp.so.destroy_with_device(be.dev)
                         free_arena_chunk(tmp.id_chunk)
                     }
                     other => free_payload_guest_chunks(other)
@@ -2127,6 +2156,10 @@ pub fn D3d12ComState.destroy(
         }
         be.dev.destroy()
     } else {
+        if std.mem.replace(mut st.icb_pool, .None) is .Some(pool) {
+            let tmp = move pool
+            tmp.destroy()
+        }
         for slot in move taken_slots {
             if slot.entry is .Some(entry) {
                 match move entry.payload {

@@ -75,6 +75,7 @@ pub struct ComputePipeline {
     pub slot_plan: SlotPlan
     pub reflection: Option<shader_types.ShaderReflection>
     pub cache_key: shader_types.Hash128
+    pub support_icb: bool = false
 }
 
 priv fn validate_threadgroup_dims(tg: [u32; 3]) -> u32 fails { PipelineError } {
@@ -410,11 +411,11 @@ priv fn finalize_compute(prep: PreparedCompute, pso: port_metal4.ComputePipeline
         slot_plan: prep.slot_plan.clone()
         reflection: prep.stage.reflection.clone()
         cache_key: prep.key
+        support_icb: prep.opts.support_icb == port_metal4.ICB_SUPPORT_ENABLED
     }
 }
 
 priv fn compile_compute_specialized_with_cache(
-    compiler: port_metal4.Compiler,
     cache: metal_core.pipeline.PipelineCache,
     prep: PreparedCompute,
     masks: StageSpecMasks,
@@ -426,22 +427,12 @@ priv fn compile_compute_specialized_with_cache(
     )?
     defer port_metal4.release(fd.handle())
     let no_link = port_metal4.StaticLinkingDescriptor.null()
-    let archives = cache.retain_archives()
-    defer release_archive_slice(archives.view_of())
-    if probe_compute_v4_archives(archives.view_of(), fd, no_link, prep.opts, lbl) is .Some(hit) {
-        return (hit, .ArchiveHit)
-    }
-    if metal_core.pipeline.is_archive_only_mode() {
-        fail .Unavailable { message: "compute pipeline ${prep.stage.entry} missed loaded MTL4 archives in archive-only mode" }
-    }
-    let pso = try {
-        port_metal4.ComputePipeline.new_v4(
-            compiler, [], port_metal4.PipelineSerializer.null(), fd, no_link, prep.opts, lbl,
-        )?
+    let (pso, meta) = try {
+        cache.probe_or_compile_compute_v4(.Some(prep.key), fd, no_link, prep.opts, lbl)?
     } catch {
-        e => fail err_from_metal(e)
+        e => fail err_from_core(e)
     }
-    (pso, .Compiled)
+    (pso, meta.outcome)
 }
 
 priv fn create_compute_with_opts(
@@ -548,7 +539,7 @@ priv fn create_compute_with_cache_and_opts(
     let lbl = non_empty_label(desc.label, "d3d12-cs")
     let opts = prep.opts
     if stage_needs_specialization(prep.stage.reflection) {
-        match (try compile_compute_specialized_with_cache(compiler, cache, prep, desc.spec, lbl)) {
+        match (try compile_compute_specialized_with_cache(cache, prep, desc.spec, lbl)) {
             .Ok((pso, outcome)) => return (finalize_compute(prep, pso), outcome, opts)
             .Err(e) => {
                 port_metal4.release(prep.stage.lib.handle())
@@ -643,9 +634,7 @@ pub fn ComputePipeline.create_with_disk_cache(
     let prep = build_prepared_compute(move slot_plan, rs_hash, desc, move stage, pso_key)?
     let (pso, outcome): (port_metal4.ComputePipeline, shader_types.CacheOutcomeKind) =
         if stage_needs_specialization(prep.stage.reflection) {
-            match (try with_stage_compile_gate_ex(stage_cache, warm_pso) {
-                try compile_compute_specialized_with_cache(compiler, cache, prep, desc.spec, lbl)
-            }) {
+            match (try compile_compute_specialized_with_cache(cache, prep, desc.spec, lbl)) {
                 .Ok(pair) => pair
                 .Err(e) => {
                     port_metal4.release(prep.stage.lib.handle())
@@ -689,6 +678,7 @@ pub fn ComputePipeline.clone_retained(p: ComputePipeline) -> ComputePipeline nee
         slot_plan: p.slot_plan.clone()
         reflection: p.reflection.clone()
         cache_key: p.cache_key
+        support_icb: p.support_icb
     }
 }
 

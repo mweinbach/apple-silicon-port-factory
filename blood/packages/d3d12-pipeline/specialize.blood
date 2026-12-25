@@ -16,8 +16,8 @@ pub const PF_SPEC_NON_NULL_FC_NAME: str = native_dxil.PF_SPEC_NON_NULL_FC_NAME
 /// Canonical native DXIL proven null mask constant name (`MTLDataTypeULong`).
 pub const PF_SPEC_NULL_FC_NAME: str = native_dxil.PF_SPEC_NULL_FC_NAME
 
-/// `MTLDataTypeLong` (84) and `MTLDataTypeULong` (85) from `MTLDataType.h`.
-pub const DATA_TYPE_LONG: u32 = 84u32
+/// `MTLDataTypeLong` (81) and `MTLDataTypeULong` (85) from `MTLDataType.h`.
+pub const DATA_TYPE_LONG: u32 = port_metal4.DATA_TYPE_LONG
 pub const DATA_TYPE_ULONG: u32 = native_dxil.PF_SPEC_MASK_MTL_TYPE
 
 /// Stage discriminator tags used when mixing specialization masks into cache keys.
@@ -477,6 +477,11 @@ priv fn compute_opts_from_pipeline(p: ComputePipeline) -> port_metal4.ComputePip
         opts.max_total_threads_per_tg = total
         opts.tg_size_mult_exec_width = if (total % 32u32) == 0u32 { 1u32 } else { 0u32 }
     }
+    opts.support_icb = if p.support_icb {
+        port_metal4.ICB_SUPPORT_ENABLED
+    } else {
+        port_metal4.ICB_SUPPORT_DISABLED
+    }
     opts
 }
 
@@ -497,7 +502,11 @@ priv fn render_opts_from_pipeline(
         rasterization_enabled: if p.rasterization_enabled { 1u32 } else { 0u32 }
         max_vertex_amp: 1u32
         color_mapping_state: port_metal4.COLOR_MAPPING_IDENTITY
-        support_icb: port_metal4.ICB_SUPPORT_DISABLED
+        support_icb: if p.support_icb {
+            port_metal4.ICB_SUPPORT_ENABLED
+        } else {
+            port_metal4.ICB_SUPPORT_DISABLED
+        }
         support_vs_binary_link: 0u32
         support_fs_binary_link: 0u32
     }
@@ -528,6 +537,11 @@ priv fn mesh_opts_from_pipeline(
         port_metal4.ALPHA_TO_COVERAGE_DISABLED
     }
     opts.payload_memory_length = p.payload_memory_length
+    opts.support_icb = if p.support_icb {
+        port_metal4.ICB_SUPPORT_ENABLED
+    } else {
+        port_metal4.ICB_SUPPORT_DISABLED
+    }
     opts.req_mesh_tg_x = p.mesh_threads[0]
     opts.req_mesh_tg_y = p.mesh_threads[1]
     opts.req_mesh_tg_z = p.mesh_threads[2]

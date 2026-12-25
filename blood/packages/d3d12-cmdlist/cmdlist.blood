@@ -1919,12 +1919,12 @@ pub fn CmdRuntime.ia_set_vertex_buffers(
             let v = views[i]
             if rt.cmdlists.slots[idx].value.state.vertex_buffers[slot_u64] != v {
                 rt.cmdlists.slots[idx].value.state.vertex_buffers[slot_u64] = v
-                let bit = (1u32 << (start_slot + i.to_u32())).to_u16()
+                let bit = 1u32 << (start_slot + i.to_u32())
                 rt.cmdlists.slots[idx].value.enc.dirty_vb_mask |= bit
                 if v.buffer_location != 0u64 {
                     rt.cmdlists.slots[idx].value.enc.nonzero_vb_mask |= bit
                 } else {
-                    rt.cmdlists.slots[idx].value.enc.nonzero_vb_mask &= 0xFFFFu16 ^ bit
+                    rt.cmdlists.slots[idx].value.enc.nonzero_vb_mask &= std.u32.MAX ^ bit
                 }
                 changed = true
             }
@@ -2208,8 +2208,8 @@ pub fn CmdRuntime.clear_state(
         rt.cmdlists.slots[idx].value.enc.mesh_pso_dirty = false
         rt.cmdlists.slots[idx].value.enc.mesh_arg_table_bound = false
         rt.cmdlists.slots[idx].value.enc.active_state_object_id = 0u64
-        rt.cmdlists.slots[idx].value.enc.dirty_vb_mask = 0u16
-        rt.cmdlists.slots[idx].value.enc.nonzero_vb_mask = 0u16
+        rt.cmdlists.slots[idx].value.enc.dirty_vb_mask = 0u32
+        rt.cmdlists.slots[idx].value.enc.nonzero_vb_mask = 0u32
     }
     finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
@@ -3688,16 +3688,16 @@ priv fn prepare_graphics_draw(
         arg_changed = true
     }
     if (dirty & DIRTY_GFX_VBS) != 0u32 {
-        let mask: u16 = cl.enc.dirty_vb_mask
+        let mask: u32 = cl.enc.dirty_vb_mask
         if (dirty & DIRTY_GFX_PSO) != 0u32 {
-            mask |= cl.enc.nonzero_vb_mask | (snap.vertex_slots_mask & 0xFFFFu32).to_u16()
+            mask |= cl.enc.nonzero_vb_mask | snap.vertex_slots_mask
         }
-        while mask != 0u16 {
-            let slot = std.u16.trailing_zeros(mask).to_u32()
-            mask &= mask - 1u16
+        while mask != 0u32 {
+            let slot = std.u32.trailing_zeros(mask)
+            mask &= mask - 1u32
             let vb = cl.state.vertex_buffers[slot.to_u64()]
             let wanted = (snap.vertex_slots_mask & (1u32 << slot)) != 0u32
-            if wanted || vb.buffer_location != 0u64 {
+            if wanted || (vb.buffer_location != 0u64 && slot < d3d12_pipeline.MAX_VERTEX_SLOTS) {
                 try {
                     d3d12_pipeline.bind_vertex_buffer_stride(tbl, slot, vb.buffer_location, vb.stride_in_bytes.to_u64())?
                 } catch {
@@ -3707,7 +3707,7 @@ priv fn prepare_graphics_draw(
                 arg_changed = true
             }
         }
-        cl.enc.dirty_vb_mask = 0u16
+        cl.enc.dirty_vb_mask = 0u32
     }
     if arg_changed || !cl.enc.gfx_arg_table_bound {
         re.set_arg_table(tbl, port_metal4.RENDER_STAGE_VERTEX | port_metal4.RENDER_STAGE_FRAGMENT)
@@ -4554,6 +4554,8 @@ pub fn CmdRuntime.finish_ext_render_encoder(
         if dirty_state {
             cl.state.dirty |= DIRTY_GFX_ALL
             cl.enc.gfx_arg_table_bound = false
+            cl.enc.mesh_arg_table_bound = false
+            cl.enc.mesh_pso_dirty = cl.enc.active_mesh_pso.is_some()
         }
         cl.enc.enc_written_stages |= STAGE_MASK_RENDER
     }
@@ -4882,6 +4884,182 @@ priv fn apply_mesh_render_state(
     .Some(re)
 }
 
+/// Flush mesh pipeline, descriptor-heap, root-argument, viewport, and scissor
+/// state into the active render encoder for an external extension mesh draw
+/// (e.g. GPU-indirect `DispatchMesh` or mesh ICB execution). Returns `.None`
+/// when predication or empty clipped scissors skip the draw. Pair with
+/// `finish_ext_render_encoder`.
+pub fn CmdRuntime.begin_ext_mesh_render_encoder(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    psos: d3d12_pipeline.PipelineStore,
+    cmd_id: CmdListId,
+) -> Option<(port_metal4.RenderEncoder, [u32; 3], [u32; 3], bool)> needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let cl = rt.take_cmdlist(cmd_id)?
+    let was_open = cl.status == .Open
+    let out_res: Result<Option<(port_metal4.RenderEncoder, [u32; 3], [u32; 3], bool)>, CmdError> = try {
+        require_open(cl)?
+        require_direct(cl, "begin_ext_mesh_render_encoder")?
+        let _ = rt.ensure_device(dev)?
+        if cl.state.predication.cpu_skip {
+            .None
+        } else {
+            let .Some(pid) = cl.enc.active_mesh_pso else {
+                fail .InvalidCall { message: "no mesh PSO bound" }
+            }
+            let s = fetch_mesh_pso_snapshot(psos, pid)?
+            match apply_mesh_render_state(
+                mut rt.scratch, dev, mut cl, s.pso, s.dss, .Some(s.raster),
+                s.sample_count, s.has_amplification, s.object_tg_mem_len, false,
+            )? {
+                .None => .None
+                .Some(re) => .Some((
+                    re,
+                    if s.has_amplification { s.object_threads } else { [1u32, 1u32, 1u32] },
+                    s.mesh_threads,
+                    s.has_amplification,
+                ))
+            }
+        }
+    }
+    match out_res {
+        .Ok(v) => {
+            if v.is_some() {
+                cl.enc.has_unreplayable_ext = true
+            }
+            rt.cmdlists.put_back(cmd_id.index(), move cl)
+            v
+        }
+        .Err(e) => {
+            if was_open {
+                if is_non_fatal_unsupported(e) {
+                    record_non_fatal_unsupported(mut cl, e.message())
+                } else {
+                    record_error(mut cl, e)
+                }
+            }
+            let out = e.duplicate()
+            rt.cmdlists.put_back(cmd_id.index(), move cl)
+            fail out
+        }
+    }
+}
+
+priv fn copy_root_binding_snapshot(
+    rb: d3d12_pipeline.RootBindingState,
+    uploaded_va: u64,
+) -> (Option<d3d12_pipeline.SlotPlan>, Vec<u8>, u64) {
+    let .Some(plan) = rb.slot_plan else { return (.None, [], 0u64) }
+    let img = rb.image()
+    let args: Vec<u8> = Vec.with_capacity(img.len())
+    for i in 0u64..img.len() { args.push(img[i]) }
+    let va = if rb.dirty { 0u64 } else { uploaded_va }
+    (.Some(plan.clone()), move args, va)
+}
+
+/// Snapshot the currently bound pipeline, `support_icb` flags, graphics/compute
+/// `RootBindingState` + `SlotPlan`, descriptor-heap VAs, IA vertex/index buffers,
+/// and predication state of an open command list for GPU-encoded `ExecuteIndirect`.
+pub fn CmdRuntime.snapshot_indirect_bindings(
+    rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    psos: d3d12_pipeline.PipelineStore,
+    cmd_id: CmdListId,
+) -> IndirectBindingSnapshot fails { CmdError } {
+    rt.require_alive()?
+    let cl = rt.cmdlists.get_view(cmd_id.index(), cmd_id.generation(), "CmdListId")?
+    require_open(cl)?
+    let (gfx_plan, gfx_args, gfx_va) = copy_root_binding_snapshot(cl.state.graphics_root, cl.state.graphics_root_va)
+    let (cs_plan, cs_args, cs_va) = copy_root_binding_snapshot(cl.state.compute_root, cl.state.compute_root_va)
+
+    let gfx_icb = false
+    let has_fs = false
+    let vb_slots_mask = 0u32
+    let cs_icb = false
+    let cs_tg: [u32; 3] = [0u32, 0u32, 0u32]
+    match cl.state.active_pso {
+        .Graphics(gid) => {
+            if psos.with_graphics_pso(gid, { p => (p.support_icb, p.ps_entry.is_some() || p.ps_library.is_some(), p.vertex_slots_mask) }) is .Some((si, fs, vm)) {
+                gfx_icb = si
+                has_fs = fs
+                vb_slots_mask = vm
+            }
+        }
+        .Compute(cid) => {
+            if psos.with_compute_pso(cid, { p => (p.support_icb, p.threadgroup_size) }) is .Some((si, tg)) {
+                cs_icb = si
+                cs_tg = tg
+            }
+        }
+        .None => {}
+    }
+
+    let mesh_icb = false
+    let mesh_fs = false
+    let has_amp = false
+    let obj_tg: [u32; 3] = [1u32, 1u32, 1u32]
+    let mesh_tg: [u32; 3] = [1u32, 1u32, 1u32]
+    if cl.enc.active_mesh_pso is .Some(mid) {
+        if psos.with_mesh_pso(mid, { p => (p.support_icb, p.ps_entry.is_some() || p.ps_library.is_some(), p.has_amplification, p.object_threads, p.mesh_threads) }) is .Some((si, fs, amp, ot, mt)) {
+            mesh_icb = si
+            mesh_fs = fs
+            has_amp = amp
+            obj_tg = ot
+            mesh_tg = mt
+        }
+    }
+
+    let support_icb = if cl.enc.active_mesh_pso.is_some() {
+        mesh_icb
+    } else {
+        match cl.state.active_pso {
+            .Graphics(_) => gfx_icb
+            .Compute(_) => cs_icb
+            .None => false
+        }
+    }
+
+    let pred = cl.state.predication
+    let pred_va: u64 = if !pred.cpu_skip && pred.buffer is .Some(rid) {
+        if (try dev.get_resource(rid)) is .Ok(r) && !r.is_cpu_accessible() {
+            (try checked_add_u64(r.gpu_virtual_address(), pred.aligned_offset, "predication VA")).ok() ?? 0u64
+        } else {
+            0u64
+        }
+    } else {
+        0u64
+    }
+
+    IndirectBindingSnapshot {
+        active_pso: cl.state.active_pso
+        active_mesh_pso: cl.enc.active_mesh_pso
+        support_icb
+        graphics_support_icb: gfx_icb
+        compute_support_icb: cs_icb
+        mesh_support_icb: mesh_icb
+        graphics_slot_plan: move gfx_plan
+        graphics_root_args: move gfx_args
+        graphics_root_va: gfx_va
+        compute_slot_plan: move cs_plan
+        compute_root_args: move cs_args
+        compute_root_va: cs_va
+        cbv_srv_uav_heap_va: cl.state.cbv_srv_uav_heap_va
+        sampler_heap_va: cl.state.sampler_heap_va
+        has_fragment_shader: has_fs
+        mesh_has_fragment_shader: mesh_fs
+        has_amplification: has_amp
+        object_threads: obj_tg
+        mesh_threads: mesh_tg
+        compute_threadgroup_size: cs_tg
+        topology: cl.state.topology
+        vertex_slots_mask: vb_slots_mask
+        vertex_buffers: cl.state.vertex_buffers.clone()
+        index_buffer: if cl.state.has_index_buffer { .Some(cl.state.index_buffer) } else { .None }
+        predication: pred
+        predication_va: pred_va
+    }
+}
+
 /// Live `ID3D12GraphicsCommandList6::DispatchMesh(x, y, z)` using the currently
 /// bound `MeshPsoId`.
 pub fn CmdRuntime.dispatch_mesh_live(
@@ -5133,6 +5311,22 @@ pub fn CmdRuntime.dispatch_rays_live(
     desc: port_metal4.DispatchRaysDesc,
     keep: [port_metal4.MtlHandle],
 ) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    rt.dispatch_rays_live_with_sbt(dev, cmd_id, pso, arg_table, desc, 0u64, keep)?
+}
+
+/// Same as `dispatch_rays_live`, additionally binding a non-zero `sbt_va`
+/// directly at `buffer(3)` so concurrent multi-queue dispatches of the same
+/// `StateObject` do not share or serialize on a single per-object SBT slot buffer.
+pub fn CmdRuntime.dispatch_rays_live_with_sbt(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: CmdListId,
+    pso: port_metal4.ComputePipeline,
+    arg_table: port_metal4.ArgumentTable,
+    desc: port_metal4.DispatchRaysDesc,
+    sbt_va: u64,
+    keep: [port_metal4.MtlHandle],
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
     let cl = rt.take_cmdlist(cmd_id)?
     let was_open = cl.status == .Open
     let res = try {
@@ -5163,6 +5357,9 @@ pub fn CmdRuntime.dispatch_rays_live(
             } else {
                 retain_aux_once(mut cl, arg_table.handle())
                 arg_table
+            }
+            if sbt_va != 0u64 {
+                tbl.set_address(sbt_va, 3u32)
             }
             retain_aux_once(mut cl, pso.handle())
             for i in 0u64..keep.len() {

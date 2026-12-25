@@ -318,6 +318,7 @@ pub struct GraphicsPipeline {
     pub vs_reflection: Option<shader_types.ShaderReflection>
     pub ps_reflection: Option<shader_types.ShaderReflection>
     pub cache_key: shader_types.Hash128
+    pub support_icb: bool = false
     /// Optional geometry-shader object/mesh emulation state (`VS+GS[+PS]`).
     pub gs_emu: Option<GeometryEmulation> = .None
     /// Optional tessellation object/mesh emulation state (`VS+HS+DS[+GS][+PS]`).
@@ -1014,6 +1015,7 @@ priv fn finalize_graphics(
         vs_reflection: prep.vs_stage.reflection.clone()
         ps_reflection
         cache_key: prep.key
+        support_icb: prep.opts.support_icb == port_metal4.ICB_SUPPORT_ENABLED
     }
 }
 
@@ -1053,7 +1055,6 @@ priv fn build_graphics_fn_descs(
 }
 
 priv fn compile_graphics_specialized_with_cache(
-    compiler: port_metal4.Compiler,
     cache: metal_core.pipeline.PipelineCache,
     prep: PreparedGraphics,
     vs_masks: StageSpecMasks,
@@ -1070,28 +1071,16 @@ priv fn compile_graphics_specialized_with_cache(
     }
     let layouts_v3 = convert_layouts_v2_to_v3(prep.input_layout.layouts.view_of())
     let no_link = port_metal4.StageLinkingV4.none()
-    let archives = cache.retain_archives()
-    defer release_archive_slice(archives.view_of())
-    if probe_render_v4_archives(
-        archives.view_of(), vs_fd, fs_fd, no_link,
-        prep.input_layout.attributes.view_of(), layouts_v3.view_of(), prep.colors.view_of(),
-        prep.opts, lbl,
-    ) is .Some(hit) {
-        return (hit, .ArchiveHit)
-    }
-    if metal_core.pipeline.is_archive_only_mode() {
-        fail .Unavailable { message: "render pipeline ${prep.vs_stage.entry} missed loaded MTL4 archives in archive-only mode" }
-    }
-    let pso = try {
-        port_metal4.RenderPipeline.new_v4(
-            compiler, [], port_metal4.PipelineSerializer.null(), vs_fd, fs_fd, no_link,
+    let (pso, meta) = try {
+        cache.probe_or_compile_render_v4(
+            .Some(prep.key), vs_fd, fs_fd, no_link,
             prep.input_layout.attributes.view_of(), layouts_v3.view_of(), prep.colors.view_of(),
             prep.opts, lbl,
         )?
     } catch {
-        e => fail err_from_metal(e)
+        e => fail err_from_core(e)
     }
-    (pso, .Compiled)
+    (pso, meta.outcome)
 }
 
 priv fn create_graphics_with_dss_and_opts(
@@ -1240,7 +1229,7 @@ priv fn create_graphics_with_cache_and_opts(
     let colors = prep.colors.clone()
     if graphics_needs_specialization(prep) {
         let (pso, outcome) = match (try compile_graphics_specialized_with_cache(
-            compiler, cache, prep, desc.vs_spec, desc.ps_spec, lbl,
+            cache, prep, desc.vs_spec, desc.ps_spec, lbl,
         )) {
             .Ok(pair) => pair
             .Err(e) => {
@@ -1356,11 +1345,9 @@ pub fn GraphicsPipeline.create_with_disk_cache(
     let lbl = non_empty_label(desc.label, "d3d12-gfx")
     let (pso, outcome): (port_metal4.RenderPipeline, shader_types.CacheOutcomeKind) =
         if graphics_needs_specialization(prep) {
-            match (try with_stage_compile_gate_ex(stage_cache, warm_pso) {
-                try compile_graphics_specialized_with_cache(
-                    compiler, cache, prep, desc.vs_spec, desc.ps_spec, lbl,
-                )
-            }) {
+            match (try compile_graphics_specialized_with_cache(
+                cache, prep, desc.vs_spec, desc.ps_spec, lbl,
+            )) {
                 .Ok(pair) => pair
                 .Err(e) => {
                     release_prepared_graphics_libs(prep)
@@ -1428,6 +1415,7 @@ pub fn GraphicsPipeline.clone_retained(p: GraphicsPipeline) -> GraphicsPipeline 
         vs_reflection: p.vs_reflection.clone()
         ps_reflection: p.ps_reflection.clone()
         cache_key: p.cache_key
+        support_icb: p.support_icb
         gs_emu: match p.gs_emu {
             .Some(e) => .Some(e.clone_retained())
             .None => .None

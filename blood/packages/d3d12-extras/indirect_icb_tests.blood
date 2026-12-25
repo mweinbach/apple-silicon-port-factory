@@ -1112,10 +1112,20 @@ fragment float4 fs_ms_ind(VOut in [[stage_in]]) { return in.c; }
             rt.set_pipeline_state_mesh(cmd, mpso)?
         } catch { e => fail err_from_cmd(e) }
 
-        // Part B: DEFAULT-heap / GPU-count DispatchMesh on CmdRuntime reports exact missing helper.
+        // Part B: DEFAULT-heap / GPU-count DispatchMesh on CmdRuntime succeeds via
+        // `begin_ext_mesh_render_encoder` (single-arg native & multi-arg GPU ICB + snapshot).
         let mbind = IcbBindingSnapshot.for_mesh(true, .None, [1u32, 1u32, 1u32], .Some(plan), [])
-        assert icb_is_bridge(try execute_indirect(mut rt, dev, psos, cmd, sig_mesh_single, 1u32, ms_def, 0u64, .None), BRIDGE_CMDLIST_DRAW_MESH_INDIRECT)
-        assert icb_is_bridge(try execute_indirect_gpu_icb(mut icb_pool, mut rt, dev, psos, cmd, sig_mesh_multi, 2u32, margs_def, 0u64, .None, mbind), BRIDGE_CMDLIST_DRAW_MESH_INDIRECT)
+        let rep_def_single = execute_indirect(mut rt, dev, psos, cmd, sig_mesh_single, 1u32, ms_def, 0u64, .None)?
+        assert rep_def_single.used_native_indirect && rep_def_single.commands_executed == 1u32
+        let rep_def_cnt = execute_indirect(
+            mut rt, dev, psos, cmd, sig_mesh_single, 1u32, ms_def, 0u64,
+            .Some(IndirectCountBuffer { resource: mcnt_def, byte_offset: 0u64 }),
+        )?
+        assert rep_def_cnt.used_native_indirect && rep_def_cnt.commands_executed == 1u32
+        let rep_def_icb = execute_indirect_gpu_icb(
+            mut icb_pool, mut rt, dev, psos, cmd, sig_mesh_multi, 2u32, margs_def, 0u64, .None, mbind,
+        )?
+        assert rep_def_icb.used_native_indirect && rep_def_icb.commands_executed == 2u32
 
         let rep = execute_indirect(
             mut rt, dev, psos, cmd, sig_mesh_multi, 3u32, margs_up, 0u64,
@@ -1209,5 +1219,109 @@ fragment float4 fs_ms_ind(VOut in [[stage_in]]) { return in.c; }
         try { mq.commit_sync([mcb])? } catch { e => fail err_from_metal(e) }
         try { rtex.get_bytes(mut raw_px, 16u64, 0u64, 0u32, 0u32, 0u32, 4u32, 4u32, 1u32, 0u32, 0u32)? } catch { e => fail err_from_metal(e) }
         assert raw_px[0] == 0u8 && raw_px[1] == 255u8 && raw_px[2] == 0u8 && icb_near_u8(raw_px[3], 64u8, 1u8)
+    }
+}
+
+test "live metal4 execute_indirect_cmd_with_icb snapshot dispatch mesh and native default readback" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, psos, rt) = icb_open_ctx()?
+        let icb_pool = IndirectIcbPool.new()
+        defer { icb_pool.destroy(); rt.destroy(); psos.destroy(); dev.destroy() }
+        let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+        if !mtl.supports_metal4() { return }
+        if (try dev.shader_validation()).ok() ?? true { return }
+
+        let rs_desc = dxbc_core.RootSignatureDesc {
+            version: .V1_0, flags: 0u32, static_samplers: []
+            parameters: [
+                dxbc_core.RootParameter {
+                    visibility: d3d12_pipeline.VISIBILITY_ALL
+                    kind: .Constants { shader_register: 0u32, register_space: 0u32, num_32bit_values: 4u32 }
+                }
+            ]
+        }
+        let rs_id = try { psos.create_root_signature(rs_desc)? } catch { e => fail err_from_pipeline(e) }
+        let msrc = "#include <metal_stdlib>\nusing namespace metal;\nstruct Root { float r; float g; float b; uint idx; };\nstruct VOut { float4 pos [[position]]; float4 c; };\nusing TriMesh = metal::mesh<VOut, void, 3, 1, metal::topology::triangle>;\n[[mesh]] void ms_s(constant Root &root [[buffer(2)]], TriMesh m, uint tid [[thread_position_in_threadgroup]]) {\n    if (tid == 0u) { m.set_primitive_count(1u); float4 col = float4(root.r, root.g, root.b, float(root.idx + 1u) * 0.25f);\n        m.set_vertex(0u, { float4(-1,-1,0,1), col }); m.set_vertex(1u, { float4(3,-1,0,1), col }); m.set_vertex(2u, { float4(-1,3,0,1), col });\n        m.set_index(0u, 0u); m.set_index(1u, 1u); m.set_index(2u, 2u); }\n}\nfragment float4 fs_s(VOut in [[stage_in]]) { return in.c; }\n"
+        let mrast = d3d12_pipeline.RasterizerDesc.default()
+        mrast.cull_mode = 1u32
+        let mpso = try {
+            psos.create_mesh_pso(d3d12_pipeline.MeshPipelineDesc {
+                mesh: .Msl { source: msrc.clone(), entry: "ms_s" }
+                pixel: .Some(.Msl { source: msrc, entry: "fs_s" })
+                root_signature: .Some(rs_desc)
+                mesh_threads: [1u32, 1u32, 1u32]
+                rtv_formats: [28u32]
+                rasterizer: mrast
+                support_icb: true
+            })?
+        } catch { e => fail err_from_pipeline(e) }
+        let sig_multi = CommandSignature.create_with_store(psos, CommandSignatureDesc {
+            byte_stride: 20u32
+            arguments: [
+                IndirectArgumentDesc.of(.Constant { root_parameter_index: 0u32, dest_offset_in_32bit_values: 0u32, num_32bit_values: 2u32 }),
+                IndirectArgumentDesc.of(.DispatchMesh),
+            ]
+        }, .Some(rs_id))?
+        let sig_single = CommandSignature.validate(CommandSignatureDesc {
+            byte_stride: 12u32
+            arguments: [IndirectArgumentDesc.of(.DispatchMesh)]
+        })?
+
+        // Single-arg DEFAULT-heap mesh draw writes (1, 0, 1, 0.5) via root constants; then
+        // multi-arg `execute_indirect_cmd_with_icb` patches r=0, g=1 preserving b=1, idx=1 -> (0, 1, 1, 0.5).
+        let (ms_up, _) = icb_upload(mut dev, icb_u32s([1u32, 1u32, 1u32]).view_of(), "ms-s-up")?
+        let (ms_def, _) = icb_default(mut dev, 12u64, 0u32, d3d12_resources.STATE_COPY_DEST, "ms-s-def")?
+        let (mm_up, _) = icb_upload(mut dev, icb_u32s([
+            std.f32.to_bits(0.0f32), std.f32.to_bits(1.0f32), 1u32, 1u32, 1u32,
+            std.f32.to_bits(1.0f32), std.f32.to_bits(1.0f32), 1u32, 1u32, 1u32,
+        ]).view_of(), "ms-m-up")?
+        let (mm_def, _) = icb_default(mut dev, 40u64, 0u32, d3d12_resources.STATE_COPY_DEST, "ms-m-def")?
+        let (cnt1_up, _) = icb_upload(mut dev, icb_u32s([1u32]).view_of(), "ms-c1-up")?
+        let (cnt_def, _) = icb_default(mut dev, 4u64, 0u32, d3d12_resources.STATE_COPY_DEST, "ms-c1-def")?
+        let (rt_id, rtv_cpu, fp, total, rb) = icb_make_rtv(mut dev, "ms-snap-rt")?
+        let q = try { rt.create_command_queue(dev, d3d12_types.CommandQueueDesc.default(), "ms-snap-q")? } catch { e => fail err_from_cmd(e) }
+        let alloc = try { rt.create_command_allocator(dev, .Direct)? } catch { e => fail err_from_cmd(e) }
+        let cmd = try { rt.create_command_list(dev, .Direct, alloc, .None)? } catch { e => fail err_from_cmd(e) }
+
+        icb_copy_to_default(mut rt, mut dev, cmd, ms_def, ms_up, 12u64, d3d12_resources.STATE_INDIRECT_ARGUMENT)?
+        icb_copy_to_default(mut rt, mut dev, cmd, mm_def, mm_up, 40u64, d3d12_resources.STATE_INDIRECT_ARGUMENT)?
+        icb_copy_to_default(mut rt, mut dev, cmd, cnt_def, cnt1_up, 4u64, d3d12_resources.STATE_INDIRECT_ARGUMENT)?
+        try {
+            rt.om_set_render_targets(dev, cmd, [rtv_cpu], .None)?
+            rt.clear_render_target_view(dev, cmd, rtv_cpu, [0.0f32, 0.0f32, 0.0f32, 1.0f32], [])?
+            rt.rs_set_viewports(cmd, [d3d12_types.Viewport { x: 0.0f32, y: 0.0f32, w: 4.0f32, h: 4.0f32, min_depth: 0.0f32, max_depth: 1.0f32 }])?
+            rt.rs_set_scissor_rects(cmd, [d3d12_types.Rect { left: 0, top: 0, right: 4, bottom: 4 }])?
+            rt.set_graphics_root_signature(psos, cmd, rs_id)?
+            rt.set_graphics_root_32bit_constants(cmd, 0u32, [
+                std.f32.to_bits(1.0f32), std.f32.to_bits(0.0f32), std.f32.to_bits(1.0f32), 1u32,
+            ], 0u32)?
+            rt.set_pipeline_state_mesh(cmd, mpso)?
+        } catch { e => fail err_from_cmd(e) }
+
+        // 1. Single-arg DEFAULT-heap DispatchMesh with GPU count=1 -> magenta (255, 0, 255, 128).
+        let r1 = execute_indirect(
+            mut rt, dev, psos, cmd, sig_single, 1u32, ms_def, 0u64,
+            .Some(IndirectCountBuffer { resource: cnt_def, byte_offset: 0u64 }),
+        )?
+        assert r1.used_native_indirect && r1.commands_executed == 1u32
+        // 2. Multi-arg `execute_indirect_cmd_with_icb` (count=1 clamps cmd 1) -> cyan (0, 255, 255, 128).
+        let r2 = execute_indirect_cmd_with_icb(
+            mut icb_pool, mut rt, dev, psos, cmd, sig_multi, 2u32, mm_def, 0u64,
+            .Some(IndirectCountBuffer { resource: cnt_def, byte_offset: 0u64 }),
+        )?
+        assert r2.used_native_indirect && r2.commands_executed == 2u32
+        assert icb_pool.stats().total_dispatches == 1u64
+
+        try {
+            rt.resource_barrier(mut dev, cmd, [d3d12_cmdlist.ResourceBarrier.transition_all(rt_id, d3d12_resources.STATE_RENDER_TARGET, d3d12_resources.STATE_COPY_SOURCE)])?
+            rt.copy_texture_region(dev, cmd, d3d12_cmdlist.TextureCopyLocation.footprint(rb, fp), 0u32, 0u32, 0u32, d3d12_cmdlist.TextureCopyLocation.subresource(rt_id, 0u32), .None)?
+        } catch { e => fail err_from_cmd(e) }
+        icb_submit_and_wait(mut rt, mut dev, q, cmd)?
+        let px = make_zero_vec(total)
+        try { dev.read_buffer(rb, 0u64, mut px)? } catch { e => fail err_from_resource(e) }
+        let p = icb_rgba(px.view_of(), fp.row_pitch, 1u32, 1u32)
+        assert p.0 == 0u8 && p.1 == 255u8 && p.2 == 255u8 && icb_near_u8(p.3, 128u8, 1u8)
     }
 }

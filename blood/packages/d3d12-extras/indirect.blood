@@ -761,11 +761,13 @@ fn check_terminal_and_cmdlist(
 /// Uses CPU-side expansion when `argument_buffer` (and optional `count_buffer`)
 /// are CPU-accessible (supporting `Draw`, `DrawIndexed`, `Dispatch`, and
 /// `DispatchMesh`, including multi-arg root/IA updates). Single-argument
-/// `DEFAULT`-heap (`!is_cpu_accessible()`) `Draw`, `DrawIndexed`, and `Dispatch`
-/// signatures execute natively via `port_metal4` GPU-indirect encoders (with GPU
-/// count clamping when `count_buffer` is on `DEFAULT` heap). For multi-argument
-/// `DEFAULT`-heap / GPU-count execution via a pooled `MTLIndirectCommandBuffer`,
-/// call `execute_indirect_with_icb` / `execute_indirect_gpu_icb`.
+/// Single-argument `DEFAULT`-heap (`!is_cpu_accessible()`) `Draw`,
+/// `DrawIndexed`, `Dispatch`, and `DispatchMesh` signatures execute natively
+/// via `port_metal4` GPU-indirect encoders (with GPU count clamping when
+/// `count_buffer` is on `DEFAULT` heap). For multi-argument `DEFAULT`-heap /
+/// GPU-count execution via a pooled `MTLIndirectCommandBuffer`, call
+/// `execute_indirect_cmd_with_icb`, `execute_indirect_with_icb`, or
+/// `execute_indirect_gpu_icb`.
 pub fn execute_indirect(
     mut rt: d3d12_cmdlist.CmdRuntime,
     dev: d3d12_resources.D3d12Device,
@@ -900,6 +902,25 @@ pub fn execute_indirect(
                 try { rt.finish_ext_render_encoder(cmd_id, [arg_handle], false)? } catch { e => fail err_from_cmd(e) }
                 rep
             }
+            .DispatchMesh => {
+                let prep_opt = try { rt.begin_ext_mesh_render_encoder(dev, psos, cmd_id)? } catch { e => fail err_from_cmd(e) }
+                let .Some((re, obj_arr, mesh_arr, _has_amp)) = prep_opt else {
+                    return IndirectExecutionReport {
+                        commands_requested: effective_count
+                        commands_executed: 0u32
+                        commands_skipped_empty: effective_count
+                        terminal: .DispatchMesh
+                        used_native_indirect: true
+                    }
+                }
+                let obj_tg = port_metal4.Size3 { x: obj_arr[0], y: obj_arr[1], z: obj_arr[2] }
+                let mesh_tg = port_metal4.Size3 { x: mesh_arr[0], y: mesh_arr[1], z: mesh_arr[2] }
+                let rep = execute_dispatch_mesh_indirect_on_render_encoder(
+                    dev, re, sig, effective_count, argument_buffer, argument_buffer_offset, obj_tg, mesh_tg,
+                )?
+                try { rt.finish_ext_render_encoder(cmd_id, [arg_handle], false)? } catch { e => fail err_from_cmd(e) }
+                rep
+            }
             _ => fail .UnsupportedBridge(cmdlist_missing_indirect_selector(sig.terminal))
         }
     }
@@ -966,16 +987,13 @@ pub fn execute_indirect_with_count_buffer(
             argument_buffer, argument_buffer_offset, .Some(count_buffer),
         )?
     }
-    if sig.terminal == .DispatchMesh {
-        fail .UnsupportedBridge(BRIDGE_CMDLIST_DRAW_MESH_INDIRECT)
-    }
     if sig.modifies_root_args || sig.arguments.len() != 1u64 {
         fail .UnsupportedBridge(cmdlist_missing_indirect_selector(sig.terminal))
     }
     let copy_bytes: u64 = match sig.terminal {
         .Draw => DRAW_ARGUMENTS_SIZE.to_u64()
         .DrawIndexed => DRAW_INDEXED_ARGUMENTS_SIZE.to_u64()
-        .Dispatch => DISPATCH_ARGUMENTS_SIZE.to_u64()
+        .Dispatch | .DispatchMesh => DISPATCH_ARGUMENTS_SIZE.to_u64()
         _ => fail .UnsupportedBridge(cmdlist_missing_indirect_selector(sig.terminal))
     }
     let span = checked_mul_u64(max_command_count.to_u64(), sig.byte_stride.to_u64(), "ExecuteIndirect GPU-count span")?
@@ -1054,6 +1072,25 @@ pub fn execute_indirect_with_count_buffer(
                 draw_indexed_primitives_indirect(
                     pd.encoder, pd.primitive_type, pd.index_type, pd.index_gpu_addr, pd.index_len, va,
                 )?
+            }
+            try { rt.finish_ext_render_encoder(cmd_id, [arg_handle, cnt_handle], false)? } catch { e => fail err_from_cmd(e) }
+        }
+        .DispatchMesh => {
+            let prep_opt = try { rt.begin_ext_mesh_render_encoder(dev, psos, cmd_id)? } catch { e => fail err_from_cmd(e) }
+            let .Some((re, obj_arr, mesh_arr, _has_amp)) = prep_opt else {
+                return IndirectExecutionReport {
+                    commands_requested: max_command_count
+                    commands_executed: 0u32
+                    commands_skipped_empty: max_command_count
+                    terminal: .DispatchMesh
+                    used_native_indirect: true
+                }
+            }
+            let obj_tg = port_metal4.Size3 { x: obj_arr[0], y: obj_arr[1], z: obj_arr[2] }
+            let mesh_tg = port_metal4.Size3 { x: mesh_arr[0], y: mesh_arr[1], z: mesh_arr[2] }
+            for i in 0u32..max_command_count {
+                let va = checked_add_u64(clamped_va, i.to_u64() * copy_bytes, "clamped dispatch mesh VA")?
+                draw_mesh_threadgroups_indirect(re, va, obj_tg, mesh_tg)?
             }
             try { rt.finish_ext_render_encoder(cmd_id, [arg_handle, cnt_handle], false)? } catch { e => fail err_from_cmd(e) }
         }
