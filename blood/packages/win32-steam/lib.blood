@@ -57,6 +57,8 @@ pub const K_ESTEAM_API_INIT_RESULT_VERSION_MISMATCH: i32 = 3
 
 /// `CCallbackBase::k_ECallbackFlagsRegistered`.
 pub const K_E_CALLBACK_FLAGS_REGISTERED: u8 = 0x01
+/// `SteamAPICallCompleted_t::k_iCallback`.
+pub const K_I_CALLBACK_STEAM_API_CALL_COMPLETED: i32 = 703
 /// `k_HAuthTicketInvalid`.
 pub const K_H_AUTH_TICKET_INVALID: u32 = 0
 /// Fixed byte length of `SteamErrMsg` (`char[1024]`).
@@ -66,6 +68,18 @@ pub const STEAM_ERR_MSG_CAP: u64 = 1024
 pub const CALLBACK_OFF_FLAGS: u64 = 8
 /// Win64 `CCallbackBase` offset of `int32_t m_iCallback`.
 pub const CALLBACK_OFF_ID: u64 = 12
+/// MSVC Win64 `CCallbackBase` vtable slot `0` (`Run(void*, bool, SteamAPICall_t)`).
+pub const CALLBACK_VTBL_SLOT_RUN_CALL_RESULT: u64 = 0
+/// MSVC Win64 `CCallbackBase` vtable slot `1` (`Run(void*)`).
+pub const CALLBACK_VTBL_SLOT_RUN_BROADCAST: u64 = 1
+/// MSVC Win64 `CCallbackBase` vtable slot `2` (`GetCallbackSizeBytes()`).
+pub const CALLBACK_VTBL_SLOT_GET_SIZE: u64 = 2
+
+/// Byte size of `SteamAPICallCompleted_t` (`u64 m_hAsyncCall, i32 m_iCallback, u32 m_cubParam`).
+pub const STEAM_API_CALL_COMPLETED_SIZE: u64 = 16
+pub const STEAM_API_CALL_COMPLETED_OFF_HANDLE: u64 = 0
+pub const STEAM_API_CALL_COMPLETED_OFF_CALLBACK: u64 = 8
+pub const STEAM_API_CALL_COMPLETED_OFF_CUB_PARAM: u64 = 12
 
 /// Win64 `CallbackMsg_t` total size in bytes (`i32 user, i32 cb, u8* param, i32 len, pad`).
 pub const CALLBACK_MSG_SIZE: u64 = 24
@@ -75,6 +89,7 @@ pub const CALLBACK_MSG_OFF_PARAM: u64 = 8
 pub const CALLBACK_MSG_OFF_LEN: u64 = 16
 
 priv const MAX_CALLBACK_PARAM_BYTES: u64 = 65_536
+priv const MAX_CALLBACKS_PER_PUMP: u64 = 4096
 priv const ERR_BUF_CAP: u64 = 512
 priv const REQUIRED_CLIENT_SYMS: u32 = SYM_CREATE_INTERFACE
     | SYM_CREATE_PIPE
@@ -92,6 +107,41 @@ pub service ContextInitHook default ContextInitHook.Noop {
 /// Default no-op `ContextInitHook` layer.
 pub layer ContextInitHook.Noop: ContextInitHook {
     fn invoke(_cb_va: u64, _ctx_va: u64) {}
+}
+
+/// Additive hook invoked by `SteamAPI_RunCallbacks` (via
+/// `dispatch_*_with_callbacks` or `SteamState.steam_api_run_callbacks_with_hook`)
+/// to dispatch drained `steamclient.dylib` callbacks into registered guest Win64
+/// `CCallbackBase` vtable methods:
+/// - `invoke_broadcast`: `vtbl[1]` (`Run(void *pvParam)`), Win64
+///   `(rcx = cb_va, rdx = param_va, r8 = 0, r9 = 0)`.
+/// - `invoke_call_result`: `vtbl[0]` (`Run(void *pvParam, bool bIOFailure,
+///   SteamAPICall_t hSteamAPICall)`), Win64
+///   `(rcx = cb_va, rdx = param_va, r8 = if io_failure { 1 } else { 0 }, r9 = api_call)`.
+///
+/// Defaults to `CallbackInvokeHook.Noop` so existing `dispatch_*` and
+/// `ContextInitHook` callers continue compiling without edits.
+pub service CallbackInvokeHook default CallbackInvokeHook.Noop {
+    fn invoke_broadcast(fn_va: u64, cb_va: u64, param_va: u64)
+    fn invoke_call_result(
+        fn_va: u64,
+        cb_va: u64,
+        param_va: u64,
+        io_failure: bool,
+        api_call: u64,
+    )
+}
+
+/// Default no-op `CallbackInvokeHook` layer.
+pub layer CallbackInvokeHook.Noop: CallbackInvokeHook {
+    fn invoke_broadcast(_fn_va: u64, _cb_va: u64, _param_va: u64) {}
+    fn invoke_call_result(
+        _fn_va: u64,
+        _cb_va: u64,
+        _param_va: u64,
+        _io_failure: bool,
+        _api_call: u64,
+    ) {}
 }
 
 /// Operating mode of a loaded native Steam library.
@@ -136,6 +186,15 @@ pub struct SteamState {
     priv call_results: Vec<RegisteredCallResult>
     priv scratch_va: u64
     priv scratch_len: u64
+    priv vtbl_va: u64
+    priv vtbl_len: u64
+    priv obj_slabs: Vec<GuestSlab>
+    priv objects: Vec<GuestSteamObject>
+    priv str_ring_va: u64
+    priv str_ring_len: u64
+    priv str_ring_next: u64
+    priv str_ring_dirty: bool
+    priv session_gen: u32
     priv destroyed: bool
 }
 
@@ -159,6 +218,15 @@ pub fn SteamState.new() -> SteamState {
         call_results: Vec.new()
         scratch_va: 0u64
         scratch_len: 0u64
+        vtbl_va: 0u64
+        vtbl_len: 0u64
+        obj_slabs: Vec.new()
+        objects: Vec.new()
+        str_ring_va: 0u64
+        str_ring_len: 0u64
+        str_ring_next: 0u64
+        str_ring_dirty: false
+        session_gen: 1u32
         destroyed: false
     }
 }
@@ -254,6 +322,9 @@ priv fn valid_guest_span(addr: u64, len: u64) -> bool {
 /// Lazily allocate a `PROT_RW` guest scratch page block:
 /// - `[0..16)`: NUL-terminated empty C string (`""`)
 /// - `[16..16 + MAX_CALLBACK_PARAM_BYTES)`: staged `CallbackMsg_t.m_pubParam` buffer
+/// - `[16 + MAX_CALLBACK_PARAM_BYTES..16 + 2 * MAX_CALLBACK_PARAM_BYTES)`: staged
+///   `SteamAPICall_t` result payload buffer (kept distinct from `m_pubParam` so
+///   broadcast listeners on `SteamAPICallCompleted_t` still observe intact bytes)
 priv fn ensure_scratch(mut st: SteamState) -> u64 needs { port_guest_mem.GuestMemSys } {
     if st.destroyed {
         return 0u64
@@ -263,7 +334,7 @@ priv fn ensure_scratch(mut st: SteamState) -> u64 needs { port_guest_mem.GuestMe
     }
     let ps = port_guest_mem.page_size()
     let page = if ps == 0u64 { 4096u64 } else { ps }
-    let need = 16u64 + MAX_CALLBACK_PARAM_BYTES
+    let need = 16u64 + (MAX_CALLBACK_PARAM_BYTES * 2u64)
     let aligned = (try port_bytes.align_up_u64(need, page)).ok() ?? need
     let base = (try port_guest_mem.vm_alloc(0u64, aligned, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
     if base == 0u64 {
@@ -282,6 +353,11 @@ priv fn empty_guest_cstr(mut st: SteamState) -> u64 needs { port_guest_mem.Guest
 priv fn callback_param_buf_va(mut st: SteamState) -> u64 needs { port_guest_mem.GuestMemSys } {
     let base = ensure_scratch(mut st)
     if base == 0u64 { 0u64 } else { base + 16u64 }
+}
+
+priv fn call_result_param_buf_va(mut st: SteamState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let base = ensure_scratch(mut st)
+    if base == 0u64 { 0u64 } else { base + 16u64 + MAX_CALLBACK_PARAM_BYTES }
 }
 
 priv fn write_steam_err_msg(dst_va: u64, msg: str) needs { port_guest_mem.GuestMemSys } {
@@ -400,6 +476,7 @@ pub fn SteamState.try_load_library(
         }
         return false
     }
+    st.steam_api_shutdown()
     st.close_loaded_library()
     st.lib_handle = encode_lib_handle(raw)
     st.sym_flags = flags
@@ -477,6 +554,26 @@ pub fn SteamState.destroy(
     }
     st.scratch_va = 0u64
     st.scratch_len = 0u64
+    if st.vtbl_va != 0u64 && st.vtbl_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(st.vtbl_va, st.vtbl_len)).is_ok()
+    }
+    st.vtbl_va = 0u64
+    st.vtbl_len = 0u64
+    for i in 0u64..st.obj_slabs.len() {
+        let slab = st.obj_slabs[i]
+        if slab.base != 0u64 && slab.len != 0u64 {
+            let _ = (try port_guest_mem.vm_free(slab.base, slab.len)).is_ok()
+        }
+    }
+    st.obj_slabs.clear()
+    st.objects.clear()
+    if st.str_ring_va != 0u64 && st.str_ring_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(st.str_ring_va, st.str_ring_len)).is_ok()
+    }
+    st.str_ring_va = 0u64
+    st.str_ring_len = 0u64
+    st.str_ring_next = 0u64
+    st.str_ring_dirty = false
     st.destroyed = true
 }
 
@@ -586,8 +683,12 @@ pub fn SteamState.steam_api_shutdown(mut st: SteamState) needs { SteamBridgeSys 
             .SteamApiDylib => {
                 SteamBridgeSys.api_shutdown(raw)
             }
-            .None => {}
+            .None => {
+                SteamBridgeSys.release_session_interfaces(raw)
+            }
         }
+    } else if raw != 0u64 {
+        SteamBridgeSys.release_session_interfaces(raw)
     }
     st.initialized = false
     st.mode = .None
@@ -596,6 +697,12 @@ pub fn SteamState.steam_api_shutdown(mut st: SteamState) needs { SteamBridgeSys 
     st.manual_dispatch = false
     st.callbacks.clear()
     st.call_results.clear()
+    st.objects.clear()
+    st.str_ring_next = 0u64
+    st.str_ring_dirty = true
+    if st.session_gen < std.u32.MAX {
+        st.session_gen += 1u32
+    }
     if st.ctx_init_counter < std.u64.MAX {
         st.ctx_init_counter += 1u64
     }
@@ -623,8 +730,11 @@ pub fn SteamState.steam_api_is_steam_running(st: SteamState) -> u8 needs { Steam
     }
 }
 
-/// `SteamAPI_RunCallbacks()` — pumps native callbacks in `libsteam_api.dylib`
-/// mode; safe no-op when uninitialized.
+/// `SteamAPI_RunCallbacks()` — legacy signature that pumps native callbacks in
+/// `libsteam_api.dylib` mode without requiring `GuestMemSys` or
+/// `CallbackInvokeHook`. For full `steamclient.dylib` callback pumping into
+/// guest `CCallbackBase` vtables, call `steam_api_run_callbacks_with_hook()` or
+/// `dispatch_*_with_callbacks(...)`.
 pub fn SteamState.steam_api_run_callbacks(st: SteamState) needs { SteamBridgeSys } {
     if !st.is_initialized() {
         return
@@ -635,6 +745,188 @@ pub fn SteamState.steam_api_run_callbacks(st: SteamState) needs { SteamBridgeSys
     }
     if st.mode is .SteamApiDylib {
         SteamBridgeSys.api_run_callbacks(raw)
+    }
+}
+
+priv fn has_any_callback_registration(st: SteamState, cb_va: u64) -> bool {
+    for i in 0u64..st.callbacks.len() {
+        if st.callbacks[i].ptr_va == cb_va {
+            return true
+        }
+    }
+    for i in 0u64..st.call_results.len() {
+        if st.call_results[i].ptr_va == cb_va {
+            return true
+        }
+    }
+    false
+}
+
+priv fn take_matching_call_results(mut st: SteamState, h_async_call: u64) -> Vec<u64> {
+    let matched: Vec<u64> = Vec.new()
+    let kept: Vec<RegisteredCallResult> = Vec.with_capacity(st.call_results.len())
+    for i in 0u64..st.call_results.len() {
+        let cur = st.call_results[i]
+        if cur.api_call == h_async_call {
+            matched.push(cur.ptr_va)
+        } else {
+            kept.push(cur)
+        }
+    }
+    st.call_results = move kept
+    matched
+}
+
+priv fn dispatch_api_call_completed(
+    mut st: SteamState,
+    raw: u64,
+    staging: [u8],
+) needs { port_guest_mem.GuestMemSys, SteamBridgeSys, CallbackInvokeHook } {
+    let h_async_call = std.bytes.load_u64_le(staging, STEAM_API_CALL_COMPLETED_OFF_HANDLE)
+    let expected_cb = std.bytes.load_u32_le(staging, STEAM_API_CALL_COMPLETED_OFF_CALLBACK).cast_signed()
+    let cub_param = std.bytes.load_u32_le(staging, STEAM_API_CALL_COMPLETED_OFF_CUB_PARAM)
+    let matched = take_matching_call_results(mut st, h_async_call)
+    if matched.is_empty() {
+        return
+    }
+    for i in 0u64..matched.len() {
+        let cb_va = matched[i]
+        if !has_any_callback_registration(st, cb_va) && valid_guest_span(cb_va, 16u64) && cb_va > 0x1_0000u64 {
+            let flags = port_guest_mem.GuestMemSys.rd_u8(cb_va + CALLBACK_OFF_FLAGS)
+            let cleared = flags & (0xFFu8 ^ K_E_CALLBACK_FLAGS_REGISTERED)
+            port_guest_mem.GuestMemSys.wr_u8(cb_va + CALLBACK_OFF_FLAGS, cleared)
+        }
+    }
+    let req_u64 = cub_param.to_u64()
+    let oversized = req_u64 > MAX_CALLBACK_PARAM_BYTES
+    let req_len = if oversized { 0u64 } else { req_u64 }
+    let alloc_n = if req_len > 16u64 { req_len } else { 16u64 }
+    let res_staging = Vec.zeroed_u8(alloc_n)
+    let io_failure = true
+    if !oversized {
+        let failed: u8 = 1u8
+        let ok = SteamBridgeSys.pipe_get_api_call_result(
+            raw,
+            st.steam_pipe,
+            h_async_call,
+            mut res_staging.view_of_mut(),
+            req_len.to_i32(),
+            expected_cb,
+            mut failed,
+        )
+        io_failure = (ok == 0i32) || (failed != 0u8)
+    }
+    let res_va = call_result_param_buf_va(mut st)
+    if res_va != 0u64 {
+        let zero_n = if alloc_n < MAX_CALLBACK_PARAM_BYTES { alloc_n } else { MAX_CALLBACK_PARAM_BYTES }
+        port_guest_mem.GuestMemSys.zero(res_va, zero_n)
+        if !oversized && req_len > 0u64 && !io_failure {
+            port_guest_mem.GuestMemSys.write_from(res_va, res_staging[0u64..req_len], req_len)
+        }
+    } else {
+        io_failure = true
+    }
+    for i in 0u64..matched.len() {
+        let cb_va = matched[i]
+        if cb_va <= 0x1_0000u64 || !valid_guest_span(cb_va, 16u64) {
+            continue
+        }
+        let vtbl_va = port_guest_mem.GuestMemSys.rd_u64(cb_va)
+        if vtbl_va <= 0x1_0000u64 || !valid_guest_span(vtbl_va, 16u64) {
+            continue
+        }
+        let fn_va = port_guest_mem.GuestMemSys.rd_u64(vtbl_va + CALLBACK_VTBL_SLOT_RUN_CALL_RESULT * 8u64)
+        if fn_va != 0u64 {
+            CallbackInvokeHook.invoke_call_result(fn_va, cb_va, res_va, io_failure, h_async_call)
+        }
+    }
+}
+
+priv fn dispatch_broadcast_callbacks(
+    st: SteamState,
+    callback_id: i32,
+    param_va: u64,
+) needs { port_guest_mem.GuestMemSys, CallbackInvokeHook } {
+    let listeners: Vec<u64> = Vec.new()
+    for i in 0u64..st.callbacks.len() {
+        let cur = st.callbacks[i]
+        if cur.callback_id == callback_id {
+            listeners.push(cur.ptr_va)
+        }
+    }
+    for i in 0u64..listeners.len() {
+        let cb_va = listeners[i]
+        if cb_va <= 0x1_0000u64 || !valid_guest_span(cb_va, 16u64) {
+            continue
+        }
+        let vtbl_va = port_guest_mem.GuestMemSys.rd_u64(cb_va)
+        if vtbl_va <= 0x1_0000u64 || !valid_guest_span(vtbl_va, 16u64) {
+            continue
+        }
+        let fn_va = port_guest_mem.GuestMemSys.rd_u64(vtbl_va + CALLBACK_VTBL_SLOT_RUN_BROADCAST * 8u64)
+        if fn_va != 0u64 {
+            CallbackInvokeHook.invoke_broadcast(fn_va, cb_va, param_va)
+        }
+    }
+}
+
+/// `SteamAPI_RunCallbacks()` — in `SteamClientPipe` mode (when manual dispatch
+/// has not been enabled), drains `Steam_BGetCallback` / `Steam_FreeLastCallback`
+/// and invokes registered guest `CCallbackBase::Run` vtable entries via
+/// `CallbackInvokeHook`. In `SteamApiDylib` mode, forwards to `api_run_callbacks`.
+pub fn SteamState.steam_api_run_callbacks_with_hook(
+    mut st: SteamState,
+) needs { port_guest_mem.GuestMemSys, SteamBridgeSys, CallbackInvokeHook } {
+    if !st.is_initialized() {
+        return
+    }
+    let raw = decode_lib_handle(st.lib_handle)
+    if raw == 0u64 {
+        return
+    }
+    if st.mode is .SteamApiDylib {
+        SteamBridgeSys.api_run_callbacks(raw)
+        return
+    }
+    if !(st.mode is .SteamClientPipe) || st.manual_dispatch || st.steam_pipe <= 0i32 {
+        return
+    }
+    let staging = Vec.zeroed_u8(MAX_CALLBACK_PARAM_BYTES)
+    let pumped: u64 = 0u64
+    while pumped < MAX_CALLBACKS_PER_PUMP {
+        let out_user: i32 = 0i32
+        let out_id: i32 = 0i32
+        let out_len: i32 = 0i32
+        let out_total: i32 = 0i32
+        let ok = SteamBridgeSys.pipe_get_next_callback(
+            raw,
+            st.steam_pipe,
+            mut out_user,
+            mut out_id,
+            mut staging.view_of_mut(),
+            MAX_CALLBACK_PARAM_BYTES.to_i32(),
+            mut out_len,
+            mut out_total,
+        )
+        if ok == 0i32 {
+            break
+        }
+        let param_va: u64 = 0u64
+        if out_len > 0i32 {
+            let n = out_len.cast_unsigned().to_u64()
+            let take = if n < MAX_CALLBACK_PARAM_BYTES { n } else { MAX_CALLBACK_PARAM_BYTES }
+            let dst = callback_param_buf_va(mut st)
+            if dst != 0u64 {
+                port_guest_mem.GuestMemSys.write_from(dst, staging[0u64..take], take)
+                param_va = dst
+            }
+        }
+        if out_id == K_I_CALLBACK_STEAM_API_CALL_COMPLETED && out_len >= 16i32 {
+            dispatch_api_call_completed(mut st, raw, staging.view_of())
+        }
+        dispatch_broadcast_callbacks(st, out_id, param_va)
+        SteamBridgeSys.pipe_free_last_callback(raw, st.steam_pipe)
+        pumped += 1u64
     }
 }
 
@@ -698,8 +990,6 @@ pub fn SteamState.steam_api_unregister_callback(
         return
     }
     let flags = port_guest_mem.GuestMemSys.rd_u8(cb_va + CALLBACK_OFF_FLAGS)
-    let cleared = flags & (0xFFu8 ^ K_E_CALLBACK_FLAGS_REGISTERED)
-    port_guest_mem.GuestMemSys.wr_u8(cb_va + CALLBACK_OFF_FLAGS, cleared)
     let i: u64 = 0u64
     while i < st.callbacks.len() {
         if st.callbacks[i].ptr_va == cb_va {
@@ -707,6 +997,10 @@ pub fn SteamState.steam_api_unregister_callback(
         } else {
             i += 1u64
         }
+    }
+    if !has_any_callback_registration(st, cb_va) {
+        let cleared = flags & (0xFFu8 ^ K_E_CALLBACK_FLAGS_REGISTERED)
+        port_guest_mem.GuestMemSys.wr_u8(cb_va + CALLBACK_OFF_FLAGS, cleared)
     }
 }
 
@@ -749,7 +1043,7 @@ pub fn SteamState.steam_api_unregister_call_result(
             i += 1u64
         }
     }
-    if !remaining_for_cb && valid_guest_span(cb_va, 16u64) {
+    if !remaining_for_cb && !has_any_callback_registration(st, cb_va) && valid_guest_span(cb_va, 16u64) {
         let flags = port_guest_mem.GuestMemSys.rd_u8(cb_va + CALLBACK_OFF_FLAGS)
         let cleared = flags & (0xFFu8 ^ K_E_CALLBACK_FLAGS_REGISTERED)
         port_guest_mem.GuestMemSys.wr_u8(cb_va + CALLBACK_OFF_FLAGS, cleared)

@@ -30,6 +30,22 @@ test "steam catalog has 77 unique exports and registers cleanly" {
         assert export_id_from_va(va) == .Some(e.id)
     }
     assert seen.len() == 77u64
+    assert EXPORT_DISPATCH_END == DISPATCH_BASE + 77u64 * DISPATCH_STRIDE
+    assert VTBL_DISPATCH_BASE == EXPORT_DISPATCH_END
+    assert DISPATCH_END == VTBL_DISPATCH_END
+    assert export_id_from_va(EXPORT_DISPATCH_END).is_none()
+    for s in 0u32..81u32 {
+        let vva = VTBL_DISPATCH_BASE + s.to_u64() * DISPATCH_STRIDE
+        assert is_dispatch_va(vva)
+        assert vtbl_slot_from_va(vva) == .Some(s)
+        assert export_id_from_va(vva).is_none()
+    }
+    assert vtbl_va_for_slot(2u32) == VTBL_DISPATCH_BASE + 2u64 * DISPATCH_STRIDE
+    assert vtbl_va_for_slot(80u32) == VTBL_OVERFLOW_VA
+    assert vtbl_va_for_slot(255u32) == VTBL_OVERFLOW_VA
+    assert vtbl_slot_from_va(DISPATCH_BASE).is_none()
+    assert vtbl_slot_from_va(VTBL_DISPATCH_BASE + 1u64).is_none()
+    assert vtbl_slot_from_va(DISPATCH_END).is_none()
     assert !is_dispatch_va(DISPATCH_BASE - 16u64)
     assert !is_dispatch_va(DISPATCH_BASE + 1u64)
     assert !is_dispatch_va(DISPATCH_END)
@@ -100,37 +116,46 @@ test "steam uninitialized calls return honest failure with no fake identity" {
         assert dispatch_by_name(mut st, "SteamAPI_ISteamUtils_IsSteamRunningOnSteamDeck", 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
 
         // Auth ticket zeros *pcbTicket and returns k_HAuthTicketInvalid (0).
-        let pcb_va = scratch + 1024u64
+        let pcb_va = scratch + 1025u64 // intentionally unaligned
         port_guest_mem.GuestMemSys.wr_u32(pcb_va, 99u32)
         assert dispatch_by_name(mut st, "SteamAPI_ISteamUser_GetAuthSessionTicket", 0u64, 0u64, 0u64, pcb_va, 0u64) == .Some(0u64)
         assert port_guest_mem.GuestMemSys.rd_u32(pcb_va) == 0u32
+        assert dispatch_by_name(mut st, "SteamAPI_ISteamUser_GetAuthTicketForWebApi", 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+        assert dispatch_by_name(mut st, "SteamAPI_ISteamUser_CancelAuthTicket", 0u64, 7u64, 0u64, 0u64, 0u64) == .Some(0u64)
 
-        // String accessors return valid empty NUL-terminated guest strings (never fake persona/path).
-        let .Some(path_va) = dispatch_by_name(mut st, "SteamAPI_GetSteamInstallPath", 0u64, 0u64, 0u64, 0u64, 0u64) else {
-            assert false
-            return
+        // All 5 string accessors return valid empty NUL-terminated guest strings offline.
+        for sname in [
+            "SteamAPI_GetSteamInstallPath",
+            "SteamAPI_ISteamFriends_GetPersonaName",
+            "SteamAPI_ISteamApps_GetCurrentGameLanguage",
+            "SteamAPI_ISteamApps_GetAvailableGameLanguages",
+            "SteamAPI_ISteamUtils_GetIPCountry",
+        ] {
+            let .Some(sva) = dispatch_by_name(mut st, sname, 0u64, 0u64, 0u64, 0u64, 0u64) else {
+                assert false
+                return
+            }
+            assert sva != 0u64
+            assert port_guest_mem.GuestMemSys.rd_u8(sva) == 0u8
         }
-        assert path_va != 0u64
-        assert port_guest_mem.GuestMemSys.rd_u8(path_va) == 0u8
-        let .Some(persona_va) = dispatch_by_name(mut st, "SteamAPI_ISteamFriends_GetPersonaName", 0u64, 0u64, 0u64, 0u64, 0u64) else {
-            assert false
-            return
-        }
-        assert persona_va != 0u64
-        assert port_guest_mem.GuestMemSys.rd_u8(persona_va) == 0u8
 
-        // Interface accessors return NULL (0) when uninitialized.
-        let ifaces = [
-            "SteamClient", "SteamUser", "SteamFriends", "SteamUtils", "SteamRemoteStorage",
-            "SteamApps", "SteamUserStats", "SteamNetworking", "SteamNetworkingSockets",
-            "SteamInput", "SteamController", "SteamHTTP", "SteamScreenshots", "SteamUGC",
-            "SteamMatchmaking", "SteamMatchmakingServers", "SteamAPI_SteamUser_v021",
-            "SteamAPI_SteamUser_v023", "SteamInternal_CreateInterface",
-            "SteamInternal_FindOrCreateUserInterface", "SteamInternal_FindOrCreateGameServerInterface",
-            "SteamInternal_ContextInit",
-        ]
-        for name in ifaces {
-            assert dispatch_by_name(mut st, name, 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+        // Calling a synthetic vtable thunk while disconnected or with bogus `this` returns 0.
+        assert dispatch_va(mut st, VTBL_DISPATCH_BASE, 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+        assert dispatch_va(mut st, vtbl_va_for_slot(2u32), scratch, scratch + 64u64, 0u64, 0u64, 0u64) == .Some(0u64)
+        assert dispatch_va(mut st, VTBL_OVERFLOW_VA, scratch, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+
+        // All 38 versioned/classic interface accessors return NULL (0) when uninitialized.
+        let version_va = scratch + 257u64 // unaligned
+        let _ = (try win32_rt_base.write_cstr_u8(version_va, 64u64, "SteamUser021")).is_ok()
+        for slot in [
+            35u32, 36u32, 37u32, 38u32, 39u32, 40u32, 41u32, 42u32,
+            46u32, 47u32, 48u32, 49u32, 50u32, 51u32, 52u32, 53u32,
+            54u32, 55u32, 56u32, 57u32, 58u32, 59u32, 60u32, 61u32,
+            62u32, 63u32, 64u32, 65u32, 66u32, 67u32, 68u32, 69u32,
+            70u32, 71u32, 72u32, 73u32, 74u32, 75u32, 76u32,
+        ] {
+            let a = Win64Args.from_host_call(version_va, version_va, 0u64, 0u64, 0u64)
+            assert dispatch_by_id(mut st, slot, a) == .Some(0u64)
         }
 
         // ManualDispatch returns 0 and marks *pbFailed = 1 when uninitialized.
@@ -255,5 +280,45 @@ test "steam callback registration updates CCallbackBase flags and id" {
         assert st.is_destroyed()
         st.destroy()
         assert st.is_destroyed()
+    }
+}
+
+test "steam kind classification is case insensitive and offline flag stays intact with dual registration" {
+    assert SteamKind.from_version("SteamClient021") == .Client
+    assert SteamKind.from_version("steamclient017") == .Client
+    assert SteamKind.from_version("SteamUser021") == .User
+    assert SteamKind.from_version("STEAMUSER023") == .User023
+    assert SteamKind.from_version("STEAMAPPS_INTERFACE_VERSION008") == .Apps
+    assert SteamKind.from_version("SteamFriends017") == .Friends
+    assert SteamKind.from_version("SteamUtils010") == .Utils
+    assert SteamKind.from_version("SteamMatchMaking009") == .Matchmaking
+    assert SteamKind.from_version("SteamInput006") == .Input
+    assert SteamKind.from_version("UnknownInterface999") == .Generic
+    assert SteamKind.from_version("") == .Generic
+
+    provide { port_guest_mem.GuestMemSys, SteamBridgeSys, std.sys.Env.Test, ContextInitHook.Noop } {
+        let (scratch, slen) = try { alloc_page()? } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        defer { let _ = (try port_guest_mem.vm_free(scratch, slen)).is_ok() }
+
+        let st = SteamState.new()
+        st.set_allow_standard_paths(false)
+        defer { st.destroy() }
+
+        // Registering the same CCallbackBase for both broadcast and call result
+        // keeps K_E_CALLBACK_FLAGS_REGISTERED set until both are unregistered.
+        let cb_va = scratch + 7u64
+        port_guest_mem.GuestMemSys.zero(cb_va, 16u64)
+        st.steam_api_register_callback(cb_va, 101i32)
+        st.steam_api_register_call_result(cb_va, 0x1234u64)
+        assert (port_guest_mem.GuestMemSys.rd_u8(cb_va + CALLBACK_OFF_FLAGS) & K_E_CALLBACK_FLAGS_REGISTERED) != 0u8
+        st.steam_api_unregister_callback(cb_va)
+        assert (port_guest_mem.GuestMemSys.rd_u8(cb_va + CALLBACK_OFF_FLAGS) & K_E_CALLBACK_FLAGS_REGISTERED) != 0u8
+        st.steam_api_unregister_call_result(cb_va, 0x1234u64)
+        assert (port_guest_mem.GuestMemSys.rd_u8(cb_va + CALLBACK_OFF_FLAGS) & K_E_CALLBACK_FLAGS_REGISTERED) == 0u8
     }
 }

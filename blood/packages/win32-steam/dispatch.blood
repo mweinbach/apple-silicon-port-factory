@@ -1,5 +1,6 @@
 /// `steam_api64.dll` export catalog (77 exports matching `db/win32_apis.tsv`),
-/// `DllRegistry` registration, and Win64 ABI dispatch for `win32_steam`.
+/// `DllRegistry` registration, and Win64 ABI dispatch for `win32_steam`
+/// (including synthetic C++ vtable thunks in `[VTBL_DISPATCH_BASE, VTBL_DISPATCH_END)`).
 ///
 /// Arguments `0..4` arrive in `(rcx, rdx, r8, r9)`. Stack argument `k >= 0`
 /// (5th Win64 argument onward) is read from `[rsp + 0x20 + k * 8]` via
@@ -8,11 +9,24 @@ namespace win32_steam
 
 /// Total number of `steam_api64.dll` exports in this catalog.
 pub const EXPORT_COUNT: u64 = 77
-/// Exclusive upper bound of the default synthetic dispatch band.
-pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+/// Exclusive upper bound of the 77 named DLL export dispatch slots.
+pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+/// Base VA of the 81 synthetic C++ vtable dispatch thunks (`0..80` + overflow `80`).
+pub const VTBL_DISPATCH_BASE: u64 = EXPORT_DISPATCH_END
+/// Synthetic dispatch VA shared by all vtable overflow entries (`80..256`).
+pub const VTBL_OVERFLOW_VA: u64 = VTBL_DISPATCH_BASE + (VTBL_OVERFLOW_SLOT * DISPATCH_STRIDE)
+/// Exclusive upper bound of the synthetic C++ vtable dispatch thunks.
+pub const VTBL_DISPATCH_END: u64 = VTBL_DISPATCH_BASE + (VTBL_THUNK_COUNT * DISPATCH_STRIDE)
+/// Exclusive upper bound of the default synthetic dispatch band (exports + vtable thunks).
+pub const DISPATCH_END: u64 = VTBL_DISPATCH_END
 
 /// Offset from `RSP` to the 5th Win64 argument at `HostCall`.
 pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20
+
+/// Exact export slot index of `SteamAPI_RunCallbacks`.
+pub const EXP_RUN_CALLBACKS: u32 = 32
+/// Exact export slot index of `SteamInternal_ContextInit`.
+pub const EXP_CONTEXT_INIT: u32 = 54
 
 priv const LOW_U32_MASK: u64 = 0xFFFF_FFFF
 
@@ -152,12 +166,49 @@ pub fn export_va_by_id(id: u32) -> Option<u64> {
     if idx >= EXPORT_COUNT { .None } else { .Some(DISPATCH_BASE + idx * DISPATCH_STRIDE) }
 }
 
-/// True iff `va` is a valid stride-aligned slot in `[DISPATCH_BASE, DISPATCH_END)`.
-pub fn is_dispatch_va(va: u64) -> bool {
-    export_id_from_va(va).is_some()
+/// Return the synthetic dispatch VA for C++ vtable slot `slot` (clamped to overflow).
+pub fn vtbl_va_for_slot(slot: u32) -> u64 {
+    let idx = slot.to_u64()
+    if idx < VTBL_SLOT_COUNT {
+        VTBL_DISPATCH_BASE + idx * DISPATCH_STRIDE
+    } else {
+        VTBL_OVERFLOW_VA
+    }
 }
 
-/// Decode a synthetic VA in `[DISPATCH_BASE, DISPATCH_END)` into its dense slot `id`.
+/// Decode a synthetic VA in `[VTBL_DISPATCH_BASE, VTBL_DISPATCH_END)` into a vtable slot.
+pub fn vtbl_slot_from_va(va: u64) -> Option<u32> {
+    vtbl_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+/// Decode a synthetic vtable VA relative to `(base, stride)` into a vtable slot.
+pub fn vtbl_slot_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if stride == 0u64 {
+        return .None
+    }
+    let .Some(exp_span) = (try std.u64.checked_mul(EXPORT_COUNT, stride)).ok() else { return .None }
+    let .Some(vbase) = checked_add64(base, exp_span) else { return .None }
+    if va < vbase {
+        return .None
+    }
+    let delta = va - vbase
+    if (delta % stride) != 0u64 {
+        return .None
+    }
+    let idx = delta / stride
+    if idx >= VTBL_THUNK_COUNT {
+        return .None
+    }
+    .Some(idx.to_u32())
+}
+
+/// True iff `va` is a valid stride-aligned slot in `[DISPATCH_BASE, DISPATCH_END)`
+/// (either a named DLL export or a synthetic C++ vtable thunk).
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(va).is_some() || vtbl_slot_from_va(va).is_some()
+}
+
+/// Decode a synthetic VA in `[DISPATCH_BASE, EXPORT_DISPATCH_END)` into its dense slot `id`.
 pub fn export_id_from_va(va: u64) -> Option<u32> {
     export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
 }
@@ -255,37 +306,94 @@ priv fn ret_i32(v: i32) -> u64 {
     v.cast_unsigned().to_u64()
 }
 
-/// Dispatch one `steam_api64.dll` export by dense slot `id` (`0..EXPORT_COUNT`).
-pub fn dispatch_by_id(
+priv fn fixed_interface_version(id: u32) -> Option<str> {
+    match id {
+        35u32 | 47u32 => .Some("STEAMAPPS_INTERFACE_VERSION008")
+        36u32 | 50u32 => .Some("SteamFriends017")
+        37u32 | 53u32 => .Some("SteamInput006")
+        38u32 | 70u32 => .Some("STEAMREMOTESTORAGE_INTERFACE_VERSION016")
+        39u32 | 74u32 => .Some("STEAMUSERSTATS_INTERFACE_VERSION012")
+        40u32 | 73u32 => .Some("SteamUser021")
+        41u32 => .Some("SteamUser023")
+        42u32 | 75u32 => .Some("SteamUtils010")
+        46u32 => .Some("STEAMAPPLIST_INTERFACE_VERSION001")
+        48u32 => .Some("SteamClient021")
+        49u32 => .Some("SteamController008")
+        51u32 => .Some("STEAMHTMLSURFACE_INTERFACE_VERSION005")
+        52u32 => .Some("STEAMHTTP_INTERFACE_VERSION003")
+        58u32 => .Some("STEAMINVENTORY_INTERFACE_V003")
+        59u32 => .Some("SteamMatchMaking009")
+        60u32 => .Some("SteamMatchMakingServers002")
+        61u32 => .Some("STEAMMUSIC_INTERFACE_VERSION001")
+        62u32 => .Some("STEAMMUSICREMOTE_INTERFACE_VERSION001")
+        63u32 => .Some("SteamNetworking006")
+        64u32 => .Some("SteamNetworkingMessages002")
+        65u32 => .Some("SteamNetworkingSockets012")
+        66u32 => .Some("SteamNetworkingUtils004")
+        67u32 => .Some("STEAMPARENTALSETTINGS_INTERFACE_VERSION001")
+        68u32 => .Some("SteamParties002")
+        69u32 => .Some("STEAMREMOTEPLAY_INTERFACE_VERSION002")
+        71u32 => .Some("STEAMSCREENSHOTS_INTERFACE_VERSION003")
+        72u32 => .Some("STEAMUGC_INTERFACE_VERSION017")
+        76u32 => .Some("STEAMVIDEO_INTERFACE_V002")
+        _ => .None
+    }
+}
+
+/// Dispatch one `steam_api64.dll` export by dense slot `id` (`0..EXPORT_COUNT`),
+/// delivering `SteamAPI_RunCallbacks` invocations through `CallbackInvokeHook`.
+pub fn dispatch_by_id_with_callbacks(
     mut st: SteamState,
     id: u32,
     args: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, SteamBridgeSys, std.sys.Env, ContextInitHook } {
+) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    SteamBridgeSys,
+    std.sys.Env,
+    ContextInitHook,
+    CallbackInvokeHook,
+} {
     if id.to_u64() >= EXPORT_COUNT {
         return .None
+    }
+    if fixed_interface_version(id) is .Some(ver) {
+        return .Some(st.steam_interface_for_version(ver))
     }
     let rax: u64 = match id {
         0u32 => ret_i32(st.steam_api_get_hsteam_pipe())
         1u32 => ret_i32(st.steam_api_get_hsteam_user())
-        2u32 => st.steam_api_get_steam_install_path()
-        3u32 => 0u64 // SteamAPI_ISteamApps_BIsDlcInstalled
-        4u32 => 0u64 // SteamAPI_ISteamApps_BIsSubscribed
-        5u32 => 0u64 // SteamAPI_ISteamApps_BIsSubscribedApp
-        6u32 => empty_guest_cstr(mut st) // SteamAPI_ISteamApps_GetAvailableGameLanguages
-        7u32 => empty_guest_cstr(mut st) // SteamAPI_ISteamApps_GetCurrentGameLanguage
-        8u32 => empty_guest_cstr(mut st) // SteamAPI_ISteamFriends_GetPersonaName
-        9u32 => st.steam_api_user_logged_on().to_u64()
-        10u32 => 0u64 // SteamAPI_ISteamUser_CancelAuthTicket (void)
-        11u32 => SteamState.steam_api_user_get_auth_session_ticket(args.arg(3u64)).to_u64()
-        12u32 => K_H_AUTH_TICKET_INVALID.to_u64() // SteamAPI_ISteamUser_GetAuthTicketForWebApi
-        13u32 => 0u64 // SteamAPI_ISteamUser_GetSteamID (never fabricate)
-        14u32 => st.steam_api_utils_get_app_id().to_u64()
-        15u32 => empty_guest_cstr(mut st) // SteamAPI_ISteamUtils_GetIPCountry
-        16u32 => 0u64 // SteamAPI_ISteamUtils_IsOverlayEnabled
-        17u32 => 0u64 // SteamAPI_ISteamUtils_IsSteamRunningOnSteamDeck
+        2u32 => flat_get_steam_install_path(mut st)
+        3u32 => flat_bool1(st, args.rcx, .Apps, 7u32, args.u32(1u64).to_u64()) // BIsDlcInstalled
+        4u32 => flat_bool0(st, args.rcx, .Apps, 0u32) // BIsSubscribed
+        5u32 => flat_bool1(st, args.rcx, .Apps, 6u32, args.u32(1u64).to_u64()) // BIsSubscribedApp
+        6u32 => flat_cstr0(mut st, args.rcx, .Apps, 5u32) // GetAvailableGameLanguages
+        7u32 => flat_cstr0(mut st, args.rcx, .Apps, 4u32) // GetCurrentGameLanguage
+        8u32 => flat_cstr0(mut st, args.rcx, .Friends, 0u32) // GetPersonaName
+        9u32 => flat_user_logged_on(st, args.rcx)
+        10u32 => {
+            flat_user_cancel_auth_ticket(st, args.rcx, args.u32(1u64))
+            0u64
+        }
+        11u32 => {
+            let is_v023 = lookup_typed_object(st, args.rcx, .User023).is_some()
+            let id_va = if is_v023 { args.arg(4u64) } else { 0u64 }
+            st.steam_api_user_get_auth_session_ticket_for(
+                args.rcx,
+                args.rdx,
+                args.i32(2u64),
+                args.r9,
+                id_va,
+            ).to_u64()
+        }
+        12u32 => flat_user_get_auth_ticket_web_api(st, args.rcx, args.rdx)
+        13u32 => flat_user_get_steam_id(st, args.rcx)
+        14u32 => flat_utils_get_app_id(st, args.rcx)
+        15u32 => flat_cstr0(mut st, args.rcx, .Utils, 4u32) // GetIPCountry
+        16u32 => flat_bool0(st, args.rcx, .Utils, 17u32) // IsOverlayEnabled
+        17u32 => flat_bool0(st, args.rcx, .Utils, 34u32) // IsSteamRunningOnSteamDeck
         18u32 => st.steam_api_init().to_u64()
-        19u32 => ret_i32(st.steam_api_init_flat(args.arg(0u64))) // SteamAPI_InitEx
-        20u32 => ret_i32(st.steam_api_init_flat(args.arg(0u64))) // SteamAPI_InitFlat
+        19u32 => ret_i32(st.steam_api_init_flat(args.rcx)) // SteamAPI_InitEx
+        20u32 => ret_i32(st.steam_api_init_flat(args.rcx)) // SteamAPI_InitFlat
         21u32 => st.steam_api_init_safe().to_u64()
         22u32 => st.steam_api_is_steam_running().to_u64()
         23u32 => {
@@ -294,15 +402,15 @@ pub fn dispatch_by_id(
         }
         24u32 => st.steam_api_manual_dispatch_get_api_call_result(
             args.i32(0u64),
-            args.arg(1u64),
-            args.arg(2u64),
+            args.rdx,
+            args.r8,
             args.i32(3u64),
             args.i32(4u64),
             args.arg(5u64),
         ).to_u64()
         25u32 => st.steam_api_manual_dispatch_get_next_callback(
             args.i32(0u64),
-            args.arg(1u64),
+            args.rdx,
         ).to_u64()
         26u32 => {
             st.steam_api_manual_dispatch_init()
@@ -313,11 +421,11 @@ pub fn dispatch_by_id(
             0u64
         }
         28u32 => {
-            st.steam_api_register_call_result(args.arg(0u64), args.arg(1u64))
+            st.steam_api_register_call_result(args.rcx, args.rdx)
             0u64
         }
         29u32 => {
-            st.steam_api_register_callback(args.arg(0u64), args.i32(1u64))
+            st.steam_api_register_callback(args.rcx, args.i32(1u64))
             0u64
         }
         30u32 => {
@@ -326,33 +434,118 @@ pub fn dispatch_by_id(
         }
         31u32 => st.steam_api_restart_app_if_necessary(args.u32(0u64)).to_u64()
         32u32 => {
-            st.steam_api_run_callbacks()
+            st.steam_api_run_callbacks_with_hook()
             0u64
         }
         33u32 => 0u64 // SteamAPI_SetMiniDumpComment (void)
         34u32 => {
             st.steam_api_shutdown()
+            scrub_shutdown_buffers(mut st)
             0u64
         }
         43u32 => {
-            st.steam_api_unregister_call_result(args.arg(0u64), args.arg(1u64))
+            st.steam_api_unregister_call_result(args.rcx, args.rdx)
             0u64
         }
         44u32 => {
-            st.steam_api_unregister_callback(args.arg(0u64))
+            st.steam_api_unregister_callback(args.rcx)
             0u64
         }
         45u32 => 0u64 // SteamAPI_WriteMiniDump (void)
-        54u32 => st.steam_internal_context_init(args.arg(0u64))
-        // Slots 35..=42, 46..=53, 55..=76: versioned & classic interface accessors
-        // plus SteamInternal_{Create,FindOrCreate*}Interface -> NULL (0) when
-        // uninitialized or without a Win64 C++ vtable bridge.
+        54u32 => st.steam_internal_context_init(args.rcx)
+        55u32 => st.steam_internal_create_interface(args.rcx)
+        56u32 => st.steam_internal_find_or_create_game_server_interface(args.i32(0u64), args.rdx)
+        57u32 => st.steam_internal_find_or_create_user_interface(args.i32(0u64), args.rdx)
         _ => 0u64
     }
     .Some(rax)
 }
 
-/// Dispatch a `steam_api64.dll` export by its default `DISPATCH_BASE` synthetic VA.
+/// Dispatch one `steam_api64.dll` export by dense slot `id` (`0..EXPORT_COUNT`)
+/// using `CallbackInvokeHook.Noop` (backward-compatible signature).
+pub fn dispatch_by_id(
+    mut st: SteamState,
+    id: u32,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, SteamBridgeSys, std.sys.Env, ContextInitHook } {
+    provide { CallbackInvokeHook.Noop } {
+        dispatch_by_id_with_callbacks(mut st, id, args)
+    }
+}
+
+/// Dispatch a `steam_api64.dll` export or synthetic C++ vtable thunk by its
+/// default `DISPATCH_BASE` synthetic VA, with `CallbackInvokeHook`.
+pub fn dispatch_va_with_callbacks(
+    mut st: SteamState,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    SteamBridgeSys,
+    std.sys.Env,
+    ContextInitHook,
+    CallbackInvokeHook,
+} {
+    dispatch_va_at_with_callbacks(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, rcx, rdx, r8, r9, rsp)
+}
+
+/// Dispatch a `steam_api64.dll` export or synthetic C++ vtable thunk relative
+/// to `(base, stride)`, with `CallbackInvokeHook`.
+pub fn dispatch_va_at_with_callbacks(
+    mut st: SteamState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    SteamBridgeSys,
+    std.sys.Env,
+    ContextInitHook,
+    CallbackInvokeHook,
+} {
+    let args = Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_callbacks(mut st, id, args)
+    }
+    if vtbl_slot_from_va_at(base, stride, va) is .Some(slot) {
+        return .Some(dispatch_vtbl_slot(mut st, slot, args))
+    }
+    .None
+}
+
+/// Dispatch a `steam_api64.dll` export by exact case-sensitive name, with
+/// `CallbackInvokeHook`.
+pub fn dispatch_by_name_with_callbacks(
+    mut st: SteamState,
+    name: str,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    SteamBridgeSys,
+    std.sys.Env,
+    ContextInitHook,
+    CallbackInvokeHook,
+} {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    let args = Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+    dispatch_by_id_with_callbacks(mut st, id, args)
+}
+
+/// Dispatch a `steam_api64.dll` export or synthetic C++ vtable thunk by its
+/// default `DISPATCH_BASE` synthetic VA (backward-compatible signature).
 pub fn dispatch_va(
     mut st: SteamState,
     va: u64,
@@ -362,10 +555,13 @@ pub fn dispatch_va(
     r9: u64,
     rsp: u64,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, SteamBridgeSys, std.sys.Env, ContextInitHook } {
-    dispatch_va_at(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, rcx, rdx, r8, r9, rsp)
+    provide { CallbackInvokeHook.Noop } {
+        dispatch_va_at_with_callbacks(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, rcx, rdx, r8, r9, rsp)
+    }
 }
 
-/// Dispatch a `steam_api64.dll` export relative to `(base, stride)`.
+/// Dispatch a `steam_api64.dll` export or synthetic C++ vtable thunk relative
+/// to `(base, stride)` (backward-compatible signature).
 pub fn dispatch_va_at(
     mut st: SteamState,
     base: u64,
@@ -377,12 +573,13 @@ pub fn dispatch_va_at(
     r9: u64,
     rsp: u64,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, SteamBridgeSys, std.sys.Env, ContextInitHook } {
-    let .Some(id) = export_id_from_va_at(base, stride, va) else { return .None }
-    let args = Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    dispatch_by_id(mut st, id, args)
+    provide { CallbackInvokeHook.Noop } {
+        dispatch_va_at_with_callbacks(mut st, base, stride, va, rcx, rdx, r8, r9, rsp)
+    }
 }
 
-/// Dispatch a `steam_api64.dll` export by exact case-sensitive name.
+/// Dispatch a `steam_api64.dll` export by exact case-sensitive name
+/// (backward-compatible signature).
 pub fn dispatch_by_name(
     mut st: SteamState,
     name: str,
@@ -392,7 +589,7 @@ pub fn dispatch_by_name(
     r9: u64,
     rsp: u64,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, SteamBridgeSys, std.sys.Env, ContextInitHook } {
-    let .Some(id) = export_id_by_name(name) else { return .None }
-    let args = Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    dispatch_by_id(mut st, id, args)
+    provide { CallbackInvokeHook.Noop } {
+        dispatch_by_name_with_callbacks(mut st, name, rcx, rdx, r8, r9, rsp)
+    }
 }

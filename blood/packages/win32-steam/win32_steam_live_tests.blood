@@ -1,0 +1,808 @@
+/// Live end-to-end ABI tests for `win32_steam` against temporary ARM64 mock
+/// `steamclient.dylib` and `libsteam_api.dylib` libraries compiled inside a
+/// `TempDir` via `xcrun clang`.
+///
+/// Covers:
+/// - `PROT_RW` vtable & guest object allocation, distinct `lpVtbl` per kind,
+///   deduplication, `User021` vs `User023` separation, and zero raw host pointer leakage.
+/// - MSVC x86-64 hidden-`RDX` `sret` for `CSteamID` member-function returns vs
+///   AAPCS64 `X0` return (and flat C `SteamAPI_ISteamUser_GetSteamID` in `RAX`),
+///   including unaligned `out_id` offsets (`+1`, `+3`, `+5`, `+7`) and invalid `out_id`.
+/// - All flat `SteamAPI_ISteam*` accessors (booleans with dirty upper bits masked,
+///   staged string ring with multiple concurrent strings and `NULL` -> `""`,
+///   `GetAuthSessionTicket` v021/v023 with unaligned buffers and identity struct,
+///   `GetAuthTicketForWebApi` v023 vs v021 rejection, `CancelAuthTicket` slot 16/17,
+///   wrong-`SteamKind` rejection).
+/// - `ISteamClient` child getters (`GetISteamUser/Friends/Utils/Apps/Generic`),
+///   `CreateLocalUser` with unaligned `phPipe`, `SetWarningMessageHook` trampoline
+///   interception (never executes guest address), and `User`/`Generic` unsupported slots.
+/// - `SteamInternal_ContextInit` with custom `ContextInitHook` across shutdown/re-init.
+/// - `SteamAPI_RunCallbacks` pumping into `CallbackInvokeHook` for unaligned
+///   broadcast `CCallbackBase::Run(pvParam)` (`vtbl[1]`) and `SteamAPICallCompleted_t`
+///   `Run(pvParam, bIOFailure, hSteamAPICall)` (`vtbl[0]`), including failure,
+///   oversized payload, simultaneous broadcast `703` integrity, and `ManualDispatch` isolation.
+/// - Post-shutdown invalidation, non-reused guest object VAs, tampered guest object
+///   headers, generation-checked C handle rejection after `dlclose`, and `libsteam_api.dylib` mode.
+namespace win32_steam
+
+priv fn alloc_guest_bytes(min_bytes: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let ps = port_guest_mem.page_size()
+    let page = if ps == 0u64 { 4096u64 } else { ps }
+    let len = (try port_bytes.align_up_u64(min_bytes, page)).ok() ?? page
+    let base = port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false)?
+    port_guest_mem.GuestMemSys.zero(base, len)
+    (base, len)
+}
+
+priv fn write_cstr_unchecked(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try win32_rt_base.write_cstr_u8(va, s.len() + 1u64, s)).is_ok()
+}
+
+priv fn read_cstr_unchecked(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    (try win32_rt_base.read_cstr_u8(va, 4096u64)).ok() ?? ""
+}
+
+priv fn call_vtbl(
+    mut st: SteamState,
+    obj_va: u64,
+    slot: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, SteamBridgeSys, std.sys.Env, ContextInitHook, CallbackInvokeHook } {
+    let lp_vtbl = port_guest_mem.GuestMemSys.rd_u64(obj_va)
+    let fn_va = port_guest_mem.GuestMemSys.rd_u64(lp_vtbl + slot * 8u64)
+    dispatch_va_with_callbacks(mut st, fn_va, obj_va, rdx, r8, r9, rsp) ?? 0xBAD0_BAD0u64
+}
+
+/// Records `ContextInitHook.invoke(cb_va, ctx_va)` entries in `log_va`:
+/// `+0`: count (u64); entry `i` at `+8 + i*16`: `(cb_va, ctx_va)`.
+priv layer RecordingContextInit(log_va: u64): ContextInitHook needs { port_guest_mem.GuestMemSys } {
+    fn invoke(cb_va: u64, ctx_va: u64) {
+        let count = port_guest_mem.GuestMemSys.rd_u64(log_va)
+        if count < 32u64 {
+            let off = log_va + 8u64 + count * 16u64
+            port_guest_mem.GuestMemSys.wr_u64(off, cb_va)
+            port_guest_mem.GuestMemSys.wr_u64(off + 8u64, ctx_va)
+        }
+        port_guest_mem.GuestMemSys.wr_u64(log_va, count + 1u64)
+    }
+}
+
+/// Records `CallbackInvokeHook` entries in `log_va` (64-byte stride):
+/// `+0`: count (u64); entry `i` at `+8 + i*64`:
+/// `+0 kind (1=broadcast, 2=call_result)`, `+8 fn_va`, `+16 cb_va`,
+/// `+24 param_va`, `+32 api_call`, `+40 io_failure (0/1)`, `+48 param_first_u64`.
+priv layer RecordingCallbacks(log_va: u64): CallbackInvokeHook needs { port_guest_mem.GuestMemSys } {
+    fn invoke_broadcast(fn_va: u64, cb_va: u64, param_va: u64) {
+        let count = port_guest_mem.GuestMemSys.rd_u64(log_va)
+        if count < 32u64 {
+            let off = log_va + 8u64 + count * 64u64
+            let sample = if param_va != 0u64 { port_guest_mem.GuestMemSys.rd_u64(param_va) } else { 0u64 }
+            port_guest_mem.GuestMemSys.wr_u64(off + 0u64, 1u64)
+            port_guest_mem.GuestMemSys.wr_u64(off + 8u64, fn_va)
+            port_guest_mem.GuestMemSys.wr_u64(off + 16u64, cb_va)
+            port_guest_mem.GuestMemSys.wr_u64(off + 24u64, param_va)
+            port_guest_mem.GuestMemSys.wr_u64(off + 32u64, 0u64)
+            port_guest_mem.GuestMemSys.wr_u64(off + 40u64, 0u64)
+            port_guest_mem.GuestMemSys.wr_u64(off + 48u64, sample)
+        }
+        port_guest_mem.GuestMemSys.wr_u64(log_va, count + 1u64)
+    }
+
+    fn invoke_call_result(
+        fn_va: u64,
+        cb_va: u64,
+        param_va: u64,
+        io_failure: bool,
+        api_call: u64,
+    ) {
+        let count = port_guest_mem.GuestMemSys.rd_u64(log_va)
+        if count < 32u64 {
+            let off = log_va + 8u64 + count * 64u64
+            let sample = if param_va != 0u64 { port_guest_mem.GuestMemSys.rd_u64(param_va) } else { 0u64 }
+            port_guest_mem.GuestMemSys.wr_u64(off + 0u64, 2u64)
+            port_guest_mem.GuestMemSys.wr_u64(off + 8u64, fn_va)
+            port_guest_mem.GuestMemSys.wr_u64(off + 16u64, cb_va)
+            port_guest_mem.GuestMemSys.wr_u64(off + 24u64, param_va)
+            port_guest_mem.GuestMemSys.wr_u64(off + 32u64, api_call)
+            port_guest_mem.GuestMemSys.wr_u64(off + 40u64, if io_failure { 1u64 } else { 0u64 })
+            port_guest_mem.GuestMemSys.wr_u64(off + 48u64, sample)
+        }
+        port_guest_mem.GuestMemSys.wr_u64(log_va, count + 1u64)
+    }
+}
+
+priv fn compile_c_dylib(
+    root: str,
+    stem: str,
+    c_src: str,
+) -> str needs { std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError } {
+    let c_path = std.path.join(root, "${stem}.c")
+    let dy_path = std.path.join(root, "${stem}.dylib")
+    let src_bytes = std.bytes.of_str(c_src)
+    std.sys.Fs.write_atomic(c_path, src_bytes.view_of())?
+    let cmd = std.sys.command("xcrun")
+    for a in [
+        "clang", "-arch", "arm64", "-dynamiclib", "-O2", "-std=c11",
+        "-Wall", "-Wextra", "-Werror", "-o", dy_path.clone(), c_path.clone(),
+    ] {
+        std.sys.arg(mut cmd, a)
+    }
+    let out = std.sys.Process.run_status(cmd)?
+    let code_i = match out.status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => 128i32 + number.to_i32()
+        .Unknown => 1i32
+    }
+    std.r#test.assert_msg(code_i == 0i32, "xcrun clang failed ($code_i): ${out.stderr}")
+    dy_path
+}
+
+priv fn mock_steamclient_c_source() -> str {
+    let b = std.bytes.Bytes.new()
+    let lines = [
+        "#include <stdint.h>",
+        "#include <stddef.h>",
+        "#include <string.h>",
+        "#define BASE_ID 0x011000010000002AULL",
+        "typedef struct { int32_t user; int32_t cb; uint8_t *param; int32_t len; } CbMsg;",
+        "typedef struct { void *const *vtbl; } Obj;",
+        "static uint64_t g_free_count = 0;",
+        "static uint64_t g_warn_calls = 0;",
+        "static uint64_t g_warn_non_null = 0;",
+        "static uint64_t g_last_cancel_slot = 0;",
+        "static uint64_t g_last_cancel_ticket = 0;",
+        "static uint64_t g_last_web_mode = 0;",
+        "static uint64_t g_last_v023_id_tag = 0;",
+        "static uint64_t g_fail_ticket = 0;",
+        "static uint64_t g_logged_on = 1;",
+        "static uint64_t g_subscribed = 0;",
+        "static uint64_t g_null_persona = 0;",
+        "static int32_t g_pipe_seq = 10;",
+        "static int32_t g_user_seq = 20;",
+        "static uint64_t g_cb_cursor = 0;",
+        "static uint64_t g_cb_count = 0;",
+        "static uint64_t g_cb_163_data = 0x1122334455667788ULL;",
+        "static uint64_t g_cb_703_a[2] = { 0xA001ULL, 0x0000000C00000190ULL };",
+        "static uint64_t g_cb_703_b[2] = { 0xA002ULL, 0x0000000800000191ULL };",
+        "static uint64_t g_cb_703_c[2] = { 0xA003ULL, 0x00015F9000000192ULL };",
+        "static uint64_t g_cb_200_data = 0xCAFE0000BEEF1234ULL;",
+        "static const char g_persona[] = \"MockPilot\";",
+        "static const char g_lang[] = \"english\";",
+        "static const char g_langs[] = \"english,japanese\";",
+        "static const char g_country[] = \"JP\";",
+        "static const char g_ui_lang[] = \"japanese\";",
+        "static Obj g_client, g_user, g_apps, g_friends, g_utils, g_mm, g_generic;",
+        "static void enqueue_default_cbs(void) { g_cb_cursor = 0; g_cb_count = 5; }",
+        "static void enqueue_manual_cb(void) { g_cb_cursor = 10; g_cb_count = 11; }",
+        "static uint64_t u_huser(void *t) { (void)t; return (uint64_t)(uint32_t)g_user_seq; }",
+        "static uint64_t u_logged(void *t) { (void)t; return g_logged_on ? 0xBEEF000000000001ULL : 0xDEAD000000000000ULL; }",
+        "static uint64_t u_id(void *t) { (void)t; return BASE_ID; }",
+        "static uint64_t u_slot10(void *t) { (void)t; return 0x9999ULL; }",
+        "static uint32_t u_ticket_v21(void *t, void *buf, int cap, uint32_t *pcb) {",
+        "  (void)t; if (g_fail_ticket || !buf || cap < 6) { if (pcb) *pcb = 0; return 0; }",
+        "  memcpy(buf, \"V21OK!\", 6); if (pcb) *pcb = 6; return 55u;",
+        "}",
+        "static uint32_t u_ticket(void *t, void *buf, int cap, uint32_t *pcb, const uint8_t *id) {",
+        "  (void)t; g_last_v023_id_tag = id ? ((uint64_t)id[0] | ((uint64_t)id[8] << 8)) : 0;",
+        "  if (g_fail_ticket || !buf || cap < 6) { if (pcb) *pcb = 0; return 0; }",
+        "  memcpy(buf, \"TKT99!\", 6); if (pcb) *pcb = 6; return id ? 77u : 55u;",
+        "}",
+        "static uint32_t u_web_ticket(void *t, const char *id) {",
+        "  (void)t; if (!id) { g_last_web_mode = 1; return 81u; }",
+        "  if (id[0] == 0) { g_last_web_mode = 2; return 82u; }",
+        "  if (strcmp(id, \"auth.service\") == 0) { g_last_web_mode = 3; return 83u; }",
+        "  g_last_web_mode = 9; return 0u;",
+        "}",
+        "static void u_cancel_16(void *t, uint32_t h) { (void)t; g_last_cancel_slot = 16; g_last_cancel_ticket = h; }",
+        "static void u_cancel_17(void *t, uint32_t h) { (void)t; g_last_cancel_slot = 17; g_last_cancel_ticket = h; }",
+        "static uint64_t a_sub(void *t) { (void)t; return g_subscribed ? 0x0101ULL : 0xAA00ULL; }",
+        "static const char *a_lang(void *t) { (void)t; return g_lang; }",
+        "static const char *a_langs(void *t) { (void)t; return g_langs; }",
+        "static uint64_t a_sub_app(void *t, uint64_t app) { (void)t; return app == 480ULL ? 0xCC01ULL : 0xDD00ULL; }",
+        "static uint64_t a_dlc(void *t, uint64_t dlc) { (void)t; return dlc == 481ULL ? 1ULL : 0ULL; }",
+        "static uint64_t a_owner(void *t) { (void)t; return BASE_ID + 7ULL; }",
+        "static const char *a_launch(void *t, const char *k) { (void)t; return (k && strcmp(k, \"mode\") == 0) ? \"coop\" : NULL; }",
+        "static const char *f_name(void *t) { (void)t; return g_null_persona ? NULL : g_persona; }",
+        "static uint64_t f_id2(void *t, uint64_t a1, uint64_t a2) { (void)t; return BASE_ID + (a1 << 8) + a2; }",
+        "static uint64_t f_id1(void *t, uint64_t a1) { (void)t; return BASE_ID + (a1 << 16); }",
+        "static const char *f_nick(void *t, uint64_t id) { (void)t; return id == BASE_ID ? NULL : \"Ace\"; }",
+        "static const char *f_rp(void *t, uint64_t id, const char *k) { (void)t; return (id == BASE_ID && k && strcmp(k, \"map\") == 0) ? \"arena\" : \"\"; }",
+        "static uint64_t ut_telem(void *t, uint64_t which) {",
+        "  (void)t;",
+        "  switch (which) {",
+        "    case 1: return g_free_count;",
+        "    case 2: return g_warn_calls;",
+        "    case 3: return g_warn_non_null;",
+        "    case 4: return g_last_cancel_slot;",
+        "    case 5: return g_last_cancel_ticket;",
+        "    case 6: return g_last_web_mode;",
+        "    case 7: return g_last_v023_id_tag;",
+        "    case 8: return (uint64_t)(uintptr_t)&g_user;",
+        "    case 9: return (uint64_t)(uintptr_t)g_persona;",
+        "    case 10: return (uint64_t)(uintptr_t)&g_client;",
+        "    default: return 0;",
+        "  }",
+        "}",
+        "static void *g_user_vtbl[33];",
+        "static uint64_t ut_cfg(void *t, uint64_t key, uint64_t val) {",
+        "  (void)t;",
+        "  if (key == 1) g_fail_ticket = val;",
+        "  else if (key == 2) g_logged_on = val;",
+        "  else if (key == 3) g_subscribed = val;",
+        "  else if (key == 4) g_null_persona = val;",
+        "  else if (key == 5) enqueue_manual_cb();",
+        "  else if (key == 6) g_user_vtbl[13] = val ? (void *)u_ticket_v21 : (void *)u_ticket;",
+        "  return 1;",
+        "}",
+        "static const char *ut_country(void *t) { (void)t; return g_country; }",
+        "static uint64_t ut_appid(void *t) { (void)t; return 0xFFFF0000000001E0ULL; }",
+        "static void set_warn(void *t, void (*fn)(int, const char *)) {",
+        "  (void)t; g_warn_calls++; g_warn_non_null = fn != NULL ? 1 : 0;",
+        "  if (fn != NULL) fn(1, \"probe\");",
+        "}",
+        "static uint64_t ut_overlay(void *t) { (void)t; return 0xEE00ULL; }",
+        "static const char *ut_uilang(void *t) { (void)t; return g_ui_lang; }",
+        "static uint64_t ut_deck(void *t) { (void)t; return 0xFF01ULL; }",
+        "static int32_t c_local_user(void *t, int32_t *ph_pipe, uint32_t acct) {",
+        "  (void)t; if (ph_pipe) *ph_pipe = 77; return (int32_t)(300u + acct);",
+        "}",
+        "static void *c_get_user(void *t, int32_t u, int32_t p, const char *v) {",
+        "  (void)t; if (u <= 0 || p <= 0 || !v) return NULL;",
+        "  if (strcmp(v, \"SteamUser021\") == 0 || strcmp(v, \"SteamUser023\") == 0) return &g_user;",
+        "  return NULL;",
+        "}",
+        "static void *c_get_friends(void *t, int32_t u, int32_t p, const char *v) {",
+        "  (void)t; return (u > 0 && p > 0 && v && strcmp(v, \"SteamFriends017\") == 0) ? &g_friends : NULL;",
+        "}",
+        "static void *c_get_utils(void *t, int32_t p, const char *v) {",
+        "  (void)t; return (p > 0 && v && strcmp(v, \"SteamUtils010\") == 0) ? &g_utils : NULL;",
+        "}",
+        "static void *c_get_apps(void *t, int32_t u, int32_t p, const char *v) {",
+        "  (void)t; return (u > 0 && p > 0 && v && strcmp(v, \"STEAMAPPS_INTERFACE_VERSION008\") == 0) ? &g_apps : NULL;",
+        "}",
+        "static void *c_get_generic(void *t, int32_t u, int32_t p, const char *v) {",
+        "  (void)t; if (u <= 0 || p <= 0 || !v) return NULL;",
+        "  if (strcmp(v, \"SteamMatchMaking009\") == 0) return &g_mm;",
+        "  if (strcmp(v, \"SteamCustom001\") == 0) return &g_generic;",
+        "  return NULL;",
+        "}",
+        "static uint64_t g_slot0(void *t) { (void)t; return 0x4242ULL; }",
+        "static uint64_t c_slot7(void *t) { (void)t; return 0x7777ULL; }",
+        "static uint64_t mm_id1(void *t, uint64_t a1) { (void)t; return BASE_ID + 0x100000ULL + a1; }",
+        "static uint64_t mm_id2(void *t, uint64_t a1, uint64_t a2) { (void)t; return BASE_ID + 0x200000ULL + (a1 << 4) + a2; }",
+        "static uint64_t u_call5(void *t, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {",
+        "  (void)t; return a1 + a2 + a3 + a4 + a5;",
+        "}",
+        "static void *g_apps_vtbl[30];",
+        "static void *g_friends_vtbl[80];",
+        "static void *g_utils_vtbl[38];",
+        "static void *g_client_vtbl[25];",
+        "static void *g_mm_vtbl[38];",
+        "static void *g_generic_vtbl[4];",
+        "__attribute__((constructor)) static void init_vtbls(void) {",
+        "  g_user_vtbl[0] = (void *)u_huser; g_user_vtbl[1] = (void *)u_logged;",
+        "  g_user_vtbl[2] = (void *)u_id; g_user_vtbl[10] = (void *)u_slot10;",
+        "  g_user_vtbl[11] = (void *)u_call5; g_user_vtbl[13] = (void *)u_ticket;",
+        "  g_user_vtbl[14] = (void *)u_web_ticket; g_user_vtbl[16] = (void *)u_cancel_16;",
+        "  g_user_vtbl[17] = (void *)u_cancel_17;",
+        "  g_apps_vtbl[0] = (void *)a_sub; g_apps_vtbl[4] = (void *)a_lang;",
+        "  g_apps_vtbl[5] = (void *)a_langs; g_apps_vtbl[6] = (void *)a_sub_app;",
+        "  g_apps_vtbl[7] = (void *)a_dlc; g_apps_vtbl[20] = (void *)a_owner;",
+        "  g_apps_vtbl[21] = (void *)a_launch;",
+        "  g_friends_vtbl[0] = (void *)f_name; g_friends_vtbl[4] = (void *)f_id2;",
+        "  g_friends_vtbl[11] = (void *)f_nick; g_friends_vtbl[19] = (void *)f_id1;",
+        "  g_friends_vtbl[25] = (void *)f_id2; g_friends_vtbl[39] = (void *)f_id1;",
+        "  g_friends_vtbl[41] = (void *)f_id2; g_friends_vtbl[45] = (void *)f_rp;",
+        "  g_friends_vtbl[51] = (void *)f_id1; g_friends_vtbl[57] = (void *)f_id2;",
+        "  g_utils_vtbl[4] = (void *)ut_country; g_utils_vtbl[9] = (void *)ut_appid;",
+        "  g_utils_vtbl[16] = (void *)set_warn; g_utils_vtbl[17] = (void *)ut_overlay;",
+        "  g_utils_vtbl[18] = (void *)ut_telem; g_utils_vtbl[20] = (void *)ut_cfg;",
+        "  g_utils_vtbl[23] = (void *)ut_uilang; g_utils_vtbl[34] = (void *)ut_deck;",
+        "  g_client_vtbl[3] = (void *)c_local_user; g_client_vtbl[5] = (void *)c_get_user;",
+        "  g_client_vtbl[7] = (void *)c_slot7; g_client_vtbl[8] = (void *)c_get_friends;",
+        "  g_client_vtbl[9] = (void *)c_get_utils; g_client_vtbl[12] = (void *)c_get_generic;",
+        "  g_client_vtbl[15] = (void *)c_get_apps; g_client_vtbl[22] = (void *)set_warn;",
+        "  g_mm_vtbl[12] = (void *)mm_id1; g_mm_vtbl[18] = (void *)mm_id2; g_mm_vtbl[35] = (void *)mm_id1;",
+        "  g_generic_vtbl[0] = (void *)g_slot0;",
+        "  g_user.vtbl = g_user_vtbl; g_apps.vtbl = g_apps_vtbl; g_friends.vtbl = g_friends_vtbl;",
+        "  g_utils.vtbl = g_utils_vtbl; g_client.vtbl = g_client_vtbl;",
+        "  g_mm.vtbl = g_mm_vtbl; g_generic.vtbl = g_generic_vtbl;",
+        "}",
+        "void *CreateInterface(const char *name, int *rc) {",
+        "  if (rc) *rc = 0;",
+        "  if (name && strcmp(name, \"SteamClient021\") == 0) return &g_client;",
+        "  if (name && strcmp(name, \"SteamCustom001\") == 0) return &g_generic;",
+        "  if (rc) *rc = 1; return NULL;",
+        "}",
+        "int32_t Steam_CreateSteamPipe(void) { return ++g_pipe_seq; }",
+        "uint8_t Steam_BReleaseSteamPipe(int32_t p) { (void)p; return 1; }",
+        "int32_t Steam_ConnectToGlobalUser(int32_t p) { (void)p; enqueue_default_cbs(); return ++g_user_seq; }",
+        "void Steam_ReleaseUser(int32_t p, int32_t u) { (void)p; (void)u; }",
+        "uint8_t Steam_BLoggedOn(int32_t p, int32_t u) { (void)p; (void)u; return (uint8_t)g_logged_on; }",
+        "void Steam_ReleaseThreadLocalMemory(int all) { (void)all; }",
+        "uint8_t Steam_BGetCallback(int32_t p, CbMsg *m) {",
+        "  (void)p; if (!m || g_cb_cursor >= g_cb_count) return 0;",
+        "  m->user = g_user_seq;",
+        "  uint64_t idx = g_cb_cursor++;",
+        "  if (idx == 0) { m->cb = 163; m->param = (uint8_t *)&g_cb_163_data; m->len = 8; return 1; }",
+        "  if (idx == 1) { m->cb = 703; m->param = (uint8_t *)g_cb_703_a; m->len = 16; return 1; }",
+        "  if (idx == 2) { m->cb = 703; m->param = (uint8_t *)g_cb_703_b; m->len = 16; return 1; }",
+        "  if (idx == 3) { m->cb = 703; m->param = (uint8_t *)g_cb_703_c; m->len = 16; return 1; }",
+        "  if (idx == 4) { m->cb = 164; m->param = NULL; m->len = 0; return 1; }",
+        "  if (idx == 10) { m->cb = 200; m->param = (uint8_t *)&g_cb_200_data; m->len = 8; return 1; }",
+        "  return 0;",
+        "}",
+        "void Steam_FreeLastCallback(int32_t p) { (void)p; g_free_count++; }",
+        "uint8_t Steam_GetAPICallResult(int32_t p, uint64_t call, void *buf, int len, int exp, uint8_t *fail) {",
+        "  (void)p; if (fail) *fail = 0;",
+        "  if (call == 0xA001ULL && exp == 400 && buf && len >= 8) {",
+        "    uint64_t v = 0x55AA66BB77CC88DDULL; memcpy(buf, &v, 8); return 1;",
+        "  }",
+        "  if (call == 0xA002ULL && exp == 401) { if (fail) *fail = 1; return 1; }",
+        "  if (fail) *fail = 1; return 0;",
+        "}",
+    ]
+    for line in lines {
+        b.push_str(line)
+        b.push_byte(10u8)
+    }
+    let v = std.bytes.Bytes.into_vec(move b)
+    std.text.from_utf8_lossy(v.view_of())
+}
+
+priv fn mock_steamapi_c_source() -> str {
+    let b = std.bytes.Bytes.new()
+    let lines = [
+        "#include <stdint.h>",
+        "static uint8_t g_running = 0;",
+        "static const char g_path[] = \"/opt/mock-steam\";",
+        "uint8_t SteamAPI_Init(void) { g_running = 1; return 1; }",
+        "void SteamAPI_Shutdown(void) { g_running = 0; }",
+        "uint8_t SteamAPI_IsSteamRunning(void) { return g_running; }",
+        "void SteamAPI_RunCallbacks(void) {}",
+        "int32_t SteamAPI_GetHSteamUser(void) { return g_running ? 4 : 0; }",
+        "int32_t SteamAPI_GetHSteamPipe(void) { return g_running ? 9 : 0; }",
+        "const char *SteamAPI_GetSteamInstallPath(void) { return g_path; }",
+        "uint64_t mock_get_path_addr(void) { return (uint64_t)(uintptr_t)g_path; }",
+    ]
+    for line in lines {
+        b.push_str(line)
+        b.push_byte(10u8)
+    }
+    let v = std.bytes.Bytes.into_vec(move b)
+    std.text.from_utf8_lossy(v.view_of())
+}
+
+test "steam live mock exercises vtables CSteamID sret flat accessors callbacks and invalidation" {
+    let tmp = provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        std.r#test.TempDir.with_prefix("aspf-steam-live-")?
+    }
+    let root = tmp.path().clone()
+    defer {
+        provide { std.sys.SystemFs } {
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+    }
+    let dy_path = provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        compile_c_dylib(root, "mock_steamclient", mock_steamclient_c_source())?
+    }
+
+    provide { port_guest_mem.GuestMemSys, SteamBridgeSys, std.sys.Env.Test } {
+        let (scratch, slen) = alloc_guest_bytes(16384u64)?
+        defer { let _ = (try port_guest_mem.vm_free(scratch, slen)).is_ok() }
+
+        let ctx_log = scratch + 0x0000u64
+        let cb_log = scratch + 0x0400u64
+        let work = scratch + 0x1000u64
+        let base_id = 0x0110_0001_0000_002Au64
+
+        provide { RecordingContextInit(ctx_log), RecordingCallbacks(cb_log) } {
+            let st = SteamState.new()
+            st.set_allow_standard_paths(false)
+            st.set_dylib_path(dy_path)
+            st.set_app_id(480u32)
+            defer { st.destroy() }
+
+            // 1. Initialize live pipe session.
+            let err_va = work + 1u64
+            port_guest_mem.GuestMemSys.wr_u8(err_va, 0x5Au8)
+            assert dispatch_by_name_with_callbacks(mut st, "SteamAPI_InitFlat", err_va, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+            assert port_guest_mem.GuestMemSys.rd_u8(err_va) == 0u8
+            assert st.is_initialized()
+            assert st.bridge_mode() == .SteamClientPipe
+            assert is_tagged_steam_handle(st.library_handle())
+            assert dispatch_by_name_with_callbacks(mut st, "SteamAPI_IsSteamRunning", 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(1u64)
+            let pipe = dispatch_by_name_with_callbacks(mut st, "SteamAPI_GetHSteamPipe", 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+            let user_h = dispatch_by_name_with_callbacks(mut st, "SteamAPI_GetHSteamUser", 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+            assert pipe > 0u64
+            assert user_h > 0u64
+
+            // 2. Classic, versioned, and SteamInternal interface accessors.
+            let client = dispatch_by_name_with_callbacks(mut st, "SteamClient", 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+            let user21 = dispatch_by_name_with_callbacks(mut st, "SteamUser", 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+            let user21_v = dispatch_by_name_with_callbacks(mut st, "SteamAPI_SteamUser_v021", 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+            let user23 = dispatch_by_name_with_callbacks(mut st, "SteamAPI_SteamUser_v023", 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+            let apps = dispatch_by_name_with_callbacks(mut st, "SteamApps", 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+            let apps_v = dispatch_by_name_with_callbacks(mut st, "SteamAPI_SteamApps_v008", 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+            let friends = dispatch_by_name_with_callbacks(mut st, "SteamFriends", 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+            let friends_v = dispatch_by_name_with_callbacks(mut st, "SteamAPI_SteamFriends_v017", 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+            let utils = dispatch_by_name_with_callbacks(mut st, "SteamUtils", 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+            let utils_v = dispatch_by_name_with_callbacks(mut st, "SteamAPI_SteamUtils_v010", 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+            let mm = dispatch_by_name_with_callbacks(mut st, "SteamMatchmaking", 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+            assert client != 0u64
+            assert user21 != 0u64 && user21 == user21_v
+            assert user23 != 0u64 && user23 != user21
+            assert apps != 0u64 && apps == apps_v
+            assert friends != 0u64 && friends == friends_v
+            assert utils != 0u64 && utils == utils_v
+            assert mm != 0u64
+            // Unavailable interfaces return NULL (0) honestly.
+            assert dispatch_by_name_with_callbacks(mut st, "SteamInput", 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+            assert dispatch_by_name_with_callbacks(mut st, "SteamAPI_SteamInput_v006", 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+            assert dispatch_by_name_with_callbacks(mut st, "SteamVideo", 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+
+            // Distinct lpVtbl pointers & synthetic dispatch entries (incl. overflow).
+            let vt_client = port_guest_mem.GuestMemSys.rd_u64(client)
+            let vt_u21 = port_guest_mem.GuestMemSys.rd_u64(user21)
+            let vt_u23 = port_guest_mem.GuestMemSys.rd_u64(user23)
+            let vt_apps = port_guest_mem.GuestMemSys.rd_u64(apps)
+            let vt_friends = port_guest_mem.GuestMemSys.rd_u64(friends)
+            let vt_utils = port_guest_mem.GuestMemSys.rd_u64(utils)
+            assert vt_client != vt_u21 && vt_u21 != vt_u23 && vt_u21 != vt_apps
+            assert vt_apps != vt_friends && vt_friends != vt_utils
+            assert port_guest_mem.GuestMemSys.rd_u64(vt_u21 + 2u64 * 8u64) == vtbl_va_for_slot(2u32)
+            assert port_guest_mem.GuestMemSys.rd_u64(vt_u21 + 80u64 * 8u64) == VTBL_OVERFLOW_VA
+            assert port_guest_mem.GuestMemSys.rd_u64(vt_u21 + 255u64 * 8u64) == VTBL_OVERFLOW_VA
+            assert port_guest_mem.GuestMemSys.rd_u32(user21 + 8u64) == STEAM_OBJ_MAGIC
+            assert st.interface_kind(user21) == .Some(.User)
+            assert st.interface_kind(user23) == .Some(.User023)
+
+            // Zero raw host pointers leaked (guest objects != native pointers).
+            let native_user_ptr = call_vtbl(mut st, utils, 18u64, 8u64, 0u64, 0u64, 0u64)
+            let native_persona_ptr = call_vtbl(mut st, utils, 18u64, 9u64, 0u64, 0u64, 0u64)
+            let native_client_ptr = call_vtbl(mut st, utils, 18u64, 10u64, 0u64, 0u64, 0u64)
+            assert native_user_ptr != 0u64 && user21 != native_user_ptr && user23 != native_user_ptr
+            assert native_client_ptr != 0u64 && client != native_client_ptr
+
+            // SteamInternal_*Interface with unaligned version strings.
+            let ver_va = work + 67u64
+            write_cstr_unchecked(ver_va, "SteamClient021")
+            assert dispatch_by_name_with_callbacks(mut st, "SteamInternal_CreateInterface", ver_va, 0u64, 0u64, 0u64, 0u64) == .Some(client)
+            write_cstr_unchecked(ver_va, "SteamUser021")
+            assert dispatch_by_name_with_callbacks(mut st, "SteamInternal_FindOrCreateUserInterface", user_h, ver_va, 0u64, 0u64, 0u64) == .Some(user21)
+            // GameServer lookup with hSteamUser=0 fails honestly (returns 0) when mock requires user > 0.
+            assert dispatch_by_name_with_callbacks(mut st, "SteamInternal_FindOrCreateGameServerInterface", 0u64, ver_va, 0u64, 0u64, 0u64) == .Some(0u64)
+            write_cstr_unchecked(ver_va, "SteamCustom001")
+            let generic = dispatch_by_name_with_callbacks(mut st, "SteamInternal_CreateInterface", ver_va, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+            assert generic != 0u64 && st.interface_kind(generic) == .Some(.Generic)
+            // Generic vtable slots are rejected (returns 0, not 0x4242).
+            assert call_vtbl(mut st, generic, 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64
+            write_cstr_unchecked(ver_va, "DoesNotExist099")
+            assert dispatch_by_name_with_callbacks(mut st, "SteamInternal_CreateInterface", ver_va, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+
+            // ISteamClient child getters & CreateLocalUser (unaligned phPipe).
+            write_cstr_unchecked(ver_va, "SteamUtils010")
+            assert call_vtbl(mut st, client, 9u64, pipe, ver_va, 0u64, 0u64) == utils
+            write_cstr_unchecked(ver_va, "STEAMAPPS_INTERFACE_VERSION008")
+            assert call_vtbl(mut st, client, 15u64, user_h, pipe, ver_va, 0u64) == apps
+            write_cstr_unchecked(ver_va, "SteamFriends017")
+            assert call_vtbl(mut st, client, 8u64, user_h, pipe, ver_va, 0u64) == friends
+            let ph_pipe_va = work + 131u64 // unaligned
+            assert call_vtbl(mut st, client, 3u64, ph_pipe_va, 5u64, 0u64, 0u64) == 305u64
+            assert port_guest_mem.GuestMemSys.rd_u32(ph_pipe_va) == 77u32
+            // Unsupported Client slot 7 returns 0 (not 0x7777).
+            assert call_vtbl(mut st, client, 7u64, 0u64, 0u64, 0u64, 0u64) == 0u64
+
+            // SetWarningMessageHook interception (mock calls the passed fn ptr immediately!).
+            assert call_vtbl(mut st, client, 22u64, 0xDEAD_BEEF_1234_5678u64, 0u64, 0u64, 0u64) == 0u64
+            assert call_vtbl(mut st, utils, 18u64, 2u64, 0u64, 0u64, 0u64) == 1u64
+            assert call_vtbl(mut st, utils, 18u64, 3u64, 0u64, 0u64, 0u64) == 1u64
+            assert call_vtbl(mut st, utils, 16u64, 0u64, 0u64, 0u64, 0u64) == 0u64
+            assert call_vtbl(mut st, utils, 18u64, 2u64, 0u64, 0u64, 0u64) == 2u64
+            assert call_vtbl(mut st, utils, 18u64, 3u64, 0u64, 0u64, 0u64) == 0u64
+
+            // 3. CSteamID MSVC hidden-RDX sret (unaligned offsets +1,+3,+5,+7) vs flat RAX.
+            for off in [1u64, 3u64, 5u64, 7u64] {
+                let out_id = work + 256u64 + off
+                port_guest_mem.GuestMemSys.wr_u64(out_id, 0u64)
+                assert call_vtbl(mut st, user21, 2u64, out_id, 0u64, 0u64, 0u64) == out_id
+                assert port_guest_mem.GuestMemSys.rd_u64(out_id) == base_id
+            }
+            // Invalid out_id (NULL / low address) returns 0.
+            assert call_vtbl(mut st, user21, 2u64, 0u64, 0u64, 0u64, 0u64) == 0u64
+            assert call_vtbl(mut st, user21, 2u64, 0x1000u64, 0u64, 0u64, 0u64) == 0u64
+            // Apps::GetAppOwner (slot 20).
+            let out_sret = work + 291u64 // unaligned
+            assert call_vtbl(mut st, apps, 20u64, out_sret, 0u64, 0u64, 0u64) == out_sret
+            assert port_guest_mem.GuestMemSys.rd_u64(out_sret) == base_id + 7u64
+            // Friends CSteamID 1-arg and 2-arg slots (RDX=sret, R8=a1, R9=a2).
+            assert call_vtbl(mut st, friends, 4u64, out_sret, 3u64, 9u64, 0u64) == out_sret
+            assert port_guest_mem.GuestMemSys.rd_u64(out_sret) == base_id + (3u64 << 8) + 9u64
+            assert call_vtbl(mut st, friends, 19u64, out_sret, 5u64, 0u64, 0u64) == out_sret
+            assert port_guest_mem.GuestMemSys.rd_u64(out_sret) == base_id + (5u64 << 16)
+            assert call_vtbl(mut st, friends, 57u64, out_sret, 2u64, 4u64, 0u64) == out_sret
+            assert port_guest_mem.GuestMemSys.rd_u64(out_sret) == base_id + (2u64 << 8) + 4u64
+            assert call_vtbl(mut st, friends, 25u64, out_sret, 1u64, 2u64, 0u64) == out_sret
+            assert port_guest_mem.GuestMemSys.rd_u64(out_sret) == base_id + (1u64 << 8) + 2u64
+            assert call_vtbl(mut st, friends, 39u64, out_sret, 4u64, 0u64, 0u64) == out_sret
+            assert port_guest_mem.GuestMemSys.rd_u64(out_sret) == base_id + (4u64 << 16)
+            assert call_vtbl(mut st, friends, 41u64, out_sret, 7u64, 8u64, 0u64) == out_sret
+            assert port_guest_mem.GuestMemSys.rd_u64(out_sret) == base_id + (7u64 << 8) + 8u64
+            assert call_vtbl(mut st, friends, 51u64, out_sret, 6u64, 0u64, 0u64) == out_sret
+            assert port_guest_mem.GuestMemSys.rd_u64(out_sret) == base_id + (6u64 << 16)
+            // Matchmaking CSteamID slots 12, 18, 35.
+            assert call_vtbl(mut st, mm, 12u64, out_sret, 6u64, 0u64, 0u64) == out_sret
+            assert port_guest_mem.GuestMemSys.rd_u64(out_sret) == base_id + 0x10_0006u64
+            assert call_vtbl(mut st, mm, 18u64, out_sret, 2u64, 3u64, 0u64) == out_sret
+            assert port_guest_mem.GuestMemSys.rd_u64(out_sret) == base_id + 0x20_0023u64
+            assert call_vtbl(mut st, mm, 35u64, out_sret, 11u64, 0u64, 0u64) == out_sret
+            assert port_guest_mem.GuestMemSys.rd_u64(out_sret) == base_id + 0x10_000Bu64
+            // Flat C SteamAPI_ISteamUser_GetSteamID returns u64 directly in RAX (no sret).
+            assert dispatch_by_name_with_callbacks(mut st, "SteamAPI_ISteamUser_GetSteamID", user21, 0u64, 0u64, 0u64, 0u64) == .Some(base_id)
+            assert dispatch_by_name_with_callbacks(mut st, "SteamAPI_ISteamUser_GetSteamID", user23, 0u64, 0u64, 0u64, 0u64) == .Some(base_id)
+            // Wrong SteamKind rejected.
+            assert dispatch_by_name_with_callbacks(mut st, "SteamAPI_ISteamUser_GetSteamID", apps, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+
+            // Excluded User slot 10 (GetVoice) returns 0; overflow slot 80 returns 0; 5-arg slot 11 reads stack.
+            assert call_vtbl(mut st, user21, 10u64, 0u64, 0u64, 0u64, 0u64) == 0u64
+            assert call_vtbl(mut st, user21, 80u64, 0u64, 0u64, 0u64, 0u64) == 0u64
+            let rsp_va = work + 513u64 // unaligned stack pointer
+            port_guest_mem.GuestMemSys.wr_u64(rsp_va + 0x20u64, 40u64)
+            port_guest_mem.GuestMemSys.wr_u64(rsp_va + 0x28u64, 50u64)
+            assert call_vtbl(mut st, user21, 11u64, 10u64, 20u64, 30u64, rsp_va) == 150u64
+
+            // 4. Flat accessors: bool masking, honest ownership, concurrent staged strings.
+            assert dispatch_by_name_with_callbacks(mut st, "SteamAPI_ISteamUser_BLoggedOn", user21, 0u64, 0u64, 0u64, 0u64) == .Some(1u64)
+            assert dispatch_by_name_with_callbacks(mut st, "SteamAPI_ISteamUser_BLoggedOn", 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(1u64)
+            assert call_vtbl(mut st, user21, 1u64, 0u64, 0u64, 0u64, 0u64) == 1u64
+            // BIsSubscribed starts false (mock returns 0xAA00, upper byte dirty -> must yield 0).
+            assert dispatch_by_name_with_callbacks(mut st, "SteamAPI_ISteamApps_BIsSubscribed", apps, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+            assert dispatch_by_name_with_callbacks(mut st, "SteamAPI_ISteamApps_BIsSubscribedApp", apps, 480u64, 0u64, 0u64, 0u64) == .Some(1u64)
+            assert dispatch_by_name_with_callbacks(mut st, "SteamAPI_ISteamApps_BIsSubscribedApp", apps, 999u64, 0u64, 0u64, 0u64) == .Some(0u64)
+            assert dispatch_by_name_with_callbacks(mut st, "SteamAPI_ISteamApps_BIsDlcInstalled", apps, 481u64, 0u64, 0u64, 0u64) == .Some(1u64)
+            assert dispatch_by_name_with_callbacks(mut st, "SteamAPI_ISteamApps_BIsDlcInstalled", apps, 482u64, 0u64, 0u64, 0u64) == .Some(0u64)
+            assert dispatch_by_name_with_callbacks(mut st, "SteamAPI_ISteamApps_BIsSubscribedApp", user21, 480u64, 0u64, 0u64, 0u64) == .Some(0u64)
+            // Utils bools & GetAppID (upper 32 bits dirty -> masked to 480).
+            assert dispatch_by_name_with_callbacks(mut st, "SteamAPI_ISteamUtils_GetAppID", utils, 0u64, 0u64, 0u64, 0u64) == .Some(480u64)
+            assert dispatch_by_name_with_callbacks(mut st, "SteamAPI_ISteamUtils_IsOverlayEnabled", utils, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+            assert dispatch_by_name_with_callbacks(mut st, "SteamAPI_ISteamUtils_IsSteamRunningOnSteamDeck", utils, 0u64, 0u64, 0u64, 0u64) == .Some(1u64)
+
+            // Flip logged_on=0 and subscribed=1 in mock and verify live reflection.
+            let _ = call_vtbl(mut st, utils, 20u64, 2u64, 0u64, 0u64, 0u64)
+            let _ = call_vtbl(mut st, utils, 20u64, 3u64, 1u64, 0u64, 0u64)
+            assert dispatch_by_name_with_callbacks(mut st, "SteamAPI_ISteamUser_BLoggedOn", user21, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+            assert dispatch_by_name_with_callbacks(mut st, "SteamAPI_ISteamApps_BIsSubscribed", apps, 0u64, 0u64, 0u64, 0u64) == .Some(1u64)
+
+            // Staged strings stay concurrently valid and never equal raw native pointer.
+            let s_persona = dispatch_by_name_with_callbacks(mut st, "SteamAPI_ISteamFriends_GetPersonaName", friends, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+            let s_lang = dispatch_by_name_with_callbacks(mut st, "SteamAPI_ISteamApps_GetCurrentGameLanguage", apps, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+            let s_langs = dispatch_by_name_with_callbacks(mut st, "SteamAPI_ISteamApps_GetAvailableGameLanguages", apps, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+            let s_country = dispatch_by_name_with_callbacks(mut st, "SteamAPI_ISteamUtils_GetIPCountry", utils, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+            let s_ui = call_vtbl(mut st, utils, 23u64, 0u64, 0u64, 0u64, 0u64)
+            assert s_persona != native_persona_ptr
+            assert s_persona != s_lang && s_lang != s_langs && s_langs != s_country
+            assert read_cstr_unchecked(s_persona) == "MockPilot"
+            assert read_cstr_unchecked(s_lang) == "english"
+            assert read_cstr_unchecked(s_langs) == "english,japanese"
+            assert read_cstr_unchecked(s_country) == "JP"
+            assert read_cstr_unchecked(s_ui) == "japanese"
+            // String-arg vtable calls (GetLaunchQueryParam, GetFriendRichPresence) & nullable GetPlayerNickname.
+            let key_va = work + 603u64
+            write_cstr_unchecked(key_va, "mode")
+            assert read_cstr_unchecked(call_vtbl(mut st, apps, 21u64, key_va, 0u64, 0u64, 0u64)) == "coop"
+            write_cstr_unchecked(key_va, "absent")
+            let s_empty = call_vtbl(mut st, apps, 21u64, key_va, 0u64, 0u64, 0u64)
+            assert s_empty != 0u64 && read_cstr_unchecked(s_empty) == ""
+            write_cstr_unchecked(key_va, "map")
+            assert read_cstr_unchecked(call_vtbl(mut st, friends, 45u64, base_id, key_va, 0u64, 0u64)) == "arena"
+            assert call_vtbl(mut st, friends, 11u64, base_id, 0u64, 0u64, 0u64) == 0u64
+            assert read_cstr_unchecked(call_vtbl(mut st, friends, 11u64, base_id + 1u64, 0u64, 0u64, 0u64)) == "Ace"
+            // NULL persona from native stages as valid empty guest string "".
+            let _ = call_vtbl(mut st, utils, 20u64, 4u64, 1u64, 0u64, 0u64)
+            let s_null_p = dispatch_by_name_with_callbacks(mut st, "SteamAPI_ISteamFriends_GetPersonaName", friends, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+            assert s_null_p != 0u64 && read_cstr_unchecked(s_null_p) == ""
+            let _ = call_vtbl(mut st, utils, 20u64, 4u64, 0u64, 0u64, 0u64)
+
+            // Auth session ticket (v021 3-arg & v023 4-arg, unaligned ticket & pcbTicket & identity).
+            let tkt_va = work + 701u64
+            let pcb_va = work + 781u64
+            let _ = call_vtbl(mut st, utils, 20u64, 6u64, 1u64, 0u64, 0u64)
+            assert dispatch_by_name_with_callbacks(mut st, "SteamAPI_ISteamUser_GetAuthSessionTicket", user21, tkt_va, 64u64, pcb_va, 0u64) == .Some(55u64)
+            assert port_guest_mem.GuestMemSys.rd_u32(pcb_va) == 6u32
+            assert read_cstr_unchecked(tkt_va) == "V21OK!"
+            let _ = call_vtbl(mut st, utils, 20u64, 6u64, 0u64, 0u64, 0u64)
+            let id_va = work + 803u64
+            port_guest_mem.GuestMemSys.zero(id_va, 136u64)
+            port_guest_mem.GuestMemSys.wr_u8(id_va + 0u64, 0x12u8)
+            port_guest_mem.GuestMemSys.wr_u8(id_va + 8u64, 0x34u8)
+            port_guest_mem.GuestMemSys.wr_u64(rsp_va + 0x20u64, id_va)
+            assert dispatch_by_name_with_callbacks(mut st, "SteamAPI_ISteamUser_GetAuthSessionTicket", user23, tkt_va, 64u64, pcb_va, rsp_va) == .Some(77u64)
+            assert port_guest_mem.GuestMemSys.rd_u32(pcb_va) == 6u32
+            assert read_cstr_unchecked(tkt_va) == "TKT99!"
+            assert call_vtbl(mut st, utils, 18u64, 7u64, 0u64, 0u64, 0u64) == 0x3412u64
+            // Failed ticket zeroes *pcbTicket.
+            let _ = call_vtbl(mut st, utils, 20u64, 1u64, 1u64, 0u64, 0u64)
+            assert dispatch_by_name_with_callbacks(mut st, "SteamAPI_ISteamUser_GetAuthSessionTicket", user23, tkt_va, 64u64, pcb_va, rsp_va) == .Some(0u64)
+            assert port_guest_mem.GuestMemSys.rd_u32(pcb_va) == 0u32
+            // CancelAuthTicket dispatches slot 16 for v021 and slot 17 for v023.
+            let _ = dispatch_by_name_with_callbacks(mut st, "SteamAPI_ISteamUser_CancelAuthTicket", user21, 55u64, 0u64, 0u64, 0u64)
+            assert call_vtbl(mut st, utils, 18u64, 4u64, 0u64, 0u64, 0u64) == 16u64
+            assert call_vtbl(mut st, utils, 18u64, 5u64, 0u64, 0u64, 0u64) == 55u64
+            let _ = dispatch_by_name_with_callbacks(mut st, "SteamAPI_ISteamUser_CancelAuthTicket", user23, 77u64, 0u64, 0u64, 0u64)
+            assert call_vtbl(mut st, utils, 18u64, 4u64, 0u64, 0u64, 0u64) == 17u64
+            assert call_vtbl(mut st, utils, 18u64, 5u64, 0u64, 0u64, 0u64) == 77u64
+            // GetAuthTicketForWebApi: rejected on v021; NULL, empty, and named on v023.
+            assert dispatch_by_name_with_callbacks(mut st, "SteamAPI_ISteamUser_GetAuthTicketForWebApi", user21, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+            assert dispatch_by_name_with_callbacks(mut st, "SteamAPI_ISteamUser_GetAuthTicketForWebApi", user23, 0u64, 0u64, 0u64, 0u64) == .Some(81u64)
+            assert call_vtbl(mut st, utils, 18u64, 6u64, 0u64, 0u64, 0u64) == 1u64
+            write_cstr_unchecked(key_va, "")
+            assert dispatch_by_name_with_callbacks(mut st, "SteamAPI_ISteamUser_GetAuthTicketForWebApi", user23, key_va, 0u64, 0u64, 0u64) == .Some(82u64)
+            write_cstr_unchecked(key_va, "auth.service")
+            assert dispatch_by_name_with_callbacks(mut st, "SteamAPI_ISteamUser_GetAuthTicketForWebApi", user23, key_va, 0u64, 0u64, 0u64) == .Some(83u64)
+            assert call_vtbl(mut st, user23, 14u64, key_va, 0u64, 0u64, 0u64) == 83u64
+
+            // 5. SteamInternal_ContextInit (unaligned ctx_data_va, once per session counter).
+            let ctx_data = work + 1027u64
+            port_guest_mem.GuestMemSys.wr_u64(ctx_data + 0u64, 0x1_4000_9999u64)
+            port_guest_mem.GuestMemSys.wr_u64(ctx_data + 8u64, 0u64)
+            assert dispatch_by_name_with_callbacks(mut st, "SteamInternal_ContextInit", ctx_data, 0u64, 0u64, 0u64, 0u64) == .Some(ctx_data + 16u64)
+            assert dispatch_by_name_with_callbacks(mut st, "SteamInternal_ContextInit", ctx_data, 0u64, 0u64, 0u64, 0u64) == .Some(ctx_data + 16u64)
+            assert port_guest_mem.GuestMemSys.rd_u64(ctx_log) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u64(ctx_log + 8u64) == 0x1_4000_9999u64
+            assert port_guest_mem.GuestMemSys.rd_u64(ctx_log + 16u64) == ctx_data + 16u64
+
+            // 6. SteamAPI_RunCallbacks pumping (unaligned CCallbackBase + unaligned vtbl).
+            let cb_vtbl = work + 1205u64
+            port_guest_mem.GuestMemSys.wr_u64(cb_vtbl + 0u64, 0x1_4001_0000u64) // slot 0: call result
+            port_guest_mem.GuestMemSys.wr_u64(cb_vtbl + 8u64, 0x1_4001_0010u64) // slot 1: broadcast
+            let cb_163 = work + 1235u64
+            let cb_164 = work + 1267u64
+            let cb_703 = work + 1299u64
+            let cr_a = work + 1331u64
+            let cr_b = work + 1363u64
+            let cr_c = work + 1395u64
+            for p in [cb_163, cb_164, cb_703, cr_a, cr_b, cr_c] {
+                port_guest_mem.GuestMemSys.zero(p, 16u64)
+                port_guest_mem.GuestMemSys.wr_u64(p, cb_vtbl)
+            }
+            let _ = dispatch_by_name_with_callbacks(mut st, "SteamAPI_RegisterCallback", cb_163, 163u64, 0u64, 0u64, 0u64)
+            let cb_unreg = work + 1427u64
+            port_guest_mem.GuestMemSys.zero(cb_unreg, 16u64)
+            port_guest_mem.GuestMemSys.wr_u64(cb_unreg, cb_vtbl)
+            let _ = dispatch_by_name_with_callbacks(mut st, "SteamAPI_RegisterCallback", cb_unreg, 163u64, 0u64, 0u64, 0u64)
+            let _ = dispatch_by_name_with_callbacks(mut st, "SteamAPI_UnregisterCallback", cb_unreg, 0u64, 0u64, 0u64, 0u64)
+            let _ = dispatch_by_name_with_callbacks(mut st, "SteamAPI_RegisterCallback", cb_164, 164u64, 0u64, 0u64, 0u64)
+            let _ = dispatch_by_name_with_callbacks(mut st, "SteamAPI_RegisterCallback", cb_703, 703u64, 0u64, 0u64, 0u64)
+            let _ = dispatch_by_name_with_callbacks(mut st, "SteamAPI_RegisterCallResult", cr_a, 0xA001u64, 0u64, 0u64, 0u64)
+            let _ = dispatch_by_name_with_callbacks(mut st, "SteamAPI_RegisterCallResult", cr_b, 0xA002u64, 0u64, 0u64, 0u64)
+            let _ = dispatch_by_name_with_callbacks(mut st, "SteamAPI_RegisterCallResult", cr_c, 0xA003u64, 0u64, 0u64, 0u64)
+            let _ = dispatch_by_name_with_callbacks(mut st, "SteamAPI_RunCallbacks", 0u64, 0u64, 0u64, 0u64, 0u64)
+            // Expected invocations:
+            // 0: broadcast 163
+            // 1: call_result 0xA001 (ok, sample=0x55AA66BB77CC88DD)
+            // 2: broadcast 703 (intact hAsyncCall=0xA001, not clobbered by call_result buffer!)
+            // 3: call_result 0xA002 (io_failure=1)
+            // 4: broadcast 703 (0xA002)
+            // 5: call_result 0xA003 (oversized -> io_failure=1)
+            // 6: broadcast 703 (0xA003)
+            // 7: broadcast 164 (empty param_va=0)
+            assert port_guest_mem.GuestMemSys.rd_u64(cb_log) == 8u64
+            let e0 = cb_log + 8u64
+            assert port_guest_mem.GuestMemSys.rd_u64(e0 + 0u64) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u64(e0 + 8u64) == 0x1_4001_0010u64
+            assert port_guest_mem.GuestMemSys.rd_u64(e0 + 16u64) == cb_163
+            assert port_guest_mem.GuestMemSys.rd_u64(e0 + 48u64) == 0x1122_3344_5566_7788u64
+            let e1 = cb_log + 8u64 + 64u64
+            assert port_guest_mem.GuestMemSys.rd_u64(e1 + 0u64) == 2u64
+            assert port_guest_mem.GuestMemSys.rd_u64(e1 + 8u64) == 0x1_4001_0000u64
+            assert port_guest_mem.GuestMemSys.rd_u64(e1 + 16u64) == cr_a
+            assert port_guest_mem.GuestMemSys.rd_u64(e1 + 32u64) == 0xA001u64
+            assert port_guest_mem.GuestMemSys.rd_u64(e1 + 40u64) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u64(e1 + 48u64) == 0x55AA_66BB_77CC_88DDu64
+            let e2 = cb_log + 8u64 + 128u64
+            assert port_guest_mem.GuestMemSys.rd_u64(e2 + 0u64) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u64(e2 + 16u64) == cb_703
+            assert port_guest_mem.GuestMemSys.rd_u64(e2 + 48u64) == 0xA001u64
+            let e3 = cb_log + 8u64 + 192u64
+            assert port_guest_mem.GuestMemSys.rd_u64(e3 + 32u64) == 0xA002u64
+            assert port_guest_mem.GuestMemSys.rd_u64(e3 + 40u64) == 1u64
+            let e5 = cb_log + 8u64 + 320u64
+            assert port_guest_mem.GuestMemSys.rd_u64(e5 + 32u64) == 0xA003u64
+            assert port_guest_mem.GuestMemSys.rd_u64(e5 + 40u64) == 1u64
+            let e7 = cb_log + 8u64 + 448u64
+            assert port_guest_mem.GuestMemSys.rd_u64(e7 + 16u64) == cb_164
+            assert port_guest_mem.GuestMemSys.rd_u64(e7 + 24u64) == 0u64
+            assert st.call_result_count() == 0u64
+            assert (port_guest_mem.GuestMemSys.rd_u8(cr_a + CALLBACK_OFF_FLAGS) & K_E_CALLBACK_FLAGS_REGISTERED) == 0u8
+            assert call_vtbl(mut st, utils, 18u64, 1u64, 0u64, 0u64, 0u64) == 5u64
+
+            // ManualDispatch isolates queue from SteamAPI_RunCallbacks.
+            let _ = dispatch_by_name_with_callbacks(mut st, "SteamAPI_ManualDispatch_Init", 0u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = call_vtbl(mut st, utils, 20u64, 5u64, 0u64, 0u64, 0u64)
+            let _ = dispatch_by_name_with_callbacks(mut st, "SteamAPI_RunCallbacks", 0u64, 0u64, 0u64, 0u64, 0u64)
+            let msg_va = work + 1501u64
+            assert dispatch_by_name_with_callbacks(mut st, "SteamAPI_ManualDispatch_GetNextCallback", pipe, msg_va, 0u64, 0u64, 0u64) == .Some(1u64)
+            assert port_guest_mem.GuestMemSys.rd_u32(msg_va + CALLBACK_MSG_OFF_ID) == 200u32
+            let p200 = port_guest_mem.GuestMemSys.rd_u64(msg_va + CALLBACK_MSG_OFF_PARAM)
+            assert port_guest_mem.GuestMemSys.rd_u64(p200) == 0xCAFE_0000_BEEF_1234u64
+            let _ = dispatch_by_name_with_callbacks(mut st, "SteamAPI_ManualDispatch_FreeLastCallback", pipe, 0u64, 0u64, 0u64, 0u64)
+
+            // Tampering with guest object header bytes cannot change host-tracked kind.
+            port_guest_mem.GuestMemSys.wr_u32(apps + 12u64, SteamKind.User.to_u8().to_u32())
+            assert st.interface_kind(apps) == .Some(.Apps)
+            assert dispatch_by_name_with_callbacks(mut st, "SteamAPI_ISteamUser_GetSteamID", apps, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+
+            // 7. Shutdown invalidates all pointers & re-init allocates fresh non-colliding VAs.
+            let _ = dispatch_by_name_with_callbacks(mut st, "SteamAPI_Shutdown", 0u64, 0u64, 0u64, 0u64, 0u64)
+            assert !st.is_initialized()
+            assert !st.is_live_interface(user21)
+            assert st.interface_count() == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u8(s_persona) == 0u8
+            assert dispatch_by_name_with_callbacks(mut st, "SteamAPI_ISteamUser_GetSteamID", user21, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+            port_guest_mem.GuestMemSys.wr_u64(out_sret, 0x1234u64)
+            assert call_vtbl(mut st, user21, 2u64, out_sret, 0u64, 0u64, 0u64) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u64(out_sret) == 0x1234u64
+            assert dispatch_by_name_with_callbacks(mut st, "SteamUser", 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+            // Re-init: fresh VA, old VA stays dead, ContextInit fires again (counter bumped).
+            assert dispatch_by_name_with_callbacks(mut st, "SteamAPI_Init", 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(1u64)
+            let user21_new = dispatch_by_name_with_callbacks(mut st, "SteamUser", 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+            assert user21_new != 0u64 && user21_new != user21
+            assert dispatch_by_name_with_callbacks(mut st, "SteamAPI_ISteamUser_GetSteamID", user21, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+            assert dispatch_by_name_with_callbacks(mut st, "SteamAPI_ISteamUser_GetSteamID", user21_new, 0u64, 0u64, 0u64, 0u64) == .Some(base_id)
+            assert dispatch_by_name_with_callbacks(mut st, "SteamInternal_ContextInit", ctx_data, 0u64, 0u64, 0u64, 0u64) == .Some(ctx_data + 16u64)
+            assert port_guest_mem.GuestMemSys.rd_u64(ctx_log) == 2u64
+
+            // Raw generation-checked C interface handle rejection on stale/invalid handles.
+            let raw_lib = st.library_handle() & STEAM_LIB_PAYLOAD_MASK
+            let cli_h = SteamBridgeSys.get_client_interface(raw_lib, SteamKind.Client.to_u8())
+            assert cli_h != 0u64 && (cli_h >> 56) == 0u64
+            SteamBridgeSys.release_session_interfaces(raw_lib)
+            let out_tmp: u64 = 0u64
+            assert SteamBridgeSys.iface_call_csteamid(raw_lib, cli_h, 2u32, 0u32, 0u64, 0u64, mut out_tmp) == 0i32
+            assert SteamBridgeSys.iface_call_csteamid(raw_lib, cli_h | (1u64 << 56), 2u32, 0u32, 0u64, 0u64, mut out_tmp) == 0i32
+            assert SteamBridgeSys.iface_call_csteamid(raw_lib, 0u64, 2u32, 0u32, 0u64, 0u64, mut out_tmp) == 0i32
+            assert SteamBridgeSys.iface_call(raw_lib, cli_h, 0u32, 0u32, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64
+        }
+    }
+}
+
+test "steam live mock exercises libsteam_api dylib mode and install path staging" {
+    let tmp = provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        std.r#test.TempDir.with_prefix("aspf-steam-api-")?
+    }
+    let root = tmp.path().clone()
+    defer {
+        provide { std.sys.SystemFs } {
+            std.r#test.TempDir.close_quiet(move tmp)
+        }
+    }
+    let dy_path = provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        compile_c_dylib(root, "mock_steamapi", mock_steamapi_c_source())?
+    }
+
+    provide { port_guest_mem.GuestMemSys, SteamBridgeSys, std.sys.Env.Test, ContextInitHook.Noop } {
+        let st = SteamState.new()
+        st.set_allow_standard_paths(false)
+        st.set_dylib_path(dy_path)
+        st.set_app_id(480u32)
+        defer { st.destroy() }
+
+        assert dispatch_by_name(mut st, "SteamAPI_Init", 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(1u64)
+        assert st.bridge_mode() == .SteamApiDylib
+        assert dispatch_by_name(mut st, "SteamAPI_IsSteamRunning", 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(1u64)
+        assert dispatch_by_name(mut st, "SteamAPI_GetHSteamUser", 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(4u64)
+        assert dispatch_by_name(mut st, "SteamAPI_GetHSteamPipe", 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(9u64)
+        let path_va = dispatch_by_name(mut st, "SteamAPI_GetSteamInstallPath", 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+        assert path_va != 0u64
+        assert read_cstr_unchecked(path_va) == "/opt/mock-steam"
+        // Without SteamClient or SteamInternal_FindOrCreateUserInterface, accessors return NULL.
+        assert dispatch_by_name(mut st, "SteamUser", 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+        assert dispatch_by_name(mut st, "SteamClient", 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+        let _ = dispatch_by_name(mut st, "SteamAPI_RunCallbacks", 0u64, 0u64, 0u64, 0u64, 0u64)
+        let _ = dispatch_by_name(mut st, "SteamAPI_Shutdown", 0u64, 0u64, 0u64, 0u64, 0u64)
+        assert dispatch_by_name(mut st, "SteamAPI_IsSteamRunning", 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+    }
+}
