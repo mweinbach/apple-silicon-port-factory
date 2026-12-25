@@ -44,14 +44,19 @@ pub const CMSG_DATA: u32 = 1
 pub const CMSG_SIGNED: u32 = 2
 pub const CMSG_TYPE_PARAM: u32 = 1
 pub const CMSG_CONTENT_PARAM: u32 = 2
+pub const CMSG_BARE_CONTENT_PARAM: u32 = 3
 pub const CMSG_INNER_CONTENT_TYPE_PARAM: u32 = 4
 pub const CMSG_SIGNER_COUNT_PARAM: u32 = 5
 pub const CMSG_SIGNER_INFO_PARAM: u32 = 6
 pub const CMSG_SIGNER_CERT_INFO_PARAM: u32 = 7
+pub const CMSG_SIGNER_AUTH_ATTR_PARAM: u32 = 9
 pub const CMSG_CERT_COUNT_PARAM: u32 = 11
 pub const CMSG_CERT_PARAM: u32 = 12
 pub const CMSG_CRL_COUNT_PARAM: u32 = 13
+pub const CMSG_CRL_PARAM: u32 = 14
+pub const CMSG_ENCODED_MESSAGE: u32 = 29
 pub const CMSG_VERSION_PARAM: u32 = 30
+pub const CMSG_CMS_SIGNER_INFO_PARAM: u32 = 39
 
 // `CryptQueryObject` object, content, and format constants.
 pub const CERT_QUERY_OBJECT_FILE: u32 = 1
@@ -106,6 +111,8 @@ pub const CERT_INFO_SIZE: u64 = 208
 pub const CERT_EXTENSION_SIZE: u64 = 32
 /// Win64 `CMSG_SIGNER_INFO` size (`0x88` = 136 bytes).
 pub const CMSG_SIGNER_INFO_SIZE: u64 = 136
+/// Win64 `CMSG_CMS_SIGNER_INFO` size (`0x90` = 144 bytes).
+pub const CMSG_CMS_SIGNER_INFO_SIZE: u64 = 144
 
 priv const WIN_CERT_TYPE_PKCS_SIGNED_DATA: u16 = 0x0002
 
@@ -130,12 +137,28 @@ priv struct FlatPacker {
     buf: std.bytes.Bytes
 }
 
-priv fn FlatPacker.with_header(header_size: u64) -> FlatPacker {
+priv fn flat_packer_with_header(header_size: u64) -> FlatPacker {
     let buf = std.bytes.Bytes.with_capacity(header_size + 128)
     for _ in 0u64..header_size {
         buf.push_byte(0u8)
     }
     FlatPacker { buf }
+}
+
+priv fn FlatPacker.with_header(header_size: u64) -> FlatPacker {
+    flat_packer_with_header(header_size)
+}
+
+priv fn fp_push_bytes_at(mut p: FlatPacker, data: [u8]) -> u64 {
+    p.push_bytes_at(data)
+}
+
+priv fn fp_write_u32(mut p: FlatPacker, off: u64, v: u32) {
+    p.write_u32(off, v)
+}
+
+priv fn fp_write_u64(mut p: FlatPacker, off: u64, v: u64) {
+    p.write_u64(off, v)
 }
 
 priv fn FlatPacker.align8(mut p: FlatPacker) {
@@ -420,6 +443,55 @@ priv fn pack_san_info(entries: [ParsedSanEntry], base: u64) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move p.buf)
 }
 
+priv fn write_crypt_attributes_field(
+    mut p: FlatPacker,
+    field_off: u64,
+    attrs: [ParsedAttribute],
+    base: u64,
+) {
+    let n = attrs.len()
+    p.write_u32(field_off, n.to_u32())
+    if n == 0u64 {
+        p.write_u64(field_off + 8u64, 0u64)
+        return
+    }
+    p.align8()
+    let arr_off = p.buf.len()
+    for _ in 0u64..(n * 24u64) {
+        p.buf.push_byte(0u8)
+    }
+    p.write_u64(field_off + 8u64, ptr_reloc_or_zero(base, arr_off))
+    for i in 0u64..n {
+        let a = attrs[i]
+        let slot = arr_off + (i * 24u64)
+        let oid_off = p.push_cstr_at(a.oid)
+        p.write_u64(slot + 0x00, ptr_reloc_or_zero(base, oid_off))
+        let nv = a.values.len()
+        p.write_u32(slot + 0x08, nv.to_u32())
+        if nv > 0u64 {
+            p.align8()
+            let vals_off = p.buf.len()
+            for _ in 0u64..(nv * 16u64) {
+                p.buf.push_byte(0u8)
+            }
+            p.write_u64(slot + 0x10, ptr_reloc_or_zero(base, vals_off))
+            for j in 0u64..nv {
+                let v = a.values[j].view_of()
+                let vslot = vals_off + (j * 16u64)
+                let voff = p.push_bytes_at(v)
+                p.write_u32(vslot + 0x00, v.len().to_u32())
+                p.write_u64(vslot + 0x08, ptr_reloc_or_zero(base, voff))
+            }
+        }
+    }
+}
+
+priv fn pack_crypt_attributes(attrs: [ParsedAttribute], base: u64) -> Vec<u8> {
+    let p = FlatPacker.with_header(16)
+    write_crypt_attributes_field(mut p, 0x00, attrs, base)
+    std.bytes.Bytes.into_vec(move p.buf)
+}
+
 priv fn pack_cmsg_signer_info(si: ParsedSignerInfo, base: u64) -> Vec<u8> {
     let p = FlatPacker.with_header(CMSG_SIGNER_INFO_SIZE)
     p.write_u32(0x00, si.version)
@@ -447,6 +519,50 @@ priv fn pack_cmsg_signer_info(si: ParsedSignerInfo, base: u64) -> Vec<u8> {
     let eh_off = p.push_bytes_at(si.encrypted_hash.view_of())
     p.write_u32(0x58, si.encrypted_hash.len().to_u32())
     p.write_u64(0x60, ptr_reloc_or_zero(base, eh_off))
+
+    write_crypt_attributes_field(mut p, 0x68, si.signed_attrs.view_of(), base)
+    write_crypt_attributes_field(mut p, 0x78, si.unsigned_attrs.view_of(), base)
+
+    std.bytes.Bytes.into_vec(move p.buf)
+}
+
+priv fn pack_cmsg_cms_signer_info(si: ParsedSignerInfo, base: u64) -> Vec<u8> {
+    let p = FlatPacker.with_header(CMSG_CMS_SIGNER_INFO_SIZE)
+    p.write_u32(0x00, si.version)
+
+    if si.sid_is_ski {
+        p.write_u32(0x08, CERT_ID_KEY_IDENTIFIER)
+        let ski_off = p.push_bytes_at(si.subject_key_id.view_of())
+        p.write_u32(0x10, si.subject_key_id.len().to_u32())
+        p.write_u64(0x18, ptr_reloc_or_zero(base, ski_off))
+    } else {
+        p.write_u32(0x08, CERT_ID_ISSUER_SERIAL_NUMBER)
+        let iss_off = p.push_bytes_at(si.issuer_der.view_of())
+        p.write_u32(0x10, si.issuer_der.len().to_u32())
+        p.write_u64(0x18, ptr_reloc_or_zero(base, iss_off))
+        let ser_off = p.push_bytes_at(si.serial_le.view_of())
+        p.write_u32(0x20, si.serial_le.len().to_u32())
+        p.write_u64(0x28, ptr_reloc_or_zero(base, ser_off))
+    }
+
+    let hoid_off = p.push_cstr_at(si.hash_alg_oid)
+    p.write_u64(0x30, ptr_reloc_or_zero(base, hoid_off))
+    let hpar_off = p.push_bytes_at(si.hash_alg_params.view_of())
+    p.write_u32(0x38, si.hash_alg_params.len().to_u32())
+    p.write_u64(0x40, ptr_reloc_or_zero(base, hpar_off))
+
+    let soid_off = p.push_cstr_at(si.sig_alg_oid)
+    p.write_u64(0x48, ptr_reloc_or_zero(base, soid_off))
+    let spar_off = p.push_bytes_at(si.sig_alg_params.view_of())
+    p.write_u32(0x50, si.sig_alg_params.len().to_u32())
+    p.write_u64(0x58, ptr_reloc_or_zero(base, spar_off))
+
+    let eh_off = p.push_bytes_at(si.encrypted_hash.view_of())
+    p.write_u32(0x60, si.encrypted_hash.len().to_u32())
+    p.write_u64(0x68, ptr_reloc_or_zero(base, eh_off))
+
+    write_crypt_attributes_field(mut p, 0x70, si.signed_attrs.view_of(), base)
+    write_crypt_attributes_field(mut p, 0x80, si.unsigned_attrs.view_of(), base)
 
     std.bytes.Bytes.into_vec(move p.buf)
 }
@@ -891,6 +1007,20 @@ pub fn crypt_msg_get_param(
             }
             write_blob_two_call(msg.content.view_of(), pv_data, pcb_data)
         }
+        CMSG_BARE_CONTENT_PARAM => {
+            if msg.bare_content.is_empty() {
+                set_last_error(CRYPT_E_NOT_FOUND)
+                return WIN32_FALSE
+            }
+            write_blob_two_call(msg.bare_content.view_of(), pv_data, pcb_data)
+        }
+        CMSG_ENCODED_MESSAGE => {
+            if rec.raw.is_empty() {
+                set_last_error(CRYPT_E_NOT_FOUND)
+                return WIN32_FALSE
+            }
+            write_blob_two_call(rec.raw.view_of(), pv_data, pcb_data)
+        }
         CMSG_INNER_CONTENT_TYPE_PARAM => {
             let b = std.bytes.Bytes.with_capacity(msg.inner_content_type_oid.len() + 1)
             b.push_str(msg.inner_content_type_oid)
@@ -909,7 +1039,16 @@ pub fn crypt_msg_get_param(
         }
         CMSG_CRL_COUNT_PARAM => {
             let b: [u8; 4] = [0u8; 4]
+            std.bytes.store_u32_le_slice(mut b, 0, msg.crls.len().to_u32())
             write_blob_two_call(b, pv_data, pcb_data)
+        }
+        CMSG_CRL_PARAM => {
+            let idx = dw_index.to_u64()
+            if idx >= msg.crls.len() {
+                set_last_error(CRYPT_E_NOT_FOUND)
+                return WIN32_FALSE
+            }
+            write_blob_two_call(msg.crls[idx].view_of(), pv_data, pcb_data)
         }
         CMSG_CERT_PARAM => {
             let idx = dw_index.to_u64()
@@ -926,6 +1065,28 @@ pub fn crypt_msg_get_param(
                 return WIN32_FALSE
             }
             let packed = pack_cmsg_signer_info(msg.signers[idx], pv_data)
+            write_blob_two_call(packed.view_of(), pv_data, pcb_data)
+        }
+        CMSG_CMS_SIGNER_INFO_PARAM => {
+            let idx = dw_index.to_u64()
+            if idx >= msg.signers.len() {
+                set_last_error(CRYPT_E_NO_SIGNER)
+                return WIN32_FALSE
+            }
+            let packed = pack_cmsg_cms_signer_info(msg.signers[idx], pv_data)
+            write_blob_two_call(packed.view_of(), pv_data, pcb_data)
+        }
+        CMSG_SIGNER_AUTH_ATTR_PARAM => {
+            let idx = dw_index.to_u64()
+            if idx >= msg.signers.len() {
+                set_last_error(CRYPT_E_NO_SIGNER)
+                return WIN32_FALSE
+            }
+            if !msg.signers[idx].has_signed_attrs {
+                set_last_error(CRYPT_E_ATTRIBUTES_MISSING)
+                return WIN32_FALSE
+            }
+            let packed = pack_crypt_attributes(msg.signers[idx].signed_attrs.view_of(), pv_data)
             write_blob_two_call(packed.view_of(), pv_data, pcb_data)
         }
         CMSG_SIGNER_CERT_INFO_PARAM => {
@@ -1228,750 +1389,3 @@ pub fn crypt_query_object(
     WIN32_FALSE
 }
 
-// ---------------------------------------------------------------------------
-// `CertFindExtension`, `CertNameToStr{A,W}`, `CertStrToName{A,W}`
-// ---------------------------------------------------------------------------
-
-/// Win32 `CertFindExtension`.
-pub fn cert_find_extension(
-    psz_obj_id: u64,
-    c_extensions: u32,
-    rg_extensions: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
-    if psz_obj_id == 0 || c_extensions == 0u32 || rg_extensions == 0 {
-        return 0
-    }
-    let want = match (try win32_rt_base.read_cstr_u8(psz_obj_id, 512)) {
-        .Ok(s) => s
-        .Err(_) => return 0
-    }
-    let count = std.num.min(c_extensions.to_u64(), 1024u64)
-    for i in 0u64..count {
-        let .Ok(off) = (try port_bytes.checked_mul_u64(i, CERT_EXTENSION_SIZE)) else { return 0 }
-        let .Ok(entry_va) = (try port_bytes.checked_add_u64(rg_extensions, off)) else { return 0 }
-        let .Some(oid_va) = guest_read_u64(entry_va) else { return 0 }
-        if oid_va == 0 { continue }
-        if (try win32_rt_base.read_cstr_u8(oid_va, 512)) is .Ok(got) && got == want {
-            return entry_va
-        }
-    }
-    0
-}
-
-priv fn cert_name_to_str_impl(
-    dw_encoding: u32,
-    p_name: u64,
-    dw_str_type: u32,
-    psz: u64,
-    csz: u32,
-    wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
-    if (dw_encoding & X509_ASN_ENCODING) == 0u32 {
-        set_last_error(ERROR_INVALID_PARAMETER)
-        return 0u32
-    }
-    let .Some(der) = read_guest_data_blob(p_name, C32_MAX_DER_LEN) else {
-        return 0u32
-    }
-    let .Some(attrs) = parse_x500_name(der.view_of()) else {
-        set_last_error(CRYPT_E_ASN1_BADTAG)
-        return 0u32
-    }
-    let text = format_x500_name(attrs.view_of(), dw_str_type)
-    if psz == 0 || csz == 0u32 {
-        let units = if wide { win32_rt_base.utf16_code_unit_len(text) } else { text.len() }
-        return (units + 1).to_u32()
-    }
-    let cap = csz.to_u64()
-    if wide {
-        match (try win32_rt_base.write_wstr_u16_trunc(psz, cap, text)) {
-            .Ok(out) => (out.written + 1).to_u32()
-            .Err(e) => {
-                set_last_error(e.win32_code())
-                0u32
-            }
-        }
-    } else {
-        match (try win32_rt_base.write_cstr_u8_trunc(psz, cap, text)) {
-            .Ok(out) => (out.written + 1).to_u32()
-            .Err(e) => {
-                set_last_error(e.win32_code())
-                0u32
-            }
-        }
-    }
-}
-
-/// Win32 `CertNameToStrA`.
-pub fn cert_name_to_str_a(
-    dw_encoding: u32,
-    p_name: u64,
-    dw_str_type: u32,
-    psz: u64,
-    csz: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
-    cert_name_to_str_impl(dw_encoding, p_name, dw_str_type, psz, csz, false)
-}
-
-/// Win32 `CertNameToStrW`.
-pub fn cert_name_to_str_w(
-    dw_encoding: u32,
-    p_name: u64,
-    dw_str_type: u32,
-    psz: u64,
-    csz: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
-    cert_name_to_str_impl(dw_encoding, p_name, dw_str_type, psz, csz, true)
-}
-
-priv fn cert_str_to_name_impl(
-    dw_encoding: u32,
-    psz_x500: u64,
-    dw_str_type: u32,
-    pv_reserved: u64,
-    pb_encoded: u64,
-    pcb_encoded: u64,
-    ppsz_error: u64,
-    wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
-    if ppsz_error != 0 && checked_va_span(ppsz_error, 8) {
-        let _ = guest_write_u64(ppsz_error, 0u64)
-    }
-    if (dw_encoding & X509_ASN_ENCODING) == 0u32 || pv_reserved != 0 || psz_x500 == 0 {
-        set_last_error(ERROR_INVALID_PARAMETER)
-        return WIN32_FALSE
-    }
-    let text = if wide {
-        match (try win32_rt_base.read_wstr_u16(psz_x500, 16_384)) {
-            .Ok(s) => s
-            .Err(e) => {
-                set_last_error(e.win32_code())
-                return WIN32_FALSE
-            }
-        }
-    } else {
-        match (try win32_rt_base.read_cstr_u8(psz_x500, 16_384)) {
-            .Ok(s) => s
-            .Err(e) => {
-                set_last_error(e.win32_code())
-                return WIN32_FALSE
-            }
-        }
-    }
-    let reverse = (dw_str_type & CERT_NAME_STR_REVERSE_FLAG) != 0u32
-    let .Some(der) = encode_x500_name_str(text, reverse) else {
-        if ppsz_error != 0 && checked_va_span(ppsz_error, 8) {
-            let _ = guest_write_u64(ppsz_error, psz_x500)
-        }
-        set_last_error(CRYPT_E_BAD_ENCODE)
-        return WIN32_FALSE
-    }
-    write_blob_two_call(der.view_of(), pb_encoded, pcb_encoded)
-}
-
-/// Win32 `CertStrToNameA`.
-pub fn cert_str_to_name_a(
-    dw_encoding: u32,
-    psz_x500: u64,
-    dw_str_type: u32,
-    pv_reserved: u64,
-    pb_encoded: u64,
-    pcb_encoded: u64,
-    ppsz_error: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
-    cert_str_to_name_impl(dw_encoding, psz_x500, dw_str_type, pv_reserved, pb_encoded, pcb_encoded, ppsz_error, false)
-}
-
-/// Win32 `CertStrToNameW`.
-pub fn cert_str_to_name_w(
-    dw_encoding: u32,
-    psz_x500: u64,
-    dw_str_type: u32,
-    pv_reserved: u64,
-    pb_encoded: u64,
-    pcb_encoded: u64,
-    ppsz_error: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
-    cert_str_to_name_impl(dw_encoding, psz_x500, dw_str_type, pv_reserved, pb_encoded, pcb_encoded, ppsz_error, true)
-}
-
-// ---------------------------------------------------------------------------
-// `CertGetEnhancedKeyUsage`, `CertControlStore`
-// ---------------------------------------------------------------------------
-
-/// Win32 `CertGetEnhancedKeyUsage`.
-pub fn cert_get_enhanced_key_usage(
-    state: Crypt32State,
-    p_cert_context: u64,
-    dw_flags: u32,
-    p_usage: u64,
-    pcb_usage: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
-    if pcb_usage == 0 || !checked_va_span(pcb_usage, 4) {
-        set_last_error(ERROR_INVALID_PARAMETER)
-        return WIN32_FALSE
-    }
-    let .Some(rec) = state.certs.get_view(p_cert_context) else {
-        set_last_error(ERROR_INVALID_HANDLE)
-        return WIN32_FALSE
-    }
-    let ext_only = (dw_flags & CERT_FIND_EXT_ONLY_ENHKEY_USAGE_FLAG) != 0u32
-    let prop_only = (dw_flags & CERT_FIND_PROP_ONLY_ENHKEY_USAGE_FLAG) != 0u32
-    let eku_der: Option<Vec<u8>> = .None
-    if !ext_only {
-        if rec.props.get_view(CERT_ENHKEY_USAGE_PROP_ID) is .Some(pv) {
-            eku_der = .Some(clone_u8_slice(pv.view_of()))
-        }
-    }
-    if eku_der.is_none() && !prop_only {
-        eku_der = find_ext_value(rec.extensions.view_of(), OID_ENHANCED_KEY_USAGE)
-    }
-    let .Some(der) = eku_der else {
-        let empty: [u8; 16] = [0u8; 16]
-        let ok = write_blob_two_call(empty, p_usage, pcb_usage)
-        if ok == WIN32_TRUE {
-            set_last_error(CRYPT_E_NOT_FOUND)
-        }
-        return ok
-    }
-    let .Some(oids) = parse_oid_sequence(der.view_of()) else {
-        set_last_error(CRYPT_E_ASN1_BADTAG)
-        return WIN32_FALSE
-    }
-    let packed = pack_ctl_usage(oids.view_of(), p_usage)
-    set_last_error(ERROR_SUCCESS)
-    write_blob_two_call(packed.view_of(), p_usage, pcb_usage)
-}
-
-/// Win32 `CertControlStore`.
-pub fn cert_control_store(
-    state: Crypt32State,
-    h_cert_store: u64,
-    dw_flags: u32,
-    dw_ctrl_type: u32,
-    pv_ctrl_para: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
-    let _ = dw_flags
-    let _ = pv_ctrl_para
-    let .Some(inner) = untag_handle(h_cert_store, HCERTSTORE_TAG) else {
-        set_last_error(ERROR_INVALID_HANDLE)
-        return WIN32_FALSE
-    }
-    let .Some(store) = state.stores.get(inner) else {
-        set_last_error(ERROR_INVALID_HANDLE)
-        return WIN32_FALSE
-    }
-    match dw_ctrl_type {
-        CERT_STORE_CTRL_RESYNC | CERT_STORE_CTRL_AUTO_RESYNC => WIN32_TRUE
-        CERT_STORE_CTRL_COMMIT => {
-            if store.readonly {
-                set_last_error(win32_abi_core.ERROR_ACCESS_DENIED)
-                WIN32_FALSE
-            } else {
-                WIN32_TRUE
-            }
-        }
-        _ => {
-            set_last_error(ERROR_NOT_SUPPORTED)
-            WIN32_FALSE
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// `CryptDecodeObject{,Ex}`, `CryptEncodeObjectEx`
-// ---------------------------------------------------------------------------
-
-priv fn resolve_struct_type(lpsz_struct_type: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
-    if lpsz_struct_type == 0 {
-        return .None
-    }
-    if lpsz_struct_type <= 0xFFFFu64 {
-        return .Some(lpsz_struct_type)
-    }
-    let s = match (try win32_rt_base.read_cstr_u8(lpsz_struct_type, 256)) {
-        .Ok(v) => v
-        .Err(_) => return .None
-    }
-    if s == OID_SUBJECT_ALT_NAME2 { return .Some(X509_ALTERNATE_NAME) }
-    if s == OID_BASIC_CONSTRAINTS2 { return .Some(X509_BASIC_CONSTRAINTS2) }
-    if s == OID_ENHANCED_KEY_USAGE { return .Some(X509_ENHANCED_KEY_USAGE) }
-    if s == OID_KEY_USAGE { return .Some(X509_KEY_USAGE) }
-    if s == OID_SUBJECT_KEY_IDENTIFIER { return .Some(X509_OCTET_STRING) }
-    .None
-}
-
-priv fn decode_struct_for_base(kind: u64, der: [u8], base: u64) -> Result<Vec<u8>, u32> {
-    match kind {
-        X509_OCTET_STRING => {
-            let .Some(tlv) = der_read_tlv(der, 0, der.len()) else { return .Err(CRYPT_E_ASN1_BADTAG) }
-            if tlv.tag != TAG_OCTET_STRING { return .Err(CRYPT_E_ASN1_BADTAG) }
-            let p = FlatPacker.with_header(16)
-            let inner = der[tlv.val_start..tlv.val_end]
-            let off = p.push_bytes_at(inner)
-            p.write_u32(0x00, inner.len().to_u32())
-            p.write_u64(0x08, ptr_reloc_or_zero(base, off))
-            .Ok(std.bytes.Bytes.into_vec(move p.buf))
-        }
-        X509_BITS | X509_KEY_USAGE => {
-            let .Some(tlv) = der_read_tlv(der, 0, der.len()) else { return .Err(CRYPT_E_ASN1_BADTAG) }
-            if tlv.tag != TAG_BIT_STRING || tlv.val_end <= tlv.val_start { return .Err(CRYPT_E_ASN1_BADTAG) }
-            let unused = der[tlv.val_start].to_u32()
-            let inner = der[(tlv.val_start + 1)..tlv.val_end]
-            let p = FlatPacker.with_header(24)
-            let off = p.push_bytes_at(inner)
-            p.write_u32(0x00, inner.len().to_u32())
-            p.write_u64(0x08, ptr_reloc_or_zero(base, off))
-            p.write_u32(0x10, unused)
-            .Ok(std.bytes.Bytes.into_vec(move p.buf))
-        }
-        X509_BASIC_CONSTRAINTS2 => {
-            let .Some(seq) = der_read_tlv(der, 0, der.len()) else { return .Err(CRYPT_E_ASN1_BADTAG) }
-            if seq.tag != TAG_SEQUENCE { return .Err(CRYPT_E_ASN1_BADTAG) }
-            let f_ca: u32 = 0u32
-            let f_path: u32 = 0u32
-            let path_len: u32 = 0u32
-            let cp = seq.val_start
-            if cp < seq.val_end {
-                if der_read_tlv(der, cp, seq.val_end) is .Some(t0) && t0.tag == TAG_BOOLEAN && t0.val_end - t0.val_start == 1 {
-                    f_ca = if der[t0.val_start] != 0u8 { 1u32 } else { 0u32 }
-                    cp = t0.val_end
-                }
-            }
-            if cp < seq.val_end {
-                if der_read_tlv(der, cp, seq.val_end) is .Some(t1) && t1.tag == TAG_INTEGER && t1.val_end - t1.val_start >= 1 && t1.val_end - t1.val_start <= 4 {
-                    f_path = 1u32
-                    let v: u32 = 0u32
-                    for i in t1.val_start..t1.val_end {
-                        v = (v << 8) | der[i].to_u32()
-                    }
-                    path_len = v
-                }
-            }
-            let b = std.bytes.Bytes.with_capacity(12)
-            b.push_u32_le(f_ca)
-            b.push_u32_le(f_path)
-            b.push_u32_le(path_len)
-            .Ok(std.bytes.Bytes.into_vec(move b))
-        }
-        X509_ENHANCED_KEY_USAGE => {
-            let .Some(oids) = parse_oid_sequence(der) else { return .Err(CRYPT_E_ASN1_BADTAG) }
-            .Ok(pack_ctl_usage(oids.view_of(), base))
-        }
-        X509_ALTERNATE_NAME => {
-            let .Some(entries) = parse_san_extension(der) else { return .Err(CRYPT_E_ASN1_BADTAG) }
-            .Ok(pack_san_info(entries.view_of(), base))
-        }
-        PKCS7_SIGNER_INFO => {
-            let .Some(si) = parse_signer_info_tlv(der, 0, der.len()) else { return .Err(CRYPT_E_ASN1_BADTAG) }
-            .Ok(pack_cmsg_signer_info(si, base))
-        }
-        _ => .Err(ERROR_NOT_SUPPORTED)
-    }
-}
-
-/// Win32 `CryptDecodeObjectEx`. Supports `CRYPT_DECODE_ALLOC_FLAG` (allocated on
-/// `Crypt32State`'s `GuestHeap`; custom `pDecodePara` allocators are rejected
-/// with `ERROR_NOT_SUPPORTED`).
-pub fn crypt_decode_object_ex(
-    mut state: Crypt32State,
-    dw_encoding: u32,
-    lpsz_struct_type: u64,
-    pb_encoded: u64,
-    cb_encoded: u32,
-    dw_flags: u32,
-    p_decode_para: u64,
-    pv_struct_info: u64,
-    pcb_struct_info: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
-    if (dw_encoding & (X509_ASN_ENCODING | PKCS_7_ASN_ENCODING)) == 0u32 {
-        set_last_error(ERROR_INVALID_PARAMETER)
-        return WIN32_FALSE
-    }
-    if p_decode_para != 0 {
-        set_last_error(ERROR_NOT_SUPPORTED)
-        return WIN32_FALSE
-    }
-    if pcb_struct_info == 0 || !checked_va_span(pcb_struct_info, 4) {
-        set_last_error(ERROR_INVALID_PARAMETER)
-        return WIN32_FALSE
-    }
-    let len = cb_encoded.to_u64()
-    if pb_encoded == 0 || len == 0 || len > C32_MAX_CMS_LEN {
-        set_last_error(ERROR_INVALID_PARAMETER)
-        return WIN32_FALSE
-    }
-    let .Some(kind) = resolve_struct_type(lpsz_struct_type) else {
-        set_last_error(ERROR_NOT_SUPPORTED)
-        return WIN32_FALSE
-    }
-    let der = Vec.zeroed_u8(len)
-    if !guest_read_exact(pb_encoded, mut der.view_of_mut()) {
-        set_last_error(ERROR_NOACCESS)
-        return WIN32_FALSE
-    }
-    let alloc_mode = (dw_flags & CRYPT_DECODE_ALLOC_FLAG) != 0u32
-    if alloc_mode {
-        if pv_struct_info == 0 || !checked_va_span(pv_struct_info, 8) {
-            set_last_error(ERROR_INVALID_PARAMETER)
-            return WIN32_FALSE
-        }
-        let _ = guest_write_u64(pv_struct_info, 0u64)
-        let sized = match decode_struct_for_base(kind, der.view_of(), 0) {
-            .Ok(v) => v
-            .Err(code) => {
-                set_last_error(code)
-                return WIN32_FALSE
-            }
-        }
-        let need = sized.len()
-        let .Some(va) = heap_alloc_bytes(mut state, std.num.max(need, 1u64)) else {
-            return WIN32_FALSE
-        }
-        let packed = match decode_struct_for_base(kind, der.view_of(), va) {
-            .Ok(v) => v
-            .Err(code) => {
-                heap_free_bytes(mut state, va)
-                set_last_error(code)
-                return WIN32_FALSE
-            }
-        }
-        if !packed.is_empty() && !guest_write_exact(va, packed.view_of()) {
-            heap_free_bytes(mut state, va)
-            set_last_error(ERROR_NOACCESS)
-            return WIN32_FALSE
-        }
-        let _ = state.local_ptrs.insert(va)
-        let _ = guest_write_u64(pv_struct_info, va)
-        let _ = guest_write_u32(pcb_struct_info, packed.len().to_u32())
-        return WIN32_TRUE
-    }
-    let packed = match decode_struct_for_base(kind, der.view_of(), pv_struct_info) {
-        .Ok(v) => v
-        .Err(code) => {
-            set_last_error(code)
-            return WIN32_FALSE
-        }
-    }
-    write_blob_two_call(packed.view_of(), pv_struct_info, pcb_struct_info)
-}
-
-/// Win32 `CryptDecodeObject`.
-pub fn crypt_decode_object(
-    mut state: Crypt32State,
-    dw_encoding: u32,
-    lpsz_struct_type: u64,
-    pb_encoded: u64,
-    cb_encoded: u32,
-    dw_flags: u32,
-    pv_struct_info: u64,
-    pcb_struct_info: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
-    if (dw_flags & CRYPT_DECODE_ALLOC_FLAG) != 0u32 {
-        set_last_error(ERROR_INVALID_PARAMETER)
-        return WIN32_FALSE
-    }
-    crypt_decode_object_ex(
-        mut state,
-        dw_encoding,
-        lpsz_struct_type,
-        pb_encoded,
-        cb_encoded,
-        dw_flags,
-        0,
-        pv_struct_info,
-        pcb_struct_info,
-    )
-}
-
-/// Win32 `CryptEncodeObjectEx`.
-pub fn crypt_encode_object_ex(
-    mut state: Crypt32State,
-    dw_encoding: u32,
-    lpsz_struct_type: u64,
-    pv_struct_info: u64,
-    dw_flags: u32,
-    p_encode_para: u64,
-    pv_encoded: u64,
-    pcb_encoded: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
-    if (dw_encoding & (X509_ASN_ENCODING | PKCS_7_ASN_ENCODING)) == 0u32 {
-        set_last_error(ERROR_INVALID_PARAMETER)
-        return WIN32_FALSE
-    }
-    if p_encode_para != 0 {
-        set_last_error(ERROR_NOT_SUPPORTED)
-        return WIN32_FALSE
-    }
-    if pv_struct_info == 0 || pcb_encoded == 0 || !checked_va_span(pcb_encoded, 4) {
-        set_last_error(ERROR_INVALID_PARAMETER)
-        return WIN32_FALSE
-    }
-    let .Some(kind) = resolve_struct_type(lpsz_struct_type) else {
-        set_last_error(ERROR_NOT_SUPPORTED)
-        return WIN32_FALSE
-    }
-    let encoded: Vec<u8> = match kind {
-        X509_OCTET_STRING => {
-            let .Some(raw) = read_guest_data_blob(pv_struct_info, C32_MAX_CMS_LEN) else { return WIN32_FALSE }
-            der_wrap(TAG_OCTET_STRING, raw.view_of())
-        }
-        X509_BASIC_CONSTRAINTS2 => {
-            let buf: [u8; 12] = [0u8; 12]
-            if !guest_read_exact(pv_struct_info, mut buf) {
-                set_last_error(ERROR_NOACCESS)
-                return WIN32_FALSE
-            }
-            let f_ca = std.bytes.load_u32_le(buf, 0)
-            let f_path = std.bytes.load_u32_le(buf, 4)
-            let path_len = std.bytes.load_u32_le(buf, 8)
-            let body = std.bytes.Bytes.new()
-            if f_ca != 0u32 {
-                body.push_bytes([TAG_BOOLEAN, 0x01u8, 0xFFu8])
-            }
-            if f_path != 0u32 {
-                let ib = std.bytes.Bytes.new()
-                let raw4: [u8; 4] = [
-                    ((path_len >> 24) & 0xFFu32).to_u8(),
-                    ((path_len >> 16) & 0xFFu32).to_u8(),
-                    ((path_len >> 8) & 0xFFu32).to_u8(),
-                    (path_len & 0xFFu32).to_u8(),
-                ]
-                let first_nz: u64 = 0
-                while first_nz < 3 && raw4[first_nz] == 0u8 {
-                    first_nz += 1
-                }
-                if (raw4[first_nz] & 0x80u8) != 0u8 {
-                    ib.push_byte(0u8)
-                }
-                for bi in first_nz..4u64 {
-                    ib.push_byte(raw4[bi])
-                }
-                let itlv = der_wrap(TAG_INTEGER, ib.view_of())
-                body.push_bytes(itlv.view_of())
-            }
-            der_wrap(TAG_SEQUENCE, body.view_of())
-        }
-        X509_ENHANCED_KEY_USAGE => {
-            let hdr: [u8; 16] = [0u8; 16]
-            if !guest_read_exact(pv_struct_info, mut hdr) {
-                set_last_error(ERROR_NOACCESS)
-                return WIN32_FALSE
-            }
-            let cnt = std.bytes.load_u32_le(hdr, 0).to_u64()
-            let arr_va = std.bytes.load_u64_le(hdr, 8)
-            if cnt > 256 || (cnt > 0 && arr_va == 0) {
-                set_last_error(ERROR_INVALID_PARAMETER)
-                return WIN32_FALSE
-            }
-            let body = std.bytes.Bytes.new()
-            for i in 0u64..cnt {
-                let .Some(s_va) = guest_read_u64(arr_va + (i * 8u64)) else {
-                    set_last_error(ERROR_NOACCESS)
-                    return WIN32_FALSE
-                }
-                let oid = match (try win32_rt_base.read_cstr_u8(s_va, 256)) {
-                    .Ok(v) => v
-                    .Err(_) => {
-                        set_last_error(ERROR_INVALID_PARAMETER)
-                        return WIN32_FALSE
-                    }
-                }
-                let .Some(ob) = der_encode_oid_body(oid) else {
-                    set_last_error(CRYPT_E_BAD_ENCODE)
-                    return WIN32_FALSE
-                }
-                let otlv = der_wrap(TAG_OID, ob.view_of())
-                body.push_bytes(otlv.view_of())
-            }
-            der_wrap(TAG_SEQUENCE, body.view_of())
-        }
-        X509_ALTERNATE_NAME => {
-            let hdr: [u8; 16] = [0u8; 16]
-            if !guest_read_exact(pv_struct_info, mut hdr) {
-                set_last_error(ERROR_NOACCESS)
-                return WIN32_FALSE
-            }
-            let cnt = std.bytes.load_u32_le(hdr, 0).to_u64()
-            let arr_va = std.bytes.load_u64_le(hdr, 8)
-            if cnt > 256 || (cnt > 0 && arr_va == 0) {
-                set_last_error(ERROR_INVALID_PARAMETER)
-                return WIN32_FALSE
-            }
-            let body = std.bytes.Bytes.new()
-            for i in 0u64..cnt {
-                let slot: [u8; 24] = [0u8; 24]
-                if !guest_read_exact(arr_va + (i * 24u64), mut slot) {
-                    set_last_error(ERROR_NOACCESS)
-                    return WIN32_FALSE
-                }
-                let choice = std.bytes.load_u32_le(slot, 0)
-                match choice {
-                    CERT_ALT_NAME_RFC822_NAME | CERT_ALT_NAME_DNS_NAME | CERT_ALT_NAME_URL => {
-                        let wva = std.bytes.load_u64_le(slot, 8)
-                        let s = match (try win32_rt_base.read_wstr_u16(wva, 4096)) {
-                            .Ok(v) => v
-                            .Err(_) => {
-                                set_last_error(ERROR_INVALID_PARAMETER)
-                                return WIN32_FALSE
-                            }
-                        }
-                        let sb = std.bytes.of_str(s)
-                        let tag: u8 = if choice == CERT_ALT_NAME_RFC822_NAME { 0x81u8 } else if choice == CERT_ALT_NAME_DNS_NAME { 0x82u8 } else { 0x86u8 }
-                        let tlv = der_wrap(tag, sb.view_of())
-                        body.push_bytes(tlv.view_of())
-                    }
-                    CERT_ALT_NAME_IP_ADDRESS => {
-                        let .Some(ip) = read_guest_data_blob(arr_va + (i * 24u64) + 8, 64) else { return WIN32_FALSE }
-                        let tlv = der_wrap(0x87u8, ip.view_of())
-                        body.push_bytes(tlv.view_of())
-                    }
-                    _ => {
-                        set_last_error(ERROR_NOT_SUPPORTED)
-                        return WIN32_FALSE
-                    }
-                }
-            }
-            der_wrap(TAG_SEQUENCE, body.view_of())
-        }
-        _ => {
-            set_last_error(ERROR_NOT_SUPPORTED)
-            return WIN32_FALSE
-        }
-    }
-    if (dw_flags & CRYPT_ENCODE_ALLOC_FLAG) != 0u32 {
-        if pv_encoded == 0 || !checked_va_span(pv_encoded, 8) {
-            set_last_error(ERROR_INVALID_PARAMETER)
-            return WIN32_FALSE
-        }
-        let .Some(va) = heap_alloc_bytes(mut state, std.num.max(encoded.len(), 1u64)) else {
-            return WIN32_FALSE
-        }
-        if !encoded.is_empty() && !guest_write_exact(va, encoded.view_of()) {
-            heap_free_bytes(mut state, va)
-            set_last_error(ERROR_NOACCESS)
-            return WIN32_FALSE
-        }
-        let _ = state.local_ptrs.insert(va)
-        let _ = guest_write_u64(pv_encoded, va)
-        let _ = guest_write_u32(pcb_encoded, encoded.len().to_u32())
-        return WIN32_TRUE
-    }
-    write_blob_two_call(encoded.view_of(), pv_encoded, pcb_encoded)
-}
-
-// ---------------------------------------------------------------------------
-// `PFXImportCertStore` & chain engine handles
-// ---------------------------------------------------------------------------
-
-/// Win32 `PFXImportCertStore`. Extracts certificates strictly in memory using
-/// `SecPKCS12Import` with `kSecImportToMemoryOnly` (macOS 15+ / iOS 18+; never
-/// touches the host Keychain). Private keys are not persisted.
-pub fn pfx_import_cert_store(
-    mut state: Crypt32State,
-    p_pfx: u64,
-    sz_password: u64,
-    dw_flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32AppleFfi } {
-    let _ = dw_flags
-    if state.destroyed {
-        set_last_error(ERROR_INVALID_HANDLE)
-        return 0
-    }
-    let .Some(pfx) = read_guest_data_blob(p_pfx, C32_MAX_CMS_LEN) else {
-        return 0
-    }
-    if pfx.is_empty() {
-        set_last_error(ERROR_INVALID_PARAMETER)
-        return 0
-    }
-    let pass: Option<str> = if sz_password != 0 {
-        match (try win32_rt_base.read_wstr_u16(sz_password, 16_384)) {
-            .Ok(s) => .Some(move s)
-            .Err(e) => {
-                set_last_error(e.win32_code())
-                return 0
-            }
-        }
-    } else {
-        .None
-    }
-    let certs = match (try extract_pfx_certs_der(pfx.view_of(), pass)) {
-        .Ok(c) => move c
-        .Err(e) => {
-            set_last_error(e.win32_code())
-            return 0
-        }
-    }
-    open_store_with_ders(mut state, certs.view_of()) ?? 0
-}
-
-/// Win32 `CertCreateCertificateChainEngine`. Supports `hRestrictedRoot` in
-/// `CERT_CHAIN_ENGINE_CONFIG` so callers can pass a custom trusted root store.
-pub fn cert_create_certificate_chain_engine(
-    mut state: Crypt32State,
-    p_config: u64,
-    ph_chain_engine: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
-    if state.destroyed {
-        set_last_error(ERROR_INVALID_HANDLE)
-        return WIN32_FALSE
-    }
-    if ph_chain_engine == 0 || !checked_va_span(ph_chain_engine, 8) || p_config == 0 {
-        set_last_error(ERROR_INVALID_PARAMETER)
-        return WIN32_FALSE
-    }
-    let _ = guest_write_u64(ph_chain_engine, 0u64)
-    let .Some(cb_size) = guest_read_u32(p_config) else {
-        set_last_error(ERROR_NOACCESS)
-        return WIN32_FALSE
-    }
-    if cb_size < 16u32 {
-        set_last_error(ERROR_INVALID_PARAMETER)
-        return WIN32_FALSE
-    }
-    let h_restricted_root = guest_read_u64(p_config + 0x08) ?? 0u64
-    let anchors: Vec<Vec<u8>> = Vec.new()
-    let anchors_only = false
-    if h_restricted_root != 0 {
-        let .Some(inner) = untag_handle(h_restricted_root, HCERTSTORE_TAG) else {
-            set_last_error(ERROR_INVALID_HANDLE)
-            return WIN32_FALSE
-        }
-        let .Some(store) = state.stores.get(inner) else {
-            set_last_error(ERROR_INVALID_HANDLE)
-            return WIN32_FALSE
-        }
-        anchors_only = true
-        for va in store.certs.view_of() {
-            if anchors.len() >= C32_MAX_ANCHORS { break }
-            if state.certs.get_view(va) is .Some(rec) {
-                anchors.push(rec.der.clone())
-            }
-        }
-    }
-    let rec = ChainEngineRecord { anchors: move anchors, anchors_only }
-    match (try state.engines.insert(.Other, move rec)) {
-        .Ok(raw) => {
-            let _ = guest_write_u64(ph_chain_engine, tag_handle(HCERTENGINE_TAG, raw))
-            WIN32_TRUE
-        }
-        .Err(e) => {
-            set_last_error(e.win32_code())
-            WIN32_FALSE
-        }
-    }
-}
-
-/// Win32 `CertFreeCertificateChainEngine`.
-pub fn cert_free_certificate_chain_engine(
-    mut state: Crypt32State,
-    h_chain_engine: u64,
-) needs { port_guest_mem.GuestMemSys } {
-    if h_chain_engine == 0 || h_chain_engine == HCCE_CURRENT_USER || h_chain_engine == HCCE_LOCAL_MACHINE {
-        return
-    }
-    if untag_handle(h_chain_engine, HCERTENGINE_TAG) is .Some(inner) {
-        let _ = (try state.engines.close(inner)).is_ok()
-    }
-}

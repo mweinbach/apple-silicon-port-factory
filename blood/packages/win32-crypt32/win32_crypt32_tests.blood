@@ -428,7 +428,9 @@ test "apple security cert parsing name string and sectrust verification" {
 
         assert cert_get_certificate_chain(mut state, HCCE_CURRENT_USER, ctx, 0, 0, 0, 0u32, 0, chain_out_va) == WIN32_TRUE
         let chain1 = guest_read_u64(chain_out_va) ?? 0
-        assert (chain1 & HANDLE_TAG_MASK) == HCERTCHAIN_TAG
+        assert chain1 != 0
+        assert guest_read_u32(chain1) == .Some(CERT_CHAIN_CONTEXT_SIZE.to_u32())
+        assert ((guest_read_u32(chain1 + 4) ?? 0u32) & CERT_TRUST_IS_UNTRUSTED_ROOT) != 0u32
         assert state.live_chain_count() == 1
         assert cert_verify_certificate_chain_policy(state, CERT_CHAIN_POLICY_BASE, chain1, 0, status_va) == WIN32_TRUE
         assert (guest_read_u32(status_va + 4) ?? 0u32) == CERT_E_UNTRUSTEDROOT
@@ -475,7 +477,7 @@ test "apple security cert parsing name string and sectrust verification" {
         assert (guest_read_u32(status_va + 4) ?? 0u32) == CERT_E_VALIDITYPERIODNESTING
 
         // Unsupported policy OID and non-null pTime fail honestly.
-        assert cert_verify_certificate_chain_policy(state, CERT_CHAIN_POLICY_AUTHENTICODE, chain2, 0, status_va) == WIN32_FALSE
+        assert cert_verify_certificate_chain_policy(state, CERT_CHAIN_POLICY_NT_AUTH, chain2, 0, status_va) == WIN32_FALSE
         assert get_last_error() == ERROR_NOT_SUPPORTED
         assert cert_get_certificate_chain(mut state, HCCE_CURRENT_USER, ctx, base + 0x700, 0, 0, 0u32, 0, chain_out_va) == WIN32_FALSE
         assert get_last_error() == ERROR_NOT_SUPPORTED
@@ -618,7 +620,7 @@ test "cert store lifecycle guest context layout refcounting and stale handles" {
         assert f_sha1 == ctx1
         assert cert_free_certificate_context(mut state, f_sha1) == WIN32_TRUE
 
-        assert cert_find_certificate_in_store(mut state, store, X509_ASN_ENCODING, 0u32, 0x000F_0000u32, str_va, 0) == 0
+        assert cert_find_certificate_in_store(mut state, store, X509_ASN_ENCODING, 0u32, 0x00FF_0000u32, str_va, 0) == 0
         assert get_last_error() == ERROR_NOT_SUPPORTED
         assert cert_free_certificate_context(mut state, standalone2) == WIN32_TRUE
 
@@ -675,7 +677,7 @@ test "cert store lifecycle guest context layout refcounting and stale handles" {
 }
 
 test "dpapi honest unsupported and wintrust pe inspection" {
-    provide { port_guest_mem.GuestMemSys, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { port_guest_mem.GuestMemSys, Crypt32AppleFfi, win32_bcrypt.BcryptAppleFfi, std.sys.SystemFs, std.sys.SystemEnv } {
         let base = alloc_scratch()
         assert base != 0
         let tmp = std.r#test.TempDir.with_prefix("win32_crypt32_")?
@@ -708,6 +710,7 @@ test "dpapi honest unsupported and wintrust pe inspection" {
         let file_va = base + 0x1A1
         let path_va = base + 0x201
 
+        assert guest_write_exact(action_va, WINTRUST_ACTION_GENERIC_VERIFY_V2)
         assert guest_write_u32(wvt_va + 0x00, 0x50u32)
         assert guest_write_u32(wvt_va + 0x20, WTD_CHOICE_FILE)
         assert guest_write_u64(wvt_va + 0x28, file_va)
@@ -717,36 +720,35 @@ test "dpapi honest unsupported and wintrust pe inspection" {
         // Without a configured VFS, WinVerifyTrust returns honest TRUST_E_PROVIDER_UNKNOWN.
         write_wide(path_va, "C:\\unsigned.bin")
         let no_vfs = Crypt32State.new()
-        assert win_verify_trust(no_vfs, 0, action_va, wvt_va) == TRUST_E_PROVIDER_UNKNOWN
+        assert win_verify_trust(mut no_vfs, 0, action_va, wvt_va) == TRUST_E_PROVIDER_UNKNOWN
         no_vfs.destroy()
 
         // Unsigned PE32+ -> TRUST_E_NOSIGNATURE.
         write_wide(path_va, "C:\\unsigned.bin")
-        assert win_verify_trust(state, 0, action_va, wvt_va) == TRUST_E_NOSIGNATURE
+        assert win_verify_trust(mut state, 0, action_va, wvt_va) == TRUST_E_NOSIGNATURE
 
-        // Signed-directory PE32+ -> TRUST_E_PROVIDER_UNKNOWN (NEVER 0 / ERROR_SUCCESS).
+        // Malformed signed-directory PE32+ (zeroed PKCS#7) -> TRUST_E_BAD_DIGEST (NEVER 0).
         write_wide(path_va, "C:\\signed.bin")
-        let signed_res = win_verify_trust_ex(state, 0, action_va, wvt_va)
-        assert signed_res == TRUST_E_PROVIDER_UNKNOWN
-        assert signed_res != 0
+        let signed_res = win_verify_trust_ex(mut state, 0, action_va, wvt_va)
+        assert signed_res == TRUST_E_BAD_DIGEST
 
         // Out-of-bounds SECURITY directory -> TRUST_E_SUBJECT_NOT_TRUSTED.
         write_wide(path_va, "C:\\badsig.bin")
-        assert win_verify_trust(state, 0, action_va, wvt_va) == TRUST_E_SUBJECT_NOT_TRUSTED
+        assert win_verify_trust(mut state, 0, action_va, wvt_va) == TRUST_E_SUBJECT_NOT_TRUSTED
 
         // Missing file -> CRYPT_E_FILE_ERROR_HR.
         write_wide(path_va, "C:\\missing.bin")
-        assert win_verify_trust(state, 0, action_va, wvt_va) == CRYPT_E_FILE_ERROR_HR
+        assert win_verify_trust(mut state, 0, action_va, wvt_va) == CRYPT_E_FILE_ERROR_HR
 
         // Symlink inside VFS -> rejected by `read_regular_bounded_nofollow`.
         std.sys.Fs.symlink(std.path.join(tmp.path(), "unsigned.bin"), std.path.join(tmp.path(), "link.bin"))?
         write_wide(path_va, "C:\\link.bin")
-        assert win_verify_trust(state, 0, action_va, wvt_va) == CRYPT_E_FILE_ERROR_HR
+        assert win_verify_trust(mut state, 0, action_va, wvt_va) == CRYPT_E_FILE_ERROR_HR
 
         // Non-file union choice -> TRUST_E_SUBJECT_FORM_UNKNOWN.
         assert guest_write_u32(wvt_va + 0x20, 2u32)
-        assert win_verify_trust(state, 0, action_va, wvt_va) == TRUST_E_SUBJECT_FORM_UNKNOWN
-        assert win_verify_trust(state, 0, 0, wvt_va) == E_INVALIDARG
+        assert win_verify_trust(mut state, 0, action_va, wvt_va) == TRUST_E_SUBJECT_FORM_UNKNOWN
+        assert win_verify_trust(mut state, 0, 0, wvt_va) == E_INVALIDARG
     }
 }
 
@@ -820,7 +822,7 @@ test "secur32 identity two call sizing and honest sspi responses" {
 }
 
 test "dispatch registry registration sspicli forwards and win64 stack args" {
-    provide { port_guest_mem.GuestMemSys, Crypt32AppleFfi, std.sys.SystemFs } {
+    provide { port_guest_mem.GuestMemSys, Crypt32AppleFfi, win32_bcrypt.BcryptAppleFfi, std.sys.SystemFs } {
         let reg = win32_abi_core.DllRegistry.new()
         assert (try register_exports_at(mut reg, 0, 16)) is .Err(.NullBase)
         assert (try register_exports_at(mut reg, 0x1000, 0)) is .Err(.ZeroStride)
@@ -896,7 +898,8 @@ test "dispatch registry registration sspicli forwards and win64 stack args" {
         )
         assert ch_res == .Some(1)
         let chain = guest_read_u64(chain_va) ?? 0
-        assert (chain & HANDLE_TAG_MASK) == HCERTCHAIN_TAG
+        assert chain != 0
+        assert guest_read_u32(chain) == .Some(CERT_CHAIN_CONTEXT_SIZE.to_u32())
         assert dispatch_crypt32(mut state, Export.id(.CertFreeCertificateChain), Win64Args.new(chain, 0, 0, 0, 0)) == .Some(0)
         assert dispatch_crypt32(mut state, Export.id(.CertFreeCertificateContext), Win64Args.new(ctx, 0, 0, 0, 0)) == .Some(1)
         assert dispatch_crypt32(mut state, 0x1234, Win64Args.default()).is_none()
@@ -1093,7 +1096,7 @@ priv fn guest_read_u8(va: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys 
 }
 
 test "crypt query object cms msg extensions names codecs and chain engine" {
-    provide { port_guest_mem.GuestMemSys, Crypt32AppleFfi, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { port_guest_mem.GuestMemSys, Crypt32AppleFfi, win32_bcrypt.BcryptAppleFfi, std.sys.SystemFs, std.sys.SystemEnv } {
         let base = alloc_scratch()
         assert base != 0
         let tmp = std.r#test.TempDir.with_prefix("win32_crypt32_q_")?
@@ -1354,7 +1357,7 @@ test "crypt query object cms msg extensions names codecs and chain engine" {
 }
 
 test "CertCompareIntegerBlob sign extension and additive dispatch slot 48" {
-    provide { port_guest_mem.GuestMemSys, Crypt32AppleFfi, std.sys.SystemFs } {
+    provide { port_guest_mem.GuestMemSys, Crypt32AppleFfi, win32_bcrypt.BcryptAppleFfi, std.sys.SystemFs } {
         let reg = win32_abi_core.DllRegistry.new()
         register_exports(mut reg)
         let want_va = DISPATCH_BASE + (48u64 * DISPATCH_STRIDE)

@@ -111,6 +111,14 @@ pub enum RegisterError {
     AddressOverflow
 }
 
+/// Optional registration filter for `register_exports_with_options`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterOptions {
+    /// When `true`, omit `WinVerifyTrust` and `WinVerifyTrustEx` from `wintrust.dll`
+    /// without shifting dispatch slots of other exports.
+    pub skip_win_verify_trust: bool = false
+}
+
 /// Typed identifier for every direct export dispatched by `win32_crypt32`.
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum Export {
@@ -339,15 +347,18 @@ priv fn register_exports_unchecked(
     mut reg: win32_abi_core.DllRegistry,
     base: u64,
     stride: u64,
+    options: RegisterOptions,
 ) {
     for i in 0..CRYPT32_EXPORT_COUNT {
         let name = CRYPT32_EXPORT_NAMES[i]
         reg.register_export(CRYPT32_DLL, .Name(name.clone()), .FnPtr(base + (i * stride)))
     }
-    for i in 0..WINTRUST_EXPORT_COUNT {
-        let name = WINTRUST_EXPORT_NAMES[i]
-        let idx = CRYPT32_EXPORT_COUNT + i
-        reg.register_export(WINTRUST_DLL, .Name(name.clone()), .FnPtr(base + (idx * stride)))
+    if !options.skip_win_verify_trust {
+        for i in 0..WINTRUST_EXPORT_COUNT {
+            let name = WINTRUST_EXPORT_NAMES[i]
+            let idx = CRYPT32_EXPORT_COUNT + i
+            reg.register_export(WINTRUST_DLL, .Name(name.clone()), .FnPtr(base + (idx * stride)))
+        }
     }
     for i in 0..SECUR32_EXPORT_COUNT {
         let name = SECUR32_EXPORT_NAMES[i]
@@ -362,13 +373,14 @@ priv fn register_exports_unchecked(
     }
 }
 
-/// Register all 48 direct exports across `crypt32.dll`, `wintrust.dll`, and
-/// `secur32.dll` at `base + i * stride`, plus both `sspicli.dll` forwarders
-/// pointing to `secur32.dll`. Validates `(base, stride)` before mutating `reg`.
-pub fn register_exports_at(
+/// Register exports across `crypt32.dll`, `wintrust.dll` (unless skipped via
+/// `options.skip_win_verify_trust`), and `secur32.dll` at `base + i * stride`,
+/// plus both `sspicli.dll` forwarders. Validates `(base, stride)` first.
+pub fn register_exports_at_with_options(
     mut reg: win32_abi_core.DllRegistry,
     base: u64,
     stride: u64,
+    options: RegisterOptions,
 ) fails { RegisterError } {
     if base == 0 {
         fail .NullBase
@@ -386,13 +398,32 @@ pub fn register_exports_at(
     } catch {
         _ => fail .AddressOverflow
     }
-    register_exports_unchecked(mut reg, base, stride)
+    register_exports_unchecked(mut reg, base, stride, options)
 }
 
-/// Register all 48 direct exports (and 2 `sspicli.dll` forwarders) using
+/// Register all 49 direct exports across `crypt32.dll`, `wintrust.dll`, and
+/// `secur32.dll` at `base + i * stride`, plus both `sspicli.dll` forwarders
+/// pointing to `secur32.dll`. Validates `(base, stride)` before mutating `reg`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    register_exports_at_with_options(mut reg, base, stride, RegisterOptions.default())?
+}
+
+/// Register exports using `DISPATCH_BASE` and `DISPATCH_STRIDE`, applying `options`.
+pub fn register_exports_with_options(
+    mut reg: win32_abi_core.DllRegistry,
+    options: RegisterOptions,
+) {
+    register_exports_unchecked(mut reg, DISPATCH_BASE, DISPATCH_STRIDE, options)
+}
+
+/// Register all 49 direct exports (and 2 `sspicli.dll` forwarders) using
 /// `DISPATCH_BASE` (`0xFFFF_4333_3200_0000`) and `DISPATCH_STRIDE` (`16`).
 pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
-    register_exports_unchecked(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)
+    register_exports_unchecked(mut reg, DISPATCH_BASE, DISPATCH_STRIDE, RegisterOptions.default())
 }
 
 // ---------------------------------------------------------------------------
@@ -441,7 +472,7 @@ pub fn dispatch_export(
     mut state: Crypt32State,
     export: Export,
     args: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32AppleFfi, std.sys.Fs } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32AppleFfi, win32_bcrypt.BcryptAppleFfi, std.sys.Fs } {
     match export {
         .CryptStringToBinaryA => bool_to_rax(crypt_string_to_binary_a(
             args.rcx,
@@ -725,8 +756,8 @@ pub fn dispatch_export(
             cert_free_certificate_chain_engine(mut state, args.rcx)
             0
         }
-        .WinVerifyTrust => status_to_rax(win_verify_trust(state, args.rcx, args.rdx, args.r8))
-        .WinVerifyTrustEx => status_to_rax(win_verify_trust_ex(state, args.rcx, args.rdx, args.r8))
+        .WinVerifyTrust => status_to_rax(win_verify_trust(mut state, args.rcx, args.rdx, args.r8))
+        .WinVerifyTrustEx => status_to_rax(win_verify_trust_ex(mut state, args.rcx, args.rdx, args.r8))
         .GetUserNameExA => get_user_name_ex_a(state, low_i32(args.rcx), args.rdx, args.r8).to_u64()
         .GetUserNameExW => get_user_name_ex_w(state, low_i32(args.rcx), args.rdx, args.r8).to_u64()
         .CertCompareIntegerBlob => bool_to_rax(cert_compare_integer_blob(args.rcx, args.rdx))
@@ -740,7 +771,7 @@ pub fn dispatch_crypt32(
     mut state: Crypt32State,
     id: u64,
     args: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32AppleFfi, std.sys.Fs } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32AppleFfi, win32_bcrypt.BcryptAppleFfi, std.sys.Fs } {
     let .Some(export) = Export.from_id(id) else {
         return .None
     }
@@ -752,7 +783,7 @@ pub fn dispatch_crypt32_by_name(
     mut state: Crypt32State,
     name: str,
     args: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32AppleFfi, std.sys.Fs } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32AppleFfi, win32_bcrypt.BcryptAppleFfi, std.sys.Fs } {
     let .Some(export) = Export.from_name(name) else {
         return .None
     }

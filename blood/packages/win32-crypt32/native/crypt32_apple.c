@@ -1,10 +1,12 @@
 /*
- * Clean-room MIT/Apache-2.0 C11 shim for `win32_crypt32` (and Schannel TLS
- * backing used by `win32_crypt_extra`).
+ * Clean-room MIT/Apache-2.0 C11 shim for `win32_crypt32`.
  *
- * Delegates all cryptography, X.509 parsing, trust evaluation, CMS decoding,
- * in-memory PKCS#12 extraction, and TLS 1.0-1.2 framing strictly to Apple OS
- * frameworks (`Security.framework`, `CoreFoundation`, and `CommonCrypto`).
+ * Delegates X.509 parsing, trust evaluation, ECDSA signature verification,
+ * one-shot digests, CMS decoding (macOS), in-memory PKCS#12 extraction, and
+ * optional Keychain DPAPI master-key storage strictly to Apple OS frameworks
+ * (`Security.framework`, `CoreFoundation`, and `CommonCrypto`).
+ *
+ * Synchronous memory-BIO TLS 1.0-1.3 lives in `crypt32_tls.c`.
  */
 
 #define __STDC_WANT_LIB_EXT1__ 1
@@ -12,11 +14,9 @@
 #define _DARWIN_C_SOURCE 1
 #endif
 
-#include "crypt32_apple.h"
+#include "crypt32_internal.h"
 
 #include <limits.h>
-#include <stdbool.h>
-#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -28,23 +28,23 @@ uint32_t aspf_c32_abi_version(void) {
 
 #include <TargetConditionals.h>
 #include <CommonCrypto/CommonDigest.h>
-#include <CoreFoundation/CoreFoundation.h>
 #if TARGET_OS_OSX
 #include <Security/CMSDecoder.h>
 #endif
 #include <Security/SecRandom.h>
 #include <Security/Security.h>
-#include <pthread.h>
 
-#define ASPF_C32_VERIFY_FLAGS_MASK (ASPF_C32_VERIFY_SSL | ASPF_C32_VERIFY_ALLOW_NETWORK)
+#define ASPF_C32_VERIFY_FLAGS_MASK \
+    (ASPF_C32_VERIFY_SSL | ASPF_C32_VERIFY_ALLOW_NETWORK | \
+     ASPF_C32_VERIFY_CODESIGN | ASPF_C32_VERIFY_TIMESTAMP)
 
-static const uint8_t g_empty_byte = 0u;
+const uint8_t aspf_c32_priv_empty_byte = 0u;
 
-static bool cf_index_fits_u32(uint32_t n) {
+bool aspf_c32_priv_cf_index_fits_u32(uint32_t n) {
     return (uint64_t)n <= (uint64_t)LONG_MAX;
 }
 
-static void c32_secure_zero(void *ptr, size_t len) {
+void aspf_c32_priv_secure_zero(void *ptr, size_t len) {
     if (ptr == NULL || len == 0u) {
         return;
     }
@@ -58,8 +58,7 @@ static void c32_secure_zero(void *ptr, size_t len) {
     }
 }
 
-#if TARGET_OS_OSX
-static int32_t copy_cfdata_out(
+int32_t aspf_c32_priv_copy_cfdata_out(
     CFDataRef data,
     uint8_t *out_buf,
     uint32_t out_cap,
@@ -91,9 +90,8 @@ static int32_t copy_cfdata_out(
     memcpy(out_buf, ptr, (size_t)needed);
     return ASPF_C32_OK;
 }
-#endif /* TARGET_OS_OSX */
 
-static int32_t build_cert_array(
+int32_t aspf_c32_priv_build_cert_array(
     const uint8_t *const *ders,
     const uint32_t *lens,
     uint32_t count,
@@ -114,7 +112,8 @@ static int32_t build_cert_array(
     for (uint32_t i = 0u; i < count; i++) {
         const uint8_t *der = ders[i];
         uint32_t der_len = lens[i];
-        if (der == NULL || der_len == 0u || der_len > ASPF_C32_MAX_DER_LEN || !cf_index_fits_u32(der_len)) {
+        if (der == NULL || der_len == 0u || der_len > ASPF_C32_MAX_DER_LEN ||
+            !aspf_c32_priv_cf_index_fits_u32(der_len)) {
             CFRelease(arr);
             return ASPF_C32_ERR_INVALID;
         }
@@ -135,6 +134,35 @@ static int32_t build_cert_array(
 
     *out_arr = arr;
     return ASPF_C32_OK;
+}
+
+int32_t aspf_c32_priv_unpack_flat_blob(
+    const uint8_t *blob,
+    uint32_t blob_len,
+    const uint32_t *lens,
+    uint32_t count,
+    uint32_t max_count,
+    const uint8_t **out_ptrs
+) {
+    if (count > max_count) {
+        return ASPF_C32_ERR_INVALID;
+    }
+    if (count == 0u) {
+        return (blob_len == 0u) ? ASPF_C32_OK : ASPF_C32_ERR_INVALID;
+    }
+    if (blob == NULL || lens == NULL) {
+        return ASPF_C32_ERR_INVALID;
+    }
+    uint32_t off = 0u;
+    for (uint32_t i = 0u; i < count; i++) {
+        uint32_t len = lens[i];
+        if (len == 0u || len > ASPF_C32_MAX_DER_LEN || len > (blob_len - off)) {
+            return ASPF_C32_ERR_INVALID;
+        }
+        out_ptrs[i] = blob + off;
+        off += len;
+    }
+    return (off == blob_len) ? ASPF_C32_OK : ASPF_C32_ERR_INVALID;
 }
 
 static int32_t verify_chain_impl(
@@ -161,6 +189,12 @@ static int32_t verify_chain_impl(
         return ASPF_C32_ERR_INVALID;
     }
     if ((flags & ~ASPF_C32_VERIFY_FLAGS_MASK) != 0u) {
+        return ASPF_C32_ERR_INVALID;
+    }
+    uint32_t policy_bits = ((flags & ASPF_C32_VERIFY_SSL) != 0u ? 1u : 0u)
+        + ((flags & ASPF_C32_VERIFY_CODESIGN) != 0u ? 1u : 0u)
+        + ((flags & ASPF_C32_VERIFY_TIMESTAMP) != 0u ? 1u : 0u);
+    if (policy_bits > 1u) {
         return ASPF_C32_ERR_INVALID;
     }
     if (count == 0u || count > ASPF_C32_MAX_CHAIN || ders == NULL || lens == NULL) {
@@ -190,7 +224,7 @@ static int32_t verify_chain_impl(
     SecTrustRef trust = NULL;
     CFErrorRef eval_err = NULL;
 
-    rc = build_cert_array(ders, lens, count, &cert_arr);
+    rc = aspf_c32_priv_build_cert_array(ders, lens, count, &cert_arr);
     if (rc != ASPF_C32_OK) {
         goto cleanup;
     }
@@ -209,7 +243,13 @@ static int32_t verify_chain_impl(
         }
     }
 
-    if ((flags & ASPF_C32_VERIFY_SSL) != 0u || host_cf != NULL) {
+    if ((flags & ASPF_C32_VERIFY_CODESIGN) != 0u) {
+        /* Available on macOS 10.7+ and iOS 7.0+. */
+        policy = SecPolicyCreateWithProperties(kSecPolicyAppleCodeSigning, NULL);
+    } else if ((flags & ASPF_C32_VERIFY_TIMESTAMP) != 0u) {
+        /* Available on macOS 10.8+ and iOS 7.0+. */
+        policy = SecPolicyCreateWithProperties(kSecPolicyAppleTimeStamping, NULL);
+    } else if ((flags & ASPF_C32_VERIFY_SSL) != 0u || host_cf != NULL) {
         policy = SecPolicyCreateSSL(true, host_cf);
     } else {
         policy = SecPolicyCreateBasicX509();
@@ -226,7 +266,7 @@ static int32_t verify_chain_impl(
     }
 
     if (anchor_count > 0u) {
-        rc = build_cert_array(anchors, anchor_lens, anchor_count, &anchor_arr);
+        rc = aspf_c32_priv_build_cert_array(anchors, anchor_lens, anchor_count, &anchor_arr);
         if (rc != ASPF_C32_OK) {
             goto cleanup;
         }
@@ -314,35 +354,6 @@ cleanup:
     return rc;
 }
 
-static int32_t unpack_flat_blob(
-    const uint8_t *blob,
-    uint32_t blob_len,
-    const uint32_t *lens,
-    uint32_t count,
-    uint32_t max_count,
-    const uint8_t **out_ptrs
-) {
-    if (count > max_count) {
-        return ASPF_C32_ERR_INVALID;
-    }
-    if (count == 0u) {
-        return (blob_len == 0u) ? ASPF_C32_OK : ASPF_C32_ERR_INVALID;
-    }
-    if (blob == NULL || lens == NULL) {
-        return ASPF_C32_ERR_INVALID;
-    }
-    uint32_t off = 0u;
-    for (uint32_t i = 0u; i < count; i++) {
-        uint32_t len = lens[i];
-        if (len == 0u || len > ASPF_C32_MAX_DER_LEN || len > (blob_len - off)) {
-            return ASPF_C32_ERR_INVALID;
-        }
-        out_ptrs[i] = blob + off;
-        off += len;
-    }
-    return (off == blob_len) ? ASPF_C32_OK : ASPF_C32_ERR_INVALID;
-}
-
 int32_t aspf_c32_cert_validate_and_info(
     const uint8_t *der,
     uint32_t der_len,
@@ -359,7 +370,8 @@ int32_t aspf_c32_cert_validate_and_info(
     if (serial_len != NULL) {
         *serial_len = 0u;
     }
-    if (der == NULL || der_len == 0u || der_len > ASPF_C32_MAX_DER_LEN || !cf_index_fits_u32(der_len)) {
+    if (der == NULL || der_len == 0u || der_len > ASPF_C32_MAX_DER_LEN ||
+        !aspf_c32_priv_cf_index_fits_u32(der_len)) {
         return ASPF_C32_ERR_INVALID;
     }
     if ((subj_cap > 0u && subj_buf == NULL) || (serial_cap > 0u && serial_buf == NULL)) {
@@ -486,6 +498,83 @@ cleanup:
     return rc;
 }
 
+int32_t aspf_c32_cert_verify_ecdsa(
+    const uint8_t *cert_der,
+    uint32_t cert_len,
+    uint32_t hash_alg,
+    const uint8_t *digest,
+    uint32_t digest_len,
+    const uint8_t *sig,
+    uint32_t sig_len
+) {
+    if (cert_der == NULL || cert_len == 0u || cert_len > ASPF_C32_MAX_DER_LEN ||
+        digest == NULL || digest_len == 0u || digest_len > 128u ||
+        sig == NULL || sig_len == 0u || sig_len > 1024u) {
+        return ASPF_C32_ERR_INVALID;
+    }
+    SecKeyAlgorithm alg = NULL;
+    uint32_t expected_digest = 0u;
+    switch (hash_alg) {
+        case ASPF_C32_HASH_SHA1:
+            alg = kSecKeyAlgorithmECDSASignatureDigestX962SHA1;
+            expected_digest = 20u;
+            break;
+        case ASPF_C32_HASH_SHA256:
+            alg = kSecKeyAlgorithmECDSASignatureDigestX962SHA256;
+            expected_digest = 32u;
+            break;
+        case ASPF_C32_HASH_SHA384:
+            alg = kSecKeyAlgorithmECDSASignatureDigestX962SHA384;
+            expected_digest = 48u;
+            break;
+        case ASPF_C32_HASH_SHA512:
+            alg = kSecKeyAlgorithmECDSASignatureDigestX962SHA512;
+            expected_digest = 64u;
+            break;
+        default:
+            return ASPF_C32_ERR_UNSUPPORTED;
+    }
+    if (digest_len != expected_digest) {
+        return ASPF_C32_ERR_INVALID;
+    }
+
+    CFDataRef cdata = CFDataCreate(kCFAllocatorDefault, cert_der, (CFIndex)cert_len);
+    if (cdata == NULL) {
+        return ASPF_C32_ERR_NOMEM;
+    }
+    SecCertificateRef cert = SecCertificateCreateWithData(kCFAllocatorDefault, cdata);
+    CFRelease(cdata);
+    if (cert == NULL) {
+        return ASPF_C32_ERR_INVALID;
+    }
+    SecKeyRef key = SecCertificateCopyKey(cert);
+    CFRelease(cert);
+    if (key == NULL) {
+        return ASPF_C32_ERR_UNSUPPORTED;
+    }
+    if (!SecKeyIsAlgorithmSupported(key, kSecKeyOperationTypeVerify, alg)) {
+        CFRelease(key);
+        return ASPF_C32_ERR_UNSUPPORTED;
+    }
+    CFDataRef ddata = CFDataCreate(kCFAllocatorDefault, digest, (CFIndex)digest_len);
+    CFDataRef sdata = CFDataCreate(kCFAllocatorDefault, sig, (CFIndex)sig_len);
+    if (ddata == NULL || sdata == NULL) {
+        if (ddata != NULL) { CFRelease(ddata); }
+        if (sdata != NULL) { CFRelease(sdata); }
+        CFRelease(key);
+        return ASPF_C32_ERR_NOMEM;
+    }
+    CFErrorRef err = NULL;
+    bool ok = SecKeyVerifySignature(key, alg, ddata, sdata, &err);
+    if (err != NULL) {
+        CFRelease(err);
+    }
+    CFRelease(sdata);
+    CFRelease(ddata);
+    CFRelease(key);
+    return ok ? ASPF_C32_OK : ASPF_C32_ERR_AUTH;
+}
+
 int32_t aspf_c32_verify_chain(
     const uint8_t *const *ders,
     const uint32_t *lens,
@@ -500,18 +589,8 @@ int32_t aspf_c32_verify_chain(
 ) {
     uint32_t flags = (hostname_len > 0u) ? ASPF_C32_VERIFY_SSL : 0u;
     return verify_chain_impl(
-        ders,
-        lens,
-        count,
-        anchors,
-        anchor_lens,
-        anchor_count,
-        hostname,
-        hostname_len,
-        anchors_only,
-        flags,
-        out_trusted,
-        NULL
+        ders, lens, count, anchors, anchor_lens, anchor_count,
+        hostname, hostname_len, anchors_only, flags, out_trusted, NULL
     );
 }
 
@@ -543,42 +622,25 @@ int32_t aspf_c32_verify_chain_flat(
     const uint8_t *cert_ptrs[ASPF_C32_MAX_CHAIN];
     const uint8_t *anchor_ptrs[ASPF_C32_MAX_ANCHORS];
 
-    int32_t rc = unpack_flat_blob(
-        certs_blob,
-        certs_blob_len,
-        cert_lens,
-        cert_count,
-        ASPF_C32_MAX_CHAIN,
-        cert_ptrs
+    int32_t rc = aspf_c32_priv_unpack_flat_blob(
+        certs_blob, certs_blob_len, cert_lens, cert_count, ASPF_C32_MAX_CHAIN, cert_ptrs
     );
     if (rc != ASPF_C32_OK) {
         return rc;
     }
-    rc = unpack_flat_blob(
-        anchors_blob,
-        anchors_blob_len,
-        anchor_lens,
-        anchor_count,
-        ASPF_C32_MAX_ANCHORS,
-        anchor_ptrs
+    rc = aspf_c32_priv_unpack_flat_blob(
+        anchors_blob, anchors_blob_len, anchor_lens, anchor_count, ASPF_C32_MAX_ANCHORS, anchor_ptrs
     );
     if (rc != ASPF_C32_OK) {
         return rc;
     }
 
     return verify_chain_impl(
-        cert_ptrs,
-        cert_lens,
-        cert_count,
+        cert_ptrs, cert_lens, cert_count,
         (anchor_count > 0u) ? anchor_ptrs : NULL,
         (anchor_count > 0u) ? anchor_lens : NULL,
-        anchor_count,
-        hostname,
-        hostname_len,
-        anchors_only,
-        flags,
-        out_trusted,
-        out_osstatus
+        anchor_count, hostname, hostname_len, anchors_only, flags,
+        out_trusted, out_osstatus
     );
 }
 
@@ -601,7 +663,7 @@ int32_t aspf_c32_hash(
     if (data_len > ASPF_C32_MAX_HASH_LEN || (data_len > 0u && data == NULL)) {
         return ASPF_C32_ERR_INVALID;
     }
-    const uint8_t *src = (data_len > 0u) ? data : &g_empty_byte;
+    const uint8_t *src = (data_len > 0u) ? data : &aspf_c32_priv_empty_byte;
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -626,6 +688,20 @@ int32_t aspf_c32_hash(
                 return ASPF_C32_ERR_BUFFER_TOO_SMALL;
             }
             (void)CC_SHA256(src, (CC_LONG)data_len, out_buf);
+            return ASPF_C32_OK;
+        case ASPF_C32_HASH_SHA384:
+            *out_len = (uint32_t)CC_SHA384_DIGEST_LENGTH;
+            if (out_buf == NULL || out_cap < (uint32_t)CC_SHA384_DIGEST_LENGTH) {
+                return ASPF_C32_ERR_BUFFER_TOO_SMALL;
+            }
+            (void)CC_SHA384(src, (CC_LONG)data_len, out_buf);
+            return ASPF_C32_OK;
+        case ASPF_C32_HASH_SHA512:
+            *out_len = (uint32_t)CC_SHA512_DIGEST_LENGTH;
+            if (out_buf == NULL || out_cap < (uint32_t)CC_SHA512_DIGEST_LENGTH) {
+                return ASPF_C32_ERR_BUFFER_TOO_SMALL;
+            }
+            (void)CC_SHA512(src, (CC_LONG)data_len, out_buf);
             return ASPF_C32_OK;
         default:
             return ASPF_C32_ERR_UNSUPPORTED;
@@ -671,15 +747,9 @@ int32_t aspf_c32_cms_inspect(
     uint32_t *out_num_certs,
     uint32_t *out_has_content
 ) {
-    if (out_num_signers != NULL) {
-        *out_num_signers = 0u;
-    }
-    if (out_num_certs != NULL) {
-        *out_num_certs = 0u;
-    }
-    if (out_has_content != NULL) {
-        *out_has_content = 0u;
-    }
+    if (out_num_signers != NULL) { *out_num_signers = 0u; }
+    if (out_num_certs != NULL) { *out_num_certs = 0u; }
+    if (out_has_content != NULL) { *out_has_content = 0u; }
     CMSDecoderRef dec = NULL;
     int32_t rc = open_cms_decoder(der, der_len, &dec);
     if (rc != ASPF_C32_OK) {
@@ -728,12 +798,10 @@ int32_t aspf_c32_cms_copy_content(
     OSStatus st = CMSDecoderCopyContent(dec, &content);
     CFRelease(dec);
     if (st != errSecSuccess || content == NULL) {
-        if (content != NULL) {
-            CFRelease(content);
-        }
+        if (content != NULL) { CFRelease(content); }
         return ASPF_C32_ERR_NOT_FOUND;
     }
-    rc = copy_cfdata_out(content, out_buf, out_cap, out_len);
+    rc = aspf_c32_priv_copy_cfdata_out(content, out_buf, out_cap, out_len);
     CFRelease(content);
     return rc;
 }
@@ -759,9 +827,7 @@ int32_t aspf_c32_cms_copy_cert(
     OSStatus st = CMSDecoderCopyAllCerts(dec, &certs);
     CFRelease(dec);
     if (st != errSecSuccess || certs == NULL) {
-        if (certs != NULL) {
-            CFRelease(certs);
-        }
+        if (certs != NULL) { CFRelease(certs); }
         return ASPF_C32_ERR_NOT_FOUND;
     }
     CFIndex cnt = CFArrayGetCount(certs);
@@ -779,7 +845,7 @@ int32_t aspf_c32_cms_copy_cert(
     if (cdata == NULL) {
         return ASPF_C32_ERR_INTERNAL;
     }
-    rc = copy_cfdata_out(cdata, out_buf, out_cap, out_len);
+    rc = aspf_c32_priv_copy_cfdata_out(cdata, out_buf, out_cap, out_len);
     CFRelease(cdata);
     return rc;
 }
@@ -787,59 +853,31 @@ int32_t aspf_c32_cms_copy_cert(
 #else /* !TARGET_OS_OSX */
 
 int32_t aspf_c32_cms_inspect(
-    const uint8_t *der,
-    uint32_t der_len,
-    uint32_t *out_num_signers,
-    uint32_t *out_num_certs,
-    uint32_t *out_has_content
+    const uint8_t *der, uint32_t der_len,
+    uint32_t *out_num_signers, uint32_t *out_num_certs, uint32_t *out_has_content
 ) {
-    (void)der;
-    (void)der_len;
-    if (out_num_signers != NULL) {
-        *out_num_signers = 0u;
-    }
-    if (out_num_certs != NULL) {
-        *out_num_certs = 0u;
-    }
-    if (out_has_content != NULL) {
-        *out_has_content = 0u;
-    }
+    (void)der; (void)der_len;
+    if (out_num_signers != NULL) { *out_num_signers = 0u; }
+    if (out_num_certs != NULL) { *out_num_certs = 0u; }
+    if (out_has_content != NULL) { *out_has_content = 0u; }
     return ASPF_C32_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_c32_cms_copy_content(
-    const uint8_t *der,
-    uint32_t der_len,
-    uint8_t *out_buf,
-    uint32_t out_cap,
-    uint32_t *out_len
+    const uint8_t *der, uint32_t der_len,
+    uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len
 ) {
-    (void)der;
-    (void)der_len;
-    (void)out_buf;
-    (void)out_cap;
-    if (out_len != NULL) {
-        *out_len = 0u;
-    }
+    (void)der; (void)der_len; (void)out_buf; (void)out_cap;
+    if (out_len != NULL) { *out_len = 0u; }
     return ASPF_C32_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_c32_cms_copy_cert(
-    const uint8_t *der,
-    uint32_t der_len,
-    uint32_t cert_index,
-    uint8_t *out_buf,
-    uint32_t out_cap,
-    uint32_t *out_len
+    const uint8_t *der, uint32_t der_len, uint32_t cert_index,
+    uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len
 ) {
-    (void)der;
-    (void)der_len;
-    (void)cert_index;
-    (void)out_buf;
-    (void)out_cap;
-    if (out_len != NULL) {
-        *out_len = 0u;
-    }
+    (void)der; (void)der_len; (void)cert_index; (void)out_buf; (void)out_cap;
+    if (out_len != NULL) { *out_len = 0u; }
     return ASPF_C32_ERR_UNSUPPORTED;
 }
 
@@ -886,16 +924,13 @@ int32_t aspf_c32_pfx_extract_certs(
     uint32_t cert_lens_cap,
     uint32_t *out_cert_count
 ) {
-    if (out_certs_blob_len != NULL) {
-        *out_certs_blob_len = 0u;
-    }
-    if (out_cert_count != NULL) {
-        *out_cert_count = 0u;
-    }
+    if (out_certs_blob_len != NULL) { *out_certs_blob_len = 0u; }
+    if (out_cert_count != NULL) { *out_cert_count = 0u; }
     if (out_certs_blob_len == NULL || out_cert_count == NULL) {
         return ASPF_C32_ERR_INVALID;
     }
-    if (pfx == NULL || pfx_len == 0u || pfx_len > ASPF_C32_MAX_PFX_LEN || !cf_index_fits_u32(pfx_len)) {
+    if (pfx == NULL || pfx_len == 0u || pfx_len > ASPF_C32_MAX_PFX_LEN ||
+        !aspf_c32_priv_cf_index_fits_u32(pfx_len)) {
         return ASPF_C32_ERR_INVALID;
     }
     if (pass_len > 65536u || (pass_len > 0u && pass_utf8 == NULL)) {
@@ -910,7 +945,7 @@ int32_t aspf_c32_pfx_extract_certs(
         }
         CFStringRef pass_cf = CFStringCreateWithBytes(
             kCFAllocatorDefault,
-            (pass_len > 0u) ? pass_utf8 : &g_empty_byte,
+            (pass_len > 0u) ? pass_utf8 : &aspf_c32_priv_empty_byte,
             (CFIndex)pass_len,
             kCFStringEncodingUTF8,
             false
@@ -922,12 +957,8 @@ int32_t aspf_c32_pfx_extract_certs(
         const void *keys[2] = { kSecImportExportPassphrase, kSecImportToMemoryOnly };
         const void *vals[2] = { pass_cf, kCFBooleanTrue };
         CFDictionaryRef opts = CFDictionaryCreate(
-            kCFAllocatorDefault,
-            keys,
-            vals,
-            2,
-            &kCFTypeDictionaryKeyCallBacks,
-            &kCFTypeDictionaryValueCallBacks
+            kCFAllocatorDefault, keys, vals, 2,
+            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
         );
         CFRelease(pass_cf);
         if (opts == NULL) {
@@ -939,22 +970,16 @@ int32_t aspf_c32_pfx_extract_certs(
         CFRelease(opts);
         CFRelease(pdata);
         if (st == errSecAuthFailed || st == errSecPassphraseRequired) {
-            if (items != NULL) {
-                CFRelease(items);
-            }
+            if (items != NULL) { CFRelease(items); }
             return ASPF_C32_ERR_AUTH;
         }
         if (st != errSecSuccess) {
-            if (items != NULL) {
-                CFRelease(items);
-            }
+            if (items != NULL) { CFRelease(items); }
             return ASPF_C32_ERR_INVALID;
         }
         CFMutableArrayRef ders = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
         if (ders == NULL) {
-            if (items != NULL) {
-                CFRelease(items);
-            }
+            if (items != NULL) { CFRelease(items); }
             return ASPF_C32_ERR_NOMEM;
         }
         if (items != NULL) {
@@ -1030,1026 +1055,6 @@ int32_t aspf_c32_pfx_extract_certs(
 }
 
 /* -------------------------------------------------------------------------
- * Synchronous memory-BIO TLS 1.0-1.2 client (Apple SecureTransport)
- *
- * Mutex-protected generational handle table (no raw pointers exposed across
- * FFI). Note: SecureTransport is deprecated on recent macOS SDKs and caps at
- * TLS 1.2; warnings are scoped strictly to this translation unit block.
- * ------------------------------------------------------------------------- */
-
-#if TARGET_OS_OSX
-
-#define C32_TLS_TAG_MASK    0xFF00000000000000ULL
-#define C32_TLS_TAG         0x5400000000000000ULL /* 'T' */
-#define C32_TLS_GEN_SHIFT   24u
-#define C32_TLS_GEN_MASK    0xFFFFFFFFULL
-#define C32_TLS_IDX_MASK    0x00FFFFFFULL
-#define C32_TLS_MAX_SLOTS   4096u
-#define C32_TLS_GEN_MAX     0xFFFFFFFEu
-#define C32_TLS_GEN_RETIRED 0xFFFFFFFFu
-#define C32_TLS_FREE_END    UINT32_MAX
-
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-
-typedef struct {
-    pthread_mutex_t mu;
-    uint32_t refs; /* protected by g_tls_mu */
-    uint8_t destroyed; /* protected by g_tls_mu */
-    uint8_t manual_verify;
-    uint8_t handshake_done;
-    uint8_t closed;
-    uint8_t peer_closed;
-    uint8_t pad[3];
-    SSLContextRef ssl;
-    const uint8_t *in_ptr;
-    size_t in_len;
-    size_t in_pos;
-    uint8_t *out_buf;
-    size_t out_len;
-    size_t out_cap;
-    int32_t out_err;
-} c32_tls_t;
-
-typedef struct {
-    c32_tls_t *ptr;
-    uint32_t gen;
-    uint32_t next_free;
-} c32_tls_slot_t;
-
-static pthread_mutex_t g_tls_mu = PTHREAD_MUTEX_INITIALIZER;
-static c32_tls_slot_t *g_tls_slots = NULL;
-static uint32_t g_tls_cap = 0u;
-static uint32_t g_tls_free_head = C32_TLS_FREE_END;
-static uint32_t g_tls_live = 0u;
-
-static void tls_free_ctx(c32_tls_t *ctx) {
-    if (ctx == NULL) {
-        return;
-    }
-    if (ctx->ssl != NULL) {
-        CFRelease(ctx->ssl);
-        ctx->ssl = NULL;
-    }
-    if (ctx->out_buf != NULL) {
-        c32_secure_zero(ctx->out_buf, ctx->out_cap);
-        free(ctx->out_buf);
-        ctx->out_buf = NULL;
-    }
-    ctx->out_len = 0u;
-    ctx->out_cap = 0u;
-    ctx->in_ptr = NULL;
-    ctx->in_len = 0u;
-    ctx->in_pos = 0u;
-    pthread_mutex_destroy(&ctx->mu);
-    free(ctx);
-}
-
-static bool tls_decode_handle(uint64_t handle, uint32_t *out_idx, uint32_t *out_gen) {
-    if ((handle & C32_TLS_TAG_MASK) != C32_TLS_TAG) {
-        return false;
-    }
-    if ((handle & 0x3ULL) != 0ULL) {
-        return false;
-    }
-    uint32_t raw_idx = (uint32_t)((handle & C32_TLS_IDX_MASK) >> 2u);
-    if (raw_idx == 0u) {
-        return false;
-    }
-    uint32_t idx = raw_idx - 1u;
-    uint32_t gen = (uint32_t)((handle >> C32_TLS_GEN_SHIFT) & C32_TLS_GEN_MASK);
-    if (gen == 0u || gen == C32_TLS_GEN_RETIRED) {
-        return false;
-    }
-    *out_idx = idx;
-    *out_gen = gen;
-    return true;
-}
-
-static uint64_t tls_encode_handle(uint32_t idx, uint32_t gen) {
-    return C32_TLS_TAG
-        | ((uint64_t)gen << C32_TLS_GEN_SHIFT)
-        | ((uint64_t)(idx + 1u) << 2u);
-}
-
-static int32_t tls_insert_ctx(c32_tls_t *ctx, uint64_t *out_handle) {
-    pthread_mutex_lock(&g_tls_mu);
-    if (g_tls_free_head == C32_TLS_FREE_END) {
-        if (g_tls_cap >= C32_TLS_MAX_SLOTS) {
-            pthread_mutex_unlock(&g_tls_mu);
-            return ASPF_C32_TLS_ERR_NOMEM;
-        }
-        uint32_t new_cap = (g_tls_cap == 0u) ? 16u : (g_tls_cap * 2u);
-        if (new_cap > C32_TLS_MAX_SLOTS) {
-            new_cap = C32_TLS_MAX_SLOTS;
-        }
-        c32_tls_slot_t *ns = (c32_tls_slot_t *)realloc(g_tls_slots, (size_t)new_cap * sizeof(c32_tls_slot_t));
-        if (ns == NULL) {
-            pthread_mutex_unlock(&g_tls_mu);
-            return ASPF_C32_TLS_ERR_NOMEM;
-        }
-        for (uint32_t i = g_tls_cap; i < new_cap; i++) {
-            ns[i].ptr = NULL;
-            ns[i].gen = 1u;
-            ns[i].next_free = (i + 1u < new_cap) ? (i + 1u) : C32_TLS_FREE_END;
-        }
-        g_tls_slots = ns;
-        g_tls_free_head = g_tls_cap;
-        g_tls_cap = new_cap;
-    }
-    uint32_t idx = g_tls_free_head;
-    g_tls_free_head = g_tls_slots[idx].next_free;
-    uint32_t gen = g_tls_slots[idx].gen;
-    g_tls_slots[idx].ptr = ctx;
-    g_tls_slots[idx].next_free = C32_TLS_FREE_END;
-    ctx->refs = 1u;
-    ctx->destroyed = 0u;
-    g_tls_live += 1u;
-    *out_handle = tls_encode_handle(idx, gen);
-    pthread_mutex_unlock(&g_tls_mu);
-    return ASPF_C32_TLS_OK;
-}
-
-static c32_tls_t *tls_acquire(uint64_t handle) {
-    uint32_t idx = 0u;
-    uint32_t gen = 0u;
-    if (!tls_decode_handle(handle, &idx, &gen)) {
-        return NULL;
-    }
-    pthread_mutex_lock(&g_tls_mu);
-    if (idx >= g_tls_cap || g_tls_slots[idx].gen != gen || g_tls_slots[idx].ptr == NULL) {
-        pthread_mutex_unlock(&g_tls_mu);
-        return NULL;
-    }
-    c32_tls_t *ctx = g_tls_slots[idx].ptr;
-    if (ctx->refs == UINT32_MAX) {
-        pthread_mutex_unlock(&g_tls_mu);
-        return NULL;
-    }
-    ctx->refs += 1u;
-    pthread_mutex_unlock(&g_tls_mu);
-    pthread_mutex_lock(&ctx->mu);
-    return ctx;
-}
-
-static void tls_release(c32_tls_t *ctx) {
-    if (ctx == NULL) {
-        return;
-    }
-    pthread_mutex_unlock(&ctx->mu);
-    bool should_free = false;
-    pthread_mutex_lock(&g_tls_mu);
-    if (ctx->refs > 0u) {
-        ctx->refs -= 1u;
-    }
-    if (ctx->refs == 0u && ctx->destroyed != 0u) {
-        should_free = true;
-    }
-    pthread_mutex_unlock(&g_tls_mu);
-    if (should_free) {
-        tls_free_ctx(ctx);
-    }
-}
-
-int32_t aspf_c32_tls_destroy(uint64_t handle) {
-    uint32_t idx = 0u;
-    uint32_t gen = 0u;
-    if (!tls_decode_handle(handle, &idx, &gen)) {
-        return ASPF_C32_TLS_ERR_HANDLE;
-    }
-    c32_tls_t *ctx = NULL;
-    bool should_free = false;
-    pthread_mutex_lock(&g_tls_mu);
-    if (idx >= g_tls_cap || g_tls_slots[idx].gen != gen || g_tls_slots[idx].ptr == NULL) {
-        pthread_mutex_unlock(&g_tls_mu);
-        return ASPF_C32_TLS_ERR_HANDLE;
-    }
-    ctx = g_tls_slots[idx].ptr;
-    g_tls_slots[idx].ptr = NULL;
-    if (g_tls_slots[idx].gen >= C32_TLS_GEN_MAX) {
-        g_tls_slots[idx].gen = C32_TLS_GEN_RETIRED;
-    } else {
-        g_tls_slots[idx].gen += 1u;
-        g_tls_slots[idx].next_free = g_tls_free_head;
-        g_tls_free_head = idx;
-    }
-    if (g_tls_live > 0u) {
-        g_tls_live -= 1u;
-    }
-    ctx->destroyed = 1u;
-    if (ctx->refs > 0u) {
-        ctx->refs -= 1u;
-    }
-    if (ctx->refs == 0u) {
-        should_free = true;
-    }
-    pthread_mutex_unlock(&g_tls_mu);
-    if (should_free) {
-        tls_free_ctx(ctx);
-    }
-    return ASPF_C32_TLS_OK;
-}
-
-uint32_t aspf_c32_tls_live_count(void) {
-    pthread_mutex_lock(&g_tls_mu);
-    uint32_t n = g_tls_live;
-    pthread_mutex_unlock(&g_tls_mu);
-    return n;
-}
-
-__attribute__((destructor))
-static void c32_tls_atexit_cleanup(void) {
-    pthread_mutex_lock(&g_tls_mu);
-    for (uint32_t i = 0u; i < g_tls_cap; i++) {
-        c32_tls_t *ctx = g_tls_slots[i].ptr;
-        if (ctx != NULL) {
-            g_tls_slots[i].ptr = NULL;
-            ctx->destroyed = 1u;
-            if (ctx->refs > 0u) {
-                ctx->refs -= 1u;
-            }
-            if (ctx->refs == 0u) {
-                tls_free_ctx(ctx);
-            }
-        }
-    }
-    free(g_tls_slots);
-    g_tls_slots = NULL;
-    g_tls_cap = 0u;
-    g_tls_free_head = C32_TLS_FREE_END;
-    g_tls_live = 0u;
-    pthread_mutex_unlock(&g_tls_mu);
-}
-
-static OSStatus tls_read_cb(SSLConnectionRef ref, void *data, size_t *data_len) {
-    c32_tls_t *ctx = (c32_tls_t *)ref;
-    if (ctx == NULL || data_len == NULL) {
-        return errSecParam;
-    }
-    size_t want = *data_len;
-    if (want == 0u) {
-        return noErr;
-    }
-    if (data == NULL) {
-        *data_len = 0u;
-        return errSecParam;
-    }
-    size_t avail = (ctx->in_pos <= ctx->in_len) ? (ctx->in_len - ctx->in_pos) : 0u;
-    if (avail == 0u) {
-        *data_len = 0u;
-        return errSSLWouldBlock;
-    }
-    size_t take = (avail < want) ? avail : want;
-    memcpy(data, ctx->in_ptr + ctx->in_pos, take);
-    ctx->in_pos += take;
-    *data_len = take;
-    return (take < want) ? errSSLWouldBlock : noErr;
-}
-
-static OSStatus tls_write_cb(SSLConnectionRef ref, const void *data, size_t *data_len) {
-    c32_tls_t *ctx = (c32_tls_t *)ref;
-    if (ctx == NULL || data_len == NULL) {
-        return errSecParam;
-    }
-    size_t n = *data_len;
-    if (n == 0u) {
-        return noErr;
-    }
-    if (data == NULL) {
-        *data_len = 0u;
-        return errSecParam;
-    }
-    if (n > ASPF_C32_MAX_TLS_BUF || ctx->out_len > ASPF_C32_MAX_TLS_BUF - n) {
-        *data_len = 0u;
-        ctx->out_err = ASPF_C32_TLS_ERR_NOMEM;
-        return errSSLWouldBlock;
-    }
-    size_t need = ctx->out_len + n;
-    if (need > ctx->out_cap) {
-        size_t new_cap = (ctx->out_cap == 0u) ? 4096u : ctx->out_cap;
-        while (new_cap < need) {
-            if (new_cap > ASPF_C32_MAX_TLS_BUF / 2u) {
-                new_cap = ASPF_C32_MAX_TLS_BUF;
-                break;
-            }
-            new_cap *= 2u;
-        }
-        uint8_t *nb = (uint8_t *)realloc(ctx->out_buf, new_cap);
-        if (nb == NULL) {
-            *data_len = 0u;
-            ctx->out_err = ASPF_C32_TLS_ERR_NOMEM;
-            return errSSLWouldBlock;
-        }
-        ctx->out_buf = nb;
-        ctx->out_cap = new_cap;
-    }
-    memcpy(ctx->out_buf + ctx->out_len, data, n);
-    ctx->out_len += n;
-    *data_len = n;
-    return noErr;
-}
-
-static int32_t tls_drain_out(c32_tls_t *ctx, uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len) {
-    if (out_len == NULL) {
-        return ASPF_C32_TLS_ERR_INVALID;
-    }
-    *out_len = (uint32_t)ctx->out_len;
-    if (ctx->out_len == 0u) {
-        return ASPF_C32_TLS_OK;
-    }
-    if (out_buf == NULL || out_cap < ctx->out_len) {
-        return ASPF_C32_TLS_ERR_BUFFER;
-    }
-    memcpy(out_buf, ctx->out_buf, ctx->out_len);
-    c32_secure_zero(ctx->out_buf, ctx->out_len);
-    ctx->out_len = 0u;
-    return ASPF_C32_TLS_OK;
-}
-
-static bool map_wire_ver_to_ssl(uint32_t wire, SSLProtocol *out_proto) {
-    switch (wire) {
-        case 0u:
-        case 0x0303u:
-            *out_proto = kTLSProtocol12;
-            return true;
-        case 0x0301u:
-            *out_proto = kTLSProtocol1;
-            return true;
-        case 0x0302u:
-            *out_proto = kTLSProtocol11;
-            return true;
-        default:
-            return false;
-    }
-}
-
-static int32_t map_ssl_status(OSStatus st) {
-    switch (st) {
-        case errSSLClosedGraceful:
-            return ASPF_C32_TLS_EXPIRED;
-        case errSSLXCertChainInvalid:
-        case errSSLUnknownRootCert:
-        case errSSLNoRootCert:
-        case errSSLBadCert:
-        case errSSLCertNotYetValid:
-            return (st == errSSLCertNotYetValid) ? ASPF_C32_TLS_ERR_EXPIRED_CERT : ASPF_C32_TLS_ERR_UNTRUSTED;
-        case errSSLCertExpired:
-            return ASPF_C32_TLS_ERR_EXPIRED_CERT;
-        case errSSLHostNameMismatch:
-            return ASPF_C32_TLS_ERR_HOSTNAME;
-        case errSSLNegotiation:
-            return ASPF_C32_TLS_ERR_ALGO;
-        case errSSLBadRecordMac:
-        case errSSLDecryptionFail:
-            return ASPF_C32_TLS_ERR_DECRYPT;
-        case errSSLProtocol:
-        case errSSLIllegalParam:
-        case errSSLRecordOverflow:
-        case errSSLUnexpectedRecord:
-            return ASPF_C32_TLS_ERR_TOKEN;
-        default:
-            return ASPF_C32_TLS_ERR_HANDSHAKE;
-    }
-}
-
-int32_t aspf_c32_tls_create(
-    const char *server_name,
-    uint32_t server_name_len,
-    uint32_t min_ver,
-    uint32_t max_ver,
-    uint32_t manual_verify,
-    uint64_t *out_handle
-) {
-    if (out_handle == NULL) {
-        return ASPF_C32_TLS_ERR_INVALID;
-    }
-    *out_handle = 0u;
-    if (server_name_len > ASPF_C32_MAX_HOSTNAME || (server_name_len > 0u && server_name == NULL)) {
-        return ASPF_C32_TLS_ERR_INVALID;
-    }
-    for (uint32_t i = 0u; i < server_name_len; i++) {
-        if (server_name[i] == '\0') {
-            return ASPF_C32_TLS_ERR_INVALID;
-        }
-    }
-    uint32_t eff_min = (min_ver == 0u) ? 0x0303u : min_ver;
-    uint32_t eff_max = (max_ver == 0u) ? 0x0303u : max_ver;
-    if (eff_min > eff_max) {
-        return ASPF_C32_TLS_ERR_ALGO;
-    }
-    SSLProtocol min_p = kTLSProtocol12;
-    SSLProtocol max_p = kTLSProtocol12;
-    if (!map_wire_ver_to_ssl(eff_min, &min_p) || !map_wire_ver_to_ssl(eff_max, &max_p)) {
-        return ASPF_C32_TLS_ERR_ALGO;
-    }
-
-    c32_tls_t *ctx = (c32_tls_t *)calloc(1u, sizeof(c32_tls_t));
-    if (ctx == NULL) {
-        return ASPF_C32_TLS_ERR_NOMEM;
-    }
-    if (pthread_mutex_init(&ctx->mu, NULL) != 0) {
-        free(ctx);
-        return ASPF_C32_TLS_ERR_NOMEM;
-    }
-    ctx->manual_verify = (manual_verify != 0u) ? 1u : 0u;
-    ctx->ssl = SSLCreateContext(kCFAllocatorDefault, kSSLClientSide, kSSLStreamType);
-    if (ctx->ssl == NULL) {
-        tls_free_ctx(ctx);
-        return ASPF_C32_TLS_ERR_HANDSHAKE;
-    }
-    if (SSLSetIOFuncs(ctx->ssl, tls_read_cb, tls_write_cb) != noErr ||
-        SSLSetConnection(ctx->ssl, (SSLConnectionRef)ctx) != noErr ||
-        SSLSetProtocolVersionMin(ctx->ssl, min_p) != noErr ||
-        SSLSetProtocolVersionMax(ctx->ssl, max_p) != noErr) {
-        tls_free_ctx(ctx);
-        return ASPF_C32_TLS_ERR_HANDSHAKE;
-    }
-    if (server_name_len > 0u) {
-        if (SSLSetPeerDomainName(ctx->ssl, server_name, (size_t)server_name_len) != noErr) {
-            tls_free_ctx(ctx);
-            return ASPF_C32_TLS_ERR_INVALID;
-        }
-    }
-    if (ctx->manual_verify != 0u) {
-        if (SSLSetSessionOption(ctx->ssl, kSSLSessionOptionBreakOnServerAuth, true) != noErr) {
-            tls_free_ctx(ctx);
-            return ASPF_C32_TLS_ERR_HANDSHAKE;
-        }
-    }
-
-    int32_t rc = tls_insert_ctx(ctx, out_handle);
-    if (rc != ASPF_C32_TLS_OK) {
-        tls_free_ctx(ctx);
-    }
-    return rc;
-}
-
-int32_t aspf_c32_tls_handshake(
-    uint64_t handle,
-    const uint8_t *in_buf,
-    uint32_t in_len,
-    uint32_t *out_consumed,
-    uint32_t *out_missing,
-    uint8_t *out_buf,
-    uint32_t out_cap,
-    uint32_t *out_len
-) {
-    if (out_consumed != NULL) {
-        *out_consumed = 0u;
-    }
-    if (out_missing != NULL) {
-        *out_missing = 0u;
-    }
-    if (out_len != NULL) {
-        *out_len = 0u;
-    }
-    if (out_consumed == NULL || out_missing == NULL || out_len == NULL) {
-        return ASPF_C32_TLS_ERR_INVALID;
-    }
-    if (in_len > 0u && in_buf == NULL) {
-        return ASPF_C32_TLS_ERR_INVALID;
-    }
-    c32_tls_t *ctx = tls_acquire(handle);
-    if (ctx == NULL) {
-        return ASPF_C32_TLS_ERR_HANDLE;
-    }
-
-    int32_t rc = ASPF_C32_TLS_OK;
-    if (ctx->out_len > 0u) {
-        int32_t drc = tls_drain_out(ctx, out_buf, out_cap, out_len);
-        if (drc != ASPF_C32_TLS_OK) {
-            tls_release(ctx);
-            return drc;
-        }
-        rc = (ctx->handshake_done != 0u) ? ASPF_C32_TLS_OK : ASPF_C32_TLS_CONTINUE;
-        tls_release(ctx);
-        return rc;
-    }
-    if (ctx->handshake_done != 0u) {
-        tls_release(ctx);
-        return ASPF_C32_TLS_OK;
-    }
-
-    uint32_t feed_len = 0u;
-    if (in_len > 0u) {
-        uint32_t off = 0u;
-        uint32_t need_more = 0u;
-        while (off + 5u <= in_len) {
-            uint8_t rtype = in_buf[off];
-            uint32_t rlen = ((uint32_t)in_buf[off + 3u] << 8u) | (uint32_t)in_buf[off + 4u];
-            if (rtype < 20u || rtype > 23u || rlen > ASPF_C32_MAX_TLS_RECORD_WIRE) {
-                if (off == 0u) {
-                    tls_release(ctx);
-                    return ASPF_C32_TLS_ERR_TOKEN;
-                }
-                break;
-            }
-            if (5u + rlen > in_len - off) {
-                need_more = (5u + rlen) - (in_len - off);
-                break;
-            }
-            off += 5u + rlen;
-        }
-        if (off == 0u) {
-            if (in_len < 5u) {
-                *out_missing = 5u - in_len;
-            } else {
-                *out_missing = (need_more > 0u) ? need_more : 1u;
-            }
-            tls_release(ctx);
-            return ASPF_C32_TLS_INCOMPLETE;
-        }
-        feed_len = off;
-    }
-
-    ctx->in_ptr = (feed_len > 0u) ? in_buf : NULL;
-    ctx->in_len = (size_t)feed_len;
-    ctx->in_pos = 0u;
-    ctx->out_err = ASPF_C32_TLS_OK;
-
-    OSStatus st = noErr;
-    for (int iter = 0; iter < 8; iter++) {
-        st = SSLHandshake(ctx->ssl);
-        if (st == errSSLPeerAuthCompleted && ctx->manual_verify != 0u) {
-            continue;
-        }
-        break;
-    }
-
-    *out_consumed = (uint32_t)ctx->in_pos;
-    ctx->in_ptr = NULL;
-    ctx->in_len = 0u;
-    ctx->in_pos = 0u;
-
-    if (ctx->out_err != ASPF_C32_TLS_OK) {
-        rc = ctx->out_err;
-        tls_release(ctx);
-        return rc;
-    }
-    if (st == noErr) {
-        ctx->handshake_done = 1u;
-        int32_t drc = tls_drain_out(ctx, out_buf, out_cap, out_len);
-        tls_release(ctx);
-        return (drc != ASPF_C32_TLS_OK) ? drc : ASPF_C32_TLS_OK;
-    }
-    if (st == errSSLWouldBlock) {
-        if (ctx->out_len > 0u) {
-            int32_t drc = tls_drain_out(ctx, out_buf, out_cap, out_len);
-            tls_release(ctx);
-            return (drc != ASPF_C32_TLS_OK) ? drc : ASPF_C32_TLS_CONTINUE;
-        }
-        if (*out_consumed > 0u) {
-            tls_release(ctx);
-            return ASPF_C32_TLS_CONTINUE;
-        }
-        *out_missing = 5u;
-        tls_release(ctx);
-        return ASPF_C32_TLS_INCOMPLETE;
-    }
-    /* Drain any outgoing TLS alert if it fits, then report the error status. */
-    if (ctx->out_len > 0u && out_buf != NULL && out_cap >= ctx->out_len) {
-        (void)tls_drain_out(ctx, out_buf, out_cap, out_len);
-    }
-    rc = map_ssl_status(st);
-    tls_release(ctx);
-    return rc;
-}
-
-int32_t aspf_c32_tls_shutdown(
-    uint64_t handle,
-    uint8_t *out_buf,
-    uint32_t out_cap,
-    uint32_t *out_len
-) {
-    if (out_len == NULL) {
-        return ASPF_C32_TLS_ERR_INVALID;
-    }
-    *out_len = 0u;
-    c32_tls_t *ctx = tls_acquire(handle);
-    if (ctx == NULL) {
-        return ASPF_C32_TLS_ERR_HANDLE;
-    }
-    if (ctx->out_len == 0u && ctx->closed == 0u) {
-        ctx->out_err = ASPF_C32_TLS_OK;
-        (void)SSLClose(ctx->ssl);
-        ctx->closed = 1u;
-        if (ctx->out_err != ASPF_C32_TLS_OK) {
-            int32_t erc = ctx->out_err;
-            tls_release(ctx);
-            return erc;
-        }
-    }
-    int32_t drc = tls_drain_out(ctx, out_buf, out_cap, out_len);
-    tls_release(ctx);
-    return drc;
-}
-
-int32_t aspf_c32_tls_encrypt(
-    uint64_t handle,
-    const uint8_t *plain,
-    uint32_t plain_len,
-    uint8_t *out_buf,
-    uint32_t out_cap,
-    uint32_t *out_len
-) {
-    if (out_len == NULL) {
-        return ASPF_C32_TLS_ERR_INVALID;
-    }
-    *out_len = 0u;
-    if (plain_len > ASPF_C32_MAX_TLS_RECORD_PAYLOAD || (plain_len > 0u && plain == NULL)) {
-        return ASPF_C32_TLS_ERR_INVALID;
-    }
-    c32_tls_t *ctx = tls_acquire(handle);
-    if (ctx == NULL) {
-        return ASPF_C32_TLS_ERR_HANDLE;
-    }
-    if (ctx->handshake_done == 0u || ctx->closed != 0u) {
-        tls_release(ctx);
-        return ASPF_C32_TLS_ERR_HANDSHAKE;
-    }
-    if (ctx->out_len > 0u) {
-        int32_t drc = tls_drain_out(ctx, out_buf, out_cap, out_len);
-        tls_release(ctx);
-        return drc;
-    }
-    ctx->out_err = ASPF_C32_TLS_OK;
-    size_t processed = 0u;
-    OSStatus st = SSLWrite(
-        ctx->ssl,
-        (plain_len > 0u) ? plain : &g_empty_byte,
-        (size_t)plain_len,
-        &processed
-    );
-    if (ctx->out_err != ASPF_C32_TLS_OK) {
-        int32_t erc = ctx->out_err;
-        tls_release(ctx);
-        return erc;
-    }
-    if ((st != noErr && st != errSSLWouldBlock) || processed != (size_t)plain_len) {
-        tls_release(ctx);
-        return map_ssl_status(st);
-    }
-    int32_t drc = tls_drain_out(ctx, out_buf, out_cap, out_len);
-    tls_release(ctx);
-    return drc;
-}
-
-int32_t aspf_c32_tls_decrypt(
-    uint64_t handle,
-    const uint8_t *in_buf,
-    uint32_t in_len,
-    uint32_t *out_consumed,
-    uint32_t *out_missing,
-    uint8_t *out_buf,
-    uint32_t out_cap,
-    uint32_t *out_len
-) {
-    if (out_consumed != NULL) {
-        *out_consumed = 0u;
-    }
-    if (out_missing != NULL) {
-        *out_missing = 0u;
-    }
-    if (out_len != NULL) {
-        *out_len = 0u;
-    }
-    if (out_consumed == NULL || out_missing == NULL || out_len == NULL) {
-        return ASPF_C32_TLS_ERR_INVALID;
-    }
-    if (in_len > 0u && in_buf == NULL) {
-        return ASPF_C32_TLS_ERR_INVALID;
-    }
-    c32_tls_t *ctx = tls_acquire(handle);
-    if (ctx == NULL) {
-        return ASPF_C32_TLS_ERR_HANDLE;
-    }
-    if (ctx->handshake_done == 0u) {
-        tls_release(ctx);
-        return ASPF_C32_TLS_ERR_HANDSHAKE;
-    }
-    if (in_len < 5u) {
-        *out_missing = 5u - in_len;
-        tls_release(ctx);
-        return ASPF_C32_TLS_INCOMPLETE;
-    }
-    uint8_t rtype = in_buf[0];
-    uint32_t rlen = ((uint32_t)in_buf[3] << 8u) | (uint32_t)in_buf[4];
-    if (rtype < 20u || rtype > 23u || rlen > ASPF_C32_MAX_TLS_RECORD_WIRE) {
-        tls_release(ctx);
-        return ASPF_C32_TLS_ERR_TOKEN;
-    }
-    uint32_t rec_total = 5u + rlen;
-    if (in_len < rec_total) {
-        *out_missing = rec_total - in_len;
-        tls_release(ctx);
-        return ASPF_C32_TLS_INCOMPLETE;
-    }
-    if (rlen > 0u && (out_buf == NULL || out_cap < rlen)) {
-        *out_len = rlen;
-        tls_release(ctx);
-        return ASPF_C32_TLS_ERR_BUFFER;
-    }
-
-    uint8_t dummy = 0u;
-    ctx->in_ptr = in_buf;
-    ctx->in_len = (size_t)rec_total;
-    ctx->in_pos = 0u;
-    size_t processed = 0u;
-    OSStatus st = SSLRead(
-        ctx->ssl,
-        (rlen > 0u) ? (void *)out_buf : (void *)&dummy,
-        (size_t)rlen,
-        &processed
-    );
-    *out_consumed = (uint32_t)ctx->in_pos;
-    ctx->in_ptr = NULL;
-    ctx->in_len = 0u;
-    ctx->in_pos = 0u;
-    *out_len = (uint32_t)processed;
-
-    if (st == noErr || (st == errSSLWouldBlock && processed > 0u)) {
-        tls_release(ctx);
-        return ASPF_C32_TLS_OK;
-    }
-    if (st == errSSLClosedGraceful) {
-        ctx->peer_closed = 1u;
-        tls_release(ctx);
-        return ASPF_C32_TLS_EXPIRED;
-    }
-    if (st == errSSLWouldBlock) {
-        tls_release(ctx);
-        return ASPF_C32_TLS_OK;
-    }
-    tls_release(ctx);
-    return ASPF_C32_TLS_ERR_DECRYPT;
-}
-
-int32_t aspf_c32_tls_get_info(
-    uint64_t handle,
-    uint32_t *out_protocol,
-    uint32_t *out_cipher_suite,
-    uint32_t *out_ready
-) {
-    if (out_protocol != NULL) {
-        *out_protocol = 0u;
-    }
-    if (out_cipher_suite != NULL) {
-        *out_cipher_suite = 0u;
-    }
-    if (out_ready != NULL) {
-        *out_ready = 0u;
-    }
-    c32_tls_t *ctx = tls_acquire(handle);
-    if (ctx == NULL) {
-        return ASPF_C32_TLS_ERR_HANDLE;
-    }
-    if (out_ready != NULL) {
-        *out_ready = (ctx->handshake_done != 0u) ? 1u : 0u;
-    }
-    if (ctx->handshake_done != 0u) {
-        SSLProtocol proto = kSSLProtocolUnknown;
-        if (SSLGetNegotiatedProtocolVersion(ctx->ssl, &proto) == noErr && out_protocol != NULL) {
-            switch (proto) {
-                case kTLSProtocol1:
-                    *out_protocol = 0x0301u;
-                    break;
-                case kTLSProtocol11:
-                    *out_protocol = 0x0302u;
-                    break;
-                case kTLSProtocol12:
-                    *out_protocol = 0x0303u;
-                    break;
-                default:
-                    *out_protocol = 0u;
-                    break;
-            }
-        }
-        SSLCipherSuite suite = 0u;
-        if (SSLGetNegotiatedCipher(ctx->ssl, &suite) == noErr && out_cipher_suite != NULL) {
-            *out_cipher_suite = (uint32_t)suite;
-        }
-    }
-    tls_release(ctx);
-    return ASPF_C32_TLS_OK;
-}
-
-int32_t aspf_c32_tls_copy_peer_cert(
-    uint64_t handle,
-    uint32_t index,
-    uint8_t *out_buf,
-    uint32_t out_cap,
-    uint32_t *out_len
-) {
-    if (out_len == NULL) {
-        return ASPF_C32_ERR_INVALID;
-    }
-    *out_len = 0u;
-    c32_tls_t *ctx = tls_acquire(handle);
-    if (ctx == NULL) {
-        return ASPF_C32_ERR_NOT_FOUND;
-    }
-    SecTrustRef trust = NULL;
-    OSStatus st = SSLCopyPeerTrust(ctx->ssl, &trust);
-    tls_release(ctx);
-    if (st != noErr || trust == NULL) {
-        if (trust != NULL) {
-            CFRelease(trust);
-        }
-        return ASPF_C32_ERR_NOT_FOUND;
-    }
-    int32_t rc = ASPF_C32_ERR_NOT_FOUND;
-    if (__builtin_available(macOS 12.0, iOS 15.0, *)) {
-        CFArrayRef chain = SecTrustCopyCertificateChain(trust);
-        if (chain != NULL) {
-            CFIndex cnt = CFArrayGetCount(chain);
-            if (cnt > 0 && (uint64_t)index < (uint64_t)cnt) {
-                SecCertificateRef cert = (SecCertificateRef)CFArrayGetValueAtIndex(chain, (CFIndex)index);
-                if (cert != NULL) {
-                    CFDataRef cdata = SecCertificateCopyData(cert);
-                    if (cdata != NULL) {
-                        rc = copy_cfdata_out(cdata, out_buf, out_cap, out_len);
-                        CFRelease(cdata);
-                    }
-                }
-            }
-            CFRelease(chain);
-        }
-    } else {
-        CFIndex cnt = SecTrustGetCertificateCount(trust);
-        if (cnt > 0 && (uint64_t)index < (uint64_t)cnt) {
-            SecCertificateRef cert = SecTrustGetCertificateAtIndex(trust, (CFIndex)index);
-            if (cert != NULL) {
-                CFDataRef cdata = SecCertificateCopyData(cert);
-                if (cdata != NULL) {
-                    rc = copy_cfdata_out(cdata, out_buf, out_cap, out_len);
-                    CFRelease(cdata);
-                }
-            }
-        }
-    }
-    CFRelease(trust);
-    return rc;
-}
-
-#pragma clang diagnostic pop
-
-#else /* !TARGET_OS_OSX: SecureTransport is unavailable on modern iOS SDKs */
-
-int32_t aspf_c32_tls_create(
-    const char *server_name,
-    uint32_t server_name_len,
-    uint32_t min_ver,
-    uint32_t max_ver,
-    uint32_t manual_verify,
-    uint64_t *out_handle
-) {
-    (void)server_name;
-    (void)server_name_len;
-    (void)min_ver;
-    (void)max_ver;
-    (void)manual_verify;
-    if (out_handle != NULL) {
-        *out_handle = 0u;
-    }
-    return ASPF_C32_TLS_ERR_UNSUPPORTED;
-}
-
-int32_t aspf_c32_tls_destroy(uint64_t handle) {
-    (void)handle;
-    return ASPF_C32_TLS_ERR_UNSUPPORTED;
-}
-
-uint32_t aspf_c32_tls_live_count(void) {
-    return 0u;
-}
-
-int32_t aspf_c32_tls_handshake(
-    uint64_t handle,
-    const uint8_t *in_buf,
-    uint32_t in_len,
-    uint32_t *out_consumed,
-    uint32_t *out_missing,
-    uint8_t *out_buf,
-    uint32_t out_cap,
-    uint32_t *out_len
-) {
-    (void)handle;
-    (void)in_buf;
-    (void)in_len;
-    (void)out_buf;
-    (void)out_cap;
-    if (out_consumed != NULL) {
-        *out_consumed = 0u;
-    }
-    if (out_missing != NULL) {
-        *out_missing = 0u;
-    }
-    if (out_len != NULL) {
-        *out_len = 0u;
-    }
-    return ASPF_C32_TLS_ERR_UNSUPPORTED;
-}
-
-int32_t aspf_c32_tls_shutdown(
-    uint64_t handle,
-    uint8_t *out_buf,
-    uint32_t out_cap,
-    uint32_t *out_len
-) {
-    (void)handle;
-    (void)out_buf;
-    (void)out_cap;
-    if (out_len != NULL) {
-        *out_len = 0u;
-    }
-    return ASPF_C32_TLS_ERR_UNSUPPORTED;
-}
-
-int32_t aspf_c32_tls_encrypt(
-    uint64_t handle,
-    const uint8_t *plain,
-    uint32_t plain_len,
-    uint8_t *out_buf,
-    uint32_t out_cap,
-    uint32_t *out_len
-) {
-    (void)handle;
-    (void)plain;
-    (void)plain_len;
-    (void)out_buf;
-    (void)out_cap;
-    if (out_len != NULL) {
-        *out_len = 0u;
-    }
-    return ASPF_C32_TLS_ERR_UNSUPPORTED;
-}
-
-int32_t aspf_c32_tls_decrypt(
-    uint64_t handle,
-    const uint8_t *in_buf,
-    uint32_t in_len,
-    uint32_t *out_consumed,
-    uint32_t *out_missing,
-    uint8_t *out_buf,
-    uint32_t out_cap,
-    uint32_t *out_len
-) {
-    (void)handle;
-    (void)in_buf;
-    (void)in_len;
-    (void)out_buf;
-    (void)out_cap;
-    if (out_consumed != NULL) {
-        *out_consumed = 0u;
-    }
-    if (out_missing != NULL) {
-        *out_missing = 0u;
-    }
-    if (out_len != NULL) {
-        *out_len = 0u;
-    }
-    return ASPF_C32_TLS_ERR_UNSUPPORTED;
-}
-
-int32_t aspf_c32_tls_get_info(
-    uint64_t handle,
-    uint32_t *out_protocol,
-    uint32_t *out_cipher_suite,
-    uint32_t *out_ready
-) {
-    (void)handle;
-    if (out_protocol != NULL) {
-        *out_protocol = 0u;
-    }
-    if (out_cipher_suite != NULL) {
-        *out_cipher_suite = 0u;
-    }
-    if (out_ready != NULL) {
-        *out_ready = 0u;
-    }
-    return ASPF_C32_TLS_ERR_UNSUPPORTED;
-}
-
-int32_t aspf_c32_tls_copy_peer_cert(
-    uint64_t handle,
-    uint32_t index,
-    uint8_t *out_buf,
-    uint32_t out_cap,
-    uint32_t *out_len
-) {
-    (void)handle;
-    (void)index;
-    (void)out_buf;
-    (void)out_cap;
-    if (out_len != NULL) {
-        *out_len = 0u;
-    }
-    return ASPF_C32_ERR_UNSUPPORTED;
-}
-
-#endif /* TARGET_OS_OSX */
-
-/* -------------------------------------------------------------------------
  * Optional Keychain DPAPI 256-bit master-key helper (macOS & iOS)
  * ------------------------------------------------------------------------- */
 
@@ -2074,9 +1079,7 @@ static int32_t c32_keychain_copy_key(CFDictionaryRef query, uint8_t *out_key, OS
     OSStatus st = SecItemCopyMatching(query, &result);
     *out_status = st;
     if (st != errSecSuccess) {
-        if (result != NULL) {
-            CFRelease(result);
-        }
+        if (result != NULL) { CFRelease(result); }
         return c32_keychain_map_status(st);
     }
     int32_t rc = ASPF_C32_ERR_INTERNAL;
@@ -2090,9 +1093,7 @@ static int32_t c32_keychain_copy_key(CFDictionaryRef query, uint8_t *out_key, OS
             }
         }
     }
-    if (result != NULL) {
-        CFRelease(result);
-    }
+    if (result != NULL) { CFRelease(result); }
     return rc;
 }
 
@@ -2117,37 +1118,22 @@ int32_t aspf_c32_keychain_get_or_create_dpapi_key(
 
     CFStringRef service_cf = CFSTR(ASPF_C32_KEYCHAIN_DPAPI_SERVICE);
     CFStringRef account_cf = CFStringCreateWithBytes(
-        kCFAllocatorDefault,
-        account_utf8,
-        (CFIndex)account_len,
-        kCFStringEncodingUTF8,
-        false
+        kCFAllocatorDefault, account_utf8, (CFIndex)account_len,
+        kCFStringEncodingUTF8, false
     );
     if (account_cf == NULL) {
         return ASPF_C32_ERR_INVALID;
     }
 
     const void *q_keys[5] = {
-        kSecClass,
-        kSecAttrService,
-        kSecAttrAccount,
-        kSecReturnData,
-        kSecMatchLimit
+        kSecClass, kSecAttrService, kSecAttrAccount, kSecReturnData, kSecMatchLimit
     };
     const void *q_vals[5] = {
-        kSecClassGenericPassword,
-        service_cf,
-        account_cf,
-        kCFBooleanTrue,
-        kSecMatchLimitOne
+        kSecClassGenericPassword, service_cf, account_cf, kCFBooleanTrue, kSecMatchLimitOne
     };
     CFDictionaryRef query = CFDictionaryCreate(
-        kCFAllocatorDefault,
-        q_keys,
-        q_vals,
-        5,
-        &kCFTypeDictionaryKeyCallBacks,
-        &kCFTypeDictionaryValueCallBacks
+        kCFAllocatorDefault, q_keys, q_vals, 5,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
     );
     if (query == NULL) {
         CFRelease(account_cf);
@@ -2164,7 +1150,7 @@ int32_t aspf_c32_keychain_get_or_create_dpapi_key(
 
     uint8_t key_buf[ASPF_C32_DPAPI_KEY_LEN];
     if (SecRandomCopyBytes(kSecRandomDefault, sizeof(key_buf), key_buf) != errSecSuccess) {
-        c32_secure_zero(key_buf, sizeof(key_buf));
+        aspf_c32_priv_secure_zero(key_buf, sizeof(key_buf));
         CFRelease(query);
         CFRelease(account_cf);
         return ASPF_C32_ERR_INTERNAL;
@@ -2172,37 +1158,26 @@ int32_t aspf_c32_keychain_get_or_create_dpapi_key(
 
     CFDataRef key_data = CFDataCreate(kCFAllocatorDefault, key_buf, (CFIndex)sizeof(key_buf));
     if (key_data == NULL) {
-        c32_secure_zero(key_buf, sizeof(key_buf));
+        aspf_c32_priv_secure_zero(key_buf, sizeof(key_buf));
         CFRelease(query);
         CFRelease(account_cf);
         return ASPF_C32_ERR_NOMEM;
     }
 
     const void *a_keys[5] = {
-        kSecClass,
-        kSecAttrService,
-        kSecAttrAccount,
-        kSecAttrAccessible,
-        kSecValueData
+        kSecClass, kSecAttrService, kSecAttrAccount, kSecAttrAccessible, kSecValueData
     };
     const void *a_vals[5] = {
-        kSecClassGenericPassword,
-        service_cf,
-        account_cf,
-        kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-        key_data
+        kSecClassGenericPassword, service_cf, account_cf,
+        kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly, key_data
     };
     CFDictionaryRef add_dict = CFDictionaryCreate(
-        kCFAllocatorDefault,
-        a_keys,
-        a_vals,
-        5,
-        &kCFTypeDictionaryKeyCallBacks,
-        &kCFTypeDictionaryValueCallBacks
+        kCFAllocatorDefault, a_keys, a_vals, 5,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
     );
     CFRelease(key_data);
     if (add_dict == NULL) {
-        c32_secure_zero(key_buf, sizeof(key_buf));
+        aspf_c32_priv_secure_zero(key_buf, sizeof(key_buf));
         CFRelease(query);
         CFRelease(account_cf);
         return ASPF_C32_ERR_NOMEM;
@@ -2219,7 +1194,7 @@ int32_t aspf_c32_keychain_get_or_create_dpapi_key(
         rc = c32_keychain_map_status(add_st);
     }
 
-    c32_secure_zero(key_buf, sizeof(key_buf));
+    aspf_c32_priv_secure_zero(key_buf, sizeof(key_buf));
     CFRelease(query);
     CFRelease(account_cf);
     return rc;
@@ -2228,367 +1203,107 @@ int32_t aspf_c32_keychain_get_or_create_dpapi_key(
 #else /* !defined(__APPLE__) || defined(ASPF_C32_FORCE_STUB) */
 
 int32_t aspf_c32_cert_validate_and_info(
-    const uint8_t *der,
-    uint32_t der_len,
-    char *subj_buf,
-    uint32_t subj_cap,
-    uint32_t *subj_len,
-    uint8_t *serial_buf,
-    uint32_t serial_cap,
-    uint32_t *serial_len
+    const uint8_t *der, uint32_t der_len,
+    char *subj_buf, uint32_t subj_cap, uint32_t *subj_len,
+    uint8_t *serial_buf, uint32_t serial_cap, uint32_t *serial_len
 ) {
-    (void)der;
-    (void)der_len;
-    (void)subj_buf;
-    (void)subj_cap;
-    (void)serial_buf;
-    (void)serial_cap;
-    if (subj_len != NULL) {
-        *subj_len = 0u;
-    }
-    if (serial_len != NULL) {
-        *serial_len = 0u;
-    }
+    (void)der; (void)der_len; (void)subj_buf; (void)subj_cap; (void)serial_buf; (void)serial_cap;
+    if (subj_len != NULL) { *subj_len = 0u; }
+    if (serial_len != NULL) { *serial_len = 0u; }
+    return ASPF_C32_ERR_UNSUPPORTED;
+}
+
+int32_t aspf_c32_cert_verify_ecdsa(
+    const uint8_t *cert_der, uint32_t cert_len, uint32_t hash_alg,
+    const uint8_t *digest, uint32_t digest_len, const uint8_t *sig, uint32_t sig_len
+) {
+    (void)cert_der; (void)cert_len; (void)hash_alg;
+    (void)digest; (void)digest_len; (void)sig; (void)sig_len;
     return ASPF_C32_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_c32_verify_chain(
-    const uint8_t *const *ders,
-    const uint32_t *lens,
-    uint32_t count,
-    const uint8_t *const *anchors,
-    const uint32_t *anchor_lens,
-    uint32_t anchor_count,
-    const char *hostname,
-    uint32_t hostname_len,
-    uint32_t anchors_only,
-    uint32_t *out_trusted
+    const uint8_t *const *ders, const uint32_t *lens, uint32_t count,
+    const uint8_t *const *anchors, const uint32_t *anchor_lens, uint32_t anchor_count,
+    const char *hostname, uint32_t hostname_len, uint32_t anchors_only, uint32_t *out_trusted
 ) {
-    (void)ders;
-    (void)lens;
-    (void)count;
-    (void)anchors;
-    (void)anchor_lens;
-    (void)anchor_count;
-    (void)hostname;
-    (void)hostname_len;
-    (void)anchors_only;
-    if (out_trusted != NULL) {
-        *out_trusted = 0u;
-    }
+    (void)ders; (void)lens; (void)count; (void)anchors; (void)anchor_lens; (void)anchor_count;
+    (void)hostname; (void)hostname_len; (void)anchors_only;
+    if (out_trusted != NULL) { *out_trusted = 0u; }
     return ASPF_C32_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_c32_verify_chain_flat(
-    const uint8_t *certs_blob,
-    uint32_t certs_blob_len,
-    const uint32_t *cert_lens,
-    uint32_t cert_count,
-    const uint8_t *anchors_blob,
-    uint32_t anchors_blob_len,
-    const uint32_t *anchor_lens,
-    uint32_t anchor_count,
-    const char *hostname,
-    uint32_t hostname_len,
-    uint32_t anchors_only,
-    uint32_t flags,
-    uint32_t *out_trusted,
-    int32_t *out_osstatus
+    const uint8_t *certs_blob, uint32_t certs_blob_len, const uint32_t *cert_lens, uint32_t cert_count,
+    const uint8_t *anchors_blob, uint32_t anchors_blob_len, const uint32_t *anchor_lens, uint32_t anchor_count,
+    const char *hostname, uint32_t hostname_len, uint32_t anchors_only, uint32_t flags,
+    uint32_t *out_trusted, int32_t *out_osstatus
 ) {
-    (void)certs_blob;
-    (void)certs_blob_len;
-    (void)cert_lens;
-    (void)cert_count;
-    (void)anchors_blob;
-    (void)anchors_blob_len;
-    (void)anchor_lens;
-    (void)anchor_count;
-    (void)hostname;
-    (void)hostname_len;
-    (void)anchors_only;
-    (void)flags;
-    if (out_trusted != NULL) {
-        *out_trusted = 0u;
-    }
-    if (out_osstatus != NULL) {
-        *out_osstatus = 0;
-    }
+    (void)certs_blob; (void)certs_blob_len; (void)cert_lens; (void)cert_count;
+    (void)anchors_blob; (void)anchors_blob_len; (void)anchor_lens; (void)anchor_count;
+    (void)hostname; (void)hostname_len; (void)anchors_only; (void)flags;
+    if (out_trusted != NULL) { *out_trusted = 0u; }
+    if (out_osstatus != NULL) { *out_osstatus = 0; }
     return ASPF_C32_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_c32_hash(
-    uint32_t alg,
-    const uint8_t *data,
-    uint32_t data_len,
-    uint8_t *out_buf,
-    uint32_t out_cap,
-    uint32_t *out_len
+    uint32_t alg, const uint8_t *data, uint32_t data_len,
+    uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len
 ) {
-    (void)alg;
-    (void)data;
-    (void)data_len;
-    (void)out_buf;
-    (void)out_cap;
-    if (out_len != NULL) {
-        *out_len = 0u;
-    }
+    (void)alg; (void)data; (void)data_len; (void)out_buf; (void)out_cap;
+    if (out_len != NULL) { *out_len = 0u; }
     return ASPF_C32_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_c32_cms_inspect(
-    const uint8_t *der,
-    uint32_t der_len,
-    uint32_t *out_num_signers,
-    uint32_t *out_num_certs,
-    uint32_t *out_has_content
+    const uint8_t *der, uint32_t der_len,
+    uint32_t *out_num_signers, uint32_t *out_num_certs, uint32_t *out_has_content
 ) {
-    (void)der;
-    (void)der_len;
-    if (out_num_signers != NULL) {
-        *out_num_signers = 0u;
-    }
-    if (out_num_certs != NULL) {
-        *out_num_certs = 0u;
-    }
-    if (out_has_content != NULL) {
-        *out_has_content = 0u;
-    }
+    (void)der; (void)der_len;
+    if (out_num_signers != NULL) { *out_num_signers = 0u; }
+    if (out_num_certs != NULL) { *out_num_certs = 0u; }
+    if (out_has_content != NULL) { *out_has_content = 0u; }
     return ASPF_C32_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_c32_cms_copy_content(
-    const uint8_t *der,
-    uint32_t der_len,
-    uint8_t *out_buf,
-    uint32_t out_cap,
-    uint32_t *out_len
+    const uint8_t *der, uint32_t der_len,
+    uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len
 ) {
-    (void)der;
-    (void)der_len;
-    (void)out_buf;
-    (void)out_cap;
-    if (out_len != NULL) {
-        *out_len = 0u;
-    }
+    (void)der; (void)der_len; (void)out_buf; (void)out_cap;
+    if (out_len != NULL) { *out_len = 0u; }
     return ASPF_C32_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_c32_cms_copy_cert(
-    const uint8_t *der,
-    uint32_t der_len,
-    uint32_t cert_index,
-    uint8_t *out_buf,
-    uint32_t out_cap,
-    uint32_t *out_len
+    const uint8_t *der, uint32_t der_len, uint32_t cert_index,
+    uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len
 ) {
-    (void)der;
-    (void)der_len;
-    (void)cert_index;
-    (void)out_buf;
-    (void)out_cap;
-    if (out_len != NULL) {
-        *out_len = 0u;
-    }
+    (void)der; (void)der_len; (void)cert_index; (void)out_buf; (void)out_cap;
+    if (out_len != NULL) { *out_len = 0u; }
     return ASPF_C32_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_c32_pfx_extract_certs(
-    const uint8_t *pfx,
-    uint32_t pfx_len,
-    const uint8_t *pass_utf8,
-    uint32_t pass_len,
-    uint32_t has_pass,
-    uint8_t *certs_blob,
-    uint32_t certs_blob_cap,
-    uint32_t *out_certs_blob_len,
-    uint32_t *cert_lens,
-    uint32_t cert_lens_cap,
-    uint32_t *out_cert_count
+    const uint8_t *pfx, uint32_t pfx_len,
+    const uint8_t *pass_utf8, uint32_t pass_len, uint32_t has_pass,
+    uint8_t *certs_blob, uint32_t certs_blob_cap, uint32_t *out_certs_blob_len,
+    uint32_t *cert_lens, uint32_t cert_lens_cap, uint32_t *out_cert_count
 ) {
-    (void)pfx;
-    (void)pfx_len;
-    (void)pass_utf8;
-    (void)pass_len;
-    (void)has_pass;
-    (void)certs_blob;
-    (void)certs_blob_cap;
-    (void)cert_lens;
-    (void)cert_lens_cap;
-    if (out_certs_blob_len != NULL) {
-        *out_certs_blob_len = 0u;
-    }
-    if (out_cert_count != NULL) {
-        *out_cert_count = 0u;
-    }
-    return ASPF_C32_ERR_UNSUPPORTED;
-}
-
-int32_t aspf_c32_tls_create(
-    const char *server_name,
-    uint32_t server_name_len,
-    uint32_t min_ver,
-    uint32_t max_ver,
-    uint32_t manual_verify,
-    uint64_t *out_handle
-) {
-    (void)server_name;
-    (void)server_name_len;
-    (void)min_ver;
-    (void)max_ver;
-    (void)manual_verify;
-    if (out_handle != NULL) {
-        *out_handle = 0u;
-    }
-    return ASPF_C32_TLS_ERR_UNSUPPORTED;
-}
-
-int32_t aspf_c32_tls_destroy(uint64_t handle) {
-    (void)handle;
-    return ASPF_C32_TLS_ERR_UNSUPPORTED;
-}
-
-uint32_t aspf_c32_tls_live_count(void) {
-    return 0u;
-}
-
-int32_t aspf_c32_tls_handshake(
-    uint64_t handle,
-    const uint8_t *in_buf,
-    uint32_t in_len,
-    uint32_t *out_consumed,
-    uint32_t *out_missing,
-    uint8_t *out_buf,
-    uint32_t out_cap,
-    uint32_t *out_len
-) {
-    (void)handle;
-    (void)in_buf;
-    (void)in_len;
-    (void)out_buf;
-    (void)out_cap;
-    if (out_consumed != NULL) {
-        *out_consumed = 0u;
-    }
-    if (out_missing != NULL) {
-        *out_missing = 0u;
-    }
-    if (out_len != NULL) {
-        *out_len = 0u;
-    }
-    return ASPF_C32_TLS_ERR_UNSUPPORTED;
-}
-
-int32_t aspf_c32_tls_shutdown(
-    uint64_t handle,
-    uint8_t *out_buf,
-    uint32_t out_cap,
-    uint32_t *out_len
-) {
-    (void)handle;
-    (void)out_buf;
-    (void)out_cap;
-    if (out_len != NULL) {
-        *out_len = 0u;
-    }
-    return ASPF_C32_TLS_ERR_UNSUPPORTED;
-}
-
-int32_t aspf_c32_tls_encrypt(
-    uint64_t handle,
-    const uint8_t *plain,
-    uint32_t plain_len,
-    uint8_t *out_buf,
-    uint32_t out_cap,
-    uint32_t *out_len
-) {
-    (void)handle;
-    (void)plain;
-    (void)plain_len;
-    (void)out_buf;
-    (void)out_cap;
-    if (out_len != NULL) {
-        *out_len = 0u;
-    }
-    return ASPF_C32_TLS_ERR_UNSUPPORTED;
-}
-
-int32_t aspf_c32_tls_decrypt(
-    uint64_t handle,
-    const uint8_t *in_buf,
-    uint32_t in_len,
-    uint32_t *out_consumed,
-    uint32_t *out_missing,
-    uint8_t *out_buf,
-    uint32_t out_cap,
-    uint32_t *out_len
-) {
-    (void)handle;
-    (void)in_buf;
-    (void)in_len;
-    (void)out_buf;
-    (void)out_cap;
-    if (out_consumed != NULL) {
-        *out_consumed = 0u;
-    }
-    if (out_missing != NULL) {
-        *out_missing = 0u;
-    }
-    if (out_len != NULL) {
-        *out_len = 0u;
-    }
-    return ASPF_C32_TLS_ERR_UNSUPPORTED;
-}
-
-int32_t aspf_c32_tls_get_info(
-    uint64_t handle,
-    uint32_t *out_protocol,
-    uint32_t *out_cipher_suite,
-    uint32_t *out_ready
-) {
-    (void)handle;
-    if (out_protocol != NULL) {
-        *out_protocol = 0u;
-    }
-    if (out_cipher_suite != NULL) {
-        *out_cipher_suite = 0u;
-    }
-    if (out_ready != NULL) {
-        *out_ready = 0u;
-    }
-    return ASPF_C32_TLS_ERR_UNSUPPORTED;
-}
-
-int32_t aspf_c32_tls_copy_peer_cert(
-    uint64_t handle,
-    uint32_t index,
-    uint8_t *out_buf,
-    uint32_t out_cap,
-    uint32_t *out_len
-) {
-    (void)handle;
-    (void)index;
-    (void)out_buf;
-    (void)out_cap;
-    if (out_len != NULL) {
-        *out_len = 0u;
-    }
+    (void)pfx; (void)pfx_len; (void)pass_utf8; (void)pass_len; (void)has_pass;
+    (void)certs_blob; (void)certs_blob_cap; (void)cert_lens; (void)cert_lens_cap;
+    if (out_certs_blob_len != NULL) { *out_certs_blob_len = 0u; }
+    if (out_cert_count != NULL) { *out_cert_count = 0u; }
     return ASPF_C32_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_c32_keychain_get_or_create_dpapi_key(
-    const uint8_t *account_utf8,
-    uint32_t account_len,
-    uint8_t *out_key,
-    uint32_t out_cap,
-    uint32_t *out_len
+    const uint8_t *account_utf8, uint32_t account_len,
+    uint8_t *out_key, uint32_t out_cap, uint32_t *out_len
 ) {
-    (void)account_utf8;
-    (void)account_len;
-    (void)out_key;
-    (void)out_cap;
-    if (out_len != NULL) {
-        *out_len = 0u;
-    }
+    (void)account_utf8; (void)account_len; (void)out_key; (void)out_cap;
+    if (out_len != NULL) { *out_len = 0u; }
     return ASPF_C32_ERR_UNSUPPORTED;
 }
 

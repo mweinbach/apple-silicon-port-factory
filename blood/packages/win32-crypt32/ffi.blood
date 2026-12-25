@@ -41,11 +41,24 @@ pub const C32_ERR_NOT_FOUND: i32 = -7
 // Verification flags mirroring `ASPF_C32_VERIFY_*` in `native/crypt32_apple.h`.
 pub const C32_VERIFY_SSL: u32 = 1
 pub const C32_VERIFY_ALLOW_NETWORK: u32 = 2
+pub const C32_VERIFY_CODESIGN: u32 = 4
+pub const C32_VERIFY_TIMESTAMP: u32 = 8
 
 // One-shot digest selectors mirroring `ASPF_C32_HASH_*`.
 pub const C32_HASH_MD5: u32 = 1
 pub const C32_HASH_SHA1: u32 = 2
 pub const C32_HASH_SHA256: u32 = 3
+pub const C32_HASH_SHA384: u32 = 4
+pub const C32_HASH_SHA512: u32 = 5
+
+// Flags accepted by `Crypt32AppleFfi.tls_create_ex` mirroring `ASPF_C32_TLS_FLAG_*`.
+pub const C32_TLS_FLAG_MANUAL_VERIFY: u32 = 1
+pub const C32_TLS_FLAG_SERVER: u32 = 2
+pub const C32_TLS_FLAG_ANCHORS_ONLY: u32 = 4
+pub const C32_TLS_FLAG_REQUIRE_CLIENT_CERT: u32 = 8
+
+/// Maximum TLS wire-format ALPN list size accepted by `tls_create_ex`.
+pub const C32_MAX_ALPN_LEN: u64 = 4096
 
 // Synchronous memory-BIO TLS status codes mirroring `ASPF_C32_TLS_*`.
 pub const C32_TLS_OK: i32 = 0
@@ -73,6 +86,7 @@ pub const ERR_SEC_CERTIFICATE_NOT_VALID_YET: i32 = -67819
 pub const ERR_SEC_CERTIFICATE_REVOKED: i32 = -67820
 pub const ERR_SEC_NOT_TRUSTED: i32 = -67843
 pub const ERR_SEC_CERTIFICATE_VALIDITY_PERIOD_TOO_LONG: i32 = -67901
+pub const ERR_SEC_CODE_SIGNING_NO_EKU: i32 = -67650
 
 /// C11 service backed by Apple `Security.framework`, `CoreFoundation`, and
 /// `CommonCrypto` (or honest `*_UNSUPPORTED` stubs on non-Apple builds).
@@ -89,6 +103,16 @@ pub shareable extern service Crypt32AppleFfi {
         serial_cap: u32,
         mut serial_len: u32,
     ) -> i32 = "aspf_c32_cert_validate_and_info"
+
+    fn cert_verify_ecdsa(
+        @ptr cert_der: [u8],
+        cert_len: u32,
+        hash_alg: u32,
+        @ptr digest: [u8],
+        digest_len: u32,
+        @ptr sig: [u8],
+        sig_len: u32,
+    ) -> i32 = "aspf_c32_cert_verify_ecdsa"
 
     fn verify_chain_flat(
         @ptr certs_blob: [u8],
@@ -164,6 +188,25 @@ pub shareable extern service Crypt32AppleFfi {
         mut out_handle: u64,
     ) -> i32 = "aspf_c32_tls_create"
 
+    fn tls_create_ex(
+        @ptr server_name: [u8],
+        server_name_len: u32,
+        min_ver: u32,
+        max_ver: u32,
+        flags: u32,
+        @ptr alpn_wire: [u8],
+        alpn_wire_len: u32,
+        @ptr anchors_blob: [u8],
+        anchors_blob_len: u32,
+        @ptr anchor_lens: [u32],
+        anchor_count: u32,
+        @ptr identity_pfx: [u8],
+        identity_pfx_len: u32,
+        @ptr identity_pass: [u8],
+        identity_pass_len: u32,
+        mut out_handle: u64,
+    ) -> i32 = "aspf_c32_tls_create_ex"
+
     fn tls_destroy(handle: u64) -> i32 = "aspf_c32_tls_destroy"
 
     fn tls_live_count() -> u32 = "aspf_c32_tls_live_count"
@@ -212,6 +255,13 @@ pub shareable extern service Crypt32AppleFfi {
         mut out_cipher_suite: u32,
         mut out_ready: u32,
     ) -> i32 = "aspf_c32_tls_get_info"
+
+    fn tls_get_alpn(
+        handle: u64,
+        @ptr mut out_buf: [u8],
+        out_cap: u32,
+        mut out_len: u32,
+    ) -> i32 = "aspf_c32_tls_get_alpn"
 
     fn tls_copy_peer_cert(
         handle: u64,
@@ -294,6 +344,8 @@ pub fn compute_digest(alg: u32, data: [u8]) -> Vec<u8> needs { Crypt32AppleFfi }
         C32_HASH_MD5 => 16
         C32_HASH_SHA1 => 20
         C32_HASH_SHA256 => 32
+        C32_HASH_SHA384 => 48
+        C32_HASH_SHA512 => 64
         _ => fail .Unsupported
     }
     let out = Vec.zeroed_u8(cap)
@@ -483,6 +535,10 @@ priv fn pack_der_list(items: [Vec<u8>], max_count: u64) -> (Vec<u8>, Vec<u32>) f
 pub struct ChainVerifyOptions {
     /// Use `SecPolicyCreateSSL` (`true`) instead of `SecPolicyCreateBasicX509` (`false`).
     pub use_ssl: bool = false
+    /// Use `kSecPolicyAppleCodeSigning` (`true`) for Authenticode evaluation.
+    pub use_codesign: bool = false
+    /// Use `kSecPolicyAppleTimeStamping` (`true`) for Authenticode timestamping evaluation.
+    pub use_timestamp: bool = false
     /// Trust only the supplied anchors (`true`) rather than including system roots (`false`).
     pub anchors_only: bool = false
     /// Allow `SecTrust` network fetches for OCSP/AIA (`false` by default; offline).
@@ -513,8 +569,15 @@ pub fn verify_chain_der(
         .None => Vec.new()
     }
     let host_dummy: [u8; 1] = [0u8]
-    let flags: u32 = (if options.use_ssl || !host_bytes.is_empty() { C32_VERIFY_SSL } else { 0u32 })
-        | (if options.allow_network { C32_VERIFY_ALLOW_NETWORK } else { 0u32 })
+    let flags: u32 = (if options.use_codesign {
+        C32_VERIFY_CODESIGN
+    } else if options.use_timestamp {
+        C32_VERIFY_TIMESTAMP
+    } else if options.use_ssl || !host_bytes.is_empty() {
+        C32_VERIFY_SSL
+    } else {
+        0u32
+    }) | (if options.allow_network { C32_VERIFY_ALLOW_NETWORK } else { 0u32 })
     let trusted_u32: u32 = 0
     let osstatus: i32 = 0
     let a_slice: [u8] = if anchor_blob.is_empty() { anchor_dummy } else { anchor_blob.view_of() }

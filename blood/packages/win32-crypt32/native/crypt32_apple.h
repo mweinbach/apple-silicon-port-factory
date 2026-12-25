@@ -10,7 +10,7 @@ extern "C" {
 /* ABI contract version returned by `aspf_c32_abi_version`. */
 #define ASPF_C32_ABI_VERSION 1u
 
-/* Bounded limits guarding DER, CMS, PFX, hash, and chain/anchor flattening. */
+/* Bounded limits guarding DER, CMS, PFX, hash, ALPN, and chain/anchor flattening. */
 #define ASPF_C32_MAX_DER_LEN (1024u * 1024u)
 #define ASPF_C32_MAX_CMS_LEN (16u * 1024u * 1024u)
 #define ASPF_C32_MAX_PFX_LEN (16u * 1024u * 1024u)
@@ -18,6 +18,8 @@ extern "C" {
 #define ASPF_C32_MAX_CHAIN 64u
 #define ASPF_C32_MAX_ANCHORS 256u
 #define ASPF_C32_MAX_HOSTNAME 1024u
+#define ASPF_C32_MAX_ALPN_LEN 4096u
+#define ASPF_C32_MAX_ALPN_PROTOS 64u
 #define ASPF_C32_MAX_TLS_RECORD_PAYLOAD 16384u
 #define ASPF_C32_MAX_TLS_RECORD_WIRE (16384u + 2048u)
 #define ASPF_C32_MAX_TLS_BUF (4u * 1024u * 1024u)
@@ -40,14 +42,18 @@ enum {
 /* Verification flags accepted by `aspf_c32_verify_chain_flat`. */
 enum {
     ASPF_C32_VERIFY_SSL = 1u << 0,
-    ASPF_C32_VERIFY_ALLOW_NETWORK = 1u << 1
+    ASPF_C32_VERIFY_ALLOW_NETWORK = 1u << 1,
+    ASPF_C32_VERIFY_CODESIGN = 1u << 2,
+    ASPF_C32_VERIFY_TIMESTAMP = 1u << 3
 };
 
-/* One-shot digest algorithm selectors for `aspf_c32_hash`. */
+/* One-shot digest algorithm selectors for `aspf_c32_hash` and ECDSA verify. */
 enum {
     ASPF_C32_HASH_MD5 = 1u,
     ASPF_C32_HASH_SHA1 = 2u,
-    ASPF_C32_HASH_SHA256 = 3u
+    ASPF_C32_HASH_SHA256 = 3u,
+    ASPF_C32_HASH_SHA384 = 4u,
+    ASPF_C32_HASH_SHA512 = 5u
 };
 
 /* Status codes returned by `aspf_c32_tls_*` synchronous memory-BIO TLS helpers. */
@@ -71,6 +77,14 @@ enum {
     ASPF_C32_TLS_ERR_DECRYPT = -12
 };
 
+/* Flags accepted by `aspf_c32_tls_create_ex`. */
+enum {
+    ASPF_C32_TLS_FLAG_MANUAL_VERIFY = 1u << 0,
+    ASPF_C32_TLS_FLAG_SERVER = 1u << 1,
+    ASPF_C32_TLS_FLAG_ANCHORS_ONLY = 1u << 2,
+    ASPF_C32_TLS_FLAG_REQUIRE_CLIENT_CERT = 1u << 3
+};
+
 /* Return `ASPF_C32_ABI_VERSION` (`1`). */
 uint32_t aspf_c32_abi_version(void);
 
@@ -88,6 +102,24 @@ int32_t aspf_c32_cert_validate_and_info(
     uint8_t *serial_buf,
     uint32_t serial_cap,
     uint32_t *serial_len
+);
+
+/*
+ * Verify an ASN.1 DER X9.62 ECDSA signature over a precomputed digest using
+ * the public key of `cert_der` (`SecCertificateCopyKey` +
+ * `SecKeyVerifySignature`). `hash_alg` must be `ASPF_C32_HASH_SHA1`..`SHA512`.
+ * Returns `ASPF_C32_OK` when valid, `ASPF_C32_ERR_AUTH` on mismatch,
+ * `ASPF_C32_ERR_UNSUPPORTED` for incompatible key/algorithm, or
+ * `ASPF_C32_ERR_INVALID` for malformed inputs.
+ */
+int32_t aspf_c32_cert_verify_ecdsa(
+    const uint8_t *cert_der,
+    uint32_t cert_len,
+    uint32_t hash_alg,
+    const uint8_t *digest,
+    uint32_t digest_len,
+    const uint8_t *sig,
+    uint32_t sig_len
 );
 
 /*
@@ -109,7 +141,10 @@ int32_t aspf_c32_verify_chain(
 
 /*
  * Flat-buffer counterpart to `aspf_c32_verify_chain` avoiding nested pointer
- * arrays across the Blood FFI boundary.
+ * arrays across the Blood FFI boundary. `flags` may combine one policy selector
+ * (`ASPF_C32_VERIFY_SSL`, `ASPF_C32_VERIFY_CODESIGN`, or
+ * `ASPF_C32_VERIFY_TIMESTAMP`; none selects Basic X.509) with
+ * `ASPF_C32_VERIFY_ALLOW_NETWORK`.
  */
 int32_t aspf_c32_verify_chain_flat(
     const uint8_t *certs_blob,
@@ -129,8 +164,8 @@ int32_t aspf_c32_verify_chain_flat(
 );
 
 /*
- * Compute a one-shot digest (`ASPF_C32_HASH_MD5`, `SHA1`, or `SHA256`) via
- * Apple `CommonCrypto` (`<CommonCrypto/CommonDigest.h>`).
+ * Compute a one-shot digest (`ASPF_C32_HASH_MD5`..`SHA512`) via Apple
+ * `CommonCrypto` (`<CommonCrypto/CommonDigest.h>`).
  */
 int32_t aspf_c32_hash(
     uint32_t alg,
@@ -143,7 +178,7 @@ int32_t aspf_c32_hash(
 
 /*
  * Validate and inspect a DER-encoded CMS/PKCS#7 message with Apple
- * `CMSDecoder` (stateless, in-memory, never touches the host Keychain).
+ * `CMSDecoder` (stateless, in-memory, never touches the host Keychain; macOS).
  */
 int32_t aspf_c32_cms_inspect(
     const uint8_t *der,
@@ -200,16 +235,19 @@ int32_t aspf_c32_pfx_extract_certs(
 );
 
 /*
- * Create a synchronous memory-BIO TLS client context backed by Apple
- * `Security.framework` SecureTransport (`SSLCreateContext` / `SSLSetIOFuncs`).
- * Supports TLS 1.0 (`0x0301`), TLS 1.1 (`0x0302`), and TLS 1.2 (`0x0303`);
- * `0` defaults to TLS 1.2 (`0x0303`). SecureTransport caps at TLS 1.2 and
- * returns `ASPF_C32_TLS_ERR_ALGO` if TLS 1.3 (`0x0304`) is demanded alone.
+ * Create a synchronous memory-BIO TLS context backed by Apple
+ * `Network.framework` (`nw_protocol_tls` + `sec_protocol_options_t`) on both
+ * macOS and iOS via an in-process single-accept `127.0.0.1:0` TCP loopback
+ * proxy (listener closed immediately after accept).
+ *
+ * Supports TLS 1.0 (`0x0301`) through TLS 1.3 (`0x0304`). Passing `0` for
+ * `min_ver` defaults to `0x0303` (or `max_ver` if lower); passing `0` for
+ * `max_ver` defaults to `0x0304` (or `min_ver` if higher).
  *
  * When `manual_verify == 0`, Apple `SecTrust` validates the peer chain against
  * system roots and rejects untrusted/expired/mismatched certificates. When
- * `manual_verify != 0`, `kSSLSessionOptionBreakOnServerAuth` defers chain
- * validation to the caller (matching `SCH_CRED_MANUAL_CRED_VALIDATION`).
+ * `manual_verify != 0`, chain validation is deferred to the caller while still
+ * capturing the peer certificate chain for `aspf_c32_tls_copy_peer_cert`.
  */
 int32_t aspf_c32_tls_create(
     const char *server_name,
@@ -220,17 +258,51 @@ int32_t aspf_c32_tls_create(
     uint64_t *out_handle
 );
 
-/* Destroy a TLS client context handle, wiping its I/O scratch buffers. */
+/*
+ * Extended TLS context constructor (additive; `aspf_c32_tls_create` remains
+ * unchanged for backward compatibility).
+ *
+ * - `flags`: bitmask of `ASPF_C32_TLS_FLAG_*`.
+ * - `alpn_wire`: TLS wire-format ALPN list (`<len:u8><bytes>` concatenated,
+ *   no embedded NULs, up to `ASPF_C32_MAX_ALPN_PROTOS` entries).
+ * - `anchors_blob` / `anchor_lens` / `anchor_count`: optional flat DER X.509
+ *   custom root anchors (paired with `ASPF_C32_TLS_FLAG_ANCHORS_ONLY` to
+ *   exclude system roots).
+ * - `identity_pfx` / `identity_pfx_len` / `identity_pass` / `identity_pass_len`:
+ *   optional in-memory PKCS#12/PFX local identity (client mTLS cert+key, or
+ *   required server cert+key when `ASPF_C32_TLS_FLAG_SERVER` is set), loaded
+ *   strictly in memory via `kSecImportToMemoryOnly` (macOS 15+ / iOS 18+).
+ */
+int32_t aspf_c32_tls_create_ex(
+    const char *server_name,
+    uint32_t server_name_len,
+    uint32_t min_ver,
+    uint32_t max_ver,
+    uint32_t flags,
+    const uint8_t *alpn_wire,
+    uint32_t alpn_wire_len,
+    const uint8_t *anchors_blob,
+    uint32_t anchors_blob_len,
+    const uint32_t *anchor_lens,
+    uint32_t anchor_count,
+    const uint8_t *identity_pfx,
+    uint32_t identity_pfx_len,
+    const uint8_t *identity_pass,
+    uint32_t identity_pass_len,
+    uint64_t *out_handle
+);
+
+/* Destroy a TLS context handle, closing its proxy socket and wiping buffers. */
 int32_t aspf_c32_tls_destroy(uint64_t handle);
 
-/* Return the number of currently live TLS client contexts (diagnostic/test). */
+/* Return the number of currently live TLS contexts (diagnostic/test). */
 uint32_t aspf_c32_tls_live_count(void);
 
 /*
- * Advance the TLS client handshake synchronously. Only complete TLS records
- * from `in_buf[0..in_len)` are fed to SecureTransport; any trailing partial
- * or post-handshake bytes are left unconsumed (`*out_consumed < in_len`).
- * If `out_cap` is smaller than pending outgoing handshake bytes, returns
+ * Advance the TLS handshake synchronously. Only complete TLS records from
+ * `in_buf[0..in_len)` are fed into `nw_protocol_tls`; any trailing partial
+ * record is left unconsumed (`*out_consumed < in_len`). If `out_cap` is
+ * smaller than pending outgoing handshake bytes, returns
  * `ASPF_C32_TLS_ERR_BUFFER` with required `*out_len` and preserves the queued
  * output for the next call.
  */
@@ -245,7 +317,7 @@ int32_t aspf_c32_tls_handshake(
     uint32_t *out_len
 );
 
-/* Emit a TLS `close_notify` alert record via `SSLClose`. */
+/* Emit a TLS `close_notify` alert record (no-op if handshake not yet ready). */
 int32_t aspf_c32_tls_shutdown(
     uint64_t handle,
     uint8_t *out_buf,
@@ -253,7 +325,7 @@ int32_t aspf_c32_tls_shutdown(
     uint32_t *out_len
 );
 
-/* Encrypt up to 16384 bytes of application data via `SSLWrite`. */
+/* Encrypt up to 16384 bytes of application data. */
 int32_t aspf_c32_tls_encrypt(
     uint64_t handle,
     const uint8_t *plain,
@@ -263,7 +335,7 @@ int32_t aspf_c32_tls_encrypt(
     uint32_t *out_len
 );
 
-/* Decrypt one complete TLS record from `in_buf[0..in_len)` via `SSLRead`. */
+/* Decrypt one complete TLS record from `in_buf[0..in_len)`. */
 int32_t aspf_c32_tls_decrypt(
     uint64_t handle,
     const uint8_t *in_buf,
@@ -275,12 +347,24 @@ int32_t aspf_c32_tls_decrypt(
     uint32_t *out_len
 );
 
-/* Query negotiated TLS wire protocol (`0x0301..0x0303`), IANA cipher suite, and readiness. */
+/* Query negotiated TLS wire protocol (`0x0301..0x0304`), IANA cipher suite, and readiness. */
 int32_t aspf_c32_tls_get_info(
     uint64_t handle,
     uint32_t *out_protocol,
     uint32_t *out_cipher_suite,
     uint32_t *out_ready
+);
+
+/*
+ * Copy the negotiated ALPN protocol bytes (without trailing NUL) after
+ * handshake completion. Returns `ASPF_C32_OK`, `ASPF_C32_ERR_NOT_FOUND`,
+ * `ASPF_C32_ERR_BUFFER_TOO_SMALL`, or `ASPF_C32_ERR_INVALID`.
+ */
+int32_t aspf_c32_tls_get_alpn(
+    uint64_t handle,
+    uint8_t *out_buf,
+    uint32_t out_cap,
+    uint32_t *out_len
 );
 
 /* Copy the `index`-th DER certificate from the peer chain after handshake. */
@@ -298,10 +382,6 @@ int32_t aspf_c32_tls_copy_peer_cert(
  * DPAPI master key stored under service `"com.portfactory.dpapi"` and the given
  * UTF-8 account name (`1..=256` bytes). Not called by default in unit tests so
  * tests never trigger Keychain authorization prompts.
- *
- * Returns `ASPF_C32_OK` (`*out_len = 32`), `ASPF_C32_ERR_BUFFER_TOO_SMALL`
- * (`*out_len = 32`), `ASPF_C32_ERR_INVALID`, `ASPF_C32_ERR_AUTH`,
- * `ASPF_C32_ERR_UNSUPPORTED`, or `ASPF_C32_ERR_INTERNAL`.
  */
 int32_t aspf_c32_keychain_get_or_create_dpapi_key(
     const uint8_t *account_utf8,

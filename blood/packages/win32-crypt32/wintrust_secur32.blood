@@ -1,26 +1,39 @@
 /// Clean-room `wintrust.dll` (`WinVerifyTrust`, `WinVerifyTrustEx`) and
 /// `secur32.dll` (and `sspicli.dll` forward targets) core functions.
 ///
-/// - `WinVerifyTrust` / `WinVerifyTrustEx` **never** fake `ERROR_SUCCESS`. For
-///   `WTD_CHOICE_FILE` targets resolved through `Crypt32State`'s `Vfs`, the PE32+
-///   `IMAGE_DIRECTORY_ENTRY_SECURITY` (data directory 4) is inspected via
-///   `pe_image`: absent returns `TRUST_E_NOSIGNATURE` (`0x800B_0100`), present
-///   and in-bounds returns honest `TRUST_E_PROVIDER_UNKNOWN` (`0x800B_0001`),
-///   and out-of-bounds returns `TRUST_E_SUBJECT_NOT_TRUSTED` (`0x800B_0004`).
+/// - `WinVerifyTrust` / `WinVerifyTrustEx` perform real clean-room PE
+///   Authenticode verification for `WINTRUST_ACTION_GENERIC_VERIFY_V2` and
+///   `WTD_CHOICE_FILE` (via `pcwszFilePath` or `hFile`), returning `0`
+///   (`ERROR_SUCCESS`) strictly when the PE digest, PKCS#7 `SignedData` /
+///   `SpcIndirectDataContent` authenticated attributes, RSA/ECDSA signature,
+///   and Apple `SecTrust` code-signing chain all succeed.
+/// - Supports `WTD_STATEACTION_VERIFY` (allocating a tagged `hWVTStateData`
+///   handle in `Crypt32State`) and `WTD_STATEACTION_CLOSE` (releasing it).
 /// - `GetUserNameEx{A,W}` serves only the caller-configured `UserIdentity`
 ///   (default `"WORKGROUP\\user"`) and never reads host usernames.
-/// - `EnumerateSecurityPackages{A,W}` honestly reports `0` packages; SSPI
-///   credential/context entry points fail honestly with `SEC_E_SECPKG_NOT_FOUND`
-///   or `SEC_E_UNSUPPORTED_FUNCTION`.
+/// - `EnumerateSecurityPackages{A,W}` and the legacy stateless SSPI stubs
+///   remain unexported by `dispatch.blood` (SSPI is owned by `win32_crypt_extra`).
 namespace win32_crypt32
 
 // `WINTRUST_DATA.dwUnionChoice` (`wintrust.h`).
 pub const WTD_CHOICE_FILE: u32 = 1
 
+// `WINTRUST_DATA.dwStateAction` (`wintrust.h`).
+pub const WTD_STATEACTION_IGNORE: u32 = 0
+pub const WTD_STATEACTION_VERIFY: u32 = 1
+pub const WTD_STATEACTION_CLOSE: u32 = 2
+pub const WTD_STATEACTION_AUTO_CACHE: u32 = 3
+pub const WTD_STATEACTION_AUTO_CACHE_FLUSH: u32 = 4
+
+// `WINTRUST_DATA.dwProvFlags` (`wintrust.h`).
+pub const WTD_CACHE_ONLY_URL_RETRIEVAL: u32 = 0x0000_1000
+pub const WTD_REVOCATION_CHECK_NONE: u32 = 0x0000_0010
+
 // Win64 `WINTRUST_DATA` and `WINTRUST_FILE_INFO` minimum sizes.
 priv const WINTRUST_DATA_MIN_SIZE: u32 = 0x50
 priv const WINTRUST_FILE_INFO_MIN_SIZE: u32 = 0x20
 priv const WIN_CERTIFICATE_HEADER_SIZE: u32 = 8
+priv const INVALID_HANDLE_VALUE_U64: u64 = 0xFFFF_FFFF_FFFF_FFFF
 /// Defensive cap on a single PE file inspected by `WinVerifyTrust` (256 MiB).
 priv const MAX_WINTRUST_FILE_BYTES: u64 = 256 * 1024 * 1024
 
@@ -30,14 +43,26 @@ pub const NAME_SAM_COMPATIBLE: i32 = 2
 pub const NAME_DISPLAY: i32 = 3
 pub const NAME_USER_PRINCIPAL: i32 = 8
 
+/// Optional host hook allowing a caller (such as `port-runner`) to supply file
+/// bytes for `WINTRUST_FILE_INFO.hFile` Win32 `HANDLE` values.
+pub service WintrustFileHook default WintrustFileHook.Unavailable {
+    /// Return `.Ok(.Some(bytes))` if `h_file` was read, `.Ok(.None)` if no
+    /// host handle table is wired, or `.Err(hresult)` on invalid handle / I/O error.
+    fn read_file_handle(h_file: u64) -> Result<Option<Vec<u8>>, i32>
+}
+
+/// Default `WintrustFileHook` reporting no host handle table.
+pub layer WintrustFileHook.Unavailable: WintrustFileHook {
+    fn read_file_handle(_h_file: u64) -> Result<Option<Vec<u8>>, i32> { .Ok(.None) }
+}
+
 // ---------------------------------------------------------------------------
 // `wintrust.dll`
 // ---------------------------------------------------------------------------
 
 /// Inspect raw PE32+ file bytes for `IMAGE_DIRECTORY_ENTRY_SECURITY` (index 4).
 ///
-/// Remember that in PE32+ `DataDirectory[4].VirtualAddress` (`dir.rva`) is a
-/// **raw file offset**, not an RVA. Never returns `0` (`ERROR_SUCCESS`).
+/// Pure header-only helper (no cryptographic effects); never returns `0`.
 pub fn inspect_pe_security_directory(bytes: [u8]) -> i32 {
     let pe = match (try pe_image.Pe.parse(bytes)) {
         .Ok(p) => p
@@ -58,42 +83,155 @@ pub fn inspect_pe_security_directory(bytes: [u8]) -> i32 {
     if end > bytes.len() {
         return TRUST_E_SUBJECT_NOT_TRUSTED
     }
-    // Authenticode PKCS#7 verification is not implemented; fail honestly.
     TRUST_E_PROVIDER_UNKNOWN
 }
 
-/// Win32 `WinVerifyTrust`. Never returns `ERROR_SUCCESS` (`0`).
-pub fn win_verify_trust(
+priv fn load_wvt_file_bytes(
     state: Crypt32State,
+    path_va: u64,
+    h_file: u64,
+    move hook_bytes: Option<Result<Vec<u8>, i32>>,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let has_handle = h_file != 0u64 && h_file != INVALID_HANDLE_VALUE_U64
+    if has_handle {
+        if state.wvt_file_handles.get_view(h_file) is .Some(host_path) {
+            let hp = host_path.to_owned()
+            return match (try std.sys.Fs.read_regular_bounded_nofollow(hp, MAX_WINTRUST_FILE_BYTES)) {
+                .Ok(b) => .Ok(std.bytes.Bytes.into_vec(move b))
+                .Err(std.sys.IoError { .. }) => .Err(CRYPT_E_FILE_ERROR_HR)
+            }
+        }
+        match hook_bytes {
+            .Some(res) => return res
+            .None => {}
+        }
+        if path_va == 0u64 {
+            return .Err(CRYPT_E_FILE_ERROR_HR)
+        }
+    }
+    if path_va == 0u64 {
+        return .Err(if h_file == INVALID_HANDLE_VALUE_U64 { CRYPT_E_FILE_ERROR_HR } else { TRUST_E_NOSIGNATURE })
+    }
+    let win_path = match (try win32_rt_base.read_wstr_u16(path_va, MAX_GUEST_PATH_UNITS)) {
+        .Ok(p) => p
+        .Err(e) => {
+            set_last_error(e.win32_code())
+            return .Err(CRYPT_E_FILE_ERROR_HR)
+        }
+    }
+    if win_path.is_empty() {
+        return .Err(TRUST_E_NOSIGNATURE)
+    }
+    let .Some(vfs) = state.vfs_view() else {
+        return .Err(TRUST_E_PROVIDER_UNKNOWN)
+    }
+    let host_path = match (try vfs.resolve_case_insensitive(win_path)) {
+        .Ok(p) => p
+        .Err(_) => return .Err(CRYPT_E_FILE_ERROR_HR)
+    }
+    match (try std.sys.Fs.read_regular_bounded_nofollow(host_path, MAX_WINTRUST_FILE_BYTES)) {
+        .Ok(b) => .Ok(std.bytes.Bytes.into_vec(move b))
+        .Err(std.sys.IoError { .. }) => .Err(CRYPT_E_FILE_ERROR_HR)
+    }
+}
+
+priv fn store_wvt_state(
+    mut state: Crypt32State,
+    p_wvt_data: u64,
+    status: i32,
+    move digest_alg_oid: str,
+    move pe_digest: Vec<u8>,
+    move signer_cert_der: Vec<u8>,
+    chain_trusted: bool,
+) needs { port_guest_mem.GuestMemSys } {
+    let rec = WvtStateRecord {
+        status
+        digest_alg_oid
+        pe_digest
+        signer_cert_der
+        certs: Vec.new()
+        chain_trusted
+    }
+    if (try state.wvt_states.insert(.Other, move rec)) is .Ok(raw) {
+        let _ = guest_write_u64(p_wvt_data + 0x38u64, tag_handle(HWVTSTATE_TAG, raw))
+    }
+}
+
+priv fn win_verify_trust_core(
+    mut state: Crypt32State,
     hwnd: u64,
     pg_action_id: u64,
     p_wvt_data: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    use_hook: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32AppleFfi, win32_bcrypt.BcryptAppleFfi, std.sys.Fs, WintrustFileHook } {
     let _ = hwnd
-    if pg_action_id == 0 || p_wvt_data == 0 {
+    if state.destroyed {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return E_HANDLE
+    }
+    if pg_action_id == 0u64 || p_wvt_data == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return E_INVALIDARG
     }
+    let guid_buf: [u8; 16] = [0u8; 16]
+    if !guest_read_exact(pg_action_id, mut guid_buf) {
+        set_last_error(ERROR_NOACCESS)
+        return E_INVALIDARG
+    }
+    if !slices_equal(guid_buf, WINTRUST_ACTION_GENERIC_VERIFY_V2) {
+        return TRUST_E_ACTION_UNKNOWN
+    }
+
     let wvt_buf: [u8; 80] = [0u8; 80]
     if !guest_read_exact(p_wvt_data, mut wvt_buf) {
         set_last_error(ERROR_NOACCESS)
-        return TRUST_E_PROVIDER_UNKNOWN
+        return E_INVALIDARG
     }
     let cb_struct = std.bytes.load_u32_le(wvt_buf, 0x00)
     if cb_struct < WINTRUST_DATA_MIN_SIZE {
         set_last_error(ERROR_INVALID_PARAMETER)
         return E_INVALIDARG
     }
+    let state_action = std.bytes.load_u32_le(wvt_buf, 0x30)
+    let state_handle = std.bytes.load_u64_le(wvt_buf, 0x38)
+
+    if state_action == WTD_STATEACTION_CLOSE {
+        if state_handle == 0u64 {
+            return 0i32
+        }
+        let .Some(inner) = untag_handle(state_handle, HWVTSTATE_TAG) else {
+            return E_HANDLE
+        }
+        match (try state.wvt_states.close(inner)) {
+            .Ok(_) => {
+                let _ = guest_write_u64(p_wvt_data + 0x38u64, 0u64)
+                return 0i32
+            }
+            .Err(_) => return E_HANDLE
+        }
+    }
+    if state_action == WTD_STATEACTION_AUTO_CACHE_FLUSH {
+        return 0i32
+    }
+    if state_action != WTD_STATEACTION_IGNORE
+        && state_action != WTD_STATEACTION_VERIFY
+        && state_action != WTD_STATEACTION_AUTO_CACHE
+    {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return E_INVALIDARG
+    }
+
     let union_choice = std.bytes.load_u32_le(wvt_buf, 0x20)
     let union_ptr = std.bytes.load_u64_le(wvt_buf, 0x28)
-    if union_choice != WTD_CHOICE_FILE || union_ptr == 0 {
+    let prov_flags = std.bytes.load_u32_le(wvt_buf, 0x48)
+    if union_choice != WTD_CHOICE_FILE || union_ptr == 0u64 {
         return TRUST_E_SUBJECT_FORM_UNKNOWN
     }
 
     let file_buf: [u8; 32] = [0u8; 32]
     if !guest_read_exact(union_ptr, mut file_buf) {
         set_last_error(ERROR_NOACCESS)
-        return TRUST_E_PROVIDER_UNKNOWN
+        return E_INVALIDARG
     }
     let file_cb = std.bytes.load_u32_le(file_buf, 0x00)
     if file_cb < WINTRUST_FILE_INFO_MIN_SIZE {
@@ -101,41 +239,91 @@ pub fn win_verify_trust(
         return E_INVALIDARG
     }
     let path_va = std.bytes.load_u64_le(file_buf, 0x08)
-    if path_va == 0 {
-        return TRUST_E_NOSIGNATURE
+    let h_file = std.bytes.load_u64_le(file_buf, 0x10)
+
+    let hook_bytes: Option<Result<Vec<u8>, i32>> = if use_hook && h_file != 0u64 && h_file != INVALID_HANDLE_VALUE_U64 && !state.wvt_file_handles.contains(h_file) {
+        match WintrustFileHook.read_file_handle(h_file) {
+            .Ok(.Some(b)) => .Some(.Ok(move b))
+            .Ok(.None) => .None
+            .Err(hr) => .Some(.Err(hr))
+        }
+    } else {
+        .None
     }
-    let win_path = match (try win32_rt_base.read_wstr_u16(path_va, MAX_GUEST_PATH_UNITS)) {
-        .Ok(p) => p
-        .Err(e) => {
-            set_last_error(e.win32_code())
-            return CRYPT_E_FILE_ERROR_HR
+
+    let data = match load_wvt_file_bytes(state, path_va, h_file, move hook_bytes) {
+        .Ok(b) => b
+        .Err(hr) => {
+            if state_action == WTD_STATEACTION_VERIFY {
+                store_wvt_state(mut state, p_wvt_data, hr, move "", move Vec.new(), move Vec.new(), false)
+            }
+            return hr
         }
     }
-    if win_path.is_empty() {
-        return TRUST_E_NOSIGNATURE
+
+    let cache_only = (prov_flags & WTD_CACHE_ONLY_URL_RETRIEVAL) != 0u32
+    let allow_net = state.allow_network_fetch && !cache_only
+    let res = verify_pe_authenticode(
+        data.view_of(),
+        state.pinned_anchors.view_of(),
+        state.anchors_only,
+        allow_net,
+    )
+    let status = res.status
+    if state_action == WTD_STATEACTION_VERIFY {
+        store_wvt_state(
+            mut state,
+            p_wvt_data,
+            status,
+            move res.digest_alg_oid,
+            move res.pe_digest,
+            move res.signer_cert_der,
+            res.chain_trusted,
+        )
     }
-    let .Some(vfs) = state.vfs_view() else {
-        return TRUST_E_PROVIDER_UNKNOWN
-    }
-    let host_path = match (try vfs.resolve_case_insensitive(win_path)) {
-        .Ok(p) => p
-        .Err(_) => return CRYPT_E_FILE_ERROR_HR
-    }
-    let data = match (try std.sys.Fs.read_regular_bounded_nofollow(host_path, MAX_WINTRUST_FILE_BYTES)) {
-        .Ok(b) => b
-        .Err(std.sys.IoError { .. }) => return CRYPT_E_FILE_ERROR_HR
-    }
-    inspect_pe_security_directory(data.view_of())
+    status
 }
 
-/// Win32 `WinVerifyTrustEx`. Delegates to `win_verify_trust`; never returns `0`.
-pub fn win_verify_trust_ex(
-    state: Crypt32State,
+/// Win32 `WinVerifyTrust` using an active `WintrustFileHook` for guest `hFile` reads.
+pub fn win_verify_trust_with_file_hook(
+    mut state: Crypt32State,
+    hwnd: u64,
+    pg_action_id: u64,
+    p_wvt_data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32AppleFfi, win32_bcrypt.BcryptAppleFfi, std.sys.Fs, WintrustFileHook } {
+    win_verify_trust_core(mut state, hwnd, pg_action_id, p_wvt_data, true)
+}
+
+/// Win32 `WinVerifyTrustEx` using an active `WintrustFileHook`.
+pub fn win_verify_trust_ex_with_file_hook(
+    mut state: Crypt32State,
     hwnd: u64,
     pg_action_id: u64,
     p_win_trust_data: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
-    win_verify_trust(state, hwnd, pg_action_id, p_win_trust_data)
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32AppleFfi, win32_bcrypt.BcryptAppleFfi, std.sys.Fs, WintrustFileHook } {
+    win_verify_trust_core(mut state, hwnd, pg_action_id, p_win_trust_data, true)
+}
+
+/// Win32 `WinVerifyTrust`.
+pub fn win_verify_trust(
+    mut state: Crypt32State,
+    hwnd: u64,
+    pg_action_id: u64,
+    p_wvt_data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32AppleFfi, win32_bcrypt.BcryptAppleFfi, std.sys.Fs } {
+    provide { WintrustFileHook.Unavailable } {
+        win_verify_trust_core(mut state, hwnd, pg_action_id, p_wvt_data, false)
+    }
+}
+
+/// Win32 `WinVerifyTrustEx`. Delegates to `win_verify_trust`.
+pub fn win_verify_trust_ex(
+    mut state: Crypt32State,
+    hwnd: u64,
+    pg_action_id: u64,
+    p_win_trust_data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32AppleFfi, win32_bcrypt.BcryptAppleFfi, std.sys.Fs } {
+    win_verify_trust(mut state, hwnd, pg_action_id, p_win_trust_data)
 }
 
 // ---------------------------------------------------------------------------

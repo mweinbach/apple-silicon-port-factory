@@ -26,6 +26,9 @@ priv const TAG_SET: u8 = 0x31
 // Well-known OID strings.
 pub const OID_PKCS7_DATA: str = "1.2.840.113549.1.7.1"
 pub const OID_PKCS7_SIGNED_DATA: str = "1.2.840.113549.1.7.2"
+pub const OID_PKCS9_CONTENT_TYPE: str = "1.2.840.113549.1.9.3"
+pub const OID_PKCS9_MESSAGE_DIGEST: str = "1.2.840.113549.1.9.4"
+pub const OID_SPC_INDIRECT_DATA: str = "1.3.6.1.4.1.311.2.1.4"
 pub const OID_ENHANCED_KEY_USAGE: str = "2.5.29.37"
 pub const OID_SUBJECT_ALT_NAME2: str = "2.5.29.17"
 pub const OID_SUBJECT_KEY_IDENTIFIER: str = "2.5.29.14"
@@ -731,15 +734,26 @@ priv fn parse_san_extension(der: [u8]) -> Option<Vec<ParsedSanEntry>> {
 // RFC 5652 CMS / PKCS#7 `ContentInfo` & `SignedData` parser
 // ---------------------------------------------------------------------------
 
+priv struct ParsedAttribute {
+    oid: str
+    values: Vec<Vec<u8>>
+}
+
 priv struct ParsedSignerInfo {
     version: u32
+    sid_is_ski: bool
     issuer_der: Vec<u8>
     serial_le: Vec<u8>
+    subject_key_id: Vec<u8>
     hash_alg_oid: str
     hash_alg_params: Vec<u8>
     sig_alg_oid: str
     sig_alg_params: Vec<u8>
     encrypted_hash: Vec<u8>
+    has_signed_attrs: bool
+    signed_attrs_raw: Vec<u8>
+    signed_attrs: Vec<ParsedAttribute>
+    unsigned_attrs: Vec<ParsedAttribute>
 }
 
 priv struct ParsedCmsMessage {
@@ -748,9 +762,24 @@ priv struct ParsedCmsMessage {
     version: u32
     inner_content_type_oid: str
     content: Vec<u8>
+    content_inner_value: Vec<u8>
+    bare_content: Vec<u8>
     has_content: bool
     certs: Vec<Vec<u8>>
+    crls: Vec<Vec<u8>>
     signers: Vec<ParsedSignerInfo>
+}
+
+priv fn clone_parsed_attrs(src: [ParsedAttribute]) -> Vec<ParsedAttribute> {
+    let out: Vec<ParsedAttribute> = Vec.with_capacity(src.len())
+    for a in src {
+        let vals: Vec<Vec<u8>> = Vec.with_capacity(a.values.len())
+        for v in a.values.view_of() {
+            vals.push(v.clone())
+        }
+        out.push(ParsedAttribute { oid: a.oid.clone(), values: vals })
+    }
+    out
 }
 
 priv fn clone_parsed_cms(m: ParsedCmsMessage) -> ParsedCmsMessage {
@@ -758,17 +787,27 @@ priv fn clone_parsed_cms(m: ParsedCmsMessage) -> ParsedCmsMessage {
     for c in m.certs.view_of() {
         certs.push(c.clone())
     }
+    let crls: Vec<Vec<u8>> = Vec.with_capacity(m.crls.len())
+    for c in m.crls.view_of() {
+        crls.push(c.clone())
+    }
     let signers: Vec<ParsedSignerInfo> = Vec.with_capacity(m.signers.len())
     for s in m.signers.view_of() {
         signers.push(ParsedSignerInfo {
             version: s.version
+            sid_is_ski: s.sid_is_ski
             issuer_der: s.issuer_der.clone()
             serial_le: s.serial_le.clone()
+            subject_key_id: s.subject_key_id.clone()
             hash_alg_oid: s.hash_alg_oid.clone()
             hash_alg_params: s.hash_alg_params.clone()
             sig_alg_oid: s.sig_alg_oid.clone()
             sig_alg_params: s.sig_alg_params.clone()
             encrypted_hash: s.encrypted_hash.clone()
+            has_signed_attrs: s.has_signed_attrs
+            signed_attrs_raw: s.signed_attrs_raw.clone()
+            signed_attrs: clone_parsed_attrs(s.signed_attrs.view_of())
+            unsigned_attrs: clone_parsed_attrs(s.unsigned_attrs.view_of())
         })
     }
     ParsedCmsMessage {
@@ -776,10 +815,37 @@ priv fn clone_parsed_cms(m: ParsedCmsMessage) -> ParsedCmsMessage {
         version: m.version
         inner_content_type_oid: m.inner_content_type_oid.clone()
         content: m.content.clone()
+        content_inner_value: m.content_inner_value.clone()
+        bare_content: m.bare_content.clone()
         has_content: m.has_content
         certs
+        crls
         signers
     }
+}
+
+priv fn parse_cms_attributes(der: [u8], start: u64, end: u64) -> Option<Vec<ParsedAttribute>> {
+    let out: Vec<ParsedAttribute> = Vec.new()
+    let p = start
+    while p < end && out.len() < 128 {
+        let .Some(attr) = der_read_tlv(der, p, end) else { return .None }
+        p = attr.val_end
+        if attr.tag != TAG_SEQUENCE { return .None }
+        let .Some(otlv) = der_read_tlv(der, attr.val_start, attr.val_end) else { return .None }
+        if otlv.tag != TAG_OID { return .None }
+        let .Some(oid) = der_decode_oid(der[otlv.val_start..otlv.val_end]) else { return .None }
+        let .Some(vset) = der_read_tlv(der, otlv.val_end, attr.val_end) else { return .None }
+        if vset.tag != TAG_SET { return .None }
+        let values: Vec<Vec<u8>> = Vec.new()
+        let vp = vset.val_start
+        while vp < vset.val_end && values.len() < 64 {
+            let .Some(vtlv) = der_read_tlv(der, vp, vset.val_end) else { return .None }
+            vp = vtlv.val_end
+            values.push(der_copy_slice(der, vtlv.start, vtlv.val_end))
+        }
+        out.push(ParsedAttribute { oid: move oid, values })
+    }
+    .Some(move out)
 }
 
 priv fn parse_signer_info_tlv(der: [u8], pos: u64, end: u64) -> Option<ParsedSignerInfo> {
@@ -794,22 +860,35 @@ priv fn parse_signer_info_tlv(der: [u8], pos: u64, end: u64) -> Option<ParsedSig
 
     let .Some(sid) = der_read_tlv(der, p, send) else { return .None }
     p = sid.val_end
+    let sid_is_ski = false
     let issuer_der: Vec<u8> = Vec.new()
     let serial_le: Vec<u8> = Vec.new()
+    let subject_key_id: Vec<u8> = Vec.new()
     if sid.tag == TAG_SEQUENCE {
         let .Some(itlv) = der_read_tlv(der, sid.val_start, sid.val_end) else { return .None }
         let .Some(stlv) = der_read_tlv(der, itlv.val_end, sid.val_end) else { return .None }
         if itlv.tag != TAG_SEQUENCE || stlv.tag != TAG_INTEGER { return .None }
         issuer_der = der_copy_slice(der, itlv.start, itlv.val_end)
         serial_le = be_int_to_le_bytes(der[stlv.val_start..stlv.val_end])
+    } else if sid.tag == 0x80u8 {
+        sid_is_ski = true
+        subject_key_id = der_copy_slice(der, sid.val_start, sid.val_end)
+    } else {
+        return .None
     }
 
     let .Some((hash_alg_oid, hash_alg_params, p2)) = parse_alg_id(der, p, send) else { return .None }
     p = p2
 
     // Optional signedAttrs [0] IMPLICIT.
+    let has_signed_attrs = false
+    let signed_attrs_raw: Vec<u8> = Vec.new()
+    let signed_attrs: Vec<ParsedAttribute> = Vec.new()
     if p < send {
         if der_read_tlv(der, p, send) is .Some(maybe_attrs) && maybe_attrs.tag == 0xA0u8 {
+            has_signed_attrs = true
+            signed_attrs_raw = der_copy_slice(der, maybe_attrs.start, maybe_attrs.val_end)
+            signed_attrs = parse_cms_attributes(der, maybe_attrs.val_start, maybe_attrs.val_end) ?? Vec.new()
             p = maybe_attrs.val_end
         }
     }
@@ -820,16 +899,31 @@ priv fn parse_signer_info_tlv(der: [u8], pos: u64, end: u64) -> Option<ParsedSig
     let .Some(sig_tlv) = der_read_tlv(der, p, send) else { return .None }
     if sig_tlv.tag != TAG_OCTET_STRING { return .None }
     let encrypted_hash = der_copy_slice(der, sig_tlv.val_start, sig_tlv.val_end)
+    p = sig_tlv.val_end
+
+    // Optional unsignedAttrs [1] IMPLICIT.
+    let unsigned_attrs: Vec<ParsedAttribute> = Vec.new()
+    if p < send {
+        if der_read_tlv(der, p, send) is .Some(maybe_uattrs) && maybe_uattrs.tag == 0xA1u8 {
+            unsigned_attrs = parse_cms_attributes(der, maybe_uattrs.val_start, maybe_uattrs.val_end) ?? Vec.new()
+        }
+    }
 
     .Some(ParsedSignerInfo {
         version
+        sid_is_ski
         issuer_der
         serial_le
+        subject_key_id
         hash_alg_oid
         hash_alg_params
         sig_alg_oid
         sig_alg_params
         encrypted_hash
+        has_signed_attrs
+        signed_attrs_raw
+        signed_attrs
+        unsigned_attrs
     })
 }
 
@@ -845,13 +939,17 @@ priv fn parse_cms_content_info(der: [u8]) -> Option<ParsedCmsMessage> {
     if ct_oid == OID_PKCS7_DATA {
         let .Some(oct) = der_read_tlv(der, wrap_tlv.val_start, wrap_tlv.val_end) else { return .None }
         if oct.tag != TAG_OCTET_STRING { return .None }
+        let payload = der_copy_slice(der, oct.val_start, oct.val_end)
         return .Some(ParsedCmsMessage {
             msg_type: 1u32
             version: 0u32
             inner_content_type_oid: OID_PKCS7_DATA
-            content: der_copy_slice(der, oct.val_start, oct.val_end)
+            content: payload.clone()
+            content_inner_value: payload
+            bare_content: der_copy_slice(der, oct.start, oct.val_end)
             has_content: true
             certs: Vec.new()
+            crls: Vec.new()
             signers: Vec.new()
         })
     }
@@ -860,6 +958,7 @@ priv fn parse_cms_content_info(der: [u8]) -> Option<ParsedCmsMessage> {
     }
     let .Some(sd) = der_read_tlv(der, wrap_tlv.val_start, wrap_tlv.val_end) else { return .None }
     if sd.tag != TAG_SEQUENCE { return .None }
+    let bare_content = der_copy_slice(der, sd.start, sd.val_end)
     let p = sd.val_start
     let end = sd.val_end
 
@@ -879,11 +978,13 @@ priv fn parse_cms_content_info(der: [u8]) -> Option<ParsedCmsMessage> {
     if ect_tlv.tag != TAG_OID { return .None }
     let .Some(inner_oid) = der_decode_oid(der[ect_tlv.val_start..ect_tlv.val_end]) else { return .None }
     let content: Vec<u8> = Vec.new()
+    let content_inner_value: Vec<u8> = Vec.new()
     let has_content = false
     if ect_tlv.val_end < eci.val_end {
         if der_read_tlv(der, ect_tlv.val_end, eci.val_end) is .Some(ec_wrap) && ec_wrap.tag == 0xA0u8 {
             has_content = true
             if der_read_tlv(der, ec_wrap.val_start, ec_wrap.val_end) is .Some(ec_val) {
+                content_inner_value = der_copy_slice(der, ec_val.val_start, ec_val.val_end)
                 if ec_val.tag == TAG_OCTET_STRING {
                     content = der_copy_slice(der, ec_val.val_start, ec_val.val_end)
                 } else {
@@ -908,8 +1009,17 @@ priv fn parse_cms_content_info(der: [u8]) -> Option<ParsedCmsMessage> {
         }
     }
     // Optional crls [1] IMPLICIT.
+    let crls: Vec<Vec<u8>> = Vec.new()
     if p < end {
         if der_read_tlv(der, p, end) is .Some(crl_set) && crl_set.tag == 0xA1u8 {
+            let rp = crl_set.val_start
+            while rp < crl_set.val_end && crls.len() < C32_MAX_ANCHORS {
+                let .Some(r_tlv) = der_read_tlv(der, rp, crl_set.val_end) else { break }
+                rp = r_tlv.val_end
+                if r_tlv.tag == TAG_SEQUENCE {
+                    crls.push(der_copy_slice(der, r_tlv.start, r_tlv.val_end))
+                }
+            }
             p = crl_set.val_end
         }
     }
@@ -933,10 +1043,41 @@ priv fn parse_cms_content_info(der: [u8]) -> Option<ParsedCmsMessage> {
         version
         inner_content_type_oid: move inner_oid
         content
+        content_inner_value
+        bare_content
         has_content
         certs
+        crls
         signers
     })
+}
+
+/// Compare two DER-encoded `BasicConstraints` (`2.5.29.19`) extensions,
+/// returning `(is_ca, has_path_len, path_len)`.
+priv fn parse_basic_constraints(der: [u8]) -> Option<(bool, bool, u32)> {
+    let .Some(seq) = der_read_tlv(der, 0, der.len()) else { return .None }
+    if seq.tag != TAG_SEQUENCE { return .None }
+    let is_ca = false
+    let has_path = false
+    let path_len: u32 = 0u32
+    let p = seq.val_start
+    if p < seq.val_end {
+        if der_read_tlv(der, p, seq.val_end) is .Some(t0) && t0.tag == TAG_BOOLEAN && t0.val_end - t0.val_start == 1 {
+            is_ca = der[t0.val_start] != 0u8
+            p = t0.val_end
+        }
+    }
+    if p < seq.val_end {
+        if der_read_tlv(der, p, seq.val_end) is .Some(t1) && t1.tag == TAG_INTEGER && t1.val_end - t1.val_start >= 1 && t1.val_end - t1.val_start <= 4 {
+            has_path = true
+            let v: u32 = 0u32
+            for i in t1.val_start..t1.val_end {
+                v = (v << 8) | der[i].to_u32()
+            }
+            path_len = v
+        }
+    }
+    .Some((is_ca, has_path, path_len))
 }
 
 priv const MAX_INT_BLOB_BYTES: u64 = 16u64 * 1024u64 * 1024u64
