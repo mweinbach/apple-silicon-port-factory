@@ -492,6 +492,14 @@ test "win32_gdi32_b TranslateCharsetInfo, GetRasterizerCaps, SetFontEnumeration"
     provide { port_guest_mem.GuestMemSys } {
         let (va, len) = test_alloc(1u64)
         let s = Gdi32BState.new()
+        assert WIN64_STACK_ARG_BASE == 0x20u64
+        let rsp = va + 512u64
+        let _ = wr_u64(rsp + 0x18u64, 0xAAAA_AAAA_AAAA_AAAAu64)
+        let _ = wr_u64(rsp + 0x20u64, 0x1111_2222_3333_4444u64)
+        let _ = wr_u64(rsp + 0x28u64, 0x5555_6666_7777_8888u64)
+        let hc = Win64Args.from_host_call(1u64, 2u64, 3u64, 4u64, rsp)
+        assert hc.try_arg(4u64) == .Some(0x1111_2222_3333_4444u64)
+        assert hc.try_arg(5u64) == .Some(0x5555_6666_7777_8888u64)
         // Null src for ANSI_CHARSET (0) with TCI_SRCCHARSET (1) succeeds.
         let r = dispatch_by_name(mut s, "TranslateCharsetInfo", Win64Args.from_regs(0u64, va + 1u64, 1u64, 0u64, 0u64))
         assert r == .Some(1u64)

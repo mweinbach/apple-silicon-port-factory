@@ -178,7 +178,7 @@ priv fn istg_read_stream(
         .Err(e) => return .Err(e)
     }
     let res = istream_read_all(mut state, strm)
-    com_release_va(strm)
+    com_release_va(mut state, strm)
     res
 }
 
@@ -193,7 +193,7 @@ priv fn istg_write_stream(
         .Err(e) => return .Err(e)
     }
     let res: Result<(), i32> = if data.is_empty() { .Ok(()) } else { istream_write_all(mut state, strm, data) }
-    com_release_va(strm)
+    com_release_va(mut state, strm)
     res
 }
 
@@ -361,11 +361,11 @@ priv fn msg_store_save(
             for i in 0u64..3u64 {
                 let sn = msg_stream_name(init_tags[i])
                 if istg_write_stream(mut state, mapping, sn.view_of(), empty) is .Err(e) {
-                    com_release_va(mapping)
+                    com_release_va(mut state, mapping)
                     return .Err(e)
                 }
             }
-            com_release_va(mapping)
+            com_release_va(mut state, mapping)
         }
         .Err(e) => if e != STG_EXISTS { return .Err(e) }
     }
@@ -448,9 +448,9 @@ pub fn op_close_imsg_session(
     }
     let sess_malloc = sess.malloc_va
     for i in 0u64..to_release.len() {
-        com_release_va(to_release[i])
+        com_release_va(mut state, to_release[i])
     }
-    if sess_malloc != 0u64 { com_release_va(sess_malloc) }
+    if sess_malloc != 0u64 { com_release_va(mut state, sess_malloc) }
     Mapi32ExtHost.adjust_object_count(-1i32)
 }
 
@@ -498,13 +498,13 @@ pub fn op_open_imsg_on_istg(
     }
     let ret_storage = match com_retain_va(mut state, storage_va) {
         .Ok(p) => p
-        .Err(_) => { com_release_va(ret_malloc); return E_INVALIDARG }
+        .Err(_) => { com_release_va(mut state, ret_malloc); return E_INVALIDARG }
     }
     let loaded = match msg_store_load(mut state, ret_storage) {
         .Ok(ls) => move ls
         .Err(e) => {
-            com_release_va(ret_storage)
-            com_release_va(ret_malloc)
+            com_release_va(mut state, ret_storage)
+            com_release_va(mut state, ret_malloc)
             return op_map_storage_scode(e)
         }
     }
@@ -517,14 +517,14 @@ pub fn op_open_imsg_on_istg(
         loaded.properties.insert(prop_id(MSG_SUPPORT_MASK), MessageItem { prop: move prop, flags: MSG_READABLE })
     }
     if has_sess && !state.imsg_sessions.contains(sess_id) {
-        com_release_va(ret_storage)
-        com_release_va(ret_malloc)
+        com_release_va(mut state, ret_storage)
+        com_release_va(mut state, ret_malloc)
         return MAPI_E_INVALID_OBJECT
     }
     let mid = next_obj_id(mut state)
     let .Some(va) = alloc_com_obj(mut state, KIND_MESSAGE, mid, VT_MESSAGE_BASE) else {
-        com_release_va(ret_storage)
-        com_release_va(ret_malloc)
+        com_release_va(mut state, ret_storage)
+        com_release_va(mut state, ret_malloc)
         return E_OUTOFMEMORY
     }
     state.messages.insert(mid, MessageObj {
@@ -715,8 +715,8 @@ priv fn dispatch_message(
             m.malloc_va = 0u64
             state.messages.insert(mid, move m)
             if was_active {
-                if stg != 0u64 { com_release_va(stg) }
-                if mal != 0u64 { com_release_va(mal) }
+                if stg != 0u64 { com_release_va(mut state, stg) }
+                if mal != 0u64 { com_release_va(mut state, mal) }
             }
             if cb != 0u64 && is_valid_fn_target(state, cb) {
                 let _ = Mapi32ExtHost.call_guest8(cb, cdata.to_u64(), this_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)

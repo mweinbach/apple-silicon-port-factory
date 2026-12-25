@@ -288,19 +288,23 @@ priv fn should_register_name(reg: win32_abi_core.DllRegistry, name: str) -> bool
     }
 }
 
-/// Register all `213` `setupapi.dll` exports at `DISPATCH_BASE + i * DISPATCH_STRIDE`,
+priv fn canonical_export_index(i: u64) -> u64 {
+    if i == 36u64 { 38u64 } else { i } // SetupCommitFileQueue -> SetupCommitFileQueueW
+}
+
+/// Register all `213` `setupapi.dll` exports at `DISPATCH_BASE + canonical * DISPATCH_STRIDE`,
 /// preserving any existing concrete `.FnPtr`/`.DataPtr`/non-stub `.Forward` while
 /// upgrading `.WineStub` rows.
 pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
     for i in 0u64..EXPORT_COUNT {
         let name = EXPORT_NAMES[i]
         if should_register_name(reg, name) {
-            reg.register_export(SETUPAPI_DLL, .Name(name.clone()), .FnPtr(DISPATCH_BASE + i * DISPATCH_STRIDE))
+            reg.register_export(SETUPAPI_DLL, .Name(name.clone()), .FnPtr(DISPATCH_BASE + canonical_export_index(i) * DISPATCH_STRIDE))
         }
     }
 }
 
-/// Register all `213` `setupapi.dll` exports at `base + i * stride` (validated
+/// Register all `213` `setupapi.dll` exports at `base + canonical * stride` (validated
 /// atomically before mutating `reg`), preserving existing concrete bindings while
 /// upgrading `.WineStub` rows.
 pub fn register_exports_at(
@@ -319,7 +323,7 @@ pub fn register_exports_at(
     for i in 0u64..EXPORT_COUNT {
         let name = EXPORT_NAMES[i]
         if should_register_name(reg, name) {
-            reg.register_export(SETUPAPI_DLL, .Name(name.clone()), .FnPtr(base + i * stride))
+            reg.register_export(SETUPAPI_DLL, .Name(name.clone()), .FnPtr(base + canonical_export_index(i) * stride))
         }
     }
 }

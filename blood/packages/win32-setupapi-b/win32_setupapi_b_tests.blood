@@ -588,6 +588,16 @@ test "setupapi b registration preserves concrete upgrades stubs and destroys ide
     }
     let r_cm = reg.resolve_detailed(SETUPAPI_DLL, .Name("CM_MapCrToWin32Err"))?
     assert r_cm.target == .FnPtr(DISPATCH_BASE + mid.to_u64() * DISPATCH_STRIDE)
+    let clean = win32_abi_core.DllRegistry.new()
+    assert register_exports(mut clean).fn_added == 396u64
+    for i in 350u64..=360u64 {
+        let a = clean.resolve_name(SETUPAPI_DLL, EXPORT_NAMES[i])?
+        let b = clean.resolve_name(SETUPAPI_DLL, EXPORT_NAMES[i + 35u64])?
+        assert a == b
+    }
+    assert clean.resolve_name(SETUPAPI_DLL, "MyFree")? == clean.resolve_name(SETUPAPI_DLL, "pSetupFree")?
+    assert clean.resolve_name(SETUPAPI_DLL, "MyMalloc")? == clean.resolve_name(SETUPAPI_DLL, "pSetupMalloc")?
+    assert clean.resolve_name(SETUPAPI_DLL, "MyRealloc")? == clean.resolve_name(SETUPAPI_DLL, "pSetupRealloc")?
 
     provide { port_guest_mem.GuestMemSys } {
         let st = SetupApiBState.new()

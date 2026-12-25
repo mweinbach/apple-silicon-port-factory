@@ -352,9 +352,26 @@ priv fn has_direct_concrete(
     }
 }
 
+/// Map stdcall `@N` alias slots to their canonical undecorated slot so both
+/// resolve to the exact same synthetic `.FnPtr` thunk VA (including
+/// `LaunchWizard@20` -> `LAUNCHWIZARD`).
+priv fn canonical_export_index(i: u64) -> u64 {
+    if i == 86u64 { return 83u64 } // LaunchWizard@20 -> LAUNCHWIZARD
+    if i == 0u64 || i >= NAMED_EXPORT_COUNT { return i }
+    let nm = EXPORT_NAMES[i]
+    let prev = EXPORT_NAMES[i - 1u64]
+    let plen = prev.len()
+    if nm.len() > plen && nm.byte(plen) == 64u8 && nm.starts_with(prev) {
+        return i - 1u64
+    }
+    i
+}
+
 /// Register all `191` `mapi32.dll` exports at `(base, stride)` (`190` `.Name`
 /// + `132` `.Ordinal` = `322` registry keys on a clean registry; ordinal-only
 /// `#8` is bound strictly via `.Ordinal(8u16)`, never `.Name("#8")`).
+/// Exact `Foo` / `Foo@N` stdcall pairs (and `LaunchWizard@20` / `LAUNCHWIZARD`)
+/// share the canonical undecorated `.FnPtr` VA.
 /// Preserves existing 0-hop `.FnPtr`/`.DataPtr` entries while upgrading
 /// `.WineStub`/`.Forward`.
 pub fn register_exports_at_with_stats(
@@ -369,7 +386,7 @@ pub fn register_exports_at_with_stats(
     let stats = RegisterStats.default()
     for i in 0u64..EXPORT_COUNT {
         let id = i.to_u32()
-        let va = base + i * stride
+        let va = base + canonical_export_index(i) * stride
         if export_name_by_id(id) is .Some(name) {
             if !has_direct_concrete(reg, .Name(name.clone())) {
                 reg.register_export(MAPI32_DLL, .Name(name), .FnPtr(va))

@@ -254,6 +254,19 @@ priv fn has_direct_concrete_name(reg: win32_abi_core.DllRegistry, name: str) -> 
     }
 }
 
+priv fn canonical_export_index(i: u64) -> u64 {
+    match i {
+        56u64 => 57u64 // SymEnumerateSymbols -> SymEnumerateSymbols64
+        58u64 => 59u64 // SymEnumerateSymbolsW -> SymEnumerateSymbolsW64
+        105u64 => 106u64 // SymGetSymFromName -> SymGetSymFromName64
+        107u64 => 108u64 // SymGetSymNext -> SymGetSymNext64
+        109u64 => 110u64 // SymGetSymPrev -> SymGetSymPrev64
+        129u64 => 130u64 // SymRegisterCallback -> SymRegisterCallback64
+        132u64 => 133u64 // SymRegisterFunctionEntryCallback -> SymRegisterFunctionEntryCallback64
+        _ => i
+    }
+}
+
 /// Register the 166 `dbghelp.dll` exports into `reg` at `(base, stride)`,
 /// preserving any pre-existing direct concrete `.FnPtr`/`.DataPtr` entries.
 pub fn register_exports_at(
@@ -269,7 +282,7 @@ pub fn register_exports_at(
     for i in 0u64..EXPORT_COUNT {
         let name = EXPORT_NAMES[i].clone()
         if has_direct_concrete_name(reg, name) { continue }
-        let va = base + i * stride
+        let va = base + canonical_export_index(i) * stride
         reg.register_export(DBGHELP_DLL, .Name(move name), .FnPtr(va))
         added += 1u64
     }

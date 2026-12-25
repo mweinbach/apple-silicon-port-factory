@@ -143,7 +143,7 @@ priv fn dispatch_session(
             }
             let rel = drain_session_refs(mut s)
             free_com_obj(mut state, this_va)
-            for i in 0u64..rel.len() { com_release_va(rel[i]) }
+            for i in 0u64..rel.len() { com_release_va(mut state, rel[i]) }
             Mapi32ExtHost.adjust_object_count(-1i32)
             0u64
         }
@@ -257,7 +257,7 @@ priv fn dispatch_session(
             let removed = s.advises.remove(conn)
             state.sessions.insert(sid, move s)
             if removed is .Some(sink) {
-                com_release_va(sink)
+                com_release_va(mut state, sink)
                 hr_ret(S_OK)
             } else {
                 hr_ret(MAPI_E_NOT_FOUND)
@@ -280,7 +280,7 @@ priv fn dispatch_session(
             s.logged_off = true
             let rel = drain_session_refs(mut s)
             state.sessions.insert(sid, move s)
-            for i in 0u64..rel.len() { com_release_va(rel[i]) }
+            for i in 0u64..rel.len() { com_release_va(mut state, rel[i]) }
             hr_ret(S_OK)
         }
         19u64 => {
@@ -324,7 +324,7 @@ priv fn sess_open_profile_section(
         .None => return MAPI_E_INVALID_OBJECT
     }
     if existing is .Some(obj) {
-        com_add_ref_va(obj)
+        com_add_ref_va(mut state, obj)
         guest_wr_u64(out_va, obj)
         return S_OK
     }
@@ -333,24 +333,24 @@ priv fn sess_open_profile_section(
         return if created.hr < 0i32 { created.hr } else { E_OUTOFMEMORY }
     }
     let .Some(s) = state.sessions.remove(sid) else {
-        com_release_va(created.ptr)
+        com_release_va(mut state, created.ptr)
         return MAPI_E_INVALID_OBJECT
     }
     if s.logged_off {
         state.sessions.insert(sid, move s)
-        com_release_va(created.ptr)
+        com_release_va(mut state, created.ptr)
         return MAPI_E_INVALID_OBJECT
     }
     let winner: u64 = if s.profile_sections.lookup(key) is .Some(prev) {
         state.sessions.insert(sid, move s)
-        com_release_va(created.ptr)
+        com_release_va(mut state, created.ptr)
         prev
     } else {
         s.profile_sections.insert(key, created.ptr)
         state.sessions.insert(sid, move s)
         created.ptr
     }
-    com_add_ref_va(winner)
+    com_add_ref_va(mut state, winner)
     guest_wr_u64(out_va, winner)
     S_OK
 }
@@ -398,12 +398,12 @@ priv fn sess_advise(
         .Err(e) => return e
     }
     let .Some(s) = state.sessions.remove(sid) else {
-        com_release_va(retained)
+        com_release_va(mut state, retained)
         return MAPI_E_INVALID_OBJECT
     }
     if s.logged_off {
         state.sessions.insert(sid, move s)
-        com_release_va(retained)
+        com_release_va(mut state, retained)
         return MAPI_E_INVALID_OBJECT
     }
     let conn = if s.next_conn == 0u32 { 1u32 } else { s.next_conn }

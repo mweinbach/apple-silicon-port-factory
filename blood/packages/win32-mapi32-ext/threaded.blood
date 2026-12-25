@@ -130,7 +130,7 @@ priv fn dispatch_advise_wrap(
             let hwnd = r.hwnd
             let _ = state.advise_by_hwnd.remove(hwnd)
             free_com_obj(mut state, this_va)
-            if orig != 0u64 { com_release_va(orig) }
+            if orig != 0u64 { com_release_va(mut state, orig) }
             Mapi32ExtHost.adjust_object_count(-1i32)
             if hwnd != 0u64 { Mapi32ExtHost.destroy_window(hwnd) }
             0u64
@@ -217,12 +217,12 @@ pub fn op_hr_this_thread_advise_sink(
     }
     let win = Mapi32ExtHost.create_notify_window(wndproc_notify_va(state))
     if win.hr < 0i32 || win.hwnd == 0u64 || win.wakeup_msg == 0u32 {
-        com_release_va(retained)
+        com_release_va(mut state, retained)
         return if win.hr < 0i32 { win.hr } else { E_FAIL }
     }
     let rid = next_obj_id(mut state)
     let .Some(va) = alloc_com_obj(mut state, KIND_ADVISE_WRAP, rid, VT_ADVISE_WRAP_BASE) else {
-        com_release_va(retained)
+        com_release_va(mut state, retained)
         Mapi32ExtHost.destroy_window(win.hwnd)
         return E_OUTOFMEMORY
     }

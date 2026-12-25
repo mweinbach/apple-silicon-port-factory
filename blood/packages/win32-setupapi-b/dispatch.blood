@@ -461,6 +461,16 @@ pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
     (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats {}
 }
 
+priv fn canonical_export_index(i: u64) -> u64 {
+    if i >= 385u64 && i <= 395u64 { return i - 35u64 } // pSetupStringTable* -> StringTable*
+    match i {
+        375u64 => 247u64 // pSetupFree -> MyFree
+        381u64 => 249u64 // pSetupMalloc -> MyMalloc
+        382u64 => 250u64 // pSetupRealloc -> MyRealloc
+        _ => i
+    }
+}
+
 /// Validate `(base, stride)` and register all 396 `.FnPtr` exports on `setupapi.dll`.
 pub fn register_exports_at(
     mut reg: win32_abi_core.DllRegistry,
@@ -479,7 +489,7 @@ pub fn register_exports_at(
         if has_direct_non_stub(reg, name) {
             stats.skipped_existing += 1u64
         } else {
-            reg.register_export(SETUPAPI_DLL, .Name(name.clone()), .FnPtr(base + i * stride))
+            reg.register_export(SETUPAPI_DLL, .Name(name.clone()), .FnPtr(base + canonical_export_index(i) * stride))
             stats.fn_added += 1u64
         }
     }

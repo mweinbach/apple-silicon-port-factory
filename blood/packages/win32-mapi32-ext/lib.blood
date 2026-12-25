@@ -267,7 +267,7 @@ pub fn Mapi32ExtState.destroy_with_host(
         let _ = Mapi32ExtHost.mapi_free_buffer(free_mapi[i])
     }
     for i in 0u64..release_com.len() {
-        com_release_va(release_com[i])
+        com_release_va(mut state, release_com[i])
     }
     if obj_delta != 0i32 {
         Mapi32ExtHost.adjust_object_count(obj_delta)
@@ -949,22 +949,34 @@ priv fn com_call7(
     if hr < 0i32 { .Err(hr) } else { .Ok(hr) }
 }
 
-priv fn com_add_ref_va(obj_va: u64) needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+priv fn com_add_ref_va(
+    mut state: Mapi32ExtState,
+    obj_va: u64,
+) needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
     if !readable(obj_va, 8u64) { return }
     let vtbl = guest_rd_u64(obj_va)
     if !readable(vtbl, 16u64) { return }
     let fn_va = guest_rd_u64(vtbl + 8u64)
-    if fn_va != 0u64 {
+    if fn_va == 0u64 { return }
+    if vtable_slot_from_va_at(state.dispatch_base, state.dispatch_stride, fn_va) is .Some(vs) {
+        let _ = dispatch_vtable_slot(mut state, vs, Win64Args.from_regs(obj_va, 0u64, 0u64, 0u64, 0u64))
+    } else {
         let _ = Mapi32ExtHost.call_guest8(fn_va, obj_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
     }
 }
 
-priv fn com_release_va(obj_va: u64) needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
+priv fn com_release_va(
+    mut state: Mapi32ExtState,
+    obj_va: u64,
+) needs { port_guest_mem.GuestMemSys, Mapi32ExtHost } {
     if !readable(obj_va, 8u64) { return }
     let vtbl = guest_rd_u64(obj_va)
     if !readable(vtbl, 24u64) { return }
     let fn_va = guest_rd_u64(vtbl + 16u64)
-    if fn_va != 0u64 {
+    if fn_va == 0u64 { return }
+    if vtable_slot_from_va_at(state.dispatch_base, state.dispatch_stride, fn_va) is .Some(vs) {
+        let _ = dispatch_vtable_slot(mut state, vs, Win64Args.from_regs(obj_va, 0u64, 0u64, 0u64, 0u64))
+    } else {
         let _ = Mapi32ExtHost.call_guest8(fn_va, obj_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
     }
 }
