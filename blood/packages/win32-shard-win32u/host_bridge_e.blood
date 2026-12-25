@@ -13,8 +13,12 @@ priv layer WaveWin32uFHost(
     fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wb_probe(addr, len, write) } // live
     fn guest_io_accessible(addr: u64, len: u64, write: bool) -> bool { wb_probe(addr, len, write) } // live
     fn heap_size(ptr: u64) -> Option<u64> { wb_heap_size(ptr) } // live
-    fn reserve_commit_guest_section(_aligned_len: u64) -> Option<(u64, u64)> { .None } // fallback
-    fn release_guest_section(_base: u64, _len: u64) {} // fallback
+    fn reserve_commit_guest_section(aligned_len: u64) -> Option<(u64, u64)> {
+        wb_reserve_commit_guest_section(aligned_len)
+    } // live
+    fn release_guest_section(base: u64, _len: u64) {
+        if base != 0u64 { let _ = wb_fwd(port_wave_abi.WAVE_OP_VM_FREE, 0u64, [base, 0u64, 0x8000u64]) }
+    } // live
     fn section_gen_matches(_base: u64, gen: u64) -> bool { gen == 0u64 } // fallback
     fn ntstatus_to_dos_error(status: i32) -> u32 { wb_ntstatus_to_dos(status) } // live
 
@@ -36,7 +40,7 @@ priv layer WaveWin32uFHost(
     fn mach_now_100ns() -> u64 { wb_mono_ns() / 100u64 } // live
     fn mach_abs_to_100ns(ticks: u64) -> u64 { wb_ticks_to_100ns(ticks, wb_qpc_qpf().1) } // live
     fn is_qpc_frozen() -> bool { false } // fallback
-    fn hardware_clock_pair() -> Option<(u64, u64, u64)> { .None } // fallback
+    fn hardware_clock_pair() -> Option<(u64, u64, u64)> { wb_hardware_clock_pair() } // live
     fn delay_execution(rel_100ns: i64) -> i32 { wb_delay_exec(rel_100ns) } // live
     fn wait_multiple_objects(count: u32, objects_va: u64, wait_any: bool, rel_100ns: i64) -> i32 {
         wb_wait_multi(count, objects_va, wait_any, rel_100ns)
@@ -59,7 +63,9 @@ priv layer WaveWin32uFHost(
     fn wait_event_blocking(obj_id: u64) -> bool { wb_event_wait_by_oid(obj_id) } // live
     fn wake_sync_object(obj_id: u64) { wb_event_set_by_oid(obj_id) } // live
     fn open_current_process_token(desired_access: u32) -> Option<u64> { wb_open_proc_token(desired_access) } // live
-    fn create_pagefile_section(_aligned_size: u64) -> Result<(u64, u64), u32> { .Err(WB_ERR_NOT_SUPPORTED) } // fallback
+    fn create_pagefile_section(aligned_size: u64) -> Result<(u64, u64), u32> {
+        wb_create_pagefile_section(aligned_size)
+    } // live
     fn create_token_section() -> Option<u64> { .None } // fallback
     fn open_token_section_handle(_sid: u64) -> u64 { 0u64 } // fallback
     fn token_section_is_mapped(_sid: u64) -> bool { false } // fallback
@@ -81,12 +87,12 @@ priv layer WaveWin32uFHost(
         })
     } // live
     fn window_same_gen(hwnd: u64, gen: u64) -> bool { hwnd != 0u64 && hwnd == gen && wb_is_window(hwnd) } // live
-    fn window_class_snap(_hwnd: u64) -> Option<win32_win32u_f.ClassSnap> { .None } // fallback
+    fn window_class_snap(hwnd: u64) -> Option<win32_win32u_f.ClassSnap> { wb_window_class_snap(hwnd) } // live
     fn is_child_of(child: u64, parent: u64) -> bool {
         (wb_call("user32.dll", "IsChild", [parent, child]) ?? 0u64) != 0u64
     } // live
-    fn top_level_windows() -> Vec<u64> { [] } // fallback
-    fn windows_of_thread(_tid: u32) -> Vec<u64> { [] } // fallback
+    fn top_level_windows() -> Vec<u64> { wb_top_level_windows() } // live
+    fn windows_of_thread(tid: u32) -> Vec<u64> { wb_windows_of_thread(tid) } // live
     fn get_shell_window() -> u64 { wb_call("user32.dll", "GetShellWindow", []) ?? 0u64 } // live
     fn get_ancestor_parent(hwnd: u64) -> u64 { wb_call("user32.dll", "GetAncestor", [hwnd, 1u64]) ?? 0u64 } // live
     fn hung_window_from_ghost(_hwnd: u64) -> u64 { 0u64 } // fallback
@@ -157,7 +163,7 @@ priv layer WaveWin32uFHost(
     } // live
     fn native_window_minimize(_hwnd: u64, _minimized: bool) {} // fallback
 
-    fn find_class(_name: str) -> Option<win32_win32u_f.ClassSnap> { .None } // fallback
+    fn find_class(name: str) -> Option<win32_win32u_f.ClassSnap> { wb_find_class(name) } // live
     fn project_wow_class(_n: str, _inst: u64) -> Result<u64, u32> { .Err(1411u32) } // fallback
     fn unload_class_module(_sel: u16) -> bool { false } // fallback
     fn wow_cleanup_accelerators_only() -> bool { false } // fallback
@@ -175,7 +181,7 @@ priv layer WaveWin32uFHost(
         wb_i32(wb_fwd(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 4u64, [atom.to_u64(), instance]) ?? 0u64)
     } // live
 
-    fn has_queue(_tid: u32) -> bool { false } // fallback
+    fn has_queue(tid: u32) -> bool { wb_has_message_queue(tid) } // live
     fn is_hung_app_window(hwnd: u64) -> bool { (wb_call("user32.dll", "IsHungAppWindow", [hwnd]) ?? 0u64) != 0u64 } // live
     fn thread_is_hung(_tid: u32, _t: u32) -> bool { false } // fallback
     fn def_window_proc(ansi: bool, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 {
@@ -318,15 +324,24 @@ priv layer WaveWin32uFHost(
     fn gdi_blit_bgra(hdc: u64, x: i32, y: i32, cx: i32, cy: i32, bgra: [u8], rop: u32) -> i32 {
         wb_gdi_blit_bgra(hdc, x, y, cx, cy, bgra, rop)
     } // live
-    fn monitor_count() -> u64 { if wb_primary_hmonitor() != 0u64 { 1u64 } else { 0u64 } } // live
-    fn monitor_id_at(index: u64) -> Option<u32> {
-        if index == 0u64 && wb_primary_hmonitor() != 0u64 { .Some(0u32) } else { .None }
+    fn monitor_count() -> u64 {
+        let mons = wb_kmt_monitors()
+        if !mons.is_empty() { mons.len() } else if wb_primary_hmonitor() != 0u64 { 1u64 } else { 0u64 }
     } // live
-    fn display_is_powered_on(_monitor_id: u32) -> bool { false } // fallback
-    fn headless_raster(_mid: u32) -> Option<(u32, u64, u64)> { .None } // fallback
-    fn monitor_display_source(name: str) -> Option<u32> {
-        if name == "\\\\.\\DISPLAY1" || name == "DISPLAY" { .Some(0u32) } else { .None }
-    } // fallback
+    fn monitor_id_at(index: u64) -> Option<u32> {
+        let mons = wb_kmt_monitors()
+        if index < mons.len() { return .Some(mons[index].id) }
+        if mons.is_empty() && index == 0u64 && wb_primary_hmonitor() != 0u64 { .Some(0u32) } else { .None }
+    } // live
+    fn display_is_powered_on(monitor_id: u32) -> bool {
+        let mons = wb_kmt_monitors()
+        for i in 0u64..mons.len() {
+            if mons[i].id == monitor_id { return true }
+        }
+        mons.is_empty() && monitor_id == 0u32 && wb_primary_hmonitor() != 0u64
+    } // live
+    fn headless_raster(mid: u32) -> Option<(u32, u64, u64)> { wb_kmt_headless_raster(mid) } // live
+    fn monitor_display_source(name: str) -> Option<u32> { wb_kmt_source_by_name(.Some(name.clone())) } // live
     fn monitor_info(hmon: u64) -> Option<(win32_win32u_f.Rect, win32_win32u_f.Rect)> {
         let .Some(m) = wb_mon_info(hmon) else { return .None }
         .Some((
@@ -352,12 +367,19 @@ priv layer WaveWin32uFHost(
         let d = wb_window_dpi(hwnd)
         if d != 0u32 { d } else { 96u32 }
     } // live
-    fn ccd_adapter_luid() -> u64 { 0u64 } // fallback
-    fn kmt_adapter_luid(_ha: u32) -> Result<u64, i32> { .Err(WB_ST_INVALID_HANDLE) } // fallback
-    fn kmt_device_luid(_hd: u32) -> Result<u64, i32> { .Err(WB_ST_INVALID_HANDLE) } // fallback
+    fn ccd_adapter_luid() -> u64 { wb_kmt_ccd_luid() } // live
+    fn kmt_adapter_luid(ha: u32) -> Result<u64, i32> { wb_kmt_adapter_luid_for(WB_PKG_WIN32U_F, ha) } // live
+    fn kmt_device_luid(hd: u32) -> Result<u64, i32> { wb_kmt_device_luid_for(WB_PKG_WIN32U_F, hd) } // live
     fn vblank_disconnect() { sib_b_vblank_disc(sh) } // live
     fn dupl_set_software_cursor(enabled: bool) { sib_b_dupl_sw_cursor(sh, enabled) } // live
-    fn resolve_raw_input_device(_h: u64) -> Option<win32_win32u_f.RawDeviceSnap> { .None } // fallback
+    fn resolve_raw_input_device(h: u64) -> Option<win32_win32u_f.RawDeviceSnap> {
+        match wb_raw_input_device_type(h) {
+            .Some(0u32) => .Some(.Mouse)
+            .Some(1u32) => .Some(.Keyboard)
+            .Some(2u32) => .Some(.Hid { id: h, location: 0u32, vendor_id: 0u16, product_id: 0u16, bluetooth: false })
+            _ => .None
+        }
+    } // live
     fn find_raw_input_device_by_path(_p: str) -> Option<u64> { .None } // fallback
     fn raw_hid_preparsed_bytes(_id: u64) -> Vec<u8> { [] } // fallback
 
@@ -387,7 +409,7 @@ priv layer WaveWin32uFHost(
     ) -> Option<win32_win32u_f.ShellCalloutInfo> { .None } // fallback
     fn dwm_is_composition_enabled() -> bool { wb_dwm_enabled() ?? false } // live
     fn composition_clock() -> Option<(u64, u64)> { .None } // fallback
-    fn create_surface_handle(_da: u32) -> (i32, u64) { (-0x7FFF_BFFBi32, 0u64) } // fallback
+    fn create_surface_handle(da: u32) -> (i32, u64) { wb_kmt_create_surface_handle(da) } // live
     fn latest_frame_id(_fit: i32) -> Option<u64> { .None } // fallback
     fn kernel_frame_statistics() -> ([u8; 40], [u8; 20]) { ([0u8; 40], [0u8; 20]) } // fallback
     fn query_frame_statistics(_fid: u64) -> Option<([u8; 24], Vec<u8>)> { .None } // fallback
@@ -396,17 +418,28 @@ priv layer WaveWin32uFHost(
     fn confirm_empty_frame(_fid: u64, _st: win32_win32u_f.CompositionFrameStats) {} // fallback
     fn wait_connection_sync(_cid: u64, _d: bool, _tk: u64, _tm: u32) -> i32 { 0x102i32 } // fallback
     fn wait_channel_completions(_ch: u32, _all: bool) -> i32 { 0x102i32 } // fallback
-    fn on_channel_commit_cross(_ch: u32) {} // fallback
+    fn on_channel_commit_cross(ch: u32) { wb_kmt_dcomp_channel_commit(ch) } // live
     fn on_channel_retire_sibling(channel: u32) { sib_core_cross_retire(sh, channel) } // live
     fn complete_visual_capture(_cid: u64, _cancelled: bool) {} // fallback
-    fn resolve_shared_resource(_h: u64) -> win32_win32u_f.SharedResResolve { .ErrStatus(WB_ST_INVALID_HANDLE) } // fallback
-    fn create_shared_resource(_rt: u32) -> Result<(u64, bool), i32> { .Err(WB_ST_NOT_SUPPORTED) } // fallback
-    fn open_shared_resource(_h: u64, _rt: u32, _w: bool) -> win32_win32u_f.SharedResResolve { .ErrStatus(WB_ST_INVALID_HANDLE) } // fallback
+    fn resolve_shared_resource(h: u64) -> win32_win32u_f.SharedResResolve {
+        sib_d_shared_resolve_inner(sh, h, 0u32, false)
+    } // live
+    fn create_shared_resource(rt: u32) -> Result<(u64, bool), i32> {
+        sib_d_shared_create(sh, rt)
+    } // live
+    fn open_shared_resource(h: u64, _rt: u32, w: bool) -> win32_win32u_f.SharedResResolve {
+        sib_d_shared_resolve_inner(sh, h, if w { 2u32 } else { 1u32 }, true)
+    } // live
     fn claim_shared_resource(obj_id: u64, writer: bool) -> Option<u32> { sib_d_shared_claim(sh, obj_id, writer) } // live
     fn release_shared_resource_lease(obj_id: u64, writer: bool, rollback: bool, prev_reader: u32) {
         sib_d_shared_rel_lease(sh, obj_id, writer, rollback, prev_reader)
     } // live
     fn release_shared_resource_obj(obj_id: u64) { sib_d_shared_dec_ref(sh, obj_id) } // live
-    fn export_shared_resource(_oid: u64, _acc: u32) -> Result<u64, i32> { .Err(WB_ST_NOT_SUPPORTED) } // fallback
-    fn set_shared_trigger_time(_oid: u64, _ht: bool, _t: i64) {} // fallback
+    fn export_shared_resource(oid: u64, acc: u32) -> Result<u64, i32> {
+        sib_d_shared_export(sh, oid, acc)
+    } // live
+    fn set_shared_trigger_time(oid: u64, ht: bool, t: i64) {
+        let tid = sib_d_shared_trigger_id(sh, oid)
+        if tid != 0u64 { wb_kmt_set_trigger_time(tid, ht, t) }
+    } // live
 }

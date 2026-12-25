@@ -65,7 +65,10 @@ priv layer WaveWin32T3Gfx3Host: win32_t3_gfx_3.Win32T3Gfx3Host needs {
 
     fn allocation_generation(_addr: u64) -> Option<u64> { .None }
 
-    fn write_guest_io_generation(_addr: u64, _data: [u8], _expected_gen: Option<u64>) -> bool { false }
+    fn write_guest_io_generation(addr: u64, data: [u8], expected_gen: Option<u64>) -> bool {
+        if expected_gen.is_some() { return false }
+        wh_write_guest(addr, data)
+    }
 
     fn local_alloc_zero(bytes: u64) -> u64 {
         wh_local_alloc(0x40u32, bytes) // LPTR = LMEM_FIXED | LMEM_ZEROINIT
@@ -120,8 +123,11 @@ priv layer WaveWin32T3Gfx3Host: win32_t3_gfx_3.Win32T3Gfx3Host needs {
         wh_mono_ns() / 100u64
     }
 
-    fn primary_refresh_rational() -> (u32, u32) { (60u32, 1u32) }
-    fn adapter_luid() -> u64 { 0u64 }
+    fn primary_refresh_rational() -> (u32, u32) {
+        let r = wh_kmt_primary_refresh()
+        (r.0, r.1)
+    }
+    fn adapter_luid() -> u64 { wh_kmt_adapter_luid() }
 
     fn has_guest_dispatcher() -> bool {
         wh_can_invoke_guest()
@@ -244,26 +250,83 @@ priv layer WaveWin32T3Gfx3Host: win32_t3_gfx_3.Win32T3Gfx3Host needs {
     fn dcomp_create_shared_visual(_device_va: u64, _thumb_handle: u64) -> win32_t3_gfx_3.HostSharedVisualResult {
         .Unavailable
     }
-    fn dcomp_shared_visual_live(_visual_id: u64) -> bool { false }
+    fn dcomp_shared_visual_live(visual_id: u64) -> bool {
+        if visual_id == 0u64 { return false }
+        let saved = wh_last_err()
+        defer wh_set_last_err(saved)
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_GPU_KMT_OP)
+        req.subop = 31u64
+        req.a0 = 4u64
+        req.a1 = visual_id
+        let rep = port_wave_abi.WaveHostRep.zero()
+        port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK
+    }
     fn dcomp_shared_visual_placement(_visual_id: u64, _thumb_handle: u64) -> Option<win32_t3_gfx_3.SharedPlacement> {
         .None
     }
-    fn dcomp_release_shared_visual(_visual_id: u64, _visual_com_va: u64) {}
-    fn dcomp_clock_trigger_create(_has_time: bool, _time_qpc: i64) -> win32_t3_gfx_3.HostTriggerResult {
-        .Unavailable
+    fn dcomp_release_shared_visual(visual_id: u64, visual_com_va: u64) {
+        if visual_id != 0u64 {
+            let saved = wh_last_err()
+            let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_GPU_KMT_OP)
+            req.subop = 31u64
+            req.a0 = 1u64
+            req.a1 = visual_id
+            let rep = port_wave_abi.WaveHostRep.zero()
+            let _ = port_wave_abi.host_call(mut req, mut rep)
+            wh_set_last_err(saved)
+        }
+        if visual_com_va > 0xFFFFu64 {
+            let empty: [u64; 0] = []
+            let _ = wh_com_call_slot(visual_com_va, 2u64, empty)
+        }
     }
-    fn dcomp_clock_trigger_set_time(_trigger_id: u64, _has_time: bool, _time_qpc: i64) {}
-    fn dcomp_clock_trigger_export_handle(_trigger_id: u64) -> Option<u64> { .None }
-    fn dcomp_clock_trigger_release(_trigger_id: u64) {}
+    fn dcomp_clock_trigger_create(has_time: bool, time_qpc: i64) -> win32_t3_gfx_3.HostTriggerResult {
+        let .Some(tid) = wh_alloc_luid() else { return .OutOfMemory }
+        let fl = if has_time { 1u64 } else { 0u64 }
+        if !wh_shared_reg(WH_SHK_CLOCK_TRIGGER_STATE, tid, time_qpc.cast_unsigned(), fl) {
+            return .Unavailable
+        }
+        .Ok(tid)
+    }
+    fn dcomp_clock_trigger_set_time(trigger_id: u64, has_time: bool, time_qpc: i64) {
+        if trigger_id == 0u64 { return }
+        if wh_shared_lookup(WH_SHK_CLOCK_TRIGGER_STATE, trigger_id).is_some() {
+            let fl = if has_time { 1u64 } else { 0u64 }
+            let _ = wh_shared_reg(WH_SHK_CLOCK_TRIGGER_STATE, trigger_id, time_qpc.cast_unsigned(), fl)
+        }
+    }
+    fn dcomp_clock_trigger_export_handle(trigger_id: u64) -> Option<u64> {
+        if trigger_id == 0u64 { return .None }
+        if wh_shared_lookup(WH_SHK_CLOCK_TRIGGER_STATE, trigger_id).is_none() { return .None }
+        let ea: [u64; 4] = [0u64, 1u64, 0u64, 0u64]
+        let ev_h = wh_fwd(port_wave_abi.WAVE_OP_EVENT_CREATE_OPEN, 2u64, ea) ?? 0u64
+        if ev_h == 0u64 { return .None }
+        let .Some(oid) = gfx1_event_oid(ev_h) else {
+            wh_close_handle(ev_h)
+            return .None
+        }
+        if !wh_shared_reg(WH_SHK_SHARED_TRIGGER_ID, oid, trigger_id, 0u64) {
+            wh_close_handle(ev_h)
+            return .None
+        }
+        .Some(ev_h)
+    }
+    fn dcomp_clock_trigger_release(trigger_id: u64) {
+        if trigger_id != 0u64 { wh_shared_remove(WH_SHK_CLOCK_TRIGGER_STATE, trigger_id) }
+    }
 
     fn win32u_is_contact_hidden(_pointer_id: u32) -> bool { false }
     fn win32u_transform_point(pt: win32_t3_gfx_3.Point, _src_ctx: i64, _dst_ctx: i64, _hmon: u64) -> win32_t3_gfx_3.Point {
         pt
     }
     fn win32u_set_window_composition_transition(
-        _hwnd: u64, _target: u32, _a: u64, _b: u64, _c: u64, _d: u64, _e: u64,
+        hwnd: u64, target: u32, a: u64, b: u64, c: u64, d: u64, e: u64,
     ) -> win32_t3_gfx_3.HostBoolResult {
-        .Unavailable
+        let args: [u64; 7] = [hwnd, target.to_u64(), a, b, c, d, e]
+        match wh_peer_call_other(GFX3_SELF_SLOT, "win32u.dll", "NtUserSetWindowCompositionTransition", args, false) {
+            .Some(r) => .Ok(lo_i32(r) != 0i32)
+            .None => .Unavailable
+        }
     }
     fn win32u_compose_window(_hwnd: u64, _dest_dc: u64) -> bool { true }
     fn win32u_visual_lease_active(_lease_id: u64) -> bool { false }
@@ -350,7 +413,7 @@ priv layer WaveWin32T3Gfx3Host: win32_t3_gfx_3.Win32T3Gfx3Host needs {
         wh_call_dll("user32.dll", "GetShellWindow", empty) ?? 0u64
     }
 
-    fn top_level_windows() -> Vec<u64> { Vec.new() }
+    fn top_level_windows() -> Vec<u64> { wh_top_level_windows() }
 
     fn call_window_proc_a(prev: u64, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 {
         let a: [u64; 5] = [prev, hwnd, msg.to_u64(), wp, lp.cast_unsigned()]
@@ -560,7 +623,15 @@ priv layer WaveWin32T3Gfx3Host: win32_t3_gfx_3.Win32T3Gfx3Host needs {
         })
     }
 
-    fn get_pointer_pen_barrel(_pointer_id: u32) -> bool { false }
+    fn get_pointer_pen_barrel(pointer_id: u32) -> bool {
+        let saved = wh_last_err()
+        defer wh_set_last_err(saved)
+        let .Some(sc) = wh_scratch_alloc(128u64) else { return false }
+        defer wh_scratch_free(sc)
+        let a: [u64; 2] = [pointer_id.to_u64(), sc.addr]
+        if (wh_call_dll("user32.dll", "GetPointerPenInfo", a) ?? 0u64) == 0u64 { return false }
+        (port_guest_mem.GuestMemSys.rd_u32(sc.addr + 0x60u64) & 1u32) != 0u32
+    }
 
     fn gdi_flush() {
         let empty: [u64; 0] = []
@@ -650,8 +721,8 @@ priv layer WaveWin32T3Gfx3Host: win32_t3_gfx_3.Win32T3Gfx3Host needs {
         (wh_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 1u64, a) ?? 0u64) != 0u64
     }
 
-    fn gdi_fill_solid_bgra(_dc: u64, _w: i32, _h: i32, _b: u8, _g: u8, _r: u8, _a: u8) -> bool {
-        false
+    fn gdi_fill_solid_bgra(dc: u64, w: i32, h: i32, b: u8, g: u8, r: u8, a: u8) -> bool {
+        wh_gdi_fill_solid_bgra(dc, w, h, b, g, r, a)
     }
 
     fn gdi_alpha_blend(
@@ -665,8 +736,8 @@ priv layer WaveWin32T3Gfx3Host: win32_t3_gfx_3.Win32T3Gfx3Host needs {
         (wh_fwd(port_wave_abi.WAVE_OP_GDI32_BLT_OP, 4u64, a) ?? 0u64) != 0u64
     }
 
-    fn gdi_draw_bgra(_dc: u64, _target: win32_t3_gfx_3.Rect, _w: i32, _h: i32, _bgra: [u8], _opacity: u8) -> bool {
-        false
+    fn gdi_draw_bgra(dc: u64, target: win32_t3_gfx_3.Rect, w: i32, h: i32, bgra: [u8], opacity: u8) -> bool {
+        wh_gdi_draw_bgra(dc, target, w, h, bgra, opacity)
     }
 
     fn gdi_save_dc(dc: u64) -> i32 {

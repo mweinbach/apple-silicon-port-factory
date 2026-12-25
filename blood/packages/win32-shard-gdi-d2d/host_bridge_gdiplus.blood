@@ -22,10 +22,13 @@ priv fn gpcore_win32_to_status(err: u32) -> u32 {
     }
 }
 
-priv layer WaveGdiplusCoreHost: win32_gdiplus_core.GdiplusCoreHost needs {
+priv layer WaveGdiplusCoreHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_gdiplus_core.GdiplusCoreHost needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    defer port_wave_abi.shared_table_release(move sh)
     fn is_initialized() -> bool { gd_gdip_is_init(GPCORE_SELF_SLOT) }
     fn check_guest_range(addr: u64, len: u64, write: bool) -> Option<bool> { .Some(gd_probe(addr, len, write)) }
     fn heap_alloc_size(ptr: u64) -> Option<u64> { gd_heap_size(ptr) }
@@ -103,7 +106,32 @@ priv layer WaveGdiplusCoreHost: win32_gdiplus_core.GdiplusCoreHost needs {
 
     fn graphics_get_state(_graphics: u64) -> Option<win32_gdiplus_core.HostGraphicsSnapshot> { .None }
     fn graphics_set_state(_graphics: u64, _state: win32_gdiplus_core.GraphicsState) -> u32 { win32_gdiplus_core.STATUS_INVALID_PARAMETER }
-    fn graphics_set_clip(_graphics: u64, _clip: Option<Vec<win32_gdiplus_core.GdiRect>>) -> u32 { win32_gdiplus_core.STATUS_INVALID_PARAMETER }
+    fn graphics_set_clip(graphics: u64, clip: Option<Vec<win32_gdiplus_core.GdiRect>>) -> u32 {
+        if graphics == 0u64 { return win32_gdiplus_core.STATUS_INVALID_PARAMETER }
+        let mapped: Option<Vec<win32_gdiplus_c.GdiRect>> = match clip {
+            .Some(rs) => {
+                let out: Vec<win32_gdiplus_c.GdiRect> = Vec.with_capacity(rs.len())
+                for i in 0u64..rs.len() {
+                    out.push(win32_gdiplus_c.GdiRect {
+                        left: rs[i].left, top: rs[i].top, right: rs[i].right, bottom: rs[i].bottom,
+                    })
+                }
+                .Some(move out)
+            }
+            .None => .None
+        }
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_gdiplus_c.GdiplusCState.new()) }
+                    win32_gdiplus_c.graphics_set_clip_override(mut value[0u64], graphics, std.mem.replace(mut mapped, .None))
+                    tbl.release<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C, move lease, move value)
+                    win32_gdiplus_core.STATUS_OK
+                }
+                .Invalid | .Reentrant | .Contended => win32_gdiplus_core.STATUS_OBJECT_BUSY
+            }
+        }
+    }
 
     fn create_graphics_from_hdc(hdc: u64) -> win32_gdiplus_core.HostStatusHandle {
         let p: [u64; 1] = [hdc]
@@ -422,10 +450,18 @@ priv layer WaveGdiplusCoreHost: win32_gdiplus_core.GdiplusCoreHost needs {
     }
     fn file_close(file_id: u32) { gd_file_close(file_id.to_u64()) }
 
-    fn wic_decode_indexed(_is_png: bool, _bytes: [u8]) -> Option<win32_gdiplus_core.HostWicFrame> { .None }
-    fn wic_encode_image(_png: bool, _w: u32, _h: u32, _fmt: u32, _s: u32, _px: [u8], _pal: [u32], _xr: f64, _yr: f64) -> Option<Vec<u8>> { .None }
-    fn codec_encode_frames(_cid: u32, _frames: [win32_gdiplus_core.HostEncodingFrame], _sk: u32, _sq: f64, _st: u16) -> Option<Vec<u8>> { .None }
-    fn codec_decode_frame0(_bytes: [u8]) -> Option<win32_gdiplus_core.HostBgraBitmap> { .None }
+    fn wic_decode_indexed(is_png: bool, bytes: [u8]) -> Option<win32_gdiplus_core.HostWicFrame> {
+        gd_wic_decode_indexed(is_png, bytes)
+    }
+    fn wic_encode_image(png: bool, w: u32, h: u32, fmt: u32, s: u32, px: [u8], pal: [u32], xr: f64, yr: f64) -> Option<Vec<u8>> {
+        gd_wic_encode_image(png, w, h, fmt, s, px, pal, xr, yr)
+    }
+    fn codec_encode_frames(cid: u32, frames: [win32_gdiplus_core.HostEncodingFrame], _sk: u32, _sq: f64, _st: u16) -> Option<Vec<u8>> {
+        gd_codec_encode_frames(cid, frames)
+    }
+    fn codec_decode_frame0(bytes: [u8]) -> Option<win32_gdiplus_core.HostBgraBitmap> {
+        gd_codec_decode_frame0(bytes)
+    }
     fn props_postencode(_cid: u32, _frames: [win32_gdiplus_core.HostEncodingFrame], move _bytes: Vec<u8>) -> win32_gdiplus_core.HostBytesResult { .Err(win32_gdiplus_core.STATUS_NOT_IMPLEMENTED) }
     fn props_postencode_png(move _bytes: Vec<u8>, _props: win32_gdiplus_core.ImagePropsSummary, _hist: Option<Vec<u32>>) -> win32_gdiplus_core.HostBytesResult { .Err(win32_gdiplus_core.STATUS_NOT_IMPLEMENTED) }
     fn props_postencode_gif(move _bytes: Vec<u8>, _props: win32_gdiplus_core.ImagePropsSummary) -> win32_gdiplus_core.HostBytesResult { .Err(win32_gdiplus_core.STATUS_NOT_IMPLEMENTED) }

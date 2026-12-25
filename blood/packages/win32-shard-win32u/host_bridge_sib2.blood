@@ -1,0 +1,555 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Additional deadlock-safe in-shard sibling-slot helpers for
+/// `win32_shard_win32u` (kept separate from `host_bridge_sib.blood` to stay
+/// well under the 1,500-LOC file cap).
+///
+/// The layer `provide` DAG is strictly acyclic (`GdiA -> Core -> B -> C -> {}`); every
+/// `provide` sits outside `sh.with { ... }`, and all other helpers are
+/// completely hostless.
+namespace win32_shard_win32u
+
+priv fn sib_gdi_a_replace_rgn(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hrgn: u64,
+    rgn: win32_win32u_b.RegionData,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if hrgn == 0u64 { return 0i32 }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let res: i32 = if !value.is_empty() && value[0u64].regions.remove(hrgn) is .Some(old) {
+                    let rs: Vec<win32_gdi32_a.GdiRect> = Vec.with_capacity(rgn.rects.len())
+                    for i in 0u64..rgn.rects.len() {
+                        let r = rgn.rects[i]
+                        rs.push(win32_gdi32_a.GdiRect { left: r.left, top: r.top, right: r.right, bottom: r.bottom })
+                    }
+                    let n = rs.len()
+                    let e = rgn.extents
+                    value[0u64].regions.insert(hrgn, win32_gdi32_a.RegionObj {
+                        data: win32_gdi32_a.RegionData {
+                            rects: move rs
+                            extents: win32_gdi32_a.GdiRect { left: e.left, top: e.top, right: e.right, bottom: e.bottom }
+                        }
+                        attr_va: old.attr_va
+                        attr_len: old.attr_len
+                    })
+                    if n == 0u64 { 1i32 } else if n == 1u64 { 2i32 } else { 3i32 }
+                } else {
+                    0i32
+                }
+                tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                res
+            }
+            .Invalid | .Reentrant | .Contended => 0i32
+        }
+    }
+}
+
+priv fn sib_b_dupl_close_adapter(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    luid: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    provide { WaveWin32uBHost(sh.share()) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, WB_SIB_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    if !value.is_empty() { win32_win32u_b.dupl_close_adapter(mut value[0u64], luid) }
+                    tbl.release<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, move lease, move value)
+                }
+                .Invalid | .Reentrant | .Contended => {}
+            }
+        }
+    }
+}
+
+priv fn sib_b_kmt_gamma_for_dc(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    source: u32,
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    provide { WaveWin32uBHost(sh.share()) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, WB_SIB_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    let res: Option<Vec<u16>> = if !value.is_empty() { win32_win32u_b.kmt_gamma_for_dc(value[0u64], source) } else { .None }
+                    tbl.release<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, move lease, move value)
+                    move res
+                }
+                .Invalid | .Reentrant | .Contended => .None
+            }
+        }
+    }
+}
+
+priv fn sib_c_km_open(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    sid: u64,
+    out_va: u64,
+    size: u64,
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    provide { WaveWin32uCHost(sh.share()) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_win32u_c.Win32uCState>>(SLOT_WIN32U_C, WB_SIB_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    let r = if !value.is_empty() {
+                        win32_win32u_c.km_nt_share_open(mut value[0u64], wb_u32(sid), out_va, size)
+                    } else {
+                        .Err(WB_ST_INVALID_PARAM)
+                    }
+                    tbl.release<Vec<win32_win32u_c.Win32uCState>>(SLOT_WIN32U_C, move lease, move value)
+                    r
+                }
+                .Invalid | .Reentrant | .Contended => .Err(WB_ST_INVALID_PARAM)
+            }
+        }
+    }
+}
+
+priv fn sib_c_filter_cleanup(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>) needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_c.Win32uCState>>(SLOT_WIN32U_C, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                if !value.is_empty() { win32_win32u_c.filter_cleanup(mut value[0u64]) }
+                tbl.release<Vec<win32_win32u_c.Win32uCState>>(SLOT_WIN32U_C, move lease, move value)
+            }
+            .Invalid | .Reentrant | .Contended => {}
+        }
+    }
+}
+
+priv fn sib_c_shell_clear_fallback(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>) needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_c.Win32uCState>>(SLOT_WIN32U_C, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                if !value.is_empty() { win32_win32u_c.shell_clear_fallback(mut value[0u64]) }
+                tbl.release<Vec<win32_win32u_c.Win32uCState>>(SLOT_WIN32U_C, move lease, move value)
+            }
+            .Invalid | .Reentrant | .Contended => {}
+        }
+    }
+}
+
+priv fn sib_c_bind_has_active(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, sid: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_c.Win32uCState>>(SLOT_WIN32U_C, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = !value.is_empty() && win32_win32u_c.bind_has_active(value[0u64], sid)
+                tbl.release<Vec<win32_win32u_c.Win32uCState>>(SLOT_WIN32U_C, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => false
+        }
+    }
+}
+
+priv fn sib_c_bind_unbind_inactive(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, sid: u64) needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_c.Win32uCState>>(SLOT_WIN32U_C, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                if !value.is_empty() { win32_win32u_c.bind_unbind_inactive_by_id(mut value[0u64], sid) }
+                tbl.release<Vec<win32_win32u_c.Win32uCState>>(SLOT_WIN32U_C, move lease, move value)
+            }
+            .Invalid | .Reentrant | .Contended => {}
+        }
+    }
+}
+
+priv fn sib_d_delete_path(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, pv: u64) needs {
+    port_guest_mem.GuestMemSys,
+} {
+    if pv == 0u64 { return }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                if !value.is_empty() { let _ = value[0u64].paths.remove(pv) }
+                tbl.release<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, move lease, move value)
+            }
+            .Invalid | .Reentrant | .Contended => {}
+        }
+    }
+}
+
+priv fn sib_d_cursor_suppressed(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>) -> bool needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = if !value.is_empty() {
+                    let s = value[0u64].cursor_suppression_state
+                    s == 1u8 || s == 2u8 || s == 3u8
+                } else {
+                    false
+                }
+                tbl.release<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => false
+        }
+    }
+}
+
+priv fn sib_d_cleanup_empty_groups(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>) needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                if !value.is_empty() { win32_win32u_d.cleanup_empty_groups(mut value[0u64]) }
+                tbl.release<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, move lease, move value)
+            }
+            .Invalid | .Reentrant | .Contended => {}
+        }
+    }
+}
+
+priv fn sib_d_set_grouping(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, enabled: bool) needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                if !value.is_empty() {
+                    if enabled { win32_win32u_d.initialize_window_grouping(mut value[0u64]) }
+                    else { win32_win32u_d.uninitialize_window_grouping(mut value[0u64]) }
+                }
+                tbl.release<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, move lease, move value)
+            }
+            .Invalid | .Reentrant | .Contended => {}
+        }
+    }
+}
+
+priv fn sib_iam_window_destroyed(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, hwnd: u64) needs {
+    port_guest_mem.GuestMemSys,
+} {
+    if hwnd == 0u64 { return }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_c.Win32uCState>>(SLOT_WIN32U_C, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                if !value.is_empty() { win32_win32u_c.on_window_destroyed(mut value[0u64], hwnd) }
+                tbl.release<Vec<win32_win32u_c.Win32uCState>>(SLOT_WIN32U_C, move lease, move value)
+            }
+            .Invalid | .Reentrant | .Contended => {}
+        }
+    }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                if !value.is_empty() {
+                    win32_win32u_d.groups_on_window_destroyed(mut value[0u64], hwnd)
+                    win32_win32u_d.delegate_on_window_destroyed(mut value[0u64], hwnd)
+                }
+                tbl.release<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, move lease, move value)
+            }
+            .Invalid | .Reentrant | .Contended => {}
+        }
+    }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_core.Win32uCoreState>>(SLOT_WIN32U_CORE, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                if !value.is_empty() { win32_win32u_core.dial_on_window_destroyed(mut value[0u64], hwnd) }
+                tbl.release<Vec<win32_win32u_core.Win32uCoreState>>(SLOT_WIN32U_CORE, move lease, move value)
+            }
+            .Invalid | .Reentrant | .Contended => {}
+        }
+    }
+}
+
+priv fn sib_e_ink_pen_hidden(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>) -> bool needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_e.Win32uEState>>(SLOT_WIN32U_E, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = !value.is_empty() && win32_win32u_e.is_pen_cursor_force_hidden(value[0u64])
+                tbl.release<Vec<win32_win32u_e.Win32uEState>>(SLOT_WIN32U_E, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hostless `Win32uDState.shared_*` bridge for `WaveWin32uFHost`
+// ---------------------------------------------------------------------------
+
+priv fn sib_d_shared_resolve_inner(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    handle: u64,
+    req_access: u32,
+    add_ref: bool,
+) -> win32_win32u_f.SharedResResolve needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let ext = wb_kmt_resolve_ext_shared(handle)
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                if value.is_empty() { value.push(win32_win32u_d.Win32uDState.new()) }
+                let out: win32_win32u_f.SharedResResolve = if value[0u64].shared_handles.lookup(handle) is .Some(gr) {
+                    if (gr.access & req_access) != req_access {
+                        .ErrStatus(WB_ST_ACCESS_DENIED)
+                    } else if value[0u64].shared_objs.remove(gr.obj_id) is .Some(obj) {
+                        let o = obj
+                        if add_ref { o.extra_refs += 1u32 }
+                        let rt = o.resource_type
+                        let ht = o.trigger_id != 0u64
+                        value[0u64].shared_objs.insert(gr.obj_id, o)
+                        .Ok { obj_id: gr.obj_id, resource_type: rt, source_access: gr.access, has_trigger: ht }
+                    } else {
+                        .ErrStatus(WB_ST_INVALID_HANDLE)
+                    }
+                } else {
+                    match ext {
+                        .Trigger(tid) => {
+                            let existing = value[0u64].trigger_bridges.lookup(tid) ?? 0u64
+                            if existing != 0u64 && value[0u64].shared_objs.remove(existing) is .Some(obj) {
+                                let o = obj
+                                if add_ref { o.extra_refs += 1u32 }
+                                value[0u64].shared_objs.insert(existing, o)
+                                .Ok { obj_id: existing, resource_type: WB_MIL_RES_TRIGGER, source_access: 3u32, has_trigger: true }
+                            } else if value[0u64].shared_objs.len() >= 16_384u64 {
+                                .ErrStatus(WB_ST_NO_MEMORY)
+                            } else {
+                                let nid = value[0u64].next_shared_obj_id
+                                value[0u64].next_shared_obj_id = nid + 1u64
+                                value[0u64].shared_objs.insert(nid, win32_win32u_d.SharedResourceObj {
+                                    id: nid, resource_type: WB_MIL_RES_TRIGGER,
+                                    handles: 0u32, grants: 0u32, extra_refs: if add_ref { 1u32 } else { 0u32 },
+                                    writer_claimed: true, read_state: 0u32, trigger_id: tid,
+                                })
+                                value[0u64].trigger_bridges.insert(tid, nid)
+                                .Ok { obj_id: nid, resource_type: WB_MIL_RES_TRIGGER, source_access: 3u32, has_trigger: true }
+                            }
+                        }
+                        .WrongType => .ErrStatus(-1073741788i32) // STATUS_OBJECT_TYPE_MISMATCH
+                        .InvalidHandle => .ErrStatus(WB_ST_INVALID_HANDLE)
+                    }
+                }
+                tbl.release<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, move lease, move value)
+                out
+            }
+            .Invalid | .Reentrant | .Contended => .ErrStatus(WB_ST_INVALID_HANDLE)
+        }
+    }
+}
+
+priv fn sib_d_shared_create(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    res_type: u32,
+) -> Result<(u64, bool), i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if res_type == 0u32 { return .Err(WB_ST_INVALID_PARAM) }
+    let supported = res_type == 0x13u32 || res_type == 0x5Cu32 || res_type == 0x80u32
+        || res_type == 0xB5u32 || res_type == 0xBBu32
+    if !supported { return .Err(WB_ST_NOT_SUPPORTED) }
+    let trig: u64 = if res_type == WB_MIL_RES_TRIGGER {
+        let t = wb_kmt_alloc_trigger_state()
+        if t == 0u64 { return .Err(WB_ST_NO_MEMORY) }
+        t
+    } else {
+        0u64
+    }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                if value.is_empty() { value.push(win32_win32u_d.Win32uDState.new()) }
+                let out: Result<(u64, bool), i32> = if value[0u64].shared_objs.len() >= 16_384u64 {
+                    .Err(WB_ST_NO_MEMORY)
+                } else {
+                    let nid = value[0u64].next_shared_obj_id
+                    value[0u64].next_shared_obj_id = nid + 1u64
+                    value[0u64].shared_objs.insert(nid, win32_win32u_d.SharedResourceObj {
+                        id: nid, resource_type: res_type, handles: 0u32, grants: 0u32,
+                        extra_refs: 0u32, writer_claimed: true, read_state: 0u32, trigger_id: trig,
+                    })
+                    if trig != 0u64 { value[0u64].trigger_bridges.insert(trig, nid) }
+                    .Ok((nid, trig != 0u64))
+                }
+                tbl.release<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, move lease, move value)
+                out
+            }
+            .Invalid | .Reentrant | .Contended => .Err(WB_ST_NOT_SUPPORTED)
+        }
+    }
+}
+
+priv fn sib_d_shared_export(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    obj_id: u64,
+    access: u32,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let h = wb_kmt_alloc_shared_res_handle(obj_id, access)
+    if h == 0u64 { return .Err(WB_ST_NO_MEMORY) }
+    let (ok, trig_id): (bool, u64) = sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let res: (bool, u64) = if !value.is_empty() && value[0u64].shared_objs.remove(obj_id) is .Some(obj) {
+                    let o = obj
+                    o.handles += 1u32
+                    o.grants += 1u32
+                    let tid = o.trigger_id
+                    value[0u64].shared_objs.insert(obj_id, o)
+                    value[0u64].shared_handles.insert(h, win32_win32u_d.SharedHandleGrant { obj_id, access })
+                    (true, tid)
+                } else {
+                    (false, 0u64)
+                }
+                tbl.release<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, move lease, move value)
+                res
+            }
+            .Invalid | .Reentrant | .Contended => (false, 0u64)
+        }
+    }
+    if !ok {
+        let _ = wb_close_handle(h)
+        return .Err(WB_ST_INVALID_HANDLE)
+    }
+    if trig_id != 0u64 && wb_event_oid(h) is .Some(oid) {
+        let _ = wb_shared_reg_le(WB_SHK_SHARED_TRIGGER_ID, oid, trig_id, 0u64)
+    }
+    .Ok(h)
+}
+
+priv fn sib_d_shared_trigger_id(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, obj_id: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let tid = if !value.is_empty() && value[0u64].shared_objs.get_view(obj_id) is .Some(o) {
+                    o.trigger_id
+                } else {
+                    0u64
+                }
+                tbl.release<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, move lease, move value)
+                tid
+            }
+            .Invalid | .Reentrant | .Contended => 0u64
+        }
+    }
+}
+
+priv fn wb_nt_kind_tag(k: win32_win32u_b.NtObjKind) -> u64 {
+    match k {
+        .Other => 0u64
+        .Event => 1u64
+        .CompositionInputSink => 2u64
+        .DxgkShared => 3u64
+        .DxgkBundle => 4u64
+        .DxgkDisplayManager => 5u64
+    }
+}
+
+priv fn wb_nt_tag_kind(tag: u64) -> win32_win32u_b.NtObjKind {
+    match tag {
+        1u64 => .Event
+        2u64 => .CompositionInputSink
+        3u64 => .DxgkShared
+        4u64 => .DxgkBundle
+        5u64 => .DxgkDisplayManager
+        _ => .Other
+    }
+}
+
+priv fn wb_nt_insert_obj(k: win32_win32u_b.NtObjKind, obj_id: u64, access: u32, is_grant: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let .Some((h, oid)) = wb_event_create_pair(true, false) else { return 0u64 }
+    let fl = (wb_nt_kind_tag(k) << 32u32) | (if is_grant { 1u64 << 40u32 } else { 0u64 }) | access.to_u64()
+    if !wb_shared_reg_le(WB_SHK_NT_OBJ, oid, obj_id, fl) {
+        let _ = wb_close_handle(h)
+        return 0u64
+    }
+    h
+}
+
+priv fn wb_nt_lookup_obj(h: u64) -> Option<win32_win32u_b.NtObjRef> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some(k) = wb_handle_kind(h) else { return .None }
+    if k == 2u64 {
+        let oid = wb_event_oid(h) ?? h
+        if wb_shared_lookup_le(WB_SHK_NT_OBJ, oid) is .Some((obj_id, fl)) {
+            let tag = (fl >> 32u32) & 0xFFu64
+            let grant = ((fl >> 40u32) & 1u64) != 0u64
+            return .Some(win32_win32u_b.NtObjRef { kind: wb_nt_tag_kind(tag), obj_id, access: wb_u32(fl), is_grant: grant })
+        }
+        return .Some(win32_win32u_b.NtObjRef { kind: .Event, obj_id: oid, access: 0x001F_0003u32 })
+    }
+    .Some(win32_win32u_b.NtObjRef { kind: .Other, obj_id: h, access: 0x001F_0003u32 })
+}
+
+priv fn wb_event_from_handle_reg(h: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let .Some(oid) = wb_event_oid(h) else { return .None }
+    if wb_shared_lookup_le(WB_SHK_EVENT_OBJ, oid) is .Some((eh, rc)) {
+        if rc < 0x8000_0000u64 {
+            let next = if rc == 0u64 { 2u64 } else { rc + 1u64 }
+            let _ = wb_shared_reg_le(WB_SHK_EVENT_OBJ, oid, eh, next)
+        }
+        return .Some(oid)
+    }
+    match wb_dup_handle_self(h) {
+        .Ok(dup) => {
+            let _ = wb_shared_reg_le(WB_SHK_EVENT_OBJ, oid, dup, 1u64)
+        }
+        .Err(_) => {
+            let _ = wb_shared_reg_le(WB_SHK_EVENT_OBJ, oid, h, 0x8000_0000u64)
+        }
+    }
+    .Some(oid)
+}
+
+priv fn wb_event_release_oid(oid: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let .Some((eh, rc)) = wb_shared_lookup_le(WB_SHK_EVENT_OBJ, oid) else { return }
+    if rc >= 0x8000_0000u64 {
+        wb_shared_remove_le(WB_SHK_EVENT_OBJ, oid)
+    } else if rc <= 1u64 {
+        wb_shared_remove_le(WB_SHK_EVENT_OBJ, oid)
+        let _ = wb_close_handle(eh)
+    } else {
+        let _ = wb_shared_reg_le(WB_SHK_EVENT_OBJ, oid, eh, rc - 1u64)
+    }
+}
+
+priv fn sib_core_open_adapter_from_gdi(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    desc_va: u64,
+) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    provide { WaveWin32uCoreHost(sh.share()) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_win32u_core.Win32uCoreState>>(SLOT_WIN32U_CORE, WB_SIB_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_win32u_core.Win32uCoreState.new()) }
+                    let res = win32_win32u_core.open_adapter_from_gdi_display_name(mut value[0u64], desc_va)
+                    tbl.release<Vec<win32_win32u_core.Win32uCoreState>>(SLOT_WIN32U_CORE, move lease, move value)
+                    res
+                }
+                .Invalid | .Reentrant | .Contended => win32_gdi32_a.NTSTATUS_UNSUCCESSFUL
+            }
+        }
+    }
+}

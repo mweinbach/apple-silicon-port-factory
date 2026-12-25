@@ -1,0 +1,680 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// `WaveHost` v2 codec (`0x1605`), KMT (`0x1601`), shared-handle (`0x1702`),
+/// security ACL (`0x1005`/`0x1006`), and in-shard GDI+/WIC helpers for
+/// `win32_shard_gdi_d2d`.
+namespace win32_shard_gdi_d2d
+
+/// Cross-shard shared-handle kind shared with `win32_shard_win32u`:
+/// maps `monitor_id: u64 -> h_device: u64` for exclusive VidPN mode owners.
+priv const GD_SHK_KMT_EXCL_OWNER: u64 = 0x5732_1001u64
+priv const GD_MAX_CODEC_IO: u64 = 16u64 * 1024u64 * 1024u64
+priv const GD_KEY_READ: u64 = 0x0002_0019u64
+priv const GD_KEY_GEN_RW: u64 = 0x0002_0019u64 | (0x0002_0006u64 << 32u32)
+priv const GD_KEY_GEN_XA: u64 = 0x0002_0019u64 | (0x000F_003Fu64 << 32u32)
+priv const GD_CUR_THREAD: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
+
+priv fn gd_call_buf_grow(
+    op: u32,
+    subop: u64,
+    a0: u64,
+    a1: u64,
+    flags: u16,
+    in_data: [u8],
+    init_cap: u64,
+    max_cap: u64,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> (i32, Vec<u8>) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let cap = std.num.clamp(init_cap, 16u64, max_cap)
+    for _ in 0u64..2u64 {
+        let buf = Vec.zeroed_u8(cap)
+        let req = port_wave_abi.WaveHostReq.for_op(op)
+        req.subop = subop
+        req.flags = flags
+        req.a0 = a0
+        req.a1 = a1
+        let rc = port_wave_abi.host_call_bufs(mut req, mut rep, in_data, mut buf.view_of_mut())
+        let need = rep.out_len.to_u64()
+        if rc == port_wave_abi.WAVE_HOST_OK {
+            if need <= buf.len() {
+                return (rc, buf.slice(0u64, need))
+            }
+            return (port_wave_abi.WAVE_HOST_INVALID_ARG, [])
+        }
+        if rc != port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL || need <= cap || need > max_cap {
+            return (rc, [])
+        }
+        cap = need
+    }
+    (port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL, [])
+}
+
+priv fn gd_shared_lookup(
+    kind: u64,
+    key: u64,
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let saved = gd_last_err()
+    defer gd_set_last_err(saved)
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_LOOKUP)
+    req.a0 = kind
+    req.a1 = key
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK {
+        .Some((rep.r0, rep.r1))
+    } else {
+        .None
+    }
+}
+
+priv fn gd_com_release(obj_va: u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if obj_va == 0u64 { return }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_CALL_GUEST_COM_SLOT)
+    req.a0 = obj_va
+    req.a1 = 2u64
+    req.nargs = 0u32
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let _ = port_wave_abi.host_call(mut req, mut rep)
+}
+
+// ---------------------------------------------------------------------------
+// WIC / GDI+ image codecs (`0x1605` + pure `win32_wic_ext`)
+// ---------------------------------------------------------------------------
+
+priv fn gd_is_default_dpi(xres: f64, yres: f64) -> bool {
+    let xok = xres <= 0.0f64 || xres == 96.0f64
+    let yok = yres <= 0.0f64 || yres == 96.0f64
+    xok && yok
+}
+
+priv fn gd_eff_dpi(v: f64) -> f64 {
+    if v > 0.0f64 { v } else { 96.0f64 }
+}
+
+priv fn gd_wic_fmt_to_guid(wic_fmt: u32) -> Option<port_bytes.Guid> {
+    match wic_fmt {
+        1u32 => .Some(win32_wic_ext.GUID_WICPIXELFORMAT1BPPINDEXED)
+        2u32 => .Some(win32_wic_ext.GUID_WICPIXELFORMAT4BPPINDEXED)
+        3u32 => .Some(win32_wic_ext.GUID_WICPIXELFORMAT8BPPINDEXED)
+        4u32 => .Some(win32_wic_ext.GUID_WICPIXELFORMAT16BPPBGR555)
+        5u32 => .Some(win32_wic_ext.GUID_WICPIXELFORMAT24BPPBGR)
+        6u32 => .Some(win32_wic_ext.GUID_WICPIXELFORMAT32BPPBGR)
+        7u32 => .Some(win32_wic_ext.GUID_WICPIXELFORMAT32BPPBGRA)
+        8u32 => .Some(win32_wic_ext.GUID_WICPIXELFORMAT48BPPRGB)
+        9u32 => .Some(win32_wic_ext.GUID_WICPIXELFORMAT64BPPRGBA)
+        _ => .None
+    }
+}
+
+priv fn gd_wic_1605_fmt_guid(fmt_id: u32) -> Option<port_bytes.Guid> {
+    match fmt_id {
+        0u32 => .Some(win32_wic_ext.GUID_WICPIXELFORMAT32BPPBGRA)
+        1u32 => .Some(win32_wic_ext.GUID_WICPIXELFORMAT32BPPRGBA)
+        2u32 => .Some(win32_wic_ext.GUID_WICPIXELFORMAT32BPPPBGRA)
+        3u32 => .Some(win32_wic_ext.GUID_WICPIXELFORMAT32BPPBGR)
+        4u32 => .Some(win32_wic_ext.GUID_WICPIXELFORMAT24BPPBGR)
+        5u32 => .Some(win32_wic_ext.GUID_WICPIXELFORMAT24BPPRGB)
+        6u32 => .Some(win32_wic_ext.GUID_WICPIXELFORMAT8BPPGRAY)
+        7u32 => .Some(win32_wic_ext.GUID_WICPIXELFORMAT8BPPALPHA)
+        _ => .None
+    }
+}
+
+priv fn gd_wic_1605_fmt_bpp(fmt_id: u32) -> u32 {
+    match fmt_id {
+        0u32 | 1u32 | 2u32 | 3u32 => 32u32
+        4u32 | 5u32 => 24u32
+        6u32 | 7u32 => 8u32
+        _ => 0u32
+    }
+}
+
+priv fn gd_1605_decode_auto(
+    bytes: [u8],
+) -> Option<(u32, u32, u32, u32, f64, f64, Vec<u8>)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if bytes.is_empty() || bytes.len() > GD_MAX_CODEC_IO { return .None }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let hint = std.num.clamp(bytes.len() * 4u64 + 64u64, 4096u64, 256u64 * 1024u64)
+    let (rc, raw) = gd_call_buf_grow(
+        port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP,
+        10u64,
+        0u64,
+        0u64,
+        0u16,
+        bytes,
+        hint,
+        GD_MAX_CODEC_IO,
+        mut rep,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK || raw.len() < 32u64 { return .None }
+    let v = raw.view_of()
+    let w = std.bytes.load_u32_le(v, 0u64)
+    let h = std.bytes.load_u32_le(v, 4u64)
+    let stride = std.bytes.load_u32_le(v, 8u64)
+    let fmt_id = std.bytes.load_u32_le(v, 12u64)
+    let dpi_x = std.f64.from_bits(std.bytes.load_u64_le(v, 16u64))
+    let dpi_y = std.f64.from_bits(std.bytes.load_u64_le(v, 24u64))
+    if w == 0u32 || h == 0u32 || stride == 0u32 { return .None }
+    let .Ok(need) = try std.u64.checked_mul(stride.to_u64(), h.to_u64()) else { return .None }
+    if 32u64 + need > raw.len() { return .None }
+    .Some((w, h, stride, fmt_id, dpi_x, dpi_y, raw.slice(32u64, 32u64 + need)))
+}
+
+priv fn gd_1605_encode(
+    subop: u64,
+    w: u32,
+    h: u32,
+    stride: u32,
+    src_fmt_id: u32,
+    pixels: [u8],
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if pixels.is_empty() || pixels.len() > GD_MAX_CODEC_IO { return .None }
+    let a0 = w.to_u64() | (h.to_u64() << 32u32)
+    let a1 = stride.to_u64() | (src_fmt_id.to_u64() << 32u32)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let hint = std.num.clamp(pixels.len() + 256u64, 4096u64, 256u64 * 1024u64)
+    let (rc, out) = gd_call_buf_grow(
+        port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP,
+        subop,
+        a0,
+        a1,
+        0u16,
+        pixels,
+        hint,
+        GD_MAX_CODEC_IO,
+        mut rep,
+    )
+    if rc == port_wave_abi.WAVE_HOST_OK && !out.is_empty() { .Some(move out) } else { .None }
+}
+
+priv fn gd_take_first_frame(mut img: win32_wic_ext.DecodedImage) -> Option<win32_wic_ext.DecodedFrame> {
+    if img.frames.is_empty() { return .None }
+    while img.frames.len() > 1u64 {
+        let _ = (try img.frames.pop()).is_ok()
+    }
+    (try img.frames.pop()).ok()
+}
+
+priv fn gd_convert_to_bgra(
+    src_guid: port_bytes.Guid,
+    src: [u8],
+    src_stride: u32,
+    src_pal: [u32],
+    w: u32,
+    h: u32,
+) -> Option<Vec<u8>> {
+    let .Ok(row) = try std.u64.checked_mul(w.to_u64(), 4u64) else { return .None }
+    let .Ok(total) = try std.u64.checked_mul(row, h.to_u64()) else { return .None }
+    if total == 0u64 || total > GD_MAX_CODEC_IO || row > GD_MAX_U32 { return .None }
+    let dst = Vec.zeroed_u8(total)
+    let empty_pal: [u32; 0] = []
+    let ok = (try win32_wic_ext.convert_buffer(
+        src_guid, src, src_stride, src_pal,
+        win32_wic_ext.GUID_WICPIXELFORMAT32BPPBGRA, mut dst.view_of_mut(), row.to_u32(), empty_pal,
+        w, h, 0.0f64,
+    )).is_ok()
+    if ok { .Some(move dst) } else { .None }
+}
+
+priv fn gd_codec_decode_frame0(
+    bytes: [u8],
+) -> Option<win32_gdiplus_core.HostBgraBitmap> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if gd_1605_decode_auto(bytes) is .Some((w, h, stride, fmt_id, _, _, px)) {
+        if fmt_id == 0u32 && stride.to_u64() == w.to_u64() * 4u64 {
+            return .Some(win32_gdiplus_core.HostBgraBitmap { width: w, height: h, bytes: move px })
+        }
+        if gd_wic_1605_fmt_guid(fmt_id) is .Some(sg) {
+            let empty_pal: [u32; 0] = []
+            if gd_convert_to_bgra(sg, px.view_of(), stride, empty_pal, w, h) is .Some(bgra) {
+                return .Some(win32_gdiplus_core.HostBgraBitmap { width: w, height: h, bytes: move bgra })
+            }
+        }
+    }
+    let container = win32_wic_ext.detect_container_format(bytes)?
+    let img = if container == win32_wic_ext.GUID_CONTAINERFORMATPNG {
+        (try win32_wic_ext.decode_png(bytes)).ok()?
+    } else if container == win32_wic_ext.GUID_CONTAINERFORMATBMP {
+        (try win32_wic_ext.decode_bmp(bytes)).ok()?
+    } else if container == win32_wic_ext.GUID_CONTAINERFORMATICO {
+        (try win32_wic_ext.decode_ico(bytes)).ok()?
+    } else if container == win32_wic_ext.GUID_CONTAINERFORMATDDS {
+        (try win32_wic_ext.decode_dds(bytes)).ok()?
+    } else {
+        return .None
+    }
+    let frame = gd_take_first_frame(mut img)?
+    let bgra = gd_convert_to_bgra(
+        frame.pixel_format, frame.pixels.view_of(), frame.stride, frame.palette.view_of(),
+        frame.width, frame.height,
+    )?
+    .Some(win32_gdiplus_core.HostBgraBitmap { width: frame.width, height: frame.height, bytes: move bgra })
+}
+
+priv fn gd_wic_decode_indexed(is_png: bool, bytes: [u8]) -> Option<win32_gdiplus_core.HostWicFrame> {
+    let img = if is_png {
+        (try win32_wic_ext.decode_png(bytes)).ok()?
+    } else {
+        (try win32_wic_ext.decode_bmp(bytes)).ok()?
+    }
+    let frame = gd_take_first_frame(mut img)?
+    if !(frame.bpp is 1u32 | 2u32 | 4u32 | 8u32) { return .None }
+    let pf = frame.pixel_format
+    let is_idx = pf == win32_wic_ext.GUID_WICPIXELFORMAT1BPPINDEXED
+        || pf == win32_wic_ext.GUID_WICPIXELFORMAT2BPPINDEXED
+        || pf == win32_wic_ext.GUID_WICPIXELFORMAT4BPPINDEXED
+        || pf == win32_wic_ext.GUID_WICPIXELFORMAT8BPPINDEXED
+        || pf == win32_wic_ext.GUID_WICPIXELFORMATBLACKWHITE
+    if !is_idx { return .None }
+    .Some(win32_gdiplus_core.HostWicFrame {
+        width: frame.width
+        height: frame.height
+        stride: frame.stride
+        bpp: frame.bpp
+        pixels: move frame.pixels
+        palette: move frame.palette
+        dpi_x: frame.dpi_x
+        dpi_y: frame.dpi_y
+    })
+}
+
+priv fn gd_wic_encode_image(
+    is_png: bool,
+    w: u32,
+    h: u32,
+    wic_fmt: u32,
+    stride: u32,
+    pixels: [u8],
+    palette: [u32],
+    xres: f64,
+    yres: f64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if is_png {
+        if palette.is_empty() && gd_is_default_dpi(xres, yres) {
+            let sf_opt: Option<u32> = match wic_fmt {
+                5u32 => .Some(4u32) // 24bpp BGR -> Bgr24
+                6u32 => .Some(3u32) // 32bpp BGR -> Bgr32
+                7u32 => .Some(0u32) // 32bpp BGRA -> Bgra32
+                _ => .None
+            }
+            if sf_opt is .Some(sf) {
+                if gd_1605_encode(8u64, w, h, stride, sf, pixels) is .Some(enc) {
+                    return .Some(move enc)
+                }
+            }
+        }
+        if wic_fmt == 6u32 {
+            // Convert 32bpp BGR -> 24bpp BGR (no alpha) so DPI is preserved.
+            let .Ok(row) = try std.u64.checked_mul(w.to_u64(), 3u64) else { return .None }
+            let .Ok(tot) = try std.u64.checked_mul(row, h.to_u64()) else { return .None }
+            if tot == 0u64 || tot > GD_MAX_CODEC_IO { return .None }
+            let dst = Vec.zeroed_u8(tot)
+            let empty_pal: [u32; 0] = []
+            if (try win32_wic_ext.convert_buffer(
+                win32_wic_ext.GUID_WICPIXELFORMAT32BPPBGR, pixels, stride, empty_pal,
+                win32_wic_ext.GUID_WICPIXELFORMAT24BPPBGR, mut dst.view_of_mut(), row.to_u32(), empty_pal,
+                w, h, 0.0f64,
+            )).is_ok() {
+                return (try win32_wic_ext.encode_png(
+                    w, h, win32_wic_ext.GUID_WICPIXELFORMAT24BPPBGR, row.to_u32(),
+                    dst.view_of(), empty_pal, gd_eff_dpi(xres), gd_eff_dpi(yres),
+                )).ok()
+            }
+            return .None
+        }
+        if wic_fmt == 4u32 {
+            let .Ok(row) = try std.u64.checked_mul(w.to_u64(), 3u64) else { return .None }
+            let .Ok(tot) = try std.u64.checked_mul(row, h.to_u64()) else { return .None }
+            if tot == 0u64 || tot > GD_MAX_CODEC_IO { return .None }
+            let dst = Vec.zeroed_u8(tot)
+            let empty_pal: [u32; 0] = []
+            if (try win32_wic_ext.convert_buffer(
+                win32_wic_ext.GUID_WICPIXELFORMAT16BPPBGR555, pixels, stride, empty_pal,
+                win32_wic_ext.GUID_WICPIXELFORMAT24BPPBGR, mut dst.view_of_mut(), row.to_u32(), empty_pal,
+                w, h, 0.0f64,
+            )).is_ok() {
+                return (try win32_wic_ext.encode_png(
+                    w, h, win32_wic_ext.GUID_WICPIXELFORMAT24BPPBGR, row.to_u32(),
+                    dst.view_of(), empty_pal, gd_eff_dpi(xres), gd_eff_dpi(yres),
+                )).ok()
+            }
+            return .None
+        }
+        let guid = gd_wic_fmt_to_guid(wic_fmt)?
+        return (try win32_wic_ext.encode_png(
+            w, h, guid, stride, pixels, palette, gd_eff_dpi(xres), gd_eff_dpi(yres),
+        )).ok()
+    }
+    let guid = gd_wic_fmt_to_guid(wic_fmt)?
+    if (try win32_wic_ext.encode_bmp(
+        w, h, guid, stride, pixels, palette, gd_eff_dpi(xres), gd_eff_dpi(yres),
+    )) is .Ok(enc) {
+        return .Some(move enc)
+    }
+    let sf_bmp: Option<u32> = match wic_fmt {
+        5u32 => .Some(4u32)
+        6u32 => .Some(3u32)
+        7u32 => .Some(0u32)
+        _ => .None
+    }
+    if palette.is_empty() && sf_bmp is .Some(sf) {
+        return gd_1605_encode(7u64, w, h, stride, sf, pixels)
+    }
+    .None
+}
+
+priv fn gd_codec_encode_frames(
+    codec_id: u32,
+    frames: [win32_gdiplus_core.HostEncodingFrame],
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if frames.len() != 1u64 { return .None }
+    let w = frames[0u64].width
+    let h = frames[0u64].height
+    let xr = frames[0u64].xres.to_f64()
+    let yr = frames[0u64].yres.to_f64()
+    let .Ok(row) = try std.u64.checked_mul(w.to_u64(), 4u64) else { return .None }
+    let .Ok(tot) = try std.u64.checked_mul(row, h.to_u64()) else { return .None }
+    if w == 0u32 || h == 0u32 || frames[0u64].rgba.len() < tot || row > GD_MAX_U32 { return .None }
+    let empty_pal: [u32; 0] = []
+    if codec_id == win32_gdiplus_core.CODEC_PNG {
+        if gd_is_default_dpi(xr, yr) {
+            if gd_1605_encode(8u64, w, h, row.to_u32(), 1u32, frames[0u64].rgba.view_of()) is .Some(enc) {
+                return .Some(move enc)
+            }
+        }
+        return (try win32_wic_ext.encode_png(
+            w, h, win32_wic_ext.GUID_WICPIXELFORMAT32BPPRGBA, row.to_u32(),
+            frames[0u64].rgba.view_of(), empty_pal, gd_eff_dpi(xr), gd_eff_dpi(yr),
+        )).ok()
+    }
+    if codec_id == win32_gdiplus_core.CODEC_BMP {
+        let bgra = gd_convert_to_bgra(
+            win32_wic_ext.GUID_WICPIXELFORMAT32BPPRGBA,
+            frames[0u64].rgba.view_of(), row.to_u32(), empty_pal, w, h,
+        )
+        if bgra is .Some(bpx) {
+            if (try win32_wic_ext.encode_bmp(
+                w, h, win32_wic_ext.GUID_WICPIXELFORMAT32BPPBGRA, row.to_u32(),
+                bpx.view_of(), empty_pal, gd_eff_dpi(xr), gd_eff_dpi(yr),
+            )) is .Ok(enc) {
+                return .Some(move enc)
+            }
+        }
+        return gd_1605_encode(7u64, w, h, row.to_u32(), 1u32, frames[0u64].rgba.view_of())
+    }
+    .None
+}
+
+priv fn gd_wic_decode_platform(
+    container: port_bytes.Guid,
+    data: [u8],
+) -> Option<win32_wic_ext.HostDecodedImage> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let clsid = if container == win32_wic_ext.GUID_CONTAINERFORMATBMP {
+        win32_wic_ext.CLSID_WICBMPDECODER
+    } else if container == win32_wic_ext.GUID_CONTAINERFORMATPNG {
+        win32_wic_ext.CLSID_WICPNGDECODER
+    } else {
+        return .None
+    }
+    let (w, h, stride, fmt_id, dpi_x, dpi_y, px) = gd_1605_decode_auto(data)?
+    let pfg = gd_wic_1605_fmt_guid(fmt_id)?
+    let bpp = gd_wic_1605_fmt_bpp(fmt_id)
+    let frames: Vec<win32_wic_ext.HostDecodedFrame> = []
+    frames.push(win32_wic_ext.HostDecodedFrame {
+        width: w
+        height: h
+        pixel_format: pfg
+        bpp
+        stride
+        dpi_x
+        dpi_y
+        pixels: move px
+        palette: []
+        icc_profile: .None
+    })
+    .Some(win32_wic_ext.HostDecodedImage { container_format: container, decoder_clsid: clsid, frames: move frames })
+}
+
+// ---------------------------------------------------------------------------
+// DIB decoding & stream loading for `WaveGdiplusBHost`
+// ---------------------------------------------------------------------------
+
+priv fn gd_prepare_dib_hdr(
+    info: [u8],
+    usage: u32,
+    hpal: u64,
+    mono_fg: u32,
+    mono_bg: u32,
+    is_mono: bool,
+) -> Vec<u8> needs { win32_gdiplus_core.GdiplusCoreHost } fails { win32_gdiplus_core.StatusErr } {
+    if is_mono {
+        if win32_gdiplus_core.dib_mono_header(info, usage, mono_fg, mono_bg)? is .Some(mh) {
+            return move mh
+        }
+    }
+    if usage == 1u32 || usage == 2u32 {
+        return win32_gdiplus_core.dib_palette_header(info, hpal, usage == 2u32)?
+    }
+    let cp = Vec.zeroed_u8(info.len())
+    for i in 0u64..info.len() { cp[i] = info[i] }
+    move cp
+}
+
+priv fn gd_image_decode_stream(
+    self_slot: u64,
+    bytes: [u8],
+) -> win32_gdiplus_b.HostHandleRes needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if bytes.is_empty() || bytes.len() > GD_MAX_SCRATCH {
+        return win32_gdiplus_b.HostHandleRes.default()
+    }
+    let .Some(hmem) = gd_global_alloc_opt(0x0002u32, bytes.len()) else {
+        return win32_gdiplus_b.HostHandleRes { status: 3u32, handle: 0u64 }
+    }
+    if hmem == 0u64 { return win32_gdiplus_b.HostHandleRes { status: 3u32, handle: 0u64 } }
+    let .Some(ptr) = gd_global_lock_opt(hmem) else {
+        let _ = gd_global_free(hmem)
+        return win32_gdiplus_b.HostHandleRes.default()
+    }
+    let wrote = ptr != 0u64 && gd_stage_bytes(ptr, bytes)
+    let _ = gd_global_unlock(hmem)
+    if !wrote {
+        let _ = gd_global_free(hmem)
+        return win32_gdiplus_b.HostHandleRes.default()
+    }
+    let .Some(sc) = gd_scratch_alloc(8u64) else {
+        let _ = gd_global_free(hmem)
+        return win32_gdiplus_b.HostHandleRes { status: 3u32, handle: 0u64 }
+    }
+    defer gd_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u64(sc.addr, 0u64)
+    let ca: [u64; 3] = [hmem, 1u64, sc.addr] // fDeleteOnRelease = TRUE
+    let hr_opt = gd_fwd(port_wave_abi.WAVE_OP_CO_MARSHAL_OP, 0u64, ca)
+    let stm = port_guest_mem.GuestMemSys.rd_u64(sc.addr)
+    if hr_opt is .None || gd_lo_i32(hr_opt ?? 1u64) < 0i32 || stm == 0u64 {
+        let _ = gd_global_free(hmem)
+        return win32_gdiplus_b.HostHandleRes.default()
+    }
+    defer gd_com_release(stm)
+    let p: [u64; 1] = [stm]
+    gpb_res(gd_gdip_out_handle(self_slot, "GdipLoadImageFromStream", p, 0u32, 0u64, 0u64, 0u64, 0u64))
+}
+
+// ---------------------------------------------------------------------------
+// KMT (`0x1601`) & MSCMS policy-key ACL (`0x1005`/`0x1006`)
+// ---------------------------------------------------------------------------
+
+priv fn gd_kmt_monitor_id_for_source(
+    vid_pn_source_id: u32,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let empty: [u8; 0] = []
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let (rc, raw) = gd_call_buf_grow(
+        port_wave_abi.WAVE_OP_GPU_KMT_OP,
+        1u64,
+        0u64,
+        0u64,
+        0u16,
+        empty,
+        512u64,
+        65536u64,
+        mut rep,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK || raw.len() < 4u64 { return .None }
+    let v = raw.view_of()
+    let n = std.bytes.load_u32_le(v, 0u64)
+    let off: u64 = 4u64
+    for _ in 0u32..n {
+        if off + 68u64 > v.len() { break }
+        let id = std.bytes.load_u32_le(v, off)
+        let nlen = std.bytes.load_u32_le(v, off + 64u64).to_u64()
+        if off + 68u64 + nlen > v.len() { break }
+        if id == vid_pn_source_id { return .Some(id) }
+        off += 68u64 + nlen
+    }
+    .None
+}
+
+priv fn gd_kmt_is_exclusive_owner(
+    monitor_id: u32,
+    h_device: u32,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if h_device == 0u32 { return false }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_GPU_KMT_OP)
+    req.subop = 10u64
+    req.a0 = monitor_id.to_u64()
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 {
+        return false
+    }
+    match gd_shared_lookup(GD_SHK_KMT_EXCL_OWNER, monitor_id.to_u64()) {
+        .Some((owner, _)) => owner == h_device.to_u64()
+        .None => false
+    }
+}
+
+priv fn gd_query_reg_sd(
+    hkey: u64,
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let cap: u64 = 256u64
+    for _ in 0u64..2u64 {
+        let .Some(sc) = gd_scratch_alloc(8u64 + cap) else { return .Err(8u32) }
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr, cap.to_u32())
+        let a: [u64; 4] = [hkey, 7u64, sc.addr + 8u64, sc.addr]
+        let r_opt = gd_call_dll("advapi32.dll", "RegGetKeySecurity", a)
+        let need = port_guest_mem.GuestMemSys.rd_u32(sc.addr).to_u64()
+        if r_opt is .Some(rv) {
+            let st = gd_lo32(rv)
+            if st == 0u32 && need >= 20u64 && need <= cap {
+                let out = Vec.zeroed_u8(need)
+                let ok = gd_read_guest(sc.addr + 8u64, mut out.view_of_mut())
+                gd_scratch_free(sc)
+                return if ok { .Ok(move out) } else { .Err(998u32) }
+            }
+            gd_scratch_free(sc)
+            if st == 122u32 && need > cap && need <= 65536u64 {
+                cap = need
+                continue
+            }
+            return .Err(if st != 0u32 { st } else { 1338u32 })
+        }
+        gd_scratch_free(sc)
+        break
+    }
+    let .Some(sc2) = gd_scratch_alloc(16u64) else { return .Err(8u32) }
+    defer gd_scratch_free(sc2)
+    port_guest_mem.GuestMemSys.wr_u64(sc2.addr, 0u64)
+    let ga: [u64; 8] = [hkey, 4u64, 7u64, 0u64, 0u64, 0u64, 0u64, sc2.addr]
+    let .Some(gr) = gd_fwd(port_wave_abi.WAVE_OP_SEC_DESCRIPTOR_OP, 20u64, ga) else {
+        return .Err(120u32)
+    }
+    let gst = gd_lo32(gr)
+    if gst != 0u32 { return .Err(gst) }
+    let psd = port_guest_mem.GuestMemSys.rd_u64(sc2.addr)
+    if psd == 0u64 { return .Err(1338u32) }
+    defer {
+        let fa: [u64; 1] = [psd]
+        let _ = gd_call_dll("kernel32.dll", "LocalFree", fa)
+    }
+    let la: [u64; 1] = [psd]
+    let len = gd_lo32(gd_fwd(port_wave_abi.WAVE_OP_SEC_DESCRIPTOR_OP, 2u64, la) ?? 0u64).to_u64()
+    if len < 20u64 || len > 65536u64 { return .Err(1338u32) }
+    let out = Vec.zeroed_u8(len)
+    if !gd_read_guest(psd, mut out.view_of_mut()) { return .Err(998u32) }
+    .Ok(move out)
+}
+
+priv fn gd_check_policy_key_read_acl(
+    hkey: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let saved = gd_last_err()
+    defer gd_set_last_err(saved)
+    let sd = match gd_query_reg_sd(hkey) {
+        .Ok(b) => move b
+        .Err(e) => return e
+    }
+    let htok: u64 = 0u64
+    let close_tok = false
+    if gd_scratch_alloc(16u64) is .Some(sc) {
+        port_guest_mem.GuestMemSys.wr_u64(sc.addr, 0u64)
+        let oa: [u64; 4] = [GD_CUR_THREAD, 8u64, 1u64, sc.addr] // TOKEN_QUERY, OpenAsSelf=TRUE
+        gd_set_last_err(0u32)
+        if gd_call_dll("advapi32.dll", "OpenThreadToken", oa) is .Some(ok) {
+            if ok != 0u64 {
+                htok = port_guest_mem.GuestMemSys.rd_u64(sc.addr)
+                close_tok = htok != 0u64
+                if close_tok {
+                    port_guest_mem.GuestMemSys.wr_u32(sc.addr, 0u32)
+                    port_guest_mem.GuestMemSys.wr_u32(sc.addr + 4u64, 0u32)
+                    let ia: [u64; 5] = [htok, 9u64, sc.addr, 4u64, sc.addr + 4u64]
+                    let iok = (gd_fwd(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 0u64, ia) ?? 0u64) != 0u64
+                    let imp = port_guest_mem.GuestMemSys.rd_u32(sc.addr)
+                    let rlen = port_guest_mem.GuestMemSys.rd_u32(sc.addr + 4u64)
+                    if !iok || rlen < 4u32 || imp == 0u32 {
+                        let ca: [u64; 1] = [htok]
+                        let _ = gd_fwd(port_wave_abi.WAVE_OP_HANDLE_CLOSE, 0u64, ca)
+                        gd_scratch_free(sc)
+                        return 5u32
+                    }
+                }
+            } else {
+                let err = gd_last_err()
+                if err == 1346u32 || err == 1347u32 {
+                    gd_scratch_free(sc)
+                    return 5u32
+                }
+                if err != 1008u32 && err != 0u32 {
+                    gd_scratch_free(sc)
+                    return err
+                }
+            }
+        }
+        gd_scratch_free(sc)
+    }
+    defer {
+        if close_tok && htok != 0u64 {
+            let ca: [u64; 1] = [htok]
+            let _ = gd_fwd(port_wave_abi.WAVE_OP_HANDLE_CLOSE, 0u64, ca)
+        }
+    }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SEC_ACCESS_CHECK)
+    req.subop = 11u64
+    req.a0 = htok
+    req.a1 = GD_KEY_READ
+    req.a2 = GD_KEY_GEN_RW
+    req.a3 = GD_KEY_GEN_XA
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    let rc = port_wave_abi.host_call_bufs(mut req, mut rep, sd.view_of(), mut empty)
+    if rc == port_wave_abi.WAVE_HOST_OK {
+        return if rep.r0 != 0u64 { 0u32 } else { 5u32 }
+    }
+    if rc == port_wave_abi.WAVE_HOST_INVALID_ARG { return 1338u32 }
+    if rc == port_wave_abi.WAVE_HOST_ACCESS_DENIED { return 5u32 }
+    120u32
+}

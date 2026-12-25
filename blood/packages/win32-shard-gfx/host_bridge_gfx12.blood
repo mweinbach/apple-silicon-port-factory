@@ -56,7 +56,7 @@ priv layer WaveGfx1Host: win32_t3_gfx_1.Gfx1Host needs {
         wh_cotask_free(addr)
     }
 
-    fn cotaskmem_extent(_addr: u64) -> Option<u64> { .None }
+    fn cotaskmem_extent(addr: u64) -> Option<u64> { wh_cotaskmem_extent(addr) }
 
     fn sys_alloc_string(units: [u16]) -> u64 {
         wh_sys_alloc_string(units)
@@ -214,8 +214,8 @@ priv layer WaveGfx1Host: win32_t3_gfx_1.Gfx1Host needs {
         }
     }
 
-    fn primary_refresh_hz() -> u32 { 60u32 }
-    fn adapter_luid() -> u64 { 0u64 }
+    fn primary_refresh_hz() -> u32 { wh_kmt_primary_refresh().2 }
+    fn adapter_luid() -> u64 { wh_kmt_adapter_luid() }
 
     fn dwm_enable_mmcss(enable: bool) -> i32 {
         let a: [u64; 1] = [if enable { 1u64 } else { 0u64 }]
@@ -225,7 +225,9 @@ priv layer WaveGfx1Host: win32_t3_gfx_1.Gfx1Host needs {
         }
     }
 
-    fn dwm_has_composition_clock() -> bool { false }
+    fn dwm_has_composition_clock() -> bool {
+        wh_shared_lookup(WH_SHK_COMP_CLOCK_ACTIVE, 0u64).is_some()
+    }
 
     fn nt_dcomp_create_shared_resource_handle(resource_type: u32, out_handle_va: u64) -> i32 {
         let a: [u64; 2] = [resource_type.to_u64(), out_handle_va]
@@ -236,8 +238,20 @@ priv layer WaveGfx1Host: win32_t3_gfx_1.Gfx1Host needs {
     }
 
     fn win32u_confirm_channel_batches(_frame_id: u64) {}
-    fn win32u_composition_surface_id(_handle: u64) -> Option<u64> { .None }
-    fn win32u_shared_trigger_id(_handle: u64) -> Option<u64> { .None }
+    fn win32u_composition_surface_id(handle: u64) -> Option<u64> {
+        let oid = gfx1_event_oid(handle)?
+        match wh_shared_lookup(WH_SHK_COMP_SURFACE_ID, oid) {
+            .Some(p) => .Some(p.0)
+            .None => .None
+        }
+    }
+    fn win32u_shared_trigger_id(handle: u64) -> Option<u64> {
+        let oid = gfx1_event_oid(handle)?
+        match wh_shared_lookup(WH_SHK_SHARED_TRIGGER_ID, oid) {
+            .Some(p) => .Some(p.0)
+            .None => .None
+        }
+    }
 
     fn handle_alloc_dcomp(kind: u32, obj_id: u64) -> Option<u64> {
         let ea: [u64; 4] = [0u64, 1u64, 0u64, 0u64]
@@ -535,7 +549,7 @@ priv layer WaveGfx2Host: win32_t3_gfx_2.Gfx2Host needs {
         wh_resolve_other(GFX2_SELF_SLOT, "opengl32.dll", name) ?? 0u64
     }
 
-    fn gl_get_state_f64(_pname: u32) -> Option<Vec<f64>> { .None }
+    fn gl_get_state_f64(pname: u32) -> Option<Vec<f64>> { wh_gl_get_state_f64(GFX2_SELF_SLOT, pname) }
 
     fn gl_begin(mode: u32) {
         let a: [u64; 1] = [mode.to_u64()]

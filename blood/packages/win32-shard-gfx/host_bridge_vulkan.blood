@@ -300,24 +300,44 @@ priv layer WaveVulkanComputeExtHost: win32_vulkan_compute_ext.VulkanComputeExtHo
 
     fn vk_sync_surface_layer(_surface: u64) {}
     fn vk_remember_swapchain(_device: u64, _swapchain: u64, _info_va: u64) {}
-    fn vk_private_data_create(_device: u64, _info_va: u64) -> Option<(i32, u64)> { .None }
-    fn vk_private_data_destroy(_device: u64, _slot: u64) -> bool { false }
+    fn vk_private_data_create(device: u64, info_va: u64) -> Option<(i32, u64)> {
+        let va = wh_resolve_other(VK_SELF_SLOT, VK_DLL, "vkCreatePrivateDataSlot")?
+        let .Some(sc) = wh_scratch_alloc(8u64) else { return .None }
+        defer wh_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u64(sc.addr, 0u64)
+        let a: [u64; 4] = [device, info_va, 0u64, sc.addr]
+        let r = wh_call_va(va, a)?
+        .Some((lo_i32(r), port_guest_mem.GuestMemSys.rd_u64(sc.addr)))
+    }
+    fn vk_private_data_destroy(device: u64, slot: u64) -> bool {
+        let .Some(va) = wh_resolve_other(VK_SELF_SLOT, VK_DLL, "vkDestroyPrivateDataSlot") else { return false }
+        let a: [u64; 3] = [device, slot, 0u64]
+        wh_call_va(va, a).is_some()
+    }
     fn vk_private_data_set(
-        _device: u64,
-        _obj_type: u32,
-        _obj_handle: u64,
-        _slot: u64,
-        _data: u64,
+        device: u64,
+        obj_type: u32,
+        obj_handle: u64,
+        slot: u64,
+        data: u64,
     ) -> Option<i32> {
-        .None
+        let va = wh_resolve_other(VK_SELF_SLOT, VK_DLL, "vkSetPrivateData")?
+        let a: [u64; 5] = [device, obj_type.to_u64(), obj_handle, slot, data]
+        .Some(lo_i32(wh_call_va(va, a)?))
     }
     fn vk_private_data_get(
-        _device: u64,
-        _obj_type: u32,
-        _obj_handle: u64,
-        _slot: u64,
+        device: u64,
+        obj_type: u32,
+        obj_handle: u64,
+        slot: u64,
     ) -> Option<u64> {
-        .None
+        let va = wh_resolve_other(VK_SELF_SLOT, VK_DLL, "vkGetPrivateData")?
+        let .Some(sc) = wh_scratch_alloc(8u64) else { return .None }
+        defer wh_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u64(sc.addr, 0u64)
+        let a: [u64; 5] = [device, obj_type.to_u64(), obj_handle, slot, sc.addr]
+        let _ = wh_call_va(va, a)?
+        .Some(port_guest_mem.GuestMemSys.rd_u64(sc.addr))
     }
 
     fn cl_native_available() -> bool { false }

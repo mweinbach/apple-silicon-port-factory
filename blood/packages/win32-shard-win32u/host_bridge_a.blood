@@ -35,32 +35,16 @@ priv layer WaveGdi32AHost(
     fn external_bitmap_write(hbm: u64, bits: [u8]) -> bool { wb_uga_bitmap_write(hbm, bits) } // live
     fn external_brush_info(hbr: u64) -> Option<win32_gdi32_a.HostBrushInfo> { wb_uga_brush_info(hbr) } // live
     fn external_pen_info(hpen: u64) -> Option<win32_gdi32_a.HostPenInfo> { wb_uga_pen_info(hpen) } // live
-    fn external_font_info(_hfont: u64) -> Option<win32_gdi32_a.HostFontInfo> { .None } // fallback
+    fn external_font_info(hfont: u64) -> Option<win32_gdi32_a.HostFontInfo> { wb_external_font_info(hfont) } // live
     fn forget_dc_pixel_format(_hdc: u64) {} // fallback
 
     fn display_metrics(source: Option<u32>) -> win32_gdi32_a.HostDisplayMetrics {
-        if source is .Some(s) && s != 0u32 {
-            return win32_gdi32_a.HostDisplayMetrics { exists: false }
-        }
-        let m = wb_display_metrics()
-        win32_gdi32_a.HostDisplayMetrics {
-            origin_x: m.ox
-            origin_y: m.oy
-            width: m.w
-            height: m.h
-            width_mm: m.w_mm
-            height_mm: m.h_mm
-            dpi: m.dpi
-            refresh_hz: m.hz
-        }
+        wb_kmt_display_metrics(source)
     } // live
     fn display_source_by_name(name: Option<str>) -> Option<u32> {
-        match name {
-            .None => .Some(0u32)
-            .Some(n) => if n == "\\\\.\\DISPLAY1" || n == "DISPLAY" { .Some(0u32) } else { .None }
-        }
-    } // fallback
-    fn display_topology_digest() -> u64 { 1u64 } // fallback
+        wb_kmt_source_by_name(name)
+    } // live
+    fn display_topology_digest() -> u64 { wb_kmt_digests().0 } // live
     fn window_rect(hwnd: u64) -> Option<win32_gdi32_a.GdiRect> {
         let .Some(r) = wb_window_rect(hwnd) else { return .None }
         .Some(win32_gdi32_a.GdiRect { left: r.l, top: r.t, right: r.r, bottom: r.b })
@@ -73,7 +57,7 @@ priv layer WaveGdi32AHost(
         let .Some(p) = wb_pt_xform(5u64, hwnd, 0i32, 0i32) else { return .None }
         .Some(win32_gdi32_a.GdiPoint { x: p.0, y: p.1 })
     } // live
-    fn window_shape_rects(_hwnd: u64) -> Option<Vec<win32_gdi32_a.GdiRect>> { .None } // fallback
+    fn window_shape_rects(hwnd: u64) -> Option<Vec<win32_gdi32_a.GdiRect>> { wb_window_shape_rects(hwnd) } // live
     fn window_from_dc(_hdc: u64) -> u64 { 0u64 } // fallback
     fn invalidate_rect(hwnd: u64, rect: Option<win32_gdi32_a.GdiRect>, erase: bool) -> bool {
         let r_opt: Option<WbRect> = if rect is .Some(r) {
@@ -97,7 +81,12 @@ priv layer WaveGdi32AHost(
     fn global_unlock(hmem: u64) { wb_global_unlock(hmem) } // live
 
     fn create_printer_dc(_d: str, _dev: str, _out: str, _dm: u64, _w: bool, _info: bool) -> u64 { 0u64 } // fallback
-    fn font_get_metrics_w(_hdc: u64, _hfont: u64, _out_tmw_va: u64) -> i32 { -1i32 } // fallback
+    fn font_get_metrics_w(hdc: u64, _hfont: u64, out_tmw_va: u64) -> i32 {
+        let .Some(r) = wb_peer_call(WB_PKG_GDI32_A, "gdi32.dll", "GetTextMetricsW", [hdc, out_tmw_va], false, false) else {
+            return -1i32
+        }
+        if wb_i32(r) != 0i32 { 1i32 } else { 0i32 }
+    } // live
     fn font_get_text_extent(
         hdc: u64, _hfont: u64, text_va: u64, count: i32, wide: bool, out_size_va: u64,
     ) -> i32 {
@@ -108,9 +97,19 @@ priv layer WaveGdi32AHost(
         ) else { return -1i32 }
         if wb_i32(r) != 0i32 { 1i32 } else { 0i32 }
     } // live
-    fn font_text_out(_hdc: u64, _x: i32, _y: i32, _t: u64, _c: i32, _w: bool) -> i32 { -1i32 } // fallback
-    fn font_add_mem_resource(_fv: u64, _sz: u32, _res: u64, _nf: u64) -> u64 { 0u64 } // fallback
-    fn font_remove_mem_resource(_handle: u64) -> bool { false } // fallback
+    fn font_text_out(hdc: u64, x: i32, y: i32, t: u64, c: i32, wide: bool) -> i32 {
+        let sym = if wide { "TextOutW" } else { "TextOutA" }
+        let .Some(r) = wb_peer_call(WB_PKG_GDI32_A, "gdi32.dll", sym, [hdc, wb_i32_u64(x), wb_i32_u64(y), t, wb_i32_u64(c)], false, false) else {
+            return -1i32
+        }
+        if wb_i32(r) != 0i32 { 1i32 } else { 0i32 }
+    } // live
+    fn font_add_mem_resource(fv: u64, sz: u32, res: u64, nf: u64) -> u64 {
+        wb_peer_call(WB_PKG_GDI32_A, "gdi32.dll", "AddFontMemResourceEx", [fv, sz.to_u64(), res, nf], false, false) ?? 0u64
+    } // live
+    fn font_remove_mem_resource(handle: u64) -> bool {
+        (wb_peer_call(WB_PKG_GDI32_A, "gdi32.dll", "RemoveFontMemResourceEx", [handle], false, false) ?? 0u64) != 0u64
+    } // live
     fn font_set_eudc_enabled(enable: bool) -> bool { sib_gdi_b_eudc_set(sh, enable) } // live
     fn font_release(_hfont: u64) {} // fallback
 
@@ -146,23 +145,26 @@ priv layer WaveGdi32AHost(
     ) -> bool { false } // fallback
 
     fn icm_enabled(hdc: u64) -> bool { sib_gdi_b_icm_enabled(sh, hdc) } // live
-    fn icm_translate_color(_hdc: u64, color: u32) -> u32 { color } // fallback
+    fn icm_translate_color(hdc: u64, color: u32) -> u32 { wb_icm_translate_color(hdc, color) } // live
     fn icm_correct_palette(
-        _hdc: u64, _hpal: u64, _entries: [u32], _first: u32, _count: u32,
-    ) -> Option<Vec<u32>> { .None } // fallback
+        hdc: u64, _hpal: u64, entries: [u32], first: u32, count: u32,
+    ) -> Option<Vec<u32>> { wb_icm_correct_palette(hdc, entries, first, count) } // live
 
-    fn adapter_population_digest() -> (u64, u64) { (0u64, 0u64) } // fallback
-    fn display_change_digest() -> u64 { 1u64 } // fallback
-    fn monitor_set_digest() -> u64 { 1u64 } // fallback
+    fn adapter_population_digest() -> (u64, u64) {
+        let d = wb_kmt_digests()
+        (d.1, d.0)
+    } // live
+    fn display_change_digest() -> u64 { wb_kmt_digests().2 } // live
+    fn monitor_set_digest() -> u64 { wb_kmt_digests().3 } // live
     fn dwm_composition_enabled() -> bool { wb_dwm_enabled() ?? false } // live
     fn dwm_ensure_composed_event(name: str, initial_signaled: bool) -> i32 {
         wb_dwm_ensure_event(name, initial_signaled)
     } // live
     fn dwm_signal_composed_event(name: str) { wb_dwm_signal_event(name) } // live
-    fn kmt_gamma_for_source(_source: u32) -> Option<Vec<u16>> { .None } // fallback
-    fn d3dkmt_open_adapter_from_gdi_display_name(_desc_va: u64) -> i32 {
-        win32_gdi32_a.NTSTATUS_UNSUCCESSFUL
-    } // fallback
+    fn kmt_gamma_for_source(source: u32) -> Option<Vec<u16>> { sib_b_kmt_gamma_for_dc(sh, source) } // live
+    fn d3dkmt_open_adapter_from_gdi_display_name(desc_va: u64) -> i32 {
+        sib_core_open_adapter_from_gdi(sh, desc_va)
+    } // live
 }
 
 priv layer WaveGdi32BHost(
@@ -283,7 +285,7 @@ priv layer WaveGdi32BHost(
     fn fs_is_valid_vfs_path(p: str) -> bool {
         wb_vfs_str(port_wave_abi.WAVE_OP_VFS_RESOLVE_PATH, 0u64, p).is_some()
     } // live
-    fn fs_is_device_name(_p: str) -> bool { false } // fallback
+    fn fs_is_device_name(p: str) -> bool { wb_is_dos_device_name(p) } // live
     fn fs_is_unc_path(p: str) -> bool { p.starts_with("\\\\") || p.starts_with("//") } // fallback
     fn windows_dir() -> str { wb_special_dir(0u64, "C:\\Windows") } // live
     fn system_dir() -> str { wb_special_dir(2u64, "C:\\Windows\\System32") } // live
@@ -308,7 +310,7 @@ priv layer WaveGdi32BHost(
         .Err(WB_ERR_NOT_SUPPORTED)
     } // fallback
 
-    fn spool_has_drivers() -> bool { false } // fallback
+    fn spool_has_drivers() -> bool { wb_spool_has_drivers() } // live
     fn spool_open_printer(name: str, datatype: str, devmode_w: [u8], access: u32) -> Option<u64> {
         wb_spool_open(name, datatype, devmode_w, access)
     } // live
