@@ -6,6 +6,17 @@ namespace port_runner_cli
 
 priv const MAX_STAGE_MSL_BYTES: u64 = 64u64 << 20
 priv const MAX_STAGE_PATH_BYTES: u64 = 4096u64
+priv const DEFAULT_MAX_STAGE_CACHE_JOBS: u64 = 4u64
+priv const MAX_STAGE_CACHE_JOBS: u64 = 32u64
+priv const DEFAULT_STAGE_FLUSH_MS: u64 = 15_000u64
+priv const DEFAULT_STAGE_NONZERO_FLUSH_MS: u64 = 0u64
+priv const DEFAULT_STAGE_JOIN_GRACE_MS: u64 = 3_000u64
+priv const DEFAULT_STAGE_NONZERO_JOIN_GRACE_MS: u64 = 2_000u64
+priv const MAX_STAGE_FLUSH_MS: u64 = 300_000u64
+priv const ENV_SHADER_CACHE_LEGACY: str = "AW2_SHADER_CACHE"
+priv const ENV_STAGE_CACHE_JOBS: str = "PORT_SHADER_CACHE_JOBS"
+priv const ENV_STAGE_CACHE_FLUSH_MS: str = "PORT_SHADER_CACHE_ASYNC_FLUSH_MS"
+priv const ENV_STAGE_CACHE_SYNC: str = "PORT_SHADER_CACHE_SYNC"
 priv const MAX_SPAWN_REQ_BYTES: u64 = 64u64 << 10
 priv const MAX_SPAWN_ENV_PAIRS: u32 = 4096u32
 
@@ -50,6 +61,99 @@ priv fn is_shader_cache_only_env() -> bool needs { std.sys.Env } {
         std.sys.Env.var(shader_types.ENV_SHADER_BACKEND),
         std.sys.Env.var(shader_types.ENV_SHADER_BACKEND_LEGACY),
     ) == .Some(.CacheOnly)
+}
+
+priv fn ascii_eq_ignore_case(a: str, lower_b: str) -> bool {
+    if a.len() != lower_b.len() { return false }
+    for i in 0u64..a.len() {
+        if ascii_lower_byte(a.byte(i)) != lower_b.byte(i) { return false }
+    }
+    true
+}
+
+priv fn is_shader_cache_disabled_env() -> bool needs { std.sys.Env } {
+    let raw_opt: Option<str> = match std.sys.Env.var(shader_types.ENV_SHADER_CACHE) {
+        .Some(v) => .Some(v)
+        .None => std.sys.Env.var(ENV_SHADER_CACHE_LEGACY)
+    }
+    match raw_opt {
+        .Some(raw) => {
+            let t = raw.trim()
+            t.is_empty() || t == "0" || ascii_eq_ignore_case(t, "off")
+        }
+        .None => false
+    }
+}
+
+priv fn default_stage_cache_jobs(cpu_count: u32) -> u64 {
+    let q = (cpu_count / 4u32).to_u64()
+    if q < 1u64 {
+        1u64
+    } else if q > DEFAULT_MAX_STAGE_CACHE_JOBS {
+        DEFAULT_MAX_STAGE_CACHE_JOBS
+    } else {
+        q
+    }
+}
+
+priv fn resolve_stage_cache_jobs(cpu_count: u32) -> u64 needs { std.sys.Env } {
+    if std.sys.Env.var(ENV_STAGE_CACHE_JOBS) is .Some(raw) {
+        let t = raw.trim()
+        if !t.is_empty() {
+            let parsed: Option<u64> = try std.num.parse_u64(t)
+            if parsed is .Some(v) {
+                return if v > MAX_STAGE_CACHE_JOBS { MAX_STAGE_CACHE_JOBS } else { v }
+            }
+        }
+    }
+    default_stage_cache_jobs(cpu_count)
+}
+
+priv fn resolve_stage_flush_timeout_ms(exit_code: u8) -> u64 needs { std.sys.Env } {
+    if std.sys.Env.var(ENV_STAGE_CACHE_FLUSH_MS) is .Some(raw) {
+        let t = raw.trim()
+        if !t.is_empty() {
+            let parsed: Option<u64> = try std.num.parse_u64(t)
+            if parsed is .Some(v) {
+                return if v > MAX_STAGE_FLUSH_MS { MAX_STAGE_FLUSH_MS } else { v }
+            }
+        }
+    }
+    if exit_code == 0u8 { DEFAULT_STAGE_FLUSH_MS } else { DEFAULT_STAGE_NONZERO_FLUSH_MS }
+}
+
+priv fn resolve_stage_compile_mode() -> metal_core.pipeline.StageCompileMode needs { std.sys.Env } {
+    if std.sys.Env.var(ENV_STAGE_CACHE_SYNC) is .Some(raw) {
+        let t = raw.trim()
+        if t == "1"
+            || ascii_eq_ignore_case(t, "true")
+            || ascii_eq_ignore_case(t, "yes")
+            || ascii_eq_ignore_case(t, "on")
+        {
+            return .Sync
+        }
+        if t == "0"
+            || ascii_eq_ignore_case(t, "false")
+            || ascii_eq_ignore_case(t, "no")
+            || ascii_eq_ignore_case(t, "off")
+        {
+            return .Async
+        }
+    }
+    // On Metal 4 (macOS 27.x), `MTL4Archive` keys cached PSOs by the `MTLFunction`
+    // AIR digest, which differs between online `MTL4Compiler` and offline `metal`
+    // `.metallib`. When a caller explicitly requests `PORT_SHADER_BACKEND=inprocess`
+    // (the single-pass capture contract preceding `cache-only` replay), wait on the
+    // parallel worker pool so the serialized `MTL4Archive` hashes the exact persisted
+    // `.metallib`. Default (`auto` / unset) stays strictly non-blocking `.Async` so
+    // draw/PSO threads never stall on offline `metal` subprocesses.
+    if shader_types.BackendKind.from_env_values(
+        std.sys.Env.var(shader_types.ENV_SHADER_BACKEND),
+        std.sys.Env.var(shader_types.ENV_SHADER_BACKEND_LEGACY),
+    ) == .Some(.InProcess) {
+        return .Sync
+    }
+    .Async
 }
 
 priv fn compile_options_for_stage(
@@ -109,7 +213,7 @@ priv fn compile_one_stage_req(
         return 0i32
     }
     if (try std.path.parent(out_path)) is .Ok(parent) && !parent.is_empty() {
-        if (try std.sys.Fs.make_dir_all(parent)).is_err() {
+        if (try std.sys.Fs.make_dir_all(parent)).is_err() && !(std.sys.Fs.exists(parent) ?? false) {
             return 0i32
         }
     }
@@ -120,18 +224,227 @@ priv fn compile_one_stage_req(
     }
 }
 
+priv struct SharedToolchain {
+    probed: bool
+    toolchain: Option<shader_tools.MetalToolchain>
+}
+
+priv struct StageWorkerArg {
+    queue: std.sync.Shared<metal_core.pipeline.StageCompilerQueue>
+    toolchain: std.sync.Shared<std.sync.Mutex<SharedToolchain>>
+    done: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv linear struct StageWorkerSlot {
+    handle: port_guest_mem.ThreadHandle
+    done: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv linear struct StageWorkerPool {
+    queue: std.sync.Shared<metal_core.pipeline.StageCompilerQueue>
+    sink_box: u64
+    workers: Vec<StageWorkerSlot>
+}
+
+@derive(Eq, Show)
+priv struct StageDrainOutcome {
+    drained: bool
+    all_exited: bool
+    dropped: u64
+    stats: metal_core.pipeline.StageCompilerQueueStats
+}
+
+priv fn drop_stage_worker_arg(move arg: StageWorkerArg) {
+    let StageWorkerArg { queue, toolchain, done } = arg
+    metal_core.pipeline.drop_stage_compiler_queue(move queue)
+    std.sync.Shared.release_mutex(move toolchain)
+    std.sync.Shared.release_atomic(move done)
+}
+
+priv fn compile_one_stage_req_shared(
+    shared_tc: std.sync.Shared<std.sync.Mutex<SharedToolchain>>,
+    mut local_tc: Option<Option<shader_tools.MetalToolchain>>,
+    msl_source: str,
+    lang_version: u32,
+    math_mode: i32,
+    round_to_zero: bool,
+    out_path: str,
+) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if is_shader_cache_only_env() {
+        return 0i32
+    }
+    if msl_source.is_empty() || msl_source.len() > MAX_STAGE_MSL_BYTES {
+        return 0i32
+    }
+    if out_path.is_empty() || out_path.len() > MAX_STAGE_PATH_BYTES || out_path.starts_with("-") {
+        return 0i32
+    }
+    if contains_nul(std.bytes.of_str(out_path).view_of()) {
+        return 0i32
+    }
+    if local_tc.is_none() {
+        let resolved: Option<shader_tools.MetalToolchain> = std.sync.Shared.with_mutex(shared_tc) { mut st =>
+            if !st.probed {
+                st.toolchain = (try shader_tools.discover_metal_toolchain()).ok()
+                st.probed = true
+            }
+            st.toolchain.clone()
+        }
+        local_tc = .Some(move resolved)
+    }
+    compile_one_stage_req(mut local_tc, msl_source, lang_version, math_mode, round_to_zero, out_path)
+}
+
 @c_fn("aspf_cli_stage_worker")
-priv fn cli_stage_worker_entry(ch_box: u64) {
+priv fn cli_stage_worker_entry(arg_box: u64) {
+    if arg_box == 0u64 { return }
+    let .Some(arg) = std.hot.try_box_into_inner<StageWorkerArg>(arg_box) else { return }
+    let StageWorkerArg { queue, toolchain, done } = arg
     provide {
         std.sys.SystemFs,
         std.sys.SystemEnv,
         std.sys.SystemProcess,
     } {
-        let tc_cache: Option<Option<shader_tools.MetalToolchain>> = .None
-        metal_core.pipeline.run_boxed_stage_compiler_ch(ch_box) { msl, lang, math_mode, rtz, out_path =>
-            compile_one_stage_req(mut tc_cache, msl, lang, math_mode, rtz, out_path)
+        let local_tc: Option<Option<shader_tools.MetalToolchain>> = .None
+        metal_core.pipeline.run_stage_compiler_queue_worker(move queue) { msl, lang, math_mode, rtz, out_path =>
+            compile_one_stage_req_shared(toolchain, mut local_tc, msl, lang, math_mode, rtz, out_path)
         }
     }
+    std.sync.Shared.release_mutex(move toolchain)
+    std.sync.Shared.with(done) { a => a.store(1u64, .Release) }
+    std.sync.Shared.release_atomic(move done)
+}
+
+priv fn wait_stage_queue_until(
+    q: std.sync.Shared<metal_core.pipeline.StageCompilerQueue>,
+    timeout_ms: u64,
+    ready: (std.sync.Shared<metal_core.pipeline.StageCompilerQueue>) -> bool from { ready },
+) -> bool needs { std.sys.Clock } {
+    let budget_ns = std.u64.saturating_mul(timeout_ms, 1_000_000u64)
+    let deadline_ns = std.u64.saturating_add(std.sys.Clock.now(), budget_ns)
+    loop {
+        let gen = metal_core.pipeline.stage_compiler_queue_snapshot_done(q)
+        if ready(q) { return true }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { return ready(q) }
+        let _ = metal_core.pipeline.stage_compiler_queue_wait_done_timeout(q, gen, deadline_ns - now)
+    }
+}
+
+priv fn drain_stage_compiler_queue(
+    q: std.sync.Shared<metal_core.pipeline.StageCompilerQueue>,
+    sink_box: u64,
+    drain_timeout_ms: u64,
+    join_grace_ms: u64,
+) -> StageDrainOutcome needs { std.sys.Clock, port_guest_mem.GuestMemSys } {
+    metal_core.pipeline.set_global_stage_compiler_box(0u64)
+    metal_core.pipeline.close_stage_compiler_queue(q)
+    metal_core.pipeline.unbox_stage_compiler_queue(sink_box)
+    let _ = wait_stage_queue_until(q, drain_timeout_ms) { qq =>
+        metal_core.pipeline.stage_compiler_queue_is_drained(qq)
+            || metal_core.pipeline.stage_compiler_queue_live_workers(qq) == 0u64
+    }
+    let drained = metal_core.pipeline.stage_compiler_queue_is_drained(q)
+    let dropped = if drained {
+        0u64
+    } else {
+        metal_core.pipeline.abort_queued_stage_compiler_jobs(q)
+    }
+    let all_exited = wait_stage_queue_until(q, join_grace_ms) { qq =>
+        metal_core.pipeline.stage_compiler_queue_live_workers(qq) == 0u64
+    }
+    StageDrainOutcome {
+        drained
+        all_exited
+        dropped
+        stats: metal_core.pipeline.stage_compiler_queue_stats(q)
+    }
+}
+
+priv fn start_stage_worker_pool_from_env(
+    cpu_count: u32,
+) -> Option<StageWorkerPool> needs { std.sys.Env, port_guest_mem.GuestMemSys, CliSyms } {
+    if is_shader_cache_only_env() || is_shader_cache_disabled_env() {
+        return .None
+    }
+    let jobs = resolve_stage_cache_jobs(cpu_count)
+    if jobs == 0u64 {
+        return .None
+    }
+    let mode = resolve_stage_compile_mode()
+    let queue = metal_core.pipeline.new_stage_compiler_queue(
+        metal_core.pipeline.DEFAULT_STAGE_COMPILER_QUEUE_CAPACITY,
+        mode,
+    )
+    let sink_box = metal_core.pipeline.box_stage_compiler_queue(std.sync.Shared.share(queue))
+    if sink_box == 0u64 {
+        metal_core.pipeline.drop_stage_compiler_queue(move queue)
+        return .None
+    }
+    let toolchain = std.sync.Shared.new_mutex(SharedToolchain { probed: false, toolchain: .None })
+    let workers: Vec<StageWorkerSlot> = Vec.new_linear()
+    for _ in 0u64..jobs {
+        let done = std.sync.Shared.new_atomic(0u64)
+        let arg = StageWorkerArg {
+            queue: std.sync.Shared.share(queue)
+            toolchain: std.sync.Shared.share(toolchain)
+            done: std.sync.Shared.share(done)
+        }
+        match std.hot.try_box_new_shared<StageWorkerArg>(move arg) {
+            .Ok(arg_box) => {
+                metal_core.pipeline.stage_compiler_queue_add_worker(queue)
+                match (try port_guest_mem.thr_spawn(0u64, false, CliSyms.stage_worker(), arg_box)) {
+                    .Ok(th) => workers.push_linear(StageWorkerSlot { handle: th, done: move done })
+                    .Err(_) => {
+                        metal_core.pipeline.stage_compiler_queue_remove_worker(queue)
+                        if std.hot.try_box_into_inner<StageWorkerArg>(arg_box) is .Some(unstarted) {
+                            drop_stage_worker_arg(move unstarted)
+                        }
+                        std.sync.Shared.release_atomic(move done)
+                    }
+                }
+            }
+            .Err(unconsumed) => {
+                drop_stage_worker_arg(move unconsumed)
+                std.sync.Shared.release_atomic(move done)
+            }
+        }
+    }
+    std.sync.Shared.release_mutex(move toolchain)
+    if workers.is_empty() {
+        workers.drain_with { move w =>
+            let StageWorkerSlot { done, .. } = w
+            std.sync.Shared.release_atomic(move done)
+        }
+        metal_core.pipeline.close_stage_compiler_queue(queue)
+        metal_core.pipeline.unbox_stage_compiler_queue(sink_box)
+        metal_core.pipeline.drop_stage_compiler_queue(move queue)
+        return .None
+    }
+    metal_core.pipeline.set_global_stage_compiler_box(sink_box)
+    .Some(StageWorkerPool { queue: move queue, sink_box, workers: move workers })
+}
+
+priv fn shutdown_stage_worker_pool(
+    move pool: StageWorkerPool,
+    drain_timeout_ms: u64,
+    join_grace_ms: u64,
+) -> StageDrainOutcome needs { std.sys.Clock, port_guest_mem.GuestMemSys } {
+    let StageWorkerPool { queue, sink_box, workers } = pool
+    let outcome = drain_stage_compiler_queue(queue, sink_box, drain_timeout_ms, join_grace_ms)
+    let all_exited = outcome.all_exited
+    workers.drain_with { move w =>
+        let StageWorkerSlot { handle, done } = w
+        let is_done = std.sync.Shared.with(done) { a => a.load(.Acquire) != 0u64 }
+        std.sync.Shared.release_atomic(move done)
+        if all_exited || is_done {
+            let _ = (try port_guest_mem.thr_join(handle)).is_ok()
+        } else {
+            let _ = (try port_guest_mem.thr_detach(handle)).is_ok()
+        }
+    }
+    metal_core.pipeline.drop_stage_compiler_queue(move queue)
+    outcome
 }
 
 priv fn rd_u32_le(buf: [u8], off: u64) -> Option<u32> {
@@ -441,48 +754,12 @@ pub fn main() -> u8 {
             }
         }
 
-        let (sc_tx_opt, sc_box, sc_thr_opt): (
-            Option<std.sync.Sink<metal_core.pipeline.StageCompileReq>>,
-            u64,
-            Option<port_guest_mem.ThreadHandle>,
-        ) = if !is_shader_cache_only_env() {
-            let sc_ch: std.sync.Channel<metal_core.pipeline.StageCompileReq> = std.sync.Channel.new(0u64)
-            let sc_tx = sc_ch.sink()
-            let ch_box = metal_core.pipeline.box_stage_compiler_ch(move sc_ch)
-            let sink_box = metal_core.pipeline.box_stage_compiler_sink(std.sync.Sink.share(sc_tx))
-            if ch_box != 0u64 && sink_box != 0u64 {
-                match (try port_guest_mem.thr_spawn(0u64, false, CliSyms.stage_worker(), ch_box)) {
-                    .Ok(th) => {
-                        metal_core.pipeline.set_global_stage_compiler_box(sink_box)
-                        (.Some(move sc_tx), sink_box, .Some(th))
-                    }
-                    .Err(_) => {
-                        metal_core.pipeline.unbox_stage_compiler_ch(ch_box)
-                        metal_core.pipeline.unbox_stage_compiler_sink(sink_box)
-                        std.sync.Sink.close(sc_tx)
-                        std.sync.Sink.release(move sc_tx)
-                        (.None, 0u64, .None)
-                    }
-                }
-            } else {
-                metal_core.pipeline.unbox_stage_compiler_ch(ch_box)
-                metal_core.pipeline.unbox_stage_compiler_sink(sink_box)
-                std.sync.Sink.close(sc_tx)
-                std.sync.Sink.release(move sc_tx)
-                (.None, 0u64, .None)
-            }
-        } else {
-            (.None, 0u64, .None)
-        }
+        let stage_pool_opt = start_stage_worker_pool_from_env(port_metal4.logical_cpu_count())
         let code = port_runner.run_cli_main()
-        metal_core.pipeline.set_global_stage_compiler_box(0u64)
-        if move sc_tx_opt is .Some(tx) {
-            std.sync.Sink.close(tx)
-            std.sync.Sink.release(move tx)
-        }
-        metal_core.pipeline.unbox_stage_compiler_sink(sc_box)
-        if sc_thr_opt is .Some(th) {
-            let _ = (try port_guest_mem.thr_join(th)).is_ok()
+        if move stage_pool_opt is .Some(pool) {
+            let flush_ms = resolve_stage_flush_timeout_ms(code)
+            let grace_ms = if code == 0u8 { DEFAULT_STAGE_JOIN_GRACE_MS } else { DEFAULT_STAGE_NONZERO_JOIN_GRACE_MS }
+            let _ = shutdown_stage_worker_pool(move pool, flush_ms, grace_ms)
         }
         code
     }

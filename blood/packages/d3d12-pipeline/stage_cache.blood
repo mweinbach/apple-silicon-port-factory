@@ -933,6 +933,7 @@ priv fn finish_lowered_stage_cached(
             let (rw_dir, fb_dir, ver_tag, cache_only, sc_box) = std.sync.Shared.with_mutex(stage_cache) { mut c =>
                 (c.rw_dir.clone(), c.fallback_dir.clone(), c.compiler_version_tag.clone(), c.cache_only, c.stage_compiler_box)
             }
+            let async_job: Option<(u32, bool, str)> = .None
             let lib_opt: Option<port_metal4.Library> = if rw_dir.is_some() || fb_dir.is_some() {
                 let sdk = if ver_tag.is_empty() {
                     metal_core.pipeline.device_os_version_string()
@@ -952,12 +953,17 @@ priv fn finish_lowered_stage_cached(
                         if !cache_only && sc_box != 0u64 {
                             if normalize_opt_dir(rw_dir.clone()) is .Some(rw) {
                                 let dst = std.path.join(rw, stage_disk_rel_path(dkey))
-                                let rc = metal_core.pipeline.try_compile_stage_metallib_via_box(
-                                    sc_box, source, lang, math_mode, rtz, dst,
-                                )
-                                if rc == 1i32 {
-                                    load_stage_library_from_disk(dev, rw_dir, .None, dkey)
+                                if metal_core.pipeline.stage_compiler_box_is_sync(sc_box) {
+                                    let rc = metal_core.pipeline.try_enqueue_stage_metallib_via_box(
+                                        sc_box, source, lang, math_mode, rtz, dst,
+                                    )
+                                    if rc == 1i32 {
+                                        load_stage_library_from_disk(dev, rw_dir, .None, dkey)
+                                    } else {
+                                        .None
+                                    }
                                 } else {
+                                    async_job = .Some((lang, rtz, move dst))
                                     .None
                                 }
                             } else {
@@ -975,11 +981,17 @@ priv fn finish_lowered_stage_cached(
                 .Some(l) => l
                 .None => {
                     require_not_cache_only_stage(cache_only, label, entry)?
-                    with_stage_compile_gate_ex(stage_cache, bypass_limiter) {
+                    let compiled = with_stage_compile_gate_ex(stage_cache, bypass_limiter) {
                         try compile_msl_library(
                             compiler, label, source, compile_opts.lang_version, math_mode, compile_opts.round_to_zero,
                         )
                     }?
+                    if move async_job is .Some((lang, rtz, dst)) {
+                        let _ = metal_core.pipeline.try_enqueue_stage_metallib_via_box(
+                            sc_box, source, lang, math_mode, rtz, dst,
+                        )
+                    }
+                    compiled
                 }
             }
             let cs = CompiledStage {

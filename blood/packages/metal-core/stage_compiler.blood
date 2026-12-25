@@ -183,3 +183,572 @@ pub fn try_compile_stage_metallib_via_box(
     std.sync.Channel.release(move rch)
     code
 }
+
+// ---------------------------------------------------------------------------
+// Bounded, deduplicated MPMC async (or opt-in sync) Tier-1 compiler queue
+// ---------------------------------------------------------------------------
+
+/// Default maximum number of pending (not yet started) Tier-1 `.metallib` jobs.
+pub const DEFAULT_STAGE_COMPILER_QUEUE_CAPACITY: u64 = 1024u64
+
+/// Execution mode for a `StageCompilerQueue`.
+/// `Async` (default) enqueues without blocking the caller; `Sync` (opt-in via
+/// `PORT_SHADER_CACHE_SYNC=1`) blocks until the worker finishes that job.
+@derive(Copy, Eq, Show)
+pub enum StageCompileMode {
+    Async
+    Sync
+}
+
+/// Outcome of a non-blocking `stage_compiler_queue_try_enqueue` call.
+@derive(Copy, Eq, Show)
+pub enum StageEnqueueStatus {
+    Enqueued
+    Duplicate
+    Full
+    Closed
+    Invalid
+}
+
+/// Snapshot of `StageCompilerQueue` depth and lifetime counters.
+@derive(Eq, Show, Default)
+pub struct StageCompilerQueueStats {
+    pub pending: u64 = 0u64
+    pub active_workers: u64 = 0u64
+    pub live_workers: u64 = 0u64
+    pub in_flight: u64 = 0u64
+    pub enqueued: u64 = 0u64
+    pub deduped: u64 = 0u64
+    pub dropped_full: u64 = 0u64
+    pub dropped_closed: u64 = 0u64
+    pub dropped_abort: u64 = 0u64
+    pub completed_ok: u64 = 0u64
+    pub completed_err: u64 = 0u64
+    pub closing: bool = false
+    pub abort_queued: bool = false
+    pub sync_mode: bool = false
+}
+
+priv struct StageCompileJob {
+    msl_source: str
+    lang_version: u32
+    math_mode: i32
+    round_to_zero: bool
+    out_path: str
+    sync_id: u64
+}
+
+priv fn empty_stage_compile_job() -> StageCompileJob {
+    StageCompileJob {
+        msl_source: ""
+        lang_version: 0u32
+        math_mode: 0i32
+        round_to_zero: false
+        out_path: ""
+        sync_id: 0u64
+    }
+}
+
+priv struct StageQueueInner {
+    queue: Vec<StageCompileJob>
+    head: u64
+    in_flight: Set<str>
+    capacity: u64
+    active_workers: u64
+    live_workers: u64
+    sync_waiters: u64
+    closing: bool
+    abort_queued: bool
+    mode: StageCompileMode
+    next_sync_id: u64
+    sync_results: Map<u64, i32>
+    enqueued: u64
+    deduped: u64
+    dropped_full: u64
+    dropped_closed: u64
+    dropped_abort: u64
+    completed_ok: u64
+    completed_err: u64
+}
+
+/// Bounded, in-flight-deduplicated MPMC queue for offline Tier-1 `.metallib`
+/// compilation workers. Zero `needs`; publish via `box_stage_compiler_queue`
+/// and `set_global_stage_compiler_box`, and release every handle via
+/// `drop_stage_compiler_queue`.
+pub struct StageCompilerQueue {
+    priv state: std.sync.Shared<std.sync.Mutex<StageQueueInner>>
+    priv work_cv: metal_core.NotifyEpoch
+    priv done_cv: metal_core.NotifyEpoch
+}
+
+@derive(Copy, Eq)
+priv enum SyncSubmit {
+    Done(i32)
+    WaitId(u64)
+    WaitPath
+}
+
+priv enum WorkerPop {
+    Job(StageCompileJob)
+    Wait
+    Stop
+}
+
+/// Allocate a bounded `StageCompilerQueue`. `capacity == 0` uses
+/// `DEFAULT_STAGE_COMPILER_QUEUE_CAPACITY` (`1024`).
+pub fn new_stage_compiler_queue(
+    capacity: u64,
+    mode: StageCompileMode,
+) -> std.sync.Shared<StageCompilerQueue> {
+    let cap = if capacity == 0u64 { DEFAULT_STAGE_COMPILER_QUEUE_CAPACITY } else { capacity }
+    let inner = StageQueueInner {
+        queue: Vec.new()
+        head: 0u64
+        in_flight: Set.new()
+        capacity: cap
+        active_workers: 0u64
+        live_workers: 0u64
+        sync_waiters: 0u64
+        closing: false
+        abort_queued: false
+        mode
+        next_sync_id: 1u64
+        sync_results: Map.new()
+        enqueued: 0u64
+        deduped: 0u64
+        dropped_full: 0u64
+        dropped_closed: 0u64
+        dropped_abort: 0u64
+        completed_ok: 0u64
+        completed_err: 0u64
+    }
+    std.sync.Shared.new(StageCompilerQueue {
+        state: std.sync.Shared.new_mutex(move inner)
+        work_cv: metal_core.NotifyEpoch.new()
+        done_cv: metal_core.NotifyEpoch.new()
+    })
+}
+
+/// Release a `Shared<StageCompilerQueue>` handle.
+pub fn drop_stage_compiler_queue(move q: std.sync.Shared<StageCompilerQueue>) {
+    std.sync.Shared.release_with(move q) { move cell =>
+        let StageCompilerQueue { state, .. } = cell
+        std.sync.Shared.release_mutex(move state)
+    }
+}
+
+/// Box a `Shared<StageCompilerQueue>` inside a `std.hot` shared handle (`0` on failure).
+pub fn box_stage_compiler_queue(move q: std.sync.Shared<StageCompilerQueue>) -> u64 {
+    match std.hot.try_box_new_shared<std.sync.Shared<StageCompilerQueue>>(move q) {
+        .Ok(h) => h
+        .Err(unconsumed) => {
+            drop_stage_compiler_queue(move unconsumed)
+            0u64
+        }
+    }
+}
+
+/// Remove and release a boxed `Shared<StageCompilerQueue>` handle (idempotent).
+pub fn unbox_stage_compiler_queue(raw: u64) {
+    if raw == 0u64 { return }
+    if std.hot.try_box_into_inner<std.sync.Shared<StageCompilerQueue>>(raw) is .Some(q) {
+        drop_stage_compiler_queue(move q)
+    }
+}
+
+/// Register one worker before spawning its thread so shutdown waits for it
+/// even if it has not yet entered `run_stage_compiler_queue_worker`.
+pub fn stage_compiler_queue_add_worker(q: std.sync.Shared<StageCompilerQueue>) {
+    std.sync.Shared.with(q) { cell =>
+        std.sync.Shared.with_mutex(cell.state) { mut inn =>
+            inn.live_workers += 1u64
+        }
+    }
+}
+
+/// Unregister one worker if spawning its thread failed (paired with `add_worker`).
+pub fn stage_compiler_queue_remove_worker(q: std.sync.Shared<StageCompilerQueue>) {
+    std.sync.Shared.with(q) { cell =>
+        std.sync.Shared.with_mutex(cell.state) { mut inn =>
+            if inn.live_workers > 0u64 {
+                inn.live_workers -= 1u64
+            }
+        }
+        cell.done_cv.notify_all()
+    }
+}
+
+/// True when `q` was constructed with `StageCompileMode.Sync`.
+pub fn stage_compiler_queue_is_sync(q: std.sync.Shared<StageCompilerQueue>) -> bool {
+    std.sync.Shared.with(q) { cell =>
+        std.sync.Shared.with_mutex(cell.state) { mut inn => inn.mode == .Sync }
+    }
+}
+
+/// True when `q_box` resolves to a live `StageCompilerQueue` in `.Sync` mode.
+pub fn stage_compiler_box_is_sync(q_box: u64) -> bool {
+    let .Some(q) = metal_core.clone_shared_box<StageCompilerQueue>(q_box) else { return false }
+    let sync = stage_compiler_queue_is_sync(q)
+    drop_stage_compiler_queue(move q)
+    sync
+}
+
+/// Non-blocking enqueue of a Tier-1 `.metallib` build job, deduplicated by `out_path`.
+/// Never waits for workers or for queue space; returns immediately on full/duplicate/closed.
+pub fn stage_compiler_queue_try_enqueue(
+    q: std.sync.Shared<StageCompilerQueue>,
+    msl_source: str,
+    lang_version: u32,
+    math_mode: i32,
+    round_to_zero: bool,
+    out_path: str,
+) -> StageEnqueueStatus {
+    if msl_source.is_empty() || out_path.is_empty() {
+        return .Invalid
+    }
+    std.sync.Shared.with(q) { cell =>
+        let status = std.sync.Shared.with_mutex(cell.state) { mut inn =>
+            if inn.closing || inn.abort_queued {
+                inn.dropped_closed += 1u64
+                .Closed
+            } else if inn.in_flight.contains(out_path) {
+                inn.deduped += 1u64
+                .Duplicate
+            } else if inn.queue.len() - inn.head >= inn.capacity {
+                inn.dropped_full += 1u64
+                .Full
+            } else {
+                let _ = inn.in_flight.insert(out_path.clone())
+                inn.queue.push(StageCompileJob {
+                    msl_source: msl_source.clone()
+                    lang_version
+                    math_mode
+                    round_to_zero
+                    out_path: out_path.clone()
+                    sync_id: 0u64
+                })
+                inn.enqueued += 1u64
+                .Enqueued
+            }
+        }
+        if status == .Enqueued {
+            cell.work_cv.notify_all()
+        }
+        status
+    }
+}
+
+priv fn wait_sync_stage_id(q: std.sync.Shared<StageCompilerQueue>, sid: u64) -> i32 {
+    loop {
+        let gen = std.sync.Shared.with(q) { cell => cell.done_cv.snapshot() }
+        let res: Option<i32> = std.sync.Shared.with(q) { cell =>
+            std.sync.Shared.with_mutex(cell.state) { mut inn =>
+                if inn.sync_results.remove(sid) is .Some(rc) {
+                    if inn.sync_waiters > 0u64 { inn.sync_waiters -= 1u64 }
+                    .Some(rc)
+                } else if inn.live_workers == 0u64 {
+                    if inn.sync_waiters > 0u64 { inn.sync_waiters -= 1u64 }
+                    .Some(0i32)
+                } else {
+                    .None
+                }
+            }
+        }
+        if res is .Some(rc) { return rc }
+        let _ = std.sync.Shared.with(q) { cell => cell.done_cv.wait(gen) }
+    }
+}
+
+priv fn wait_sync_stage_path(q: std.sync.Shared<StageCompilerQueue>, out_path: str) -> i32 {
+    loop {
+        let gen = std.sync.Shared.with(q) { cell => cell.done_cv.snapshot() }
+        let res: Option<i32> = std.sync.Shared.with(q) { cell =>
+            std.sync.Shared.with_mutex(cell.state) { mut inn =>
+                if !inn.in_flight.contains(out_path) {
+                    if inn.sync_waiters > 0u64 { inn.sync_waiters -= 1u64 }
+                    .Some(if inn.abort_queued { 0i32 } else { 1i32 })
+                } else if inn.live_workers == 0u64 {
+                    if inn.sync_waiters > 0u64 { inn.sync_waiters -= 1u64 }
+                    .Some(0i32)
+                } else {
+                    .None
+                }
+            }
+        }
+        if res is .Some(rc) { return rc }
+        let _ = std.sync.Shared.with(q) { cell => cell.done_cv.wait(gen) }
+    }
+}
+
+/// Submit a Tier-1 `.metallib` build job to `q` and wait until it (or an
+/// already in-flight compile for the same `out_path`) finishes. Returns `1` on
+/// success or `0` to fall through to in-process compilation.
+pub fn stage_compiler_queue_compile_sync(
+    q: std.sync.Shared<StageCompilerQueue>,
+    msl_source: str,
+    lang_version: u32,
+    math_mode: i32,
+    round_to_zero: bool,
+    out_path: str,
+) -> i32 {
+    if msl_source.is_empty() || out_path.is_empty() {
+        return 0i32
+    }
+    let submit = std.sync.Shared.with(q) { cell =>
+        let r: SyncSubmit = std.sync.Shared.with_mutex(cell.state) { mut inn =>
+            if inn.closing || inn.abort_queued || inn.live_workers == 0u64 {
+                inn.dropped_closed += 1u64
+                .Done(0i32)
+            } else if inn.in_flight.contains(out_path) {
+                inn.deduped += 1u64
+                inn.sync_waiters += 1u64
+                .WaitPath
+            } else if inn.queue.len() - inn.head >= inn.capacity {
+                inn.dropped_full += 1u64
+                .Done(0i32)
+            } else {
+                let sid = inn.next_sync_id
+                inn.next_sync_id = sid + 1u64
+                let _ = inn.in_flight.insert(out_path.clone())
+                inn.queue.push(StageCompileJob {
+                    msl_source: msl_source.clone()
+                    lang_version
+                    math_mode
+                    round_to_zero
+                    out_path: out_path.clone()
+                    sync_id: sid
+                })
+                inn.enqueued += 1u64
+                inn.sync_waiters += 1u64
+                .WaitId(sid)
+            }
+        }
+        if r is .WaitId(_) {
+            cell.work_cv.notify_all()
+        }
+        r
+    }
+    match submit {
+        .Done(rc) => rc
+        .WaitId(sid) => wait_sync_stage_id(q, sid)
+        .WaitPath => wait_sync_stage_path(q, out_path)
+    }
+}
+
+/// Dispatch a Tier-1 `.metallib` build job to a boxed `StageCompilerQueue`
+/// (zero `needs`). In `.Async` mode this never blocks and always returns `0`
+/// so the caller immediately compiles in-process via `MTL4Compiler`. In `.Sync`
+/// mode this waits for the worker and returns `1` on success or `0` on fallthrough.
+pub fn try_enqueue_stage_metallib_via_box(
+    q_box: u64,
+    msl_source: str,
+    lang_version: u32,
+    math_mode: i32,
+    round_to_zero: bool,
+    out_path: str,
+) -> i32 {
+    if q_box == 0u64 || msl_source.is_empty() || out_path.is_empty() {
+        return 0i32
+    }
+    let .Some(q) = metal_core.clone_shared_box<StageCompilerQueue>(q_box) else { return 0i32 }
+    let rc = if stage_compiler_queue_is_sync(q) {
+        stage_compiler_queue_compile_sync(q, msl_source, lang_version, math_mode, round_to_zero, out_path)
+    } else {
+        let _ = stage_compiler_queue_try_enqueue(q, msl_source, lang_version, math_mode, round_to_zero, out_path)
+        0i32
+    }
+    drop_stage_compiler_queue(move q)
+    rc
+}
+
+priv fn compact_stage_queue(mut inn: StageQueueInner) {
+    let n = inn.queue.len()
+    if inn.head >= n {
+        inn.queue.clear()
+        inn.head = 0u64
+        return
+    }
+    if inn.head >= 64u64 && inn.head * 2u64 >= n {
+        let rem = n - inn.head
+        let next: Vec<StageCompileJob> = Vec.with_capacity(rem)
+        for i in inn.head..n {
+            next.push(std.mem.replace(mut inn.queue[i], empty_stage_compile_job()))
+        }
+        inn.queue = move next
+        inn.head = 0u64
+    }
+}
+
+priv fn pop_stage_compiler_job(q: std.sync.Shared<StageCompilerQueue>) -> WorkerPop {
+    std.sync.Shared.with(q) { cell =>
+        std.sync.Shared.with_mutex(cell.state) { mut inn =>
+            if inn.abort_queued {
+                .Stop
+            } else if inn.head < inn.queue.len() {
+                let job = std.mem.replace(mut inn.queue[inn.head], empty_stage_compile_job())
+                inn.head += 1u64
+                compact_stage_queue(mut inn)
+                inn.active_workers += 1u64
+                .Job(move job)
+            } else if inn.closing {
+                .Stop
+            } else {
+                .Wait
+            }
+        }
+    }
+}
+
+priv fn finish_stage_compiler_job(
+    q: std.sync.Shared<StageCompilerQueue>,
+    out_path: str,
+    sync_id: u64,
+    rc: i32,
+) {
+    std.sync.Shared.with(q) { cell =>
+        let notify = std.sync.Shared.with_mutex(cell.state) { mut inn =>
+            let _ = inn.in_flight.remove(out_path)
+            if inn.active_workers > 0u64 {
+                inn.active_workers -= 1u64
+            }
+            if rc == 1i32 {
+                inn.completed_ok += 1u64
+            } else {
+                inn.completed_err += 1u64
+            }
+            if sync_id != 0u64 {
+                inn.sync_results.insert(sync_id, rc)
+            }
+            (inn.head >= inn.queue.len() && inn.active_workers == 0u64)
+                || sync_id != 0u64
+                || inn.sync_waiters > 0u64
+        }
+        if notify {
+            cell.done_cv.notify_all()
+        }
+    }
+}
+
+/// Run one worker loop consuming jobs from `q` until closed and drained (or aborted).
+/// Expects `stage_compiler_queue_add_worker(q)` to have been called before spawning;
+/// decrements `live_workers`, notifies `done_cv`, and releases `q` before returning.
+pub fn run_stage_compiler_queue_worker(
+    move q: std.sync.Shared<StageCompilerQueue>,
+    handler: (str, u32, i32, bool, str) -> i32 from { handler },
+) {
+    loop {
+        let gen = std.sync.Shared.with(q) { cell => cell.work_cv.snapshot() }
+        match pop_stage_compiler_job(q) {
+            .Stop => break
+            .Wait => std.sync.Shared.with(q) { cell => cell.work_cv.wait(gen) }
+            .Job(job) => {
+                let StageCompileJob {
+                    msl_source,
+                    lang_version,
+                    math_mode,
+                    round_to_zero,
+                    out_path,
+                    sync_id,
+                } = job
+                let rc = handler(msl_source, lang_version, math_mode, round_to_zero, out_path)
+                finish_stage_compiler_job(q, out_path, sync_id, rc)
+            }
+        }
+    }
+    stage_compiler_queue_remove_worker(q)
+    drop_stage_compiler_queue(move q)
+}
+
+/// Reject further enqueues and wake idle workers so they exit once queued jobs drain.
+pub fn close_stage_compiler_queue(q: std.sync.Shared<StageCompilerQueue>) {
+    std.sync.Shared.with(q) { cell =>
+        std.sync.Shared.with_mutex(cell.state) { mut inn =>
+            inn.closing = true
+        }
+        cell.work_cv.notify_all()
+        cell.done_cv.notify_all()
+    }
+}
+
+/// Stop workers from popping further queued jobs, drop every unstarted queued
+/// job (clearing its `in_flight` entry and resolving any sync waiter with `0`),
+/// and return the number of dropped unstarted jobs.
+pub fn abort_queued_stage_compiler_jobs(q: std.sync.Shared<StageCompilerQueue>) -> u64 {
+    std.sync.Shared.with(q) { cell =>
+        let dropped = std.sync.Shared.with_mutex(cell.state) { mut inn =>
+            inn.closing = true
+            inn.abort_queued = true
+            let count: u64 = 0u64
+            let n = inn.queue.len()
+            for i in inn.head..n {
+                let job = std.mem.replace(mut inn.queue[i], empty_stage_compile_job())
+                let _ = inn.in_flight.remove(job.out_path)
+                if job.sync_id != 0u64 {
+                    inn.sync_results.insert(job.sync_id, 0i32)
+                }
+                count += 1u64
+            }
+            inn.queue.clear()
+            inn.head = 0u64
+            inn.dropped_abort += count
+            count
+        }
+        cell.work_cv.notify_all()
+        cell.done_cv.notify_all()
+        dropped
+    }
+}
+
+/// Snapshot current `StageCompilerQueue` counters.
+pub fn stage_compiler_queue_stats(q: std.sync.Shared<StageCompilerQueue>) -> StageCompilerQueueStats {
+    std.sync.Shared.with(q) { cell =>
+        std.sync.Shared.with_mutex(cell.state) { mut inn =>
+            StageCompilerQueueStats {
+                pending: inn.queue.len() - inn.head
+                active_workers: inn.active_workers
+                live_workers: inn.live_workers
+                in_flight: inn.in_flight.len()
+                enqueued: inn.enqueued
+                deduped: inn.deduped
+                dropped_full: inn.dropped_full
+                dropped_closed: inn.dropped_closed
+                dropped_abort: inn.dropped_abort
+                completed_ok: inn.completed_ok
+                completed_err: inn.completed_err
+                closing: inn.closing
+                abort_queued: inn.abort_queued
+                sync_mode: inn.mode == .Sync
+            }
+        }
+    }
+}
+
+/// True when no jobs remain queued and no worker is actively executing a job.
+pub fn stage_compiler_queue_is_drained(q: std.sync.Shared<StageCompilerQueue>) -> bool {
+    std.sync.Shared.with(q) { cell =>
+        std.sync.Shared.with_mutex(cell.state) { mut inn =>
+            inn.head >= inn.queue.len() && inn.active_workers == 0u64
+        }
+    }
+}
+
+/// Current number of registered worker threads that have not yet exited.
+pub fn stage_compiler_queue_live_workers(q: std.sync.Shared<StageCompilerQueue>) -> u64 {
+    std.sync.Shared.with(q) { cell =>
+        std.sync.Shared.with_mutex(cell.state) { mut inn => inn.live_workers }
+    }
+}
+
+/// Capture the completion-epoch generation before checking `is_drained` / `live_workers`.
+pub fn stage_compiler_queue_snapshot_done(q: std.sync.Shared<StageCompilerQueue>) -> u64 {
+    std.sync.Shared.with(q) { cell => cell.done_cv.snapshot() }
+}
+
+/// Wait until the completion epoch advances past `seen_gen` or `timeout_ns` elapses.
+pub fn stage_compiler_queue_wait_done_timeout(
+    q: std.sync.Shared<StageCompilerQueue>,
+    seen_gen: u64,
+    timeout_ns: u64,
+) -> bool {
+    std.sync.Shared.with(q) { cell => cell.done_cv.wait_timeout(seen_gen, timeout_ns) }
+}

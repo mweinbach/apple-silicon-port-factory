@@ -78,3 +78,303 @@ test "stage compiler respects cache-only and installs hooks cleanly" {
         assert port_wave_abi.proc_spawn_has_cb()
     }
 }
+
+priv layer PairsTestEnv(entries: Vec<(str, str)>): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        for i in 0u64..entries.len() {
+            if entries[i].0 == name { return .Some(entries[i].1.clone()) }
+        }
+        .None
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        for i in 0u64..entries.len() {
+            if entries[i].0 == name {
+                let b = std.bytes.Bytes.new()
+                b.push_str(entries[i].1)
+                return .Some(move b)
+            }
+        }
+        .None
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { Vec.new() }
+    fn arg(_index: u64) -> Option<str> { .None }
+    fn arg_bytes(_index: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "" }
+}
+
+test "stage compiler env helpers parse jobs flush timeout sync and off" {
+    let empty: Vec<(str, str)> = []
+    provide { PairsTestEnv(empty) } {
+        assert !is_shader_cache_disabled_env()
+        assert resolve_stage_cache_jobs(2u32) == 1u64
+        assert resolve_stage_cache_jobs(8u32) == 2u64
+        assert resolve_stage_cache_jobs(32u32) == 4u64
+        assert resolve_stage_flush_timeout_ms(0u8) == DEFAULT_STAGE_FLUSH_MS
+        assert resolve_stage_flush_timeout_ms(124u8) == DEFAULT_STAGE_NONZERO_FLUSH_MS
+        assert resolve_stage_compile_mode() == .Async
+    }
+    let off_env: Vec<(str, str)> = [("PORT_SHADER_CACHE", " OFF "), ("PORT_SHADER_CACHE_JOBS", "0"), ("PORT_SHADER_CACHE_ASYNC_FLUSH_MS", "2500"), ("PORT_SHADER_CACHE_SYNC", "true")]
+    provide { PairsTestEnv(off_env) } {
+        assert is_shader_cache_disabled_env()
+        assert resolve_stage_cache_jobs(32u32) == 0u64
+        assert resolve_stage_flush_timeout_ms(0u8) == 2500u64
+        assert resolve_stage_flush_timeout_ms(124u8) == 2500u64
+        assert resolve_stage_compile_mode() == .Sync
+    }
+    let legacy_off: Vec<(str, str)> = [("AW2_SHADER_CACHE", "0"), ("PORT_SHADER_CACHE_JOBS", "999"), ("PORT_SHADER_CACHE_ASYNC_FLUSH_MS", "9999999")]
+    provide { PairsTestEnv(legacy_off) } {
+        assert is_shader_cache_disabled_env()
+        assert resolve_stage_cache_jobs(32u32) == MAX_STAGE_CACHE_JOBS
+        assert resolve_stage_flush_timeout_ms(0u8) == MAX_STAGE_FLUSH_MS
+    }
+    let active_env: Vec<(str, str)> = [("PORT_SHADER_CACHE", "/tmp/sc"), ("PORT_SHADER_CACHE_JOBS", "bogus"), ("PORT_SHADER_CACHE_SYNC", "0")]
+    provide { PairsTestEnv(active_env) } {
+        assert !is_shader_cache_disabled_env()
+        assert resolve_stage_cache_jobs(16u32) == 4u64
+        assert resolve_stage_compile_mode() == .Async
+    }
+    let inproc_env: Vec<(str, str)> = [("PORT_SHADER_BACKEND", "inprocess")]
+    provide { PairsTestEnv(inproc_env) } {
+        assert resolve_stage_compile_mode() == .Sync
+    }
+    let inproc_legacy: Vec<(str, str)> = [("AW2_SHADER_BACKEND", "inprocess")]
+    provide { PairsTestEnv(inproc_legacy) } {
+        assert resolve_stage_compile_mode() == .Sync
+    }
+    let inproc_override: Vec<(str, str)> = [("PORT_SHADER_BACKEND", "inprocess"), ("PORT_SHADER_CACHE_SYNC", "0")]
+    provide { PairsTestEnv(inproc_override) } {
+        assert resolve_stage_compile_mode() == .Async
+    }
+    let auto_env: Vec<(str, str)> = [("PORT_SHADER_BACKEND", "auto")]
+    provide { PairsTestEnv(auto_env) } {
+        assert resolve_stage_compile_mode() == .Async
+    }
+    let helper_env: Vec<(str, str)> = [("PORT_SHADER_BACKEND", "helper")]
+    provide { PairsTestEnv(helper_env) } {
+        assert resolve_stage_compile_mode() == .Async
+    }
+}
+
+test "stage compiler queue deduplicates drops when full and never blocks" {
+    let q = metal_core.pipeline.new_stage_compiler_queue(2u64, .Async)
+    assert metal_core.pipeline.stage_compiler_queue_try_enqueue(q, "", 0x40000u32, 0i32, false, "/x.metallib") == .Invalid
+    assert metal_core.pipeline.stage_compiler_queue_try_enqueue(q, "kernel void k(){}", 0x40000u32, 0i32, false, "") == .Invalid
+    assert metal_core.pipeline.stage_compiler_queue_try_enqueue(q, "kernel void a(){}", 0x40000u32, 0i32, false, "/a.metallib") == .Enqueued
+    assert metal_core.pipeline.stage_compiler_queue_try_enqueue(q, "kernel void a(){}", 0x40000u32, 0i32, false, "/a.metallib") == .Duplicate
+    assert metal_core.pipeline.stage_compiler_queue_try_enqueue(q, "kernel void b(){}", 0x40000u32, 0i32, false, "/b.metallib") == .Enqueued
+    assert metal_core.pipeline.stage_compiler_queue_try_enqueue(q, "kernel void c(){}", 0x40000u32, 0i32, false, "/c.metallib") == .Full
+
+    let q_box = metal_core.pipeline.box_stage_compiler_queue(std.sync.Shared.share(q))
+    assert q_box != 0u64
+    assert !metal_core.pipeline.stage_compiler_box_is_sync(q_box)
+    assert metal_core.pipeline.try_enqueue_stage_metallib_via_box(q_box, "kernel void d(){}", 0x40000u32, 0i32, false, "/d.metallib") == 0i32
+
+    let st = metal_core.pipeline.stage_compiler_queue_stats(q)
+    assert st.pending == 2u64 && st.enqueued == 2u64 && st.deduped == 1u64 && st.dropped_full == 2u64 && st.in_flight == 2u64
+
+    metal_core.pipeline.close_stage_compiler_queue(q)
+    assert metal_core.pipeline.stage_compiler_queue_try_enqueue(q, "kernel void e(){}", 0x40000u32, 0i32, false, "/e.metallib") == .Closed
+    assert metal_core.pipeline.abort_queued_stage_compiler_jobs(q) == 2u64
+    let st2 = metal_core.pipeline.stage_compiler_queue_stats(q)
+    assert st2.pending == 0u64 && st2.in_flight == 0u64 && st2.dropped_abort == 2u64 && st2.dropped_closed == 1u64
+
+    metal_core.pipeline.unbox_stage_compiler_queue(q_box)
+    assert metal_core.pipeline.try_enqueue_stage_metallib_via_box(q_box, "kernel void f(){}", 0x40000u32, 0i32, false, "/f.metallib") == 0i32
+    metal_core.pipeline.drop_stage_compiler_queue(move q)
+}
+
+priv struct SlowWorkerGate {
+    started: std.sync.WaitFlag
+    ran: std.sync.Atomic<u64>
+    release: std.sync.WaitFlag
+}
+
+priv fn drop_slow_gate(move gate: std.sync.Shared<SlowWorkerGate>) {
+    std.sync.Shared.release_with(move gate) { move g =>
+        let SlowWorkerGate { started, release, .. } = g
+        std.sync.WaitFlag.close(move started)
+        std.sync.WaitFlag.close(move release)
+    }
+}
+
+test "stage compiler queue drains deduplicated parallel jobs on shutdown" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, port_guest_mem.GuestMemSys } {
+        let q = metal_core.pipeline.new_stage_compiler_queue(64u64, .Async)
+        let q_box = metal_core.pipeline.box_stage_compiler_queue(std.sync.Shared.share(q))
+        metal_core.pipeline.set_global_stage_compiler_box(q_box)
+        let gate = std.sync.Shared.new(SlowWorkerGate {
+            started: std.sync.WaitFlag.new()
+            ran: std.sync.Atomic.new(0u64)
+            release: std.sync.WaitFlag.new()
+        })
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0u64..4u64 {
+                metal_core.pipeline.stage_compiler_queue_add_worker(q)
+                tasks.push_linear(fork {
+                    let wq = std.sync.Shared.share(q)
+                    let wg = std.sync.Shared.share(gate)
+                    metal_core.pipeline.run_stage_compiler_queue_worker(move wq) { _, _, _, _, _ =>
+                        std.sync.Shared.with(wg) { g =>
+                            let _ = g.release.wait_timeout(5_000_000_000u64)
+                            let _ = g.ran.fetch_add(1u64, .SeqCst)
+                        }
+                        1i32
+                    }
+                    drop_slow_gate(move wg)
+                })
+            }
+            for i in 0u64..12u64 {
+                let p = "/cache/stage_$i.metallib"
+                let _ = metal_core.pipeline.try_enqueue_stage_metallib_via_box(q_box, "kernel void k(){}", 0x40000u32, 0i32, false, p)
+                let _ = metal_core.pipeline.try_enqueue_stage_metallib_via_box(q_box, "kernel void k(){}", 0x40000u32, 0i32, false, p)
+            }
+            std.sync.Shared.with(gate) { g => g.release.notify_all() }
+            let out = drain_stage_compiler_queue(q, q_box, 10_000u64, 5_000u64)
+            assert out.drained && out.all_exited && out.dropped == 0u64
+            assert metal_core.pipeline.global_stage_compiler_box() == 0u64
+            tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        }
+        let ran = std.sync.Shared.with(gate) { g => g.ran.load(.Acquire) }
+        let st = metal_core.pipeline.stage_compiler_queue_stats(q)
+        assert ran == 12u64 && st.completed_ok == 12u64 && st.deduped == 12u64 && st.in_flight == 0u64 && st.live_workers == 0u64
+        drop_slow_gate(move gate)
+        metal_core.pipeline.drop_stage_compiler_queue(move q)
+    }
+}
+
+test "stage compiler bounded drain aborts unstarted queued jobs on deadline" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, port_guest_mem.GuestMemSys } {
+        let q = metal_core.pipeline.new_stage_compiler_queue(32u64, .Async)
+        let q_box = metal_core.pipeline.box_stage_compiler_queue(std.sync.Shared.share(q))
+        let gate = std.sync.Shared.new(SlowWorkerGate {
+            started: std.sync.WaitFlag.new()
+            ran: std.sync.Atomic.new(0u64)
+            release: std.sync.WaitFlag.new()
+        })
+        scope {
+            metal_core.pipeline.stage_compiler_queue_add_worker(q)
+            let wt = fork {
+                let wq = std.sync.Shared.share(q)
+                let wg = std.sync.Shared.share(gate)
+                metal_core.pipeline.run_stage_compiler_queue_worker(move wq) { _, _, _, _, _ =>
+                    std.sync.Shared.with(wg) { g =>
+                        g.started.notify_all()
+                        let _ = g.release.wait_timeout(5_000_000_000u64)
+                        let _ = g.ran.fetch_add(1u64, .SeqCst)
+                    }
+                    1i32
+                }
+                drop_slow_gate(move wg)
+            }
+            for i in 0u64..5u64 {
+                assert metal_core.pipeline.stage_compiler_queue_try_enqueue(q, "kernel void k(){}", 0x40000u32, 0i32, false, "/slow_$i.metallib") == .Enqueued
+            }
+            assert (std.sync.Shared.with(gate) { g => g.started.wait_timeout(5_000_000_000u64) })
+
+            let t0 = std.sys.Clock.now()
+            let out = drain_stage_compiler_queue(q, q_box, 40u64, 0u64)
+            let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+            assert !out.drained && !out.all_exited && out.dropped == 4u64 && elapsed_ms < 2_000u64
+
+            std.sync.Shared.with(gate) { g => g.release.notify_all() }
+            std.tasks.Task.join_ok(move wt)
+        }
+        let ran = std.sync.Shared.with(gate) { g => g.ran.load(.Acquire) }
+        let st = metal_core.pipeline.stage_compiler_queue_stats(q)
+        assert ran == 1u64 && st.completed_ok == 1u64 && st.dropped_abort == 4u64 && st.in_flight == 0u64 && st.live_workers == 0u64
+        drop_slow_gate(move gate)
+        metal_core.pipeline.drop_stage_compiler_queue(move q)
+    }
+}
+
+test "stage compiler queue supports opt-in sync mode" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, port_guest_mem.GuestMemSys } {
+        let q = metal_core.pipeline.new_stage_compiler_queue(8u64, .Sync)
+        let q_box = metal_core.pipeline.box_stage_compiler_queue(std.sync.Shared.share(q))
+        assert metal_core.pipeline.stage_compiler_box_is_sync(q_box)
+        let gate = std.sync.Shared.new(SlowWorkerGate {
+            started: std.sync.WaitFlag.new()
+            ran: std.sync.Atomic.new(0u64)
+            release: std.sync.WaitFlag.new()
+        })
+        scope {
+            metal_core.pipeline.stage_compiler_queue_add_worker(q)
+            let wt = fork {
+                let wq = std.sync.Shared.share(q)
+                let wg = std.sync.Shared.share(gate)
+                metal_core.pipeline.run_stage_compiler_queue_worker(move wq) { _, _, _, _, out_path =>
+                    if out_path.ends_with("shared.metallib") {
+                        std.sync.Shared.with(wg) { g =>
+                            g.started.notify_all()
+                            let _ = g.release.wait_timeout(5_000_000_000u64)
+                            let _ = g.ran.fetch_add(1u64, .SeqCst)
+                        }
+                        1i32
+                    } else if out_path.ends_with("ok.metallib") {
+                        1i32
+                    } else {
+                        0i32
+                    }
+                }
+                drop_slow_gate(move wg)
+            }
+            assert metal_core.pipeline.try_enqueue_stage_metallib_via_box(q_box, "kernel void k(){}", 0x40000u32, 0i32, false, "/ok.metallib") == 1i32
+            assert metal_core.pipeline.try_enqueue_stage_metallib_via_box(q_box, "kernel void k(){}", 0x40000u32, 0i32, false, "/fail.metallib") == 0i32
+
+            let c1 = fork {
+                metal_core.pipeline.try_enqueue_stage_metallib_via_box(q_box, "kernel void k(){}", 0x40000u32, 0i32, false, "/shared.metallib")
+            }
+            assert (std.sync.Shared.with(gate) { g => g.started.wait_timeout(5_000_000_000u64) })
+            let c2 = fork {
+                metal_core.pipeline.try_enqueue_stage_metallib_via_box(q_box, "kernel void k(){}", 0x40000u32, 0i32, false, "/shared.metallib")
+            }
+            while metal_core.pipeline.stage_compiler_queue_stats(q).deduped == 0u64 {
+                let gen = metal_core.pipeline.stage_compiler_queue_snapshot_done(q)
+                if metal_core.pipeline.stage_compiler_queue_stats(q).deduped > 0u64 { break }
+                let _ = metal_core.pipeline.stage_compiler_queue_wait_done_timeout(q, gen, 1_000_000u64)
+            }
+            std.sync.Shared.with(gate) { g => g.release.notify_all() }
+            assert std.tasks.Task.join_ok(move c1) == 1i32
+            assert std.tasks.Task.join_ok(move c2) == 1i32
+
+            let out = drain_stage_compiler_queue(q, q_box, 5_000u64, 5_000u64)
+            assert out.drained && out.all_exited
+            std.tasks.Task.join_ok(move wt)
+        }
+        let ran = std.sync.Shared.with(gate) { g => g.ran.load(.Acquire) }
+        let st = metal_core.pipeline.stage_compiler_queue_stats(q)
+        assert ran == 1u64 && st.completed_ok == 2u64 && st.completed_err == 1u64 && st.deduped == 1u64 && st.sync_mode
+        drop_slow_gate(move gate)
+        metal_core.pipeline.drop_stage_compiler_queue(move q)
+    }
+}
+
+test "stage worker pool skips spawn under cache-only off jobs=0 and joins cleanly" {
+    provide { CliSyms, port_guest_mem.GuestMemSys, std.sys.Clock.Live } {
+        let p_co = provide { CacheOnlyTestEnv } { start_stage_worker_pool_from_env(8u32) }
+        assert p_co.is_none()
+        if move p_co is .Some(p) { let _ = shutdown_stage_worker_pool(move p, 0u64, 0u64) }
+
+        let off_v: Vec<(str, str)> = [("PORT_SHADER_CACHE", "off")]
+        let p_off = provide { PairsTestEnv(off_v) } { start_stage_worker_pool_from_env(8u32) }
+        assert p_off.is_none()
+        if move p_off is .Some(p) { let _ = shutdown_stage_worker_pool(move p, 0u64, 0u64) }
+
+        let zero_v: Vec<(str, str)> = [("PORT_SHADER_CACHE_JOBS", "0")]
+        let p_zero = provide { PairsTestEnv(zero_v) } { start_stage_worker_pool_from_env(8u32) }
+        assert p_zero.is_none()
+        if move p_zero is .Some(p) { let _ = shutdown_stage_worker_pool(move p, 0u64, 0u64) }
+        assert metal_core.pipeline.global_stage_compiler_box() == 0u64
+
+        let two_v: Vec<(str, str)> = [("PORT_SHADER_CACHE_JOBS", "2")]
+        let p_two = provide { PairsTestEnv(two_v) } { start_stage_worker_pool_from_env(8u32) }
+        assert p_two.is_some()
+        if move p_two is .Some(p) {
+            assert metal_core.pipeline.global_stage_compiler_box() != 0u64
+            let out = shutdown_stage_worker_pool(move p, 2_000u64, 2_000u64)
+            assert out.drained && out.all_exited && out.stats.live_workers == 0u64
+        }
+        assert metal_core.pipeline.global_stage_compiler_box() == 0u64
+    }
+}
