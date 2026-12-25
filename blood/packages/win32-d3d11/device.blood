@@ -280,6 +280,8 @@ priv fn d3d11_create_texture_common(
 ) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let v_hr = validate_usage_flags(usage, bind_flags, cpu_access, init_va != 0u64)
     if v_hr != S_OK { return v_hr }
+    let s_hr = validate_sharing_flags(usage, kind_data.misc_flags())
+    if s_hr != S_OK { return s_hr }
     let (layouts, total_bytes) = match (try d3d12_resources.get_copyable_footprints(d12_desc, 0u32, num_subs, 0u64)) {
         .Ok(v) => v
         .Err(e) => return e.to_hresult()
@@ -299,6 +301,9 @@ priv fn d3d11_create_texture_common(
                 return phr
             }
         }
+        let km_addr = if (kind_data.misc_flags() & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) != 0u32 {
+            alloc_keyed_mutex_slot(mut st)
+        } else { 0u64 }
         let rdata = ResourceData {
             res_id: rb_id
             staging_id: .None
@@ -306,6 +311,7 @@ priv fn d3d11_create_texture_common(
             is_default_heap: false
             physical_bytes: total_bytes
             eviction_priority: 0x7800_0000u32
+            km_addr
             kind: kind_data
             d12_desc
             footprints: move layouts
@@ -383,6 +389,9 @@ priv fn d3d11_create_texture_common(
     } else {
         .None
     }
+    let km_addr = if (kind_data.misc_flags() & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) != 0u32 {
+        alloc_keyed_mutex_slot(mut st)
+    } else { 0u64 }
     let rdata = ResourceData {
         res_id: tex_id
         staging_id: staging_opt
@@ -390,6 +399,7 @@ priv fn d3d11_create_texture_common(
         is_default_heap: true
         physical_bytes: total_bytes
         eviction_priority: 0x7800_0000u32
+        km_addr
         kind: kind_data
         d12_desc
         footprints: move layouts
@@ -666,6 +676,8 @@ pub fn device_create_buffer(
     if desc.byte_width == 0u32 { return E_INVALIDARG }
     let v_hr = validate_usage_flags(desc.usage, desc.bind_flags, desc.cpu_access_flags, p_init_va != 0u64)
     if v_hr != S_OK { return v_hr }
+    let s_hr = validate_sharing_flags(desc.usage, desc.misc_flags)
+    if s_hr != S_OK { return s_hr }
     if (desc.misc_flags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) != 0u32 {
         if desc.structure_byte_stride == 0u32 || (desc.byte_width % desc.structure_byte_stride) != 0u32 {
             return E_INVALIDARG
@@ -743,6 +755,9 @@ pub fn device_create_buffer(
             st.pending_staging.push(up_id)
         }
     }
+    let km_addr = if (desc.misc_flags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) != 0u32 {
+        alloc_keyed_mutex_slot(mut st)
+    } else { 0u64 }
     let rdata = ResourceData {
         res_id: rid
         staging_id: .None
@@ -750,6 +765,7 @@ pub fn device_create_buffer(
         is_default_heap: is_default
         physical_bytes: physical
         eviction_priority: 0x7800_0000u32
+        km_addr
         kind: .Buffer(desc)
         d12_desc
         footprints: []
@@ -1619,22 +1635,25 @@ priv fn device_create_shader_common(
     S_OK
 }
 
+// Honest `E_NOTIMPL` on GS/HS/DS creation until live D3D12 mesh-shader emulation
+// lands (matches `CreateGeometryShaderWithStreamOutput` slot 14 instead of
+// accepting the shader and silently dropping draws in `prepare_draw`).
 pub fn device_create_geometry_shader(
-    mut st: D3d11State, this_va: u64, bc_va: u64, bc_len: u64, linkage_va: u64, pp_va: u64,
+    mut st: D3d11State, this_va: u64, _bc_va: u64, _bc_len: u64, _linkage_va: u64, pp_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
-    device_create_shader_common(mut st, this_va, bc_va, bc_len, linkage_va, pp_va, .Geometry, .Geometry)
+    device_not_impl_out(mut st, this_va, pp_va)
 }
 
 pub fn device_create_hull_shader(
-    mut st: D3d11State, this_va: u64, bc_va: u64, bc_len: u64, linkage_va: u64, pp_va: u64,
+    mut st: D3d11State, this_va: u64, _bc_va: u64, _bc_len: u64, _linkage_va: u64, pp_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
-    device_create_shader_common(mut st, this_va, bc_va, bc_len, linkage_va, pp_va, .Hull, .Hull)
+    device_not_impl_out(mut st, this_va, pp_va)
 }
 
 pub fn device_create_domain_shader(
-    mut st: D3d11State, this_va: u64, bc_va: u64, bc_len: u64, linkage_va: u64, pp_va: u64,
+    mut st: D3d11State, this_va: u64, _bc_va: u64, _bc_len: u64, _linkage_va: u64, pp_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
-    device_create_shader_common(mut st, this_va, bc_va, bc_len, linkage_va, pp_va, .Domain, .Domain)
+    device_not_impl_out(mut st, this_va, pp_va)
 }
 
 pub fn device_create_vertex_shader(

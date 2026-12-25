@@ -212,11 +212,7 @@ pub fn dispatch_dxgi_resource1(
     if slot < 8u64 { return dispatch_dxgi_subobject_common(mut st, slot, args, owner) }
     match slot {
         // GetSharedHandle(pSharedHandle)
-        8u64 => {
-            if args.rdx != 0u64 { let _ = guest_wr_u64(args.rdx, 0u64) }
-            st.record_error(E_NOTIMPL)
-            E_NOTIMPL.to_u64()
-        }
+        8u64 => dxgi_res_get_shared_handle(mut st, owner, args.rdx).to_u64()
         // GetUsage(pUsage)
         9u64 => {
             if args.rdx == 0u64 { return E_INVALIDARG.to_u64() }
@@ -257,12 +253,9 @@ pub fn dispatch_dxgi_resource1(
             S_OK.to_u64()
         }
         // CreateSharedHandle(pAttributes, dwAccess, lpName, pHandle)
-        13u64 => {
-            let ph = args.arg(4u64)
-            if ph != 0u64 { let _ = guest_wr_u64(ph, 0u64) }
-            st.record_error(E_NOTIMPL)
-            E_NOTIMPL.to_u64()
-        }
+        13u64 => dxgi_res_create_shared_handle(
+            mut st, owner, args.rdx, args.u32(2u64), args.r9, args.arg(4u64),
+        ).to_u64()
         _ => E_NOTIMPL.to_u64()
     }
 }
@@ -272,6 +265,16 @@ pub fn dispatch_dxgi_surface2(
     slot: u64,
     args: Win64Args,
 ) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    provide { D3d11GdiHook.Unsupported } {
+        dispatch_dxgi_surface2_with_gdi(mut st, slot, args)
+    }
+}
+
+pub fn dispatch_dxgi_surface2_with_gdi(
+    mut st: D3d11State,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys, D3d11GdiHook } {
     let .Some((kind, owner, sub)) = dxgi_tearoff_owner_res(st, args.rcx) else { return E_INVALIDARG.to_u64() }
     if kind != .DxgiSurface2 { return E_INVALIDARG.to_u64() }
     if slot < 8u64 { return dispatch_dxgi_subobject_common(mut st, slot, args, owner) }
@@ -297,21 +300,13 @@ pub fn dispatch_dxgi_surface2(
             S_OK.to_u64()
         }
         // Map(pLockedRect, MapFlags)
-        9u64 => {
-            if args.rdx != 0u64 { let _ = guest_zero(args.rdx, 16u64) }
-            st.record_error(E_NOTIMPL)
-            E_NOTIMPL.to_u64()
-        }
+        9u64 => surf_map(mut st, owner, sub, args.rdx, args.u32(2u64)).to_u64()
         // Unmap()
-        10u64 => S_OK.to_u64()
+        10u64 => surf_unmap(mut st, owner, sub).to_u64()
         // GetDC(Discard, phdc)
-        11u64 => {
-            if args.r8 != 0u64 { let _ = guest_wr_u64(args.r8, 0u64) }
-            st.record_error(E_NOTIMPL)
-            E_NOTIMPL.to_u64()
-        }
+        11u64 => surf_get_dc(mut st, args.rcx, owner, sub, args.u32(1u64), args.r8).to_u64()
         // ReleaseDC(pDirtyRect)
-        12u64 => { st.record_error(E_NOTIMPL); E_NOTIMPL.to_u64() }
+        12u64 => surf_release_dc(mut st, args.rcx, owner, args.rdx).to_u64()
         // IDXGISurface2::GetResource(riid, ppParentResource, pSubresourceIndex)
         13u64 => {
             let hr = com_query_interface(mut st, owner, args.rdx, args.r8)
@@ -335,108 +330,18 @@ pub fn dispatch_dxgi_keyed_mutex(
     match slot {
         // AcquireSync(Key, dwMilliseconds)
         8u64 => {
-            let key = args.rdx
-            let .Some(rh) = st.resolve_handle(owner) else { return E_INVALIDARG.to_u64() }
-            let .Some(entry) = com_take_entry(mut st, rh) else { return E_INVALIDARG.to_u64() }
-            let hr: u32 = E_INVALIDARG
-            let updated = match move entry.payload {
-                .Buffer(r) => {
-                    if !r.keyed_mutex_owned && r.keyed_mutex_key == key {
-                        r.keyed_mutex_owned = true
-                        hr = S_OK
-                    } else {
-                        hr = WAIT_TIMEOUT
-                    }
-                    ComPayload.Buffer(move r)
-                }
-                .Texture1D(r) => {
-                    if !r.keyed_mutex_owned && r.keyed_mutex_key == key {
-                        r.keyed_mutex_owned = true
-                        hr = S_OK
-                    } else {
-                        hr = WAIT_TIMEOUT
-                    }
-                    ComPayload.Texture1D(move r)
-                }
-                .Texture2D(r) => {
-                    if !r.keyed_mutex_owned && r.keyed_mutex_key == key {
-                        r.keyed_mutex_owned = true
-                        hr = S_OK
-                    } else {
-                        hr = WAIT_TIMEOUT
-                    }
-                    ComPayload.Texture2D(move r)
-                }
-                .Texture3D(r) => {
-                    if !r.keyed_mutex_owned && r.keyed_mutex_key == key {
-                        r.keyed_mutex_owned = true
-                        hr = S_OK
-                    } else {
-                        hr = WAIT_TIMEOUT
-                    }
-                    ComPayload.Texture3D(move r)
-                }
-                other => move other
-            }
-            entry.payload = move updated
-            com_put_entry(mut st, rh, move entry)
-            hr.to_u64()
+            let addr = resource_km_addr(st, owner)
+            if addr == 0u64 { return E_INVALIDARG.to_u64() }
+            km_wait_acquire(addr, args.rdx, args.u32(2u64)).to_u64()
         }
         // ReleaseSync(Key)
         9u64 => {
-            let key = args.rdx
-            let .Some(rh) = st.resolve_handle(owner) else { return E_INVALIDARG.to_u64() }
-            let .Some(entry) = com_take_entry(mut st, rh) else { return E_INVALIDARG.to_u64() }
-            let hr: u32 = E_INVALIDARG
-            let updated = match move entry.payload {
-                .Buffer(r) => {
-                    if r.keyed_mutex_owned {
-                        r.keyed_mutex_owned = false
-                        r.keyed_mutex_key = key
-                        hr = S_OK
-                    } else {
-                        hr = E_FAIL
-                    }
-                    ComPayload.Buffer(move r)
-                }
-                .Texture1D(r) => {
-                    if r.keyed_mutex_owned {
-                        r.keyed_mutex_owned = false
-                        r.keyed_mutex_key = key
-                        hr = S_OK
-                    } else {
-                        hr = E_FAIL
-                    }
-                    ComPayload.Texture1D(move r)
-                }
-                .Texture2D(r) => {
-                    if r.keyed_mutex_owned {
-                        r.keyed_mutex_owned = false
-                        r.keyed_mutex_key = key
-                        hr = S_OK
-                    } else {
-                        hr = E_FAIL
-                    }
-                    ComPayload.Texture2D(move r)
-                }
-                .Texture3D(r) => {
-                    if r.keyed_mutex_owned {
-                        r.keyed_mutex_owned = false
-                        r.keyed_mutex_key = key
-                        hr = S_OK
-                    } else {
-                        hr = E_FAIL
-                    }
-                    ComPayload.Texture3D(move r)
-                }
-                other => move other
+            let addr = resource_km_addr(st, owner)
+            if addr == 0u64 { return E_INVALIDARG.to_u64() }
+            if km_is_owned(addr) {
+                st.flush_cmds(true)
             }
-            entry.payload = move updated
-            com_put_entry(mut st, rh, move entry)
-            if hr == S_OK {
-                st.flush_cmds(false)
-            }
-            hr.to_u64()
+            km_release(addr, args.rdx).to_u64()
         }
         _ => E_NOTIMPL.to_u64()
     }

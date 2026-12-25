@@ -1,0 +1,1193 @@
+/// Clean-room MIT/Apache-2.0 DXGI surface mapping (`IDXGISurface2::Map`/`Unmap`),
+/// GDI surface DC interop (`IDXGISurface1::{GetDC,ReleaseDC}` via additive
+/// `D3d11GdiHook`), within-process shared-resource registry (`GetSharedHandle`,
+/// `CreateSharedHandle`, `OpenSharedResource*`), atomic timed `IDXGIKeyedMutex`
+/// synchronization, and `IDXGIDevice3::{CreateSurface,QueryResourceResidency}`.
+///
+/// Zero process-global or TLS slots are used; all shared handles, active GDI
+/// DC records, and 16-byte atomic keyed-mutex slots are instance-owned by
+/// `D3d11State` and freed on `D3d11State.destroy()`.
+namespace win32_d3d11
+
+// ---------------------------------------------------------------------------
+// DXGI / Win32 interop constants (`dxgi.h`, `dxgi1_2.h`, `winerror.h`)
+// ---------------------------------------------------------------------------
+
+pub const E_ACCESSDENIED: u32 = 0x8007_0005
+pub const E_HANDLE: u32 = 0x8007_0006
+pub const DXGI_ERROR_NAME_ALREADY_EXISTS: u32 = 0x887A_002C
+
+pub const DXGI_MAP_READ: u32 = 1
+pub const DXGI_MAP_WRITE: u32 = 2
+pub const DXGI_MAP_DISCARD: u32 = 4
+
+pub const DXGI_SHARED_RESOURCE_READ: u32 = 0x8000_0000
+pub const DXGI_SHARED_RESOURCE_WRITE: u32 = 1
+pub const GENERIC_ALL: u32 = 0x1000_0000
+pub const GENERIC_WRITE: u32 = 0x4000_0000
+pub const MAXIMUM_ALLOWED: u32 = 0x0200_0000
+
+pub const DXGI_RESIDENCY_FULLY_RESIDENT: u32 = 1
+pub const KM_INFINITE: u32 = 0xFFFF_FFFF
+
+priv const SECURITY_ATTRIBUTES_SIZE: u64 = 24
+priv const DXGI_SURFACE_DESC_SIZE: u64 = 20
+priv const DXGI_MAPPED_RECT_SIZE: u64 = 16
+priv const MAX_SHARED_NAME_UNITS: u64 = 32768
+
+priv const LEGACY_SHARED_HANDLE_BASE: u64 = 0x4000_0004
+priv const NT_SHARED_HANDLE_BASE: u64 = 0x5000_0004
+
+priv const FMT_B8G8R8A8_UNORM: u32 = 87
+priv const FMT_B8G8R8A8_TYPELESS: u32 = 90
+priv const FMT_B8G8R8A8_UNORM_SRGB: u32 = 91
+
+// ---------------------------------------------------------------------------
+// Optional GDI DC hook for `IDXGISurface1::{GetDC, ReleaseDC}`
+// ---------------------------------------------------------------------------
+
+/// Optional host GDI bridge for `IDXGISurface1::{GetDC, ReleaseDC}`.
+/// Returns `(hdc, hbmp)` wrapping the mapped staging memory `(ptr, byte_len)`
+/// with row pitch `stride`, or `(0, 0)` when GDI external-surface DCs are not
+/// wired into the host runner.
+pub service D3d11GdiHook default D3d11GdiHook.Unsupported {
+    /// Return `true` when the active host layer can create real surface DCs.
+    fn is_supported() -> bool
+    /// Create a GDI DC + bitmap backed directly by `[ptr, ptr + byte_len)`.
+    fn create_surface_dc(width: u32, height: u32, stride: u32, ptr: u64, byte_len: u64) -> (u64, u64)
+    /// Destroy a DC + bitmap pair previously returned by `create_surface_dc`.
+    fn destroy_surface_dc(hdc: u64, hbmp: u64)
+}
+
+/// Default GDI hook reporting `GetDC` unsupported (`E_NOTIMPL`) honestly.
+pub layer D3d11GdiHook.Unsupported: D3d11GdiHook {
+    fn is_supported() -> bool { false }
+    fn create_surface_dc(_width: u32, _height: u32, _stride: u32, _ptr: u64, _byte_len: u64) -> (u64, u64) {
+        (0u64, 0u64)
+    }
+    fn destroy_surface_dc(_hdc: u64, _hbmp: u64) {}
+}
+
+/// Active GDI DC lock tracked per `IDXGISurface2` COM pointer (32 B).
+@derive(Copy, Eq)
+pub struct SurfaceDcEntry {
+    pub surf_va: u64
+    pub hdc: u64
+    pub hbmp: u64
+    pub subresource: u32
+    pub width: u32
+    pub height: u32
+}
+
+// ---------------------------------------------------------------------------
+// Within-process shared resource registry (instance-owned on `D3d11State`)
+// ---------------------------------------------------------------------------
+
+/// Weak legacy KMT shared handle binding (`IDXGIResource::GetSharedHandle`).
+@derive(Copy, Eq)
+pub struct SharedLegacyEntry {
+    pub handle: u64
+    pub owner_res_va: u64
+}
+
+/// Owned NT shared handle binding (`IDXGIResource1::CreateSharedHandle`).
+/// Holds one COM reference to `owner_res_va` until `close_shared_nt_handle` or
+/// `D3d11State.destroy()`.
+pub struct SharedNtEntry {
+    pub handle: u64
+    pub owner_res_va: u64
+    pub access: u32
+    pub inherit: bool
+    pub name_key: str
+}
+
+/// Instance-owned within-process registry for legacy and NT shared handles.
+pub struct SharedResourceRegistry {
+    pub legacy_next: u64
+    pub nt_next: u64
+    pub legacy: Vec<SharedLegacyEntry>
+    pub nt: Vec<SharedNtEntry>
+}
+
+pub fn SharedResourceRegistry.new() -> SharedResourceRegistry {
+    SharedResourceRegistry {
+        legacy_next: LEGACY_SHARED_HANDLE_BASE
+        nt_next: NT_SHARED_HANDLE_BASE
+        legacy: []
+        nt: []
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sharing flag, access right, SECURITY_ATTRIBUTES, and UTF-16 helpers
+// ---------------------------------------------------------------------------
+
+/// Validate D3D11 resource sharing `MiscFlags` against `Usage`.
+pub fn validate_sharing_flags(res_usage: u32, misc: u32) -> u32 {
+    let has_shared = (misc & D3D11_RESOURCE_MISC_SHARED) != 0u32
+    let has_keyed = (misc & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) != 0u32
+    let has_nt = (misc & D3D11_RESOURCE_MISC_SHARED_NTHANDLE) != 0u32
+    if has_shared && has_keyed { return E_INVALIDARG }
+    if has_nt && !(has_shared || has_keyed) { return E_INVALIDARG }
+    if (has_shared || has_keyed) && (res_usage == D3D11_USAGE_IMMUTABLE || res_usage == D3D11_USAGE_DYNAMIC) {
+        return E_INVALIDARG
+    }
+    if has_nt && res_usage == D3D11_USAGE_STAGING { return E_INVALIDARG }
+    S_OK
+}
+
+priv fn valid_shared_access(access: u32) -> bool {
+    let rights = DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE | GENERIC_ALL | GENERIC_WRITE
+    access != 0u32 && (access & (std.u32.MAX ^ rights)) == 0u32
+}
+
+priv fn shared_access_allows(granted: u32, requested: u32) -> bool {
+    if !valid_shared_access(granted) { return false }
+    if requested == MAXIMUM_ALLOWED { return true }
+    if !valid_shared_access(requested) { return false }
+    let g_read = (granted & (DXGI_SHARED_RESOURCE_READ | GENERIC_ALL)) != 0u32
+    let g_write = (granted & (DXGI_SHARED_RESOURCE_WRITE | GENERIC_WRITE | GENERIC_ALL)) != 0u32
+    let r_read = (requested & (DXGI_SHARED_RESOURCE_READ | GENERIC_ALL)) != 0u32
+    let r_write = (requested & (DXGI_SHARED_RESOURCE_WRITE | GENERIC_WRITE | GENERIC_ALL)) != 0u32
+    (!r_read || g_read) && (!r_write || g_write)
+}
+
+priv fn parse_security_attributes_inherit(attr_va: u64) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys } {
+    if attr_va == 0u64 { return .Ok(false) }
+    if !guest_range_ok(attr_va, SECURITY_ATTRIBUTES_SIZE) { return .Err(E_INVALIDARG) }
+    let .Some(n_len) = guest_rd_u32(attr_va) else { return .Err(E_INVALIDARG) }
+    if n_len.to_u64() != SECURITY_ATTRIBUTES_SIZE { return .Err(E_INVALIDARG) }
+    let .Some(sd) = guest_rd_u64(attr_va + 8u64) else { return .Err(E_INVALIDARG) }
+    if sd != 0u64 { return .Err(E_INVALIDARG) }
+    let .Some(inh) = guest_rd_u32(attr_va + 16u64) else { return .Err(E_INVALIDARG) }
+    .Ok(inh != 0u32)
+}
+
+priv fn read_guest_wide_opt(p_va: u64) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys } {
+    if p_va == 0u64 { return .Ok(.None) }
+    if p_va <= 0xFFFFu64 { return .Err(E_INVALIDARG) }
+    let raw = std.bytes.Bytes.new()
+    for i in 0u64..MAX_SHARED_NAME_UNITS {
+        let .Ok(off) = (try port_bytes.checked_mul_u64(i, 2u64)) else { return .Err(E_INVALIDARG) }
+        let .Ok(addr) = (try port_bytes.checked_add_u64(p_va, off)) else { return .Err(E_INVALIDARG) }
+        if !guest_range_ok(addr, 2u64) { return .Err(E_INVALIDARG) }
+        let ch = match (try port_guest_mem.rd_u16(addr)) {
+            .Ok(v) => v
+            .Err(_) => return .Err(E_INVALIDARG)
+        }
+        if ch == 0u16 {
+            let s = match (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())) {
+                .Ok(text) => move text
+                .Err(_) => return .Err(E_INVALIDARG)
+            }
+            return .Ok(.Some(move s))
+        }
+        raw.push_u16_le(ch)
+    }
+    .Err(E_INVALIDARG)
+}
+
+priv fn ascii_lowercase(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    match (try out.to_str()) {
+        .Ok(res) => move res
+        .Err(_) => s.clone()
+    }
+}
+
+priv fn device_is_removed(st: D3d11State) -> bool {
+    st.destroyed || st.dev.is_destroyed() || st.dev.device_removed_reason() != S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Shared handle creation, lookup, cleanup, and `ID3D11Device1::OpenShared*`
+// ---------------------------------------------------------------------------
+
+pub fn purge_legacy_shared_for_va(mut st: D3d11State, dead_va: u64) {
+    if st.shared_registry.legacy.is_empty() { return }
+    let taken = std.mem.replace(mut st.shared_registry.legacy, [])
+    let kept: Vec<SharedLegacyEntry> = []
+    for i in 0u64..taken.len() {
+        if taken[i].owner_res_va != dead_va {
+            kept.push(taken[i])
+        }
+    }
+    st.shared_registry.legacy = move kept
+}
+
+pub fn dxgi_res_get_shared_handle(
+    mut st: D3d11State,
+    owner_res_va: u64,
+    p_handle_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if p_handle_va == 0u64 || !guest_wr_u64(p_handle_va, 0u64) { return E_INVALIDARG }
+    if device_is_removed(st) { return DXGI_ERROR_DEVICE_REMOVED }
+    let .Some(info) = read_res_view_info(st, owner_res_va) else { return E_INVALIDARG }
+    let has_base = (info.misc_flags & (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)) != 0u32
+    let has_nt = (info.misc_flags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE) != 0u32
+    if !has_base || has_nt { return E_INVALIDARG }
+    for i in 0u64..st.shared_registry.legacy.len() {
+        let e = st.shared_registry.legacy[i]
+        if e.owner_res_va == owner_res_va {
+            let _ = guest_wr_u64(p_handle_va, e.handle)
+            return S_OK
+        }
+    }
+    let handle = st.shared_registry.legacy_next
+    st.shared_registry.legacy_next += 4u64
+    st.shared_registry.legacy.push(SharedLegacyEntry { handle, owner_res_va })
+    let _ = guest_wr_u64(p_handle_va, handle)
+    S_OK
+}
+
+pub fn dxgi_res_create_shared_handle(
+    mut st: D3d11State,
+    owner_res_va: u64,
+    p_attr_va: u64,
+    access: u32,
+    p_name_va: u64,
+    p_handle_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if p_handle_va == 0u64 || !guest_wr_u64(p_handle_va, 0u64) { return E_INVALIDARG }
+    if device_is_removed(st) { return DXGI_ERROR_DEVICE_REMOVED }
+    let inherit = match parse_security_attributes_inherit(p_attr_va) {
+        .Ok(b) => b
+        .Err(hr) => return hr
+    }
+    let name_opt = match read_guest_wide_opt(p_name_va) {
+        .Ok(n) => move n
+        .Err(hr) => return hr
+    }
+    let .Some(info) = read_res_view_info(st, owner_res_va) else { return E_INVALIDARG }
+    if (info.misc_flags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE) == 0u32 { return E_INVALIDARG }
+    if !valid_shared_access(access) { return E_INVALIDARG }
+    let name_key = match move name_opt {
+        .Some(raw) => if raw.is_empty() { "" } else { ascii_lowercase(raw) }
+        .None => ""
+    }
+    if !name_key.is_empty() {
+        for i in 0u64..st.shared_registry.nt.len() {
+            if st.shared_registry.nt[i].name_key == name_key {
+                return DXGI_ERROR_NAME_ALREADY_EXISTS
+            }
+        }
+    }
+    let handle = st.shared_registry.nt_next
+    st.shared_registry.nt_next += 4u64
+    let _ = com_add_ref(mut st, owner_res_va)
+    st.shared_registry.nt.push(SharedNtEntry {
+        handle
+        owner_res_va
+        access
+        inherit
+        name_key: move name_key
+    })
+    let _ = guest_wr_u64(p_handle_va, handle)
+    S_OK
+}
+
+/// Close a within-process NT shared handle issued by `IDXGIResource1::CreateSharedHandle`,
+/// retiring any registered name and releasing its reference to the owning resource.
+pub fn close_shared_nt_handle(
+    mut st: D3d11State,
+    handle: u64,
+) -> bool needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if handle == 0u64 { return false }
+    let taken = std.mem.replace(mut st.shared_registry.nt, [])
+    let kept: Vec<SharedNtEntry> = Vec.with_capacity(taken.len())
+    let release_va: u64 = 0u64
+    let found = false
+    for item in move taken {
+        if !found && item.handle == handle {
+            release_va = item.owner_res_va
+            found = true
+        } else {
+            kept.push(move item)
+        }
+    }
+    st.shared_registry.nt = move kept
+    if found && release_va != 0u64 {
+        let _ = com_release(mut st, release_va)
+    }
+    found
+}
+
+/// Close a within-process NT shared handle (`D3d11State` method alias).
+pub fn D3d11State.close_shared_nt_handle(
+    mut st: D3d11State,
+    handle: u64,
+) -> bool needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    close_shared_nt_handle(mut st, handle)
+}
+
+priv fn lookup_legacy_shared_va(st: D3d11State, handle: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if handle == 0u64 { return .None }
+    for i in 0u64..st.shared_registry.legacy.len() {
+        let e = st.shared_registry.legacy[i]
+        if e.handle == handle {
+            return if st.resolve_handle(e.owner_res_va).is_some() { .Some(e.owner_res_va) } else { .None }
+        }
+    }
+    .None
+}
+
+priv fn lookup_nt_shared_va(st: D3d11State, handle: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if handle == 0u64 { return .None }
+    for i in 0u64..st.shared_registry.nt.len() {
+        if st.shared_registry.nt[i].handle == handle {
+            let va = st.shared_registry.nt[i].owner_res_va
+            return if st.resolve_handle(va).is_some() { .Some(va) } else { .None }
+        }
+    }
+    .None
+}
+
+priv fn open_shared_common_qi(
+    mut st: D3d11State,
+    owner_va: u64,
+    riid_va: u64,
+    pp_res_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if riid_va == 0u64 { return E_INVALIDARG }
+    if !guest_range_ok(riid_va, 16u64) { return E_POINTER }
+    if pp_res_va == 0u64 { return E_POINTER }
+    com_query_interface(mut st, owner_va, riid_va, pp_res_va)
+}
+
+/// `ID3D11Device::OpenSharedResource` (slot 28) — within-process legacy KMT handle.
+pub fn device_open_shared_resource(
+    mut st: D3d11State,
+    this_va: u64,
+    handle: u64,
+    riid_va: u64,
+    pp_res_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pp_res_va != 0u64 && !guest_wr_u64(pp_res_va, 0u64) { return E_POINTER }
+    if !st.is_live_kind(this_va, .Device) { return E_INVALIDARG }
+    if device_is_removed(st) { return DXGI_ERROR_DEVICE_REMOVED }
+    let .Some(owner_va) = lookup_legacy_shared_va(st, handle) else { return E_INVALIDARG }
+    open_shared_common_qi(mut st, owner_va, riid_va, pp_res_va)
+}
+
+/// `ID3D11Device1::OpenSharedResource1` (slot 48) — within-process NT shared handle.
+/// Unknown or cross-process NT handles honestly return `E_INVALIDARG`.
+pub fn device_open_shared_resource1(
+    mut st: D3d11State,
+    this_va: u64,
+    handle: u64,
+    riid_va: u64,
+    pp_res_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pp_res_va != 0u64 && !guest_wr_u64(pp_res_va, 0u64) { return E_POINTER }
+    if !st.is_live_kind(this_va, .Device) { return E_INVALIDARG }
+    if device_is_removed(st) { return DXGI_ERROR_DEVICE_REMOVED }
+    let .Some(owner_va) = lookup_nt_shared_va(st, handle) else { return E_INVALIDARG }
+    open_shared_common_qi(mut st, owner_va, riid_va, pp_res_va)
+}
+
+/// `ID3D11Device1::OpenSharedResourceByName` (slot 49) — within-process named NT handle.
+/// Unknown or cross-process names honestly return `E_INVALIDARG`.
+pub fn device_open_shared_resource_by_name(
+    mut st: D3d11State,
+    this_va: u64,
+    p_name_va: u64,
+    access: u32,
+    riid_va: u64,
+    pp_res_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pp_res_va != 0u64 && !guest_wr_u64(pp_res_va, 0u64) { return E_POINTER }
+    if !st.is_live_kind(this_va, .Device) || access == 0u32 { return E_INVALIDARG }
+    if device_is_removed(st) { return DXGI_ERROR_DEVICE_REMOVED }
+    let .Ok(.Some(raw_name)) = read_guest_wide_opt(p_name_va) else { return E_INVALIDARG }
+    if raw_name.is_empty() { return E_INVALIDARG }
+    let key = ascii_lowercase(raw_name)
+    let found_va: u64 = 0u64
+    let granted: u32 = 0u32
+    let matched = false
+    for i in 0u64..st.shared_registry.nt.len() {
+        if st.shared_registry.nt[i].name_key == key {
+            found_va = st.shared_registry.nt[i].owner_res_va
+            granted = st.shared_registry.nt[i].access
+            matched = true
+        }
+    }
+    if !matched || st.resolve_handle(found_va).is_none() { return E_INVALIDARG }
+    if !shared_access_allows(granted, access) { return E_ACCESSDENIED }
+    open_shared_common_qi(mut st, found_va, riid_va, pp_res_va)
+}
+
+// ---------------------------------------------------------------------------
+// IDXGISurface2::Map / Unmap and IDXGISurface1::GetDC / ReleaseDC
+// ---------------------------------------------------------------------------
+
+priv struct SurfTexSnap {
+    res_id: d3d12_resources.ResourceId
+    staging_id: Option<d3d12_resources.ResourceId>
+    is_linear_staging: bool
+    is_default_heap: bool
+    physical_bytes: u64
+    desc: Texture2dDesc
+    sub_count: u32
+    fp: d3d12_types.PlacedFootprint
+    num_rows: u32
+}
+
+priv fn snap_surface_tex2d(
+    st: D3d11State,
+    owner_res_va: u64,
+    sub: u32,
+) -> Option<(ComHandle, SurfTexSnap)> needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.resolve_handle(owner_res_va) else { return .None }
+    match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .Texture2D(r) => match r.kind {
+                .Texture2D(d) => {
+                    let n = r.footprints.len().to_u32()
+                    let (fp, nr) = if sub < n {
+                        let lay = r.footprints[sub.to_u64()]
+                        (lay.footprint, lay.num_rows)
+                    } else {
+                        (d3d12_types.PlacedFootprint {}, 0u32)
+                    }
+                    .Some((h, SurfTexSnap {
+                        res_id: r.res_id
+                        staging_id: r.staging_id
+                        is_linear_staging: r.is_linear_staging_tex
+                        is_default_heap: r.is_default_heap
+                        physical_bytes: r.physical_bytes
+                        desc: d
+                        sub_count: n
+                        fp
+                        num_rows: nr
+                    }))
+                }
+                _ => .None
+            }
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn reserve_dxgi_surface_map(
+    mut st: D3d11State,
+    h: ComHandle,
+    sub: u32,
+    map_type: u32,
+    writable: bool,
+) -> bool {
+    let .Some(entry) = com_take_entry(mut st, h) else { return false }
+    let ok = false
+    let updated = match move entry.payload {
+        .Texture2D(r) => {
+            if find_mapped_sub(r.mapped.view_of(), sub).is_none() {
+                r.mapped.push(MappedSubState { subresource: sub, map_type, writable, from_dxgi: true })
+                ok = true
+            }
+            ComPayload.Texture2D(move r)
+        }
+        other => move other
+    }
+    entry.payload = move updated
+    com_put_entry(mut st, h, move entry)
+    ok
+}
+
+priv fn unreserve_dxgi_surface_map(mut st: D3d11State, h: ComHandle, sub: u32) {
+    let .Some(entry) = com_take_entry(mut st, h) else { return }
+    let updated = match move entry.payload {
+        .Texture2D(r) => {
+            if find_mapped_sub(r.mapped.view_of(), sub) is .Some(idx) {
+                match (try r.mapped.swap_remove(idx)) { .Ok(_) => {}, .Err(e) => { let _ = e } }
+            }
+            ComPayload.Texture2D(move r)
+        }
+        other => move other
+    }
+    entry.payload = move updated
+    com_put_entry(mut st, h, move entry)
+}
+
+priv fn ensure_surface_staging(
+    mut st: D3d11State,
+    h: ComHandle,
+    snap: SurfTexSnap,
+) -> Result<(d3d12_resources.ResourceId, bool), u32> needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if snap.is_linear_staging {
+        return .Ok((snap.res_id, true))
+    }
+    if snap.staging_id is .Some(sid) {
+        return .Ok((sid, true))
+    }
+    let sid = match create_readback_buffer(mut st, snap.physical_bytes, "d3d11-dxgi-surf-staging") {
+        .Ok(id) => id
+        .Err(hr) => return .Err(hr)
+    }
+    let .Some(entry) = com_take_entry(mut st, h) else {
+        st.destroy_res_quiet(sid)
+        return .Err(E_FAIL)
+    }
+    let stored = false
+    let updated = match move entry.payload {
+        .Texture2D(r) => {
+            r.staging_id = .Some(sid)
+            stored = true
+            ComPayload.Texture2D(move r)
+        }
+        other => move other
+    }
+    entry.payload = move updated
+    com_put_entry(mut st, h, move entry)
+    if !stored {
+        st.destroy_res_quiet(sid)
+        return .Err(E_FAIL)
+    }
+    .Ok((sid, false))
+}
+
+priv fn prepare_surface_cpu_access(
+    mut st: D3d11State,
+    h: ComHandle,
+    snap: SurfTexSnap,
+    sub: u32,
+    need_readback: bool,
+) -> Result<(d3d12_resources.ResourceId, u64), u32> needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let (staging_id, had_staging) = match ensure_surface_staging(mut st, h, snap) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    if snap.is_linear_staging {
+        st.flush_cmds(true)
+    } else if need_readback {
+        if !st.cmd_open { return .Err(E_FAIL) }
+        st.transition_all_to(snap.res_id, snap.is_default_heap, d3d12_resources.STATE_COPY_SOURCE)
+        let dst_loc = d3d12_cmdlist.TextureCopyLocation.footprint(staging_id, snap.fp)
+        let src_loc = d3d12_cmdlist.TextureCopyLocation.subresource(snap.res_id, sub)
+        if (try st.rt.copy_texture_region(st.dev, st.cmdlist_id, dst_loc, 0u32, 0u32, 0u32, src_loc, .None)) is .Err(e) {
+            return .Err(e.to_hresult())
+        }
+        st.has_pending_cmds = true
+        st.flush_cmds(true)
+    } else if had_staging {
+        st.flush_cmds(true)
+    }
+    if device_is_removed(st) { return .Err(DXGI_ERROR_DEVICE_REMOVED) }
+    match (try st.dev.map_resource(staging_id, 0u32)) {
+        .Ok(base_ptr) => .Ok((staging_id, base_ptr))
+        .Err(e) => .Err(e.to_hresult())
+    }
+}
+
+priv fn upload_surface_region(
+    mut st: D3d11State,
+    tex_id: d3d12_resources.ResourceId,
+    staging_id: d3d12_resources.ResourceId,
+    sub: u32,
+    fp: d3d12_types.PlacedFootprint,
+    dst_x: u32,
+    dst_y: u32,
+    src_box: Option<d3d12_resources.SubresourceBox>,
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if !st.cmd_open { return E_FAIL }
+    st.transition_all_to(tex_id, true, d3d12_resources.STATE_COPY_DEST)
+    let dst_loc = d3d12_cmdlist.TextureCopyLocation.subresource(tex_id, sub)
+    let src_loc = d3d12_cmdlist.TextureCopyLocation.footprint(staging_id, fp)
+    if (try st.rt.copy_texture_region(st.dev, st.cmdlist_id, dst_loc, dst_x, dst_y, 0u32, src_loc, src_box)) is .Err(e) {
+        return e.to_hresult()
+    }
+    st.has_pending_cmds = true
+    st.flush_cmds(true)
+    if device_is_removed(st) { DXGI_ERROR_DEVICE_REMOVED } else { S_OK }
+}
+
+/// `IDXGISurface::Map` (slot 9). `DXGI_MAPPED_RECT` is `{ Pitch: i32 @ +0, pBits: *mut u8 @ +8 }` (16 B).
+pub fn surf_map(
+    mut st: D3d11State,
+    owner_res_va: u64,
+    sub: u32,
+    p_rect_va: u64,
+    flags: u32,
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if p_rect_va == 0u64 || !guest_zero(p_rect_va, DXGI_MAPPED_RECT_SIZE) { return E_INVALIDARG }
+    let valid_mask = DXGI_MAP_READ | DXGI_MAP_WRITE | DXGI_MAP_DISCARD
+    let has_read = (flags & DXGI_MAP_READ) != 0u32
+    let has_write = (flags & DXGI_MAP_WRITE) != 0u32
+    let has_discard = (flags & DXGI_MAP_DISCARD) != 0u32
+    if (flags & (std.u32.MAX ^ valid_mask)) != 0u32 || (!has_read && !has_write) || (has_discard && (!has_write || has_read)) {
+        return E_INVALIDARG
+    }
+    if device_is_removed(st) { return DXGI_ERROR_DEVICE_REMOVED }
+    let .Some((h, snap)) = snap_surface_tex2d(st, owner_res_va, sub) else { return E_INVALIDARG }
+    if sub >= snap.sub_count { return E_INVALIDARG }
+    if snap.desc.sample_count > 1u32 { return DXGI_ERROR_INVALID_CALL }
+    if !reserve_dxgi_surface_map(mut st, h, sub, flags, has_write) {
+        return DXGI_ERROR_WAS_STILL_DRAWING
+    }
+    let need_readback = has_read || (has_write && !has_discard)
+    let (_, base_ptr) = match prepare_surface_cpu_access(mut st, h, snap, sub, need_readback) {
+        .Ok(v) => v
+        .Err(hr) => {
+            unreserve_dxgi_surface_map(mut st, h, sub)
+            return hr
+        }
+    }
+    let _ = guest_wr_u32(p_rect_va, snap.fp.row_pitch)
+    let _ = guest_wr_u64(p_rect_va + 8u64, base_ptr + snap.fp.offset)
+    S_OK
+}
+
+/// `IDXGISurface::Unmap` (slot 10).
+pub fn surf_unmap(
+    mut st: D3d11State,
+    owner_res_va: u64,
+    sub: u32,
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.resolve_handle(owner_res_va) else { return E_INVALIDARG }
+    let .Some(entry) = com_take_entry(mut st, h) else { return E_INVALIDARG }
+    let found = false
+    let is_dc_lock = false
+    let writable = false
+    let need_upload = false
+    let unmap_buf = d3d12_resources.ResourceId.null()
+    let tex_dst = d3d12_resources.ResourceId.null()
+    let fp = d3d12_types.PlacedFootprint {}
+    let updated = match move entry.payload {
+        .Texture2D(r) => {
+            if find_mapped_sub(r.mapped.view_of(), sub) is .Some(idx) {
+                let ms = r.mapped[idx]
+                if ms.from_dxgi && ms.map_type == 0u32 {
+                    is_dc_lock = true
+                } else {
+                    found = true
+                    writable = ms.writable
+                    match (try r.mapped.swap_remove(idx)) { .Ok(_) => {}, .Err(e) => { let _ = e } }
+                    if r.is_linear_staging_tex {
+                        unmap_buf = r.res_id
+                    } else if r.staging_id is .Some(sid) {
+                        unmap_buf = sid
+                        tex_dst = r.res_id
+                        fp = r.footprints[sub.to_u64()].footprint
+                        need_upload = writable
+                    }
+                }
+            }
+            ComPayload.Texture2D(move r)
+        }
+        other => move other
+    }
+    entry.payload = move updated
+    com_put_entry(mut st, h, move entry)
+    if is_dc_lock { return DXGI_ERROR_INVALID_CALL }
+    if !found { return S_OK }
+    st.unmap_res_quiet(unmap_buf)
+    if need_upload {
+        return upload_surface_region(mut st, tex_dst, unmap_buf, sub, fp, 0u32, 0u32, .None)
+    }
+    if device_is_removed(st) { DXGI_ERROR_DEVICE_REMOVED } else { S_OK }
+}
+
+priv fn find_surface_dc_index(st: D3d11State, surf_va: u64) -> Option<u64> {
+    for i in 0u64..st.active_surface_dcs.len() {
+        if st.active_surface_dcs[i].surf_va == surf_va {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn take_surface_dc(mut st: D3d11State, surf_va: u64) -> Option<SurfaceDcEntry> {
+    let .Some(idx) = find_surface_dc_index(st, surf_va) else { return .None }
+    match (try st.active_surface_dcs.swap_remove(idx)) {
+        .Ok(e) => .Some(e)
+        .Err(_) => .None
+    }
+}
+
+priv fn unbind_rtv_resource(
+    mut st: D3d11State,
+    owner_res_va: u64,
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    for i in 0u64..st.ctx.rtvs.len() {
+        let rtv_va = st.ctx.rtvs[i]
+        if rtv_va == 0u64 { continue }
+        let matched = if st.resolve_handle(rtv_va) is .Some(h) {
+            match st.slots[h.index().to_u64()].entry {
+                .Some(e) => if e.payload is .Rtv(v) { v.resource_va == owner_res_va } else { false }
+                .None => false
+            }
+        } else { false }
+        if matched {
+            st.ctx.rtvs[i] = 0u64
+            let _ = com_release(mut st, rtv_va)
+            st.dirty |= DIRTY_OM
+        }
+    }
+}
+
+/// Clean up an unreleased `IDXGISurface1::GetDC` lock when its COM surface is freed.
+pub fn cleanup_surface_dc_on_release(
+    mut st: D3d11State,
+    surf_va: u64,
+    owner_res_va: u64,
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let .Some(dc) = take_surface_dc(mut st, surf_va) else { return }
+    st.pending_destroy_dcs.push((dc.hdc, dc.hbmp))
+    if st.resolve_handle(owner_res_va) is .Some(h) {
+        let unmap_buf = d3d12_resources.ResourceId.null()
+        if com_take_entry(mut st, h) is .Some(entry) {
+            let updated = match move entry.payload {
+                .Texture2D(r) => {
+                    if find_mapped_sub(r.mapped.view_of(), dc.subresource) is .Some(idx) {
+                        match (try r.mapped.swap_remove(idx)) { .Ok(_) => {}, .Err(e) => { let _ = e } }
+                    }
+                    unmap_buf = if r.is_linear_staging_tex { r.res_id } else { r.staging_id ?? d3d12_resources.ResourceId.null() }
+                    ComPayload.Texture2D(move r)
+                }
+                other => move other
+            }
+            entry.payload = move updated
+            com_put_entry(mut st, h, move entry)
+        }
+        st.unmap_res_quiet(unmap_buf)
+    }
+}
+
+/// `IDXGISurface1::GetDC` (slot 11).
+pub fn surf_get_dc(
+    mut st: D3d11State,
+    surf_va: u64,
+    owner_res_va: u64,
+    sub: u32,
+    discard: u32,
+    p_hdc_va: u64,
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys, D3d11GdiHook } {
+    if p_hdc_va == 0u64 || !guest_wr_u64(p_hdc_va, 0u64) { return E_INVALIDARG }
+    if device_is_removed(st) { return DXGI_ERROR_DEVICE_REMOVED }
+    let .Some((h, snap)) = snap_surface_tex2d(st, owner_res_va, sub) else { return DXGI_ERROR_INVALID_CALL }
+    let d = snap.desc
+    let is_bgra = d.format == FMT_B8G8R8A8_UNORM || d.format == FMT_B8G8R8A8_TYPELESS || d.format == FMT_B8G8R8A8_UNORM_SRGB
+    if (d.misc_flags & D3D11_RESOURCE_MISC_GDI_COMPATIBLE) == 0u32 || d.sample_count > 1u32 || !is_bgra {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    if sub >= snap.sub_count { return E_INVALIDARG }
+    if find_surface_dc_index(st, surf_va).is_some() { return DXGI_ERROR_INVALID_CALL }
+    if !D3d11GdiHook.is_supported() {
+        st.record_error(E_NOTIMPL)
+        return E_NOTIMPL
+    }
+    if !reserve_dxgi_surface_map(mut st, h, sub, 0u32, true) {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    let (staging_id, base_ptr) = match prepare_surface_cpu_access(mut st, h, snap, sub, discard == 0u32) {
+        .Ok(v) => v
+        .Err(hr) => {
+            unreserve_dxgi_surface_map(mut st, h, sub)
+            return hr
+        }
+    }
+    let mips = std.num.max(d.mip_levels, 1u32)
+    let mip = sub % mips
+    let width = std.num.max(d.width >> mip, 1u32)
+    let height = std.num.max(d.height >> mip, 1u32)
+    let stride = snap.fp.row_pitch
+    let byte_len = stride.to_u64() * snap.num_rows.to_u64()
+    let (hdc, hbmp) = D3d11GdiHook.create_surface_dc(width, height, stride, base_ptr + snap.fp.offset, byte_len)
+    if hdc == 0u64 {
+        st.unmap_res_quiet(staging_id)
+        unreserve_dxgi_surface_map(mut st, h, sub)
+        st.record_error(E_NOTIMPL)
+        return E_NOTIMPL
+    }
+    st.active_surface_dcs.push(SurfaceDcEntry { surf_va, hdc, hbmp, subresource: sub, width, height })
+    unbind_rtv_resource(mut st, owner_res_va)
+    let _ = guest_wr_u64(p_hdc_va, hdc)
+    S_OK
+}
+
+/// `IDXGISurface1::ReleaseDC` (slot 12).
+pub fn surf_release_dc(
+    mut st: D3d11State,
+    surf_va: u64,
+    owner_res_va: u64,
+    p_dirty_rect_va: u64,
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys, D3d11GdiHook } {
+    let .Some(dc) = take_surface_dc(mut st, surf_va) else { return DXGI_ERROR_INVALID_CALL }
+    D3d11GdiHook.destroy_surface_dc(dc.hdc, dc.hbmp)
+    let .Some((h, snap)) = snap_surface_tex2d(st, owner_res_va, dc.subresource) else { return E_INVALIDARG }
+    unreserve_dxgi_surface_map(mut st, h, dc.subresource)
+    let staging_id = if snap.is_linear_staging {
+        snap.res_id
+    } else if snap.staging_id is .Some(sid) {
+        sid
+    } else {
+        return E_FAIL
+    }
+    st.unmap_res_quiet(staging_id)
+    if snap.is_linear_staging {
+        return if device_is_removed(st) { DXGI_ERROR_DEVICE_REMOVED } else { S_OK }
+    }
+    let dst_x: u32 = 0u32
+    let dst_y: u32 = 0u32
+    let src_box: Option<d3d12_resources.SubresourceBox> = .None
+    if p_dirty_rect_va != 0u64 {
+        let .Some(r) = read_guest_rect(p_dirty_rect_va) else { return E_INVALIDARG }
+        let w_i = dc.width.to_i32()
+        let h_i = dc.height.to_i32()
+        let left = std.num.clamp(r.left, 0i32, w_i).to_u32()
+        let top = std.num.clamp(r.top, 0i32, h_i).to_u32()
+        let right = std.num.clamp(r.right, 0i32, w_i).to_u32()
+        let bottom = std.num.clamp(r.bottom, 0i32, h_i).to_u32()
+        if right <= left || bottom <= top {
+            return S_OK
+        }
+        dst_x = left
+        dst_y = top
+        src_box = .Some(d3d12_resources.SubresourceBox {
+            left, top, front: 0u32, right, bottom, back: 1u32
+        })
+    }
+    upload_surface_region(mut st, snap.res_id, staging_id, dc.subresource, snap.fp, dst_x, dst_y, src_box)
+}
+
+// ---------------------------------------------------------------------------
+// Atomic timed `IDXGIKeyedMutex` (16-byte `PROT_RW` slot: `[state, key]`)
+// ---------------------------------------------------------------------------
+
+priv const KM_FREE: u64 = 0
+priv const KM_OWNED: u64 = 1
+priv const KM_ABANDONED: u64 = 2
+priv const KM_BUSY: u64 = 3
+priv const KM_SPIN_ITERS: u32 = 64
+priv const KM_MAX_SLEEP_NS: u64 = 200_000
+
+/// Snapshot of a pending `IDXGIKeyedMutex::AcquireSync` call so a host runner
+/// can release its `D3d11State` lock while waiting for another thread's `ReleaseSync`.
+@derive(Copy, Eq, Show)
+pub struct KeyedMutexWait {
+    priv km_addr: u64
+    pub key: u64
+    pub timeout_ms: u32
+}
+
+/// Wait on a prepared `KeyedMutexWait` without touching `D3d11State`.
+pub fn KeyedMutexWait.acquire(w: KeyedMutexWait) -> u32 needs { port_guest_mem.GuestMemSys } {
+    km_wait_acquire(w.km_addr, w.key, w.timeout_ms)
+}
+
+pub fn alloc_keyed_mutex_slot(mut st: D3d11State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(addr) = com_alloc_header(mut st) else { return 0u64 }
+    let _ = (try port_guest_mem.atomic_store_u64(addr, KM_FREE, .Relaxed)).is_ok()
+    let _ = (try port_guest_mem.atomic_store_u64(addr + 8u64, 0u64, .Release)).is_ok()
+    st.km_slots.push(addr)
+    addr
+}
+
+pub fn km_abandon_if_owned(addr: u64) needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return }
+    loop (spins: u32 = 0u32) {
+        let s = match (try port_guest_mem.atomic_load_u64(addr, .Acquire)) {
+            .Ok(v) => v
+            .Err(_) => return
+        }
+        if s == KM_OWNED {
+            let cas = match (try port_guest_mem.atomic_cas_u64(addr, KM_OWNED, KM_ABANDONED, .AcqRel, .Relaxed)) {
+                .Ok(c) => c
+                .Err(_) => return
+            }
+            if cas.exchanged { return }
+        } else if s == KM_BUSY && spins < 10_000u32 {
+            port_guest_mem.fence(.Acquire)
+            continue(spins + 1u32)
+        } else {
+            return
+        }
+        continue(spins + 1u32)
+    }
+}
+
+pub fn km_force_abandon(addr: u64) needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return }
+    let _ = (try port_guest_mem.atomic_store_u64(addr, KM_ABANDONED, .Release)).is_ok()
+}
+
+pub fn km_is_owned(addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    match (try port_guest_mem.atomic_load_u64(addr, .Acquire)) {
+        .Ok(v) => v == KM_OWNED
+        .Err(_) => false
+    }
+}
+
+pub fn km_try_acquire(addr: u64, want_key: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return E_INVALIDARG }
+    loop {
+        let s = match (try port_guest_mem.atomic_load_u64(addr, .Acquire)) {
+            .Ok(v) => v
+            .Err(_) => return E_INVALIDARG
+        }
+        if s == KM_ABANDONED { return WAIT_ABANDONED }
+        if s == KM_OWNED { return WAIT_TIMEOUT }
+        if s == KM_BUSY {
+            port_guest_mem.fence(.Acquire)
+            continue
+        }
+        let cas = match (try port_guest_mem.atomic_cas_u64(addr, KM_FREE, KM_BUSY, .Acquire, .Relaxed)) {
+            .Ok(c) => c
+            .Err(_) => return E_INVALIDARG
+        }
+        if !cas.exchanged { continue }
+        let cur_key = match (try port_guest_mem.atomic_load_u64(addr + 8u64, .Relaxed)) {
+            .Ok(v) => v
+            .Err(_) => {
+                let _ = (try port_guest_mem.atomic_store_u64(addr, KM_FREE, .Release)).is_ok()
+                return E_INVALIDARG
+            }
+        }
+        if cur_key == want_key {
+            let _ = (try port_guest_mem.atomic_store_u64(addr, KM_OWNED, .Release)).is_ok()
+            return S_OK
+        }
+        let _ = (try port_guest_mem.atomic_store_u64(addr, KM_FREE, .Release)).is_ok()
+        return WAIT_TIMEOUT
+    }
+}
+
+@overflow(wrap)
+priv fn km_make_deadline(timeout_ms: u32) -> (bool, u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let freq = port_guest_mem.cntfrq()
+    if timeout_ms == KM_INFINITE {
+        return (false, 0u64, freq)
+    }
+    let now = port_guest_mem.cntvct_ordered()
+    if freq == 0u64 {
+        return (true, now, 1u64)
+    }
+    let ms = timeout_ms.to_u64()
+    let delta = ((ms / 1000u64) * freq) + ((((ms % 1000u64) * freq) + 999u64) / 1000u64)
+    (true, now + delta, freq)
+}
+
+@overflow(wrap)
+priv fn km_remaining_ns(has_deadline: bool, deadline: u64, freq: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !has_deadline { return .Some(KM_MAX_SLEEP_NS) }
+    let now = port_guest_mem.cntvct_ordered()
+    let diff = deadline.to_i64() - now.to_i64()
+    if diff <= 0 { return .None }
+    let ticks = diff.to_u64()
+    let whole_s = ticks / freq
+    if whole_s > 10_000_000u64 { return .Some(KM_MAX_SLEEP_NS) }
+    let ns = (whole_s * 1_000_000_000u64) + (((ticks % freq) * 1_000_000_000u64) / freq)
+    .Some(if ns == 0u64 { 1u64 } else { ns })
+}
+
+priv fn km_close_flag(mut flag_opt: Option<std.sync.WaitFlag>) {
+    if std.mem.replace(mut flag_opt, .None) is .Some(f) {
+        f.close()
+    }
+}
+
+pub fn km_wait_acquire(addr: u64, want_key: u64, timeout_ms: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let first = km_try_acquire(addr, want_key)
+    if first != WAIT_TIMEOUT || timeout_ms == 0u32 {
+        return first
+    }
+    let (has_deadline, deadline, freq) = km_make_deadline(timeout_ms)
+    let flag_opt: Option<std.sync.WaitFlag> = .None
+    let spin: u32 = 0u32
+    loop {
+        let .Some(rem) = km_remaining_ns(has_deadline, deadline, freq) else {
+            let last = km_try_acquire(addr, want_key)
+            km_close_flag(mut flag_opt)
+            return last
+        }
+        if spin < KM_SPIN_ITERS {
+            port_guest_mem.fence(.Acquire)
+            spin += 1u32
+        } else {
+            let slice = if rem < KM_MAX_SLEEP_NS { rem } else { KM_MAX_SLEEP_NS }
+            let f = match std.mem.replace(mut flag_opt, .None) {
+                .Some(existing) => move existing
+                .None => std.sync.WaitFlag.new()
+            }
+            let _ = f.wait_timeout(slice)
+            flag_opt = .Some(move f)
+        }
+        let hr = km_try_acquire(addr, want_key)
+        if hr != WAIT_TIMEOUT {
+            km_close_flag(mut flag_opt)
+            return hr
+        }
+    }
+}
+
+pub fn km_release(addr: u64, next_key: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return E_INVALIDARG }
+    loop {
+        let s = match (try port_guest_mem.atomic_load_u64(addr, .Acquire)) {
+            .Ok(v) => v
+            .Err(_) => return E_INVALIDARG
+        }
+        if s == KM_FREE { return E_FAIL }
+        if s == KM_ABANDONED { return DXGI_ERROR_INVALID_CALL }
+        if s == KM_BUSY {
+            port_guest_mem.fence(.Acquire)
+            continue
+        }
+        let cas = match (try port_guest_mem.atomic_cas_u64(addr, KM_OWNED, KM_BUSY, .Acquire, .Relaxed)) {
+            .Ok(c) => c
+            .Err(_) => return E_INVALIDARG
+        }
+        if !cas.exchanged { continue }
+        let _ = (try port_guest_mem.atomic_store_u64(addr + 8u64, next_key, .Relaxed)).is_ok()
+        let _ = (try port_guest_mem.atomic_store_u64(addr, KM_FREE, .Release)).is_ok()
+        return S_OK
+    }
+}
+
+pub fn resource_km_addr(st: D3d11State, owner_res_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.resolve_handle(owner_res_va) else { return 0u64 }
+    match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .Buffer(r) | .Texture1D(r) | .Texture2D(r) | .Texture3D(r) => r.km_addr
+            _ => 0u64
+        }
+        .None => 0u64
+    }
+}
+
+/// If `va` is `IDXGIKeyedMutex::AcquireSync` (slot 8) on a live keyed-mutex
+/// tear-off, return a `Copy` `KeyedMutexWait` that can wait without holding
+/// the `D3d11State` lock.
+pub fn D3d11State.prepare_keyed_mutex_acquire(
+    st: D3d11State,
+    va: u64,
+    args: Win64Args,
+) -> Option<KeyedMutexWait> needs { port_guest_mem.GuestMemSys } {
+    if va != st.dispatch_base + (METHOD_DXGI_KM_BASE + 8u64) * DISPATCH_STRIDE {
+        return .None
+    }
+    let .Some((kind, owner, _)) = dxgi_tearoff_owner_res(st, args.rcx) else { return .None }
+    if kind != .DxgiKeyedMutex { return .None }
+    let addr = resource_km_addr(st, owner)
+    if addr == 0u64 { return .None }
+    .Some(KeyedMutexWait { km_addr: addr, key: args.rdx, timeout_ms: args.u32(2u64) })
+}
+
+// ---------------------------------------------------------------------------
+// IDXGIDevice3::{CreateSurface, QueryResourceResidency} (slots 8, 9)
+// ---------------------------------------------------------------------------
+
+/// `IDXGIDevice::CreateSurface` (slot 8).
+pub fn dxgi_device_create_surface(
+    mut st: D3d11State,
+    this_va: u64,
+    p_desc_va: u64,
+    num_surfaces: u32,
+    dxgi_usage: u32,
+    p_shared_va: u64,
+    pp_surfaces_va: u64,
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if !st.is_live_kind(this_va, .DxgiDevice) || p_desc_va == 0u64 || num_surfaces == 0u32 || pp_surfaces_va == 0u64 {
+        return E_INVALIDARG
+    }
+    let n = num_surfaces.to_u64()
+    let .Ok(out_bytes) = (try port_bytes.checked_mul_u64(n, 8u64)) else { return E_INVALIDARG }
+    if !guest_range_ok(p_desc_va, DXGI_SURFACE_DESC_SIZE) || !guest_zero(pp_surfaces_va, out_bytes) {
+        return E_INVALIDARG
+    }
+    let width = port_guest_mem.GuestMemSys.rd_u32(p_desc_va)
+    let height = port_guest_mem.GuestMemSys.rd_u32(p_desc_va + 4u64)
+    let format = port_guest_mem.GuestMemSys.rd_u32(p_desc_va + 8u64)
+    let sample_count = std.num.max(port_guest_mem.GuestMemSys.rd_u32(p_desc_va + 12u64), 1u32)
+    let sample_quality = port_guest_mem.GuestMemSys.rd_u32(p_desc_va + 16u64)
+    if width == 0u32 || height == 0u32 { return E_INVALIDARG }
+    if p_shared_va != 0u64 {
+        let .Some(h) = guest_rd_u64(p_shared_va) else { return E_INVALIDARG }
+        if h != 0u64 {
+            if num_surfaces != 1u32 { return E_INVALIDARG }
+            let owner_opt: Option<u64> = match lookup_legacy_shared_va(st, h) {
+                .Some(va) => .Some(va)
+                .None => lookup_nt_shared_va(st, h)
+            }
+            let .Some(owner_va) = owner_opt else { return E_INVALIDARG }
+            let .Some(sp) = st.scratch_page else { return E_OUTOFMEMORY }
+            let _ = iid_idxgi_surface().write_guest(sp.base)
+            return com_query_interface(mut st, owner_va, sp.base, pp_surfaces_va)
+        }
+    }
+    let cpu_bits = dxgi_usage & 0xFu32
+    let (d3d_usage, cpu_access) = match cpu_bits {
+        1u32 => (D3D11_USAGE_DYNAMIC, D3D11_CPU_ACCESS_WRITE)
+        2u32 | 3u32 => (D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE)
+        _ => (D3D11_USAGE_DEFAULT, 0u32)
+    }
+    let bind_flags: u32 = 0u32
+    if (dxgi_usage & win32_dxgi.DXGI_USAGE_SHADER_INPUT) != 0u32 { bind_flags |= D3D11_BIND_SHADER_RESOURCE }
+    if (dxgi_usage & win32_dxgi.DXGI_USAGE_RENDER_TARGET_OUTPUT) != 0u32 { bind_flags |= D3D11_BIND_RENDER_TARGET }
+    if (dxgi_usage & win32_dxgi.DXGI_USAGE_UNORDERED_ACCESS) != 0u32 { bind_flags |= D3D11_BIND_UNORDERED_ACCESS }
+    if d3d_usage == D3D11_USAGE_STAGING { bind_flags = 0u32 }
+    let misc_flags = if (dxgi_usage & win32_dxgi.DXGI_USAGE_SHARED) != 0u32 { D3D11_RESOURCE_MISC_SHARED } else { 0u32 }
+    let td = Texture2dDesc {
+        width, height, mip_levels: 1u32, array_size: 1u32, format
+        sample_count, sample_quality, usage: d3d_usage, bind_flags
+        cpu_access_flags: cpu_access, misc_flags
+    }
+    let d12_desc = d3d12_resources.texture_2d_desc(
+        format, width, height, 1u16, 1u16, sample_count, bind_flags_to_d12_tex_flags(bind_flags),
+    )
+    let .Some(sp) = st.scratch_page else { return E_OUTOFMEMORY }
+    let tmp_tex_out = sp.base
+    let created: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        let _ = guest_wr_u64(tmp_tex_out, 0u64)
+        let hr = d3d11_create_texture_common(
+            mut st, .Texture2D(td), d12_desc, d3d_usage, bind_flags,
+            cpu_access, 1u32, 0u64, tmp_tex_out, .Texture2D, "dxgi-surface",
+        )
+        if hr != S_OK {
+            for j in 0u64..created.len() { let _ = com_release(mut st, created[j]) }
+            return hr
+        }
+        let tex_va = guest_rd_u64(tmp_tex_out) ?? 0u64
+        let .Some((_, surf_va)) = com_alloc_object(mut st, .DxgiSurface2 { owner_res_va: tex_va, subresource: 0u32 }) else {
+            let _ = com_release(mut st, tex_va)
+            for j in 0u64..created.len() { let _ = com_release(mut st, created[j]) }
+            return E_OUTOFMEMORY
+        }
+        created.push(surf_va)
+    }
+    for i in 0u64..n {
+        let _ = guest_wr_u64(pp_surfaces_va + i * 8u64, created[i])
+    }
+    S_OK
+}
+
+/// `IDXGIDevice::QueryResourceResidency` (slot 9).
+/// On Apple Silicon unified memory all committed Metal resources remain resident.
+pub fn dxgi_device_query_resource_residency(
+    st: D3d11State,
+    this_va: u64,
+    pp_resources_va: u64,
+    p_status_va: u64,
+    num_resources: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !st.is_live_kind(this_va, .DxgiDevice) { return E_INVALIDARG }
+    if num_resources == 0u32 { return S_OK }
+    if pp_resources_va == 0u64 || p_status_va == 0u64 { return E_INVALIDARG }
+    let n = num_resources.to_u64()
+    let .Ok(res_bytes) = (try port_bytes.checked_mul_u64(n, 8u64)) else { return E_INVALIDARG }
+    let .Ok(st_bytes) = (try port_bytes.checked_mul_u64(n, 4u64)) else { return E_INVALIDARG }
+    if !guest_range_ok(pp_resources_va, res_bytes) || !guest_range_ok(p_status_va, st_bytes) {
+        return E_INVALIDARG
+    }
+    for i in 0u64..n {
+        let rva = port_guest_mem.GuestMemSys.rd_u64(pp_resources_va + i * 8u64)
+        if rva == 0u64 { return E_INVALIDARG }
+        port_guest_mem.GuestMemSys.wr_u32(p_status_va + i * 4u64, DXGI_RESIDENCY_FULLY_RESIDENT)
+    }
+    S_OK
+}

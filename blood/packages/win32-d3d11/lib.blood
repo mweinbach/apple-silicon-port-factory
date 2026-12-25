@@ -22,8 +22,8 @@ pub const DESC_RING_SLICES: u32 = 3
 priv const RTV_HEAP_CAPACITY: u32 = 1024
 priv const DSV_HEAP_CAPACITY: u32 = 1024
 priv const ALLOCATOR_RING_LEN: u64 = 3
-priv const OCC_QUERY_HEAP_CAPACITY: u32 = 1024
-priv const TS_QUERY_HEAP_CAPACITY: u32 = 1024
+priv const OCC_QUERY_HEAP_CAPACITY: u32 = 4096
+priv const TS_QUERY_HEAP_CAPACITY: u32 = 4096
 
 // Dirty-tracking bitmask flags for immediate-context descriptor tables & state.
 pub const DIRTY_VS_RES: u32 = 0x001
@@ -402,6 +402,10 @@ pub struct D3d11State {
     pub max_frame_latency: u32
     pub active_ctx_state_va: u64
     pub pending_dxgi_events: Vec<u64>
+    pub pending_destroy_dcs: Vec<(u64, u64)>
+    pub active_surface_dcs: Vec<SurfaceDcEntry>
+    pub shared_registry: SharedResourceRegistry
+    pub km_slots: Vec<u64>
     pub swapchain_tex_entries: Vec<SwapchainTexEntry>
     pub shared_device: bool
     pub pending_staging: Vec<d3d12_resources.ResourceId>
@@ -691,6 +695,10 @@ priv fn D3d11State.init_from_device(
         max_frame_latency: 3u32
         active_ctx_state_va: 0u64
         pending_dxgi_events: []
+        pending_destroy_dcs: []
+        active_surface_dcs: []
+        shared_registry: SharedResourceRegistry.new()
+        km_slots: []
         swapchain_tex_entries: []
         shared_device
         pending_staging: []
@@ -735,6 +743,33 @@ pub fn D3d11State.owns_dxgi_object(st: D3d11State, obj_va: u64) -> bool needs { 
     st.dxgi.resolve_handle(obj_va).is_some()
 }
 
+/// Return `true` iff `obj_va` is a live D3D11 device (`ID3D11Device*` or `IDXGIDevice*`
+/// tear-off) or a live COM object owned by `st`'s embedded `DxgiState`.
+/// Used to route cross-API `IDXGIFactory::CreateSwapChain(d3d11_device, ...)` calls.
+pub fn D3d11State.owns_device_or_dxgi_object(st: D3d11State, obj_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    st.is_live_kind(obj_va, .Device)
+        || st.is_live_kind(obj_va, .DxgiDevice)
+        || st.dxgi.resolve_handle(obj_va).is_some()
+}
+
+/// Attach an unretained host `CAMetalLayer *` to a D3D11-created swapchain VA.
+/// Returns `false` when `sc_va` is unknown, `layer_raw == 0`, or attach fails.
+pub fn D3d11State.attach_swapchain_layer(
+    mut st: D3d11State,
+    sc_va: u64,
+    layer_raw: u64,
+) -> bool needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if sc_va == 0u64 || layer_raw == 0u64 { return false }
+    let .Some(sc_id) = st.dxgi.swapchain_id(sc_va) else { return false }
+    match (try st.dev.swapchain_attach_layer(sc_id, layer_raw)) {
+        .Ok(_) => true
+        .Err(e) => {
+            st.record_error(e.to_hresult())
+            false
+        }
+    }
+}
+
 /// Return the underlying `d3d12_resources.SwapchainId` for a D3D11-created swapchain VA.
 pub fn D3d11State.swapchain_id(st: D3d11State, sc_va: u64) -> Option<d3d12_resources.SwapchainId> needs { port_guest_mem.GuestMemSys } {
     st.dxgi.swapchain_id(sc_va)
@@ -758,6 +793,11 @@ pub fn D3d11State.sampler_ring_stats(st: D3d11State) -> GpuDescriptorRing {
 /// Drain Win32 event handles queued via `IDXGIDevice2::EnqueueSetEvent`.
 pub fn D3d11State.drain_pending_dxgi_events(mut st: D3d11State) -> Vec<u64> {
     std.mem.replace(mut st.pending_dxgi_events, [])
+}
+
+/// Drain `(hdc, hbmp)` pairs queued when an `IDXGISurface1` is released while a DC is active.
+pub fn D3d11State.drain_pending_destroy_dcs(mut st: D3d11State) -> Vec<(u64, u64)> {
+    std.mem.replace(mut st.pending_destroy_dcs, [])
 }
 
 /// Reset cached root-signature, PSO, and bound descriptor-table handles so the
@@ -1220,6 +1260,13 @@ pub fn D3d11State.destroy(
     st.ind_dispatch_sig = .None
     st.swapchain_tex_entries = []
     st.pending_dxgi_events = []
+    st.active_surface_dcs = []
+    st.pending_destroy_dcs = []
+    st.shared_registry = SharedResourceRegistry.new()
+    for i in 0u64..st.km_slots.len() {
+        km_force_abandon(st.km_slots[i])
+    }
+    st.km_slots = []
     st.dxgi.destroy_with_device(mut st.dev)
 
     // 3. Destroy cached D3D12 PSOs & root signatures, then the D3D12 device.

@@ -358,6 +358,8 @@ pub struct PrivateDataEntry {
 pub struct MappedSubState {
     pub subresource: u32
     pub map_type: u32
+    pub writable: bool = true
+    pub from_dxgi: bool = false
 }
 
 @derive(Copy)
@@ -431,6 +433,7 @@ pub struct ResourceData {
     pub min_lod: f32 = 0.0f32
     pub keyed_mutex_owned: bool = false
     pub keyed_mutex_key: u64 = 0
+    pub km_addr: u64 = 0
     pub kind: ResourceKindData
     pub d12_desc: d3d12_types.ResourceDesc
     pub footprints: Vec<d3d12_types.SubresourceLayout>
@@ -1042,6 +1045,10 @@ priv fn com_finalize_entry(
             collect_context_bindings(cs.ctx, mut queue)
         }
         .Buffer(r) | .Texture1D(r) | .Texture2D(r) | .Texture3D(r) => {
+            if r.km_addr != 0u64 {
+                km_abandon_if_owned(r.km_addr)
+            }
+            purge_legacy_shared_for_va(mut st, dead_va)
             if r.owns_d12_res {
                 st.retire_resource(r.res_id)
             } else {
@@ -1084,8 +1091,11 @@ priv fn com_finalize_entry(
             if owner_device_va != 0u64 { queue.push(owner_device_va) }
         }
         .DxgiResource1 { owner_res_va }
-        | .DxgiSurface2 { owner_res_va, .. }
         | .DxgiKeyedMutex { owner_res_va } => {
+            if owner_res_va != 0u64 { queue.push(owner_res_va) }
+        }
+        .DxgiSurface2 { owner_res_va, .. } => {
+            cleanup_surface_dc_on_release(mut st, dead_va, owner_res_va)
             if owner_res_va != 0u64 { queue.push(owner_res_va) }
         }
         .InteropDevice { owner_dxgi_va, .. }

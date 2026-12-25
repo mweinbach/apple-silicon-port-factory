@@ -229,7 +229,7 @@ priv fn dispatch_device(
         25u64 => device_create_predicate(mut st, args.rcx, args.rdx, args.r8).to_u64()
         26u64 => device_not_impl_out(mut st, args.rcx, args.r8).to_u64()
         27u64 => device_create_deferred_context(mut st, args.rcx, args.u32(1u64), args.r8).to_u64()
-        28u64 => device_not_impl_out(mut st, args.rcx, args.r9).to_u64()
+        28u64 => device_open_shared_resource(mut st, args.rcx, args.rdx, args.r8, args.r9).to_u64()
         29u64 => device_check_format_support(st, args.rcx, args.u32(1u64), args.r8).to_u64()
         30u64 => device_check_multisample_quality_levels(st, args.rcx, args.u32(1u64), args.u32(2u64), args.r9).to_u64()
         31u64 => { device_check_counter_info(st, args.rcx, args.rdx); 0u64 }
@@ -251,8 +251,8 @@ priv fn dispatch_device(
             mut st, args.rcx, args.u32(1u64), args.r8, args.u32(3u64),
             args.u32(4u64), args.arg(5u64), args.arg(6u64), args.arg(7u64),
         ).to_u64()
-        48u64 => device_not_impl_out(mut st, args.rcx, args.r9).to_u64()
-        49u64 => device_not_impl_out(mut st, args.rcx, args.arg(4u64)).to_u64()
+        48u64 => device_open_shared_resource1(mut st, args.rcx, args.rdx, args.r8, args.r9).to_u64()
+        49u64 => device_open_shared_resource_by_name(mut st, args.rcx, args.rdx, args.u32(2u64), args.r9, args.arg(4u64)).to_u64()
         _ => E_NOTIMPL.to_u64()
     }
 }
@@ -515,12 +515,12 @@ priv fn dispatch_dxgi_device(
         5u64 => com_get_private_data(mut st, args.rcx, args.rdx, args.r8, args.r9).to_u64()
         6u64 => dxgi_device_get_parent(mut st, args.rcx, args.rdx, args.r8).to_u64()
         7u64 => dxgi_device_get_adapter(mut st, args.rcx, args.rdx).to_u64()
-        8u64 => {
-            if args.arg(5u64) != 0u64 { let _ = guest_wr_u64(args.arg(5u64), 0u64) }
-            st.record_error(E_NOTIMPL)
-            E_NOTIMPL.to_u64()
-        }
-        9u64 => { st.record_error(E_NOTIMPL); E_NOTIMPL.to_u64() }
+        8u64 => dxgi_device_create_surface(
+            mut st, args.rcx, args.rdx, args.u32(2u64), args.u32(3u64), args.arg(4u64), args.arg(5u64),
+        ).to_u64()
+        9u64 => dxgi_device_query_resource_residency(
+            st, args.rcx, args.rdx, args.r8, args.u32(3u64),
+        ).to_u64()
         10u64 => dxgi_device_set_gpu_priority(mut st, args.rcx, args.u32(1u64).to_i32()).to_u64()
         11u64 => dxgi_device_get_gpu_priority(st, args.rcx, args.rdx).to_u64()
         12u64 => dxgi_device_set_max_frame_latency(mut st, args.rcx, args.u32(1u64)).to_u64()
@@ -553,6 +553,18 @@ pub fn dispatch_va_with_surface(
     va: u64,
     args: Win64Args,
 ) -> Option<u64> needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys, win32_dxgi.DxgiSurfaceHook } {
+    provide { D3d11GdiHook.Unsupported } {
+        dispatch_va_with_hooks(mut st, va, args)
+    }
+}
+
+/// Dispatch a synthetic `d3d11.dll` export or COM vtable thunk `va` using both
+/// `win32_dxgi.DxgiSurfaceHook` and `D3d11GdiHook` (for `IDXGISurface1::{GetDC,ReleaseDC}`).
+pub fn dispatch_va_with_hooks(
+    mut st: D3d11State,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys, win32_dxgi.DxgiSurfaceHook, D3d11GdiHook } {
     if !st.is_d3d11_va(va) {
         return .None
     }
@@ -618,7 +630,7 @@ pub fn dispatch_va_with_surface(
     if mid < METHOD_DXGI_DEV_BASE { return .Some(dispatch_device_child(mut st, mid - METHOD_CTX_STATE_BASE, args)) }
     if mid < METHOD_DXGI_RES1_BASE { return .Some(dispatch_dxgi_device(mut st, mid - METHOD_DXGI_DEV_BASE, args)) }
     if mid < METHOD_DXGI_SURF2_BASE { return .Some(dispatch_dxgi_resource1(mut st, mid - METHOD_DXGI_RES1_BASE, args)) }
-    if mid < METHOD_DXGI_KM_BASE { return .Some(dispatch_dxgi_surface2(mut st, mid - METHOD_DXGI_SURF2_BASE, args)) }
+    if mid < METHOD_DXGI_KM_BASE { return .Some(dispatch_dxgi_surface2_with_gdi(mut st, mid - METHOD_DXGI_SURF2_BASE, args)) }
     if mid < METHOD_INTEROP_DEV_BASE { return .Some(dispatch_dxgi_keyed_mutex(mut st, mid - METHOD_DXGI_KM_BASE, args)) }
     if mid < METHOD_DXGI_ACCESS_BASE { return .Some(dispatch_interop_device(mut st, mid - METHOD_INTEROP_DEV_BASE, args)) }
     .Some(dispatch_dxgi_access(mut st, mid - METHOD_DXGI_ACCESS_BASE, args))
@@ -636,15 +648,88 @@ pub fn dispatch_dxgi_va(
     }
 }
 
+/// Phase 1 of split unlocked D3D11 `Present` / `Present1`: flushes queued D3D11
+/// commands on `st.queue_id` and returns a retained `PreparedPresent` when `va`
+/// targets a windowed D3D11 swapchain (or `.None` for headless, `DXGI_PRESENT_TEST`,
+/// invalid args, or non-`Present` calls).
+pub fn D3d11State.prepare_dxgi_present(
+    mut st: D3d11State,
+    va: u64,
+    args: Win64Args,
+) -> Option<d3d12_cmdlist.PreparedPresent> needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if !st.dxgi.is_dxgi_va(va) { return .None }
+    let mid = (va - st.dxgi.dispatch_base) / win32_dxgi.DISPATCH_STRIDE
+    if mid < win32_dxgi.METHOD_SWAPCHAIN_BASE || mid >= win32_dxgi.METHOD_PROXY_BASE { return .None }
+    let sc_slot = mid - win32_dxgi.METHOD_SWAPCHAIN_BASE
+    if sc_slot != win32_dxgi.SC_PRESENT && sc_slot != win32_dxgi.SC_PRESENT1 { return .None }
+    let sync_interval = args.u32(1u64)
+    let p_flags = args.u32(2u64)
+    let params_ok = sc_slot == win32_dxgi.SC_PRESENT || args.r9 != 0u64
+    if !params_ok || sync_interval > d3d12_resources.SWAPCHAIN_MAX_SYNC_INTERVAL { return .None }
+    if (p_flags & d3d12_resources.DXGI_PRESENT_TEST) != 0u32 { return .None }
+    if sync_interval > 0u32 && (p_flags & d3d12_resources.DXGI_PRESENT_ALLOW_TEARING) != 0u32 { return .None }
+    let .Some(sc_id) = st.dxgi.swapchain_id(args.rcx) else { return .None }
+    st.flush_cmds(false)
+    match (try st.rt.prepare_present_blit(st.dev, st.queue_id, sc_id)) {
+        .Ok(prep) => move prep
+        .Err(e) => {
+            st.record_error(e.to_hresult())
+            .None
+        }
+    }
+}
+
+/// Phase 3 of split unlocked D3D11 `Present` / `Present1`: finishes encoding
+/// and committing the present blit onto `st.queue_id` (or releases `prep` when
+/// `acquire_prepared_drawable` returned `.None`). Returns `.Some(sc_id)` when a
+/// pending drawable was adopted for `swapchain_present`.
+pub fn D3d11State.finish_dxgi_present_blit(
+    mut st: D3d11State,
+    move prep: d3d12_cmdlist.PreparedPresent,
+    ad: Option<d3d12_resources.AcquiredDrawable>,
+) -> Option<d3d12_resources.SwapchainId> needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let sc_id = prep.sc_id
+    match ad {
+        .Some(drawable) => match (try st.rt.finish_present_blit(mut st.dev, move prep, drawable)) {
+            .Ok(true) => .Some(sc_id)
+            .Ok(false) => .None
+            .Err(e) => {
+                st.record_error(e.to_hresult())
+                .None
+            }
+        }
+        .None => {
+            prep.release()
+            .None
+        }
+    }
+}
+
 /// Forward a thunk VA belonging to the embedded `win32_dxgi.DxgiState` using the
-/// caller-provided `win32_dxgi.DxgiSurfaceHook`, flushing pending D3D11 work on
-/// `Present`, rotating the 3-slice descriptor ring, wrapping `ID3D11Texture2D`
-/// back buffers on `GetBuffer`, syncing external back-buffer refs before
-/// `ResizeBuffers`, and retaining owning devices queued by `GetDevice`.
+/// caller-provided `win32_dxgi.DxgiSurfaceHook`, flushing pending D3D11 work and
+/// executing the windowed present blit inline on `Present` / `Present1`, rotating
+/// the 3-slice descriptor ring, wrapping `ID3D11Texture2D` back buffers on
+/// `GetBuffer`, syncing external back-buffer refs before `ResizeBuffers`, and
+/// retaining owning devices queued by `GetDevice`.
 pub fn dispatch_dxgi_va_with_surface(
     mut st: D3d11State,
     va: u64,
     args: Win64Args,
+) -> Option<u64> needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys, win32_dxgi.DxgiSurfaceHook } {
+    dispatch_dxgi_va_with_surface_v2(mut st, va, args, false, .None)
+}
+
+/// Additive variant of `dispatch_dxgi_va_with_surface` for callers that already
+/// executed `prepare_dxgi_present` -> unlocked `acquire_prepared_drawable` ->
+/// `finish_dxgi_present_blit` (pass `skip_blit = true` and the returned
+/// `pre_blitted_sc` so `nextDrawable` is never called under the D3D11 lock and
+/// any failed `Present` still discards the adopted drawable).
+pub fn dispatch_dxgi_va_with_surface_v2(
+    mut st: D3d11State,
+    va: u64,
+    args: Win64Args,
+    skip_blit: bool,
+    pre_blitted_sc: Option<d3d12_resources.SwapchainId>,
 ) -> Option<u64> needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys, win32_dxgi.DxgiSurfaceHook } {
     if !st.dxgi.is_dxgi_va(va) {
         return .None
@@ -653,8 +738,25 @@ pub fn dispatch_dxgi_va_with_surface(
     let is_sc = mid >= win32_dxgi.METHOD_SWAPCHAIN_BASE && mid < win32_dxgi.METHOD_PROXY_BASE
     let sc_slot = if is_sc { mid - win32_dxgi.METHOD_SWAPCHAIN_BASE } else { 0xFFFFu64 }
     let is_present = is_sc && (sc_slot == win32_dxgi.SC_PRESENT || sc_slot == win32_dxgi.SC_PRESENT1)
+    let is_fac = mid >= win32_dxgi.METHOD_FACTORY_BASE && mid < win32_dxgi.METHOD_ADAPTER_BASE
+    let fac_slot = if is_fac { mid - win32_dxgi.METHOD_FACTORY_BASE } else { 0xFFFFu64 }
+    let is_create_sc = is_fac
+        && (fac_slot == win32_dxgi.FAC_CREATE_SWAP_CHAIN || fac_slot == win32_dxgi.FAC_CREATE_SWAP_CHAIN_FOR_HWND)
+    let blitted_sc = pre_blitted_sc
     if is_present {
         st.flush_cmds(false)
+        if !skip_blit {
+            if st.prepare_dxgi_present(va, args) is .Some(prep) {
+                let ad_opt: Option<d3d12_resources.AcquiredDrawable> = match (try d3d12_cmdlist.acquire_prepared_drawable(prep)) {
+                    .Ok(v) => v
+                    .Err(e) => {
+                        st.record_error(e.to_hresult())
+                        .None
+                    }
+                }
+                blitted_sc = st.finish_dxgi_present_blit(move prep, ad_opt)
+            }
+        }
     }
     if is_sc && (sc_slot == win32_dxgi.SC_RESIZE_BUFFERS || sc_slot == win32_dxgi.SC_RESIZE_BUFFERS1) {
         if st.dxgi.swapchain_id(args.rcx) is .Some(sc_id) {
@@ -695,8 +797,37 @@ pub fn dispatch_dxgi_va_with_surface(
         }
     }
     let dx_args = win32_dxgi.Win64Args.from_host_call(args.rcx, args.rdx, args.r8, args.r9, args.rsp)
+    let tmp_fac_va: u64 = 0u64
+    if is_create_sc && st.dxgi.resolve_handle(args.rcx).is_none()
+        && (st.is_live_kind(args.rdx, .Device) || st.is_live_kind(args.rdx, .DxgiDevice))
+    {
+        if st.scratch_page is .Some(sp) {
+            let _ = win32_dxgi.iid_idxgi_factory1().write_guest(sp.base)
+            let _ = guest_wr_u64(sp.base + 16u64, 0u64)
+            if win32_dxgi.create_dxgi_factory1(mut st.dxgi, sp.base, sp.base + 16u64) == S_OK {
+                tmp_fac_va = guest_rd_u64(sp.base + 16u64) ?? 0u64
+                if tmp_fac_va != 0u64 {
+                    dx_args.rcx = tmp_fac_va
+                }
+            }
+        }
+    }
     let res = provide { win32_dxgi.DxgiResourceHook.Standalone } {
         win32_dxgi.dispatch_va(mut st.dxgi, mut st.dev, va, dx_args)
+    }
+    if tmp_fac_va != 0u64 {
+        let _ = win32_dxgi.com_release(mut st.dxgi, mut st.dev, tmp_fac_va)
+    }
+    if blitted_sc is .Some(sc_id) && !(res is .Some(0u64)) {
+        let _ = (try st.dev.swapchain_discard_pending_drawable(sc_id)).is_ok()
+    }
+    if is_create_sc && res is .Some(0u64) && args.rdx != 0u64 {
+        let pp_sc_va = if fac_slot == win32_dxgi.FAC_CREATE_SWAP_CHAIN { args.r9 } else { args.arg(6u64) }
+        if pp_sc_va != 0u64 {
+            if guest_rd_u64(pp_sc_va) is .Some(sc_va) && sc_va != 0u64 {
+                let _ = st.dxgi.set_swapchain_device(sc_va, args.rdx)
+            }
+        }
     }
     let addrefs = st.dxgi.drain_pending_device_addrefs()
     for i in 0u64..addrefs.len() {

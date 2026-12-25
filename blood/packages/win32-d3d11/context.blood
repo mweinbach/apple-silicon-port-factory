@@ -1136,6 +1136,9 @@ priv fn detach_mapped_tex(
     let upload_dst = d3d12_resources.ResourceId.null()
     let upload_fp = d3d12_types.PlacedFootprint {}
     if find_mapped_sub(r.mapped.view_of(), subresource) is .Some(idx) {
+        if r.mapped[idx].from_dxgi {
+            return (false, false, unmap_buf, upload_dst, upload_fp)
+        }
         match (try r.mapped.swap_remove(idx)) { .Ok(_) => {}, .Err(e) => { let _ = e } }
         was_mapped = true
         if r.is_linear_staging_tex {
@@ -2077,6 +2080,8 @@ priv fn prepare_draw(mut st: D3d11State) -> bool needs { d3d12_resources.GpuSys,
         return false
     }
 
+    // Defensive guard: `Create{Geometry,Hull,Domain}Shader` return `E_NOTIMPL`
+    // until live GS/HS/DS emulation lands, so these slots stay null by default.
     if st.ctx.gs.shader_va != 0u64 || st.ctx.hs.shader_va != 0u64 || st.ctx.ds.shader_va != 0u64 {
         st.record_error(E_NOTIMPL)
         return false
@@ -2925,19 +2930,33 @@ pub fn ctx_generate_mips(
     let .Some(info) = read_res_view_info(st, sv.resource_va) else { return }
     if !sv.is_default_heap || info.mip_levels <= 1u32 { return }
     if (info.misc_flags & D3D11_RESOURCE_MISC_GENERATE_MIPS) == 0u32 { return }
-    let .Ok(r) = (try st.dev.get_resource(sv.d12_res)) else { return }
-    let .Some(tex) = r.mtl_texture() else { return }
-    match (try st.rt.begin_ext_compute_encoder(st.dev, st.cmdlist_id)) {
-        .Ok(ce) => {
-            if (try ce.generate_mipmaps(tex)) is .Err(_) {
-                st.record_error(E_FAIL)
-            } else {
-                st.has_pending_cmds = true
-            }
-            let _ = (try st.rt.finish_ext_compute_encoder(st.cmdlist_id, [])).is_ok()
-        }
-        .Err(e) => { st.record_error(e.to_hresult()) }
+    let has_tex = match (try st.dev.get_resource(sv.d12_res)) {
+        .Ok(r) => r.mtl_texture().is_some()
+        .Err(_) => false
     }
+    if !has_tex { return }
+    if (try st.dev.resource_state(sv.d12_res, 0u32)) is .Ok(cur) {
+        if cur == d3d12_resources.STATE_COPY_DEST {
+            st.transition_all_to(sv.d12_res, true, d3d12_resources.STATE_COPY_SOURCE)
+        }
+    }
+    st.transition_all_to(sv.d12_res, true, d3d12_resources.STATE_COPY_DEST)
+    {
+        let .Ok(r) = (try st.dev.get_resource(sv.d12_res)) else { return }
+        let .Some(tex) = r.mtl_texture() else { return }
+        match (try st.rt.begin_ext_compute_encoder(st.dev, st.cmdlist_id)) {
+            .Ok(ce) => {
+                if (try ce.generate_mipmaps(tex)) is .Err(_) {
+                    st.record_error(E_FAIL)
+                } else {
+                    st.has_pending_cmds = true
+                }
+                let _ = (try st.rt.finish_ext_compute_encoder(st.cmdlist_id, [tex.handle()])).is_ok()
+            }
+            .Err(e) => { st.record_error(e.to_hresult()) }
+        }
+    }
+    st.transition_all_to(sv.d12_res, true, d3d12_resources.STATE_ALL_SHADER_RESOURCE)
 }
 
 pub fn ctx_set_resource_min_lod(
