@@ -239,3 +239,61 @@ test "msvcrt_ext host_fls_alloc skips slot zero" {
         }
     }
 }
+
+test "msvcrt_ext override_op_flags_from_va owned concurrency exc and unwind dtor" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        win32_crt.CrtAllocator.GuestHeap,
+        win32_crt.CrtStdio.Buffered,
+        win32_crt.CrtCallbackRunner.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        StubHost,
+    } {
+        let st = MsvcrtExtState.new()?
+        let crt = win32_crt.CrtState.default_state()?
+        let page = alloc_page()?
+        defer {
+            free_page(page)
+            crt.destroy()
+            st.destroy()
+        }
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = register_exports(mut reg, st)
+        let _ = register_versioned_overrides_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)?
+
+        let va_fclose = resolve_fn(reg, MSVCRT_DLL, "fclose")
+        let va_fflush = resolve_fn(reg, MSVCRT_DLL, "fflush")
+        let va_fprintf = resolve_fn(reg, MSVCRT_DLL, "fprintf")
+        let va_calloc = resolve_fn(reg, MSVCR80_DLL, "_calloc_crt")
+        check(override_op_flags_from_va(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va_fclose) == .Some((OP_VAL_STREAM, 4u32)), "fclose ovr")
+        check(override_op_flags_from_va(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va_fflush) == .Some((OP_VAL_STREAM, 12u32)), "fflush ovr")
+        check(override_op_flags_from_va(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va_fprintf) == .Some((OP_PRINT, 9u32)), "fprintf ovr")
+        check(override_op_flags_from_va(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va_calloc).is_none(), "non-override is None")
+
+        let va_ctor = resolve_fn(reg, MSVCR120_DLL, "??0_StructuredTaskCollection@details@Concurrency@@QEAA@PEAV_CancellationTokenState@12@@Z")
+        let va_dtor = resolve_fn(reg, MSVCR120_DLL, "??1_StructuredTaskCollection@details@Concurrency@@QEAA@XZ")
+        let va_sched = resolve_fn(reg, MSVCR120_DLL, "?_Schedule@_StructuredTaskCollection@details@Concurrency@@QEAAXPEAV_UnrealizedChore@23@@Z")
+        let coll = page
+        let chore = page + 128u64
+        let _ = expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, va_ctor, args2(coll, 0u64), xmm0()), "stc ctor")
+        let _ = g_wr_u64(chore + 16u64, coll)
+        let dup_res = dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, va_sched, args2(coll, chore), xmm0())
+        if dup_res is .Some(r) && r.outcome is .RaiseException(rt) {
+            let obj_va = rt.param1
+            let what_va = g_rd_u64(obj_va + 8u64) ?? 0u64
+            check(obj_va != 0u64 && what_va != 0u64, "exc obj and what allocated")
+            check(win32_crt.crt_cxx_free_owned_exception_object(mut crt, obj_va), "owned exc freed")
+            check(win32_crt.CrtAllocator.size(obj_va).is_none() && win32_crt.CrtAllocator.size(what_va).is_none(), "obj and what released")
+        } else {
+            check(false, "duplicate schedule must throw")
+        }
+
+        // Destructor suppresses `missing_wait` while unwinding (`__processing_throw > 0`).
+        let _ = win32_crt.crt_cxx_dec_processing_throw(mut crt)
+        let _ = expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, va_ctor, args2(coll, 0u64), xmm0()), "stc ctor 2")
+        let _ = g_wr_i32(coll + 32u64, 1)
+        let _ = win32_crt.crt_cxx_inc_processing_throw(mut crt)
+        let _ = expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, va_dtor, args1(coll), xmm0()), "dtor suppresses on unwind")
+        let _ = win32_crt.crt_cxx_dec_processing_throw(mut crt)
+    }
+}

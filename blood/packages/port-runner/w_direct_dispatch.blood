@@ -66,21 +66,46 @@ priv const RUNNER_ERROR_BUSY: u32 = 170u32
 /// Convert a same-thread re-entrant `.Busy` / `WAVE_DISPATCH_BUSY` dispatch
 /// into a clean guest return (`rax = 0`, `LastError = ERROR_BUSY` `170`) with a
 /// deduplicated diagnostic line instead of aborting the process with exit 125.
-priv fn reentrant_busy_action(
+priv fn reentrant_busy_action_va(
     h: RunnerHandle,
     pkg: str,
+    va: u64,
 ) -> DispatchAction needs { port_guest_mem.GuestMemSys, OutputSink } {
     win32_rt_base.tls_set_last_error(RUNNER_ERROR_BUSY)
-    let key = "busy:$pkg"
-    let should_log = with_meta(h) { mut m => m.unimpl_logged.insert(key.clone()) }
-    if should_log {
-        emit_stderr_line("BUSY re-entrant $pkg (returning 0, LastError=170)")
+    if va != 0u64 {
+        let hex = win32_abi_core.format_hex_u64(va)
+        let key = "busy:$pkg:$hex"
+        let should_log = with_meta(h) { mut m => m.unimpl_logged.insert(key.clone()) }
+        if should_log {
+            emit_stderr_line("BUSY re-entrant $pkg va=$hex (returning 0, LastError=170)")
+        }
+    } else {
+        let key = "busy:$pkg"
+        let should_log = with_meta(h) { mut m => m.unimpl_logged.insert(key.clone()) }
+        if should_log {
+            emit_stderr_line("BUSY re-entrant $pkg (returning 0, LastError=170)")
+        }
     }
     .Continue { rax: 0u64 }
 }
 
+priv fn reentrant_busy_action(
+    h: RunnerHandle,
+    pkg: str,
+) -> DispatchAction needs { port_guest_mem.GuestMemSys, OutputSink } {
+    reentrant_busy_action_va(h, pkg, 0u64)
+}
+
+priv fn w2_busy_va(
+    h: RunnerHandle,
+    pkg: str,
+    va: u64,
+) -> DispatchAction needs { port_guest_mem.GuestMemSys, OutputSink } {
+    reentrant_busy_action_va(h, pkg, va)
+}
+
 priv fn w2_busy(h: RunnerHandle, pkg: str) -> DispatchAction needs { port_guest_mem.GuestMemSys, OutputSink } {
-    reentrant_busy_action(h, pkg)
+    reentrant_busy_action_va(h, pkg, 0u64)
 }
 
 priv fn w2_init_fail(pkg: str) -> DispatchAction {
@@ -336,7 +361,7 @@ priv fn dispatch_w2_crt_residual(
     // AB-BA deadlocks with callers that already hold `SLOT_CRT`.
     let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
         let lbl = dispatch_target_label(target)
-        return reentrant_busy_action(h, "$lbl while CrtState busy")
+        return reentrant_busy_action_va(h, "$lbl while CrtState busy", va)
     }
     let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.w2_crt) }) {
         .Ready(s) => move s
@@ -351,7 +376,7 @@ priv fn dispatch_w2_crt_residual(
         .Busy => {
             put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
             let lbl = dispatch_target_label(target)
-            return w2_busy(h, lbl)
+            return w2_busy_va(h, lbl, va)
         }
     }
     crt_reent_sync_before_w1(h, mut crt)

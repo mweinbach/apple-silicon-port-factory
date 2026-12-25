@@ -93,7 +93,7 @@ priv fn dispatch_w1_unicows(
     let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.w1.unicows) }) {
         .Ready(s) => move s
         .Init => win32_unicows.UnicowsState.new()
-        .Busy => return reentrant_busy_action(h, "win32-unicows")
+        .Busy => return reentrant_busy_action_va(h, "win32-unicows", va)
     }
     let args = win32_unicows.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
     let res = provide { RunnerUnicowsHostHook(share_runner_handle(h)) } {
@@ -120,7 +120,7 @@ priv fn dispatch_w1_crtdll(
             }
             move s
         }
-        .Busy => return reentrant_busy_action(h, "win32-crtdll")
+        .Busy => return reentrant_busy_action_va(h, "win32-crtdll", va)
     }
     let args = win32_crtdll.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
     let xmm = win32_crtdll.Win64XmmArgs.new(x0, x1, x2, x3)
@@ -151,11 +151,11 @@ priv fn dispatch_w1_ucrt_io(
             }
             move s
         }
-        .Busy => return reentrant_busy_action(h, "win32-ucrt-io")
+        .Busy => return reentrant_busy_action_va(h, "win32-ucrt-io", va)
     }
     let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
         put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.ucrt_io, sg_h) }
-        return reentrant_busy_action(h, "ucrt-io while CrtState busy")
+        return reentrant_busy_action_va(h, "ucrt-io while CrtState busy", va)
     }
     crt_reent_sync_before_w1(h, mut crt)
     let args = win32_crt.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
@@ -231,7 +231,7 @@ priv fn dispatch_w1_ucrt_sys(
         }
         if name_opt == .Some("__FrameUnwindFilter") {
             let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
-                return reentrant_busy_action(h, "ucrt-sys!__FrameUnwindFilter while CrtState busy")
+                return reentrant_busy_action_va(h, "ucrt-sys!__FrameUnwindFilter while CrtState busy", va)
             }
             let should_term = provide { RunnerGuestIo(std.sync.Mutex.new(share_runner_handle(h))) } {
                 win32_ucrt_sys.ucrt_frame_unwind_filter_should_terminate_with_io(mut crt, rcx)
@@ -252,7 +252,7 @@ priv fn dispatch_w1_ucrt_sys(
                     }
                     move s
                 }
-                .Busy => return reentrant_busy_action(h, "win32-ucrt-sys")
+                .Busy => return reentrant_busy_action_va(h, "win32-ucrt-sys", va)
             }
             let ptr_va = if name_opt == .Some("__pxcptinfoptrs") {
                 win32_ucrt_sys.ucrt_pxcptinfoptrs(mut st_tls)
@@ -284,11 +284,11 @@ priv fn dispatch_w1_ucrt_sys(
             }
             move s
         }
-        .Busy => return reentrant_busy_action(h, "win32-ucrt-sys")
+        .Busy => return reentrant_busy_action_va(h, "win32-ucrt-sys", va)
     }
     let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
         put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.ucrt_sys, sg_h) }
-        return reentrant_busy_action(h, "ucrt-sys while CrtState busy")
+        return reentrant_busy_action_va(h, "ucrt-sys while CrtState busy", va)
     }
     crt_reent_sync_before_w1(h, mut crt)
     let mx = std.sync.Shared.new_mutex((cpu.mxcsr(), false))
@@ -319,6 +319,65 @@ priv fn dispatch_w1_ucrt_sys(
     }
 }
 
+priv fn take_or_init_w1_msvcrt_ext(
+    h: RunnerHandle,
+    va: u64,
+) -> Result<win32_msvcrt_ext.MsvcrtExtState, DispatchAction> needs { RunnerHostServices, RunnerBaseLayers } {
+    match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.w1.msvcrt_ext) }) {
+        .Ready(s) => .Ok(move s)
+        .Init => {
+            let .Ok(s) = try win32_msvcrt_ext.MsvcrtExtState.new() else {
+                std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.w1.msvcrt_ext) }
+                return .Err(.Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcrt-ext init failed" }))
+            }
+            .Ok(move s)
+        }
+        .Busy => .Err(reentrant_busy_action_va(h, "win32-msvcrt-ext", va))
+    }
+}
+
+/// Map a `win32_msvcrt_ext` stream override `(op, flags)` to its `win32_crt`
+/// export ID when invoked on a valid runner-managed `FILE*` (leaving NULL,
+/// invalid-mode, and sentinel stdin/stdout/stderr calls to `win32_msvcrt_ext`).
+priv fn msvcrt_ext_managed_stream_crt_id(
+    h: RunnerHandle,
+    op: u16,
+    flags: u32,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+) -> Option<u32> {
+    if op == win32_msvcrt_ext.OP_VAL_STREAM {
+        let sub = flags >> 1u32
+        if rcx == 0u64 || !is_managed_stream(h, rcx) { return .None }
+        if sub == 2u32 { return .Some(win32_crt.EXP_FCLOSE) }
+        if sub == 4u32 {
+            let mode = (r8 & 0xFFFF_FFFFu64).to_u32()
+            if mode == 0u32 || mode == 4u32 || mode == 64u32 {
+                return .Some(win32_crt.EXP_SETVBUF)
+            }
+            return .None
+        }
+        if sub == 5u32 { return .Some(win32_crt.EXP_SETBUF) }
+        if sub == 6u32 { return .Some(win32_crt.EXP_FFLUSH) }
+        return .None
+    }
+    if op == win32_msvcrt_ext.OP_VAL_PUT {
+        let sub = flags >> 1u32
+        if rdx == 0u64 || !is_managed_stream(h, rdx) { return .None }
+        if sub == 2u32 { return .Some(win32_crt.EXP_FPUTC) }
+        if sub == 3u32 { return .Some(win32_crt.EXP_FPUTWC) }
+        if sub == 4u32 && rcx != 0u64 { return .Some(win32_crt.EXP_FPUTS) }
+        return .None
+    }
+    if op == win32_msvcrt_ext.OP_PRINT {
+        if rcx == 0u64 || rdx == 0u64 || !is_managed_stream(h, rcx) { return .None }
+        if flags == 8u32 || flags == 9u32 { return .Some(win32_crt.EXP_FPRINTF) }
+        if flags == 12u32 || flags == 13u32 { return .Some(win32_crt.EXP_VFPRINTF) }
+    }
+    .None
+}
+
 priv fn dispatch_w1_msvcrt_ext(
     h: RunnerHandle,
     target: DispatchTarget,
@@ -327,20 +386,28 @@ priv fn dispatch_w1_msvcrt_ext(
     x0: u64, x1: u64, x2: u64, x3: u64,
     mut cpu: x86_cpu.Cpu,
 ) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
-    let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.w1.msvcrt_ext) }) {
-        .Ready(s) => move s
-        .Init => {
-            let .Ok(s) = try win32_msvcrt_ext.MsvcrtExtState.new() else {
-                std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.w1.msvcrt_ext) }
-                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcrt-ext init failed" })
+    let st = match take_or_init_w1_msvcrt_ext(h, va) {
+        .Ok(s) => move s
+        .Err(act) => return act
+    }
+    if win32_msvcrt_ext.override_op_flags_from_va(
+        mut st, win32_msvcrt_ext.DISPATCH_BASE, win32_msvcrt_ext.DISPATCH_STRIDE, va,
+    ) is .Some((op, flags)) {
+        if msvcrt_ext_managed_stream_crt_id(h, op, flags, rcx, rdx, r8) is .Some(crt_id) {
+            put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.msvcrt_ext, sg_h) }
+            let fs_args = win32_crt.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+            if try_dispatch_crt_fs_stream(h, crt_id, fs_args) is .Some(rax_val) {
+                return .Continue { rax: rax_val }
             }
-            move s
+            st = match take_or_init_w1_msvcrt_ext(h, va) {
+                .Ok(s2) => move s2
+                .Err(act) => return act
+            }
         }
-        .Busy => return reentrant_busy_action(h, "win32-msvcrt-ext")
     }
     let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
         put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.msvcrt_ext, sg_h) }
-        return reentrant_busy_action(h, "msvcrt-ext while CrtState busy")
+        return reentrant_busy_action_va(h, "msvcrt-ext while CrtState busy", va)
     }
     crt_reent_sync_before_w1(h, mut crt)
     let mx = std.sync.Shared.new_mutex((cpu.mxcsr(), false))

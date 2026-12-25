@@ -773,6 +773,14 @@ priv fn apply_w2_outcome(
     apply_w2_outcome_at(h, mut cpu, target, 0u64, move oc)
 }
 
+priv fn w2_target_va(target: DispatchTarget, fallback_va: u64) -> u64 {
+    match target {
+        .WShard(_, va) => va
+        .WDirect(va) => va
+        _ => fallback_va
+    }
+}
+
 priv fn apply_w2_outcome_at(
     h: RunnerHandle,
     mut cpu: x86_cpu.Cpu,
@@ -797,7 +805,7 @@ priv fn apply_w2_outcome_at(
         .FailFast { code, label } => w2_fail_fast(h, code, label)
         .Fault { code, reason } => w45_fault_action(code, move reason)
         .InitFail(pkg) => w2_init_fail(pkg)
-        .Busy(pkg) => w2_busy(h, pkg)
+        .Busy(pkg) => w2_busy_va(h, pkg, w2_target_va(target, raw_target_va))
         other => {
             if deferred_raise is .Some(pr) {
                 return provide { RunnerGuestDispatch(h) } {

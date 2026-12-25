@@ -2311,7 +2311,7 @@ priv fn take_or_init_msvcp(
             if win32_msvcp.try_dispatch_msvcp_stateless4(va, rcx, rdx, r8, r9) is .Some(v) {
                 return .Err(.Continue { rax: v })
             }
-            .Err(reentrant_busy_action(h, "win32-msvcp"))
+            .Err(reentrant_busy_action_va(h, "win32-msvcp", va))
         }
     }
 }
@@ -2449,6 +2449,19 @@ priv fn dispatch_ext_msvcp(
                 win32_msvcp.thrd_detach_with_hook(rcx)
             }
             return .Continue { rax: rc.cast_unsigned().to_u64() }
+        }
+        if thrd_id == win32_msvcp.EXP_THRD_EXIT {
+            match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.msvcp) }) {
+                .Ready(st_exit) => {
+                    win32_msvcp.cnd_do_broadcast_at_thread_exit(mut st_exit)
+                    put_lazy_with(h, move st_exit) { ri_h, sg_h => put_lazy_staged(ri_h.ext.msvcp, sg_h) }
+                }
+                .Init => {
+                    std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.msvcp) }
+                }
+                .Busy => {}
+            }
+            return .Stop(.ThreadExit { code: (rcx & 0xFFFF_FFFFu64).to_u32() })
         }
     }
     let st = match take_or_init_msvcp(h, va, rcx, rdx, r8, r9) {

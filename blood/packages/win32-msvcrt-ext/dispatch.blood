@@ -811,6 +811,22 @@ pub fn dispatch_by_id_with_crt_and_host(
     .Some(dispatch_op(mut st, mut crt, op, flags, args, xmm))
 }
 
+/// Return the `(op, flags)` pair for an optional versioned override VA at `(base, stride)`,
+/// or `.None` if `va` is outside the override slot range or `st` is destroyed.
+pub fn override_op_flags_from_va(
+    mut st: MsvcrtExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+) -> Option<(u16, u32)> {
+    if st.destroyed { return .None }
+    let oid = override_id_from_va(base, stride, va)?
+    ensure_ovr_cache(mut st)
+    let idx = oid.to_u64()
+    if idx >= st.ovr_slots_cache.len() { return .None }
+    .Some((st.ovr_slots_cache[idx].op, st.ovr_slots_cache[idx].flags))
+}
+
 /// Dispatch an optional versioned override slot ID (`0..OVERRIDE_COUNT`).
 pub fn dispatch_override_by_id(
     mut st: MsvcrtExtState,

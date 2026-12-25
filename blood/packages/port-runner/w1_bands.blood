@@ -770,6 +770,24 @@ priv fn create_and_register_w1(
         let saved_new_arr = (try reg.resolve_name(win32_crt.MSVCRT_DLL_NAME, "??_U@YAPEAX_K@Z")).ok()
         let saved_new_dbg = (try reg.resolve_name(win32_crt.MSVCRT_DLL_NAME, "??2@YAPEAX_KHPEBDH@Z")).ok()
         let saved_new_arr_dbg = (try reg.resolve_name(win32_crt.MSVCRT_DLL_NAME, "??_U@YAPEAX_KHPEBDH@Z")).ok()
+        // Preserve `win32_msvcp`'s full `_StructuredTaskCollection` implementations on
+        // `msvcr100`/`msvcr120` (matching `CurrentContext()`, EH `ThrowInfo` thunks,
+        // and unwind suppression) so IAT and EAT stay consistent.
+        let stc_syms: [(str, str); 7] = [
+            ("msvcr100.dll", "?_Schedule@_StructuredTaskCollection@details@Concurrency@@QEAAXPEAV_UnrealizedChore@23@@Z")
+            ("msvcr100.dll", "?_RunAndWait@_StructuredTaskCollection@details@Concurrency@@QEAA?AW4_TaskCollectionStatus@23@PEAV_UnrealizedChore@23@@Z")
+            ("msvcr120.dll", "??0_StructuredTaskCollection@details@Concurrency@@QEAA@PEAV_CancellationTokenState@12@@Z")
+            ("msvcr120.dll", "??1_StructuredTaskCollection@details@Concurrency@@QEAA@XZ")
+            ("msvcr120.dll", "?_Schedule@_StructuredTaskCollection@details@Concurrency@@QEAAXPEAV_UnrealizedChore@23@@Z")
+            ("msvcr120.dll", "?_Schedule@_StructuredTaskCollection@details@Concurrency@@QEAAXPEAV_UnrealizedChore@23@PEAVlocation@3@@Z")
+            ("msvcr120.dll", "?_RunAndWait@_StructuredTaskCollection@details@Concurrency@@QEAA?AW4_TaskCollectionStatus@23@PEAV_UnrealizedChore@23@@Z")
+        ]
+        let saved_stc: Vec<(str, str, u64)> = []
+        for pair in stc_syms {
+            if (try reg.resolve_name(pair.0, pair.1)) is .Ok(.FnPtr(va)) && win32_msvcp.is_msvcp_token(va) {
+                saved_stc.push((pair.0.clone(), pair.1.clone(), va))
+            }
+        }
         let _ = (try win32_msvcrt_ext.register_versioned_overrides_at(
             mut reg,
             win32_msvcrt_ext.DISPATCH_BASE,
@@ -779,6 +797,9 @@ priv fn create_and_register_w1(
         if saved_new_arr is .Some(sym) { reg.register_export(win32_crt.MSVCRT_DLL_NAME, .Name("??_U@YAPEAX_K@Z"), sym) }
         if saved_new_dbg is .Some(sym) { reg.register_export(win32_crt.MSVCRT_DLL_NAME, .Name("??2@YAPEAX_KHPEBDH@Z"), sym) }
         if saved_new_arr_dbg is .Some(sym) { reg.register_export(win32_crt.MSVCRT_DLL_NAME, .Name("??_U@YAPEAX_KHPEBDH@Z"), sym) }
+        for saved in move saved_stc {
+            reg.register_export(saved.0, .Name(saved.1), .FnPtr(saved.2))
+        }
         for d in win32_msvcrt_ext.data_exports(st) {
             push_w1_data(mut b.data_entries, d.dll.clone(), d.name.clone(), d.va, d.size)
         }
@@ -1043,7 +1064,8 @@ priv fn refresh_msvcrt_ext_eat_overrides(
     for i in 0u64..cur.len() {
         if cur[i].name is .Some(name) && cur[i].kind is .Code { target } {
             if (try reg.resolve_name(dll, name)) is .Ok(.FnPtr(rva)) {
-                if rva != target && win32_msvcrt_ext.is_dispatch_va(rva) {
+                let is_base_crt = band_slot(target, BAND_CRT_BASE, win32_crt.CRT_SYMBOL_COUNT.to_u64()).is_some()
+                if is_base_crt && rva != target && win32_msvcrt_ext.is_dispatch_va(rva) {
                     cur[i].kind = .Code { target: rva }
                 }
             }

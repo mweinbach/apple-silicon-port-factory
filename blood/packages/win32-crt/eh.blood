@@ -1681,6 +1681,16 @@ pub fn crt_cxx_register_owned_exception_object(mut state: CrtState, obj_va: u64)
     state.eh_owned_exc_objs.insert(obj_va, 1u8)
 }
 
+/// Record a heap-allocated synthetic `std::exception` object whose `ThrowInfo`
+/// has `pmfnUnwind == 0` so `crt_cxx_free_owned_exception_object` destroys the
+/// embedded `__std_exception_data` at `obj_va + 8` before freeing `obj_va`.
+pub fn crt_cxx_register_owned_std_exception_object(mut state: CrtState, obj_va: u64) {
+    if state.destroyed || obj_va == 0u64 {
+        return
+    }
+    state.eh_owned_exc_objs.insert(obj_va, 2u8)
+}
+
 /// Release a previously registered heap-allocated C++ exception object after
 /// `ThrowInfo.pmfnUnwind` runs. For synthetic CRT `std::exception` objects
 /// (whose `ThrowInfo.pmfnUnwind` is `0`), destroys the embedded

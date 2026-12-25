@@ -917,6 +917,15 @@ test "fh3 state override consumed once, sibling target_state refinement, catch b
             crt_cxx_register_owned_exception_object(mut state, raw_obj)
             assert crt_cxx_free_owned_exception_object(mut state, raw_obj)
             assert !crt_cxx_free_owned_exception_object(mut state, raw_obj)
+            let std_obj = CrtAllocator.alloc(24, true)
+            let std_msg = CrtAllocator.alloc(8, true)
+            assert std_obj != 0u64 && std_msg != 0u64
+            let _ = guest_write_u64(std_obj + 8, std_msg)
+            let _ = guest_write_u8(std_obj + 16, 1u8)
+            crt_cxx_register_owned_std_exception_object(mut state, std_obj)
+            assert crt_cxx_free_owned_exception_object(mut state, std_obj)
+            assert CrtAllocator.size(std_msg).is_none() && CrtAllocator.size(std_obj).is_none()
+            assert !crt_cxx_free_owned_exception_object(mut state, std_obj)
 
             crt_set_std_exception_thunks(mut state, StdExceptionThunks {
                 dtor_va: 0xFFFF_1001u64

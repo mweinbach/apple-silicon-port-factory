@@ -418,6 +418,15 @@ priv fn throw_concurrency_exc(
     let obj_va = crt_or_ext_alloc(mut st, EXC_SIZE, true)
     if obj_va != 0u64 {
         let _ = cxx_construct(mut st, obj_va, class_id, false, msg_va, msg_va != 0u64)
+        if win32_crt.CrtAllocator.size(obj_va).is_some() {
+            let (what_va, owns_msg) = cxx_read_message(obj_va)
+            let msg_in_crt = !owns_msg || what_va == 0u64 || win32_crt.CrtAllocator.size(what_va).is_some()
+            if msg_in_crt {
+                win32_crt.crt_cxx_register_owned_std_exception_object(mut crt, obj_va)
+            } else {
+                win32_crt.crt_cxx_register_owned_exception_object(mut crt, obj_va)
+            }
+        }
     }
     win32_crt.crt_cxx_throw_exception_with_base(mut crt, obj_va, throw_info_va, st.static_page_va)
 }
