@@ -114,7 +114,7 @@ priv fn validate_usage_flags(
             if (cpu_access & D3D11_CPU_ACCESS_WRITE) == 0u32 || (cpu_access & D3D11_CPU_ACCESS_READ) != 0u32 {
                 return E_INVALIDARG
             }
-            if (bind_flags & D3D11_BIND_UNORDERED_ACCESS) != 0u32 {
+            if (bind_flags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_STREAM_OUTPUT)) != 0u32 {
                 return E_INVALIDARG
             }
         }
@@ -1865,7 +1865,8 @@ pub fn device_check_format_support(
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
     if !st.is_live_kind(this_va, .Device) || p_out_va == 0u64 { return E_INVALIDARG }
     let (s1, _) = d3d12_types.format_support(format)
-    let val = if s1 != 0u32 { s1 | D3D11_FORMAT_SUPPORT_CPU_LOCKABLE } else { 0u32 }
+    let so_bit = if (s1 & d3d12_types.SUPPORT1_IA_VERTEX_BUFFER) != 0u32 { D3D11_FORMAT_SUPPORT_SO_BUFFER } else { 0u32 }
+    let val = if s1 != 0u32 { s1 | so_bit | D3D11_FORMAT_SUPPORT_CPU_LOCKABLE } else { 0u32 }
     if !guest_wr_u32(p_out_va, val) { return E_INVALIDARG }
     if s1 == 0u32 { E_FAIL } else { S_OK }
 }
@@ -1921,7 +1922,8 @@ pub fn device_check_feature_support(
             if size != 8u32 { return E_INVALIDARG }
             let .Some(fmt) = guest_rd_u32(data_va) else { return E_INVALIDARG }
             let (s1, _) = d3d12_types.format_support(fmt)
-            let val = if s1 != 0u32 { s1 | D3D11_FORMAT_SUPPORT_CPU_LOCKABLE } else { 0u32 }
+            let so_bit = if (s1 & d3d12_types.SUPPORT1_IA_VERTEX_BUFFER) != 0u32 { D3D11_FORMAT_SUPPORT_SO_BUFFER } else { 0u32 }
+            let val = if s1 != 0u32 { s1 | so_bit | D3D11_FORMAT_SUPPORT_CPU_LOCKABLE } else { 0u32 }
             if guest_wr_u32(data_va + 4u64, val) { S_OK } else { E_INVALIDARG }
         }
         D3D11_FEATURE_FORMAT_SUPPORT2 => {

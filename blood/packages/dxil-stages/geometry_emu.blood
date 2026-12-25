@@ -1,0 +1,441 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Linked pre-raster vertex-pulling and register-payload geometry shader MSL 4.0
+/// helpers shared by SM 6.x DXIL GS (`VS+GS[+PS]`) and post-tessellation GS
+/// (`VS+HS+DS+GS[+PS]`) emulation.
+namespace dxil_stages
+
+pub const GEOMETRY_OBJECT_ENTRY: str = "pf_geometry_object_v3"
+pub const GEOMETRY_MESH_ENTRY: str = "pf_geometry_mesh"
+pub const TESSELLATION_GEOMETRY_ENTRY: str = "pf_tess_geometry_v3"
+pub const GEOMETRY_REGISTER_PAYLOAD_BYTES: u32 = 3088u32
+
+pub const GS_VERTEX_FETCH_FN_MSL: str = r#"#ifndef PF_VERTEX_INPUTS_DEFINED
+#define PF_VERTEX_INPUTS_DEFINED
+struct PFVertexBuffer { const device uchar* data; uint length; uint stride; };
+struct PFVertexInputs { PFVertexBuffer buffers[31]; uint4 attributes[32]; };
+static_assert(sizeof(PFVertexBuffer) == 16 && sizeof(PFVertexInputs) == 1008, "vertex input ABI");
+#endif
+#ifndef PF_FETCH_FN_DEFINED
+#define PF_FETCH_FN_DEFINED
+inline uint4 pf_fetch(constant PFVertexInputs& ia, uint reg, uint vertexIndex,
+                      uint instanceID, uint firstInstance) {
+    uint4 a = ia.attributes[reg];
+    PFVertexBuffer vb = ia.buffers[a.x & 0x7fffffffu];
+    uint index = (a.x >> 31) ? firstInstance + (a.z ? instanceID / a.z : 0u) : vertexIndex;
+    uint kind = a.w & 255u, lanes = (a.w >> 8) & 255u, bytes = a.w >> 16;
+    uint offset = index * vb.stride + a.y;
+    bool valid = vb.data != nullptr && ulong(offset) + lanes * bytes <= vb.length;
+    uint4 bits = uint4(0u, 0u, 0u, kind >= 3u ? as_type<uint>(1.0f) : 1u);
+    for (uint c = 0; c < lanes; ++c) {
+        uint raw = 0u;
+        if (valid) {
+            for (uint j = 0; j < bytes; ++j)
+                raw |= uint(vb.data[offset + c * bytes + j]) << (8u * j);
+        }
+        uint shift = 32u - bytes * 8u;
+        int extended = as_type<int>(raw << shift) >> shift;
+        if (kind == 2u) raw = as_type<uint>(extended);
+        if (kind == 3u && bytes == 2u) raw = as_type<uint>(float(as_type<half>(ushort(raw))));
+        if (kind == 4u) raw = as_type<uint>(float(raw) / float(0xffffffffu >> shift));
+        if (kind == 5u) raw = as_type<uint>(max(-1.0f, float(extended) / float(0x7fffffffu >> shift)));
+        bits[c] = raw;
+    }
+    return bits;
+}
+#endif
+"#
+
+pub const GS_PAYLOAD_REGISTER_MSL: str = r#"struct PFGeometryPayload { PFRegisters vertices[6]; uint primitiveID; };
+static_assert(sizeof(PFGeometryPayload) == 3088, "object payload ABI");
+"#
+
+priv const GS_OBJECT_HELPERS_MSL: str = r#"struct PFDrawInfo {
+    ushort indexType;
+    uchar topology, vertices;
+    uint indexBytes;
+    ushort meshStride, gsInstances, layers, viewports;
+    const device uchar* indices;
+    device uint4* tiles;
+    uint cut, prepare;
+};
+static_assert(sizeof(PFDrawInfo) == 40, "draw info ABI");
+
+inline uint pf_gs_index(constant PFDrawInfo& info, ulong index) {
+    uint shift = info.indexType == 1 ? 1u : 2u;
+    if (index >= (info.indexBytes >> shift)) return 0u;
+    const device uchar* p = info.indices + (index << shift);
+    uint bytes = 1u << shift;
+    if ((ulong(p) & (bytes - 1u)) == 0ul) {
+        return shift == 1u ? uint(*reinterpret_cast<const device ushort*>(p))
+                           : *reinterpret_cast<const device uint*>(p);
+    }
+    uint result = 0u;
+    for (uint j = 0; j < bytes; ++j)
+        result |= uint(p[j]) << (8u * j);
+    return result;
+}
+
+inline uint pf_gs_count(uint length, uint width, uint step) {
+    return length < width ? 0u : (length - width) / step + 1u;
+}
+
+inline uint pf_gs_in_bounds(constant PFDrawInfo& info, uint count, uint first) {
+    uint n = info.indexBytes / (info.indexType == 1 ? 2u : 4u);
+    return min(count, n - min(n, first));
+}
+
+inline void pf_gs_cuts(thread uint2& prefix, uint base, uint mask, uint width, uint step) {
+    while (mask) {
+        uint cut = base + ctz(mask);
+        prefix.y += pf_gs_count(cut - prefix.x, width, step);
+        prefix.x = cut + 1u;
+        mask &= mask - 1u;
+    }
+}
+
+inline void pf_gs_assemble(constant PFDrawInfo& info, uint count, uint first, uint step,
+                           uint lane, threadgroup uint* bits) {
+    uint n = pf_gs_in_bounds(info, count, first);
+    uint2 prefix = 0u;
+    for (uint base = 0u; base < n; base += 64u) {
+        bool cut = base + lane < n && pf_gs_index(info, ulong(first) + base + lane) == info.cut;
+        uint mask = uint(simd_vote::vote_t(simd_ballot(cut)));
+        uint slot = ((base >> 6u) & 1u) << 1u;
+        if ((lane & 31u) == 0u) bits[slot + (lane >> 5u)] = mask;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u) {
+            uint lo = bits[slot];
+            uint hi = bits[slot + 1u];
+            info.tiles[base >> 6u] = uint4(prefix, lo, hi);
+            pf_gs_cuts(prefix, base, lo, info.vertices, step);
+            pf_gs_cuts(prefix, base + 32u, hi, info.vertices, step);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) info.tiles[(n + 63u) >> 6u] = uint4(prefix, 0u, 0u);
+}
+
+inline bool pf_gs_restart(constant PFDrawInfo& info, uint count, uint first, uint step,
+                          uint index, thread uint& start, thread uint& localID, thread uint& id) {
+    if (index >= count) return false;
+    uint n = pf_gs_in_bounds(info, count, first);
+    uint tile = min(index / 64u, (n + 63u) / 64u);
+    uint4 t = info.tiles[tile];
+    uint2 prefix = t.xy;
+    uint lane = index & 63u;
+    uint through = 0xffffffffu >> (31u - (lane & 31u));
+    uint width = info.vertices;
+    pf_gs_cuts(prefix, tile * 64u, lane < 32u ? t.z & through : t.z, width, step);
+    if (lane >= 32u)
+        pf_gs_cuts(prefix, tile * 64u + 32u, t.w & through, width, step);
+    uint length = index + 1u - prefix.x;
+    if (length < width || (length - width) % step != 0u) return false;
+    start = index + 1u - width;
+    localID = (length - width) / step;
+    id = prefix.y + localID;
+    return true;
+}
+
+inline uint pf_gs_adjacent(uint start, uint localID, bool next, uint lane) {
+    bool odd = (localID & 1u) != 0u;
+    uint previous = localID == 0u ? start + 1u : start - 2u;
+    switch (lane) {
+        case 0: return start;
+        case 1: return odd ? start + 3u : previous;
+        case 2: return start + (odd ? 4u : 2u);
+        case 3: return start + (next ? 6u : 5u);
+        case 4: return start + (odd ? 2u : 4u);
+        default: return odd ? previous : start + 3u;
+    }
+}
+"#
+
+/// Emit the `[[object]]` assembly wrapper for an emulated pre-GS vertex shader
+/// declaring `pf_run_vertex(root, pf_resources, pf_samplers, ia, id, inst, base, first)`.
+pub fn emit_emulated_gs_object_wrapper(entry_name: str) -> str fails { StageError } {
+    validate_msl_ident(entry_name, "geometry object entry")?
+    let out = std.bytes.Bytes.new()
+    out.push_str(GS_PAYLOAD_REGISTER_MSL)
+    out.push_str(GS_OBJECT_HELPERS_MSL)
+    out.push_str("[[object, max_total_threads_per_threadgroup(64), host_name(\"$entry_name\")]]\n")
+    out.push_str("void pf_object_main(object_data PFGeometryPayload& payload [[payload]],\n")
+    out.push_str("                    mesh_grid_properties grid, uint3 group [[threadgroup_position_in_grid]],\n")
+    out.push_str("                    uint laneID [[thread_index_in_threadgroup]],\n")
+    out.push_str("                    constant ulong* pf_resources [[buffer(0)]], constant ulong* pf_samplers [[buffer(1)]],\n")
+    out.push_str("                    constant uint* root [[buffer(2)]], constant uint* draw [[buffer(4)]],\n")
+    out.push_str("                    constant PFDrawInfo& info [[buffer(5)]], constant PFVertexInputs& ia [[buffer(6)]]) {\n")
+    out.push_str("    threadgroup uint bits[64];\n")
+    out.push_str("    bool adjacentStrip = info.topology == 8;\n")
+    out.push_str("    bool strip = info.topology == 2 || info.topology == 4 || info.topology == 7;\n")
+    out.push_str("    uint step = adjacentStrip ? 2u : strip ? 1u : uint(info.vertices);\n")
+    out.push_str("    if (info.prepare) {\n")
+    out.push_str("        if (draw[1]) pf_gs_assemble(info, draw[0], draw[2], step, laneID, bits);\n")
+    out.push_str("        if (laneID == 0u) grid.set_threadgroups_per_grid(uint3(0));\n")
+    out.push_str("        return;\n")
+    out.push_str("    }\n")
+    out.push_str("    bool indexed = info.indexType != 0;\n")
+    out.push_str("    uint baseVertex = indexed ? draw[3] : draw[2];\n")
+    out.push_str("    uint firstInstance = indexed ? draw[4] : draw[3];\n")
+    out.push_str("    uint primitiveID = group.x;\n")
+    out.push_str("    uint start = group.x * step;\n")
+    out.push_str("    uint localID = group.x;\n")
+    out.push_str("    bool complete = info.tiles != nullptr\n")
+    out.push_str("        ? pf_gs_restart(info, draw[0], draw[2], step, group.x, start, localID, primitiveID)\n")
+    out.push_str("        : group.x < pf_gs_count(draw[0], info.vertices, step);\n")
+    out.push_str("    if (!complete) {\n")
+    out.push_str("        grid.set_threadgroups_per_grid(uint3(0));\n")
+    out.push_str("        return;\n")
+    out.push_str("    }\n")
+    out.push_str("    bool next = adjacentStrip && draw[0] - start >= 8u;\n")
+    out.push_str("    if (next && info.cut != 0u) {\n")
+    out.push_str("        ulong ahead = ulong(draw[2]) + start + 6u;\n")
+    out.push_str("        next = pf_gs_index(info, ahead) != info.cut && pf_gs_index(info, ahead + 1u) != info.cut;\n")
+    out.push_str("    }\n")
+    out.push_str("    for (uint i = 0; i < info.vertices; ++i) {\n")
+    out.push_str("        uint lane = info.topology == 4 && (localID & 1u) && i != 0u ? 3u - i : i;\n")
+    out.push_str("        uint id = adjacentStrip ? pf_gs_adjacent(start, localID, next, lane) : start + lane;\n")
+    out.push_str("        if (indexed) id = pf_gs_index(info, ulong(draw[2]) + id);\n")
+    out.push_str("        PFRegisters v = pf_run_vertex(root, pf_resources, pf_samplers, ia, id, group.y, baseVertex, firstInstance);\n")
+    out.push_str("        for (uint r = 0; r < 32; ++r) payload.vertices[i].row[r] = v.row[r];\n")
+    out.push_str("    }\n")
+    out.push_str("    payload.primitiveID = primitiveID;\n")
+    out.push_str("    grid.set_threadgroups_per_grid(uint3(info.gsInstances, 1, 1));\n")
+    out.push_str("}\n")
+    bytes_to_str(move out)?
+}
+
+priv fn gs_has_routed_outputs(cfg: GsConfig) -> bool {
+    for o in cfg.outputs {
+        if o.stream == 0u32 && (o.semantic == .Layer || o.semantic == .Viewport) {
+            return true
+        }
+    }
+    false
+}
+
+/// Emit `PFRegisters`, payload (`PFGeometryPayload` or `PFTessPayload`),
+/// `PFGsVertexOut`, optional `PFGsPrimOut`, `PFGsMesh`, and the strip-emitting
+/// `pf_gs_emit` / `pf_gs_cut` runtime (with D3D12 Layer/Viewport clamping) for
+/// an emulated DXIL geometry shader.
+pub fn emit_emulated_gs_runtime(cfg: GsConfig) -> str fails { StageError } {
+    cfg.validate()?
+    let has_prim = cfg.has_primitive_outputs()
+    let routed = gs_has_routed_outputs(cfg)
+    let max_v = cfg.max_vertex_count
+    let max_p = cfg.max_primitive_count()
+    let width = cfg.output_topology.vertices_per_primitive()
+    let topo = cfg.output_topology.msl_topology()
+    let out = std.bytes.Bytes.new()
+
+    if cfg.after_tessellation {
+        out.push_str(emit_tess_payload_msl(.None))
+    } else {
+        out.push_str(TESS_REGISTER_MSL)
+        out.push_str(GS_PAYLOAD_REGISTER_MSL)
+    }
+
+    let pos_field: Option<str> = .None
+    let raw_copies: str = ""
+    out.push_str("struct PFGsVertexOut {\n")
+    for o in cfg.outputs {
+        if o.stream == 0u32 && !gs_output_is_primitive(o.semantic) {
+            let fname = resolve_field_name(o.field, o.id, o.row)?
+            let ty = vec_msl_type(o.component, o.width, false)?
+            let attr = gs_output_attr_msl(o)?
+            if o.semantic == .Position {
+                pos_field = .Some(fname.clone())
+            }
+            out.push_str("  $ty $fname [[$attr]];\n")
+        } else if o.stream == 0u32 && (o.semantic == .Layer || o.semantic == .Viewport) {
+            let fname = resolve_field_name(o.field, o.id, o.row)?
+            let user = try { dxil_bind.varying_user_name(o.name, o.index)? } catch {
+                e => fail StageError.from_bind(e)
+            }
+            out.push_str("  uint raw_$fname [[user($user)]];\n")
+            raw_copies.push("  v.raw_$fname = p_in.$fname;\n")
+        }
+    }
+    if cfg.output_topology == .Point {
+        out.push_str("  float pf_point_size [[point_size]];\n")
+    }
+    out.push_str("};\n")
+
+    let prim_ty = if has_prim { "PFGsPrimOut" } else { "void" }
+    let routing: str = ""
+    if has_prim {
+        out.push_str("struct PFGsPrimOut {\n")
+        for o in cfg.outputs {
+            if o.stream == 0u32 && gs_output_is_primitive(o.semantic) {
+                let fname = resolve_field_name(o.field, o.id, o.row)?
+                let ty = vec_msl_type(o.component, o.width, false)?
+                let attr = gs_output_attr_msl(o)?
+                out.push_str("  $ty $fname [[$attr]];\n")
+                if o.semantic == .Layer {
+                    routing.push("  if (prim.$fname >= st.limits.x) return;\n")
+                } else if o.semantic == .Viewport {
+                    routing.push("  if (prim.$fname >= 16u) prim.$fname = 0u;\n")
+                    routing.push("  if (prim.$fname >= st.limits.y) return;\n")
+                }
+            }
+        }
+        out.push_str("};\n")
+    }
+
+    out.push_str("using PFGsMesh = metal::mesh<PFGsVertexOut, $prim_ty, $max_v, $max_p, metal::topology::$topo>;\n")
+    out.push_str("struct PFGsStream {\n  uint vertices;\n  uint strip;\n  uint primitives;\n")
+    if has_prim {
+        out.push_str("  PFGsPrimOut history[3];\n")
+    }
+    if routed {
+        out.push_str("  uint2 limits;\n")
+    }
+    out.push_str("};\n")
+    out.push_str("inline void pf_gs_cut(thread PFGsStream& st) {\n  st.strip = 0u;\n}\n")
+
+    let emit_sig = if has_prim {
+        "inline void pf_gs_emit(PFGsMesh out_mesh, thread PFGsStream& st, thread const PFGsVertexOut& v_in, thread const PFGsPrimOut& p_in) {\n"
+    } else {
+        "inline void pf_gs_emit(PFGsMesh out_mesh, thread PFGsStream& st, thread const PFGsVertexOut& v_in) {\n"
+    }
+    out.push_str(emit_sig)
+    out.push_str("  if (st.vertices >= ${max_v}u) return;\n")
+    out.push_str("  uint idx = st.vertices++;\n")
+    out.push_str("  PFGsVertexOut v = v_in;\n")
+    if pos_field is .Some(pf) {
+        out.push_str("  v.$pf = pf_pos_f32x4(v.$pf);\n")
+    }
+    if cfg.output_topology == .Point {
+        out.push_str("  v.pf_point_size = 1.0f;\n")
+    }
+    if !raw_copies.is_empty() {
+        out.push_str(raw_copies)
+    }
+    out.push_str("  out_mesh.set_vertex(idx, v);\n")
+    if has_prim {
+        out.push_str("  st.history[idx % 3u] = p_in;\n")
+    }
+    out.push_str("  st.strip += 1u;\n")
+    out.push_str("  if (st.strip < ${width}u || st.primitives >= ${max_p}u) return;\n")
+    out.push_str("  uint first = idx + 1u - ${width}u;\n")
+    if has_prim {
+        out.push_str("  PFGsPrimOut prim = st.history[first % 3u];\n")
+        if !routing.is_empty() {
+            out.push_str(routing)
+        }
+    }
+    out.push_str("  uint p = st.primitives++;\n")
+    match cfg.output_topology {
+        .Point => {
+            out.push_str("  out_mesh.set_index(p, uchar(first));\n")
+        }
+        .LineStrip => {
+            out.push_str("  out_mesh.set_index(p * 2u + 0u, uchar(first));\n")
+            out.push_str("  out_mesh.set_index(p * 2u + 1u, uchar(idx));\n")
+        }
+        .TriangleStrip => {
+            out.push_str("  uint k = st.strip - 3u;\n")
+            out.push_str("  bool even = (k & 1u) == 0u;\n")
+            out.push_str("  out_mesh.set_index(p * 3u + 0u, uchar(first));\n")
+            out.push_str("  out_mesh.set_index(p * 3u + 1u, uchar(even ? (first + 1u) : (first + 2u)));\n")
+            out.push_str("  out_mesh.set_index(p * 3u + 2u, uchar(even ? (first + 2u) : (first + 1u)));\n")
+        }
+    }
+    if has_prim {
+        out.push_str("  out_mesh.set_primitive(p, prim);\n")
+    }
+    out.push_str("}\n")
+    bytes_to_str(move out)?
+}
+
+/// Emit the `[[mesh]]` entry signature (and visible `pf_tess_domain_v3` extern
+/// declaration when `cfg.after_tessellation` is set) for an emulated DXIL GS.
+pub fn emit_emulated_gs_signature(cfg: GsConfig) -> str fails { StageError } {
+    cfg.validate()?
+    let out = std.bytes.Bytes.new()
+    if cfg.after_tessellation {
+        out.push_str("extern \"C\" [[visible]] PFRegisters $TESS_DOMAIN_ENTRY(constant uint*, constant ulong*, constant ulong*, object_data const PFTessPayload&, uint2);\n")
+    }
+    let payload_ty = if cfg.after_tessellation { "PFTessPayload" } else { "PFGeometryPayload" }
+    let draw_param = if gs_has_routed_outputs(cfg) {
+        ", constant ushort* pf_draw [[buffer(5)]]"
+    } else {
+        ""
+    }
+    out.push_str("[[mesh, host_name(\"${cfg.entry_name}\"), max_total_threads_per_threadgroup(1)]]\n")
+    out.push_str("void pf_gs_main(PFGsMesh out_mesh, const object_data $payload_ty& payload [[payload]], constant ulong* pf_resources [[buffer(0)]], constant ulong* pf_samplers [[buffer(1)]], constant uint* root [[buffer($ROOT_BUFFER_SLOT)]]$draw_param, uint3 group [[threadgroup_position_in_grid]])")
+    bytes_to_str(move out)?
+}
+
+/// Emit the body prologue for an emulated DXIL GS (`pf_input`, `primitive_id`,
+/// `gs_instance_id`, `pf_stream`, `cur_v`, optional `cur_p`).
+pub fn emit_emulated_gs_prologue(cfg: GsConfig) -> str fails { StageError } {
+    cfg.validate()?
+    let out = std.bytes.Bytes.new()
+    out.push_str("  (void)pf_resources; (void)pf_samplers; (void)root;\n")
+    if cfg.after_tessellation {
+        out.push_str("  uint pf_inst_cnt = max(payload.instances, 1u);\n")
+        out.push_str("  uint pf_invocation = payload.first + group.x;\n")
+        out.push_str("  uint gs_instance_id = pf_invocation % pf_inst_cnt;\n")
+        out.push_str("  (void)gs_instance_id;\n")
+        out.push_str("  PFPrimitive pf_prim = pf_primitive(&payload.pattern, pf_invocation / pf_inst_cnt, payload.pattern.topology == 1u);\n")
+        out.push_str("  PFRegisters pf_input[3];\n")
+        out.push_str("  for (uint pf_i = 0u; pf_i < min(payload.pattern.topology, 3u); ++pf_i) {\n")
+        out.push_str("    pf_input[pf_i] = $TESS_DOMAIN_ENTRY(root, pf_resources, pf_samplers, payload, pf_prim.v[pf_i]);\n")
+        out.push_str("  }\n")
+        out.push_str("  uint primitive_id = payload.patchID;\n")
+    } else {
+        out.push_str("  uint gs_instance_id = group.x;\n")
+        out.push_str("  if (gs_instance_id >= ${cfg.instance_count}u) {\n")
+        out.push_str("    out_mesh.set_primitive_count(0u);\n")
+        out.push_str("    return;\n")
+        out.push_str("  }\n")
+        out.push_str("  const object_data PFRegisters* pf_input = &payload.vertices[0];\n")
+        out.push_str("  uint primitive_id = payload.primitiveID;\n")
+    }
+    out.push_str("  (void)primitive_id;\n")
+    out.push_str("  PFGsStream pf_stream = {};\n")
+    if gs_has_routed_outputs(cfg) {
+        if cfg.after_tessellation {
+            out.push_str("  pf_stream.limits = uint2(pf_draw[14], pf_draw[15]);\n")
+        } else {
+            out.push_str("  pf_stream.limits = uint2(pf_draw[6], pf_draw[7]);\n")
+        }
+    }
+    out.push_str("  PFGsVertexOut cur_v = {};\n")
+    if cfg.has_primitive_outputs() {
+        out.push_str("  PFGsPrimOut cur_p = {};\n")
+    }
+    bytes_to_str(move out)?
+}
+
+/// Lower `dx.op.loadInput` (4) for a register-payload emulated DXIL GS.
+pub fn lower_emulated_gs_load_input(
+    cfg: GsConfig,
+    attr_id: u32,
+    row: u32,
+    col: u32,
+    vertex_idx: str,
+) -> str fails { StageError } {
+    cfg.validate()?
+    let found: Option<GsInputAttr> = .None
+    for a in cfg.inputs {
+        if a.id == attr_id && a.row == row {
+            found = .Some(a.clone())
+            break
+        }
+    }
+    let .Some(attr) = found else {
+        fail .Invalid("unknown geometry input id $attr_id row $row")
+    }
+    if col >= attr.width || attr.column + col >= 4u32 || attr.register >= 32u32 {
+        fail .Invalid("geometry input lane out of range for ${attr.name}${attr.index}")
+    }
+    let idx = clamped_index_expr(vertex_idx, cfg.input_primitive.vertex_count(), "gs input vertex")?
+    let lane = attr.column + col
+    let raw = "pf_input[$idx].row[${attr.register}u][${lane}u]"
+    if attr.component == .Float {
+        "as_type<float>($raw)"
+    } else {
+        raw
+    }
+}

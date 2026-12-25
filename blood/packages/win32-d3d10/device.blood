@@ -605,6 +605,7 @@ priv fn dev_ia_set_vertex_buffers(
     let .Some(entry) = com_take(mut d10, did) else { return }
     if entry.payload is .Device(_) {
         let .Device(dd) = move entry.payload else { return }
+        clear_vb_so_hazard(dd.bindings.so_targets.view_of(), mut guest, mut native)
         for i in 0u64..eff {
             dd.bindings.ia_vbs[s + i] = guest[i]
             dd.bindings.ia_vb_strides[s + i] = strides[i]
@@ -848,14 +849,11 @@ priv fn dispatch_device_bind_draw(
             0u64
         }
         DEV10_SO_SET_TARGETS => {
-            let n = a.u32(1u64).to_u64()
-            if n > 0u64 {
-                d11.record_error(win32_d3d11.E_NOTIMPL)
-            }
+            dev_so_set_targets(mut d10, mut d11, dev_va, d11_ctx, a.u32(1u64), a.r8, a.r9)
             0u64
         }
         DEV10_DRAW_AUTO => {
-            d11.record_error(win32_d3d11.E_NOTIMPL)
+            win32_d3d11.ctx_draw_auto(mut d11, d11_ctx)
             0u64
         }
         DEV10_RS_SET_STATE => {
@@ -1059,11 +1057,7 @@ priv fn dispatch_device_getters(
             0u64
         }
         DEV10_SO_GET_TARGETS => {
-            let n = a.u32(1u64).to_u64()
-            for i in 0u64..n {
-                if a.r8 != 0u64 { let _ = guest_wr_u64(a.r8 + i * 8u64, 0u64) }
-                if a.r9 != 0u64 { let _ = guest_wr_u32(a.r9 + i * 4u64, 0u32) }
-            }
+            dev_so_get_targets(mut d10, dev_va, a.u32(1u64), a.r8, a.r9)
             0u64
         }
         DEV10_RS_GET_STATE => {
@@ -1349,9 +1343,7 @@ priv fn dispatch_device_create_query(
             hresult_to_rax(finish_wrapped_create(mut d10, mut d11, hr, tmp, a.r9, .GeometryShader, dev_va, 0u64))
         }
         DEV10_CREATE_GEOMETRY_SHADER_SO => {
-            zero_opt_out_ptr(a.arg(6u64))
-            d11.record_error(win32_d3d11.E_NOTIMPL)
-            hresult_to_rax(E_NOTIMPL)
+            dev_create_geometry_shader_so(mut d10, mut d11, dev_va, d11_dev, fl, tmp, a.rdx, a.r8, a.r9, a.u32(4u64), a.u32(5u64), a.arg(6u64))
         }
         DEV10_CREATE_PIXEL_SHADER => {
             zero_opt_out_ptr(a.r9)

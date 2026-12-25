@@ -3435,12 +3435,16 @@ pub fn CmdRuntime.resolve_subresource(
 priv struct GfxPsoSnapshot {
     pso: port_metal4.RenderPipeline
     dss: port_metal4.DepthStencilState
+    ds_desc: port_metal4.DepthStencilDesc
     raster: d3d12_pipeline.RasterState
     topology_type: u32
     strip_cut_value: u32
     vertex_slots_mask: u32
     sample_count: u32
+    dsv_format: u32
     dsv_mtl_format: u32
+    pso_raw: u64
+    cache_key: shader_types.Hash128
     gs_emu: Option<d3d12_pipeline.GsDrawInfo>
     tess_emu: Option<d3d12_pipeline.TessDrawInfo>
 }
@@ -3449,21 +3453,26 @@ priv fn fetch_gfx_pso_snapshot(
     psos: d3d12_pipeline.PipelineStore,
     pso_id: d3d12_pipeline.GraphicsPsoId,
 ) -> GfxPsoSnapshot fails { CmdError } {
+    let raw = (pso_id.generation.to_u64() << 32) | pso_id.index.to_u64()
     let .Some(snap) = psos.with_graphics_pso(pso_id) { p =>
         GfxPsoSnapshot {
             pso: p.pso
             dss: p.depth_stencil_state
+            ds_desc: p.depth_stencil_desc
             raster: p.raster
             topology_type: p.topology_type
             strip_cut_value: p.strip_cut_value
             vertex_slots_mask: p.vertex_slots_mask
             sample_count: p.sample_count
+            dsv_format: p.dsv_format
             dsv_mtl_format: p.dsv_mtl_format
+            pso_raw: raw
+            cache_key: p.cache_key
             gs_emu: p.gs_draw_info()
             tess_emu: p.tess_draw_info()
         }
     } else {
-        fail .StaleHandle { kind: "GraphicsPsoId", raw: (pso_id.generation.to_u64() << 32) | pso_id.index.to_u64() }
+        fail .StaleHandle { kind: "GraphicsPsoId", raw }
     }
     snap
 }
@@ -3634,6 +3643,10 @@ priv fn prepare_graphics_draw(
     if !d3d12_types.topology_compatible(cl.state.topology, snap.topology_type) {
         fail .InvalidCall { message: "primitive topology ${cl.state.topology} is incompatible with PSO topology_type ${snap.topology_type}" }
     }
+    validate_inactive_dsv(
+        dev, cl.state.dsv, "graphics", snap.pso_raw, snap.cache_key,
+        snap.dsv_format, snap.ds_desc, snap.sample_count,
+    )?
 
     let re = ensure_render_encoder(dev, mut cl, snap.sample_count)?
     let pass_w = cl.enc.pass_width
@@ -4695,8 +4708,12 @@ pub const MAX_MESH_DISPATCH_GROUPS: u64 = 1u64 << 22
 priv struct MeshPsoSnapshot {
     pso: port_metal4.RenderPipeline
     dss: port_metal4.DepthStencilState
+    ds_desc: port_metal4.DepthStencilDesc
     raster: d3d12_pipeline.RasterState
     sample_count: u32
+    dsv_format: u32
+    pso_raw: u64
+    cache_key: shader_types.Hash128
     has_amplification: bool
     object_threads: [u32; 3]
     mesh_threads: [u32; 3]
@@ -4707,19 +4724,24 @@ priv fn fetch_mesh_pso_snapshot(
     psos: d3d12_pipeline.PipelineStore,
     pso_id: d3d12_pipeline.MeshPsoId,
 ) -> MeshPsoSnapshot fails { CmdError } {
+    let raw = (pso_id.generation.to_u64() << 32) | pso_id.index.to_u64()
     let .Some(snap) = psos.with_mesh_pso(pso_id) { p =>
         MeshPsoSnapshot {
             pso: p.pso
             dss: p.depth_stencil_state
+            ds_desc: p.depth_stencil_desc
             raster: p.raster
             sample_count: p.sample_count
+            dsv_format: p.dsv_format
+            pso_raw: raw
+            cache_key: p.cache_key
             has_amplification: p.has_amplification
             object_threads: p.object_threads
             mesh_threads: p.mesh_threads
             object_tg_mem_len: p.object_threadgroup_memory_length
         }
     } else {
-        fail .StaleHandle { kind: "MeshPsoId", raw: (pso_id.generation.to_u64() << 32) | pso_id.index.to_u64() }
+        fail .StaleHandle { kind: "MeshPsoId", raw }
     }
     snap
 }
@@ -4922,6 +4944,10 @@ pub fn CmdRuntime.begin_ext_mesh_render_encoder(
                 fail .InvalidCall { message: "no mesh PSO bound" }
             }
             let s = fetch_mesh_pso_snapshot(psos, pid)?
+            validate_inactive_dsv(
+                dev, cl.state.dsv, "mesh", s.pso_raw, s.cache_key,
+                s.dsv_format, s.ds_desc, s.sample_count,
+            )?
             match apply_mesh_render_state(
                 mut rt.scratch, dev, mut cl, s.pso, s.dss, .Some(s.raster),
                 s.sample_count, s.has_amplification, s.object_tg_mem_len, false,
@@ -5102,6 +5128,10 @@ pub fn CmdRuntime.dispatch_mesh_live(
             && thread_group_count_y > 0u32
             && thread_group_count_z > 0u32
         {
+            validate_inactive_dsv(
+                dev, rt.cmdlists.slots[idx].value.state.dsv, "mesh", snap.pso_raw, snap.cache_key,
+                snap.dsv_format, snap.ds_desc, snap.sample_count,
+            )?
             if apply_mesh_render_state(
                 mut rt.scratch, dev, mut rt.cmdlists.slots[idx].value,
                 snap.pso, snap.dss, .Some(snap.raster), snap.sample_count,

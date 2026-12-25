@@ -658,12 +658,16 @@ priv fn release_tess_handles(
 }
 
 priv fn compile_tess_hs_or_ds(
+    dev: port_metal4.Device,
     compiler: port_metal4.Compiler,
+    stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+    cache_opts: EmulatedCacheOpts,
     src_kind: EmulatedStageBytes,
     stage: shader_types.ShaderStage,
     desc: GraphicsPipelineDesc,
     math_mode: i32,
     label: str,
+    mut stats: PsoBuildStats,
 ) -> (port_metal4.Library, shader_types.StageInfo, str) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
     match src_kind {
         .LegacyDxbc(bytes) => {
@@ -675,8 +679,10 @@ priv fn compile_tess_hs_or_ds(
             } else {
                 emit_legacy_tess_domain_msl(prog)?
             }
-            let lib = compile_msl_library(compiler, label, msl, desc.compile_opts.lang_version, math_mode, desc.compile_opts.round_to_zero)?
             let entry = if stage == .Hull { TESS_OBJECT_ENTRY } else { TESS_DOMAIN_ENTRY }
+            let lib = compile_emulated_msl_stage(
+                dev, compiler, stage_cache, cache_opts, msl, entry, "native-dxbc", math_mode, desc.compile_opts, label, mut stats,
+            )?
             (lib, move info, entry)
         }
         .Dxil(bytes) => {
@@ -699,7 +705,9 @@ priv fn compile_tess_hs_or_ds(
             if entry != entry_req {
                 fail .NotImplemented { message: "DXIL ${stage.as_str()} entry \"$entry\" does not match linked ABI \"$entry_req\"" }
             }
-            let lib = compile_msl_library(compiler, label, trans.msl, desc.compile_opts.lang_version, math_mode, desc.compile_opts.round_to_zero)?
+            let lib = compile_emulated_msl_stage(
+                dev, compiler, stage_cache, cache_opts, trans.msl, entry, "native-dxil", math_mode, desc.compile_opts, label, mut stats,
+            )?
             (lib, trans.reflection.info.clone(), move entry)
         }
         .RawShader => fail .NotImplemented { message: "raw MSL/metallib tessellation shaders are not implemented" }
@@ -709,29 +717,37 @@ priv fn compile_tess_hs_or_ds(
 priv fn compile_emulated_tessellation_graphics(
     dev: port_metal4.Device,
     compiler: port_metal4.Compiler,
-    archives: [port_metal4.Archive],
-    serializer: port_metal4.PipelineSerializer,
+    stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+    cache_opts: EmulatedCacheOpts,
     dss_opt: Option<port_metal4.DepthStencilState>,
     desc: GraphicsPipelineDesc,
-) -> (GraphicsPipeline, bool, port_metal4.RenderPipelineOpts, Vec<port_metal4.ColorAttachmentDesc>) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
-    let vs_bytes = match classify_emulated_source(desc.vs)? {
-        .LegacyDxbc(b) => move b
-        .Dxil(_) => fail .NotImplemented {
-            message: "SM 6.x DXIL vertex shader emulation for tessellation is not implemented (requires dxil_bind/dxil_emit SeparateFunction and pf_tess_vertex_v2 lowering)"
-        }
-        .RawShader => fail .NotImplemented { message: "raw MSL/metallib tessellation shaders are not implemented" }
+    mut stats: PsoBuildStats,
+    build_pso: (
+        shader_types.Hash128,
+        port_metal4.FunctionDescriptor,
+        port_metal4.FunctionDescriptor,
+        port_metal4.FunctionDescriptor,
+        port_metal4.MeshLinkingV4,
+        [port_metal4.ColorAttachmentDesc],
+        port_metal4.MeshRenderPipelineOpts,
+        str,
+    ) -> Result<(port_metal4.RenderPipeline, shader_types.CacheOutcomeKind), PipelineError> from { build_pso },
+) -> (GraphicsPipeline, shader_types.CacheOutcomeKind, port_metal4.RenderPipelineOpts, Vec<port_metal4.ColorAttachmentDesc>) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let vs_kind = classify_emulated_source(desc.vs)?
+    if vs_kind is .RawShader {
+        fail .NotImplemented { message: "raw MSL/metallib tessellation shaders are not implemented" }
     }
     let .Some(hs_src) = desc.hs else { fail .InvalidArgument { message: "missing hull shader" } }
     let .Some(ds_src) = desc.ds else { fail .InvalidArgument { message: "missing domain shader" } }
     let hs_kind = classify_emulated_source(hs_src)?
     let ds_kind = classify_emulated_source(ds_src)?
-    let gs_bytes_opt: Option<Vec<u8>> = match desc.gs {
-        .Some(g_src) => match classify_emulated_source(g_src)? {
-            .LegacyDxbc(b) => .Some(move b)
-            .Dxil(_) => fail .NotImplemented {
-                message: "SM 6.x DXIL geometry shader after tessellation is not implemented"
+    let gs_kind_opt: Option<EmulatedStageBytes> = match desc.gs {
+        .Some(g_src) => {
+            let gk = classify_emulated_source(g_src)?
+            if gk is .RawShader {
+                fail .NotImplemented { message: "raw MSL/metallib geometry shaders are not implemented" }
             }
-            .RawShader => fail .NotImplemented { message: "raw MSL/metallib geometry shaders are not implemented" }
+            .Some(move gk)
         }
         .None => .None
     }
@@ -739,11 +755,9 @@ priv fn compile_emulated_tessellation_graphics(
     if desc.topology_type != d3d12_types.TOPO_TYPE_PATCH {
         fail .InvalidArgument { message: "tessellation pipeline requires TOPO_TYPE_PATCH" }
     }
-    let hs_raw: [u8] = match hs_kind { .LegacyDxbc(b) => b.view_of(), .Dxil(b) => b.view_of(), .RawShader => [] }
-    let ds_raw: [u8] = match ds_kind { .LegacyDxbc(b) => b.view_of(), .Dxil(b) => b.view_of(), .RawShader => [] }
-    let vs_c = try { dxbc_core.Container.parse(vs_bytes.view_of())? } catch { e => fail err_from_dxbc(e) }
-    let hs_c = try { dxbc_core.Container.parse(hs_raw)? } catch { e => fail err_from_dxbc(e) }
-    let ds_c = try { dxbc_core.Container.parse(ds_raw)? } catch { e => fail err_from_dxbc(e) }
+    let vs_c = try { dxbc_core.Container.parse(emulated_stage_raw_bytes(vs_kind))? } catch { e => fail err_from_dxbc(e) }
+    let hs_c = try { dxbc_core.Container.parse(emulated_stage_raw_bytes(hs_kind))? } catch { e => fail err_from_dxbc(e) }
+    let ds_c = try { dxbc_core.Container.parse(emulated_stage_raw_bytes(ds_kind))? } catch { e => fail err_from_dxbc(e) }
     match vs_c.program() { .Some(i) if i.kind == .Vertex => {}, _ => fail .InvalidArgument { message: "expected vertex shader container" } }
     match hs_c.program() { .Some(i) if i.kind == .Hull => {}, _ => fail .InvalidArgument { message: "expected hull shader container" } }
     match ds_c.program() { .Some(i) if i.kind == .Domain => {}, _ => fail .InvalidArgument { message: "expected domain shader container" } }
@@ -775,8 +789,8 @@ priv fn compile_emulated_tessellation_graphics(
     gs_connect_signatures(vs_out.view_of(), hs_in.view_of(), .Packed)?
     gs_connect_signatures(hs_out.view_of(), ds_in.view_of(), .Packed)?
     gs_connect_signatures(hs_pc.view_of(), ds_pc.view_of(), .Packed)?
-    if gs_bytes_opt is .Some(gb) {
-        let gs_c = try { dxbc_core.Container.parse(gb.view_of())? } catch { e => fail err_from_dxbc(e) }
+    if gs_kind_opt is .Some(gk) {
+        let gs_c = try { dxbc_core.Container.parse(emulated_stage_raw_bytes(gk))? } catch { e => fail err_from_dxbc(e) }
         match gs_c.program() { .Some(i) if i.kind == .Geometry => {}, _ => fail .InvalidArgument { message: "expected geometry shader container" } }
         let gs_st = tess_container_state(gs_c)?
         if gs_st[0] != std.num.min(topology, 3u32) {
@@ -786,20 +800,19 @@ priv fn compile_emulated_tessellation_graphics(
         gs_connect_signatures(raster_sig.view_of(), gs_in.view_of(), .Geometry)?
         raster_sig = try { dxbc_core.read_signature(gs_c, .Output)? } catch { e => fail err_from_dxbc(e) }
     }
-    gs_check_raster_ps_link(raster_sig.view_of(), desc.ps, gs_bytes_opt.is_some())?
+    gs_check_raster_ps_link(raster_sig.view_of(), desc.ps, gs_kind_opt.is_some())?
 
     let lbl = non_empty_label(desc.label, "d3d12-tess")
     let math_mode = effective_native_math_mode(desc.compile_opts.dxbc_profile, desc.compile_opts.math_mode)
-    let vs_prog = decode_legacy_program_for_pipeline(
-        vs_bytes.view_of(), .Vertex, desc.root_signature, desc.compile_opts, desc.topology_type,
+    let (vs_msl, vs_tag, vs_info) = lower_emulated_vs_stage(vs_kind, TESS_VERTEX_ENTRY, true, desc)?
+    let vs_lib = compile_emulated_msl_stage(
+        dev, compiler, stage_cache, cache_opts, vs_msl, TESS_VERTEX_ENTRY, vs_tag, math_mode, desc.compile_opts, "$lbl-vs", mut stats,
     )?
-    let (vs_msl, vs_info) = emit_legacy_tess_vertex_msl(vs_prog)?
-    let vs_lib = compile_msl_library(compiler, "$lbl-vs", vs_msl, desc.compile_opts.lang_version, math_mode, desc.compile_opts.round_to_zero)?
-    let (hs_lib, hs_info, hs_entry) = match (try compile_tess_hs_or_ds(compiler, hs_kind, .Hull, desc, math_mode, "$lbl-hs")) {
+    let (hs_lib, hs_info, hs_entry) = match (try compile_tess_hs_or_ds(dev, compiler, stage_cache, cache_opts, hs_kind, .Hull, desc, math_mode, "$lbl-hs", mut stats)) {
         .Ok(r) => move r
         .Err(e) => { release_tess_handles(vs_lib, port_metal4.Library.null(), port_metal4.Library.null(), .None, .None); fail e }
     }
-    let (ds_lib, ds_info, ds_entry) = match (try compile_tess_hs_or_ds(compiler, ds_kind, .Domain, desc, math_mode, "$lbl-ds")) {
+    let (ds_lib, ds_info, ds_entry) = match (try compile_tess_hs_or_ds(dev, compiler, stage_cache, cache_opts, ds_kind, .Domain, desc, math_mode, "$lbl-ds", mut stats)) {
         .Ok(r) => move r
         .Err(e) => { release_tess_handles(vs_lib, hs_lib, port_metal4.Library.null(), .None, .None); fail e }
     }
@@ -807,11 +820,13 @@ priv fn compile_emulated_tessellation_graphics(
     let gs_entry_opt: Option<str> = .None
     let gs_refl_opt: Option<shader_types.ShaderReflection> = .None
     let gs_instances: u32 = 0u32
-    if gs_bytes_opt is .Some(gb) {
+    if gs_kind_opt is .Some(gk) {
         let gs_res = try {
-            let gp = decode_legacy_program_for_pipeline(gb.view_of(), .Geometry, desc.root_signature, desc.compile_opts, desc.topology_type)?
-            let ge = emit_legacy_tess_geometry_msl(gp)?
-            let gl = compile_msl_library(compiler, "$lbl-gs", ge.msl, desc.compile_opts.lang_version, math_mode, desc.compile_opts.round_to_zero)?
+            let gs_c = try { dxbc_core.Container.parse(emulated_stage_raw_bytes(gk))? } catch { e => fail err_from_dxbc(e) }
+            let ge = lower_emulated_gs_stage(gk, gs_c, TESS_GEOMETRY_ENTRY, true, desc)?
+            let gl = compile_emulated_msl_stage(
+                dev, compiler, stage_cache, cache_opts, ge.msl, TESS_GEOMETRY_ENTRY, ge.producer_tag, math_mode, desc.compile_opts, "$lbl-gs", mut stats,
+            )?
             (gl, ge)
         }
         match gs_res {
@@ -824,7 +839,7 @@ priv fn compile_emulated_tessellation_graphics(
             .Err(e) => { release_tess_handles(vs_lib, hs_lib, ds_lib, .None, .None); fail e }
         }
     }
-    let ps_stage = match (try compile_emulated_ps_opt(dev, compiler, desc, vg)) {
+    let ps_stage = match (try compile_emulated_ps_opt_cached(dev, compiler, stage_cache, cache_opts, desc, vg, mut stats)) {
         .Ok(s) => move s
         .Err(e) => { release_tess_handles(vs_lib, hs_lib, ds_lib, gs_lib_opt, .None); fail e }
     }
@@ -860,6 +875,7 @@ priv fn compile_emulated_tessellation_graphics(
         }
     }
 
+    let pso_key = desc.cache_key()
     let build_res = try {
         let obj_fd = make_lib_fn_desc(hs_lib, hs_entry)?
         defer port_metal4.release(obj_fd.handle())
@@ -898,11 +914,9 @@ priv fn compile_emulated_tessellation_graphics(
             fragment: port_metal4.StaticLinkingDescriptor.null()
         }
         let mopts = build_emulated_mesh_opts(vg, desc, 32u32, mesh_threads, payload_bytes, dxil_stages.TESS_GROUPS_PER_OBJECT)
-        compile_mesh_pso_with_archives(
-            compiler, archives, serializer, obj_fd, mesh_fd, fs_fd, linking, vg.colors.view_of(), mopts, lbl,
-        )?
+        build_pso(pso_key, obj_fd, mesh_fd, fs_fd, linking, vg.colors.view_of(), mopts, lbl)?
     }
-    let (pso, archive_hit) = match build_res {
+    let (pso, outcome) = match build_res {
         .Ok(pair) => pair
         .Err(e) => { release_tess_handles(vs_lib, hs_lib, ds_lib, gs_lib_opt, ps_stage); fail e }
     }
@@ -949,7 +963,7 @@ priv fn compile_emulated_tessellation_graphics(
         slot_plan: vg.slot_plan
         vs_reflection: .Some(move vs_refl)
         ps_reflection: ps_refl
-        cache_key: desc.cache_key()
+        cache_key: pso_key
         support_icb: desc.support_icb
         gs_emu: .None
         tess_emu: .Some(TessellationEmulation {
@@ -973,5 +987,5 @@ priv fn compile_emulated_tessellation_graphics(
             gs_reflection: gs_refl_opt
         })
     }
-    (move built, archive_hit, ropts, move colors_copy)
+    (move built, outcome, ropts, move colors_copy)
 }

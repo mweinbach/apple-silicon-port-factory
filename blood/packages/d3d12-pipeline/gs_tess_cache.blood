@@ -1,0 +1,426 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// `StageCache` and `PipelineCache` routing helpers for emulated graphics
+/// pipelines (`VS+GS[+PS]` and `VS+HS+DS[+GS][+PS]`), plus `cache-only`
+/// enforcement on emulated PSO compilation.
+namespace d3d12_pipeline
+
+@derive(Copy)
+priv struct EmulatedCacheOpts {
+    use_stage_cache: bool
+    cache_only: bool
+    bypass_limiter: bool
+}
+
+priv fn emulated_msl_stage_key(
+    source: str,
+    entry: str,
+    producer_tag: str,
+    math_mode: i32,
+    compile_opts: ShaderCompileOptions,
+) -> shader_types.Hash128 {
+    let k = shader_types.KeyHasher.new("d3d12-pipeline/emulated-stage-lib/v1")
+    k.str(producer_tag)
+    k.str(entry)
+    k.u32(math_mode.to_u32())
+    hash_shader_compile_opts(compile_opts, mut k)
+    k.str(source)
+    k.finish()
+}
+
+priv fn release_temp_stage_cache(
+    move sc: std.sync.Shared<std.sync.Mutex<StageCache>>,
+) needs { port_metal4.Metal4Ffi } {
+    match std.sync.Shared.try_unwrap_mutex(move sc) {
+        .Ok(c) => c.close()
+        .Err(s) => std.sync.Shared.release_mutex(move s)
+    }
+}
+
+priv fn compile_emulated_msl_stage(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+    cache_opts: EmulatedCacheOpts,
+    source: str,
+    entry: str,
+    producer_tag: str,
+    math_mode: i32,
+    compile_opts: ShaderCompileOptions,
+    label: str,
+    mut stats: PsoBuildStats,
+) -> port_metal4.Library needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    if !cache_opts.use_stage_cache {
+        require_not_cache_only_stage(cache_opts.cache_only, label, entry)?
+        stats.stage_misses += 1u32
+        return compile_msl_library(
+            compiler, label, source, compile_opts.lang_version, math_mode, compile_opts.round_to_zero,
+        )?
+    }
+    let key = emulated_msl_stage_key(source, entry, producer_tag, math_mode, compile_opts)
+    let claimed: Option<shader_types.Hash128> = .None
+    defer release_stage_claim(stage_cache, claimed)
+    match begin_stage_claim(stage_cache, key) {
+        .Hit(cs) => {
+            stats.stage_hits += 1u32
+            cs.lib
+        }
+        .Leader => {
+            claimed = .Some(key)
+            stats.stage_misses += 1u32
+            let lowered = LoweredStage.ReadyMsl {
+                key
+                source: source.clone()
+                entry: entry.clone()
+                producer_tag: producer_tag.clone()
+                reflection: .None
+                dxbc_translation: .None
+                dxbc_decl_threadgroup: .None
+                dxil_numthreads: .None
+                math_mode
+            }
+            let (st, store_key) = finish_lowered_stage_cached(
+                dev, compiler, stage_cache, move lowered, compile_opts, label, cache_opts.bypass_limiter,
+            )?
+            if store_key is .Some(k) {
+                insert_stage_cache(stage_cache, k, st)
+            }
+            release_stage_claim(stage_cache, claimed)
+            claimed = .None
+            st.lib
+        }
+    }
+}
+
+priv fn compile_emulated_ps_opt_cached(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+    cache_opts: EmulatedCacheOpts,
+    desc: GraphicsPipelineDesc,
+    vg: ValidatedGraphics,
+    mut stats: PsoBuildStats,
+) -> Option<CompiledStage> needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let .Some(ps_src) = desc.ps else { return .None }
+    let ps_lbl = "${non_empty_label(desc.label, "d3d12-gfx")}-ps"
+    let ps_opts = make_ps_lower_opts(desc, vg.blend, vg.samples)
+    if !cache_opts.use_stage_cache {
+        let needs_compile = !(ps_src is .Metallib { .. })
+        if needs_compile {
+            require_not_cache_only_stage(cache_opts.cache_only, ps_lbl, "ps")?
+        }
+        stats.stage_misses += 1u32
+        let st = compile_shader_stage(dev, compiler, ps_src, .Fragment, desc.root_signature, ps_opts, desc.compile_opts, ps_lbl)?
+        return .Some(move st)
+    }
+    let rs_pres: RootSigPresence = if desc.root_signature.is_some() { .Present } else { .Absent }
+    let key = compute_stage_key(ps_src, .Fragment, rs_pres, vg.rs_hash, ps_opts, desc.compile_opts)
+    let claimed: Option<shader_types.Hash128> = .None
+    defer release_stage_claim(stage_cache, claimed)
+    let lowered: LoweredStage = match begin_stage_claim(stage_cache, key) {
+        .Hit(cs) => {
+            stats.stage_hits += 1u32
+            .Cached(move cs)
+        }
+        .Leader => {
+            claimed = .Some(key)
+            stats.stage_misses += 1u32
+            lower_shader_stage(key, ps_src, .Fragment, desc.root_signature, ps_opts, desc.compile_opts)?
+        }
+    }
+    let (st, store_key) = finish_lowered_stage_cached(
+        dev, compiler, stage_cache, move lowered, desc.compile_opts, ps_lbl, cache_opts.bypass_limiter,
+    )?
+    if store_key is .Some(k) {
+        insert_stage_cache(stage_cache, k, st)
+    }
+    release_stage_claim(stage_cache, claimed)
+    claimed = .None
+    .Some(move st)
+}
+
+priv fn effective_cache_only_for_stage(
+    stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    std.sync.Shared.with_mutex(stage_cache) { mut c =>
+        match c.cache_only_override {
+            .Some(v) => v
+            .None => c.cache_only || is_cache_only()
+        }
+    }
+}
+
+priv fn sync_stage_cache_only_flag(
+    stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let global_co = is_cache_only()
+    std.sync.Shared.with_mutex(stage_cache) { mut c =>
+        if c.cache_only_override.is_none() {
+            c.cache_only = global_co
+        }
+        c.cache_only
+    }
+}
+
+priv fn create_emulated_graphics_v2_cached(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    archives: [port_metal4.Archive],
+    serializer: port_metal4.PipelineSerializer,
+    stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+    desc: GraphicsPipelineDesc,
+    mut stats: PsoBuildStats,
+) -> GraphicsPipeline needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let t0 = std.sync.wait_clock_ns()
+    let co = stage_cache_is_cache_only(stage_cache)
+    let opts = EmulatedCacheOpts { use_stage_cache: true, cache_only: co, bypass_limiter: false }
+    let (built, outcome, _, _) = create_emulated_graphics_core(
+        dev, compiler, stage_cache, opts, .None, desc, mut stats,
+    ) { _key, obj_fd, mesh_fd, fs_fd, linking, colors, mopts, lbl =>
+        try {
+            if probe_mesh_v4_archives(archives, obj_fd, mesh_fd, fs_fd, linking, colors, mopts, lbl) is .Some(hit) {
+                (hit, .ArchiveHit)
+            } else {
+                let pso = with_stage_compile_gate(stage_cache) {
+                    match (try port_metal4.MeshRenderPipeline.new_v4(
+                        compiler, [], serializer, obj_fd, mesh_fd, fs_fd, linking, colors, mopts, lbl,
+                    )) {
+                        .Ok(p) => .Ok(p)
+                        .Err(e) => .Err(err_from_metal(e))
+                    }
+                }?
+                (pso, .Compiled)
+            }
+        }
+    }?
+    stats.archive_hit = outcome == .ArchiveHit
+    stats.pso_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t0)
+    move built
+}
+
+priv fn create_emulated_graphics_uncached(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    dss_opt: Option<port_metal4.DepthStencilState>,
+    desc: GraphicsPipelineDesc,
+) -> (GraphicsPipeline, port_metal4.RenderPipelineOpts, Vec<port_metal4.ColorAttachmentDesc>) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let sc = std.sync.Shared.new_mutex(StageCache.new())
+    defer release_temp_stage_cache(move sc)
+    let stats = PsoBuildStats.zero()
+    let opts = EmulatedCacheOpts { use_stage_cache: false, cache_only: false, bypass_limiter: false }
+    let (built, _, ropts, colors) = create_emulated_graphics_core(
+        dev, compiler, sc, opts, dss_opt, desc, mut stats,
+    ) { _key, obj_fd, mesh_fd, fs_fd, linking, cols, mopts, lbl =>
+        try {
+            let pso = try {
+                port_metal4.MeshRenderPipeline.new_v4(
+                    compiler, [], port_metal4.PipelineSerializer.null(),
+                    obj_fd, mesh_fd, fs_fd, linking, cols, mopts, lbl,
+                )?
+            } catch {
+                e => fail err_from_metal(e)
+            }
+            (pso, .Compiled)
+        }
+    }?
+    (move built, ropts, move colors)
+}
+
+priv fn create_emulated_graphics_with_cache_and_stage(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    cache: metal_core.pipeline.PipelineCache,
+    stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+    dss_opt: Option<port_metal4.DepthStencilState>,
+    desc: GraphicsPipelineDesc,
+    mut stats: PsoBuildStats,
+) -> (GraphicsPipeline, shader_types.CacheOutcomeKind, port_metal4.RenderPipelineOpts, Vec<port_metal4.ColorAttachmentDesc>) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { PipelineError } {
+    let co = sync_stage_cache_only_flag(stage_cache)
+    let warm = cache.is_warm_render_key(desc.cache_key())
+    let opts = EmulatedCacheOpts { use_stage_cache: true, cache_only: co, bypass_limiter: warm }
+    create_emulated_graphics_core(
+        dev, compiler, stage_cache, opts, dss_opt, desc, mut stats,
+    ) { key, obj_fd, mesh_fd, fs_fd, linking, cols, mopts, lbl =>
+        try {
+            let (pso, meta) = run_with_cache_only_guard(co) {
+                try {
+                    cache.probe_or_compile_mesh_v4(
+                        .Some(key), obj_fd, mesh_fd, fs_fd, linking, cols, mopts, lbl,
+                    )?
+                } catch {
+                    e => fail err_from_core(e)
+                }
+            }?
+            (pso, meta.outcome)
+        }
+    }?
+}
+
+priv fn create_emulated_graphics_with_cache_only(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    cache: metal_core.pipeline.PipelineCache,
+    dss_opt: Option<port_metal4.DepthStencilState>,
+    desc: GraphicsPipelineDesc,
+) -> (GraphicsPipeline, shader_types.CacheOutcomeKind, port_metal4.RenderPipelineOpts, Vec<port_metal4.ColorAttachmentDesc>) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { PipelineError } {
+    let sc = std.sync.Shared.new_mutex(StageCache.new())
+    defer release_temp_stage_cache(move sc)
+    let stats = PsoBuildStats.zero()
+    let co = is_cache_only()
+    let opts = EmulatedCacheOpts { use_stage_cache: false, cache_only: co, bypass_limiter: false }
+    create_emulated_graphics_core(
+        dev, compiler, sc, opts, dss_opt, desc, mut stats,
+    ) { key, obj_fd, mesh_fd, fs_fd, linking, cols, mopts, lbl =>
+        try {
+            let (pso, meta) = run_with_cache_only_guard(co) {
+                try {
+                    cache.probe_or_compile_mesh_v4(
+                        .Some(key), obj_fd, mesh_fd, fs_fd, linking, cols, mopts, lbl,
+                    )?
+                } catch {
+                    e => fail err_from_core(e)
+                }
+            }?
+            (pso, meta.outcome)
+        }
+    }?
+}
+
+priv fn emulated_stage_raw_bytes(src: EmulatedStageBytes) -> [u8] {
+    match src {
+        .LegacyDxbc(b) => b.view_of()
+        .Dxil(b) => b.view_of()
+        .RawShader => []
+    }
+}
+
+priv fn lower_emulated_vs_stage(
+    src_kind: EmulatedStageBytes,
+    entry_req: str,
+    for_tess: bool,
+    desc: GraphicsPipelineDesc,
+) -> (str, str, shader_types.StageInfo) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    match src_kind {
+        .LegacyDxbc(bytes) => {
+            let prog = decode_legacy_program_for_pipeline(
+                bytes.view_of(), .Vertex, desc.root_signature, desc.compile_opts, desc.topology_type,
+            )?
+            let (msl, info) = if for_tess {
+                emit_legacy_tess_vertex_msl(prog)?
+            } else {
+                emit_legacy_gs_object_msl(prog)?
+            }
+            (move msl, "native-dxbc", move info)
+        }
+        .Dxil(bytes) => {
+            let opts = shader_types.CompileOptions.default()
+            opts.geometry_tessellation_emulation = true
+            opts.stage_in_mode = .SeparateFunction
+            opts.input_topology = .Some(if for_tess {
+                .Patch
+            } else {
+                d3d12_types.input_topology(desc.topology_type)
+            })
+            opts.metal_function_name = .Some(entry_req.clone())
+            let target = resolve_dxil_target(desc.compile_opts.lang_version)
+            let rtz_pack = desc.compile_opts.round_to_zero && port_metal4.supports_rtz_fp_conversion()
+            let trans = match (try lower_dxil_stage(
+                bytes.view_of(), .Vertex, desc.root_signature, opts, desc.compile_opts.dxbc_profile, target, rtz_pack, false,
+            )) {
+                .Ok(t) => move t
+                .Err(.Unsupported { message }) => fail .NotImplemented {
+                    message: "SM 6.x DXIL vertex emulation lowering unsupported: $message"
+                }
+                .Err(e) => fail e
+            }
+            let entry = if !trans.entry_name.is_empty() { trans.entry_name.clone() } else { trans.reflection.function_name.clone() }
+            if entry != entry_req {
+                fail .NotImplemented { message: "DXIL vertex entry \"$entry\" does not match linked ABI \"$entry_req\"" }
+            }
+            (trans.msl.clone(), "native-dxil", trans.reflection.info.clone())
+        }
+        .RawShader => fail .NotImplemented { message: "raw MSL/metallib emulated vertex shaders are not implemented" }
+    }
+}
+
+priv struct LoweredEmulatedGs {
+    msl: str
+    producer_tag: str
+    info: shader_types.StageInfo
+    input_primitive: u32
+    output_topology: u32
+    max_output_vertices: u32
+    instances: u32
+}
+
+priv fn lower_emulated_gs_stage(
+    src_kind: EmulatedStageBytes,
+    gs_c: dxbc_core.Container,
+    entry_req: str,
+    for_tess: bool,
+    desc: GraphicsPipelineDesc,
+) -> LoweredEmulatedGs needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    match src_kind {
+        .LegacyDxbc(bytes) => {
+            let prog = decode_legacy_program_for_pipeline(
+                bytes.view_of(), .Geometry, desc.root_signature, desc.compile_opts, desc.topology_type,
+            )?
+            let em = if for_tess {
+                emit_legacy_tess_geometry_msl(prog)?
+            } else {
+                emit_legacy_gs_mesh_msl(prog)?
+            }
+            LoweredEmulatedGs {
+                msl: em.msl
+                producer_tag: "native-dxbc"
+                info: em.info
+                input_primitive: em.g.input_primitive
+                output_topology: em.g.output_topology
+                max_output_vertices: em.g.max_output_vertices
+                instances: em.instances
+            }
+        }
+        .Dxil(bytes) => {
+            let opts = shader_types.CompileOptions.default()
+            opts.geometry_tessellation_emulation = true
+            opts.input_topology = .Some(if for_tess {
+                .Patch
+            } else {
+                d3d12_types.input_topology(desc.topology_type)
+            })
+            opts.metal_function_name = .Some(entry_req.clone())
+            let target = resolve_dxil_target(desc.compile_opts.lang_version)
+            let rtz_pack = desc.compile_opts.round_to_zero && port_metal4.supports_rtz_fp_conversion()
+            let trans = match (try lower_dxil_stage(
+                bytes.view_of(), .Geometry, desc.root_signature, opts, desc.compile_opts.dxbc_profile, target, rtz_pack, false,
+            )) {
+                .Ok(t) => move t
+                .Err(.Unsupported { message }) => fail .NotImplemented {
+                    message: "SM 6.x DXIL geometry emulation lowering unsupported: $message"
+                }
+                .Err(e) => fail e
+            }
+            let entry = if !trans.entry_name.is_empty() { trans.entry_name.clone() } else { trans.reflection.function_name.clone() }
+            if entry != entry_req {
+                fail .NotImplemented { message: "DXIL geometry entry \"$entry\" does not match linked ABI \"$entry_req\"" }
+            }
+            let (in_prim, insts): (u32, u32) = match trans.reflection.info {
+                .Geometry { input_primitive, instance_count, .. } => (input_primitive, std.num.max(instance_count, 1u32))
+                _ => fail .ShaderLower { message: "DXIL geometry stage missing Geometry reflection" }
+            }
+            let out_topo: u32 = match (try tess_container_state(gs_c)) {
+                .Ok(st) => st[1]
+                .Err(_) => 5u32
+            }
+            LoweredEmulatedGs {
+                msl: trans.msl.clone()
+                producer_tag: "native-dxil"
+                info: trans.reflection.info.clone()
+                input_primitive: in_prim
+                output_topology: out_topo
+                max_output_vertices: dxil_stages.METAL_MAX_GS_VERTICES
+                instances: insts
+            }
+        }
+        .RawShader => fail .NotImplemented { message: "raw MSL/metallib geometry shaders are not implemented" }
+    }
+}

@@ -565,9 +565,10 @@ priv fn create_compute_with_cache_and_stage_opts(
         fail .Unavailable { message: "PipelineCache is closed" }
     }
     defer port_metal4.release(compiler.handle())
+    let co = sync_stage_cache_only_flag(stage_cache)
     let pso_key = desc.cache_key()
     let prep = prepare_compute_with_stage_cache(dev, compiler, stage_cache, desc, pso_key, cache.is_warm_compute_key(pso_key))?
-    finish_compute_with_cache_and_opts(cache, desc, move prep)?
+    run_with_cache_only_guard(co) { finish_compute_with_cache_and_opts(cache, desc, prep)? }?
 }
 
 priv fn create_compute_with_cache_and_opts(
@@ -580,14 +581,18 @@ priv fn create_compute_with_cache_and_opts(
         fail .Unavailable { message: "PipelineCache is closed" }
     }
     defer port_metal4.release(compiler.handle())
+    let co = is_cache_only()
+    if co && !(desc.shader is .Metallib { .. }) {
+        require_not_cache_only_stage(true, non_empty_label(desc.label, "d3d12-cs"), "cs")?
+    }
     let prep = prepare_compute(dev, compiler, desc)?
-    finish_compute_with_cache_and_opts(cache, desc, move prep)?
+    run_with_cache_only_guard(co) { finish_compute_with_cache_and_opts(cache, desc, prep)? }?
 }
 
 priv fn finish_compute_with_cache_and_opts(
     cache: metal_core.pipeline.PipelineCache,
     desc: ComputePipelineDesc,
-    move prep: PreparedCompute,
+    prep: PreparedCompute,
 ) -> (ComputePipeline, shader_types.CacheOutcomeKind, port_metal4.ComputePipelineOpts) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { PipelineError } {
     let lbl = non_empty_label(desc.label, "d3d12-cs")
     let opts = prep.opts
@@ -648,6 +653,7 @@ pub fn ComputePipeline.create_with_disk_cache(
     }
     defer port_metal4.release(compiler.handle())
     sync_stage_cache_from_pipeline_cache(cache, stage_cache)
+    let co = effective_cache_only_for_stage(stage_cache)
     let stats = PsoBuildStats.zero()
     let (slot_plan, rs_hash) = validate_compute_desc(dev, compiler, desc)?
     let pso_key = desc.cache_key()
@@ -686,25 +692,27 @@ pub fn ComputePipeline.create_with_disk_cache(
 
     let prep = build_prepared_compute(move slot_plan, rs_hash, desc, move stage, pso_key)?
     let (pso, outcome): (port_metal4.ComputePipeline, shader_types.CacheOutcomeKind) =
-        if stage_needs_specialization(prep.stage.reflection) {
-            match (try compile_compute_specialized_with_cache(cache, prep, desc.spec, lbl)) {
-                .Ok(pair) => pair
-                .Err(e) => {
-                    port_metal4.release(prep.stage.lib.handle())
-                    fail e
+        run_with_cache_only_guard(co) {
+            if stage_needs_specialization(prep.stage.reflection) {
+                match (try compile_compute_specialized_with_cache(cache, prep, desc.spec, lbl)) {
+                    .Ok(pair) => pair
+                    .Err(e) => {
+                        port_metal4.release(prep.stage.lib.handle())
+                        fail e
+                    }
+                }
+            } else {
+                match (try cache.probe_or_compile_compute_v2(
+                    .Some(prep.key), prep.stage.lib, prep.stage.entry, prep.opts, lbl,
+                )) {
+                    .Ok((p, meta)) => (p, meta.outcome)
+                    .Err(e) => {
+                        port_metal4.release(prep.stage.lib.handle())
+                        fail err_from_core(e)
+                    }
                 }
             }
-        } else {
-            match (try cache.probe_or_compile_compute_v2(
-                .Some(prep.key), prep.stage.lib, prep.stage.entry, prep.opts, lbl,
-            )) {
-                .Ok((p, meta)) => (p, meta.outcome)
-                .Err(e) => {
-                    port_metal4.release(prep.stage.lib.handle())
-                    fail err_from_core(e)
-                }
-            }
-        }
+        }?
     stats.archive_hit = outcome == .ArchiveHit
     if outcome == .Compiled {
         if (try cache.flush_if_threshold()) is .Err(fe) {

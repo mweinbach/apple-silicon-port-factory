@@ -540,6 +540,7 @@ priv fn unbind_dead_object_from_device(
     let clr_rs = false
     let clr_pred = false
     let clr_rtvs = false
+    let clr_so = false
     let vs_cbs: Vec<u32> = []
     let ps_cbs: Vec<u32> = []
     let gs_cbs: Vec<u32> = []
@@ -552,6 +553,8 @@ priv fn unbind_dead_object_from_device(
     let ia_vbs: Vec<u32> = []
     let kept_rtvs: Vec<u64> = []
     let kept_dsv: u64 = 0u64
+    let kept_so: Vec<u64> = []
+    let kept_so_off: Vec<u32> = []
     let blend_mask: u32 = dd.bindings.om_sample_mask
     let blend_f: [u32; 4] = dd.bindings.om_blend_factor
     let stencil_ref: u32 = dd.bindings.om_stencil_ref
@@ -574,6 +577,15 @@ priv fn unbind_dead_object_from_device(
             ps_cbs = clear_matching_slots(mut dd.bindings.ps_cbs, dead_va)
             gs_cbs = clear_matching_slots(mut dd.bindings.gs_cbs, dead_va)
             ia_vbs = clear_matching_slots(mut dd.bindings.ia_vbs, dead_va)
+            let so_hit = clear_matching_slots(mut dd.bindings.so_targets, dead_va)
+            if !so_hit.is_empty() {
+                for si in 0u64..so_hit.len() { dd.bindings.so_offsets[so_hit[si].to_u64()] = 0u32 }
+                for si in 0u64..4u64 {
+                    kept_so.push(dd.bindings.so_targets[si])
+                    kept_so_off.push(dd.bindings.so_offsets[si])
+                }
+                clr_so = true
+            }
             if dd.bindings.ia_ib == dead_va { dd.bindings.ia_ib = 0u64; clr_ib = true }
         }
         .Srv | .Srv1 => {
@@ -615,6 +627,14 @@ priv fn unbind_dead_object_from_device(
     if clr_dss { win32_d3d11.ctx_om_set_depth_stencil_state(mut d11, d11_ctx, 0u64, stencil_ref) }
     if clr_rs { win32_d3d11.ctx_rs_set_state(mut d11, d11_ctx, 0u64) }
     if clr_pred { win32_d3d11.ctx_set_predication(mut d11, d11_ctx, 0u64, 0u32) }
+    if clr_so {
+        for si in 0u64..4u64 {
+            let d11_b = if kept_so[si] != 0u64 { unwrap_bound_opt(state, dev_va, kept_so[si], .Buffer) ?? 0u64 } else { 0u64 }
+            port_guest_mem.GuestMemSys.wr_u64(scr + SCR_PTR_ARRAY + si * 8u64, d11_b)
+            port_guest_mem.GuestMemSys.wr_u32(scr + SCR_DESC + si * 4u64, kept_so_off[si])
+        }
+        win32_d3d11.ctx_so_set_targets(mut d11, d11_ctx, 4u32, scr + SCR_PTR_ARRAY, scr + SCR_DESC)
+    }
     sync_clear_d11_stage_cbs(mut d11, d11_ctx, 0u32, null_ptr_va, vs_cbs.view_of())
     sync_clear_d11_stage_cbs(mut d11, d11_ctx, 1u32, null_ptr_va, ps_cbs.view_of())
     sync_clear_d11_stage_cbs(mut d11, d11_ctx, 3u32, null_ptr_va, gs_cbs.view_of())

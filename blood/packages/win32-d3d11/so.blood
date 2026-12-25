@@ -1,0 +1,857 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Direct3D 11 Stream Output (SO) shader creation, declaration validation,
+/// target binding / hazard clearing, `DrawAuto`, and compute-emulated GPU
+/// capture dispatch backed strictly by `d3d12_pipeline` and `d3d12_cmdlist`.
+namespace win32_d3d11
+
+/// One parsed stream-output declaration entry (shared by D3D11 24-byte and D3D10 16-byte layouts).
+@derive(Eq, Show)
+pub struct SoDeclInput {
+    pub stream: u32 = 0u32
+    pub semantic_name: Option<str> = .None
+    pub semantic_index: u32 = 0u32
+    pub start_component: u8 = 0u8
+    pub component_count: u8 = 0u8
+    pub output_slot: u8 = 0u8
+}
+
+/// Cached compiled stream-output compute pipeline and its packed vertex-fetch layout.
+pub struct CachedSoPso {
+    pub pso: d3d12_pipeline.ComputePsoId
+    pub root_sig: d3d12_pipeline.RootSigId
+    pub fetch_bytes: [u8; 512]
+    pub vs_counts: StageCounts
+    pub gs_counts: StageCounts
+    pub vs_rp: u32
+    pub vs_sp: u32
+    pub gs_rp: u32
+    pub gs_sp: u32
+    pub is_gs: bool
+}
+
+priv fn so_read_guest_cstr(va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return .None }
+    let bytes: Vec<u8> = []
+    for i in 0u64..256u64 {
+        let .Some(b) = guest_rd_u8(va + i) else { return .None }
+        if b == 0u8 { break }
+        bytes.push(b)
+    }
+    if bytes.is_empty() { return .None }
+    (try std.text.from_utf8(bytes)).ok()
+}
+
+/// Return `true` when `buf_va` is a live D3D11 buffer created with `flag` set in `BindFlags`.
+pub fn buffer_has_bind_flag(st: D3d11State, buf_va: u64, flag: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if buf_va == 0u64 { return false }
+    let .Some(h) = st.resolve_handle(buf_va) else { return false }
+    match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .Buffer(r) => match r.kind {
+                .Buffer(d) => (d.bind_flags & flag) != 0u32
+                _ => false
+            }
+            _ => false
+        }
+        .None => false
+    }
+}
+
+priv fn is_bound_so_target(st: D3d11State, buf_va: u64) -> bool {
+    if buf_va == 0u64 { return false }
+    for i in 0u64..st.ctx.so_targets.len() {
+        if st.ctx.so_targets[i] == buf_va { return true }
+    }
+    false
+}
+
+priv fn shader_so_layout(st: D3d11State, gs_va: u64) -> Option<d3d12_pipeline.StreamOutputLayout> needs { port_guest_mem.GuestMemSys } {
+    if gs_va == 0u64 { return .None }
+    let .Some(h) = st.resolve_handle(gs_va) else { return .None }
+    match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .GeometryShader(s) => s.stream_output.clone()
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn shader_so_is_passthrough(st: D3d11State, gs_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    match shader_so_layout(st, gs_va) {
+        .Some(l) => l.is_passthrough
+        .None => false
+    }
+}
+
+/// Validate and create a geometry shader with stream output from pre-parsed
+/// `SoDeclInput` entries. Shared by `ID3D11Device::CreateGeometryShaderWithStreamOutput`
+/// and `ID3D10Device::CreateGeometryShaderWithStreamOutput` (`allow_sig_only = true`).
+pub fn device_create_geometry_shader_so_entries(
+    mut st: D3d11State,
+    this_va: u64,
+    bc_va: u64,
+    bc_len: u64,
+    entries: [SoDeclInput],
+    strides: [u32],
+    rasterized_stream: u32,
+    allow_sig_only: bool,
+    pp_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pp_va != 0u64 { let _ = guest_wr_u64(pp_va, 0u64) }
+    if !st.is_live_kind(this_va, .Device) { return E_INVALIDARG }
+    if bc_va == 0u64 || bc_len < 32u64 || bc_len > MAX_SHADER_BYTECODE_SIZE || !guest_range_ok(bc_va, bc_len) {
+        return E_INVALIDARG
+    }
+    if entries.is_empty() {
+        if rasterized_stream != 0u32 && rasterized_stream != D3D11_SO_NO_RASTERIZED_STREAM {
+            return E_INVALIDARG
+        }
+        return device_create_geometry_shader(mut st, this_va, bc_va, bc_len, 0u64, pp_va)
+    }
+    if strides.len() > D3D11_SO_BUFFER_SLOT_COUNT {
+        return E_INVALIDARG
+    }
+    let rast_disabled = rasterized_stream == D3D11_SO_NO_RASTERIZED_STREAM
+    if !rast_disabled && rasterized_stream >= D3D11_SO_STREAM_COUNT {
+        return E_INVALIDARG
+    }
+
+    let bc = Vec.zeroed_u8(bc_len)
+    if (try port_guest_mem.read_into(bc_va, mut bc.view_of_mut())) is .Err(_) {
+        return E_INVALIDARG
+    }
+    let .Ok(container) = try dxbc_core.Container.parse(bc.view_of()) else {
+        return E_INVALIDARG
+    }
+    let has_prog = container.shdr().is_some() || container.shex().is_some()
+    let is_passthrough = false
+    let is_sig_only = false
+    if !has_prog {
+        if container.dxil().is_some() { return DXGI_ERROR_UNSUPPORTED }
+        if !allow_sig_only { return E_INVALIDARG }
+        is_passthrough = true
+        is_sig_only = true
+    } else {
+        let .Some(prog) = container.program() else { return E_INVALIDARG }
+        match prog.kind {
+            .Vertex | .Domain => is_passthrough = true
+            .Geometry => is_passthrough = false
+            _ => return E_INVALIDARG
+        }
+    }
+    if is_passthrough && !rast_disabled && rasterized_stream != 0u32 {
+        return E_INVALIDARG
+    }
+    let .Ok(out_sig) = try dxbc_core.read_signature(container, .Output) else {
+        return E_INVALIDARG
+    }
+
+    let slot_cursor: [u32; 4] = [0u32; 4]
+    let slot_has_field: [bool; 4] = [false; 4]
+    let slot_stream: [i32; 4] = [-1i32; 4]
+    let stream_comps: [u32; 4] = [0u32; 4]
+    let used_masks: [u8; 128] = [0u8; 128]
+    let layout_entries: Vec<d3d12_pipeline.StreamOutputEntry> = Vec.with_capacity(entries.len())
+
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if e.stream >= D3D11_SO_STREAM_COUNT || e.output_slot.to_u64() >= D3D11_SO_BUFFER_SLOT_COUNT {
+            return E_INVALIDARG
+        }
+        if is_passthrough && e.stream != 0u32 {
+            return E_INVALIDARG
+        }
+        if e.component_count == 0u8 || e.component_count > 4u8 {
+            return E_INVALIDARG
+        }
+        let sl = e.output_slot.to_u64()
+        let sm = e.stream.to_u64()
+        if slot_stream[sl] != -1i32 && slot_stream[sl] != e.stream.to_i32() {
+            return E_INVALIDARG
+        }
+        slot_stream[sl] = e.stream.to_i32()
+        match e.semantic_name {
+            .None => {
+                if e.semantic_index != 0u32 || e.start_component != 0u8 {
+                    return E_INVALIDARG
+                }
+                layout_entries.push(d3d12_pipeline.StreamOutputEntry {
+                    stream: e.stream
+                    output_slot: e.output_slot.to_u32()
+                    byte_offset: slot_cursor[sl]
+                    component_count: e.component_count.to_u32()
+                    is_gap: true
+                })
+                slot_cursor[sl] += e.component_count.to_u32() * 4u32
+            }
+            .Some(name) => {
+                if e.start_component.to_u32() + e.component_count.to_u32() > 4u32 {
+                    return E_INVALIDARG
+                }
+                let matched_idx: Option<u64> = for k in 0u64..out_sig.len() {
+                    if out_sig[k].stream == e.stream && out_sig[k].matches(name, e.semantic_index) {
+                        break .Some(k)
+                    }
+                } else {
+                    .None
+                }
+                let .Some(mk) = matched_idx else { return E_INVALIDARG }
+                let sp = out_sig[mk]
+                let req_mask: u8 = ((1u32 << e.component_count.to_u32()) - 1u32).to_u8() << e.start_component
+                if (sp.mask & req_mask) != req_mask {
+                    return E_INVALIDARG
+                }
+                if sp.register >= 32u32 {
+                    return E_INVALIDARG
+                }
+                let mi = sm * 32u64 + sp.register.to_u64()
+                if (used_masks[mi] & req_mask) != 0u8 {
+                    return E_INVALIDARG
+                }
+                used_masks[mi] |= req_mask
+                layout_entries.push(d3d12_pipeline.StreamOutputEntry {
+                    stream: e.stream
+                    semantic_name: name.clone()
+                    semantic_index: e.semantic_index
+                    output_slot: e.output_slot.to_u32()
+                    byte_offset: slot_cursor[sl]
+                    register: sp.register
+                    start_component: e.start_component.to_u32()
+                    component_count: e.component_count.to_u32()
+                    is_gap: false
+                })
+                slot_cursor[sl] += e.component_count.to_u32() * 4u32
+                slot_has_field[sl] = true
+                stream_comps[sm] += e.component_count.to_u32()
+                if stream_comps[sm] > D3D11_SO_OUTPUT_COMPONENT_COUNT {
+                    return E_INVALIDARG
+                }
+            }
+        }
+    }
+
+    let final_strides: [u32; 4] = [0u32; 4]
+    for s in 0u64..D3D11_SO_BUFFER_SLOT_COUNT {
+        if slot_stream[s] != -1i32 && !slot_has_field[s] {
+            return E_INVALIDARG
+        }
+        if s < strides.len() {
+            let sb = strides[s]
+            if sb > D3D11_SO_BUFFER_MAX_STRIDE_IN_BYTES || (sb & 3u32) != 0u32 {
+                return E_INVALIDARG
+            }
+            if slot_stream[s] != -1i32 && sb < slot_cursor[s] {
+                return E_INVALIDARG
+            }
+            final_strides[s] = sb
+        } else {
+            if slot_cursor[s] > D3D11_SO_BUFFER_MAX_STRIDE_IN_BYTES {
+                return E_INVALIDARG
+            }
+            final_strides[s] = slot_cursor[s]
+        }
+    }
+
+    let counts = StageCounts {}
+    let needs_compat = false
+    let bindings: Vec<native_dxbc.Binding> = []
+    if !is_sig_only && !is_passthrough {
+        let opts = shader_types.CompileOptions.default()
+        opts.geometry_tessellation_emulation = true
+        if !rast_disabled {
+            match validate_linked_shader_with_fallback(mut st, bc.view_of(), .Geometry, opts, E_NOTIMPL) {
+                .Ok((c, nc, bs)) => { counts = c; needs_compat = nc; bindings = move bs }
+                .Err(hr) => return hr
+            }
+        } else {
+            let req = native_dxbc.CompileRequest {
+                dxil: bc.view_of()
+                entry_point: .None
+                expected_stage: .Some(.Geometry)
+                root_signature: .None
+                local_root_signature: .None
+                options: opts
+            }
+            match (try native_dxbc.decode_register_program_with_profile(req, .Strict, false)) {
+                .Ok(p) => {
+                    counts = counts_from_bindings(p.bindings())
+                    bindings = clone_bindings(p.bindings())
+                }
+                .Err(e) => {
+                    if e.is_unsupported() {
+                        st.record_error(E_NOTIMPL)
+                        return E_NOTIMPL
+                    }
+                    return E_INVALIDARG
+                }
+            }
+        }
+        if !validate_stage_binding_limits(.Geometry, counts) {
+            return E_INVALIDARG
+        }
+    }
+
+    if pp_va == 0u64 {
+        return S_FALSE
+    }
+    let layout = d3d12_pipeline.StreamOutputLayout {
+        entries: move layout_entries
+        buffer_strides: final_strides
+        rasterized_stream
+        rasterization_disabled: rast_disabled
+        is_passthrough
+    }
+    let uid = next_uid(mut st)
+    let sdata = ShaderData {
+        uid
+        stage: .Geometry
+        bytecode: move bc
+        counts
+        needs_compat_filter: needs_compat
+        bindings: move bindings
+        stream_output: .Some(move layout)
+    }
+    let .Some((_, va)) = com_alloc_object(mut st, .GeometryShader(move sdata)) else {
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(pp_va, va)
+    S_OK
+}
+
+/// `ID3D11Device::CreateGeometryShaderWithStreamOutput` (vtable slot 14).
+pub fn device_create_geometry_shader_so(
+    mut st: D3d11State,
+    this_va: u64,
+    bc_va: u64,
+    bc_len: u64,
+    decl_va: u64,
+    num_entries: u32,
+    strides_va: u64,
+    num_strides: u32,
+    rasterized_stream: u32,
+    linkage_va: u64,
+    pp_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pp_va != 0u64 { let _ = guest_wr_u64(pp_va, 0u64) }
+    if !st.is_live_kind(this_va, .Device) { return E_INVALIDARG }
+    if linkage_va != 0u64 { return E_NOTIMPL }
+    if num_entries == 0u32 && decl_va != 0u64 { return E_INVALIDARG }
+    if num_entries > 256u32 { return E_INVALIDARG }
+    if num_strides.to_u64() > D3D11_SO_BUFFER_SLOT_COUNT { return E_INVALIDARG }
+    if num_strides > 0u32 && strides_va == 0u64 { return E_INVALIDARG }
+
+    let entries: Vec<SoDeclInput> = Vec.with_capacity(num_entries.to_u64())
+    if num_entries > 0u32 {
+        if decl_va == 0u64 || !guest_range_ok(decl_va, num_entries.to_u64() * 24u64) {
+            return E_INVALIDARG
+        }
+        for i in 0u64..num_entries.to_u64() {
+            let base = decl_va + i * 24u64
+            let stream = port_guest_mem.GuestMemSys.rd_u32(base)
+            let name_va = port_guest_mem.GuestMemSys.rd_u64(base + 8u64)
+            let sem_name: Option<str> = if name_va == 0u64 {
+                .None
+            } else {
+                let .Some(s) = so_read_guest_cstr(name_va) else { return E_INVALIDARG }
+                .Some(move s)
+            }
+            let sem_idx = port_guest_mem.GuestMemSys.rd_u32(base + 16u64)
+            let start_c = port_guest_mem.GuestMemSys.rd_u8(base + 20u64)
+            let count_c = port_guest_mem.GuestMemSys.rd_u8(base + 21u64)
+            let slot = port_guest_mem.GuestMemSys.rd_u8(base + 22u64)
+            entries.push(SoDeclInput {
+                stream
+                semantic_name: move sem_name
+                semantic_index: sem_idx
+                start_component: start_c
+                component_count: count_c
+                output_slot: slot
+            })
+        }
+    }
+    let strides: Vec<u32> = Vec.with_capacity(num_strides.to_u64())
+    for i in 0u64..num_strides.to_u64() {
+        let .Some(sv) = guest_rd_u32(strides_va + i * 4u64) else { return E_INVALIDARG }
+        strides.push(sv)
+    }
+    device_create_geometry_shader_so_entries(
+        mut st, this_va, bc_va, bc_len,
+        entries.view_of(), strides.view_of(),
+        rasterized_stream, false, pp_va,
+    )
+}
+
+priv fn unbind_input_hazards_for_so(
+    mut st: D3d11State,
+    buf_va: u64,
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if buf_va == 0u64 { return }
+    for i in 0u64..st.ctx.vertex_buffers.len() {
+        if st.ctx.vertex_buffers[i].buffer_va == buf_va {
+            let old = st.ctx.vertex_buffers[i].buffer_va
+            st.ctx.vertex_buffers[i].buffer_va = replace_bound_va(mut st, old, 0u64, .Buffer)
+        }
+    }
+    if st.ctx.index_buffer_va == buf_va {
+        let old = st.ctx.index_buffer_va
+        st.ctx.index_buffer_va = replace_bound_va(mut st, old, 0u64, .Buffer)
+    }
+}
+
+priv fn so_set_buffer_cursor(
+    mut st: D3d11State,
+    idx: u64,
+    cpu_opt: Option<u32>,
+    dirty_opt: Option<bool>,
+    res_opt: Option<d3d12_resources.ResourceId>,
+) {
+    if std.mem.replace(mut st.slots[idx].entry, .None) is .Some(entry) {
+        let updated = entry
+        if updated.payload is .Buffer(_) {
+            let .Buffer(r) = move updated.payload else { return }
+            let nr = r
+            if cpu_opt is .Some(v) { nr.so_cursor_cpu = v }
+            if dirty_opt is .Some(d) { nr.so_cursor_dirty = d }
+            if res_opt is .Some(rid) { nr.so_cursor_res = rid }
+            updated.payload = .Buffer(move nr)
+        }
+        st.slots[idx].entry = .Some(move updated)
+    }
+}
+
+/// `ID3D11DeviceContext::SOSetTargets` (vtable slot 37).
+pub fn ctx_so_set_targets(
+    mut st: D3d11State,
+    this_va: u64,
+    num_buffers: u32,
+    targets_va: u64,
+    offsets_va: u64,
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if !st.is_live_kind(this_va, .Context) { return }
+    let eff = std.num.min(num_buffers.to_u64(), D3D11_SO_BUFFER_SLOT_COUNT)
+    for i in 0u64..D3D11_SO_BUFFER_SLOT_COUNT {
+        let req_va: u64 = if i < eff && targets_va != 0u64 {
+            guest_rd_u64(targets_va + i * 8u64) ?? 0u64
+        } else {
+            0u64
+        }
+        let next_va: u64 = if req_va != 0u64 && buffer_has_bind_flag(st, req_va, D3D11_BIND_STREAM_OUTPUT) {
+            req_va
+        } else {
+            0u64
+        }
+        let off: u32 = if next_va != 0u64 && offsets_va != 0u64 {
+            guest_rd_u32(offsets_va + i * 4u64) ?? 0u32
+        } else {
+            0u32
+        }
+        let old = st.ctx.so_targets[i]
+        let bound = replace_bound_va(mut st, old, next_va, .Buffer)
+        st.ctx.so_targets[i] = bound
+        st.ctx.so_offsets[i] = if bound != 0u64 { off } else { 0u32 }
+        st.ctx.so_append[i] = bound != 0u64 && off == 0xFFFF_FFFFu32
+        if bound != 0u64 {
+            unbind_input_hazards_for_so(mut st, bound)
+            if off != 0xFFFF_FFFFu32 {
+                if st.resolve_handle(bound) is .Some(h) {
+                    so_set_buffer_cursor(mut st, h.index().to_u64(), .Some(off), .Some(false), .None)
+                }
+            }
+        }
+    }
+}
+
+/// `ID3D11DeviceContext::SOGetTargets` (vtable slot 93).
+pub fn ctx_so_get_targets(
+    mut st: D3d11State,
+    this_va: u64,
+    num_buffers: u32,
+    targets_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if !st.is_live_kind(this_va, .Context) || num_buffers == 0u32 || targets_va == 0u64 { return }
+    let n = num_buffers.to_u64()
+    for i in 0u64..n {
+        let va = if i < st.ctx.so_targets.len() { st.ctx.so_targets[i] } else { 0u64 }
+        write_bound_out(mut st, va, targets_va + i * 8u64)
+    }
+}
+
+priv fn ensure_so_cursor_res(
+    mut st: D3d11State,
+    buf_va: u64,
+    init_offset: u32,
+) -> Option<d3d12_resources.ResourceId> needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.resolve_handle(buf_va) else { return .None }
+    let idx = h.index().to_u64()
+    let existing: d3d12_resources.ResourceId = match st.slots[idx].entry {
+        .Some(e) => match e.payload {
+            .Buffer(r) => r.so_cursor_res
+            _ => return .None
+        }
+        .None => return .None
+    }
+    if !existing.is_null() {
+        return .Some(existing)
+    }
+    let cdesc = d3d12_resources.buffer_desc(4u64, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+    let cid = match (try st.dev.create_committed_resource(
+        d3d12_resources.heap_props_default(),
+        d3d12_resources.HEAP_FLAG_NONE,
+        cdesc,
+        d3d12_resources.STATE_COPY_DEST,
+        .None,
+        "d3d11-so-cursor",
+    )) {
+        .Ok(id) => id
+        .Err(_) => return .None
+    }
+    if st.cmd_open {
+        let _ = (try st.rt.write_buffer_u32(st.dev, st.cmdlist_id, cid, 0u64, init_offset)).is_ok()
+    }
+    st.transition_all_to(cid, true, d3d12_resources.STATE_UNORDERED_ACCESS)
+    so_set_buffer_cursor(mut st, idx, .None, .None, .Some(cid))
+    .Some(cid)
+}
+
+priv fn get_or_build_so_pso(
+    mut st: D3d11State,
+    vs_va: u64,
+    vs_uid: u64,
+    vs_counts: StageCounts,
+    gs_va: u64,
+    gs_uid: u64,
+    gs_counts: StageCounts,
+    layout: d3d12_pipeline.StreamOutputLayout,
+) -> Option<CachedSoPso> needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let il_uid: u64 = if st.ctx.input_layout_va != 0u64 {
+        if st.resolve_handle(st.ctx.input_layout_va) is .Some(h) {
+            match st.slots[h.index().to_u64()].entry {
+                .Some(e) => if e.payload is .InputLayout(il) { il.uid } else { 0u64 }
+                .None => 0u64
+            }
+        } else { 0u64 }
+    } else { 0u64 }
+    let kh = shader_types.KeyHasher.new("win32-d3d11/so-pso/v1")
+    kh.u64(vs_uid)
+    kh.u64(gs_uid)
+    kh.u64(il_uid)
+    let key = kh.finish()
+    if st.so_pso_cache.lookup(key) is .Some(c) {
+        return .Some(c)
+    }
+    let .Some((vs_bc, vs_compat)) = clone_shader_bytecode_with_compat(st, vs_va, .VertexShader) else {
+        return .None
+    }
+    let gs_bc_opt: Option<Vec<u8>> = .None
+    let gs_compat = false
+    let use_gs = !layout.is_passthrough
+    if use_gs {
+        match clone_shader_bytecode_with_compat(st, gs_va, .GeometryShader) {
+            .Some((gb, gc)) => { gs_bc_opt = .Some(move gb); gs_compat = gc }
+            .None => return .None
+        }
+    }
+    let elems: Vec<shader_types.InputElement> = if st.ctx.input_layout_va != 0u64 {
+        if st.resolve_handle(st.ctx.input_layout_va) is .Some(h) {
+            match st.slots[h.index().to_u64()].entry {
+                .Some(e) => if e.payload is .InputLayout(il) { il.elements.clone() } else { [] }
+                .None => []
+            }
+        } else { [] }
+    } else { [] }
+
+    let params: Vec<dxbc_core.RootParameter> = []
+    let (vs_rp, vs_sp) = append_stage_root_params(mut params, d3d12_pipeline.VISIBILITY_VERTEX, vs_counts)
+    let (gs_rp, gs_sp): (u32, u32) = if use_gs {
+        append_stage_root_params(mut params, d3d12_pipeline.VISIBILITY_GEOMETRY, gs_counts)
+    } else {
+        (ROOT_PARAM_NONE, ROOT_PARAM_NONE)
+    }
+    let rs_desc = dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        flags: 0u32
+        parameters: move params
+        static_samplers: []
+    }
+    let copts = shader_compile_opts_for(vs_compat || gs_compat)
+    let build_res = match gs_bc_opt {
+        .Some(gb) => try d3d12_pipeline.build_stream_output_msl(
+            vs_bc.view_of(), .Some(gb.view_of()), layout, elems.view_of(), .Some(rs_desc.clone()), copts,
+        )
+        .None => try d3d12_pipeline.build_stream_output_msl(
+            vs_bc.view_of(), .None, layout, elems.view_of(), .Some(rs_desc.clone()), copts,
+        )
+    }
+    let built = match build_res {
+        .Ok(b) => move b
+        .Err(e) => { st.record_error(e.to_hresult()); return .None }
+    }
+    let rs_id = match (try st.psos.create_root_signature(rs_desc)) {
+        .Ok(id) => id
+        .Err(e) => { st.record_error(e.to_hresult()); return .None }
+    }
+    let cdesc = d3d12_pipeline.ComputePipelineDesc {
+        shader: .Msl { source: built.msl, entry: d3d12_pipeline.SO_ENTRY_NAME }
+        root_signature: .Some(move rs_desc)
+        threadgroup_size: .Some([1u32, 1u32, 1u32])
+        compile_opts: copts
+        label: "d3d11-so-cs"
+    }
+    let pso_id = match (try st.psos.create_compute_pso(cdesc)) {
+        .Ok(id) => id
+        .Err(e) => { st.record_error(e.to_hresult()); return .None }
+    }
+    let entry = CachedSoPso {
+        pso: pso_id
+        root_sig: rs_id
+        fetch_bytes: built.vertex_fetch.to_bytes()
+        vs_counts
+        gs_counts
+        vs_rp
+        vs_sp
+        gs_rp
+        gs_sp
+        is_gs: built.is_gs
+    }
+    st.so_pso_cache.insert(key, entry.clone())
+    .Some(move entry)
+}
+
+/// Execute emulated stream-output capture if the bound GS has a `StreamOutputLayout`.
+/// Returns `true` when rasterization should be skipped (`rasterization_disabled`
+/// or zero bound viewports), or `false` to continue with the raster draw.
+priv fn try_execute_so_draw(
+    mut st: D3d11State,
+    indexed: bool,
+    count: u32,
+    inst_count: u32,
+    start_or_first: u32,
+    base_vtx: i32,
+    start_inst: u32,
+) -> bool needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let gs_va = st.ctx.gs.shader_va
+    let .Some(layout) = shader_so_layout(st, gs_va) else {
+        return false
+    }
+    let skip_raster = layout.rasterization_disabled || st.ctx.viewports.is_empty()
+    if count == 0u32 || inst_count == 0u32 || layout.entries.is_empty() {
+        return skip_raster
+    }
+    let any_target = for i in 0u64..st.ctx.so_targets.len() {
+        if st.ctx.so_targets[i] != 0u64 { break true }
+    } else {
+        false
+    }
+    if !any_target {
+        return skip_raster
+    }
+    let vs_va = st.ctx.vs.shader_va
+    let .Some((vs_uid, vs_counts)) = read_shader_uid_and_counts(st, vs_va, .VertexShader) else {
+        return skip_raster
+    }
+    let (gs_uid, gs_counts) = read_shader_uid_and_counts(st, gs_va, .GeometryShader) ?? (0u64, StageCounts {})
+    let strides = layout.buffer_strides
+    let .Some(cached) = get_or_build_so_pso(
+        mut st, vs_va, vs_uid, vs_counts, gs_va, gs_uid, gs_counts, layout,
+    ) else {
+        return skip_raster
+    }
+    if !st.ensure_shader_visible_heaps_bound() { return skip_raster }
+    if (try st.rt.set_compute_root_signature(st.psos, st.cmdlist_id, cached.root_sig)) is .Err(e) {
+        st.record_error(e.to_hresult())
+        return skip_raster
+    }
+    let .Some(_) = populate_stage_tables_indexed(
+        mut st, 0u32, true, true, cached.vs_rp, cached.vs_sp, cached.vs_counts, true, true, .None, .None,
+    ) else { return skip_raster }
+    if cached.is_gs {
+        let .Some(_) = populate_stage_tables_indexed(
+            mut st, 3u32, true, true, cached.gs_rp, cached.gs_sp, cached.gs_counts, true, true, .None, .None,
+        ) else { return skip_raster }
+    }
+    st.last_cs_root_sig = .None
+    st.last_cs_pso = .None
+
+    // Ensure IA state (topology, VBs, optional IB) is synced on the command list.
+    let _ = (try st.rt.ia_set_primitive_topology(st.cmdlist_id, st.ctx.topology)).is_ok()
+    let vb_views: Vec<d3d12_cmdlist.VertexBufferView> = Vec.with_capacity(D3D11_IA_VB_SLOT_COUNT)
+    let vb_trans: Vec<(d3d12_resources.ResourceId, bool)> = []
+    for i in 0u64..D3D11_IA_VB_SLOT_COUNT {
+        let vb = st.ctx.vertex_buffers[i]
+        let view = if vb.buffer_va != 0u64 {
+            if st.resolve_handle(vb.buffer_va) is .Some(h) {
+                if st.slots[h.index().to_u64()].entry is .Some(e) && e.payload is .Buffer(r) {
+                    let (bsize, bflags): (u32, u32) = match r.kind { .Buffer(d) => (d.byte_width, d.bind_flags), _ => (0u32, 0u32) }
+                    if (bflags & D3D11_BIND_STREAM_OUTPUT) != 0u32 {
+                        vb_trans.push((r.res_id, r.is_default_heap))
+                    }
+                    if vb.offset < bsize {
+                        match (try st.dev.get_resource(r.res_id)) {
+                            .Ok(res) => d3d12_cmdlist.VertexBufferView {
+                                buffer_location: res.gpu_virtual_address() + vb.offset.to_u64()
+                                size_in_bytes: bsize - vb.offset
+                                stride_in_bytes: vb.stride
+                            }
+                            .Err(_) => d3d12_cmdlist.VertexBufferView.empty()
+                        }
+                    } else { d3d12_cmdlist.VertexBufferView.empty() }
+                } else { d3d12_cmdlist.VertexBufferView.empty() }
+            } else { d3d12_cmdlist.VertexBufferView.empty() }
+        } else { d3d12_cmdlist.VertexBufferView.empty() }
+        vb_views.push(view)
+    }
+    for i in 0u64..vb_trans.len() {
+        st.transition_all_to(vb_trans[i].0, vb_trans[i].1, d3d12_resources.STATE_VERTEX_AND_CONSTANT_BUFFER)
+    }
+    let _ = (try st.rt.ia_set_vertex_buffers(st.cmdlist_id, 0u32, vb_views.view_of())).is_ok()
+    if indexed {
+        let ib_opt: Option<d3d12_cmdlist.IndexBufferView> = if st.ctx.index_buffer_va != 0u64 {
+            if st.resolve_handle(st.ctx.index_buffer_va) is .Some(h) {
+                if st.slots[h.index().to_u64()].entry is .Some(e) && e.payload is .Buffer(r) {
+                    let bsize = match r.kind { .Buffer(d) => d.byte_width, _ => 0u32 }
+                    if st.ctx.index_offset < bsize {
+                        match (try st.dev.get_resource(r.res_id)) {
+                            .Ok(res) => .Some(d3d12_cmdlist.IndexBufferView {
+                                buffer_location: res.gpu_virtual_address() + st.ctx.index_offset.to_u64()
+                                size_in_bytes: bsize - st.ctx.index_offset
+                                format: st.ctx.index_format
+                            })
+                            .Err(_) => .None
+                        }
+                    } else { .None }
+                } else { .None }
+            } else { .None }
+        } else { .None }
+        let _ = (try st.rt.ia_set_index_buffer(st.cmdlist_id, ib_opt)).is_ok()
+    }
+
+    let bindings: Vec<d3d12_cmdlist.SoTargetBinding> = Vec.with_capacity(D3D11_SO_BUFFER_SLOT_COUNT)
+    let bound_vas: Vec<u64> = []
+    for i in 0u64..D3D11_SO_BUFFER_SLOT_COUNT {
+        let tva = st.ctx.so_targets[i]
+        if tva == 0u64 {
+            bindings.push(d3d12_cmdlist.SoTargetBinding.empty())
+            continue
+        }
+        let info_opt: Option<(d3d12_resources.ResourceId, bool, u32, u32)> = if st.resolve_handle(tva) is .Some(h) {
+            match st.slots[h.index().to_u64()].entry {
+                .Some(e) => match e.payload {
+                    .Buffer(r) => {
+                        let bsize = match r.kind { .Buffer(d) => d.byte_width, _ => 0u32 }
+                        .Some((r.res_id, r.is_default_heap, bsize, r.so_cursor_cpu))
+                    }
+                    _ => .None
+                }
+                .None => .None
+            }
+        } else { .None }
+        let .Some((rid, is_def, bsize, cpu_cur)) = info_opt else {
+            bindings.push(d3d12_cmdlist.SoTargetBinding.empty())
+            continue
+        }
+        let append = st.ctx.so_append[i]
+        let init_off = if append { cpu_cur } else { st.ctx.so_offsets[i] }
+        let cursor_va: u64 = match ensure_so_cursor_res(mut st, tva, init_off) {
+            .Some(cid) => {
+                st.transition_all_to(cid, true, d3d12_resources.STATE_UNORDERED_ACCESS)
+                match (try st.dev.get_resource(cid)) {
+                    .Ok(cr) => cr.gpu_virtual_address()
+                    .Err(_) => 0u64
+                }
+            }
+            .None => 0u64
+        }
+        st.transition_all_to(rid, is_def, d3d12_resources.STATE_STREAM_OUT)
+        let data_va = match (try st.dev.get_resource(rid)) {
+            .Ok(dr) => dr.gpu_virtual_address()
+            .Err(_) => 0u64
+        }
+        bindings.push(d3d12_cmdlist.SoTargetBinding {
+            data_gpu_va: data_va
+            cursor_gpu_va: cursor_va
+            size_in_bytes: bsize
+            offset: if append { 0u32 } else { st.ctx.so_offsets[i] }
+            stride: strides[i]
+            append
+        })
+        bound_vas.push(tva)
+    }
+
+    let strip_cut = if indexed && st.ctx.index_buffer_va != 0u64 {
+        match st.ctx.index_format {
+            57u32 => d3d12_types.STRIP_CUT_0XFFFF
+            42u32 => d3d12_types.STRIP_CUT_0XFFFFFFFF
+            _ => d3d12_types.STRIP_CUT_DISABLED
+        }
+    } else {
+        d3d12_types.STRIP_CUT_DISABLED
+    }
+    if (try st.rt.dispatch_stream_output(
+        st.dev, st.psos, st.cmdlist_id, cached.pso,
+        cached.fetch_bytes, bindings.view_of(),
+        indexed, count, inst_count, start_or_first, base_vtx, start_inst, strip_cut,
+    )) is .Err(e) {
+        st.record_error(e.to_hresult())
+        return skip_raster
+    }
+    for i in 0u64..bound_vas.len() {
+        let tva = bound_vas[i]
+        if st.resolve_handle(tva) is .Some(h) {
+            so_set_buffer_cursor(mut st, h.index().to_u64(), .None, .Some(true), .None)
+        }
+    }
+    for i in 0u64..D3D11_SO_BUFFER_SLOT_COUNT {
+        if st.ctx.so_targets[i] != 0u64 {
+            st.ctx.so_append[i] = true
+        }
+    }
+    st.has_pending_cmds = true
+    skip_raster
+}
+
+/// `ID3D11DeviceContext::DrawAuto` (vtable slot 38).
+pub fn ctx_draw_auto(
+    mut st: D3d11State,
+    this_va: u64,
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if !st.is_live_kind(this_va, .Context) { return }
+    if is_predicated_skip(mut st) { return }
+    let vb0 = st.ctx.vertex_buffers[0]
+    if vb0.buffer_va == 0u64 || vb0.stride == 0u32 { return }
+    let .Some(h) = st.resolve_handle(vb0.buffer_va) else { return }
+    let idx = h.index().to_u64()
+    let (dirty, cid, cpu_cur): (bool, d3d12_resources.ResourceId, u32) = match st.slots[idx].entry {
+        .Some(e) => match e.payload {
+            .Buffer(r) => (r.so_cursor_dirty, r.so_cursor_res, r.so_cursor_cpu)
+            _ => return
+        }
+        .None => return
+    }
+    let written = cpu_cur
+    if dirty && !cid.is_null() {
+        if (try st.dev.create_committed_resource(
+            d3d12_resources.heap_props_readback(),
+            d3d12_resources.HEAP_FLAG_NONE,
+            d3d12_resources.buffer_desc(4u64, d3d12_types.RESOURCE_FLAG_NONE),
+            d3d12_resources.STATE_COPY_DEST,
+            .None,
+            "d3d11-so-cursor-rb",
+        )) is .Ok(rb) {
+            st.transition_all_to(cid, true, d3d12_resources.STATE_COPY_SOURCE)
+            let _ = (try st.rt.copy_buffer_region(st.dev, st.cmdlist_id, rb, 0u64, cid, 0u64, 4u64)).is_ok()
+            st.has_pending_cmds = true
+            st.flush_cmds(true)
+            let raw: [u8; 4] = [0u8; 4]
+            if (try st.dev.read_buffer(rb, 0u64, mut raw)).is_ok() {
+                written = std.bytes.load_u32_le(raw, 0u64)
+            }
+            st.retire_resource(rb)
+            so_set_buffer_cursor(mut st, idx, .Some(written), .Some(false), .None)
+        }
+    }
+    if written <= vb0.offset { return }
+    let vtx_count = (written - vb0.offset) / vb0.stride
+    if vtx_count == 0u32 { return }
+    ctx_draw_instanced(mut st, this_va, vtx_count, 1u32, 0u32, 0u32)
+}

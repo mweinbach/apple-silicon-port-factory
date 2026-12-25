@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live Metal 4 compute-kernel dispatch for emulated Stream Output (SO) capture.
+///
+/// Binds the caller-populated compute descriptor tables (`root` at slot 2),
+/// descriptor heaps (slots 0, 1), `RuntimeDrawParams` (slot 4),
+/// `PFSoDrawInfo` (slot 5), `PFVertexInputs` (slot 6), and `PFSoTargets` (slot 7)
+/// onto `cl.cs_arg_table` and dispatches a single-thread compute group so D3D10/11
+/// primitive ordering and whole-primitive overflow semantics remain exact.
+namespace d3d12_cmdlist
+
+/// One bound stream-output target buffer + cursor state (40 B, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct SoTargetBinding {
+    pub data_gpu_va: u64 = 0u64
+    pub cursor_gpu_va: u64 = 0u64
+    pub size_in_bytes: u32 = 0u32
+    pub offset: u32 = 0u32
+    pub stride: u32 = 0u32
+    pub append: bool = false
+}
+
+pub fn SoTargetBinding.empty() -> SoTargetBinding {
+    SoTargetBinding {}
+}
+
+priv fn pack_so_targets_bytes(targets: [SoTargetBinding]) -> [u8; 128] {
+    let buf: [u8; 128] = [0u8; 128]
+    let n = std.num.min(targets.len(), 4u64)
+    for i in 0u64..n {
+        let t = targets[i]
+        let off = i * 32u64
+        std.bytes.store_u64_le_slice(mut buf, off, t.data_gpu_va)
+        std.bytes.store_u64_le_slice(mut buf, off + 8u64, t.cursor_gpu_va)
+        std.bytes.store_u32_le_slice(mut buf, off + 16u64, t.size_in_bytes)
+        std.bytes.store_u32_le_slice(mut buf, off + 20u64, t.offset)
+        std.bytes.store_u32_le_slice(mut buf, off + 24u64, t.stride)
+        std.bytes.store_u32_le_slice(mut buf, off + 28u64, if t.append { 1u32 } else { 0u32 })
+    }
+    buf
+}
+
+priv fn pack_so_vertex_inputs(
+    vbs: [VertexBufferView],
+    fetch_bytes: [u8],
+) -> [u8; 1008] {
+    let buf: [u8; 1008] = [0u8; 1008]
+    let n = std.num.min(vbs.len(), 31u64)
+    for i in 0u64..n {
+        let vb = vbs[i]
+        let rec = dxbc_core.RuntimeVertexBuffer {
+            addr: vb.buffer_location
+            length: vb.size_in_bytes
+            stride: vb.stride_in_bytes
+        }.to_bytes()
+        let off = i * 16u64
+        let _ = std.slice.copy_bytes(mut buf[off..off + 16u64], rec)
+    }
+    let flen = std.num.min(fetch_bytes.len(), 512u64)
+    let _ = std.slice.copy_bytes(mut buf[496u64..496u64 + flen], fetch_bytes[0u64..flen])
+    buf
+}
+
+/// Dispatch an emulated Stream Output compute PSO (`pf_so_capture`) on `cmd_id`.
+///
+/// The caller must have already configured the compute root signature + compute
+/// descriptor tables (`set_compute_root_signature` / `set_compute_root_descriptor_table`),
+/// IA vertex buffers, optional IA index buffer (when `indexed` is `true`),
+/// IA primitive topology, and transitioned SO target + cursor buffers appropriately.
+pub fn CmdRuntime.dispatch_stream_output(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    psos: d3d12_pipeline.PipelineStore,
+    cmd_id: CmdListId,
+    pso_id: d3d12_pipeline.ComputePsoId,
+    fetch_bytes: [u8],
+    targets: [SoTargetBinding],
+    indexed: bool,
+    count: u32,
+    instance_count: u32,
+    start_or_first: u32,
+    base_vertex: i32,
+    start_instance: u32,
+    strip_cut_value: u32,
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
+    let dev_res = try rt.ensure_device(dev)
+    let res = try {
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_direct(rt.cmdlists.slots[idx].value, "dispatch_stream_output")?
+        match dev_res { .Ok(_) => {}, .Err(e) => fail e }
+        let cl_skip = rt.cmdlists.slots[idx].value.state.predication.cpu_skip
+        if !cl_skip && count > 0u32 && instance_count > 0u32 {
+            let .Some(mtl_pso) = psos.with_compute_pso(pso_id) { p => p.pso } else {
+                fail .StaleHandle { kind: "ComputePsoId", raw: (pso_id.generation.to_u64() << 32) | pso_id.index.to_u64() }
+            }
+            let topo = rt.cmdlists.slots[idx].value.state.topology
+            let prim_topo: u8 = if topo == d3d12_types.TOPO_TRIANGLESTRIP_ADJ {
+                8u8
+            } else {
+                let .Some(t) = d3d12_types.ir_primitive_type(topo) else {
+                    fail .InvalidCall { message: "unsupported stream-output topology $topo" }
+                }
+                t
+            }
+            let (index_type, index_va, index_bytes): (u16, u64, u32) = if indexed {
+                if !rt.cmdlists.slots[idx].value.state.has_index_buffer {
+                    fail .InvalidCall { message: "indexed stream-output draw requires an index buffer" }
+                }
+                let ib = rt.cmdlists.slots[idx].value.state.index_buffer
+                let .Some(ifmt) = d3d12_types.index_format(ib.format) else {
+                    fail .InvalidArg { message: "invalid index buffer format ${ib.format}" }
+                }
+                (ifmt.ir, ib.buffer_location, ib.size_in_bytes)
+            } else {
+                (dxbc_core.NON_INDEXED_DRAW, 0u64, 0u32)
+            }
+            let cut: u32 = match (index_type, strip_cut_value) {
+                (1u16, 1u32) => 0xFFFFu32
+                (2u16, 2u32) => std.u32.MAX
+                _ => 0u32
+            }
+            // PFSoDrawInfo (32 B):
+            //   0: indexType (u16), 2: topology (u8), 3: pad (u8)
+            //   4: indexBytes (u32), 8: cut (u32), 12: pad (u32)
+            //   16: indices (u64), 24: pad (u64)
+            let info_bytes: [u8; 32] = [0u8; 32]
+            std.bytes.store_u16_le_slice(mut info_bytes, 0u64, index_type)
+            info_bytes[2] = prim_topo
+            std.bytes.store_u32_le_slice(mut info_bytes, 4u64, index_bytes)
+            std.bytes.store_u32_le_slice(mut info_bytes, 8u64, cut)
+            std.bytes.store_u64_le_slice(mut info_bytes, 16u64, index_va)
+
+            let draw_params = pack_draw_params_bytes(indexed, count, instance_count, start_or_first, base_vertex, start_instance)
+            let vbs_raw = pack_so_vertex_inputs(rt.cmdlists.slots[idx].value.state.vertex_buffers.view_of(), fetch_bytes)
+            let so_raw = pack_so_targets_bytes(targets)
+
+            let params_va = alloc_cmd_upload(mut rt.scratch, mut rt.cmdlists.slots[idx].value, draw_params, 16u64)?
+            let info_va = alloc_cmd_upload(mut rt.scratch, mut rt.cmdlists.slots[idx].value, info_bytes, 16u64)?
+            let vbs_va = alloc_cmd_upload(mut rt.scratch, mut rt.cmdlists.slots[idx].value, vbs_raw, 16u64)?
+            let so_va = alloc_cmd_upload(mut rt.scratch, mut rt.cmdlists.slots[idx].value, so_raw, 16u64)?
+
+            let ce = ensure_compute_encoder(dev, mut rt.cmdlists.slots[idx].value, port_metal4.STAGE_DISPATCH)?
+            // Serialize back-to-back SO dispatches sharing the same ComputeEncoder
+            // (Metal 4 does not auto-synchronize intra-encoder compute writes).
+            if (rt.cmdlists.slots[idx].value.enc.enc_written_stages & port_metal4.STAGE_DISPATCH) != 0u64 {
+                port_metal4.encoder_barrier_after_encoder_stages(
+                    ce.handle(),
+                    port_metal4.STAGE_DISPATCH,
+                    port_metal4.STAGE_DISPATCH,
+                    port_metal4.VISIBILITY_DEVICE,
+                )
+            }
+            let tbl = rt.cmdlists.slots[idx].value.cs_arg_table
+            let cs_root_va = rt.cmdlists.slots[idx].value.state.compute_root_va
+            if rt.cmdlists.slots[idx].value.state.compute_root.slot_plan.is_some()
+                && (rt.cmdlists.slots[idx].value.state.compute_root.dirty || cs_root_va == 0u64)
+            {
+                let va = upload_compute_root_args(mut rt.scratch, mut rt.cmdlists.slots[idx].value)?
+                rt.cmdlists.slots[idx].value.state.compute_root_va = va
+                cs_root_va = va
+            }
+            let cbv_h = rt.cmdlists.slots[idx].value.state.cbv_srv_uav_heap_va
+            let smp_h = rt.cmdlists.slots[idx].value.state.sampler_heap_va
+            let dummy_va: u64 = if cbv_h == 0u64 || smp_h == 0u64 || cs_root_va == 0u64 {
+                let z: [u8; 16] = [0u8; 16]
+                alloc_cmd_upload(mut rt.scratch, mut rt.cmdlists.slots[idx].value, z, 16u64)?
+            } else {
+                0u64
+            }
+            d3d12_pipeline.bind_descriptor_heaps(
+                tbl,
+                if cbv_h != 0u64 { cbv_h } else { dummy_va },
+                if smp_h != 0u64 { smp_h } else { dummy_va },
+            )
+            d3d12_pipeline.bind_argument_buffer(tbl, if cs_root_va != 0u64 { cs_root_va } else { dummy_va })
+            tbl.set_address(params_va, dxbc_core.ARGUMENT_BUFFER_DRAW_ARGUMENTS_BIND_POINT.to_u32())
+            tbl.set_address(info_va, dxbc_core.ARGUMENT_BUFFER_UNIFORMS_BIND_POINT.to_u32())
+            tbl.set_address(vbs_va, dxbc_core.VERTEX_BUFFER_BIND_POINT.to_u32())
+            tbl.set_address(so_va, d3d12_pipeline.SO_TARGETS_BIND_POINT)
+            ce.set_arg_table(tbl)
+            ce.set_pso(mtl_pso)
+            retain_aux_once(mut rt.cmdlists.slots[idx].value, mtl_pso.handle())
+            ce.dispatch_threadgroups(1u32, 1u32, 1u32, 1u32, 1u32, 1u32)
+            rt.cmdlists.slots[idx].value.enc.enc_written_stages |= port_metal4.STAGE_DISPATCH
+            rt.cmdlists.slots[idx].value.enc.cs_arg_table_bound = false
+            rt.cmdlists.slots[idx].value.enc.has_unreplayable_ext = true
+            rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_CS_ALL
+        }
+    }
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
+}

@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Direct3D 10 / 10.1 Stream Output (SO) forwarding and binding-hazard helpers
+/// (`CreateGeometryShaderWithStreamOutput`, `SOSetTargets`, `SOGetTargets`,
+/// `DrawAuto`, and VB-vs-SO hazard clearing on `IASetVertexBuffers`).
+namespace win32_d3d10
+
+priv const D3D10_SO_BUFFER_SLOT_COUNT: u64 = 4u64
+priv const D3D10_SO_DECL_ENTRY_SIZE: u64 = 16u64
+priv const D3D10_SO_MAX_ENTRIES: u64 = 64u64
+priv const D3D10_SO_NO_RASTERIZED_STREAM: u32 = 0xFFFF_FFFFu32
+
+priv fn so_read_cstr(va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return .None }
+    let bytes: Vec<u8> = []
+    for i in 0u64..256u64 {
+        if !is_valid_guest_span(va + i, 1u64) { return .None }
+        let b = port_guest_mem.GuestMemSys.rd_u8(va + i)
+        if b == 0u8 { break }
+        bytes.push(b)
+    }
+    if bytes.is_empty() { return .None }
+    (try std.text.from_utf8(bytes)).ok()
+}
+
+/// Filter incoming `IASetVertexBuffers` slots against currently bound D3D10
+/// `so_targets` (D3D10 forbids binding an active SO target as an input VB and
+/// forces the incoming VB slot to `NULL`).
+priv fn clear_vb_so_hazard(
+    so_targets: [u64],
+    mut guest: Vec<u64>,
+    mut native: Vec<u64>,
+) {
+    for i in 0u64..guest.len() {
+        let g = guest[i]
+        if g == 0u64 { continue }
+        for j in 0u64..so_targets.len() {
+            if so_targets[j] == g {
+                guest[i] = 0u64
+                native[i] = 0u64
+                break
+            }
+        }
+    }
+}
+
+priv fn dev_create_geometry_shader_so(
+    mut d10: D3d10State,
+    mut d11: win32_d3d11.D3d11State,
+    dev_va: u64,
+    d11_dev: u64,
+    fl: u32,
+    tmp: u64,
+    bc_va: u64,
+    bc_len: u64,
+    decl_va: u64,
+    num_entries: u32,
+    output_stride: u32,
+    pp_va: u64,
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    zero_opt_out_ptr(pp_va)
+    let vhr = validate_shader_feature_level(bc_va, bc_len, fl)
+    if vhr != S_OK {
+        return hresult_to_rax(vhr)
+    }
+    if num_entries.to_u64() > D3D10_SO_MAX_ENTRIES {
+        return hresult_to_rax(E_INVALIDARG)
+    }
+    let entries: Vec<win32_d3d11.SoDeclInput> = Vec.with_capacity(num_entries.to_u64())
+    let all_slot0 = true
+    if num_entries > 0u32 {
+        if decl_va == 0u64 || !is_valid_guest_span(decl_va, num_entries.to_u64() * D3D10_SO_DECL_ENTRY_SIZE) {
+            return hresult_to_rax(E_INVALIDARG)
+        }
+        for i in 0u64..num_entries.to_u64() {
+            let base = decl_va + i * D3D10_SO_DECL_ENTRY_SIZE
+            let name_va = port_guest_mem.GuestMemSys.rd_u64(base)
+            let sem_name: Option<str> = if name_va == 0u64 {
+                .None
+            } else {
+                let .Some(s) = so_read_cstr(name_va) else { return hresult_to_rax(E_INVALIDARG) }
+                .Some(move s)
+            }
+            let sem_idx = port_guest_mem.GuestMemSys.rd_u32(base + 8u64)
+            let start_c = port_guest_mem.GuestMemSys.rd_u8(base + 12u64)
+            let count_c = port_guest_mem.GuestMemSys.rd_u8(base + 13u64)
+            let slot = port_guest_mem.GuestMemSys.rd_u8(base + 14u64)
+            if slot != 0u8 { all_slot0 = false }
+            entries.push(win32_d3d11.SoDeclInput {
+                stream: 0u32
+                semantic_name: move sem_name
+                semantic_index: sem_idx
+                start_component: start_c
+                component_count: count_c
+                output_slot: slot
+            })
+        }
+    } else if decl_va != 0u64 {
+        return hresult_to_rax(E_INVALIDARG)
+    }
+
+    let strides: Vec<u32> = []
+    if output_stride != 0u32 && (all_slot0 || num_entries == 0u32) {
+        strides.push(output_stride)
+    } else if output_stride != 0u32 {
+        return hresult_to_rax(E_INVALIDARG)
+    }
+
+    // D3D10 rasterizes stream 0 only when the output signature declares SV_Position.
+    let raster_stream = D3D10_SO_NO_RASTERIZED_STREAM
+    if guest_read_vec(bc_va, bc_len, win32_d3d11.MAX_SHADER_BYTECODE_SIZE) is .Some(bytes) {
+        if (try dxbc_core.Container.parse(bytes.view_of())) is .Ok(c) {
+            if (try dxbc_core.read_signature(c, .Output)) is .Ok(sig) {
+                for k in 0u64..sig.len() {
+                    if sig[k].stream == 0u32 && std.text.eq_ignore_ascii_case(sig[k].semantic_name, "SV_Position") {
+                        raster_stream = 0u32
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    port_guest_mem.GuestMemSys.wr_u64(tmp, 0u64)
+    let out_slot = if pp_va != 0u64 { tmp } else { 0u64 }
+    let hr = win32_d3d11.device_create_geometry_shader_so_entries(
+        mut d11, d11_dev, bc_va, bc_len,
+        entries.view_of(), strides.view_of(),
+        raster_stream, true, out_slot,
+    )
+    hresult_to_rax(finish_wrapped_create(mut d10, mut d11, hr, tmp, pp_va, .GeometryShader, dev_va, 0u64))
+}
+
+priv fn dev_so_set_targets(
+    mut d10: D3d10State,
+    mut d11: win32_d3d11.D3d11State,
+    dev_va: u64,
+    d11_ctx: u64,
+    num_buffers: u32,
+    targets_va: u64,
+    offsets_va: u64,
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let eff = std.num.min(num_buffers.to_u64(), D3D10_SO_BUFFER_SLOT_COUNT)
+    let guest: Vec<u64> = zero_u64_vec(D3D10_SO_BUFFER_SLOT_COUNT)
+    let native: Vec<u64> = zero_u64_vec(D3D10_SO_BUFFER_SLOT_COUNT)
+    let offsets: Vec<u32> = zero_u32_vec(D3D10_SO_BUFFER_SLOT_COUNT)
+    if eff > 0u64 && targets_va != 0u64 {
+        let .Some((g_arr, n_arr)) = read_and_unwrap_ptr_array(d10, dev_va, targets_va, eff, .Buffer) else { return }
+        for i in 0u64..eff {
+            if g_arr[i] != 0u64 && win32_d3d11.buffer_has_bind_flag(d11, n_arr[i], win32_d3d11.D3D11_BIND_STREAM_OUTPUT) {
+                guest[i] = g_arr[i]
+                native[i] = n_arr[i]
+                offsets[i] = if offsets_va != 0u64 { guest_rd_u32(offsets_va + i * 4u64) ?? 0u32 } else { 0u32 }
+            }
+        }
+    }
+    let .Some(scr) = ensure_scratch(mut d10) else { return }
+    let .Some(did) = resolve_com_id(d10, dev_va) else { return }
+    let .Some(entry) = com_take(mut d10, did) else { return }
+    if entry.payload is .Device(_) {
+        let .Device(dd) = move entry.payload else { return }
+        for i in 0u64..D3D10_SO_BUFFER_SLOT_COUNT {
+            dd.bindings.so_targets[i] = guest[i]
+            dd.bindings.so_offsets[i] = if guest[i] != 0u64 { offsets[i] } else { 0u32 }
+            // Unbind any active VB/IB/CB referencing the newly bound SO target.
+            let g = guest[i]
+            if g != 0u64 {
+                let _ = clear_matching_slots(mut dd.bindings.ia_vbs, g)
+                if dd.bindings.ia_ib == g { dd.bindings.ia_ib = 0u64 }
+                let _ = clear_matching_slots(mut dd.bindings.vs_cbs, g)
+                let _ = clear_matching_slots(mut dd.bindings.gs_cbs, g)
+                let _ = clear_matching_slots(mut dd.bindings.ps_cbs, g)
+            }
+        }
+        entry.payload = .Device(move dd)
+    }
+    com_put(mut d10, did, move entry)
+    let ptr_va = scr + SCR_PTR_ARRAY
+    let off_va = scr + SCR_DESC
+    for i in 0u64..D3D10_SO_BUFFER_SLOT_COUNT {
+        port_guest_mem.GuestMemSys.wr_u64(ptr_va + i * 8u64, native[i])
+        port_guest_mem.GuestMemSys.wr_u32(off_va + i * 4u64, offsets[i])
+    }
+    win32_d3d11.ctx_so_set_targets(mut d11, d11_ctx, D3D10_SO_BUFFER_SLOT_COUNT.to_u32(), ptr_va, off_va)
+}
+
+priv fn dev_so_get_targets(
+    mut d10: D3d10State,
+    dev_va: u64,
+    num_buffers: u32,
+    targets_va: u64,
+    offsets_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let n = num_buffers.to_u64()
+    if n == 0u64 { return }
+    let (so_t, so_o): (Vec<u64>, Vec<u32>) = if resolve_com_id(d10, dev_va) is .Some(id)
+        && d10.com_slots[id.slot.to_u64()].entry is .Some(e)
+        && e.payload is .Device(dd)
+    {
+        (dd.bindings.so_targets.clone(), dd.bindings.so_offsets.clone())
+    } else {
+        (zero_u64_vec(D3D10_SO_BUFFER_SLOT_COUNT), zero_u32_vec(D3D10_SO_BUFFER_SLOT_COUNT))
+    }
+    for i in 0u64..n {
+        let g = if i < so_t.len() { so_t[i] } else { 0u64 }
+        let o = if i < so_o.len() { so_o[i] } else { 0u32 }
+        if targets_va != 0u64 { dev_write_single_bound(mut d10, targets_va + i * 8u64, g) }
+        if offsets_va != 0u64 { let _ = guest_wr_u32(offsets_va + i * 4u64, o) }
+    }
+}

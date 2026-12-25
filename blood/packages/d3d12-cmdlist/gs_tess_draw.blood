@@ -97,6 +97,10 @@ priv fn apply_emulated_render_state(
     info_va: u64,
     vbs_va: u64,
 ) -> Option<port_metal4.RenderEncoder> needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    validate_inactive_dsv(
+        dev, cl.state.dsv, "graphics-emulated", snap.pso_raw, snap.cache_key,
+        snap.dsv_format, snap.ds_desc, snap.sample_count,
+    )?
     let re = ensure_render_encoder(dev, mut cl, snap.sample_count)?
     let pass_w = cl.enc.pass_width
     let pass_h = cl.enc.pass_height
@@ -128,18 +132,25 @@ priv fn apply_emulated_render_state(
     }
 
     let tbl = cl.gfx_arg_table
-    if (dirty & DIRTY_GFX_HEAPS) != 0u32 || !cl.enc.mesh_arg_table_bound {
-        d3d12_pipeline.bind_descriptor_heaps(tbl, cl.state.cbv_srv_uav_heap_va, cl.state.sampler_heap_va)
-    }
+    let root_va = cl.state.graphics_root_va
     if cl.state.graphics_root.slot_plan.is_some()
-        && (cl.state.graphics_root.dirty || cl.state.graphics_root_va == 0u64)
+        && (cl.state.graphics_root.dirty || root_va == 0u64)
     {
         let va = upload_graphics_root_args(mut scratch, mut cl)?
         cl.state.graphics_root_va = va
-        d3d12_pipeline.bind_argument_buffer(tbl, va)
-    } else if cl.state.graphics_root_va != 0u64 && ((dirty & DIRTY_GFX_ROOT) != 0u32 || !cl.enc.mesh_arg_table_bound) {
-        d3d12_pipeline.bind_argument_buffer(tbl, cl.state.graphics_root_va)
+        root_va = va
     }
+    let dummy_va: u64 = if cl.state.cbv_srv_uav_heap_va == 0u64 || cl.state.sampler_heap_va == 0u64 || root_va == 0u64 {
+        let z: [u8; 16] = [0u8; 16]
+        alloc_cmd_upload(mut scratch, mut cl, z, 16u64)?
+    } else {
+        0u64
+    }
+    let cbv_va = if cl.state.cbv_srv_uav_heap_va != 0u64 { cl.state.cbv_srv_uav_heap_va } else { dummy_va }
+    let smp_va = if cl.state.sampler_heap_va != 0u64 { cl.state.sampler_heap_va } else { dummy_va }
+    let eff_root_va = if root_va != 0u64 { root_va } else { dummy_va }
+    d3d12_pipeline.bind_descriptor_heaps(tbl, cbv_va, smp_va)
+    d3d12_pipeline.bind_argument_buffer(tbl, eff_root_va)
     tbl.set_address(params_va, dxbc_core.ARGUMENT_BUFFER_DRAW_ARGUMENTS_BIND_POINT.to_u32())
     tbl.set_address(info_va, dxbc_core.ARGUMENT_BUFFER_UNIFORMS_BIND_POINT.to_u32())
     tbl.set_address(vbs_va, dxbc_core.VERTEX_BUFFER_BIND_POINT.to_u32())

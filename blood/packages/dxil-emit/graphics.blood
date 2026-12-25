@@ -321,6 +321,13 @@ priv fn emit_graphics_stage(
     let .Some(g) = shader.graphics else {
         fail .Invalid("graphics shader missing GraphicsInterface")
     }
+    if g.vertex
+        && (cfg.geometry_tessellation_emulation || plan.config.geometry_tessellation_emulation)
+        && (cfg.stage_in_separate || plan.config.stage_in_separate)
+    {
+        emit_emulated_vertex_stage(mut out, shader, g, plan, hints, cfg, mut st, entry_name)?
+        return
+    }
 
     let pp_opt: Option<dxil_bind.PixelOutputPlan> = if !g.vertex {
         let pp = effective_pixel_plan(g, plan, cfg)?
@@ -562,6 +569,10 @@ priv fn emit_graphics_intrinsic(
     let .Some(g) = shader.graphics else {
         fail .Invalid("graphics intrinsic outside graphics stage")
     }
+    if st.emulated_vs && (op == 4u32 || op == 5u32) {
+        emit_emulated_vs_intrinsic(mut out, shader, g, inst, op)?
+        return
+    }
     let a = inst.args
     match op {
         4 => {
@@ -651,6 +662,8 @@ priv fn build_gs_config(
             field: dxil_stages.signature_field_member(f)
             component: f.component
             width: f.width
+            register: f.register
+            column: mask_start_col_u32(f.mask)
         })
     }
     for f in g.outputs {
@@ -700,7 +713,14 @@ priv fn emit_geometry_stage(
         fail .Invalid("geometry shader missing GeometryState")
     }
     let include_root = plan.needs_root_buffer() || !shader.resources.is_empty()
+    let emu_gs = cfg.geometry_tessellation_emulation || plan.config.geometry_tessellation_emulation
     let gs_cfg = build_gs_config(g, gs, entry_name, include_root, false)?
+    if emu_gs {
+        gs_cfg.use_register_payload = true
+        gs_cfg.after_tessellation = entry_name == dxil_stages.TESSELLATION_GEOMETRY_ENTRY
+            || cfg.input_topology == .Some(.Patch)
+            || plan.config.input_topology == .Some(.Patch)
+    }
     let info = try {
         gs_cfg.stage_info()?
     } catch {
@@ -715,18 +735,18 @@ priv fn emit_geometry_stage(
     let lut_scope = "g_$entry_name"
     emit_constant_declarations(mut out, shader, plan, lut_scope)?
     let runtime = try {
-        dxil_stages.emit_gs_runtime(gs_cfg)?
+        if emu_gs { dxil_stages.emit_emulated_gs_runtime(gs_cfg)? } else { dxil_stages.emit_gs_runtime(gs_cfg)? }
     } catch {
         e => fail emit_err_from_stage(e)
     }
     out.push_str(runtime)
     let sig = try {
-        dxil_stages.emit_gs_signature_with_params(gs_cfg, heap_parameters(plan))?
+        if emu_gs { dxil_stages.emit_emulated_gs_signature(gs_cfg)? } else { dxil_stages.emit_gs_signature_with_params(gs_cfg, heap_parameters(plan))? }
     } catch {
         e => fail emit_err_from_stage(e)
     }
     let prologue = try {
-        dxil_stages.emit_gs_prologue(gs_cfg)?
+        if emu_gs { dxil_stages.emit_emulated_gs_prologue(gs_cfg)? } else { dxil_stages.emit_gs_prologue(gs_cfg)? }
     } catch {
         e => fail emit_err_from_stage(e)
     }
@@ -770,6 +790,15 @@ priv fn emit_geometry_intrinsic(
         let row = shader_uint(shader, a[1])?
         let col = shader_uint(shader, a[2])?
         let vidx = value_str(shader, a[3])?
+        if gs_cfg.use_register_payload {
+            let expr = try {
+                dxil_stages.lower_emulated_gs_load_input(gs_cfg, id, row, col, vidx)?
+            } catch {
+                e => fail emit_err_from_stage(e)
+            }
+            emit_assign(mut out, inst, expr)?
+            return
+        }
         let access = try {
             dxil_stages.lower_gs_load_input_row(gs_cfg, id, row, col, vidx)?
         } catch {

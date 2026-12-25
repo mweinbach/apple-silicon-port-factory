@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Inactive depth/stencil view validation for native graphics and mesh draws.
+///
+/// Mirrors `crates/d3d12-metal/src/metal/cmdlist/draw.rs` (`transient_dsv`) and
+/// `crates/d3d12-metal/src/metal/cmdlist/state.rs` (`TargetView::check_depth`):
+/// when a pipeline declares a non-zero `dsv_format` with depth and stencil
+/// disabled (`NativeDepth.Unused`) and the bound DSV refers to a placed
+/// resource, reject incompatible DSVs with an explicit diagnostic carrying
+/// `pipeline_format`, `samples`, and `draw_dsv` so the failure is never
+/// confused with a shader lookup error.
+namespace d3d12_cmdlist
+
+/// Classification of the depth/stencil state installed by a graphics or mesh PSO.
+@derive(Copy, Eq, Show)
+pub enum NativeDepth {
+    Other
+    Unused
+    TestOnly
+    Writes {
+        depth: bool
+        stencil: bool
+    }
+}
+
+priv fn stencil_face_writes(f: port_metal4.StencilDesc) -> bool {
+    (f.write_mask & 0xFFu32) != 0u32
+        && (f.stencil_fail_op != port_metal4.STENCIL_OP_KEEP
+            || f.depth_fail_op != port_metal4.STENCIL_OP_KEEP
+            || f.depth_stencil_pass_op != port_metal4.STENCIL_OP_KEEP)
+}
+
+/// Classify depth/stencil usage for a pipeline declaring `dsv_format` and `ds`.
+pub fn classify_native_depth(
+    dsv_format: u32,
+    ds: port_metal4.DepthStencilDesc,
+) -> NativeDepth {
+    if dsv_format == 0u32 {
+        return .Other
+    }
+    let front_on = ds.has_front_stencil != 0u32
+    let back_on = ds.has_back_stencil != 0u32
+    let stencil_write = (front_on && stencil_face_writes(ds.front))
+        || (back_on && stencil_face_writes(ds.back))
+    let depth_write = ds.depth_write_enable != 0u32
+    if depth_write || stencil_write {
+        return .Writes { depth: depth_write, stencil: stencil_write }
+    }
+    if !front_on && !back_on && ds.depth_compare_fn == port_metal4.COMPARE_ALWAYS {
+        return .Unused
+    }
+    if !front_on && !back_on {
+        return .TestOnly
+    }
+    .Other
+}
+
+/// Map a typeless or typed depth DXGI format to its single legal typed DSV format.
+pub fn depth_format_family(format: u32) -> Option<u32> {
+    match format {
+        19u32 | 20u32 => .Some(20u32)
+        39u32 | 40u32 => .Some(40u32)
+        44u32 | 45u32 => .Some(45u32)
+        53u32 | 55u32 => .Some(55u32)
+        _ => .None
+    }
+}
+
+/// Check whether `v` referencing `res` is compatible with a pipeline declaring
+/// `pipeline_format` and `samples`. Returns `.None` on match or `.Some(reason)`.
+pub fn check_depth_view_compat(
+    v: d3d12_resources.TargetView,
+    res: d3d12_resources.Resource,
+    pipeline_format: u32,
+    samples: u32,
+) -> Option<str> {
+    if !v.is_dsv() {
+        return .Some("descriptor is not a DSV")
+    }
+    let desc = res.desc()
+    if (desc.flags & d3d12_types.RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0u32 {
+        return .Some("resource lacks ALLOW_DEPTH_STENCIL")
+    }
+    if depth_format_family(desc.format) != .Some(pipeline_format) {
+        return .Some("pipeline DSV format differs from resource family")
+    }
+    let req_samples = std.num.max(samples, 1u32)
+    if std.num.max(desc.sample_count, 1u32) != req_samples {
+        return .Some("pipeline sample count differs from resource")
+    }
+    let expected_mtl = d3d12_types.format_info(pipeline_format).mtl
+    if v.format != res.mtl_format() || expected_mtl != res.mtl_format() {
+        return .Some("Metal depth format mismatch")
+    }
+    .None
+}
+
+/// Validate a bound DSV when the active pipeline's depth state is `NativeDepth.Unused`
+/// and the backing resource is placed. Returns `CmdError.InvalidCall` with a
+/// detailed diagnostic (distinct from a shader lookup failure) on mismatch.
+pub fn validate_inactive_dsv(
+    dev: d3d12_resources.D3d12Device,
+    dsv_opt: Option<d3d12_resources.TargetView>,
+    pso_kind: str,
+    pso_raw: u64,
+    cache_key: shader_types.Hash128,
+    pipeline_format: u32,
+    ds_desc: port_metal4.DepthStencilDesc,
+    samples: u32,
+) fails { CmdError } {
+    let .Some(v) = dsv_opt else { return }
+    if v.is_null() {
+        return
+    }
+    if classify_native_depth(pipeline_format, ds_desc) != .Unused {
+        return
+    }
+    let res = try { dev.get_resource(v.resource)? } catch {
+        e => fail CmdError.from_resource(e)
+    }
+    let .Some(heap_id) = res.placed_heap() else { return }
+    if check_depth_view_compat(v, res, pipeline_format, samples) is .Some(reason) {
+        let desc = res.desc()
+        let lo = res.placed_offset()
+        let hi = lo + res.allocated_bytes()
+        fail .InvalidCall {
+            message: "invalid inactive depth/stencil view for native pipeline ($reason) pso=$pso_kind:$pso_raw key=${cache_key.to_hex()} pipeline_format=$pipeline_format samples=$samples draw_dsv=${std.text.show(v)} resource=${v.resource.to_raw()} desc_format=${desc.format} desc_samples=${desc.sample_count} desc_flags=${desc.flags} metal_format=${res.mtl_format()} heap=${heap_id.to_raw()} span=$lo..$hi rejected_draw_actions=none (shader_lookup=ok)"
+        }
+    }
+}

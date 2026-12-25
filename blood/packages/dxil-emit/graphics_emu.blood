@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Emulated pre-raster SM 6.x DXIL vertex stage (`pf_geometry_object_v3` /
+/// `pf_tess_vertex_v2`) emission reusing `dxil_stages` register-payload ABI.
+namespace dxil_emit
+
+priv fn mask_start_col_u32(mask: u32) -> u32 {
+    if mask == 0u32 {
+        return 0u32
+    }
+    for c in 0u32..4u32 {
+        if (mask & (1u32 << c)) != 0u32 {
+            return c
+        }
+    }
+    0u32
+}
+
+priv fn emit_emulated_vertex_stage(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    _g: dxil_parse.GraphicsInterface,
+    plan: dxil_bind.BindingPlan,
+    hints: dxil_bind.OptHints,
+    cfg: dxil_bind.StageEmitConfig,
+    mut st: EmitState,
+    entry_name: str,
+) fails { EmitError } {
+    st.emulated_vs = true
+    let lut_scope = "v_$entry_name"
+    emit_constant_declarations(mut out, shader, plan, lut_scope)?
+    out.push_str(dxil_stages.TESS_REGISTER_MSL)
+    out.push_str(dxil_stages.GS_VERTEX_FETCH_FN_MSL)
+
+    let body_buf = std.bytes.Bytes.with_capacity(2048u64)
+    body_buf.push_str("  (void)root; (void)pf_resources; (void)pf_samplers; (void)ia;\n")
+    body_buf.push_str("  (void)pf_vertex; (void)pf_instance; (void)pf_base_vertex; (void)pf_base_instance;\n")
+    body_buf.push_str("  PFRegisters pf_out = {};\n")
+    let _ = emit_common_body(mut body_buf, shader, plan, hints, cfg, mut st, "return pf_out;", lut_scope)?
+
+    out.push_str("static inline PFRegisters pf_run_vertex(constant uint* root, constant ulong* pf_resources, constant ulong* pf_samplers, constant PFVertexInputs& ia, uint pf_vertex, uint pf_instance, uint pf_base_vertex, uint pf_base_instance) {\n")
+    out.push_bytes(body_buf.view_of())
+    out.push_str("}\n")
+
+    let is_tess = cfg.input_topology == .Some(.Patch)
+        || plan.config.input_topology == .Some(.Patch)
+        || entry_name == dxil_stages.TESS_VERTEX_ENTRY
+    if is_tess {
+        out.push_str("\nextern \"C\" [[visible]] PFRegisters $entry_name(constant uint* root, constant ulong* pf_resources, constant ulong* pf_samplers, constant PFVertexInputs& ia, uint vertexID, uint instanceID, uint base, uint first) {\n")
+        out.push_str("  return pf_run_vertex(root, pf_resources, pf_samplers, ia, vertexID, instanceID, base, first);\n")
+        out.push_str("}\n")
+    } else {
+        let wrap = try { dxil_stages.emit_emulated_gs_object_wrapper(entry_name)? } catch {
+            e => fail emit_err_from_stage(e)
+        }
+        out.push_str("\n")
+        out.push_str(wrap)
+    }
+}
+
+priv fn emit_emulated_vs_intrinsic(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    g: dxil_parse.GraphicsInterface,
+    inst: dxil_parse.Inst,
+    op: u32,
+) fails { EmitError } {
+    let a = inst.args
+    if op == 4u32 {
+        let (idx, col) = find_sig_field(g, shader, a, true)?
+        let f = g.inputs[idx]
+        match f.semantic {
+            .Attribute(_) => {
+                if f.register >= 32u32 {
+                    fail .Unsupported("vertex attribute register ${f.register} exceeds 31")
+                }
+                let lane = mask_start_col_u32(f.mask) + col
+                if lane >= 4u32 {
+                    fail .Invalid("vertex input column $col outside ${f.name}${f.index}")
+                }
+                let raw = "pf_fetch(ia, ${f.register}u, pf_vertex + pf_base_vertex, pf_instance, pf_base_instance)[${lane}u]"
+                let expr = if f.component == .Float { "as_type<float>($raw)" } else { raw }
+                emit_assign(mut out, inst, expr)?
+            }
+            .VertexId => emit_assign(mut out, inst, "pf_vertex")?
+            .InstanceId => emit_assign(mut out, inst, "pf_instance")?
+            _ => fail .Unsupported("unsupported emulated vertex input semantic ${f.name}${f.index}")
+        }
+        return
+    }
+    if op == 5u32 {
+        let (idx, col) = find_sig_field(g, shader, a, false)?
+        let f = g.outputs[idx]
+        if f.register >= 32u32 {
+            fail .Unsupported("vertex output register ${f.register} exceeds 31")
+        }
+        let lane = mask_start_col_u32(f.mask) + col
+        if lane >= 4u32 {
+            fail .Invalid("vertex output column $col outside ${f.name}${f.index}")
+        }
+        let rhs = value_str(shader, a[3])?
+        let bits = if f.component == .Float { "as_type<uint>($rhs)" } else { rhs }
+        out.push_str("  pf_out.row[${f.register}u][${lane}u] = $bits;\n")
+        return
+    }
+    fail .Unsupported("unsupported emulated vertex intrinsic $op")
+}

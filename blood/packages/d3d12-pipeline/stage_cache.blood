@@ -32,6 +32,8 @@ pub struct StageCache {
     priv fallback_dir: Option<str>
     priv compiler_version_tag: str
     priv configured_concurrency: Option<u64>
+    priv cache_only: bool
+    priv cache_only_override: Option<bool>
     pub hits: u64
     pub misses: u64
     pub disk_hits: u64
@@ -60,6 +62,8 @@ pub fn StageCache.new() -> StageCache {
         fallback_dir: .None
         compiler_version_tag: ""
         configured_concurrency: .None
+        cache_only: false
+        cache_only_override: .None
         hits: 0u64
         misses: 0u64
         disk_hits: 0u64
@@ -149,6 +153,19 @@ pub fn StageCache.set_compiler_version_tag(mut c: StageCache, tag: str) {
 /// Return the explicit compiler/SDK version tag configured on `c`.
 pub fn StageCache.compiler_version_tag(c: StageCache) -> str {
     c.compiler_version_tag.clone()
+}
+
+/// Enable or disable per-instance `cache-only` miss rejection on `c`.
+/// When enabled, cache misses fail with `PipelineError.Unavailable` instead of
+/// invoking `MTL4Compiler`.
+pub fn StageCache.set_cache_only(mut c: StageCache, enabled: bool) {
+    c.cache_only = enabled
+    c.cache_only_override = .Some(enabled)
+}
+
+/// Return `true` when `c` rejects cache misses instead of compiling.
+pub fn StageCache.is_cache_only(c: StageCache) -> bool {
+    c.cache_only
 }
 
 /// Number of currently cached compiled stages.
@@ -400,6 +417,9 @@ pub fn StageCache.get_or_compile_metallib(
     if c.lookup_disk_metallib(key) is .Some(hit) {
         return (move hit, true)
     }
+    if c.cache_only {
+        fail .Unavailable { message: "stage metallib cache miss in cache-only mode" }
+    }
     let compiled = compile_fn()?
     if c.rw_dir is .Some(rw) {
         write_stage_metallib_atomic(rw, key, compiled.view_of())?
@@ -462,6 +482,9 @@ pub fn ensure_pso_disk_cache(
             metal_core.pipeline.set_global_stage_cache_dirs(rw_stage, fb_stage)
         }
     }
+    if is_cache_only_from_env() {
+        set_cache_only(true)
+    }
     cache
 }
 
@@ -480,6 +503,9 @@ pub fn apply_global_stage_cache_config(
         if metal_core.pipeline.global_compile_concurrency() is .Some(n) {
             c.set_compile_concurrency(n)
         }
+    }
+    if c.cache_only_override.is_none() {
+        c.cache_only = is_cache_only()
     }
 }
 
@@ -807,6 +833,33 @@ priv fn finish_lowered_stage(
     }
 }
 
+priv fn stage_cache_is_cache_only(
+    stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+) -> bool {
+    std.sync.Shared.with_mutex(stage_cache) { mut c => c.cache_only }
+}
+
+priv fn run_with_cache_only_guard<R>(
+    cache_only: bool,
+    f: () -> R from { f } fails E,
+) -> R needs { port_guest_mem.GuestMemSys } fails E {
+    if cache_only {
+        metal_core.pipeline.run_archive_only(f)?
+    } else {
+        f()?
+    }
+}
+
+priv fn require_not_cache_only_stage(
+    cache_only: bool,
+    label: str,
+    entry: str,
+) fails { PipelineError } {
+    if cache_only {
+        fail .Unavailable { message: "shader cache miss in cache-only mode: $label ($entry)" }
+    }
+}
+
 /// Run a Metal compile through `stage_cache`'s bounded `CompileLimiter` (unless
 /// `bypass_limiter` is `true` for a warm PSO memory/archive hit) and transient
 /// `XPC_ERROR_CONNECTION_INTERRUPTED` retry gate.
@@ -815,6 +868,9 @@ priv fn with_stage_compile_gate_ex<R>(
     bypass_limiter: bool,
     f: () -> Result<R, PipelineError> from { f },
 ) -> R needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    if stage_cache_is_cache_only(stage_cache) {
+        fail .Unavailable { message: "pipeline cache miss in cache-only mode" }
+    }
     let coord_opt = get_stage_coord(stage_cache)
     let .Some(coord) = coord_opt else {
         return f()?
@@ -855,8 +911,8 @@ priv fn finish_lowered_stage_cached(
     match move lowered {
         .Cached(cs) => (move cs, .None)
         .ReadyMsl { key, source, entry, producer_tag, reflection, dxbc_translation, dxbc_decl_threadgroup, dxil_numthreads, math_mode } => {
-            let (rw_dir, fb_dir, ver_tag) = std.sync.Shared.with_mutex(stage_cache) { mut c =>
-                (c.rw_dir.clone(), c.fallback_dir.clone(), c.compiler_version_tag.clone())
+            let (rw_dir, fb_dir, ver_tag, cache_only) = std.sync.Shared.with_mutex(stage_cache) { mut c =>
+                (c.rw_dir.clone(), c.fallback_dir.clone(), c.compiler_version_tag.clone(), c.cache_only)
             }
             let lib_opt: Option<port_metal4.Library> = if rw_dir.is_some() || fb_dir.is_some() {
                 let sdk = if ver_tag.is_empty() {
@@ -882,11 +938,14 @@ priv fn finish_lowered_stage_cached(
             }
             let lib = match lib_opt {
                 .Some(l) => l
-                .None => with_stage_compile_gate_ex(stage_cache, bypass_limiter) {
-                    try compile_msl_library(
-                        compiler, label, source, compile_opts.lang_version, math_mode, compile_opts.round_to_zero,
-                    )
-                }?
+                .None => {
+                    require_not_cache_only_stage(cache_only, label, entry)?
+                    with_stage_compile_gate_ex(stage_cache, bypass_limiter) {
+                        try compile_msl_library(
+                            compiler, label, source, compile_opts.lang_version, math_mode, compile_opts.round_to_zero,
+                        )
+                    }?
+                }
             }
             let cs = CompiledStage {
                 lib

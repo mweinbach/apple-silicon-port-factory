@@ -438,6 +438,9 @@ pub struct ResourceData {
     pub d12_desc: d3d12_types.ResourceDesc
     pub footprints: Vec<d3d12_types.SubresourceLayout>
     pub mapped: Vec<MappedSubState>
+    pub so_cursor_res: d3d12_resources.ResourceId = d3d12_resources.ResourceId.null()
+    pub so_cursor_cpu: u32 = 0u32
+    pub so_cursor_dirty: bool = false
 }
 
 pub fn ResourceKindData.misc_flags(k: ResourceKindData) -> u32 {
@@ -501,6 +504,7 @@ pub struct ShaderData {
     pub counts: StageCounts
     pub needs_compat_filter: bool = false
     pub bindings: Vec<native_dxbc.Binding> = []
+    pub stream_output: Option<d3d12_pipeline.StreamOutputLayout> = .None
 }
 
 pub struct InputLayoutData {
@@ -988,6 +992,7 @@ priv fn collect_context_bindings(old: ContextBindings, mut queue: Vec<u64>) {
     if old.blend_va != 0u64 { queue.push(old.blend_va) }
     if old.depth_stencil_va != 0u64 { queue.push(old.depth_stencil_va) }
     if old.predication_va != 0u64 { queue.push(old.predication_va) }
+    for i in 0u64..old.so_targets.len() { if old.so_targets[i] != 0u64 { queue.push(old.so_targets[i]) } }
 }
 
 priv fn detach_context_bindings(mut st: D3d11State, mut queue: Vec<u64>) {
@@ -1061,6 +1066,9 @@ priv fn com_finalize_entry(
             }
             if r.staging_id is .Some(sid) {
                 st.retire_resource(sid)
+            }
+            if !r.so_cursor_res.is_null() {
+                st.retire_resource(r.so_cursor_res)
             }
         }
         .Srv(v) => {

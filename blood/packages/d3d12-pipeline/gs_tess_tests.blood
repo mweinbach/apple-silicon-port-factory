@@ -253,25 +253,26 @@ test "gs and tess validation rejects 257 verts uav and dxil or msl" {
         let comp = try { port_metal4.Compiler.new(dev)? } catch { e => fail err_from_metal(e) }
         defer port_metal4.release(comp.handle())
 
-        // SM 6.x DXIL VS+GS and VS+HS+DS stay honest NotImplemented.
+        // SM 6.x DXIL VS+GS and VS+HS+DS are now routed through native DXIL lowering,
+        // so truncated `fake_dxil` fails parsing/lowering rather than NotImplemented.
         let fake_dxil: Vec<u8> = [0x44u8, 0x58u8, 0x42u8, 0x43u8]
         let g_dxil = GraphicsPipelineDesc {
             vs: .Dxil { bytes: fake_dxil.clone() }
             gs: .Some(.Dxbc { bytes: ok_bc.clone() })
         }
-        assert (try GraphicsPipeline.create(dev, comp, g_dxil)) is .Err(.NotImplemented { .. })
+        assert (try GraphicsPipeline.create(dev, comp, g_dxil)) is .Err(.ShaderLower { .. }) | .Err(.InvalidArgument { .. })
         let t_dxil = GraphicsPipelineDesc {
             vs: .Dxil { bytes: fake_dxil.clone() }
             hs: .Some(.Dxbc { bytes: gt_hs_quad()? })
             ds: .Some(.Dxbc { bytes: gt_ds_quad()? })
             topology_type: d3d12_types.TOPO_TYPE_PATCH
         }
-        assert (try GraphicsPipeline.create(dev, comp, t_dxil)) is .Err(.NotImplemented { .. })
+        assert (try GraphicsPipeline.create(dev, comp, t_dxil)) is .Err(.ShaderLower { .. }) | .Err(.InvalidArgument { .. })
         let g_dxil_gs = GraphicsPipelineDesc {
             vs: .Dxbc { bytes: vs_bc.clone() }
             gs: .Some(.Dxil { bytes: fake_dxil })
         }
-        assert (try GraphicsPipeline.create(dev, comp, g_dxil_gs)) is .Err(.NotImplemented { .. })
+        assert (try GraphicsPipeline.create(dev, comp, g_dxil_gs)) is .Err(.ShaderLower { .. }) | .Err(.InvalidArgument { .. })
 
         // Stream output remains honest NotImplemented even with valid DXBC VS+GS.
         let g_so = GraphicsPipelineDesc {
@@ -336,5 +337,294 @@ test "live metal4 compiles dxbc gs and hs ds pipelines and clones cleanly" {
             topology_type: d3d12_types.TOPO_TYPE_POINT
         }
         assert (try GraphicsPipeline.create(dev, comp, bad_topo)) is .Err(.InvalidArgument { .. })
+    }
+}
+
+test "emulated gs uses stage cache and enforces cache_only miss rejection" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.SystemEnv, std.sys.SystemFs } {
+        let dev = open_metal_device()?
+        defer port_metal4.release(dev.handle())
+        let comp = try { port_metal4.Compiler.new(dev)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(comp.handle())
+
+        let vs_bc = gt_vs_no_svpos()?
+        let gs_bc = gt_gs_tri(3u32, false)?
+        let ps_bc = gt_ps_green()?
+        let desc = GraphicsPipelineDesc {
+            vs: .Dxbc { bytes: vs_bc.clone() }
+            gs: .Some(.Dxbc { bytes: gs_bc.clone() })
+            ps: .Some(.Dxbc { bytes: ps_bc.clone() })
+            input_elements: [gt_pos_input_elem()]
+            rtv_formats: [28u32]
+            topology_type: d3d12_types.TOPO_TYPE_TRIANGLE
+            label: "test-gs-cached"
+        }
+
+        // Empty cache in cache-only mode rejects emulated GS cleanly without compiling.
+        let sc_only = StageCache.new()
+        sc_only.set_cache_only(true)
+        let sc_only_box = std.sync.Shared.new_mutex(move sc_only)
+        defer release_temp_stage_cache(move sc_only_box)
+        match (try GraphicsPipeline.create_v2_cached(
+            dev, comp, [], port_metal4.PipelineSerializer.null(), sc_only_box, GraphicsPipelineDesc {
+                vs: .Dxbc { bytes: vs_bc.clone() }
+                gs: .Some(.Dxbc { bytes: gs_bc.clone() })
+                ps: .Some(.Dxbc { bytes: ps_bc.clone() })
+                input_elements: [gt_pos_input_elem()]
+                rtv_formats: [28u32]
+                topology_type: d3d12_types.TOPO_TYPE_TRIANGLE
+                label: "test-gs-miss"
+            },
+        )) {
+            .Err(.Unavailable { message }) => assert message.contains("cache-only")
+            _ => assert false
+        }
+
+        // Warm compile populates 3 stages (VS object, GS mesh, PS); second build hits all 3.
+        let sc_box = std.sync.Shared.new_mutex(StageCache.new())
+        defer release_temp_stage_cache(move sc_box)
+        let (p1, st1) = GraphicsPipeline.create_v2_cached(
+            dev, comp, [], port_metal4.PipelineSerializer.null(), sc_box, desc,
+        )?
+        p1.close()
+        assert st1.stage_misses == 3u32 && st1.stage_hits == 0u32
+
+        let (p2, st2) = GraphicsPipeline.create_v2_cached(
+            dev, comp, [], port_metal4.PipelineSerializer.null(), sc_box, GraphicsPipelineDesc {
+                vs: .Dxbc { bytes: vs_bc.clone() }
+                gs: .Some(.Dxbc { bytes: gs_bc.clone() })
+                ps: .Some(.Dxbc { bytes: ps_bc.clone() })
+                input_elements: [gt_pos_input_elem()]
+                rtv_formats: [28u32]
+                topology_type: d3d12_types.TOPO_TYPE_TRIANGLE
+                label: "test-gs-cached"
+            },
+        )?
+        p2.close()
+        assert st2.stage_hits == 3u32 && st2.stage_misses == 0u32
+
+        // Global cache-only flag round-trips via GLOBAL_SLOT_RECIPE_WRITER.
+        set_cache_only(true)
+        assert is_cache_only()
+        set_cache_only(false)
+        assert !is_cache_only()
+
+        // Tier-2 round-trip via prewarm_manifest_to_archive for Geometry + Graphics recipes.
+        let tmp = try { std.r#test.TempDir.with_prefix("b23_prewarm_")? } catch {
+            e => fail PipelineError.Unavailable { message: std.text.show(e) }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let man_dir = std.path.join(tmp.path(), "manifest")
+        let arc_dir = std.path.join(tmp.path(), "archive")
+        let mirror_dir = std.path.join(tmp.path(), "mirror")
+        let writer = try { metal_core.recipes.RecipeWriter.open(man_dir)? } catch {
+            e => fail err_from_core(e)
+        }
+        let rec_desc = GraphicsPipelineDesc {
+            vs: .Dxbc { bytes: vs_bc }
+            gs: .Some(.Dxbc { bytes: gs_bc })
+            ps: .Some(.Dxbc { bytes: ps_bc })
+            input_elements: [gt_pos_input_elem()]
+            rtv_formats: [28u32]
+            topology_type: d3d12_types.TOPO_TYPE_TRIANGLE
+            label: "prewarm-gs"
+        }
+        assert record_graphics_recipe(writer, rec_desc)?
+        writer.close()
+
+        let rep = prewarm_manifest_to_archive(dev, man_dir, PrewarmOptions {
+            archive_dir: .Some(arc_dir.clone())
+            mirror_manifest_dir: .Some(mirror_dir)
+            jobs: 1u64
+        })?
+        assert rep.failed == 0u64
+        assert rep.compiled == 1u64
+        assert rep.mirrored_recipes == 1u64
+        assert rep.archive_path.is_some()
+
+        // Second prewarm skips already-indexed archive entry.
+        let rep2 = prewarm_manifest_to_archive(dev, man_dir, PrewarmOptions {
+            archive_dir: .Some(arc_dir)
+            jobs: 1u64
+        })?
+        assert rep2.failed == 0u64 && rep2.compiled == 0u64 && rep2.cache_hits == 1u64
+    }
+}
+
+test "live metal4 compiles dxil sm6 gs and tessellation fixtures" {
+    provide { port_metal4.Metal4Ffi, std.sys.SystemFs } {
+        let dev = open_metal_device()?
+        defer port_metal4.release(dev.handle())
+        let comp = try { port_metal4.Compiler.new(dev)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(comp.handle())
+
+        let root = ".."
+        let gs_dir = std.path.join(root, "crates/dxil-metal/tests/fixtures/geometry")
+        let fx_dir = std.path.join(root, "crates/d3d12-metal/tests/fixtures")
+        let vs_gs = try { std.sys.Fs.read(std.path.join(gs_dir, "VS.dxil"))? } catch {
+            e => fail PipelineError.Unavailable { message: std.text.show(e) }
+        }
+        let gs_tri = try { std.sys.Fs.read(std.path.join(gs_dir, "Triangles.dxil"))? } catch {
+            e => fail PipelineError.Unavailable { message: std.text.show(e) }
+        }
+        let ps_col = try { std.sys.Fs.read(std.path.join(gs_dir, "Color.dxil"))? } catch {
+            e => fail PipelineError.Unavailable { message: std.text.show(e) }
+        }
+        let gs_inputs: Vec<shader_types.InputElement> = [
+            shader_types.InputElement {
+                semantic_name: "POSITION"
+                semantic_index: 0u32
+                format: 16u32
+                input_slot: 0u32
+                aligned_byte_offset: 0u32
+                input_slot_class: 0u32
+                instance_data_step_rate: 0u32
+            },
+            shader_types.InputElement {
+                semantic_name: "TAG"
+                semantic_index: 0u32
+                format: 42u32
+                input_slot: 0u32
+                aligned_byte_offset: 8u32
+                input_slot_class: 0u32
+                instance_data_step_rate: 0u32
+            },
+            shader_types.InputElement {
+                semantic_name: "SHIFT"
+                semantic_index: 0u32
+                format: 16u32
+                input_slot: 0u32
+                aligned_byte_offset: 12u32
+                input_slot_class: 0u32
+                instance_data_step_rate: 0u32
+            },
+        ]
+        // DXBC-wrapped SM 6.x DXIL blobs must classify as .Dxil in prewarm_manifest_to_archive.
+        assert shader_source_from_blob(vs_gs.clone()) is .Dxil { .. }
+        assert shader_source_from_blob(gs_tri.clone()) is .Dxil { .. }
+        assert shader_source_from_blob(gt_ps_green()?) is .Dxbc { .. }
+        let gs_pso = try {
+            GraphicsPipeline.create(dev, comp, GraphicsPipelineDesc {
+                vs: .Dxil { bytes: move vs_gs }
+                gs: .Some(.Dxil { bytes: move gs_tri })
+                ps: .Some(.Dxil { bytes: move ps_col })
+                input_elements: gs_inputs
+                rtv_formats: [28u32]
+                topology_type: d3d12_types.TOPO_TYPE_TRIANGLE
+                label: "test-dxil-gs"
+            })?
+        } catch {
+            e => {
+                std.r#test.fail_msg("dxil gs failed: ${e.message()}")
+                return
+            }
+        }
+        assert gs_pso.is_emulated()
+        gs_pso.close()
+
+        let tv_tri = try { std.sys.Fs.read(std.path.join(fx_dir, "tess_tri.vs.dxil"))? } catch {
+            e => fail PipelineError.Unavailable { message: std.text.show(e) }
+        }
+        let th_tri = try { std.sys.Fs.read(std.path.join(fx_dir, "tess_tri.hs.dxil"))? } catch {
+            e => fail PipelineError.Unavailable { message: std.text.show(e) }
+        }
+        let td_tri = try { std.sys.Fs.read(std.path.join(fx_dir, "tess_tri.ds.dxil"))? } catch {
+            e => fail PipelineError.Unavailable { message: std.text.show(e) }
+        }
+        let tg_swiz = try { std.sys.Fs.read(std.path.join(fx_dir, "tess_swizzle.gs.dxil"))? } catch {
+            e => fail PipelineError.Unavailable { message: std.text.show(e) }
+        }
+        let tp_col = try { std.sys.Fs.read(std.path.join(fx_dir, "tess_color.ps.dxil"))? } catch {
+            e => fail PipelineError.Unavailable { message: std.text.show(e) }
+        }
+        let tess_inputs: Vec<shader_types.InputElement> = [
+            shader_types.InputElement {
+                semantic_name: "POSITION"
+                semantic_index: 0u32
+                format: 2u32
+                input_slot: 0u32
+                aligned_byte_offset: 0u32
+                input_slot_class: 0u32
+                instance_data_step_rate: 0u32
+            },
+            shader_types.InputElement {
+                semantic_name: "COLOR"
+                semantic_index: 0u32
+                format: 2u32
+                input_slot: 0u32
+                aligned_byte_offset: 16u32
+                input_slot_class: 0u32
+                instance_data_step_rate: 0u32
+            },
+        ]
+        let tri_pso = try {
+            GraphicsPipeline.create(dev, comp, GraphicsPipelineDesc {
+                vs: .Dxil { bytes: tv_tri.clone() }
+                hs: .Some(.Dxil { bytes: th_tri.clone() })
+                ds: .Some(.Dxil { bytes: td_tri.clone() })
+                ps: .Some(.Dxil { bytes: tp_col.clone() })
+                input_elements: tess_inputs.clone()
+                rtv_formats: [28u32]
+                topology_type: d3d12_types.TOPO_TYPE_PATCH
+                label: "test-dxil-tess-tri"
+            })?
+        } catch {
+            e => {
+                std.r#test.fail_msg("dxil tess-tri failed: ${e.message()}")
+                return
+            }
+        }
+        assert tri_pso.is_emulated()
+        tri_pso.close()
+
+        let tri_gs_pso = try {
+            GraphicsPipeline.create(dev, comp, GraphicsPipelineDesc {
+                vs: .Dxil { bytes: move tv_tri }
+                hs: .Some(.Dxil { bytes: move th_tri })
+                ds: .Some(.Dxil { bytes: move td_tri })
+                gs: .Some(.Dxil { bytes: move tg_swiz })
+                ps: .Some(.Dxil { bytes: tp_col.clone() })
+                input_elements: tess_inputs.clone()
+                rtv_formats: [28u32]
+                topology_type: d3d12_types.TOPO_TYPE_PATCH
+                label: "test-dxil-tess-tri-gs"
+            })?
+        } catch {
+            e => {
+                std.r#test.fail_msg("dxil tess-tri-gs failed: ${e.message()}")
+                return
+            }
+        }
+        assert tri_gs_pso.tess_draw_info() is .Some(ti) && ti.has_gs
+        tri_gs_pso.close()
+
+        let tv_quad = try { std.sys.Fs.read(std.path.join(fx_dir, "tess_quad.vs.dxil"))? } catch {
+            e => fail PipelineError.Unavailable { message: std.text.show(e) }
+        }
+        let th_quad = try { std.sys.Fs.read(std.path.join(fx_dir, "tess_quad.hs.dxil"))? } catch {
+            e => fail PipelineError.Unavailable { message: std.text.show(e) }
+        }
+        let td_quad = try { std.sys.Fs.read(std.path.join(fx_dir, "tess_quad.ds.dxil"))? } catch {
+            e => fail PipelineError.Unavailable { message: std.text.show(e) }
+        }
+        let quad_pso = try {
+            GraphicsPipeline.create(dev, comp, GraphicsPipelineDesc {
+                vs: .Dxil { bytes: move tv_quad }
+                hs: .Some(.Dxil { bytes: move th_quad })
+                ds: .Some(.Dxil { bytes: move td_quad })
+                ps: .Some(.Dxil { bytes: move tp_col })
+                input_elements: tess_inputs
+                rtv_formats: [28u32]
+                topology_type: d3d12_types.TOPO_TYPE_PATCH
+                label: "test-dxil-tess-quad"
+            })?
+        } catch {
+            e => {
+                std.r#test.fail_msg("dxil tess-quad failed: ${e.message()}")
+                return
+            }
+        }
+        assert quad_pso.is_emulated()
+        quad_pso.close()
     }
 }

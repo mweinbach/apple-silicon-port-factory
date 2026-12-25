@@ -1,0 +1,476 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Offline `--prewarm-shaders` backend compiling portable `PsoManifest`
+/// (`records.p2m` + `blobs/`) entries through live `MTL4Compiler` into a
+/// persistent Tier-2 `MTL4Archive` directory, with optional `RecipeWriter`
+/// mirroring and prewarm-ledger stamping.
+namespace d3d12_pipeline
+
+priv const MAX_PREWARM_RECORDS_BYTES: u64 = 256u64 << 20
+priv const MAX_PREWARM_BLOB_BYTES: u64 = 128u64 << 20
+
+/// Options controlling `prewarm_manifest_to_archive`.
+pub struct PrewarmOptions {
+    /// Target Tier-2 `MTL4Archive` root directory. When `.None`, resolves from
+    /// `metal_core.pipeline.config_from_env().dir` (failing if unset/disabled).
+    pub archive_dir: Option<str> = .None
+    /// Optional Tier-1 `.metallib` stage-cache read-write directory.
+    /// Defaults to `<device_archive_dir>/stage-metallib` when `.None`.
+    pub stage_cache_dir: Option<str> = .None
+    /// Optional read-only fallback cache root directory.
+    pub fallback_dir: Option<str> = .None
+    /// Maximum concurrent cold Metal compiles (`0` = unlimited, `1` = serial).
+    pub jobs: u64 = 1u64
+    /// Optional output directory to mirror compiled records and blobs into via
+    /// `metal_core.recipes.RecipeWriter`.
+    pub mirror_manifest_dir: Option<str> = .None
+    /// When `true`, skip entries whose PSO cache key is already indexed on disk.
+    pub skip_existing: bool = true
+    /// When `true`, stamp the manifest digest into `prewarmed_manifests.txt`
+    /// when `failed == 0`.
+    pub mark_prewarmed: bool = true
+    /// Shader compilation options applied to every compiled recipe.
+    pub compile_opts: ShaderCompileOptions = ShaderCompileOptions {}
+}
+
+/// Summary returned by `prewarm_manifest_to_archive`.
+@derive(Eq, Show)
+pub struct PrewarmReport {
+    pub manifest_dir: str
+    pub archive_dir: str
+    pub archive_path: Option<str>
+    pub total_entries: u64
+    pub unique_entries: u64
+    pub compiled: u64
+    pub cache_hits: u64
+    pub skipped: u64
+    pub failed: u64
+    pub mirrored_recipes: u64
+    pub clean_tail: bool
+    pub errors: Vec<str>
+}
+
+priv fn blend_from_portable(b: pso_manifest.PortableBlendDesc) -> BlendDesc {
+    let rts: [RenderTargetBlendDesc; 8] = [RenderTargetBlendDesc {}; 8]
+    for i in 0u64..8u64 {
+        let rt = b.render_target[i]
+        rts[i] = RenderTargetBlendDesc {
+            blend_enable: rt.blend_enable
+            logic_op_enable: rt.logic_op_enable
+            src_blend: rt.src_blend
+            dest_blend: rt.dest_blend
+            blend_op: rt.blend_op
+            src_blend_alpha: rt.src_blend_alpha
+            dest_blend_alpha: rt.dest_blend_alpha
+            blend_op_alpha: rt.blend_op_alpha
+            logic_op: rt.logic_op
+            render_target_write_mask: rt.render_target_write_mask
+        }
+    }
+    BlendDesc {
+        alpha_to_coverage_enable: b.alpha_to_coverage_enable
+        independent_blend_enable: b.independent_blend_enable
+        render_target: rts
+    }
+}
+
+priv fn shader_source_from_blob(move bytes: Vec<u8>) -> ShaderSource {
+    if bytes.len() >= 4u64
+        && bytes[0] == 0x42u8
+        && bytes[1] == 0x43u8
+        && bytes[2] == 0xC0u8
+        && bytes[3] == 0xDEu8
+    {
+        return .Dxil { bytes: move bytes }
+    }
+    match (try dxbc_core.Container.parse(bytes.view_of())) {
+        .Ok(c) => {
+            let has_legacy = c.shdr().is_some() || c.shex().is_some()
+            if !has_legacy && c.dxil().is_some() {
+                .Dxil { bytes: move bytes }
+            } else {
+                .Dxbc { bytes: move bytes }
+            }
+        }
+        .Err(_) => .Dxbc { bytes: move bytes }
+    }
+}
+
+priv fn load_manifest_blob(
+    manifest_dir: str,
+    hash: shader_types.Hash128,
+) -> Vec<u8> needs { std.sys.Fs } fails { PipelineError } {
+    if hash.is_zero() {
+        fail .InvalidArgument { message: "manifest recipe references zero shader blob hash" }
+    }
+    let bp = pso_manifest.blob_path(manifest_dir, hash)
+    let raw = try { std.sys.Fs.read_regular_bounded_nofollow(bp, MAX_PREWARM_BLOB_BYTES)? } catch {
+        e => fail .Unavailable { message: "missing manifest blob ${hash.to_hex()}: ${std.text.show(e)}" }
+    }
+    let got = shader_types.hash128(raw.view_of())
+    if got != hash {
+        fail .InvalidArgument {
+            message: "manifest blob hash mismatch for ${hash.to_hex()} (got ${got.to_hex()})"
+        }
+    }
+    std.bytes.Bytes.into_vec(move raw)
+}
+
+priv fn load_optional_root_sig(
+    manifest_dir: str,
+    rs_hash: shader_types.Hash128,
+) -> Option<dxbc_core.RootSignatureDesc> needs { std.sys.Fs } fails { PipelineError } {
+    if rs_hash.is_zero() {
+        return .None
+    }
+    let bp = pso_manifest.blob_path(manifest_dir, rs_hash)
+    if (try std.sys.Fs.lstat(bp)).is_err() {
+        return .None
+    }
+    let raw = load_manifest_blob(manifest_dir, rs_hash)?
+    let rs = try { dxbc_core.RootSignatureDesc.from_rts0(raw.view_of())? } catch {
+        e => fail err_from_dxbc(e)
+    }
+    .Some(move rs)
+}
+
+priv fn resolve_manifest_paths(
+    manifest_path: str,
+) -> (str, str) needs { std.sys.Fs } fails { PipelineError } {
+    let trimmed = manifest_path.trim()
+    if trimmed.is_empty() {
+        fail .InvalidArgument { message: "manifest_path is empty" }
+    }
+    let st = try { std.sys.Fs.lstat(trimmed)? } catch {
+        e => fail .Unavailable { message: "cannot stat manifest '$trimmed': ${std.text.show(e)}" }
+    }
+    if st.kind == .Dir {
+        (trimmed, std.path.join(trimmed, pso_manifest.RECORDS_FILE))
+    } else {
+        let dir = (try std.path.parent(trimmed)).ok() ?? "."
+        (dir, trimmed)
+    }
+}
+
+@derive(Copy)
+priv enum PrewarmItemOutcome {
+    Compiled
+    CacheHit
+    Skipped
+}
+
+priv fn prewarm_one_recipe(
+    dev: port_metal4.Device,
+    cache: metal_core.pipeline.PipelineCache,
+    stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+    manifest_dir: str,
+    entry: pso_manifest.PsoManifestEntry,
+    opts: PrewarmOptions,
+    mirror: Option<metal_core.recipes.RecipeWriter>,
+    mut mirrored: u64,
+) -> PrewarmItemOutcome needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Fs } fails { PipelineError } {
+    let hex = entry.key.to_hex()
+    match entry.recipe {
+        .Compute { rs_hash, cs_hash, pin_tg, .. } => {
+            let cs = load_manifest_blob(manifest_dir, cs_hash)?
+            let rs = load_optional_root_sig(manifest_dir, rs_hash)?
+            let desc = ComputePipelineDesc {
+                shader: shader_source_from_blob(move cs)
+                root_signature: rs
+                root_sig_hash: rs_hash
+                pin_threadgroup_size: pin_tg
+                compile_opts: opts.compile_opts
+                label: "prewarm-cs-$hex"
+            }
+            if opts.skip_existing && cache.has_indexed_compute_key(desc.cache_key()) {
+                return .CacheHit
+            }
+            if mirror is .Some(w) {
+                if record_compute_recipe(w, desc)? { mirrored += 1u64 }
+            }
+            let (pso, st) = ComputePipeline.create_with_disk_cache(dev, cache, stage_cache, desc)?
+            pso.close()
+            if st.archive_hit { .CacheHit } else { .Compiled }
+        }
+        .Graphics { rs_hash, vs_hash, ps_hash, blend, sample_mask, input_layout, strip_cut, topology_type, rtv_formats, dsv_format, sample_count, with_icb, pso_opt_v2, .. } => {
+            let vs = load_manifest_blob(manifest_dir, vs_hash)?
+            let ps: Option<ShaderSource> = match ps_hash {
+                .Some(h) => .Some(shader_source_from_blob(load_manifest_blob(manifest_dir, h)?))
+                .None => .None
+            }
+            let rs = load_optional_root_sig(manifest_dir, rs_hash)?
+            let desc = GraphicsPipelineDesc {
+                vs: shader_source_from_blob(move vs)
+                ps
+                root_signature: rs
+                root_sig_hash: rs_hash
+                blend: blend_from_portable(blend)
+                sample_mask
+                input_elements: input_layout.clone()
+                strip_cut_value: strip_cut
+                topology_type
+                rtv_formats: rtv_formats.clone()
+                dsv_format
+                sample_count: std.num.max(sample_count, 1u32)
+                support_icb: with_icb
+                pso_opt_v2
+                compile_opts: opts.compile_opts
+                label: "prewarm-gfx-$hex"
+            }
+            if opts.skip_existing && cache.has_indexed_render_key(desc.cache_key()) {
+                return .CacheHit
+            }
+            if mirror is .Some(w) {
+                if record_graphics_recipe(w, desc)? { mirrored += 1u64 }
+            }
+            let (pso, st) = GraphicsPipeline.create_with_disk_cache(dev, cache, stage_cache, .None, desc)?
+            pso.close()
+            if st.archive_hit { .CacheHit } else { .Compiled }
+        }
+        .Geometry { rs_hash, vs_hash, gs_hash, ps_hash, blend, sample_mask, input_layout, strip_cut, topology_type, rtv_formats, dsv_format, sample_count, pso_opt_v2, .. } => {
+            let vs = load_manifest_blob(manifest_dir, vs_hash)?
+            let gs = load_manifest_blob(manifest_dir, gs_hash)?
+            let ps: Option<ShaderSource> = match ps_hash {
+                .Some(h) => .Some(shader_source_from_blob(load_manifest_blob(manifest_dir, h)?))
+                .None => .None
+            }
+            let rs = load_optional_root_sig(manifest_dir, rs_hash)?
+            let desc = GraphicsPipelineDesc {
+                vs: shader_source_from_blob(move vs)
+                gs: .Some(shader_source_from_blob(move gs))
+                ps
+                root_signature: rs
+                root_sig_hash: rs_hash
+                blend: blend_from_portable(blend)
+                sample_mask
+                input_elements: input_layout.clone()
+                strip_cut_value: strip_cut
+                topology_type
+                rtv_formats: rtv_formats.clone()
+                dsv_format
+                sample_count: std.num.max(sample_count, 1u32)
+                pso_opt_v2
+                compile_opts: opts.compile_opts
+                label: "prewarm-gs-$hex"
+            }
+            if opts.skip_existing && cache.has_indexed_render_key(desc.cache_key()) {
+                return .CacheHit
+            }
+            if mirror is .Some(w) {
+                if record_graphics_recipe(w, desc)? { mirrored += 1u64 }
+            }
+            let (pso, st) = GraphicsPipeline.create_with_disk_cache(dev, cache, stage_cache, .None, desc)?
+            pso.close()
+            if st.archive_hit { .CacheHit } else { .Compiled }
+        }
+        .Tessellation { rs_hash, vs_hash, hs_hash, ds_hash, gs_hash, ps_hash, blend, sample_mask, input_layout, strip_cut, topology_type, rtv_formats, dsv_format, sample_count, pso_opt_v2, .. } => {
+            let vs = load_manifest_blob(manifest_dir, vs_hash)?
+            let hs = load_manifest_blob(manifest_dir, hs_hash)?
+            let ds = load_manifest_blob(manifest_dir, ds_hash)?
+            let gs: Option<ShaderSource> = match gs_hash {
+                .Some(h) => .Some(shader_source_from_blob(load_manifest_blob(manifest_dir, h)?))
+                .None => .None
+            }
+            let ps: Option<ShaderSource> = match ps_hash {
+                .Some(h) => .Some(shader_source_from_blob(load_manifest_blob(manifest_dir, h)?))
+                .None => .None
+            }
+            let rs = load_optional_root_sig(manifest_dir, rs_hash)?
+            let desc = GraphicsPipelineDesc {
+                vs: shader_source_from_blob(move vs)
+                hs: .Some(shader_source_from_blob(move hs))
+                ds: .Some(shader_source_from_blob(move ds))
+                gs
+                ps
+                root_signature: rs
+                root_sig_hash: rs_hash
+                blend: blend_from_portable(blend)
+                sample_mask
+                input_elements: input_layout.clone()
+                strip_cut_value: strip_cut
+                topology_type
+                rtv_formats: rtv_formats.clone()
+                dsv_format
+                sample_count: std.num.max(sample_count, 1u32)
+                pso_opt_v2
+                compile_opts: opts.compile_opts
+                label: "prewarm-tess-$hex"
+            }
+            if opts.skip_existing && cache.has_indexed_render_key(desc.cache_key()) {
+                return .CacheHit
+            }
+            if mirror is .Some(w) {
+                if record_graphics_recipe(w, desc)? { mirrored += 1u64 }
+            }
+            let (pso, st) = GraphicsPipeline.create_with_disk_cache(dev, cache, stage_cache, .None, desc)?
+            pso.close()
+            if st.archive_hit { .CacheHit } else { .Compiled }
+        }
+        .Mesh { rs_hash, as_hash, ms_hash, ps_hash, blend, sample_mask, rtv_formats, dsv_format, sample_count, with_icb, .. } => {
+            let ms = load_manifest_blob(manifest_dir, ms_hash)?
+            let amp: Option<ShaderSource> = match as_hash {
+                .Some(h) => .Some(shader_source_from_blob(load_manifest_blob(manifest_dir, h)?))
+                .None => .None
+            }
+            let ps: Option<ShaderSource> = match ps_hash {
+                .Some(h) => .Some(shader_source_from_blob(load_manifest_blob(manifest_dir, h)?))
+                .None => .None
+            }
+            let rs = load_optional_root_sig(manifest_dir, rs_hash)?
+            let desc = MeshPipelineDesc {
+                amplification: amp
+                mesh: shader_source_from_blob(move ms)
+                pixel: ps
+                root_signature: rs
+                root_signature_hash: rs_hash
+                blend: blend_from_portable(blend)
+                sample_mask
+                rtv_formats: rtv_formats.clone()
+                dsv_format
+                sample_count: std.num.max(sample_count, 1u32)
+                support_icb: with_icb
+                compile_opts: opts.compile_opts
+                label: "prewarm-mesh-$hex"
+            }
+            if opts.skip_existing && cache.has_indexed_render_key(desc.cache_key()) {
+                return .CacheHit
+            }
+            if mirror is .Some(w) {
+                if record_mesh_recipe(w, desc)? { mirrored += 1u64 }
+            }
+            let (pso, st) = MeshPipeline.create_with_disk_cache(dev, cache, stage_cache, .None, desc)?
+            pso.close()
+            if st.archive_hit { .CacheHit } else { .Compiled }
+        }
+        .Sm13 { .. } | .OpenGl { .. } | .Vulkan { .. } | .Raytracing { .. } => .Skipped
+    }
+}
+
+/// Compile every supported D3D12 recipe (`Compute`, `Graphics`, `Geometry`,
+/// `Tessellation`, `Mesh`) from the portable `PsoManifest` at `manifest_path`
+/// (either a directory containing `records.p2m` or a direct path to
+/// `records.p2m`) using a live `MTL4Compiler` and flush the resulting Tier-2
+/// `MTL4Archive` into `opts.archive_dir` (or `PORT_PSO_CACHE` when `.None`).
+///
+/// Pass `port_metal4.Device.null()` to open the default Metal 4 device
+/// temporarily; non-null devices are borrowed and left open for the caller.
+/// Non-D3D12 recipe kinds (`Sm13`, `OpenGl`, `Vulkan`, `Raytracing`) are
+/// counted honestly under `PrewarmReport.skipped`.
+pub fn prewarm_manifest_to_archive(
+    dev: port_metal4.Device,
+    manifest_path: str,
+    opts: PrewarmOptions,
+) -> PrewarmReport needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs } fails { PipelineError } {
+    let (manifest_dir, records_path) = resolve_manifest_paths(manifest_path)?
+    let env_cfg = metal_core.pipeline.config_from_env()
+    let target_root: str = match normalize_opt_dir(opts.archive_dir) {
+        .Some(d) => d
+        .None => match env_cfg.dir {
+            .Some(d) => d
+            .None => fail .InvalidArgument {
+                message: "prewarm_manifest_to_archive requires opts.archive_dir or PORT_PSO_CACHE"
+            }
+        }
+    }
+    let raw_records = try {
+        std.sys.Fs.read_regular_bounded_nofollow(records_path, MAX_PREWARM_RECORDS_BYTES)?
+    } catch {
+        e => fail .Unavailable { message: "failed to read '$records_path': ${std.text.show(e)}" }
+    }
+    let parsed = pso_manifest.parse_records(raw_records.view_of())
+
+    let owned_dev = dev.is_null()
+    let eff_dev = if owned_dev {
+        try { port_metal4.create_default_device()? } catch { e => fail err_from_metal(e) }
+    } else {
+        dev
+    }
+    defer {
+        if owned_dev { port_metal4.release(eff_dev.handle()) }
+    }
+
+    let cache_cfg = pso_manifest.PipelineCacheConfig {
+        dir: .Some(target_root.clone())
+        max_archives: env_cfg.max_archives
+        flush_on_drop: false
+    }
+    let fb_root = normalize_opt_dir(opts.fallback_dir)
+    let cache = try {
+        metal_core.pipeline.PipelineCache.open_with_options(eff_dev, cache_cfg, fb_root, opts.jobs, 0u64)?
+    } catch {
+        e => fail err_from_core(e)
+    }
+    defer cache.close()
+
+    let mirror: Option<metal_core.recipes.RecipeWriter> = match normalize_opt_dir(opts.mirror_manifest_dir) {
+        .Some(md) => .Some(try { metal_core.recipes.RecipeWriter.open(md)? } catch { e => fail err_from_core(e) })
+        .None => .None
+    }
+    defer {
+        if mirror is .Some(w) { w.close() }
+    }
+
+    let sc = StageCache.new()
+    // Explicit prewarm always compiles cold misses even if global cache-only is set.
+    sc.set_cache_only(false)
+    let stage_rw: Option<str> = match normalize_opt_dir(opts.stage_cache_dir) {
+        .Some(d) => .Some(d)
+        .None => cache.dir().map { move d => default_stage_cache_dir_from_pso_dir(d) }
+    }
+    let stage_fb = cache.fallback_dir().map { move d => default_stage_cache_dir_from_pso_dir(d) }
+    sc.set_stage_cache_dirs(stage_rw, stage_fb)
+    if opts.jobs > 0u64 {
+        sc.set_compile_concurrency(opts.jobs)
+    }
+    let sc_box = std.sync.Shared.new_mutex(move sc)
+    defer release_temp_stage_cache(move sc_box)
+
+    let report = PrewarmReport {
+        manifest_dir: manifest_dir.clone()
+        archive_dir: cache.dir() ?? target_root.clone()
+        archive_path: .None
+        total_entries: parsed.entries.len()
+        unique_entries: 0u64
+        compiled: 0u64
+        cache_hits: 0u64
+        skipped: 0u64
+        failed: 0u64
+        mirrored_recipes: 0u64
+        clean_tail: parsed.clean_tail
+        errors: []
+    }
+    let seen: Set<shader_types.Hash128> = Set.new()
+    for i in 0u64..parsed.entries.len() {
+        let entry = parsed.entries[i]
+        if !seen.insert(entry.key) {
+            continue
+        }
+        report.unique_entries += 1u64
+        let mirrored_cur = report.mirrored_recipes
+        match (try prewarm_one_recipe(
+            eff_dev, cache, sc_box, manifest_dir, entry, opts, mirror, mut mirrored_cur,
+        )) {
+            .Ok(.Compiled) => {
+                report.compiled += 1u64
+                report.mirrored_recipes = mirrored_cur
+            }
+            .Ok(.CacheHit) => {
+                report.cache_hits += 1u64
+                report.mirrored_recipes = mirrored_cur
+            }
+            .Ok(.Skipped) => {
+                report.skipped += 1u64
+            }
+            .Err(e) => {
+                report.failed += 1u64
+                report.errors.push("${entry.key.to_hex()}: ${e.message()}")
+            }
+        }
+    }
+    report.archive_path = try { cache.flush()? } catch { e => fail err_from_core(e) }
+    if opts.mark_prewarmed && report.failed == 0u64 {
+        if (try metal_core.recipes.manifest_dir_digest(manifest_dir)) is .Ok(digest) {
+            let _ = (try cache.mark_manifest_prewarmed(digest)).is_ok()
+        }
+    }
+    move report
+}

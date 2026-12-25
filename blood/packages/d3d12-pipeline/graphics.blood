@@ -857,10 +857,7 @@ pub fn GraphicsPipeline.create_v2_cached(
 ) -> (GraphicsPipeline, PsoBuildStats) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
     let stats = PsoBuildStats.zero()
     if desc.gs.is_some() || desc.hs.is_some() || desc.ds.is_some() {
-        let t0 = std.sync.wait_clock_ns()
-        let (built, hit, _, _) = create_emulated_graphics_pipeline(dev, compiler, archives, serializer, .None, desc)?
-        stats.archive_hit = hit
-        stats.pso_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t0)
+        let built = create_emulated_graphics_v2_cached(dev, compiler, archives, serializer, stage_cache, desc, mut stats)?
         return (move built, stats)
     }
     let (prep, t2) = prepare_graphics_with_stage_cache(dev, compiler, stage_cache, desc, desc.cache_key(), false, mut stats)?
@@ -1096,10 +1093,7 @@ priv fn create_graphics_with_dss_and_opts(
     desc: GraphicsPipelineDesc,
 ) -> (GraphicsPipeline, port_metal4.RenderPipelineOpts, Vec<port_metal4.ColorAttachmentDesc>) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
     if desc.gs.is_some() || desc.hs.is_some() || desc.ds.is_some() {
-        let (built, _, opts, colors) = create_emulated_graphics_pipeline(
-            dev, compiler, [], port_metal4.PipelineSerializer.null(), dss_opt, desc,
-        )?
-        return (move built, opts, move colors)
+        return create_emulated_graphics_uncached(dev, compiler, dss_opt, desc)?
     }
     let prep = prepare_graphics(dev, compiler, desc)?
     let lbl = non_empty_label(desc.label, "d3d12-gfx")
@@ -1219,13 +1213,14 @@ priv fn create_graphics_with_cache_and_stage_opts(
     let compiler = cache.retain_compiler()
     if compiler.is_null() { fail .Unavailable { message: "PipelineCache is closed" } }
     defer port_metal4.release(compiler.handle())
+    let st = PsoBuildStats.zero()
+    let co = sync_stage_cache_only_flag(stage_cache)
     if desc.gs.is_some() || desc.hs.is_some() || desc.ds.is_some() {
-        return create_graphics_with_cache_and_opts(dev, cache, dss_opt, desc)?
+        return create_emulated_graphics_with_cache_and_stage(dev, compiler, cache, stage_cache, dss_opt, desc, mut st)?
     }
     let pso_key = desc.cache_key()
-    let st = PsoBuildStats.zero()
     let (prep, _) = prepare_graphics_with_stage_cache(dev, compiler, stage_cache, desc, pso_key, cache.is_warm_render_key(pso_key), mut st)?
-    finish_graphics_with_cache_and_opts(dev, cache, dss_opt, desc, move prep)?
+    run_with_cache_only_guard(co) { finish_graphics_with_cache_and_opts(dev, cache, dss_opt, desc, prep)? }?
 }
 
 priv fn create_graphics_with_cache_and_opts(
@@ -1240,16 +1235,14 @@ priv fn create_graphics_with_cache_and_opts(
     }
     defer port_metal4.release(compiler.handle())
     if desc.gs.is_some() || desc.hs.is_some() || desc.ds.is_some() {
-        let arcs = cache.retain_archives()
-        defer release_archive_slice(arcs.view_of())
-        let (built, hit, opts, colors) = create_emulated_graphics_pipeline(
-            dev, compiler, arcs.view_of(), port_metal4.PipelineSerializer.null(), dss_opt, desc,
-        )?
-        let outcome: shader_types.CacheOutcomeKind = if hit { .ArchiveHit } else { .Compiled }
-        return (move built, outcome, opts, move colors)
+        return create_emulated_graphics_with_cache_only(dev, compiler, cache, dss_opt, desc)?
+    }
+    let co = is_cache_only()
+    if co && !(desc.vs is .Metallib { .. }) {
+        require_not_cache_only_stage(true, non_empty_label(desc.label, "d3d12-gfx"), "vs")?
     }
     let prep = prepare_graphics(dev, compiler, desc)?
-    finish_graphics_with_cache_and_opts(dev, cache, dss_opt, desc, move prep)?
+    run_with_cache_only_guard(co) { finish_graphics_with_cache_and_opts(dev, cache, dss_opt, desc, prep)? }?
 }
 
 priv fn finish_graphics_with_cache_and_opts(
@@ -1257,7 +1250,7 @@ priv fn finish_graphics_with_cache_and_opts(
     cache: metal_core.pipeline.PipelineCache,
     dss_opt: Option<port_metal4.DepthStencilState>,
     desc: GraphicsPipelineDesc,
-    move prep: PreparedGraphics,
+    prep: PreparedGraphics,
 ) -> (GraphicsPipeline, shader_types.CacheOutcomeKind, port_metal4.RenderPipelineOpts, Vec<port_metal4.ColorAttachmentDesc>) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { PipelineError } {
     let lbl = non_empty_label(desc.label, "d3d12-gfx")
     let opts = prep.opts
@@ -1358,16 +1351,19 @@ pub fn GraphicsPipeline.create_with_disk_cache(
     }
     defer port_metal4.release(compiler.handle())
     sync_stage_cache_from_pipeline_cache(cache, stage_cache)
+    let co = effective_cache_only_for_stage(stage_cache)
     let stats = PsoBuildStats.zero()
     if desc.gs.is_some() || desc.hs.is_some() || desc.ds.is_some() {
         let t0 = std.sync.wait_clock_ns()
-        let arcs = cache.retain_archives()
-        defer release_archive_slice(arcs.view_of())
-        let (built, hit, _, _) = create_emulated_graphics_pipeline(
-            dev, compiler, arcs.view_of(), port_metal4.PipelineSerializer.null(), dss_opt, desc,
+        let (built, outcome, _, _) = create_emulated_graphics_with_cache_and_stage(
+            dev, compiler, cache, stage_cache, dss_opt, desc, mut stats,
         )?
-        stats.archive_hit = hit
+        stats.archive_hit = outcome == .ArchiveHit
+        if outcome == .Compiled {
+            let _ = (try cache.flush_if_threshold()).is_ok()
+        }
         stats.pso_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t0)
+        try_record_global_graphics_recipe(desc)
         return (move built, stats)
     }
     let pso_key = desc.cache_key()
@@ -1379,34 +1375,36 @@ pub fn GraphicsPipeline.create_with_disk_cache(
     }
     let lbl = non_empty_label(desc.label, "d3d12-gfx")
     let (pso, outcome): (port_metal4.RenderPipeline, shader_types.CacheOutcomeKind) =
-        if graphics_needs_v4(prep) {
-            match (try compile_graphics_specialized_with_cache(
-                cache, prep, desc.vs_spec, desc.ps_spec, lbl,
-            )) {
-                .Ok(pair) => pair
-                .Err(e) => {
-                    release_prepared_graphics_libs(prep)
-                    fail e
+        run_with_cache_only_guard(co) {
+            if graphics_needs_v4(prep) {
+                match (try compile_graphics_specialized_with_cache(
+                    cache, prep, desc.vs_spec, desc.ps_spec, lbl,
+                )) {
+                    .Ok(pair) => pair
+                    .Err(e) => {
+                        release_prepared_graphics_libs(prep)
+                        fail e
+                    }
+                }
+            } else {
+                match (try cache.probe_or_compile_render_v2(
+                    .Some(prep.key),
+                    prep.vs_stage.lib, prep.vs_stage.entry,
+                    fs_lib, fs_name,
+                    prep.input_layout.attributes.view_of(),
+                    prep.input_layout.layouts.view_of(),
+                    prep.colors.view_of(),
+                    prep.opts,
+                    lbl,
+                )) {
+                    .Ok((p, meta)) => (p, meta.outcome)
+                    .Err(e) => {
+                        release_prepared_graphics_libs(prep)
+                        fail err_from_core(e)
+                    }
                 }
             }
-        } else {
-            match (try cache.probe_or_compile_render_v2(
-                .Some(prep.key),
-                prep.vs_stage.lib, prep.vs_stage.entry,
-                fs_lib, fs_name,
-                prep.input_layout.attributes.view_of(),
-                prep.input_layout.layouts.view_of(),
-                prep.colors.view_of(),
-                prep.opts,
-                lbl,
-            )) {
-                .Ok((p, meta)) => (p, meta.outcome)
-                .Err(e) => {
-                    release_prepared_graphics_libs(prep)
-                    fail err_from_core(e)
-                }
-            }
-        }
+        }?
     stats.archive_hit = outcome == .ArchiveHit
     if outcome == .Compiled {
         if (try cache.flush_if_threshold()) is .Err(fe) {

@@ -722,7 +722,8 @@ pub fn ctx_ia_set_vertex_buffers(
     let incoming = read_guest_ptr_array(bufs_va, eff.to_u32())
     for i in 0u64..eff {
         let old = st.ctx.vertex_buffers[s + i].buffer_va
-        let next = replace_bound_va(mut st, old, incoming[i], .Buffer)
+        let req = if is_bound_so_target(st, incoming[i]) { 0u64 } else { incoming[i] }
+        let next = replace_bound_va(mut st, old, req, .Buffer)
         let stride = if strides_va != 0u64 { guest_rd_u32(strides_va + i * 4u64) ?? 0u32 } else { 0u32 }
         let offset = if offsets_va != 0u64 { guest_rd_u32(offsets_va + i * 4u64) ?? 0u32 } else { 0u32 }
         st.ctx.vertex_buffers[s + i] = BoundVertexBuffer { buffer_va: next, stride, offset }
@@ -2287,7 +2288,8 @@ priv fn prepare_draw(mut st: D3d11State) -> bool needs { d3d12_resources.GpuSys,
         return false
     }
 
-    let gs_va = st.ctx.gs.shader_va
+    let gs_va_raw = st.ctx.gs.shader_va
+    let gs_va = if shader_so_is_passthrough(st, gs_va_raw) { 0u64 } else { gs_va_raw }
     let (gs_uid, gs_counts) = read_shader_uid_and_counts(st, gs_va, .GeometryShader) ?? (0u64, StageCounts {})
     let hs_va = st.ctx.hs.shader_va
     let (hs_uid, hs_counts) = read_shader_uid_and_counts(st, hs_va, .HullShader) ?? (0u64, StageCounts {})
@@ -2604,12 +2606,16 @@ priv fn prepare_draw(mut st: D3d11State) -> bool needs { d3d12_resources.GpuSys,
         st.record_error(e.to_hresult()); return false
     }
     let vb_views: Vec<d3d12_cmdlist.VertexBufferView> = Vec.with_capacity(D3D11_IA_VB_SLOT_COUNT)
+    let vb_so_trans: Vec<(d3d12_resources.ResourceId, bool)> = []
     for i in 0u64..D3D11_IA_VB_SLOT_COUNT {
         let vb = st.ctx.vertex_buffers[i]
         let view = if vb.buffer_va != 0u64 {
             if st.resolve_handle(vb.buffer_va) is .Some(h) {
                 if st.slots[h.index().to_u64()].entry is .Some(e) && e.payload is .Buffer(r) {
-                    let bsize = match r.kind { .Buffer(d) => d.byte_width, _ => 0u32 }
+                    let (bsize, bflags): (u32, u32) = match r.kind { .Buffer(d) => (d.byte_width, d.bind_flags), _ => (0u32, 0u32) }
+                    if (bflags & D3D11_BIND_STREAM_OUTPUT) != 0u32 {
+                        vb_so_trans.push((r.res_id, r.is_default_heap))
+                    }
                     if vb.offset < bsize {
                         match (try st.dev.get_resource(r.res_id)) {
                             .Ok(res) => d3d12_cmdlist.VertexBufferView {
@@ -2624,6 +2630,9 @@ priv fn prepare_draw(mut st: D3d11State) -> bool needs { d3d12_resources.GpuSys,
             } else { d3d12_cmdlist.VertexBufferView.empty() }
         } else { d3d12_cmdlist.VertexBufferView.empty() }
         vb_views.push(view)
+    }
+    for i in 0u64..vb_so_trans.len() {
+        st.transition_all_to(vb_so_trans[i].0, vb_so_trans[i].1, d3d12_resources.STATE_VERTEX_AND_CONSTANT_BUFFER)
     }
     if (try st.rt.ia_set_vertex_buffers(st.cmdlist_id, 0u32, vb_views.view_of())) is .Err(e) {
         st.record_error(e.to_hresult()); return false
@@ -2676,6 +2685,11 @@ pub fn ctx_draw_instanced(
 ) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if !st.is_live_kind(this_va, .Context) { return }
     if is_predicated_skip(mut st) { return }
+    if st.ctx.gs.shader_va != 0u64
+        && try_execute_so_draw(mut st, false, vtx_count, inst_count, start_vtx, 0i32, start_inst)
+    {
+        return
+    }
     if !prepare_draw(mut st) { return }
     if (try st.rt.draw_instanced(st.dev, st.psos, st.cmdlist_id, vtx_count, inst_count, start_vtx, start_inst)) is .Err(e) {
         st.record_error(e.to_hresult())
@@ -2689,6 +2703,11 @@ pub fn ctx_draw_indexed_instanced(
 ) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if !st.is_live_kind(this_va, .Context) { return }
     if is_predicated_skip(mut st) { return }
+    if st.ctx.gs.shader_va != 0u64
+        && try_execute_so_draw(mut st, true, idx_count, inst_count, start_idx, base_vtx, start_inst)
+    {
+        return
+    }
     if !prepare_draw(mut st) { return }
     if (try st.rt.draw_indexed_instanced(st.dev, st.psos, st.cmdlist_id, idx_count, inst_count, start_idx, base_vtx, start_inst)) is .Err(e) {
         st.record_error(e.to_hresult())

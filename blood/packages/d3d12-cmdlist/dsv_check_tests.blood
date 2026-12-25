@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit tests for inactive depth/stencil view refusal & diagnostics (`dsv_check.blood`).
+namespace d3d12_cmdlist
+
+test "dsv_check_classify_and_format_family" {
+    let disabled = d3d12_pipeline.depth_stencil_disabled()
+    assert classify_native_depth(0u32, disabled) == .Other
+    assert classify_native_depth(40u32, disabled) == .Unused
+    assert classify_native_depth(40u32, port_metal4.DepthStencilDesc.depth_only(port_metal4.COMPARE_LESS, false)) == .TestOnly
+    assert classify_native_depth(40u32, port_metal4.DepthStencilDesc.depth_only(port_metal4.COMPARE_LESS, true)) == .Writes { depth: true, stencil: false }
+
+    assert depth_format_family(19u32) == .Some(20u32)
+    assert depth_format_family(20u32) == .Some(20u32)
+    assert depth_format_family(39u32) == .Some(40u32)
+    assert depth_format_family(40u32) == .Some(40u32)
+    assert depth_format_family(44u32) == .Some(45u32)
+    assert depth_format_family(45u32) == .Some(45u32)
+    assert depth_format_family(53u32) == .Some(55u32)
+    assert depth_format_family(55u32) == .Some(55u32)
+    assert depth_format_family(28u32).is_none()
+}
+
+test "dsv_check_refuses_mismatched_placed_inactive_dsv" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let (dev, psos, rt) = open_test_context()?
+        defer {
+            rt.destroy()
+            psos.destroy()
+            dev.destroy()
+        }
+        let disabled = d3d12_pipeline.depth_stencil_disabled()
+        let key = shader_types.Hash128.zero()
+
+        // Create a placed D32_FLOAT texture (DXGI 40) on a default heap.
+        let tdesc = d3d12_types.ResourceDesc {
+            dimension: 3u32
+            alignment: 0u64
+            width: 64u64
+            height: 64u32
+            depth_or_array_size: 1u16
+            mip_levels: 1u16
+            format: 40u32
+            sample_count: 1u32
+            sample_quality: 0u32
+            layout: 0u32
+            flags: d3d12_types.RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+        }
+        let alloc = dev.get_resource_allocation_info(tdesc)?
+        let heap = dev.create_heap(
+            d3d12_types.HeapDesc {
+                size_in_bytes: alloc.size_in_bytes
+                properties: d3d12_types.HeapProperties { heap_type: 1u32 }
+                alignment: alloc.alignment
+                flags: 0u32
+            },
+            "dsv-test-heap",
+        )?
+        let placed = dev.create_placed_resource(heap, 0u64, tdesc, d3d12_resources.STATE_DEPTH_WRITE, .None, "dsv-placed")?
+        let mtl_fmt = dev.get_resource(placed)?.mtl_format()
+        let good_tv = d3d12_resources.TargetView {
+            resource: placed
+            format: mtl_fmt
+            mip: 0u16
+            plane: 0u16
+            first_slice: 0u32
+            slices: 1u32
+            texture_type: port_metal4.TEXTURE_TYPE_2D
+            flags: d3d12_resources.TARGET_FLAG_IS_DSV
+        }
+
+        // Matching placed DSV passes.
+        assert (try validate_inactive_dsv(dev, .Some(good_tv), "graphics", 1u64, key, 40u32, disabled, 1u32)).is_ok()
+
+        // Mismatched pipeline format (D16 = 55 vs placed D32 = 40) fails with diagnostic.
+        match (try validate_inactive_dsv(dev, .Some(good_tv), "graphics", 1u64, key, 55u32, disabled, 1u32)) {
+            .Err(.InvalidCall { message }) => {
+                assert message.contains("invalid inactive depth/stencil view")
+                assert message.contains("pipeline_format=55")
+                assert message.contains("samples=1")
+                assert message.contains("draw_dsv=")
+                assert message.contains("shader_lookup=ok")
+            }
+            _ => assert false
+        }
+
+        // Mismatched sample count fails with diagnostic.
+        match (try validate_inactive_dsv(dev, .Some(good_tv), "graphics", 1u64, key, 40u32, disabled, 4u32)) {
+            .Err(.InvalidCall { message }) => {
+                assert message.contains("pipeline_format=40")
+                assert message.contains("samples=4")
+                assert message.contains("sample count")
+            }
+            _ => assert false
+        }
+
+        // Non-DSV descriptor flag fails.
+        let non_dsv = d3d12_resources.TargetView {
+            resource: placed
+            format: mtl_fmt
+            mip: 0u16
+            plane: 0u16
+            first_slice: 0u32
+            slices: 1u32
+            texture_type: port_metal4.TEXTURE_TYPE_2D
+            flags: 0u32
+        }
+        assert (try validate_inactive_dsv(dev, .Some(non_dsv), "graphics", 1u64, key, 40u32, disabled, 1u32)) is .Err(.InvalidCall { .. })
+
+        // Active depth or dsv_format == 0 does not trigger inactive DSV refusal.
+        let active = port_metal4.DepthStencilDesc.depth_only(port_metal4.COMPARE_LESS, true)
+        assert (try validate_inactive_dsv(dev, .Some(good_tv), "graphics", 1u64, key, 55u32, active, 1u32)).is_ok()
+        assert (try validate_inactive_dsv(dev, .Some(good_tv), "graphics", 1u64, key, 0u32, disabled, 1u32)).is_ok()
+
+        // Committed (non-placed) resource skips placed-only inactive DSV check.
+        let committed = dev.create_committed_resource(d3d12_types.HeapProperties { heap_type: 1u32 }, 0u32, tdesc, d3d12_resources.STATE_DEPTH_WRITE, .None, "dsv-committed")?
+        let comm_tv = d3d12_resources.TargetView {
+            resource: committed
+            format: mtl_fmt
+            mip: 0u16
+            plane: 0u16
+            first_slice: 0u32
+            slices: 1u32
+            texture_type: port_metal4.TEXTURE_TYPE_2D
+            flags: d3d12_resources.TARGET_FLAG_IS_DSV
+        }
+        assert (try validate_inactive_dsv(dev, .Some(comm_tv), "graphics", 1u64, key, 55u32, disabled, 1u32)).is_ok()
+    }
+}

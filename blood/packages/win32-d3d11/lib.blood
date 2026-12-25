@@ -265,6 +265,9 @@ pub struct ContextBindings {
     pub stencil_ref: u32
     pub predication_va: u64
     pub predication_value: bool
+    pub so_targets: Vec<u64>
+    pub so_offsets: Vec<u32>
+    pub so_append: Vec<bool>
 }
 
 pub fn ContextBindings.new() -> ContextBindings {
@@ -278,6 +281,9 @@ pub fn ContextBindings.new() -> ContextBindings {
     for _ in 0u64..D3D11_IA_VB_SLOT_COUNT { vbs.push(BoundVertexBuffer {}) }
     let rtvs: Vec<u64> = Vec.with_capacity(D3D11_RTV_SLOT_COUNT)
     for _ in 0u64..D3D11_RTV_SLOT_COUNT { rtvs.push(0u64) }
+    let so_targets: Vec<u64> = [0u64, 0u64, 0u64, 0u64]
+    let so_offsets: Vec<u32> = [0u32, 0u32, 0u32, 0u32]
+    let so_append: Vec<bool> = [false, false, false, false]
     ContextBindings {
         vs: StageBindings.new()
         ps: StageBindings.new()
@@ -305,6 +311,9 @@ pub fn ContextBindings.new() -> ContextBindings {
         stencil_ref: 0u32
         predication_va: 0u64
         predication_value: false
+        so_targets
+        so_offsets
+        so_append
     }
 }
 
@@ -336,6 +345,9 @@ pub fn ContextBindings.clone_data(c: ContextBindings) -> ContextBindings {
         stencil_ref: c.stencil_ref
         predication_va: c.predication_va
         predication_value: c.predication_value
+        so_targets: c.so_targets.clone()
+        so_offsets: c.so_offsets.clone()
+        so_append: c.so_append.clone()
     }
 }
 
@@ -412,6 +424,7 @@ pub struct D3d11State {
     pub retired_resources: Vec<RetiredResource>
     pub gfx_pso_cache: Map<shader_types.Hash128, CachedGfxPso>
     pub cs_pso_cache: Map<u64, CachedCsPso>
+    pub so_pso_cache: Map<shader_types.Hash128, CachedSoPso>
     pub next_object_id: u64
     pub feature_level: u32
     pub creation_flags: u32
@@ -708,6 +721,7 @@ priv fn D3d11State.init_from_device(
         retired_resources: []
         gfx_pso_cache: Map.new()
         cs_pso_cache: Map.new()
+        so_pso_cache: Map.new()
         next_object_id: 1u64
         feature_level: D3D_FEATURE_LEVEL_11_1
         creation_flags: 0u32
@@ -1298,6 +1312,7 @@ pub fn D3d11State.destroy(
     // 3. Destroy cached D3D12 PSOs & root signatures, then the D3D12 device.
     st.gfx_pso_cache = Map.new()
     st.cs_pso_cache = Map.new()
+    st.so_pso_cache = Map.new()
     st.psos.destroy()
     st.pending_staging = []
     st.retired_resources = []

@@ -219,6 +219,12 @@ pub struct StageEmitConfig {
     pub ordered_routing: bool = false
     /// Standalone ordered-fragment partner inputs when auto-routed.
     pub standalone_ordered_inputs: Option<shader_types.OrderedFragmentInputs> = .None
+    /// True when lowering a pre-raster VS/GS/HS/DS stage for linked GS/tessellation emulation.
+    pub geometry_tessellation_emulation: bool = false
+    /// True when a vertex shader emits `SeparateFunction` vertex pulling (`PFVertexInputs`).
+    pub stage_in_separate: bool = false
+    /// Optional `IRInputTopology` supplied for emulated GS/tessellation stages.
+    pub input_topology: Option<shader_types.InputTopology> = .None
 }
 
 /// Return the default Metal entry point name for `stage`.
@@ -300,7 +306,15 @@ pub fn StageEmitConfig.from_options(
     } else {
         let n = match opts.metal_function_name {
             .Some(s) => s.clone()
-            .None => default_entry_name(stage)
+            .None => if opts.geometry_tessellation_emulation {
+                match stage {
+                    .Vertex => if opts.input_topology == .Some(.Patch) { "pf_tess_vertex_v2" } else { "pf_geometry_object_v3" }
+                    .Geometry => if opts.input_topology == .Some(.Patch) { "pf_tess_geometry_v3" } else { "pf_geometry_mesh" }
+                    _ => default_entry_name(stage)
+                }
+            } else {
+                default_entry_name(stage)
+            }
         }
         if n == shader_types.STANDALONE_ORDERED_FRAGMENT_ENTRY {
             fail .Invalid("reserved standalone ordered pixel entry")
@@ -344,6 +358,9 @@ pub fn StageEmitConfig.from_options(
         function_constants: false
         ordered_routing
         standalone_ordered_inputs
+        geometry_tessellation_emulation: opts.geometry_tessellation_emulation
+        stage_in_separate: opts.stage_in_mode == .SeparateFunction
+        input_topology: opts.input_topology
     }
 }
 
@@ -705,10 +722,12 @@ pub fn validate_compile_options(
         fail .Unsupported("sample_mask is only supported on pixel shaders")
     }
     if stage != .Compute {
-        let allow_tess = (stage == .Hull || stage == .Domain) && opts.geometry_tessellation_emulation
-        if (opts.geometry_tessellation_emulation && !allow_tess)
-            || (opts.input_topology.is_some() && !allow_tess)
-            || opts.stage_in_mode != .MetalVertexFetch
+        let allow_emu = (stage == .Vertex || stage == .Geometry || stage == .Hull || stage == .Domain)
+            && opts.geometry_tessellation_emulation
+        let allow_sep = stage == .Vertex && opts.geometry_tessellation_emulation
+        if (opts.geometry_tessellation_emulation && !allow_emu)
+            || (opts.input_topology.is_some() && !allow_emu)
+            || (opts.stage_in_mode != .MetalVertexFetch && !allow_sep)
             || opts.dual_source_blending == .ForceEnabled
             || opts.depth_feedback == .ForceEnabled
         {

@@ -875,9 +875,10 @@ pub fn graphics_stage_info(
     pixel_plan: Option<PixelOutputPlan>,
     opts: shader_types.CompileOptions,
 ) -> shader_types.StageInfo fails { BindError } {
-    if opts.geometry_tessellation_emulation
-        || opts.input_topology.is_some()
-        || opts.stage_in_mode != .MetalVertexFetch
+    let emu_vs = g.vertex && opts.geometry_tessellation_emulation && opts.stage_in_mode == .SeparateFunction
+    if (opts.geometry_tessellation_emulation && !emu_vs)
+        || (opts.input_topology.is_some() && !emu_vs)
+        || (opts.stage_in_mode != .MetalVertexFetch && !emu_vs)
         || opts.dual_source_blending == .ForceEnabled
         || opts.depth_feedback == .ForceEnabled
         || (g.vertex && opts.sample_mask.is_some())
@@ -885,6 +886,15 @@ pub fn graphics_stage_info(
         fail .Unsupported("unsupported graphics compile options")
     }
     if g.vertex {
+        if emu_vs {
+            return .Vertex {
+                instance_id_index: -1i32
+                vertex_id_index: -1i32
+                vertex_output_size_in_bytes: 512u32
+                needs_draw_params: true
+                inputs: vertex_attributes(g)
+            }
+        }
         let has_pos = for f in g.outputs {
             if f.semantic == .Position {
                 break true
@@ -1117,8 +1127,8 @@ priv fn geometry_stage_info(
     gs: dxil_parse.GeometryState,
     opts: shader_types.CompileOptions,
 ) -> shader_types.StageInfo fails { BindError } {
-    if opts.geometry_tessellation_emulation
-        || opts.input_topology.is_some()
+    let emu_gs = opts.geometry_tessellation_emulation
+    if (opts.input_topology.is_some() && !emu_gs)
         || opts.stage_in_mode != .MetalVertexFetch
         || opts.dual_source_blending == .ForceEnabled
         || opts.depth_feedback == .ForceEnabled
@@ -1148,7 +1158,7 @@ priv fn geometry_stage_info(
         viewport_array_index_record_id: vp_id
         input_primitive: gs.input
         max_input_primitives_per_mesh_threadgroup: 1u32
-        max_payload_size_in_bytes: geometry_payload_approx_bytes(g, gs)
+        max_payload_size_in_bytes: if emu_gs { 3088u32 } else { geometry_payload_approx_bytes(g, gs) }
         instance_count: gs.instances
     }
 }

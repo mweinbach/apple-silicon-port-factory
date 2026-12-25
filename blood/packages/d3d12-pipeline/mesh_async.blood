@@ -302,6 +302,10 @@ priv fn create_mesh_with_cache_and_opts(
         fail .Unavailable { message: "PipelineCache is closed" }
     }
     defer port_metal4.release(compiler.handle())
+    let co = is_cache_only()
+    if co && !(desc.mesh is .Metallib { .. }) {
+        require_not_cache_only_stage(true, non_empty_label(desc.label, "d3d12-mesh"), "ms")?
+    }
     let prep = prepare_mesh(dev, compiler, desc)?
     let opts_copy = prep.opts.clone()
     let colors_copy = prep.colors.clone()
@@ -367,6 +371,7 @@ pub fn MeshPipeline.create_with_disk_cache(
     }
     defer port_metal4.release(compiler.handle())
     sync_stage_cache_from_pipeline_cache(cache, stage_cache)
+    let co = effective_cache_only_for_stage(stage_cache)
     let stats = PsoBuildStats.zero()
     let pso_key = desc.cache_key()
     let warm_pso = cache.is_warm_render_key(pso_key)
@@ -392,16 +397,18 @@ pub fn MeshPipeline.create_with_disk_cache(
         port_metal4.release(mesh_fd.handle())
         if !fs_fd.is_null() { port_metal4.release(fs_fd.handle()) }
     }
-    let (pso, meta) = match (try cache.probe_or_compile_mesh_v4(
-        .Some(pso_key), obj_fd, mesh_fd, fs_fd, desc.linking,
-        prep.colors.view_of(), prep.opts, base_lbl,
-    )) {
-        .Ok(pair) => pair
-        .Err(e) => {
-            release_prepared_mesh_libs(prep)
-            fail err_from_core(e)
+    let (pso, meta) = run_with_cache_only_guard(co) {
+        match (try cache.probe_or_compile_mesh_v4(
+            .Some(pso_key), obj_fd, mesh_fd, fs_fd, desc.linking,
+            prep.colors.view_of(), prep.opts, base_lbl,
+        )) {
+            .Ok(pair) => pair
+            .Err(e) => {
+                release_prepared_mesh_libs(prep)
+                fail err_from_core(e)
+            }
         }
-    }
+    }?
     stats.archive_hit = meta.outcome == .ArchiveHit
     if meta.outcome == .Compiled {
         if (try cache.flush_if_threshold()) is .Err(fe) {

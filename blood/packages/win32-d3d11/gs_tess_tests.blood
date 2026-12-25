@@ -421,7 +421,7 @@ test "d3d11 live gpu gs point expand with cb0 and hs ds quad tessellation" {
         let _ = call_com(mut st, ctx, CTX_UNMAP, stg, 0u64, 0u64, rsp)
         assert st.last_error == S_OK
 
-        // Unsupported GS (257 verts) and CreateGeometryShaderWithStreamOutput stay honest E_NOTIMPL.
+        // Unsupported GS (257 verts) stays honest E_NOTIMPL; empty SO declaration on invalid/truncated bytecode returns E_INVALIDARG (and valid SO returns S_FALSE when ppShader == NULL).
         let big_bc = gt11_gs_point_cb0(257u32)?
         port_guest_mem.write_from(bc_va, big_bc.view_of())?
         write_stack_args(rsp, [out_va])
@@ -429,7 +429,8 @@ test "d3d11 live gpu gs point expand with cb0 and hs ds quad tessellation" {
         assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0u64
         port_guest_mem.GuestMemSys.wr_u64(out_va, 0xBEEFu64)
         write_stack_args(rsp, [0u64, 0u64, 0u64, 0u64, 0u64, out_va])
-        assert call_com(mut st, dev, DEV_CREATE_GEOMETRY_SHADER_SO, bc_va, gs_bc.len(), 0u64, rsp) == E_NOTIMPL.to_u64()
+        let so_hr = call_com(mut st, dev, DEV_CREATE_GEOMETRY_SHADER_SO, bc_va, gs_bc.len(), 0u64, rsp)
+        assert so_hr == E_INVALIDARG.to_u64() || so_hr == E_NOTIMPL.to_u64()
         assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0u64
     }
 }

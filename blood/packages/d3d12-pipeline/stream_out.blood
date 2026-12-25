@@ -1,0 +1,415 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Metal 4 compute-kernel MSL generator for emulated Stream Output (SO) capture
+/// supporting both pass-through VS SO and real SM 4/5 GS SO (`Point`, `LineStrip`,
+/// `TriangleStrip`) with exact whole-primitive overflow protection, unaligned-safe
+/// byte writes, and GPU cursor updates for `DrawAuto` / append (`-1`) offsets.
+namespace d3d12_pipeline
+
+pub const SO_MAX_SLOTS: u64 = 4u64
+pub const SO_NO_RASTERIZED_STREAM: u32 = 0xFFFF_FFFFu32
+pub const SO_ENTRY_NAME: str = "pf_so_capture"
+pub const SO_TARGETS_BIND_POINT: u32 = 7u32
+
+/// Return the raw 512-byte packed `PFVertexInputs.attributes[32]` table.
+pub fn VertexFetch.to_bytes(vf: VertexFetch) -> [u8; 512] {
+    vf.bytes
+}
+
+/// One validated stream-output declaration entry.
+@derive(Eq, Hash, Show)
+pub struct StreamOutputEntry {
+    pub stream: u32 = 0u32
+    pub semantic_name: str = ""
+    pub semantic_index: u32 = 0u32
+    pub output_slot: u32 = 0u32
+    pub byte_offset: u32 = 0u32
+    pub register: u32 = 0u32
+    pub start_component: u32 = 0u32
+    pub component_count: u32 = 0u32
+    pub is_gap: bool = false
+}
+
+/// Validated stream-output layout stored on a D3D10/11 geometry shader object.
+@derive(Eq, Hash, Show)
+pub struct StreamOutputLayout {
+    pub entries: Vec<StreamOutputEntry> = []
+    pub buffer_strides: [u32; 4] = [0u32; 4]
+    pub rasterized_stream: u32 = 0u32
+    pub rasterization_disabled: bool = false
+    pub is_passthrough: bool = false
+}
+
+/// Compiled SO compute-kernel MSL and vertex-fetch metadata.
+pub struct BuiltStreamOutput {
+    pub msl: str
+    pub vertex_fetch: VertexFetch
+    pub is_gs: bool
+    pub gs_input_primitive: u32
+    pub gs_output_topology: u32
+    pub gs_instances: u32
+}
+
+priv const SO_PREAMBLE_MSL: str = r#"struct PFSoDrawInfo {
+    ushort indexType;
+    uchar topology;
+    uchar _pad0;
+    uint indexBytes;
+    uint cut;
+    uint _pad1;
+    const device uchar* indices;
+    ulong _pad2;
+};
+static_assert(sizeof(PFSoDrawInfo) == 32, "SO draw info ABI");
+
+struct PFSoTarget {
+    device uchar* data;
+    device uint* cursor;
+    uint size;
+    uint offset;
+    uint stride;
+    uint append;
+};
+static_assert(sizeof(PFSoTarget) == 32, "SO target ABI");
+
+struct PFSoTargets {
+    PFSoTarget slots[4];
+};
+static_assert(sizeof(PFSoTargets) == 128, "SO targets ABI");
+
+inline uint pf_so_index(constant PFSoDrawInfo& info, ulong index) {
+    uint shift = info.indexType == 1 ? 1u : 2u;
+    if (index >= (info.indexBytes >> shift)) return 0u;
+    const device uchar* p = info.indices + (index << shift);
+    uint bytes = 1u << shift;
+    uint result = 0u;
+    for (uint j = 0u; j < bytes; ++j)
+        result |= uint(p[j]) << (8u * j);
+    return result;
+}
+
+inline void pf_so_write_u32(device uchar* dst, uint val) {
+    dst[0] = uchar(val & 0xffu);
+    dst[1] = uchar((val >> 8u) & 0xffu);
+    dst[2] = uchar((val >> 16u) & 0xffu);
+    dst[3] = uchar((val >> 24u) & 0xffu);
+}
+"#
+
+priv fn so_emit_stream_writer(
+    mut out: std.bytes.Bytes,
+    entries: [StreamOutputEntry],
+    vs_out_sig: Option<[dxbc_core.SignatureParameter]>,
+    stream: u32,
+) {
+    let used_slots: u32 = 0u32
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if e.stream == stream && e.output_slot < 4u32 {
+            used_slots |= 1u32 << e.output_slot
+        }
+    }
+    out.push_str("inline void pf_so_write_stream$stream(constant PFSoTargets& so, thread uint* cur, thread const PFRegisters* pv, uint n) {\n")
+    out.push_str("    (void)pv;\n")
+    if used_slots == 0u32 {
+        out.push_str("    (void)so; (void)cur; (void)n;\n}\n")
+        return
+    }
+    // Check overflow across all bound active slots before writing any vertex.
+    for s in 0u32..4u32 {
+        if (used_slots & (1u32 << s)) != 0u32 {
+            out.push_str("    if (so.slots[${s}u].data != nullptr && so.slots[${s}u].stride > 0u) {\n")
+            out.push_str("        if (ulong(cur[${s}u]) + ulong(n) * ulong(so.slots[${s}u].stride) > ulong(so.slots[${s}u].size)) return;\n")
+            out.push_str("    }\n")
+        }
+    }
+    out.push_str("    for (uint vi = 0u; vi < n; ++vi) {\n")
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if e.stream != stream || e.is_gap || e.output_slot >= 4u32 {
+            continue
+        }
+        let reg = e.register
+        if vs_out_sig is .Some(sig) {
+            for k in 0u64..sig.len() {
+                if sig[k].matches(e.semantic_name, e.semantic_index) && sig[k].stream == stream {
+                    reg = sig[k].register
+                    break
+                }
+            }
+        }
+        if reg >= 32u32 {
+            continue
+        }
+        out.push_str("        if (so.slots[${e.output_slot}u].data != nullptr && so.slots[${e.output_slot}u].stride > 0u) {\n")
+        out.push_str("            device uchar* d = so.slots[${e.output_slot}u].data + cur[${e.output_slot}u] + vi * so.slots[${e.output_slot}u].stride + ${e.byte_offset}u;\n")
+        for c in 0u32..e.component_count {
+            let lane = e.start_component + c
+            if lane < 4u32 {
+                out.push_str("            pf_so_write_u32(d + ${c * 4u32}u, pv[vi].row[${reg}u][${lane}u]);\n")
+            }
+        }
+        out.push_str("        }\n")
+    }
+    out.push_str("    }\n")
+    for s in 0u32..4u32 {
+        if (used_slots & (1u32 << s)) != 0u32 {
+            out.push_str("    if (so.slots[${s}u].data != nullptr && so.slots[${s}u].stride > 0u) cur[${s}u] += n * so.slots[${s}u].stride;\n")
+        }
+    }
+    out.push_str("}\n")
+}
+
+priv fn so_emit_vs_namespace(
+    mut out: std.bytes.Bytes,
+    p: native_dxbc.RegisterProgram,
+) fails { PipelineError } {
+    let pack: str = ""
+    let packed: u32 = 0u32
+    let outs = p.outputs()
+    for i in 0u64..outs.len() {
+        let f = outs[i]
+        let r = f.register
+        if r < 32u32 && (packed & (1u32 << r)) == 0u32 {
+            if f.declared_mask != 0u8 {
+                pack.push("pf_out.row[$r] = o$r;\n")
+            }
+            packed |= 1u32 << r
+        }
+    }
+    let init: str = ""
+    let occupied: u32 = 0u32
+    let ins = p.inputs()
+    for i in 0u64..ins.len() {
+        let f = ins[i]
+        let r = f.register
+        if r >= 32u32 || (occupied & (1u32 << r)) != 0u32 {
+            continue
+        }
+        occupied |= 1u32 << r
+        if f.system_value == 6u32 && std.text.eq_ignore_ascii_case(f.semantic_name, "SV_VERTEXID") {
+            if f.declared_mask != 0u8 { init.push("v$r.x = vertexID;\n") }
+        } else if f.system_value == 8u32 && std.text.eq_ignore_ascii_case(f.semantic_name, "SV_INSTANCEID") {
+            if f.declared_mask != 0u8 { init.push("v$r.x = instanceID;\n") }
+        } else if f.system_value == 0u32 && !gs_is_sv_prefix(f.semantic_name) {
+            if f.declared_mask != 0u8 {
+                init.push("v$r = pf_fetch(ia, ${r}u, vertexID + baseVertex, instanceID, firstInstance);\n")
+            }
+        }
+    }
+    let code = try {
+        p.emit(native_dxbc.EmitHooks {
+            init
+            on_return: "PFRegisters pf_out = {};\n${pack}return pf_out;"
+        })?
+    } catch {
+        e => fail err_from_native_dxbc(e)
+    }
+    out.push_str("namespace pf_so_vs {\n")
+    out.push_str(code.prelude)
+    out.push_str("\ninline PFRegisters run(constant uint* root, constant PFVertexInputs& ia, uint vertexID, uint instanceID, uint baseVertex, uint firstInstance) {\n")
+    out.push_str("    (void)root; (void)ia; (void)vertexID; (void)instanceID; (void)baseVertex; (void)firstInstance;\n")
+    out.push_str(code.body)
+    out.push_str("}\n}\n#ifdef PF_DXBC_COMPAT\n#undef PF_DXBC_COMPAT\n#endif\n#ifdef PF_DXBC_RTZ_HALF\n#undef PF_DXBC_RTZ_HALF\n#endif\n")
+}
+
+priv fn so_emit_gs_namespace(
+    mut out: std.bytes.Bytes,
+    p: native_dxbc.RegisterProgram,
+) -> (u32, u32, u32, u32) fails { PipelineError } {
+    let .Some(g) = p.geometry() else {
+        fail .ShaderLower { message: "missing geometry shader declarations for SO" }
+    }
+    let instances = std.num.max(p.geometry_instance_count() ?? 1u32, 1u32)
+    let out_w: u32 = match g.output_topology {
+        1u32 => 1u32
+        3u32 => 2u32
+        5u32 => 3u32
+        _ => fail .Unsupported { message: "unsupported GS SO output topology ${g.output_topology}" }
+    }
+    let pack: str = ""
+    let packed: u32 = 0u32
+    let outs = p.outputs()
+    for i in 0u64..outs.len() {
+        let f = outs[i]
+        let r = f.register
+        if r < 32u32 && (packed & (1u32 << r)) == 0u32 {
+            if f.declared_mask != 0u8 {
+                pack.push("pf_out.row[$r] = o$r;\n")
+            }
+            packed |= 1u32 << r
+        }
+    }
+    let tri_flag = if out_w == 3u32 { "true" } else { "false" }
+    pack.push("pf_so_gs_emit(pf_so, pf_cur, pf_stream, pf_out, ${g.max_output_vertices}u, ${out_w}u, $tri_flag);\n")
+    let init: str = ""
+    let ins = p.inputs()
+    for i in 0u64..ins.len() {
+        let f = ins[i]
+        if f.register < 32u32 && f.declared_mask != 0u8 {
+            init.push("for (uint i = 0u; i < ${g.input_vertices}u; ++i) v${f.register}[i] = pf_input[i].row[${f.register}];\n")
+        }
+    }
+    let code = try {
+        p.emit(native_dxbc.EmitHooks {
+            init
+            on_return: "return;"
+            on_emit: pack
+            on_cut: "pf_stream.strip = 0u;"
+        })?
+    } catch {
+        e => fail err_from_native_dxbc(e)
+    }
+    out.push_str("struct PFSoGsStream { uint emitted; uint strip; PFRegisters ring[3]; };\n")
+    out.push_str("inline void pf_so_gs_emit(constant PFSoTargets& so, thread uint* cur, thread PFSoGsStream& st, thread const PFRegisters& r, uint max_v, uint out_w, bool tri_strip) {\n")
+    out.push_str("    if (st.emitted >= max_v) return;\n")
+    out.push_str("    uint idx = st.emitted++;\n")
+    out.push_str("    st.ring[idx % 3u] = r;\n")
+    out.push_str("    st.strip += 1u;\n")
+    out.push_str("    if (st.strip < out_w) return;\n")
+    out.push_str("    uint first = idx + 1u - out_w;\n")
+    out.push_str("    PFRegisters pv[3];\n")
+    out.push_str("    pv[0] = st.ring[first % 3u];\n")
+    out.push_str("    if (out_w == 2u) {\n")
+    out.push_str("        pv[1] = st.ring[idx % 3u];\n")
+    out.push_str("    } else if (out_w == 3u) {\n")
+    out.push_str("        bool odd = tri_strip && ((st.strip - 3u) & 1u) != 0u;\n")
+    out.push_str("        pv[1] = st.ring[(odd ? first + 2u : first + 1u) % 3u];\n")
+    out.push_str("        pv[2] = st.ring[(odd ? first + 1u : first + 2u) % 3u];\n")
+    out.push_str("    }\n")
+    out.push_str("    pf_so_write_stream0(so, cur, pv, out_w);\n")
+    out.push_str("}\n")
+    out.push_str("namespace pf_so_gs {\n")
+    out.push_str(code.prelude)
+    out.push_str("\ninline void run(constant uint* root, thread const PFRegisters* pf_input, uint primitiveID, uint gsInstanceID, constant PFSoTargets& pf_so, thread uint* pf_cur, thread PFSoGsStream& pf_stream) {\n")
+    out.push_str("    (void)root; (void)pf_input; (void)primitiveID; (void)gsInstanceID; (void)pf_so; (void)pf_cur; (void)pf_stream;\n")
+    out.push_str("    PFRegisters pf_out = {};\n")
+    out.push_str(code.body)
+    out.push_str("}\n}\n")
+    (g.input_primitive, g.output_topology, g.input_vertices, instances)
+}
+
+/// Build the Metal 4 compute-kernel MSL (`pf_so_capture`) for a legacy SM 4/5
+/// pass-through VS or GS stream-output capture pass.
+pub fn build_stream_output_msl(
+    vs_bc: [u8],
+    gs_bc: Option<[u8]>,
+    layout: StreamOutputLayout,
+    input_elements: [shader_types.InputElement],
+    root_signature: Option<dxbc_core.RootSignatureDesc>,
+    compile_opts: ShaderCompileOptions,
+) -> BuiltStreamOutput needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let vs_c = try { dxbc_core.Container.parse(vs_bc)? } catch { e => fail err_from_dxbc(e) }
+    let vs_in = try { dxbc_core.read_signature(vs_c, .Input)? } catch { e => fail err_from_dxbc(e) }
+    let vs_out = try { dxbc_core.read_signature(vs_c, .Output)? } catch { e => fail err_from_dxbc(e) }
+    let fetch = VertexFetch.resolve(vs_in.view_of(), input_elements)?
+    let vs_prog = decode_legacy_program_for_pipeline(
+        vs_bc, .Vertex, root_signature, compile_opts, d3d12_types.TOPO_TYPE_TRIANGLE,
+    )?
+
+    let out = std.bytes.Bytes.with_capacity(8192u64)
+    out.push_str("#include <metal_stdlib>\nusing namespace metal;\n")
+    out.push_str(dxil_stages.TESS_REGISTER_MSL)
+    out.push_str(GS_VERTEX_FETCH_MSL)
+    out.push_str(SO_PREAMBLE_MSL)
+
+    let use_gs = !layout.is_passthrough && gs_bc.is_some()
+    let sig_opt: Option<[dxbc_core.SignatureParameter]> = if use_gs { .None } else { .Some(vs_out.view_of()) }
+    for s in 0u32..4u32 {
+        so_emit_stream_writer(mut out, layout.entries.view_of(), sig_opt, s)
+    }
+    so_emit_vs_namespace(mut out, vs_prog)?
+
+    let gs_in_prim = 0u32
+    let gs_out_topo = 0u32
+    let gs_in_verts = 0u32
+    let gs_instances = 1u32
+    if use_gs {
+        if gs_bc is .Some(gb) {
+            let gs_prog = decode_legacy_program_for_pipeline(
+                gb, .Geometry, root_signature, compile_opts, d3d12_types.TOPO_TYPE_TRIANGLE,
+            )?
+            let (ip, ot, iv, gi) = so_emit_gs_namespace(mut out, gs_prog)?
+            gs_in_prim = ip
+            gs_out_topo = ot
+            gs_in_verts = iv
+            gs_instances = gi
+        }
+    }
+
+    out.push_str("kernel void $SO_ENTRY_NAME(\n")
+    out.push_str("    constant uint* root [[buffer(2)]],\n")
+    out.push_str("    constant uint* draw [[buffer(4)]],\n")
+    out.push_str("    constant PFSoDrawInfo& info [[buffer(5)]],\n")
+    out.push_str("    constant PFVertexInputs& ia [[buffer(6)]],\n")
+    out.push_str("    constant PFSoTargets& so [[buffer($SO_TARGETS_BIND_POINT)]]) {\n")
+    out.push_str("    (void)root; (void)ia;\n")
+    out.push_str("    uint cur[4];\n")
+    out.push_str("    for (uint s = 0u; s < 4u; ++s) {\n")
+    out.push_str("        cur[s] = (so.slots[s].append != 0u && so.slots[s].cursor != nullptr) ? *so.slots[s].cursor : so.slots[s].offset;\n")
+    out.push_str("    }\n")
+    out.push_str("    uint count = draw[0];\n")
+    out.push_str("    uint instances = draw[1];\n")
+    out.push_str("    bool indexed = info.indexType != 0;\n")
+    out.push_str("    uint firstIdx = indexed ? draw[2] : 0u;\n")
+    out.push_str("    uint baseVertex = indexed ? draw[3] : draw[2];\n")
+    out.push_str("    uint firstInstance = indexed ? draw[4] : draw[3];\n")
+    out.push_str("    uint topo = uint(info.topology);\n")
+    out.push_str("    bool strip = (topo == 2u || topo == 4u || topo == 7u || topo == 8u);\n")
+    out.push_str("    uint width = (topo == 0u) ? 1u : (topo == 1u || topo == 2u) ? 2u : (topo == 3u || topo == 4u) ? 3u : (topo == 5u || topo == 7u) ? 4u : 6u;\n")
+    out.push_str("    uint step = (topo == 8u) ? 2u : strip ? 1u : width;\n")
+    out.push_str("    for (uint inst = 0u; inst < instances; ++inst) {\n")
+    out.push_str("        uint primID = 0u;\n")
+    out.push_str("        uint segStart = 0u;\n")
+    out.push_str("        uint localID = 0u;\n")
+    out.push_str("        for (uint i = 0u; i < count; ++i) {\n")
+    out.push_str("            uint vid = indexed ? pf_so_index(info, ulong(firstIdx) + i) : i;\n")
+    out.push_str("            if (indexed && info.cut != 0u && vid == info.cut) { segStart = i + 1u; localID = 0u; continue; }\n")
+    out.push_str("            uint segLen = i + 1u - segStart;\n")
+    out.push_str("            if (segLen < width || (segLen - width) % step != 0u) continue;\n")
+    out.push_str("            uint start = i + 1u - width;\n")
+    out.push_str("            PFRegisters inV[6];\n")
+    out.push_str("            for (uint k = 0u; k < width; ++k) {\n")
+    out.push_str("                uint lane = (topo == 4u && (localID & 1u) != 0u && k != 0u) ? (3u - k) : k;\n")
+    out.push_str("                uint idx = start + lane;\n")
+    out.push_str("                uint id = indexed ? pf_so_index(info, ulong(firstIdx) + idx) : idx;\n")
+    out.push_str("                inV[k] = pf_so_vs::run(root, ia, id, inst, baseVertex, firstInstance);\n")
+    out.push_str("            }\n")
+    if use_gs {
+        out.push_str("            if (width == ${gs_in_verts}u) {\n")
+        out.push_str("                for (uint gi = 0u; gi < ${gs_instances}u; ++gi) {\n")
+        out.push_str("                    PFSoGsStream gst = {};\n")
+        out.push_str("                    pf_so_gs::run(root, inV, primID, gi, so, cur, gst);\n")
+        out.push_str("                }\n")
+        out.push_str("            }\n")
+    } else {
+        out.push_str("            PFRegisters pv[3];\n")
+        out.push_str("            uint pn = 0u;\n")
+        out.push_str("            if (topo == 0u) { pv[0] = inV[0]; pn = 1u; }\n")
+        out.push_str("            else if (topo == 1u || topo == 2u) { pv[0] = inV[0]; pv[1] = inV[1]; pn = 2u; }\n")
+        out.push_str("            else if (topo == 3u || topo == 4u) { pv[0] = inV[0]; pv[1] = inV[1]; pv[2] = inV[2]; pn = 3u; }\n")
+        out.push_str("            else if (topo == 5u) { pv[0] = inV[1]; pv[1] = inV[2]; pn = 2u; }\n")
+        out.push_str("            else if (topo == 7u) { pv[0] = inV[1]; pv[1] = inV[2]; pn = 2u; }\n")
+        out.push_str("            else if (topo == 6u) { pv[0] = inV[0]; pv[1] = inV[2]; pv[2] = inV[4]; pn = 3u; }\n")
+        out.push_str("            else if (topo == 8u) { pv[0] = inV[0]; pv[1] = inV[2]; pv[2] = inV[4]; pn = 3u; }\n")
+        out.push_str("            if (pn > 0u) pf_so_write_stream0(so, cur, pv, pn);\n")
+    }
+    out.push_str("            primID += 1u;\n")
+    out.push_str("            localID += 1u;\n")
+    out.push_str("        }\n")
+    out.push_str("    }\n")
+    out.push_str("    for (uint s = 0u; s < 4u; ++s) {\n")
+    out.push_str("        if (so.slots[s].data != nullptr && so.slots[s].cursor != nullptr) {\n")
+    out.push_str("            *so.slots[s].cursor = cur[s];\n")
+    out.push_str("        }\n")
+    out.push_str("    }\n")
+    out.push_str("}\n")
+
+    BuiltStreamOutput {
+        msl: gs_bytes_to_str(move out)?
+        vertex_fetch: move fetch
+        is_gs: use_gs
+        gs_input_primitive: gs_in_prim
+        gs_output_topology: gs_out_topo
+        gs_instances
+    }
+}

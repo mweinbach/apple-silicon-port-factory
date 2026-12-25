@@ -15,14 +15,45 @@ pub const GLOBAL_SLOT_RECIPE_WRITER: u32 = 32u32
 priv struct GlobalRecipeState {
     writer: Option<metal_core.recipes.RecipeWriter>
     owned: bool
+    cache_only: bool
 }
 
 priv fn global_recipe_slot() -> Option<std.sync.Shared<std.sync.Mutex<GlobalRecipeState>>> needs { port_guest_mem.GuestMemSys } {
     metal_core.get_or_init_shared_slot<std.sync.Mutex<GlobalRecipeState>>(
         GLOBAL_SLOT_RECIPE_WRITER,
-        { => std.sync.Shared.new_mutex(GlobalRecipeState { writer: .None, owned: false }) },
+        { => std.sync.Shared.new_mutex(GlobalRecipeState { writer: .None, owned: false, cache_only: false }) },
         { move s => std.sync.Shared.release_mutex(move s) },
     )
+}
+
+/// Enable or disable process-wide `PORT_SHADER_BACKEND=cache-only` mode
+/// (stored in `GLOBAL_SLOT_RECIPE_WRITER` with zero additional global slots).
+pub fn set_cache_only(enabled: bool) needs { port_guest_mem.GuestMemSys } {
+    if !enabled && port_guest_mem.GuestMemSys.global_load(GLOBAL_SLOT_RECIPE_WRITER) == 0u64 {
+        return
+    }
+    let .Some(g) = global_recipe_slot() else { return }
+    defer std.sync.Shared.release_mutex(move g)
+    std.sync.Shared.with_mutex(g) { mut st => st.cache_only = enabled }
+}
+
+/// Return `true` when process-wide `cache-only` shader backend mode is enabled.
+pub fn is_cache_only() -> bool needs { port_guest_mem.GuestMemSys } {
+    let raw = port_guest_mem.GuestMemSys.global_load(GLOBAL_SLOT_RECIPE_WRITER)
+    let .Some(g) = metal_core.clone_shared_box<std.sync.Mutex<GlobalRecipeState>>(raw) else {
+        return false
+    }
+    defer std.sync.Shared.release_mutex(move g)
+    std.sync.Shared.with_mutex(g) { mut st => st.cache_only }
+}
+
+/// Return `true` when `PORT_SHADER_BACKEND` (or legacy `AW2_SHADER_BACKEND`)
+/// resolves to `BackendKind.CacheOnly`.
+pub fn is_cache_only_from_env() -> bool needs { std.sys.Env } {
+    shader_types.BackendKind.from_env_values(
+        std.sys.Env.var(shader_types.ENV_SHADER_BACKEND),
+        std.sys.Env.var(shader_types.ENV_SHADER_BACKEND_LEGACY),
+    ) == .Some(.CacheOnly)
 }
 
 /// Install or clear the process-wide optional `metal_core.recipes.RecipeWriter`
@@ -194,7 +225,7 @@ priv fn build_pending_compute_recipe(desc: ComputePipelineDesc) -> Option<Pendin
 
 priv fn build_pending_graphics_recipe(desc: GraphicsPipelineDesc) -> Option<PendingRecipe> {
     let .Some((vs_hash, vs_bytes)) = portable_shader_bytes(desc.vs) else { return .None }
-    let blobs: Vec<(shader_types.Hash128, Vec<u8>)> = Vec.with_capacity(3u64)
+    let blobs: Vec<(shader_types.Hash128, Vec<u8>)> = Vec.with_capacity(6u64)
     let rs_hash = collect_root_sig_blob(desc.root_signature, desc.root_sig_hash, mut blobs)
     blobs.push((vs_hash, move vs_bytes))
     let ps_hash: Option<shader_types.Hash128> = match desc.ps {
@@ -206,22 +237,76 @@ priv fn build_pending_graphics_recipe(desc: GraphicsPipelineDesc) -> Option<Pend
         .None => .None
     }
     let sc = if desc.sample_count == 0u32 { 1u32 } else { desc.sample_count }
-    let recipe = pso_manifest.PsoRecipe.Graphics {
-        rs_hash
-        vs_hash
-        ps_hash
-        blend: blend_to_portable(desc.blend)
-        sample_mask: desc.sample_mask
-        input_layout: desc.input_elements.clone()
-        strip_cut: desc.strip_cut_value
-        topology_type: desc.topology_type
-        rtv_formats: desc.rtv_formats.clone()
-        dsv_format: desc.dsv_format
-        sample_count: sc
-        lazy_icb: false
-        with_icb: desc.support_icb
-        immut_opt: false
-        pso_opt_v2: desc.pso_opt_v2
+    let recipe: pso_manifest.PsoRecipe = if desc.hs.is_some() || desc.ds.is_some() {
+        let .Some(hs) = desc.hs else { return .None }
+        let .Some(ds) = desc.ds else { return .None }
+        let .Some((hs_hash, hs_bytes)) = portable_shader_bytes(hs) else { return .None }
+        let .Some((ds_hash, ds_bytes)) = portable_shader_bytes(ds) else { return .None }
+        blobs.push((hs_hash, move hs_bytes))
+        blobs.push((ds_hash, move ds_bytes))
+        let gs_hash: Option<shader_types.Hash128> = match desc.gs {
+            .Some(gs) => {
+                let .Some((gh, gb)) = portable_shader_bytes(gs) else { return .None }
+                blobs.push((gh, move gb))
+                .Some(gh)
+            }
+            .None => .None
+        }
+        pso_manifest.PsoRecipe.Tessellation {
+            rs_hash
+            vs_hash
+            hs_hash
+            ds_hash
+            gs_hash
+            ps_hash
+            blend: blend_to_portable(desc.blend)
+            sample_mask: desc.sample_mask
+            input_layout: desc.input_elements.clone()
+            strip_cut: desc.strip_cut_value
+            topology_type: desc.topology_type
+            rtv_formats: desc.rtv_formats.clone()
+            dsv_format: desc.dsv_format
+            sample_count: sc
+            immut_opt: false
+            pso_opt_v2: desc.pso_opt_v2
+        }
+    } else if desc.gs is .Some(gs) {
+        let .Some((gs_hash, gs_bytes)) = portable_shader_bytes(gs) else { return .None }
+        blobs.push((gs_hash, move gs_bytes))
+        pso_manifest.PsoRecipe.Geometry {
+            rs_hash
+            vs_hash
+            gs_hash
+            ps_hash
+            blend: blend_to_portable(desc.blend)
+            sample_mask: desc.sample_mask
+            input_layout: desc.input_elements.clone()
+            strip_cut: desc.strip_cut_value
+            topology_type: desc.topology_type
+            rtv_formats: desc.rtv_formats.clone()
+            dsv_format: desc.dsv_format
+            sample_count: sc
+            immut_opt: false
+            pso_opt_v2: desc.pso_opt_v2
+        }
+    } else {
+        pso_manifest.PsoRecipe.Graphics {
+            rs_hash
+            vs_hash
+            ps_hash
+            blend: blend_to_portable(desc.blend)
+            sample_mask: desc.sample_mask
+            input_layout: desc.input_elements.clone()
+            strip_cut: desc.strip_cut_value
+            topology_type: desc.topology_type
+            rtv_formats: desc.rtv_formats.clone()
+            dsv_format: desc.dsv_format
+            sample_count: sc
+            lazy_icb: false
+            with_icb: desc.support_icb
+            immut_opt: false
+            pso_opt_v2: desc.pso_opt_v2
+        }
     }
     let payload = pso_manifest.encode_recipe(recipe)
     let key = shader_types.hash128(payload.view_of())

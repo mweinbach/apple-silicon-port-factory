@@ -976,44 +976,6 @@ priv fn placeholder_render_opts(
     }
 }
 
-priv fn compile_mesh_pso_with_archives(
-    compiler: port_metal4.Compiler,
-    archives: [port_metal4.Archive],
-    serializer: port_metal4.PipelineSerializer,
-    obj_fd: port_metal4.FunctionDescriptor,
-    mesh_fd: port_metal4.FunctionDescriptor,
-    fs_fd: port_metal4.FunctionDescriptor,
-    linking: port_metal4.MeshLinkingV4,
-    colors: [port_metal4.ColorAttachmentDesc],
-    opts: port_metal4.MeshRenderPipelineOpts,
-    label: str,
-) -> (port_metal4.RenderPipeline, bool) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
-    if probe_mesh_v4_archives(archives, obj_fd, mesh_fd, fs_fd, linking, colors, opts, label) is .Some(hit) {
-        return (hit, true)
-    }
-    let pso = try {
-        port_metal4.MeshRenderPipeline.new_v4(
-            compiler, [], serializer, obj_fd, mesh_fd, fs_fd, linking, colors, opts, label,
-        )?
-    } catch {
-        e => fail err_from_metal(e)
-    }
-    (pso, false)
-}
-
-priv fn compile_emulated_ps_opt(
-    dev: port_metal4.Device,
-    compiler: port_metal4.Compiler,
-    desc: GraphicsPipelineDesc,
-    vg: ValidatedGraphics,
-) -> Option<CompiledStage> needs { port_metal4.Metal4Ffi } fails { PipelineError } {
-    let .Some(ps_src) = desc.ps else { return .None }
-    let ps_lbl = "${non_empty_label(desc.label, "d3d12-gfx")}-ps"
-    let ps_opts = make_ps_lower_opts(desc, vg.blend, vg.samples)
-    let st = compile_shader_stage(dev, compiler, ps_src, .Fragment, desc.root_signature, ps_opts, desc.compile_opts, ps_lbl)?
-    .Some(move st)
-}
-
 priv fn make_lib_fn_desc(
     lib: port_metal4.Library,
     name: str,
@@ -1050,29 +1012,40 @@ priv fn gs_input_matches_topo_type(input_primitive: u32, topology_type: u32) -> 
     }
 }
 
-priv fn create_emulated_graphics_pipeline(
+priv fn create_emulated_graphics_core(
     dev: port_metal4.Device,
     compiler: port_metal4.Compiler,
-    archives: [port_metal4.Archive],
-    serializer: port_metal4.PipelineSerializer,
+    stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+    cache_opts: EmulatedCacheOpts,
     dss_opt: Option<port_metal4.DepthStencilState>,
     desc: GraphicsPipelineDesc,
-) -> (GraphicsPipeline, bool, port_metal4.RenderPipelineOpts, Vec<port_metal4.ColorAttachmentDesc>) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    mut stats: PsoBuildStats,
+    build_pso: (
+        shader_types.Hash128,
+        port_metal4.FunctionDescriptor,
+        port_metal4.FunctionDescriptor,
+        port_metal4.FunctionDescriptor,
+        port_metal4.MeshLinkingV4,
+        [port_metal4.ColorAttachmentDesc],
+        port_metal4.MeshRenderPipelineOpts,
+        str,
+    ) -> Result<(port_metal4.RenderPipeline, shader_types.CacheOutcomeKind), PipelineError> from { build_pso },
+) -> (GraphicsPipeline, shader_types.CacheOutcomeKind, port_metal4.RenderPipelineOpts, Vec<port_metal4.ColorAttachmentDesc>) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
     reject_unemulated_graphics_stages(desc)?
     // Preserve honest NotImplemented when any emulated stage supplies raw MSL/metallib
     // (including unpaired HS/DS checks in `d3d12_pipeline_tests`).
     let vs_kind = classify_emulated_source(desc.vs)?
     if vs_kind is .RawShader {
-        fail .NotImplemented { message: "emulated GS/tessellation pipelines require DXBC bytecode (raw MSL/metallib is not supported)" }
+        fail .NotImplemented { message: "emulated GS/tessellation pipelines require DXBC or DXIL bytecode (raw MSL/metallib is not supported)" }
     }
     if desc.gs is .Some(g) && classify_emulated_source(g)? is .RawShader {
-        fail .NotImplemented { message: "raw MSL/metallib geometry shaders are not implemented; supply DXBC bytecode" }
+        fail .NotImplemented { message: "raw MSL/metallib geometry shaders are not implemented; supply DXBC or DXIL bytecode" }
     }
     if desc.hs is .Some(h) && classify_emulated_source(h)? is .RawShader {
-        fail .NotImplemented { message: "raw MSL/metallib hull shaders are not implemented; supply DXBC bytecode" }
+        fail .NotImplemented { message: "raw MSL/metallib hull shaders are not implemented; supply DXBC or DXIL bytecode" }
     }
     if desc.ds is .Some(d) && classify_emulated_source(d)? is .RawShader {
-        fail .NotImplemented { message: "raw MSL/metallib domain shaders are not implemented; supply DXBC bytecode" }
+        fail .NotImplemented { message: "raw MSL/metallib domain shaders are not implemented; supply DXBC or DXIL bytecode" }
     }
     if desc.raw_input_layout.is_some() {
         fail .NotImplemented { message: "emulated GS/tessellation pipelines require input_elements (raw_input_layout is not supported)" }
@@ -1083,43 +1056,51 @@ priv fn create_emulated_graphics_pipeline(
         if has_hs != has_ds {
             fail .InvalidArgument { message: "tessellation requires both hull (HS) and domain (DS) shaders" }
         }
-        return compile_emulated_tessellation_graphics(dev, compiler, archives, serializer, dss_opt, desc)?
+        return compile_emulated_tessellation_graphics(
+            dev, compiler, stage_cache, cache_opts, dss_opt, desc, mut stats, build_pso,
+        )?
     }
-    compile_emulated_geometry_graphics(dev, compiler, archives, serializer, dss_opt, desc, move vs_kind)?
+    compile_emulated_geometry_graphics(
+        dev, compiler, stage_cache, cache_opts, dss_opt, desc, move vs_kind, mut stats, build_pso,
+    )?
 }
 
 priv fn compile_emulated_geometry_graphics(
     dev: port_metal4.Device,
     compiler: port_metal4.Compiler,
-    archives: [port_metal4.Archive],
-    serializer: port_metal4.PipelineSerializer,
+    stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+    cache_opts: EmulatedCacheOpts,
     dss_opt: Option<port_metal4.DepthStencilState>,
     desc: GraphicsPipelineDesc,
     move vs_kind: EmulatedStageBytes,
-) -> (GraphicsPipeline, bool, port_metal4.RenderPipelineOpts, Vec<port_metal4.ColorAttachmentDesc>) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
-    let vs_bytes = match move vs_kind {
-        .LegacyDxbc(b) => move b
-        .Dxil(_) => fail .NotImplemented {
-            message: "SM 6.x DXIL vertex shader emulation for GS is not implemented (requires dxil_bind/dxil_emit SeparateFunction and pf_geometry_object_v3 lowering)"
-        }
-        .RawShader => fail .NotImplemented { message: "raw MSL/metallib geometry shaders are not implemented" }
+    mut stats: PsoBuildStats,
+    build_pso: (
+        shader_types.Hash128,
+        port_metal4.FunctionDescriptor,
+        port_metal4.FunctionDescriptor,
+        port_metal4.FunctionDescriptor,
+        port_metal4.MeshLinkingV4,
+        [port_metal4.ColorAttachmentDesc],
+        port_metal4.MeshRenderPipelineOpts,
+        str,
+    ) -> Result<(port_metal4.RenderPipeline, shader_types.CacheOutcomeKind), PipelineError> from { build_pso },
+) -> (GraphicsPipeline, shader_types.CacheOutcomeKind, port_metal4.RenderPipelineOpts, Vec<port_metal4.ColorAttachmentDesc>) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    if vs_kind is .RawShader {
+        fail .NotImplemented { message: "raw MSL/metallib geometry shaders are not implemented" }
     }
     let .Some(gs_src) = desc.gs else {
         fail .InvalidArgument { message: "missing geometry shader" }
     }
-    let gs_bytes = match classify_emulated_source(gs_src)? {
-        .LegacyDxbc(b) => move b
-        .Dxil(_) => fail .NotImplemented {
-            message: "SM 6.x DXIL geometry shader emulation is not implemented (requires dxil_bind/dxil_emit PFGeometryPayload lowering)"
-        }
-        .RawShader => fail .NotImplemented { message: "raw MSL/metallib geometry shaders are not implemented" }
+    let gs_kind = classify_emulated_source(gs_src)?
+    if gs_kind is .RawShader {
+        fail .NotImplemented { message: "raw MSL/metallib geometry shaders are not implemented" }
     }
     let vg = validate_graphics_desc_core(dev, compiler, desc, true)?
     if desc.topology_type == d3d12_types.TOPO_TYPE_PATCH || desc.topology_type == d3d12_types.TOPO_TYPE_UNDEFINED {
         fail .InvalidArgument { message: "geometry shader pipeline requires Point, Line, or Triangle topology_type" }
     }
-    let vs_c = try { dxbc_core.Container.parse(vs_bytes.view_of())? } catch { e => fail err_from_dxbc(e) }
-    let gs_c = try { dxbc_core.Container.parse(gs_bytes.view_of())? } catch { e => fail err_from_dxbc(e) }
+    let vs_c = try { dxbc_core.Container.parse(emulated_stage_raw_bytes(vs_kind))? } catch { e => fail err_from_dxbc(e) }
+    let gs_c = try { dxbc_core.Container.parse(emulated_stage_raw_bytes(gs_kind))? } catch { e => fail err_from_dxbc(e) }
     match vs_c.program() {
         .Some(info) if info.kind == .Vertex => {}
         _ => fail .InvalidArgument { message: "expected vertex shader container" }
@@ -1136,28 +1117,26 @@ priv fn compile_emulated_geometry_graphics(
     gs_connect_signatures(vs_out.view_of(), gs_in.view_of(), .Geometry)?
     gs_check_raster_ps_link(gs_out.view_of(), desc.ps, true)?
 
-    let vs_prog = decode_legacy_program_for_pipeline(
-        vs_bytes.view_of(), .Vertex, desc.root_signature, desc.compile_opts, desc.topology_type,
-    )?
-    let gs_prog = decode_legacy_program_for_pipeline(
-        gs_bytes.view_of(), .Geometry, desc.root_signature, desc.compile_opts, desc.topology_type,
-    )?
-    let (vs_msl, vs_info) = emit_legacy_gs_object_msl(vs_prog)?
-    let gs_emit = emit_legacy_gs_mesh_msl(gs_prog)?
-    if !gs_input_matches_topo_type(gs_emit.g.input_primitive, desc.topology_type) {
+    let (vs_msl, vs_tag, vs_info) = lower_emulated_vs_stage(vs_kind, GS_OBJECT_ENTRY, false, desc)?
+    let gs_emit = lower_emulated_gs_stage(gs_kind, gs_c, GS_MESH_ENTRY, false, desc)?
+    if !gs_input_matches_topo_type(gs_emit.input_primitive, desc.topology_type) {
         fail .InvalidArgument {
-            message: "GS input primitive ${gs_emit.g.input_primitive} conflicts with PSO topology_type ${desc.topology_type}"
+            message: "GS input primitive ${gs_emit.input_primitive} conflicts with PSO topology_type ${desc.topology_type}"
         }
     }
 
     let lbl = non_empty_label(desc.label, "d3d12-gs")
     let math_mode = effective_native_math_mode(desc.compile_opts.dxbc_profile, desc.compile_opts.math_mode)
-    let vs_lib = compile_msl_library(compiler, "$lbl-vs-obj", vs_msl, desc.compile_opts.lang_version, math_mode, desc.compile_opts.round_to_zero)?
-    let gs_lib = match (try compile_msl_library(compiler, "$lbl-gs-mesh", gs_emit.msl, desc.compile_opts.lang_version, math_mode, desc.compile_opts.round_to_zero)) {
+    let vs_lib = compile_emulated_msl_stage(
+        dev, compiler, stage_cache, cache_opts, vs_msl, GS_OBJECT_ENTRY, vs_tag, math_mode, desc.compile_opts, "$lbl-vs-obj", mut stats,
+    )?
+    let gs_lib = match (try compile_emulated_msl_stage(
+        dev, compiler, stage_cache, cache_opts, gs_emit.msl, GS_MESH_ENTRY, gs_emit.producer_tag, math_mode, desc.compile_opts, "$lbl-gs-mesh", mut stats,
+    )) {
         .Ok(l) => l
         .Err(e) => { port_metal4.release(vs_lib.handle()); fail e }
     }
-    let ps_stage = match (try compile_emulated_ps_opt(dev, compiler, desc, vg)) {
+    let ps_stage = match (try compile_emulated_ps_opt_cached(dev, compiler, stage_cache, cache_opts, desc, vg, mut stats)) {
         .Ok(s) => move s
         .Err(e) => {
             port_metal4.release(vs_lib.handle())
@@ -1203,11 +1182,12 @@ priv fn compile_emulated_geometry_graphics(
         if !fs_fd.is_null() { port_metal4.release(fs_fd.handle()) }
     }
 
+    let pso_key = desc.cache_key()
     let mopts = build_emulated_mesh_opts(vg, desc, GS_ASSEMBLY_THREADS, 1u32, GS_PAYLOAD_BYTES, gs_emit.instances)
-    let (pso, archive_hit) = match (try compile_mesh_pso_with_archives(
-        compiler, archives, serializer, obj_fd, mesh_fd, fs_fd,
+    let (pso, outcome) = match build_pso(
+        pso_key, obj_fd, mesh_fd, fs_fd,
         port_metal4.MeshLinkingV4.none(), vg.colors.view_of(), mopts, lbl,
-    )) {
+    ) {
         .Ok(pair) => pair
         .Err(e) => {
             port_metal4.release(vs_lib.handle())
@@ -1260,19 +1240,19 @@ priv fn compile_emulated_geometry_graphics(
         slot_plan: vg.slot_plan
         vs_reflection: .Some(move vs_refl)
         ps_reflection: ps_refl
-        cache_key: desc.cache_key()
+        cache_key: pso_key
         support_icb: desc.support_icb
         gs_emu: .Some(GeometryEmulation {
             gs_library: gs_lib
             gs_entry: GS_MESH_ENTRY
-            input_primitive: gs_emit.g.input_primitive
-            max_output_vertices: gs_emit.g.max_output_vertices
-            output_topology: gs_emit.g.output_topology
+            input_primitive: gs_emit.input_primitive
+            max_output_vertices: gs_emit.max_output_vertices
+            output_topology: gs_emit.output_topology
             instance_count: gs_emit.instances
             vertex_fetch: move fetch
             gs_reflection: .Some(move gs_refl)
         })
         tess_emu: .None
     }
-    (move built, archive_hit, ropts, move colors_copy)
+    (move built, outcome, ropts, move colors_copy)
 }
