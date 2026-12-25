@@ -1,0 +1,171 @@
+/// Clean-room MIT/Apache-2.0 spherical-harmonics product (`D3DXSHMultiply2`..
+/// `D3DXSHMultiply6`) and general 3D rotation (`D3DXSHRotate`) for orders 2..=6.
+///
+/// Uses exact 8-point Gauss-Legendre polar quadrature paired with 16-point
+/// uniform azimuthal quadrature (exact for spherical polynomials up to degree
+/// 15, covering every triple product and rotated projection up to `l = 5`).
+/// Matches the real orthonormal SH basis with Condon-Shortley phase used by
+/// `d3dx_sh_eval_direction` and the row-vector convention of `d3dx_sh_rotate_z`.
+namespace win32_d3dx
+
+priv const GL8_NODES: [f64; 8] = [
+    0.96028985649753629
+    0.79666647741362684
+    0.52553240991632899
+    0.18343464249564978
+    -0.18343464249564978
+    -0.52553240991632899
+    -0.79666647741362684
+    -0.96028985649753629
+]
+
+priv const GL8_WEIGHTS: [f64; 8] = [
+    0.10122853629037679
+    0.22238103445337445
+    0.31370664587788738
+    0.36268378337836199
+    0.36268378337836199
+    0.31370664587788738
+    0.22238103445337445
+    0.10122853629037679
+]
+
+priv const SH_PHI_SAMPLES: u64 = 16
+
+priv fn sh_eval_dir_f64(ord: u64, x: f64, y: f64, z: f64) -> [f64; 36] {
+    let out: [f64; 36] = [0.0; 36]
+    let inv_4pi = 1.0 / (4.0 * std.f64.PI)
+    let sqrt2 = std.f64.sqrt(2.0)
+    let p_mm_base = 1.0
+    let cm = 1.0
+    let sm = 0.0
+    for m in 0u64..ord {
+        if m > 0u64 {
+            p_mm_base = -p_mm_base * (2u64 * m - 1u64).to_f64()
+            let next_c = x * cm - y * sm
+            let next_s = y * cm + x * sm
+            cm = next_c
+            sm = next_s
+        }
+        let p_prev2 = 0.0
+        let p_prev1 = p_mm_base
+        for l in m..ord {
+            let p_lm = if l == m {
+                p_mm_base
+            } else if l == m + 1u64 {
+                z * (2u64 * m + 1u64).to_f64() * p_mm_base
+            } else {
+                let lf = l.to_f64()
+                let mf = m.to_f64()
+                (z * (2.0 * lf - 1.0) * p_prev1 - (lf + mf - 1.0) * p_prev2) / (lf - mf)
+            }
+            let k_lm = std.f64.sqrt(
+                (2u64 * l + 1u64).to_f64() * inv_4pi * factorial_f64(l - m) / factorial_f64(l + m),
+            )
+            let center = l * (l + 1u64)
+            if m == 0u64 {
+                out[center] = k_lm * p_lm
+            } else {
+                let scale = sqrt2 * k_lm * p_lm
+                out[center + m] = scale * cm
+                out[center - m] = scale * sm
+            }
+            p_prev2 = p_prev1
+            p_prev1 = p_lm
+        }
+    }
+    out
+}
+
+/// `D3DXSHMultiply2`..`D3DXSHMultiply6(pOut, pA, pB) -> pOut` (aliasing-safe).
+pub fn d3dx_sh_multiply(
+    out_va: u64,
+    order: u32,
+    a_va: u64,
+    b_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 || a_va == 0u64 || b_va == 0u64 {
+        return 0u64
+    }
+    let .Some(n) = sh_count(order) else { return 0u64 }
+    let .Some(a) = guest_read_f32_arr36(a_va, n) else { return 0u64 }
+    let .Some(b) = guest_read_f32_arr36(b_va, n) else { return 0u64 }
+    let ord = order.to_u64()
+    let acc: [f64; 36] = [0.0; 36]
+    let wphi = (2.0 * std.f64.PI) / SH_PHI_SAMPLES.to_f64()
+    for zi in 0u64..8u64 {
+        let z = GL8_NODES[zi]
+        let wz = GL8_WEIGHTS[zi]
+        let r2 = 1.0 - z * z
+        let r = if r2 > 0.0 { std.f64.sqrt(r2) } else { 0.0 }
+        for pi in 0u64..SH_PHI_SAMPLES {
+            let (sp, cp) = std.f64.sin_cos(pi.to_f64() * wphi)
+            let ys = sh_eval_dir_f64(ord, r * cp, r * sp, z)
+            let fa = 0.0
+            let fb = 0.0
+            for i in 0u64..n {
+                fa += a[i].to_f64() * ys[i]
+                fb += b[i].to_f64() * ys[i]
+            }
+            let prod = fa * fb * wz * wphi
+            for i in 0u64..n {
+                acc[i] += prod * ys[i]
+            }
+        }
+    }
+    let out: [f32; 36] = [0.0f32; 36]
+    for i in 0u64..n {
+        out[i] = acc[i].to_f32()
+    }
+    if guest_write_f32_arr36(out_va, out, n) { out_va } else { 0u64 }
+}
+
+/// `D3DXSHRotate(pOut, Order, pMatrix, pIn) -> pOut` (aliasing-safe, orders 2..=6).
+pub fn d3dx_sh_rotate(
+    out_va: u64,
+    order: u32,
+    mat_va: u64,
+    in_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 || mat_va == 0u64 || in_va == 0u64 {
+        return 0u64
+    }
+    let .Some(n) = sh_count(order) else { return 0u64 }
+    let .Some(mat) = guest_read_mat4(mat_va) else { return 0u64 }
+    let .Some(src) = guest_read_f32_arr36(in_va, n) else { return 0u64 }
+    let ord = order.to_u64()
+    let acc: [f64; 36] = [0.0; 36]
+    let wphi = (2.0 * std.f64.PI) / SH_PHI_SAMPLES.to_f64()
+    let m00 = mat.m[0].to_f64(); let m01 = mat.m[1].to_f64(); let m02 = mat.m[2].to_f64()
+    let m10 = mat.m[4].to_f64(); let m11 = mat.m[5].to_f64(); let m12 = mat.m[6].to_f64()
+    let m20 = mat.m[8].to_f64(); let m21 = mat.m[9].to_f64(); let m22 = mat.m[10].to_f64()
+    for zi in 0u64..8u64 {
+        let z = GL8_NODES[zi]
+        let wz = GL8_WEIGHTS[zi]
+        let r2 = 1.0 - z * z
+        let r = if r2 > 0.0 { std.f64.sqrt(r2) } else { 0.0 }
+        for pi in 0u64..SH_PHI_SAMPLES {
+            let (sp, cp) = std.f64.sin_cos(pi.to_f64() * wphi)
+            let x = r * cp
+            let y = r * sp
+            let ys = sh_eval_dir_f64(ord, x, y, z)
+            let fv = 0.0
+            for i in 0u64..n {
+                fv += src[i].to_f64() * ys[i]
+            }
+            let rx = x * m00 + y * m10 + z * m20
+            let ry = x * m01 + y * m11 + z * m21
+            let rz = x * m02 + y * m12 + z * m22
+            let yr = sh_eval_dir_f64(ord, rx, ry, rz)
+            let wv = fv * wz * wphi
+            for i in 0u64..n {
+                acc[i] += wv * yr[i]
+            }
+        }
+    }
+    let out: [f32; 36] = [0.0f32; 36]
+    for i in 0u64..n {
+        out[i] = acc[i].to_f32()
+    }
+    if guest_write_f32_arr36(out_va, out, n) { out_va } else { 0u64 }
+}

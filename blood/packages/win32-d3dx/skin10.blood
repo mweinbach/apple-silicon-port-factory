@@ -1,0 +1,605 @@
+/// Clean-room MIT/Apache-2.0 `ID3DX10SkinInfo` (`D3DX10CreateSkinInfo`,
+/// `d3dx10mesh.h`, 20 vtable slots `0..=19`).
+///
+/// Supports unaligned guest buffers, atomic validation before mutation,
+/// `Compact` scaling modes (`0 = NO_SCALING`, `1 = SCALE_TO_1`,
+/// `2 = SCALE_TO_TOTAL`), and overlapping `DoSoftwareSkinning` source and
+/// destination ranges with independent strides.
+namespace win32_d3dx
+
+/// `IID_ID3DX10SkinInfo` (`{420BD604-1C76-4A34-A466-E45D0658A32C}`).
+pub const IID_ID3DX10SkinInfo: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x420B_D604, data2: 0x1C76, data3: 0x4A34
+    data4: [0xA4, 0x66, 0xE4, 0x5D, 0x06, 0x58, 0xA3, 0x2C]
+}
+
+priv const MAX_SKIN10_COUNT: u64 = 1_048_576
+priv const MAX_SKIN10_BONES: u64 = 65_536
+priv const MAX_SKIN10_CHANNELS: u64 = 64
+
+@derive(Copy)
+priv struct Skin10Influence {
+    vertex: u32
+    weight: f32
+}
+
+priv struct Skin10Bone {
+    influences: Vec<Skin10Influence>
+}
+
+priv struct Skin10Obj {
+    header_va: u64
+    refcount: u32
+    num_vertices: u32
+    bones: Vec<Skin10Bone>
+}
+
+@derive(Copy)
+priv struct Skin10Channel {
+    src_off: u32
+    dst_off: u32
+    is_normal: bool
+}
+
+/// `D3DX10CreateSkinInfo(ppSkinInfo) -> HRESULT`.
+pub fn d3dx10_create_skin_info(
+    mut state: D3dxState,
+    pp_skin_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_skin_va == 0u64 || !is_valid_guest_span(pp_skin_va, 8u64) {
+        return E_INVALIDARG
+    }
+    if state.destroyed {
+        return E_FAIL
+    }
+    let vtbl = ext_vtable_va(state, VTABLE_OFF_SKIN10)
+    if vtbl == 0u64 { return E_FAIL }
+    let idx = state.ext.skin10s.len().to_u32()
+    let .Some(hdr) = alloc_raw_com_header(mut state, vtbl, encode_header_tag(KIND_SKIN10, idx, 1u32)) else {
+        return E_OUTOFMEMORY
+    }
+    if !guest_wr_u64(pp_skin_va, hdr) {
+        poison_and_free_header(mut state, hdr)
+        return E_INVALIDARG
+    }
+    state.ext.skin10s.push(.Some(Skin10Obj {
+        header_va: hdr
+        refcount: 1u32
+        num_vertices: 0u32
+        bones: Vec.new()
+    }))
+    state.ext.ext_objects.insert(hdr, .Skin10(idx))
+    S_OK
+}
+
+priv fn skin10_max_bone_influences(obj: Skin10Obj) -> u32 {
+    let best = 0u64
+    for b in 0u64..obj.bones.len() {
+        let n = obj.bones[b].influences.len()
+        if n > best { best = n }
+    }
+    best.to_u32()
+}
+
+priv fn skin10_valid_weight(w: f32) -> bool {
+    std.f32.is_finite(w) && w >= 0.0f32 && w <= 1.0f32
+}
+
+priv fn skin10_remap_vertices(
+    mut obj: Skin10Obj,
+    new_count: u32,
+    remap_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let nc = new_count.to_u64()
+    if nc > MAX_SKIN10_COUNT { return E_OUTOFMEMORY }
+    if nc > 0u64 && remap_va == 0u64 { return E_INVALIDARG }
+    let map: Vec<u32> = Vec.with_capacity(nc)
+    if nc > 0u64 {
+        let .Some(raw) = guest_read_vec(remap_va, nc * 4u64, MAX_SKIN10_COUNT * 4u64) else {
+            return E_INVALIDARG
+        }
+        let rv = raw.view_of()
+        for i in 0u64..nc {
+            let old_v = std.bytes.load_u32_le(rv, i * 4u64)
+            if old_v >= obj.num_vertices { return E_INVALIDARG }
+            map.push(old_v)
+        }
+    }
+    let nb = obj.bones.len()
+    let new_bones: Vec<Skin10Bone> = Vec.with_capacity(nb)
+    for b in 0u64..nb {
+        let lookup: Map<u32, f32> = Map.new()
+        let old_inf = obj.bones[b].influences.view_of()
+        for k in 0u64..old_inf.len() {
+            lookup.insert(old_inf[k].vertex, old_inf[k].weight)
+        }
+        let rebuilt: Vec<Skin10Influence> = Vec.new()
+        for nv in 0u64..nc {
+            if lookup.lookup(map[nv]) is .Some(w) {
+                rebuilt.push(Skin10Influence { vertex: nv.to_u32(), weight: w })
+            }
+        }
+        new_bones.push(Skin10Bone { influences: move rebuilt })
+    }
+    obj.num_vertices = new_count
+    obj.bones = move new_bones
+    S_OK
+}
+
+priv fn skin10_remap_bones(
+    mut obj: Skin10Obj,
+    new_count: u32,
+    remap_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let nc = new_count.to_u64()
+    if nc > MAX_SKIN10_BONES { return E_OUTOFMEMORY }
+    if nc > 0u64 && remap_va == 0u64 { return E_INVALIDARG }
+    let old_nb = obj.bones.len()
+    let map: Vec<u32> = Vec.with_capacity(nc)
+    if nc > 0u64 {
+        let .Some(raw) = guest_read_vec(remap_va, nc * 4u64, MAX_SKIN10_BONES * 4u64) else {
+            return E_INVALIDARG
+        }
+        let rv = raw.view_of()
+        for i in 0u64..nc {
+            let old_b = std.bytes.load_u32_le(rv, i * 4u64)
+            if old_b.to_u64() >= old_nb { return E_INVALIDARG }
+            map.push(old_b)
+        }
+    }
+    let new_bones: Vec<Skin10Bone> = Vec.with_capacity(nc)
+    for nb in 0u64..nc {
+        let src = obj.bones[map[nb].to_u64()].influences.view_of()
+        let copy: Vec<Skin10Influence> = Vec.with_capacity(src.len())
+        for k in 0u64..src.len() {
+            copy.push(src[k])
+        }
+        new_bones.push(Skin10Bone { influences: move copy })
+    }
+    obj.bones = move new_bones
+    S_OK
+}
+
+priv fn skin10_add_bone_influences(
+    mut obj: Skin10Obj,
+    bone_idx: u32,
+    count: u32,
+    indices_va: u64,
+    weights_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let bi = bone_idx.to_u64()
+    if bi >= obj.bones.len() { return E_INVALIDARG }
+    let cnt = count.to_u64()
+    if cnt == 0u64 { return S_OK }
+    if cnt > MAX_SKIN10_COUNT || indices_va == 0u64 || weights_va == 0u64 {
+        return E_INVALIDARG
+    }
+    let .Some(idx_raw) = guest_read_vec(indices_va, cnt * 4u64, MAX_SKIN10_COUNT * 4u64) else {
+        return E_INVALIDARG
+    }
+    let .Some(wt_raw) = guest_read_vec(weights_va, cnt * 4u64, MAX_SKIN10_COUNT * 4u64) else {
+        return E_INVALIDARG
+    }
+    let seen: Set<u32> = Set.new()
+    let existing = obj.bones[bi].influences.view_of()
+    for k in 0u64..existing.len() {
+        let _ = seen.insert(existing[k].vertex)
+    }
+    let pending: Vec<Skin10Influence> = Vec.with_capacity(cnt)
+    let iv = idx_raw.view_of()
+    let wv = wt_raw.view_of()
+    for k in 0u64..cnt {
+        let v = std.bytes.load_u32_le(iv, k * 4u64)
+        let w = std.f32.from_bits(std.bytes.load_u32_le(wv, k * 4u64))
+        if v >= obj.num_vertices || !skin10_valid_weight(w) || !seen.insert(v) {
+            return E_INVALIDARG
+        }
+        pending.push(Skin10Influence { vertex: v, weight: w })
+    }
+    for k in 0u64..cnt {
+        obj.bones[bi].influences.push(pending[k])
+    }
+    S_OK
+}
+
+priv fn skin10_get_bone_influences(
+    obj: Skin10Obj,
+    bone_idx: u32,
+    offset: u32,
+    count: u32,
+    indices_va: u64,
+    weights_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let bi = bone_idx.to_u64()
+    if bi >= obj.bones.len() { return E_INVALIDARG }
+    let off = offset.to_u64()
+    let cnt = count.to_u64()
+    let .Some(end) = checked_add64(off, cnt) else { return E_INVALIDARG }
+    let inf = obj.bones[bi].influences.view_of()
+    if end > inf.len() { return E_INVALIDARG }
+    if cnt == 0u64 { return S_OK }
+    if indices_va == 0u64 || weights_va == 0u64 { return E_INVALIDARG }
+    let bytes = cnt * 4u64
+    if !is_valid_guest_span(indices_va, bytes) || !is_valid_guest_span(weights_va, bytes) {
+        return E_INVALIDARG
+    }
+    let ib = Vec.zeroed_u8(bytes)
+    let wb = Vec.zeroed_u8(bytes)
+    let im = ib.view_of_mut()
+    let wm = wb.view_of_mut()
+    for k in 0u64..cnt {
+        std.bytes.store_u32_le_slice(mut im, k * 4u64, inf[off + k].vertex)
+        std.bytes.store_u32_le_slice(mut wm, k * 4u64, std.f32.to_bits(inf[off + k].weight))
+    }
+    port_guest_mem.GuestMemSys.write_from(indices_va, ib.view_of(), bytes)
+    port_guest_mem.GuestMemSys.write_from(weights_va, wb.view_of(), bytes)
+    S_OK
+}
+
+@derive(Copy)
+priv struct BoneWeight {
+    bone: u32
+    weight: f32
+}
+
+priv fn skin10_compact(
+    mut obj: Skin10Obj,
+    max_per_vertex: u32,
+    scale_mode: u32,
+    min_weight: f32,
+) -> i32 {
+    if scale_mode > 2u32 || !std.f32.is_finite(min_weight) || min_weight < 0.0f32 {
+        return E_INVALIDARG
+    }
+    let nv = obj.num_vertices.to_u64()
+    let nb = obj.bones.len()
+    let doc_max = skin10_max_bone_influences(obj)
+    let enforce_limit = max_per_vertex <= doc_max
+    let per_v: Vec<Vec<BoneWeight>> = Vec.with_capacity(nv)
+    for _ in 0u64..nv {
+        per_v.push(Vec.new())
+    }
+    for b in 0u64..nb {
+        let inf = obj.bones[b].influences.view_of()
+        for k in 0u64..inf.len() {
+            let v = inf[k].vertex.to_u64()
+            if v < nv {
+                per_v[v].push(BoneWeight { bone: b.to_u32(), weight: inf[k].weight })
+            }
+        }
+    }
+    let kept_bones: Vec<Skin10Bone> = Vec.with_capacity(nb)
+    for _ in 0u64..nb {
+        kept_bones.push(Skin10Bone { influences: Vec.new() })
+    }
+    for v in 0u64..nv {
+        let orig = per_v[v].view_of()
+        let orig_len = orig.len()
+        if orig_len == 0u64 { continue }
+        let orig_total = 0.0f32
+        let filt: Vec<BoneWeight> = Vec.with_capacity(orig_len)
+        for k in 0u64..orig_len {
+            orig_total += orig[k].weight
+            if orig[k].weight > min_weight {
+                filt.push(orig[k])
+            }
+        }
+        if enforce_limit && max_per_vertex.to_u64() < filt.len() {
+            // Insertion sort by weight descending, breaking ties by ascending bone index.
+            let n = filt.len()
+            for i in 1u64..n {
+                let key = filt[i]
+                let j = i
+                while j > 0u64 {
+                    let prev = filt[j - 1u64]
+                    if prev.weight < key.weight || (prev.weight == key.weight && prev.bone > key.bone) {
+                        filt[j] = prev
+                        j -= 1u64
+                    } else {
+                        break
+                    }
+                }
+                filt[j] = key
+            }
+            let keep = max_per_vertex.to_u64()
+            while filt.len() > keep {
+                let _ = (try filt.pop()).is_ok()
+            }
+        }
+        let flen = filt.len()
+        if flen == 0u64 { continue }
+        let cur_total = 0.0f32
+        for k in 0u64..flen { cur_total += filt[k].weight }
+        if cur_total > 0.0f32 {
+            if scale_mode == 1u32 {
+                for k in 0u64..flen {
+                    filt[k].weight = if flen == 1u64 { 1.0f32 } else { filt[k].weight / cur_total }
+                }
+            } else if scale_mode == 2u32 && flen < orig_len {
+                for k in 0u64..flen {
+                    filt[k].weight = if flen == 1u64 {
+                        orig_total
+                    } else {
+                        (filt[k].weight * orig_total) / cur_total
+                    }
+                }
+            }
+        }
+        let vu = v.to_u32()
+        for k in 0u64..flen {
+            kept_bones[filt[k].bone.to_u64()].influences.push(Skin10Influence {
+                vertex: vu
+                weight: filt[k].weight
+            })
+        }
+    }
+    obj.bones = move kept_bones
+    S_OK
+}
+
+priv fn skin10_do_software_skinning(
+    obj: Skin10Obj,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let start_v = low_u32(a.rdx).to_u64()
+    let count_v = low_u32(a.r8).to_u64()
+    let src_va = a.r9
+    let .Some(src_stride_u) = a.try_arg(4u64) else { return E_INVALIDARG }
+    let .Some(dst_va) = a.try_arg(5u64) else { return E_INVALIDARG }
+    let .Some(dst_stride_u) = a.try_arg(6u64) else { return E_INVALIDARG }
+    let .Some(mats_va) = a.try_arg(7u64) else { return E_INVALIDARG }
+    let .Some(inv_mats_va) = a.try_arg(8u64) else { return E_INVALIDARG }
+    let .Some(ch_va) = a.try_arg(9u64) else { return E_INVALIDARG }
+    let .Some(num_ch_u) = a.try_arg(10u64) else { return E_INVALIDARG }
+    let src_stride = low_u32(src_stride_u).to_u64()
+    let dst_stride = low_u32(dst_stride_u).to_u64()
+    let num_ch = low_u32(num_ch_u).to_u64()
+    let .Some(end_v) = checked_add64(start_v, count_v) else { return E_INVALIDARG }
+    if end_v > obj.num_vertices.to_u64() { return E_INVALIDARG }
+    if count_v == 0u64 || num_ch == 0u64 { return S_OK }
+    if num_ch > MAX_SKIN10_CHANNELS || src_va == 0u64 || dst_va == 0u64 || ch_va == 0u64 {
+        return E_INVALIDARG
+    }
+    let nb = obj.bones.len()
+    if nb > 0u64 && mats_va == 0u64 { return E_INVALIDARG }
+    let .Some(ch_raw) = guest_read_vec(ch_va, num_ch * 12u64, MAX_SKIN10_CHANNELS * 12u64) else {
+        return E_INVALIDARG
+    }
+    let channels: Vec<Skin10Channel> = Vec.with_capacity(num_ch)
+    let cv = ch_raw.view_of()
+    for i in 0u64..num_ch {
+        let so = std.bytes.load_u32_le(cv, i * 12u64)
+        let doff = std.bytes.load_u32_le(cv, i * 12u64 + 4u64)
+        let is_n = std.bytes.load_u32_le(cv, i * 12u64 + 8u64) != 0u32
+        let .Some(s_end) = checked_add64(so.to_u64(), 12u64) else { return E_INVALIDARG }
+        let .Some(d_end) = checked_add64(doff.to_u64(), 12u64) else { return E_INVALIDARG }
+        if s_end > src_stride || d_end > dst_stride { return E_INVALIDARG }
+        channels.push(Skin10Channel { src_off: so, dst_off: doff, is_normal: is_n })
+    }
+    let .Some(src_bytes) = checked_mul64(end_v, src_stride) else { return E_INVALIDARG }
+    let .Some(dst_bytes) = checked_mul64(count_v, dst_stride) else { return E_INVALIDARG }
+    if !is_valid_guest_span(dst_va, dst_bytes) { return E_INVALIDARG }
+    let .Some(src_snap) = guest_read_vec(src_va, src_bytes, MAX_BUFFER_BYTES) else {
+        return E_INVALIDARG
+    }
+    let mats: Vec<Mat4> = Vec.with_capacity(nb)
+    let nmats: Vec<Mat4> = Vec.with_capacity(nb)
+    let n_src = if inv_mats_va != 0u64 { inv_mats_va } else { mats_va }
+    for b in 0u64..nb {
+        let .Some(m) = guest_read_mat4(mats_va + b * 64u64) else { return E_INVALIDARG }
+        let .Some(nm) = guest_read_mat4(n_src + b * 64u64) else { return E_INVALIDARG }
+        mats.push(m)
+        nmats.push(nm)
+    }
+    // Index bone influences for `[start_v, end_v)`.
+    let per_v: Vec<Vec<BoneWeight>> = Vec.with_capacity(count_v)
+    for _ in 0u64..count_v { per_v.push(Vec.new()) }
+    for b in 0u64..nb {
+        let inf = obj.bones[b].influences.view_of()
+        for k in 0u64..inf.len() {
+            let v = inf[k].vertex.to_u64()
+            if v >= start_v && v < end_v {
+                per_v[v - start_v].push(BoneWeight { bone: b.to_u32(), weight: inf[k].weight })
+            }
+        }
+    }
+    let sv = src_snap.view_of()
+    for i in 0u64..count_v {
+        let v_idx = start_v + i
+        let inf = per_v[i].view_of()
+        for ci in 0u64..num_ch {
+            let ch = channels[ci]
+            let sbase = v_idx * src_stride + ch.src_off.to_u64()
+            let sx = std.f32.from_bits(std.bytes.load_u32_le(sv, sbase))
+            let sy = std.f32.from_bits(std.bytes.load_u32_le(sv, sbase + 4u64))
+            let sz = std.f32.from_bits(std.bytes.load_u32_le(sv, sbase + 8u64))
+            let ox = 0.0f32
+            let oy = 0.0f32
+            let oz = 0.0f32
+            for k in 0u64..inf.len() {
+                let bw = inf[k]
+                let mat = if ch.is_normal { nmats[bw.bone.to_u64()] } else { mats[bw.bone.to_u64()] }
+                let tx = sx * mat.m[0] + sy * mat.m[4] + sz * mat.m[8] + (if ch.is_normal { 0.0f32 } else { mat.m[12] })
+                let ty = sx * mat.m[1] + sy * mat.m[5] + sz * mat.m[9] + (if ch.is_normal { 0.0f32 } else { mat.m[13] })
+                let tz = sx * mat.m[2] + sy * mat.m[6] + sz * mat.m[10] + (if ch.is_normal { 0.0f32 } else { mat.m[14] })
+                ox += bw.weight * tx
+                oy += bw.weight * ty
+                oz += bw.weight * tz
+            }
+            let dbase = dst_va + i * dst_stride + ch.dst_off.to_u64()
+            let _ = guest_write_vec3(dbase, Vec3 { x: ox, y: oy, z: oz })
+        }
+    }
+    S_OK
+}
+
+priv fn take_skin10(mut state: D3dxState, this_va: u64) -> Option<(u64, Skin10Obj)> {
+    let .Some(.Skin10(idx)) = state.ext.ext_objects.lookup(this_va) else { return .None }
+    let i = idx.to_u64()
+    let .Ok(prev) = try state.ext.skin10s.replace(i, .None) else { return .None }
+    match prev {
+        .Some(obj) => .Some((i, move obj))
+        .None => .None
+    }
+}
+
+priv fn dispatch_skin10_slot(
+    mut state: D3dxState,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let this_va = a.rcx
+    let .Some((i, obj)) = take_skin10(mut state, this_va) else {
+        return match slot {
+            1u64 | 2u64 | 3u64 | 4u64 | 5u64 | 13u64 => DispatchResult.ok_u64(0u64)
+            _ => DispatchResult.ok_hr(E_INVALIDARG)
+        }
+    }
+    if slot == 2u64 {
+        if obj.refcount > 1u32 {
+            obj.refcount -= 1u32
+            let rem = obj.refcount.to_u64()
+            let _ = (try state.ext.skin10s.replace(i, .Some(move obj))).is_ok()
+            return DispatchResult.ok_u64(rem)
+        }
+        let _ = state.ext.ext_objects.remove(obj.header_va)
+        poison_and_free_header(mut state, obj.header_va)
+        return DispatchResult.ok_u64(0u64)
+    }
+    let res = match slot {
+        0u64 => {
+            if !init_req_out_ptr(a.r8) {
+                DispatchResult.ok_hr(E_POINTER)
+            } else if guest_read_guid(a.rdx) is .Some(iid) {
+                if iid == IID_IUnknown || iid == IID_ID3DX10SkinInfo {
+                    if obj.refcount == std.u32.MAX {
+                        DispatchResult.ok_hr(E_OUTOFMEMORY)
+                    } else if guest_wr_u64(a.r8, this_va) {
+                        obj.refcount += 1u32
+                        DispatchResult.ok_hr(S_OK)
+                    } else {
+                        DispatchResult.ok_hr(E_POINTER)
+                    }
+                } else {
+                    DispatchResult.ok_hr(E_NOINTERFACE)
+                }
+            } else {
+                DispatchResult.ok_hr(E_POINTER)
+            }
+        }
+        1u64 => {
+            if obj.refcount < std.u32.MAX { obj.refcount += 1u32 }
+            DispatchResult.ok_u64(obj.refcount.to_u64())
+        }
+        3u64 => DispatchResult.ok_u64(obj.num_vertices.to_u64())
+        4u64 => DispatchResult.ok_u64(obj.bones.len())
+        5u64 => DispatchResult.ok_u64(skin10_max_bone_influences(obj).to_u64())
+        6u64 => {
+            let add = low_u32(a.rdx).to_u64()
+            if obj.num_vertices.to_u64() + add > MAX_SKIN10_COUNT {
+                DispatchResult.ok_hr(E_OUTOFMEMORY)
+            } else {
+                obj.num_vertices += add.to_u32()
+                DispatchResult.ok_hr(S_OK)
+            }
+        }
+        7u64 => DispatchResult.ok_hr(skin10_remap_vertices(mut obj, low_u32(a.rdx), a.r8))
+        8u64 => {
+            let add = low_u32(a.rdx).to_u64()
+            if obj.bones.len() + add > MAX_SKIN10_BONES {
+                DispatchResult.ok_hr(E_OUTOFMEMORY)
+            } else {
+                for _ in 0u64..add { obj.bones.push(Skin10Bone { influences: Vec.new() }) }
+                DispatchResult.ok_hr(S_OK)
+            }
+        }
+        9u64 => {
+            let bi = low_u32(a.rdx).to_u64()
+            if bi >= obj.bones.len() {
+                DispatchResult.ok_hr(E_INVALIDARG)
+            } else {
+                let _ = (try obj.bones.remove(bi)).is_ok()
+                DispatchResult.ok_hr(S_OK)
+            }
+        }
+        10u64 => DispatchResult.ok_hr(skin10_remap_bones(mut obj, low_u32(a.rdx), a.r8))
+        11u64 => {
+            let .Some(w_va) = a.try_arg(4u64) else {
+                let _ = (try state.ext.skin10s.replace(i, .Some(move obj))).is_ok()
+                return DispatchResult.ok_hr(E_INVALIDARG)
+            }
+            DispatchResult.ok_hr(skin10_add_bone_influences(mut obj, low_u32(a.rdx), low_u32(a.r8), a.r9, w_va))
+        }
+        12u64 => {
+            let bi = low_u32(a.rdx).to_u64()
+            if bi >= obj.bones.len() {
+                DispatchResult.ok_hr(E_INVALIDARG)
+            } else {
+                obj.bones[bi].influences.clear()
+                DispatchResult.ok_hr(S_OK)
+            }
+        }
+        13u64 => {
+            let bi = low_u32(a.rdx).to_u64()
+            if bi >= obj.bones.len() {
+                DispatchResult.ok_u64(0u64)
+            } else {
+                DispatchResult.ok_u64(obj.bones[bi].influences.len())
+            }
+        }
+        14u64 => {
+            let iv = a.try_arg(4u64) ?? 0u64
+            let wv = a.try_arg(5u64) ?? 0u64
+            DispatchResult.ok_hr(skin10_get_bone_influences(obj, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9), iv, wv))
+        }
+        15u64 => {
+            let bi = low_u32(a.rdx).to_u64()
+            let target_v = low_u32(a.r8)
+            let out_va = a.r9
+            if bi >= obj.bones.len() || out_va == 0u64 || !is_valid_guest_span(out_va, 4u64) {
+                DispatchResult.ok_hr(E_INVALIDARG)
+            } else {
+                let inf = obj.bones[bi].influences.view_of()
+                let found_hr = E_INVALIDARG
+                for k in 0u64..inf.len() {
+                    if inf[k].vertex == target_v {
+                        let _ = guest_wr_u32(out_va, k.to_u32())
+                        found_hr = S_OK
+                        break
+                    }
+                }
+                DispatchResult.ok_hr(found_hr)
+            }
+        }
+        16u64 => {
+            let bi = low_u32(a.rdx).to_u64()
+            let ii = low_u32(a.r8).to_u64()
+            let w = std.f32.from_bits(low_u32(a.xmm3))
+            if bi >= obj.bones.len() || ii >= obj.bones[bi].influences.len() || !skin10_valid_weight(w) {
+                DispatchResult.ok_hr(E_INVALIDARG)
+            } else {
+                obj.bones[bi].influences[ii].weight = w
+                DispatchResult.ok_hr(S_OK)
+            }
+        }
+        17u64 => {
+            let bi = low_u32(a.rdx).to_u64()
+            let ii = low_u32(a.r8).to_u64()
+            let out_va = a.r9
+            if bi >= obj.bones.len() || ii >= obj.bones[bi].influences.len() || out_va == 0u64 {
+                DispatchResult.ok_hr(E_INVALIDARG)
+            } else if guest_wr_f32(out_va, obj.bones[bi].influences[ii].weight) {
+                DispatchResult.ok_hr(S_OK)
+            } else {
+                DispatchResult.ok_hr(E_INVALIDARG)
+            }
+        }
+        18u64 => DispatchResult.ok_hr(skin10_compact(
+            mut obj, low_u32(a.rdx), low_u32(a.r8), std.f32.from_bits(low_u32(a.xmm3)),
+        ))
+        19u64 => DispatchResult.ok_hr(skin10_do_software_skinning(obj, a))
+        _ => DispatchResult.ok_hr(E_NOTIMPL)
+    }
+    let _ = (try state.ext.skin10s.replace(i, .Some(move obj))).is_ok()
+    res
+}

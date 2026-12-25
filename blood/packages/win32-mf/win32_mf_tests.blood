@@ -190,12 +190,20 @@ test "startup shutdown refcount lock platform and not initialized guard" {
         assert st.startup_count() == 0u32
         assert !st.is_platform_active()
         assert guest_wr_u64(out_va, SENTINEL_PTR)
-        assert mf_create_attributes(mut st, out_va, 4) == MF_E_PLATFORM_NOT_INITIALIZED
-        assert guest_rd_u64(out_va) == .Some(0u64)
         assert mf_allocate_work_queue(mut st, out_va) == MF_E_PLATFORM_NOT_INITIALIZED
+        assert guest_rd_u32(out_va) == .Some(0u32)
         assert mf_lock_platform(mut st) == MF_E_PLATFORM_NOT_INITIALIZED
         assert mf_unlock_platform(mut st) == MF_E_PLATFORM_NOT_INITIALIZED
-        assert mf_create_event_queue(mut st, out_va) == MF_E_PLATFORM_NOT_INITIALIZED
+        // Standalone object factories succeed prior to MFStartup.
+        assert mf_create_attributes(mut st, out_va, 4) == S_OK
+        let pre_attr = guest_rd_u64(out_va) ?? 0u64
+        assert pre_attr != 0u64 && com_release(mut st, pre_attr) == 0u32
+        assert mf_create_media_type(mut st, out_va) == S_OK
+        let pre_mt = guest_rd_u64(out_va) ?? 0u64
+        assert pre_mt != 0u64 && com_release(mut st, pre_mt) == 0u32
+        assert mf_create_event_queue(mut st, out_va) == S_OK
+        let pre_eq = guest_rd_u64(out_va) ?? 0u64
+        assert pre_eq != 0u64 && com_release(mut st, pre_eq) == 0u32
 
         // Invalid startup versions are rejected.
         assert mf_startup(mut st, 0x0002_006Fu32, MFSTARTUP_FULL) == MF_E_BAD_STARTUP_VERSION
@@ -218,7 +226,10 @@ test "startup shutdown refcount lock platform and not initialized guard" {
         assert st.is_platform_active()
         assert mf_unlock_platform(mut st) == S_OK
         assert !st.is_platform_active()
-        assert mf_create_attributes(mut st, out_va, 1) == MF_E_PLATFORM_NOT_INITIALIZED
+        assert mf_allocate_work_queue(mut st, out_va) == MF_E_PLATFORM_NOT_INITIALIZED
+        assert mf_create_attributes(mut st, out_va, 1) == S_OK
+        let post_attr = guest_rd_u64(out_va) ?? 0u64
+        assert post_attr != 0u64 && com_release(mut st, post_attr) == 0u32
 
         // Extra shutdown while stopped is a safe no-op.
         assert mf_shutdown(mut st) == S_OK
@@ -1184,8 +1195,8 @@ test "mf stride image size buffer wrapper dxgi stubs and scheduled periodic work
         assert guest_rd_u64(out) == .Some(0u64)
         assert mf_create_dxgi_buffer(0, 0, 0) == E_POINTER
 
-        // MFCreateMediaBufferWrapper lifecycle and parent refcount retention.
-        assert mf_create_media_buffer_wrapper(mut st, 0, 0, 0, out) == MF_E_PLATFORM_NOT_INITIALIZED
+        // MFCreateMediaBufferWrapper lifecycle and parent refcount retention (works pre-MFStartup).
+        assert mf_create_media_buffer_wrapper(mut st, 0, 0, 0, out) == E_INVALIDARG
         assert mf_startup(mut st, MF_VERSION, 0) == S_OK
         let pp_parent = mem + 0x60
         let pp_wrap = mem + 0x70
@@ -1233,11 +1244,12 @@ test "mf stride image size buffer wrapper dxgi stubs and scheduled periodic work
         assert mf_unlock_work_queue(mut st, ser_q) == S_OK
         assert st.work_queue_count() == 0u64
 
-        // MFPutWaitingWorkItem -> honest E_NOTIMPL after validation.
+        // MFPutWaitingWorkItem -> honest E_NOTIMPL (NULL hEvent is permitted by MF).
         let pkey = mem + 0xB0
         assert guest_wr_u64(pkey, SENTINEL_PTR)
-        assert mf_put_waiting_work_item(st, 0, 0, 0x1000, pkey) == E_INVALIDARG
+        assert mf_put_waiting_work_item(st, 0, 0, 0, pkey) == E_INVALIDARG
         assert guest_rd_u64(pkey) == .Some(0u64)
+        assert mf_put_waiting_work_item(st, 0, -1, 0x1000, pkey) == E_NOTIMPL
         assert mf_put_waiting_work_item(st, 0x40, 0, 0x1000, pkey) == E_NOTIMPL
 
         // MFScheduleWorkItem / MFCancelWorkItem.
@@ -1273,5 +1285,50 @@ test "mf stride image size buffer wrapper dxgi stubs and scheduled periodic work
             assert (try reg.resolve_name(DLL_MFPLAT, n)) == .Ok(.FnPtr(va))
         }
         assert st.live_object_count() == 0u32
+    }
+}
+
+test "async result exposes 64-byte MFASYNCRESULT layout and pre-startup shutdown gates" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = MfState.new()
+        let mem = alloc_scratch()
+        let out = mem + 0x11
+        let cb_va = 0x0000_0001_2345_6780u64
+        let state_va = 0x0000_0001_2345_6788u64
+
+        assert mf_create_async_result(mut st, 0u64, cb_va, state_va, out) == S_OK
+        let ar = guest_rd_u64(out) ?? 0u64
+        assert ar != 0u64
+        assert guest_rd_u64(ar) == .Some(st.vtable_va(.AsyncResult))
+        // OVERLAPPED (+8..+40) is zero-initialized.
+        for off in 0u64..4u64 {
+            assert guest_rd_u64(ar + 8u64 + off * 8u64) == .Some(0u64)
+        }
+        // pCallback (+40), hrStatusResult (+48), dwBytesTransferred (+52), hEvent (+56).
+        assert guest_rd_u64(ar + 40u64) == .Some(cb_va)
+        assert guest_rd_u32(ar + 48u64) == .Some(0u32)
+        assert guest_rd_u32(ar + 52u64) == .Some(0u32)
+        assert guest_rd_u64(ar + 56u64) == .Some(0u64)
+
+        // Dispatching slot 5 (SetStatus) updates both internal status and guest +48 field.
+        let .Some(set_va) = vtable_slot_va(.AsyncResult, 5u32) else { assert false; return }
+        let cancel_hr = MF_E_NOT_FOUND.cast_unsigned().to_u64()
+        assert dispatch_va(mut st, set_va, Win64Args.from_host_call(ar, cancel_hr, 0, 0, 0)) == .Some(0u64)
+        assert guest_rd_u32(ar + 48u64) == .Some(MF_E_NOT_FOUND.cast_unsigned())
+        assert ar_get_status(st, ar) == MF_E_NOT_FOUND
+
+        // Guest OVERLAPPED mutations remain intact and are zeroed on release.
+        assert guest_wr_u64(ar + 16u64, 0x1234u64)
+        assert com_release(mut st, ar) == 0u32
+        assert st.retired_va_count() >= 1u64
+        assert guest_rd_u64(ar + 16u64) == .Some(0u64)
+        assert guest_rd_u64(ar + 40u64) == .Some(0u64)
+
+        // Post-destroy calls return MF_E_SHUTDOWN.
+        st.destroy()
+        assert mf_create_attributes(mut st, out, 1) == MF_E_SHUTDOWN
+        assert mf_create_media_type(mut st, out) == MF_E_SHUTDOWN
+        assert mf_create_async_result(mut st, 0, 0, 0, out) == MF_E_SHUTDOWN
+        free_scratch(mem)
     }
 }

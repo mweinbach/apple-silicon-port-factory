@@ -1,0 +1,710 @@
+/// Clean-room MIT/Apache-2.0 `ID3DXKeyframedAnimationSet`
+/// (`D3DXCreateKeyframedAnimationSet`, `d3dx9anim.h`, 35 vtable slots `0..=34`).
+///
+/// Inherits `ID3DXAnimationSet` (`3..=10`). Copies the clip name, per-animation
+/// names, and callback keys into owned state (with guest-heap NUL-terminated
+/// strings for `GetName` / `GetAnimationNameByIndex`). `Compress` (slot 33)
+/// returns honest `E_NOTIMPL` after zeroing `*ppCompressedData`.
+namespace win32_d3dx
+
+/// `IID_ID3DXAnimationSet` (`{698CFB3F-9289-4D95-9A57-33A94B5A65F9}`).
+pub const IID_ID3DXAnimationSet: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x698C_FB3F, data2: 0x9289, data3: 0x4D95
+    data4: [0x9A, 0x57, 0x33, 0xA9, 0x4B, 0x5A, 0x65, 0xF9]
+}
+
+/// `IID_ID3DXKeyframedAnimationSet` (`{FA4E8E3A-9786-407D-8B4C-5995893764AF}`).
+pub const IID_ID3DXKeyframedAnimationSet: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xFA4E_8E3A, data2: 0x9786, data3: 0x407D
+    data4: [0x8B, 0x4C, 0x59, 0x95, 0x89, 0x37, 0x64, 0xAF]
+}
+
+priv const D3DXPLAY_LOOP: u32 = 0
+priv const D3DXPLAY_ONCE: u32 = 1
+priv const D3DXPLAY_PINGPONG: u32 = 2
+priv const D3DXCB_EXCLUDING_INITIAL: u32 = 1
+priv const D3DXCB_BEHIND_INITIAL: u32 = 2
+priv const MAX_ANIM_KEYS: u64 = 1_048_576
+priv const MAX_ANIM_TRACKS: u64 = 65_536
+
+@derive(Copy)
+priv struct Vec3Key {
+    time: f32
+    val: Vec3
+}
+
+@derive(Copy)
+priv struct QuatKey {
+    time: f32
+    val: Vec4
+}
+
+@derive(Copy)
+priv struct CallbackKey {
+    time: f32
+    data_va: u64
+}
+
+priv struct KeyAnimTrack {
+    name_va: u64
+    name_bytes: Vec<u8>
+    scales: Vec<Vec3Key>
+    rotations: Vec<QuatKey>
+    translations: Vec<Vec3Key>
+}
+
+priv struct KeyAnimSetObj {
+    header_va: u64
+    name_va: u64
+    refcount: u32
+    ticks_per_sec: f64
+    playback: u32
+    max_anims: u32
+    callbacks: Vec<CallbackKey>
+    tracks: Vec<KeyAnimTrack>
+}
+
+priv fn read_vec3_keys(va: u64, count: u32) -> Option<Vec<Vec3Key>> needs { port_guest_mem.GuestMemSys } {
+    let n = count.to_u64()
+    if n == 0u64 { return .Some(Vec.new()) }
+    if n > MAX_ANIM_KEYS || va == 0u64 { return .None }
+    let raw = guest_read_vec(va, n * 16u64, MAX_ANIM_KEYS * 16u64)?
+    let rv = raw.view_of()
+    let out: Vec<Vec3Key> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let off = i * 16u64
+        out.push(Vec3Key {
+            time: std.f32.from_bits(std.bytes.load_u32_le(rv, off))
+            val: Vec3 {
+                x: std.f32.from_bits(std.bytes.load_u32_le(rv, off + 4u64))
+                y: std.f32.from_bits(std.bytes.load_u32_le(rv, off + 8u64))
+                z: std.f32.from_bits(std.bytes.load_u32_le(rv, off + 12u64))
+            }
+        })
+    }
+    .Some(move out)
+}
+
+priv fn read_quat_keys(va: u64, count: u32) -> Option<Vec<QuatKey>> needs { port_guest_mem.GuestMemSys } {
+    let n = count.to_u64()
+    if n == 0u64 { return .Some(Vec.new()) }
+    if n > MAX_ANIM_KEYS || va == 0u64 { return .None }
+    let raw = guest_read_vec(va, n * 20u64, MAX_ANIM_KEYS * 20u64)?
+    let rv = raw.view_of()
+    let out: Vec<QuatKey> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let off = i * 20u64
+        out.push(QuatKey {
+            time: std.f32.from_bits(std.bytes.load_u32_le(rv, off))
+            val: Vec4 {
+                x: std.f32.from_bits(std.bytes.load_u32_le(rv, off + 4u64))
+                y: std.f32.from_bits(std.bytes.load_u32_le(rv, off + 8u64))
+                z: std.f32.from_bits(std.bytes.load_u32_le(rv, off + 12u64))
+                w: std.f32.from_bits(std.bytes.load_u32_le(rv, off + 16u64))
+            }
+        })
+    }
+    .Some(move out)
+}
+
+priv fn write_vec3_key(va: u64, k: Vec3Key) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(va, 16u64) { return false }
+    let raw: [u8; 16] = [0u8; 16]
+    std.bytes.store_u32_le_slice(mut raw, 0u64, std.f32.to_bits(k.time))
+    std.bytes.store_u32_le_slice(mut raw, 4u64, std.f32.to_bits(k.val.x))
+    std.bytes.store_u32_le_slice(mut raw, 8u64, std.f32.to_bits(k.val.y))
+    std.bytes.store_u32_le_slice(mut raw, 12u64, std.f32.to_bits(k.val.z))
+    port_guest_mem.GuestMemSys.write_from(va, raw, 16u64)
+    true
+}
+
+priv fn write_quat_key(va: u64, k: QuatKey) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(va, 20u64) { return false }
+    let raw: [u8; 20] = [0u8; 20]
+    std.bytes.store_u32_le_slice(mut raw, 0u64, std.f32.to_bits(k.time))
+    std.bytes.store_u32_le_slice(mut raw, 4u64, std.f32.to_bits(k.val.x))
+    std.bytes.store_u32_le_slice(mut raw, 8u64, std.f32.to_bits(k.val.y))
+    std.bytes.store_u32_le_slice(mut raw, 12u64, std.f32.to_bits(k.val.z))
+    std.bytes.store_u32_le_slice(mut raw, 16u64, std.f32.to_bits(k.val.w))
+    port_guest_mem.GuestMemSys.write_from(va, raw, 20u64)
+    true
+}
+
+priv fn write_cb_key(va: u64, k: CallbackKey) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(va, 16u64) { return false }
+    let raw: [u8; 16] = [0u8; 16]
+    std.bytes.store_u32_le_slice(mut raw, 0u64, std.f32.to_bits(k.time))
+    std.bytes.store_u64_le_slice(mut raw, 8u64, k.data_va)
+    port_guest_mem.GuestMemSys.write_from(va, raw, 16u64)
+    true
+}
+
+priv fn read_cb_key(va: u64) -> Option<CallbackKey> needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 || !is_valid_guest_span(va, 16u64) { return .None }
+    let raw: [u8; 16] = [0u8; 16]
+    port_guest_mem.GuestMemSys.read_into(va, mut raw, 16u64)
+    .Some(CallbackKey {
+        time: std.f32.from_bits(std.bytes.load_u32_le(raw, 0u64))
+        data_va: std.bytes.load_u64_le(raw, 8u64)
+    })
+}
+
+/// `D3DXCreateKeyframedAnimationSet(pName, TicksPerSecond, Playback, MaxAnimations,
+/// NumCallbackKeys, pCallbackKeys, ppAnimationSet) -> HRESULT`.
+pub fn d3dx_create_keyframed_animation_set(
+    mut state: D3dxState,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let name_va = a.rcx
+    let tps = std.f64.from_bits(a.xmm1)
+    let playback = low_u32(a.r8)
+    let max_anims = low_u32(a.r9)
+    let .Some(num_cb_u) = a.try_arg(4u64) else { return D3DERR_INVALIDCALL }
+    let .Some(cb_va) = a.try_arg(5u64) else { return D3DERR_INVALIDCALL }
+    let .Some(pp_set_va) = a.try_arg(6u64) else { return D3DERR_INVALIDCALL }
+    let num_cb = low_u32(num_cb_u).to_u64()
+    if name_va == 0u64 || pp_set_va == 0u64 || max_anims == 0u32
+        || playback > D3DXPLAY_PINGPONG
+        || !std.f64.is_finite(tps) || tps <= 0.0
+        || (num_cb > 0u64 && cb_va == 0u64)
+        || num_cb > MAX_ANIM_KEYS
+        || !is_valid_guest_span(pp_set_va, 8u64)
+    {
+        return D3DERR_INVALIDCALL
+    }
+    if state.destroyed { return E_FAIL }
+    let .Some(name_bytes) = guest_read_raw_cstr(name_va, MAX_PATH_UNITS) else {
+        return D3DERR_INVALIDCALL
+    }
+    let callbacks: Vec<CallbackKey> = Vec.with_capacity(num_cb)
+    for i in 0u64..num_cb {
+        let .Some(ck) = read_cb_key(cb_va + i * 16u64) else { return D3DERR_INVALIDCALL }
+        callbacks.push(ck)
+    }
+    let .Some(owned_name) = guest_alloc_cstr_bytes(mut state, name_bytes.view_of()) else {
+        return E_OUTOFMEMORY
+    }
+    let vtbl = ext_vtable_va(state, VTABLE_OFF_KEYANIM)
+    let idx = state.ext.keyanims.len().to_u32()
+    let .Some(hdr) = alloc_raw_com_header(mut state, vtbl, encode_header_tag(KIND_KEYANIM, idx, 1u32)) else {
+        let _ = (try state.heap.free(owned_name)).is_ok()
+        return E_OUTOFMEMORY
+    }
+    if !guest_wr_u64(pp_set_va, hdr) {
+        poison_and_free_header(mut state, hdr)
+        let _ = (try state.heap.free(owned_name)).is_ok()
+        return D3DERR_INVALIDCALL
+    }
+    state.ext.keyanims.push(.Some(KeyAnimSetObj {
+        header_va: hdr
+        name_va: owned_name
+        refcount: 1u32
+        ticks_per_sec: tps
+        playback
+        max_anims
+        callbacks: move callbacks
+        tracks: Vec.new()
+    }))
+    state.ext.ext_objects.insert(hdr, .KeyAnim(idx))
+    S_OK
+}
+
+priv fn keyanim_period(obj: KeyAnimSetObj) -> f64 {
+    let max_t = 0.0
+    for ti in 0u64..obj.tracks.len() {
+        let tr = obj.tracks[ti]
+        let sv = tr.scales.view_of()
+        for k in 0u64..sv.len() {
+            let t = sv[k].time.to_f64()
+            if t > max_t { max_t = t }
+        }
+        let rv = tr.rotations.view_of()
+        for k in 0u64..rv.len() {
+            let t = rv[k].time.to_f64()
+            if t > max_t { max_t = t }
+        }
+        let tv = tr.translations.view_of()
+        for k in 0u64..tv.len() {
+            let t = tv[k].time.to_f64()
+            if t > max_t { max_t = t }
+        }
+    }
+    if obj.ticks_per_sec <= 0.0 { 0.0 } else { max_t / obj.ticks_per_sec }
+}
+
+priv fn keyanim_periodic_pos(obj: KeyAnimSetObj, pos: f64) -> f64 {
+    let period = keyanim_period(obj)
+    if period <= 0.0 || !std.f64.is_finite(pos) { return 0.0 }
+    if obj.playback == D3DXPLAY_ONCE {
+        if pos < 0.0 { return 0.0 }
+        if pos > period { return period }
+        return pos
+    }
+    if obj.playback == D3DXPLAY_PINGPONG {
+        let span = 2.0 * period
+        let r = pos - std.f64.floor(pos / span) * span
+        return if r > period { span - r } else { r }
+    }
+    pos - std.f64.floor(pos / period) * period
+}
+
+priv fn eval_vec3_keys(keys: [Vec3Key], tick: f32, default_val: Vec3) -> Vec3 {
+    let n = keys.len()
+    if n == 0u64 { return default_val }
+    if tick <= keys[0u64].time || n == 1u64 { return keys[0u64].val }
+    for i in 1u64..n {
+        if tick <= keys[i].time {
+            let k0 = keys[i - 1u64]
+            let k1 = keys[i]
+            let dt = k1.time - k0.time
+            if dt <= 0.0f32 { return k1.val }
+            return vec3_lerp(k0.val, k1.val, (tick - k0.time) / dt)
+        }
+    }
+    keys[n - 1u64].val
+}
+
+priv fn eval_quat_keys(keys: [QuatKey], tick: f32) -> Vec4 {
+    let n = keys.len()
+    if n == 0u64 { return Vec4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 } }
+    if tick <= keys[0u64].time || n == 1u64 { return quat_normalize(keys[0u64].val) }
+    for i in 1u64..n {
+        if tick <= keys[i].time {
+            let k0 = keys[i - 1u64]
+            let k1 = keys[i]
+            let dt = k1.time - k0.time
+            if dt <= 0.0f32 { return quat_normalize(k1.val) }
+            return quat_slerp(quat_normalize(k0.val), quat_normalize(k1.val), (tick - k0.time) / dt)
+        }
+    }
+    quat_normalize(keys[n - 1u64].val)
+}
+
+priv fn consider_cb_candidate(
+    cand: f64,
+    data: u64,
+    pos: f64,
+    excl: bool,
+    behind: bool,
+    mut has_best: bool,
+    mut best_t: f64,
+    mut best_data: u64,
+) {
+    let valid = if behind {
+        if excl { cand < pos } else { cand <= pos }
+    } else {
+        if excl { cand > pos } else { cand >= pos }
+    }
+    if !valid { return }
+    let better = if !has_best {
+        true
+    } else if behind {
+        cand > best_t
+    } else {
+        cand < best_t
+    }
+    if better {
+        has_best = true
+        best_t = cand
+        best_data = data
+    }
+}
+
+priv fn keyanim_get_callback(
+    obj: KeyAnimSetObj,
+    pos: f64,
+    flags: u32,
+    p_pos_va: u64,
+    pp_data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if obj.callbacks.is_empty() || !std.f64.is_finite(pos) {
+        return S_FALSE
+    }
+    let excl = (flags & D3DXCB_EXCLUDING_INITIAL) != 0u32
+    let behind = (flags & D3DXCB_BEHIND_INITIAL) != 0u32
+    let period = keyanim_period(obj)
+    let has_best = false
+    let best_t = 0.0
+    let best_data = 0u64
+    let cbv = obj.callbacks.view_of()
+    for i in 0u64..cbv.len() {
+        let base = cbv[i].time.to_f64() / obj.ticks_per_sec
+        let dv = cbv[i].data_va
+        if obj.playback == D3DXPLAY_LOOP && period > 0.0 {
+            let cyc = std.f64.floor((pos - base) / period)
+            let c0 = base + cyc * period
+            consider_cb_candidate(c0 - period, dv, pos, excl, behind, mut has_best, mut best_t, mut best_data)
+            consider_cb_candidate(c0, dv, pos, excl, behind, mut has_best, mut best_t, mut best_data)
+            consider_cb_candidate(c0 + period, dv, pos, excl, behind, mut has_best, mut best_t, mut best_data)
+        } else if obj.playback == D3DXPLAY_PINGPONG && period > 0.0 {
+            let span = 2.0 * period
+            let mirror = span - base
+            let cyc0 = std.f64.floor((pos - base) / span)
+            let b0 = base + cyc0 * span
+            consider_cb_candidate(b0 - span, dv, pos, excl, behind, mut has_best, mut best_t, mut best_data)
+            consider_cb_candidate(b0, dv, pos, excl, behind, mut has_best, mut best_t, mut best_data)
+            consider_cb_candidate(b0 + span, dv, pos, excl, behind, mut has_best, mut best_t, mut best_data)
+            let cyc1 = std.f64.floor((pos - mirror) / span)
+            let b1 = mirror + cyc1 * span
+            consider_cb_candidate(b1 - span, dv, pos, excl, behind, mut has_best, mut best_t, mut best_data)
+            consider_cb_candidate(b1, dv, pos, excl, behind, mut has_best, mut best_t, mut best_data)
+            consider_cb_candidate(b1 + span, dv, pos, excl, behind, mut has_best, mut best_t, mut best_data)
+        } else {
+            consider_cb_candidate(base, dv, pos, excl, behind, mut has_best, mut best_t, mut best_data)
+        }
+    }
+    if !has_best { return S_FALSE }
+    if p_pos_va != 0u64 && !guest_wr_f64(p_pos_va, best_t) { return D3DERR_INVALIDCALL }
+    if pp_data_va != 0u64 && !guest_wr_u64(pp_data_va, best_data) { return D3DERR_INVALIDCALL }
+    S_OK
+}
+
+priv fn take_keyanim(mut state: D3dxState, this_va: u64) -> Option<(u64, KeyAnimSetObj)> {
+    let .Some(.KeyAnim(idx)) = state.ext.ext_objects.lookup(this_va) else { return .None }
+    let i = idx.to_u64()
+    let .Ok(prev) = try state.ext.keyanims.replace(i, .None) else { return .None }
+    match prev {
+        .Some(obj) => .Some((i, move obj))
+        .None => .None
+    }
+}
+
+priv fn sort_vec3_keys(mut ks: Vec<Vec3Key>) {
+    for i in 1u64..ks.len() {
+        let key = ks[i]
+        let j = i
+        while j > 0u64 && ks[j - 1u64].time > key.time {
+            ks[j] = ks[j - 1u64]
+            j -= 1u64
+        }
+        ks[j] = key
+    }
+}
+
+priv fn sort_quat_keys(mut ks: Vec<QuatKey>) {
+    for i in 1u64..ks.len() {
+        let key = ks[i]
+        let j = i
+        while j > 0u64 && ks[j - 1u64].time > key.time {
+            ks[j] = ks[j - 1u64]
+            j -= 1u64
+        }
+        ks[j] = key
+    }
+}
+
+priv fn dispatch_keyanim_keys(
+    mut obj: KeyAnimSetObj,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let anim = low_u32(a.rdx).to_u64()
+    let key = low_u32(a.r8).to_u64()
+    match slot {
+        13u64 => DispatchResult.ok_u64(if anim < obj.tracks.len() { obj.tracks[anim].scales.len() } else { 0u64 })
+        14u64 => {
+            if anim >= obj.tracks.len() || a.r8 == 0u64 { return DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            let ks = obj.tracks[anim].scales.view_of()
+            for k in 0u64..ks.len() {
+                if !write_vec3_key(a.r8 + k * 16u64, ks[k]) { return DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            }
+            DispatchResult.ok_hr(S_OK)
+        }
+        15u64 => {
+            if anim >= obj.tracks.len() || key >= obj.tracks[anim].scales.len() || a.r9 == 0u64 {
+                return DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            }
+            DispatchResult.ok_hr(if write_vec3_key(a.r9, obj.tracks[anim].scales[key]) { S_OK } else { D3DERR_INVALIDCALL })
+        }
+        16u64 => {
+            if anim >= obj.tracks.len() || key >= obj.tracks[anim].scales.len() || a.r9 == 0u64 {
+                return DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            }
+            let .Some(ks) = read_vec3_keys(a.r9, 1u32) else { return DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            obj.tracks[anim].scales[key] = ks[0u64]
+            sort_vec3_keys(mut obj.tracks[anim].scales)
+            DispatchResult.ok_hr(S_OK)
+        }
+        17u64 => DispatchResult.ok_u64(if anim < obj.tracks.len() { obj.tracks[anim].rotations.len() } else { 0u64 })
+        18u64 => {
+            if anim >= obj.tracks.len() || a.r8 == 0u64 { return DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            let ks = obj.tracks[anim].rotations.view_of()
+            for k in 0u64..ks.len() {
+                if !write_quat_key(a.r8 + k * 20u64, ks[k]) { return DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            }
+            DispatchResult.ok_hr(S_OK)
+        }
+        19u64 => {
+            if anim >= obj.tracks.len() || key >= obj.tracks[anim].rotations.len() || a.r9 == 0u64 {
+                return DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            }
+            DispatchResult.ok_hr(if write_quat_key(a.r9, obj.tracks[anim].rotations[key]) { S_OK } else { D3DERR_INVALIDCALL })
+        }
+        20u64 => {
+            if anim >= obj.tracks.len() || key >= obj.tracks[anim].rotations.len() || a.r9 == 0u64 {
+                return DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            }
+            let .Some(ks) = read_quat_keys(a.r9, 1u32) else { return DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            obj.tracks[anim].rotations[key] = ks[0u64]
+            sort_quat_keys(mut obj.tracks[anim].rotations)
+            DispatchResult.ok_hr(S_OK)
+        }
+        21u64 => DispatchResult.ok_u64(if anim < obj.tracks.len() { obj.tracks[anim].translations.len() } else { 0u64 })
+        22u64 => {
+            if anim >= obj.tracks.len() || a.r8 == 0u64 { return DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            let ks = obj.tracks[anim].translations.view_of()
+            for k in 0u64..ks.len() {
+                if !write_vec3_key(a.r8 + k * 16u64, ks[k]) { return DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            }
+            DispatchResult.ok_hr(S_OK)
+        }
+        23u64 => {
+            if anim >= obj.tracks.len() || key >= obj.tracks[anim].translations.len() || a.r9 == 0u64 {
+                return DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            }
+            DispatchResult.ok_hr(if write_vec3_key(a.r9, obj.tracks[anim].translations[key]) { S_OK } else { D3DERR_INVALIDCALL })
+        }
+        24u64 => {
+            if anim >= obj.tracks.len() || key >= obj.tracks[anim].translations.len() || a.r9 == 0u64 {
+                return DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            }
+            let .Some(ks) = read_vec3_keys(a.r9, 1u32) else { return DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            obj.tracks[anim].translations[key] = ks[0u64]
+            sort_vec3_keys(mut obj.tracks[anim].translations)
+            DispatchResult.ok_hr(S_OK)
+        }
+        25u64 => DispatchResult.ok_u64(obj.callbacks.len())
+        26u64 => {
+            if a.rdx == 0u64 { return DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            let cbv = obj.callbacks.view_of()
+            for k in 0u64..cbv.len() {
+                if !write_cb_key(a.rdx + k * 16u64, cbv[k]) { return DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            }
+            DispatchResult.ok_hr(S_OK)
+        }
+        27u64 => {
+            if anim >= obj.callbacks.len() || a.r8 == 0u64 { return DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            DispatchResult.ok_hr(if write_cb_key(a.r8, obj.callbacks[anim]) { S_OK } else { D3DERR_INVALIDCALL })
+        }
+        28u64 => {
+            if anim >= obj.callbacks.len() || a.r8 == 0u64 { return DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            let .Some(ck) = read_cb_key(a.r8) else { return DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            obj.callbacks[anim] = ck
+            DispatchResult.ok_hr(S_OK)
+        }
+        29u64 => {
+            if anim >= obj.tracks.len() || key >= obj.tracks[anim].scales.len() {
+                return DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            }
+            let _ = (try obj.tracks[anim].scales.remove(key)).is_ok()
+            DispatchResult.ok_hr(S_OK)
+        }
+        30u64 => {
+            if anim >= obj.tracks.len() || key >= obj.tracks[anim].rotations.len() {
+                return DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            }
+            let _ = (try obj.tracks[anim].rotations.remove(key)).is_ok()
+            DispatchResult.ok_hr(S_OK)
+        }
+        31u64 => {
+            if anim >= obj.tracks.len() || key >= obj.tracks[anim].translations.len() {
+                return DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            }
+            let _ = (try obj.tracks[anim].translations.remove(key)).is_ok()
+            DispatchResult.ok_hr(S_OK)
+        }
+        _ => DispatchResult.ok_hr(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_keyanim_slot(
+    mut state: D3dxState,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let this_va = a.rcx
+    let .Some((i, obj)) = take_keyanim(mut state, this_va) else {
+        return match slot {
+            1u64 | 2u64 | 3u64 | 6u64 | 11u64 | 13u64 | 17u64 | 21u64 | 25u64 => DispatchResult.ok_u64(0u64)
+            4u64 | 5u64 | 12u64 => DispatchResult.ok_f64(0.0)
+            _ => DispatchResult.ok_hr(E_INVALIDARG)
+        }
+    }
+    if slot == 2u64 {
+        if obj.refcount > 1u32 {
+            obj.refcount -= 1u32
+            let rem = obj.refcount.to_u64()
+            let _ = (try state.ext.keyanims.replace(i, .Some(move obj))).is_ok()
+            return DispatchResult.ok_u64(rem)
+        }
+        let _ = state.ext.ext_objects.remove(obj.header_va)
+        poison_and_free_header(mut state, obj.header_va)
+        if obj.name_va != 0u64 { let _ = (try state.heap.free(obj.name_va)).is_ok() }
+        for ti in 0u64..obj.tracks.len() {
+            if obj.tracks[ti].name_va != 0u64 {
+                let _ = (try state.heap.free(obj.tracks[ti].name_va)).is_ok()
+            }
+        }
+        return DispatchResult.ok_u64(0u64)
+    }
+    if slot >= 13u64 && slot <= 31u64 {
+        let res = dispatch_keyanim_keys(mut obj, slot, a)
+        let _ = (try state.ext.keyanims.replace(i, .Some(move obj))).is_ok()
+        return res
+    }
+    let res = match slot {
+        0u64 => {
+            if !init_req_out_ptr(a.r8) {
+                DispatchResult.ok_hr(E_POINTER)
+            } else if guest_read_guid(a.rdx) is .Some(iid) {
+                if iid == IID_IUnknown || iid == IID_ID3DXAnimationSet || iid == IID_ID3DXKeyframedAnimationSet {
+                    if obj.refcount == std.u32.MAX {
+                        DispatchResult.ok_hr(E_OUTOFMEMORY)
+                    } else if guest_wr_u64(a.r8, this_va) {
+                        obj.refcount += 1u32
+                        DispatchResult.ok_hr(S_OK)
+                    } else {
+                        DispatchResult.ok_hr(E_POINTER)
+                    }
+                } else {
+                    DispatchResult.ok_hr(E_NOINTERFACE)
+                }
+            } else {
+                DispatchResult.ok_hr(E_POINTER)
+            }
+        }
+        1u64 => {
+            if obj.refcount < std.u32.MAX { obj.refcount += 1u32 }
+            DispatchResult.ok_u64(obj.refcount.to_u64())
+        }
+        3u64 => DispatchResult.ok_u64(obj.name_va)
+        4u64 => DispatchResult.ok_f64(keyanim_period(obj))
+        5u64 => DispatchResult.ok_f64(keyanim_periodic_pos(obj, std.f64.from_bits(a.xmm1)))
+        6u64 => DispatchResult.ok_u64(obj.tracks.len())
+        7u64 => {
+            let anim = low_u32(a.rdx).to_u64()
+            if anim >= obj.tracks.len() || a.r8 == 0u64 {
+                DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            } else if guest_wr_u64(a.r8, obj.tracks[anim].name_va) {
+                DispatchResult.ok_hr(S_OK)
+            } else {
+                DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            }
+        }
+        8u64 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 || !is_valid_guest_span(a.r8, 4u64) {
+                DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            } else if guest_read_raw_cstr(a.rdx, MAX_PATH_UNITS) is .Some(want) {
+                let hr = D3DERR_INVALIDCALL
+                for ti in 0u64..obj.tracks.len() {
+                    if bytes_equal(obj.tracks[ti].name_bytes.view_of(), want.view_of()) {
+                        let _ = guest_wr_u32(a.r8, ti.to_u32())
+                        hr = S_OK
+                        break
+                    }
+                }
+                DispatchResult.ok_hr(hr)
+            } else {
+                DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            }
+        }
+        9u64 => {
+            let pos = std.f64.from_bits(a.xmm1)
+            let anim = low_u32(a.r8).to_u64()
+            let p_scale = a.r9
+            let p_rot = a.try_arg(4u64) ?? 0u64
+            let p_trans = a.try_arg(5u64) ?? 0u64
+            if anim >= obj.tracks.len() || !std.f64.is_finite(pos) {
+                DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            } else {
+                let tick = (pos * obj.ticks_per_sec).to_f32()
+                let tr = obj.tracks[anim]
+                if p_scale != 0u64 {
+                    let s = eval_vec3_keys(tr.scales.view_of(), tick, Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 })
+                    let _ = guest_write_vec3(p_scale, s)
+                }
+                if p_rot != 0u64 {
+                    let r = eval_quat_keys(tr.rotations.view_of(), tick)
+                    let _ = guest_write_vec4(p_rot, r)
+                }
+                if p_trans != 0u64 {
+                    let t = eval_vec3_keys(tr.translations.view_of(), tick, Vec3.default())
+                    let _ = guest_write_vec3(p_trans, t)
+                }
+                DispatchResult.ok_hr(S_OK)
+            }
+        }
+        10u64 => {
+            let pp_data = a.try_arg(4u64) ?? 0u64
+            DispatchResult.ok_hr(keyanim_get_callback(obj, std.f64.from_bits(a.xmm1), low_u32(a.r8), a.r9, pp_data))
+        }
+        11u64 => DispatchResult.ok_u64(obj.playback.to_u64())
+        12u64 => DispatchResult.ok_f64(obj.ticks_per_sec)
+        32u64 => {
+            let n_va = a.rdx
+            let ns = low_u32(a.r8)
+            let nr = low_u32(a.r9)
+            let nt = low_u32(a.try_arg(4u64) ?? 0u64)
+            let ps = a.try_arg(5u64) ?? 0u64
+            let pr = a.try_arg(6u64) ?? 0u64
+            let pt = a.try_arg(7u64) ?? 0u64
+            let p_idx = a.try_arg(8u64) ?? 0u64
+            if n_va == 0u64 || obj.tracks.len() >= obj.max_anims.to_u64() || obj.tracks.len() >= MAX_ANIM_TRACKS {
+                DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            } else {
+                let nb_opt = guest_read_raw_cstr(n_va, MAX_PATH_UNITS)
+                let sv_opt = read_vec3_keys(ps, ns)
+                let rv_opt = read_quat_keys(pr, nr)
+                let tv_opt = read_vec3_keys(pt, nt)
+                match (move nb_opt, move sv_opt, move rv_opt, move tv_opt) {
+                    (.Some(nb), .Some(sv), .Some(rv), .Some(tv)) => {
+                        if guest_alloc_cstr_bytes(mut state, nb.view_of()) is .Some(owned_nv) {
+                            sort_vec3_keys(mut sv)
+                            sort_quat_keys(mut rv)
+                            sort_vec3_keys(mut tv)
+                            let new_idx = obj.tracks.len().to_u32()
+                            obj.tracks.push(KeyAnimTrack {
+                                name_va: owned_nv
+                                name_bytes: move nb
+                                scales: move sv
+                                rotations: move rv
+                                translations: move tv
+                            })
+                            if p_idx != 0u64 {
+                                let _ = guest_wr_u32(p_idx, new_idx)
+                            }
+                            DispatchResult.ok_hr(S_OK)
+                        } else {
+                            DispatchResult.ok_hr(E_OUTOFMEMORY)
+                        }
+                    }
+                    _ => DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+                }
+            }
+        }
+        33u64 => {
+            if a.try_arg(4u64) is .Some(pp_out) {
+                zero_opt_out_ptr(pp_out)
+            }
+            DispatchResult.ok_hr(E_NOTIMPL)
+        }
+        34u64 => {
+            let anim = low_u32(a.rdx).to_u64()
+            if anim >= obj.tracks.len() {
+                DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            } else {
+                let .Ok(removed) = try obj.tracks.remove(anim) else {
+                    let _ = (try state.ext.keyanims.replace(i, .Some(move obj))).is_ok()
+                    return DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+                }
+                if removed.name_va != 0u64 {
+                    let _ = (try state.heap.free(removed.name_va)).is_ok()
+                }
+                DispatchResult.ok_hr(S_OK)
+            }
+        }
+        _ => DispatchResult.ok_hr(E_NOTIMPL)
+    }
+    let _ = (try state.ext.keyanims.replace(i, .Some(move obj))).is_ok()
+    res
+}

@@ -1,0 +1,207 @@
+/// Clean-room MIT/Apache-2.0 `D3DXGetTargetDescByName` and
+/// `D3DXGetTargetDescByVersion` (`d3dx9_24.dll`..`d3dx9_30.dll`).
+///
+/// Interns each of the 44 canonical shader target names lazily onto the owned
+/// `PROT_RW` `GuestHeap` so repeated queries return identical, stable NUL-
+/// terminated guest `LPCSTR` pointers. Never touches `GetLastError`.
+namespace win32_d3dx
+
+priv const TARGET_DESC_COUNT: u64 = 44
+
+@derive(Copy)
+priv struct TargetDescEntry {
+    version: u32
+    flags: u32
+}
+
+priv const TARGET_DESC_NAMES: [str; 44] = [
+    "ps"
+    "ps.1.0"
+    "ps.1.1"
+    "ps.1.2"
+    "ps.1.3"
+    "ps.1.4"
+    "ps.2.0"
+    "ps.2.a"
+    "ps.2.b"
+    "ps.2.sw"
+    "ps.2.x"
+    "ps.3.0"
+    "ps.3.sw"
+    "ps_1_0"
+    "ps_1_1"
+    "ps_1_2"
+    "ps_1_3"
+    "ps_1_4"
+    "ps_2_0"
+    "ps_2_a"
+    "ps_2_b"
+    "ps_2_sw"
+    "ps_2_x"
+    "ps_3_0"
+    "ps_3_sw"
+    "tx"
+    "tx_1_0"
+    "vs"
+    "vs.1.0"
+    "vs.1.1"
+    "vs.2.0"
+    "vs.2.a"
+    "vs.2.sw"
+    "vs.2.x"
+    "vs.3.0"
+    "vs.3.sw"
+    "vs_1_0"
+    "vs_1_1"
+    "vs_2_0"
+    "vs_2_a"
+    "vs_2_sw"
+    "vs_2_x"
+    "vs_3_0"
+    "vs_3_sw"
+]
+
+priv const TARGET_DESC_ENTRIES: [TargetDescEntry; 44] = [
+    TargetDescEntry { version: 0xFFFF_0000u32, flags: 0x0u32 }
+    TargetDescEntry { version: 0xFFFF_0100u32, flags: 0x3u32 }
+    TargetDescEntry { version: 0xFFFF_0101u32, flags: 0x3u32 }
+    TargetDescEntry { version: 0xFFFF_0102u32, flags: 0x3u32 }
+    TargetDescEntry { version: 0xFFFF_0103u32, flags: 0x3u32 }
+    TargetDescEntry { version: 0xFFFF_0104u32, flags: 0x3u32 }
+    TargetDescEntry { version: 0xFFFF_0200u32, flags: 0x3u32 }
+    TargetDescEntry { version: 0xFFFF_0202u32, flags: 0x2u32 }
+    TargetDescEntry { version: 0xFFFF_0203u32, flags: 0x2u32 }
+    TargetDescEntry { version: 0xFFFF_02FFu32, flags: 0x3u32 }
+    TargetDescEntry { version: 0xFFFF_0201u32, flags: 0x1u32 }
+    TargetDescEntry { version: 0xFFFF_0300u32, flags: 0x1u32 }
+    TargetDescEntry { version: 0xFFFF_03FFu32, flags: 0x1u32 }
+    TargetDescEntry { version: 0xFFFF_0100u32, flags: 0x3u32 }
+    TargetDescEntry { version: 0xFFFF_0101u32, flags: 0x3u32 }
+    TargetDescEntry { version: 0xFFFF_0102u32, flags: 0x3u32 }
+    TargetDescEntry { version: 0xFFFF_0103u32, flags: 0x3u32 }
+    TargetDescEntry { version: 0xFFFF_0104u32, flags: 0x3u32 }
+    TargetDescEntry { version: 0xFFFF_0200u32, flags: 0x3u32 }
+    TargetDescEntry { version: 0xFFFF_0202u32, flags: 0x2u32 }
+    TargetDescEntry { version: 0xFFFF_0203u32, flags: 0x2u32 }
+    TargetDescEntry { version: 0xFFFF_02FFu32, flags: 0x3u32 }
+    TargetDescEntry { version: 0xFFFF_0201u32, flags: 0x1u32 }
+    TargetDescEntry { version: 0xFFFF_0300u32, flags: 0x3u32 }
+    TargetDescEntry { version: 0xFFFF_03FFu32, flags: 0x3u32 }
+    TargetDescEntry { version: 0x5458_0000u32, flags: 0x0u32 }
+    TargetDescEntry { version: 0x5458_0100u32, flags: 0x6u32 }
+    TargetDescEntry { version: 0xFFFE_0000u32, flags: 0x0u32 }
+    TargetDescEntry { version: 0xFFFE_0100u32, flags: 0x3u32 }
+    TargetDescEntry { version: 0xFFFE_0101u32, flags: 0x3u32 }
+    TargetDescEntry { version: 0xFFFE_0200u32, flags: 0x3u32 }
+    TargetDescEntry { version: 0xFFFE_0202u32, flags: 0x2u32 }
+    TargetDescEntry { version: 0xFFFE_02FFu32, flags: 0x3u32 }
+    TargetDescEntry { version: 0xFFFE_0201u32, flags: 0x3u32 }
+    TargetDescEntry { version: 0xFFFE_0300u32, flags: 0x3u32 }
+    TargetDescEntry { version: 0xFFFE_03FFu32, flags: 0x3u32 }
+    TargetDescEntry { version: 0xFFFE_0100u32, flags: 0x3u32 }
+    TargetDescEntry { version: 0xFFFE_0101u32, flags: 0x3u32 }
+    TargetDescEntry { version: 0xFFFE_0200u32, flags: 0x3u32 }
+    TargetDescEntry { version: 0xFFFE_0202u32, flags: 0x2u32 }
+    TargetDescEntry { version: 0xFFFE_02FFu32, flags: 0x3u32 }
+    TargetDescEntry { version: 0xFFFE_0201u32, flags: 0x1u32 }
+    TargetDescEntry { version: 0xFFFE_0300u32, flags: 0x3u32 }
+    TargetDescEntry { version: 0xFFFE_03FFu32, flags: 0x3u32 }
+]
+
+priv fn intern_target_name(
+    mut state: D3dxState,
+    idx: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if state.ext.target_name_vas.is_empty() {
+        for _ in 0u64..TARGET_DESC_COUNT {
+            state.ext.target_name_vas.push(0u64)
+        }
+    }
+    let cached = state.ext.target_name_vas[idx]
+    if cached != 0u64 {
+        return .Some(cached)
+    }
+    let va = guest_alloc_cstr_bytes(mut state, std.bytes.of_str(TARGET_DESC_NAMES[idx]).view_of())?
+    state.ext.target_name_vas[idx] = va
+    .Some(va)
+}
+
+priv fn write_target_desc(
+    mut state: D3dxState,
+    idx: u64,
+    desc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if desc_va == 0u64 {
+        return S_OK
+    }
+    if !is_valid_guest_span(desc_va, 16u64) {
+        return D3DERR_INVALIDCALL
+    }
+    let .Some(name_va) = intern_target_name(mut state, idx) else {
+        return E_OUTOFMEMORY
+    }
+    let e = TARGET_DESC_ENTRIES[idx]
+    let raw: [u8; 16] = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut raw, 0u64, name_va)
+    std.bytes.store_u32_le_slice(mut raw, 8u64, e.version)
+    std.bytes.store_u32_le_slice(mut raw, 12u64, e.flags)
+    port_guest_mem.GuestMemSys.write_from(desc_va, raw, 16u64)
+    S_OK
+}
+
+priv fn bytes_eq_str(raw: [u8], s: str) -> bool {
+    if raw.len() != s.len() { return false }
+    for i in 0u64..raw.len() {
+        if raw[i] != s.byte(i) { return false }
+    }
+    true
+}
+
+/// `D3DXGetTargetDescByName(pName, Flags, pDesc) -> HRESULT`.
+pub fn d3dx_get_target_desc_by_name(
+    mut state: D3dxState,
+    name_va: u64,
+    flags: u32,
+    desc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0u64 {
+        return D3DERR_INVALIDCALL
+    }
+    if state.destroyed {
+        return E_FAIL
+    }
+    let .Some(raw) = guest_read_raw_cstr(name_va, 64u64) else {
+        return E_FAIL
+    }
+    let rv = raw.view_of()
+    for i in 0u64..TARGET_DESC_COUNT {
+        if bytes_eq_str(rv, TARGET_DESC_NAMES[i]) {
+            if (TARGET_DESC_ENTRIES[i].flags & flags) != flags {
+                return E_FAIL
+            }
+            return write_target_desc(mut state, i, desc_va)
+        }
+    }
+    E_FAIL
+}
+
+/// `D3DXGetTargetDescByVersion(Version, Flags, pDesc) -> HRESULT`.
+pub fn d3dx_get_target_desc_by_version(
+    mut state: D3dxState,
+    version: u32,
+    flags: u32,
+    desc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return E_FAIL
+    }
+    let i = TARGET_DESC_COUNT
+    while i > 0u64 {
+        i -= 1u64
+        let e = TARGET_DESC_ENTRIES[i]
+        if e.version == version && (e.flags & flags) == flags {
+            return write_target_desc(mut state, i, desc_va)
+        }
+    }
+    E_FAIL
+}

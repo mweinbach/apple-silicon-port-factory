@@ -1,0 +1,497 @@
+/// Clean-room MIT/Apache-2.0 D3DX9 mesh cache-order optimization
+/// (`D3DXOptimizeFaces`, `D3DXOptimizeVertices`), frame-hierarchy tree helpers
+/// (`D3DXFrameAppendChild`, `D3DXFrameFind`, `D3DXFrameNumNamedMatrices`), and
+/// `ID3DXEffectPool` (`D3DXCreateEffectPool`).
+///
+/// All guest-memory reads and writes are unaligned-safe (`align 1`).
+/// `D3DXOptimizeFaces` and `D3DXOptimizeVertices` snapshot and validate the
+/// entire index stream before writing any output so in-place aliasing and
+/// invalid-index rejection both behave cleanly.
+namespace win32_d3dx
+
+priv const MAX_OPT_FACES: u64 = 4_194_304
+priv const MAX_OPT_VERTS: u64 = 4_194_304
+priv const MAX_FRAME_NODES: u64 = 65_536
+priv const LRU_CACHE_SLOTS: u64 = 12
+priv const UNUSED_VERTEX_SLOT: u32 = 0xFFFF_FFFFu32
+priv const INVALID_CACHE_TAG: u32 = 0xFFFF_FFFFu32
+
+// Win64 `D3DXFRAME` field offsets (`d3dx9anim.h`, `sizeof == 96`).
+priv const FRAME_OFF_NAME: u64 = 0
+priv const FRAME_OFF_SIBLING: u64 = 80
+priv const FRAME_OFF_FIRST_CHILD: u64 = 88
+
+/// `IID_ID3DXEffectPool` (`{9537AB04-3250-412E-8213-FCD2F8677933}`).
+pub const IID_ID3DXEffectPool: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x9537_AB04, data2: 0x3250, data3: 0x412E
+    data4: [0x82, 0x13, 0xFC, 0xD2, 0xF8, 0x67, 0x79, 0x33]
+}
+
+priv fn snapshot_indices(
+    indices_va: u64,
+    num_faces: u32,
+    num_vertices: u32,
+    indices_32bit: bool,
+) -> Option<Vec<u32>> needs { port_guest_mem.GuestMemSys } {
+    if indices_va == 0u64 || num_faces == 0u32 || num_vertices == 0u32 {
+        return .None
+    }
+    if !indices_32bit && num_faces >= 65_536u32 {
+        return .None
+    }
+    let nf = num_faces.to_u64()
+    let nv = num_vertices.to_u64()
+    if nf > MAX_OPT_FACES || nv > MAX_OPT_VERTS {
+        return .None
+    }
+    let total_idx = nf * 3u64
+    let step = if indices_32bit { 4u64 } else { 2u64 }
+    let byte_len = total_idx * step
+    if !is_valid_guest_span(indices_va, byte_len) {
+        return .None
+    }
+    let raw = Vec.zeroed_u8(byte_len)
+    port_guest_mem.GuestMemSys.read_into(indices_va, mut raw.view_of_mut(), byte_len)
+    let out: Vec<u32> = Vec.with_capacity(total_idx)
+    let view = raw.view_of()
+    for i in 0u64..total_idx {
+        let v = if indices_32bit {
+            std.bytes.load_u32_le(view, i * 4u64)
+        } else {
+            std.bytes.load_u16_le(view, i * 2u64).to_u32()
+        }
+        if v >= num_vertices {
+            return .None
+        }
+        out.push(v)
+    }
+    .Some(move out)
+}
+
+priv fn write_u32_vec(dst_va: u64, vals: [u32]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = vals.len()
+    let .Some(bytes) = checked_mul64(n, 4u64) else { return false }
+    if !is_valid_guest_span(dst_va, bytes) {
+        return false
+    }
+    let raw = Vec.zeroed_u8(bytes)
+    let mv = raw.view_of_mut()
+    for i in 0u64..n {
+        std.bytes.store_u32_le_slice(mut mv, i * 4u64, vals[i])
+    }
+    port_guest_mem.GuestMemSys.write_from(dst_va, raw.view_of(), bytes)
+    true
+}
+
+/// `D3DXOptimizeFaces(pIndices, NumFaces, NumVertices, Indices32Bit, pFaceRemap) -> HRESULT`.
+pub fn d3dx_optimize_faces(
+    indices_va: u64,
+    num_faces: u32,
+    num_vertices: u32,
+    indices_32bit: bool,
+    remap_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if remap_va == 0u64 {
+        return D3DERR_INVALIDCALL
+    }
+    let .Some(tris) = snapshot_indices(indices_va, num_faces, num_vertices, indices_32bit) else {
+        return D3DERR_INVALIDCALL
+    }
+    let nf = num_faces.to_u64()
+    let nv = num_vertices.to_u64()
+    if !is_valid_guest_span(remap_va, nf * 4u64) {
+        return D3DERR_INVALIDCALL
+    }
+    // Build compact CSR adjacency from each vertex to its distinct incident faces.
+    let counts: Vec<u32> = Vec.with_capacity(nv)
+    let in_cache: Vec<u32> = Vec.with_capacity(nv)
+    for _ in 0u64..nv {
+        counts.push(0u32)
+        in_cache.push(0u32)
+    }
+    for f in 0u64..nf {
+        let a = tris[f * 3u64].to_u64()
+        let b = tris[f * 3u64 + 1u64].to_u64()
+        let c = tris[f * 3u64 + 2u64].to_u64()
+        counts[a] += 1u32
+        if b != a { counts[b] += 1u32 }
+        if c != a && c != b { counts[c] += 1u32 }
+    }
+    let offsets: Vec<u32> = Vec.with_capacity(nv + 1u64)
+    let cursor: Vec<u32> = Vec.with_capacity(nv)
+    let valence: Vec<u32> = Vec.with_capacity(nv)
+    let sum = 0u32
+    for v in 0u64..nv {
+        offsets.push(sum)
+        cursor.push(sum)
+        valence.push(counts[v])
+        sum += counts[v]
+    }
+    offsets.push(sum)
+    let adj: Vec<u32> = Vec.with_capacity(sum.to_u64())
+    for _ in 0u64..sum.to_u64() {
+        adj.push(0u32)
+    }
+    for f in 0u64..nf {
+        let fu = f.to_u32()
+        let a = tris[f * 3u64].to_u64()
+        let b = tris[f * 3u64 + 1u64].to_u64()
+        let c = tris[f * 3u64 + 2u64].to_u64()
+        adj[cursor[a].to_u64()] = fu; cursor[a] += 1u32
+        if b != a { adj[cursor[b].to_u64()] = fu; cursor[b] += 1u32 }
+        if c != a && c != b { adj[cursor[c].to_u64()] = fu; cursor[c] += 1u32 }
+    }
+
+    let used = Vec.zeroed_u8(nf)
+    let cache: [u32; 12] = [INVALID_CACHE_TAG; 12]
+    let last: [u32; 12] = [0u32; 12]
+    let clock = 0u32
+    let remap: Vec<u32> = Vec.with_capacity(nf)
+    let scan_end = nf
+
+    for _ in 0u64..nf {
+        let best_f = INVALID_CACHE_TAG
+        let best_score = 0u32
+        for slot in 0u64..LRU_CACHE_SLOTS {
+            let cv = cache[slot]
+            if cv == INVALID_CACHE_TAG { continue }
+            let start = offsets[cv.to_u64()].to_u64()
+            let stop = offsets[cv.to_u64() + 1u64].to_u64()
+            for ai in start..stop {
+                let f = adj[ai]
+                let fu = f.to_u64()
+                if used[fu] != 0u8 { continue }
+                let a = tris[fu * 3u64].to_u64()
+                let b = tris[fu * 3u64 + 1u64].to_u64()
+                let c = tris[fu * 3u64 + 2u64].to_u64()
+                let sc = 1u32
+                if in_cache[a] != 0u32 { sc += 1000u32 }
+                if in_cache[b] != 0u32 { sc += 1000u32 }
+                if in_cache[c] != 0u32 { sc += 1000u32 }
+                if valence[a] > 0u32 { sc += 16u32 / std.num.min(valence[a], 16u32) }
+                if valence[b] > 0u32 { sc += 16u32 / std.num.min(valence[b], 16u32) }
+                if valence[c] > 0u32 { sc += 16u32 / std.num.min(valence[c], 16u32) }
+                if best_f == INVALID_CACHE_TAG || sc > best_score || (sc == best_score && f > best_f) {
+                    best_score = sc
+                    best_f = f
+                }
+            }
+        }
+        if best_f == INVALID_CACHE_TAG {
+            while scan_end > 0u64 && used[scan_end - 1u64] != 0u8 {
+                scan_end -= 1u64
+            }
+            let min_val = 0xFFFF_FFFFu32
+            let rev = scan_end
+            while rev > 0u64 {
+                rev -= 1u64
+                if used[rev] != 0u8 { continue }
+                let a = tris[rev * 3u64].to_u64()
+                let b = tris[rev * 3u64 + 1u64].to_u64()
+                let c = tris[rev * 3u64 + 2u64].to_u64()
+                let mv = std.num.min(valence[a], std.num.min(valence[b], valence[c]))
+                if mv < min_val {
+                    min_val = mv
+                    best_f = rev.to_u32()
+                    if mv <= 1u32 { break }
+                }
+            }
+        }
+        let bfu = best_f.to_u64()
+        used[bfu] = 1u8
+        remap.push(best_f)
+        let a = tris[bfu * 3u64]
+        let b = tris[bfu * 3u64 + 1u64]
+        let c = tris[bfu * 3u64 + 2u64]
+        if valence[a.to_u64()] > 0u32 { valence[a.to_u64()] -= 1u32 }
+        if b != a && valence[b.to_u64()] > 0u32 { valence[b.to_u64()] -= 1u32 }
+        if c != a && c != b && valence[c.to_u64()] > 0u32 { valence[c.to_u64()] -= 1u32 }
+        let corner: [u32; 3] = [a, b, c]
+        for ci in 0u64..3u64 {
+            let v = corner[ci]
+            let found = LRU_CACHE_SLOTS
+            let oldest = 0u64
+            for k in 0u64..LRU_CACHE_SLOTS {
+                if cache[k] == v {
+                    found = k
+                    break
+                }
+                if last[k] < last[oldest] {
+                    oldest = k
+                }
+            }
+            if found == LRU_CACHE_SLOTS {
+                let evicted = cache[oldest]
+                if evicted != INVALID_CACHE_TAG {
+                    in_cache[evicted.to_u64()] = 0u32
+                }
+                found = oldest
+                cache[oldest] = v
+            }
+            clock += 1u32
+            last[found] = clock
+            in_cache[v.to_u64()] = clock
+        }
+    }
+    if write_u32_vec(remap_va, remap.view_of()) { S_OK } else { D3DERR_INVALIDCALL }
+}
+
+/// `D3DXOptimizeVertices(pIndices, NumFaces, NumVertices, Indices32Bit, pVertexRemap) -> HRESULT`.
+pub fn d3dx_optimize_vertices(
+    indices_va: u64,
+    num_faces: u32,
+    num_vertices: u32,
+    indices_32bit: bool,
+    remap_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if remap_va == 0u64 {
+        return D3DERR_INVALIDCALL
+    }
+    let .Some(tris) = snapshot_indices(indices_va, num_faces, num_vertices, indices_32bit) else {
+        return D3DERR_INVALIDCALL
+    }
+    let nv = num_vertices.to_u64()
+    if !is_valid_guest_span(remap_va, nv * 4u64) {
+        return D3DERR_INVALIDCALL
+    }
+    let seen = Vec.zeroed_u8(nv)
+    let remap: Vec<u32> = Vec.filled(nv, UNUSED_VERTEX_SLOT)
+    let write_idx: u64 = 0u64
+    for i in 0u64..tris.len() {
+        let v = tris[i]
+        let vu = v.to_u64()
+        if seen[vu] == 0u8 {
+            seen[vu] = 1u8
+            remap[write_idx] = v
+            write_idx += 1u64
+        }
+    }
+    if write_u32_vec(remap_va, remap.view_of()) { S_OK } else { D3DERR_INVALIDCALL }
+}
+
+// ---------------------------------------------------------------------------
+// `D3DXFRAME` tree helpers (`d3dx9anim.h`)
+// ---------------------------------------------------------------------------
+
+priv fn frame_contains(root_va: u64, target_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if root_va == 0u64 || target_va == 0u64 { return false }
+    let stack: Vec<u64> = [root_va]
+    let visited: Set<u64> = Set.new()
+    while stack.len() > 0u64 && visited.len() < MAX_FRAME_NODES {
+        let .Ok(cur) = (try stack.pop()) else { break }
+        if cur == 0u64 || !visited.insert(cur) { continue }
+        if cur == target_va { return true }
+        if guest_rd_u64(cur + FRAME_OFF_FIRST_CHILD) is .Some(ch) {
+            if ch != 0u64 { stack.push(ch) }
+        }
+        if cur != root_va {
+            if guest_rd_u64(cur + FRAME_OFF_SIBLING) is .Some(sib) {
+                if sib != 0u64 { stack.push(sib) }
+            }
+        }
+    }
+    false
+}
+
+/// `D3DXFrameAppendChild(pFrameParent, pFrameChild) -> HRESULT`.
+pub fn d3dx_frame_append_child(
+    parent_va: u64,
+    child_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if parent_va == 0u64 || child_va == 0u64 || parent_va == child_va {
+        return D3DERR_INVALIDCALL
+    }
+    if !is_valid_guest_span(parent_va, 96u64) || !is_valid_guest_span(child_va, 96u64) {
+        return D3DERR_INVALIDCALL
+    }
+    if frame_contains(child_va, parent_va) {
+        return D3DERR_INVALIDCALL
+    }
+    let .Some(prev_first) = guest_rd_u64(parent_va + FRAME_OFF_FIRST_CHILD) else {
+        return D3DERR_INVALIDCALL
+    }
+    // Walk to the end of `child_va`'s sibling chain in case it already has siblings.
+    let tail = child_va
+    let steps = 0u64
+    while steps < MAX_FRAME_NODES {
+        let .Some(sib) = guest_rd_u64(tail + FRAME_OFF_SIBLING) else { break }
+        if sib == 0u64 { break }
+        tail = sib
+        steps += 1u64
+    }
+    if !guest_wr_u64(tail + FRAME_OFF_SIBLING, prev_first) {
+        return D3DERR_INVALIDCALL
+    }
+    if !guest_wr_u64(parent_va + FRAME_OFF_FIRST_CHILD, child_va) {
+        return D3DERR_INVALIDCALL
+    }
+    S_OK
+}
+
+/// Read raw NUL-terminated ASCII/byte C string (no UTF-8 validation required).
+priv fn guest_read_raw_cstr(va: u64, max_len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return .None }
+    let out: Vec<u8> = Vec.new()
+    for i in 0u64..max_len {
+        let .Some(addr) = checked_add64(va, i) else { return .None }
+        if !is_valid_guest_span(addr, 1u64) { return .None }
+        let b = port_guest_mem.GuestMemSys.rd_u8(addr)
+        if b == 0u8 {
+            return .Some(move out)
+        }
+        out.push(b)
+    }
+    .None
+}
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// `D3DXFrameFind(pFrameRoot, Name) -> LPD3DXFRAME`.
+pub fn d3dx_frame_find(root_va: u64, name_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if root_va == 0u64 { return 0u64 }
+    let want_opt: Option<Vec<u8>> = if name_va == 0u64 {
+        .None
+    } else {
+        let .Some(w) = guest_read_raw_cstr(name_va, MAX_PATH_UNITS) else { return 0u64 }
+        .Some(move w)
+    }
+    let stack: Vec<u64> = [root_va]
+    let visited: Set<u64> = Set.new()
+    while stack.len() > 0u64 && visited.len() < MAX_FRAME_NODES {
+        let .Ok(cur) = (try stack.pop()) else { break }
+        if cur == 0u64 || !visited.insert(cur) { continue }
+        let .Some(fn_ptr) = guest_rd_u64(cur + FRAME_OFF_NAME) else { continue }
+        match want_opt {
+            .None => if fn_ptr == 0u64 { return cur }
+            .Some(want) => {
+                if fn_ptr != 0u64 {
+                    if guest_read_raw_cstr(fn_ptr, MAX_PATH_UNITS) is .Some(got) {
+                        if bytes_equal(got.view_of(), want.view_of()) {
+                            return cur
+                        }
+                    }
+                }
+            }
+        }
+        // Push sibling first so first-child is visited before sibling (DFS).
+        if guest_rd_u64(cur + FRAME_OFF_SIBLING) is .Some(sib) {
+            if sib != 0u64 { stack.push(sib) }
+        }
+        if guest_rd_u64(cur + FRAME_OFF_FIRST_CHILD) is .Some(ch) {
+            if ch != 0u64 { stack.push(ch) }
+        }
+    }
+    0u64
+}
+
+/// `D3DXFrameNumNamedMatrices(pFrameRoot) -> UINT`.
+pub fn d3dx_frame_num_named_matrices(root_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if root_va == 0u64 { return 0u32 }
+    let count = 0u32
+    let stack: Vec<u64> = [root_va]
+    let visited: Set<u64> = Set.new()
+    while stack.len() > 0u64 && visited.len() < MAX_FRAME_NODES {
+        let .Ok(cur) = (try stack.pop()) else { break }
+        if cur == 0u64 || !visited.insert(cur) { continue }
+        if guest_rd_u64(cur + FRAME_OFF_NAME) is .Some(fn_ptr) {
+            if fn_ptr != 0u64 { count += 1u32 }
+        }
+        if guest_rd_u64(cur + FRAME_OFF_SIBLING) is .Some(sib) {
+            if sib != 0u64 { stack.push(sib) }
+        }
+        if guest_rd_u64(cur + FRAME_OFF_FIRST_CHILD) is .Some(ch) {
+            if ch != 0u64 { stack.push(ch) }
+        }
+    }
+    count
+}
+
+// ---------------------------------------------------------------------------
+// `ID3DXEffectPool` (`D3DXCreateEffectPool`, 3-slot `IUnknown`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct EffectPoolObj {
+    header_va: u64
+    refcount: u32
+}
+
+/// `D3DXCreateEffectPool(ppPool) -> HRESULT`.
+pub fn d3dx_create_effect_pool(
+    mut state: D3dxState,
+    pp_pool_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_pool_va == 0u64 || !is_valid_guest_span(pp_pool_va, 8u64) {
+        return D3DERR_INVALIDCALL
+    }
+    if state.destroyed {
+        return E_FAIL
+    }
+    let vtbl = ext_vtable_va(state, VTABLE_OFF_EFFECT_POOL)
+    if vtbl == 0u64 { return E_FAIL }
+    let idx = state.ext.effect_pools.len().to_u32()
+    let .Some(hdr) = alloc_raw_com_header(mut state, vtbl, encode_header_tag(KIND_EFFECT_POOL, idx, 1u32)) else {
+        return E_OUTOFMEMORY
+    }
+    if !guest_wr_u64(pp_pool_va, hdr) {
+        poison_and_free_header(mut state, hdr)
+        return D3DERR_INVALIDCALL
+    }
+    state.ext.effect_pools.push(.Some(EffectPoolObj { header_va: hdr, refcount: 1u32 }))
+    state.ext.ext_objects.insert(hdr, .EffectPool(idx))
+    S_OK
+}
+
+priv fn dispatch_effect_pool_slot(
+    mut state: D3dxState,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let this_va = a.rcx
+    let .Some(.EffectPool(idx)) = state.ext.ext_objects.lookup(this_va) else {
+        return match slot {
+            0u64 => DispatchResult.ok_hr(E_INVALIDARG)
+            _ => DispatchResult.ok_u64(0u64)
+        }
+    }
+    let .Some(obj) = state.ext.effect_pools[idx.to_u64()] else {
+        return DispatchResult.ok_u64(0u64)
+    }
+    match slot {
+        0u64 => {
+            if !init_req_out_ptr(a.r8) { return DispatchResult.ok_hr(E_POINTER) }
+            let .Some(iid) = guest_read_guid(a.rdx) else { return DispatchResult.ok_hr(E_POINTER) }
+            if iid != IID_IUnknown && iid != IID_ID3DXEffectPool {
+                return DispatchResult.ok_hr(E_NOINTERFACE)
+            }
+            if obj.refcount == std.u32.MAX { return DispatchResult.ok_hr(E_OUTOFMEMORY) }
+            if !guest_wr_u64(a.r8, this_va) { return DispatchResult.ok_hr(E_POINTER) }
+            obj.refcount += 1u32
+            state.ext.effect_pools[idx.to_u64()] = .Some(obj)
+            DispatchResult.ok_hr(S_OK)
+        }
+        1u64 => {
+            if obj.refcount < std.u32.MAX { obj.refcount += 1u32 }
+            state.ext.effect_pools[idx.to_u64()] = .Some(obj)
+            DispatchResult.ok_u64(obj.refcount.to_u64())
+        }
+        2u64 => {
+            if obj.refcount > 1u32 {
+                obj.refcount -= 1u32
+                state.ext.effect_pools[idx.to_u64()] = .Some(obj)
+                return DispatchResult.ok_u64(obj.refcount.to_u64())
+            }
+            state.ext.effect_pools[idx.to_u64()] = .None
+            let _ = state.ext.ext_objects.remove(obj.header_va)
+            poison_and_free_header(mut state, obj.header_va)
+            DispatchResult.ok_u64(0u64)
+        }
+        _ => DispatchResult.ok_hr(E_NOTIMPL)
+    }
+}

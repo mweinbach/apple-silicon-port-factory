@@ -125,9 +125,10 @@ pub fn d3dx_debug_mute(mut state: D3dxState, mute: u32) -> bool {
     prev
 }
 
-/// `D3DXCpuOptimizations(Enable) -> BOOL`.
-pub fn d3dx_cpu_optimizations(enable: u32) -> bool {
-    enable != 0u32
+/// `D3DXCpuOptimizations(Enable) -> DWORD/BOOL` (`0` = `D3DX_NOT_OPTIMIZED`;
+/// no selectable 3DNow/SSE/SSE2 backend exists in this portable runtime).
+pub fn d3dx_cpu_optimizations(_enable: u32) -> bool {
+    false
 }
 
 priv fn clear_arg_ptr(a: Win64Args, index: u64) needs { port_guest_mem.GuestMemSys } {
@@ -163,19 +164,15 @@ priv fn dispatch_unimplemented_by_name(
     a: Win64Args,
 ) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
     match name {
-        // Non-HRESULT unbacked exports (`FLOAT*`, `LPCSTR`, `LPD3DXFRAME`, `UINT`).
-        "D3DXSHMultiply2" | "D3DXSHMultiply3" | "D3DXSHMultiply4"
-        | "D3DXSHMultiply5" | "D3DXSHMultiply6" | "D3DXSHRotate"
-        | "D3DXGetPixelShaderProfile" | "D3DXGetVertexShaderProfile"
-        | "D3DXGetDriverLevel" | "D3DX10GetDriverLevel"
-        | "D3DXFrameFind" | "D3DXFrameNumNamedMatrices" => {
+        // Non-HRESULT unbacked exports (`LPCSTR`, `UINT`).
+        "D3DXGetPixelShaderProfile" | "D3DXGetVertexShaderProfile"
+        | "D3DXGetDriverLevel" | "D3DX10GetDriverLevel" => {
             DispatchResult.ok_u64(0u64)
         }
 
         // `**pp` at arg 0.
-        "D3DXCreateEffectPool" | "D3DXFileCreate"
-        | "D3DXSaveSurfaceToFileInMemory" | "D3DXSaveTextureToFileInMemory"
-        | "D3DXSaveVolumeToFileInMemory" | "D3DX10CreateSkinInfo" => notimpl_clear1(a, 0)
+        "D3DXSaveSurfaceToFileInMemory" | "D3DXSaveTextureToFileInMemory"
+        | "D3DXSaveVolumeToFileInMemory" => notimpl_clear1(a, 0)
 
         // `**pp` at arg 1.
         "D3DXCreateLine" | "D3DXCreateNPatchMesh" | "D3DXCreateSprite"

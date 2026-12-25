@@ -376,6 +376,8 @@ pub struct MfState {
     priv slab_cursor: u64
     priv retired_vas: Vec<u64>
     priv retired_head: u64
+    priv retired_async_vas: Vec<u64>
+    priv retired_async_head: u64
     priv va_to_handle: Map<u64, ComHandle>
     priv slots: Vec<ComSlot>
     priv free_slots: Vec<u32>
@@ -422,6 +424,8 @@ pub fn MfState.new() -> MfState {
         slab_cursor: 0u64
         retired_vas: Vec.new()
         retired_head: 0u64
+        retired_async_vas: Vec.new()
+        retired_async_head: 0u64
         va_to_handle: Map.new()
         slots: Vec.new()
         free_slots: Vec.new()
@@ -532,7 +536,8 @@ pub fn MfState.periodic_callback_info(state: MfState, key: u32) -> Option<Period
 
 /// Return the number of currently quarantined retired COM header VAs.
 pub fn MfState.retired_va_count(state: MfState) -> u64 {
-    state.retired_vas.len() - state.retired_head
+    (state.retired_vas.len() - state.retired_head)
+        + (state.retired_async_vas.len() - state.retired_async_head)
 }
 
 /// Free a guest block previously returned by `GetAllocatedString`,
@@ -590,6 +595,8 @@ pub fn MfState.destroy(mut state: MfState) needs { port_guest_mem.GuestMemSys } 
     state.slab_cursor = 0u64
     state.retired_vas.clear()
     state.retired_head = 0u64
+    state.retired_async_vas.clear()
+    state.retired_async_head = 0u64
     state.va_to_handle.clear()
     state.slots.clear()
     state.free_slots.clear()
@@ -757,7 +764,11 @@ priv fn alloc_com_slot(
     if !ensure_vtable_page(mut state) {
         return .None
     }
-    let .Some(va) = alloc_com_header_va(mut state) else { return .None }
+    let .Some(va) = (if kind == .AsyncResult {
+        alloc_async_header_va(mut state)
+    } else {
+        alloc_com_header_va(mut state)
+    }) else { return .None }
     let vtbl_va = state.vtable_va(kind)
     let (slot_idx, gen) = match state.free_slots.try_pop() {
         .Some(idx) => {
@@ -770,15 +781,23 @@ priv fn alloc_com_slot(
             (idx, 1u32)
         }
     }
-    let ok = guest_wr_u64(va, vtbl_va)
-        && guest_wr_u32(va + 8, COM_HEADER_MAGIC)
-        && guest_wr_u32(va + 12, kind.tag())
-        && guest_wr_u32(va + 16, slot_idx)
-        && guest_wr_u32(va + 20, gen)
-        && guest_wr_u64(va + 24, 0u64)
+    let ok = if kind == .AsyncResult {
+        init_async_result_fields(va, vtbl_va, 0u64, S_OK)
+    } else {
+        guest_wr_u64(va, vtbl_va)
+            && guest_wr_u32(va + 8, COM_HEADER_MAGIC)
+            && guest_wr_u32(va + 12, kind.tag())
+            && guest_wr_u32(va + 16, slot_idx)
+            && guest_wr_u32(va + 20, gen)
+            && guest_wr_u64(va + 24, 0u64)
+    }
     if !ok {
         state.free_slots.push(slot_idx)
-        retire_com_header(mut state, va)
+        if kind == .AsyncResult {
+            retire_async_header(mut state, va)
+        } else {
+            retire_com_header(mut state, va)
+        }
         return .None
     }
     state.slots[slot_idx.to_u64()] = ComSlot {
@@ -1080,6 +1099,7 @@ priv fn create_async_result_obj(
     }
     match alloc_com_slot(mut state, .AsyncResult, 0u32, body_idx) {
         .Some((_, _, va)) => {
+            let _ = init_async_result_fields(va, state.vtable_va(.AsyncResult), callback_va, S_OK)
             maybe_add_ref(mut state, object_va)
             maybe_add_ref(mut state, callback_va)
             maybe_add_ref(mut state, state_va)
@@ -1263,7 +1283,11 @@ pub fn com_release(mut state: MfState, this_va: u64) -> u32 needs { port_guest_m
         let saved_gen = slot.gen
         state.slots[idx] = ComSlot.empty(saved_gen)
         state.free_slots.push(ch.slot_idx)
-        retire_com_header(mut state, cur_va)
+        if kind == .AsyncResult {
+            retire_async_header(mut state, cur_va)
+        } else {
+            retire_com_header(mut state, cur_va)
+        }
         if state.live_objects > 0u32 {
             state.live_objects -= 1u32
         }
@@ -2844,6 +2868,7 @@ priv fn eq_enqueue_owned_event(
             ar.object_va = ev_va
             ar.status = S_OK
             state.async_results[rslot.body_idx.to_u64()] = ar
+            sync_async_result_status(res_va, S_OK)
             if old_obj != 0 { maybe_release(mut state, old_obj) }
             state.pending_work_items.push(QueuedWorkItem {
                 queue_id: MFASYNC_CALLBACK_QUEUE_STANDARD
@@ -2943,6 +2968,7 @@ pub fn eq_shutdown(mut state: MfState, this_va: u64) -> i32 needs { port_guest_m
             let ar = state.async_results[rslot.body_idx.to_u64()]
             ar.status = MF_E_SHUTDOWN
             state.async_results[rslot.body_idx.to_u64()] = ar
+            sync_async_result_status(pending, MF_E_SHUTDOWN)
         }
         maybe_release(mut state, pending)
     }

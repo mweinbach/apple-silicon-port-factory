@@ -1,0 +1,77 @@
+/// Public Win64 64-byte `MFASYNCRESULT` (`mfapi.h`) guest object layout and
+/// quarantined `PROT_RW` header allocation for `win32_mf`.
+///
+/// Layout on Win64 (`sizeof(MFASYNCRESULT) == 64`):
+/// - `+0x00` (0):  `IMFAsyncResult` `lpVtbl` (`u64`)
+/// - `+0x08` (8):  `OVERLAPPED overlapped` (32 bytes, zero-initialized)
+/// - `+0x28` (40): `IMFAsyncCallback *pCallback` (`u64`)
+/// - `+0x30` (48): `HRESULT hrStatusResult` (`i32`)
+/// - `+0x34` (52): `DWORD dwBytesTransferred` (`u32`)
+/// - `+0x38` (56): `HANDLE hEvent` (`u64`)
+namespace win32_mf
+
+/// Exact Win64 `sizeof(MFASYNCRESULT)` in bytes (`mfapi.h`).
+pub const MFASYNCRESULT_SIZE: u64 = 64
+
+priv const MFASYNCRESULT_OFF_CALLBACK: u64 = 40
+priv const MFASYNCRESULT_OFF_STATUS: u64 = 48
+
+/// Allocate a 64-byte `PROT_RW` header block for an `IMFAsyncResult` object,
+/// honoring the same retired-VA quarantine depth as `alloc_com_header_va`.
+priv fn alloc_async_header_va(mut state: MfState) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let retired_count = state.retired_async_vas.len() - state.retired_async_head
+    if retired_count >= RETIRED_VA_QUARANTINE {
+        let reused = state.retired_async_vas[state.retired_async_head]
+        state.retired_async_head += 1
+        if state.retired_async_head >= 512 && state.retired_async_head * 2 >= state.retired_async_vas.len() {
+            let kept: Vec<u64> = Vec.with_capacity(state.retired_async_vas.len() - state.retired_async_head)
+            for i in state.retired_async_head..state.retired_async_vas.len() {
+                kept.push(state.retired_async_vas[i])
+            }
+            state.retired_async_vas = move kept
+            state.retired_async_head = 0u64
+        }
+        return .Some(reused)
+    }
+    if state.slab_va == 0 || state.slab_cursor + MFASYNCRESULT_SIZE > state.slab_len {
+        let .Some((va, len)) = alloc_rw_page(DEFAULT_PAGE_SIZE) else { return .None }
+        state.rw_pages.push((va, len))
+        state.slab_va = va
+        state.slab_len = len
+        state.slab_cursor = 0u64
+    }
+    let out = state.slab_va + state.slab_cursor
+    state.slab_cursor += MFASYNCRESULT_SIZE
+    .Some(out)
+}
+
+/// Zero all 64 bytes of a released `MFASYNCRESULT` block and quarantine its VA.
+priv fn retire_async_header(mut state: MfState, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0 {
+        return
+    }
+    let _ = state.va_to_handle.remove(va)
+    let _ = guest_zero(va, MFASYNCRESULT_SIZE)
+    state.retired_async_vas.push(va)
+}
+
+/// Populate the public `MFASYNCRESULT` fields (leaving `OVERLAPPED`,
+/// `dwBytesTransferred`, and `hEvent` zeroed).
+priv fn init_async_result_fields(
+    va: u64,
+    vtbl_va: u64,
+    callback_va: u64,
+    status: i32,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_zero(va, MFASYNCRESULT_SIZE)
+        && guest_wr_u64(va, vtbl_va)
+        && guest_wr_u64(va + MFASYNCRESULT_OFF_CALLBACK, callback_va)
+        && guest_wr_u32(va + MFASYNCRESULT_OFF_STATUS, status.cast_unsigned())
+}
+
+/// Mirror `hrStatusResult` into the public `MFASYNCRESULT` guest struct.
+priv fn sync_async_result_status(va: u64, status: i32) needs { port_guest_mem.GuestMemSys } {
+    if va != 0 {
+        let _ = guest_wr_u32(va + MFASYNCRESULT_OFF_STATUS, status.cast_unsigned())
+    }
+}

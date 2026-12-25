@@ -49,7 +49,7 @@ pub const MATRIX_STACK_VTABLE_SLOTS: u64 = 18
 
 /// Exclusive upper bound token index across all export, COM vtable, legacy
 /// forward-target, and `d3dxof.dll` slots (kept inside `0xFFFF_4433_5800_0000`).
-pub const COM_DISPATCH_END_INDEX: u64 = D3DXOF_EXPORT_BASE_INDEX + D3DXOF_EXPORT_COUNT
+pub const COM_DISPATCH_END_INDEX: u64 = COM_EFFECT_POOL_BASE_INDEX + EFFECT_POOL_VTABLE_SLOTS
 
 /// Exclusive upper bound of the default dispatch token range (exports + COM slots).
 pub const DISPATCH_END: u64 = DISPATCH_BASE + COM_DISPATCH_END_INDEX * DISPATCH_STRIDE
@@ -70,7 +70,7 @@ pub const MATRIX_BYTE_SIZE: u64 = 64
 
 priv const VTABLE_OFF_BUFFER: u64 = 0x000
 priv const VTABLE_OFF_MATRIX_STACK: u64 = 0x040
-priv const VTABLE_PAGE_MIN_BYTES: u64 = 0x100
+priv const VTABLE_PAGE_MIN_BYTES: u64 = 0x400
 
 priv const KIND_BUFFER: u64 = 1
 priv const KIND_MATRIX_STACK: u64 = 2
@@ -296,6 +296,7 @@ pub struct D3dxState {
     priv live_buffers: u64
     priv live_stacks: u64
     priv vfs: Option<win32_rt_base.Vfs>
+    priv ext: D3dxExtState
     priv debug_muted: bool
     priv destroyed: bool
 }
@@ -340,6 +341,7 @@ pub fn D3dxState.with_dispatch_base(
     let pop_res: Result<(), port_guest_mem.MemError> = try {
         write_vtable_entries(vtable_va + VTABLE_OFF_BUFFER, dispatch_base, dispatch_stride, .Buffer)?
         write_vtable_entries(vtable_va + VTABLE_OFF_MATRIX_STACK, dispatch_base, dispatch_stride, .MatrixStack)?
+        populate_ext_vtables(vtable_va, dispatch_base, dispatch_stride)?
     }
     if pop_res is .Err(e) {
         let _ = (try port_guest_mem.vm_free(vtable_va, vtable_len)).is_ok()
@@ -369,8 +371,21 @@ pub fn D3dxState.with_dispatch_base(
         live_buffers: 0
         live_stacks: 0
         vfs: .None
+        ext: ext_state_new()
         debug_muted: false
         destroyed: false
+    }
+}
+
+priv fn write_raw_vtable_entries(
+    dst_va: u64,
+    base: u64,
+    stride: u64,
+    base_idx: u64,
+    count: u64,
+) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    for slot in 0u64..count {
+        port_guest_mem.wr_u64(dst_va + slot * 8, base + (base_idx + slot) * stride)?
     }
 }
 
@@ -380,11 +395,14 @@ priv fn write_vtable_entries(
     stride: u64,
     iface: ComInterface,
 ) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
-    let count = iface.slot_count()
-    let base_idx = iface.base_index()
-    for slot in 0u64..count {
-        port_guest_mem.wr_u64(dst_va + slot * 8, base + (base_idx + slot) * stride)?
+    write_raw_vtable_entries(dst_va, base, stride, iface.base_index(), iface.slot_count())?
+}
+
+priv fn ext_vtable_va(state: D3dxState, off: u64) -> u64 {
+    if state.destroyed || state.vtable_page_va == 0 {
+        return 0
     }
+    state.vtable_page_va + off
 }
 
 /// Return the configured dispatch base VA.
@@ -470,6 +488,7 @@ pub fn D3dxState.destroy(mut state: D3dxState) needs { port_guest_mem.GuestMemSy
     state.free_stacks.clear()
     state.live_buffers = 0
     state.live_stacks = 0
+    ext_state_clear(mut state.ext)
     state.vfs = .None
     let _ = (try state.heap.destroy()).is_ok()
     if state.vtable_page_va != 0 && state.vtable_page_len != 0 {
@@ -487,12 +506,11 @@ priv fn encode_header_tag(kind: u64, slot_idx: u32, generation: u32) -> u64 {
     (generation.to_u64() << 32) | ((kind & 0xFF) << 24) | (slot_idx.to_u64() & 0x00FF_FFFF)
 }
 
-priv fn alloc_com_header(
+priv fn alloc_raw_com_header(
     mut state: D3dxState,
-    iface: ComInterface,
+    vtbl: u64,
     tag: u64,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
-    let vtbl = state.vtable_va(iface)
     if vtbl == 0 {
         return .None
     }
@@ -504,6 +522,29 @@ priv fn alloc_com_header(
         return .None
     }
     .Some(hdr_va)
+}
+
+priv fn alloc_com_header(
+    mut state: D3dxState,
+    iface: ComInterface,
+    tag: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    alloc_raw_com_header(mut state, state.vtable_va(iface), tag)
+}
+
+priv fn guest_alloc_cstr_bytes(
+    mut state: D3dxState,
+    bytes: [u8],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(total) = checked_add64(bytes.len(), 1u64) else { return .None }
+    let .Ok(va) = try state.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, total) else {
+        return .None
+    }
+    if bytes.len() > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(va, bytes, bytes.len())
+    }
+    port_guest_mem.GuestMemSys.wr_u8(va + bytes.len(), 0u8)
+    .Some(va)
 }
 
 priv fn poison_and_free_header(mut state: D3dxState, hdr_va: u64) needs { port_guest_mem.GuestMemSys } {
@@ -1025,6 +1066,17 @@ priv fn guest_wr_u64(addr: u64, val: u64) -> bool needs { port_guest_mem.GuestMe
 
 priv fn guest_wr_f32(addr: u64, val: f32) -> bool needs { port_guest_mem.GuestMemSys } {
     guest_wr_u32(addr, std.f32.to_bits(val))
+}
+
+priv fn guest_wr_f64(addr: u64, val: f64) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u64(addr, std.f64.to_bits(val))
+}
+
+priv fn guest_write_guid(addr: u64, g: port_bytes.Guid) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !is_valid_guest_span(addr, 16) { return false }
+    let raw = g.to_le_bytes()
+    port_guest_mem.GuestMemSys.write_from(addr, raw, 16)
+    true
 }
 
 priv fn guest_read_vec(addr: u64, len: u64, max_len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {

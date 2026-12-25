@@ -1,14 +1,19 @@
 /// Clean-room MIT/Apache-2.0 DLL export implementations for `mfplat.dll` (39),
 /// `mfreadwrite.dll` (4), and `mf.dll` (5).
 ///
-/// Platform lifecycle note: `MFStartup` increments `MfState.startup_refcount`
-/// and platform calls (`MFCreateAttributes`, `MFCreateMediaType`,
-/// `MFCreateMemoryBuffer`, `MFCreateAlignedMemoryBuffer`, `MFCreateSample`,
-/// `MFCreateMediaEvent`, `MFCreateEventQueue`, `MFCreateAsyncResult`,
-/// `MFCreateDXGIDeviceManager`, work queues, local MFT registration/enum, and
-/// `MFLockPlatform`/`MFUnlockPlatform`) return `MF_E_PLATFORM_NOT_INITIALIZED`
-/// whenever the platform is neither started nor locked (zeroing non-null output
-/// pointers first).
+/// Platform lifecycle note: `MFStartup` increments `MfState.startup_refcount`.
+/// Platform/work-queue/timer exports (`MFLockPlatform`, `MFUnlockPlatform`,
+/// work queues, `MFPutWorkItem*`, `MFPutWaitingWorkItem`, `MFScheduleWorkItem`,
+/// `MFCancelWorkItem`, `MFAddPeriodicCallback`, `MFRemovePeriodicCallback`)
+/// return `MF_E_PLATFORM_NOT_INITIALIZED` whenever the platform is neither
+/// started nor locked (zeroing non-null output pointers first). Standalone
+/// object factories (`MFCreateAttributes`, `MFCreateMediaType`,
+/// `MFCreateMemoryBuffer`, `MFCreateAlignedMemoryBuffer`,
+/// `MFCreateMediaBufferWrapper`, `MFCreateSample`, `MFCreateMediaEvent`,
+/// `MFCreateEventQueue`, `MFCreateAsyncResult`, `MFCreateDXGIDeviceManager`)
+/// and in-process local MFT helpers (`MFTRegisterLocal`, `MFTEnumEx`) succeed
+/// prior to `MFStartup`, matching the Windows Media Foundation SDK contract,
+/// and return `MF_E_SHUTDOWN` after `MfState.destroy()`.
 ///
 /// Spec note: the canonical `mfplat.dll` export for creating an `IMFMediaEvent`
 /// is `MFCreateMediaEvent` (`mfapi.h`).
@@ -80,7 +85,7 @@ pub fn mf_create_attributes(
     initial_size: u32,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
     zero_out_ptr(pp_attrs_va)
-    if !state.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if state.destroyed { return MF_E_SHUTDOWN }
     if pp_attrs_va == 0 { return E_POINTER }
     let .Some(va) = create_attributes_obj(mut state, .Attributes, initial_size) else {
         return E_OUTOFMEMORY
@@ -98,7 +103,7 @@ pub fn mf_create_media_type(
     pp_type_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
     zero_out_ptr(pp_type_va)
-    if !state.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if state.destroyed { return MF_E_SHUTDOWN }
     if pp_type_va == 0 { return E_POINTER }
     let .Some(va) = create_attributes_obj(mut state, .MediaType, 8u32) else {
         return E_OUTOFMEMORY
@@ -130,7 +135,7 @@ pub fn mf_create_aligned_memory_buffer(
     pp_buf_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
     zero_out_ptr(pp_buf_va)
-    if !state.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if state.destroyed { return MF_E_SHUTDOWN }
     if pp_buf_va == 0 { return E_POINTER }
     if cb_alignment > MAX_BUFFER_ALIGN_MASK {
         return E_INVALIDARG
@@ -158,7 +163,7 @@ pub fn mf_create_sample(
     pp_sample_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
     zero_out_ptr(pp_sample_va)
-    if !state.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if state.destroyed { return MF_E_SHUTDOWN }
     if pp_sample_va == 0 { return E_POINTER }
     let .Some(va) = create_sample_obj(mut state) else { return E_OUTOFMEMORY }
     if !guest_wr_u64(pp_sample_va, va) {
@@ -178,7 +183,7 @@ pub fn mf_create_media_event(
     pp_event_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
     zero_out_ptr(pp_event_va)
-    if !state.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if state.destroyed { return MF_E_SHUTDOWN }
     if pp_event_va == 0 || ext_guid_va == 0 { return E_POINTER }
     let .Some(ext) = guest_read_guid(ext_guid_va) else { return E_POINTER }
     let val = if pval_va == 0 {
@@ -205,7 +210,7 @@ pub fn mf_create_event_queue(
     pp_queue_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
     zero_out_ptr(pp_queue_va)
-    if !state.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if state.destroyed { return MF_E_SHUTDOWN }
     if pp_queue_va == 0 { return E_POINTER }
     let .Some(va) = create_event_queue_obj(mut state) else { return E_OUTOFMEMORY }
     if !guest_wr_u64(pp_queue_va, va) {
@@ -224,7 +229,7 @@ pub fn mf_create_async_result(
     pp_result_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
     zero_out_ptr(pp_result_va)
-    if !state.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if state.destroyed { return MF_E_SHUTDOWN }
     if pp_result_va == 0 { return E_POINTER }
     let .Some(va) = create_async_result_obj(mut state, object_va, callback_va, state_va) else {
         return E_OUTOFMEMORY
@@ -244,7 +249,7 @@ pub fn mf_create_dxgi_device_manager(
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
     zero_out_u32(ptoken_va)
     zero_out_ptr(pp_mgr_va)
-    if !state.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if state.destroyed { return MF_E_SHUTDOWN }
     if ptoken_va == 0 || pp_mgr_va == 0 { return E_POINTER }
     let .Some((token, va)) = create_dxgi_manager_obj(mut state) else { return E_OUTOFMEMORY }
     if !guest_wr_u32(ptoken_va, token) || !guest_wr_u64(pp_mgr_va, va) {
@@ -480,7 +485,7 @@ pub fn mf_mft_register_local(
     c_out: u32,
     p_out_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    if !state.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if state.destroyed { return MF_E_SHUTDOWN }
     if class_factory_va == 0 || category_va == 0 || name_va == 0 {
         return E_INVALIDARG
     }
@@ -515,7 +520,7 @@ pub fn mf_mft_enum_ex(
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
     zero_out_ptr(ppp_activate_va)
     zero_out_u32(pnum_activate_va)
-    if !state.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if state.destroyed { return MF_E_SHUTDOWN }
     if category_va == 0 || ppp_activate_va == 0 || pnum_activate_va == 0 {
         return E_POINTER
     }
@@ -1080,7 +1085,7 @@ pub fn mf_create_media_buffer_wrapper(
     pp_buf_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
     zero_out_ptr(pp_buf_va)
-    if !state.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if state.destroyed { return MF_E_SHUTDOWN }
     if pp_buf_va == 0 { return E_POINTER }
     if parent_va == 0 { return E_INVALIDARG }
     let .Some(pslot) = resolve_kind(state, parent_va, .MediaBuffer) else { return E_INVALIDARG }
@@ -1171,7 +1176,7 @@ pub fn mf_put_waiting_work_item(
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
     zero_out_ptr(p_key_va)
     if !state.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
-    if h_event == 0 || p_result_va == 0 { return E_INVALIDARG }
+    if p_result_va == 0 { return E_INVALIDARG }
     E_NOTIMPL
 }
 

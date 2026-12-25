@@ -656,6 +656,10 @@ pub fn DispatchResult.ok_f32(v: f32) -> DispatchResult {
     DispatchResult { rax: 0, xmm0: std.f32.to_bits(v).to_u64(), returns_xmm0: true }
 }
 
+pub fn DispatchResult.ok_f64(v: f64) -> DispatchResult {
+    DispatchResult { rax: 0, xmm0: std.f64.to_bits(v), returns_xmm0: true }
+}
+
 /// Decode `r.xmm0` low 32 bits as `f32`.
 pub fn DispatchResult.as_f32(r: DispatchResult) -> f32 {
     std.f32.from_bits(low_u32(r.xmm0))
@@ -1215,7 +1219,7 @@ priv fn dispatch_core_export(
         "D3DXDebugMute" => DispatchResult.ok_bool(d3dx_debug_mute(mut state, low_u32(a.rcx)))
         "D3DXCpuOptimizations" => DispatchResult.ok_bool(d3dx_cpu_optimizations(low_u32(a.rcx)))
 
-        _ => dispatch_unimplemented_by_name(name, a)
+        _ => dispatch_ext_or_unimplemented(mut state, name, a)
     }
 }
 
@@ -1262,7 +1266,7 @@ pub fn dispatch_export(
     }
     for ln in LEGACY_EXPORT_NAMES {
         if ln == name {
-            return .Some(dispatch_unimplemented_by_name(ln, a))
+            return .Some(dispatch_legacy_export(mut state, ln, a))
         }
     }
     for xn in D3DXOF_EXPORT_NAMES {
@@ -1364,15 +1368,17 @@ pub fn dispatch_va(
         if dll == D3DXOF_DLL {
             return .Some(dispatch_d3dxof_export(name, a))
         }
-        return .Some(dispatch_unimplemented_by_name(name, a))
+        return .Some(dispatch_legacy_export(mut state, name, a))
     }
     if decode_com_method_va(base, stride, va) is .Some((iface, slot)) {
         return dispatch_com_method(mut state, iface, slot, a)
     }
     if state.dispatch_base != base || state.dispatch_stride != stride {
-        return dispatch_com_va(mut state, va, a)
+        if dispatch_com_va(mut state, va, a) is .Some(r) {
+            return .Some(r)
+        }
     }
-    .None
+    dispatch_ext_com_va(mut state, base, stride, va, a)
 }
 
 /// Dispatch either a DLL export or COM vtable token relative to `(base, stride)` (with VFS-gated FS).
@@ -1390,15 +1396,17 @@ pub fn dispatch_va_with_fs(
         if dll == D3DXOF_DLL {
             return .Some(dispatch_d3dxof_export(name, a))
         }
-        return .Some(dispatch_unimplemented_by_name(name, a))
+        return .Some(dispatch_legacy_export(mut state, name, a))
     }
     if decode_com_method_va(base, stride, va) is .Some((iface, slot)) {
         return dispatch_com_method(mut state, iface, slot, a)
     }
     if state.dispatch_base != base || state.dispatch_stride != stride {
-        return dispatch_com_va(mut state, va, a)
+        if dispatch_com_va(mut state, va, a) is .Some(r) {
+            return .Some(r)
+        }
     }
-    .None
+    dispatch_ext_com_va_with_fs(mut state, base, stride, va, a)
 }
 
 /// Dispatch an export or COM vtable token using the default `DISPATCH_BASE` / `DISPATCH_STRIDE`.

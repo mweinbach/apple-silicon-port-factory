@@ -1,0 +1,409 @@
+/// Clean-room MIT/Apache-2.0 unit tests for extended `win32_d3dx` features:
+/// SH multiply/rotate, `D3DXOptimizeFaces`/`Vertices`, `D3DXFrame*`,
+/// `ID3DXEffectPool`, `D3DXGetTargetDescByName`/`ByVersion`, `ID3DX10SkinInfo`,
+/// `ID3DXKeyframedAnimationSet`, and `ID3DXFile` (text, binary, MSZIP, VFS).
+namespace win32_d3dx
+
+priv fn call_obj(
+    mut state: D3dxState,
+    obj_va: u64,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, std.r#test.Asserts } {
+    let vtbl = guest_rd_u64(obj_va) ?? 0u64
+    assert vtbl != 0u64
+    let tok = guest_rd_u64(vtbl + slot * 8u64) ?? 0u64
+    assert tok != 0u64
+    let .Some(r) = dispatch_token(mut state, tok, a) else {
+        std.r#test.fail_msg("missing com slot $slot")
+        return DispatchResult.default()
+    }
+    r
+}
+
+priv fn call_obj_fs(
+    mut state: D3dxState,
+    obj_va: u64,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, std.sys.Fs, std.r#test.Asserts } {
+    let vtbl = guest_rd_u64(obj_va) ?? 0u64
+    assert vtbl != 0u64
+    let tok = guest_rd_u64(vtbl + slot * 8u64) ?? 0u64
+    assert tok != 0u64
+    let .Some(r) = dispatch_token_with_fs(mut state, tok, a) else {
+        std.r#test.fail_msg("missing com slot $slot")
+        return DispatchResult.default()
+    }
+    r
+}
+
+priv fn write_f32s(va: u64, vals: [f32]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..vals.len() {
+        let _ = guest_wr_f32(va + i * 4u64, vals[i])
+    }
+}
+
+priv fn write_u32s(va: u64, vals: [u32]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..vals.len() {
+        let _ = guest_wr_u32(va + i * 4u64, vals[i])
+    }
+}
+
+priv fn write_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..s.len() {
+        port_guest_mem.GuestMemSys.wr_u8(va + i, s.byte(i))
+    }
+    port_guest_mem.GuestMemSys.wr_u8(va + s.len(), 0u8)
+}
+
+test "SH multiply orders 2-6 and rotate match orthonormal basis" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = D3dxState.new()?
+        defer state.destroy()
+        let (base, len) = alloc_scratch(1u64)?
+        defer free_scratch(base, len)
+
+        let a_va = base + 1u64
+        let b_va = base + 201u64
+        let y_va = base + 401u64
+        for i in 0u64..36u64 {
+            let _ = guest_wr_f32(a_va + i * 4u64, 0.0f32)
+            let _ = guest_wr_f32(b_va + i * 4u64, 0.0f32)
+            let _ = guest_wr_f32(y_va + i * 4u64, 42.0f32)
+        }
+        let _ = guest_wr_f32(a_va + 4u64, 1.0f32)
+        let _ = guest_wr_f32(b_va + 36u64, 1.0f32)
+        assert call_exp(mut state, "D3DXSHMultiply5", Win64Args.from_host_call(y_va, a_va, b_va, 0, 0)).rax == y_va
+        assert near(guest_rd_f32(y_va + 32u64) ?? 0.0f32, 0.22617902f32, 1e-6f32)
+        assert near(guest_rd_f32(y_va + 88u64) ?? 0.0f32, -0.04352817f32, 1e-6f32)
+        assert near(guest_rd_f32(y_va + 96u64) ?? 0.0f32, -0.23032944f32, 1e-6f32)
+        assert (guest_rd_f32(y_va + 100u64) ?? 0.0f32) == 42.0f32
+
+        let _ = guest_wr_f32(b_va + 36u64, 0.0f32)
+        let _ = guest_wr_f32(b_va + 64u64, 1.0f32)
+        assert call_exp(mut state, "D3DXSHMultiply6", Win64Args.from_host_call(y_va, a_va, b_va, 0, 0)).rax == y_va
+        assert near(guest_rd_f32(y_va + 60u64) ?? 0.0f32, 0.23032944f32, 1e-6f32)
+        assert near(guest_rd_f32(y_va + 132u64) ?? 0.0f32, -0.03472347f32, 1e-6f32)
+        assert near(guest_rd_f32(y_va + 140u64) ?? 0.0f32, -0.23293210f32, 1e-6f32)
+
+        // D3DXSHRotate agrees with D3DXSHRotateZ on a Z rotation matrix.
+        let m_va = base + 701u64
+        let rz_va = base + 901u64
+        let angle = 0.75f32
+        let (sa, ca) = std.f32.sin_cos(angle)
+        let mat = Mat4 {
+            m: [ca, sa, 0.0f32, 0.0f32, -sa, ca, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        }
+        assert guest_write_mat4(m_va, mat)
+        write_f32s(a_va, [0.5f32, -0.3f32, 0.2f32, 0.7f32, 0.1f32, -0.4f32, 0.6f32, -0.2f32, 0.3f32])
+        assert d3dx_sh_rotate_z(rz_va, 3u32, angle, a_va) == rz_va
+        assert d3dx_sh_rotate(y_va, 3u32, m_va, a_va) == y_va
+        for i in 0u64..9u64 {
+            assert near(guest_rd_f32(y_va + i * 4u64) ?? 0.0f32, guest_rd_f32(rz_va + i * 4u64) ?? 0.0f32, 1e-5f32)
+        }
+    }
+}
+
+test "optimize faces and vertices, frames, effect pool, and target descriptors" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = D3dxState.new()?
+        defer state.destroy()
+        let (base, len) = alloc_scratch(2u64)?
+        defer free_scratch(base, len)
+        let rsp = base + 3000u64
+
+        // Two shared-edge 16-bit triangles {2,0,1}, {1,0,3} -> remap [1, 0], in-place unaligned.
+        let buf = base + 1u64
+        port_guest_mem.GuestMemSys.wr_u8(base, 0xCDu8)
+        let idx16: [u16; 6] = [2u16, 0u16, 1u16, 1u16, 0u16, 3u16]
+        for i in 0u64..6u64 { assert guest_wr_u16(buf + i * 2u64, idx16[i]) }
+        assert guest_wr_u64(rsp + 0x20u64, buf)
+        assert call_exp(mut state, "D3DXOptimizeFaces", Win64Args.from_host_call(buf, 2, 4, 0, rsp)).rax == 0u64
+        assert port_guest_mem.GuestMemSys.rd_u8(base) == 0xCDu8
+        assert guest_rd_u32(buf) == .Some(1u32)
+        assert guest_rd_u32(buf + 4u64) == .Some(0u32)
+        assert d3dx_optimize_faces(buf, 65_536u32, 4u32, false, buf) == D3DERR_INVALIDCALL
+
+        // D3DXOptimizeVertices with unused vertex and out-of-range rejection.
+        let idx32 = base + 65u64
+        let out_v = base + 129u64
+        write_u32s(idx32, [2u32, 0u32, 1u32, 1u32, 0u32, 3u32])
+        assert d3dx_optimize_vertices(idx32, 2u32, 5u32, true, out_v) == S_OK
+        assert guest_rd_u32(out_v) == .Some(2u32)
+        assert guest_rd_u32(out_v + 4u64) == .Some(0u32)
+        assert guest_rd_u32(out_v + 8u64) == .Some(1u32)
+        assert guest_rd_u32(out_v + 12u64) == .Some(3u32)
+        assert guest_rd_u32(out_v + 16u64) == .Some(0xFFFF_FFFFu32)
+        assert guest_wr_u32(idx32 + 20u64, 99u32)
+        assert d3dx_optimize_vertices(idx32, 2u32, 5u32, true, out_v) == D3DERR_INVALIDCALL
+        assert guest_rd_u32(out_v) == .Some(2u32)
+
+        // Frame append, cycle rejection, case-sensitive find, named count.
+        let f_root = base + 256u64
+        let f_a = base + 384u64
+        let f_b = base + 512u64
+        let f_c = base + 640u64
+        let n_one = base + 768u64
+        let n_match = base + 784u64
+        write_cstr(n_one, "one")
+        write_cstr(n_match, "match")
+        assert guest_wr_u64(f_a, n_one)
+        assert guest_wr_u64(f_b, n_match)
+        assert guest_wr_u64(f_c, n_match)
+        assert d3dx_frame_append_child(f_root, f_a) == S_OK
+        assert d3dx_frame_append_child(f_root, f_b) == S_OK
+        assert d3dx_frame_append_child(f_a, f_c) == S_OK
+        assert d3dx_frame_find(f_root, n_match) == f_b
+        assert d3dx_frame_find(f_root, 0u64) == f_root
+        assert d3dx_frame_num_named_matrices(f_root) == 3u32
+        assert d3dx_frame_append_child(f_c, f_root) == D3DERR_INVALIDCALL
+
+        // Effect pool.
+        let pp = base + 801u64
+        assert d3dx_create_effect_pool(mut state, 0u64) == D3DERR_INVALIDCALL
+        assert d3dx_create_effect_pool(mut state, pp) == S_OK
+        let pool = guest_rd_u64(pp) ?? 0u64
+        assert call_obj(mut state, pool, 2u64, Win64Args.from_host_call(pool, 0, 0, 0, 0)).rax == 0u64
+
+        // Target descriptors (by name, reverse-scan by version, stable pointer, sentinel untouched).
+        let tname = base + 833u64
+        let tdesc = base + 865u64
+        write_cstr(tname, "ps_3_0")
+        assert call_exp(mut state, "D3DXGetTargetDescByName", Win64Args.from_host_call(tname, 3, tdesc, 0, 0)).rax == 0u64
+        let stable = guest_rd_u64(tdesc) ?? 0u64
+        assert stable != 0u64
+        assert guest_rd_u32(tdesc + 8u64) == .Some(0xFFFF_0300u32)
+        assert guest_rd_u32(tdesc + 12u64) == .Some(3u32)
+        assert d3dx_get_target_desc_by_name(mut state, tname, 0u32, tdesc) == S_OK
+        assert guest_rd_u64(tdesc) == .Some(stable)
+        assert d3dx_get_target_desc_by_name(mut state, tname, 4u32, tdesc) == E_FAIL
+        assert guest_rd_u64(tdesc) == .Some(stable)
+        assert d3dx_get_target_desc_by_name(mut state, 0u64, 0u32, tdesc) == D3DERR_INVALIDCALL
+        assert d3dx_get_target_desc_by_version(mut state, 0xFFFE_0201u32, 1u32, tdesc) == S_OK
+        assert guest_rd_u32(tdesc + 12u64) == .Some(1u32)
+        assert d3dx_get_target_desc_by_version(mut state, 0xFFFE_0201u32, 2u32, tdesc) == S_OK
+        assert guest_rd_u32(tdesc + 12u64) == .Some(3u32)
+        assert d3dx_get_target_desc_by_version(mut state, 0u32, 0u32, tdesc) == E_FAIL
+    }
+}
+
+test "ID3DX10SkinInfo compact scale modes remap and overlapping skinning" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = D3dxState.new()?
+        defer state.destroy()
+        let (base, len) = alloc_scratch(2u64)?
+        defer free_scratch(base, len)
+        let rsp = base + 3000u64
+
+        assert call_exp(mut state, "D3DX10CreateSkinInfo", Win64Args.default()).rax == E_INVALIDARG.cast_unsigned().to_u64()
+        let pp = base + 1u64
+        assert call_exp(mut state, "D3DX10CreateSkinInfo", Win64Args.from_host_call(pp, 0, 0, 0, 0)).rax == 0u64
+        let s = guest_rd_u64(pp) ?? 0u64
+        assert call_obj(mut state, s, 6u64, Win64Args.from_host_call(s, 1, 0, 0, 0)).rax == 0u64
+        assert call_obj(mut state, s, 8u64, Win64Args.from_host_call(s, 4, 0, 0, 0)).rax == 0u64
+        let v_va = base + 33u64
+        let w_va = base + 49u64
+        assert guest_wr_u32(v_va, 0u32)
+        let ws: [f32; 4] = [0.125f32, 0.25f32, 0.5f32, 0.125f32]
+        for b in 0u64..4u64 {
+            assert guest_wr_f32(w_va, ws[b])
+            assert guest_wr_u64(rsp + 0x20u64, w_va)
+            assert call_obj(mut state, s, 11u64, Win64Args.from_host_call(s, b, 1, v_va, rsp)).rax == 0u64
+        }
+        // GetMaxBoneInfluences is 1, so Compact(2, 2, 0.1) ignores limit 2.
+        assert call_obj(mut state, s, 5u64, Win64Args.from_host_call(s, 0, 0, 0, 0)).rax == 1u64
+        assert call_obj(mut state, s, 18u64, Win64Args.from_host_call_f32(s, 2, 2, 0, 0, 0.0f32, 0.0f32, 0.0f32, 0.1f32)).rax == 0u64
+        for b in 0u64..4u64 {
+            assert call_obj(mut state, s, 13u64, Win64Args.from_host_call(s, b, 0, 0, 0)).rax == 1u64
+        }
+        // Compact(2, 1, 0.125) drops <= 0.125 and normalizes 0.25, 0.5 -> 1/3, 2/3.
+        assert call_obj(mut state, s, 18u64, Win64Args.from_host_call_f32(s, 2, 1, 0, 0, 0.0f32, 0.0f32, 0.0f32, 0.125f32)).rax == 0u64
+        assert call_obj(mut state, s, 13u64, Win64Args.from_host_call(s, 0, 0, 0, 0)).rax == 0u64
+        assert call_obj(mut state, s, 17u64, Win64Args.from_host_call(s, 1, 0, w_va, 0)).rax == 0u64
+        assert (guest_rd_f32(w_va) ?? 0.0f32) == (1.0f32 / 3.0f32)
+        assert call_obj(mut state, s, 18u64, Win64Args.from_host_call_f32(s, 1, 2, 0, 0, 0.0f32, 0.0f32, 0.0f32, 0.0f32)).rax == 0u64
+        assert call_obj(mut state, s, 17u64, Win64Args.from_host_call(s, 2, 0, w_va, 0)).rax == 0u64
+        assert (guest_rd_f32(w_va) ?? 0.0f32) == 1.0f32
+        assert call_obj(mut state, s, 2u64, Win64Args.from_host_call(s, 0, 0, 0, 0)).rax == 0u64
+    }
+}
+
+test "ID3DXKeyframedAnimationSet SRT interpolation period and callbacks" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = D3dxState.new()?
+        defer state.destroy()
+        let (base, len) = alloc_scratch(2u64)?
+        defer free_scratch(base, len)
+        let rsp = base + 3000u64
+
+        let clip_va = base + 1u64
+        let bone_va = base + 17u64
+        let cb_va = base + 65u64
+        let pp = base + 129u64
+        write_cstr(clip_va, "clip")
+        write_cstr(bone_va, "bone")
+        assert guest_wr_f32(cb_va, 5.0f32) && guest_wr_u64(cb_va + 8u64, 0x1111u64)
+        assert guest_wr_f32(cb_va + 16u64, 15.0f32) && guest_wr_u64(cb_va + 24u64, 0x2222u64)
+
+        assert guest_wr_u64(rsp + 0x20u64, 2u64)
+        assert guest_wr_u64(rsp + 0x28u64, cb_va)
+        assert guest_wr_u64(rsp + 0x30u64, pp)
+        let tps_bits = std.f64.to_bits(5.0)
+        assert call_exp(mut state, "D3DXCreateKeyframedAnimationSet",
+            Win64Args.from_host_call_xmm(clip_va, 0, 0, 0, rsp, 0, tps_bits, 0, 0)).rax == D3DERR_INVALIDCALL.cast_unsigned().to_u64()
+        assert call_exp(mut state, "D3DXCreateKeyframedAnimationSet",
+            Win64Args.from_host_call_xmm(clip_va, 0, 0, 2, rsp, 0, tps_bits, 0, 0)).rax == 0u64
+        let aset = guest_rd_u64(pp) ?? 0u64
+        assert std.f64.from_bits(call_obj(mut state, aset, 12u64, Win64Args.from_host_call(aset, 0, 0, 0, 0)).xmm0) == 5.0
+
+        let rot_va = base + 201u64
+        let tr_va = base + 301u64
+        write_f32s(rot_va, [0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 20.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32])
+        write_f32s(tr_va, [0.0f32, 1.0f32, 2.0f32, 3.0f32, 20.0f32, 9.0f32, 4.0f32, -1.0f32])
+        let idx_va = base + 401u64
+        assert guest_wr_u64(rsp + 0x20u64, 2u64)
+        assert guest_wr_u64(rsp + 0x28u64, 0u64)
+        assert guest_wr_u64(rsp + 0x30u64, rot_va)
+        assert guest_wr_u64(rsp + 0x38u64, tr_va)
+        assert guest_wr_u64(rsp + 0x40u64, idx_va)
+        assert call_obj(mut state, aset, 32u64, Win64Args.from_host_call(aset, bone_va, 0, 2, rsp)).rax == 0u64
+        assert std.f64.from_bits(call_obj(mut state, aset, 4u64, Win64Args.from_host_call(aset, 0, 0, 0, 0)).xmm0) == 4.0
+        assert std.f64.from_bits(call_obj(mut state, aset, 5u64, Win64Args.from_host_call_xmm(aset, 0, 0, 0, 0, 0, std.f64.to_bits(10.0), 0, 0)).xmm0) == 2.0
+
+        let out_s = base + 501u64
+        let out_r = base + 533u64
+        let out_t = base + 565u64
+        assert guest_wr_u64(rsp + 0x20u64, out_r)
+        assert guest_wr_u64(rsp + 0x28u64, out_t)
+        assert call_obj(mut state, aset, 9u64, Win64Args.from_host_call_xmm(aset, 0, 0, out_s, rsp, 0, std.f64.to_bits(2.0), 0, 0)).rax == 0u64
+        assert guest_rd_f32(out_t) == .Some(5.0f32) && guest_rd_f32(out_t + 4u64) == .Some(3.0f32) && guest_rd_f32(out_t + 8u64) == .Some(1.0f32)
+        assert near(guest_rd_f32(out_r + 8u64) ?? 0.0f32, 0.70710677f32, 1e-4f32)
+
+        let at_va = base + 601u64
+        let dv_va = base + 617u64
+        assert guest_wr_u64(rsp + 0x20u64, dv_va)
+        assert call_obj(mut state, aset, 10u64, Win64Args.from_host_call_xmm(aset, 0, 1, at_va, rsp, 0, std.f64.to_bits(3.0), 0, 0)).rax == 0u64
+        assert std.f64.from_bits(guest_rd_u64(at_va) ?? 0u64) == 5.0 && guest_rd_u64(dv_va) == .Some(0x1111u64)
+        assert call_obj(mut state, aset, 10u64, Win64Args.from_host_call_xmm(aset, 0, 2, at_va, rsp, 0, std.f64.to_bits(2.5), 0, 0)).rax == 0u64
+        assert std.f64.from_bits(guest_rd_u64(at_va) ?? 0u64) == 1.0 && guest_rd_u64(dv_va) == .Some(0x1111u64)
+        assert call_obj(mut state, aset, 2u64, Win64Args.from_host_call(aset, 0, 0, 0, 0)).rax == 0u64
+    }
+}
+
+test "ID3DXFile parses text binary 0064 MSZIP and VFS files with ref identity" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = D3dxState.new()?
+        defer state.destroy()
+        let (base, len) = alloc_scratch(2u64)?
+        defer free_scratch(base, len)
+
+        let pp = base + 1u64
+        assert call_exp(mut state, "D3DXFileCreate", Win64Args.default()).rax == E_POINTER.cast_unsigned().to_u64()
+        assert call_exp(mut state, "D3DXFileCreate", Win64Args.from_host_call(pp, 0, 0, 0, 0)).rax == 0u64
+        let xf = guest_rd_u64(pp) ?? 0u64
+
+        let tpl = "xof 0303txt 0032template Record { <34565678-3030-4949-8080-1023456789ab>WORD version; DWORD n; array SWORD pairs[n][2]; STRING label; [...] }"
+        let tpl_va = base + 64u64
+        write_bytes_at(tpl_va, std.bytes.of_str(tpl).view_of())
+        assert call_obj(mut state, xf, 5u64, Win64Args.from_host_call(xf, tpl_va, tpl.len(), 0, 0)).rax == 0u64
+
+        let scene = "xof 0303txt 0032Record Object { <fadfe754-c25b-47c3-9f53-db70f54f8220>1;2;-2,3,4,5;\"info\"; }Record { 2;0;;\"\"; { Object } }"
+        let sc_va = base + 512u64
+        write_bytes_at(sc_va, std.bytes.of_str(scene).view_of())
+        let desc_va = base + 33u64
+        assert guest_wr_u64(desc_va, sc_va) && guest_wr_u64(desc_va + 8u64, scene.len())
+        assert call_obj(mut state, xf, 3u64, Win64Args.from_host_call(xf, desc_va, 3, pp, 0)).rax == 0u64
+        let en = guest_rd_u64(pp) ?? 0u64
+
+        let n0_va = base + 17u64
+        let n1_va = base + 25u64
+        assert call_obj(mut state, en, 5u64, Win64Args.from_host_call(en, 0, n0_va, 0, 0)).rax == 0u64
+        let named = guest_rd_u64(n0_va) ?? 0u64
+        let nm_va = base + 900u64
+        write_cstr(nm_va, "Object")
+        assert call_obj(mut state, en, 7u64, Win64Args.from_host_call(en, nm_va, n1_va, 0, 0)).rax == 0u64
+        assert guest_rd_u64(n1_va) == .Some(named)
+        assert call_obj(mut state, named, 2u64, Win64Args.from_host_call(named, 0, 0, 0, 0)).rax == 1u64
+
+        // Child 1 holds reference child 0 distinct from `named` with identical 22-byte payload.
+        assert call_obj(mut state, en, 5u64, Win64Args.from_host_call(en, 1, n1_va, 0, 0)).rax == 0u64
+        let other = guest_rd_u64(n1_va) ?? 0u64
+        assert call_obj(mut state, other, 11u64, Win64Args.from_host_call(other, 0, pp, 0, 0)).rax == 0u64
+        let refd = guest_rd_u64(pp) ?? 0u64
+        assert refd != named
+        assert call_obj(mut state, refd, 9u64, Win64Args.from_host_call(refd, 0, 0, 0, 0)).rax == 1u64
+        assert call_obj(mut state, xf, 2u64, Win64Args.from_host_call(xf, 0, 0, 0, 0)).rax == 1u64
+        assert call_obj(mut state, named, 2u64, Win64Args.from_host_call(named, 0, 0, 0, 0)).rax == 0u64
+        assert call_obj(mut state, other, 2u64, Win64Args.from_host_call(other, 0, 0, 0, 0)).rax == 0u64
+        assert call_obj(mut state, en, 2u64, Win64Args.from_host_call(en, 0, 0, 0, 0)).rax == 1u64
+        let sz_va = base + 950u64
+        let ptr_va = base + 958u64
+        assert call_obj(mut state, refd, 6u64, Win64Args.from_host_call(refd, sz_va, ptr_va, 0, 0)).rax == 0u64
+        assert guest_rd_u64(sz_va) == .Some(22u64)
+        let raw_va = guest_rd_u64(ptr_va) ?? 0u64
+        assert guest_rd_u16(raw_va) == .Some(1u16)
+        assert guest_rd_u32(raw_va + 2u64) == .Some(2u32)
+        let lbl_va = guest_rd_u64(raw_va + 14u64) ?? 0u64
+        let .Some(lbl) = guest_read_raw_cstr(lbl_va, 16u64) else { assert false; return }
+        assert bytes_eq_str(lbl.view_of(), "info")
+        assert call_obj(mut state, refd, 7u64, Win64Args.from_host_call(refd, 0, 0, 0, 0)).rax == 0u64
+        assert call_obj(mut state, refd, 2u64, Win64Args.from_host_call(refd, 0, 0, 0, 0)).rax == 0u64
+
+        // Binary 0064 + tzip MSZIP + VFS load.
+        assert call_exp(mut state, "D3DXFileCreate", Win64Args.from_host_call(pp, 0, 0, 0, 0)).rax == 0u64
+        let xf2 = guest_rd_u64(pp) ?? 0u64
+        let pt_tpl = "xof 0303txt 0032template Point {<d3718007-018e-4977-b315-b7c750a12e5e> FLOAT x; FLOAT y; }"
+        write_bytes_at(tpl_va, std.bytes.of_str(pt_tpl).view_of())
+        assert call_obj(mut state, xf2, 5u64, Win64Args.from_host_call(xf2, tpl_va, pt_tpl.len(), 0, 0)).rax == 0u64
+        let bin: [u8; 53] = [
+            'x', 'o', 'f', ' ', '0', '3', '0', '3', 'b', 'i', 'n', ' ', '0', '0', '6', '4',
+            1, 0, 5, 0, 0, 0, 'P', 'o', 'i', 'n', 't', 10, 0, 7, 0, 2, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 8, 64, 0, 0, 0, 0, 0, 0, 16, 64, 11, 0,
+        ]
+        write_bytes_at(sc_va, bin)
+        assert guest_wr_u64(desc_va, sc_va) && guest_wr_u64(desc_va + 8u64, 53u64)
+        assert call_obj(mut state, xf2, 3u64, Win64Args.from_host_call(xf2, desc_va, 3, pp, 0)).rax == 0u64
+        let en2 = guest_rd_u64(pp) ?? 0u64
+        assert call_obj(mut state, en2, 5u64, Win64Args.from_host_call(en2, 0, n0_va, 0, 0)).rax == 0u64
+        let item = guest_rd_u64(n0_va) ?? 0u64
+        assert call_obj(mut state, item, 6u64, Win64Args.from_host_call(item, sz_va, ptr_va, 0, 0)).rax == 0u64
+        assert guest_rd_u64(sz_va) == .Some(8u64)
+        let pv = guest_rd_u64(ptr_va) ?? 0u64
+        assert guest_rd_f32(pv) == .Some(3.0f32) && guest_rd_f32(pv + 4u64) == .Some(4.0f32)
+        assert call_obj(mut state, item, 2u64, Win64Args.from_host_call(item, 0, 0, 0, 0)).rax == 0u64
+        assert call_obj(mut state, en2, 2u64, Win64Args.from_host_call(en2, 0, 0, 0, 0)).rax == 0u64
+
+        // MSZIP compressed `Point xy { 3;4; }` and corrupt-signature rejection.
+        let tzip: [u8; 45] = [
+            'x', 'o', 'f', ' ', '0', '3', '0', '3', 't', 'z', 'i', 'p', '0', '0', '6', '4',
+            0x21, 0, 0, 0, 0x11, 0, 0x15, 0, 'C', 'K', 0x0b, 0xc8, 0xcf, 0xcc, 0x2b, 0x51,
+            0xa8, 0xa8, 0x54, 0xa8, 0x56, 0x30, 0xb6, 0x36, 0xb1, 0x56, 0xa8, 0x05, 0x00,
+        ]
+        write_bytes_at(sc_va, tzip)
+        assert guest_wr_u64(desc_va, sc_va) && guest_wr_u64(desc_va + 8u64, 45u64)
+        assert call_obj(mut state, xf2, 3u64, Win64Args.from_host_call(xf2, desc_va, 3, pp, 0)).rax == 0u64
+        let en3 = guest_rd_u64(pp) ?? 0u64
+        assert call_obj(mut state, en3, 2u64, Win64Args.from_host_call(en3, 0, 0, 0, 0)).rax == 0u64
+        port_guest_mem.GuestMemSys.wr_u8(sc_va + 24u64, 'X')
+        assert call_obj(mut state, xf2, 3u64, Win64Args.from_host_call(xf2, desc_va, 3, pp, 0)).rax == D3DXFERR_BADFILETYPE.cast_unsigned().to_u64()
+        assert guest_rd_u64(pp) == .Some(0u64)
+
+        // VFS FROMFILE check via MemFs.
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/drive_c/tmp")?
+            let bin_vec: Vec<u8> = Vec.with_capacity(53u64)
+            for k in 0u64..53u64 { bin_vec.push(bin[k]) }
+            std.sys.Fs.write("/drive_c/tmp/p.x", bin_vec)?
+            let vfs = win32_rt_base.Vfs.new(win32_rt_base.VfsConfig.new("/drive_c", "C:\\tmp", .None))?
+            state.set_vfs(move vfs)
+            write_cstr(nm_va, "C:\\tmp\\p.x")
+            assert call_obj_fs(mut state, xf2, 3u64, Win64Args.from_host_call(xf2, nm_va, 0, pp, 0)).rax == 0u64
+            let en4 = guest_rd_u64(pp) ?? 0u64
+            assert call_obj(mut state, en4, 2u64, Win64Args.from_host_call(en4, 0, 0, 0, 0)).rax == 0u64
+            write_cstr(nm_va, "C:\\tmp\\missing.x")
+            assert call_obj_fs(mut state, xf2, 3u64, Win64Args.from_host_call(xf2, nm_va, 0, pp, 0)).rax == D3DXFERR_FILENOTFOUND.cast_unsigned().to_u64()
+        }
+        assert call_obj(mut state, xf2, 2u64, Win64Args.from_host_call(xf2, 0, 0, 0, 0)).rax == 0u64
+    }
+}

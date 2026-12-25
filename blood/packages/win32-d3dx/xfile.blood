@@ -1,0 +1,727 @@
+/// Clean-room MIT/Apache-2.0 `D3DXFileCreate`, `ID3DXFile` (7 slots),
+/// `ID3DXFileEnumObject` (8 slots), and `ID3DXFileData` (12 slots) COM runtime
+/// (`d3dx9xof.h`).
+///
+/// Ownership and identity match the DirectX 9 XOF specification:
+/// - `ID3DXFileEnumObject` holds one `AddRef` on its owning `ID3DXFile`.
+/// - Each live `ID3DXFileData` wrapper holds one `AddRef` on its `ID3DXFileEnumObject`.
+/// - `ID3DXFileEnumObject` weakly caches the live `ID3DXFileData` VA per node
+///   (and per reference child slot) so `GetChild`, `GetDataObjectByName`, and
+///   `GetDataObjectById` return the identical COM pointer while alive, and
+///   reference objects remain distinct from their target (`IsReference() == TRUE`).
+namespace win32_d3dx
+
+/// `IID_ID3DXFile` (`{CEF08CF9-7B4F-4429-9624-2A690A933201}`).
+pub const IID_ID3DXFile: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xCEF0_8CF9, data2: 0x7B4F, data3: 0x4429
+    data4: [0x96, 0x24, 0x2A, 0x69, 0x0A, 0x93, 0x32, 0x01]
+}
+
+/// `IID_ID3DXFileEnumObject` (`{CEF08CFC-7B4F-4429-9624-2A690A933201}`).
+pub const IID_ID3DXFileEnumObject: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xCEF0_8CFC, data2: 0x7B4F, data3: 0x4429
+    data4: [0x96, 0x24, 0x2A, 0x69, 0x0A, 0x93, 0x32, 0x01]
+}
+
+/// `IID_ID3DXFileData` (`{CEF08CFD-7B4F-4429-9624-2A690A933201}`).
+pub const IID_ID3DXFileData: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xCEF0_8CFD, data2: 0x7B4F, data3: 0x4429
+    data4: [0x96, 0x24, 0x2A, 0x69, 0x0A, 0x93, 0x32, 0x01]
+}
+
+priv const D3DXF_FILELOAD_FROMFILE: u32 = 0
+priv const D3DXF_FILELOAD_FROMWFILE: u32 = 1
+priv const D3DXF_FILELOAD_FROMRESOURCE: u32 = 2
+priv const D3DXF_FILELOAD_FROMMEMORY: u32 = 3
+
+priv struct XFileObj {
+    header_va: u64
+    refcount: u32
+    templates: Vec<XTemplate>
+}
+
+priv struct XLiveNode {
+    type_id: port_bytes.Guid
+    name: str
+    id: port_bytes.Guid
+    has_id: bool
+    payload_va: u64
+    payload_len: u64
+    children: Vec<XParsedChild>
+    cached_data_va: u64
+}
+
+priv struct XEnumObj {
+    header_va: u64
+    refcount: u32
+    file_va: u64
+    templates: Vec<XTemplate>
+    nodes: Vec<XLiveNode>
+    top_level: Vec<u64>
+    allocs: Vec<u64>
+    cached_refs: Map<u64, u64>
+}
+
+@derive(Copy)
+priv struct XDataObj {
+    header_va: u64
+    refcount: u32
+    enum_va: u64
+    node_idx: u64
+    is_ref: bool
+    ref_cache_key: u64
+    lock_count: u32
+}
+
+/// `D3DXFileCreate(lplpxfile) -> HRESULT`.
+pub fn d3dx_file_create(
+    mut state: D3dxState,
+    pp_file_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !init_req_out_ptr(pp_file_va) { return E_POINTER }
+    if state.destroyed { return E_FAIL }
+    let vtbl = ext_vtable_va(state, VTABLE_OFF_XFILE)
+    let idx = state.ext.xfiles.len().to_u32()
+    let .Some(hdr) = alloc_raw_com_header(mut state, vtbl, encode_header_tag(KIND_XFILE, idx, 1u32)) else {
+        return E_OUTOFMEMORY
+    }
+    if !guest_wr_u64(pp_file_va, hdr) {
+        poison_and_free_header(mut state, hdr)
+        return E_POINTER
+    }
+    state.ext.xfiles.push(.Some(XFileObj {
+        header_va: hdr
+        refcount: 1u32
+        templates: Vec.new()
+    }))
+    state.ext.ext_objects.insert(hdr, .XFile(idx))
+    S_OK
+}
+
+priv fn take_xfile(mut state: D3dxState, va: u64) -> Option<(u64, XFileObj)> {
+    let .Some(.XFile(idx)) = state.ext.ext_objects.lookup(va) else { return .None }
+    let i = idx.to_u64()
+    let .Ok(prev) = try state.ext.xfiles.replace(i, .None) else { return .None }
+    match prev {
+        .Some(o) => .Some((i, move o))
+        .None => .None
+    }
+}
+
+priv fn take_xenum(mut state: D3dxState, va: u64) -> Option<(u64, XEnumObj)> {
+    let .Some(.XEnum(idx)) = state.ext.ext_objects.lookup(va) else { return .None }
+    let i = idx.to_u64()
+    let .Ok(prev) = try state.ext.xenums.replace(i, .None) else { return .None }
+    match prev {
+        .Some(o) => .Some((i, move o))
+        .None => .None
+    }
+}
+
+priv fn take_xdata(mut state: D3dxState, va: u64) -> Option<(u64, XDataObj)> {
+    let .Some(.XData(idx)) = state.ext.ext_objects.lookup(va) else { return .None }
+    let i = idx.to_u64()
+    let .Ok(prev) = try state.ext.xdatas.replace(i, .None) else { return .None }
+    match prev {
+        .Some(o) => .Some((i, o))
+        .None => .None
+    }
+}
+
+priv fn xfile_release(mut state: D3dxState, va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((i, obj)) = take_xfile(mut state, va) else { return 0u32 }
+    if obj.refcount > 1u32 {
+        obj.refcount -= 1u32
+        let rem = obj.refcount
+        let _ = (try state.ext.xfiles.replace(i, .Some(move obj))).is_ok()
+        return rem
+    }
+    let _ = state.ext.ext_objects.remove(obj.header_va)
+    poison_and_free_header(mut state, obj.header_va)
+    0u32
+}
+
+priv fn xenum_release(mut state: D3dxState, va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((i, obj)) = take_xenum(mut state, va) else { return 0u32 }
+    if obj.refcount > 1u32 {
+        obj.refcount -= 1u32
+        let rem = obj.refcount
+        let _ = (try state.ext.xenums.replace(i, .Some(move obj))).is_ok()
+        return rem
+    }
+    let hdr = obj.header_va
+    let file_va = obj.file_va
+    for k in 0u64..obj.allocs.len() {
+        let _ = (try state.heap.free(obj.allocs[k])).is_ok()
+    }
+    let _ = state.ext.ext_objects.remove(hdr)
+    poison_and_free_header(mut state, hdr)
+    let _ = xfile_release(mut state, file_va)
+    0u32
+}
+
+priv fn xdata_release(mut state: D3dxState, va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((i, obj)) = take_xdata(mut state, va) else { return 0u32 }
+    if obj.refcount > 1u32 {
+        obj.refcount -= 1u32
+        let rem = obj.refcount
+        let _ = (try state.ext.xdatas.replace(i, .Some(obj))).is_ok()
+        return rem
+    }
+    match take_xenum(mut state, obj.enum_va) {
+        .Some((ei, en)) => {
+            if obj.is_ref {
+                let _ = en.cached_refs.remove(obj.ref_cache_key)
+            } else if obj.node_idx < en.nodes.len() {
+                en.nodes[obj.node_idx].cached_data_va = 0u64
+            }
+            let _ = (try state.ext.xenums.replace(ei, .Some(move en))).is_ok()
+        }
+        .None => {}
+    }
+    let _ = state.ext.ext_objects.remove(obj.header_va)
+    poison_and_free_header(mut state, obj.header_va)
+    let _ = xenum_release(mut state, obj.enum_va)
+    0u32
+}
+
+priv fn xfile_build_enum(
+    mut state: D3dxState,
+    file_va: u64,
+    data: [u8],
+    pp_enum_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((fi, fobj)) = take_xfile(mut state, file_va) else { return D3DXFERR_BADOBJECT }
+    let parsed = parse_xof_document(data, fobj.templates.view_of(), false)
+    let _ = (try state.ext.xfiles.replace(fi, .Some(move fobj))).is_ok()
+    let doc = match parsed {
+        .Ok(d) => move d
+        .Err(e) => return e
+    }
+    let allocs: Vec<u64> = Vec.new()
+    let str_vas: Vec<u64> = Vec.with_capacity(doc.strings.len())
+    for si in 0u64..doc.strings.len() {
+        let .Some(sva) = guest_alloc_cstr_bytes(mut state, doc.strings[si].view_of()) else {
+            for k in 0u64..allocs.len() { let _ = (try state.heap.free(allocs[k])).is_ok() }
+            return E_OUTOFMEMORY
+        }
+        allocs.push(sva)
+        str_vas.push(sva)
+    }
+    let live_nodes: Vec<XLiveNode> = Vec.with_capacity(doc.nodes.len())
+    for ni in 0u64..doc.nodes.len() {
+        let nd = doc.nodes[ni]
+        let plen = nd.payload.len()
+        let pva = if plen == 0u64 {
+            match (try state.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, 1u64)) {
+                .Ok(v) => v
+                .Err(_) => {
+                    for k in 0u64..allocs.len() { let _ = (try state.heap.free(allocs[k])).is_ok() }
+                    return E_OUTOFMEMORY
+                }
+            }
+        } else {
+            match (try state.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, plen)) {
+                .Ok(v) => {
+                    port_guest_mem.GuestMemSys.write_from(v, nd.payload.view_of(), plen)
+                    for pi in 0u64..nd.str_patches.len() {
+                        let pt = nd.str_patches[pi]
+                        let _ = guest_wr_u64(v + pt.offset, str_vas[pt.str_idx])
+                    }
+                    v
+                }
+                .Err(_) => {
+                    for k in 0u64..allocs.len() { let _ = (try state.heap.free(allocs[k])).is_ok() }
+                    return E_OUTOFMEMORY
+                }
+            }
+        }
+        allocs.push(pva)
+        let chs: Vec<XParsedChild> = Vec.with_capacity(nd.children.len())
+        for ci in 0u64..nd.children.len() { chs.push(nd.children[ci]) }
+        live_nodes.push(XLiveNode {
+            type_id: nd.type_id
+            name: nd.name.clone()
+            id: nd.id
+            has_id: nd.has_id
+            payload_va: pva
+            payload_len: plen
+            children: move chs
+            cached_data_va: 0u64
+        })
+    }
+    let vtbl = ext_vtable_va(state, VTABLE_OFF_XENUM)
+    let eidx = state.ext.xenums.len().to_u32()
+    let .Some(ehdr) = alloc_raw_com_header(mut state, vtbl, encode_header_tag(KIND_XENUM, eidx, 1u32)) else {
+        for k in 0u64..allocs.len() { let _ = (try state.heap.free(allocs[k])).is_ok() }
+        return E_OUTOFMEMORY
+    }
+    if !guest_wr_u64(pp_enum_va, ehdr) {
+        poison_and_free_header(mut state, ehdr)
+        for k in 0u64..allocs.len() { let _ = (try state.heap.free(allocs[k])).is_ok() }
+        return E_POINTER
+    }
+    // Retain one reference on the owning `ID3DXFile`.
+    match take_xfile(mut state, file_va) {
+        .Some((fi2, f2)) => {
+            if f2.refcount < std.u32.MAX { f2.refcount += 1u32 }
+            let _ = (try state.ext.xfiles.replace(fi2, .Some(move f2))).is_ok()
+        }
+        .None => {}
+    }
+    state.ext.xenums.push(.Some(XEnumObj {
+        header_va: ehdr
+        refcount: 1u32
+        file_va
+        templates: move doc.templates
+        nodes: move live_nodes
+        top_level: move doc.top_level
+        allocs: move allocs
+        cached_refs: Map.new()
+    }))
+    state.ext.ext_objects.insert(ehdr, .XEnum(eidx))
+    S_OK
+}
+
+priv fn xfile_create_enum_memory(
+    mut state: D3dxState,
+    file_va: u64,
+    src_va: u64,
+    pp_enum_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if src_va == 0u64 { return D3DXFERR_BADVALUE }
+    let .Some(mem_ptr) = guest_rd_u64(src_va) else { return D3DXFERR_BADVALUE }
+    let .Some(mem_sz) = guest_rd_u64(src_va + 8u64) else { return D3DXFERR_BADVALUE }
+    if mem_ptr == 0u64 || mem_sz == 0u64 || mem_sz > 0x7FFF_FFFFu64 {
+        return D3DXFERR_BADVALUE
+    }
+    let .Some(bytes) = guest_read_vec(mem_ptr, mem_sz, MAX_XFILE_BYTES) else {
+        return D3DXFERR_BADVALUE
+    }
+    xfile_build_enum(mut state, file_va, bytes.view_of(), pp_enum_va)
+}
+
+priv fn dispatch_xfile_slot(
+    mut state: D3dxState,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let this_va = a.rcx
+    if slot == 2u64 {
+        return DispatchResult.ok_u64(xfile_release(mut state, this_va).to_u64())
+    }
+    match slot {
+        0u64 => {
+            if !init_req_out_ptr(a.r8) { return DispatchResult.ok_hr(E_POINTER) }
+            let .Some((i, obj)) = take_xfile(mut state, this_va) else { return DispatchResult.ok_hr(D3DXFERR_BADOBJECT) }
+            let hr = if guest_read_guid(a.rdx) is .Some(iid) {
+                if iid == IID_IUnknown || iid == IID_ID3DXFile {
+                    if obj.refcount == std.u32.MAX {
+                        E_OUTOFMEMORY
+                    } else if guest_wr_u64(a.r8, this_va) {
+                        obj.refcount += 1u32
+                        S_OK
+                    } else { E_POINTER }
+                } else { E_NOINTERFACE }
+            } else { E_POINTER }
+            let _ = (try state.ext.xfiles.replace(i, .Some(move obj))).is_ok()
+            DispatchResult.ok_hr(hr)
+        }
+        1u64 => {
+            let .Some((i, obj)) = take_xfile(mut state, this_va) else { return DispatchResult.ok_u64(0u64) }
+            if obj.refcount < std.u32.MAX { obj.refcount += 1u32 }
+            let c = obj.refcount.to_u64()
+            let _ = (try state.ext.xfiles.replace(i, .Some(move obj))).is_ok()
+            DispatchResult.ok_u64(c)
+        }
+        3u64 => {
+            if !init_req_out_ptr(a.r9) { return DispatchResult.ok_hr(D3DXFERR_BADVALUE) }
+            let flags = low_u32(a.r8)
+            match flags {
+                D3DXF_FILELOAD_FROMMEMORY => DispatchResult.ok_hr(xfile_create_enum_memory(mut state, this_va, a.rdx, a.r9))
+                D3DXF_FILELOAD_FROMFILE | D3DXF_FILELOAD_FROMWFILE => DispatchResult.ok_hr(D3DXFERR_FILENOTFOUND)
+                D3DXF_FILELOAD_FROMRESOURCE => DispatchResult.ok_hr(E_NOTIMPL)
+                _ => DispatchResult.ok_hr(D3DXFERR_BADVALUE)
+            }
+        }
+        4u64 => {
+            zero_opt_out_ptr(a.try_arg(4u64) ?? 0u64)
+            DispatchResult.ok_hr(E_NOTIMPL)
+        }
+        5u64 => {
+            let src_va = a.rdx
+            let sz = a.r8
+            if src_va == 0u64 || sz == 0u64 || sz > 0x7FFF_FFFFu64 {
+                return DispatchResult.ok_hr(D3DXFERR_BADVALUE)
+            }
+            let .Some(bytes) = guest_read_vec(src_va, sz, MAX_XFILE_BYTES) else {
+                return DispatchResult.ok_hr(D3DXFERR_BADVALUE)
+            }
+            let .Some((i, obj)) = take_xfile(mut state, this_va) else { return DispatchResult.ok_hr(D3DXFERR_BADOBJECT) }
+            let hr = match parse_xof_document(bytes.view_of(), obj.templates.view_of(), true) {
+                .Ok(doc) => { obj.templates = move doc.templates; S_OK }
+                .Err(e) => e
+            }
+            let _ = (try state.ext.xfiles.replace(i, .Some(move obj))).is_ok()
+            DispatchResult.ok_hr(hr)
+        }
+        6u64 => {
+            let src_enum_va = a.rdx
+            let .Some((ei, en)) = take_xenum(mut state, src_enum_va) else {
+                return DispatchResult.ok_hr(D3DXFERR_BADVALUE)
+            }
+            let copied: Vec<XTemplate> = Vec.with_capacity(en.templates.len())
+            for k in 0u64..en.templates.len() { copied.push(clone_template(en.templates[k])) }
+            let _ = (try state.ext.xenums.replace(ei, .Some(move en))).is_ok()
+            let .Some((fi, fobj)) = take_xfile(mut state, this_va) else {
+                return DispatchResult.ok_hr(D3DXFERR_BADOBJECT)
+            }
+            for k in 0u64..copied.len() {
+                fobj.templates.push(clone_template(copied[k]))
+            }
+            let _ = (try state.ext.xfiles.replace(fi, .Some(move fobj))).is_ok()
+            DispatchResult.ok_hr(S_OK)
+        }
+        _ => DispatchResult.ok_hr(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_xfile_slot_with_fs(
+    mut state: D3dxState,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if slot == 3u64 {
+        let flags = low_u32(a.r8)
+        if flags == D3DXF_FILELOAD_FROMFILE || flags == D3DXF_FILELOAD_FROMWFILE {
+            if !init_req_out_ptr(a.r9) { return DispatchResult.ok_hr(D3DXFERR_BADVALUE) }
+            if a.rdx == 0u64 || !state.has_vfs() { return DispatchResult.ok_hr(D3DXFERR_FILENOTFOUND) }
+            let .Some(win_path) = read_guest_path(a.rdx, flags == D3DXF_FILELOAD_FROMWFILE) else {
+                return DispatchResult.ok_hr(D3DXFERR_FILENOTFOUND)
+            }
+            let .Some(bytes) = read_vfs_image_bytes(state, win_path) else {
+                return DispatchResult.ok_hr(D3DXFERR_FILENOTFOUND)
+            }
+            return DispatchResult.ok_hr(xfile_build_enum(mut state, a.rcx, bytes.view_of(), a.r9))
+        }
+    }
+    dispatch_xfile_slot(mut state, slot, a)
+}
+
+priv fn get_or_create_xdata(
+    mut state: D3dxState,
+    enum_va: u64,
+    node_idx: u64,
+    is_ref: bool,
+    ref_cache_key: u64,
+    pp_data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((ei, en)) = take_xenum(mut state, enum_va) else { return D3DXFERR_BADOBJECT }
+    if node_idx >= en.nodes.len() {
+        let _ = (try state.ext.xenums.replace(ei, .Some(move en))).is_ok()
+        return D3DXFERR_NOMOREOBJECTS
+    }
+    let existing = if is_ref {
+        en.cached_refs.lookup(ref_cache_key) ?? 0u64
+    } else {
+        en.nodes[node_idx].cached_data_va
+    }
+    if existing != 0u64 {
+        let _ = (try state.ext.xenums.replace(ei, .Some(move en))).is_ok()
+        if take_xdata(mut state, existing) is .Some((di, dobj0)) {
+            let dobj = dobj0
+            if dobj.refcount == std.u32.MAX {
+                let _ = (try state.ext.xdatas.replace(di, .Some(dobj))).is_ok()
+                return E_OUTOFMEMORY
+            }
+            if !guest_wr_u64(pp_data_va, existing) {
+                let _ = (try state.ext.xdatas.replace(di, .Some(dobj))).is_ok()
+                return E_POINTER
+            }
+            dobj.refcount += 1u32
+            let _ = (try state.ext.xdatas.replace(di, .Some(dobj))).is_ok()
+            return S_OK
+        }
+        return D3DXFERR_BADOBJECT
+    }
+    let vtbl = ext_vtable_va(state, VTABLE_OFF_XDATA)
+    let didx = state.ext.xdatas.len().to_u32()
+    let .Some(dhdr) = alloc_raw_com_header(mut state, vtbl, encode_header_tag(KIND_XDATA, didx, 1u32)) else {
+        let _ = (try state.ext.xenums.replace(ei, .Some(move en))).is_ok()
+        return E_OUTOFMEMORY
+    }
+    if !guest_wr_u64(pp_data_va, dhdr) {
+        poison_and_free_header(mut state, dhdr)
+        let _ = (try state.ext.xenums.replace(ei, .Some(move en))).is_ok()
+        return E_POINTER
+    }
+    if is_ref {
+        en.cached_refs.insert(ref_cache_key, dhdr)
+    } else {
+        en.nodes[node_idx].cached_data_va = dhdr
+    }
+    if en.refcount < std.u32.MAX { en.refcount += 1u32 }
+    let _ = (try state.ext.xenums.replace(ei, .Some(move en))).is_ok()
+    state.ext.xdatas.push(.Some(XDataObj {
+        header_va: dhdr
+        refcount: 1u32
+        enum_va
+        node_idx
+        is_ref
+        ref_cache_key
+        lock_count: 0u32
+    }))
+    state.ext.ext_objects.insert(dhdr, .XData(didx))
+    S_OK
+}
+
+priv fn dispatch_xenum_slot(
+    mut state: D3dxState,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let this_va = a.rcx
+    if slot == 2u64 {
+        return DispatchResult.ok_u64(xenum_release(mut state, this_va).to_u64())
+    }
+    match slot {
+        0u64 => {
+            if !init_req_out_ptr(a.r8) { return DispatchResult.ok_hr(E_POINTER) }
+            let .Some((i, obj)) = take_xenum(mut state, this_va) else { return DispatchResult.ok_hr(D3DXFERR_BADOBJECT) }
+            let hr = if guest_read_guid(a.rdx) is .Some(iid) {
+                if iid == IID_IUnknown || iid == IID_ID3DXFileEnumObject {
+                    if obj.refcount == std.u32.MAX {
+                        E_OUTOFMEMORY
+                    } else if guest_wr_u64(a.r8, this_va) {
+                        obj.refcount += 1u32
+                        S_OK
+                    } else { E_POINTER }
+                } else { E_NOINTERFACE }
+            } else { E_POINTER }
+            let _ = (try state.ext.xenums.replace(i, .Some(move obj))).is_ok()
+            DispatchResult.ok_hr(hr)
+        }
+        1u64 => {
+            let .Some((i, obj)) = take_xenum(mut state, this_va) else { return DispatchResult.ok_u64(0u64) }
+            if obj.refcount < std.u32.MAX { obj.refcount += 1u32 }
+            let c = obj.refcount.to_u64()
+            let _ = (try state.ext.xenums.replace(i, .Some(move obj))).is_ok()
+            DispatchResult.ok_u64(c)
+        }
+        3u64 => {
+            if !init_req_out_ptr(a.rdx) { return DispatchResult.ok_hr(D3DXFERR_BADVALUE) }
+            let .Some((i, obj)) = take_xenum(mut state, this_va) else { return DispatchResult.ok_hr(D3DXFERR_BADOBJECT) }
+            let fva = obj.file_va
+            let _ = (try state.ext.xenums.replace(i, .Some(move obj))).is_ok()
+            match take_xfile(mut state, fva) {
+                .Some((fi, fo)) => {
+                    if fo.refcount < std.u32.MAX { fo.refcount += 1u32 }
+                    let _ = (try state.ext.xfiles.replace(fi, .Some(move fo))).is_ok()
+                    let _ = guest_wr_u64(a.rdx, fva)
+                    return DispatchResult.ok_hr(S_OK)
+                }
+                .None => {}
+            }
+            DispatchResult.ok_hr(D3DXFERR_BADOBJECT)
+        }
+        4u64 => {
+            if a.rdx == 0u64 || !is_valid_guest_span(a.rdx, 8u64) { return DispatchResult.ok_hr(D3DXFERR_BADVALUE) }
+            let .Some((i, obj)) = take_xenum(mut state, this_va) else { return DispatchResult.ok_hr(D3DXFERR_BADOBJECT) }
+            let cnt = obj.top_level.len()
+            let _ = (try state.ext.xenums.replace(i, .Some(move obj))).is_ok()
+            let _ = guest_wr_u64(a.rdx, cnt)
+            DispatchResult.ok_hr(S_OK)
+        }
+        5u64 => {
+            if !init_req_out_ptr(a.r8) { return DispatchResult.ok_hr(D3DXFERR_BADVALUE) }
+            let child_i = a.rdx
+            let .Some((i, obj)) = take_xenum(mut state, this_va) else { return DispatchResult.ok_hr(D3DXFERR_BADOBJECT) }
+            let target_opt: Option<u64> = if child_i < obj.top_level.len() {
+                .Some(obj.top_level[child_i])
+            } else { .None }
+            let _ = (try state.ext.xenums.replace(i, .Some(move obj))).is_ok()
+            let .Some(target) = target_opt else { return DispatchResult.ok_hr(D3DXFERR_NOMOREOBJECTS) }
+            DispatchResult.ok_hr(get_or_create_xdata(mut state, this_va, target, false, 0u64, a.r8))
+        }
+        6u64 => {
+            if !init_req_out_ptr(a.r8) { return DispatchResult.ok_hr(D3DXFERR_BADVALUE) }
+            let .Some(want) = guest_read_guid(a.rdx) else { return DispatchResult.ok_hr(D3DXFERR_BADVALUE) }
+            let .Some((i, obj)) = take_xenum(mut state, this_va) else { return DispatchResult.ok_hr(D3DXFERR_BADOBJECT) }
+            let found: Option<u64> = .None
+            for ni in 0u64..obj.nodes.len() {
+                if obj.nodes[ni].has_id && obj.nodes[ni].id == want {
+                    found = .Some(ni)
+                    break
+                }
+            }
+            let _ = (try state.ext.xenums.replace(i, .Some(move obj))).is_ok()
+            let .Some(target) = found else { return DispatchResult.ok_hr(D3DXFERR_NOTFOUND) }
+            DispatchResult.ok_hr(get_or_create_xdata(mut state, this_va, target, false, 0u64, a.r8))
+        }
+        7u64 => {
+            if !init_req_out_ptr(a.r8) { return DispatchResult.ok_hr(D3DXFERR_BADVALUE) }
+            let .Some(want_raw) = guest_read_raw_cstr(a.rdx, MAX_PATH_UNITS) else {
+                return DispatchResult.ok_hr(D3DXFERR_BADVALUE)
+            }
+            let .Some((i, obj)) = take_xenum(mut state, this_va) else { return DispatchResult.ok_hr(D3DXFERR_BADOBJECT) }
+            let found: Option<u64> = .None
+            for ni in 0u64..obj.nodes.len() {
+                if bytes_eq_str(want_raw.view_of(), obj.nodes[ni].name) {
+                    found = .Some(ni)
+                    break
+                }
+            }
+            let _ = (try state.ext.xenums.replace(i, .Some(move obj))).is_ok()
+            let .Some(target) = found else { return DispatchResult.ok_hr(D3DXFERR_NOTFOUND) }
+            DispatchResult.ok_hr(get_or_create_xdata(mut state, this_va, target, false, 0u64, a.r8))
+        }
+        _ => DispatchResult.ok_hr(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_xdata_slot(
+    mut state: D3dxState,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let this_va = a.rcx
+    if slot == 2u64 {
+        return DispatchResult.ok_u64(xdata_release(mut state, this_va).to_u64())
+    }
+    let .Some((di, dobj)) = take_xdata(mut state, this_va) else {
+        return match slot {
+            1u64 | 9u64 => DispatchResult.ok_u64(0u64)
+            _ => DispatchResult.ok_hr(D3DXFERR_BADOBJECT)
+        }
+    }
+    let res = match slot {
+        0u64 => {
+            if !init_req_out_ptr(a.r8) {
+                DispatchResult.ok_hr(E_POINTER)
+            } else if guest_read_guid(a.rdx) is .Some(iid) {
+                if iid == IID_IUnknown || iid == IID_ID3DXFileData {
+                    if dobj.refcount == std.u32.MAX {
+                        DispatchResult.ok_hr(E_OUTOFMEMORY)
+                    } else if guest_wr_u64(a.r8, this_va) {
+                        dobj.refcount += 1u32
+                        DispatchResult.ok_hr(S_OK)
+                    } else { DispatchResult.ok_hr(E_POINTER) }
+                } else { DispatchResult.ok_hr(E_NOINTERFACE) }
+            } else { DispatchResult.ok_hr(E_POINTER) }
+        }
+        1u64 => {
+            if dobj.refcount < std.u32.MAX { dobj.refcount += 1u32 }
+            DispatchResult.ok_u64(dobj.refcount.to_u64())
+        }
+        3u64 => {
+            if !init_req_out_ptr(a.rdx) {
+                DispatchResult.ok_hr(D3DXFERR_BADVALUE)
+            } else {
+                match take_xenum(mut state, dobj.enum_va) {
+                    .Some((ei, en)) => {
+                        if en.refcount < std.u32.MAX { en.refcount += 1u32 }
+                        let _ = (try state.ext.xenums.replace(ei, .Some(move en))).is_ok()
+                        let _ = guest_wr_u64(a.rdx, dobj.enum_va)
+                        DispatchResult.ok_hr(S_OK)
+                    }
+                    .None => DispatchResult.ok_hr(D3DXFERR_BADOBJECT)
+                }
+            }
+        }
+        4u64 => {
+            let buf_va = a.rdx
+            let p_sz = a.r8
+            if p_sz == 0u64 || !is_valid_guest_span(p_sz, 8u64) {
+                DispatchResult.ok_hr(D3DXFERR_BADVALUE)
+            } else if take_xenum(mut state, dobj.enum_va) is .Some((ei, en)) {
+                let name = en.nodes[dobj.node_idx].name.clone()
+                let _ = (try state.ext.xenums.replace(ei, .Some(move en))).is_ok()
+                let need = name.len() + 1u64
+                let cap = guest_rd_u64(p_sz) ?? 0u64
+                if buf_va == 0u64 || cap == 0u64 {
+                    let _ = guest_wr_u64(p_sz, need)
+                    DispatchResult.ok_hr(S_OK)
+                } else if cap < need || !is_valid_guest_span(buf_va, need) {
+                    let _ = guest_wr_u64(p_sz, need)
+                    DispatchResult.ok_hr(D3DXFERR_BADVALUE)
+                } else {
+                    for k in 0u64..name.len() {
+                        port_guest_mem.GuestMemSys.wr_u8(buf_va + k, name.byte(k))
+                    }
+                    port_guest_mem.GuestMemSys.wr_u8(buf_va + name.len(), 0u8)
+                    let _ = guest_wr_u64(p_sz, need)
+                    DispatchResult.ok_hr(S_OK)
+                }
+            } else { DispatchResult.ok_hr(D3DXFERR_BADOBJECT) }
+        }
+        5u64 => {
+            if a.rdx == 0u64 {
+                DispatchResult.ok_hr(D3DXFERR_BADVALUE)
+            } else if take_xenum(mut state, dobj.enum_va) is .Some((ei, en)) {
+                let g = en.nodes[dobj.node_idx].id
+                let _ = (try state.ext.xenums.replace(ei, .Some(move en))).is_ok()
+                DispatchResult.ok_hr(if guest_write_guid(a.rdx, g) { S_OK } else { D3DXFERR_BADVALUE })
+            } else { DispatchResult.ok_hr(D3DXFERR_BADOBJECT) }
+        }
+        6u64 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 || !is_valid_guest_span(a.rdx, 8u64) || !is_valid_guest_span(a.r8, 8u64) {
+                DispatchResult.ok_hr(D3DXFERR_BADVALUE)
+            } else if take_xenum(mut state, dobj.enum_va) is .Some((ei, en)) {
+                let pva = en.nodes[dobj.node_idx].payload_va
+                let plen = en.nodes[dobj.node_idx].payload_len
+                let _ = (try state.ext.xenums.replace(ei, .Some(move en))).is_ok()
+                if dobj.lock_count < std.u32.MAX { dobj.lock_count += 1u32 }
+                let _ = guest_wr_u64(a.rdx, plen)
+                let _ = guest_wr_u64(a.r8, pva)
+                DispatchResult.ok_hr(S_OK)
+            } else { DispatchResult.ok_hr(D3DXFERR_BADOBJECT) }
+        }
+        7u64 => {
+            if dobj.lock_count > 0u32 { dobj.lock_count -= 1u32 }
+            DispatchResult.ok_hr(S_OK)
+        }
+        8u64 => {
+            if a.rdx == 0u64 {
+                DispatchResult.ok_hr(D3DXFERR_BADVALUE)
+            } else if take_xenum(mut state, dobj.enum_va) is .Some((ei, en)) {
+                let g = en.nodes[dobj.node_idx].type_id
+                let _ = (try state.ext.xenums.replace(ei, .Some(move en))).is_ok()
+                DispatchResult.ok_hr(if guest_write_guid(a.rdx, g) { S_OK } else { D3DXFERR_BADVALUE })
+            } else { DispatchResult.ok_hr(D3DXFERR_BADOBJECT) }
+        }
+        9u64 => DispatchResult.ok_bool(dobj.is_ref)
+        10u64 => {
+            if a.rdx == 0u64 || !is_valid_guest_span(a.rdx, 8u64) {
+                DispatchResult.ok_hr(D3DXFERR_BADVALUE)
+            } else if take_xenum(mut state, dobj.enum_va) is .Some((ei, en)) {
+                let cnt = en.nodes[dobj.node_idx].children.len()
+                let _ = (try state.ext.xenums.replace(ei, .Some(move en))).is_ok()
+                let _ = guest_wr_u64(a.rdx, cnt)
+                DispatchResult.ok_hr(S_OK)
+            } else { DispatchResult.ok_hr(D3DXFERR_BADOBJECT) }
+        }
+        11u64 => {
+            if !init_req_out_ptr(a.r8) {
+                DispatchResult.ok_hr(D3DXFERR_BADVALUE)
+            } else if take_xenum(mut state, dobj.enum_va) is .Some((ei, en)) {
+                let ci = a.rdx
+                let ch_opt: Option<XParsedChild> = if ci < en.nodes[dobj.node_idx].children.len() {
+                    .Some(en.nodes[dobj.node_idx].children[ci])
+                } else { .None }
+                let _ = (try state.ext.xenums.replace(ei, .Some(move en))).is_ok()
+                match ch_opt {
+                    .Some(ch) => {
+                        let rkey = (dobj.node_idx << 32) | (ci & 0xFFFF_FFFFu64)
+                        DispatchResult.ok_hr(get_or_create_xdata(
+                            mut state, dobj.enum_va, ch.node_idx, ch.is_ref, rkey, a.r8,
+                        ))
+                    }
+                    .None => DispatchResult.ok_hr(D3DXFERR_NOMOREOBJECTS)
+                }
+            } else { DispatchResult.ok_hr(D3DXFERR_BADOBJECT) }
+        }
+        _ => DispatchResult.ok_hr(E_NOTIMPL)
+    }
+    let _ = (try state.ext.xdatas.replace(di, .Some(dobj))).is_ok()
+    res
+}
