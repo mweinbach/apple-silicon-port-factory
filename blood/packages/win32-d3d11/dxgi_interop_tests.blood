@@ -75,34 +75,44 @@ test "gs hs ds creation returns honest E_NOTIMPL and zeroes out ptr" {
         let out_va = mem + 0x100u64
         let bc_va = mem + 0x200u64
 
-        // Real minimal SM 5.0 DXBC bytecode for GS (0x0002_0050), HS (0x0003_0050), DS (0x0004_0050).
-        let gs_bc = build_test_dxbc(0x0002_0050u32, [], [], [0x0100_003Eu32])?
-        for i in 0u64..gs_bc.len() {
-            port_guest_mem.GuestMemSys.wr_u8(bc_va + i, gs_bc[i])
-        }
+        // Malformed minimal SM 5.0 DXBC (missing required GS/HS/DS declarations or wrong stage) returns E_INVALIDARG.
+        let bad_gs = build_test_dxbc(0x0002_0050u32, [], [], [0x0100_003Eu32])?
+        port_guest_mem.write_from(bc_va, bad_gs.view_of())?
+        port_guest_mem.GuestMemSys.wr_u64(out_va, 0xCAFE_BABEu64)
+        write_stack_args(rsp, [out_va])
+        assert call_com(mut st, dev, DEV_CREATE_GEOMETRY_SHADER, bc_va, bad_gs.len(), 0u64, rsp) == E_INVALIDARG.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0u64
+
+        port_guest_mem.GuestMemSys.wr_u64(out_va, 0xCAFE_BABEu64)
+        write_stack_args(rsp, [out_va])
+        assert call_com(mut st, dev, DEV_CREATE_HULL_SHADER, bc_va, bad_gs.len(), 0u64, rsp) == E_INVALIDARG.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0u64
+
+        port_guest_mem.GuestMemSys.wr_u64(out_va, 0xCAFE_BABEu64)
+        write_stack_args(rsp, [out_va])
+        assert call_com(mut st, dev, DEV_CREATE_DOMAIN_SHADER, bc_va, bad_gs.len(), 0u64, rsp) == E_INVALIDARG.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0u64
+
+        // Unsupported GS (max_output_vertices = 257 > Metal 256 limit) and CreateGeometryShaderWithStreamOutput stay E_NOTIMPL.
         let before = st.not_impl_count
-
+        let big_gs = gt11_gs_point_cb0(257u32)?
+        port_guest_mem.write_from(bc_va, big_gs.view_of())?
         port_guest_mem.GuestMemSys.wr_u64(out_va, 0xCAFE_BABEu64)
         write_stack_args(rsp, [out_va])
-        assert call_com(mut st, dev, DEV_CREATE_GEOMETRY_SHADER, bc_va, gs_bc.len(), 0u64, rsp) == E_NOTIMPL.to_u64()
+        assert call_com(mut st, dev, DEV_CREATE_GEOMETRY_SHADER, bc_va, big_gs.len(), 0u64, rsp) == E_NOTIMPL.to_u64()
         assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0u64
 
         port_guest_mem.GuestMemSys.wr_u64(out_va, 0xCAFE_BABEu64)
-        write_stack_args(rsp, [out_va])
-        assert call_com(mut st, dev, DEV_CREATE_HULL_SHADER, bc_va, gs_bc.len(), 0u64, rsp) == E_NOTIMPL.to_u64()
+        write_stack_args(rsp, [0u64, 0u64, 0u64, 0u64, 0u64, out_va])
+        assert call_com(mut st, dev, DEV_CREATE_GEOMETRY_SHADER_SO, bc_va, big_gs.len(), 0u64, rsp) == E_NOTIMPL.to_u64()
         assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0u64
 
-        port_guest_mem.GuestMemSys.wr_u64(out_va, 0xCAFE_BABEu64)
-        write_stack_args(rsp, [out_va])
-        assert call_com(mut st, dev, DEV_CREATE_DOMAIN_SHADER, bc_va, gs_bc.len(), 0u64, rsp) == E_NOTIMPL.to_u64()
-        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0u64
-
-        assert st.not_impl_count == before + 3u64
+        assert st.not_impl_count == before + 2u64
         assert st.last_error == E_NOTIMPL
 
         // Invalid device pointer returns E_INVALIDARG while still zeroing out pointer.
         port_guest_mem.GuestMemSys.wr_u64(out_va, 0x1234u64)
-        assert device_create_geometry_shader(mut st, 0u64, bc_va, gs_bc.len(), 0u64, out_va) == E_INVALIDARG
+        assert device_create_geometry_shader(mut st, 0u64, bc_va, big_gs.len(), 0u64, out_va) == E_INVALIDARG
         assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0u64
 
         // Pooled occlusion and timestamp query heaps match 4,096 capacity.

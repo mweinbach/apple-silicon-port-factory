@@ -1,0 +1,485 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Shared MSL 4.0 vertex-pulling / GS object-shader templates, mask helpers,
+/// and `VertexFetch` IA layout validation/packing for emulated GS/tessellation.
+namespace d3d12_pipeline
+
+// ---------------------------------------------------------------------------
+// Shared MSL 4.0 vertex-pulling and GS object/payload ABI templates
+// ---------------------------------------------------------------------------
+
+pub const GS_VERTEX_FETCH_MSL: str = r#"#ifndef PF_VERTEX_INPUTS_DEFINED
+#define PF_VERTEX_INPUTS_DEFINED
+struct PFVertexBuffer { const device uchar* data; uint length; uint stride; };
+struct PFVertexInputs { PFVertexBuffer buffers[31]; uint4 attributes[32]; };
+static_assert(sizeof(PFVertexBuffer) == 16 && sizeof(PFVertexInputs) == 1008, "vertex input ABI");
+
+inline uint4 pf_fetch(constant PFVertexInputs& ia, uint reg, uint vertexIndex,
+                      uint instanceID, uint firstInstance) {
+    uint4 a = ia.attributes[reg];
+    PFVertexBuffer vb = ia.buffers[a.x & 0x7fffffffu];
+    uint index = (a.x >> 31) ? firstInstance + (a.z ? instanceID / a.z : 0u) : vertexIndex;
+    uint kind = a.w & 255u, lanes = (a.w >> 8) & 255u, bytes = a.w >> 16;
+    uint offset = index * vb.stride + a.y;
+    bool valid = vb.data != nullptr && ulong(offset) + lanes * bytes <= vb.length;
+    uint4 bits = uint4(0u, 0u, 0u, kind >= 3u ? as_type<uint>(1.0f) : 1u);
+    for (uint c = 0; c < lanes; ++c) {
+        uint raw = 0u;
+        if (valid) {
+            for (uint j = 0; j < bytes; ++j)
+                raw |= uint(vb.data[offset + c * bytes + j]) << (8u * j);
+        }
+        uint shift = 32u - bytes * 8u;
+        int extended = as_type<int>(raw << shift) >> shift;
+        if (kind == 2u) raw = as_type<uint>(extended);
+        if (kind == 3u && bytes == 2u) raw = as_type<uint>(float(as_type<half>(ushort(raw))));
+        if (kind == 4u) raw = as_type<uint>(float(raw) / float(0xffffffffu >> shift));
+        if (kind == 5u) raw = as_type<uint>(max(-1.0f, float(extended) / float(0x7fffffffu >> shift)));
+        bits[c] = raw;
+    }
+    return bits;
+}
+#endif
+"#
+
+priv const GS_PAYLOAD_MSL: str = r#"
+struct PFGeometryPayload { PFRegisters vertices[6]; uint primitiveID; };
+static_assert(sizeof(PFGeometryPayload) == 3088, "object payload ABI");
+"#
+
+priv const GS_OBJECT_MSL: str = r#"struct PFDrawInfo {
+    ushort indexType;
+    uchar topology, vertices;
+    uint indexBytes;
+    ushort meshStride, gsInstances, layers, viewports;
+    const device uchar* indices;
+    device uint4* tiles;
+    uint cut, prepare;
+};
+static_assert(sizeof(PFDrawInfo) == 40, "draw info ABI");
+
+inline uint pf_index(constant PFDrawInfo& info, ulong index) {
+    uint shift = info.indexType == 1 ? 1u : 2u;
+    if (index >= (info.indexBytes >> shift)) return 0u;
+    const device uchar* p = info.indices + (index << shift);
+    uint bytes = 1u << shift;
+    if ((ulong(p) & (bytes - 1u)) == 0ul) {
+        return shift == 1u ? uint(*reinterpret_cast<const device ushort*>(p))
+                           : *reinterpret_cast<const device uint*>(p);
+    }
+    uint result = 0u;
+    for (uint j = 0; j < bytes; ++j)
+        result |= uint(p[j]) << (8u * j);
+    return result;
+}
+
+inline uint pf_count(uint length, uint width, uint step) {
+    return length < width ? 0u : (length - width) / step + 1u;
+}
+
+inline uint pf_in_bounds(constant PFDrawInfo& info, uint count, uint first) {
+    uint n = info.indexBytes / (info.indexType == 1 ? 2u : 4u);
+    return min(count, n - min(n, first));
+}
+
+inline void pf_cuts(thread uint2& prefix, uint base, uint mask, uint width, uint step) {
+    while (mask) {
+        uint cut = base + ctz(mask);
+        prefix.y += pf_count(cut - prefix.x, width, step);
+        prefix.x = cut + 1u;
+        mask &= mask - 1u;
+    }
+}
+
+inline void pf_assemble(constant PFDrawInfo& info, uint count, uint first, uint step,
+                        uint lane, threadgroup uint* bits) {
+    uint n = pf_in_bounds(info, count, first);
+    uint2 prefix = 0u;
+    for (uint base = 0u; base < n; base += 64u) {
+        bool cut = base + lane < n && pf_index(info, ulong(first) + base + lane) == info.cut;
+        uint mask = uint(simd_vote::vote_t(simd_ballot(cut)));
+        uint slot = ((base >> 6u) & 1u) << 1u;
+        if ((lane & 31u) == 0u) bits[slot + (lane >> 5u)] = mask;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u) {
+            uint lo = bits[slot];
+            uint hi = bits[slot + 1u];
+            info.tiles[base >> 6u] = uint4(prefix, lo, hi);
+            pf_cuts(prefix, base, lo, info.vertices, step);
+            pf_cuts(prefix, base + 32u, hi, info.vertices, step);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) info.tiles[(n + 63u) >> 6u] = uint4(prefix, 0u, 0u);
+}
+
+inline bool pf_restart(constant PFDrawInfo& info, uint count, uint first, uint step,
+                       uint index, thread uint& start, thread uint& localID, thread uint& id) {
+    if (index >= count) return false;
+    uint n = pf_in_bounds(info, count, first);
+    uint tile = min(index / 64u, (n + 63u) / 64u);
+    uint4 t = info.tiles[tile];
+    uint2 prefix = t.xy;
+    uint lane = index & 63u;
+    uint through = 0xffffffffu >> (31u - (lane & 31u));
+    uint width = info.vertices;
+    pf_cuts(prefix, tile * 64u, lane < 32u ? t.z & through : t.z, width, step);
+    if (lane >= 32u)
+        pf_cuts(prefix, tile * 64u + 32u, t.w & through, width, step);
+    uint length = index + 1u - prefix.x;
+    if (length < width || (length - width) % step != 0u) return false;
+    start = index + 1u - width;
+    localID = (length - width) / step;
+    id = prefix.y + localID;
+    return true;
+}
+
+inline uint pf_adjacent(uint start, uint localID, bool next, uint lane) {
+    bool odd = (localID & 1u) != 0u;
+    uint previous = localID == 0u ? start + 1u : start - 2u;
+    switch (lane) {
+        case 0: return start;
+        case 1: return odd ? start + 3u : previous;
+        case 2: return start + (odd ? 4u : 2u);
+        case 3: return start + (next ? 6u : 5u);
+        case 4: return start + (odd ? 2u : 4u);
+        default: return odd ? previous : start + 3u;
+    }
+}
+
+[[object, max_total_threads_per_threadgroup(64), host_name("pf_geometry_object_v3")]]
+void pf_object_main(object_data PFGeometryPayload& payload [[payload]],
+                    mesh_grid_properties grid, uint3 group [[threadgroup_position_in_grid]],
+                    uint laneID [[thread_index_in_threadgroup]],
+                    constant uint* root [[buffer(2)]], constant uint* draw [[buffer(4)]],
+                    constant PFDrawInfo& info [[buffer(5)]], constant PFVertexInputs& ia [[buffer(6)]]) {
+    threadgroup uint bits[64];
+    bool adjacentStrip = info.topology == 8;
+    bool strip = info.topology == 2 || info.topology == 4 || info.topology == 7;
+    uint step = adjacentStrip ? 2u : strip ? 1u : uint(info.vertices);
+    if (info.prepare) {
+        if (draw[1]) pf_assemble(info, draw[0], draw[2], step, laneID, bits);
+        if (laneID == 0u) grid.set_threadgroups_per_grid(uint3(0));
+        return;
+    }
+    bool indexed = info.indexType != 0;
+    uint baseVertex = indexed ? draw[3] : draw[2];
+    uint firstInstance = indexed ? draw[4] : draw[3];
+    uint primitiveID = group.x;
+    uint start = group.x * step;
+    uint localID = group.x;
+    bool complete = info.tiles != nullptr
+        ? pf_restart(info, draw[0], draw[2], step, group.x, start, localID, primitiveID)
+        : group.x < pf_count(draw[0], info.vertices, step);
+    if (!complete) {
+        grid.set_threadgroups_per_grid(uint3(0));
+        return;
+    }
+    bool next = adjacentStrip && draw[0] - start >= 8u;
+    if (next && info.cut != 0u) {
+        ulong ahead = ulong(draw[2]) + start + 6u;
+        next = pf_index(info, ahead) != info.cut && pf_index(info, ahead + 1u) != info.cut;
+    }
+    for (uint i = 0; i < info.vertices; ++i) {
+        uint lane = info.topology == 4 && (localID & 1u) && i != 0u ? 3u - i : i;
+        uint id = adjacentStrip ? pf_adjacent(start, localID, next, lane) : start + lane;
+        if (indexed) id = pf_index(info, ulong(draw[2]) + id);
+        PFRegisters v = pf_run_vertex(root, ia, id, group.y, baseVertex, firstInstance);
+        for (uint r = 0; r < 32; ++r) payload.vertices[i].row[r] = v.row[r];
+    }
+    payload.primitiveID = primitiveID;
+    grid.set_threadgroups_per_grid(uint3(info.gsInstances, 1, 1));
+}
+"#
+
+// ---------------------------------------------------------------------------
+// Small internal string / mask helpers
+// ---------------------------------------------------------------------------
+
+priv fn gs_bytes_to_str(move b: std.bytes.Bytes) -> str fails { PipelineError } {
+    try {
+        std.bytes.Bytes.into_str(move b)?
+    } catch {
+        std.Malformed { .. } => fail .ShaderLower { message: "emitted GS/tessellation MSL contains invalid UTF-8" }
+    }
+}
+
+priv fn gs_is_sv_prefix(name: str) -> bool {
+    let raw: [u8] = name
+    raw.len() >= 3u64
+        && (raw[0] == 'S' || raw[0] == 's')
+        && (raw[1] == 'V' || raw[1] == 'v')
+        && raw[2] == '_'
+}
+
+priv fn gs_is_valid_ascii_semantic(name: str) -> bool {
+    let raw: [u8] = name
+    if raw.is_empty() {
+        return false
+    }
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == 0u8 || b >= 0x80u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn gs_varying_user(name: str, index: u32) -> str {
+    "pf_${std.text.ascii_lower_str(name)}_$index"
+}
+
+priv fn gs_mask_lanes(mask: u8) -> str {
+    let out: str = ""
+    let names: [str; 4] = ["x", "y", "z", "w"]
+    for i in 0u8..4u8 {
+        if (mask & (1u8 << i)) != 0u8 {
+            out.push(names[i.to_u64()])
+        }
+    }
+    out
+}
+
+priv fn gs_scalar_vec_type(s: native_dxbc.Scalar, width: u32) -> str {
+    let base = match s {
+        .Float => "float"
+        .Int => "int"
+        .Uint => "uint"
+    }
+    if width == 1u32 { base } else { "$base$width" }
+}
+
+priv fn gs_is_contiguous_lanes(mask: u8) -> bool {
+    if mask == 0u8 || mask > 15u8 {
+        return false
+    }
+    let tz = std.u8.trailing_zeros(mask)
+    let shifted = mask >> tz
+    shifted == 1u8 || shifted == 3u8 || shifted == 7u8 || shifted == 15u8
+}
+
+// ---------------------------------------------------------------------------
+// VertexFetch (IA layout validation and 512-byte packing)
+// ---------------------------------------------------------------------------
+
+priv const VF_KIND_UINT: u32 = 1u32
+priv const VF_KIND_SINT: u32 = 2u32
+priv const VF_KIND_FLOAT: u32 = 3u32
+priv const VF_KIND_UNORM: u32 = 4u32
+priv const VF_KIND_SNORM: u32 = 5u32
+
+priv fn vertex_fetch_format(dxgi: u32) -> (u32, u32, u32) fails { PipelineError } {
+    let kind = match dxgi {
+        2u32 | 6u32 | 10u32 | 16u32 | 34u32 | 41u32 | 54u32 => VF_KIND_FLOAT
+        3u32 | 7u32 | 12u32 | 17u32 | 30u32 | 36u32 | 42u32 | 50u32 | 57u32 | 62u32 => VF_KIND_UINT
+        4u32 | 8u32 | 14u32 | 18u32 | 32u32 | 38u32 | 43u32 | 52u32 | 59u32 | 64u32 => VF_KIND_SINT
+        11u32 | 28u32 | 35u32 | 49u32 | 56u32 | 61u32 => VF_KIND_UNORM
+        13u32 | 31u32 | 37u32 | 51u32 | 58u32 | 63u32 => VF_KIND_SNORM
+        _ => fail .Unsupported { message: "unsupported vertex fetch DXGI format $dxgi" }
+    }
+    let (lanes, bytes): (u32, u32) = match dxgi {
+        2u32 | 3u32 | 4u32 => (4u32, 4u32)
+        6u32 | 7u32 | 8u32 => (3u32, 4u32)
+        16u32 | 17u32 | 18u32 => (2u32, 4u32)
+        41u32 | 42u32 | 43u32 => (1u32, 4u32)
+        10u32 | 11u32 | 12u32 | 13u32 | 14u32 => (4u32, 2u32)
+        34u32 | 35u32 | 36u32 | 37u32 | 38u32 => (2u32, 2u32)
+        54u32 | 56u32 | 57u32 | 58u32 | 59u32 => (1u32, 2u32)
+        28u32 | 30u32 | 31u32 | 32u32 => (4u32, 1u32)
+        49u32 | 50u32 | 51u32 | 52u32 => (2u32, 1u32)
+        _ => (1u32, 1u32)
+    }
+    (kind, lanes, bytes)
+}
+
+@derive(Copy, Eq)
+priv struct ResolvedVfField {
+    slot: u32
+    slot_class: u32
+    step_rate: u32
+    offset: u32
+    kind: u32
+    lanes: u32
+    bytes: u32
+}
+
+priv fn checked_next_multiple_u32(v: u32, align: u32) -> Option<u32> {
+    if align <= 1u32 {
+        return .Some(v)
+    }
+    let rem = v % align
+    if rem == 0u32 {
+        return .Some(v)
+    }
+    let add = align - rem
+    if v > std.u32.MAX - add { .None } else { .Some(v + add) }
+}
+
+/// Resolve and pack `layout` against `vs_inputs` (`ISGN` signature parameters),
+/// honoring `APPEND_ALIGNED_ELEMENT` (`0xFFFF_FFFF`) in declaration order.
+pub fn VertexFetch.resolve(
+    vs_inputs: [dxbc_core.SignatureParameter],
+    layout: [shader_types.InputElement],
+) -> VertexFetch fails { PipelineError } {
+    if layout.len() > 32u64 {
+        fail .InvalidArgument { message: "more than 32 input layout elements" }
+    }
+    let has_rate: [bool; 32] = [false; 32]
+    let rate_cls: [u32; 32] = [0u32; 32]
+    let rate_step: [u32; 32] = [0u32; 32]
+    let seen: Set<str> = Set.new()
+    for i in 0u64..layout.len() {
+        let e = layout[i]
+        let slot = e.input_slot
+        if slot >= 32u32 {
+            fail .InvalidArgument { message: "vertex input slot $slot out of range" }
+        }
+        if !gs_is_valid_ascii_semantic(e.semantic_name) {
+            fail .InvalidArgument { message: "invalid input layout semantic name" }
+        }
+        if e.input_slot_class > 1u32 || (e.input_slot_class == 0u32 && e.instance_data_step_rate != 0u32) {
+            fail .InvalidArgument { message: "invalid input classification in slot $slot" }
+        }
+        let su = slot.to_u64()
+        if has_rate[su] {
+            if rate_cls[su] != e.input_slot_class || rate_step[su] != e.instance_data_step_rate {
+                fail .InvalidArgument { message: "conflicting instance rates in slot $slot" }
+            }
+        } else {
+            has_rate[su] = true
+            rate_cls[su] = e.input_slot_class
+            rate_step[su] = e.instance_data_step_rate
+        }
+        let key = "${std.text.ascii_lower_str(e.semantic_name)}#${e.semantic_index}"
+        if !seen.insert(move key) {
+            fail .InvalidArgument { message: "duplicate input layout semantic ${e.semantic_name}${e.semantic_index}" }
+        }
+    }
+
+    let linked: Vec<(u64, u64)> = Vec.with_capacity(vs_inputs.len())
+    let unsupported_sys: Option<str> = .None
+    for pi in 0u64..vs_inputs.len() {
+        let p = vs_inputs[pi]
+        if p.system_value_type != 0u32 || gs_is_sv_prefix(p.semantic_name) {
+            let expected_sys: u32 = if p.matches("SV_VertexID", 0u32) {
+                6u32
+            } else if p.matches("SV_InstanceID", 0u32) {
+                8u32
+            } else {
+                unsupported_sys = .Some("${p.semantic_name}${p.semantic_index}")
+                continue
+            }
+            if p.system_value_type != expected_sys {
+                fail .InvalidArgument { message: "invalid vertex system input ${p.semantic_name}" }
+            }
+            if p.component_type != 1u32
+                || std.u8.popcount(p.mask) != 1u8
+                || p.stream != 0u32
+                || p.min_precision != 0u32
+            {
+                unsupported_sys = .Some("${p.semantic_name}${p.semantic_index}")
+            }
+            continue
+        }
+        let found: Option<u64> = for li in 0u64..layout.len() {
+            if p.matches(layout[li].semantic_name, layout[li].semantic_index) {
+                break .Some(li)
+            }
+        } else {
+            .None
+        }
+        let .Some(idx) = found else {
+            fail .InvalidArgument { message: "missing vertex input ${p.semantic_name}${p.semantic_index}" }
+        }
+        linked.push((pi, idx))
+    }
+    if unsupported_sys is .Some(name) {
+        fail .Unsupported { message: "unsupported vertex system input $name" }
+    }
+
+    let next_off: [u32; 24] = [0u32; 24]
+    let fields: Vec<ResolvedVfField> = Vec.with_capacity(layout.len())
+    for i in 0u64..layout.len() {
+        let e = layout[i]
+        let slot = e.input_slot
+        if slot >= 24u32 {
+            fail .Unsupported { message: "vertex input slot $slot exceeds supported range 0..24" }
+        }
+        let (kind, lanes, bytes) = vertex_fetch_format(e.format)?
+        let size = lanes * bytes
+        let align = std.num.min(size, 4u32)
+        let su = slot.to_u64()
+        let offset = if e.aligned_byte_offset == std.u32.MAX {
+            let .Some(o) = checked_next_multiple_u32(next_off[su], align) else {
+                fail .InvalidArgument { message: "vertex element offset overflow" }
+            }
+            o
+        } else {
+            e.aligned_byte_offset
+        }
+        if (offset % align) != 0u32 {
+            fail .InvalidArgument { message: "misaligned vertex element in slot $slot" }
+        }
+        if offset > std.u32.MAX - size {
+            fail .InvalidArgument { message: "vertex element offset overflow" }
+        }
+        next_off[su] = offset + size
+        fields.push(ResolvedVfField {
+            slot
+            slot_class: e.input_slot_class
+            step_rate: e.instance_data_step_rate
+            offset
+            kind
+            lanes
+            bytes
+        })
+    }
+
+    let out_bytes: [u8; 512] = [0u8; 512]
+    let slots: u32 = 0u32
+    let registers: u32 = 0u32
+    for i in 0u64..linked.len() {
+        let (pi, li) = linked[i]
+        let p = vs_inputs[pi]
+        let valid_mask = p.mask == 1u8 || p.mask == 3u8 || p.mask == 7u8 || p.mask == 15u8
+        if p.min_precision != 0u32
+            || p.stream != 0u32
+            || p.register >= 32u32
+            || !valid_mask
+            || (registers & (1u32 << p.register)) != 0u32
+        {
+            fail .Unsupported { message: "unsupported vertex register layout for ${p.semantic_name}${p.semantic_index}" }
+        }
+        registers |= 1u32 << p.register
+        let f = fields[li]
+        let comp: u32 = if f.kind == VF_KIND_UINT {
+            1u32
+        } else if f.kind == VF_KIND_SINT {
+            2u32
+        } else {
+            3u32
+        }
+        if comp != p.component_type {
+            fail .Unsupported { message: "vertex reinterpretation for ${p.semantic_name}${p.semantic_index}" }
+        }
+        slots |= 1u32 << f.slot
+        let base = p.register.to_u64() * 16u64
+        std.bytes.store_u32_le_slice(mut out_bytes, base, f.slot | (f.slot_class << 31u32))
+        std.bytes.store_u32_le_slice(mut out_bytes, base + 4u64, f.offset)
+        std.bytes.store_u32_le_slice(mut out_bytes, base + 8u64, f.step_rate)
+        std.bytes.store_u32_le_slice(mut out_bytes, base + 12u64, f.kind | (f.lanes << 8u32) | (f.bytes << 16u32))
+    }
+    VertexFetch { slots, bytes: out_bytes }
+}
+
+/// Build a `VertexFetch` directly from a DXBC/DXIL vertex shader container.
+pub fn VertexFetch.new(vs_bytes: [u8], layout: [shader_types.InputElement]) -> VertexFetch fails { PipelineError } {
+    let c = try { dxbc_core.Container.parse(vs_bytes)? } catch { e => fail err_from_dxbc(e) }
+    match c.program() {
+        .Some(info) if info.kind == .Vertex => {}
+        _ => fail .InvalidArgument { message: "vertex fetch requires a vertex shader" }
+    }
+    let inputs = try { dxbc_core.read_signature(c, .Input)? } catch { e => fail err_from_dxbc(e) }
+    VertexFetch.resolve(inputs.view_of(), layout)?
+}
+

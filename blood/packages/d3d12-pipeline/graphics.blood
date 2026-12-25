@@ -250,7 +250,8 @@ pub fn GraphicsPipelineDesc.cache_key(d: GraphicsPipelineDesc) -> shader_types.H
     let k1 = mix_reflection_fc_key(base, SPEC_STAGE_VERTEX, d.vs_reflection)
     let k2 = mix_reflection_fc_key(k1, SPEC_STAGE_FRAGMENT, d.ps_reflection)
     let k3 = mix_spec_cache_key(k2, SPEC_STAGE_VERTEX, d.vs_spec)
-    mix_spec_cache_key(k3, SPEC_STAGE_FRAGMENT, d.ps_spec)
+    let k4 = mix_spec_cache_key(k3, SPEC_STAGE_FRAGMENT, d.ps_spec)
+    mix_gs_tess_cache_key(k4, d.gs, d.hs, d.ds)
 }
 
 /// Resolve effective `rasterizationEnabled` for a graphics pipeline.
@@ -317,6 +318,19 @@ pub struct GraphicsPipeline {
     pub vs_reflection: Option<shader_types.ShaderReflection>
     pub ps_reflection: Option<shader_types.ShaderReflection>
     pub cache_key: shader_types.Hash128
+    /// Optional geometry-shader object/mesh emulation state (`VS+GS[+PS]`).
+    pub gs_emu: Option<GeometryEmulation> = .None
+    /// Optional tessellation object/mesh emulation state (`VS+HS+DS[+GS][+PS]`).
+    pub tess_emu: Option<TessellationEmulation> = .None
+}
+
+priv fn reject_unemulated_graphics_stages(desc: GraphicsPipelineDesc) fails { PipelineError } {
+    if desc.ms.is_some() || desc.as_shader.is_some() {
+        fail .NotImplemented { message: "mesh and amplification shaders (AS/MS) are not implemented" }
+    }
+    if desc.has_stream_output {
+        fail .NotImplemented { message: "stream output (SO) is not implemented" }
+    }
 }
 
 priv fn reject_deferred_graphics_stages(desc: GraphicsPipelineDesc) fails { PipelineError } {
@@ -326,12 +340,7 @@ priv fn reject_deferred_graphics_stages(desc: GraphicsPipelineDesc) fails { Pipe
     if desc.gs.is_some() {
         fail .NotImplemented { message: "geometry shaders (GS) are not implemented" }
     }
-    if desc.ms.is_some() || desc.as_shader.is_some() {
-        fail .NotImplemented { message: "mesh and amplification shaders (AS/MS) are not implemented" }
-    }
-    if desc.has_stream_output {
-        fail .NotImplemented { message: "stream output (SO) is not implemented" }
-    }
+    reject_unemulated_graphics_stages(desc)?
 }
 
 priv fn partial_sample_mask(samples: u32, mask: u32) -> Option<u32> {
@@ -385,7 +394,20 @@ priv fn validate_graphics_desc(
     compiler: port_metal4.Compiler,
     desc: GraphicsPipelineDesc,
 ) -> ValidatedGraphics needs { port_metal4.Metal4Ffi } fails { PipelineError } {
-    reject_deferred_graphics_stages(desc)?
+    validate_graphics_desc_core(dev, compiler, desc, false)?
+}
+
+priv fn validate_graphics_desc_core(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    desc: GraphicsPipelineDesc,
+    emulated: bool,
+) -> ValidatedGraphics needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    if emulated {
+        reject_unemulated_graphics_stages(desc)?
+    } else {
+        reject_deferred_graphics_stages(desc)?
+    }
     if dev.is_null() {
         fail .InvalidArgument { message: "null Metal device" }
     }
@@ -458,12 +480,14 @@ priv fn validate_graphics_desc(
     let ds_desc = resolve_graphics_depth_stencil(desc)?
 
     // Pre-validate explicit raw input layout before spending time compiling shaders.
-    if desc.raw_input_layout is .Some(il) {
-        validate_vertex_descriptors(il.attributes.view_of(), il.layouts.view_of())?
-    } else if !(desc.vs is .Dxbc { .. } | .Dxil { .. }) && !desc.input_elements.is_empty() {
-        let _ = InputLayout.from_elements(
-            desc.input_elements.view_of(), 0u32, 0u32, desc.input_slot_strides,
-        )?
+    if !emulated {
+        if desc.raw_input_layout is .Some(il) {
+            validate_vertex_descriptors(il.attributes.view_of(), il.layouts.view_of())?
+        } else if !(desc.vs is .Dxbc { .. } | .Dxil { .. }) && !desc.input_elements.is_empty() {
+            let _ = InputLayout.from_elements(
+                desc.input_elements.view_of(), 0u32, 0u32, desc.input_slot_strides,
+            )?
+        }
     }
 
     let (slot_plan, rs_hash) = match desc.root_signature {
@@ -830,6 +854,13 @@ pub fn GraphicsPipeline.create_v2_cached(
     desc: GraphicsPipelineDesc,
 ) -> (GraphicsPipeline, PsoBuildStats) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
     let stats = PsoBuildStats.zero()
+    if desc.gs.is_some() || desc.hs.is_some() || desc.ds.is_some() {
+        let t0 = std.sync.wait_clock_ns()
+        let (built, hit, _, _) = create_emulated_graphics_pipeline(dev, compiler, archives, serializer, .None, desc)?
+        stats.archive_hit = hit
+        stats.pso_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t0)
+        return (move built, stats)
+    }
     let (prep, t2) = prepare_graphics_with_stage_cache(dev, compiler, stage_cache, desc, desc.cache_key(), false, mut stats)?
     let (fs_lib, fs_name): (port_metal4.Library, str) = match prep.ps_stage {
         .Some(ps) => (ps.lib, ps.entry.clone())
@@ -1069,6 +1100,12 @@ priv fn create_graphics_with_dss_and_opts(
     dss_opt: Option<port_metal4.DepthStencilState>,
     desc: GraphicsPipelineDesc,
 ) -> (GraphicsPipeline, port_metal4.RenderPipelineOpts, Vec<port_metal4.ColorAttachmentDesc>) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    if desc.gs.is_some() || desc.hs.is_some() || desc.ds.is_some() {
+        let (built, _, opts, colors) = create_emulated_graphics_pipeline(
+            dev, compiler, [], port_metal4.PipelineSerializer.null(), dss_opt, desc,
+        )?
+        return (move built, opts, move colors)
+    }
     let prep = prepare_graphics(dev, compiler, desc)?
     let lbl = non_empty_label(desc.label, "d3d12-gfx")
     let opts = prep.opts
@@ -1188,6 +1225,15 @@ priv fn create_graphics_with_cache_and_opts(
         fail .Unavailable { message: "PipelineCache is closed" }
     }
     defer port_metal4.release(compiler.handle())
+    if desc.gs.is_some() || desc.hs.is_some() || desc.ds.is_some() {
+        let arcs = cache.retain_archives()
+        defer release_archive_slice(arcs.view_of())
+        let (built, hit, opts, colors) = create_emulated_graphics_pipeline(
+            dev, compiler, arcs.view_of(), port_metal4.PipelineSerializer.null(), dss_opt, desc,
+        )?
+        let outcome: shader_types.CacheOutcomeKind = if hit { .ArchiveHit } else { .Compiled }
+        return (move built, outcome, opts, move colors)
+    }
     let prep = prepare_graphics(dev, compiler, desc)?
     let lbl = non_empty_label(desc.label, "d3d12-gfx")
     let opts = prep.opts
@@ -1289,6 +1335,17 @@ pub fn GraphicsPipeline.create_with_disk_cache(
     defer port_metal4.release(compiler.handle())
     sync_stage_cache_from_pipeline_cache(cache, stage_cache)
     let stats = PsoBuildStats.zero()
+    if desc.gs.is_some() || desc.hs.is_some() || desc.ds.is_some() {
+        let t0 = std.sync.wait_clock_ns()
+        let arcs = cache.retain_archives()
+        defer release_archive_slice(arcs.view_of())
+        let (built, hit, _, _) = create_emulated_graphics_pipeline(
+            dev, compiler, arcs.view_of(), port_metal4.PipelineSerializer.null(), dss_opt, desc,
+        )?
+        stats.archive_hit = hit
+        stats.pso_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t0)
+        return (move built, stats)
+    }
     let pso_key = desc.cache_key()
     let warm_pso = cache.is_warm_render_key(pso_key)
     let (prep, t2) = prepare_graphics_with_stage_cache(dev, compiler, stage_cache, desc, pso_key, warm_pso, mut stats)?
@@ -1371,16 +1428,30 @@ pub fn GraphicsPipeline.clone_retained(p: GraphicsPipeline) -> GraphicsPipeline 
         vs_reflection: p.vs_reflection.clone()
         ps_reflection: p.ps_reflection.clone()
         cache_key: p.cache_key
+        gs_emu: match p.gs_emu {
+            .Some(e) => .Some(e.clone_retained())
+            .None => .None
+        }
+        tess_emu: match p.tess_emu {
+            .Some(e) => .Some(e.clone_retained())
+            .None => .None
+        }
     }
 }
 
 /// Explicitly release all retained Metal handles owned by `p`.
 pub fn GraphicsPipeline.close(move p: GraphicsPipeline) needs { port_metal4.Metal4Ffi } {
-    let GraphicsPipeline { pso, depth_stencil_state, vs_library, ps_library, .. } = p
+    let GraphicsPipeline { pso, depth_stencil_state, vs_library, ps_library, gs_emu, tess_emu, .. } = p
     port_metal4.release(pso.handle())
     port_metal4.release(depth_stencil_state.handle())
     port_metal4.release(vs_library.handle())
     if ps_library is .Some(l) {
         port_metal4.release(l.handle())
+    }
+    if move gs_emu is .Some(e) {
+        e.close()
+    }
+    if move tess_emu is .Some(e) {
+        e.close()
     }
 }

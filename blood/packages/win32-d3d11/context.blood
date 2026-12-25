@@ -1784,10 +1784,32 @@ priv fn append_stage_root_params(
 
 priv const INVALID_CPU_SLOT: u32 = 0xFFFF_FFFF
 
+priv fn next_stage_root_params(next_idx: u32, counts: StageCounts) -> (u32, u32, u32) {
+    let cur = next_idx
+    let rp = if counts.cb > 0u32 || counts.srv > 0u32 || counts.uav > 0u32 {
+        let p = cur
+        cur += 1u32
+        p
+    } else {
+        ROOT_PARAM_NONE
+    }
+    let sp = if counts.smp > 0u32 {
+        let p = cur
+        cur += 1u32
+        p
+    } else {
+        ROOT_PARAM_NONE
+    }
+    (rp, sp, cur)
+}
+
 priv fn stage_cb_entry(st: D3d11State, stage: u32, idx: u64) -> (u64, u32, u32) {
     match stage {
         0u32 => if idx < st.ctx.vs.cbs.len() { (st.ctx.vs.cbs[idx], st.ctx.vs.cb_first[idx], st.ctx.vs.cb_count[idx]) } else { (0u64, 0u32, 0u32) }
         1u32 => if idx < st.ctx.ps.cbs.len() { (st.ctx.ps.cbs[idx], st.ctx.ps.cb_first[idx], st.ctx.ps.cb_count[idx]) } else { (0u64, 0u32, 0u32) }
+        3u32 => if idx < st.ctx.gs.cbs.len() { (st.ctx.gs.cbs[idx], st.ctx.gs.cb_first[idx], st.ctx.gs.cb_count[idx]) } else { (0u64, 0u32, 0u32) }
+        4u32 => if idx < st.ctx.hs.cbs.len() { (st.ctx.hs.cbs[idx], st.ctx.hs.cb_first[idx], st.ctx.hs.cb_count[idx]) } else { (0u64, 0u32, 0u32) }
+        5u32 => if idx < st.ctx.ds.cbs.len() { (st.ctx.ds.cbs[idx], st.ctx.ds.cb_first[idx], st.ctx.ds.cb_count[idx]) } else { (0u64, 0u32, 0u32) }
         _ => if idx < st.ctx.cs.cbs.len() { (st.ctx.cs.cbs[idx], st.ctx.cs.cb_first[idx], st.ctx.cs.cb_count[idx]) } else { (0u64, 0u32, 0u32) }
     }
 }
@@ -1796,6 +1818,9 @@ priv fn stage_srv_va(st: D3d11State, stage: u32, idx: u64) -> u64 {
     match stage {
         0u32 => if idx < st.ctx.vs.srvs.len() { st.ctx.vs.srvs[idx] } else { 0u64 }
         1u32 => if idx < st.ctx.ps.srvs.len() { st.ctx.ps.srvs[idx] } else { 0u64 }
+        3u32 => if idx < st.ctx.gs.srvs.len() { st.ctx.gs.srvs[idx] } else { 0u64 }
+        4u32 => if idx < st.ctx.hs.srvs.len() { st.ctx.hs.srvs[idx] } else { 0u64 }
+        5u32 => if idx < st.ctx.ds.srvs.len() { st.ctx.ds.srvs[idx] } else { 0u64 }
         _ => if idx < st.ctx.cs.srvs.len() { st.ctx.cs.srvs[idx] } else { 0u64 }
     }
 }
@@ -1812,6 +1837,9 @@ priv fn stage_sampler_va(st: D3d11State, stage: u32, idx: u64) -> u64 {
     match stage {
         0u32 => if idx < st.ctx.vs.samplers.len() { st.ctx.vs.samplers[idx] } else { 0u64 }
         1u32 => if idx < st.ctx.ps.samplers.len() { st.ctx.ps.samplers[idx] } else { 0u64 }
+        3u32 => if idx < st.ctx.gs.samplers.len() { st.ctx.gs.samplers[idx] } else { 0u64 }
+        4u32 => if idx < st.ctx.hs.samplers.len() { st.ctx.hs.samplers[idx] } else { 0u64 }
+        5u32 => if idx < st.ctx.ds.samplers.len() { st.ctx.ds.samplers[idx] } else { 0u64 }
         _ => if idx < st.ctx.cs.samplers.len() { st.ctx.cs.samplers[idx] } else { 0u64 }
     }
 }
@@ -2037,7 +2065,7 @@ priv fn read_shader_uid_and_counts(st: D3d11State, va: u64, kind: ComKind) -> Op
     match st.slots[h.index().to_u64()].entry {
         .Some(e) => if e.payload.kind() == kind {
             match e.payload {
-                .VertexShader(s) | .PixelShader(s) | .ComputeShader(s) => .Some((s.uid, s.counts))
+                .VertexShader(s) | .PixelShader(s) | .GeometryShader(s) | .HullShader(s) | .DomainShader(s) | .ComputeShader(s) => .Some((s.uid, s.counts))
                 _ => .None
             }
         } else { .None }
@@ -2050,7 +2078,7 @@ priv fn clone_shader_bytecode_with_compat(st: D3d11State, va: u64, kind: ComKind
     match st.slots[h.index().to_u64()].entry {
         .Some(e) => if e.payload.kind() == kind {
             match e.payload {
-                .VertexShader(s) | .PixelShader(s) | .ComputeShader(s) => .Some((s.bytecode.clone(), s.needs_compat_filter))
+                .VertexShader(s) | .PixelShader(s) | .GeometryShader(s) | .HullShader(s) | .DomainShader(s) | .ComputeShader(s) => .Some((s.bytecode.clone(), s.needs_compat_filter))
                 _ => .None
             }
         } else { .None }
@@ -2080,11 +2108,25 @@ priv fn prepare_draw(mut st: D3d11State) -> bool needs { d3d12_resources.GpuSys,
         return false
     }
 
-    // Defensive guard: `Create{Geometry,Hull,Domain}Shader` return `E_NOTIMPL`
-    // until live GS/HS/DS emulation lands, so these slots stay null by default.
-    if st.ctx.gs.shader_va != 0u64 || st.ctx.hs.shader_va != 0u64 || st.ctx.ds.shader_va != 0u64 {
-        st.record_error(E_NOTIMPL)
+    let gs_va = st.ctx.gs.shader_va
+    let (gs_uid, gs_counts) = read_shader_uid_and_counts(st, gs_va, .GeometryShader) ?? (0u64, StageCounts {})
+    let hs_va = st.ctx.hs.shader_va
+    let (hs_uid, hs_counts) = read_shader_uid_and_counts(st, hs_va, .HullShader) ?? (0u64, StageCounts {})
+    let ds_va = st.ctx.ds.shader_va
+    let (ds_uid, ds_counts) = read_shader_uid_and_counts(st, ds_va, .DomainShader) ?? (0u64, StageCounts {})
+    if (hs_uid != 0u64) != (ds_uid != 0u64) {
+        st.record_error(DXGI_ERROR_INVALID_CALL)
         return false
+    }
+    let has_emulated = gs_uid != 0u64 || hs_uid != 0u64 || ds_uid != 0u64
+    let strip_cut = if (gs_uid != 0u64 || hs_uid != 0u64) && st.ctx.index_buffer_va != 0u64 {
+        match st.ctx.index_format {
+            57u32 => d3d12_types.STRIP_CUT_0XFFFF
+            42u32 => d3d12_types.STRIP_CUT_0XFFFFFFFF
+            _ => d3d12_types.STRIP_CUT_DISABLED
+        }
+    } else {
+        d3d12_types.STRIP_CUT_DISABLED
     }
     let il_uid: u64 = if st.ctx.input_layout_va != 0u64 {
         if st.resolve_handle(st.ctx.input_layout_va) is .Some(h) {
@@ -2192,6 +2234,12 @@ priv fn prepare_draw(mut st: D3d11State) -> bool needs { d3d12_resources.GpuSys,
     kh.u32(topo_type)
     kh.u32(sample_count)
     kh.u32(st.ctx.sample_mask)
+    if has_emulated {
+        kh.u64(gs_uid)
+        kh.u64(hs_uid)
+        kh.u64(ds_uid)
+        kh.u32(strip_cut)
+    }
     let key = kh.finish()
 
     let cached = match st.gfx_pso_cache.lookup(key) {
@@ -2205,10 +2253,34 @@ priv fn prepare_draw(mut st: D3d11State) -> bool needs { d3d12_resources.GpuSys,
                     .None => .None
                 }
             } else { .None }
-            let gfx_compile_opts = shader_compile_opts_for(vs_compat || ps_compat)
+            let gs_compat = false
+            let gs_src: Option<d3d12_pipeline.ShaderSource> = if gs_uid != 0u64 {
+                match clone_shader_bytecode_with_compat(st, gs_va, .GeometryShader) {
+                    .Some((b, c)) => { gs_compat = c; .Some(.Dxbc { bytes: move b }) }
+                    .None => .None
+                }
+            } else { .None }
+            let hs_compat = false
+            let hs_src: Option<d3d12_pipeline.ShaderSource> = if hs_uid != 0u64 {
+                match clone_shader_bytecode_with_compat(st, hs_va, .HullShader) {
+                    .Some((b, c)) => { hs_compat = c; .Some(.Dxbc { bytes: move b }) }
+                    .None => .None
+                }
+            } else { .None }
+            let ds_compat = false
+            let ds_src: Option<d3d12_pipeline.ShaderSource> = if ds_uid != 0u64 {
+                match clone_shader_bytecode_with_compat(st, ds_va, .DomainShader) {
+                    .Some((b, c)) => { ds_compat = c; .Some(.Dxbc { bytes: move b }) }
+                    .None => .None
+                }
+            } else { .None }
+            let gfx_compile_opts = shader_compile_opts_for(vs_compat || ps_compat || gs_compat || hs_compat || ds_compat)
             let params: Vec<dxbc_core.RootParameter> = []
             let (vs_rp, vs_sp) = append_stage_root_params(mut params, d3d12_pipeline.VISIBILITY_VERTEX, vs_counts)
             let (ps_rp, ps_sp) = append_stage_root_params(mut params, d3d12_pipeline.VISIBILITY_PIXEL, ps_counts)
+            let _ = append_stage_root_params(mut params, d3d12_pipeline.VISIBILITY_GEOMETRY, gs_counts)
+            let _ = append_stage_root_params(mut params, d3d12_pipeline.VISIBILITY_HULL, hs_counts)
+            let _ = append_stage_root_params(mut params, d3d12_pipeline.VISIBILITY_DOMAIN, ds_counts)
             let rs_desc = dxbc_core.RootSignatureDesc {
                 version: .V1_1
                 flags: dxbc_core.RS_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
@@ -2246,6 +2318,9 @@ priv fn prepare_draw(mut st: D3d11State) -> bool needs { d3d12_resources.GpuSys,
             let pdesc = d3d12_pipeline.GraphicsPipelineDesc {
                 vs: .Dxbc { bytes: move vs_bc }
                 ps: move ps_src
+                hs: move hs_src
+                ds: move ds_src
+                gs: move gs_src
                 root_signature: .Some(move rs_desc)
                 blend: move blend_d12
                 sample_mask: st.ctx.sample_mask
@@ -2255,6 +2330,7 @@ priv fn prepare_draw(mut st: D3d11State) -> bool needs { d3d12_resources.GpuSys,
                 rtv_formats: move rtv_vec
                 dsv_format: dsv_fmt
                 topology_type: topo_type
+                strip_cut_value: strip_cut
                 sample_count
                 compile_opts: gfx_compile_opts
                 label: "d3d11-gfx-pso"
@@ -2311,6 +2387,28 @@ priv fn prepare_draw(mut st: D3d11State) -> bool needs { d3d12_resources.GpuSys,
     ) else { return false }
     st.ps_res_gpu = n_ps_res
     st.ps_smp_gpu = n_ps_smp
+    if has_emulated {
+        let (_, _, n0) = next_stage_root_params(0u32, cached.vs_counts)
+        let (_, _, n1) = next_stage_root_params(n0, cached.ps_counts)
+        let (gs_rp, gs_sp, n2) = next_stage_root_params(n1, gs_counts)
+        let (hs_rp, hs_sp, n3) = next_stage_root_params(n2, hs_counts)
+        let (ds_rp, ds_sp, _) = next_stage_root_params(n3, ds_counts)
+        if gs_uid != 0u64 {
+            let .Some(_) = populate_stage_tables_indexed(
+                mut st, 3u32, false, rs_changed, gs_rp, gs_sp, gs_counts, true, true, .None, .None,
+            ) else { return false }
+        }
+        if hs_uid != 0u64 {
+            let .Some(_) = populate_stage_tables_indexed(
+                mut st, 4u32, false, rs_changed, hs_rp, hs_sp, hs_counts, true, true, .None, .None,
+            ) else { return false }
+        }
+        if ds_uid != 0u64 {
+            let .Some(_) = populate_stage_tables_indexed(
+                mut st, 5u32, false, rs_changed, ds_rp, ds_sp, ds_counts, true, true, .None, .None,
+            ) else { return false }
+        }
+    }
     st.dirty &= std.u32.MAX ^ (DIRTY_VS_RES | DIRTY_VS_SMP | DIRTY_PS_RES | DIRTY_PS_SMP | DIRTY_GFX_PSO | DIRTY_IA | DIRTY_RS | DIRTY_OM)
 
     if (try st.rt.ia_set_primitive_topology(st.cmdlist_id, st.ctx.topology)) is .Err(e) {
@@ -2917,6 +3015,26 @@ pub fn ctx_copy_structure_count(
     st.has_pending_cmds = true
 }
 
+priv fn srv_mip_subrange(desc: SrvDesc11) -> Option<(u32, u32, u32, u32)> {
+    match desc.view_dimension {
+        D3D11_SRV_DIMENSION_TEXTURE1D
+        | D3D11_SRV_DIMENSION_TEXTURE2D
+        | D3D11_SRV_DIMENSION_TEXTURE3D
+        | D3D11_SRV_DIMENSION_TEXTURECUBE => .Some((desc.u[0], desc.u[1], 0u32, std.u32.MAX))
+        D3D11_SRV_DIMENSION_TEXTURE1DARRAY
+        | D3D11_SRV_DIMENSION_TEXTURE2DARRAY => .Some((desc.u[0], desc.u[1], desc.u[2], desc.u[3]))
+        D3D11_SRV_DIMENSION_TEXTURECUBEARRAY => {
+            let slices = if desc.u[3] == std.u32.MAX {
+                std.u32.MAX
+            } else {
+                std.u32.saturating_mul(desc.u[3], 6u32)
+            }
+            .Some((desc.u[0], desc.u[1], desc.u[2], slices))
+        }
+        _ => .None
+    }
+}
+
 pub fn ctx_generate_mips(
     mut st: D3d11State, this_va: u64, srv_va: u64,
 ) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
@@ -2930,33 +3048,17 @@ pub fn ctx_generate_mips(
     let .Some(info) = read_res_view_info(st, sv.resource_va) else { return }
     if !sv.is_default_heap || info.mip_levels <= 1u32 { return }
     if (info.misc_flags & D3D11_RESOURCE_MISC_GENERATE_MIPS) == 0u32 { return }
-    let has_tex = match (try st.dev.get_resource(sv.d12_res)) {
-        .Ok(r) => r.mtl_texture().is_some()
-        .Err(_) => false
-    }
-    if !has_tex { return }
-    if (try st.dev.resource_state(sv.d12_res, 0u32)) is .Ok(cur) {
-        if cur == d3d12_resources.STATE_COPY_DEST {
-            st.transition_all_to(sv.d12_res, true, d3d12_resources.STATE_COPY_SOURCE)
+    let .Some((m0, mc, s0, sc)) = srv_mip_subrange(sv.desc) else { return }
+    let view_dxgi = if sv.desc.format != 0u32 { sv.desc.format } else { info.format }
+    match (try st.rt.generate_mips(mut st.dev, st.cmdlist_id, sv.d12_res, view_dxgi, m0, mc, s0, sc)) {
+        .Ok(()) => {
+            st.transition_all_to(sv.d12_res, true, d3d12_resources.STATE_ALL_SHADER_RESOURCE)
+            st.has_pending_cmds = true
+        }
+        .Err(e) => {
+            st.record_error(e.to_hresult())
         }
     }
-    st.transition_all_to(sv.d12_res, true, d3d12_resources.STATE_COPY_DEST)
-    {
-        let .Ok(r) = (try st.dev.get_resource(sv.d12_res)) else { return }
-        let .Some(tex) = r.mtl_texture() else { return }
-        match (try st.rt.begin_ext_compute_encoder(st.dev, st.cmdlist_id)) {
-            .Ok(ce) => {
-                if (try ce.generate_mipmaps(tex)) is .Err(_) {
-                    st.record_error(E_FAIL)
-                } else {
-                    st.has_pending_cmds = true
-                }
-                let _ = (try st.rt.finish_ext_compute_encoder(st.cmdlist_id, [tex.handle()])).is_ok()
-            }
-            .Err(e) => { st.record_error(e.to_hresult()) }
-        }
-    }
-    st.transition_all_to(sv.d12_res, true, d3d12_resources.STATE_ALL_SHADER_RESOURCE)
 }
 
 pub fn ctx_set_resource_min_lod(

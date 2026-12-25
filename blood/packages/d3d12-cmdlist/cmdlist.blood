@@ -1405,6 +1405,7 @@ pub fn CmdRuntime.set_pipeline_state_graphics(
             rt.cmdlists.slots[idx].value.state.pipeline_kind = .Graphics
             rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_GFX_PSO | DIRTY_GFX_RASTER | DIRTY_GFX_VBS
             rt.cmdlists.slots[idx].value.enc.gfx_arg_table_bound = false
+            rt.cmdlists.slots[idx].value.enc.mesh_arg_table_bound = false
         }
     }
     finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
@@ -3436,9 +3437,12 @@ priv struct GfxPsoSnapshot {
     dss: port_metal4.DepthStencilState
     raster: d3d12_pipeline.RasterState
     topology_type: u32
+    strip_cut_value: u32
     vertex_slots_mask: u32
     sample_count: u32
     dsv_mtl_format: u32
+    gs_emu: Option<d3d12_pipeline.GsDrawInfo>
+    tess_emu: Option<d3d12_pipeline.TessDrawInfo>
 }
 
 priv fn fetch_gfx_pso_snapshot(
@@ -3451,9 +3455,12 @@ priv fn fetch_gfx_pso_snapshot(
             dss: p.depth_stencil_state
             raster: p.raster
             topology_type: p.topology_type
+            strip_cut_value: p.strip_cut_value
             vertex_slots_mask: p.vertex_slots_mask
             sample_count: p.sample_count
             dsv_mtl_format: p.dsv_mtl_format
+            gs_emu: p.gs_draw_info()
+            tess_emu: p.tess_draw_info()
         }
     } else {
         fail .StaleHandle { kind: "GraphicsPsoId", raw: (pso_id.generation.to_u64() << 32) | pso_id.index.to_u64() }
@@ -3621,6 +3628,9 @@ priv fn prepare_graphics_draw(
         fail .InvalidCall { message: "primitive topology is undefined" }
     }
     let snap = fetch_gfx_pso_snapshot(psos, pso_id)?
+    if snap.gs_emu.is_some() || snap.tess_emu.is_some() {
+        fail .NotImplemented { message: "emulated GS/tessellation pipelines are not supported on ExecuteIndirect yet" }
+    }
     if !d3d12_types.topology_compatible(cl.state.topology, snap.topology_type) {
         fail .InvalidCall { message: "primitive topology ${cl.state.topology} is incompatible with PSO topology_type ${snap.topology_type}" }
     }
@@ -3703,6 +3713,7 @@ priv fn prepare_graphics_draw(
         re.set_arg_table(tbl, port_metal4.RENDER_STAGE_VERTEX | port_metal4.RENDER_STAGE_FRAGMENT)
         cl.enc.replay.push(.GfxSetArgTable)
         cl.enc.gfx_arg_table_bound = true
+        cl.enc.mesh_arg_table_bound = false
     }
 
     if (dirty & DIRTY_GFX_PSO) != 0u32 {
@@ -3779,7 +3790,12 @@ pub fn CmdRuntime.draw_instanced(
         require_direct(rt.cmdlists.slots[idx].value, "draw_instanced")?
         match dev_res { .Ok(_) => {}, .Err(e) => fail e }
         if !rt.cmdlists.slots[idx].value.state.predication.cpu_skip && vertex_count_per_instance > 0u32 && instance_count > 0u32 {
-            if prepare_graphics_draw(mut rt.scratch, dev, psos, mut rt.cmdlists.slots[idx].value)? is .Some((re, prim)) {
+            if has_emulated_graphics_pso(psos, rt.cmdlists.slots[idx].value.state.active_pso) {
+                draw_emulated_graphics(
+                    mut rt.scratch, dev, psos, mut rt.cmdlists.slots[idx].value,
+                    .None, vertex_count_per_instance, instance_count, start_vertex_location, 0i32, start_instance_location,
+                )?
+            } else if prepare_graphics_draw(mut rt.scratch, dev, psos, mut rt.cmdlists.slots[idx].value)? is .Some((re, prim)) {
                 re.draw_instanced(prim, start_vertex_location, vertex_count_per_instance, instance_count, start_instance_location)
                 if rt.cmdlists.slots[idx].value.enc.replay.enabled {
                     rt.cmdlists.slots[idx].value.enc.replay.ops.push(.DrawInstanced {
@@ -3825,7 +3841,12 @@ pub fn CmdRuntime.draw_instanced_direct(
                 rt.cmdlists.slots[idx].value.state.graphics_root_va = va
                 rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_GFX_ROOT
             }
-            if prepare_graphics_draw(mut rt.scratch, dev, psos, mut rt.cmdlists.slots[idx].value)? is .Some((re, prim)) {
+            if has_emulated_graphics_pso(psos, rt.cmdlists.slots[idx].value.state.active_pso) {
+                draw_emulated_graphics(
+                    mut rt.scratch, dev, psos, mut rt.cmdlists.slots[idx].value,
+                    .None, vertex_count_per_instance, instance_count, start_vertex_location, 0i32, start_instance_location,
+                )?
+            } else if prepare_graphics_draw(mut rt.scratch, dev, psos, mut rt.cmdlists.slots[idx].value)? is .Some((re, prim)) {
                 re.draw_instanced(prim, start_vertex_location, vertex_count_per_instance, instance_count, start_instance_location)
                 if rt.cmdlists.slots[idx].value.enc.replay.enabled {
                     rt.cmdlists.slots[idx].value.enc.replay.ops.push(.DrawInstanced {
@@ -3869,6 +3890,14 @@ priv fn draw_indexed_body(
     let idx_addr = checked_add_u64(ib.buffer_location, byte_off, "index buffer GPU address")?
     if (idx_addr % ifmt.size.to_u64()) != 0u64 {
         fail .InvalidArg { message: "index buffer GPU address must be ${ifmt.size}-byte aligned" }
+    }
+    if has_emulated_graphics_pso(psos, cl.state.active_pso) {
+        draw_emulated_graphics(
+            mut scratch, dev, psos, mut cl,
+            .Some((ifmt.ir, ib.buffer_location, ib.size_in_bytes)),
+            index_count_per_instance, instance_count, start_index_location, base_vertex_location, start_instance_location,
+        )?
+        return
     }
     let idx_len = ib.size_in_bytes.to_u64() - byte_off
     if prepare_graphics_draw(mut scratch, dev, psos, mut cl)? is .Some((re, prim)) {

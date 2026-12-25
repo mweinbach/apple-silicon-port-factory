@@ -1,0 +1,1277 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Native Metal 4 object/mesh emulation for Direct3D geometry (VS+GS[+PS]) and
+/// tessellation (VS+HS+DS[+GS][+PS]) graphics pipelines.
+///
+/// Matches the clean-room `native_dxil::geometry` register, vertex-pulling,
+/// strip-restart, and payload ABI (`PFRegisters`, `PFVertexInputs`,
+/// `PFDrawInfo`, `PFGeometryPayload`). SM 4/5 DXBC register bodies are decoded
+/// via `native_dxbc.decode_register_program_with_profile`. SM 6.x DXIL VS/GS
+/// emulation stays honestly `PipelineError.NotImplemented` until `dxil_bind`
+/// and `dxil_emit` expose `SeparateFunction` / `pf_geometry_object_v3` /
+/// `pf_tess_vertex_v2` / `PFGeometryPayload` lowering.
+namespace d3d12_pipeline
+
+/// Fixed GS object-to-mesh payload: 6 packed 512-byte vertices + primitiveID padded to 16 B.
+pub const GS_PAYLOAD_BYTES: u32 = 6u32 * 512u32 + 16u32
+
+/// Threads per object threadgroup used by the optional strip-cut prefix-scan prepare pass.
+pub const GS_ASSEMBLY_THREADS: u32 = 64u32
+
+/// Canonical Metal host-visible entry names for emulated GS object and mesh stages.
+pub const GS_OBJECT_ENTRY: str = native_dxbc.GEOMETRY_OBJECT_ENTRY
+pub const GS_MESH_ENTRY: str = native_dxbc.GEOMETRY_MESH_ENTRY
+
+/// Byte size of the packed 32-attribute `VertexFetch` table (`PFVertexInputs.attributes`).
+pub const GS_VERTEX_FETCH_BYTES: u64 = 32u64 * 16u64
+
+/// Byte size of `PFVertexInputs` (`31 * 16` runtime vertex buffers + `32 * 16` attributes).
+pub const GS_VERTEX_INPUTS_BYTES: u64 = 31u64 * 16u64 + 32u64 * 16u64
+
+/// Packed 32-register D3D input-assembler fetch descriptor table (512 B, intentionally non-`Copy`).
+/// Appended directly after 31 little-endian 16-byte `RuntimeVertexBuffer` records at Metal buffer 6.
+@derive(Eq, Show)
+pub struct VertexFetch {
+    /// Bitmask of consumed D3D12 IA vertex buffer slots (`0..24`).
+    pub slots: u32
+    bytes: [u8; 512]
+}
+
+/// Compact `Copy` snapshot of `GeometryEmulation` draw parameters (16 B).
+@derive(Copy, Eq, Hash, Show)
+pub struct GsDrawInfo {
+    pub input_primitive: u32
+    pub max_output_vertices: u32
+    pub output_topology: u32
+    pub instance_count: u32
+}
+
+/// Compact `Copy` snapshot of `TessellationEmulation` draw parameters (28 B).
+@derive(Copy, Eq, Hash, Show)
+pub struct TessDrawInfo {
+    pub output_primitive: u32
+    pub input_control_point_count: u32
+    pub max_object_threads_per_patch: u32
+    pub max_patches_per_object_tg: u32
+    pub max_input_prims_per_mesh_tg: u32
+    pub gs_instance_count: u32
+    pub has_gs: bool
+}
+
+/// Retained Metal 4 shader handles and ABI metadata for an emulated VS+GS pipeline (non-`Copy`).
+pub struct GeometryEmulation {
+    pub gs_library: port_metal4.Library
+    pub gs_entry: str
+    pub input_primitive: u32
+    pub max_output_vertices: u32
+    pub output_topology: u32
+    pub instance_count: u32
+    pub vertex_fetch: VertexFetch
+    pub gs_reflection: Option<shader_types.ShaderReflection> = .None
+}
+
+/// Retained Metal 4 shader handles and ABI metadata for an emulated VS+HS+DS[+GS] pipeline (non-`Copy`).
+pub struct TessellationEmulation {
+    pub hs_library: port_metal4.Library
+    pub ds_library: port_metal4.Library
+    pub gs_library: Option<port_metal4.Library>
+    pub hs_entry: str
+    pub ds_entry: str
+    pub gs_entry: Option<str>
+    pub output_primitive: u32
+    pub input_control_point_count: u32
+    pub output_control_point_count: u32
+    pub max_object_threads_per_patch: u32
+    pub max_patches_per_object_tg: u32
+    pub max_input_prims_per_mesh_tg: u32
+    pub gs_instance_count: u32
+    pub payload_bytes: u32
+    pub vertex_fetch: VertexFetch
+    pub hs_reflection: Option<shader_types.ShaderReflection> = .None
+    pub ds_reflection: Option<shader_types.ShaderReflection> = .None
+    pub gs_reflection: Option<shader_types.ShaderReflection> = .None
+}
+
+/// Clone `e`, retaining its owned Metal `MTLLibrary`.
+pub fn GeometryEmulation.clone_retained(e: GeometryEmulation) -> GeometryEmulation needs { port_metal4.Metal4Ffi } {
+    GeometryEmulation {
+        gs_library: e.gs_library.retain()
+        gs_entry: e.gs_entry.clone()
+        input_primitive: e.input_primitive
+        max_output_vertices: e.max_output_vertices
+        output_topology: e.output_topology
+        instance_count: e.instance_count
+        vertex_fetch: e.vertex_fetch.clone()
+        gs_reflection: e.gs_reflection.clone()
+    }
+}
+
+/// Release the retained Metal `MTLLibrary` owned by `e`.
+pub fn GeometryEmulation.close(move e: GeometryEmulation) needs { port_metal4.Metal4Ffi } {
+    port_metal4.release(e.gs_library.handle())
+}
+
+/// Clone `e`, retaining its owned Metal `MTLLibrary` handles.
+pub fn TessellationEmulation.clone_retained(e: TessellationEmulation) -> TessellationEmulation needs { port_metal4.Metal4Ffi } {
+    TessellationEmulation {
+        hs_library: e.hs_library.retain()
+        ds_library: e.ds_library.retain()
+        gs_library: match e.gs_library {
+            .Some(l) => .Some(l.retain())
+            .None => .None
+        }
+        hs_entry: e.hs_entry.clone()
+        ds_entry: e.ds_entry.clone()
+        gs_entry: e.gs_entry.clone()
+        output_primitive: e.output_primitive
+        input_control_point_count: e.input_control_point_count
+        output_control_point_count: e.output_control_point_count
+        max_object_threads_per_patch: e.max_object_threads_per_patch
+        max_patches_per_object_tg: e.max_patches_per_object_tg
+        max_input_prims_per_mesh_tg: e.max_input_prims_per_mesh_tg
+        gs_instance_count: e.gs_instance_count
+        payload_bytes: e.payload_bytes
+        vertex_fetch: e.vertex_fetch.clone()
+        hs_reflection: e.hs_reflection.clone()
+        ds_reflection: e.ds_reflection.clone()
+        gs_reflection: e.gs_reflection.clone()
+    }
+}
+
+/// Release the retained Metal `MTLLibrary` handles owned by `e`.
+pub fn TessellationEmulation.close(move e: TessellationEmulation) needs { port_metal4.Metal4Ffi } {
+    port_metal4.release(e.hs_library.handle())
+    port_metal4.release(e.ds_library.handle())
+    if e.gs_library is .Some(l) {
+        port_metal4.release(l.handle())
+    }
+}
+
+/// Return `true` iff `p` is an emulated GS or tessellation graphics pipeline.
+pub fn GraphicsPipeline.is_emulated(p: GraphicsPipeline) -> bool {
+    p.gs_emu.is_some() || p.tess_emu.is_some()
+}
+
+/// Return the compact `GsDrawInfo` for `p` when `p` uses geometry-shader emulation.
+pub fn GraphicsPipeline.gs_draw_info(p: GraphicsPipeline) -> Option<GsDrawInfo> {
+    match p.gs_emu {
+        .Some(e) => .Some(GsDrawInfo {
+            input_primitive: e.input_primitive
+            max_output_vertices: e.max_output_vertices
+            output_topology: e.output_topology
+            instance_count: e.instance_count
+        })
+        .None => .None
+    }
+}
+
+/// Return the compact `TessDrawInfo` for `p` when `p` uses tessellation emulation.
+pub fn GraphicsPipeline.tess_draw_info(p: GraphicsPipeline) -> Option<TessDrawInfo> {
+    match p.tess_emu {
+        .Some(e) => .Some(TessDrawInfo {
+            output_primitive: e.output_primitive
+            input_control_point_count: e.input_control_point_count
+            max_object_threads_per_patch: e.max_object_threads_per_patch
+            max_patches_per_object_tg: e.max_patches_per_object_tg
+            max_input_prims_per_mesh_tg: e.max_input_prims_per_mesh_tg
+            gs_instance_count: e.gs_instance_count
+            has_gs: e.gs_library.is_some()
+        })
+        .None => .None
+    }
+}
+
+/// Copy `p`'s 512-byte `VertexFetch` attribute table into `dst[offset..offset + 512]`.
+/// Returns `false` if `p` is not emulated or `dst` is too small.
+pub fn GraphicsPipeline.copy_vertex_fetch(p: GraphicsPipeline, mut dst: [u8], offset: u64) -> bool {
+    if offset > dst.len() || dst.len() - offset < GS_VERTEX_FETCH_BYTES {
+        return false
+    }
+    let end = offset + GS_VERTEX_FETCH_BYTES
+    if p.gs_emu is .Some(e) {
+        let _ = std.slice.copy_bytes(mut dst[offset..end], e.vertex_fetch.bytes)
+        return true
+    }
+    if p.tess_emu is .Some(e) {
+        let _ = std.slice.copy_bytes(mut dst[offset..end], e.vertex_fetch.bytes)
+        return true
+    }
+    false
+}
+
+/// Return a borrowed view of `vf`'s 512-byte little-endian attribute table.
+pub fn VertexFetch.bytes_view(vf: VertexFetch) -> [u8] from { vf } {
+    vf.bytes
+}
+
+// ---------------------------------------------------------------------------
+// Cache-key mixing (leaves regular VS+PS keys bit-identical)
+// ---------------------------------------------------------------------------
+
+priv fn hash_opt_shader_source(src_opt: Option<ShaderSource>, mut k: shader_types.KeyHasher) {
+    match src_opt {
+        .Some(s) => {
+            k.u32(1u32)
+            s.hash_into(mut k)
+        }
+        .None => k.u32(0u32)
+    }
+}
+
+/// Fold `gs`/`hs`/`ds` into `base_key` only when at least one is present.
+priv fn mix_gs_tess_cache_key(
+    base_key: shader_types.Hash128,
+    gs: Option<ShaderSource>,
+    hs: Option<ShaderSource>,
+    ds: Option<ShaderSource>,
+) -> shader_types.Hash128 {
+    if gs.is_none() && hs.is_none() && ds.is_none() {
+        return base_key
+    }
+    let k = shader_types.KeyHasher.new("d3d12-pipeline/gs-tess/v1")
+    k.hash128(base_key)
+    hash_opt_shader_source(gs, mut k)
+    hash_opt_shader_source(hs, mut k)
+    hash_opt_shader_source(ds, mut k)
+    k.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Legacy SM 4/5 DXBC VS and GS linked register-body MSL emission
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum GsSemantic {
+    Varying
+    Position
+    PrimitiveId
+    Layer
+    Viewport
+}
+
+priv struct GsField {
+    id: u32
+    name: str
+    index: u32
+    semantic: GsSemantic
+    scalar: native_dxbc.Scalar
+    width: u32
+    register: u32
+    mask: u8
+}
+
+priv fn gs_classify_field(
+    f: native_dxbc.SignatureElement,
+    id: u32,
+    geometry_output: bool,
+) -> GsField fails { PipelineError } {
+    if f.register >= 32u32 || !gs_is_contiguous_lanes(f.mask) {
+        fail .Unsupported { message: "unsupported linked register for ${f.semantic_name}${f.semantic_index}" }
+    }
+    let width = std.u8.popcount(f.mask).to_u32()
+    let sem: GsSemantic = if f.system_value == 0u32 && !gs_is_sv_prefix(f.semantic_name) {
+        .Varying
+    } else if f.system_value == 1u32
+        && std.text.eq_ignore_ascii_case(f.semantic_name, "SV_POSITION")
+        && f.semantic_index == 0u32
+        && f.scalar == .Float
+        && width == 4u32
+    {
+        .Position
+    } else if geometry_output
+        && f.system_value == 7u32
+        && std.text.eq_ignore_ascii_case(f.semantic_name, "SV_PRIMITIVEID")
+        && f.semantic_index == 0u32
+        && f.scalar == .Uint
+        && width == 1u32
+    {
+        .PrimitiveId
+    } else if geometry_output
+        && f.system_value == 4u32
+        && std.text.eq_ignore_ascii_case(f.semantic_name, "SV_RENDERTARGETARRAYINDEX")
+        && f.semantic_index == 0u32
+        && f.scalar == .Uint
+        && width == 1u32
+    {
+        .Layer
+    } else if geometry_output
+        && f.system_value == 5u32
+        && std.text.eq_ignore_ascii_case(f.semantic_name, "SV_VIEWPORTARRAYINDEX")
+        && f.semantic_index == 0u32
+        && f.scalar == .Uint
+        && width == 1u32
+    {
+        .Viewport
+    } else {
+        fail .Unsupported { message: "unsupported linked semantic ${f.semantic_name}${f.semantic_index}" }
+    }
+    GsField {
+        id
+        name: f.semantic_name.clone()
+        index: f.semantic_index
+        semantic: sem
+        scalar: f.scalar
+        width
+        register: f.register
+        mask: f.mask
+    }
+}
+
+priv fn gs_check_no_uav(bindings: [native_dxbc.Binding]) fails { PipelineError } {
+    for i in 0u64..bindings.len() {
+        if bindings[i].class == .Uav {
+            fail .Unsupported { message: "UAV in a linked pre-raster geometry/vertex stage is not supported" }
+        }
+    }
+}
+
+priv fn gs_check_state(g: native_dxbc.GeometryInfo, instances: u32) fails { PipelineError } {
+    let ok_in = g.input_primitive is 1u32 | 2u32 | 3u32 | 6u32 | 7u32
+    if !ok_in {
+        fail .Unsupported { message: "unsupported geometry input primitive ${g.input_primitive}" }
+    }
+    if !(g.output_topology is 1u32 | 3u32 | 5u32) {
+        fail .Unsupported { message: "unsupported geometry output topology ${g.output_topology}" }
+    }
+    if instances < 1u32 || instances > 32u32 || g.max_output_vertices == 0u32 || g.max_output_vertices > 1024u32 {
+        fail .ShaderLower { message: "invalid geometry instance or maximum vertex count" }
+    }
+    if instances * g.max_output_vertices > 1024u32 {
+        fail .ShaderLower { message: "geometry instances exceed 1024 output vertices per input primitive" }
+    }
+    if g.max_output_vertices > 256u32 {
+        fail .Unsupported { message: "geometry output (${g.max_output_vertices}) exceeds the 256 vertex Metal mesh limit" }
+    }
+}
+
+priv fn gs_collect_outputs(
+    outputs: [native_dxbc.SignatureElement],
+    is_gs: bool,
+    mut pack: str,
+) -> Vec<GsField> fails { PipelineError } {
+    let out: Vec<GsField> = Vec.with_capacity(outputs.len())
+    let packed: u32 = 0u32
+    for i in 0u64..outputs.len() {
+        let f = outputs[i]
+        let field = gs_classify_field(f, i.to_u32(), is_gs)?
+        if f.declared_mask != f.mask || (f.read_write_mask & f.mask) != 0u8 {
+            fail .Unsupported { message: "partially declared linked output ${f.semantic_name}${f.semantic_index}" }
+        }
+        let r = f.register
+        if (packed & (1u32 << r)) == 0u32 {
+            pack.push("pf_out.row[$r] = o$r;\n")
+            packed |= 1u32 << r
+        }
+        out.push(move field)
+    }
+    out
+}
+
+/// Emit `pf_run_vertex(root, ia, vertexID, instanceID, baseVertex, firstInstance)` and its `StageInfo`.
+priv fn emit_legacy_vertex_body(
+    p: native_dxbc.RegisterProgram,
+) -> (str, shader_types.StageInfo) fails { PipelineError } {
+    gs_check_no_uav(p.bindings())?
+    let pack: str = ""
+    let _ = gs_collect_outputs(p.outputs(), false, mut pack)?
+    let init: str = ""
+    let ia_attrs: Vec<shader_types.VertexAttribute> = []
+    let occupied: u32 = 0u32
+    let ins = p.inputs()
+    for i in 0u64..ins.len() {
+        let f = ins[i]
+        let r = f.register
+        if r >= 32u32 || (occupied & (1u32 << r)) != 0u32 {
+            fail .Unsupported { message: "packed geometry VS input ${f.semantic_name}${f.semantic_index}" }
+        }
+        occupied |= 1u32 << r
+        let simple_mask = f.mask == 1u8 || f.mask == 3u8 || f.mask == 7u8 || f.mask == 15u8
+        if f.system_value == 0u32 && !gs_is_sv_prefix(f.semantic_name) && simple_mask {
+            ia_attrs.push(shader_types.VertexAttribute {
+                name: "${f.semantic_name}${f.semantic_index}"
+                attribute_index: ia_attrs.len().to_u8()
+            })
+            if f.declared_mask != 0u8 {
+                init.push("v$r = pf_fetch(ia, ${r}u, vertexID + baseVertex, instanceID, firstInstance);\n")
+            }
+        } else if f.system_value == 6u32
+            && std.text.eq_ignore_ascii_case(f.semantic_name, "SV_VERTEXID")
+            && f.semantic_index == 0u32
+            && f.scalar == .Uint
+            && f.mask == 1u8
+        {
+            if f.declared_mask != 0u8 {
+                init.push("v$r.x = vertexID;\n")
+            }
+        } else if f.system_value == 8u32
+            && std.text.eq_ignore_ascii_case(f.semantic_name, "SV_INSTANCEID")
+            && f.semantic_index == 0u32
+            && f.scalar == .Uint
+            && f.mask == 1u8
+        {
+            if f.declared_mask != 0u8 {
+                init.push("v$r.x = instanceID;\n")
+            }
+        } else {
+            fail .Unsupported { message: "unsupported geometry VS input ${f.semantic_name}${f.semantic_index}" }
+        }
+    }
+    let finish = "PFRegisters pf_out = {};\n${pack}return pf_out;"
+    let code = try {
+        p.emit(native_dxbc.EmitHooks { init, on_return: finish })?
+    } catch {
+        e => fail err_from_native_dxbc(e)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("#include <metal_stdlib>\nusing namespace metal;\n")
+    out.push_str(dxil_stages.TESS_REGISTER_MSL)
+    out.push_str(code.prelude)
+    out.push_str(GS_VERTEX_FETCH_MSL)
+    out.push_str("\ninline PFRegisters pf_run_vertex(constant uint* root, constant PFVertexInputs& ia,\n")
+    out.push_str("    uint vertexID, uint instanceID, uint baseVertex, uint firstInstance) {\n")
+    out.push_str("  (void)root; (void)ia; (void)vertexID; (void)instanceID; (void)baseVertex; (void)firstInstance;\n")
+    out.push_str(code.body)
+    out.push_str("}\n")
+    let info: shader_types.StageInfo = .Vertex {
+        instance_id_index: -1i32
+        vertex_id_index: -1i32
+        vertex_output_size_in_bytes: 512u32
+        needs_draw_params: true
+        inputs: move ia_attrs
+    }
+    (gs_bytes_to_str(move out)?, move info)
+}
+
+priv struct EmittedGsBody {
+    msl: str
+    info: shader_types.StageInfo
+    g: native_dxbc.GeometryInfo
+    instances: u32
+    routed: bool
+}
+
+priv fn gs_emit_stream_decls(
+    mut out: std.bytes.Bytes,
+    g: native_dxbc.GeometryInfo,
+    instances: u32,
+    fields: [GsField],
+) -> (shader_types.StageInfo, bool) fails { PipelineError } {
+    let (topo_name, width): (str, u32) = match g.output_topology {
+        1u32 => ("point", 1u32)
+        3u32 => ("line", 2u32)
+        5u32 => ("triangle", 3u32)
+        _ => fail .ShaderLower { message: "unverified geometry output topology ${g.output_topology}" }
+    }
+    let max_v = g.max_output_vertices
+    let max_prims = std.num.max(std.u32.saturating_sub(max_v, width - 1u32), 1u32)
+    let total_comps: u32 = 0u32
+    for i in 0u64..fields.len() {
+        total_comps += fields[i].width
+    }
+    if total_comps * max_v > 1024u32 {
+        fail .ShaderLower { message: "geometry output exceeds 1024 components" }
+    }
+    let vertex: str = ""
+    let primitive: str = ""
+    let routing: str = ""
+    let rt_id: i32 = -1i32
+    let vp_id: i32 = -1i32
+    let outputs: Vec<shader_types.VertexAttribute> = Vec.with_capacity(fields.len())
+    for i in 0u64..fields.len() {
+        let f = fields[i]
+        let member = "s${f.id}_0"
+        match f.semantic {
+            .Position => vertex.push("  float4 $member [[position]];\n")
+            .Varying => {
+                let vty = gs_scalar_vec_type(f.scalar, f.width)
+                let user = gs_varying_user(f.name, f.index)
+                vertex.push("  $vty $member [[user($user)]];\n")
+            }
+            .PrimitiveId => primitive.push("  uint $member [[primitive_id]];\n")
+            .Layer => {
+                rt_id = i.to_i32()
+                primitive.push("  uint $member [[render_target_array_index]];\n")
+                vertex.push("  uint raw_$member [[user(${gs_varying_user(f.name, f.index)})]];\n")
+                routing.push("    if (prim.$member >= stream.limits.x) prim.$member = 0u;\n")
+            }
+            .Viewport => {
+                vp_id = i.to_i32()
+                primitive.push("  uint $member [[viewport_array_index]];\n")
+                vertex.push("  uint raw_$member [[user(${gs_varying_user(f.name, f.index)})]];\n")
+                routing.push("    if (prim.$member >= 16u) prim.$member = 0u;\n")
+                routing.push("    if (prim.$member >= stream.limits.y) return;\n")
+            }
+        }
+        outputs.push(shader_types.VertexAttribute {
+            name: "${f.name}${f.index}"
+            attribute_index: f.register.to_u8()
+        })
+    }
+    if width == 1u32 {
+        vertex.push("  float size [[point_size]];\n")
+    }
+    out.push_str("struct PFGeometryVertex {\n$vertex};\n")
+    let (prim_ty, history): (str, str) = if primitive.is_empty() {
+        ("void", "")
+    } else {
+        out.push_str("struct PFGeometryPrimitive {\n$primitive};\n")
+        ("PFGeometryPrimitive", "PFGeometryPrimitive history[3];")
+    }
+    let routed = !routing.is_empty()
+    let limits_decl = if routed { "uint2 limits;" } else { "" }
+    out.push_str("using PFGeometryMesh = metal::mesh<PFGeometryVertex, $prim_ty, $max_v, $max_prims, metal::topology::$topo_name>;\n")
+    out.push_str("struct PFStream { uint vertices, strip, primitives; $history $limits_decl };\n")
+    out.push_str("inline void pf_append(PFGeometryMesh output, thread PFStream& stream, thread const PFRegisters& regs) {\n")
+    out.push_str("    if (stream.vertices >= ${max_v}u) return;\n")
+    out.push_str("    uint index = stream.vertices++;\n")
+    out.push_str("    PFGeometryVertex v;\n")
+    if width == 1u32 {
+        out.push_str("    v.size = 1.0f;\n")
+    }
+    for i in 0u64..fields.len() {
+        let f = fields[i]
+        let member = "s${f.id}_0"
+        let dst = if f.semantic is .Layer | .Viewport | .PrimitiveId {
+            "stream.history[index % 3u]"
+        } else {
+            "v"
+        }
+        let swiz = gs_mask_lanes(f.mask)
+        if f.semantic == .Position {
+            out.push_str("    uint4 pf_pos = regs.row[${f.register}].$swiz;\n")
+            out.push_str("    $dst.$member = as_type<decltype($dst.$member)>(select(pf_pos, uint4(0x7fc00000u), (pf_pos & 0x7fffffffu) == 0x7f800000u));\n")
+        } else {
+            out.push_str("    $dst.$member = as_type<decltype($dst.$member)>(regs.row[${f.register}].$swiz);\n")
+        }
+        if f.semantic is .Layer | .Viewport {
+            out.push_str("    v.raw_$member = $dst.$member;\n")
+        }
+    }
+    out.push_str("    output.set_vertex(index, v);\n")
+    out.push_str("    if (++stream.strip < ${width}u) return;\n")
+    out.push_str("    uint first = index + 1u - ${width}u;\n")
+    if !primitive.is_empty() {
+        out.push_str("    PFGeometryPrimitive prim = stream.history[first % 3u];\n")
+        out.push_str(routing)
+    }
+    out.push_str("    uint p = stream.primitives++;\n")
+    out.push_str("    output.set_index(p * ${width}u, uchar(first));\n")
+    if width == 2u32 {
+        out.push_str("    output.set_index(p * 2u + 1u, uchar(index));\n")
+    } else if width == 3u32 {
+        out.push_str("    bool odd = (stream.strip & 1u) == 0u;\n")
+        out.push_str("    output.set_index(p * 3u + 1u, uchar(odd ? index : index - 1u));\n")
+        out.push_str("    output.set_index(p * 3u + 2u, uchar(odd ? index - 1u : index));\n")
+    }
+    if !primitive.is_empty() {
+        out.push_str("    output.set_primitive(p, prim);\n")
+    }
+    out.push_str("}\n")
+    let info: shader_types.StageInfo = .Geometry {
+        outputs: move outputs
+        is_passthrough: false
+        rt_array_index_record_id: rt_id
+        viewport_array_index_record_id: vp_id
+        input_primitive: g.input_primitive
+        max_input_primitives_per_mesh_threadgroup: 1u32
+        max_payload_size_in_bytes: GS_PAYLOAD_BYTES
+        instance_count: instances
+    }
+    (move info, routed)
+}
+
+priv fn emit_legacy_geometry_body(
+    p: native_dxbc.RegisterProgram,
+) -> EmittedGsBody fails { PipelineError } {
+    gs_check_no_uav(p.bindings())?
+    let .Some(g) = p.geometry() else {
+        fail .ShaderLower { message: "missing geometry shader declarations" }
+    }
+    let instances = p.geometry_instance_count() ?? 1u32
+    gs_check_state(g, instances)?
+    let pack: str = ""
+    let fields = gs_collect_outputs(p.outputs(), true, mut pack)?
+    let has_pos = for i in 0u64..fields.len() {
+        if fields[i].semantic == .Position { break true }
+    } else {
+        false
+    }
+    if !has_pos {
+        fail .Unsupported { message: "raster geometry shader requires float4 SV_Position output" }
+    }
+    let init: str = ""
+    let ins = p.inputs()
+    for i in 0u64..ins.len() {
+        let f = ins[i]
+        if f.register == std.u32.MAX {
+            continue
+        }
+        let _ = gs_classify_field(f, i.to_u32(), false)?
+        if f.declared_mask != 0u8 {
+            init.push("for (uint i = 0u; i < ${g.input_vertices}u; ++i) v${f.register}[i] = pf_input[i].row[${f.register}];\n")
+        }
+    }
+    pack.push("pf_append(output, pf_stream, pf_out);\n")
+    let code = try {
+        p.emit(native_dxbc.EmitHooks {
+            init
+            on_return: "output.set_primitive_count(pf_stream.primitives); return;"
+            on_emit: pack
+            on_cut: "pf_stream.strip = 0u;"
+        })?
+    } catch {
+        e => fail err_from_native_dxbc(e)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("#include <metal_stdlib>\nusing namespace metal;\n")
+    out.push_str(dxil_stages.TESS_REGISTER_MSL)
+    out.push_str(code.prelude)
+    let (info, routed) = gs_emit_stream_decls(mut out, g, instances, fields.view_of())?
+    let bounds = if routed { ", uint2 pf_limits" } else { "" }
+    out.push_str("\ntemplate<typename Inputs>\n")
+    out.push_str("inline void pf_run_geometry(constant uint* root, Inputs pf_input, uint primitiveID,\n")
+    out.push_str("                            uint gsInstanceID, PFGeometryMesh output$bounds) {\n")
+    out.push_str("  (void)root; (void)pf_input; (void)primitiveID; (void)gsInstanceID;\n")
+    out.push_str("  PFStream pf_stream = {};\n  PFRegisters pf_out = {};\n")
+    if routed {
+        out.push_str("  pf_stream.limits = pf_limits;\n")
+    }
+    out.push_str(code.body)
+    out.push_str("}\n")
+    EmittedGsBody { msl: gs_bytes_to_str(move out)?, info: move info, g, instances, routed }
+}
+
+priv fn emit_legacy_gs_object_msl(
+    p: native_dxbc.RegisterProgram,
+) -> (str, shader_types.StageInfo) fails { PipelineError } {
+    let (body, info) = emit_legacy_vertex_body(p)?
+    let out = std.bytes.Bytes.new()
+    out.push_str(body)
+    out.push_str(GS_PAYLOAD_MSL)
+    out.push_str(GS_OBJECT_MSL)
+    (gs_bytes_to_str(move out)?, move info)
+}
+
+priv fn emit_legacy_gs_mesh_msl(
+    p: native_dxbc.RegisterProgram,
+) -> EmittedGsBody fails { PipelineError } {
+    let emitted = emit_legacy_geometry_body(p)?
+    let (draw_param, limits_arg): (str, str) = if emitted.routed {
+        (", constant ushort* pf_draw [[buffer(5)]]", ", uint2(pf_draw[6], pf_draw[7])")
+    } else {
+        ("", "")
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(emitted.msl)
+    out.push_str(GS_PAYLOAD_MSL)
+    out.push_str("\n[[mesh, max_total_threads_per_threadgroup(1), host_name(\"$GS_MESH_ENTRY\")]]\n")
+    out.push_str("void pf_mesh_main(object_data const PFGeometryPayload& payload [[payload]],\n")
+    out.push_str("                  uint3 group [[threadgroup_position_in_grid]],\n")
+    out.push_str("                  constant uint* root [[buffer(2)]]$draw_param, PFGeometryMesh output) {\n")
+    out.push_str("    pf_run_geometry(root, &payload.vertices[0], payload.primitiveID, group.x, output$limits_arg);\n")
+    out.push_str("}\n")
+    EmittedGsBody {
+        msl: gs_bytes_to_str(move out)?
+        info: emitted.info
+        g: emitted.g
+        instances: emitted.instances
+        routed: emitted.routed
+    }
+}
+
+/// Validate that a decoded SM 4/5 DXBC vertex register program can be lowered
+/// for emulated GS or tessellation pipelines (no Metal device required).
+pub fn validate_legacy_vertex_shader(p: native_dxbc.RegisterProgram) fails { PipelineError } {
+    let _ = emit_legacy_vertex_body(p)?
+}
+
+/// Validate that a decoded SM 4/5 DXBC geometry register program can be lowered
+/// by the native Metal 4 GS emulation path (no Metal device required).
+pub fn validate_legacy_geometry_shader(p: native_dxbc.RegisterProgram) fails { PipelineError } {
+    let _ = emit_legacy_geometry_body(p)?
+}
+
+// ---------------------------------------------------------------------------
+// Portable stage signature linkage checks (shared by GS and tessellation)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum LinkTarget {
+    Packed
+    Geometry
+    FragmentDirect
+    FragmentAfterGs
+}
+
+priv fn gs_connect_signatures(
+    outputs: [dxbc_core.SignatureParameter],
+    inputs: [dxbc_core.SignatureParameter],
+    target: LinkTarget,
+) fails { PipelineError } {
+    let is_frag = target is .FragmentDirect | .FragmentAfterGs
+    let seen_prim_id = false
+    for i in 0u64..inputs.len() {
+        let p = inputs[i]
+        if target != .Packed
+            && (p.system_value_type == 7u32 || std.text.eq_ignore_ascii_case(p.semantic_name, "SV_PrimitiveID"))
+        {
+            let valid_loc = if target == .Geometry {
+                p.register == std.u32.MAX && p.mask == 1u8
+            } else {
+                p.register < 32u32 && (p.mask is 1u8 | 2u8 | 4u8 | 8u8)
+            }
+            if seen_prim_id
+                || !p.matches("SV_PrimitiveID", 0u32)
+                || p.system_value_type != 7u32
+                || p.component_type != 1u32
+                || !valid_loc
+                || p.stream != 0u32
+                || p.min_precision != 0u32
+            {
+                fail .InvalidArgument { message: "invalid linked SV_PrimitiveID signature" }
+            }
+            seen_prim_id = true
+            if target != .FragmentAfterGs {
+                continue
+            }
+            let has_out = for j in 0u64..outputs.len() {
+                if outputs[j].matches("SV_PrimitiveID", 0u32) { break true }
+            } else {
+                false
+            }
+            if !has_out {
+                fail .InvalidArgument { message: "pixel SV_PrimitiveID after GS requires an explicit GS output" }
+            }
+        }
+        if is_frag
+            && ((p.matches("SV_IsFrontFace", 0u32) && p.system_value_type == 9u32)
+                || (p.matches("SV_SampleIndex", 0u32) && p.system_value_type == 10u32)
+                || (p.matches("SV_Coverage", 0u32) && p.system_value_type == 66u32))
+        {
+            continue
+        }
+        let found: Option<u64> = for j in 0u64..outputs.len() {
+            if outputs[j].matches(p.semantic_name, p.semantic_index) {
+                break .Some(j)
+            }
+        } else {
+            .None
+        }
+        let .Some(qi) = found else {
+            fail .InvalidArgument { message: "missing linked producer output for ${p.semantic_name}${p.semantic_index}" }
+        }
+        let q = outputs[qi]
+        if is_frag {
+            // Raster stages link via `[[user(pf_<lower>_<index>)]]` rather than
+            // physical `PFRegisters` slots, matching `native_dxbc.validate_pair`.
+            let q_written = q.mask & (q.read_write_mask ^ 0xFFu8)
+            if q.component_type != p.component_type
+                || q.system_value_type != p.system_value_type
+                || (p.system_value_type != 1u32 && std.u8.popcount(q.mask) != std.u8.popcount(p.mask))
+                || (p.system_value_type == 1u32 && (p.mask & (q_written ^ 0xFFu8)) != 0u8)
+            {
+                fail .InvalidArgument { message: "linked raster signature mismatch for ${p.semantic_name}${p.semantic_index}" }
+            }
+        } else {
+            let missing_mask = p.mask & (q.mask ^ 0xFFu8)
+            let unread_written = q.read_write_mask & p.read_write_mask & p.mask
+            if q.component_type != p.component_type
+                || q.system_value_type != p.system_value_type
+                || q.register != p.register
+                || missing_mask != 0u8
+                || unread_written != 0u8
+            {
+                fail .InvalidArgument { message: "linked signature mismatch for ${p.semantic_name}${p.semantic_index}" }
+            }
+        }
+    }
+}
+
+priv fn gs_check_raster_ps_link(
+    raster: [dxbc_core.SignatureParameter],
+    ps_src_opt: Option<ShaderSource>,
+    after_gs: bool,
+) fails { PipelineError } {
+    let has_pos = for i in 0u64..raster.len() {
+        let p = raster[i]
+        if p.matches("SV_Position", 0u32)
+            && p.system_value_type == 1u32
+            && p.component_type == 3u32
+            && p.mask == 15u8
+            && (p.read_write_mask & 15u8) == 0u8
+        {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_pos {
+        fail .Unsupported { message: "emulated raster output requires float4 SV_Position" }
+    }
+    let .Some(ps_src) = ps_src_opt else { return }
+    let ps_bytes: Option<Vec<u8>> = match ps_src {
+        .Dxbc { bytes } => .Some(bytes.clone())
+        .Dxil { bytes } => .Some(bytes.clone())
+        .Msl { .. } | .Metallib { .. } => .None
+    }
+    let .Some(bytes) = ps_bytes else { return }
+    let c = try { dxbc_core.Container.parse(bytes.view_of())? } catch { e => fail err_from_dxbc(e) }
+    match c.program() {
+        .Some(info) if info.kind == .Pixel => {}
+        _ => fail .InvalidArgument { message: "expected pixel shader container" }
+    }
+    let ps_in = try { dxbc_core.read_signature(c, .Input)? } catch { e => fail err_from_dxbc(e) }
+    let is_legacy = c.shdr().is_some() || c.shex().is_some()
+    if is_legacy {
+        for i in 0u64..ps_in.len() {
+            if ps_in[i].system_value_type is 4u32 | 5u32 {
+                fail .Unsupported { message: "emulated array indices as legacy pixel inputs are not supported" }
+            }
+        }
+    }
+    let tgt: LinkTarget = if after_gs { .FragmentAfterGs } else { .FragmentDirect }
+    gs_connect_signatures(raster, ps_in.view_of(), tgt)?
+}
+
+// ---------------------------------------------------------------------------
+// Shared bytecode extraction, MSL compile, and pipeline finalization helpers
+// ---------------------------------------------------------------------------
+
+priv enum EmulatedStageBytes {
+    LegacyDxbc(Vec<u8>)
+    Dxil(Vec<u8>)
+    RawShader
+}
+
+priv fn classify_emulated_source(src: ShaderSource) -> EmulatedStageBytes fails { PipelineError } {
+    match src {
+        .Msl { .. } | .Metallib { .. } => .RawShader
+        .Dxil { bytes } => {
+            if bytes.is_empty() {
+                fail .InvalidArgument { message: "empty DXIL bytecode" }
+            }
+            .Dxil(bytes.clone())
+        }
+        .Dxbc { bytes } => {
+            if bytes.is_empty() {
+                fail .InvalidArgument { message: "empty DXBC bytecode" }
+            }
+            let c = try { dxbc_core.Container.parse(bytes.view_of())? } catch { e => fail err_from_dxbc(e) }
+            if c.shdr().is_none() && c.shex().is_none() && c.dxil().is_some() {
+                .Dxil(bytes.clone())
+            } else {
+                .LegacyDxbc(bytes.clone())
+            }
+        }
+    }
+}
+
+priv fn decode_legacy_program_for_pipeline(
+    bytes: [u8],
+    stage: shader_types.ShaderStage,
+    root_sig: Option<dxbc_core.RootSignatureDesc>,
+    compile_opts: ShaderCompileOptions,
+    topology_type: u32,
+) -> native_dxbc.RegisterProgram needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let opts = shader_types.CompileOptions.default()
+    opts.geometry_tessellation_emulation = true
+    if stage == .Vertex {
+        opts.stage_in_mode = .SeparateFunction
+        opts.input_topology = .Some(d3d12_types.input_topology(topology_type))
+    }
+    let req = native_dxbc.CompileRequest {
+        dxil: bytes
+        entry_point: .None
+        expected_stage: .Some(stage)
+        root_signature: root_sig.clone()
+        local_root_signature: .None
+        options: opts
+    }
+    let rtz_pack = compile_opts.round_to_zero && port_metal4.supports_rtz_fp_conversion()
+    try {
+        native_dxbc.decode_register_program_with_profile(req, compile_opts.dxbc_profile, rtz_pack)?
+    } catch {
+        e => fail err_from_native_dxbc(e)
+    }
+}
+
+priv fn make_native_reflection(
+    stage: shader_types.ShaderStage,
+    entry: str,
+    info: shader_types.StageInfo,
+    profile: shader_types.Profile,
+) -> shader_types.ShaderReflection {
+    shader_types.ShaderReflection {
+        stage
+        function_name: entry.clone()
+        info: info.clone()
+        resources: []
+        needs_function_constants: false
+        function_constants: []
+        json: if profile == .Compat { "{\"compat\":true}" } else { "" }
+    }
+}
+
+priv fn build_emulated_mesh_opts(
+    vg: ValidatedGraphics,
+    desc: GraphicsPipelineDesc,
+    max_obj_threads: u32,
+    max_mesh_threads: u32,
+    payload_bytes: u32,
+    max_mesh_grid: u32,
+) -> port_metal4.MeshRenderPipelineOpts {
+    let opts = port_metal4.MeshRenderPipelineOpts.defaults()
+    opts.max_total_threads_per_object_tg = max_obj_threads
+    opts.max_total_threads_per_mesh_tg = max_mesh_threads
+    opts.payload_memory_length = payload_bytes
+    opts.max_total_tgs_per_mesh_grid = max_mesh_grid
+    opts.raster_sample_count = vg.samples
+    opts.alpha_to_coverage = if vg.raster.alpha_to_coverage {
+        port_metal4.ALPHA_TO_COVERAGE_ENABLED
+    } else {
+        port_metal4.ALPHA_TO_COVERAGE_DISABLED
+    }
+    opts.alpha_to_one = if desc.alpha_to_one {
+        port_metal4.ALPHA_TO_ONE_ENABLED
+    } else {
+        port_metal4.ALPHA_TO_ONE_DISABLED
+    }
+    opts.rasterization_enabled = if vg.rast_enabled { 1u32 } else { 0u32 }
+    opts.max_vertex_amp = desc.max_vertex_amp
+    opts.color_mapping_state = desc.color_mapping_state
+    opts.support_icb = if desc.support_icb {
+        port_metal4.ICB_SUPPORT_ENABLED
+    } else {
+        port_metal4.ICB_SUPPORT_DISABLED
+    }
+    opts
+}
+
+priv fn placeholder_render_opts(
+    vg: ValidatedGraphics,
+    desc: GraphicsPipelineDesc,
+) -> port_metal4.RenderPipelineOpts {
+    port_metal4.RenderPipelineOpts {
+        topology_class: vg.topo_class
+        sample_count: vg.samples
+        alpha_to_coverage: if vg.raster.alpha_to_coverage {
+            port_metal4.ALPHA_TO_COVERAGE_ENABLED
+        } else {
+            port_metal4.ALPHA_TO_COVERAGE_DISABLED
+        }
+        alpha_to_one: if desc.alpha_to_one {
+            port_metal4.ALPHA_TO_ONE_ENABLED
+        } else {
+            port_metal4.ALPHA_TO_ONE_DISABLED
+        }
+        rasterization_enabled: if vg.rast_enabled { 1u32 } else { 0u32 }
+        max_vertex_amp: desc.max_vertex_amp
+        color_mapping_state: desc.color_mapping_state
+        support_icb: if desc.support_icb {
+            port_metal4.ICB_SUPPORT_ENABLED
+        } else {
+            port_metal4.ICB_SUPPORT_DISABLED
+        }
+        support_vs_binary_link: 0u32
+        support_fs_binary_link: 0u32
+    }
+}
+
+priv fn compile_mesh_pso_with_archives(
+    compiler: port_metal4.Compiler,
+    archives: [port_metal4.Archive],
+    serializer: port_metal4.PipelineSerializer,
+    obj_fd: port_metal4.FunctionDescriptor,
+    mesh_fd: port_metal4.FunctionDescriptor,
+    fs_fd: port_metal4.FunctionDescriptor,
+    linking: port_metal4.MeshLinkingV4,
+    colors: [port_metal4.ColorAttachmentDesc],
+    opts: port_metal4.MeshRenderPipelineOpts,
+    label: str,
+) -> (port_metal4.RenderPipeline, bool) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    if probe_mesh_v4_archives(archives, obj_fd, mesh_fd, fs_fd, linking, colors, opts, label) is .Some(hit) {
+        return (hit, true)
+    }
+    let pso = try {
+        port_metal4.MeshRenderPipeline.new_v4(
+            compiler, [], serializer, obj_fd, mesh_fd, fs_fd, linking, colors, opts, label,
+        )?
+    } catch {
+        e => fail err_from_metal(e)
+    }
+    (pso, false)
+}
+
+priv fn compile_emulated_ps_opt(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    desc: GraphicsPipelineDesc,
+    vg: ValidatedGraphics,
+) -> Option<CompiledStage> needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let .Some(ps_src) = desc.ps else { return .None }
+    let ps_lbl = "${non_empty_label(desc.label, "d3d12-gfx")}-ps"
+    let ps_opts = make_ps_lower_opts(desc, vg.blend, vg.samples)
+    let st = compile_shader_stage(dev, compiler, ps_src, .Fragment, desc.root_signature, ps_opts, desc.compile_opts, ps_lbl)?
+    .Some(move st)
+}
+
+priv fn make_lib_fn_desc(
+    lib: port_metal4.Library,
+    name: str,
+) -> port_metal4.FunctionDescriptor needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    try { port_metal4.FunctionDescriptor.library(lib, name)? } catch { e => fail err_from_metal(e) }
+}
+
+priv fn acquire_dss(
+    dev: port_metal4.Device,
+    ds_desc: port_metal4.DepthStencilDesc,
+    dss_opt: Option<port_metal4.DepthStencilState>,
+    label: str,
+) -> port_metal4.DepthStencilState needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    match dss_opt {
+        .Some(existing) => existing.retain()
+        .None => try {
+            port_metal4.DepthStencilState.new(dev, ds_desc, "${non_empty_label(label, "d3d12-gfx")}-dss")?
+        } catch {
+            e => fail err_from_metal(e)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry point for emulated GS and tessellation graphics pipeline creation
+// ---------------------------------------------------------------------------
+
+priv fn gs_input_matches_topo_type(input_primitive: u32, topology_type: u32) -> bool {
+    match (input_primitive, topology_type) {
+        (1u32, d3d12_types.TOPO_TYPE_POINT) => true
+        (2u32, d3d12_types.TOPO_TYPE_LINE) | (6u32, d3d12_types.TOPO_TYPE_LINE) => true
+        (3u32, d3d12_types.TOPO_TYPE_TRIANGLE) | (7u32, d3d12_types.TOPO_TYPE_TRIANGLE) => true
+        _ => false
+    }
+}
+
+priv fn create_emulated_graphics_pipeline(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    archives: [port_metal4.Archive],
+    serializer: port_metal4.PipelineSerializer,
+    dss_opt: Option<port_metal4.DepthStencilState>,
+    desc: GraphicsPipelineDesc,
+) -> (GraphicsPipeline, bool, port_metal4.RenderPipelineOpts, Vec<port_metal4.ColorAttachmentDesc>) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    reject_unemulated_graphics_stages(desc)?
+    // Preserve honest NotImplemented when any emulated stage supplies raw MSL/metallib
+    // (including unpaired HS/DS checks in `d3d12_pipeline_tests`).
+    let vs_kind = classify_emulated_source(desc.vs)?
+    if vs_kind is .RawShader {
+        fail .NotImplemented { message: "emulated GS/tessellation pipelines require DXBC bytecode (raw MSL/metallib is not supported)" }
+    }
+    if desc.gs is .Some(g) && classify_emulated_source(g)? is .RawShader {
+        fail .NotImplemented { message: "raw MSL/metallib geometry shaders are not implemented; supply DXBC bytecode" }
+    }
+    if desc.hs is .Some(h) && classify_emulated_source(h)? is .RawShader {
+        fail .NotImplemented { message: "raw MSL/metallib hull shaders are not implemented; supply DXBC bytecode" }
+    }
+    if desc.ds is .Some(d) && classify_emulated_source(d)? is .RawShader {
+        fail .NotImplemented { message: "raw MSL/metallib domain shaders are not implemented; supply DXBC bytecode" }
+    }
+    if desc.raw_input_layout.is_some() {
+        fail .NotImplemented { message: "emulated GS/tessellation pipelines require input_elements (raw_input_layout is not supported)" }
+    }
+    let has_hs = desc.hs.is_some()
+    let has_ds = desc.ds.is_some()
+    if has_hs || has_ds {
+        if has_hs != has_ds {
+            fail .InvalidArgument { message: "tessellation requires both hull (HS) and domain (DS) shaders" }
+        }
+        return compile_emulated_tessellation_graphics(dev, compiler, archives, serializer, dss_opt, desc)?
+    }
+    compile_emulated_geometry_graphics(dev, compiler, archives, serializer, dss_opt, desc, move vs_kind)?
+}
+
+priv fn compile_emulated_geometry_graphics(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    archives: [port_metal4.Archive],
+    serializer: port_metal4.PipelineSerializer,
+    dss_opt: Option<port_metal4.DepthStencilState>,
+    desc: GraphicsPipelineDesc,
+    move vs_kind: EmulatedStageBytes,
+) -> (GraphicsPipeline, bool, port_metal4.RenderPipelineOpts, Vec<port_metal4.ColorAttachmentDesc>) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let vs_bytes = match move vs_kind {
+        .LegacyDxbc(b) => move b
+        .Dxil(_) => fail .NotImplemented {
+            message: "SM 6.x DXIL vertex shader emulation for GS is not implemented (requires dxil_bind/dxil_emit SeparateFunction and pf_geometry_object_v3 lowering)"
+        }
+        .RawShader => fail .NotImplemented { message: "raw MSL/metallib geometry shaders are not implemented" }
+    }
+    let .Some(gs_src) = desc.gs else {
+        fail .InvalidArgument { message: "missing geometry shader" }
+    }
+    let gs_bytes = match classify_emulated_source(gs_src)? {
+        .LegacyDxbc(b) => move b
+        .Dxil(_) => fail .NotImplemented {
+            message: "SM 6.x DXIL geometry shader emulation is not implemented (requires dxil_bind/dxil_emit PFGeometryPayload lowering)"
+        }
+        .RawShader => fail .NotImplemented { message: "raw MSL/metallib geometry shaders are not implemented" }
+    }
+    let vg = validate_graphics_desc_core(dev, compiler, desc, true)?
+    if desc.topology_type == d3d12_types.TOPO_TYPE_PATCH || desc.topology_type == d3d12_types.TOPO_TYPE_UNDEFINED {
+        fail .InvalidArgument { message: "geometry shader pipeline requires Point, Line, or Triangle topology_type" }
+    }
+    let vs_c = try { dxbc_core.Container.parse(vs_bytes.view_of())? } catch { e => fail err_from_dxbc(e) }
+    let gs_c = try { dxbc_core.Container.parse(gs_bytes.view_of())? } catch { e => fail err_from_dxbc(e) }
+    match vs_c.program() {
+        .Some(info) if info.kind == .Vertex => {}
+        _ => fail .InvalidArgument { message: "expected vertex shader container" }
+    }
+    match gs_c.program() {
+        .Some(info) if info.kind == .Geometry => {}
+        _ => fail .InvalidArgument { message: "expected geometry shader container" }
+    }
+    let vs_in = try { dxbc_core.read_signature(vs_c, .Input)? } catch { e => fail err_from_dxbc(e) }
+    let vs_out = try { dxbc_core.read_signature(vs_c, .Output)? } catch { e => fail err_from_dxbc(e) }
+    let gs_in = try { dxbc_core.read_signature(gs_c, .Input)? } catch { e => fail err_from_dxbc(e) }
+    let gs_out = try { dxbc_core.read_signature(gs_c, .Output)? } catch { e => fail err_from_dxbc(e) }
+    let fetch = VertexFetch.resolve(vs_in.view_of(), desc.input_elements.view_of())?
+    gs_connect_signatures(vs_out.view_of(), gs_in.view_of(), .Geometry)?
+    gs_check_raster_ps_link(gs_out.view_of(), desc.ps, true)?
+
+    let vs_prog = decode_legacy_program_for_pipeline(
+        vs_bytes.view_of(), .Vertex, desc.root_signature, desc.compile_opts, desc.topology_type,
+    )?
+    let gs_prog = decode_legacy_program_for_pipeline(
+        gs_bytes.view_of(), .Geometry, desc.root_signature, desc.compile_opts, desc.topology_type,
+    )?
+    let (vs_msl, vs_info) = emit_legacy_gs_object_msl(vs_prog)?
+    let gs_emit = emit_legacy_gs_mesh_msl(gs_prog)?
+    if !gs_input_matches_topo_type(gs_emit.g.input_primitive, desc.topology_type) {
+        fail .InvalidArgument {
+            message: "GS input primitive ${gs_emit.g.input_primitive} conflicts with PSO topology_type ${desc.topology_type}"
+        }
+    }
+
+    let lbl = non_empty_label(desc.label, "d3d12-gs")
+    let math_mode = effective_native_math_mode(desc.compile_opts.dxbc_profile, desc.compile_opts.math_mode)
+    let vs_lib = compile_msl_library(compiler, "$lbl-vs-obj", vs_msl, desc.compile_opts.lang_version, math_mode, desc.compile_opts.round_to_zero)?
+    let gs_lib = match (try compile_msl_library(compiler, "$lbl-gs-mesh", gs_emit.msl, desc.compile_opts.lang_version, math_mode, desc.compile_opts.round_to_zero)) {
+        .Ok(l) => l
+        .Err(e) => { port_metal4.release(vs_lib.handle()); fail e }
+    }
+    let ps_stage = match (try compile_emulated_ps_opt(dev, compiler, desc, vg)) {
+        .Ok(s) => move s
+        .Err(e) => {
+            port_metal4.release(vs_lib.handle())
+            port_metal4.release(gs_lib.handle())
+            fail e
+        }
+    }
+    let obj_fd = match (try make_lib_fn_desc(vs_lib, GS_OBJECT_ENTRY)) {
+        .Ok(fd) => fd
+        .Err(e) => {
+            port_metal4.release(vs_lib.handle())
+            port_metal4.release(gs_lib.handle())
+            if ps_stage is .Some(ps) { port_metal4.release(ps.lib.handle()) }
+            fail e
+        }
+    }
+    defer port_metal4.release(obj_fd.handle())
+    let mesh_fd = match (try make_lib_fn_desc(gs_lib, GS_MESH_ENTRY)) {
+        .Ok(fd) => fd
+        .Err(e) => {
+            port_metal4.release(vs_lib.handle())
+            port_metal4.release(gs_lib.handle())
+            if ps_stage is .Some(ps) { port_metal4.release(ps.lib.handle()) }
+            fail e
+        }
+    }
+    defer port_metal4.release(mesh_fd.handle())
+    let fs_fd = match ps_stage {
+        .Some(ps) => match (try specialize_function_descriptor(
+            ps.lib, ps.entry, ps.reflection, desc.ps_spec, port_metal4.FunctionConstants.null(), "",
+        )) {
+            .Ok(fd) => fd
+            .Err(e) => {
+                port_metal4.release(vs_lib.handle())
+                port_metal4.release(gs_lib.handle())
+                port_metal4.release(ps.lib.handle())
+                fail e
+            }
+        }
+        .None => port_metal4.FunctionDescriptor.null()
+    }
+    defer {
+        if !fs_fd.is_null() { port_metal4.release(fs_fd.handle()) }
+    }
+
+    let mopts = build_emulated_mesh_opts(vg, desc, GS_ASSEMBLY_THREADS, 1u32, GS_PAYLOAD_BYTES, gs_emit.instances)
+    let (pso, archive_hit) = match (try compile_mesh_pso_with_archives(
+        compiler, archives, serializer, obj_fd, mesh_fd, fs_fd,
+        port_metal4.MeshLinkingV4.none(), vg.colors.view_of(), mopts, lbl,
+    )) {
+        .Ok(pair) => pair
+        .Err(e) => {
+            port_metal4.release(vs_lib.handle())
+            port_metal4.release(gs_lib.handle())
+            if ps_stage is .Some(ps) { port_metal4.release(ps.lib.handle()) }
+            fail e
+        }
+    }
+    let dss = match (try acquire_dss(dev, vg.ds_desc, dss_opt, lbl)) {
+        .Ok(s) => s
+        .Err(e) => {
+            port_metal4.release(pso.handle())
+            port_metal4.release(vs_lib.handle())
+            port_metal4.release(gs_lib.handle())
+            if ps_stage is .Some(ps) { port_metal4.release(ps.lib.handle()) }
+            fail e
+        }
+    }
+    let (ps_lib, ps_entry, ps_refl): (Option<port_metal4.Library>, Option<str>, Option<shader_types.ShaderReflection>) =
+        match ps_stage {
+            .Some(ps) => (.Some(ps.lib), .Some(ps.entry.clone()), ps.reflection.clone())
+            .None => (.None, .None, .None)
+        }
+    let vs_refl = make_native_reflection(.Vertex, GS_OBJECT_ENTRY, vs_info, desc.compile_opts.dxbc_profile)
+    let gs_refl = make_native_reflection(.Geometry, GS_MESH_ENTRY, gs_emit.info, desc.compile_opts.dxbc_profile)
+    let slots_mask = fetch.slots
+    let ropts = placeholder_render_opts(vg, desc)
+    let colors_copy = vg.colors.clone()
+    let built = GraphicsPipeline {
+        pso
+        depth_stencil_state: dss
+        depth_stencil_desc: vg.ds_desc
+        vs_library: vs_lib
+        ps_library: ps_lib
+        vs_entry: GS_OBJECT_ENTRY
+        ps_entry
+        raster: vg.raster
+        blend: vg.blend
+        topology_class: vg.topo_class
+        topology_type: desc.topology_type
+        strip_cut_value: desc.strip_cut_value
+        sample_count: vg.samples
+        rasterization_enabled: vg.rast_enabled
+        rtv_formats: desc.rtv_formats.clone()
+        dsv_format: desc.dsv_format
+        dsv_mtl_format: vg.dsv_mtl
+        vertex_slots_mask: slots_mask
+        input_layout: InputLayout.empty()
+        root_sig_hash: vg.rs_hash
+        slot_plan: vg.slot_plan
+        vs_reflection: .Some(move vs_refl)
+        ps_reflection: ps_refl
+        cache_key: desc.cache_key()
+        gs_emu: .Some(GeometryEmulation {
+            gs_library: gs_lib
+            gs_entry: GS_MESH_ENTRY
+            input_primitive: gs_emit.g.input_primitive
+            max_output_vertices: gs_emit.g.max_output_vertices
+            output_topology: gs_emit.g.output_topology
+            instance_count: gs_emit.instances
+            vertex_fetch: move fetch
+            gs_reflection: .Some(move gs_refl)
+        })
+        tess_emu: .None
+    }
+    (move built, archive_hit, ropts, move colors_copy)
+}

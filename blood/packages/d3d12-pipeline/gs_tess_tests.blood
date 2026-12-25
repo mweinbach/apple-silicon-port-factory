@@ -1,0 +1,340 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit and live Metal 4 compilation tests for GS and tessellation emulation
+/// in `d3d12_pipeline`.
+namespace d3d12_pipeline
+
+priv fn gt_push_inst(mut b: Vec<u32>, op_flags: u32, args: [u32]) {
+    let len = (args.len() + 1u64).to_u32()
+    b.push(op_flags | (len << 24u32))
+    for i in 0u64..args.len() {
+        b.push(args[i])
+    }
+}
+
+priv fn gt_build_dxbc_pcsg(
+    profile: u32,
+    inputs: [TestSigRow],
+    outputs: [TestSigRow],
+    patch: [TestSigRow],
+    body: [u32],
+) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let code = build_shex(profile, body)
+    let isgn = build_signature(inputs)
+    let osgn = build_signature(outputs)
+    let pcsg = build_signature(patch)
+    let b = dxbc_core.ContainerBuilder.new()
+    b.push(dxbc_core.FOURCC_ISGN, isgn)?
+    b.push(dxbc_core.FOURCC_OSGN, osgn)?
+    b.push(dxbc_core.FOURCC_PCSG, pcsg)?
+    b.push(dxbc_core.FOURCC_SHEX, code)?
+    b.finish()?
+}
+
+priv fn gt_pos_row(name: str, sys: u32, rw: u8) -> TestSigRow {
+    TestSigRow { name: name.clone(), idx: 0u32, sys, ty: 3u32, reg: 0u32, mask: 15u8, rw }
+}
+
+/// SM 5.0 VS forwarding `POSITION0` -> `POSITION0` (no `SV_Position`).
+priv fn gt_vs_no_svpos() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let b: Vec<u32> = []
+    gt_push_inst(mut b, 95u32, [0x0010_10F2u32, 0u32])
+    gt_push_inst(mut b, 101u32, [0x0010_20F2u32, 0u32])
+    gt_push_inst(mut b, 54u32, [0x0010_20F2u32, 0u32, 0x0010_1E46u32, 0u32])
+    gt_push_inst(mut b, 62u32, [])
+    build_dxbc_shader(0x0001_0050u32, [gt_pos_row("POSITION", 0u32, 15u8)], [gt_pos_row("POSITION", 0u32, 0u8)], b.view_of())?
+}
+
+/// SM 5.0 GS triangle passthrough with configurable `max_out`.
+priv fn gt_gs_tri(max_out: u32, with_uav: bool) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let b: Vec<u32> = []
+    if with_uav {
+        gt_push_inst(mut b, 156u32 | (1u32 << 11u32), [0x0011_E000u32, 0u32, 0x5555u32])
+    }
+    gt_push_inst(mut b, 93u32 | (3u32 << 11u32), [])
+    gt_push_inst(mut b, 92u32 | (5u32 << 11u32), [])
+    gt_push_inst(mut b, 95u32, [0x0020_10F2u32, 3u32, 0u32])
+    gt_push_inst(mut b, 103u32, [0x0010_20F2u32, 0u32, 1u32])
+    gt_push_inst(mut b, 94u32, [max_out])
+    if with_uav {
+        gt_push_inst(mut b, 164u32, [0x0011_E0F2u32, 0u32, 0x0000_4001u32, 0u32, 0x0000_4001u32, 0u32])
+    }
+    for i in 0u32..3u32 {
+        gt_push_inst(mut b, 54u32, [0x0010_20F2u32, 0u32, 0x0020_1E46u32, i, 0u32])
+        gt_push_inst(mut b, 19u32, [])
+    }
+    gt_push_inst(mut b, 9u32, [])
+    gt_push_inst(mut b, 62u32, [])
+    build_dxbc_shader(0x0002_0050u32, [gt_pos_row("POSITION", 0u32, 15u8)], [gt_pos_row("SV_Position", 1u32, 0u8)], b.view_of())?
+}
+
+/// SM 5.0 PS returning constant solid green `(0, 1, 0, 1)`.
+priv fn gt_ps_green() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let b: Vec<u32> = []
+    gt_push_inst(mut b, 101u32, [0x0010_20F2u32, 0u32])
+    gt_push_inst(mut b, 54u32, [0x0010_20F2u32, 0u32, 0x0000_4002u32, 0u32, 0x3F80_0000u32, 0u32, 0x3F80_0000u32])
+    gt_push_inst(mut b, 62u32, [])
+    build_dxbc_shader(0x0000_0050u32, [], [TestSigRow { name: "SV_Target", idx: 0u32, sys: 0u32, ty: 3u32, reg: 0u32, mask: 15u8, rw: 0u8 }], b.view_of())?
+}
+
+/// SM 5.0 HS: 4->4 quad, integer, triangle_cw, max factor 4.0, all 6 factors = 2.0.
+priv fn gt_hs_quad() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let pcsg: [TestSigRow; 6] = [
+        TestSigRow { name: "SV_TessFactor", idx: 0u32, sys: 11u32, ty: 3u32, reg: 0u32, mask: 1u8, rw: 0u8 },
+        TestSigRow { name: "SV_TessFactor", idx: 1u32, sys: 11u32, ty: 3u32, reg: 1u32, mask: 1u8, rw: 0u8 },
+        TestSigRow { name: "SV_TessFactor", idx: 2u32, sys: 11u32, ty: 3u32, reg: 2u32, mask: 1u8, rw: 0u8 },
+        TestSigRow { name: "SV_TessFactor", idx: 3u32, sys: 11u32, ty: 3u32, reg: 3u32, mask: 1u8, rw: 0u8 },
+        TestSigRow { name: "SV_InsideTessFactor", idx: 0u32, sys: 12u32, ty: 3u32, reg: 4u32, mask: 1u8, rw: 0u8 },
+        TestSigRow { name: "SV_InsideTessFactor", idx: 1u32, sys: 12u32, ty: 3u32, reg: 5u32, mask: 1u8, rw: 0u8 },
+    ]
+    gt_build_dxbc_pcsg(
+        0x0003_0050u32,
+        [gt_pos_row("POSITION", 0u32, 15u8)],
+        [gt_pos_row("POSITION", 0u32, 0u8)],
+        pcsg,
+        [
+            0x0100_0071u32, 0x0100_2093u32, 0x0100_2094u32, 0x0100_1895u32, 0x0100_0896u32, 0x0100_1897u32,
+            0x0200_0098u32, 0x4080_0000u32,
+            0x0100_0073u32, 0x0200_0099u32, 4u32, 0x0200_005Fu32, 0x0001_7001u32,
+            0x0400_0067u32, 0x0010_2012u32, 0u32, 11u32,
+            0x0400_0067u32, 0x0010_2012u32, 1u32, 11u32,
+            0x0400_0067u32, 0x0010_2012u32, 2u32, 11u32,
+            0x0400_0067u32, 0x0010_2012u32, 3u32, 11u32,
+            0x0400_005Bu32, 0x0010_2012u32, 0u32, 4u32,
+            0x0500_0036u32, 0x0090_2012u32, 0x0001_7001u32, 0x0000_4001u32, 0x4000_0000u32,
+            0x0100_003Eu32,
+            0x0100_0074u32, 0x0300_005Fu32, 0x0011_B012u32, 0u32,
+            0x0400_0067u32, 0x0010_2012u32, 4u32, 12u32,
+            0x0400_0067u32, 0x0010_2012u32, 5u32, 12u32,
+            0x0500_0036u32, 0x0010_2012u32, 4u32, 0x0011_B00Au32, 0u32,
+            0x0500_0036u32, 0x0010_2012u32, 5u32, 0x0011_B00Au32, 0u32,
+            0x0100_003Eu32,
+        ],
+    )?
+}
+
+/// SM 5.0 DS: 4-cp quad, outputs `vicp[0][0] + vDomain * (2, -2)`.
+priv fn gt_ds_quad() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let b: Vec<u32> = []
+    b.push(0x0100_2093u32)
+    b.push(0x0100_1895u32)
+    gt_push_inst(mut b, 95u32, [0x0001_C032u32])
+    gt_push_inst(mut b, 95u32, [0x0021_90F2u32, 4u32, 0u32])
+    gt_push_inst(mut b, 103u32, [0x0010_20F2u32, 0u32, 1u32])
+    // mad o0.xy, vDomain.xyxx, l(2.0, -2.0, 0.0, 0.0), vicp[0][0].xyzw
+    gt_push_inst(mut b, 50u32, [
+        0x0010_2032u32, 0u32,
+        0x0001_C046u32,
+        0x0000_4002u32, 0x4000_0000u32, 0xC000_0000u32, 0u32, 0u32,
+        0x0021_9E46u32, 0u32, 0u32,
+    ])
+    gt_push_inst(mut b, 54u32, [0x0010_20C2u32, 0u32, 0x0000_4002u32, 0u32, 0u32, 0u32, 0x3F80_0000u32])
+    gt_push_inst(mut b, 62u32, [])
+    gt_build_dxbc_pcsg(
+        0x0004_0050u32,
+        [gt_pos_row("POSITION", 0u32, 15u8)],
+        [gt_pos_row("SV_Position", 1u32, 0u8)],
+        [TestSigRow { name: "SV_TessFactor", idx: 0u32, sys: 11u32, ty: 3u32, reg: 0u32, mask: 1u8, rw: 0u8 }],
+        b.view_of(),
+    )?
+}
+
+priv fn gt_pos_input_elem() -> shader_types.InputElement {
+    shader_types.InputElement {
+        semantic_name: "POSITION"
+        semantic_index: 0u32
+        format: 2u32
+        input_slot: 0u32
+        aligned_byte_offset: 0u32
+        input_slot_class: 0u32
+        instance_data_step_rate: 0u32
+    }
+}
+
+test "vertex fetch append align instance rate and validation" {
+    let pos = dxbc_core.SignatureParameter {
+        semantic_name: "Position"
+        semantic_index: 2u32
+        system_value_type: 0u32
+        component_type: 3u32
+        register: 3u32
+        mask: 15u8
+        read_write_mask: 15u8
+        stream: 0u32
+        min_precision: 0u32
+    }
+    let elem = shader_types.InputElement {
+        semantic_name: "POSITION"
+        semantic_index: 2u32
+        format: 16u32
+        input_slot: 7u32
+        aligned_byte_offset: std.u32.MAX
+        input_slot_class: 1u32
+        instance_data_step_rate: 3u32
+    }
+    let unused = shader_types.InputElement {
+        semantic_name: "POSITION"
+        semantic_index: 0u32
+        format: 61u32
+        input_slot: 7u32
+        aligned_byte_offset: std.u32.MAX
+        input_slot_class: 1u32
+        instance_data_step_rate: 3u32
+    }
+    let vf = VertexFetch.resolve([pos.clone()], [unused, elem.clone()])?
+    assert vf.slots == (1u32 << 7u32)
+    let raw = vf.bytes_view()
+    assert std.bytes.load_u32_le(raw, 48u64) == 0x8000_0007u32
+    assert std.bytes.load_u32_le(raw, 52u64) == 4u32
+    assert std.bytes.load_u32_le(raw, 56u64) == 3u32
+    assert std.bytes.load_u32_le(raw, 60u64) == 0x0004_0203u32
+
+    // Missing input, duplicate semantic, invalid slot >= 32 -> InvalidArgument; slot 24 / bad format -> Unsupported.
+    assert (try VertexFetch.resolve([pos.clone()], [])) is .Err(.InvalidArgument { .. })
+    assert (try VertexFetch.resolve([pos.clone()], [elem.clone(), elem.clone()])) is .Err(.InvalidArgument { .. })
+    let bad_slot = elem.clone()
+    bad_slot.input_slot = 32u32
+    assert (try VertexFetch.resolve([pos.clone()], [bad_slot])) is .Err(.InvalidArgument { .. })
+    let hi_slot = elem.clone()
+    hi_slot.input_slot = 24u32
+    assert (try VertexFetch.resolve([pos.clone()], [hi_slot])) is .Err(.Unsupported { .. })
+    let bad_fmt = elem.clone()
+    bad_fmt.format = 29u32
+    assert (try VertexFetch.resolve([pos.clone()], [bad_fmt])) is .Err(.Unsupported { .. })
+    let int_fmt = elem.clone()
+    int_fmt.format = 42u32
+    assert (try VertexFetch.resolve([pos.clone()], [int_fmt])) is .Err(.Unsupported { .. })
+    let misalign = elem.clone()
+    misalign.aligned_byte_offset = 3u32
+    assert (try VertexFetch.resolve([pos], [misalign])) is .Err(.InvalidArgument { .. })
+}
+
+test "gs and tess validation rejects 257 verts uav and dxil or msl" {
+    let opts = shader_types.CompileOptions.default()
+    opts.geometry_tessellation_emulation = true
+    let big_bc = gt_gs_tri(257u32, false)?
+    let big_p = native_dxbc.decode_register_program_with_profile(
+        native_dxbc.CompileRequest.new(big_bc.view_of(), .None, opts.clone()), .Strict, false,
+    )?
+    assert (try validate_legacy_geometry_shader(big_p)) is .Err(.Unsupported { .. })
+
+    let uav_bc = gt_gs_tri(3u32, true)?
+    let uav_p = native_dxbc.decode_register_program_with_profile(
+        native_dxbc.CompileRequest.new(uav_bc.view_of(), .None, opts.clone()), .Strict, false,
+    )?
+    assert (try validate_legacy_geometry_shader(uav_p)) is .Err(.Unsupported { .. })
+
+    let ok_bc = gt_gs_tri(3u32, false)?
+    let ok_p = native_dxbc.decode_register_program_with_profile(
+        native_dxbc.CompileRequest.new(ok_bc.view_of(), .None, opts.clone()), .Strict, false,
+    )?
+    validate_legacy_geometry_shader(ok_p)?
+
+    let vs_bc = gt_vs_no_svpos()?
+    let vs_opts = opts.clone()
+    vs_opts.stage_in_mode = .SeparateFunction
+    let vs_p = native_dxbc.decode_register_program_with_profile(
+        native_dxbc.CompileRequest.new(vs_bc.view_of(), .None, vs_opts), .Strict, false,
+    )?
+    validate_legacy_vertex_shader(vs_p)?
+
+    // Cache key distinguishes GS and HS/DS while leaving plain VS+PS untouched.
+    let ps_bc = gt_ps_green()?
+    let d_plain = GraphicsPipelineDesc { vs: .Dxbc { bytes: sample_dxbc_vs()? }, ps: .Some(.Dxbc { bytes: ps_bc.clone() }) }
+    let d_gs = GraphicsPipelineDesc {
+        vs: .Dxbc { bytes: sample_dxbc_vs()? }
+        ps: .Some(.Dxbc { bytes: ps_bc.clone() })
+        gs: .Some(.Dxbc { bytes: ok_bc.clone() })
+    }
+    assert d_plain.cache_key() != d_gs.cache_key()
+
+    provide { port_metal4.Metal4Ffi } {
+        let dev = open_metal_device()?
+        defer port_metal4.release(dev.handle())
+        let comp = try { port_metal4.Compiler.new(dev)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(comp.handle())
+
+        // SM 6.x DXIL VS+GS and VS+HS+DS stay honest NotImplemented.
+        let fake_dxil: Vec<u8> = [0x44u8, 0x58u8, 0x42u8, 0x43u8]
+        let g_dxil = GraphicsPipelineDesc {
+            vs: .Dxil { bytes: fake_dxil.clone() }
+            gs: .Some(.Dxbc { bytes: ok_bc.clone() })
+        }
+        assert (try GraphicsPipeline.create(dev, comp, g_dxil)) is .Err(.NotImplemented { .. })
+        let t_dxil = GraphicsPipelineDesc {
+            vs: .Dxil { bytes: fake_dxil.clone() }
+            hs: .Some(.Dxbc { bytes: gt_hs_quad()? })
+            ds: .Some(.Dxbc { bytes: gt_ds_quad()? })
+            topology_type: d3d12_types.TOPO_TYPE_PATCH
+        }
+        assert (try GraphicsPipeline.create(dev, comp, t_dxil)) is .Err(.NotImplemented { .. })
+        let g_dxil_gs = GraphicsPipelineDesc {
+            vs: .Dxbc { bytes: vs_bc.clone() }
+            gs: .Some(.Dxil { bytes: fake_dxil })
+        }
+        assert (try GraphicsPipeline.create(dev, comp, g_dxil_gs)) is .Err(.NotImplemented { .. })
+
+        // Stream output remains honest NotImplemented even with valid DXBC VS+GS.
+        let g_so = GraphicsPipelineDesc {
+            vs: .Dxbc { bytes: vs_bc }
+            gs: .Some(.Dxbc { bytes: ok_bc })
+            has_stream_output: true
+        }
+        assert (try GraphicsPipeline.create(dev, comp, g_so)) is .Err(.NotImplemented { .. })
+    }
+}
+
+test "live metal4 compiles dxbc gs and hs ds pipelines and clones cleanly" {
+    provide { port_metal4.Metal4Ffi } {
+        let dev = open_metal_device()?
+        defer port_metal4.release(dev.handle())
+        let comp = try { port_metal4.Compiler.new(dev)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(comp.handle())
+
+        let vs_bc = gt_vs_no_svpos()?
+        let gs_bc = gt_gs_tri(3u32, false)?
+        let ps_bc = gt_ps_green()?
+        let gs_pso = GraphicsPipeline.create(dev, comp, GraphicsPipelineDesc {
+            vs: .Dxbc { bytes: vs_bc.clone() }
+            gs: .Some(.Dxbc { bytes: gs_bc.clone() })
+            ps: .Some(.Dxbc { bytes: ps_bc.clone() })
+            input_elements: [gt_pos_input_elem()]
+            rtv_formats: [28u32]
+            topology_type: d3d12_types.TOPO_TYPE_TRIANGLE
+            label: "test-gs-pso"
+        })?
+        assert gs_pso.is_emulated()
+        assert gs_pso.gs_draw_info() is .Some(gi) && gi.input_primitive == 3u32 && gi.instance_count == 1u32
+        assert gs_pso.tess_draw_info().is_none()
+        let gs_clone = gs_pso.clone_retained()
+        gs_clone.close()
+        gs_pso.close()
+
+        let hs_bc = gt_hs_quad()?
+        let ds_bc = gt_ds_quad()?
+        let tess_pso = GraphicsPipeline.create(dev, comp, GraphicsPipelineDesc {
+            vs: .Dxbc { bytes: vs_bc.clone() }
+            hs: .Some(.Dxbc { bytes: hs_bc })
+            ds: .Some(.Dxbc { bytes: ds_bc })
+            ps: .Some(.Dxbc { bytes: ps_bc })
+            input_elements: [gt_pos_input_elem()]
+            rtv_formats: [28u32]
+            topology_type: d3d12_types.TOPO_TYPE_PATCH
+            label: "test-tess-pso"
+        })?
+        assert tess_pso.is_emulated()
+        assert tess_pso.gs_draw_info().is_none()
+        assert tess_pso.tess_draw_info() is .Some(ti) && ti.input_control_point_count == 4u32 && ti.output_primitive == 3u32 && !ti.has_gs
+        let tess_clone = tess_pso.clone_retained()
+        tess_clone.close()
+        tess_pso.close()
+
+        // GS topology_type mismatch (POINT vs triangle GS) fails InvalidArgument.
+        let bad_topo = GraphicsPipelineDesc {
+            vs: .Dxbc { bytes: vs_bc }
+            gs: .Some(.Dxbc { bytes: gs_bc })
+            input_elements: [gt_pos_input_elem()]
+            topology_type: d3d12_types.TOPO_TYPE_POINT
+        }
+        assert (try GraphicsPipeline.create(dev, comp, bad_topo)) is .Err(.InvalidArgument { .. })
+    }
+}

@@ -1,0 +1,443 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live Metal 4 `drawMeshThreadgroups` dispatch for emulated geometry-shader
+/// (`VS+GS[+PS]`) and tessellation (`VS+HS+DS[+GS][+PS]`) graphics pipelines.
+///
+/// Mirrors `crates/d3d12-metal/src/metal/cmdlist/draw/geometry.rs` and
+/// `draw_{geometry,tessellation}_emulated` in `draw.rs`.
+namespace d3d12_cmdlist
+
+priv const TESS_GROUPS_PER_OBJECT: u32 = 1024u32
+priv const TESS_MAX_PRIMITIVES: u32 = 8192u32
+
+priv fn div_ceil_u32(n: u32, d: u32) -> u32 {
+    if n == 0u32 || d == 0u32 {
+        return 0u32
+    }
+    ((n.to_u64() + d.to_u64() - 1u64) / d.to_u64()).to_u32()
+}
+
+priv fn has_emulated_graphics_pso(
+    psos: d3d12_pipeline.PipelineStore,
+    active: PsoId,
+) -> bool {
+    let .Graphics(pso_id) = active else { return false }
+    psos.with_graphics_pso(pso_id) { p => p.is_emulated() } ?? false
+}
+
+priv fn pack_emulated_vertex_inputs(
+    psos: d3d12_pipeline.PipelineStore,
+    pso_id: d3d12_pipeline.GraphicsPsoId,
+    vbs: [VertexBufferView],
+) -> [u8; 1008] fails { CmdError } {
+    let buf: [u8; 1008] = [0u8; 1008]
+    let n = std.num.min(vbs.len(), 31u64)
+    for i in 0u64..n {
+        let vb = vbs[i]
+        let rec = dxbc_core.RuntimeVertexBuffer {
+            addr: vb.buffer_location
+            length: vb.size_in_bytes
+            stride: vb.stride_in_bytes
+        }.to_bytes()
+        let off = i * 16u64
+        let _ = std.slice.copy_bytes(mut buf[off..off + 16u64], rec)
+    }
+    let copied = psos.with_graphics_pso(pso_id) { p =>
+        p.copy_vertex_fetch(mut buf, 31u64 * 16u64)
+    } ?? false
+    if !copied {
+        fail .InvalidCall { message: "emulated graphics PSO missing VertexFetch layout" }
+    }
+    buf
+}
+
+priv fn native_raster_limits(cl: GraphicsCommandList) -> u32 fails { CmdError } {
+    let layers: u32 = for i in 0u64..cl.state.rtvs.len() {
+        let tv = cl.state.rtvs[i]
+        if !tv.is_null() {
+            break std.num.max(tv.slices, 1u32)
+        }
+    } else {
+        if cl.state.dsv is .Some(dv) && !dv.is_null() {
+            std.num.max(dv.slices, 1u32)
+        } else {
+            1u32
+        }
+    }
+    if layers > std.u16.MAX.to_u32() {
+        fail .InvalidCall { message: "too many native render target layers ($layers)" }
+    }
+    let views = cl.state.viewports.len()
+    if views > std.u16.MAX.to_u64() {
+        fail .InvalidCall { message: "too many bound viewports ($views)" }
+    }
+    layers | (views.to_u32() << 16u32)
+}
+
+priv fn alloc_scratch_gpu_va(
+    mut scratch: ScratchState,
+    mut cl: GraphicsCommandList,
+    need_bytes: u64,
+    align_req: u64,
+) -> u64 needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let (buf, off) = alloc_cmd_scratch(mut scratch, mut cl, need_bytes, align_req)?
+    let gpu_base = if cl.enc.cur_upload_gpu_va != 0u64 {
+        cl.enc.cur_upload_gpu_va
+    } else {
+        buf.gpu_address()
+    }
+    checked_add_u64(gpu_base, off, "scratch tile GPU address")?
+}
+
+priv fn apply_emulated_render_state(
+    mut scratch: ScratchState,
+    dev: d3d12_resources.D3d12Device,
+    mut cl: GraphicsCommandList,
+    snap: GfxPsoSnapshot,
+    params_va: u64,
+    info_va: u64,
+    vbs_va: u64,
+) -> Option<port_metal4.RenderEncoder> needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let re = ensure_render_encoder(dev, mut cl, snap.sample_count)?
+    let pass_w = cl.enc.pass_width
+    let pass_h = cl.enc.pass_height
+    let dirty = cl.state.dirty
+
+    if (dirty & DIRTY_GFX_SCISSORS) != 0u32 {
+        let sn = cl.state.scissors.len()
+        if sn == 0u64 {
+            cl.enc.cached_scissors_empty = false
+        } else {
+            let clamped: [port_metal4.ScissorRect; 16] = [port_metal4.ScissorRect { x: 0u32, y: 0u32, w: 0u32, h: 0u32 }; 16]
+            let any_non_empty = false
+            for i in 0u64..sn {
+                let sr = clamp_scissor(cl.state.scissors[i], pass_w, pass_h)
+                if sr.w > 0u32 && sr.h > 0u32 {
+                    any_non_empty = true
+                }
+                clamped[i] = sr
+            }
+            cl.enc.cached_scissors_empty = !any_non_empty
+            if any_non_empty {
+                try { re.set_scissors(clamped[0u64..sn])? } catch { e => fail err_from_metal(e) }
+            }
+        }
+        cl.state.dirty &= std.u32.MAX ^ DIRTY_GFX_SCISSORS
+    }
+    if cl.enc.cached_scissors_empty {
+        return .None
+    }
+
+    let tbl = cl.gfx_arg_table
+    if (dirty & DIRTY_GFX_HEAPS) != 0u32 || !cl.enc.mesh_arg_table_bound {
+        d3d12_pipeline.bind_descriptor_heaps(tbl, cl.state.cbv_srv_uav_heap_va, cl.state.sampler_heap_va)
+    }
+    if cl.state.graphics_root.slot_plan.is_some()
+        && (cl.state.graphics_root.dirty || cl.state.graphics_root_va == 0u64)
+    {
+        let va = upload_graphics_root_args(mut scratch, mut cl)?
+        cl.state.graphics_root_va = va
+        d3d12_pipeline.bind_argument_buffer(tbl, va)
+    } else if cl.state.graphics_root_va != 0u64 && ((dirty & DIRTY_GFX_ROOT) != 0u32 || !cl.enc.mesh_arg_table_bound) {
+        d3d12_pipeline.bind_argument_buffer(tbl, cl.state.graphics_root_va)
+    }
+    tbl.set_address(params_va, dxbc_core.ARGUMENT_BUFFER_DRAW_ARGUMENTS_BIND_POINT.to_u32())
+    tbl.set_address(info_va, dxbc_core.ARGUMENT_BUFFER_UNIFORMS_BIND_POINT.to_u32())
+    tbl.set_address(vbs_va, dxbc_core.VERTEX_BUFFER_BIND_POINT.to_u32())
+    let stages = port_metal4.RENDER_STAGE_OBJECT
+        | port_metal4.RENDER_STAGE_MESH
+        | port_metal4.RENDER_STAGE_FRAGMENT
+    re.set_arg_table(tbl, stages)
+
+    if (dirty & DIRTY_GFX_PSO) != 0u32 {
+        re.set_pso(snap.pso)
+        retain_aux_once(mut cl, snap.pso.handle())
+        if !snap.dss.is_null() {
+            re.set_depth_stencil(snap.dss)
+            retain_aux_once(mut cl, snap.dss.handle())
+        }
+    }
+    if (dirty & DIRTY_GFX_RASTER) != 0u32 {
+        snap.raster.apply(re)
+    }
+    if (dirty & DIRTY_GFX_VIEWPORTS) != 0u32 && !cl.state.viewports.is_empty() {
+        let vn = cl.state.viewports.len()
+        let vps: [port_metal4.Viewport; 16] = [port_metal4.Viewport {
+            x: 0.0, y: 0.0, w: 0.0, h: 0.0, znear: 0.0, zfar: 1.0,
+        }; 16]
+        for i in 0u64..vn {
+            let v = cl.state.viewports[i]
+            vps[i] = port_metal4.Viewport {
+                x: v.x.to_f64()
+                y: v.y.to_f64()
+                w: v.w.to_f64()
+                h: v.h.to_f64()
+                znear: v.min_depth.to_f64()
+                zfar: v.max_depth.to_f64()
+            }
+        }
+        try { re.set_viewports(vps[0u64..vn])? } catch { e => fail err_from_metal(e) }
+    }
+    if (dirty & DIRTY_GFX_BLEND_FACTOR) != 0u32 {
+        let bf = cl.state.blend_factor
+        re.set_blend_color(bf[0], bf[1], bf[2], bf[3])
+    }
+    if (dirty & DIRTY_GFX_STENCIL_REF) != 0u32 {
+        if cl.state.separate_stencil_ref {
+            re.set_stencil_ref_sep(cl.state.stencil_ref, cl.state.back_stencil_ref)
+        } else {
+            re.set_stencil_ref(cl.state.stencil_ref)
+        }
+    }
+    if cl.state.depth_bounds_set && (dirty & DIRTY_GFX_DEPTH_BOUNDS) != 0u32 {
+        re.set_depth_bounds(cl.state.depth_bounds_min, cl.state.depth_bounds_max)
+    }
+    // Slot 6 overlaps IA vertex buffer slot 0; mark VB 0 dirty so subsequent
+    // regular VS+PS draws restore it cleanly.
+    cl.state.dirty = (cl.state.dirty & (std.u32.MAX ^ DIRTY_GFX_ALL)) | DIRTY_GFX_VBS
+    cl.enc.dirty_vb_mask |= 1u16
+    cl.enc.gfx_arg_table_bound = false
+    cl.enc.mesh_arg_table_bound = true
+    .Some(re)
+}
+
+priv fn pack_draw_params_bytes(
+    indexed: bool,
+    count: u32,
+    instances: u32,
+    start_or_first: u32,
+    base_vertex: i32,
+    start_instance: u32,
+) -> [u8; 20] {
+    let params = if indexed {
+        dxbc_core.RuntimeDrawParams.DrawIndexed(dxbc_core.RuntimeDrawIndexedArgument {
+            index_count_per_instance: count
+            instance_count: instances
+            start_index_location: start_or_first
+            base_vertex_location: base_vertex
+            start_instance_location: start_instance
+        })
+    } else {
+        dxbc_core.RuntimeDrawParams.Draw(dxbc_core.RuntimeDrawArgument {
+            vertex_count_per_instance: count
+            instance_count: instances
+            start_vertex_location: start_or_first
+            start_instance_location: start_instance
+        })
+    }
+    params.to_bytes()
+}
+
+priv fn draw_geometry_emulated(
+    mut scratch: ScratchState,
+    dev: d3d12_resources.D3d12Device,
+    psos: d3d12_pipeline.PipelineStore,
+    mut cl: GraphicsCommandList,
+    pso_id: d3d12_pipeline.GraphicsPsoId,
+    snap: GfxPsoSnapshot,
+    emu: d3d12_pipeline.GsDrawInfo,
+    indexed: Option<(u16, u64, u32)>,
+    count: u32,
+    instances: u32,
+    draw_params: [u8; 20],
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let topo = cl.state.topology
+    let prim_topo: u8 = if topo == d3d12_types.TOPO_TRIANGLESTRIP_ADJ {
+        8u8
+    } else {
+        let .Some(t) = d3d12_types.ir_primitive_type(topo) else {
+            fail .InvalidCall { message: "unsupported geometry-shader topology $topo" }
+        }
+        t
+    }
+    let (vertices, expected_prim): (u32, u32) = match prim_topo {
+        0u8 => (1u32, 1u32)
+        1u8 | 2u8 => (2u32, 2u32)
+        3u8 | 4u8 => (3u32, 3u32)
+        5u8 | 7u8 => (4u32, 6u32)
+        6u8 | 8u8 => (6u32, 7u32)
+        _ => fail .InvalidCall { message: "invalid geometry runtime primitive $prim_topo" }
+    }
+    if emu.input_primitive != expected_prim || topo >= d3d12_types.TOPO_PATCHLIST_1 {
+        fail .InvalidCall {
+            message: "geometry input primitive ${emu.input_primitive} conflicts with draw topology $topo"
+        }
+    }
+    let (index_type, index_buffer, index_bytes): (u16, u64, u32) = match indexed {
+        .Some((ir_idx, va, sz)) => (ir_idx, va, sz)
+        .None => (dxbc_core.NON_INDEXED_DRAW, 0u64, 0u32)
+    }
+    let cut: u32 = match (index_type, snap.strip_cut_value) {
+        (0u16, _) | (_, 0u32) => 0u32
+        (1u16, 1u32) => 0xFFFFu32
+        (2u16, 2u32) => std.u32.MAX
+        _ => fail .InvalidCall { message: "native geometry requires IBStripCutValue to match index width" }
+    }
+    let complete = d3d12_types.primitive_count(topo, count).to_u32()
+    let groups = if cut != 0u32 && complete != 0u32 { count } else { complete }
+    if groups == 0u32 {
+        return
+    }
+    let limits = native_raster_limits(cl)?
+    let rt_info = dxbc_core.RuntimeDrawInfo {
+        index_type
+        primitive_topology: prim_topo
+        threads_per_patch: vertices.to_u8()
+        gs_instance_count: std.num.max(emu.instance_count, 1u32).to_u16()
+        input_control_points_per_patch: vertices.to_u16()
+        index_buffer
+    }.to_bytes()
+    let info_bytes: [u8; 40] = [0u8; 40]
+    let _ = std.slice.copy_bytes(mut info_bytes[0u64..24u64], rt_info)
+    std.bytes.store_u32_le_slice(mut info_bytes, 4u64, index_bytes)
+    std.bytes.store_u32_le_slice(mut info_bytes, 12u64, limits)
+
+    let prepare_va: Option<u64> = if cut != 0u32 {
+        let width: u32 = if index_type == 1u16 { 2u32 } else { 4u32 }
+        let limit = std.num.min(count, index_bytes / width)
+        let tiles = div_ceil_u32(limit, d3d12_pipeline.GS_ASSEMBLY_THREADS)
+        let map_va = alloc_scratch_gpu_va(mut scratch, mut cl, (tiles.to_u64() + 1u64) * 16u64, 16u64)?
+        std.bytes.store_u64_le_slice(mut info_bytes, 24u64, map_va)
+        std.bytes.store_u32_le_slice(mut info_bytes, 32u64, cut)
+        std.bytes.store_u32_le_slice(mut info_bytes, 36u64, 1u32)
+        let pva = alloc_cmd_upload(mut scratch, mut cl, info_bytes, 16u64)?
+        std.bytes.store_u32_le_slice(mut info_bytes, 36u64, 0u32)
+        .Some(pva)
+    } else {
+        .None
+    }
+    let params_va = alloc_cmd_upload(mut scratch, mut cl, draw_params, 16u64)?
+    let info_va = alloc_cmd_upload(mut scratch, mut cl, info_bytes, 16u64)?
+    let vbs_raw = pack_emulated_vertex_inputs(psos, pso_id, cl.state.vertex_buffers.view_of())?
+    let vbs_va = alloc_cmd_upload(mut scratch, mut cl, vbs_raw, 16u64)?
+
+    let first_info_va = prepare_va ?? info_va
+    let .Some(re) = apply_emulated_render_state(mut scratch, dev, mut cl, snap, params_va, first_info_va, vbs_va)? else {
+        return
+    }
+    let one = port_metal4.Size3 { x: 1u32, y: 1u32, z: 1u32 }
+    if prepare_va.is_some() {
+        let prep_tg = port_metal4.Size3 { x: d3d12_pipeline.GS_ASSEMBLY_THREADS, y: 1u32, z: 1u32 }
+        try { re.draw_mesh_threadgroups(one, prep_tg, one)? } catch { e => fail err_from_metal(e) }
+        port_metal4.encoder_barrier_after_encoder_stages(
+            re.handle(), port_metal4.STAGE_OBJECT, port_metal4.STAGE_OBJECT, port_metal4.VISIBILITY_DEVICE,
+        )
+        cl.gfx_arg_table.set_address(info_va, dxbc_core.ARGUMENT_BUFFER_UNIFORMS_BIND_POINT.to_u32())
+        re.set_arg_table(
+            cl.gfx_arg_table,
+            port_metal4.RENDER_STAGE_OBJECT | port_metal4.RENDER_STAGE_MESH | port_metal4.RENDER_STAGE_FRAGMENT,
+        )
+    }
+    let grid = port_metal4.Size3 { x: groups, y: instances, z: 1u32 }
+    try { re.draw_mesh_threadgroups(grid, one, one)? } catch { e => fail err_from_metal(e) }
+    cl.enc.enc_written_stages |= STAGE_MASK_RENDER
+    cl.enc.has_unreplayable_ext = true
+}
+
+priv fn draw_tessellation_emulated(
+    mut scratch: ScratchState,
+    dev: d3d12_resources.D3d12Device,
+    psos: d3d12_pipeline.PipelineStore,
+    mut cl: GraphicsCommandList,
+    pso_id: d3d12_pipeline.GraphicsPsoId,
+    snap: GfxPsoSnapshot,
+    emu: d3d12_pipeline.TessDrawInfo,
+    indexed: Option<(u16, u64, u32)>,
+    count: u32,
+    instances: u32,
+    draw_params: [u8; 20],
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let topo = cl.state.topology
+    let .Some(tp) = d3d12_types.topology(topo) else {
+        fail .InvalidCall { message: "invalid primitive topology $topo" }
+    }
+    let input_cps = std.num.max(emu.input_control_point_count, 1u32)
+    if tp.patch_control_points != input_cps {
+        fail .InvalidCall {
+            message: "tessellation draw has ${tp.patch_control_points} control points per patch, hull requires $input_cps"
+        }
+    }
+    let .Some(ir_prim) = d3d12_types.ir_primitive_type(topo) else {
+        fail .InvalidCall { message: "unsupported tessellation topology $topo" }
+    }
+    let obj_tg_count_x = count / input_cps
+    if obj_tg_count_x == 0u32 {
+        return
+    }
+    let threads_per_patch = std.num.max(emu.max_object_threads_per_patch, 1u32)
+    let patches_per_tg = std.num.max(emu.max_patches_per_object_tg, 1u32)
+    let mesh_tg_size = if emu.has_gs { 1u32 } else { std.num.max(emu.max_input_prims_per_mesh_tg, 1u32) }
+    let mesh_overlap: u16 = match emu.output_primitive {
+        1u32 => 0u16
+        2u32 => 1u16
+        _ => 2u16
+    }
+    let (index_type, index_buffer, index_bytes): (u16, u64, u32) = match indexed {
+        .Some((ir_idx, va, sz)) => (ir_idx, va, sz)
+        .None => (dxbc_core.NON_INDEXED_DRAW, 0u64, 0u32)
+    }
+    let limits = native_raster_limits(cl)?
+    let rt_info = dxbc_core.RuntimeDrawInfo {
+        index_type
+        primitive_topology: ir_prim
+        threads_per_patch: threads_per_patch.to_u8()
+        max_input_primitives_per_mesh_threadgroup: mesh_tg_size.to_u16()
+        object_threadgroup_vertex_stride: (patches_per_tg * input_cps).to_u16()
+        mesh_threadgroup_primitive_stride: std.u32.saturating_sub(mesh_tg_size, mesh_overlap.to_u32()).to_u16()
+        gs_instance_count: if emu.has_gs { std.num.max(emu.gs_instance_count, 1u32).to_u16() } else { 0u16 }
+        patches_per_object_threadgroup: patches_per_tg.to_u16()
+        input_control_points_per_patch: input_cps.to_u16()
+        index_buffer
+    }.to_bytes()
+    let info_bytes: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut info_bytes[0u64..24u64], rt_info)
+    std.bytes.store_u32_le_slice(mut info_bytes, 24u64, index_bytes)
+    std.bytes.store_u32_le_slice(mut info_bytes, 28u64, limits)
+
+    let params_va = alloc_cmd_upload(mut scratch, mut cl, draw_params, 16u64)?
+    let info_va = alloc_cmd_upload(mut scratch, mut cl, info_bytes, 16u64)?
+    let vbs_raw = pack_emulated_vertex_inputs(psos, pso_id, cl.state.vertex_buffers.view_of())?
+    let vbs_va = alloc_cmd_upload(mut scratch, mut cl, vbs_raw, 16u64)?
+
+    let .Some(re) = apply_emulated_render_state(mut scratch, dev, mut cl, snap, params_va, info_va, vbs_va)? else {
+        return
+    }
+    let grid = if emu.has_gs {
+        let batches = div_ceil_u32(TESS_MAX_PRIMITIVES * std.num.max(emu.gs_instance_count, 1u32), TESS_GROUPS_PER_OBJECT)
+        port_metal4.Size3 { x: batches, y: obj_tg_count_x, z: instances }
+    } else {
+        port_metal4.Size3 { x: obj_tg_count_x, y: instances, z: 1u32 }
+    }
+    let obj_tg = port_metal4.Size3 { x: threads_per_patch * patches_per_tg, y: 1u32, z: 1u32 }
+    let mesh_tg = port_metal4.Size3 { x: mesh_tg_size, y: 1u32, z: 1u32 }
+    try { re.draw_mesh_threadgroups(grid, obj_tg, mesh_tg)? } catch { e => fail err_from_metal(e) }
+    cl.enc.enc_written_stages |= STAGE_MASK_RENDER
+    cl.enc.has_unreplayable_ext = true
+}
+
+priv fn draw_emulated_graphics(
+    mut scratch: ScratchState,
+    dev: d3d12_resources.D3d12Device,
+    psos: d3d12_pipeline.PipelineStore,
+    mut cl: GraphicsCommandList,
+    indexed: Option<(u16, u64, u32)>,
+    count: u32,
+    instances: u32,
+    start_or_first: u32,
+    base_vertex: i32,
+    start_instance: u32,
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let .Graphics(pso_id) = cl.state.active_pso else {
+        fail .InvalidCall { message: "no graphics pipeline state bound" }
+    }
+    let snap = fetch_gfx_pso_snapshot(psos, pso_id)?
+    let draw_params = pack_draw_params_bytes(indexed.is_some(), count, instances, start_or_first, base_vertex, start_instance)
+    if snap.tess_emu is .Some(t) {
+        draw_tessellation_emulated(mut scratch, dev, psos, mut cl, pso_id, snap, t, indexed, count, instances, draw_params)?
+        return
+    }
+    if snap.gs_emu is .Some(g) {
+        draw_geometry_emulated(mut scratch, dev, psos, mut cl, pso_id, snap, g, indexed, count, instances, draw_params)?
+        return
+    }
+    fail .InvalidCall { message: "active graphics PSO is not emulated" }
+}

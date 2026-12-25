@@ -1,0 +1,395 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live Metal 4 GPU readback tests for emulated GS (`VS+GS+PS`) and
+/// tessellation (`VS+HS+DS+PS`) draws in `d3d12_cmdlist`.
+namespace d3d12_cmdlist
+
+priv fn gt_push(mut b: Vec<u32>, op_flags: u32, args: [u32]) {
+    b.push(op_flags | ((args.len() + 1u64).to_u32() << 24u32))
+    for i in 0u64..args.len() { b.push(args[i]) }
+}
+
+priv fn gt_build_pcsg(
+    profile: u32,
+    inputs: [DxbcSigRow],
+    outputs: [DxbcSigRow],
+    patch: [DxbcSigRow],
+    body: [u32],
+) -> Vec<u8> fails { CmdError } {
+    let b = dxbc_core.ContainerBuilder.new()
+    try {
+        b.push(dxbc_core.FOURCC_ISGN, build_dxbc_sig(inputs))?
+        b.push(dxbc_core.FOURCC_OSGN, build_dxbc_sig(outputs))?
+        b.push(dxbc_core.FOURCC_PCSG, build_dxbc_sig(patch))?
+        b.push(dxbc_core.FOURCC_SHEX, build_dxbc_shex(profile, body))?
+        b.finish()?
+    } catch { e => fail .Failed { message: e.message() } }
+}
+
+priv fn gt_row(name: str, sys: u32, reg: u32, mask: u8, rw: u8) -> DxbcSigRow {
+    DxbcSigRow { name: name.clone(), idx: 0u32, sys, ty: 3u32, reg, mask, rw }
+}
+
+priv fn gt_vs_pos() -> Vec<u8> fails { CmdError } {
+    let b: Vec<u32> = []
+    gt_push(mut b, 95u32, [0x0010_10F2u32, 0u32])
+    gt_push(mut b, 101u32, [0x0010_20F2u32, 0u32])
+    gt_push(mut b, 54u32, [0x0010_20F2u32, 0u32, 0x0010_1E46u32, 0u32])
+    gt_push(mut b, 62u32, [])
+    build_dxbc_container(0x0001_0050u32, [gt_row("POSITION", 0u32, 0u32, 15u8, 15u8)], [gt_row("POSITION", 0u32, 0u32, 15u8, 0u8)], b.view_of())?
+}
+
+priv fn gt_ps_const(r: f32, g: f32, bl: f32, a: f32) -> Vec<u8> fails { CmdError } {
+    let b: Vec<u32> = []
+    gt_push(mut b, 101u32, [0x0010_20F2u32, 0u32])
+    gt_push(mut b, 54u32, [
+        0x0010_20F2u32, 0u32, 0x0000_4002u32,
+        std.f32.to_bits(r), std.f32.to_bits(g), std.f32.to_bits(bl), std.f32.to_bits(a),
+    ])
+    gt_push(mut b, 62u32, [])
+    build_dxbc_container(0x0000_0050u32, [], [gt_row("SV_Target", 0u32, 0u32, 15u8, 0u8)], b.view_of())?
+}
+
+/// SM 5.0 PS copying flat `COLOR0` (`v0`) to `SV_Target0`.
+priv fn gt_ps_flat_color() -> Vec<u8> fails { CmdError } {
+    let b: Vec<u32> = []
+    gt_push(mut b, 98u32 | (1u32 << 11u32), [0x0010_10F2u32, 0u32])
+    gt_push(mut b, 101u32, [0x0010_20F2u32, 0u32])
+    gt_push(mut b, 54u32, [0x0010_20F2u32, 0u32, 0x0010_1E46u32, 0u32])
+    gt_push(mut b, 62u32, [])
+    build_dxbc_container(
+        0x0000_0050u32,
+        [gt_row("COLOR", 0u32, 0u32, 15u8, 15u8)],
+        [gt_row("SV_Target", 0u32, 0u32, 15u8, 0u8)],
+        b.view_of(),
+    )?
+}
+
+/// SM 5.0 GS: expands 1 point (`v[0][0]`) into a fullscreen CW triangle with `COLOR0` = `(0, 1, 0, 1)`.
+priv fn gt_gs_point_expand() -> Vec<u8> fails { CmdError } {
+    let b: Vec<u32> = []
+    gt_push(mut b, 93u32 | (1u32 << 11u32), [])
+    gt_push(mut b, 92u32 | (5u32 << 11u32), [])
+    gt_push(mut b, 95u32, [0x0020_10F2u32, 1u32, 0u32])
+    gt_push(mut b, 103u32, [0x0010_20F2u32, 0u32, 1u32])
+    gt_push(mut b, 101u32, [0x0010_20F2u32, 1u32])
+    gt_push(mut b, 94u32, [3u32])
+    let offs: [(f32, f32); 3] = [(-1.0f32, -1.0f32), (-1.0f32, 3.0f32), (3.0f32, -1.0f32)]
+    for i in 0u64..3u64 {
+        let (dx, dy) = offs[i]
+        gt_push(mut b, 0u32, [
+            0x0010_20F2u32, 0u32, 0x0020_1E46u32, 0u32, 0u32,
+            0x0000_4002u32, std.f32.to_bits(dx), std.f32.to_bits(dy), 0u32, 0u32,
+        ])
+        gt_push(mut b, 54u32, [0x0010_20F2u32, 1u32, 0x0000_4002u32, 0u32, 0x3F80_0000u32, 0u32, 0x3F80_0000u32])
+        gt_push(mut b, 19u32, [])
+    }
+    gt_push(mut b, 9u32, [])
+    gt_push(mut b, 62u32, [])
+    build_dxbc_container(
+        0x0002_0050u32,
+        [gt_row("POSITION", 0u32, 0u32, 15u8, 15u8)],
+        [gt_row("SV_Position", 1u32, 0u32, 15u8, 0u8), gt_row("COLOR", 0u32, 1u32, 15u8, 0u8)],
+        b.view_of(),
+    )?
+}
+
+/// SM 5.0 GS: `triangleadj` (`v[0], v[2], v[4]` -> `SV_Position`, adjacency vertex `v[1]` -> `COLOR0`).
+priv fn gt_gs_tri_adj() -> Vec<u8> fails { CmdError } {
+    let b: Vec<u32> = []
+    gt_push(mut b, 93u32 | (7u32 << 11u32), [])
+    gt_push(mut b, 92u32 | (5u32 << 11u32), [])
+    gt_push(mut b, 95u32, [0x0020_10F2u32, 6u32, 0u32])
+    gt_push(mut b, 103u32, [0x0010_20F2u32, 0u32, 1u32])
+    gt_push(mut b, 101u32, [0x0010_20F2u32, 1u32])
+    gt_push(mut b, 94u32, [3u32])
+    let idxs: [u32; 3] = [0u32, 2u32, 4u32]
+    for i in 0u64..3u64 {
+        gt_push(mut b, 54u32, [0x0010_20F2u32, 0u32, 0x0020_1E46u32, idxs[i], 0u32])
+        gt_push(mut b, 54u32, [0x0010_20F2u32, 1u32, 0x0020_1E46u32, 1u32, 0u32])
+        gt_push(mut b, 19u32, [])
+    }
+    gt_push(mut b, 9u32, [])
+    gt_push(mut b, 62u32, [])
+    build_dxbc_container(
+        0x0002_0050u32,
+        [gt_row("POSITION", 0u32, 0u32, 15u8, 15u8)],
+        [gt_row("SV_Position", 1u32, 0u32, 15u8, 0u8), gt_row("COLOR", 0u32, 1u32, 15u8, 0u8)],
+        b.view_of(),
+    )?
+}
+
+/// SM 5.0 GS: triangle passthrough (`v[0..3][0]` -> `SV_Position`).
+priv fn gt_gs_tri_passthru() -> Vec<u8> fails { CmdError } {
+    let b: Vec<u32> = []
+    gt_push(mut b, 93u32 | (3u32 << 11u32), [])
+    gt_push(mut b, 92u32 | (5u32 << 11u32), [])
+    gt_push(mut b, 95u32, [0x0020_10F2u32, 3u32, 0u32])
+    gt_push(mut b, 103u32, [0x0010_20F2u32, 0u32, 1u32])
+    gt_push(mut b, 94u32, [3u32])
+    for i in 0u32..3u32 {
+        gt_push(mut b, 54u32, [0x0010_20F2u32, 0u32, 0x0020_1E46u32, i, 0u32])
+        gt_push(mut b, 19u32, [])
+    }
+    gt_push(mut b, 9u32, [])
+    gt_push(mut b, 62u32, [])
+    build_dxbc_container(
+        0x0002_0050u32,
+        [gt_row("POSITION", 0u32, 0u32, 15u8, 15u8)],
+        [gt_row("SV_Position", 1u32, 0u32, 15u8, 0u8)],
+        b.view_of(),
+    )?
+}
+
+priv fn gt_hs_quad_bc() -> Vec<u8> fails { CmdError } {
+    let pcsg: [DxbcSigRow; 6] = [
+        DxbcSigRow { name: "SV_TessFactor", idx: 0u32, sys: 11u32, ty: 3u32, reg: 0u32, mask: 1u8, rw: 0u8 },
+        DxbcSigRow { name: "SV_TessFactor", idx: 1u32, sys: 11u32, ty: 3u32, reg: 1u32, mask: 1u8, rw: 0u8 },
+        DxbcSigRow { name: "SV_TessFactor", idx: 2u32, sys: 11u32, ty: 3u32, reg: 2u32, mask: 1u8, rw: 0u8 },
+        DxbcSigRow { name: "SV_TessFactor", idx: 3u32, sys: 11u32, ty: 3u32, reg: 3u32, mask: 1u8, rw: 0u8 },
+        DxbcSigRow { name: "SV_InsideTessFactor", idx: 0u32, sys: 12u32, ty: 3u32, reg: 4u32, mask: 1u8, rw: 0u8 },
+        DxbcSigRow { name: "SV_InsideTessFactor", idx: 1u32, sys: 12u32, ty: 3u32, reg: 5u32, mask: 1u8, rw: 0u8 },
+    ]
+    gt_build_pcsg(
+        0x0003_0050u32,
+        [gt_row("POSITION", 0u32, 0u32, 15u8, 15u8)],
+        [gt_row("POSITION", 0u32, 0u32, 15u8, 0u8)],
+        pcsg,
+        [
+            0x0100_0071u32, 0x0100_2093u32, 0x0100_2094u32, 0x0100_1895u32, 0x0100_0896u32, 0x0100_1897u32,
+            0x0200_0098u32, 0x4080_0000u32,
+            0x0100_0073u32, 0x0200_0099u32, 4u32, 0x0200_005Fu32, 0x0001_7001u32,
+            0x0400_0067u32, 0x0010_2012u32, 0u32, 11u32,
+            0x0400_0067u32, 0x0010_2012u32, 1u32, 11u32,
+            0x0400_0067u32, 0x0010_2012u32, 2u32, 11u32,
+            0x0400_0067u32, 0x0010_2012u32, 3u32, 11u32,
+            0x0400_005Bu32, 0x0010_2012u32, 0u32, 4u32,
+            0x0500_0036u32, 0x0090_2012u32, 0x0001_7001u32, 0x0000_4001u32, 0x4000_0000u32,
+            0x0100_003Eu32,
+            0x0100_0074u32, 0x0300_005Fu32, 0x0011_B012u32, 0u32,
+            0x0400_0067u32, 0x0010_2012u32, 4u32, 12u32,
+            0x0400_0067u32, 0x0010_2012u32, 5u32, 12u32,
+            0x0500_0036u32, 0x0010_2012u32, 4u32, 0x0011_B00Au32, 0u32,
+            0x0500_0036u32, 0x0010_2012u32, 5u32, 0x0011_B00Au32, 0u32,
+            0x0100_003Eu32,
+        ],
+    )?
+}
+
+priv fn gt_ds_quad_bc() -> Vec<u8> fails { CmdError } {
+    let b: Vec<u32> = []
+    b.push(0x0100_2093u32)
+    b.push(0x0100_1895u32)
+    gt_push(mut b, 95u32, [0x0001_C032u32])
+    gt_push(mut b, 95u32, [0x0021_90F2u32, 4u32, 0u32])
+    gt_push(mut b, 103u32, [0x0010_20F2u32, 0u32, 1u32])
+    gt_push(mut b, 50u32, [
+        0x0010_2032u32, 0u32,
+        0x0001_C046u32,
+        0x0000_4002u32, 0x4000_0000u32, 0xC000_0000u32, 0u32, 0u32,
+        0x0021_9E46u32, 0u32, 0u32,
+    ])
+    gt_push(mut b, 54u32, [0x0010_20C2u32, 0u32, 0x0000_4002u32, 0u32, 0u32, 0u32, 0x3F80_0000u32])
+    gt_push(mut b, 62u32, [])
+    gt_build_pcsg(
+        0x0004_0050u32,
+        [gt_row("POSITION", 0u32, 0u32, 15u8, 15u8)],
+        [gt_row("SV_Position", 1u32, 0u32, 15u8, 0u8)],
+        [DxbcSigRow { name: "SV_TessFactor", idx: 0u32, sys: 11u32, ty: 3u32, reg: 0u32, mask: 1u8, rw: 0u8 }],
+        b.view_of(),
+    )?
+}
+
+priv fn gt_pos_elem() -> shader_types.InputElement {
+    shader_types.InputElement {
+        semantic_name: "POSITION", semantic_index: 0u32, format: 2u32,
+        input_slot: 0u32, aligned_byte_offset: 0u32, input_slot_class: 0u32, instance_data_step_rate: 0u32,
+    }
+}
+
+test "live gpu gs point expand adjacency strip cut tessellation and vb0 restore" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let (dev, psos, rt) = g1_open()?
+        defer { rt.destroy(); psos.destroy(); dev.destroy() }
+
+        let vs_pos = gt_vs_pos()?
+        let vs_reg = test_dxbc_vs()?
+        let gs_pt_bc = gt_gs_point_expand()?
+        let gs_adj_bc = gt_gs_tri_adj()?
+        let gs_tri_bc = gt_gs_tri_passthru()?
+        let hs_bc = gt_hs_quad_bc()?
+        let ds_bc = gt_ds_quad_bc()?
+        let ps_flat = gt_ps_flat_color()?
+        let ps_blue = gt_ps_const(0.0f32, 0.0f32, 1.0f32, 1.0f32)?
+        let ps_red = gt_ps_const(1.0f32, 0.0f32, 0.0f32, 1.0f32)?
+        let ps_cyan = gt_ps_const(0.0f32, 1.0f32, 1.0f32, 1.0f32)?
+
+        let pso_pt = try {
+            psos.create_graphics_pso(d3d12_pipeline.GraphicsPipelineDesc {
+                vs: .Dxbc { bytes: vs_pos.clone() }
+                gs: .Some(.Dxbc { bytes: move gs_pt_bc })
+                ps: .Some(.Dxbc { bytes: ps_flat.clone() })
+                input_elements: [gt_pos_elem()]
+                rtv_formats: [28u32]
+                topology_type: d3d12_types.TOPO_TYPE_POINT
+                label: "gt-pt"
+            })?
+        } catch { e => fail CmdError.from_pipeline(e) }
+
+        let pso_adj = try {
+            psos.create_graphics_pso(d3d12_pipeline.GraphicsPipelineDesc {
+                vs: .Dxbc { bytes: vs_pos.clone() }
+                gs: .Some(.Dxbc { bytes: move gs_adj_bc })
+                ps: .Some(.Dxbc { bytes: ps_flat })
+                input_elements: [gt_pos_elem()]
+                rtv_formats: [28u32]
+                topology_type: d3d12_types.TOPO_TYPE_TRIANGLE
+                label: "gt-adj"
+            })?
+        } catch { e => fail CmdError.from_pipeline(e) }
+
+        let pso_cut = try {
+            psos.create_graphics_pso(d3d12_pipeline.GraphicsPipelineDesc {
+                vs: .Dxbc { bytes: vs_pos.clone() }
+                gs: .Some(.Dxbc { bytes: move gs_tri_bc })
+                ps: .Some(.Dxbc { bytes: ps_blue })
+                input_elements: [gt_pos_elem()]
+                rtv_formats: [28u32]
+                topology_type: d3d12_types.TOPO_TYPE_TRIANGLE
+                strip_cut_value: d3d12_types.STRIP_CUT_0XFFFF
+                label: "gt-cut"
+            })?
+        } catch { e => fail CmdError.from_pipeline(e) }
+
+        let pso_tess = try {
+            psos.create_graphics_pso(d3d12_pipeline.GraphicsPipelineDesc {
+                vs: .Dxbc { bytes: vs_pos }
+                hs: .Some(.Dxbc { bytes: move hs_bc })
+                ds: .Some(.Dxbc { bytes: move ds_bc })
+                ps: .Some(.Dxbc { bytes: ps_cyan })
+                input_elements: [gt_pos_elem()]
+                rtv_formats: [28u32]
+                topology_type: d3d12_types.TOPO_TYPE_PATCH
+                label: "gt-tess"
+            })?
+        } catch { e => fail CmdError.from_pipeline(e) }
+
+        let pso_reg = try {
+            psos.create_graphics_pso(d3d12_pipeline.GraphicsPipelineDesc {
+                vs: .Dxbc { bytes: move vs_reg }
+                ps: .Some(.Dxbc { bytes: ps_red })
+                input_elements: [gt_pos_elem()]
+                rtv_formats: [28u32]
+                topology_type: d3d12_types.TOPO_TYPE_TRIANGLE
+                label: "gt-reg"
+            })?
+        } catch { e => fail CmdError.from_pipeline(e) }
+
+        // Vertex & index buffers.
+        let (_, vb_pt_va) = make_upload_buf(mut dev, f32s_to_bytes([0.0f32, 0.0f32, 0.0f32, 1.0f32]).view_of(), "vb-pt")?
+        // 6 vertices: v0,v2,v4 = fullscreen CW tri; v1 = magenta color (1,0,1,1) forwarded as COLOR0.
+        let (_, vb_adj_va) = make_upload_buf(mut dev, f32s_to_bytes([
+            -1.0f32, -1.0f32, 0.0f32, 1.0f32,
+             1.0f32,  0.0f32, 1.0f32, 1.0f32,
+            -1.0f32,  3.0f32, 0.0f32, 1.0f32,
+             0.0f32,  0.0f32, 0.0f32, 1.0f32,
+             3.0f32, -1.0f32, 0.0f32, 1.0f32,
+             0.0f32,  0.0f32, 0.0f32, 1.0f32,
+        ]).view_of(), "vb-adj")?
+        // Triangle + strip-cut: left half [0,1,2], cut 0xFFFF, dangling 2 verts [0,1] (dropped).
+        let (_, vb_tri_va) = make_upload_buf(mut dev, f32s_to_bytes([
+            -1.0f32, -1.0f32, 0.0f32, 1.0f32,
+            -1.0f32,  1.0f32, 0.0f32, 1.0f32,
+             0.0f32,  1.0f32, 0.0f32, 1.0f32,
+             0.0f32, -1.0f32, 0.0f32, 1.0f32,
+        ]).view_of(), "vb-tri")?
+        let (_, ib_cut_va) = make_upload_buf(mut dev, u16s_to_bytes([0u16, 1u16, 2u16, 0xFFFFu16, 0u16, 2u16, 3u16]).view_of(), "ib-cut")?
+        // Fullscreen regular triangle covering right half only, sharing VB0 restore check.
+        let (_, vb_full_va) = make_upload_buf(mut dev, f32s_to_bytes([
+            -1.0f32, -1.0f32, 0.0f32, 1.0f32,
+            -1.0f32,  3.0f32, 0.0f32, 1.0f32,
+             3.0f32, -1.0f32, 0.0f32, 1.0f32,
+        ]).view_of(), "vb-full")?
+        // 4 control points; cp0 = (-1, 1, 0, 1) -> DS covers full screen [-1,1]x[-1,1].
+        let (_, vb_patch_va) = make_upload_buf(mut dev, f32s_to_bytes([
+            -1.0f32, 1.0f32, 0.0f32, 1.0f32,
+             1.0f32, 1.0f32, 0.0f32, 1.0f32,
+             1.0f32,-1.0f32, 0.0f32, 1.0f32,
+            -1.0f32,-1.0f32, 0.0f32, 1.0f32,
+        ]).view_of(), "vb-patch")?
+
+        let rt_desc = d3d12_resources.texture_2d_desc(28u32, 8u32, 8u32, 1u16, 1u16, 1u32, d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        let rt_id = g1_make_tex(mut dev, rt_desc, d3d12_resources.STATE_RENDER_TARGET, "gt-rt")?
+        let rtv_heap = try {
+            dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc { heap_type: d3d12_resources.DESC_HEAP_TYPE_RTV, num_descriptors: 1u32 }, "gt-rtvh")?
+        } catch { e => fail CmdError.from_resource(e) }
+        let rtv_cpu = try { dev.get_desc_heap(rtv_heap)?.cpu_handle(0u32)? } catch { e => fail CmdError.from_resource(e) }
+        try { dev.create_rtv(.Some(rt_id), .None, rtv_cpu)? } catch { e => fail CmdError.from_resource(e) }
+        let q = rt.create_command_queue(dev, d3d12_types.CommandQueueDesc { list_type: CMD_LIST_TYPE_DIRECT }, "gt-q")?
+        let alloc = rt.create_command_allocator(dev, .Direct)?
+        let cmd = rt.create_command_list(dev, .Direct, alloc, .None)?
+
+        // Split 8x8 RT into 4 quadrants (4x4 each):
+        // TL (0,0): point-expand GS -> green (0,255,0,255)
+        // TR (4,0): triangleadj GS reading v[1] -> magenta (255,0,255,255)
+        // BL (0,4): indexed triangle strip with 0xFFFF cut -> blue (0,0,255,255) on left half, black (0,0,0,255) on right
+        // BR (4,4): quad tessellation VS+HS+DS+PS -> cyan (0,255,255,255)
+        // Also draw a regular VS+PS red 2x2 rect at (6,6) AFTER GS/tess to prove VB slot 0 is restored!
+        rt.om_set_render_targets(dev, cmd, [rtv_cpu], .None)?
+        rt.clear_render_target_view(dev, cmd, rtv_cpu, [0.0f32, 0.0f32, 0.0f32, 1.0f32], [])?
+
+        // TL: point expansion GS.
+        rt.rs_set_viewports(cmd, [d3d12_types.Viewport { x: 0.0f32, y: 0.0f32, w: 4.0f32, h: 4.0f32, min_depth: 0.0f32, max_depth: 1.0f32 }])?
+        rt.rs_set_scissor_rects(cmd, [d3d12_types.Rect { left: 0, top: 0, right: 4, bottom: 4 }])?
+        rt.set_pipeline_state_graphics(cmd, pso_pt)?
+        rt.ia_set_primitive_topology(cmd, d3d12_types.TOPO_POINTLIST)?
+        rt.ia_set_vertex_buffers(cmd, 0u32, [VertexBufferView { buffer_location: vb_pt_va, size_in_bytes: 16u32, stride_in_bytes: 16u32 }])?
+        rt.draw_instanced(dev, psos, cmd, 1u32, 1u32, 0u32, 0u32)?
+
+        // TR: TRIANGLELIST_ADJ GS.
+        rt.rs_set_viewports(cmd, [d3d12_types.Viewport { x: 4.0f32, y: 0.0f32, w: 4.0f32, h: 4.0f32, min_depth: 0.0f32, max_depth: 1.0f32 }])?
+        rt.rs_set_scissor_rects(cmd, [d3d12_types.Rect { left: 4, top: 0, right: 8, bottom: 4 }])?
+        rt.set_pipeline_state_graphics(cmd, pso_adj)?
+        rt.ia_set_primitive_topology(cmd, d3d12_types.TOPO_TRIANGLELIST_ADJ)?
+        rt.ia_set_vertex_buffers(cmd, 0u32, [VertexBufferView { buffer_location: vb_adj_va, size_in_bytes: 96u32, stride_in_bytes: 16u32 }])?
+        rt.draw_instanced(dev, psos, cmd, 6u32, 1u32, 0u32, 0u32)?
+
+        // BL: indexed TRIANGLELIST with 0xFFFF strip cut (two triangles forming left half [0..2, 4..8]).
+        rt.rs_set_viewports(cmd, [d3d12_types.Viewport { x: 0.0f32, y: 4.0f32, w: 4.0f32, h: 4.0f32, min_depth: 0.0f32, max_depth: 1.0f32 }])?
+        rt.rs_set_scissor_rects(cmd, [d3d12_types.Rect { left: 0, top: 4, right: 4, bottom: 8 }])?
+        rt.set_pipeline_state_graphics(cmd, pso_cut)?
+        rt.ia_set_primitive_topology(cmd, d3d12_types.TOPO_TRIANGLELIST)?
+        rt.ia_set_vertex_buffers(cmd, 0u32, [VertexBufferView { buffer_location: vb_tri_va, size_in_bytes: 64u32, stride_in_bytes: 16u32 }])?
+        rt.ia_set_index_buffer(cmd, .Some(IndexBufferView { buffer_location: ib_cut_va, size_in_bytes: 14u32, format: 57u32 }))?
+        rt.draw_indexed_instanced(dev, psos, cmd, 7u32, 1u32, 0u32, 0i32, 0u32)?
+
+        // BR: quad tessellation VS+HS+DS+PS.
+        rt.rs_set_viewports(cmd, [d3d12_types.Viewport { x: 4.0f32, y: 4.0f32, w: 4.0f32, h: 4.0f32, min_depth: 0.0f32, max_depth: 1.0f32 }])?
+        rt.rs_set_scissor_rects(cmd, [d3d12_types.Rect { left: 4, top: 4, right: 8, bottom: 8 }])?
+        rt.set_pipeline_state_graphics(cmd, pso_tess)?
+        rt.ia_set_primitive_topology(cmd, d3d12_types.TOPO_PATCHLIST_1 + 3u32)?
+        rt.ia_set_vertex_buffers(cmd, 0u32, [VertexBufferView { buffer_location: vb_patch_va, size_in_bytes: 64u32, stride_in_bytes: 16u32 }])?
+        rt.draw_instanced(dev, psos, cmd, 4u32, 1u32, 0u32, 0u32)?
+
+        // Regular VS+PS draw at (6,6..8,8) right after GS/tess (restores VB slot 0!).
+        rt.rs_set_viewports(cmd, [d3d12_types.Viewport { x: 6.0f32, y: 6.0f32, w: 2.0f32, h: 2.0f32, min_depth: 0.0f32, max_depth: 1.0f32 }])?
+        rt.rs_set_scissor_rects(cmd, [d3d12_types.Rect { left: 6, top: 6, right: 8, bottom: 8 }])?
+        rt.set_pipeline_state_graphics(cmd, pso_reg)?
+        rt.ia_set_primitive_topology(cmd, d3d12_types.TOPO_TRIANGLELIST)?
+        rt.ia_set_vertex_buffers(cmd, 0u32, [VertexBufferView { buffer_location: vb_full_va, size_in_bytes: 48u32, stride_in_bytes: 16u32 }])?
+        rt.draw_instanced(dev, psos, cmd, 3u32, 1u32, 0u32, 0u32)?
+
+        rt.resource_barrier(mut dev, cmd, [
+            ResourceBarrier.transition_all(rt_id, d3d12_resources.STATE_RENDER_TARGET, d3d12_resources.STATE_COPY_SOURCE),
+        ])?
+        let (rb, pitch, total) = g1_stage_sub_readback(mut rt, mut dev, cmd, rt_id, rt_desc, 0u32)?
+        g1_exec_wait(mut rt, mut dev, q, cmd)?
+        let raw = g1_read_bytes(dev, rb, total)?
+        assert g1_rgba_near(raw.view_of(), pitch, 1u32, 1u32, (0u8, 255u8, 0u8, 255u8), 1u32)
+        assert g1_rgba_near(raw.view_of(), pitch, 5u32, 1u32, (255u8, 0u8, 255u8, 255u8), 1u32)
+        assert g1_rgba_near(raw.view_of(), pitch, 0u32, 5u32, (0u8, 0u8, 255u8, 255u8), 1u32)
+        assert g1_rgba_near(raw.view_of(), pitch, 1u32, 7u32, (0u8, 0u8, 255u8, 255u8), 1u32)
+        assert g1_rgba_near(raw.view_of(), pitch, 3u32, 5u32, (0u8, 0u8, 0u8, 255u8), 1u32)
+        assert g1_rgba_near(raw.view_of(), pitch, 4u32, 4u32, (0u8, 255u8, 255u8, 255u8), 1u32)
+        assert g1_rgba_near(raw.view_of(), pitch, 7u32, 7u32, (255u8, 0u8, 0u8, 255u8), 1u32)
+    }
+}
