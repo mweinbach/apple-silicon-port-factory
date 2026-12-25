@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit and live Metal 4 GPU tests for 64-bit `MTLDataTypeLong`/`ULong` (1..4)
+/// function constants, `dispatch_once`-cached `aspf_has_mtl26` OS availability,
+/// class-keyed `respondsToSelector:` / `isKindOfClass:` caching across distinct
+/// ObjC classes, and `CommandBuffer.insert_debug_signpost`.
+namespace port_metal4
+
+priv fn write_u64_le_arr(v: u64) -> [u8; 8] {
+    [
+        (v & 0xFFu64).to_u8(),
+        ((v >> 8u64) & 0xFFu64).to_u8(),
+        ((v >> 16u64) & 0xFFu64).to_u8(),
+        ((v >> 24u64) & 0xFFu64).to_u8(),
+        ((v >> 32u64) & 0xFFu64).to_u8(),
+        ((v >> 40u64) & 0xFFu64).to_u8(),
+        ((v >> 48u64) & 0xFFu64).to_u8(),
+        ((v >> 56u64) & 0xFFu64).to_u8(),
+    ]
+}
+
+priv fn read_u64_le_arr(b: [u8], off: u64) -> u64 {
+    b[off].to_u64()
+        | (b[off + 1u64].to_u64() << 8u64)
+        | (b[off + 2u64].to_u64() << 16u64)
+        | (b[off + 3u64].to_u64() << 24u64)
+        | (b[off + 4u64].to_u64() << 32u64)
+        | (b[off + 5u64].to_u64() << 40u64)
+        | (b[off + 6u64].to_u64() << 48u64)
+        | (b[off + 7u64].to_u64() << 56u64)
+}
+
+test "function constants accept 64-bit long and ulong vectors and reject short payloads" {
+    assert DATA_TYPE_LONG == 81u32
+    assert DATA_TYPE_LONG2 == 82u32
+    assert DATA_TYPE_LONG3 == 83u32
+    assert DATA_TYPE_LONG4 == 84u32
+    assert DATA_TYPE_ULONG == 85u32
+    assert DATA_TYPE_ULONG2 == 86u32
+    assert DATA_TYPE_ULONG3 == 87u32
+    assert DATA_TYPE_ULONG4 == 88u32
+
+    provide { Metal4Ffi } {
+        let pool = pool_push()
+        defer pool_pop(pool)
+
+        let fc = FunctionConstants.new()?
+        defer release(fc.handle())
+
+        let b0: [u8] = []
+        let b7: [u8; 7] = [1u8; 7]
+        let b8 = write_u64_le_arr(0x0123_4567_89AB_CDEFu64)
+        let b15: [u8; 15] = [2u8; 15]
+        let b16: [u8; 16] = [3u8; 16]
+        let b23: [u8; 23] = [4u8; 23]
+        let b24: [u8; 24] = [5u8; 24]
+        let b31: [u8; 31] = [6u8; 31]
+        let b32: [u8; 32] = [7u8; 32]
+
+        // Scalar Long (81) & ULong (85): reject < 8 bytes, accept 8 bytes (index and name).
+        assert (try fc.set_at_index(b0, DATA_TYPE_LONG, 0u32)) is .Err(.InvalidArgument { .. })
+        assert (try fc.set_at_index(b7, DATA_TYPE_LONG, 0u32)) is .Err(.InvalidArgument { .. })
+        assert (try fc.set_named(b7, DATA_TYPE_LONG, "kLong")) is .Err(.InvalidArgument { .. })
+        assert (try fc.set_at_index(b0, DATA_TYPE_ULONG, 1u32)) is .Err(.InvalidArgument { .. })
+        assert (try fc.set_at_index(b7, DATA_TYPE_ULONG, 1u32)) is .Err(.InvalidArgument { .. })
+        assert (try fc.set_named(b7, DATA_TYPE_ULONG, "kULong")) is .Err(.InvalidArgument { .. })
+        fc.set_at_index(b8, DATA_TYPE_LONG, 0u32)?
+        fc.set_named(b8, DATA_TYPE_LONG, "kLong")?
+        fc.set_at_index(b8, DATA_TYPE_ULONG, 1u32)?
+        fc.set_named(b8, DATA_TYPE_ULONG, "kULong")?
+
+        // Long2/ULong2 (16 B), Long3/ULong3 (24 B), Long4/ULong4 (32 B).
+        assert (try fc.set_at_index(b15, DATA_TYPE_LONG2, 2u32)) is .Err(.InvalidArgument { .. })
+        assert (try fc.set_at_index(b15, DATA_TYPE_ULONG2, 3u32)) is .Err(.InvalidArgument { .. })
+        fc.set_at_index(b16, DATA_TYPE_LONG2, 2u32)?
+        fc.set_at_index(b16, DATA_TYPE_ULONG2, 3u32)?
+
+        assert (try fc.set_at_index(b23, DATA_TYPE_LONG3, 4u32)) is .Err(.InvalidArgument { .. })
+        assert (try fc.set_at_index(b23, DATA_TYPE_ULONG3, 5u32)) is .Err(.InvalidArgument { .. })
+        fc.set_at_index(b24, DATA_TYPE_LONG3, 4u32)?
+        fc.set_at_index(b24, DATA_TYPE_ULONG3, 5u32)?
+
+        assert (try fc.set_at_index(b31, DATA_TYPE_LONG4, 6u32)) is .Err(.InvalidArgument { .. })
+        assert (try fc.set_at_index(b31, DATA_TYPE_ULONG4, 7u32)) is .Err(.InvalidArgument { .. })
+        fc.set_at_index(b32, DATA_TYPE_LONG4, 6u32)?
+        fc.set_at_index(b32, DATA_TYPE_ULONG4, 7u32)?
+
+        // Verify live GPU execution reads back exact 64-bit Long and ULong constants.
+        let dev = create_default_device()?
+        defer release(dev.handle())
+        if !dev.supports_metal4() {
+            return
+        }
+        // Also confirm cached `isKindOfClass:` rejects a non-MTLFunctionConstantValues handle.
+        assert Metal4Ffi.fn_constants_set_index(dev.raw, b8, 8u64, DATA_TYPE_ULONG, 0u32) == -4i32
+        assert Metal4Ffi.fn_constants_set_index(dev.raw, b8, 8u64, DATA_TYPE_ULONG, 0u32) == -4i32
+
+        let comp = Compiler.new(dev)?
+        defer release(comp.handle())
+        let msl = "#include <metal_stdlib>\nusing namespace metal;\nconstant long kSigned [[function_constant(0)]];\nconstant ulong __port_tbuf_read_mask [[function_constant(1)]];\nconstant ulong __port_tbuf_write_mask [[function_constant(2)]];\nkernel void long_fc_cs(device ulong *out [[buffer(0)]]) {\n    out[0] = as_type<ulong>(kSigned);\n    out[1] = __port_tbuf_read_mask;\n    out[2] = __port_tbuf_write_mask;\n}\n"
+        let lib = comp.library_from_source("long-fc", msl, LANG_VERSION_DEFAULT, MATH_MODE_SAFE, false)?
+        defer release(lib.handle())
+
+        fc.reset()
+        let want_s: u64 = 0xFEDC_BA98_7654_3210u64
+        let want_r: u64 = 0x8000_0000_0000_0005u64
+        let want_w: u64 = 0x00FF_00FF_1234_5678u64
+        let bs = write_u64_le_arr(want_s)
+        let br = write_u64_le_arr(want_r)
+        let bw = write_u64_le_arr(want_w)
+        fc.set_at_index(bs, DATA_TYPE_LONG, 0u32)?
+        fc.set_named(br, DATA_TYPE_ULONG, "__port_tbuf_read_mask")?
+        fc.set_named(bw, DATA_TYPE_ULONG, "__port_tbuf_write_mask")?
+
+        let sfd = FunctionDescriptor.specialized(lib, "long_fc_cs", "", fc)?
+        defer release(sfd.handle())
+        let pso = ComputePipeline.new_v4(
+            comp, [], PipelineSerializer.null(), sfd, StaticLinkingDescriptor.null(),
+            ComputePipelineOpts.defaults(), "long-fc-pso",
+        )?
+        defer release(pso.handle())
+
+        let q = CommandQueue.new(dev)?
+        let alloc = CommandAllocator.new(dev)?
+        let cb = CommandBuffer.new(dev)?
+        let out_buf = Buffer.new(dev, 32u64, RESOURCE_STORAGE_SHARED, "long-fc-out")?
+        let rset = ResidencySet.new(dev, 4u32, "long-fc-rs")?
+        let at = ArgumentTable.new(dev, 4u32, 0u32, 0u32, true)?
+        defer {
+            release(at.handle())
+            release(rset.handle())
+            release(out_buf.handle())
+            release(cb.handle())
+            release(alloc.handle())
+            release(q.handle())
+        }
+        rset.add(out_buf.handle())
+        rset.commit()
+        q.add_residency(rset)
+        at.set_address(out_buf.gpu_address(), 0u32)
+
+        cb.begin(alloc)
+        cb.insert_debug_signpost("before-long-fc")?
+        let ce = cb.compute_encoder()?
+        ce.set_pso(pso)
+        ce.set_arg_table(at)
+        ce.dispatch_threadgroups(1u32, 1u32, 1u32, 1u32, 1u32, 1u32)
+        ce.end()
+        release(ce.handle())
+        cb.insert_debug_signpost("after-long-fc")?
+        cb.insert_debug_signpost("")?
+        cb.end()
+        q.commit_sync([cb])?
+
+        let got: [u8; 24] = [0u8; 24]
+        out_buf.read(0u64, mut got)?
+        assert read_u64_le_arr(got, 0u64) == want_s
+        assert read_u64_le_arr(got, 8u64) == want_r
+        assert read_u64_le_arr(got, 16u64) == want_w
+
+        // `CommandBuffer.insert_debug_signpost` is a no-op on null CB and rejects interior NUL.
+        CommandBuffer.null().insert_debug_signpost("null-ok")?
+        assert (try CommandBuffer.null().insert_debug_signpost("bad\0label")) is .Err(.InvalidArgument { .. })
+    }
+}
+
+priv fn avail_probe_worker(buf_h: MtlHandle, fence_h: MtlHandle, iters: u64) -> bool needs { Metal4Ffi } {
+    let first = has_metal4_os_support()
+    for _ in 0u64..iters {
+        if has_metal4_os_support() != first {
+            return false
+        }
+        if allocation_size(buf_h) == 0u64 {
+            return false
+        }
+        if allocation_size(fence_h) != 0u64 {
+            return false
+        }
+    }
+    true
+}
+
+test "cached availability and per-class respondsToSelector cache isolate classes and threads" {
+    provide { Metal4Ffi, std.tasks.PoolTasks } {
+        let pool = pool_push()
+        defer pool_pop(pool)
+
+        // Cached `aspf_has_mtl26()` matches OS major version >= 26 and stays stable.
+        let v = os_version()
+        let avail0 = has_metal4_os_support()
+        assert avail0 == (v.x >= 26u64)
+        for _ in 0u64..64u64 {
+            assert has_metal4_os_support() == avail0
+        }
+
+        let dev = create_default_device()?
+        defer release(dev.handle())
+        if !dev.supports_metal4() {
+            return
+        }
+        assert avail0
+
+        // Exercise >4 distinct concrete ObjC classes through `ASPF_RESPONDS` sites
+        // (`allocation_size`, `resource_storage_mode`, `resource_options`) so both
+        // YES and NO results populate slots 0..3 and overflow (>4) stays exact.
+        let buf_opts = RESOURCE_STORAGE_SHARED | RESOURCE_HAZARD_UNTRACKED
+        let buf = Buffer.new(dev, 256u64, buf_opts, "cache-buf")?
+        let tex = Texture.new(dev, TextureDesc.shared_2d(PIXEL_FORMAT_RGBA8_UNORM, 4u32, 4u32, TEXTURE_USAGE_SHADER_READ), "cache-tex")?
+        let fence = Fence.new(dev)?
+        let smp = SamplerState.new_v2(dev, SamplerDescV2.linear_clamp(), "cache-smp")?
+        let q = CommandQueue.new(dev)?
+        let alloc = CommandAllocator.new(dev)?
+        let cb = CommandBuffer.new(dev)?
+        let fc = FunctionConstants.new()?
+        let hdesc = HeapDesc.placement(65536u64, RESOURCE_STORAGE_PRIVATE | RESOURCE_HAZARD_UNTRACKED)
+        let heap = Heap.new(dev, hdesc, "cache-heap")?
+        defer {
+            release(heap.handle())
+            release(fc.handle())
+            release(cb.handle())
+            release(alloc.handle())
+            release(q.handle())
+            release(smp.handle())
+            release(fence.handle())
+            release(tex.handle())
+            release(buf.handle())
+        }
+
+        // First call populates slots 0..3 (Buffer=YES, Fence=NO, Texture=YES, Sampler=NO),
+        // then CommandQueue=NO and Heap=YES exercise the >4-class fallback path.
+        for _ in 0u64..3u64 {
+            assert allocation_size(buf.handle()) >= 256u64
+            assert allocation_size(fence.handle()) == 0u64
+            assert allocation_size(tex.handle()) > 0u64
+            assert allocation_size(smp.handle()) == 0u64
+            assert allocation_size(q.handle()) == 0u64
+            assert allocation_size(heap.handle()) >= 65536u64
+
+            assert resource_storage_mode(buf.handle()) == STORAGE_MODE_SHARED
+            assert resource_storage_mode(heap.handle()) == STORAGE_MODE_PRIVATE
+            assert resource_storage_mode(fence.handle()) == 0u32
+            assert resource_storage_mode(fc.handle()) == 0u32
+            assert resource_options(buf.handle()) == buf_opts
+            assert resource_options(smp.handle()) == 0u32
+        }
+
+        // Exercise cached selector + autoreleasepool-free `enc_write_timestamp` dispatch
+        // across both render and compute encoder concrete classes (and non-encoder rejection).
+        let ch = CounterHeap.new(dev, COUNTER_HEAP_TYPE_TIMESTAMP, 4u32, "cache-ch")?
+        let rt = Texture.new(dev, TextureDesc.shared_2d(PIXEL_FORMAT_RGBA8_UNORM, 4u32, 4u32, TEXTURE_USAGE_RENDER_TARGET), "cache-rt")?
+        defer {
+            release(rt.handle())
+            release(ch.handle())
+        }
+        assert (try encoder_write_timestamp(fence.handle(), TIMESTAMP_GRANULARITY_RELAXED, RENDER_STAGE_VERTEX, ch, 0u32)).is_err()
+        cb.begin(alloc)
+        let re = cb.render_encoder([RenderPassColorDesc.clear_store(rt, 0.0, 0.0, 0.0, 1.0)])?
+        encoder_write_timestamp(re.handle(), TIMESTAMP_GRANULARITY_RELAXED, RENDER_STAGE_VERTEX, ch, 0u32)?
+        re.set_object_threadgroup_memory_length(16u32, 0u32)?
+        re.end()
+        release(re.handle())
+        let ce = cb.compute_encoder()?
+        encoder_write_timestamp(ce.handle(), TIMESTAMP_GRANULARITY_RELAXED, 0u32, ch, 1u32)?
+        ce.end()
+        release(ce.handle())
+        cb.end()
+        // Re-check non-encoder after render/compute populated slots 0..1.
+        assert (try encoder_write_timestamp(fence.handle(), TIMESTAMP_GRANULARITY_RELAXED, 0u32, ch, 0u32)).is_err()
+
+        // Concurrent threads hammering cached availability + cached `respondsToSelector:`.
+        let bh = buf.handle()
+        let fh = fence.handle()
+        let (ok1, ok2, ok3, ok4): (bool, bool, bool, bool) = scope {
+            let t1 = fork { avail_probe_worker(bh, fh, 200u64) }
+            let t2 = fork { avail_probe_worker(bh, fh, 200u64) }
+            let t3 = fork { avail_probe_worker(bh, fh, 200u64) }
+            let t4 = fork { avail_probe_worker(bh, fh, 200u64) }
+            (t1.join_ok(), t2.join_ok(), t3.join_ok(), t4.join_ok())
+        }
+        assert ok1 && ok2 && ok3 && ok4
+    }
+}

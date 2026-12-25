@@ -1,0 +1,677 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Additive `PipelineCache` helpers for external v4 (`MTL4FunctionDescriptor`)
+/// compiles: dirty-counter tracking (`mark_archive_dirty`,
+/// `mark_archive_dirty_keyed`, `dirty_compile_count`) and serializer-backed,
+/// race-free `probe_or_compile_{compute,render,mesh}_v4` entry points.
+namespace metal_core.pipeline
+
+/// Number of newly recorded pipeline compiles pending the next incremental flush
+/// (`0` when `c` is closed).
+pub fn PipelineCache.dirty_compile_count(c: PipelineCache) -> u64 {
+    let .Ok(s) = (try lock_cache(c)) else { return 0u64 }
+    defer drop_cache_core(move s)
+    Shared.with(s) { core => Shared.with_mutex(core.meta) { mut m => m.compiles_since_flush } }
+}
+
+priv fn core_mark_dirty(core: PipelineCacheCore, key: Option<pso_manifest.ExpectedCacheKey>) {
+    Shared.with_mutex(core.meta) { mut m =>
+        m.stats.compiles += 1u64
+        m.dirty = true
+        m.compiles_since_flush += 1u64
+        m.compiles_since_reset += 1u64
+        match key {
+            .Some(k) => {
+                let _ = m.serializer_keys.insert(k)
+            }
+            .None => m.serializer_has_unkeyed = true
+        }
+    }
+}
+
+priv fn mark_dirty_inner(c: PipelineCache, key: Option<pso_manifest.ExpectedCacheKey>) {
+    let .Ok(s) = (try lock_cache(c)) else { return }
+    defer drop_cache_core(move s)
+    Shared.with(s) { core => core_mark_dirty(core, key) }
+}
+
+/// Record that a pipeline was compiled into `c`'s active `MTL4Compiler` outside
+/// `PipelineCache`'s own v2 helpers, bumping the dirty/compile counters and
+/// marking the active serializer as containing unkeyed entries so periodic
+/// `background_flush_step` flushes publish it and lossless compaction never
+/// prunes the resulting archive as empty.
+///
+/// No-op when `c` is closed. Callers compiling concurrently with background
+/// flushes or `pso_reset_batch` resets should prefer
+/// `probe_or_compile_{compute,render,mesh}_v4`, which hold `compile_lock` in
+/// shared mode across compilation so a flush cannot swap the serializer mid-build.
+pub fn PipelineCache.mark_archive_dirty(c: PipelineCache) {
+    mark_dirty_inner(c, .None)
+}
+
+/// Keyed variant of `mark_archive_dirty`: records `key` in the active
+/// serializer's `M4IX` sidecar key set instead of marking the shard unkeyed,
+/// enabling O(1) indexed lookup and lossless compaction pruning when superseded.
+pub fn PipelineCache.mark_archive_dirty_keyed(
+    c: PipelineCache,
+    key: pso_manifest.ExpectedCacheKey,
+) {
+    mark_dirty_inner(c, .Some(key))
+}
+
+priv fn try_compile_compute_v4_once(
+    core: PipelineCacheCore,
+    key: Option<shader_types.Hash128>,
+    lookup_archive: port_metal4.Archive,
+    fn_desc: port_metal4.FunctionDescriptor,
+    static_linking: port_metal4.StaticLinkingDescriptor,
+    opts: port_metal4.ComputePipelineOpts,
+    label: str,
+) -> Result<port_metal4.ComputePipeline, metal_core.CoreError> needs { port_metal4.Metal4Ffi } {
+    core.compile_lock.read_lock()
+    defer core.compile_lock.read_unlock()
+    let (compiler, serializer) = Shared.with_mutex(core.meta) { mut m =>
+        let c_h = m.compiler.retain()
+        let s_h = if m.serializer.is_null() { port_metal4.PipelineSerializer.null() } else { m.serializer.retain() }
+        (c_h, s_h)
+    }
+    defer port_metal4.release(compiler.handle())
+    defer if !serializer.is_null() { port_metal4.release(serializer.handle()) }
+    let lookup_arr: Vec<port_metal4.Archive> = if lookup_archive.is_null() { [] } else { [lookup_archive] }
+    let p_res = try port_metal4.ComputePipeline.new_v4(
+        compiler, lookup_arr.view_of(), serializer, fn_desc, static_linking, opts, label,
+    )
+    let p = match p_res {
+        .Ok(v) => v
+        .Err(e) => return .Err(metal_core.err_from_metal(e))
+    }
+    Shared.with_mutex(core.meta) { mut m =>
+        m.stats.compiles += 1u64
+        m.dirty = true
+        m.compiles_since_flush += 1u64
+        m.compiles_since_reset += 1u64
+        match key {
+            .Some(k) => {
+                if !m.compute_mem.contains(k) {
+                    m.compute_mem.insert(k, p.retain())
+                }
+                let _ = m.serializer_keys.insert(.Compute { key: k })
+            }
+            .None => m.serializer_has_unkeyed = true
+        }
+    }
+    .Ok(p)
+}
+
+priv fn record_render_v4_compiled(
+    core: PipelineCacheCore,
+    key: Option<shader_types.Hash128>,
+    p: port_metal4.RenderPipeline,
+) needs { port_metal4.Metal4Ffi } {
+    Shared.with_mutex(core.meta) { mut m =>
+        m.stats.compiles += 1u64
+        m.dirty = true
+        m.compiles_since_flush += 1u64
+        m.compiles_since_reset += 1u64
+        match key {
+            .Some(k) => {
+                if !m.render_mem.contains(k) {
+                    m.render_mem.insert(k, p.retain())
+                }
+                let _ = m.serializer_keys.insert(.Render { key: k })
+            }
+            .None => m.serializer_has_unkeyed = true
+        }
+    }
+}
+
+priv fn try_compile_render_v4_once(
+    core: PipelineCacheCore,
+    key: Option<shader_types.Hash128>,
+    lookup_archive: port_metal4.Archive,
+    vs_fn_desc: port_metal4.FunctionDescriptor,
+    fs_fn_desc: port_metal4.FunctionDescriptor,
+    linking: port_metal4.StageLinkingV4,
+    attrs: [port_metal4.VertexAttrDesc],
+    layouts: [port_metal4.VertexLayoutDescV3],
+    colors: [port_metal4.ColorAttachmentDesc],
+    opts: port_metal4.RenderPipelineOpts,
+    label: str,
+) -> Result<port_metal4.RenderPipeline, metal_core.CoreError> needs { port_metal4.Metal4Ffi } {
+    core.compile_lock.read_lock()
+    defer core.compile_lock.read_unlock()
+    let (compiler, serializer) = Shared.with_mutex(core.meta) { mut m =>
+        let c_h = m.compiler.retain()
+        let s_h = if m.serializer.is_null() { port_metal4.PipelineSerializer.null() } else { m.serializer.retain() }
+        (c_h, s_h)
+    }
+    defer port_metal4.release(compiler.handle())
+    defer if !serializer.is_null() { port_metal4.release(serializer.handle()) }
+    let lookup_arr: Vec<port_metal4.Archive> = if lookup_archive.is_null() { [] } else { [lookup_archive] }
+    let p_res = try port_metal4.RenderPipeline.new_v4(
+        compiler, lookup_arr.view_of(), serializer,
+        vs_fn_desc, fs_fn_desc, linking,
+        attrs, layouts, colors, opts, label,
+    )
+    let p = match p_res {
+        .Ok(v) => v
+        .Err(e) => return .Err(metal_core.err_from_metal(e))
+    }
+    record_render_v4_compiled(core, key, p)
+    .Ok(p)
+}
+
+priv fn try_compile_mesh_v4_once(
+    core: PipelineCacheCore,
+    key: Option<shader_types.Hash128>,
+    lookup_archive: port_metal4.Archive,
+    obj_fn_desc: port_metal4.FunctionDescriptor,
+    mesh_fn_desc: port_metal4.FunctionDescriptor,
+    fs_fn_desc: port_metal4.FunctionDescriptor,
+    linking: port_metal4.MeshLinkingV4,
+    colors: [port_metal4.ColorAttachmentDesc],
+    opts: port_metal4.MeshRenderPipelineOpts,
+    label: str,
+) -> Result<port_metal4.RenderPipeline, metal_core.CoreError> needs { port_metal4.Metal4Ffi } {
+    core.compile_lock.read_lock()
+    defer core.compile_lock.read_unlock()
+    let (compiler, serializer) = Shared.with_mutex(core.meta) { mut m =>
+        let c_h = m.compiler.retain()
+        let s_h = if m.serializer.is_null() { port_metal4.PipelineSerializer.null() } else { m.serializer.retain() }
+        (c_h, s_h)
+    }
+    defer port_metal4.release(compiler.handle())
+    defer if !serializer.is_null() { port_metal4.release(serializer.handle()) }
+    let lookup_arr: Vec<port_metal4.Archive> = if lookup_archive.is_null() { [] } else { [lookup_archive] }
+    let p_res = try port_metal4.MeshRenderPipeline.new_v4(
+        compiler, lookup_arr.view_of(), serializer,
+        obj_fn_desc, mesh_fn_desc, fs_fn_desc, linking,
+        colors, opts, label,
+    )
+    let p = match p_res {
+        .Ok(v) => v
+        .Err(e) => return .Err(metal_core.err_from_metal(e))
+    }
+    record_render_v4_compiled(core, key, p)
+    .Ok(p)
+}
+
+priv fn build_compute_v4_core(
+    core: PipelineCacheCore,
+    key: Option<shader_types.Hash128>,
+    fn_desc: port_metal4.FunctionDescriptor,
+    static_linking: port_metal4.StaticLinkingDescriptor,
+    opts: port_metal4.ComputePipelineOpts,
+    label: str,
+    archive_only: bool,
+) -> (port_metal4.ComputePipeline, shader_types.CacheBuildMeta) needs { port_metal4.Metal4Ffi } fails { metal_core.CoreError } {
+    let is_compacting = !archive_only && core.compacting.load(.Acquire) != 0u64
+    let waited_ns: u64 = 0u64
+    let waited_in_flight = false
+    if key is .Some(k) {
+        loop {
+            let hit: Option<port_metal4.ComputePipeline> = Shared.with_mutex(core.meta) { mut m =>
+                let captured = !is_compacting || m.serializer_keys.contains(.Compute { key: k })
+                if captured && m.compute_mem.lookup(k) is .Some(cached) {
+                    m.stats.memory_hits += 1u64
+                    .Some(cached.retain())
+                } else {
+                    .None
+                }
+            }
+            if hit is .Some(pso) {
+                let kind: shader_types.CacheOutcomeKind = if waited_in_flight { .InFlightWaitHit } else { .MemoryHit }
+                return (pso, shader_types.CacheBuildMeta { outcome: kind, lookup_ns: 0, wait_ns: waited_ns, compile_ns: 0 })
+            }
+            match core.in_flight_compute.try_begin(k) {
+                .Leader => {
+                    let re_hit: Option<port_metal4.ComputePipeline> = Shared.with_mutex(core.meta) { mut m =>
+                        let captured = !is_compacting || m.serializer_keys.contains(.Compute { key: k })
+                        if captured && m.compute_mem.lookup(k) is .Some(cached) {
+                            m.stats.memory_hits += 1u64
+                            .Some(cached.retain())
+                        } else {
+                            .None
+                        }
+                    }
+                    if re_hit is .Some(pso) {
+                        core.in_flight_compute.finish(k)
+                        let kind: shader_types.CacheOutcomeKind = if waited_in_flight { .InFlightWaitHit } else { .MemoryHit }
+                        return (pso, shader_types.CacheBuildMeta { outcome: kind, lookup_ns: 0, wait_ns: waited_ns, compile_ns: 0 })
+                    }
+                    break
+                }
+                .Waiter { epoch } => {
+                    let tw = std.sync.wait_clock_ns()
+                    core.in_flight_compute.wait(k, epoch)
+                    waited_ns = std.u64.saturating_add(waited_ns, std.u64.saturating_sub(std.sync.wait_clock_ns(), tw))
+                    waited_in_flight = true
+                }
+            }
+        }
+    }
+    defer release_in_flight_compute(core, key)
+
+    let expected: Option<pso_manifest.ExpectedCacheKey> = match key {
+        .Some(k) => .Some(.Compute { key: k })
+        .None => .None
+    }
+    let cands = Shared.with_mutex(core.meta) { mut m => snapshot_candidates(m, expected) }
+    defer release_candidates(cands.view_of())
+    let t_lookup = std.sync.wait_clock_ns()
+    let found_pso: Option<(port_metal4.ComputePipeline, u64, port_metal4.Archive)> = .None
+    for i in 0u64..cands.len() {
+        let _ = core.archive_probes.fetch_add(1u64, .Relaxed)
+        let probe = try port_metal4.ComputePipeline.new_v4(
+            port_metal4.Compiler.null(),
+            [cands[i].archive],
+            port_metal4.PipelineSerializer.null(),
+            fn_desc, static_linking, opts, label,
+        )
+        if probe is .Ok(pso) {
+            found_pso = .Some((pso, cands[i].slot, cands[i].archive))
+            break
+        }
+    }
+    let lookup_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t_lookup)
+    if found_pso is .Some((pso, slot, matched_arc)) {
+        if is_compacting {
+            let t_re = std.sync.wait_clock_ns()
+            if try_compile_compute_v4_once(core, key, matched_arc, fn_desc, static_linking, opts, label) is .Ok(re_pso) {
+                port_metal4.release(pso.handle())
+                let compile_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t_re)
+                Shared.with_mutex(core.meta) { mut m =>
+                    m.stats.lookup_nanos += lookup_ns
+                    m.stats.compile_nanos += compile_ns
+                }
+                return (re_pso, shader_types.CacheBuildMeta { outcome: .Compiled, lookup_ns, wait_ns: waited_ns, compile_ns })
+            }
+        }
+        Shared.with_mutex(core.meta) { mut m =>
+            m.stats.archive_hits += 1u64
+            m.stats.lookup_nanos += lookup_ns
+            if key is .Some(k) {
+                if !m.compute_mem.contains(k) {
+                    m.compute_mem.insert(k, pso.retain())
+                }
+                m.key_to_archive.insert(.Compute { key: k }, slot)
+            }
+        }
+        return (pso, shader_types.CacheBuildMeta { outcome: .ArchiveHit, lookup_ns, wait_ns: waited_ns, compile_ns: 0 })
+    }
+    Shared.with_mutex(core.meta) { mut m => m.stats.lookup_nanos += lookup_ns }
+    if archive_only {
+        fail .ArchiveMiss { message: "compute v4 pipeline $label missed loaded MTL4 archives in archive-only mode" }
+    }
+
+    let tp = std.sync.wait_clock_ns()
+    core.compile_limiter.acquire()
+    waited_ns = std.u64.saturating_add(waited_ns, std.u64.saturating_sub(std.sync.wait_clock_ns(), tp))
+    let t_compile_start = std.sync.wait_clock_ns()
+    let built_res = retry_on_xpc_interrupt(
+        core.xpc_gate,
+        { => try_compile_compute_v4_once(core, key, port_metal4.Archive.null(), fn_desc, static_linking, opts, label) },
+        { e => e.message() },
+    )
+    core.compile_limiter.release()
+    let compile_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t_compile_start)
+    match built_res {
+        .Ok(pso) => {
+            Shared.with_mutex(core.meta) { mut m => m.stats.compile_nanos += compile_ns }
+            (pso, shader_types.CacheBuildMeta { outcome: .Compiled, lookup_ns, wait_ns: waited_ns, compile_ns })
+        }
+        .Err(e) => {
+            Shared.with_mutex(core.meta) { mut m =>
+                m.stats.failures += 1u64
+                m.stats.compile_nanos += compile_ns
+            }
+            fail e
+        }
+    }
+}
+
+@derive(Copy)
+priv enum RenderMemClaim {
+    Hit { pso: port_metal4.RenderPipeline, meta: shader_types.CacheBuildMeta }
+    Proceed { waited_ns: u64 }
+}
+
+priv fn claim_render_slot(
+    core: PipelineCacheCore,
+    key: Option<shader_types.Hash128>,
+    is_compacting: bool,
+) -> RenderMemClaim needs { port_metal4.Metal4Ffi } {
+    let waited_ns: u64 = 0u64
+    let waited_in_flight = false
+    let .Some(k) = key else { return .Proceed { waited_ns: 0u64 } }
+    loop {
+        let hit: Option<port_metal4.RenderPipeline> = Shared.with_mutex(core.meta) { mut m =>
+            let captured = !is_compacting || m.serializer_keys.contains(.Render { key: k })
+            if captured && m.render_mem.lookup(k) is .Some(cached) {
+                m.stats.memory_hits += 1u64
+                .Some(cached.retain())
+            } else {
+                .None
+            }
+        }
+        if hit is .Some(pso) {
+            let kind: shader_types.CacheOutcomeKind = if waited_in_flight { .InFlightWaitHit } else { .MemoryHit }
+            return .Hit { pso, meta: shader_types.CacheBuildMeta { outcome: kind, lookup_ns: 0, wait_ns: waited_ns, compile_ns: 0 } }
+        }
+        match core.in_flight_render.try_begin(k) {
+            .Leader => {
+                let re_hit: Option<port_metal4.RenderPipeline> = Shared.with_mutex(core.meta) { mut m =>
+                    let captured = !is_compacting || m.serializer_keys.contains(.Render { key: k })
+                    if captured && m.render_mem.lookup(k) is .Some(cached) {
+                        m.stats.memory_hits += 1u64
+                        .Some(cached.retain())
+                    } else {
+                        .None
+                    }
+                }
+                if re_hit is .Some(pso) {
+                    core.in_flight_render.finish(k)
+                    let kind: shader_types.CacheOutcomeKind = if waited_in_flight { .InFlightWaitHit } else { .MemoryHit }
+                    return .Hit { pso, meta: shader_types.CacheBuildMeta { outcome: kind, lookup_ns: 0, wait_ns: waited_ns, compile_ns: 0 } }
+                }
+                return .Proceed { waited_ns }
+            }
+            .Waiter { epoch } => {
+                let tw = std.sync.wait_clock_ns()
+                core.in_flight_render.wait(k, epoch)
+                waited_ns = std.u64.saturating_add(waited_ns, std.u64.saturating_sub(std.sync.wait_clock_ns(), tw))
+                waited_in_flight = true
+            }
+        }
+    }
+}
+
+priv fn build_render_v4_core(
+    core: PipelineCacheCore,
+    key: Option<shader_types.Hash128>,
+    vs_fn_desc: port_metal4.FunctionDescriptor,
+    fs_fn_desc: port_metal4.FunctionDescriptor,
+    linking: port_metal4.StageLinkingV4,
+    attrs: [port_metal4.VertexAttrDesc],
+    layouts: [port_metal4.VertexLayoutDescV3],
+    colors: [port_metal4.ColorAttachmentDesc],
+    opts: port_metal4.RenderPipelineOpts,
+    label: str,
+    archive_only: bool,
+) -> (port_metal4.RenderPipeline, shader_types.CacheBuildMeta) needs { port_metal4.Metal4Ffi } fails { metal_core.CoreError } {
+    let is_compacting = !archive_only && core.compacting.load(.Acquire) != 0u64
+    let waited_ns = match claim_render_slot(core, key, is_compacting) {
+        .Hit { pso, meta } => return (pso, meta)
+        .Proceed { waited_ns } => waited_ns
+    }
+    defer release_in_flight_render(core, key)
+
+    let expected: Option<pso_manifest.ExpectedCacheKey> = match key {
+        .Some(k) => .Some(.Render { key: k })
+        .None => .None
+    }
+    let cands = Shared.with_mutex(core.meta) { mut m => snapshot_candidates(m, expected) }
+    defer release_candidates(cands.view_of())
+    let t_lookup = std.sync.wait_clock_ns()
+    let found_pso: Option<(port_metal4.RenderPipeline, u64, port_metal4.Archive)> = .None
+    for i in 0u64..cands.len() {
+        let _ = core.archive_probes.fetch_add(1u64, .Relaxed)
+        let probe = try port_metal4.RenderPipeline.new_v4(
+            port_metal4.Compiler.null(),
+            [cands[i].archive],
+            port_metal4.PipelineSerializer.null(),
+            vs_fn_desc, fs_fn_desc, linking,
+            attrs, layouts, colors, opts, label,
+        )
+        if probe is .Ok(pso) {
+            found_pso = .Some((pso, cands[i].slot, cands[i].archive))
+            break
+        }
+    }
+    let lookup_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t_lookup)
+    if found_pso is .Some((pso, slot, matched_arc)) {
+        if is_compacting {
+            let t_re = std.sync.wait_clock_ns()
+            if try_compile_render_v4_once(
+                core, key, matched_arc, vs_fn_desc, fs_fn_desc, linking,
+                attrs, layouts, colors, opts, label,
+            ) is .Ok(re_pso) {
+                port_metal4.release(pso.handle())
+                let compile_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t_re)
+                Shared.with_mutex(core.meta) { mut m =>
+                    m.stats.lookup_nanos += lookup_ns
+                    m.stats.compile_nanos += compile_ns
+                }
+                return (re_pso, shader_types.CacheBuildMeta { outcome: .Compiled, lookup_ns, wait_ns: waited_ns, compile_ns })
+            }
+        }
+        Shared.with_mutex(core.meta) { mut m =>
+            m.stats.archive_hits += 1u64
+            m.stats.lookup_nanos += lookup_ns
+            if key is .Some(k) {
+                if !m.render_mem.contains(k) {
+                    m.render_mem.insert(k, pso.retain())
+                }
+                m.key_to_archive.insert(.Render { key: k }, slot)
+            }
+        }
+        return (pso, shader_types.CacheBuildMeta { outcome: .ArchiveHit, lookup_ns, wait_ns: waited_ns, compile_ns: 0 })
+    }
+    Shared.with_mutex(core.meta) { mut m => m.stats.lookup_nanos += lookup_ns }
+    if archive_only {
+        fail .ArchiveMiss { message: "render v4 pipeline $label missed loaded MTL4 archives in archive-only mode" }
+    }
+
+    let tp = std.sync.wait_clock_ns()
+    core.compile_limiter.acquire()
+    waited_ns = std.u64.saturating_add(waited_ns, std.u64.saturating_sub(std.sync.wait_clock_ns(), tp))
+    let t_compile_start = std.sync.wait_clock_ns()
+    let built_res = retry_on_xpc_interrupt(
+        core.xpc_gate,
+        { => try_compile_render_v4_once(core, key, port_metal4.Archive.null(), vs_fn_desc, fs_fn_desc, linking, attrs, layouts, colors, opts, label) },
+        { e => e.message() },
+    )
+    core.compile_limiter.release()
+    let compile_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t_compile_start)
+    match built_res {
+        .Ok(pso) => {
+            Shared.with_mutex(core.meta) { mut m => m.stats.compile_nanos += compile_ns }
+            (pso, shader_types.CacheBuildMeta { outcome: .Compiled, lookup_ns, wait_ns: waited_ns, compile_ns })
+        }
+        .Err(e) => {
+            Shared.with_mutex(core.meta) { mut m =>
+                m.stats.failures += 1u64
+                m.stats.compile_nanos += compile_ns
+            }
+            fail e
+        }
+    }
+}
+
+priv fn build_mesh_v4_core(
+    core: PipelineCacheCore,
+    key: Option<shader_types.Hash128>,
+    obj_fn_desc: port_metal4.FunctionDescriptor,
+    mesh_fn_desc: port_metal4.FunctionDescriptor,
+    fs_fn_desc: port_metal4.FunctionDescriptor,
+    linking: port_metal4.MeshLinkingV4,
+    colors: [port_metal4.ColorAttachmentDesc],
+    opts: port_metal4.MeshRenderPipelineOpts,
+    label: str,
+    archive_only: bool,
+) -> (port_metal4.RenderPipeline, shader_types.CacheBuildMeta) needs { port_metal4.Metal4Ffi } fails { metal_core.CoreError } {
+    let is_compacting = !archive_only && core.compacting.load(.Acquire) != 0u64
+    let waited_ns = match claim_render_slot(core, key, is_compacting) {
+        .Hit { pso, meta } => return (pso, meta)
+        .Proceed { waited_ns } => waited_ns
+    }
+    defer release_in_flight_render(core, key)
+
+    let expected: Option<pso_manifest.ExpectedCacheKey> = match key {
+        .Some(k) => .Some(.Render { key: k })
+        .None => .None
+    }
+    let cands = Shared.with_mutex(core.meta) { mut m => snapshot_candidates(m, expected) }
+    defer release_candidates(cands.view_of())
+    let t_lookup = std.sync.wait_clock_ns()
+    let found_pso: Option<(port_metal4.RenderPipeline, u64, port_metal4.Archive)> = .None
+    for i in 0u64..cands.len() {
+        let _ = core.archive_probes.fetch_add(1u64, .Relaxed)
+        let probe = try port_metal4.MeshRenderPipeline.new_v4(
+            port_metal4.Compiler.null(),
+            [cands[i].archive],
+            port_metal4.PipelineSerializer.null(),
+            obj_fn_desc, mesh_fn_desc, fs_fn_desc, linking,
+            colors, opts, label,
+        )
+        if probe is .Ok(pso) {
+            found_pso = .Some((pso, cands[i].slot, cands[i].archive))
+            break
+        }
+    }
+    let lookup_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t_lookup)
+    if found_pso is .Some((pso, slot, matched_arc)) {
+        if is_compacting {
+            let t_re = std.sync.wait_clock_ns()
+            if try_compile_mesh_v4_once(
+                core, key, matched_arc, obj_fn_desc, mesh_fn_desc, fs_fn_desc, linking,
+                colors, opts, label,
+            ) is .Ok(re_pso) {
+                port_metal4.release(pso.handle())
+                let compile_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t_re)
+                Shared.with_mutex(core.meta) { mut m =>
+                    m.stats.lookup_nanos += lookup_ns
+                    m.stats.compile_nanos += compile_ns
+                }
+                return (re_pso, shader_types.CacheBuildMeta { outcome: .Compiled, lookup_ns, wait_ns: waited_ns, compile_ns })
+            }
+        }
+        Shared.with_mutex(core.meta) { mut m =>
+            m.stats.archive_hits += 1u64
+            m.stats.lookup_nanos += lookup_ns
+            if key is .Some(k) {
+                if !m.render_mem.contains(k) {
+                    m.render_mem.insert(k, pso.retain())
+                }
+                m.key_to_archive.insert(.Render { key: k }, slot)
+            }
+        }
+        return (pso, shader_types.CacheBuildMeta { outcome: .ArchiveHit, lookup_ns, wait_ns: waited_ns, compile_ns: 0 })
+    }
+    Shared.with_mutex(core.meta) { mut m => m.stats.lookup_nanos += lookup_ns }
+    if archive_only {
+        fail .ArchiveMiss { message: "mesh v4 pipeline $label missed loaded MTL4 archives in archive-only mode" }
+    }
+
+    let tp = std.sync.wait_clock_ns()
+    core.compile_limiter.acquire()
+    waited_ns = std.u64.saturating_add(waited_ns, std.u64.saturating_sub(std.sync.wait_clock_ns(), tp))
+    let t_compile_start = std.sync.wait_clock_ns()
+    let built_res = retry_on_xpc_interrupt(
+        core.xpc_gate,
+        { => try_compile_mesh_v4_once(core, key, port_metal4.Archive.null(), obj_fn_desc, mesh_fn_desc, fs_fn_desc, linking, colors, opts, label) },
+        { e => e.message() },
+    )
+    core.compile_limiter.release()
+    let compile_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t_compile_start)
+    match built_res {
+        .Ok(pso) => {
+            Shared.with_mutex(core.meta) { mut m => m.stats.compile_nanos += compile_ns }
+            (pso, shader_types.CacheBuildMeta { outcome: .Compiled, lookup_ns, wait_ns: waited_ns, compile_ns })
+        }
+        .Err(e) => {
+            Shared.with_mutex(core.meta) { mut m =>
+                m.stats.failures += 1u64
+                m.stats.compile_nanos += compile_ns
+            }
+            fail e
+        }
+    }
+}
+
+/// Look up or compile a v4 compute pipeline (`MTL4FunctionDescriptor` +
+/// optional `MTL4StaticLinkingDescriptor`) with in-memory dedup, single-flight
+/// coalescing, indexed archive lookup, `CompileLimiter`, XPC retry, shared
+/// `compile_lock` serializer capture, dirty-counter bump, compaction re-harvest,
+/// and `pso_reset_batch` auto-reset.
+pub fn PipelineCache.probe_or_compile_compute_v4(
+    c: PipelineCache,
+    key: Option<shader_types.Hash128>,
+    fn_desc: port_metal4.FunctionDescriptor,
+    static_linking: port_metal4.StaticLinkingDescriptor,
+    opts: port_metal4.ComputePipelineOpts,
+    label: str,
+) -> (port_metal4.ComputePipeline, shader_types.CacheBuildMeta) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { metal_core.CoreError } {
+    let s = lock_cache(c)?
+    defer drop_cache_core_ffi(move s)
+    let archive_only = is_archive_only_mode()
+    let res: Result<(port_metal4.ComputePipeline, shader_types.CacheBuildMeta), metal_core.CoreError> = Shared.with(s) { core =>
+        let built = try build_compute_v4_core(core, key, fn_desc, static_linking, opts, label, archive_only)
+        if built is .Ok((_, meta)) && meta.outcome == .Compiled {
+            maybe_auto_reset_compiler(core)
+        }
+        built
+    }
+    res?
+}
+
+/// Look up or compile a v4 render pipeline (`MTL4FunctionDescriptor`s +
+/// optional `StageLinkingV4` + `VertexLayoutDescV3`) with full `PipelineCache`
+/// single-flight dedup, archive probe, serializer capture, dirty-counter bump,
+/// and compaction re-harvest.
+pub fn PipelineCache.probe_or_compile_render_v4(
+    c: PipelineCache,
+    key: Option<shader_types.Hash128>,
+    vs_fn_desc: port_metal4.FunctionDescriptor,
+    fs_fn_desc: port_metal4.FunctionDescriptor,
+    linking: port_metal4.StageLinkingV4,
+    attrs: [port_metal4.VertexAttrDesc],
+    layouts: [port_metal4.VertexLayoutDescV3],
+    colors: [port_metal4.ColorAttachmentDesc],
+    opts: port_metal4.RenderPipelineOpts,
+    label: str,
+) -> (port_metal4.RenderPipeline, shader_types.CacheBuildMeta) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { metal_core.CoreError } {
+    let s = lock_cache(c)?
+    defer drop_cache_core_ffi(move s)
+    let archive_only = is_archive_only_mode()
+    let res: Result<(port_metal4.RenderPipeline, shader_types.CacheBuildMeta), metal_core.CoreError> = Shared.with(s) { core =>
+        let built = try build_render_v4_core(
+            core, key, vs_fn_desc, fs_fn_desc, linking,
+            attrs, layouts, colors, opts, label, archive_only,
+        )
+        if built is .Ok((_, meta)) && meta.outcome == .Compiled {
+            maybe_auto_reset_compiler(core)
+        }
+        built
+    }
+    res?
+}
+
+/// Look up or compile a v4 mesh render pipeline (`MTL4FunctionDescriptor`s +
+/// optional `MeshLinkingV4`) with full `PipelineCache` single-flight dedup,
+/// archive probe, serializer capture, dirty-counter bump, and compaction re-harvest.
+pub fn PipelineCache.probe_or_compile_mesh_v4(
+    c: PipelineCache,
+    key: Option<shader_types.Hash128>,
+    obj_fn_desc: port_metal4.FunctionDescriptor,
+    mesh_fn_desc: port_metal4.FunctionDescriptor,
+    fs_fn_desc: port_metal4.FunctionDescriptor,
+    linking: port_metal4.MeshLinkingV4,
+    colors: [port_metal4.ColorAttachmentDesc],
+    opts: port_metal4.MeshRenderPipelineOpts,
+    label: str,
+) -> (port_metal4.RenderPipeline, shader_types.CacheBuildMeta) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { metal_core.CoreError } {
+    let s = lock_cache(c)?
+    defer drop_cache_core_ffi(move s)
+    let archive_only = is_archive_only_mode()
+    let res: Result<(port_metal4.RenderPipeline, shader_types.CacheBuildMeta), metal_core.CoreError> = Shared.with(s) { core =>
+        let built = try build_mesh_v4_core(
+            core, key, obj_fn_desc, mesh_fn_desc, fs_fn_desc, linking,
+            colors, opts, label, archive_only,
+        )
+        if built is .Ok((_, meta)) && meta.outcome == .Compiled {
+            maybe_auto_reset_compiler(core)
+        }
+        built
+    }
+    res?
+}

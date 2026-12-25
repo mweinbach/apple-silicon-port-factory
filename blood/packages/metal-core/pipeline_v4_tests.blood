@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live Metal 4 and unit tests for `PipelineCache.mark_archive_dirty`,
+/// `mark_archive_dirty_keyed`, `dirty_compile_count`, and serializer-backed
+/// `probe_or_compile_{compute,render,mesh}_v4`.
+namespace metal_core.pipeline
+
+priv fn u64_le_bytes(v: u64) -> [u8; 8] {
+    [
+        (v & 0xFFu64).to_u8(),
+        ((v >> 8u64) & 0xFFu64).to_u8(),
+        ((v >> 16u64) & 0xFFu64).to_u8(),
+        ((v >> 24u64) & 0xFFu64).to_u8(),
+        ((v >> 32u64) & 0xFFu64).to_u8(),
+        ((v >> 40u64) & 0xFFu64).to_u8(),
+        ((v >> 48u64) & 0xFFu64).to_u8(),
+        ((v >> 56u64) & 0xFFu64).to_u8(),
+    ]
+}
+
+test "PipelineCache mark_archive_dirty bumps dirty counter and persists external v4 compile" {
+    // Null cache is a clean no-op.
+    assert PipelineCache.null().dirty_compile_count() == 0u64
+    PipelineCache.null().mark_archive_dirty()
+    assert PipelineCache.null().dirty_compile_count() == 0u64
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+
+        let dev = ptest_device()?
+        let tmp = std.r#test.TempDir.with_prefix("metal_core_dirty_v4_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cfg = pso_manifest.PipelineCacheConfig {
+            dir: .Some(std.path.join(tmp.path(), "pso"))
+            max_archives: 8u64
+            flush_on_drop: false
+        }
+
+        let msl = "#include <metal_stdlib>\nusing namespace metal;\nconstant ulong kMask [[function_constant(0)]];\nkernel void ext_v4_cs(device ulong *o [[buffer(0)]]) { o[0] = kMask; }\n"
+        let c1 = PipelineCache.open_with_options(dev.dev, cfg, .None, 0u64, 1u64)?
+        assert c1.dirty_compile_count() == 0u64
+        assert !c1.has_pending_flush_work()
+        assert !c1.needs_flush()
+
+        let lib = c1.library_from_source("ext_v4", msl)?
+        defer port_metal4.release(lib.handle())
+        let fc = port_metal4.FunctionConstants.new()?
+        defer port_metal4.release(fc.handle())
+        let mask_bytes = u64_le_bytes(0xCAFE_BABE_0000_0001u64)
+        fc.set_at_index(mask_bytes, port_metal4.DATA_TYPE_ULONG, 0u32)?
+        let fd = port_metal4.FunctionDescriptor.specialized(lib, "ext_v4_cs", "", fc)?
+        defer port_metal4.release(fd.handle())
+
+        // External compile via `retain_compiler()` writes into the attached serializer
+        // without bumping `dirty`; `mark_archive_dirty()` publishes it on the next flush
+        // and marks it unkeyed so compaction does not prune it as an empty shard.
+        let comp = c1.retain_compiler()
+        defer port_metal4.release(comp.handle())
+        let ext_pso = port_metal4.ComputePipeline.new_v4(
+            comp, [], port_metal4.PipelineSerializer.null(), fd,
+            port_metal4.StaticLinkingDescriptor.null(),
+            port_metal4.ComputePipelineOpts.defaults(), "ext-v4-pso",
+        )?
+        port_metal4.release(ext_pso.handle())
+        assert c1.dirty_compile_count() == 0u64
+
+        c1.mark_archive_dirty()
+        assert c1.dirty_compile_count() == 1u64
+        assert c1.has_pending_flush_work()
+        assert c1.needs_flush()
+        assert c1.stats().compiles == 1u64
+
+        let flushed = c1.background_flush_step()?
+        assert flushed.outcome == .Flushed
+        assert flushed.written_path.is_some()
+        assert c1.dirty_compile_count() == 0u64
+        assert !c1.has_pending_flush_work()
+
+        // Compaction must keep the unkeyed shard intact (never prune as 0-key complete).
+        let cstats = c1.compact_archives()?
+        assert cstats.archives_pruned == 0u64
+        assert cstats.archives_kept >= 1u64
+        c1.close()
+
+        // Reopen and confirm the flushed specialized v4 PSO hits the archive in archive-only mode.
+        let c2 = PipelineCache.open(dev.dev, cfg)?
+        let (hit_pso, hit_meta) = run_archive_only() {
+            c2.probe_or_compile_compute_v4(
+                .None, fd, port_metal4.StaticLinkingDescriptor.null(),
+                port_metal4.ComputePipelineOpts.defaults(), "ext-v4-pso",
+            )?
+        }?
+        port_metal4.release(hit_pso.handle())
+        assert hit_meta.outcome == .ArchiveHit
+        assert c2.dirty_compile_count() == 0u64
+        c2.close()
+    }
+}
+
+test "PipelineCache probe_or_compile v4 compute render and mesh round trip through archive" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+
+        let dev = ptest_device()?
+        let tmp = std.r#test.TempDir.with_prefix("metal_core_probe_v4_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cfg = pso_manifest.PipelineCacheConfig {
+            dir: .Some(std.path.join(tmp.path(), "pso"))
+            max_archives: 8u64
+            flush_on_drop: false
+        }
+
+        let cs_msl = "#include <metal_stdlib>\nusing namespace metal;\nconstant ulong __port_tbuf_read_mask [[function_constant(0)]];\nkernel void v4_cs(device ulong *o [[buffer(0)]]) { o[0] = __port_tbuf_read_mask + 1ul; }\n"
+        let gfx_msl = "#include <metal_stdlib>\nusing namespace metal;\nconstant uint pf_spec_flags [[function_constant(0)]];\nvertex float4 v4_vs(uint vid [[vertex_id]]) { return float4(0, 0, 0, 1); }\nfragment float4 v4_fs() { return float4(float(pf_spec_flags), 0, 0, 1); }\n"
+        let mesh_msl = "#include <metal_stdlib>\nusing namespace metal;\nconstant uint pf_spec_flags [[function_constant(0)]];\nstruct VOut { float4 pos [[position]]; };\nusing Tri = metal::mesh<VOut, void, 3, 1, metal::topology::triangle>;\n[[mesh]] void v4_ms(Tri m, uint tid [[thread_position_in_threadgroup]]) {\n    if (tid == 0u) { m.set_primitive_count(pf_spec_flags == 0u ? 1u : 1u); VOut v; v.pos = float4(0,0,0,1); m.set_vertex(0, v); m.set_vertex(1, v); m.set_vertex(2, v); m.set_index(0, 0); m.set_index(1, 1); m.set_index(2, 2); }\n}\nfragment float4 v4_mps() { return float4(1, 0, 0, 1); }\n"
+
+        let c1 = PipelineCache.open_with_options(dev.dev, cfg, .None, 0u64, 2u64)?
+        let cs_lib = c1.library_from_source("v4_cs", cs_msl)?
+        let gfx_lib = c1.library_from_source("v4_gfx", gfx_msl)?
+        let mesh_lib = c1.library_from_source("v4_mesh", mesh_msl)?
+        let fc_cs = port_metal4.FunctionConstants.new()?
+        let fc_u32 = port_metal4.FunctionConstants.new()?
+        let mb = u64_le_bytes(0x100u64)
+        fc_cs.set_named(mb, port_metal4.DATA_TYPE_ULONG, "__port_tbuf_read_mask")?
+        fc_u32.set_u32(0u32, 3u32)?
+
+        let cs_fd = port_metal4.FunctionDescriptor.specialized(cs_lib, "v4_cs", "", fc_cs)?
+        let vs_fd = port_metal4.FunctionDescriptor.library(gfx_lib, "v4_vs")?
+        let fs_fd = port_metal4.FunctionDescriptor.specialized(gfx_lib, "v4_fs", "", fc_u32)?
+        let ms_fd = port_metal4.FunctionDescriptor.specialized(mesh_lib, "v4_ms", "", fc_u32)?
+        let mps_fd = port_metal4.FunctionDescriptor.library(mesh_lib, "v4_mps")?
+        defer {
+            port_metal4.release(mps_fd.handle())
+            port_metal4.release(ms_fd.handle())
+            port_metal4.release(fs_fd.handle())
+            port_metal4.release(vs_fd.handle())
+            port_metal4.release(cs_fd.handle())
+            port_metal4.release(fc_u32.handle())
+            port_metal4.release(fc_cs.handle())
+            port_metal4.release(mesh_lib.handle())
+            port_metal4.release(gfx_lib.handle())
+            port_metal4.release(cs_lib.handle())
+        }
+
+        let k_cs = shader_types.Hash128.from_parts(0x7401u64, 1u64)
+        let k_gfx = shader_types.Hash128.from_parts(0x7401u64, 2u64)
+        let k_mesh = shader_types.Hash128.from_parts(0x7401u64, 3u64)
+        let colors = [port_metal4.ColorAttachmentDesc.opaque(port_metal4.PIXEL_FORMAT_RGBA8_UNORM)]
+        let ropts = port_metal4.RenderPipelineOpts.defaults()
+        let mopts = port_metal4.MeshRenderPipelineOpts.defaults()
+
+        // Cold compiles bump dirty_compile_count 1 -> 2 -> 3.
+        let (p_cs1, m_cs1) = c1.probe_or_compile_compute_v4(
+            .Some(k_cs), cs_fd, port_metal4.StaticLinkingDescriptor.null(),
+            port_metal4.ComputePipelineOpts.defaults(), "v4-cs",
+        )?
+        port_metal4.release(p_cs1.handle())
+        assert m_cs1.outcome == .Compiled
+        assert c1.dirty_compile_count() == 1u64
+
+        // Second lookup is a MemoryHit and does not bump dirty_compile_count.
+        let (p_cs_mem, m_cs_mem) = c1.probe_or_compile_compute_v4(
+            .Some(k_cs), cs_fd, port_metal4.StaticLinkingDescriptor.null(),
+            port_metal4.ComputePipelineOpts.defaults(), "v4-cs",
+        )?
+        port_metal4.release(p_cs_mem.handle())
+        assert m_cs_mem.outcome == .MemoryHit
+        assert c1.dirty_compile_count() == 1u64
+
+        let (p_g1, m_g1) = c1.probe_or_compile_render_v4(
+            .Some(k_gfx), vs_fd, fs_fd, port_metal4.StageLinkingV4.none(),
+            [], [], colors, ropts, "v4-gfx",
+        )?
+        port_metal4.release(p_g1.handle())
+        assert m_g1.outcome == .Compiled
+        assert c1.dirty_compile_count() == 2u64
+        assert c1.needs_flush()
+
+        let (p_m1, m_m1) = c1.probe_or_compile_mesh_v4(
+            .Some(k_mesh), port_metal4.FunctionDescriptor.null(), ms_fd, mps_fd,
+            port_metal4.MeshLinkingV4.none(), colors, mopts, "v4-mesh",
+        )?
+        port_metal4.release(p_m1.handle())
+        assert m_m1.outcome == .Compiled
+        assert c1.dirty_compile_count() == 3u64
+
+        // Also test `mark_archive_dirty_keyed` on a synthetic key bumps dirty counter cleanly.
+        let k_extra = shader_types.Hash128.from_parts(0x7401u64, 99u64)
+        c1.mark_archive_dirty_keyed(.Compute { key: k_extra })
+        assert c1.dirty_compile_count() == 4u64
+
+        let path_opt = c1.flush()?
+        assert path_opt.is_some()
+        assert c1.dirty_compile_count() == 0u64
+        assert c1.has_indexed_compute_key(k_cs)
+        assert c1.has_indexed_render_key(k_gfx)
+        assert c1.has_indexed_render_key(k_mesh)
+        assert c1.has_indexed_compute_key(k_extra)
+        c1.close()
+
+        // Reopen: all 3 v4 pipelines hit the persisted archive in archive-only mode.
+        let c2 = PipelineCache.open(dev.dev, cfg)?
+        let (p_cs2, m_cs2) = run_archive_only() {
+            c2.probe_or_compile_compute_v4(
+                .Some(k_cs), cs_fd, port_metal4.StaticLinkingDescriptor.null(),
+                port_metal4.ComputePipelineOpts.defaults(), "v4-cs",
+            )?
+        }?
+        port_metal4.release(p_cs2.handle())
+        assert m_cs2.outcome == .ArchiveHit
+
+        let (p_g2, m_g2) = run_archive_only() {
+            c2.probe_or_compile_render_v4(
+                .Some(k_gfx), vs_fd, fs_fd, port_metal4.StageLinkingV4.none(),
+                [], [], colors, ropts, "v4-gfx",
+            )?
+        }?
+        port_metal4.release(p_g2.handle())
+        assert m_g2.outcome == .ArchiveHit
+
+        let (p_m2, m_m2) = run_archive_only() {
+            c2.probe_or_compile_mesh_v4(
+                .Some(k_mesh), port_metal4.FunctionDescriptor.null(), ms_fd, mps_fd,
+                port_metal4.MeshLinkingV4.none(), colors, mopts, "v4-mesh",
+            )?
+        }?
+        port_metal4.release(p_m2.handle())
+        assert m_m2.outcome == .ArchiveHit
+
+        // Missing key in archive-only mode fails honestly with ArchiveMiss.
+        let k_miss = shader_types.Hash128.from_parts(0x7401u64, 777u64)
+        let miss_fc = port_metal4.FunctionConstants.new()?
+        defer port_metal4.release(miss_fc.handle())
+        let mb2 = u64_le_bytes(0x999u64)
+        miss_fc.set_named(mb2, port_metal4.DATA_TYPE_ULONG, "__port_tbuf_read_mask")?
+        let miss_fd = port_metal4.FunctionDescriptor.specialized(cs_lib, "v4_cs", "", miss_fc)?
+        defer port_metal4.release(miss_fd.handle())
+        let miss_res = try run_archive_only() {
+            c2.probe_or_compile_compute_v4(
+                .Some(k_miss), miss_fd, port_metal4.StaticLinkingDescriptor.null(),
+                port_metal4.ComputePipelineOpts.defaults(), "v4-cs-miss",
+            )?
+        }
+        assert miss_res is .Err(.ArchiveMiss { .. })
+        c2.close()
+    }
+}

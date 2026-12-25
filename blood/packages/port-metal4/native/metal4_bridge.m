@@ -35,6 +35,138 @@ extern void *objc_autoreleasePoolPush(void);
 extern void  objc_autoreleasePoolPop(void *pool);
 
 // ---------------------------------------------------------------------------
+// Cached OS availability (macOS/iOS 26.0 & 27.0) and per-class selector cache
+// ---------------------------------------------------------------------------
+// Bit 0: initialized; bit 1: macOS 26.0 / iOS 26.0; bit 2: macOS 27.0 / iOS 27.0.
+static _Atomic uint32_t g_aspf_avail_bits = 0u;
+
+static __attribute__((noinline)) uint32_t aspf_init_avail_bits(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        uint32_t bits = 1u;
+        if (@available(macOS 26.0, iOS 26.0, *)) {
+            bits |= (1u << 1);
+        }
+        if (@available(macOS 27.0, iOS 27.0, *)) {
+            bits |= (1u << 2);
+        }
+        atomic_store_explicit(&g_aspf_avail_bits, bits, memory_order_release);
+    });
+    return atomic_load_explicit(&g_aspf_avail_bits, memory_order_acquire);
+}
+
+static inline uint32_t aspf_avail_bits(void) {
+    uint32_t bits = atomic_load_explicit(&g_aspf_avail_bits, memory_order_acquire);
+    return __builtin_expect(bits != 0u, 1) ? bits : aspf_init_avail_bits();
+}
+
+static inline BOOL aspf_has_mtl26(void) {
+    return (aspf_avail_bits() & (1u << 1)) != 0u;
+}
+
+static inline BOOL aspf_has_mtl27(void) {
+    return (aspf_avail_bits() & (1u << 2)) != 0u;
+}
+
+int32_t aspf_mtl4_has_os_support(void) {
+    return aspf_has_mtl26() ? 1 : 0;
+}
+
+#define ASPF_MTL_AVAIL_PUSH \
+    _Pragma("clang diagnostic push") \
+    _Pragma("clang diagnostic ignored \"-Wunguarded-availability-new\"")
+#define ASPF_MTL_AVAIL_POP \
+    _Pragma("clang diagnostic pop")
+
+// Wait-free 4-way class-keyed cache for respondsToSelector: / isKindOfClass:.
+// Each slot stores 0 (empty) or ((uintptr_t)cls | 1u | (yes ? 2u : 0u)).
+// Keying by concrete object_getClass(obj) isolates distinct GPU device classes,
+// GPUDebug/capture wrappers, and unrelated classes; >4 distinct classes fall
+// through directly without thrashing slots 0..3.
+typedef struct {
+    _Atomic uintptr_t slots[4];
+} aspf_cls_cache_t;
+
+static inline void aspf_cls_cache_insert(aspf_cls_cache_t *cache, uintptr_t cls_bits, BOOL yes) {
+    uintptr_t encoded = cls_bits | (uintptr_t)1u | (yes ? (uintptr_t)2u : (uintptr_t)0u);
+    for (size_t i = 0u; i < 4u; ++i) {
+        uintptr_t expected = 0u;
+        if (atomic_compare_exchange_strong_explicit(
+                &cache->slots[i], &expected, encoded,
+                memory_order_relaxed, memory_order_relaxed)) {
+            return;
+        }
+        if ((expected & ~(uintptr_t)3u) == cls_bits) {
+            return;
+        }
+    }
+}
+
+static __attribute__((noinline)) BOOL aspf_responds_cached_slow(
+    aspf_cls_cache_t *cache, __unsafe_unretained id obj, uintptr_t cls_bits, SEL sel
+) {
+    for (size_t i = 1u; i < 4u; ++i) {
+        uintptr_t e = atomic_load_explicit(&cache->slots[i], memory_order_relaxed);
+        if ((e & ~(uintptr_t)3u) == cls_bits) {
+            return (e & (uintptr_t)2u) != 0u;
+        }
+    }
+    BOOL yes = [obj respondsToSelector:sel];
+    aspf_cls_cache_insert(cache, cls_bits, yes);
+    return yes;
+}
+
+static inline BOOL aspf_responds_cached(aspf_cls_cache_t *cache, __unsafe_unretained id obj, SEL sel) {
+    if (obj == nil) {
+        return NO;
+    }
+    uintptr_t cls_bits = (uintptr_t)(__bridge const void *)object_getClass(obj);
+    if (__builtin_expect(cls_bits == 0u || (cls_bits & (uintptr_t)3u) != 0u, 0)) {
+        return [obj respondsToSelector:sel];
+    }
+    uintptr_t e0 = atomic_load_explicit(&cache->slots[0], memory_order_relaxed);
+    if (__builtin_expect((e0 & ~(uintptr_t)3u) == cls_bits, 1)) {
+        return (e0 & (uintptr_t)2u) != 0u;
+    }
+    return aspf_responds_cached_slow(cache, obj, cls_bits, sel);
+}
+
+static __attribute__((noinline)) BOOL aspf_is_fn_constants_slow(
+    aspf_cls_cache_t *cache, __unsafe_unretained id obj, uintptr_t cls_bits
+) {
+    for (size_t i = 1u; i < 4u; ++i) {
+        uintptr_t e = atomic_load_explicit(&cache->slots[i], memory_order_relaxed);
+        if ((e & ~(uintptr_t)3u) == cls_bits) {
+            return (e & (uintptr_t)2u) != 0u;
+        }
+    }
+    BOOL yes = [obj isKindOfClass:[MTLFunctionConstantValues class]];
+    aspf_cls_cache_insert(cache, cls_bits, yes);
+    return yes;
+}
+
+static inline BOOL aspf_is_fn_constants(__unsafe_unretained id obj) {
+    static aspf_cls_cache_t cache;
+    if (obj == nil) {
+        return NO;
+    }
+    uintptr_t cls_bits = (uintptr_t)(__bridge const void *)object_getClass(obj);
+    if (__builtin_expect(cls_bits == 0u || (cls_bits & (uintptr_t)3u) != 0u, 0)) {
+        return [obj isKindOfClass:[MTLFunctionConstantValues class]];
+    }
+    uintptr_t e0 = atomic_load_explicit(&cache.slots[0], memory_order_relaxed);
+    if (__builtin_expect((e0 & ~(uintptr_t)3u) == cls_bits, 1)) {
+        return (e0 & (uintptr_t)2u) != 0u;
+    }
+    return aspf_is_fn_constants_slow(&cache, obj, cls_bits);
+}
+
+#define ASPF_RESPONDS(obj, sel_name) ({ \
+    static aspf_cls_cache_t _aspf_sc; \
+    aspf_responds_cached(&_aspf_sc, (obj), @selector(sel_name)); \
+})
+
+// ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
 static inline aspf_mtl_t aspf_wrap(id obj) {
@@ -165,16 +297,16 @@ static MTLCompileOptions *aspf_make_compile_options(
     }
     if (lang_version != 0) {
         if (lang_version == 0x40001u) {
-            if (@available(macOS 27.0, iOS 27.0, *)) {
+            if (aspf_has_mtl27()) { ASPF_MTL_AVAIL_PUSH
                 opts.languageVersion = MTLLanguageVersion4_1;
-            } else {
+            ASPF_MTL_AVAIL_POP } else {
                 aspf_write_err_cstr(err, err_cap, "MSL 4.1 requires macOS 27.0 / iOS 27.0 or later");
                 return nil;
             }
         } else if (lang_version == 0x40000u) {
-            if (@available(macOS 26.0, iOS 26.0, *)) {
+            if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
                 opts.languageVersion = MTLLanguageVersion4_0;
-            } else {
+            ASPF_MTL_AVAIL_POP } else {
                 aspf_write_err_cstr(err, err_cap, "MSL 4.0 requires macOS 26.0 / iOS 26.0 or later");
                 return nil;
             }
@@ -203,12 +335,12 @@ static MTLCompileOptions *aspf_make_compile_options(
     }
     if (round_to_zero != 0) {
         BOOL applied = NO;
-        if (@available(macOS 27.0, iOS 27.0, *)) {
+        if (aspf_has_mtl27()) { ASPF_MTL_AVAIL_PUSH
             if ([opts respondsToSelector:@selector(setFloatingPointConversionRoundingMode:)]) {
                 opts.floatingPointConversionRoundingMode = MTLFloatingPointConversionRoundingModeTowardZero;
                 applied = YES;
             }
-        }
+        ASPF_MTL_AVAIL_POP }
         if (!applied) {
             aspf_write_err_cstr(err, err_cap, "floatingPointConversionRoundingMode requires macOS 27.0 / iOS 27.0 or later");
             return nil;
@@ -588,9 +720,9 @@ int32_t aspf_mtl_device_supports_metal4(aspf_mtl_t dev_h) {
     if (dev == nil) {
         return 0;
     }
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         return [dev supportsFamily:MTLGPUFamilyMetal4] ? 1 : 0;
-    }
+    ASPF_MTL_AVAIL_POP }
     return 0;
 }
 
@@ -635,14 +767,14 @@ int32_t aspf_mtl_device_is_shader_validation_active(aspf_mtl_t dev_h) {
         }
         BOOL active = aspf_has_gpu_debug_wrapper(dev);
         if (!active) {
-            if (@available(macOS 26.0, iOS 26.0, *)) {
+            if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
                 if ([dev respondsToSelector:@selector(newCommandBuffer)]) {
                     id<MTL4CommandBuffer> cb = [dev newCommandBuffer];
                     if (cb != nil && aspf_has_gpu_debug_wrapper(cb)) {
                         active = YES;
                     }
                 }
-            }
+            ASPF_MTL_AVAIL_POP }
         }
         objc_setAssociatedObject(dev, &kAspfShaderValKey, active ? @YES : @NO, OBJC_ASSOCIATION_RETAIN);
         return active ? 1 : 0;
@@ -651,7 +783,7 @@ int32_t aspf_mtl_device_is_shader_validation_active(aspf_mtl_t dev_h) {
 
 uint64_t aspf_mtl_allocation_size(aspf_mtl_t alloc_h) {
     id obj = aspf_unwrap(alloc_h);
-    if (obj == nil || ![obj respondsToSelector:@selector(allocatedSize)]) {
+    if (obj == nil || !ASPF_RESPONDS(obj, allocatedSize)) {
         return 0;
     }
     return (uint64_t)[(id<MTLAllocation>)obj allocatedSize];
@@ -810,74 +942,74 @@ aspf_mtl_t aspf_mtl4_queue_new(aspf_mtl_t dev_h) {
     if (dev == nil) {
         return 0;
     }
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         @autoreleasepool {
             id<MTL4CommandQueue> q = [dev newMTL4CommandQueue];
             aspf_track_owning_device(q, dev);
             return aspf_wrap(q);
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     return 0;
 }
 
 void aspf_mtl4_queue_add_residency(aspf_mtl_t q_h, aspf_mtl_t set_h) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)aspf_unwrap(q_h);
         id<MTLResidencySet> set = (id<MTLResidencySet>)aspf_unwrap(set_h);
         if (q != nil && set != nil) {
             [q addResidencySet:set];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_queue_remove_residency(aspf_mtl_t q_h, aspf_mtl_t set_h) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)aspf_unwrap(q_h);
         id<MTLResidencySet> set = (id<MTLResidencySet>)aspf_unwrap(set_h);
         if (q != nil && set != nil) {
             [q removeResidencySet:set];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_queue_signal_event(aspf_mtl_t q_h, aspf_mtl_t ev_h, uint64_t value) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)aspf_unwrap(q_h);
         id<MTLEvent> ev = (id<MTLEvent>)aspf_unwrap(ev_h);
         if (q != nil && ev != nil) {
             [q signalEvent:ev value:value];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_queue_wait_event(aspf_mtl_t q_h, aspf_mtl_t ev_h, uint64_t value) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)aspf_unwrap(q_h);
         id<MTLEvent> ev = (id<MTLEvent>)aspf_unwrap(ev_h);
         if (q != nil && ev != nil) {
             [q waitForEvent:ev value:value];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_queue_signal_drawable(aspf_mtl_t q_h, aspf_mtl_t drawable_h) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)aspf_unwrap(q_h);
         id<MTLDrawable> dr = (id<MTLDrawable>)aspf_unwrap(drawable_h);
         if (q != nil && dr != nil) {
             [q signalDrawable:dr];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_queue_wait_drawable(aspf_mtl_t q_h, aspf_mtl_t drawable_h) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)aspf_unwrap(q_h);
         id<MTLDrawable> dr = (id<MTLDrawable>)aspf_unwrap(drawable_h);
         if (q != nil && dr != nil) {
             [q waitForDrawable:dr];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 API_AVAILABLE(macos(26.0), ios(26.0))
@@ -929,7 +1061,7 @@ int32_t aspf_mtl4_queue_commit(
     uint64_t optional_inflight_atomic_addr,
     uint64_t optional_signal_sem
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)aspf_unwrap(q_h);
         if (q == nil || cbs == NULL || count == 0) {
             return -1;
@@ -965,7 +1097,7 @@ int32_t aspf_mtl4_queue_commit(
             }
             return aspf_mtl4_commit_impl(q, cbs, count, opts, NULL, 0) ? 0 : -1;
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     return -1;
 }
 
@@ -973,7 +1105,7 @@ int32_t aspf_mtl4_queue_commit_sync(
     aspf_mtl_t q_h, const aspf_mtl_t *cbs, uint32_t count,
     char *err, uint32_t err_cap
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)aspf_unwrap(q_h);
         if (q == nil || cbs == NULL || count == 0) {
             aspf_write_err_cstr(err, err_cap, "invalid queue or empty command buffer slice");
@@ -1005,7 +1137,7 @@ int32_t aspf_mtl4_queue_commit_sync(
             }
             return 0;
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "Metal 4 requires macOS 26.0 / iOS 26.0 or later");
     return -1;
 }
@@ -1015,30 +1147,30 @@ aspf_mtl_t aspf_mtl4_allocator_new(aspf_mtl_t dev_h) {
     if (dev == nil) {
         return 0;
     }
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         @autoreleasepool {
             id<MTL4CommandAllocator> alloc = [dev newCommandAllocator];
             aspf_track_owning_device(alloc, dev);
             return aspf_wrap(alloc);
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     return 0;
 }
 
 void aspf_mtl4_allocator_reset(aspf_mtl_t alloc_h) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandAllocator> alloc = (id<MTL4CommandAllocator>)aspf_unwrap(alloc_h);
         if (alloc != nil) {
             [alloc reset];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 uint64_t aspf_mtl4_allocator_allocated_size(aspf_mtl_t alloc_h) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandAllocator> alloc = (id<MTL4CommandAllocator>)aspf_unwrap(alloc_h);
         return alloc != nil ? [alloc allocatedSize] : 0;
-    }
+    ASPF_MTL_AVAIL_POP }
     return 0;
 }
 
@@ -1047,43 +1179,43 @@ aspf_mtl_t aspf_mtl4_cb_new(aspf_mtl_t dev_h) {
     if (dev == nil) {
         return 0;
     }
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         @autoreleasepool {
             id<MTL4CommandBuffer> cb = [dev newCommandBuffer];
             aspf_track_owning_device(cb, dev);
             return aspf_wrap(cb);
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     return 0;
 }
 
 void aspf_mtl4_cb_begin(aspf_mtl_t cb_h, aspf_mtl_t alloc_h) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)aspf_unwrap(cb_h);
         id<MTL4CommandAllocator> alloc = (id<MTL4CommandAllocator>)aspf_unwrap(alloc_h);
         if (cb != nil && alloc != nil) {
             [cb beginCommandBufferWithAllocator:alloc];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_cb_end(aspf_mtl_t cb_h) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)aspf_unwrap(cb_h);
         if (cb != nil) {
             [cb endCommandBuffer];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_cb_use_residency(aspf_mtl_t cb_h, aspf_mtl_t set_h) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)aspf_unwrap(cb_h);
         id<MTLResidencySet> set = (id<MTLResidencySet>)aspf_unwrap(set_h);
         if (cb != nil && set != nil) {
             [cb useResidencySet:set];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 // ---------------------------------------------------------------------------
@@ -1211,7 +1343,7 @@ aspf_mtl_t aspf_mtl4_compiler_new_with_serializer(
     aspf_mtl_t dev_h, aspf_mtl_t serializer_opt, const char *label,
     char *err, uint32_t err_cap
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTLDevice> dev = (id<MTLDevice>)aspf_unwrap(dev_h);
         if (dev == nil || !aspf_handle_opt_valid(serializer_opt)) {
             aspf_write_err_cstr(err, err_cap, dev == nil ? "null MTLDevice" : "invalid pipeline data set serializer handle");
@@ -1245,7 +1377,7 @@ aspf_mtl_t aspf_mtl4_compiler_new_with_serializer(
             }
             return aspf_wrap(compiler);
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "Metal 4 requires macOS 26.0 / iOS 26.0 or later");
     return 0;
 }
@@ -1255,7 +1387,7 @@ aspf_mtl_t aspf_mtl4_compiler_new(aspf_mtl_t dev_h, char *err, uint32_t err_cap)
 }
 
 aspf_mtl_t aspf_mtl4_archive_new_from_path(aspf_mtl_t dev_h, const char *path, char *err, uint32_t err_cap) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTLDevice> dev = (id<MTLDevice>)aspf_unwrap(dev_h);
         if (dev == nil || !aspf_cstr_nonempty(path)) {
             aspf_write_err_cstr(err, err_cap, "null MTLDevice or empty archive path");
@@ -1282,13 +1414,13 @@ aspf_mtl_t aspf_mtl4_archive_new_from_path(aspf_mtl_t dev_h, const char *path, c
             }
             return aspf_wrap(archive);
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "Metal 4 requires macOS 26.0 / iOS 26.0 or later");
     return 0;
 }
 
 aspf_mtl_t aspf_mtl4_serializer_new(aspf_mtl_t dev_h, uint32_t config_flags, char *err, uint32_t err_cap) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTLDevice> dev = (id<MTLDevice>)aspf_unwrap(dev_h);
         if (dev == nil) {
             aspf_write_err_cstr(err, err_cap, "null MTLDevice");
@@ -1316,13 +1448,13 @@ aspf_mtl_t aspf_mtl4_serializer_new(aspf_mtl_t dev_h, uint32_t config_flags, cha
             }
             return aspf_wrap(ser);
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "Metal 4 requires macOS 26.0 / iOS 26.0 or later");
     return 0;
 }
 
 int32_t aspf_mtl4_serializer_write_path(aspf_mtl_t ser_h, const char *path, char *err, uint32_t err_cap) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4PipelineDataSetSerializer> ser = (id<MTL4PipelineDataSetSerializer>)aspf_unwrap(ser_h);
         if (ser == nil || !aspf_cstr_nonempty(path)) {
             aspf_write_err_cstr(err, err_cap, "null serializer or empty path");
@@ -1351,7 +1483,7 @@ int32_t aspf_mtl4_serializer_write_path(aspf_mtl_t ser_h, const char *path, char
             }
             return rc;
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "Metal 4 requires macOS 26.0 / iOS 26.0 or later");
     return -1;
 }
@@ -1361,7 +1493,7 @@ aspf_mtl_t aspf_mtl4_binary_fn_new(
     aspf_mtl_t lib_h, const char *fn_name, const char *out_name,
     uint32_t options, char *err, uint32_t err_cap
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4Compiler> compiler = (id<MTL4Compiler>)aspf_unwrap(compiler_opt);
         id<MTL4Archive> archive = (id<MTL4Archive>)aspf_unwrap(archive_opt);
         id<MTLLibrary> lib = (id<MTLLibrary>)aspf_unwrap(lib_h);
@@ -1426,16 +1558,16 @@ aspf_mtl_t aspf_mtl4_binary_fn_new(
             }
             return aspf_wrap(bfn);
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "Metal 4 requires macOS 26.0 / iOS 26.0 or later");
     return 0;
 }
 
 uint32_t aspf_mtl4_binary_fn_type(aspf_mtl_t bfn_h) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4BinaryFunction> bfn = (id<MTL4BinaryFunction>)aspf_unwrap(bfn_h);
         return bfn != nil ? (uint32_t)[bfn functionType] : 0;
-    }
+    ASPF_MTL_AVAIL_POP }
     return 0;
 }
 
@@ -1506,7 +1638,7 @@ aspf_mtl_t aspf_mtl4_compiler_library_from_source(
     uint32_t lang_version, int32_t math_mode, int32_t round_to_zero,
     char *err, uint32_t err_cap
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4Compiler> compiler = (id<MTL4Compiler>)aspf_unwrap(compiler_h);
         if (compiler == nil || src == NULL || len == 0) {
             aspf_write_err_cstr(err, err_cap, "null MTL4Compiler or empty MSL source");
@@ -1544,7 +1676,7 @@ aspf_mtl_t aspf_mtl4_compiler_library_from_source(
             }
             return aspf_wrap(lib);
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "Metal 4 requires macOS 26.0 / iOS 26.0 or later");
     return 0;
 }
@@ -1572,7 +1704,7 @@ int32_t aspf_mtl_runtime_supports_msl41(void) {
     static dispatch_once_t once;
     static int32_t supported = 0;
     dispatch_once(&once, ^{
-        if (@available(macOS 27.0, iOS 27.0, *)) {
+        if (aspf_has_mtl27()) { ASPF_MTL_AVAIL_PUSH
             @autoreleasepool {
                 id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
                 if (dev == nil) {
@@ -1595,7 +1727,7 @@ int32_t aspf_mtl_runtime_supports_msl41(void) {
                     supported = 0;
                 }
             }
-        }
+        ASPF_MTL_AVAIL_POP }
     });
     return supported;
 }
@@ -1604,14 +1736,14 @@ int32_t aspf_mtl_supports_rtz_fp_conversion(void) {
     static dispatch_once_t once;
     static int32_t avail = 0;
     dispatch_once(&once, ^{
-        if (@available(macOS 27.0, iOS 27.0, *)) {
+        if (aspf_has_mtl27()) { ASPF_MTL_AVAIL_PUSH
             @autoreleasepool {
                 // MTLCompileOptions is a class cluster (alloc yields MTLCompileOptionsInternal),
                 // so probe an instance rather than [MTLCompileOptions instancesRespondToSelector:].
                 MTLCompileOptions *opts = [MTLCompileOptions new];
                 avail = (opts != nil && [opts respondsToSelector:@selector(setFloatingPointConversionRoundingMode:)]) ? 1 : 0;
             }
-        }
+        ASPF_MTL_AVAIL_POP }
     });
     return avail;
 }
@@ -2029,12 +2161,12 @@ int32_t aspf_mtl_supports_tex_view_min_lod(void) {
     static dispatch_once_t once;
     static int32_t avail = 0;
     dispatch_once(&once, ^{
-        if (@available(macOS 27.0, iOS 27.0, *)) {
+        if (aspf_has_mtl27()) { ASPF_MTL_AVAIL_PUSH
             Class cls = NSClassFromString(@"MTLTextureViewDescriptor");
             if (cls != Nil && [cls instancesRespondToSelector:@selector(setMinLOD:)]) {
                 avail = 1;
             }
-        }
+        ASPF_MTL_AVAIL_POP }
     });
     return avail;
 }
@@ -2043,7 +2175,7 @@ uint32_t aspf_mtl_supports_compute_scheduling(void) {
     static dispatch_once_t once;
     static uint32_t mask = 0;
     dispatch_once(&once, ^{
-        if (@available(macOS 27.0, iOS 27.0, *)) {
+        if (aspf_has_mtl27()) { ASPF_MTL_AVAIL_PUSH
             Class cls = NSClassFromString(@"MTL4ComputePipelineDescriptor");
             if (cls != Nil) {
                 if ([cls instancesRespondToSelector:@selector(setForwardProgressUsage:)]) {
@@ -2056,7 +2188,7 @@ uint32_t aspf_mtl_supports_compute_scheduling(void) {
                     mask |= 1u << 2;
                 }
             }
-        }
+        ASPF_MTL_AVAIL_POP }
     });
     return mask;
 }
@@ -2079,9 +2211,9 @@ aspf_mtl_t aspf_mtl_texture_new_view(
         MTLTextureSwizzleChannels sw = aspf_unpack_swizzle(swizzle_rgba_packed);
         id<MTLTexture> view = nil;
         if (min_lod >= 0.0f) {
-            if (@available(macOS 27.0, iOS 27.0, *)) {
+            if (aspf_has_mtl27()) { ASPF_MTL_AVAIL_PUSH
                 if (!aspf_mtl_supports_tex_view_min_lod() ||
-                    ![tex respondsToSelector:@selector(newTextureViewWithDescriptor:)]) {
+                    !ASPF_RESPONDS(tex, newTextureViewWithDescriptor:)) {
                     return 0;
                 }
                 MTLTextureViewDescriptor *vd = nil;
@@ -2101,7 +2233,7 @@ aspf_mtl_t aspf_mtl_texture_new_view(
                     view = nil;
                 }
                 return aspf_wrap(view);
-            }
+            ASPF_MTL_AVAIL_POP }
             return 0;
         }
         @try {
@@ -2169,7 +2301,7 @@ aspf_mtl_t aspf_mtl4_arg_table_new_v2(
     int32_t init_bindings, int32_t support_attr_strides, const char *label,
     char *err, uint32_t err_cap
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTLDevice> dev = (id<MTLDevice>)aspf_unwrap(dev_h);
         if (dev == nil) {
             aspf_write_err_cstr(err, err_cap, "null MTLDevice");
@@ -2205,7 +2337,7 @@ aspf_mtl_t aspf_mtl4_arg_table_new_v2(
             }
             return aspf_wrap(tbl);
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "Metal 4 requires macOS 26.0 / iOS 26.0 or later");
     return 0;
 }
@@ -2218,30 +2350,30 @@ aspf_mtl_t aspf_mtl4_arg_table_new(
 }
 
 void aspf_mtl4_arg_table_set_address(aspf_mtl_t tbl_h, uint64_t gpu_addr, uint32_t idx) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4ArgumentTable> tbl = (id<MTL4ArgumentTable>)aspf_unwrap(tbl_h);
         if (tbl != nil) {
             [tbl setAddress:gpu_addr atIndex:(NSUInteger)idx];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_arg_table_set_texture(aspf_mtl_t tbl_h, uint64_t res_id, uint32_t idx) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4ArgumentTable> tbl = (id<MTL4ArgumentTable>)aspf_unwrap(tbl_h);
         if (tbl != nil) {
             [tbl setTexture:aspf_resource_id_from_u64(res_id) atIndex:(NSUInteger)idx];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_arg_table_set_sampler(aspf_mtl_t tbl_h, uint64_t res_id, uint32_t idx) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4ArgumentTable> tbl = (id<MTL4ArgumentTable>)aspf_unwrap(tbl_h);
         if (tbl != nil) {
             [tbl setSamplerState:aspf_resource_id_from_u64(res_id) atIndex:(NSUInteger)idx];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 // ---------------------------------------------------------------------------
@@ -2307,7 +2439,7 @@ static aspf_mtl_t aspf_mtl4_render_pso_impl(
     const aspf_mtl4_render_pso_opts_t *opts, BOOL is_v2,
     const char *label, char *err, uint32_t err_cap
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4Compiler> compiler = (id<MTL4Compiler>)aspf_unwrap(compiler_opt);
         id<MTL4Archive> archive = (id<MTL4Archive>)aspf_unwrap(archive_opt);
         id<MTLLibrary> vs_lib = (id<MTLLibrary>)aspf_unwrap(vs_lib_h);
@@ -2507,7 +2639,7 @@ static aspf_mtl_t aspf_mtl4_render_pso_impl(
             }
             return aspf_wrap(pso);
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "Metal 4 requires macOS 26.0 / iOS 26.0 or later");
     return 0;
 }
@@ -2576,7 +2708,7 @@ static aspf_mtl_t aspf_mtl4_compute_pso_impl(
     const aspf_mtl4_compute_pso_opts_t *opts,
     const char *label, char *err, uint32_t err_cap
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4Compiler> compiler = (id<MTL4Compiler>)aspf_unwrap(compiler_opt);
         id<MTL4Archive> archive = (id<MTL4Archive>)aspf_unwrap(archive_opt);
         id<MTLLibrary> lib = (id<MTLLibrary>)aspf_unwrap(lib_h);
@@ -2638,41 +2770,41 @@ static aspf_mtl_t aspf_mtl4_compute_pso_impl(
                     aspf_apply_pipeline_options(desc, compiler != nil ? compiler.device : lib.device, label);
 
                     if (opts->forward_progress >= 0) {
-                        if (@available(macOS 27.0, iOS 27.0, *)) {
+                        if (aspf_has_mtl27()) { ASPF_MTL_AVAIL_PUSH
                             if (![desc respondsToSelector:@selector(setForwardProgressUsage:)]) {
                                 aspf_write_err_cstr(err, err_cap, "setForwardProgressUsage: unavailable on this OS");
                                 ready = NO;
                             } else {
                                 desc.forwardProgressUsage = (MTLForwardProgressUsage)(NSInteger)opts->forward_progress;
                             }
-                        } else {
+                        ASPF_MTL_AVAIL_POP } else {
                             aspf_write_err_cstr(err, err_cap, "forwardProgressUsage requires macOS 27.0 / iOS 27.0 or later");
                             ready = NO;
                         }
                     }
                 }
                 if (ready && opts->contention_relief >= 0) {
-                    if (@available(macOS 27.0, iOS 27.0, *)) {
+                    if (aspf_has_mtl27()) { ASPF_MTL_AVAIL_PUSH
                         if (![desc respondsToSelector:@selector(setContentionRelief:)]) {
                             aspf_write_err_cstr(err, err_cap, "setContentionRelief: unavailable on this OS");
                             ready = NO;
                         } else {
                             desc.contentionRelief = (MTLContentionRelief)(NSInteger)opts->contention_relief;
                         }
-                    } else {
+                    ASPF_MTL_AVAIL_POP } else {
                         aspf_write_err_cstr(err, err_cap, "contentionRelief requires macOS 27.0 / iOS 27.0 or later");
                         ready = NO;
                     }
                 }
                 if (ready && opts->persistent_kernel != 0) {
-                    if (@available(macOS 27.0, iOS 27.0, *)) {
+                    if (aspf_has_mtl27()) { ASPF_MTL_AVAIL_PUSH
                         if (![desc respondsToSelector:@selector(setOptimizeForPersistentKernel:)]) {
                             aspf_write_err_cstr(err, err_cap, "setOptimizeForPersistentKernel: unavailable on this OS");
                             ready = NO;
                         } else {
                             desc.optimizeForPersistentKernel = YES;
                         }
-                    } else {
+                    ASPF_MTL_AVAIL_POP } else {
                         aspf_write_err_cstr(err, err_cap, "optimizeForPersistentKernel requires macOS 27.0 / iOS 27.0 or later");
                         ready = NO;
                     }
@@ -2704,7 +2836,7 @@ static aspf_mtl_t aspf_mtl4_compute_pso_impl(
             }
             return aspf_wrap(pso);
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "Metal 4 requires macOS 26.0 / iOS 26.0 or later");
     return 0;
 }
@@ -2752,7 +2884,7 @@ uint64_t aspf_mtl_compute_pso_static_tg_mem_len(aspf_mtl_t pso_h) {
 }
 
 aspf_mtl_t aspf_mtl4_render_enc_begin(aspf_mtl_t cb_h, const aspf_mtl4_rp_color_t *colors, uint32_t count) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)aspf_unwrap(cb_h);
         if (cb == nil || (count > 0 && colors == NULL) || count > 8u) {
             return 0;
@@ -2781,73 +2913,73 @@ aspf_mtl_t aspf_mtl4_render_enc_begin(aspf_mtl_t cb_h, const aspf_mtl4_rp_color_
             }
             return aspf_wrap(enc);
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     return 0;
 }
 
 void aspf_mtl4_render_enc_set_pso(aspf_mtl_t enc_h, aspf_mtl_t pso_h) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)aspf_unwrap(enc_h);
         id<MTLRenderPipelineState> pso = (id<MTLRenderPipelineState>)aspf_unwrap(pso_h);
         if (enc != nil && pso != nil) {
             [enc setRenderPipelineState:pso];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_render_enc_set_arg_table(aspf_mtl_t enc_h, aspf_mtl_t tbl_h, uint32_t stages) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)aspf_unwrap(enc_h);
         id<MTL4ArgumentTable> tbl = (id<MTL4ArgumentTable>)aspf_unwrap(tbl_h);
         if (enc != nil) {
             [enc setArgumentTable:tbl atStages:(MTLRenderStages)(NSUInteger)stages];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_render_enc_set_viewport(aspf_mtl_t enc_h, double x, double y, double w, double h, double znear, double zfar) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)aspf_unwrap(enc_h);
         if (enc != nil) {
             MTLViewport vp = { x, y, w, h, znear, zfar };
             [enc setViewport:vp];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_render_enc_set_scissor(aspf_mtl_t enc_h, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)aspf_unwrap(enc_h);
         if (enc != nil) {
             MTLScissorRect sr = { (NSUInteger)x, (NSUInteger)y, (NSUInteger)w, (NSUInteger)h };
             [enc setScissorRect:sr];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_render_enc_set_cull_winding(aspf_mtl_t enc_h, uint32_t cull_mode, uint32_t winding) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)aspf_unwrap(enc_h);
         if (enc != nil) {
             [enc setCullMode:(MTLCullMode)(NSUInteger)cull_mode];
             [enc setFrontFacingWinding:(MTLWinding)(NSUInteger)winding];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_render_enc_draw(aspf_mtl_t enc_h, uint32_t prim_type, uint32_t vstart, uint32_t vcount) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)aspf_unwrap(enc_h);
         if (enc != nil) {
             [enc drawPrimitives:(MTLPrimitiveType)(NSUInteger)prim_type
                     vertexStart:(NSUInteger)vstart
                     vertexCount:(NSUInteger)vcount];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_render_enc_draw_indexed(aspf_mtl_t enc_h, uint32_t prim_type, uint32_t idx_count, uint32_t idx_type, uint64_t idx_gpu_addr, uint64_t idx_len) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)aspf_unwrap(enc_h);
         if (enc != nil) {
             [enc drawIndexedPrimitives:(MTLPrimitiveType)(NSUInteger)prim_type
@@ -2856,73 +2988,73 @@ void aspf_mtl4_render_enc_draw_indexed(aspf_mtl_t enc_h, uint32_t prim_type, uin
                            indexBuffer:idx_gpu_addr
                      indexBufferLength:(NSUInteger)idx_len];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_enc_end(aspf_mtl_t enc_h) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)aspf_unwrap(enc_h);
         if (enc != nil) {
             [enc endEncoding];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_enc_barrier_after_queue_stages(aspf_mtl_t enc_h, uint64_t after_stages, uint64_t before_stages, uint32_t visibility) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)aspf_unwrap(enc_h);
         if (enc != nil) {
             [enc barrierAfterQueueStages:(MTLStages)(NSUInteger)after_stages
                             beforeStages:(MTLStages)(NSUInteger)before_stages
                        visibilityOptions:(MTL4VisibilityOptions)(NSUInteger)visibility];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_enc_barrier_after_stages(aspf_mtl_t enc_h, uint64_t after_stages, uint64_t before_queue_stages, uint32_t visibility) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)aspf_unwrap(enc_h);
         if (enc != nil) {
             [enc barrierAfterStages:(MTLStages)(NSUInteger)after_stages
                   beforeQueueStages:(MTLStages)(NSUInteger)before_queue_stages
                   visibilityOptions:(MTL4VisibilityOptions)(NSUInteger)visibility];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_enc_barrier_after_encoder_stages(aspf_mtl_t enc_h, uint64_t after_stages, uint64_t before_stages, uint32_t visibility) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)aspf_unwrap(enc_h);
         if (enc != nil) {
             [enc barrierAfterEncoderStages:(MTLStages)(NSUInteger)after_stages
                        beforeEncoderStages:(MTLStages)(NSUInteger)before_stages
                          visibilityOptions:(MTL4VisibilityOptions)(NSUInteger)visibility];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_enc_update_fence(aspf_mtl_t enc_h, aspf_mtl_t fence_h, uint64_t after_stages) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)aspf_unwrap(enc_h);
         id<MTLFence> fence = (id<MTLFence>)aspf_unwrap(fence_h);
         if (enc != nil && fence != nil) {
             [enc updateFence:fence afterEncoderStages:(MTLStages)(NSUInteger)after_stages];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_enc_wait_fence(aspf_mtl_t enc_h, aspf_mtl_t fence_h, uint64_t before_stages) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)aspf_unwrap(enc_h);
         id<MTLFence> fence = (id<MTLFence>)aspf_unwrap(fence_h);
         if (enc != nil && fence != nil) {
             [enc waitForFence:fence beforeEncoderStages:(MTLStages)(NSUInteger)before_stages];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 aspf_mtl_t aspf_mtl4_compute_enc_begin(aspf_mtl_t cb_h) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)aspf_unwrap(cb_h);
         if (cb == nil) {
             return 0;
@@ -2937,57 +3069,57 @@ aspf_mtl_t aspf_mtl4_compute_enc_begin(aspf_mtl_t cb_h) {
             }
             return aspf_wrap(enc);
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     return 0;
 }
 
 void aspf_mtl4_compute_enc_set_pso(aspf_mtl_t enc_h, aspf_mtl_t pso_h) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)aspf_unwrap(enc_h);
         id<MTLComputePipelineState> pso = (id<MTLComputePipelineState>)aspf_unwrap(pso_h);
         if (enc != nil && pso != nil) {
             [enc setComputePipelineState:pso];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_compute_enc_set_arg_table(aspf_mtl_t enc_h, aspf_mtl_t tbl_h) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)aspf_unwrap(enc_h);
         id<MTL4ArgumentTable> tbl = (id<MTL4ArgumentTable>)aspf_unwrap(tbl_h);
         if (enc != nil) {
             [enc setArgumentTable:tbl];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_compute_enc_set_tg_mem(aspf_mtl_t enc_h, uint32_t len, uint32_t idx) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)aspf_unwrap(enc_h);
         if (enc != nil) {
             [enc setThreadgroupMemoryLength:(NSUInteger)len atIndex:(NSUInteger)idx];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_compute_enc_dispatch(aspf_mtl_t enc_h, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t tx, uint32_t ty, uint32_t tz) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)aspf_unwrap(enc_h);
         if (enc != nil) {
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)gx, (NSUInteger)gy, (NSUInteger)gz)
                 threadsPerThreadgroup:MTLSizeMake((NSUInteger)tx, (NSUInteger)ty, (NSUInteger)tz)];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_compute_enc_dispatch_threads(aspf_mtl_t enc_h, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t tx, uint32_t ty, uint32_t tz) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)aspf_unwrap(enc_h);
         if (enc != nil) {
             [enc dispatchThreads:MTLSizeMake((NSUInteger)gx, (NSUInteger)gy, (NSUInteger)gz)
            threadsPerThreadgroup:MTLSizeMake((NSUInteger)tx, (NSUInteger)ty, (NSUInteger)tz)];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 // ---------------------------------------------------------------------------
@@ -3080,13 +3212,13 @@ aspf_mtl_t aspf_mtl_layer_residency_set(aspf_mtl_t layer_h) {
     if (layer == nil) {
         return 0;
     }
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         @autoreleasepool {
-            if ([layer respondsToSelector:@selector(residencySet)]) {
+            if (ASPF_RESPONDS(layer, residencySet)) {
                 return aspf_wrap(layer.residencySet);
             }
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     return 0;
 }
 
@@ -3182,12 +3314,12 @@ int32_t aspf_mtl4fx_supports_spatial(aspf_mtl_t dev_h) {
     if (dev == nil) {
         return 0;
     }
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         Class cls = NSClassFromString(@"MTLFXSpatialScalerDescriptor");
         if (cls != Nil && [cls respondsToSelector:@selector(supportsMetal4FX:)]) {
             return [MTLFXSpatialScalerDescriptor supportsMetal4FX:dev] ? 1 : 0;
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     return 0;
 }
 
@@ -3196,7 +3328,7 @@ aspf_mtl_t aspf_mtl4fx_spatial_new(
     uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h,
     uint32_t color_fmt, uint32_t out_fmt, uint32_t color_mode
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTLDevice> dev = (id<MTLDevice>)aspf_unwrap(dev_h);
         id<MTL4Compiler> compiler = (id<MTL4Compiler>)aspf_unwrap(compiler_h);
         if (dev == nil || compiler == nil || in_w == 0 || in_h == 0 || out_w == 0 || out_h == 0) {
@@ -3226,7 +3358,7 @@ aspf_mtl_t aspf_mtl4fx_spatial_new(
             }
             return aspf_wrap(scaler);
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     return 0;
 }
 
@@ -3234,7 +3366,7 @@ void aspf_mtl4fx_spatial_encode(
     aspf_mtl_t scaler_h, aspf_mtl_t cb_h, aspf_mtl_t color_tex_h, aspf_mtl_t out_tex_h,
     uint32_t content_w, uint32_t content_h, aspf_mtl_t fence_opt_h
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4FXSpatialScaler> scaler = (id<MTL4FXSpatialScaler>)aspf_unwrap(scaler_h);
         id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)aspf_unwrap(cb_h);
         id<MTLTexture> color_tex = (id<MTLTexture>)aspf_unwrap(color_tex_h);
@@ -3244,7 +3376,7 @@ void aspf_mtl4fx_spatial_encode(
             return;
         }
         @autoreleasepool {
-            BOOL has_fence = [scaler respondsToSelector:@selector(setFence:)];
+            BOOL has_fence = ASPF_RESPONDS(scaler, setFence:);
             id<MTLFence> fence = (id<MTLFence>)aspf_unwrap(fence_opt_h);
             @try {
                 scaler.colorTexture = color_tex;
@@ -3269,7 +3401,7 @@ void aspf_mtl4fx_spatial_encode(
                 (void)ex;
             }
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 // ---------------------------------------------------------------------------
@@ -3306,7 +3438,7 @@ int32_t aspf_mtl_device_supports_float32_filtering(aspf_mtl_t dev_h) {
 int32_t aspf_mtl_device_supports_bc_compression(aspf_mtl_t dev_h) {
 #if TARGET_OS_OSX
     id<MTLDevice> dev = (id<MTLDevice>)aspf_unwrap(dev_h);
-    if (dev != nil && [dev respondsToSelector:@selector(supportsBCTextureCompression)]) {
+    if (dev != nil && ASPF_RESPONDS(dev, supportsBCTextureCompression)) {
         return [dev supportsBCTextureCompression] ? 1 : 0;
     }
 #else
@@ -3393,11 +3525,11 @@ uint64_t aspf_mtl_device_timestamp_frequency(aspf_mtl_t dev_h) {
     if (dev == nil) {
         return 0;
     }
-    if (@available(macOS 26.0, iOS 26.0, *)) {
-        if ([dev respondsToSelector:@selector(queryTimestampFrequency)]) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
+        if (ASPF_RESPONDS(dev, queryTimestampFrequency)) {
             return [dev queryTimestampFrequency];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     return 0;
 }
 
@@ -3406,7 +3538,7 @@ uint64_t aspf_mtl_device_timestamp_frequency(aspf_mtl_t dev_h) {
 // ---------------------------------------------------------------------------
 void aspf_mtl_object_set_label(aspf_mtl_t obj_h, const char *label) {
     id obj = aspf_unwrap(obj_h);
-    if (obj == nil || ![obj respondsToSelector:@selector(setLabel:)]) {
+    if (obj == nil || !ASPF_RESPONDS(obj, setLabel:)) {
         return;
     }
     @autoreleasepool {
@@ -3427,7 +3559,7 @@ void aspf_mtl_object_set_label(aspf_mtl_t obj_h, const char *label) {
 
 uint32_t aspf_mtl_resource_storage_mode(aspf_mtl_t res_h) {
     id obj = aspf_unwrap(res_h);
-    if (obj == nil || ![obj respondsToSelector:@selector(storageMode)]) {
+    if (obj == nil || !ASPF_RESPONDS(obj, storageMode)) {
         return 0;
     }
     return (uint32_t)[(id<MTLResource>)obj storageMode];
@@ -3435,7 +3567,7 @@ uint32_t aspf_mtl_resource_storage_mode(aspf_mtl_t res_h) {
 
 uint32_t aspf_mtl_resource_options(aspf_mtl_t res_h) {
     id obj = aspf_unwrap(res_h);
-    if (obj == nil || ![obj respondsToSelector:@selector(resourceOptions)]) {
+    if (obj == nil || !ASPF_RESPONDS(obj, resourceOptions)) {
         return 0;
     }
     return (uint32_t)[(id<MTLResource>)obj resourceOptions];
@@ -3529,14 +3661,14 @@ aspf_mtl_t aspf_mtl_heap_new(
                 hd.type = (MTLHeapType)(NSInteger)desc->heap_type;
                 hd.resourceOptions = (MTLResourceOptions)(NSUInteger)desc->resource_options;
                 if (desc->max_sparse_page_size != 0) {
-                    if (@available(macOS 26.0, iOS 26.0, *)) {
+                    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
                         if ([hd respondsToSelector:@selector(setMaxCompatiblePlacementSparsePageSize:)]) {
                             hd.maxCompatiblePlacementSparsePageSize = (MTLSparsePageSize)(NSInteger)desc->max_sparse_page_size;
                         } else {
                             aspf_write_err_cstr(err, err_cap, "setMaxCompatiblePlacementSparsePageSize: unavailable on this OS");
                             ready = NO;
                         }
-                    } else {
+                    ASPF_MTL_AVAIL_POP } else {
                         aspf_write_err_cstr(err, err_cap, "maxCompatiblePlacementSparsePageSize requires macOS 26.0 / iOS 26.0 or later");
                         ready = NO;
                     }
@@ -3716,19 +3848,19 @@ int32_t aspf_mtl_device_supports_tex_view_pool(aspf_mtl_t dev_h) {
     if (dev == nil) {
         return 0;
     }
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         if (NSClassFromString(@"MTLResourceViewPoolDescriptor") != Nil &&
-            [dev respondsToSelector:@selector(newTextureViewPoolWithDescriptor:error:)]) {
+            ASPF_RESPONDS(dev, newTextureViewPoolWithDescriptor:error:)) {
             return 1;
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     return 0;
 }
 
 aspf_mtl_t aspf_mtl_tex_view_pool_new(
     aspf_mtl_t dev_h, uint32_t view_count, const char *label, char *err, uint32_t err_cap
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTLDevice> dev = (id<MTLDevice>)aspf_unwrap(dev_h);
         if (dev == nil || view_count == 0) {
             aspf_write_err_cstr(err, err_cap, "null MTLDevice or zero view_count");
@@ -3764,13 +3896,13 @@ aspf_mtl_t aspf_mtl_tex_view_pool_new(
             }
             return aspf_wrap(pool);
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "MTLTextureViewPool requires macOS 26.0 / iOS 26.0 or later");
     return 0;
 }
 
 uint64_t aspf_mtl_tex_view_pool_set(aspf_mtl_t pool_h, aspf_mtl_t tex_h, uint32_t index) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTLTextureViewPool> pool = (id<MTLTextureViewPool>)aspf_unwrap(pool_h);
         id<MTLTexture> tex = (id<MTLTexture>)aspf_unwrap(tex_h);
         if (pool == nil || tex == nil || (NSUInteger)index >= [pool resourceViewCount]) {
@@ -3784,7 +3916,7 @@ uint64_t aspf_mtl_tex_view_pool_set(aspf_mtl_t pool_h, aspf_mtl_t tex_h, uint32_
             rid = 0;
         }
         return rid;
-    }
+    ASPF_MTL_AVAIL_POP }
     return 0;
 }
 
@@ -3793,7 +3925,7 @@ uint64_t aspf_mtl_tex_view_pool_set_desc(
     uint32_t level_loc, uint32_t level_len, uint32_t slice_loc, uint32_t slice_len,
     uint32_t swizzle_rgba_packed, float min_lod, uint32_t index
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTLTextureViewPool> pool = (id<MTLTextureViewPool>)aspf_unwrap(pool_h);
         id<MTLTexture> tex = (id<MTLTexture>)aspf_unwrap(tex_h);
         if (pool == nil || tex == nil || level_len == 0 || slice_len == 0 ||
@@ -3817,14 +3949,14 @@ uint64_t aspf_mtl_tex_view_pool_set_desc(
                     vd.sliceRange = NSMakeRange((NSUInteger)slice_loc, (NSUInteger)slice_len);
                     vd.swizzle = aspf_unpack_swizzle(swizzle_rgba_packed);
                     if (min_lod >= 0.0f) {
-                        if (@available(macOS 27.0, iOS 27.0, *)) {
+                        if (aspf_has_mtl27()) { ASPF_MTL_AVAIL_PUSH
                             if (!aspf_mtl_supports_tex_view_min_lod() ||
-                                ![vd respondsToSelector:@selector(setMinLOD:)]) {
+                                !ASPF_RESPONDS(vd, setMinLOD:)) {
                                 ready = NO;
                             } else {
                                 vd.minLOD = min_lod;
                             }
-                        } else {
+                        ASPF_MTL_AVAIL_POP } else {
                             ready = NO;
                         }
                     }
@@ -3838,7 +3970,7 @@ uint64_t aspf_mtl_tex_view_pool_set_desc(
             }
             return rid;
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     return 0;
 }
 
@@ -3846,7 +3978,7 @@ uint64_t aspf_mtl_tex_view_pool_set_buffer(
     aspf_mtl_t pool_h, aspf_mtl_t buf_h, const aspf_mtl_tex_desc_t *desc,
     uint64_t offset, uint64_t bytes_per_row, uint32_t index
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTLTextureViewPool> pool = (id<MTLTextureViewPool>)aspf_unwrap(pool_h);
         id<MTLBuffer> buf = (id<MTLBuffer>)aspf_unwrap(buf_h);
         if (pool == nil || buf == nil || desc == NULL || desc->width == 0 || desc->height == 0 || desc->depth == 0 ||
@@ -3871,7 +4003,7 @@ uint64_t aspf_mtl_tex_view_pool_set_buffer(
             }
             return rid;
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     return 0;
 }
 
@@ -3998,28 +4130,28 @@ aspf_mtl_t aspf_mtl_sampler_new_v2(
                     sd.label = ns_label;
                 }
                 if (desc->reduction_mode != 0) {
-                    if (@available(macOS 26.0, iOS 26.0, *)) {
+                    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
                         if ([sd respondsToSelector:@selector(setReductionMode:)]) {
                             sd.reductionMode = (MTLSamplerReductionMode)(NSUInteger)desc->reduction_mode;
                         } else {
                             aspf_write_err_cstr(err, err_cap, "setReductionMode: unavailable on this OS");
                             ready = NO;
                         }
-                    } else {
+                    ASPF_MTL_AVAIL_POP } else {
                         aspf_write_err_cstr(err, err_cap, "sampler reductionMode requires macOS 26.0 / iOS 26.0 or later");
                         ready = NO;
                     }
                 }
             }
             if (ready && desc->lod_bias != 0.0f) {
-                if (@available(macOS 26.0, iOS 26.0, *)) {
+                if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
                     if ([sd respondsToSelector:@selector(setLodBias:)]) {
                         sd.lodBias = desc->lod_bias;
                     } else {
                         aspf_write_err_cstr(err, err_cap, "setLodBias: unavailable on this OS");
                         ready = NO;
                     }
-                } else {
+                ASPF_MTL_AVAIL_POP } else {
                     aspf_write_err_cstr(err, err_cap, "sampler lodBias requires macOS 26.0 / iOS 26.0 or later");
                     ready = NO;
                 }
@@ -4039,19 +4171,19 @@ aspf_mtl_t aspf_mtl_sampler_new_v2(
 }
 
 void aspf_mtl4_arg_table_set_address_stride(aspf_mtl_t tbl_h, uint64_t gpu_addr, uint64_t stride, uint32_t idx) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4ArgumentTable> tbl = (id<MTL4ArgumentTable>)aspf_unwrap(tbl_h);
         if (tbl != nil) {
             [tbl setAddress:gpu_addr attributeStride:(NSUInteger)stride atIndex:(NSUInteger)idx];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 // ---------------------------------------------------------------------------
 // v2: Queue, CommandBuffer & Encoder batch residency / debug markers (9)
 // ---------------------------------------------------------------------------
 aspf_mtl_t aspf_mtl4_queue_new_labeled(aspf_mtl_t dev_h, const char *label, char *err, uint32_t err_cap) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTLDevice> dev = (id<MTLDevice>)aspf_unwrap(dev_h);
         if (dev == nil) {
             aspf_write_err_cstr(err, err_cap, "null MTLDevice");
@@ -4083,7 +4215,7 @@ aspf_mtl_t aspf_mtl4_queue_new_labeled(aspf_mtl_t dev_h, const char *label, char
             aspf_track_owning_device(q, dev);
             return aspf_wrap(q);
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "Metal 4 requires macOS 26.0 / iOS 26.0 or later");
     return 0;
 }
@@ -4117,25 +4249,25 @@ static void aspf_queue_residency_batch(id<MTL4CommandQueue> q, const aspf_mtl_t 
 }
 
 void aspf_mtl4_queue_add_residency_batch(aspf_mtl_t q_h, const aspf_mtl_t *sets, uint32_t count) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)aspf_unwrap(q_h);
         if (q != nil && sets != NULL && count > 0) {
             aspf_queue_residency_batch(q, sets, count, YES);
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_queue_remove_residency_batch(aspf_mtl_t q_h, const aspf_mtl_t *sets, uint32_t count) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)aspf_unwrap(q_h);
         if (q != nil && sets != NULL && count > 0) {
             aspf_queue_residency_batch(q, sets, count, NO);
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_cb_use_residency_batch(aspf_mtl_t cb_h, const aspf_mtl_t *sets, uint32_t count) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)aspf_unwrap(cb_h);
         if (cb == nil || sets == NULL || count == 0) {
             return;
@@ -4156,7 +4288,7 @@ void aspf_mtl4_cb_use_residency_batch(aspf_mtl_t cb_h, const aspf_mtl_t *sets, u
                 [cb useResidencySets:stack count:(NSUInteger)n];
             }
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 static inline NSString *aspf_debug_nsstr(const char *label) {
@@ -4170,54 +4302,54 @@ static inline NSString *aspf_debug_nsstr(const char *label) {
 }
 
 void aspf_mtl4_cb_push_debug_group(aspf_mtl_t cb_h, const char *label) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)aspf_unwrap(cb_h);
         if (cb != nil) {
             @autoreleasepool {
                 [cb pushDebugGroup:aspf_debug_nsstr(label)];
             }
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_cb_pop_debug_group(aspf_mtl_t cb_h) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)aspf_unwrap(cb_h);
         if (cb != nil) {
             [cb popDebugGroup];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_enc_push_debug_group(aspf_mtl_t enc_h, const char *label) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)aspf_unwrap(enc_h);
         if (enc != nil) {
             @autoreleasepool {
                 [enc pushDebugGroup:aspf_debug_nsstr(label)];
             }
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_enc_pop_debug_group(aspf_mtl_t enc_h) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)aspf_unwrap(enc_h);
         if (enc != nil) {
             [enc popDebugGroup];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_enc_insert_debug_signpost(aspf_mtl_t enc_h, const char *label) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)aspf_unwrap(enc_h);
         if (enc != nil) {
             @autoreleasepool {
                 [enc insertDebugSignpost:aspf_debug_nsstr(label)];
             }
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 // ---------------------------------------------------------------------------
@@ -4232,7 +4364,7 @@ aspf_mtl_t aspf_mtl4_render_enc_begin_v2(
     const aspf_mtl_sample_pos_t *sample_pos_opt, uint32_t sample_pos_count,
     const char *label, char *err, uint32_t err_cap
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)aspf_unwrap(cb_h);
         if (cb == nil || (color_count > 0 && colors == NULL) || color_count > 8u ||
             (sample_pos_count > 0 && sample_pos_opt == NULL)) {
@@ -4406,13 +4538,13 @@ aspf_mtl_t aspf_mtl4_render_enc_begin_v2(
             }
             return aspf_wrap(enc);
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "Metal 4 requires macOS 26.0 / iOS 26.0 or later");
     return 0;
 }
 
 void aspf_mtl4_render_enc_set_viewports(aspf_mtl_t enc_h, const aspf_mtl_viewport_t *vps, uint32_t count) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)aspf_unwrap(enc_h);
         if (enc == nil || vps == NULL || count == 0) {
             return;
@@ -4441,11 +4573,11 @@ void aspf_mtl4_render_enc_set_viewports(aspf_mtl_t enc_h, const aspf_mtl_viewpor
         if (buf != stack) {
             free(buf);
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_render_enc_set_scissors(aspf_mtl_t enc_h, const aspf_mtl_scissor_t *rects, uint32_t count) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)aspf_unwrap(enc_h);
         if (enc == nil || rects == NULL || count == 0) {
             return;
@@ -4472,75 +4604,75 @@ void aspf_mtl4_render_enc_set_scissors(aspf_mtl_t enc_h, const aspf_mtl_scissor_
         if (buf != stack) {
             free(buf);
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_render_enc_set_depth_stencil(aspf_mtl_t enc_h, aspf_mtl_t dss_opt_h) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)aspf_unwrap(enc_h);
         if (enc == nil || !aspf_handle_opt_valid(dss_opt_h)) {
             return;
         }
         [enc setDepthStencilState:(id<MTLDepthStencilState>)aspf_unwrap(dss_opt_h)];
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_render_enc_set_blend_color(aspf_mtl_t enc_h, float r, float g, float b, float a) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)aspf_unwrap(enc_h);
         if (enc != nil) {
             [enc setBlendColorRed:r green:g blue:b alpha:a];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_render_enc_set_stencil_ref(aspf_mtl_t enc_h, uint32_t ref_val) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)aspf_unwrap(enc_h);
         if (enc != nil) {
             [enc setStencilReferenceValue:ref_val];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_render_enc_set_stencil_ref_sep(aspf_mtl_t enc_h, uint32_t front_ref, uint32_t back_ref) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)aspf_unwrap(enc_h);
         if (enc != nil) {
             [enc setStencilFrontReferenceValue:front_ref backReferenceValue:back_ref];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_render_enc_set_triangle_fill_mode(aspf_mtl_t enc_h, uint32_t fill_mode) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)aspf_unwrap(enc_h);
         if (enc != nil && fill_mode <= 1u) {
             [enc setTriangleFillMode:(MTLTriangleFillMode)(NSUInteger)fill_mode];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_render_enc_set_depth_bias(aspf_mtl_t enc_h, float bias, float slope_scale, float clamp) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)aspf_unwrap(enc_h);
         if (enc != nil) {
             [enc setDepthBias:bias slopeScale:slope_scale clamp:clamp];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_render_enc_set_depth_clip_mode(aspf_mtl_t enc_h, uint32_t clip_mode) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)aspf_unwrap(enc_h);
         if (enc != nil && clip_mode <= 1u) {
             [enc setDepthClipMode:(MTLDepthClipMode)(NSUInteger)clip_mode];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_render_enc_set_depth_bounds(aspf_mtl_t enc_h, float min_bound, float max_bound) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)aspf_unwrap(enc_h);
         if (enc == nil || !isfinite(min_bound) || !isfinite(max_bound) ||
             min_bound < 0.0f || max_bound > 1.0f || min_bound > max_bound) {
@@ -4548,30 +4680,30 @@ void aspf_mtl4_render_enc_set_depth_bounds(aspf_mtl_t enc_h, float min_bound, fl
         }
         // WARNING: Apple AGX G15 drivers trap on setDepthTestMinBound:maxBound:;
         // callers must gate invocations to non-trapping GPUs/APIs.
-        if ([enc respondsToSelector:@selector(setDepthTestMinBound:maxBound:)]) {
+        if (ASPF_RESPONDS(enc, setDepthTestMinBound:maxBound:)) {
             @try {
                 [enc setDepthTestMinBound:min_bound maxBound:max_bound];
             } @catch (NSException *ex) {
                 (void)ex;
             }
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_render_enc_set_visibility_mode(aspf_mtl_t enc_h, uint32_t mode, uint64_t offset) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)aspf_unwrap(enc_h);
         if (enc != nil && mode <= 2u) {
             [enc setVisibilityResultMode:(MTLVisibilityResultMode)(NSUInteger)mode offset:(NSUInteger)offset];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_render_enc_draw_instanced(
     aspf_mtl_t enc_h, uint32_t prim_type,
     uint32_t vstart, uint32_t vcount, uint32_t inst_count, uint32_t base_inst
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)aspf_unwrap(enc_h);
         if (enc != nil) {
             [enc drawPrimitives:(MTLPrimitiveType)(NSUInteger)prim_type
@@ -4580,7 +4712,7 @@ void aspf_mtl4_render_enc_draw_instanced(
                   instanceCount:(NSUInteger)inst_count
                    baseInstance:(NSUInteger)base_inst];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 void aspf_mtl4_render_enc_draw_indexed_instanced(
@@ -4588,7 +4720,7 @@ void aspf_mtl4_render_enc_draw_indexed_instanced(
     uint32_t idx_count, uint32_t idx_type, uint64_t idx_gpu_addr, uint64_t idx_len,
     uint32_t inst_count, int32_t base_vertex, uint32_t base_inst
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)aspf_unwrap(enc_h);
         if (enc != nil) {
             [enc drawIndexedPrimitives:(MTLPrimitiveType)(NSUInteger)prim_type
@@ -4600,7 +4732,7 @@ void aspf_mtl4_render_enc_draw_indexed_instanced(
                             baseVertex:(NSInteger)base_vertex
                           baseInstance:(NSUInteger)base_inst];
         }
-    }
+    ASPF_MTL_AVAIL_POP }
 }
 
 // ---------------------------------------------------------------------------
@@ -4610,7 +4742,7 @@ int32_t aspf_mtl4_compute_enc_copy_buf(
     aspf_mtl_t enc_h, aspf_mtl_t src_h, uint64_t src_off,
     aspf_mtl_t dst_h, uint64_t dst_off, uint64_t size
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)aspf_unwrap(enc_h);
         id<MTLBuffer> src = (id<MTLBuffer>)aspf_unwrap(src_h);
         id<MTLBuffer> dst = (id<MTLBuffer>)aspf_unwrap(dst_h);
@@ -4637,14 +4769,14 @@ int32_t aspf_mtl4_compute_enc_copy_buf(
             rc = -1;
         }
         return rc;
-    }
+    ASPF_MTL_AVAIL_POP }
     return -1;
 }
 
 int32_t aspf_mtl4_compute_enc_fill_buf(
     aspf_mtl_t enc_h, aspf_mtl_t buf_h, uint64_t offset, uint64_t len, uint8_t value
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)aspf_unwrap(enc_h);
         id<MTLBuffer> buf = (id<MTLBuffer>)aspf_unwrap(buf_h);
         if (enc == nil || buf == nil || len == 0 || (offset & 3u) != 0 || (len & 3u) != 0) {
@@ -4662,7 +4794,7 @@ int32_t aspf_mtl4_compute_enc_fill_buf(
             rc = -1;
         }
         return rc;
-    }
+    ASPF_MTL_AVAIL_POP }
     return -1;
 }
 
@@ -4741,7 +4873,7 @@ int32_t aspf_mtl4_compute_enc_copy_buf_to_tex(
     aspf_mtl_t dst_h, uint32_t dst_slice, uint32_t dst_level,
     uint32_t dst_x, uint32_t dst_y, uint32_t dst_z, uint32_t blit_options
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)aspf_unwrap(enc_h);
         id<MTLBuffer> src = (id<MTLBuffer>)aspf_unwrap(src_h);
         id<MTLTexture> dst = (id<MTLTexture>)aspf_unwrap(dst_h);
@@ -4784,7 +4916,7 @@ int32_t aspf_mtl4_compute_enc_copy_buf_to_tex(
             rc = -1;
         }
         return rc;
-    }
+    ASPF_MTL_AVAIL_POP }
     return -1;
 }
 
@@ -4794,7 +4926,7 @@ int32_t aspf_mtl4_compute_enc_copy_tex_to_buf(
     uint32_t w, uint32_t h, uint32_t d,
     aspf_mtl_t dst_h, uint64_t dst_off, uint64_t dst_bpr, uint64_t dst_bpi, uint32_t blit_options
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)aspf_unwrap(enc_h);
         id<MTLTexture> src = (id<MTLTexture>)aspf_unwrap(src_h);
         id<MTLBuffer> dst = (id<MTLBuffer>)aspf_unwrap(dst_h);
@@ -4837,7 +4969,7 @@ int32_t aspf_mtl4_compute_enc_copy_tex_to_buf(
             rc = -1;
         }
         return rc;
-    }
+    ASPF_MTL_AVAIL_POP }
     return -1;
 }
 
@@ -4847,7 +4979,7 @@ int32_t aspf_mtl4_compute_enc_copy_tex(
     uint32_t w, uint32_t h, uint32_t d,
     aspf_mtl_t dst_h, uint32_t dst_slice, uint32_t dst_level, uint32_t dst_x, uint32_t dst_y, uint32_t dst_z
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)aspf_unwrap(enc_h);
         id<MTLTexture> src = (id<MTLTexture>)aspf_unwrap(src_h);
         id<MTLTexture> dst = (id<MTLTexture>)aspf_unwrap(dst_h);
@@ -4874,12 +5006,12 @@ int32_t aspf_mtl4_compute_enc_copy_tex(
             rc = -1;
         }
         return rc;
-    }
+    ASPF_MTL_AVAIL_POP }
     return -1;
 }
 
 int32_t aspf_mtl4_compute_enc_copy_tex_whole(aspf_mtl_t enc_h, aspf_mtl_t src_h, aspf_mtl_t dst_h) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)aspf_unwrap(enc_h);
         id<MTLTexture> src = (id<MTLTexture>)aspf_unwrap(src_h);
         id<MTLTexture> dst = (id<MTLTexture>)aspf_unwrap(dst_h);
@@ -4894,7 +5026,7 @@ int32_t aspf_mtl4_compute_enc_copy_tex_whole(aspf_mtl_t enc_h, aspf_mtl_t src_h,
             rc = -1;
         }
         return rc;
-    }
+    ASPF_MTL_AVAIL_POP }
     return -1;
 }
 
@@ -4903,7 +5035,7 @@ int32_t aspf_mtl4_compute_enc_copy_tex_slices(
     aspf_mtl_t dst_h, uint32_t dst_slice, uint32_t dst_level,
     uint32_t slice_count, uint32_t level_count
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)aspf_unwrap(enc_h);
         id<MTLTexture> src = (id<MTLTexture>)aspf_unwrap(src_h);
         id<MTLTexture> dst = (id<MTLTexture>)aspf_unwrap(dst_h);
@@ -4931,12 +5063,12 @@ int32_t aspf_mtl4_compute_enc_copy_tex_slices(
             rc = -1;
         }
         return rc;
-    }
+    ASPF_MTL_AVAIL_POP }
     return -1;
 }
 
 int32_t aspf_mtl4_compute_enc_gen_mipmaps(aspf_mtl_t enc_h, aspf_mtl_t tex_h) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)aspf_unwrap(enc_h);
         id<MTLTexture> tex = (id<MTLTexture>)aspf_unwrap(tex_h);
         if (enc == nil || tex == nil || [tex mipmapLevelCount] <= 1) {
@@ -4950,12 +5082,12 @@ int32_t aspf_mtl4_compute_enc_gen_mipmaps(aspf_mtl_t enc_h, aspf_mtl_t tex_h) {
             rc = -1;
         }
         return rc;
-    }
+    ASPF_MTL_AVAIL_POP }
     return -1;
 }
 
 int32_t aspf_mtl4_compute_enc_optimize_tex_gpu(aspf_mtl_t enc_h, aspf_mtl_t tex_h) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)aspf_unwrap(enc_h);
         id<MTLTexture> tex = (id<MTLTexture>)aspf_unwrap(tex_h);
         if (enc == nil || tex == nil) {
@@ -4969,7 +5101,7 @@ int32_t aspf_mtl4_compute_enc_optimize_tex_gpu(aspf_mtl_t enc_h, aspf_mtl_t tex_
             rc = -1;
         }
         return rc;
-    }
+    ASPF_MTL_AVAIL_POP }
     return -1;
 }
 
@@ -5102,7 +5234,9 @@ _Static_assert(sizeof(aspf_mtl4fx_frame_interp_desc_t) == 48 && _Alignof(aspf_mt
 _Static_assert(sizeof(aspf_mtl4fx_frame_interp_encode_t) == 232 && _Alignof(aspf_mtl4fx_frame_interp_encode_t) == 8, "aspf_mtl4fx_frame_interp_encode_t layout");
 _Static_assert(sizeof(aspf_mtl4fx_frame_interp_usages_t) == 24 && _Alignof(aspf_mtl4fx_frame_interp_usages_t) == 4, "aspf_mtl4fx_frame_interp_usages_t layout");
 _Static_assert(sizeof(NSUInteger) == 8, "64-bit NSUInteger required for v3 ABI");
+ASPF_MTL_AVAIL_PUSH
 _Static_assert(sizeof(MTL4TimestampHeapEntry) == 8, "MTL4TimestampHeapEntry size");
+ASPF_MTL_AVAIL_POP
 #if __has_include(<MetalFX/MetalFX.h>)
 _Static_assert(sizeof(simd_float4x4) == 64, "simd_float4x4 size");
 #endif
@@ -5154,7 +5288,7 @@ static aspf_mtl_t aspf_owning_device_common(aspf_mtl_t h) {
         }
         @try {
             dev = (id<MTLDevice>)objc_getAssociatedObject(obj, &kAspfOwningDeviceKey);
-            if (dev == nil && [obj respondsToSelector:@selector(device)]) {
+            if (dev == nil && ASPF_RESPONDS(obj, device)) {
                 dev = ((id<MTLDevice> (*)(id, SEL))objc_msgSend)(obj, @selector(device));
             }
         } @catch (NSException *ex) {
@@ -5188,26 +5322,24 @@ aspf_mtl_t aspf_mtl_event_owning_device(aspf_mtl_t ev) {
 // v3: ArgumentTable generic resource binding
 // ---------------------------------------------------------------------------
 int32_t aspf_mtl4_arg_table_set_resource(aspf_mtl_t tbl_h, uint64_t resource_id, uint32_t buffer_index) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4ArgumentTable> tbl = (id<MTL4ArgumentTable>)aspf_unwrap(tbl_h);
         if (tbl == nil || buffer_index == UINT32_MAX) {
             return ASPF_M4_ERR_INVALID_ARG;
         }
-        if (![tbl respondsToSelector:@selector(setResource:atBufferIndex:)]) {
+        if (!ASPF_RESPONDS(tbl, setResource:atBufferIndex:)) {
             return ASPF_M4_ERR_UNSUPPORTED;
         }
-        @autoreleasepool {
-            int32_t rc = ASPF_M4_ERR_FAILED;
-            @try {
-                [tbl setResource:aspf_resource_id_from_u64(resource_id) atBufferIndex:(NSUInteger)buffer_index];
-                rc = ASPF_M4_ERR_OK;
-            } @catch (NSException *ex) {
-                (void)ex;
-                rc = ASPF_M4_ERR_FAILED;
-            }
-            return rc;
+        int32_t rc = ASPF_M4_ERR_FAILED;
+        @try {
+            [tbl setResource:aspf_resource_id_from_u64(resource_id) atBufferIndex:(NSUInteger)buffer_index];
+            rc = ASPF_M4_ERR_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            rc = ASPF_M4_ERR_FAILED;
         }
-    }
+        return rc;
+    ASPF_MTL_AVAIL_POP }
     return ASPF_M4_ERR_UNSUPPORTED;
 }
 
@@ -5215,27 +5347,25 @@ int32_t aspf_mtl4_arg_table_set_resource(aspf_mtl_t tbl_h, uint64_t resource_id,
 // v3: Indirect draw/dispatch & ICB
 // ---------------------------------------------------------------------------
 int32_t aspf_mtl4_render_enc_draw_indirect(aspf_mtl_t enc_h, uint32_t prim_type, uint64_t indirect_gpu_addr) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)aspf_unwrap(enc_h);
         if (enc == nil || prim_type > 4u || indirect_gpu_addr == 0u || (indirect_gpu_addr & 3u) != 0u) {
             return ASPF_M4_ERR_INVALID_ARG;
         }
-        if (![enc respondsToSelector:@selector(drawPrimitives:indirectBuffer:)]) {
+        if (!ASPF_RESPONDS(enc, drawPrimitives:indirectBuffer:)) {
             return ASPF_M4_ERR_UNSUPPORTED;
         }
-        @autoreleasepool {
-            int32_t rc = ASPF_M4_ERR_FAILED;
-            @try {
-                [enc drawPrimitives:(MTLPrimitiveType)(NSUInteger)prim_type
-                     indirectBuffer:(MTLGPUAddress)indirect_gpu_addr];
-                rc = ASPF_M4_ERR_OK;
-            } @catch (NSException *ex) {
-                (void)ex;
-                rc = ASPF_M4_ERR_FAILED;
-            }
-            return rc;
+        int32_t rc = ASPF_M4_ERR_FAILED;
+        @try {
+            [enc drawPrimitives:(MTLPrimitiveType)(NSUInteger)prim_type
+                 indirectBuffer:(MTLGPUAddress)indirect_gpu_addr];
+            rc = ASPF_M4_ERR_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            rc = ASPF_M4_ERR_FAILED;
         }
-    }
+        return rc;
+    ASPF_MTL_AVAIL_POP }
     return ASPF_M4_ERR_UNSUPPORTED;
 }
 
@@ -5243,7 +5373,7 @@ int32_t aspf_mtl4_render_enc_draw_indexed_indirect(
     aspf_mtl_t enc_h, uint32_t prim_type, uint32_t index_type,
     uint64_t index_gpu_addr, uint64_t index_len, uint64_t indirect_gpu_addr
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)aspf_unwrap(enc_h);
         if (enc == nil || prim_type > 4u || index_type > 1u ||
             index_gpu_addr == 0u || indirect_gpu_addr == 0u || (indirect_gpu_addr & 3u) != 0u) {
@@ -5255,53 +5385,49 @@ int32_t aspf_mtl4_render_enc_draw_indexed_indirect(
             !aspf_u64_range_fits(index_gpu_addr, index_len)) {
             return ASPF_M4_ERR_INVALID_ARG;
         }
-        if (![enc respondsToSelector:@selector(drawIndexedPrimitives:indexType:indexBuffer:indexBufferLength:indirectBuffer:)]) {
+        if (!ASPF_RESPONDS(enc, drawIndexedPrimitives:indexType:indexBuffer:indexBufferLength:indirectBuffer:)) {
             return ASPF_M4_ERR_UNSUPPORTED;
         }
-        @autoreleasepool {
-            int32_t rc = ASPF_M4_ERR_FAILED;
-            @try {
-                [enc drawIndexedPrimitives:(MTLPrimitiveType)(NSUInteger)prim_type
-                                 indexType:(MTLIndexType)(NSUInteger)index_type
-                               indexBuffer:(MTLGPUAddress)index_gpu_addr
-                         indexBufferLength:(NSUInteger)index_len
-                            indirectBuffer:(MTLGPUAddress)indirect_gpu_addr];
-                rc = ASPF_M4_ERR_OK;
-            } @catch (NSException *ex) {
-                (void)ex;
-                rc = ASPF_M4_ERR_FAILED;
-            }
-            return rc;
+        int32_t rc = ASPF_M4_ERR_FAILED;
+        @try {
+            [enc drawIndexedPrimitives:(MTLPrimitiveType)(NSUInteger)prim_type
+                             indexType:(MTLIndexType)(NSUInteger)index_type
+                           indexBuffer:(MTLGPUAddress)index_gpu_addr
+                     indexBufferLength:(NSUInteger)index_len
+                        indirectBuffer:(MTLGPUAddress)indirect_gpu_addr];
+            rc = ASPF_M4_ERR_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            rc = ASPF_M4_ERR_FAILED;
         }
-    }
+        return rc;
+    ASPF_MTL_AVAIL_POP }
     return ASPF_M4_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_mtl4_compute_enc_dispatch_indirect(
     aspf_mtl_t enc_h, uint64_t indirect_gpu_addr, uint32_t tx, uint32_t ty, uint32_t tz
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)aspf_unwrap(enc_h);
         if (enc == nil || indirect_gpu_addr == 0u || (indirect_gpu_addr & 3u) != 0u ||
             tx == 0u || ty == 0u || tz == 0u) {
             return ASPF_M4_ERR_INVALID_ARG;
         }
-        if (![enc respondsToSelector:@selector(dispatchThreadgroupsWithIndirectBuffer:threadsPerThreadgroup:)]) {
+        if (!ASPF_RESPONDS(enc, dispatchThreadgroupsWithIndirectBuffer:threadsPerThreadgroup:)) {
             return ASPF_M4_ERR_UNSUPPORTED;
         }
-        @autoreleasepool {
-            int32_t rc = ASPF_M4_ERR_FAILED;
-            @try {
-                [enc dispatchThreadgroupsWithIndirectBuffer:(MTLGPUAddress)indirect_gpu_addr
-                                      threadsPerThreadgroup:MTLSizeMake((NSUInteger)tx, (NSUInteger)ty, (NSUInteger)tz)];
-                rc = ASPF_M4_ERR_OK;
-            } @catch (NSException *ex) {
-                (void)ex;
-                rc = ASPF_M4_ERR_FAILED;
-            }
-            return rc;
+        int32_t rc = ASPF_M4_ERR_FAILED;
+        @try {
+            [enc dispatchThreadgroupsWithIndirectBuffer:(MTLGPUAddress)indirect_gpu_addr
+                                  threadsPerThreadgroup:MTLSizeMake((NSUInteger)tx, (NSUInteger)ty, (NSUInteger)tz)];
+            rc = ASPF_M4_ERR_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            rc = ASPF_M4_ERR_FAILED;
         }
-    }
+        return rc;
+    ASPF_MTL_AVAIL_POP }
     return ASPF_M4_ERR_UNSUPPORTED;
 }
 
@@ -5354,7 +5480,7 @@ int32_t aspf_mtl_icb_new(
                 d.commandTypes = (MTLIndirectCommandType)(NSUInteger)desc->command_types;
                 d.inheritPipelineState = (desc->flags & (1u << 0)) != 0u;
                 d.inheritBuffers = (desc->flags & (1u << 1)) != 0u;
-                if (@available(macOS 26.0, iOS 26.0, *)) {
+                if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
                     if ([d respondsToSelector:@selector(setInheritDepthStencilState:)]) {
                         d.inheritDepthStencilState = (desc->flags & (1u << 2)) != 0u;
                     }
@@ -5376,7 +5502,7 @@ int32_t aspf_mtl_icb_new(
                     if ([d respondsToSelector:@selector(setSupportColorAttachmentMapping:)]) {
                         d.supportColorAttachmentMapping = (desc->flags & (1u << 10)) != 0u;
                     }
-                } else if ((desc->flags & (1u << 10)) != 0u) {
+                ASPF_MTL_AVAIL_POP } else if ((desc->flags & (1u << 10)) != 0u) {
                     aspf_write_err_cstr(err, err_cap, "ICB supportColorAttachmentMapping requires macOS 26.0+");
                     rc = ASPF_M4_ERR_UNSUPPORTED;
                     ready = NO;
@@ -5473,7 +5599,7 @@ uint64_t aspf_mtl_icb_size(aspf_mtl_t icb_h) {
 
 uint64_t aspf_mtl_icb_gpu_resource_id(aspf_mtl_t icb_h) {
     id<MTLIndirectCommandBuffer> icb = (id<MTLIndirectCommandBuffer>)aspf_unwrap(icb_h);
-    return (icb != nil && [icb respondsToSelector:@selector(gpuResourceID)]) ? [icb gpuResourceID]._impl : 0u;
+    return (icb != nil && ASPF_RESPONDS(icb, gpuResourceID)) ? [icb gpuResourceID]._impl : 0u;
 }
 
 int32_t aspf_mtl_icb_reset_range(aspf_mtl_t icb_h, uint32_t start, uint32_t count) {
@@ -5490,21 +5616,19 @@ int32_t aspf_mtl_icb_reset_range(aspf_mtl_t icb_h, uint32_t start, uint32_t coun
     if (count == 0u) {
         return ASPF_M4_ERR_OK;
     }
-    @autoreleasepool {
-        int32_t rc = ASPF_M4_ERR_FAILED;
-        @try {
-            [icb resetWithRange:NSMakeRange((NSUInteger)start, (NSUInteger)count)];
-            rc = ASPF_M4_ERR_OK;
-        } @catch (NSException *ex) {
-            (void)ex;
-            rc = ASPF_M4_ERR_FAILED;
-        }
-        return rc;
+    int32_t rc = ASPF_M4_ERR_FAILED;
+    @try {
+        [icb resetWithRange:NSMakeRange((NSUInteger)start, (NSUInteger)count)];
+        rc = ASPF_M4_ERR_OK;
+    } @catch (NSException *ex) {
+        (void)ex;
+        rc = ASPF_M4_ERR_FAILED;
     }
+    return rc;
 }
 
 int32_t aspf_mtl4_compute_enc_reset_icb(aspf_mtl_t enc_h, aspf_mtl_t icb_h, uint32_t start, uint32_t count) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)aspf_unwrap(enc_h);
         id<MTLIndirectCommandBuffer> icb = (id<MTLIndirectCommandBuffer>)aspf_unwrap(icb_h);
         if (enc == nil || icb == nil) {
@@ -5516,26 +5640,24 @@ int32_t aspf_mtl4_compute_enc_reset_icb(aspf_mtl_t enc_h, aspf_mtl_t icb_h, uint
         if (count == 0u) {
             return ASPF_M4_ERR_OK;
         }
-        if (![enc respondsToSelector:@selector(resetCommandsInBuffer:withRange:)]) {
+        if (!ASPF_RESPONDS(enc, resetCommandsInBuffer:withRange:)) {
             return ASPF_M4_ERR_UNSUPPORTED;
         }
-        @autoreleasepool {
-            int32_t rc = ASPF_M4_ERR_FAILED;
-            @try {
-                [enc resetCommandsInBuffer:icb withRange:NSMakeRange((NSUInteger)start, (NSUInteger)count)];
-                rc = ASPF_M4_ERR_OK;
-            } @catch (NSException *ex) {
-                (void)ex;
-                rc = ASPF_M4_ERR_FAILED;
-            }
-            return rc;
+        int32_t rc = ASPF_M4_ERR_FAILED;
+        @try {
+            [enc resetCommandsInBuffer:icb withRange:NSMakeRange((NSUInteger)start, (NSUInteger)count)];
+            rc = ASPF_M4_ERR_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            rc = ASPF_M4_ERR_FAILED;
         }
-    }
+        return rc;
+    ASPF_MTL_AVAIL_POP }
     return ASPF_M4_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_mtl4_render_enc_exec_icb(aspf_mtl_t enc_h, aspf_mtl_t icb_h, uint32_t start, uint32_t count) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)aspf_unwrap(enc_h);
         id<MTLIndirectCommandBuffer> icb = (id<MTLIndirectCommandBuffer>)aspf_unwrap(icb_h);
         if (enc == nil || icb == nil) {
@@ -5547,26 +5669,24 @@ int32_t aspf_mtl4_render_enc_exec_icb(aspf_mtl_t enc_h, aspf_mtl_t icb_h, uint32
         if (count == 0u) {
             return ASPF_M4_ERR_OK;
         }
-        if (![enc respondsToSelector:@selector(executeCommandsInBuffer:withRange:)]) {
+        if (!ASPF_RESPONDS(enc, executeCommandsInBuffer:withRange:)) {
             return ASPF_M4_ERR_UNSUPPORTED;
         }
-        @autoreleasepool {
-            int32_t rc = ASPF_M4_ERR_FAILED;
-            @try {
-                [enc executeCommandsInBuffer:icb withRange:NSMakeRange((NSUInteger)start, (NSUInteger)count)];
-                rc = ASPF_M4_ERR_OK;
-            } @catch (NSException *ex) {
-                (void)ex;
-                rc = ASPF_M4_ERR_FAILED;
-            }
-            return rc;
+        int32_t rc = ASPF_M4_ERR_FAILED;
+        @try {
+            [enc executeCommandsInBuffer:icb withRange:NSMakeRange((NSUInteger)start, (NSUInteger)count)];
+            rc = ASPF_M4_ERR_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            rc = ASPF_M4_ERR_FAILED;
         }
-    }
+        return rc;
+    ASPF_MTL_AVAIL_POP }
     return ASPF_M4_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_mtl4_compute_enc_exec_icb(aspf_mtl_t enc_h, aspf_mtl_t icb_h, uint32_t start, uint32_t count) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)aspf_unwrap(enc_h);
         id<MTLIndirectCommandBuffer> icb = (id<MTLIndirectCommandBuffer>)aspf_unwrap(icb_h);
         if (enc == nil || icb == nil) {
@@ -5578,21 +5698,19 @@ int32_t aspf_mtl4_compute_enc_exec_icb(aspf_mtl_t enc_h, aspf_mtl_t icb_h, uint3
         if (count == 0u) {
             return ASPF_M4_ERR_OK;
         }
-        if (![enc respondsToSelector:@selector(executeCommandsInBuffer:withRange:)]) {
+        if (!ASPF_RESPONDS(enc, executeCommandsInBuffer:withRange:)) {
             return ASPF_M4_ERR_UNSUPPORTED;
         }
-        @autoreleasepool {
-            int32_t rc = ASPF_M4_ERR_FAILED;
-            @try {
-                [enc executeCommandsInBuffer:icb withRange:NSMakeRange((NSUInteger)start, (NSUInteger)count)];
-                rc = ASPF_M4_ERR_OK;
-            } @catch (NSException *ex) {
-                (void)ex;
-                rc = ASPF_M4_ERR_FAILED;
-            }
-            return rc;
+        int32_t rc = ASPF_M4_ERR_FAILED;
+        @try {
+            [enc executeCommandsInBuffer:icb withRange:NSMakeRange((NSUInteger)start, (NSUInteger)count)];
+            rc = ASPF_M4_ERR_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            rc = ASPF_M4_ERR_FAILED;
         }
-    }
+        return rc;
+    ASPF_MTL_AVAIL_POP }
     return ASPF_M4_ERR_UNSUPPORTED;
 }
 
@@ -5600,14 +5718,14 @@ int32_t aspf_mtl4_compute_enc_exec_icb(aspf_mtl_t enc_h, aspf_mtl_t icb_h, uint3
 // v3: Counter heaps / GPU timestamps
 // ---------------------------------------------------------------------------
 uint64_t aspf_mtl_device_counter_heap_entry_size(aspf_mtl_t dev_h, uint32_t heap_type) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTLDevice> dev = (id<MTLDevice>)aspf_unwrap(dev_h);
         if (dev == nil || heap_type != (uint32_t)MTL4CounterHeapTypeTimestamp ||
-            ![dev respondsToSelector:@selector(sizeOfCounterHeapEntry:)]) {
+            !ASPF_RESPONDS(dev, sizeOfCounterHeapEntry:)) {
             return 0u;
         }
         return (uint64_t)[dev sizeOfCounterHeapEntry:MTL4CounterHeapTypeTimestamp];
-    }
+    ASPF_MTL_AVAIL_POP }
     return 0u;
 }
 
@@ -5618,7 +5736,7 @@ int32_t aspf_mtl4_counter_heap_new(
     if (out_heap != NULL) {
         *out_heap = 0u;
     }
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTLDevice> dev = (id<MTLDevice>)aspf_unwrap(dev_h);
         if (out_heap == NULL || dev == nil || count == 0u ||
             heap_type == (uint32_t)MTL4CounterHeapTypeInvalid) {
@@ -5667,29 +5785,29 @@ int32_t aspf_mtl4_counter_heap_new(
             }
             return rc;
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "MTL4CounterHeap requires macOS 26.0 / iOS 26.0 or later");
     return ASPF_M4_ERR_UNSUPPORTED;
 }
 
 uint64_t aspf_mtl4_counter_heap_count(aspf_mtl_t heap_h) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CounterHeap> heap = (id<MTL4CounterHeap>)aspf_unwrap(heap_h);
         return heap != nil ? (uint64_t)[heap count] : 0u;
-    }
+    ASPF_MTL_AVAIL_POP }
     return 0u;
 }
 
 uint32_t aspf_mtl4_counter_heap_type(aspf_mtl_t heap_h) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CounterHeap> heap = (id<MTL4CounterHeap>)aspf_unwrap(heap_h);
         return heap != nil ? (uint32_t)[heap type] : 0u;
-    }
+    ASPF_MTL_AVAIL_POP }
     return 0u;
 }
 
 int32_t aspf_mtl4_counter_heap_invalidate_range(aspf_mtl_t heap_h, uint32_t start, uint32_t count) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CounterHeap> heap = (id<MTL4CounterHeap>)aspf_unwrap(heap_h);
         if (heap == nil) {
             return ASPF_M4_ERR_INVALID_ARG;
@@ -5700,23 +5818,21 @@ int32_t aspf_mtl4_counter_heap_invalidate_range(aspf_mtl_t heap_h, uint32_t star
         if (count == 0u) {
             return ASPF_M4_ERR_OK;
         }
-        @autoreleasepool {
-            int32_t rc = ASPF_M4_ERR_FAILED;
-            @try {
-                [heap invalidateCounterRange:NSMakeRange((NSUInteger)start, (NSUInteger)count)];
-                rc = ASPF_M4_ERR_OK;
-            } @catch (NSException *ex) {
-                (void)ex;
-                rc = ASPF_M4_ERR_FAILED;
-            }
-            return rc;
+        int32_t rc = ASPF_M4_ERR_FAILED;
+        @try {
+            [heap invalidateCounterRange:NSMakeRange((NSUInteger)start, (NSUInteger)count)];
+            rc = ASPF_M4_ERR_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            rc = ASPF_M4_ERR_FAILED;
         }
-    }
+        return rc;
+    ASPF_MTL_AVAIL_POP }
     return ASPF_M4_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_mtl4_cb_write_timestamp(aspf_mtl_t cb_h, aspf_mtl_t heap_h, uint32_t index) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)aspf_unwrap(cb_h);
         id<MTL4CounterHeap> heap = (id<MTL4CounterHeap>)aspf_unwrap(heap_h);
         if (cb == nil || heap == nil || [heap type] != MTL4CounterHeapTypeTimestamp) {
@@ -5725,28 +5841,26 @@ int32_t aspf_mtl4_cb_write_timestamp(aspf_mtl_t cb_h, aspf_mtl_t heap_h, uint32_
         if ((uint64_t)index >= (uint64_t)[heap count]) {
             return ASPF_M4_ERR_OUT_OF_BOUNDS;
         }
-        if (![cb respondsToSelector:@selector(writeTimestampIntoHeap:atIndex:)]) {
+        if (!ASPF_RESPONDS(cb, writeTimestampIntoHeap:atIndex:)) {
             return ASPF_M4_ERR_UNSUPPORTED;
         }
-        @autoreleasepool {
-            int32_t rc = ASPF_M4_ERR_FAILED;
-            @try {
-                [cb writeTimestampIntoHeap:heap atIndex:(NSUInteger)index];
-                rc = ASPF_M4_ERR_OK;
-            } @catch (NSException *ex) {
-                (void)ex;
-                rc = ASPF_M4_ERR_FAILED;
-            }
-            return rc;
+        int32_t rc = ASPF_M4_ERR_FAILED;
+        @try {
+            [cb writeTimestampIntoHeap:heap atIndex:(NSUInteger)index];
+            rc = ASPF_M4_ERR_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            rc = ASPF_M4_ERR_FAILED;
         }
-    }
+        return rc;
+    ASPF_MTL_AVAIL_POP }
     return ASPF_M4_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_mtl4_render_enc_write_timestamp(
     aspf_mtl_t enc_h, uint32_t granularity, uint32_t after_stage, aspf_mtl_t heap_h, uint32_t index
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)aspf_unwrap(enc_h);
         id<MTL4CounterHeap> heap = (id<MTL4CounterHeap>)aspf_unwrap(heap_h);
         if (enc == nil || heap == nil || granularity > 1u ||
@@ -5757,31 +5871,29 @@ int32_t aspf_mtl4_render_enc_write_timestamp(
         if ((uint64_t)index >= (uint64_t)[heap count]) {
             return ASPF_M4_ERR_OUT_OF_BOUNDS;
         }
-        if (![enc respondsToSelector:@selector(writeTimestampWithGranularity:afterStage:intoHeap:atIndex:)]) {
+        if (!ASPF_RESPONDS(enc, writeTimestampWithGranularity:afterStage:intoHeap:atIndex:)) {
             return ASPF_M4_ERR_UNSUPPORTED;
         }
-        @autoreleasepool {
-            int32_t rc = ASPF_M4_ERR_FAILED;
-            @try {
-                [enc writeTimestampWithGranularity:(MTL4TimestampGranularity)(NSInteger)granularity
-                                        afterStage:(MTLRenderStages)(NSUInteger)after_stage
-                                          intoHeap:heap
-                                           atIndex:(NSUInteger)index];
-                rc = ASPF_M4_ERR_OK;
-            } @catch (NSException *ex) {
-                (void)ex;
-                rc = ASPF_M4_ERR_FAILED;
-            }
-            return rc;
+        int32_t rc = ASPF_M4_ERR_FAILED;
+        @try {
+            [enc writeTimestampWithGranularity:(MTL4TimestampGranularity)(NSInteger)granularity
+                                    afterStage:(MTLRenderStages)(NSUInteger)after_stage
+                                      intoHeap:heap
+                                       atIndex:(NSUInteger)index];
+            rc = ASPF_M4_ERR_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            rc = ASPF_M4_ERR_FAILED;
         }
-    }
+        return rc;
+    ASPF_MTL_AVAIL_POP }
     return ASPF_M4_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_mtl4_compute_enc_write_timestamp(
     aspf_mtl_t enc_h, uint32_t granularity, aspf_mtl_t heap_h, uint32_t index
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)aspf_unwrap(enc_h);
         id<MTL4CounterHeap> heap = (id<MTL4CounterHeap>)aspf_unwrap(heap_h);
         if (enc == nil || heap == nil || granularity > 1u ||
@@ -5791,42 +5903,40 @@ int32_t aspf_mtl4_compute_enc_write_timestamp(
         if ((uint64_t)index >= (uint64_t)[heap count]) {
             return ASPF_M4_ERR_OUT_OF_BOUNDS;
         }
-        if (![enc respondsToSelector:@selector(writeTimestampWithGranularity:intoHeap:atIndex:)]) {
+        if (!ASPF_RESPONDS(enc, writeTimestampWithGranularity:intoHeap:atIndex:)) {
             return ASPF_M4_ERR_UNSUPPORTED;
         }
-        @autoreleasepool {
-            int32_t rc = ASPF_M4_ERR_FAILED;
-            @try {
-                [enc writeTimestampWithGranularity:(MTL4TimestampGranularity)(NSInteger)granularity
-                                          intoHeap:heap
-                                           atIndex:(NSUInteger)index];
-                rc = ASPF_M4_ERR_OK;
-            } @catch (NSException *ex) {
-                (void)ex;
-                rc = ASPF_M4_ERR_FAILED;
-            }
-            return rc;
+        int32_t rc = ASPF_M4_ERR_FAILED;
+        @try {
+            [enc writeTimestampWithGranularity:(MTL4TimestampGranularity)(NSInteger)granularity
+                                      intoHeap:heap
+                                       atIndex:(NSUInteger)index];
+            rc = ASPF_M4_ERR_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            rc = ASPF_M4_ERR_FAILED;
         }
-    }
+        return rc;
+    ASPF_MTL_AVAIL_POP }
     return ASPF_M4_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_mtl4_enc_write_timestamp(
     aspf_mtl_t enc_h, uint32_t granularity, uint32_t after_render_stage, aspf_mtl_t heap_h, uint32_t index
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id enc = aspf_unwrap(enc_h);
         if (enc == nil) {
             return ASPF_M4_ERR_INVALID_ARG;
         }
-        if ([enc respondsToSelector:@selector(writeTimestampWithGranularity:afterStage:intoHeap:atIndex:)]) {
+        if (ASPF_RESPONDS(enc, writeTimestampWithGranularity:afterStage:intoHeap:atIndex:)) {
             return aspf_mtl4_render_enc_write_timestamp(enc_h, granularity, after_render_stage, heap_h, index);
         }
-        if ([enc respondsToSelector:@selector(writeTimestampWithGranularity:intoHeap:atIndex:)]) {
+        if (ASPF_RESPONDS(enc, writeTimestampWithGranularity:intoHeap:atIndex:)) {
             return aspf_mtl4_compute_enc_write_timestamp(enc_h, granularity, heap_h, index);
         }
         return ASPF_M4_ERR_UNSUPPORTED;
-    }
+    ASPF_MTL_AVAIL_POP }
     return ASPF_M4_ERR_UNSUPPORTED;
 }
 
@@ -5835,7 +5945,7 @@ int32_t aspf_mtl4_cb_resolve_counter_heap(
     uint64_t dst_gpu_addr, uint64_t dst_len,
     aspf_mtl_t wait_fence_opt, aspf_mtl_t update_fence_opt
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)aspf_unwrap(cb_h);
         id<MTL4CounterHeap> heap = (id<MTL4CounterHeap>)aspf_unwrap(heap_h);
         if (cb == nil || heap == nil) {
@@ -5853,14 +5963,14 @@ int32_t aspf_mtl4_cb_resolve_counter_heap(
         if (dst_gpu_addr == 0u || (dst_gpu_addr & 7u) != 0u || !aspf_u64_range_fits(dst_gpu_addr, dst_len)) {
             return ASPF_M4_ERR_INVALID_ARG;
         }
-        if (![cb respondsToSelector:@selector(resolveCounterHeap:withRange:intoBuffer:waitFence:updateFence:)]) {
+        if (!ASPF_RESPONDS(cb, resolveCounterHeap:withRange:intoBuffer:waitFence:updateFence:)) {
             return ASPF_M4_ERR_UNSUPPORTED;
         }
         @autoreleasepool {
             id<MTLDevice> dev = cb.device;
             id<MTLFence> wf = (id<MTLFence>)aspf_unwrap(wait_fence_opt);
             id<MTLFence> uf = (id<MTLFence>)aspf_unwrap(update_fence_opt);
-            uint64_t entry_size = (dev != nil && [dev respondsToSelector:@selector(sizeOfCounterHeapEntry:)])
+            uint64_t entry_size = (dev != nil && ASPF_RESPONDS(dev, sizeOfCounterHeapEntry:))
                 ? (uint64_t)[dev sizeOfCounterHeapEntry:[heap type]]
                 : 0u;
             if (entry_size == 0u) {
@@ -5883,7 +5993,7 @@ int32_t aspf_mtl4_cb_resolve_counter_heap(
             }
             return rc;
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     return ASPF_M4_ERR_UNSUPPORTED;
 }
 
@@ -5894,7 +6004,7 @@ int32_t aspf_mtl4_counter_heap_resolve_cpu(
     if (out_written != NULL) {
         *out_written = 0u;
     }
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CounterHeap> heap = (id<MTL4CounterHeap>)aspf_unwrap(heap_h);
         if (heap == nil) {
             return ASPF_M4_ERR_INVALID_ARG;
@@ -5905,7 +6015,7 @@ int32_t aspf_mtl4_counter_heap_resolve_cpu(
         if (count == 0u) {
             return ASPF_M4_ERR_OK;
         }
-        if (![heap respondsToSelector:@selector(resolveCounterRange:)]) {
+        if (!ASPF_RESPONDS(heap, resolveCounterRange:)) {
             return ASPF_M4_ERR_UNSUPPORTED;
         }
         @autoreleasepool {
@@ -5935,7 +6045,7 @@ int32_t aspf_mtl4_counter_heap_resolve_cpu(
             }
             return rc;
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     return ASPF_M4_ERR_UNSUPPORTED;
 }
 
@@ -5964,12 +6074,12 @@ int32_t aspf_mtl4_counter_heap_pipeline_statistics(
 // ---------------------------------------------------------------------------
 int32_t aspf_mtl_device_supports_raytracing(aspf_mtl_t dev_h) {
     id<MTLDevice> dev = (id<MTLDevice>)aspf_unwrap(dev_h);
-    return (dev != nil && [dev respondsToSelector:@selector(supportsRaytracing)] && [dev supportsRaytracing]) ? 1 : 0;
+    return (dev != nil && ASPF_RESPONDS(dev, supportsRaytracing) && [dev supportsRaytracing]) ? 1 : 0;
 }
 
 int32_t aspf_mtl_device_supports_raytracing_from_render(aspf_mtl_t dev_h) {
     id<MTLDevice> dev = (id<MTLDevice>)aspf_unwrap(dev_h);
-    return (dev != nil && [dev respondsToSelector:@selector(supportsRaytracingFromRender)] && [dev supportsRaytracingFromRender]) ? 1 : 0;
+    return (dev != nil && ASPF_RESPONDS(dev, supportsRaytracingFromRender) && [dev supportsRaytracingFromRender]) ? 1 : 0;
 }
 
 API_AVAILABLE(macos(26.0), ios(26.0))
@@ -6296,7 +6406,7 @@ int32_t aspf_mtl4_device_as_sizes(
     if (out_sizes != NULL) {
         memset(out_sizes, 0, sizeof(*out_sizes));
     }
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTLDevice> dev = (id<MTLDevice>)aspf_unwrap(dev_h);
         if (dev == nil || out_sizes == NULL) {
             aspf_write_err_cstr(err, err_cap, "null MTLDevice or output sizes pointer");
@@ -6326,7 +6436,7 @@ int32_t aspf_mtl4_device_as_sizes(
             }
             return rc;
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "Metal 4 acceleration structures require macOS 26.0+");
     return ASPF_M4_ERR_UNSUPPORTED;
 }
@@ -6382,7 +6492,7 @@ uint64_t aspf_mtl_as_size(aspf_mtl_t accel_h) {
 
 uint64_t aspf_mtl_as_gpu_resource_id(aspf_mtl_t accel_h) {
     id<MTLAccelerationStructure> accel = (id<MTLAccelerationStructure>)aspf_unwrap(accel_h);
-    return (accel != nil && [accel respondsToSelector:@selector(gpuResourceID)]) ? [accel gpuResourceID]._impl : 0u;
+    return (accel != nil && ASPF_RESPONDS(accel, gpuResourceID)) ? [accel gpuResourceID]._impl : 0u;
 }
 
 int32_t aspf_mtl4_compute_enc_build_as(
@@ -6392,7 +6502,7 @@ int32_t aspf_mtl4_compute_enc_build_as(
     uint64_t scratch_addr, uint64_t scratch_len,
     char *err, uint32_t err_cap
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)aspf_unwrap(enc_h);
         id<MTLAccelerationStructure> dst = (id<MTLAccelerationStructure>)aspf_unwrap(dst_as_h);
         if (enc == nil || dst == nil) {
@@ -6406,7 +6516,7 @@ int32_t aspf_mtl4_compute_enc_build_as(
         }
         id<MTLDevice> dev = dst.device;
         if (dev == nil || ![dev supportsRaytracing] ||
-            ![enc respondsToSelector:@selector(buildAccelerationStructure:descriptor:scratchBuffer:)]) {
+            !ASPF_RESPONDS(enc, buildAccelerationStructure:descriptor:scratchBuffer:)) {
             aspf_write_err_cstr(err, err_cap, "buildAccelerationStructure is unsupported on this device");
             return ASPF_M4_ERR_UNSUPPORTED;
         }
@@ -6427,7 +6537,7 @@ int32_t aspf_mtl4_compute_enc_build_as(
             }
             return rc;
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "Metal 4 acceleration structures require macOS 26.0+");
     return ASPF_M4_ERR_UNSUPPORTED;
 }
@@ -6439,7 +6549,7 @@ int32_t aspf_mtl4_compute_enc_refit_as(
     uint64_t scratch_addr, uint64_t scratch_len, uint32_t refit_options,
     char *err, uint32_t err_cap
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)aspf_unwrap(enc_h);
         id<MTLAccelerationStructure> src = (id<MTLAccelerationStructure>)aspf_unwrap(src_as_h);
         id<MTLAccelerationStructure> dst = (id<MTLAccelerationStructure>)aspf_unwrap(dst_as_opt);
@@ -6453,10 +6563,10 @@ int32_t aspf_mtl4_compute_enc_refit_as(
             return ASPF_M4_ERR_INVALID_ARG;
         }
         id<MTLDevice> dev = src.device;
-        SEL sel = refit_options != 0u
-            ? @selector(refitAccelerationStructure:descriptor:destination:scratchBuffer:options:)
-            : @selector(refitAccelerationStructure:descriptor:destination:scratchBuffer:);
-        if (dev == nil || ![dev supportsRaytracing] || ![enc respondsToSelector:sel]) {
+        BOOL has_refit = refit_options != 0u
+            ? ASPF_RESPONDS(enc, refitAccelerationStructure:descriptor:destination:scratchBuffer:options:)
+            : ASPF_RESPONDS(enc, refitAccelerationStructure:descriptor:destination:scratchBuffer:);
+        if (dev == nil || ![dev supportsRaytracing] || !has_refit) {
             aspf_write_err_cstr(err, err_cap, "refitAccelerationStructure is unsupported on this device");
             return ASPF_M4_ERR_UNSUPPORTED;
         }
@@ -6487,13 +6597,13 @@ int32_t aspf_mtl4_compute_enc_refit_as(
             }
             return rc;
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "Metal 4 acceleration structures require macOS 26.0+");
     return ASPF_M4_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_mtl4_compute_enc_copy_as(aspf_mtl_t enc_h, aspf_mtl_t src_as_h, aspf_mtl_t dst_as_h) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)aspf_unwrap(enc_h);
         id<MTLAccelerationStructure> src = (id<MTLAccelerationStructure>)aspf_unwrap(src_as_h);
         id<MTLAccelerationStructure> dst = (id<MTLAccelerationStructure>)aspf_unwrap(dst_as_h);
@@ -6503,54 +6613,50 @@ int32_t aspf_mtl4_compute_enc_copy_as(aspf_mtl_t enc_h, aspf_mtl_t src_as_h, asp
         if ([dst size] < [src size]) {
             return ASPF_M4_ERR_OUT_OF_BOUNDS;
         }
-        if (![enc respondsToSelector:@selector(copyAccelerationStructure:toAccelerationStructure:)]) {
+        if (!ASPF_RESPONDS(enc, copyAccelerationStructure:toAccelerationStructure:)) {
             return ASPF_M4_ERR_UNSUPPORTED;
         }
-        @autoreleasepool {
-            int32_t rc = ASPF_M4_ERR_FAILED;
-            @try {
-                [enc copyAccelerationStructure:src toAccelerationStructure:dst];
-                rc = ASPF_M4_ERR_OK;
-            } @catch (NSException *ex) {
-                (void)ex;
-                rc = ASPF_M4_ERR_FAILED;
-            }
-            return rc;
+        int32_t rc = ASPF_M4_ERR_FAILED;
+        @try {
+            [enc copyAccelerationStructure:src toAccelerationStructure:dst];
+            rc = ASPF_M4_ERR_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            rc = ASPF_M4_ERR_FAILED;
         }
-    }
+        return rc;
+    ASPF_MTL_AVAIL_POP }
     return ASPF_M4_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_mtl4_compute_enc_copy_compact_as(aspf_mtl_t enc_h, aspf_mtl_t src_as_h, aspf_mtl_t dst_as_h) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)aspf_unwrap(enc_h);
         id<MTLAccelerationStructure> src = (id<MTLAccelerationStructure>)aspf_unwrap(src_as_h);
         id<MTLAccelerationStructure> dst = (id<MTLAccelerationStructure>)aspf_unwrap(dst_as_h);
         if (enc == nil || src == nil || dst == nil || src == dst || [dst size] == 0u) {
             return ASPF_M4_ERR_INVALID_ARG;
         }
-        if (![enc respondsToSelector:@selector(copyAndCompactAccelerationStructure:toAccelerationStructure:)]) {
+        if (!ASPF_RESPONDS(enc, copyAndCompactAccelerationStructure:toAccelerationStructure:)) {
             return ASPF_M4_ERR_UNSUPPORTED;
         }
-        @autoreleasepool {
-            int32_t rc = ASPF_M4_ERR_FAILED;
-            @try {
-                [enc copyAndCompactAccelerationStructure:src toAccelerationStructure:dst];
-                rc = ASPF_M4_ERR_OK;
-            } @catch (NSException *ex) {
-                (void)ex;
-                rc = ASPF_M4_ERR_FAILED;
-            }
-            return rc;
+        int32_t rc = ASPF_M4_ERR_FAILED;
+        @try {
+            [enc copyAndCompactAccelerationStructure:src toAccelerationStructure:dst];
+            rc = ASPF_M4_ERR_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            rc = ASPF_M4_ERR_FAILED;
         }
-    }
+        return rc;
+    ASPF_MTL_AVAIL_POP }
     return ASPF_M4_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_mtl4_compute_enc_write_compacted_as_size(
     aspf_mtl_t enc_h, aspf_mtl_t src_as_h, uint64_t dst_gpu_addr, uint64_t dst_len
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)aspf_unwrap(enc_h);
         id<MTLAccelerationStructure> src = (id<MTLAccelerationStructure>)aspf_unwrap(src_as_h);
         if (enc == nil || src == nil || dst_gpu_addr == 0u || (dst_gpu_addr & 7u) != 0u ||
@@ -6560,22 +6666,20 @@ int32_t aspf_mtl4_compute_enc_write_compacted_as_size(
         if (dst_len < 8u) {
             return ASPF_M4_ERR_OUT_OF_BOUNDS;
         }
-        if (![enc respondsToSelector:@selector(writeCompactedAccelerationStructureSize:toBuffer:)]) {
+        if (!ASPF_RESPONDS(enc, writeCompactedAccelerationStructureSize:toBuffer:)) {
             return ASPF_M4_ERR_UNSUPPORTED;
         }
-        @autoreleasepool {
-            int32_t rc = ASPF_M4_ERR_FAILED;
-            @try {
-                [enc writeCompactedAccelerationStructureSize:src
-                                                    toBuffer:MTL4BufferRangeMake((MTLGPUAddress)dst_gpu_addr, dst_len)];
-                rc = ASPF_M4_ERR_OK;
-            } @catch (NSException *ex) {
-                (void)ex;
-                rc = ASPF_M4_ERR_FAILED;
-            }
-            return rc;
+        int32_t rc = ASPF_M4_ERR_FAILED;
+        @try {
+            [enc writeCompactedAccelerationStructureSize:src
+                                                toBuffer:MTL4BufferRangeMake((MTLGPUAddress)dst_gpu_addr, dst_len)];
+            rc = ASPF_M4_ERR_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            rc = ASPF_M4_ERR_FAILED;
         }
-    }
+        return rc;
+    ASPF_MTL_AVAIL_POP }
     return ASPF_M4_ERR_UNSUPPORTED;
 }
 
@@ -6685,7 +6789,7 @@ int32_t aspf_mtl_vft_new_render(
 
 uint64_t aspf_mtl_vft_gpu_resource_id(aspf_mtl_t vft_h) {
     id<MTLVisibleFunctionTable> vft = (id<MTLVisibleFunctionTable>)aspf_unwrap(vft_h);
-    return (vft != nil && [vft respondsToSelector:@selector(gpuResourceID)]) ? [vft gpuResourceID]._impl : 0u;
+    return (vft != nil && ASPF_RESPONDS(vft, gpuResourceID)) ? [vft gpuResourceID]._impl : 0u;
 }
 
 int32_t aspf_mtl_ift_new(
@@ -6794,7 +6898,7 @@ int32_t aspf_mtl_ift_new_render(
 
 uint64_t aspf_mtl_ift_gpu_resource_id(aspf_mtl_t ift_h) {
     id<MTLIntersectionFunctionTable> ift = (id<MTLIntersectionFunctionTable>)aspf_unwrap(ift_h);
-    return (ift != nil && [ift respondsToSelector:@selector(gpuResourceID)]) ? [ift gpuResourceID]._impl : 0u;
+    return (ift != nil && ASPF_RESPONDS(ift, gpuResourceID)) ? [ift gpuResourceID]._impl : 0u;
 }
 
 int32_t aspf_mtl_ift_set_opaque_triangle(aspf_mtl_t ift_h, uint32_t signature, uint32_t index) {
@@ -6802,28 +6906,26 @@ int32_t aspf_mtl_ift_set_opaque_triangle(aspf_mtl_t ift_h, uint32_t signature, u
     if (ift == nil || (signature & ~0x3FFu) != 0u) {
         return ASPF_M4_ERR_INVALID_ARG;
     }
-    if (![ift respondsToSelector:@selector(setOpaqueTriangleIntersectionFunctionWithSignature:atIndex:)]) {
+    if (!ASPF_RESPONDS(ift, setOpaqueTriangleIntersectionFunctionWithSignature:atIndex:)) {
         return ASPF_M4_ERR_UNSUPPORTED;
     }
-    @autoreleasepool {
-        int32_t rc = ASPF_M4_ERR_FAILED;
-        @try {
-            [ift setOpaqueTriangleIntersectionFunctionWithSignature:(MTLIntersectionFunctionSignature)(NSUInteger)signature
-                                                            atIndex:(NSUInteger)index];
-            rc = ASPF_M4_ERR_OK;
-        } @catch (NSException *ex) {
-            (void)ex;
-            rc = ASPF_M4_ERR_FAILED;
-        }
-        return rc;
+    int32_t rc = ASPF_M4_ERR_FAILED;
+    @try {
+        [ift setOpaqueTriangleIntersectionFunctionWithSignature:(MTLIntersectionFunctionSignature)(NSUInteger)signature
+                                                        atIndex:(NSUInteger)index];
+        rc = ASPF_M4_ERR_OK;
+    } @catch (NSException *ex) {
+        (void)ex;
+        rc = ASPF_M4_ERR_FAILED;
     }
+    return rc;
 }
 
 int32_t aspf_mtl4_compute_enc_dispatch_rays(
     aspf_mtl_t enc_h, aspf_mtl_t compute_pso_h, aspf_mtl_t arg_table_h,
     const aspf_mtl4_dispatch_rays_desc_t *desc, char *err, uint32_t err_cap
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)aspf_unwrap(enc_h);
         id<MTLComputePipelineState> pso = (id<MTLComputePipelineState>)aspf_unwrap(compute_pso_h);
         id<MTL4ArgumentTable> tbl = (id<MTL4ArgumentTable>)aspf_unwrap(arg_table_h);
@@ -6842,8 +6944,8 @@ int32_t aspf_mtl4_compute_enc_dispatch_rays(
         }
         id<MTLDevice> dev = pso.device;
         if (dev == nil || ![dev supportsRaytracing] ||
-            ![tbl respondsToSelector:@selector(setResource:atBufferIndex:)] ||
-            ![enc respondsToSelector:@selector(dispatchThreads:threadsPerThreadgroup:)]) {
+            !ASPF_RESPONDS(tbl, setResource:atBufferIndex:) ||
+            !ASPF_RESPONDS(enc, dispatchThreads:threadsPerThreadgroup:)) {
             aspf_write_err_cstr(err, err_cap, "ray-tracing compute dispatch is unsupported on this device");
             return ASPF_M4_ERR_UNSUPPORTED;
         }
@@ -6857,33 +6959,33 @@ int32_t aspf_mtl4_compute_enc_dispatch_rays(
         if (desc->width == 0u || desc->height == 0u || desc->depth == 0u) {
             return ASPF_M4_ERR_OK;
         }
-        @autoreleasepool {
-            id<MTLAccelerationStructure> accel = (id<MTLAccelerationStructure>)aspf_unwrap(desc->accel);
-            id<MTLVisibleFunctionTable> vft = (id<MTLVisibleFunctionTable>)aspf_unwrap(desc->vft);
-            id<MTLIntersectionFunctionTable> ift = (id<MTLIntersectionFunctionTable>)aspf_unwrap(desc->ift);
-            int32_t rc = ASPF_M4_ERR_FAILED;
-            @try {
-                if (accel != nil) {
-                    [tbl setResource:[accel gpuResourceID] atBufferIndex:(NSUInteger)desc->accel_index];
-                }
-                if (vft != nil) {
-                    [tbl setResource:[vft gpuResourceID] atBufferIndex:(NSUInteger)desc->vft_index];
-                }
-                if (ift != nil) {
-                    [tbl setResource:[ift gpuResourceID] atBufferIndex:(NSUInteger)desc->ift_index];
-                }
-                [enc setComputePipelineState:pso];
-                [enc setArgumentTable:tbl];
-                [enc dispatchThreads:MTLSizeMake((NSUInteger)desc->width, (NSUInteger)desc->height, (NSUInteger)desc->depth)
-               threadsPerThreadgroup:MTLSizeMake((NSUInteger)desc->tg_x, (NSUInteger)desc->tg_y, (NSUInteger)desc->tg_z)];
-                rc = ASPF_M4_ERR_OK;
-            } @catch (NSException *ex) {
-                aspf_write_err_ex(err, err_cap, ex, "dispatch_rays");
-                rc = ASPF_M4_ERR_FAILED;
+        id<MTLAccelerationStructure> accel = (id<MTLAccelerationStructure>)aspf_unwrap(desc->accel);
+        id<MTLVisibleFunctionTable> vft = (id<MTLVisibleFunctionTable>)aspf_unwrap(desc->vft);
+        id<MTLIntersectionFunctionTable> ift = (id<MTLIntersectionFunctionTable>)aspf_unwrap(desc->ift);
+        int32_t rc = ASPF_M4_ERR_FAILED;
+        @try {
+            if (accel != nil) {
+                [tbl setResource:[accel gpuResourceID] atBufferIndex:(NSUInteger)desc->accel_index];
             }
-            return rc;
+            if (vft != nil) {
+                [tbl setResource:[vft gpuResourceID] atBufferIndex:(NSUInteger)desc->vft_index];
+            }
+            if (ift != nil) {
+                [tbl setResource:[ift gpuResourceID] atBufferIndex:(NSUInteger)desc->ift_index];
+            }
+            [enc setComputePipelineState:pso];
+            [enc setArgumentTable:tbl];
+            [enc dispatchThreads:MTLSizeMake((NSUInteger)desc->width, (NSUInteger)desc->height, (NSUInteger)desc->depth)
+           threadsPerThreadgroup:MTLSizeMake((NSUInteger)desc->tg_x, (NSUInteger)desc->tg_y, (NSUInteger)desc->tg_z)];
+            rc = ASPF_M4_ERR_OK;
+        } @catch (NSException *ex) {
+            @autoreleasepool {
+                aspf_write_err_ex(err, err_cap, ex, "dispatch_rays");
+            }
+            rc = ASPF_M4_ERR_FAILED;
         }
-    }
+        return rc;
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "Metal 4 dispatch_rays requires macOS 26.0+");
     return ASPF_M4_ERR_UNSUPPORTED;
 }
@@ -6903,7 +7005,7 @@ int32_t aspf_mtl4_mesh_pso_new(
     if (out_pso != NULL) {
         *out_pso = 0u;
     }
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4Compiler> compiler = (id<MTL4Compiler>)aspf_unwrap(compiler_opt);
         id<MTL4Archive> archive = (id<MTL4Archive>)aspf_unwrap(archive_opt);
         id<MTLLibrary> mesh_lib = (id<MTLLibrary>)aspf_unwrap(mesh_lib_h);
@@ -7124,7 +7226,7 @@ int32_t aspf_mtl4_mesh_pso_new(
             }
             return rc;
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "Metal 4 mesh pipelines require macOS 26.0+");
     return ASPF_M4_ERR_UNSUPPORTED;
 }
@@ -7144,7 +7246,7 @@ int32_t aspf_mtl4_render_enc_draw_mesh_tgs(
     uint32_t ox, uint32_t oy, uint32_t oz,
     uint32_t mx, uint32_t my, uint32_t mz
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)aspf_unwrap(enc_h);
         if (enc == nil || !aspf_mesh_tg_dims_valid(ox, oy, oz, mx, my, mz)) {
             return ASPF_M4_ERR_INVALID_ARG;
@@ -7152,23 +7254,21 @@ int32_t aspf_mtl4_render_enc_draw_mesh_tgs(
         if (gx == 0u || gy == 0u || gz == 0u) {
             return ASPF_M4_ERR_OK;
         }
-        if (![enc respondsToSelector:@selector(drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:)]) {
+        if (!ASPF_RESPONDS(enc, drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:)) {
             return ASPF_M4_ERR_UNSUPPORTED;
         }
-        @autoreleasepool {
-            int32_t rc = ASPF_M4_ERR_FAILED;
-            @try {
-                [enc drawMeshThreadgroups:MTLSizeMake((NSUInteger)gx, (NSUInteger)gy, (NSUInteger)gz)
-              threadsPerObjectThreadgroup:MTLSizeMake((NSUInteger)ox, (NSUInteger)oy, (NSUInteger)oz)
-                threadsPerMeshThreadgroup:MTLSizeMake((NSUInteger)mx, (NSUInteger)my, (NSUInteger)mz)];
-                rc = ASPF_M4_ERR_OK;
-            } @catch (NSException *ex) {
-                (void)ex;
-                rc = ASPF_M4_ERR_FAILED;
-            }
-            return rc;
+        int32_t rc = ASPF_M4_ERR_FAILED;
+        @try {
+            [enc drawMeshThreadgroups:MTLSizeMake((NSUInteger)gx, (NSUInteger)gy, (NSUInteger)gz)
+          threadsPerObjectThreadgroup:MTLSizeMake((NSUInteger)ox, (NSUInteger)oy, (NSUInteger)oz)
+            threadsPerMeshThreadgroup:MTLSizeMake((NSUInteger)mx, (NSUInteger)my, (NSUInteger)mz)];
+            rc = ASPF_M4_ERR_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            rc = ASPF_M4_ERR_FAILED;
         }
-    }
+        return rc;
+    ASPF_MTL_AVAIL_POP }
     return ASPF_M4_ERR_UNSUPPORTED;
 }
 
@@ -7177,29 +7277,27 @@ int32_t aspf_mtl4_render_enc_draw_mesh_tgs_indirect(
     uint32_t ox, uint32_t oy, uint32_t oz,
     uint32_t mx, uint32_t my, uint32_t mz
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)aspf_unwrap(enc_h);
         if (enc == nil || indirect_gpu_addr == 0u || (indirect_gpu_addr & 3u) != 0u ||
             !aspf_mesh_tg_dims_valid(ox, oy, oz, mx, my, mz)) {
             return ASPF_M4_ERR_INVALID_ARG;
         }
-        if (![enc respondsToSelector:@selector(drawMeshThreadgroupsWithIndirectBuffer:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:)]) {
+        if (!ASPF_RESPONDS(enc, drawMeshThreadgroupsWithIndirectBuffer:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:)) {
             return ASPF_M4_ERR_UNSUPPORTED;
         }
-        @autoreleasepool {
-            int32_t rc = ASPF_M4_ERR_FAILED;
-            @try {
-                [enc drawMeshThreadgroupsWithIndirectBuffer:(MTLGPUAddress)indirect_gpu_addr
-                                threadsPerObjectThreadgroup:MTLSizeMake((NSUInteger)ox, (NSUInteger)oy, (NSUInteger)oz)
-                                  threadsPerMeshThreadgroup:MTLSizeMake((NSUInteger)mx, (NSUInteger)my, (NSUInteger)mz)];
-                rc = ASPF_M4_ERR_OK;
-            } @catch (NSException *ex) {
-                (void)ex;
-                rc = ASPF_M4_ERR_FAILED;
-            }
-            return rc;
+        int32_t rc = ASPF_M4_ERR_FAILED;
+        @try {
+            [enc drawMeshThreadgroupsWithIndirectBuffer:(MTLGPUAddress)indirect_gpu_addr
+                            threadsPerObjectThreadgroup:MTLSizeMake((NSUInteger)ox, (NSUInteger)oy, (NSUInteger)oz)
+                              threadsPerMeshThreadgroup:MTLSizeMake((NSUInteger)mx, (NSUInteger)my, (NSUInteger)mz)];
+            rc = ASPF_M4_ERR_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            rc = ASPF_M4_ERR_FAILED;
         }
-    }
+        return rc;
+    ASPF_MTL_AVAIL_POP }
     return ASPF_M4_ERR_UNSUPPORTED;
 }
 
@@ -7213,12 +7311,12 @@ int32_t aspf_mtl4fx_supports_temporal(aspf_mtl_t dev_h) {
     if (dev == nil) {
         return 0;
     }
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         Class cls = NSClassFromString(@"MTLFXTemporalScalerDescriptor");
         if (cls != Nil && [cls respondsToSelector:@selector(supportsMetal4FX:)]) {
             return [MTLFXTemporalScalerDescriptor supportsMetal4FX:dev] ? 1 : 0;
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     return 0;
 }
 
@@ -7229,7 +7327,7 @@ int32_t aspf_mtl4fx_temporal_new(
     if (out_scaler != NULL) {
         *out_scaler = 0u;
     }
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTLDevice> dev = (id<MTLDevice>)aspf_unwrap(dev_h);
         id<MTL4Compiler> compiler = (id<MTL4Compiler>)aspf_unwrap(compiler_h);
         if (out_scaler == NULL || dev == nil || compiler == nil || desc == NULL) {
@@ -7291,7 +7389,7 @@ int32_t aspf_mtl4fx_temporal_new(
                         d.reactiveMaskTextureFormat = (MTLPixelFormat)(NSUInteger)desc->reactive_mask_format;
                     }
                     if ((desc->flags & (1u << 3)) != 0u) {
-                        if (@available(macOS 27.0, iOS 27.0, *)) {
+                        if (aspf_has_mtl27()) { ASPF_MTL_AVAIL_PUSH
                             if ([d respondsToSelector:@selector(setOutputResolutionMotionVectorsEnabled:)]) {
                                 d.outputResolutionMotionVectorsEnabled = YES;
                             } else {
@@ -7299,7 +7397,7 @@ int32_t aspf_mtl4fx_temporal_new(
                                 rc = ASPF_M4_ERR_UNSUPPORTED;
                                 ready = NO;
                             }
-                        } else {
+                        ASPF_MTL_AVAIL_POP } else {
                             aspf_write_err_cstr(err, err_cap, "outputResolutionMotionVectorsEnabled requires macOS 27.0+");
                             rc = ASPF_M4_ERR_UNSUPPORTED;
                             ready = NO;
@@ -7307,7 +7405,7 @@ int32_t aspf_mtl4fx_temporal_new(
                     }
                 }
                 if (ready && (desc->flags & (1u << 4)) != 0u) {
-                    if (@available(macOS 27.0, iOS 27.0, *)) {
+                    if (aspf_has_mtl27()) { ASPF_MTL_AVAIL_PUSH
                         if ([d respondsToSelector:@selector(setJitteredMotionVectorsEnabled:)]) {
                             d.jitteredMotionVectorsEnabled = YES;
                         } else {
@@ -7315,7 +7413,7 @@ int32_t aspf_mtl4fx_temporal_new(
                             rc = ASPF_M4_ERR_UNSUPPORTED;
                             ready = NO;
                         }
-                    } else {
+                    ASPF_MTL_AVAIL_POP } else {
                         aspf_write_err_cstr(err, err_cap, "jitteredMotionVectorsEnabled requires macOS 27.0+");
                         rc = ASPF_M4_ERR_UNSUPPORTED;
                         ready = NO;
@@ -7339,7 +7437,7 @@ int32_t aspf_mtl4fx_temporal_new(
             }
             return rc;
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "MTL4FXTemporalScaler requires macOS 26.0+");
     return ASPF_M4_ERR_UNSUPPORTED;
 }
@@ -7348,7 +7446,7 @@ int32_t aspf_mtl4fx_temporal_usages(aspf_mtl_t scaler_h, aspf_mtl4fx_temporal_us
     if (out != NULL) {
         memset(out, 0, sizeof(*out));
     }
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4FXTemporalScaler> s = (id<MTL4FXTemporalScaler>)aspf_unwrap(scaler_h);
         if (s == nil || out == NULL) {
             return ASPF_M4_ERR_INVALID_ARG;
@@ -7357,18 +7455,18 @@ int32_t aspf_mtl4fx_temporal_usages(aspf_mtl_t scaler_h, aspf_mtl4fx_temporal_us
         out->depth = (uint32_t)s.depthTextureUsage;
         out->motion = (uint32_t)s.motionTextureUsage;
         out->output = (uint32_t)s.outputTextureUsage;
-        if (@available(macOS 27.0, iOS 27.0, *)) {
+        if (aspf_has_mtl27()) { ASPF_MTL_AVAIL_PUSH
             if ([s respondsToSelector:@selector(reactiveMaskTextureUsage)]) {
                 out->reactive_mask = (uint32_t)s.reactiveMaskTextureUsage;
             }
-        } else if ([s respondsToSelector:@selector(reactiveTextureUsage)]) {
+        ASPF_MTL_AVAIL_POP } else if ([s respondsToSelector:@selector(reactiveTextureUsage)]) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
             out->reactive_mask = (uint32_t)s.reactiveTextureUsage;
 #pragma clang diagnostic pop
         }
         return ASPF_M4_ERR_OK;
-    }
+    ASPF_MTL_AVAIL_POP }
     return ASPF_M4_ERR_UNSUPPORTED;
 }
 
@@ -7376,7 +7474,7 @@ int32_t aspf_mtl4fx_temporal_encode(
     aspf_mtl_t scaler_h, aspf_mtl_t cb_h, const aspf_mtl4fx_temporal_encode_t *params,
     char *err, uint32_t err_cap
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4FXTemporalScaler> s = (id<MTL4FXTemporalScaler>)aspf_unwrap(scaler_h);
         id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)aspf_unwrap(cb_h);
         if (s == nil || cb == nil || params == NULL ||
@@ -7445,7 +7543,7 @@ int32_t aspf_mtl4fx_temporal_encode(
             }
             return rc;
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "MTL4FXTemporalScaler requires macOS 26.0+");
     return ASPF_M4_ERR_UNSUPPORTED;
 }
@@ -7455,12 +7553,12 @@ int32_t aspf_mtl4fx_supports_temporal_denoised(aspf_mtl_t dev_h) {
     if (dev == nil) {
         return 0;
     }
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         Class cls = NSClassFromString(@"MTLFXTemporalDenoisedScalerDescriptor");
         if (cls != Nil && [cls respondsToSelector:@selector(supportsMetal4FX:)]) {
             return [MTLFXTemporalDenoisedScalerDescriptor supportsMetal4FX:dev] ? 1 : 0;
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     return 0;
 }
 
@@ -7471,7 +7569,7 @@ int32_t aspf_mtl4fx_temporal_denoised_new(
     if (out_scaler != NULL) {
         *out_scaler = 0u;
     }
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTLDevice> dev = (id<MTLDevice>)aspf_unwrap(dev_h);
         id<MTL4Compiler> compiler = (id<MTL4Compiler>)aspf_unwrap(compiler_h);
         if (out_scaler == NULL || dev == nil || compiler == nil || desc == NULL) {
@@ -7562,7 +7660,7 @@ int32_t aspf_mtl4fx_temporal_denoised_new(
             }
             return rc;
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "MTL4FXTemporalDenoisedScaler requires macOS 26.0+");
     return ASPF_M4_ERR_UNSUPPORTED;
 }
@@ -7571,7 +7669,7 @@ int32_t aspf_mtl4fx_temporal_denoised_usages(aspf_mtl_t scaler_h, aspf_mtl4fx_de
     if (out != NULL) {
         memset(out, 0, sizeof(*out));
     }
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4FXTemporalDenoisedScaler> s = (id<MTL4FXTemporalDenoisedScaler>)aspf_unwrap(scaler_h);
         if (s == nil || out == NULL) {
             return ASPF_M4_ERR_INVALID_ARG;
@@ -7587,18 +7685,18 @@ int32_t aspf_mtl4fx_temporal_denoised_usages(aspf_mtl_t scaler_h, aspf_mtl4fx_de
         out->denoise_strength_mask = (uint32_t)s.denoiseStrengthMaskTextureUsage;
         out->transparency_overlay = (uint32_t)s.transparencyOverlayTextureUsage;
         out->output = (uint32_t)s.outputTextureUsage;
-        if (@available(macOS 27.0, iOS 27.0, *)) {
+        if (aspf_has_mtl27()) { ASPF_MTL_AVAIL_PUSH
             if ([s respondsToSelector:@selector(reactiveMaskTextureUsage)]) {
                 out->reactive_mask = (uint32_t)s.reactiveMaskTextureUsage;
             }
-        } else if ([s respondsToSelector:@selector(reactiveTextureUsage)]) {
+        ASPF_MTL_AVAIL_POP } else if ([s respondsToSelector:@selector(reactiveTextureUsage)]) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
             out->reactive_mask = (uint32_t)s.reactiveTextureUsage;
 #pragma clang diagnostic pop
         }
         return ASPF_M4_ERR_OK;
-    }
+    ASPF_MTL_AVAIL_POP }
     return ASPF_M4_ERR_UNSUPPORTED;
 }
 
@@ -7606,7 +7704,7 @@ int32_t aspf_mtl4fx_temporal_denoised_encode(
     aspf_mtl_t scaler_h, aspf_mtl_t cb_h, const aspf_mtl4fx_denoised_encode_t *params,
     char *err, uint32_t err_cap
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4FXTemporalDenoisedScaler> s = (id<MTL4FXTemporalDenoisedScaler>)aspf_unwrap(scaler_h);
         id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)aspf_unwrap(cb_h);
         if (s == nil || cb == nil || params == NULL ||
@@ -7696,7 +7794,7 @@ int32_t aspf_mtl4fx_temporal_denoised_encode(
             }
             return rc;
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "MTL4FXTemporalDenoisedScaler requires macOS 26.0+");
     return ASPF_M4_ERR_UNSUPPORTED;
 }
@@ -7706,12 +7804,12 @@ int32_t aspf_mtl4fx_supports_frame_interpolator(aspf_mtl_t dev_h) {
     if (dev == nil) {
         return 0;
     }
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         Class cls = NSClassFromString(@"MTLFXFrameInterpolatorDescriptor");
         if (cls != Nil && [cls respondsToSelector:@selector(supportsMetal4FX:)]) {
             return [MTLFXFrameInterpolatorDescriptor supportsMetal4FX:dev] ? 1 : 0;
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     return 0;
 }
 
@@ -7722,7 +7820,7 @@ int32_t aspf_mtl4fx_frame_interpolator_new(
     if (out_interp != NULL) {
         *out_interp = 0u;
     }
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTLDevice> dev = (id<MTLDevice>)aspf_unwrap(dev_h);
         id<MTL4Compiler> compiler = (id<MTL4Compiler>)aspf_unwrap(compiler_h);
         if (out_interp == NULL || dev == nil || compiler == nil || desc == NULL ||
@@ -7775,7 +7873,7 @@ int32_t aspf_mtl4fx_frame_interpolator_new(
                         d.scaler = (id<MTLFXFrameInterpolatableScaler>)scaler_obj;
                     }
                     if ((desc->flags & (1u << 0)) != 0u) {
-                        if (@available(macOS 27.0, iOS 27.0, *)) {
+                        if (aspf_has_mtl27()) { ASPF_MTL_AVAIL_PUSH
                             if ([d respondsToSelector:@selector(setDistortionTextureEnabled:)]) {
                                 d.distortionTextureEnabled = YES;
                             } else {
@@ -7783,7 +7881,7 @@ int32_t aspf_mtl4fx_frame_interpolator_new(
                                 rc = ASPF_M4_ERR_UNSUPPORTED;
                                 ready = NO;
                             }
-                        } else {
+                        ASPF_MTL_AVAIL_POP } else {
                             aspf_write_err_cstr(err, err_cap, "distortionTextureEnabled requires macOS 27.0+");
                             rc = ASPF_M4_ERR_UNSUPPORTED;
                             ready = NO;
@@ -7791,7 +7889,7 @@ int32_t aspf_mtl4fx_frame_interpolator_new(
                     }
                 }
                 if (ready && (desc->flags & (1u << 1)) != 0u) {
-                    if (@available(macOS 27.0, iOS 27.0, *)) {
+                    if (aspf_has_mtl27()) { ASPF_MTL_AVAIL_PUSH
                         if ([d respondsToSelector:@selector(setRequiresPrevColorTexture:)]) {
                             d.requiresPrevColorTexture = NO;
                         } else {
@@ -7799,7 +7897,7 @@ int32_t aspf_mtl4fx_frame_interpolator_new(
                             rc = ASPF_M4_ERR_UNSUPPORTED;
                             ready = NO;
                         }
-                    } else {
+                    ASPF_MTL_AVAIL_POP } else {
                         aspf_write_err_cstr(err, err_cap, "requiresPrevColorTexture requires macOS 27.0+");
                         rc = ASPF_M4_ERR_UNSUPPORTED;
                         ready = NO;
@@ -7823,7 +7921,7 @@ int32_t aspf_mtl4fx_frame_interpolator_new(
             }
             return rc;
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "MTL4FXFrameInterpolator requires macOS 26.0+");
     return ASPF_M4_ERR_UNSUPPORTED;
 }
@@ -7832,7 +7930,7 @@ int32_t aspf_mtl4fx_frame_interpolator_usages(aspf_mtl_t interp_h, aspf_mtl4fx_f
     if (out != NULL) {
         memset(out, 0, sizeof(*out));
     }
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4FXFrameInterpolator> fi = (id<MTL4FXFrameInterpolator>)aspf_unwrap(interp_h);
         if (fi == nil || out == NULL) {
             return ASPF_M4_ERR_INVALID_ARG;
@@ -7843,7 +7941,7 @@ int32_t aspf_mtl4fx_frame_interpolator_usages(aspf_mtl_t interp_h, aspf_mtl4fx_f
         out->ui = (uint32_t)fi.uiTextureUsage;
         out->output = (uint32_t)fi.outputTextureUsage;
         return ASPF_M4_ERR_OK;
-    }
+    ASPF_MTL_AVAIL_POP }
     return ASPF_M4_ERR_UNSUPPORTED;
 }
 
@@ -7851,7 +7949,7 @@ int32_t aspf_mtl4fx_frame_interpolator_encode(
     aspf_mtl_t interp_h, aspf_mtl_t cb_h, const aspf_mtl4fx_frame_interp_encode_t *params,
     char *err, uint32_t err_cap
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4FXFrameInterpolator> fi = (id<MTL4FXFrameInterpolator>)aspf_unwrap(interp_h);
         id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)aspf_unwrap(cb_h);
         if (fi == nil || cb == nil || params == NULL ||
@@ -7890,8 +7988,8 @@ int32_t aspf_mtl4fx_frame_interpolator_encode(
             BOOL ready = YES;
             @try {
                 if (distortion != nil) {
-                    if (@available(macOS 27.0, iOS 27.0, *)) {
-                        if ([fi respondsToSelector:@selector(setDistortionTexture:)]) {
+                    if (aspf_has_mtl27()) { ASPF_MTL_AVAIL_PUSH
+                        if (ASPF_RESPONDS(fi, setDistortionTexture:)) {
                             fi.distortionTexture = distortion;
                             set_distortion = YES;
                         } else {
@@ -7899,16 +7997,16 @@ int32_t aspf_mtl4fx_frame_interpolator_encode(
                             rc = ASPF_M4_ERR_UNSUPPORTED;
                             ready = NO;
                         }
-                    } else {
+                    ASPF_MTL_AVAIL_POP } else {
                         aspf_write_err_cstr(err, err_cap, "distortionTexture requires macOS 27.0+");
                         rc = ASPF_M4_ERR_UNSUPPORTED;
                         ready = NO;
                     }
                 }
                 if (ready && has_mats) {
-                    if (@available(macOS 27.0, iOS 27.0, *)) {
-                        if ([fi respondsToSelector:@selector(setWorldToViewMatrix:)] &&
-                            [fi respondsToSelector:@selector(setViewToClipMatrix:)]) {
+                    if (aspf_has_mtl27()) { ASPF_MTL_AVAIL_PUSH
+                        if (ASPF_RESPONDS(fi, setWorldToViewMatrix:) &&
+                            ASPF_RESPONDS(fi, setViewToClipMatrix:)) {
                             simd_float4x4 w2v;
                             simd_float4x4 v2c;
                             memcpy(&w2v, params->world_to_view, sizeof(w2v));
@@ -7920,7 +8018,7 @@ int32_t aspf_mtl4fx_frame_interpolator_encode(
                             rc = ASPF_M4_ERR_UNSUPPORTED;
                             ready = NO;
                         }
-                    } else {
+                    ASPF_MTL_AVAIL_POP } else {
                         aspf_write_err_cstr(err, err_cap, "frame interpolator camera matrices require macOS 27.0+");
                         rc = ASPF_M4_ERR_UNSUPPORTED;
                         ready = NO;
@@ -7960,9 +8058,9 @@ int32_t aspf_mtl4fx_frame_interpolator_encode(
                 fi.motionTexture = nil;
                 fi.uiTexture = nil;
                 if (set_distortion) {
-                    if (@available(macOS 27.0, iOS 27.0, *)) {
+                    if (aspf_has_mtl27()) { ASPF_MTL_AVAIL_PUSH
                         fi.distortionTexture = nil;
-                    }
+                    ASPF_MTL_AVAIL_POP }
                 }
                 fi.outputTexture = nil;
                 fi.fence = nil;
@@ -7971,7 +8069,7 @@ int32_t aspf_mtl4fx_frame_interpolator_encode(
             }
             return rc;
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "MTL4FXFrameInterpolator requires macOS 26.0+");
     return ASPF_M4_ERR_UNSUPPORTED;
 }
@@ -8119,17 +8217,15 @@ int32_t aspf_mtl_device_sample_timestamps(aspf_mtl_t dev_h, uint64_t *out_cpu, u
     if (dev == nil || out_cpu == NULL || out_gpu == NULL) {
         return ASPF_M4_ERR_INVALID_ARG;
     }
-    if (![dev respondsToSelector:@selector(sampleTimestamps:gpuTimestamp:)]) {
+    if (!ASPF_RESPONDS(dev, sampleTimestamps:gpuTimestamp:)) {
         return ASPF_M4_ERR_UNSUPPORTED;
     }
-    @autoreleasepool {
-        MTLTimestamp cpu_ts = 0;
-        MTLTimestamp gpu_ts = 0;
-        [dev sampleTimestamps:&cpu_ts gpuTimestamp:&gpu_ts];
-        *out_cpu = (uint64_t)cpu_ts;
-        *out_gpu = (uint64_t)gpu_ts;
-        return ASPF_M4_ERR_OK;
-    }
+    MTLTimestamp cpu_ts = 0;
+    MTLTimestamp gpu_ts = 0;
+    [dev sampleTimestamps:&cpu_ts gpuTimestamp:&gpu_ts];
+    *out_cpu = (uint64_t)cpu_ts;
+    *out_gpu = (uint64_t)gpu_ts;
+    return ASPF_M4_ERR_OK;
 }
 
 uint32_t aspf_mtl_device_argument_buffers_support(aspf_mtl_t dev_h) {
@@ -8192,7 +8288,7 @@ aspf_mtl_t aspf_mtl_library_from_path(aspf_mtl_t dev_h, const char *path, char *
 }
 
 aspf_mtl_t aspf_mtl4_serializer_script_data(aspf_mtl_t ser_h, char *err, uint32_t err_cap) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4PipelineDataSetSerializer> ser = (id<MTL4PipelineDataSetSerializer>)aspf_unwrap(ser_h);
         if (ser == nil) {
             aspf_write_err_cstr(err, err_cap, "null serializer");
@@ -8212,7 +8308,7 @@ aspf_mtl_t aspf_mtl4_serializer_script_data(aspf_mtl_t ser_h, char *err, uint32_
             }
             return aspf_wrap(data);
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "Metal 4 requires macOS 26.0 / iOS 26.0 or later");
     return 0u;
 }
@@ -8288,7 +8384,7 @@ int32_t aspf_mtl4_queue_commit_with_feedback(
     uint64_t optional_signal_sem,
     aspf_mtl_t optional_feedback_h
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)aspf_unwrap(q_h);
         if (q == nil || cbs == NULL || count == 0u) {
             return -1;
@@ -8345,7 +8441,7 @@ int32_t aspf_mtl4_queue_commit_with_feedback(
             }
             return aspf_mtl4_commit_impl(q, cbs, count, opts, NULL, 0) ? 0 : -1;
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     return -1;
 }
 
@@ -8422,6 +8518,14 @@ static size_t aspf_mtl_data_type_min_bytes(uint32_t dt) {
         case MTLDataTypeFloat4:
         case MTLDataTypeInt4:
         case MTLDataTypeUInt4: return 16u;
+        case MTLDataTypeLong:
+        case MTLDataTypeULong: return 8u;
+        case MTLDataTypeLong2:
+        case MTLDataTypeULong2: return 16u;
+        case MTLDataTypeLong3:
+        case MTLDataTypeULong3: return 24u;
+        case MTLDataTypeLong4:
+        case MTLDataTypeULong4: return 32u;
         default: return 0u;
     }
 }
@@ -8437,20 +8541,18 @@ int32_t aspf_mtl_fn_constants_set_index(
 ) {
     id obj = aspf_unwrap(fc_h);
     size_t need = aspf_mtl_data_type_min_bytes(data_type);
-    if (obj == nil || ![obj isKindOfClass:[MTLFunctionConstantValues class]] ||
+    if (obj == nil || !aspf_is_fn_constants(obj) ||
         bytes == NULL || need == 0u || len < (uint64_t)need) {
         return ASPF_M4_ERR_INVALID_ARG;
     }
-    @autoreleasepool {
-        @try {
-            [(MTLFunctionConstantValues *)obj setConstantValue:bytes
-                                                          type:(MTLDataType)(NSUInteger)data_type
-                                                       atIndex:(NSUInteger)index];
-            return ASPF_M4_ERR_OK;
-        } @catch (NSException *ex) {
-            (void)ex;
-            return ASPF_M4_ERR_FAILED;
-        }
+    @try {
+        [(MTLFunctionConstantValues *)obj setConstantValue:bytes
+                                                      type:(MTLDataType)(NSUInteger)data_type
+                                                   atIndex:(NSUInteger)index];
+        return ASPF_M4_ERR_OK;
+    } @catch (NSException *ex) {
+        (void)ex;
+        return ASPF_M4_ERR_FAILED;
     }
 }
 
@@ -8459,7 +8561,7 @@ int32_t aspf_mtl_fn_constants_set_name(
 ) {
     id obj = aspf_unwrap(fc_h);
     size_t need = aspf_mtl_data_type_min_bytes(data_type);
-    if (obj == nil || ![obj isKindOfClass:[MTLFunctionConstantValues class]] ||
+    if (obj == nil || !aspf_is_fn_constants(obj) ||
         bytes == NULL || need == 0u || len < (uint64_t)need || !aspf_cstr_nonempty(name)) {
         return ASPF_M4_ERR_INVALID_ARG;
     }
@@ -8482,15 +8584,13 @@ int32_t aspf_mtl_fn_constants_set_name(
 
 void aspf_mtl_fn_constants_reset(aspf_mtl_t fc_h) {
     id obj = aspf_unwrap(fc_h);
-    if (obj != nil && [obj isKindOfClass:[MTLFunctionConstantValues class]]) {
-        @autoreleasepool {
-            [(MTLFunctionConstantValues *)obj reset];
-        }
+    if (obj != nil && aspf_is_fn_constants(obj)) {
+        [(MTLFunctionConstantValues *)obj reset];
     }
 }
 
 aspf_mtl_t aspf_mtl4_lib_fn_desc_new(aspf_mtl_t lib_h, const char *fn_name, char *err, uint32_t err_cap) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTLLibrary> lib = (id<MTLLibrary>)aspf_unwrap(lib_h);
         if (lib == nil || !aspf_cstr_nonempty(fn_name)) {
             aspf_write_err_cstr(err, err_cap, "null MTLLibrary or empty function name");
@@ -8511,7 +8611,7 @@ aspf_mtl_t aspf_mtl4_lib_fn_desc_new(aspf_mtl_t lib_h, const char *fn_name, char
             d.name = ns_name;
             return aspf_wrap(d);
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "Metal 4 requires macOS 26.0 / iOS 26.0 or later");
     return 0u;
 }
@@ -8520,7 +8620,7 @@ aspf_mtl_t aspf_mtl4_specialized_fn_desc_new(
     aspf_mtl_t lib_h, const char *fn_name, const char *specialized_name_opt,
     aspf_mtl_t fn_constants_opt, char *err, uint32_t err_cap
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTLLibrary> lib = (id<MTLLibrary>)aspf_unwrap(lib_h);
         if (lib == nil || !aspf_cstr_nonempty(fn_name) || !aspf_handle_opt_valid(fn_constants_opt)) {
             aspf_write_err_cstr(err, err_cap, "invalid MTL4SpecializedFunctionDescriptor arguments");
@@ -8530,7 +8630,7 @@ aspf_mtl_t aspf_mtl4_specialized_fn_desc_new(
             MTLFunctionConstantValues *fc = nil;
             if (fn_constants_opt != 0u) {
                 id obj = aspf_unwrap(fn_constants_opt);
-                if (obj == nil || ![obj isKindOfClass:[MTLFunctionConstantValues class]]) {
+                if (obj == nil || !aspf_is_fn_constants(obj)) {
                     aspf_write_err_cstr(err, err_cap, "invalid MTLFunctionConstantValues handle");
                     return 0u;
                 }
@@ -8563,7 +8663,7 @@ aspf_mtl_t aspf_mtl4_specialized_fn_desc_new(
             }
             return aspf_wrap(spec);
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "Metal 4 requires macOS 26.0 / iOS 26.0 or later");
     return 0u;
 }
@@ -8596,7 +8696,7 @@ aspf_mtl_t aspf_mtl4_static_linking_new(
     const aspf_mtl_t *private_fn_descs, uint32_t private_count,
     char *err, uint32_t err_cap
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         @autoreleasepool {
             MTL4StaticLinkingDescriptor *ld = [MTL4StaticLinkingDescriptor new];
             if (ld == nil) {
@@ -8619,7 +8719,7 @@ aspf_mtl_t aspf_mtl4_static_linking_new(
             }
             return aspf_wrap(ld);
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "Metal 4 requires macOS 26.0 / iOS 26.0 or later");
     return 0u;
 }
@@ -8696,7 +8796,7 @@ aspf_mtl_t aspf_mtl4_compute_pso_new_v4(
     aspf_mtl_t serializer_opt, aspf_mtl_t fn_desc_h, aspf_mtl_t static_linking_opt,
     const aspf_mtl4_compute_pso_opts_t *opts, const char *label, char *err, uint32_t err_cap
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         if (!aspf_handle_opt_valid(compiler_opt) || !aspf_handle_opt_valid(serializer_opt) ||
             !aspf_handle_req_valid(fn_desc_h) || !aspf_handle_opt_valid(static_linking_opt) ||
             opts == NULL) {
@@ -8768,40 +8868,40 @@ aspf_mtl_t aspf_mtl4_compute_pso_new_v4(
                     desc.supportIndirectCommandBuffers = (MTL4IndirectCommandBufferSupportState)(NSInteger)opts->support_icb;
                     aspf_apply_pipeline_options(desc, compiler != nil ? compiler.device : aspf_fn_desc_device(fn_desc), label);
                     if (opts->forward_progress >= 0) {
-                        if (@available(macOS 27.0, iOS 27.0, *)) {
+                        if (aspf_has_mtl27()) { ASPF_MTL_AVAIL_PUSH
                             if ([desc respondsToSelector:@selector(setForwardProgressUsage:)]) {
                                 desc.forwardProgressUsage = (MTLForwardProgressUsage)(NSInteger)opts->forward_progress;
                             } else {
                                 aspf_write_err_cstr(err, err_cap, "setForwardProgressUsage: unavailable");
                                 ready = NO;
                             }
-                        } else {
+                        ASPF_MTL_AVAIL_POP } else {
                             aspf_write_err_cstr(err, err_cap, "forwardProgressUsage requires macOS 27.0 / iOS 27.0+");
                             ready = NO;
                         }
                     }
                     if (ready && opts->contention_relief >= 0) {
-                        if (@available(macOS 27.0, iOS 27.0, *)) {
+                        if (aspf_has_mtl27()) { ASPF_MTL_AVAIL_PUSH
                             if ([desc respondsToSelector:@selector(setContentionRelief:)]) {
                                 desc.contentionRelief = (MTLContentionRelief)(NSInteger)opts->contention_relief;
                             } else {
                                 aspf_write_err_cstr(err, err_cap, "setContentionRelief: unavailable");
                                 ready = NO;
                             }
-                        } else {
+                        ASPF_MTL_AVAIL_POP } else {
                             aspf_write_err_cstr(err, err_cap, "contentionRelief requires macOS 27.0 / iOS 27.0+");
                             ready = NO;
                         }
                     }
                     if (ready && opts->persistent_kernel != 0) {
-                        if (@available(macOS 27.0, iOS 27.0, *)) {
+                        if (aspf_has_mtl27()) { ASPF_MTL_AVAIL_PUSH
                             if ([desc respondsToSelector:@selector(setOptimizeForPersistentKernel:)]) {
                                 desc.optimizeForPersistentKernel = YES;
                             } else {
                                 aspf_write_err_cstr(err, err_cap, "setOptimizeForPersistentKernel: unavailable");
                                 ready = NO;
                             }
-                        } else {
+                        ASPF_MTL_AVAIL_POP } else {
                             aspf_write_err_cstr(err, err_cap, "optimizeForPersistentKernel requires macOS 27.0 / iOS 27.0+");
                             ready = NO;
                         }
@@ -8844,7 +8944,7 @@ aspf_mtl_t aspf_mtl4_compute_pso_new_v4(
             }
             return aspf_wrap(pso);
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "Metal 4 requires macOS 26.0 / iOS 26.0 or later");
     return 0u;
 }
@@ -8858,7 +8958,7 @@ aspf_mtl_t aspf_mtl4_render_pso_new_v4(
     const aspf_mtl4_color_att_t *colors, uint32_t color_count,
     const aspf_mtl4_render_pso_opts_t *opts, const char *label, char *err, uint32_t err_cap
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         if (!aspf_handle_opt_valid(compiler_opt) || !aspf_handle_opt_valid(serializer_opt) ||
             !aspf_handle_req_valid(vs_fn_desc_h) || !aspf_handle_opt_valid(fs_fn_desc_opt) ||
             !aspf_handle_opt_valid(vs_static_linking_opt) || !aspf_handle_opt_valid(fs_static_linking_opt) ||
@@ -9019,7 +9119,7 @@ aspf_mtl_t aspf_mtl4_render_pso_new_v4(
             }
             return aspf_wrap(pso);
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "Metal 4 requires macOS 26.0 / iOS 26.0 or later");
     return 0u;
 }
@@ -9034,7 +9134,7 @@ int32_t aspf_mtl4_mesh_pso_new_v4(
     aspf_mtl_t *out_pso, char *err, uint32_t err_cap
 ) {
     if (out_pso != NULL) { *out_pso = 0u; }
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         if (out_pso == NULL || opts == NULL || color_count > 8u || (color_count > 0u && colors == NULL) ||
             !aspf_handle_opt_valid(compiler_opt) || !aspf_handle_opt_valid(serializer_opt) ||
             !aspf_handle_opt_valid(obj_fn_desc_opt) || !aspf_handle_req_valid(mesh_fn_desc_h) ||
@@ -9179,7 +9279,7 @@ int32_t aspf_mtl4_mesh_pso_new_v4(
             }
             return rc;
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "Metal 4 mesh pipelines require macOS 26.0 / iOS 26.0+");
     return ASPF_M4_ERR_UNSUPPORTED;
 }
@@ -9187,10 +9287,10 @@ int32_t aspf_mtl4_mesh_pso_new_v4(
 // --- Function handles & VFT / IFT population ---
 
 aspf_mtl_t aspf_mtl_compute_pso_fn_handle_name(aspf_mtl_t pso_h, const char *name) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTLComputePipelineState> pso = (id<MTLComputePipelineState>)aspf_unwrap(pso_h);
         if (pso == nil || !aspf_cstr_nonempty(name) ||
-            ![pso respondsToSelector:@selector(functionHandleWithName:)]) {
+            !ASPF_RESPONDS(pso, functionHandleWithName:)) {
             return 0u;
         }
         @autoreleasepool {
@@ -9203,16 +9303,16 @@ aspf_mtl_t aspf_mtl_compute_pso_fn_handle_name(aspf_mtl_t pso_h, const char *nam
                 return 0u;
             }
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     return 0u;
 }
 
 aspf_mtl_t aspf_mtl_compute_pso_fn_handle_binary(aspf_mtl_t pso_h, aspf_mtl_t bfn_h) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTLComputePipelineState> pso = (id<MTLComputePipelineState>)aspf_unwrap(pso_h);
         id<MTL4BinaryFunction> bfn = (id<MTL4BinaryFunction>)aspf_unwrap(bfn_h);
         if (pso == nil || bfn == nil ||
-            ![pso respondsToSelector:@selector(functionHandleWithBinaryFunction:)]) {
+            !ASPF_RESPONDS(pso, functionHandleWithBinaryFunction:)) {
             return 0u;
         }
         @autoreleasepool {
@@ -9223,15 +9323,15 @@ aspf_mtl_t aspf_mtl_compute_pso_fn_handle_binary(aspf_mtl_t pso_h, aspf_mtl_t bf
                 return 0u;
             }
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     return 0u;
 }
 
 aspf_mtl_t aspf_mtl_render_pso_fn_handle_name(aspf_mtl_t pso_h, const char *name, uint32_t stage) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTLRenderPipelineState> pso = (id<MTLRenderPipelineState>)aspf_unwrap(pso_h);
         if (pso == nil || !aspf_cstr_nonempty(name) || stage == 0u || (stage & ~0x1Fu) != 0u ||
-            ![pso respondsToSelector:@selector(functionHandleWithName:stage:)]) {
+            !ASPF_RESPONDS(pso, functionHandleWithName:stage:)) {
             return 0u;
         }
         @autoreleasepool {
@@ -9244,16 +9344,16 @@ aspf_mtl_t aspf_mtl_render_pso_fn_handle_name(aspf_mtl_t pso_h, const char *name
                 return 0u;
             }
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     return 0u;
 }
 
 aspf_mtl_t aspf_mtl_render_pso_fn_handle_binary(aspf_mtl_t pso_h, aspf_mtl_t bfn_h, uint32_t stage) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTLRenderPipelineState> pso = (id<MTLRenderPipelineState>)aspf_unwrap(pso_h);
         id<MTL4BinaryFunction> bfn = (id<MTL4BinaryFunction>)aspf_unwrap(bfn_h);
         if (pso == nil || bfn == nil || stage == 0u || (stage & ~0x1Fu) != 0u ||
-            ![pso respondsToSelector:@selector(functionHandleWithBinaryFunction:stage:)]) {
+            !ASPF_RESPONDS(pso, functionHandleWithBinaryFunction:stage:)) {
             return 0u;
         }
         @autoreleasepool {
@@ -9264,7 +9364,7 @@ aspf_mtl_t aspf_mtl_render_pso_fn_handle_binary(aspf_mtl_t pso_h, aspf_mtl_t bfn
                 return 0u;
             }
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     return 0u;
 }
 
@@ -9293,14 +9393,12 @@ int32_t aspf_mtl_vft_set_function(aspf_mtl_t vft_h, aspf_mtl_t fn_handle_opt, ui
         return ASPF_M4_ERR_INVALID_ARG;
     }
     id<MTLFunctionHandle> fh = fn_handle_opt != 0u ? (id<MTLFunctionHandle>)aspf_unwrap(fn_handle_opt) : nil;
-    @autoreleasepool {
-        @try {
-            [vft setFunction:fh atIndex:(NSUInteger)index];
-            return ASPF_M4_ERR_OK;
-        } @catch (NSException *ex) {
-            (void)ex;
-            return ASPF_M4_ERR_FAILED;
-        }
+    @try {
+        [vft setFunction:fh atIndex:(NSUInteger)index];
+        return ASPF_M4_ERR_OK;
+    } @catch (NSException *ex) {
+        (void)ex;
+        return ASPF_M4_ERR_FAILED;
     }
 }
 
@@ -9310,14 +9408,12 @@ int32_t aspf_mtl_ift_set_function(aspf_mtl_t ift_h, aspf_mtl_t fn_handle_opt, ui
         return ASPF_M4_ERR_INVALID_ARG;
     }
     id<MTLFunctionHandle> fh = fn_handle_opt != 0u ? (id<MTLFunctionHandle>)aspf_unwrap(fn_handle_opt) : nil;
-    @autoreleasepool {
-        @try {
-            [ift setFunction:fh atIndex:(NSUInteger)index];
-            return ASPF_M4_ERR_OK;
-        } @catch (NSException *ex) {
-            (void)ex;
-            return ASPF_M4_ERR_FAILED;
-        }
+    @try {
+        [ift setFunction:fh atIndex:(NSUInteger)index];
+        return ASPF_M4_ERR_OK;
+    } @catch (NSException *ex) {
+        (void)ex;
+        return ASPF_M4_ERR_FAILED;
     }
 }
 
@@ -9330,14 +9426,12 @@ int32_t aspf_mtl_ift_set_buffer(aspf_mtl_t ift_h, aspf_mtl_t buf_opt, uint64_t o
     if (buf != nil && offset > (uint64_t)[buf length]) {
         return ASPF_M4_ERR_OUT_OF_BOUNDS;
     }
-    @autoreleasepool {
-        @try {
-            [ift setBuffer:buf offset:(NSUInteger)offset atIndex:(NSUInteger)index];
-            return ASPF_M4_ERR_OK;
-        } @catch (NSException *ex) {
-            (void)ex;
-            return ASPF_M4_ERR_FAILED;
-        }
+    @try {
+        [ift setBuffer:buf offset:(NSUInteger)offset atIndex:(NSUInteger)index];
+        return ASPF_M4_ERR_OK;
+    } @catch (NSException *ex) {
+        (void)ex;
+        return ASPF_M4_ERR_FAILED;
     }
 }
 
@@ -9347,14 +9441,12 @@ int32_t aspf_mtl_ift_set_visible_function_table(aspf_mtl_t ift_h, aspf_mtl_t vft
         return ASPF_M4_ERR_INVALID_ARG;
     }
     id<MTLVisibleFunctionTable> vft = vft_opt != 0u ? (id<MTLVisibleFunctionTable>)aspf_unwrap(vft_opt) : nil;
-    @autoreleasepool {
-        @try {
-            [ift setVisibleFunctionTable:vft atBufferIndex:(NSUInteger)buffer_index];
-            return ASPF_M4_ERR_OK;
-        } @catch (NSException *ex) {
-            (void)ex;
-            return ASPF_M4_ERR_FAILED;
-        }
+    @try {
+        [ift setVisibleFunctionTable:vft atBufferIndex:(NSUInteger)buffer_index];
+        return ASPF_M4_ERR_OK;
+    } @catch (NSException *ex) {
+        (void)ex;
+        return ASPF_M4_ERR_FAILED;
     }
 }
 
@@ -9363,110 +9455,100 @@ int32_t aspf_mtl_ift_set_opaque_curve(aspf_mtl_t ift_h, uint32_t signature, uint
     if (ift == nil || (signature & ~0x3FFu) != 0u) {
         return ASPF_M4_ERR_INVALID_ARG;
     }
-    if (![ift respondsToSelector:@selector(setOpaqueCurveIntersectionFunctionWithSignature:atIndex:)]) {
+    if (!ASPF_RESPONDS(ift, setOpaqueCurveIntersectionFunctionWithSignature:atIndex:)) {
         return ASPF_M4_ERR_UNSUPPORTED;
     }
-    @autoreleasepool {
-        @try {
-            [ift setOpaqueCurveIntersectionFunctionWithSignature:(MTLIntersectionFunctionSignature)(NSUInteger)signature
-                                                         atIndex:(NSUInteger)index];
-            return ASPF_M4_ERR_OK;
-        } @catch (NSException *ex) {
-            (void)ex;
-            return ASPF_M4_ERR_FAILED;
-        }
+    @try {
+        [ift setOpaqueCurveIntersectionFunctionWithSignature:(MTLIntersectionFunctionSignature)(NSUInteger)signature
+                                                     atIndex:(NSUInteger)index];
+        return ASPF_M4_ERR_OK;
+    } @catch (NSException *ex) {
+        (void)ex;
+        return ASPF_M4_ERR_FAILED;
     }
 }
 
 // --- Encoder indirect / object threadgroup memory ---
 
 int32_t aspf_mtl4_render_enc_set_object_tg_mem(aspf_mtl_t enc_h, uint32_t length, uint32_t index) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)aspf_unwrap(enc_h);
         if (enc == nil || (length & 15u) != 0u) {
             return ASPF_M4_ERR_INVALID_ARG;
         }
-        if (![enc respondsToSelector:@selector(setObjectThreadgroupMemoryLength:atIndex:)]) {
+        if (!ASPF_RESPONDS(enc, setObjectThreadgroupMemoryLength:atIndex:)) {
             return ASPF_M4_ERR_UNSUPPORTED;
         }
-        @autoreleasepool {
-            @try {
-                [enc setObjectThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index];
-                return ASPF_M4_ERR_OK;
-            } @catch (NSException *ex) {
-                (void)ex;
-                return ASPF_M4_ERR_FAILED;
-            }
+        @try {
+            [enc setObjectThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index];
+            return ASPF_M4_ERR_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return ASPF_M4_ERR_FAILED;
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     return ASPF_M4_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_mtl4_render_enc_exec_icb_indirect(aspf_mtl_t enc_h, aspf_mtl_t icb_h, uint64_t indirect_range_gpu_addr) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)aspf_unwrap(enc_h);
         id<MTLIndirectCommandBuffer> icb = (id<MTLIndirectCommandBuffer>)aspf_unwrap(icb_h);
         if (enc == nil || icb == nil || indirect_range_gpu_addr == 0u || (indirect_range_gpu_addr & 3u) != 0u) {
             return ASPF_M4_ERR_INVALID_ARG;
         }
-        if (![enc respondsToSelector:@selector(executeCommandsInBuffer:indirectBuffer:)]) {
+        if (!ASPF_RESPONDS(enc, executeCommandsInBuffer:indirectBuffer:)) {
             return ASPF_M4_ERR_UNSUPPORTED;
         }
-        @autoreleasepool {
-            @try {
-                [enc executeCommandsInBuffer:icb indirectBuffer:(MTLGPUAddress)indirect_range_gpu_addr];
-                return ASPF_M4_ERR_OK;
-            } @catch (NSException *ex) {
-                (void)ex;
-                return ASPF_M4_ERR_FAILED;
-            }
+        @try {
+            [enc executeCommandsInBuffer:icb indirectBuffer:(MTLGPUAddress)indirect_range_gpu_addr];
+            return ASPF_M4_ERR_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return ASPF_M4_ERR_FAILED;
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     return ASPF_M4_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_mtl4_compute_enc_exec_icb_indirect(aspf_mtl_t enc_h, aspf_mtl_t icb_h, uint64_t indirect_range_gpu_addr) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)aspf_unwrap(enc_h);
         id<MTLIndirectCommandBuffer> icb = (id<MTLIndirectCommandBuffer>)aspf_unwrap(icb_h);
         if (enc == nil || icb == nil || indirect_range_gpu_addr == 0u || (indirect_range_gpu_addr & 3u) != 0u) {
             return ASPF_M4_ERR_INVALID_ARG;
         }
-        if (![enc respondsToSelector:@selector(executeCommandsInBuffer:indirectBuffer:)]) {
+        if (!ASPF_RESPONDS(enc, executeCommandsInBuffer:indirectBuffer:)) {
             return ASPF_M4_ERR_UNSUPPORTED;
         }
-        @autoreleasepool {
-            @try {
-                [enc executeCommandsInBuffer:icb indirectBuffer:(MTLGPUAddress)indirect_range_gpu_addr];
-                return ASPF_M4_ERR_OK;
-            } @catch (NSException *ex) {
-                (void)ex;
-                return ASPF_M4_ERR_FAILED;
-            }
+        @try {
+            [enc executeCommandsInBuffer:icb indirectBuffer:(MTLGPUAddress)indirect_range_gpu_addr];
+            return ASPF_M4_ERR_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return ASPF_M4_ERR_FAILED;
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     return ASPF_M4_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_mtl4_compute_enc_dispatch_threads_indirect(aspf_mtl_t enc_h, uint64_t indirect_gpu_addr) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)aspf_unwrap(enc_h);
         if (enc == nil || indirect_gpu_addr == 0u || (indirect_gpu_addr & 3u) != 0u) {
             return ASPF_M4_ERR_INVALID_ARG;
         }
-        if (![enc respondsToSelector:@selector(dispatchThreadsWithIndirectBuffer:)]) {
+        if (!ASPF_RESPONDS(enc, dispatchThreadsWithIndirectBuffer:)) {
             return ASPF_M4_ERR_UNSUPPORTED;
         }
-        @autoreleasepool {
-            @try {
-                [enc dispatchThreadsWithIndirectBuffer:(MTLGPUAddress)indirect_gpu_addr];
-                return ASPF_M4_ERR_OK;
-            } @catch (NSException *ex) {
-                (void)ex;
-                return ASPF_M4_ERR_FAILED;
-            }
+        @try {
+            [enc dispatchThreadsWithIndirectBuffer:(MTLGPUAddress)indirect_gpu_addr];
+            return ASPF_M4_ERR_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return ASPF_M4_ERR_FAILED;
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     return ASPF_M4_ERR_UNSUPPORTED;
 }
 
@@ -9500,14 +9582,14 @@ float aspf_mtl4fx_temporal_max_scale(aspf_mtl_t dev_h) {
 int32_t aspf_mtl4fx_temporal_set_offsets(
     aspf_mtl_t scaler_h, const aspf_mtl4fx_temporal_offsets_t *offsets, char *err, uint32_t err_cap
 ) {
-    if (@available(macOS 27.0, iOS 27.0, *)) {
+    if (aspf_has_mtl27()) { ASPF_MTL_AVAIL_PUSH
         id<MTL4FXTemporalScaler> s = (id<MTL4FXTemporalScaler>)aspf_unwrap(scaler_h);
         if (s == nil || offsets == NULL) {
             aspf_write_err_cstr(err, err_cap, "invalid MTL4FXTemporalScaler offset arguments");
             return ASPF_M4_ERR_INVALID_ARG;
         }
-        if (![s respondsToSelector:@selector(setColorContentOffsetX:)] ||
-            ![s respondsToSelector:@selector(setOutputOffsetX:)]) {
+        if (!ASPF_RESPONDS(s, setColorContentOffsetX:) ||
+            !ASPF_RESPONDS(s, setOutputOffsetX:)) {
             aspf_write_err_cstr(err, err_cap, "MTL4FXTemporalScaler content/output offsets unavailable");
             return ASPF_M4_ERR_UNSUPPORTED;
         }
@@ -9529,7 +9611,7 @@ int32_t aspf_mtl4fx_temporal_set_offsets(
                 return ASPF_M4_ERR_FAILED;
             }
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "MTL4FXTemporalScaler offsets require macOS 27.0 / iOS 27.0+");
     return ASPF_M4_ERR_UNSUPPORTED;
 }
@@ -9559,7 +9641,7 @@ aspf_mtl_t aspf_mtl_texture_new_sparse(
     uint32_t resource_options, uint32_t placement_sparse_page_size,
     const char *label, char *err, uint32_t err_cap
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTLDevice> dev = (id<MTLDevice>)aspf_unwrap(dev_h);
         if (dev == nil || desc == NULL || desc->width == 0u || desc->height == 0u || desc->depth == 0u ||
             !aspf_sparse_page_size_valid(placement_sparse_page_size)) {
@@ -9593,7 +9675,7 @@ aspf_mtl_t aspf_mtl_texture_new_sparse(
             }
             return aspf_wrap(tex);
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "placement sparse textures require macOS 26.0 / iOS 26.0+");
     return 0u;
 }
@@ -9602,7 +9684,7 @@ aspf_mtl_t aspf_mtl_buffer_new_sparse(
     aspf_mtl_t dev_h, uint64_t len, uint32_t resource_options,
     uint32_t placement_sparse_page_size, const char *label, char *err, uint32_t err_cap
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTLDevice> dev = (id<MTLDevice>)aspf_unwrap(dev_h);
         if (dev == nil || len == 0u || !aspf_sparse_page_size_valid(placement_sparse_page_size)) {
             aspf_write_err_cstr(err, err_cap, "invalid placement sparse buffer arguments");
@@ -9630,7 +9712,7 @@ aspf_mtl_t aspf_mtl_buffer_new_sparse(
             }
             return aspf_wrap(buf);
         }
-    }
+    ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "placement sparse buffers require macOS 26.0 / iOS 26.0+");
     return 0u;
 }
@@ -9639,7 +9721,7 @@ int32_t aspf_mtl4_queue_update_texture_mappings(
     aspf_mtl_t q_h, aspf_mtl_t tex_h, aspf_mtl_t heap_opt,
     const aspf_mtl4_sparse_tex_update_t *ops, uint32_t count
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)aspf_unwrap(q_h);
         id<MTLTexture> tex = (id<MTLTexture>)aspf_unwrap(tex_h);
         if (q == nil || tex == nil || !aspf_handle_opt_valid(heap_opt) || count > (1u << 20) ||
@@ -9648,7 +9730,7 @@ int32_t aspf_mtl4_queue_update_texture_mappings(
         }
         if (count == 0u) { return ASPF_M4_ERR_OK; }
         id<MTLHeap> heap = heap_opt != 0u ? (id<MTLHeap>)aspf_unwrap(heap_opt) : nil;
-        if (![q respondsToSelector:@selector(updateTextureMappings:heap:operations:count:)]) {
+        if (!ASPF_RESPONDS(q, updateTextureMappings:heap:operations:count:)) {
             return ASPF_M4_ERR_UNSUPPORTED;
         }
         MTL4UpdateSparseTextureMappingOperation stack_ops[32];
@@ -9669,17 +9751,15 @@ int32_t aspf_mtl4_queue_update_texture_mappings(
             buf[i].heapOffset = (NSUInteger)ops[i].heap_offset;
         }
         int32_t rc = ASPF_M4_ERR_OK;
-        @autoreleasepool {
-            @try {
-                [q updateTextureMappings:tex heap:heap operations:buf count:(NSUInteger)count];
-            } @catch (NSException *ex) {
-                (void)ex;
-                rc = ASPF_M4_ERR_FAILED;
-            }
+        @try {
+            [q updateTextureMappings:tex heap:heap operations:buf count:(NSUInteger)count];
+        } @catch (NSException *ex) {
+            (void)ex;
+            rc = ASPF_M4_ERR_FAILED;
         }
         if (buf != stack_ops) { free(buf); }
         return rc;
-    }
+    ASPF_MTL_AVAIL_POP }
     return ASPF_M4_ERR_UNSUPPORTED;
 }
 
@@ -9687,7 +9767,7 @@ int32_t aspf_mtl4_queue_copy_texture_mappings(
     aspf_mtl_t q_h, aspf_mtl_t src_tex_h, aspf_mtl_t dst_tex_h,
     const aspf_mtl4_sparse_tex_copy_t *ops, uint32_t count
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)aspf_unwrap(q_h);
         id<MTLTexture> src = (id<MTLTexture>)aspf_unwrap(src_tex_h);
         id<MTLTexture> dst = (id<MTLTexture>)aspf_unwrap(dst_tex_h);
@@ -9696,7 +9776,7 @@ int32_t aspf_mtl4_queue_copy_texture_mappings(
             return ASPF_M4_ERR_INVALID_ARG;
         }
         if (count == 0u) { return ASPF_M4_ERR_OK; }
-        if (![q respondsToSelector:@selector(copyTextureMappingsFromTexture:toTexture:operations:count:)]) {
+        if (!ASPF_RESPONDS(q, copyTextureMappingsFromTexture:toTexture:operations:count:)) {
             return ASPF_M4_ERR_UNSUPPORTED;
         }
         MTL4CopySparseTextureMappingOperation stack_ops[32];
@@ -9714,17 +9794,15 @@ int32_t aspf_mtl4_queue_copy_texture_mappings(
             buf[i].destinationSlice = (NSUInteger)ops[i].dst_slice;
         }
         int32_t rc = ASPF_M4_ERR_OK;
-        @autoreleasepool {
-            @try {
-                [q copyTextureMappingsFromTexture:src toTexture:dst operations:buf count:(NSUInteger)count];
-            } @catch (NSException *ex) {
-                (void)ex;
-                rc = ASPF_M4_ERR_FAILED;
-            }
+        @try {
+            [q copyTextureMappingsFromTexture:src toTexture:dst operations:buf count:(NSUInteger)count];
+        } @catch (NSException *ex) {
+            (void)ex;
+            rc = ASPF_M4_ERR_FAILED;
         }
         if (buf != stack_ops) { free(buf); }
         return rc;
-    }
+    ASPF_MTL_AVAIL_POP }
     return ASPF_M4_ERR_UNSUPPORTED;
 }
 
@@ -9732,7 +9810,7 @@ int32_t aspf_mtl4_queue_update_buffer_mappings(
     aspf_mtl_t q_h, aspf_mtl_t buf_h, aspf_mtl_t heap_opt,
     const aspf_mtl4_sparse_buf_update_t *ops, uint32_t count
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)aspf_unwrap(q_h);
         id<MTLBuffer> mbuf = (id<MTLBuffer>)aspf_unwrap(buf_h);
         if (q == nil || mbuf == nil || !aspf_handle_opt_valid(heap_opt) || count > (1u << 20) ||
@@ -9741,7 +9819,7 @@ int32_t aspf_mtl4_queue_update_buffer_mappings(
         }
         if (count == 0u) { return ASPF_M4_ERR_OK; }
         id<MTLHeap> heap = heap_opt != 0u ? (id<MTLHeap>)aspf_unwrap(heap_opt) : nil;
-        if (![q respondsToSelector:@selector(updateBufferMappings:heap:operations:count:)]) {
+        if (!ASPF_RESPONDS(q, updateBufferMappings:heap:operations:count:)) {
             return ASPF_M4_ERR_UNSUPPORTED;
         }
         MTL4UpdateSparseBufferMappingOperation stack_ops[32];
@@ -9759,17 +9837,15 @@ int32_t aspf_mtl4_queue_update_buffer_mappings(
             buf[i].heapOffset = (NSUInteger)ops[i].heap_offset;
         }
         int32_t rc = ASPF_M4_ERR_OK;
-        @autoreleasepool {
-            @try {
-                [q updateBufferMappings:mbuf heap:heap operations:buf count:(NSUInteger)count];
-            } @catch (NSException *ex) {
-                (void)ex;
-                rc = ASPF_M4_ERR_FAILED;
-            }
+        @try {
+            [q updateBufferMappings:mbuf heap:heap operations:buf count:(NSUInteger)count];
+        } @catch (NSException *ex) {
+            (void)ex;
+            rc = ASPF_M4_ERR_FAILED;
         }
         if (buf != stack_ops) { free(buf); }
         return rc;
-    }
+    ASPF_MTL_AVAIL_POP }
     return ASPF_M4_ERR_UNSUPPORTED;
 }
 
@@ -9777,7 +9853,7 @@ int32_t aspf_mtl4_queue_copy_buffer_mappings(
     aspf_mtl_t q_h, aspf_mtl_t src_buf_h, aspf_mtl_t dst_buf_h,
     const aspf_mtl4_sparse_buf_copy_t *ops, uint32_t count
 ) {
-    if (@available(macOS 26.0, iOS 26.0, *)) {
+    if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)aspf_unwrap(q_h);
         id<MTLBuffer> src = (id<MTLBuffer>)aspf_unwrap(src_buf_h);
         id<MTLBuffer> dst = (id<MTLBuffer>)aspf_unwrap(dst_buf_h);
@@ -9786,7 +9862,7 @@ int32_t aspf_mtl4_queue_copy_buffer_mappings(
             return ASPF_M4_ERR_INVALID_ARG;
         }
         if (count == 0u) { return ASPF_M4_ERR_OK; }
-        if (![q respondsToSelector:@selector(copyBufferMappingsFromBuffer:toBuffer:operations:count:)]) {
+        if (!ASPF_RESPONDS(q, copyBufferMappingsFromBuffer:toBuffer:operations:count:)) {
             return ASPF_M4_ERR_UNSUPPORTED;
         }
         MTL4CopySparseBufferMappingOperation stack_ops[32];
@@ -9799,16 +9875,14 @@ int32_t aspf_mtl4_queue_copy_buffer_mappings(
             buf[i].destinationOffset = (NSUInteger)ops[i].dst_offset;
         }
         int32_t rc = ASPF_M4_ERR_OK;
-        @autoreleasepool {
-            @try {
-                [q copyBufferMappingsFromBuffer:src toBuffer:dst operations:buf count:(NSUInteger)count];
-            } @catch (NSException *ex) {
-                (void)ex;
-                rc = ASPF_M4_ERR_FAILED;
-            }
+        @try {
+            [q copyBufferMappingsFromBuffer:src toBuffer:dst operations:buf count:(NSUInteger)count];
+        } @catch (NSException *ex) {
+            (void)ex;
+            rc = ASPF_M4_ERR_FAILED;
         }
         if (buf != stack_ops) { free(buf); }
         return rc;
-    }
+    ASPF_MTL_AVAIL_POP }
     return ASPF_M4_ERR_UNSUPPORTED;
 }

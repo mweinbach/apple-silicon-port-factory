@@ -97,6 +97,9 @@ void       aspf_mtl_device_max_threads_per_threadgroup(aspf_mtl_t dev, aspf_mtl_
 // family matches MTLGPUFamily raw values (e.g. 1006..1011, 2002=Mac2, 5002=Metal4).
 int32_t    aspf_mtl_device_supports_family(aspf_mtl_t dev, uint32_t family);
 int32_t    aspf_mtl_device_supports_metal4(aspf_mtl_t dev);
+// Returns 1 if the host OS satisfies the Metal 4 deployment version (macOS/iOS 26.0+),
+// cached once via dispatch_once; 0 otherwise.
+int32_t    aspf_mtl4_has_os_support(void);
 int32_t    aspf_mtl_device_supports_sample_count(aspf_mtl_t dev, uint32_t samples);
 int32_t    aspf_mtl_device_supports_raster_order_groups(aspf_mtl_t dev);
 int32_t    aspf_mtl_device_supports_prog_sample_pos(aspf_mtl_t dev);
