@@ -1,0 +1,1386 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveRpcrt4CoreHost` (`0x11`) and `WaveRpcrt4BHost` (`0x12`) layers
+/// bridging `win32-rpcrt4-core` and `win32-rpcrt4-b` via `WaveHost` v2 and
+/// same-shard sibling dispatch.
+namespace win32_shard_combase
+
+priv const WB_RPC_OK: i32 = 0i32
+priv const WB_RPC_OUT_OF_MEMORY: i32 = 14i32
+priv const WB_RPC_INVALID_BINDING: i32 = 1702i32
+priv const WB_RPC_OBJECT_NOT_FOUND: i32 = 1710i32
+priv const WB_RPC_UNKNOWN_IF: i32 = 1717i32
+priv const WB_RPC_SERVER_UNAVAILABLE: i32 = 1722i32
+priv const WB_RPC_STRING_TOO_LONG: i32 = 1743i32
+priv const WB_RPC_EPT_NOT_REGISTERED: i32 = 1753i32
+priv const WB_RPC_CANNOT_SUPPORT: i32 = 1764i32
+priv const WB_RPC_BAD_STUB_DATA: i32 = 1783i32
+priv const WB_RPC_INVALID_ASYNC_HANDLE: i32 = 1914i32
+priv const WB_RPC_INVALID_ASYNC_CALL: i32 = 1915i32
+priv const WB_HR_CO_OBJNOTCONNECTED: i32 = -0x7FFB_FE03i32
+
+// ---------------------------------------------------------------------------
+// RpcAuthInfo shared-handle serialization (`WAVE_OP_SHARED_HANDLE_*`, slot 7)
+// ---------------------------------------------------------------------------
+
+priv fn wb_rpc_auth_encode(auth: win32_rpcrt4_core.RpcAuthInfo) -> Option<Vec<u8>> {
+    let pb: Vec<u8> = match auth.principal {
+        .Some(s) => std.bytes.of_str(s)
+        .None => []
+    }
+    if 25u64 + pb.len() > 4096u64 { return .None }
+    let b = std.bytes.Bytes.with_capacity(25u64 + pb.len())
+    b.push_u32_le(auth.level)
+    b.push_u32_le(auth.authorization)
+    b.push_u32_le(auth.qos0)
+    b.push_u32_le(auth.qos1)
+    b.push_u32_le(auth.qos2)
+    b.push_u32_le(auth.qos3)
+    b.push_byte(if auth.principal.is_some() { 1u8 } else { 0u8 })
+    if !pb.is_empty() { b.push_bytes(pb.view_of()) }
+    .Some(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn wb_rpc_auth_decode(raw: [u8]) -> Option<win32_rpcrt4_core.RpcAuthInfo> {
+    if raw.len() < 25u64 { return .None }
+    let principal: Option<str> = if raw[24u64] != 0u8 {
+        if raw.len() == 25u64 {
+            .Some("")
+        } else {
+            let .Ok(s) = try std.text.from_utf8_slice(raw[25u64..raw.len()]) else { return .None }
+            .Some(move s)
+        }
+    } else {
+        .None
+    }
+    .Some(win32_rpcrt4_core.RpcAuthInfo {
+        principal
+        level: wb_rd_u32_le(raw, 0u64)
+        authorization: wb_rd_u32_le(raw, 4u64)
+        qos0: wb_rd_u32_le(raw, 8u64)
+        qos1: wb_rd_u32_le(raw, 12u64)
+        qos2: wb_rd_u32_le(raw, 16u64)
+        qos3: wb_rd_u32_le(raw, 20u64)
+    })
+}
+
+priv fn wb_rpc_auth_load(
+    auth_id: u64,
+) -> Option<win32_rpcrt4_core.RpcAuthInfo> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if auth_id == 0u64 { return .None }
+    let cap: u64 = 256u64
+    for _ in 0u32..2u32 {
+        let out = Vec.zeroed_u8(cap)
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_LOOKUP)
+        req.a0 = WB_SHARED_KIND_RPC_AUTH
+        req.a1 = auth_id
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let empty: [u8; 0] = []
+        let rc = port_wave_abi.host_call_bufs(mut req, mut rep, empty, mut out.view_of_mut())
+        if rc == port_wave_abi.WAVE_HOST_OK {
+            let n = rep.out_len.to_u64()
+            if n <= out.len() { return wb_rpc_auth_decode(out.view_of()[0u64..n]) }
+            return .None
+        }
+        if rc == port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL && rep.out_len.to_u64() <= 4096u64 && rep.out_len.to_u64() > cap {
+            cap = rep.out_len.to_u64()
+            continue
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn wb_rpc_auth_store(
+    auth: win32_rpcrt4_core.RpcAuthInfo,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(buf) = wb_rpc_auth_encode(auth) else { return .Err(WB_RPC_STRING_TOO_LONG) }
+    let aid = port_guest_mem.random_u64() | 1u64
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_REGISTER)
+    req.a0 = WB_SHARED_KIND_RPC_AUTH
+    req.a1 = aid
+    req.a2 = 1u64
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    if port_wave_abi.host_call_bufs(mut req, mut rep, buf.view_of(), mut empty) == port_wave_abi.WAVE_HOST_OK {
+        .Ok(aid)
+    } else {
+        .Err(WB_RPC_OUT_OF_MEMORY)
+    }
+}
+
+priv fn wb_rpc_b_unit(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    name: str,
+    args: [u64],
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    match wb_rpc_b_call(sh, SLOT_RPCRT4_CORE, name, args) {
+        .Some(.Ok(_)) => .Ok(())
+        .Some(.Err(e)) => .Err(e)
+        .None => .Err(WB_RPC_CANNOT_SUPPORT)
+    }
+}
+
+priv fn wb_rpc_b_status(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    name: str,
+    args: [u64],
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    match wb_rpc_b_call(sh, SLOT_RPCRT4_CORE, name, args) {
+        .Some(.Ok(v)) => {
+            let st = wb_i32_lo(v)
+            if st == WB_RPC_OK { .Ok(()) } else { .Err(st) }
+        }
+        .Some(.Err(e)) => .Err(e)
+        .None => .Err(WB_RPC_CANNOT_SUPPORT)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. `WaveRpcrt4CoreHost` (`win32-rpcrt4-core`, slot `0x11`)
+// ---------------------------------------------------------------------------
+
+priv layer WaveRpcrt4CoreHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_rpcrt4_core.Rpcrt4CoreHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    defer port_wave_abi.shared_table_release(move sh)
+
+    fn check_memory(addr: u64, len: u64, write: bool) -> Option<bool> {
+        .Some(wb_probe_span(addr, len, write))
+    }
+
+    fn has_process_heap() -> bool { wb_has_process_heap() }
+    fn heap_alloc(size: u64, zero: bool) -> u64 { wb_heap_alloc(size, zero) ?? 0u64 }
+    fn heap_free(ptr: u64) -> bool { wb_heap_free(ptr) }
+    fn heap_size(ptr: u64) -> Option<u64> { wb_heap_size(ptr) }
+    fn ole_alloc(size: u64) -> Option<u64> { wb_cotaskmem_alloc(size) }
+
+    fn ole_free(ptr: u64) -> Option<bool> {
+        if wb_cotaskmem_free(ptr) { .Some(true) } else { .None }
+    }
+
+    fn valid_callback(addr: u64) -> bool { wb_is_valid_callback(addr) }
+    fn is_executable_addr(addr: u64) -> bool { wb_is_executable(addr) }
+
+    fn call_guest8(
+        target: u64,
+        a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64,
+    ) -> Option<u64> {
+        let args: [u64; 8] = [a0, a1, a2, a3, a4, a5, a6, a7]
+        wb_call_guest(target, args)
+    }
+
+    fn call_guest_n(target: u64, args: [u64]) -> Option<u64> {
+        wb_call_guest(target, args)
+    }
+
+    fn incoming_rsp_bounds() -> (u64, u64) {
+        match wb_stack_bounds() {
+            .Some((limit, base, _, _)) => (limit, base)
+            .None => (0u64, 0u64)
+        }
+    }
+
+    // Deliberately defer SEH delivery to `dispatch_body_rpcrt4_core`, which
+    // returns `WaveCallReply.raise_exception` after releasing `SLOT_RPCRT4_CORE`.
+    // Calling `WAVE_OP_RAISE_EXCEPTION` here would dispatch on a fresh `Cpu.new()`
+    // with `rip == 0` while `SLOT_RPCRT4_CORE` is still leased.
+    fn raise_exception(_entry_va: u64, _name: str, _code: u32) {}
+
+    fn resolve_rpcrt4_export(name: str) -> Option<u64> {
+        wb_resolve_dll("rpcrt4.dll", name)
+    }
+
+    // Internal VAs inside slot 0x11 are recognized directly by `contains_va_raw`.
+    fn register_internal_va(_va: u64) {}
+
+    fn current_thread_id() -> u64 { wb_current_tid().to_u64() }
+    fn is_thread_alive(tid: u64) -> bool { wb_is_thread_alive(tid) }
+    fn resolve_thread_handle(handle: u64) -> Option<u64> { wb_resolve_thread_handle(handle) }
+    fn current_process_id() -> u32 { wb_current_pid() }
+    fn computer_name() -> str { wb_computer_name() ?? "PORTFACTORY" }
+
+    fn user_name_sam() -> Option<str> {
+        let .Some(sc) = wb_scratch_alloc(544u64) else { return wb_user_name() }
+        defer wb_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 256u32)
+        let args: [u64; 3] = [2u64, sc.0 + 16u64, sc.0] // NameSamCompatible
+        if wb_dispatch_dll("secur32.dll", "GetUserNameExW", args) is .Some(ok) && ok != 0u64 {
+            if wb_read_wstr(sc.0 + 16u64, 256u64) is .Some(s) && !s.is_empty() {
+                return .Some(move s)
+            }
+        }
+        wb_user_name()
+    }
+
+    fn now_filetime() -> u64 { wb_now_filetime() ?? 0u64 }
+
+    fn new_guid_bytes() -> Option<Vec<u8>> {
+        let .Some(arr) = wb_create_guid_bytes() else { return .None }
+        let out: Vec<u8> = Vec.with_capacity(16u64)
+        for i in 0u64..16u64 { out.push(arr[i]) }
+        .Some(move out)
+    }
+
+    fn switch_to_thread() {
+        let empty: [u64; 0] = []
+        let _ = wb_fwd(port_wave_abi.WAVE_OP_THREAD_OP, 6u64, empty)
+    }
+
+    fn sleep_ms(ms: u32) {
+        let args: [u64; 1] = [ms.to_u64()]
+        let _ = wb_fwd(port_wave_abi.WAVE_OP_THREAD_OP, 8u64, args)
+    }
+
+    fn wait_step_ms(_ms: u32) -> bool {
+        // `SLOT_RPCRT4_CORE` stays leased for the entire dispatch, so another
+        // thread cannot update `st.signals` while we sleep here.
+        false
+    }
+
+    fn authz_free_context(ctx: u64) -> bool {
+        if ctx == 0u64 { return false }
+        let args: [u64; 1] = [ctx]
+        (wb_dispatch_dll("authz.dll", "AuthzFreeContext", args) ?? 0u64) != 0u64
+    }
+
+    fn etw_event_register(guid_bytes: [u8]) -> Result<u64, u32> {
+        if guid_bytes.len() < 16u64 { return .Err(WB_ERR_INVALID_PARAMETER) }
+        let .Some(sc) = wb_scratch_alloc(32u64) else { return .Err(WB_ERR_NOT_ENOUGH_MEMORY) }
+        defer wb_scratch_free(sc)
+        if !wb_stage_bytes(sc.0, guid_bytes[0u64..16u64]) { return .Err(WB_ERR_INVALID_PARAMETER) }
+        port_guest_mem.GuestMemSys.wr_u64(sc.0 + 16u64, 0u64)
+        let args: [u64; 4] = [sc.0, 0u64, 0u64, sc.0 + 16u64]
+        let .Some(rc_u) = wb_fwd(port_wave_abi.WAVE_OP_ETW_OP, 0u64, args) else {
+            return .Err(WB_ERR_NOT_SUPPORTED)
+        }
+        let rc = wb_u32_lo(rc_u)
+        if rc != 0u32 { return .Err(rc) }
+        .Ok(port_guest_mem.GuestMemSys.rd_u64(sc.0 + 16u64))
+    }
+
+    fn etw_event_unregister(reg_handle: u64) -> u32 {
+        let args: [u64; 1] = [reg_handle]
+        match wb_fwd(port_wave_abi.WAVE_OP_ETW_OP, 1u64, args) {
+            .Some(v) => wb_u32_lo(v)
+            .None => WB_ERR_NOT_SUPPORTED
+        }
+    }
+
+    fn etw_event_enabled(reg_handle: u64, desc_bytes: [u8]) -> bool {
+        if reg_handle == 0u64 || desc_bytes.len() < 16u64 { return false }
+        let .Some(sc) = wb_scratch_alloc(24u64) else { return false }
+        defer wb_scratch_free(sc)
+        if !wb_stage_bytes(sc.0, desc_bytes[0u64..16u64]) { return false }
+        let args: [u64; 2] = [reg_handle, sc.0]
+        wb_u8_lo(wb_dispatch_dll("advapi32.dll", "EventEnabled", args) ?? 0u64) != 0u8
+    }
+
+    fn etw_event_write_transfer(
+        reg_handle: u64,
+        desc_bytes: [u8],
+        payload: [u8],
+        chunk_lens: [u32],
+    ) -> u32 {
+        if desc_bytes.len() < 16u64 { return WB_ERR_INVALID_PARAMETER }
+        let nchunks = chunk_lens.len()
+        if nchunks > 128u64 { return WB_ERR_INVALID_PARAMETER }
+        let need = 16u64 + nchunks * 16u64 + payload.len()
+        let .Some(sc) = wb_scratch_alloc(need) else { return WB_ERR_NOT_ENOUGH_MEMORY }
+        defer wb_scratch_free(sc)
+        let desc_va = sc.0
+        let arr_va = sc.0 + 16u64
+        let pay_va = arr_va + nchunks * 16u64
+        if !wb_stage_bytes(desc_va, desc_bytes[0u64..16u64]) || !wb_stage_bytes(pay_va, payload) {
+            return WB_ERR_INVALID_PARAMETER
+        }
+        let off: u64 = 0u64
+        for i in 0u64..nchunks {
+            let clen = chunk_lens[i].to_u64()
+            if clen > payload.len() || off > payload.len() - clen {
+                return WB_ERR_INVALID_PARAMETER
+            }
+            let e_va = arr_va + i * 16u64
+            port_guest_mem.GuestMemSys.wr_u64(e_va, pay_va + off)
+            port_guest_mem.GuestMemSys.wr_u32(e_va + 8u64, chunk_lens[i])
+            port_guest_mem.GuestMemSys.wr_u32(e_va + 12u64, 0u32)
+            off += clen
+        }
+        let args: [u64; 6] = [reg_handle, desc_va, 0u64, 0u64, nchunks, if nchunks == 0u64 { 0u64 } else { arr_va }]
+        match wb_fwd(port_wave_abi.WAVE_OP_ETW_OP, 2u64, args) {
+            .Some(v) => wb_u32_lo(v)
+            .None => WB_ERR_NOT_SUPPORTED
+        }
+    }
+
+    // Sibling win32-rpcrt4-b (`0x12`) binding bridge
+    fn binding_validate(handle: u64) -> Result<(), i32> {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let r = if !value.is_empty() {
+                        win32_rpcrt4_b.binding_validate(value[0u64], handle)
+                    } else {
+                        .Err(WB_RPC_INVALID_BINDING)
+                    }
+                    tbl.release<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => .Err(WB_RPC_INVALID_BINDING)
+            }
+        }
+    }
+
+    fn binding_is_server(handle: u64) -> Result<bool, i32> {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let r = if !value.is_empty() {
+                        win32_rpcrt4_b.binding_is_server(value[0u64], handle)
+                    } else {
+                        .Err(WB_RPC_INVALID_BINDING)
+                    }
+                    tbl.release<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => .Err(WB_RPC_INVALID_BINDING)
+            }
+        }
+    }
+
+    fn binding_peer(handle: u64) -> Result<win32_rpcrt4_core.RpcPeer, i32> {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let r: Result<win32_rpcrt4_core.RpcPeer, i32> = if !value.is_empty() {
+                        match win32_rpcrt4_b.binding_peer(value[0u64], handle) {
+                            .Ok(p) => .Ok(win32_rpcrt4_core.RpcPeer {
+                                address: p.address
+                                endpoint: p.endpoint
+                                dynamic: p.dynamic
+                            })
+                            .Err(e) => .Err(e)
+                        }
+                    } else {
+                        .Err(WB_RPC_INVALID_BINDING)
+                    }
+                    tbl.release<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, move lease, move value)
+                    move r
+                }
+                .Reentrant | .Contended | .Invalid => .Err(WB_RPC_INVALID_BINDING)
+            }
+        }
+    }
+
+    fn binding_object(handle: u64) -> Result<win32_rpcrt4_core.UuidKey, i32> {
+        let .Some(sc) = wb_scratch_alloc(16u64) else { return .Err(WB_RPC_OUT_OF_MEMORY) }
+        defer wb_scratch_free(sc)
+        let args: [u64; 2] = [handle, sc.0]
+        wb_rpc_b_status(sh, "RpcBindingInqObject", args)?
+        let raw: [u8; 16] = [0u8; 16]
+        if (try port_guest_mem.read_into(sc.0, mut raw)).is_err() {
+            return .Err(WB_RPC_INVALID_BINDING)
+        }
+        let (lo, hi) = wb_bytes_to_lohi(raw)
+        .Ok(win32_rpcrt4_core.UuidKey { lo, hi })
+    }
+
+    fn binding_duplicate(handle: u64) -> Result<u64, i32> {
+        let .Some(sc) = wb_scratch_alloc(8u64) else { return .Err(WB_RPC_OUT_OF_MEMORY) }
+        defer wb_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+        let args: [u64; 2] = [handle, sc.0]
+        wb_rpc_b_status(sh, "RpcBindingCopy", args)?
+        .Ok(port_guest_mem.GuestMemSys.rd_u64(sc.0))
+    }
+
+    fn binding_discard(handle: u64) {
+        provide { WaveRpcrt4BHost(sh.share()) } {
+            sh.with { tbl =>
+            if tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, 0u64) is .Claimed { lease, value } {
+                if !value.is_empty() {
+                    let _ = win32_rpcrt4_b.binding_discard(mut value[0u64], handle)
+                }
+                tbl.release<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, move lease, move value)
+            }
+        }
+        }
+    }
+
+    fn binding_trim() {}
+
+    fn binding_local(
+        peer: win32_rpcrt4_core.RpcPeer,
+        server: bool,
+        object: win32_rpcrt4_core.UuidKey,
+        entry_name: Option<str>,
+    ) -> Result<u64, i32> {
+        let spec = win32_rpcrt4_b.LocalBindingSpec {
+            dynamic: peer.dynamic
+            server
+            object: wb_lohi_to_bytes(object.lo, object.hi)
+        }
+        provide { WaveRpcrt4BHost(sh.share()) } {
+            sh.with { tbl =>
+            match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, 0u64) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_rpcrt4_b.Rpcrt4BState.new()) }
+                    let r = win32_rpcrt4_b.binding_create_local(mut value[0u64], peer.address, peer.endpoint, spec, entry_name)
+                    tbl.release<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => .Err(WB_RPC_CANNOT_SUPPORT)
+            }
+        }
+        }
+    }
+
+    fn binding_resolve(handle: u64, object: win32_rpcrt4_core.UuidKey, endpoint: str) -> Result<(), i32> {
+        let obj = wb_lohi_to_bytes(object.lo, object.hi)
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let r = if !value.is_empty() {
+                        win32_rpcrt4_b.binding_resolve_endpoint(mut value[0u64], handle, obj, endpoint)
+                    } else {
+                        .Err(WB_RPC_INVALID_BINDING)
+                    }
+                    tbl.release<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => .Err(WB_RPC_INVALID_BINDING)
+            }
+        }
+    }
+
+    fn binding_get_auth(handle: u64) -> Result<Option<win32_rpcrt4_core.RpcAuthInfo>, i32> {
+        let oid_res: Result<u64, i32> = sh.with { tbl =>
+            match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let r: Result<u64, i32> = if !value.is_empty() {
+                        win32_rpcrt4_b.binding_get_auth_opaque(value[0u64], handle)
+                    } else {
+                        Result.Err(WB_RPC_INVALID_BINDING)
+                    }
+                    tbl.release<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => Result.Err(WB_RPC_INVALID_BINDING)
+            }
+        }
+        let oid = oid_res?
+        if oid == 0u64 { return .Ok(.None) }
+        .Ok(wb_rpc_auth_load(oid))
+    }
+
+    fn binding_set_auth(handle: u64, auth: Option<win32_rpcrt4_core.RpcAuthInfo>) -> i32 {
+        let new_id: u64 = match auth {
+            .Some(info) => match wb_rpc_auth_store(info) {
+                .Ok(id) => id
+                .Err(e) => return e
+            }
+            .None => 0u64
+        }
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let r = if !value.is_empty() {
+                        win32_rpcrt4_b.binding_set_auth_opaque(mut value[0u64], handle, new_id)
+                    } else {
+                        WB_RPC_INVALID_BINDING
+                    }
+                    tbl.release<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => WB_RPC_INVALID_BINDING
+            }
+        }
+    }
+
+    // Sibling managers, NDR, ss, async & transport bridge
+    fn managers_interfaces() -> Result<Vec<win32_rpcrt4_core.IfIdKey>, i32> {
+        let raw_res: Result<Vec<[u8; 20]>, i32> = provide { WaveRpcrt4BHost(sh.share()) } {
+            sh.with { tbl =>
+                match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, 0u64) {
+                    .Claimed { lease, value } => {
+                        let r: Result<Vec<[u8; 20]>, i32> = if !value.is_empty() {
+                            win32_rpcrt4_b.managers_interfaces(mut value[0u64])
+                        } else {
+                            Result.Ok([])
+                        }
+                        tbl.release<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, move lease, move value)
+                        move r
+                    }
+                    .Reentrant | .Contended | .Invalid => Result.Err(WB_RPC_CANNOT_SUPPORT)
+                }
+            }
+        }
+        let raw = raw_res?
+        let out: Vec<win32_rpcrt4_core.IfIdKey> = Vec.with_capacity(raw.len())
+        for item in raw { out.push(wb_bytes_to_ifid(item)) }
+        .Ok(move out)
+    }
+
+    fn managers_method(
+        iface: win32_rpcrt4_core.IfIdKey,
+        obj: win32_rpcrt4_core.UuidKey,
+        op: u32,
+    ) -> Result<u64, i32> {
+        let .Some(sc) = wb_scratch_alloc(80u64) else { return .Err(WB_RPC_OUT_OF_MEMORY) }
+        defer wb_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 28u64, op)
+        let if_b = wb_ifid_to_bytes(iface)
+        let obj_b = wb_lohi_to_bytes(obj.lo, obj.hi)
+        provide { WaveRpcrt4BHost(sh.share()) } {
+            sh.with { tbl =>
+            match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let r = if !value.is_empty() {
+                        win32_rpcrt4_b.managers_method(mut value[0u64], if_b, obj_b, sc.0)
+                    } else {
+                        .Err(WB_RPC_UNKNOWN_IF)
+                    }
+                    tbl.release<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => .Err(WB_RPC_UNKNOWN_IF)
+            }
+        }
+        }
+    }
+
+    fn ndr_convert_params(stub: u64, params_bytes: [u8], param_count: i32) -> Result<(), i32> {
+        let .Some(sc) = wb_scratch_alloc(params_bytes.len() + 8u64) else { return .Err(WB_RPC_OUT_OF_MEMORY) }
+        defer wb_scratch_free(sc)
+        if !wb_stage_bytes(sc.0, params_bytes) { return .Err(WB_RPC_BAD_STUB_DATA) }
+        if param_count >= 0i32 {
+            let args: [u64; 3] = [stub, sc.0, param_count.cast_unsigned().to_u64()]
+            wb_rpc_b_unit(sh, "NdrConvert2", args)
+        } else {
+            let args: [u64; 2] = [stub, sc.0]
+            wb_rpc_b_unit(sh, "NdrConvert", args)
+        }
+    }
+
+    fn ndr_stub_init(msg: u64, stub: u64, desc: u64, has_op: bool, op: u32) -> Result<(), i32> {
+        if has_op {
+            let args: [u64; 4] = [msg, stub, desc, op.to_u64()]
+            wb_rpc_b_unit(sh, "NdrClientInitializeNew", args)
+        } else {
+            let args: [u64; 3] = [msg, stub, desc]
+            wb_rpc_b_unit(sh, "NdrServerInitializeNew", args)
+        }
+    }
+
+    fn ndr_stub_get_buffer(stub: u64, size: u32, handle: u64) -> Result<u64, i32> {
+        let args: [u64; 3] = [stub, size.to_u64(), handle]
+        match wb_rpc_b_call(sh, SLOT_RPCRT4_CORE, "NdrGetBuffer", args) {
+            .Some(r) => r
+            .None => .Err(WB_RPC_CANNOT_SUPPORT)
+        }
+    }
+
+    fn ndr_msg_owned_bounds(_owner: u64, _msg: u64) -> Result<(u64, u64), i32> { .Err(WB_RPC_INVALID_BINDING) }
+
+    fn ndr_msg_get_for_stub(_o: u64, _m: u64, _h: u64, _s: u32) -> Result<win32_rpcrt4_core.NdrAllocResult, i32> {
+        .Err(WB_RPC_CANNOT_SUPPORT)
+    }
+
+    fn ndr_msg_snapshot(_o: u64, _m: u64, _l: u64) -> Result<Vec<u8>, i32> { .Err(WB_RPC_INVALID_BINDING) }
+    fn ndr_msg_release(_o: u64, _m: u64) -> Result<(u64, u64), i32> { .Err(WB_RPC_INVALID_BINDING) }
+    fn ndr_channel_bounds(_s: u64, _m: u64, _c: u64) -> Result<(u64, u64), i32> { .Err(WB_RPC_BAD_STUB_DATA) }
+
+    fn ndr_channel_proxy_init(iface: u64, msg: u64, stub: u64, desc: u64, op: u32) -> Result<(), i32> {
+        let args: [u64; 5] = [iface, msg, stub, desc, op.to_u64()]
+        wb_rpc_b_unit(sh, "NdrProxyInitialize", args)
+    }
+
+    fn ndr_channel_proxy_get(iface: u64, stub: u64) -> Result<(), i32> {
+        let args: [u64; 2] = [iface, stub]
+        wb_rpc_b_unit(sh, "NdrProxyGetBuffer", args)
+    }
+
+    fn ndr_channel_proxy_exchange(stub: u64) -> Result<(), i32> {
+        let args: [u64; 2] = [0u64, stub]
+        wb_rpc_b_unit(sh, "NdrProxySendReceive", args)
+    }
+
+    fn ndr_channel_proxy_free(stub: u64) -> Result<(), i32> {
+        let args: [u64; 2] = [0u64, stub]
+        wb_rpc_b_unit(sh, "NdrProxyFreeBuffer", args)
+    }
+
+    fn ndr_channel_stub_init(msg: u64, stub: u64, desc: u64, channel: u64) -> Result<(), i32> {
+        let args: [u64; 4] = [msg, stub, desc, channel]
+        wb_rpc_b_unit(sh, "NdrStubInitialize", args)
+    }
+
+    fn ndr_channel_stub_get(iface: u64, channel: u64, stub: u64) -> Result<(), i32> {
+        let args: [u64; 3] = [iface, channel, stub]
+        wb_rpc_b_unit(sh, "NdrStubGetBuffer", args)
+    }
+
+    fn ss_valid_free_callback(pfn: u64) -> bool { wb_is_valid_callback(pfn) }
+
+    fn ss_free_callback(pfn: u64, buf: u64) -> Result<(), i32> {
+        if !wb_is_valid_callback(pfn) { return .Err(WB_RPC_BAD_STUB_DATA) }
+        let args: [u64; 1] = [buf]
+        if wb_call_guest(pfn, args).is_some() { .Ok(()) } else { .Err(WB_RPC_CANNOT_SUPPORT) }
+    }
+
+    fn ss_alloc_callback(pfn: u64, size: u64) -> Result<u64, i32> {
+        if !wb_is_valid_callback(pfn) { return .Err(WB_RPC_BAD_STUB_DATA) }
+        let args: [u64; 1] = [size]
+        match wb_call_guest(pfn, args) {
+            .Some(v) => .Ok(v)
+            .None => .Err(WB_RPC_CANNOT_SUPPORT)
+        }
+    }
+
+    fn async_status(state_va: u64) -> i32 {
+        let args: [u64; 1] = [state_va]
+        match wb_rpc_b_call(sh, SLOT_RPCRT4_CORE, "RpcAsyncGetCallStatus", args) {
+            .Some(.Ok(v)) => wb_i32_lo(v)
+            .Some(.Err(e)) => e
+            .None => WB_RPC_INVALID_ASYNC_HANDLE
+        }
+    }
+
+    fn async_begin(state_va: u64, signal_id: u64) -> Result<(), i32> {
+        provide { WaveRpcrt4BHost(sh.share()) } {
+            sh.with { tbl =>
+            match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, 0u64) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_rpcrt4_b.Rpcrt4BState.new()) }
+                    let r = win32_rpcrt4_b.async_begin_client(mut value[0u64], state_va, signal_id)
+                    tbl.release<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => .Err(WB_RPC_CANNOT_SUPPORT)
+            }
+        }
+        }
+    }
+
+    fn async_deliver_ok(state_va: u64, reply_id: u64) -> Result<(), i32> {
+        provide { WaveRpcrt4BHost(sh.share()) } {
+            sh.with { tbl =>
+            match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let r = if !value.is_empty() {
+                        win32_rpcrt4_b.async_deliver_client(mut value[0u64], state_va, WB_RPC_OK, reply_id)
+                    } else {
+                        .Err(WB_RPC_CANNOT_SUPPORT)
+                    }
+                    tbl.release<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => .Err(WB_RPC_CANNOT_SUPPORT)
+            }
+        }
+        }
+    }
+
+    fn async_deliver_err(state_va: u64, code: i32) -> Result<(), i32> {
+        provide { WaveRpcrt4BHost(sh.share()) } {
+            sh.with { tbl =>
+            match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let r = if !value.is_empty() {
+                        win32_rpcrt4_b.async_deliver_client(mut value[0u64], state_va, code, 0u64)
+                    } else {
+                        .Err(WB_RPC_CANNOT_SUPPORT)
+                    }
+                    tbl.release<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => .Err(WB_RPC_CANNOT_SUPPORT)
+            }
+        }
+        }
+    }
+
+    fn async_server_begin(_w: u64) -> Result<u64, i32> { .Err(WB_RPC_CANNOT_SUPPORT) }
+    fn async_server_finish(_sv: u64, _ok: bool, _code: i32) -> Result<u64, i32> { .Err(WB_RPC_CANNOT_SUPPORT) }
+
+    fn transport_exchange(
+        _req: win32_rpcrt4_core.RpcTransportMsg,
+        _payload: [u8],
+        _signal_id: u64,
+    ) -> Result<Vec<u8>, i32> {
+        .Err(WB_RPC_CANNOT_SUPPORT)
+    }
+
+    fn transport_exchange_stub(stub: u64, end: u64) -> Result<u64, i32> {
+        let args: [u64; 2] = [stub, end]
+        match wb_rpc_b_call(sh, SLOT_RPCRT4_CORE, "NdrSendReceive", args) {
+            .Some(r) => r
+            .None => .Err(WB_RPC_CANNOT_SUPPORT)
+        }
+    }
+
+    fn transport_free(msg_addr: u64) -> Result<(), i32> {
+        let args: [u64; 1] = [msg_addr]
+        wb_rpc_b_status(sh, "I_RpcFreeBuffer", args)
+    }
+
+    fn transport_reallocate(msg_addr: u64, new_len: u32) -> Result<(), i32> {
+        let args: [u64; 2] = [msg_addr, new_len.to_u64()]
+        wb_rpc_b_status(sh, "I_RpcReallocPipeBuffer", args)
+    }
+
+    fn transport_receive(msg_addr: u64) -> Result<(), i32> {
+        let args: [u64; 1] = [msg_addr]
+        wb_rpc_b_status(sh, "I_RpcReceive", args)
+    }
+
+    // COM / OLEAUT bridge
+    fn com_get_marshal_size_max(iid: win32_rpcrt4_core.UuidKey, obj: u64, ctx: u32) -> Result<u32, i32> {
+        let .Some(sc) = wb_scratch_alloc(32u64) else { return .Err(WB_E_OUTOFMEMORY) }
+        defer wb_scratch_free(sc)
+        if !wb_stage_bytes(sc.0 + 8u64, wb_lohi_to_bytes(iid.lo, iid.hi)) { return .Err(WB_E_FAIL) }
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
+        provide { WaveCombaseBHost(sh.share()) } {
+            sh.with { tbl =>
+            match tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let r: Result<u32, i32> = if wb_ensure_combase_b_ready(mut value) {
+                        let hr = win32_combase_b.co_get_marshal_size_max(mut value[0u64], sc.0, sc.0 + 8u64, obj, ctx, 0u64, 0u32)
+                        if hr >= 0i32 { .Ok(port_guest_mem.GuestMemSys.rd_u32(sc.0)) } else { .Err(hr) }
+                    } else {
+                        .Err(WB_RPC_CANNOT_SUPPORT)
+                    }
+                    tbl.release<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => .Err(WB_RPC_CANNOT_SUPPORT)
+            }
+        }
+        }
+    }
+
+    fn com_marshal_wdtp(obj: u64, iid: win32_rpcrt4_core.UuidKey, ctx: u32) -> Result<Vec<u8>, i32> {
+        let .Some(sc) = wb_scratch_alloc(32u64) else { return .Err(WB_E_OUTOFMEMORY) }
+        defer wb_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, ctx)
+        let req = win32_combase_b.WdtpOutRequest {
+            object_va: obj
+            iid: wb_bytes_to_b_guid(wb_lohi_to_bytes(iid.lo, iid.hi))
+            source_va: 0u64
+            size_only: false
+        }
+        let reqs: [win32_combase_b.WdtpOutRequest; 1] = [req]
+        provide { WaveCombaseBHost(sh.share()) } {
+            sh.with { tbl =>
+            match tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let r: Result<Vec<u8>, i32> = if wb_ensure_combase_b_ready(mut value) {
+                        match win32_combase_b.wdtp_prepare(mut value[0u64], sc.0, reqs) {
+                            .Ok { token, packets } => {
+                                if win32_combase_b.wdtp_publish(mut value[0u64], token) is .Some(err) {
+                                    win32_combase_b.wdtp_discard(mut value[0u64], token)
+                                    .Err(err.cast_signed())
+                                } else {
+                                    .Ok(move packets)
+                                }
+                            }
+                            .Err(e) => .Err(e.cast_signed())
+                        }
+                    } else {
+                        .Err(WB_RPC_CANNOT_SUPPORT)
+                    }
+                    tbl.release<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, move lease, move value)
+                    move r
+                }
+                .Reentrant | .Contended | .Invalid => .Err(WB_RPC_CANNOT_SUPPORT)
+            }
+        }
+        }
+    }
+
+    fn com_unmarshal_wdtp(ctx: u32, wdtp_bytes: [u8], iid: win32_rpcrt4_core.UuidKey) -> Result<u64, i32> {
+        if wdtp_bytes.is_empty() { return .Err(WB_RPC_BAD_STUB_DATA) }
+        let .Some(sc) = wb_scratch_alloc(32u64 + wdtp_bytes.len()) else { return .Err(WB_E_OUTOFMEMORY) }
+        defer wb_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, ctx)
+        if !wb_stage_bytes(sc.0 + 32u64, wdtp_bytes) { return .Err(WB_RPC_BAD_STUB_DATA) }
+        let b_iid = wb_bytes_to_b_guid(wb_lohi_to_bytes(iid.lo, iid.hi))
+        provide { WaveCombaseBHost(sh.share()) } {
+            sh.with { tbl =>
+            match tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let r: Result<u64, i32> = if wb_ensure_combase_b_ready(mut value) {
+                        match win32_combase_b.wdtp_receive(mut value[0u64], sc.0, sc.0 + 32u64, b_iid) {
+                            .Ok { claim_id, object_va } => {
+                                let claims: [u64; 1] = [claim_id]
+                                if win32_combase_b.wdtp_validate_claims(value[0u64], claims) is .Some(err) {
+                                    win32_combase_b.wdtp_rollback_claims(mut value[0u64], claims)
+                                    .Err(err.cast_signed())
+                                } else {
+                                    win32_combase_b.wdtp_commit_claims(mut value[0u64], claims)
+                                    .Ok(object_va)
+                                }
+                            }
+                            .Err(e) => .Err(e.cast_signed())
+                        }
+                    } else {
+                        .Err(WB_RPC_CANNOT_SUPPORT)
+                    }
+                    tbl.release<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => .Err(WB_RPC_CANNOT_SUPPORT)
+            }
+        }
+        }
+    }
+
+    fn oleaut_inspect_type_info(
+        _info: u64,
+        _iid: win32_rpcrt4_core.UuidKey,
+    ) -> Option<win32_rpcrt4_core.TypeInfoNativeSnapshot> {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `WaveRpcrt4BHost` (`win32-rpcrt4-b`, slot `0x12`)
+// ---------------------------------------------------------------------------
+
+priv layer WaveRpcrt4BHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_rpcrt4_b.Rpcrt4BHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    defer port_wave_abi.shared_table_release(move sh)
+
+    fn check_memory(addr: u64, len: u64, write: bool) -> Option<bool> {
+        .Some(wb_probe_span(addr, len, write))
+    }
+
+    fn is_executable(addr: u64) -> bool { wb_is_executable(addr) }
+    fn valid_callback(addr: u64) -> bool { wb_is_valid_callback(addr) }
+    fn has_guest_dispatcher() -> bool { wb_can_invoke_guest() }
+
+    fn call_guest8(
+        fp: u64,
+        a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64,
+    ) -> u64 {
+        let args: [u64; 8] = [a0, a1, a2, a3, a4, a5, a6, a7]
+        wb_call_guest(fp, args) ?? 0u64
+    }
+
+    // Deliberately defer SEH delivery to `dispatch_body_rpcrt4_b` (see
+    // `WaveRpcrt4CoreHost.raise_exception`).
+    fn raise_exception(_code: i32, _export_name: str) {}
+
+    fn heap_alloc(size: u64, zero: bool) -> u64 { wb_heap_alloc(size, zero) ?? 0u64 }
+    fn heap_free(ptr: u64) -> bool { wb_heap_free(ptr) }
+    fn heap_size(ptr: u64) -> Option<u64> { wb_heap_size(ptr) }
+    fn ole_alloc(size: u64) -> u64 { wb_cotaskmem_alloc(size) ?? 0u64 }
+    fn ole_free(ptr: u64) { let _ = wb_cotaskmem_free(ptr) }
+
+    fn crt_alloc(size: u64) -> u64 {
+        let args: [u64; 1] = [size]
+        wb_dispatch_dll("ucrtbase.dll", "malloc", args) ?? 0u64
+    }
+
+    fn crt_free(ptr: u64) {
+        if ptr == 0u64 { return }
+        let args: [u64; 1] = [ptr]
+        let _ = wb_dispatch_dll("ucrtbase.dll", "free", args)
+    }
+
+    fn builtin_thunk(dll: str, name: str) -> Option<u64> { wb_resolve_dll(dll, name) }
+    fn module_path(hmodule: u64) -> Option<str> { wb_module_path(hmodule) }
+    fn resolve_user_marshal_builtin(_addr: u64) -> Option<(str, str)> { .None }
+
+    fn current_pid() -> u32 { wb_current_pid() }
+    fn current_thread_id() -> u64 { wb_current_tid().to_u64() }
+    fn is_thread_live(tid: u64) -> bool { wb_is_thread_alive(tid) }
+    fn computer_name() -> str { wb_computer_name() ?? "" }
+
+    fn system_message(code: u32) -> Option<str> {
+        let .Some(sc) = wb_scratch_alloc(2048u64) else { return .None }
+        defer wb_scratch_free(sc)
+        // FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS
+        let args: [u64; 7] = [0x1200u64, 0u64, code.to_u64(), 0u64, sc.0, 1024u64, 0u64]
+        let .Some(n_u) = wb_fwd(port_wave_abi.WAVE_OP_LOCALE_FORMAT_MSG, 0u64, args) else { return .None }
+        let n = wb_u32_lo(n_u).to_u64()
+        if n == 0u64 || n > 1024u64 { return .None }
+        wb_read_wstr_n(sc.0, n)
+    }
+
+    fn now_filetime() -> u64 { wb_now_filetime() ?? 0u64 }
+
+    fn create_event(manual_reset: bool, initial_state: bool) -> u64 {
+        let args: [u64; 4] = [0u64, if manual_reset { 1u64 } else { 0u64 }, if initial_state { 1u64 } else { 0u64 }, 0u64]
+        wb_fwd(port_wave_abi.WAVE_OP_EVENT_CREATE_OPEN, 2u64, args) ?? 0u64
+    }
+
+    fn set_event(handle: u64) -> bool {
+        let args: [u64; 1] = [handle]
+        (wb_fwd(port_wave_abi.WAVE_OP_EVENT_OP, 0u64, args) ?? 0u64) != 0u64
+    }
+
+    fn is_valid_event(handle: u64) -> bool {
+        wb_handle_kind(handle) == .Some(WB_HANDLE_KIND_EVENT)
+    }
+
+    fn close_handle(handle: u64) -> bool {
+        let args: [u64; 1] = [handle]
+        (wb_fwd(port_wave_abi.WAVE_OP_HANDLE_CLOSE, 0u64, args) ?? 0u64) != 0u64
+    }
+
+    fn is_valid_iocp(handle: u64) -> bool {
+        wb_handle_kind(handle) == .Some(WB_HANDLE_KIND_OTHER)
+    }
+
+    fn post_iocp(handle: u64, bytes: u32, key: u64, overlapped: u64) -> bool {
+        let args: [u64; 4] = [handle, bytes.to_u64(), key, overlapped]
+        (wb_fwd(port_wave_abi.WAVE_OP_IOCP_OP, 1u64, args) ?? 0u64) != 0u64
+    }
+
+    fn is_valid_window(hwnd: u64) -> bool { wb_is_window(hwnd) }
+
+    fn post_message(hwnd: u64, msg: u32, wparam: u64, lparam: u64) -> bool {
+        let args: [u64; 4] = [hwnd, msg.to_u64(), wparam, lparam]
+        (wb_fwd(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 2u64, args) ?? 0u64) != 0u64
+    }
+
+    fn resolve_thread_handle(handle: u64) -> Option<u64> { wb_resolve_thread_handle(handle) }
+
+    fn queue_user_apc(thread_token: u64, func: u64, a0: u64, _a1: u64, _a2: u64) -> bool {
+        let args: [u64; 3] = [func, thread_token, a0]
+        (wb_fwd(port_wave_abi.WAVE_OP_QUEUE_USER_APC, 0u64, args) ?? 0u64) != 0u64
+    }
+
+    fn uuid_create_sequential(out_va: u64) -> Option<i32> {
+        let args: [u64; 1] = [out_va]
+        match wb_dispatch_dll("rpcrt4.dll", "UuidCreateSequential", args) {
+            .Some(v) => .Some(wb_i32_lo(v))
+            .None => .None
+        }
+    }
+
+    fn reg_open_key(root: u64, path: str, access: u32) -> Result<u64, u32> {
+        wb_reg_open(root, path, access)
+    }
+
+    fn reg_create_key(root: u64, path: str, access: u32) -> Result<(u64, u32), u32> {
+        wb_reg_create(root, path, access)
+    }
+
+    fn reg_close_key(key: u64) { wb_reg_close(key) }
+
+    fn reg_query_value(key: u64, name: str, max_bytes: u64) -> Result<Option<(u32, Vec<u8>)>, u32> {
+        match wb_reg_query_open(key, name, max_bytes) {
+            .Ok(pair) => .Ok(.Some(move pair))
+            .Err(code) => if code == WB_ERR_FILE_NOT_FOUND { .Ok(.None) } else { .Err(code) }
+        }
+    }
+
+    fn reg_set_value(key: u64, name: str, ty: u32, data: [u8]) -> u32 {
+        wb_reg_set_open(key, name, ty, data)
+    }
+
+    fn reg_delete_value(key: u64, name: str) -> u32 { wb_reg_delete_value_open(key, name) }
+    fn reg_query_counts(key: u64) -> Result<(u32, u32), u32> { wb_reg_query_counts(key) }
+    fn reg_delete_key(root: u64, path: str) -> u32 { wb_reg_delete_key(root, path) }
+
+    // Sibling win32_rpcrt4_core (`0x11`) & COM/OLE hooks
+    fn current_call_handle() -> u64 {
+        let empty: [u64; 0] = []
+        match wb_rpc_core_call(sh, SLOT_RPCRT4_B, "I_RpcGetCurrentCallHandle", empty) {
+            .Some(.Ok(v)) => v
+            _ => 0u64
+        }
+    }
+
+    fn current_call_info() -> Option<win32_rpcrt4_b.CurrentCallInfo> {
+        let timeout = wb_claim_timeout(SLOT_RPCRT4_B, SLOT_RPCRT4_CORE)
+        provide { WaveRpcrt4CoreHost(sh.share()) } {
+            sh.with { tbl =>
+            match tbl.claim<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, timeout) {
+                .Claimed { lease, value } => {
+                    let r: Option<win32_rpcrt4_b.CurrentCallInfo> = if !value.is_empty() {
+                        let cur = win32_rpcrt4_core.calls_current(value[0u64])
+                        if cur is .Some(f) {
+                            .Some(win32_rpcrt4_b.CurrentCallInfo {
+                                server: f.server
+                                client: f.client
+                                message: f.message
+                                op: f.op
+                                signal_id: f.signal_id
+                            })
+                        } else {
+                            .None
+                        }
+                    } else {
+                        .None
+                    }
+                    tbl.release<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
+        }
+    }
+
+    fn is_binding_borrowed(binding: u64) -> bool {
+        let timeout = wb_claim_timeout(SLOT_RPCRT4_B, SLOT_RPCRT4_CORE)
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, timeout) {
+                .Claimed { lease, value } => {
+                    let r = !value.is_empty() && win32_rpcrt4_core.calls_is_binding_borrowed(value[0u64], binding)
+                    tbl.release<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => false
+            }
+        }
+    }
+
+    fn object_inq_type(object_uuid: [u8; 16]) -> Result<[u8; 16], i32> {
+        let .Some(sc) = wb_scratch_alloc(32u64) else { return .Err(WB_RPC_OUT_OF_MEMORY) }
+        defer wb_scratch_free(sc)
+        if !wb_stage_bytes(sc.0, object_uuid) { return .Err(WB_RPC_OBJECT_NOT_FOUND) }
+        let args: [u64; 2] = [sc.0, sc.0 + 16u64]
+        match wb_rpc_core_call(sh, SLOT_RPCRT4_B, "RpcObjectInqType", args) {
+            .Some(.Ok(v)) => {
+                let st = wb_i32_lo(v)
+                if st != WB_RPC_OK { return .Err(st) }
+                let out: [u8; 16] = [0u8; 16]
+                if (try port_guest_mem.read_into(sc.0 + 16u64, mut out)).is_err() {
+                    return .Err(WB_RPC_OBJECT_NOT_FOUND)
+                }
+                .Ok(out)
+            }
+            .Some(.Err(e)) => .Err(e)
+            .None => .Err(WB_RPC_OBJECT_NOT_FOUND)
+        }
+    }
+
+    fn endpoint_resolve(binding: u64, spec: u64) -> i32 {
+        let args: [u64; 2] = [binding, spec]
+        match wb_rpc_core_call(sh, SLOT_RPCRT4_B, "RpcEpResolveBinding", args) {
+            .Some(.Ok(v)) => wb_i32_lo(v)
+            .Some(.Err(e)) => e
+            .None => WB_RPC_EPT_NOT_REGISTERED
+        }
+    }
+
+    fn server_available(_address: str, endpoint: str) -> bool {
+        let timeout = wb_claim_timeout(SLOT_RPCRT4_B, SLOT_RPCRT4_CORE)
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, timeout) {
+                .Claimed { lease, value } => {
+                    let r = !value.is_empty() && win32_rpcrt4_core.server_peer_available(value[0u64], endpoint)
+                    tbl.release<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => false
+            }
+        }
+    }
+
+    fn server_enter(_address: str, endpoint: str) -> Result<u64, i32> {
+        let timeout = wb_claim_timeout(SLOT_RPCRT4_B, SLOT_RPCRT4_CORE)
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, timeout) {
+                .Claimed { lease, value } => {
+                    let r: Result<u64, i32> = if !value.is_empty() {
+                        match win32_rpcrt4_core.server_enter_call(mut value[0u64], endpoint) {
+                            .Ok(()) => .Ok(1u64)
+                            .Err(e) => .Err(e)
+                        }
+                    } else {
+                        .Err(WB_RPC_SERVER_UNAVAILABLE)
+                    }
+                    tbl.release<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => .Err(WB_RPC_SERVER_UNAVAILABLE)
+            }
+        }
+    }
+
+    fn server_leave(permit: u64, replied: bool) {
+        if permit == 0u64 { return }
+        let timeout = wb_claim_timeout(SLOT_RPCRT4_B, SLOT_RPCRT4_CORE)
+        provide { WaveRpcrt4CoreHost(sh.share()) } {
+            sh.with { tbl =>
+            if tbl.claim<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, timeout) is .Claimed { lease, value } {
+                if !value.is_empty() {
+                    if replied { win32_rpcrt4_core.server_call_replied(mut value[0u64]) }
+                    win32_rpcrt4_core.server_leave_call(mut value[0u64])
+                }
+                tbl.release<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, move lease, move value)
+            }
+        }
+        }
+    }
+
+    fn call_push(info: win32_rpcrt4_b.CallPushInfo) -> Result<u64, i32> {
+        let (mlo, mhi) = wb_bytes_to_lohi(info.mgr_id)
+        let frame = win32_rpcrt4_core.CallFrame {
+            conn_id: 0u64
+            conn_first: false
+            assoc_id: info.association
+            service_if: wb_bytes_to_ifid(info.if_id)
+            service_obj: win32_rpcrt4_core.UuidKey { lo: mlo, hi: mhi }
+            op: info.op
+            server: info.server
+            client: info.client
+            message: info.message
+            signal_id: info.signal_id
+        }
+        let timeout = wb_claim_timeout(SLOT_RPCRT4_B, SLOT_RPCRT4_CORE)
+        provide { WaveRpcrt4CoreHost(sh.share()) } {
+            sh.with { tbl =>
+            match tbl.claim<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, timeout) {
+                .Claimed { lease, value } => {
+                    let r: Result<u64, i32> = if !value.is_empty() {
+                        let pr = win32_rpcrt4_core.calls_push_frame(mut value[0u64], frame)
+                        match pr {
+                            .Ok(()) => .Ok(1u64)
+                            .Err(e) => .Err(e)
+                        }
+                    } else {
+                        .Err(WB_RPC_SERVER_UNAVAILABLE)
+                    }
+                    tbl.release<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => .Err(WB_RPC_SERVER_UNAVAILABLE)
+            }
+        }
+        }
+    }
+
+    fn call_pop(frame_id: u64) {
+        if frame_id == 0u64 { return }
+        let timeout = wb_claim_timeout(SLOT_RPCRT4_B, SLOT_RPCRT4_CORE)
+        provide { WaveRpcrt4CoreHost(sh.share()) } {
+            sh.with { tbl =>
+            if tbl.claim<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, timeout) is .Claimed { lease, value } {
+                if !value.is_empty() {
+                    win32_rpcrt4_core.calls_pop_frame(mut value[0u64])
+                }
+                tbl.release<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, move lease, move value)
+            }
+        }
+        }
+    }
+
+    fn signal_create() -> u64 {
+        let timeout = wb_claim_timeout(SLOT_RPCRT4_B, SLOT_RPCRT4_CORE)
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, timeout) {
+                .Claimed { lease, value } => {
+                    let r = if !value.is_empty() { win32_rpcrt4_core.alloc_signal(mut value[0u64]) } else { 0u64 }
+                    tbl.release<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => 0u64
+            }
+        }
+    }
+
+    fn signal_status(_signal_id: u64) -> i32 { WB_RPC_OK }
+
+    fn signal_cancel(signal_id: u64, code: i32) -> i32 {
+        let timeout = wb_claim_timeout(SLOT_RPCRT4_B, SLOT_RPCRT4_CORE)
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, timeout) {
+                .Claimed { lease, value } => {
+                    let r = if !value.is_empty() {
+                        win32_rpcrt4_core.cancel_signal(mut value[0u64], signal_id, code)
+                    } else {
+                        WB_RPC_OK
+                    }
+                    tbl.release<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => WB_RPC_OK
+            }
+        }
+    }
+
+    fn context_unregister(has_if: bool, if_id: [u8; 20], has_ty: bool, ty_id: [u8; 16]) {
+        let if_opt: Option<win32_rpcrt4_core.IfIdKey> = if has_if { .Some(wb_bytes_to_ifid(if_id)) } else { .None }
+        let ty_opt: Option<win32_rpcrt4_core.UuidKey> = if has_ty {
+            let (lo, hi) = wb_bytes_to_lohi(ty_id)
+            .Some(win32_rpcrt4_core.UuidKey { lo, hi })
+        } else {
+            .None
+        }
+        let timeout = wb_claim_timeout(SLOT_RPCRT4_B, SLOT_RPCRT4_CORE)
+        provide { WaveRpcrt4CoreHost(sh.share()) } {
+            sh.with { tbl =>
+            if tbl.claim<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, timeout) is .Claimed { lease, value } {
+                if !value.is_empty() {
+                    win32_rpcrt4_core.ctx_srv_unregister(mut value[0u64], if_opt, ty_opt)
+                }
+                tbl.release<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, move lease, move value)
+            }
+        }
+        }
+    }
+
+    fn context_association_drop(assoc_id: u64) {
+        let timeout = wb_claim_timeout(SLOT_RPCRT4_B, SLOT_RPCRT4_CORE)
+        provide { WaveRpcrt4CoreHost(sh.share()) } {
+            sh.with { tbl =>
+            if tbl.claim<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, timeout) is .Claimed { lease, value } {
+                if !value.is_empty() {
+                    win32_rpcrt4_core.association_drop(mut value[0u64], assoc_id)
+                }
+                tbl.release<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, move lease, move value)
+            }
+        }
+        }
+    }
+
+    fn context_size(stub: u64, memory: u64, format: u64) -> i32 {
+        let args: [u64; 3] = [stub, memory, format]
+        match wb_rpc_core_call(sh, SLOT_RPCRT4_B, "NdrContextHandleSize", args) {
+            .Some(.Ok(_)) => WB_RPC_OK
+            .Some(.Err(e)) => e
+            .None => WB_RPC_CANNOT_SUPPORT
+        }
+    }
+
+    fn context_client_marshal(stub: u64, value: u64) -> i32 {
+        let args: [u64; 2] = [stub, value]
+        match wb_rpc_core_call(sh, SLOT_RPCRT4_B, "NdrClientContextMarshall", args) {
+            .Some(.Ok(_)) => WB_RPC_OK
+            .Some(.Err(e)) => e
+            .None => WB_RPC_CANNOT_SUPPORT
+        }
+    }
+
+    fn context_client_unmarshal(stub: u64, current: u64, binding: u64) -> Result<u64, i32> {
+        let .Some(sc) = wb_scratch_alloc(8u64) else { return .Err(WB_RPC_OUT_OF_MEMORY) }
+        defer wb_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0, current)
+        let args: [u64; 3] = [stub, sc.0, binding]
+        match wb_rpc_core_call(sh, SLOT_RPCRT4_B, "NdrClientContextUnmarshall", args) {
+            .Some(.Ok(_)) => .Ok(port_guest_mem.GuestMemSys.rd_u64(sc.0))
+            .Some(.Err(e)) => .Err(e)
+            .None => .Err(WB_RPC_CANNOT_SUPPORT)
+        }
+    }
+
+    fn context_server_read(stub: u64, format: u64, is_out: bool) -> Result<u64, i32> {
+        let args: [u64; 2] = [stub, format]
+        let sym = if is_out { "NdrContextHandleInitialize" } else { "NdrServerContextNewUnmarshall" }
+        match wb_rpc_core_call(sh, SLOT_RPCRT4_B, sym, args) {
+            .Some(r) => r
+            .None => .Err(WB_RPC_CANNOT_SUPPORT)
+        }
+    }
+
+    fn context_server_write(stub: u64, handle: u64, rundown: u64, format: u64) -> i32 {
+        let args: [u64; 4] = [stub, handle, rundown, format]
+        match wb_rpc_core_call(sh, SLOT_RPCRT4_B, "NdrServerContextNewMarshall", args) {
+            .Some(.Ok(_)) => WB_RPC_OK
+            .Some(.Err(e)) => e
+            .None => WB_RPC_CANNOT_SUPPORT
+        }
+    }
+
+    fn com_call_method(obj: u64, slot: u64, a1: u64, a2: u64) -> Option<Result<u32, i32>> {
+        if obj == 0u64 { return .None }
+        let extra: [u64; 2] = [a1, a2]
+        match wb_call_com_slot(obj, slot, extra) {
+            .Some(v) => .Some(.Ok(wb_u32_lo(v)))
+            .None => .None
+        }
+    }
+
+    fn com_proxy_channel(_iface: u64) -> Result<u64, i32> { .Err(WB_HR_CO_OBJNOTCONNECTED) }
+    fn com_proxy_iid(_iface: u64) -> Result<u64, i32> { .Err(WB_RPC_BAD_STUB_DATA) }
+    fn com_stub_iid(_stub: u64) -> Result<u64, i32> { .Err(WB_RPC_BAD_STUB_DATA) }
+
+    fn com_interface_op(op: u32, stub: u64, mem: u64, format: u64, force: bool) -> Result<u64, i32> {
+        let sym = match op {
+            0u32 => "NdrInterfacePointerBufferSize"
+            1u32 => "NdrInterfacePointerMarshall"
+            2u32 => "NdrInterfacePointerUnmarshall"
+            3u32 => "NdrInterfacePointerFree"
+            _ => return .Err(WB_RPC_CANNOT_SUPPORT)
+        }
+        let args: [u64; 4] = [stub, mem, format, if force { 1u64 } else { 0u64 }]
+        match wb_rpc_core_call(sh, SLOT_RPCRT4_B, sym, args) {
+            .Some(r) => r
+            .None => .Err(WB_RPC_CANNOT_SUPPORT)
+        }
+    }
+
+    fn local_server_dispatch(msg_va: u64, is_async: bool) -> i32 {
+        let sym = if is_async { "NdrAsyncServerCall" } else { "NdrServerCall2" }
+        let args: [u64; 1] = [msg_va]
+        match wb_rpc_core_call(sh, SLOT_RPCRT4_B, sym, args) {
+            .Some(.Ok(v)) => wb_i32_lo(v)
+            .Some(.Err(e)) => e
+            .None => WB_RPC_CANNOT_SUPPORT
+        }
+    }
+
+    fn local_serialized_fields(
+        _desc: u64, _format: u64, _stack: u64, _has_bound: bool,
+        _bound: u64, _handle: u64, _encode: bool, _result_va: u64,
+    ) -> Result<(u32, Vec<(u64, u8)>), i32> {
+        .Err(WB_RPC_CANNOT_SUPPORT)
+    }
+
+    fn local_variadic_limit(_slots: u64) -> Result<Option<u64>, i32> { .Ok(.None) }
+
+    fn complete_async_client_reply(reply_id: u64, reply_va: u64) -> i32 {
+        let timeout = wb_claim_timeout(SLOT_RPCRT4_B, SLOT_RPCRT4_CORE)
+        provide { WaveRpcrt4CoreHost(sh.share()) } {
+            sh.with { tbl =>
+            match tbl.claim<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, timeout) {
+                .Claimed { lease, value } => {
+                    let r: i32 = if !value.is_empty() {
+                        let cr = win32_rpcrt4_core.complete_async_reply(mut value[0u64], reply_id, reply_va)
+                        match cr {
+                            .Ok(()) => WB_RPC_OK
+                            .Err(e) => e
+                        }
+                    } else {
+                        WB_RPC_INVALID_ASYNC_CALL
+                    }
+                    tbl.release<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => WB_RPC_INVALID_ASYNC_CALL
+            }
+        }
+        }
+    }
+
+    fn co_get_ps_clsid(iid: [u8; 16]) -> Result<[u8; 16], i32> {
+        wb_co_get_ps_clsid_bytes(sh, SLOT_RPCRT4_B, iid)
+    }
+
+    fn co_get_class_object(clsid: [u8; 16], ctx: u32, riid: [u8; 16]) -> Result<u64, i32> {
+        let (hr, ptr) = wb_co_get_class_object_bytes(clsid, ctx, riid)
+        if hr < 0i32 { .Err(hr) } else { .Ok(ptr) }
+    }
+
+    fn call_user_marshal_builtin(dll: str, name: str, flags_va: u64, arg1: u64, arg2: u64) -> Result<u64, i32> {
+        let args: [u64; 3] = [flags_va, arg1, arg2]
+        match wb_dispatch_dll(dll, name, args) {
+            .Some(v) => .Ok(v)
+            .None => .Err(WB_RPC_CANNOT_SUPPORT)
+        }
+    }
+}

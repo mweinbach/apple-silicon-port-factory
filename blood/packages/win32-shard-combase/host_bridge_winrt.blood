@@ -1,0 +1,775 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveWinrt1Host` (`0x8B`), `WaveWinrt2Host` (`0x8C`), and
+/// `WaveWinrt3Host` (`0x8D`) layers bridging `win32-t3-winrt-{1,2,3}` via
+/// `WaveHost` v2 and same-shard sibling dispatch.
+namespace win32_shard_combase
+
+priv fn wb_u16_to_i16(v: u16) -> i16 {
+    if v >= 32768u16 { (v.to_i32() - 65536i32).to_i16() } else { v.to_i16() }
+}
+
+priv const WB_FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10u32
+priv const WB_SOL_SOCKET: u64 = 0xFFFFu64
+priv const WB_SO_PROTOCOL_INFOW: u64 = 0x2005u64
+priv const WB_IPPROTO_TCP: u64 = 6u64
+priv const WB_TCP_NODELAY: u64 = 1u64
+priv const WB_FIONBIO: u64 = 0x8004_667Eu64
+priv const WB_SOCKET_ERROR_U32: u32 = 0xFFFF_FFFFu32
+priv const WB_WSAEINVAL: i32 = 10022i32
+priv const WB_WSAPROTOCOL_INFOW_BYTES: u64 = 628u64
+priv const WB_XINPUT_DEV_NOT_CONNECTED: u32 = 1167u32
+
+priv fn wb_vfs_mkdir(win_path: str) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(win_path)
+    let .Some(sc) = wb_scratch_alloc(raw.len() + 8u64) else { return }
+    defer wb_scratch_free(sc)
+    if !wb_stage_bytes(sc.0, raw.view_of()) { return }
+    let args: [u64; 2] = [sc.0, 0u64]
+    let _ = wb_fwd(port_wave_abi.WAVE_OP_VFS_DIR_OP, 0u64, args)
+}
+
+priv fn wb_vfs_ensure_dir(win_path: str) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let bytes = std.bytes.of_str(win_path)
+    if bytes.is_empty() { return }
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if (bytes[i] == 92u8 || bytes[i] == 47u8) && i > 0u64 && !(i == 2u64 && bytes[1u64] == 58u8) {
+            if (try std.text.from_utf8_slice(bytes.view_of()[0u64..i])) is .Ok(prefix) {
+                wb_vfs_mkdir(prefix)
+            }
+        }
+        i += 1u64
+    }
+    wb_vfs_mkdir(win_path)
+}
+
+priv fn wb_vfs_delete_entry(win_path: str, is_dir: bool) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(win_path)
+    let .Some(sc) = wb_scratch_alloc(raw.len() + 8u64) else { return }
+    defer wb_scratch_free(sc)
+    if !wb_stage_bytes(sc.0, raw.view_of()) { return }
+    let args: [u64; 1] = [sc.0]
+    let _ = wb_fwd(port_wave_abi.WAVE_OP_VFS_DIR_OP, if is_dir { 2u64 } else { 4u64 }, args)
+}
+
+priv fn wb_vfs_cleanup_dir(win_path: str, depth: u32) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if win_path.is_empty() || depth > 8u32 { return }
+    let pat = "$win_path\\*"
+    let raw = win32_rt_base.utf8_to_utf16le_z(pat)
+    let .Some(sc) = wb_scratch_alloc(raw.len() + 640u64) else { return }
+    defer wb_scratch_free(sc)
+    let fd_va = sc.0
+    let pat_va = sc.0 + 608u64
+    if !wb_stage_bytes(pat_va, raw.view_of()) { return }
+    let fa: [u64; 2] = [pat_va, fd_va]
+    let .Some(hf) = wb_fwd(port_wave_abi.WAVE_OP_VFS_LIST_DIR, 0u64, fa) else { return }
+    if hf == WB_INVALID_HANDLE_VALUE || hf == 0u64 { return }
+    defer {
+        let ca: [u64; 1] = [hf]
+        let _ = wb_fwd(port_wave_abi.WAVE_OP_VFS_LIST_DIR, 4u64, ca)
+    }
+    let guard: u32 = 0u32
+    while guard < 1024u32 {
+        guard += 1u32
+        let attrs = port_guest_mem.GuestMemSys.rd_u32(fd_va)
+        if wb_read_wstr(fd_va + 44u64, 260u64) is .Some(name) {
+            if !name.is_empty() && name != "." && name != ".." {
+                let child = "$win_path\\$name"
+                let is_dir = (attrs & WB_FILE_ATTRIBUTE_DIRECTORY) != 0u32
+                if is_dir {
+                    wb_vfs_cleanup_dir(child, depth + 1u32)
+                }
+                wb_vfs_delete_entry(child, is_dir)
+            }
+        }
+        let na: [u64; 2] = [hf, fd_va]
+        if (wb_fwd(port_wave_abi.WAVE_OP_VFS_LIST_DIR, 2u64, na) ?? 0u64) == 0u64 { break }
+    }
+}
+
+priv fn wb_wsa_last_error() -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let empty: [u64; 0] = []
+    match wb_fwd(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 9u64, empty) {
+        .Some(v) => wb_i32_lo(v)
+        .None => WB_WSAEINVAL
+    }
+}
+
+priv fn wb_ws2_set_nonblock(socket: u64, on: bool) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some(sc) = wb_scratch_alloc(8u64) else { return false }
+    defer wb_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u32(sc.0, if on { 1u32 } else { 0u32 })
+    let args: [u64; 3] = [socket, WB_FIONBIO, sc.0]
+    match wb_fwd(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 4u64, args) {
+        .Some(v) => wb_u32_lo(v) == 0u32
+        .None => false
+    }
+}
+
+priv fn wb_ws2_sockaddr(socket: u64, subop: u64) -> win32_t3_winrt_3.HostSockAddrResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some(sc) = wb_scratch_alloc(144u64) else {
+        return win32_t3_winrt_3.HostSockAddrResult { handled: true, wsa_err: WB_ERR_NOT_ENOUGH_MEMORY.cast_signed(), bytes: [] }
+    }
+    defer wb_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u32(sc.0, 128u32)
+    let args: [u64; 3] = [socket, sc.0 + 16u64, sc.0]
+    let .Some(rc_u) = wb_fwd(port_wave_abi.WAVE_OP_WS2_ADDR_IO, subop, args) else {
+        return win32_t3_winrt_3.HostSockAddrResult {}
+    }
+    if wb_u32_lo(rc_u) != 0u32 {
+        return win32_t3_winrt_3.HostSockAddrResult { handled: true, wsa_err: wb_wsa_last_error(), bytes: [] }
+    }
+    let len = std.num.min(port_guest_mem.GuestMemSys.rd_u32(sc.0).to_u64(), 128u64)
+    let bytes = wb_read_bytes(sc.0 + 16u64, len) ?? []
+    win32_t3_winrt_3.HostSockAddrResult { handled: true, wsa_err: 0i32, bytes: move bytes }
+}
+
+priv fn wb_winrt3_factory(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    class_name: str,
+    iid: win32_t3_winrt_3.Guid,
+) -> Option<(i32, u64)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(sc) = wb_scratch_alloc(8u64) else { return .None }
+    defer wb_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+    let hr_opt: Option<i32> = provide { WaveWinrt3Host(sh.share()) } {
+        sh.with { tbl =>
+        match tbl.claim<Vec<win32_t3_winrt_3.Winrt3State>>(SLOT_T3_WINRT_3, 0u64) {
+            .Claimed { lease, value } => {
+                let r = if wb_ensure_winrt3_ready(mut value) {
+                    win32_t3_winrt_3.try_get_activation_factory(mut value[0u64], class_name, iid, sc.0)
+                } else {
+                    .None
+                }
+                tbl.release<Vec<win32_t3_winrt_3.Winrt3State>>(SLOT_T3_WINRT_3, move lease, move value)
+                r
+            }
+            .Reentrant | .Contended | .Invalid => .None
+        }
+    }
+    }
+    match hr_opt {
+        .Some(hr) => .Some((hr, port_guest_mem.GuestMemSys.rd_u64(sc.0)))
+        .None => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. `WaveWinrt1Host` (`win32-t3-winrt-1`, slot `0x8B`)
+// ---------------------------------------------------------------------------
+
+priv layer WaveWinrt1Host(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_t3_winrt_1.Winrt1Host needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    defer port_wave_abi.shared_table_release(move sh)
+
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wb_probe_span(addr, len, write) }
+    fn heap_alloc_size(addr: u64) -> Option<u64> { wb_heap_size(addr) }
+    fn is_valid_com_method(addr: u64) -> bool { wb_is_valid_callback(addr) }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> { wb_call_guest(fn_va, args) }
+    fn co_task_mem_alloc(bytes: u64) -> u64 { wb_cotaskmem_alloc(bytes) ?? 0u64 }
+    fn co_task_mem_free(ptr: u64) -> bool { wb_cotaskmem_free(ptr) }
+    fn co_task_mem_extent(ptr: u64) -> Option<u64> { wb_heap_size(ptr) }
+
+    fn create_hstring(text: str) -> win32_t3_winrt_1.HostResult<Result<u64, i32>> {
+        match wb_hstring_create_str(text) {
+            .Some((hr, hs)) => if hr < 0i32 { .Handled(.Err(hr)) } else { .Handled(.Ok(hs)) }
+            .None => .Unavailable
+        }
+    }
+
+    fn delete_hstring(hs: u64) -> bool {
+        wb_hstring_delete(hs) == .Some(WB_S_OK)
+    }
+
+    fn hstring_is_tracked(hs: u64) -> bool {
+        if hs == 0u64 { return false }
+        let timeout = wb_claim_timeout(SLOT_T3_WINRT_1, SLOT_COMBASE_CORE)
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_combase_core.CombaseCoreState>>(SLOT_COMBASE_CORE, timeout) {
+                .Claimed { lease, value } => {
+                    let r = !value.is_empty() && win32_combase_core.owns_hstring(value[0u64], hs)
+                    tbl.release<Vec<win32_combase_core.CombaseCoreState>>(SLOT_COMBASE_CORE, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => false
+            }
+        }
+    }
+
+    fn current_apartment_id() -> u64 {
+        let tid = wb_current_tid()
+        if wb_core_apt_for_tid(sh, SLOT_T3_WINRT_1, tid) is .Some(a) {
+            return a.id
+        }
+        if wb_co_query_apt() is .Some((true, is_mta, _)) {
+            return if is_mta { 1u64 } else { tid.to_u64() }
+        }
+        0u64
+    }
+
+    fn ro_get_activation_factory(class_id: u64, out_va: u64) -> i32 {
+        let .Some(sc) = wb_scratch_alloc(16u64) else { return WB_E_OUTOFMEMORY }
+        defer wb_scratch_free(sc)
+        let iid = win32_t3_winrt_3.iid_iactivation_factory()
+        if !wb_stage_bytes(sc.0, wb_guid_to_bytes(iid.data1, iid.data2, iid.data3, iid.data4)) {
+            return WB_E_FAIL
+        }
+        let args: [u64; 3] = [class_id, sc.0, out_va]
+        match wb_combase_core_call(sh, SLOT_T3_WINRT_1, "RoGetActivationFactory", args) {
+            .Some(v) => wb_i32_lo(v)
+            .None => WB_CLASS_E_CLASSNOTAVAILABLE
+        }
+    }
+
+    fn is_window(hwnd: u64) -> bool { wb_is_window(hwnd) }
+
+    fn get_desktop_window() -> u64 {
+        let empty: [u64; 0] = []
+        wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 4u64, empty) ?? 0u64
+    }
+
+    fn audio_endpoints(_capture: bool) -> Vec<win32_t3_winrt_1.AudioEndpointInfo> { [] }
+
+    fn user_vfs_base() -> Option<str> {
+        if wb_get_env("USERPROFILE") is .Some(up) && !up.is_empty() {
+            return .Some(move up)
+        }
+        if wb_user_name() is .Some(u) && !u.is_empty() {
+            return .Some("C:\\users\\$u")
+        }
+        .None
+    }
+
+    fn ensure_vfs_dir(win_path: str) { wb_vfs_ensure_dir(win_path) }
+
+    fn cleanup_vfs_dir(win_path: str) -> i32 {
+        wb_vfs_cleanup_dir(win_path, 0u32)
+        WB_S_OK
+    }
+
+    fn create_storage_folder(_win_path: str) -> win32_t3_winrt_1.HostResult<Result<u64, i32>> { .Unavailable }
+
+    fn system_locale_tag() -> Option<str> {
+        let .Some(sc) = wb_scratch_alloc(256u64) else { return .None }
+        defer wb_scratch_free(sc)
+        let args: [u64; 2] = [sc.0, 85u64]
+        let .Some(n_u) = wb_fwd(port_wave_abi.WAVE_OP_LOCALE_CODEPAGE, 3u64, args) else { return .None }
+        if wb_u32_lo(n_u) == 0u32 { return .None }
+        wb_read_wstr(sc.0, 85u64)
+    }
+
+    fn create_language(tag: str) -> win32_t3_winrt_1.HostResult<Result<u64, i32>> {
+        let .Some((fhr, fac)) = wb_winrt3_factory(sh, "Windows.Globalization.Language", win32_t3_winrt_3.iid_ilanguage_factory()) else {
+            return .Unavailable
+        }
+        if fhr < 0i32 || fac == 0u64 { return .Handled(.Err(if fhr < 0i32 { fhr } else { WB_E_FAIL })) }
+        let rel: [u64; 0] = []
+        defer { let _ = wb_call_com_slot(fac, 2u64, rel) }
+        let .Some((hhr, hs)) = wb_hstring_create_str(tag) else { return .Unavailable }
+        if hhr < 0i32 { return .Handled(.Err(hhr)) }
+        defer { if hs != 0u64 { let _ = wb_hstring_delete(hs) } }
+        let .Some(sc) = wb_scratch_alloc(8u64) else { return .Handled(.Err(WB_E_OUTOFMEMORY)) }
+        defer wb_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+        let args: [u64; 2] = [hs, sc.0]
+        let .Some(hr_u) = wb_call_com_slot(fac, 6u64, args) else { return .Unavailable }
+        let hr = wb_i32_lo(hr_u)
+        if hr < 0i32 { .Handled(.Err(hr)) } else { .Handled(.Ok(port_guest_mem.GuestMemSys.rd_u64(sc.0))) }
+    }
+
+    fn get_all_host_names() -> win32_t3_winrt_1.HostResult<Result<u64, i32>> {
+        let .Some((fhr, fac)) = wb_winrt3_factory(sh, "Windows.Networking.Connectivity.NetworkInformation", win32_t3_winrt_3.iid_inet_info_statics()) else {
+            return .Unavailable
+        }
+        if fhr < 0i32 || fac == 0u64 { return .Handled(.Err(if fhr < 0i32 { fhr } else { WB_E_FAIL })) }
+        let rel: [u64; 0] = []
+        defer { let _ = wb_call_com_slot(fac, 2u64, rel) }
+        let .Some(sc) = wb_scratch_alloc(8u64) else { return .Handled(.Err(WB_E_OUTOFMEMORY)) }
+        defer wb_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+        let args: [u64; 1] = [sc.0]
+        let .Some(hr_u) = wb_call_com_slot(fac, 9u64, args) else { return .Unavailable }
+        let hr = wb_i32_lo(hr_u)
+        if hr < 0i32 { .Handled(.Err(hr)) } else { .Handled(.Ok(port_guest_mem.GuestMemSys.rd_u64(sc.0))) }
+    }
+
+    fn create_buffer(_capacity: u32, _initial: [u8]) -> win32_t3_winrt_1.HostResult<Result<u64, i32>> { .Unavailable }
+
+    fn read_buffer(buffer_va: u64) -> win32_t3_winrt_1.HostResult<Result<Vec<u8>, i32>> {
+        let timeout = wb_claim_timeout(SLOT_T3_WINRT_1, SLOT_COMBASE_B)
+        provide { WaveCombaseBHost(sh.share()) } {
+            sh.with { tbl =>
+            match tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, timeout) {
+                .Claimed { lease, value } => {
+                    let r: win32_t3_winrt_1.HostResult<Result<Vec<u8>, i32>> = if !value.is_empty() {
+                        .Handled(win32_combase_b.buffer_read(mut value[0u64], buffer_va))
+                    } else {
+                        .Unavailable
+                    }
+                    tbl.release<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, move lease, move value)
+                    move r
+                }
+                .Reentrant | .Contended | .Invalid => .Unavailable
+            }
+        }
+        }
+    }
+
+    fn create_property_value(
+        _kind: u32,
+        _count: u32,
+        _raw: [u8],
+        _strings: [str],
+    ) -> win32_t3_winrt_1.HostResult<Result<u64, i32>> {
+        .Unavailable
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `WaveWinrt2Host` (`win32-t3-winrt-2`, slot `0x8C`)
+// ---------------------------------------------------------------------------
+
+priv layer WaveWinrt2Host(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_t3_winrt_2.Winrt2Host needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    defer port_wave_abi.shared_table_release(move sh)
+
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wb_probe_span(addr, len, write) }
+    fn is_valid_com_method(addr: u64) -> bool { wb_is_valid_callback(addr) }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> { wb_call_guest(fn_va, args) }
+    fn co_task_mem_alloc(bytes: u64) -> u64 { wb_cotaskmem_alloc(bytes) ?? 0u64 }
+    fn co_task_mem_free(ptr: u64) -> bool { wb_cotaskmem_free(ptr) }
+
+    fn create_hstring(text: str) -> u64 fails { win32_t3_winrt_2.HrError } {
+        match wb_hstring_create_str(text) {
+            .Some((hr, hs)) => if hr < 0i32 { fail .Hr(hr) } else { hs }
+            .None => fail .Hr(WB_E_NOTIMPL)
+        }
+    }
+
+    fn duplicate_hstring(hs: u64) -> u64 fails { win32_t3_winrt_2.HrError } {
+        match wb_hstring_dup(hs) {
+            .Some((hr, out)) => if hr < 0i32 { fail .Hr(hr) } else { out }
+            .None => fail .Hr(WB_E_NOTIMPL)
+        }
+    }
+
+    fn delete_hstring(hs: u64) -> bool { wb_hstring_delete(hs) == .Some(WB_S_OK) }
+    fn hstring_to_str(hs: u64) -> Option<str> { wb_hstring_read(hs) }
+    fn create_buffer(_capacity: u32, _initial: [u8]) -> u64 { 0u64 }
+
+    fn set_restricted_error_info(info_va: u64) -> i32 {
+        let args: [u64; 1] = [info_va]
+        match wb_combase_core_call(sh, SLOT_T3_WINRT_2, "SetRestrictedErrorInfo", args) {
+            .Some(v) => wb_i32_lo(v)
+            .None => WB_E_NOTIMPL
+        }
+    }
+
+    fn current_thread_id() -> u32 { wb_current_tid() }
+
+    fn monotonic_us() -> Option<u64> {
+        match wb_mono_ns() {
+            .Some(ns) => .Some(ns / 1000u64)
+            .None => .None
+        }
+    }
+
+    fn spawn_dispatcher_worker(_queue_id: u32) -> u32 { 0u32 }
+    fn wake_dispatcher_worker(_queue_id: u32) {}
+    fn join_dispatcher_worker(_queue_id: u32) {}
+    fn wake_dispatcher_port(_wake_id: u64) -> bool { false }
+    fn remove_dispatcher_wake(_wake_id: u64) -> bool { false }
+    fn default_audio_endpoint_id(_capture: bool) -> Option<str> { .None }
+
+    fn gamepad_start() {
+        let args: [u64; 1] = [1u64]
+        let _ = wb_dispatch_dll("xinput1_4.dll", "XInputEnable", args)
+    }
+
+    fn gamepad_slot_state(slot: u32) -> Option<win32_t3_winrt_2.XInputGamepad> {
+        let .Some(sc) = wb_scratch_alloc(16u64) else { return .None }
+        defer wb_scratch_free(sc)
+        let args: [u64; 2] = [slot.to_u64(), sc.0]
+        let .Some(rc_u) = wb_dispatch_dll("xinput1_4.dll", "XInputGetState", args) else { return .None }
+        if wb_u32_lo(rc_u) != 0u32 { return .None }
+        .Some(win32_t3_winrt_2.XInputGamepad {
+            packet_number: port_guest_mem.GuestMemSys.rd_u32(sc.0 + 0u64)
+            buttons: port_guest_mem.GuestMemSys.rd_u16(sc.0 + 4u64)
+            left_trigger: port_guest_mem.GuestMemSys.rd_u8(sc.0 + 6u64)
+            right_trigger: port_guest_mem.GuestMemSys.rd_u8(sc.0 + 7u64)
+            thumb_lx: wb_u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(sc.0 + 8u64))
+            thumb_ly: wb_u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(sc.0 + 10u64))
+            thumb_rx: wb_u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(sc.0 + 12u64))
+            thumb_ry: wb_u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(sc.0 + 14u64))
+        })
+    }
+
+    fn gamepad_set_vibration(slot: u32, left: u16, right: u16) -> u32 {
+        let .Some(sc) = wb_scratch_alloc(8u64) else { return WB_XINPUT_DEV_NOT_CONNECTED }
+        defer wb_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u16(sc.0 + 0u64, left)
+        port_guest_mem.GuestMemSys.wr_u16(sc.0 + 2u64, right)
+        let args: [u64; 2] = [slot.to_u64(), sc.0]
+        match wb_dispatch_dll("xinput1_4.dll", "XInputSetState", args) {
+            .Some(v) => wb_u32_lo(v)
+            .None => WB_XINPUT_DEV_NOT_CONNECTED
+        }
+    }
+
+    fn gamepad_get_caps_flags(slot: u32) -> Option<u16> {
+        let .Some(sc) = wb_scratch_alloc(24u64) else { return .None }
+        defer wb_scratch_free(sc)
+        let args: [u64; 3] = [slot.to_u64(), 0u64, sc.0]
+        let .Some(rc_u) = wb_dispatch_dll("xinput1_4.dll", "XInputGetCapabilities", args) else { return .None }
+        if wb_u32_lo(rc_u) != 0u32 { return .None }
+        .Some(port_guest_mem.GuestMemSys.rd_u16(sc.0 + 2u64))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. `WaveWinrt3Host` (`win32-t3-winrt-3`, slot `0x8D`)
+// ---------------------------------------------------------------------------
+
+priv layer WaveWinrt3Host(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_t3_winrt_3.Winrt3Host needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    defer port_wave_abi.shared_table_release(move sh)
+
+    fn inaccessible_at(addr: u64, len: u64, write: bool) -> Option<Option<u64>> {
+        if wb_probe_span(addr, len, write) { .Some(.None) } else { .Some(.Some(addr)) }
+    }
+
+    fn is_unregistered_host_text(addr: u64) -> Option<bool> {
+        .Some(!wb_is_valid_callback(addr))
+    }
+
+    fn call_guest4(fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> Option<u64> {
+        let args: [u64; 4] = [a0, a1, a2, a3]
+        wb_call_guest(fn_va, args)
+    }
+
+    fn hstring_create(src_va: u64, length: u32) -> win32_t3_winrt_3.HostHresultU64 {
+        match wb_hstring_create_raw(src_va, length) {
+            .Some((hr, value)) => win32_t3_winrt_3.HostHresultU64 { handled: true, hr, value }
+            .None => win32_t3_winrt_3.HostHresultU64 { handled: false, hr: WB_E_NOTIMPL, value: 0u64 }
+        }
+    }
+
+    fn hstring_delete(h: u64) -> win32_t3_winrt_3.HostHresult {
+        match wb_hstring_delete(h) {
+            .Some(hr) => win32_t3_winrt_3.HostHresult { handled: true, hr }
+            .None => win32_t3_winrt_3.HostHresult { handled: false, hr: WB_E_NOTIMPL }
+        }
+    }
+
+    fn co_task_mem_alloc(bytes: u64) -> Option<u64> { wb_cotaskmem_alloc(bytes) }
+    fn co_task_mem_free(ptr: u64) -> bool { wb_cotaskmem_free(ptr) }
+
+    fn spawn_async_action(
+        _action_id: u32,
+        _action_iface_va: u64,
+        _handler_va: u64,
+        _priority: i32,
+        _options: u32,
+    ) -> Option<bool> {
+        .None
+    }
+
+    fn cwd_win_path() -> Option<str> {
+        let empty: [u8; 0] = []
+        wb_read_utf8_op(port_wave_abi.WAVE_OP_VFS_GET_SET_CWD, 4u64, 0u64, empty)
+    }
+
+    fn create_storage_folder(_win_path: str) -> Option<u64> { .None }
+    fn get_env(key: str) -> Option<str> { wb_get_env(key) }
+
+    fn get_user_default_geo_name() -> Option<str> {
+        let .Some(sc) = wb_scratch_alloc(64u64) else { return .None }
+        defer wb_scratch_free(sc)
+        let args: [u64; 2] = [sc.0, 16u64]
+        let .Some(n_u) = wb_dispatch_dll("kernel32.dll", "GetUserDefaultGeoName", args) else { return .None }
+        if wb_u32_lo(n_u) == 0u32 { return .None }
+        wb_read_wstr(sc.0, 16u64)
+    }
+
+    fn geo_id_for_region_code(_code: str) -> Option<i32> { .None }
+
+    fn get_geo_info(geo_id: i32, field: u32) -> Option<str> {
+        let .Some(sc) = wb_scratch_alloc(512u64) else { return .None }
+        defer wb_scratch_free(sc)
+        let args: [u64; 5] = [geo_id.cast_unsigned().to_u64(), field.to_u64(), sc.0, 256u64, 0u64]
+        let .Some(n_u) = wb_dispatch_dll("kernel32.dll", "GetGeoInfoW", args) else { return .None }
+        if wb_u32_lo(n_u) == 0u32 { return .None }
+        wb_read_wstr(sc.0, 256u64)
+    }
+
+    fn get_locale_info(locale: str, field: u32) -> Option<str> {
+        let raw = win32_rt_base.utf8_to_utf16le_z(locale)
+        let .Some(sc) = wb_scratch_alloc(raw.len() + 528u64) else { return .None }
+        defer wb_scratch_free(sc)
+        if !wb_stage_bytes(sc.0 + 512u64, raw.view_of()) { return .None }
+        let args: [u64; 4] = [sc.0 + 512u64, field.to_u64(), sc.0, 256u64]
+        let .Some(n_u) = wb_fwd(port_wave_abi.WAVE_OP_LOCALE_INFO, 0u64, args) else { return .None }
+        if wb_u32_lo(n_u) == 0u32 { return .None }
+        wb_read_wstr(sc.0, 256u64)
+    }
+
+    fn create_smtc() -> Option<u64> {
+        let timeout = wb_claim_timeout(SLOT_T3_WINRT_3, SLOT_T3_WINRT_2)
+        provide { WaveWinrt2Host(sh.share()) } {
+            sh.with { tbl =>
+            match tbl.claim<Vec<win32_t3_winrt_2.Win32T3Winrt2State>>(SLOT_T3_WINRT_2, timeout) {
+                .Claimed { lease, value } => {
+                    let r: Option<u64> = if wb_ensure_winrt2_ready(mut value) {
+                        let p = win32_t3_winrt_2.create_smtc(mut value[0u64])
+                        if p != 0u64 { .Some(p) } else { .None }
+                    } else {
+                        .None
+                    }
+                    tbl.release<Vec<win32_t3_winrt_2.Win32T3Winrt2State>>(SLOT_T3_WINRT_2, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
+        }
+    }
+
+    fn hostname_get_activation_factory(
+        class_name: str,
+        iid: win32_t3_winrt_3.Guid,
+    ) -> win32_t3_winrt_3.HostHresultU64 {
+        let .Some((hhr, hs)) = wb_hstring_create_str(class_name) else {
+            return win32_t3_winrt_3.HostHresultU64 { handled: false, hr: WB_CLASS_E_CLASSNOTAVAILABLE, value: 0u64 }
+        }
+        if hhr < 0i32 || hs == 0u64 {
+            return win32_t3_winrt_3.HostHresultU64 { handled: true, hr: hhr, value: 0u64 }
+        }
+        defer { let _ = wb_hstring_delete(hs) }
+        let .Some(sc) = wb_scratch_alloc(32u64) else {
+            return win32_t3_winrt_3.HostHresultU64 { handled: true, hr: WB_E_OUTOFMEMORY, value: 0u64 }
+        }
+        defer wb_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+        let timeout = wb_claim_timeout(SLOT_T3_WINRT_3, SLOT_T3_WINRT_1)
+        let r1: Option<i32> = provide { WaveWinrt1Host(sh.share()) } {
+            sh.with { tbl =>
+            match tbl.claim<Vec<win32_t3_winrt_1.Winrt1State>>(SLOT_T3_WINRT_1, timeout) {
+                .Claimed { lease, value } => {
+                    let res = if wb_ensure_winrt1_ready(mut value) {
+                        let wa = win32_t3_winrt_1.Win64Args.from_host_call(hs, sc.0, 0u64, 0u64, 0u64)
+                        let rv = win32_t3_winrt_1.hn_dll_get_activation_factory(mut value[0u64], wa)
+                        .Some(wb_i32_lo(rv))
+                    } else {
+                        .None
+                    }
+                    tbl.release<Vec<win32_t3_winrt_1.Winrt1State>>(SLOT_T3_WINRT_1, move lease, move value)
+                    res
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
+        }
+        let .Some(hr) = r1 else {
+            return win32_t3_winrt_3.HostHresultU64 { handled: false, hr: WB_CLASS_E_CLASSNOTAVAILABLE, value: 0u64 }
+        }
+        let fac = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+        if hr < 0i32 || fac == 0u64 || iid == win32_t3_winrt_3.iid_iactivation_factory() {
+            return win32_t3_winrt_3.HostHresultU64 { handled: true, hr, value: fac }
+        }
+        let rel: [u64; 0] = []
+        defer { let _ = wb_call_com_slot(fac, 2u64, rel) }
+        if !wb_stage_bytes(sc.0 + 16u64, wb_guid_to_bytes(iid.data1, iid.data2, iid.data3, iid.data4)) {
+            return win32_t3_winrt_3.HostHresultU64 { handled: true, hr: WB_E_FAIL, value: 0u64 }
+        }
+        port_guest_mem.GuestMemSys.wr_u64(sc.0 + 8u64, 0u64)
+        let qa: [u64; 2] = [sc.0 + 16u64, sc.0 + 8u64]
+        let qhr = wb_i32_lo(wb_call_com_slot(fac, 0u64, qa) ?? WB_E_NOINTERFACE.cast_unsigned().to_u64())
+        win32_t3_winrt_3.HostHresultU64 { handled: true, hr: qhr, value: port_guest_mem.GuestMemSys.rd_u64(sc.0 + 8u64) }
+    }
+
+    fn create_host_name(host: str, _ip_info_va: u64) -> win32_t3_winrt_3.HostNameResult {
+        let .Some((hhr, hs)) = wb_hstring_create_str(host) else {
+            return win32_t3_winrt_3.HostNameResult { handled: false, hr: WB_E_NOTIMPL, ptr: 0u64, host_name_type: -1i32 }
+        }
+        if hhr < 0i32 || hs == 0u64 {
+            return win32_t3_winrt_3.HostNameResult { handled: true, hr: hhr, ptr: 0u64, host_name_type: -1i32 }
+        }
+        defer { let _ = wb_hstring_delete(hs) }
+        let .Some(sc) = wb_scratch_alloc(8u64) else {
+            return win32_t3_winrt_3.HostNameResult { handled: true, hr: WB_E_OUTOFMEMORY, ptr: 0u64, host_name_type: -1i32 }
+        }
+        defer wb_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+        let timeout = wb_claim_timeout(SLOT_T3_WINRT_3, SLOT_T3_WINRT_1)
+        let r1: Option<i32> = provide { WaveWinrt1Host(sh.share()) } {
+            sh.with { tbl =>
+            match tbl.claim<Vec<win32_t3_winrt_1.Winrt1State>>(SLOT_T3_WINRT_1, timeout) {
+                .Claimed { lease, value } => {
+                    let res = if wb_ensure_winrt1_ready(mut value) {
+                        let wa = win32_t3_winrt_1.Win64Args.from_host_call(hs, sc.0, 0u64, 0u64, 0u64)
+                        let rv = win32_t3_winrt_1.hn_create_from_string(mut value[0u64], wa)
+                        .Some(wb_i32_lo(rv))
+                    } else {
+                        .None
+                    }
+                    tbl.release<Vec<win32_t3_winrt_1.Winrt1State>>(SLOT_T3_WINRT_1, move lease, move value)
+                    res
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
+        }
+        match r1 {
+            .Some(hr) => win32_t3_winrt_3.HostNameResult {
+                handled: true
+                hr
+                ptr: port_guest_mem.GuestMemSys.rd_u64(sc.0)
+                host_name_type: -1i32
+            }
+            .None => win32_t3_winrt_3.HostNameResult { handled: false, hr: WB_E_NOTIMPL, ptr: 0u64, host_name_type: -1i32 }
+        }
+    }
+
+    // Loopback WinSock helpers (`0x1101`, `0x1102`)
+    fn ws2_getsockopt_protocol_info(socket: u64) -> win32_t3_winrt_3.HostProtoInfoResult {
+        let .Some(sc) = wb_scratch_alloc(WB_WSAPROTOCOL_INFOW_BYTES + 16u64) else {
+            return win32_t3_winrt_3.HostProtoInfoResult { handled: true, wsa_err: WB_ERR_NOT_ENOUGH_MEMORY.cast_signed(), bytes: [] }
+        }
+        defer wb_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, WB_WSAPROTOCOL_INFOW_BYTES.to_u32())
+        let args: [u64; 5] = [socket, WB_SOL_SOCKET, WB_SO_PROTOCOL_INFOW, sc.0 + 16u64, sc.0]
+        let .Some(rc_u) = wb_fwd(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 5u64, args) else {
+            return win32_t3_winrt_3.HostProtoInfoResult {}
+        }
+        if wb_u32_lo(rc_u) != 0u32 {
+            return win32_t3_winrt_3.HostProtoInfoResult { handled: true, wsa_err: wb_wsa_last_error(), bytes: [] }
+        }
+        let len = std.num.min(port_guest_mem.GuestMemSys.rd_u32(sc.0).to_u64(), WB_WSAPROTOCOL_INFOW_BYTES)
+        let bytes = wb_read_bytes(sc.0 + 16u64, len) ?? []
+        win32_t3_winrt_3.HostProtoInfoResult { handled: true, wsa_err: 0i32, bytes: move bytes }
+    }
+
+    fn ws2_getsockname(socket: u64) -> win32_t3_winrt_3.HostSockAddrResult { wb_ws2_sockaddr(socket, 10u64) }
+    fn ws2_getpeername(socket: u64) -> win32_t3_winrt_3.HostSockAddrResult { wb_ws2_sockaddr(socket, 11u64) }
+
+    fn ws2_set_tcp_nodelay(socket: u64, nodelay: u32) -> win32_t3_winrt_3.HostWsaResult {
+        let .Some(sc) = wb_scratch_alloc(8u64) else {
+            return win32_t3_winrt_3.HostWsaResult { handled: true, wsa_err: WB_ERR_NOT_ENOUGH_MEMORY.cast_signed() }
+        }
+        defer wb_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, nodelay)
+        let args: [u64; 5] = [socket, WB_IPPROTO_TCP, WB_TCP_NODELAY, sc.0, 4u64]
+        let .Some(rc_u) = wb_fwd(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 6u64, args) else {
+            return win32_t3_winrt_3.HostWsaResult {}
+        }
+        let err = if wb_u32_lo(rc_u) == 0u32 { 0i32 } else { wb_wsa_last_error() }
+        win32_t3_winrt_3.HostWsaResult { handled: true, wsa_err: err }
+    }
+
+    fn ws2_closesocket(socket: u64) -> bool {
+        let args: [u64; 1] = [socket]
+        match wb_fwd(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 2u64, args) {
+            .Some(v) => wb_u32_lo(v) == 0u32
+            .None => false
+        }
+    }
+
+    fn ws2_try_recv_nonblocking(socket: u64, max_len: u64) -> win32_t3_winrt_3.HostBytesWsaResult {
+        let cap = std.num.min(max_len, 65536u64)
+        if cap == 0u64 {
+            return win32_t3_winrt_3.HostBytesWsaResult { handled: true, wsa_err: 0i32, bytes: [] }
+        }
+        let .Some(sc) = wb_scratch_alloc(cap) else {
+            return win32_t3_winrt_3.HostBytesWsaResult { handled: true, wsa_err: WB_ERR_NOT_ENOUGH_MEMORY.cast_signed(), bytes: [] }
+        }
+        defer wb_scratch_free(sc)
+        let _ = wb_ws2_set_nonblock(socket, true)
+        defer { let _ = wb_ws2_set_nonblock(socket, false) }
+        let args: [u64; 4] = [socket, sc.0, cap, 0u64]
+        let .Some(rc_u) = wb_fwd(port_wave_abi.WAVE_OP_WS2_ADDR_IO, 5u64, args) else {
+            return win32_t3_winrt_3.HostBytesWsaResult {}
+        }
+        if wb_u32_lo(rc_u) == WB_SOCKET_ERROR_U32 {
+            return win32_t3_winrt_3.HostBytesWsaResult { handled: true, wsa_err: wb_wsa_last_error(), bytes: [] }
+        }
+        let n = std.num.min(wb_i32_lo(rc_u).cast_unsigned().to_u64(), cap)
+        let bytes = wb_read_bytes(sc.0, n) ?? []
+        win32_t3_winrt_3.HostBytesWsaResult { handled: true, wsa_err: 0i32, bytes: move bytes }
+    }
+
+    fn ws2_try_send_nonblocking(socket: u64, data: [u8]) -> win32_t3_winrt_3.HostU32WsaResult {
+        let cap = std.num.min(data.len(), 65536u64)
+        if cap == 0u64 {
+            return win32_t3_winrt_3.HostU32WsaResult { handled: true, wsa_err: 0i32, count: 0u32 }
+        }
+        let .Some(sc) = wb_scratch_alloc(cap) else {
+            return win32_t3_winrt_3.HostU32WsaResult { handled: true, wsa_err: WB_ERR_NOT_ENOUGH_MEMORY.cast_signed(), count: 0u32 }
+        }
+        defer wb_scratch_free(sc)
+        if !wb_stage_bytes(sc.0, data[0u64..cap]) {
+            return win32_t3_winrt_3.HostU32WsaResult { handled: true, wsa_err: WB_WSAEINVAL, count: 0u32 }
+        }
+        let _ = wb_ws2_set_nonblock(socket, true)
+        defer { let _ = wb_ws2_set_nonblock(socket, false) }
+        let args: [u64; 4] = [socket, sc.0, cap, 0u64]
+        let .Some(rc_u) = wb_fwd(port_wave_abi.WAVE_OP_WS2_ADDR_IO, 4u64, args) else {
+            return win32_t3_winrt_3.HostU32WsaResult {}
+        }
+        if wb_u32_lo(rc_u) == WB_SOCKET_ERROR_U32 {
+            return win32_t3_winrt_3.HostU32WsaResult { handled: true, wsa_err: wb_wsa_last_error(), count: 0u32 }
+        }
+        win32_t3_winrt_3.HostU32WsaResult { handled: true, wsa_err: 0i32, count: wb_u32_lo(rc_u) }
+    }
+
+    fn storage_create_buffer(_data: [u8]) -> win32_t3_winrt_3.HostHresultU64 {
+        win32_t3_winrt_3.HostHresultU64 { handled: false, hr: WB_E_NOTIMPL, value: 0u64 }
+    }
+
+    fn storage_buffer_info(_buf_va: u64) -> win32_t3_winrt_3.HostBufferInfoResult {
+        win32_t3_winrt_3.HostBufferInfoResult { handled: false, hr: WB_E_NOTIMPL, capacity: 0u32, length: 0u32 }
+    }
+
+    fn storage_buffer_read(_buf_va: u64, _max_len: u64) -> win32_t3_winrt_3.HostBufferBytesResult {
+        win32_t3_winrt_3.HostBufferBytesResult { handled: false, hr: WB_E_NOTIMPL, bytes: [] }
+    }
+
+    fn storage_buffer_write(_buf_va: u64, _data: [u8], _new_len: u32) -> win32_t3_winrt_3.HostHresult {
+        win32_t3_winrt_3.HostHresult { handled: false, hr: WB_E_NOTIMPL }
+    }
+
+    fn storage_buffer_add_ref(_buf_va: u64) -> win32_t3_winrt_3.HostHresult {
+        win32_t3_winrt_3.HostHresult { handled: false, hr: WB_E_NOTIMPL }
+    }
+
+    fn enumerate_host_interfaces() -> Option<Vec<win32_t3_winrt_3.HostIfAddr>> { .None }
+
+    fn local_machine_hostname() -> Option<str> {
+        let .Some(sc) = wb_scratch_alloc(260u64) else { return wb_computer_name() }
+        defer wb_scratch_free(sc)
+        let args: [u64; 2] = [sc.0, 256u64]
+        if wb_fwd(port_wave_abi.WAVE_OP_DNS_RESOLVE, 6u64, args) is .Some(rc_u) && wb_u32_lo(rc_u) == 0u32 {
+            if (try win32_rt_base.read_cstr_u8_lossy(sc.0, 256u64)) is .Ok(s) && !s.is_empty() {
+                return .Some(move s)
+            }
+        }
+        wb_computer_name()
+    }
+}

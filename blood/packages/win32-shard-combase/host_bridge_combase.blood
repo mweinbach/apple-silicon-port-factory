@@ -1,0 +1,1025 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveCombaseCoreHost` (`0x16`) layer bridging `win32-combase-core` via
+/// `WaveHost` v2 and same-shard sibling dispatch (`WaveCombaseBHost` lives in
+/// `host_bridge_combase_b.blood`).
+namespace win32_shard_combase
+
+priv const WB_CO_E_NOT_SUPPORTED: i32 = -0x7FFF_BFFFi32
+priv const WB_INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFFu32
+priv const WB_GENERIC_READ: u64 = 0x8000_0000u64
+priv const WB_FILE_SHARE_READ: u64 = 0x0000_0001u64
+priv const WB_OPEN_EXISTING: u64 = 3u64
+priv const WB_FILE_ATTRIBUTE_NORMAL: u64 = 0x80u64
+
+priv fn wb_is_default_ctx_vtbl(ptr: u64, slot_base: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if ptr == 0u64 || !wb_probe_span(ptr, 8u64, false) { return false }
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(ptr)
+    if vtbl == 0u64 || !wb_probe_span(vtbl, 8u64, false) { return false }
+    let first = port_guest_mem.GuestMemSys.rd_u64(vtbl)
+    first == win32_combase_core.COM_VTABLE_BASE + slot_base * win32_combase_core.DISPATCH_STRIDE
+}
+
+priv fn wb_open_file_read(win_path: str) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let raw = win32_rt_base.utf8_to_utf16le_z(win_path)
+    let .Some(sc) = wb_scratch_alloc(raw.len() + 8u64) else { return .Err(WB_ERR_NOT_ENOUGH_MEMORY.cast_signed()) }
+    defer wb_scratch_free(sc)
+    if !wb_stage_bytes(sc.0, raw.view_of()) { return .Err(WB_ERR_INVALID_PARAMETER.cast_signed()) }
+    let args: [u64; 7] = [sc.0, WB_GENERIC_READ, WB_FILE_SHARE_READ, 0u64, WB_OPEN_EXISTING, WB_FILE_ATTRIBUTE_NORMAL, 0u64]
+    let .Some(fh) = wb_fwd(port_wave_abi.WAVE_OP_VFS_OPEN, 0u64, args) else {
+        return .Err(WB_ERR_NOT_SUPPORTED.cast_signed())
+    }
+    if fh == WB_INVALID_HANDLE_VALUE || fh == 0u64 {
+        let e = wb_get_last_error()
+        return .Err((if e == 0u32 { WB_ERR_FILE_NOT_FOUND } else { e }).cast_signed())
+    }
+    .Ok(fh)
+}
+
+priv fn wb_close_handle(h: u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if h == 0u64 || h == WB_INVALID_HANDLE_VALUE { return }
+    let args: [u64; 1] = [h]
+    let _ = wb_fwd(port_wave_abi.WAVE_OP_HANDLE_CLOSE, 0u64, args)
+}
+
+priv fn wb_core_builtin_factory(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    class_name: str,
+    iid_bytes: [u8; 16],
+) -> win32_combase_core.HostI32PtrResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some(sc) = wb_scratch_alloc(32u64) else { return .Unavailable }
+    defer wb_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+
+    // 1. win32-t3-winrt-2 (`0x8C`)
+    let (lo, hi) = wb_bytes_to_lohi(iid_bytes)
+    let iid2 = win32_t3_winrt_2.Guid { lo, hi }
+    let r2: Option<i32> = provide { WaveWinrt2Host(sh.share()) } {
+        sh.with { tbl =>
+        match tbl.claim<Vec<win32_t3_winrt_2.Win32T3Winrt2State>>(SLOT_T3_WINRT_2, 0u64) {
+            .Claimed { lease, value } => {
+                let res = if wb_ensure_winrt2_ready(mut value) {
+                    win32_t3_winrt_2.try_get_activation_factory_any(mut value[0u64], class_name.clone(), iid2, sc.0)
+                } else {
+                    .None
+                }
+                tbl.release<Vec<win32_t3_winrt_2.Win32T3Winrt2State>>(SLOT_T3_WINRT_2, move lease, move value)
+                res
+            }
+            .Reentrant | .Contended | .Invalid => .None
+        }
+    }
+    }
+    if r2 is .Some(hr) && hr != WB_CLASS_E_CLASSNOTAVAILABLE {
+        return .Handled { hr, ptr: port_guest_mem.GuestMemSys.rd_u64(sc.0) }
+    }
+
+    // 2. win32-t3-winrt-3 (`0x8D`)
+    let cg = wb_bytes_to_core_guid(iid_bytes)
+    let iid3 = win32_t3_winrt_3.Guid { data1: cg.d1, data2: cg.d2, data3: cg.d3, data4: cg.d4 }
+    port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+    let r3: Option<i32> = provide { WaveWinrt3Host(sh.share()) } {
+        sh.with { tbl =>
+        match tbl.claim<Vec<win32_t3_winrt_3.Winrt3State>>(SLOT_T3_WINRT_3, 0u64) {
+            .Claimed { lease, value } => {
+                let res = if wb_ensure_winrt3_ready(mut value) {
+                    win32_t3_winrt_3.try_get_activation_factory(mut value[0u64], class_name.clone(), iid3, sc.0)
+                } else {
+                    .None
+                }
+                tbl.release<Vec<win32_t3_winrt_3.Winrt3State>>(SLOT_T3_WINRT_3, move lease, move value)
+                res
+            }
+            .Reentrant | .Contended | .Invalid => .None
+        }
+    }
+    }
+    if r3 is .Some(hr) && hr != WB_CLASS_E_CLASSNOTAVAILABLE {
+        return .Handled { hr, ptr: port_guest_mem.GuestMemSys.rd_u64(sc.0) }
+    }
+
+    // 3. win32-t3-winrt-1 (`0x8B`) HostName / EndpointPair
+    if class_name == "Windows.Networking.HostName" || class_name == "Windows.Networking.EndpointPair" {
+        if wb_hstring_create_str(class_name) is .Some((hhr, hs)) && hhr >= 0i32 && hs != 0u64 {
+            defer { let _ = wb_hstring_delete(hs) }
+            port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+            let r1: Option<i32> = provide { WaveWinrt1Host(sh.share()) } {
+                sh.with { tbl =>
+                match tbl.claim<Vec<win32_t3_winrt_1.Winrt1State>>(SLOT_T3_WINRT_1, 0u64) {
+                    .Claimed { lease, value } => {
+                        let res = if wb_ensure_winrt1_ready(mut value) {
+                            let wa = win32_t3_winrt_1.Win64Args.from_host_call(hs, sc.0, 0u64, 0u64, 0u64)
+                            let rv = win32_t3_winrt_1.hn_dll_get_activation_factory(mut value[0u64], wa)
+                            .Some(wb_i32_lo(rv))
+                        } else {
+                            .None
+                        }
+                        tbl.release<Vec<win32_t3_winrt_1.Winrt1State>>(SLOT_T3_WINRT_1, move lease, move value)
+                        res
+                    }
+                    .Reentrant | .Contended | .Invalid => .None
+                }
+            }
+            }
+            if r1 is .Some(hr) {
+                let fac = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+                if hr >= 0i32 && fac != 0u64 {
+                    if !wb_stage_bytes(sc.0 + 16u64, iid_bytes) {
+                        let rel: [u64; 0] = []
+                        let _ = wb_call_com_slot(fac, 2u64, rel)
+                        return .Handled { hr: WB_E_FAIL, ptr: 0u64 }
+                    }
+                    port_guest_mem.GuestMemSys.wr_u64(sc.0 + 8u64, 0u64)
+                    let qa: [u64; 2] = [sc.0 + 16u64, sc.0 + 8u64]
+                    let qhr = wb_i32_lo(wb_call_com_slot(fac, 0u64, qa) ?? WB_E_NOINTERFACE.cast_unsigned().to_u64())
+                    let rel: [u64; 0] = []
+                    let _ = wb_call_com_slot(fac, 2u64, rel)
+                    return .Handled { hr: qhr, ptr: port_guest_mem.GuestMemSys.rd_u64(sc.0 + 8u64) }
+                }
+                if hr != WB_CLASS_E_CLASSNOTAVAILABLE {
+                    return .Handled { hr, ptr: 0u64 }
+                }
+            }
+        }
+    }
+    .Unavailable
+}
+
+// ---------------------------------------------------------------------------
+// 1. `WaveCombaseCoreHost` (`win32-combase-core`, slot `0x16`)
+// ---------------------------------------------------------------------------
+
+priv layer WaveCombaseCoreHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_combase_core.CombaseCoreHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    defer port_wave_abi.shared_table_release(move sh)
+
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wb_probe_span(addr, len, write) }
+    fn is_callable(fn_va: u64) -> bool { wb_is_valid_callback(fn_va) }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> { wb_call_guest(fn_va, args) }
+
+    fn co_task_mem_alloc(bytes: u64) -> win32_combase_core.HostPtrResult {
+        match wb_cotaskmem_alloc(bytes) {
+            .Some(p) => .Handled(p)
+            .None => .Unavailable
+        }
+    }
+
+    fn co_task_mem_free(ptr: u64) -> bool { wb_cotaskmem_free(ptr) }
+    fn co_task_mem_extent(ptr: u64) -> Option<u64> { wb_heap_size(ptr) }
+
+    fn heap_alloc(bytes: u64, zero: bool) -> win32_combase_core.HostPtrResult {
+        match wb_heap_alloc(bytes, zero) {
+            .Some(p) => .Handled(p)
+            .None => .Unavailable
+        }
+    }
+
+    fn heap_free(ptr: u64) -> bool { wb_heap_free(ptr) }
+    fn heap_size(ptr: u64) -> Option<u64> { wb_heap_size(ptr) }
+
+    fn local_alloc(bytes: u64) -> win32_combase_core.HostPtrResult {
+        match wb_global_alloc(0x0040u32, bytes) { // LPTR
+            .Some(p) => .Handled(p)
+            .None => .Unavailable
+        }
+    }
+
+    fn local_free(ptr: u64) -> bool { wb_global_free(ptr) }
+
+    fn global_alloc(flags: u32, bytes: u64) -> win32_combase_core.HostPtrResult {
+        match wb_global_alloc(flags, bytes) {
+            .Some(p) => .Handled(p)
+            .None => .Unavailable
+        }
+    }
+
+    fn global_free(hmem: u64) -> bool { wb_global_free(hmem) }
+
+    fn global_size(hmem: u64) -> win32_combase_core.HostOptU64 {
+        let args: [u64; 1] = [hmem]
+        match wb_dispatch_dll("kernel32.dll", "GlobalSize", args) {
+            .Some(sz) => .Handled(sz)
+            .None => .Unavailable
+        }
+    }
+
+    fn global_lock(hmem: u64) -> win32_combase_core.HostPtrResult {
+        match wb_global_lock(hmem) {
+            .Some(p) => .Handled(p)
+            .None => .Unavailable
+        }
+    }
+
+    fn global_unlock(hmem: u64) -> win32_combase_core.HostBoolResult {
+        match wb_global_unlock(hmem) {
+            .Some(b) => .Handled(b)
+            .None => .Unavailable
+        }
+    }
+
+    fn rpc_alloc(bytes: u32) -> win32_combase_core.HostPtrResult {
+        let args: [u64; 1] = [bytes.to_u64()]
+        match wb_rpc_core_call(sh, SLOT_COMBASE_CORE, "I_RpcAllocate", args) {
+            .Some(.Ok(p)) => .Handled(p)
+            _ => .Unavailable
+        }
+    }
+
+    fn rpc_free(ptr: u64) -> bool {
+        let args: [u64; 1] = [ptr]
+        wb_rpc_core_call(sh, SLOT_COMBASE_CORE, "I_RpcFree", args).is_some()
+    }
+
+    fn bstr_alloc_units(units: [u16]) -> win32_combase_core.HostPtrResult {
+        let n = units.len()
+        let .Some(sc) = wb_scratch_alloc((n + 1u64) * 2u64) else { return .Handled(0u64) }
+        defer wb_scratch_free(sc)
+        for i in 0u64..n { port_guest_mem.GuestMemSys.wr_u16(sc.0 + i * 2u64, units[i]) }
+        port_guest_mem.GuestMemSys.wr_u16(sc.0 + n * 2u64, 0u16)
+        let args: [u64; 2] = [sc.0, n]
+        match wb_fwd(port_wave_abi.WAVE_OP_BSTR_ALLOC, 1u64, args) {
+            .Some(p) => .Handled(p)
+            .None => .Unavailable
+        }
+    }
+
+    fn hstring_create(src_va: u64, len: u32) -> win32_combase_core.HostI32PtrResult {
+        match wb_hstring_create_raw(src_va, len) {
+            .Some((hr, ptr)) => .Handled { hr, ptr }
+            .None => .Unavailable
+        }
+    }
+
+    fn hstring_duplicate(hstr: u64) -> win32_combase_core.HostI32PtrResult {
+        match wb_hstring_dup(hstr) {
+            .Some((hr, ptr)) => .Handled { hr, ptr }
+            .None => .Unavailable
+        }
+    }
+
+    fn hstring_delete(hstr: u64) -> win32_combase_core.HostI32Result {
+        match wb_hstring_delete(hstr) {
+            .Some(hr) => .Handled(hr)
+            .None => .Unavailable
+        }
+    }
+
+    fn hstring_is_tracked(_hstr: u64) -> win32_combase_core.HostBoolResult { .Unavailable }
+
+    fn ndr_user_marshal_window(flags_va: u64) -> win32_combase_core.NdrWindowResult {
+        match wb_ndr_user_marshal_window(sh, SLOT_COMBASE_CORE, flags_va) {
+            .Window(base, len) => .Window { base, len }
+            .RpcError(code) => .RpcError(code)
+            .None => .None
+        }
+    }
+
+    // Thread, process, clock, RNG, and security
+    fn current_thread_id() -> u32 { wb_current_tid() }
+    fn current_process_id() -> u32 { wb_current_pid() }
+    fn thread_state_closing() -> bool { false }
+    fn now_filetime() -> Option<u64> { wb_now_filetime() }
+    fn monotonic_ms() -> u64 { (wb_mono_ns() ?? 0u64) / 1_000_000u64 }
+
+    fn new_guid() -> Option<win32_combase_core.Guid> {
+        match wb_create_guid_bytes() {
+            .Some(b) => .Some(wb_bytes_to_core_guid(b))
+            .None => .None
+        }
+    }
+
+    fn is_user_an_admin() -> win32_combase_core.HostBoolResult {
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO)
+        req.subop = 3u64
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK {
+            .Handled(rep.r0 != 0u64)
+        } else {
+            .Unavailable
+        }
+    }
+
+    fn get_computer_name() -> Option<str> { wb_computer_name() }
+    fn current_exe_path() -> Option<str> { wb_module_path(0u64) }
+
+    fn is_app_container_token() -> win32_combase_core.HostI32BoolResult {
+        let .Some(sc) = wb_scratch_alloc(24u64) else { return .Unavailable }
+        defer wb_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+        let oa: [u64; 3] = [std.u64.MAX, 0x0008u64, sc.0] // TOKEN_QUERY
+        let .Some(ok) = wb_fwd(port_wave_abi.WAVE_OP_SEC_TOKEN_OPEN_DUP, 0u64, oa) else { return .Unavailable }
+        if ok == 0u64 { return .Unavailable }
+        let htok = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+        defer wb_close_handle(htok)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 8u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 12u64, 0u32)
+        let qa: [u64; 5] = [htok, 29u64, sc.0 + 8u64, 4u64, sc.0 + 12u64] // TokenIsAppContainer
+        let .Some(qok) = wb_fwd(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 0u64, qa) else { return .Unavailable }
+        if qok == 0u64 { return .Unavailable }
+        .Handled { hr: WB_S_OK, value: port_guest_mem.GuestMemSys.rd_u32(sc.0 + 8u64) != 0u32 }
+    }
+
+    fn convert_sddl_to_sd(sddl: str) -> win32_combase_core.HostPtrResult {
+        let raw = win32_rt_base.utf8_to_utf16le_z(sddl)
+        let .Some(sc) = wb_scratch_alloc(raw.len() + 24u64) else { return .Unavailable }
+        defer wb_scratch_free(sc)
+        if !wb_stage_bytes(sc.0 + 16u64, raw.view_of()) { return .Unavailable }
+        port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+        let args: [u64; 4] = [sc.0 + 16u64, 1u64, sc.0, 0u64] // SDDL_REVISION_1
+        let .Some(ok) = wb_dispatch_dll("advapi32.dll", "ConvertStringSecurityDescriptorToSecurityDescriptorW", args) else {
+            return .Unavailable
+        }
+        if ok == 0u64 { .Unavailable } else { .Handled(port_guest_mem.GuestMemSys.rd_u64(sc.0)) }
+    }
+
+    // COM / OLE32 / sibling combase coordination
+    fn co_initialize_ex(coinit: u32) -> win32_combase_core.HostI32Result {
+        let args: [u64; 2] = [0u64, coinit.to_u64()]
+        match wb_fwd(port_wave_abi.WAVE_OP_CO_APARTMENT_OP, 0u64, args) {
+            .Some(v) => .Handled(wb_i32_lo(v))
+            .None => .Unavailable
+        }
+    }
+
+    fn co_uninitialize() -> bool {
+        let empty: [u64; 0] = []
+        wb_fwd(port_wave_abi.WAVE_OP_CO_APARTMENT_OP, 2u64, empty).is_some()
+    }
+
+    fn co_free_unused_libraries_ex(delay_ms: u32, reserved: u32) {
+        let args: [u64; 2] = [delay_ms.to_u64(), reserved.to_u64()]
+        let _ = wb_dispatch_dll("ole32.dll", "CoFreeUnusedLibrariesEx", args)
+    }
+
+    fn suspend_class_objects(_suspend: bool) {}
+
+    fn prop_variant_clear(pv_va: u64) -> win32_combase_core.HostI32Result {
+        let args: [u64; 1] = [pv_va]
+        match wb_fwd(port_wave_abi.WAVE_OP_VARIANT_OP, 5u64, args) {
+            .Some(v) => .Handled(wb_i32_lo(v))
+            .None => .Unavailable
+        }
+    }
+
+    fn create_builtin_activation_factory(
+        class_name: str,
+        iid: win32_combase_core.Guid,
+    ) -> win32_combase_core.HostI32PtrResult {
+        wb_core_builtin_factory(sh, class_name, wb_guid_to_bytes(iid.d1, iid.d2, iid.d3, iid.d4))
+    }
+
+    fn ole32_ro_get_activation_factory(
+        hstr: u64,
+        iid_va: u64,
+        out_va: u64,
+    ) -> win32_combase_core.HostI32Result {
+        let args: [u64; 3] = [hstr, iid_va, out_va]
+        match wb_dispatch_dll("ole32.dll", "RoGetActivationFactory", args) {
+            .Some(v) => .Handled(wb_i32_lo(v))
+            .None => .Unavailable
+        }
+    }
+
+    fn report_unhandled_error(info_va: u64, hr: i32) -> win32_combase_core.HostI32Result {
+        match wb_winrt2_report_unhandled(sh, SLOT_COMBASE_CORE, info_va, hr) {
+            .Some(r) => .Handled(r)
+            .None => .Unavailable
+        }
+    }
+
+    fn report_error_capture(hr: i32) {
+        provide { WaveCombaseCHost(sh.share()) } {
+            sh.with { tbl =>
+                if tbl.claim<Vec<win32_combase_c.CombaseCState>>(SLOT_COMBASE_C, 0u64) is .Claimed { lease, value } {
+                    if !value.is_empty() {
+                        let _ = win32_combase_c.error_report_capture(value[0u64], hr)
+                    }
+                    tbl.release<Vec<win32_combase_c.CombaseCState>>(SLOT_COMBASE_C, move lease, move value)
+                }
+            }
+        }
+    }
+
+    fn ole_tls_refresh() {
+        provide { WaveCombaseBHost(sh.share()) } {
+            sh.with { tbl =>
+            if tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, 0u64) is .Claimed { lease, value } {
+                if !value.is_empty() {
+                    win32_combase_b.ole_tls_refresh(value[0u64])
+                }
+                tbl.release<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, move lease, move value)
+            }
+        }
+        }
+    }
+
+    fn ole_tls_alloc() -> win32_combase_core.HostI32Result {
+        let .Some(sc) = wb_scratch_alloc(8u64) else { return .Handled(WB_E_OUTOFMEMORY) }
+        defer wb_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+        provide { WaveCombaseBHost(sh.share()) } {
+            sh.with { tbl =>
+            match tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let r: win32_combase_core.HostI32Result = if wb_ensure_combase_b_ready(mut value) {
+                        let hr = win32_combase_b.internal_tls_alloc_data(mut value[0u64], sc.0)
+                        .Handled(hr)
+                    } else {
+                        .Unavailable
+                    }
+                    tbl.release<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => .Unavailable
+            }
+        }
+        }
+    }
+
+    fn ole_tls_set_surrogates(head_va: u64) -> win32_combase_core.HostBoolResult {
+        provide { WaveCombaseBHost(sh.share()) } {
+            sh.with { tbl =>
+            match tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let r: win32_combase_core.HostBoolResult = if !value.is_empty() {
+                        .Handled(win32_combase_b.ole_tls_set_surrogates(value[0u64], head_va))
+                    } else {
+                        .Handled(false)
+                    }
+                    tbl.release<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => .Unavailable
+            }
+        }
+        }
+    }
+
+    fn ctx_current_service_token() -> Option<u64> {
+        provide { WaveCombaseBHost(sh.share()) } {
+            sh.with { tbl =>
+            match tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let r = if !value.is_empty() {
+                        win32_combase_b.current_service_context_token(value[0u64])
+                    } else {
+                        .None
+                    }
+                    tbl.release<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
+        }
+    }
+
+    fn ctx_query_active_service(iid_va: u64, out_va: u64) -> Option<i32> {
+        provide { WaveCombaseBHost(sh.share()) } {
+            sh.with { tbl =>
+            match tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let r = if !value.is_empty() {
+                        win32_combase_b.ctx_query_active_service_context(mut value[0u64], iid_va, out_va)
+                    } else {
+                        .None
+                    }
+                    tbl.release<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
+        }
+    }
+
+    fn on_apartment_retired(apt_id: u64, is_mta: bool) {
+        let b_apt = win32_combase_b.ApartmentId {
+            kind: if is_mta { .Mta } else { .Sta }
+            id: apt_id
+        }
+        provide { WaveCombaseBHost(sh.share()) } {
+            sh.with { tbl =>
+            if tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, 0u64) is .Claimed { lease, value } {
+                if !value.is_empty() {
+                    win32_combase_b.ctx_uninitialize_apartment(mut value[0u64], b_apt)
+                    win32_combase_b.interface_uninitialize(mut value[0u64], b_apt)
+                    win32_combase_b.cleanup_uninitialize(mut value[0u64], b_apt)
+                    win32_combase_b.light187_uninitialize_apartment(mut value[0u64], b_apt)
+                }
+                tbl.release<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, move lease, move value)
+            }
+        }
+        }
+        let c_kind: win32_combase_c.ApartmentKind = if is_mta { .Mta } else { .Sta }
+        provide { WaveCombaseCHost(sh.share()) } {
+            sh.with { tbl =>
+            if tbl.claim<Vec<win32_combase_c.CombaseCState>>(SLOT_COMBASE_C, 0u64) is .Claimed { lease, value } {
+                if !value.is_empty() {
+                    win32_combase_c.lifecycle_uninitialize_apartment(mut value[0u64], c_kind, apt_id)
+                    win32_combase_c.wait_uninitialize(mut value[0u64], c_kind, apt_id)
+                }
+                tbl.release<Vec<win32_combase_c.CombaseCState>>(SLOT_COMBASE_C, move lease, move value)
+            }
+        }
+        }
+    }
+
+    fn registered_proxy_connected(_obj_va: u64) -> Option<bool> { .None }
+
+    fn rpc_exception_filter(code: u32) -> Option<i32> {
+        let args: [u64; 1] = [code.to_u64()]
+        match wb_rpc_core_call(sh, SLOT_COMBASE_CORE, "RpcExceptionFilter", args) {
+            .Some(.Ok(v)) => .Some(wb_i32_lo(v))
+            _ => .None
+        }
+    }
+
+    fn resolve_activation_filter(
+        is_storage: bool,
+        clsid: win32_combase_core.Guid,
+    ) -> win32_combase_core.HostGuidResult {
+        let src: win32_combase_c.ActivationSource = if is_storage { .Storage } else { .Unspecified }
+        let cg = wb_bytes_to_c_guid(wb_guid_to_bytes(clsid.d1, clsid.d2, clsid.d3, clsid.d4))
+        provide { WaveCombaseCHost(sh.share()) } {
+            sh.with { tbl =>
+            match tbl.claim<Vec<win32_combase_c.CombaseCState>>(SLOT_COMBASE_C, 0u64) {
+                .Claimed { lease, value } => {
+                    let r: win32_combase_core.HostGuidResult = if !value.is_empty() {
+                        let ar = win32_combase_c.activation_resolve(mut value[0u64], src, cg)
+                        match ar {
+                            .Ok(g) => .Handled { hr: WB_S_OK, guid: wb_bytes_to_core_guid(wb_guid_to_bytes(g.d1, g.d2, g.d3, g.d4)) }
+                            .Err(hr) => .Handled { hr, guid: clsid }
+                        }
+                    } else {
+                        .Unavailable
+                    }
+                    tbl.release<Vec<win32_combase_c.CombaseCState>>(SLOT_COMBASE_C, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => .Unavailable
+            }
+        }
+        }
+    }
+
+    fn get_class_file(path: str) -> win32_combase_core.HostGuidResult {
+        let raw = win32_rt_base.utf8_to_utf16le_z(path)
+        let .Some(sc) = wb_scratch_alloc(raw.len() + 24u64) else { return .Unavailable }
+        defer wb_scratch_free(sc)
+        if !wb_stage_bytes(sc.0 + 16u64, raw.view_of()) { return .Unavailable }
+        let args: [u64; 2] = [sc.0 + 16u64, sc.0]
+        let .Some(hr_u) = wb_dispatch_dll("ole32.dll", "GetClassFile", args) else { return .Unavailable }
+        let hr = wb_i32_lo(hr_u)
+        let out: [u8; 16] = [0u8; 16]
+        let _ = (try port_guest_mem.read_into(sc.0, mut out)).is_ok()
+        .Handled { hr, guid: wb_bytes_to_core_guid(out) }
+    }
+
+    fn read_class_stg(stg_va: u64) -> win32_combase_core.HostGuidResult {
+        let .Some(sc) = wb_scratch_alloc(16u64) else { return .Unavailable }
+        defer wb_scratch_free(sc)
+        let args: [u64; 2] = [stg_va, sc.0]
+        let .Some(hr_u) = wb_dispatch_dll("ole32.dll", "ReadClassStg", args) else { return .Unavailable }
+        let hr = wb_i32_lo(hr_u)
+        let out: [u8; 16] = [0u8; 16]
+        let _ = (try port_guest_mem.read_into(sc.0, mut out)).is_ok()
+        .Handled { hr, guid: wb_bytes_to_core_guid(out) }
+    }
+
+    fn create_resolved_instance(
+        clsid: win32_combase_core.Guid,
+        outer_va: u64,
+        clsctx: u32,
+        iid: win32_combase_core.Guid,
+    ) -> win32_combase_core.HostI32PtrResult {
+        let .Some(sc) = wb_scratch_alloc(48u64) else { return .Handled { hr: WB_E_OUTOFMEMORY, ptr: 0u64 } }
+        defer wb_scratch_free(sc)
+        if !wb_stage_bytes(sc.0, wb_guid_to_bytes(clsid.d1, clsid.d2, clsid.d3, clsid.d4))
+            || !wb_stage_bytes(sc.0 + 16u64, wb_guid_to_bytes(iid.d1, iid.d2, iid.d3, iid.d4))
+        {
+            return .Unavailable
+        }
+        port_guest_mem.GuestMemSys.wr_u64(sc.0 + 32u64, 0u64)
+        let args: [u64; 5] = [sc.0, outer_va, clsctx.to_u64(), sc.0 + 16u64, sc.0 + 32u64]
+        let .Some(hr_u) = wb_fwd(port_wave_abi.WAVE_OP_CO_CREATE_INSTANCE, 0u64, args) else { return .Unavailable }
+        .Handled { hr: wb_i32_lo(hr_u), ptr: port_guest_mem.GuestMemSys.rd_u64(sc.0 + 32u64) }
+    }
+
+    fn marshal_inter_thread_in_stream(
+        iid: win32_combase_core.Guid,
+        obj_va: u64,
+    ) -> win32_combase_core.HostI32PtrResult {
+        let .Some(sc) = wb_scratch_alloc(24u64) else { return .Handled { hr: WB_E_OUTOFMEMORY, ptr: 0u64 } }
+        defer wb_scratch_free(sc)
+        if !wb_stage_bytes(sc.0, wb_guid_to_bytes(iid.d1, iid.d2, iid.d3, iid.d4)) { return .Unavailable }
+        port_guest_mem.GuestMemSys.wr_u64(sc.0 + 16u64, 0u64)
+        provide { WaveCombaseBHost(sh.share()) } {
+            sh.with { tbl =>
+            match tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let r: win32_combase_core.HostI32PtrResult = if wb_ensure_combase_b_ready(mut value) {
+                        let hr = win32_combase_b.co_marshal_inter_thread_interface_in_stream(mut value[0u64], sc.0, obj_va, sc.0 + 16u64)
+                        .Handled { hr, ptr: port_guest_mem.GuestMemSys.rd_u64(sc.0 + 16u64) }
+                    } else {
+                        .Unavailable
+                    }
+                    tbl.release<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => .Unavailable
+            }
+        }
+        }
+    }
+
+    fn get_interface_and_release_stream(
+        stm_va: u64,
+        iid: win32_combase_core.Guid,
+    ) -> win32_combase_core.HostI32PtrResult {
+        let .Some(sc) = wb_scratch_alloc(24u64) else { return .Handled { hr: WB_E_OUTOFMEMORY, ptr: 0u64 } }
+        defer wb_scratch_free(sc)
+        if !wb_stage_bytes(sc.0, wb_guid_to_bytes(iid.d1, iid.d2, iid.d3, iid.d4)) { return .Unavailable }
+        port_guest_mem.GuestMemSys.wr_u64(sc.0 + 16u64, 0u64)
+        provide { WaveCombaseBHost(sh.share()) } {
+            sh.with { tbl =>
+            match tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let r: win32_combase_core.HostI32PtrResult = if wb_ensure_combase_b_ready(mut value) {
+                        let hr = win32_combase_b.co_get_interface_and_release_stream(mut value[0u64], stm_va, sc.0, sc.0 + 16u64)
+                        .Handled { hr, ptr: port_guest_mem.GuestMemSys.rd_u64(sc.0 + 16u64) }
+                    } else {
+                        .Unavailable
+                    }
+                    tbl.release<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => .Unavailable
+            }
+        }
+        }
+    }
+
+    fn release_marshal_data(stm_va: u64) -> i32 {
+        provide { WaveCombaseBHost(sh.share()) } {
+            sh.with { tbl =>
+            match tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let r = if wb_ensure_combase_b_ready(mut value) {
+                        win32_combase_b.co_release_marshal_data(mut value[0u64], stm_va)
+                    } else {
+                        WB_E_NOTIMPL
+                    }
+                    tbl.release<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => WB_E_NOTIMPL
+            }
+        }
+        }
+    }
+
+    // Registry and bounded guest VFS
+    fn reg_query_string(hkey: u32, subkey: str, value_name: str, is_default: bool, expand: bool) -> Option<str> {
+        let .Some(root) = wb_hkey_from_id(hkey) else { return .None }
+        let vname = if is_default { "" } else { value_name }
+        let .Ok((ty, raw)) = wb_reg_query_path(root, subkey, vname) else { return .None }
+        if ty != WB_REG_SZ && ty != WB_REG_EXPAND_SZ { return .None }
+        let text = wb_utf16le_bytes_to_str(raw.view_of())
+        if expand && ty == WB_REG_EXPAND_SZ {
+            .Some(wb_expand_env(text) ?? move text)
+        } else {
+            .Some(move text)
+        }
+    }
+
+    fn reg_query_multi_string(hkey: u32, subkey: str, value_name: str) -> Option<Vec<u16>> {
+        let .Some(root) = wb_hkey_from_id(hkey) else { return .None }
+        let .Ok((ty, raw)) = wb_reg_query_path(root, subkey, value_name) else { return .None }
+        if ty != WB_REG_MULTI_SZ { return .None }
+        let n = raw.len() / 2u64
+        let out: Vec<u16> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            let u = (raw[i * 2u64].to_u32() | (raw[i * 2u64 + 1u64].to_u32() << 8u32)).to_u16()
+            out.push(u)
+        }
+        .Some(move out)
+    }
+
+    fn reg_set_default_string(hkey: u32, subkey: str, value: str) -> win32_combase_core.HostI32Result {
+        let .Some(root) = wb_hkey_from_id(hkey) else { return .Unavailable }
+        let (k, _) = match wb_reg_create(root, subkey, WB_KEY_SET_VALUE) {
+            .Ok(pair) => pair
+            .Err(code) => return .Handled(code.cast_signed())
+        }
+        defer wb_reg_close(k)
+        let raw = win32_rt_base.utf8_to_utf16le_z(value)
+        .Handled(wb_reg_set_open(k, "", WB_REG_SZ, raw.view_of()).cast_signed())
+    }
+
+    fn reg_delete_key(hkey: u32, subkey: str) -> win32_combase_core.HostI32Result {
+        let .Some(root) = wb_hkey_from_id(hkey) else { return .Unavailable }
+        .Handled(wb_reg_delete_key(root, subkey).cast_signed())
+    }
+
+    fn reg_key_exists(hkey: u32, subkey: str) -> win32_combase_core.HostBoolResult {
+        let .Some(root) = wb_hkey_from_id(hkey) else { return .Unavailable }
+        match wb_reg_open(root, subkey, WB_KEY_READ) {
+            .Ok(k) => { wb_reg_close(k); .Handled(true) }
+            .Err(code) => if code == WB_ERR_FILE_NOT_FOUND { .Handled(false) } else { .Unavailable }
+        }
+    }
+
+    fn read_guest_file_at(win_path: str, offset: u64, len: u64) -> win32_combase_core.HostFileReadResult {
+        if len > WB_MAX_SCRATCH_BYTES { return .Err(WB_ERR_INVALID_PARAMETER.cast_signed()) }
+        let fh = match wb_open_file_read(win_path) {
+            .Ok(h) => h
+            .Err(e) => return .Err(e)
+        }
+        defer wb_close_handle(fh)
+        if offset > 0u64 {
+            let sa: [u64; 4] = [fh, offset, 0u64, 0u64] // FILE_BEGIN
+            if (wb_fwd(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 0u64, sa) ?? 0u64) == 0u64 {
+                return .Err(wb_get_last_error().cast_signed())
+            }
+        }
+        if len == 0u64 { return .Ok([]) }
+        let .Some(sc) = wb_scratch_alloc(len + 16u64) else { return .Err(WB_ERR_NOT_ENOUGH_MEMORY.cast_signed()) }
+        defer wb_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
+        let ra: [u64; 5] = [fh, sc.0 + 16u64, len, sc.0, 0u64]
+        if (wb_fwd(port_wave_abi.WAVE_OP_VFS_READ, 0u64, ra) ?? 0u64) == 0u64 {
+            return .Err(wb_get_last_error().cast_signed())
+        }
+        let got = std.num.min(port_guest_mem.GuestMemSys.rd_u32(sc.0).to_u64(), len)
+        match wb_read_bytes(sc.0 + 16u64, got) {
+            .Some(buf) => .Ok(move buf)
+            .None => .Err(WB_ERR_ACCESS_DENIED.cast_signed())
+        }
+    }
+
+    fn guest_file_size(win_path: str) -> win32_combase_core.HostFileSizeResult {
+        let fh = match wb_open_file_read(win_path) {
+            .Ok(h) => h
+            .Err(e) => return .Err(e)
+        }
+        defer wb_close_handle(fh)
+        let .Some(sc) = wb_scratch_alloc(8u64) else { return .Err(WB_ERR_NOT_ENOUGH_MEMORY.cast_signed()) }
+        defer wb_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+        let args: [u64; 2] = [fh, sc.0]
+        if (wb_fwd(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 1u64, args) ?? 0u64) == 0u64 {
+            return .Err(wb_get_last_error().cast_signed())
+        }
+        .Ok(port_guest_mem.GuestMemSys.rd_u64(sc.0))
+    }
+
+    fn guest_file_exists(win_path: str) -> bool {
+        let raw = win32_rt_base.utf8_to_utf16le_z(win_path)
+        let .Some(sc) = wb_scratch_alloc(raw.len() + 8u64) else { return false }
+        defer wb_scratch_free(sc)
+        if !wb_stage_bytes(sc.0, raw.view_of()) { return false }
+        let args: [u64; 1] = [sc.0]
+        match wb_fwd(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 2u64, args) {
+            .Some(v) => wb_u32_lo(v) != WB_INVALID_FILE_ATTRIBUTES
+            .None => false
+        }
+    }
+
+    fn load_version_blob(win_path: str) -> Option<Vec<u8>> {
+        let raw = win32_rt_base.utf8_to_utf16le_z(win_path)
+        let .Some(sc) = wb_scratch_alloc(raw.len() + 16u64) else { return .None }
+        defer wb_scratch_free(sc)
+        if !wb_stage_bytes(sc.0 + 8u64, raw.view_of()) { return .None }
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
+        let sa: [u64; 2] = [sc.0 + 8u64, sc.0]
+        let .Some(sz_u) = wb_dispatch_dll("version.dll", "GetFileVersionInfoSizeW", sa) else { return .None }
+        let sz = wb_u32_lo(sz_u).to_u64()
+        if sz == 0u64 || sz > 4u64 * 1024u64 * 1024u64 { return .None }
+        let .Some(bsc) = wb_scratch_alloc(sz) else { return .None }
+        defer wb_scratch_free(bsc)
+        let ga: [u64; 4] = [sc.0 + 8u64, 0u64, sz, bsc.0]
+        if (wb_dispatch_dll("version.dll", "GetFileVersionInfoW", ga) ?? 0u64) == 0u64 { return .None }
+        wb_read_bytes(bsc.0, sz)
+    }
+
+    fn resolve_guest_path(win_path: str) -> Option<str> {
+        let raw = std.bytes.of_str(win_path)
+        wb_read_utf8_op(port_wave_abi.WAVE_OP_VFS_RESOLVE_PATH, 0u64, 0u64, raw.view_of())
+    }
+
+    // Clipboard, windowing, loader, ETW, modal loop, AT host, NDR symbol dispatch
+    fn get_clipboard_format_name(fmt: u16) -> Option<str> {
+        let .Some(sc) = wb_scratch_alloc(512u64) else { return .None }
+        defer wb_scratch_free(sc)
+        let args: [u64; 3] = [fmt.to_u64(), sc.0, 256u64]
+        let .Some(n_u) = wb_dispatch_dll("user32.dll", "GetClipboardFormatNameW", args) else { return .None }
+        let n = wb_u32_lo(n_u).to_u64()
+        if n == 0u64 || n > 256u64 { return .None }
+        wb_read_wstr_n(sc.0, n)
+    }
+
+    fn register_clipboard_format(name: str) -> u32 {
+        let raw = win32_rt_base.utf8_to_utf16le_z(name)
+        let .Some(sc) = wb_scratch_alloc(raw.len() + 8u64) else { return 0u32 }
+        defer wb_scratch_free(sc)
+        if !wb_stage_bytes(sc.0, raw.view_of()) { return 0u32 }
+        let args: [u64; 1] = [sc.0]
+        wb_u32_lo(wb_fwd(port_wave_abi.WAVE_OP_USER32_CLIPBOARD, 6u64, args) ?? 0u64)
+    }
+
+    fn in_send_message_ex() -> u32 {
+        let args: [u64; 1] = [0u64]
+        wb_u32_lo(wb_dispatch_dll("user32.dll", "InSendMessageEx", args) ?? 0u64)
+    }
+
+    fn is_window_alive_on_thread(hwnd: u64, tid: u32) -> bool {
+        if !wb_is_window(hwnd) { return false }
+        let args: [u64; 2] = [hwnd, 0u64]
+        let .Some(wt) = wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 2u64, args) else { return false }
+        wb_u32_lo(wt) == tid
+    }
+
+    fn is_child_window(parent: u64, child: u64) -> bool {
+        if parent == 0u64 || child == 0u64 { return false }
+        let args: [u64; 2] = [parent, child]
+        (wb_dispatch_dll("user32.dll", "IsChild", args) ?? 0u64) != 0u64
+    }
+
+    fn load_library_ex(path: str, flags: u32) -> u64 {
+        let raw = win32_rt_base.utf8_to_utf16le_z(path)
+        let .Some(sc) = wb_scratch_alloc(raw.len() + 8u64) else { return 0u64 }
+        defer wb_scratch_free(sc)
+        if !wb_stage_bytes(sc.0, raw.view_of()) { return 0u64 }
+        let args: [u64; 3] = [sc.0, 0u64, flags.to_u64()]
+        wb_fwd(port_wave_abi.WAVE_OP_LOADER_LOAD_LIBRARY, 0u64, args) ?? 0u64
+    }
+
+    fn free_library(hmod: u64) {
+        if hmod == 0u64 { return }
+        let args: [u64; 1] = [hmod]
+        let _ = wb_fwd(port_wave_abi.WAVE_OP_LOADER_FREE_LIBRARY, 0u64, args)
+    }
+
+    fn get_proc_address(hmod: u64, name: str) -> u64 {
+        if hmod == 0u64 || name.is_empty() { return 0u64 }
+        let .Some(sc) = wb_scratch_alloc(name.len() + 8u64) else { return 0u64 }
+        defer wb_scratch_free(sc)
+        if !wb_stage_cstr(sc.0, name.len() + 8u64, name) { return 0u64 }
+        let args: [u64; 2] = [hmod, sc.0]
+        wb_fwd(port_wave_abi.WAVE_OP_LOADER_GET_PROC, 0u64, args) ?? 0u64
+    }
+
+    fn is_module_code_live(hmod: u64, fn_va: u64) -> bool {
+        if hmod == 0u64 || fn_va == 0u64 { return false }
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_LOADER_GET_MODULE)
+        req.subop = 5u64
+        req.a0 = fn_va
+        let rep = port_wave_abi.WaveHostRep.zero()
+        port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK
+            && rep.r0 == hmod
+            && wb_is_executable(fn_va)
+    }
+
+    fn etw_register_classic(_control_guid: win32_combase_core.Guid, _callback_va: u64) -> Option<u64> { .None }
+    fn etw_unregister_classic(_reg_handle: u64) {}
+    fn etw_get_trace_logger_handle(_buffer_va: u64) -> u64 { std.u64.MAX }
+    fn etw_get_trace_enable_level(_logger: u64) -> u8 { 0u8 }
+    fn etw_get_trace_enable_flags(_logger: u64) -> u32 { 0u32 }
+
+    fn etw_trace_message(
+        _logger: u64,
+        _flags: u32,
+        _msg_guid: win32_combase_core.Guid,
+        _msg_id: u16,
+        _payload: [u16],
+    ) {}
+
+    fn registered_message_filter(apt_id: u64) -> Option<u64> {
+        provide { WaveCombaseCHost(sh.share()) } {
+            sh.with { tbl =>
+                match tbl.claim<Vec<win32_combase_c.CombaseCState>>(SLOT_COMBASE_C, 0u64) {
+                    .Claimed { lease, value } => {
+                        let r: Option<u64> = if !value.is_empty() {
+                            let f = win32_combase_c.wait_registered_message_filter(value[0u64], apt_id)
+                            if f != 0u64 { .Some(f) } else { .None }
+                        } else {
+                            .None
+                        }
+                        tbl.release<Vec<win32_combase_c.CombaseCState>>(SLOT_COMBASE_C, move lease, move value)
+                        r
+                    }
+                    .Reentrant | .Contended | .Invalid => .None
+                }
+            }
+        }
+    }
+
+    fn modal_loop_enter(apt_id: u64, wake_mask: u32) -> win32_combase_core.HostI32U64Result {
+        provide { WaveCombaseCHost(sh.share()) } {
+            sh.with { tbl =>
+            match tbl.claim<Vec<win32_combase_c.CombaseCState>>(SLOT_COMBASE_C, 0u64) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_combase_c.CombaseCState.new()) }
+                    let r: win32_combase_core.HostI32U64Result = match win32_combase_c.wait_enter_send_receive(mut value[0u64], apt_id, wake_mask) {
+                        .Ok(token) => .Handled { hr: WB_S_OK, token }
+                        .Err(hr) => .Handled { hr, token: 0u64 }
+                    }
+                    tbl.release<Vec<win32_combase_c.CombaseCState>>(SLOT_COMBASE_C, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => .Unavailable
+            }
+        }
+        }
+    }
+
+    fn modal_loop_leave(token: u64) {
+        provide { WaveCombaseCHost(sh.share()) } {
+            sh.with { tbl =>
+                if tbl.claim<Vec<win32_combase_c.CombaseCState>>(SLOT_COMBASE_C, 0u64) is .Claimed { lease, value } {
+                    if !value.is_empty() {
+                        win32_combase_c.wait_leave_send_receive(mut value[0u64], token)
+                    }
+                    tbl.release<Vec<win32_combase_c.CombaseCState>>(SLOT_COMBASE_C, move lease, move value)
+                }
+            }
+        }
+    }
+
+    fn modal_loop_set_in_filter(_token: u64, _active: bool) {}
+    fn modal_loop_set_retry_timer(_token: u64, _wait_ms: u32) {}
+
+    fn peek_message(_token: u64, flags: u32) -> Option<win32_combase_core.WinMsg> {
+        let .Some(sc) = wb_scratch_alloc(64u64) else { return .None }
+        defer wb_scratch_free(sc)
+        let args: [u64; 5] = [sc.0, 0u64, 0u64, 0u64, flags.to_u64()]
+        if (wb_fwd(port_wave_abi.WAVE_OP_USER32_MSG_PUMP, 0u64, args) ?? 0u64) == 0u64 {
+            return .None
+        }
+        .Some(win32_combase_core.WinMsg {
+            hwnd: port_guest_mem.GuestMemSys.rd_u64(sc.0 + 0u64)
+            message: port_guest_mem.GuestMemSys.rd_u32(sc.0 + 8u64)
+            wparam: port_guest_mem.GuestMemSys.rd_u64(sc.0 + 16u64)
+            lparam: port_guest_mem.GuestMemSys.rd_u64(sc.0 + 24u64).cast_signed()
+            time: port_guest_mem.GuestMemSys.rd_u32(sc.0 + 32u64)
+            pt_x: port_guest_mem.GuestMemSys.rd_u32(sc.0 + 36u64).cast_signed()
+            pt_y: port_guest_mem.GuestMemSys.rd_u32(sc.0 + 40u64).cast_signed()
+        })
+    }
+
+    fn translate_dispatch_message(msg: win32_combase_core.WinMsg) {
+        let .Some(sc) = wb_scratch_alloc(64u64) else { return }
+        defer wb_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0 + 0u64, msg.hwnd)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 8u64, msg.message)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 12u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0 + 16u64, msg.wparam)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0 + 24u64, msg.lparam.cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 32u64, msg.time)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 36u64, msg.pt_x.cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 40u64, msg.pt_y.cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 44u64, 0u32)
+        let args: [u64; 1] = [sc.0]
+        let _ = wb_fwd(port_wave_abi.WAVE_OP_USER32_MSG_PUMP, 4u64, args)
+        let _ = wb_fwd(port_wave_abi.WAVE_OP_USER32_MSG_PUMP, 5u64, args)
+    }
+
+    fn post_quit_message(exit_code: i32) {
+        let args: [u64; 1] = [exit_code.cast_unsigned().to_u64()]
+        let _ = wb_fwd(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 6u64, args)
+    }
+
+    fn msg_wait_input(timeout_ms: u32, wake_mask: u32) -> u32 {
+        let args: [u64; 5] = [0u64, 0u64, timeout_ms.to_u64(), wake_mask.to_u64(), 0x04u64] // MWMO_INPUTAVAILABLE
+        wb_u32_lo(wb_fwd(port_wave_abi.WAVE_OP_USER32_MSG_PUMP, 7u64, args) ?? WB_WAIT_TIMEOUT.to_u64())
+    }
+
+    fn at_host_get_tid() -> u32 { 0u32 }
+
+    fn at_host_dispatch(
+        _op: win32_combase_core.AtHostRequestKind,
+        _pfn: u64,
+        _obj_va: u64,
+        _clsid: win32_combase_core.Guid,
+        _iid: win32_combase_core.Guid,
+        _f_lock: i32,
+    ) -> win32_combase_core.AtHostDispatchResult {
+        .Unavailable
+    }
+
+    fn resolve_external_symbol(dll: str, name: str) -> Option<u64> { wb_resolve_dll(dll, name) }
+    fn call_external_symbol(dll: str, name: str, args: [u64]) -> Option<u64> { wb_dispatch_dll(dll, name, args) }
+}
