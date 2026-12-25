@@ -706,6 +706,121 @@ pub fn reg_delete_key_ex_w(
     reg_delete_key_ex_impl(mut state, hkey, lp_sub_key, sam_desired, reserved, true)
 }
 
+priv fn retire_key_subtree(mut hive: Hive, root_id: u32) {
+    let stack: Vec<u32> = Vec.new()
+    stack.push(root_id)
+    while stack.try_pop() is .Some(nid) {
+        let .Some(entry) = hive.nodes.get_view(nid.to_u64()) else { continue }
+        for cid in entry.children.values_view() {
+            stack.push(cid)
+        }
+        let old_gen = entry.generation
+        let can_recycle = old_gen < std.u32.MAX
+        let next_gen = if can_recycle { old_gen + 1 } else { std.u32.MAX }
+        let _ = (try hive.nodes.replace(nid.to_u64(), make_dead_node(next_gen))).is_ok()
+        if can_recycle {
+            hive.free_nodes.push(nid)
+        }
+    }
+}
+
+/// Recursively delete a key's subkeys and values relative to `base`.
+///
+/// - When `sub_path` is empty (`NULL` or `""` in `RegDeleteTree*`), deletes all
+///   descendant subkeys and values of `base` while leaving `base` itself alive
+///   (and rejects predefined root keys with `HiveError.AccessDenied`).
+/// - When `sub_path` is non-empty, resolves `sub_path` using `base_wow32`,
+///   detaches the target key from its parent, and retires the target plus all
+///   descendants (bumping node generations so open handles observe
+///   `ERROR_KEY_DELETED`).
+pub fn Hive.delete_subkey_tree(
+    mut hive: Hive,
+    base: NodeRef,
+    base_wow32: bool,
+    sub_path: str,
+) fails { HiveError } {
+    if sub_path.is_empty() {
+        if !hive.is_node_live(base) {
+            fail .KeyDeleted
+        }
+        let child_ids: Vec<u32> = match hive.nodes.get_view(base.id.to_u64()) {
+            .Some(entry) => {
+                if !entry.alive { fail .KeyDeleted }
+                if entry.is_root { fail .AccessDenied }
+                let ids: Vec<u32> = Vec.with_capacity(entry.children.len())
+                for cid in entry.children.values_view() {
+                    ids.push(cid)
+                }
+                move ids
+            }
+            .None => fail .KeyDeleted
+        }
+        let idx = base.id.to_u64()
+        hive.nodes[idx].children = Map.new()
+        hive.nodes[idx].values = Map.new()
+        for cid in move child_ids {
+            retire_key_subtree(mut hive, cid)
+        }
+        return
+    }
+    let outcome = hive.open_subkey(base, base_wow32, sub_path, 0)?
+    let target_id = outcome.node.id
+    let (parent_id, lower_key) = match hive.nodes.get_view(target_id.to_u64()) {
+        .Some(entry) => {
+            if entry.is_root { fail .AccessDenied }
+            (entry.parent, entry.name_lower.clone())
+        }
+        .None => fail .NotFound
+    }
+    let _ = hive.nodes[parent_id.to_u64()].children.remove(lower_key)
+    retire_key_subtree(mut hive, target_id)
+}
+
+priv fn reg_delete_tree_impl(
+    mut state: RegistryState,
+    hkey: u64,
+    lp_sub_key: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let resolved = match resolve_hkey(state, hkey) {
+        .Ok(r) => r
+        .Err(code) => return code
+    }
+    if !has_delete_tree_access(resolved.access) {
+        return ERROR_ACCESS_DENIED
+    }
+    let sub_key = match read_guest_reg_str(lp_sub_key, MAX_PATH_SCAN_LEN, wide) {
+        .Ok(s) => s
+        .Err(code) => return code
+    }
+    match (try state.hive.delete_subkey_tree(resolved.node, resolved.wow32, sub_key)) {
+        .Ok(_) => ERROR_SUCCESS
+        .Err(err) => err.win32_code()
+    }
+}
+
+/// Win32 `RegDeleteTreeA` (`winreg.h`). Exposed directly for callers that own a
+/// `RegistryState`; `advapi32.dll` export dispatch for `RegDeleteTreeA` stays in
+/// `win32_advapi32_a` (matching `RegDeleteKeyExA` and `RegQueryInfoKeyA`).
+pub fn reg_delete_tree_a(
+    mut state: RegistryState,
+    hkey: u64,
+    lp_sub_key: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    reg_delete_tree_impl(mut state, hkey, lp_sub_key, false)
+}
+
+/// Win32 `RegDeleteTreeW` (`winreg.h`). Recursively removes the named subkey
+/// and its descendants, or clears all subkeys and values of a non-root `hkey`
+/// when `lp_sub_key` is `NULL` or `""`. Never modifies `LastError`.
+pub fn reg_delete_tree_w(
+    mut state: RegistryState,
+    hkey: u64,
+    lp_sub_key: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    reg_delete_tree_impl(mut state, hkey, lp_sub_key, true)
+}
+
 // ---------------------------------------------------------------------------
 // Enumeration and key metadata
 // ---------------------------------------------------------------------------

@@ -2,9 +2,9 @@
 /// for `win32_registry`.
 ///
 /// # Scope & DLL non-overlap
-/// Registers strictly the 21 `Reg*` exports on `advapi32.dll` (which also serves
+/// Registers strictly the 22 `Reg*` exports on `advapi32.dll` (which also serves
 /// `api-ms-win-core-registry-*` via `win32_abi_core.DllRegistry`'s canonical API
-/// set mapping) and the 19 `Reg*` exports published by Windows on `kernelbase.dll`
+/// set mapping) and the 20 `Reg*` exports published by Windows on `kernelbase.dll`
 /// (excluding `RegDeleteKeyA` and `RegDeleteKeyW`, which live only on `advapi32.dll`).
 /// Never registers non-`Reg*` symbols and never touches `kernel32.dll` or `ntdll.dll`.
 ///
@@ -15,17 +15,17 @@
 /// matching `x86_interp.InterpStop.HostCall` and `win32_ntdll.Win64Args`).
 namespace win32_registry
 
-/// Primary DLL module name owning all 21 `Reg*` exports (and `api-ms-win-core-registry-*`).
+/// Primary DLL module name owning all 22 `Reg*` exports (and `api-ms-win-core-registry-*`).
 pub const ADVAPI32_DLL: str = "advapi32.dll"
-/// Secondary DLL module name owning the 19 `Reg*` exports exposed by `kernelbase.dll`.
+/// Secondary DLL module name owning the 20 `Reg*` exports exposed by `kernelbase.dll`.
 pub const KERNELBASE_DLL: str = "kernelbase.dll"
 
 /// Total number of distinct `Reg*` exports implemented by this package.
-pub const REGISTRY_EXPORT_COUNT: u64 = 21
+pub const REGISTRY_EXPORT_COUNT: u64 = 22
 /// Number of `Reg*` exports registered on `advapi32.dll`.
-pub const ADVAPI32_EXPORT_COUNT: u64 = 21
+pub const ADVAPI32_EXPORT_COUNT: u64 = 22
 /// Number of `Reg*` exports registered on `kernelbase.dll`.
-pub const KERNELBASE_EXPORT_COUNT: u64 = 19
+pub const KERNELBASE_EXPORT_COUNT: u64 = 20
 
 /// Offset from `RSP` to the 5th Win64 argument (`k = 0`) at `InterpStop.HostCall`.
 pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20
@@ -41,7 +41,7 @@ pub const DISPATCH_STRIDE: u64 = 16
 pub const DISPATCH_END: u64 = DISPATCH_BASE + (REGISTRY_EXPORT_COUNT * DISPATCH_STRIDE)
 
 /// Exact Win32 export names in canonical dispatch order (`0..REGISTRY_EXPORT_COUNT`).
-pub const REGISTRY_EXPORT_NAMES: [str; 21] = [
+pub const REGISTRY_EXPORT_NAMES: [str; 22] = [
     "RegOpenKeyExA"
     "RegOpenKeyExW"
     "RegCreateKeyExA"
@@ -63,6 +63,7 @@ pub const REGISTRY_EXPORT_NAMES: [str; 21] = [
     "RegEnumValueA"
     "RegEnumValueW"
     "RegQueryInfoKeyW"
+    "RegDeleteTreeW"
 ]
 
 /// Typed identifier for each `Reg*` export implemented by `win32_registry`.
@@ -89,6 +90,7 @@ pub enum Export {
     RegEnumValueA
     RegEnumValueW
     RegQueryInfoKeyW
+    RegDeleteTreeW
 }
 
 /// Errors returned by `register_exports_at` when a caller-supplied range is invalid.
@@ -126,6 +128,7 @@ pub fn Export.index(export: Export) -> u64 {
         .RegEnumValueA => 18
         .RegEnumValueW => 19
         .RegQueryInfoKeyW => 20
+        .RegDeleteTreeW => 21
     }
 }
 
@@ -153,6 +156,7 @@ pub fn Export.from_index(idx: u64) -> Option<Export> {
         18 => .Some(.RegEnumValueA)
         19 => .Some(.RegEnumValueW)
         20 => .Some(.RegQueryInfoKeyW)
+        21 => .Some(.RegDeleteTreeW)
         _ => .None
     }
 }
@@ -186,6 +190,7 @@ pub fn Export.from_name(name: str) -> Option<Export> {
         "RegEnumValueA" => .Some(.RegEnumValueA)
         "RegEnumValueW" => .Some(.RegEnumValueW)
         "RegQueryInfoKeyW" => .Some(.RegQueryInfoKeyW)
+        "RegDeleteTreeW" => .Some(.RegDeleteTreeW)
         _ => .None
     }
 }
@@ -228,13 +233,13 @@ priv fn register_with_base(mut reg: win32_abi_core.DllRegistry, base: u64, strid
     }
 }
 
-/// Register all 21 `Reg*` exports on `advapi32.dll` and the 19 `kernelbase.dll`
+/// Register all 22 `Reg*` exports on `advapi32.dll` and the 20 `kernelbase.dll`
 /// exports in `reg` using their default tagged `FnPtr` tokens (`Export.id`).
 pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
     register_with_base(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)
 }
 
-/// Register all 21 `Reg*` exports on `advapi32.dll` (and the 19 `kernelbase.dll`
+/// Register all 22 `Reg*` exports on `advapi32.dll` (and the 20 `kernelbase.dll`
 /// exports) at `base + i * stride` for `i` in `0..REGISTRY_EXPORT_COUNT`.
 /// Validates the entire range before mutating `reg`.
 pub fn register_exports_at(
@@ -378,6 +383,7 @@ pub fn dispatch_registry_export(
             args.arg(4), args.arg(5), args.arg(6), args.arg(7),
             args.arg(8), args.arg(9), args.arg(10), args.arg(11),
         )
+        .RegDeleteTreeW => reg_delete_tree_w(mut state, args.arg(0), args.arg(1))
     }
     status.to_u64()
 }

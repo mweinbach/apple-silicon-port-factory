@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room unit tests for `RtlCreateHeap` `RTL_HEAP_PARAMETERS` validation
+/// (including unaligned `+1` buffers and stack arguments) and recursive
+/// `RtlIsCriticalSectionLockedByThread` ownership checks.
+namespace win32_ntdll
+
+test "RtlCreateHeap validates unaligned RTL_HEAP_PARAMETERS and caller Lock" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Fs.Empty,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+        LoaderHooks.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        x86_eh.ChainHooks.Default,
+    } {
+        let saved_err = win32_rt_base.tls_get_last_error()
+        defer win32_rt_base.tls_set_last_error(saved_err)
+
+        let state = NtdllState.with_drive_c("/tmp")?
+        defer state.destroy()
+        let ps = port_guest_mem.page_size()
+        let page_len = if ps == 0 { 4096u64 } else { ps }
+        let page = port_guest_mem.vm_alloc(0u64, page_len, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, page_len)).is_ok() }
+
+        // Place RTL_HEAP_PARAMETERS (96 bytes) at an odd +1 guest address.
+        let params_va = page + 1u64
+        let _ = guest_write_u32(params_va, 96u32)
+
+        // Unsupported caller-supplied CommitRoutine at offset +0x48 (page[73]).
+        let _ = guest_write_u8(page + 73u64, 1u8)
+        assert rtl_create_heap(mut state, 0u32, 0u64, 0u64, 0u64, 0u64, params_va) == 0u64
+        assert win32_rt_base.tls_get_last_error() == ERROR_NOT_SUPPORTED
+        let _ = guest_write_u8(page + 73u64, 0u8)
+
+        // Valid unaligned RTL_HEAP_PARAMETERS via direct call and odd +1 Win64 stack frame.
+        let rsp = page + 0x201u64
+        let _ = guest_write_u64(rsp + 0x20u64, 0u64)
+        let _ = guest_write_u64(rsp + 0x28u64, params_va)
+        let out = dispatch_ntdll(mut state, "RtlCreateHeap", Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, rsp))
+        let h = out.to_rax() ?? 0u64
+        assert h != 0u64 && h != state.process_heap_handle()
+        let blk = rtl_allocate_heap(mut state, h, 0u32, 33u64)
+        assert blk != 0u64
+        assert rtl_free_heap(mut state, h, 0u32, blk) == 1u8
+        assert rtl_destroy_heap(mut state, h) == 0u64
+
+        // Wrong Length values fail with ERROR_INVALID_PARAMETER.
+        for bad_len in [0u32, 48u32, 92u32, 95u32, 97u32, 128u32] {
+            let _ = guest_write_u32(params_va, bad_len)
+            assert rtl_create_heap(mut state, 0u32, 0u64, 0u64, 0u64, 0u64, params_va) == 0u64
+            assert win32_rt_base.tls_get_last_error() == ERROR_INVALID_PARAMETER
+        }
+        let _ = guest_write_u32(params_va, 96u32)
+
+        // InitialCommit > InitialReserve (when InitialReserve != 0) fails.
+        let _ = guest_write_u64(params_va + 0x38u64, 0x2000u64)
+        let _ = guest_write_u64(params_va + 0x40u64, 0x1000u64)
+        assert rtl_create_heap(mut state, 0u32, 0u64, 0u64, 0u64, 0u64, params_va) == 0u64
+        assert win32_rt_base.tls_get_last_error() == ERROR_INVALID_PARAMETER
+        let _ = guest_write_u64(params_va + 0x38u64, 0u64)
+        let _ = guest_write_u64(params_va + 0x40u64, 0u64)
+
+        // Non-zero Reserved[0] / Reserved[1] fail with ERROR_INVALID_PARAMETER.
+        let _ = guest_write_u64(params_va + 0x50u64, 1u64)
+        assert rtl_create_heap(mut state, 0u32, 0u64, 0u64, 0u64, 0u64, params_va) == 0u64
+        assert win32_rt_base.tls_get_last_error() == ERROR_INVALID_PARAMETER
+        let _ = guest_write_u64(params_va + 0x50u64, 0u64)
+        let _ = guest_write_u64(params_va + 0x58u64, 1u64)
+        assert rtl_create_heap(mut state, 0u32, 0u64, 0u64, 0u64, 0u64, params_va) == 0u64
+        assert win32_rt_base.tls_get_last_error() == ERROR_INVALID_PARAMETER
+        let _ = guest_write_u64(params_va + 0x58u64, 0u64)
+
+        // Low/wrapping Parameters pointers fail cleanly without reading unmapped low memory.
+        for bad_va in [4u64, 0xFFFFu64, std.u64.MAX - 16u64] {
+            assert rtl_create_heap(mut state, 0u32, 0u64, 0u64, 0u64, 0u64, bad_va) == 0u64
+            assert win32_rt_base.tls_get_last_error() == ERROR_INVALID_PARAMETER
+        }
+
+        // Caller-supplied Lock pointer fails with ERROR_NOT_SUPPORTED.
+        assert rtl_create_heap(mut state, 0u32, 0u64, 0u64, 0u64, page + 0x100u64, 0u64) == 0u64
+        assert win32_rt_base.tls_get_last_error() == ERROR_NOT_SUPPORTED
+    }
+}
+
+test "RtlIsCriticalSectionLockedByThread tracks recursive acquisition" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ps = port_guest_mem.page_size()
+        let page_len = if ps == 0 { 4096u64 } else { ps }
+        let page = port_guest_mem.vm_alloc(0u64, page_len, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, page_len)).is_ok() }
+
+        let cs_va = page + 0x100u64
+        assert rtl_initialize_critical_section(cs_va) == STATUS_SUCCESS
+        assert rtl_is_critical_section_locked_by_thread(cs_va) == 0u32
+        assert rtl_enter_critical_section(cs_va) == STATUS_SUCCESS
+        assert rtl_enter_critical_section(cs_va) == STATUS_SUCCESS
+        assert rtl_leave_critical_section(cs_va) == STATUS_SUCCESS
+        assert rtl_is_critical_section_locked_by_thread(cs_va) == 1u32
+        assert rtl_leave_critical_section(cs_va) == STATUS_SUCCESS
+        assert rtl_is_critical_section_locked_by_thread(cs_va) == 0u32
+        assert rtl_delete_critical_section(cs_va) == STATUS_SUCCESS
+    }
+}

@@ -128,6 +128,15 @@ pub fn register_exports_at(
     for i in 0..EXPORT_COUNT {
         let id = low_u32(i)
         if export_entry(id) is .Some(entry) {
+            // `RegDeleteTreeW` is served by `win32_registry` against the live
+            // `RegistryState`. Keep boot slot 130 reserved so dense export IDs
+            // never shift, and never overwrite an already-registered concrete
+            // `FnPtr` if `win32_registry` was registered first.
+            if entry.dll == DLL_ADVAPI32 && entry.symbol == "RegDeleteTreeW" {
+                if (try reg.resolve_name(entry.dll, entry.symbol)) is .Ok(.FnPtr(_)) {
+                    continue
+                }
+            }
             let fn_va = base_va + (i * stride)
             reg.register_export(entry.dll, .Name(entry.symbol), .FnPtr(fn_va))
             if ordinal_for_id(id) is .Some(ord) {

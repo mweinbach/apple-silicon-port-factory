@@ -54,21 +54,78 @@ pub fn HeapTable.destroy(mut t: HeapTable) needs { port_guest_mem.GuestMemSys } 
     }
 }
 
+/// Win64 `RTL_HEAP_PARAMETERS` structure layout (`ntifs.h`, 96 bytes).
+priv const RTL_HEAP_PARAMS_SIZE: u64 = 96u64
+priv const RTL_HEAP_PARAMS_OFF_INITIAL_COMMIT: u64 = 0x38u64
+priv const RTL_HEAP_PARAMS_OFF_INITIAL_RESERVE: u64 = 0x40u64
+priv const RTL_HEAP_PARAMS_OFF_COMMIT_ROUTINE: u64 = 0x48u64
+priv const RTL_HEAP_PARAMS_OFF_RESERVED_0: u64 = 0x50u64
+priv const RTL_HEAP_PARAMS_OFF_RESERVED_1: u64 = 0x58u64
+priv const RTL_HEAP_MIN_USER_VA: u64 = 0x10000u64
+
+/// Validate an optional (possibly unaligned) Win64 `RTL_HEAP_PARAMETERS` block.
+/// Returns `.None` when valid (or null), or `.Some(win32_error)` on rejection.
+priv fn validate_rtl_heap_parameters(params_va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if params_va == 0u64 {
+        return .None
+    }
+    if params_va < RTL_HEAP_MIN_USER_VA || checked_add64(params_va, RTL_HEAP_PARAMS_SIZE).is_none() {
+        return .Some(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(length) = guest_read_u32(params_va) else {
+        return .Some(ERROR_INVALID_PARAMETER)
+    }
+    if length != RTL_HEAP_PARAMS_SIZE.to_u32() {
+        return .Some(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(init_commit) = guest_read_u64(params_va + RTL_HEAP_PARAMS_OFF_INITIAL_COMMIT) else {
+        return .Some(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(init_reserve) = guest_read_u64(params_va + RTL_HEAP_PARAMS_OFF_INITIAL_RESERVE) else {
+        return .Some(ERROR_INVALID_PARAMETER)
+    }
+    if init_reserve != 0u64 && init_commit > init_reserve {
+        return .Some(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(commit_routine) = guest_read_u64(params_va + RTL_HEAP_PARAMS_OFF_COMMIT_ROUTINE) else {
+        return .Some(ERROR_INVALID_PARAMETER)
+    }
+    if commit_routine != 0u64 {
+        return .Some(ERROR_NOT_SUPPORTED)
+    }
+    let .Some(res0) = guest_read_u64(params_va + RTL_HEAP_PARAMS_OFF_RESERVED_0) else {
+        return .Some(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(res1) = guest_read_u64(params_va + RTL_HEAP_PARAMS_OFF_RESERVED_1) else {
+        return .Some(ERROR_INVALID_PARAMETER)
+    }
+    if res0 != 0u64 || res1 != 0u64 {
+        return .Some(ERROR_INVALID_PARAMETER)
+    }
+    .None
+}
+
 /// `RtlCreateHeap(Flags, HeapBase, ReserveSize, CommitSize, Lock, Parameters)`.
 /// Returns the new heap handle on success, or `0` on failure.
-/// Rejects `HEAP_CREATE_ENABLE_EXECUTE` (enforcing W^X) and non-zero caller-supplied
-/// `HeapBase` (unsupported fixed-buffer heaps).
+/// Rejects `HEAP_CREATE_ENABLE_EXECUTE` (enforcing W^X), non-zero caller-supplied
+/// `HeapBase` or `Lock`, and invalid or unsupported `RTL_HEAP_PARAMETERS` (reads
+/// `Parameters` unaligned-safely; requires `Length == 96`, `CommitRoutine == 0`,
+/// `Reserved == [0, 0]`, and `InitialCommit <= InitialReserve` when bounded).
 pub fn rtl_create_heap(
     mut state: NtdllState,
     flags: u32,
     heap_base: u64,
     reserve_size: u64,
     commit_size: u64,
-    _lock_va: u64,
-    _params_va: u64,
+    lock_va: u64,
+    params_va: u64,
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
-    if heap_base != 0 {
+    if heap_base != 0 || lock_va != 0 {
         win32_rt_base.tls_set_last_error(ERROR_NOT_SUPPORTED)
+        return 0
+    }
+    if validate_rtl_heap_parameters(params_va) is .Some(err) {
+        win32_rt_base.tls_set_last_error(err)
         return 0
     }
     let heap = try {

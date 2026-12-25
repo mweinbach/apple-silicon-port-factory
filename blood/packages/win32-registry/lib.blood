@@ -109,6 +109,16 @@ pub const KEY_WRITE: u32 = 0x0002_0006
 pub const KEY_EXECUTE: u32 = 0x0002_0019
 pub const KEY_ALL_ACCESS: u32 = 0x000F_003F
 
+priv const REG_DELETE_ACCESS: u32 = 0x0001_0000
+priv const REG_MAXIMUM_ALLOWED: u32 = 0x0200_0000
+priv const REG_GENERIC_ALL: u32 = 0x1000_0000
+priv const REG_DELETE_TREE_REQUIRED: u32 = REG_DELETE_ACCESS | KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE
+
+priv fn has_delete_tree_access(access: u32) -> bool {
+    (access & (REG_GENERIC_ALL | REG_MAXIMUM_ALLOWED)) != 0
+        || (access & REG_DELETE_TREE_REQUIRED) == REG_DELETE_TREE_REQUIRED
+}
+
 // ---------------------------------------------------------------------------
 // `RegGetValue` restriction and behavior flags (`winreg.h`)
 // ---------------------------------------------------------------------------
@@ -362,6 +372,7 @@ pub fn RegistryState.destroy(mut state: RegistryState) {
 priv struct ResolvedKey {
     node: NodeRef
     wow32: bool
+    access: u32
 }
 
 priv fn resolve_hkey(state: RegistryState, hkey: u64) -> Result<ResolvedKey, u32> {
@@ -369,7 +380,7 @@ priv fn resolve_hkey(state: RegistryState, hkey: u64) -> Result<ResolvedKey, u32
         return .Err(ERROR_INVALID_HANDLE)
     }
     if RootKey.from_hkey(hkey) is .Some(root) {
-        return .Ok(ResolvedKey { node: state.hive.root_ref(root), wow32: false })
+        return .Ok(ResolvedKey { node: state.hive.root_ref(root), wow32: false, access: KEY_ALL_ACCESS })
     }
     let .Some(raw) = decode_hkey(hkey) else {
         return .Err(ERROR_INVALID_HANDLE)
@@ -380,7 +391,7 @@ priv fn resolve_hkey(state: RegistryState, hkey: u64) -> Result<ResolvedKey, u32
     if !state.hive.is_node_live(open.node) {
         return .Err(ERROR_KEY_DELETED)
     }
-    .Ok(ResolvedKey { node: open.node, wow32: open.wow32 })
+    .Ok(ResolvedKey { node: open.node, wow32: open.wow32, access: open.access })
 }
 
 priv fn alloc_hkey(mut state: RegistryState, open: OpenKey) -> Result<u64, u32> {

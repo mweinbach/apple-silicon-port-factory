@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room unit tests for `Hive.delete_subkey_tree`, `RegDeleteTreeW`,
+/// `RegDeleteTreeA`, and `Export.RegDeleteTreeW` dispatch/registration.
+namespace win32_registry
+
+priv fn dt_alloc() -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let ps = port_guest_mem.page_size()
+    let page = if ps == 0 { 4096u64 } else { ps }
+    let len = page * 2u64
+    let base = port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false)?
+    (base, len)
+}
+
+priv fn dt_put_w(addr: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let units = win32_rt_base.utf16_code_unit_len(text)
+    let _ = (try win32_rt_base.write_wstr_u16(addr, units + 1u64, text)).is_ok()
+}
+
+priv fn dt_put_a(addr: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try win32_rt_base.write_cstr_u8(addr, text.len() + 1u64, text)).is_ok()
+}
+
+priv fn dt_create(
+    mut state: RegistryState,
+    hkey: u64,
+    sub: str,
+    sam: u32,
+    p_sub: u64,
+    p_hk: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    dt_put_w(p_sub, sub)
+    let rc = reg_create_key_ex_w(mut state, hkey, p_sub, 0u32, 0u64, REG_OPTION_VOLATILE, sam, 0u64, p_hk, 0u64)
+    assert rc == ERROR_SUCCESS
+    port_guest_mem.GuestMemSys.rd_u64(p_hk)
+}
+
+priv fn dt_set_dw(
+    mut state: RegistryState,
+    hkey: u64,
+    name: str,
+    val: u32,
+    p_name: u64,
+    p_val: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    dt_put_w(p_name, name)
+    port_guest_mem.GuestMemSys.wr_u32(p_val, val)
+    assert reg_set_value_ex_w(mut state, hkey, p_name, 0u32, REG_DWORD, p_val, 4u32) == ERROR_SUCCESS
+}
+
+test "RegDeleteTreeW recursive deletion, stale handles, empty/NULL subkey, and LastError" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved_err = win32_rt_base.tls_get_last_error()
+        defer win32_rt_base.tls_set_last_error(saved_err)
+        let sentinel: u32 = 0x0012_3456u32
+        win32_rt_base.tls_set_last_error(sentinel)
+
+        let (buf, len) = dt_alloc()?
+        defer { let _ = (try port_guest_mem.vm_free(buf, len)).is_ok() }
+        let p_sub = buf + 1u64
+        let p_name = buf + 257u64
+        let p_hk = buf + 513u64
+        let p_val = buf + 529u64
+        let p_sub_cnt = buf + 537u64
+        let p_val_cnt = buf + 545u64
+        let p_cb = buf + 553u64
+
+        let state = RegistryState.new()
+        let hk_root = dt_create(mut state, HKEY_CURRENT_USER, "Software\\ProbeTree", KEY_ALL_ACCESS, p_sub, p_hk)
+        let hk_mid = dt_create(mut state, hk_root, "Mid", KEY_ALL_ACCESS, p_sub, p_hk)
+        let hk_leaf = dt_create(mut state, hk_mid, "Leaf", KEY_ALL_ACCESS, p_sub, p_hk)
+        let hk_sib = dt_create(mut state, hk_root, "Sibling", KEY_ALL_ACCESS, p_sub, p_hk)
+        dt_set_dw(mut state, hk_root, "RootVal", 1u32, p_name, p_val)
+        dt_set_dw(mut state, hk_mid, "MidVal", 2u32, p_name, p_val)
+        dt_set_dw(mut state, hk_leaf, "LeafVal", 3u32, p_name, p_val)
+        dt_set_dw(mut state, hk_sib, "SibVal", 4u32, p_name, p_val)
+
+        // Delete named subtree case-insensitively with a trailing backslash on an odd +1 buffer.
+        dt_put_w(p_sub, "software\\probetree\\mid\\")
+        assert reg_delete_tree_w(mut state, 0xFFFF_FFFF_8000_0001u64, p_sub) == ERROR_SUCCESS
+        // Open handles to deleted key and grandchild report ERROR_KEY_DELETED; close still succeeds.
+        assert reg_query_value_ex_w(state, hk_mid, 0u64, 0u64, 0u64, 0u64, p_cb) == ERROR_KEY_DELETED
+        assert reg_query_value_ex_w(state, hk_leaf, 0u64, 0u64, 0u64, 0u64, p_cb) == ERROR_KEY_DELETED
+        assert reg_delete_tree_w(mut state, hk_mid, 0u64) == ERROR_KEY_DELETED
+        assert reg_close_key(mut state, hk_mid) == ERROR_SUCCESS
+        assert reg_close_key(mut state, hk_leaf) == ERROR_SUCCESS
+        // Sibling and root remain intact.
+        dt_put_w(p_sub, "Software\\ProbeTree\\Mid")
+        assert reg_delete_tree_w(mut state, HKEY_CURRENT_USER, p_sub) == ERROR_FILE_NOT_FOUND
+        dt_put_w(p_sub, "Software\\ProbeTree\\Sibling")
+        assert reg_open_key_ex_w(mut state, HKEY_CURRENT_USER, p_sub, 0u32, KEY_READ, p_hk) == ERROR_SUCCESS
+        assert reg_close_key(mut state, port_guest_mem.GuestMemSys.rd_u64(p_hk)) == ERROR_SUCCESS
+
+        // NULL subkey on a non-root handle clears all children and values while keeping hkey alive.
+        assert reg_delete_tree_w(mut state, hk_root, 0u64) == ERROR_SUCCESS
+        assert reg_query_value_ex_w(state, hk_sib, 0u64, 0u64, 0u64, 0u64, p_cb) == ERROR_KEY_DELETED
+        assert reg_close_key(mut state, hk_sib) == ERROR_SUCCESS
+        assert reg_query_info_key_w(
+            state, hk_root, 0u64, 0u64, 0u64, p_sub_cnt, 0u64, 0u64, p_val_cnt, 0u64, 0u64, 0u64, 0u64,
+        ) == ERROR_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(p_sub_cnt) == 0u32
+        assert port_guest_mem.GuestMemSys.rd_u32(p_val_cnt) == 0u32
+        // Empty string on an already-empty non-root key returns ERROR_SUCCESS and keeps it writable.
+        dt_put_w(p_sub, "")
+        assert reg_delete_tree_w(mut state, hk_root, p_sub) == ERROR_SUCCESS
+        dt_set_dw(mut state, hk_root, "After", 9u32, p_name, p_val)
+        let hk_again = dt_create(mut state, hk_root, "Again", KEY_ALL_ACCESS, p_sub, p_hk)
+        assert reg_close_key(mut state, hk_again) == ERROR_SUCCESS
+        assert reg_delete_tree_w(mut state, hk_root, p_sub) == ERROR_SUCCESS
+        assert reg_close_key(mut state, hk_root) == ERROR_SUCCESS
+
+        // Delete the now-empty ProbeTree itself via dispatch_registry and dispatch_registry_id.
+        dt_put_w(p_sub, "Software\\ProbeTree")
+        assert dispatch_registry(mut state, "RegDeleteTreeW", HKEY_CURRENT_USER, p_sub, 0u64, 0u64, 0u64)
+            == .Some(ERROR_SUCCESS.to_u64())
+        assert dispatch_registry_id(mut state, Export.RegDeleteTreeW.id(), HKEY_CURRENT_USER, p_sub, 0u64, 0u64, 0u64)
+            == .Some(ERROR_FILE_NOT_FOUND.to_u64())
+
+        // Predefined root handles refuse NULL / "" without erasing baseline keys.
+        assert reg_delete_tree_w(mut state, HKEY_CURRENT_USER, 0u64) == ERROR_ACCESS_DENIED
+        dt_put_w(p_sub, "")
+        assert reg_delete_tree_w(mut state, HKEY_LOCAL_MACHINE, p_sub) == ERROR_ACCESS_DENIED
+        assert reg_delete_tree_w(mut state, 0xFFFF_FFFF_8000_0001u64, 0u64) == ERROR_ACCESS_DENIED
+        dt_put_w(p_sub, "Software")
+        assert reg_open_key_ex_w(mut state, HKEY_CURRENT_USER, p_sub, 0u32, KEY_READ, p_hk) == ERROR_SUCCESS
+        let hk_sw = port_guest_mem.GuestMemSys.rd_u64(p_hk)
+        assert reg_close_key(mut state, hk_sw) == ERROR_SUCCESS
+
+        // Invalid path syntax and invalid/closed/foreign/destroyed handles.
+        dt_put_w(p_sub, "\\Leading")
+        assert reg_delete_tree_w(mut state, HKEY_CURRENT_USER, p_sub) == ERROR_INVALID_NAME
+        dt_put_w(p_sub, "A\\\\B")
+        assert reg_delete_tree_w(mut state, HKEY_CURRENT_USER, p_sub) == ERROR_INVALID_NAME
+        assert reg_delete_tree_w(mut state, 0u64, 0u64) == ERROR_INVALID_HANDLE
+        assert reg_delete_tree_w(mut state, 0xDEADu64, 0u64) == ERROR_INVALID_HANDLE
+        assert reg_delete_tree_w(mut state, 0x5700_0000_0000_0004u64, 0u64) == ERROR_INVALID_HANDLE
+        assert reg_delete_tree_w(mut state, HKEY_PERFORMANCE_DATA, 0u64) == ERROR_INVALID_HANDLE
+        assert reg_delete_tree_w(mut state, hk_root, 0u64) == ERROR_INVALID_HANDLE
+
+        // ANSI helper deletes subtree on an odd +1 buffer.
+        let hk_a = dt_create(mut state, HKEY_CURRENT_USER, "Software\\AnsiTree\\Sub", KEY_ALL_ACCESS, p_sub, p_hk)
+        assert reg_close_key(mut state, hk_a) == ERROR_SUCCESS
+        dt_put_a(p_sub, "Software\\AnsiTree")
+        assert reg_delete_tree_a(mut state, HKEY_CURRENT_USER, p_sub) == ERROR_SUCCESS
+        assert reg_delete_tree_a(mut state, HKEY_CURRENT_USER, p_sub) == ERROR_FILE_NOT_FOUND
+
+        // LastError is never touched on success or error paths.
+        assert win32_rt_base.tls_get_last_error() == sentinel
+
+        state.destroy()
+        assert reg_delete_tree_w(mut state, HKEY_CURRENT_USER, p_sub) == ERROR_INVALID_HANDLE
+    }
+}
+
+test "RegDeleteTreeW access rights, WOW64 isolation, and export registration" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (buf, len) = dt_alloc()?
+        defer { let _ = (try port_guest_mem.vm_free(buf, len)).is_ok() }
+        let p_sub = buf + 1u64
+        let p_hk = buf + 257u64
+        let state = RegistryState.empty()
+
+        let hk_c = dt_create(mut state, HKEY_CURRENT_USER, "Software\\Acl\\Child", KEY_ALL_ACCESS, p_sub, p_hk)
+        assert reg_close_key(mut state, hk_c) == ERROR_SUCCESS
+        dt_put_w(p_sub, "Software\\Acl")
+        let hk_ro = 0u64
+        for bad_sam in [0u32, KEY_READ, KEY_WRITE, REG_DELETE_ACCESS] {
+            assert reg_open_key_ex_w(mut state, HKEY_CURRENT_USER, p_sub, 0u32, bad_sam, p_hk) == ERROR_SUCCESS
+            hk_ro = port_guest_mem.GuestMemSys.rd_u64(p_hk)
+            assert reg_delete_tree_w(mut state, hk_ro, 0u64) == ERROR_ACCESS_DENIED
+            assert reg_close_key(mut state, hk_ro) == ERROR_SUCCESS
+        }
+        // Child must still exist after rejected delete attempts.
+        dt_put_w(p_sub, "Software\\Acl\\Child")
+        assert reg_open_key_ex_w(mut state, HKEY_CURRENT_USER, p_sub, 0u32, KEY_READ, p_hk) == ERROR_SUCCESS
+        assert reg_close_key(mut state, port_guest_mem.GuestMemSys.rd_u64(p_hk)) == ERROR_SUCCESS
+
+        // Minimum documented rights (DELETE | KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE) succeed.
+        dt_put_w(p_sub, "Software\\Acl")
+        assert reg_open_key_ex_w(mut state, HKEY_CURRENT_USER, p_sub, 0u32, REG_DELETE_TREE_REQUIRED, p_hk) == ERROR_SUCCESS
+        let hk_del = port_guest_mem.GuestMemSys.rd_u64(p_hk)
+        assert reg_delete_tree_w(mut state, hk_del, 0u64) == ERROR_SUCCESS
+        assert reg_close_key(mut state, hk_del) == ERROR_SUCCESS
+
+        // WOW64 32-bit view deletes only WOW6432Node copy.
+        let hk_64 = dt_create(mut state, HKEY_LOCAL_MACHINE, "SOFTWARE\\Dual\\Sub", KEY_ALL_ACCESS | KEY_WOW64_64KEY, p_sub, p_hk)
+        let hk_32 = dt_create(mut state, HKEY_LOCAL_MACHINE, "SOFTWARE\\Dual\\Sub", KEY_ALL_ACCESS | KEY_WOW64_32KEY, p_sub, p_hk)
+        assert reg_close_key(mut state, hk_64) == ERROR_SUCCESS
+        assert reg_close_key(mut state, hk_32) == ERROR_SUCCESS
+        dt_put_w(p_sub, "SOFTWARE")
+        assert reg_open_key_ex_w(mut state, HKEY_LOCAL_MACHINE, p_sub, 0u32, KEY_ALL_ACCESS | KEY_WOW64_32KEY, p_hk) == ERROR_SUCCESS
+        let hk_sw32 = port_guest_mem.GuestMemSys.rd_u64(p_hk)
+        dt_put_w(p_sub, "Dual")
+        assert reg_delete_tree_w(mut state, hk_sw32, p_sub) == ERROR_SUCCESS
+        assert reg_close_key(mut state, hk_sw32) == ERROR_SUCCESS
+        dt_put_w(p_sub, "SOFTWARE\\Dual\\Sub")
+        assert reg_open_key_ex_w(mut state, HKEY_LOCAL_MACHINE, p_sub, 0u32, KEY_READ | KEY_WOW64_32KEY, p_hk) == ERROR_FILE_NOT_FOUND
+        assert reg_open_key_ex_w(mut state, HKEY_LOCAL_MACHINE, p_sub, 0u32, KEY_READ | KEY_WOW64_64KEY, p_hk) == ERROR_SUCCESS
+        assert reg_close_key(mut state, port_guest_mem.GuestMemSys.rd_u64(p_hk)) == ERROR_SUCCESS
+    }
+
+    // Export registration replaces a prior advapi32 stub and publishes on kernelbase + api-set.
+    assert REGISTRY_EXPORT_COUNT == 22u64
+    assert ADVAPI32_EXPORT_COUNT == 22u64
+    assert KERNELBASE_EXPORT_COUNT == 20u64
+    assert Export.RegDeleteTreeW.index() == 21u64
+    assert Export.RegDeleteTreeW.in_kernelbase()
+    let reg = win32_abi_core.DllRegistry.new()
+    reg.register_export(ADVAPI32_DLL, .Name("RegDeleteTreeW"), .FnPtr(0xFFFF_5704_0000_09E0u64))
+    register_exports(mut reg)
+    let want_id = Export.RegDeleteTreeW.id()
+    assert (try reg.resolve_name(ADVAPI32_DLL, "RegDeleteTreeW")) == .Ok(.FnPtr(want_id))
+    assert (try reg.resolve_name(KERNELBASE_DLL, "RegDeleteTreeW")) == .Ok(.FnPtr(want_id))
+    assert (try reg.resolve_name("api-ms-win-core-registry-l1-1-0.dll", "RegDeleteTreeW")) == .Ok(.FnPtr(want_id))
+}

@@ -191,3 +191,24 @@ test "p1 behavioral GetSystemMetrics SystemParametersInfo and CCD virtual mode" 
         set_last_error(saved_err)
     }
 }
+
+test "register_exports_at preserves pre-registered RegDeleteTreeW and keeps standalone slot 158 honest" {
+    let external_va: u64 = 0xFFFF_5245_4700_0150u64
+    let reg = win32_abi_core.DllRegistry.new()
+    reg.register_export(DLL_ADVAPI32, .Name("RegDeleteTreeW"), .FnPtr(external_va))
+    assert register_exports_at(mut reg, EXPORT_BASE_DEFAULT, 16u64)? == EXPORT_COUNT
+    assert (try reg.resolve_name(DLL_ADVAPI32, "RegDeleteTreeW")) == .Ok(.FnPtr(external_va))
+    // Other advapi32 exports in the same package still register normally.
+    assert (try reg.resolve_name(DLL_ADVAPI32, "OpenProcessToken"))
+        == .Ok(.FnPtr(EXPORT_BASE_DEFAULT + (EXPORT_OPEN_PROCESS_TOKEN.to_u64() * 16u64)))
+    // Standalone registration still exports all 203 dense slots and returns ERROR_CALL_NOT_IMPLEMENTED (120).
+    let reg_solo = win32_abi_core.DllRegistry.new()
+    assert register_exports(mut reg_solo) == 203u64
+    assert (try reg_solo.resolve_name(DLL_ADVAPI32, "RegDeleteTreeW"))
+        == .Ok(.FnPtr(EXPORT_BASE_DEFAULT + 158u64))
+    provide { port_guest_mem.GuestMemSys, GuestWndProc.Zero } {
+        let st = UserGdiAdvapiState.new()
+        defer st.gdi32.destroy()
+        assert dispatch_by_id(mut st, 158u32, Win64Args.default()) == .Some(120u64)
+    }
+}
