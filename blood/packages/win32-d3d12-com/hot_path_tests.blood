@@ -1,0 +1,982 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit and live-GPU tests covering:
+/// 1. `dispatch_va` hot-path class ordering (`CmdList` / `Device` first) and full
+///    class coverage across all 23 COM classes + exports.
+/// 2. `*_direct` fast-path parity (`CopyDescriptorsSimple`, `CopyDescriptors`,
+///    `DrawInstanced`, `DrawIndexedInstanced`, `Dispatch`) with `PORT_D3D12_TRACE`.
+/// 3. Async mesh PSO prep (`device_prepare_mesh_pso`, `device_prepare_stream_pso_async`,
+///    `device_adopt_mesh_pso`, `device_drop_pending_pso`, root-sig retention, cache hit).
+/// 4. `ID3D12Fence::GetCompletedValue` tight-poll backoff (`FencePollState`,
+///    `prepare_fence_poll`, `pause_tight_poll`, value-change & signal/retire resets).
+/// 5. `D3D12Core{RegisterLayers,GetLayeredDeviceSize,CreateLayeredDevice}` built-in
+///    and custom layer validation, unaligned reads/writes, deduplication, and hooks.
+namespace win32_d3d12_com
+
+priv const TEST_LAYER_CB_OK: u64 = 0x2000_1000u64
+priv const TEST_LAYER_CB_FAIL: u64 = 0x2000_2000u64
+priv const TEST_LAYER_CB_OVERFLOW: u64 = 0x2000_3000u64
+
+priv layer TestLayeredWrap: LayeredDeviceHook {
+    fn valid_callback(addr: u64) -> bool {
+        addr == TEST_LAYER_CB_OK || addr == TEST_LAYER_CB_FAIL || addr == TEST_LAYER_CB_OVERFLOW
+    }
+    fn invoke_get_size(cb: u64, layer_id: u32, next_args_va: u64, size: u64) -> u64 {
+        if next_args_va == 0u64 || size != LAYERED_CREATION_ARGS_SIZE {
+            return LAYERED_SIZE_ERROR
+        }
+        if cb == TEST_LAYER_CB_OK && layer_id == 0x20u32 {
+            return 0x100u64 + DXGI_LAYER_SIZE + CORE_LAYER_SIZE
+        }
+        if cb == TEST_LAYER_CB_OVERFLOW && layer_id == 0x22u32 {
+            return std.u64.MAX - 1u64
+        }
+        LAYERED_SIZE_ERROR
+    }
+    fn invoke_create_device(
+        cb: u64,
+        layer_id: u32,
+        next_args_va: u64,
+        size: u64,
+        _outer_va: u64,
+        riid_va: u64,
+        out_va: u64,
+    ) -> u32 {
+        if next_args_va == 0u64 || size != LAYERED_CREATION_ARGS_SIZE || riid_va == 0u64 || out_va == 0u64 {
+            return E_INVALIDARG
+        }
+        if cb == TEST_LAYER_CB_OK && layer_id == 0x20u32 {
+            return S_OK
+        }
+        E_FAIL
+    }
+}
+
+priv layer TestLayeredRevoked: LayeredDeviceHook {
+    fn valid_callback(_addr: u64) -> bool { false }
+    fn invoke_get_size(_cb: u64, _layer_id: u32, _next_args_va: u64, _size: u64) -> u64 {
+        assert false
+        LAYERED_SIZE_ERROR
+    }
+    fn invoke_create_device(
+        _cb: u64,
+        _layer_id: u32,
+        _next_args_va: u64,
+        _size: u64,
+        _outer_va: u64,
+        _riid_va: u64,
+        _out_va: u64,
+    ) -> u32 {
+        assert false
+        E_FAIL
+    }
+}
+
+priv fn call_export_u64(
+    mut st: D3d12ComState,
+    index: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, export_va(index), Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)) ?? 0xDEAD_BEEFu64
+}
+
+priv fn create_test_uav_buffer(
+    mut st: D3d12ComState,
+    dev: u64,
+    scratch: u64,
+    rsp: u64,
+    width: u64,
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let hp_va = scratch + 0x40
+    let rd_va = scratch + 0x60
+    let iid_va = scratch + 0xA0
+    let out_va = scratch + 0xB0
+    write_heap_props(hp_va, d3d12_types.HEAP_TYPE_DEFAULT)
+    write_buf_desc(rd_va, width, 0x4u32) // ALLOW_UNORDERED_ACCESS
+    assert iid_id3d12_resource().write_guest(iid_va)
+    set_stack_args(rsp, [0x8u64, 0u64, iid_va, out_va]) // STATE_UNORDERED_ACCESS
+    assert call_vtbl(mut st, dev, 27, hp_va, 0, rd_va, rsp) == S_OK.to_u64()
+    let res = port_guest_mem.GuestMemSys.rd_u64(out_va)
+    assert res != 0u64
+    res
+}
+
+priv fn create_test_desc_heap(
+    mut st: D3d12ComState,
+    dev: u64,
+    scratch: u64,
+    rsp: u64,
+    heap_type: u32,
+    count: u32,
+    flags: u32,
+) -> (u64, u64) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let dh_desc = scratch + 0x10
+    let iid_va = scratch + 0x30
+    let out_va = scratch + 0x50
+    let sret = scratch + 0x60
+    let _ = write_descriptor_heap_desc(dh_desc, d3d12_types.DescriptorHeapDesc {
+        heap_type
+        num_descriptors: count
+        flags
+        node_mask: 1u32
+    })
+    assert iid_id3d12_descriptor_heap().write_guest(iid_va)
+    assert call_vtbl(mut st, dev, 14, dh_desc, iid_va, out_va, rsp) == S_OK.to_u64()
+    let heap = port_guest_mem.GuestMemSys.rd_u64(out_va)
+    assert heap != 0u64
+    assert call_vtbl(mut st, heap, 9, sret, 0, 0, rsp) == sret
+    (heap, port_guest_mem.GuestMemSys.rd_u64(sret))
+}
+
+priv fn create_test_const_root_sig(
+    mut st: D3d12ComState,
+    dev: u64,
+    scratch: u64,
+    rsp: u64,
+) -> (u64, dxbc_core.RootSignatureDesc) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let param_va = scratch + 0x100
+    let desc_va = scratch + 0x140
+    let blob_out = scratch + 0x180
+    let err_out = scratch + 0x188
+    let iid_va = scratch + 0x1A0
+    let out_va = scratch + 0x1C0
+    port_guest_mem.GuestMemSys.zero(param_va, 32u64)
+    port_guest_mem.GuestMemSys.wr_u32(param_va, 1u32)       // D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS
+    port_guest_mem.GuestMemSys.wr_u32(param_va + 8u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(param_va + 12u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(param_va + 16u64, 4u32)
+    port_guest_mem.GuestMemSys.wr_u32(param_va + 24u64, 0u32) // ALL
+    port_guest_mem.GuestMemSys.zero(desc_va, 40u64)
+    port_guest_mem.GuestMemSys.wr_u32(desc_va, 1u32)
+    port_guest_mem.GuestMemSys.wr_u64(desc_va + 8u64, param_va)
+    assert call_export(mut st, 1, desc_va, 1, blob_out, err_out, rsp) == S_OK.to_u64()
+    let blob = port_guest_mem.GuestMemSys.rd_u64(blob_out)
+    let ptr = call_vtbl(mut st, blob, 3, 0, 0, 0, rsp)
+    let sz = call_vtbl(mut st, blob, 4, 0, 0, 0, rsp)
+    let .Some(raw) = read_guest_bytes(ptr, sz) else {
+        assert false
+        return (0u64, dxbc_core.RootSignatureDesc { version: .V1_0, parameters: [], static_samplers: [], flags: 0u32 })
+    }
+    let parsed = match (try dxbc_core.RootSignatureDesc.from_blob(raw.view_of())) {
+        .Ok(d) => move d
+        .Err(_) => {
+            assert false
+            dxbc_core.RootSignatureDesc { version: .V1_0, parameters: [], static_samplers: [], flags: 0u32 }
+        }
+    }
+    assert iid_id3d12_root_signature().write_guest(iid_va)
+    set_stack_args(rsp, [iid_va, out_va])
+    assert call_vtbl(mut st, dev, 16, 0, ptr, sz, rsp) == S_OK.to_u64()
+    let rs = port_guest_mem.GuestMemSys.rd_u64(out_va)
+    assert call_vtbl(mut st, blob, 2, 0, 0, 0, rsp) == 0u64
+    (rs, move parsed)
+}
+
+test "dispatch_va covers hot and cold classes and rejects invalid vas" {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+        let st = D3d12ComState.new()?
+        defer st.destroy()
+        let empty = Win64Args.from_host_call(0, 0, 0, 0, 0)
+
+        // Reject out-of-range and misaligned VAs.
+        assert dispatch_va(mut st, 0u64, empty).is_none()
+        assert dispatch_va(mut st, DISPATCH_BASE - DISPATCH_STRIDE, empty).is_none()
+        assert dispatch_va(mut st, DISPATCH_BASE + 4u64, empty).is_none()
+        assert dispatch_va(mut st, DISPATCH_END, empty).is_none()
+
+        // Hot-path first-branch CmdList and second-branch Device dispatch cleanly.
+        assert dispatch_va(mut st, com_slot_va(.CmdList, 32u64), empty) == .Some(0u64)
+        assert dispatch_va(mut st, com_slot_va(.CmdList, 1u64), empty) == .Some(0u64)
+        assert dispatch_va(mut st, com_slot_va(.Device, 24u64), empty) == .Some(0u64)
+        assert dispatch_va(mut st, com_slot_va(.Device, 1u64), empty) == .Some(0u64)
+        assert dispatch_va(mut st, com_slot_va(.Device, 58u64), empty) == .Some(0u64)
+
+        // Every remaining COM class and cold export resolves to `.Some`.
+        let kinds: [ComKind; 21] = [
+            .Queue, .Allocator, .Resource, .Heap, .DescHeap, .Fence,
+            .GraphicsPso, .RootSig, .QueryHeap, .CommandSignature,
+            .StateObject, .StateObjectProperties, .Blob,
+            .RootSigDeserializer, .VersionedRootSigDeserializer,
+            .Tools, .DredSettings, .ApplicationIdentity,
+            .DeviceFactory, .DeviceConfiguration, .SdkConfiguration,
+        ]
+        for i in 0u64..21u64 {
+            assert dispatch_va(mut st, com_slot_va(kinds[i], 1u64), empty).is_some()
+        }
+        assert dispatch_va(mut st, com_slot_va(.Allocator, 8u64), empty) == .Some(E_INVALIDARG.to_u64())
+        assert dispatch_va(mut st, com_slot_va(.Heap, 8u64), empty) == .Some(0u64)
+        assert dispatch_va(mut st, com_slot_va(.DescHeap, 8u64), empty) == .Some(0u64)
+        assert dispatch_va(mut st, com_slot_va(.Fence, 8u64), empty) == .Some(std.u64.MAX)
+        assert dispatch_va(mut st, com_slot_va(.Blob, 3u64), empty) == .Some(0u64)
+        assert dispatch_va(mut st, com_slot_va(.RootSigDeserializer, 3u64), empty) == .Some(0u64)
+        assert dispatch_va(mut st, com_slot_va(.VersionedRootSigDeserializer, 4u64), empty) == .Some(0u64)
+        assert dispatch_va(mut st, com_slot_va(.Tools, 4u64), empty) == .Some(0u64)
+        assert dispatch_va(mut st, com_slot_va(.DredSettings, 3u64), empty) == .Some(0u64)
+        assert dispatch_va(mut st, com_slot_va(.ApplicationIdentity, 3u64), empty) == .Some(E_INVALIDARG.to_u64())
+        assert dispatch_va(mut st, com_slot_va(.DeviceFactory, 6u64), empty) == .Some(E_INVALIDARG.to_u64())
+        assert dispatch_va(mut st, com_slot_va(.DeviceConfiguration, 3u64), empty) == .Some(0u64)
+        assert dispatch_va(mut st, com_slot_va(.SdkConfiguration, 5u64), empty) == .Some(E_INVALIDARG.to_u64())
+        assert dispatch_va(mut st, export_va(11u64), empty) == .Some(0u64) // GetBehaviorValue(NULL, NULL)
+        assert dispatch_va(mut st, export_va(9u64), empty) == .Some(LAYERED_SIZE_ERROR)
+        assert dispatch_va(mut st, export_va(10u64), empty) == .Some(S_OK.to_u64())
+    }
+}
+
+test "live gpu direct copy descriptors and draw dispatch parity with trace" {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+        let st = D3d12ComState.new()?
+        defer st.destroy()
+        let (base, len) = alloc_scratch(8)?
+        defer free_scratch(base, len)
+        let rsp = base + 0x200
+        let dev = create_test_device(mut st, base, rsp)
+        let (q, _alloc, cl) = create_test_queue_alloc_list(mut st, dev, base + 0x400, rsp)
+
+        let inc = call_vtbl(mut st, dev, 15, 0, 0, 0, rsp)
+        assert inc > 0u64
+        let (stage_h, stage_cpu) = create_test_desc_heap(mut st, dev, base + 0x700, rsp, 0u32, 8u32, 0u32)
+        let (sv_dir_h, sv_dir_cpu) = create_test_desc_heap(mut st, dev, base + 0x800, rsp, 0u32, 8u32, 1u32)
+        let (sv_ref_h, sv_ref_cpu) = create_test_desc_heap(mut st, dev, base + 0x900, rsp, 0u32, 8u32, 1u32)
+        let (_rtv_h, rtv_cpu) = create_test_desc_heap(mut st, dev, base + 0xA00, rsp, 2u32, 1u32, 0u32)
+
+        let cb_buf = create_test_buffer(mut st, dev, base + 0xB00, rsp, d3d12_types.HEAP_TYPE_UPLOAD, 512u64, d3d12_resources.STATE_GENERIC_READ)
+        let uav_rw = create_test_uav_buffer(mut st, dev, base + 0xD00, rsp, 256u64)
+        let cnt_rw = create_test_uav_buffer(mut st, dev, base + 0xE00, rsp, 256u64)
+        let cb_va = call_vtbl(mut st, cb_buf, 11, 0, 0, 0, rsp)
+
+        // Populate CBV[0], SRV[1], UAV-with-counter[2], CBV[3] in staging heap.
+        let vd = base + 0x1000
+        port_guest_mem.GuestMemSys.wr_u64(vd, cb_va)
+        port_guest_mem.GuestMemSys.wr_u32(vd + 8u64, 256u32)
+        let _ = call_vtbl(mut st, dev, 17, vd, stage_cpu, 0, rsp)
+        port_guest_mem.GuestMemSys.wr_u64(vd, cb_va + 256u64)
+        port_guest_mem.GuestMemSys.wr_u32(vd + 8u64, 256u32)
+        let _ = call_vtbl(mut st, dev, 17, vd, stage_cpu + inc * 3u64, 0, rsp)
+
+        port_guest_mem.GuestMemSys.zero(vd, 40u64)
+        port_guest_mem.GuestMemSys.wr_u32(vd, 42u32)       // DXGI_FORMAT_R32_UINT
+        port_guest_mem.GuestMemSys.wr_u32(vd + 4u64, 1u32) // BUFFER
+        port_guest_mem.GuestMemSys.wr_u32(vd + 8u64, 5768u32)
+        port_guest_mem.GuestMemSys.wr_u64(vd + 16u64, 0u64)
+        port_guest_mem.GuestMemSys.wr_u32(vd + 24u64, 64u32)
+        let _ = call_vtbl(mut st, dev, 18, cb_buf, vd, stage_cpu + inc, rsp)
+
+        port_guest_mem.GuestMemSys.zero(vd, 40u64)
+        port_guest_mem.GuestMemSys.wr_u32(vd, 0u32)        // UNKNOWN (structured)
+        port_guest_mem.GuestMemSys.wr_u32(vd + 4u64, 1u32) // BUFFER
+        port_guest_mem.GuestMemSys.wr_u64(vd + 8u64, 0u64)
+        port_guest_mem.GuestMemSys.wr_u32(vd + 16u64, 16u32)
+        port_guest_mem.GuestMemSys.wr_u32(vd + 20u64, 16u32)
+        port_guest_mem.GuestMemSys.wr_u64(vd + 24u64, 0u64)
+        set_stack_args(rsp, [stage_cpu + inc * 2u64])
+        let _ = call_vtbl(mut st, dev, 19, uav_rw, cnt_rw, vd, rsp)
+        assert st.void_error_count == 0u64
+
+        // Create minimal graphics + compute PSOs with a 4-dword root-constants signature.
+        let (rs_va, rs_desc) = create_test_const_root_sig(mut st, dev, base + 0x1100, rsp)
+        let vs_msl = "#include <metal_stdlib>\nusing namespace metal;\nstruct VOut { float4 pos [[position]]; };\nvertex VOut vs_d(uint vid [[vertex_id]]) { VOut o; o.pos = float4(0.0, 0.0, 0.0, 1.0); return o; }\n"
+        let ps_msl = "#include <metal_stdlib>\nusing namespace metal;\nfragment float4 ps_d() { return float4(0.25, 0.5, 0.75, 1.0); }\n"
+        let cs_msl = "#include <metal_stdlib>\nusing namespace metal;\nkernel void cs_d(uint tid [[thread_position_in_grid]]) { (void)tid; }\n"
+        let gdesc = d3d12_pipeline.GraphicsPipelineDesc {
+            vs: .Msl { source: vs_msl, entry: "vs_d" }
+            ps: .Some(.Msl { source: ps_msl, entry: "ps_d" })
+            root_signature: .Some(rs_desc.clone())
+            rtv_formats: [28u32]
+        }
+        let cdesc = d3d12_pipeline.ComputePipelineDesc {
+            shader: .Msl { source: cs_msl, entry: "cs_d" }
+            root_signature: .Some(move rs_desc)
+            threadgroup_size: .Some([1u32, 1u32, 1u32])
+            pin_threadgroup_size: false
+        }
+        let gkey = gdesc.cache_key()
+        let ckey = cdesc.cache_key()
+        let built_pair: Option<(d3d12_pipeline.GraphicsPipeline, d3d12_pipeline.ComputePipeline)> = match st.backend {
+            .Some(be) => {
+                let mtl = be.dev.mtl_device()?
+                let gp = d3d12_pipeline.GraphicsPipeline.create_on_device(mtl, gdesc)?
+                let cp = d3d12_pipeline.ComputePipeline.create_on_device(mtl, cdesc)?
+                .Some((move gp, move cp))
+            }
+            .None => .None
+        }
+        let .Some((gp, cp)) = move built_pair else { fail port_guest_mem.MemError.InvalidArgument }
+        let iid_va = base + 0x1400
+        let out_va = base + 0x1420
+        assert iid_id3d12_pipeline_state().write_guest(iid_va)
+        assert device_adopt_graphics_pso(mut st, dev, iid_va, out_va, gkey, move gp) == S_OK
+        let gpso = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert device_adopt_compute_pso(mut st, dev, iid_va, out_va, ckey, move cp) == S_OK
+        let cpso = port_guest_mem.GuestMemSys.rd_u64(out_va)
+
+        // Create 4x4 RGBA8_UNORM render target + RTV.
+        let hp_va = base + 0x1500
+        let rd_va = base + 0x1520
+        write_heap_props(hp_va, d3d12_types.HEAP_TYPE_DEFAULT)
+        let _ = write_resource_desc(rd_va, d3d12_types.ResourceDesc {
+            dimension: 3u32 // TEXTURE2D
+            alignment: 0u64
+            width: 4u64
+            height: 4u32
+            depth_or_array_size: 1u16
+            mip_levels: 1u16
+            format: 28u32
+            sample_count: 1u32
+            sample_quality: 0u32
+            layout: 0u32
+            flags: 0x1u32 // ALLOW_RENDER_TARGET
+        })
+        assert iid_id3d12_resource().write_guest(iid_va)
+        set_stack_args(rsp, [0x4u64, 0u64, iid_va, out_va])
+        assert call_vtbl(mut st, dev, 27, hp_va, 0, rd_va, rsp) == S_OK.to_u64()
+        let rt_res = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        let _ = call_vtbl(mut st, dev, 20, rt_res, 0, rtv_cpu, rsp)
+
+        // Write 3 u16 indices into cb_buf and enable trace sink.
+        let ib_buf = create_test_buffer(mut st, dev, base + 0x1600, rsp, d3d12_types.HEAP_TYPE_UPLOAD, 64u64, d3d12_resources.STATE_GENERIC_READ)
+        assert call_vtbl(mut st, ib_buf, 8, 0, 0, out_va, rsp) == S_OK.to_u64()
+        let ib_map = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        port_guest_mem.GuestMemSys.wr_u16(ib_map, 0u16)
+        port_guest_mem.GuestMemSys.wr_u16(ib_map + 2u64, 1u16)
+        port_guest_mem.GuestMemSys.wr_u16(ib_map + 4u64, 2u16)
+        let _ = call_vtbl(mut st, ib_buf, 9, 0, 0, 0, rsp)
+        let ib_gpu = call_vtbl(mut st, ib_buf, 11, 0, 0, 0, rsp)
+
+        st.enable_trace_sink()
+
+        // 1. CopyDescriptorsSimple (slot 24 -> copy_descriptors_simple_direct).
+        set_stack_args(rsp, [0u64])
+        let _ = call_vtbl(mut st, dev, 24, 4, sv_dir_cpu, stage_cpu, rsp)
+
+        // 2. CopyDescriptors (slot 23 -> copy_descriptors_by_id_direct) across 2 src ranges -> 1 dst range.
+        let d_starts = base + 0x1800
+        let d_sizes = base + 0x1810
+        let s_starts = base + 0x1820
+        let s_sizes = base + 0x1830
+        port_guest_mem.GuestMemSys.wr_u64(d_starts, sv_dir_cpu + inc * 4u64)
+        port_guest_mem.GuestMemSys.wr_u32(d_sizes, 3u32)
+        port_guest_mem.GuestMemSys.wr_u64(s_starts, stage_cpu + inc * 2u64)
+        port_guest_mem.GuestMemSys.wr_u64(s_starts + 8u64, stage_cpu)
+        port_guest_mem.GuestMemSys.wr_u32(s_sizes, 2u32)
+        port_guest_mem.GuestMemSys.wr_u32(s_sizes + 4u64, 1u32)
+        set_stack_args(rsp, [2u64, s_starts, s_sizes, 0u64])
+        let _ = call_vtbl(mut st, dev, 23, 1, d_starts, d_sizes, rsp)
+        assert st.void_error_count == 0u64
+
+        // Mirror the exact same copies into `sv_ref` using legacy non-direct methods and verify parity.
+        let .Some(stage_dh) = lookup_desc_heap(st, stage_h) else { fail port_guest_mem.MemError.InvalidArgument }
+        let .Some(dir_dh) = lookup_desc_heap(st, sv_dir_h) else { fail port_guest_mem.MemError.InvalidArgument }
+        let .Some(ref_dh) = lookup_desc_heap(st, sv_ref_h) else { fail port_guest_mem.MemError.InvalidArgument }
+        let .Some(be) = take_backend(mut st) else { fail port_guest_mem.MemError.InvalidArgument }
+        be.dev.copy_descriptors_simple(
+            4u32,
+            d3d12_resources.CpuDescriptorHandle { ptr: sv_ref_cpu },
+            d3d12_resources.CpuDescriptorHandle { ptr: stage_cpu },
+            0u32,
+        )?
+        be.dev.copy_descriptors_by_id(2u32, ref_dh.id, 4u32, stage_dh.id, 2u32, 0u32)?
+        be.dev.copy_descriptors_by_id(1u32, ref_dh.id, 6u32, stage_dh.id, 0u32, 0u32)?
+        for i in 0u64..7u64 {
+            let e_dir = be.dev.read_descriptor_entry(d3d12_resources.CpuDescriptorHandle { ptr: sv_dir_cpu + inc * i })?
+            let e_ref = be.dev.read_descriptor_entry(d3d12_resources.CpuDescriptorHandle { ptr: sv_ref_cpu + inc * i })?
+            assert e_dir == e_ref
+        }
+        let d_meta2 = be.dev.get_desc_heap(dir_dh.id)?.uav_metadata(2u32)
+        let r_meta2 = be.dev.get_desc_heap(ref_dh.id)?.uav_metadata(2u32)
+        assert d_meta2.is_some() && d_meta2 == r_meta2
+        let d_meta4 = be.dev.get_desc_heap(dir_dh.id)?.uav_metadata(4u32)
+        let r_meta4 = be.dev.get_desc_heap(ref_dh.id)?.uav_metadata(4u32)
+        assert d_meta4.is_some() && d_meta4 == r_meta4
+        put_backend(mut st, move be)
+
+        // 3. DrawInstanced (12), DrawIndexedInstanced (13), Dispatch (14) with dirty root args.
+        let rtv_arr = base + 0x1900
+        port_guest_mem.GuestMemSys.wr_u64(rtv_arr, rtv_cpu)
+        set_stack_args(rsp, [0u64])
+        let _ = call_vtbl(mut st, cl, 46, 1, rtv_arr, 0, rsp)
+        let vp_va = base + 0x1910
+        let _ = write_guest_f32(vp_va, 0.0f32)
+        let _ = write_guest_f32(vp_va + 4u64, 0.0f32)
+        let _ = write_guest_f32(vp_va + 8u64, 4.0f32)
+        let _ = write_guest_f32(vp_va + 12u64, 4.0f32)
+        let _ = write_guest_f32(vp_va + 16u64, 0.0f32)
+        let _ = write_guest_f32(vp_va + 20u64, 1.0f32)
+        let _ = call_vtbl(mut st, cl, 21, 1, vp_va, 0, rsp)
+        let sc_va = base + 0x1930
+        let _ = write_guest_u32(sc_va, 0u32)
+        let _ = write_guest_u32(sc_va + 4u64, 0u32)
+        let _ = write_guest_u32(sc_va + 8u64, 4u32)
+        let _ = write_guest_u32(sc_va + 12u64, 4u32)
+        let _ = call_vtbl(mut st, cl, 22, 1, sc_va, 0, rsp)
+        let _ = call_vtbl(mut st, cl, 20, 4, 0, 0, rsp) // TRIANGLELIST
+        let _ = call_vtbl(mut st, cl, 30, rs_va, 0, 0, rsp)
+        let _ = call_vtbl(mut st, cl, 25, gpso, 0, 0, rsp)
+        let _ = call_vtbl(mut st, cl, 34, 0, 0x11u64, 0, rsp) // dirty graphics root args
+        set_stack_args(rsp, [0u64])
+        let _ = call_vtbl(mut st, cl, 12, 3, 1, 0, rsp)       // DrawInstanced -> draw_instanced_direct
+
+        let ibv_va = base + 0x1950
+        port_guest_mem.GuestMemSys.wr_u64(ibv_va, ib_gpu)
+        port_guest_mem.GuestMemSys.wr_u32(ibv_va + 8u64, 6u32)
+        port_guest_mem.GuestMemSys.wr_u32(ibv_va + 12u64, 57u32) // R16_UINT
+        let _ = call_vtbl(mut st, cl, 43, ibv_va, 0, 0, rsp)
+        let _ = call_vtbl(mut st, cl, 34, 0, 0x22u64, 1, rsp) // dirty graphics root args again
+        set_stack_args(rsp, [0u64, 0u64])
+        let _ = call_vtbl(mut st, cl, 13, 3, 1, 0, rsp)       // DrawIndexedInstanced -> draw_indexed_instanced_direct
+
+        let _ = call_vtbl(mut st, cl, 29, rs_va, 0, 0, rsp)
+        let _ = call_vtbl(mut st, cl, 25, cpso, 0, 0, rsp)
+        let _ = call_vtbl(mut st, cl, 33, 0, 0x33u64, 0, rsp) // dirty compute root args
+        let _ = call_vtbl(mut st, cl, 14, 1, 1, 1, rsp)       // Dispatch -> dispatch_direct
+
+        let close_hr = call_vtbl(mut st, cl, 9, 0, 0, 0, rsp)
+        assert st.last_error_msg == ""
+        assert close_hr == S_OK.to_u64()
+        let lists_va = base + 0x1980
+        port_guest_mem.GuestMemSys.wr_u64(lists_va, cl)
+        let _ = call_vtbl(mut st, q, 10, 1, lists_va, 0, rsp)
+        assert iid_id3d12_fence().write_guest(iid_va)
+        set_stack_args(rsp, [out_va])
+        assert call_vtbl(mut st, dev, 36, 0, 0, iid_va, rsp) == S_OK.to_u64()
+        let fence = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert call_vtbl(mut st, q, 14, fence, 1, 0, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, fence, 9, 1, 0, 0, rsp) == S_OK.to_u64()
+        assert st.void_error_count == 0u64
+
+        // Verify all 5 `*_direct` trace records were emitted intact.
+        let raw = st.drain_trace_bytes()
+        assert raw.len() >= trace_format.HEADER_LEN
+        let reader = trace_format.Reader.new(raw.view_of())?
+        let saw_simple = false
+        let saw_copy = false
+        let saw_draw = false
+        let saw_draw_idx = false
+        let saw_disp = false
+        while reader.next()? is .Some(rec) {
+            match rec.call {
+                .CopyDescriptorsSimple { count, .. } => if count == 4u32 { saw_simple = true }
+                .CopyDescriptors { .. } => saw_copy = true
+                .DrawInstanced { vertex_count, instance_count, .. } => if vertex_count == 3u32 && instance_count == 1u32 { saw_draw = true }
+                .DrawIndexedInstanced { index_count, instance_count, .. } => if index_count == 3u32 && instance_count == 1u32 { saw_draw_idx = true }
+                .Dispatch { x, y, z, .. } => if x == 1u32 && y == 1u32 && z == 1u32 { saw_disp = true }
+                _ => {}
+            }
+        }
+        assert saw_simple && saw_copy && saw_draw && saw_draw_idx && saw_disp
+    }
+}
+
+test "live gpu async mesh pso prepare compile adopt cache hit and trace" {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+        let st = D3d12ComState.new()?
+        defer st.destroy()
+        let (base, len) = alloc_scratch(8)?
+        defer free_scratch(base, len)
+        let rsp = base + 0x200
+        let iid_va = base + 0x300
+        let out_va = base + 0x320
+        let out2_va = base + 0x328
+        let dev = create_test_device(mut st, base, rsp)
+        let rs_va = create_test_empty_root_sig(mut st, dev, base + 0x400, rsp)
+        let rs_rc0 = st.ref_count(rs_va)
+        assert iid_id3d12_pipeline_state().write_guest(iid_va)
+
+        // 1. Invalid empty mesh shader fails validation inside `device_prepare_mesh_pso`.
+        let bad = device_prepare_mesh_pso(
+            mut st, dev, 0u64, iid_va, out_va,
+            d3d12_pipeline.MeshPipelineDesc { mesh: .Msl { source: "", entry: "ms" } },
+        )
+        assert bad is .Done(hr) && hr == E_INVALIDARG
+
+        // 2. Direct `device_prepare_mesh_pso` miss -> off-lock compile -> `device_adopt_mesh_pso` -> cache hit.
+        let msrc = "#include <metal_stdlib>\nusing namespace metal;\nstruct VOut { float4 pos [[position]]; };\nusing TriMesh = metal::mesh<VOut, void, 3, 1, metal::topology::triangle>;\n[[mesh]] void async_ms(TriMesh m) { m.set_primitive_count(0); }\n"
+        let prep1 = device_prepare_mesh_pso(
+            mut st, dev, rs_va, iid_va, out_va,
+            d3d12_pipeline.MeshPipelineDesc {
+                mesh: .Msl { source: msrc.clone(), entry: "async_ms" }
+                mesh_threads: [1u32, 1u32, 1u32]
+            },
+        )
+        let (mkey, mdesc) = match move prep1 {
+            .CompileMesh { key, desc } => (key, move desc)
+            .Done(_) => fail port_guest_mem.MemError.InvalidArgument
+        }
+        assert st.pending_pso_rs.len() == 1u64
+        let built_opt: Option<d3d12_pipeline.MeshPipeline> = match st.backend {
+            .Some(be) => {
+                let mtl = be.dev.mtl_device()?
+                .Some(d3d12_pipeline.MeshPipeline.create_on_device(mtl, mdesc)?)
+            }
+            .None => .None
+        }
+        let .Some(built_mp) = move built_opt else { fail port_guest_mem.MemError.InvalidArgument }
+        assert device_adopt_mesh_pso(mut st, dev, iid_va, out_va, mkey, move built_mp) == S_OK
+        assert st.pending_pso_rs.is_empty()
+        let mpso_va = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert mpso_va != 0u64
+
+        // `ID3D12PipelineState1::GetRootSignature` (slot 9) returns the retained `rs_va`.
+        let rs_iid_va = base + 0x340
+        let rs_out_va = base + 0x360
+        assert iid_id3d12_root_signature().write_guest(rs_iid_va)
+        assert call_vtbl(mut st, mpso_va, 9, rs_iid_va, rs_out_va, 0, rsp) == S_OK.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u64(rs_out_va) == rs_va
+        let _ = call_vtbl(mut st, rs_va, 2, 0, 0, 0, rsp)
+        assert st.ref_count(rs_va) == rs_rc0 + 1u64
+
+        // Second prepare hits `PipelineStore` cache without returning `.CompileMesh`.
+        let prep2 = device_prepare_mesh_pso(
+            mut st, dev, rs_va, iid_va, out2_va,
+            d3d12_pipeline.MeshPipelineDesc {
+                mesh: .Msl { source: msrc.clone(), entry: "async_ms" }
+                mesh_threads: [1u32, 1u32, 1u32]
+            },
+        )
+        assert prep2 is .Done(hr) && hr == S_OK
+        assert port_guest_mem.GuestMemSys.rd_u64(out2_va) != 0u64
+        let (cnt_after, hits_after) = match st.backend {
+            .Some(be) => (be.psos.mesh_pso_count(), be.psos.mesh_pso_hits())
+            .None => (0u64, 0u64)
+        }
+        assert cnt_after == 1u64 && hits_after >= 1u64
+
+        // Probe mode (`pp_va == 0`) on cache hit returns `S_FALSE`.
+        let probe = device_prepare_mesh_pso(
+            mut st, dev, rs_va, iid_va, 0u64,
+            d3d12_pipeline.MeshPipelineDesc {
+                mesh: .Msl { source: msrc.clone(), entry: "async_ms" }
+                mesh_threads: [1u32, 1u32, 1u32]
+            },
+        )
+        assert probe is .Done(hr) && hr == S_FALSE
+
+        // 3. `device_prepare_stream_pso_async` with real DXIL mesh + pixel shader stream + trace.
+        st.enable_trace_sink()
+        let ms_map = port_guest_mem.map_file_ro_nofollow("../crates/d3d12-metal/tests/fixtures/mesh_direct.ms.dxil", 1u64 << 20)?
+        defer { let _ = try port_guest_mem.unmap_file(ms_map.addr, ms_map.len) }
+        let ps_map = port_guest_mem.map_file_ro_nofollow("../crates/d3d12-metal/tests/fixtures/mesh.ps.dxil", 1u64 << 20)?
+        defer { let _ = try port_guest_mem.unmap_file(ps_map.addr, ps_map.len) }
+
+        let stream_va = base + 0x1000
+        port_guest_mem.GuestMemSys.zero(stream_va, 128u64)
+        // Subobject 25 (MS): align 8, payload 16B at +8 -> end 24.
+        port_guest_mem.GuestMemSys.wr_u32(stream_va, 25u32)
+        port_guest_mem.GuestMemSys.wr_u64(stream_va + 8u64, ms_map.addr)
+        port_guest_mem.GuestMemSys.wr_u64(stream_va + 16u64, ms_map.len)
+        // Subobject 2 (PS): at +24, payload at +32 -> end 48.
+        port_guest_mem.GuestMemSys.wr_u32(stream_va + 24u64, 2u32)
+        port_guest_mem.GuestMemSys.wr_u64(stream_va + 32u64, ps_map.addr)
+        port_guest_mem.GuestMemSys.wr_u64(stream_va + 40u64, ps_map.len)
+        // Subobject 15 (RTV formats): at +48, align 4, payload 36B at +52 -> end 88.
+        port_guest_mem.GuestMemSys.wr_u32(stream_va + 48u64, 15u32)
+        port_guest_mem.GuestMemSys.wr_u32(stream_va + 52u64, 28u32)
+        port_guest_mem.GuestMemSys.wr_u32(stream_va + 84u64, 1u32)
+        let sdesc_va = base + 0x10A0
+        port_guest_mem.GuestMemSys.wr_u64(sdesc_va, 88u64)
+        port_guest_mem.GuestMemSys.wr_u64(sdesc_va + 8u64, stream_va)
+
+        let sp1 = device_prepare_stream_pso_async(mut st, dev, sdesc_va, iid_va, out_va)
+        let (skey, sdesc) = match move sp1 {
+            .CompileMesh { key, desc } => (key, move desc)
+            _ => fail port_guest_mem.MemError.InvalidArgument
+        }
+        // `device_drop_pending_pso` clears pending metadata if an off-lock compile fails.
+        device_drop_pending_pso(mut st, skey, out_va)
+        let _ = move sdesc
+        assert st.pending_pso_rs.is_empty()
+
+        let sp2 = device_prepare_stream_pso_async(mut st, dev, sdesc_va, iid_va, out_va)
+        let (skey2, sdesc2) = match move sp2 {
+            .CompileMesh { key, desc } => (key, move desc)
+            _ => fail port_guest_mem.MemError.InvalidArgument
+        }
+        let sbuilt: Option<d3d12_pipeline.MeshPipeline> = match st.backend {
+            .Some(be) => {
+                let mtl = be.dev.mtl_device()?
+                .Some(d3d12_pipeline.MeshPipeline.create_on_device(mtl, sdesc2)?)
+            }
+            .None => .None
+        }
+        let .Some(s_mp) = move sbuilt else { fail port_guest_mem.MemError.InvalidArgument }
+        assert device_adopt_mesh_pso(mut st, dev, iid_va, out_va, skey2, move s_mp) == S_OK
+        let s_pso_va = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert s_pso_va != 0u64
+
+        // Legacy `device_prepare_pipeline_state` returns `.Done(S_OK)` on cache hit.
+        let leg = device_prepare_pipeline_state(mut st, dev, sdesc_va, iid_va, out2_va)
+        assert leg is .Done(hr) && hr == S_OK
+        let raw_tr = st.drain_trace_bytes()
+        assert raw_tr.len() >= trace_format.HEADER_LEN
+        assert st.trace_records() >= 2u64
+        let _ = call_vtbl(mut st, s_pso_va, 2, 0, 0, 0, rsp)
+    }
+}
+
+test "fence tight poll backoff progression resets and live fence" {
+    let fp = FencePollState.new()
+    let fence_a: u64 = 0x1000u64
+    let fence_b: u64 = 0x2000u64
+
+    // First observation + FENCE_POLL_FAST_STREAK identical polls stay unthrottled.
+    for _ in 0u32..=FENCE_POLL_FAST_STREAK {
+        assert fp.observe(fence_a, 42u64) == .None
+    }
+    assert fp.streak_of(fence_a) == FENCE_POLL_FAST_STREAK
+
+    // Spin band.
+    for _ in (FENCE_POLL_FAST_STREAK + 1u32)..=FENCE_POLL_SPIN_STREAK {
+        assert fp.observe(fence_a, 42u64) == .Spin
+    }
+    // Yield band.
+    for i in (FENCE_POLL_SPIN_STREAK + 1u32)..FENCE_POLL_PAUSE_STREAK {
+        let expected: FencePollAction = if (i & FENCE_POLL_YIELD_MASK) == 0u32 { .Yield } else { .Spin }
+        assert fp.observe(fence_a, 42u64) == expected
+    }
+    // Boundary stamps time, subsequent polls enter Pause.
+    assert fp.observe(fence_a, 42u64) == .YieldAndStamp
+    assert fp.evaluate_pause(fence_a, .YieldAndStamp, 1_000_000u64) == 0u64
+    assert fp.observe(fence_a, 42u64) == .Pause
+    assert fp.evaluate_pause(fence_a, .Pause, 1_100_000u64) == FENCE_POLL_PAUSE_NS
+    // Periodic query exceeding tight-gap threshold resets streak to 1 without pausing.
+    assert fp.observe(fence_a, 42u64) == .Pause
+    assert fp.evaluate_pause(fence_a, .Pause, 2_000_000u64) == 0u64
+    assert fp.streak_of(fence_a) == 1u32
+
+    // Tight-gap guard edge cases (including zero and non-monotonic timestamps).
+    assert !should_pause_tight_poll(0u64, 10_000u64, 1_000u64)
+    assert should_pause_tight_poll(10_000u64, 10_500u64, 1_000u64)
+    assert should_pause_tight_poll(10_000u64, 11_000u64, 1_000u64)
+    assert !should_pause_tight_poll(10_000u64, 11_001u64, 1_000u64)
+    assert should_pause_tight_poll(10_000u64, 9_999u64, 1_000u64)
+
+    // Value advancing resets streak immediately; distinct fences stay independent.
+    assert fp.observe(fence_b, 7u64) == .None
+    for _ in 0u32..20u32 {
+        let _ = fp.observe(fence_b, 7u64)
+    }
+    assert fp.streak_of(fence_b) == 20u32
+    assert fp.streak_of(fence_a) == 1u32
+    assert fp.observe(fence_b, 8u64) == .None
+    assert fp.streak_of(fence_b) == 0u32
+    fp.reset(fence_a)
+    assert fp.streak_of(fence_a) == 0u32
+
+    // `pause_tight_poll` no-ops on 0 and clamps oversized durations.
+    pause_tight_poll(0u64)
+    let t0 = std.sync.wait_clock_ns()
+    pause_tight_poll(10_000_000_000u64)
+    assert std.u64.saturating_sub(std.sync.wait_clock_ns(), t0) < 500_000_000u64
+
+    // Live GPU fence: streak advances, `Signal` / `SetEventOnCompletion` / `Release` reset.
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+        let st = D3d12ComState.new()?
+        defer st.destroy()
+        let (base, len) = alloc_scratch(4)?
+        defer free_scratch(base, len)
+        let rsp = base + 0x100
+        let iid_va = base + 0x200
+        let out_va = base + 0x220
+        let dev = create_test_device(mut st, base, rsp)
+        assert iid_id3d12_fence().write_guest(iid_va)
+        set_stack_args(rsp, [out_va])
+        assert call_vtbl(mut st, dev, 36, 5, 0, iid_va, rsp) == S_OK.to_u64()
+        let fence = port_guest_mem.GuestMemSys.rd_u64(out_va)
+
+        for _ in 0u32..(FENCE_POLL_PAUSE_STREAK + 1u32) {
+            let p = prepare_fence_poll(mut st, fence)
+            assert p.value == 5u64
+        }
+        let p_pause = prepare_fence_poll(mut st, fence)
+        assert p_pause.value == 5u64
+        assert p_pause.action == .Pause && p_pause.pause_ns == FENCE_POLL_PAUSE_NS
+        assert fence_get_completed_value(mut st, fence) == 5u64
+
+        // Signal resets streak and advances observed value.
+        assert call_vtbl(mut st, fence, 10, 6, 0, 0, rsp) == S_OK.to_u64()
+        assert fence_poll_streak(st, fence) == 0u32
+        assert call_vtbl(mut st, fence, 8, 0, 0, 0, rsp) == 6u64
+        for _ in 0u32..5u32 {
+            assert call_vtbl(mut st, fence, 8, 0, 0, 0, rsp) == 6u64
+        }
+        assert fence_poll_streak(st, fence) == 5u32
+
+        // Already-reached SetEventOnCompletion(6, NULL) resets streak.
+        assert call_vtbl(mut st, fence, 9, 6, 0, 0, rsp) == S_OK.to_u64()
+        assert fence_poll_streak(st, fence) == 0u32
+
+        // Releasing a fence clears its slot before header VA recycling.
+        for _ in 0u32..4u32 {
+            assert call_vtbl(mut st, fence, 8, 0, 0, 0, rsp) == 6u64
+        }
+        assert call_vtbl(mut st, fence, 2, 0, 0, 0, rsp) == 0u64
+        assert fence_poll_streak(st, fence) == 0u32
+        set_stack_args(rsp, [out_va])
+        assert call_vtbl(mut st, dev, 36, 6, 0, iid_va, rsp) == S_OK.to_u64()
+        let fence2 = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert call_vtbl(mut st, fence2, 8, 0, 0, 0, rsp) == 6u64
+        assert fence_poll_streak(st, fence2) == 0u32
+    }
+}
+
+test "d3d12core layered device register size and create" {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+        let st = D3d12ComState.new()?
+        defer st.destroy()
+        let (base, len) = alloc_scratch(4)?
+        defer free_scratch(base, len)
+        let rsp = base + 0x100
+        let iid_va = base + 0x200
+        let reg_va = base + 0x300
+        let args_va = base + 0x600
+        let ids_va = base + 0x700
+        let idx_va = base + 0x740
+        let out_va = base + 0x800
+        assert iid_id3d12_device().write_guest(iid_va)
+
+        // 1. D3D12CoreRegisterLayers validation, atomic rejection, unaligned dedup, capacity.
+        assert call_export_u64(mut st, 10, 0, 0, 0, 0, rsp) == S_OK.to_u64()
+        assert call_export_u64(mut st, 10, 0, 1, 0, 0, rsp) == E_INVALIDARG.to_u64()
+        assert call_export_u64(mut st, 10, 0x1000u64, std.u64.MAX, 0, 0, rsp) == E_OUTOFMEMORY.to_u64()
+        assert call_export_u64(mut st, 10, reg_va, MAX_CUSTOM_LAYERS + 1u64, 0, 0, rsp) == E_OUTOFMEMORY.to_u64()
+
+        let valid = D3d12LayerRegistration {
+            layer_id: 0x20u32
+            reserved: 0u32
+            pfn_get_dependent_layers: TEST_LAYER_CB_OK
+            pfn_get_layered_device_size: TEST_LAYER_CB_OK
+            pfn_create_layered_device: TEST_LAYER_CB_OK
+        }
+        // Atomic rejection on built-in layer ID collision.
+        let collide = D3d12LayerRegistration {
+            layer_id: LAYER_ID_CORE
+            reserved: 0u32
+            pfn_get_dependent_layers: TEST_LAYER_CB_OK
+            pfn_get_layered_device_size: TEST_LAYER_CB_OK
+            pfn_create_layered_device: TEST_LAYER_CB_OK
+        }
+        assert valid.write_guest(reg_va)
+        assert collide.write_guest(reg_va + LAYER_REGISTRATION_SIZE)
+        assert call_export_u64(mut st, 10, reg_va, 2, 0, 0, rsp) == E_NOTIMPL.to_u64()
+        assert st.layers.len() == 0u64
+
+        // Atomic rejection on null callback.
+        let null_cb = D3d12LayerRegistration {
+            layer_id: 0x21u32
+            reserved: 0u32
+            pfn_get_dependent_layers: TEST_LAYER_CB_OK
+            pfn_get_layered_device_size: TEST_LAYER_CB_OK
+            pfn_create_layered_device: 0u64
+        }
+        assert valid.write_guest(reg_va)
+        assert null_cb.write_guest(reg_va + LAYER_REGISTRATION_SIZE)
+        assert call_export_u64(mut st, 10, reg_va, 2, 0, 0, rsp) == E_INVALIDARG.to_u64()
+        assert st.layers.len() == 0u64
+
+        // Unaligned +1 byte registration with canary bytes + idempotent deduplication.
+        port_guest_mem.GuestMemSys.wr_u8(reg_va, 0xAAu8)
+        port_guest_mem.GuestMemSys.wr_u8(reg_va + 1u64 + LAYER_REGISTRATION_SIZE, 0xBBu8)
+        assert valid.write_guest(reg_va + 1u64)
+        assert call_export_u64(mut st, 10, reg_va + 1u64, 1, 0, 0, rsp) == S_OK.to_u64()
+        assert call_export_u64(mut st, 10, reg_va + 1u64, 1, 0, 0, rsp) == S_OK.to_u64()
+        assert st.layers.len() == 1u64
+        assert port_guest_mem.GuestMemSys.rd_u8(reg_va) == 0xAAu8
+        assert port_guest_mem.GuestMemSys.rd_u8(reg_va + 1u64 + LAYER_REGISTRATION_SIZE) == 0xBBu8
+
+        // Fill to MAX_CUSTOM_LAYERS: duplicate succeeds, overflow returns E_OUTOFMEMORY.
+        for i in 1u64..MAX_CUSTOM_LAYERS {
+            let e = D3d12LayerRegistration {
+                layer_id: (0x100u64 + i).to_u32()
+                reserved: 0u32
+                pfn_get_dependent_layers: TEST_LAYER_CB_OK
+                pfn_get_layered_device_size: TEST_LAYER_CB_OK
+                pfn_create_layered_device: TEST_LAYER_CB_OK
+            }
+            assert e.write_guest(reg_va + 0x100u64)
+            assert call_export_u64(mut st, 10, reg_va + 0x100u64, 1, 0, 0, rsp) == S_OK.to_u64()
+        }
+        assert st.layers.len() == MAX_CUSTOM_LAYERS
+        assert call_export_u64(mut st, 10, reg_va + 1u64, 1, 0, 0, rsp) == S_OK.to_u64()
+        let over = D3d12LayerRegistration {
+            layer_id: 0x9999u32
+            reserved: 0u32
+            pfn_get_dependent_layers: TEST_LAYER_CB_OK
+            pfn_get_layered_device_size: TEST_LAYER_CB_OK
+            pfn_create_layered_device: TEST_LAYER_CB_OK
+        }
+        assert over.write_guest(reg_va + 0x100u64)
+        assert call_export_u64(mut st, 10, reg_va + 0x100u64, 1, 0, 0, rsp) == E_OUTOFMEMORY.to_u64()
+        st.layers.clear()
+
+        // 2. D3D12CoreGetLayeredDeviceSize built-in chain [0x0, 0x40, 0xFFFFFFFF] (unaligned +1).
+        port_guest_mem.GuestMemSys.wr_u32(ids_va, LAYER_ID_OUTERMOST)
+        port_guest_mem.GuestMemSys.wr_u32(ids_va + 4u64, LAYER_ID_DXGI)
+        port_guest_mem.GuestMemSys.wr_u32(ids_va + 8u64, LAYER_ID_CORE)
+        port_guest_mem.GuestMemSys.wr_u32(idx_va, BUILTIN_INDEX_OUTERMOST)
+        port_guest_mem.GuestMemSys.wr_u32(idx_va + 4u64, BUILTIN_INDEX_DXGI)
+        port_guest_mem.GuestMemSys.wr_u32(idx_va + 8u64, BUILTIN_INDEX_CORE)
+        let base_args = LayeredDeviceCreationArgs {
+            layer_memory: 0u64
+            layer_memory_size: 0u64
+            layer_ids: ids_va
+            layer_indices: idx_va
+            ddi_version: 0x000C_000A_0000_0000u64
+            feature_level: D3D_FEATURE_LEVEL_11_0
+            reserved: 0u32
+        }
+        port_guest_mem.GuestMemSys.wr_u8(args_va, 0x5Au8)
+        port_guest_mem.GuestMemSys.wr_u8(args_va + 1u64 + LAYERED_CREATION_ARGS_SIZE, 0xA5u8)
+        assert base_args.write_guest(args_va + 1u64)
+        assert call_export_u64(mut st, 9, 0, LAYERED_CREATION_ARGS_SIZE, 0, 0, rsp) == LAYERED_SIZE_ERROR
+        assert call_export_u64(mut st, 9, args_va + 1u64, 0x2Cu64, 0, 0, rsp) == LAYERED_SIZE_ERROR
+        assert call_export_u64(mut st, 9, args_va + 1u64, 0x34u64, 0, 0, rsp) == LAYERED_SIZE_ERROR
+        let builtin_total = OUTERMOST_LAYER_SIZE + DXGI_LAYER_SIZE + CORE_LAYER_SIZE
+        assert call_export_u64(mut st, 9, args_va + 1u64, LAYERED_CREATION_ARGS_SIZE, 0, 0, rsp) == builtin_total
+        assert port_guest_mem.GuestMemSys.rd_u8(args_va) == 0x5Au8
+        assert port_guest_mem.GuestMemSys.rd_u8(args_va + 1u64 + LAYERED_CREATION_ARGS_SIZE) == 0xA5u8
+
+        // Inner [0x40, 0xFFFFFFFF] and leaf [0xFFFFFFFF], plus `d3d12_core_get_layered_device_size_builtin`.
+        let inner_args = LayeredDeviceCreationArgs { layer_ids: ids_va + 4u64, layer_indices: idx_va + 4u64 }
+        assert inner_args.write_guest(args_va + 0x40u64)
+        assert d3d12_core_get_layered_device_size_builtin(args_va + 0x40u64, LAYERED_CREATION_ARGS_SIZE) == DXGI_LAYER_SIZE + CORE_LAYER_SIZE
+        let leaf_args = LayeredDeviceCreationArgs { layer_ids: ids_va + 8u64, layer_indices: idx_va + 8u64 }
+        assert leaf_args.write_guest(args_va + 0x80u64)
+        assert call_export_u64(mut st, 9, args_va + 0x80u64, LAYERED_CREATION_ARGS_SIZE, 0, 0, rsp) == CORE_LAYER_SIZE
+
+        // 3. D3D12CoreCreateLayeredDevice validation & genuine Metal device.
+        set_stack_args(rsp, [0u64])
+        assert call_export_u64(mut st, 8, args_va + 1u64, LAYERED_CREATION_ARGS_SIZE, 0, iid_va, rsp) == E_UNEXPECTED.to_u64()
+
+        // Unaligned out_device zeroed on E_INVALIDARG.
+        port_guest_mem.GuestMemSys.wr_u8(out_va, 0xCDu8)
+        port_guest_mem.GuestMemSys.wr_u8(out_va + 9u64, 0xDCu8)
+        port_guest_mem.GuestMemSys.wr_u64(out_va + 1u64, 0x1234_5678u64)
+        set_stack_args(rsp, [out_va + 1u64])
+        assert call_export_u64(mut st, 8, 0, LAYERED_CREATION_ARGS_SIZE, 0, iid_va, rsp) == E_INVALIDARG.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va + 1u64) == 0u64
+        assert port_guest_mem.GuestMemSys.rd_u8(out_va) == 0xCDu8
+        assert port_guest_mem.GuestMemSys.rd_u8(out_va + 9u64) == 0xDCu8
+
+        // Non-null p_outer and non-zero layer_memory rejected on outermost.
+        set_stack_args(rsp, [out_va + 16u64])
+        assert call_export_u64(mut st, 8, args_va + 1u64, LAYERED_CREATION_ARGS_SIZE, base, iid_va, rsp) == E_INVALIDARG.to_u64()
+        let bad_mem = LayeredDeviceCreationArgs { layer_memory: base, layer_ids: ids_va, layer_indices: idx_va }
+        assert bad_mem.write_guest(args_va + 0x40u64)
+        assert call_export_u64(mut st, 8, args_va + 0x40u64, LAYERED_CREATION_ARGS_SIZE, 0, iid_va, rsp) == E_INVALIDARG.to_u64()
+
+        // Direct inner layer rejected with E_UNEXPECTED.
+        assert inner_args.write_guest(args_va + 0x40u64)
+        assert call_export_u64(mut st, 8, args_va + 0x40u64, LAYERED_CREATION_ARGS_SIZE, 0, iid_va, rsp) == E_UNEXPECTED.to_u64()
+
+        // Feature level validation: bogus -> E_INVALIDARG, 9_1 / 12_2 -> DXGI_ERROR_UNSUPPORTED.
+        let bad_fl = LayeredDeviceCreationArgs { layer_ids: ids_va, layer_indices: idx_va, feature_level: 0xDEAD_BEEFu32 }
+        assert bad_fl.write_guest(args_va + 0x40u64)
+        assert call_export_u64(mut st, 8, args_va + 0x40u64, LAYERED_CREATION_ARGS_SIZE, 0, iid_va, rsp) == E_INVALIDARG.to_u64()
+        let fl_12_2 = LayeredDeviceCreationArgs { layer_ids: ids_va, layer_indices: idx_va, feature_level: 0xC200u32 }
+        assert fl_12_2.write_guest(args_va + 0x40u64)
+        assert call_export_u64(mut st, 8, args_va + 0x40u64, LAYERED_CREATION_ARGS_SIZE, 0, iid_va, rsp) == DXGI_ERROR_UNSUPPORTED.to_u64()
+
+        // Unknown IID -> E_NOINTERFACE.
+        assert iid_id3d12_debug().write_guest(iid_va + 32u64)
+        assert call_export_u64(mut st, 8, args_va + 1u64, LAYERED_CREATION_ARGS_SIZE, 0, iid_va + 32u64, rsp) == E_NOINTERFACE.to_u64()
+
+        // Valid unaligned [0x0, 0x40, 0xFFFFFFFF] creates real ID3D12Device.
+        set_stack_args(rsp, [out_va + 1u64])
+        let c_hr = dispatch_va(
+            mut st,
+            d3d12core_export_va(1u64),
+            Win64Args.from_host_call(args_va + 1u64, LAYERED_CREATION_ARGS_SIZE, 0, iid_va, rsp),
+        ) ?? 0xDEAD_BEEFu64
+        assert c_hr == S_OK.to_u64()
+        let created = port_guest_mem.GuestMemSys.rd_u64(out_va + 1u64)
+        assert created != 0u64
+        assert call_vtbl(mut st, created, 7, 0, 0, 0, rsp) == 1u64
+        assert call_vtbl(mut st, created, 37, 0, 0, 0, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, created, 2, 0, 0, 0, rsp) == 0u64
+
+        // 4. Custom layer registration + hook dispatch, overflow, failure, and revocation.
+        let fail_reg = D3d12LayerRegistration {
+            layer_id: 0x21u32
+            reserved: 0u32
+            pfn_get_dependent_layers: TEST_LAYER_CB_FAIL
+            pfn_get_layered_device_size: TEST_LAYER_CB_FAIL
+            pfn_create_layered_device: TEST_LAYER_CB_FAIL
+        }
+        let ovf_reg = D3d12LayerRegistration {
+            layer_id: 0x22u32
+            reserved: 0u32
+            pfn_get_dependent_layers: TEST_LAYER_CB_OVERFLOW
+            pfn_get_layered_device_size: TEST_LAYER_CB_OVERFLOW
+            pfn_create_layered_device: TEST_LAYER_CB_OVERFLOW
+        }
+        assert valid.write_guest(reg_va)
+        assert fail_reg.write_guest(reg_va + LAYER_REGISTRATION_SIZE)
+        assert ovf_reg.write_guest(reg_va + LAYER_REGISTRATION_SIZE * 2u64)
+        assert call_export_u64(mut st, 10, reg_va, 3, 0, 0, rsp) == S_OK.to_u64()
+
+        // Mid-chain [0x0, 0x20, 0x40, 0xFFFFFFFF].
+        port_guest_mem.GuestMemSys.wr_u32(ids_va, LAYER_ID_OUTERMOST)
+        port_guest_mem.GuestMemSys.wr_u32(ids_va + 4u64, 0x20u32)
+        port_guest_mem.GuestMemSys.wr_u32(idx_va, BUILTIN_INDEX_OUTERMOST)
+        port_guest_mem.GuestMemSys.wr_u32(idx_va + 4u64, 3u32)
+        let mid_args = LayeredDeviceCreationArgs { layer_ids: ids_va, layer_indices: idx_va }
+        assert mid_args.write_guest(args_va + 0x40u64)
+        // Standalone fails closed on unbridged custom layer.
+        assert call_export_u64(mut st, 9, args_va + 0x40u64, LAYERED_CREATION_ARGS_SIZE, 0, 0, rsp) == LAYERED_SIZE_ERROR
+        let custom_head = LayeredDeviceCreationArgs { layer_ids: ids_va + 4u64, layer_indices: idx_va + 4u64 }
+        assert custom_head.write_guest(args_va + 0x80u64)
+        set_stack_args(rsp, [out_va + 16u64])
+        assert call_export_u64(mut st, 8, args_va + 0x80u64, LAYERED_CREATION_ARGS_SIZE, 0, iid_va, rsp) == E_NOTIMPL.to_u64()
+        // Custom layer below outermost rejected with E_UNEXPECTED on create.
+        assert call_export_u64(mut st, 8, args_va + 0x40u64, LAYERED_CREATION_ARGS_SIZE, 0, iid_va, rsp) == E_UNEXPECTED.to_u64()
+
+        provide { TestLayeredWrap } {
+            let sz = dispatch_va_with_layers(
+                mut st,
+                export_va(9u64),
+                Win64Args.from_host_call(args_va + 0x40u64, LAYERED_CREATION_ARGS_SIZE, 0, 0, rsp),
+            ) ?? 0u64
+            assert sz == builtin_total + 0x100u64
+            let cr_ok = dispatch_va_with_layers(
+                mut st,
+                export_va(8u64),
+                Win64Args.from_host_call(args_va + 0x80u64, LAYERED_CREATION_ARGS_SIZE, 0, iid_va, rsp),
+            ) ?? 0xDEAD_BEEFu64
+            assert cr_ok == S_OK.to_u64()
+
+            // Failing custom layer (slot 4, id 0x21).
+            port_guest_mem.GuestMemSys.wr_u32(ids_va + 8u64, 0x21u32)
+            port_guest_mem.GuestMemSys.wr_u32(idx_va + 8u64, 4u32)
+            let fail_args = LayeredDeviceCreationArgs { layer_ids: ids_va + 8u64, layer_indices: idx_va + 8u64 }
+            assert fail_args.write_guest(args_va + 0xC0u64)
+            port_guest_mem.GuestMemSys.wr_u64(out_va + 16u64, 0xCAFEu64)
+            assert d3d12_core_create_layered_device_with_hook(
+                mut st, args_va + 0xC0u64, LAYERED_CREATION_ARGS_SIZE, 0, iid_va, out_va + 16u64,
+            ) == E_FAIL
+            assert port_guest_mem.GuestMemSys.rd_u64(out_va + 16u64) == 0u64
+
+            // Overflowing custom layer (slot 5, id 0x22) beneath outermost -> LAYERED_SIZE_ERROR.
+            port_guest_mem.GuestMemSys.wr_u32(ids_va + 4u64, 0x22u32)
+            port_guest_mem.GuestMemSys.wr_u32(idx_va + 4u64, 5u32)
+            assert d3d12_core_get_layered_device_size_with_hook(st, args_va + 0x40u64, LAYERED_CREATION_ARGS_SIZE) == LAYERED_SIZE_ERROR
+        }
+
+        // Revoked callback revalidation blocks both get_size and create_device without invoking hook.
+        port_guest_mem.GuestMemSys.wr_u32(ids_va + 4u64, 0x20u32)
+        port_guest_mem.GuestMemSys.wr_u32(idx_va + 4u64, 3u32)
+        provide { TestLayeredRevoked } {
+            assert d3d12_core_get_layered_device_size_with_hook(st, args_va + 0x80u64, LAYERED_CREATION_ARGS_SIZE) == LAYERED_SIZE_ERROR
+            assert d3d12_core_create_layered_device_with_hook(
+                mut st, args_va + 0x80u64, LAYERED_CREATION_ARGS_SIZE, 0, iid_va, out_va + 16u64,
+            ) == E_INVALIDARG
+        }
+
+        // Recursion depth guard rejects at MAX_LAYER_DEPTH.
+        st.layers.dispatch_depth = MAX_LAYER_DEPTH
+        assert call_export_u64(mut st, 9, args_va + 1u64, LAYERED_CREATION_ARGS_SIZE, 0, 0, rsp) == LAYERED_SIZE_ERROR
+        assert call_export_u64(mut st, 8, args_va + 1u64, LAYERED_CREATION_ARGS_SIZE, 0, iid_va, rsp) == E_UNEXPECTED.to_u64()
+        st.layers.dispatch_depth = 0u32
+    }
+}

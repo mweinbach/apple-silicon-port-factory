@@ -1361,7 +1361,7 @@ pub fn device_copy_descriptors(
                     }
                 }
             }
-            record_res_void(mut st, try be.dev.copy_descriptors_by_id(
+            record_res_void(mut st, try be.dev.copy_descriptors_by_id_direct(
                 chunk.to_u32(),
                 dst_span.id,
                 d_idx,
@@ -1390,7 +1390,7 @@ pub fn device_copy_descriptors_simple(
         return
     }
     let .Some(be) = take_backend(mut st) else { return }
-    let res = try be.dev.copy_descriptors_simple(
+    let res = try be.dev.copy_descriptors_simple_direct(
         num,
         d3d12_resources.CpuDescriptorHandle { ptr: dest_ptr },
         d3d12_resources.CpuDescriptorHandle { ptr: src_ptr },
@@ -2030,12 +2030,12 @@ priv fn align_up_guest(v: u64, align: u64) -> Option<u64> {
     (try port_bytes.align_up_u64(v, align)).ok()
 }
 
-/// `ID3D12Device2::CreatePipelineState` (slot 47).
-/// Parses the 8-byte-aligned `D3D12_PIPELINE_STATE_STREAM_DESC` subobject stream
-/// (subobject types `0..=28`) and delegates to `PipelineStore` compute or
 /// `ID3D12Device2::CreatePipelineState` (slot 47) stream parse + cache check.
-/// Parses the 8-byte-aligned `D3D12_PIPELINE_STATE_STREAM_DESC` subobject stream
-/// (subobject types `0..=28`) so misses can compile outside `D3d12ComState`.
+/// Preserves the legacy 3-variant `PreparedPso` return type by delegating to
+/// `device_prepare_stream_pso_async` (which uses `PipelineStore.prepare_mesh_pso`)
+/// and compiling mesh PSO misses synchronously when invoked through this entry
+/// point. Callers that compile mesh PSOs off-lock should call
+/// `device_prepare_stream_pso_async` + `device_adopt_mesh_pso` directly.
 pub fn device_prepare_pipeline_state(
     mut st: D3d12ComState,
     this_va: u64,
@@ -2043,331 +2043,11 @@ pub fn device_prepare_pipeline_state(
     riid_va: u64,
     pp_va: u64,
 ) -> PreparedPso needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
-    zero_out_ptr(pp_va)
-    let .Some(dh) = resolve_device(st, this_va) else { return .Done(E_INVALIDARG) }
-    if desc_va == 0 || !guest_range_ok(desc_va, 16) {
-        return .Done(E_INVALIDARG)
-    }
-    let size = port_guest_mem.GuestMemSys.rd_u64(desc_va)
-    let stream_va = port_guest_mem.GuestMemSys.rd_u64(desc_va + 8)
-    if stream_va == 0 || size == 0 || size > (1u64 << 20) || !guest_range_ok(stream_va, size) {
-        return .Done(E_INVALIDARG)
-    }
-    let rs_va: u64 = 0
-    let vs: Option<d3d12_pipeline.ShaderSource> = .None
-    let ps: Option<d3d12_pipeline.ShaderSource> = .None
-    let ds: Option<d3d12_pipeline.ShaderSource> = .None
-    let hs: Option<d3d12_pipeline.ShaderSource> = .None
-    let gs: Option<d3d12_pipeline.ShaderSource> = .None
-    let cs: Option<d3d12_pipeline.ShaderSource> = .None
-    let amp: Option<d3d12_pipeline.ShaderSource> = .None
-    let ms: Option<d3d12_pipeline.ShaderSource> = .None
-    let has_view_instancing = false
-    let has_stream_output = false
-    let blend = d3d12_pipeline.BlendDesc.default()
-    let sample_mask: u32 = 0xFFFF_FFFF
-    let rasterizer = d3d12_pipeline.RasterizerDesc.default()
-    let depth_stencil = d3d12_pipeline.D3dDepthStencilDesc.default()
-    let input_elements: Vec<shader_types.InputElement> = []
-    let strip_cut_value: u32 = 0
-    let topology_type: u32 = 3u32 // D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
-    let rtv_formats: Vec<u32> = []
-    let dsv_format: u32 = 0
-    let sample_count: u32 = 1u32
-
-    let off: u64 = 0
-    while off + 4 <= size {
-        let ty = port_guest_mem.GuestMemSys.rd_u32(stream_va + off)
-        let .Some((al, sz)) = stream_subobject_layout(ty) else { return .Done(E_INVALIDARG) }
-        let .Some(i) = align_up_guest(off + 4, al) else { return .Done(E_INVALIDARG) }
-        let .Some(end) = (try port_bytes.checked_add_u64(i, sz)).ok() else { return .Done(E_INVALIDARG) }
-        if end > size {
-            return .Done(E_INVALIDARG)
-        }
-        let q = stream_va + i
-        match ty {
-            0 => rs_va = port_guest_mem.GuestMemSys.rd_u64(q)
-            1 => match read_shader_bytecode_opt(q) {
-                .Ok(s) => vs = move s
-                .Err(hr) => return .Done(hr)
-            }
-            2 => match read_shader_bytecode_opt(q) {
-                .Ok(s) => ps = move s
-                .Err(hr) => return .Done(hr)
-            }
-            3 => match read_shader_bytecode_opt(q) {
-                .Ok(s) => ds = move s
-                .Err(hr) => return .Done(hr)
-            }
-            4 => match read_shader_bytecode_opt(q) {
-                .Ok(s) => hs = move s
-                .Err(hr) => return .Done(hr)
-            }
-            5 => match read_shader_bytecode_opt(q) {
-                .Ok(s) => gs = move s
-                .Err(hr) => return .Done(hr)
-            }
-            6 => match read_shader_bytecode_opt(q) {
-                .Ok(s) => cs = move s
-                .Err(hr) => return .Done(hr)
-            }
-            24 => match read_shader_bytecode_opt(q) {
-                .Ok(s) => amp = move s
-                .Err(hr) => return .Done(hr)
-            }
-            25 => match read_shader_bytecode_opt(q) {
-                .Ok(s) => ms = move s
-                .Err(hr) => return .Done(hr)
-            }
-            7 => has_stream_output = port_guest_mem.GuestMemSys.rd_u32(q + 8) != 0
-            8 => blend = read_blend_desc(q)
-            9 => sample_mask = port_guest_mem.GuestMemSys.rd_u32(q)
-            10 => rasterizer = read_rasterizer_desc(q)
-            27 => {
-                let r = read_rasterizer_desc(q)
-                r.depth_bias = std.f32.to_i32_sat(std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(q + 12)))
-                rasterizer = r
-            }
-            28 => {
-                let line_mode = port_guest_mem.GuestMemSys.rd_u32(q + 28)
-                rasterizer = d3d12_pipeline.RasterizerDesc {
-                    fill_mode: port_guest_mem.GuestMemSys.rd_u32(q)
-                    cull_mode: port_guest_mem.GuestMemSys.rd_u32(q + 4)
-                    front_counter_clockwise: port_guest_mem.GuestMemSys.rd_u32(q + 8).to_i32()
-                    depth_bias: std.f32.to_i32_sat(std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(q + 12)))
-                    depth_bias_clamp: std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(q + 16))
-                    slope_scaled_depth_bias: std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(q + 20))
-                    depth_clip_enable: port_guest_mem.GuestMemSys.rd_u32(q + 24).to_i32()
-                    multisample_enable: if line_mode == 2 || line_mode == 3 { 1i32 } else { 0i32 }
-                    antialiased_line_enable: if line_mode == 1 { 1i32 } else { 0i32 }
-                    forced_sample_count: port_guest_mem.GuestMemSys.rd_u32(q + 32)
-                    conservative_raster: port_guest_mem.GuestMemSys.rd_u32(q + 36)
-                }
-            }
-            11 | 21 => depth_stencil = read_depth_stencil_desc(q)
-            26 => {
-                depth_stencil = d3d12_pipeline.D3dDepthStencilDesc {
-                    depth_enable: port_guest_mem.GuestMemSys.rd_u32(q).to_i32()
-                    depth_write_mask: port_guest_mem.GuestMemSys.rd_u32(q + 4)
-                    depth_func: port_guest_mem.GuestMemSys.rd_u32(q + 8)
-                    stencil_enable: port_guest_mem.GuestMemSys.rd_u32(q + 12).to_i32()
-                    stencil_read_mask: port_guest_mem.GuestMemSys.rd_u8(q + 32)
-                    stencil_write_mask: port_guest_mem.GuestMemSys.rd_u8(q + 33)
-                    front_face: read_ds_op_desc(q + 16)
-                    back_face: read_ds_op_desc(q + 36)
-                }
-            }
-            12 => {
-                let il_ptr = port_guest_mem.GuestMemSys.rd_u64(q)
-                let il_count = port_guest_mem.GuestMemSys.rd_u32(q + 8).to_u64()
-                let .Some(elems) = read_input_elements_guest(il_ptr, il_count) else { return .Done(E_INVALIDARG) }
-                input_elements = move elems
-            }
-            13 => strip_cut_value = port_guest_mem.GuestMemSys.rd_u32(q)
-            14 => topology_type = port_guest_mem.GuestMemSys.rd_u32(q)
-            15 => {
-                let n = port_guest_mem.GuestMemSys.rd_u32(q + 32).to_u64()
-                if n > 8 {
-                    return .Done(E_INVALIDARG)
-                }
-                let fmts: Vec<u32> = Vec.with_capacity(n)
-                for k in 0u64..n {
-                    fmts.push(port_guest_mem.GuestMemSys.rd_u32(q + k * 4))
-                }
-                rtv_formats = move fmts
-            }
-            16 => dsv_format = port_guest_mem.GuestMemSys.rd_u32(q)
-            17 => {
-                let sc = port_guest_mem.GuestMemSys.rd_u32(q)
-                sample_count = if sc == 0 { 1u32 } else { sc }
-            }
-            22 => {
-                if port_guest_mem.GuestMemSys.rd_u32(q) > 1 {
-                    has_view_instancing = true
-                }
-            }
-            _ => {}
-        }
-        let .Some(next_off) = align_up_guest(end, 8) else { return .Done(E_INVALIDARG) }
-        off = next_off
-    }
-
-    if move cs is .Some(cs_src) {
-        let .Some(be) = take_backend(mut st) else { return .Done(DXGI_ERROR_DEVICE_REMOVED) }
-        let rem = check_device_alive_or_removed(be)
-        if rem != S_OK {
-            put_backend(mut st, move be)
-            return .Done(rem)
-        }
-        let rs_desc = match lookup_root_sig_desc_opt(st, be.psos, rs_va) {
-            .Ok(d) => move d
-            .Err(hr) => {
-                put_backend(mut st, move be)
-                return .Done(hr)
-            }
-        }
-        let pso_desc = d3d12_pipeline.ComputePipelineDesc {
-            shader: move cs_src
-            root_signature: move rs_desc
-        }
-        let key = pso_desc.cache_key()
-        return match (try be.psos.try_retain_compute_pso(key)) {
-            .Ok(.Some(cid)) => {
-                let hr = finish_compute_pso_id(mut st, this_va, dh, riid_va, pp_va, move be, cid, rs_va)
-                if st.trace_enabled && hr == S_OK {
-                    let pso_va = trace_created_va(hr, pp_va)
-                    if pso_va != 0u64 {
-                        let (_gfx, comp) = capture_stream_pso_trace(
-                            stream_va, size, rs_va, false, input_elements.view_of(), rtv_formats.view_of(),
-                            sample_mask, strip_cut_value, topology_type, dsv_format, sample_count,
-                        )
-                        trace_emit_compute_pso_snap(mut st, this_va, pso_va, comp)
-                    }
-                }
-                .Done(hr)
-            }
-            .Ok(.None) => {
-                put_backend(mut st, move be)
-                let pk = PsoPendingKey { key, pp_va }
-                store_pending_pso_rs(mut st, pk, rs_va)
-                if st.trace_enabled {
-                    let (_gfx, comp) = capture_stream_pso_trace(
-                        stream_va, size, rs_va, false, input_elements.view_of(), rtv_formats.view_of(),
-                        sample_mask, strip_cut_value, topology_type, dsv_format, sample_count,
-                    )
-                    trace_store_pending_compute_pso(mut st, pk, move comp)
-                }
-                .CompileCompute { key, desc: move pso_desc }
-            }
-            .Err(e) => {
-                st.last_error_msg = e.message()
-                put_backend(mut st, move be)
-                .Done(e.to_hresult())
-            }
-        }
-    }
-
-    if has_view_instancing {
-        return .Done(E_NOTIMPL)
-    }
-    if amp.is_some() || ms.is_some() {
-        let .Some(ms_src) = move ms else { return .Done(E_INVALIDARG) }
-        let .Some(be) = take_backend(mut st) else { return .Done(DXGI_ERROR_DEVICE_REMOVED) }
-        let rem = check_device_alive_or_removed(be)
-        if rem != S_OK {
-            put_backend(mut st, move be)
-            return .Done(rem)
-        }
-        let rs_desc = match lookup_root_sig_desc_opt(st, be.psos, rs_va) {
-            .Ok(d) => move d
-            .Err(hr) => {
-                put_backend(mut st, move be)
-                return .Done(hr)
-            }
-        }
-        let mdesc = d3d12_pipeline.MeshPipelineDesc {
-            amplification: move amp
-            mesh: move ms_src
-            pixel: move ps
-            root_signature: move rs_desc
-            blend: move blend
-            sample_mask
-            rasterizer
-            depth_stencil
-            rtv_formats: move rtv_formats
-            dsv_format
-            topology_type
-            sample_count
-        }
-        return match (try be.psos.create_mesh_pso(mdesc)) {
-            .Ok(mid) => {
-                let hr = finish_mesh_pso_id(mut st, this_va, dh, riid_va, pp_va, move be, mid, rs_va)
-                if st.trace_enabled && hr == S_OK {
-                    let pso_va = trace_created_va(hr, pp_va)
-                    if pso_va != 0u64 {
-                        let (gfx, _comp) = capture_stream_pso_trace(
-                            stream_va, size, rs_va, true, input_elements.view_of(), mdesc.rtv_formats.view_of(),
-                            sample_mask, strip_cut_value, topology_type, dsv_format, sample_count,
-                        )
-                        trace_emit_gfx_pso_snap(mut st, this_va, pso_va, gfx)
-                    }
-                }
-                .Done(hr)
-            }
-            .Err(e) => {
-                st.last_error_msg = e.message()
-                put_backend(mut st, move be)
-                .Done(e.to_hresult())
-            }
-        }
-    }
-    let .Some(vs_src) = move vs else { return .Done(E_INVALIDARG) }
-    let .Some(be) = take_backend(mut st) else { return .Done(DXGI_ERROR_DEVICE_REMOVED) }
-    let rem = check_device_alive_or_removed(be)
-    if rem != S_OK {
-        put_backend(mut st, move be)
-        return .Done(rem)
-    }
-    let rs_desc = match lookup_root_sig_desc_opt(st, be.psos, rs_va) {
-        .Ok(d) => move d
-        .Err(hr) => {
-            put_backend(mut st, move be)
-            return .Done(hr)
-        }
-    }
-    let pso_desc = d3d12_pipeline.GraphicsPipelineDesc {
-        vs: move vs_src
-        ps: move ps
-        hs: move hs
-        ds: move ds
-        gs: move gs
-        has_stream_output
-        root_signature: move rs_desc
-        blend: move blend
-        sample_mask
-        rasterizer
-        depth_stencil
-        input_elements: move input_elements
-        rtv_formats: move rtv_formats
-        dsv_format
-        topology_type
-        strip_cut_value
-        sample_count
-    }
-    let key = pso_desc.cache_key()
-    match (try be.psos.try_retain_graphics_pso(key)) {
-        .Ok(.Some(gid)) => {
-            let hr = finish_graphics_pso_id(mut st, this_va, dh, riid_va, pp_va, move be, gid, rs_va)
-            if st.trace_enabled && hr == S_OK {
-                let pso_va = trace_created_va(hr, pp_va)
-                if pso_va != 0u64 {
-                    let (gfx, _comp) = capture_stream_pso_trace(
-                        stream_va, size, rs_va, false, pso_desc.input_elements.view_of(), pso_desc.rtv_formats.view_of(),
-                        sample_mask, strip_cut_value, topology_type, dsv_format, sample_count,
-                    )
-                    trace_emit_gfx_pso_snap(mut st, this_va, pso_va, gfx)
-                }
-            }
-            .Done(hr)
-        }
-        .Ok(.None) => {
-            put_backend(mut st, move be)
-            let pk = PsoPendingKey { key, pp_va }
-            store_pending_pso_rs(mut st, pk, rs_va)
-            if st.trace_enabled {
-                let (gfx, _comp) = capture_stream_pso_trace(
-                    stream_va, size, rs_va, false, pso_desc.input_elements.view_of(), pso_desc.rtv_formats.view_of(),
-                    sample_mask, strip_cut_value, topology_type, dsv_format, sample_count,
-                )
-                trace_store_pending_graphics_pso(mut st, pk, move gfx)
-            }
-            .CompileGraphics { key, desc: move pso_desc }
-        }
-        .Err(e) => {
-            st.last_error_msg = e.message()
-            put_backend(mut st, move be)
-            .Done(e.to_hresult())
-        }
+    match device_prepare_stream_pso_async(mut st, this_va, desc_va, riid_va, pp_va) {
+        .Done(hr) => .Done(hr)
+        .CompileCompute { key, desc } => .CompileCompute { key, desc: move desc }
+        .CompileGraphics { key, desc } => .CompileGraphics { key, desc: move desc }
+        .CompileMesh { key, desc } => .Done(finish_prepared_mesh_pso(mut st, this_va, riid_va, pp_va, key, move desc))
     }
 }
 

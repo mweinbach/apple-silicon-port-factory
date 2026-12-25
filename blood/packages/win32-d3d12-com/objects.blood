@@ -130,6 +130,9 @@ pub fn queue_signal(
         .Err(e) => e.to_hresult()
     }
     put_backend(mut st, move be)
+    if hr == S_OK {
+        st.fence_poll.reset(fence_va)
+    }
     if st.trace_enabled && hr == S_OK {
         trace_emit_call(mut st, .QueueSignal { queue: this_va, fence: fence_va, value })
     }
@@ -791,22 +794,265 @@ priv fn dispatch_desc_heap_slots(
 }
 
 // ---------------------------------------------------------------------------
-// ID3D12Fence / ID3D12Fence1 (slots 8..=11)
+// ID3D12Fence / ID3D12Fence1 (slots 8..=11) + tight-poll backoff (`G2-5`)
 // ---------------------------------------------------------------------------
 
-/// `ID3D12Fence::GetCompletedValue` (slot 8, returns `u64` in `RAX`).
-pub fn fence_get_completed_value(
-    mut st: D3d12ComState,
-    this_va: u64,
+/// Direct-mapped per-fence poll tracking slots (zero heap allocation or TLS).
+pub const FENCE_POLL_SLOT_COUNT: u64 = 8u64
+/// Consecutive identical `GetCompletedValue` polls allowed before backoff engages.
+pub const FENCE_POLL_FAST_STREAK: u32 = 16u32
+/// Upper streak bound for lightweight acquire-fence spin before stronger yields.
+pub const FENCE_POLL_SPIN_STREAK: u32 = 64u32
+/// Streak threshold before stamping monotonic time and requesting micro-pauses.
+pub const FENCE_POLL_PAUSE_STREAK: u32 = 128u32
+/// Yield cadence mask during the `FENCE_POLL_SPIN_STREAK..FENCE_POLL_PAUSE_STREAK` band.
+pub const FENCE_POLL_YIELD_MASK: u32 = 15u32
+/// Bounded off-CPU micro-pause duration (25 us) once a tight poll exceeds `FENCE_POLL_PAUSE_STREAK`.
+pub const FENCE_POLL_PAUSE_NS: u64 = 25_000u64
+/// Maximum gap between consecutive polls (500 us) still considered a tight spin loop.
+/// Periodic (e.g. once-per-frame) queries exceed this gap and reset without pausing.
+pub const FENCE_POLL_TIGHT_GAP_NS: u64 = 500_000u64
+
+/// Backoff phase returned by `FencePollState.observe`.
+@derive(Copy, Eq, Show)
+pub enum FencePollAction {
+    None
+    Spin
+    Yield
+    YieldAndStamp
+    Pause
+}
+
+/// One direct-mapped per-fence tight-poll tracking slot (32 bytes, `Copy`).
+@derive(Copy, Default, Eq, Show)
+pub struct FencePollSlot {
+    pub fence_va: u64 = 0u64
+    pub last_val: u64 = 0u64
+    pub last_ns: u64 = 0u64
+    pub streak: u32 = 0u32
+    pub reserved: u32 = 0u32
+}
+
+/// Fixed-size per-fence tight-poll backoff tracker owned by `D3d12ComState`.
+pub struct FencePollState {
+    pub slots: [FencePollSlot; 8]
+}
+
+pub fn FencePollState.new() -> FencePollState {
+    FencePollState { slots: [FencePollSlot {}; 8] }
+}
+
+priv fn fence_poll_slot_index(fence_va: u64) -> u64 {
+    ((fence_va >> 4u64) ^ (fence_va >> 12u64)) & 7u64
+}
+
+/// Return `true` iff `now_ns` lies within `max_gap_ns` of a non-zero `last_ns`
+/// (saturating on equal/non-monotonic timestamps).
+pub fn should_pause_tight_poll(last_ns: u64, now_ns: u64, max_gap_ns: u64) -> bool {
+    last_ns != 0u64 && std.u64.saturating_sub(now_ns, last_ns) <= max_gap_ns
+}
+
+/// Record one `GetCompletedValue` observation for `fence_va` and return the
+/// resulting backoff action. Resets streak to `0` whenever the value changes.
+pub fn FencePollState.observe(mut fp: FencePollState, fence_va: u64, val: u64) -> FencePollAction {
+    let idx = fence_poll_slot_index(fence_va)
+    let cur = fp.slots[idx]
+    if cur.fence_va == fence_va && cur.last_val == val {
+        let streak = std.u32.saturating_add(cur.streak, 1u32)
+        fp.slots[idx].streak = streak
+        if streak <= FENCE_POLL_FAST_STREAK {
+            .None
+        } else if streak <= FENCE_POLL_SPIN_STREAK {
+            .Spin
+        } else if streak < FENCE_POLL_PAUSE_STREAK {
+            if (streak & FENCE_POLL_YIELD_MASK) == 0u32 { .Yield } else { .Spin }
+        } else if streak == FENCE_POLL_PAUSE_STREAK {
+            .YieldAndStamp
+        } else {
+            .Pause
+        }
+    } else {
+        fp.slots[idx] = FencePollSlot {
+            fence_va
+            last_val: val
+            last_ns: 0u64
+            streak: 0u32
+            reserved: 0u32
+        }
+        .None
+    }
+}
+
+/// Stamp monotonic time on `.YieldAndStamp` or compute the bounded pause
+/// duration on `.Pause`, resetting the streak to `1` without pausing when the
+/// gap exceeds `FENCE_POLL_TIGHT_GAP_NS`.
+pub fn FencePollState.evaluate_pause(
+    mut fp: FencePollState,
+    fence_va: u64,
+    action: FencePollAction,
+    now_ns: u64,
+) -> u64 {
+    let idx = fence_poll_slot_index(fence_va)
+    if fp.slots[idx].fence_va != fence_va {
+        return 0u64
+    }
+    if action == .YieldAndStamp {
+        fp.slots[idx].last_ns = now_ns
+        return 0u64
+    }
+    if action == .Pause {
+        if !should_pause_tight_poll(fp.slots[idx].last_ns, now_ns, FENCE_POLL_TIGHT_GAP_NS) {
+            fp.slots[idx].streak = 1u32
+            fp.slots[idx].last_ns = now_ns
+            return 0u64
+        }
+        fp.slots[idx].last_ns = now_ns
+        return FENCE_POLL_PAUSE_NS
+    }
+    0u64
+}
+
+/// Clear the tracked poll streak for `fence_va` if currently resident.
+pub fn FencePollState.reset(mut fp: FencePollState, fence_va: u64) {
+    let idx = fence_poll_slot_index(fence_va)
+    if fp.slots[idx].fence_va == fence_va {
+        fp.slots[idx] = FencePollSlot {}
+    }
+}
+
+/// Clear all tracked fence poll slots.
+pub fn FencePollState.reset_all(mut fp: FencePollState) {
+    fp.slots = [FencePollSlot {}; 8]
+}
+
+/// Return the consecutive identical-read streak for `fence_va` (`0` if untracked).
+pub fn FencePollState.streak_of(fp: FencePollState, fence_va: u64) -> u32 {
+    let idx = fence_poll_slot_index(fence_va)
+    if fp.slots[idx].fence_va == fence_va { fp.slots[idx].streak } else { 0u32 }
+}
+
+/// Outcome of `prepare_fence_poll` (24 bytes, `Copy`) so `port-runner` can
+/// invoke `pause_tight_poll(prep.pause_ns)` strictly after releasing its
+/// global `D3d12ComState` mutex.
+@derive(Copy, Eq, Show)
+pub struct PreparedFencePoll {
+    pub value: u64
+    pub action: FencePollAction
+    pub pause_ns: u64
+}
+
+/// Sleep briefly off-CPU via `std.sync.WaitFlag.wait_timeout`, clamped to
+/// `FENCE_POLL_PAUSE_NS` (25 us). Call outside any global `D3d12ComState` lock.
+pub fn pause_tight_poll(pause_ns: u64) {
+    if pause_ns == 0u64 {
+        return
+    }
+    let clamped = if pause_ns > FENCE_POLL_PAUSE_NS { FENCE_POLL_PAUSE_NS } else { pause_ns }
+    let wf = std.sync.WaitFlag.new()
+    let _ = wf.wait_timeout(clamped)
+    wf.close()
+}
+
+/// Reset the tracked tight-poll streak for `fence_va`.
+pub fn fence_poll_reset(mut st: D3d12ComState, fence_va: u64) {
+    st.fence_poll.reset(fence_va)
+}
+
+/// Return the consecutive identical-read streak for `fence_va`.
+pub fn fence_poll_streak(st: D3d12ComState, fence_va: u64) -> u32 {
+    st.fence_poll.streak_of(fence_va)
+}
+
+priv fn read_fence_completed(
+    st: D3d12ComState,
+    fid: d3d12_resources.FenceId,
 ) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
-    let .Some(f) = lookup_fence(st, this_va) else { return std.u64.MAX }
     match st.backend {
-        .Some(be) => match (try be.dev.fence_completed_value(f.id)) {
+        .Some(be) => match (try be.dev.fence_completed_value(fid)) {
             .Ok(val) => val
             .Err(_) => std.u64.MAX
         }
         .None => std.u64.MAX
     }
+}
+
+/// Sample `ID3D12Fence::GetCompletedValue` and advance per-fence tight-poll
+/// backoff without sleeping. Callers holding a global mutex (`port-runner`)
+/// should release the mutex before calling `pause_tight_poll(prep.pause_ns)`.
+pub fn prepare_fence_poll(
+    mut st: D3d12ComState,
+    this_va: u64,
+) -> PreparedFencePoll needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let .Some(f) = lookup_fence(st, this_va) else {
+        return PreparedFencePoll { value: std.u64.MAX, action: .None, pause_ns: 0u64 }
+    }
+    let val = read_fence_completed(st, f.id)
+    if val == std.u64.MAX {
+        return PreparedFencePoll { value: std.u64.MAX, action: .None, pause_ns: 0u64 }
+    }
+    let action = st.fence_poll.observe(this_va, val)
+    if action == .None {
+        return PreparedFencePoll { value: val, action: .None, pause_ns: 0u64 }
+    }
+    if action == .Spin {
+        port_guest_mem.fence(.Acquire)
+        return PreparedFencePoll { value: val, action: .Spin, pause_ns: 0u64 }
+    }
+    if action == .Yield {
+        port_guest_mem.fence(.SeqCst)
+        let val2 = read_fence_completed(st, f.id)
+        if val2 != val {
+            if val2 != std.u64.MAX {
+                let _ = st.fence_poll.observe(this_va, val2)
+            }
+            return PreparedFencePoll { value: val2, action: .None, pause_ns: 0u64 }
+        }
+        return PreparedFencePoll { value: val2, action: .Yield, pause_ns: 0u64 }
+    }
+    if action == .YieldAndStamp {
+        port_guest_mem.fence(.SeqCst)
+        let val2 = read_fence_completed(st, f.id)
+        if val2 != val {
+            if val2 != std.u64.MAX {
+                let _ = st.fence_poll.observe(this_va, val2)
+            }
+            return PreparedFencePoll { value: val2, action: .None, pause_ns: 0u64 }
+        }
+        let _ = st.fence_poll.evaluate_pause(this_va, .YieldAndStamp, std.sync.wait_clock_ns())
+        return PreparedFencePoll { value: val2, action: .YieldAndStamp, pause_ns: 0u64 }
+    }
+    let pause_ns = st.fence_poll.evaluate_pause(this_va, .Pause, std.sync.wait_clock_ns())
+    if pause_ns == 0u64 {
+        return PreparedFencePoll { value: val, action: .None, pause_ns: 0u64 }
+    }
+    PreparedFencePoll { value: val, action: .Pause, pause_ns }
+}
+
+/// `ID3D12Fence::GetCompletedValue` (slot 8, returns `u64` in `RAX`).
+///
+/// Updates per-fence tight-poll backoff without blocking off-CPU inside the
+/// `dispatch_va` call (so `port-runner` never sleeps while holding its global
+/// `D3d12ComState` mutex). Callers wanting the 25 us off-CPU `WaitFlag` pause
+/// should invoke `prepare_fence_poll` under the lock and `pause_tight_poll`
+/// after dropping it.
+pub fn fence_get_completed_value(
+    mut st: D3d12ComState,
+    this_va: u64,
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let prep = prepare_fence_poll(mut st, this_va)
+    if prep.action == .Pause {
+        port_guest_mem.fence(.SeqCst)
+        if lookup_fence(st, this_va) is .Some(f) {
+            let val2 = read_fence_completed(st, f.id)
+            if val2 != prep.value {
+                if val2 != std.u64.MAX {
+                    let _ = st.fence_poll.observe(this_va, val2)
+                }
+                return val2
+            }
+        }
+    }
+    prep.value
 }
 
 /// `ID3D12Fence::SetEventOnCompletion` (slot 9).
@@ -819,6 +1065,7 @@ pub fn fence_set_event_on_completion(
     value: u64,
     event_handle: u64,
 ) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    st.fence_poll.reset(this_va)
     let .Some(f) = lookup_fence(st, this_va) else { return E_INVALIDARG }
     if event_handle != 0 {
         return E_NOTIMPL
@@ -838,6 +1085,7 @@ pub fn fence_signal(
     this_va: u64,
     value: u64,
 ) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    st.fence_poll.reset(this_va)
     let .Some(f) = lookup_fence(st, this_va) else { return E_INVALIDARG }
     let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
     let hr = match (try be.dev.fence_signal_cpu(f.id, value)) {

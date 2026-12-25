@@ -377,20 +377,14 @@ priv fn dispatch_d3d12_device_child(
     E_NOTIMPL.to_u64()
 }
 
-/// Dispatch a synthetic `d3d12.dll` export or COM vtable thunk `va` using `args`.
-/// Returns `.None` when `va` does not lie on an aligned slot in `st`'s dispatch band.
-pub fn dispatch_va(
+priv fn dispatch_va_cold(
     mut st: D3d12ComState,
-    va: u64,
+    mid: u64,
     args: Win64Args,
-) -> Option<u64> needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
-    if !st.is_d3d12_va(va) {
-        return .None
-    }
-    let mid = (va - st.dispatch_base) / DISPATCH_STRIDE
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if mid < METHOD_DEVICE_BASE {
         if mid == 9 {
-            return .Some(d3d12_core_get_layered_device_size(args.rcx, args.u32(1)))
+            return d3d12_core_get_layered_device_size_with_state(st, args.rcx, args.rdx)
         }
         let ret: u32 = match mid {
             0 => d3d12_create_device(mut st, args.rcx, args.u32(1), args.r8, args.r9)
@@ -401,145 +395,191 @@ pub fn dispatch_va(
             5 => d3d12_get_debug_interface(args.rcx, args.rdx)
             6 => d3d12_enable_experimental_features(args.u32(0), args.rdx, args.r8, args.r9)
             7 => d3d12_create_device_factory_with_state(mut st, args.u32(0), args.rdx, args.r8, args.r9)
-            8 => d3d12_core_create_layered_device_with_state(mut st, args.rcx, args.u32(1), args.r8, args.r9, args.arg(4))
-            10 => d3d12_core_register_layers_stateful(args.rcx, args.u32(1))
+            8 => d3d12_core_create_layered_device_ex(mut st, args.rcx, args.rdx, args.r8, args.r9, args.arg(4))
+            10 => d3d12_core_register_layers_with_state(mut st, args.rcx, args.rdx)
             11 => d3d12_get_behavior_value(st, args.rcx, args.rdx)
             12 => d3d12_get_interface(mut st, args.rcx, args.rdx, args.r8)
             _ => E_NOTIMPL
         }
-        return .Some(ret.to_u64())
-    }
-    if mid < METHOD_QUEUE_BASE {
-        let slot = mid - METHOD_DEVICE_BASE
-        if slot < D3D12_OBJECT_VTABLE_LEN {
-            return .Some(dispatch_d3d12_object(mut st, slot, args))
-        }
-        return .Some(dispatch_device_slots(mut st, slot, args))
-    }
-    if mid < METHOD_ALLOCATOR_BASE {
-        let slot = mid - METHOD_QUEUE_BASE
-        if slot < D3D12_DEVICE_CHILD_VTABLE_LEN {
-            return .Some(dispatch_d3d12_device_child(mut st, slot, args))
-        }
-        return .Some(dispatch_queue_slots(mut st, slot, args))
+        return ret.to_u64()
     }
     if mid < METHOD_CMDLIST_BASE {
         let slot = mid - METHOD_ALLOCATOR_BASE
         if slot < D3D12_DEVICE_CHILD_VTABLE_LEN {
-            return .Some(dispatch_d3d12_device_child(mut st, slot, args))
+            return dispatch_d3d12_device_child(mut st, slot, args)
         }
-        return .Some(if slot == 8 { allocator_reset(mut st, args.rcx).to_u64() } else { E_NOTIMPL.to_u64() })
-    }
-    if mid < METHOD_RESOURCE_BASE {
-        let slot = mid - METHOD_CMDLIST_BASE
-        if slot < D3D12_DEVICE_CHILD_VTABLE_LEN {
-            return .Some(dispatch_d3d12_device_child(mut st, slot, args))
-        }
-        return .Some(dispatch_cmdlist_slots(mut st, slot, args))
-    }
-    if mid < METHOD_HEAP_BASE {
-        let slot = mid - METHOD_RESOURCE_BASE
-        if slot < D3D12_DEVICE_CHILD_VTABLE_LEN {
-            return .Some(dispatch_d3d12_device_child(mut st, slot, args))
-        }
-        return .Some(dispatch_resource_slots(mut st, slot, args))
+        return if slot == 8 { allocator_reset(mut st, args.rcx).to_u64() } else { E_NOTIMPL.to_u64() }
     }
     if mid < METHOD_DESC_HEAP_BASE {
         let slot = mid - METHOD_HEAP_BASE
         if slot < D3D12_DEVICE_CHILD_VTABLE_LEN {
-            return .Some(dispatch_d3d12_device_child(mut st, slot, args))
+            return dispatch_d3d12_device_child(mut st, slot, args)
         }
-        return .Some(match slot {
+        return match slot {
             8 => heap_get_desc(mut st, args.rcx, args.rdx)
             9 => {
                 zero_out_ptr(args.r8) // GetProtectedResourceSession
                 E_NOTIMPL.to_u64()
             }
             _ => E_NOTIMPL.to_u64()
-        })
-    }
-    if mid < METHOD_FENCE_BASE {
-        let slot = mid - METHOD_DESC_HEAP_BASE
-        if slot < D3D12_DEVICE_CHILD_VTABLE_LEN {
-            return .Some(dispatch_d3d12_device_child(mut st, slot, args))
         }
-        return .Some(dispatch_desc_heap_slots(mut st, slot, args))
-    }
-    if mid < METHOD_PSO_BASE {
-        let slot = mid - METHOD_FENCE_BASE
-        if slot < D3D12_DEVICE_CHILD_VTABLE_LEN {
-            return .Some(dispatch_d3d12_device_child(mut st, slot, args))
-        }
-        return .Some(dispatch_fence_slots(mut st, slot, args))
     }
     if mid < METHOD_ROOT_SIG_BASE {
         let slot = mid - METHOD_PSO_BASE
         if slot < D3D12_DEVICE_CHILD_VTABLE_LEN {
-            return .Some(dispatch_d3d12_device_child(mut st, slot, args))
+            return dispatch_d3d12_device_child(mut st, slot, args)
         }
-        return .Some(dispatch_pso_slots(mut st, slot, args))
+        return dispatch_pso_slots(mut st, slot, args)
     }
     if mid < METHOD_BLOB_BASE {
-        let slot = mid - METHOD_ROOT_SIG_BASE
-        return .Some(dispatch_d3d12_device_child(mut st, slot, args))
+        return dispatch_d3d12_device_child(mut st, mid - METHOD_ROOT_SIG_BASE, args)
     }
     if mid < METHOD_ROOT_SIG_DESER_BASE {
         let slot = mid - METHOD_BLOB_BASE
         if slot < IUNKNOWN_VTABLE_LEN {
-            return .Some(dispatch_iunknown(mut st, slot, args))
+            return dispatch_iunknown(mut st, slot, args)
         }
-        return .Some(match slot {
+        return match slot {
             3 => blob_get_buffer_pointer(st, args.rcx)
             4 => blob_get_buffer_size(st, args.rcx)
             _ => E_NOTIMPL.to_u64()
-        })
+        }
     }
     if mid < METHOD_VERSIONED_ROOT_SIG_DESER_BASE {
         let slot = mid - METHOD_ROOT_SIG_DESER_BASE
         if slot < IUNKNOWN_VTABLE_LEN {
-            return .Some(dispatch_iunknown(mut st, slot, args))
+            return dispatch_iunknown(mut st, slot, args)
         }
-        return .Some(if slot == 3 { root_sig_deser_get_desc(st, args.rcx) } else { E_NOTIMPL.to_u64() })
+        return if slot == 3 { root_sig_deser_get_desc(st, args.rcx) } else { E_NOTIMPL.to_u64() }
     }
     if mid < METHOD_QUERY_HEAP_BASE {
         let slot = mid - METHOD_VERSIONED_ROOT_SIG_DESER_BASE
         if slot < IUNKNOWN_VTABLE_LEN {
-            return .Some(dispatch_iunknown(mut st, slot, args))
+            return dispatch_iunknown(mut st, slot, args)
         }
-        return .Some(match slot {
+        return match slot {
             3 => versioned_root_sig_deser_get_at_version(mut st, args.rcx, args.u32(1), args.r8).to_u64()
             4 => versioned_root_sig_deser_get_unconverted(st, args.rcx)
             _ => E_NOTIMPL.to_u64()
-        })
+        }
     }
     if mid < METHOD_COMMAND_SIG_BASE {
-        let slot = mid - METHOD_QUERY_HEAP_BASE
-        return .Some(dispatch_d3d12_device_child(mut st, slot, args))
+        return dispatch_d3d12_device_child(mut st, mid - METHOD_QUERY_HEAP_BASE, args)
     }
     if mid < METHOD_TOOLS_BASE {
-        let slot = mid - METHOD_COMMAND_SIG_BASE
-        return .Some(dispatch_d3d12_device_child(mut st, slot, args))
+        return dispatch_d3d12_device_child(mut st, mid - METHOD_COMMAND_SIG_BASE, args)
     }
     if mid < METHOD_DRED_SETTINGS_BASE {
-        return .Some(dispatch_tools_slots(mut st, mid - METHOD_TOOLS_BASE, args))
+        return dispatch_tools_slots(mut st, mid - METHOD_TOOLS_BASE, args)
     }
     if mid < METHOD_APP_IDENTITY_BASE {
-        return .Some(dispatch_dred_settings_slots(mut st, mid - METHOD_DRED_SETTINGS_BASE, args))
+        return dispatch_dred_settings_slots(mut st, mid - METHOD_DRED_SETTINGS_BASE, args)
     }
     if mid < METHOD_DEVICE_FACTORY_BASE {
-        return .Some(dispatch_app_identity_slots(mut st, mid - METHOD_APP_IDENTITY_BASE, args))
+        return dispatch_app_identity_slots(mut st, mid - METHOD_APP_IDENTITY_BASE, args)
     }
     if mid < METHOD_DEVICE_CONFIG_BASE {
-        return .Some(dispatch_device_factory_slots(mut st, mid - METHOD_DEVICE_FACTORY_BASE, args))
+        return dispatch_device_factory_slots(mut st, mid - METHOD_DEVICE_FACTORY_BASE, args)
     }
     if mid < METHOD_SDK_CONFIG_BASE {
-        return .Some(dispatch_device_config_slots(mut st, mid - METHOD_DEVICE_CONFIG_BASE, args))
+        return dispatch_device_config_slots(mut st, mid - METHOD_DEVICE_CONFIG_BASE, args)
     }
     if mid < METHOD_STATE_OBJECT_BASE {
-        return .Some(dispatch_sdk_config_slots(mut st, mid - METHOD_SDK_CONFIG_BASE, args))
+        return dispatch_sdk_config_slots(mut st, mid - METHOD_SDK_CONFIG_BASE, args)
     }
     if mid < METHOD_STATE_OBJECT_PROPS_BASE {
-        return .Some(dispatch_d3d12_device_child(mut st, mid - METHOD_STATE_OBJECT_BASE, args))
+        return dispatch_d3d12_device_child(mut st, mid - METHOD_STATE_OBJECT_BASE, args)
     }
-    .Some(dispatch_state_object_props_slots(mut st, mid - METHOD_STATE_OBJECT_PROPS_BASE, args))
+    dispatch_state_object_props_slots(mut st, mid - METHOD_STATE_OBJECT_PROPS_BASE, args)
+}
+
+/// Dispatch a synthetic `d3d12.dll` export or COM vtable thunk `va` using `args`.
+/// Returns `.None` when `va` does not lie on an aligned slot in `st`'s dispatch band.
+///
+/// Ordered with the hottest classes (`CmdList`, then `Device`, followed by
+/// `DescHeap`, `Resource`, `Fence`, `Queue`) first as single-range checks so
+/// `SetGraphicsRootDescriptorTable` and `CopyDescriptorsSimple` hit branches
+/// #1 and #2 before falling through to `dispatch_va_cold`.
+pub fn dispatch_va(
+    mut st: D3d12ComState,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let base = st.dispatch_base
+    let span = TOTAL_METHOD_COUNT * DISPATCH_STRIDE
+    if base > std.u64.MAX - span || va < base {
+        return .None
+    }
+    let off = va - base
+    if off >= span || (off & (DISPATCH_STRIDE - 1)) != 0 {
+        return .None
+    }
+    let mid = off / DISPATCH_STRIDE
+    if mid >= METHOD_CMDLIST_BASE && mid < METHOD_RESOURCE_BASE {
+        let slot = mid - METHOD_CMDLIST_BASE
+        if slot >= D3D12_DEVICE_CHILD_VTABLE_LEN {
+            return .Some(dispatch_cmdlist_slots(mut st, slot, args))
+        }
+        return .Some(dispatch_d3d12_device_child(mut st, slot, args))
+    }
+    if mid >= METHOD_DEVICE_BASE && mid < METHOD_QUEUE_BASE {
+        let slot = mid - METHOD_DEVICE_BASE
+        if slot >= D3D12_OBJECT_VTABLE_LEN {
+            return .Some(dispatch_device_slots(mut st, slot, args))
+        }
+        return .Some(dispatch_d3d12_object(mut st, slot, args))
+    }
+    if mid >= METHOD_DESC_HEAP_BASE && mid < METHOD_FENCE_BASE {
+        let slot = mid - METHOD_DESC_HEAP_BASE
+        if slot >= D3D12_DEVICE_CHILD_VTABLE_LEN {
+            return .Some(dispatch_desc_heap_slots(mut st, slot, args))
+        }
+        return .Some(dispatch_d3d12_device_child(mut st, slot, args))
+    }
+    if mid >= METHOD_RESOURCE_BASE && mid < METHOD_HEAP_BASE {
+        let slot = mid - METHOD_RESOURCE_BASE
+        if slot >= D3D12_DEVICE_CHILD_VTABLE_LEN {
+            return .Some(dispatch_resource_slots(mut st, slot, args))
+        }
+        return .Some(dispatch_d3d12_device_child(mut st, slot, args))
+    }
+    if mid >= METHOD_FENCE_BASE && mid < METHOD_PSO_BASE {
+        let slot = mid - METHOD_FENCE_BASE
+        if slot >= D3D12_DEVICE_CHILD_VTABLE_LEN {
+            return .Some(dispatch_fence_slots(mut st, slot, args))
+        }
+        return .Some(dispatch_d3d12_device_child(mut st, slot, args))
+    }
+    if mid >= METHOD_QUEUE_BASE && mid < METHOD_ALLOCATOR_BASE {
+        let slot = mid - METHOD_QUEUE_BASE
+        if slot >= D3D12_DEVICE_CHILD_VTABLE_LEN {
+            return .Some(dispatch_queue_slots(mut st, slot, args))
+        }
+        return .Some(dispatch_d3d12_device_child(mut st, slot, args))
+    }
+    .Some(dispatch_va_cold(mut st, mid, args))
+}
+
+/// Same as `dispatch_va`, routing `D3D12Core{CreateLayeredDevice,GetLayeredDeviceSize,RegisterLayers}`
+/// through `LayeredDeviceHook` for custom layer callback validation and invocation.
+pub fn dispatch_va_with_layers(
+    mut st: D3d12ComState,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys, LayeredDeviceHook } {
+    if st.is_d3d12_va(va) {
+        let mid = (va - st.dispatch_base) / DISPATCH_STRIDE
+        if mid == 8u64 {
+            return .Some(d3d12_core_create_layered_device_with_hook(
+                mut st, args.rcx, args.rdx, args.r8, args.r9, args.arg(4),
+            ).to_u64())
+        }
+        if mid == 9u64 {
+            return .Some(d3d12_core_get_layered_device_size_with_hook(st, args.rcx, args.rdx))
+        }
+        if mid == 10u64 {
+            return .Some(d3d12_core_register_layers_with_hook(mut st, args.rcx, args.rdx).to_u64())
+        }
+    }
+    dispatch_va(mut st, va, args)
 }

@@ -728,6 +728,10 @@ pub struct D3d12ComState {
     /// Pending root-signature guest VAs between `device_prepare_*_pso` and
     /// `device_adopt_*_pso` / `finish_prepared_pso` (empty when idle).
     pub pending_pso_rs: Map<PsoPendingKey, u64> = Map.new()
+    /// Per-fence tight-poll backoff tracker (8 direct-mapped slots, zero heap/TLS).
+    pub fence_poll: FencePollState = FencePollState.new()
+    /// Instance-owned custom layered-device registry (`D3D12CoreRegisterLayers`).
+    pub layers: LayerRegistry = LayerRegistry.new()
     /// Single-branch fast gate for `PORT_D3D12_TRACE` binary recording (off by default).
     pub trace_enabled: bool = false
     /// Active binary trace recorder (`None` when `trace_enabled == false`).
@@ -1017,6 +1021,8 @@ pub fn D3d12ComState.new_at(
         next_state_object_id: 1u64
         rt_accels: d3d12_extras.RtAccelRegistry.new()
         pending_pso_rs: Map.new()
+        fence_poll: FencePollState.new()
+        layers: LayerRegistry.new()
         trace_enabled: false
         trace: .None
         backend: .None
@@ -1463,6 +1469,9 @@ priv fn com_remove_slot_on_zero(mut st: D3d12ComState, h: ComHandle) -> Option<C
     let i = h.index.to_u64()
     let .Some(entry) = std.mem.replace(mut st.slots[i].entry, .None) else { return .None }
     let _ = st.va_to_slot.remove(entry.guest_va)
+    if entry.payload is .Fence(_) {
+        st.fence_poll.reset(entry.guest_va)
+    }
     // Zero header in place and push its VA onto `free_headers` for reuse.
     port_guest_mem.GuestMemSys.wr_u64(entry.guest_va, 0)
     port_guest_mem.GuestMemSys.wr_u64(entry.guest_va + 8, 0)
@@ -2094,6 +2103,8 @@ pub fn D3d12ComState.destroy(
     st.destroyed = true
     st.disable_trace()
     st.pending_pso_rs = Map.new()
+    st.fence_poll.reset_all()
+    st.layers.clear()
 
     let taken_slots = std.mem.replace(mut st.slots, [])
     let be_opt = take_backend(mut st)

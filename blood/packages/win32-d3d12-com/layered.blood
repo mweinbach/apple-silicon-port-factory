@@ -1,0 +1,615 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Direct3D 12 layered device registration, sizing, and creation
+/// (`D3D12CoreRegisterLayers`, `D3D12CoreGetLayeredDeviceSize`, and
+/// `D3D12CoreCreateLayeredDevice`).
+///
+/// Built-in core layers (`[0x0, 0x40, 0xFFFFFFFF]` at fixed indices `[0, 1, 2]`)
+/// construct genuine Metal 4-backed `ID3D12Device` instances via
+/// `d3d12_create_device`. Custom layers occupy bounded per-`D3d12ComState`
+/// slots `3..3 + MAX_CUSTOM_LAYERS` (zero global or TLS slots) with atomic
+/// batch validation, exact 32-byte deduplication, and optional callback
+/// validation/invocation via `LayeredDeviceHook`.
+namespace win32_d3d12_com
+
+/// `E_UNEXPECTED` (`0x8000_FFFF`).
+pub const E_UNEXPECTED: u32 = 0x8000_FFFFu32
+
+/// Required byte size of `SD3D12LayeredDeviceCreationArgs` (`0x30`).
+pub const LAYERED_CREATION_ARGS_SIZE: u64 = 0x30u64
+
+/// Byte size of `D3D12_LAYER_REGISTRATION` (`0x20`).
+pub const LAYER_REGISTRATION_SIZE: u64 = 0x20u64
+
+/// Error sentinel returned by `D3D12CoreGetLayeredDeviceSize` on validation or
+/// callback failure (`UINT64_MAX` / `(SIZE_T)-1`).
+pub const LAYERED_SIZE_ERROR: u64 = std.u64.MAX
+
+/// Built-in layer IDs for outermost (`0x0`), DXGI (`0x40`), and core (`0xFFFFFFFF`).
+pub const LAYER_ID_OUTERMOST: u32 = 0x0000_0000u32
+pub const LAYER_ID_DXGI: u32 = 0x0000_0040u32
+pub const LAYER_ID_CORE: u32 = 0xFFFF_FFFFu32
+
+/// Fixed 0-based indices for the 3 built-in core D3D12 layers.
+pub const BUILTIN_INDEX_OUTERMOST: u32 = 0u32
+pub const BUILTIN_INDEX_DXGI: u32 = 1u32
+pub const BUILTIN_INDEX_CORE: u32 = 2u32
+pub const BUILTIN_LAYER_COUNT: u64 = 3u64
+
+/// Per-layer byte sizes for the 3 built-in core D3D12 layers.
+pub const OUTERMOST_LAYER_SIZE: u64 = 0x80u64
+pub const DXGI_LAYER_SIZE: u64 = 0x540u64
+pub const CORE_LAYER_SIZE: u64 = 0x1880u64
+
+/// Maximum number of unique custom layers accepted by `D3D12CoreRegisterLayers`.
+pub const MAX_CUSTOM_LAYERS: u64 = 64u64
+
+/// Maximum nested layer-dispatch recursion depth.
+pub const MAX_LAYER_DEPTH: u32 = 16u32
+
+/// Lowest valid Windows user-space VA (first 64 KiB is permanently reserved).
+priv const LAYERED_MIN_GUEST_ADDR: u64 = 0x10000u64
+
+/// 32-byte (`0x20`) `D3D12_LAYER_REGISTRATION` passed to `D3D12CoreRegisterLayers`.
+@derive(Copy, Default, Eq, Show)
+pub struct D3d12LayerRegistration {
+    /// Layer identifier (`0x0`, `0x40`, `0xFFFFFFFF` are reserved for built-ins).
+    pub layer_id: u32 = 0u32
+    /// Alignment padding (participates in exact 32-byte deduplication).
+    pub reserved: u32 = 0u32
+    /// `HRESULT (WINAPI *)(UINT layer_id, SIZE_T *num_layers, UINT *layers)`.
+    pub pfn_get_dependent_layers: u64 = 0u64
+    /// `SIZE_T (WINAPI *)(UINT layer_id, const void *args, SIZE_T size)`.
+    pub pfn_get_layered_device_size: u64 = 0u64
+    /// `HRESULT (WINAPI *)(UINT layer_id, const void *args, SIZE_T size, ID3D12LayeredDevice *outer, REFIID riid, void **out_device)`.
+    pub pfn_create_layered_device: u64 = 0u64
+}
+
+/// 48-byte (`0x30`) `SD3D12LayeredDeviceCreationArgs` passed to
+/// `D3D12CoreGetLayeredDeviceSize` and `D3D12CoreCreateLayeredDevice`.
+@derive(Copy, Default, Eq, Show)
+pub struct LayeredDeviceCreationArgs {
+    /// Pre-allocated layer memory block (`0` on outermost entry).
+    pub layer_memory: u64 = 0u64
+    /// Remaining byte length of `layer_memory` (`0` on outermost entry).
+    pub layer_memory_size: u64 = 0u64
+    /// Pointer to `u32` layer ID array (advanced by `+4` per hop).
+    pub layer_ids: u64 = 0u64
+    /// Pointer to `u32` registered-layer index array (advanced by `+4` per hop).
+    pub layer_indices: u64 = 0u64
+    /// Packed D3D12 DDI interface and build version (`(Interface << 32) | Build`).
+    pub ddi_version: u64 = 0u64
+    /// Requested `D3D_FEATURE_LEVEL` (`0` defaults to `D3D_FEATURE_LEVEL_11_0`).
+    pub feature_level: u32 = 0u32
+    /// Structure tail padding.
+    pub reserved: u32 = 0u32
+}
+
+/// Resolved entry in the built-in + custom layer table.
+@derive(Copy, Eq, Show)
+pub enum LayerEntry {
+    BuiltinOutermost
+    BuiltinDxgi
+    BuiltinCore
+    Custom(D3d12LayerRegistration)
+}
+
+/// Per-`D3d12ComState` custom layer registry (zero global or TLS slots).
+pub struct LayerRegistry {
+    pub custom: Vec<D3d12LayerRegistration> = []
+    pub dispatch_depth: u32 = 0u32
+}
+
+pub fn LayerRegistry.new() -> LayerRegistry {
+    LayerRegistry { custom: [], dispatch_depth: 0u32 }
+}
+
+pub fn LayerRegistry.len(reg: LayerRegistry) -> u64 {
+    reg.custom.len()
+}
+
+pub fn LayerRegistry.clear(mut reg: LayerRegistry) {
+    reg.custom.clear()
+    reg.dispatch_depth = 0u32
+}
+
+pub fn LayerRegistry.lookup(reg: LayerRegistry, index: u32) -> Option<LayerEntry> {
+    match index {
+        BUILTIN_INDEX_OUTERMOST => .Some(.BuiltinOutermost)
+        BUILTIN_INDEX_DXGI => .Some(.BuiltinDxgi)
+        BUILTIN_INDEX_CORE => .Some(.BuiltinCore)
+        n => {
+            let idx = n.to_u64()
+            if idx < BUILTIN_LAYER_COUNT {
+                return .None
+            }
+            let slot = idx - BUILTIN_LAYER_COUNT
+            if slot >= reg.custom.len() {
+                return .None
+            }
+            .Some(.Custom(reg.custom[slot]))
+        }
+    }
+}
+
+/// Optional callback validation and guest invocation hook for custom layers
+/// registered via `D3D12CoreRegisterLayers`. Keeps `dispatch_va`'s `needs` row
+/// unchanged while allowing `port-runner` to plug in executable-page checks
+/// and Win64 callback dispatch via `dispatch_va_with_layers` / `*_with_hook`.
+pub service LayeredDeviceHook default LayeredDeviceHook.Standalone {
+    fn valid_callback(addr: u64) -> bool
+    fn invoke_get_size(cb: u64, layer_id: u32, next_args_va: u64, size: u64) -> u64
+    fn invoke_create_device(
+        cb: u64,
+        layer_id: u32,
+        next_args_va: u64,
+        size: u64,
+        outer_va: u64,
+        riid_va: u64,
+        out_va: u64,
+    ) -> u32
+}
+
+/// Default standalone layer: accepts non-null, non-overflowing guest callback
+/// addresses at or above `0x10000` during registration and fails closed when
+/// invoking an unbridged custom callback (`LAYERED_SIZE_ERROR` / `E_NOTIMPL`).
+pub layer LayeredDeviceHook.Standalone: LayeredDeviceHook {
+    fn valid_callback(addr: u64) -> bool {
+        addr >= LAYERED_MIN_GUEST_ADDR && guest_range_ok(addr, 4u64)
+    }
+    fn invoke_get_size(_cb: u64, _layer_id: u32, _next_args_va: u64, _size: u64) -> u64 {
+        LAYERED_SIZE_ERROR
+    }
+    fn invoke_create_device(
+        _cb: u64,
+        _layer_id: u32,
+        _next_args_va: u64,
+        _size: u64,
+        _outer_va: u64,
+        _riid_va: u64,
+        _out_va: u64,
+    ) -> u32 {
+        E_NOTIMPL
+    }
+}
+
+priv fn is_builtin_layer_id(id: u32) -> bool {
+    id == LAYER_ID_OUTERMOST || id == LAYER_ID_DXGI || id == LAYER_ID_CORE
+}
+
+priv fn layered_guest_range_ok(addr: u64, len: u64) -> bool {
+    addr >= LAYERED_MIN_GUEST_ADDR && guest_range_ok(addr, len)
+}
+
+priv fn read_layered_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !layered_guest_range_ok(addr, 4u64) {
+        return .None
+    }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+/// Read an unaligned 32-byte `D3D12_LAYER_REGISTRATION` from guest memory.
+pub fn D3d12LayerRegistration.read_guest(addr: u64) -> Option<D3d12LayerRegistration> needs { port_guest_mem.GuestMemSys } {
+    if !layered_guest_range_ok(addr, LAYER_REGISTRATION_SIZE) {
+        return .None
+    }
+    .Some(D3d12LayerRegistration {
+        layer_id: port_guest_mem.GuestMemSys.rd_u32(addr)
+        reserved: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64)
+        pfn_get_dependent_layers: port_guest_mem.GuestMemSys.rd_u64(addr + 8u64)
+        pfn_get_layered_device_size: port_guest_mem.GuestMemSys.rd_u64(addr + 16u64)
+        pfn_create_layered_device: port_guest_mem.GuestMemSys.rd_u64(addr + 24u64)
+    })
+}
+
+/// Write an unaligned 32-byte `D3D12_LAYER_REGISTRATION` to guest memory.
+pub fn D3d12LayerRegistration.write_guest(r: D3d12LayerRegistration, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !layered_guest_range_ok(addr, LAYER_REGISTRATION_SIZE) {
+        return false
+    }
+    port_guest_mem.GuestMemSys.wr_u32(addr, r.layer_id)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 4u64, r.reserved)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 8u64, r.pfn_get_dependent_layers)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 16u64, r.pfn_get_layered_device_size)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 24u64, r.pfn_create_layered_device)
+    true
+}
+
+/// Read an unaligned 48-byte `SD3D12LayeredDeviceCreationArgs` from guest memory.
+pub fn LayeredDeviceCreationArgs.read_guest(addr: u64) -> Option<LayeredDeviceCreationArgs> needs { port_guest_mem.GuestMemSys } {
+    if !layered_guest_range_ok(addr, LAYERED_CREATION_ARGS_SIZE) {
+        return .None
+    }
+    .Some(LayeredDeviceCreationArgs {
+        layer_memory: port_guest_mem.GuestMemSys.rd_u64(addr)
+        layer_memory_size: port_guest_mem.GuestMemSys.rd_u64(addr + 8u64)
+        layer_ids: port_guest_mem.GuestMemSys.rd_u64(addr + 16u64)
+        layer_indices: port_guest_mem.GuestMemSys.rd_u64(addr + 24u64)
+        ddi_version: port_guest_mem.GuestMemSys.rd_u64(addr + 32u64)
+        feature_level: port_guest_mem.GuestMemSys.rd_u32(addr + 40u64)
+        reserved: port_guest_mem.GuestMemSys.rd_u32(addr + 44u64)
+    })
+}
+
+/// Write an unaligned 48-byte `SD3D12LayeredDeviceCreationArgs` to guest memory.
+pub fn LayeredDeviceCreationArgs.write_guest(a: LayeredDeviceCreationArgs, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !layered_guest_range_ok(addr, LAYERED_CREATION_ARGS_SIZE) {
+        return false
+    }
+    port_guest_mem.GuestMemSys.wr_u64(addr, a.layer_memory)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 8u64, a.layer_memory_size)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 16u64, a.layer_ids)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 24u64, a.layer_indices)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 32u64, a.ddi_version)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 40u64, a.feature_level)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 44u64, a.reserved)
+    true
+}
+
+priv fn advance_layered_args(
+    args: LayeredDeviceCreationArgs,
+) -> Option<(u32, u32, LayeredDeviceCreationArgs)> needs { port_guest_mem.GuestMemSys } {
+    let .Some(layer_id) = read_layered_u32(args.layer_ids) else { return .None }
+    let .Some(layer_index) = read_layered_u32(args.layer_indices) else { return .None }
+    let .Ok(next_ids) = try port_bytes.checked_add_u64(args.layer_ids, 4u64) else { return .None }
+    let .Ok(next_indices) = try port_bytes.checked_add_u64(args.layer_indices, 4u64) else { return .None }
+    let next_args = LayeredDeviceCreationArgs {
+        layer_memory: args.layer_memory
+        layer_memory_size: args.layer_memory_size
+        layer_ids: next_ids
+        layer_indices: next_indices
+        ddi_version: args.ddi_version
+        feature_level: args.feature_level
+        reserved: args.reserved
+    }
+    .Some((layer_id, layer_index, next_args))
+}
+
+priv fn read_layered_args_step(
+    p_args_va: u64,
+    size: u64,
+) -> Option<(LayeredDeviceCreationArgs, u32, u32, LayeredDeviceCreationArgs)> needs { port_guest_mem.GuestMemSys } {
+    if size != LAYERED_CREATION_ARGS_SIZE {
+        return .None
+    }
+    let .Some(args) = LayeredDeviceCreationArgs.read_guest(p_args_va) else { return .None }
+    let .Some((layer_id, layer_index, next_args)) = advance_layered_args(args) else { return .None }
+    .Some((args, layer_id, layer_index, next_args))
+}
+
+priv fn validate_builtin_inner_chain(
+    next_args: LayeredDeviceCreationArgs,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(dxgi_id) = read_layered_u32(next_args.layer_ids) else { return false }
+    let .Some(dxgi_idx) = read_layered_u32(next_args.layer_indices) else { return false }
+    if dxgi_id != LAYER_ID_DXGI || dxgi_idx != BUILTIN_INDEX_DXGI {
+        return false
+    }
+    let .Ok(core_ids_ptr) = try port_bytes.checked_add_u64(next_args.layer_ids, 4u64) else { return false }
+    let .Ok(core_idx_ptr) = try port_bytes.checked_add_u64(next_args.layer_indices, 4u64) else { return false }
+    let .Some(core_id) = read_layered_u32(core_ids_ptr) else { return false }
+    let .Some(core_idx) = read_layered_u32(core_idx_ptr) else { return false }
+    core_id == LAYER_ID_CORE && core_idx == BUILTIN_INDEX_CORE
+}
+
+priv fn resolve_layered_feature_level(raw: u32) -> Result<u32, u32> {
+    match raw {
+        0u32 => .Ok(D3D_FEATURE_LEVEL_11_0)
+        0xB000u32 | 0xB100u32 | 0xC000u32 | 0xC100u32 => .Ok(raw)
+        0x9100u32 | 0x9200u32 | 0x9300u32 | 0xA000u32 | 0xA100u32 | 0xC200u32 => .Err(DXGI_ERROR_UNSUPPORTED)
+        _ => .Err(E_INVALIDARG)
+    }
+}
+
+priv fn slice_contains_reg(xs: [D3d12LayerRegistration], needle: D3d12LayerRegistration) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Register one or more `D3D12_LAYER_REGISTRATION` entries atomically using
+/// `LayeredDeviceHook.valid_callback` to validate all callback pointers.
+pub fn d3d12_core_register_layers_with_hook(
+    mut st: D3d12ComState,
+    layers_va: u64,
+    num_layers: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, LayeredDeviceHook } {
+    if num_layers == 0u64 {
+        return S_OK
+    }
+    if layers_va == 0u64 {
+        return E_INVALIDARG
+    }
+    let .Ok(byte_len) = try port_bytes.checked_mul_u64(num_layers, LAYER_REGISTRATION_SIZE) else {
+        return E_OUTOFMEMORY
+    }
+    if num_layers > MAX_CUSTOM_LAYERS {
+        return E_OUTOFMEMORY
+    }
+    if !layered_guest_range_ok(layers_va, byte_len) {
+        return E_INVALIDARG
+    }
+    let batch: Vec<D3d12LayerRegistration> = Vec.with_capacity(num_layers)
+    for i in 0u64..num_layers {
+        let .Some(ea) = checked_elem_addr(layers_va, i, LAYER_REGISTRATION_SIZE) else { return E_INVALIDARG }
+        let .Some(entry) = D3d12LayerRegistration.read_guest(ea) else { return E_INVALIDARG }
+        if !LayeredDeviceHook.valid_callback(entry.pfn_get_dependent_layers)
+            || !LayeredDeviceHook.valid_callback(entry.pfn_get_layered_device_size)
+            || !LayeredDeviceHook.valid_callback(entry.pfn_create_layered_device)
+        {
+            return E_INVALIDARG
+        }
+        if is_builtin_layer_id(entry.layer_id) {
+            return E_NOTIMPL
+        }
+        if !slice_contains_reg(batch.view_of(), entry) {
+            batch.push(entry)
+        }
+    }
+    let new_unique: u64 = 0u64
+    for i in 0u64..batch.len() {
+        if !slice_contains_reg(st.layers.custom.view_of(), batch[i]) {
+            new_unique += 1u64
+        }
+    }
+    if std.u64.saturating_add(st.layers.custom.len(), new_unique) > MAX_CUSTOM_LAYERS {
+        return E_OUTOFMEMORY
+    }
+    for i in 0u64..batch.len() {
+        let entry = batch[i]
+        if !slice_contains_reg(st.layers.custom.view_of(), entry) {
+            st.layers.custom.push(entry)
+        }
+    }
+    S_OK
+}
+
+/// Stateful `D3D12CoreRegisterLayers(pLayers, NumLayers)` using
+/// `LayeredDeviceHook.Standalone` (preserves `dispatch_va`'s `needs` set).
+pub fn d3d12_core_register_layers_with_state(
+    mut st: D3d12ComState,
+    layers_va: u64,
+    num_layers: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    provide { LayeredDeviceHook.Standalone } {
+        d3d12_core_register_layers_with_hook(mut st, layers_va, num_layers)
+    }
+}
+
+priv fn get_layered_size_step(
+    reg: LayerRegistry,
+    args: LayeredDeviceCreationArgs,
+    depth: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, LayeredDeviceHook } {
+    if depth >= MAX_LAYER_DEPTH {
+        return LAYERED_SIZE_ERROR
+    }
+    let .Some((layer_id, layer_index, next_args)) = advance_layered_args(args) else {
+        return LAYERED_SIZE_ERROR
+    }
+    let .Some(entry) = reg.lookup(layer_index) else {
+        return LAYERED_SIZE_ERROR
+    }
+    match entry {
+        .BuiltinOutermost => {
+            if layer_id != LAYER_ID_OUTERMOST {
+                return LAYERED_SIZE_ERROR
+            }
+            let inner = get_layered_size_step(reg, next_args, depth + 1u32)
+            if inner == LAYERED_SIZE_ERROR {
+                return LAYERED_SIZE_ERROR
+            }
+            (try port_bytes.checked_add_u64(OUTERMOST_LAYER_SIZE, inner)).ok() ?? LAYERED_SIZE_ERROR
+        }
+        .BuiltinDxgi => {
+            if layer_id != LAYER_ID_DXGI {
+                return LAYERED_SIZE_ERROR
+            }
+            let inner = get_layered_size_step(reg, next_args, depth + 1u32)
+            if inner == LAYERED_SIZE_ERROR {
+                return LAYERED_SIZE_ERROR
+            }
+            (try port_bytes.checked_add_u64(DXGI_LAYER_SIZE, inner)).ok() ?? LAYERED_SIZE_ERROR
+        }
+        .BuiltinCore => {
+            if layer_id != LAYER_ID_CORE {
+                return LAYERED_SIZE_ERROR
+            }
+            CORE_LAYER_SIZE
+        }
+        .Custom(creg) => {
+            if layer_id != creg.layer_id {
+                return LAYERED_SIZE_ERROR
+            }
+            if !LayeredDeviceHook.valid_callback(creg.pfn_get_layered_device_size) {
+                return LAYERED_SIZE_ERROR
+            }
+            let .Some(tmp) = alloc_rw_chunk(LAYERED_CREATION_ARGS_SIZE) else {
+                return LAYERED_SIZE_ERROR
+            }
+            let _ = next_args.write_guest(tmp.base)
+            let out = LayeredDeviceHook.invoke_get_size(
+                creg.pfn_get_layered_device_size,
+                layer_id,
+                tmp.base,
+                LAYERED_CREATION_ARGS_SIZE,
+            )
+            free_arena_chunk(tmp)
+            out
+        }
+    }
+}
+
+/// Query cumulative layered-device allocation size along the layer chain using
+/// `LayeredDeviceHook` for custom layers.
+pub fn d3d12_core_get_layered_device_size_with_hook(
+    st: D3d12ComState,
+    p_args_va: u64,
+    size: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, LayeredDeviceHook } {
+    if size != LAYERED_CREATION_ARGS_SIZE || st.layers.dispatch_depth >= MAX_LAYER_DEPTH {
+        return LAYERED_SIZE_ERROR
+    }
+    let .Some(args) = LayeredDeviceCreationArgs.read_guest(p_args_va) else {
+        return LAYERED_SIZE_ERROR
+    }
+    get_layered_size_step(st.layers, args, st.layers.dispatch_depth)
+}
+
+/// Stateful `D3D12CoreGetLayeredDeviceSize(pArgs, Size)` using
+/// `LayeredDeviceHook.Standalone` (preserves `dispatch_va`'s `needs` set).
+pub fn d3d12_core_get_layered_device_size_with_state(
+    st: D3d12ComState,
+    p_args_va: u64,
+    size: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    provide { LayeredDeviceHook.Standalone } {
+        d3d12_core_get_layered_device_size_with_hook(st, p_args_va, size)
+    }
+}
+
+/// Evaluate cumulative size for a pure built-in layer chain starting at `args`
+/// without holding a `D3d12ComState` borrow.
+pub fn d3d12_core_get_layered_device_size_builtin(
+    p_args_va: u64,
+    size: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if size != LAYERED_CREATION_ARGS_SIZE {
+        return LAYERED_SIZE_ERROR
+    }
+    let .Some(args) = LayeredDeviceCreationArgs.read_guest(p_args_va) else {
+        return LAYERED_SIZE_ERROR
+    }
+    let empty = LayerRegistry.new()
+    provide { LayeredDeviceHook.Standalone } {
+        get_layered_size_step(empty, args, 0u32)
+    }
+}
+
+priv fn create_layered_device_inner(
+    mut st: D3d12ComState,
+    args: LayeredDeviceCreationArgs,
+    layer_id: u32,
+    entry: LayerEntry,
+    next_args: LayeredDeviceCreationArgs,
+    p_outer_va: u64,
+    riid_va: u64,
+    iid: Guid,
+    out_device_va: u64,
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys, LayeredDeviceHook } {
+    match entry {
+        .BuiltinOutermost => {
+            if layer_id != LAYER_ID_OUTERMOST {
+                return E_INVALIDARG
+            }
+            if args.layer_memory != 0u64 || args.layer_memory_size != 0u64 || p_outer_va != 0u64 {
+                return E_INVALIDARG
+            }
+            if !validate_builtin_inner_chain(next_args) {
+                return E_UNEXPECTED
+            }
+            let level = match resolve_layered_feature_level(args.feature_level) {
+                .Ok(fl) => fl
+                .Err(hr) => return hr
+            }
+            if !ComKind.supports_iid(.Device, iid) {
+                return E_NOINTERFACE
+            }
+            let hr = d3d12_create_device(mut st, 0u64, level, riid_va, out_device_va)
+            if hr >= 0x8000_0000u32 {
+                return hr
+            }
+            let created = read_guest_u64(out_device_va) ?? 0u64
+            if created == 0u64 {
+                return E_FAIL
+            }
+            S_OK
+        }
+        .BuiltinDxgi => if layer_id != LAYER_ID_DXGI { E_INVALIDARG } else { E_UNEXPECTED }
+        .BuiltinCore => if layer_id != LAYER_ID_CORE { E_INVALIDARG } else { E_UNEXPECTED }
+        .Custom(creg) => {
+            if layer_id != creg.layer_id {
+                return E_INVALIDARG
+            }
+            if !LayeredDeviceHook.valid_callback(creg.pfn_create_layered_device) {
+                return E_INVALIDARG
+            }
+            let .Some(tmp) = alloc_rw_chunk(LAYERED_CREATION_ARGS_SIZE + 8u64) else {
+                return E_OUTOFMEMORY
+            }
+            let tmp_out_va = tmp.base + LAYERED_CREATION_ARGS_SIZE
+            let _ = next_args.write_guest(tmp.base)
+            let _ = write_guest_u64(tmp_out_va, 0u64)
+            let hr = LayeredDeviceHook.invoke_create_device(
+                creg.pfn_create_layered_device,
+                layer_id,
+                tmp.base,
+                LAYERED_CREATION_ARGS_SIZE,
+                p_outer_va,
+                riid_va,
+                tmp_out_va,
+            )
+            let produced = read_guest_u64(tmp_out_va) ?? 0u64
+            free_arena_chunk(tmp)
+            if hr >= 0x8000_0000u32 {
+                let _ = write_guest_u64(out_device_va, 0u64)
+                return hr
+            }
+            let _ = write_guest_u64(out_device_va, produced)
+            hr
+        }
+    }
+}
+
+/// Create a layered D3D12 device backed by `d3d12_create_device` (built-in
+/// `[0x0, 0x40, 0xFFFFFFFF]` chain) or a registered custom layer via
+/// `LayeredDeviceHook`.
+pub fn d3d12_core_create_layered_device_with_hook(
+    mut st: D3d12ComState,
+    p_args_va: u64,
+    size: u64,
+    p_outer_va: u64,
+    riid_va: u64,
+    out_device_va: u64,
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys, LayeredDeviceHook } {
+    if !layered_guest_range_ok(out_device_va, 8u64) {
+        return E_UNEXPECTED
+    }
+    let _ = write_guest_u64(out_device_va, 0u64)
+    let .Some((args, layer_id, layer_index, next_args)) = read_layered_args_step(p_args_va, size) else {
+        return E_INVALIDARG
+    }
+    if !layered_guest_range_ok(riid_va, GUID_SIZE) {
+        return E_INVALIDARG
+    }
+    let .Some(iid) = Guid.read_guest(riid_va) else { return E_INVALIDARG }
+    let .Some(entry) = st.layers.lookup(layer_index) else { return E_INVALIDARG }
+    if st.layers.dispatch_depth >= MAX_LAYER_DEPTH {
+        return E_UNEXPECTED
+    }
+    st.layers.dispatch_depth += 1u32
+    let hr = create_layered_device_inner(
+        mut st, args, layer_id, entry, next_args, p_outer_va, riid_va, iid, out_device_va,
+    )
+    st.layers.dispatch_depth = std.u32.saturating_sub(st.layers.dispatch_depth, 1u32)
+    hr
+}
+
+/// Stateful `D3D12CoreCreateLayeredDevice` with full 64-bit `SIZE_T` parameter
+/// using `LayeredDeviceHook.Standalone`.
+pub fn d3d12_core_create_layered_device_ex(
+    mut st: D3d12ComState,
+    p_args_va: u64,
+    size: u64,
+    p_outer_va: u64,
+    riid_va: u64,
+    out_device_va: u64,
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    provide { LayeredDeviceHook.Standalone } {
+        d3d12_core_create_layered_device_with_hook(
+            mut st, p_args_va, size, p_outer_va, riid_va, out_device_va,
+        )
+    }
+}

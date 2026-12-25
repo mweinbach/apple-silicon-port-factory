@@ -266,23 +266,24 @@ pub fn d3d12_create_device_factory_with_state(
 }
 
 /// Stateful `D3D12CoreCreateLayeredDevice(pUnknown0, Size0, pUnknown1, riid, ppvDevice)`.
+/// Delegates to `d3d12_core_create_layered_device_ex` (built-in `[0x0, 0x40, 0xFFFFFFFF]`
+/// chain + registered custom layers).
 pub fn d3d12_core_create_layered_device_with_state(
     mut st: D3d12ComState,
-    _p_param: u64,
-    _param_size: u32,
+    p_param: u64,
+    param_size: u32,
     p_adapter_or_outer: u64,
     riid_va: u64,
     ppv_device_va: u64,
 ) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
-    zero_out_ptr(ppv_device_va)
-    if riid_va == 0 || ppv_device_va == 0 {
-        return E_INVALIDARG
-    }
-    let .Some(riid) = Guid.read_guest(riid_va) else { return E_INVALIDARG }
-    if !ComKind.supports_iid(.Device, riid) {
-        return E_NOINTERFACE
-    }
-    d3d12_create_device(mut st, p_adapter_or_outer, D3D_FEATURE_LEVEL_11_0, riid_va, ppv_device_va)
+    d3d12_core_create_layered_device_ex(
+        mut st,
+        p_param,
+        param_size.to_u64(),
+        p_adapter_or_outer,
+        riid_va,
+        ppv_device_va,
+    )
 }
 
 /// Stateful wrapper for `D3D12CoreRegisterLayers(pLayers, NumLayers)`.
