@@ -1,0 +1,809 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room optional `PORT_D3D12_TRACE` (`AW2DTRC\0` v1) binary trace recorder
+/// layered over `trace_format.StreamWriter` (1 MiB chunk buffer + XXH64 blob
+/// dedup) and `trace_format.UploadPageTracker` (4 KiB dirty-page delta diff).
+///
+/// Zero-overhead when disabled: `D3d12ComState.trace_enabled` is `false` and
+/// `D3d12ComState.trace` is `.None`. Every COM hook guards on `if st.trace_enabled`
+/// before calling into this module, performing zero heap allocations, zero
+/// hashing, and zero guest-memory copies while tracing is off.
+///
+/// Non-linear state & unchanged `dispatch_va` `needs`: flushed chunks from
+/// `StreamWriter` spill into a single per-recorder `std.hot` shared `Bytes` box
+/// allocated once on `enable_trace_*` and released on `disable_trace` /
+/// `destroy`. Callers with `std.sys.Fs` call `flush_trace_pending()` whenever
+/// `trace_has_pending_flush()` returns `true` (e.g. after a 1 MiB chunk rolls
+/// over) and `flush_trace()` / `close_trace()` on `Present` and shutdown.
+namespace win32_d3d12_com
+
+priv const MAX_PENDING_PSO_META: u64 = 1024u64
+priv const MAX_TRACE_UPLOAD_BYTES: u64 = MAX_SUBRESOURCE_IO_SIZE
+
+/// Key matching a `device_prepare_*_pso` call with its subsequent
+/// `device_adopt_*_pso` or `finish_prepared_pso` completion across threads.
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct PsoPendingKey {
+    pub key: shader_types.Hash128 = shader_types.Hash128.zero()
+    pub pp_va: u64 = 0u64
+}
+
+/// Output mode for an active `D3d12TraceRecorder`.
+@derive(Eq, Show)
+pub enum D3d12TraceMode {
+    /// Append flushed 1 MiB chunks to a host filesystem path via `std.sys.Fs`.
+    Path(str)
+    /// Hold flushed chunks in memory until drained via `flush_trace_to_sink` or `drain_trace_bytes`.
+    Sink
+}
+
+@derive(Copy, Eq)
+priv struct TrackedUploadMeta {
+    cpu_ptr: u64
+    size: u64
+}
+
+priv struct PendingComputePsoTrace {
+    rs_va: u64
+    cs: Vec<u8>
+    flags: u32
+}
+
+priv struct PendingGfxPsoTrace {
+    rs_va: u64
+    is_mesh: bool
+    amp: Vec<u8>
+    mesh: Vec<u8>
+    vs: Vec<u8>
+    ps: Vec<u8>
+    ds: Vec<u8>
+    hs: Vec<u8>
+    gs: Vec<u8>
+    stream_output: Vec<u8>
+    blend: Vec<u8>
+    sample_mask: u32
+    rasterizer: Vec<u8>
+    raster_version: u8
+    depth_stencil: Vec<u8>
+    depth_stencil_version: u8
+    input_layout: Vec<u8>
+    ib_strip_cut_value: u32
+    primitive_topology_type: u32
+    rtv_formats_le: Vec<u8>
+    dsv_format: u32
+    sample_count: u32
+    sample_quality: u32
+    node_mask: u32
+    flags: u32
+}
+
+/// Active per-`D3d12ComState` binary trace recorder (absent when disabled).
+pub struct D3d12TraceRecorder {
+    priv mode: D3d12TraceMode
+    priv writer: trace_format.StreamWriter
+    priv sink_box: u64
+    priv drained_bytes: u64
+    priv start_tick: u64
+    priv tick_freq: u64
+    priv thread_map: Map<u64, u16>
+    priv next_thread: u32
+    priv last_tid: u64
+    priv last_thread_idx: u16
+    priv uploads: trace_format.UploadPageTracker
+    priv upload_meta: Map<u64, TrackedUploadMeta>
+    priv upload_scratch: Vec<u8>
+    priv pending_compute_pso: Map<PsoPendingKey, PendingComputePsoTrace>
+    priv pending_graphics_pso: Map<PsoPendingKey, PendingGfxPsoTrace>
+    priv suppress_release: bool
+    priv error_count: u64
+    priv last_error: str
+}
+
+priv layer BoxTraceSink(box_id: u64): trace_format.TraceSink {
+    fn write_all(bytes: [u8]) fails { trace_format.StreamError } {
+        if box_id == 0u64 {
+            fail .Sink { message: "trace sink box unavailable" }
+        }
+        let ok = std.hot.try_with_box_mut<std.bytes.Bytes, bool>(box_id, { mut b =>
+            b.push_bytes(bytes)
+            true
+        })
+        if !(ok is .Some(true)) {
+            fail .Sink { message: "trace sink box invalid or busy" }
+        }
+    }
+    fn flush() fails { trace_format.StreamError } {}
+}
+
+priv fn take_trace(mut st: D3d12ComState) -> Option<D3d12TraceRecorder> {
+    std.mem.replace(mut st.trace, .None)
+}
+
+priv fn put_trace(mut st: D3d12ComState, move rec: D3d12TraceRecorder) {
+    st.trace = .Some(move rec)
+}
+
+priv fn note_trace_err(mut rec: D3d12TraceRecorder, msg: str) {
+    if rec.error_count < std.u64.MAX {
+        rec.error_count += 1u64
+    }
+    if rec.last_error.is_empty() {
+        rec.last_error = msg.clone()
+    }
+}
+
+priv fn new_recorder(
+    move mode: D3d12TraceMode,
+    buf_cap: u64,
+) -> D3d12TraceRecorder needs { port_guest_mem.GuestMemSys } {
+    let sink_box: u64 = match std.hot.try_box_new_shared<std.bytes.Bytes>(std.bytes.Bytes.new()) {
+        .Ok(h) => h
+        .Err(_) => 0u64
+    }
+    let raw_freq = port_guest_mem.cntfrq()
+    let tick_freq = if raw_freq == 0u64 { FALLBACK_TIMESTAMP_FREQUENCY } else { raw_freq }
+    D3d12TraceRecorder {
+        mode: move mode
+        writer: trace_format.StreamWriter.with_buffer_capacity(buf_cap)
+        sink_box
+        drained_bytes: 0u64
+        start_tick: port_guest_mem.cntvct()
+        tick_freq
+        thread_map: Map.new()
+        next_thread: 0u32
+        last_tid: 0u64
+        last_thread_idx: 0u16
+        uploads: trace_format.UploadPageTracker.new()
+        upload_meta: Map.new()
+        upload_scratch: []
+        pending_compute_pso: Map.new()
+        pending_graphics_pso: Map.new()
+        suppress_release: false
+        error_count: 0u64
+        last_error: ""
+    }
+}
+
+priv fn drop_sink_box(mut rec: D3d12TraceRecorder) {
+    if rec.sink_box != 0u64 {
+        let _ = std.hot.try_box_drop<std.bytes.Bytes>(rec.sink_box)
+        rec.sink_box = 0u64
+    }
+}
+
+priv fn drain_sink_box(box_id: u64) -> Vec<u8> {
+    if box_id == 0u64 {
+        return []
+    }
+    match std.hot.try_with_box_mut<std.bytes.Bytes, Vec<u8>>(box_id, { mut b =>
+        if b.is_empty() {
+            []
+        } else {
+            let taken = std.mem.replace(mut b, std.bytes.Bytes.new())
+            std.bytes.Bytes.into_vec(move taken)
+        }
+    }) {
+        .Some(v) => move v
+        .None => []
+    }
+}
+
+priv fn restore_sink_box(box_id: u64, bytes: [u8]) {
+    if box_id == 0u64 || bytes.is_empty() {
+        return
+    }
+    let _ = std.hot.try_with_box_mut<std.bytes.Bytes, ()>(box_id, { mut b =>
+        b.push_bytes(bytes)
+    })
+}
+
+priv fn flush_writer_into_box(mut rec: D3d12TraceRecorder) {
+    if rec.writer.buffered_len() == 0u64 {
+        return
+    }
+    let box_id = rec.sink_box
+    provide { BoxTraceSink(box_id) } {
+        if (try rec.writer.flush()) is .Err(e) {
+            note_trace_err(mut rec, e.message())
+        }
+    }
+}
+
+priv fn sample_trace_ns(rec: D3d12TraceRecorder) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let now = port_guest_mem.cntvct()
+    let dt = if now >= rec.start_tick { now - rec.start_tick } else { 0u64 }
+    let freq = rec.tick_freq
+    if freq == 0u64 || freq == 1_000_000_000u64 {
+        return dt
+    }
+    let secs = dt / freq
+    let rem = dt % freq
+    let ns_hi = std.u64.saturating_mul(secs, 1_000_000_000u64)
+    let ns_lo = if rem <= (std.u64.MAX / 1_000_000_000u64) {
+        (rem * 1_000_000_000u64) / freq
+    } else {
+        (rem / (freq / 1_000_000_000u64 + 1u64))
+    }
+    std.u64.saturating_add(ns_hi, ns_lo)
+}
+
+priv fn resolve_trace_thread(mut rec: D3d12TraceRecorder) -> u16 needs { port_guest_mem.GuestMemSys } {
+    let tid = port_guest_mem.thr_self_id()
+    if tid == rec.last_tid && rec.next_thread > 0u32 {
+        return rec.last_thread_idx
+    }
+    let idx: u16 = match rec.thread_map.lookup(tid) {
+        .Some(v) => v
+        .None => {
+            let assigned: u16 = if rec.next_thread >= std.u16.MAX.to_u32() {
+                std.u16.MAX
+            } else {
+                let v = rec.next_thread.to_u16()
+                rec.next_thread += 1u32
+                v
+            }
+            rec.thread_map.insert(tid, assigned)
+            assigned
+        }
+    }
+    rec.last_tid = tid
+    rec.last_thread_idx = idx
+    idx
+}
+
+priv fn emit_on_recorder(
+    mut rec: D3d12TraceRecorder,
+    call: trace_format.Call,
+    thread: u16,
+    t_ns: u64,
+) {
+    let box_id = rec.sink_box
+    provide { BoxTraceSink(box_id) } {
+        if (try rec.writer.write(call, thread, t_ns)) is .Err(e) {
+            note_trace_err(mut rec, e.message())
+        }
+    }
+}
+
+priv fn trace_emit_call(
+    mut st: D3d12ComState,
+    call: trace_format.Call,
+) needs { port_guest_mem.GuestMemSys } {
+    if !st.trace_enabled {
+        return
+    }
+    let .Some(rec) = take_trace(mut st) else { return }
+    let t_ns = sample_trace_ns(rec)
+    let thread = resolve_trace_thread(mut rec)
+    emit_on_recorder(mut rec, call, thread, t_ns)
+    put_trace(mut st, move rec)
+}
+
+priv fn trace_device_va(st: D3d12ComState, fallback: u64) -> u64 {
+    if st.device_va != 0u64 { st.device_va } else { fallback }
+}
+
+priv fn trace_created_va(hr: u32, pp_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if hr >= 0x8000_0000u32 || pp_va == 0u64 {
+        return 0u64
+    }
+    read_guest_u64(pp_va) ?? 0u64
+}
+
+priv fn trace_set_suppress_release(mut st: D3d12ComState, suppress: bool) {
+    if !st.trace_enabled {
+        return
+    }
+    let .Some(rec) = take_trace(mut st) else { return }
+    rec.suppress_release = suppress
+    put_trace(mut st, move rec)
+}
+
+priv fn should_trace_release(kind: ComKind) -> bool {
+    match kind {
+        .Blob
+            | .RootSigDeserializer
+            | .VersionedRootSigDeserializer
+            | .Tools
+            | .DredSettings
+            | .ApplicationIdentity
+            | .DeviceFactory
+            | .DeviceConfiguration
+            | .SdkConfiguration
+            | .StateObjectProperties => false
+        _ => true
+    }
+}
+
+priv fn trace_release_object(
+    mut st: D3d12ComState,
+    guest_va: u64,
+    kind: ComKind,
+) needs { port_guest_mem.GuestMemSys } {
+    if !st.trace_enabled || guest_va == 0u64 || !should_trace_release(kind) {
+        return
+    }
+    let .Some(rec) = take_trace(mut st) else { return }
+    if rec.suppress_release {
+        put_trace(mut st, move rec)
+        return
+    }
+    if kind == .Resource {
+        let _ = rec.uploads.untrack(guest_va)
+        let _ = rec.upload_meta.remove(guest_va)
+    }
+    let t_ns = sample_trace_ns(rec)
+    let thread = resolve_trace_thread(mut rec)
+    emit_on_recorder(mut rec, .Release { object: guest_va }, thread, t_ns)
+    put_trace(mut st, move rec)
+}
+
+// ---------------------------------------------------------------------------
+// Public trace lifecycle & flush API on D3d12ComState
+// ---------------------------------------------------------------------------
+
+priv fn maybe_emit_existing_device(mut st: D3d12ComState) needs { port_guest_mem.GuestMemSys } {
+    if st.device_va == 0u64 || st.device_handle.is_null() {
+        return
+    }
+    let i = st.device_handle.index().to_u64()
+    if i >= st.slots.len() {
+        return
+    }
+    let fl_opt: Option<u32> = match st.slots[i].entry {
+        .Some(e) => match e.payload {
+            .Device(d) => .Some(d.feature_level)
+            _ => .None
+        }
+        .None => .None
+    }
+    if fl_opt is .Some(feature_level) {
+        trace_emit_call(mut st, .CreateDevice { device: st.device_va, feature_level })
+    }
+}
+
+/// Enable binary D3D12 tracing (`AW2DTRC\0` v1) appending to `path` with the
+/// default 1 MiB chunk buffer. Creates/truncates `path` upfront so invalid
+/// paths fail immediately.
+pub fn D3d12ComState.enable_trace_to_path(
+    mut st: D3d12ComState,
+    path: str,
+) needs { std.sys.Fs, port_guest_mem.GuestMemSys } fails { std.sys.IoError } {
+    st.enable_trace_to_path_with_capacity(path, trace_format.STREAM_BUFFER_CAP)?
+}
+
+/// Enable binary D3D12 tracing appending to `path` with a custom `StreamWriter`
+/// chunk capacity (clamped to `>= trace_format.HEADER_LEN`).
+pub fn D3d12ComState.enable_trace_to_path_with_capacity(
+    mut st: D3d12ComState,
+    path: str,
+    buf_cap: u64,
+) needs { std.sys.Fs, port_guest_mem.GuestMemSys } fails { std.sys.IoError } {
+    let probe = std.sys.Fs.open(path, .Truncate)?
+    std.sys.Fs.close_quiet(move probe)
+    st.disable_trace()
+    let rec = new_recorder(.Path(path.clone()), buf_cap)
+    st.trace = .Some(move rec)
+    st.trace_enabled = true
+    maybe_emit_existing_device(mut st)
+}
+
+/// Enable binary D3D12 tracing in buffered sink mode (default 1 MiB chunk buffer).
+/// Drain bytes via `flush_trace_to_sink` or `drain_trace_bytes`.
+pub fn D3d12ComState.enable_trace_sink(
+    mut st: D3d12ComState,
+) needs { port_guest_mem.GuestMemSys } {
+    st.enable_trace_sink_with_capacity(trace_format.STREAM_BUFFER_CAP)
+}
+
+/// Enable binary D3D12 tracing in buffered sink mode with a custom chunk capacity.
+pub fn D3d12ComState.enable_trace_sink_with_capacity(
+    mut st: D3d12ComState,
+    buf_cap: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    st.disable_trace()
+    let rec = new_recorder(.Sink, buf_cap)
+    st.trace = .Some(move rec)
+    st.trace_enabled = true
+    maybe_emit_existing_device(mut st)
+}
+
+/// Return `true` iff tracing is active and at least one completed chunk has
+/// spilled from `StreamWriter` awaiting `flush_trace_pending()` / `flush_trace()`.
+pub fn D3d12ComState.trace_has_pending_flush(st: D3d12ComState) -> bool {
+    if !st.trace_enabled {
+        return false
+    }
+    match st.trace {
+        .Some(rec) => rec.writer.flushed_bytes() > rec.drained_bytes
+        .None => false
+    }
+}
+
+priv fn append_path_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+priv fn flush_path_inner(
+    mut st: D3d12ComState,
+    force_writer: bool,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !st.trace_enabled {
+        return 0u64
+    }
+    let .Some(rec) = take_trace(mut st) else { return 0u64 }
+    if force_writer {
+        flush_writer_into_box(mut rec)
+    }
+    let path_opt: Option<str> = match rec.mode {
+        .Path(p) => .Some(p.clone())
+        .Sink => .None
+    }
+    let .Some(path) = path_opt else {
+        put_trace(mut st, move rec)
+        return 0u64
+    }
+    let chunk = drain_sink_box(rec.sink_box)
+    if chunk.is_empty() {
+        put_trace(mut st, move rec)
+        return 0u64
+    }
+    let n = chunk.len()
+    match (try append_path_bytes(path, chunk.view_of())) {
+        .Ok(_) => {
+            rec.drained_bytes += n
+            put_trace(mut st, move rec)
+            n
+        }
+        .Err(e) => {
+            restore_sink_box(rec.sink_box, chunk.view_of())
+            note_trace_err(mut rec, "trace file write failed")
+            put_trace(mut st, move rec)
+            fail e
+        }
+    }
+}
+
+/// Write only already-spilled (completed chunk) bytes to the configured trace
+/// file path without forcing a partial-buffer flush. No-op when disabled or in
+/// `.Sink` mode.
+pub fn D3d12ComState.flush_trace_pending(
+    mut st: D3d12ComState,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !st.trace_has_pending_flush() {
+        return 0u64
+    }
+    flush_path_inner(mut st, false)?
+}
+
+/// Flush the active `StreamWriter` buffer (including any header-only buffer)
+/// and, in `.Path` mode, append all pending bytes to disk.
+pub fn D3d12ComState.flush_trace(
+    mut st: D3d12ComState,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    flush_path_inner(mut st, true)?
+}
+
+/// Flush the active `StreamWriter` buffer and deliver all pending bytes to the
+/// caller-provided `trace_format.TraceSink` layer.
+pub fn D3d12ComState.flush_trace_to_sink(
+    mut st: D3d12ComState,
+) -> u64 needs { trace_format.TraceSink } fails { trace_format.StreamError } {
+    if !st.trace_enabled {
+        return 0u64
+    }
+    let .Some(rec) = take_trace(mut st) else { return 0u64 }
+    flush_writer_into_box(mut rec)
+    let chunk = drain_sink_box(rec.sink_box)
+    let n = chunk.len()
+    if n > 0u64 {
+        match (try trace_format.TraceSink.write_all(chunk.view_of())) {
+            .Ok(_) => rec.drained_bytes += n
+            .Err(e) => {
+                restore_sink_box(rec.sink_box, chunk.view_of())
+                note_trace_err(mut rec, e.message())
+                put_trace(mut st, move rec)
+                fail e
+            }
+        }
+    }
+    match (try trace_format.TraceSink.flush()) {
+        .Ok(_) => {
+            put_trace(mut st, move rec)
+            n
+        }
+        .Err(e) => {
+            note_trace_err(mut rec, e.message())
+            put_trace(mut st, move rec)
+            fail e
+        }
+    }
+}
+
+/// Flush the active `StreamWriter` buffer and return all pending encoded bytes
+/// as an owned `Vec<u8>`. Returns `[]` immediately when tracing is disabled.
+pub fn D3d12ComState.drain_trace_bytes(mut st: D3d12ComState) -> Vec<u8> {
+    if !st.trace_enabled {
+        return []
+    }
+    let .Some(rec) = take_trace(mut st) else { return [] }
+    flush_writer_into_box(mut rec)
+    let chunk = drain_sink_box(rec.sink_box)
+    rec.drained_bytes += chunk.len()
+    put_trace(mut st, move rec)
+    move chunk
+}
+
+/// Disable binary tracing immediately and release the recorder's buffers and
+/// `std.hot` sink box. Call `flush_trace` (or `close_trace`) first if buffered
+/// bytes must be persisted to disk.
+pub fn D3d12ComState.disable_trace(mut st: D3d12ComState) {
+    st.trace_enabled = false
+    if take_trace(mut st) is .Some(rec) {
+        drop_sink_box(mut rec)
+    }
+}
+
+/// Flush any buffered bytes to disk (in `.Path` mode) and disable tracing.
+pub fn D3d12ComState.close_trace(
+    mut st: D3d12ComState,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !st.trace_enabled {
+        return 0u64
+    }
+    let res = try st.flush_trace()
+    st.disable_trace()
+    match move res {
+        .Ok(n) => n
+        .Err(e) => fail e
+    }
+}
+
+pub fn D3d12ComState.trace_records(st: D3d12ComState) -> u64 {
+    if !st.trace_enabled { return 0u64 }
+    match st.trace { .Some(rec) => rec.writer.records(), .None => 0u64 }
+}
+
+pub fn D3d12ComState.trace_bytes_written(st: D3d12ComState) -> u64 {
+    if !st.trace_enabled { return 0u64 }
+    match st.trace { .Some(rec) => rec.writer.bytes_written(), .None => 0u64 }
+}
+
+pub fn D3d12ComState.trace_error_count(st: D3d12ComState) -> u64 {
+    if !st.trace_enabled { return 0u64 }
+    match st.trace { .Some(rec) => rec.error_count, .None => 0u64 }
+}
+
+pub fn D3d12ComState.trace_last_error(st: D3d12ComState) -> str {
+    if !st.trace_enabled { return "" }
+    match st.trace { .Some(rec) => rec.last_error.clone(), .None => "" }
+}
+
+pub fn D3d12ComState.trace_tracked_uploads(st: D3d12ComState) -> u64 {
+    if !st.trace_enabled { return 0u64 }
+    match st.trace { .Some(rec) => rec.uploads.tracked_count(), .None => 0u64 }
+}
+
+// ---------------------------------------------------------------------------
+// 4 KiB page-level XXH64 upload delta tracking
+// ---------------------------------------------------------------------------
+
+priv fn trace_track_upload(
+    mut st: D3d12ComState,
+    res_va: u64,
+    cpu_ptr: u64,
+    size: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if !st.trace_enabled || res_va == 0u64 || cpu_ptr == 0u64 || size == 0u64 || size > MAX_TRACE_UPLOAD_BYTES {
+        return
+    }
+    if !guest_range_ok(cpu_ptr, size) {
+        return
+    }
+    let .Some(rec) = take_trace(mut st) else { return }
+    rec.uploads.track(res_va, size)
+    rec.upload_meta.insert(res_va, TrackedUploadMeta { cpu_ptr, size })
+    put_trace(mut st, move rec)
+}
+
+priv fn trace_untrack_upload(mut st: D3d12ComState, res_va: u64) {
+    if !st.trace_enabled || res_va == 0u64 {
+        return
+    }
+    let .Some(rec) = take_trace(mut st) else { return }
+    let _ = rec.uploads.untrack(res_va)
+    let _ = rec.upload_meta.remove(res_va)
+    put_trace(mut st, move rec)
+}
+
+priv fn sync_upload_on_recorder(
+    mut rec: D3d12TraceRecorder,
+    res_va: u64,
+    subresource: u32,
+    meta: TrackedUploadMeta,
+    thread: u16,
+    t_ns: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if meta.cpu_ptr == 0u64 || meta.size == 0u64 || meta.size > MAX_TRACE_UPLOAD_BYTES {
+        return
+    }
+    if rec.upload_scratch.len() < meta.size {
+        rec.upload_scratch = Vec.zeroed_u8(meta.size)
+    }
+    let dst = rec.upload_scratch.items.slice_mut(0u64, meta.size)
+    if (try port_guest_mem.read_into(meta.cpu_ptr, mut dst)).is_err() {
+        return
+    }
+    let box_id = rec.sink_box
+    provide { BoxTraceSink(box_id) } {
+        let data = rec.upload_scratch.view_of()[0u64..meta.size]
+        if (try rec.uploads.sync_resource_stream(mut rec.writer, res_va, subresource, data, thread, t_ns)) is .Err(e) {
+            note_trace_err(mut rec, e.message())
+        }
+    }
+}
+
+priv fn trace_sync_one_upload(
+    mut st: D3d12ComState,
+    res_va: u64,
+    subresource: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    if !st.trace_enabled || res_va == 0u64 {
+        return
+    }
+    let .Some(rec) = take_trace(mut st) else { return }
+    if rec.upload_meta.lookup(res_va) is .Some(meta) {
+        let t_ns = sample_trace_ns(rec)
+        let thread = resolve_trace_thread(mut rec)
+        sync_upload_on_recorder(mut rec, res_va, subresource, meta, thread, t_ns)
+    }
+    put_trace(mut st, move rec)
+}
+
+priv fn trace_write_resource_range(
+    mut st: D3d12ComState,
+    res_va: u64,
+    subresource: u32,
+    cpu_ptr: u64,
+    offset: u64,
+    len: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if !st.trace_enabled || res_va == 0u64 || cpu_ptr == 0u64 || len == 0u64 || len > MAX_TRACE_UPLOAD_BYTES {
+        return
+    }
+    let .Some(src_va) = (try port_bytes.checked_add_u64(cpu_ptr, offset)).ok() else { return }
+    let .Some(rec) = take_trace(mut st) else { return }
+    if rec.upload_scratch.len() < len {
+        rec.upload_scratch = Vec.zeroed_u8(len)
+    }
+    let dst = rec.upload_scratch.items.slice_mut(0u64, len)
+    if (try port_guest_mem.read_into(src_va, mut dst)).is_ok() {
+        let t_ns = sample_trace_ns(rec)
+        let thread = resolve_trace_thread(mut rec)
+        let data = rec.upload_scratch.view_of()[0u64..len]
+        emit_on_recorder(mut rec, .WriteResource { resource: res_va, subresource, offset, data }, thread, t_ns)
+    }
+    put_trace(mut st, move rec)
+}
+
+/// Diff every currently mapped CPU-writable upload buffer via `UploadPageTracker`
+/// and emit coalesced `Call.WriteResource` records for dirty 4 KiB page runs.
+/// No-op when tracing is disabled or no upload buffers are tracked.
+pub fn D3d12ComState.sync_trace_uploads(
+    mut st: D3d12ComState,
+) needs { port_guest_mem.GuestMemSys } {
+    if !st.trace_enabled {
+        return
+    }
+    let .Some(rec) = take_trace(mut st) else { return }
+    if rec.upload_meta.is_empty() {
+        put_trace(mut st, move rec)
+        return
+    }
+    let keys_view = rec.upload_meta.keys_view()
+    let ids: Vec<u64> = Vec.with_capacity(keys_view.len())
+    for i in 0u64..keys_view.len() {
+        ids.push(keys_view[i])
+    }
+    let t_ns = sample_trace_ns(rec)
+    let thread = resolve_trace_thread(mut rec)
+    for i in 0u64..ids.len() {
+        let res_va = ids[i]
+        if rec.upload_meta.lookup(res_va) is .Some(meta) {
+            sync_upload_on_recorder(mut rec, res_va, 0u32, meta, thread, t_ns)
+        }
+    }
+    put_trace(mut st, move rec)
+}
+
+// ---------------------------------------------------------------------------
+// Public DXGI swapchain trace forwarding helpers on D3d12ComState
+// ---------------------------------------------------------------------------
+
+/// Record `Call.CreateSwapChain` (`desc1` = 48-byte `DXGI_SWAP_CHAIN_DESC1`).
+pub fn D3d12ComState.record_dxgi_create_swapchain(
+    mut st: D3d12ComState,
+    queue_va: u64,
+    swapchain_va: u64,
+    desc1: [u8],
+) needs { port_guest_mem.GuestMemSys } {
+    if !st.trace_enabled { return }
+    trace_emit_call(mut st, .CreateSwapChain { queue: queue_va, swapchain: swapchain_va, desc: desc1 })
+}
+
+/// Record `Call.GetSwapChainBuffer`.
+pub fn D3d12ComState.record_dxgi_get_buffer(
+    mut st: D3d12ComState,
+    swapchain_va: u64,
+    index: u32,
+    resource_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if !st.trace_enabled { return }
+    trace_emit_call(mut st, .GetSwapChainBuffer { swapchain: swapchain_va, index, resource: resource_va })
+}
+
+/// Record `Call.ResizeBuffers` (for both `ResizeBuffers` and `ResizeBuffers1`).
+pub fn D3d12ComState.record_dxgi_resize_buffers(
+    mut st: D3d12ComState,
+    swapchain_va: u64,
+    count: u32,
+    width: u32,
+    height: u32,
+    format: u32,
+    flags: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    if !st.trace_enabled { return }
+    trace_emit_call(mut st, .ResizeBuffers { swapchain: swapchain_va, count, width, height, format, flags })
+}
+
+/// Sync tracked upload buffers and record `Call.Present` (for `Present` / `Present1`).
+pub fn D3d12ComState.record_dxgi_present(
+    mut st: D3d12ComState,
+    swapchain_va: u64,
+    sync_interval: u32,
+    flags: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    if !st.trace_enabled { return }
+    st.sync_trace_uploads()
+    trace_emit_call(mut st, .Present { swapchain: swapchain_va, sync_interval, flags })
+}
+
+/// Record `Call.FrameEnd` after `Present` completes.
+pub fn D3d12ComState.record_dxgi_frame_end(
+    mut st: D3d12ComState,
+    frame: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if !st.trace_enabled { return }
+    trace_emit_call(mut st, .FrameEnd { frame })
+}
+
+/// Record `Call.Release` for a finalized DXGI swapchain object.
+pub fn D3d12ComState.record_dxgi_release(
+    mut st: D3d12ComState,
+    object_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if !st.trace_enabled || object_va == 0u64 { return }
+    trace_emit_call(mut st, .Release { object: object_va })
+}
+
+// ---------------------------------------------------------------------------
+// Pending PSO root-signature map (used for ID3D12PipelineState1::GetRootSignature)
+// ---------------------------------------------------------------------------
+
+priv fn store_pending_pso_rs(mut st: D3d12ComState, key: PsoPendingKey, rs_va: u64) {
+    if rs_va == 0u64 {
+        return
+    }
+    if st.pending_pso_rs.len() >= MAX_PENDING_PSO_META {
+        st.pending_pso_rs.clear()
+    }
+    st.pending_pso_rs.insert(key, rs_va)
+}
+
+priv fn take_pending_pso_rs(mut st: D3d12ComState, key: PsoPendingKey) -> u64 {
+    if st.pending_pso_rs.is_empty() {
+        return 0u64
+    }
+    st.pending_pso_rs.remove(key) ?? 0u64
+}

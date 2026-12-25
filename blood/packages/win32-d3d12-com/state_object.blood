@@ -236,10 +236,10 @@ pub fn D3d12ComState.is_resource_resident(
     res_va: u64,
 ) -> bool needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(rid) = st.resource_id(res_va) else { return false }
-    let .Some(be) = take_backend(mut st) else { return false }
-    let ok = (try d3d12_extras.is_resource_resident(be.dev, rid)).ok() ?? false
-    put_backend(mut st, move be)
-    ok
+    match st.backend {
+        .Some(be) => (try d3d12_extras.is_resource_resident(be.dev, rid)).ok() ?? false
+        .None => false
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -254,6 +254,7 @@ priv fn finish_mesh_pso_id(
     pp_va: u64,
     move be: D3d12Backend,
     mid: d3d12_pipeline.MeshPsoId,
+    rs_va: u64,
 ) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if pp_va == 0 {
         let _ = be.psos.release_mesh_pso(mid)
@@ -261,7 +262,8 @@ priv fn finish_mesh_pso_id(
         return S_FALSE
     }
     put_backend(mut st, move be)
-    com_finish_create(mut st, this_va, dh, .MeshPso(MeshPsoData { id: mid }), riid_va, pp_va)
+    let root_signature_va = retain_pso_root_sig(mut st, rs_va)
+    com_finish_create(mut st, this_va, dh, .MeshPso(MeshPsoData { id: mid, root_signature_va }), riid_va, pp_va)
 }
 
 priv fn resolve_mesh_pso_id(
@@ -461,7 +463,9 @@ priv fn parse_state_object_desc(
         }
     }
 
-    // Pass 2: validate export association pointers & strings.
+    // Pass 2: validate export association pointers & strings (types 7 & 8).
+    // Note for G1-1 (DXR): `d3d12_extras.StateObjectDesc` does not yet carry an
+    // `associations` field, so validated associations are not retained here yet.
     for i in 0u64..num_sub {
         let .Some(sa) = checked_elem_addr(subs_va, i, STATE_SUBOBJECT_SIZE) else { return .Err(E_INVALIDARG) }
         let sty = port_guest_mem.GuestMemSys.rd_u32(sa)
@@ -547,11 +551,23 @@ priv fn finish_create_state_object(
         }
     }
     if com_attach_aux_header(mut st, h, .StateObjectProperties).is_none() {
-        let _ = com_release(mut st, obj_va)
+        if st.trace_enabled {
+            trace_set_suppress_release(mut st, true)
+            let _ = com_release(mut st, obj_va)
+            trace_set_suppress_release(mut st, false)
+        } else {
+            let _ = com_release(mut st, obj_va)
+        }
         return E_OUTOFMEMORY
     }
     let hr = com_query_interface(mut st, obj_va, riid_va, pp_va)
-    let _ = com_release(mut st, obj_va)
+    if hr != S_OK && st.trace_enabled {
+        trace_set_suppress_release(mut st, true)
+        let _ = com_release(mut st, obj_va)
+        trace_set_suppress_release(mut st, false)
+    } else {
+        let _ = com_release(mut st, obj_va)
+    }
     hr
 }
 
@@ -576,7 +592,32 @@ pub fn device_create_state_object(
             return e.to_hresult()
         }
     }
-    finish_create_state_object(mut st, this_va, dh, move so, riid_va, pp_va)
+    let (obj_type, num_subobjects, num_hit_groups, num_exports) = if st.trace_enabled {
+        (
+            port_guest_mem.GuestMemSys.rd_u32(desc_va),
+            port_guest_mem.GuestMemSys.rd_u32(desc_va + 4u64),
+            desc.hit_groups.len().to_u32(),
+            so.export_count().to_u32(),
+        )
+    } else {
+        (0u32, 0u32, 0u32, 0u32)
+    }
+    let hr = finish_create_state_object(mut st, this_va, dh, move so, riid_va, pp_va)
+    if st.trace_enabled && hr == S_OK {
+        let obj = trace_created_va(hr, pp_va)
+        if obj != 0u64 {
+            let dev = trace_device_va(st, this_va)
+            trace_emit_call(mut st, .CreateStateObject {
+                device: dev
+                state_object: obj
+                state_object_type: obj_type
+                num_subobjects
+                num_exports
+                num_hit_groups
+            })
+        }
+    }
+    hr
 }
 
 /// `ID3D12Device7::AddToStateObject` (slot 66).
@@ -611,7 +652,33 @@ pub fn device_add_to_state_object(
         .Ok(s) => move s
         .Err(hr) => return hr
     }
-    finish_create_state_object(mut st, this_va, dh, move so, riid_va, pp_va)
+    let (obj_type, num_subobjects, num_hit_groups, num_exports) = if st.trace_enabled {
+        (
+            port_guest_mem.GuestMemSys.rd_u32(addition_va),
+            port_guest_mem.GuestMemSys.rd_u32(addition_va + 4u64),
+            additions.hit_groups.len().to_u32(),
+            so.export_count().to_u32(),
+        )
+    } else {
+        (0u32, 0u32, 0u32, 0u32)
+    }
+    let hr = finish_create_state_object(mut st, this_va, dh, move so, riid_va, pp_va)
+    if st.trace_enabled && hr == S_OK {
+        let obj = trace_created_va(hr, pp_va)
+        if obj != 0u64 {
+            let dev = trace_device_va(st, this_va)
+            trace_emit_call(mut st, .AddToStateObject {
+                device: dev
+                state_object: obj
+                base: base_va
+                state_object_type: obj_type
+                num_subobjects
+                num_exports
+                num_hit_groups
+            })
+        }
+    }
+    hr
 }
 
 /// Dispatch `ID3D12StateObjectProperties` / `Properties1` slots `0..=7`.
@@ -796,9 +863,10 @@ pub fn device_get_raytracing_as_prebuild_info(
         return
     }
     let .Some(inputs) = read_rt_build_inputs(desc_va) else { return }
-    let .Some(be) = take_backend(mut st) else { return }
-    let res = try d3d12_extras.get_as_prebuild_info(be.dev, inputs)
-    put_backend(mut st, move be)
+    let res = match st.backend {
+        .Some(be) => try d3d12_extras.get_as_prebuild_info(be.dev, inputs)
+        .None => return
+    }
     match res {
         .Ok(info) => {
             let _ = write_guest_u64(info_va, info.result_data_max_size_in_bytes)
@@ -854,6 +922,9 @@ priv fn cmdlist_build_rt_as(
     let res = try d3d12_extras.build_as(mut be.cmd, be.dev, cl.id, mut reg, desc, post.view_of())
     st.rt_accels = move reg
     put_backend(mut st, move be)
+    if st.trace_enabled {
+        trace_emit_build_rt_as(mut st, this_va, desc_va, np, post_va)
+    }
     finish_void_extras(mut st, h, res)
 }
 
@@ -891,6 +962,9 @@ priv fn cmdlist_emit_rt_as_postbuild_info(
     let .Some(be) = take_backend(mut st) else { return 0 }
     let res = try d3d12_extras.emit_as_postbuild_info(mut be.cmd, be.dev, cl.id, st.rt_accels, desc, srcs.view_of())
     put_backend(mut st, move be)
+    if st.trace_enabled {
+        trace_emit_rt_postbuild_info(mut st, this_va, desc.dest_va, desc.info_type, srcs_va, ns)
+    }
     finish_void_extras(mut st, h, res)
 }
 
@@ -908,6 +982,11 @@ priv fn cmdlist_copy_rt_as(
     let res = try d3d12_extras.copy_as(mut be.cmd, be.dev, cl.id, mut reg, dest_va, source_va, mode)
     st.rt_accels = move reg
     put_backend(mut st, move be)
+    if st.trace_enabled {
+        trace_emit_call(mut st, .CopyRaytracingAccelerationStructure {
+            list: this_va, dest: dest_va, source: source_va, mode,
+        })
+    }
     finish_void_extras(mut st, h, res)
 }
 
@@ -942,6 +1021,9 @@ priv fn cmdlist_set_pipeline_state1(
     let .Some(be) = take_backend(mut st) else { return 0 }
     let res = try be.cmd.set_pipeline_state1(cl.id, so_id)
     put_backend(mut st, move be)
+    if st.trace_enabled {
+        trace_emit_call(mut st, .SetPipelineState1 { list: this_va, state_object: so_va })
+    }
     finish_void_cmd(mut st, h, res)
 }
 
@@ -1021,6 +1103,9 @@ priv fn cmdlist_dispatch_rays(
     }
     com_put_entry(mut st, sh, move sentry)
     put_backend(mut st, move be)
+    if st.trace_enabled {
+        trace_emit_dispatch_rays(mut st, this_va, desc_va, desc.width, desc.height, desc.depth)
+    }
     finish_void_extras(mut st, h, res)
 }
 
@@ -1036,6 +1121,9 @@ priv fn cmdlist_dispatch_mesh(
     let .Some(be) = take_backend(mut st) else { return 0 }
     let res = try be.cmd.dispatch_mesh_live(be.dev, be.psos, cl.id, x, y, z)
     put_backend(mut st, move be)
+    if st.trace_enabled {
+        trace_emit_call(mut st, .DispatchMesh { list: this_va, x, y, z })
+    }
     finish_void_cmd(mut st, h, res)
 }
 

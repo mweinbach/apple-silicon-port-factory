@@ -1098,3 +1098,132 @@ test "dxgi waitable handle get device get buffer riid resize target outputs and 
         let _ = com_release(mut st, mut dev, fac)
     }
 }
+
+priv layer TestCustomD3d10Hook: DxgiD3d10Hook {
+    fn create_device(
+        h_module: u64,
+        p_factory: u64,
+        p_adapter: u64,
+        flags: u32,
+        p_feature_levels: u64,
+        feature_levels: u32,
+        pp_device_va: u64,
+    ) -> u32 {
+        assert h_module == 0x1111u64
+        assert p_factory == 0x2222u64
+        assert p_adapter == 0x3333u64
+        assert flags == 0x44u32
+        assert p_feature_levels == 0x5555u64
+        assert feature_levels == 2u32
+        assert pp_device_va != 0u64
+        0x0000_0042u32
+    }
+    fn register_layers(p_layers_va: u64, num_layers: u32) -> u32 {
+        assert p_layers_va == 0x6666u64
+        assert num_layers == 3u32
+        0x0000_0043u32
+    }
+}
+
+test "dxgi d3d10 hook and swapchain trace events" {
+    provide { metal_core.GpuSys, port_guest_mem.GuestMemSys, DxgiSurfaceHook.Headless, TestWrapBufferHook } {
+        let dev = d3d12_resources.D3d12Device.open()?
+        defer dev.destroy()
+        let st = DxgiState.new(AdapterInfo.default_headless())?
+        defer st.destroy_with_device(mut dev)
+        assert !st.trace_enabled
+        assert st.drain_trace_events().is_empty()
+
+        let (mem, mem_len) = alloc_scratch(1)?
+        defer free_scratch(mem, mem_len)
+        let iid_va = mem + 0x10
+        let out_va = mem + 0x40
+        let desc_va = mem + 0x80
+        let pparams_va = mem + 0x100
+        let rsp = mem + 0x800
+
+        // Default DxgiD3d10Hook.Unsupported returns E_NOTIMPL and zeroes *ppDevice.
+        assert write_guest_u64(out_va, 0xABCDu64)
+        make_stack_args(rsp, [0x5555u64, 2u64, out_va])
+        assert dispatch_va(mut st, mut dev, export_va(5u64), Win64Args.from_host_call(0x1111, 0x2222, 0x3333, 0x44, rsp)) == .Some(E_NOTIMPL.to_u64())
+        assert read_guest_u64(out_va) == .Some(0u64)
+
+        // Custom DxgiD3d10Hook via dispatch_va_with_d3d10 receives forwarded arguments.
+        provide { TestCustomD3d10Hook } {
+            assert write_guest_u64(out_va, 0xBEEFu64)
+            make_stack_args(rsp, [0x5555u64, 2u64, out_va])
+            let hr_dev = dispatch_va_with_d3d10(
+                mut st, mut dev, export_va(5u64), Win64Args.from_host_call(0x1111, 0x2222, 0x3333, 0x44, rsp),
+            )
+            assert hr_dev == .Some(0x0000_0042u64)
+            assert read_guest_u64(out_va) == .Some(0u64)
+            let hr_reg = dispatch_va_with_d3d10(
+                mut st, mut dev, export_va(6u64), Win64Args.from_host_call(0x6666, 3, 0, 0, rsp),
+            )
+            assert hr_reg == .Some(0x0000_0043u64)
+            // NumLayers == 0 returns S_OK without invoking hook.
+            assert dxgi_d3d10_register_layers_with_hook(0u64, 0u32) == S_OK
+        }
+
+        // Create factory + swapchain while tracing is disabled -> zero queued events.
+        assert iid_idxgi_factory2().write_guest(iid_va)
+        assert create_dxgi_factory2(mut st, 0, iid_va, out_va) == S_OK
+        let .Some(fac) = read_guest_u64(out_va) else { assert false; return }
+        let d0 = SwapChainDesc1 {
+            width: 32, height: 32, format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            sample_count: 1, buffer_count: 2, swap_effect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        }
+        assert d0.write_guest(desc_va)
+        make_stack_args(rsp, [0, 0, out_va])
+        assert call_vtbl(mut st, mut dev, fac, FAC_CREATE_SWAP_CHAIN_FOR_HWND, 0x3000, 0x10, desc_va, rsp) == S_OK.to_u64()
+        let .Some(sc0) = read_guest_u64(out_va) else { assert false; return }
+        assert call_vtbl(mut st, mut dev, sc0, SC_PRESENT, 0, 0, 0, rsp) == S_OK.to_u64()
+        let _ = com_release(mut st, mut dev, sc0)
+        assert st.drain_trace_events().is_empty()
+
+        // Enable tracing and verify CreateSwapChain, GetBuffer, ResizeBuffers(1), Present(1), FrameEnd, Release.
+        st.set_trace_enabled(true)
+        let d1 = SwapChainDesc1 {
+            width: 64, height: 48, format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            sample_count: 1, buffer_count: 2, swap_effect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        }
+        assert d1.write_guest(desc_va)
+        make_stack_args(rsp, [0, 0, out_va])
+        assert call_vtbl(mut st, mut dev, fac, FAC_CREATE_SWAP_CHAIN_FOR_HWND, 0x3000, 0x11, desc_va, rsp) == S_OK.to_u64()
+        let .Some(sc1) = read_guest_u64(out_va) else { assert false; return }
+        assert iid_id3d12_resource().write_guest(iid_va)
+        assert call_vtbl(mut st, mut dev, sc1, SC_GET_BUFFER, 0, iid_va, out_va, rsp) == S_OK.to_u64()
+        make_stack_args(rsp, [DXGI_FORMAT_R8G8B8A8_UNORM.to_u64(), 0u64])
+        assert call_vtbl(mut st, mut dev, sc1, SC_RESIZE_BUFFERS, 2, 128, 96, rsp) == S_OK.to_u64()
+        make_stack_args(rsp, [0u64, 0u64, 0u64, 0u64])
+        assert call_vtbl(mut st, mut dev, sc1, SC_RESIZE_BUFFERS1, 2, 160, 120, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, mut dev, sc1, SC_PRESENT, 1, 0, 0, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, mut dev, sc1, SC_PRESENT1, 0, 0, pparams_va, rsp) == S_OK.to_u64()
+        let _ = com_release(mut st, mut dev, sc1)
+
+        let evs = st.drain_trace_events()
+        assert evs.len() == 9u64
+        assert st.drain_trace_events().is_empty()
+        match evs[0] {
+            .CreateSwapChain { queue, swapchain, desc1 } => {
+                assert queue == 0x3000u64 && swapchain == sc1
+                assert std.bytes.load_u32_le(desc1, 0) == 64u32
+                assert std.bytes.load_u32_le(desc1, 4) == 48u32
+                assert std.bytes.load_u32_le(desc1, 28) == 2u32
+            }
+            _ => assert false
+        }
+        assert evs[1] == .GetSwapChainBuffer { swapchain: sc1, index: 0u32, resource: 0xBEEF_0000u64 }
+        assert evs[2] == .ResizeBuffers { swapchain: sc1, count: 2u32, width: 128u32, height: 96u32, format: DXGI_FORMAT_R8G8B8A8_UNORM, flags: 0u32 }
+        assert evs[3] == .ResizeBuffers { swapchain: sc1, count: 2u32, width: 160u32, height: 120u32, format: 0u32, flags: 0u32 }
+        assert evs[4] == .Present { swapchain: sc1, sync_interval: 1u32, flags: 0u32 }
+        assert evs[5] == .FrameEnd { frame: 1u64 }
+        assert evs[6] == .Present { swapchain: sc1, sync_interval: 0u32, flags: 0u32 }
+        assert evs[7] == .FrameEnd { frame: 2u64 }
+        assert evs[8] == .Release { object: sc1 }
+
+        st.set_trace_enabled(false)
+        assert !st.trace_enabled
+        let _ = com_release(mut st, mut dev, fac)
+    }
+}

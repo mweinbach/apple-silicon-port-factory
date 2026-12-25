@@ -424,12 +424,8 @@ pub fn d3d12_create_device(
     // Reuse active singleton device when still live.
     if st.device_va != 0 {
         if st.resolve_handle(st.device_va) is .Some(dh) && dh == st.device_handle {
-            let removed = match take_backend(mut st) {
-                .Some(be) => {
-                    let r = be.dev.device_removed_reason()
-                    put_backend(mut st, move be)
-                    r
-                }
+            let removed = match st.backend {
+                .Some(be) => be.dev.device_removed_reason()
                 .None => DXGI_ERROR_DEVICE_REMOVED
             }
             if removed != S_OK {
@@ -488,9 +484,11 @@ pub fn d3d12_create_device(
         st.external_backend = false
         st.refresh_device_caps()
         created_backend = true
-    } else if take_backend(mut st) is .Some(be) {
-        let r = be.dev.device_removed_reason()
-        put_backend(mut st, move be)
+    } else {
+        let r = match st.backend {
+            .Some(be) => be.dev.device_removed_reason()
+            .None => S_OK
+        }
         if r != S_OK {
             return r
         }
@@ -520,7 +518,16 @@ pub fn d3d12_create_device(
     st.device_va = dva
     st.device_handle = dh
     let hr = com_query_interface(mut st, dva, riid_va, pp_device_va)
-    let _ = com_release(mut st, dva)
+    if hr != S_OK && st.trace_enabled {
+        trace_set_suppress_release(mut st, true)
+        let _ = com_release(mut st, dva)
+        trace_set_suppress_release(mut st, false)
+    } else {
+        let _ = com_release(mut st, dva)
+        if hr == S_OK && st.trace_enabled {
+            trace_emit_call(mut st, .CreateDevice { device: dva, feature_level: min_feature_level })
+        }
+    }
     hr
 }
 

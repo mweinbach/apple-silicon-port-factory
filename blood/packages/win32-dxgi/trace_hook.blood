@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room optional DXGI swapchain trace event queue for `PORT_D3D12_TRACE`.
+///
+/// Zero-overhead when disabled: every swapchain/release call site checks the
+/// single `st.trace_enabled` boolean before touching this module or allocating.
+/// Callers sharing a D3D12 binary trace stream (e.g. `port-runner`) drain
+/// `st.drain_trace_events()` and forward each event to `win32_d3d12_com`'s
+/// `D3d12ComState.record_dxgi_*` methods so all records share one `StreamWriter`,
+/// monotonic timestamp clock, blob deduplication table, and upload-sync barrier.
+namespace win32_dxgi
+
+/// One swapchain lifecycle or presentation event matching the `AW2DTRC\0` v1
+/// DXGI trace records (opcodes `16`, `110..=114`).
+@derive(Copy, Eq, Show)
+pub enum DxgiTraceEvent {
+    CreateSwapChain { queue: u64, swapchain: u64, desc1: [u8; 48] }
+    GetSwapChainBuffer { swapchain: u64, index: u32, resource: u64 }
+    ResizeBuffers { swapchain: u64, count: u32, width: u32, height: u32, format: u32, flags: u32 }
+    Present { swapchain: u64, sync_interval: u32, flags: u32 }
+    FrameEnd { frame: u64 }
+    Release { object: u64 }
+}
+
+/// Encode `SwapChainDesc1` into its exact 48-byte little-endian Windows
+/// `DXGI_SWAP_CHAIN_DESC1` wire layout (unaligned-safe, zero heap allocation).
+pub fn SwapChainDesc1.to_le_bytes(d: SwapChainDesc1) -> [u8; 48] {
+    let out: [u8; 48] = [0u8; 48]
+    std.bytes.store_u32_le_slice(mut out, 0, d.width)
+    std.bytes.store_u32_le_slice(mut out, 4, d.height)
+    std.bytes.store_u32_le_slice(mut out, 8, d.format)
+    std.bytes.store_u32_le_slice(mut out, 12, d.stereo)
+    std.bytes.store_u32_le_slice(mut out, 16, d.sample_count)
+    std.bytes.store_u32_le_slice(mut out, 20, d.sample_quality)
+    std.bytes.store_u32_le_slice(mut out, 24, d.buffer_usage)
+    std.bytes.store_u32_le_slice(mut out, 28, d.buffer_count)
+    std.bytes.store_u32_le_slice(mut out, 32, d.scaling)
+    std.bytes.store_u32_le_slice(mut out, 36, d.swap_effect)
+    std.bytes.store_u32_le_slice(mut out, 40, d.alpha_mode)
+    std.bytes.store_u32_le_slice(mut out, 44, d.flags)
+    out
+}
+
+/// Enable or disable queued DXGI swapchain trace event recording on `st`.
+/// Disabling clears any undrained pending events.
+pub fn DxgiState.set_trace_enabled(mut st: DxgiState, enabled: bool) {
+    st.trace_enabled = enabled
+    if !enabled {
+        st.pending_trace_events.clear()
+    }
+}
+
+/// Drain and return all queued `DxgiTraceEvent` records in FIFO order.
+/// Performs zero allocations when the queue is empty.
+pub fn DxgiState.drain_trace_events(mut st: DxgiState) -> Vec<DxgiTraceEvent> {
+    if st.pending_trace_events.is_empty() {
+        return []
+    }
+    std.mem.replace(mut st.pending_trace_events, [])
+}
+
+priv fn dxgi_trace_create_swapchain(mut st: DxgiState, queue: u64, swapchain: u64, desc: SwapChainDesc1) {
+    if !st.trace_enabled {
+        return
+    }
+    st.pending_trace_events.push(.CreateSwapChain { queue, swapchain, desc1: desc.to_le_bytes() })
+}
+
+priv fn dxgi_trace_get_buffer(mut st: DxgiState, swapchain: u64, index: u32, resource: u64) {
+    if !st.trace_enabled {
+        return
+    }
+    st.pending_trace_events.push(.GetSwapChainBuffer { swapchain, index, resource })
+}
+
+priv fn dxgi_trace_resize_buffers(
+    mut st: DxgiState,
+    swapchain: u64,
+    count: u32,
+    width: u32,
+    height: u32,
+    format: u32,
+    flags: u32,
+) {
+    if !st.trace_enabled {
+        return
+    }
+    st.pending_trace_events.push(.ResizeBuffers { swapchain, count, width, height, format, flags })
+}
+
+priv fn dxgi_trace_present_pair(
+    mut st: DxgiState,
+    swapchain: u64,
+    sync_interval: u32,
+    flags: u32,
+    frame: u64,
+) {
+    if !st.trace_enabled {
+        return
+    }
+    st.pending_trace_events.push(.Present { swapchain, sync_interval, flags })
+    st.pending_trace_events.push(.FrameEnd { frame })
+}
+
+priv fn dxgi_trace_release(mut st: DxgiState, object: u64) {
+    if !st.trace_enabled || object == 0u64 {
+        return
+    }
+    st.pending_trace_events.push(.Release { object })
+}

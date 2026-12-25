@@ -82,7 +82,7 @@ pub const TOOLS_VTABLE_LEN: u64 = 5
 pub const DRED_SETTINGS_VTABLE_LEN: u64 = 8
 pub const APP_IDENTITY_VTABLE_LEN: u64 = 4
 pub const DEVICE_FACTORY_VTABLE_LEN: u64 = 10
-pub const DEVICE_CONFIG_VTABLE_LEN: u64 = 7
+pub const DEVICE_CONFIG_VTABLE_LEN: u64 = 8
 pub const SDK_CONFIG_VTABLE_LEN: u64 = 6
 
 /// Contiguous method-ID bases inside `[dispatch_base, dispatch_end)`.
@@ -393,6 +393,7 @@ pub fn ComKind.supports_iid(kind: ComKind, iid: Guid) -> bool {
         .DeviceFactory | .DeviceConfiguration =>
             Guid.eq(iid, iid_id3d12_device_factory())
                 || Guid.eq(iid, iid_id3d12_device_configuration())
+                || Guid.eq(iid, iid_id3d12_device_configuration1())
         .SdkConfiguration =>
             Guid.eq(iid, iid_id3d12_sdk_configuration())
                 || Guid.eq(iid, iid_id3d12_sdk_configuration1())
@@ -478,16 +479,22 @@ pub struct FenceData {
 @derive(Copy, Eq)
 pub struct GraphicsPsoData {
     pub id: d3d12_pipeline.GraphicsPsoId
+    /// Optional `AddRef`'d guest `ID3D12RootSignature*` (`ID3D12PipelineState1::GetRootSignature`).
+    pub root_signature_va: u64 = 0u64
 }
 
 @derive(Copy, Eq)
 pub struct ComputePsoData {
     pub id: d3d12_pipeline.ComputePsoId
+    /// Optional `AddRef`'d guest `ID3D12RootSignature*` (`ID3D12PipelineState1::GetRootSignature`).
+    pub root_signature_va: u64 = 0u64
 }
 
 @derive(Copy, Eq)
 pub struct MeshPsoData {
     pub id: d3d12_pipeline.MeshPsoId
+    /// Optional `AddRef`'d guest `ID3D12RootSignature*` (`ID3D12PipelineState1::GetRootSignature`).
+    pub root_signature_va: u64 = 0u64
 }
 
 /// Backing state for `ID3D12StateObject` and its paired
@@ -718,6 +725,13 @@ pub struct D3d12ComState {
     pub dxr_enabled: bool = false
     pub next_state_object_id: u64
     pub rt_accels: d3d12_extras.RtAccelRegistry
+    /// Pending root-signature guest VAs between `device_prepare_*_pso` and
+    /// `device_adopt_*_pso` / `finish_prepared_pso` (empty when idle).
+    pub pending_pso_rs: Map<PsoPendingKey, u64> = Map.new()
+    /// Single-branch fast gate for `PORT_D3D12_TRACE` binary recording (off by default).
+    pub trace_enabled: bool = false
+    /// Active binary trace recorder (`None` when `trace_enabled == false`).
+    pub trace: Option<D3d12TraceRecorder> = .None
     pub backend: Option<D3d12Backend>
 }
 
@@ -1002,6 +1016,9 @@ pub fn D3d12ComState.new_at(
         dxr_enabled: false
         next_state_object_id: 1u64
         rt_accels: d3d12_extras.RtAccelRegistry.new()
+        pending_pso_rs: Map.new()
+        trace_enabled: false
+        trace: .None
         backend: .None
     }
 }
@@ -1614,6 +1631,15 @@ priv fn com_finalize_entry(
     move entry: ComEntry,
     mut to_release: Vec<u64>,
 ) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if st.trace_enabled && entry.guest_va != 0u64 {
+        trace_release_object(mut st, entry.guest_va, entry.payload.kind())
+    }
+    match entry.payload {
+        .GraphicsPso(p) => if p.root_signature_va != 0u64 { to_release.push(p.root_signature_va) }
+        .ComputePso(p) => if p.root_signature_va != 0u64 { to_release.push(p.root_signature_va) }
+        .MeshPso(p) => if p.root_signature_va != 0u64 { to_release.push(p.root_signature_va) }
+        _ => {}
+    }
     release_private_interfaces(entry.private_data, mut to_release)
     com_finalize_payload(mut st, entry.guest_va, move entry.payload)
 }
@@ -1653,12 +1679,27 @@ priv fn com_finish_create(
     let (_h, obj_va) = match com_alloc_object_res(mut st, device_va, device_handle, move payload) {
         .Ok(pair) => pair
         .Err(unused) => {
+            let leaked_rs: u64 = match unused {
+                .GraphicsPso(p) => p.root_signature_va
+                .ComputePso(p) => p.root_signature_va
+                .MeshPso(p) => p.root_signature_va
+                _ => 0u64
+            }
             com_finalize_payload(mut st, 0, move unused)
+            if leaked_rs != 0u64 {
+                let _ = com_release(mut st, leaked_rs)
+            }
             return E_OUTOFMEMORY
         }
     }
     let hr = com_query_interface(mut st, obj_va, riid_va, ppv_va)
-    let _ = com_release(mut st, obj_va)
+    if hr != S_OK && st.trace_enabled {
+        trace_set_suppress_release(mut st, true)
+        let _ = com_release(mut st, obj_va)
+        trace_set_suppress_release(mut st, false)
+    } else {
+        let _ = com_release(mut st, obj_va)
+    }
     hr
 }
 
@@ -1719,7 +1760,11 @@ pub fn com_query_interface(
             let kind = e.payload.kind()
             if !kind.supports_iid(riid) {
                 .None
-            } else if kind == .DeviceFactory && Guid.eq(riid, iid_id3d12_device_configuration()) && e.aux_va != 0 {
+            } else if kind == .DeviceFactory
+                && (Guid.eq(riid, iid_id3d12_device_configuration())
+                    || Guid.eq(riid, iid_id3d12_device_configuration1()))
+                && e.aux_va != 0
+            {
                 .Some(e.aux_va)
             } else if kind == .DeviceFactory {
                 .Some(e.guest_va)
@@ -1979,26 +2024,26 @@ priv fn apply_debug_label(
     if res_id.is_none() && heap_id.is_none() {
         return
     }
-    let .Some(be) = take_backend(mut st) else { return }
-    if res_id is .Some(rid) {
-        try {
-            be.dev.get_resource(rid)?.set_label(label)?
-        } catch {
-            e => {
-                let _ = e.to_hresult()
+    if st.backend is .Some(be) {
+        if res_id is .Some(rid) {
+            try {
+                be.dev.get_resource(rid)?.set_label(label)?
+            } catch {
+                e => {
+                    let _ = e.to_hresult()
+                }
+            }
+        }
+        if heap_id is .Some(hid) {
+            try {
+                be.dev.get_heap(hid)?.set_label(label)?
+            } catch {
+                e => {
+                    let _ = e.to_hresult()
+                }
             }
         }
     }
-    if heap_id is .Some(hid) {
-        try {
-            be.dev.get_heap(hid)?.set_label(label)?
-        } catch {
-            e => {
-                let _ = e.to_hresult()
-            }
-        }
-    }
-    put_backend(mut st, move be)
 }
 
 // ---------------------------------------------------------------------------
@@ -2047,6 +2092,8 @@ pub fn D3d12ComState.destroy(
         return
     }
     st.destroyed = true
+    st.disable_trace()
+    st.pending_pso_rs = Map.new()
 
     let taken_slots = std.mem.replace(mut st.slots, [])
     let be_opt = take_backend(mut st)

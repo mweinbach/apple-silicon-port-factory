@@ -1,0 +1,913 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room domain-specific `PORT_D3D12_TRACE` emission helpers for D3D12
+/// device creation, PSOs (compute/graphics/mesh/stream), descriptors, command
+/// lists, PIX/debug markers, queues, fences, and DXR state-object / AS calls.
+///
+/// Every helper assumes the caller already checked `if st.trace_enabled` so the
+/// disabled hot path pays a single branch with zero allocations or copies.
+/// All guest-memory reads are unaligned-safe (`align 1`) via `port_guest_mem`.
+namespace win32_d3d12_com
+
+priv const MAX_MARKER_BYTES: u64 = 65536u64
+priv const DISCARD_REGION_SIZE: u64 = 24u64
+priv const TRACE_DISPATCH_RAYS_DESC_SIZE: u64 = 104u64
+priv const QUERY_HEAP_DESC_SIZE: u64 = 12u64
+priv const INDIRECT_ARG_DESC_SIZE: u64 = 16u64
+priv const BLEND_DESC_SIZE: u64 = 328u64
+priv const STREAM_OUTPUT_DESC_SIZE: u64 = 32u64
+priv const RASTERIZER_DESC_SIZE: u64 = 44u64
+priv const DEPTH_STENCIL_DESC_SIZE: u64 = 52u64
+
+priv fn read_trace_raw(addr: u64, len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 || len == 0u64 {
+        return []
+    }
+    match read_guest_bytes(addr, len) {
+        .Some(v) => move v
+        .None => []
+    }
+}
+
+priv fn read_trace_opt_buf(addr: u64, len: u64) -> (bool, Vec<u8>) needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 {
+        return (false, [])
+    }
+    match read_guest_bytes(addr, len) {
+        .Some(v) => (true, move v)
+        .None => (false, [])
+    }
+}
+
+priv fn read_trace_array(addr: u64, count: u64, stride: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 || count == 0u64 {
+        return []
+    }
+    let .Some(total) = guest_array_ok(addr, count, stride) else { return [] }
+    match read_guest_bytes(addr, total) {
+        .Some(v) => move v
+        .None => []
+    }
+}
+
+priv fn read_trace_bytecode_vec(bc_va: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    if bc_va == 0u64 || !guest_range_ok(bc_va, 16u64) {
+        return []
+    }
+    let ptr = port_guest_mem.GuestMemSys.rd_u64(bc_va)
+    let len = port_guest_mem.GuestMemSys.rd_u64(bc_va + 8u64)
+    if ptr == 0u64 || len == 0u64 || len > MAX_SHADER_BYTECODE_SIZE {
+        return []
+    }
+    read_trace_raw(ptr, len)
+}
+
+priv fn wrap_u64s(raw: [u8]) -> trace_format.U64s from { raw } {
+    match (try trace_format.U64s.from_bytes(raw)) {
+        .Ok(u) => u
+        .Err(_) => trace_format.U64s.empty()
+    }
+}
+
+priv fn wrap_u32s(raw: [u8]) -> trace_format.U32s from { raw } {
+    match (try trace_format.U32s.from_bytes(raw)) {
+        .Ok(u) => u
+        .Err(_) => trace_format.U32s.empty()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Device object creation helpers
+// ---------------------------------------------------------------------------
+
+priv fn trace_emit_create_queue(
+    mut st: D3d12ComState,
+    dev_va: u64,
+    queue_va: u64,
+    desc_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let raw = read_trace_raw(desc_va, d3d12_types.COMMAND_QUEUE_DESC_SIZE)
+    let dev = trace_device_va(st, dev_va)
+    trace_emit_call(mut st, .CreateCommandQueue { device: dev, queue: queue_va, desc: raw.view_of() })
+}
+
+priv fn trace_emit_create_desc_heap(
+    mut st: D3d12ComState,
+    dev_va: u64,
+    heap_va: u64,
+    desc_va: u64,
+    cpu_start: u64,
+    gpu_start: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let raw = read_trace_raw(desc_va, d3d12_types.DESCRIPTOR_HEAP_DESC_SIZE)
+    let dev = trace_device_va(st, dev_va)
+    trace_emit_call(mut st, .CreateDescriptorHeap {
+        device: dev, heap: heap_va, desc: raw.view_of(), cpu_start, gpu_start,
+    })
+}
+
+priv fn trace_emit_create_heap(
+    mut st: D3d12ComState,
+    dev_va: u64,
+    heap_va: u64,
+    desc_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let raw = read_trace_raw(desc_va, d3d12_types.HEAP_DESC_SIZE)
+    let dev = trace_device_va(st, dev_va)
+    trace_emit_call(mut st, .CreateHeap { device: dev, heap: heap_va, desc: raw.view_of() })
+}
+
+priv fn trace_emit_create_committed_resource(
+    mut st: D3d12ComState,
+    dev_va: u64,
+    res_va: u64,
+    props_va: u64,
+    heap_flags: u32,
+    desc_va: u64,
+    initial_state: u32,
+    clear_va: u64,
+    gpu_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let hp = read_trace_raw(props_va, d3d12_types.HEAP_PROPERTIES_SIZE)
+    let rd = read_trace_raw(desc_va, d3d12_types.RESOURCE_DESC_SIZE)
+    let (has_cv, cv) = read_trace_opt_buf(clear_va, d3d12_types.CLEAR_VALUE_SIZE)
+    let cv_slice: Option<[u8]> = if has_cv { .Some(cv.view_of()) } else { .None }
+    let dev = trace_device_va(st, dev_va)
+    trace_emit_call(mut st, .CreateCommittedResource {
+        device: dev
+        resource: res_va
+        heap_properties: hp.view_of()
+        heap_flags
+        desc: rd.view_of()
+        initial_state
+        clear_value: cv_slice
+        gpu_va
+    })
+}
+
+priv fn trace_emit_create_placed_resource(
+    mut st: D3d12ComState,
+    dev_va: u64,
+    res_va: u64,
+    heap_va: u64,
+    offset: u64,
+    desc_va: u64,
+    initial_state: u32,
+    clear_va: u64,
+    gpu_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let rd = read_trace_raw(desc_va, d3d12_types.RESOURCE_DESC_SIZE)
+    let (has_cv, cv) = read_trace_opt_buf(clear_va, d3d12_types.CLEAR_VALUE_SIZE)
+    let cv_slice: Option<[u8]> = if has_cv { .Some(cv.view_of()) } else { .None }
+    let dev = trace_device_va(st, dev_va)
+    trace_emit_call(mut st, .CreatePlacedResource {
+        device: dev
+        resource: res_va
+        heap: heap_va
+        offset
+        desc: rd.view_of()
+        initial_state
+        clear_value: cv_slice
+        gpu_va
+    })
+}
+
+priv fn trace_emit_create_query_heap(
+    mut st: D3d12ComState,
+    dev_va: u64,
+    heap_va: u64,
+    desc_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let raw = read_trace_raw(desc_va, QUERY_HEAP_DESC_SIZE)
+    let dev = trace_device_va(st, dev_va)
+    trace_emit_call(mut st, .CreateQueryHeap { device: dev, heap: heap_va, desc: raw.view_of() })
+}
+
+priv fn trace_emit_create_command_signature(
+    mut st: D3d12ComState,
+    dev_va: u64,
+    sig_va: u64,
+    rs_va: u64,
+    byte_stride: u32,
+    args_va: u64,
+    num_args: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let raw = read_trace_array(args_va, num_args, INDIRECT_ARG_DESC_SIZE)
+    let dev = trace_device_va(st, dev_va)
+    trace_emit_call(mut st, .CreateCommandSignature {
+        device: dev, signature: sig_va, root_signature: rs_va, byte_stride, arguments: raw.view_of(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// PSO trace snapshot helpers (handles both cache hits and unlocked adopts)
+// ---------------------------------------------------------------------------
+
+priv fn encode_trace_input_layout(elems: [shader_types.InputElement]) -> Vec<u8> {
+    if elems.is_empty() {
+        return []
+    }
+    let out: Vec<trace_format.InputElement> = Vec.with_capacity(elems.len())
+    for i in 0u64..elems.len() {
+        let e = elems[i]
+        out.push(trace_format.InputElement {
+            semantic_name: e.semantic_name.clone()
+            semantic_index: e.semantic_index
+            format: e.format
+            input_slot: e.input_slot
+            aligned_byte_offset: e.aligned_byte_offset
+            input_slot_class: e.input_slot_class
+            instance_data_step_rate: e.instance_data_step_rate
+        })
+    }
+    match (try trace_format.encode_input_layout(out.view_of())) {
+        .Ok(v) => move v
+        .Err(_) => []
+    }
+}
+
+priv fn capture_graphics_pso_trace(
+    desc_va: u64,
+    rs_va: u64,
+    so_entries: u32,
+    sample_mask: u32,
+    input_elements: [shader_types.InputElement],
+    strip_cut_value: u32,
+    topology_type: u32,
+    rtv_formats: [u32],
+    dsv_format: u32,
+    sample_count: u32,
+) -> PendingGfxPsoTrace needs { port_guest_mem.GuestMemSys } {
+    PendingGfxPsoTrace {
+        rs_va
+        is_mesh: false
+        amp: []
+        mesh: []
+        vs: read_trace_bytecode_vec(desc_va + 8u64)
+        ps: read_trace_bytecode_vec(desc_va + 24u64)
+        ds: read_trace_bytecode_vec(desc_va + 40u64)
+        hs: read_trace_bytecode_vec(desc_va + 56u64)
+        gs: read_trace_bytecode_vec(desc_va + 72u64)
+        stream_output: if so_entries != 0u32 { read_trace_raw(desc_va + 88u64, STREAM_OUTPUT_DESC_SIZE) } else { [] }
+        blend: read_trace_raw(desc_va + 120u64, BLEND_DESC_SIZE)
+        sample_mask
+        rasterizer: read_trace_raw(desc_va + 452u64, RASTERIZER_DESC_SIZE)
+        raster_version: 0u8
+        depth_stencil: read_trace_raw(desc_va + 496u64, DEPTH_STENCIL_DESC_SIZE)
+        depth_stencil_version: 0u8
+        input_layout: encode_trace_input_layout(input_elements)
+        ib_strip_cut_value: strip_cut_value
+        primitive_topology_type: topology_type
+        rtv_formats_le: trace_format.U32s.encode_slice(rtv_formats)
+        dsv_format
+        sample_count
+        sample_quality: port_guest_mem.GuestMemSys.rd_u32(desc_va + 620u64)
+        node_mask: port_guest_mem.GuestMemSys.rd_u32(desc_va + 624u64)
+        flags: port_guest_mem.GuestMemSys.rd_u32(desc_va + 648u64)
+    }
+}
+
+priv fn capture_stream_pso_trace(
+    stream_va: u64,
+    size: u64,
+    rs_va: u64,
+    is_mesh: bool,
+    input_elements: [shader_types.InputElement],
+    rtv_formats: [u32],
+    sample_mask: u32,
+    strip_cut_value: u32,
+    topology_type: u32,
+    dsv_format: u32,
+    sample_count: u32,
+) -> (PendingGfxPsoTrace, PendingComputePsoTrace) needs { port_guest_mem.GuestMemSys } {
+    let vs: Vec<u8> = []
+    let ps: Vec<u8> = []
+    let ds: Vec<u8> = []
+    let hs: Vec<u8> = []
+    let gs: Vec<u8> = []
+    let cs: Vec<u8> = []
+    let amp: Vec<u8> = []
+    let mesh: Vec<u8> = []
+    let stream_output: Vec<u8> = []
+    let blend: Vec<u8> = []
+    let rasterizer: Vec<u8> = []
+    let raster_version: u8 = 0u8
+    let depth_stencil: Vec<u8> = []
+    let depth_stencil_version: u8 = 0u8
+    let sample_quality: u32 = 0u32
+    let node_mask: u32 = 0u32
+    let flags: u32 = 0u32
+    let off: u64 = 0u64
+    while off + 4u64 <= size {
+        let ty = port_guest_mem.GuestMemSys.rd_u32(stream_va + off)
+        let .Some((al, sz)) = stream_subobject_layout(ty) else { break }
+        let .Some(i) = align_up_guest(off + 4u64, al) else { break }
+        let .Some(end) = (try port_bytes.checked_add_u64(i, sz)).ok() else { break }
+        if end > size { break }
+        let q = stream_va + i
+        match ty {
+            1u32 => vs = read_trace_bytecode_vec(q)
+            2u32 => ps = read_trace_bytecode_vec(q)
+            3u32 => ds = read_trace_bytecode_vec(q)
+            4u32 => hs = read_trace_bytecode_vec(q)
+            5u32 => gs = read_trace_bytecode_vec(q)
+            6u32 => cs = read_trace_bytecode_vec(q)
+            24u32 => amp = read_trace_bytecode_vec(q)
+            25u32 => mesh = read_trace_bytecode_vec(q)
+            7u32 => {
+                if port_guest_mem.GuestMemSys.rd_u32(q + 8u64) != 0u32 {
+                    stream_output = read_trace_raw(q, sz)
+                }
+            }
+            8u32 => blend = read_trace_raw(q, sz)
+            10u32 => {
+                rasterizer = read_trace_raw(q, sz)
+                raster_version = 0u8
+            }
+            27u32 => {
+                rasterizer = read_trace_raw(q, sz)
+                raster_version = 1u8
+            }
+            28u32 => {
+                rasterizer = read_trace_raw(q, sz)
+                raster_version = 2u8
+            }
+            11u32 => {
+                depth_stencil = read_trace_raw(q, sz)
+                depth_stencil_version = 0u8
+            }
+            21u32 => {
+                depth_stencil = read_trace_raw(q, sz)
+                depth_stencil_version = 1u8
+            }
+            26u32 => {
+                depth_stencil = read_trace_raw(q, sz)
+                depth_stencil_version = 2u8
+            }
+            17u32 => sample_quality = port_guest_mem.GuestMemSys.rd_u32(q + 4u64)
+            18u32 => node_mask = port_guest_mem.GuestMemSys.rd_u32(q)
+            20u32 => flags = port_guest_mem.GuestMemSys.rd_u32(q)
+            _ => {}
+        }
+        let .Some(next_off) = align_up_guest(end, 8u64) else { break }
+        off = next_off
+    }
+    let gfx = PendingGfxPsoTrace {
+        rs_va
+        is_mesh
+        amp: move amp
+        mesh: move mesh
+        vs: move vs
+        ps: move ps
+        ds: move ds
+        hs: move hs
+        gs: move gs
+        stream_output: move stream_output
+        blend: move blend
+        sample_mask
+        rasterizer: move rasterizer
+        raster_version
+        depth_stencil: move depth_stencil
+        depth_stencil_version
+        input_layout: encode_trace_input_layout(input_elements)
+        ib_strip_cut_value: strip_cut_value
+        primitive_topology_type: topology_type
+        rtv_formats_le: trace_format.U32s.encode_slice(rtv_formats)
+        dsv_format
+        sample_count
+        sample_quality
+        node_mask
+        flags
+    }
+    let comp = PendingComputePsoTrace { rs_va, cs: move cs, flags }
+    (move gfx, move comp)
+}
+
+priv fn trace_emit_gfx_pso_snap(
+    mut st: D3d12ComState,
+    dev_va: u64,
+    pso_va: u64,
+    snap: PendingGfxPsoTrace,
+) needs { port_guest_mem.GuestMemSys } {
+    let dev = trace_device_va(st, dev_va)
+    let gp = trace_format.GraphicsPipeline {
+        root_signature: snap.rs_va
+        vs: snap.vs.view_of()
+        ps: snap.ps.view_of()
+        ds: snap.ds.view_of()
+        hs: snap.hs.view_of()
+        gs: snap.gs.view_of()
+        stream_output: snap.stream_output.view_of()
+        blend: snap.blend.view_of()
+        sample_mask: snap.sample_mask
+        rasterizer: snap.rasterizer.view_of()
+        raster_version: snap.raster_version
+        depth_stencil: snap.depth_stencil.view_of()
+        depth_stencil_version: snap.depth_stencil_version
+        input_layout: snap.input_layout.view_of()
+        ib_strip_cut_value: snap.ib_strip_cut_value
+        primitive_topology_type: snap.primitive_topology_type
+        rtv_formats: wrap_u32s(snap.rtv_formats_le.view_of())
+        dsv_format: snap.dsv_format
+        sample_count: snap.sample_count
+        sample_quality: snap.sample_quality
+        node_mask: snap.node_mask
+        flags: snap.flags
+    }
+    if snap.is_mesh {
+        trace_emit_call(mut st, .CreateMeshPipelineState {
+            device: dev
+            pso: pso_va
+            amplification: snap.amp.view_of()
+            mesh: snap.mesh.view_of()
+            desc: gp
+        })
+    } else {
+        trace_emit_call(mut st, .CreateGraphicsPipelineState { device: dev, pso: pso_va, desc: gp })
+    }
+}
+
+priv fn trace_emit_compute_pso_snap(
+    mut st: D3d12ComState,
+    dev_va: u64,
+    pso_va: u64,
+    snap: PendingComputePsoTrace,
+) needs { port_guest_mem.GuestMemSys } {
+    let dev = trace_device_va(st, dev_va)
+    trace_emit_call(mut st, .CreateComputePipelineState {
+        device: dev, pso: pso_va, root_signature: snap.rs_va, cs: snap.cs.view_of(), flags: snap.flags,
+    })
+}
+
+priv fn trace_store_pending_compute_pso(mut st: D3d12ComState, key: PsoPendingKey, move snap: PendingComputePsoTrace) {
+    let .Some(rec) = take_trace(mut st) else { return }
+    if rec.pending_compute_pso.len() >= MAX_PENDING_PSO_META {
+        rec.pending_compute_pso.clear()
+    }
+    rec.pending_compute_pso.insert(key, move snap)
+    put_trace(mut st, move rec)
+}
+
+priv fn trace_store_pending_graphics_pso(mut st: D3d12ComState, key: PsoPendingKey, move snap: PendingGfxPsoTrace) {
+    let .Some(rec) = take_trace(mut st) else { return }
+    if rec.pending_graphics_pso.len() >= MAX_PENDING_PSO_META {
+        rec.pending_graphics_pso.clear()
+    }
+    rec.pending_graphics_pso.insert(key, move snap)
+    put_trace(mut st, move rec)
+}
+
+priv fn trace_finish_pending_compute_pso(
+    mut st: D3d12ComState,
+    dev_va: u64,
+    key: PsoPendingKey,
+    pso_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(rec) = take_trace(mut st) else { return }
+    let snap_opt = rec.pending_compute_pso.remove(key)
+    put_trace(mut st, move rec)
+    if move snap_opt is .Some(snap) && pso_va != 0u64 {
+        trace_emit_compute_pso_snap(mut st, dev_va, pso_va, snap)
+    }
+}
+
+priv fn trace_finish_pending_graphics_pso(
+    mut st: D3d12ComState,
+    dev_va: u64,
+    key: PsoPendingKey,
+    pso_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(rec) = take_trace(mut st) else { return }
+    let snap_opt = rec.pending_graphics_pso.remove(key)
+    put_trace(mut st, move rec)
+    if move snap_opt is .Some(snap) && pso_va != 0u64 {
+        trace_emit_gfx_pso_snap(mut st, dev_va, pso_va, snap)
+    }
+}
+
+priv fn trace_drop_pending_pso(mut st: D3d12ComState, key: PsoPendingKey) {
+    let .Some(rec) = take_trace(mut st) else { return }
+    let _ = rec.pending_compute_pso.remove(key)
+    let _ = rec.pending_graphics_pso.remove(key)
+    put_trace(mut st, move rec)
+}
+
+// ---------------------------------------------------------------------------
+// Descriptor & view helpers
+// ---------------------------------------------------------------------------
+
+priv fn trace_emit_srv(mut st: D3d12ComState, res_va: u64, desc_va: u64, dest: u64) needs { port_guest_mem.GuestMemSys } {
+    let (has_d, d) = read_trace_opt_buf(desc_va, SRV_UAV_DESC_SIZE)
+    let ds: Option<[u8]> = if has_d { .Some(d.view_of()) } else { .None }
+    trace_emit_call(mut st, .CreateShaderResourceView { resource: res_va, desc: ds, dest })
+}
+
+priv fn trace_emit_uav(mut st: D3d12ComState, res_va: u64, counter_va: u64, desc_va: u64, dest: u64) needs { port_guest_mem.GuestMemSys } {
+    let (has_d, d) = read_trace_opt_buf(desc_va, SRV_UAV_DESC_SIZE)
+    let ds: Option<[u8]> = if has_d { .Some(d.view_of()) } else { .None }
+    trace_emit_call(mut st, .CreateUnorderedAccessView { resource: res_va, counter: counter_va, desc: ds, dest })
+}
+
+priv fn trace_emit_rtv(mut st: D3d12ComState, res_va: u64, desc_va: u64, dest: u64) needs { port_guest_mem.GuestMemSys } {
+    let (has_d, d) = read_trace_opt_buf(desc_va, RTV_DSV_DESC_SIZE)
+    let ds: Option<[u8]> = if has_d { .Some(d.view_of()) } else { .None }
+    trace_emit_call(mut st, .CreateRenderTargetView { resource: res_va, desc: ds, dest })
+}
+
+priv fn trace_emit_dsv(mut st: D3d12ComState, res_va: u64, desc_va: u64, dest: u64) needs { port_guest_mem.GuestMemSys } {
+    let (has_d, d) = read_trace_opt_buf(desc_va, RTV_DSV_DESC_SIZE)
+    let ds: Option<[u8]> = if has_d { .Some(d.view_of()) } else { .None }
+    trace_emit_call(mut st, .CreateDepthStencilView { resource: res_va, desc: ds, dest })
+}
+
+priv fn trace_emit_sampler(mut st: D3d12ComState, desc_va: u64, dest: u64) needs { port_guest_mem.GuestMemSys } {
+    let raw = read_trace_raw(desc_va, SAMPLER_DESC_SIZE)
+    trace_emit_call(mut st, .CreateSampler { desc: raw.view_of(), dest })
+}
+
+priv fn encode_descriptor_ranges(
+    n: u64,
+    starts_va: u64,
+    sizes_va: u64,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    let out = std.bytes.Bytes.with_capacity(n * 16u64)
+    for i in 0u64..n {
+        let len = (read_range_size(sizes_va, i) ?? 0u32).to_u64()
+        let start: u64 = if len == 0u64 {
+            0u64
+        } else {
+            match checked_elem_addr(starts_va, i, 8u64) {
+                .Some(a) => port_guest_mem.GuestMemSys.rd_u64(a)
+                .None => 0u64
+            }
+        }
+        port_bytes.append_u64_le(mut out, start)
+        port_bytes.append_u64_le(mut out, len)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn trace_emit_copy_descriptors(
+    mut st: D3d12ComState,
+    n_dst: u64,
+    dst_starts_va: u64,
+    dst_sizes_va: u64,
+    n_src: u64,
+    src_starts_va: u64,
+    src_sizes_va: u64,
+    heap_type: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    let dst = encode_descriptor_ranges(n_dst, dst_starts_va, dst_sizes_va)
+    let src = encode_descriptor_ranges(n_src, src_starts_va, src_sizes_va)
+    trace_emit_call(mut st, .CopyDescriptors {
+        dest_ranges: wrap_u64s(dst.view_of())
+        src_ranges: wrap_u64s(src.view_of())
+        heap_type
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Queue & command-list helpers
+// ---------------------------------------------------------------------------
+
+priv fn trace_emit_execute_command_lists(
+    mut st: D3d12ComState,
+    queue_va: u64,
+    lists_va: u64,
+    n: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    st.sync_trace_uploads()
+    let raw = read_trace_array(lists_va, n, 8u64)
+    trace_emit_call(mut st, .ExecuteCommandLists { queue: queue_va, lists: wrap_u64s(raw.view_of()) })
+}
+
+priv fn trace_emit_set_descriptor_heaps(
+    mut st: D3d12ComState,
+    list_va: u64,
+    heaps_va: u64,
+    n: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 16] = [0u8; 16]
+    let cnt = std.num.min(n, 2u64)
+    for i in 0u64..cnt {
+        if checked_elem_addr(heaps_va, i, 8u64) is .Some(ea) {
+            std.bytes.store_u64_le_slice(mut buf, i * 8u64, port_guest_mem.GuestMemSys.rd_u64(ea))
+        }
+    }
+    trace_emit_call(mut st, .SetDescriptorHeaps { list: list_va, heaps: wrap_u64s(buf[0u64..cnt * 8u64]) })
+}
+
+priv fn trace_emit_root_constant_one(
+    mut st: D3d12ComState,
+    list_va: u64,
+    compute: bool,
+    param: u32,
+    val: u32,
+    dest_offset: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut buf, 0u64, val)
+    trace_emit_call(mut st, .SetRoot32BitConstants {
+        list: list_va, compute, param, dest_offset, values: wrap_u32s(buf),
+    })
+}
+
+priv fn trace_emit_root_constants_raw(
+    mut st: D3d12ComState,
+    list_va: u64,
+    compute: bool,
+    param: u32,
+    dest_offset: u32,
+    src_va: u64,
+    n: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let raw = read_trace_array(src_va, n, 4u64)
+    trace_emit_call(mut st, .SetRoot32BitConstants {
+        list: list_va, compute, param, dest_offset, values: wrap_u32s(raw.view_of()),
+    })
+}
+
+priv fn trace_emit_om_set_render_targets(
+    mut st: D3d12ComState,
+    list_va: u64,
+    rtvs: [d3d12_resources.CpuDescriptorHandle],
+    dsv: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 64] = [0u8; 64]
+    let cnt = std.num.min(rtvs.len(), 8u64)
+    for i in 0u64..cnt {
+        std.bytes.store_u64_le_slice(mut buf, i * 8u64, rtvs[i].ptr)
+    }
+    trace_emit_call(mut st, .OMSetRenderTargets { list: list_va, rtvs: wrap_u64s(buf[0u64..cnt * 8u64]), dsv })
+}
+
+priv fn trace_emit_resource_barrier(
+    mut st: D3d12ComState,
+    list_va: u64,
+    barriers_va: u64,
+    n: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let raw = read_trace_array(barriers_va, n, d3d12_types.RESOURCE_BARRIER_SIZE)
+    trace_emit_call(mut st, .ResourceBarrier { list: list_va, barriers: raw.view_of() })
+}
+
+priv fn trace_emit_copy_texture_region(
+    mut st: D3d12ComState,
+    list_va: u64,
+    dst_va: u64,
+    dst_x: u32,
+    dst_y: u32,
+    dst_z: u32,
+    src_va: u64,
+    src_box_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let dst = read_trace_raw(dst_va, TEXTURE_COPY_LOCATION_SIZE)
+    let src = read_trace_raw(src_va, TEXTURE_COPY_LOCATION_SIZE)
+    let (has_bx, bx) = read_trace_opt_buf(src_box_va, D3D12_BOX_SIZE)
+    let bx_s: Option<[u8]> = if has_bx { .Some(bx.view_of()) } else { .None }
+    trace_emit_call(mut st, .CopyTextureRegion {
+        list: list_va, dst: dst.view_of(), dst_x, dst_y, dst_z, src: src.view_of(), src_box: bx_s,
+    })
+}
+
+priv fn trace_emit_viewports(mut st: D3d12ComState, list_va: u64, va: u64, n: u64) needs { port_guest_mem.GuestMemSys } {
+    let raw = read_trace_array(va, n, d3d12_types.VIEWPORT_SIZE)
+    trace_emit_call(mut st, .RSSetViewports { list: list_va, viewports: raw.view_of() })
+}
+
+priv fn trace_emit_scissors(mut st: D3d12ComState, list_va: u64, va: u64, n: u64) needs { port_guest_mem.GuestMemSys } {
+    let raw = read_trace_array(va, n, d3d12_types.RECT_SIZE)
+    trace_emit_call(mut st, .RSSetScissorRects { list: list_va, rects: raw.view_of() })
+}
+
+priv fn trace_emit_vertex_buffers(
+    mut st: D3d12ComState,
+    list_va: u64,
+    start_slot: u32,
+    va: u64,
+    n: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let raw = read_trace_array(va, n, BUFFER_VIEW_SIZE)
+    trace_emit_call(mut st, .IASetVertexBuffers { list: list_va, start_slot, views: raw.view_of() })
+}
+
+priv fn trace_emit_index_buffer(mut st: D3d12ComState, list_va: u64, va: u64) needs { port_guest_mem.GuestMemSys } {
+    let (has_v, v) = read_trace_opt_buf(va, BUFFER_VIEW_SIZE)
+    let vs: Option<[u8]> = if has_v { .Some(v.view_of()) } else { .None }
+    trace_emit_call(mut st, .IASetIndexBuffer { list: list_va, r#view: vs })
+}
+
+priv fn trace_emit_clear_dsv(
+    mut st: D3d12ComState,
+    list_va: u64,
+    dsv: u64,
+    flags: u32,
+    depth: f32,
+    stencil: u8,
+    rects_va: u64,
+    nr: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let raw = read_trace_array(rects_va, nr, d3d12_types.RECT_SIZE)
+    trace_emit_call(mut st, .ClearDepthStencilView {
+        list: list_va, dsv, flags, depth, stencil, rects: raw.view_of(),
+    })
+}
+
+priv fn trace_emit_clear_rtv(
+    mut st: D3d12ComState,
+    list_va: u64,
+    rtv: u64,
+    color: [f32; 4],
+    rects_va: u64,
+    nr: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let raw = read_trace_array(rects_va, nr, d3d12_types.RECT_SIZE)
+    trace_emit_call(mut st, .ClearRenderTargetView { list: list_va, rtv, color, rects: raw.view_of() })
+}
+
+priv fn trace_emit_clear_uav_uint(
+    mut st: D3d12ComState,
+    list_va: u64,
+    gpu_handle: u64,
+    cpu_handle: u64,
+    resource: u64,
+    vals_va: u64,
+    rects_va: u64,
+    nr: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let vbuf: [u8; 16] = [0u8; 16]
+    if vals_va != 0u64 && guest_range_ok(vals_va, 16u64) {
+        let _ = (try port_guest_mem.read_into(vals_va, mut vbuf)).is_ok()
+    }
+    let rects = read_trace_array(rects_va, nr, d3d12_types.RECT_SIZE)
+    trace_emit_call(mut st, .ClearUnorderedAccessViewUint {
+        list: list_va, gpu_handle, cpu_handle, resource, values: wrap_u32s(vbuf), rects: rects.view_of(),
+    })
+}
+
+priv fn trace_emit_clear_uav_float(
+    mut st: D3d12ComState,
+    list_va: u64,
+    gpu_handle: u64,
+    cpu_handle: u64,
+    resource: u64,
+    vals_va: u64,
+    rects_va: u64,
+    nr: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let vals = read_f32_array4(vals_va) ?? [0.0f32; 4]
+    let rects = read_trace_array(rects_va, nr, d3d12_types.RECT_SIZE)
+    trace_emit_call(mut st, .ClearUnorderedAccessViewFloat {
+        list: list_va, gpu_handle, cpu_handle, resource, values: vals, rects: rects.view_of(),
+    })
+}
+
+priv fn trace_emit_discard_resource(
+    mut st: D3d12ComState,
+    list_va: u64,
+    resource: u64,
+    region_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let (has_reg, reg) = read_trace_opt_buf(region_va, DISCARD_REGION_SIZE)
+    let rs: Option<[u8]> = if has_reg { .Some(reg.view_of()) } else { .None }
+    trace_emit_call(mut st, .DiscardResource { list: list_va, resource, r#region: rs })
+}
+
+/// Decode PIX marker text matching Rust `win32-rt/src/d3d12/cmdlist.rs::marker_text`:
+/// `meta == 0` is UTF-16LE (`WINPIX_EVENT_UNICODE_VERSION`), `meta == 1` is ANSI/UTF-8,
+/// and other metadata values emit `"<pix <size> bytes>"`.
+priv fn decode_marker_text(meta: u32, data_va: u64, size: u32) -> str needs { port_guest_mem.GuestMemSys } {
+    if data_va == 0u64 || size == 0u32 {
+        return ""
+    }
+    let sz = std.num.min(size.to_u64(), MAX_MARKER_BYTES)
+    match meta {
+        0u32 => {
+            let even = sz & (std.u64.MAX ^ 1u64)
+            let raw = read_trace_raw(data_va, even)
+            let v = raw.view_of()
+            let end: u64 = 0u64
+            while end + 1u64 < v.len() {
+                if v[end] == 0u8 && v[end + 1u64] == 0u8 {
+                    break
+                }
+                end += 2u64
+            }
+            (try win32_rt_base.utf16le_to_utf8_lossy(v[0u64..end])).ok() ?? ""
+        }
+        1u32 => {
+            let raw = read_trace_raw(data_va, sz)
+            let v = raw.view_of()
+            let end: u64 = 0u64
+            while end < v.len() && v[end] != 0u8 {
+                end += 1u64
+            }
+            std.text.from_utf8_lossy(v[0u64..end])
+        }
+        _ => "<pix $size bytes>"
+    }
+}
+
+/// Emit `Call.Marker` for `BeginEvent` (`kind = 0`), `EndEvent` (`kind = 1`),
+/// or `SetMarker` (`kind = 2`).
+priv fn trace_emit_marker(
+    mut st: D3d12ComState,
+    list_va: u64,
+    kind: u8,
+    meta: u32,
+    data_va: u64,
+    size: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    let text = if kind == 1u8 { "" } else { decode_marker_text(meta, data_va, size) }
+    trace_emit_call(mut st, .Marker { list: list_va, kind, text })
+}
+
+// ---------------------------------------------------------------------------
+// DXR acceleration-structure & DispatchRays helpers
+// ---------------------------------------------------------------------------
+
+priv fn trace_emit_build_rt_as(
+    mut st: D3d12ComState,
+    list_va: u64,
+    desc_va: u64,
+    num_post: u64,
+    post_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let dest = port_guest_mem.GuestMemSys.rd_u64(desc_va)
+    let in_va = desc_va + 8u64
+    let inputs_type = port_guest_mem.GuestMemSys.rd_u32(in_va)
+    let flags = port_guest_mem.GuestMemSys.rd_u32(in_va + 4u64)
+    let num_descs = port_guest_mem.GuestMemSys.rd_u32(in_va + 8u64)
+    let descs_layout = port_guest_mem.GuestMemSys.rd_u32(in_va + 12u64)
+    let ptr = port_guest_mem.GuestMemSys.rd_u64(in_va + 16u64)
+    let source = port_guest_mem.GuestMemSys.rd_u64(desc_va + 32u64)
+    let scratch = port_guest_mem.GuestMemSys.rd_u64(desc_va + 40u64)
+    let instances_va = if inputs_type == 0u32 { ptr } else { 0u64 }
+    let geoms: Vec<u8> = if inputs_type == 1u32 && num_descs > 0u32 && ptr != 0u64 {
+        let n = std.num.min(num_descs.to_u64(), MAX_RT_GEOMETRIES)
+        let gsz = d3d12_extras.RT_GEOMETRY_DESC_SIZE
+        if descs_layout == 0u32 {
+            read_trace_array(ptr, n, gsz)
+        } else {
+            let flat = std.bytes.Bytes.with_capacity(n * gsz)
+            let tmp: [u8; 56] = [0u8; 56]
+            for i in 0u64..n {
+                if checked_elem_addr(ptr, i, 8u64) is .Some(pa) {
+                    let ga = port_guest_mem.GuestMemSys.rd_u64(pa)
+                    if ga != 0u64 && (try port_guest_mem.read_into(ga, mut tmp)).is_ok() {
+                        flat.push_bytes(tmp)
+                    }
+                }
+            }
+            std.bytes.Bytes.into_vec(move flat)
+        }
+    } else {
+        []
+    }
+    let post = read_trace_array(post_va, num_post, RT_POSTBUILD_DESC_SIZE)
+    trace_emit_call(mut st, .BuildRaytracingAccelerationStructure {
+        list: list_va
+        dest
+        source
+        scratch
+        inputs_type
+        flags
+        num_descs
+        descs_layout
+        instances_va
+        geometries: geoms.view_of()
+        postbuild: post.view_of()
+    })
+}
+
+priv fn trace_emit_rt_postbuild_info(
+    mut st: D3d12ComState,
+    list_va: u64,
+    dest_buffer: u64,
+    info_type: u32,
+    srcs_va: u64,
+    ns: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let raw = read_trace_array(srcs_va, ns, 8u64)
+    trace_emit_call(mut st, .EmitRaytracingAccelerationStructurePostbuildInfo {
+        list: list_va, dest_buffer, info_type, sources: wrap_u64s(raw.view_of()),
+    })
+}
+
+priv fn trace_emit_dispatch_rays(
+    mut st: D3d12ComState,
+    list_va: u64,
+    desc_va: u64,
+    width: u32,
+    height: u32,
+    depth: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 104] = [0u8; 104]
+    if desc_va != 0u64 && guest_range_ok(desc_va, RT_DISPATCH_RAYS_DESC_SIZE) {
+        let raw = read_trace_raw(desc_va, RT_DISPATCH_RAYS_DESC_SIZE)
+        let n = std.num.min(raw.len(), TRACE_DISPATCH_RAYS_DESC_SIZE)
+        for i in 0u64..n {
+            buf[i] = raw[i]
+        }
+    }
+    trace_emit_call(mut st, .DispatchRays { list: list_va, width, height, depth, desc: buf })
+}

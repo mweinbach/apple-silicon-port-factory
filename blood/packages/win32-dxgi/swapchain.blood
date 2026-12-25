@@ -309,6 +309,9 @@ priv fn create_swapchain_core(
         let _ = com_add_ref(mut st, restrict_output_va)
     }
     let _ = write_guest_u64(pp_swap_chain_va, guest_va)
+    if st.trace_enabled {
+        dxgi_trace_create_swapchain(mut st, queue_va, guest_va, final_desc)
+    }
     S_OK
 }
 
@@ -396,9 +399,12 @@ pub fn swapchain_present(
     let .Some(entry) = com_take_entry(mut st,h) else { return E_INVALIDARG }
     let hr: u32 = E_INVALIDARG
     let presented = false
+    let frame_after: u64 = 0u64
+    let is_sc = false
     let hz = default_refresh_hz(st)
     let next_payload = match move entry.payload {
         .SwapChain(sc_in) => {
+            is_sc = true
             let sc = move sc_in
             if dev.is_destroyed() || dev.device_removed_reason() != S_OK {
                 hr = DXGI_ERROR_DEVICE_REMOVED
@@ -426,10 +432,18 @@ pub fn swapchain_present(
     if presented {
         if entry.payload is .SwapChain(sc_ref) {
             st.last_present_refresh = sc_ref.last_present_refresh
+            frame_after = sc_ref.present_count.to_u64()
         }
         st.global_presents = std.u32.wrapping_add(st.global_presents, 1)
+    } else if is_sc && st.trace_enabled {
+        if entry.payload is .SwapChain(sc_ref) {
+            frame_after = sc_ref.present_count.to_u64()
+        }
     }
     com_put_entry(mut st,h, move entry)
+    if st.trace_enabled && is_sc && hr == S_OK {
+        dxgi_trace_present_pair(mut st, this_va, sync_interval, flags, frame_after)
+    }
     hr
 }
 
@@ -487,6 +501,9 @@ pub fn swapchain_get_buffer(
     let hooked_va = DxgiResourceHook.wrap_back_buffer(sc_id.to_raw(), index, res_id.to_raw())
     if hooked_va != 0 {
         let _ = write_guest_u64(pp_surface_va, hooked_va)
+        if st.trace_enabled {
+            dxgi_trace_get_buffer(mut st, this_va, index, hooked_va)
+        }
         return S_OK
     }
     let proxy_payload = ComPayload.BackBufferProxy(BackBufferProxyData {
@@ -510,6 +527,9 @@ pub fn swapchain_get_buffer(
         com_put_entry(mut st,h, move entry)
     }
     let _ = write_guest_u64(pp_surface_va, proxy_va)
+    if st.trace_enabled {
+        dxgi_trace_get_buffer(mut st, this_va, index, proxy_va)
+    }
     S_OK
 }
 
@@ -721,6 +741,9 @@ pub fn swapchain_resize_buffers(
     }
     entry.payload = move next_payload
     com_put_entry(mut st,h, move entry)
+    if st.trace_enabled && hr == S_OK {
+        dxgi_trace_resize_buffers(mut st, this_va, buffer_count, width, height, new_format, flags)
+    }
     hr
 }
 

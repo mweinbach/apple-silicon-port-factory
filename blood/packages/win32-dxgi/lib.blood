@@ -112,6 +112,36 @@ pub layer DxgiExtHook.Default: DxgiExtHook {
     fn retain_owner_device(_device_va: u64) -> bool { false }
 }
 
+/// Optional additive backend hook for `DXGID3D10CreateDevice` and
+/// `DXGID3D10RegisterLayers`, allowing `win32-d3d10` wiring without altering
+/// existing `dispatch_va` / `dispatch_va_ext` `needs` sets.
+pub service DxgiD3d10Hook default DxgiD3d10Hook.Unsupported {
+    fn create_device(
+        h_module: u64,
+        p_factory: u64,
+        p_adapter: u64,
+        flags: u32,
+        p_feature_levels: u64,
+        feature_levels: u32,
+        pp_device_va: u64,
+    ) -> u32
+    fn register_layers(p_layers_va: u64, num_layers: u32) -> u32
+}
+
+/// Default fail-closed `DxgiD3d10Hook` returning honest `E_NOTIMPL`.
+pub layer DxgiD3d10Hook.Unsupported: DxgiD3d10Hook {
+    fn create_device(
+        _h_module: u64,
+        _p_factory: u64,
+        _p_adapter: u64,
+        _flags: u32,
+        _p_feature_levels: u64,
+        _feature_levels: u32,
+        _pp_device_va: u64,
+    ) -> u32 { E_NOTIMPL }
+    fn register_layers(_p_layers_va: u64, _num_layers: u32) -> u32 { E_NOTIMPL }
+}
+
 // ---------------------------------------------------------------------------
 // Adapter, output & display-mode descriptors
 // ---------------------------------------------------------------------------
@@ -339,6 +369,9 @@ pub struct DxgiState {
     pub pending_device_addrefs: Vec<u64>
     pub external_buffer_refs: Map<u64, u32>
     pub use_live_memory_footprint: bool
+    /// Single-branch fast gate for queued swapchain trace recording (off by default).
+    pub trace_enabled: bool = false
+    pub pending_trace_events: Vec<DxgiTraceEvent> = []
 }
 
 /// Create a `DxgiState` using the default `DISPATCH_BASE`.
@@ -390,6 +423,8 @@ pub fn DxgiState.new_at(
         pending_device_addrefs: []
         external_buffer_refs: Map.new()
         use_live_memory_footprint: true
+        trace_enabled: false
+        pending_trace_events: []
     }
 }
 
@@ -661,6 +696,8 @@ pub fn DxgiState.destroy(
     st.pending_resizes = []
     st.pending_device_addrefs = []
     st.external_buffer_refs = Map.new()
+    st.trace_enabled = false
+    st.pending_trace_events = []
     st.live_objects = 0
 
     let arenas = std.mem.replace(mut st.object_arenas, [])

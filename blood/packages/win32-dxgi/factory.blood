@@ -118,37 +118,66 @@ pub fn dxgi_get_debug_interface1(
     E_NOINTERFACE
 }
 
-/// `DXGID3D10CreateDevice(hModule, pFactory, pAdapter, Flags, pFeatureLevels, FeatureLevels, ppDevice)`.
-/// Clean-room honest `E_NOTIMPL` export (D3D10 runtime layers are not instantiated here).
-pub fn dxgi_d3d10_create_device(
-    _h_module: u64,
-    _p_factory: u64,
-    _p_adapter: u64,
-    _flags: u32,
-    _p_feature_levels: u64,
-    _feature_levels: u32,
+/// `DXGID3D10CreateDevice` forwarding to the caller-supplied `DxgiD3d10Hook`.
+pub fn dxgi_d3d10_create_device_with_hook(
+    h_module: u64,
+    p_factory: u64,
+    p_adapter: u64,
+    flags: u32,
+    p_feature_levels: u64,
+    feature_levels: u32,
     pp_device_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DxgiD3d10Hook } {
     if pp_device_va == 0 || !write_guest_u64(pp_device_va, 0) {
         return E_INVALIDARG
     }
-    E_NOTIMPL
+    DxgiD3d10Hook.create_device(
+        h_module, p_factory, p_adapter, flags, p_feature_levels, feature_levels, pp_device_va,
+    )
 }
 
-/// `DXGID3D10RegisterLayers(pLayers, NumLayers)`.
-/// Accepts `NumLayers == 0` as a no-op; validates non-null `pLayers` and returns
-/// honest `E_NOTIMPL` for non-empty D3D10 layer registration.
-pub fn dxgi_d3d10_register_layers(
+/// `DXGID3D10CreateDevice(hModule, pFactory, pAdapter, Flags, pFeatureLevels, FeatureLevels, ppDevice)`.
+/// Clean-room honest `E_NOTIMPL` export (delegates via `DxgiD3d10Hook.Unsupported`).
+pub fn dxgi_d3d10_create_device(
+    h_module: u64,
+    p_factory: u64,
+    p_adapter: u64,
+    flags: u32,
+    p_feature_levels: u64,
+    feature_levels: u32,
+    pp_device_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    provide { DxgiD3d10Hook.Unsupported } {
+        dxgi_d3d10_create_device_with_hook(
+            h_module, p_factory, p_adapter, flags, p_feature_levels, feature_levels, pp_device_va,
+        )
+    }
+}
+
+/// `DXGID3D10RegisterLayers` forwarding non-empty registrations to `DxgiD3d10Hook`.
+pub fn dxgi_d3d10_register_layers_with_hook(
     p_layers_va: u64,
     num_layers: u32,
-) -> u32 {
+) -> u32 needs { DxgiD3d10Hook } {
     if num_layers == 0u32 {
         return S_OK
     }
     if p_layers_va == 0u64 {
         return E_INVALIDARG
     }
-    E_NOTIMPL
+    DxgiD3d10Hook.register_layers(p_layers_va, num_layers)
+}
+
+/// `DXGID3D10RegisterLayers(pLayers, NumLayers)`.
+/// Accepts `NumLayers == 0` as a no-op; validates non-null `pLayers` and returns
+/// honest `E_NOTIMPL` (via `DxgiD3d10Hook.Unsupported`) for non-empty registrations.
+pub fn dxgi_d3d10_register_layers(
+    p_layers_va: u64,
+    num_layers: u32,
+) -> u32 {
+    provide { DxgiD3d10Hook.Unsupported } {
+        dxgi_d3d10_register_layers_with_hook(p_layers_va, num_layers)
+    }
 }
 
 // ---------------------------------------------------------------------------

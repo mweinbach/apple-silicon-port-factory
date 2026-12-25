@@ -1,0 +1,585 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit and live-GPU tests covering `G0-4` (`PORT_D3D12_TRACE` binary writer
+/// hooks + `UploadPageTracker` 4 KiB dirty-range sync) and `G1-5` COM parity
+/// (`ID3D12PipelineState1::GetRootSignature`, `ID3D12DeviceConfiguration1`
+/// slot 7, `ID3D12Device::RemoveDevice` void arm, and `GetBehaviorValue`).
+namespace win32_d3d12_com
+
+priv fn make_min_cs_dxbc(tg_x: u32) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let words: [u32; 7] = [0x0005_0050u32, 7u32, 0x0400_009bu32, tg_x, 8u32, 1u32, 0x0100_003eu32]
+    let shex: [u8; 28] = [0u8; 28]
+    for i in 0u64..7u64 {
+        std.bytes.store_u32_le_slice(mut shex, i * 4u64, words[i])
+    }
+    let isgn: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8]
+    let b = dxbc_core.ContainerBuilder.new()
+    b.push(dxbc_core.FOURCC_ISGN, isgn)?
+    b.push(dxbc_core.FOURCC_SHEX, shex)?
+    b.finish()?
+}
+
+priv fn create_test_empty_root_sig(
+    mut st: D3d12ComState,
+    dev: u64,
+    scratch: u64,
+    rsp: u64,
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let desc_va = scratch + 0x100
+    let blob_out = scratch + 0x140
+    let err_out = scratch + 0x148
+    let iid_va = scratch + 0x160
+    let out_va = scratch + 0x180
+    port_guest_mem.GuestMemSys.zero(desc_va, 40u64)
+    assert call_export(mut st, 1, desc_va, 1, blob_out, err_out, rsp) == S_OK.to_u64()
+    let blob_va = port_guest_mem.GuestMemSys.rd_u64(blob_out)
+    assert blob_va != 0u64
+    let ptr = call_vtbl(mut st, blob_va, 3, 0, 0, 0, rsp)
+    let sz = call_vtbl(mut st, blob_va, 4, 0, 0, 0, rsp)
+    assert ptr != 0u64 && sz >= 16u64
+    assert iid_id3d12_root_signature().write_guest(iid_va)
+    set_stack_args(rsp, [iid_va, out_va])
+    assert call_vtbl(mut st, dev, 16, 0, ptr, sz, rsp) == S_OK.to_u64()
+    let rs = port_guest_mem.GuestMemSys.rd_u64(out_va)
+    assert rs != 0u64
+    assert call_vtbl(mut st, blob_va, 2, 0, 0, 0, rsp) == 0u64
+    rs
+}
+
+priv fn create_test_queue_alloc_list(
+    mut st: D3d12ComState,
+    dev: u64,
+    scratch: u64,
+    rsp: u64,
+) -> (u64, u64, u64) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let qdesc = scratch + 0x200
+    let iid_va = scratch + 0x220
+    let out_va = scratch + 0x240
+    port_guest_mem.GuestMemSys.zero(qdesc, 16u64)
+    assert iid_id3d12_command_queue().write_guest(iid_va)
+    assert call_vtbl(mut st, dev, 8, qdesc, iid_va, out_va, rsp) == S_OK.to_u64()
+    let q = port_guest_mem.GuestMemSys.rd_u64(out_va)
+    assert q != 0u64
+
+    assert iid_id3d12_command_allocator().write_guest(iid_va)
+    assert call_vtbl(mut st, dev, 9, 0, iid_va, out_va, rsp) == S_OK.to_u64()
+    let alloc = port_guest_mem.GuestMemSys.rd_u64(out_va)
+    assert alloc != 0u64
+
+    assert iid_id3d12_graphics_command_list().write_guest(iid_va)
+    set_stack_args(rsp, [0u64, iid_va, out_va])
+    assert call_vtbl(mut st, dev, 12, 0, 0, alloc, rsp) == S_OK.to_u64()
+    let cl = port_guest_mem.GuestMemSys.rd_u64(out_va)
+    assert cl != 0u64
+    (q, alloc, cl)
+}
+
+test "trace disabled is no op" {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+        let st = D3d12ComState.new()?
+        defer st.destroy()
+        assert !st.trace_enabled
+        assert !st.trace_has_pending_flush()
+        assert st.trace_records() == 0u64
+        assert st.trace_bytes_written() == 0u64
+        assert st.trace_tracked_uploads() == 0u64
+        assert st.trace_error_count() == 0u64
+        assert st.drain_trace_bytes().is_empty()
+
+        let (base, len) = alloc_scratch(4)?
+        defer free_scratch(base, len)
+        let rsp = base + 0x100
+        let dev = create_test_device(mut st, base, rsp)
+        let (q, alloc, cl) = create_test_queue_alloc_list(mut st, dev, base + 0x400, rsp)
+        let buf = create_test_buffer(mut st, dev, base + 0x800, rsp, d3d12_types.HEAP_TYPE_UPLOAD, 4096u64, 0u32)
+
+        let mapped_va = base + 0x300
+        assert call_vtbl(mut st, buf, 8, 0, 0, mapped_va, rsp) == S_OK.to_u64()
+        let cpu_ptr = port_guest_mem.GuestMemSys.rd_u64(mapped_va)
+        assert cpu_ptr != 0u64
+        port_guest_mem.GuestMemSys.wr_u32(cpu_ptr, 0x1234_5678u32)
+        let _ = call_vtbl(mut st, cl, 56, 1, base + 0x310, 4, rsp)
+        assert call_vtbl(mut st, cl, 9, 0, 0, 0, rsp) == S_OK.to_u64()
+        let list_arr = base + 0x320
+        port_guest_mem.GuestMemSys.wr_u64(list_arr, cl)
+        let _ = call_vtbl(mut st, q, 10, 1, list_arr, 0, rsp)
+        let _ = call_vtbl(mut st, buf, 9, 0, 0, 0, rsp)
+        st.record_dxgi_present(0x9000u64, 1u32, 0u32)
+        st.record_dxgi_frame_end(1u64)
+
+        assert !st.trace_enabled
+        assert st.trace_records() == 0u64
+        assert st.trace_bytes_written() == 0u64
+        assert st.trace_tracked_uploads() == 0u64
+        assert st.drain_trace_bytes().is_empty()
+        let _ = call_vtbl(mut st, buf, 2, 0, 0, 0, rsp)
+        let _ = call_vtbl(mut st, cl, 2, 0, 0, 0, rsp)
+        let _ = call_vtbl(mut st, alloc, 2, 0, 0, 0, rsp)
+        let _ = call_vtbl(mut st, q, 2, 0, 0, 0, rsp)
+    }
+}
+
+test "trace sink and path round trip with markers and dxgi" {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        let st = D3d12ComState.new()?
+        defer st.destroy()
+        let (base, len) = alloc_scratch(8)?
+        defer free_scratch(base, len)
+        let rsp = base + 0x100
+        let iid_va = base + 0x300
+        let out_va = base + 0x320
+
+        // Create device BEFORE enabling trace; enable_trace_to_path emits CreateDevice automatically.
+        let dev = create_test_device(mut st, base, rsp)
+        st.enable_trace_to_path_with_capacity("/d3d12_test.trc", 256u64)?
+        assert st.trace_enabled
+
+        let (q, alloc, cl) = create_test_queue_alloc_list(mut st, dev, base + 0x400, rsp)
+        assert iid_id3d12_graphics_command_list().write_guest(iid_va)
+        set_stack_args(rsp, [iid_va, out_va])
+        assert call_vtbl(mut st, dev, 51, 0, 0, 0, rsp) == S_OK.to_u64()
+        let cl1 = port_guest_mem.GuestMemSys.rd_u64(out_va)
+
+        // Descriptor heaps (CPU CBV/SRV/UAV + Sampler) + views + CopyDescriptorsSimple/CopyDescriptors.
+        let dh_desc = base + 0x340
+        port_guest_mem.GuestMemSys.zero(dh_desc, 16u64)
+        port_guest_mem.GuestMemSys.wr_u32(dh_desc, 0u32) // CBV_SRV_UAV
+        port_guest_mem.GuestMemSys.wr_u32(dh_desc + 4, 8u32)
+        assert iid_id3d12_descriptor_heap().write_guest(iid_va)
+        assert call_vtbl(mut st, dev, 14, dh_desc, iid_va, out_va, rsp) == S_OK.to_u64()
+        let dh = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        let h_ret = base + 0x360
+        let _ = call_vtbl(mut st, dh, 9, h_ret, 0, 0, rsp)
+        let cpu_h0 = port_guest_mem.GuestMemSys.rd_u64(h_ret)
+        let inc = call_vtbl(mut st, dev, 15, 0, 0, 0, rsp)
+        assert cpu_h0 != 0u64 && inc > 0u64
+
+        let rs = create_test_empty_root_sig(mut st, dev, base + 0x900, rsp)
+        let buf = create_test_buffer(mut st, dev, base + 0xB00, rsp, d3d12_types.HEAP_TYPE_UPLOAD, 256u64, 0u32)
+        let gpu_va = call_vtbl(mut st, buf, 11, 0, 0, 0, rsp)
+
+        let cbv_va = base + 0x380
+        port_guest_mem.GuestMemSys.wr_u64(cbv_va, gpu_va)
+        port_guest_mem.GuestMemSys.wr_u32(cbv_va + 8, 256u32)
+        let _ = call_vtbl(mut st, dev, 17, cbv_va, cpu_h0, 0, rsp)
+        set_stack_args(rsp, [0u64])
+        let _ = call_vtbl(mut st, dev, 24, 1, cpu_h0 + inc, cpu_h0, rsp)
+
+        let ds_arr = base + 0x3A0
+        let ss_arr = base + 0x3B0
+        port_guest_mem.GuestMemSys.wr_u64(ds_arr, cpu_h0 + inc * 3u64)
+        port_guest_mem.GuestMemSys.wr_u64(ss_arr, cpu_h0)
+        set_stack_args(rsp, [1u64, ss_arr, 0u64, 0u64])
+        let _ = call_vtbl(mut st, dev, 23, 1, ds_arr, 0, rsp)
+
+        // Fence + QueryHeap.
+        assert iid_id3d12_fence().write_guest(iid_va)
+        set_stack_args(rsp, [out_va])
+        assert call_vtbl(mut st, dev, 36, 7u64, 0u64, iid_va, rsp) == S_OK.to_u64()
+        let fence = port_guest_mem.GuestMemSys.rd_u64(out_va)
+
+        let qh_desc = base + 0x3C0
+        port_guest_mem.GuestMemSys.wr_u32(qh_desc, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(qh_desc + 4, 4u32)
+        port_guest_mem.GuestMemSys.wr_u32(qh_desc + 8, 0u32)
+        assert iid_id3d12_query_heap().write_guest(iid_va)
+        assert call_vtbl(mut st, dev, 39, qh_desc, iid_va, out_va, rsp) == S_OK.to_u64()
+        let qh = port_guest_mem.GuestMemSys.rd_u64(out_va)
+
+        // Command list ops + SetMarker (UTF-16LE, ANSI, opaque PIX), BeginEvent, EndEvent.
+        let _ = call_vtbl(mut st, cl, 20, 4u64, 0, 0, rsp) // IASetPrimitiveTopology
+        let _ = call_vtbl(mut st, cl, 24, 0x5Au64, 0, 0, rsp) // OMSetStencilRef
+        let w_va = base + 0x1000
+        let w_bytes: [u8; 6] = [0x48u8, 0u8, 0x69u8, 0u8, 0u8, 0u8] // L"Hi\0"
+        assert write_guest_bytes(w_va, w_bytes)
+        let _ = call_vtbl(mut st, cl, 57, 0u64, w_va, 6u64, rsp) // BeginEvent UTF-16LE
+        let a_va = base + 0x1020
+        assert write_guest_bytes(a_va, b"Pass\x00")
+        let _ = call_vtbl(mut st, cl, 56, 1u64, a_va, 5u64, rsp) // SetMarker ANSI
+        let p_va = base + 0x1040
+        assert write_guest_bytes(p_va, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8])
+        let _ = call_vtbl(mut st, cl, 56, 2u64, p_va, 8u64, rsp) // SetMarker opaque PIX
+        let _ = call_vtbl(mut st, cl, 58, 0u64, 0u64, 0u64, rsp) // EndEvent
+        let _ = call_vtbl(mut st, cl, 11, 0u64, 0u64, 0u64, rsp) // ClearState
+        assert call_vtbl(mut st, cl, 9, 0, 0, 0, rsp) == S_OK.to_u64() // Close
+
+        // Small 256 B buffer should already have pending spilled chunks.
+        assert st.trace_has_pending_flush()
+        let flushed_mid = st.flush_trace_pending()?
+        assert flushed_mid >= 256u64
+
+        let list_arr = base + 0x1060
+        port_guest_mem.GuestMemSys.wr_u64(list_arr, cl)
+        let _ = call_vtbl(mut st, q, 10, 1, list_arr, 0, rsp)
+        assert call_vtbl(mut st, q, 14, fence, 8u64, 0, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, q, 15, fence, 8u64, 0, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, fence, 10, 9u64, 0, 0, rsp) == S_OK.to_u64()
+
+        // DXGI forwarding helpers.
+        let sc_desc: [u8; 48] = [0u8; 48]
+        std.bytes.store_u32_le_slice(mut sc_desc, 0, 1280u32)
+        std.bytes.store_u32_le_slice(mut sc_desc, 4, 720u32)
+        st.record_dxgi_create_swapchain(q, 0xA000u64, sc_desc)
+        st.record_dxgi_get_buffer(0xA000u64, 0u32, 0xA100u64)
+        st.record_dxgi_resize_buffers(0xA000u64, 2u32, 1920u32, 1080u32, 28u32, 0u32)
+        st.record_dxgi_present(0xA000u64, 1u32, 0u32)
+        st.record_dxgi_frame_end(1u64)
+        st.record_dxgi_release(0xA000u64)
+
+        let _ = call_vtbl(mut st, cl1, 2, 0, 0, 0, rsp)
+        let _ = call_vtbl(mut st, qh, 2, 0, 0, 0, rsp)
+        let _ = call_vtbl(mut st, fence, 2, 0, 0, 0, rsp)
+        let _ = call_vtbl(mut st, buf, 2, 0, 0, 0, rsp)
+        let _ = call_vtbl(mut st, rs, 2, 0, 0, 0, rsp)
+        let _ = call_vtbl(mut st, dh, 2, 0, 0, 0, rsp)
+        let _ = call_vtbl(mut st, cl, 2, 0, 0, 0, rsp)
+        let _ = call_vtbl(mut st, alloc, 2, 0, 0, 0, rsp)
+        let _ = call_vtbl(mut st, q, 2, 0, 0, 0, rsp)
+
+        assert st.trace_error_count() == 0u64
+        let expected_records = st.trace_records()
+        let _ = st.close_trace()?
+        assert !st.trace_enabled
+
+        let raw = std.sys.Fs.read("/d3d12_test.trc")?
+        assert raw.len() >= trace_format.HEADER_LEN
+        assert std.bytes.eq(raw[0..8], trace_format.MAGIC)
+        assert std.bytes.load_u32_le(raw.view_of(), 8) == trace_format.VERSION
+
+        let reader = trace_format.Reader.new(raw.view_of())?
+        let saw_dev = false
+        let saw_stencil = false
+        let saw_exec = false
+        let saw_present = false
+        let saw_frame_end = false
+        let saw_copy_desc = false
+        let saw_cl1_release = false
+        let saw_sc_release = false
+        let marker_kinds: Vec<u8> = []
+        let marker_texts: Vec<str> = []
+        let count: u64 = 0u64
+        while reader.next()? is .Some(rec) {
+            count += 1u64
+            match rec.call {
+                .CreateDevice { device, .. } => if device == dev { saw_dev = true }
+                .OMSetStencilRef { list, stencil_ref } => if list == cl && stencil_ref == 0x5Au32 { saw_stencil = true }
+                .CopyDescriptors { .. } => saw_copy_desc = true
+                .Marker { list, kind, text } => {
+                    assert list == cl
+                    marker_kinds.push(kind)
+                    marker_texts.push(text.clone())
+                }
+                .ExecuteCommandLists { queue, lists } => {
+                    if queue == q && lists.len() == 1u64 && lists.get(0u64) == .Some(cl) {
+                        saw_exec = true
+                    }
+                }
+                .Present { swapchain, sync_interval, .. } => {
+                    if swapchain == 0xA000u64 && sync_interval == 1u32 { saw_present = true }
+                }
+                .FrameEnd { frame } => if frame == 1u64 { saw_frame_end = true }
+                .Release { object } => {
+                    if object == cl1 { saw_cl1_release = true }
+                    if object == 0xA000u64 { saw_sc_release = true }
+                }
+                _ => {}
+            }
+        }
+        assert !reader.truncated()
+        assert count == expected_records
+        assert saw_dev && saw_stencil && saw_exec && saw_present && saw_frame_end
+        assert saw_copy_desc && saw_cl1_release && saw_sc_release
+        assert marker_kinds.len() == 4u64
+        assert marker_kinds[0] == 0u8 && marker_texts[0] == "Hi"
+        assert marker_kinds[1] == 2u8 && marker_texts[1] == "Pass"
+        assert marker_kinds[2] == 2u8 && marker_texts[2] == "<pix 8 bytes>"
+        assert marker_kinds[3] == 1u8 && marker_texts[3] == ""
+
+        // Also verify buffered Sink mode with small chunk cap.
+        st.enable_trace_sink_with_capacity(64u64)
+        st.record_dxgi_present(0xB000u64, 0u32, 0u32)
+        st.record_dxgi_frame_end(2u64)
+        let sink_bytes = st.drain_trace_bytes()
+        assert st.trace_error_count() == 0u64
+        let sr = trace_format.Reader.new(sink_bytes.view_of())?
+        let scount: u64 = 0u64
+        while sr.next()? is .Some(_) { scount += 1u64 }
+        assert !sr.truncated() && scount == 3u64 // CreateDevice + Present + FrameEnd
+        st.disable_trace()
+    }
+}
+
+test "trace upload page tracker dirty ranges and nested map" {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+        let st = D3d12ComState.new()?
+        defer st.destroy()
+        let (base, len) = alloc_scratch(4)?
+        defer free_scratch(base, len)
+        let rsp = base + 0x100
+        let dev = create_test_device(mut st, base, rsp)
+        let (q, alloc, cl) = create_test_queue_alloc_list(mut st, dev, base + 0x400, rsp)
+        assert call_vtbl(mut st, cl, 9, 0, 0, 0, rsp) == S_OK.to_u64()
+        let buf = create_test_buffer(mut st, dev, base + 0x800, rsp, d3d12_types.HEAP_TYPE_UPLOAD, 12288u64, 0u32)
+        let list_arr = base + 0x300
+        port_guest_mem.GuestMemSys.wr_u64(list_arr, cl)
+        let mapped_va = base + 0x310
+        let range_va = base + 0x320
+
+        st.enable_trace_sink()
+        assert call_vtbl(mut st, buf, 8, 0, 0, mapped_va, rsp) == S_OK.to_u64()
+        assert st.trace_tracked_uploads() == 1u64
+        let cpu_ptr = port_guest_mem.GuestMemSys.rd_u64(mapped_va)
+        port_guest_mem.GuestMemSys.wr_u32(cpu_ptr, 0xCAFE_BABEu32)
+
+        // First ExecuteCommandLists syncs all 12 KiB.
+        let _ = call_vtbl(mut st, q, 10, 1, list_arr, 0, rsp)
+        // Second unchanged ExecuteCommandLists emits no WriteResource.
+        let _ = call_vtbl(mut st, q, 10, 1, list_arr, 0, rsp)
+        // Mutate page 2 only (+8192) -> Present emits [8192, 4096).
+        port_guest_mem.GuestMemSys.wr_u32(cpu_ptr + 8192u64, 0xDEAD_BEEFu32)
+        st.record_dxgi_present(0xC000u64, 0u32, 0u32)
+
+        // Unmap with empty range {0, 0} emits no extra WriteResource and untracks.
+        port_guest_mem.GuestMemSys.wr_u64(range_va, 0u64)
+        port_guest_mem.GuestMemSys.wr_u64(range_va + 8u64, 0u64)
+        let _ = call_vtbl(mut st, buf, 9, 0, range_va, 0, rsp)
+        assert st.trace_tracked_uploads() == 0u64
+
+        // Nested Map/Map/Unmap stays tracked until final Unmap; explicit written range [16, 32).
+        assert call_vtbl(mut st, buf, 8, 0, 0, mapped_va, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, buf, 8, 0, 0, mapped_va, rsp) == S_OK.to_u64()
+        assert st.trace_tracked_uploads() == 1u64
+        port_guest_mem.GuestMemSys.wr_u64(range_va, 16u64)
+        port_guest_mem.GuestMemSys.wr_u64(range_va + 8u64, 32u64)
+        let _ = call_vtbl(mut st, buf, 9, 0, range_va, 0, rsp)
+        assert st.trace_tracked_uploads() == 1u64
+        port_guest_mem.GuestMemSys.wr_u64(range_va, 0u64)
+        port_guest_mem.GuestMemSys.wr_u64(range_va + 8u64, 0u64)
+        let _ = call_vtbl(mut st, buf, 9, 0, range_va, 0, rsp)
+        assert st.trace_tracked_uploads() == 0u64
+
+        // Map -> Unmap(0, NULL) syncs dirty upload and untracks.
+        assert call_vtbl(mut st, buf, 8, 0, 0, mapped_va, rsp) == S_OK.to_u64()
+        let _ = call_vtbl(mut st, buf, 9, 0, 0, 0, rsp)
+        assert st.trace_tracked_uploads() == 0u64
+
+        // Map -> Release untracks and emits Release.
+        assert call_vtbl(mut st, buf, 8, 0, 0, mapped_va, rsp) == S_OK.to_u64()
+        assert st.trace_tracked_uploads() == 1u64
+        assert call_vtbl(mut st, buf, 2, 0, 0, 0, rsp) == 0u64
+        assert st.trace_tracked_uploads() == 0u64
+
+        let bytes = st.drain_trace_bytes()
+        assert st.trace_error_count() == 0u64
+        let r = trace_format.Reader.new(bytes.view_of())?
+        let writes: Vec<(u64, u64)> = []
+        let present_after_writes: u64 = 0u64
+        let exec_after_writes: Vec<u64> = []
+        let saw_release = false
+        while r.next()? is .Some(rec) {
+            match rec.call {
+                .WriteResource { resource, offset, data, .. } => {
+                    assert resource == buf
+                    writes.push((offset, data.len()))
+                }
+                .ExecuteCommandLists { .. } => exec_after_writes.push(writes.len())
+                .Present { .. } => present_after_writes = writes.len()
+                .Release { object } => if object == buf { saw_release = true }
+                _ => {}
+            }
+        }
+        assert !r.truncated()
+        assert writes.len() == 4u64
+        assert writes[0] == (0u64, 12288u64)
+        assert exec_after_writes[0] == 1u64 && exec_after_writes[1] == 1u64
+        assert writes[1] == (8192u64, 4096u64)
+        assert present_after_writes == 2u64
+        assert writes[2] == (16u64, 16u64)
+        assert writes[3] == (0u64, 12288u64)
+        assert saw_release
+
+        let _ = call_vtbl(mut st, cl, 2, 0, 0, 0, rsp)
+        let _ = call_vtbl(mut st, alloc, 2, 0, 0, 0, rsp)
+        let _ = call_vtbl(mut st, q, 2, 0, 0, 0, rsp)
+        st.disable_trace()
+    }
+}
+
+test "pipeline state 1 get root signature and compute pso trace" {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+        let st = D3d12ComState.new()?
+        defer st.destroy()
+        let (base, len) = alloc_scratch(4)?
+        defer free_scratch(base, len)
+        let rsp = base + 0x100
+        let dev = create_test_device(mut st, base, rsp)
+        let rs = create_test_empty_root_sig(mut st, dev, base + 0x200, rsp)
+        assert st.ref_count(rs) == 1u64
+
+        let cs1 = make_min_cs_dxbc(4u32)?
+        let cs2 = make_min_cs_dxbc(8u32)?
+        let cs1_va = base + 0x500
+        let cs2_va = base + 0x600
+        assert write_guest_bytes(cs1_va, cs1.view_of())
+        assert write_guest_bytes(cs2_va, cs2.view_of())
+
+        let desc_va = base + 0x700
+        let iid_va = base + 0x760
+        let out_va = base + 0x780
+        port_guest_mem.GuestMemSys.zero(desc_va, 56u64)
+        port_guest_mem.GuestMemSys.wr_u64(desc_va, rs)
+        port_guest_mem.GuestMemSys.wr_u64(desc_va + 8u64, cs1_va)
+        port_guest_mem.GuestMemSys.wr_u64(desc_va + 16u64, cs1.len())
+
+        st.enable_trace_sink()
+        assert iid_id3d12_pipeline_state().write_guest(iid_va)
+        // 1. Sync cache miss.
+        assert call_vtbl(mut st, dev, 11, desc_va, iid_va, out_va, rsp) == S_OK.to_u64()
+        let pso1 = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert pso1 != 0u64 && st.ref_count(rs) == 2u64
+
+        // 2. Sync cache hit.
+        assert call_vtbl(mut st, dev, 11, desc_va, iid_va, out_va, rsp) == S_OK.to_u64()
+        let pso2 = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert pso2 != 0u64 && st.ref_count(rs) == 3u64
+
+        // 3. Split prepare + compile + adopt path (matching port-runner).
+        port_guest_mem.GuestMemSys.wr_u64(desc_va + 8u64, cs2_va)
+        port_guest_mem.GuestMemSys.wr_u64(desc_va + 16u64, cs2.len())
+        let out3_va = base + 0x788
+        let prep = device_prepare_compute_pso(mut st, dev, desc_va, iid_va, out3_va)
+        let pso3: u64 = match move prep {
+            .CompileCompute { key, desc } => {
+                let .Some(be) = take_backend(mut st) else { assert false; return }
+                let m = match (try be.dev.mtl_device()) {
+                    .Ok(mdev) => mdev
+                    .Err(_) => {
+                        put_backend(mut st, move be)
+                        assert false
+                        return
+                    }
+                }
+                let built = match (try d3d12_pipeline.ComputePipeline.create_on_device(m, desc)) {
+                    .Ok(p) => move p
+                    .Err(_) => {
+                        put_backend(mut st, move be)
+                        assert false
+                        return
+                    }
+                }
+                put_backend(mut st, move be)
+                assert device_adopt_compute_pso(mut st, dev, iid_va, out3_va, key, move built) == S_OK
+                port_guest_mem.GuestMemSys.rd_u64(out3_va)
+            }
+            _ => {
+                assert false
+                0u64
+            }
+        }
+        assert pso3 != 0u64 && st.ref_count(rs) == 4u64
+
+        // ID3D12PipelineState1::GetRootSignature (slot 9).
+        assert iid_id3d12_root_signature().write_guest(iid_va)
+        assert call_vtbl(mut st, pso1, 9, iid_va, out_va, 0, rsp) == S_OK.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == rs
+        assert st.ref_count(rs) == 5u64
+        let _ = call_vtbl(mut st, rs, 2, 0, 0, 0, rsp)
+
+        assert iid_iunknown().write_guest(iid_va)
+        assert call_vtbl(mut st, pso2, 9, iid_va, out_va, 0, rsp) == S_OK.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == rs
+        let _ = call_vtbl(mut st, rs, 2, 0, 0, 0, rsp)
+
+        assert iid_id3d12_root_signature().write_guest(iid_va)
+        assert call_vtbl(mut st, pso3, 9, iid_va, out_va, 0, rsp) == S_OK.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == rs
+        let _ = call_vtbl(mut st, rs, 2, 0, 0, 0, rsp)
+
+        // Unsupported IID returns E_NOINTERFACE and zeroes *out.
+        port_guest_mem.GuestMemSys.wr_u64(out_va, 0x9999u64)
+        assert iid_id3d12_device().write_guest(iid_va)
+        assert call_vtbl(mut st, pso1, 9, iid_va, out_va, 0, rsp) == E_NOINTERFACE.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0u64
+
+        // Null pp_out returns E_POINTER; invalid this returns E_INVALIDARG.
+        assert call_vtbl(mut st, pso1, 9, iid_va, 0u64, 0, rsp) == E_POINTER.to_u64()
+        assert pso_get_root_signature(mut st, 0u64, iid_va, out_va) == E_INVALIDARG
+
+        // Drop caller's ref on rs: PSOs keep rs alive until all three are released.
+        assert call_vtbl(mut st, rs, 2, 0, 0, 0, rsp) == 3u64
+        let _ = call_vtbl(mut st, pso1, 2, 0, 0, 0, rsp)
+        assert st.ref_count(rs) == 2u64
+        let _ = call_vtbl(mut st, pso2, 2, 0, 0, 0, rsp)
+        assert st.ref_count(rs) == 1u64
+        let _ = call_vtbl(mut st, pso3, 2, 0, 0, 0, rsp)
+        assert st.ref_count(rs) == 0u64
+
+        // Verify all 3 CreateComputePipelineState records parsed cleanly.
+        let bytes = st.drain_trace_bytes()
+        assert st.trace_error_count() == 0u64
+        let r = trace_format.Reader.new(bytes.view_of())?
+        let seen_psos: Vec<u64> = []
+        while r.next()? is .Some(rec) {
+            if rec.call is .CreateComputePipelineState { pso, root_signature, cs, .. } {
+                assert root_signature == rs
+                assert cs.len() == cs1.len()
+                seen_psos.push(pso)
+            }
+        }
+        assert !r.truncated()
+        assert seen_psos.len() == 3u64
+        assert seen_psos[0] == pso1 && seen_psos[1] == pso2 && seen_psos[2] == pso3
+        st.disable_trace()
+    }
+}
+
+test "device configuration 1 slot 7 remove device void and behaviors" {
+    assert DEVICE_CONFIG_VTABLE_LEN == 8u64
+    assert iid_id3d12_device_configuration1().to_string() == "ed342442-6343-4e16-bb82-a3a577874e56"
+
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+        let st = D3d12ComState.new()?
+        defer st.destroy()
+        let (base, len) = alloc_scratch(4)?
+        defer free_scratch(base, len)
+        let rsp = base + 0x100
+        let clsid_va = base + 0x200
+        let iid_va = base + 0x220
+        let out_va = base + 0x240
+        let out2_va = base + 0x248
+
+        assert clsid_d3d12_device_factory().write_guest(clsid_va)
+        assert iid_id3d12_device_configuration().write_guest(iid_va)
+        assert d3d12_get_interface(mut st, clsid_va, iid_va, out_va) == S_OK
+        let cfg = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert cfg != 0u64
+
+        assert iid_id3d12_device_configuration1().write_guest(iid_va)
+        assert call_vtbl(mut st, cfg, 0, iid_va, out2_va, 0, rsp) == S_OK.to_u64()
+        let cfg1 = port_guest_mem.GuestMemSys.rd_u64(out2_va)
+        assert cfg1 == cfg
+        assert read_vtbl_slot(cfg1, 7u64) == com_slot_va(.DeviceConfiguration, 7u64)
+
+        // Slot 7: CreateVersionedRootSignatureDeserializerFromSubobjectInLibrary -> E_NOTIMPL + zero *arg(5).
+        let deser_out = base + 0x260
+        port_guest_mem.GuestMemSys.wr_u64(deser_out, 0x7777u64)
+        set_stack_args(rsp, [0u64, deser_out])
+        assert call_vtbl(mut st, cfg1, 7, 0, 0, 0, rsp) == E_NOTIMPL.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u64(deser_out) == 0u64
+
+        let _ = call_vtbl(mut st, cfg1, 2, 0, 0, 0, rsp)
+        let _ = call_vtbl(mut st, cfg, 2, 0, 0, 0, rsp)
+
+        // ID3D12Device::RemoveDevice (slot 58) returns void (0 in RAX, not E_NOTIMPL).
+        let dev = create_test_device(mut st, base, rsp)
+        assert call_vtbl(mut st, dev, 58, 0, 0, 0, rsp) == 0u64
+
+        // GetBehaviorValue via D3d12ComState.set_behaviors.
+        st.set_behaviors("Foo=42;Bar=0x10")
+        let name_va = base + 0x280
+        let val_va = base + 0x290
+        assert write_guest_bytes(name_va, b"foo\x00")
+        assert d3d12_get_behavior_value(st, name_va, val_va) == 1u32
+        assert port_guest_mem.GuestMemSys.rd_u64(val_va) == 42u64
+        assert std.mem.size_of<D3d12Backend>() > 0u64
+    }
+}
