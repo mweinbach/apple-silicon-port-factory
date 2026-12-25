@@ -1,0 +1,672 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// 4 KiB subpage-aware `VmTable` tracking, `deferred_noaccess_sibling` helper,
+/// and alias-backed safe guest memory accessors (`denied_byte`,
+/// `hpage_needs_alias`, `read_guest_safe`, `write_guest_safe`,
+/// `read_guest_terminated_safe`).
+namespace win32_ntdll
+
+/// Lowest accessible Windows user-space VA (first 64 KiB is reserved).
+priv const VM_MIN_USER_ADDR: u64 = 0x10000u64
+
+priv fn is_noaccess_or_guard_prot(win_prot: u32) -> bool {
+    (win_prot & WIN_PAGE_BASE_MASK) == PAGE_NOACCESS || (win_prot & PAGE_GUARD) != 0u32
+}
+
+/// Push `(t.restricted_hpage_count > 0 || t.write_watch_alloc_count > 0)` to
+/// `port_guest_mem`'s process-global atomic subpage flag.
+priv fn sync_subpage_flag(t: VmTable) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.set_subpage_flag(t.restricted_hpage_count > 0u64 || t.write_watch_alloc_count > 0u64)
+}
+
+priv fn apply_restricted_delta(
+    mut t: VmTable,
+    old_count: u64,
+    new_count: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if old_count == new_count {
+        return
+    }
+    if new_count > old_count {
+        t.restricted_hpage_count = std.u64.saturating_add(t.restricted_hpage_count, new_count - old_count)
+    } else {
+        let drop = old_count - new_count
+        t.restricted_hpage_count = if drop >= t.restricted_hpage_count {
+            0u64
+        } else {
+            t.restricted_hpage_count - drop
+        }
+    }
+    sync_subpage_flag(t)
+}
+
+/// Count host OS pages in `[0, alloc_size)` that carry a committed `PAGE_NOACCESS`
+/// or `PAGE_GUARD` subpage, or (when `restrictive` is `true`) both a writable and
+/// a non-writable committed subpage. Uniform extents are counted in `O(1)`.
+priv fn count_alloc_restricted_hpages(
+    extents: [VmExtent],
+    alloc_size: u64,
+    hp: u64,
+    restrictive: bool,
+) -> u64 {
+    if alloc_size == 0u64 || hp == 0u64 {
+        return 0u64
+    }
+    let .Some(hp_last) = align_up64(alloc_size, hp) else { return 0u64 }
+    let count: u64 = 0u64
+    let cur: u64 = 0u64
+    let ext_idx: u64 = 0u64
+    while cur < hp_last {
+        let slice_end = std.num.min(cur + hp, alloc_size)
+        while ext_idx < extents.len() && extents[ext_idx].offset + extents[ext_idx].len <= cur {
+            ext_idx += 1u64
+        }
+        if ext_idx >= extents.len() {
+            break
+        }
+        let e0 = extents[ext_idx]
+        let e0_end = e0.offset + e0.len
+        if e0.offset <= cur && e0_end >= slice_end {
+            let aligned_end = if e0_end >= alloc_size { hp_last } else { align_down64(e0_end, hp) }
+            let step_end = std.num.min(hp_last, std.num.max(cur + hp, aligned_end))
+            if e0.state == MEM_COMMIT && is_noaccess_or_guard_prot(e0.protect) {
+                count = std.u64.saturating_add(count, (step_end - cur) / hp)
+            }
+            cur = step_end
+            continue
+        }
+        let has_na_or_guard = false
+        let has_writable = false
+        let has_nonwritable = false
+        let j = ext_idx
+        while j < extents.len() {
+            let e = extents[j]
+            if e.offset >= slice_end {
+                break
+            }
+            if e.offset + e.len > cur && e.state == MEM_COMMIT {
+                if is_noaccess_or_guard_prot(e.protect) {
+                    has_na_or_guard = true
+                    break
+                }
+                if (effective_host_prot(e.protect) & port_guest_mem.PROT_WRITE) != 0u32 {
+                    has_writable = true
+                } else {
+                    has_nonwritable = true
+                }
+            }
+            j += 1u64
+        }
+        if has_na_or_guard || (restrictive && has_writable && has_nonwritable) {
+            count = std.u64.saturating_add(count, 1u64)
+        }
+        cur += hp
+    }
+    count
+}
+
+/// Record protection changes for every host page touching `[start, start + span)`
+/// into the 16-entry `RECENT_PROT_HPAGES` atomic ring (bounded to at most 16
+/// trailing pages because slots wrap modulo 16).
+priv fn note_hpage_prot_change_range(
+    start: u64,
+    span: u64,
+    hp: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if start == 0u64 || span == 0u64 || hp == 0u64 {
+        return
+    }
+    let .Some(raw_end) = checked_add64(start, span) else { return }
+    let hstart = align_down64(start, hp)
+    let .Some(hend) = align_up64(raw_end, hp) else { return }
+    let max_span = port_guest_mem.RECENT_HPAGE_SLOTS.to_u64() * hp
+    let cur = if hend > hstart && (hend - hstart) > max_span {
+        hend - max_span
+    } else {
+        hstart
+    }
+    while cur < hend {
+        port_guest_mem.note_hpage_prot_change(cur)
+        cur += hp
+    }
+}
+
+/// Return `true` iff any host page overlapping `[rel_start, rel_end)` contains a
+/// committed `PAGE_NOACCESS` or `PAGE_GUARD` 4 KiB sibling outside `[rel_start, rel_end)`.
+priv fn has_noaccess_or_guard_sibling(
+    extents: [VmExtent],
+    alloc_size: u64,
+    rel_start: u64,
+    rel_end: u64,
+    hp: u64,
+) -> bool {
+    let hp_first = align_down64(rel_start, hp)
+    let .Some(hp_last) = align_up64(rel_end, hp) else { return false }
+    let hcur = hp_first
+    while hcur < hp_last {
+        if hpage_has_noaccess_sibling(extents, alloc_size, hcur, rel_start, rel_end, hp) {
+            return true
+        }
+        hcur += hp
+    }
+    false
+}
+
+priv fn hpage_has_noaccess_sibling(
+    extents: [VmExtent],
+    alloc_size: u64,
+    hbase: u64,
+    rel_start: u64,
+    rel_end: u64,
+    hp: u64,
+) -> bool {
+    let hend = std.num.min(hbase + hp, alloc_size)
+    let sub = hbase
+    while sub < hend {
+        if sub < rel_start || sub >= rel_end {
+            if find_extent_at(extents, sub) is .Some(se)
+                && se.state == MEM_COMMIT
+                && is_noaccess_or_guard_prot(se.protect)
+            {
+                return true
+            }
+        }
+        sub += GUEST_PAGE_SIZE
+    }
+    false
+}
+
+/// Apply host protections for a `deferred_noaccess_sibling` `MEM_IMAGE` transition:
+/// keep each host page that still holds a `PAGE_NOACCESS`/`PAGE_GUARD` sibling at
+/// `PROT_NONE`, and sync any remaining host page via `sync_host_prot`.
+priv fn apply_deferred_noaccess_prot(
+    alloc_base: u64,
+    alloc_size: u64,
+    new_extents: [VmExtent],
+    hp: u64,
+    rel_start: u64,
+    rel_end: u64,
+    is_write_watch: bool,
+    dirty_pages: Set<u64>,
+    restrictive: bool,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let hp_first = align_down64(rel_start, hp)
+    let .Some(hp_last) = align_up64(rel_end, hp) else { return false }
+    let hcur = hp_first
+    while hcur < hp_last {
+        if hpage_has_noaccess_sibling(new_extents, alloc_size, hcur, rel_start, rel_end, hp) {
+            if (try port_guest_mem.vm_protect(alloc_base + hcur, hp, port_guest_mem.PROT_NONE)).is_err() {
+                return false
+            }
+        } else {
+            let sl_e = std.num.min(hcur + hp, alloc_size)
+            if !sync_host_prot(
+                alloc_base, alloc_size, new_extents, hp, hcur, sl_e,
+                is_write_watch, dirty_pages, restrictive,
+            ) {
+                return false
+            }
+        }
+        hcur += hp
+    }
+    true
+}
+
+/// Recompute `restricted_hpage_count` and `write_watch_alloc_count` across all
+/// live allocations and refresh the process-global atomic subpage flag.
+pub fn VmTable.recompute_subpage_flag(mut t: VmTable) needs { port_guest_mem.GuestMemSys } {
+    let restricted: u64 = 0u64
+    let ww: u64 = 0u64
+    let hp = t.host_page_size
+    let restrictive = t.restrictive_subpage
+    for i in 0u64..t.allocs.len() {
+        let a = t.allocs[i]
+        if a.is_write_watch {
+            ww += 1u64
+        }
+        restricted = std.u64.saturating_add(
+            restricted,
+            count_alloc_restricted_hpages(a.extents, a.size, hp, restrictive),
+        )
+    }
+    t.restricted_hpage_count = restricted
+    t.write_watch_alloc_count = ww
+    sync_subpage_flag(t)
+}
+
+/// Return `true` iff `addr` lies in the unallocated `PROT_NONE` alignment tail
+/// `[a.base + a.size, a.base + a.host_len)` of a tracked `VmAllocation`.
+priv fn in_owned_padding_tail(t: VmTable, addr: u64) -> bool {
+    for i in 0u64..t.allocs.len() {
+        let a = t.allocs[i]
+        if addr >= a.base && (addr - a.base) < a.host_len && (addr - a.base) >= a.size {
+            return true
+        }
+    }
+    false
+}
+
+/// Check every 4 KiB logical subpage in `[addr, addr + len)` for read or write
+/// access without consuming `PAGE_GUARD` or mutating `dirty_pages`.
+///
+/// - Returns `.None` if `len == 0` or every tracked byte is permitted (untracked
+///   host addresses outside all tracked reservations return `.None` so callers
+///   fall back to guarded `probe_ld8` / `probe_st8`).
+/// - Returns `.Some(va)` with the first blocked byte VA if `addr < 0x10000`,
+///   `addr + len` overflows, a byte lies in an owned reservation's unallocated
+///   padding tail, or a tracked 4 KiB subpage is uncommitted, `PAGE_NOACCESS`,
+///   `PAGE_GUARD`, or (when `write`) logically non-writable.
+pub fn VmTable.denied_byte(t: VmTable, addr: u64, len: u64, write: bool) -> Option<u64> {
+    if len == 0u64 {
+        return .None
+    }
+    if addr < VM_MIN_USER_ADDR {
+        return .Some(addr)
+    }
+    let .Some(end) = checked_add64(addr, len) else {
+        return .Some(addr)
+    }
+    let p = align_down64(addr, GUEST_PAGE_SIZE)
+    while p < end {
+        let first = if p < addr { addr } else { p }
+        if find_alloc_index_containing(t, p) is .Some(idx) {
+            let a = t.allocs[idx]
+            let .Some(ext) = find_extent_at(a.extents, p - a.base) else {
+                return .Some(first)
+            }
+            if ext.state != MEM_COMMIT || is_noaccess_or_guard_prot(ext.protect) {
+                return .Some(first)
+            }
+            if write && !out_ptr_logically_writable(a.extents, a.base, a.size, first, 1u64) {
+                return .Some(first)
+            }
+        } else if in_owned_padding_tail(t, p) {
+            return .Some(first)
+        }
+        let .Some(next_p) = checked_add64(p, GUEST_PAGE_SIZE) else { break }
+        p = next_p
+    }
+    .None
+}
+
+/// Return `true` iff accessing the host OS page containing `hp` requires a
+/// temporary shared-backing alias: any committed 4 KiB subpage in `hp` has
+/// `PAGE_NOACCESS` or `PAGE_GUARD`, or (`write` and either any committed sibling
+/// is non-writable or `alloc.is_write_watch` and `hp` is not yet in `dirty_pages`).
+pub fn VmTable.hpage_needs_alias(t: VmTable, hp: u64, write: bool) -> bool {
+    let hps = t.host_page_size
+    if hp == 0u64 || hps == 0u64 {
+        return false
+    }
+    let hp_base = align_down64(hp, hps)
+    let idx_opt: Option<u64> = match find_alloc_index_containing(t, hp) {
+        .Some(i) => .Some(i)
+        .None => find_alloc_index_containing(t, hp_base)
+    }
+    let .Some(idx) = idx_opt else { return false }
+    let a = t.allocs[idx]
+    if hp_base < a.base {
+        return false
+    }
+    let rel_hp = hp_base - a.base
+    let sl_e = std.num.min(rel_hp + hps, a.size)
+    for e in a.extents {
+        let e_end = e.offset + e.len
+        if e_end <= rel_hp { continue }
+        if e.offset >= sl_e { break }
+        if e.state == MEM_COMMIT {
+            if is_noaccess_or_guard_prot(e.protect) {
+                return true
+            }
+            if write && (effective_host_prot(e.protect) & port_guest_mem.PROT_WRITE) == 0u32 {
+                return true
+            }
+        }
+    }
+    if write && a.is_write_watch && !a.dirty_pages.contains(rel_hp / hps) {
+        return true
+    }
+    false
+}
+
+/// Read `dst.len()` bytes from `addr` into `dst` safely across 4 KiB subpages,
+/// using ephemeral `map_subpage_alias` mappings for restricted host pages and
+/// guarded `direct_probe_span` for untracked host addresses.
+/// Never consumes `PAGE_GUARD`.
+pub fn VmTable.read_guest_safe(
+    t: VmTable,
+    addr: u64,
+    mut dst: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let total = dst.len()
+    if total == 0u64 {
+        return true
+    }
+    if t.denied_byte(addr, total, false).is_some() {
+        return false
+    }
+    let hps = t.host_page_size
+    let done: u64 = 0u64
+    let scratch: [u8; 256] = [0u8; 256]
+    while done < total {
+        let cur = addr + done
+        let rem = total - done
+        let hp_base = align_down64(cur, hps)
+        let take = std.num.min(rem, hps - (cur - hp_base))
+        if find_alloc_index_containing(t, cur) is .Some(idx) {
+            let a_end = t.allocs[idx].base + t.allocs[idx].size
+            let chunk = std.num.min(take, a_end - cur)
+            let use_alias = t.hpage_needs_alias(hp_base, false)
+            if use_alias {
+                let .Some(alias) = t.map_subpage_alias(cur, false) else { return false }
+                let .Some(ava) = alias.translate(cur) else {
+                    unmap_subpage_alias(alias)
+                    return false
+                }
+                copy_guest_into_slice(ava, mut dst, done, chunk, mut scratch)
+                unmap_subpage_alias(alias)
+            } else {
+                copy_guest_into_slice(cur, mut dst, done, chunk, mut scratch)
+            }
+            done += chunk
+        } else {
+            let chunk = clamp_untracked_span(t, cur, take)
+            if !win32_rt_base.direct_probe_span(cur, chunk, false) {
+                return false
+            }
+            copy_guest_into_slice(cur, mut dst, done, chunk, mut scratch)
+            done += chunk
+        }
+    }
+    true
+}
+
+/// Write `src` bytes to `addr` atomically (all-or-nothing) across 4 KiB subpages.
+///
+/// Validates `denied_byte` and pre-probes every untracked chunk *before* writing
+/// any byte so a straddling failure never leaves partial modifications. Marks
+/// touched host pages in `dirty_pages` for `MEM_WRITE_WATCH` allocations.
+/// Never consumes `PAGE_GUARD`.
+pub fn VmTable.write_guest_safe(
+    mut t: VmTable,
+    addr: u64,
+    src: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let total = src.len()
+    if total == 0u64 {
+        return true
+    }
+    if t.denied_byte(addr, total, true).is_some() {
+        return false
+    }
+    let hps = t.host_page_size
+    // Pass 1: validate any untracked host spans before mutating guest memory.
+    let probe_done: u64 = 0u64
+    while probe_done < total {
+        let cur = addr + probe_done
+        let rem = total - probe_done
+        let hp_base = align_down64(cur, hps)
+        let take = std.num.min(rem, hps - (cur - hp_base))
+        if find_alloc_index_containing(t, cur) is .Some(idx) {
+            let a_end = t.allocs[idx].base + t.allocs[idx].size
+            probe_done += std.num.min(take, a_end - cur)
+        } else {
+            let chunk = clamp_untracked_span(t, cur, take)
+            if !win32_rt_base.direct_probe_span(cur, chunk, true) {
+                return false
+            }
+            probe_done += chunk
+        }
+    }
+    // Pass 2: perform the writes via alias where needed and mark `MEM_WRITE_WATCH`.
+    let restrictive = t.restrictive_subpage
+    let done: u64 = 0u64
+    while done < total {
+        let cur = addr + done
+        let rem = total - done
+        let hp_base = align_down64(cur, hps)
+        let take = std.num.min(rem, hps - (cur - hp_base))
+        if find_alloc_index_containing(t, cur) is .Some(idx) {
+            let a_end = t.allocs[idx].base + t.allocs[idx].size
+            let chunk = std.num.min(take, a_end - cur)
+            let bytes = src[done..(done + chunk)]
+            let use_alias = t.hpage_needs_alias(hp_base, true)
+            let ok = if use_alias {
+                match t.map_subpage_alias(cur, true) {
+                    .Some(alias) => {
+                        let w = match alias.translate(cur) {
+                            .Some(ava) => {
+                                port_guest_mem.GuestMemSys.write_from(ava, bytes, chunk)
+                                true
+                            }
+                            .None => false
+                        }
+                        unmap_subpage_alias(alias)
+                        w
+                    }
+                    .None => false
+                }
+            } else {
+                port_guest_mem.GuestMemSys.write_from(cur, bytes, chunk)
+                true
+            }
+            if !ok {
+                return false
+            }
+            if t.allocs[idx].is_write_watch {
+                let alloc = try {
+                    t.allocs.replace(idx, empty_vm_alloc())?
+                } catch {
+                    NotFound => return false
+                }
+                let rel_hp = hp_base - alloc.base
+                if alloc.dirty_pages.insert(rel_hp / hps) {
+                    let sl_e = std.num.min(rel_hp + hps, alloc.size)
+                    let _ = sync_host_prot(
+                        alloc.base, alloc.size, alloc.extents, hps, rel_hp, sl_e,
+                        alloc.is_write_watch, alloc.dirty_pages, restrictive,
+                    )
+                }
+                let _ = try { t.allocs.replace(idx, move alloc)? } catch { NotFound => empty_vm_alloc() }
+            }
+            done += chunk
+        } else {
+            let chunk = clamp_untracked_span(t, cur, take)
+            port_guest_mem.GuestMemSys.write_from(cur, src[done..(done + chunk)], chunk)
+            done += chunk
+        }
+    }
+    true
+}
+
+/// Read a NUL-terminated byte (`unit_bytes == 1`) or UTF-16LE (`unit_bytes == 2`)
+/// string from `addr`, inspecting at most `max_units` units including the NUL
+/// terminator and returning the bytes *excluding* the terminator.
+///
+/// Scans one host page at a time (checking 4 KiB subpage permissions before each
+/// subpage) and stops cleanly at the first NUL unit before touching any trailing
+/// `PAGE_NOACCESS` or `PAGE_GUARD` 4 KiB sibling. Handles odd-aligned UTF-16LE
+/// units crossing 4 KiB / 16 KiB boundaries.
+pub fn VmTable.read_guest_terminated_safe(
+    t: VmTable,
+    addr: u64,
+    unit_bytes: u64,
+    max_units: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if (unit_bytes != 1u64 && unit_bytes != 2u64) || addr < VM_MIN_USER_ADDR || max_units == 0u64 {
+        return .None
+    }
+    let hps = t.host_page_size
+    let out: Vec<u8> = Vec.with_capacity(std.num.min(max_units, 256u64) * unit_bytes)
+    let scratch: [u8; 256] = [0u8; 256]
+    let units_read: u64 = 0u64
+    let have_lo = false
+    let pending_lo: u8 = 0u8
+    let cur = addr
+    while units_read < max_units {
+        if t.denied_byte(cur, 1u64, false).is_some() {
+            return .None
+        }
+        let hp_base = align_down64(cur, hps)
+        let hp_rem = hps - (cur - hp_base)
+        if find_alloc_index_containing(t, cur) is .Some(idx) {
+            let a_end = t.allocs[idx].base + t.allocs[idx].size
+            let hp_avail = std.num.min(hp_rem, a_end - cur)
+            let use_alias = t.hpage_needs_alias(hp_base, false)
+            let alias_opt: Option<SubpageAlias> = if use_alias {
+                let .Some(al) = t.map_subpage_alias(cur, false) else { return .None }
+                .Some(al)
+            } else {
+                .None
+            }
+            let consumed: u64 = 0u64
+            let finished = false
+            let failed = false
+            while consumed < hp_avail {
+                let seg_va = cur + consumed
+                if t.denied_byte(seg_va, 1u64, false).is_some() {
+                    failed = true
+                    break
+                }
+                let gp_rem = GUEST_PAGE_SIZE - (seg_va & (GUEST_PAGE_SIZE - 1u64))
+                let rem_units = max_units - units_read
+                let rem_bytes_cap = if rem_units >= 256u64 {
+                    256u64
+                } else {
+                    let b = rem_units * unit_bytes
+                    if have_lo && b > 0u64 { b - 1u64 } else { b }
+                }
+                let step = std.num.min(std.num.min(hp_avail - consumed, gp_rem), std.num.min(rem_bytes_cap, 256u64))
+                if step == 0u64 {
+                    failed = true
+                    break
+                }
+                let read_va = match alias_opt {
+                    .Some(al) => match al.translate(seg_va) {
+                        .Some(ava) => ava
+                        .None => {
+                            failed = true
+                            break
+                        }
+                    }
+                    .None => seg_va
+                }
+                port_guest_mem.GuestMemSys.read_into(read_va, mut scratch, step)
+                for k in 0u64..step {
+                    let b = scratch[k]
+                    if unit_bytes == 1u64 {
+                        if b == 0u8 {
+                            finished = true
+                            break
+                        }
+                        out.push(b)
+                        units_read += 1u64
+                        if units_read == max_units {
+                            failed = true
+                            break
+                        }
+                    } else if !have_lo {
+                        pending_lo = b
+                        have_lo = true
+                    } else if pending_lo == 0u8 && b == 0u8 {
+                        finished = true
+                        break
+                    } else {
+                        out.push(pending_lo)
+                        out.push(b)
+                        have_lo = false
+                        units_read += 1u64
+                        if units_read == max_units {
+                            failed = true
+                            break
+                        }
+                    }
+                }
+                if finished || failed {
+                    break
+                }
+                consumed += step
+            }
+            if alias_opt is .Some(al) {
+                unmap_subpage_alias(al)
+            }
+            if finished {
+                return .Some(move out)
+            }
+            if failed {
+                return .None
+            }
+            let .Some(next_cur) = checked_add64(cur, consumed) else { return .None }
+            cur = next_cur
+        } else {
+            let gp_rem = GUEST_PAGE_SIZE - (cur & (GUEST_PAGE_SIZE - 1u64))
+            let avail = clamp_untracked_span(t, cur, std.num.min(hp_rem, gp_rem))
+            if avail == 0u64 || (try port_guest_mem.probe_ld8(cur)).is_err() {
+                return .None
+            }
+            let consumed: u64 = 0u64
+            while consumed < avail {
+                let step = std.num.min(avail - consumed, 256u64)
+                port_guest_mem.GuestMemSys.read_into(cur + consumed, mut scratch, step)
+                for k in 0u64..step {
+                    let b = scratch[k]
+                    if unit_bytes == 1u64 {
+                        if b == 0u8 {
+                            return .Some(move out)
+                        }
+                        out.push(b)
+                        units_read += 1u64
+                        if units_read == max_units {
+                            return .None
+                        }
+                    } else if !have_lo {
+                        pending_lo = b
+                        have_lo = true
+                    } else if pending_lo == 0u8 && b == 0u8 {
+                        return .Some(move out)
+                    } else {
+                        out.push(pending_lo)
+                        out.push(b)
+                        have_lo = false
+                        units_read += 1u64
+                        if units_read == max_units {
+                            return .None
+                        }
+                    }
+                }
+                consumed += step
+            }
+            let .Some(next_cur) = checked_add64(cur, consumed) else { return .None }
+            cur = next_cur
+        }
+    }
+    .None
+}
+
+priv fn copy_guest_into_slice(
+    src_va: u64,
+    mut dst: [u8],
+    dst_off: u64,
+    len: u64,
+    mut scratch: [u8; 256],
+) needs { port_guest_mem.GuestMemSys } {
+    let copied: u64 = 0u64
+    while copied < len {
+        let step = std.num.min(len - copied, 256u64)
+        port_guest_mem.GuestMemSys.read_into(src_va + copied, mut scratch, step)
+        for k in 0u64..step {
+            dst[dst_off + copied + k] = scratch[k]
+        }
+        copied += step
+    }
+}
+
+priv fn clamp_untracked_span(t: VmTable, cur: u64, want: u64) -> u64 {
+    let best = want
+    for i in 0u64..t.allocs.len() {
+        let a_base = t.allocs[i].base
+        if a_base > cur && (a_base - cur) < best {
+            best = a_base - cur
+        }
+    }
+    best
+}

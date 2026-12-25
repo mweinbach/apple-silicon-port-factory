@@ -32,7 +32,13 @@
 namespace port_wave_abi
 
 /// ABI contract version shared by host and wave shards.
-pub const WAVE_ABI_VERSION: u32 = 1u32
+pub const WAVE_ABI_VERSION: u32 = 2u32
+
+/// Return `WAVE_ABI_VERSION` (also roots `--emit staticlib` / `--emit cdylib` builds).
+@export("aspf_wave_abi_version")
+pub fn abi_version() -> u32 {
+    WAVE_ABI_VERSION
+}
 
 /// `WaveExportRec.kind` discriminants.
 pub const WAVE_EXPORT_KIND_FN_PTR: u8 = 0u8
@@ -49,6 +55,19 @@ pub const WAVE_STATUS_CONTINUE_XMM: u32 = 2u32
 pub const WAVE_STATUS_EXIT_PROCESS: u32 = 3u32
 pub const WAVE_STATUS_RAISE_EXCEPTION: u32 = 4u32
 pub const WAVE_STATUS_FAULT: u32 = 5u32
+pub const WAVE_STATUS_EXIT_THREAD: u32 = 6u32
+pub const WAVE_STATUS_FAIL_FAST: u32 = 7u32
+
+/// Return codes for `WaveHost` synchronous callback RPCs (`host_call`).
+pub const WAVE_HOST_OK: i32 = 0i32
+pub const WAVE_HOST_INVALID_ARG: i32 = -1i32
+pub const WAVE_HOST_BUFFER_TOO_SMALL: i32 = -2i32
+pub const WAVE_HOST_NOT_FOUND: i32 = -3i32
+pub const WAVE_HOST_ACCESS_DENIED: i32 = -4i32
+pub const WAVE_HOST_BUSY_REENTRANT: i32 = -5i32
+pub const WAVE_HOST_NOT_SUPPORTED: i32 = -6i32
+pub const WAVE_HOST_UNAVAILABLE: i32 = -38i32
+pub const WAVE_HOST_TRAP: i32 = -99i32
 
 /// Return codes for `handle_dispatch` / `<pfx>_dispatch`.
 pub const WAVE_DISPATCH_OK: i32 = 0i32
@@ -57,8 +76,10 @@ pub const WAVE_DISPATCH_BUSY: i32 = -2i32
 
 /// Verified exact byte sizes of the flat zero-padding wire structs.
 pub const WAVE_EXPORT_REC_SIZE: u64 = 56u64
-pub const WAVE_CALL_REQ_SIZE: u64 = 144u64
+pub const WAVE_CALL_REQ_SIZE: u64 = 160u64
 pub const WAVE_CALL_REPLY_SIZE: u64 = 120u64
+pub const WAVE_HOST_REQ_SIZE: u64 = 224u64
+pub const WAVE_HOST_REP_SIZE: u64 = 96u64
 
 /// Byte offset from `rsp` to the 5th Win64 argument at `HostCall` time
 /// (32-byte shadow home area; return address already popped).
@@ -105,11 +126,12 @@ pub fn WaveExportRec.zero() -> WaveExportRec {
     WaveExportRec.default()
 }
 
-/// Flat inbound Win64 call request (`144` bytes, align `8`, zero padding).
+/// Flat inbound Win64 call request (`160` bytes, align `8`, zero padding).
 ///
 /// Offsets: `0x00` `va`, `0x08` `rcx`, `0x10` `rdx`, `0x18` `r8`, `0x20` `r9`,
 /// `0x28` `rsp` (`HostCall` base of 32-byte shadow space), `0x30..0x6F`
-/// `xmm0..3` `(lo, hi)` pairs, `0x70..0x8F` mirrored `win32_rt_base` TLS slots `0..3`.
+/// `xmm0..3` `(lo, hi)` pairs, `0x70..0x8F` mirrored `win32_rt_base` TLS slots `0..3`,
+/// `0x90` `host_ctx`, `0x98` `flags`, `0x9C` `abi_ver`.
 @repr(C, nopad)
 @derive(Default, Eq, Show)
 pub struct WaveCallReq {
@@ -131,6 +153,9 @@ pub struct WaveCallReq {
     pub tls1: u64 = 0u64
     pub tls2: u64 = 0u64
     pub tls3: u64 = 0u64
+    pub host_ctx: u64 = 0u64
+    pub flags: u32 = 0u32
+    pub abi_ver: u32 = 0u32
 }
 
 /// Return a zero-initialized `WaveCallReq`.
@@ -229,6 +254,16 @@ pub fn WaveCallReply.fault(exit_code: u32) -> WaveCallReply {
     WaveCallReply { status: WAVE_STATUS_FAULT, exit_code }
 }
 
+/// Construct a `WAVE_STATUS_EXIT_THREAD` reply.
+pub fn WaveCallReply.exit_thread(exit_code: u32) -> WaveCallReply {
+    WaveCallReply { status: WAVE_STATUS_EXIT_THREAD, exit_code }
+}
+
+/// Construct a `WAVE_STATUS_FAIL_FAST` reply.
+pub fn WaveCallReply.fail_fast(exit_code: u32) -> WaveCallReply {
+    WaveCallReply { status: WAVE_STATUS_FAIL_FAST, exit_code }
+}
+
 // ---------------------------------------------------------------------------
 // Align-1-safe wire serialization via `port_guest_mem.GuestMemSys`
 // ---------------------------------------------------------------------------
@@ -315,6 +350,9 @@ pub fn write_call_req(addr: u64, req: WaveCallReq) -> bool needs { port_guest_me
     port_guest_mem.GuestMemSys.wr_u64(addr + 0x78u64, req.tls1)
     port_guest_mem.GuestMemSys.wr_u64(addr + 0x80u64, req.tls2)
     port_guest_mem.GuestMemSys.wr_u64(addr + 0x88u64, req.tls3)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x90u64, req.host_ctx)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x98u64, req.flags)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x9Cu64, req.abi_ver)
     true
 }
 
@@ -340,6 +378,9 @@ pub fn read_call_req(addr: u64) -> Option<WaveCallReq> needs { port_guest_mem.Gu
         tls1: port_guest_mem.GuestMemSys.rd_u64(addr + 0x78u64)
         tls2: port_guest_mem.GuestMemSys.rd_u64(addr + 0x80u64)
         tls3: port_guest_mem.GuestMemSys.rd_u64(addr + 0x88u64)
+        host_ctx: port_guest_mem.GuestMemSys.rd_u64(addr + 0x90u64)
+        flags: port_guest_mem.GuestMemSys.rd_u32(addr + 0x98u64)
+        abi_ver: port_guest_mem.GuestMemSys.rd_u32(addr + 0x9Cu64)
     })
 }
 

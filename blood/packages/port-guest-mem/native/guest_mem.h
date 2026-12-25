@@ -43,7 +43,7 @@ enum {
     ASPF_TLS_FAST_SLOTS     = 32,
     ASPF_GLOBAL_SLOTS       = 64,
     ASPF_LSE2_MAX_REGIONS   = 4096,
-    ASPF_EXTRA_PROBE_RANGES = 16
+    ASPF_EXTRA_PROBE_RANGES = 64
 };
 
 enum {
@@ -160,6 +160,52 @@ void     aspf_mem_wr_rel_u64(uint64_t addr, uint64_t v);
 // thread after a non-local fault unwind (call in normal context after
 // sigreturn / anchor_jump; no-op when no stripes are held).
 void aspf_mem_release_held_atomic_stripes(void);
+
+// Return the active 64-way misaligned-atomic stripe table pointer (defaulting
+// to this translation unit's local `g_atomic_stripes`). Passing this address to
+// a staticlib shard's `aspf_mem_set_atomic_stripes_ptr` eliminates split-brain
+// on concurrent misaligned guest atomics with zero RPC hop.
+uint64_t aspf_mem_atomic_stripes_ptr(void);
+// Override the active misaligned-atomic stripe table pointer (`0` restores the
+// local table; non-zero pointers must match the stripe cache-line alignment and
+// remain valid for the lifetime of the shard).
+void     aspf_mem_set_atomic_stripes_ptr(uint64_t ptr);
+
+// ---------------------------------------------------------------------------
+// 2b. Process-global 4 KiB subpage flag and concurrency primitives.
+// ---------------------------------------------------------------------------
+// Atomic 0/1 flag set whenever at least one restricted 16 KiB host page or
+// active MEM_WRITE_WATCH allocation exists.
+void     aspf_mem_set_subpage_flag(uint32_t val);
+uint32_t aspf_mem_has_subpage_flag(void);
+// Returns the address of the underlying `_Atomic uint32_t` for 1-load acquire
+// reads from staticlib shards.
+uint64_t aspf_mem_subpage_flag_ptr(void);
+
+// 16-entry atomic ring tracking recently protected 16 KiB host pages, indexed
+// by `(hp >> 14) & 15` (async-signal-safe; `0` is ignored / returns 0).
+void     aspf_mem_note_hpage_prot_change(uint64_t hp);
+uint32_t aspf_mem_was_hpage_recently_protected(uint64_t hp);
+
+// 64-way striped per-16 KiB-host-page mutexes (`(hp >> 14) & 63`).
+void     aspf_mem_hpage_lock(uint64_t hp);
+void     aspf_mem_hpage_unlock(uint64_t hp);
+
+// Global rwlock serializing subpage-emulated memory transfers (read) against
+// unaligned / cross-host-page atomic operations (write).
+void     aspf_mem_subpage_atomic_rdlock(void);
+void     aspf_mem_subpage_atomic_wrlock(void);
+void     aspf_mem_subpage_atomic_unlock(void);
+
+// 2-slot frozen host-page tracker, 16-entry recently-frozen ring, and
+// monotonic freeze epoch for cross-host-page atomic emulation.
+void     aspf_mem_set_frozen_atomic_hpages(uint64_t hp0, uint64_t hp1);
+uint64_t aspf_mem_get_frozen_atomic_hpage(uint32_t slot);
+uint32_t aspf_mem_is_hpage_frozen_atomic(uint64_t hp);
+void     aspf_mem_note_frozen_atomic_hpage(uint64_t hp);
+uint32_t aspf_mem_was_hpage_recently_frozen(uint64_t hp);
+uint64_t aspf_mem_atomic_freeze_epoch(void);
+uint64_t aspf_mem_bump_atomic_freeze_epoch(void);
 
 // ---------------------------------------------------------------------------
 // 3. Executable memory (MAP_JIT / W^X / icache) & virtual memory helpers.

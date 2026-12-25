@@ -1,0 +1,424 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Complete `WaveHost` v2 opcode catalog (`184` ops across `24` categories).
+namespace port_wave_abi
+
+/// Total number of defined `WAVE_OP_*` constants.
+pub const WAVE_OP_COUNT: u32 = 184u32
+/// Total number of `WAVE_OP_*` opcode categories.
+pub const WAVE_OP_CATEGORY_COUNT: u32 = 24u32
+
+// 0x00xx — Meta / Lifecycle / Diagnostics (5 ops)
+/// [T0] Negotiate ABI version & capability bitmask
+pub const WAVE_OP_PING_CAPS: u32 = 0x0001u32
+/// [T0] Return WAVE_ABI_VERSION (2)
+pub const WAVE_OP_GET_ABI_VERSION: u32 = 0x0002u32
+/// [T0] Structured diagnostic log line into runner stderr/trace
+pub const WAVE_OP_LOG_TRACE: u32 = 0x0003u32
+/// [T2] OutputDebugStringA/W
+pub const WAVE_OP_DEBUG_OUTPUT: u32 = 0x0004u32
+/// [T2] IsDebuggerPresent / CheckRemoteDebuggerPresent
+pub const WAVE_OP_IS_DEBUGGER_PRESENT: u32 = 0x0005u32
+
+// 0x01xx — Guest Memory Probe & Subpage-Safe Access (6 ops)
+/// [T0] 4 KiB subpage-aware VmTable read/write/exec check
+pub const WAVE_OP_MEM_PROBE_SUBPAGE: u32 = 0x0101u32
+/// [T0] 4 KiB subpage-safe copy from guest VA to host buffer
+pub const WAVE_OP_MEM_READ_SUBPAGE: u32 = 0x0102u32
+/// [T0] 4 KiB subpage-safe copy from host buffer to guest VA
+pub const WAVE_OP_MEM_WRITE_SUBPAGE: u32 = 0x0103u32
+/// [T0] VirtualQuery-style MEMORY_BASIC_INFORMATION + VmTable gen
+pub const WAVE_OP_MEM_QUERY_REGION: u32 = 0x0104u32
+/// [T0] True iff VA is executable guest code (PE RX/RWX)
+pub const WAVE_OP_MEM_IS_EXECUTABLE: u32 = 0x0105u32
+/// [T0] Misaligned atomic load/store/rmw/cas128 on host g_atomic_stripes (eliminates split-brain)
+pub const WAVE_OP_MEM_ATOMIC_SLOW: u32 = 0x0106u32
+
+// 0x02xx — Virtual Memory & Sections (7 ops)
+/// [T0] VirtualAlloc / NtAllocateVirtualMemory
+pub const WAVE_OP_VM_ALLOC: u32 = 0x0201u32
+/// [T0] VirtualFree / NtFreeVirtualMemory
+pub const WAVE_OP_VM_FREE: u32 = 0x0202u32
+/// [T0] VirtualProtect / NtProtectVirtualMemory (4 KiB subpage-aware)
+pub const WAVE_OP_VM_PROTECT: u32 = 0x0203u32
+/// [T2] VirtualLock / VirtualUnlock
+pub const WAVE_OP_VM_LOCK_UNLOCK: u32 = 0x0204u32
+/// [T2] FlushInstructionCache (bumps GLOBAL_SLOT_CODE_GEN)
+pub const WAVE_OP_VM_FLUSH_ICACHE: u32 = 0x0205u32
+/// [T2] CreateFileMapping / OpenFileMapping / NtCreateSection
+pub const WAVE_OP_SECTION_CREATE_OPEN: u32 = 0x0206u32
+/// [T2] MapViewOfFile / UnmapViewOfFile / FlushViewOfFile
+pub const WAVE_OP_SECTION_MAP_UNMAP: u32 = 0x0207u32
+
+// 0x03xx — Process Heap / CoTaskMem / Local / Global / Atom (12 ops)
+/// [T0] RtlAllocateHeap / HeapAlloc (process or custom heap)
+pub const WAVE_OP_HEAP_ALLOC: u32 = 0x0301u32
+/// [T0] RtlReAllocateHeap / HeapReAlloc
+pub const WAVE_OP_HEAP_REALLOC: u32 = 0x0302u32
+/// [T0] RtlFreeHeap / HeapFree
+pub const WAVE_OP_HEAP_FREE: u32 = 0x0303u32
+/// [T0] RtlSizeHeap / HeapSize (also heap_extent)
+pub const WAVE_OP_HEAP_SIZE: u32 = 0x0304u32
+/// [T2] HeapValidate / GetProcessHeap
+pub const WAVE_OP_HEAP_VALIDATE: u32 = 0x0305u32
+/// [T0] CoTaskMemAlloc / IMalloc::Alloc
+pub const WAVE_OP_COTASKMEM_ALLOC: u32 = 0x0306u32
+/// [T0] CoTaskMemRealloc
+pub const WAVE_OP_COTASKMEM_REALLOC: u32 = 0x0307u32
+/// [T0] CoTaskMemFree (+ owns/extent query via flags)
+pub const WAVE_OP_COTASKMEM_FREE: u32 = 0x0308u32
+/// [T0] LocalAlloc / GlobalAlloc / LocalReAlloc / GlobalReAlloc
+pub const WAVE_OP_LOCAL_GLOBAL_ALLOC: u32 = 0x0309u32
+/// [T0] LocalFree / GlobalFree
+pub const WAVE_OP_LOCAL_GLOBAL_FREE: u32 = 0x030Au32
+/// [T0] LocalLock / GlobalLock / LocalUnlock / GlobalUnlock
+pub const WAVE_OP_LOCAL_GLOBAL_LOCK: u32 = 0x030Bu32
+/// [T2] GlobalAddAtom / FindAtom / DeleteAtom / GetAtomName
+pub const WAVE_OP_ATOM_OP: u32 = 0x030Cu32
+
+// 0x04xx — BSTR / SAFEARRAY / VARIANT / HSTRING (10 ops)
+/// [T1] SysAllocString / SysAllocStringLen / SysAllocStringByteLen
+pub const WAVE_OP_BSTR_ALLOC: u32 = 0x0401u32
+/// [T2] SysReAllocString / SysReAllocStringLen
+pub const WAVE_OP_BSTR_REALLOC: u32 = 0x0402u32
+/// [T1] SysFreeString
+pub const WAVE_OP_BSTR_FREE: u32 = 0x0403u32
+/// [T1] SysStringLen / SysStringByteLen
+pub const WAVE_OP_BSTR_LEN: u32 = 0x0404u32
+/// [T1] SafeArrayCreate/Destroy/Copy/AccessData/UnaccessData/GetDim
+pub const WAVE_OP_SAFEARRAY_OP: u32 = 0x0405u32
+/// [T1] VariantInit/Clear/Copy/ChangeType + PropVariantClear/Copy
+pub const WAVE_OP_VARIANT_OP: u32 = 0x0406u32
+/// [T1] WindowsCreateString / WindowsCreateStringReference
+pub const WAVE_OP_HSTRING_CREATE: u32 = 0x0407u32
+/// [T2] WindowsDuplicateString
+pub const WAVE_OP_HSTRING_DUP: u32 = 0x0408u32
+/// [T1] WindowsDeleteString
+pub const WAVE_OP_HSTRING_DELETE: u32 = 0x0409u32
+/// [T2] WindowsGetStringRawBuffer / IsEmpty / HasEmbeddedNull
+pub const WAVE_OP_HSTRING_GET_BUF: u32 = 0x040Au32
+
+// 0x05xx — Guest Callback & Cross-DLL / Cross-Shard Routing (8 ops)
+/// [T0] Invoke Win64 fn_va with 0..64 u64 args + full 128-bit xmm0..3 in; returns rax,rdx,xmm0_lo,xmm0_hi
+pub const WAVE_OP_CALL_GUEST: u32 = 0x0501u32
+/// [T2] Invoke COM vtable slot (obj_va, slot, args, xmm0..3)
+pub const WAVE_OP_CALL_GUEST_COM_SLOT: u32 = 0x0502u32
+/// [T0] True iff executable guest code OR registered synthetic dispatch VA
+pub const WAVE_OP_IS_VALID_CALLBACK: u32 = 0x0503u32
+/// [T0] Resolve (dll, name_or_ord) via unified DllRegistry (API-sets + forwards)
+pub const WAVE_OP_RESOLVE_DLL_EXPORT: u32 = 0x0504u32
+/// [T0] Resolve & invoke ANY of 69,237 exports across 626 canonical DLLs & all shards (collapses 3,001+ Win32-shaped hooks)
+pub const WAVE_OP_DISPATCH_DLL_EXPORT: u32 = 0x0505u32
+/// [T2] EncodePointer / DecodePointer / SystemPointer
+pub const WAVE_OP_ENCODE_DECODE_POINTER: u32 = 0x0506u32
+/// [T0] Current thread (stack_limit, stack_base, active_rsp, caller_rip)
+pub const WAVE_OP_GET_STACK_BOUNDS: u32 = 0x0507u32
+/// [T0] True iff callback dispatcher active & depth < MAX_CALLBACK_DEPTH
+pub const WAVE_OP_CAN_INVOKE_GUEST: u32 = 0x0508u32
+
+// 0x06xx — Registry (win32-registry) (10 ops)
+/// [T1] RegOpenKeyEx / NtOpenKey
+pub const WAVE_OP_REG_OPEN_KEY: u32 = 0x0601u32
+/// [T1] RegCreateKeyEx / NtCreateKey
+pub const WAVE_OP_REG_CREATE_KEY: u32 = 0x0602u32
+/// [T1] RegCloseKey
+pub const WAVE_OP_REG_CLOSE_KEY: u32 = 0x0603u32
+/// [T1] RegQueryValueEx / RegGetValue / NtQueryValueKey
+pub const WAVE_OP_REG_QUERY_VALUE: u32 = 0x0604u32
+/// [T1] RegSetValueEx / NtSetValueKey
+pub const WAVE_OP_REG_SET_VALUE: u32 = 0x0605u32
+/// [T1] RegDeleteKeyEx / RegDeleteTree
+pub const WAVE_OP_REG_DELETE_KEY: u32 = 0x0606u32
+/// [T1] RegDeleteValue
+pub const WAVE_OP_REG_DELETE_VALUE: u32 = 0x0607u32
+/// [T1] RegEnumKeyEx / NtEnumerateKey
+pub const WAVE_OP_REG_ENUM_KEY: u32 = 0x0608u32
+/// [T1] RegEnumValue / NtEnumerateValueKey
+pub const WAVE_OP_REG_ENUM_VALUE: u32 = 0x0609u32
+/// [T1] RegQueryInfoKey / RegFlushKey / RegNotifyChangeKeyValue
+pub const WAVE_OP_REG_QUERY_INFO_FLUSH: u32 = 0x060Au32
+
+// 0x07xx — VFS / Filesystem / Paths / Console (12 ops)
+/// [T1] Translate Windows/NT path <-> sandboxed host path + canonicalize
+pub const WAVE_OP_VFS_RESOLVE_PATH: u32 = 0x0701u32
+/// [T1] CreateFile / NtCreateFile / NtOpenFile (incl. CRT fd bridge)
+pub const WAVE_OP_VFS_OPEN: u32 = 0x0702u32
+/// [T1] Close file handle / CRT fd
+pub const WAVE_OP_VFS_CLOSE: u32 = 0x0703u32
+/// [T1] ReadFile / NtReadFile (optional offset / overlapped)
+pub const WAVE_OP_VFS_READ: u32 = 0x0704u32
+/// [T1] WriteFile / NtWriteFile (optional offset / overlapped)
+pub const WAVE_OP_VFS_WRITE: u32 = 0x0705u32
+/// [T1] SetFilePointerEx / GetFileSizeEx / GetFileAttributes / times / flush / EOF
+pub const WAVE_OP_VFS_SEEK_STAT: u32 = 0x0706u32
+/// [T1] CreateDirectory / RemoveDirectory / DeleteFile / MoveFile / CopyFile / exists
+pub const WAVE_OP_VFS_DIR_OP: u32 = 0x0707u32
+/// [T1] FindFirstFile / FindNextFile / NtQueryDirectoryFile / list_dir
+pub const WAVE_OP_VFS_LIST_DIR: u32 = 0x0708u32
+/// [T1] GetCurrentDirectory / SetCurrentDirectory
+pub const WAVE_OP_VFS_GET_SET_CWD: u32 = 0x0709u32
+/// [T1] Windows/System/Temp/Profile/AppData/KnownFolder/Mounts/Drives/Volume
+pub const WAVE_OP_VFS_SPECIAL_DIRS: u32 = 0x070Au32
+/// [T2] DeviceIoControl / QueryDosDevice / NamedPipe
+pub const WAVE_OP_VFS_DEVICE_IO: u32 = 0x070Bu32
+/// [T2] GetStdHandle / ReadConsole / WriteConsole / console buffer info
+pub const WAVE_OP_CONSOLE_STDIO: u32 = 0x070Cu32
+
+// 0x08xx — Handles / Sync / Events / Mutex / Sem / IOCP (12 ops)
+/// [T1] CloseHandle / NtClose (respecting ExternalHandleHook tag rules)
+pub const WAVE_OP_HANDLE_CLOSE: u32 = 0x0801u32
+/// [T1] DuplicateHandle / NtDuplicateObject
+pub const WAVE_OP_HANDLE_DUP: u32 = 0x0802u32
+/// [T1] GetHandleInformation / SetHandleInformation / valid_handle
+pub const WAVE_OP_HANDLE_QUERY_INFO: u32 = 0x0803u32
+/// [T1] WaitForSingleObjectEx / NtWaitForSingleObject
+pub const WAVE_OP_HANDLE_WAIT_SINGLE: u32 = 0x0804u32
+/// [T1] WaitForMultipleObjectsEx / NtWaitForMultipleObjects / SignalObjectAndWait
+pub const WAVE_OP_HANDLE_WAIT_MULTIPLE: u32 = 0x0805u32
+/// [T1] CreateEventEx / OpenEvent
+pub const WAVE_OP_EVENT_CREATE_OPEN: u32 = 0x0806u32
+/// [T1] SetEvent / ResetEvent / PulseEvent / NtQueryEvent
+pub const WAVE_OP_EVENT_OP: u32 = 0x0807u32
+/// [T1] CreateMutexEx / OpenMutex
+pub const WAVE_OP_MUTEX_CREATE_OPEN: u32 = 0x0808u32
+/// [T1] ReleaseMutex
+pub const WAVE_OP_MUTEX_RELEASE: u32 = 0x0809u32
+/// [T1] CreateSemaphoreEx / OpenSemaphore / ReleaseSemaphore
+pub const WAVE_OP_SEMAPHORE_OP: u32 = 0x080Au32
+/// [T2] CreateWaitableTimer / SetWaitableTimer / CancelWaitableTimer
+pub const WAVE_OP_TIMER_OP: u32 = 0x080Bu32
+/// [T2] CreateIoCompletionPort / PostQueuedCompletionStatus / GetQueuedCompletionStatusEx / CancelIoEx
+pub const WAVE_OP_IOCP_OP: u32 = 0x080Cu32
+
+// 0x09xx — Threadpool / Threads / Processes (10 ops)
+/// [T0] Current pid, tid, nt_tid, session_id, is_main_thread
+pub const WAVE_OP_GET_PID_TID: u32 = 0x0901u32
+/// [T2] CreateThread / CreateRemoteThreadEx
+pub const WAVE_OP_THREAD_SPAWN: u32 = 0x0902u32
+/// [T2] Open/Exit/Terminate/Suspend/Resume/GetExit/Yield/SleepEx/Priority/Affinity
+pub const WAVE_OP_THREAD_OP: u32 = 0x0903u32
+/// [T2] Tls/Fls Alloc/Free/GetValue/SetValue
+pub const WAVE_OP_THREAD_TLS_FLS: u32 = 0x0904u32
+/// [T2] SubmitThreadpoolWork / QueueUserWorkItem / TrySubmitThreadpoolCallback
+pub const WAVE_OP_TP_SUBMIT_WORK: u32 = 0x0905u32
+/// [T2] Threadpool wait/timer/io/cleanup-group ops
+pub const WAVE_OP_TP_WAIT_TIMER_IO: u32 = 0x0906u32
+/// [T2] Open/Exit/Terminate/FailFast/GetExit/QueryInfo/Enum/Toolhelp
+pub const WAVE_OP_PROCESS_OP: u32 = 0x0907u32
+/// [T2] CreateProcessA/W (returns ERROR_NOT_SUPPORTED while .Process omitted)
+pub const WAVE_OP_PROCESS_CREATE: u32 = 0x0908u32
+/// [T2] WaitOnAddress / WakeByAddressSingle / WakeByAddressAll
+pub const WAVE_OP_WAIT_ON_ADDRESS: u32 = 0x0909u32
+/// [T2] QueueUserAPC / NtTestAlert
+pub const WAVE_OP_QUEUE_USER_APC: u32 = 0x090Au32
+
+// 0x0Axx — Loader / Modules / PE Resources (8 ops)
+/// [T1] LoadLibraryExA/W / LdrLoadDll (incl. LOAD_LIBRARY_AS_DATAFILE)
+pub const WAVE_OP_LOADER_LOAD_LIBRARY: u32 = 0x0A01u32
+/// [T1] FreeLibrary / LdrUnloadDll
+pub const WAVE_OP_LOADER_FREE_LIBRARY: u32 = 0x0A02u32
+/// [T1] GetModuleHandleEx (by name/addr/main) + base/size/builtin flag
+pub const WAVE_OP_LOADER_GET_MODULE: u32 = 0x0A03u32
+/// [T1] GetProcAddress / LdrGetProcedureAddress
+pub const WAVE_OP_LOADER_GET_PROC: u32 = 0x0A04u32
+/// [T1] GetModuleFileName / exe_path / GetCommandLine
+pub const WAVE_OP_LOADER_MODULE_PATH: u32 = 0x0A05u32
+/// [T1] EnumProcessModules / DbgHelp module list + PE sections
+pub const WAVE_OP_LOADER_ENUM_MODULES: u32 = 0x0A06u32
+/// [T2] FindResourceEx / LoadResource / SizeofResource / EnumResource / LoadString
+pub const WAVE_OP_LOADER_RESOURCE_OP: u32 = 0x0A07u32
+/// [T2] AddDllDirectory / SetDllDirectory / GetDllDirectory / SearchPath
+pub const WAVE_OP_LOADER_DLL_DIR: u32 = 0x0A08u32
+
+// 0x0Bxx — COM / OLE / WinRT (6 ops)
+/// [T1] CoInitializeEx / CoUninitialize / CoGetApartmentType / CoGetObjectContext
+pub const WAVE_OP_CO_APARTMENT_OP: u32 = 0x0B01u32
+/// [T1] CoCreateInstance / CoCreateInstanceEx
+pub const WAVE_OP_CO_CREATE_INSTANCE: u32 = 0x0B02u32
+/// [T2] CoGetClassObject / DllGetClassObject
+pub const WAVE_OP_CO_GET_CLASS_OBJECT: u32 = 0x0B03u32
+/// [T2] CoRegisterClassObject / CoRevokeClassObject / CoAddRef/ReleaseServerProcess
+pub const WAVE_OP_CO_CLASS_REG: u32 = 0x0B04u32
+/// [T2] CoMarshalInterface / CoUnmarshalInterface / FTM / stream helpers
+pub const WAVE_OP_CO_MARSHAL_OP: u32 = 0x0B05u32
+/// [T2] RoInitialize / RoGetActivationFactory / RoGetAgileReference / RoOriginateError
+pub const WAVE_OP_RO_ACTIVATION_OP: u32 = 0x0B06u32
+
+// 0x0Cxx — User32 / Windowing / Messages / Input (12 ops)
+/// [T2] CreateWindowEx / DestroyWindow / IsWindow
+pub const WAVE_OP_USER32_WINDOW_LIFECYCLE: u32 = 0x0C01u32
+/// [T2] Rects, parent/owner/children/z-order, tid/pid, class, text, prop, style, state
+pub const WAVE_OP_USER32_WINDOW_QUERY: u32 = 0x0C02u32
+/// [T2] Show, move, SetWindowPos, style, prop, focus/active/capture/foreground, invalidate
+pub const WAVE_OP_USER32_WINDOW_MUTATE: u32 = 0x0C03u32
+/// [T2] RegisterClassEx / UnregisterClass / GetClassInfoEx / find_class
+pub const WAVE_OP_USER32_CLASS_OP: u32 = 0x0C04u32
+/// [T2] SendMessage / PostMessage / PostThreadMessage / PostQuitMessage / ReplyMessage
+pub const WAVE_OP_USER32_MSG_SEND_POST: u32 = 0x0C05u32
+/// [T2] PeekMessage / GetMessage / TranslateMessage / DispatchMessage / QueueStatus
+pub const WAVE_OP_USER32_MSG_PUMP: u32 = 0x0C06u32
+/// [T2] EnumDisplayMonitors / MonitorFrom* / GetMonitorInfo / DPI / DisplayConfig
+pub const WAVE_OP_USER32_MONITOR_DPI: u32 = 0x0C07u32
+/// [T2] GetSystemMetrics / GetSysColor / SystemParametersInfo
+pub const WAVE_OP_USER32_METRICS_SPI: u32 = 0x0C08u32
+/// [T2] KeyState / AsyncKeyState / MapVirtualKey / ToUnicode / CursorPos / RawInput
+pub const WAVE_OP_USER32_INPUT_KBD: u32 = 0x0C09u32
+/// [T2] Open/Close/Empty/Get/Set/EnumClipboard / RegisterClipboardFormat
+pub const WAVE_OP_USER32_CLIPBOARD: u32 = 0x0C0Au32
+/// [T2] SetTimer / KillTimer / WinEvent / MessageBox / MessageBeep / RegisterWindowMessage
+pub const WAVE_OP_USER32_TIMER_HOOK: u32 = 0x0C0Bu32
+/// [T2] IsInteractive / OpenInputDesktop / WindowStation / macos_active
+pub const WAVE_OP_USER32_DESKTOP_SESSION: u32 = 0x0C0Cu32
+
+// 0x0Dxx — GDI32 / Fonts / Bitmaps / Surface (8 ops)
+/// [T2] GetDC / ReleaseDC / CreateDC / CreateCompatibleDC / DeleteDC / Save/Restore / DeviceCaps
+pub const WAVE_OP_GDI32_DC_OP: u32 = 0x0D01u32
+/// [T2] SelectObject / DeleteObject / GetObjectType / GetObject / GetStockObject
+pub const WAVE_OP_GDI32_OBJECT_OP: u32 = 0x0D02u32
+/// [T2] CreateBitmap / CreateDIBSection / GetDIBits / SetDIBits / pixel
+pub const WAVE_OP_GDI32_BITMAP_OP: u32 = 0x0D03u32
+/// [T2] BitBlt / StretchBlt / AlphaBlend / PatBlt / MaskBlt / FillRect / SurfaceBlit
+pub const WAVE_OP_GDI32_BLT_OP: u32 = 0x0D04u32
+/// [T2] CreateFont / EnumFonts / TextMetrics / TextExtent / Glyph / TextOut / AddFontMemResource
+pub const WAVE_OP_GDI32_FONT_TEXT: u32 = 0x0D05u32
+/// [T2] CreateRectRgn / ExtCreateRegion / CombineRgn / OffsetRgn / GetRgnBox / SelectClipRgn
+pub const WAVE_OP_GDI32_REGION_CLIP: u32 = 0x0D06u32
+/// [T2] Get/Set/ModifyWorldTransform / DPtoLP / LPtoDP / MapMode / Viewport
+pub const WAVE_OP_GDI32_TRANSFORM: u32 = 0x0D07u32
+/// [T2] Palette ops / ICC/ICM color profile lookup
+pub const WAVE_OP_GDI32_COLOR_PAL: u32 = 0x0D08u32
+
+// 0x0Exx — Clock / Time / Timezone (5 ops)
+/// [T0] Monotonic nanoseconds (GetTickCount64 / interrupt_time / timeGetTime)
+pub const WAVE_OP_CLOCK_MONO_NS: u32 = 0x0E01u32
+/// [T0] Current UTC Windows FILETIME (100ns since 1601)
+pub const WAVE_OP_CLOCK_UTC_FILETIME: u32 = 0x0E02u32
+/// [T0] QueryPerformanceCounter & QueryPerformanceFrequency
+pub const WAVE_OP_CLOCK_QPC_QPF: u32 = 0x0E03u32
+/// [T2] GetTimeZoneInformation / DynamicTimeZone / DST
+pub const WAVE_OP_CLOCK_TIMEZONE: u32 = 0x0E04u32
+/// [T2] GetSystemTimes / GetProcessTimes / GetThreadTimes
+pub const WAVE_OP_CLOCK_SYSTEM_TIMES: u32 = 0x0E05u32
+
+// 0x0Fxx — Random / Crypto / Cert / Schannel (9 ops)
+/// [T1] CSPRNG bytes via arc4random_buf / BcryptAppleFfi.random
+pub const WAVE_OP_RANDOM_BYTES: u32 = 0x0F01u32
+/// [T1] Hash create/update/finish/dup/destroy/oneshot (CommonCrypto)
+pub const WAVE_OP_BCRYPT_HASH_OP: u32 = 0x0F02u32
+/// [T2] HMAC-SHA1/256/384/512/MD5
+pub const WAVE_OP_BCRYPT_HMAC_OP: u32 = 0x0F03u32
+/// [T2] AES-GCM/CBC/CTR/ECB open/encrypt/decrypt/close (CommonCrypto)
+pub const WAVE_OP_BCRYPT_CIPHER_OP: u32 = 0x0F04u32
+/// [T2] RSA/ECDSA/ECDH/PBKDF2/HKDF (Security.framework)
+pub const WAVE_OP_BCRYPT_ASYM_OP: u32 = 0x0F05u32
+/// [T2] BCrypt open/close algorithm provider & get/set property
+pub const WAVE_OP_BCRYPT_PROVIDER_PROP: u32 = 0x0F06u32
+/// [T2] Crypt32AppleFfi cert store open/find/enum/add/delete/verify_chain
+pub const WAVE_OP_CERT_STORE_OP: u32 = 0x0F07u32
+/// [T2] CMSDecoder / PKCS#7 / Authenticode WinVerifyTrust
+pub const WAVE_OP_CERT_CMS_VERIFY: u32 = 0x0F08u32
+/// [T2] CryptProtectData/UnprotectData + Schannel TLS/SSPI
+pub const WAVE_OP_DPAPI_SSPI_OP: u32 = 0x0F09u32
+
+// 0x10xx — Security / Token / Privilege / ACL / SD (6 ops)
+/// [T2] OpenProcessToken / OpenThreadToken / DuplicateTokenEx
+pub const WAVE_OP_SEC_TOKEN_OPEN_DUP: u32 = 0x1001u32
+/// [T2] Get/SetTokenInformation / is_admin / is_appcontainer / impersonate / revert
+pub const WAVE_OP_SEC_TOKEN_INFO: u32 = 0x1002u32
+/// [T2] LookupPrivilegeValue / AdjustTokenPrivileges / PrivilegeCheck
+pub const WAVE_OP_SEC_PRIVILEGE_OP: u32 = 0x1003u32
+/// [T2] LookupAccountSid / LookupAccountName / AllocateLocallyUniqueId
+pub const WAVE_OP_SEC_SID_ACCOUNT: u32 = 0x1004u32
+/// [T2] AccessCheck / MapGenericMask
+pub const WAVE_OP_SEC_ACCESS_CHECK: u32 = 0x1005u32
+/// [T2] Get/SetNamedSecurityInfo / Get/SetSecurityInfo
+pub const WAVE_OP_SEC_DESCRIPTOR_OP: u32 = 0x1006u32
+
+// 0x11xx — Networking / Winsock / DNS / HTTP (8 ops)
+/// [T2] socket / closesocket / shutdown / dup / ioctlsocket / getsockopt / setsockopt
+pub const WAVE_OP_WS2_SOCKET_OP: u32 = 0x1101u32
+/// [T2] bind / listen / accept / connect / send / recv / sendto / recvfrom / select / poll
+pub const WAVE_OP_WS2_ADDR_IO: u32 = 0x1102u32
+/// [T2] WSAEventSelect / WSAEnumNetworkEvents
+pub const WAVE_OP_WS2_EVENT_OP: u32 = 0x1103u32
+/// [T2] getaddrinfo / getnameinfo / DnsQuery / gethostname
+pub const WAVE_OP_DNS_RESOLVE: u32 = 0x1104u32
+/// [T2] GetAdaptersAddresses / IP/TCP/UDP/Route/ARP tables
+pub const WAVE_OP_NET_ADAPTERS: u32 = 0x1105u32
+/// [T3] WinHTTP/WinINet transport via win32-net NetAppleFfi
+pub const WAVE_OP_HTTP_REQUEST: u32 = 0x1106u32
+/// [T3] Proxy config / PORT_NET_OFFLINE / Accept-Language
+pub const WAVE_OP_NET_PROXY_ONLINE: u32 = 0x1107u32
+/// [T3] Emulated domains / WNet / RPC endpoint mapping
+pub const WAVE_OP_NET_WNET_RPC: u32 = 0x1108u32
+
+// 0x12xx — Locale / NLS / Codepage (5 ops)
+/// [T1] GetACP / GetOEMCP / GetCPInfoEx / thread locale & UI language
+pub const WAVE_OP_LOCALE_CODEPAGE: u32 = 0x1201u32
+/// [T1] MultiByteToWideChar / WideCharToMultiByte / NormalizeString / IDN
+pub const WAVE_OP_LOCALE_CONVERT: u32 = 0x1202u32
+/// [T1] Get/SetLocaleInfoEx / EnumSystemLocales / calendar / geo / format
+pub const WAVE_OP_LOCALE_INFO: u32 = 0x1203u32
+/// [T1] CompareStringEx / LCMapStringEx / FoldString / GetStringTypeEx
+pub const WAVE_OP_LOCALE_COMPARE_MAP: u32 = 0x1204u32
+/// [T2] FormatMessage / MUI string lookup
+pub const WAVE_OP_LOCALE_FORMAT_MSG: u32 = 0x1205u32
+
+// 0x13xx — Environment / SysInfo / INI / Power (6 ops)
+/// [T1] GetEnvironmentVariable / GetEnvironmentStrings
+pub const WAVE_OP_ENV_GET: u32 = 0x1301u32
+/// [T1] SetEnvironmentVariable
+pub const WAVE_OP_ENV_SET: u32 = 0x1302u32
+/// [T1] ExpandEnvironmentStrings
+pub const WAVE_OP_ENV_EXPAND: u32 = 0x1303u32
+/// [T1] GetSystemInfo / RtlGetVersion / num_cpus / phys_mem / product_info / kuser_va
+pub const WAVE_OP_SYS_INFO: u32 = 0x1304u32
+/// [T1] GetComputerNameEx / GetUserNameEx / machine_guid
+pub const WAVE_OP_SYS_NAMES: u32 = 0x1305u32
+/// [T3] GetSystemPowerStatus / PowerRegister / Get/WritePrivateProfileString
+pub const WAVE_OP_POWER_INI_OP: u32 = 0x1306u32
+
+// 0x14xx — Exceptions / SEH / LastError (5 ops)
+/// [T0] GetLastError / SetLastError (synced to TEB+0x68)
+pub const WAVE_OP_LAST_ERROR_GET_SET: u32 = 0x1401u32
+/// [T0] RaiseException (up to 15 args; note WaveCallReply also supports 4 inline)
+pub const WAVE_OP_RAISE_EXCEPTION: u32 = 0x1402u32
+/// [T2] RtlLookupFunctionEntry / RtlVirtualUnwind / RtlUnwindEx / dispatch_veh
+pub const WAVE_OP_EH_UNWIND_OP: u32 = 0x1403u32
+/// [T2] Get/SetErrorMode / Get/SetThreadErrorMode
+pub const WAVE_OP_ERROR_MODE_GET_SET: u32 = 0x1404u32
+/// [T2] RtlNtStatusToDosError
+pub const WAVE_OP_NTSTATUS_TO_DOS: u32 = 0x1405u32
+
+// 0x15xx — ETW / SCM / SetupAPI / WMI / Zlib (5 ops)
+/// [T2] EventRegister / EventUnregister / EventWrite / EventEnabled
+pub const WAVE_OP_ETW_OP: u32 = 0x1501u32
+/// [T2] OpenSCManager / Open/Create/Delete/Start/Control/Query/EnumService
+pub const WAVE_OP_SCM_OP: u32 = 0x1502u32
+/// [T3] SetupDi / CfgMgr / HID device info & properties
+pub const WAVE_OP_SETUPAPI_DEV_OP: u32 = 0x1503u32
+/// [T3] WMI query / PDH performance counter
+pub const WAVE_OP_WMI_PDH_OP: u32 = 0x1504u32
+/// [T3] deflate/inflate/compress/decompress/crc32/adler32 via host port-zlib (avoids split-brain)
+pub const WAVE_OP_ZLIB_OP: u32 = 0x1505u32
+
+// 0x16xx — GPU / Media / Audio / Middleware Bridges (5 ops)
+/// [T3] D3DKMT adapter/device/resource query via d3d12-metal/dxgi
+pub const WAVE_OP_GPU_KMT_OP: u32 = 0x1601u32
+/// [T3] MMDevAPI endpoint/session/WASAPI/mixer/XAudio2 bridge
+pub const WAVE_OP_AUDIO_MMDEV_OP: u32 = 0x1602u32
+/// [T3] RTWorkQ / VideoToolbox / Media Foundation attributes
+pub const WAVE_OP_MF_MEDIA_OP: u32 = 0x1603u32
+/// [T3] Steam / EOS / middleware bridge hooks
+pub const WAVE_OP_STEAM_EOS_OP: u32 = 0x1604u32
+/// [T3] DirectStorage GPU copy & codec bridge
+pub const WAVE_OP_DSTORAGE_CODEC_OP: u32 = 0x1605u32
+
+// 0x17xx — Shared Host Handle / Cross-Shard Peer State (4 ops)
+/// [T2] Register cross-shard typed handle/object in host registry
+pub const WAVE_OP_SHARED_HANDLE_REGISTER: u32 = 0x1701u32
+/// [T2] Lookup cross-shard handle metadata (e.g. HostSharedHandle)
+pub const WAVE_OP_SHARED_HANDLE_LOOKUP: u32 = 0x1702u32
+/// [T2] Unregister cross-shard handle
+pub const WAVE_OP_SHARED_HANDLE_REMOVE: u32 = 0x1703u32
+/// [T3] Reserved typed binary RPC routed between two cooperating shards (e.g. win32u <-> user32)
+pub const WAVE_OP_SHARD_PEER_CALL: u32 = 0x1704u32

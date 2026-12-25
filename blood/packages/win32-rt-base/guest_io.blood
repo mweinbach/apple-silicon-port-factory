@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Subpage-aware, fault-safe guest memory access service (`GuestIo`) and its
+/// zero-overhead direct default layer (`GuestIo.Direct`).
+///
+/// `GuestIo.Direct` accesses raw guest VAs directly via guarded
+/// `port_guest_mem` `probe_ld8` / `probe_st8` / `read_into` / `write_from`
+/// calls. Callers with access to `VmTable` (directly in `port-runner` or via
+/// `WaveHostOp` in staticlib wave shards) provide an overriding layer that
+/// consults `VmTable` only when the process-global atomic subpage flag is set.
+namespace win32_rt_base
+
+/// Lowest accessible Windows user-space VA (first 64 KiB is permanently reserved).
+priv const GUEST_IO_MIN_ADDR: u64 = 0x10000u64
+/// Logical Windows 4 KiB page size and alignment mask.
+priv const GUEST_IO_PAGE_SIZE: u64 = 0x1000u64
+priv const GUEST_IO_PAGE_MASK: u64 = 0xFFFF_FFFF_FFFF_F000u64
+
+/// Guarded direct span probe sampling one byte per 4 KiB page via `probe_ld8`
+/// (and non-destructively writing the byte back via `probe_st8` when `write`).
+///
+/// Returns `true` for `len == 0`. Rejects addresses below `0x10000` and
+/// overflowing `addr + len - 1`.
+pub fn direct_probe_span(
+    addr: u64,
+    len: u64,
+    write: bool,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 {
+        return true
+    }
+    if addr < GUEST_IO_MIN_ADDR {
+        return false
+    }
+    let .Ok(last) = try std.u64.checked_add(addr, len - 1u64) else {
+        return false
+    }
+    let cur = addr
+    loop {
+        let .Ok(orig) = try port_guest_mem.probe_ld8(cur) else {
+            return false
+        }
+        if write && port_guest_mem.GuestMemSys.probe_st8(cur, orig) != 0i32 {
+            return false
+        }
+        if cur >= last {
+            return true
+        }
+        let page_base = cur & GUEST_IO_PAGE_MASK
+        let .Ok(next) = try std.u64.checked_add(page_base, GUEST_IO_PAGE_SIZE) else {
+            return false
+        }
+        cur = if next > last { last } else { next }
+    }
+}
+
+/// Guarded direct guest read into `dst` (probes every 4 KiB page first).
+pub fn direct_read_into(
+    addr: u64,
+    mut dst: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = dst.len()
+    if n == 0u64 {
+        return true
+    }
+    if !direct_probe_span(addr, n, false) {
+        return false
+    }
+    (try port_guest_mem.read_into(addr, mut dst)).is_ok()
+}
+
+/// Guarded direct guest write from `src` (probes every 4 KiB page writable
+/// before writing any byte).
+pub fn direct_write_from(
+    addr: u64,
+    src: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = src.len()
+    if n == 0u64 {
+        return true
+    }
+    if !direct_probe_span(addr, n, true) {
+        return false
+    }
+    (try port_guest_mem.write_from(addr, src)).is_ok()
+}
+
+/// Guarded direct read of a NUL-terminated byte (`unit_bytes == 1`) or UTF-16LE
+/// (`unit_bytes == 2`) string, inspecting at most `max_units` units including
+/// the terminator and returning the raw bytes *excluding* the terminator.
+///
+/// Stops at the first NUL unit before reading subsequent bytes so strings
+/// adjacent to an unmapped page succeed cleanly. Returns `.None` on invalid
+/// `unit_bytes`, null/low address, address overflow, probe fault, or missing
+/// terminator within `max_units` units.
+pub fn direct_read_cstr_z(
+    addr: u64,
+    unit_bytes: u64,
+    max_units: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if (unit_bytes != 1u64 && unit_bytes != 2u64) || addr < GUEST_IO_MIN_ADDR || max_units == 0u64 {
+        return .None
+    }
+    let init_cap = std.num.min(max_units, 256u64) * unit_bytes
+    let out: Vec<u8> = Vec.with_capacity(init_cap)
+    let cur = addr
+    let i: u64 = 0u64
+    while i < max_units {
+        if unit_bytes == 1u64 {
+            let .Ok(b) = try port_guest_mem.probe_ld8(cur) else { return .None }
+            if b == 0u8 {
+                return .Some(move out)
+            }
+            out.push(b)
+            let .Ok(next) = try std.u64.checked_add(cur, 1u64) else { return .None }
+            cur = next
+        } else {
+            let .Ok(b0) = try port_guest_mem.probe_ld8(cur) else { return .None }
+            let .Ok(cur1) = try std.u64.checked_add(cur, 1u64) else { return .None }
+            let .Ok(b1) = try port_guest_mem.probe_ld8(cur1) else { return .None }
+            if b0 == 0u8 && b1 == 0u8 {
+                return .Some(move out)
+            }
+            out.push(b0)
+            out.push(b1)
+            let .Ok(next) = try std.u64.checked_add(cur1, 1u64) else { return .None }
+            cur = next
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Fault-safe, 4 KiB-subpage-aware guest memory access service.
+pub shareable service GuestIo default GuestIo.Direct {
+    fn probe(addr: u64, len: u64, write: bool) -> bool
+    fn read_into(addr: u64, mut dst: [u8]) -> bool
+    fn write_from(addr: u64, src: [u8]) -> bool
+    fn read_cstr_z(addr: u64, unit_bytes: u64, max_units: u64) -> Option<Vec<u8>>
+}
+
+/// Default `GuestIo` layer backed directly by guarded `port_guest_mem` calls.
+pub layer GuestIo.Direct: GuestIo needs { port_guest_mem.GuestMemSys } {
+    fn probe(addr: u64, len: u64, write: bool) -> bool {
+        direct_probe_span(addr, len, write)
+    }
+
+    fn read_into(addr: u64, mut dst: [u8]) -> bool {
+        direct_read_into(addr, mut dst)
+    }
+
+    fn write_from(addr: u64, src: [u8]) -> bool {
+        direct_write_from(addr, src)
+    }
+
+    fn read_cstr_z(addr: u64, unit_bytes: u64, max_units: u64) -> Option<Vec<u8>> {
+        direct_read_cstr_z(addr, unit_bytes, max_units)
+    }
+}

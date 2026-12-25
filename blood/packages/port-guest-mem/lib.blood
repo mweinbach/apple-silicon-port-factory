@@ -19,7 +19,7 @@ pub const GLOBAL_SLOTS: u32 = 64
 pub const LSE2_MAX_REGIONS: u64 = 4096
 
 /// Maximum number of extra async-signal-safe guarded probe ranges (for staticlib shards).
-pub const EXTRA_PROBE_RANGES: u32 = 16
+pub const EXTRA_PROBE_RANGES: u32 = 64
 
 /// VM protection flags (bitmask).
 pub const PROT_NONE: u32 = 0
@@ -299,6 +299,27 @@ pub shareable extern service GuestMemSys {
     fn wr_rel_u32(addr: u64, v: u32) = "aspf_mem_wr_rel_u32"
     fn wr_rel_u64(addr: u64, v: u64) = "aspf_mem_wr_rel_u64"
     fn release_held_atomic_stripes() = "aspf_mem_release_held_atomic_stripes"
+    fn atomic_stripes_ptr() -> u64 = "aspf_mem_atomic_stripes_ptr"
+    fn set_atomic_stripes_ptr(ptr: u64) = "aspf_mem_set_atomic_stripes_ptr"
+
+    // 2b. Subpage flag & concurrency primitives
+    fn set_subpage_flag(val: u32) = "aspf_mem_set_subpage_flag"
+    fn has_subpage_flag() -> u32 = "aspf_mem_has_subpage_flag"
+    fn subpage_flag_ptr() -> u64 = "aspf_mem_subpage_flag_ptr"
+    fn note_hpage_prot_change(hp: u64) = "aspf_mem_note_hpage_prot_change"
+    fn was_hpage_recently_protected(hp: u64) -> u32 = "aspf_mem_was_hpage_recently_protected"
+    fn hpage_lock(hp: u64) = "aspf_mem_hpage_lock"
+    fn hpage_unlock(hp: u64) = "aspf_mem_hpage_unlock"
+    fn subpage_atomic_rdlock() = "aspf_mem_subpage_atomic_rdlock"
+    fn subpage_atomic_wrlock() = "aspf_mem_subpage_atomic_wrlock"
+    fn subpage_atomic_unlock() = "aspf_mem_subpage_atomic_unlock"
+    fn set_frozen_atomic_hpages(hp0: u64, hp1: u64) = "aspf_mem_set_frozen_atomic_hpages"
+    fn get_frozen_atomic_hpage(slot: u32) -> u64 = "aspf_mem_get_frozen_atomic_hpage"
+    fn is_hpage_frozen_atomic(hp: u64) -> u32 = "aspf_mem_is_hpage_frozen_atomic"
+    fn note_frozen_atomic_hpage(hp: u64) = "aspf_mem_note_frozen_atomic_hpage"
+    fn was_hpage_recently_frozen(hp: u64) -> u32 = "aspf_mem_was_hpage_recently_frozen"
+    fn atomic_freeze_epoch() -> u64 = "aspf_mem_atomic_freeze_epoch"
+    fn bump_atomic_freeze_epoch() -> u64 = "aspf_mem_bump_atomic_freeze_epoch"
 
     // 3. JIT & VM
     fn jit_alloc(len: u64) -> u64 = "aspf_jit_alloc"
@@ -1372,7 +1393,7 @@ pub fn sig_restore_async(sig: i32) needs { GuestMemSys } {
 /// Register an extra guarded-probe code range `[begin, end)` (top 16 PAC/TBI bits
 /// stripped) for async-signal-safe fixup (e.g. a `--emit staticlib --rt-prefix` shard).
 /// Deduplicates exact `(begin, end)` and primary bounds; returns `true` on success or
-/// `false` if invalid or the 16-slot table is full.
+/// `false` if invalid or the 64-slot table is full.
 pub fn sig_register_probe_range(begin: u64, end: u64) -> bool needs { GuestMemSys } {
     GuestMemSys.sig_register_probe_range(begin, end) == 0i32
 }

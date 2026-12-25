@@ -572,6 +572,9 @@ pub struct NtdllState {
     priv section_fds: Set<i32>
     /// Refcount-coupled payloads for `SectionMapped`, duplicated `Process`, and `Thread` handles.
     priv extra_objects: Map<u64, ExtraKernelObject>
+    /// Optional NT device path (`\Device\HarddiskVolume1\...` or `\??\...`) for file-backed
+    /// `SectionMapped` entries, keyed by `SectionObject.extra_id` so `SectionMapped` stays `Copy`.
+    priv section_nt_paths: Map<u64, str>
     /// Next non-zero identifier for `extra_objects`.
     priv next_extra_id: u64
     /// Per-directory-fd enumeration cursor for `NtQueryDirectoryFile`.
@@ -643,6 +646,7 @@ pub fn NtdllState.new(
         open_fds: Map.new()
         section_fds: Set.new()
         extra_objects: Map.new()
+        section_nt_paths: Map.new()
         next_extra_id: 1u64
         dir_cursors: Map.new()
         next_luid: 0x1000u64
@@ -718,6 +722,7 @@ pub fn NtdllState.destroy(
     }
     s.section_fds.clear()
     s.extra_objects.clear()
+    s.section_nt_paths.clear()
     for sfd in sfds {
         if sfd >= 0 {
             let _ = (try port_guest_mem.fd_close(sfd)).is_ok()
@@ -764,7 +769,24 @@ priv fn lookup_extra_object(state: NtdllState, h: u64) -> Option<ExtraKernelObje
 priv fn rollback_extra_object(mut state: NtdllState, h: u64) {
     if (try state.handles.close(h)) is .Ok(.Destroyed { value: .Section(sec), .. }) && sec.extra_id != 0u64 {
         let _ = state.extra_objects.remove(sec.extra_id)
+        let _ = state.section_nt_paths.remove(sec.extra_id)
     }
+}
+
+priv fn set_extra_section_nt_path(mut state: NtdllState, h: u64, move nt_path: str) {
+    if nt_path.is_empty() {
+        return
+    }
+    if state.handles.get(h) is .Some(.Section(sec)) && sec.extra_id != 0u64 {
+        state.section_nt_paths.insert(sec.extra_id, move nt_path)
+    }
+}
+
+priv fn lookup_extra_section_nt_path(state: NtdllState, h: u64) -> str {
+    if state.handles.get(h) is .Some(.Section(sec)) && sec.extra_id != 0u64 {
+        return state.section_nt_paths.lookup(sec.extra_id) ?? ""
+    }
+    ""
 }
 
 /// Unaligned-safe `u64` read from guest memory returning `.None` on `0` or overflow.

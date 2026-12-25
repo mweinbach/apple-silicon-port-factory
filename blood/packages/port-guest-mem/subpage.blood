@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Safe Blood wrappers for shared misaligned-atomic stripe redirection, the
+/// process-global 4 KiB subpage flag, and 16 KiB host-page concurrency primitives.
+namespace port_guest_mem
+
+/// Number of entries in the `RECENT_PROT_HPAGES` and `RECENT_FROZEN_HPAGES` rings.
+pub const RECENT_HPAGE_SLOTS: u32 = 16u32
+
+/// Number of striped per-16 KiB-host-page mutexes.
+pub const HPAGE_LOCK_SLOTS: u32 = 64u32
+
+/// Number of slots in `FROZEN_ATOMIC_HPAGES`.
+pub const FROZEN_ATOMIC_HPAGE_SLOTS: u32 = 2u32
+
+/// Return the active 64-way misaligned-atomic stripe table pointer (defaulting
+/// to this translation unit's local `g_atomic_stripes`).
+pub fn atomic_stripes_ptr() -> u64 needs { GuestMemSys } {
+    GuestMemSys.atomic_stripes_ptr()
+}
+
+/// Redirect misaligned-atomic spinlocks to an externally owned stripe table
+/// (`0` restores the local table; misaligned non-zero pointers are ignored).
+pub fn set_atomic_stripes_ptr(ptr: u64) needs { GuestMemSys } {
+    GuestMemSys.set_atomic_stripes_ptr(ptr)
+}
+
+/// Update the process-global atomic subpage flag (`false` -> `0`, `true` -> `1`).
+pub fn set_subpage_flag(active: bool) needs { GuestMemSys } {
+    GuestMemSys.set_subpage_flag(if active { 1u32 } else { 0u32 })
+}
+
+/// Return `true` iff the process-global atomic subpage flag is non-zero.
+pub fn has_subpage_flag() -> bool needs { GuestMemSys } {
+    GuestMemSys.has_subpage_flag() != 0u32
+}
+
+/// Return the raw address of the underlying `_Atomic uint32_t` subpage flag.
+pub fn subpage_flag_ptr() -> u64 needs { GuestMemSys } {
+    GuestMemSys.subpage_flag_ptr()
+}
+
+/// Record a recent protection transition on the 16 KiB host page containing `hp`.
+pub fn note_hpage_prot_change(hp: u64) needs { GuestMemSys } {
+    GuestMemSys.note_hpage_prot_change(hp)
+}
+
+/// Return `true` iff the 16 KiB host page containing `hp` is currently recorded
+/// in the 16-entry `RECENT_PROT_HPAGES` ring.
+pub fn was_hpage_recently_protected(hp: u64) -> bool needs { GuestMemSys } {
+    GuestMemSys.was_hpage_recently_protected(hp) != 0u32
+}
+
+/// Acquire the striped mutex for the 16 KiB host page containing `hp`.
+pub fn hpage_lock(hp: u64) needs { GuestMemSys } {
+    GuestMemSys.hpage_lock(hp)
+}
+
+/// Release the striped mutex for the 16 KiB host page containing `hp`.
+pub fn hpage_unlock(hp: u64) needs { GuestMemSys } {
+    GuestMemSys.hpage_unlock(hp)
+}
+
+/// Acquire the global subpage-atomic rwlock for shared read access.
+pub fn subpage_atomic_rdlock() needs { GuestMemSys } {
+    GuestMemSys.subpage_atomic_rdlock()
+}
+
+/// Acquire the global subpage-atomic rwlock for exclusive write access.
+pub fn subpage_atomic_wrlock() needs { GuestMemSys } {
+    GuestMemSys.subpage_atomic_wrlock()
+}
+
+/// Release the global subpage-atomic rwlock.
+pub fn subpage_atomic_unlock() needs { GuestMemSys } {
+    GuestMemSys.subpage_atomic_unlock()
+}
+
+/// Store the 2-slot frozen host-page tracker (`0` clears a slot) and record any
+/// non-zero host pages in `RECENT_FROZEN_HPAGES`.
+pub fn set_frozen_atomic_hpages(hp0: u64, hp1: u64) needs { GuestMemSys } {
+    GuestMemSys.set_frozen_atomic_hpages(hp0, hp1)
+}
+
+/// Read slot `0` or `1` of `FROZEN_ATOMIC_HPAGES` (`0` for out-of-range slots).
+pub fn get_frozen_atomic_hpage(slot: u32) -> u64 needs { GuestMemSys } {
+    GuestMemSys.get_frozen_atomic_hpage(slot)
+}
+
+/// Return `true` iff the 16 KiB host page containing `hp` is currently frozen.
+pub fn is_hpage_frozen_atomic(hp: u64) -> bool needs { GuestMemSys } {
+    GuestMemSys.is_hpage_frozen_atomic(hp) != 0u32
+}
+
+/// Record the 16 KiB host page containing `hp` in `RECENT_FROZEN_HPAGES`.
+pub fn note_frozen_atomic_hpage(hp: u64) needs { GuestMemSys } {
+    GuestMemSys.note_frozen_atomic_hpage(hp)
+}
+
+/// Return `true` iff the 16 KiB host page containing `hp` is currently recorded
+/// in `RECENT_FROZEN_HPAGES`.
+pub fn was_hpage_recently_frozen(hp: u64) -> bool needs { GuestMemSys } {
+    GuestMemSys.was_hpage_recently_frozen(hp) != 0u32
+}
+
+/// Return the current monotonic `ATOMIC_FREEZE_EPOCH` value.
+pub fn atomic_freeze_epoch() -> u64 needs { GuestMemSys } {
+    GuestMemSys.atomic_freeze_epoch()
+}
+
+/// Atomically increment `ATOMIC_FREEZE_EPOCH` and return the new value.
+pub fn bump_atomic_freeze_epoch() -> u64 needs { GuestMemSys } {
+    GuestMemSys.bump_atomic_freeze_epoch()
+}

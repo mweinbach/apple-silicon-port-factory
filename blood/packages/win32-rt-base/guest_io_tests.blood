@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace win32_rt_base
+
+test "GuestIo.Direct probes reads writes and scans terminated strings" {
+    provide { port_guest_mem.GuestMemSys, GuestIo.Direct } {
+        let ps = port_guest_mem.page_size()
+        let page = port_guest_mem.vm_alloc(0u64, ps * 2u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, ps * 2u64)).is_ok() }
+
+        assert GuestIo.probe(0u64, 0u64, true)
+        assert !GuestIo.probe(0u64, 1u64, false)
+        assert !GuestIo.probe(0xFFFFu64, 1u64, true)
+        assert !GuestIo.probe(std.u64.MAX - 2u64, 8u64, false)
+        assert GuestIo.probe(page + 1u64, ps + 17u64, true)
+
+        let payload: [u8] = [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8]
+        assert GuestIo.write_from(page + 3u64, payload)
+        let out: [u8; 5] = [0u8; 5]
+        assert GuestIo.read_into(page + 3u64, mut out)
+        assert out == [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8]
+
+        // Byte C string (unit_bytes = 1).
+        let cstr: [u8] = ['h', 'i', '!', 0u8, 'X']
+        assert GuestIo.write_from(page + 0x100u64, cstr)
+        let got_a = GuestIo.read_cstr_z(page + 0x100u64, 1u64, 16u64)
+        assert got_a == .Some(['h', 'i', '!'])
+        assert GuestIo.read_cstr_z(page + 0x100u64, 1u64, 3u64).is_none()
+
+        // UTF-16LE C string (unit_bytes = 2), including odd-address unaligned access.
+        let wstr: [u8] = ['A', 0u8, 'B', 0u8, 0u8, 0u8, 'Z', 0u8]
+        assert GuestIo.write_from(page + 0x201u64, wstr)
+        let got_w = GuestIo.read_cstr_z(page + 0x201u64, 2u64, 8u64)
+        assert got_w == .Some(['A', 0u8, 'B', 0u8])
+        assert GuestIo.read_cstr_z(page + 0x201u64, 2u64, 2u64).is_none()
+
+        // Invalid unit_bytes / zero max_units / low addr.
+        assert GuestIo.read_cstr_z(page + 0x100u64, 0u64, 8u64).is_none()
+        assert GuestIo.read_cstr_z(page + 0x100u64, 4u64, 8u64).is_none()
+        assert GuestIo.read_cstr_z(page + 0x100u64, 1u64, 0u64).is_none()
+        assert GuestIo.read_cstr_z(0u64, 1u64, 8u64).is_none()
+    }
+}

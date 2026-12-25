@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace win32_ntdll
+
+priv fn new_subpage_test_state(
+    root: str,
+) -> NtdllState needs { port_guest_mem.GuestMemSys } fails { NtdllError } {
+    NtdllState.new(NtdllConfig.with_drive_c(root))?
+}
+
+priv fn write_subpage_oa(
+    oa_va: u64,
+    us_va: u64,
+    str_va: u64,
+    path: str,
+) needs { port_guest_mem.GuestMemSys } {
+    let u16_bytes = win32_rt_base.utf8_to_utf16le_z(path)
+    let len_bytes = if u16_bytes.len() >= 2u64 { u16_bytes.len() - 2u64 } else { 0u64 }
+    let _ = guest_write_bytes(str_va, u16_bytes.view_of())
+    let _ = write_unicode_string_hdr(us_va, len_bytes.to_u16(), u16_bytes.len().to_u16(), str_va)
+    port_guest_mem.GuestMemSys.zero(oa_va, OBJECT_ATTRIBUTES_SIZE)
+    let _ = guest_write_u32(oa_va + 0u64, OBJECT_ATTRIBUTES_SIZE.to_u32())
+    let _ = guest_write_u64(oa_va + 16u64, us_va)
+    let _ = guest_write_u32(oa_va + 24u64, OBJ_CASE_INSENSITIVE)
+}
+
+test "NtClearEvent SSN is 0x003E" {
+    let ssns = standard_win10_ssns()
+    assert ssns.get_view_str("NtClearEvent") == .Some(0x003Eu32)
+}
+
+test "MEM_MAPPED file section populates nt_path for MemoryMappedFilenameInformation" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+        LoaderHooks.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        x86_eh.ChainHooks.Default,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("ntdll_sec_ntpath_")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let state = new_subpage_test_state(tmp.path())?
+        defer state.destroy()
+
+        let ps = port_guest_mem.page_size()
+        let scratch = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(scratch, ps)).is_ok() }
+
+        let oa_va = scratch + 0x00u64
+        let us_va = scratch + 0x40u64
+        let str_va = scratch + 0x80u64
+        let iosb_va = scratch + 0x200u64
+        let fh_va = scratch + 0x220u64
+        let sec_va = scratch + 0x228u64
+        let base_va = scratch + 0x230u64
+        let vsz_va = scratch + 0x238u64
+        let out_va = scratch + 0x400u64
+        let ret_va = scratch + 0x240u64
+
+        write_subpage_oa(oa_va, us_va, str_va, "\\??\\C:\\mapped_sample.bin")
+        assert nt_create_file(
+            mut state, fh_va, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
+            oa_va, iosb_va, 0u64, FILE_ATTRIBUTE_NORMAL, 0x7u32,
+            FILE_OVERWRITE_IF, FILE_NON_DIRECTORY_FILE, 0u64, 0u32,
+        ) == STATUS_SUCCESS
+        let fh = guest_read_u64(fh_va) ?? 0u64
+        assert fh != 0u64
+        let raw_fd: i32 = match state.handles.get(fh) {
+            .Some(.File(f)) => f.raw_fd
+            _ => -1i32
+        }
+        assert raw_fd >= 0i32
+        port_guest_mem.fd_truncate(raw_fd, 4096u64)?
+
+        assert nt_create_section(
+            mut state, sec_va, 0u32, 0u64, 0u64, PAGE_READWRITE, SEC_COMMIT, fh,
+        ) == STATUS_SUCCESS
+        let sec_h = guest_read_u64(sec_va) ?? 0u64
+        let _ = guest_write_u64(base_va, 0u64)
+        let _ = guest_write_u64(vsz_va, 0u64)
+        assert nt_map_view_of_section(
+            mut state, sec_h, CURRENT_PROCESS_HANDLE, base_va, 0u64, 0u64, 0u64, vsz_va,
+            1u32, 0u32, PAGE_READWRITE,
+        ) == STATUS_SUCCESS
+        let mapped = guest_read_u64(base_va) ?? 0u64
+        assert mapped != 0u64
+
+        assert nt_query_virtual_memory(
+            state, CURRENT_PROCESS_HANDLE, mapped + 17u64,
+            MEMORY_MAPPED_FILENAME_INFORMATION_CLASS, out_va, 512u64, ret_va,
+        ) == STATUS_SUCCESS
+        assert win32_rt_base.read_unicode_string(out_va, 256u64)?
+            == "\\Device\\HarddiskVolume1\\mapped_sample.bin"
+
+        assert nt_unmap_view_of_section(mut state, CURRENT_PROCESS_HANDLE, mapped) == STATUS_SUCCESS
+        assert nt_close(mut state, sec_h) == STATUS_SUCCESS
+        assert nt_close(mut state, fh) == STATUS_SUCCESS
+    }
+}
+
+test "VmTable subpage safe read write terminated scan PAGE_GUARD write_watch and deferred_noaccess_sibling" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Fs.Empty,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+        LoaderHooks.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        x86_eh.ChainHooks.Default,
+    } {
+        let state = new_subpage_test_state("/nonexistent")?
+        defer state.destroy()
+
+        let hps = state.vm.host_page_size()
+        let scratch = port_guest_mem.vm_alloc(0u64, hps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(scratch, hps)).is_ok() }
+
+        let base_va = scratch + 0x00u64
+        let size_va = scratch + 0x08u64
+        let old_va = scratch + 0x10u64
+        let _ = guest_write_u64(base_va, 0u64)
+        let _ = guest_write_u64(size_va, 0x4000u64)
+        assert nt_allocate_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, 0u64, size_va,
+            MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE,
+        ) == STATUS_SUCCESS
+        let page = guest_read_u64(base_va) ?? 0u64
+        assert page != 0u64
+        assert state.vm.restricted_hpage_count == 0u64
+        assert !state.vm.hpage_needs_alias(page, false)
+        assert !state.vm.hpage_needs_alias(page, true)
+
+        // Seed subpage 0 boundary bytes and protect subpage 1 (page + 0x1000) as PAGE_READONLY.
+        port_guest_mem.GuestMemSys.wr_u8(page + 4093u64, 0xAAu8)
+        port_guest_mem.GuestMemSys.wr_u8(page + 4094u64, 0xBBu8)
+        port_guest_mem.GuestMemSys.wr_u8(page + 4095u64, 0xCCu8)
+        let p_base = scratch + 0x20u64
+        let p_size = scratch + 0x28u64
+        let _ = guest_write_u64(p_base, page + 0x1000u64)
+        let _ = guest_write_u64(p_size, 0x1000u64)
+        assert nt_protect_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, p_base, p_size, PAGE_READONLY, old_va,
+        ) == STATUS_SUCCESS
+        if hps > GUEST_PAGE_SIZE {
+            assert state.vm.restricted_hpage_count == 1u64
+            assert port_guest_mem.has_subpage_flag()
+            assert !state.vm.hpage_needs_alias(page, false)
+            assert state.vm.hpage_needs_alias(page, true)
+        }
+        // Writing fully inside subpage 0 succeeds via alias; straddling into PAGE_READONLY fails atomically.
+        let ok_w: [u8] = [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+        assert state.vm.write_guest_safe(page + 4088u64, ok_w)
+        let bad_w: [u8] = [0x99u8, 0x88u8, 0x77u8, 0x66u8]
+        assert !state.vm.write_guest_safe(page + 4093u64, bad_w)
+        let chk: [u8; 3] = [0u8; 3]
+        assert state.vm.read_guest_safe(page + 4093u64, mut chk)
+        assert chk == [0xAAu8, 0xBBu8, 0xCCu8]
+        assert state.vm.denied_byte(page + 4093u64, 4u64, true) == .Some(page + 4096u64)
+        assert state.vm.denied_byte(page + 4093u64, 4u64, false).is_none()
+
+        // Protect subpage 1 as PAGE_NOACCESS -> host page becomes PROT_NONE on 16 KiB Apple Silicon.
+        let _ = guest_write_u64(p_base, page + 0x1000u64)
+        let _ = guest_write_u64(p_size, 0x1000u64)
+        assert nt_protect_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, p_base, p_size, PAGE_NOACCESS, old_va,
+        ) == STATUS_SUCCESS
+        assert state.vm.restricted_hpage_count >= 1u64
+        assert port_guest_mem.has_subpage_flag()
+        assert port_guest_mem.was_hpage_recently_protected(page)
+        if hps > GUEST_PAGE_SIZE {
+            assert state.vm.host_prot_at(page) == .Some(port_guest_mem.PROT_NONE)
+            assert state.vm.hpage_needs_alias(page, false)
+            assert state.vm.hpage_needs_alias(page, true)
+        }
+        // Read & write strictly inside accessible subpage 0 succeed via alias.
+        let rb: [u8; 4] = [0u8; 4]
+        assert state.vm.read_guest_safe(page + 4088u64, mut rb)
+        assert rb == [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+        let s0_w: [u8] = [0x5Au8, 0xA5u8]
+        assert state.vm.write_guest_safe(page + 1u64, s0_w)
+        let s0_r: [u8; 2] = [0u8; 2]
+        assert state.vm.read_guest_safe(page + 1u64, mut s0_r)
+        assert s0_r == [0x5Au8, 0xA5u8]
+
+        // Straddling read/write into subpage 1 is rejected atomically (no partial mutation of byte 4095).
+        assert !state.vm.write_guest_safe(page + 4095u64, s0_w)
+        let b4095: [u8; 1] = [0u8; 1]
+        assert state.vm.read_guest_safe(page + 4095u64, mut b4095)
+        assert b4095[0] == 0xCCu8
+        assert state.vm.denied_byte(page + 4095u64, 2u64, false) == .Some(page + 4096u64)
+        let r2: [u8; 2] = [0u8; 2]
+        assert !state.vm.read_guest_safe(page + 4095u64, mut r2)
+
+        // `read_guest_terminated_safe`: stops cleanly at NUL before PAGE_NOACCESS subpage 1.
+        let term_a: [u8] = ['o', 'k', '!', 0u8]
+        assert state.vm.write_guest_safe(page + 4092u64, term_a)
+        assert state.vm.read_guest_terminated_safe(page + 4092u64, 1u64, 1024u64)
+            == .Some(['o', 'k', '!'])
+        // Unterminated string hitting PAGE_NOACCESS fails with .None.
+        let unterminated: [u8] = ['x', 'y', 'z']
+        assert state.vm.write_guest_safe(page + 4093u64, unterminated)
+        assert state.vm.read_guest_terminated_safe(page + 4093u64, 1u64, 16u64).is_none()
+        // UTF-16LE terminated right before PAGE_NOACCESS (plus odd-aligned inside subpage 0).
+        let term_w: [u8] = ['H', 0u8, 'i', 0u8, 0u8, 0u8]
+        assert state.vm.write_guest_safe(page + 4090u64, term_w)
+        assert state.vm.read_guest_terminated_safe(page + 4090u64, 2u64, 64u64)
+            == .Some(['H', 0u8, 'i', 0u8])
+        assert state.vm.write_guest_safe(page + 0x101u64, term_w)
+        assert state.vm.read_guest_terminated_safe(page + 0x101u64, 2u64, 64u64)
+            == .Some(['H', 0u8, 'i', 0u8])
+
+        // `PAGE_GUARD` is NOT consumed by `denied_byte` / `read_guest_safe` / `write_guest_safe`.
+        let _ = guest_write_u64(p_base, page + 0x1000u64)
+        let _ = guest_write_u64(p_size, 0x1000u64)
+        assert nt_protect_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, p_base, p_size, PAGE_READWRITE | PAGE_GUARD, old_va,
+        ) == STATUS_SUCCESS
+        assert state.vm.denied_byte(page + 0x1000u64, 4u64, false) == .Some(page + 0x1000u64)
+        assert !state.vm.read_guest_safe(page + 0x1000u64, mut r2)
+        // Confirm `PAGE_GUARD` is still present on real `handle_access_fault`.
+        assert state.vm.handle_access_fault(page + 0x1000u64, false) == .GuardPage
+        assert state.vm.restricted_hpage_count == 0u64
+
+        // `MEM_WRITE_WATCH` write marks `dirty_pages` and bumps `write_watch_alloc_count`.
+        let ww_base_va = scratch + 0x40u64
+        let ww_size_va = scratch + 0x48u64
+        let _ = guest_write_u64(ww_base_va, 0u64)
+        let _ = guest_write_u64(ww_size_va, hps)
+        assert nt_allocate_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, ww_base_va, 0u64, ww_size_va,
+            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE,
+        ) == STATUS_SUCCESS
+        let ww = guest_read_u64(ww_base_va) ?? 0u64
+        assert state.vm.write_watch_alloc_count == 1u64
+        assert port_guest_mem.has_subpage_flag()
+        assert state.vm.hpage_needs_alias(ww, true)
+        assert state.vm.write_guest_safe(ww + 5u64, s0_w)
+        let addrs_va = scratch + 0x80u64
+        let cnt_va = scratch + 0x90u64
+        let gran_va = scratch + 0x98u64
+        let _ = guest_write_u64(cnt_va, 4u64)
+        assert nt_get_write_watch(
+            mut state, CURRENT_PROCESS_HANDLE, 0u32, ww, hps, addrs_va, cnt_va, gran_va,
+        ) == STATUS_SUCCESS
+        assert guest_read_u64(cnt_va) == .Some(1u64)
+        assert guest_read_u64(addrs_va) == .Some(ww)
+
+        // Release both allocations -> counts drop to 0 and subpage flag clears.
+        let _ = guest_write_u64(ww_base_va, ww)
+        let _ = guest_write_u64(ww_size_va, 0u64)
+        assert nt_free_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, ww_base_va, ww_size_va, MEM_RELEASE,
+        ) == STATUS_SUCCESS
+        assert state.vm.write_watch_alloc_count == 0u64
+
+        let _ = guest_write_u64(base_va, page)
+        let _ = guest_write_u64(size_va, 0u64)
+        assert nt_free_virtual_memory(
+            mut state, CURRENT_PROCESS_HANDLE, base_va, size_va, MEM_RELEASE,
+        ) == STATUS_SUCCESS
+        assert state.vm.restricted_hpage_count == 0u64
+        assert !port_guest_mem.has_subpage_flag()
+
+        // `deferred_noaccess_sibling`: sub-16 KiB non-writable `MEM_IMAGE` transition notes hpage prot change.
+        if hps > GUEST_PAGE_SIZE {
+            let img = port_guest_mem.vm_alloc(0u64, hps, port_guest_mem.PROT_NONE, false)?
+            defer { let _ = (try port_guest_mem.vm_free(img, hps)).is_ok() }
+            assert state.vm.register_mapped_image(img, hps, "\\Device\\HarddiskVolume1\\mod.dll")
+            assert state.vm.register_image_section(img, hps, PAGE_NOACCESS)
+            state.vm.recompute_subpage_flag()
+            assert state.vm.restricted_hpage_count == 1u64
+            let _ = guest_write_u64(p_base, img)
+            let _ = guest_write_u64(p_size, GUEST_PAGE_SIZE)
+            assert nt_protect_virtual_memory(
+                mut state, CURRENT_PROCESS_HANDLE, p_base, p_size, PAGE_EXECUTE_READ, old_va,
+            ) == STATUS_SUCCESS
+            assert port_guest_mem.was_hpage_recently_protected(img)
+            assert state.vm.restricted_hpage_count == 1u64
+            assert state.vm.unregister_mapped_image(img)
+            state.vm.recompute_subpage_flag()
+        }
+    }
+}

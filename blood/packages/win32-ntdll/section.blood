@@ -21,6 +21,29 @@ priv fn section_protect_is_copy(prot: u32) -> bool {
     base == PAGE_WRITECOPY || base == PAGE_EXECUTE_WRITECOPY
 }
 
+/// Convert a normalized Windows file path into an NT device path for
+/// `NtQueryVirtualMemory(MemoryMappedFilenameInformation)`, matching the
+/// `port-runner` `win_path_to_nt_path` convention (`C:\...` ->
+/// `\Device\HarddiskVolume1\...`, other drives -> `\??\X:\...`).
+priv fn section_win_path_to_nt_path(win_path: str) -> str {
+    let p = win_path.trim()
+    if p.is_empty() {
+        return ""
+    }
+    if p.byte(0u64) == '\\' {
+        return p
+    }
+    if p.len() >= 2u64 && p.byte(1u64) == ':' {
+        let drive = p.byte(0u64)
+        if drive == 'C' || drive == 'c' {
+            let rest: view str = p[2u64..p.len()]
+            return "\\Device\\HarddiskVolume1$rest"
+        }
+        return "\\??\\$p"
+    }
+    "\\Device\\HarddiskVolume1\\$p"
+}
+
 /// `NtCreateSection(SectionHandle, DesiredAccess, ObjectAttributes, MaximumSize, SectionPageProtection, AllocationAttributes, FileHandle)`.
 /// Supports anonymous pagefile-backed sections (`FileHandle == 0` or `-1`) and
 /// regular file-backed sections with `SEC_COMMIT` / `SEC_RESERVE`. Rejects
@@ -63,6 +86,7 @@ pub fn nt_create_section(
     }
     let fd: i32 = -1
     let size: u64 = 0u64
+    let nt_path: str = ""
     if file_handle == 0 || file_handle == INVALID_HANDLE_VALUE {
         if req_size == 0u64 {
             return STATUS_INVALID_PARAMETER
@@ -79,11 +103,12 @@ pub fn nt_create_section(
             .Err(_) => return STATUS_NO_MEMORY
         }
     } else {
-        let raw_fd: i32 = match state.handles.get(file_handle) {
-            .Some(.File(f)) if !f.is_dir => f.raw_fd
+        let (raw_fd, file_win_path): (i32, str) = match state.handles.get(file_handle) {
+            .Some(.File(f)) if !f.is_dir => (f.raw_fd, f.win_path.clone())
             .Some(_) => return STATUS_OBJECT_TYPE_MISMATCH
             .None => return STATUS_INVALID_HANDLE
         }
+        nt_path = section_win_path_to_nt_path(file_win_path)
         let dup_fd = match (try port_guest_mem.fd_dup(raw_fd)) {
             .Ok(d) => d
             .Err(_) => return STATUS_INVALID_HANDLE
@@ -129,6 +154,7 @@ pub fn nt_create_section(
             return map_handle_err(e)
         }
     }
+    set_extra_section_nt_path(mut state, handle, move nt_path)
     let _ = state.section_fds.insert(fd)
     if !guest_write_u64(section_handle_va, handle) {
         rollback_extra_object(mut state, handle)
@@ -209,7 +235,8 @@ pub fn nt_map_view_of_section(
         .Ok(p) => p
         .Err(_) => return if req_base != 0u64 { STATUS_CONFLICTING_ADDRESSES } else { STATUS_NO_MEMORY }
     }
-    if !state.vm.register_mapped(va, logical_len, host_len, sec.page_protect, win32_protect) {
+    let nt_path = lookup_extra_section_nt_path(state, section_handle)
+    if !state.vm.register_mapped_with_path(va, logical_len, host_len, sec.page_protect, win32_protect, nt_path) {
         let _ = (try port_guest_mem.vm_free(va, host_len)).is_ok()
         return STATUS_CONFLICTING_ADDRESSES
     }
@@ -218,6 +245,7 @@ pub fn nt_map_view_of_section(
         let _ = (try port_guest_mem.vm_free(va, host_len)).is_ok()
         return STATUS_ACCESS_VIOLATION
     }
+    state.vm.recompute_subpage_flag()
     STATUS_SUCCESS
 }
 
@@ -239,5 +267,6 @@ pub fn nt_unmap_view_of_section(
         return STATUS_NOT_MAPPED_VIEW
     }
     let _ = (try port_guest_mem.vm_free(base_addr, host_len)).is_ok()
+    state.vm.recompute_subpage_flag()
     STATUS_SUCCESS
 }

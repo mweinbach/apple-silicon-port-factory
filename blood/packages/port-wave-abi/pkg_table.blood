@@ -1,0 +1,305 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Per-package `std.hot` handle table helpers for staticlib wave shards.
+///
+/// Storing one `std.hot` handle per leaf package (rather than one monolithic
+/// lease per shard) lets a re-entrant `CALL_GUEST` enter a different package in
+/// the same shard without contention, while per-slot `owner_tid` tracking
+/// distinguishes same-thread re-entrancy (returns `.Reentrant` immediately so
+/// callers fail fast with `WAVE_DISPATCH_BUSY` instead of self-deadlocking) from
+/// cross-thread contention (waits briefly via `std.sync.WaitFlag.wait_timeout`).
+namespace port_wave_abi
+
+/// Maximum number of per-package slots in a `ShardPkgTable` (matches `WAVE_SHARD_DEPTH_SLOTS`).
+pub const SHARD_PKG_MAX: u64 = 64u64
+
+priv const PKG_SPIN_ITERS: u64 = 32u64
+priv const PKG_WAIT_INIT_NS: u64 = 50_000u64
+priv const PKG_WAIT_MAX_NS: u64 = 1_000_000u64
+priv const SHARED_CLONE_MAX_TRIES: u64 = 4096u64
+
+/// Outcome of claiming an exclusive lease on a leaf-package slot.
+pub linear enum PkgClaim<P> {
+    Claimed { pub lease: std.hot.BoxLease<P>, pub value: P }
+    Invalid
+    Reentrant
+    Contended
+}
+
+priv fn new_atomic_u64_64() -> [std.sync.Atomic<u64>; 64] {
+    [
+        std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64),
+        std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64),
+        std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64),
+        std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64),
+        std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64),
+        std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64),
+        std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64),
+        std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64),
+        std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64),
+        std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64),
+        std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64),
+        std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64),
+        std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64),
+        std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64),
+        std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64),
+        std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64),
+    ]
+}
+
+/// Per-shard table of independent `std.hot` leaf-package handles and owning OS
+/// thread IDs (`0` = unowned).
+pub struct ShardPkgTable {
+    priv count: u64
+    priv handles: [std.sync.Atomic<u64>; 64]
+    priv owners: [std.sync.Atomic<u64>; 64]
+    priv destroying: std.sync.Atomic<u64>
+}
+
+/// Allocate a `ShardPkgTable` with `count` active slots (clamped to `SHARD_PKG_MAX`).
+pub fn ShardPkgTable.new(count: u64) -> ShardPkgTable {
+    ShardPkgTable {
+        count: std.num.min(count, SHARD_PKG_MAX)
+        handles: new_atomic_u64_64()
+        owners: new_atomic_u64_64()
+        destroying: std.sync.Atomic.new(0u64)
+    }
+}
+
+/// Return the number of active slots in `t`.
+pub fn ShardPkgTable.len(t: ShardPkgTable) -> u64 {
+    t.count
+}
+
+/// Return the raw `std.hot` handle stored in `slot` (`0` if out of bounds or empty).
+pub fn ShardPkgTable.get_handle(t: ShardPkgTable, slot: u64) -> u64 {
+    if slot >= t.count {
+        return 0u64
+    }
+    t.handles[slot].load(.Acquire)
+}
+
+/// Store a raw `std.hot` handle into `slot`. Returns `false` if `slot` is out of bounds.
+pub fn ShardPkgTable.set_handle(t: ShardPkgTable, slot: u64, h: u64) -> bool {
+    if slot >= t.count {
+        return false
+    }
+    t.handles[slot].store(h, .Release)
+    true
+}
+
+/// Box `value` into a fresh `std.hot` handle and store it in `slot`.
+/// Returns `false` (dropping `value`) if `slot` is out of bounds or boxing fails.
+pub fn ShardPkgTable.install<P: std.Portable + std.Storable>(
+    t: ShardPkgTable,
+    slot: u64,
+    move value: P,
+) -> bool {
+    if slot >= t.count {
+        return false
+    }
+    let h = handle_create<P>(move value)
+    if h == 0u64 {
+        return false
+    }
+    t.handles[slot].store(h, .Release)
+    true
+}
+
+/// Return the OS thread ID currently holding `slot` (`0` if unowned or OOB).
+pub fn ShardPkgTable.owner_tid(t: ShardPkgTable, slot: u64) -> u64 {
+    if slot >= t.count {
+        return 0u64
+    }
+    t.owners[slot].load(.Acquire)
+}
+
+/// Mark the table as destroying so blocked `claim` callers return `.Invalid`.
+pub fn ShardPkgTable.begin_destroy(t: ShardPkgTable) {
+    t.destroying.store(1u64, .Release)
+}
+
+/// Return `true` iff `begin_destroy` has been called on `t`.
+pub fn ShardPkgTable.is_destroying(t: ShardPkgTable) -> bool {
+    t.destroying.load(.Acquire) != 0u64
+}
+
+/// Remove and return the owned value from `slot` (clearing `handle` to `0`).
+/// Returns `.None` if `slot` is OOB, empty, or currently leased.
+pub fn ShardPkgTable.take<P: std.Storable>(t: ShardPkgTable, slot: u64) -> Option<P> {
+    if slot >= t.count {
+        return .None
+    }
+    let h = t.handles[slot].load(.Acquire)
+    if h == 0u64 {
+        return .None
+    }
+    let .Some(val) = handle_take<P>(h) else { return .None }
+    t.handles[slot].store(0u64, .Release)
+    t.owners[slot].store(0u64, .Release)
+    .Some(move val)
+}
+
+priv fn self_tid_nonzero() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let tid = port_guest_mem.GuestMemSys.thr_self_id()
+    if tid == 0u64 { 1u64 } else { tid }
+}
+
+priv fn wait_brief_ns(ns: u64) {
+    let wf = std.sync.WaitFlag.new()
+    let _ = wf.wait_timeout(ns)
+    std.sync.WaitFlag.close(move wf)
+}
+
+/// Attempt once to claim `slot` without waiting:
+/// - `.Claimed`: caller exclusively owns `(lease, value)` and must call `release`.
+/// - `.Invalid`: `slot` is OOB, empty, stale, or `t` is destroying.
+/// - `.Reentrant`: the calling OS thread already owns `slot`.
+/// - `.Contended`: another OS thread currently owns `slot`.
+pub fn ShardPkgTable.try_claim<P: std.Storable>(
+    t: ShardPkgTable,
+    slot: u64,
+) -> PkgClaim<P> needs { port_guest_mem.GuestMemSys } {
+    if slot >= t.count || t.is_destroying() {
+        return .Invalid
+    }
+    let ph = t.handles[slot].load(.Acquire)
+    if ph == 0u64 {
+        return .Invalid
+    }
+    let self_tid = self_tid_nonzero()
+    let (prev, ok) = t.owners[slot].compare_exchange(0u64, self_tid, .Acquire, .Acquire)
+    if !ok {
+        return if prev == self_tid { .Reentrant } else { .Contended }
+    }
+    let cur_ph = t.handles[slot].load(.Acquire)
+    if cur_ph == 0u64 || t.is_destroying() {
+        t.owners[slot].store(0u64, .Release)
+        return .Invalid
+    }
+    match handle_lease<P>(cur_ph) {
+        .Claimed { value } => {
+            let (lease, inner) = value
+            .Claimed { lease: move lease, value: move inner }
+        }
+        .Invalid => {
+            t.owners[slot].store(0u64, .Release)
+            .Invalid
+        }
+        .Busy => {
+            t.owners[slot].store(0u64, .Release)
+            .Contended
+        }
+    }
+}
+
+/// Claim `slot`, returning `.Reentrant` immediately on same-thread re-entrancy
+/// and waiting up to `timeout_ns` nanoseconds (`0` = wait until free or
+/// `begin_destroy`) when another OS thread owns `slot`.
+pub fn ShardPkgTable.claim<P: std.Storable>(
+    t: ShardPkgTable,
+    slot: u64,
+    timeout_ns: u64,
+) -> PkgClaim<P> needs { port_guest_mem.GuestMemSys } {
+    let spins: u64 = 0u64
+    let waited_ns: u64 = 0u64
+    let step_ns: u64 = PKG_WAIT_INIT_NS
+    loop {
+        match t.try_claim<P>(slot) {
+            .Claimed { lease, value } => return .Claimed { lease: move lease, value: move value }
+            .Invalid => return .Invalid
+            .Reentrant => return .Reentrant
+            .Contended => {
+                if t.is_destroying() {
+                    return .Invalid
+                }
+                if spins < PKG_SPIN_ITERS {
+                    port_guest_mem.GuestMemSys.fence(1u32)
+                    spins += 1u64
+                    continue
+                }
+                if timeout_ns > 0u64 && waited_ns >= timeout_ns {
+                    return .Contended
+                }
+                let sleep_ns = if timeout_ns > 0u64 {
+                    std.num.min(step_ns, timeout_ns - waited_ns)
+                } else {
+                    step_ns
+                }
+                wait_brief_ns(sleep_ns)
+                waited_ns = std.u64.saturating_add(waited_ns, sleep_ns)
+                if step_ns < PKG_WAIT_MAX_NS {
+                    step_ns = std.num.min(step_ns * 2u64, PKG_WAIT_MAX_NS)
+                }
+            }
+        }
+    }
+}
+
+/// Restore a leased package state back into `slot` and clear `owner_tid`.
+pub fn ShardPkgTable.release<P: std.Storable>(
+    t: ShardPkgTable,
+    slot: u64,
+    move lease: std.hot.BoxLease<P>,
+    move value: P,
+) {
+    handle_restore<P>(move lease, move value)
+    if slot < t.count {
+        t.owners[slot].store(0u64, .Release)
+    }
+}
+
+/// Store `t` inside a `Shared<ShardPkgTable>` boxed in `std.hot`, returning an
+/// opaque non-zero handle or `0` on allocation failure (properly releasing the
+/// linear `Shared` on error).
+pub fn shared_table_create(move t: ShardPkgTable) -> u64 {
+    let sh = std.sync.Shared.new<ShardPkgTable>(move t)
+    match std.hot.try_box_new_shared<std.sync.Shared<ShardPkgTable>>(move sh) {
+        .Ok(h) => h
+        .Err(returned) => {
+            std.sync.Shared.release<ShardPkgTable>(move returned)
+            0u64
+        }
+    }
+}
+
+/// Briefly lease the `Shared<ShardPkgTable>` stored at `h`, clone a reference
+/// handle via `.share()`, and immediately restore the `std.hot` slot so parallel
+/// dispatches into different leaf packages never serialize on `h`.
+pub fn shared_table_clone(h: u64) -> Option<std.sync.Shared<ShardPkgTable>> {
+    if h == 0u64 {
+        return .None
+    }
+    let key = std.hot.box_key<std.sync.Shared<ShardPkgTable>>()
+    let tries: u64 = 0u64
+    while tries < SHARED_CLONE_MAX_TRIES {
+        match std.hot.try_box_lease<std.sync.Shared<ShardPkgTable>>(h, key) {
+            .Claimed { value } => {
+                let (lease, sh) = value
+                let cloned = sh.share()
+                std.hot.box_restore<std.sync.Shared<ShardPkgTable>>(move lease, move sh)
+                return .Some(move cloned)
+            }
+            .Invalid => return .None
+            .Busy => {
+                if tries >= 64u64 {
+                    wait_brief_ns(PKG_WAIT_INIT_NS)
+                }
+                tries += 1u64
+            }
+        }
+    }
+    .None
+}
+
+/// Release a `Shared<ShardPkgTable>` obtained from `shared_table_clone` or `shared_table_destroy`.
+pub fn shared_table_release(move s: std.sync.Shared<ShardPkgTable>) {
+    std.sync.Shared.release<ShardPkgTable>(move s)
+}
+
+/// Remove the `Shared<ShardPkgTable>` stored at `h` from `std.hot` (invalidating `h`).
+pub fn shared_table_destroy(h: u64) -> Option<std.sync.Shared<ShardPkgTable>> {
+    if h == 0u64 {
+        return .None
+    }
+    std.hot.try_box_into_inner<std.sync.Shared<ShardPkgTable>>(h)
+}

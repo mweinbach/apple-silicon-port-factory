@@ -1,0 +1,484 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// `WaveHost` v2 synchronous callback ABI: flat `@repr(C, nopad)` `WaveHostReq`
+/// (`224` B) and `WaveHostRep` (`96` B) wire records, `WaveHostSys` FFI bindings
+/// (backed by `native/wave_host_cb.c`), TLS-synchronized `host_call` helpers,
+/// per-thread shard depth guards, and the `WaveGuestIo` layer.
+namespace port_wave_abi
+
+/// Number of per-thread shard re-entrancy depth slots (`0..63`).
+pub const WAVE_SHARD_DEPTH_SLOTS: u32 = 64u32
+
+/// Flat `WaveHost` v2 callback request (`224` bytes, align `8`, zero padding).
+///
+/// Offsets:
+/// - `0x00` `abi_ver: u16`, `0x02` `flags: u16`, `0x04` `op: u32`
+/// - `0x08` `in_len: u32`, `0x0C` `out_cap: u32`
+/// - `0x10` `in_ptr: u64`, `0x18` `out_ptr: u64`
+/// - `0x20..0x5F` `a0..a7: u64`
+/// - `0x60..0x9F` `x0_lo..x3_hi: u64`
+/// - `0xA0..0xBF` `tls0..tls3: u64`
+/// - `0xC0` `nargs: u32`, `0xC4` `xmm_mask: u32`
+/// - `0xC8` `args_ptr: u64`, `0xD0` `subop: u64`, `0xD8` `reserved: u64`
+@repr(C, nopad)
+@derive(Default, Eq, Show)
+pub struct WaveHostReq {
+    pub abi_ver: u16 = 0u16
+    pub flags: u16 = 0u16
+    pub op: u32 = 0u32
+    pub in_len: u32 = 0u32
+    pub out_cap: u32 = 0u32
+    pub in_ptr: u64 = 0u64
+    pub out_ptr: u64 = 0u64
+    pub a0: u64 = 0u64
+    pub a1: u64 = 0u64
+    pub a2: u64 = 0u64
+    pub a3: u64 = 0u64
+    pub a4: u64 = 0u64
+    pub a5: u64 = 0u64
+    pub a6: u64 = 0u64
+    pub a7: u64 = 0u64
+    pub x0_lo: u64 = 0u64
+    pub x0_hi: u64 = 0u64
+    pub x1_lo: u64 = 0u64
+    pub x1_hi: u64 = 0u64
+    pub x2_lo: u64 = 0u64
+    pub x2_hi: u64 = 0u64
+    pub x3_lo: u64 = 0u64
+    pub x3_hi: u64 = 0u64
+    pub tls0: u64 = 0u64
+    pub tls1: u64 = 0u64
+    pub tls2: u64 = 0u64
+    pub tls3: u64 = 0u64
+    pub nargs: u32 = 0u32
+    pub xmm_mask: u32 = 0u32
+    pub args_ptr: u64 = 0u64
+    pub subop: u64 = 0u64
+    pub reserved: u64 = 0u64
+}
+
+/// Return a zero-initialized `WaveHostReq`.
+pub fn WaveHostReq.zero() -> WaveHostReq {
+    WaveHostReq.default()
+}
+
+/// Construct a `WaveHostReq` for `op` stamped with `WAVE_ABI_VERSION`.
+pub fn WaveHostReq.for_op(op: u32) -> WaveHostReq {
+    WaveHostReq { abi_ver: WAVE_ABI_VERSION.to_u16(), op }
+}
+
+/// Flat `WaveHost` v2 callback reply (`96` bytes, align `8`, zero padding).
+///
+/// Offsets:
+/// - `0x00..0x1F` `r0..r3: u64`
+/// - `0x20` `xmm0_lo: u64`, `0x28` `xmm0_hi: u64`
+/// - `0x30..0x4F` `tls0..tls3: u64`
+/// - `0x50` `out_len: u32`, `0x54` `win32_err: u32`
+/// - `0x58` `ntstatus: i32`, `0x5C` `status_flags: u32`
+@repr(C, nopad)
+@derive(Default, Eq, Show)
+pub struct WaveHostRep {
+    pub r0: u64 = 0u64
+    pub r1: u64 = 0u64
+    pub r2: u64 = 0u64
+    pub r3: u64 = 0u64
+    pub xmm0_lo: u64 = 0u64
+    pub xmm0_hi: u64 = 0u64
+    pub tls0: u64 = 0u64
+    pub tls1: u64 = 0u64
+    pub tls2: u64 = 0u64
+    pub tls3: u64 = 0u64
+    pub out_len: u32 = 0u32
+    pub win32_err: u32 = 0u32
+    pub ntstatus: i32 = 0i32
+    pub status_flags: u32 = 0u32
+}
+
+/// Return a zero-initialized `WaveHostRep`.
+pub fn WaveHostRep.zero() -> WaveHostRep {
+    WaveHostRep.default()
+}
+
+/// Write `req` at `addr` (unaligned-safe). Returns `false` if `addr == 0`.
+pub fn write_host_req(addr: u64, req: WaveHostReq) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    port_guest_mem.GuestMemSys.wr_u16(addr + 0x00u64, req.abi_ver)
+    port_guest_mem.GuestMemSys.wr_u16(addr + 0x02u64, req.flags)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x04u64, req.op)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x08u64, req.in_len)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x0Cu64, req.out_cap)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x10u64, req.in_ptr)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x18u64, req.out_ptr)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x20u64, req.a0)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x28u64, req.a1)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x30u64, req.a2)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x38u64, req.a3)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x40u64, req.a4)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x48u64, req.a5)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x50u64, req.a6)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x58u64, req.a7)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x60u64, req.x0_lo)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x68u64, req.x0_hi)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x70u64, req.x1_lo)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x78u64, req.x1_hi)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x80u64, req.x2_lo)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x88u64, req.x2_hi)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x90u64, req.x3_lo)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x98u64, req.x3_hi)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0xA0u64, req.tls0)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0xA8u64, req.tls1)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0xB0u64, req.tls2)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0xB8u64, req.tls3)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0xC0u64, req.nargs)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0xC4u64, req.xmm_mask)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0xC8u64, req.args_ptr)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0xD0u64, req.subop)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0xD8u64, req.reserved)
+    true
+}
+
+/// Read a `WaveHostReq` from `addr` (unaligned-safe). Returns `.None` if `addr == 0`.
+pub fn read_host_req(addr: u64) -> Option<WaveHostReq> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    .Some(WaveHostReq {
+        abi_ver: port_guest_mem.GuestMemSys.rd_u16(addr + 0x00u64)
+        flags: port_guest_mem.GuestMemSys.rd_u16(addr + 0x02u64)
+        op: port_guest_mem.GuestMemSys.rd_u32(addr + 0x04u64)
+        in_len: port_guest_mem.GuestMemSys.rd_u32(addr + 0x08u64)
+        out_cap: port_guest_mem.GuestMemSys.rd_u32(addr + 0x0Cu64)
+        in_ptr: port_guest_mem.GuestMemSys.rd_u64(addr + 0x10u64)
+        out_ptr: port_guest_mem.GuestMemSys.rd_u64(addr + 0x18u64)
+        a0: port_guest_mem.GuestMemSys.rd_u64(addr + 0x20u64)
+        a1: port_guest_mem.GuestMemSys.rd_u64(addr + 0x28u64)
+        a2: port_guest_mem.GuestMemSys.rd_u64(addr + 0x30u64)
+        a3: port_guest_mem.GuestMemSys.rd_u64(addr + 0x38u64)
+        a4: port_guest_mem.GuestMemSys.rd_u64(addr + 0x40u64)
+        a5: port_guest_mem.GuestMemSys.rd_u64(addr + 0x48u64)
+        a6: port_guest_mem.GuestMemSys.rd_u64(addr + 0x50u64)
+        a7: port_guest_mem.GuestMemSys.rd_u64(addr + 0x58u64)
+        x0_lo: port_guest_mem.GuestMemSys.rd_u64(addr + 0x60u64)
+        x0_hi: port_guest_mem.GuestMemSys.rd_u64(addr + 0x68u64)
+        x1_lo: port_guest_mem.GuestMemSys.rd_u64(addr + 0x70u64)
+        x1_hi: port_guest_mem.GuestMemSys.rd_u64(addr + 0x78u64)
+        x2_lo: port_guest_mem.GuestMemSys.rd_u64(addr + 0x80u64)
+        x2_hi: port_guest_mem.GuestMemSys.rd_u64(addr + 0x88u64)
+        x3_lo: port_guest_mem.GuestMemSys.rd_u64(addr + 0x90u64)
+        x3_hi: port_guest_mem.GuestMemSys.rd_u64(addr + 0x98u64)
+        tls0: port_guest_mem.GuestMemSys.rd_u64(addr + 0xA0u64)
+        tls1: port_guest_mem.GuestMemSys.rd_u64(addr + 0xA8u64)
+        tls2: port_guest_mem.GuestMemSys.rd_u64(addr + 0xB0u64)
+        tls3: port_guest_mem.GuestMemSys.rd_u64(addr + 0xB8u64)
+        nargs: port_guest_mem.GuestMemSys.rd_u32(addr + 0xC0u64)
+        xmm_mask: port_guest_mem.GuestMemSys.rd_u32(addr + 0xC4u64)
+        args_ptr: port_guest_mem.GuestMemSys.rd_u64(addr + 0xC8u64)
+        subop: port_guest_mem.GuestMemSys.rd_u64(addr + 0xD0u64)
+        reserved: port_guest_mem.GuestMemSys.rd_u64(addr + 0xD8u64)
+    })
+}
+
+/// Write `rep` at `addr` (unaligned-safe). Returns `false` if `addr == 0`.
+pub fn write_host_rep(addr: u64, rep: WaveHostRep) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x00u64, rep.r0)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x08u64, rep.r1)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x10u64, rep.r2)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x18u64, rep.r3)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x20u64, rep.xmm0_lo)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x28u64, rep.xmm0_hi)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x30u64, rep.tls0)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x38u64, rep.tls1)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x40u64, rep.tls2)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 0x48u64, rep.tls3)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x50u64, rep.out_len)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x54u64, rep.win32_err)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x58u64, rep.ntstatus.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(addr + 0x5Cu64, rep.status_flags)
+    true
+}
+
+/// Read a `WaveHostRep` from `addr` (unaligned-safe). Returns `.None` if `addr == 0`.
+pub fn read_host_rep(addr: u64) -> Option<WaveHostRep> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    .Some(WaveHostRep {
+        r0: port_guest_mem.GuestMemSys.rd_u64(addr + 0x00u64)
+        r1: port_guest_mem.GuestMemSys.rd_u64(addr + 0x08u64)
+        r2: port_guest_mem.GuestMemSys.rd_u64(addr + 0x10u64)
+        r3: port_guest_mem.GuestMemSys.rd_u64(addr + 0x18u64)
+        xmm0_lo: port_guest_mem.GuestMemSys.rd_u64(addr + 0x20u64)
+        xmm0_hi: port_guest_mem.GuestMemSys.rd_u64(addr + 0x28u64)
+        tls0: port_guest_mem.GuestMemSys.rd_u64(addr + 0x30u64)
+        tls1: port_guest_mem.GuestMemSys.rd_u64(addr + 0x38u64)
+        tls2: port_guest_mem.GuestMemSys.rd_u64(addr + 0x40u64)
+        tls3: port_guest_mem.GuestMemSys.rd_u64(addr + 0x48u64)
+        out_len: port_guest_mem.GuestMemSys.rd_u32(addr + 0x50u64)
+        win32_err: port_guest_mem.GuestMemSys.rd_u32(addr + 0x54u64)
+        ntstatus: port_guest_mem.GuestMemSys.rd_u32(addr + 0x58u64).cast_signed()
+        status_flags: port_guest_mem.GuestMemSys.rd_u32(addr + 0x5Cu64)
+    })
+}
+
+/// Raw C-ABI service backed by `native/wave_host_cb.c` (no `@indirect`, no `std.Unsafe`).
+pub shareable extern service WaveHostSys {
+    fn set_cb(fn_ptr: u64) = "aspf_wave_host_set_cb"
+    fn set_cb_cfn(fn_ptr: Option<std.ffi.CFn<fn(u64, u32, u64, u64) -> i32>>) = "aspf_wave_host_set_cb_cfn"
+    fn cfn_to_u64(fn_ptr: Option<std.ffi.CFn<fn(u64, u32, u64, u64) -> i32>>) -> u64 = "aspf_wave_host_cfn_to_u64"
+    fn swap_ctx(ctx: u64) -> u64 = "aspf_wave_host_swap_ctx"
+    fn call_raw(op: u32, req_ptr: u64, rep_ptr: u64) -> i32 = "aspf_wave_host_call"
+    fn call_structs(op: u32, req: WaveHostReq, mut rep: WaveHostRep) -> i32 = "aspf_wave_host_call_structs"
+    fn call_bufs(
+        op: u32,
+        mut req: WaveHostReq,
+        mut rep: WaveHostRep,
+        @ptr in_buf: [u8],
+        in_len: u32,
+        @ptr mut out_buf: [u8],
+        out_cap: u32,
+    ) -> i32 = "aspf_wave_host_call_bufs"
+    fn depth_enter(slot: u32) -> u32 = "aspf_wave_depth_enter"
+    fn depth_leave(slot: u32) -> u32 = "aspf_wave_depth_leave"
+    fn set_subpage_flag_ptr(ptr: u64) = "aspf_wave_host_set_subpage_flag_ptr"
+    fn has_subpage_flag() -> u32 = "aspf_wave_host_has_subpage_flag"
+}
+
+/// Install (or clear with `0`) the shard-local synchronous `WaveHost` callback.
+pub fn host_set_cb(fn_ptr: u64) needs { WaveHostSys } {
+    WaveHostSys.set_cb(fn_ptr)
+}
+
+/// Install (or clear with `.None`) a typed `@c_fn` as the `WaveHost` callback.
+pub fn host_set_cb_cfn(
+    fn_ptr: Option<std.ffi.CFn<fn(u64, u32, u64, u64) -> i32>>,
+) needs { WaveHostSys } {
+    WaveHostSys.set_cb_cfn(fn_ptr)
+}
+
+/// Convert a typed `WaveHost` `@c_fn` pointer to `u64` for `<pfx>_set_host`.
+pub fn host_cfn_to_u64(
+    fn_ptr: Option<std.ffi.CFn<fn(u64, u32, u64, u64) -> i32>>,
+) -> u64 needs { WaveHostSys } {
+    WaveHostSys.cfn_to_u64(fn_ptr)
+}
+
+/// Swap the calling thread's opaque `WaveHost` context value, returning the previous one.
+pub fn host_swap_ctx(ctx: u64) -> u64 needs { WaveHostSys } {
+    WaveHostSys.swap_ctx(ctx)
+}
+
+/// Increment per-thread re-entrancy depth for shard `slot` (`0..63`).
+/// Returns `true` iff depth transitioned `0 -> 1` (caller must invoke `<pfx>_thread_enter`).
+pub fn depth_enter(slot: u32) -> bool needs { WaveHostSys } {
+    WaveHostSys.depth_enter(slot) != 0u32
+}
+
+/// Decrement per-thread re-entrancy depth for shard `slot` (`0..63`).
+/// Returns `true` iff depth transitioned `1 -> 0` (caller must invoke `<pfx>_thread_leave`).
+pub fn depth_leave(slot: u32) -> bool needs { WaveHostSys } {
+    WaveHostSys.depth_leave(slot) != 0u32
+}
+
+/// Register the host's `_Atomic uint32_t` subpage-flag pointer (`0` clears; must be 4-byte aligned).
+pub fn host_set_subpage_flag_ptr(ptr: u64) needs { WaveHostSys } {
+    WaveHostSys.set_subpage_flag_ptr(ptr)
+}
+
+/// Return `true` iff the registered host subpage flag is non-zero (1 acquire load).
+pub fn host_has_subpage_flag() -> bool needs { WaveHostSys } {
+    WaveHostSys.has_subpage_flag() != 0u32
+}
+
+/// Invoke the installed `WaveHost` callback, mirroring shard TLS slots `0..3`
+/// into `req` before the call and restoring `rep.tls3` (`LAST_ERROR`) on return
+/// (unless the call returned `WAVE_HOST_UNAVAILABLE` or `WAVE_HOST_TRAP`).
+pub fn host_call(
+    mut req: WaveHostReq,
+    mut rep: WaveHostRep,
+) -> i32 needs { WaveHostSys, port_guest_mem.GuestMemSys } {
+    if req.abi_ver == 0u16 {
+        req.abi_ver = WAVE_ABI_VERSION.to_u16()
+    }
+    let t0 = port_guest_mem.GuestMemSys.tls_get(win32_rt_base.TLS_SLOT_TEB)
+    let t1 = port_guest_mem.GuestMemSys.tls_get(win32_rt_base.TLS_SLOT_CUR_CPU)
+    let t2 = port_guest_mem.GuestMemSys.tls_get(win32_rt_base.TLS_SLOT_CALL_CTX)
+    let t3 = port_guest_mem.GuestMemSys.tls_get(win32_rt_base.TLS_SLOT_LAST_ERROR)
+    req.tls0 = t0
+    req.tls1 = t1
+    req.tls2 = t2
+    req.tls3 = t3
+    rep.tls3 = t3
+    let rc = WaveHostSys.call_structs(req.op, req, mut rep)
+    if rc != WAVE_HOST_UNAVAILABLE && rc != WAVE_HOST_TRAP {
+        port_guest_mem.GuestMemSys.tls_set(win32_rt_base.TLS_SLOT_LAST_ERROR, rep.tls3)
+    }
+    rc
+}
+
+/// Invoke the installed `WaveHost` callback with borrowed input and mutable output
+/// byte slices pinned directly into `req.{in_ptr,in_len,out_ptr,out_cap}` (zero
+/// `vm_alloc`, zero `std.Unsafe`), preserving TLS slot `0..3` / `tls3` sync.
+pub fn host_call_bufs(
+    mut req: WaveHostReq,
+    mut rep: WaveHostRep,
+    in_buf: [u8],
+    mut out_buf: [u8],
+) -> i32 needs { WaveHostSys, port_guest_mem.GuestMemSys } {
+    let max_u32 = std.u32.MAX.to_u64()
+    if in_buf.len() > max_u32 || out_buf.len() > max_u32 {
+        return WAVE_HOST_INVALID_ARG
+    }
+    if req.abi_ver == 0u16 {
+        req.abi_ver = WAVE_ABI_VERSION.to_u16()
+    }
+    let t0 = port_guest_mem.GuestMemSys.tls_get(win32_rt_base.TLS_SLOT_TEB)
+    let t1 = port_guest_mem.GuestMemSys.tls_get(win32_rt_base.TLS_SLOT_CUR_CPU)
+    let t2 = port_guest_mem.GuestMemSys.tls_get(win32_rt_base.TLS_SLOT_CALL_CTX)
+    let t3 = port_guest_mem.GuestMemSys.tls_get(win32_rt_base.TLS_SLOT_LAST_ERROR)
+    req.tls0 = t0
+    req.tls1 = t1
+    req.tls2 = t2
+    req.tls3 = t3
+    rep.tls3 = t3
+    let rc = WaveHostSys.call_bufs(
+        req.op, mut req, mut rep,
+        in_buf, in_buf.len().to_u32(),
+        mut out_buf, out_buf.len().to_u32(),
+    )
+    if rc != WAVE_HOST_UNAVAILABLE && rc != WAVE_HOST_TRAP {
+        port_guest_mem.GuestMemSys.tls_set(win32_rt_base.TLS_SLOT_LAST_ERROR, rep.tls3)
+    }
+    rc
+}
+
+/// Subpage-aware `win32_rt_base.GuestIo` layer for staticlib wave shards.
+///
+/// Fast path: when `host_has_subpage_flag()` is `false` (1 acquire load),
+/// delegates straight to `win32_rt_base.direct_*` with zero callback overhead.
+/// Slow path: routes through `WAVE_OP_MEM_PROBE_SUBPAGE`,
+/// `WAVE_OP_MEM_READ_SUBPAGE`, and `WAVE_OP_MEM_WRITE_SUBPAGE`:
+/// - `PROBE`: `a0 = addr`, `a1 = len`, `a2 = write ? 1 : 0` -> `r0 != 0`.
+/// - `READ`: `a0 = addr`, `a1 = len`, `out_ptr/out_cap = dst` -> `out_len == len`.
+/// - `WRITE`: `a0 = addr`, `a1 = len`, `in_ptr/in_len = src` -> `rc == WAVE_HOST_OK`.
+pub layer WaveGuestIo: win32_rt_base.GuestIo needs { WaveHostSys, port_guest_mem.GuestMemSys } {
+    fn probe(addr: u64, len: u64, write: bool) -> bool {
+        if !host_has_subpage_flag() {
+            return win32_rt_base.direct_probe_span(addr, len, write)
+        }
+        if len == 0u64 {
+            return true
+        }
+        let req = WaveHostReq.for_op(WAVE_OP_MEM_PROBE_SUBPAGE)
+        req.a0 = addr
+        req.a1 = len
+        req.a2 = if write { 1u64 } else { 0u64 }
+        let rep = WaveHostRep.zero()
+        let rc = host_call(mut req, mut rep)
+        rc == WAVE_HOST_OK && rep.r0 != 0u64
+    }
+
+    fn read_into(addr: u64, mut dst: [u8]) -> bool {
+        if !host_has_subpage_flag() {
+            return win32_rt_base.direct_read_into(addr, mut dst)
+        }
+        let n = dst.len()
+        if n == 0u64 {
+            return true
+        }
+        if n > std.u32.MAX.to_u64() {
+            return false
+        }
+        let req = WaveHostReq.for_op(WAVE_OP_MEM_READ_SUBPAGE)
+        req.a0 = addr
+        req.a1 = n
+        let rep = WaveHostRep.zero()
+        let empty: [u8; 0] = []
+        let rc = host_call_bufs(mut req, mut rep, empty, mut dst)
+        rc == WAVE_HOST_OK && rep.out_len.to_u64() == n
+    }
+
+    fn write_from(addr: u64, src: [u8]) -> bool {
+        if !host_has_subpage_flag() {
+            return win32_rt_base.direct_write_from(addr, src)
+        }
+        let n = src.len()
+        if n == 0u64 {
+            return true
+        }
+        if n > std.u32.MAX.to_u64() {
+            return false
+        }
+        let req = WaveHostReq.for_op(WAVE_OP_MEM_WRITE_SUBPAGE)
+        req.a0 = addr
+        req.a1 = n
+        let rep = WaveHostRep.zero()
+        let empty: [u8; 0] = []
+        let rc = host_call_bufs(mut req, mut rep, src, mut empty)
+        rc == WAVE_HOST_OK
+    }
+
+    fn read_cstr_z(addr: u64, unit_bytes: u64, max_units: u64) -> Option<Vec<u8>> {
+        if !host_has_subpage_flag() {
+            return win32_rt_base.direct_read_cstr_z(addr, unit_bytes, max_units)
+        }
+        if (unit_bytes != 1u64 && unit_bytes != 2u64) || addr < 0x10000u64 || max_units == 0u64 {
+            return .None
+        }
+        let out: Vec<u8> = Vec.with_capacity(std.num.min(max_units, 256u64) * unit_bytes)
+        let scratch: [u8; 256] = [0u8; 256]
+        let empty: [u8; 0] = []
+        let units_read: u64 = 0u64
+        let have_lo = false
+        let pending_lo: u8 = 0u8
+        let cur = addr
+        while units_read < max_units {
+            // Clamp to the current 4 KiB page so a terminating NUL never causes
+            // a read across into a trailing `PAGE_NOACCESS` sibling subpage.
+            let gp_rem = 0x1000u64 - (cur & 0xFFFu64)
+            let rem_units = max_units - units_read
+            let rem_bytes_cap = if rem_units >= 256u64 {
+                256u64
+            } else {
+                let b = rem_units * unit_bytes
+                if have_lo && b > 0u64 { b - 1u64 } else { b }
+            }
+            let step = std.num.min(std.num.min(gp_rem, rem_bytes_cap), 256u64)
+            if step == 0u64 {
+                return .None
+            }
+            let req = WaveHostReq.for_op(WAVE_OP_MEM_READ_SUBPAGE)
+            req.a0 = cur
+            req.a1 = step
+            let rep = WaveHostRep.zero()
+            let rc = host_call_bufs(mut req, mut rep, empty, mut scratch)
+            if rc != WAVE_HOST_OK || rep.out_len.to_u64() < step {
+                return .None
+            }
+            for k in 0u64..step {
+                let b = scratch[k]
+                if unit_bytes == 1u64 {
+                    if b == 0u8 {
+                        return .Some(move out)
+                    }
+                    out.push(b)
+                    units_read += 1u64
+                    if units_read == max_units {
+                        return .None
+                    }
+                } else if !have_lo {
+                    pending_lo = b
+                    have_lo = true
+                } else if pending_lo == 0u8 && b == 0u8 {
+                    return .Some(move out)
+                } else {
+                    out.push(pending_lo)
+                    out.push(b)
+                    have_lo = false
+                    units_read += 1u64
+                    if units_read == max_units {
+                        return .None
+                    }
+                }
+            }
+            let .Ok(next_cur) = try port_bytes.checked_add_u64(cur, step) else { return .None }
+            cur = next_cur
+        }
+        .None
+    }
+}

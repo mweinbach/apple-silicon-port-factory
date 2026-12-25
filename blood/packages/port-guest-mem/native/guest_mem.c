@@ -279,21 +279,52 @@ struct aspf_atomic_stripe {
 struct aspf_held_stripes {
     uint32_t count;
     uint32_t indices[2];
+    struct aspf_atomic_stripe *table;
 };
 
 static struct aspf_atomic_stripe g_atomic_stripes[ASPF_STRIPE_COUNT];
+static _Atomic(struct aspf_atomic_stripe *) g_atomic_stripes_ptr = NULL;
 static _Thread_local struct aspf_held_stripes g_held_stripes;
 
-static inline void aspf_stripe_lock_one(uint32_t idx, uint32_t slot) {
+static inline struct aspf_atomic_stripe *aspf_active_atomic_stripes(void) {
+    struct aspf_atomic_stripe *p =
+        atomic_load_explicit(&g_atomic_stripes_ptr, memory_order_acquire);
+    return (p != NULL) ? p : g_atomic_stripes;
+}
+
+uint64_t aspf_mem_atomic_stripes_ptr(void) {
+    return (uint64_t)(uintptr_t)aspf_active_atomic_stripes();
+}
+
+void aspf_mem_set_atomic_stripes_ptr(uint64_t ptr) {
+    if (ptr == 0u) {
+        atomic_store_explicit(&g_atomic_stripes_ptr, g_atomic_stripes, memory_order_release);
+        return;
+    }
+    if ((ptr & (uint64_t)(ASPF_STRIPE_ALIGN - 1u)) != 0u) {
+        return;
+    }
+    atomic_store_explicit(
+        &g_atomic_stripes_ptr,
+        (struct aspf_atomic_stripe *)(uintptr_t)ptr,
+        memory_order_release
+    );
+}
+
+static inline void aspf_stripe_lock_one(
+    struct aspf_atomic_stripe *table,
+    uint32_t idx,
+    uint32_t slot
+) {
     uint32_t spins = 0u;
     for (;;) {
         uint32_t expected = 0u;
         if (atomic_compare_exchange_weak_explicit(
-                &g_atomic_stripes[idx].lock, &expected, 1u,
+                &table[idx].lock, &expected, 1u,
                 memory_order_acquire, memory_order_relaxed)) {
             break;
         }
-        while (atomic_load_explicit(&g_atomic_stripes[idx].lock, memory_order_relaxed) != 0u) {
+        while (atomic_load_explicit(&table[idx].lock, memory_order_relaxed) != 0u) {
             if (spins < 64u) {
                 aspf_cpu_yield();
                 spins++;
@@ -302,6 +333,9 @@ static inline void aspf_stripe_lock_one(uint32_t idx, uint32_t slot) {
             }
         }
     }
+    if (slot == 0u) {
+        g_held_stripes.table = table;
+    }
     g_held_stripes.indices[slot] = idx;
     atomic_signal_fence(memory_order_release);
     g_held_stripes.count = slot + 1u;
@@ -309,6 +343,7 @@ static inline void aspf_stripe_lock_one(uint32_t idx, uint32_t slot) {
 }
 
 static inline void aspf_stripes_lock(uint64_t addr, size_t size, uint32_t *out_s0, uint32_t *out_s1) {
+    struct aspf_atomic_stripe *table = aspf_active_atomic_stripes();
     uint32_t s0 = (uint32_t)((addr >> 6u) & (ASPF_STRIPE_COUNT - 1u));
     uint32_t s1 = (uint32_t)(((addr + (uint64_t)(size - 1u)) >> 6u) & (ASPF_STRIPE_COUNT - 1u));
     if (s0 > s1) {
@@ -316,24 +351,29 @@ static inline void aspf_stripes_lock(uint64_t addr, size_t size, uint32_t *out_s
         s0 = s1;
         s1 = tmp;
     }
-    aspf_stripe_lock_one(s0, 0u);
+    aspf_stripe_lock_one(table, s0, 0u);
     if (s1 != s0) {
-        aspf_stripe_lock_one(s1, 1u);
+        aspf_stripe_lock_one(table, s1, 1u);
     }
     *out_s0 = s0;
     *out_s1 = s1;
 }
 
 static inline void aspf_stripes_unlock(uint32_t s0, uint32_t s1) {
+    struct aspf_atomic_stripe *table = g_held_stripes.table;
+    if (table == NULL) {
+        table = g_atomic_stripes;
+    }
     atomic_signal_fence(memory_order_seq_cst);
     if (s1 != s0) {
         g_held_stripes.count = 1u;
         atomic_signal_fence(memory_order_release);
-        atomic_store_explicit(&g_atomic_stripes[s1].lock, 0u, memory_order_release);
+        atomic_store_explicit(&table[s1].lock, 0u, memory_order_release);
     }
     g_held_stripes.count = 0u;
+    g_held_stripes.table = NULL;
     atomic_signal_fence(memory_order_release);
-    atomic_store_explicit(&g_atomic_stripes[s0].lock, 0u, memory_order_release);
+    atomic_store_explicit(&table[s0].lock, 0u, memory_order_release);
 }
 
 void aspf_mem_release_held_atomic_stripes(void) {
@@ -341,6 +381,10 @@ void aspf_mem_release_held_atomic_stripes(void) {
     atomic_signal_fence(memory_order_acquire);
     if (__builtin_expect(n == 0u, 1)) {
         return;
+    }
+    struct aspf_atomic_stripe *table = g_held_stripes.table;
+    if (table == NULL) {
+        table = g_atomic_stripes;
     }
     if (n > 2u) {
         n = 2u;
@@ -350,8 +394,147 @@ void aspf_mem_release_held_atomic_stripes(void) {
         uint32_t idx = g_held_stripes.indices[n] & (ASPF_STRIPE_COUNT - 1u);
         g_held_stripes.count = n;
         atomic_signal_fence(memory_order_release);
-        atomic_store_explicit(&g_atomic_stripes[idx].lock, 0u, memory_order_release);
+        atomic_store_explicit(&table[idx].lock, 0u, memory_order_release);
     }
+    g_held_stripes.table = NULL;
+}
+
+// ---------------------------------------------------------------------------
+// 2b. Process-global 4 KiB subpage flag and concurrency primitives
+// ---------------------------------------------------------------------------
+#define ASPF_HPAGE_MASK (~(uint64_t)0x3FFFull)
+#define ASPF_HPAGE_SHIFT 14u
+#define ASPF_RECENT_HPAGE_SLOTS 16u
+#define ASPF_HPAGE_LOCK_SLOTS 64u
+
+static _Atomic uint32_t g_subpage_flag = 0u;
+static _Atomic uint64_t g_recent_prot_hpages[ASPF_RECENT_HPAGE_SLOTS];
+static _Atomic uint64_t g_frozen_atomic_hpages[2];
+static _Atomic uint64_t g_recent_frozen_hpages[ASPF_RECENT_HPAGE_SLOTS];
+static _Atomic uint64_t g_atomic_freeze_epoch = 0u;
+
+#define ASPF_MUTEX_INIT_1  PTHREAD_MUTEX_INITIALIZER
+#define ASPF_MUTEX_INIT_4  ASPF_MUTEX_INIT_1, ASPF_MUTEX_INIT_1, ASPF_MUTEX_INIT_1, ASPF_MUTEX_INIT_1
+#define ASPF_MUTEX_INIT_16 ASPF_MUTEX_INIT_4, ASPF_MUTEX_INIT_4, ASPF_MUTEX_INIT_4, ASPF_MUTEX_INIT_4
+#define ASPF_MUTEX_INIT_64 ASPF_MUTEX_INIT_16, ASPF_MUTEX_INIT_16, ASPF_MUTEX_INIT_16, ASPF_MUTEX_INIT_16
+static pthread_mutex_t g_hpage_locks[ASPF_HPAGE_LOCK_SLOTS] = { ASPF_MUTEX_INIT_64 };
+#undef ASPF_MUTEX_INIT_64
+#undef ASPF_MUTEX_INIT_16
+#undef ASPF_MUTEX_INIT_4
+#undef ASPF_MUTEX_INIT_1
+
+static pthread_rwlock_t g_subpage_atomic_lock = PTHREAD_RWLOCK_INITIALIZER;
+
+void aspf_mem_set_subpage_flag(uint32_t val) {
+    atomic_store_explicit(&g_subpage_flag, (val != 0u) ? 1u : 0u, memory_order_release);
+}
+
+uint32_t aspf_mem_has_subpage_flag(void) {
+    return atomic_load_explicit(&g_subpage_flag, memory_order_acquire);
+}
+
+uint64_t aspf_mem_subpage_flag_ptr(void) {
+    return (uint64_t)(uintptr_t)&g_subpage_flag;
+}
+
+void aspf_mem_note_hpage_prot_change(uint64_t hp) {
+    uint64_t aligned = hp & ASPF_HPAGE_MASK;
+    if (aligned == 0u) {
+        return;
+    }
+    uint32_t slot = (uint32_t)((aligned >> ASPF_HPAGE_SHIFT) & (ASPF_RECENT_HPAGE_SLOTS - 1u));
+    atomic_store_explicit(&g_recent_prot_hpages[slot], aligned, memory_order_release);
+}
+
+uint32_t aspf_mem_was_hpage_recently_protected(uint64_t hp) {
+    uint64_t aligned = hp & ASPF_HPAGE_MASK;
+    if (aligned == 0u) {
+        return 0u;
+    }
+    uint32_t slot = (uint32_t)((aligned >> ASPF_HPAGE_SHIFT) & (ASPF_RECENT_HPAGE_SLOTS - 1u));
+    return (atomic_load_explicit(&g_recent_prot_hpages[slot], memory_order_acquire) == aligned) ? 1u : 0u;
+}
+
+void aspf_mem_hpage_lock(uint64_t hp) {
+    uint32_t slot = (uint32_t)(((hp & ASPF_HPAGE_MASK) >> ASPF_HPAGE_SHIFT) & (ASPF_HPAGE_LOCK_SLOTS - 1u));
+    (void)pthread_mutex_lock(&g_hpage_locks[slot]);
+}
+
+void aspf_mem_hpage_unlock(uint64_t hp) {
+    uint32_t slot = (uint32_t)(((hp & ASPF_HPAGE_MASK) >> ASPF_HPAGE_SHIFT) & (ASPF_HPAGE_LOCK_SLOTS - 1u));
+    (void)pthread_mutex_unlock(&g_hpage_locks[slot]);
+}
+
+void aspf_mem_subpage_atomic_rdlock(void) {
+    (void)pthread_rwlock_rdlock(&g_subpage_atomic_lock);
+}
+
+void aspf_mem_subpage_atomic_wrlock(void) {
+    (void)pthread_rwlock_wrlock(&g_subpage_atomic_lock);
+}
+
+void aspf_mem_subpage_atomic_unlock(void) {
+    (void)pthread_rwlock_unlock(&g_subpage_atomic_lock);
+}
+
+void aspf_mem_note_frozen_atomic_hpage(uint64_t hp) {
+    uint64_t aligned = hp & ASPF_HPAGE_MASK;
+    if (aligned == 0u) {
+        return;
+    }
+    uint32_t slot = (uint32_t)((aligned >> ASPF_HPAGE_SHIFT) & (ASPF_RECENT_HPAGE_SLOTS - 1u));
+    atomic_store_explicit(&g_recent_frozen_hpages[slot], aligned, memory_order_release);
+}
+
+uint32_t aspf_mem_was_hpage_recently_frozen(uint64_t hp) {
+    uint64_t aligned = hp & ASPF_HPAGE_MASK;
+    if (aligned == 0u) {
+        return 0u;
+    }
+    uint32_t slot = (uint32_t)((aligned >> ASPF_HPAGE_SHIFT) & (ASPF_RECENT_HPAGE_SLOTS - 1u));
+    return (atomic_load_explicit(&g_recent_frozen_hpages[slot], memory_order_acquire) == aligned) ? 1u : 0u;
+}
+
+void aspf_mem_set_frozen_atomic_hpages(uint64_t hp0, uint64_t hp1) {
+    uint64_t a0 = hp0 & ASPF_HPAGE_MASK;
+    uint64_t a1 = hp1 & ASPF_HPAGE_MASK;
+    atomic_store_explicit(&g_frozen_atomic_hpages[0], a0, memory_order_release);
+    atomic_store_explicit(&g_frozen_atomic_hpages[1], a1, memory_order_release);
+    if (a0 != 0u) {
+        aspf_mem_note_frozen_atomic_hpage(a0);
+    }
+    if (a1 != 0u) {
+        aspf_mem_note_frozen_atomic_hpage(a1);
+    }
+}
+
+uint64_t aspf_mem_get_frozen_atomic_hpage(uint32_t slot) {
+    if (slot >= 2u) {
+        return 0u;
+    }
+    return atomic_load_explicit(&g_frozen_atomic_hpages[slot], memory_order_acquire);
+}
+
+uint32_t aspf_mem_is_hpage_frozen_atomic(uint64_t hp) {
+    uint64_t aligned = hp & ASPF_HPAGE_MASK;
+    if (aligned == 0u) {
+        return 0u;
+    }
+    if (atomic_load_explicit(&g_frozen_atomic_hpages[0], memory_order_acquire) == aligned) {
+        return 1u;
+    }
+    if (atomic_load_explicit(&g_frozen_atomic_hpages[1], memory_order_acquire) == aligned) {
+        return 1u;
+    }
+    return 0u;
+}
+
+uint64_t aspf_mem_atomic_freeze_epoch(void) {
+    return atomic_load_explicit(&g_atomic_freeze_epoch, memory_order_acquire);
+}
+
+uint64_t aspf_mem_bump_atomic_freeze_epoch(void) {
+    return atomic_fetch_add_explicit(&g_atomic_freeze_epoch, 1u, memory_order_acq_rel) + 1u;
 }
 
 static inline memory_order aspf_rmw_order(uint32_t order) {

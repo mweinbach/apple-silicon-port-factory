@@ -1,0 +1,338 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace port_wave_abi
+
+priv shareable extern service WaveHostTestSyms {
+    @c_symbol("aspf_wave_test_host_cb")
+    fn test_cb() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> i32>
+}
+
+@c_fn("aspf_wave_test_host_cb")
+priv fn aspf_wave_test_host_cb(ctx: u64, op: u32, req_ptr: u64, rep_ptr: u64) -> i32 {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Some(req) = read_host_req(req_ptr) else { return WAVE_HOST_INVALID_ARG }
+        let rep = WaveHostRep.zero()
+        rep.tls3 = req.tls3
+        if op == WAVE_OP_PING_CAPS {
+            rep.r0 = ctx
+            rep.r1 = req.a0 + req.a1
+            rep.r2 = req.abi_ver.to_u64()
+            rep.tls3 = req.tls3 + 100u64
+            rep.win32_err = (rep.tls3 & 0xFFFF_FFFFu64).to_u32()
+            let _ = write_host_rep(rep_ptr, rep)
+            return WAVE_HOST_OK
+        }
+        if op == WAVE_OP_MEM_PROBE_SUBPAGE {
+            // `ctx` holds a page base whose first 4 KiB is accessible and second 4 KiB is denied.
+            let addr = req.a0
+            let len = req.a1
+            let ok = addr >= ctx && len <= 0x1000u64 && (addr - ctx) + len <= 0x1000u64
+            rep.r0 = if ok { 1u64 } else { 0u64 }
+            let _ = write_host_rep(rep_ptr, rep)
+            return WAVE_HOST_OK
+        }
+        if op == WAVE_OP_MEM_READ_SUBPAGE {
+            let addr = req.a0
+            let len = req.a1
+            if addr < ctx || len > 0x1000u64 || (addr - ctx) + len > 0x1000u64 {
+                let _ = write_host_rep(rep_ptr, rep)
+                return WAVE_HOST_ACCESS_DENIED
+            }
+            if req.out_ptr == 0u64 || req.out_cap.to_u64() < len {
+                let _ = write_host_rep(rep_ptr, rep)
+                return WAVE_HOST_BUFFER_TOO_SMALL
+            }
+            port_guest_mem.GuestMemSys.copy(req.out_ptr, addr, len)
+            rep.out_len = len.to_u32()
+            let _ = write_host_rep(rep_ptr, rep)
+            return WAVE_HOST_OK
+        }
+        if op == WAVE_OP_MEM_WRITE_SUBPAGE {
+            let addr = req.a0
+            let len = req.a1
+            if addr < ctx || len > 0x1000u64 || (addr - ctx) + len > 0x1000u64 {
+                let _ = write_host_rep(rep_ptr, rep)
+                return WAVE_HOST_ACCESS_DENIED
+            }
+            if req.in_ptr == 0u64 || req.in_len.to_u64() < len {
+                let _ = write_host_rep(rep_ptr, rep)
+                return WAVE_HOST_INVALID_ARG
+            }
+            port_guest_mem.GuestMemSys.copy(addr, req.in_ptr, len)
+            let _ = write_host_rep(rep_ptr, rep)
+            return WAVE_HOST_OK
+        }
+        WAVE_HOST_NOT_SUPPORTED
+    }
+}
+
+test "WaveHost v2 struct sizes constants and unaligned wire round-trips" {
+    assert WAVE_ABI_VERSION == 2u32
+    assert WAVE_STATUS_EXIT_THREAD == 6u32
+    assert WAVE_STATUS_FAIL_FAST == 7u32
+    assert WAVE_HOST_OK == 0i32
+    assert WAVE_HOST_INVALID_ARG == -1i32
+    assert WAVE_HOST_BUFFER_TOO_SMALL == -2i32
+    assert WAVE_HOST_NOT_FOUND == -3i32
+    assert WAVE_HOST_ACCESS_DENIED == -4i32
+    assert WAVE_HOST_BUSY_REENTRANT == -5i32
+    assert WAVE_HOST_NOT_SUPPORTED == -6i32
+    assert WAVE_HOST_UNAVAILABLE == -38i32
+    assert WAVE_HOST_TRAP == -99i32
+
+    assert WAVE_CALL_REQ_SIZE == 160u64
+    assert WAVE_CALL_REPLY_SIZE == 120u64
+    assert WAVE_HOST_REQ_SIZE == 224u64
+    assert WAVE_HOST_REP_SIZE == 96u64
+    assert std.mem.size_of<WaveCallReq>() == 160u64
+    assert std.mem.size_of<WaveCallReply>() == 120u64
+    assert std.mem.size_of<WaveHostReq>() == 224u64
+    assert std.mem.size_of<WaveHostRep>() == 96u64
+
+    assert WAVE_OP_COUNT == 184u32
+    assert WAVE_OP_CATEGORY_COUNT == 24u32
+    assert WAVE_OP_PING_CAPS == 0x0001u32
+    assert WAVE_OP_MEM_PROBE_SUBPAGE == 0x0101u32
+    assert WAVE_OP_MEM_READ_SUBPAGE == 0x0102u32
+    assert WAVE_OP_MEM_WRITE_SUBPAGE == 0x0103u32
+    assert WAVE_OP_DISPATCH_DLL_EXPORT != 0u32
+    assert WAVE_OP_CALL_GUEST != 0u32
+    assert WAVE_OP_SHARD_PEER_CALL != 0u32
+
+    assert WaveCallReply.exit_thread(7u32).status == WAVE_STATUS_EXIT_THREAD
+    assert WaveCallReply.exit_thread(7u32).exit_code == 7u32
+    assert WaveCallReply.fail_fast(9u32).status == WAVE_STATUS_FAIL_FAST
+
+    provide { port_guest_mem.GuestMemSys } {
+        let ps = port_guest_mem.page_size()
+        let page = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, ps)).is_ok() }
+
+        let creq = WaveCallReq { host_ctx: 0xCAFE_BABEu64, flags: 3u32, abi_ver: 2u32 }
+        assert write_call_req(page + 1u64, creq)
+        assert read_call_req(page + 1u64) == .Some(creq)
+        assert port_guest_mem.GuestMemSys.rd_u64(page + 1u64 + 0x90u64) == 0xCAFE_BABEu64
+        assert port_guest_mem.GuestMemSys.rd_u32(page + 1u64 + 0x98u64) == 3u32
+        assert port_guest_mem.GuestMemSys.rd_u32(page + 1u64 + 0x9Cu64) == 2u32
+
+        let hreq = WaveHostReq {
+            abi_ver: 2u16
+            flags: 5u16
+            op: WAVE_OP_CALL_GUEST
+            in_len: 16u32
+            out_cap: 32u32
+            in_ptr: 0x1111u64
+            out_ptr: 0x2222u64
+            a0: 10u64
+            a7: 77u64
+            x0_lo: 0xAAu64
+            x3_hi: 0xBBu64
+            tls0: 1u64
+            tls3: 87u64
+            nargs: 6u32
+            xmm_mask: 0xFu32
+            args_ptr: 0x3333u64
+            subop: 0x4444u64
+            reserved: 0x5555u64
+        }
+        assert !write_host_req(0u64, hreq)
+        assert read_host_req(0u64).is_none()
+        assert write_host_req(page + 0x103u64, hreq)
+        assert read_host_req(page + 0x103u64) == .Some(hreq)
+        assert port_guest_mem.GuestMemSys.rd_u64(page + 0x103u64 + 0xD8u64) == 0x5555u64
+
+        let hrep = WaveHostRep {
+            r0: 1u64
+            r3: 4u64
+            xmm0_lo: 5u64
+            xmm0_hi: 6u64
+            tls0: 7u64
+            tls3: 88u64
+            out_len: 12u32
+            win32_err: 5u32
+            ntstatus: -1i32
+            status_flags: 2u32
+        }
+        assert !write_host_rep(0u64, hrep)
+        assert read_host_rep(0u64).is_none()
+        assert write_host_rep(page + 0x305u64, hrep)
+        assert read_host_rep(page + 0x305u64) == .Some(hrep)
+        assert port_guest_mem.GuestMemSys.rd_u32(page + 0x305u64 + 0x5Cu64) == 2u32
+    }
+}
+
+test "WaveHost callback dispatch depth nesting TLS3 sync subpage flag and WaveGuestIo" {
+    provide { port_guest_mem.GuestMemSys, WaveHostSys, WaveHostTestSyms, WaveGuestIo } {
+        // Depth nesting: `depth_enter` true iff 0->1, `depth_leave` true iff 1->0.
+        assert !depth_enter(64u32)
+        assert !depth_leave(64u32)
+        assert !depth_leave(3u32)
+        assert depth_enter(3u32)
+        assert !depth_enter(3u32)
+        assert !depth_leave(3u32)
+        assert depth_leave(3u32)
+        assert !depth_leave(3u32)
+
+        // Subpage flag pointer indirection (acquire load).
+        defer host_set_subpage_flag_ptr(0u64)
+        let fptr = port_guest_mem.subpage_flag_ptr()
+        let prev_flag = port_guest_mem.has_subpage_flag()
+        defer port_guest_mem.set_subpage_flag(prev_flag)
+        host_set_subpage_flag_ptr(0u64)
+        assert !host_has_subpage_flag()
+        host_set_subpage_flag_ptr(fptr + 1u64) // unaligned ignored
+        assert !host_has_subpage_flag()
+        port_guest_mem.set_subpage_flag(false)
+        host_set_subpage_flag_ptr(fptr)
+        assert !host_has_subpage_flag()
+        port_guest_mem.set_subpage_flag(true)
+        assert host_has_subpage_flag()
+
+        // Null callback returns -38 (WAVE_HOST_UNAVAILABLE) without clobbering TLS3.
+        let prev_tls3 = port_guest_mem.GuestMemSys.tls_get(win32_rt_base.TLS_SLOT_LAST_ERROR)
+        defer port_guest_mem.GuestMemSys.tls_set(win32_rt_base.TLS_SLOT_LAST_ERROR, prev_tls3)
+        port_guest_mem.GuestMemSys.tls_set(win32_rt_base.TLS_SLOT_LAST_ERROR, 55u64)
+        host_set_cb(0u64)
+        defer host_set_cb(0u64)
+        let req0 = WaveHostReq.for_op(WAVE_OP_PING_CAPS)
+        let rep0 = WaveHostRep.zero()
+        assert host_call(mut req0, mut rep0) == WAVE_HOST_UNAVAILABLE
+        assert port_guest_mem.GuestMemSys.tls_get(win32_rt_base.TLS_SLOT_LAST_ERROR) == 55u64
+
+        // Install callback via u64 round-trip from CFn, verify ctx swap and TLS3 sync.
+        let cb_u64 = host_cfn_to_u64(.Some(WaveHostTestSyms.test_cb()))
+        assert cb_u64 != 0u64
+        host_set_cb(cb_u64)
+        let prev_ctx = host_swap_ctx(0x1234_5678u64)
+        defer { let _ = host_swap_ctx(prev_ctx) }
+        let req1 = WaveHostReq { op: WAVE_OP_PING_CAPS, a0: 19u64, a1: 23u64 }
+        let rep1 = WaveHostRep.zero()
+        assert host_call(mut req1, mut rep1) == WAVE_HOST_OK
+        assert rep1.r0 == 0x1234_5678u64
+        assert rep1.r1 == 42u64
+        assert rep1.r2 == WAVE_ABI_VERSION.to_u64()
+        assert port_guest_mem.GuestMemSys.tls_get(win32_rt_base.TLS_SLOT_LAST_ERROR) == 155u64
+
+        // `WaveGuestIo`: flag == 0 uses direct fast path; flag == 1 routes to callback.
+        let ps = port_guest_mem.page_size()
+        let page = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, ps)).is_ok() }
+        let _ = host_swap_ctx(page)
+        let msg: [u8] = ['h', 'e', 'l', 'l', 'o', 0u8]
+        port_guest_mem.set_subpage_flag(false)
+        assert win32_rt_base.GuestIo.write_from(page + 0x10u64, msg)
+        assert win32_rt_base.GuestIo.probe(page + 0x1000u64, 4u64, false) // direct sees second 4 KiB
+        port_guest_mem.set_subpage_flag(true)
+        assert win32_rt_base.GuestIo.probe(page + 0x10u64, 6u64, true)
+        assert !win32_rt_base.GuestIo.probe(page + 0x1000u64, 4u64, false) // callback denies second 4 KiB
+        let out: [u8; 6] = [0u8; 6]
+        assert win32_rt_base.GuestIo.read_into(page + 0x10u64, mut out)
+        assert out == ['h', 'e', 'l', 'l', 'o', 0u8]
+        let tag: [u8] = ['A', 'B', 'C', 0u8]
+        assert win32_rt_base.GuestIo.write_from(page + 0xFFCu64, tag)
+        assert win32_rt_base.GuestIo.read_cstr_z(page + 0xFFCu64, 1u64, 64u64) == .Some(['A', 'B', 'C'])
+        assert !win32_rt_base.GuestIo.write_from(page + 0xFFEu64, tag) // straddles into denied 4 KiB
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct PkgA {
+    pub v: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct PkgB {
+    pub v: u64
+}
+
+test "ShardPkgTable distinguishes re-entrancy sibling slots and cross-thread contention" {
+    provide { port_guest_mem.GuestMemSys, std.tasks.PoolTasks } {
+        let tbl = ShardPkgTable.new(2u64)
+        assert tbl.install<PkgA>(0u64, PkgA { v: 10u64 })
+        assert tbl.install<PkgB>(1u64, PkgB { v: 20u64 })
+        let h = shared_table_create(move tbl)
+        assert h != 0u64
+        let .Some(sh) = shared_table_clone(h) else { assert false; return }
+
+        // Same-thread re-entrancy on slot 0 returns `.Reentrant`, while sibling slot 1 succeeds.
+        sh.with { t =>
+            match t.try_claim<PkgA>(0u64) {
+                .Claimed { lease: l0, value: a } => {
+                    assert a.v == 10u64
+                    assert t.owner_tid(0u64) != 0u64
+                    match t.claim<PkgA>(0u64, 10_000_000u64) {
+                        .Reentrant => {}
+                        .Claimed { lease: lx, value: vx } => {
+                            t.release<PkgA>(0u64, move lx, move vx)
+                            assert false
+                        }
+                        .Invalid | .Contended => assert false
+                    }
+                    match t.try_claim<PkgB>(1u64) {
+                        .Claimed { lease: l1, value: b } => {
+                            b.v += 5u64
+                            t.release<PkgB>(1u64, move l1, move b)
+                        }
+                        .Invalid | .Reentrant | .Contended => assert false
+                    }
+                    a.v += 1u64
+                    t.release<PkgA>(0u64, move l0, move a)
+                }
+                .Invalid | .Reentrant | .Contended => assert false
+            }
+        }
+
+        // Cross-thread contention: worker holds slot 0 briefly; main thread sees `.Contended`.
+        let ch_held = std.sync.Channel.new<u8>(1u64)
+        let ch_go = std.sync.Channel.new<u8>(1u64)
+        scope {
+            let task = fork {
+                let sh_worker = sh.share()
+                sh_worker.with { t =>
+                    match t.try_claim<PkgA>(0u64) {
+                        .Claimed { lease, value: a } => {
+                            let _ = ch_held.try_send(1u8)
+                            let _ = try ch_go.recv()
+                            a.v += 31u64
+                            t.release<PkgA>(0u64, move lease, move a)
+                        }
+                        .Invalid | .Reentrant | .Contended => assert false
+                    }
+                }
+                shared_table_release(move sh_worker)
+            }
+            let _ = try ch_held.recv()
+            sh.with { t =>
+                // Non-blocking try_claim from another OS thread sees `.Contended`, NOT `.Reentrant`.
+                match t.try_claim<PkgA>(0u64) {
+                    .Contended => {}
+                    .Claimed { lease, value } => {
+                        t.release<PkgA>(0u64, move lease, move value)
+                        assert false
+                    }
+                    .Invalid | .Reentrant => assert false
+                }
+            }
+            let _ = ch_go.try_send(1u8)
+            std.tasks.Task.join_ok(move task)
+        }
+        std.sync.Channel.release(move ch_go)
+        std.sync.Channel.release(move ch_held)
+
+        sh.with { t =>
+            let .Some(final_a) = t.take<PkgA>(0u64) else { assert false; return }
+            let .Some(final_b) = t.take<PkgB>(1u64) else { assert false; return }
+            assert final_a.v == 42u64
+            assert final_b.v == 25u64
+        }
+        shared_table_release(move sh)
+        let .Some(root) = shared_table_destroy(h) else { assert false; return }
+        shared_table_release(move root)
+        match shared_table_clone(h) {
+            .Some(extra) => {
+                shared_table_release(move extra)
+                assert false
+            }
+            .None => {}
+        }
+    }
+}

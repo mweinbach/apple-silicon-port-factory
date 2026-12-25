@@ -1251,8 +1251,10 @@ test "sig_register_probe_range validates dedupes handles PAC and caps at 16" {
             assert sig_register_probe_range(pb.begin, pb.end)
             assert sig_register_probe_range(pb.begin | 0x1234_0000_0000_0000u64, pb.end)
 
-            // Fill all 16 extra slots and verify dedup + lookup + fixup.
+            // Fill all 64 extra slots and verify dedup + lookup + fixup.
+            assert EXTRA_PROBE_RANGES == 64u32
             let base: u64 = 0x0000_3333_0000_1000u64
+            let overflow_lo = base + EXTRA_PROBE_RANGES.to_u64() * 0x1000u64
             assert !sig_is_probe_pc(base + 4u64)
             for i in 0u64..EXTRA_PROBE_RANGES.to_u64() {
                 let lo = base + i * 0x1000u64
@@ -1263,10 +1265,10 @@ test "sig_register_probe_range validates dedupes handles PAC and caps at 16" {
                 assert sig_is_probe_pc((lo + 0xFCu64) | 0xBEEF_0000_0000_0000u64)
                 assert !sig_is_probe_pc(hi)
             }
-            // 17th distinct range fails, while exact dupes still succeed.
-            assert !sig_register_probe_range(base + 0x2_0000u64, base + 0x2_0100u64)
+            // 65th distinct range fails, while exact dupes still succeed.
+            assert !sig_register_probe_range(overflow_lo, overflow_lo + 0x100u64)
             assert sig_register_probe_range(base, base + 0x100u64)
-            assert !sig_is_probe_pc(base + 0x2_0004u64)
+            assert !sig_is_probe_pc(overflow_lo + 4u64)
 
             // `sig_probe_fixup` rewrites x0 = 1 and pc = lr for extra ranges (with PAC bits).
             let ps = page_size()
@@ -1282,10 +1284,99 @@ test "sig_register_probe_range validates dedupes handles PAC and caps at 16" {
 
             // Non-probe PC is left untouched.
             GuestMemSys.wr_u64(page + 0u64, 77u64)
-            GuestMemSys.wr_u64(page + 32u64 * 8u64, base + 0x2_0004u64)
+            GuestMemSys.wr_u64(page + 32u64 * 8u64, overflow_lo + 4u64)
             assert !sig_probe_fixup(regs_ptr)
             assert GuestMemSys.rd_u64(page + 0u64) == 77u64
-            assert GuestMemSys.rd_u64(page + 32u64 * 8u64) == base + 0x2_0004u64
+            assert GuestMemSys.rd_u64(page + 32u64 * 8u64) == overflow_lo + 4u64
         }
+    }
+}
+
+test "subpage flag atomic stripes sharing and hpage concurrency primitives" {
+    provide { GuestMemSys } {
+        // Subpage flag & exported `_Atomic uint32_t` pointer.
+        let prev_flag = has_subpage_flag()
+        defer set_subpage_flag(prev_flag)
+        let fptr = subpage_flag_ptr()
+        assert fptr != 0u64 && (fptr & 3u64) == 0u64
+        set_subpage_flag(false)
+        assert !has_subpage_flag()
+        assert atomic_load_u32(fptr, .Acquire)? == 0u32
+        GuestMemSys.set_subpage_flag(42u32)
+        assert has_subpage_flag()
+        assert GuestMemSys.has_subpage_flag() == 1u32
+        assert atomic_load_u32(fptr, .Acquire)? == 1u32
+        set_subpage_flag(false)
+        assert !has_subpage_flag()
+
+        // Shared `g_atomic_stripes` pointer redirection.
+        let orig_stripes = atomic_stripes_ptr()
+        assert orig_stripes != 0u64 && (orig_stripes & 127u64) == 0u64
+        // Misaligned pointer is ignored.
+        set_atomic_stripes_ptr(orig_stripes + 4u64)
+        assert atomic_stripes_ptr() == orig_stripes
+        // Redirect to a zeroed 16 KiB host page (64 * 128 = 8192 bytes) and run misaligned atomics.
+        let ps = page_size()
+        let ext_len = if ps >= 16384u64 { ps } else { 16384u64 }
+        let ext_stripes = vm_alloc(0u64, ext_len, PROT_RW, false)?
+        defer { let _ = (try vm_free(ext_stripes, ext_len)).is_ok() }
+        // Register restore defer after `vm_free` so LIFO restores before unmapping `ext_stripes`.
+        defer set_atomic_stripes_ptr(orig_stripes)
+        let data_page = vm_alloc(0u64, ext_len, PROT_RW, false)?
+        defer { let _ = (try vm_free(data_page, ext_len)).is_ok() }
+        set_atomic_stripes_ptr(ext_stripes)
+        assert atomic_stripes_ptr() == ext_stripes
+        let unaligned = data_page + 61u64 // spans 64-byte stripe boundary
+        atomic_store_u64(unaligned, 100u64, .SeqCst)?
+        assert atomic_fetch_add_u64(unaligned, 23u64, .SeqCst)? == 100u64
+        assert atomic_load_u64(unaligned, .SeqCst)? == 123u64
+        let cas = atomic_cas_u128(unaligned, U128.new(123u64, 0u64), U128.new(456u64, 789u64))?
+        assert cas.exchanged
+        // Zero restores local default table.
+        set_atomic_stripes_ptr(0u64)
+        assert atomic_stripes_ptr() == orig_stripes
+
+        // `RECENT_PROT_HPAGES` 16-entry ring indexed by `(hp >> 14) & 15`.
+        assert !was_hpage_recently_protected(0u64)
+        note_hpage_prot_change(0u64)
+        assert !was_hpage_recently_protected(0u64)
+        let hp_a: u64 = 0x0000_5555_1000_0000u64
+        let hp_b: u64 = hp_a + 16u64 * 0x4000u64 // same ring slot as hp_a
+        note_hpage_prot_change(hp_a + 0x1234u64)
+        assert was_hpage_recently_protected(hp_a)
+        assert was_hpage_recently_protected(hp_a + 0x3FFFu64)
+        note_hpage_prot_change(hp_b)
+        assert was_hpage_recently_protected(hp_b)
+        assert !was_hpage_recently_protected(hp_a)
+
+        // Striped host-page mutexes and subpage-atomic rwlock.
+        hpage_lock(hp_a)
+        hpage_unlock(hp_a)
+        subpage_atomic_rdlock()
+        subpage_atomic_unlock()
+        subpage_atomic_wrlock()
+        subpage_atomic_unlock()
+
+        // Frozen atomic host-page slots, recent-frozen ring, and epoch.
+        defer set_frozen_atomic_hpages(0u64, 0u64)
+        let hp_f0: u64 = 0x0000_5555_2000_0000u64
+        let hp_f1: u64 = 0x0000_5555_2000_4000u64
+        assert !is_hpage_frozen_atomic(0u64)
+        assert get_frozen_atomic_hpage(2u32) == 0u64
+        let ep0 = atomic_freeze_epoch()
+        set_frozen_atomic_hpages(hp_f0 + 0x80u64, hp_f1 + 0x40u64)
+        let ep1 = bump_atomic_freeze_epoch()
+        assert ep1 == ep0 + 1u64
+        assert atomic_freeze_epoch() == ep1
+        assert get_frozen_atomic_hpage(0u32) == hp_f0
+        assert get_frozen_atomic_hpage(1u32) == hp_f1
+        assert is_hpage_frozen_atomic(hp_f0 + 0xFFF)
+        assert is_hpage_frozen_atomic(hp_f1)
+        assert was_hpage_recently_frozen(hp_f0)
+        assert was_hpage_recently_frozen(hp_f1)
+        set_frozen_atomic_hpages(0u64, 0u64)
+        assert !is_hpage_frozen_atomic(hp_f0)
+        assert !is_hpage_frozen_atomic(hp_f1)
+        assert was_hpage_recently_frozen(hp_f0)
     }
 }

@@ -216,6 +216,11 @@ pub struct VmTable {
     priv peak_committed_bytes: u64
     /// When `true` (default), use restrictive subpage protection aggregation for host `mprotect`.
     pub restrictive_subpage: bool = true
+    /// Number of host OS pages containing a `PAGE_NOACCESS` / `PAGE_GUARD` subpage or
+    /// (when `restrictive_subpage` is `true`) mixed writable + non-writable committed subpages.
+    pub restricted_hpage_count: u64 = 0u64
+    /// Number of live `MEM_WRITE_WATCH` allocations.
+    pub write_watch_alloc_count: u64 = 0u64
     /// Queued guest code-invalidation `(base, size)` ranges (`(0, 0)` = full flush).
     pub pending_code_invalidations: Vec<(u64, u64)>
 }
@@ -307,6 +312,9 @@ pub fn VmTable.destroy(mut t: VmTable) needs { port_guest_mem.GuestMemSys } {
     t.allocs.clear()
     t.pending_code_invalidations.clear()
     t.committed_bytes = 0
+    t.restricted_hpage_count = 0u64
+    t.write_watch_alloc_count = 0u64
+    sync_subpage_flag(t)
 }
 
 /// Register an externally mapped `MEM_MAPPED` view so `NtQueryVirtualMemory` reports
@@ -318,6 +326,20 @@ pub fn VmTable.register_mapped(
     host_len: u64,
     alloc_protect: u32,
     protect: u32,
+) -> bool {
+    t.register_mapped_with_path(base, size, host_len, alloc_protect, protect, "")
+}
+
+/// Register an externally mapped `MEM_MAPPED` view with an optional NT device path
+/// (returned by `NtQueryVirtualMemory(MemoryMappedFilenameInformation)`).
+pub fn VmTable.register_mapped_with_path(
+    mut t: VmTable,
+    base: u64,
+    size: u64,
+    host_len: u64,
+    alloc_protect: u32,
+    protect: u32,
+    nt_path: str,
 ) -> bool {
     if base == 0 || size == 0 || host_len == 0 {
         return false
@@ -335,6 +357,7 @@ pub fn VmTable.register_mapped(
         alloc_protect
         mem_type: MEM_MAPPED
         extents: [VmExtent { offset: 0, len: size, state: MEM_COMMIT, protect }]
+        nt_path: nt_path.clone()
     })
     true
 }
@@ -959,6 +982,7 @@ pub fn nt_allocate_virtual_memory(
         let newly_committed: Vec<(u64, u64)> = Vec.new()
         let added_bytes: u64 = 0
         let had_recommit_exec = false
+        let had_na_or_guard_change = is_noaccess_or_guard_prot(protect)
         let new_is_exec = is_exec_protect(protect)
         for e in alloc.extents {
             let e_end = e.offset + e.len
@@ -969,8 +993,13 @@ pub fn nt_allocate_virtual_memory(
                 let ov_e = std.num.min(e_end, rel_end)
                 newly_committed.push((ov_s, ov_e - ov_s))
                 added_bytes += ov_e - ov_s
-            } else if is_exec_protect(e.protect) || new_is_exec {
-                had_recommit_exec = true
+            } else {
+                if is_exec_protect(e.protect) || new_is_exec {
+                    had_recommit_exec = true
+                }
+                if is_noaccess_or_guard_prot(e.protect) {
+                    had_na_or_guard_change = true
+                }
             }
         }
         let new_extents = set_extent_range(alloc.extents, rel_start, rel_end, MEM_COMMIT, protect)
@@ -978,6 +1007,8 @@ pub fn nt_allocate_virtual_memory(
         let restrictive = state.vm.restrictive_subpage
         let alloc_base = alloc.base
         let alloc_size = alloc.size
+        let old_restricted = count_alloc_restricted_hpages(alloc.extents, alloc_size, hp, restrictive)
+        let new_restricted = count_alloc_restricted_hpages(new_extents, alloc_size, hp, restrictive)
         if (ptr_overlaps_range(base_addr_va, 8, alloc_base, alloc_size)
                 && !out_ptr_logically_writable(new_extents, alloc_base, alloc_size, base_addr_va, 8))
             || (ptr_overlaps_range(region_size_va, 8, alloc_base, alloc_size)
@@ -1021,6 +1052,10 @@ pub fn nt_allocate_virtual_memory(
         )
         alloc.extents = move new_extents
         let _ = try { state.vm.allocs.replace(idx, move alloc)? } catch { NotFound => empty_vm_alloc() }
+        apply_restricted_delta(mut state.vm, old_restricted, new_restricted)
+        if had_na_or_guard_change {
+            note_hpage_prot_change_range(start, span, hp)
+        }
         add_committed(mut state.vm, added_bytes)
         if had_recommit_exec {
             state.vm.record_code_invalidation(start, span)
@@ -1102,6 +1137,21 @@ pub fn nt_allocate_virtual_memory(
         dirty_pages: Set.new()
     }
     insert_alloc_sorted(mut state.vm, move alloc)
+    let added_restricted: u64 = if want_commit && is_noaccess_or_guard_prot(protect) {
+        (align_up64(logical_size, hp) ?? logical_size) / hp
+    } else {
+        0u64
+    }
+    if want_write_watch {
+        state.vm.write_watch_alloc_count = std.u64.saturating_add(state.vm.write_watch_alloc_count, 1u64)
+    }
+    if added_restricted > 0u64 {
+        state.vm.restricted_hpage_count = std.u64.saturating_add(state.vm.restricted_hpage_count, added_restricted)
+        note_hpage_prot_change_range(chosen_base, logical_size, hp)
+    }
+    if want_write_watch || added_restricted > 0u64 {
+        sync_subpage_flag(state.vm)
+    }
     if want_commit {
         add_committed(mut state.vm, logical_size)
     }
@@ -1144,6 +1194,11 @@ pub fn nt_free_virtual_memory(
         let base = state.vm.allocs[idx].base
         let size = state.vm.allocs[idx].size
         let host_len = state.vm.allocs[idx].host_len
+        let was_write_watch = state.vm.allocs[idx].is_write_watch
+        let hp = state.vm.host_page_size
+        let old_restricted = count_alloc_restricted_hpages(
+            state.vm.allocs[idx].extents, size, hp, state.vm.restrictive_subpage,
+        )
         if ptr_overlaps_range(base_addr_va, 8, base, host_len) || ptr_overlaps_range(region_size_va, 8, base, host_len) {
             return STATUS_ACCESS_VIOLATION
         }
@@ -1164,6 +1219,16 @@ pub fn nt_free_virtual_memory(
             state.vm.allocs.remove(idx)?
         } catch {
             NotFound => empty_vm_alloc()
+        }
+        if was_write_watch && state.vm.write_watch_alloc_count > 0u64 {
+            state.vm.write_watch_alloc_count -= 1u64
+        }
+        if old_restricted > 0u64 {
+            note_hpage_prot_change_range(base, size, hp)
+        }
+        apply_restricted_delta(mut state.vm, old_restricted, 0u64)
+        if was_write_watch && old_restricted == 0u64 {
+            sync_subpage_flag(state.vm)
         }
         sub_committed(mut state.vm, committed_in_alloc)
         if had_exec {
@@ -1215,6 +1280,7 @@ pub fn nt_free_virtual_memory(
         let to_zero: Vec<(u64, u64)> = Vec.new()
         let removed_bytes: u64 = 0
         let had_exec = false
+        let had_na_or_guard = false
         for e in alloc.extents {
             let e_end = e.offset + e.len
             if e_end <= rel_start { continue }
@@ -1227,11 +1293,16 @@ pub fn nt_free_virtual_memory(
                 if is_exec_protect(e.protect) {
                     had_exec = true
                 }
+                if is_noaccess_or_guard_prot(e.protect) {
+                    had_na_or_guard = true
+                }
             }
         }
         let new_extents = set_extent_range(alloc.extents, rel_start, rel_end, MEM_RESERVE, 0u32)
         let hp = state.vm.host_page_size
         let restrictive = state.vm.restrictive_subpage
+        let old_restricted = count_alloc_restricted_hpages(alloc.extents, alloc.size, hp, restrictive)
+        let new_restricted = count_alloc_restricted_hpages(new_extents, alloc.size, hp, restrictive)
         if !zero_subranges(alloc.base, hp, to_zero) {
             let _ = sync_host_prot(
                 alloc.base, alloc.size, alloc.extents, hp, rel_start, rel_end,
@@ -1266,6 +1337,10 @@ pub fn nt_free_virtual_memory(
             }
         }
         let _ = try { state.vm.allocs.replace(idx, move alloc)? } catch { NotFound => empty_vm_alloc() }
+        if had_na_or_guard {
+            note_hpage_prot_change_range(start, span, hp)
+        }
+        apply_restricted_delta(mut state.vm, old_restricted, new_restricted)
         sub_committed(mut state.vm, removed_bytes)
         if had_exec {
             state.vm.record_code_invalidation(start, span)
@@ -1324,6 +1399,7 @@ pub fn nt_protect_virtual_memory(
     }
     let first_old_prot: Option<u32> = .None
     let was_exec = false
+    let prev_na_or_guard = false
     for e in alloc.extents {
         let e_end = e.offset + e.len
         if e_end <= rel_start { continue }
@@ -1338,6 +1414,9 @@ pub fn nt_protect_virtual_memory(
         if is_exec_protect(e.protect) {
             was_exec = true
         }
+        if is_noaccess_or_guard_prot(e.protect) {
+            prev_na_or_guard = true
+        }
     }
     let .Some(old_prot) = first_old_prot else {
         let _ = try { state.vm.allocs.replace(idx, move alloc)? } catch { NotFound => empty_vm_alloc() }
@@ -1346,7 +1425,9 @@ pub fn nt_protect_virtual_memory(
     let new_extents = set_extent_range(alloc.extents, rel_start, rel_end, MEM_COMMIT, new_protect)
     // Reject output pointers that would become logically unwritable after the protection change.
     let new_host_p = effective_host_prot(new_protect)
-    if (new_host_p & port_guest_mem.PROT_WRITE) == 0 {
+    let new_is_writable = (new_host_p & port_guest_mem.PROT_WRITE) != 0
+    let new_na_or_guard = is_noaccess_or_guard_prot(new_protect)
+    if !new_is_writable {
         if ptr_overlaps_range(old_protect_va, 4, start, span)
             || ptr_overlaps_range(base_addr_va, 8, start, span)
             || ptr_overlaps_range(region_size_va, 8, start, span)
@@ -1359,7 +1440,17 @@ pub fn nt_protect_virtual_memory(
     let alloc_size = alloc.size
     let hp = state.vm.host_page_size
     let restrictive = state.vm.restrictive_subpage
-    if restrictive {
+    // On 16 KiB host pages, keep the enclosing host page `PROT_NONE` on a sub-host-page
+    // non-writable `MEM_IMAGE` transition while a sibling 4 KiB subpage remains
+    // `PAGE_NOACCESS` or `PAGE_GUARD` (even if `restrictive_subpage` is `false`).
+    let deferred_noaccess_sibling = alloc.mem_type == MEM_IMAGE
+        && hp > GUEST_PAGE_SIZE
+        && !new_is_writable
+        && !new_na_or_guard
+        && span < hp
+        && has_noaccess_or_guard_sibling(alloc.extents, alloc_size, rel_start, rel_end, hp)
+    let eff_restrictive = restrictive || deferred_noaccess_sibling
+    if eff_restrictive {
         if (ptr_overlaps_range(old_protect_va, 4, alloc_base, alloc_size)
                 && !out_ptr_logically_writable(new_extents, alloc_base, alloc_size, old_protect_va, 4))
             || (ptr_overlaps_range(base_addr_va, 8, alloc_base, alloc_size)
@@ -1371,10 +1462,23 @@ pub fn nt_protect_virtual_memory(
             return STATUS_ACCESS_VIOLATION
         }
     }
-    if !sync_host_prot(
-        alloc_base, alloc_size, new_extents, hp, rel_start, rel_end,
-        alloc.is_write_watch, alloc.dirty_pages, restrictive,
-    ) {
+    let old_restricted = count_alloc_restricted_hpages(alloc.extents, alloc_size, hp, restrictive)
+    let new_restricted = count_alloc_restricted_hpages(new_extents, alloc_size, hp, restrictive)
+    if prev_na_or_guard || new_na_or_guard || deferred_noaccess_sibling {
+        note_hpage_prot_change_range(start, span, hp)
+    }
+    let apply_ok = if deferred_noaccess_sibling {
+        apply_deferred_noaccess_prot(
+            alloc_base, alloc_size, new_extents, hp, rel_start, rel_end,
+            alloc.is_write_watch, alloc.dirty_pages, restrictive,
+        )
+    } else {
+        sync_host_prot(
+            alloc_base, alloc_size, new_extents, hp, rel_start, rel_end,
+            alloc.is_write_watch, alloc.dirty_pages, restrictive,
+        )
+    }
+    if !apply_ok {
         let _ = sync_host_prot(
             alloc_base, alloc_size, alloc.extents, hp, rel_start, rel_end,
             alloc.is_write_watch, alloc.dirty_pages, restrictive,
@@ -1390,18 +1494,19 @@ pub fn nt_protect_virtual_memory(
     std.bytes.store_u64_le_slice(mut s_buf, 0, span)
     write_out_bytes_after_protect(
         alloc_base, alloc_size, new_extents, hp, alloc.is_write_watch, mut alloc.dirty_pages,
-        restrictive, old_protect_va, old_buf,
+        eff_restrictive, old_protect_va, old_buf,
     )
     write_out_bytes_after_protect(
         alloc_base, alloc_size, new_extents, hp, alloc.is_write_watch, mut alloc.dirty_pages,
-        restrictive, base_addr_va, b_buf,
+        eff_restrictive, base_addr_va, b_buf,
     )
     write_out_bytes_after_protect(
         alloc_base, alloc_size, new_extents, hp, alloc.is_write_watch, mut alloc.dirty_pages,
-        restrictive, region_size_va, s_buf,
+        eff_restrictive, region_size_va, s_buf,
     )
     alloc.extents = move new_extents
     let _ = try { state.vm.allocs.replace(idx, move alloc)? } catch { NotFound => empty_vm_alloc() }
+    apply_restricted_delta(mut state.vm, old_restricted, new_restricted)
     if was_exec || is_exec_protect(new_protect) {
         state.vm.record_code_invalidation(start, span)
     }
@@ -1759,16 +1864,23 @@ pub fn handle_access_fault(
         NotFound => return .AccessViolation
     }
     let rel_page = page_va - alloc.base
+    let old_restricted: u64 = 0u64
+    let new_restricted: u64 = 0u64
+    let cleared_guard = false
     let res: FaultResolution = match find_extent_at(alloc.extents, rel_page) {
         .None => .AccessViolation
         .Some(ext) => {
             if ext.state != MEM_COMMIT || (ext.protect & WIN_PAGE_BASE_MASK) == PAGE_NOACCESS {
                 .AccessViolation
             } else if (ext.protect & PAGE_GUARD) != 0u32 {
+                old_restricted = count_alloc_restricted_hpages(alloc.extents, alloc.size, hp, restrictive)
                 let cleared = ext.protect & (std.u32.MAX ^ PAGE_GUARD)
                 alloc.extents = set_extent_range(
                     alloc.extents, rel_page, rel_page + GUEST_PAGE_SIZE, MEM_COMMIT, cleared,
                 )
+                new_restricted = count_alloc_restricted_hpages(alloc.extents, alloc.size, hp, restrictive)
+                cleared_guard = true
+                note_hpage_prot_change_range(page_va, GUEST_PAGE_SIZE, hp)
                 let _ = sync_host_prot(
                     alloc.base, alloc.size, alloc.extents, hp, rel_page, rel_page + GUEST_PAGE_SIZE,
                     alloc.is_write_watch, alloc.dirty_pages, restrictive,
@@ -1807,6 +1919,9 @@ pub fn handle_access_fault(
         }
     }
     let _ = try { t.allocs.replace(idx, move alloc)? } catch { NotFound => empty_vm_alloc() }
+    if cleared_guard {
+        apply_restricted_delta(mut t, old_restricted, new_restricted)
+    }
     res
 }
 

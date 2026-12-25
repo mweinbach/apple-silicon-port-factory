@@ -8,13 +8,22 @@ Package {
     version: "0.1.0"
     src: "."
     caps: []
+    test_caps: [.Scheduler]
     deps: [
         Dep { name: "port_bytes" }
         Dep { name: "win32_abi_core" }
         Dep { name: "port_guest_mem", allow_ffi: true }
         Dep { name: "win32_rt_base", allow_ffi: true }
     ]
-    // Zero C symbols, zero c_sources, and zero libs/frameworks/lib_dirs/ld_flags
-    // so every shard depending on `port_wave_abi` remains `--emit staticlib`-safe.
-    ffi: Ffi { symbols: [] }
+    // Zero libs/frameworks/lib_dirs/ld_flags and zero `@indirect`/`std.Unsafe`
+    // so every shard depending on `port_wave_abi` remains `--emit staticlib`-safe
+    // on both macOS and `ios-arm64` (placed under `common: Link`).
+    ffi: Ffi {
+        symbols: ["aspf_wave_*"]
+        common: Link {
+            include_dirs: ["native"]
+            c_sources: ["native/wave_host_cb.c"]
+            c_flags: ["-O2", "-std=c11", "-Wall", "-Wextra", "-Wstrict-prototypes", "-Wno-unused-parameter"]
+        }
+    }
 }
